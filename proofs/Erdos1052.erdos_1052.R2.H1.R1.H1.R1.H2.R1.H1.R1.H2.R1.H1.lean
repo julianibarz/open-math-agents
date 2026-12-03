@@ -1,30 +1,26 @@
 import OMAReductions.R_Erdos1052_erdos_1052_R2_H1_R1_H1_R1_H2_R1_H1_R1_H2_R1
-import Mathlib
+/- References:
+Open Math Agents, Erdős 1052 reduction R2 (2026), unitary divisor product formula.
+https://github.com/lefttosolve2/open-math-agents/blob/main/reductions/Erdos1052.erdos_1052.R2.lean
+-/
 
--- The unitary-divisor product formula in R2 is credited there to @adammcarter.
-private theorem dvd_of_seed {n q : ℕ} (hn : Erdos1052.IsUnitaryPerfect n)
-    (hpos : n.factorization 2 ≠ 0) (hq : q.Prime) (hq2 : ¬ q ∣ 2)
-    (hseed : q ∣ 2 ^ n.factorization 2 + 1) : q ∣ n := by
-  have htwo : 2 ∈ n.primeFactors := by
-    rw [← Nat.support_factorization, Finsupp.mem_support_iff]
-    exact hpos
-  have hfactor := Finset.dvd_prod_of_mem (fun p : ℕ => 1 + p ^ n.factorization p) htwo
-  have hdiv := (show q ∣ 1 + 2 ^ n.factorization 2 by
-    simpa [Nat.add_comm] using hseed).trans hfactor
-  rw [← OMA.R_Erdos1052_erdos_1052_R2.sum_udiv_eq_prod hn.2.ne',
-    (OMA.R_Erdos1052_erdos_1052_R2.sum_udiv_of_isUnitaryPerfect hn).2] at hdiv
-  exact (hq.dvd_mul.mp hdiv).resolve_left hq2
+open OMA.R_Erdos1052_erdos_1052_R2
 
 theorem OMA.solution : OMA.R_Erdos1052_erdos_1052_R2_H1_R1_H1_R1_H2_R1_H1_R1_H2_R1.H1 := by
   refine ⟨0, ?_⟩
-  rintro n hn ⟨⟨k, hk⟩, hno⟩
+  intro n hn h
+  obtain ⟨hodd, hthree⟩ := h
   exfalso
-  apply hno
-  have hseed : 3 ∣ 2 ^ n.factorization 2 + 1 := by
-    apply Nat.modEq_zero_iff_dvd.mp
-    rw [hk, pow_add, pow_mul]
-    have hbase : 2 ^ 2 ≡ 1 [MOD 3] := by decide
-    have hmod := ((hbase.pow k).mul (Nat.ModEq.refl (2 ^ 1))).add (Nat.ModEq.refl 1)
-    norm_num [Nat.ModEq] at hmod ⊢
-    exact hmod
-  exact dvd_of_seed hn (by omega) (by decide) (by decide) hseed
+  apply hthree
+  obtain ⟨hpos, hprod⟩ := sum_udiv_of_isUnitaryPerfect hn
+  rw [sum_udiv_eq_prod hpos.ne'] at hprod
+  have htwo : 2 ∈ n.primeFactors := by
+    rw [← Nat.support_factorization, Finsupp.mem_support_iff]
+    obtain ⟨k, hk⟩ := hodd
+    omega
+  have hseed : 3 ∣ 1 + 2 ^ n.factorization 2 := by
+    simpa only [one_pow, Nat.add_comm 1 (2 ^ _)] using hodd.nat_add_dvd_pow_add_pow 2 1
+  have hd : 3 ∣ 2 * n := by
+    rw [← hprod]
+    exact dvd_trans hseed (Finset.dvd_prod_of_mem (fun p => 1 + p ^ n.factorization p) htwo)
+  exact (Nat.prime_three.dvd_mul.mp hd).resolve_left (by decide)
