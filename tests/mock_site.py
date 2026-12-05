@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A stand-in for the site's queue (app/api/queue), its list of open pull requests (/api/pending?view=earliest) and its
 ledger (/api/verdict), for testing tools/site_batch.sh. State in the directory $MOCK_SITE: live ("true"/"false"),
-claim.json (the files of the next claim, served once), owed.json (the sweep's files), earliest.json; every request is
+main.json and main_files.json (the index of main: main_sync, logged to main_sync.log), claim.json (the files of the next claim, served once), owed.json (the sweep's files), earliest.json; every request is
 logged to requests.log, reports to reports.log, credit states to credits.log, ledger calls to verdicts.log (JSON lines)."""
 import json, os, sys, urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -26,6 +26,7 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/api/queue":   # counts.json (optional): the public counts, e.g. {"queued": 12000}
             body = {"live": read("live", "false").strip() == "true"}
             if os.path.exists(os.path.join(D, "counts.json")): body["counts"] = json.loads(read("counts.json", "{}"))
+            if os.path.exists(os.path.join(D, "main.json")): body["main"] = json.loads(read("main.json", "{}"))
             return self.send(200, body)
         if u.path == "/api/pending" and q.get("view") == "earliest":
             return self.send(200, json.loads(read("earliest.json", '{"asOf": "2099-01-01T00:00:00Z", "earliest": {}}')))
@@ -59,6 +60,21 @@ class H(BaseHTTPRequestHandler):
             for r in b.get("results", []): log("credits.log", r)
             return self.send(200, {"ok": True, "updated": len(b.get("results", []))})
         if a == "owed": return self.send(200, {"ok": True, "files": json.loads(read("owed.json", "[]"))})
+        if a == "main_sync":   # as lib/submitstore.ts mainSync: main.json the record, main_files.json the index
+            st = json.loads(read("main.json", '{"commit": null, "syncedAt": null, "pending": null, "pendingAt": null}'))
+            files = json.loads(read("main_files.json", "{}"))
+            log("main_sync.log", {k: b.get(k) for k in ("commit", "base", "reset", "more")} | {"added": len(b.get("added", [])), "removed": len(b.get("removed", []))})
+            if b.get("reset"): files, st = {}, {"commit": None, "syncedAt": None, "pending": b["commit"], "pendingAt": "now"}
+            elif not (st["commit"] == b.get("base") and (st["pending"] is None and b.get("base") or st["pending"] == b["commit"])):
+                return self.send(200, {"ok": False, "result": "base_mismatch", "state": st})
+            for p in b.get("removed", []): files.pop(p, None)
+            for e in b.get("added", []):
+                old = files.get(e["path"]); files[e["path"]] = dict(e, addedAt=min(old["addedAt"], e["addedAt"]) if old else e["addedAt"])
+            if b.get("more"): st.update(pending=b["commit"], pendingAt="now")
+            else: st = {"commit": b["commit"], "syncedAt": "now", "pending": None, "pendingAt": None}
+            with open(os.path.join(D, "main_files.json"), "w") as f: json.dump(files, f)
+            with open(os.path.join(D, "main.json"), "w") as f: json.dump(st, f)
+            return self.send(200, {"ok": True, "result": "ok", "state": st})
         return self.send(400, {"error": "bad_request"})
 
 HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()

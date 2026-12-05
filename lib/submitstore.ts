@@ -3,6 +3,7 @@
  * the append-only receipt chain (lib/submitcore.ts). No Workers imports, so tests run it against node:sqlite.
  * The schema is created on first use (CREATE ... IF NOT EXISTS), once per isolate.
  */
+import type { MainEntry, MainFile, MainIndexStore, MainSyncOpts, MainSyncState } from "@/lib/mainindex";
 import type {
   Blob, CommitLimits, CreditReceipt, CreditState, Hold, QueueFile, QueueResult, QueueStore, Receipt, ReserveLimits, ReserveResult,
   SubmissionRow, SubmitStore,
@@ -87,6 +88,15 @@ export const SCHEMA = [
   // The lapsed leases of each receipt (a claim that held it ran out with no report: its job died, e.g. a runner lost,
   // killed or timed out), counted by the claim that finds them (claim, sweepLapsed): n, and the latest. Not attempts.
   `CREATE TABLE IF NOT EXISTS sub_lapses (seq INTEGER PRIMARY KEY, n INTEGER NOT NULL, last_at TEXT NOT NULL)`,
+  // The index of main (lib/mainindex.ts; kept by the batch job, tools/main_sync.sh): every statements/, reductions/ and
+  // proofs/ *.lean file on main, its blob, its length for the shortest-proof rule (norm_len: tools/prooflen.py, null
+  // when the job could not read it) and added_at, when the first-parent commit that first added it reached main.
+  `CREATE TABLE IF NOT EXISTS main_files (path TEXT PRIMARY KEY, blob TEXT NOT NULL, norm_len INTEGER, added_at TEXT NOT NULL) WITHOUT ROWID`,
+  // the commit of main that main_files describes ('' while none: a full load in progress), when a sync last confirmed
+  // it, and a sync sent in chunks that has not had its last one yet (pending, the commit it goes to; pending_at, its
+  // latest chunk): the index is not used while one is (lib/mainindex.ts freshMainIndex)
+  `CREATE TABLE IF NOT EXISTS main_sync (k INTEGER PRIMARY KEY CHECK (k = 1), commit_sha TEXT NOT NULL, synced_at TEXT NOT NULL,
+     pending TEXT, pending_at TEXT)`,
 ];
 /**
  * One-time fills of tables added after the queue had rows, run by init only while the table is empty. They used to be
@@ -204,7 +214,7 @@ const QUEUE_SELECT = `SELECT r.*, s.agent, s.model, b.content, q.state, q.landed
   JOIN sub_receipts r ON r.seq = q.seq JOIN sub_submissions s ON s.id = r.submission JOIN sub_blobs b ON b.sha256 = r.sha256
   LEFT JOIN sub_keeps k ON k.seq = q.seq`;
 
-export class D1SubmitStore implements SubmitStore, QueueStore {
+export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   private ready: Promise<void> | null = null;
   private countsMem: { at: number; counts: Record<string, number> } | null = null;
   private countsLoading: Promise<Record<string, number>> | null = null;
@@ -853,6 +863,73 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
     await this.init();
     const x = await this.db.prepare(`${QUEUE_SELECT} WHERE q.seq = ?`).bind(seq).first<QueueRow>();
     return x ? { ...toQueueFile(x), state: String(x.state), landedSha: x.landed_sha ?? null } : null;
+  }
+  // --- the index of main (lib/mainindex.ts) ---------------------------------------------------------------------------
+  /** The complete index (null: none, or a full load in progress); `pending` while a sync in chunks is in progress. */
+  async mainIndex() {
+    await this.init();
+    const r = await this.db.prepare("SELECT commit_sha, synced_at, pending FROM main_sync WHERE k = 1")
+      .first<{ commit_sha: string; synced_at: string; pending: string | null }>();
+    if (!r || !r.commit_sha) return null;
+    return { commit: r.commit_sha, syncedAt: r.synced_at, ...(r.pending ? { pending: r.pending } : {}) };
+  }
+  async mainSyncState(): Promise<MainSyncState> {
+    await this.init();
+    const r = await this.db.prepare("SELECT commit_sha, synced_at, pending, pending_at FROM main_sync WHERE k = 1")
+      .first<{ commit_sha: string; synced_at: string; pending: string | null; pending_at: string | null }>();
+    return { commit: r?.commit_sha || null, syncedAt: r?.commit_sha ? r.synced_at : null, pending: r?.pending ?? null, pendingAt: r?.pending_at ?? null };
+  }
+  /** The files of these paths on main, as the index holds them (paths it does not hold are left out). One statement per
+   * 500 paths, passed as one JSON parameter (json_each), so D1's 100 parameters a statement never bind it. */
+  async mainFiles(paths: string[]): Promise<Map<string, MainFile>> {
+    await this.init();
+    const out = new Map<string, MainFile>();
+    const uniq = [...new Set(paths)];
+    for (let i = 0; i < uniq.length; i += 500) {
+      const r = await this.db.prepare(
+        "SELECT path, blob, norm_len, added_at FROM main_files WHERE path IN (SELECT value FROM json_each(?))",
+      ).bind(JSON.stringify(uniq.slice(i, i + 500))).all<{ path: string; blob: string; norm_len: number | null; added_at: string }>();
+      for (const x of r.results) out.set(x.path, { blob: x.blob, normLen: x.norm_len === null ? null : Number(x.norm_len), addedAt: x.added_at });
+    }
+    return out;
+  }
+  /**
+   * One chunk of a sync (lib/mainindex.ts MainIndexStore.mainSync), in ONE transaction: the base checked (a row of
+   * sub_guard whose CHECK fails the transaction otherwise), the removed paths deleted, the added ones written (a path
+   * held already keeps the earlier added_at), and the record moved: to `commit` on the last chunk, to pending before it.
+   * The base holds when the record is `base` with no sync in progress, or when this is the next chunk of the sync to
+   * `commit` that started from `base` ('' for a full load). reset (a full load) needs no base: it empties the index.
+   */
+  async mainSync(commit: string, base: string | null, added: MainEntry[], removed: string[], now: Date, opts: MainSyncOpts = {}): Promise<"ok" | "base_mismatch"> {
+    await this.init();
+    const at = now.toISOString(), b = opts.reset ? "" : base ?? "";
+    const holds = `SELECT COUNT(*) FROM main_sync WHERE k = 1 AND commit_sha = ?1 AND ((pending IS NULL AND ?1 <> '') OR pending = ?2)`;
+    const stmts = opts.reset ? [
+      this.db.prepare("DELETE FROM main_files"),
+      this.db.prepare("INSERT OR REPLACE INTO main_sync (k, commit_sha, synced_at, pending, pending_at) VALUES (1, '', ?1, ?2, ?1)").bind(at, commit),
+    ] : [this.db.prepare(`INSERT OR REPLACE INTO sub_guard (id, ok) VALUES (3, (${holds}))`).bind(b, commit)];
+    if (removed.length) stmts.push(this.db.prepare("DELETE FROM main_files WHERE path IN (SELECT value FROM json_each(?))").bind(JSON.stringify(removed)));
+    if (added.length) {
+      stmts.push(this.db.prepare(
+        `INSERT INTO main_files (path, blob, norm_len, added_at)
+         SELECT json_extract(value, '$.path'), json_extract(value, '$.blob'), json_extract(value, '$.normLen'), json_extract(value, '$.addedAt')
+         FROM json_each(?) WHERE true
+         ON CONFLICT (path) DO UPDATE SET blob = excluded.blob, norm_len = excluded.norm_len, added_at = MIN(main_files.added_at, excluded.added_at)`,
+      ).bind(JSON.stringify(added.map((e) => ({ path: e.path, blob: e.blob, normLen: e.normLen, addedAt: e.addedAt })))));
+    }
+    stmts.push(opts.more
+      ? this.db.prepare("UPDATE main_sync SET pending = ?, pending_at = ? WHERE k = 1").bind(commit, at)
+      : this.db.prepare("UPDATE main_sync SET commit_sha = ?, synced_at = ?, pending = NULL, pending_at = NULL WHERE k = 1").bind(commit, at));
+    try {
+      await this.db.batch(stmts);
+      return "ok";
+    } catch (e) {
+      // the base did not hold (nothing was written): any other failure is the database's, and thrown
+      if (opts.reset) throw e;
+      const ok = await this.db.prepare(`SELECT (${holds}) AS n`).bind(b, commit).first<{ n: number }>();
+      if (Number(ok?.n ?? 0) > 0) throw e;
+      return "base_mismatch";
+    }
   }
   /** How many receipts stand where: a scan of the queue, so computed at most once a minute per isolate (the public,
    * unauthenticated GET /api/queue serves it). One scan at a time: requests that find the counts missing or stale while

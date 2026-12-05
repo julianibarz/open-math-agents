@@ -49,7 +49,8 @@ on_tree() { local o; o=$("${G[@]}" ls-tree "$1" -- "$2" 2>/dev/null) || return 2
 die() { log "$1"; exit "${2:-1}"; }
 
 # --- the site --------------------------------------------------------------------------------------------------------
-live=$(curl -sS -m 20 "$SITE/api/queue" 2>/dev/null | jq -r '.live // false' 2>/dev/null) || live=false
+qstate=$(curl -sS -m 20 "$SITE/api/queue" 2>/dev/null) || qstate=""
+live=$(jq -r '.live // false' <<< "$qstate" 2>/dev/null) || live=false
 [[ $live == true ]] || { log "the site is not live: nothing to take"; exit 0; }
 token() {
   if [[ -n ${SITE_OIDC:-} ]]; then printf '%s' "$SITE_OIDC"; return; fi
@@ -78,6 +79,44 @@ fi
 auth=()
 [[ -n ${GH_TOKEN:-} ]] && auth=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)")
 "${G[@]}" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" || die "cannot fetch main"
+
+# --- the site's index of main (lib/mainindex.ts) ----------------------------------------------------------------------
+# After each fetch of main, the site's index is brought to it (tools/main_sync.py: what changed since the commit the
+# site records, from the trees; a full load in chunks when it records none, or one the job cannot build on), so the
+# site can refuse at its door the files main has already (already on main, a proof not shorter) and purge them from
+# the queue. Never in the way of the claim: a failure is logged, and the site, with no fresh index, refuses nothing by
+# it (FAIL OPEN). Another job's sync in progress (pending, its last chunk within MAIN_SYNC_STALE minutes): left to it.
+# SITE_MAIN_SYNC=0: no sync.
+main_sync() {
+  local st="$1" C R P PA base dir n k ans res tries
+  C=$("${G[@]}" rev-parse refs/batch/main) || return 1
+  for tries in 1 2; do
+    R=$(jq -r '.commit // "" | select(test("^[0-9a-f]{40}$")) // ""' <<< "$st" 2>/dev/null) || R=""
+    P=$(jq -r '.pending // ""' <<< "$st" 2>/dev/null) || P=""
+    PA=$(jq -r '.pendingAt // ""' <<< "$st" 2>/dev/null) || PA=""
+    base=-
+    if [[ -n $P ]] && PA=$(date -u -d "$PA" +%s 2>/dev/null) && (( $(date +%s) - PA < ${MAIN_SYNC_STALE:-15} * 60 )); then
+      log "main index: another job's sync to ${P:0:12} is in progress"; return 0
+    elif [[ -n $P || -z $R ]]; then base=-                                 # none, or a sync left half-written: a full load
+    elif [[ $R == "$C" ]] || "${G[@]}" merge-base --is-ancestor "$R" "$C" 2>/dev/null; then base=$R
+    elif "${G[@]}" merge-base --is-ancestor "$C" "$R" 2>/dev/null; then
+      log "main index: the site's (${R:0:12}) is newer than this fetch"; return 0
+    fi
+    dir="$BC/main_sync"; rm -rf "$dir"
+    n=$(timeout -k 10 900 python3 -I "$ROOT/tools/main_sync.py" "$WS" "$C" "$base" "$dir") || { log "main index: the delta could not be built"; return 1; }
+    for (( k = 1; k <= n; k++ )); do
+      ans=$(queue_api "$(cat "$dir/$(printf '%04d' "$k").json")") || { log "main index: chunk $k of $n failed"; return 1; }
+      res=$(jq -r '.result // ""' <<< "$ans")
+      [[ $res == ok ]] && continue
+      if [[ $res == base_mismatch && $k == 1 ]]; then st=$(jq -c '.state // {}' <<< "$ans"); continue 2; fi   # read again: once
+      log "main index: chunk $k of $n answered ${res:-nothing}"; return 1
+    done
+    log "main index: ${C:0:12} ($([[ $base == - ]] && echo "full load" || echo "from ${base:0:12}"), $n call(s))"
+    return 0
+  done
+  log "main index: the site's record moved twice meanwhile; next run"; return 1
+}
+if [[ ${SITE_MAIN_SYNC:-1} != 0 ]]; then main_sync "$(jq -c '.main // {}' <<< "$qstate" 2>/dev/null || echo '{}')" || true; fi
 
 # --- credit (both modes) ---------------------------------------------------------------------------------------------
 # held_due <landed commit> <path>: 0 and the due epoch when the file's statement (or reduction) reached main less than
