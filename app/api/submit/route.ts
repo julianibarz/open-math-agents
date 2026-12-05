@@ -1,5 +1,6 @@
 import { guarded, json } from "@/lib/desk";
 import { acceptSubmission, PROTOCOL, readLimited, checkpointState, restoreGate, SUBMIT_BODY_MAX } from "@/lib/submitcore";
+import { freshMainIndex, isShorter, normLen } from "@/lib/mainindex";
 import { githubKeys, submitDbMaxBytes, submitLive, submitRestoreGuard, submitSeqMark, submitSiteBytesPerDay, submitStore } from "@/lib/submitenv";
 
 /**
@@ -44,8 +45,12 @@ async function post(req: Request) {
   try { body = JSON.parse(text); } catch { return json({ error: "bad_request", hint: "the body must be JSON" }, 400); }
   text = null;
   if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "bad_request" }, 400);
-  const out = await acceptSubmission(store, githubKeys, body as Record<string, unknown>, new Date(), {
+  const now = new Date();
+  const out = await acceptSubmission(store, githubKeys, body as Record<string, unknown>, now, {
     live: await submitLive(), guard: await submitRestoreGuard(), siteBytesPerDay: submitSiteBytesPerDay(), dbMaxBytes: submitDbMaxBytes(), seqMark: submitSeqMark,
+    // main as the batch job last synced it (lib/mainindex.ts): files already there that cannot land are refused at the
+    // door (already_on_main, not_shorter); no index, or one older than MAIN_INDEX_MAX_AGE_MS: nothing refused for that
+    main: async () => ((await freshMainIndex(store, now)) ? { files: (paths: string[]) => store.mainFiles(paths), normLen, isShorter } : null),
   });
   const { status, ...rest } = out;
   return json(rest, status);

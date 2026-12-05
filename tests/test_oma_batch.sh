@@ -399,6 +399,10 @@ site_files j k; : > "$GH_LOG"; echo live-already > "$T/submit_mode"
 OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=103 tools/oma.sh send 2>&1)"; RC=$?
 check "OMA_SUBMIT=site: a file the live site already holds (your own receipt, still queued) needs no pull request" \
   '[ $RC -eq 0 ] && [ ! -s "$GH_LOG" ] && [[ "$OUT" == *"proofs/s-j.lean already_received"* ]] && [ ! -e .oma/batch/sending.tsv ]'
+site_files oa ob oc; : > "$GH_LOG"; echo live-onmain > "$T/submit_mode"
+OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=107 tools/oma.sh send 2>&1)"; RC=$?
+check "OMA_SUBMIT=site: files the site refuses as on main (already_on_main, not_shorter) are dropped, not sent again nor by pull request" \
+  '[ $RC -eq 0 ] && [ ! -s "$GH_LOG" ] && [[ "$OUT" == *"proofs/s-oa.lean already_on_main"*"proofs/s-ob.lean not_shorter"* ]] && [ ! -e .oma/batch/sending.tsv ] && ! grep -q "s-o[ab]" .oma/batch/queue.tsv 2>/dev/null'
 # another author's identical receipt only QUEUED: not taken yet (theirs may be rejected); kept here, not by pull request,
 # its lease released; sent again later and receipted once theirs is rejected; after OMA_SITE_WAIT_DAYS, by pull request
 site_files m n; : > "$MOCK_LOG"; : > "$GH_LOG"; echo live-queued > "$T/submit_mode"
