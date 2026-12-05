@@ -357,7 +357,9 @@ export async function verifyChain(rs: Receipt[], prev: { seq: number; hash: stri
 export type Blob = { sha256: string; gitBlob: string; size: number; content: string };
 export type SubmissionRow = {
   id: string; handle: string; receivedAt: string; agent: string; model: string; manifest: string; signature: string;
-  keyType: string; files: number; accepted: number; state: "shadow" | "live"; rejected: { path: string; reason: string; receipt?: number }[];
+  keyType: string; files: number; accepted: number; state: "shadow" | "live";
+  /** (missing_prerequisite: the statement or reduction it waits for) */
+  rejected: { path: string; reason: string; receipt?: number; prerequisite?: string }[];
 };
 /** (the index of main, lib/mainindex.ts, is optional: a store without it, or without a fresh one, refuses nothing by it) */
 export interface SubmitStore extends Partial<MainIndexReader> {
@@ -393,6 +395,12 @@ export interface SubmitStore extends Partial<MainIndexReader> {
    * reservation is no longer this request's.
    */
   commit(sub: SubmissionRow, nonce: string, receipts: Receipt[], limits: CommitLimits, blobs: Blob[], hold: Hold): Promise<"ok" | "conflict" | "replay" | "quota" | "lost">;
+  /**
+   * Of these paths, those with a live receipt that is not rejected (queued, claimed, quarantined or landed), from any
+   * author: a file the site still means to land, or landed (missingPrerequisites; optional: without it, nothing is
+   * refused for a missing prerequisite).
+   */
+  livePaths?(paths: string[]): Promise<Set<string>>;
 }
 export type CommitLimits = { sinceHour: string; sinceDay: string; perHour: number; perDay: number };
 /** A request's reservation: its submission id, and a token of this request alone. */
@@ -510,11 +518,77 @@ export async function restoreGate(store: Pick<SubmitStore, "head" | "receiptHash
   return null;
 }
 
+// --- prerequisites at the door ----------------------------------------------------------------------------------------
+/** A step's id, as the lint reads one (tools/lint.py STEP_RE): its proof needs reductions/<reduction>.lean on main. */
+const LINT_STEP_RE = /^(.+)\.R(\d{1,2})\.H([1-4])$/;
+export type PrereqCheck = {
+  /** lib/prereq.ts prerequisiteOf (tools/batch_lib.sh prerequisite_of), passed in: this module imports no values. */
+  prerequisiteOf?: (path: string) => string | null;
+  /** The main index if it can be used now (lib/mainindex.ts freshMainIndex: complete, no sync in progress, recent), or
+   * null; passed in by the route, which reads it once per request. */
+  fresh?: () => Promise<{ commit: string; syncedAt: string } | null>;
+  /**
+   * Whether problem `id` waits for a statement (an unformalized problem: its proof needs statements/<id>.lean on main),
+   * true or false, or null when that is not known (not in the site's catalogue: a proposal, a settled problem): then its
+   * proof is let through. Without it, only steps are checked (their reduction is required whatever the catalogue says).
+   */
+  needsStatement?: (id: string) => Promise<boolean | null>;
+};
+/**
+ * The proofs of a submission refused at the door as missing_prerequisite, each with the prerequisite it lacks: a proof
+ * of a step whose reduction, or of an unformalized problem whose statement, is
+ * - not on main, as the main index has it (a fresh one: check.fresh, lib/mainindex.ts freshMainIndex),
+ * - not in the same submission (a proof travels with its statement: the batch job lands them together), and
+ * - not receipted at the site, by anyone, and still queued, claimed, quarantined or landed (such a prerequisite may land
+ *   first: what happens to the proof then is the claim's business, not the door's).
+ * Such a proof can only be rejected by the batch job: checked while its prerequisite is missing, the lint refuses it
+ * ("<id> has no Lean statement yet", "a step needs its reduction merged first"); checked once the prerequisite reached
+ * main from elsewhere (a pull request), it was received before it and is rejected as filed early (tools/site_batch.sh,
+ * the owner's rule). Only proofs: a reduction whose target's statement lands before its claim is accepted (no filing
+ * rule covers reductions), so refusing one at the door could refuse a file the batch job would land.
+ * FAIL OPEN: no index, an index too old or mid-sync, a store or caller without these reads (check.prerequisiteOf,
+ * check.fresh, store.mainFiles, store.livePaths) or any read failing refuses nothing (the batch job
+ * decides, as before). A catalogue problem (its statement is the catalogue's) or a problem the catalogue does not know
+ * is never refused.
+ */
+export async function missingPrerequisites(store: SubmitStore, paths: string[], now: Date, check: PrereqCheck = {}): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const sent = new Set(paths);
+  const want = new Map<string, string>();   // proof -> prerequisite, before the reads
+  if (!check.prerequisiteOf || !check.fresh) return out;
+  for (const p of paths) {
+    if (!p.startsWith("proofs/")) continue;
+    const pre = check.prerequisiteOf(p);
+    if (!pre || sent.has(pre)) continue;
+    const id = p.slice("proofs/".length, -".lean".length);
+    // a step as the lint reads one (its reduction required), else a problem's statement (required only if it waits for
+    // one); an id prerequisite_of reads as a step and the lint does not (.H5, .R100) is the lint's to refuse, not ours
+    if (pre.startsWith("reductions/") ? LINT_STEP_RE.test(id) : Boolean(check.needsStatement)) want.set(p, pre);
+  }
+  if (!want.size || !store.mainFiles || !store.livePaths) return out;
+  try {
+    if (!(await check.fresh())) return out;   // none, stale, mid-sync or from the future
+    const pres = [...new Set(want.values())];
+    const onMain = await store.mainFiles(pres);
+    const missing = pres.filter((x) => !onMain.has(x));
+    if (!missing.length) return out;
+    const live = await store.livePaths(missing);
+    for (const [p, pre] of want) {
+      if (onMain.has(pre) || live.has(pre)) continue;
+      if (pre.startsWith("statements/") && (await check.needsStatement!(pre.slice("statements/".length, -".lean".length))) !== true) continue;
+      out.set(p, pre);
+    }
+  } catch {
+    return new Map();   // fail open
+  }
+  return out;
+}
+
 /** Everything the door checks, then the receipts. `files` maps each path to its content (UTF-8 text). */
 export async function acceptSubmission(
   store: SubmitStore, keys: KeyLookup,
   body: { manifest?: unknown; signature?: unknown; files?: unknown }, now = new Date(),
-  opts: { live?: boolean; guard?: RestoreGuard; siteBytesPerDay?: number; dbMaxBytes?: number; seqMark?: SeqMark } = {},
+  opts: { live?: boolean; guard?: RestoreGuard; siteBytesPerDay?: number; dbMaxBytes?: number; seqMark?: SeqMark; prereq?: PrereqCheck } = {},
 ): Promise<SubmitResult> {
   // live (phase 2, the site's switch): the receipted files are queued for the batch job, which checks and lands them and
   // credits their authors; shadow: receipted only (the sender's pull request does the rest)
@@ -599,7 +673,7 @@ export async function acceptSubmission(
   if (reserved === "in_progress") return fail(409, "in_progress", "another request with this nonce is being received; wait for its answer (a new manifest needs a new nonce)");
   let committed = false;
   try {
-    const out = await receipt(store, m, body.manifest, body.signature, sig, blobs, id, hold, mode, now, opts.guard, opts.seqMark);
+    const out = await receipt(store, m, body.manifest, body.signature, sig, blobs, id, hold, mode, now, opts.guard, opts.seqMark, opts.prereq);
     committed = out.ok;
     return out;
   } finally {
@@ -610,7 +684,7 @@ export async function acceptSubmission(
 
 async function receipt(
   store: SubmitStore, m: Manifest, manifest: string, signature: string, sig: SshSig, blobs: Blob[], id: string, hold: Hold,
-  mode: "shadow" | "live", now: Date, guard?: RestoreGuard, seqMark?: SeqMark,
+  mode: "shadow" | "live", now: Date, guard?: RestoreGuard, seqMark?: SeqMark, prereq?: PrereqCheck,
 ): Promise<SubmitResult> {
   // first come, first receipted: a file (the same bytes at the same path) with a live receipt still queued or landed is
   // taken. Decided again on every attempt, and the claims are written in the same transaction as the receipts, so two
@@ -621,13 +695,20 @@ async function receipt(
     sinceHour: new Date(now.getTime() - 3600_000).toISOString(), sinceDay: new Date(now.getTime() - 86_400_000).toISOString(),
     perHour: LIMITS.submissionsPerHour, perDay: LIMITS.filesPerDay,
   };
+  // live: a proof whose statement or reduction is nowhere to come from (missingPrerequisites) is not receipted; read once,
+  // not on every attempt (the index and the queue change slowly; a prerequisite receipted meanwhile is a resend away).
+  // Shadow: nothing lands from the site, so nothing is refused for it.
+  const lacking = mode === "live" ? await missingPrerequisites(store, m.files.map((f) => f.path), now, prereq) : new Map<string, string>();
   for (let attempt = 0; attempt < 6; attempt++) {
     const firsts = await store.firstReceipts(m.files.map((f) => ({ sha256: f.sha256, path: f.path })), { handle: m.handle, live: mode === "live" });
     const rejected: SubmissionRow["rejected"] = [];
     const fresh: { f: ManifestFile; blob: Blob }[] = [];
     m.files.forEach((f, i) => {
       const first = firsts.get(`${f.sha256} ${f.path}`);
-      if (!first) fresh.push({ f, blob: blobs[i] });
+      const pre = lacking.get(f.path);
+      // (a file already taken keeps its reason below: the client reads those as sent)
+      if (!first && pre) rejected.push({ path: f.path, reason: "missing_prerequisite", prerequisite: pre });
+      else if (!first) fresh.push({ f, blob: blobs[i] });
       else if (first.handle.toLowerCase() === m.handle.toLowerCase()) rejected.push({ path: f.path, reason: "already_received", receipt: first.seq });
       // another author's: landed, the file is theirs for good; only queued, it may still be rejected (filed early, a
       // missing statement...), which frees the file: then this sender's copy is receivable, so the client keeps it and
@@ -852,7 +933,7 @@ export const PROTOCOL = {
   sign: `ssh-keygen -Y sign -f <a key on https://github.com/<handle>.keys> -n ${NAMESPACE} manifest  (Ed25519, ECDSA or RSA with SHA-2; not sk- security keys)`,
   post: "POST /api/submit with JSON {manifest, signature (the armored text), files: {<path>: <UTF-8 content>}}",
   receipts: "GET /api/receipts?after=<seq>&limit=<n>: each receipt's line and SHA-256; each line names the hash before it",
-  rejected: "files not receipted, each with a reason: already_received (your own live receipt of these bytes at this path, queued or landed); identical_to_an_earlier_receipt (another author's, landed: taken for good); identical_to_a_queued_receipt (another author's, still queued: not taken yet; send it again later, and it is receipted if theirs is rejected)",
+  rejected: "files not receipted, each with a reason: already_received (your own live receipt of these bytes at this path, queued or landed); identical_to_an_earlier_receipt (another author's, landed: taken for good); identical_to_a_queued_receipt (another author's, still queued: not taken yet; send it again later, and it is receipted if theirs is rejected); missing_prerequisite (live: a proof whose statement or reduction, named as prerequisite, is not on main, not in this submission and not receipted at the site, by anyone, and still queued or landed; the batch job could only reject it (no Lean statement yet / its reduction merged first, or filed early): send it again once its prerequisite is on main, or with the prerequisite in the same submission)",
   status: "GET /api/submissions/<id> (or /r/<seq>): the signed manifest and its signature (check them with ssh-keygen -Y verify; the SHA-256 of the signature's decoded bytes is each receipt's sig digest) and each receipt's state once live: queued, landed (with the commit on main) or rejected (with the reason)",
   limits: { ...LIMITS, bodyBytes: SUBMIT_BODY_MAX },
   paths: PATH_RE.source,

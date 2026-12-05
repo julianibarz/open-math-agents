@@ -422,7 +422,7 @@ site_send() (
     echo "oma: OMA_SUBMIT: no SSH key at $key (set OMA_SSH_KEY to a key on your GitHub account); sending the pull request"; exit 1
   fi
   owner=$(handle) || exit 1
-  rm -f "$BATCH_DIR/site.unresolved" "$BATCH_DIR/site.later"
+  rm -f "$BATCH_DIR/site.unresolved" "$BATCH_DIR/site.later" "$BATCH_DIR/site.dropped"
   d=$(mktemp -d "$STATE/site.XXXXXX") || exit 1
   trap 'rm -rf "$d"' EXIT
   while IFS=$'\t' read -r at file blob problem lease; do
@@ -477,14 +477,18 @@ open(sys.argv[3], "w").write(o["submission"])
 # ("identical_to_a_queued_receipt") is not taken yet: that receipt may still be rejected, which frees the file, so it
 # waits here and is sent again later (site.later: path and receipt). The site counts only live receipts that are queued
 # or landed: a shadow-mode receipt, or a rejected one, takes nothing (sent again, a file the site rejected gets a new
-# receipt). Anything else (no answer for it) goes by pull request.
+# receipt). A proof refused as "missing_prerequisite" (its statement or reduction is neither on main nor in this
+# submission nor queued at the site) is left out (site.dropped: path and prerequisite): by pull request it would only be
+# rejected too (filed before its prerequisite). Anything else (no answer for it) goes by pull request.
 sent = [l.split("\t")[0] for l in open(sys.argv[4], encoding="utf-8") if l.strip()]
 rej = o.get("rejected", [])
 done = {r["path"] for r in o.get("receipts", [])} | {r["path"] for r in rej if r.get("reason") in ("identical_to_an_earlier_receipt", "already_received")}
 later = {r["path"]: r.get("receipt", "") for r in rej if r.get("reason") == "identical_to_a_queued_receipt" and r["path"] not in done}
-open(sys.argv[5], "w", encoding="utf-8").write("".join(p + "\n" for p in sent if p not in done and p not in later))
+dropped = {r["path"]: r.get("prerequisite") or "its statement or reduction" for r in rej if r.get("reason") == "missing_prerequisite" and r["path"] not in done}
+open(sys.argv[5], "w", encoding="utf-8").write("".join(p + "\n" for p in sent if p not in done and p not in later and p not in dropped))
 open(sys.argv[6], "w", encoding="utf-8").write("".join("%s\t%s\n" % (p, later[p]) for p in sent if p in later))
-sys.exit(0 if o.get("mode") == "live" else 10)' "$d/out.json" "$BATCH_DIR/site.tsv" "$BATCH_DIR/site.last" "$d/list" "$BATCH_DIR/site.unresolved" "$BATCH_DIR/site.later"
+open(sys.argv[7], "w", encoding="utf-8").write("".join("%s\t%s\n" % (p, dropped[p]) for p in sent if p in dropped))
+sys.exit(0 if o.get("mode") == "live" else 10)' "$d/out.json" "$BATCH_DIR/site.tsv" "$BATCH_DIR/site.last" "$d/list" "$BATCH_DIR/site.unresolved" "$BATCH_DIR/site.later" "$BATCH_DIR/site.dropped"
 )
 batch_send() (
   batch_lock; trap 'rm -f "${idx:-}"; [ -z "${sending:-}" ] || rm -f "$sending.pushed" "$sending.order"; batch_unlock' EXIT
@@ -588,13 +592,16 @@ open(sys.argv[4], "w", encoding="utf-8").write("".join("\t".join(r) + "\n" for r
     rc=0; site_send "$sending" || rc=$?
     if [[ $rc == 0 && ${OMA_SUBMIT} == site ]]; then   # the site lands what it took itself: no pull request for those
       url="$SITE/api/submissions/$(cat "$BATCH_DIR/site.last")"
-      [ -f "$BATCH_DIR/site.unresolved" ] || { cut -f2 "$sending" > "$BATCH_DIR/site.unresolved"; : > "$BATCH_DIR/site.later"; }   # no answer read: all by pull request
+      [ -f "$BATCH_DIR/site.unresolved" ] || { cut -f2 "$sending" > "$BATCH_DIR/site.unresolved"; : > "$BATCH_DIR/site.later"; : > "$BATCH_DIR/site.dropped"; }   # no answer read: all by pull request
       : > "$sending.rest" && : > "$sending.taken" && : > "$sending.wait" || die "could not write your batch"
       now=$(date +%s); wait_days=${OMA_SITE_WAIT_DAYS:-14}
       while IFS=$'\t' read -r at file blob problem lease; do
         theirs=$(awk -F'\t' -v f="$file" '$1 == f { print $2; exit }' "$BATCH_DIR/site.later" 2>/dev/null) || true
         first=$(awk -F'\t' -v f="$file" -v b="$blob" '$2 == f && $3 == b { print $1; exit }' "$BATCH_DIR/site-wait.tsv" 2>/dev/null) || true
-        if grep -qxF -- "$file" "$BATCH_DIR/site.unresolved" 2>/dev/null; then
+        pre=$(awk -F'\t' -v f="$file" '$1 == f { print $2; exit }' "$BATCH_DIR/site.dropped" 2>/dev/null) || true
+        if [[ -n $pre ]]; then   # refused: missing_prerequisite (out of the batch; the file stays in your checkout)
+          echo "oma: left out $file: its prerequisite $pre is not on upstream main, not in this batch and not queued at the site; submit it again once $pre is on main"
+        elif grep -qxF -- "$file" "$BATCH_DIR/site.unresolved" 2>/dev/null; then
           printf '%s\t%s\t%s\t%s\t%s\n' "$at" "$file" "$blob" "$problem" "$lease" >> "$sending.rest" || die "could not write your batch"
         elif cut -f1 "$BATCH_DIR/site.later" 2>/dev/null | grep -qxF -- "$file"; then
           # identical to another author's receipt that is only queued: if it is rejected, the file is yours to send; kept

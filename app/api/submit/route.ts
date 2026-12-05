@@ -1,5 +1,7 @@
 import { guarded, json } from "@/lib/desk";
 import { acceptSubmission, PROTOCOL, readLimited, checkpointState, restoreGate, SUBMIT_BODY_MAX } from "@/lib/submitcore";
+import { freshMainIndex } from "@/lib/mainindex";
+import { prerequisiteOf } from "@/lib/prereq";
 import { githubKeys, submitDbMaxBytes, submitLive, submitRestoreGuard, submitSeqMark, submitSiteBytesPerDay, submitStore } from "@/lib/submitenv";
 
 /**
@@ -44,10 +46,25 @@ async function post(req: Request) {
   try { body = JSON.parse(text); } catch { return json({ error: "bad_request", hint: "the body must be JSON" }, 400); }
   text = null;
   if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "bad_request" }, 400);
-  const out = await acceptSubmission(store, githubKeys, body as Record<string, unknown>, new Date(), {
+  const now = new Date();
+  const out = await acceptSubmission(store, githubKeys, body as Record<string, unknown>, now, {
     live: await submitLive(), guard: await submitRestoreGuard(), siteBytesPerDay: submitSiteBytesPerDay(), dbMaxBytes: submitDbMaxBytes(), seqMark: submitSeqMark,
+    // a proof whose statement or reduction is nowhere (missing_prerequisite), by main as the batch job last synced it
+    // (lib/mainindex.ts): no index, or one not fresh: nothing refused for that
+    prereq: { needsStatement, prerequisiteOf, fresh: () => freshMainIndex(store, now) },
   });
   const { status, ...rest } = out;
   return json(rest, status);
+}
+/**
+ * Whether a problem waits for its statement (lib/submitcore.ts missingPrerequisites): an unformalized problem of the
+ * catalogue, as the lint's is_extra (tools/lint.py: its proof needs statements/<id>.lean on main); a problem with a Lean
+ * statement in the catalogue does not; unknown here (a proposal, a settled problem): null, never refused. The catalogue
+ * is loaded only when asked, for a proof whose statements/ file is neither on main nor at the site.
+ */
+async function needsStatement(id: string): Promise<boolean | null> {
+  const { getProblem } = await import("@/lib/catalog");
+  const p = getProblem(id);
+  return p ? p.kind === "unformalized" : null;
 }
 export const POST = guarded(post);

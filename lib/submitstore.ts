@@ -626,6 +626,25 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       .bind(claim, nowIso).all<{ seq: number }>();
     return r.results.map((x) => Number(x.seq));
   }
+  /**
+   * Of these paths, those with a live receipt not rejected (queued, claimed, quarantined or landed), by anyone: the
+   * door's question about a proof's prerequisite (lib/submitcore.ts missingPrerequisites). One EXISTS per path, by
+   * sub_receipts_path: it stops at the first such receipt.
+   */
+  async livePaths(paths: string[]) {
+    await this.init();
+    const out = new Set<string>();
+    const uniq = [...new Set(paths)];
+    for (let i = 0; i < uniq.length; i += 90) {
+      const chunk = uniq.slice(i, i + 90);
+      const r = await this.db.prepare(
+        `SELECT v.column1 AS path FROM (VALUES ${chunk.map(() => "(?)").join(",")}) AS v WHERE EXISTS (SELECT 1 FROM sub_receipts r
+           INDEXED BY sub_receipts_path JOIN sub_queue q ON q.seq = r.seq WHERE r.path = v.column1 AND q.state != 'rejected')`,
+      ).bind(...chunk).all<{ path: string }>();
+      for (const x of r.results) out.add(x.path);
+    }
+    return out;
+  }
   async earliestOutstanding(paths: string[], by: string) {
     await this.init();
     const out = new Map<string, { seq: number; handle: string; receivedAt: string }>();

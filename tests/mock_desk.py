@@ -138,6 +138,10 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, {"ok": True, "mode": "live", "submission": "a" * 24,
                     "receipts": [{"seq": i + 2, "path": p, "sha256": "0" * 64, "entryHash": "1" * 64} for i, p in enumerate(paths[1:])],
                     "rejected": [{"path": paths[0], "reason": "identical_to_a_queued_receipt", "receipt": 7}]})
+            if mode == "live-prereq":   # the first file: a proof whose prerequisite is nowhere (missing_prerequisite)
+                return self.send(200, {"ok": True, "mode": "live", "submission": "a" * 24,
+                    "receipts": [{"seq": i + 2, "path": p, "sha256": "0" * 64, "entryHash": "1" * 64} for i, p in enumerate(paths[1:])],
+                    "rejected": [{"path": paths[0], "reason": "missing_prerequisite", "prerequisite": "reductions/x.R1.lean"}]})
             if mode == "live-all":   # every file receipted (that queued receipt was rejected meanwhile)
                 return self.send(200, {"ok": True, "mode": "live", "submission": "a" * 24,
                     "receipts": [{"seq": i + 8, "path": p, "sha256": "0" * 64, "entryHash": "1" * 64} for i, p in enumerate(paths)], "rejected": []})

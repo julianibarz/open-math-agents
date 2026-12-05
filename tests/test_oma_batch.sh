@@ -409,6 +409,11 @@ check "OMA_SUBMIT=site: a copy of another author's queued receipt is kept and se
 OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=105 tools/oma.sh send 2>&1)"; RC=$?
 check "OMA_SUBMIT=site: the kept copy, sent again after that receipt was rejected, is receipted" \
   '[ $RC -eq 0 ] && [ ! -s "$GH_LOG" ] && [[ "$OUT" == *"the site receipted 1 files"*"Batch: 1 files sent to the site"* ]] && ! grep -q s-m .oma/batch/queue.tsv 2>/dev/null && [ ! -e .oma/batch/site-wait.tsv ]'
+# a proof the live site refuses as missing_prerequisite: left out with its prerequisite named, not by pull request, not kept
+site_files p q; : > "$GH_LOG"; echo live-prereq > "$T/submit_mode"
+OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=107 tools/oma.sh send 2>&1)"; RC=$?
+check "OMA_SUBMIT=site: a proof refused as missing_prerequisite is left out, named, and not sent by pull request" \
+  '[ $RC -eq 0 ] && [ ! -s "$GH_LOG" ] && [[ "$OUT" == *"left out proofs/s-p.lean: its prerequisite reductions/x.R1.lean is not on upstream main"*"Batch: 1 files sent to the site"* ]] && ! grep -q s-p .oma/batch/queue.tsv 2>/dev/null && [ ! -e .oma/batch/sending.tsv ] && [ -f proofs/s-p.lean ]'
 site_files o; : > "$GH_LOG"; echo live-queued > "$T/submit_mode"
 OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" tools/oma.sh send > /dev/null 2>&1
 OUT="$(OMA_SUBMIT=site OMA_SITE_WAIT_DAYS=0 OMA_SSH_KEY="$T/sshkey" PR_NUMBER=106 tools/oma.sh send 2>&1)"; RC=$?

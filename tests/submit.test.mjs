@@ -11,8 +11,10 @@ import {
   CONSENT_V1, MANIFEST_HEADER, NAMESPACE, LIMITS, acceptSubmission, gitBlobId, parseKeys, parseManifest, parseSshSig,
   receiptLine, sha256hex, verifyChain, verifySshSig, parseResults, parseCredits, receiptAsPr, receiptUrl, githubKeyLookup, earliestView,
   readLimited, QUEUE_BODY_MAX, parseRestoreGuard, restoreGate, checkpointState, restoreGuardReader, GUARD_KEYS, GUARD_TTL_MS, GUARD_STALE_MS,
-  kvSeqMark, SEQ_MARK_KEY, earliestCacheKey, EARLIEST_TTL,
+  kvSeqMark, SEQ_MARK_KEY, earliestCacheKey, EARLIEST_TTL, missingPrerequisites,
 } from "../lib/submitcore.ts";
+import { freshMainIndex, MAIN_INDEX_MAX_AGE_MS } from "../lib/mainindex.ts";
+import { prerequisiteOf } from "../lib/prereq.ts";
 import { D1SubmitStore, KEEP_HOURS, KEEP_LONE_HOURS, KEEP_MAX, KEEP_MAX_HOURS, MAX_ATTEMPTS, LAPSES_ALONE, LAPSES_ALONE_MAX } from "../lib/submitstore.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "oma-submit-"));
@@ -1911,4 +1913,101 @@ test("the queue: a submission over the share kept only by its claims' lapses is 
   const late = await claimAt("claimlx3", 49.6);
   assert.equal(late.filter((f) => al.has(f.seq)).length, 40, "an overdue starved submission is tried again");
   assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM sub_queue WHERE state = 'landed' AND seq IN (${[...al].join(",")})`).get().n, 40);
+});
+
+// --- missing prerequisites at the door (lib/submitcore.ts missingPrerequisites) ----------------------------------------
+test("prerequisiteOf (lib/prereq.ts) is tools/batch_lib.sh prerequisite_of, path for path", () => {
+  const paths = [
+    "statements/foo.lean", "proofs/foo.lean", "proofs/Erdos142.erdos_142.lean", "proofs/foo.R1.H2.lean", "proofs/foo.R12.H3.lean",
+    "proofs/foo.R1.H2.R3.H4.lean", "proofs/foo.R1.lean", "proofs/foo.H1.lean", "proofs/foo.R1.H9.lean", "proofs/foo.R123.H1.lean",
+    "reductions/foo.R1.lean", "reductions/foo.R1.H2.R3.lean", "reductions/foo.R1.H2.R3.H4.R5.lean", "reductions/mo-12.R2.lean",
+    "reductions/a.Rb.R1.lean", "reductions/foo.lean", "reductions/x.R1.H1x.R2.lean", "proofs/o'neil_x-1.R7.H4.lean",
+  ];
+  const bash = execFileSync("bash", ["-c", 'source "$1"; shift; for p; do prerequisite_of "$p" || echo "-"; done', "bash",
+    join(import.meta.dirname, "..", "tools", "batch_lib.sh"), ...paths], { encoding: "utf8" }).trimEnd().split("\n");
+  assert.deepEqual(paths.map((p) => prerequisiteOf(p) ?? "-"), bash);
+});
+
+/** A store with the main index's reads (lib/mainindex.ts, stubbed) and livePaths. */
+function prereqStore({ index = { commit: "c".repeat(40), syncedAt: new Date().toISOString() }, main = [], live = [], fail = false } = {}) {
+  const calls = [];
+  return {
+    calls,
+    async mainIndex() { calls.push("index"); if (fail) throw new Error("d1"); return index; },
+    async mainFiles(paths) { calls.push(["main", paths]); return new Map(paths.filter((p) => main.includes(p)).map((p) => [p, { blob: "b", normLen: 1, addedAt: "" }])); },
+    async livePaths(paths) { calls.push(["live", paths]); return new Set(paths.filter((p) => live.includes(p))); },
+  };
+}
+/** missingPrerequisites as the route calls it: lib/prereq.ts prerequisiteOf, lib/mainindex.ts freshMainIndex passed in. */
+const miss = (s, paths, now, extra = {}) => missingPrerequisites(s, paths, now, { prerequisiteOf, fresh: () => freshMainIndex(s, now), ...extra });
+const kinds = { "unf": true, "Erdos1.erdos_1": false };
+const needsStatement = async (id) => kinds[id] ?? null;
+
+test("missing prerequisites: steps and unformalized problems whose prerequisite is nowhere; everything else let through", async () => {
+  const now = new Date();
+  const paths = ["proofs/a.R1.H1.lean", "proofs/b.R2.H1.lean", "proofs/c.R3.H2.lean", "proofs/d.R1.H1.lean", "reductions/d.R1.lean",
+    "proofs/unf.lean", "proofs/Erdos1.erdos_1.lean", "proofs/unknown.lean", "proofs/e.R1.H5.lean", "reductions/unf.R1.lean", "statements/s.lean"];
+  const s = prereqStore({ main: ["reductions/b.R2.lean"], live: ["reductions/c.R3.lean"] });
+  const out = await miss(s, paths, now, { needsStatement });
+  assert.deepEqual([...out], [["proofs/a.R1.H1.lean", "reductions/a.R1.lean"], ["proofs/unf.lean", "statements/unf.lean"]]);
+  // without the catalogue, only steps
+  assert.deepEqual([...(await miss(prereqStore(), paths, now))], [["proofs/a.R1.H1.lean", "reductions/a.R1.lean"],
+    ["proofs/b.R2.H1.lean", "reductions/b.R2.lean"], ["proofs/c.R3.H2.lean", "reductions/c.R3.lean"]]);
+  // the statement in the same submission
+  assert.deepEqual([...(await miss(prereqStore(), ["proofs/unf.lean", "statements/unf.lean"], now, { needsStatement }))], []);
+  // no candidate: not one read
+  const quiet = prereqStore();
+  assert.deepEqual([...(await miss(quiet, ["proofs/Erdos1.erdos_1.lean", "statements/x.lean", "reductions/x.R1.lean"], now))], []);
+  assert.deepEqual(quiet.calls, []);
+});
+
+test("missing prerequisites: fail open (no index, a stale or future one, a failed read, a store without the reads)", async () => {
+  const now = new Date(), p = ["proofs/a.R1.H1.lean"];
+  const at = (ms) => ({ commit: "c".repeat(40), syncedAt: new Date(now.getTime() - ms).toISOString() });
+  assert.equal((await miss(prereqStore({ index: at(MAIN_INDEX_MAX_AGE_MS - 1000) }), p, now)).size, 1);
+  assert.equal((await miss(prereqStore({ index: at(MAIN_INDEX_MAX_AGE_MS + 1000) }), p, now)).size, 0, "stale");
+  assert.equal((await miss(prereqStore({ index: at(-3_600_000) }), p, now)).size, 0, "from the future");
+  assert.equal((await miss(prereqStore({ index: { commit: "c", syncedAt: "garbage" } }), p, now)).size, 0, "unreadable time");
+  assert.equal((await miss(prereqStore({ index: null }), p, now)).size, 0, "no index");
+  assert.equal((await miss(prereqStore({ index: { ...at(1000), pending: "e".repeat(40) } }), p, now)).size, 0, "a sync in progress");
+  assert.equal((await missingPrerequisites(prereqStore(), p, now, { needsStatement })).size, 0, "a caller without prerequisiteOf and fresh");
+  assert.equal((await miss(prereqStore({ fail: true }), p, now)).size, 0, "a read failed");
+  assert.equal((await miss(new MemStore(), p, now)).size, 0, "no index reads");
+  const boom = { ...prereqStore(), async livePaths() { throw new Error("d1"); } };
+  assert.equal((await miss(boom, p, now)).size, 0, "the queue unreadable");
+  const badCat = async () => { throw new Error("catalogue"); };
+  assert.equal((await miss(prereqStore(), ["proofs/unf.lean"], now, { needsStatement: badCat })).size, 0, "the catalogue unreadable");
+});
+
+test("the door (live): a proof whose prerequisite is nowhere is not receipted; queued, landed or rejected prerequisites at the site", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const s = new D1SubmitStore(d1(db));
+  const main = new Set(["reductions/m.R1.lean"]);
+  // (the main index's reads, stubbed: D1SubmitStore has them, lib/mainindex.ts)
+  s.mainIndex = async () => ({ commit: "c".repeat(40), syncedAt: new Date().toISOString() });
+  s.mainFiles = async (paths) => new Map(paths.filter((p) => main.has(p)).map((p) => [p, { blob: "b", normLen: 1, addedAt: "" }]));
+  const live = { live: true, prereq: { needsStatement, prerequisiteOf, fresh: () => freshMainIndex(s, new Date()) } };
+  // bob's reduction q.R1 is queued, r.R1 will be rejected
+  const q = await acceptSubmission(s, lookup, await body("bob", { "reductions/q.R1.lean": "q", "reductions/r.R1.lean": "r" }, OTHER.key), new Date(), live);
+  assert.equal(q.receipts.length, 2);
+  const [, rr] = await s.claim(10, 8e6, "claimprereq", 3600, new Date(), new Date(Date.now() + 60_000).toISOString());
+  await s.report("claimprereq", [{ seq: rr.seq, outcome: "rejected", reason: "x" }], new Date());
+  assert.deepEqual([...(await s.livePaths(["reductions/q.R1.lean", "reductions/r.R1.lean", "reductions/none.R1.lean"]))], ["reductions/q.R1.lean"]);
+  const files = { "proofs/m.R1.H1.lean": "m", "proofs/q.R1.H1.lean": "q1", "proofs/r.R1.H1.lean": "r1", "proofs/z.R1.H1.lean": "z1",
+    "proofs/unf.lean": "u", "proofs/Erdos1.erdos_1.lean": "e", "proofs/w.R1.H1.lean": "w1", "reductions/w.R1.lean": "w" };
+  const out = await acceptSubmission(s, lookup, await body("alice", files), new Date(), live);
+  assert.equal(out.ok, true, JSON.stringify(out));
+  assert.deepEqual(out.receipts.map((r) => r.path).sort(), ["proofs/Erdos1.erdos_1.lean", "proofs/m.R1.H1.lean", "proofs/q.R1.H1.lean", "proofs/w.R1.H1.lean", "reductions/w.R1.lean"]);
+  assert.deepEqual(out.rejected, [
+    { path: "proofs/r.R1.H1.lean", reason: "missing_prerequisite", prerequisite: "reductions/r.R1.lean" },
+    { path: "proofs/unf.lean", reason: "missing_prerequisite", prerequisite: "statements/unf.lean" },
+    { path: "proofs/z.R1.H1.lean", reason: "missing_prerequisite", prerequisite: "reductions/z.R1.lean" },
+  ]);
+  assert.equal(count(db, "SELECT COUNT(*) AS n FROM sub_receipts WHERE path IN ('proofs/r.R1.H1.lean', 'proofs/unf.lean', 'proofs/z.R1.H1.lean')"), 0);
+  // shadow: nothing lands from the site, nothing refused; and without the index, live refuses nothing either
+  const sh = await acceptSubmission(s, lookup, await body("alice", { "proofs/z.R1.H1.lean": "z1" }), new Date(), { prereq: live.prereq });
+  assert.equal(sh.receipts.length, 1);
+  s.mainIndex = async () => null;
+  const off = await acceptSubmission(s, lookup, await body("alice", { "proofs/z.R1.H1.lean": "z1" }), new Date(), live);
+  assert.deepEqual([off.receipts.length, off.rejected], [1, []]);
 });
