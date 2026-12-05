@@ -4,7 +4,8 @@ import { getPrList } from "@/lib/submissions";
 import { cachedJSON } from "@/lib/edgecache";
 import { EARLIEST_TTL, PATH_SHAPE_RE, HANDLE_RE, QUEUE_BODY_MAX, earliestCacheKey, earliestView, parseCredits, parseResults, readLimited, restoreGate } from "@/lib/submitcore";
 import { submitLive, submitRestoreGuard, submitStore } from "@/lib/submitenv";
-import { mainStateAction, mainSyncAction } from "@/lib/mainindex";
+import { isShorter, mainStateAction, mainSyncAction, normLen } from "@/lib/mainindex";
+import { purgeAfterSync } from "@/lib/mainpurge";
 
 /** A receipt is claimed only once the merger's list of open pull requests is this much newer than it: the batch job then
  * sees every pull request opened before the receipt (the filing order between the two; the listing takes minutes). */
@@ -57,7 +58,9 @@ async function get(req: Request) {
  *   main_sync {commit, base, expect?, expectSync?, syncId, seq, observedAt, added: [{path, blob, normLen, addedAt|null}],
  *          removed: [path], reset?, more?}: one chunk of a sync of the site's index of main from base (the
  *          commit it records; null: a full load) to commit, at most MAIN_SYNC_MAX entries a call (more: further chunks
- *          follow); {ok, result: ok|base_mismatch, state} (tools/site_batch.sh main_sync, tools/main_sync.py)
+ *          follow); {ok, result: ok|base_mismatch, state, purged} (tools/site_batch.sh main_sync, tools/main_sync.py).
+ *          purged, after the last chunk: the queued receipts that can no longer land, rejected before any claim
+ *          (lib/mainpurge.ts; {error} when it failed, the sync kept)
  */
 async function post(req: Request) {
   const store = submitStore();
@@ -113,7 +116,9 @@ async function post(req: Request) {
     }
     case "main_sync": {
       // (whether or not the site is live: the index is main's, and only read by the door while it is fresh)
-      const r = await mainSyncAction(store, b, now);
+      // after the last chunk: the queue's purge (the receipts at this chunk's added paths, and a window of the rest)
+      const r = await mainSyncAction(store, b, now,
+        (m) => purgeAfterSync(store, { commit: m.commit, paths: m.added.map((a) => a.path) }, now, { normLen, isShorter }));
       return json(r.body, r.status);
     }
     default:

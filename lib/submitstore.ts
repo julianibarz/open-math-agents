@@ -5,7 +5,7 @@
  */
 import type { MainFile, MainIndexStore, MainSnapshot, MainSyncRequest, MainSyncResult, MainSyncState } from "@/lib/mainindex";
 import type {
-  Blob, CommitLimits, CreditReceipt, CreditState, Hold, QueueFile, QueueResult, QueueStore, Receipt, ReserveLimits, ReserveResult,
+  Blob, CommitLimits, CreditReceipt, CreditState, Hold, OnMainReason, PurgeResult, QueueFile, QueueResult, QueueStore, Receipt, ReserveLimits, ReserveResult,
   SubmissionRow, SubmitStore,
 } from "@/lib/submitcore";
 
@@ -853,6 +853,103 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     return this.db.prepare(
       "DELETE FROM sub_taken WHERE seq = ?1 AND EXISTS (SELECT 1 FROM sub_queue WHERE seq = ?1 AND state = 'rejected')",
     ).bind(seq);
+  }
+  /**
+   * The purge after a main sync (POST /api/queue {action: "main_sync"}, once the store took it: mainSync "ok"): queued
+   * receipts that can no longer land are rejected here, before any claim, instead of costing a claim slot and the
+   * batch job's pre-checks only to be rejected there. The batch job's own rules (tools/site_batch.sh "before the checks",
+   * tools/batch_check.sh "Already on main?"), on the site's copy of main (main_files):
+   *   - a statements/ or reductions/ path on main, or any path whose bytes on main are the receipt's: already_on_main;
+   *   - a proofs/ path on main whose proof is not at least 5% and 20 characters shorter than main's, comments and
+   *     spaces not counted (tools/prooflen.py, the same normalization as main_files.norm_len: o.normLen and the rule
+   *     o.shorter, lib/mainindex.ts normLen and isShorter, passed in): not_shorter.
+   * The same reasons as the door's refusals (receipt(): already_on_main, not_shorter), then the batch job's wording.
+   * A rejection here is the lane's (report, "rejected"): state rejected, the reason, its path claim given up (release),
+   * one transaction per call; no credit (nothing landed) and no attempt counted. The batch job stays the authority: it
+   * still checks everything it claims. FAIL OPEN, a receipt is left queued whenever this is not sure:
+   *   - only state 'queued' (never one a claim holds, even with its lease run out: that claim's push may have landed);
+   *   - never one whose claims ever lapsed (sub_lapses), nor one ever claimed (sub_claim_files) whose bytes are main's:
+   *     its own landing may be on main, which the next claim recognises as "landed earlier" (and credits);
+   *   - a proof whose main length is unknown (norm_len NULL) is left to the batch job;
+   *   - a path not in main_files is left as it is (a partial index, a chunked load under way, only purges less).
+   * (Left over: a receipt released from quarantine, whose lapses were forgotten, that landed during a lapsed claim and
+   * was then replaced on main by a shorter proof, would be rejected here as not_shorter; it needs a lapsed landing, a
+   * quarantine, a release and a replacement, in that order.)
+   * Bounded (D1): the receipts at the paths this sync added (`paths`, the sync's chunk: at most a few thousand, read by
+   * sub_receipts_path), and a window of `scan` queued receipts after a cursor kept in sub_meta ('purge_after'; back to
+   * the start once it reaches the end), so the whole queue is swept a window per sync; at most `limit` rejections a
+   * call (the cursor stops at the last receipt decided, so the rest are found next time).
+   */
+  async purgeDead(now: Date, o: { normLen: (src: string) => number; shorter: (cur: number, next: number) => boolean; paths?: string[]; commit?: string; limit?: number; scan?: number }): Promise<PurgeResult> {
+    await this.init();
+    const limit = Math.max(1, o.limit ?? 200), scan = Math.max(1, o.scan ?? 2000);
+    const cand = new Set<number>();
+    const paths = [...new Set(o.paths ?? [])];
+    for (let i = 0; i < paths.length && cand.size < scan; i += 90) {
+      const chunk = paths.slice(i, i + 90);
+      const r = await this.db.prepare(
+        `SELECT q.seq FROM sub_receipts r JOIN sub_queue q ON q.seq = r.seq WHERE r.path IN (${chunk.map(() => "?").join(",")}) AND q.state = 'queued' LIMIT ?`,
+      ).bind(...chunk, scan).all<{ seq: number }>();
+      for (const x of r.results) cand.add(Number(x.seq));
+    }
+    const after = Number((await this.db.prepare("SELECT v FROM sub_meta WHERE k = 'purge_after'").first<{ v: string }>())?.v ?? 0) || 0;
+    const win = (await this.db.prepare("SELECT seq FROM sub_queue WHERE state = 'queued' AND seq > ? ORDER BY seq LIMIT ?")
+      .bind(after, scan).all<{ seq: number }>()).results.map((x) => Number(x.seq));
+    for (const s of win) cand.add(s);
+    type Hit = { seq: number; path: string; git_blob: string; main_blob: string; norm_len: number | null; lapsed: number; claimed: number; content: string | null };
+    const hits: Hit[] = [];
+    const all = [...cand];
+    for (let i = 0; i < all.length; i += 90) {
+      const chunk = all.slice(i, i + 90);
+      // (the content only for a proof that differs from main's: the only case that needs its length)
+      const r = await this.db.prepare(
+        `SELECT q.seq, r.path, r.git_blob, m.blob AS main_blob, m.norm_len,
+           EXISTS (SELECT 1 FROM sub_lapses l WHERE l.seq = q.seq) AS lapsed, EXISTS (SELECT 1 FROM sub_claim_files cf WHERE cf.seq = q.seq) AS claimed,
+           CASE WHEN r.path LIKE 'proofs/%' AND m.blob != r.git_blob AND m.norm_len IS NOT NULL
+             THEN (SELECT b.content FROM sub_blobs b WHERE b.sha256 = r.sha256) END AS content
+         FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq JOIN main_files m ON m.path = r.path
+         WHERE q.seq IN (${chunk.map(() => "?").join(",")}) AND q.state = 'queued'`,
+      ).bind(...chunk).all<Hit>();
+      hits.push(...r.results);
+    }
+    hits.sort((a, b) => Number(a.seq) - Number(b.seq));
+    const at = o.commit ? ` (main at ${o.commit.slice(0, 12)})` : "";
+    const dead: { seq: number; code: OnMainReason; reason: string }[] = [];
+    let stop: number | null = null;   // the last receipt decided, when the limit cut the window short
+    for (const h of hits) {
+      if (dead.length >= limit) break;
+      const seq = Number(h.seq), same = h.main_blob === h.git_blob;
+      if (Number(h.lapsed) || (same && Number(h.claimed))) continue;   // its own landing may be on main
+      if (same || !h.path.startsWith("proofs/")) {
+        dead.push({ seq, code: "already_on_main", reason: `already_on_main: already on main: ${h.path}${at} (someone else's was merged first, or the same file); rejected before any check; take another problem` });
+      } else if (h.norm_len !== null && h.content !== null) {
+        const cur = Number(h.norm_len), mine = o.normLen(h.content);
+        if (o.shorter(cur, mine)) continue;   // a shorter proof: the batch job checks it (tools/prooflen.py shorter)
+        dead.push({ seq, code: "not_shorter", reason: `not_shorter: already proved: ${h.path} is on main${at}. A new proof replaces it only if it is at least 5% and 20 characters shorter, comments and spaces not counted (yours: ${mine}, current: ${cur}); otherwise take another problem` });
+      }
+      if (dead.length >= limit) stop = seq;
+    }
+    const nowIso = now.toISOString(), stmts: D1Stmt[] = [];
+    for (const d of dead) {
+      stmts.push(
+        this.db.prepare(
+          `UPDATE sub_queue SET state = 'rejected', reason = ?, claim = NULL, claim_until = NULL, retry_at = NULL, updated_at = ? WHERE seq = ? AND state = 'queued'`,
+        ).bind(d.reason.slice(0, 300), nowIso, d.seq),
+        this.release(d.seq),
+      );
+    }
+    // the cursor: past the window (or where the limit stopped), back to the start at the end of the queue
+    const next = stop !== null && win.length && stop < win[win.length - 1] ? stop : win.length < scan ? 0 : win[win.length - 1];
+    stmts.push(this.db.prepare("INSERT INTO sub_meta (k, v) VALUES ('purge_after', ?1) ON CONFLICT (k) DO UPDATE SET v = ?1").bind(String(next)));
+    const res = await this.db.batch(stmts);   // one transaction
+    const done = dead.filter((_, i) => changes(res[2 * i]) > 0);   // (a claim may have taken one meanwhile: left to it)
+    if (done.length) this.countsMem = null;
+    return {
+      rejected: done.map((d) => ({ seq: d.seq, reason: d.code })),
+      already_on_main: done.filter((d) => d.code === "already_on_main").length,
+      not_shorter: done.filter((d) => d.code === "not_shorter").length,
+      scanned: cand.size, cursor: next,
+    };
   }
   async credit(results: CreditState[], now: Date) {
     await this.init();

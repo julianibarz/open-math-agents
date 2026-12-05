@@ -823,7 +823,11 @@ export interface QueueStore {
   owed(now: Date, limit: number): Promise<CreditReceipt[]>;
   receiptForCredit(seq: number): Promise<CreditReceipt | null>;
   counts(): Promise<Record<string, number>>;
+  /** After a main sync: queued receipts that can no longer land (their path on main, a proof not shorter) rejected
+   * before any claim, a bounded number a call (lib/submitstore.ts purgeDead; lib/mainpurge.ts). */
+  purgeDead?(now: Date, o: { normLen: (src: string) => number; shorter: (cur: number, next: number) => boolean; paths?: string[]; commit?: string; limit?: number; scan?: number }): Promise<PurgeResult>;
 }
+export type PurgeResult = { rejected: { seq: number; reason: string }[]; already_on_main: number; not_shorter: number; scanned: number; cursor: number };
 /**
  * GET /api/queue?view=earliest: for each file, the earliest receipt not yet landed or rejected from another author (the
  * filing order the batch jobs keep); without an author (by=), the earliest and, as "other", the earliest from a handle

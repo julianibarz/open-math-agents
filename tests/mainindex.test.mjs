@@ -382,6 +382,15 @@ test("POST /api/queue main_state, main_sync: the batch workflow's token only; GE
   assert.equal(st, 200);
   assert.equal(ans.result, "ok"); assert.equal(ans.ok, true);
   assert.equal(ans.state.commit, C1); assert.equal(ans.state.pending, null);
+  // the last chunk of a sync runs the queue's purge (lib/mainpurge.ts): an empty queue, nothing purged
+  assert.deepEqual([ans.purged.rejected, ans.purged.already_on_main, ans.purged.not_shorter], [[], 0, 0]);
+  // a chunk with more to come: no purge yet (the index is not complete)
+  const [, part] = await post({ ...body, oidc: "good", commit: C2, expect: C1, syncId: "sync-part1", more: true });
+  assert.deepEqual([part.result, part.purged, part.state.pending], ["ok", undefined, C2]);
+  const [, last] = await post({ ...body, oidc: "good", commit: C2, syncId: "sync-part1", seq: 2, reset: false });   // its last chunk
+  assert.deepEqual([last.result, last.state.commit, Array.isArray(last.purged.rejected)], ["ok", C2, true]);
+  const [, back] = await post({ ...body, oidc: "good", expect: C2, syncId: "sync-back1" });   // a full load back to C1 for what follows
+  assert.equal(back.state.commit, C1);
   const [, mis] = await post({ ...body, oidc: "good", commit: C3, base: C2, reset: false, syncId: "sync-route2" });
   assert.deepEqual([mis.ok, mis.result, mis.state.commit], [false, "base_mismatch", C1]);
   assert.equal((await post({ action: "main_state", oidc: "good" }))[1].state.commit, C1);

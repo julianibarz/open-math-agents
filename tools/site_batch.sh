@@ -213,7 +213,7 @@ ms_refetch() {
   obs=$s
 }
 main_sync() {  # $1: delta (a claim run: never a full load) | full (--main-sync)
-  local mode=$1 round st R P PA OBS SID SSEQ pa C obs rel base expect esync eseq n k ans res sid s fetched=0 f full_min idx bf
+  local mode=$1 round st R P PA OBS SID SSEQ pa C obs rel base expect esync eseq n k ans="" res sid s fetched=0 f full_min idx bf pg
   full_min=${SITE_MAIN_SYNC_FULL_MIN:-300}; [[ $full_min =~ ^[0-9]+$ ]] || full_min=300
   rm -rf "${MS_DIR:?}"; mkdir -p "$MS_DIR" || return 1
   C=$("${G[@]}" rev-parse --verify -q "$MAIN_REF") || return 1; obs=$MAIN_OBSERVED
@@ -308,7 +308,9 @@ main_sync() {  # $1: delta (a claim run: never a full load) | full (--main-sync)
       if [[ $res == base_mismatch && $k == 1 ]]; then log "main index: the site's record moved: read again"; continue 2; fi
       log "main index: chunk $k of $n answered ${res:-nothing}"; return 1
     done
-    log "main index: ${C:0:12} ($([[ $base == - ]] && echo "full load" || echo "from ${base:0:12}"), $n call(s))"
+    # (purged: the queued receipts the site rejected after the last chunk as on main, app/api/queue main_sync)
+    pg=$(jq -r '.purged | if type == "object" and (.rejected | type) == "array" then ", \(.rejected | length) queued receipt(s) purged" elif type == "object" and .error then ", purge failed: \(.error)" else "" end' <<< "$ans" 2>/dev/null) || pg=
+    log "main index: ${C:0:12} ($([[ $base == - ]] && echo "full load" || echo "from ${base:0:12}"), $n call(s))$pg"
     return 0
   done
   log "main index: the site's record moved three times meanwhile; next run"; return 1
