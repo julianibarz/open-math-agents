@@ -1213,6 +1213,13 @@ test("the queue: fair share, one handle's bulk dump (over the 200 oldest) does n
   assert.equal(next.length, 20);
   assert.ok(next.every((f) => f.handle === "bulky"));
   assert.ok(c.concat(d).every((q) => db.prepare("SELECT state FROM sub_queue WHERE seq = ?").get(q).state === "landed"));
+  // two bulk handles: an equal split, so the claim still fills (CLAIM_SHARE alone would leave half of it empty)
+  keysOf.other2 = OTHER.pub;
+  await bulk(db, s, "other2", 40, H(-4), "o2");
+  await s.report("claimfair02", next.map((f) => ({ seq: f.seq, outcome: "landed", sha: "e".repeat(40) })), t0);
+  const two = await s.claim(40, 8e6, "claimfair03", 3600, t0, FAR);
+  assert.equal(two.length, 40);
+  assert.deepEqual([two.filter((f) => f.handle === "bulky").length, two.filter((f) => f.handle === "other2").length], [20, 20]);
 });
 
 test("the queue: waste rate, a handle whose Lean/lint errors are over 90% of 50 decided files in 7 days goes to the back for 72 hours", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
@@ -1225,14 +1232,16 @@ test("the queue: waste rate, a handle whose Lean/lint errors are over 90% of 50 
     "lint: forbidden: 'native_decide'", "lint: no double-quote characters (string literals) allowed; x has no Lean statement yet: send statements/x.lean first (it must be reviewed and merged)",
     // the file's text cannot fake an exempt error: an attribute quoting one is still two errors
     "lint: attribute @[x; must contain exactly one `theorem OMA.solution : P := ...`] not allowed (only @[simp], @[local simp])",
-    "lint: must contain exactly one `theorem OMA.solution : P := ...` or `theorem OMA.disproof : ¬ (P) := ...`, and no other mention of them; forbidden: 'sorry'"])
+    "lint: must contain exactly one `theorem OMA.solution : P := ...` or `theorem OMA.disproof : ¬ (P) := ...`, and no other mention of them; forbidden: 'sorry'",
+    // a missing or duplicate theorem gives the same message as a changed statement: counted
+    "lint: must contain exactly one `theorem OMA.solution : P := ...` or `theorem OMA.disproof : ¬ (P) := ...`, and no other mention of them"])
     assert.ok(isWaste(r), r);
   for (const r of ["timeout: over 30 minutes", "does not compile (exit 137)", "no axiom report for OMA.solution", "", "already proved: proofs/x.lean is on main. A new proof ...",
     "not a submission path", "lint: x has no Lean statement yet: send statements/x.lean first (it must be reviewed and merged)",
     "lint: a step needs its reduction merged first: wait for reductions/x.R1.lean on main before filing proofs/x.R1.H1.lean; forbidden: 'sorry'",
     "lint: unknown problem or step id x.R9",
-    "lint: must contain exactly one `theorem OMA.solution : P := ...` or `theorem OMA.disproof : ¬ (P) := ...`, and no other mention of them",
-    "lint: must contain exactly one `theorem OMA.solution : a very long statement that was cut off at three hundred chara",
+    // cut off at the batch job's 300 characters
+    `lint: ${"x".repeat(200)} has no Lean statement yet: send statements/${"x".repeat(80)}`,
     "filed early: received before its prerequisite statements/x.lean was on main; send it again now that it is",
     "already on main", "already on main: proofs/x.lean (someone else's was merged first); take another problem",
     `the checks failed ${MAX_ATTEMPTS} times: checker produced no verdict (exit 137)`, "x (kept since 2026-12-01T00:00:00Z, not landed within 96 hours: rejected, so it holds no place; send it again)"])
@@ -1247,8 +1256,9 @@ test("the queue: waste rate, a handle whose Lean/lint errors are over 90% of 50 
   await s.report("claimwaste1", m.slice(0, 52).map(verdict), H(-9));
   let w = await s.waste("Mallory", H(-9));
   assert.deepEqual([w.decided, w.wasted, w.deprioritized], [46, 42, false]);
-  // a retried report (a later request) counts nothing twice
-  await s.report("claimwaste1", m.slice(0, 52).map(verdict), new Date(H(-9).getTime() + 5000));
+  // a retried report (even at the same instant), or a file twice in one report, counts nothing twice
+  await s.report("claimwaste1", m.slice(0, 52).map(verdict), H(-9));
+  await s.report("claimwaste1", [verdict(m[20], 20), verdict(m[20], 20)], H(-9));
   assert.equal((await s.waste("mallory", H(-9))).decided, 46);
   await s.report("claimwaste1", m.slice(52).map((q, i) => verdict(q, 52 + i)), H(-9));
   w = await s.waste("mallory", H(-9));
