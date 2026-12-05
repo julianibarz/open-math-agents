@@ -1295,6 +1295,30 @@ test("the queue: waste rate, a handle whose Lean/lint errors are over 90% of 50 
   assert.ok(e2.length === 1);
 });
 
+test("the queue: waste rate, a landing never starts a penalty; with only penalized handles waiting, the refused share holds", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const s = new D1SubmitStore(d1(db));
+  const t0 = new Date(), H = (h) => new Date(t0.getTime() + h * 3600_000);
+  for (const h of ["zed", "pa", "pb"]) keysOf[h] = OTHER.pub;
+  const z = await bulk(db, s, "zed", 51, H(-3).toISOString(), "zd");
+  await s.claim(100, 8e6, "claimzed1", 3600, H(-2), FAR);
+  await s.report("claimzed1", z.slice(0, 49).map((q) => ({ seq: q, outcome: "rejected", reason: "does not compile" })), H(-2));
+  await s.report("claimzed1", [{ seq: z[49], outcome: "landed", sha: "e".repeat(40) }], H(-2));
+  assert.equal((await s.waste("zed", H(-2))).deprioritized, false, "the 50th decision is a landing: no penalty");
+  await s.report("claimzed1", [{ seq: z[50], outcome: "rejected", reason: "does not compile" }], H(-2));
+  assert.equal((await s.waste("zed", H(-2))).deprioritized, true);
+  // pa (clean files) and pb (refused files: kept lately), both penalized, nobody else waiting: pb takes at most the
+  // refused share (CLAIM_SHARE) while pa's clean files wait
+  const pa = await bulk(db, s, "pa", 100, H(-1).toISOString(), "pa"), pb = await bulk(db, s, "pb", 100, H(-1).toISOString(), "pb");
+  for (const q of pb) db.prepare("INSERT INTO sub_keeps (seq, n, since, last_at, kept, first_at) VALUES (?, 0, ?, ?, 1, ?)").run(q, t0.toISOString(), t0.toISOString(), t0.toISOString());
+  for (const h of ["pa", "pb"]) db.prepare("INSERT INTO sub_waste (handle, until, rate, decided, wasted, penalized_at) VALUES (?, ?, 1, 50, 50, ?)").run(h, H(72).toISOString(), t0.toISOString());
+  const got = await s.claim(100, 8e6, "claimpen1", 3600, t0, FAR);
+  const b = got.filter((f) => f.handle === "pb").length;
+  assert.ok(b <= 25, `pb took ${b}`);
+  assert.ok(got.filter((f) => f.handle === "pa").length >= 50);
+  assert.ok(pa.length === 100);
+});
+
 // --- door storage: what a submission may add is reserved before anything is written; files only with their receipts ----
 const count = (db, sql, ...a) => Number(db.prepare(sql).get(...a).n);
 const seedHour = (db, handle, n, at = new Date().toISOString()) => {

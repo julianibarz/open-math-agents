@@ -554,12 +554,14 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
       // one author's share: CLAIM_SHARE, or an equal split when fewer authors wait (two: half each), so the claim fills
       const authorCap = Math.max(cap, Math.ceil(n / Math.max(authors.size, 1)));
       const freshSince = Math.min(...live.filter((g) => !Number(g.ever)).map((g) => Date.parse(g.received)), Infinity);
-      // the starvation guard (CLAIM_STARVE_*, above): the oldest starved submission (ever kept), whatever its size, not
+      // the starvation guard (CLAIM_STARVE_*, above), only for a claim that has taken nothing yet (so its slot is never
+      // spent on a submission that cannot be first): the oldest starved submission (ever kept; a penalized handle's
+      // after every other's), whatever its size, not
       // behind a fresh submission that has waited longer (unless its first keep is CLAIM_STARVE_OVERDUE_HOURS old), goes
       // first; one a claim, once an interval across all claims
       let order = cand.results, starvedSub = "", slot: string | null = null;
-      const sv = starvedTaken ? undefined : cand.results.filter((g) => Number(g.starved) > 0 && !(othersWait && Number(g.penalized) && Date.parse(String(g.first_keep)) > overdue) && (!(freshSince < Date.parse(g.last_keep)) || Date.parse(String(g.first_keep)) <= overdue))
-        .sort((x, y) => Number(x.first) - Number(y.first))[0];
+      const sv = starvedTaken || got > 0 ? undefined : cand.results.filter((g) => Number(g.starved) > 0 && !(othersWait && Number(g.penalized) && Date.parse(String(g.first_keep)) > overdue) && (!(freshSince < Date.parse(g.last_keep)) || Date.parse(String(g.first_keep)) <= overdue))
+        .sort((x, y) => Number(x.penalized) - Number(y.penalized) || Number(x.first) - Number(y.first))[0];
       if (sv && (slot = await this.starveSlot(now)) !== null) { starvedSub = sv.submission; starvedTaken = true; order = [sv, ...cand.results.filter((g) => g !== sv)]; }
       let progressed = false;
       for (const g of order) {
@@ -580,7 +582,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
              attempts = attempts + (CASE WHEN state = 'queued' THEN 1 ELSE 0 END), updated_at = ?1
            WHERE submission = ?5 AND seq IN (SELECT q.seq FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq WHERE q.submission = ?5 AND ${claimable})`,
         ).bind(nowIso, receivedBefore, claim, until, g.submission).run());
-        if (took) { got += took; bytes += Number(g.size); progressed = true; per.set(h, (per.get(h) ?? 0) + took); if (failed && !Number(g.penalized)) refusedTaken += took; }
+        if (took) { got += took; bytes += Number(g.size); progressed = true; per.set(h, (per.get(h) ?? 0) + took); if (failed && (!othersWait || !Number(g.penalized))) refusedTaken += took; }
         if (starved && !took && slot !== null) await this.starveRefund(slot);   // the slot is spent only on a claim that took it
         if (alone && took) { solo = true; break; }   // nothing else in this claim
       }
@@ -787,7 +789,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
    * The statements that count one decided file of the receipt's handle (WASTE_*), to run in the transaction that decides
    * it, right BEFORE its update: they count only a receipt this claim still holds (state 'claimed'), which that update
    * then decides, so a retried report, or the same file twice in one, counts nothing. Its hour counted; the handle's hours older than the window
-   * dropped; and when the window (since the latest penalty's hour) holds WASTE_MIN_DECIDED decided with more than
+   * dropped; and when a wasted file brings the window (since the latest penalty's hour) to WASTE_MIN_DECIDED decided with more than
    * WASTE_RATE of them wasted, the handle is deprioritized for WASTE_PENALTY_HOURS from now (a new window: only hours
    * after this one count for the next). Reads at most the window's hours of that handle.
    */
@@ -808,10 +810,10 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
         `INSERT INTO sub_waste (handle, until, rate, decided, wasted, penalized_at)
            SELECT h, ?2, CAST(w AS REAL) / d, d, w, ?3 FROM (SELECT ${handle} AS h, SUM(decided) AS d, SUM(wasted) AS w FROM sub_waste_hours
              WHERE handle = ${handle} AND hour > ?6 AND hour > COALESCE((SELECT substr(penalized_at, 1, 13) FROM sub_waste WHERE handle = ${handle}), ''))
-           WHERE h IS NOT NULL AND d >= ?4 AND w > d * ?5 AND EXISTS (SELECT 1 FROM sub_queue WHERE seq = ?1 AND state = 'claimed' AND claim = ?7)
+           WHERE ?8 = 1 AND h IS NOT NULL AND d >= ?4 AND w > d * ?5 AND EXISTS (SELECT 1 FROM sub_queue WHERE seq = ?1 AND state = 'claimed' AND claim = ?7)
          ON CONFLICT (handle) DO UPDATE SET until = excluded.until, rate = excluded.rate, decided = excluded.decided,
            wasted = excluded.wasted, penalized_at = excluded.penalized_at`,
-      ).bind(seq, until, nowIso, WASTE_MIN_DECIDED, WASTE_RATE, cut, claim),
+      ).bind(seq, until, nowIso, WASTE_MIN_DECIDED, WASTE_RATE, cut, claim, wasted ? 1 : 0),
     ];
   }
   /**
