@@ -477,10 +477,13 @@ open(sys.argv[3], "w").write(o["submission"])
 # ("identical_to_a_queued_receipt") is not taken yet: that receipt may still be rejected, which frees the file, so it
 # waits here and is sent again later (site.later: path and receipt). The site counts only live receipts that are queued
 # or landed: a shadow-mode receipt, or a rejected one, takes nothing (sent again, a file the site rejected gets a new
-# receipt). Anything else (no answer for it) goes by pull request.
+# receipt). Turned away for good, not sent again and not by pull request (the batch job and the check of a pull request would
+# reject it the same way): "already_on_main" (main has that path: the same bytes, or a statement or reduction) and
+# "not_shorter" (a proof on main that yours is not 5% and 20 characters shorter than). Anything else (no answer for it)
+# goes by pull request.
 sent = [l.split("\t")[0] for l in open(sys.argv[4], encoding="utf-8") if l.strip()]
 rej = o.get("rejected", [])
-done = {r["path"] for r in o.get("receipts", [])} | {r["path"] for r in rej if r.get("reason") in ("identical_to_an_earlier_receipt", "already_received")}
+done = {r["path"] for r in o.get("receipts", [])} | {r["path"] for r in rej if r.get("reason") in ("identical_to_an_earlier_receipt", "already_received", "already_on_main", "not_shorter")}
 later = {r["path"]: r.get("receipt", "") for r in rej if r.get("reason") == "identical_to_a_queued_receipt" and r["path"] not in done}
 open(sys.argv[5], "w", encoding="utf-8").write("".join(p + "\n" for p in sent if p not in done and p not in later))
 open(sys.argv[6], "w", encoding="utf-8").write("".join("%s\t%s\n" % (p, later[p]) for p in sent if p in later))

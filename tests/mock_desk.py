@@ -134,6 +134,10 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, {"ok": True, "mode": "live", "submission": "a" * 24,
                     "receipts": [{"seq": i + 2, "path": p, "sha256": "0" * 64, "entryHash": "1" * 64} for i, p in enumerate(paths[1:])],
                     "rejected": [{"path": paths[0], "reason": "already_received", "receipt": 1}]})
+            if mode == "live-onmain":   # the first file is on main already, the second a proof not shorter: dropped, no pull request
+                return self.send(200, {"ok": True, "mode": "live", "submission": "a" * 24,
+                    "receipts": [{"seq": i + 2, "path": p, "sha256": "0" * 64, "entryHash": "1" * 64} for i, p in enumerate(paths[2:])],
+                    "rejected": [{"path": paths[0], "reason": "already_on_main"}, {"path": paths[1], "reason": "not_shorter"}]})
             if mode == "live-queued":   # the first file: identical to another author's receipt that is only queued
                 return self.send(200, {"ok": True, "mode": "live", "submission": "a" * 24,
                     "receipts": [{"seq": i + 2, "path": p, "sha256": "0" * 64, "entryHash": "1" * 64} for i, p in enumerate(paths[1:])],

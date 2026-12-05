@@ -13,6 +13,7 @@ import {
   readLimited, QUEUE_BODY_MAX, parseRestoreGuard, restoreGate, checkpointState, restoreGuardReader, GUARD_KEYS, GUARD_TTL_MS, GUARD_STALE_MS,
   kvSeqMark, SEQ_MARK_KEY, earliestCacheKey, EARLIEST_TTL,
 } from "../lib/submitcore.ts";
+import { isShorter } from "../lib/mainindex.ts";
 import { D1SubmitStore, KEEP_HOURS, KEEP_LONE_HOURS, KEEP_MAX, KEEP_MAX_HOURS, MAX_ATTEMPTS, LAPSES_ALONE, LAPSES_ALONE_MAX } from "../lib/submitstore.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "oma-submit-"));
@@ -208,6 +209,100 @@ test("the door: the restore guard (closed, or a checkpoint the log does not hold
   assert.equal(s.receipts[1].seq, 2);
   assert.equal(s.receipts[1].prevHash, cp.hash);
   assert.equal(await verifyChain(s.receipts), true);
+});
+
+// main as the site's index knows it (opts.main, lib/mainindex.ts): files that cannot land are refused at the door
+const squeeze = (src) => [...src.replace(/\s+/gu, "")].length;   // a stand-in for normLen (tools/prooflen.py, lib/mainindex.ts)
+async function mainOf(files, { normLen = squeeze } = {}) {   // path -> content on main
+  const on = new Map();
+  for (const [p, c] of Object.entries(files)) on.set(p, { blob: await gitBlobId(enc.encode(c)), normLen: c === null ? null : normLen(c) });
+  const asked = [];
+  return { asked, view: async () => ({ files: async (paths) => { asked.push(...paths); return new Map(paths.filter((p) => on.has(p)).map((p) => [p, on.get(p)])); }, normLen, isShorter }) };
+}
+test("the door: a file on main that cannot land is refused (already_on_main, not_shorter); a shorter proof and new paths are receipted", async () => {
+  const s = new MemStore();
+  const old = "theorem p : True := by\n  " + "simp only [and_self]; ".repeat(20) + "trivial\n";   // 22 + 20*19 + 7 = 409 counted
+  const main = await mainOf({
+    "statements/a.lean": "theorem sa : Prop := True\n", "reductions/a.R1.lean": "theorem r : True := trivial\n",
+    "proofs/same.lean": old, "proofs/long.lean": old, "proofs/short.lean": old,
+  });
+  const files = {
+    "statements/a.lean": "theorem sa : Prop := True -- reworded\n",          // a statement is never replaced
+    "reductions/a.R1.lean": "theorem r : True := by trivial\n",               // nor a reduction
+    "proofs/same.lean": old,                                                  // the same bytes
+    "proofs/long.lean": old.replace("trivial\n", "trivial -- shorter only in comments and spaces\n").replace(/; /g, ";  "),
+    "proofs/short.lean": "theorem p : True := by\n  " + "simp only [and_self]; ".repeat(18) + "trivial\n",   // 371: 9.3%, 38 shorter
+    "proofs/new.lean": "theorem n : True := trivial\n",                      // not on main
+  };
+  const r = await acceptSubmission(s, lookup, await body("alice", files), new Date(), { live: true, main: main.view });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(r.rejected.map((x) => [x.path, x.reason]).sort(), [
+    ["proofs/long.lean", "not_shorter"], ["proofs/same.lean", "already_on_main"], ["reductions/a.R1.lean", "already_on_main"], ["statements/a.lean", "already_on_main"],
+  ]);
+  assert.ok(r.rejected.every((x) => x.receipt === undefined));
+  assert.deepEqual(r.receipts.map((x) => x.path).sort(), ["proofs/new.lean", "proofs/short.lean"]);
+  assert.equal(s.subs[0].accepted, 2);
+  assert.deepEqual(s.subs[0].rejected.map((x) => x.reason).sort(), ["already_on_main", "already_on_main", "already_on_main", "not_shorter"]);
+  assert.deepEqual([...new Set(main.asked)].sort(), Object.keys(files).sort());   // one read for the submission's paths
+  // nothing of a refused file is stored (only the receipted files' bytes)
+  assert.equal(s.blobs.size, 2);
+});
+
+test("the door's on-main check fails open: no index, a stale or unreadable one, a path it does not list, an unknown length", async () => {
+  const files = { "statements/b.lean": "theorem sb : Prop := True\n", "proofs/b.lean": "theorem b : True := trivial\n" };
+  const onMain = { "statements/b.lean": "theorem sb : Prop := False\n", "proofs/b.lean": "theorem b : True := by\n  trivial\n" };
+  const views = {
+    none: undefined,
+    absent: async () => null,                                                      // no index, or older than MAIN_INDEX_MAX_AGE_MS
+    throws: async () => { throw new Error("no such table: main_sync"); },
+    filesThrow: async () => ({ files: async () => { throw new Error("D1 down"); }, normLen: squeeze, isShorter }),
+    normLenThrows: async () => ({ files: async (p) => new Map(p.map((x) => [x, { blob: "0".repeat(40), normLen: 1000 }])), normLen: () => { throw new Error("x"); } }),
+    unlisted: async () => ({ files: async () => new Map(), normLen: squeeze, isShorter }),
+  };
+  for (const [name, main] of Object.entries(views)) {
+    const s = new MemStore();
+    const r = await acceptSubmission(s, lookup, await body("alice", files), new Date(), { live: true, main });
+    assert.equal(r.ok, true, name);
+    assert.deepEqual(r.rejected, [], name);
+    assert.equal(r.receipts.length, 2, name);
+  }
+  // a proof on main whose length the index does not know: let through (the statement there is still refused)
+  const unknown = await mainOf({ ...onMain, "proofs/b.lean": null });
+  const r = await acceptSubmission(new MemStore(), lookup, await body("alice", files), new Date(), { live: true, main: unknown.view });
+  assert.deepEqual(r.rejected.map((x) => [x.path, x.reason]), [["statements/b.lean", "already_on_main"]]);
+  assert.deepEqual(r.receipts.map((x) => x.path), ["proofs/b.lean"]);
+});
+
+test("the door's on-main check and earlier receipts: your own or a landed one keeps its answer; a copy of a queued one cannot land either", async () => {
+  const s = new MemStore();
+  const f = { "statements/c.lean": "theorem sc : Prop := True\n" };
+  // alice's own live receipt first (main did not have it then)
+  const first = await acceptSubmission(s, lookup, await body("alice", f), new Date(), { live: true });
+  assert.equal(first.receipts.length, 1);
+  const main = await mainOf({ "statements/c.lean": "theorem sc : Prop := True -- someone else's\n" });
+  const own = await acceptSubmission(s, lookup, await body("alice", f), new Date(), { live: true, main: main.view });
+  assert.deepEqual(own.rejected, [{ path: "statements/c.lean", reason: "already_received", receipt: 1 }]);
+  // bob's copy of alice's queued receipt: identical_to_a_queued_receipt would have the client wait and send it again;
+  // the path is on main with other bytes, so that receipt cannot land and neither can this copy
+  const copy = await acceptSubmission(s, lookup, await body("bob", f, OTHER.key), new Date(), { live: true, main: main.view });
+  assert.deepEqual(copy.rejected, [{ path: "statements/c.lean", reason: "already_on_main" }]);
+  // landed: theirs for good, named
+  s.taken.set([...s.taken.keys()][0], { seq: 1, handle: "alice", landed: true });
+  const landed = await acceptSubmission(s, lookup, await body("bob", f, OTHER.key), new Date(), { live: true, main: (await mainOf(f)).view });
+  assert.deepEqual(landed.rejected, [{ path: "statements/c.lean", reason: "identical_to_an_earlier_receipt", receipt: 1 }]);
+});
+
+test("isShorter (lib/mainindex.ts) is tools/prooflen.py's shortest-proof rule (5% and 20 characters), value for value", async () => {
+  const pairs = [];
+  for (const old of [0, 1, 19, 20, 21, 100, 399, 400, 401, 420, 1000, 1234, 99999]) for (let d = -2; d <= 70; d++) pairs.push([old, old - d]);
+  for (let old = 380; old <= 460; old++) for (const d of [19, 20, 21, Math.ceil(old * 0.05) - 1, Math.ceil(old * 0.05), Math.ceil(old * 0.05) + 1]) pairs.push([old, old - d]);
+  const py = execFileSync("python3", ["-I", "-c",
+    "import json, sys; sys.path.insert(0, sys.argv[1]); import prooflen; print(json.dumps([prooflen.shorter(o, n) for o, n in json.load(sys.stdin)]))",
+    join(import.meta.dirname, "..", "tools")], { input: JSON.stringify(pairs), encoding: "utf8" });
+  assert.deepEqual(pairs.map(([o, n]) => isShorter(o, n)), JSON.parse(py));
+  assert.equal(isShorter(400, 380), true);    // exactly 5% and exactly 20
+  assert.equal(isShorter(400, 381), false);
+  assert.equal(isShorter(100, 81), false);    // 19% but 19 characters
 });
 
 // a DESK_KV stand-in: get(key, "text"); `fail` makes every read throw
