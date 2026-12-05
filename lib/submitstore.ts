@@ -89,8 +89,8 @@ export const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS sub_lapses (seq INTEGER PRIMARY KEY, n INTEGER NOT NULL, last_at TEXT NOT NULL)`,
   // The waste rate of each handle (lower case) (WASTE_*, below), a rolling window of hourly counts ("YYYY-MM-DDTHH",
   // UTC): its files decided (landed, or rejected for a real Lean or lint error: isWaste) in that hour, of them wasted
-  // (rejected so). Hours older than WASTE_WINDOW_DAYS are deleted with the handle's next decision; all of them when a
-  // penalty starts (a new window).
+  // (rejected so). Hours older than WASTE_WINDOW_DAYS are deleted with the handle's next decision; a penalty's window
+  // counts only the hours after the latest penalty's (sub_waste.penalized_at).
   `CREATE TABLE IF NOT EXISTS sub_waste_hours (handle TEXT NOT NULL, hour TEXT NOT NULL, decided INTEGER NOT NULL, wasted INTEGER NOT NULL,
      PRIMARY KEY (handle, hour)) WITHOUT ROWID`,
   // A handle's latest penalty: its submissions go to the back of the claims' order until `until`; rate, decided and
@@ -189,7 +189,7 @@ export const KEEP_RECENT_HOURS = 24, CLAIM_SHARE = 0.25, CLAIM_SHARE_MIN = 10, C
  * oldest: one handle with thousands of files waiting was the only author there and took whole claims).
  *
  * Waste rate: a handle whose files, over at least WASTE_MIN_DECIDED decided within the last WASTE_WINDOW_DAYS (a rolling
- * window), were rejected more than WASTE_RATE of the time for a real Lean or lint error (isWaste) goes to the back of
+ * window of hours, those since its latest penalty began only), were rejected more than WASTE_RATE of the time for a real Lean or lint error (isWaste) goes to the back of
  * the claim's order for WASTE_PENALTY_HOURS: its submissions are claimed only when no other handle's are claimable
  * (deprioritized, never dropped or rejected for it), and it sees that on its submissions (submission: "waste"). Decided:
  * landed, or rejected for such an error; nothing else counts at all (timeouts, faults, filed early, already on main,
@@ -198,24 +198,39 @@ export const KEEP_RECENT_HOURS = 24, CLAIM_SHARE = 0.25, CLAIM_SHARE_MIN = 10, C
  * again.
  */
 export const WASTE_MIN_DECIDED = 50, WASTE_RATE = 0.9, WASTE_PENALTY_HOURS = 72, WASTE_WINDOW_DAYS = 7;
-/** A Lean error, as tools/check.sh reports it (the batch job passes check.sh's reason on). Not "timeout: ...". */
-const LEAN_ERRORS = [/^does not compile\b/, /^compiler reported errors\b/, /^uses forbidden axioms\b/, /^no axiom report for\b/];
 /**
- * Lint errors (tools/lint.py, "lint: " + errors joined by "; ") that are not the submitter's waste: a prerequisite,
- * problem, step or statement that is not on main yet or changed meanwhile (the file's statement no longer matching it).
+ * A Lean error, as tools/check.sh reports it (the batch job passes check.sh's reason on): "does not compile" is Lean's
+ * exit 1 only (any other exit, an out-of-memory kill or a signal, is "does not compile (exit N)": not counted), errors in
+ * Lean's output, forbidden axioms. Not "timeout: ...", not a missing axiom report.
  */
-const LINT_NOT_WASTE = [
-  /is not a problem waiting for a statement/, /has no Lean statement yet/, /needs its reduction merged first/, /^unknown problem or step id/,
-  /does not declare H\d/, /^unknown reduction target/, /^must contain exactly one `theorem (OMA\.solution|main)\b/,
-  /^this problem asks for a value: the file must contain exactly one/, /^the file must not use the upstream declaration/,
+const LEAN_ERRORS = [/^does not compile$/, /^compiler reported errors$/, /^uses forbidden axioms: /];
+/**
+ * Lint errors (tools/lint.py: "lint: " + its errors joined by "; ") that are not the submitter's waste. A prerequisite,
+ * problem or step not on main yet: lint.py reports these first, before any error that quotes the file, so only the
+ * FIRST error is matched (the file's text cannot fake one). A statement that no longer matches (it changed on main
+ * meanwhile): only when it is the ONLY error (it quotes the statement, so another error could fake it, and with a
+ * second error the file is wrong anyway). The prerequisite patterns match lint.py's whole message.
+ */
+const LINT_PREREQUISITE = [
+  /^\S+ is not a problem waiting for a statement$/,
+  /^\S+ has no Lean statement yet: send statements\/\S+\.lean first \(it must be reviewed and merged\)$/,
+  /^reductions\/\S+\.lean does not declare H\d+: check the target step$/,
+  /^a step needs its reduction merged first: wait for reductions\/\S+\.lean on main before filing \S+$/,
+  /^unknown problem or step id \S+$/, /^unknown reduction target \S+$/,
+];
+const LINT_STATEMENT = [   // (prefixes: a long statement may be cut off at the reason's 300 characters)
+  /^must contain exactly one `theorem OMA\.solution : /, /^this problem asks for a value: the file must contain exactly one `theorem OMA\.solution : /,
+  /^must contain exactly one `theorem main : /,
 ];
 /** Whether a rejection reason is the submitter's waste (WASTE_*): a real Lean error, or a lint error of its own. */
 export const isWaste = (reason: string | null | undefined) => {
-  const r = (reason ?? "").trim();
+  const r = reason ?? "";
   if (LEAN_ERRORS.some((re) => re.test(r))) return true;
   if (!r.startsWith("lint: ")) return false;
-  const errs = r.slice(6).split("; ").map((e) => e.trim()).filter(Boolean);
-  return errs.some((e) => !LINT_NOT_WASTE.some((re) => re.test(e)));
+  const errs = r.slice(6).split("; ");
+  if (LINT_PREREQUISITE.some((re) => re.test(errs[0]))) return false;
+  if (errs.length === 1 && LINT_STATEMENT.some((re) => re.test(errs[0]))) return false;
+  return true;
 };
 /** Columns added to sub_keeps after it was first created (init adds those missing, e.g. on staging). */
 const KEEP_COLUMNS: [string, string][] = [["kept", "INTEGER NOT NULL DEFAULT 0"], ["lone_since", "TEXT"], ["lone_at", "TEXT"], ["first_at", "TEXT"]];
@@ -463,7 +478,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
     const r = await this.db.prepare("SELECT * FROM sub_receipts WHERE seq > ? ORDER BY seq LIMIT ?").bind(after, limit).all<ReceiptRow>();
     return r.results.map(toReceipt);
   }
-  async submission(id: string) {
+  async submission(id: string, now = new Date()) {
     await this.init();
     const s = await this.db.prepare(
       // the signed manifest and its signature are public: anyone can check the receipts' signer (lib/submitcore.ts)
@@ -475,7 +490,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
        LEFT JOIN sub_queue q ON q.seq = r.seq WHERE r.submission = ? ORDER BY r.seq`,
     ).bind(id).all<ReceiptRow & { q_state: string | null; q_reason: string | null; q_sha: string | null }>();
     return {
-      ...s, rejected: JSON.parse(String(s.rejected ?? "[]")), waste: await this.waste(String(s.handle), new Date()),
+      ...s, rejected: JSON.parse(String(s.rejected ?? "[]")), waste: await this.waste(String(s.handle), now),
       receipts: r.results.map((x) => ({
         ...toReceipt(x),
         ...(x.q_state ? { state: x.q_state === "claimed" ? "queued" : x.q_state, ...(x.q_sha ? { landed: x.q_sha } : {}), ...(x.q_state === "rejected" || x.q_state === "quarantined" ? { reason: x.q_reason ?? "" } : {}) } : {}),
@@ -529,26 +544,29 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
     for (let round = 0; round < 3 && got < n; round++) {
       const cand = await this.db.prepare(
         `SELECT *, ROW_NUMBER() OVER (PARTITION BY penalized, failed, lower(handle) ORDER BY first) AS turn FROM (
-         SELECT submission, first, files, size, handle, received, failed, ever, last_keep, first_keep, lapses, CASE WHEN ever = 1 AND last_keep < ?3 THEN 1 ELSE 0 END AS starved,
-           CASE WHEN EXISTS (SELECT 1 FROM sub_waste w WHERE w.handle = lower(g.handle) AND w.until > ?1) THEN 1 ELSE 0 END AS penalized
+         SELECT g.*, CASE WHEN ever = 1 AND last_keep < ?3 THEN 1 ELSE 0 END AS starved,
+           CASE WHEN w.handle IS NULL THEN 0 ELSE 1 END AS penalized
          FROM (SELECT q.submission, MIN(q.seq) AS first, COUNT(*) AS files, SUM(b.size) AS size, MIN(r.handle) AS handle,
            MIN(r.received_at) AS received, MAX(CASE WHEN k.last_at >= ?4 THEN 1 ELSE 0 END) AS failed,
            MAX(CASE WHEN k.seq IS NOT NULL THEN 1 ELSE 0 END) AS ever, MAX(k.last_at) AS last_keep, MIN(COALESCE(k.first_at, k.since)) AS first_keep, MAX(COALESCE(l.n, 0)) AS lapses
          FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq JOIN sub_blobs b ON b.sha256 = r.sha256
          LEFT JOIN sub_keeps k ON k.seq = q.seq LEFT JOIN sub_lapses l ON l.seq = q.seq
-         WHERE ${claimable} GROUP BY q.submission) g) ORDER BY penalized, failed, turn, first LIMIT 200`,
-      ).bind(nowIso, receivedBefore, starve, recent).all<{ submission: string; first: number; files: number; size: number; handle: string; received: string; failed: number; ever: number; starved: number; last_keep: string; first_keep: string | null; lapses: number; penalized: number }>();
-      const authors = new Set(cand.results.map((g) => String(g.handle).toLowerCase()));
-      const cleanWaits = cand.results.some((g) => !Number(g.failed));
-      // a penalized handle (waste rate) never takes the guard's turn or a claim's first place while others' submissions
-      // wait, and its fresh submissions, at the back, do not hold the guard's turn back either
+         WHERE ${claimable} GROUP BY q.submission) g LEFT JOIN sub_waste w ON w.handle = lower(g.handle) AND w.until > ?1) ORDER BY penalized, failed, turn, first LIMIT 200`,
+      ).bind(nowIso, receivedBefore, starve, recent).all<{ submission: string; first: number; files: number; size: number; handle: string; received: string; failed: number; ever: number; starved: number; last_keep: string; first_keep: string | null; lapses: number; penalized: number; turn: number }>();
+      // A penalized handle (waste rate) is at the back: while any other handle's submission is a candidate, its
+      // submissions are not taken in this round (a later round, or claim, takes them once nobody else's wait), they
+      // count in no share (the authors, the refused) and do not hold the guard back; the guard takes one of them only
+      // once its first keep is CLAIM_STARVE_OVERDUE_HOURS old (before the backstop, KEEP_MAX_HOURS, would end it).
       const othersWait = cand.results.some((g) => !Number(g.penalized));
-      const freshSince = Math.min(...cand.results.filter((g) => !Number(g.ever) && !(othersWait && Number(g.penalized))).map((g) => Date.parse(g.received)), Infinity);
+      const live = othersWait ? cand.results.filter((g) => !Number(g.penalized)) : cand.results;
+      const authors = new Set(live.map((g) => String(g.handle).toLowerCase()));
+      const cleanWaits = live.some((g) => !Number(g.failed));
+      const freshSince = Math.min(...live.filter((g) => !Number(g.ever)).map((g) => Date.parse(g.received)), Infinity);
       // the starvation guard (CLAIM_STARVE_*, above): the oldest starved submission (ever kept), whatever its size, not
       // behind a fresh submission that has waited longer (unless its first keep is CLAIM_STARVE_OVERDUE_HOURS old), goes
       // first; one a claim, once an interval across all claims
       let order = cand.results, starvedSub = "", slot: string | null = null;
-      const sv = starvedTaken ? undefined : cand.results.filter((g) => Number(g.starved) > 0 && !(othersWait && Number(g.penalized)) && (!(freshSince < Date.parse(g.last_keep)) || Date.parse(String(g.first_keep)) <= overdue))
+      const sv = starvedTaken ? undefined : cand.results.filter((g) => Number(g.starved) > 0 && !(othersWait && Number(g.penalized) && Date.parse(String(g.first_keep)) > overdue) && (!(freshSince < Date.parse(g.last_keep)) || Date.parse(String(g.first_keep)) <= overdue))
         .sort((x, y) => Number(x.first) - Number(y.first))[0];
       if (sv && (slot = await this.starveSlot(now)) !== null) { starvedSub = sv.submission; starvedTaken = true; order = [sv, ...cand.results.filter((g) => g !== sv)]; }
       let progressed = false;
@@ -558,8 +576,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
         // lapsed LAPSES_ALONE times or more: claimed alone, as a claim's only submission (skipped once anything is taken)
         const alone = Number(g.lapses) >= LAPSES_ALONE;
         if (alone && got > 0) continue;
-        const first = ((got === 0 && !Number(g.ever) && Date.parse(g.received) <= waited) || (starved && got === 0) || alone)
-          && !(othersWait && Number(g.penalized));
+        if (othersWait && Number(g.penalized) && !starved) continue;   // at the back (above)
+        const first = (got === 0 && !Number(g.ever) && Date.parse(g.received) <= waited) || (starved && got === 0) || alone;
         if (failed && cleanWaits && refusedTaken + Number(g.files) > cap && !first) continue;   // the refused, together
         if (authors.size > 1 && mine > cap && !first) continue;   // one author
         if (got > 0 && (got + Number(g.files) > n || bytes + Number(g.size) > maxBytes)) { if (failed) continue; break; }
@@ -730,10 +748,13 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
       if (r.outcome === "landed") {   // only from the claim that holds the file (its lease may have run out, if no other
         // claim took the file since): a lapsed claim's push is recognised on main by the claim that holds it now
         // (tools/site_batch.sh, "landed earlier"), so a landing is never recorded, or credited, from a claim that lost it
-        res = await this.db.prepare(
-          `UPDATE sub_queue SET state = 'landed', landed_sha = ?, landed_at = ?, credit = 'owed', credit_due = NULL,
-             claim_until = NULL, updated_at = ? WHERE seq = ? AND claim = ? AND state = 'claimed'`,
-        ).bind(r.sha, nowIso, nowIso, r.seq, claim).run();
+        res = (await this.db.batch([
+          this.db.prepare(
+            `UPDATE sub_queue SET state = 'landed', landed_sha = ?, landed_at = ?, credit = 'owed', credit_due = NULL,
+               claim_until = NULL, updated_at = ? WHERE seq = ? AND claim = ? AND state = 'claimed'`,
+          ).bind(r.sha, nowIso, nowIso, r.seq, claim),
+          ...this.tallyWaste(r.seq, claim, "landed", false, now),
+        ]))[0];
       } else if (r.outcome === "defer") {   // a blocker that may clear (an earlier pull request, a review flag): later;
         // not a failed attempt (the claim's count is given back)
         res = await this.db.prepare(
@@ -746,6 +767,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
             `UPDATE sub_queue SET state = 'rejected', reason = ?, claim_until = NULL, updated_at = ? WHERE seq = ? AND claim = ? AND state = 'claimed'`,
           ).bind(r.reason ?? "", nowIso, r.seq, claim),
           this.release(r.seq),
+          ...(isWaste(r.reason) ? this.tallyWaste(r.seq, claim, "rejected", true, now) : []),
         ]))[0];
       } else {   // a fault: back in the queue, or rejected after MAX_ATTEMPTS
         res = (await this.db.batch([
@@ -758,9 +780,6 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
         ]))[0];
       }
       let ok = changes(res) > 0;
-      // the handle's waste rate (WASTE_*): this decision, counted once (a retried report changes nothing, above)
-      if (ok && r.outcome === "landed") await this.tallyWaste(r.seq, false, now);
-      else if (ok && r.outcome === "rejected" && isWaste(r.reason)) await this.tallyWaste(r.seq, true, now);
       if (!ok) {   // the same report again (a retried request): a no-op that succeeds
         const cur = await this.db.prepare("SELECT state, claim, landed_sha FROM sub_queue WHERE seq = ?").bind(r.seq)
           .first<{ state: string; claim: string | null; landed_sha: string | null }>();
@@ -772,42 +791,48 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
     return out;
   }
   /**
-   * One decided file of the receipt's handle (WASTE_*), in its hour; the window's old hours dropped; and when the rolling
-   * window holds WASTE_MIN_DECIDED decided with more than WASTE_RATE of them wasted, the handle goes to the back of the
-   * claims' order for WASTE_PENALTY_HOURS and its window starts again. One transaction; reads at most the window's hours.
+   * The statements that count one decided file of the receipt's handle (WASTE_*), to run in the transaction that decides
+   * it, right after its update: they count only a receipt that update just decided (state, claim and updated_at = now:
+   * a retried report, which changes nothing, counts nothing). Its hour counted; the handle's hours older than the window
+   * dropped; and when the window (since the latest penalty's hour) holds WASTE_MIN_DECIDED decided with more than
+   * WASTE_RATE of them wasted, the handle is deprioritized for WASTE_PENALTY_HOURS from now (a new window: only hours
+   * after this one count for the next). Reads at most the window's hours of that handle.
    */
-  private async tallyWaste(seq: number, wasted: boolean, now: Date) {
-    const nowIso = now.toISOString(), hour = nowIso.slice(0, 13), cut = new Date(now.getTime() - WASTE_WINDOW_DAYS * 86400_000).toISOString().slice(0, 13);
+  private tallyWaste(seq: number, claim: string, state: "landed" | "rejected", wasted: boolean, now: Date) {
+    const nowIso = now.toISOString(), hour = nowIso.slice(0, 13);
+    const cut = new Date(now.getTime() - WASTE_WINDOW_DAYS * 86400_000).toISOString().slice(0, 13);
     const until = new Date(now.getTime() + WASTE_PENALTY_HOURS * 3600_000).toISOString();
-    const h = await this.db.prepare("SELECT lower(handle) AS h FROM sub_receipts WHERE seq = ?").bind(seq).first<{ h: string }>();
-    if (!h) return;
-    const out = await this.db.batch([
+    const handle = "(SELECT lower(r.handle) FROM sub_receipts r WHERE r.seq = ?1)";
+    return [
       this.db.prepare(
-        `INSERT INTO sub_waste_hours (handle, hour, decided, wasted) VALUES (?1, ?2, 1, ?3)
+        `INSERT INTO sub_waste_hours (handle, hour, decided, wasted)
+           SELECT lower(r.handle), ?2, 1, ?3 FROM sub_receipts r JOIN sub_queue q ON q.seq = r.seq
+           WHERE r.seq = ?1 AND q.state = ?4 AND q.claim = ?5 AND q.updated_at = ?6
          ON CONFLICT (handle, hour) DO UPDATE SET decided = decided + 1, wasted = wasted + excluded.wasted`,
-      ).bind(h.h, hour, wasted ? 1 : 0),
-      this.db.prepare("DELETE FROM sub_waste_hours WHERE handle = ? AND hour < ?").bind(h.h, cut),
+      ).bind(seq, hour, wasted ? 1 : 0, state, claim, nowIso),
+      this.db.prepare(`DELETE FROM sub_waste_hours WHERE handle = ${handle} AND hour <= ?2`).bind(seq, cut),
       this.db.prepare(
         `INSERT INTO sub_waste (handle, until, rate, decided, wasted, penalized_at)
-           SELECT ?1, ?2, CAST(w AS REAL) / d, d, w, ?3 FROM (SELECT SUM(decided) AS d, SUM(wasted) AS w FROM sub_waste_hours WHERE handle = ?1)
-           WHERE d >= ?4 AND w > d * ?5
+           SELECT h, ?2, CAST(w AS REAL) / d, d, w, ?3 FROM (SELECT ${handle} AS h, SUM(decided) AS d, SUM(wasted) AS w FROM sub_waste_hours
+             WHERE handle = ${handle} AND hour > ?6 AND hour > COALESCE((SELECT substr(penalized_at, 1, 13) FROM sub_waste WHERE handle = ${handle}), ''))
+           WHERE h IS NOT NULL AND d >= ?4 AND w > d * ?5
          ON CONFLICT (handle) DO UPDATE SET until = excluded.until, rate = excluded.rate, decided = excluded.decided,
            wasted = excluded.wasted, penalized_at = excluded.penalized_at`,
-      ).bind(h.h, until, nowIso, WASTE_MIN_DECIDED, WASTE_RATE),
-    ]);
-    // a penalty that started now: a new window (if this is lost, the next decision only renews the penalty)
-    if (changes(out[2]) > 0) await this.db.prepare("DELETE FROM sub_waste_hours WHERE handle = ?").bind(h.h).run();
+      ).bind(seq, until, nowIso, WASTE_MIN_DECIDED, WASTE_RATE, cut),
+    ];
   }
   /**
    * A handle's waste rate (WASTE_*): its rolling window (decided, wasted) and, while it holds, its penalty (deprioritized
    * until; the rate, decided and wasted that set it). Shown with each of its submissions (submission).
    */
-  async waste(handle: string, now: Date) {
+  async waste(handle: string, now = new Date()) {
     await this.init();
     const cut = new Date(now.getTime() - WASTE_WINDOW_DAYS * 86400_000).toISOString().slice(0, 13);
     const [win, pen] = await Promise.all([
-      this.db.prepare("SELECT COALESCE(SUM(decided), 0) AS d, COALESCE(SUM(wasted), 0) AS w FROM sub_waste_hours WHERE handle = lower(?) AND hour >= ?")
-        .bind(handle, cut).first<{ d: number; w: number }>(),
+      this.db.prepare(
+        `SELECT COALESCE(SUM(decided), 0) AS d, COALESCE(SUM(wasted), 0) AS w FROM sub_waste_hours WHERE handle = lower(?1) AND hour > ?2
+           AND hour > COALESCE((SELECT substr(penalized_at, 1, 13) FROM sub_waste WHERE handle = lower(?1)), '')`,
+      ).bind(handle, cut).first<{ d: number; w: number }>(),
       this.db.prepare("SELECT until, rate, decided, wasted, penalized_at FROM sub_waste WHERE handle = lower(?) AND until > ?")
         .bind(handle, now.toISOString()).first<{ until: string; rate: number; decided: number; wasted: number; penalized_at: string }>(),
     ]);

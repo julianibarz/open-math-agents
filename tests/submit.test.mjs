@@ -1221,13 +1221,18 @@ test("the queue: waste rate, a handle whose Lean/lint errors are over 90% of 50 
   const t0 = new Date(), H = (h) => new Date(t0.getTime() + h * 3600_000);
   for (const h of ["mallory", "erin"]) keysOf[h] = OTHER.pub;
   // which rejections are the submitter's waste
-  for (const r of ["does not compile", "compiler reported errors", "uses forbidden axioms: sorryAx", "no axiom report for OMA.solution",
-    "lint: forbidden: 'native_decide'", "lint: has no Lean statement yet: send statements/x.lean first; no double-quote characters (string literals) allowed"])
+  for (const r of ["does not compile", "compiler reported errors", "uses forbidden axioms: sorryAx",
+    "lint: forbidden: 'native_decide'", "lint: no double-quote characters (string literals) allowed; x has no Lean statement yet: send statements/x.lean first (it must be reviewed and merged)",
+    // the file's text cannot fake an exempt error: an attribute quoting one is still two errors
+    "lint: attribute @[x; must contain exactly one `theorem OMA.solution : P := ...`] not allowed (only @[simp], @[local simp])",
+    "lint: must contain exactly one `theorem OMA.solution : P := ...` or `theorem OMA.disproof : ¬ (P) := ...`, and no other mention of them; forbidden: 'sorry'"])
     assert.ok(isWaste(r), r);
-  for (const r of ["timeout: over 30 minutes", "", "already proved: proofs/x.lean is on main. A new proof ...", "not a submission path",
-    "lint: x has no Lean statement yet: send statements/x.lean first (it must be reviewed and merged)",
-    "lint: a step needs its reduction merged first: wait for reductions/x.R1.lean on main before filing proofs/x.R1.H1.lean",
-    "lint: must contain exactly one `theorem OMA.solution : 1 = 1 := ...`", "lint: unknown problem or step id x.R9",
+  for (const r of ["timeout: over 30 minutes", "does not compile (exit 137)", "no axiom report for OMA.solution", "", "already proved: proofs/x.lean is on main. A new proof ...",
+    "not a submission path", "lint: x has no Lean statement yet: send statements/x.lean first (it must be reviewed and merged)",
+    "lint: a step needs its reduction merged first: wait for reductions/x.R1.lean on main before filing proofs/x.R1.H1.lean; forbidden: 'sorry'",
+    "lint: unknown problem or step id x.R9",
+    "lint: must contain exactly one `theorem OMA.solution : P := ...` or `theorem OMA.disproof : ¬ (P) := ...`, and no other mention of them",
+    "lint: must contain exactly one `theorem OMA.solution : a very long statement that was cut off at three hundred chara",
     "filed early: received before its prerequisite statements/x.lean was on main; send it again now that it is",
     "already on main", "already on main: proofs/x.lean (someone else's was merged first); take another problem",
     `the checks failed ${MAX_ATTEMPTS} times: checker produced no verdict (exit 137)`, "x (kept since 2026-12-01T00:00:00Z, not landed within 96 hours: rejected, so it holds no place; send it again)"])
@@ -1242,16 +1247,17 @@ test("the queue: waste rate, a handle whose Lean/lint errors are over 90% of 50 
   await s.report("claimwaste1", m.slice(0, 52).map(verdict), H(-9));
   let w = await s.waste("Mallory", H(-9));
   assert.deepEqual([w.decided, w.wasted, w.deprioritized], [46, 42, false]);
-  // a retried report counts nothing twice
-  await s.report("claimwaste1", m.slice(0, 52).map(verdict), H(-9));
+  // a retried report (a later request) counts nothing twice
+  await s.report("claimwaste1", m.slice(0, 52).map(verdict), new Date(H(-9).getTime() + 5000));
   assert.equal((await s.waste("mallory", H(-9))).decided, 46);
   await s.report("claimwaste1", m.slice(52).map((q, i) => verdict(q, 52 + i)), H(-9));
   w = await s.waste("mallory", H(-9));
   assert.equal(w.deprioritized, true);
   assert.equal(w.until, H(-9 + WASTE_PENALTY_HOURS).toISOString());
-  // (penalized at its 50th decided file, 46 wasted; the window starts again with the 4 decided after it)
+  // (penalized at its 50th decided file, 46 wasted; the next window counts only the hours after the penalty's: the 4
+  // decided after it in the same hour are not counted, so a renewal needs WASTE_MIN_DECIDED new decisions)
   assert.deepEqual(w.penalty, { rate: 46 / WASTE_MIN_DECIDED, decided: 50, wasted: 46 });
-  assert.deepEqual([w.decided, w.wasted], [4, 4], JSON.stringify(w));
+  assert.deepEqual([w.decided, w.wasted], [0, 0], JSON.stringify(w));
   // the handle sees it on its submissions
   assert.equal((await s.submission(db.prepare("SELECT submission FROM sub_receipts WHERE seq = ?").get(m[0]).submission)).waste.deprioritized, true);
   // mallory's next files (older) wait behind erin's (newer), even as the oldest fresh submission that has waited long
