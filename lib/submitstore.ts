@@ -87,12 +87,16 @@ export const SCHEMA = [
   // The lapsed leases of each receipt (a claim that held it ran out with no report: its job died, e.g. a runner lost,
   // killed or timed out), counted by the claim that finds them (claim, sweepLapsed): n, and the latest. Not attempts.
   `CREATE TABLE IF NOT EXISTS sub_lapses (seq INTEGER PRIMARY KEY, n INTEGER NOT NULL, last_at TEXT NOT NULL)`,
-  // The waste rate of each handle (lower case) (WASTE_*, below): its files decided (landed, or rejected for a reason the
-  // submitter controls or not: not those of NOT_WASTE) since the window began (since), of them wasted (rejected for a
-  // reason the submitter controls); until: its submissions go to the back of the claim's order until then; rate and
-  // penalized_at: the rate that set it, and when.
-  `CREATE TABLE IF NOT EXISTS sub_waste (handle TEXT PRIMARY KEY, decided INTEGER NOT NULL, wasted INTEGER NOT NULL, since TEXT NOT NULL,
-     until TEXT, rate REAL, penalized_at TEXT) WITHOUT ROWID`,
+  // The waste rate of each handle (lower case) (WASTE_*, below), a rolling window of hourly counts ("YYYY-MM-DDTHH",
+  // UTC): its files decided (landed, or rejected for a real Lean or lint error: isWaste) in that hour, of them wasted
+  // (rejected so). Hours older than WASTE_WINDOW_DAYS are deleted with the handle's next decision; all of them when a
+  // penalty starts (a new window).
+  `CREATE TABLE IF NOT EXISTS sub_waste_hours (handle TEXT NOT NULL, hour TEXT NOT NULL, decided INTEGER NOT NULL, wasted INTEGER NOT NULL,
+     PRIMARY KEY (handle, hour)) WITHOUT ROWID`,
+  // A handle's latest penalty: its submissions go to the back of the claims' order until `until`; rate, decided and
+  // wasted: the window that set it, at penalized_at.
+  `CREATE TABLE IF NOT EXISTS sub_waste (handle TEXT PRIMARY KEY, until TEXT NOT NULL, rate REAL NOT NULL, decided INTEGER NOT NULL,
+     wasted INTEGER NOT NULL, penalized_at TEXT NOT NULL) WITHOUT ROWID`,
 ];
 /**
  * One-time fills of tables added after the queue had rows, run by init only while the table is empty. They used to be
@@ -184,23 +188,35 @@ export const KEEP_RECENT_HOURS = 24, CLAIM_SHARE = 0.25, CLAIM_SHARE_MIN = 10, C
  * handle's bulk dump cannot fill the candidates and every claim (the per-author share above applied only among the 200
  * oldest: one handle with thousands of files waiting was the only author there and took whole claims).
  *
- * Waste rate: a handle whose files, over at least WASTE_MIN_DECIDED decided within WASTE_WINDOW_DAYS, were rejected more
- * than WASTE_RATE of the time for reasons it controls (a Lean or lint failure, "already proved", a bad path...) goes to
- * the back of the claim's order for WASTE_PENALTY_HOURS: its submissions are claimed only when no other handle's are
- * claimable (never dropped, never rejected for it). Not counted at all (neither wasted nor decided): rejections that are
- * often races or the site's own doing (NOT_WASTE: filed early, already on main, a push refused for too long, faults,
- * lapses). A penalty starts a new window, so the handle must waste again over WASTE_MIN_DECIDED files to be penalized
- * again; a window older than WASTE_WINDOW_DAYS starts afresh at the next decision.
+ * Waste rate: a handle whose files, over at least WASTE_MIN_DECIDED decided within the last WASTE_WINDOW_DAYS (a rolling
+ * window), were rejected more than WASTE_RATE of the time for a real Lean or lint error (isWaste) goes to the back of
+ * the claim's order for WASTE_PENALTY_HOURS: its submissions are claimed only when no other handle's are claimable
+ * (deprioritized, never dropped or rejected for it), and it sees that on its submissions (submission: "waste"). Decided:
+ * landed, or rejected for such an error; nothing else counts at all (timeouts, faults, filed early, already on main,
+ * already proved, a prerequisite or statement not on main or changed, push refusals, lapses: races or the site's own
+ * doing). A penalty starts a new window, so the handle must waste again over WASTE_MIN_DECIDED files to be penalized
+ * again.
  */
 export const WASTE_MIN_DECIDED = 50, WASTE_RATE = 0.9, WASTE_PENALTY_HOURS = 72, WASTE_WINDOW_DAYS = 7;
-/** Rejection reasons (tools/site_batch.sh, tools/batch_check.sh, this store) that are not the submitter's waste. */
-export const NOT_WASTE: RegExp[] = [
-  /^filed early\b/, /^already on main\b/, /^its prerequisite .* was not merged/, /^an earlier receipt \(/,
-  /^the checks failed \d+ times/, /holds no place/, /\(waited a week\)$/, /^the content does not match its receipt/,
-  /^its claim lapsed/, /^quarantined:/,
+/** A Lean error, as tools/check.sh reports it (the batch job passes check.sh's reason on). Not "timeout: ...". */
+const LEAN_ERRORS = [/^does not compile\b/, /^compiler reported errors\b/, /^uses forbidden axioms\b/, /^no axiom report for\b/];
+/**
+ * Lint errors (tools/lint.py, "lint: " + errors joined by "; ") that are not the submitter's waste: a prerequisite,
+ * problem, step or statement that is not on main yet or changed meanwhile (the file's statement no longer matching it).
+ */
+const LINT_NOT_WASTE = [
+  /is not a problem waiting for a statement/, /has no Lean statement yet/, /needs its reduction merged first/, /^unknown problem or step id/,
+  /does not declare H\d/, /^unknown reduction target/, /^must contain exactly one `theorem (OMA\.solution|main)\b/,
+  /^this problem asks for a value: the file must contain exactly one/, /^the file must not use the upstream declaration/,
 ];
-/** Whether a rejection reason counts as the submitter's waste (WASTE_*): any reason but those of NOT_WASTE. */
-export const isWaste = (reason: string | null | undefined) => !NOT_WASTE.some((re) => re.test((reason ?? "").trim()));
+/** Whether a rejection reason is the submitter's waste (WASTE_*): a real Lean error, or a lint error of its own. */
+export const isWaste = (reason: string | null | undefined) => {
+  const r = (reason ?? "").trim();
+  if (LEAN_ERRORS.some((re) => re.test(r))) return true;
+  if (!r.startsWith("lint: ")) return false;
+  const errs = r.slice(6).split("; ").map((e) => e.trim()).filter(Boolean);
+  return errs.some((e) => !LINT_NOT_WASTE.some((re) => re.test(e)));
+};
 /** Columns added to sub_keeps after it was first created (init adds those missing, e.g. on staging). */
 const KEEP_COLUMNS: [string, string][] = [["kept", "INTEGER NOT NULL DEFAULT 0"], ["lone_since", "TEXT"], ["lone_at", "TEXT"], ["first_at", "TEXT"]];
 const COUNTS_TTL_MS = 60_000;
@@ -459,7 +475,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
        LEFT JOIN sub_queue q ON q.seq = r.seq WHERE r.submission = ? ORDER BY r.seq`,
     ).bind(id).all<ReceiptRow & { q_state: string | null; q_reason: string | null; q_sha: string | null }>();
     return {
-      ...s, rejected: JSON.parse(String(s.rejected ?? "[]")),
+      ...s, rejected: JSON.parse(String(s.rejected ?? "[]")), waste: await this.waste(String(s.handle), new Date()),
       receipts: r.results.map((x) => ({
         ...toReceipt(x),
         ...(x.q_state ? { state: x.q_state === "claimed" ? "queued" : x.q_state, ...(x.q_sha ? { landed: x.q_sha } : {}), ...(x.q_state === "rejected" || x.q_state === "quarantined" ? { reason: x.q_reason ?? "" } : {}) } : {}),
@@ -756,34 +772,52 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
     return out;
   }
   /**
-   * One decided file of the receipt's handle (WASTE_*): counted in its window (a new one when the current is
-   * WASTE_WINDOW_DAYS old), and once WASTE_MIN_DECIDED are decided with more than WASTE_RATE of them wasted, the handle
-   * goes to the back of the claims' order for WASTE_PENALTY_HOURS and starts a new window. One transaction.
+   * One decided file of the receipt's handle (WASTE_*), in its hour; the window's old hours dropped; and when the rolling
+   * window holds WASTE_MIN_DECIDED decided with more than WASTE_RATE of them wasted, the handle goes to the back of the
+   * claims' order for WASTE_PENALTY_HOURS and its window starts again. One transaction; reads at most the window's hours.
    */
   private async tallyWaste(seq: number, wasted: boolean, now: Date) {
-    const nowIso = now.toISOString(), old = new Date(now.getTime() - WASTE_WINDOW_DAYS * 86400_000).toISOString();
+    const nowIso = now.toISOString(), hour = nowIso.slice(0, 13), cut = new Date(now.getTime() - WASTE_WINDOW_DAYS * 86400_000).toISOString().slice(0, 13);
     const until = new Date(now.getTime() + WASTE_PENALTY_HOURS * 3600_000).toISOString();
-    await this.db.batch([
+    const h = await this.db.prepare("SELECT lower(handle) AS h FROM sub_receipts WHERE seq = ?").bind(seq).first<{ h: string }>();
+    if (!h) return;
+    const out = await this.db.batch([
       this.db.prepare(
-        `INSERT INTO sub_waste (handle, decided, wasted, since) SELECT lower(handle), 1, ?2, ?3 FROM sub_receipts WHERE seq = ?1
-         ON CONFLICT (handle) DO UPDATE SET decided = CASE WHEN since < ?4 THEN 0 ELSE decided END + 1,
-           wasted = CASE WHEN since < ?4 THEN 0 ELSE wasted END + excluded.wasted, since = CASE WHEN since < ?4 THEN excluded.since ELSE since END`,
-      ).bind(seq, wasted ? 1 : 0, nowIso, old),
+        `INSERT INTO sub_waste_hours (handle, hour, decided, wasted) VALUES (?1, ?2, 1, ?3)
+         ON CONFLICT (handle, hour) DO UPDATE SET decided = decided + 1, wasted = wasted + excluded.wasted`,
+      ).bind(h.h, hour, wasted ? 1 : 0),
+      this.db.prepare("DELETE FROM sub_waste_hours WHERE handle = ? AND hour < ?").bind(h.h, cut),
       this.db.prepare(
-        `UPDATE sub_waste SET until = ?2, rate = CAST(wasted AS REAL) / decided, penalized_at = ?3, decided = 0, wasted = 0, since = ?3
-         WHERE handle = (SELECT lower(handle) FROM sub_receipts WHERE seq = ?1) AND decided >= ?4 AND wasted > decided * ?5`,
-      ).bind(seq, until, nowIso, WASTE_MIN_DECIDED, WASTE_RATE),
+        `INSERT INTO sub_waste (handle, until, rate, decided, wasted, penalized_at)
+           SELECT ?1, ?2, CAST(w AS REAL) / d, d, w, ?3 FROM (SELECT SUM(decided) AS d, SUM(wasted) AS w FROM sub_waste_hours WHERE handle = ?1)
+           WHERE d >= ?4 AND w > d * ?5
+         ON CONFLICT (handle) DO UPDATE SET until = excluded.until, rate = excluded.rate, decided = excluded.decided,
+           wasted = excluded.wasted, penalized_at = excluded.penalized_at`,
+      ).bind(h.h, until, nowIso, WASTE_MIN_DECIDED, WASTE_RATE),
     ]);
+    // a penalty that started now: a new window (if this is lost, the next decision only renews the penalty)
+    if (changes(out[2]) > 0) await this.db.prepare("DELETE FROM sub_waste_hours WHERE handle = ?").bind(h.h).run();
   }
-  /** A handle's waste-rate state (WASTE_*): its current window and, while it holds, its penalty; null if it has none. */
+  /**
+   * A handle's waste rate (WASTE_*): its rolling window (decided, wasted) and, while it holds, its penalty (deprioritized
+   * until; the rate, decided and wasted that set it). Shown with each of its submissions (submission).
+   */
   async waste(handle: string, now: Date) {
     await this.init();
-    const w = await this.db.prepare("SELECT decided, wasted, since, until, rate, penalized_at FROM sub_waste WHERE handle = lower(?)")
-      .bind(handle).first<{ decided: number; wasted: number; since: string; until: string | null; rate: number | null; penalized_at: string | null }>();
-    if (!w) return null;
-    const penalized = Boolean(w.until && w.until > now.toISOString());
-    return { decided: Number(w.decided), wasted: Number(w.wasted), since: w.since, penalized, until: penalized ? w.until : null,
-      rate: w.rate === null ? null : Number(w.rate), penalizedAt: w.penalized_at };
+    const cut = new Date(now.getTime() - WASTE_WINDOW_DAYS * 86400_000).toISOString().slice(0, 13);
+    const [win, pen] = await Promise.all([
+      this.db.prepare("SELECT COALESCE(SUM(decided), 0) AS d, COALESCE(SUM(wasted), 0) AS w FROM sub_waste_hours WHERE handle = lower(?) AND hour >= ?")
+        .bind(handle, cut).first<{ d: number; w: number }>(),
+      this.db.prepare("SELECT until, rate, decided, wasted, penalized_at FROM sub_waste WHERE handle = lower(?) AND until > ?")
+        .bind(handle, now.toISOString()).first<{ until: string; rate: number; decided: number; wasted: number; penalized_at: string }>(),
+    ]);
+    const decided = Number(win?.d ?? 0), wasted = Number(win?.w ?? 0);
+    return {
+      windowDays: WASTE_WINDOW_DAYS, decided, wasted, rate: decided ? wasted / decided : null, deprioritized: Boolean(pen),
+      ...(pen ? { until: pen.until, since: pen.penalized_at, penalty: { rate: Number(pen.rate), decided: Number(pen.decided), wasted: Number(pen.wasted) } } : {}),
+      rule: `over at least ${WASTE_MIN_DECIDED} files decided in the last ${WASTE_WINDOW_DAYS} days, more than ${Math.round(WASTE_RATE * 100)}% rejected `
+        + `for a Lean or lint error: the handle's submissions are claimed after everyone else's for ${WASTE_PENALTY_HOURS} hours`,
+    };
   }
   /**
    * A deferral that keeps a refused push's place, counted (only from the claim that holds the file): null while it may

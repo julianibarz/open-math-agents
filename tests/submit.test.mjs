@@ -1215,39 +1215,45 @@ test("the queue: fair share, one handle's bulk dump (over the 200 oldest) does n
   assert.ok(c.concat(d).every((q) => db.prepare("SELECT state FROM sub_queue WHERE seq = ?").get(q).state === "landed"));
 });
 
-test("the queue: waste rate, a handle wasting over 90% of 50 decided files goes to the back for 72 hours", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+test("the queue: waste rate, a handle whose Lean/lint errors are over 90% of 50 decided files in 7 days goes to the back for 72 hours", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
   const db = new sqlite.DatabaseSync(":memory:");
   const s = new D1SubmitStore(d1(db));
   const t0 = new Date(), H = (h) => new Date(t0.getTime() + h * 3600_000);
   for (const h of ["mallory", "erin"]) keysOf[h] = OTHER.pub;
   // which rejections are the submitter's waste
-  for (const r of ["lean: unknown identifier 'foo'", "lint: sorry", "already proved: proofs/x.lean is on main. A new proof ...", "not a submission path", ""])
+  for (const r of ["does not compile", "compiler reported errors", "uses forbidden axioms: sorryAx", "no axiom report for OMA.solution",
+    "lint: forbidden: 'native_decide'", "lint: has no Lean statement yet: send statements/x.lean first; no double-quote characters (string literals) allowed"])
     assert.ok(isWaste(r), r);
-  for (const r of ["filed early: received before its prerequisite statements/x.lean was on main; send it again now that it is",
-    "already on main", "already on main: proofs/x.lean (someone else's was merged first); take another problem", "already on main (a different version)",
-    "its prerequisite statements/x.lean in this claim was not merged", "an earlier receipt (12) has this file",
-    `the checks failed ${MAX_ATTEMPTS} times: checker produced no verdict (exit 137)`, "x (kept since 2026-12-01T00:00:00Z, not landed within 96 hours: rejected, so it holds no place; send it again)",
-    "the list of open pull requests is not yet newer than this file (filing order) (waited a week)", "the content does not match its receipt"])
+  for (const r of ["timeout: over 30 minutes", "", "already proved: proofs/x.lean is on main. A new proof ...", "not a submission path",
+    "lint: x has no Lean statement yet: send statements/x.lean first (it must be reviewed and merged)",
+    "lint: a step needs its reduction merged first: wait for reductions/x.R1.lean on main before filing proofs/x.R1.H1.lean",
+    "lint: must contain exactly one `theorem OMA.solution : 1 = 1 := ...`", "lint: unknown problem or step id x.R9",
+    "filed early: received before its prerequisite statements/x.lean was on main; send it again now that it is",
+    "already on main", "already on main: proofs/x.lean (someone else's was merged first); take another problem",
+    `the checks failed ${MAX_ATTEMPTS} times: checker produced no verdict (exit 137)`, "x (kept since 2026-12-01T00:00:00Z, not landed within 96 hours: rejected, so it holds no place; send it again)"])
     assert.ok(!isWaste(r), r);
   // mallory: 60 files; 4 land, 6 are "already on main" (races: not counted), 50 fail lint: 46 wasted of 50 decided (92%)
   const m = await bulk(db, s, "mallory", 60, H(-10).toISOString(), "ml");
   const got = await s.claim(100, 8e6, "claimwaste1", 3600, H(-9), FAR);
   assert.equal(got.length, 60);
   const verdict = (q, i) => i < 4 ? { seq: q, outcome: "landed", sha: "e".repeat(40) } : i < 10 ? { seq: q, outcome: "rejected", reason: "already on main" }
-    : { seq: q, outcome: "rejected", reason: "lint: forbidden import" };
+    : { seq: q, outcome: "rejected", reason: "compiler reported errors" };
   // the first 49 decisions: no penalty yet (under WASTE_MIN_DECIDED decided)
   await s.report("claimwaste1", m.slice(0, 52).map(verdict), H(-9));
   let w = await s.waste("Mallory", H(-9));
-  assert.deepEqual([w.decided, w.wasted, w.penalized], [46, 42, false]);
+  assert.deepEqual([w.decided, w.wasted, w.deprioritized], [46, 42, false]);
   // a retried report counts nothing twice
   await s.report("claimwaste1", m.slice(0, 52).map(verdict), H(-9));
   assert.equal((await s.waste("mallory", H(-9))).decided, 46);
   await s.report("claimwaste1", m.slice(52).map((q, i) => verdict(q, 52 + i)), H(-9));
   w = await s.waste("mallory", H(-9));
-  assert.equal(w.penalized, true);
+  assert.equal(w.deprioritized, true);
   assert.equal(w.until, H(-9 + WASTE_PENALTY_HOURS).toISOString());
   // (penalized at its 50th decided file, 46 wasted; the window starts again with the 4 decided after it)
-  assert.ok(Math.abs(w.rate - 46 / WASTE_MIN_DECIDED) < 1e-9 && w.decided === 4 && w.wasted === 4, JSON.stringify(w));
+  assert.deepEqual(w.penalty, { rate: 46 / WASTE_MIN_DECIDED, decided: 50, wasted: 46 });
+  assert.deepEqual([w.decided, w.wasted], [4, 4], JSON.stringify(w));
+  // the handle sees it on its submissions
+  assert.equal((await s.submission(db.prepare("SELECT submission FROM sub_receipts WHERE seq = ?").get(m[0]).submission)).waste.deprioritized, true);
   // mallory's next files (older) wait behind erin's (newer), even as the oldest fresh submission that has waited long
   const m2 = await bulk(db, s, "mallory", 3, H(-8).toISOString(), "mm");
   const e = await bulk(db, s, "erin", 2, H(-1).toISOString(), "er");
@@ -1260,16 +1266,16 @@ test("the queue: waste rate, a handle wasting over 90% of 50 decided files goes 
   // after WASTE_PENALTY_HOURS, mallory's oldest files go first again
   const e2 = await bulk(db, s, "erin", 1, H(-1).toISOString(), "e2");
   const after = H(-9 + WASTE_PENALTY_HOURS + 1);
-  assert.equal((await s.waste("mallory", after)).penalized, false);
+  assert.equal((await s.waste("mallory", after)).deprioritized, false);
   const c3 = await s.claim(1, 8e6, "claimwaste4", 3600, after, FAR);
   assert.deepEqual(c3.map((f) => f.seq), [m2[0]]);
   // a window older than WASTE_WINDOW_DAYS starts afresh
-  await s.report("claimwaste4", [{ seq: m2[0], outcome: "rejected", reason: "lint: x" }], after);
+  await s.report("claimwaste4", [{ seq: m2[0], outcome: "rejected", reason: "does not compile" }], after);
   const late = new Date(after.getTime() + (WASTE_WINDOW_DAYS + 1) * 86400_000);
   const c4 = await s.claim(10, 8e6, "claimwaste5", 3600, late, FAR);
-  await s.report("claimwaste5", c4.filter((f) => f.handle === "mallory").map((f) => ({ seq: f.seq, outcome: "rejected", reason: "lint: x" })), late);
+  await s.report("claimwaste5", c4.filter((f) => f.handle === "mallory").map((f) => ({ seq: f.seq, outcome: "rejected", reason: "does not compile" })), late);
   w = await s.waste("mallory", late);
-  assert.deepEqual([w.decided, w.wasted, w.since], [2, 2, late.toISOString()]);
+  assert.deepEqual([w.decided, w.wasted], [2, 2], "a rolling window: decisions older than WASTE_WINDOW_DAYS no longer count");
   assert.ok(e2.length === 1);
 });
 
