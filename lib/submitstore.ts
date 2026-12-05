@@ -87,6 +87,12 @@ export const SCHEMA = [
   // The lapsed leases of each receipt (a claim that held it ran out with no report: its job died, e.g. a runner lost,
   // killed or timed out), counted by the claim that finds them (claim, sweepLapsed): n, and the latest. Not attempts.
   `CREATE TABLE IF NOT EXISTS sub_lapses (seq INTEGER PRIMARY KEY, n INTEGER NOT NULL, last_at TEXT NOT NULL)`,
+  // The waste rate of each handle (lower case) (WASTE_*, below): its files decided (landed, or rejected for a reason the
+  // submitter controls or not: not those of NOT_WASTE) since the window began (since), of them wasted (rejected for a
+  // reason the submitter controls); until: its submissions go to the back of the claim's order until then; rate and
+  // penalized_at: the rate that set it, and when.
+  `CREATE TABLE IF NOT EXISTS sub_waste (handle TEXT PRIMARY KEY, decided INTEGER NOT NULL, wasted INTEGER NOT NULL, since TEXT NOT NULL,
+     until TEXT, rate REAL, penalized_at TEXT) WITHOUT ROWID`,
 ];
 /**
  * One-time fills of tables added after the queue had rows, run by init only while the table is empty. They used to be
@@ -172,6 +178,29 @@ export const KEEP_MAX_HOURS = 96;
  */
 export const KEEP_RECENT_HOURS = 24, CLAIM_SHARE = 0.25, CLAIM_SHARE_MIN = 10, CLAIM_SHARE_WAIT_HOURS = 2, CLAIM_STARVE_HOURS = 2,
   CLAIM_STARVE_EVERY_MINUTES = 60, CLAIM_STARVE_OVERDUE_HOURS = 48;
+/**
+ * Fair share between handles: the claim's candidates (the oldest 200 claimable submissions) are taken in turns, each
+ * handle's oldest submission first, then each one's second, and so on (round robin, oldest first within a turn), so one
+ * handle's bulk dump cannot fill the candidates and every claim (the per-author share above applied only among the 200
+ * oldest: one handle with thousands of files waiting was the only author there and took whole claims).
+ *
+ * Waste rate: a handle whose files, over at least WASTE_MIN_DECIDED decided within WASTE_WINDOW_DAYS, were rejected more
+ * than WASTE_RATE of the time for reasons it controls (a Lean or lint failure, "already proved", a bad path...) goes to
+ * the back of the claim's order for WASTE_PENALTY_HOURS: its submissions are claimed only when no other handle's are
+ * claimable (never dropped, never rejected for it). Not counted at all (neither wasted nor decided): rejections that are
+ * often races or the site's own doing (NOT_WASTE: filed early, already on main, a push refused for too long, faults,
+ * lapses). A penalty starts a new window, so the handle must waste again over WASTE_MIN_DECIDED files to be penalized
+ * again; a window older than WASTE_WINDOW_DAYS starts afresh at the next decision.
+ */
+export const WASTE_MIN_DECIDED = 50, WASTE_RATE = 0.9, WASTE_PENALTY_HOURS = 72, WASTE_WINDOW_DAYS = 7;
+/** Rejection reasons (tools/site_batch.sh, tools/batch_check.sh, this store) that are not the submitter's waste. */
+export const NOT_WASTE: RegExp[] = [
+  /^filed early\b/, /^already on main\b/, /^its prerequisite .* was not merged/, /^an earlier receipt \(/,
+  /^the checks failed \d+ times/, /holds no place/, /\(waited a week\)$/, /^the content does not match its receipt/,
+  /^its claim lapsed/, /^quarantined:/,
+];
+/** Whether a rejection reason counts as the submitter's waste (WASTE_*): any reason but those of NOT_WASTE. */
+export const isWaste = (reason: string | null | undefined) => !NOT_WASTE.some((re) => re.test((reason ?? "").trim()));
 /** Columns added to sub_keeps after it was first created (init adds those missing, e.g. on staging). */
 const KEEP_COLUMNS: [string, string][] = [["kept", "INTEGER NOT NULL DEFAULT 0"], ["lone_since", "TEXT"], ["lone_at", "TEXT"], ["first_at", "TEXT"]];
 const COUNTS_TTL_MS = 60_000;
@@ -476,28 +505,34 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
     const overdue = now.getTime() - CLAIM_STARVE_OVERDUE_HOURS * 3600_000;
     let refusedTaken = 0, starvedTaken = false;
     const recent = new Date(now.getTime() - KEEP_RECENT_HOURS * 3600_000).toISOString();
-    // Whole submissions only (a proof travels with its statement), oldest first, refused ones (a file kept lately) after
-    // the clean ones; the first one always (the door keeps a submission within a claim's limits), within the shares
+    // Whole submissions only (a proof travels with its statement), handles in turns, oldest first (fair share, WASTE_*,
+    // above), refused ones (a file kept lately) after the clean ones, a penalized handle's (waste rate) after all
+    // others; the first one always (the door keeps a submission within a claim's limits), within the shares
     // (CLAIM_SHARE, CLAIM_STARVE_HOURS, above). Each submission is claimed by one statement, so two
     // jobs never split one.
     for (let round = 0; round < 3 && got < n; round++) {
       const cand = await this.db.prepare(
-        `SELECT submission, first, files, size, handle, received, failed, ever, last_keep, first_keep, lapses, CASE WHEN ever = 1 AND last_keep < ?3 THEN 1 ELSE 0 END AS starved
+        `SELECT *, ROW_NUMBER() OVER (PARTITION BY penalized, failed, lower(handle) ORDER BY first) AS turn FROM (
+         SELECT submission, first, files, size, handle, received, failed, ever, last_keep, first_keep, lapses, CASE WHEN ever = 1 AND last_keep < ?3 THEN 1 ELSE 0 END AS starved,
+           CASE WHEN EXISTS (SELECT 1 FROM sub_waste w WHERE w.handle = lower(g.handle) AND w.until > ?1) THEN 1 ELSE 0 END AS penalized
          FROM (SELECT q.submission, MIN(q.seq) AS first, COUNT(*) AS files, SUM(b.size) AS size, MIN(r.handle) AS handle,
            MIN(r.received_at) AS received, MAX(CASE WHEN k.last_at >= ?4 THEN 1 ELSE 0 END) AS failed,
            MAX(CASE WHEN k.seq IS NOT NULL THEN 1 ELSE 0 END) AS ever, MAX(k.last_at) AS last_keep, MIN(COALESCE(k.first_at, k.since)) AS first_keep, MAX(COALESCE(l.n, 0)) AS lapses
          FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq JOIN sub_blobs b ON b.sha256 = r.sha256
          LEFT JOIN sub_keeps k ON k.seq = q.seq LEFT JOIN sub_lapses l ON l.seq = q.seq
-         WHERE ${claimable} GROUP BY q.submission) ORDER BY failed, first LIMIT 200`,
-      ).bind(nowIso, receivedBefore, starve, recent).all<{ submission: string; first: number; files: number; size: number; handle: string; received: string; failed: number; ever: number; starved: number; last_keep: string; first_keep: string | null; lapses: number }>();
+         WHERE ${claimable} GROUP BY q.submission) g) ORDER BY penalized, failed, turn, first LIMIT 200`,
+      ).bind(nowIso, receivedBefore, starve, recent).all<{ submission: string; first: number; files: number; size: number; handle: string; received: string; failed: number; ever: number; starved: number; last_keep: string; first_keep: string | null; lapses: number; penalized: number }>();
       const authors = new Set(cand.results.map((g) => String(g.handle).toLowerCase()));
       const cleanWaits = cand.results.some((g) => !Number(g.failed));
-      const freshSince = Math.min(...cand.results.filter((g) => !Number(g.ever)).map((g) => Date.parse(g.received)), Infinity);
+      // a penalized handle (waste rate) never takes the guard's turn or a claim's first place while others' submissions
+      // wait, and its fresh submissions, at the back, do not hold the guard's turn back either
+      const othersWait = cand.results.some((g) => !Number(g.penalized));
+      const freshSince = Math.min(...cand.results.filter((g) => !Number(g.ever) && !(othersWait && Number(g.penalized))).map((g) => Date.parse(g.received)), Infinity);
       // the starvation guard (CLAIM_STARVE_*, above): the oldest starved submission (ever kept), whatever its size, not
       // behind a fresh submission that has waited longer (unless its first keep is CLAIM_STARVE_OVERDUE_HOURS old), goes
       // first; one a claim, once an interval across all claims
       let order = cand.results, starvedSub = "", slot: string | null = null;
-      const sv = starvedTaken ? undefined : cand.results.filter((g) => Number(g.starved) > 0 && (!(freshSince < Date.parse(g.last_keep)) || Date.parse(String(g.first_keep)) <= overdue))
+      const sv = starvedTaken ? undefined : cand.results.filter((g) => Number(g.starved) > 0 && !(othersWait && Number(g.penalized)) && (!(freshSince < Date.parse(g.last_keep)) || Date.parse(String(g.first_keep)) <= overdue))
         .sort((x, y) => Number(x.first) - Number(y.first))[0];
       if (sv && (slot = await this.starveSlot(now)) !== null) { starvedSub = sv.submission; starvedTaken = true; order = [sv, ...cand.results.filter((g) => g !== sv)]; }
       let progressed = false;
@@ -507,7 +542,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
         // lapsed LAPSES_ALONE times or more: claimed alone, as a claim's only submission (skipped once anything is taken)
         const alone = Number(g.lapses) >= LAPSES_ALONE;
         if (alone && got > 0) continue;
-        const first = (got === 0 && !Number(g.ever) && Date.parse(g.received) <= waited) || (starved && got === 0) || alone;
+        const first = ((got === 0 && !Number(g.ever) && Date.parse(g.received) <= waited) || (starved && got === 0) || alone)
+          && !(othersWait && Number(g.penalized));
         if (failed && cleanWaits && refusedTaken + Number(g.files) > cap && !first) continue;   // the refused, together
         if (authors.size > 1 && mine > cap && !first) continue;   // one author
         if (got > 0 && (got + Number(g.files) > n || bytes + Number(g.size) > maxBytes)) { if (failed) continue; break; }
@@ -706,6 +742,9 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
         ]))[0];
       }
       let ok = changes(res) > 0;
+      // the handle's waste rate (WASTE_*): this decision, counted once (a retried report changes nothing, above)
+      if (ok && r.outcome === "landed") await this.tallyWaste(r.seq, false, now);
+      else if (ok && r.outcome === "rejected" && isWaste(r.reason)) await this.tallyWaste(r.seq, true, now);
       if (!ok) {   // the same report again (a retried request): a no-op that succeeds
         const cur = await this.db.prepare("SELECT state, claim, landed_sha FROM sub_queue WHERE seq = ?").bind(r.seq)
           .first<{ state: string; claim: string | null; landed_sha: string | null }>();
@@ -715,6 +754,36 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
       out.push({ seq: r.seq, ok, ...(ended ? { rejected: ended } : {}) });
     }
     return out;
+  }
+  /**
+   * One decided file of the receipt's handle (WASTE_*): counted in its window (a new one when the current is
+   * WASTE_WINDOW_DAYS old), and once WASTE_MIN_DECIDED are decided with more than WASTE_RATE of them wasted, the handle
+   * goes to the back of the claims' order for WASTE_PENALTY_HOURS and starts a new window. One transaction.
+   */
+  private async tallyWaste(seq: number, wasted: boolean, now: Date) {
+    const nowIso = now.toISOString(), old = new Date(now.getTime() - WASTE_WINDOW_DAYS * 86400_000).toISOString();
+    const until = new Date(now.getTime() + WASTE_PENALTY_HOURS * 3600_000).toISOString();
+    await this.db.batch([
+      this.db.prepare(
+        `INSERT INTO sub_waste (handle, decided, wasted, since) SELECT lower(handle), 1, ?2, ?3 FROM sub_receipts WHERE seq = ?1
+         ON CONFLICT (handle) DO UPDATE SET decided = CASE WHEN since < ?4 THEN 0 ELSE decided END + 1,
+           wasted = CASE WHEN since < ?4 THEN 0 ELSE wasted END + excluded.wasted, since = CASE WHEN since < ?4 THEN excluded.since ELSE since END`,
+      ).bind(seq, wasted ? 1 : 0, nowIso, old),
+      this.db.prepare(
+        `UPDATE sub_waste SET until = ?2, rate = CAST(wasted AS REAL) / decided, penalized_at = ?3, decided = 0, wasted = 0, since = ?3
+         WHERE handle = (SELECT lower(handle) FROM sub_receipts WHERE seq = ?1) AND decided >= ?4 AND wasted > decided * ?5`,
+      ).bind(seq, until, nowIso, WASTE_MIN_DECIDED, WASTE_RATE),
+    ]);
+  }
+  /** A handle's waste-rate state (WASTE_*): its current window and, while it holds, its penalty; null if it has none. */
+  async waste(handle: string, now: Date) {
+    await this.init();
+    const w = await this.db.prepare("SELECT decided, wasted, since, until, rate, penalized_at FROM sub_waste WHERE handle = lower(?)")
+      .bind(handle).first<{ decided: number; wasted: number; since: string; until: string | null; rate: number | null; penalized_at: string | null }>();
+    if (!w) return null;
+    const penalized = Boolean(w.until && w.until > now.toISOString());
+    return { decided: Number(w.decided), wasted: Number(w.wasted), since: w.since, penalized, until: penalized ? w.until : null,
+      rate: w.rate === null ? null : Number(w.rate), penalizedAt: w.penalized_at };
   }
   /**
    * A deferral that keeps a refused push's place, counted (only from the claim that holds the file): null while it may
