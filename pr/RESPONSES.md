@@ -730,3 +730,34 @@ New branch `site-ordered-dispatch-r2` = origin/site-second-try (63bac52) + the e
 - `tests/test_site_batch.sh`: everything passes except the two "tree-less sweep" checks (git 2.43 lazy fetch). 63bac52 itself, run in a separate worktree, fails the same 2; its new cases 168-173 pass on the rebased branch.
 - `tests/test_site_lane.sh`, `tests/test_batch_pr.sh`: all checks pass. `tests/test_leanfast_sign.py`: sign ok, events ok, nonce ok.
 - `bash -n` is clean. `shellcheck -S warning`: `tools/site_batch.sh` has 9 findings, the same 9 as 63bac52; `tests/test_site_batch.sh` 2, the same as 63bac52; `tools/site_batch_remote.sh` and the remote test are clean.
+
+## Rebase on main 3aef98a6e
+
+Upstream main merged the infra work at caaef4e88 ("Merge main into the infra merges", 14:22Z Dec 6): #200056 the shared open-batch map, #200340 lane groups, #202381 timing logs and #202396 site-second-try at 63bac52. The base is main's head when fetched, **3aef98a6e448a3739e80f8eb93396246b91badea** (16:27Z). It contains caaef4e8831211b81cea054661b2386e7f60fc0d (1,009 first-parent commits below it) and 63bac52 (`git merge-base --is-ancestor`, on a commits-only fetch of main's history).
+
+New branch `site-ordered-dispatch-r3` (head cb9f110c9) = main 3aef98a6e + 3 commits. The 12 commits of `site-ordered-dispatch-r2` (0e755111d) are squashed into the first two:
+1. ddc9e49ce `[infra] leanfast client`: tools/leanfast.py, tests/test_leanfast_sign.py, both new on main.
+2. f7fc83268 `site claims on the checking server`: the other 11 commits, with the conflicts resolved.
+3. cb9f110c9 the timing log of each server verdict (new, below).
+
+`site-ordered-dispatch-r2` and `site-ordered-dispatch` (the head of PR #209588, ff5211c65) are not touched. Patch: `site-ordered-dispatch-r3.patch` (`git diff 3aef98a6e site-ordered-dispatch-r3`). Every conflict, with both sides: CONFLICTS-main.md.
+
+**Conflicts.** There were 4 hunks in 3 files. Both sides are kept in each.
+- `tools/site_batch.sh`, before the claim. Main runs its delta sync of the site's index of main first (`ms_bounded`, bounded, then `time_left` again). Our remote block follows unchanged: capacity, `claim_n`, the remote state files, the EXIT trap with `r_exit`, and the renewal loops. Main's `rm -f renewal.stop; trap renewal_stop EXIT` is dropped because ours does the same and more. The capacity read stays the last call before the claim, so the claim's size is the server's room at that moment.
+- `tools/site_batch.sh`, the claim. Our two remote renewal loops, then main's request with `main: MAIN_AT` and our size, `n: $claim_n`. With the remote path off, `claim_n` is `SITE_BATCH_MAX`, so that request is exactly main's.
+- `.github/workflows/test.yml`. Main's purge and main-index steps and our remote-path step are all kept.
+- `tests/mock_site.py`. One docstring with both lists. One request-log line with our `n`, `results` and `t`, and main's `main` when sent.
+
+**No conflict.** `.github/workflows/batch-pr.yml` merged cleanly. Our `LEANFAST_*` and `SITE_REMOTE_*` variables are in the env of the "Check and land the batch" step. Main's map (`BATCH_MAP_KEEP`, cache steps), lane groups (`run-name`, input `lane`, per-lane concurrency, `SITE_LANES`, the lane start and restart steps) and `SITE_LANE_END_FILE` are elsewhere. A lane's own run uses the same step, so it gets our variables. `tools/site_lane.sh` is not in our diff. Main's change there records why the lane stopped, and exit 7 still waits `SITE_LANE_ERROR_SECONDS`.
+
+**Timing logs on the remote path.** This was straightforward, so it is done (commit 3). Main logs `<path> (receipt <n>) times: <check times>` after each verdict on the runner (`log_times`, from the checker's stderr). `r_times` now logs `<path> (receipt <n>) times: checking server: <...>` after each verdict from the server. The text comes from the last `check times:` line in the result's `log`, since the server runs the commit's own tools/batch_check.sh. If that line is missing, it comes from `elapsed_ms`. With neither, no line is logged. The server's text is cut to printable ASCII, 300 characters. Files checked on the runner on the remote path (check mode, `LOCAL`) keep main's own line, because `log_times` is inside `run_phases`. Not confirmed: whether the deployed lts-check returns either field. If it returns neither, nothing changes.
+
+**Tests and checks** (on r3's tree: main's tools/, tests/, lib/ and .github/ plus the patch):
+- `tests/test_site_batch_remote.sh`: 271 checks (266 + 5, new case 70), all pass (about 23 min, run alongside the other tests). Case 70 covers three things. First, a `check times:` line in the result's log is logged, an `elapsed_ms` alone is logged as seconds, and a result with neither gets no line. Second, in check mode, a server accept that the runner then checks gets both lines. `tests/mock_leanfast.py` gives every result `elapsed_ms` 4321 (content `notimes`: none), and `timesline` adds a `check times:` line to the log.
+- `tests/test_site_batch.sh` (main's, 364 checks): all pass except the 2 "tree-less sweep" checks (git 2.43 lazy fetch). Main 3aef98a6e alone fails the same 2.
+- On r3 and on main alike, all checks pass in `tests/test_site_lane.sh` (35), `tests/test_batch_pr.sh` (122), `tests/test_check_times.sh` (21, the timing logs) and `tests/test_batch_lanes.sh`. `tests/test_batch_early.sh` passes on r3. `tests/test_leanfast_sign.py`: sign ok, events ok, nonce ok.
+- `bash -n` is clean. `shellcheck -S warning`:
+  - `tools/site_batch.sh`: 10 findings, main's 11 less one ("MERGED appears unused": `tools/site_batch_remote.sh` uses it).
+  - `tests/test_site_batch.sh`: 2, the same as main. `tools/site_lane.sh`: 1, the same as main.
+  - `tools/site_batch_remote.sh` and the remote test: clean.
+  - At the note level, site_batch.sh has the same additions over main as r2 had over 63bac52. The remote test has 2 more SC2015 notes (case 70, the file's usual `[[ ]] && ... || fail`).

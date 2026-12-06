@@ -1,6 +1,6 @@
 ## Site claims on our checking server: sized to its room, sent at once in receipt order, decided in waves
 
-Branch `site-ordered-dispatch-r2` (julianibarz/open-math-agents), on top of `site-second-try` (63bac52, PR #202396; rebased from b90113a and then 68e6418, see RESPONSES.md "Rebase on 68e6418" and "Rebase on 63bac52"). Off unless configured: with no `SITE_REMOTE_WAVES=1` and `LEANFAST_URL` / `LEANFAST_KEY_ID` / `LEANFAST_SECRET`, `tools/site_batch.sh` behaves as on 63bac52.
+PR #209588. Branch `site-ordered-dispatch-r3` (julianibarz/open-math-agents, head cb9f110c9), on top of upstream **main 3aef98a6e** (which merged #200056 the shared open-batch map, #200340 lane groups, #202381 timing logs and #202396 site-second-try 63bac52, at caaef4e88). Earlier bases: b90113a, 68e6418 and 63bac52 of `site-second-try`; see RESPONSES.md "Rebase on 68e6418", "Rebase on 63bac52" and "Rebase on main 3aef98a6e", and CONFLICTS-main.md. Off unless configured: with no `SITE_REMOTE_WAVES=1` and `LEANFAST_URL` / `LEANFAST_KEY_ID` / `LEANFAST_SECRET`, `tools/site_batch.sh` behaves as on main.
 
 **Problem.** A site claim checks its files on the runner, 3 at a time, in phases (statements, then reductions, then proofs). Each phase waits for its slowest file, and nothing lands until the last phase ends. On the site lanes (Dec 2-5 profile, 116 claims, 2,545 claim-minutes), 705 of 1,127 check-minutes (63%) were in 10 proof phases that ran over 30 minutes. Our checking server (lts-api) now runs about 10 checks at once, strictly by an `order` key across all batches, and answers a typical proof in a few seconds.
 
@@ -67,7 +67,8 @@ Branch `site-ordered-dispatch-r2` (julianibarz/open-math-agents), on top of `sit
   - the nonce and the single 401 retry above;
   - files are read as bytes and sent exactly (a CR or CRLF kept; strict UTF-8). Before a file is sent, its bytes must hash to the receipt's blob and be valid UTF-8; otherwise it is checked on the runner;
   - the CLI steps `capacity`, `submit`, `events`, `status`, `renew` and `cancel`. Signing is his: HMAC-SHA256 with the hex-decoded secret, over `ts.METHOD.target.sha256(body)`. `tests/test_leanfast_sign.py` from his branch failed against his own hex-key default, so it now expects the hex key.
-- **Workflow.** `batch-pr.yml` passes `LEANFAST_*` (secrets and variables) and `SITE_REMOTE_WAVES` / `_ACCEPT` / `_FAULT` (variables; defaults `0` / `check` / `defer`) to the "Check and land" step only. `test.yml` runs the new tests.
+- **Workflow.** `batch-pr.yml` passes `LEANFAST_*` (secrets and variables) and `SITE_REMOTE_WAVES` / `_ACCEPT` / `_FAULT` (variables; defaults `0` / `check` / `defer`) to the "Check and land" step only. A site lane's own run (main's lane groups) uses that step too. `test.yml` runs the new tests.
+- **Timing logs.** As main logs `<path> (receipt <n>) times: ...` after each check on the runner (`log_times`), the remote path logs `<path> (receipt <n>) times: checking server: ...` after each verdict from the server (`r_times`). The text is the last `check times:` line in the result's log, else its `elapsed_ms`; with neither there is no line.
 
 **Not in this change.** `tools/batch_pr.sh` (`[batch]` PRs) still checks on the runner. Its checks run through the batch-check worker, so sending them to the server, with a PR order key of `created_at` ms * 1000 + number mod 1000, is a separate change.
 
@@ -95,7 +96,7 @@ Branch `site-ordered-dispatch-r2` (julianibarz/open-math-agents), on top of `sit
 - `room` is read without a reservation. Two lanes can read the same room, and the loser gets a 429. It reads the capacity again before each part, retries up to 3 times in a row, then its files go back (`block`) and, if nothing was sent, the run exits 7.
 
 **Tests.**
-- `tests/test_site_batch_remote.sh` (new, 266 checks), against the mock site and `tests/mock_leanfast.py`. The mock is a signed stub of lts-api: it refuses replayed signatures and enforces `limit_queued_all` on POST.
+- `tests/test_site_batch_remote.sh` (new, 271 checks, all pass, about 23 min), against the mock site and `tests/mock_leanfast.py`. The mock is a signed stub of lts-api: it refuses replayed signatures and enforces `limit_queued_all` on POST.
   - claim sized to room 3;
   - one POST with `client_batch_id` `<claim>-r1-p1`, `try_timeout_s` 1800, `lease_s` 900, `oma_commit` START, and ordered keys (`seq mod 1000` in the low digits);
   - every request signed;
@@ -129,9 +130,11 @@ Branch `site-ordered-dispatch-r2` (julianibarz/open-math-agents), on top of `sit
   - one case per round-6 fix (cases 62-63; RESPONSES.md "Round 6"): a 413 after a try whose answer was lost (on the retry, or to the recovery POSTs) keeps the id, and its batch is found and cancelled; an initial 413 still splits the part; at most one non-waiting events poll at the wait's end.
   - rebased on 68e6418 (cases 67-68; RESPONSES.md "Rebase on 68e6418"): a server fault, a build-lock timeout, a cut Lean limit and a cancelled job go back with `runnerFault` (also cases 4, 19, 27, 31); with 3 already they are checked on the runner and land; a lost batch is not counted (no `runnerFault`, whatever the count); `local` checks a fault here at once; a site that sends no `runnerFaults`: the claim is checked on the runner; `slowPassed` for a slow file and for one with runner failures accepted by the server and not pushed (`land`), and from the runner path in `check`; none for a file that lands in a wave, nor for a plain file.
   - rebased on 63bac52 (case 69; RESPONSES.md "Rebase on 63bac52"): `SITE_RUNNER_FAULTS=08` is eight on the remote path (a file with 3 runner failures goes back again with `runnerFault`); with `SITE_SECOND_TRY=0` and counts given, the claim is checked on the runner and a pass that goes back still sends `slowPassed`.
+  - rebased on main 3aef98a6e (case 70; RESPONSES.md "Rebase on main 3aef98a6e"): the server's timing line after each verdict, from a `check times:` line in the result's log or from `elapsed_ms`, and none without either; a server accept checked on the runner in `check` gets both lines.
   - one case per follow-up fix after round 7 (cases 64-66; RESPONSES.md "Follow-up after round 7"): a 429 clears the id's ambiguity, so a later 413 to the same part still splits it and no pending entry is left; a Retry-After longer than `SITE_REMOTE_ROOM_SECONDS` is one pause, bounded by the wait; `r_budget` runs out exactly when `time_left "$r_tail"` fails.
-- `tests/test_site_batch.sh`: everything passes except the same two "tree-less sweep" checks that fail at 63bac52 itself in this environment (git 2.43 lazy fetch; run in a separate worktree: the same 2 failures), as noted in the site-second-try PR. `tests/test_site_lane.sh`: all checks passed. `tests/test_batch_pr.sh`: all checks passed. `tests/test_leanfast_sign.py`: sign ok, events ok, nonce ok.
-- `bash -n` and `shellcheck -S warning`: no new warnings in `tools/site_batch.sh` (the same 9 findings as at 63bac52); clean on `tools/site_batch_remote.sh` and the new test.
+- `tests/test_site_batch.sh` (main's, 364 checks): everything passes except the two "tree-less sweep" checks. Main 3aef98a6e itself fails the same 2 in this environment (git 2.43 lazy fetch).
+- `tests/test_site_lane.sh` (35), `tests/test_batch_pr.sh` (122), `tests/test_check_times.sh` (21) and `tests/test_batch_lanes.sh`: all checks passed, as on main. `tests/test_batch_early.sh`: passed. `tests/test_leanfast_sign.py`: sign ok, events ok, nonce ok.
+- `bash -n` is clean. `shellcheck -S warning`: no new warnings in `tools/site_batch.sh` (10 findings: main's 11 less "MERGED appears unused"); clean on `tools/site_batch_remote.sh` and the new test.
 
 🤖 Generated with [Claude Code](https://claude.com/claude-code)
 
