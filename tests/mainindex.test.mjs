@@ -1,7 +1,9 @@
-// The site's index of main (lib/mainindex.ts, lib/submitstore.ts main_files/main_sync, POST /api/queue main_sync):
-// normLen against tools/prooflen.py (the batch job's "comments and spaces not counted") on fixed and random sources and
-// Python's whitespace over every code point; the D1 store's sync (full loads in chunks, deltas, the base check, a sync
-// in progress, added_at kept) on node:sqlite; freshMainIndex failing open; the route's action behind the workflow token.
+// The site's index of main (lib/mainindex.ts, lib/submitstore.ts main_files/main_sync, POST /api/queue main_state and
+// main_sync): normLen against tools/prooflen.py (the batch job's "comments and spaces not counted") on fixed and random
+// sources, lone surrogates, and Python's whitespace over every code point; the D1 store's sync on node:sqlite (full
+// loads in chunks, deltas, the base check, chunks in sequence under one sync id, retries applied once, concurrent full
+// loads, a stale sync taken over, first additions kept across removals, observedAt, gen and MAIN_GEN_GUARD);
+// mainSnapshot (one batch, failing open); freshMainIndex failing open; the route's actions behind the workflow token.
 // Run: node --experimental-strip-types --no-warnings --test tests/mainindex.test.mjs   (Node 22.13+, python3)
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -9,7 +11,7 @@ import { execFileSync } from "node:child_process";
 import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
 import { D1SubmitStore } from "../lib/submitstore.ts";
-import { MAIN_INDEX_MAX_AGE_MS, MAIN_SYNC_MAX, freshMainIndex, isShorter, mainSyncAction, normLen, parseMainSync, stripLean } from "../lib/mainindex.ts";
+import { MAIN_GEN_GUARD, MAIN_INDEX_MAX_AGE_MS, MAIN_SYNC_MAX, MAIN_SYNC_STALE_MS, freshMainIndex, freshMainSnapshot, isShorter, mainSyncAction, normLen, parseMainSync, stripLean } from "../lib/mainindex.ts";
 
 const TOOLS = fileURLToPath(new URL("../tools", import.meta.url));
 // prooflen.py on each source, read as the job reads a file (UTF-8 bytes, errors replaced, universal newlines)
@@ -55,6 +57,16 @@ test("normLen's whitespace is Python's, over every code point", () => {
   assert.deepEqual([...js].sort((a, b) => a - b), [...py].sort((a, b) => a - b));
 });
 
+test("normLen: lone surrogates count as the U+FFFD their bytes hold", () => {
+  const cases = ["a\ud800b", "\udc00", "x\ud835", "\ud835\udd3d\ud800 -- c", '"\udfff"', "\ud800\ud800\udc00"];
+  // (the file's bytes, as the site writes them: TextEncoder; Python reads them as the job does)
+  const prog = `import io, json, sys, base64; sys.path.insert(0, sys.argv[1]); import prooflen
+print(json.dumps([len(prooflen.strip(io.TextIOWrapper(io.BytesIO(base64.b64decode(s)), encoding="utf-8", errors="replace").read())) for s in json.load(sys.stdin)]))`;
+  const py = JSON.parse(execFileSync("python3", ["-I", "-c", prog, TOOLS], { input: JSON.stringify(cases.map((c) => Buffer.from(new TextEncoder().encode(c)).toString("base64"))) }).toString());
+  assert.deepEqual(cases.map(normLen), py);
+  assert.equal(normLen("a\ud800b"), 3);
+});
+
 test("the shortest-proof thresholds (prooflen.py shorter)", () => {
   assert.ok(isShorter(1000, 950)); assert.ok(!isShorter(1000, 951)); assert.ok(!isShorter(100, 81)); assert.ok(isShorter(100, 80));
 });
@@ -79,95 +91,213 @@ function d1(db) {   // as tests/submit.test.mjs
     },
   };
 }
-const C1 = "1".repeat(40), C2 = "2".repeat(40), C3 = "3".repeat(40), B = (c) => c.repeat(40);
+const C1 = "1".repeat(40), C2 = "2".repeat(40), C3 = "3".repeat(40), C4 = "4".repeat(40), B = (c) => c.repeat(40);
 const e = (path, blob, normLen, addedAt) => ({ path, blob: B(blob), normLen, addedAt });
 const T0 = new Date("2026-12-05T10:00:00Z"), later = (min) => new Date(T0.getTime() + min * 60_000);
+const iso = (d) => d.toISOString();
+let sidN = 0;
+// one chunk: {commit, base, expect, syncId, seq, more, added, removed, gone, observedAt}
+const chunk = (o) => ({ base: null, expect: null, seq: 1, more: false, added: [], removed: [], gone: [], observedAt: iso(T0), ...o, reset: (o.base ?? null) === null && (o.seq ?? 1) === 1 });
+const sid = () => `sync-${++sidN}-xxxx`;
+const store = () => { const db = new sqlite.DatabaseSync(":memory:"); return [new D1SubmitStore(d1(db)), db]; };
+const files = async (s, paths, now) => { const x = await s.mainSnapshot(paths, now); return x && Object.fromEntries(x.files); };
 
 test("the D1 store: a full load in chunks, deltas, the base check, a sync in progress", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
-  const db = new sqlite.DatabaseSync(":memory:");
-  const s = new D1SubmitStore(d1(db));
+  const [s] = store();
   assert.equal(await s.mainIndex(), null);
-  assert.deepEqual(await s.mainSyncState(), { commit: null, syncedAt: null, pending: null, pendingAt: null });
-  assert.equal(await freshMainIndex(s, T0), null);
+  assert.deepEqual(await s.mainSyncState(), { commit: null, syncedAt: null, observedAt: null, gen: 0, pending: null, pendingAt: null, syncId: null, seq: 0 });
+  assert.equal(await s.mainSnapshot([], T0), null);
   // a delta with no index: refused (the job sends a full load)
-  assert.equal(await s.mainSync(C1, C2, [], [], T0), "base_mismatch");
-  assert.equal(await s.mainSync(C1, null, [], [], T0), "base_mismatch", "base null without reset");
+  assert.equal(await s.mainSync(chunk({ commit: C1, base: C2, syncId: sid() }), T0), "base_mismatch");
   // a full load in two chunks: no index until the last
-  assert.equal(await s.mainSync(C1, null, [e("statements/a.lean", "a", null, "2026-11-01T00:00:00.000Z"), e("proofs/a.lean", "b", 120, "2026-11-02T00:00:00.000Z")], [], T0, { reset: true, more: true }), "ok");
+  const A = sid();
+  assert.equal(await s.mainSync(chunk({ commit: C1, syncId: A, more: true, added: [e("statements/a.lean", "a", null, "2026-11-01T00:00:00.000Z"), e("proofs/a.lean", "b", 120, "2026-11-02T00:00:00.000Z")] }), T0), "ok");
   assert.equal(await s.mainIndex(), null);
-  assert.equal(await freshMainIndex(s, T0), null);
-  assert.deepEqual(await s.mainSyncState(), { commit: null, syncedAt: null, pending: C1, pendingAt: T0.toISOString() });
-  // (another commit's chunk meanwhile: refused)
-  assert.equal(await s.mainSync(C2, null, [e("statements/z.lean", "f", null, "2026-11-01T00:00:00Z")], [], T0), "base_mismatch");
-  assert.equal(await s.mainSync(C1, null, [e("reductions/a.R1.lean", "c", null, "2026-11-03T00:00:00.000Z")], [], later(1)), "ok");
-  assert.deepEqual(await s.mainIndex(), { commit: C1, syncedAt: later(1).toISOString() });
-  assert.deepEqual(await freshMainIndex(s, later(2)), { commit: C1, syncedAt: later(1).toISOString() });
-  const all = await s.mainFiles(["statements/a.lean", "proofs/a.lean", "reductions/a.R1.lean", "statements/z.lean", "proofs/a.lean"]);
-  assert.deepEqual(Object.fromEntries(all), {
+  assert.equal(await s.mainSnapshot(["proofs/a.lean"], T0), null);
+  assert.deepEqual(await s.mainSyncState(), { commit: null, syncedAt: null, observedAt: null, gen: 1, pending: C1, pendingAt: iso(T0), syncId: A, seq: 1 });
+  // (another commit's chunk meanwhile: refused; another load's chunk 2: refused)
+  assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: sid(), added: [e("statements/z.lean", "f", null, "2026-11-01T00:00:00Z")] }), T0), "base_mismatch");
+  assert.equal(await s.mainSync(chunk({ commit: C1, syncId: sid(), seq: 2 }), T0), "base_mismatch");
+  // (observed before the last chunk: freshness counts from the observation, not the upload)
+  assert.equal(await s.mainSync(chunk({ commit: C1, syncId: A, seq: 2, observedAt: iso(later(-5)), added: [e("reductions/a.R1.lean", "c", null, "2026-11-03T00:00:00.000Z")] }), later(1)), "ok");
+  assert.deepEqual(await s.mainIndex(), { commit: C1, syncedAt: iso(later(1)), observedAt: iso(later(-5)), gen: 2 });
+  assert.deepEqual(await freshMainIndex(s, later(2)), { commit: C1, syncedAt: iso(later(1)), observedAt: iso(later(-5)), gen: 2 });
+  const snap = await s.mainSnapshot(["statements/a.lean", "proofs/a.lean", "reductions/a.R1.lean", "statements/z.lean", "proofs/a.lean"], later(2));
+  assert.deepEqual([snap.commit, snap.gen, snap.observedAt], [C1, 2, iso(later(-5))]);
+  assert.deepEqual(Object.fromEntries(snap.files), {
     "statements/a.lean": { blob: B("a"), normLen: null, addedAt: "2026-11-01T00:00:00.000Z" },
     "proofs/a.lean": { blob: B("b"), normLen: 120, addedAt: "2026-11-02T00:00:00.000Z" },
     "reductions/a.R1.lean": { blob: B("c"), normLen: null, addedAt: "2026-11-03T00:00:00.000Z" },
   });
-  // stale after MAIN_INDEX_MAX_AGE_MS; an empty sync confirms it again
-  assert.equal(await freshMainIndex(s, new Date(later(1).getTime() + MAIN_INDEX_MAX_AGE_MS + 1)), null);
-  assert.equal(await s.mainSync(C1, C1, [], [], later(40)), "ok");
-  assert.ok(await freshMainIndex(s, later(41)));
-  // a delta: a shorter proof replaces one (its first time kept), a statement removed, one added
-  assert.equal(await s.mainSync(C2, C1, [e("proofs/a.lean", "d", 90, "2026-12-05T09:00:00Z"), e("statements/b.lean", "e", null, "2026-12-05T09:00:00Z")], ["statements/a.lean"], later(42)), "ok");
-  const d = await s.mainFiles(["proofs/a.lean", "statements/a.lean", "statements/b.lean"]);
-  assert.deepEqual(d.get("proofs/a.lean"), { blob: B("d"), normLen: 90, addedAt: "2026-11-02T00:00:00.000Z" });
-  assert.equal(d.has("statements/a.lean"), false);
-  assert.equal(d.get("statements/b.lean").addedAt, "2026-12-05T09:00:00Z");
+  // stale MAIN_INDEX_MAX_AGE_MS after the observation; an empty sync confirms it again (observed again, gen kept)
+  assert.equal(await s.mainSnapshot([], new Date(later(-5).getTime() + MAIN_INDEX_MAX_AGE_MS + 1)), null);
+  assert.equal(await s.mainSync(chunk({ commit: C1, base: C1, syncId: sid(), observedAt: iso(later(40)) }), later(40)), "ok");
+  assert.deepEqual([(await s.mainSnapshot([], later(41))).gen, (await s.mainIndex()).observedAt], [2, iso(later(40))]);
+  // (an observation in the future is clamped to now; an older one never moves it back for the same commit)
+  assert.equal(await s.mainSync(chunk({ commit: C1, base: C1, syncId: sid(), observedAt: iso(later(30)) }), later(41)), "ok");
+  assert.equal((await s.mainIndex()).observedAt, iso(later(40)));
+  // a delta: a shorter proof replaces one (its first time kept), a statement removed, one added: gen + 1
+  assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: sid(), observedAt: iso(later(42)), added: [e("proofs/a.lean", "d", 90, "1970-01-01T00:00:00.000Z"), e("statements/b.lean", "e", null, "2026-12-05T09:00:00.000Z")], removed: ["statements/a.lean"] }), later(42)), "ok");
+  const d = await files(s, ["proofs/a.lean", "statements/a.lean", "statements/b.lean"], later(42));
+  assert.deepEqual(d["proofs/a.lean"], { blob: B("d"), normLen: 90, addedAt: "2026-11-02T00:00:00.000Z" });
+  assert.equal("statements/a.lean" in d, false);
+  assert.equal(d["statements/b.lean"].addedAt, "2026-12-05T09:00:00.000Z");
+  assert.equal((await s.mainIndex()).gen, 3);
   // an old base (another job synced first): nothing written
-  assert.equal(await s.mainSync(C3, C1, [e("statements/c.lean", "f", null, "2026-12-05T09:00:00Z")], [], later(43)), "base_mismatch");
-  assert.equal((await s.mainFiles(["statements/c.lean"])).size, 0);
-  assert.equal((await s.mainIndex()).commit, C2);
+  assert.equal(await s.mainSync(chunk({ commit: C3, base: C1, syncId: sid(), added: [e("statements/c.lean", "f", null, "2026-12-05T09:00:00Z")] }), later(43)), "base_mismatch");
+  assert.equal("statements/c.lean" in await files(s, ["statements/c.lean"], later(43)), false);
   // a delta in chunks: the index is not used in between; a third commit's chunk is refused meanwhile
-  assert.equal(await s.mainSync(C3, C2, [e("statements/c.lean", "f", null, "2026-12-05T09:30:00Z")], [], later(44), { more: true }), "ok");
-  assert.deepEqual(await s.mainIndex(), { commit: C2, syncedAt: later(42).toISOString(), pending: C3 });
+  const D = sid();
+  assert.equal(await s.mainSync(chunk({ commit: C3, base: C2, syncId: D, more: true, observedAt: iso(later(44)), added: [e("statements/c.lean", "f", null, "2026-12-05T09:30:00.000Z")] }), later(44)), "ok");
+  assert.deepEqual(await s.mainIndex(), { commit: C2, syncedAt: iso(later(42)), observedAt: iso(later(42)), gen: 3, pending: C3 });
+  assert.equal(await s.mainSnapshot([], later(44)), null);
   assert.equal(await freshMainIndex(s, later(44)), null);
-  assert.equal(await s.mainSync(C1, C2, [], [], later(44)), "base_mismatch");
-  assert.equal(await s.mainSync(C3, C2, [], ["statements/b.lean"], later(45)), "ok");
-  assert.deepEqual(await s.mainSyncState(), { commit: C3, syncedAt: later(45).toISOString(), pending: null, pendingAt: null });
-  assert.deepEqual([...(await s.mainFiles(["statements/b.lean", "statements/c.lean"])).keys()], ["statements/c.lean"]);
-  // a reset empties the index whatever it held
-  assert.equal(await s.mainSync(C1, null, [e("proofs/x.lean", "9", 5, "2026-11-01T00:00:00Z")], [], later(50), { reset: true }), "ok");
-  assert.deepEqual([...(await s.mainFiles(["proofs/a.lean", "statements/c.lean", "proofs/x.lean"])).keys()], ["proofs/x.lean"]);
-  assert.equal((await s.mainIndex()).commit, C1);
-  // many paths at once (over the 500 a statement)
-  const many = Array.from({ length: MAIN_SYNC_MAX }, (_, i) => e(`proofs/m${i}.lean`, "a", i, "2026-11-01T00:00:00Z"));
-  assert.equal(await s.mainSync(C2, C1, many, [], later(51)), "ok");
-  const got = await s.mainFiles(many.map((x) => x.path).concat(["proofs/nope.lean"]));
-  assert.equal(got.size, MAIN_SYNC_MAX);
-  assert.equal(got.get("proofs/m1999.lean").normLen, 1999);
+  assert.equal(await s.mainSync(chunk({ commit: C1, base: C2, syncId: sid() }), later(44)), "base_mismatch");
+  assert.equal(await s.mainSync(chunk({ commit: C3, base: C2, syncId: D, seq: 2, observedAt: iso(later(44)), removed: ["statements/b.lean"] }), later(45)), "ok");
+  assert.deepEqual(await s.mainSyncState(), { commit: C3, syncedAt: iso(later(45)), observedAt: iso(later(44)), gen: 4, pending: null, pendingAt: null, syncId: D, seq: 2 });
+  assert.deepEqual(Object.keys(await files(s, ["statements/b.lean", "statements/c.lean"], later(45))), ["statements/c.lean"]);
+  // many paths at once (over the 500 a statement), read in ONE batch
+  const many = Array.from({ length: MAIN_SYNC_MAX }, (_, i) => e(`proofs/m${i}.lean`, "a", i, "2026-11-01T00:00:00.000Z"));
+  assert.equal(await s.mainSync(chunk({ commit: C4, base: C3, syncId: sid(), observedAt: iso(later(51)), added: many }), later(51)), "ok");
+  const got = await s.mainSnapshot(many.map((x) => x.path).concat(["proofs/nope.lean"]), later(51));
+  assert.equal(got.files.size, MAIN_SYNC_MAX);
+  assert.equal(got.files.get("proofs/m1999.lean").normLen, 1999);
+});
+
+test("the D1 store: concurrent full loads never publish an incomplete index; retries are applied once", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const [s] = store();
+  const A = sid(), Bs = sid();
+  const a = (k, more, extra = {}) => chunk({ commit: C1, syncId: A, seq: k, more, added: [e(`statements/a${k}.lean`, "a", null, "2026-11-01T00:00:00Z")], ...extra });
+  assert.equal(await s.mainSync(a(1, true), T0), "ok");
+  assert.equal(await s.mainSync(a(2, true), later(1)), "ok");
+  // another job's full load while A's is in progress (not stale): refused, nothing written
+  assert.equal(await s.mainSync(chunk({ commit: C2, syncId: Bs, more: true, added: [e("statements/b1.lean", "b", null, "2026-11-01T00:00:00Z")] }), later(2)), "base_mismatch");
+  // (a chunk out of order: refused)
+  assert.equal(await s.mainSync(a(4, false), later(2)), "base_mismatch");
+  // a retry of chunk 2 (its answer lost): "ok", not applied again
+  const st = await s.mainSyncState();
+  assert.equal(await s.mainSync(a(2, true), later(2)), "ok");
+  assert.deepEqual(await s.mainSyncState(), st);
+  assert.equal(await s.mainSync(a(3, false), later(3)), "ok");
+  assert.deepEqual(Object.keys(await files(s, ["statements/a1.lean", "statements/a2.lean", "statements/a3.lean", "statements/b1.lean"], later(3))).sort(),
+    ["statements/a1.lean", "statements/a2.lean", "statements/a3.lean"]);
+  // (the last chunk's retry, after it published: "ok", gen unchanged)
+  const g = (await s.mainIndex()).gen;
+  assert.equal(await s.mainSync(a(3, false), later(4)), "ok");
+  assert.equal((await s.mainIndex()).gen, g);
+
+  // A1, A2, then B takes over A's sync once it is stale, then A3 (the last): refused; B's load publishes alone
+  const [t] = store();
+  const A2 = sid(), B2 = sid();
+  const x = (id, c, k, more, name, now) => t.mainSync(chunk({ commit: c, syncId: id, seq: k, more, observedAt: iso(now), added: [e(`statements/${name}.lean`, "a", null, "2026-11-01T00:00:00Z")] }), now);
+  assert.equal(await x(A2, C1, 1, true, "a1", T0), "ok");
+  assert.equal(await x(A2, C1, 2, true, "a2", later(1)), "ok");
+  const stale = new Date(later(1).getTime() + MAIN_SYNC_STALE_MS + 1000);
+  assert.equal(await x(B2, C2, 1, true, "b1", stale), "ok");
+  assert.equal(await x(A2, C1, 3, false, "a3", stale), "base_mismatch");
+  assert.equal(await t.mainIndex(), null);
+  assert.equal(await x(B2, C2, 2, false, "b2", stale), "ok");
+  const ix = await t.mainSnapshot(["statements/a1.lean", "statements/a2.lean", "statements/a3.lean", "statements/b1.lean", "statements/b2.lean"], stale);
+  assert.equal(ix.commit, C2);
+  assert.deepEqual([...ix.files.keys()].sort(), ["statements/b1.lean", "statements/b2.lean"], "A's rows are not in B's index");
+
+  // a full load replacing a complete index: only when the record is the one the job read (expect)
+  assert.equal(await t.mainSync(chunk({ commit: C3, syncId: sid(), expect: C1 }), stale), "base_mismatch");
+  assert.equal(await t.mainSync(chunk({ commit: C3, syncId: sid(), expect: null }), stale), "base_mismatch");
+  const g0 = (await t.mainIndex()).gen;
+  assert.equal(await t.mainSync(chunk({ commit: C3, syncId: sid(), expect: C2, observedAt: iso(stale), added: [e("statements/c.lean", "c", null, "2026-11-01T00:00:00Z")] }), stale), "ok");
+  assert.equal((await t.mainIndex()).gen, g0 + 2, "a reset and a publish: two generations");
+  assert.deepEqual([...(await t.mainSnapshot(["statements/b1.lean", "statements/c.lean"], stale)).files.keys()], ["statements/c.lean"]);
+});
+
+test("the D1 store: a path removed and added again keeps its first time; gone; full loads are the job's", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const [s] = store();
+  assert.equal(await s.mainSync(chunk({ commit: C1, syncId: sid(), added: [e("statements/x.lean", "a", null, "2026-11-01T00:00:00Z")], gone: [{ path: "statements/g.lean", addedAt: "2026-10-01T00:00:00Z" }] }), T0), "ok");
+  assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: sid(), removed: ["statements/x.lean"] }), T0), "ok");
+  assert.equal("statements/x.lean" in await files(s, ["statements/x.lean"], T0), false);
+  // added again in a later delta (with a time that goes back, or forward): the first one is kept
+  assert.equal(await s.mainSync(chunk({ commit: C3, base: C2, syncId: sid(), added: [e("statements/x.lean", "b", null, "2026-11-20T00:00:00Z"), e("statements/g.lean", "c", null, "2026-10-15T00:00:00Z"), e("statements/n.lean", "d", null, "2026-10-15T00:00:00Z")] }), T0), "ok");
+  const f = await files(s, ["statements/x.lean", "statements/g.lean", "statements/n.lean"], T0);
+  assert.deepEqual([f["statements/x.lean"].addedAt, f["statements/x.lean"].blob, f["statements/g.lean"].addedAt, f["statements/n.lean"].addedAt],
+    ["2026-11-01T00:00:00.000Z", B("b"), "2026-10-01T00:00:00.000Z", "2026-10-15T00:00:00.000Z"]);
+  // a full load's time is the job's (from the whole first-parent history), even later than one the site held
+  assert.equal(await s.mainSync(chunk({ commit: C3, syncId: sid(), expect: C3, added: [e("statements/x.lean", "b", null, "2026-11-02T00:00:00Z")] }), T0), "ok");
+  assert.equal((await files(s, ["statements/x.lean"], T0))["statements/x.lean"].addedAt, "2026-11-02T00:00:00.000Z");
+  assert.deepEqual(Object.keys(await files(s, ["statements/g.lean", "statements/n.lean"], T0)), [], "not in the new load");
+});
+
+test("mainSnapshot and MAIN_GEN_GUARD: one read, a write that commits nothing once the index changed", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const [s, db] = store();
+  assert.equal(await s.mainSync(chunk({ commit: C1, syncId: sid(), added: [e("proofs/p.lean", "a", 50, "2026-11-01T00:00:00Z")] }), T0), "ok");
+  db.exec("CREATE TABLE t (k INTEGER PRIMARY KEY, v TEXT)"); db.exec("INSERT INTO t VALUES (1, 'x')");
+  const guarded = (gen) => db.prepare(`UPDATE t SET v = 'y' WHERE k = 1 AND ${MAIN_GEN_GUARD}`).run(gen).changes;
+  const snap = await s.mainSnapshot(["proofs/p.lean"], T0);
+  assert.equal(snap.files.get("proofs/p.lean").normLen, 50);
+  assert.equal(guarded(snap.gen + 1), 0);
+  // a confirmation keeps the generation: the evidence still holds
+  assert.equal(await s.mainSync(chunk({ commit: C1, base: C1, syncId: sid() }), T0), "ok");
+  assert.equal((await s.mainSnapshot([], T0)).gen, snap.gen);
+  // a delta in progress, then published: the old generation's write commits nothing
+  const D = sid();
+  assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: D, more: true, removed: ["proofs/p.lean"] }), T0), "ok");
+  assert.equal(guarded(snap.gen), 0, "while a sync is in progress");
+  assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: D, seq: 2 }), T0), "ok");
+  assert.equal(guarded(snap.gen), 0, "after a publish");
+  const now = await s.mainSnapshot(["proofs/p.lean"], T0);
+  assert.equal(now.files.size, 0);
+  assert.equal(guarded(now.gen), 1);
+  // one D1 batch for the record and every path (here 1,200 paths: three statements); any failure: null
+  let batches = 0, prepares = 0;
+  const wrap = { prepare: (q) => { prepares++; return s.db.prepare(q); }, batch: (x) => { batches++; return s.db.batch(x); } };
+  const s2 = Object.assign(Object.create(Object.getPrototypeOf(s)), s, { db: wrap });
+  assert.ok(await s2.mainSnapshot(Array.from({ length: 1200 }, (_, i) => `proofs/q${i}.lean`), T0));
+  assert.deepEqual([batches, prepares], [1, 4]);
+  const broken = Object.assign(Object.create(Object.getPrototypeOf(s)), s, { db: { prepare: s.db.prepare.bind(s.db), batch: async () => { throw new Error("D1 down"); } } });
+  assert.equal(await broken.mainSnapshot(["proofs/p.lean"], T0), null);
+  assert.equal(await freshMainSnapshot(broken, ["proofs/p.lean"], T0), null);
+  assert.equal(await freshMainSnapshot({}, [], T0), null);
+  assert.equal(await freshMainSnapshot({ mainSnapshot: async () => { throw new Error("x"); } }, [], T0), null);
+  assert.equal(await s.mainSnapshot([], new Date(NaN)), null);
+  assert.equal(await s.mainSnapshot([], later(-5)), null, "observed in the future");
 });
 
 test("freshMainIndex fails open", async () => {
-  const at = (syncedAt, extra = {}) => ({ mainIndex: async () => ({ commit: C1, syncedAt, ...extra }) });
+  const at = (observedAt, extra = {}) => ({ mainIndex: async () => ({ commit: C1, syncedAt: observedAt, observedAt, gen: 3, ...extra }) });
   assert.equal(await freshMainIndex(null, T0), null);
   assert.equal(await freshMainIndex({}, T0), null, "a store without the index");
   assert.equal(await freshMainIndex({ mainIndex: async () => { throw new Error("D1 down"); } }, T0), null);
   assert.equal(await freshMainIndex({ mainIndex: async () => null }, T0), null);
-  assert.equal(await freshMainIndex(at(T0.toISOString(), { pending: C2 }), T0), null, "a sync in progress");
+  assert.equal(await freshMainIndex(at(iso(T0), { pending: C2 }), T0), null, "a sync in progress");
   assert.equal(await freshMainIndex(at("not a time"), T0), null);
-  assert.equal(await freshMainIndex(at(later(5).toISOString()), T0), null, "from the future");
-  assert.ok(await freshMainIndex(at(later(-29).toISOString()), T0));
-  assert.equal(await freshMainIndex(at(later(-31).toISOString()), T0), null);
-  assert.ok(await freshMainIndex(at(later(-31).toISOString()), T0, 60 * 60_000), "maxAgeMs");
+  assert.equal(await freshMainIndex(at(iso(later(5))), T0), null, "from the future");
+  assert.equal(await freshMainIndex(at(iso(T0)), new Date(NaN)), null, "now not a time");
+  assert.equal(await freshMainIndex(at(iso(T0), { gen: NaN }), T0), null);
+  assert.deepEqual(await freshMainIndex(at(iso(later(-29))), T0), { commit: C1, syncedAt: iso(later(-29)), observedAt: iso(later(-29)), gen: 3 });
+  assert.equal(await freshMainIndex(at(iso(later(-31))), T0), null);
+  assert.ok(await freshMainIndex(at(iso(later(-31))), T0, 60 * 60_000), "maxAgeMs");
+  // (freshness counts from the observation of main, not from when the sync was recorded)
+  assert.equal(await freshMainIndex({ mainIndex: async () => ({ commit: C1, syncedAt: iso(T0), observedAt: iso(later(-31)), gen: 1 }) }, T0), null);
 });
 
 test("main_sync bodies are validated", () => {
-  const ok = { commit: C1, base: null, reset: true, added: [e("proofs/a.lean", "a", 3, "2026-11-01T00:00:00Z")], removed: [] };
+  const ok = { commit: C1, base: null, syncId: "sync-abcdef", seq: 1, observedAt: "2026-12-05T10:00:00Z", reset: true, added: [e("proofs/a.lean", "a", 3, "2026-11-01T00:00:00Z")], removed: [] };
   const p = parseMainSync(ok);
-  assert.deepEqual(p, { commit: C1, base: null, reset: true, more: false, added: [e("proofs/a.lean", "a", 3, "2026-11-01T00:00:00.000Z")], removed: [] });
+  assert.deepEqual(p, { commit: C1, base: null, expect: null, syncId: "sync-abcdef", seq: 1, observedAt: "2026-12-05T10:00:00.000Z", reset: true, more: false, added: [e("proofs/a.lean", "a", 3, "2026-11-01T00:00:00.000Z")], removed: [], gone: [] });
   const bad = (o) => assert.equal(parseMainSync({ ...ok, ...o }).error, "bad_request", JSON.stringify(o));
-  bad({ commit: "abc" }); bad({ base: "x" }); bad({ base: C2 });   // (reset needs base null)
+  bad({ commit: "abc" }); bad({ base: "x" }); bad({ base: C2 });   // (reset: base null)
+  bad({ reset: false }); bad({ seq: 2 }); bad({ seq: 0 }); bad({ seq: 1.5 }); bad({ syncId: "x" }); bad({ syncId: undefined });
+  bad({ more: "true" }); bad({ reset: 1 }); bad({ expect: "x" });
+  bad({ observedAt: undefined }); bad({ observedAt: "2026-12-05" }); bad({ observedAt: "2026-12-05T10:00:00+01:00" });
   bad({ added: [{ ...ok.added[0], path: "data/x.lean" }] }); bad({ added: [{ ...ok.added[0], path: "proofs/../x.lean" }] });
   bad({ added: [{ ...ok.added[0], blob: "x" }] }); bad({ added: [{ ...ok.added[0], normLen: -1 }] }); bad({ added: [{ ...ok.added[0], normLen: 1.5 }] });
-  bad({ added: [{ ...ok.added[0], addedAt: "soon" }] }); bad({ removed: ["x"] }); bad({ added: "x" });
-  bad({ added: Array.from({ length: MAIN_SYNC_MAX }, () => ok.added[0]), removed: ["proofs/a.lean"] });
+  bad({ added: [{ ...ok.added[0], addedAt: "soon" }] }); bad({ added: [{ ...ok.added[0], addedAt: "Mon, 01 Nov 2026 00:00:00 GMT" }] });
+  bad({ removed: ["x"] }); bad({ added: "x" }); bad({ removed: ["proofs/a.lean"] }); bad({ gone: [{ path: "x", addedAt: "2026-11-01T00:00:00Z" }] });
+  bad({ added: Array.from({ length: MAIN_SYNC_MAX }, (_, i) => e(`proofs/a${i}.lean`, "a", 3, "2026-11-01T00:00:00Z")), removed: ["proofs/b.lean"] });
+  assert.equal(parseMainSync({ ...ok, base: C2, reset: false, gone: [{ path: "proofs/g.lean", addedAt: "2026-11-01T00:00:00Z" }] }).error, "bad_request", "gone: full loads only");
   assert.equal(parseMainSync({ ...ok, added: [{ ...ok.added[0], normLen: null }] }).added[0].normLen, null);
-  assert.equal(parseMainSync({ commit: C1, base: C2, added: [], removed: [] }).reset, false);
+  assert.equal(parseMainSync({ ...ok, expect: C2 }).expect, C2);
+  assert.equal(parseMainSync({ ...ok, reset: undefined }).error, "bad_request", "the first chunk of a full load says reset");
+  assert.deepEqual(parseMainSync({ commit: C1, base: C2, syncId: "sync-abcdef", seq: 3, observedAt: "2026-12-05T10:00:00.5Z", added: [], removed: [] }).observedAt, "2026-12-05T10:00:00.500Z");
 });
 
 // --- the route ---------------------------------------------------------------------------------------------------------
@@ -192,27 +322,35 @@ registerHooks({
   },
 });
 
-test("POST /api/queue main_sync: the batch workflow's token only; GET shows the recorded commit", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+test("POST /api/queue main_state, main_sync: the batch workflow's token only; GET reads nothing of the index", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
   const db = new sqlite.DatabaseSync(":memory:");
   globalThis.__store = new D1SubmitStore(d1(db));
   const { GET, POST } = await import("../app/api/queue/route.ts");
   const post = async (b) => { const r = await POST(new Request("https://x.y/api/queue", { method: "POST", body: JSON.stringify(b) })); return [r.status, await r.json()]; };
-  const body = { action: "main_sync", commit: C1, base: null, reset: true, added: [e("statements/a.lean", "a", null, "2026-11-01T00:00:00Z")], removed: [] };
+  const body = { action: "main_sync", commit: C1, base: null, syncId: "sync-route1", seq: 1, observedAt: "2026-12-05T10:00:00Z", reset: true, added: [e("statements/a.lean", "a", null, "2026-11-01T00:00:00Z")], removed: [] };
   assert.equal((await post({ ...body, oidc: "bad" }))[0], 401);
   assert.equal((await post({ ...body, oidc: "other" }))[0], 401);
+  assert.equal((await post({ action: "main_state", oidc: "bad" }))[0], 401);
   assert.equal(await globalThis.__store.mainIndex(), null);
+  assert.deepEqual(await post({ action: "main_state", oidc: "good" }), [200, { ok: true, state: { commit: null, syncedAt: null, observedAt: null, gen: 0, pending: null, pendingAt: null, syncId: null, seq: 0 } }]);
   assert.equal((await post({ ...body, oidc: "good", commit: "zz" }))[0], 400);
   const [st, ans] = await post({ ...body, oidc: "good" });
   assert.equal(st, 200);
   assert.equal(ans.result, "ok"); assert.equal(ans.ok, true);
   assert.equal(ans.state.commit, C1); assert.equal(ans.state.pending, null);
-  const [, mis] = await post({ ...body, oidc: "good", commit: C3, base: C2, reset: false });
+  const [, mis] = await post({ ...body, oidc: "good", commit: C3, base: C2, reset: false, syncId: "sync-route2" });
   assert.deepEqual([mis.ok, mis.result, mis.state.commit], [false, "base_mismatch", C1]);
+  assert.equal((await post({ action: "main_state", oidc: "good" }))[1].state.commit, C1);
   const g = await (await GET(new Request("https://x.y/api/queue"))).json();
-  assert.equal(g.main.commit, C1);
-  assert.equal((await post({ action: "nope", oidc: "good" }))[1].hint.includes("main_sync"), true);
+  assert.equal("main" in g, false, "the public GET reads nothing of the index");
+  assert.equal((await post({ action: "nope", oidc: "good" }))[1].hint.includes("main_state | main_sync"), true);
   // mainSyncAction alone
-  const r = await mainSyncAction(globalThis.__store, { commit: C2, base: C1, added: [], removed: ["statements/a.lean"] }, later(1));
+  const r = await mainSyncAction(globalThis.__store, { commit: C2, base: C1, syncId: "sync-route3", seq: 1, observedAt: "2026-12-05T10:00:00Z", added: [], removed: ["statements/a.lean"] }, later(1));
   assert.deepEqual([r.status, r.body.result, r.body.state.commit], [200, "ok", C2]);
-  assert.equal((await globalThis.__store.mainFiles(["statements/a.lean"])).size, 0);
+  assert.equal((await globalThis.__store.mainSnapshot(["statements/a.lean"], later(1))).files.size, 0);
+  // main_state unreadable: 503, never an empty record
+  const real = globalThis.__store;
+  globalThis.__store = Object.assign(Object.create(Object.getPrototypeOf(real)), real, { mainSyncState: async () => { throw new Error("D1 down"); } });
+  assert.deepEqual(await post({ action: "main_state", oidc: "good" }), [503, { ok: false, error: "unavailable" }]);
+  globalThis.__store = real;
 });

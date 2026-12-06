@@ -57,6 +57,9 @@ case "${1:-}" in
       last_sweep=$(date +%s)
       SWEEP_DEADLINE=$end bash "$0" --sweep || true
       [[ ! -f $ROOT/tools/site_batch.sh ]] || BC="$BC.site-sweep" bash "$ROOT/tools/site_batch.sh" --sweep || true   # the site's receipts (nothing unless live)
+      # the site's index of main, full loads included (tools/site_batch.sh --main-sync: never in a claim's way; the claims
+      # send only deltas), within the loop
+      [[ ! -f $ROOT/tools/site_batch.sh ]] || BC="$BC.site-main" SITE_DEADLINE=$end bash "$ROOT/tools/site_batch.sh" --main-sync || true
     }
     declare -A tried=()
     # Checked batches land together: one push for up to BATCH_GROUP_MAX of them, at the latest BATCH_GROUP_WAIT seconds

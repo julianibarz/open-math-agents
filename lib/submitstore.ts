@@ -3,7 +3,7 @@
  * the append-only receipt chain (lib/submitcore.ts). No Workers imports, so tests run it against node:sqlite.
  * The schema is created on first use (CREATE ... IF NOT EXISTS), once per isolate.
  */
-import type { MainEntry, MainFile, MainIndexStore, MainSyncOpts, MainSyncState } from "@/lib/mainindex";
+import type { MainFile, MainIndexStore, MainSnapshot, MainSyncRequest, MainSyncResult, MainSyncState } from "@/lib/mainindex";
 import type {
   Blob, CommitLimits, CreditReceipt, CreditState, Hold, QueueFile, QueueResult, QueueStore, Receipt, ReserveLimits, ReserveResult,
   SubmissionRow, SubmitStore,
@@ -88,16 +88,32 @@ export const SCHEMA = [
   // The lapsed leases of each receipt (a claim that held it ran out with no report: its job died, e.g. a runner lost,
   // killed or timed out), counted by the claim that finds them (claim, sweepLapsed): n, and the latest. Not attempts.
   `CREATE TABLE IF NOT EXISTS sub_lapses (seq INTEGER PRIMARY KEY, n INTEGER NOT NULL, last_at TEXT NOT NULL)`,
-  // The index of main (lib/mainindex.ts; kept by the batch job, tools/main_sync.sh): every statements/, reductions/ and
-  // proofs/ *.lean file on main, its blob, its length for the shortest-proof rule (norm_len: tools/prooflen.py, null
-  // when the job could not read it) and added_at, when the first-parent commit that first added it reached main.
-  `CREATE TABLE IF NOT EXISTS main_files (path TEXT PRIMARY KEY, blob TEXT NOT NULL, norm_len INTEGER, added_at TEXT NOT NULL) WITHOUT ROWID`,
-  // the commit of main that main_files describes ('' while none: a full load in progress), when a sync last confirmed
-  // it, and a sync sent in chunks that has not had its last one yet (pending, the commit it goes to; pending_at, its
-  // latest chunk): the index is not used while one is (lib/mainindex.ts freshMainIndex)
+  // The index of main (lib/mainindex.ts; kept by the batch job, tools/main_sync.py): every statements/, reductions/ and
+  // proofs/ *.lean file ever seen on main, its blob, its length for the shortest-proof rule (norm_len: tools/prooflen.py,
+  // null when the job could not read it) and added_at, when the first-parent commit that first added it reached main.
+  // load_gen: the full load (main_sync.load_gen) whose index holds it; any other value or NULL, not on main (a row kept
+  // only for its added_at: a path removed and added again keeps its first time). A full load begins a new load_gen, so
+  // emptying the index writes nothing (never a DELETE of every row in one statement).
+  `CREATE TABLE IF NOT EXISTS main_files (path TEXT PRIMARY KEY, blob TEXT NOT NULL, norm_len INTEGER, added_at TEXT NOT NULL,
+     load_gen INTEGER) WITHOUT ROWID`,
+  // the commit of main that main_files describes ('' while none: a full load in progress), when a sync last confirmed it
+  // (synced_at) and when the job observed it on main (observed_at: freshness counts from it), gen (bumped by every
+  // publish that may change the index and by every reset: lib/mainindex.ts MAIN_GEN_GUARD), load_gen (the full load
+  // whose rows are the index), and the sync in chunks in progress (pending, the commit it goes to; pending_at, its
+  // latest chunk; sync_id and seq, its id and the last chunk applied, kept after it ends so a retry is recognized)
   `CREATE TABLE IF NOT EXISTS main_sync (k INTEGER PRIMARY KEY CHECK (k = 1), commit_sha TEXT NOT NULL, synced_at TEXT NOT NULL,
-     pending TEXT, pending_at TEXT)`,
+     observed_at TEXT, gen INTEGER NOT NULL DEFAULT 0, load_gen INTEGER NOT NULL DEFAULT 0, pending TEXT, pending_at TEXT,
+     sync_id TEXT, seq INTEGER NOT NULL DEFAULT 0)`,
 ];
+// lib/mainindex.ts MAIN_INDEX_MAX_AGE_MS, MAIN_SYNC_STALE_MS and mainIndexUsable, restated: this module imports no values,
+// so the tests load it alone (tests/mainindex.test.mjs checks that the two agree)
+const MAIN_MAX_AGE_MS = 30 * 60_000, MAIN_STALE_MS = 15 * 60_000;
+function mainUsable(m: { commit_sha: string; observed_at: string | null; pending: string | null }, now: Date, maxAgeMs: number): boolean {
+  if (m.pending || !m.commit_sha || typeof m.observed_at !== "string") return false;
+  const at = Date.parse(m.observed_at), t = now instanceof Date ? now.getTime() : NaN;
+  if (!Number.isFinite(at) || !Number.isFinite(t) || !(maxAgeMs > 0)) return false;
+  return t - at <= maxAgeMs && at - t <= 60_000;
+}
 /**
  * One-time fills of tables added after the queue had rows, run by init only while the table is empty. They used to be
  * part of SCHEMA with the guard NOT EXISTS (SELECT 1 FROM <table>) alone, which D1 still billed as a scan of the joined
@@ -865,69 +881,134 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     return x ? { ...toQueueFile(x), state: String(x.state), landedSha: x.landed_sha ?? null } : null;
   }
   // --- the index of main (lib/mainindex.ts) ---------------------------------------------------------------------------
-  /** The complete index (null: none, or a full load in progress); `pending` while a sync in chunks is in progress. */
+  /** The recorded index from one row (null: none, or a full load in progress); `pending` while a sync is in progress. */
   async mainIndex() {
     await this.init();
-    const r = await this.db.prepare("SELECT commit_sha, synced_at, pending FROM main_sync WHERE k = 1")
-      .first<{ commit_sha: string; synced_at: string; pending: string | null }>();
+    const r = await this.db.prepare("SELECT commit_sha, synced_at, observed_at, gen, pending FROM main_sync WHERE k = 1")
+      .first<{ commit_sha: string; synced_at: string; observed_at: string | null; gen: number; pending: string | null }>();
     if (!r || !r.commit_sha) return null;
-    return { commit: r.commit_sha, syncedAt: r.synced_at, ...(r.pending ? { pending: r.pending } : {}) };
+    return { commit: r.commit_sha, syncedAt: r.synced_at, observedAt: r.observed_at ?? "", gen: Number(r.gen), ...(r.pending ? { pending: r.pending } : {}) };
   }
   async mainSyncState(): Promise<MainSyncState> {
     await this.init();
-    const r = await this.db.prepare("SELECT commit_sha, synced_at, pending, pending_at FROM main_sync WHERE k = 1")
-      .first<{ commit_sha: string; synced_at: string; pending: string | null; pending_at: string | null }>();
-    return { commit: r?.commit_sha || null, syncedAt: r?.commit_sha ? r.synced_at : null, pending: r?.pending ?? null, pendingAt: r?.pending_at ?? null };
-  }
-  /** The files of these paths on main, as the index holds them (paths it does not hold are left out). One statement per
-   * 500 paths, passed as one JSON parameter (json_each), so D1's 100 parameters a statement never bind it. */
-  async mainFiles(paths: string[]): Promise<Map<string, MainFile>> {
-    await this.init();
-    const out = new Map<string, MainFile>();
-    const uniq = [...new Set(paths)];
-    for (let i = 0; i < uniq.length; i += 500) {
-      const r = await this.db.prepare(
-        "SELECT path, blob, norm_len, added_at FROM main_files WHERE path IN (SELECT value FROM json_each(?))",
-      ).bind(JSON.stringify(uniq.slice(i, i + 500))).all<{ path: string; blob: string; norm_len: number | null; added_at: string }>();
-      for (const x of r.results) out.set(x.path, { blob: x.blob, normLen: x.norm_len === null ? null : Number(x.norm_len), addedAt: x.added_at });
-    }
-    return out;
+    const r = await this.db.prepare("SELECT commit_sha, synced_at, observed_at, gen, pending, pending_at, sync_id, seq FROM main_sync WHERE k = 1")
+      .first<{ commit_sha: string; synced_at: string; observed_at: string | null; gen: number; pending: string | null; pending_at: string | null; sync_id: string | null; seq: number }>();
+    return {
+      commit: r?.commit_sha || null, syncedAt: r?.commit_sha ? r.synced_at : null, observedAt: r?.commit_sha ? r.observed_at ?? null : null,
+      gen: Number(r?.gen ?? 0), pending: r?.pending ?? null, pendingAt: r?.pending_at ?? null, syncId: r?.sync_id ?? null, seq: Number(r?.seq ?? 0),
+    };
   }
   /**
-   * One chunk of a sync (lib/mainindex.ts MainIndexStore.mainSync), in ONE transaction: the base checked (a row of
-   * sub_guard whose CHECK fails the transaction otherwise), the removed paths deleted, the added ones written (a path
-   * held already keeps the earlier added_at), and the record moved: to `commit` on the last chunk, to pending before it.
-   * The base holds when the record is `base` with no sync in progress, or when this is the next chunk of the sync to
-   * `commit` that started from `base` ('' for a full load). reset (a full load) needs no base: it empties the index.
+   * The index's record and the files of these paths it holds, in ONE D1 batch (one transaction: the record and the rows
+   * are of the same index): one statement per 500 paths, each passed as one JSON parameter (json_each), so D1's 100
+   * parameters a statement never bind it. Null when the index cannot be used now (mainUsable, above) or
+   * on any error.
    */
-  async mainSync(commit: string, base: string | null, added: MainEntry[], removed: string[], now: Date, opts: MainSyncOpts = {}): Promise<"ok" | "base_mismatch"> {
-    await this.init();
-    const at = now.toISOString(), b = opts.reset ? "" : base ?? "";
-    const holds = `SELECT COUNT(*) FROM main_sync WHERE k = 1 AND commit_sha = ?1 AND ((pending IS NULL AND ?1 <> '') OR pending = ?2)`;
-    const stmts = opts.reset ? [
-      this.db.prepare("DELETE FROM main_files"),
-      this.db.prepare("INSERT OR REPLACE INTO main_sync (k, commit_sha, synced_at, pending, pending_at) VALUES (1, '', ?1, ?2, ?1)").bind(at, commit),
-    ] : [this.db.prepare(`INSERT OR REPLACE INTO sub_guard (id, ok) VALUES (3, (${holds}))`).bind(b, commit)];
-    if (removed.length) stmts.push(this.db.prepare("DELETE FROM main_files WHERE path IN (SELECT value FROM json_each(?))").bind(JSON.stringify(removed)));
-    if (added.length) {
-      stmts.push(this.db.prepare(
-        `INSERT INTO main_files (path, blob, norm_len, added_at)
-         SELECT json_extract(value, '$.path'), json_extract(value, '$.blob'), json_extract(value, '$.normLen'), json_extract(value, '$.addedAt')
-         FROM json_each(?) WHERE true
-         ON CONFLICT (path) DO UPDATE SET blob = excluded.blob, norm_len = excluded.norm_len, added_at = MIN(main_files.added_at, excluded.added_at)`,
-      ).bind(JSON.stringify(added.map((e) => ({ path: e.path, blob: e.blob, normLen: e.normLen, addedAt: e.addedAt })))));
+  async mainSnapshot(paths: string[], now: Date, maxAgeMs: number = MAIN_MAX_AGE_MS): Promise<MainSnapshot | null> {
+    try {
+      await this.init();
+      const uniq = [...new Set(paths)];
+      const stmts = [this.db.prepare("SELECT commit_sha, synced_at, observed_at, gen, pending FROM main_sync WHERE k = 1")];
+      for (let i = 0; i < uniq.length; i += 500) {
+        stmts.push(this.db.prepare(
+          `SELECT path, blob, norm_len, added_at FROM main_files WHERE path IN (SELECT value FROM json_each(?))
+             AND load_gen = (SELECT load_gen FROM main_sync WHERE k = 1)`,
+        ).bind(JSON.stringify(uniq.slice(i, i + 500))));
+      }
+      const res = (await this.db.batch(stmts)) as { results?: Record<string, unknown>[] }[];
+      if (!Array.isArray(res) || res.length !== stmts.length) return null;
+      const m = res[0]?.results?.[0] as { commit_sha: string; observed_at: string | null; gen: number; pending: string | null } | undefined;
+      if (!m || !mainUsable(m, now, maxAgeMs)) return null;
+      const gen = Number(m.gen);
+      if (!Number.isSafeInteger(gen)) return null;
+      const files = new Map<string, MainFile>();
+      for (const r of res.slice(1)) {
+        if (!Array.isArray(r?.results)) return null;
+        for (const x of r.results as { path: string; blob: string; norm_len: number | null; added_at: string }[]) {
+          files.set(x.path, { blob: x.blob, normLen: x.norm_len === null ? null : Number(x.norm_len), addedAt: x.added_at });
+        }
+      }
+      return { commit: m.commit_sha, gen, observedAt: m.observed_at as string, files };
+    } catch {
+      return null;
     }
-    stmts.push(opts.more
-      ? this.db.prepare("UPDATE main_sync SET pending = ?, pending_at = ? WHERE k = 1").bind(commit, at)
-      : this.db.prepare("UPDATE main_sync SET commit_sha = ?, synced_at = ?, pending = NULL, pending_at = NULL WHERE k = 1").bind(commit, at));
+  }
+  /**
+   * One chunk of a sync (lib/mainindex.ts MainIndexStore.mainSync), in ONE transaction: whether it applies checked first
+   * (a row of sub_guard whose CHECK fails the transaction otherwise), then the record moved (a reset: a new gen and
+   * load_gen; the sync's id and this chunk's number), the removed paths out of the index, the added ones written, the
+   * gone ones' first additions kept, and on the last chunk the index published. A chunk that does not apply writes
+   * nothing: "ok" when it is one already applied (a retry: same syncId and seq), "base_mismatch" otherwise.
+   */
+  async mainSync(r: MainSyncRequest, now: Date): Promise<MainSyncResult> {
+    await this.init();
+    const at = now.toISOString(), stale = new Date(now.getTime() - MAIN_STALE_MS).toISOString();
+    // (times stored as toISOString's, so they compare as strings; observed never after now: a clock ahead is not believed)
+    const norm = (t: string) => new Date(Date.parse(t)).toISOString();
+    const observed = norm(r.observedAt) < at ? norm(r.observedAt) : at;
+    const P = [r.commit, r.base ?? "", r.expect ?? "", r.syncId, r.seq, stale];
+    // ?1 commit, ?2 base ('' for a full load), ?3 expect ('' none), ?4 syncId, ?5 seq, ?6 stale (a pending_at before it)
+    const applies = r.reset
+      ? `(NOT EXISTS (SELECT 1 FROM main_sync WHERE k = 1) OR EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND
+           ((pending IS NULL AND commit_sha = ?3) OR (pending IS NOT NULL AND pending_at < ?6))))`
+      : r.seq === 1
+        ? `EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND pending IS NULL AND ?2 <> '' AND commit_sha = ?2)`
+        : `EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND pending = ?1 AND sync_id = ?4 AND seq = ?5 - 1)`;
+    const all = "COALESCE(?1, ?2, ?3, ?4, ?5, ?6) IS NOT NULL";   // (every parameter named in each statement: D1 counts them)
+    const applied = `EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND sync_id = ?4 AND seq = ?5 AND (pending = ?1 OR (pending IS NULL AND commit_sha = ?1)))`;
+    const stmts = [this.db.prepare(`INSERT OR REPLACE INTO sub_guard (id, ok) VALUES (3, (SELECT CASE WHEN ${applies} AND ${all} THEN 1 ELSE 0 END))`).bind(...P)];
+    if (r.reset) {
+      stmts.push(this.db.prepare("INSERT INTO main_sync (k, commit_sha, synced_at) VALUES (1, '', '') ON CONFLICT (k) DO NOTHING"));
+      stmts.push(this.db.prepare(
+        `UPDATE main_sync SET gen = gen + 1, load_gen = gen + 1, commit_sha = '', synced_at = '', observed_at = NULL,
+           pending = ?1, pending_at = ?2, sync_id = ?3, seq = 1 WHERE k = 1`,
+      ).bind(r.commit, at, r.syncId));
+    } else {
+      stmts.push(this.db.prepare("UPDATE main_sync SET pending = ?1, pending_at = ?2, sync_id = ?3, seq = ?4 WHERE k = 1").bind(r.commit, at, r.syncId, r.seq));
+    }
+    if (r.removed.length) {
+      stmts.push(this.db.prepare(
+        "UPDATE main_files SET load_gen = NULL WHERE path IN (SELECT value FROM json_each(?1)) AND load_gen = (SELECT load_gen FROM main_sync WHERE k = 1)",
+      ).bind(JSON.stringify(r.removed)));
+    }
+    if (r.added.length) {
+      // (a delta keeps the first added_at the site knows for the path, held or removed earlier; a full load's is the job's,
+      // read from the whole first-parent history)
+      stmts.push(this.db.prepare(
+        `INSERT INTO main_files (path, blob, norm_len, added_at, load_gen)
+         SELECT json_extract(value, '$.path'), json_extract(value, '$.blob'), json_extract(value, '$.normLen'), json_extract(value, '$.addedAt'),
+           (SELECT load_gen FROM main_sync WHERE k = 1)
+         FROM json_each(?1) WHERE true
+         ON CONFLICT (path) DO UPDATE SET blob = excluded.blob, norm_len = excluded.norm_len, load_gen = excluded.load_gen,
+           added_at = CASE WHEN ?2 = 1 THEN excluded.added_at ELSE main_files.added_at END`,
+      ).bind(JSON.stringify(r.added.map((e) => ({ path: e.path, blob: e.blob, normLen: e.normLen, addedAt: norm(e.addedAt) }))), r.base === null ? 1 : 0));
+    }
+    if (r.gone.length) {
+      stmts.push(this.db.prepare(
+        `INSERT INTO main_files (path, blob, norm_len, added_at, load_gen)
+         SELECT json_extract(value, '$.path'), '', NULL, json_extract(value, '$.addedAt'), NULL FROM json_each(?1) WHERE true
+         ON CONFLICT (path) DO UPDATE SET added_at = excluded.added_at
+           WHERE main_files.load_gen IS NOT (SELECT load_gen FROM main_sync WHERE k = 1)`,
+      ).bind(JSON.stringify(r.gone.map((g) => ({ path: g.path, addedAt: norm(g.addedAt) })))));
+    }
+    if (!r.more) {
+      // published: an empty one-chunk sync of the commit recorded only confirms it (observed again), its gen kept
+      const same = !r.reset && r.seq === 1 && r.base === r.commit && !r.added.length && !r.removed.length;
+      stmts.push(this.db.prepare(
+        `UPDATE main_sync SET observed_at = CASE WHEN commit_sha = ?1 AND observed_at IS NOT NULL AND observed_at > ?3 THEN observed_at ELSE ?3 END,
+           commit_sha = ?1, synced_at = ?2, gen = gen + ?4, pending = NULL, pending_at = NULL WHERE k = 1`,
+      ).bind(r.commit, at, observed, same ? 0 : 1));
+    }
     try {
       await this.db.batch(stmts);
       return "ok";
     } catch (e) {
-      // the base did not hold (nothing was written): any other failure is the database's, and thrown
-      if (opts.reset) throw e;
-      const ok = await this.db.prepare(`SELECT (${holds}) AS n`).bind(b, commit).first<{ n: number }>();
-      if (Number(ok?.n ?? 0) > 0) throw e;
+      // it did not apply (nothing was written): a retry of a chunk already applied, or another sync's record; any other
+      // failure is the database's, and thrown
+      const x = await this.db.prepare(`SELECT (SELECT CASE WHEN ${applied} AND ${all} THEN 1 ELSE 0 END) AS dup, (SELECT CASE WHEN ${applies} THEN 1 ELSE 0 END) AS ok`)
+        .bind(...P).first<{ dup: number; ok: number }>();
+      if (Number(x?.dup ?? 0) > 0) return "ok";
+      if (Number(x?.ok ?? 0) > 0) throw e;
       return "base_mismatch";
     }
   }

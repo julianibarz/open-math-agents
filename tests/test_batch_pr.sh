@@ -441,6 +441,7 @@ setup
 cat > "$fx/repo/tools/site_batch.sh" <<EOF
 #!/usr/bin/env bash
 [[ \${1:-} == --sweep ]] && exit 0
+[[ \${1:-} == --main-sync ]] && { echo "\${SITE_DEADLINE:-none}" > "$fx/site-main-deadline"; exit 0; }
 echo "\${SITE_DEADLINE:-none}" > "$fx/site-deadline"
 echo "\${BATCH_MAP_SECONDS:-none} \${BATCH_MAP_DIFF_SECONDS:-none}" > "$fx/site-map-budget"
 echo "the site's receipt numbers are reused (its database restored?): receipt 3 landed on main as x; nothing lands until it is put right" >&2
@@ -452,6 +453,9 @@ rm -f "$fx/search.txt"
 grep -q '^::error title=Site queue halted::site_batch.sh: .*receipt numbers are reused' "$fx/out" || fail "no error annotation for a halted site queue: $(cat "$fx/out")"
 d=$(cat "$fx/site-deadline" 2>/dev/null)
 [[ $d =~ ^[0-9]+$ ]] && (( d - t0 >= 4200 && d - t0 <= 4300 )) || fail "site_batch.sh's deadline: $d (loop started $t0)"
+# (the site's index of main, full loads included, with the sweeps: within the loop, never past its end)
+d=$(cat "$fx/site-main-deadline" 2>/dev/null)
+[[ $d =~ ^[0-9]+$ ]] && (( d - t0 >= 0 && d - t0 <= 100 )) || fail "site_batch.sh --main-sync's deadline: $d (loop started $t0)"
 # (the site claim's map of the open batches: a short budget, the pass's own map having just read what it could)
 [[ $(cat "$fx/site-map-budget" 2>/dev/null) == "60 60" ]] || fail "site_batch.sh's map budget in the loop: $(cat "$fx/site-map-budget" 2>/dev/null)"
 rm -f "$fx/repo/tools/site_batch.sh"
