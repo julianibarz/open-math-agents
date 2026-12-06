@@ -134,7 +134,11 @@ m = job["strategy"]["matrix"]["shard"]
 assert "inputs.lane && format('[{0}]', toJSON(inputs.lane))" in m and "'[0]'" in m and "'[0, 1, 2, 3, 4, 5]'" in m and "site-" not in m, m
 steps = {s.get("name"): s for s in job["steps"]}
 names = [s.get("name") or s.get("uses") for s in job["steps"]]
-assert names[:4] == ["Lean on this runner (SITE_NO_LOCAL_LEAN)", "The site lane asked for", "Start the site lanes", "actions/checkout@v4"], names
+assert names[:5] == ["Rented runner, this repository's main only", "Lean on this runner (SITE_NO_LOCAL_LEAN)", "The site lane asked for", "Start the site lanes", "actions/checkout@v4"], names
+# the rented runner's guard: first, only off GitHub-hosted runners (hosted runs unchanged)
+guard = steps["Rented runner, this repository's main only"]
+assert guard["if"] == "${{ runner.environment != 'github-hosted' }}", guard
+assert guard["env"] == {"EVENT": "${{ github.event_name }}", "REF": "${{ github.ref }}", "REPOSITORY": "${{ github.repository }}"}, guard["env"]
 # SITE_NO_LOCAL_LEAN: first, from the runner's kind (and the variable); no Lean tree set up with it on
 nolocal = steps["Lean on this runner (SITE_NO_LOCAL_LEAN)"]
 assert nolocal["id"] == "nolocal" and nolocal["env"]["KIND"] == "${{ runner.environment }}", nolocal
@@ -157,7 +161,10 @@ assert "inputs.lane && startsWith(format('{0}', matrix.shard), 'site-')" in agai
 assert again["env"]["LANE"] == "${{ matrix.shard }}"
 # the step scripts, for the stub gh below
 sub = lambda r: r.replace("${{ github.repository }}", "o/r").replace("${{ github.run_id }}", "9")
-for n, f in ((check, "check"), (start, "start"), (nxt, "next"), (again, "again"), (nolocal, "nolocal")):
+# the merger (backlog.yml): the same guard, first, with the same script
+b = yaml.safe_load(open(sys.argv[1].replace("batch-pr.yml", "backlog.yml")))["jobs"]["merge"]
+assert b["steps"][0] == guard, b["steps"][0]
+for n, f in ((check, "check"), (start, "start"), (nxt, "next"), (again, "again"), (nolocal, "nolocal"), (guard, "guard")):
     assert "${{" not in sub(n["run"]), n["run"]
     open(f"{sys.argv[2]}/{f}.sh", "w").write(sub(n["run"]))
 EOF
@@ -171,7 +178,7 @@ EOF
 runs() { printf '[%s]\n' "$(IFS=,; echo "$*")" > "$fx/runs.json"; }
 run() { printf '{"databaseId": %s, "status": "%s", "displayTitle": "%s"}' "$1" "$2" "$3"; }
 step() { local f=$1; shift; rm -f "$fx/dispatched"; RC=0   # as Actions runs a step: bash -e
-  env RUNNER_TEMP="$fx/rt" SITE_LANES="site-0 site-1" "$@" bash -e "$fx/wf/$f.sh" > "$fx/out" 2>&1 || RC=$?; }
+  env -u OMA_NO_LOCAL_CHECKS RUNNER_TEMP="$fx/rt" SITE_LANES="site-0 site-1" "$@" bash -e "$fx/wf/$f.sh" > "$fx/out" 2>&1 || RC=$?; }
 dispatched() { cat "$fx/dispatched" 2>/dev/null; }
 mkdir -p "$fx/rt"
 # SITE_NO_LOCAL_LEAN: on unless GitHub-hosted (an unknown kind: on); with it on, the job stops for a pull request's
@@ -192,6 +199,83 @@ for bad in ACCEPT=check WAVES=0 URL= KEYS= SECOND_TRY=0 CHECKS_HERE=1; do
 done
 nl_step WAVES=0 ACCEPT=check SECOND_TRY=1 URL= KEYS= VAR= CHECKS_HERE=1 KIND=github-hosted
 (( RC == 0 )) || fail "nolocal step, hosted, check mode and a pull request: rc $RC"
+# OMA_NO_LOCAL_CHECKS=1, from the runner's own environment (no step sets it): on whatever the runner's kind or the
+# variable; land mode forced (SITE_REMOTE_ACCEPT=check is no error), the server itself still required; 0: off
+for kind in github-hosted self-hosted; do
+  nl_step "${land[@]}" KIND=$kind ACCEPT=check OMA_NO_LOCAL_CHECKS=1
+  (( RC == 0 )) && grep -qx 'SITE_NO_LOCAL_LEAN=1' "$fx/rt/env" && grep -qx 'nolocal=1' "$fx/rt/out" && grep -q 'SITE_REMOTE_ACCEPT=land and SITE_REMOTE_FAULT=defer are forced' "$fx/out" ||
+    fail "nolocal step, OMA_NO_LOCAL_CHECKS=1 on $kind: rc $RC $(cat "$fx/out")"
+done
+nl_step "${land[@]}" KIND=github-hosted OMA_NO_LOCAL_CHECKS=yes
+(( RC == 0 )) && grep -qx 'SITE_NO_LOCAL_LEAN=1' "$fx/rt/env" || fail "nolocal step, OMA_NO_LOCAL_CHECKS=yes: not on"
+nl_step "${land[@]}" KIND=github-hosted OMA_NO_LOCAL_CHECKS=0
+(( RC == 0 )) && grep -qx 'SITE_NO_LOCAL_LEAN=0' "$fx/rt/env" || fail "nolocal step, OMA_NO_LOCAL_CHECKS=0: not off"
+for bad in WAVES=0 URL= KEYS= SECOND_TRY=0 CHECKS_HERE=1; do
+  nl_step "${land[@]}" KIND=github-hosted OMA_NO_LOCAL_CHECKS=1 "$bad"
+  (( RC == 1 )) && grep -q '^::error title=batch-pr::SITE_NO_LOCAL_LEAN=1' "$fx/out" || fail "nolocal step, OMA_NO_LOCAL_CHECKS=1, $bad: rc $RC $(cat "$fx/out")"
+done
+# the rented runner's guard (batch-pr.yml and backlog.yml): this repository's schedule, dispatch or push on main only
+for ev in schedule workflow_dispatch push; do
+  step guard EVENT=$ev REF=refs/heads/main REPOSITORY=lefttosolve2/open-math-agents
+  (( RC == 0 )) || fail "rented guard: $ev on main refused: $(cat "$fx/out")"
+done
+for bad in "EVENT=pull_request REF=refs/heads/main" "EVENT=pull_request_target REF=refs/heads/main" "EVENT=pull_request REF=refs/pull/7/merge" \
+    "EVENT=push REF=refs/heads/dev" "EVENT=workflow_dispatch REF=refs/heads/dev" "EVENT=schedule REF=refs/tags/v1" "EVENT=issue_comment REF=refs/heads/main" \
+    "EVENT= REF=refs/heads/main" "EVENT=schedule REF=refs/heads/main REPOSITORY=someone/open-math-agents" "EVENT=schedule REF=refs/heads/main REPOSITORY="; do
+  # shellcheck disable=SC2086  # (word-split on purpose: NAME=value pairs)
+  step guard REPOSITORY=lefttosolve2/open-math-agents $bad
+  (( RC == 1 )) && grep -q '^::error title=Rented runner::' "$fx/out" || fail "rented guard: $bad let through: rc $RC $(cat "$fx/out")"
+done
+# runs-on: the rented label (repository variable RENTED_RUNNER_LABEL) for a site lane's run and the merger only; the
+# variable unset, every run on ubuntu-latest (as before). The expressions evaluated: && and || return an operand, as
+# GitHub's do; an empty string is false.
+python3 -I - "$here/.github/workflows/batch-pr.yml" "$here/.github/workflows/backlog.yml" <<'PY' || fail "runs-on"
+import json, re, sys, yaml
+def ev(expr, inputs, vars):
+    e = expr.strip()
+    assert e.startswith("${{") and e.endswith("}}"), e
+    e = e[3:-2].strip()
+    py = e.replace("&&", " and ").replace("||", " or ")
+    names = set(re.findall(r"[A-Za-z_][A-Za-z_.]*", re.sub(r"'[^']*'", "", py)))
+    assert names <= {"and", "or", "inputs.lane", "vars.RENTED_RUNNER_LABEL", "fromJSON", "format", "toJSON"}, names
+    py = py.replace("inputs.lane", "I").replace("vars.RENTED_RUNNER_LABEL", "V")
+    fmt = lambda f, *a: re.sub(r"\{(\d+)\}", lambda m: str(a[int(m.group(1))]), f)
+    return eval(py, {"I": inputs.get("lane", ""), "V": vars.get("RENTED_RUNNER_LABEL", ""), "fromJSON": json.loads, "toJSON": json.dumps, "format": fmt})
+bp = yaml.safe_load(open(sys.argv[1]))["jobs"]["batch"]["runs-on"]
+bl = yaml.safe_load(open(sys.argv[2]))["jobs"]["merge"]["runs-on"]
+lbl = {"RENTED_RUNNER_LABEL": "lts-rented"}
+assert ev(bp, {}, {}) == "ubuntu-latest" and ev(bp, {"lane": "site-0"}, {}) == "ubuntu-latest", bp   # (unset: as before)
+assert ev(bp, {"lane": "site-1"}, lbl) == ["self-hosted", "lts-rented"], ev(bp, {"lane": "site-1"}, lbl)
+assert ev(bp, {}, lbl) == "ubuntu-latest" and ev(bp, {"lane": ""}, lbl) == "ubuntu-latest"   # (the shards, a maintainer's run)
+assert ev(bp, {"lane": "site-0"}, {"RENTED_RUNNER_LABEL": 'a"b'}) == ["self-hosted", 'a"b']   # (quoted: toJSON)
+assert ev(bl, {}, {}) == "ubuntu-latest" and ev(bl, {}, lbl) == ["self-hosted", "lts-rented"], bl
+PY
+# OMA_NO_LOCAL_CHECKS comes from the runner's own environment: no workflow sets, clears or overrides it (no env: key of
+# that name at any level, no env: from an expression, no write to GITHUB_ENV, no unset/export/assignment in a step),
+# and no tool assigns or unsets it
+python3 -I - "$here" <<'PY' || fail "OMA_NO_LOCAL_CHECKS overridden somewhere"
+import glob, os, re, sys, yaml
+root = sys.argv[1]; bad = []
+def walk(o, where):
+    if isinstance(o, dict):
+        for k, v in o.items():
+            if k == "env" and isinstance(v, dict) and "OMA_NO_LOCAL_CHECKS" in v: bad.append(f"{where}: env: OMA_NO_LOCAL_CHECKS")
+            if k == "env" and isinstance(v, str): bad.append(f"{where}: env from an expression ({v})")
+            walk(v, where)
+    elif isinstance(o, list):
+        for v in o: walk(v, where)
+setters = re.compile(r"(unset|export|declare|typeset|local|readonly|env\s+-u)\b[^\n#]*\bOMA_NO_LOCAL_CHECKS\b|(^|[\s;&|(])OMA_NO_LOCAL_CHECKS=|OMA_NO_LOCAL_CHECKS[^\n]*GITHUB_ENV|GITHUB_ENV[^\n]*OMA_NO_LOCAL_CHECKS|env\s+-i\b", re.M)
+def code(f):   # (comments and double-quoted strings left out: messages may name the switch)
+    return "\n".join(re.sub(r'"[^"\n]*"', '""', l) for l in open(f).read().splitlines() if not l.lstrip().startswith("#"))
+wfs = glob.glob(f"{root}/.github/workflows/*.y*ml") + glob.glob(f"{root}/.github/actions/**/*.y*ml", recursive=True)
+assert len(wfs) > 5, wfs
+for f in wfs:
+    walk(yaml.safe_load(open(f)), os.path.basename(f))
+    bad += [f"{os.path.basename(f)}: {m.group(0)}" for m in setters.finditer(code(f))]
+for f in ("batch_pr.sh", "site_batch.sh", "site_batch_remote.sh", "site_lane.sh", "batch_lib.sh"):
+    bad += [f"{f}: {m.group(0)}" for m in setters.finditer(code(f"{root}/tools/{f}"))]
+assert not bad, bad
+PY
 # the lane asked for: site-0 or site-1 alone
 step check LANE=site-1 OTHER=; (( RC == 0 )) || fail "lane site-1 refused: $(cat "$fx/out")"
 for bad in site-2 SITE-0 "site-0 site-1" site- ""; do
