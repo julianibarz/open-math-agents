@@ -23,9 +23,13 @@ def iso_epoch(s):
     import calendar
     return calendar.timegm(time.strptime(s[:19], "%Y-%m-%dT%H:%M:%S"))
 def main_state():
-    st = {"commit": None, "syncedAt": None, "observedAt": None, "gen": 0, "pending": None, "pendingAt": None, "syncId": None, "seq": 0}
+    st = {"commit": None, "syncedAt": None, "observedAt": None, "observedCommit": None, "gen": 0, "pending": None, "pendingAt": None, "syncId": None, "seq": 0}
     st.update(json.loads(read("main.json", "{}")))
+    if st["observedAt"] and not st["observedCommit"]: st["observedCommit"] = st["commit"]   # (a record written by a test)
     return st
+def fresh(st, c, observed):   # as lib/submitstore.ts mainFresh: the record's observation older, or the same second and commit
+    o = st.get("observedAt")
+    return not o or o < observed or o == observed and st.get("observedCommit") == c
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -104,27 +108,41 @@ class H(BaseHTTPRequestHandler):
                     es is not None and st["syncId"] == es.get("syncId") and st["seq"] == es.get("seq")
             elif k == 1: ok = st["pending"] is None and bool(base) and st["commit"] == base
             else: ok = st["pending"] == c and st["syncId"] == sid and st["seq"] == k - 1
-            # (observedAt monotonic: a sync that would change the commit, observed before the record's, is refused)
-            observed = min(b.get("observedAt") or "", iso(now))
-            if st["commit"] != c and st.get("observedAt") and st["observedAt"] > observed: ok = False
+            # (observations strictly ordered: a sync that does not keep the commit, observed before the record's or in
+            # the same second of another commit, is refused)
+            observed = min((b.get("observedAt") or "")[:19] + "Z", iso(now))
+            if (b.get("reset") or st["commit"] != c) and not fresh(st, c, observed): ok = False
             dup = st["syncId"] == sid and st["seq"] == k and (st["pending"] == c or st["pending"] is None and st["commit"] == c)
             if not ok or dup:
                 return self.send(200, {"ok": dup, "result": "ok" if dup else "base_mismatch", "state": st})
+            def observe():
+                if not (st.get("observedAt") and st["observedAt"] > observed): st.update(observedAt=observed, observedCommit=c)
             if b.get("reset"):
-                files = {}; st.update(commit=None, syncedAt=None, gen=st["gen"] + 1)   # (observedAt kept, as the store)
+                files = {}; st.update(commit=None, syncedAt=None, gen=st["gen"] + 1); observe()
+            elif k == 1 and st["commit"] != c: observe()
             for p in b.get("removed", []): files.pop(p, None)
             for e in b.get("added", []): files[e["path"]] = {x: e[x] for x in ("blob", "normLen", "addedAt")}
             st.update(pending=c, pendingAt=iso(now), syncId=sid, seq=k)
             if not b.get("more"):
                 same = not b.get("reset") and k == 1 and base == c and not b.get("added") and not b.get("removed")
-                keep = st["commit"] == c and st.get("observedAt") and st["observedAt"] > observed
-                st.update(commit=c, syncedAt=iso(now), observedAt=st["observedAt"] if keep else observed, gen=st["gen"] + (0 if same else 1),
-                          pending=None, pendingAt=None)
+                observe()
+                st.update(commit=c, syncedAt=iso(now), gen=st["gen"] + (0 if same else 1), pending=None, pendingAt=None)
             with open(os.path.join(D, "main_files.json"), "w") as f: json.dump(files, f)
             with open(os.path.join(D, "main.json"), "w") as f: json.dump(st, f)
             if read("main_drop_answer", "").strip() == str(k):
                 os.remove(os.path.join(D, "main_drop_answer")); return self.send(500, {"error": "mock: the answer is lost"})
             return self.send(200, {"ok": True, "result": "ok", "state": st})
+        if a == "main_invalidate":   # as lib/submitstore.ts mainInvalidate
+            st = main_state()
+            log("main_sync.log", {"invalidate": True} | {x: b.get(x) for x in ("commit", "gen", "main", "observedAt")})
+            observed = min((b.get("observedAt") or "")[:19] + "Z", iso(time.time()))
+            if st["pending"] is None and st["commit"] == b.get("commit") and st["gen"] == b.get("gen") and b.get("main") != b.get("commit") \
+                    and fresh(st, b.get("main"), observed):
+                st.update(commit=None, syncedAt=None, gen=st["gen"] + 1, observedAt=observed, observedCommit=b.get("main"))
+                with open(os.path.join(D, "main.json"), "w") as f: json.dump(st, f)
+                return self.send(200, {"ok": True, "result": "ok", "state": st})
+            dup = st["commit"] is None and st["pending"] is None and st.get("observedCommit") == b.get("main") and st.get("observedAt") == observed
+            return self.send(200, {"ok": dup, "result": "ok" if dup else "base_mismatch", "state": st})
         return self.send(400, {"error": "bad_request"})
 
 # (MOCK_THREADS=1: requests answered at once, each in its own thread: a slow answer does not hold the next one)

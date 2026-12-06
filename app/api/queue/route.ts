@@ -4,7 +4,7 @@ import { getPrList } from "@/lib/submissions";
 import { cachedJSON } from "@/lib/edgecache";
 import { EARLIEST_TTL, PATH_SHAPE_RE, HANDLE_RE, QUEUE_BODY_MAX, earliestCacheKey, earliestView, parseCredits, parseResults, readLimited, restoreGate } from "@/lib/submitcore";
 import { submitLive, submitRestoreGuard, submitStore } from "@/lib/submitenv";
-import { mainStateAction, mainSyncAction } from "@/lib/mainindex";
+import { mainInvalidateAction, mainStateAction, mainSyncAction } from "@/lib/mainindex";
 
 /** A receipt is claimed only once the merger's list of open pull requests is this much newer than it: the batch job then
  * sees every pull request opened before the receipt (the filing order between the two; the listing takes minutes). */
@@ -58,6 +58,8 @@ async function get(req: Request) {
  *          removed: [path], reset?, more?}: one chunk of a sync of the site's index of main from base (the
  *          commit it records; null: a full load) to commit, at most MAIN_SYNC_MAX entries a call (more: further chunks
  *          follow); {ok, result: ok|base_mismatch, state} (tools/site_batch.sh main_sync, tools/main_sync.py)
+ *   main_invalidate {commit, gen, main, observedAt}: the index of that generation made unusable (main rolled back below
+ *          it, observed strictly after the record's observation); {ok, result: ok|base_mismatch, state}
  */
 async function post(req: Request) {
   const store = submitStore();
@@ -116,8 +118,12 @@ async function post(req: Request) {
       const r = await mainSyncAction(store, b, now);
       return json(r.body, r.status);
     }
+    case "main_invalidate": {
+      const r = await mainInvalidateAction(store, b, now);
+      return json(r.body, r.status);
+    }
     default:
-      return json({ error: "bad_request", hint: "action: claim | renew | report | credit | owed | release | main_state | main_sync" }, 400);
+      return json({ error: "bad_request", hint: "action: claim | renew | report | credit | owed | release | main_state | main_sync | main_invalidate" }, 400);
   }
 }
 export const GET = guarded(get);

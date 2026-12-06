@@ -65,13 +65,17 @@ GRACE_S = 2               # TERM to a stopped call's process group, then KILL th
 GROUPS = set()            # the process groups of the calls running now (stopped with this process: on_term)
 
 
-def stop_group(pgid, grace=GRACE_S):
-    """TERM to the whole process group, then KILL once it is still there after GRACE (bounded)."""
+def stop_group(pgid, grace=GRACE_S, proc=None):
+    """TERM to the whole process group, then KILL once it is still there after GRACE (bounded). PROC, the group's leader
+    (this process's child): reaped as soon as it ends, so the group is seen gone once its last process is (an unreaped
+    leader would keep it "there" for the whole grace)."""
     for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 0)):
+        if proc is not None: proc.poll()
         try: os.killpg(pgid, sig)
         except (ProcessLookupError, PermissionError): return
         end = time.time() + wait
         while time.time() < end:
+            if proc is not None: proc.poll()
             try: os.killpg(pgid, 0)
             except (ProcessLookupError, PermissionError): return
             time.sleep(0.05)
@@ -95,10 +99,10 @@ def run(cmd, inp=None, timeout=None, env=None):
         try:
             out, err = p.communicate(inp, timeout=timeout)
         except subprocess.TimeoutExpired:
-            stop_group(p.pid)
+            stop_group(p.pid, proc=p)
             p.communicate()
             raise
-        stop_group(p.pid)   # (a helper cmd left behind: none, normally)
+        stop_group(p.pid, proc=p)   # (a helper cmd left behind: none, normally)
     finally:
         GROUPS.discard(p.pid)
         if p.poll() is None: p.kill(); p.wait()
@@ -259,7 +263,7 @@ def read_blobs(ws, want, end):
     p = subprocess.Popen(["git", "-C", ws, "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.DEVNULL, env={**os.environ, **NO_LAZY}, start_new_session=True)
     GROUPS.add(p.pid)
-    timer = threading.Timer(t, stop_group, (p.pid,)) if t is not None else None
+    timer = threading.Timer(t, stop_group, (p.pid, GRACE_S, p)) if t is not None else None
     if timer: timer.daemon = True; timer.start()
     def feed():   # (from a thread: written all at once, the two pipes would fill and wait on each other)
         try: p.stdin.write(("\n".join(want) + "\n").encode()); p.stdin.close()
@@ -281,7 +285,7 @@ def read_blobs(ws, want, end):
         if timer: timer.cancel()
         try: p.stdout.close()
         except OSError: pass
-        stop_group(p.pid, 0.5)
+        stop_group(p.pid, 0.5, p)
         GROUPS.discard(p.pid)
         p.wait()
     return out

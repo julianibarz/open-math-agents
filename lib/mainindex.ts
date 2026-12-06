@@ -20,6 +20,11 @@
  * or of a full load the record allows), and a chunk already applied is answered "ok" again without writing (a retry).
  * The index is published (commit, observedAt, gen + 1) by the last chunk, so only when every chunk of the sync is in.
  *
+ * Observations of main are ordered strictly (whole seconds): nothing changes the recorded commit from an observation
+ * older than the record's newest, nor from one of the same second of another commit (unordered). A main rolled back
+ * below the published commit, confirmed by a strictly newer observation, makes the job invalidate the index
+ * (main_invalidate: that generation only) and then load the older tip in full.
+ *
  * Pure (no Workers imports), so node --test runs it.
  */
 
@@ -68,12 +73,14 @@ export type MainSnapshot = { commit: string; gen: number; observedAt: string; fi
  */
 export const MAIN_GEN_GUARD = "EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND pending IS NULL AND commit_sha != '' AND gen = ?)";
 /**
- * The recorded state, for the job: a complete index (commit; null while none) and a sync in progress (pending).
- * observedAt: the newest observation of main the record holds (that of commit; while a full load is in progress, still
- * that of the index it replaces): a sync that would change the commit is refused when its own is older (mainSync).
+ * The recorded state, for the job: a complete index (commit; null while none, or invalidated) and a sync in progress
+ * (pending). observedAt: the newest observation of main the record holds (whole seconds), and observedCommit the commit
+ * of main then observed (that of commit once published; a sync in progress records its own at its first chunk; an
+ * invalidation, main's as then observed): a sync that would change the commit is refused when its observation is older,
+ * or of the same second and another commit (mainSync).
  */
 export type MainSyncState = {
-  commit: string | null; syncedAt: string | null; observedAt: string | null; gen: number;
+  commit: string | null; syncedAt: string | null; observedAt: string | null; observedCommit: string | null; gen: number;
   pending: string | null; pendingAt: string | null; syncId: string | null; seq: number;
   /** (main_state only) up to MAIN_UNKNOWN_LENS_MAX proofs of the index whose normLen is null: the job reads them again */
   unknownLens?: { path: string; blob: string }[];
@@ -108,6 +115,8 @@ export type MainSyncRequest = {
   added: MainEntry[]; removed: string[];
 };
 export type MainSyncResult = "ok" | "base_mismatch";
+/** POST /api/queue main_invalidate (parseMainInvalidate): the generation read (commit, gen) and main as then observed. */
+export type MainInvalidateRequest = { commit: string; gen: number; main: string; observedAt: string };
 export interface MainIndexStore extends MainIndexReader {
   /**
    * One chunk of a sync, in one transaction. Chunk 1 of a delta (base) applies when the record is `base` with no sync in
@@ -116,14 +125,25 @@ export interface MainIndexStore extends MainIndexReader {
    * stale (MAIN_SYNC_STALE_MS since its last chunk): it begins a new generation and empties the index (membership).
    * Chunk k > 1 applies only after chunk k - 1 of the same syncId. `removed` leave the index; `added` are written whole,
    * addedAt included (the job's, from main's whole first-parent history; null: unknown): nothing of a row is kept from
-   * an earlier load. The last chunk (more false) publishes the index: commit, observedAt (clamped to now), gen + 1
-   * (unless an empty sync confirmed the same commit). observedAt is monotonic: a chunk of a sync to a commit other than
-   * the recorded one whose observedAt (clamped to now) is older than the record's is refused (base_mismatch, nothing
-   * written), checked in the same transaction: a job's older fetch of main never replaces another job's newer one (main
-   * rolled back to an ancestor and that published). A reset keeps the record's observedAt until it publishes. A chunk already applied (same syncId and seq) is "ok" again,
+   * an earlier load. The last chunk (more false) publishes the index: commit, observedAt (whole seconds, clamped to
+   * now; a plain max), gen + 1 (unless an empty sync confirmed the same commit). Observations are strictly ordered: a
+   * chunk of a sync that does not keep the recorded commit applies only when the record's newest observation is older
+   * than its own, or of the same second and of the same commit (observedCommit); otherwise it is refused
+   * (base_mismatch, nothing written), checked in the same transaction: a job's older fetch of main never replaces
+   * another job's newer one (main rolled back to an ancestor and that published), and two fetches of different commits
+   * in the same second never replace each other. The first chunk of such a sync records its observation (so its next
+   * chunks pass, and a takeover of it must be newer). A chunk already applied (same syncId and seq) is "ok" again,
    * writing nothing (never applied twice: no second gen bump). "base_mismatch": nothing written.
    */
   mainSync(r: MainSyncRequest, now: Date): Promise<MainSyncResult>;
+  /**
+   * The recorded generation (commit, gen, no sync in progress) made unusable: main observed at `main` (another commit:
+   * an ancestor of it, main rolled back) strictly after the record's newest observation. The index is then none
+   * (commit '', gen + 1) until a full load publishes one; the observation is recorded, so only a newer one, or this
+   * one's own full load of `main`, may load. "ok" when done (or already done by this observation: a retry);
+   * "base_mismatch" otherwise, nothing written.
+   */
+  mainInvalidate?(r: MainInvalidateRequest, now: Date): Promise<MainSyncResult>;
   mainSyncState(): Promise<MainSyncState>;
   /** Up to `limit` proofs of the index whose normLen is null (path, blob): main_state lists them for the job's backfill. */
   mainUnknownLens?(limit: number): Promise<{ path: string; blob: string }[]>;
@@ -283,6 +303,27 @@ export async function mainSyncAction(store: MainIndexStore, b: Record<string, un
   const r = parseMainSync(b);
   if ("error" in r) return { status: 400, body: r };
   const result = await store.mainSync(r, now);
+  const state = await store.mainSyncState().catch(() => null);
+  return { status: 200, body: { ok: result === "ok", result, state } };
+}
+
+/** Validates a main_invalidate body: {commit, gen, main, observedAt} (commit and main differ). */
+export function parseMainInvalidate(b: Record<string, unknown>): MainInvalidateRequest | { error: string; hint: string } {
+  const bad = (hint: string) => ({ error: "bad_request", hint });
+  if (typeof b.commit !== "string" || !SHA1_RE.test(b.commit)) return bad("commit: 40 hex (the commit the index records)");
+  if (!Number.isSafeInteger(b.gen) || (b.gen as number) < 0) return bad("gen: the generation read");
+  if (typeof b.main !== "string" || !SHA1_RE.test(b.main) || b.main === b.commit) return bad("main: 40 hex, main as observed (not commit)");
+  const observedAt = isoTime(b.observedAt);
+  if (!observedAt) return bad("observedAt: an ISO UTC time");
+  return { commit: b.commit, gen: b.gen as number, main: b.main, observedAt };
+}
+
+/** The answer to a main_invalidate call: {ok, result: ok|base_mismatch, state}. */
+export async function mainInvalidateAction(store: MainIndexStore, b: Record<string, unknown>, now: Date) {
+  const r = parseMainInvalidate(b);
+  if ("error" in r) return { status: 400, body: r };
+  if (typeof store.mainInvalidate !== "function") return { status: 501, body: { error: "not_supported" } };
+  const result = await store.mainInvalidate(r, now);
   const state = await store.mainSyncState().catch(() => null);
   return { status: 200, body: { ok: result === "ok", result, state } };
 }

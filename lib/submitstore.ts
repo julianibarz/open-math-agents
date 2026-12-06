@@ -3,7 +3,7 @@
  * the append-only receipt chain (lib/submitcore.ts). No Workers imports, so tests run it against node:sqlite.
  * The schema is created on first use (CREATE ... IF NOT EXISTS), once per isolate.
  */
-import type { MainFile, MainIndexStore, MainSnapshot, MainSyncRequest, MainSyncResult, MainSyncState } from "@/lib/mainindex";
+import type { MainFile, MainIndexStore, MainInvalidateRequest, MainSnapshot, MainSyncRequest, MainSyncResult, MainSyncState } from "@/lib/mainindex";
 import type {
   Blob, CommitLimits, CreditReceipt, CreditState, Hold, QueueFile, QueueResult, QueueStore, Receipt, ReserveLimits, ReserveResult,
   SubmissionRow, SubmitStore,
@@ -99,14 +99,15 @@ export const SCHEMA = [
      load_gen INTEGER) WITHOUT ROWID`,
   // (the proofs whose length is unknown, for main_state's backfill list: read without a scan of the index)
   `CREATE INDEX IF NOT EXISTS main_files_nolen ON main_files (load_gen, path) WHERE norm_len IS NULL AND path >= 'proofs/' AND path < 'proofs0'`,
-  // the commit of main that main_files describes ('' while none: a full load in progress), when a sync last confirmed it
-  // (synced_at) and when the job observed it on main (observed_at: freshness counts from it), gen (bumped by every
+  // the commit of main that main_files describes ('' while none: a full load in progress, or the index invalidated), when
+  // a sync last confirmed it (synced_at), the newest observation of main accepted (observed_at, whole seconds: freshness
+  // counts from it; obs_commit, the commit of main then observed: commit_sha's once published), gen (bumped by every
   // publish that may change the index and by every reset: lib/mainindex.ts MAIN_GEN_GUARD), load_gen (the full load
   // whose rows are the index), and the sync in chunks in progress (pending, the commit it goes to; pending_at, its
   // latest chunk; sync_id and seq, its id and the last chunk applied, kept after it ends so a retry is recognized)
   `CREATE TABLE IF NOT EXISTS main_sync (k INTEGER PRIMARY KEY CHECK (k = 1), commit_sha TEXT NOT NULL, synced_at TEXT NOT NULL,
-     observed_at TEXT, gen INTEGER NOT NULL DEFAULT 0, load_gen INTEGER NOT NULL DEFAULT 0, pending TEXT, pending_at TEXT,
-     sync_id TEXT, seq INTEGER NOT NULL DEFAULT 0)`,
+     observed_at TEXT, obs_commit TEXT, gen INTEGER NOT NULL DEFAULT 0, load_gen INTEGER NOT NULL DEFAULT 0, pending TEXT,
+     pending_at TEXT, sync_id TEXT, seq INTEGER NOT NULL DEFAULT 0)`,
 ];
 // lib/mainindex.ts MAIN_INDEX_MAX_AGE_MS, MAIN_SYNC_STALE_MS and mainIndexUsable, restated: this module imports no values,
 // so the tests load it alone (tests/mainindex.test.mjs checks that the two agree)
@@ -233,6 +234,18 @@ const QUEUE_SELECT = `SELECT r.*, s.agent, s.model, b.content, q.state, q.landed
   JOIN sub_receipts r ON r.seq = q.seq JOIN sub_submissions s ON s.id = r.submission JOIN sub_blobs b ON b.sha256 = r.sha256
   LEFT JOIN sub_keeps k ON k.seq = q.seq`;
 
+// An observation of main as the store keeps it: whole seconds (the job's are; never sub-second, so the job's own
+// comparison, in seconds, is the store's), never after now (a clock ahead is not believed).
+function observedSecond(t: string, now: Date): string {
+  const s = (x: number) => new Date(Math.floor(x / 1000) * 1000).toISOString();
+  const a = Date.parse(t), b = now.getTime();
+  return s(Number.isFinite(a) && a < b ? a : b);
+}
+// The strict order of observations (c: the parameter of the commit observed, t: of when): the record's newest
+// observation is older, or of the same second and of the same commit. Two observations of different commits in the same
+// second are unordered: neither moves the record.
+const mainFresh = (c: string, t: string) => `NOT EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND observed_at IS NOT NULL AND
+  (observed_at > ${t} OR (observed_at = ${t} AND COALESCE(NULLIF(obs_commit, ''), commit_sha) <> ${c})))`;
 export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   private ready: Promise<void> | null = null;
   private countsMem: { at: number; counts: Record<string, number> } | null = null;
@@ -894,10 +907,11 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   }
   async mainSyncState(): Promise<MainSyncState> {
     await this.init();
-    const r = await this.db.prepare("SELECT commit_sha, synced_at, observed_at, gen, pending, pending_at, sync_id, seq FROM main_sync WHERE k = 1")
-      .first<{ commit_sha: string; synced_at: string; observed_at: string | null; gen: number; pending: string | null; pending_at: string | null; sync_id: string | null; seq: number }>();
+    const r = await this.db.prepare("SELECT commit_sha, synced_at, observed_at, obs_commit, gen, pending, pending_at, sync_id, seq FROM main_sync WHERE k = 1")
+      .first<{ commit_sha: string; synced_at: string; observed_at: string | null; obs_commit: string | null; gen: number; pending: string | null; pending_at: string | null; sync_id: string | null; seq: number }>();
     return {
       commit: r?.commit_sha || null, syncedAt: r?.commit_sha ? r.synced_at : null, observedAt: r?.observed_at ?? null,
+      observedCommit: r?.observed_at ? (r.obs_commit || r.commit_sha || null) : null,
       gen: Number(r?.gen ?? 0), pending: r?.pending ?? null, pendingAt: r?.pending_at ?? null, syncId: r?.sync_id ?? null, seq: Number(r?.seq ?? 0),
     };
   }
@@ -956,39 +970,47 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   async mainSync(r: MainSyncRequest, now: Date): Promise<MainSyncResult> {
     await this.init();
     const at = now.toISOString(), stale = new Date(now.getTime() - MAIN_STALE_MS).toISOString();
-    // (times stored as toISOString's, so they compare as strings; observed never after now: a clock ahead is not believed)
+    const observed = observedSecond(r.observedAt, now);
     const norm = (t: string) => new Date(Date.parse(t)).toISOString();
-    const observed = norm(r.observedAt) < at ? norm(r.observedAt) : at;
     const P = [r.commit, r.base ?? "", r.expect ?? "", r.syncId, r.seq, stale, r.expectSync?.syncId ?? "", r.expectSync?.seq ?? 0, observed];
     // ?1 commit, ?2 base ('' for a full load), ?3 expect ('' none), ?4 syncId, ?5 seq, ?6 stale (a pending_at before it),
     // ?7 ?8 the stale sync the job read and takes over ('' and 0: none), ?9 when the job observed ?1 on main
     // (a takeover only of the very sync the job looked at, at the chunk it saw, still stale: never of one that moved on)
-    // observedAt is monotonic: a sync that would change the recorded commit applies only when its observation of main is
-    // not older than the record's (an older fetch never replaces a newer one: a job that fetched C, main then reset to
-    // R and R published by another job, never brings C back over R). Checked in the guard itself, so in the same
-    // transaction as the write. A reset keeps the record's observed_at (below), so a full load in progress, or one taking
-    // over a stale one, is held to it too; a confirmation of the recorded commit is never refused by it.
-    const fresh = "NOT EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND commit_sha <> ?1 AND observed_at IS NOT NULL AND observed_at > ?9)";
+    // Observations are ordered strictly (mainFresh): a chunk applies only when the record's newest observation of main is
+    // older than this one, or of the same second AND of the same commit (two observations of different commits in one
+    // second are unordered: neither may replace the other). Checked in the guard itself, so in the same transaction as the
+    // write. Only a sync that keeps the recorded commit (a delta from it to itself) is never refused by it. A sync's first
+    // chunk records its observation (below), so a takeover of it must be newer still.
     const applies0 = r.reset
       ? `(NOT EXISTS (SELECT 1 FROM main_sync WHERE k = 1) OR EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND
            ((pending IS NULL AND ?7 = '' AND commit_sha = ?3) OR (pending IS NOT NULL AND pending_at < ?6 AND ?7 <> '' AND sync_id = ?7 AND seq = ?8))))`
       : r.seq === 1
         ? `EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND pending IS NULL AND ?2 <> '' AND commit_sha = ?2)`
         : `EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND pending = ?1 AND sync_id = ?4 AND seq = ?5 - 1)`;
-    const applies = `(${applies0} AND ${fresh})`;
+    const confirm = !r.reset && r.seq === 1 && r.base === r.commit;
+    // (a sync that keeps the recorded commit, a confirmation or a re-read of some lengths, is never refused by it; nor is
+    // the next chunk of a sync in progress, ordered by its first: nothing but a takeover, a new sync id, moves the record
+    // while a sync is in progress)
+    const applies = r.reset ? `(${applies0} AND ${mainFresh("?1", "?9")})`
+      : r.seq === 1 ? `(${applies0} AND (EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND commit_sha = ?1) OR ${mainFresh("?1", "?9")}))`
+      : applies0;
     const all = "COALESCE(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) IS NOT NULL";   // (every parameter named in each statement: D1 counts them)
     const applied = `EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND sync_id = ?4 AND seq = ?5 AND (pending = ?1 OR (pending IS NULL AND commit_sha = ?1)))`;
     // (a chunk already applied is never applied again, even where it would apply: a retried one-chunk sync of the commit
     // it published, whose record is then its own base or expect, must not bump gen twice)
     const stmts = [this.db.prepare(`INSERT OR REPLACE INTO sub_guard (id, ok) VALUES (3, (SELECT CASE WHEN ${applies} AND NOT ${applied} AND ${all} THEN 1 ELSE 0 END))`).bind(...P)];
+    // (the newest observation: ?3 when it is not older than the record's, which then names its commit ?1; a plain max)
+    const observe = `observed_at = CASE WHEN observed_at IS NOT NULL AND observed_at > ?3 THEN observed_at ELSE ?3 END,
+           obs_commit = CASE WHEN observed_at IS NOT NULL AND observed_at > ?3 THEN obs_commit ELSE ?1 END`;
     if (r.reset) {
       stmts.push(this.db.prepare("INSERT INTO main_sync (k, commit_sha, synced_at) VALUES (1, '', '') ON CONFLICT (k) DO NOTHING"));
       stmts.push(this.db.prepare(
-        // (observed_at kept: the newest observation of main accepted so far, which every later sync is held to; nothing
-        // reads it while commit_sha is '')
         `UPDATE main_sync SET gen = gen + 1, load_gen = gen + 1, commit_sha = '', synced_at = '',
-           pending = ?1, pending_at = ?2, sync_id = ?3, seq = 1 WHERE k = 1`,
-      ).bind(r.commit, at, r.syncId));
+           pending = ?1, pending_at = ?2, sync_id = ?4, seq = 1, ${observe} WHERE k = 1`,
+      ).bind(r.commit, at, observed, r.syncId));
+    } else if (r.seq === 1 && !confirm) {
+      stmts.push(this.db.prepare(`UPDATE main_sync SET pending = ?1, pending_at = ?2, sync_id = ?4, seq = 1, ${observe} WHERE k = 1`)
+        .bind(r.commit, at, observed, r.syncId));
     } else {
       stmts.push(this.db.prepare("UPDATE main_sync SET pending = ?1, pending_at = ?2, sync_id = ?3, seq = ?4 WHERE k = 1").bind(r.commit, at, r.syncId, r.seq));
     }
@@ -1010,11 +1032,11 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       ).bind(JSON.stringify(r.added.map((e) => ({ path: e.path, blob: e.blob, normLen: e.normLen, addedAt: e.addedAt === null ? null : norm(e.addedAt) })))));
     }
     if (!r.more) {
-      // published: an empty one-chunk sync of the commit recorded only confirms it (observed again), its gen kept
-      const same = !r.reset && r.seq === 1 && r.base === r.commit && !r.added.length && !r.removed.length;
+      // published: an empty one-chunk sync of the commit recorded only confirms it (observed again), its gen kept; the
+      // observation a plain max (a confirmation, or a reload of the same commit, from an older fetch never moves it back)
+      const same = confirm && !r.added.length && !r.removed.length;
       stmts.push(this.db.prepare(
-        `UPDATE main_sync SET observed_at = CASE WHEN commit_sha = ?1 AND observed_at IS NOT NULL AND observed_at > ?3 THEN observed_at ELSE ?3 END,
-           commit_sha = ?1, synced_at = ?2, gen = gen + ?4, pending = NULL, pending_at = NULL WHERE k = 1`,
+        `UPDATE main_sync SET ${observe}, commit_sha = ?1, synced_at = ?2, gen = gen + ?4, pending = NULL, pending_at = NULL WHERE k = 1`,
       ).bind(r.commit, at, observed, same ? 0 : 1));
     }
     try {
@@ -1029,6 +1051,25 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       if (Number(x?.ok ?? 0) > 0) throw e;
       return "base_mismatch";
     }
+  }
+  /**
+   * The index invalidated (lib/mainindex.ts MainIndexStore.mainInvalidate): one conditional UPDATE, so one transaction.
+   * Only the generation the job read (commit, gen, no sync in progress), and only from an observation of main (r.main)
+   * strictly newer than the record's (mainFresh): commit_sha '' (no index: nothing reads or decides on it), gen + 1, the
+   * observation recorded. "ok" also when it is already done by this very observation (a retry).
+   */
+  async mainInvalidate(r: MainInvalidateRequest, now: Date): Promise<MainSyncResult> {
+    await this.init();
+    const observed = observedSecond(r.observedAt, now);
+    // (?1 the commit observed, ?2 when; ?3 ?4 the generation read)
+    const n = changes(await this.db.prepare(
+      `UPDATE main_sync SET commit_sha = '', synced_at = '', gen = gen + 1, observed_at = ?2, obs_commit = ?1
+         WHERE k = 1 AND pending IS NULL AND commit_sha = ?3 AND gen = ?4 AND ?3 <> ?1 AND ${mainFresh("?1", "?2")}`,
+    ).bind(r.main, observed, r.commit, r.gen).run());
+    if (n > 0) return "ok";
+    const dup = await this.db.prepare("SELECT 1 AS d FROM main_sync WHERE k = 1 AND commit_sha = '' AND pending IS NULL AND obs_commit = ?1 AND observed_at = ?2")
+      .bind(r.main, observed).first<{ d: number }>();
+    return dup ? "ok" : "base_mismatch";
   }
   /** How many receipts stand where: a scan of the queue, so computed at most once a minute per isolate (the public,
    * unauthenticated GET /api/queue serves it). One scan at a time: requests that find the counts missing or stale while

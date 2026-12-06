@@ -11,7 +11,7 @@ import { execFileSync } from "node:child_process";
 import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
 import { D1SubmitStore } from "../lib/submitstore.ts";
-import { MAIN_GEN_GUARD, MAIN_INDEX_MAX_AGE_MS, MAIN_SYNC_MAX, MAIN_SYNC_STALE_MS, freshMainIndex, freshMainSnapshot, isShorter, mainStateAction, mainSyncAction, normLen, parseMainSync, stripLean } from "../lib/mainindex.ts";
+import { MAIN_GEN_GUARD, MAIN_INDEX_MAX_AGE_MS, MAIN_SYNC_MAX, MAIN_SYNC_STALE_MS, freshMainIndex, freshMainSnapshot, isShorter, mainInvalidateAction, mainStateAction, mainSyncAction, normLen, parseMainSync, stripLean } from "../lib/mainindex.ts";
 
 const TOOLS = fileURLToPath(new URL("../tools", import.meta.url));
 // prooflen.py on each source, read as the job reads a file (UTF-8 bytes, errors replaced, universal newlines)
@@ -95,6 +95,7 @@ const C1 = "1".repeat(40), C2 = "2".repeat(40), C3 = "3".repeat(40), C4 = "4".re
 const e = (path, blob, normLen, addedAt) => ({ path, blob: B(blob), normLen, addedAt });
 const T0 = new Date("2026-12-05T10:00:00Z"), later = (min) => new Date(T0.getTime() + min * 60_000);
 const iso = (d) => d.toISOString();
+const sec = (d, n) => new Date(d.getTime() + n * 1000);   // (n seconds after d: observations of different commits a second apart at least)
 let sidN = 0;
 // one chunk: {commit, base, expect, expectSync, syncId, seq, more, added, removed, observedAt}
 const chunk = (o) => ({ base: null, expect: null, expectSync: null, seq: 1, more: false, added: [], removed: [], observedAt: iso(T0), ...o, reset: (o.base ?? null) === null && (o.seq ?? 1) === 1 });
@@ -105,7 +106,7 @@ const files = async (s, paths, now) => { const x = await s.mainSnapshot(paths, n
 test("the D1 store: a full load in chunks, deltas, the base check, a sync in progress", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
   const [s] = store();
   assert.equal(await s.mainIndex(), null);
-  assert.deepEqual(await s.mainSyncState(), { commit: null, syncedAt: null, observedAt: null, gen: 0, pending: null, pendingAt: null, syncId: null, seq: 0 });
+  assert.deepEqual(await s.mainSyncState(), { commit: null, syncedAt: null, observedAt: null, observedCommit: null, gen: 0, pending: null, pendingAt: null, syncId: null, seq: 0 });
   assert.equal(await s.mainSnapshot([], T0), null);
   // a delta with no index: refused (the job sends a full load)
   assert.equal(await s.mainSync(chunk({ commit: C1, base: C2, syncId: sid() }), T0), "base_mismatch");
@@ -114,23 +115,23 @@ test("the D1 store: a full load in chunks, deltas, the base check, a sync in pro
   assert.equal(await s.mainSync(chunk({ commit: C1, syncId: A, more: true, added: [e("statements/a.lean", "a", null, "2026-11-01T00:00:00.000Z"), e("proofs/a.lean", "b", 120, "2026-11-02T00:00:00.000Z")] }), T0), "ok");
   assert.equal(await s.mainIndex(), null);
   assert.equal(await s.mainSnapshot(["proofs/a.lean"], T0), null);
-  assert.deepEqual(await s.mainSyncState(), { commit: null, syncedAt: null, observedAt: null, gen: 1, pending: C1, pendingAt: iso(T0), syncId: A, seq: 1 });
+  assert.deepEqual(await s.mainSyncState(), { commit: null, syncedAt: null, observedAt: iso(T0), observedCommit: C1, gen: 1, pending: C1, pendingAt: iso(T0), syncId: A, seq: 1 }, "the load's observation recorded at its first chunk");
   // (another commit's chunk meanwhile: refused; another load's chunk 2: refused)
   assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: sid(), added: [e("statements/z.lean", "f", null, "2026-11-01T00:00:00Z")] }), T0), "base_mismatch");
   assert.equal(await s.mainSync(chunk({ commit: C1, syncId: sid(), seq: 2 }), T0), "base_mismatch");
   // (observed before the last chunk: freshness counts from the observation, not the upload)
-  assert.equal(await s.mainSync(chunk({ commit: C1, syncId: A, seq: 2, observedAt: iso(later(-5)), added: [e("reductions/a.R1.lean", "c", null, "2026-11-03T00:00:00.000Z")] }), later(1)), "ok");
-  assert.deepEqual(await s.mainIndex(), { commit: C1, syncedAt: iso(later(1)), observedAt: iso(later(-5)), gen: 2 });
-  assert.deepEqual(await freshMainIndex(s, later(2)), { commit: C1, syncedAt: iso(later(1)), observedAt: iso(later(-5)), gen: 2 });
-  const snap = await s.mainSnapshot(["statements/a.lean", "proofs/a.lean", "reductions/a.R1.lean", "statements/z.lean", "proofs/a.lean"], later(2));
-  assert.deepEqual([snap.commit, snap.gen, snap.observedAt], [C1, 2, iso(later(-5))]);
+  assert.equal(await s.mainSync(chunk({ commit: C1, syncId: A, seq: 2, observedAt: iso(T0), added: [e("reductions/a.R1.lean", "c", null, "2026-11-03T00:00:00.000Z")] }), later(6)), "ok");
+  assert.deepEqual(await s.mainIndex(), { commit: C1, syncedAt: iso(later(6)), observedAt: iso(T0), gen: 2 });
+  assert.deepEqual(await freshMainIndex(s, later(7)), { commit: C1, syncedAt: iso(later(6)), observedAt: iso(T0), gen: 2 });
+  const snap = await s.mainSnapshot(["statements/a.lean", "proofs/a.lean", "reductions/a.R1.lean", "statements/z.lean", "proofs/a.lean"], later(7));
+  assert.deepEqual([snap.commit, snap.gen, snap.observedAt], [C1, 2, iso(T0)]);
   assert.deepEqual(Object.fromEntries(snap.files), {
     "statements/a.lean": { blob: B("a"), normLen: null, addedAt: "2026-11-01T00:00:00.000Z" },
     "proofs/a.lean": { blob: B("b"), normLen: 120, addedAt: "2026-11-02T00:00:00.000Z" },
     "reductions/a.R1.lean": { blob: B("c"), normLen: null, addedAt: "2026-11-03T00:00:00.000Z" },
   });
   // stale MAIN_INDEX_MAX_AGE_MS after the observation; an empty sync confirms it again (observed again, gen kept)
-  assert.equal(await s.mainSnapshot([], new Date(later(-5).getTime() + MAIN_INDEX_MAX_AGE_MS + 1)), null);
+  assert.equal(await s.mainSnapshot([], new Date(T0.getTime() + MAIN_INDEX_MAX_AGE_MS + 1)), null);
   assert.equal(await s.mainSync(chunk({ commit: C1, base: C1, syncId: sid(), observedAt: iso(later(40)) }), later(40)), "ok");
   assert.deepEqual([(await s.mainSnapshot([], later(41))).gen, (await s.mainIndex()).observedAt], [2, iso(later(40))]);
   // (an observation in the future is clamped to now; an older one never moves it back for the same commit)
@@ -145,17 +146,17 @@ test("the D1 store: a full load in chunks, deltas, the base check, a sync in pro
   assert.equal(d["statements/b.lean"].addedAt, "2026-12-05T09:00:00.000Z");
   assert.equal((await s.mainIndex()).gen, 3);
   // an old base (another job synced first): nothing written
-  assert.equal(await s.mainSync(chunk({ commit: C3, base: C1, syncId: sid(), added: [e("statements/c.lean", "f", null, "2026-12-05T09:00:00Z")] }), later(43)), "base_mismatch");
+  assert.equal(await s.mainSync(chunk({ commit: C3, base: C1, syncId: sid(), observedAt: iso(later(43)), added: [e("statements/c.lean", "f", null, "2026-12-05T09:00:00Z")] }), later(43)), "base_mismatch");
   assert.equal("statements/c.lean" in await files(s, ["statements/c.lean"], later(43)), false);
   // a delta in chunks: the index is not used in between; a third commit's chunk is refused meanwhile
   const D = sid();
   assert.equal(await s.mainSync(chunk({ commit: C3, base: C2, syncId: D, more: true, observedAt: iso(later(44)), added: [e("statements/c.lean", "f", null, "2026-12-05T09:30:00.000Z")] }), later(44)), "ok");
-  assert.deepEqual(await s.mainIndex(), { commit: C2, syncedAt: iso(later(42)), observedAt: iso(later(42)), gen: 3, pending: C3 });
+  assert.deepEqual(await s.mainIndex(), { commit: C2, syncedAt: iso(later(42)), observedAt: iso(later(44)), gen: 3, pending: C3 });
   assert.equal(await s.mainSnapshot([], later(44)), null);
   assert.equal(await freshMainIndex(s, later(44)), null);
-  assert.equal(await s.mainSync(chunk({ commit: C1, base: C2, syncId: sid() }), later(44)), "base_mismatch");
+  assert.equal(await s.mainSync(chunk({ commit: C1, base: C2, syncId: sid(), observedAt: iso(later(44)) }), later(44)), "base_mismatch");
   assert.equal(await s.mainSync(chunk({ commit: C3, base: C2, syncId: D, seq: 2, observedAt: iso(later(44)), removed: ["statements/b.lean"] }), later(45)), "ok");
-  assert.deepEqual(await s.mainSyncState(), { commit: C3, syncedAt: iso(later(45)), observedAt: iso(later(44)), gen: 4, pending: null, pendingAt: null, syncId: D, seq: 2 });
+  assert.deepEqual(await s.mainSyncState(), { commit: C3, syncedAt: iso(later(45)), observedAt: iso(later(44)), observedCommit: C3, gen: 4, pending: null, pendingAt: null, syncId: D, seq: 2 });
   assert.deepEqual(Object.keys(await files(s, ["statements/b.lean", "statements/c.lean"], later(45))), ["statements/c.lean"]);
   // many paths at once (over the 500 a statement), read in ONE batch
   const many = Array.from({ length: MAIN_SYNC_MAX }, (_, i) => e(`proofs/m${i}.lean`, "a", i, "2026-11-01T00:00:00.000Z"));
@@ -212,20 +213,23 @@ test("the D1 store: concurrent full loads never publish an incomplete index; ret
   assert.equal(await t.mainSync(chunk({ commit: C3, syncId: sid(), expect: C1 }), stale), "base_mismatch");
   assert.equal(await t.mainSync(chunk({ commit: C3, syncId: sid(), expect: null }), stale), "base_mismatch");
   const g0 = (await t.mainIndex()).gen;
-  assert.equal(await t.mainSync(chunk({ commit: C3, syncId: sid(), expect: C2, observedAt: iso(stale), added: [e("statements/c.lean", "c", null, "2026-11-01T00:00:00Z")] }), stale), "ok");
+  // (observed in a later second: the same second as B's, of another commit, is unordered: refused)
+  const s1 = new Date(stale.getTime() + 1000), s2 = new Date(stale.getTime() + 2000);
+  assert.equal(await t.mainSync(chunk({ commit: C3, syncId: sid(), expect: C2, observedAt: iso(stale) }), s1), "base_mismatch", "the same second as the record's");
+  assert.equal(await t.mainSync(chunk({ commit: C3, syncId: sid(), expect: C2, observedAt: iso(s1), added: [e("statements/c.lean", "c", null, "2026-11-01T00:00:00Z")] }), s1), "ok");
   assert.equal((await t.mainIndex()).gen, g0 + 2, "a reset and a publish: two generations");
-  assert.deepEqual([...(await t.mainSnapshot(["statements/b1.lean", "statements/c.lean"], stale)).files.keys()], ["statements/c.lean"]);
+  assert.deepEqual([...(await t.mainSnapshot(["statements/b1.lean", "statements/c.lean"], s1)).files.keys()], ["statements/c.lean"]);
   // a one-chunk sync retried after it published, its record now its own base or expect: "ok", NOT applied again (no
   // second gen bump, no second write)
   const g1 = (await t.mainIndex()).gen, R1 = sid();
-  const full = chunk({ commit: C4, syncId: R1, expect: C3, observedAt: iso(stale), added: [e("statements/d.lean", "d", null, "2026-11-01T00:00:00Z")] });
-  assert.equal(await t.mainSync(full, stale), "ok");
+  const full = chunk({ commit: C4, syncId: R1, expect: C3, observedAt: iso(s2), added: [e("statements/d.lean", "d", null, "2026-11-01T00:00:00Z")] });
+  assert.equal(await t.mainSync(full, s2), "ok");
   assert.equal((await t.mainIndex()).gen, g1 + 2);
-  assert.equal(await t.mainSync({ ...full, expect: C4 }, stale), "ok");   // (as if the job had read the record it made)
+  assert.equal(await t.mainSync({ ...full, expect: C4 }, s2), "ok");   // (as if the job had read the record it made)
   assert.equal((await t.mainIndex()).gen, g1 + 2, "a retried full load is not applied twice");
-  const conf = chunk({ commit: C4, base: C4, syncId: sid(), observedAt: iso(stale), added: [e("statements/e.lean", "e", null, null)] });
-  assert.equal(await t.mainSync(conf, stale), "ok");
-  assert.equal(await t.mainSync(conf, stale), "ok");
+  const conf = chunk({ commit: C4, base: C4, syncId: sid(), observedAt: iso(s2), added: [e("statements/e.lean", "e", null, null)] });
+  assert.equal(await t.mainSync(conf, s2), "ok");
+  assert.equal(await t.mainSync(conf, s2), "ok");
   assert.equal((await t.mainIndex()).gen, g1 + 3, "a retried one-chunk delta from its own commit is not applied twice");
 });
 
@@ -234,19 +238,19 @@ test("the D1 store: every load writes each row's addedAt (null: unknown); nothin
   // load 1 (history H1): x first added 2026-11-01
   assert.equal(await s.mainSync(chunk({ commit: C1, syncId: sid(), added: [e("statements/x.lean", "a", null, "2026-11-01T00:00:00Z")] }), T0), "ok");
   // a reset to a replacement history without x (abandoned half-way, then a complete one)
-  assert.equal(await s.mainSync(chunk({ commit: C2, syncId: sid(), expect: C1, more: true, added: [e("statements/y.lean", "b", null, "2026-10-01T00:00:00Z")] }), T0), "ok");
-  const stale = new Date(T0.getTime() + MAIN_SYNC_STALE_MS + 1000), st = await s.mainSyncState();
+  assert.equal(await s.mainSync(chunk({ commit: C2, syncId: sid(), expect: C1, more: true, observedAt: iso(later(1)), added: [e("statements/y.lean", "b", null, "2026-10-01T00:00:00Z")] }), later(1)), "ok");
+  const stale = new Date(later(1).getTime() + MAIN_SYNC_STALE_MS + 1000), st = await s.mainSyncState();
   assert.equal(await s.mainSync(chunk({ commit: C2, syncId: sid(), expectSync: { syncId: st.syncId, seq: st.seq }, observedAt: iso(stale), added: [e("statements/y.lean", "b", null, "2026-10-01T00:00:00Z")] }), stale), "ok");
   assert.deepEqual(Object.keys(await files(s, ["statements/x.lean", "statements/y.lean"], stale)), ["statements/y.lean"]);
   // a later delta adds x (first added in this history 2026-11-20): the job's time, not load 1's
-  assert.equal(await s.mainSync(chunk({ commit: C3, base: C2, syncId: sid(), observedAt: iso(stale), added: [e("statements/x.lean", "c", null, "2026-11-20T00:00:00Z")] }), stale), "ok");
-  assert.equal((await files(s, ["statements/x.lean"], stale))["statements/x.lean"].addedAt, "2026-11-20T00:00:00.000Z");
+  assert.equal(await s.mainSync(chunk({ commit: C3, base: C2, syncId: sid(), observedAt: iso(sec(stale, 1)), added: [e("statements/x.lean", "c", null, "2026-11-20T00:00:00Z")] }), sec(stale, 1)), "ok");
+  assert.equal((await files(s, ["statements/x.lean"], sec(stale, 1)))["statements/x.lean"].addedAt, "2026-11-20T00:00:00.000Z");
   // unknown (the job could not read the history): null, over any earlier time; and a later known time over null
-  assert.equal(await s.mainSync(chunk({ commit: C4, base: C3, syncId: sid(), observedAt: iso(stale), added: [e("statements/x.lean", "d", null, null), e("statements/n.lean", "d", null, null)] }), stale), "ok");
-  let f = await files(s, ["statements/x.lean", "statements/n.lean"], stale);
+  assert.equal(await s.mainSync(chunk({ commit: C4, base: C3, syncId: sid(), observedAt: iso(sec(stale, 2)), added: [e("statements/x.lean", "d", null, null), e("statements/n.lean", "d", null, null)] }), sec(stale, 2)), "ok");
+  let f = await files(s, ["statements/x.lean", "statements/n.lean"], sec(stale, 2));
   assert.deepEqual([f["statements/x.lean"].addedAt, f["statements/n.lean"].addedAt], [null, null]);
-  assert.equal(await s.mainSync(chunk({ commit: C1, base: C4, syncId: sid(), observedAt: iso(stale), added: [e("statements/n.lean", "d", null, "2026-11-30T00:00:00Z")] }), stale), "ok");
-  f = await files(s, ["statements/n.lean"], stale);
+  assert.equal(await s.mainSync(chunk({ commit: C1, base: C4, syncId: sid(), observedAt: iso(sec(stale, 3)), added: [e("statements/n.lean", "d", null, "2026-11-30T00:00:00Z")] }), sec(stale, 3)), "ok");
+  f = await files(s, ["statements/n.lean"], sec(stale, 3));
   assert.equal(f["statements/n.lean"].addedAt, "2026-11-30T00:00:00.000Z");
 });
 
@@ -272,14 +276,84 @@ test("the D1 store: observedAt is monotonic: an older observation of main never 
   // (the same observation, or a newer one, moves it: main as fetched after B's)
   assert.equal(await s.mainSync(chunk({ commit: C, base: R, syncId: sid(), observedAt: iso(later(20)) }), later(21)), "ok");
   assert.equal((await s.mainIndex()).commit, C);
-  // a full load in progress keeps the record's observation: a stale one is taken over only by a newer observation
+  // a full load in progress records its own observation at its first chunk: a stale one is taken over only by a newer
+  // observation than the load's
   const A = sid();
   assert.equal(await s.mainSync(chunk({ commit: C4, syncId: A, expect: C, more: true, observedAt: iso(later(30)) }), later(30)), "ok");
-  assert.equal((await s.mainSyncState()).observedAt, iso(later(20)), "kept while the load is in progress");
+  assert.deepEqual([(await s.mainSyncState()).observedAt, (await s.mainSyncState()).observedCommit], [iso(later(30)), C4], "the load's observation");
   const stale = later(30 + MAIN_SYNC_STALE_MS / 60_000 + 1);
-  assert.equal(await s.mainSync(chunk({ commit: R, syncId: sid(), expectSync: { syncId: A, seq: 1 }, observedAt: iso(later(15)) }), stale), "base_mismatch", "an older takeover");
-  assert.equal(await s.mainSync(chunk({ commit: R, syncId: sid(), expectSync: { syncId: A, seq: 1 }, observedAt: iso(later(25)) }), stale), "ok");
-  assert.deepEqual([(await s.mainIndex()).commit, (await s.mainIndex()).observedAt], [R, iso(later(25))]);
+  assert.equal(await s.mainSync(chunk({ commit: R, syncId: sid(), expectSync: { syncId: A, seq: 1 }, observedAt: iso(later(25)) }), stale), "base_mismatch", "an older takeover");
+  assert.equal(await s.mainSync(chunk({ commit: R, syncId: sid(), expectSync: { syncId: A, seq: 1 }, observedAt: iso(later(30)) }), stale), "base_mismatch", "the same second, another commit");
+  assert.equal(await s.mainSync(chunk({ commit: R, syncId: sid(), expectSync: { syncId: A, seq: 1 }, observedAt: iso(later(35)) }), stale), "ok");
+  assert.deepEqual([(await s.mainIndex()).commit, (await s.mainIndex()).observedAt], [R, iso(later(35))]);
+  // (a reload of the recorded commit from an older observation: refused; a confirmation from one: never moves it back)
+  assert.equal(await s.mainSync(chunk({ commit: R, syncId: sid(), expect: R, observedAt: iso(later(34)) }), stale), "base_mismatch", "a reset from an older observation");
+  assert.equal(await s.mainSync(chunk({ commit: R, base: R, syncId: sid(), observedAt: iso(later(34)) }), stale), "ok");
+  assert.equal((await s.mainIndex()).observedAt, iso(later(35)));
+});
+
+test("the D1 store: observations in the same second of different commits are unordered (an ancestor rollback in one second)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  // main S -> R -> C. Job A fetched C at T+5 s and prepared S -> C; main was rolled back to R, and job B, fetching R in
+  // the SAME second (T+5 s), published S -> R. A's S -> C is refused (base), and so is everything A could send from
+  // that fetch: R -> C, its first chunk of several, a full load to C. A fetch in a later second moves it; a
+  // confirmation of R from the same second is fine; sub-second times are whole seconds (observed 5.9 s: 5 s).
+  const S = C1, R = C2, C = C3, t5 = sec(T0, 5);
+  const [s] = store();
+  assert.equal(await s.mainSync(chunk({ commit: S, syncId: sid(), observedAt: iso(T0) }), T0), "ok");
+  assert.equal(await s.mainSync(chunk({ commit: R, base: S, syncId: sid(), observedAt: iso(new Date(t5.getTime() + 900)) }), sec(T0, 6)), "ok");
+  const st = await s.mainSyncState();
+  assert.deepEqual([st.commit, st.observedAt, st.observedCommit], [R, iso(t5), R]);
+  assert.equal(await s.mainSync(chunk({ commit: C, base: S, syncId: sid(), observedAt: iso(t5) }), sec(T0, 7)), "base_mismatch");
+  assert.equal(await s.mainSync(chunk({ commit: C, base: R, syncId: sid(), observedAt: iso(t5), added: [e("statements/c.lean", "c", null, null)] }), sec(T0, 7)), "base_mismatch", "a delta from the same second");
+  assert.equal(await s.mainSync(chunk({ commit: C, base: R, syncId: sid(), more: true, observedAt: iso(t5) }), sec(T0, 7)), "base_mismatch", "its first chunk of several");
+  assert.equal(await s.mainSync(chunk({ commit: C, syncId: sid(), expect: R, observedAt: iso(t5) }), sec(T0, 7)), "base_mismatch", "a full load from the same second");
+  assert.deepEqual(await s.mainSyncState(), st, "nothing written");
+  assert.equal(await s.mainSync(chunk({ commit: R, base: R, syncId: sid(), observedAt: iso(t5) }), sec(T0, 7)), "ok", "a confirmation");
+  // (an accepted sync's next chunks, and a retry of them, still apply: its first chunk recorded its own observation)
+  const D = sid();
+  assert.equal(await s.mainSync(chunk({ commit: C, base: R, syncId: D, more: true, observedAt: iso(sec(T0, 8)) }), sec(T0, 8)), "ok");
+  assert.equal(await s.mainSync(chunk({ commit: C, base: R, syncId: D, seq: 2, more: true, observedAt: iso(sec(T0, 8)) }), sec(T0, 9)), "ok");
+  assert.equal(await s.mainSync(chunk({ commit: C, base: R, syncId: D, seq: 2, more: true, observedAt: iso(sec(T0, 8)) }), sec(T0, 9)), "ok", "a retry");
+  assert.equal(await s.mainSync(chunk({ commit: C, base: R, syncId: D, seq: 3, observedAt: iso(sec(T0, 8)) }), sec(T0, 10)), "ok");
+  assert.deepEqual([(await s.mainIndex()).commit, (await s.mainIndex()).observedAt], [C, iso(sec(T0, 8))]);
+});
+
+test("the D1 store: main rolled back below the published commit: the generation invalidated, then the older tip loaded", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  // C published (observed T+10 s); main reset to its ancestor R. A job observing R strictly later invalidates that
+  // generation (guarded by commit, gen and the observation), then loads R in full; nothing reads the index meanwhile;
+  // an older or same-second observation, another generation, a sync in progress: nothing written.
+  const R = C1, C = C2, t10 = sec(T0, 10);
+  const [s] = store();
+  assert.equal(await s.mainSync(chunk({ commit: R, syncId: sid(), observedAt: iso(T0), added: [e("statements/r.lean", "a", null, null)] }), T0), "ok");
+  assert.equal(await s.mainSync(chunk({ commit: C, base: R, syncId: sid(), observedAt: iso(t10), added: [e("statements/c.lean", "c", null, null)] }), t10), "ok");
+  const st = await s.mainSyncState(), inv = (o, now) => s.mainInvalidate({ commit: C, gen: st.gen, main: R, ...o }, now);
+  assert.equal(await inv({ observedAt: iso(sec(T0, 9)) }, sec(T0, 12)), "base_mismatch", "an older observation");
+  assert.equal(await inv({ observedAt: iso(t10) }, sec(T0, 12)), "base_mismatch", "the same second");
+  assert.equal(await inv({ observedAt: iso(sec(T0, 11)), gen: st.gen - 1 }, sec(T0, 12)), "base_mismatch", "another generation");
+  assert.equal(await inv({ observedAt: iso(sec(T0, 11)), commit: R }, sec(T0, 12)), "base_mismatch", "another commit");
+  assert.deepEqual(await s.mainSyncState(), st, "nothing written");
+  assert.ok(await s.mainSnapshot(["statements/c.lean"], sec(T0, 12)));
+  assert.equal(await inv({ observedAt: iso(sec(T0, 11)) }, sec(T0, 12)), "ok");
+  assert.equal(await inv({ observedAt: iso(sec(T0, 11)) }, sec(T0, 12)), "ok", "a retry");
+  const after = await s.mainSyncState();
+  assert.deepEqual([after.commit, after.gen, after.observedAt, after.observedCommit], [null, st.gen + 1, iso(sec(T0, 11)), R]);
+  assert.equal(await s.mainIndex(), null);
+  assert.equal(await s.mainSnapshot(["statements/c.lean"], sec(T0, 12)), null, "unusable meanwhile");
+  assert.equal(await freshMainIndex(s, sec(T0, 12)), null);
+  // (C again from an older fetch: refused; R from that very observation: loaded)
+  assert.equal(await s.mainSync(chunk({ commit: C, syncId: sid(), observedAt: iso(t10) }), sec(T0, 12)), "base_mismatch");
+  assert.equal(await s.mainSync(chunk({ commit: C, syncId: sid(), observedAt: iso(sec(T0, 11)) }), sec(T0, 12)), "base_mismatch", "the same second, another commit");
+  assert.equal(await s.mainSync(chunk({ commit: R, syncId: sid(), observedAt: iso(sec(T0, 11)), added: [e("statements/r.lean", "a", null, null)] }), sec(T0, 12)), "ok");
+  const ix = await s.mainSnapshot(["statements/c.lean", "statements/r.lean"], sec(T0, 12));
+  assert.deepEqual([ix.commit, [...ix.files.keys()]], [R, ["statements/r.lean"]]);
+  // (no invalidation while a sync is in progress)
+  assert.equal(await s.mainSync(chunk({ commit: C, base: R, syncId: sid(), more: true, observedAt: iso(sec(T0, 20)) }), sec(T0, 20)), "ok");
+  const g = (await s.mainSyncState()).gen;
+  assert.equal(await s.mainInvalidate({ commit: R, gen: g, main: C3, observedAt: iso(sec(T0, 30)) }, sec(T0, 30)), "base_mismatch");
+  // the route: validated
+  assert.equal((await mainInvalidateAction(s, { commit: R, gen: g, main: R, observedAt: iso(T0) }, T0)).status, 400);
+  assert.equal((await mainInvalidateAction(s, { commit: R, gen: -1, main: C, observedAt: iso(T0) }, T0)).status, 400);
+  assert.deepEqual((await mainInvalidateAction(s, { commit: R, gen: g, main: C3, observedAt: iso(sec(T0, 30)) }, sec(T0, 30))).body.result, "base_mismatch");
 });
 
 test("the D1 store: main_state lists the proofs of unknown normLen (the job's backfill), from an index, bounded", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
@@ -294,7 +368,7 @@ test("the D1 store: main_state lists the proofs of unknown normLen (the job's ba
   assert.equal(await s.mainSync(chunk({ commit: C1, base: C1, syncId: sid(), added: [e("proofs/a.lean", "a", 5, null)] }), T0), "ok");
   const r = await mainStateAction(s);
   assert.deepEqual(r.body.state.unknownLens, [{ path: "proofs/d.lean", blob: B("d") }]);
-  assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: sid(), more: true }), T0), "ok");
+  assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: sid(), more: true, observedAt: iso(sec(T0, 1)) }), sec(T0, 1)), "ok");
   assert.equal("unknownLens" in (await mainStateAction(s)).body.state, false);
 });
 
@@ -311,9 +385,9 @@ test("mainSnapshot and MAIN_GEN_GUARD: one read, a write that commits nothing on
   assert.equal((await s.mainSnapshot([], T0)).gen, snap.gen);
   // a delta in progress, then published: the old generation's write commits nothing
   const D = sid();
-  assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: D, more: true, removed: ["proofs/p.lean"] }), T0), "ok");
+  assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: D, more: true, observedAt: iso(sec(T0, 1)), removed: ["proofs/p.lean"] }), sec(T0, 1)), "ok");
   assert.equal(guarded(snap.gen), 0, "while a sync is in progress");
-  assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: D, seq: 2 }), T0), "ok");
+  assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: D, seq: 2, observedAt: iso(sec(T0, 1)) }), sec(T0, 1)), "ok");
   assert.equal(guarded(snap.gen), 0, "after a publish");
   const now = await s.mainSnapshot(["proofs/p.lean"], T0);
   assert.equal(now.files.size, 0);
@@ -408,7 +482,7 @@ test("POST /api/queue main_state, main_sync: the batch workflow's token only; GE
   assert.equal((await post({ ...body, oidc: "other" }))[0], 401);
   assert.equal((await post({ action: "main_state", oidc: "bad" }))[0], 401);
   assert.equal(await globalThis.__store.mainIndex(), null);
-  assert.deepEqual(await post({ action: "main_state", oidc: "good" }), [200, { ok: true, state: { commit: null, syncedAt: null, observedAt: null, gen: 0, pending: null, pendingAt: null, syncId: null, seq: 0 } }]);
+  assert.deepEqual(await post({ action: "main_state", oidc: "good" }), [200, { ok: true, state: { commit: null, syncedAt: null, observedAt: null, observedCommit: null, gen: 0, pending: null, pendingAt: null, syncId: null, seq: 0 } }]);
   assert.equal((await post({ ...body, oidc: "good", commit: "zz" }))[0], 400);
   const [st, ans] = await post({ ...body, oidc: "good" });
   assert.equal(st, 200);
@@ -419,9 +493,14 @@ test("POST /api/queue main_state, main_sync: the batch workflow's token only; GE
   assert.equal((await post({ action: "main_state", oidc: "good" }))[1].state.commit, C1);
   const g = await (await GET(new Request("https://x.y/api/queue"))).json();
   assert.equal("main" in g, false, "the public GET reads nothing of the index");
-  assert.equal((await post({ action: "nope", oidc: "good" }))[1].hint.includes("main_state | main_sync"), true);
+  assert.equal((await post({ action: "nope", oidc: "good" }))[1].hint.includes("main_state | main_sync | main_invalidate"), true);
+  // main_invalidate: the workflow's token only, validated, guarded (another generation: nothing written)
+  assert.equal((await post({ action: "main_invalidate", oidc: "bad" }))[0], 401);
+  assert.equal((await post({ action: "main_invalidate", oidc: "good", commit: C1, gen: 1, main: C1, observedAt: "2026-12-05T10:00:01Z" }))[0], 400);
+  const [ist, inv] = await post({ action: "main_invalidate", oidc: "good", commit: C1, gen: 999, main: C2, observedAt: "2026-12-05T11:00:00Z" });
+  assert.deepEqual([ist, inv.ok, inv.result, inv.state.commit], [200, false, "base_mismatch", C1]);
   // mainSyncAction alone
-  const r = await mainSyncAction(globalThis.__store, { commit: C2, base: C1, syncId: "sync-route3", seq: 1, observedAt: "2026-12-05T10:00:00Z", added: [], removed: ["statements/a.lean"] }, later(1));
+  const r = await mainSyncAction(globalThis.__store, { commit: C2, base: C1, syncId: "sync-route3", seq: 1, observedAt: "2026-12-05T10:00:01Z", added: [], removed: ["statements/a.lean"] }, later(1));
   assert.deepEqual([r.status, r.body.result, r.body.state.commit], [200, "ok", C2]);
   assert.equal((await globalThis.__store.mainSnapshot(["statements/a.lean"], later(1))).files.size, 0);
   // main_state unreadable: 503, never an empty record

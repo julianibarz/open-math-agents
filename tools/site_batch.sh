@@ -99,22 +99,60 @@ SYNC_FETCH=(-c fetch.writeCommitGraph=false -c gc.auto=0 -c maintenance.auto=fal
 # stops only its own child once that child ends on TERM); at <seconds> TERM goes to the WHOLE group, and KILL <kill-after>
 # s later; a process of the group still there once the command ends (on TERM, or a helper it left) is stopped the same
 # way, TERM then KILL within <kill-after> s. Returns the command's status, 124 when its time ran out (as timeout(1)).
-# Its stdin is the caller's. (A background child of this shell, with no job control, is never a group leader: setsid
-# makes the session without forking, so $! is the session's and the group's id.)
+# Its stdin is the caller's; never the lock of --main-sync (fd 9: closed for every process it starts, so no helper left
+# behind can hold it). It runs in a subshell of its own that, stopped itself (TERM, INT, HUP: ms_bounded's kill_bounded,
+# purge_bounded's), first stops its groups (TERM, KILL 1 s later) and only then exits: a group whose leader already
+# ended on TERM, its helper ignoring TERM, is never left behind by a stopped caller. (A background child of this shell,
+# with no job control, is never a group leader: setsid makes the session without forking, so $! is the session's and
+# the group's id.)
+grp_stop() {   # <pgid> <grace s>: TERM to the group, up to <grace> s for it to be gone, then KILL
+  local i; kill -0 -- "-$1" 2> /dev/null || return 0
+  kill -TERM -- "-$1" 2> /dev/null
+  for (( i = 0; i < $2 * 10; i++ )); do kill -0 -- "-$1" 2> /dev/null || return 0; command sleep 0.1; done
+  kill -KILL -- "-$1" 2> /dev/null; return 0
+}
 run_grp() {
-  local s=$1 k=$2 pid w rc i t0=$EPOCHSECONDS; shift 2
-  (( s >= 1 )) || return 124
-  setsid "$@" <&0 & pid=$!
-  setsid bash -c 'command sleep "$1"; kill -TERM -- "-$2"; command sleep "$3"; kill -KILL -- "-$2"' _ "$s" "$pid" "$k" < /dev/null > /dev/null 2>&1 & w=$!
+  (
+  s=$1; k=$2; pid=""; w=""; t0=$EPOCHSECONDS; shift 2
+  (( s >= 1 )) || exit 124
+  trap 'trap "" TERM INT HUP; [[ -z $w ]] || kill -KILL -- "-$w" "$w" 2> /dev/null; [[ -z $pid ]] || grp_stop "$pid" 1; exit 143' TERM INT HUP
+  setsid "$@" <&0 9>&- & pid=$!
+  setsid bash -c 'command sleep "$1"; kill -TERM -- "-$2"; command sleep "$3"; kill -KILL -- "-$2"' _ "$s" "$pid" "$k" < /dev/null > /dev/null 2>&1 9>&- & w=$!
   wait "$pid" 2> /dev/null; rc=$?
   kill -KILL -- "-$w" "$w" 2> /dev/null; wait "$w" 2> /dev/null   # (its pid too: it may not have made its session yet)
-  if kill -0 -- "-$pid" 2> /dev/null; then
-    kill -TERM -- "-$pid" 2> /dev/null
-    for (( i = 0; i < k * 10; i++ )); do kill -0 -- "-$pid" 2> /dev/null || break; command sleep 0.1; done
-    kill -KILL -- "-$pid" 2> /dev/null
-  fi
+  grp_stop "$pid" "$k"
   (( rc != 0 && EPOCHSECONDS - t0 >= s )) && rc=124
-  return $rc
+  exit $rc
+  )
+}
+# kill_bounded <grace s> <pid>: <pid>, every process under it, and every process group one of them leads or is in (but
+# this shell's own; a group whose leader is gone too: run_grp's, its helper left in it), stopped: TERM to all, then up to
+# <grace> s, rescanning, until none of them (processes and groups) is left, then KILL to all. For ms_bounded and
+# purge_bounded at their deadlines.
+kill_bounded() {
+  local g=$1 own P=" $2 " Gs=" " T=" " out live k x
+  # (this shell's own group, never stopped: when it cannot be read, no group is, only the processes themselves)
+  own=$(ps -o pgid= -p "$BASHPID" 2> /dev/null | tr -d ' '); [[ $own =~ ^[0-9]+$ ]] || own=-1
+  for (( k = 0; k <= g * 10; k++ )); do
+    # (one ps a scan: the tree under the pids seen so far, their groups, and how many processes of either still run)
+    out=$(ps -eo pid=,ppid=,pgid=,stat= 2> /dev/null | awk -v P="$P" -v G="$Gs" -v own="$own" '
+      { pid[NR] = $1; pp[NR] = $2; pg[NR] = $3; z[NR] = ($4 ~ /^Z/) }
+      END {
+        n = split(P, a, " "); for (i = 1; i <= n; i++) inP[a[i]] = 1
+        n = split(G, a, " "); for (i = 1; i <= n; i++) inG[a[i]] = 1
+        do { ch = 0; for (i = 1; i <= NR; i++) if (!(pid[i] in inP) && (pp[i] in inP) && !z[i]) { inP[pid[i]] = 1; ch = 1 } } while (ch)
+        if (own != -1) for (i = 1; i <= NR; i++) if (pg[i] != own && ((pid[i] in inP) || (pg[i] in inP))) inG[pg[i]] = 1
+        live = 0; for (i = 1; i <= NR; i++) if (!z[i] && ((pid[i] in inP) || (pg[i] in inG))) live++
+        s = " "; for (x in inP) s = s x " "; print s; s = " "; for (x in inG) s = s x " "; print s; print live }')
+    P=$(sed -n 1p <<< "$out"); Gs=$(sed -n 2p <<< "$out"); live=$(sed -n 3p <<< "$out")
+    [[ ${live:-1} == 0 ]] && return 0
+    # (TERM once to each, as it is found: a process that handles TERM is not interrupted again while it stops its own)
+    for x in $P; do [[ $T == *" $x "* ]] || { kill -TERM "$x" 2> /dev/null; T+="$x "; }; done
+    for x in $Gs; do [[ $T == *" -$x "* ]] || { kill -TERM -- "-$x" 2> /dev/null; T+="-$x "; }; done
+    (( k < g * 10 )) && command sleep 0.1
+  done
+  kill -KILL $P 2> /dev/null; for x in $Gs; do kill -KILL -- "-$x" 2> /dev/null; done
+  return 0
 }
 # ms_gitdir <checkout's git dir> <dir> <end>: <dir> set up (made once, then its settings and the checkout's alternates and
 # shallow boundary written again every run), every git call ended by <end>. The lock files left in it, by a run of this
@@ -255,7 +293,7 @@ added_index() {
 # "no index". The site's commit R and main's C: R = C, a confirmation; R on C's first-parent chain, a delta from R; R
 # an ancestor of C otherwise, a full load to C; neither the other's ancestor (main rewritten, in a full clone): main
 # fetched again (bounded) and the relation read again before any full load replaces R (R may be the newer main another
-# shard synced); C an ancestor of R (the site's is newer), nothing. R not in the clone: main fetched again and looked
+# shard synced); C an ancestor of R (the site's is newer): main rolled back, or an older fetch (below). R not in the clone: main fetched again and looked
 # at again; still not there, a full load only if the site's index is stale anyway (MAIN_INDEX_MAX_AGE minutes, 30; an
 # unreadable age: left alone). Main is fetched again (ms_refetch) only by --main-sync, in its own git dir, and once in
 # EVERY round that finds R diverged or absent, or a stale sync to take over: a round after a base_mismatch judges the
@@ -267,18 +305,24 @@ added_index() {
 # fetched again and found not older than it, and bound to that very sync (its id and last chunk, expectSync). A first
 # chunk refused (base_mismatch: another job synced) reads the record again, up to 3 times. Every chunk carries the
 # sync's id and its number: sent again after a lost answer, the site answers "ok" without applying it twice.
-# observedAt (when this job fetched main) is monotonic: nothing that changes the site's commit is planned or sent from a
-# fetch older than the record's observation (ms_after): --main-sync fetches main again first (R on main as fetched but
-# observed later: main may have been reset to an ancestor and that published), a claim run leaves it; the site refuses
-# such a sync too, in the same transaction as its write. Every bounded git call and main_sync.py (and each of its blob
-# fetches) runs in a process group of its own (run_grp), stopped whole at its time: no remote helper outlives it.
+# Observations of main (when this job fetched it, whole seconds) are strictly ordered: nothing that changes the site's
+# commit is planned or sent from a fetch that is not after the record's observation (ms_after: a later second, or the
+# same second of the same commit; two fetches of different commits in one second are unordered): --main-sync fetches
+# main again first, in a later second (R on main as fetched but not observed before: main may have been reset to an
+# ancestor and that published), a claim run leaves it; the site refuses such a sync too, in the same transaction as its
+# write. The site's commit newer than main (main an ancestor of it): --main-sync fetches main again, and when that
+# observation, after the record's, still finds main below it (main rolled back), the index is invalidated (main_invalidate:
+# that generation only, guarded by its commit, gen and the observation) and the older tip loaded in full; a claim run
+# whose fetch is after the record's invalidates it alone (the load left to --main-sync). Every bounded git call and
+# main_sync.py (and each of its blob fetches) runs in a process group of its own (run_grp), stopped whole at its time,
+# and whole when run_grp itself is stopped: no remote helper outlives it, and none holds --main-sync's lock (fd 9).
 # addedAt: from added_index of C (the claim's own filed-early index, built or extended within the time) when it is
 # complete (main's whole first-parent history read: not a shallow clone); none in time, or a shallow clone's: addedAt
 # null, unknown, which the site never decides on. The proofs the site lists with an unknown normLen
 # (main_state unknownLens) are read again in a delta (a bounded backfill). SITE_MAIN_SYNC=0: no sync.
 MS_DIR="$BC/main_sync"; ms_end=0
 ms_secs() { local s=$(( ms_end - $(date +%s) )); (( s > ${1:-60} )) && s=${1:-60}; (( s >= 2 )) && echo "$s"; }   # a step's time
-mgit() { local s; s=$(ms_secs 60) || return 124; GIT_NO_LAZY_FETCH=1 run_grp "$s" 5 "${G[@]}" "$@"; }
+mgit() { local s; s=$(ms_secs 60) || return 124; GIT_NO_LAZY_FETCH=1 run_grp "$s" 2 "${G[@]}" "$@"; }
 main_api() {  # $1: a file holding the body (no token); prints the answer; tried until answered (HTTP 200) or ms_end
   local f=$1 t s code="" ao="$MS_DIR/api.out" oidc
   for t in 1 2 3; do
@@ -317,27 +361,46 @@ main_relation() {
   else echo unknown; fi
 }
 # main fetched again (bounded, SYNC_FETCH) into its own ref: C and obs (main_sync's) are then that fetch's. --main-sync
-# only (its own git dir): a claim run's sync never fetches (it writes nothing in the checkout's git dir but its caches)
+# only (its own git dir): a claim run's sync never fetches (it writes nothing in the checkout's git dir but its caches).
+# Its observation is in a second after the record's (OBS), so ordered after it (ms_after): it waits for that second
+# when the record's is this one or the one before (never longer: a record further ahead, a clock gone back, is not
+# waited for).
 ms_refetch() {
-  local s; s=$(date -u +%s); fetched=1
+  local s t; fetched=1
   [[ $mode == full ]] || return 1
+  if [[ -n $OBS ]] && t=$(date -u -d "$OBS" +%s 2> /dev/null) && (( t >= $(date -u +%s) && t <= $(date -u +%s) + 1 )); then
+    while (( $(date -u +%s) <= t )); do command sleep 0.1; done
+  fi
+  s=$(date -u +%s)
   mgit "${SYNC_FETCH[@]}" origin "+refs/heads/main:$MAIN_REF-sync" 2> /dev/null && C=$("${G[@]}" rev-parse --verify -q "$MAIN_REF-sync") || return 1
   obs=$s
 }
-# ms_after <the record's observedAt>: 0 when this job's observation of main (obs) is not older than the record's (none
-# recorded: 0); 1 when it is older, or the record's cannot be read (which is newer not known). The site refuses a sync
-# that would change its commit from an older observation anyway (lib/mainindex.ts mainSync: observedAt monotonic); this
-# is the job's side of it, so it neither plans nor sends one: a job whose fetch is older than the record's never knows
-# whether main moved on or back since (an ancestor rollback that another job published looks like an older commit).
-# (Seconds: two fetches in the same second are taken in either order, by the site too.)
+# ms_after <the record's observedAt> <its observedCommit>: 0 when this job's observation of main (obs, of C) is after
+# the record's (none recorded: 0): in a later second, or in the same second and of the same commit; 1 otherwise, or when
+# the record's cannot be read (which is newer not known). Two observations of different commits in the same second are
+# unordered: neither is after the other. The site refuses a sync that would change its commit from an observation not
+# after its own anyway (lib/mainindex.ts mainSync, the same rule in the same seconds); this is the job's side of it, so
+# it neither plans nor sends one: a job whose fetch is not after the record's never knows whether main moved on or back
+# since (an ancestor rollback that another job published looks like an older commit).
 ms_after() {
   local t
   [[ -n $1 ]] || return 0
   t=$(date -u -d "$1" +%s 2> /dev/null) && [[ $t =~ ^[0-9]+$ ]] || return 1
-  (( obs >= t ))
+  (( obs > t )) || { (( obs == t )) && [[ -n $2 && $2 == "$C" ]]; }
+}
+# ms_invalidate: the index the record holds (R, its generation GEN) made unusable on the site (main_invalidate): main
+# as observed now (C, obs) is an ancestor of it, observed after the record's (main rolled back below the published
+# commit). Guarded by that generation and the observation: anything else meanwhile, and nothing is written. 0: done.
+ms_invalidate() {
+  local ans
+  jq -nc --arg r "$R" --argjson g "$GEN" --arg c "$C" --arg o "$(date -u -d "@$obs" +%Y-%m-%dT%H:%M:%SZ)" \
+    '{action: "main_invalidate", commit: $r, gen: $g, main: $c, observedAt: $o}' > "$MS_DIR/invalidate.json" || return 1
+  ans=$(main_api "$MS_DIR/invalidate.json") && [[ $(jq -r '.result // ""' <<< "$ans" 2> /dev/null) == ok ]] ||
+    { log "main index: the site's ${R:0:12} could not be invalidated: $(jq -r '.result // ""' <<< "$ans" 2> /dev/null)"; return 1; }
+  log "main index: main (${C:0:12}) is an ancestor of the site's ${R:0:12}, observed after it (main rolled back): the index invalidated"
 }
 main_sync() {  # $1: delta (a claim run: never a full load) | full (--main-sync)
-  local mode=$1 round st R P PA OBS SID SSEQ pa C obs rel base expect esync eseq n k ans res sid s fetched=0 f full_min idx bf
+  local mode=$1 round st R P PA OBS OC GEN SID SSEQ pa C obs rel base expect esync eseq n k ans res sid s fetched=0 f full_min idx bf
   full_min=${SITE_MAIN_SYNC_FULL_MIN:-300}; [[ $full_min =~ ^[0-9]+$ ]] || full_min=300
   rm -rf "${MS_DIR:?}"; mkdir -p "$MS_DIR" || return 1
   C=$("${G[@]}" rev-parse --verify -q "$MAIN_REF") || return 1; obs=$MAIN_OBSERVED
@@ -351,8 +414,9 @@ main_sync() {  # $1: delta (a claim run: never a full load) | full (--main-sync)
       { log "main index: the site's record could not be read: nothing sent"; return 1; }
     R=$(jq -r '.state.commit // ""' <<< "$st"); P=$(jq -r '.state.pending // ""' <<< "$st")
     PA=$(jq -r '.state.pendingAt // ""' <<< "$st"); OBS=$(jq -r '.state.observedAt // ""' <<< "$st")
+    OC=$(jq -r '.state.observedCommit // ""' <<< "$st"); GEN=$(jq -r '.state.gen // 0' <<< "$st")
     SID=$(jq -r '.state.syncId // ""' <<< "$st"); SSEQ=$(jq -r '.state.seq // 0' <<< "$st")
-    [[ ( -z $R || $R =~ ^[0-9a-f]{40}$ ) && ( -z $P || $P =~ ^[0-9a-f]{40}$ ) ]] ||
+    [[ ( -z $R || $R =~ ^[0-9a-f]{40}$ ) && ( -z $P || $P =~ ^[0-9a-f]{40}$ ) && $GEN =~ ^[0-9]{1,15}$ ]] ||
       { log "main index: the site's record is not readable: nothing sent"; return 1; }
     bf="$MS_DIR/backfill.tsv"
     # (a claim run reads back at most 100 of them: its sync is short, and the delta's own come first anyway)
@@ -370,32 +434,48 @@ main_sync() {  # $1: delta (a claim run: never a full load) | full (--main-sync)
       # (taken over only for a main at least as new as the one it was going to: fetched again, and looked at)
       (( fetched )) || ms_refetch || { log "main index: main could not be fetched again: the stale sync left alone"; return 1; }
       rel=$(main_relation "$P" "$C")
-      ms_after "$OBS" || { log "main index: the record was observed on main after this fetch: the stale sync left alone"; return 0; }
+      ms_after "$OBS" "$OC" || { log "main index: the record was observed on main after this fetch: the stale sync left alone"; return 0; }
       case $rel in
         same|fp|ancestor|diverged|absent) ;;
         newer) log "main index: the stale sync's ${P:0:12} is newer than main as fetched: left alone"; return 0 ;;
         *) log "main index: how the stale sync's ${P:0:12} and main's ${C:0:12} relate could not be read: nothing sent"; return 1 ;;
       esac
       base=-; expect=${R:--}; esync=$SID; eseq=$SSEQ   # (the site lets only that very sync, still stale, be taken over)
-    elif [[ -z $R ]]; then base=-
+    elif [[ -z $R ]]; then
+      # (no index: none yet, or one invalidated; a load only from an observation after the record's, if it holds one)
+      if ! ms_after "$OBS" "$OC"; then
+        [[ $mode == full ]] && (( ! fetched )) && ms_refetch && ms_after "$OBS" "$OC" ||
+          { log "main index: no index, and the site's record was observed on main after this fetch: left alone"; return 0; }
+      fi
+      base=-
     else
       rel=$(main_relation "$R" "$C")
       if [[ $mode == full ]] && (( ! fetched )) &&
-         { [[ $rel == absent || $rel == diverged ]] || { [[ $rel == fp || $rel == ancestor ]] && ! ms_after "$OBS"; }; }; then
+         { [[ $rel == absent || $rel == diverged || $rel == newer ]] || { [[ $rel == fp || $rel == ancestor ]] && ! ms_after "$OBS" "$OC"; }; }; then
         # the site's commit is not in the clone (a newer main than this fetch?), or not on main as fetched (another
-        # shard's newer main, after a rewrite?), or on it but observed after this fetch (main reset to an ancestor and
-        # that published by another shard?): main fetched again, once, and looked at again before anything replaces it
+        # shard's newer main, after a rewrite?), or newer than main as fetched (main rolled back below it, or only an
+        # older fetch?), or on it but not observed before this fetch (main reset to an ancestor and that published by
+        # another shard?): main fetched again, once, in a second after the record's, and looked at again before
+        # anything replaces it
         if ms_refetch; then rel=$(main_relation "$R" "$C"); else rel=unknown; fi
       fi
-      # (a sync that changes the commit only from an observation of main not older than the record's: otherwise, which
-      # is newer is not known, and nothing is sent; --main-sync has fetched again above, a claim run fetches nothing)
-      if [[ $rel != same && $rel != newer && $rel != unknown ]] && ! ms_after "$OBS"; then
+      # (a sync that changes the commit only from an observation of main after the record's: otherwise, which is newer
+      # is not known, and nothing is sent; --main-sync has fetched again above, a claim run fetches nothing)
+      if [[ $rel != same && $rel != unknown ]] && ! ms_after "$OBS" "$OC"; then
+        if [[ $rel == newer ]]; then log "main index: the site's (${R:0:12}) is newer than this fetch"; return 0; fi
         log "main index: the site's ${R:0:12} was observed on main after this fetch of ${C:0:12}: left alone"; return 0
       fi
       case $rel in
         same|fp) base=$R ;;
         ancestor|diverged) base=-; expect=$R ;;
-        newer) log "main index: the site's (${R:0:12}) is newer than this fetch"; return 0 ;;
+        newer)
+          # main, observed after the record, is an ancestor of the site's commit: main was rolled back below it. That
+          # index describes a main that is no more: invalidated at once (that generation only), then the older tip
+          # loaded in full (--main-sync: the record is read again, with no index now); a claim run, which never loads
+          # in full, leaves the load to --main-sync
+          ms_invalidate || return 1
+          [[ $mode == full ]] || { log "main index: a full load is needed: left to the next --main-sync run"; return 0; }
+          continue ;;
         absent)
           if [[ -n $OBS ]]; then
             s=$(date -u -d "$OBS" +%s 2> /dev/null) || { log "main index: the site's commit ${R:0:12} is not on main as fetched, of unreadable age: left alone"; return 0; }
@@ -423,7 +503,7 @@ main_sync() {  # $1: delta (a claim run: never a full load) | full (--main-sync)
     rm -rf "${MS_DIR:?}/chunks"
     # (the blobs' fetches stop halfway for a full load, 25 s before the end for a delta: the calls have the rest)
     f=$(( s - 25 )); (( f < 0 )) && f=0; [[ $base == - ]] && f=$(( s / 2 ))
-    n=$(MAIN_SYNC_DEADLINE=$(( $(date +%s) + f )) MAIN_SYNC_ADDED_INDEX="$idx" MAIN_SYNC_BACKFILL="$bf" run_grp "$s" 10 \
+    n=$(MAIN_SYNC_DEADLINE=$(( $(date +%s) + f )) MAIN_SYNC_ADDED_INDEX="$idx" MAIN_SYNC_BACKFILL="$bf" run_grp "$s" 3 \
         python3 -I "$ROOT/tools/main_sync.py" "${GD:-$WS}" "$C" "$base" "$MS_DIR/chunks" "$sid" "$(date -u -d "@$obs" +%Y-%m-%dT%H:%M:%SZ)" "$expect" "$esync" "$eseq") ||
       { log "main index: the sync could not be planned in time"; return 1; }
     [[ $n =~ ^[1-9][0-9]{0,5}$ && $(find "$MS_DIR/chunks" -maxdepth 1 -name '*.json' | wc -l) == "$n" ]] ||
@@ -451,25 +531,19 @@ main_sync() {  # $1: delta (a claim run: never a full load) | full (--main-sync)
   log "main index: the site's record moved three times meanwhile; next run"; return 1
 }
 main_sync_run() { local rc; main_sync "$@"; rc=$?; rm -rf "${MS_DIR:?}"; return $rc; }
-# ms_bounded <mode> <seconds>: main_sync_run in a process of its own, with that budget (its own deadline 4 s before the
-# end), and stopped whatever it is doing at the end (TERM to it, every process under it and their process groups, KILL
-# 2 s later): a slow token,
-# a slow site, a retry or a git call that ignores its timeout cannot hold the caller past it
-tree_pids() { local c; echo "$1"; for c in $(ps -o pid= --ppid "$1" 2>/dev/null); do tree_pids "$c"; done; }
+# ms_bounded <mode> <seconds>: main_sync_run in a process of its own (never holding --main-sync's lock, fd 9), with
+# that budget: its own deadline (ms_end) 6 s before the end, so every bounded call of it (run_grp: TERM at ms_end at
+# the latest, KILL at most 3 s later) is over 3 s before the end; still running then, it is stopped whatever it is
+# doing (kill_bounded: TERM to it, every process under it and their process groups, KILL within 2 s): a slow token, a
+# slow site, a retry or a git call that ignores its timeout cannot hold the caller past it
 ms_bounded() {
-  local mode=$1 b=$2 end pid rc pids k own grps
+  local mode=$1 b=$2 end pid rc
   end=$(( $(date +%s) + b ))
-  ( ms_end=$(( end - 4 )); main_sync_run "$mode" ) & pid=$!
-  while kill -0 "$pid" 2> /dev/null && (( $(date +%s) < end - 2 )); do command sleep 0.2; done
+  ( exec 9>&-; ms_end=$(( end - 6 )); main_sync_run "$mode" ) & pid=$!
+  while kill -0 "$pid" 2> /dev/null && (( $(date +%s) < end - 3 )); do command sleep 0.2; done
   if kill -0 "$pid" 2> /dev/null; then
     log "main index: the sync ran out of its ${b} s: stopped"
-    # (and every process group one of them leads or is in, but this shell's: run_grp's sessions, whose processes a
-    # stopped parent leaves behind it, are stopped whole)
-    pids=$(tree_pids "$pid"); own=$(ps -o pgid= -p "$BASHPID" | tr -d ' ')
-    grps=$(ps -o pgid= -p "$(echo $pids | tr ' ' ',')" 2> /dev/null | tr -d ' ' | sort -u | grep -vx "${own:-0}" | sed 's/^/-/')
-    kill -TERM $pids 2> /dev/null; [[ -z $grps ]] || kill -TERM -- $grps 2> /dev/null
-    for (( k = 0; k < 20; k++ )); do kill -0 "$pid" 2> /dev/null || break; command sleep 0.1; done
-    kill -KILL $pids 2> /dev/null; [[ -z $grps ]] || kill -KILL -- $grps 2> /dev/null
+    kill_bounded 2 "$pid"
   fi
   wait "$pid" 2> /dev/null; rc=$?
   rm -rf "${MS_DIR:?}"; return $rc
@@ -478,7 +552,7 @@ if [[ ${1:-} == --main-sync ]]; then
   b=${SITE_MAIN_SYNC_FULL_SECONDS:-1500}; [[ $b =~ ^[0-9]+$ ]] || b=1500
   d=${SITE_DEADLINE:-0}; [[ $d =~ ^[0-9]+$ ]] || d=0
   (( d == 0 || d >= $(date +%s) + b )) || b=$(( d - $(date +%s) ))
-  (( b > 4 )) || { log "main index: no time for a sync before the deadline"; exit 0; }
+  (( b > 6 )) || { log "main index: no time for a sync before the deadline"; exit 0; }
   ms_bounded full "$b"; exit 0
 fi
 
