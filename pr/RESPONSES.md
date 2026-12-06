@@ -679,3 +679,8 @@ Head `4bfa66715` (round 6: `57473cef4`). `tools/site_batch.sh` is not changed, s
   nonce ok.
 - `bash -n`: clean. `shellcheck -S warning`: 0 on `tools/site_batch_remote.sh` and the test. `tools/site_batch.sh`
   is not changed.
+
+## Round 8 (delta review of 57473cef4..4bfa66715)
+
+- Antigravity: LGTM (all three follow-ups fixed).
+- Codex: the `+ 1` in r_budget let a request run up to 1 s into the reserved tail (deadline=1000, tail=100, now=899 gave 2 s). Fixed in ff5211c65: r_budget = deadline - r_tail - now; r_poll and the main loop end on `time_left $((r_tail + 1))`, which holds exactly when the budget is at least 1 s. Test 66 now asserts now + budget <= deadline - r_tail at every second around the boundary. Full remote suite: all 242 checks pass.
