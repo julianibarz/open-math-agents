@@ -198,6 +198,14 @@ export const KEEP_RECENT_HOURS = 24, CLAIM_SHARE = 0.25, CLAIM_SHARE_MIN = 10, C
  */
 export const WASTE_MIN_DECIDED = 50, WASTE_RATE = 0.9, WASTE_PENALTY_HOURS = 72, WASTE_WINDOW_DAYS = 7;
 /**
+ * The keep backstop's pause (KEEP_MAX_HOURS, overKept/expireKept): a deprioritized handle's receipts wait at the back,
+ * maybe for the whole penalty, so a backstop that would fall after its latest penalty began is moved back by that
+ * penalty's length (the clock stops while the handle is deprioritized), in ms. Only the latest penalty is known.
+ */
+const paused = (first: string, maxHours: number, w: { penalized_at: string | null; until: string | null }) =>
+  w.penalized_at && w.until && Date.parse(first) + maxHours * 3600_000 > Date.parse(w.penalized_at)
+    ? Date.parse(w.until) - Date.parse(w.penalized_at) : 0;
+/**
  * A Lean error, as tools/check.sh reports it (the batch job passes check.sh's reason on): "does not compile" is Lean's
  * exit 1 only (any other exit, an out-of-memory kill or a signal, is "does not compile (exit N)": not counted), errors in
  * Lean's output, forbidden axioms. Not "timeout: ...", not a missing axiom report.
@@ -880,17 +888,26 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
   }
   /** The backstop (KEEP_MAX_HOURS): the reason a receipt whose first keep is that old is rejected, else null. */
   private async overKept(seq: number, now: Date, reason?: string): Promise<string | null> {
-    const k = await this.db.prepare("SELECT COALESCE(first_at, since) AS first FROM sub_keeps WHERE seq = ?").bind(seq).first<{ first: string }>();
-    if (!k?.first || now.getTime() - Date.parse(k.first) < this.maxHours * 3600_000) return null;
+    const k = await this.db.prepare(
+      `SELECT COALESCE(k.first_at, k.since) AS first, w.penalized_at, w.until FROM sub_keeps k JOIN sub_receipts r ON r.seq = k.seq
+       LEFT JOIN sub_waste w ON w.handle = lower(r.handle) WHERE k.seq = ?`,
+    ).bind(seq).first<{ first: string; penalized_at: string | null; until: string | null }>();
+    if (!k?.first || now.getTime() < Date.parse(k.first) + this.maxHours * 3600_000 + paused(k.first, this.maxHours, k)) return null;
     return `${(reason ?? "").slice(0, 120)} (kept since ${k.first}, not landed within ${this.maxHours} hours: rejected, so it holds no place; send it again)`.slice(0, 300);
   }
   /** The backstop at a claim: receipts kept since KEEP_MAX_HOURS, not held by a live claim, rejected. */
   private async expireKept(now: Date) {
     const nowIso = now.toISOString(), cut = new Date(now.getTime() - this.maxHours * 3600_000).toISOString();
+    // (the backstop's clock stops while the receipt's handle is deprioritized: WASTE_*, paused)
     const r = await this.db.prepare(
       `SELECT q.seq, COALESCE(k.first_at, k.since) AS first FROM sub_keeps k JOIN sub_queue q ON q.seq = k.seq
-       WHERE COALESCE(k.first_at, k.since) <= ? AND (q.state = 'queued' OR (q.state = 'claimed' AND q.claim_until < ?)) LIMIT 500`,
-    ).bind(cut, nowIso).all<{ seq: number; first: string }>();
+       JOIN sub_receipts r ON r.seq = q.seq LEFT JOIN sub_waste w ON w.handle = lower(r.handle)
+       WHERE COALESCE(k.first_at, k.since) <= ?1 AND (q.state = 'queued' OR (q.state = 'claimed' AND q.claim_until < ?2))
+         AND julianday(?2) >= julianday(COALESCE(k.first_at, k.since)) + ?3 / 24.0 + (CASE WHEN w.handle IS NOT NULL
+           AND julianday(COALESCE(k.first_at, k.since)) + ?3 / 24.0 > julianday(w.penalized_at)
+           THEN julianday(w.until) - julianday(w.penalized_at) ELSE 0 END)
+       LIMIT 500`,
+    ).bind(cut, nowIso, this.maxHours).all<{ seq: number; first: string }>();
     for (const x of r.results) {
       await this.db.batch([
         this.db.prepare(

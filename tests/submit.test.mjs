@@ -1319,6 +1319,25 @@ test("the queue: waste rate, a landing never starts a penalty; with only penaliz
   assert.ok(pa.length === 100);
 });
 
+test("the queue: the keep backstop's clock stops while a handle is deprioritized (Guillaume's review of #202397)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const s = new D1SubmitStore(d1(db));
+  const t0 = new Date(), H = (h) => new Date(t0.getTime() + h * 3600_000);
+  keysOf.kp = OTHER.pub;
+  // kp's kept receipt: first keep 90 h before t0, so its backstop (KEEP_MAX_HOURS) would be at t0 + 6 h; kp is
+  // deprioritized from t0 for WASTE_PENALTY_HOURS; the claims never reach it (their cut-off is before it was received)
+  const [q] = await bulk(db, s, "kp", 1, H(-100).toISOString(), "kp");
+  db.prepare("INSERT INTO sub_keeps (seq, n, since, last_at, kept, first_at) VALUES (?, 0, ?, ?, 1, ?)").run(q, H(-90).toISOString(), H(-90).toISOString(), H(-90).toISOString());
+  db.prepare("INSERT INTO sub_waste (handle, until, rate, decided, wasted, penalized_at) VALUES ('kp', ?, 1, 50, 50, ?)").run(H(WASTE_PENALTY_HOURS).toISOString(), t0.toISOString());
+  const st = () => db.prepare("SELECT state FROM sub_queue WHERE seq = ?").get(q).state;
+  const before = H(-101).toISOString();
+  for (const [h, want] of [[7, "queued"], [WASTE_PENALTY_HOURS, "queued"], [WASTE_PENALTY_HOURS + 5, "queued"], [WASTE_PENALTY_HOURS + 7, "rejected"]]) {
+    await s.claim(10, 8e6, `claimkp${h}`, 3600, H(h), before);
+    assert.equal(st(), want, `+${h} h`);
+  }
+  assert.equal(KEEP_MAX_HOURS, 96);
+});
+
 // --- door storage: what a submission may add is reserved before anything is written; files only with their receipts ----
 const count = (db, sql, ...a) => Number(db.prepare(sql).get(...a).n);
 const seedHour = (db, handle, n, at = new Date().toISOString()) => {

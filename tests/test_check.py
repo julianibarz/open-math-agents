@@ -410,6 +410,24 @@ class CheckTest(unittest.TestCase):
     def test_proof_keeps_default_options(self):
         self.assertEqual(self.check(NO_AXIOMS, 0, "accepted", ACCEPTED)["_flags"], "")
 
+    def test_infrastructure_exit_1_is_a_fault(self):
+        # Lean's exit 1 caused by the checker, not the file: a fault (tried again), never "does not compile"
+        cases = {
+            "out of memory": ("@ERR@INTERNAL PANIC: out of memory\n", "INTERNAL PANIC: out of memory",
+                              "checker infrastructure: Lean ran out of memory (Lean exit 1)"),
+            "missing olean": ("@SUB@:1:0: error: object file /x/Mathlib/Foo.olean of module Mathlib.Foo does not exist\n",
+                              "@SUB@:1:0: error: object file /x/Mathlib/Foo.olean of module Mathlib.Foo does not exist",
+                              "checker infrastructure: an imported module's compiled file (.olean) is missing or unreadable (Lean exit 1)"),
+        }
+        for name, (log, shown, reason) in cases.items():
+            with self.subTest(name):
+                self.check(log, 2, "fault", reason, compiler_exit=1, shown_log=shown + "\n")
+        # the same words from the file itself (an identifier, a message of another file) are the file's own error
+        for log in ("@SUB@:3:0: error: unknown identifier '«INTERNAL PANIC: out of memory»'\n",
+                    "other.lean:1:0: error: object file /x/Mathlib/Foo.olean of module Mathlib.Foo does not exist\n"):
+            with self.subTest(log):
+                self.check(log, 1, "rejected", "does not compile", compiler_exit=1)
+
     def test_compiler_exit(self):
         for code, reason in ((1, "does not compile"), (124, "timeout: over 30 minutes"), (137, "does not compile (exit 137: killed)"), (2, "does not compile (exit 2)")):
             with self.subTest(code=code):

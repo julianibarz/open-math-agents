@@ -228,7 +228,27 @@ if err:
     out.append(os.fsdecode(err))
 sys.stdout.buffer.write(os.fsencode("\n".join(out)))
 ' "$ERR" "$SUB" "$INSERTED")" || LOG="$MSGS"
+# Lean's exit 1 that is the checker's own failure, not the file's: Lean's out-of-memory panic (on standard error, which
+# the file cannot write to: IO and #eval are forbidden) or an import whose .olean is missing or unreadable (Lean's own
+# message at the file's import, with the file's private name, which the file cannot know). A fault, tried again, never
+# a rejection charged to the author (lib/submitstore.ts isWaste).
+INFRA=""
+if [ $RC -eq 1 ]; then
+  if grep -aqE '^INTERNAL PANIC: out of memory' "$ERR" 2>/dev/null; then INFRA="Lean ran out of memory"
+  elif printf '%s\n' "$MSGS" | SUB="$SUB" python3 -I -c '
+import json, os, re, sys
+bad = re.compile(r"^(object file \S+\.olean of module \S+ does not exist|failed to read file \x27[^\x27]*\.olean\x27)")
+for line in sys.stdin:
+    try:
+        m = json.loads(line)
+    except ValueError:
+        continue
+    if isinstance(m, dict) and m.get("severity") == "error" and m.get("fileName") == os.environ["SUB"] and bad.match(str(m.get("data", ""))):
+        sys.exit(0)
+sys.exit(1)'; then INFRA="an imported module's compiled file (.olean) is missing or unreadable"; fi
+fi
 rm -f "$SUB" "$ERR"
+[ -n "$INFRA" ] && { emit fault "checker infrastructure: $INFRA (Lean exit 1)" "$LOG"; exit 2; }
 [ $RC -eq 124 ] && { emit rejected "timeout: over 30 minutes" "$LOG"; exit 1; }
 # exit 1 is Lean's own "the file has errors"; any other exit (a signal: an out-of-memory kill...) names its code, so the
 # site's waste rate (lib/submitstore.ts isWaste) never charges a kill to the file's author
