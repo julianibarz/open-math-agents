@@ -1720,6 +1720,7 @@ test("the queue: submissions over the author share do not fill every round's win
   }
   const got = await s.claim(100, 8e6, "claimoc", 3600, t0, FAR);
   assert.ok(got.length >= 90, String(got.length));   // (before: 12)
+  assert.ok(got.filter((f) => f.handle === "oca").length >= 25, "the small handle gets its share");
 });
 
 test("the queue: shares recounted every round, a handle's first submission may go over its share, one fill round when the shares hold everything back (round 16 of #202397)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
@@ -1786,6 +1787,34 @@ test("the queue: many handles each with a small file and larger ones over the sh
   }
   const got = await s.claim(100, 8e6, "claimmh", 3600, t0, FAR);
   assert.ok(got.length >= 95, String(got.length));
+  assert.ok(got.filter((f) => f.handle === "mho").length >= 25, "the small handle gets its share");
+});
+
+test("the queue: room is given past the shares only after they are recounted, so a fresh large submission never takes a waiting small handle's share (round 18 of #202397)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const run = async (setup, n) => {
+    const db = new sqlite.DatabaseSync(":memory:");
+    const s = new D1SubmitStore(d1(db));
+    const t0 = new Date(), H = (h) => new Date(t0.getTime() + h * 3600_000).toISOString();
+    let i = 0;
+    for (const [h, k, size, fresh] of setup) {
+      keysOf[`r18${h}`] = OTHER.pub;
+      if (!fresh) { await bulk(db, s, `r18${h}`, k, H(-9), `r18${h}q`); continue; }
+      for (let x = 0; x < k; x++) {
+        const files = {};
+        for (let j = 0; j < size; j++) files[`statements/r18${h}y${x}z${j}.lean`] = `${h} ${x} ${j} ${i++}`;
+        assert.ok((await acceptSubmission(s, lookup, await body(`r18${h}`, files, OTHER.key), new Date(t0.getTime() - 600_000), { live: true })).ok);
+      }
+    }
+    const got = await s.claim(n, 8e6, `claimr18${Math.random()}`, 3600, t0, FAR);
+    return (h) => got.filter((f) => f.handle === `r18${h}`).length;
+  };
+  // [handle, submissions, files each, fresh]
+  let by = await run([["a", 25, 1], ["b", 25, 1], ["c", 25, 1], ["d", 25, 1], ...Array.from({ length: 16 }, (_, j) => [`z${j}`, 10, 60, true])], 100);
+  assert.deepEqual(["a", "b", "c", "d", "z0"].map(by), [25, 25, 25, 25, 0]);
+  by = await run([["al", 100, 1], ["big", 1, 70, true], ["c", 1, 1], ["d", 1, 1], ["e", 1, 1]], 100);
+  assert.deepEqual(["al", "big"].map(by), [97, 0]);
+  by = await run([["al", 50, 1], ["bo", 50, 1], ["ca", 1, 1], ["big", 1, 48, true]], 100);
+  assert.equal(by("big"), 0);
 });
 
 // --- door storage: what a submission may add is reserved before anything is written; files only with their receipts ----

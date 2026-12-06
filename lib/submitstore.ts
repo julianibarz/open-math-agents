@@ -743,17 +743,22 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
            MAX(CASE WHEN k.seq IS NOT NULL THEN 1 ELSE 0 END) AS ever, MAX(k.last_at) AS last_keep, MIN(COALESCE(k.first_at, k.since)) AS first_keep, MAX(COALESCE(l.n, 0)) AS lapses
          FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq JOIN sub_blobs b ON b.sha256 = r.sha256
          LEFT JOIN sub_keeps k ON k.seq = q.seq LEFT JOIN sub_lapses l ON l.seq = q.seq
-         WHERE ${rowClaimable(!!hd, 10)} GROUP BY q.submission HAVING ${subReady("q.submission", !!hd, 10)}) g
+         WHERE ${rowClaimable(!!hd, 14)} GROUP BY q.submission HAVING ${subReady("q.submission", !!hd, 14)}) g
          LEFT JOIN sub_waste w ON w.handle = lower(g.handle) AND w.until > ?1),
          o AS (SELECT EXISTS (SELECT 1 FROM c WHERE penalized = 0) AS others),
-         t AS (SELECT c.*, o.others FROM c CROSS JOIN o WHERE c.penalized = 0 OR o.others = 0)
-         SELECT * FROM (SELECT *, 0 AS guard_only, ROW_NUMBER() OVER (PARTITION BY penalized, failed, lower(handle) ORDER BY first) AS turn FROM t
-           WHERE ?6 = 0 OR (files <= ?7 AND size <= ?8 AND lapses < ?9)
-           ORDER BY penalized, failed, turn, first LIMIT 200)
+         t AS (SELECT c.*, o.others FROM c CROSS JOIN o WHERE c.penalized = 0 OR o.others = 0),
+         f AS (SELECT * FROM t WHERE ?6 = 0 OR (files <= ?7 AND size <= ?8 AND lapses < ?9)),
+         cw AS (SELECT EXISTS (SELECT 1 FROM f WHERE failed = 0 AND (penalized = 0 OR others = 0)) AS cw),
+         na AS (SELECT MAX(COUNT(DISTINCT lower(handle)), 1) AS na FROM f CROSS JOIN cw WHERE NOT (f.failed = 1 AND cw.cw = 1 AND ?13 + f.files > ?11)),
+         e AS (SELECT f.*, na.na, CASE WHEN COALESCE(pj.value, 0) + f.files > MAX(?11, (?12 + na.na - 1) / na.na) THEN 1 ELSE 0 END AS over
+           FROM f CROSS JOIN na LEFT JOIN json_each(?10) pj ON pj.key = lower(f.handle))
+         SELECT * FROM (SELECT *, 0 AS guard_only, ROW_NUMBER() OVER (PARTITION BY penalized, over, failed, lower(handle) ORDER BY first) AS turn FROM e
+           ORDER BY penalized, over, failed, turn, first LIMIT 200)
          UNION ALL
-         SELECT * FROM (SELECT c.*, o.others, 1 AS guard_only, 0 AS turn FROM c CROSS JOIN o WHERE ?6 = 0 AND starved = 1 AND first_keep <= ?5 ORDER BY penalized, first LIMIT 1)`,
+         SELECT * FROM (SELECT c.*, o.others, 1 AS na, 0 AS over, 1 AS guard_only, 0 AS turn FROM c CROSS JOIN o WHERE ?6 = 0 AND starved = 1 AND first_keep <= ?5 ORDER BY penalized, first LIMIT 1)`,
       ).bind(nowIso, receivedBefore, starve, recent, new Date(overdue).toISOString(),
-        got > 0 ? 1 : 0, n - got, maxBytes - bytes, LAPSES_ALONE, ...(hd ? [hd.since, hd.gen] : [])).all<{ others: number; submission: string; first: number; files: number; size: number; seqs: string; handle: string; received: string; failed: number; ever: number; starved: number; last_keep: string; first_keep: string | null; lapses: number; penalized: number; guard_only: number; turn: number }>());
+        got > 0 ? 1 : 0, n - got, maxBytes - bytes, LAPSES_ALONE, JSON.stringify(Object.fromEntries(per)), cap, n, refusedTaken,
+        ...(hd ? [hd.since, hd.gen] : [])).all<{ others: number; na: number; over: number; submission: string; first: number; files: number; size: number; seqs: string; handle: string; received: string; failed: number; ever: number; starved: number; last_keep: string; first_keep: string | null; lapses: number; penalized: number; guard_only: number; turn: number }>());
       const win = rows.results.filter((g) => !Number(g.guard_only));
       const extra = rows.results.filter((g) => Number(g.guard_only) === 1 && !win.some((x) => x.submission === g.submission));
       // A penalized handle (waste rate) is at the back: while any other handle's submission is a candidate, its
@@ -778,7 +783,10 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       // one author's share: CLAIM_SHARE, or an equal split among the authors who can still take something (two: half
       // each), recounted every round; the room the shares leave is given in a second pass (below). After a round that took nothing because of the shares, one fill round without them
       // gives the room left in turns (then the shares are counted again).
-      const authorCap = capOff ? Infinity : Math.max(cap, Math.ceil(n / Math.max(authors.size, 1)));
+      // (the authors: those with a submission that fits the room left, the whole tier's, not only the window's: the
+      // query's na, by which it sorted what is over its share after what is not, `over`)
+      const na = win.length ? Math.max(Number(win[0].na), authors.size, 1) : Math.max(authors.size, 1);
+      const authorCap = capOff ? Infinity : Math.max(cap, Math.ceil(n / na));
       let capHeld = false;
       const freshSince = Math.min(...live.filter((g) => !Number(g.ever)).map((g) => Date.parse(g.received)), Infinity);
       // the starvation guard (CLAIM_STARVE_*, above), only for a claim that has taken nothing yet (so its slot is never
@@ -796,7 +804,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       // without them, one submission a handle (it would stay empty: every handle with work under its share has taken it;
       // the next round recounts the shares), never the claim's first
       for (let pass = 0; pass < 2 && !solo; pass++) {
-      if (pass === 1 && !(capHeld && got > 0 && got < n)) break;
+      if (pass === 1 && !(!progressed && capHeld && got > 0 && got < n)) break;   // (a round that took something recounts first)
       for (const g of order) {
         if (taken.has(g.submission)) continue;
         const h = String(g.handle).toLowerCase();
@@ -809,7 +817,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         if (othersWait && Number(g.penalized) && !starved) continue;   // at the back (above)
         const first = (got === 0 && !Number(g.ever) && Date.parse(g.received) <= waited) || (starved && got === 0) || alone;
         if (failed && cleanWaits && refusedTaken + Number(g.files) > cap && !first) continue;   // the refused, together
-        if (pass === 0 && authors.size > 1 && mine > authorCap && !first) { if (fits(g)) capHeld = true; continue; }   // one author
+        if (pass === 0 && na > 1 && mine > authorCap && !first) { if (fits(g)) capHeld = true; continue; }   // one author
         // (one that does not fit is passed over, not the end of the claim: in turns, the next handle's may fit)
         if (got > 0 && (got + Number(g.files) > n || bytes + Number(g.size) > maxBytes)) continue;
         const took = changes(await holding((hd) => this.db.prepare(
@@ -824,14 +832,14 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         ).bind(nowIso, receivedBefore, claim, until, g.submission, g.seqs, ...(hd ? [hd.since, hd.gen] : [])).run()));
         if (took && pass === 1) extraFor.add(h);
         if (took) { taken.add(g.submission); got += took; bytes += Number(g.size); progressed = true; per.set(h, (per.get(h) ?? 0) + took); if (failed && (!othersWait || !Number(g.penalized))) refusedTaken += took; }
-        if (starved && !took && slot !== null && pass === 0) await this.starveRefund(slot);   // the slot is spent only on a claim that took it
+        if (starved && !took && slot !== null) { await this.starveRefund(slot); starvedSub = ""; slot = null; }   // the slot is spent only on a claim that took it
         if (alone && took) { solo = true; break; }   // nothing else in this claim
       }
       }
       if (solo) break;
       // the fill round only after a round that took nothing because of the cap (a round that took something recounts
       // the shares first: those who drained no longer count)
-      if (!progressed) { if (!capHeld || capOff) break; capOff = true; } else capOff = false;   // (one fill round at a time)
+      if (!progressed) { if (got > 0 || !capHeld || capOff) break; capOff = true; } else capOff = false;   // (one fill round at a time)
     }
     if (got) await record();
     return this.withGroups((await held()).results.map(toQueueFile));
