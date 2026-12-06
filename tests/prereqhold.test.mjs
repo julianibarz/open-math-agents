@@ -21,7 +21,7 @@ const skip = !sqlite && "node:sqlite unavailable";
 const dir = mkdtempSync(join(tmpdir(), "oma-prereq-"));
 test.after(() => rmSync(dir, { recursive: true, force: true }));
 const keys = {};
-for (const h of ["alice", "bob", "carol"]) {
+for (const h of ["alice", "bob", "carol", "dave", "erin"]) {
   execFileSync("ssh-keygen", ["-q", "-N", "", "-C", h, "-t", "ed25519", "-f", join(dir, h)]);
   keys[h] = readFileSync(join(dir, h + ".pub"), "utf8");
 }
@@ -553,4 +553,146 @@ test("maintenance is bounded on a large non-matching backlog: rotating windows; 
   sqls.length = 0;
   await s.claim(10, 8e6, "claimbig003", 3600, t1, FAR, { main: MAIN });
   assert.deepEqual(sqls.filter((x) => /prereq|main_sync/.test(x)), []);
+});
+
+// --- round 4: the hold's cost (Antigravity HIGH: submission-level tests once a submission; Codex P2: bounded probe) ---
+// (the claim statements carrying the hold, captured by the hook: the candidate SELECT and the acquisition UPDATE)
+const holdSql = () => {
+  const got = { cand: null, update: null };
+  return { got, hook: { batch() {}, stmt(sql) {
+    if (sql.includes("sub_prereq hp") && /^\s*SELECT submission, first/.test(sql)) got.cand = sql;
+    if (sql.includes("sub_prereq hp") && sql.startsWith("UPDATE sub_queue SET state = 'claimed'")) got.update = sql;
+  } } };
+};
+// EXPLAIN QUERY PLAN as a tree: each node's detail and its children's
+const plan = (db, sql) => {
+  const rows = db.prepare("EXPLAIN QUERY PLAN " + sql).all(), by = new Map([[0, { detail: "", kids: [] }]]);
+  for (const r of rows) { const nd = { detail: r.detail, kids: [] }; by.set(r.id, nd); (by.get(r.parent) ?? by.get(0)).kids.push(nd); }
+  return by.get(0);
+};
+const flat = (nd, depth = 0, out = []) => { for (const k of nd.kids) { out.push({ detail: k.detail, depth, kids: k.kids }); flat(k, depth + 1, out); } return out; };
+const ms = async (f) => { const t = performance.now(); const x = await f(); return [performance.now() - t, x]; };
+
+test("query plans with the hold active: submission tests once a submission, the hold by index probes only (Antigravity HIGH, Codex P2)", { skip }, async () => {
+  const { got, hook } = holdSql();
+  const { db, s } = await fresh(DEPS, hook);
+  const t0 = new Date();
+  const b = await send(s, "bob", { "statements/qp.lean": "s" }, t0);
+  waitAt(db, Object.values(b));
+  await send(s, "alice", { "proofs/qp.lean": "p", "proofs/qo.lean": "o" }, new Date(t0.getTime() + 1000));
+  index(db, {}, iso(t0, 2000));
+  assert.deepEqual((await s.claim(10, 8e6, "claimplan01", 3600, new Date(t0.getTime() + 3000), FAR)).map((f) => f.path), ["proofs/qo.lean"]);
+  assert.ok(got.cand && got.update, "both statements ran with the hold");
+  for (const [name, sql] of Object.entries(got)) {
+    const nodes = flat(plan(db, sql)), all = nodes.map((x) => x.detail).join("\n");
+    if (process.env.PLAN) console.log(name + "\n" + nodes.map((x) => "  ".repeat(x.depth) + x.detail).join("\n"));
+    // the proof's own submission is never scanned for its prerequisite (filtered when sub_prereq is written)
+    assert.doesNotMatch(all, /\bhs\b/, name);
+    // the waiting receipts: a co-routine of at most PREREQ_HOLD_PROBE rows by the (path, seq) index, newest first, then
+    // each by primary key
+    assert.match(all, /SEARCH hw USING COVERING INDEX sub_prereq_wait_path \(path=\? AND seq<\?\)/, name);
+    assert.match(all, /CO-ROUTINE hx\n\s*SEARCH hw USING COVERING INDEX sub_prereq_wait_path \(path=\? AND seq<\?\)/, name);   // (LIMIT: newest first)
+    assert.match(all, /SEARCH hq USING INTEGER PRIMARY KEY \(rowid=\?\)/, name);
+    assert.doesNotMatch(all, /SCAN (hw|hq|hp|hm|ho|hk|hcf)\b/, name);
+    // nothing of the hold or the submission's own tests scans a table
+    for (const x of nodes) if (/^SCAN /.test(x.detail)) assert.match(x.detail, /^SCAN (q|hx|json_each)\b|^SCAN \(subquery-\d+\)|^SCAN CONSTANT ROW/, `${name}: ${x.detail}`);
+    // the submission-level test (qa: its files, by the submission index) appears once, not inside a file's tests: in
+    // the candidate SELECT after the grouping (HAVING: once a submission), in the UPDATE not correlated (once)
+    const qa = nodes.filter((x) => /SEARCH qa USING INDEX sub_queue_submission/.test(x.detail));
+    assert.equal(qa.length, 1, `${name}: ${all}`);
+    const at = [];   // (each subquery reading qa directly, with its parent)
+    const walk = (nd) => { for (const k of nd.kids) { if (k.kids.some((y) => /^SEARCH qa /.test(y.detail))) at.push({ parent: nd, node: k }); walk(k); } };
+    walk(plan(db, sql));
+    assert.equal(at.length, 1, all);
+    const { parent, node } = at[0], sib = parent.kids.map((k) => k.detail);
+    if (name === "cand") {
+      assert.match(sql, /GROUP BY q\.submission HAVING NOT EXISTS \(SELECT 1 FROM sub_queue qa/);
+      assert.ok(sib.indexOf("USE TEMP B-TREE FOR GROUP BY") >= 0 && parent.kids.indexOf(node) > sib.indexOf("USE TEMP B-TREE FOR GROUP BY"), all);
+    } else {
+      assert.match(node.detail, /^SCALAR SUBQUERY/, all);   // (not CORRELATED: run once for the statement)
+    }
+  }
+});
+
+test("many ineligible waiting receipts on one path and many dependent proofs: each hold lookup inspects a bounded number (Codex P2)", { skip }, async () => {
+  const time = async (junk) => {
+    const { db, s } = await fresh();
+    const t0 = new Date();
+    // junk: decided receipts of the reduction's path still in sub_prereq_wait (the cleanup has not reached them), older
+    // than every real receipt (negative seqs: below the cleanup's cursor, never dropped by it)
+    db.exec("BEGIN");
+    for (let i = 1; i <= junk; i++) {
+      db.prepare("INSERT INTO sub_queue (seq, submission, state, updated_at) VALUES (?, 'old', 'rejected', ?)").run(-i, iso(t0));
+      db.prepare("INSERT INTO sub_prereq_wait (seq, path) VALUES (?, 'reductions/P.R1.lean')").run(-i);
+    }
+    db.exec("COMMIT");
+    const b = await send(s, "bob", { "reductions/P.R1.lean": "r" }, t0);
+    waitAt(db, Object.values(b));
+    const files = {};
+    for (let j = 1; j <= 200; j++) files[`proofs/P.R1.H${j}.lean`] = `p${j}`;
+    await send(s, "alice", files, new Date(t0.getTime() + 1000));
+    await send(s, "carol", { "proofs/free.lean": "f" }, new Date(t0.getTime() + 1500));
+    index(db, {}, iso(t0, 2000));
+    const t1 = new Date(t0.getTime() + 3000);
+    await s.claim(1000, 8e6, `claimjunkA${junk}`, 3600, t1, FAR);   // (the maintenance reads the new receipts)
+    db.prepare("UPDATE sub_queue SET state = 'queued', claim = NULL, claim_until = NULL WHERE state = 'claimed'").run();
+    let best = Infinity, out;
+    for (let i = 0; i < 3; i++) {
+      const [t, got] = await ms(() => s.claim(1000, 8e6, `claimjunk${i}${junk}`, 3600, t1, FAR));
+      best = Math.min(best, t); out = got;
+      db.prepare("UPDATE sub_queue SET state = 'queued', claim = NULL, claim_until = NULL WHERE state = 'claimed'").run();
+    }
+    // every dependent proof held (the reduction waits), the free one claimed
+    assert.deepEqual(out.map((f) => f.path), ["proofs/free.lean"], `junk ${junk}`);
+    return best;
+  };
+  const small = await time(10), big = await time(5000);
+  console.log(`# hold probe: 10 junk ${small.toFixed(2)} ms, 5000 junk ${big.toFixed(2)} ms`);
+  // unbounded, 200 proofs x 5000 junk rows (1M probes) took ~seconds; bounded, the same as with 10
+  assert.ok(big < small * 3 + 15, `${big} vs ${small}`);
+});
+
+test("overlapping 200-file held submissions: a claim stays fast (Antigravity HIGH: was O(K^3) row reads)", { skip }, async () => {
+  const { db, s } = await fresh();
+  const t0 = new Date();
+  const stm = {}, pf = (k) => { const f = {}; for (let j = 0; j < 200; j++) f[`proofs/ov${j}.lean`] = `p${k}-${j}`; return f; };
+  for (let j = 0; j < 200; j++) stm[`statements/ov${j}.lean`] = `s${j}`;
+  waitAt(db, Object.values(await send(s, "bob", stm, t0)));
+  for (const [i, h] of ["alice", "carol", "dave", "erin"].entries()) await send(s, h, pf(i), new Date(t0.getTime() + 1000 * (i + 1)));
+  index(db, {}, iso(t0, 10_000));
+  const t1 = new Date(t0.getTime() + 11_000);
+  assert.deepEqual(await s.claim(10, 8e6, "claimovl000", 3600, t1, FAR), []);   // (the maintenance reads the new receipts)
+  let best = Infinity;
+  for (let i = 1; i <= 3; i++) {
+    const [t, got] = await ms(() => s.claim(10, 8e6, `claimovl00${i}`, 3600, t1, FAR));
+    assert.deepEqual(got, []);   // every proof held (or behind a held one of its path)
+    best = Math.min(best, t);
+  }
+  console.log(`# overlapping 4 x 200 held proofs: claim ${best.toFixed(2)} ms`);
+  assert.ok(best < 50, `${best} ms`);
+});
+
+test("the hold's probe is bounded: a waiting statement behind more than PREREQ_HOLD_PROBE newer decided ones holds nothing (fail open)", { skip }, async () => {
+  for (const extra of [7, 8]) {
+    const { db, s } = await fresh();
+    const t0 = new Date();
+    const b = await send(s, "bob", { "statements/pb.lean": "s" }, t0);
+    waitAt(db, Object.values(b));
+    // newer receipts of the same path, rejected (the cleanup has not reached them yet)
+    for (let i = 0; i < extra; i++) {
+      const c = await send(s, "carol", { "statements/pb.lean": `s${i}` }, new Date(t0.getTime() + 100 + i));
+      db.prepare("UPDATE sub_queue SET state = 'rejected', reason = 'x' WHERE seq = ?").run(c["statements/pb.lean"]);
+    }
+    const a = await send(s, "alice", { "proofs/pb.lean": "p" }, new Date(t0.getTime() + 1000));
+    // (the rows as the scan of new receipts would have written them while all were queued)
+    for (const x of db.prepare("SELECT seq, path FROM sub_receipts WHERE path = 'statements/pb.lean'").all()) {
+      db.prepare("INSERT INTO sub_prereq_wait (seq, path) VALUES (?, ?)").run(x.seq, x.path);
+    }
+    // (the cleanup's cursor past them: this claim's window does not reach them)
+    db.prepare("INSERT OR REPLACE INTO sub_meta (k, v) VALUES ('prereq_wait_gc', ?)").run(a["proofs/pb.lean"]);
+    index(db, {}, iso(t0, 2000));
+    const got = (await s.claim(10, 8e6, `claimprobe${extra}`, 3600, new Date(t0.getTime() + 3000), FAR)).map((f) => f.seq);
+    // 7 newer decided ones: bob's statement is among the latest 8, the proof is held; 8: it is not looked at, not held
+    assert.deepEqual(got, extra === 7 ? [] : [a["proofs/pb.lean"]], `extra ${extra}`);
+  }
 });
