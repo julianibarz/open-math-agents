@@ -2,7 +2,7 @@ import "server-only";
 import { env } from "cloudflare:workers";
 import { githubKeyLookup, kvSeqMark, LIMITS, restoreGuardReader, type GuardKV, type KeyKV, type RestoreGuard, type SeqMark, type SeqMarkKV } from "@/lib/submitcore";
 import { D1SubmitStore, type D1Like } from "@/lib/submitstore";
-import { freshMainIndex } from "@/lib/mainindex";
+import { MAIN_GEN_GUARD } from "@/lib/mainindex";
 import { prerequisiteOf } from "@/lib/prereq";
 
 /**
@@ -15,10 +15,10 @@ export function submitStore(): D1SubmitStore | null {
   const db = (env as unknown as { SUBMISSIONS?: D1Like }).SUBMISSIONS;
   const e = env as unknown as { SUBMIT_KEEP_LONE_HOURS?: string; SUBMIT_KEEP_MAX_HOURS?: string };
   const hours = (v?: string) => { const x = Number(v); return Number.isFinite(x) && x > 0 ? x : undefined; };
-  // (prereqHold: the claim's filed-early hold, which reads the main index; lib/submitstore.ts PREREQ_HOLD_MAX_HOURS)
+  // (prereqHold: the claim's filed-early rule, which reads the main index; lib/submitstore.ts PREREQ_HOLD_MAX_HOURS)
   store = db ? new D1SubmitStore(db, {
     keepLoneHours: hours(e.SUBMIT_KEEP_LONE_HOURS), keepMaxHours: hours(e.SUBMIT_KEEP_MAX_HOURS),   // 72, 96
-    prereqHold: { freshMainIndex, prerequisiteOf },
+    prereqHold: { prerequisiteOf, mainGenGuard: MAIN_GEN_GUARD },
   }) : null;
   return store;
 }

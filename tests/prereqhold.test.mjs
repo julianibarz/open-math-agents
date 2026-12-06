@@ -11,8 +11,8 @@ import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CONSENT_V1, MANIFEST_HEADER, NAMESPACE, acceptSubmission, gitBlobId, parseKeys, sha256hex } from "../lib/submitcore.ts";
-import { D1SubmitStore } from "../lib/submitstore.ts";
-import { freshMainIndex, MAIN_INDEX_MAX_AGE_MS } from "../lib/mainindex.ts";
+import { D1SubmitStore, KEEP_MAX_HOURS, PREREQ_HOLD_MAX_HOURS } from "../lib/submitstore.ts";
+import { MAIN_GEN_GUARD, MAIN_INDEX_MAX_AGE_MS } from "../lib/mainindex.ts";
 import { prerequisiteOf } from "../lib/prereq.ts";
 
 let sqlite = null;
@@ -21,7 +21,7 @@ const skip = !sqlite && "node:sqlite unavailable";
 const dir = mkdtempSync(join(tmpdir(), "oma-prereq-"));
 test.after(() => rmSync(dir, { recursive: true, force: true }));
 const keys = {};
-for (const h of ["alice", "bob"]) {
+for (const h of ["alice", "bob", "carol"]) {
   execFileSync("ssh-keygen", ["-q", "-N", "", "-C", h, "-t", "ed25519", "-f", join(dir, h)]);
   keys[h] = readFileSync(join(dir, h + ".pub"), "utf8");
 }
@@ -42,35 +42,42 @@ async function send(s, handle, files, now) {
   assert.ok(out.ok, JSON.stringify(out));
   return Object.fromEntries(out.receipts.map((r) => [r.path, r.seq]));
 }
-function d1(db) {
+// (hook: called with each statement's SQL before it runs, and with each batch's SQL list before its transaction: a test
+// changes the database there, as a concurrent request would, or throws, as D1 may)
+function d1(db, hook = { stmt() {}, batch() {} }) {
   const meta = (r) => ({ ...r, meta: { changes: Number(r.changes ?? 0), size_after: 1 } });
   const mk = (sql, args) => ({
+    sql,
     bind: (...a) => mk(sql, a),
-    first: async () => db.prepare(sql).get(...args) ?? null,
-    all: async () => ({ results: db.prepare(sql).all(...args) }),
-    run: async () => meta(db.prepare(sql).run(...args)),
-    _run: () => (/^\s*SELECT/i.test(sql) ? { results: db.prepare(sql).all(...args), meta: { size_after: 1 } } : meta(db.prepare(sql).run(...args))),
+    first: async () => { hook.stmt(sql); return db.prepare(sql).get(...args) ?? null; },
+    all: async () => { hook.stmt(sql); return { results: db.prepare(sql).all(...args) }; },
+    run: async () => { hook.stmt(sql); return meta(db.prepare(sql).run(...args)); },
+    _run: () => (/^\s*(SELECT|WITH)/i.test(sql) ? { results: db.prepare(sql).all(...args), meta: { size_after: 1 } } : meta(db.prepare(sql).run(...args))),
   });
   return {
     prepare: (sql) => mk(sql, []),
     async batch(stmts) {
+      hook.batch(stmts.map((x) => x.sql));
       db.exec("BEGIN");
       try { const out = stmts.map((s) => s._run()); db.exec("COMMIT"); return out; } catch (e) { db.exec("ROLLBACK"); throw e; }
     },
   };
 }
-const FAR = "2999-01-01T00:00:00.000Z";
+const FAR = "2999-01-01T00:00:00.000Z", MAIN = "c".repeat(40);
 // the stub of the main index: files on main (path -> when it reached main) and the sync time
-function index(db, files, syncedAt) {
+function index(db, files, syncedAt, commit = MAIN) {
   for (const [path, at] of Object.entries(files)) {
     db.prepare("INSERT OR REPLACE INTO main_files (path, blob, norm_len, added_at) VALUES (?, ?, NULL, ?)").run(path, "b".repeat(40), at);
   }
-  db.prepare("INSERT OR REPLACE INTO main_sync (k, commit_sha, synced_at) VALUES (1, ?, ?)").run("c".repeat(40), syncedAt);
+  // (a sync publishing: the generation moves, as lib/submitstore.ts mainSync moves it)
+  db.prepare(`INSERT INTO main_sync (k, commit_sha, synced_at, observed_at, gen) VALUES (1, ?1, ?2, ?2, 1)
+    ON CONFLICT (k) DO UPDATE SET commit_sha = ?1, synced_at = ?2, observed_at = ?2, pending = NULL, gen = gen + 1`).run(commit, syncedAt);
 }
 const iso = (t, ms = 0) => new Date(t.getTime() + ms).toISOString();
 const state = (db, seq) => ({ ...db.prepare("SELECT state, reason FROM sub_queue WHERE seq = ?").get(seq) });
-async function fresh(opts = { prereqHold: { freshMainIndex, prerequisiteOf } }) {   // (as lib/submitenv.ts builds it)
-  const db = new sqlite.DatabaseSync(":memory:"), s = new D1SubmitStore(d1(db), opts);
+const DEPS = { prereqHold: { prerequisiteOf, mainGenGuard: MAIN_GEN_GUARD } };   // (as lib/submitenv.ts builds it)
+async function fresh(opts = DEPS, hook) {
+  const db = new sqlite.DatabaseSync(":memory:"), s = new D1SubmitStore(d1(db, hook), opts);
   await s.init();
   return { db, s };
 }
@@ -85,6 +92,9 @@ test("prerequisiteOf (lib/prereq.ts) is tools/batch_lib.sh prerequisite_of, path
   const bash = execFileSync("bash", ["-c", 'source "$1"; shift; for p; do prerequisite_of "$p" || echo "-"; done', "bash",
     join(import.meta.dirname, "..", "tools", "batch_lib.sh"), ...paths], { encoding: "utf8" }).trimEnd().split("\n");
   assert.deepEqual(paths.map((p) => prerequisiteOf(p) ?? "-"), bash);
+  // (one path segment only: no directory in an id)
+  assert.equal(prerequisiteOf("proofs/a/b.lean"), null);
+  assert.equal(prerequisiteOf("reductions/x/y.R1.lean"), null);
 });
 
 test("a proof whose statement waits at the site from another submission is held, then rejected as filed early", { skip }, async () => {
@@ -109,7 +119,7 @@ test("a proof whose statement waits at the site from another submission is held,
   // path free again (the same bytes sent again are a new receipt)
   index(db, { "statements/x.lean": iso(t2, -30_000) }, iso(t2, 60_000));
   const t3 = new Date(t2.getTime() + 120_000);
-  assert.deepEqual(await s.claim(10, 8e6, "claimhold03", 3600, t3, FAR), []);
+  assert.deepEqual(await s.claim(10, 8e6, "claimhold03", 3600, t3, FAR, { main: MAIN }), []);
   assert.deepEqual(state(db, a["proofs/x.lean"]), { state: "rejected",
     reason: "filed early: received before its prerequisite statements/x.lean was on main; send it again now that it is" });
   const again = await send(s, "alice", { "proofs/x.lean": "proof x" }, t3);
@@ -153,19 +163,156 @@ test("not held: prerequisite on main when received, in the same submission, a re
   assert.deepEqual((await s.claim(20, 8e6, "claimnot003", 3600, late, FAR)).map((f) => f.path), ["proofs/stale.lean"]);
 });
 
-test("filed early per the index, never held: rejected at a claim; with a stale index, claimed as today", { skip }, async () => {
+test("filed early per the index: rejected at a claim only never claimed, and only from an index of the job's commit", { skip }, async () => {
   const { db, s } = await fresh();
   const t0 = new Date();
   const a = await send(s, "alice", { "proofs/pr.lean": "p" }, t0);
   // the statement merged by a pull request a minute later
   index(db, { "statements/pr.lean": iso(t0, 60_000) }, iso(t0, 30 * 60_000 + 60_000));
+  // a stale index: claimed as today (the job decides)
   const stale = new Date(t0.getTime() + 2 * MAIN_INDEX_MAX_AGE_MS + 120_000);
-  const got = await s.claim(10, 8e6, "claimstale1", 3600, stale, FAR);
-  assert.deepEqual(got.map((f) => f.seq), [a["proofs/pr.lean"]]);
-  await s.report("claimstale1", [{ seq: a["proofs/pr.lean"], outcome: "defer", retryAt: iso(stale), reason: "later" }], stale);
+  assert.deepEqual((await s.claim(10, 8e6, "claimstale1", 3600, stale, FAR, { main: MAIN })).map((f) => f.seq), [a["proofs/pr.lean"]]);
+  await s.report("claimstale1", [{ seq: a["proofs/pr.lean"], outcome: "defer", retryAt: iso(t0), reason: "later" }], stale);
+  // fresh now, but the receipt was claimed once (that claim may have pushed it: the job's "landed earlier"): not rejected
   const ok = new Date(t0.getTime() + 30 * 60_000 + 120_000);   // the index a minute old
-  assert.deepEqual(await s.claim(10, 8e6, "claimfresh1", 3600, ok, FAR), []);
-  assert.equal(state(db, a["proofs/pr.lean"]).state, "rejected");
+  assert.deepEqual((await s.claim(10, 8e6, "claimfresh1", 3600, ok, FAR, { main: MAIN })).map((f) => f.seq), [a["proofs/pr.lean"]]);
+  // a never-claimed one: not rejected without the job's commit, nor with another commit; rejected with the index's
+  const b = await send(s, "bob", { "proofs/pr.lean": "p2" }, t0);   // (received before the statement merged too)
+  db.prepare("UPDATE sub_queue SET retry_at = ? WHERE seq = ?").run(FAR, b["proofs/pr.lean"]);
+  for (const [id, opts] of [["claimfresh2", {}], ["claimfresh3", { main: "f".repeat(40) }]]) {
+    await s.claim(10, 8e6, id, 3600, ok, FAR, opts);
+    assert.equal(state(db, b["proofs/pr.lean"]).state, "queued", id);
+  }
+  await s.claim(10, 8e6, "claimfresh4", 3600, ok, FAR, { main: MAIN });
+  assert.equal(state(db, b["proofs/pr.lean"]).state, "rejected");
+});
+
+test("a lagging index never rejects a replacement the job's main has (Codex P1)", { skip }, async () => {
+  const { db, s } = await fresh();
+  const t0 = new Date();
+  // proofs/rp.lean: on the job's main (C2: a replacement, exempt) but not in the index yet (C1, fresh but behind)
+  const a = await send(s, "alice", { "proofs/rp.lean": "shorter" }, t0);
+  const C1 = "1".repeat(40), C2 = "2".repeat(40), t1 = new Date(t0.getTime() + 120_000);
+  index(db, { "statements/rp.lean": iso(t0, 60_000) }, iso(t1), C1);
+  assert.deepEqual((await s.claim(10, 8e6, "claimlag001", 3600, t1, FAR, { main: C2 })).map((f) => f.seq), [a["proofs/rp.lean"]]);
+  // the index at C2 shows the replacement: exempt, never rejected (even never claimed)
+  const b = await send(s, "bob", { "proofs/rp.lean": "shorter still" }, t0);
+  index(db, { "proofs/rp.lean": iso(t0, 90_000) }, iso(t1), C2);
+  await s.claim(10, 8e6, "claimlag002", 3600, t1, FAR, { main: C2 });
+  assert.notEqual(state(db, b["proofs/rp.lean"]).state, "rejected");
+});
+
+test("an index reset between the read and the write rejects and holds nothing (Codex P1, Antigravity TOCTOU)", { skip }, async () => {
+  // a reset starts (main_files emptied, the generation moves) right before the rejection's transaction
+  let db, reset = false;
+  const hook = { stmt() {}, batch(sqls) {
+    if (reset && sqls.some((x) => x.includes("filed early: received before"))) {
+      reset = false;
+      // (a reset that then publishes again at once, with a newer added_at: still a new generation)
+      db.prepare("UPDATE main_sync SET gen = gen + 1 WHERE k = 1").run();
+    }
+  } };
+  const f = await fresh(DEPS, hook); db = f.db; const s = f.s;
+  const t0 = new Date();
+  const a = await send(s, "alice", { "proofs/rs.lean": "p" }, t0);
+  index(db, { "statements/rs.lean": iso(t0, 60_000) }, iso(t0, 120_000));
+  reset = true;
+  const t1 = new Date(t0.getTime() + 180_000);
+  assert.deepEqual((await s.claim(10, 8e6, "claimreset1", 3600, t1, FAR, { main: MAIN })).map((f) => f.seq), [a["proofs/rs.lean"]]);
+  assert.equal(state(db, a["proofs/rs.lean"]).state, "claimed");
+  // the hold: the generation moves between prereqHold's read and the claim's query, so nothing is held (fail open)
+  const g = await fresh(DEPS, { batch() {}, stmt(sql) { if (sql.includes("GROUP BY q.submission")) g.db.prepare("UPDATE main_sync SET gen = gen + 1 WHERE k = 1").run(); } });
+  const b = await send(g.s, "bob", { "statements/h.lean": "s" }, t0);
+  const c = await send(g.s, "alice", { "proofs/h.lean": "p" }, new Date(t0.getTime() + 1000));
+  g.db.prepare("UPDATE sub_queue SET retry_at = ? WHERE seq = ?").run(FAR, b["statements/h.lean"]);
+  index(g.db, {}, iso(t1));
+  assert.deepEqual((await g.s.claim(10, 8e6, "claimreset2", 3600, t1, FAR)).map((f) => f.seq), [c["proofs/h.lean"]]);
+});
+
+test("a kept catalogue proof is never held; a held one is claimed before the keep backstop could end it (Codex P1)", { skip }, async () => {
+  assert.ok(PREREQ_HOLD_MAX_HOURS < KEEP_MAX_HOURS);
+  const { db, s } = await fresh();
+  const t0 = new Date();
+  // a catalogue problem's proof: its statement is the catalogue's, never a file on main
+  const a = await send(s, "alice", { "proofs/Erdos1.foo.lean": "p" }, t0);
+  index(db, {}, iso(t0));
+  assert.deepEqual((await s.claim(10, 8e6, "claimkept01", 3600, t0, FAR)).map((f) => f.seq), [a["proofs/Erdos1.foo.lean"]]);
+  // refused at the push: kept (sub_keeps), back in the queue
+  const t1 = new Date(t0.getTime() + 3600_000);
+  await s.report("claimkept01", [{ seq: a["proofs/Erdos1.foo.lean"], outcome: "defer", keep: "count", retryAt: iso(t1), reason: "refused" }], t1);
+  // someone's bogus statements/Erdos1.foo.lean waits at the site (not claimable): the kept proof is still claimed
+  const b = await send(s, "bob", { "statements/Erdos1.foo.lean": "bogus", "statements/Erdos2.bar.lean": "bogus" }, t1);
+  for (const seq of Object.values(b)) db.prepare("UPDATE sub_queue SET retry_at = ? WHERE seq = ?").run(FAR, seq);
+  index(db, {}, iso(t1, 1000));
+  const t2 = new Date(t1.getTime() + 2000);
+  assert.deepEqual((await s.claim(10, 8e6, "claimkept02", 3600, t2, FAR)).map((f) => f.seq), [a["proofs/Erdos1.foo.lean"]]);
+  await s.report("claimkept02", [{ seq: a["proofs/Erdos1.foo.lean"], outcome: "landed", sha: "d".repeat(40) }], t2);
+  // a never-kept catalogue proof received now is held, at most PREREQ_HOLD_MAX_HOURS (under KEEP_MAX_HOURS)
+  const c = await send(s, "carol", { "proofs/Erdos2.bar.lean": "q" }, t2);
+  const h = (ms) => new Date(t2.getTime() + ms);
+  for (const [id, at, want] of [["claimkept03", h(60_000), []], ["claimkept04", h(PREREQ_HOLD_MAX_HOURS * 3600_000 - 60_000), []],
+    ["claimkept05", h(PREREQ_HOLD_MAX_HOURS * 3600_000 + 60_000), [c["proofs/Erdos2.bar.lean"]]]]) {
+    index(db, {}, iso(at));
+    assert.deepEqual((await s.claim(10, 8e6, id, 3600, at, FAR)).map((f) => f.seq), want, id);
+  }
+  assert.equal(state(db, c["proofs/Erdos2.bar.lean"]).state, "claimed");
+});
+
+test("a held proof never keeps a later submission's files of its path waiting (Antigravity 6a)", { skip }, async () => {
+  const { db, s } = await fresh();
+  const t0 = new Date();
+  const b = await send(s, "bob", { "statements/x.lean": "stmt x" }, t0);
+  db.prepare("UPDATE sub_queue SET retry_at = ? WHERE seq = ?").run(FAR, b["statements/x.lean"]);
+  const a = await send(s, "alice", { "proofs/x.lean": "proof x" }, new Date(t0.getTime() + 1000));
+  const c = await send(s, "carol", { "proofs/x.lean": "proof x2", "proofs/z.lean": "proof z" }, new Date(t0.getTime() + 2000));
+  const t1 = new Date(t0.getTime() + 60_000);
+  index(db, {}, iso(t1));
+  // both proofs of x held (the statement waits at the site); carol's other file is claimed, not kept behind alice's
+  assert.deepEqual((await s.claim(10, 8e6, "claimsib001", 3600, t1, FAR)).map((f) => f.seq), [c["proofs/z.lean"]]);
+  assert.equal(state(db, a["proofs/x.lean"]).state, "queued");
+});
+
+test("maintenance failing never fails the claim, and a retry of the claim gets its files (Antigravity 3, Codex P2)", { skip }, async () => {
+  for (const bad of ["INSERT OR IGNORE INTO sub_prereq", "FROM main_sync", "WITH e AS MATERIALIZED", "sub_queue_landed"]) {
+    let armed = false;
+    const boom = (sql) => { if (armed && sql.includes(bad)) { armed = false; throw new Error("D1_ERROR: overloaded"); } };
+    const f = await fresh(DEPS, { stmt: boom, batch: (sqls) => sqls.forEach(boom) });
+    const t0 = new Date();
+    const b = await send(f.s, "bob", { "statements/m.lean": "s" }, t0);
+    const a = await send(f.s, "alice", { "proofs/m.lean": "p", "proofs/n.lean": "q" }, new Date(t0.getTime() + 1000));
+    index(f.db, { "statements/n.lean": iso(t0, 60_000) }, iso(t0, 120_000));
+    const t1 = new Date(t0.getTime() + 180_000);
+    armed = true;
+    const got = (await f.s.claim(10, 8e6, "claimboom01", 3600, t1, FAR, { main: MAIN })).map((x) => x.seq);
+    assert.ok(!armed, bad);
+    assert.ok(got.includes(b["statements/m.lean"]), bad);
+    // the same claim again (a retried request): the same files, never an empty claim
+    assert.deepEqual((await f.s.claim(10, 8e6, "claimboom01", 3600, t1, FAR, { main: MAIN })).map((x) => x.seq), got, bad);
+    assert.ok(a["proofs/m.lean"]);
+  }
+});
+
+test("rejections are bounded, set-based and leave no path claim or prerequisite row behind", { skip }, async () => {
+  const { db, s } = await fresh();
+  const t0 = new Date();
+  const files = {}, a = {};
+  for (let i = 0; i < 230; i++) files[`proofs/e${i}.lean`] = `p${i}`;
+  const names = Object.keys(files);
+  for (let i = 0; i < names.length; i += 10) {
+    Object.assign(a, await send(s, ["alice", "bob", "carol"][i % 3], Object.fromEntries(names.slice(i, i + 10).map((p) => [p, files[p]])), t0));
+  }
+  for (const seq of Object.values(a)) db.prepare("UPDATE sub_queue SET retry_at = ? WHERE seq = ?").run(FAR, seq);
+  index(db, Object.fromEntries(Object.keys(files).map((p) => [p.replace("proofs/", "statements/"), iso(t0, 60_000)])), iso(t0, 120_000));
+  const t1 = new Date(t0.getTime() + 180_000);
+  await s.claim(10, 8e6, "claimbulk01", 3600, t1, FAR, { main: MAIN });
+  const n = () => db.prepare("SELECT COUNT(*) AS n FROM sub_queue WHERE state = 'rejected'").get().n;
+  assert.equal(n(), 200);
+  const lowest = db.prepare("SELECT MAX(seq) AS m FROM sub_queue WHERE state = 'rejected'").get().m;
+  assert.equal(lowest, Math.min(...Object.values(a)) + 199, "oldest first");
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sub_taken t JOIN sub_queue q ON q.seq = t.seq WHERE q.state = 'rejected'").get().n, 0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sub_prereq p JOIN sub_queue q ON q.seq = p.seq WHERE q.state = 'rejected'").get().n, 0);
+  await s.claim(10, 8e6, "claimbulk02", 3600, t1, FAR, { main: MAIN });
+  assert.equal(n(), 230);
 });
 
 test("fail open: a store built without the hold, or a sync in progress, holds and rejects nothing", { skip }, async () => {

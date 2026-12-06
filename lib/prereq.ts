@@ -12,7 +12,7 @@
  * for a target that is itself a step, that step's reduction; a statement has none (null), nor has a path of no kind.
  */
 export function prerequisiteOf(path: string): string | null {
-  const m = /^(statements|reductions|proofs)\/(.*)\.lean$/.exec(path);
+  const m = /^(statements|reductions|proofs)\/([^/]+)\.lean$/.exec(path);
   if (!m || m[1] === "statements") return null;
   // (bash's ${id%.R*}: the shortest suffix from the last ".R")
   const id = m[1] === "reductions" && m[2].lastIndexOf(".R") >= 0 ? m[2].slice(0, m[2].lastIndexOf(".R")) : m[2];
