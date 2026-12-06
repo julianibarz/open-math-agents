@@ -137,19 +137,25 @@ def _submit(argv: list[str]) -> dict:
         opts[name] = conv(rest[1]); rest = rest[2:]
     files = []
     try:
-        with open(manifest, encoding="utf-8") as m:
+        with open(manifest, encoding="utf-8", newline="") as m:
             for line in m:
                 fid, path, order, fname = line.rstrip("\n").split("\t")
-                with open(fname, encoding="utf-8") as f:
-                    files.append({"id": fid, "path": path, "order": int(order), "content": f.read()})
-    except (OSError, ValueError) as e:  # (nothing sent: no answer, as the caller reads it)
+                files.append({"id": fid, "path": path, "order": int(order), "content": _content(fname)})
+    except (OSError, ValueError) as e:  # (nothing sent: no answer, as the caller reads it; a file not UTF-8 included)
         return {"status": 0, "retry_after": None, "body": {"error": f"client: the manifest or a file could not be read: {str(e)[:160]}"}}
     return call("POST", "/v1/batches", {"files": files, **opts}, timeout=120)
 
 
+def _content(fname: str) -> str:
+    """A file's exact bytes as the API's JSON string: read as bytes (no newline translation: a CR or CRLF is sent as it
+    is) and decoded as strict UTF-8 (a file that is not valid UTF-8 raises UnicodeDecodeError, a ValueError: never sent
+    altered)."""
+    with open(fname, "rb") as f:
+        return f.read().decode("utf-8")
+
+
 def _file(path: str) -> dict:
-    with open(path, encoding="utf-8") as f:
-        return {"id": path, "path": path, "content": f.read()}
+    return {"id": path, "path": path, "content": _content(path)}
 
 
 def check(path: str, commit: str) -> dict:
