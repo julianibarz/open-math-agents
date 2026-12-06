@@ -134,8 +134,9 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, {"ok": True, "mode": "live", "submission": "a" * 24,
                     "receipts": [{"seq": i + 2, "path": p, "sha256": "0" * 64, "entryHash": "1" * 64} for i, p in enumerate(paths[1:])],
                     "rejected": [{"path": paths[0], "reason": "already_received", "receipt": 1}]})
-            if mode in ("live-onmain", "shadow-onmain"):   # the first file is on main already, the second a proof not shorter
-                # (dropped, no pull request), decided on main at the commit in the file "main_commit" next to the log, if any
+            if mode in ("live-onmain", "shadow-onmain"):   # every file receipted; the first two hinted as on main
+                # (already_on_main, not_shorter: advisory), decided on main at the commit in the file "main_commit" next
+                # to the log, if any
                 mcf = os.path.join(os.path.dirname(LOG), "main_commit")
                 mc = open(mcf).read().strip() if os.path.exists(mcf) else ""
                 # on_submit next to the log: a script run (then removed) while this request is answered, e.g. upstream
@@ -144,9 +145,9 @@ class H(BaseHTTPRequestHandler):
                 if os.path.exists(hook):
                     subprocess.run(["bash", hook], capture_output=True); os.remove(hook)
                 return self.send(200, {"ok": True, "mode": mode.split("-")[0], "submission": "a" * 24,
-                    "receipts": [{"seq": i + 2, "path": p, "sha256": "0" * 64, "entryHash": "1" * 64} for i, p in enumerate(paths[2:])],
-                    "rejected": [{"path": paths[0], "reason": "already_on_main"}, {"path": paths[1], "reason": "not_shorter"}],
-                    **({"mainCommit": mc} if mc else {})})
+                    "receipts": [{"seq": i + 2, "path": p, "sha256": "0" * 64, "entryHash": "1" * 64} for i, p in enumerate(paths)],
+                    "rejected": [],
+                    "mainHints": [{"path": paths[0], "reason": "already_on_main", "mainCommit": mc}, {"path": paths[1], "reason": "not_shorter", "mainCommit": mc}]})
             if mode == "live-queued":   # the first file: identical to another author's receipt that is only queued
                 return self.send(200, {"ok": True, "mode": "live", "submission": "a" * 24,
                     "receipts": [{"seq": i + 2, "path": p, "sha256": "0" * 64, "entryHash": "1" * 64} for i, p in enumerate(paths[1:])],

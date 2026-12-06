@@ -1,6 +1,6 @@
 import { guarded, json } from "@/lib/desk";
 import { acceptSubmission, PROTOCOL, readLimited, checkpointState, restoreGate, SUBMIT_BODY_MAX } from "@/lib/submitcore";
-import { freshMainSnapshot, isShorter, MAIN_GEN_GUARD, normLen } from "@/lib/mainindex";
+import { freshMainSnapshot, isShorter, normLen } from "@/lib/mainindex";
 import { githubKeys, mainIndexMaxAgeMs, submitDbMaxBytes, submitLive, submitRestoreGuard, submitSeqMark, submitSiteBytesPerDay, submitStore } from "@/lib/submitenv";
 
 /**
@@ -48,14 +48,12 @@ async function post(req: Request) {
   const now = new Date();
   const out = await acceptSubmission(store, githubKeys, body as Record<string, unknown>, now, {
     live: await submitLive(), guard: await submitRestoreGuard(), siteBytesPerDay: submitSiteBytesPerDay(), dbMaxBytes: submitDbMaxBytes(), seqMark: submitSeqMark,
-    // main as the batch job last synced it (lib/mainindex.ts): files already there that cannot land are refused at the
-    // door (already_on_main, not_shorter), each attempt on ONE snapshot of the index (its commit, generation and these
-    // paths' rows read together); no index, a sync in progress, or one older than MAIN_INDEX_MAX_AGE_MS (the Worker
-    // variable overrides it): nothing refused for that. The commit checks the snapshot's generation (MAIN_GEN_GUARD) in
-    // its transaction whenever it records such a refusal
+    // main as the batch job last synced it (lib/mainindex.ts), ONE snapshot: advisory mainHints for receipted files it
+    // says cannot land (never a refusal: lib/submitcore.ts mainHints); no index, a sync in progress, or one older than
+    // MAIN_INDEX_MAX_AGE_MS (the Worker variable overrides it): no hints
     main: async (paths: string[]) => {
       const snap = await freshMainSnapshot(store, paths, now, mainIndexMaxAgeMs());
-      return snap ? { commit: snap.commit, gen: snap.gen, files: snap.files, normLen, isShorter, guard: MAIN_GEN_GUARD } : null;
+      return snap ? { commit: snap.commit, files: snap.files, normLen, isShorter } : null;
     },
   });
   const { status, ...rest } = out;

@@ -5,7 +5,7 @@
  */
 import type { MainFile, MainIndexStore, MainInvalidateRequest, MainSnapshot, MainSyncRequest, MainSyncResult, MainSyncState } from "@/lib/mainindex";
 import type {
-  Blob, CommitLimits, CommitResult, CreditReceipt, CreditState, Hold, MainGuard, PurgeCandidate, PurgeConfirmItem, PurgeConfirmResult, PurgeOffer, QueueFile, QueueResult, QueueStore, Receipt, ReserveLimits, ReserveResult,
+  Blob, CommitLimits, CreditReceipt, CreditState, Hold, PurgeCandidate, PurgeConfirmItem, PurgeConfirmResult, PurgeOffer, QueueFile, QueueResult, QueueStore, Receipt, ReserveLimits, ReserveResult,
   SubmissionRow, SubmitStore,
 } from "@/lib/submitcore";
 
@@ -415,7 +415,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       this.db.prepare(`DELETE FROM sub_reserve WHERE ${mine}`).bind(hold.key, hold.token),
     ]);
   }
-  async commit(sub: SubmissionRow, nonce: string, receipts: Receipt[], limits: CommitLimits, blobs: Blob[], hold: Hold, main?: MainGuard): Promise<CommitResult> {
+  async commit(sub: SubmissionRow, nonce: string, receipts: Receipt[], limits: CommitLimits, blobs: Blob[], hold: Hold): Promise<"ok" | "conflict" | "replay" | "quota" | "lost"> {
     await this.init();
     const stmts = [
       // first, this request's reservation (its token, still held): else the transaction fails and nothing is written
@@ -453,9 +453,6 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
            (SELECT COUNT(*) FROM sub_submissions WHERE handle = ? COLLATE NOCASE AND received_at >= ?) <= ?
            AND (SELECT COALESCE(SUM(files), 0) FROM sub_submissions WHERE handle = ? COLLATE NOCASE AND received_at >= ?) <= ?)`,
       ).bind(sub.handle, limits.sinceHour, limits.perHour, sub.handle, limits.sinceDay, limits.perDay),
-      // on-main refusals in this submission's answer (receipt()): the index is still the generation they were decided on
-      // (lib/mainindex.ts MAIN_GEN_GUARD), in this transaction; else nothing is written ("main_moved")
-      ...(main ? [this.db.prepare(`INSERT OR REPLACE INTO sub_guard (id, ok) VALUES (4, (SELECT CASE WHEN ${main.guard} THEN 1 ELSE 0 END))`).bind(main.gen)] : []),
     ];
     try {
       await this.db.batch(stmts);
@@ -465,11 +462,6 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       if (await this.hasNonce(sub.handle, nonce)) return "replay";
       const held = await this.db.prepare("SELECT 1 AS x FROM sub_reserve WHERE key = ? AND token = ? AND state = 'held'").bind(hold.key, hold.token).first();
       if (!held) return "lost";
-      if (main) {
-        // (the index unreadable counts as moved: the caller decides again, then without the index)
-        const same = await this.db.prepare(`SELECT CASE WHEN ${main.guard} THEN 1 ELSE 0 END AS ok`).bind(main.gen).first<{ ok: number }>().catch(() => null);
-        if (!same || Number(same.ok) !== 1) return "main_moved";
-      }
       const h = await this.recent(sub.handle, limits.sinceHour), d = await this.recent(sub.handle, limits.sinceDay);
       if (h.submissions + 1 > limits.perHour || d.files + sub.files > limits.perDay) return "quota";
       return "conflict";
@@ -906,12 +898,16 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    * statement main has). A proof whose length on the copy is unknown, or whose bytes the store does not hold or are
    * larger than the call's budget, is not offered. A path the copy does not list, or lists from another load, neither.
    * Bounded (D1, the Worker's memory): at most `scan` receipts examined a call, shared between the receipts at `paths`
-   * (the newest PURGE_PER_PATH of each, by receipt number first, then by key) and a window of the queue after a cursor
-   * kept in sub_meta ('purge_after'), taken from the (state, seq) index alone, at most the rest of `scan` ids: the
-   * window stops at the first receipt received after the observation (receipt times never go back along the chain, so
-   * every later one is newer too) and the cursor then goes back to the start, never past it. Bodies are read only for
-   * proofs that differ from the copy's, in seq order, at most `batchBytes` a read and `maxBytes` a call. At most `limit`
-   * candidates a call; when the limit or the byte budget stops it, the cursor stays at the last window receipt decided.
+   * (the newest PURGE_PER_PATH of each, by receipt number first, then by key), then the TAIL of the queue (the queued
+   * receipts after sub_meta 'purge_tail': those received since the last purge, the door's hinted files among them, so
+   * that a file receipted on a path the copy already listed is a candidate at the next purge; half the rest of `scan`)
+   * and a window of the queue after a cursor kept in sub_meta ('purge_after'; the rest), both taken from the (state,
+   * seq) index alone: each stops at the first receipt received after the observation (receipt times never go back along
+   * the chain, so every later one is newer too), where the window goes back to the start and the tail waits. Bodies are
+   * read only for proofs that differ from the copy's, in seq order, at most `batchBytes` a read and `maxBytes` a call. At
+   * most `limit` candidates a call; when the limit or the byte budget stops it, each cursor stays at the last receipt of
+   * its own decided. Nothing is written: the offer names the cursors' next places (cursor, tail), which purgeConfirm
+   * stores with the job's confirmations, so a round whose confirmations are lost moves neither.
    */
   async purgeCandidates(now: Date, o: {
     normLen: (src: string) => number; shorter: (cur: number, next: number) => boolean;
@@ -920,7 +916,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     await this.init();
     const limit = Math.max(1, o.limit ?? 200), scan = Math.max(1, o.scan ?? 2000);
     const maxBytes = Math.max(1, o.maxBytes ?? 8_000_000), batchBytes = Math.max(1, o.batchBytes ?? 2_000_000);
-    const empty = (skipped: string): PurgeOffer => ({ candidates: [], commit: null, scanned: 0, cursor: null, bytes: 0, skipped });
+    const empty = (skipped: string): PurgeOffer => ({ candidates: [], commit: null, scanned: 0, cursor: null, tail: null, bytes: 0, skipped });
     // a recent copy of main only (lib/mainpurge.ts PURGE_MAX_AGE_MS: 5 minutes from main's observation, or less)
     const snap = await this.mainSnapshot([], now, Math.max(1, o.maxAgeMs ?? PURGE_MAX_AGE_MS));
     if (!snap) return empty("no_index");
@@ -949,25 +945,27 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       examined += take.length;
       for (let j = 0; j < take.length; j += 500) for (const x of await bySeq(take.slice(j, j + 500))) cand.set(Number(x.seq), x);
     }
-    const after = Number((await this.db.prepare("SELECT v FROM sub_meta WHERE k = 'purge_after'").first<{ v: string }>())?.v ?? 0) || 0;
-    const winLimit = scan - examined;
-    let win: number[] = [], ended = false;
-    if (winLimit > 0) {
-      // the window: at most winLimit queue ids from the (state, seq) index, nothing else read; then their receipt times
-      // by primary key, and the window cut at the first received after the observation (the end of what this copy of
-      // main may judge: the cursor goes back to the start)
+    const meta = async (k: string) => Number((await this.db.prepare("SELECT v FROM sub_meta WHERE k = ?").bind(k).first<{ v: string }>())?.v ?? 0) || 0;
+    const after = await meta("purge_after"), tailAfter = await meta("purge_tail");
+    // a stretch of the queue: at most `n` queue ids after `from` from the (state, seq) index, nothing else read; then
+    // their receipt times by primary key, and the stretch cut at the first received after the observation (the end of
+    // what this copy of main may judge)
+    const stretch = async (from: number, n: number) => {
       const ids = (await this.db.prepare(
         "SELECT seq FROM sub_queue INDEXED BY sub_queue_state WHERE state = 'queued' AND seq > ? ORDER BY seq LIMIT ?",
-      ).bind(after, winLimit).all<{ seq: number }>()).results.map((x) => Number(x.seq));
-      ended = ids.length < winLimit;
+      ).bind(from, n).all<{ seq: number }>()).results.map((x) => Number(x.seq));
       const late = ids.length ? (await this.db.prepare(
         "SELECT MIN(r.seq) AS seq FROM json_each(?) s CROSS JOIN sub_receipts r ON r.seq = s.value WHERE r.received_at > ?",
       ).bind(JSON.stringify(ids), seenBy).first<{ seq: number | null }>())?.seq ?? null : null;
-      win = late === null ? ids : ids.filter((x) => x < Number(late));
-      if (late !== null) ended = true;
       examined += ids.length;
-      for (let i = 0; i < win.length; i += 500) for (const x of await bySeq(win.slice(i, i + 500))) cand.set(Number(x.seq), x);
-    }
+      const kept = late === null ? ids : ids.filter((x) => x < Number(late));
+      for (let i = 0; i < kept.length; i += 500) for (const x of await bySeq(kept.slice(i, i + 500))) cand.set(Number(x.seq), x);
+      return { ids: kept, ended: ids.length < n || late !== null };
+    };
+    const tailLimit = Math.ceil(Math.max(0, scan - examined) / 2);
+    const tail = tailLimit > 0 ? await stretch(tailAfter, tailLimit) : null;
+    const winLimit = scan - examined;
+    const window = winLimit > 0 ? await stretch(after, winLimit) : null;
     const all = [...cand.values()].sort((a, b) => Number(a.seq) - Number(b.seq));
     // a proof that differs from the copy's, of known length on both sides, and whose bytes fit in a call's budget (a
     // larger one is left alone: never read, never a stop): its body is needed
@@ -1010,32 +1008,35 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         // (a shorter proof: the batch job checks it when it claims it, tools/prooflen.py shorter)
       }
     }
-    // the cursor: past the window; when the limit or the byte budget stopped before seq X, at the last window receipt
-    // before X (never before where it was); back to the start once the window reached the end of the queue or of what
-    // this copy of main may judge
-    let next: number;
-    if (stopBefore !== null) {
-      let c = after;
-      for (const w of win) { if (w < stopBefore) c = Math.max(c, w); else break; }
-      next = c;
-    } else if (winLimit <= 0) next = after;
-    else next = ended ? 0 : win[win.length - 1];
-    if (next !== after) {
-      await this.db.prepare("INSERT INTO sub_meta (k, v) VALUES ('purge_after', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v").bind(String(next)).run();
-    }
-    return { candidates: out, commit: snap.commit, scanned: examined, cursor: next, bytes };
+    // the cursors' next places (stored by purgeConfirm with the confirmations): past the receipts of their stretch;
+    // when the limit or the byte budget stopped before seq X, at the last of those before X (never before where it
+    // was); the window back to the start once it reached the end of the queue or of what this copy of main may judge
+    const upTo = (from: number, ids: number[]) => {
+      let c = from;
+      for (const w of ids) { if (stopBefore === null || w < stopBefore) c = Math.max(c, w); else break; }
+      return c;
+    };
+    const next = !window ? after : stopBefore === null && window.ended ? 0 : upTo(after, window.ids);
+    const nextTail = !tail ? tailAfter : upTo(tailAfter, tail.ids);
+    return { candidates: out, commit: snap.commit, scanned: examined, cursor: next, tail: nextTail, bytes };
   }
   /**
    * The receipts the batch job confirmed on main as it fetched it (o.commit, fetched at o.observedAt), rejected as the
    * lane rejects (state rejected, the reason, its path claim given up: release; no credit, no attempt counted), one
    * transaction, each only if still as a candidate is (ELIG: queued and never claimed, lapsed, tried or kept; LONE),
    * received by o.observedAt, and at the path the job judged. Anything else is left as it is (a claim meanwhile: the
-   * lane decides it).
+   * lane decides it). In the same transaction, the purge's cursors (o.cursor, o.tail: the offer's, once the job judged
+   * every candidate of it) move: only with the confirmations applied, so a lost round moves neither.
    */
-  async purgeConfirm(now: Date, o: { commit: string; observedAt: string; items: PurgeConfirmItem[] }): Promise<PurgeConfirmResult> {
+  async purgeConfirm(now: Date, o: { commit?: string; observedAt?: string; items: PurgeConfirmItem[]; cursor?: number; tail?: number }): Promise<PurgeConfirmResult> {
     await this.init();
-    const by = Date.parse(o.observedAt);
-    if (!o.items.length || !Number.isFinite(by)) return { rejected: [], already_on_main: 0, not_shorter: 0 };
+    const by = Date.parse(o.observedAt ?? "");
+    const marks = ([["purge_after", o.cursor], ["purge_tail", o.tail]] as [string, number | undefined][]).filter(([, v]) => Number.isSafeInteger(v) && v! >= 0)
+      .map(([k, v]) => this.db.prepare("INSERT INTO sub_meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v").bind(k, String(v)));
+    if (!o.items.length || !Number.isFinite(by) || !o.commit) {
+      if (marks.length) await this.db.batch(marks);
+      return { rejected: [], already_on_main: 0, not_shorter: 0 };
+    }
     const seenBy = new Date(Math.min(by, now.getTime())).toISOString(), at = ` (main at ${o.commit.slice(0, 12)})`, nowIso = now.toISOString();
     const reasonOf = (x: PurgeConfirmItem) => x.reason === "not_shorter"
       ? `not_shorter: already proved: ${x.path} is on main${at}. A new proof replaces it only if it is at least 5% and 20 characters shorter, comments and spaces not counted (yours: ${x.len}, current: ${x.mainLen}); otherwise take another problem`
@@ -1051,7 +1052,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         this.release(x.seq),
       );
     }
-    const res = await this.db.batch(stmts);   // one transaction
+    const res = await this.db.batch([...stmts, ...marks]);   // one transaction
     const done = o.items.filter((_, i) => changes(res[2 * i]) > 0);
     if (done.length) this.countsMem = null;
     return {

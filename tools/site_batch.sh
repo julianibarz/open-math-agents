@@ -556,7 +556,8 @@ ms_bounded() {
 # none. Up to SITE_PURGE_ROUNDS (5) rounds of:
 #   - purge_candidates: the site offers at most 200 receipts its copy says cannot land (seq, path, gitBlob, the
 #     candidate's normLen for a proof that differs, a reason it guesses), first those at the paths main added or changed
-#     since this checkout's last purge (oma-purge-last in --main-sync's own git dir, ${GD}), then a sweep of the queue;
+#     since this checkout's last purge (oma-purge-last in --main-sync's own git dir, ${GD}), then those received since
+#     the last purge (the files the site's door hinted at among them), then a sweep of the queue;
 #   - each judged on main as fetched by THIS job after the first offer (refs/batch/main-purge in --main-sync's own git
 #     dir: a SYNC_FETCH of origin's main, as the sync's own, that takes no lock in the checkout and leaves none; never the
 #     sync's earlier fetch, which predates the offer), every tree and blob read there ("${G[@]}"), exactly as a claim
@@ -565,7 +566,9 @@ ms_bounded() {
 #     candidate's is not shorter than by the shortest-proof rule (prooflen.py's own `shorter`): not_shorter. A path not
 #     there, a shorter proof, a blob that cannot be read in time, a length unknown, anything malformed: not confirmed;
 #   - purge_confirm: the confirmed ones (commit, when it was fetched), which the site rejects only if still as offered
-#     (queued, never claimed, received by then).
+#     (queued, never claimed, received by then), with the offer's cursors (cursor, tail) once every candidate of it was
+#     judged: the site moves them only with the confirmations (and oma-purge-last is written only then), so a round cut
+#     short or lost is offered again. A round starts only with 20 s left, a candidate is judged only with 15 s left.
 # Any failure (the fetch, a call, the tree) confirms nothing: the receipts stay queued for a claim to decide.
 PG_DIR="$BC/purge"
 # pg_len <main's blob> <the candidate's normLen>: "shorter|not_shorter <main's length>" (cached by blob), or fails
@@ -584,7 +587,7 @@ o, n = int(sys.argv[2]), int(sys.argv[3])
 print("shorter" if m["shorter"](o, n) else "not_shorter", o)' "$ROOT/tools/prooflen.py" "$m" "$n" 2> /dev/null
 }
 purge_run() {
-  local C0 lastf last round rounds ans sk n PC="" pobs="" k seq path blob len line mb conf=0 rej res cur
+  local C0 lastf last round rounds ans sk n PC="" pobs="" k seq path blob len line mb conf=0 rej res cur whole
   local -a P=()
   local -A on=()
   rm -rf "${PG_DIR:?}"; mkdir -p "$PG_DIR" "$MS_DIR" || return 1
@@ -594,21 +597,24 @@ purge_run() {
   last=$(cat "$lastf" 2> /dev/null) || last=""
   : > "$PG_DIR/paths"
   if [[ $last =~ ^[0-9a-f]{40}$ && $last != "$C0" ]]; then
-    mgit diff-tree -r --name-only --no-renames --diff-filter=AM "$last" "$C0" -- statements reductions proofs 2> /dev/null |
-      grep -E "$SUB_RE" | head -n 500 > "$PG_DIR/paths" || : > "$PG_DIR/paths"
+    # (into a file first, then capped by awk, which reads to the end: no SIGPIPE under pipefail empties the list)
+    if mgit diff-tree -r --name-only --no-renames --diff-filter=AM "$last" "$C0" -- statements reductions proofs > "$PG_DIR/diff" 2> /dev/null; then
+      { grep -E "$SUB_RE" "$PG_DIR/diff" || true; } | awk 'NR <= 500' > "$PG_DIR/paths" || : > "$PG_DIR/paths"
+    fi
   fi
   rounds=${SITE_PURGE_ROUNDS:-5}; [[ $rounds =~ ^[1-9][0-9]?$ ]] || rounds=5
   for (( round = 1; round <= rounds; round++ )); do
+    (( ms_end - $(date +%s) >= 20 )) || { log "purge: no time for round $round"; break; }
     if (( round == 1 )); then jq -R . "$PG_DIR/paths" | jq -sc '{action: "purge_candidates", paths: .}' > "$PG_DIR/req.json"
     else printf '{"action":"purge_candidates"}' > "$PG_DIR/req.json"; fi
     ans=$(main_api "$PG_DIR/req.json") && jq -e '.ok == true and (.candidates | type == "array")' <<< "$ans" > /dev/null 2>&1 ||
       { log "purge: the site's candidates could not be read: nothing purged"; return 1; }
-    (( round == 1 )) && { echo "$C0" > "$lastf.tmp" && mv "$lastf.tmp" "$lastf"; } 2> /dev/null
     sk=$(jq -r '.skipped // ""' <<< "$ans")
     [[ -z $sk ]] || { log "purge: nothing offered ($sk)"; return 0; }
     jq -r '.candidates[] | [(.seq | tostring), (.path | tostring), (.gitBlob | tostring), (if (.normLen | type) == "number" then .normLen | tostring else "-" end)] | @tsv' \
       <<< "$ans" > "$PG_DIR/cands.tsv" 2> /dev/null || { log "purge: the site's candidates are not readable: nothing purged"; return 1; }
     n=$(wc -l < "$PG_DIR/cands.tsv")
+    : > "$PG_DIR/confirmed"; whole=1
     if (( n > 0 )); then
       if [[ -z $PC ]]; then
         # main as it is now, fetched after the offer: the tree every candidate is judged on
@@ -627,33 +633,44 @@ purge_run() {
           [[ $line =~ ^(100644|100755)\ blob\ ([0-9a-f]{40})$'\t'(.+)$ ]] && on[${BASH_REMATCH[3]}]=${BASH_REMATCH[2]}
         done < "$PG_DIR/tree"
       fi
-      : > "$PG_DIR/confirmed"
       while IFS=$'\t' read -r seq path blob len; do
         [[ $seq =~ ^[1-9][0-9]{0,15}$ && $path =~ $SUB_RE && $blob =~ ^[0-9a-f]{40}$ ]] || continue
         mb=${on[$path]:-}; [[ -n $mb ]] || continue   # not on main as fetched: not confirmed
         if [[ $mb == "$blob" || $path != proofs/* ]]; then
           jq -nc --argjson s "$seq" --arg p "$path" '{seq: $s, path: $p, reason: "already_on_main"}' >> "$PG_DIR/confirmed"
         elif [[ $len =~ ^[0-9]{1,9}$ ]]; then
-          ms_secs 10 > /dev/null || break   # (out of time: what is confirmed so far is sent)
+          # (out of time: what is confirmed so far is sent, without the cursors: the rest is offered again)
+          (( ms_end - $(date +%s) >= 15 )) || { whole=0; break; }
           res=$(pg_len "$mb" "$len") || continue
           [[ $res =~ ^not_shorter\ ([0-9]+)$ ]] || continue
           jq -nc --argjson s "$seq" --arg p "$path" --argjson l "$len" --argjson m "${BASH_REMATCH[1]}" \
             '{seq: $s, path: $p, reason: "not_shorter", len: $l, mainLen: $m}' >> "$PG_DIR/confirmed"
         fi
       done < "$PG_DIR/cands.tsv"
-      k=$(wc -l < "$PG_DIR/confirmed")
-      if (( k > 0 )); then
-        jq -sc --arg c "$PC" --arg o "$(date -u -d "@$pobs" +%Y-%m-%dT%H:%M:%SZ)" '{action: "purge_confirm", commit: $c, observedAt: $o, confirmed: .}' \
-          "$PG_DIR/confirmed" > "$PG_DIR/req.json" || return 1
-        res=$(main_api "$PG_DIR/req.json") && jq -e '.ok == true and (.rejected | type == "array")' <<< "$res" > /dev/null 2>&1 ||
-          { log "purge: the confirmations were not answered (nothing is rejected that the site did not answer for)"; return 1; }
-        rej=$(jq '.rejected | length' <<< "$res"); conf=$(( conf + rej ))
-      else rej=0; fi
-      log "purge: round $round: $n offered, $k confirmed on main ${PC:0:12}, $rej rejected"
     fi
+    k=$(wc -l < "$PG_DIR/confirmed")
+    # the confirmations, and (the offer judged whole) its cursors: stored together, or neither
+    if (( k > 0 )); then
+      jq -sc --arg c "$PC" --arg o "$(date -u -d "@$pobs" +%Y-%m-%dT%H:%M:%SZ)" '{action: "purge_confirm", commit: $c, observedAt: $o, confirmed: .}' \
+        "$PG_DIR/confirmed" > "$PG_DIR/req.json" || return 1
+    else printf '{"action":"purge_confirm","confirmed":[]}' > "$PG_DIR/req.json"; fi
+    if (( whole )); then
+      jq '{cursor, tail} | with_entries(select(.value | type == "number"))' <<< "$ans" > "$PG_DIR/marks.json" &&
+        jq -sc '.[0] + .[1]' "$PG_DIR/req.json" "$PG_DIR/marks.json" > "$PG_DIR/req2.json" &&
+        mv -f "$PG_DIR/req2.json" "$PG_DIR/req.json" || return 1
+    fi
+    if (( k > 0 || whole )); then
+      res=$(main_api "$PG_DIR/req.json") && jq -e '.ok == true and (.rejected | type == "array")' <<< "$res" > /dev/null 2>&1 ||
+        { log "purge: the confirmations were not answered (nothing is rejected that the site did not answer for)"; return 1; }
+      [[ -z $(jq -r '.skipped // ""' <<< "$res") ]] || { log "purge: confirmations not taken ($(jq -r .skipped <<< "$res"))"; return 0; }
+      rej=$(jq '.rejected | length' <<< "$res"); conf=$(( conf + rej ))
+      # (this checkout's paths are offered again until a round that named them was confirmed whole)
+      (( round == 1 && whole )) && { echo "$C0" > "$lastf.tmp" && mv "$lastf.tmp" "$lastf"; } 2> /dev/null
+    else rej=0; fi
+    (( n == 0 )) || log "purge: round $round: $n offered, $k confirmed on main ${PC:0:12}, $rej rejected"
+    (( whole )) || break
     cur=$(jq -r '.cursor // 0' <<< "$ans")
     [[ $cur == 0 ]] && break   # (the sweep reached the end of the queue)
-    ms_secs 20 > /dev/null || break
   done
   log "purge: $conf queued receipt(s) rejected as on main"
   return 0

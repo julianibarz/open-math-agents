@@ -8,8 +8,12 @@
 # lengthened since (the candidate now shorter), a symlink, a candidate without its length, a malformed one; nothing at
 # all when main cannot be fetched or its tree read, when the candidates cannot be read, when the site offers nothing
 # (closed), or when main's proof cannot be measured (prooflen.py failing). The paths main added since this checkout's
-# last purge are named in the first call; rounds go on while the cursor has not come back to 0; a slow site is stopped
-# at SITE_PURGE_SECONDS; SITE_PURGE=0 runs none; a claim run never runs it.
+# last purge are named in the first call (capped at 500, never emptied by a pipe closed early); each round's purge_confirm
+# carries the offer's cursors (cursor, tail) once every candidate was judged, even with no confirmation, and nothing
+# moves them otherwise (the site stores them with the confirmations: a lost round is offered again); oma-purge-last
+# moves only once the first round was confirmed whole; rounds go on while the cursor has not come back to 0, each only
+# with 20 s left (a candidate judged only with 15 s left); a slow site is stopped at SITE_PURGE_SECONDS; SITE_PURGE=0
+# runs none; a claim run never runs it.
 # Run: bash tests/test_site_purge.sh
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -60,7 +64,7 @@ run() { RC=0; rm -f "$MOCK_SITE"/candidates.log "$MOCK_SITE"/confirm.log; WS="$f
 cand() { jq -nc --argjson s "$1" --arg p "$2" --arg b "$3" --argjson n "${4:-null}" --arg r "${5:-already_on_main}" '{seq: $s, path: $p, gitBlob: $b, normLen: $n, reason: $r}'; }
 offer() {  # <n> <cursor> <candidate lines...>: the answer to the n-th purge_candidates call
   local n=$1 c=$2; shift 2
-  printf '%s\n' "$@" | jq -sc --argjson c "$c" '{ok: true, candidates: ., commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", scanned: 9, cursor: $c, bytes: 0}' > "$MOCK_SITE/cands.$n.json"
+  printf '%s\n' "$@" | grep . | jq -sc --argjson c "$c" '{ok: true, candidates: ., commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", scanned: 9, cursor: $c, tail: (100 + $c), bytes: 0}' > "$MOCK_SITE/cands.$n.json"
 }
 confirmed() { jq -c '.confirmed[]' "$MOCK_SITE/confirm.log" 2>/dev/null | jq -sc 'map({seq, reason, len, mainLen}) | sort_by(.seq)'; }
 
@@ -96,13 +100,14 @@ rm -f "$MOCK_SITE"/cands.*.json
 printf '%s' "new" > "$fx/seed/statements/new.lean"; printf '%s' "$long " > "$fx/seed/proofs/same.lean"; printf '%s' x > "$fx/seed/README"; push three
 run --main-sync
 [[ $(jq -c .paths "$MOCK_SITE/candidates.log") == '["proofs/same.lean","statements/new.lean"]' ]] && ok "paths since the last purge" || fail "paths: $(cat "$MOCK_SITE/candidates.log")"
-[[ ! -s $MOCK_SITE/confirm.log ]] && ok "no candidates: nothing sent" || fail "a confirm with no candidates"
+[[ $(jq -c . "$MOCK_SITE/confirm.log") == '{"action":"purge_confirm","confirmed":[],"cursor":0}' ]] && ok "no candidates: the offer's cursor sent alone (no confirmation, no commit)" || fail "confirm with no candidates: $(cat "$MOCK_SITE/confirm.log")"
 
 # 3. rounds while the cursor has not come back to 0, at most SITE_PURGE_ROUNDS
 offer 1 5 "$(cand 21 statements/st.lean "$(blob a)")"; offer 2 9 "$(cand 22 statements/st.lean "$(blob b)")"; offer 3 0 "$(cand 23 statements/st.lean "$(blob c)")"
 run --main-sync
 [[ $(wc -l < "$MOCK_SITE/candidates.log") == 3 && $(confirmed | jq -c 'map(.seq)') == "[21,22,23]" ]] && ok "three rounds, up to the cursor back at 0" || fail "rounds: $(wc -l < "$MOCK_SITE/candidates.log") $(confirmed)"
 [[ $(sed -n 2p "$MOCK_SITE/candidates.log" | jq -c .paths) == null ]] && ok "paths only in the first round" || fail "paths in round 2"
+[[ $(jq -c '[.cursor, .tail]' "$MOCK_SITE/confirm.log" | tr -d '\n') == "[5,105][9,109][0,100]" ]] && ok "each confirm carries its offer's cursors" || fail "cursors: $(jq -c '[.cursor, .tail]' "$MOCK_SITE/confirm.log")"
 rm -f "$MOCK_SITE"/cands.*.json; offer 1 5 "$(cand 21 statements/st.lean "$(blob a)")"; offer 2 9; offer 3 0
 SITE_PURGE_ROUNDS=2 run --main-sync
 [[ $(wc -l < "$MOCK_SITE/candidates.log") == 2 ]] && ok "SITE_PURGE_ROUNDS" || fail "rounds: $(wc -l < "$MOCK_SITE/candidates.log")"
@@ -138,6 +143,32 @@ echo 500 > "$MOCK_SITE/confirm_status"
 run --main-sync
 [[ $(wc -l < "$MOCK_SITE/candidates.log") == 1 ]] && grep -q "confirmations were not answered" "$fx/err" && ok "confirm failing: stops" || fail "confirm failing: $(grep purge "$fx/err")"
 rm -f "$MOCK_SITE/confirm_status"
+# a lost first round leaves oma-purge-last where it was: the paths since the last purge are named again
+printf '%s' "newer" > "$fx/seed/statements/newer.lean"; push four
+rm -f "$MOCK_SITE"/cands.*.json; echo 500 > "$MOCK_SITE/confirm_status"
+run --main-sync
+rm -f "$MOCK_SITE/confirm_status"
+run --main-sync
+[[ $(jq -c .paths "$MOCK_SITE/candidates.log") == '["statements/newer.lean"]' ]] && ok "a lost round: the same paths named again" || fail "paths after a lost round: $(cat "$MOCK_SITE/candidates.log")"
+run --main-sync
+[[ $(jq -c .paths "$MOCK_SITE/candidates.log") == '[]' ]] && ok "a confirmed round: oma-purge-last moved" || fail "paths after a confirmed round: $(cat "$MOCK_SITE/candidates.log")"
+
+# 7b. more than 500 paths since the last purge: the first 500, never none (pipefail and a closed pipe)
+for i in $(seq 1 600); do printf '%s' "s$i" > "$fx/seed/statements/many$i.lean"; done; push many
+run --main-sync
+[[ $(jq -c '.paths | length' "$MOCK_SITE/candidates.log") == 500 ]] && ok "600 paths changed: 500 named" || fail "many paths: $(jq -c '.paths | length' "$MOCK_SITE/candidates.log")"
+
+# 7c. time floors: a budget too short for a round (ms_end 4 s before the budget's end): no call at all; candidates
+# answered late, with less than 15 s left: the statement confirmed, the proof not judged, and no cursors sent
+SITE_PURGE_SECONDS=22 run --main-sync
+[[ ! -e $MOCK_SITE/candidates.log ]] && grep -q "no time for round 1" "$fx/err" && ok "less than 20 s: no round" || fail "time floor: $(grep purge "$fx/err")"
+rm -f "$MOCK_SITE"/cands.*.json
+offer 1 5 "$(cand 61 statements/st.lean "$(blob a)")" "$(cand 62 proofs/ns.lean "$(blob "$long -- w")" "$L" not_shorter)"
+echo 13 > "$MOCK_SITE/cands_delay"
+SITE_PURGE_SECONDS=31 run --main-sync
+rm -f "$MOCK_SITE/cands_delay"
+[[ $(confirmed | jq -c 'map(.seq)') == "[61]" && $(jq -c 'has("cursor") or has("tail")' "$MOCK_SITE/confirm.log") == false && $(wc -l < "$MOCK_SITE/candidates.log") == 1 ]] &&
+  ok "out of time while judging: what was confirmed is sent, the cursors are not" || fail "partial: $(cat "$MOCK_SITE/confirm.log"; grep purge "$fx/err")"
 
 # 8. a slow site: stopped at SITE_PURGE_SECONDS; SITE_PURGE=0: none
 rm -f "$MOCK_SITE"/cands.*.json; echo 60 > "$MOCK_SITE/cands_delay"

@@ -84,7 +84,7 @@ export function submitDbMaxBytes(): number {
   return Number.isSafeInteger(v) && v > 0 ? v : LIMITS.dbMaxBytes;
 }
 /**
- * How old the site's index of main may be and still refuse a file at the door (already_on_main, not_shorter):
+ * How old the site's index of main may be and still give hints at the door (mainHints: already_on_main, not_shorter):
  * lib/mainindex.ts MAIN_INDEX_MAX_AGE_MS (30 minutes), or the Worker variable MAIN_INDEX_MAX_AGE_MS (milliseconds, a whole
  * number from 1 to a day; declare it in cloudflare.config.ts so a deploy keeps it). 0 or anything else: the default.
  */

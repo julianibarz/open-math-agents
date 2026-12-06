@@ -400,95 +400,43 @@ OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=103 tools/oma.sh send 2
 check "OMA_SUBMIT=site: a file the live site already holds (your own receipt, still queued) needs no pull request" \
   '[ $RC -eq 0 ] && [ ! -s "$GH_LOG" ] && [[ "$OUT" == *"proofs/s-j.lean already_received"* ]] && [ ! -e .oma/batch/sending.tsv ]'
 # main_has x...: upstream main gets proofs/s-x.lean, the same proof reformatted (another blob, the same counted length:
-# yours is not shorter), after the file was submitted (the submit's own check would refuse it otherwise). A refusal as on
-# main is dropped only when upstream main as fetched confirms it (tools/oma.sh site_drop)
+# yours is not shorter), after the file was submitted. The site never refuses a file as on main: it receipts every file
+# and answers advisory mainHints (tests/mock_desk.py live-onmain: the first file already_on_main, the second
+# not_shorter); tools/oma.sh keeps such files as receipted (sent.tsv, no pull request in live mode) and prints a hint
+# only when upstream main, fetched AFTER the answer, confirms it (site_hints)
 main_has() {
   git -C "$T/seed" pull -q origin main 2>/dev/null
   for x in "$@"; do echo "theorem $x : True :=  trivial" > "$T/seed/proofs/s-$x.lean"; done
   git -C "$T/seed" add -A && git -C "$T/seed" commit -qm "on main: $*" && git -C "$T/seed" push -q origin HEAD:main
 }
+hint_of() { printf 'the site expects proofs/s-%s.lean to be rejected: already on main' "$1"; }
 site_files oa ob oc; main_has oa ob; : > "$GH_LOG"; : > "$MOCK_LOG"; echo live-onmain > "$T/submit_mode"
-dropped_blobs=$(awk -F'\t' '$2 ~ /s-o[ab]\.lean$/ { print $3 }' .oma/batch/queue.tsv)
 OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=107 tools/oma.sh send 2>&1)"; RC=$?
-check "OMA_SUBMIT=site: files the site refuses as on main (already_on_main, not_shorter) are dropped, not sent again nor by pull request" \
-  '[ $RC -eq 0 ] && [ ! -s "$GH_LOG" ] && [[ "$OUT" == *"proofs/s-oa.lean already_on_main"*"proofs/s-ob.lean not_shorter"* ]] && [ ! -e .oma/batch/sending.tsv ] && ! grep -q "s-o[ab]" .oma/batch/queue.tsv 2>/dev/null'
-check "OMA_SUBMIT=site: dropped files are not recorded as sent nor counted as sent; their kept copies deleted, their leases released" \
-  '[[ "$OUT" == *"dropped proofs/s-oa.lean: already_on_main"*"dropped proofs/s-ob.lean: not_shorter"*"2 files dropped"*"Batch: 1 files sent to the site"* ]] && ! grep -q "s-o[ab]" .oma/batch/sent.tsv && grep -q "proofs/s-oc.lean" .oma/batch/sent.tsv && [ "$(echo "$dropped_blobs" | grep -c .)" = 2 ] && [ -z "$(for b in $dropped_blobs; do ls ".oma/batch/files/$b" 2>/dev/null; done)" ] && [ "$(grep "/api/desk/release" "$MOCK_LOG" | grep -c "\"reason\": \"other\"")" = 2 ] && [ ! -e .oma/batch/site.dropped ]'
-# the shadow configurations drop them too: the pull request carries the others only (a mixed batch)
-site_files sa sb sc; main_has sa sb; : > "$GH_LOG"; : > "$MOCK_LOG"; echo live-onmain > "$T/submit_mode"
-OUT="$(OMA_SUBMIT=shadow OMA_SSH_KEY="$T/sshkey" PR_NUMBER=108 tools/oma.sh send 2>&1)"; RC=$?
-check "OMA_SUBMIT=shadow, a live site: files refused as on main are dropped, the pull request carries the rest" \
-  '[ $RC -eq 0 ] && grep -qx "\[batch\] 1 files: s-sc" "$GH_LOG" && [[ "$OUT" == *"2 files dropped"*"/pull/108"* ]] && ! grep -q "s-s[ab]" .oma/batch/sent.tsv && [ ! -e .oma/batch/sending.tsv ]'
+check "OMA_SUBMIT=site: files the site hints at as on main are receipted like any other: sent, no pull request, kept in sent.tsv" \
+  '[ $RC -eq 0 ] && [ ! -s "$GH_LOG" ] && [[ "$OUT" == *"receipted 3 files"* ]] && grep -q "proofs/s-oa.lean" .oma/batch/sent.tsv && grep -q "proofs/s-ob.lean" .oma/batch/sent.tsv && grep -q "proofs/s-oc.lean" .oma/batch/sent.tsv && [ ! -e .oma/batch/sending.tsv ]'
+check "OMA_SUBMIT=site: hints confirmed on upstream main as fetched after the answer are printed; nothing left behind; leases as for any receipted file" \
+  '[[ "$OUT" == *"$(hint_of oa) (already_on_main: the same"* || "$OUT" == *"$(hint_of oa) (already_on_main: not shorter"* ]] && [[ "$OUT" == *"$(hint_of ob) (not_shorter"* ]] && [[ "$OUT" != *"$(hint_of oc)"* ]] && [ ! -e .oma/batch/site.hints ] && ! git show-ref -q --verify refs/oma/confirm-main && [ "$(grep -c "/api/desk/release" "$MOCK_LOG")" = 3 ]'
+# a site in shadow mode: the pull request carries every file, hinted or not
 site_files ta tb tc; main_has ta tb; : > "$GH_LOG"; echo shadow-onmain > "$T/submit_mode"
 OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=109 tools/oma.sh send 2>&1)"; RC=$?
-check "OMA_SUBMIT=site, a site in shadow mode: files refused as on main are dropped, the pull request carries the rest" \
-  '[ $RC -eq 0 ] && grep -qx "\[batch\] 1 files: s-tc" "$GH_LOG" && [[ "$OUT" == *"2 files dropped"*"/pull/109"* ]] && ! grep -q "s-t[ab]" .oma/batch/sent.tsv'
-site_files ua ub; main_has ua ub; : > "$GH_LOG"; echo shadow-onmain > "$T/submit_mode"
-OUT="$(OMA_SUBMIT=shadow OMA_SSH_KEY="$T/sshkey" PR_NUMBER=110 tools/oma.sh send 2>&1)"; RC=$?
-check "OMA_SUBMIT=shadow, a site in shadow mode: every file refused as on main: no pull request at all" \
-  '[ $RC -eq 0 ] && [ ! -s "$GH_LOG" ] && [[ "$OUT" == *"nothing left to send"* ]] && [ ! -e .oma/batch/sending.tsv ] && ! grep -q "s-u[ab]" .oma/batch/sent.tsv'
-# a STALE index: decided on a commit main has moved past (a strict ancestor of main now) that main no longer says so of
-# (main lacks the file, or has a proof that this one is shorter than): by pull request, not dropped
+check "OMA_SUBMIT=site, a site in shadow mode: hinted files stay in the pull request, the hints printed" \
+  '[ $RC -eq 0 ] && grep -qx "\[batch\] 3 files: s-ta, s-tb, s-tc" "$GH_LOG" && [[ "$OUT" == *"$(hint_of ta)"*"$(hint_of tb)"*"/pull/109"* ]]'
+echo live-onmain > "$T/submit_mode"
+# a STALE hint: decided on a commit main has moved past, main lacking the file now, or having a proof this one is
+# shorter than: no hint printed; the files receipted all the same
 git -C "$T/seed" pull -q origin main 2>/dev/null
 old_main=$(git -C "$T/seed" rev-parse HEAD)
 echo "theorem pl : True := by
   $(printf 'simp only [and_self]; %.0s' $(seq 1 30))trivial" > "$T/seed/proofs/s-vb.lean"
 git -C "$T/seed" add -A && git -C "$T/seed" commit -qm "a long proof of s-vb" && git -C "$T/seed" push -q origin HEAD:main
 echo "$old_main" > "$T/main_commit"
-site_files va vb vc; : > "$GH_LOG"; echo live-onmain > "$T/submit_mode"
+site_files va vb vc; : > "$GH_LOG"
 OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=111 tools/oma.sh send 2>&1)"; RC=$?
-check "OMA_SUBMIT=site: a stale refusal (main moved past mainCommit and lacks the file; a shorter proof than main's now) goes by pull request" \
-  '[ $RC -eq 0 ] && grep -qx "\[batch\] 2 files: s-va, s-vb" "$GH_LOG" && [[ "$OUT" == *"proofs/s-va.lean away as already_on_main"*"does not confirm it"*"proofs/s-vb.lean away as not_shorter"*"/pull/111"* ]] && [[ "$OUT" != *"dropped proofs/s-v"* ]]'
-site_files wa wb wc; main_has wa wb; : > "$GH_LOG"
-git -C "$T/seed" rev-parse HEAD > "$T/main_commit"   # main itself, which has them: confirmed, dropped
-OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=112 tools/oma.sh send 2>&1)"; RC=$?
-check "OMA_SUBMIT=site: a refusal decided on main as it is now, which has the files, is confirmed (dropped)" \
-  '[ $RC -eq 0 ] && [ ! -s "$GH_LOG" ] && [[ "$OUT" == *"2 files dropped"* ]]'
-# Only upstream main's tree as fetched decides, never the site's mainCommit (round 3: Codex 3, Antigravity 2):
-# - a mainCommit this clone does not have (a shallow clone, a main rewritten since, or the site's index ahead of this
-#   fetch because main moved during the send), main lacking the files: by pull request
-echo "f00df00df00df00df00df00df00df00df00df00d" > "$T/main_commit"
-site_files xa xb xc; : > "$GH_LOG"
-OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=113 tools/oma.sh send 2>&1)"; RC=$?
-check "OMA_SUBMIT=site: refused on a mainCommit unknown here (shallow, rewritten, or newer than the fetch), main without the files: by pull request" \
-  '[ $RC -eq 0 ] && grep -qx "\[batch\] 2 files: s-xa, s-xb" "$GH_LOG" && [[ "$OUT" == *"s-xa.lean away as already_on_main on main at f00df00df00d"*"does not confirm it"* ]] && [[ "$OUT" != *"dropped proofs/s-x"* ]]'
-# - the same unknown mainCommit, main having not-shorter proofs there: confirmed by main's tree alone (prooflen.py)
-site_files ya yb yc; main_has ya yb; : > "$GH_LOG"
-OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=114 tools/oma.sh send 2>&1)"; RC=$?
-check "OMA_SUBMIT=site: refused on an unknown mainCommit, main's tree confirming it (not shorter): dropped" \
-  '[ $RC -eq 0 ] && [ ! -s "$GH_LOG" ] && [[ "$OUT" == *"dropped proofs/s-ya.lean: already_on_main (not shorter than upstream main"*"2 files dropped"* ]]'
-# - no mainCommit at all: the same (main's tree)
 rm -f "$T/main_commit"
-site_files za zb zc; : > "$GH_LOG"
-OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=115 tools/oma.sh send 2>&1)"; RC=$?
-check "OMA_SUBMIT=site: refused without a mainCommit, main without the files: by pull request" \
-  '[ $RC -eq 0 ] && grep -qx "\[batch\] 2 files: s-za, s-zb" "$GH_LOG" && [[ "$OUT" != *"dropped proofs/s-z"* ]]'
-# - the comparison fails (tools/prooflen.py cannot run), main having proofs there that the site never saw: by pull request
-mkdir -p "$T/bin-pyfail"
-printf '#!/usr/bin/env bash\nfor a in "$@"; do [[ $a == */prooflen.py ]] && exit 3; done\nexec %q "$@"\n' "$(command -v python3)" > "$T/bin-pyfail/python3"
-chmod +x "$T/bin-pyfail/python3"
-site_files qa qb qc; main_has qa qb; : > "$GH_LOG"
-OUT="$(PATH="$T/bin-pyfail:$PATH" OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=116 tools/oma.sh send 2>&1)"; RC=$?
-check "OMA_SUBMIT=site: a proof comparison that fails confirms nothing: by pull request" \
-  '[ $RC -eq 0 ] && grep -qx "\[batch\] 2 files: s-qa, s-qb" "$GH_LOG" && [[ "$OUT" == *"s-qb.lean away as not_shorter"*"does not confirm it"* ]] && [[ "$OUT" != *"dropped proofs/s-q"* ]]'
-# - every file refused and confirmed: nothing left, no pull request, no site.dropped left behind
-site_files ra rb; main_has ra rb; : > "$GH_LOG"
-OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=117 tools/oma.sh send 2>&1)"; RC=$?
-check "OMA_SUBMIT=site: every file refused and confirmed: nothing left to send, site.dropped cleaned up" \
-  '[ $RC -eq 0 ] && [ ! -s "$GH_LOG" ] && [[ "$OUT" == *"nothing left to send"* ]] && [ ! -e .oma/batch/site.dropped ] && [ ! -e .oma/batch/sending.tsv ]'
-# - a temporary file that cannot be made: the send stops (the batch kept), nothing dropped
-mkdir -p "$T/bin-mkfail"
-printf '#!/usr/bin/env bash\nfor a in "$@"; do [[ $a == */drop.XXXXXX ]] && exit 1; done\nexec %q "$@"\n' "$(command -v mktemp)" > "$T/bin-mkfail/mktemp"
-chmod +x "$T/bin-mkfail/mktemp"
-site_files na nb; main_has na nb; : > "$GH_LOG"
-OUT="$(PATH="$T/bin-mkfail:$PATH" OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=118 tools/oma.sh send 2>&1)"; RC=$?
-check "OMA_SUBMIT=site: when site_drop cannot write its temporary file, the send stops and keeps the batch" \
-  '[ $RC -ne 0 ] && [[ "$OUT" == *"could not write your batch"* ]] && [[ "$OUT" != *"dropped proofs/s-n"* ]] && grep -q "proofs/s-na.lean" .oma/batch/sending.tsv'
-echo live-all > "$T/submit_mode"; OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" tools/oma.sh send > /dev/null 2>&1   # (empties the batch)
-echo live-onmain > "$T/submit_mode"
-# Round 4 (Codex 3): the refusals are confirmed against upstream main fetched AFTER the site answered, never against the
-# main fetched before the send. Upstream main changes DURING the POST (tests/mock_desk.py on_submit): s-ka removed, s-kb's
-# proof lengthened (yours now shorter). Both were on main when the send began (main_has): by pull request, not dropped
+check "OMA_SUBMIT=site: stale hints (main lacks the file; a shorter proof than main's now): not printed, the files receipted" \
+  '[ $RC -eq 0 ] && [ ! -s "$GH_LOG" ] && [[ "$OUT" != *"$(hint_of va)"* && "$OUT" != *"$(hint_of vb)"* ]] && grep -q "proofs/s-va.lean" .oma/batch/sent.tsv && grep -q "proofs/s-vb.lean" .oma/batch/sent.tsv'
+# upstream main changes DURING the POST (tests/mock_desk.py on_submit): s-ka removed, s-kb's proof lengthened (yours now
+# shorter). Both were on main when the send began: no hint printed (confirmed after the answer), both receipted
 site_files ka kb kc; main_has ka kb; : > "$GH_LOG"
 long_kb="theorem kb : True := by
   $(printf 'simp only [and_self]; %.0s' $(seq 1 30))trivial"
@@ -500,18 +448,17 @@ printf '%s\n' "$long_kb" > proofs/s-kb.lean
 git add -A; git -c user.name=t -c user.email=t@t commit -qm "upstream moved during the send"; git push -q origin HEAD:main
 HOOK
 OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=119 tools/oma.sh send 2>&1)"; RC=$?
-check "OMA_SUBMIT=site: upstream main removes a file and lengthens a proof during the POST: both by pull request (confirmed after the answer)" \
-  '[ $RC -eq 0 ] && [ ! -e "$T/on_submit" ] && grep -qx "\[batch\] 2 files: s-ka, s-kb" "$GH_LOG" && [[ "$OUT" == *"s-ka.lean away as already_on_main"*"does not confirm it"*"s-kb.lean away as not_shorter"*"does not confirm it"* ]] && [[ "$OUT" != *"dropped proofs/s-k"* ]] && ! git show-ref -q --verify refs/oma/confirm-main'
-# - the confirmation fetch fails (upstream unreachable after the answer): nothing dropped, by pull request
+check "OMA_SUBMIT=site: upstream main removes a file and lengthens a proof during the POST: no hint printed, both receipted" \
+  '[ $RC -eq 0 ] && [ ! -e "$T/on_submit" ] && [ ! -s "$GH_LOG" ] && [[ "$OUT" != *"$(hint_of ka)"* && "$OUT" != *"$(hint_of kb)"* ]] && grep -q "proofs/s-ka.lean" .oma/batch/sent.tsv && grep -q "proofs/s-kb.lean" .oma/batch/sent.tsv && ! git show-ref -q --verify refs/oma/confirm-main'
+# the confirmation fetch fails (upstream unreachable after the answer): no hint printed, the files receipted
 site_files la lb lc; main_has la lb; : > "$GH_LOG"
 printf 'mv "%s/upstream.git" "%s/upstream.off"\n' "$T" "$T" > "$T/on_submit"
 OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=120 tools/oma.sh send 2>&1)"; RC=$?
 mv "$T/upstream.off" "$T/upstream.git"
-check "OMA_SUBMIT=site: the confirmation fetch failing confirms nothing: by pull request" \
-  '[ $RC -eq 0 ] && grep -qx "\[batch\] 2 files: s-la, s-lb" "$GH_LOG" && [[ "$OUT" == *"could not fetch upstream main to confirm"* ]] && [[ "$OUT" != *"dropped proofs/s-l"* ]]'
-# Antigravity (round 3): the shortcut "main's proof is the very one the site compared with" only for a not_shorter
-# refusal: an already_on_main refusal of a proof whose bytes main does not have (here main has a much longer proof than
-# yours, at the very mainCommit the site names) is not confirmed by it, and prooflen.py says yours is shorter: by PR
+check "OMA_SUBMIT=site: the confirmation fetch failing prints no hint; the files receipted" \
+  '[ $RC -eq 0 ] && [ ! -s "$GH_LOG" ] && [[ "$OUT" != *"the site expects proofs/s-l"* ]] && grep -q "proofs/s-la.lean" .oma/batch/sent.tsv'
+# the shortcut "main's proof is the very one the site compared with" only for a not_shorter hint: an already_on_main
+# hint on a proof whose bytes main does not have (main has a much longer one, at the very mainCommit) is not confirmed
 site_files ha hb hc; main_has hb; : > "$GH_LOG"
 git -C "$T/seed" pull -q origin main 2>/dev/null
 printf '%s\n' "theorem ha : True := by
@@ -520,20 +467,8 @@ git -C "$T/seed" add -A && git -C "$T/seed" commit -qm "a long proof of s-ha" &&
 git -C "$T/seed" rev-parse HEAD > "$T/main_commit"
 OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=122 tools/oma.sh send 2>&1)"; RC=$?
 rm -f "$T/main_commit"
-check "OMA_SUBMIT=site: an already_on_main refusal is never confirmed by the not_shorter shortcut (a shorter proof: by pull request)" \
-  '[ $RC -eq 0 ] && grep -qx "\[batch\] 1 files: s-ha" "$GH_LOG" && [[ "$OUT" == *"s-ha.lean away as already_on_main"*"does not confirm it"*"dropped proofs/s-hb.lean: not_shorter"* ]]'
-# Antigravity (round 3): the kept copies of dropped files are deleted only once the batch's list is rewritten: a list
-# that cannot be written stops the send with every copy kept
-mkdir -p "$T/bin-mvfail"
-printf '#!/usr/bin/env bash\n[[ ${@: -1} == */sending.tsv && ${@: -2:1} == */drop.* ]] && exit 1\nexec %q "$@"\n' "$(command -v mv)" > "$T/bin-mvfail/mv"
-chmod +x "$T/bin-mvfail/mv"
-site_files ga gb; main_has ga gb; : > "$GH_LOG"
-kept=$(awk -F'\t' '$2 ~ /s-g[ab]\.lean$/ { print $3 }' .oma/batch/queue.tsv)
-OUT="$(PATH="$T/bin-mvfail:$PATH" OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=121 tools/oma.sh send 2>&1)"; RC=$?
-check "OMA_SUBMIT=site: the batch's list not rewritten: the send stops, the kept copies of the files it would drop are still there" \
-  '[ $RC -ne 0 ] && [[ "$OUT" == *"dropped proofs/s-ga.lean"*"could not write your batch"* ]] && [ "$(echo "$kept" | grep -c .)" = 2 ] && [ -z "$(for b in $kept; do [ -s ".oma/batch/files/$b" ] || echo "$b"; done)" ]'
-echo live-all > "$T/submit_mode"; OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" tools/oma.sh send > /dev/null 2>&1   # (empties the batch)
-echo live-onmain > "$T/submit_mode"
+check "OMA_SUBMIT=site: an already_on_main hint is never confirmed by the not_shorter shortcut" \
+  '[ $RC -eq 0 ] && [ ! -s "$GH_LOG" ] && [[ "$OUT" != *"$(hint_of ha)"* ]] && [[ "$OUT" == *"$(hint_of hb) (not_shorter: upstream main"* ]]'
 # another author's identical receipt only QUEUED: not taken yet (theirs may be rejected); kept here, not by pull request,
 # its lease released; sent again later and receipted once theirs is rejected; after OMA_SITE_WAIT_DAYS, by pull request
 site_files m n; : > "$MOCK_LOG"; : > "$GH_LOG"; echo live-queued > "$T/submit_mode"

@@ -13,7 +13,7 @@ import {
   readLimited, QUEUE_BODY_MAX, parseRestoreGuard, restoreGate, checkpointState, restoreGuardReader, GUARD_KEYS, GUARD_TTL_MS, GUARD_STALE_MS,
   kvSeqMark, SEQ_MARK_KEY, earliestCacheKey, EARLIEST_TTL,
 } from "../lib/submitcore.ts";
-import { isShorter, MAIN_GEN_GUARD, normLen } from "../lib/mainindex.ts";
+import { isShorter, normLen } from "../lib/mainindex.ts";
 import { D1SubmitStore, KEEP_HOURS, KEEP_LONE_HOURS, KEEP_MAX, KEEP_MAX_HOURS, MAX_ATTEMPTS, LAPSES_ALONE, LAPSES_ALONE_MAX } from "../lib/submitstore.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "oma-submit-"));
@@ -83,12 +83,8 @@ class MemStore {
     return "ok";
   }
   async unreserve(hold) { const x = this.reserved.get(hold.key); if (x?.token === hold.token && x.state === "held") this.reserved.delete(hold.key); }
-  mainGen = null;   // the index's generation now (null: never checked); commit's `main` guard compares it (as MAIN_GEN_GUARD)
-  mainGuards = [];
-  async commit(sub, nonce, rs, limits, blobs, hold, main) {   // the files only with the receipts (as lib/submitstore.ts)
-    if (main) this.mainGuards.push(main);
+  async commit(sub, nonce, rs, limits, blobs, hold) {   // the files only with the receipts (as lib/submitstore.ts)
     if (this.conflicts > 0) { this.conflicts--; return "conflict"; }
-    if (main && this.mainGen !== null && main.gen !== this.mainGen) return "main_moved";
     const held = this.reserved.get(hold.key);
     if (!held || held.token !== hold.token || held.state !== "held") return (await this.hasNonce(sub.handle, nonce)) ? "replay" : "lost";
     if (await this.hasNonce(sub.handle, nonce)) return "replay";
@@ -215,23 +211,23 @@ test("the door: the restore guard (closed, or a checkpoint the log does not hold
   assert.equal(await verifyChain(s.receipts), true);
 });
 
-// main as the site's index knows it (opts.main, lib/mainindex.ts): files that cannot land are refused at the door
+// main as the site's index knows it (opts.main, lib/mainindex.ts): never a refusal at the door, only advisory mainHints
 const squeeze = (src) => [...src.replace(/\s+/gu, "")].length;   // a stand-in for normLen (tools/prooflen.py, lib/mainindex.ts)
-async function mainOf(files, { normLen = squeeze, commit = "c".repeat(40), gen = 1 } = {}) {   // path -> content on main
+async function mainOf(files, { normLen = squeeze, commit = "c".repeat(40) } = {}) {   // path -> content on main
   const on = new Map();
   for (const [p, c] of Object.entries(files)) on.set(p, { blob: await gitBlobId(enc.encode(c)), normLen: c === null ? null : normLen(c) });
   const asked = [];
   const reads = { n: 0 };
-  const g = { gen };
-  return { asked, reads, on, g, view: async (paths) => { reads.n++; asked.push(...paths); return { commit, gen: g.gen, files: new Map(paths.filter((p) => on.has(p)).map((p) => [p, on.get(p)])), normLen, isShorter, guard: MAIN_GEN_GUARD }; } };
+  return { asked, reads, on, view: async (paths) => { reads.n++; asked.push(...paths); return { commit, files: new Map(paths.filter((p) => on.has(p)).map((p) => [p, on.get(p)])), normLen, isShorter }; } };
 }
-test("the door: a file on main that cannot land is refused (already_on_main, not_shorter); a shorter proof and new paths are receipted", async () => {
+const hintsOf = (r) => (r.mainHints ?? []).map((x) => [x.path, x.reason]).sort();
+test("the door never refuses a file on the site's copy of main: every file receipted, those it says cannot land hinted (already_on_main, not_shorter) (round 5)", async () => {
   const s = new MemStore();
   const old = "theorem p : True := by\n  " + "simp only [and_self]; ".repeat(20) + "trivial\n";   // 22 + 20*19 + 7 = 409 counted
   const main = await mainOf({
     "statements/a.lean": "theorem sa : Prop := True\n", "reductions/a.R1.lean": "theorem r : True := trivial\n",
     "proofs/same.lean": old, "proofs/long.lean": old, "proofs/short.lean": old,
-  });
+  }, { commit: "d".repeat(40) });
   const files = {
     "statements/a.lean": "theorem sa : Prop := True -- reworded\n",          // a statement is never replaced
     "reductions/a.R1.lean": "theorem r : True := by trivial\n",               // nor a reduction
@@ -242,30 +238,29 @@ test("the door: a file on main that cannot land is refused (already_on_main, not
   };
   const r = await acceptSubmission(s, lookup, await body("alice", files), new Date(), { live: true, main: main.view });
   assert.equal(r.ok, true, JSON.stringify(r));
-  assert.deepEqual(r.rejected.map((x) => [x.path, x.reason]).sort(), [
+  assert.deepEqual(r.rejected, []);
+  assert.deepEqual(r.receipts.map((x) => x.path).sort(), Object.keys(files).sort(), "every file receipted");
+  assert.equal(s.subs[0].accepted, 6);
+  assert.equal(s.blobs.size, 6);
+  assert.deepEqual(hintsOf(r), [
     ["proofs/long.lean", "not_shorter"], ["proofs/same.lean", "already_on_main"], ["reductions/a.R1.lean", "already_on_main"], ["statements/a.lean", "already_on_main"],
   ]);
-  assert.ok(r.rejected.every((x) => x.receipt === undefined));
-  assert.deepEqual(r.receipts.map((x) => x.path).sort(), ["proofs/new.lean", "proofs/short.lean"]);
-  assert.equal(s.subs[0].accepted, 2);
-  assert.deepEqual(s.subs[0].rejected.map((x) => x.reason).sort(), ["already_on_main", "already_on_main", "already_on_main", "not_shorter"]);
-  assert.deepEqual([...new Set(main.asked)].sort(), Object.keys(files).sort());   // one read for the submission's paths
-  // nothing of a refused file is stored (only the receipted files' bytes)
-  assert.equal(s.blobs.size, 2);
+  assert.ok(r.mainHints.every((x) => x.mainCommit === "d".repeat(40)), "each hint names the commit of the copy it was read on");
+  assert.deepEqual([...new Set(main.asked)].sort(), Object.keys(files).sort());   // one read for the receipted paths
+  assert.equal(main.reads.n, 1, "read once, after the receipts are stored");
+  assert.deepEqual(s.subs[0].rejected, [], "nothing of the hints is stored");
 });
 
-test("the door's on-main check fails open: no index, a stale or unreadable one, a path it does not list, an unknown length", async () => {
+test("the door's hints fail open: no index, a stale or unreadable one, a path it does not list, an unknown length: no hint, every file receipted", async () => {
   const files = { "statements/b.lean": "theorem sb : Prop := True\n", "proofs/b.lean": "theorem b : True := trivial\n" };
   const onMain = { "statements/b.lean": "theorem sb : Prop := False\n", "proofs/b.lean": "theorem b : True := by\n  trivial\n" };
   const views = {
     none: undefined,
     absent: async () => null,                                                      // no index, or older than MAIN_INDEX_MAX_AGE_MS
     throws: async () => { throw new Error("no such table: main_sync"); },
-    noCommit: async (p) => ({ commit: "", gen: 1, files: new Map(p.map((x) => [x, { blob: "0".repeat(40), normLen: 1000 }])), normLen: squeeze, isShorter, guard: MAIN_GEN_GUARD }),
-    normLenThrows: async (p) => ({ commit: "c".repeat(40), gen: 1, files: new Map(p.map((x) => [x, { blob: "0".repeat(40), normLen: 1000 }])), normLen: () => { throw new Error("x"); }, guard: MAIN_GEN_GUARD }),
-    unlisted: async () => ({ commit: "c".repeat(40), gen: 1, files: new Map(), normLen: squeeze, isShorter, guard: MAIN_GEN_GUARD }),
-    // no generation guard: a refusal could not be checked in the commit's transaction
-    noGuard: async (p) => ({ commit: "c".repeat(40), gen: 1, files: new Map(p.map((x) => [x, { blob: "0".repeat(40), normLen: 1000 }])), normLen: squeeze, isShorter }),
+    noCommit: async (p) => ({ commit: "", files: new Map(p.map((x) => [x, { blob: "0".repeat(40), normLen: 1000 }])), normLen: squeeze, isShorter }),
+    normLenThrows: async (p) => ({ commit: "c".repeat(40), files: new Map(p.map((x) => [x, { blob: "0".repeat(40), normLen: 1000 }])), normLen: () => { throw new Error("x"); } }),
+    unlisted: async () => ({ commit: "c".repeat(40), files: new Map(), normLen: squeeze, isShorter }),
   };
   for (const [name, main] of Object.entries(views)) {
     const s = new MemStore();
@@ -273,64 +268,55 @@ test("the door's on-main check fails open: no index, a stale or unreadable one, 
     assert.equal(r.ok, true, name);
     assert.deepEqual(r.rejected, [], name);
     assert.equal(r.receipts.length, 2, name);
+    assert.equal("mainHints" in r, false, name);
   }
-  // a proof on main whose length the index does not know: let through (the statement there is still refused)
+  // a proof on main whose length the index does not know: no hint for it (the statement there is still hinted)
   const unknown = await mainOf({ ...onMain, "proofs/b.lean": null });
   const r = await acceptSubmission(new MemStore(), lookup, await body("alice", files), new Date(), { live: true, main: unknown.view });
-  assert.deepEqual(r.rejected.map((x) => [x.path, x.reason]), [["statements/b.lean", "already_on_main"]]);
-  assert.deepEqual(r.receipts.map((x) => x.path), ["proofs/b.lean"]);
+  assert.deepEqual(hintsOf(r), [["statements/b.lean", "already_on_main"]]);
+  assert.deepEqual(r.receipts.map((x) => x.path).sort(), ["proofs/b.lean", "statements/b.lean"]);
 });
 
-test("the door's on-main check and earlier receipts: your own or a landed one keeps its answer; a copy of a queued one cannot land either", async () => {
+test("the door's hints and earlier receipts: your own, a landed one and a queued one keep their answers, as before; hints only for files receipted", async () => {
   const s = new MemStore();
   const f = { "statements/c.lean": "theorem sc : Prop := True\n" };
-  // alice's own live receipt first (main did not have it then)
   const first = await acceptSubmission(s, lookup, await body("alice", f), new Date(), { live: true });
   assert.equal(first.receipts.length, 1);
   const main = await mainOf({ "statements/c.lean": "theorem sc : Prop := True -- someone else's\n" });
   const own = await acceptSubmission(s, lookup, await body("alice", f), new Date(), { live: true, main: main.view });
   assert.deepEqual(own.rejected, [{ path: "statements/c.lean", reason: "already_received", receipt: 1 }]);
-  // bob's copy of alice's queued receipt: identical_to_a_queued_receipt would have the client wait and send it again;
-  // the path is on main with other bytes, so that receipt cannot land and neither can this copy
+  assert.equal("mainHints" in own, false);
   const copy = await acceptSubmission(s, lookup, await body("bob", f, OTHER.key), new Date(), { live: true, main: main.view });
-  assert.deepEqual(copy.rejected, [{ path: "statements/c.lean", reason: "already_on_main" }]);
-  // landed: theirs for good, named
+  assert.deepEqual(copy.rejected, [{ path: "statements/c.lean", reason: "identical_to_a_queued_receipt", receipt: 1 }]);
   s.taken.set([...s.taken.keys()][0], { seq: 1, handle: "alice", landed: true });
   const landed = await acceptSubmission(s, lookup, await body("bob", f, OTHER.key), new Date(), { live: true, main: (await mainOf(f)).view });
   assert.deepEqual(landed.rejected, [{ path: "statements/c.lean", reason: "identical_to_an_earlier_receipt", receipt: 1 }]);
 });
 
-test("the door's on-main refusals carry mainCommit, the index commit they were decided on; none without one", async () => {
-  const f = { "statements/mc.lean": "theorem mc : Prop := True\n", "proofs/mc2.lean": "theorem mc2 : True := trivial\n" };
-  const main = await mainOf({ "statements/mc.lean": "theorem mc : Prop := False\n" }, { commit: "d".repeat(40) });
-  const r = await acceptSubmission(new MemStore(), lookup, await body("alice", f), new Date(), { live: true, main: main.view });
-  assert.deepEqual(r.rejected, [{ path: "statements/mc.lean", reason: "already_on_main" }]);
-  assert.equal(r.mainCommit, "d".repeat(40));
-  const none = await acceptSubmission(new MemStore(), lookup, await body("alice", f), new Date(), { live: true, main: (await mainOf({})).view });
-  assert.equal(none.receipts.length, 2);
-  assert.equal("mainCommit" in none, false);
+test("the door's co-submissions stay together: {statement, proof} and {reduction, proof} receipted whole whatever the copy of main says of the prerequisite (round 4 Codex 2 / Antigravity 1, moot)", async () => {
+  for (const pre of ["statements/cs.lean", "reductions/cs.R1.lean"]) {
+    const s = new MemStore();
+    const files = { [pre]: "theorem cs : Prop := True\n", "proofs/cs.lean": "theorem cs_p : True := trivial\n" };
+    // the copy of main lists the prerequisite with other bytes (main may have removed it since: the copy lags)
+    const main = await mainOf({ [pre]: "theorem cs : Prop := False\n" });
+    const r = await acceptSubmission(s, lookup, await body("alice", files), new Date(), { live: true, main: main.view });
+    assert.deepEqual(r.receipts.map((x) => x.path).sort(), Object.keys(files).sort(), pre);
+    assert.deepEqual(r.rejected, [], pre);
+    assert.deepEqual(s.receipts.map((x) => x.submission), [s.subs[0].id, s.subs[0].id], "one submission: filed together");
+    assert.deepEqual(hintsOf(r), [[pre, "already_on_main"]], pre);
+  }
 });
 
-test("the door reads ONE index snapshot per attempt: a sync between two attempts (the path left main) is not refused on the old one", async () => {
+test("the door reads the copy of main once, after the receipts are stored: a conflict and a retry never change what is receipted", async () => {
   const s = new MemStore();
   const f = { "proofs/moved.lean": "theorem moved : True := trivial\n" };
   const main = await mainOf({ "proofs/moved.lean": "theorem moved : True := trivial\n" }, { commit: "1".repeat(40) });
-  // the first attempt's commit loses a race (conflict): meanwhile a sync removed the file from main
   s.conflicts = 1;
-  const view = async (paths) => { const v = await main.view(paths); if (main.reads.n > 1) { v.files = new Map(); v.commit = "2".repeat(40); } return v; };
-  const r = await acceptSubmission(s, lookup, await body("alice", f), new Date(), { live: true, main: view });
+  const r = await acceptSubmission(s, lookup, await body("alice", f), new Date(), { live: true, main: main.view });
   assert.equal(r.ok, true, JSON.stringify(r));
-  assert.equal(main.reads.n, 2, "read again on the second attempt");
-  assert.deepEqual(r.rejected, []);
+  assert.equal(main.reads.n, 1, "not read per attempt");
   assert.deepEqual(r.receipts.map((x) => x.path), ["proofs/moved.lean"]);
-  // and the other way: the path reached main between attempts: refused on the snapshot the receipts were decided on
-  const s2 = new MemStore();
-  s2.conflicts = 1;
-  const late = await mainOf({ "proofs/moved.lean": "theorem moved : True := trivial\n" }, { commit: "3".repeat(40) });
-  const view2 = async (paths) => { const v = await late.view(paths); if (late.reads.n === 1) v.files = new Map(); return v; };
-  const r2 = await acceptSubmission(s2, lookup, await body("alice", f), new Date(), { live: true, main: view2 });
-  assert.deepEqual(r2.rejected, [{ path: "proofs/moved.lean", reason: "already_on_main" }]);
-  assert.equal(r2.mainCommit, "3".repeat(40));
+  assert.deepEqual(r.mainHints, [{ path: "proofs/moved.lean", reason: "already_on_main", mainCommit: "1".repeat(40) }]);
 });
 
 test("isShorter (lib/mainindex.ts) is tools/prooflen.py's shortest-proof rule (5% and 20 characters), value for value", async () => {
@@ -2073,8 +2059,9 @@ const purge = async (s, now, o = {}) => {
     if (m.blob === c.gitBlob || !c.path.startsWith("proofs/")) items.push({ seq: c.seq, path: c.path, reason: "already_on_main" });
     else if (typeof c.normLen === "number" && typeof m.normLen === "number" && !isShorter(m.normLen, c.normLen)) items.push({ seq: c.seq, path: c.path, reason: "not_shorter", len: c.normLen, mainLen: m.normLen });
   }
-  const done = items.length ? await s.purgeConfirm(now, { commit, observedAt, items }) : { rejected: [], already_on_main: 0, not_shorter: 0 };
-  return { ...done, candidates: offer.candidates, scanned: offer.scanned, cursor: offer.cursor, bytes: offer.bytes, ...(offer.skipped ? { skipped: offer.skipped } : {}) };
+  // (the offer's cursors stored with the confirmations, as the job sends them once it judged the whole offer)
+  const done = offer.skipped ? { rejected: [], already_on_main: 0, not_shorter: 0 } : await s.purgeConfirm(now, { ...(items.length ? { commit, observedAt } : {}), items, cursor: offer.cursor, tail: offer.tail });
+  return { ...done, candidates: offer.candidates, scanned: offer.scanned, cursor: offer.cursor, tail: offer.tail, bytes: offer.bytes, ...(offer.skipped ? { skipped: offer.skipped } : {}) };
 };
 
 test("the purge after a main sync: queued receipts whose path is on main, or a proof not shorter, are rejected before any claim; anything unsure is left", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
@@ -2179,16 +2166,18 @@ test("the D1 store's index snapshot at the door: one batch, null while a sync is
   const blob = await gitBlobId(enc.encode(st));
   const chunk = (o) => ({ base: null, expect: null, syncId: "sync-door-1", seq: 1, reset: false, more: false, observedAt: t0.toISOString(), added: [], removed: [], expectSync: null, ...o });
   assert.equal(await s.mainSync(chunk({ commit: C1, reset: true, added: [{ path: "statements/dsn.lean", blob, normLen: 10, addedAt: t0.toISOString() }] }), t0), "ok");
-  const reader = async (paths) => { const x = await s.mainSnapshot(paths, t0); return x ? { commit: x.commit, gen: x.gen, files: x.files, normLen, isShorter, guard: MAIN_GEN_GUARD } : null; };
+  const reader = async (paths) => { const x = await s.mainSnapshot(paths, t0); return x ? { commit: x.commit, files: x.files, normLen, isShorter } : null; };
   const f = { "statements/dsn.lean": "theorem dsn : Prop := True\n" };
   const r = await acceptSubmission(s, lookup, await body("alice", f, ED.key, { time: t0.toISOString().replace(/\.\d+Z$/, "Z") }), t0, { live: true, main: reader });
-  assert.deepEqual(r.rejected, [{ path: "statements/dsn.lean", reason: "already_on_main" }]);
-  assert.equal(r.mainCommit, C1);
-  // a delta under way (pending): no snapshot, nothing refused
+  assert.deepEqual(r.rejected, []);
+  assert.equal(r.receipts.length, 1);
+  assert.deepEqual(r.mainHints, [{ path: "statements/dsn.lean", reason: "already_on_main", mainCommit: C1 }]);
+  // a delta under way (pending): no snapshot, no hint
   assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: "sync-door-2", more: true, removed: ["statements/dsn.lean"] }), t0), "ok");
   assert.equal(await s.mainSnapshot(["statements/dsn.lean"], t0), null);
-  const r2 = await acceptSubmission(s, lookup, await body("alice", f, ED.key, { time: t0.toISOString().replace(/\.\d+Z$/, "Z") }), t0, { live: true, main: reader });
+  const r2 = await acceptSubmission(s, lookup, await body("alice", { "statements/dsn.lean": "theorem dsn : Prop := True -- again\n" }, ED.key, { time: t0.toISOString().replace(/\.\d+Z$/, "Z") }), t0, { live: true, main: reader });
   assert.equal(r2.receipts.length, 1);
+  assert.equal("mainHints" in r2, false);
 });
 
 // --- the purge, round 2: never a receipt ever claimed or lapsed; the index generation; budgets; the cursor; the gate ---
@@ -2312,6 +2301,7 @@ test("the purge's budgets: candidates capped at scan (paths and window together)
   }
   const size = Number(db.prepare("SELECT size FROM sub_blobs LIMIT 1").get().size);
   await indexAt(db, t0);
+  db.prepare("INSERT OR REPLACE INTO sub_meta (k, v) VALUES ('purge_tail', '999999')").run();   // (the tail past them all: the window alone)
   // scan 5: 3 from the paths, 2 from the window, never more
   log.length = 0;
   const capped = await purge(s, t0, { scan: 5, paths: ["proofs/big5.lean", "proofs/big6.lean", "proofs/big7.lean"], maxBytes: 1e9, batchBytes: 2 * size + 1 });
@@ -2342,6 +2332,7 @@ test("the purge's cursor never moves back: the limit reached on the sync's paths
   for (let i = 0; i < 6; i++) await onMain(db, `statements/cb${i}.lean`, `theirs ${i}`);
   await indexAt(db, t0);
   db.prepare("INSERT INTO sub_meta (k, v) VALUES ('purge_after', ?)").run(String(seqs[3]));
+  db.prepare("INSERT OR REPLACE INTO sub_meta (k, v) VALUES ('purge_tail', '999999')").run();   // (the tail past them all: the window alone)
   const r = await purge(s, t0, { limit: 2, paths: ["statements/cb0.lean", "statements/cb1.lean", "statements/cb2.lean"] });
   assert.deepEqual(r.rejected.map((x) => x.seq), [seqs[0], seqs[1]]);
   assert.equal(r.cursor, seqs[3], "not back below where it was");
@@ -2360,6 +2351,7 @@ test("the purge reads only the newest receipts of each path the sync added (the 
   await onMain(db, "statements/many.lean", "theirs");
   await indexAt(db, t0);
   db.prepare("INSERT INTO sub_meta (k, v) VALUES ('purge_after', ?)").run(String(seqs.at(-1)));   // (the window past them all)
+  db.prepare("INSERT OR REPLACE INTO sub_meta (k, v) VALUES ('purge_tail', '999999')").run();   // (the tail past them all: the window alone)
   const r = await purge(s, t0, { paths: ["statements/many.lean"] });
   assert.deepEqual(r.rejected.map((x) => x.seq), seqs.slice(4), "the newest 16");
 });
@@ -2460,7 +2452,8 @@ test("the queue route: the purge's two actions behind the strict gate with the f
   const env = readFileSync(new URL("../lib/submitenv.ts", import.meta.url), "utf8");
   assert.match(env, /strictFloor: \(\) => theMark\(\)\.strictFloor!\(\)/);
   const submit = readFileSync(new URL("../app/api/submit/route.ts", import.meta.url), "utf8");
-  assert.match(submit, /guard: MAIN_GEN_GUARD \}/, "the door's view carries the generation guard");
+  assert.match(submit, /return snap \? \{ commit: snap\.commit, files: snap\.files, normLen, isShorter \} : null;/, "the door's view: hints only");
+  assert.doesNotMatch(submit, /MAIN_GEN_GUARD/, "no generation-guarded commit at the door");
   const store = readFileSync(new URL("../lib/submitstore.ts", import.meta.url), "utf8");
   assert.doesNotMatch(store, /purgeDead/, "no purge on the site's copy alone");
 });
@@ -2499,82 +2492,6 @@ test("the purge never takes a main_files row of another load (stale load_gen) fo
 });
 
 // --- round 3 ------------------------------------------------------------------------------------------------------------
-test("the door records an on-main refusal only on the index generation it was decided on: a sync between the snapshot and the commit, with no receipt conflict (round 3, Codex 1)", async () => {
-  const f = { "statements/gg.lean": "theorem gg : Prop := True\n" };
-  // all refused (no receipt to conflict on): the first commit finds generation 2, not the snapshot's 1, and writes nothing
-  const s = new MemStore();
-  s.mainGen = 2;
-  const main = await mainOf({ "statements/gg.lean": "theorem gg : Prop := False\n" }, { gen: 1 });
-  // the sync removed the file from main: the fresh snapshot (generation 2) does not have it, so it is receipted
-  const view = async (paths) => { const v = await main.view(paths); if (main.reads.n > 1) { v.gen = 2; v.files = new Map(); } return v; };
-  const r = await acceptSubmission(s, lookup, await body("alice", f), new Date(), { live: true, main: view });
-  assert.equal(r.ok, true, JSON.stringify(r));
-  assert.equal(main.reads.n, 2, "a fresh snapshot after main_moved");
-  assert.deepEqual(r.rejected, []);
-  assert.deepEqual(r.receipts.map((x) => x.path), ["statements/gg.lean"]);
-  assert.equal(s.subs.length, 1, "the first attempt stored nothing");
-  assert.deepEqual(s.mainGuards.map((g) => [g.gen, g.guard]), [[1, MAIN_GEN_GUARD]]);
-  // the file still on main in the new generation: refused on generation 2
-  const s2 = new MemStore();
-  s2.mainGen = 2;
-  const m2 = await mainOf({ "statements/gg.lean": "theorem gg : Prop := False\n" }, { gen: 1 });
-  const view2 = async (paths) => { const v = await m2.view(paths); if (m2.reads.n > 1) v.gen = 2; return v; };
-  const r2 = await acceptSubmission(s2, lookup, await body("alice", f), new Date(), { live: true, main: view2 });
-  assert.deepEqual(r2.rejected, [{ path: "statements/gg.lean", reason: "already_on_main" }]);
-  assert.deepEqual(s2.mainGuards.map((g) => g.gen), [1, 2]);
-  // the index keeps moving: after a second main_moved the files are taken without the index's refusals
-  const s3 = new MemStore();
-  s3.mainGen = 99;
-  const m3 = await mainOf({ "statements/gg.lean": "theorem gg : Prop := False\n" });
-  const r3 = await acceptSubmission(s3, lookup, await body("alice", f), new Date(), { live: true, main: m3.view });
-  assert.equal(r3.ok, true, JSON.stringify(r3));
-  assert.deepEqual(r3.rejected, []);
-  assert.equal(r3.receipts.length, 1);
-  assert.equal("mainCommit" in r3, false);
-  assert.equal(m3.reads.n, 2, "two snapshots, then none");
-  // no on-main refusal: no guard asked (nothing rests on the index)
-  const s4 = new MemStore();
-  s4.mainGen = 99;
-  const r4 = await acceptSubmission(s4, lookup, await body("alice", f), new Date(), { live: true, main: (await mainOf({})).view });
-  assert.equal(r4.receipts.length, 1);
-  assert.deepEqual(s4.mainGuards, []);
-});
-
-test("the D1 commit checks MAIN_GEN_GUARD in its transaction: a sync published after the door's snapshot (all files refused) commits nothing, then the fresh snapshot decides", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
-  const db = new sqlite.DatabaseSync(":memory:");
-  const s = new D1SubmitStore(d1(db));
-  const t0 = new Date("2026-12-04T00:00:00Z"), C1 = "1".repeat(40), C2 = "2".repeat(40);
-  const theirs = "theorem dg : Prop := False\n";
-  const blob = await gitBlobId(enc.encode(theirs));
-  const chunk = (o) => ({ base: null, expect: null, syncId: "sync-dg-1", seq: 1, reset: false, more: false, observedAt: t0.toISOString(), added: [], removed: [], expectSync: null, ...o });
-  assert.equal(await s.mainSync(chunk({ commit: C1, reset: true, added: [{ path: "statements/dg.lean", blob, normLen: 10, addedAt: t0.toISOString() }] }), t0), "ok");
-  let reads = 0;
-  const reader = async (paths) => {
-    const x = await s.mainSnapshot(paths, t0);
-    reads++;
-    // right after the first snapshot, before the commit: a delta that removes the file is published
-    if (reads === 1) assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: "sync-dg-2", removed: ["statements/dg.lean"] }), t0), "ok");
-    return x ? { commit: x.commit, gen: x.gen, files: x.files, normLen, isShorter, guard: MAIN_GEN_GUARD } : null;
-  };
-  const f = { "statements/dg.lean": "theorem dg : Prop := True\n" };
-  const time = t0.toISOString().replace(/\.\d+Z$/, "Z");
-  const r = await acceptSubmission(s, lookup, await body("alice", f, ED.key, { time }), t0, { live: true, main: reader });
-  assert.equal(r.ok, true, JSON.stringify(r));
-  assert.equal(reads, 2);
-  assert.deepEqual(r.rejected, [], "not refused on the replaced index");
-  assert.equal(r.receipts.length, 1);
-  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sub_submissions").get().n, 1, "the guarded attempt wrote nothing");
-  // the store's answer itself: main_moved on another generation, ok on this one
-  const g = (await s.mainSnapshot([], t0)).gen;
-  const sub = { id: "s".repeat(64), handle: "alice", receivedAt: t0.toISOString(), agent: "a", model: "m", manifest: "x", signature: "y", keyType: "ed25519", files: 1, accepted: 0, state: "live", rejected: [{ path: "statements/dg.lean", reason: "already_on_main" }] };
-  const lim = { sinceHour: "2000-01-01T00:00:00Z", sinceDay: "2000-01-01T00:00:00Z", perHour: 60, perDay: 5000 };
-  const hold = { key: sub.id, token: "t".repeat(32) };
-  assert.equal(await s.reserve("alice", hold, 1, t0, { sinceHour: "2000", sinceDay: "2000", staleBefore: "2000", perHour: 60, bytesPerDay: 1e9, siteBytesPerDay: 1e12 }), "ok");
-  assert.equal(await s.commit(sub, "8".repeat(32), [], lim, [], hold, { gen: g - 1, guard: MAIN_GEN_GUARD }), "main_moved");
-  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sub_submissions WHERE id = ?").get(sub.id).n, 0);
-  assert.equal(await s.commit(sub, "8".repeat(32), [], lim, [], hold, { gen: g, guard: MAIN_GEN_GUARD }), "ok");
-});
-
 test("the purge judges only receipts received by the time main was observed, on an index at most 5 minutes old (or the operator's shorter window) (round 3, Codex 2 / Antigravity 1)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
   const { purgeCandidatesAction, PURGE_MAX_AGE_MS, purgeMaxAgeMs } = await import("../lib/mainpurge.ts");
   const db = new sqlite.DatabaseSync(":memory:");
@@ -2769,12 +2686,13 @@ test("the purge's sweep reads at most its budget of queue ids, whatever the rece
   await onMain(db, "statements/sw.lean", "theirs");
   await onMain(db, "statements/sw7.lean", "theirs");
   await indexAt(db, t0);
+  db.prepare("INSERT OR REPLACE INTO sub_meta (k, v) VALUES ('purge_tail', '999999')").run();   // (the tail past them all: the window alone)
   log.length = 0;
   const o = await s.purgeCandidates(later, { normLen, shorter: isShorter, scan: 100 });
   assert.deepEqual(o.candidates.map((x) => x.seq), [mine]);
   assert.equal(o.cursor, 0, "the window met the observation: back to the start");
   assert.ok(o.scanned <= 100, String(o.scanned));
-  const w = log.find((x) => /INDEXED BY sub_queue_state/.test(x.sql));
+  const w = log.filter((x) => /INDEXED BY sub_queue_state/.test(x.sql)).at(-1);   // (the tail's first, then the window's)
   assert.ok(w, "the window's ids from the (state, seq) index");
   assert.equal(w.args[1], 100, "at most the scan budget of ids");
   assert.doesNotMatch(w.sql, /sub_receipts|received_at/, "no receipt read, no time filter, in the window's ids");
@@ -2790,4 +2708,85 @@ test("the purge's sweep reads at most its budget of queue ids, whatever the rece
   const o2 = await s.purgeCandidates(new Date(later.getTime() + 1000), { normLen, shorter: isShorter, scan: 100 });
   assert.equal(o2.cursor, 1098, "observed later: the window goes on (100 ids: the first receipt and 1000..1098)");
   assert.deepEqual(o2.candidates.map((x) => x.seq), [mine, 1007]);
+});
+
+// --- round 5: the door never refuses on the copy of main; the purge confirms on the job's own fresh main ---------------
+test("POST /api/submit's core on D1: upstream changed with the copy of main at the same commit and generation: every file receipted with its hint; the purge offers the hinted receipts at once (the tail) and rejects only what the job's fresh main confirms (round 5)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const s = new D1SubmitStore(d1(db));
+  const t0 = new Date(Date.now() - 60_000), C1 = "1".repeat(40);
+  const time = t0.toISOString().replace(/\.\d+Z$/, "Z");
+  const long = "theorem rp : True := by\n  " + "simp only [and_self]; ".repeat(20) + "trivial\n";
+  const mineRp = long.replace(/; /g, ";  ");   // the same counted length: not shorter than the copy's
+  const rq = "theorem rq : True := trivial\n";
+  const chunk = (o) => ({ base: null, expect: null, syncId: "sync-r5-1", seq: 1, reset: false, more: false, observedAt: t0.toISOString(), added: [], removed: [], expectSync: null, ...o });
+  const e = async (path, c) => ({ path, blob: await gitBlobId(enc.encode(c)), normLen: c === null ? null : normLen(c), addedAt: t0.toISOString() });
+  assert.equal(await s.mainSync(chunk({ commit: C1, reset: true, added: [await e("statements/ru.lean", "theorem ru : Prop := False\n"), await e("proofs/rp.lean", long), await e("proofs/rq.lean", rq)] }), t0), "ok");
+  const gen = (await s.mainSnapshot([], t0)).gen;
+  // the route's reader (app/api/submit: freshMainSnapshot, hints only)
+  const reader = async (paths) => { const x = await s.mainSnapshot(paths, t0); return x ? { commit: x.commit, files: x.files, normLen, isShorter } : null; };
+  // upstream main has since REMOVED statements/ru.lean and LENGTHENED proofs/rp.lean; no sync yet: the copy is still C1
+  db.prepare("INSERT OR REPLACE INTO sub_meta (k, v) VALUES ('purge_after', '999999')").run();   // (the sweep past them all)
+  const a = await acceptSubmission(s, lookup, await body("alice", { "statements/ru.lean": "theorem ru : Prop := True\n", "proofs/rp.lean": mineRp }, ED.key, { time }), t0, { live: true, main: reader });
+  assert.equal(a.ok, true, JSON.stringify(a));
+  assert.deepEqual(a.rejected, [], "nothing refused on the copy of main");
+  assert.deepEqual(a.receipts.map((x) => x.path).sort(), ["proofs/rp.lean", "statements/ru.lean"]);
+  assert.deepEqual(hintsOf(a), [["proofs/rp.lean", "not_shorter"], ["statements/ru.lean", "already_on_main"]]);
+  assert.ok(a.mainHints.every((x) => x.mainCommit === C1));
+  const b = await acceptSubmission(s, lookup, await body("bob", { "proofs/rq.lean": rq }, OTHER.key, { time }), t0, { live: true, main: reader });
+  assert.deepEqual(b.mainHints, [{ path: "proofs/rq.lean", reason: "already_on_main", mainCommit: C1 }]);
+  assert.equal((await s.mainSnapshot([], t0)).gen, gen, "the same generation throughout");
+  assert.deepEqual(db.prepare("SELECT state FROM sub_queue ORDER BY seq").all().map((x) => x.state), ["queued", "queued", "queued"], "all queued");
+  // the purge: no paths named (no sync), the sweep past them, yet the tail offers them; the statement is not offered while
+  // the proof filed with it waits (a co-submission stays together)
+  const seqOf = (p) => db.prepare("SELECT seq FROM sub_receipts WHERE path = ?").get(p).seq;
+  const rqBlob = await gitBlobId(enc.encode(rq)), longer = long + "-- and more\n" + "  simp only [and_self]\n".repeat(10);
+  const jobMain = { "proofs/rq.lean": { blob: rqBlob, normLen: normLen(rq) }, "proofs/rp.lean": { blob: await gitBlobId(enc.encode(longer)), normLen: normLen(longer) } };
+  const r = await purge(s, new Date(), { paths: [], mainOf: (p) => jobMain[p] ?? null });
+  assert.deepEqual(r.candidates.map((c) => c.seq).sort((x, y) => x - y), [seqOf("proofs/rp.lean"), seqOf("proofs/rq.lean")], "the hinted receipts offered (the statement kept with its proof)");
+  assert.deepEqual(r.rejected.map((x) => x.seq), [seqOf("proofs/rq.lean")], "only what the job's own main confirms");
+  const st = (p) => db.prepare("SELECT q.state FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq WHERE r.path = ?").get(p).state;
+  assert.deepEqual([st("statements/ru.lean"), st("proofs/rp.lean"), st("proofs/rq.lean")], ["queued", "queued", "rejected"]);
+  assert.equal(db.prepare("SELECT v FROM sub_meta WHERE k = 'purge_tail'").get().v, String(seqOf("proofs/rq.lean")), "the tail moved past them with the confirmation");
+});
+
+test("the purge's cursors move only with a confirmation: an offer alone writes nothing, so a lost round is offered again (round 4 note)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const s = new D1SubmitStore(d1(db));
+  const now = new Date();
+  const time = now.toISOString().replace(/\.\d+Z$/, "Z");
+  const seqs = [];
+  for (let i = 0; i < 3; i++) seqs.push(...(await acceptSubmission(s, lookup, await body("alice", { [`statements/lc${i}.lean`]: `s${i}` }, ED.key, { time }), now, { live: true })).receipts.map((r) => r.seq));
+  for (let i = 0; i < 3; i++) await onMain(db, `statements/lc${i}.lean`, `theirs ${i}`);
+  await indexAt(db, now);
+  const meta = () => db.prepare("SELECT k, v FROM sub_meta WHERE k IN ('purge_after', 'purge_tail') ORDER BY k").all().map((x) => [x.k, x.v]);
+  const before = meta();
+  const o1 = await s.purgeCandidates(now, { normLen, shorter: isShorter, scan: 4, limit: 50 });
+  assert.deepEqual(meta(), before, "an offer writes nothing");
+  assert.ok(o1.candidates.length > 0);
+  const o2 = await s.purgeCandidates(now, { normLen, shorter: isShorter, scan: 4, limit: 50 });
+  assert.deepEqual(o2.candidates.map((c) => c.seq), o1.candidates.map((c) => c.seq), "the lost round offered again");
+  await s.purgeConfirm(now, { items: [], cursor: o1.cursor, tail: o1.tail });
+  assert.deepEqual(meta(), [["purge_after", String(o1.cursor)], ["purge_tail", String(o1.tail)]], "stored with the (empty) confirmation");
+  assert.ok(seqs.length === 3);
+});
+
+test("the purge's tail: the receipts since the last purge offered first, whatever the sweep's place; it waits at the first received after the observation, never past it (round 5)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const s = new D1SubmitStore(d1(db));
+  const t0 = new Date("2026-12-04T00:00:00Z"), later = new Date(t0.getTime() + 60_000);
+  const [a] = await sendAt(s, t0)("alice", { "statements/ta.lean": "mine a" });
+  const [b] = await sendAt(s, later)("bob", { "statements/tb.lean": "mine b" }, OTHER.key);
+  await onMain(db, "statements/ta.lean", "theirs a");
+  await onMain(db, "statements/tb.lean", "theirs b");
+  await indexAt(db, t0);
+  db.prepare("INSERT OR REPLACE INTO sub_meta (k, v) VALUES ('purge_after', '999999')").run();   // (the sweep past them all)
+  const r = await purge(s, later, {});
+  assert.deepEqual(r.rejected.map((x) => x.seq), [a], "the tail: a received by the observation");
+  assert.equal(r.tail, a, "waits before b (received after the observation)");
+  assert.equal(db.prepare("SELECT v FROM sub_meta WHERE k = 'purge_tail'").get().v, String(a));
+  await indexAt(db, new Date(later.getTime() + 1000));
+  const r2 = await purge(s, new Date(later.getTime() + 1000), {});
+  assert.deepEqual(r2.rejected.map((x) => x.seq), [b], "then b, on a copy observed after it");
+  assert.equal(r2.tail, b);
 });

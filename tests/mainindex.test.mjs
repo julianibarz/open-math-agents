@@ -544,5 +544,15 @@ test("POST /api/queue purge_candidates, purge_confirm: the batch workflow's toke
   const [cs, done] = await post(confirm);
   assert.equal(cs, 200);
   assert.deepEqual([done.rejected, done.already_on_main], [[{ seq: 1, reason: "already_on_main" }], 1]);
+  // round 5: the offer's cursors (cursor, tail) stored only by purge_confirm, with or without confirmations; a
+  // confirmation needs its commit and observedAt; a cursor is a whole number
+  assert.equal(typeof offer.tail, "number");
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sub_meta WHERE k IN ('purge_after', 'purge_tail')").get().n, 0, "an offer writes no cursor");
+  assert.equal((await post({ action: "purge_confirm", oidc: "good", confirmed: [{ seq: 1, path: "statements/pa.lean", reason: "already_on_main" }] }))[0], 400);
+  assert.equal((await post({ action: "purge_confirm", oidc: "good", confirmed: [], cursor: -1 }))[0], 400);
+  assert.equal((await post({ action: "purge_confirm", oidc: "good", confirmed: [], tail: "3" }))[0], 400);
+  const [ec, empty] = await post({ action: "purge_confirm", oidc: "good", confirmed: [], cursor: 0, tail: 1 });
+  assert.deepEqual([ec, empty.rejected], [200, []]);
+  assert.deepEqual(db.prepare("SELECT k, v FROM sub_meta WHERE k IN ('purge_after', 'purge_tail') ORDER BY k").all().map((x) => [x.k, x.v]), [["purge_after", "0"], ["purge_tail", "1"]]);
   assert.match(db.prepare("SELECT reason FROM sub_queue WHERE seq = 1").get().reason, new RegExp(`main at ${C2.slice(0, 12)}`));
 });

@@ -5,12 +5,16 @@
  * a lengthened proof leaves no trace in it until the next sync). Instead, two calls of the batch job (tools/site_batch.sh
  * --main-sync, in the background, never in a claim's way), POST /api/queue:
  *   purge_candidates {paths?}: the site OFFERS a bounded list of candidates from its copy of main (lib/submitstore.ts
- *     purgeCandidates: seq, path, gitBlob, the candidate's normLen for a proof that differs, the reason it guesses);
- *   purge_confirm {commit, observedAt, confirmed: [{seq, path, reason, len?, mainLen?}]}: the job sends back those it
+ *     purgeCandidates: seq, path, gitBlob, the candidate's normLen for a proof that differs, the reason it guesses;
+ *     the receipts at the paths named, then those received since the last purge (the door's hinted files among them,
+ *     lib/submitcore.ts mainHints), then a sweep), and the next places of its cursors (cursor, tail); writes nothing;
+ *   purge_confirm {commit, observedAt, confirmed: [{seq, path, reason, len?, mainLen?}], cursor?, tail?}: the job sends back those it
  *     CONFIRMED against main as it fetched it itself after the offer (commit, fetched at observedAt): the path on that
  *     tree with the same blob, or a statement or reduction there (already_on_main), or a proof there that the candidate
  *     is not shorter than (not_shorter: main's length measured by the job with tools/prooflen.py, the shortest-proof
- *     rule). The site rejects each only if it is still as it was offered (queued, never claimed: purgeConfirm).
+ *     rule). The site rejects each only if it is still as it was offered (queued, never claimed: purgeConfirm), and
+ *     stores the cursors with them (the job sends them once it judged every candidate of the offer; commit and
+ *     observedAt may be left out when it confirms none): a round whose confirmations are lost moves neither cursor.
  * That is the batch job's own judgement on its own fetched main, the one it makes on every file it claims; anything it
  * cannot confirm (its fetch failed, a blob it cannot read) is not purged, and stays queued for a claim to decide.
  *
@@ -42,7 +46,7 @@ type Rule = { normLen: (src: string) => number; isShorter: (cur: number, next: n
 type Answer = { status: number; body: Record<string, unknown> };
 const errorOf = (e: unknown) => String(e instanceof Error ? e.message : e).slice(0, 200);
 
-/** purge_candidates {paths?}: {ok, candidates, commit, scanned, cursor, bytes, skipped?}; the gate closed: skipped "closed". */
+/** purge_candidates {paths?}: {ok, candidates, commit, scanned, cursor, tail, bytes, skipped?}; the gate closed: skipped "closed". */
 export async function purgeCandidatesAction(
   store: QueueStore, b: Record<string, unknown>, now: Date, rule: Rule, gate: () => Promise<boolean> = async () => false,
 ): Promise<Answer> {
@@ -84,20 +88,26 @@ export function parseConfirmed(v: unknown, isShorter: Rule["isShorter"]): PurgeC
   return out;
 }
 
-/** purge_confirm {commit, observedAt, confirmed}: {ok, rejected, already_on_main, not_shorter}; the gate closed: skipped. */
+/** purge_confirm {commit?, observedAt?, confirmed, cursor?, tail?}: {ok, rejected, already_on_main, not_shorter}; the
+ * gate closed: skipped (nothing rejected, no cursor moved). commit and observedAt are required with any confirmation. */
 export async function purgeConfirmAction(
   store: QueueStore, b: Record<string, unknown>, now: Date, rule: Pick<Rule, "isShorter">, gate: () => Promise<boolean> = async () => false,
 ): Promise<Answer> {
   const items = parseConfirmed(b.confirmed, rule.isShorter);
   const observed = typeof b.observedAt === "string" ? Date.parse(b.observedAt) : NaN;
-  if (typeof b.commit !== "string" || !/^[0-9a-f]{40}$/.test(b.commit) || !Number.isFinite(observed) || !items) {
-    return { status: 400, body: { error: "bad_request", hint: `commit (40 hex), observedAt (ISO time), confirmed: at most ${PURGE_LIMIT} [{seq, path, reason: already_on_main | not_shorter, len?, mainLen?}]` } };
+  const mark = (v: unknown) => v === undefined || (Number.isSafeInteger(v) && (v as number) >= 0);
+  const stamped = typeof b.commit === "string" && /^[0-9a-f]{40}$/.test(b.commit) && Number.isFinite(observed);
+  if (!items || (items.length && !stamped) || (b.commit !== undefined && !stamped) || !mark(b.cursor) || !mark(b.tail)) {
+    return { status: 400, body: { error: "bad_request", hint: `commit (40 hex) and observedAt (ISO time) with any confirmation, confirmed: at most ${PURGE_LIMIT} [{seq, path, reason: already_on_main | not_shorter, len?, mainLen?}], cursor?, tail? (whole numbers)` } };
   }
   const none = (skipped: string, extra: Record<string, unknown> = {}) => ({ status: 200, body: { ok: true, rejected: [], already_on_main: 0, not_shorter: 0, skipped, ...extra } });
   if (!store.purgeConfirm) return none("unsupported");
   try { if (!(await gate())) return none("closed"); } catch { return none("closed"); }
   try {
-    const r = await store.purgeConfirm(now, { commit: b.commit, observedAt: new Date(observed).toISOString(), items });
+    const r = await store.purgeConfirm(now, {
+      ...(stamped ? { commit: b.commit as string, observedAt: new Date(observed).toISOString() } : {}), items,
+      ...(b.cursor !== undefined ? { cursor: b.cursor as number } : {}), ...(b.tail !== undefined ? { tail: b.tail as number } : {}),
+    });
     return { status: 200, body: { ok: true, ...r } };
   } catch (e) {
     return none("failed", { error: errorOf(e) });
