@@ -422,7 +422,7 @@ site_send() (
     echo "oma: OMA_SUBMIT: no SSH key at $key (set OMA_SSH_KEY to a key on your GitHub account); sending the pull request"; exit 1
   fi
   owner=$(handle) || exit 1
-  rm -f "$BATCH_DIR/site.unresolved" "$BATCH_DIR/site.later"
+  rm -f "$BATCH_DIR/site.unresolved" "$BATCH_DIR/site.later" "$BATCH_DIR/site.dropped"
   d=$(mktemp -d "$STATE/site.XXXXXX") || exit 1
   trap 'rm -rf "$d"' EXIT
   while IFS=$'\t' read -r at file blob problem lease; do
@@ -477,18 +477,75 @@ open(sys.argv[3], "w").write(o["submission"])
 # ("identical_to_a_queued_receipt") is not taken yet: that receipt may still be rejected, which frees the file, so it
 # waits here and is sent again later (site.later: path and receipt). The site counts only live receipts that are queued
 # or landed: a shadow-mode receipt, or a rejected one, takes nothing (sent again, a file the site rejected gets a new
-# receipt). Turned away for good, not sent again and not by pull request (the batch job and the check of a pull request would
-# reject it the same way): "already_on_main" (main has that path: the same bytes, or a statement or reduction) and
-# "not_shorter" (a proof on main that yours is not 5% and 20 characters shorter than). Anything else (no answer for it)
-# goes by pull request.
+# receipt). Turned away as on main (site.dropped: path, reason and mainCommit, the commit of main the site decided on),
+# in live AND shadow mode: "already_on_main" (main has that path: the same bytes, or a statement or reduction) and
+# "not_shorter" (a proof on main that yours is not 5% and 20 characters shorter than). batch_send drops them (not sent
+# again, not by pull request: the batch job and the check of a pull request would reject them the same way) unless main
+# has moved past mainCommit since and no longer says so. Anything else (no answer for it) goes by pull request.
 sent = [l.split("\t")[0] for l in open(sys.argv[4], encoding="utf-8") if l.strip()]
 rej = o.get("rejected", [])
-done = {r["path"] for r in o.get("receipts", [])} | {r["path"] for r in rej if r.get("reason") in ("identical_to_an_earlier_receipt", "already_received", "already_on_main", "not_shorter")}
+mc = o.get("mainCommit") if isinstance(o.get("mainCommit"), str) else ""
+dropped = {r["path"]: r["reason"] for r in rej if r.get("reason") in ("already_on_main", "not_shorter")}
+done = {r["path"] for r in o.get("receipts", [])} | {r["path"] for r in rej if r.get("reason") in ("identical_to_an_earlier_receipt", "already_received")}
 later = {r["path"]: r.get("receipt", "") for r in rej if r.get("reason") == "identical_to_a_queued_receipt" and r["path"] not in done}
-open(sys.argv[5], "w", encoding="utf-8").write("".join(p + "\n" for p in sent if p not in done and p not in later))
+open(sys.argv[5], "w", encoding="utf-8").write("".join(p + "\n" for p in sent if p not in done and p not in later and p not in dropped))
 open(sys.argv[6], "w", encoding="utf-8").write("".join("%s\t%s\n" % (p, later[p]) for p in sent if p in later))
-sys.exit(0 if o.get("mode") == "live" else 10)' "$d/out.json" "$BATCH_DIR/site.tsv" "$BATCH_DIR/site.last" "$d/list" "$BATCH_DIR/site.unresolved" "$BATCH_DIR/site.later"
+open(sys.argv[7], "w", encoding="utf-8").write("".join("%s\t%s\t%s\n" % (p, dropped[p], mc) for p in sent if p in dropped and p not in done))
+sys.exit(0 if o.get("mode") == "live" else 10)' "$d/out.json" "$BATCH_DIR/site.tsv" "$BATCH_DIR/site.last" "$d/list" "$BATCH_DIR/site.unresolved" "$BATCH_DIR/site.later" "$BATCH_DIR/site.dropped"
 )
+# The files of a batch ($1) the site turned away as on main (site.dropped: path, reason, mainCommit), against upstream
+# main as just fetched ($2): dropped (their kept copy deleted, their wait for another author's receipt ended, their
+# lease released; not in sent.tsv: nothing was sent) unless the site's index was STALE: mainCommit a strict ancestor of
+# main now, and main now no longer has the file, or has a proof that this one is shorter than (tools/prooflen.py). Then it
+# goes by pull request (site.unresolved) like any file the site did not take.
+site_drop() {
+  local list="$1" base="$2" at file blob problem lease reason mc on stale n=0 tmp
+  tmp=$(mktemp "$STATE/drop.XXXXXX") || return 0
+  : > "$list.dropped"
+  while IFS=$'\t' read -r at file blob problem lease; do
+    reason=""; mc=""
+    IFS=$'\t' read -r _ reason mc < <(awk -F'\t' -v f="$file" '$1 == f { print; exit }' "$BATCH_DIR/site.dropped") || true
+    if [[ -z $reason ]]; then printf '%s\t%s\t%s\t%s\t%s\n' "$at" "$file" "$blob" "$problem" "$lease" >> "$tmp"; continue; fi
+    stale=0
+    if [[ $mc =~ ^[0-9a-f]{40}$ && -n $base && $mc != "$base" ]] && git merge-base --is-ancestor "$mc" "$base" 2>/dev/null; then
+      if ! on=$(git rev-parse -q --verify "$base:$file" 2>/dev/null); then
+        stale=1   # main no longer has it
+      elif [[ $file == proofs/* && $on != "$blob" ]] && git cat-file blob "$on" > "$tmp.old" 2>/dev/null && git cat-file blob "$blob" > "$tmp.new" 2>/dev/null &&
+          [[ $(python3 -I "$ROOT/tools/prooflen.py" "$tmp.old" "$tmp.new" 2>/dev/null) == shorter* ]]; then
+        stale=1   # main has another proof now, and this one is shorter than it
+      fi
+    fi
+    if (( stale )); then
+      echo "oma: the site turned $file away as $reason on main at ${mc:0:12}, but main has moved since and no longer says so: it goes by pull request"
+      printf '%s\n' "$file" >> "$BATCH_DIR/site.unresolved"
+      printf '%s\t%s\t%s\t%s\t%s\n' "$at" "$file" "$blob" "$problem" "$lease" >> "$tmp"
+      continue
+    fi
+    echo "oma: dropped $file: $reason (on upstream main; not sent again, not by pull request)"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$at" "$file" "$blob" "$problem" "$lease" >> "$list.dropped"
+    rm -f "$BATCH_DIR/files/$blob"; n=$(( n + 1 ))
+  done < "$list"
+  rm -f "$tmp.old" "$tmp.new"
+  mv -f "$tmp" "$list" || die "could not write your batch"
+  if [ -s "$BATCH_DIR/site-wait.tsv" ]; then
+    awk -F'\t' 'FILENAME == ARGV[1] { d[$2] = 1; next } !($2 in d)' "$list.dropped" "$BATCH_DIR/site-wait.tsv" > "$BATCH_DIR/site-wait.tmp" &&
+      mv -f "$BATCH_DIR/site-wait.tmp" "$BATCH_DIR/site-wait.tsv"
+    [ -s "$BATCH_DIR/site-wait.tsv" ] || rm -f "$BATCH_DIR/site-wait.tsv"
+  fi
+  release_dropped "$list.dropped"
+  rm -f "$list.dropped"
+  if (( n > 0 )); then echo "oma: $n files dropped as already on upstream main (already_on_main, not_shorter): take other problems"; fi
+  return 0
+}
+release_dropped() {  # $1: queue lines of files dropped as on main: their leases given back (reason other: nothing sent)
+  local at file blob problem lease
+  while IFS=$'\t' read -r at file blob problem lease; do
+    [[ -n ${lease:-} && $lease != none ]] || continue
+    curl -sS -m 30 -o /dev/null -X POST "$SITE/api/desk/release?lease=$lease&reason=other" 2>/dev/null || true
+    [[ "$(cat "$STATE/leases/$problem" 2>/dev/null)" != "$lease" ]] || rm -f "$STATE/leases/$problem"
+    rm -f "$BATCH_DIR/beats/$lease"
+  done < "$1"
+}
 batch_send() (
   batch_lock; trap 'rm -f "${idx:-}"; [ -z "${sending:-}" ] || rm -f "$sending.pushed" "$sending.order"; batch_unlock' EXIT
   sending="$BATCH_DIR/sending.tsv"
@@ -589,6 +646,13 @@ open(sys.argv[4], "w", encoding="utf-8").write("".join("\t".join(r) + "\n" for r
   if (( n == 0 )); then rm -f "$sending" "$BATCH_DIR/branch" "$BATCH_DIR/commit"; echo "oma: nothing left to send in your batch"; exit 0; fi
   if [[ ${OMA_SUBMIT:-} == site || ${OMA_SUBMIT:-} == shadow ]]; then
     rc=0; site_send "$sending" || rc=$?
+    # turned away as on main (site.dropped), whichever mode: dropped here, before either way of sending the rest
+    if [[ $rc == 0 || $rc == 10 ]] && [ -s "$BATCH_DIR/site.dropped" ]; then
+      site_drop "$sending" "$base"
+      n=$(grep -c . "$sending" || true)
+      if (( n == 0 )); then rm -f "$sending" "$BATCH_DIR/branch" "$BATCH_DIR/commit" "$BATCH_DIR/failed-at"; echo "oma: nothing left to send in your batch"; exit 0; fi
+    fi
+    rm -f "$BATCH_DIR/site.dropped"
     if [[ $rc == 0 && ${OMA_SUBMIT} == site ]]; then   # the site lands what it took itself: no pull request for those
       url="$SITE/api/submissions/$(cat "$BATCH_DIR/site.last")"
       [ -f "$BATCH_DIR/site.unresolved" ] || { cut -f2 "$sending" > "$BATCH_DIR/site.unresolved"; : > "$BATCH_DIR/site.later"; }   # no answer read: all by pull request
