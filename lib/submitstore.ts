@@ -5,7 +5,7 @@
  */
 import type { MainFile, MainIndexStore, MainSnapshot, MainSyncRequest, MainSyncResult, MainSyncState } from "@/lib/mainindex";
 import type {
-  Blob, CommitLimits, CreditReceipt, CreditState, Hold, OnMainReason, PurgeResult, QueueFile, QueueResult, QueueStore, Receipt, ReserveLimits, ReserveResult,
+  Blob, CommitLimits, CommitResult, CreditReceipt, CreditState, Hold, MainGuard, OnMainReason, PurgeResult, QueueFile, QueueResult, QueueStore, Receipt, ReserveLimits, ReserveResult,
   SubmissionRow, SubmitStore,
 } from "@/lib/submitcore";
 
@@ -206,6 +206,8 @@ const KEEP_COLUMNS: [string, string][] = [["kept", "INTEGER NOT NULL DEFAULT 0"]
 const COUNTS_TTL_MS = 60_000;
 /** The purge after a main sync (purgeDead): the newest receipts of each added path it reads (older ones: the sweep). */
 const PURGE_PER_PATH = 16;
+/** The oldest index the purge acts on by default (lib/mainpurge.ts PURGE_MAX_AGE_MS, which the route passes). */
+const PURGE_MAX_AGE_MS = 5 * 60_000;
 const changes = (out: unknown) => {
   const o = out as { meta?: { changes?: number }; changes?: number | bigint } | null;
   return Number(o?.meta?.changes ?? o?.changes ?? 0);
@@ -392,7 +394,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       this.db.prepare(`DELETE FROM sub_reserve WHERE ${mine}`).bind(hold.key, hold.token),
     ]);
   }
-  async commit(sub: SubmissionRow, nonce: string, receipts: Receipt[], limits: CommitLimits, blobs: Blob[], hold: Hold): Promise<"ok" | "conflict" | "replay" | "quota" | "lost"> {
+  async commit(sub: SubmissionRow, nonce: string, receipts: Receipt[], limits: CommitLimits, blobs: Blob[], hold: Hold, main?: MainGuard): Promise<CommitResult> {
     await this.init();
     const stmts = [
       // first, this request's reservation (its token, still held): else the transaction fails and nothing is written
@@ -430,6 +432,9 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
            (SELECT COUNT(*) FROM sub_submissions WHERE handle = ? COLLATE NOCASE AND received_at >= ?) <= ?
            AND (SELECT COALESCE(SUM(files), 0) FROM sub_submissions WHERE handle = ? COLLATE NOCASE AND received_at >= ?) <= ?)`,
       ).bind(sub.handle, limits.sinceHour, limits.perHour, sub.handle, limits.sinceDay, limits.perDay),
+      // on-main refusals in this submission's answer (receipt()): the index is still the generation they were decided on
+      // (lib/mainindex.ts MAIN_GEN_GUARD), in this transaction; else nothing is written ("main_moved")
+      ...(main ? [this.db.prepare(`INSERT OR REPLACE INTO sub_guard (id, ok) VALUES (4, (SELECT CASE WHEN ${main.guard} THEN 1 ELSE 0 END))`).bind(main.gen)] : []),
     ];
     try {
       await this.db.batch(stmts);
@@ -439,6 +444,11 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       if (await this.hasNonce(sub.handle, nonce)) return "replay";
       const held = await this.db.prepare("SELECT 1 AS x FROM sub_reserve WHERE key = ? AND token = ? AND state = 'held'").bind(hold.key, hold.token).first();
       if (!held) return "lost";
+      if (main) {
+        // (the index unreadable counts as moved: the caller decides again, then without the index)
+        const same = await this.db.prepare(`SELECT CASE WHEN ${main.guard} THEN 1 ELSE 0 END AS ok`).bind(main.gen).first<{ ok: number }>().catch(() => null);
+        if (!same || Number(same.ok) !== 1) return "main_moved";
+      }
       const h = await this.recent(sub.handle, limits.sinceHour), d = await this.recent(sub.handle, limits.sinceDay);
       if (h.submissions + 1 > limits.perHour || d.files + sub.files > limits.perDay) return "quota";
       return "conflict";
@@ -889,51 +899,62 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    */
   async purgeDead(now: Date, o: {
     normLen: (src: string) => number; shorter: (cur: number, next: number) => boolean; guard: string;
-    paths?: string[]; commit?: string; limit?: number; scan?: number; maxBytes?: number; batchBytes?: number;
+    paths?: string[]; commit?: string; limit?: number; scan?: number; maxBytes?: number; batchBytes?: number; maxAgeMs?: number;
   }): Promise<PurgeResult> {
     await this.init();
     const limit = Math.max(1, o.limit ?? 200), scan = Math.max(1, o.scan ?? 2000);
     const maxBytes = Math.max(1, o.maxBytes ?? 8_000_000), batchBytes = Math.max(1, o.batchBytes ?? 2_000_000);
     const empty = (skipped: string): PurgeResult => ({ rejected: [], already_on_main: 0, not_shorter: 0, scanned: 0, cursor: null, bytes: 0, skipped });
-    const snap = await this.mainSnapshot([], now);
+    // a recent index only (lib/mainpurge.ts PURGE_MAX_AGE_MS: 5 minutes from main's observation, or less)
+    const snap = await this.mainSnapshot([], now, Math.max(1, o.maxAgeMs ?? PURGE_MAX_AGE_MS));
     if (!snap) return empty("no_index");
     if (o.commit && snap.commit !== o.commit) return empty("index_moved");
     const gen = snap.gen;
-    // (eligible: queued, never claimed, never lapsed; a statement's correlated q.seq)
-    const ELIG = `q.state = 'queued' AND NOT EXISTS (SELECT 1 FROM sub_claim_files cf WHERE cf.seq = q.seq)
-      AND NOT EXISTS (SELECT 1 FROM sub_lapses l WHERE l.seq = q.seq)`;
+    // only receipts received by the time main was observed (receipt times never go back along the chain, so these are
+    // a prefix of the queue by seq; the later ones wait for a later sync, the cursor never passes them)
+    const observed = Date.parse(snap.observedAt);
+    if (!Number.isFinite(observed)) return empty("no_index");
+    const seenBy = new Date(observed).toISOString();
+    // (eligible: queued, never claimed, never lapsed, never tried or deferred or kept (a receipt from before
+    // sub_claim_files and sub_lapses may have been, with no row there); a statement's correlated q.seq)
+    const ELIG = `q.state = 'queued' AND q.attempts = 0 AND q.reason IS NULL AND q.retry_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM sub_claim_files cf WHERE cf.seq = q.seq)
+      AND NOT EXISTS (SELECT 1 FROM sub_lapses l WHERE l.seq = q.seq) AND NOT EXISTS (SELECT 1 FROM sub_keeps k WHERE k.seq = q.seq)`;
     const META = `q.seq, r.path, r.git_blob, r.sha256, m.blob AS main_blob, m.norm_len, (SELECT b.size FROM sub_blobs b WHERE b.sha256 = r.sha256) AS size`;
     type Meta = { seq: number; path: string; git_blob: string; sha256: string; main_blob: string; norm_len: number | null; size: number | null };
+    // the candidates' metadata, by receipt number (primary keys only: sub_queue, sub_receipts, main_files by path)
+    const bySeq = async (seqs: number[]) => (await this.db.prepare(
+      `SELECT ${META} FROM json_each(?) s CROSS JOIN sub_queue q ON q.seq = s.value CROSS JOIN sub_receipts r ON r.seq = q.seq
+         JOIN main_files m ON m.path = r.path AND m.load_gen = (SELECT load_gen FROM main_sync WHERE k = 1)
+       WHERE r.received_at <= ? AND ${ELIG}`,
+    ).bind(JSON.stringify(seqs), seenBy).all<Meta>()).results;
     const cand = new Map<number, Meta>();
     const paths = [...new Set(o.paths ?? [])];
     for (let i = 0; i < paths.length && cand.size < scan; i += 500) {
-      // a path's newest PURGE_PER_PATH receipts only (sub_receipts_path: rows read bounded however many it has had)
-      const r = await this.db.prepare(
-        `SELECT ${META} FROM json_each(?) p JOIN main_files m ON m.path = p.value AND m.load_gen = (SELECT load_gen FROM main_sync WHERE k = 1)
-           JOIN sub_receipts r ON r.path = p.value
-             AND r.seq >= COALESCE((SELECT x.seq FROM sub_receipts x WHERE x.path = p.value ORDER BY x.seq DESC LIMIT 1 OFFSET ${PURGE_PER_PATH - 1}), 0)
-           JOIN sub_queue q ON q.seq = r.seq
-         WHERE ${ELIG} LIMIT ?`,
-      ).bind(JSON.stringify(paths.slice(i, i + 500)), scan - cand.size).all<Meta>();
-      for (const x of r.results) if (cand.size < scan) cand.set(Number(x.seq), x);
+      // first the receipt numbers: each path's newest PURGE_PER_PATH receipts (sub_receipts_path, a range per path from
+      // json_each: rows read bounded by the paths, whatever else is queued); then those receipts by primary key
+      const ids = (await this.db.prepare(
+        `SELECT r.seq FROM json_each(?) p CROSS JOIN sub_receipts r INDEXED BY sub_receipts_path ON r.path = p.value
+           AND r.seq >= COALESCE((SELECT x.seq FROM sub_receipts x INDEXED BY sub_receipts_path WHERE x.path = p.value ORDER BY x.seq DESC LIMIT 1 OFFSET ${PURGE_PER_PATH - 1}), 0)`,
+      ).bind(JSON.stringify(paths.slice(i, i + 500))).all<{ seq: number }>()).results.map((x) => Number(x.seq));
+      for (let j = 0; j < ids.length && cand.size < scan; j += 500) {
+        for (const x of (await bySeq(ids.slice(j, j + 500))).sort((a, b) => Number(a.seq) - Number(b.seq))) if (cand.size < scan) cand.set(Number(x.seq), x);
+      }
     }
     const after = Number((await this.db.prepare("SELECT v FROM sub_meta WHERE k = 'purge_after'").first<{ v: string }>())?.v ?? 0) || 0;
     const winLimit = scan - cand.size;
     const win = winLimit > 0
-      ? (await this.db.prepare("SELECT seq FROM sub_queue WHERE state = 'queued' AND seq > ? ORDER BY seq LIMIT ?")
-        .bind(after, winLimit).all<{ seq: number }>()).results.map((x) => Number(x.seq))
+      ? (await this.db.prepare(
+        `SELECT q.seq FROM sub_queue q CROSS JOIN sub_receipts r ON r.seq = q.seq
+         WHERE q.state = 'queued' AND q.seq > ? AND r.received_at <= ? ORDER BY q.seq LIMIT ?`,
+      ).bind(after, seenBy, winLimit).all<{ seq: number }>()).results.map((x) => Number(x.seq))
       : [];
-    for (let i = 0; i < win.length; i += 500) {
-      const r = await this.db.prepare(
-        `SELECT ${META} FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq JOIN main_files m ON m.path = r.path
-           AND m.load_gen = (SELECT load_gen FROM main_sync WHERE k = 1)
-         WHERE q.seq IN (SELECT value FROM json_each(?)) AND ${ELIG}`,
-      ).bind(JSON.stringify(win.slice(i, i + 500))).all<Meta>();
-      for (const x of r.results) cand.set(Number(x.seq), x);
-    }
+    for (let i = 0; i < win.length; i += 500) for (const x of await bySeq(win.slice(i, i + 500))) cand.set(Number(x.seq), x);
     const all = [...cand.values()].sort((a, b) => Number(a.seq) - Number(b.seq));
-    // a proof that differs from main's, of known length on both sides: its body is needed
-    const needsBody = (h: Meta) => h.path.startsWith("proofs/") && h.main_blob !== h.git_blob && h.norm_len !== null && h.size !== null;
+    // a proof that differs from main's, of known length on both sides, and whose bytes fit in a call's budget (a larger
+    // one is left alone: never read, never a stop): its body is needed
+    const needsBody = (h: Meta) => h.path.startsWith("proofs/") && h.main_blob !== h.git_blob && h.norm_len !== null && h.size !== null && Number(h.size) <= maxBytes;
+    const sure = (h: Meta) => h.main_blob === h.git_blob || !h.path.startsWith("proofs/");
     const at = o.commit ? ` (main at ${o.commit.slice(0, 12)})` : "";
     const dead: { seq: number; code: OnMainReason; reason: string }[] = [];
     const lens = new Map<number, number>();
@@ -941,14 +962,18 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     for (let k = 0; k < all.length; k++) {
       const h = all[k], seq = Number(h.seq);
       if (dead.length >= limit) { stopBefore = seq; break; }
-      if (h.main_blob === h.git_blob || !h.path.startsWith("proofs/")) {
+      if (sure(h)) {
         dead.push({ seq, code: "already_on_main", reason: `already_on_main: already on main: ${h.path}${at} (someone else's was merged first, or the same file); rejected before any check; take another problem` });
       } else if (needsBody(h)) {
         if (!lens.has(seq)) {
-          // the next bodies needed, from this one on: at most batchBytes a read (this one at least), maxBytes a call
+          // the next bodies needed, from this one on: at most batchBytes a read (this one at least), maxBytes a call, and
+          // no more than the rejections still allowed (those certain on the way, already_on_main, count) or 500 a read
           const take: number[] = [];
-          let sum = 0;
+          let sum = 0, certain = 0;
+          const rem = limit - dead.length;
           for (let j = k; j < all.length; j++) {
+            if (take.length + certain >= rem || take.length >= 500) break;
+            if (sure(all[j])) { certain++; continue; }
             if (!needsBody(all[j])) continue;
             const sz = Number(all[j].size);
             if (take.length && (sum + sz > batchBytes)) break;

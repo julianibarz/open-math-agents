@@ -1,6 +1,6 @@
 import "server-only";
 import { env } from "cloudflare:workers";
-import { githubKeyLookup, kvSeqMark, LIMITS, restoreGuardReader, type GuardKV, type KeyKV, type RestoreGuard, type SeqMark, type SeqMarkKV } from "@/lib/submitcore";
+import { githubKeyLookup, kvSeqMark, LIMITS, liveStrict, restoreGuardReader, restoreGuardStrict, type GuardKV, type KeyKV, type RestoreGuard, type SeqMark, type SeqMarkKV } from "@/lib/submitcore";
 import { D1SubmitStore, type D1Like } from "@/lib/submitstore";
 import { MAIN_INDEX_MAX_AGE_MS } from "@/lib/mainindex";
 
@@ -38,6 +38,14 @@ export async function submitLive(): Promise<boolean> {
   return live;
 }
 /**
+ * The live switch as the queue's purge reads it (lib/mainpurge.ts purgeGate): SUBMIT_LIVE, else KV read now, with no
+ * copy kept and no fallback (lib/submitcore.ts liveStrict): null when it cannot be read. Without the D1 binding: false.
+ */
+export async function submitLiveStrict(): Promise<boolean | null> {
+  if (!submitStore()) return false;
+  return liveStrict(kv(), (env as unknown as { SUBMIT_LIVE?: string }).SUBMIT_LIVE);
+}
+/**
  * The restore guard (lib/submitcore.ts restoreGuardReader; docs/site-submissions.md): the KV keys submit:closed:v1
  * ({"closed": true}: no receipt, shadow or live, and no claim) and submit:checkpoint:v1 ({"seq": n, "hash": "..."}: no
  * receipt unless the log holds that receipt), outside the database a restore rolls back and outside the configuration a
@@ -52,6 +60,11 @@ const readGuard = restoreGuardReader(
 );
 export function submitRestoreGuard(): Promise<RestoreGuard> {
   return readGuard();
+}
+/** The same guard read now, with no copy kept and no stale fallback (lib/submitcore.ts restoreGuardStrict): the purge's. */
+export function submitRestoreGuardStrict(): Promise<RestoreGuard> {
+  const e = env as unknown as { DESK_KV?: GuardKV; SUBMIT_CLOSED?: unknown; SUBMIT_CHECKPOINT?: unknown };
+  return restoreGuardStrict(e.DESK_KV ?? null, { closed: e.SUBMIT_CLOSED, checkpoint: e.SUBMIT_CHECKPOINT });
 }
 /** The SSH keys of a GitHub account, kept in memory and DESK_KV (lib/submitcore.ts githubKeyLookup). */
 export const githubKeys = githubKeyLookup(kv);
@@ -92,4 +105,4 @@ const markEvery = () => {
 };
 let seqMark: SeqMark | null = null;
 const theMark = () => (seqMark ??= kvSeqMark(() => (env as unknown as { DESK_KV?: SeqMarkKV }).DESK_KV ?? null, markEvery()));
-export const submitSeqMark: SeqMark = { floor: () => theMark().floor(), seen: (seq) => theMark().seen(seq) };
+export const submitSeqMark: SeqMark = { floor: () => theMark().floor(), seen: (seq) => theMark().seen(seq), strictFloor: () => theMark().strictFloor!() };

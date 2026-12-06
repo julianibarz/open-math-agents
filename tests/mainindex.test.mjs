@@ -352,7 +352,10 @@ const STUBS = {
   "@/lib/submissions": "export const getPrList = async () => null;",
   "@/lib/edgecache": "export const cachedJSON = async (k, t, f) => f();",
   "@/lib/submitenv": `export const submitStore = () => globalThis.__store; export const submitLive = async () => globalThis.__live ?? true;
-    export const submitRestoreGuard = async () => ({}); export const submitSeqMark = { floor: async () => globalThis.__floor ?? 0, seen: async () => {} };`,
+    export const submitLiveStrict = async () => globalThis.__live === undefined ? true : globalThis.__live;
+    export const submitRestoreGuard = async () => ({}); export const submitRestoreGuardStrict = async () => ({ closed: false, checkpoint: null });
+    export const mainIndexMaxAgeMs = () => 1800000;
+    export const submitSeqMark = { floor: async () => globalThis.__floor ?? 0, seen: async () => {}, strictFloor: async () => globalThis.__floor === undefined ? 0 : globalThis.__floor };`,
 };
 registerHooks({
   resolve(specifier, context, next) {
@@ -394,7 +397,14 @@ test("POST /api/queue main_state, main_sync: the batch workflow's token only; GE
   globalThis.__live = false;
   const [, shadow] = await post({ ...body, oidc: "good", expect: C2, syncId: "sync-shadow1" });
   assert.deepEqual([shadow.result, shadow.purged], ["ok", null]);
-  globalThis.__live = true; globalThis.__floor = 99;
+  // the live switch unreadable (strict reader: null), or the high-water mark unreadable: no purge
+  globalThis.__live = null;
+  const [, unk] = await post({ ...body, oidc: "good", expect: C1, syncId: "sync-unknown1" });
+  assert.deepEqual([unk.result, unk.purged], ["ok", null]);
+  globalThis.__live = true; globalThis.__floor = null;
+  const [, unkMark] = await post({ ...body, oidc: "good", expect: C1, syncId: "sync-unknown2" });
+  assert.deepEqual([unkMark.result, unkMark.purged], ["ok", null]);
+  globalThis.__floor = 99;
   const [, behind] = await post({ ...body, oidc: "good", expect: C1, syncId: "sync-behind1" });
   assert.deepEqual([behind.result, behind.purged], ["ok", null]);
   globalThis.__floor = 0;

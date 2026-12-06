@@ -3,7 +3,7 @@ import { verifyWorkflowToken } from "@/lib/ghoidc";
 import { getPrList } from "@/lib/submissions";
 import { cachedJSON } from "@/lib/edgecache";
 import { EARLIEST_TTL, PATH_SHAPE_RE, HANDLE_RE, QUEUE_BODY_MAX, earliestCacheKey, earliestView, parseCredits, parseResults, readLimited, restoreGate } from "@/lib/submitcore";
-import { submitLive, submitRestoreGuard, submitSeqMark, submitStore } from "@/lib/submitenv";
+import { mainIndexMaxAgeMs, submitLive, submitLiveStrict, submitRestoreGuard, submitRestoreGuardStrict, submitSeqMark, submitStore } from "@/lib/submitenv";
 import { isShorter, MAIN_GEN_GUARD, mainStateAction, mainSyncAction, normLen } from "@/lib/mainindex";
 import { purgeAfterSync, purgeGate } from "@/lib/mainpurge";
 
@@ -119,10 +119,13 @@ async function post(req: Request) {
       // (whether or not the site is live: the index is main's, and only read by the door while it is fresh)
       // after the last chunk: the queue's purge (the receipts at this chunk's added paths, none for a full load, and a
       // window of the rest), only while the site is live and its receipt log whole (a restored D1 shows receipts that
-      // landed after its snapshot as queued: never purged); any doubt, no purge
-      const whole = purgeGate({ store, live: submitLive, guard: submitRestoreGuard, seqMark: submitSeqMark, restoreGate });
+      // landed after its snapshot as queued: never purged), each read afresh (strict readers: unreadable is not absent);
+      // any doubt, no purge. Only on an index observed at most 5 minutes ago (or MAIN_INDEX_MAX_AGE_MS if shorter), and
+      // only receipts received by then
+      const whole = purgeGate({ store, live: submitLiveStrict, guard: submitRestoreGuardStrict, seqMark: submitSeqMark, restoreGate });
       const r = await mainSyncAction(store, b, now,
-        (m) => purgeAfterSync(store, { commit: m.commit, paths: m.base === null ? [] : m.added.map((a) => a.path) }, now, { normLen, isShorter, guard: MAIN_GEN_GUARD }, whole));
+        (m) => purgeAfterSync(store, { commit: m.commit, paths: m.base === null ? [] : m.added.map((a) => a.path) }, now,
+          { normLen, isShorter, guard: MAIN_GEN_GUARD, maxAgeMs: mainIndexMaxAgeMs() }, whole));
       return json(r.body, r.status);
     }
     default:
