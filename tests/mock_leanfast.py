@@ -17,7 +17,8 @@ result, default 6), onpost (a bash command run once, at the next POST), noid ("n
 then answer 202 without a batch_id), made503 ("n": the next n POSTs make their batch, then answer 503, as a proxy
 whose upstream answer was lost), dup503 ("n": the next n POSTs of a client_batch_id that has a batch answer 503),
 capdelays (seconds, one a line, each taken by one capacity call before it answers), body413 ("n": the next n POSTs
-answer 413 before the signature is checked, as lts-api's read_body for a body it could not read whole).
+answer 413 before the signature is checked, as lts-api's read_body for a body it could not read whole), lost503 ("n": the
+next n POSTs answer 503 and make no batch, as a proxy that never reached lts-api).
 Verdicts by content: rejectme -> rejected (a Lean error line in the log), slowpoke -> fault timed_out in phase lean,
 slowbuild -> fault timed_out in phase build, flaky -> fault, lintbad -> fault "lint: ...", noparity -> accepted without
 the parity fields, sorrywarn -> accepted with a sorry warning in its log, silent -> accepted but no job event (only GET
@@ -227,6 +228,8 @@ class H(BaseHTTPRequestHandler):
         if hook is not None:   # a test's hook, run once at the next POST (e.g. main moves while the files are checked)
             os.remove(os.path.join(D, "onpost"))
             subprocess.run(["bash", "-c", hook], check=False)
+        if take("lost503"):   # the request never reached the server: no batch made
+            return self.send(503, {"error": "mock: upstream unreachable"})
         if read("down", None) is not None:
             return self.send(503, {"error": "mock: down"})
         if not take("fullskip") and take("full"):

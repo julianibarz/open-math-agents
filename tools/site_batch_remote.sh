@@ -91,10 +91,12 @@ r_backoff=0; r_unsent=0; r_amb=0; r_silent=0; r_limit=120; r_room=""; r_hold=0; 
 r_try=1800; r_tail=0
 # r_budget <seconds>: <seconds> cut at the time left (the run's deadline less SITE_REMOTE_TAIL, r_tail: the tail is
 # never spent on a request; while remote_checks waits for verdicts, also its SITE_REMOTE_WAIT_MAX, r_until); 0 or less:
-# the budget is spent
+# the budget is spent. The deadline's second counts as time_left (tools/site_batch.sh) counts it (now + x <= deadline:
+# its last second still had), so the budget is spent exactly when time_left "$r_tail" fails, never a second before it
+# (the main loop and r_poll then never go round once more with no budget)
 r_budget() {
   local b=$1 now; now=$(date +%s)
-  (( deadline > 0 && deadline - r_tail - now < b )) && b=$(( deadline - r_tail - now ))
+  (( deadline > 0 && deadline - r_tail - now + 1 < b )) && b=$(( deadline - r_tail - now + 1 ))
   (( r_until > 0 && r_until - now < b )) && b=$(( r_until - now ))
   echo "$b"
 }
@@ -190,7 +192,7 @@ r_cap() {
 
 # r_post <base> <client batch id> <index>...: one POST (retried with the same client_batch_id on no answer or a server
 # error: never queued twice); sets r_st (HTTP status), r_bid, r_ra (Retry-After, clamped), r_out, r_amb (1: a try of
-# this client_batch_id may have made a batch without saying so: RAMB). Its client_batch_id stays pending
+# this client_batch_id may have made a batch without saying so: RAMB, until its entry ends). Its client_batch_id stays pending
 # ($BC/remote.pending) unless the server refused it outright (r_refused); a batch id is registered and the entry ended
 # by the caller (r_submit), never here
 r_post() {
@@ -227,7 +229,7 @@ r_post() {
        (( r_until == 0 || $(date +%s) + 5 * t < r_until )); then sleep $(( 5 * t )); continue; fi
     # (a refusal that made nothing: no longer pending. A 200/202: the caller registers its batch id first. No answer, a
     # 5xx, any other answer: kept, r_recover)
-    r_refused "$r_st" "$r_amb" && r_pending_end "$cbid"
+    r_refused "$r_st" "$r_amb" && { r_pending_end "$cbid"; r_amb=0; }
     return 0
   done
 }
@@ -240,7 +242,11 @@ r_post() {
 r_refused() {
   case $1 in 400|429) return 0 ;; 401|413) (( $2 == 0 )) ;; *) return 1 ;; esac
 }
-r_pending_end() {  # <client batch id>: dropped from $BC/remote.pending
+# r_pending_end <client batch id>: dropped from $BC/remote.pending, and no longer ambiguous (RAMB): its entry ends
+# only when the server named its batch or refused it so that it made none (a 429: the id was looked up and found
+# unused), so a later POST of the same id (a 429's part sent again) starts afresh: a 413 to it is the body's, split
+r_pending_end() {
+  unset "RAMB[$1]"
   [[ -s $BC/remote.pending ]] || return 0
   awk -F '\t' -v c="$1" '$1 != c' "$BC/remote.pending" > "$BC/remote.pending.tmp" && mv -f "$BC/remote.pending.tmp" "$BC/remote.pending"
 }
@@ -627,14 +633,15 @@ r_wave() {
   land_accepted; report_wave; defer_dependents; r_last_wave=$(date +%s); r_wave_unl=$(r_unlanded)
 }
 # r_nap: nothing in flight and files waiting (for room, a Retry-After): a pause until the next capacity call
-# (SITE_REMOTE_ROOM_SECONDS, or the Retry-After), never past the next wave's time, the end of the wait for verdicts or
+# (SITE_REMOTE_ROOM_SECONDS; a 429's Retry-After instead while one holds, longer or shorter: one pause, r_submit sends
+# nothing before it), never past the next wave's time, the end of the wait for verdicts or
 # room (SITE_REMOTE_WAIT_MAX: r_until) or the deadline less the tail (r_budget); none at all once that is spent (the
 # main loop ends the wait)
 r_nap() {
   local now s d; now=$(date +%s); s=$r_roomwait
   d=$(r_budget 86400); (( d >= 1 )) || return 0
+  (( r_hold > now )) && s=$(( r_hold - now ))
   (( d < s )) && s=$d
-  (( r_hold > now && r_hold - now < s )) && s=$(( r_hold - now ))
   if [[ $r_acc == land ]] && (( $(r_unlanded) > 0 )); then d=$(( r_last_wave + r_wave_s - now )); (( d < s )) && s=$d; fi
   (( s < 1 )) && s=1
   sleep "$s"
