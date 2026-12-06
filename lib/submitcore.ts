@@ -571,7 +571,7 @@ export type MainView = {
 /** The door's reader of main: one snapshot for these paths (null: no usable index). */
 export type MainReader = (paths: string[]) => Promise<MainView | null>;
 /** The reasons a file on main cannot land, at the door (onMainRefusals) and in the queue's purge after a main sync
- * (lib/submitstore.ts purgeDead): the same two codes, the batch job's "already on main" and "already proved". */
+ * (lib/submitstore.ts purgeCandidates, confirmed by the batch job: purgeConfirm): the same two codes, the batch job's "already on main" and "already proved". */
 export type OnMainReason = "already_on_main" | "not_shorter";
 /**
  * The files of a submission that cannot land because their path is on main (as ONE snapshot of the index says), each
@@ -892,19 +892,30 @@ export interface QueueStore {
   owed(now: Date, limit: number): Promise<CreditReceipt[]>;
   receiptForCredit(seq: number): Promise<CreditReceipt | null>;
   counts(): Promise<Record<string, number>>;
-  /** After a main sync: queued receipts that can no longer land (their path on main, a proof not shorter) rejected
-   * before any claim, a bounded number a call (lib/submitstore.ts purgeDead; lib/mainpurge.ts). */
-  purgeDead?(now: Date, o: {
-    normLen: (src: string) => number; shorter: (cur: number, next: number) => boolean; guard: string;
-    paths?: string[]; commit?: string; limit?: number; scan?: number; maxBytes?: number; batchBytes?: number; maxAgeMs?: number;
-  }): Promise<PurgeResult>;
+  /**
+   * The queue's purge, JOB-CONFIRMED (lib/mainpurge.ts; app/api/queue purge_candidates / purge_confirm): the site only
+   * OFFERS candidates its copy of main says can no longer land (purgeCandidates: bounded, nothing written but the
+   * sweep's cursor); the batch job judges each against main as it fetched it itself, as it judges a claimed file, and
+   * sends back those it confirms (purgeConfirm), which are rejected only if still never claimed (lib/submitstore.ts).
+   */
+  purgeCandidates?(now: Date, o: {
+    normLen: (src: string) => number; shorter: (cur: number, next: number) => boolean;
+    paths?: string[]; limit?: number; scan?: number; maxBytes?: number; batchBytes?: number; maxAgeMs?: number;
+  }): Promise<PurgeOffer>;
+  purgeConfirm?(now: Date, o: { commit: string; observedAt: string; items: PurgeConfirmItem[] }): Promise<PurgeConfirmResult>;
 }
-/** cursor: the sweep's next start (null: not read, skipped); bytes: the proof bodies read; skipped: no_index (none
- * usable), index_moved (not the sync's commit); indexChanged: the index moved before the writes, nothing written. */
-export type PurgeResult = {
-  rejected: { seq: number; reason: string }[]; already_on_main: number; not_shorter: number; scanned: number; cursor: number | null; bytes: number;
-  skipped?: string; indexChanged?: boolean;
-};
+/**
+ * A purge candidate as offered to the batch job: the receipt, its path and git blob, its reason on the site's copy of
+ * main (a guess the job never takes on trust) and, for a proof that differs from that copy's, its length for the
+ * shortest-proof rule (normLen, tools/prooflen.py's measure, from the bytes the site holds; null otherwise).
+ */
+export type PurgeCandidate = { seq: number; path: string; gitBlob: string; normLen: number | null; reason: OnMainReason };
+/** cursor: the sweep's next start (null: not read); bytes: the proof bodies read; skipped: no_index (no usable index). */
+export type PurgeOffer = { candidates: PurgeCandidate[]; commit: string | null; scanned: number; cursor: number | null; bytes: number; skipped?: string };
+/** A receipt the batch job confirmed on its own main (commit): already_on_main, or not_shorter with both lengths
+ * (len: the candidate's, as offered; mainLen: main's proof, measured by the job with tools/prooflen.py). */
+export type PurgeConfirmItem = { seq: number; path: string; reason: OnMainReason; len?: number; mainLen?: number };
+export type PurgeConfirmResult = { rejected: { seq: number; reason: OnMainReason }[]; already_on_main: number; not_shorter: number };
 /**
  * GET /api/queue?view=earliest: for each file, the earliest receipt not yet landed or rejected from another author (the
  * filing order the batch jobs keep); without an author (by=), the earliest and, as "other", the earliest from a handle
@@ -987,7 +998,7 @@ export const PROTOCOL = {
   sign: `ssh-keygen -Y sign -f <a key on https://github.com/<handle>.keys> -n ${NAMESPACE} manifest  (Ed25519, ECDSA or RSA with SHA-2; not sk- security keys)`,
   post: "POST /api/submit with JSON {manifest, signature (the armored text), files: {<path>: <UTF-8 content>}}",
   receipts: "GET /api/receipts?after=<seq>&limit=<n>: each receipt's line and SHA-256; each line names the hash before it",
-  rejected: "files not receipted, each with a reason: already_received (your own live receipt of these bytes at this path, queued or landed); identical_to_an_earlier_receipt (another author's, landed: taken for good); identical_to_a_queued_receipt (another author's, still queued: not taken yet; send it again later, and it is receipted if theirs is rejected); already_on_main (main has this path, as the site's copy of main's index says: these same bytes, or a statement or reduction, which is never replaced; take another problem); not_shorter (main has a proof at this path and yours is not at least 5% and 20 characters shorter, comments and spaces not counted, tools/prooflen.py: the batch job's shortest-proof rule; take another problem). Only refused when the site's index of main is recent; otherwise the batch job decides, as before. With either of these two, the answer carries mainCommit: the commit of main they were decided on (if main has moved past it and no longer has the file, or a shorter proof of yours than main's now, send it by pull request)",
+  rejected: "files not receipted, each with a reason: already_received (your own live receipt of these bytes at this path, queued or landed); identical_to_an_earlier_receipt (another author's, landed: taken for good); identical_to_a_queued_receipt (another author's, still queued: not taken yet; send it again later, and it is receipted if theirs is rejected); already_on_main (main has this path, as the site's copy of main's index says: these same bytes, or a statement or reduction, which is never replaced; take another problem); not_shorter (main has a proof at this path and yours is not at least 5% and 20 characters shorter, comments and spaces not counted, tools/prooflen.py: the batch job's shortest-proof rule; take another problem). Only refused when the site's index of main is recent; otherwise the batch job decides, as before. With either of these two, the answer carries mainCommit: the commit of main they were decided on (if main has moved past it and no longer has the file, or a shorter proof of yours than main's now, send it by pull request). Both are advisory: nothing is stored for them, and tools/oma.sh drops such a file only when upstream main, fetched after this answer, confirms it",
   status: "GET /api/submissions/<id> (or /r/<seq>): the signed manifest and its signature (check them with ssh-keygen -Y verify; the SHA-256 of the signature's decoded bytes is each receipt's sig digest) and each receipt's state once live: queued, landed (with the commit on main) or rejected (with the reason)",
   limits: { ...LIMITS, bodyBytes: SUBMIT_BODY_MAX },
   paths: PATH_RE.source,

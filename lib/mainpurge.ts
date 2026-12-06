@@ -1,66 +1,115 @@
 /**
- * The queue's purge after a main sync (POST /api/queue {action: "main_sync"}, app/api/queue/route.ts): once the store
- * has taken the last chunk of a sync (mainSync "ok", no more chunks to come: lib/mainindex.ts mainSyncAction's `after`),
- * queued receipts that can no longer land are rejected before any claim (lib/submitstore.ts purgeDead: their path on
- * main, or a proof not shorter than main's). A bounded number a sync; the rest at the next. FAIL OPEN: a purge that
- * fails (D1 busy, main_files unreadable) leaves the queue as it was and never fails the sync; the batch job checks
- * everything it claims anyway.
+ * The queue's purge, JOB-CONFIRMED: queued receipts that can no longer land (their path on main, a proof not shorter
+ * than main's) rejected before any claim, so they cost no claim slot and none of the batch job's checks. The site never
+ * rejects a receipt on its own copy of main (main_files, lib/mainindex.ts): that copy may lag main (an upstream revert or
+ * a lengthened proof leaves no trace in it until the next sync). Instead, two calls of the batch job (tools/site_batch.sh
+ * --main-sync, in the background, never in a claim's way), POST /api/queue:
+ *   purge_candidates {paths?}: the site OFFERS a bounded list of candidates from its copy of main (lib/submitstore.ts
+ *     purgeCandidates: seq, path, gitBlob, the candidate's normLen for a proof that differs, the reason it guesses);
+ *   purge_confirm {commit, observedAt, confirmed: [{seq, path, reason, len?, mainLen?}]}: the job sends back those it
+ *     CONFIRMED against main as it fetched it itself after the offer (commit, fetched at observedAt): the path on that
+ *     tree with the same blob, or a statement or reduction there (already_on_main), or a proof there that the candidate
+ *     is not shorter than (not_shorter: main's length measured by the job with tools/prooflen.py, the shortest-proof
+ *     rule). The site rejects each only if it is still as it was offered (queued, never claimed: purgeConfirm).
+ * That is the batch job's own judgement on its own fetched main, the one it makes on every file it claims; anything it
+ * cannot confirm (its fetch failed, a blob it cannot read) is not purged, and stays queued for a claim to decide.
  *
  * Only while the site is live and its receipt log whole (`gate`: the live switch, the restore guard open, D1's last
  * receipt at or past the high-water mark, each read afresh by a strict reader that tells "read, absent" from "could not
  * be read": submitLiveStrict, submitRestoreGuardStrict, submitSeqMark.strictFloor): after a restore of D1, receipts that
- * landed after the snapshot read as queued again, and must be left to the batch job's "landed earlier". A gate that is
- * closed, or that cannot be read: no purge (null).
+ * landed after the snapshot read as queued again (their own bytes on main), and must be left to the batch job's "landed
+ * earlier". A gate that is closed, or that cannot be read: nothing offered, nothing rejected.
  *
- * Only on a recent index, and only receipts received by the time main was observed: the snapshot must be at most
- * PURGE_MAX_AGE_MS old (or the operator's MAIN_INDEX_MAX_AGE_MS if shorter), and a receipt received after its
- * observedAt is never judged on it (main may have moved since: a path removed or a proof lengthened would make that
- * receipt valid). What remains, a path on main when observed and reverted later, for a receipt received before the
- * observation, is the judgement the batch job itself makes on the main it fetched.
- *
- * The rule is injected (lib/mainindex.ts normLen and isShorter, the length and the comparison tools/prooflen.py makes,
- * and MAIN_GEN_GUARD, the condition every write carries) so this file depends on nothing but the store's types. The
- * route's main_sync case:
- *   mainSyncAction(store, b, now, (r) => purgeAfterSync(store, { commit: r.commit, paths: r.base === null ? [] : r.added.map((a) => a.path) },
- *     now, { normLen, isShorter, guard: MAIN_GEN_GUARD, maxAgeMs: mainIndexMaxAgeMs() }, gate))
- * which answers `purged` with the rest. (A full load, base null, names no paths: the window sweep alone, bounded.)
+ * Candidates only from a recent copy (at most PURGE_MAX_AGE_MS old, or the operator's MAIN_INDEX_MAX_AGE_MS if shorter),
+ * and only receipts received by the time main was observed; a confirmation only of receipts received by the job's own
+ * observation of main. FAIL OPEN everywhere: a call that fails leaves the queue as it was.
  */
-import type { PurgeResult, QueueStore, RestoreGuard, SeqMark, SubmitStore } from "@/lib/submitcore";
+import type { PurgeConfirmItem, QueueStore, RestoreGuard, SeqMark, SubmitStore } from "@/lib/submitcore";
 
-/** At most this many rejections, this many candidates read (paths and window together), this many bytes of proof
- * bodies a call and this many a read (D1: one transaction for the writes; the Worker's memory for the reads). */
+/** At most this many candidates offered (and confirmations taken) a call, this many receipts examined (paths and window
+ * together), this many bytes of proof bodies a call and this many a read (D1; the Worker's memory). */
 export const PURGE_LIMIT = 200, PURGE_SCAN = 2000, PURGE_MAX_BYTES = 8_000_000, PURGE_BATCH_BYTES = 2_000_000;
-/** The oldest index (from main's observation) the purge acts on. */
+/** At most this many paths a purge_candidates call names (the job's last sync's added paths). */
+export const PURGE_PATHS_MAX = 500;
+/** The oldest copy of main (from its observation) the site offers candidates from. */
 export const PURGE_MAX_AGE_MS = 5 * 60_000;
 /** The purge's freshness: PURGE_MAX_AGE_MS, or the operator's MAIN_INDEX_MAX_AGE_MS (lib/submitenv.ts) when shorter. */
 export function purgeMaxAgeMs(override?: number): number {
   return typeof override === "number" && Number.isFinite(override) && override > 0 ? Math.min(override, PURGE_MAX_AGE_MS) : PURGE_MAX_AGE_MS;
 }
+const PATH_RE = /^(proofs|reductions|statements)\/[A-Za-z0-9_.'-]+\.lean$/;
+type Rule = { normLen: (src: string) => number; isShorter: (cur: number, next: number) => boolean; maxAgeMs?: number };
+type Answer = { status: number; body: Record<string, unknown> };
+const errorOf = (e: unknown) => String(e instanceof Error ? e.message : e).slice(0, 200);
 
-export async function purgeAfterSync(
-  store: QueueStore, sync: { commit: string; paths: string[] }, now: Date,
-  rule: { normLen: (src: string) => number; isShorter: (cur: number, next: number) => boolean; guard: string; maxAgeMs?: number },
-  gate: () => Promise<boolean> = async () => false,
-): Promise<PurgeResult | { error: string } | null> {
-  if (!store.purgeDead) return null;
-  try { if (!(await gate())) return null; } catch { return null; }   // (fail safe: no purge)
+/** purge_candidates {paths?}: {ok, candidates, commit, scanned, cursor, bytes, skipped?}; the gate closed: skipped "closed". */
+export async function purgeCandidatesAction(
+  store: QueueStore, b: Record<string, unknown>, now: Date, rule: Rule, gate: () => Promise<boolean> = async () => false,
+): Promise<Answer> {
+  const paths = b.paths ?? [];
+  if (!Array.isArray(paths) || paths.length > PURGE_PATHS_MAX || !paths.every((p) => typeof p === "string" && PATH_RE.test(p))) {
+    return { status: 400, body: { error: "bad_request", hint: `paths: at most ${PURGE_PATHS_MAX} paths of statements/, reductions/ or proofs/` } };
+  }
+  if (!store.purgeCandidates || !store.purgeConfirm) return { status: 200, body: { ok: true, candidates: [], skipped: "unsupported" } };
+  try { if (!(await gate())) return { status: 200, body: { ok: true, candidates: [], skipped: "closed" } }; } catch { return { status: 200, body: { ok: true, candidates: [], skipped: "closed" } }; }
   try {
-    return await store.purgeDead(now, {
-      normLen: rule.normLen, shorter: rule.isShorter, guard: rule.guard, commit: sync.commit, paths: sync.paths,
+    const r = await store.purgeCandidates(now, {
+      normLen: rule.normLen, shorter: rule.isShorter, paths: paths as string[],
       limit: PURGE_LIMIT, scan: PURGE_SCAN, maxBytes: PURGE_MAX_BYTES, batchBytes: PURGE_BATCH_BYTES, maxAgeMs: purgeMaxAgeMs(rule.maxAgeMs),
     });
+    return { status: 200, body: { ok: true, ...r } };
   } catch (e) {
-    return { error: String(e instanceof Error ? e.message : e).slice(0, 200) };
+    return { status: 200, body: { ok: true, candidates: [], skipped: "failed", error: errorOf(e) } };
   }
 }
 
 /**
- * The purge's gate (the route's, injected for the same reason as the rule): true only when the live switch reads true,
- * the restore guard reads open (lib/submitcore.ts restoreGate answers null; an unreadable guard is closed) and D1's last
- * receipt is at or past the receipt log's high-water mark. Strict readers only (lib/submitenv.ts submitLiveStrict,
- * submitRestoreGuardStrict, submitSeqMark.strictFloor): each answers what KV holds now, null when it cannot be read; a
- * reader that answers null, anything but a whole number for the mark, a mark without strictFloor, or a read that throws:
- * false.
+ * The confirmations, as the job sends them: each {seq, path, reason}, and for not_shorter both lengths (whole numbers)
+ * with the candidate's not shorter than main's (isShorter: the rule the job applied). Anything malformed: null.
+ */
+export function parseConfirmed(v: unknown, isShorter: Rule["isShorter"]): PurgeConfirmItem[] | null {
+  if (!Array.isArray(v) || v.length > PURGE_LIMIT) return null;
+  const out: PurgeConfirmItem[] = [];
+  const seen = new Set<number>();
+  const len = (x: unknown) => Number.isSafeInteger(x) && (x as number) >= 0;
+  for (const x of v as Record<string, unknown>[]) {
+    if (!x || typeof x !== "object" || !Number.isSafeInteger(x.seq) || (x.seq as number) <= 0 || seen.has(x.seq as number)) return null;
+    if (typeof x.path !== "string" || !PATH_RE.test(x.path)) return null;
+    if (x.reason === "already_on_main") out.push({ seq: x.seq as number, path: x.path, reason: "already_on_main" });
+    else if (x.reason === "not_shorter" && x.path.startsWith("proofs/") && len(x.len) && len(x.mainLen) && !isShorter(x.mainLen as number, x.len as number)) {
+      out.push({ seq: x.seq as number, path: x.path, reason: "not_shorter", len: x.len as number, mainLen: x.mainLen as number });
+    } else return null;
+    seen.add(x.seq as number);
+  }
+  return out;
+}
+
+/** purge_confirm {commit, observedAt, confirmed}: {ok, rejected, already_on_main, not_shorter}; the gate closed: skipped. */
+export async function purgeConfirmAction(
+  store: QueueStore, b: Record<string, unknown>, now: Date, rule: Pick<Rule, "isShorter">, gate: () => Promise<boolean> = async () => false,
+): Promise<Answer> {
+  const items = parseConfirmed(b.confirmed, rule.isShorter);
+  const observed = typeof b.observedAt === "string" ? Date.parse(b.observedAt) : NaN;
+  if (typeof b.commit !== "string" || !/^[0-9a-f]{40}$/.test(b.commit) || !Number.isFinite(observed) || !items) {
+    return { status: 400, body: { error: "bad_request", hint: `commit (40 hex), observedAt (ISO time), confirmed: at most ${PURGE_LIMIT} [{seq, path, reason: already_on_main | not_shorter, len?, mainLen?}]` } };
+  }
+  const none = (skipped: string, extra: Record<string, unknown> = {}) => ({ status: 200, body: { ok: true, rejected: [], already_on_main: 0, not_shorter: 0, skipped, ...extra } });
+  if (!store.purgeConfirm) return none("unsupported");
+  try { if (!(await gate())) return none("closed"); } catch { return none("closed"); }
+  try {
+    const r = await store.purgeConfirm(now, { commit: b.commit, observedAt: new Date(observed).toISOString(), items });
+    return { status: 200, body: { ok: true, ...r } };
+  } catch (e) {
+    return none("failed", { error: errorOf(e) });
+  }
+}
+
+/**
+ * The purge's gate (the route's, injected): true only when the live switch reads true, the restore guard reads open
+ * (lib/submitcore.ts restoreGate answers null; an unreadable guard is closed) and D1's last receipt is at or past the
+ * receipt log's high-water mark. Strict readers only (lib/submitenv.ts submitLiveStrict, submitRestoreGuardStrict,
+ * submitSeqMark.strictFloor): each answers what KV holds now, null when it cannot be read; a reader that answers null,
+ * anything but a whole number for the mark, a mark without strictFloor, or a read that throws: false.
  */
 export function purgeGate(d: {
   store: Pick<SubmitStore, "head" | "receiptHash">; live: () => Promise<boolean | null>; guard: () => Promise<RestoreGuard>; seqMark: SeqMark;

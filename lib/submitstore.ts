@@ -5,7 +5,7 @@
  */
 import type { MainFile, MainIndexStore, MainInvalidateRequest, MainSnapshot, MainSyncRequest, MainSyncResult, MainSyncState } from "@/lib/mainindex";
 import type {
-  Blob, CommitLimits, CommitResult, CreditReceipt, CreditState, Hold, MainGuard, OnMainReason, PurgeResult, QueueFile, QueueResult, QueueStore, Receipt, ReserveLimits, ReserveResult,
+  Blob, CommitLimits, CommitResult, CreditReceipt, CreditState, Hold, MainGuard, PurgeCandidate, PurgeConfirmItem, PurgeConfirmResult, PurgeOffer, QueueFile, QueueResult, QueueStore, Receipt, ReserveLimits, ReserveResult,
   SubmissionRow, SubmitStore,
 } from "@/lib/submitcore";
 
@@ -205,10 +205,18 @@ export const KEEP_RECENT_HOURS = 24, CLAIM_SHARE = 0.25, CLAIM_SHARE_MIN = 10, C
 /** Columns added to sub_keeps after it was first created (init adds those missing, e.g. on staging). */
 const KEEP_COLUMNS: [string, string][] = [["kept", "INTEGER NOT NULL DEFAULT 0"], ["lone_since", "TEXT"], ["lone_at", "TEXT"], ["first_at", "TEXT"]];
 const COUNTS_TTL_MS = 60_000;
-/** The purge after a main sync (purgeDead): the newest receipts of each added path it reads (older ones: the sweep). */
+/** The purge's candidates (purgeCandidates): the newest receipts of each path named that it reads (older ones: the sweep). */
 const PURGE_PER_PATH = 16;
 /** The oldest index the purge acts on by default (lib/mainpurge.ts PURGE_MAX_AGE_MS, which the route passes). */
 const PURGE_MAX_AGE_MS = 5 * 60_000;
+/** The purge's candidates and confirmations (purgeCandidates, purgeConfirm): receipts that nothing but their bytes decides
+ * (queued, never claimed, lapsed, tried, deferred or kept), and a statement or reduction only once no other receipt of
+ * its submission is waiting (queued, claimed, quarantined: a proof filed with it needs it). q: sub_queue, r: sub_receipts. */
+const PURGE_ELIG = `q.state = 'queued' AND q.attempts = 0 AND q.reason IS NULL AND q.retry_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM sub_claim_files cf WHERE cf.seq = q.seq)
+  AND NOT EXISTS (SELECT 1 FROM sub_lapses l WHERE l.seq = q.seq) AND NOT EXISTS (SELECT 1 FROM sub_keeps k WHERE k.seq = q.seq)`;
+const PURGE_LONE = `(substr(r.path, 1, 7) = 'proofs/' OR NOT EXISTS (SELECT 1 FROM sub_queue o
+  WHERE o.submission = q.submission AND o.seq <> q.seq AND o.state NOT IN ('landed', 'rejected')))`;
 const changes = (out: unknown) => {
   const o = out as { meta?: { changes?: number }; changes?: number | bigint } | null;
   return Number(o?.meta?.changes ?? o?.changes ?? 0);
@@ -880,110 +888,106 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     ).bind(seq);
   }
   /**
-   * The purge after a main sync (POST /api/queue {action: "main_sync"}, once the store took the last chunk and the site
-   * is live with its receipt log whole: lib/mainpurge.ts): queued receipts that can no longer land are rejected here,
-   * before any claim, instead of costing a claim slot and the batch job's pre-checks only to be rejected there. The
-   * batch job's own rules (tools/site_batch.sh "before the checks", tools/batch_check.sh "Already on main?"), on the
-   * site's copy of main (main_files):
+   * The queue's purge, JOB-CONFIRMED (POST /api/queue purge_candidates then purge_confirm, from tools/site_batch.sh
+   * --main-sync; lib/mainpurge.ts). The site never rejects a receipt on its copy of main alone: it OFFERS candidates
+   * (here), the batch job judges each against main as it fetched it itself (the same judgement as a claim's "already
+   * on main" / "already proved", on its own tree), and only the receipts it confirms are rejected (purgeConfirm).
+   *
+   * purgeCandidates: queued receipts that the site's copy of main (main_files, one snapshot) says can no longer land:
    *   - a statements/ or reductions/ path on main, or any path whose bytes on main are the receipt's: already_on_main;
    *   - a proofs/ path on main whose proof is not at least 5% and 20 characters shorter than main's, comments and
-   *     spaces not counted (tools/prooflen.py, the same normalization as main_files.norm_len: o.normLen and the rule
-   *     o.shorter, lib/mainindex.ts normLen and isShorter, passed in): not_shorter.
-   * The same reasons as the door's refusals (receipt(): already_on_main, not_shorter), then the batch job's wording.
-   * A rejection here is the lane's (report, "rejected"): state rejected, the reason, its path claim given up (release),
-   * one transaction per call; no credit (nothing landed) and no attempt counted. The batch job stays the authority: it
-   * still checks everything it claims. FAIL OPEN, a receipt is left queued whenever this is not sure:
-   *   - the index: one snapshot first (store.mainSnapshot: none, a sync in progress, stale, or another commit than the
-   *     sync's o.commit: nothing done), and every write guarded by its generation (o.guard, lib/mainindex.ts
-   *     MAIN_GEN_GUARD): if the index moved after it was read, nothing is written (indexChanged);
-   *   - only state 'queued', and never a receipt that any claim ever held (sub_claim_files) or whose lease ever lapsed
-   *     (sub_lapses), whatever its bytes: its own landing may be on main (a reply lost after the push, a lapsed claim,
-   *     a released quarantine), which only the batch job's "landed earlier" recognises and credits. In SQL, in the
-   *     candidates' read (their bodies are never read) and again in each UPDATE (a claim meanwhile: left to it);
-   *   - a proof whose main length is unknown (norm_len NULL), or whose bytes the store does not hold, is left alone;
-   *   - a path not in the index is left as it is (a partial index only purges less); a main_files row is in the index
-   *     only when its load_gen is main_sync's (lib/mainindex.ts: rows of older loads keep provenance only).
-   * Bounded (D1, the Worker's memory): at most `scan` candidates a call, shared between the receipts at the paths this
-   * sync added (`paths`, the last chunk's; the newest few receipts of each path, the rest found by the sweep) and a
-   * window of queued receipts after a cursor kept in sub_meta ('purge_after'; back to the start at the end of the queue),
-   * read as metadata only (no bodies). The bodies are read only for proofs that differ from main's, in seq order, in
-   * batches of at most `batchBytes` and `maxBytes` a call, each measured and dropped. At most `limit` rejections a call.
-   * When the limit or the byte budget stops it, the cursor stays at the last window receipt decided (never moves back).
+   *     spaces not counted (o.normLen and o.shorter, lib/mainindex.ts normLen and isShorter): not_shorter; such a
+   *     candidate carries its own length (normLen), so the job need not read its bytes.
+   * Only receipts that nothing but their bytes decides (ELIG): state 'queued', never claimed (sub_claim_files), never
+   * lapsed (sub_lapses), never tried, deferred or kept (attempts, reason, retry_at, sub_keeps: receipts from before
+   * those tables); received by the time the copy of main was observed (received_at <= observedAt), on a copy at most
+   * maxAgeMs old (lib/mainpurge.ts PURGE_MAX_AGE_MS); and never a statement or reduction while another receipt of its
+   * submission is still queued, claimed or quarantined (LONE: a proof sent with it needs it, as filed with it, whoever's
+   * statement main has). A proof whose length on the copy is unknown, or whose bytes the store does not hold or are
+   * larger than the call's budget, is not offered. A path the copy does not list, or lists from another load, neither.
+   * Bounded (D1, the Worker's memory): at most `scan` receipts examined a call, shared between the receipts at `paths`
+   * (the newest PURGE_PER_PATH of each, by receipt number first, then by key) and a window of the queue after a cursor
+   * kept in sub_meta ('purge_after'), taken from the (state, seq) index alone, at most the rest of `scan` ids: the
+   * window stops at the first receipt received after the observation (receipt times never go back along the chain, so
+   * every later one is newer too) and the cursor then goes back to the start, never past it. Bodies are read only for
+   * proofs that differ from the copy's, in seq order, at most `batchBytes` a read and `maxBytes` a call. At most `limit`
+   * candidates a call; when the limit or the byte budget stops it, the cursor stays at the last window receipt decided.
    */
-  async purgeDead(now: Date, o: {
-    normLen: (src: string) => number; shorter: (cur: number, next: number) => boolean; guard: string;
-    paths?: string[]; commit?: string; limit?: number; scan?: number; maxBytes?: number; batchBytes?: number; maxAgeMs?: number;
-  }): Promise<PurgeResult> {
+  async purgeCandidates(now: Date, o: {
+    normLen: (src: string) => number; shorter: (cur: number, next: number) => boolean;
+    paths?: string[]; limit?: number; scan?: number; maxBytes?: number; batchBytes?: number; maxAgeMs?: number;
+  }): Promise<PurgeOffer> {
     await this.init();
     const limit = Math.max(1, o.limit ?? 200), scan = Math.max(1, o.scan ?? 2000);
     const maxBytes = Math.max(1, o.maxBytes ?? 8_000_000), batchBytes = Math.max(1, o.batchBytes ?? 2_000_000);
-    const empty = (skipped: string): PurgeResult => ({ rejected: [], already_on_main: 0, not_shorter: 0, scanned: 0, cursor: null, bytes: 0, skipped });
-    // a recent index only (lib/mainpurge.ts PURGE_MAX_AGE_MS: 5 minutes from main's observation, or less)
+    const empty = (skipped: string): PurgeOffer => ({ candidates: [], commit: null, scanned: 0, cursor: null, bytes: 0, skipped });
+    // a recent copy of main only (lib/mainpurge.ts PURGE_MAX_AGE_MS: 5 minutes from main's observation, or less)
     const snap = await this.mainSnapshot([], now, Math.max(1, o.maxAgeMs ?? PURGE_MAX_AGE_MS));
     if (!snap) return empty("no_index");
-    if (o.commit && snap.commit !== o.commit) return empty("index_moved");
-    const gen = snap.gen;
-    // only receipts received by the time main was observed (receipt times never go back along the chain, so these are
-    // a prefix of the queue by seq; the later ones wait for a later sync, the cursor never passes them)
     const observed = Date.parse(snap.observedAt);
     if (!Number.isFinite(observed)) return empty("no_index");
     const seenBy = new Date(observed).toISOString();
-    // (eligible: queued, never claimed, never lapsed, never tried or deferred or kept (a receipt from before
-    // sub_claim_files and sub_lapses may have been, with no row there); a statement's correlated q.seq)
-    const ELIG = `q.state = 'queued' AND q.attempts = 0 AND q.reason IS NULL AND q.retry_at IS NULL
-      AND NOT EXISTS (SELECT 1 FROM sub_claim_files cf WHERE cf.seq = q.seq)
-      AND NOT EXISTS (SELECT 1 FROM sub_lapses l WHERE l.seq = q.seq) AND NOT EXISTS (SELECT 1 FROM sub_keeps k WHERE k.seq = q.seq)`;
     const META = `q.seq, r.path, r.git_blob, r.sha256, m.blob AS main_blob, m.norm_len, (SELECT b.size FROM sub_blobs b WHERE b.sha256 = r.sha256) AS size`;
     type Meta = { seq: number; path: string; git_blob: string; sha256: string; main_blob: string; norm_len: number | null; size: number | null };
     // the candidates' metadata, by receipt number (primary keys only: sub_queue, sub_receipts, main_files by path)
     const bySeq = async (seqs: number[]) => (await this.db.prepare(
       `SELECT ${META} FROM json_each(?) s CROSS JOIN sub_queue q ON q.seq = s.value CROSS JOIN sub_receipts r ON r.seq = q.seq
          JOIN main_files m ON m.path = r.path AND m.load_gen = (SELECT load_gen FROM main_sync WHERE k = 1)
-       WHERE r.received_at <= ? AND ${ELIG}`,
+       WHERE r.received_at <= ? AND ${PURGE_ELIG} AND ${PURGE_LONE}`,
     ).bind(JSON.stringify(seqs), seenBy).all<Meta>()).results;
     const cand = new Map<number, Meta>();
+    let examined = 0;
     const paths = [...new Set(o.paths ?? [])];
-    for (let i = 0; i < paths.length && cand.size < scan; i += 500) {
+    for (let i = 0; i < paths.length && examined < scan; i += 500) {
       // first the receipt numbers: each path's newest PURGE_PER_PATH receipts (sub_receipts_path, a range per path from
       // json_each: rows read bounded by the paths, whatever else is queued); then those receipts by primary key
       const ids = (await this.db.prepare(
         `SELECT r.seq FROM json_each(?) p CROSS JOIN sub_receipts r INDEXED BY sub_receipts_path ON r.path = p.value
            AND r.seq >= COALESCE((SELECT x.seq FROM sub_receipts x INDEXED BY sub_receipts_path WHERE x.path = p.value ORDER BY x.seq DESC LIMIT 1 OFFSET ${PURGE_PER_PATH - 1}), 0)`,
-      ).bind(JSON.stringify(paths.slice(i, i + 500))).all<{ seq: number }>()).results.map((x) => Number(x.seq));
-      for (let j = 0; j < ids.length && cand.size < scan; j += 500) {
-        for (const x of (await bySeq(ids.slice(j, j + 500))).sort((a, b) => Number(a.seq) - Number(b.seq))) if (cand.size < scan) cand.set(Number(x.seq), x);
-      }
+      ).bind(JSON.stringify(paths.slice(i, i + 500))).all<{ seq: number }>()).results.map((x) => Number(x.seq)).sort((a, b) => a - b);
+      const take = ids.slice(0, scan - examined);
+      examined += take.length;
+      for (let j = 0; j < take.length; j += 500) for (const x of await bySeq(take.slice(j, j + 500))) cand.set(Number(x.seq), x);
     }
     const after = Number((await this.db.prepare("SELECT v FROM sub_meta WHERE k = 'purge_after'").first<{ v: string }>())?.v ?? 0) || 0;
-    const winLimit = scan - cand.size;
-    const win = winLimit > 0
-      ? (await this.db.prepare(
-        `SELECT q.seq FROM sub_queue q CROSS JOIN sub_receipts r ON r.seq = q.seq
-         WHERE q.state = 'queued' AND q.seq > ? AND r.received_at <= ? ORDER BY q.seq LIMIT ?`,
-      ).bind(after, seenBy, winLimit).all<{ seq: number }>()).results.map((x) => Number(x.seq))
-      : [];
-    for (let i = 0; i < win.length; i += 500) for (const x of await bySeq(win.slice(i, i + 500))) cand.set(Number(x.seq), x);
+    const winLimit = scan - examined;
+    let win: number[] = [], ended = false;
+    if (winLimit > 0) {
+      // the window: at most winLimit queue ids from the (state, seq) index, nothing else read; then their receipt times
+      // by primary key, and the window cut at the first received after the observation (the end of what this copy of
+      // main may judge: the cursor goes back to the start)
+      const ids = (await this.db.prepare(
+        "SELECT seq FROM sub_queue INDEXED BY sub_queue_state WHERE state = 'queued' AND seq > ? ORDER BY seq LIMIT ?",
+      ).bind(after, winLimit).all<{ seq: number }>()).results.map((x) => Number(x.seq));
+      ended = ids.length < winLimit;
+      const late = ids.length ? (await this.db.prepare(
+        "SELECT MIN(r.seq) AS seq FROM json_each(?) s CROSS JOIN sub_receipts r ON r.seq = s.value WHERE r.received_at > ?",
+      ).bind(JSON.stringify(ids), seenBy).first<{ seq: number | null }>())?.seq ?? null : null;
+      win = late === null ? ids : ids.filter((x) => x < Number(late));
+      if (late !== null) ended = true;
+      examined += ids.length;
+      for (let i = 0; i < win.length; i += 500) for (const x of await bySeq(win.slice(i, i + 500))) cand.set(Number(x.seq), x);
+    }
     const all = [...cand.values()].sort((a, b) => Number(a.seq) - Number(b.seq));
-    // a proof that differs from main's, of known length on both sides, and whose bytes fit in a call's budget (a larger
-    // one is left alone: never read, never a stop): its body is needed
+    // a proof that differs from the copy's, of known length on both sides, and whose bytes fit in a call's budget (a
+    // larger one is left alone: never read, never a stop): its body is needed
     const needsBody = (h: Meta) => h.path.startsWith("proofs/") && h.main_blob !== h.git_blob && h.norm_len !== null && h.size !== null && Number(h.size) <= maxBytes;
     const sure = (h: Meta) => h.main_blob === h.git_blob || !h.path.startsWith("proofs/");
-    const at = o.commit ? ` (main at ${o.commit.slice(0, 12)})` : "";
-    const dead: { seq: number; code: OnMainReason; reason: string }[] = [];
+    const out: PurgeCandidate[] = [];
     const lens = new Map<number, number>();
     let bytes = 0, stopBefore: number | null = null;
     for (let k = 0; k < all.length; k++) {
       const h = all[k], seq = Number(h.seq);
-      if (dead.length >= limit) { stopBefore = seq; break; }
+      if (out.length >= limit) { stopBefore = seq; break; }
       if (sure(h)) {
-        dead.push({ seq, code: "already_on_main", reason: `already_on_main: already on main: ${h.path}${at} (someone else's was merged first, or the same file); rejected before any check; take another problem` });
+        out.push({ seq, path: h.path, gitBlob: h.git_blob, normLen: null, reason: "already_on_main" });
       } else if (needsBody(h)) {
         if (!lens.has(seq)) {
           // the next bodies needed, from this one on: at most batchBytes a read (this one at least), maxBytes a call, and
-          // no more than the rejections still allowed (those certain on the way, already_on_main, count) or 500 a read
+          // no more than the candidates still allowed (those certain on the way, already_on_main, count) or 500 a read
           const take: number[] = [];
           let sum = 0, certain = 0;
-          const rem = limit - dead.length;
+          const rem = limit - out.length;
           for (let j = k; j < all.length; j++) {
             if (take.length + certain >= rem || take.length >= 500) break;
             if (sure(all[j])) { certain++; continue; }
@@ -1002,41 +1006,58 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
           for (const t of take) if (!lens.has(t)) lens.set(t, -1);   // (its bytes gone: left alone)
         }
         const mine = lens.get(seq)!, cur = Number(h.norm_len);
-        if (mine >= 0 && !o.shorter(cur, mine)) {
-          dead.push({ seq, code: "not_shorter", reason: `not_shorter: already proved: ${h.path} is on main${at}. A new proof replaces it only if it is at least 5% and 20 characters shorter, comments and spaces not counted (yours: ${mine}, current: ${cur}); otherwise take another problem` });
-        }   // a shorter proof: the batch job checks it (tools/prooflen.py shorter)
+        if (mine >= 0 && !o.shorter(cur, mine)) out.push({ seq, path: h.path, gitBlob: h.git_blob, normLen: mine, reason: "not_shorter" });
+        // (a shorter proof: the batch job checks it when it claims it, tools/prooflen.py shorter)
       }
     }
     // the cursor: past the window; when the limit or the byte budget stopped before seq X, at the last window receipt
-    // before X (never before where it was); back to the start once the window reached the end of the queue
+    // before X (never before where it was); back to the start once the window reached the end of the queue or of what
+    // this copy of main may judge
     let next: number;
     if (stopBefore !== null) {
       let c = after;
       for (const w of win) { if (w < stopBefore) c = Math.max(c, w); else break; }
       next = c;
     } else if (winLimit <= 0) next = after;
-    else next = win.length < winLimit ? 0 : win[win.length - 1];
-    const nowIso = now.toISOString(), stmts: D1Stmt[] = [];
-    for (const d of dead) {
+    else next = ended ? 0 : win[win.length - 1];
+    if (next !== after) {
+      await this.db.prepare("INSERT INTO sub_meta (k, v) VALUES ('purge_after', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v").bind(String(next)).run();
+    }
+    return { candidates: out, commit: snap.commit, scanned: examined, cursor: next, bytes };
+  }
+  /**
+   * The receipts the batch job confirmed on main as it fetched it (o.commit, fetched at o.observedAt), rejected as the
+   * lane rejects (state rejected, the reason, its path claim given up: release; no credit, no attempt counted), one
+   * transaction, each only if still as a candidate is (ELIG: queued and never claimed, lapsed, tried or kept; LONE),
+   * received by o.observedAt, and at the path the job judged. Anything else is left as it is (a claim meanwhile: the
+   * lane decides it).
+   */
+  async purgeConfirm(now: Date, o: { commit: string; observedAt: string; items: PurgeConfirmItem[] }): Promise<PurgeConfirmResult> {
+    await this.init();
+    const by = Date.parse(o.observedAt);
+    if (!o.items.length || !Number.isFinite(by)) return { rejected: [], already_on_main: 0, not_shorter: 0 };
+    const seenBy = new Date(Math.min(by, now.getTime())).toISOString(), at = ` (main at ${o.commit.slice(0, 12)})`, nowIso = now.toISOString();
+    const reasonOf = (x: PurgeConfirmItem) => x.reason === "not_shorter"
+      ? `not_shorter: already proved: ${x.path} is on main${at}. A new proof replaces it only if it is at least 5% and 20 characters shorter, comments and spaces not counted (yours: ${x.len}, current: ${x.mainLen}); otherwise take another problem`
+      : `already_on_main: already on main: ${x.path}${at} (someone else's was merged first, or the same file); rejected before any check; take another problem`;
+    const stmts: D1Stmt[] = [];
+    for (const x of o.items) {
       stmts.push(
         this.db.prepare(
           `UPDATE sub_queue AS q SET state = 'rejected', reason = ?, claim = NULL, claim_until = NULL, retry_at = NULL, updated_at = ?
-           WHERE q.seq = ? AND ${ELIG} AND ${o.guard}`,
-        ).bind(d.reason.slice(0, 300), nowIso, d.seq, gen),
-        this.release(d.seq),
+           WHERE q.seq = ? AND ${PURGE_ELIG}
+             AND EXISTS (SELECT 1 FROM sub_receipts r WHERE r.seq = q.seq AND r.path = ? AND r.received_at <= ? AND ${PURGE_LONE})`,
+        ).bind(reasonOf(x).slice(0, 300), nowIso, x.seq, x.path, seenBy),
+        this.release(x.seq),
       );
     }
-    stmts.push(this.db.prepare(`INSERT INTO sub_meta (k, v) SELECT 'purge_after', ? WHERE ${o.guard} ON CONFLICT (k) DO UPDATE SET v = excluded.v`).bind(String(next), gen));
     const res = await this.db.batch(stmts);   // one transaction
-    const indexChanged = changes(res[res.length - 1]) === 0;   // (the guard: the index moved since the snapshot)
-    const done = dead.filter((_, i) => changes(res[2 * i]) > 0);   // (a claim may have taken one meanwhile: left to it)
+    const done = o.items.filter((_, i) => changes(res[2 * i]) > 0);
     if (done.length) this.countsMem = null;
     return {
-      rejected: done.map((d) => ({ seq: d.seq, reason: d.code })),
-      already_on_main: done.filter((d) => d.code === "already_on_main").length,
-      not_shorter: done.filter((d) => d.code === "not_shorter").length,
-      scanned: cand.size, cursor: indexChanged ? after : next, bytes,
-      ...(indexChanged ? { indexChanged: true } : {}),
+      rejected: done.map((d) => ({ seq: d.seq, reason: d.reason })),
+      already_on_main: done.filter((d) => d.reason === "already_on_main").length,
+      not_shorter: done.filter((d) => d.reason === "not_shorter").length,
     };
   }
   async credit(results: CreditState[], now: Date) {

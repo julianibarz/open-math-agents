@@ -298,19 +298,13 @@ export function parseMainSync(b: Record<string, unknown>): MainSyncRequest | { e
   return { commit: b.commit, base, expect: reset ? expect : null, expectSync: reset ? expectSync : null, syncId: b.syncId, seq, reset, more, observedAt, added, removed: removedIn as string[] };
 }
 
-/**
- * The answer to a main_sync call: {ok, result: ok|base_mismatch, state} (state: mainSyncState after it; null if
- * unreadable). `after` runs once the store took the LAST chunk of a sync (ok, no `more`: the index is complete again),
- * with the request (app/api/queue/route.ts: the queue's purge, lib/mainpurge.ts); its result is answered as `purged`.
- * It must not throw (purgeAfterSync answers its own failure): the sync is recorded whatever it does.
- */
-export async function mainSyncAction(store: MainIndexStore, b: Record<string, unknown>, now: Date, after?: (r: MainSyncRequest) => Promise<unknown>) {
+/** The answer to a main_sync call: {ok, result: ok|base_mismatch, state} (state: mainSyncState after it; null if unreadable). */
+export async function mainSyncAction(store: MainIndexStore, b: Record<string, unknown>, now: Date) {
   const r = parseMainSync(b);
   if ("error" in r) return { status: 400, body: r };
   const result = await store.mainSync(r, now);
-  const purged = result === "ok" && !r.more && after ? await after(r) : undefined;
   const state = await store.mainSyncState().catch(() => null);
-  return { status: 200, body: { ok: result === "ok", result, state, ...(purged === undefined ? {} : { purged }) } };
+  return { status: 200, body: { ok: result === "ok", result, state } };
 }
 
 /** Validates a main_invalidate body: {commit, gen, main, observedAt} (commit and main differ). */

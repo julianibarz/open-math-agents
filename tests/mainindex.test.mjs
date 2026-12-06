@@ -480,8 +480,7 @@ test("POST /api/queue main_state, main_sync: the batch workflow's token only; GE
   globalThis.__store = new D1SubmitStore(d1(db));
   const { GET, POST } = await import("../app/api/queue/route.ts");
   const post = async (b) => { const r = await POST(new Request("https://x.y/api/queue", { method: "POST", body: JSON.stringify(b) })); return [r.status, await r.json()]; };
-  // (observed now: the purge after the last chunk reads a fresh index; lib/mainindex.ts mainSnapshot)
-  const body = { action: "main_sync", commit: C1, base: null, syncId: "sync-route1", seq: 1, observedAt: new Date().toISOString().replace(/\.\d+Z$/, "Z"), reset: true, added: [e("statements/a.lean", "a", null, "2026-11-01T00:00:00Z")], removed: [] };
+  const body = { action: "main_sync", commit: C1, base: null, syncId: "sync-route1", seq: 1, observedAt: "2026-12-05T10:00:00Z", reset: true, added: [e("statements/a.lean", "a", null, "2026-11-01T00:00:00Z")], removed: [] };
   assert.equal((await post({ ...body, oidc: "bad" }))[0], 401);
   assert.equal((await post({ ...body, oidc: "other" }))[0], 401);
   assert.equal((await post({ action: "main_state", oidc: "bad" }))[0], 401);
@@ -492,31 +491,6 @@ test("POST /api/queue main_state, main_sync: the batch workflow's token only; GE
   assert.equal(st, 200);
   assert.equal(ans.result, "ok"); assert.equal(ans.ok, true);
   assert.equal(ans.state.commit, C1); assert.equal(ans.state.pending, null);
-  // the last chunk of a sync runs the queue's purge (lib/mainpurge.ts): an empty queue, nothing purged
-  assert.deepEqual([ans.purged.rejected, ans.purged.already_on_main, ans.purged.not_shorter, ans.purged.skipped], [[], 0, 0, undefined]);
-  // a chunk with more to come: no purge yet (the index is not complete)
-  const [, part] = await post({ ...body, oidc: "good", commit: C2, expect: C1, syncId: "sync-part1", more: true });
-  assert.deepEqual([part.result, part.purged, part.state.pending], ["ok", undefined, C2]);
-  const [, last] = await post({ ...body, oidc: "good", commit: C2, syncId: "sync-part1", seq: 2, reset: false });   // its last chunk
-  assert.deepEqual([last.result, last.state.commit, Array.isArray(last.purged.rejected)], ["ok", C2, true]);
-  // the site in shadow mode, or its receipt log below its high-water mark (a restored D1): the sync, no purge
-  globalThis.__live = false;
-  const [, shadow] = await post({ ...body, oidc: "good", expect: C2, syncId: "sync-shadow1" });
-  assert.deepEqual([shadow.result, shadow.purged], ["ok", null]);
-  // the live switch unreadable (strict reader: null), or the high-water mark unreadable: no purge
-  globalThis.__live = null;
-  const [, unk] = await post({ ...body, oidc: "good", expect: C1, syncId: "sync-unknown1" });
-  assert.deepEqual([unk.result, unk.purged], ["ok", null]);
-  globalThis.__live = true; globalThis.__floor = null;
-  const [, unkMark] = await post({ ...body, oidc: "good", expect: C1, syncId: "sync-unknown2" });
-  assert.deepEqual([unkMark.result, unkMark.purged], ["ok", null]);
-  globalThis.__floor = 99;
-  const [, behind] = await post({ ...body, oidc: "good", expect: C1, syncId: "sync-behind1" });
-  assert.deepEqual([behind.result, behind.purged], ["ok", null]);
-  globalThis.__floor = 0;
-  const [, back] = await post({ ...body, oidc: "good", expect: C1, syncId: "sync-back1" });   // a full load to C1 for what follows
-  assert.equal(back.state.commit, C1);
-  assert.equal(back.purged.cursor, 0, "purged after a full load (the window alone)");
   const [, mis] = await post({ ...body, oidc: "good", commit: C3, base: C2, reset: false, syncId: "sync-route2" });
   assert.deepEqual([mis.ok, mis.result, mis.state.commit], [false, "base_mismatch", C1]);
   assert.equal((await post({ action: "main_state", oidc: "good" }))[1].state.commit, C1);
@@ -537,4 +511,38 @@ test("POST /api/queue main_state, main_sync: the batch workflow's token only; GE
   globalThis.__store = Object.assign(Object.create(Object.getPrototypeOf(real)), real, { mainSyncState: async () => { throw new Error("D1 down"); } });
   assert.deepEqual(await post({ action: "main_state", oidc: "good" }), [503, { ok: false, error: "unavailable" }]);
   globalThis.__store = real;
+});
+
+test("POST /api/queue purge_candidates, purge_confirm: the batch workflow's token only; offered from a fresh index, rejected only when the job confirms; nothing while not live or below the high-water mark (PR 2, round 4)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  globalThis.__store = new D1SubmitStore(d1(db));
+  const { POST } = await import("../app/api/queue/route.ts");
+  const post = async (b) => { const r = await POST(new Request("https://x.y/api/queue", { method: "POST", body: JSON.stringify(b) })); return [r.status, await r.json()]; };
+  const now = new Date(), iso = (t) => new Date(t).toISOString();
+  // a fresh index of main: statements/pa.lean there (another's); a queued receipt of a different statement at that path
+  assert.equal((await post({ action: "main_sync", oidc: "good", commit: C1, base: null, syncId: "sync-purge1", seq: 1, observedAt: iso(now).replace(/\.\d+Z$/, "Z"), reset: true, added: [e("statements/pa.lean", "c", null, "2026-11-01T00:00:00Z")], removed: [] }))[1].result, "ok");
+  db.prepare("INSERT INTO sub_receipts (seq, received_at, handle, path, git_blob, sha256, submission, sig_digest, prev_hash, entry_hash) VALUES (1, ?, 'zed', 'statements/pa.lean', ?, ?, 'subpa', 'd', 'p', 'e')").run(iso(now.getTime() - 60_000), "1".repeat(40), "2".repeat(64));
+  db.prepare("INSERT INTO sub_queue (seq, submission, state, updated_at) VALUES (1, 'subpa', 'queued', ?)").run(iso(now));
+  assert.equal((await post({ action: "purge_candidates", oidc: "bad" }))[0], 401);
+  assert.equal((await post({ action: "purge_confirm", oidc: "other" }))[0], 401);
+  const [st, offer] = await post({ action: "purge_candidates", oidc: "good", paths: ["statements/pa.lean"] });
+  assert.equal(st, 200);
+  assert.deepEqual(offer.candidates, [{ seq: 1, path: "statements/pa.lean", gitBlob: "1".repeat(40), normLen: null, reason: "already_on_main" }]);
+  assert.equal(offer.commit, C1);
+  assert.equal(db.prepare("SELECT state FROM sub_queue WHERE seq = 1").get().state, "queued", "an offer rejects nothing");
+  assert.equal((await post({ action: "purge_candidates", oidc: "good", paths: "statements/pa.lean" }))[0], 400);
+  const confirm = { action: "purge_confirm", oidc: "good", commit: C2, observedAt: iso(now), confirmed: [{ seq: 1, path: "statements/pa.lean", reason: "already_on_main" }] };
+  assert.equal((await post({ ...confirm, commit: "nope" }))[0], 400);
+  // not live, the live switch unreadable, or below the receipt log's high-water mark (a restored D1): nothing either way
+  for (const [live, floor] of [[false, undefined], [null, undefined], [true, null], [true, 99]]) {
+    globalThis.__live = live; globalThis.__floor = floor;
+    assert.equal((await post({ action: "purge_candidates", oidc: "good" }))[1].skipped, "closed");
+    assert.equal((await post(confirm))[1].skipped, "closed");
+  }
+  globalThis.__live = undefined; globalThis.__floor = undefined;
+  assert.equal(db.prepare("SELECT state FROM sub_queue WHERE seq = 1").get().state, "queued");
+  const [cs, done] = await post(confirm);
+  assert.equal(cs, 200);
+  assert.deepEqual([done.rejected, done.already_on_main], [[{ seq: 1, reason: "already_on_main" }], 1]);
+  assert.match(db.prepare("SELECT reason FROM sub_queue WHERE seq = 1").get().reason, new RegExp(`main at ${C2.slice(0, 12)}`));
 });

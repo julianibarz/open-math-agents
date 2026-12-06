@@ -4,8 +4,8 @@ import { getPrList } from "@/lib/submissions";
 import { cachedJSON } from "@/lib/edgecache";
 import { EARLIEST_TTL, PATH_SHAPE_RE, HANDLE_RE, QUEUE_BODY_MAX, earliestCacheKey, earliestView, parseCredits, parseResults, readLimited, restoreGate } from "@/lib/submitcore";
 import { mainIndexMaxAgeMs, submitLive, submitLiveStrict, submitRestoreGuard, submitRestoreGuardStrict, submitSeqMark, submitStore } from "@/lib/submitenv";
-import { isShorter, MAIN_GEN_GUARD, mainInvalidateAction, mainStateAction, mainSyncAction, normLen } from "@/lib/mainindex";
-import { purgeAfterSync, purgeGate } from "@/lib/mainpurge";
+import { isShorter, mainInvalidateAction, mainStateAction, mainSyncAction, normLen } from "@/lib/mainindex";
+import { purgeCandidatesAction, purgeConfirmAction, purgeGate } from "@/lib/mainpurge";
 
 /** A receipt is claimed only once the merger's list of open pull requests is this much newer than it: the batch job then
  * sees every pull request opened before the receipt (the filing order between the two; the listing takes minutes). */
@@ -58,10 +58,13 @@ async function get(req: Request) {
  *   main_sync {commit, base, expect?, expectSync?, syncId, seq, observedAt, added: [{path, blob, normLen, addedAt|null}],
  *          removed: [path], reset?, more?}: one chunk of a sync of the site's index of main from base (the
  *          commit it records; null: a full load) to commit, at most MAIN_SYNC_MAX entries a call (more: further chunks
- *          follow); {ok, result: ok|base_mismatch, state, purged} (tools/site_batch.sh main_sync, tools/main_sync.py).
- *          purged, after the last chunk: the queued receipts that can no longer land, rejected before any claim
- *          (lib/mainpurge.ts; {error} when it failed, the sync kept; null while the site is not live or its receipt log
- *          is being restored)
+ *          follow); {ok, result: ok|base_mismatch, state} (tools/site_batch.sh main_sync, tools/main_sync.py)
+ *   purge_candidates {paths?}: queued receipts the site's index of main says can no longer land, OFFERED to the job
+ *          (never rejected on the site's index alone): {ok, candidates: [{seq, path, gitBlob, normLen|null, reason}],
+ *          commit, cursor, scanned, bytes, skipped?} (lib/mainpurge.ts; tools/site_batch.sh --main-sync)
+ *   purge_confirm {commit, observedAt, confirmed: [{seq, path, reason, len?, mainLen?}]}: those the job confirmed on
+ *          main as it fetched it, rejected if still never claimed: {ok, rejected, already_on_main, not_shorter}
+ * (purge_*: nothing while the site is not live or its receipt log is being restored: skipped "closed")
  *   main_invalidate {commit, gen, main, observedAt}: the index of that generation made unusable (main rolled back below
  *          it, observed strictly after the record's observation); {ok, result: ok|base_mismatch, state}
  */
@@ -119,15 +122,19 @@ async function post(req: Request) {
     }
     case "main_sync": {
       // (whether or not the site is live: the index is main's, and only read by the door while it is fresh)
-      // after the last chunk: the queue's purge (the receipts at this chunk's added paths, none for a full load, and a
-      // window of the rest), only while the site is live and its receipt log whole (a restored D1 shows receipts that
-      // landed after its snapshot as queued: never purged), each read afresh (strict readers: unreadable is not absent);
-      // any doubt, no purge. Only on an index observed at most 5 minutes ago (or MAIN_INDEX_MAX_AGE_MS if shorter), and
-      // only receipts received by then
+      const r = await mainSyncAction(store, b, now);
+      return json(r.body, r.status);
+    }
+    case "purge_candidates":
+    case "purge_confirm": {
+      // the queue's purge, job-confirmed (lib/mainpurge.ts): only while the site is live and its receipt log whole (a
+      // restored D1 shows receipts that landed after its snapshot as queued: never offered nor rejected), each read
+      // afresh (strict readers: unreadable is not absent); any doubt, nothing. Candidates only from an index observed at
+      // most 5 minutes ago (or MAIN_INDEX_MAX_AGE_MS if shorter)
       const whole = purgeGate({ store, live: submitLiveStrict, guard: submitRestoreGuardStrict, seqMark: submitSeqMark, restoreGate });
-      const r = await mainSyncAction(store, b, now,
-        (m) => purgeAfterSync(store, { commit: m.commit, paths: m.base === null ? [] : m.added.map((a) => a.path) }, now,
-          { normLen, isShorter, guard: MAIN_GEN_GUARD, maxAgeMs: mainIndexMaxAgeMs() }, whole));
+      const r = b.action === "purge_candidates"
+        ? await purgeCandidatesAction(store, b, now, { normLen, isShorter, maxAgeMs: mainIndexMaxAgeMs() }, whole)
+        : await purgeConfirmAction(store, b, now, { isShorter }, whole);
       return json(r.body, r.status);
     }
     case "main_invalidate": {
@@ -135,7 +142,7 @@ async function post(req: Request) {
       return json(r.body, r.status);
     }
     default:
-      return json({ error: "bad_request", hint: "action: claim | renew | report | credit | owed | release | main_state | main_sync | main_invalidate" }, 400);
+      return json({ error: "bad_request", hint: "action: claim | renew | report | credit | owed | release | main_state | main_sync | purge_candidates | purge_confirm" }, 400);
   }
 }
 export const GET = guarded(get);
