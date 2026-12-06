@@ -837,9 +837,10 @@ fi
 # never queues twice; try_timeout_s SITE_REMOTE_TRY_TIMEOUT, 1800; lease_s SITE_REMOTE_LEASE, 900, kept by the event
 # polls and the renewal below), with no phase barrier for a file whose prerequisite is not in the claim (remote_checks).
 #   SITE_REMOTE_ACCEPT  check (default): a file the server accepts is still checked here (tools/batch_check.sh, the
-#                       official verdict: the server has no statement guard, axiom audit or shortest-proof rule); its
-#                       rejections (a genuine Lean error) are final. land: a new file the server accepts lands without
-#                       that check, in waves (BATCH_WAVE_SECONDS, 150), and its proofs follow in a later round.
+#                       official verdict; the server's accept is check.sh's only with its parity checks and a pinned
+#                       snapshot, which check mode does not rely on); its rejections (a genuine Lean error) are final.
+#                       land: a new file the server accepts with parity and a pinned snapshot lands without that check,
+#                       in waves (BATCH_WAVE_SECONDS, 150), and its proofs follow in a later round.
 #   SITE_REMOTE_FAULT   defer (default): a check on the server that ran Lean on the file (or its lint or compile) and
 #                       ended with no verdict (a fault, a timeout outside Lean's own) is a runner failure, as one here:
 #                       back to the queue with runnerFault, no try used, at most SITE_RUNNER_FAULTS (3) times a file; a
@@ -854,10 +855,23 @@ fi
 # The server unreachable: nothing is claimed (SITE_REMOTE_FAULT=local: the claim is checked here instead). A claim may
 # still hold more files than the room (whole submissions): tools/site_batch_remote.sh sends them in parts that fit.
 # The server failing before any file of the claim was sent: exit 7 (back off), below.
+# SITE_NO_LOCAL_LEAN=1 (a runner that must never run a submission's Lean: the rented, self-hosted runners; batch-pr.yml
+# sets it for every runner that is not GitHub-hosted): nothing is compiled or elaborated here. It needs the remote path
+# in land mode (else exit 9 before anything is claimed: no check anywhere); every file that would be checked here (a
+# runner-fault cap, a check alone owed, a lint or parity fault, an accept that cannot land, SITE_REMOTE_FAULT=local,
+# which it turns into defer, ...) goes back unchecked: "needs hosted runner: <why>", keeping its place (no try,
+# runnerFault or week used; tried again after SITE_NO_LOCAL_RETRY, 3600 s), reported with needsLocal, and the claim
+# asks the site for noLocal: a submission with such a file is left to a claim without it (a GitHub-hosted lane).
 REMOTE=0; r_backoff=0; LF=(python3 -I "$ROOT/tools/leanfast.py")
+NOLOCAL=0; [[ ${SITE_NO_LOCAL_LEAN:-0} == 0 ]] || NOLOCAL=1   # (anything but 0 or unset: on, fail closed)
+nolocal_retry=${SITE_NO_LOCAL_RETRY:-3600}; [[ $nolocal_retry =~ ^[0-9]{1,6}$ ]] || nolocal_retry=3600
 [[ ${SITE_REMOTE_WAVES:-0} == 1 && -n ${LEANFAST_URL:-} && -n ${LEANFAST_KEY_ID:-} && -n ${LEANFAST_SECRET:-} ]] && REMOTE=1
 if (( REMOTE )) && [[ ${SITE_SECOND_TRY:-1} == 0 ]]; then   # (second_try_ok, below, can never hold: so the server is not asked)
   REMOTE=0; log "SITE_SECOND_TRY=0: the checking server is not used; this claim is checked here"
+fi
+if (( NOLOCAL )) && { (( ! REMOTE )) || [[ ${SITE_REMOTE_ACCEPT:-check} != land ]]; }; then
+  log "error: SITE_NO_LOCAL_LEAN=1 (no Lean on this runner) needs the checking server in land mode (SITE_REMOTE_WAVES=1, SITE_REMOTE_ACCEPT=land, LEANFAST_URL, LEANFAST_KEY_ID, LEANFAST_SECRET; SITE_SECOND_TRY not 0): nothing claimed, nothing checked"
+  exit 9
 fi
 claim_n=${SITE_BATCH_MAX:-100}
 if (( REMOTE )); then
@@ -866,7 +880,7 @@ if (( REMOTE )); then
   r_lease=$(r_num "${SITE_REMOTE_LEASE:-}" 900 60 7200)
   room=$(r_lf 35 capacity 2>/dev/null | jq -r 'if .status == 200 and (.body.room | type) == "number" and .body.room >= 0 then .body.room | floor else "" end' 2>/dev/null) || room=""
   if [[ ! $room =~ ^[0-9]+$ ]]; then
-    [[ ${SITE_REMOTE_FAULT:-defer} == local ]] || { log "the checking server did not answer (capacity): nothing claimed"; exit 0; }
+    [[ ${SITE_REMOTE_FAULT:-defer} == local ]] && (( ! NOLOCAL )) || { log "the checking server did not answer (capacity): nothing claimed"; exit 0; }
     log "the checking server did not answer (capacity): this claim is checked here"; REMOTE=0
   elif (( room == 0 )); then log "the checking server's queue is full (room 0): nothing claimed"; exit 0
   else [[ $claim_n =~ ^[0-9]{1,6}$ ]] && (( room >= 10#$claim_n )) || claim_n=$room; log "the checking server has room for $room files: claiming up to $claim_n"; fi
@@ -912,10 +926,14 @@ fi
 # (main: the commit of main this run fetched; the site rejects a proof as filed early at the claim only from an index of
 # exactly that commit: lib/submitstore.ts PREREQ_HOLD_MAX_HOURS)
 MAIN_AT=$("${G[@]}" rev-parse refs/batch/main 2>/dev/null) || MAIN_AT=""
-ans=$(queue_api "$(jq -nc --arg c "$CLAIM" --argjson n "$claim_n" --arg m "$MAIN_AT" \
-  '{action: "claim", claim: $c, n: $n} + (if ($m | test("^[0-9a-f]{40}$")) then {main: $m} else {} end)')") || die "cannot claim from the site's queue"
+# (SITE_NO_LOCAL_LEAN=1: noLocal, so the site leaves out the submissions with a file reported needsLocal)
+ans=$(queue_api "$(jq -nc --arg c "$CLAIM" --argjson n "$claim_n" --arg m "$MAIN_AT" --argjson nl "$NOLOCAL" \
+  '{action: "claim", claim: $c, n: $n} + (if ($m | test("^[0-9a-f]{40}$")) then {main: $m} else {} end) + (if $nl == 1 then {noLocal: true} else {} end)')") || die "cannot claim from the site's queue"
 jq -e '.files | length > 0' <<< "$ans" > /dev/null || { log "the site's queue is empty"; exit 0; }
-declare -A SLOWREP=() RUNREP=() PASSED=() REPORTED=() ENVC=(); declare -a AT_MS=() SLOW=() ATTEMPTS=() RUNF=() SEQ=() ENTRY=() PATHS=() BLOB=() HANDLE=() AT=() AT_ISO=() AGENT=() MODEL=() KIND=() STATUS=() VERDICT=() REASON=() WAIT=() RETRY=() KEEP=() SUBM=() GROUP=() REFUSED=() CLAIMS=()
+if (( NOLOCAL )) && ! jq -e '.noLocal == true' <<< "$ans" > /dev/null 2>&1; then
+  log "the site does not leave the files that need a hosted runner out of this claim (no noLocal): they go back again, every ${nolocal_retry}s"
+fi
+declare -A SLOWREP=() RUNREP=() PASSED=() REPORTED=() ENVC=() NEEDLOC=(); declare -a AT_MS=() SLOW=() ATTEMPTS=() RUNF=() SEQ=() ENTRY=() PATHS=() BLOB=() HANDLE=() AT=() AT_ISO=() AGENT=() MODEL=() KIND=() STATUS=() VERDICT=() REASON=() WAIT=() RETRY=() KEEP=() SUBM=() GROUP=() REFUSED=() CLAIMS=()
 # a blocker that may clear (an earlier pull request or batch, a review flag): the file waits and is tried again, for a
 # week from its first try; after that it is rejected (and can be sent again)
 # The week counts from the receipt's first claim, not from when it was received: a receipt that sat unclaimed in a backlog
@@ -945,6 +963,12 @@ block() {  # $1 index, $2 reason, $3 seconds until it is tried again
 # A refused push keeps the place only so long (KEEP, below): the site ends it after a few refusals or a day.
 keep_place() {  # $1 index, $2 reason, $3 seconds until it is tried again (default 15 minutes)
   VERDICT[$1]=defer; REASON[$1]=$2; RETRY[$1]=$(( $(date +%s) + ${3:-900} ))
+}
+# SITE_NO_LOCAL_LEAN=1: a file that would be checked here goes back unchecked, keeping its place (no try, runnerFault or
+# week used), reported with needsLocal (the site leaves its submission to a claim without noLocal: a hosted runner)
+needs_hosted() {  # $1 index, $2 why
+  keep_place "$1" "needs hosted runner: $2" "$nolocal_retry"; NEEDLOC[$1]=1
+  log "${PATHS[$1]} (receipt ${SEQ[$1]}): needs hosted runner: $2"
 }
 N=0
 while IFS= read -r row; do
@@ -984,9 +1008,10 @@ results() {  # the report: landed / defer / rejected / fault for every file (not
     if [[ -n ${LANDED_AT[$i]:-} ]]; then out+=$(jq -nc --argjson s "${SEQ[$i]}" --arg c "${LANDED_AT[$i]}" '{seq: $s, outcome: "landed", sha: $c}')
     elif [[ ${VERDICT[$i]} == defer ]]; then
       out+=$(jq -nc --argjson s "${SEQ[$i]}" --arg r "${REASON[$i]}" --arg t "$(date -u -d "@${RETRY[$i]:-$(( $(date +%s) + 7200 ))}" +%Y-%m-%dT%H:%M:%SZ)" \
-        --arg k "${KEEP[$i]:-}" --arg w "${SLOWREP[$i]:-}" --arg f "${RUNREP[$i]:-}" --arg p "${PASSED[$i]:-}" \
+        --arg k "${KEEP[$i]:-}" --arg w "${SLOWREP[$i]:-}" --arg f "${RUNREP[$i]:-}" --arg p "${PASSED[$i]:-}" --arg nl "${NEEDLOC[$i]:-}" \
         '{seq: $s, outcome: "defer", reason: $r, retryAt: $t} + (if $k == "" then {} else {keep: $k} end) + (if $w == "" then {} else {slow: true} end)
-         + (if $f == "" then {} else {runnerFault: true} end) + (if $p == "" then {} else {slowPassed: true} end)')
+         + (if $f == "" then {} else {runnerFault: true} end) + (if $p == "" then {} else {slowPassed: true} end)
+         + (if $nl == "" then {} else {needsLocal: true} end)')
     elif [[ ${VERDICT[$i]} == rejected ]]; then out+=$(jq -nc --argjson s "${SEQ[$i]}" --arg r "${REASON[$i]}" '{seq: $s, outcome: "rejected", reason: $r}')
     else out+=$(jq -nc --argjson s "${SEQ[$i]}" --arg r "${REASON[$i]:-not landed this time}" '{seq: $s, outcome: "fault", reason: $r}'); fi
     out+=$'\n'
@@ -1289,6 +1314,8 @@ with_files() {  # a tree of commit $1 plus the files whose indexes follow
 }
 check_one() {  # $1 index, $2 phase tip; writes $BC/v.<index>.json
   local i=$1 tip=$2 tree commit out
+  # (SITE_NO_LOCAL_LEAN=1: never reached, run_phases gives every file back; should it be, no Lean here, ever)
+  (( ! NOLOCAL )) || die "SITE_NO_LOCAL_LEAN=1: a check here was about to run (${PATHS[$i]}): stopped, nothing compiled"
   rm -f "$BC/check.$i.log"   # (log_times: this check's line or none)
   tree=$(with_files "$tip" "$i") &&
     commit=$("${G[@]}" -c user.name=batch -c user.email=batch@localhost commit-tree "$tree" -p "$tip" -m "site receipt ${SEQ[$i]}: ${PATHS[$i]}") ||
@@ -1348,6 +1375,13 @@ TIP=$START; declare -A LATE=(); checked=0
 # (a function, run after the landing's definitions below: on the remote path, after remote_checks, on what is left to
 # check here; else on every file, as before)
 run_phases() {
+if (( NOLOCAL )); then   # (no Lean here: whatever is left undecided goes back for a hosted runner, never checked)
+  for (( i = 0; i < N; i++ )); do
+    [[ -z ${VERDICT[$i]} && -z ${WAIT[$i]:-} ]] && needs_hosted "$i" "${LOCALWHY[$i]:-not decided by the checking server}"
+  done
+  defer_dependents
+  return 0
+fi
 alone_turn=""
 if (( second_try_ok )); then
   for (( i = 0; i < N; i++ )); do
@@ -1653,6 +1687,9 @@ took_late() {  # $1 the main just fetched: every remembered push that is on it, 
 # (a function: the remote path lands in waves, calling it again as verdicts come; the run's budgets and its stop are
 # kept across the calls)
 gap_waits=0; pushes=0; iters=0; any_landed=0; github_up=0; ttries=0; races=0; probes=0; lapsed=0; stop=""; last_refusal=""
+# land_until (remote: a wave while time is kept for the checks here): no push starts, and no push gap is waited for,
+# past it; the files not pushed yet stay accepted, untouched (no keep, no deferral), for the landing after the checks
+land_until=0
 land_accepted() {
 has_accepted=0; for (( i = 0; i < N; i++ )); do [[ ${VERDICT[$i]} == accepted && -z ${LANDED_AT[$i]:-} ]] && has_accepted=1; done
 if (( has_accepted )); then
@@ -1674,12 +1711,16 @@ if (( has_accepted )); then
     fi
     iters=$(( iters + 1 ))
     if ! time_left 0; then stop=deadline; log "the run's deadline: no more pushes"; break; fi
+    if (( land_until > 0 && $(date +%s) >= land_until )); then log "wave: the time left is kept for the checks here: the rest lands after them"; return 0; fi
     ONLY=(); for i in ${Q[0]}; do ONLY[$i]=1; done
     "${G[@]}" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" || { pushes=$(( pushes + 1 )); sleep 5; continue; }
     LIVE=$("${G[@]}" rev-parse refs/batch/main)
     if (( ${#TRIED_C[@]} )) && took_late "$LIVE"; then continue; fi   # a push whose answer was lost, on main after all
     w=$(gap_wait_for "$LIVE")
-    if (( w > 0 && gap_waits < 40 )); then log "push gap: landing in ${w}s"; gap_waits=$(( gap_waits + 1 )); sleep "$w"; continue; fi
+    if (( w > 0 && gap_waits < 40 )); then
+      if (( land_until > 0 && $(date +%s) + w >= land_until )); then log "wave: the push gap (${w}s) runs into the time kept for the checks here: the rest lands after them"; return 0; fi
+      log "push gap: landing in ${w}s"; gap_waits=$(( gap_waits + 1 )); sleep "$w"; continue
+    fi
     # only what this claim still holds may land (a lapsed lease: another job may have it now)
     held=$(queue_api "$(jq -nc --arg c "$CLAIM" '{action: "renew", claim: $c}')" | jq -r '.held[]?' 2>/dev/null) || held=""
     if [[ -z $held ]]; then log "the claim holds nothing any more (its lease lapsed): nothing lands"; lapsed=1; break; fi
