@@ -713,6 +713,28 @@ if [[ ${1:-} == --main-sync ]]; then
   ms_bounded full "$b"
   # then the queue's purge, confirmed on main as this job fetches it (above), in its own budget
   if [[ ${SITE_PURGE:-1} != 0 ]]; then
+    # The site offers candidates only from an index observed within the purge's freshness (lib/mainpurge.ts
+    # PURGE_MAX_AGE_MS, 5 minutes), and a sync's observation is its fetch of main, before it began: a sync that took
+    # longer (a full load: about 10 minutes) left an index too old for the purge right after it ("nothing offered
+    # (no_index)"). So, when the sync took SITE_PURGE_REOBSERVE seconds (120) or more: main fetched again (in a later
+    # second: ordered after the sync's own observation) and the index confirmed (one call), or moved on by a delta, in a
+    # short budget of its own (SITE_PURGE_RESYNC_SECONDS, 90: never a full load, which needs SITE_MAIN_SYNC_FULL_MIN)
+    r=${SITE_PURGE_REOBSERVE:-120}; [[ $r =~ ^[0-9]+$ ]] || r=120
+    if (( $(date -u +%s) - MAIN_OBSERVED >= r )); then
+      q=${SITE_PURGE_RESYNC_SECONDS:-90}; [[ $q =~ ^[0-9]+$ ]] || q=90
+      (( d == 0 || d >= $(date +%s) + q )) || q=$(( d - $(date +%s) ))
+      if (( q > 20 )); then
+        while (( $(date -u +%s) <= MAIN_OBSERVED )); do command sleep 0.1; done
+        t0=$(date +%s); MAIN_OBSERVED=$(date -u +%s)
+        if run_grp $(( q / 2 )) 5 "${G[@]}" "${SYNC_FETCH[@]}" origin "+refs/heads/main:$MAIN_REF"; then
+          ms_bounded full $(( q - ($(date +%s) - t0) ))
+        else
+          log "main index: main could not be fetched again before the purge"
+        fi
+      else
+        log "main index: no time to observe main again before the purge"
+      fi
+    fi
     p=${SITE_PURGE_SECONDS:-180}; [[ $p =~ ^[0-9]+$ ]] || p=180
     (( d == 0 || d >= $(date +%s) + p )) || p=$(( d - $(date +%s) ))
     if (( p > 20 )); then purge_bounded "$p"; else log "purge: no time before the deadline"; fi

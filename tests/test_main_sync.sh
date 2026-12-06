@@ -674,6 +674,23 @@ WS="$fx/ws3" bash -c 'source /dev/stdin <<< "$(sed -n "/^grp_stop() {/,/^}/p; /^
 sleep 0.3
 grep -qx 'rc 143' "$fx/out" && ! alive || { fail "22b: run_grp stopped by TERM left its group: $(cat "$fx/out" "$fx/err") $(pgrep -af "oma-stalled-.*-$PORT")"; pkill -KILL -f "oma-stalled-.*-$PORT"; }
 
+# 23. the purge after a long sync (a full load takes ~10 minutes; the site offers candidates only from an index
+# observed within 5): --main-sync observes main again, in a later second, and confirms the index before the purge
+# (SITE_PURGE_REOBSERVE=0: any sync counts as long); a short sync (the default 120 s): no second observation
+mn=$(git --git-dir="$fx/origin.git" rev-parse main)
+record "$mn"
+n=$(calls); runm
+[[ $(calls) == $((n + 1)) ]] || fail "23: a short --main-sync observed main again: $(( $(calls) - n )) calls: $(grep 'main index' "$fx/err")"
+record "$mn"
+n=$(calls); SITE_PURGE_REOBSERVE=0 runm
+o1=$(tail -n 2 "$MOCK_SITE/main_sync.log" | head -n 1 | jq -r .observedAt); o2=$(tail -n 1 "$MOCK_SITE/main_sync.log" | jq -r .observedAt)
+[[ $(calls) == $((n + 2)) ]] && tail -n 2 "$MOCK_SITE/main_sync.log" | jq -se --arg c "$mn" 'all(.base == $c and .commit == $c and .reset == false)' > /dev/null &&
+  [[ $o2 > $o1 ]] && [[ $(jq -r .observedAt "$MOCK_SITE/main.json") == "$o2" ]] ||
+  fail "23: no confirmation observed later before the purge: $(( $(calls) - n )) calls, $o1 / $o2: $(grep 'main index' "$fx/err")"
+record "$mn"
+n=$(calls); SITE_PURGE_REOBSERVE=0 SITE_PURGE=0 runm
+[[ $(calls) == $((n + 1)) ]] || fail "23: SITE_PURGE=0 still observed main again for the purge"
+
 # 14. SITE_MAIN_SYNC=0: nothing sent
 record "$main1" 2026-01-01T00:00:00Z
 n=$(calls); SITE_MAIN_SYNC=0 run; SITE_MAIN_SYNC=0 runm
