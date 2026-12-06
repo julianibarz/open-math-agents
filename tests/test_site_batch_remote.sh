@@ -8,7 +8,7 @@
 # infra deferrals and exit 7, the env_commit blob rule, unrecorded wave rows, lost batches, parity for land, timeout
 # phases, catalogue and local prerequisites, chains. Round 2 (22-36): one case per finding A-O. Round 3 (37-45): one
 # case per behavioural fix (findings 1-5, 7, 8). Round 4 (46-52): findings 1-7. Round 5 (53-61): one case per
-# behavioural fix (two majors, the nits).
+# behavioural fix (two majors, the nits). Round 6 (62-63). After round 7 (64-66): the follow-up minors and nit.
 # Without SITE_REMOTE_WAVES nothing changes: tests/test_site_batch.sh. Run: bash tests/test_site_batch_remote.sh
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -786,6 +786,44 @@ SITE_REMOTE_ACCEPT=land SITE_REMOTE_WAIT_MAX=14 run
 nz=$(jq -s '[.[] | select(.method == "GET" and (.path | test("/events\\?.*wait=0($|&)")))] | length' "$MOCK_LF/calls.log")
 (( nz <= 1 )) && [[ $(reported 631) == "defer no verdict from the checking server within 14s: tried again" ]] ||
   fail "last poll: $nz events requests with wait=0, $(reported 631)"
+
+# --- the follow-up after round 7 (RESPONSES.md "Follow-up after round 7") ---------------------------------------------
+# 64. (minor) A 429 ends a client_batch_id's ambiguity (RAMB) with its pending entry: a try lost (503, no batch made),
+# the retry refused with 429, the same part sent again after the Retry-After gets 413: the body's (as for a first try),
+# so the part is split [1,1] and both land; no pending entry is left (round 7: the stale RAMB made it "did not take the
+# files (HTTP 413", deferred).
+setup; echo 1 > "$MOCK_LF/lost503"; printf '%s\n' "641 statements/w641.lean alice w641" "642 statements/w642.lean bob w642" | claim
+echo "echo 1 > '$MOCK_LF/full'; echo \"echo 1 > '$MOCK_LF/body413'\" > '$MOCK_LF/onpost'" > "$MOCK_LF/onpost"
+SITE_REMOTE_ACCEPT=land run || fail "429 then 413: $(tail -5 "$fx/err")"
+grep -q "refused round 1 part 1 of 2 files (HTTP 413" "$fx/err" && [[ $(jq -s -c '[.[].files | length]' "$MOCK_LF/posts.log") == "[2,2,1,1]" ]] &&
+  [[ $(reported 641) == landed* && $(reported 642) == landed* && ! -s $fx/bc/remote.pending ]] ||
+  fail "429 then 413: posts $(jq -s -c '[.[].files | length]' "$MOCK_LF/posts.log"), $(reported 641), $(reported 642), pending $(cat "$fx/bc/remote.pending" 2>/dev/null)"
+
+# 65. (minor) A 429's Retry-After longer than SITE_REMOTE_ROOM_SECONDS is one pause of its own length, not a pause of
+# SITE_REMOTE_ROOM_SECONDS (round 7: capped at it, so a pause of 2 s again and again); still never past the wait's end.
+setup; echo 1 > "$MOCK_LF/full"; echo 12 > "$MOCK_LF/retryafter"; echo "651 statements/w651.lean alice w651" | claim
+rm -f "$fx/sleeps"; PATH="$fx/sb:$PATH" SITE_REMOTE_ACCEPT=land SITE_REMOTE_ROOM_SECONDS=2 run || fail "Retry-After: $(tail -5 "$fx/err")"
+long=$(awk '$2 ~ /^[0-9]+$/ && $2 >= 10 && $2 <= 12' "$fx/sleeps" 2>/dev/null | wc -l); short=$(awk '$2 == 2' "$fx/sleeps" 2>/dev/null | wc -l)
+(( long == 1 && short == 0 )) && [[ $(reported 651) == landed* ]] || fail "Retry-After: $long pauses of 10-12 s, $short of 2 s, $(reported 651)"
+setup; echo 1 > "$MOCK_LF/full"; echo 60 > "$MOCK_LF/retryafter"; echo "652 statements/w652.lean alice w652" | claim
+rm -f "$fx/sleeps"; PATH="$fx/sb:$PATH" SITE_REMOTE_ACCEPT=land SITE_REMOTE_WAIT_MAX=6 SITE_REMOTE_ROOM_SECONDS=2 run
+ts=$(grep -m1 "checking server: accepted files" "$fx/err" | cut -d' ' -f1); t0=$(date -u -d "$(date -u +%F) $ts" +%s)
+late=$(awk -v u=$(( t0 + 6 + 1 )) '$2 ~ /^[0-9]+$/ && $2 >= 1 && $2 <= 100 && $1 + $2 >= u' "$fx/sleeps" 2>/dev/null)
+[[ -s $fx/sleeps && -z $late ]] && [[ $(reported 652) == defer* ]] || fail "Retry-After past the wait: $late (start $t0), $(reported 652)"
+
+# 66. (nit) The deadline less the tail: r_budget is spent exactly when time_left "$r_tail" fails (round 7: a second
+# before it, in which the main loop went round with no budget), at every second around it; SITE_REMOTE_WAIT_MAX's end
+# (r_until) as before.
+out=$(bash -c '
+  set -u; eval "$(grep -E "^time_left\(\)" "$1/tools/site_batch.sh")"; source "$1/tools/site_batch_remote.sh"
+  date() { echo "$NOW"; }
+  deadline=1000000; r_tail=600; r_until=0
+  for (( NOW = deadline - r_tail - 3; NOW <= deadline - r_tail + 3; NOW++ )); do
+    b=$(r_budget 86400); if time_left "$r_tail"; then (( b >= 1 )) || echo "now $NOW: time left, budget $b"; else (( b < 1 )) || echo "now $NOW: no time left, budget $b"; fi
+  done
+  r_until=999000; NOW=998999; [[ $(r_budget 86400) == 1 ]] || echo "r_until: $(r_budget 86400)"
+  NOW=999000; [[ $(r_budget 86400) == 0 ]] || echo "r_until end: $(r_budget 86400)"' _ "$here" 2>&1)
+[[ -z $out ]] || fail "budget at the tail: $out"
 
 echo
 if (( FAILS == 0 )); then echo "site batch remote: all checks passed"; else echo "site batch remote: $FAILS FAILED"; exit 1; fi
