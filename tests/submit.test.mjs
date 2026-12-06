@@ -1720,6 +1720,36 @@ test("the queue: submissions over the author share do not fill every round's win
   assert.ok(got.length >= 90, String(got.length));   // (before: 12)
 });
 
+test("the queue: shares recounted every round, a handle's first submission may go over its share, one fill round when the shares hold everything back (round 16 of #202397)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  // [handle, submission sizes (files)] in filing order, all fresh (not "first" yet), n = 100: the files claimed
+  const cases = [
+    [[["a", [20, 35]], ["b", [1]], ["c", [1]], ["d", [1]]], 58],
+    [[["a", [26, 26]], ["b", [26, 26]]], 78],
+    [[["a", [1, 25]], ["b", [1, 25]], ["c", [1, 25]], ["d", [1, 25]]], 79],
+    [[["a", [13, 13]], ["b", [13, 13]], ["c", [13, 13]], ["d", [13, 13]]], 91],
+    [[["a", [30, 30]], ["b", [30, 30]]], 90],
+    [[["a", [1, 30]], ["b", [1]], ["c", [1]], ["d", [1]]], 34],
+    [[["a", [15, 30]], ["b", [15, 30]], ["c", [1]], ["d", [1]]], 92],
+  ];
+  let i = 0;
+  for (const [subs, want] of cases) {
+    const db = new sqlite.DatabaseSync(":memory:");
+    const s = new D1SubmitStore(d1(db));
+    const t0 = new Date();
+    i++;
+    for (const [h, sizes] of subs) {
+      keysOf[`r16${h}`] = OTHER.pub;
+      for (let k = 0; k < sizes.length; k++) {
+        const files = {};
+        for (let j = 0; j < sizes[k]; j++) files[`statements/r16c${i}${h}${k}x${j}.lean`] = `${i} ${h} ${k} ${j}`;
+        assert.ok((await acceptSubmission(s, lookup, await body(`r16${h}`, files, OTHER.key), new Date(t0.getTime() - 600_000), { live: true })).ok);
+      }
+    }
+    const got = await s.claim(100, 8e6, `claimr16x${i}`, 3600, t0, FAR);
+    assert.equal(got.length, want, JSON.stringify(subs));
+  }
+});
+
 // --- door storage: what a submission may add is reserved before anything is written; files only with their receipts ----
 const count = (db, sql, ...a) => Number(db.prepare(sql).get(...a).n);
 const seedHour = (db, handle, n, at = new Date().toISOString()) => {
