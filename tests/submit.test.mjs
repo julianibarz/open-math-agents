@@ -1875,6 +1875,57 @@ test("the queue: the over-share sort never takes an aged submission's first turn
   }
 });
 
+test("the queue: starved submissions sort with the rest; the guard reaches them through its own rows, whether its slot is free or not (round 20 of #202397)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const t0 = new Date(), H = (h) => new Date(t0.getTime() + h * 3600_000).toISOString();
+  const mk = () => { const db = new sqlite.DatabaseSync(":memory:"); return { db, s: new D1SubmitStore(d1(db)) }; };
+  const multi = async (db, s, h, k, files, at, tag) => {
+    keysOf[h] = OTHER.pub;
+    const out = [];
+    for (let x = 0; x < k; x++) {
+      const fs = {};
+      for (let j = 0; j < files; j++) fs[`statements/${tag}${x}z${j}.lean`] = `${tag} ${x} ${j}`;
+      const r = await acceptSubmission(s, lookup, await body(h, fs, OTHER.key), new Date(t0.getTime() - 60_000), { live: true });
+      assert.ok(r.ok);
+      const seqs = r.receipts.map((y) => y.seq);
+      db.prepare(`UPDATE sub_receipts SET received_at = ? WHERE seq IN (${seqs.join(",")})`).run(at);
+      db.prepare("UPDATE sub_submissions SET received_at = ? WHERE id = (SELECT submission FROM sub_receipts WHERE seq = ?)").run(at, seqs[0]);
+      out.push(seqs);
+    }
+    return out;
+  };
+  const keep = (db, seqs, first, last) => { for (const q of seqs.flat()) db.prepare("INSERT INTO sub_keeps (seq, n, since, last_at, kept, first_at) VALUES (?, 1, ?, ?, 1, ?)").run(q, first, last, first); };
+  const spent = (db) => db.prepare("INSERT OR REPLACE INTO sub_meta (k, v) VALUES ('starved_at', ?)").run(new Date(t0.getTime() - 1800_000).toISOString());
+  {
+    // Codex: n = 20, 200 refused 11-file submissions kept 3 h ago, two fresh clean 25-file ones, the guard's slot spent
+    const { db, s } = mk();
+    keep(db, await multi(db, s, "r20r", 200, 11, H(-5), "r20r"), H(-3), H(-3));
+    await multi(db, s, "r20a", 1, 25, H(-0.2), "r20a");
+    await multi(db, s, "r20b", 1, 25, H(-0.2), "r20b");
+    spent(db);
+    const got = await s.claim(20, 8e6, "claimr20a", 3600, t0, FAR);
+    assert.ok(got.length > 0, "a claim is never empty while work it can take waits");
+  }
+  {
+    // Antigravity: one handle's three starved (kept 25 h ago) 26-file submissions and four fresh clean ones, slot spent:
+    // the starved handle does not take the whole claim
+    const { db, s } = mk();
+    keep(db, await multi(db, s, "r20s", 3, 26, H(-30), "r20s"), H(-25), H(-25));
+    for (const h of ["r20c", "r20d", "r20e", "r20f"]) await multi(db, s, h, 1, 26, H(-0.2), h);
+    spent(db);
+    const got = await s.claim(100, 8e6, "claimr20b", 3600, t0, FAR);
+    assert.ok(got.filter((f) => f.handle === "r20s").length <= 26, JSON.stringify(got.map((f) => f.handle)));
+  }
+  {
+    // the slot free: a large starved submission (not overdue) behind 250 small ones received after its last keep is reached and goes first
+    const { db, s } = mk();
+    const [st] = await multi(db, s, "r20t", 1, 60, H(-30), "r20t");
+    keep(db, [st], H(-20), H(-20));
+    for (let i = 0; i < 5; i++) { keysOf[`r20u${i}`] = OTHER.pub; await bulk(db, s, `r20u${i}`, 50, H(-15), `r20u${i}`); }
+    const got = await s.claim(100, 8e6, "claimr20c", 3600, t0, FAR);
+    assert.ok(st.every((q) => got.some((f) => f.seq === q)), "the starved submission is claimed");
+  }
+});
+
 // --- door storage: what a submission may add is reserved before anything is written; files only with their receipts ----
 const count = (db, sql, ...a) => Number(db.prepare(sql).get(...a).n);
 const seedHour = (db, handle, n, at = new Date().toISOString()) => {

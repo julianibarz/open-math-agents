@@ -752,15 +752,18 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
          cw AS (SELECT EXISTS (SELECT 1 FROM f WHERE failed = 0) AS cw),
          na AS (SELECT MAX(COUNT(DISTINCT lower(handle)), 1) AS na FROM f CROSS JOIN cw WHERE NOT (f.failed = 1 AND cw.cw = 1 AND ?13 + f.files > ?11)),
          -- over: would put its handle over its share (or the refused over theirs), sorted after the rest; never one that
-         -- may go first in an empty claim (waited CLAIM_SHARE_WAIT_HOURS, never kept; alone; starved)
+         -- may go first in an empty claim (waited CLAIM_SHARE_WAIT_HOURS, never kept; alone); the starved: the guard-only rows
          e AS (SELECT f.*, na.na, cw.cw, CASE
-             WHEN ?6 = 0 AND ((f.ever = 0 AND f.received <= ?14) OR f.lapses >= ?9 OR f.starved = 1) THEN 0
+             WHEN ?6 = 0 AND ((f.ever = 0 AND f.received <= ?14) OR f.lapses >= ?9) THEN 0
              WHEN (f.failed = 1 AND cw.cw = 1 AND ?13 + f.files > ?11) OR COALESCE(p.taken, 0) + f.files > MAX(?11, (?12 + na.na - 1) / na.na) THEN 1
              ELSE 0 END AS over
            FROM f CROSS JOIN na CROSS JOIN cw LEFT JOIN p ON p.h = lower(f.handle)
            WHERE NOT (?6 = 1 AND f.failed = 1 AND cw.cw = 1 AND ?13 + f.files > ?11))
          SELECT * FROM (SELECT *, 0 AS guard_only, ROW_NUMBER() OVER (PARTITION BY penalized, over, failed, lower(handle) ORDER BY first) AS turn FROM e
            ORDER BY penalized, over, failed, turn, first LIMIT 200)
+         UNION ALL
+         SELECT * FROM (SELECT t.*, 1 AS na, 0 AS cw, 0 AS over, 1 AS guard_only, 0 AS turn FROM t WHERE ?6 = 0 AND starved = 1
+           AND (NOT EXISTS (SELECT 1 FROM t WHERE ever = 0) OR last_keep <= (SELECT MIN(received) FROM t WHERE ever = 0)) ORDER BY first LIMIT 1)
          UNION ALL
          SELECT * FROM (SELECT c.*, o.others, 1 AS na, 0 AS cw, 0 AS over, 1 AS guard_only, 0 AS turn FROM c CROSS JOIN o WHERE ?6 = 0 AND starved = 1 AND first_keep <= ?5 ORDER BY penalized, first LIMIT 1)`,
       ).bind(nowIso, receivedBefore, starve, recent, new Date(overdue).toISOString(),
