@@ -8,8 +8,14 @@
 # infra deferrals and exit 7, the env_commit blob rule, unrecorded wave rows, lost batches, parity for land, timeout
 # phases, catalogue and local prerequisites, chains. Round 2 (22-36): one case per finding A-O. Round 3 (37-45): one
 # case per behavioural fix (findings 1-5, 7, 8). Round 4 (46-52): findings 1-7. Round 5 (53-61): one case per
-# behavioural fix (two majors, the nits). Round 6 (62-63). After round 7 (64-66): the follow-up minors and nit. Rebased on site-second-try 68e6418 (67-68):
-# runner failures on the server (runnerFault, at most SITE_RUNNER_FAULTS) and slowPassed. Rebased on main (70): timing logs.
+# behavioural fix (two majors, the nits). Round 6 (62-63). After round 7 (64-66): the follow-up minors and nit. Rebased
+# on site-second-try 68e6418 (67-68): runner failures on the server (runnerFault, at most SITE_RUNNER_FAULTS) and
+# slowPassed. Rebased on 63bac52 (69): SITE_RUNNER_FAULTS decimal, slowPassed with SITE_SECOND_TRY=0. Rebased on main
+# (70): timing logs. Round 10 (17, extended: every terminal state read from the batch; 27; 71-76): a file at the
+# runner-fault cap checked here, never sent, with the time kept for it; only a check that reached Lean is a runner
+# failure (lease expired, sync busy, exit 75, the checker not started, a lock wait: r_infra; the audit marker: a
+# runner failure); a parity fault checked here; slowPassed only for a pass of what was meant; SITE_SECOND_TRY=0 turns
+# the remote path off; no verdict here at the cap, runnerFaults null or "0".
 # Without SITE_REMOTE_WAVES nothing changes: tests/test_site_batch.sh. Run: bash tests/test_site_batch_remote.sh
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -41,6 +47,7 @@ export PATH="$fx/bin:$PATH"
 cat > "$fx/check.sh" <<EOF
 #!/usr/bin/env bash
 c=\$4; f=\$(git -C "\$WS" diff --name-only "\$c^" "\$c"); echo "\$f" >> "$fx/calls"
+if git -C "\$WS" show "\$c:\$f" | grep -q localnov; then exit 0; fi   # (no verdict at all: a runner failure here)
 if git -C "\$WS" show "\$c:\$f" | grep -q sorry; then echo '{"verdict":"rejected","reason":"uses sorry"}'; exit 0; fi
 id=\$(basename "\$f" .lean); pre=""
 case "\$f" in proofs/*.R[0-9]*.H[0-9]*) pre=reductions/\${id%.H*}.lean ;; proofs/*) pre=statements/\$id.lean ;; esac
@@ -308,6 +315,18 @@ setup; printf '%s\n' "172 proofs/s2.lean alice silent-s2" "173 proofs/s3.lean bo
 SITE_REMOTE_ACCEPT=land run || fail "no event: $(tail -5 "$fx/err")"
 [[ $(reported 172) == landed* && $(reported 173) == landed* && $(local_checks) == 0 ]] || fail "no event: $(reported 172) / $(reported 173)"
 jq -e 'select(.method == "GET" and (.path | test("^/v1/batches/[^/?]+[?]")))' "$MOCK_LF/calls.log" > /dev/null || fail "no event: the batch not read"
+# (round 10, finding 1) Every terminal state is read from the batch, a job cancelled and one without a verdict
+# included: a queued job its lease cancelled (never started: started_at null) and a running job a batch DELETE
+# cancelled (started, no event) never reached a verdict for the server's sake: r_infra, no runnerFault; a job that ran
+# and failed with no verdict (started_at set): a runner failure.
+setup; printf '%s\n' "174 proofs/s2.lean alice silent-leaseexp-s2" "175 proofs/s3.lean bob silent-ranempty-s3" "176 statements/c6.lean carol cancelrun-c6" "177 statements/c7.lean dave fine-c7" | claim
+SITE_REMOTE_ACCEPT=land run || fail "status, terminal: $(tail -5 "$fx/err")"
+[[ $(reported 174) == "defer the checking server did not run its check (lease expired): tried again" && -z $(flags 174) ]] || fail "status, lease: $(reported 174) [$(flags 174)]"
+[[ $(reported 175) == "defer its check on the checking server ended without a verdict (none): tried again" && $(flags 175) == runnerFault ]] || fail "status, ran: $(reported 175) [$(flags 175)]"
+[[ $(reported 176) == "defer the checking server did not run its check (cancelled): tried again" && -z $(flags 176) ]] || fail "status, cancelled running: $(reported 176) [$(flags 176)]"
+[[ $(reported 177) == landed* && $(local_checks) == 0 ]] || fail "status, terminal: $(reported 177), local $(local_checks)"
+grep -q "proofs/s2.lean: its result read from the batch (no event for it; job cancelled)" "$fx/err" &&
+  grep -q "proofs/s3.lean: its result read from the batch (no event for it; job failed)" "$fx/err" || fail "status, terminal: not read from the batch"
 
 # 18. (land needs parity) An accept without the parity fields, or with a sorry in its log, is checked here.
 setup; printf '%s\n' "181 proofs/s2.lean alice noparity-s2" "182 proofs/s3.lean bob sorrywarn-s3" | claim
@@ -391,11 +410,15 @@ mapfile -t bs < <(grep -oE 'files sent to the checking server at once \(batch b_
 jq -e --arg b "${bs[1]:-x}" 'select(.path | startswith("/v1/batches/" + $b + "/renew"))' "$MOCK_LF/calls.log" > /dev/null || fail "E: ${bs[1]:-} never renewed"
 
 # 27. (F) Every infra deferral is bounded by the week rule: a lost batch, a queue that stays full; a receipt past its
-# week is rejected, saying so. (Rebased on 68e6418: a job with no verdict (cancelled) is a runner failure, bounded by
-# its count (SITE_RUNNER_FAULTS), not the week: past its week it still goes back, with runnerFault; case 67.)
-setup; echo "271 proofs/s2.lean alice noverdict-s2" | claim; old 271
+# week is rejected, saying so. (Rebased on 68e6418: a job that ran and gave no verdict is a runner failure, bounded by
+# its count (SITE_RUNNER_FAULTS), not the week: past its week it still goes back, with runnerFault; case 67. Round 10:
+# a job cancelled never reached Lean: the server's doing, bounded by the week, no runnerFault.)
+setup; echo "271 proofs/s2.lean alice ranempty-s2" | claim; old 271
 SITE_REMOTE_ACCEPT=land run || fail "F no verdict: $(tail -5 "$fx/err")"
-[[ $(reported 271) == "defer its check on the checking server ended without a verdict (cancelled): tried again" && $(flags 271) == runnerFault ]] || fail "F no verdict: $(reported 271) [$(flags 271)]"
+[[ $(reported 271) == "defer its check on the checking server ended without a verdict (none): tried again" && $(flags 271) == runnerFault ]] || fail "F no verdict: $(reported 271) [$(flags 271)]"
+setup; echo "274 proofs/s2.lean alice noverdict-s2" | claim; old 274
+SITE_REMOTE_ACCEPT=land run || fail "F cancelled: $(tail -5 "$fx/err")"
+[[ $(reported 274) == "rejected the checking server did not run its check (cancelled): tried again (waited a week)" && -z $(flags 274) ]] || fail "F cancelled: $(reported 274) [$(flags 274)]"
 setup; : > "$MOCK_LF/gone"; echo "272 proofs/s2.lean alice p-s2" | claim; old 272
 SITE_REMOTE_ACCEPT=land run || fail "F lost: $(tail -5 "$fx/err")"
 [[ $(reported 272) == "rejected the checking server lost its batch: tried again (waited a week)" ]] || fail "F lost: $(reported 272)"
@@ -832,10 +855,11 @@ out=$(bash -c '
 [[ -z $out ]] || fail "budget at the tail: $out"
 
 # --- rebased on site-second-try 68e6418: runner failures (runnerFault, sub_slow.f) and slowPassed -------------------
-# 67. A check on the server that ended with no verdict (a fault, a timeout outside Lean, a cancelled job) is a runner
-# failure: back with runnerFault, no try used, while the file has had fewer than SITE_RUNNER_FAULTS (3); then checked
-# here (no runnerFault), where it lands. What never ran a check of the file (a lost batch) is not counted: r_infra, no
-# runnerFault, whatever the count. A site that sends no runnerFaults: the claim is checked here, as one without slow.
+# 67. A check on the server that ran Lean and ended with no verdict (a fault, a timeout outside Lean) is a runner
+# failure: back with runnerFault, no try used, while the file has had fewer than SITE_RUNNER_FAULTS (3); a file that
+# has had 3 is checked here (no runnerFault), never sent (round 10), where it lands. What never ran a check of the file
+# (a lost batch) is not counted: r_infra, no runnerFault. A site that sends no runnerFaults: the claim is checked here,
+# as one without slow.
 setup; echo "671 statements/f1.lean alice flaky" | claim; runf 671 2
 SITE_REMOTE_ACCEPT=land run || fail "runner 2: $(tail -5 "$fx/err")"
 [[ $(reported 671) == "defer the checking server could not check it (leanfast: server crash): tried again" && $(flags 671) == runnerFault && $(local_checks) == 0 ]] ||
@@ -846,8 +870,8 @@ setup; printf '%s
 runf 672 3; runf 673 3; runf 674 3
 SITE_REMOTE_ACCEPT=land run || fail "runner 3: $(tail -5 "$fx/err")"
 for q in 672 673 674; do [[ $(reported $q) == landed* ]] || fail "runner 3: $q $(reported $q) [$(flags $q)]"; done
-(( $(local_checks) == 3 )) && grep -q "3 runner failures already: checked here" "$fx/err" || fail "runner 3: local $(local_checks)"
-setup; : > "$MOCK_LF/gone"; echo "675 proofs/s2.lean alice p-s2" | claim; runf 675 3
+(( $(local_checks) == 3 && $(posts) == 0 )) && grep -q "3 runner failures already: checked here, not sent" "$fx/err" || fail "runner 3: local $(local_checks), posts $(posts)"
+setup; : > "$MOCK_LF/gone"; echo "675 proofs/s2.lean alice p-s2" | claim; runf 675 2
 SITE_REMOTE_ACCEPT=land run || fail "runner, lost batch: $(tail -5 "$fx/err")"
 [[ $(reported 675) == "defer the checking server lost its batch: tried again" && -z $(flags 675) ]] || fail "runner, lost batch: $(reported 675) [$(flags 675)]"
 setup; echo "676 statements/f1.lean alice flaky" | claim; runf 676 0
@@ -892,6 +916,96 @@ setup; printf '%s\n' "692 statements/p1.lean alice fine-p1" "693 statements/p2.l
 SITE_SECOND_TRY=0 SITE_REMOTE_ACCEPT=land SITE_PUSH_MAX=0 run || fail "second try off, passed: $(tail -5 "$fx/err")"
 [[ $(reported 692) == defer* && $(flags 692) == slowPassed && $(reported 693) == defer* && $(flags 693) == slowPassed && $(posts) == 0 ]] ||
   fail "second try off, passed: $(reported 692) [$(flags 692)] / $(reported 693) [$(flags 693)], posts $(posts)"
+
+# --- round 10 (Codex 1-3, Antigravity 1-6, nits) ----------------------------------------------------------------------
+# 71. (Codex 2) A file that has had SITE_RUNNER_FAULTS runner failures is checked here before anything is sent, never
+# sent; and the wait for the server ends by the run's deadline less SITE_CHECK_MAX (and 60 s), so its check here can
+# still start while the server is slow to fail another file (a straggler whose verdict would come after the deadline,
+# as a gateway timeout): that file goes back (no runnerFault, not the server's doing), the capped one lands. Without
+# the reservation the wait ran to the deadline less SITE_REMOTE_TAIL and the capped file went back unchecked.
+setup; echo 400 > "$MOCK_LF/delay"
+printf '%s\n' "711 statements/c1.lean alice fine-c1" "712 statements/c2.lean bob straggler-c2" | claim; runf 711 3
+SITE_DEADLINE=$(( $(date +%s) + 140 )) SITE_CHECK_MAX=20 SITE_REMOTE_TRY_TIMEOUT=60 SITE_REMOTE_TAIL=5 SITE_REMOTE_ACCEPT=land run ||
+  fail "capped, slow server: $(tail -5 "$fx/err")"
+[[ $(reported 711) == landed* && $(local_checks) == 1 ]] || fail "capped, slow server: $(reported 711) [$(flags 711)], local $(local_checks)"
+[[ $(reported 712) == "defer no verdict from the checking server in this run: tried again" && -z $(flags 712) ]] || fail "capped, slow server: $(reported 712) [$(flags 712)]"
+[[ $(jq -sc '[.[].files[].id]' "$MOCK_LF/posts.log") == '["s712"]' ]] || fail "capped, slow server: posts $(jq -sc '[.[].files[].id]' "$MOCK_LF/posts.log")"
+grep -q "the time left is kept for the files checked here" "$fx/err" || fail "capped, slow server: no reservation logged"
+
+# 72. (Codex 3, Antigravity 2-3) Only a check that reached Lean is a runner failure. A lease that expired cancels the
+# queued jobs of a batch (job.failed, verdict null): none is charged a runner failure, whatever its count; a sync busy
+# (main checkout behind oma_commit), leanfast's daemon not answering (exit 75), the checker that could not start, a
+# lock wait that ran out: the server's doing (r_infra, no runnerFault). The audit marker line that did not elaborate
+# (after the compile step: a crafted file can cause it) stays a runner failure.
+setup
+printf '%s\n' "721 statements/e1.lean alice leaseexp-e1" "722 statements/e2.lean bob leaseexp-e2" "723 statements/e3.lean carol leaseexp-e3" \
+  "724 statements/e4.lean dave leaseexp-e4" "725 statements/e5.lean erin syncbusy-e5" "726 statements/e6.lean frank noserver-e6" \
+  "727 statements/e7.lean gina nostart-e7" "728 proofs/s2.lean hal auditmark-s2" "729 statements/e9.lean ivy lockwait-e9" | claim
+runf 721 2; runf 725 2
+SITE_REMOTE_ACCEPT=land run || fail "no Lean: $(tail -5 "$fx/err")"
+for q in 721 722 723 724; do
+  [[ $(reported $q) == "defer the checking server did not run its check (lease expired): tried again" && -z $(flags $q) ]] || fail "lease expired: $q $(reported $q) [$(flags $q)]"
+done
+[[ $(reported 725) == "defer the checking server did not run its check (server: main checkout is behind oma_commit"*"(sync busy)): tried again" && -z $(flags 725) ]] ||
+  fail "sync busy: $(reported 725) [$(flags 725)]"
+[[ $(reported 726) == "defer the checking server did not run its check (leanfast: no server answered): tried again" && -z $(flags 726) ]] || fail "rc 75: $(reported 726) [$(flags 726)]"
+[[ $(reported 727) == "defer the checking server did not run its check (server: cannot start the checker"* && -z $(flags 727) ]] || fail "no start: $(reported 727) [$(flags 727)]"
+[[ $(reported 728) == "defer the checking server could not check it (server: the audit marker line did not elaborate): tried again" && $(flags 728) == runnerFault ]] ||
+  fail "audit marker: $(reported 728) [$(flags 728)]"
+[[ $(reported 729) == "defer the checking server did not run its check (timeout: waited over 1500 s for the module build lock): tried again" && -z $(flags 729) ]] ||
+  fail "lock wait: $(reported 729) [$(flags 729)]"
+(( $(local_checks) == 0 )) && ! grep -q "a runner failure" <(grep -v 'audit marker' "$fx/err") || fail "no Lean: local $(local_checks), $(grep 'a runner failure' "$fx/err")"
+# (a lease expired past the receipt's week: rejected, saying so, as any infra deferral; never a runnerFault)
+setup; echo "720 statements/e0.lean alice leaseexp-e0" | claim; old 720; runf 720 2
+SITE_REMOTE_ACCEPT=land run || fail "lease expired, week: $(tail -5 "$fx/err")"
+[[ $(reported 720) == "rejected the checking server did not run its check (lease expired): tried again (waited a week)" ]] || fail "lease expired, week: $(reported 720)"
+
+# 73. (Antigravity 1) A parity fault (main's tools/check.sh changed since lts-check was reviewed against it: the server
+# cannot vouch) is checked here at once, as a lint fault: no runnerFault, no deferral, in both modes.
+setup; printf '%s\n' "731 statements/q1.lean alice paritychg-q1" "732 proofs/s2.lean bob paritychg-s2" | claim; runf 732 2
+SITE_REMOTE_ACCEPT=land run || fail "parity changed: $(tail -5 "$fx/err")"
+[[ $(reported 731) == landed* && $(reported 732) == landed* && -z $(flags 731) && -z $(flags 732) && $(local_checks) == 2 ]] ||
+  fail "parity changed: $(reported 731) [$(flags 731)] / $(reported 732) [$(flags 732)], local $(local_checks)"
+grep -q "statements/q1.lean (receipt 731): the checking server cannot vouch for it" "$fx/err" || fail "parity changed: not logged"
+setup; echo "733 statements/q3.lean alice paritychg-q3" | claim
+run || fail "parity changed, check: $(tail -5 "$fx/err")"
+[[ $(reported 733) == landed* && -z $(flags 733) && $(local_checks) == 1 ]] || fail "parity changed, check: $(reported 733) [$(flags 733)], local $(local_checks)"
+
+# 74. (Antigravity 4) slowPassed only for a pass of what the claim meant to check: a file owed a second try that the
+# server accepts against a statement that reached main after the claim began (r_ctx_rej: not START's) is no pass:
+# plan() refuses it (r_ctx_same) and it goes back with its count kept (no slowPassed); also when plan() is never
+# reached (no push this run). The same accept against the prerequisites meant (case 68) still sends slowPassed.
+for pm in 60 0; do
+  setup; echo "741 proofs/s9.lean alice p-s9" | claim; slow 741 1
+  git -C "$fx/seed" checkout -q -b envc; echo "s9" > "$fx/seed/statements/s9.lean"; git -C "$fx/seed" add -A; git -C "$fx/seed" commit -qm envc
+  git -C "$fx/seed" checkout -q main; git -C "$fx/seed" rev-parse envc > "$MOCK_LF/env"
+  echo "git -C '$fx/seed' push -q 'file://$fx/origin.git' envc:main" > "$MOCK_LF/onpost"
+  SITE_PUSH_MAX=$pm SITE_REMOTE_ACCEPT=land run || fail "not a pass ($pm): $(tail -5 "$fx/err")"
+  [[ $(reported 741) == defer* && -z $(flags 741) && $(site_commits) == 0 ]] || fail "not a pass ($pm): $(reported 741) [$(flags 741)]"
+  grep -q "proofs/s9.lean (receipt 741): the checking server's accept was against prerequisites this claim did not mean: not a pass" "$fx/err" || fail "not a pass ($pm): not logged"
+done
+
+# 75. (Antigravity 5) SITE_SECOND_TRY=0 with SITE_REMOTE_WAVES=1: the remote path is off entirely: no request at all to
+# the checking server (no capacity call, no lease renewal), the claim checked here.
+setup; echo "751 statements/n1.lean alice fine-n1" | claim
+SITE_SECOND_TRY=0 SITE_REMOTE_ACCEPT=land run || fail "second try off: $(tail -5 "$fx/err")"
+[[ $(reported 751) == landed* && $(local_checks) == 1 && ! -s $MOCK_LF/calls.log ]] && grep -q "SITE_SECOND_TRY=0: the checking server is not used" "$fx/err" ||
+  fail "second try off: $(reported 751), local $(local_checks), calls $(cat "$MOCK_LF/calls.log" 2>/dev/null | wc -l)"
+
+# 76. (Antigravity 6) A check here that gives no verdict for a file with 3 runner failures (never sent: checked here)
+# is a fault (the site's MAX_ATTEMPTS), not a fourth runnerFault. runnerFaults null, or "0" (a string): not the
+# second-try site's numbers, so the claim is checked here (as with none), no runnerFault, no slowPassed.
+setup; echo "761 statements/l1.lean alice localnov-l1" | claim; runf 761 3
+SITE_REMOTE_ACCEPT=land run || fail "local no verdict at 3: $(tail -5 "$fx/err")"
+[[ $(reported 761) == "fault the checker printed no verdict" && -z $(flags 761) && $(posts) == 0 ]] || fail "local no verdict at 3: $(reported 761) [$(flags 761)], posts $(posts)"
+for rf in null '"0"'; do
+  setup; printf '%s\n' "762 statements/l2.lean alice fine-l2" "763 statements/l3.lean bob localnov-l3" | claim
+  jq --argjson f "$rf" 'map(. + {runnerFaults: $f})' "$MOCK_SITE/claim.json" > "$fx/cj" && mv "$fx/cj" "$MOCK_SITE/claim.json"
+  SITE_REMOTE_ACCEPT=land run || fail "runnerFaults $rf: $(tail -5 "$fx/err")"
+  [[ $(reported 762) == landed* && $(posts) == 0 && -z $(flags 762) ]] && grep -q "the site gives no slow/attempts/runnerFaults counts: this claim is checked here" "$fx/err" ||
+    fail "runnerFaults $rf: $(reported 762) [$(flags 762)], posts $(posts)"
+  [[ $(reported 763) != defer* && -z $(flags 763) ]] || fail "runnerFaults $rf, no verdict: $(reported 763) [$(flags 763)]"
+done
 
 # --- rebased on main (shared open-batch map, lane groups, timing logs) ---------------------------------------------------
 # 70. Timing logs: each verdict from the checking server is followed by the times of its check there, as a check here

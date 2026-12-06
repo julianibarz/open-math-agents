@@ -840,17 +840,25 @@ fi
 #                       official verdict: the server has no statement guard, axiom audit or shortest-proof rule); its
 #                       rejections (a genuine Lean error) are final. land: a new file the server accepts lands without
 #                       that check, in waves (BATCH_WAVE_SECONDS, 150), and its proofs follow in a later round.
-#   SITE_REMOTE_FAULT   defer (default): a check on the server that ended with no verdict (a fault, a timeout outside
-#                       Lean's own) is a runner failure, as one here: back to the queue with runnerFault, no try used, at
-#                       most SITE_RUNNER_FAULTS (3) times a file, then checked here; the server's other failures (a POST
-#                       refused, no room, a lost batch, the server silent) go back, no try used (block: a week at most);
-#                       local: checked here instead (Guillaume's client's plan). A lint fault is always checked here (the
-#                       official lint gives the author the reason).
+#   SITE_REMOTE_FAULT   defer (default): a check on the server that ran Lean on the file (or its lint or compile) and
+#                       ended with no verdict (a fault, a timeout outside Lean's own) is a runner failure, as one here:
+#                       back to the queue with runnerFault, no try used, at most SITE_RUNNER_FAULTS (3) times a file; a
+#                       file that has had that many is checked here, never sent; what never reached Lean (a POST
+#                       refused, no room, a lost batch, the server silent, a job cancelled or never started, a sync
+#                       busy, leanfast's daemon not answering, a server fault before the compile step) goes back, no
+#                       try used, uncounted (block: a week at most); local: checked here instead (Guillaume's client's
+#                       plan). A lint fault, or a parity one (main's tools/check.sh changed), is always checked here
+#                       (the official lint gives the author the reason).
+# The remote path needs the second-try site (slow, attempts and runnerFaults: tools/site_batch_remote.sh defers on
+# them): with SITE_SECOND_TRY=0 it is off whatever SITE_REMOTE_WAVES says (no capacity call, no lease renewals).
 # The server unreachable: nothing is claimed (SITE_REMOTE_FAULT=local: the claim is checked here instead). A claim may
 # still hold more files than the room (whole submissions): tools/site_batch_remote.sh sends them in parts that fit.
 # The server failing before any file of the claim was sent: exit 7 (back off), below.
 REMOTE=0; r_backoff=0; LF=(python3 -I "$ROOT/tools/leanfast.py")
 [[ ${SITE_REMOTE_WAVES:-0} == 1 && -n ${LEANFAST_URL:-} && -n ${LEANFAST_KEY_ID:-} && -n ${LEANFAST_SECRET:-} ]] && REMOTE=1
+if (( REMOTE )) && [[ ${SITE_SECOND_TRY:-1} == 0 ]]; then   # (second_try_ok, below, can never hold: so the server is not asked)
+  REMOTE=0; log "SITE_SECOND_TRY=0: the checking server is not used; this claim is checked here"
+fi
 claim_n=${SITE_BATCH_MAX:-100}
 if (( REMOTE )); then
   source "$ROOT/tools/site_batch_remote.sh" || die "cannot load tools/site_batch_remote.sh"

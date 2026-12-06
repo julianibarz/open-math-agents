@@ -23,8 +23,17 @@ Verdicts by content: rejectme -> rejected (a Lean error line in the log), slowpo
 slowbuild -> fault timed_out in phase build, flaky -> fault, lintbad -> fault "lint: ...", noparity -> accepted without
 the parity fields, sorrywarn -> accepted with a sorry warning in its log, silent -> accepted but no job event (only GET
 /v1/batches/{id} has it), slowcut -> fault timed_out in phase lean with Lean's limit cut to 900 s (the build used the
-rest), noverdict -> a failed job whose result has no verdict (cancelled), toobig -> the whole POST refused with 413,
-unpinned -> without env_pinned, anything else accepted with checks and parity "reviewed". Every result has elapsed_ms
+rest), lockwait -> fault timed_out in phase build waiting for the module build lock (Lean never ran), noverdict -> a
+job cancelled before it started (verdict null, reason "cancelled", as lts-api's DELETE), leaseexp -> a queued job
+cancelled by its batch's lease (verdict null, reason "lease expired", as expire_leases), cancelrun -> a running job
+cancelled (a batch DELETE: started, verdict null, no event), ranempty -> a job that ran and failed with a null verdict,
+syncbusy -> fault "server: main checkout is behind oma_commit ... (sync busy)", noserver -> fault "leanfast: no server
+answered" (lts-check exit 75), nostart -> fault "server: cannot start the checker", auditmark -> fault "server: the
+audit marker line did not elaborate" (after the compile step), paritychg -> fault "parity: main's tools/check.sh
+changed", toobig -> the whole POST refused with 413,
+unpinned -> without env_pinned, anything else accepted with checks and parity "reviewed". Events carry the job's state
+(done, failed, cancelled) and GET /v1/batches/{id} its started_at (null for a job that never started) and attempts, as
+lts-api. Every result has elapsed_ms
 4321 (notimes -> none); timesline -> a `check times:` line in its log. Logs (JSON lines): posts.log
 (each POST's fields, files without content but with the git blob id of the content received), calls.log (method, path and time of every request)."""
 import hashlib, hmac, json, os, subprocess, sys, threading, time, urllib.parse
@@ -95,10 +104,27 @@ def result0(content, commit, path):
         return {"verdict": "fault", "reason": "timeout: Lean over 1780 s", "timed_out": True, "timeout_s": 1780, "timeout_phase": "lean", "env_commit": env}
     if "slowcut" in content:
         return {"verdict": "fault", "reason": "timeout: Lean over 900 s", "timed_out": True, "timeout_s": 900, "timeout_phase": "lean", "env_commit": env}
-    if "noverdict" in content:
-        return {"reason": "cancelled", "env_commit": env}
-    if "slowbuild" in content:
+    if "noverdict" in content or "cancelrun" in content:
+        return {"verdict": None, "reason": "cancelled"}
+    if "leaseexp" in content:
+        return {"verdict": None, "reason": "lease expired"}
+    if "ranempty" in content:
+        return {"verdict": None, "reason": "", "checks": ["shortest", "lint", "compile"], "env_commit": env}
+    if "syncbusy" in content:
+        return {"verdict": "fault", "reason": "server: main checkout is behind oma_commit %s (sync busy)" % commit, "env_pinned": False}
+    if "noserver" in content:
+        return {"verdict": "fault", "reason": "leanfast: no server answered", "checks": ["shortest", "lint", "compile"], "env_commit": env}
+    if "nostart" in content:
+        return {"verdict": "fault", "reason": "server: cannot start the checker: No such file or directory (os error 2)"}
+    if "auditmark" in content:
+        return {"verdict": "fault", "reason": "server: the audit marker line did not elaborate", "checks": ["shortest", "lint", "compile"], "env_commit": env}
+    if "paritychg" in content:
+        return {"verdict": "fault", "reason": "parity: main's tools/check.sh changed (sha256 %s) since this checker was reviewed against it; the GitHub checker decides" % ("ab" * 32),
+                "checks": checks, "parity": "changed", "env_commit": env}
+    if "lockwait" in content:
         return {"verdict": "fault", "reason": "timeout: waited over 1500 s for the module build lock", "timed_out": True, "timeout_s": 1500, "timeout_phase": "build", "env_commit": env}
+    if "slowbuild" in content:
+        return {"verdict": "fault", "reason": "timeout: building imported module(s) Mathlib.Foo over 1500 s", "timed_out": True, "timeout_s": 1500, "timeout_phase": "build", "env_commit": env}
     if "flaky" in content:
         return {"verdict": "fault", "reason": "leanfast: server crash", "env_commit": env}
     if "lintbad" in content:
@@ -180,8 +206,10 @@ class H(BaseHTTPRequestHandler):
                     return self.send(404, {"error": "no such batch"})
                 now = time.time()
                 jobs = [{"job_id": j["job_id"], "id": j["id"], "path": j["path"],
-                         "state": ("done" if j["result"]["verdict"] in ("accepted", "rejected") else "failed") if j["ready"] <= now else "queued",
-                         "result": dict(j["result"], attempt=1) if j["ready"] <= now else None} for j in b["jobs"]]
+                         "state": j["state"] if j["ready"] <= now else "queued",
+                         "started_at": (j["started"] if j["ready"] <= now else None),
+                         "attempts": (1 if j["started"] is not None and j["ready"] <= now else 0),
+                         "result": (dict(j["result"], attempt=1) if j["started"] is not None else dict(j["result"])) if j["ready"] <= now else None} for j in b["jobs"]]
             return self.send(200, {"batch_id": b["id"], "state": "done" if all(j["state"] != "queued" for j in jobs) else "open", "jobs": jobs})
         if len(parts) == 5 and parts[1:3] == ["v1", "batches"] and parts[4] == "events":
             bid, after, wait = parts[3], int(q.get("after", 0)), min(int(q.get("wait", 0)), 2)
@@ -201,9 +229,9 @@ class H(BaseHTTPRequestHandler):
                         if j["seq"] is None and j["ready"] <= now:
                             SEQ[0] += 1
                             j["seq"] = SEQ[0]
-                    evs = [{"event_id": j["seq"], "type": "job.done" if j["result"]["verdict"] in ("accepted", "rejected") else "job.failed",
-                            "batch_id": bid, "data": {"job_id": j["job_id"], "id": j["id"], "path": j["path"],
-                                                      "result": dict(j["result"], attempt=1)}}
+                    evs = [{"event_id": j["seq"], "type": "job.done" if j["state"] == "done" else "job.failed",
+                            "batch_id": bid, "data": {"job_id": j["job_id"], "id": j["id"], "path": j["path"], "state": j["state"],
+                                                      "result": dict(j["result"], attempt=1) if j["started"] is not None else dict(j["result"])}}
                            for j in sorted(b["jobs"], key=lambda j: j["seq"] or 0) if j["seq"] is not None and j["seq"] > after and not j["silent"]]
                     done = all(j["seq"] is not None for j in b["jobs"])
                 if evs or done or time.time() >= end:
@@ -255,10 +283,16 @@ class H(BaseHTTPRequestHandler):
             bid = "b_%d" % (len(BATCHES) + 1)
             delay = float(read("delay", "6"))
             jobs = [{"job_id": "j_%s_%d" % (bid, n), "id": f.get("id"), "path": f["path"], "seq": None,
-                     "ready": time.time() + (delay if "straggler" in f["content"] else 0.2), "silent": "silent" in f["content"],
+                     "ready": time.time() + (delay if "straggler" in f["content"] else 0.2), "silent": "silent" in f["content"], "content": f["content"],
                      "result": result(f["content"], b.get("oma_commit", ""), f["path"])} for n, f in enumerate(b["files"])]
             for j in jobs:
                 j["result"].setdefault("verdict", None)
+                c = j.pop("content")
+                j["state"] = ("done" if j["result"]["verdict"] in ("accepted", "rejected") else
+                              "cancelled" if any(m in c for m in ("noverdict", "leaseexp", "cancelrun")) else "failed")
+                # (never started: a job cancelled while queued; started: any other, a running job cancelled included)
+                j["started"] = None if any(m in c for m in ("noverdict", "leaseexp")) else int(time.time())
+                j["silent"] = j["silent"] or "cancelrun" in c   # (lts-api records no event for a running job a batch DELETE cancels)
             BATCHES[bid] = {"id": bid, "jobs": jobs}
             if cb:
                 BY_CLIENT[cb] = bid
