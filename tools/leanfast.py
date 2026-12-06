@@ -13,6 +13,10 @@ Configuration, all from the environment (repository secrets / variables, never c
 Auth (server spec): X-LF-Timestamp = unix seconds; X-LF-Signature = hex HMAC-SHA256(secret,
   timestamp + "." + METHOD + "." + path + "." + sha256_hex(body)); requests more than 5 min off are rejected.
   The signed path is the full request target: path, plus "?" and the query exactly as sent (confirmed 5 Dec).
+  The gateway accepts a signature once (lts-api authenticate: seen_sigs), and timestamps are whole seconds, so two
+  identical requests in one second (two lanes asking /v1/capacity) would share a signature: every request carries a
+  random `nonce` query parameter, part of the signed target (the gateway's query structs ignore unknown parameters;
+  routes without a query ignore the query), and a 401 is retried once with a fresh timestamp, nonce and signature.
 
 Usage:
   leanfast.py check FILE [--commit SHA]            one file (POST /v1/check, waits up to 60 s); prints the JSON result
@@ -20,16 +24,17 @@ Usage:
                                                    prints one JSON result per line (id = file path)
 
 Steps for tools/site_batch.sh (the site's remote lanes, SITE_REMOTE_WAVES=1). Each prints ONE JSON line
-{"status": HTTP status (0: no answer), "retry_after": s or null, "body": the server's JSON or null} and exits 0 (never
-raises: the caller decides what an error means):
+{"status": HTTP status as the server sent it (202 stays 202; 0: no answer), "retry_after": s or null, "body": the
+server's JSON or null} and exits 0 (never raises: the caller decides what an error means):
   leanfast.py capacity                             GET /v1/capacity
   leanfast.py submit MANIFEST --commit SHA [--client-batch-id ID] [--try-timeout S] [--lease S]
                                                    POST /v1/batches; MANIFEST: "<id>\t<path>\t<order>\t<file>" lines
   leanfast.py events BATCH AFTER WAIT              GET /v1/batches/BATCH/events?after=AFTER&wait=WAIT (keeps its lease)
+  leanfast.py status BATCH                         GET /v1/batches/BATCH (its jobs and their results; keeps its lease)
   leanfast.py renew BATCH                          POST /v1/batches/BATCH/renew
   leanfast.py cancel BATCH                         DELETE /v1/batches/BATCH (its queued and running jobs)
 """
-import hashlib, hmac, json, os, sys, time, urllib.error, urllib.parse, urllib.request
+import hashlib, hmac, http.client, json, os, secrets, sys, time, urllib.error, urllib.parse, urllib.request
 
 TIMEOUT = 90
 
@@ -64,34 +69,61 @@ def _config():
     return url.rstrip("/"), key, secret
 
 
-def request(method: str, path: str, payload=None, timeout: int = TIMEOUT):
+def _with_nonce(path: str) -> str:
+    """The path with a fresh random nonce query parameter (it makes every signed target, and so every signature, unique)."""
+    return path + ("&" if "?" in path else "?") + "nonce=" + secrets.token_hex(12)
+
+
+def _send(method: str, path: str, payload=None, timeout: int = TIMEOUT):
+    """One signed request; returns (status, body bytes, headers). Raises urllib.error.HTTPError for an HTTP error."""
     base, key, secret = _config()
     body = b"" if payload is None else json.dumps(payload, separators=(",", ":")).encode()
     ts = str(int(time.time()))
-    req = urllib.request.Request(base + path, data=body if payload is not None else None, method=method)
+    target = _with_nonce(path)
+    req = urllib.request.Request(base + target, data=body if payload is not None else None, method=method)
     req.add_header("X-LF-Key", key)
     req.add_header("X-LF-Timestamp", ts)
-    u = urllib.parse.urlsplit(base + path)
+    u = urllib.parse.urlsplit(base + target)
     req.add_header("X-LF-Signature", sign(secret, ts, method, u.path + ("?" + u.query if u.query else ""), body))
     if payload is not None:
         req.add_header("Content-Type", "application/json")
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.load(r)
+        return r.status, r.read(), r.headers
+
+
+def _signed(method: str, path: str, payload=None, timeout: int = TIMEOUT):
+    """_send, retried once on 401 (a signature refused, e.g. one the gateway saw already) with a fresh signature."""
+    try:
+        return _send(method, path, payload, timeout)
+    except urllib.error.HTTPError as e:
+        if e.code != 401:
+            raise
+        return _send(method, path, payload, timeout)
+
+
+def request(method: str, path: str, payload=None, timeout: int = TIMEOUT):
+    _, raw, _ = _signed(method, path, payload, timeout)
+    return json.loads(raw)
 
 
 def call(method: str, path: str, payload=None, timeout: int = TIMEOUT) -> dict:
-    """request(), but every outcome as {status, retry_after, body}: an HTTP error keeps its status (429: Retry-After),
-    no answer at all (network, TLS, timeout) is status 0."""
+    """request(), but every outcome as {status, retry_after, body}: the server's own status (200, 202, ...); an HTTP
+    error keeps its status (429: Retry-After); no answer at all (network, TLS, timeout, a broken HTTP answer) is 0."""
     try:
-        return {"status": 200, "retry_after": None, "body": request(method, path, payload, timeout)}
+        st, raw, _ = _signed(method, path, payload, timeout)
+        try:
+            body = json.loads(raw or b"null")
+        except ValueError:
+            return {"status": 0, "retry_after": None, "body": {"error": f"HTTP {st}: not JSON"}}
+        return {"status": st, "retry_after": None, "body": body}
     except urllib.error.HTTPError as e:
         try:
             body = json.loads(e.read() or b"null")
-        except ValueError:
+        except (ValueError, OSError, http.client.HTTPException):
             body = None
         ra = e.headers.get("Retry-After") if e.headers else None
         return {"status": e.code, "retry_after": int(ra) if ra and ra.isdigit() else None, "body": body}
-    except (urllib.error.URLError, OSError, ValueError) as e:
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as e:
         return {"status": 0, "retry_after": None, "body": {"error": str(e)[:200]}}
 
 
@@ -179,6 +211,8 @@ def main(argv):
     elif argv[:1] == ["events"] and len(argv) == 4:
         q = urllib.parse.quote(argv[1])
         print(json.dumps(call("GET", f"/v1/batches/{q}/events?after={int(argv[2])}&wait={int(argv[3])}", timeout=int(argv[3]) + 20)))
+    elif argv[:1] == ["status"] and len(argv) == 2:
+        print(json.dumps(call("GET", f"/v1/batches/{urllib.parse.quote(argv[1])}", timeout=30)))
     elif argv[:1] == ["renew"] and len(argv) == 2:
         print(json.dumps(call("POST", f"/v1/batches/{urllib.parse.quote(argv[1])}/renew", {}, timeout=30)))
     elif argv[:1] == ["cancel"] and len(argv) == 2:
