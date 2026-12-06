@@ -13,7 +13,10 @@ takes), postlate ("n": the next n POSTs make their batch, then answer only after
 events request takes before it answers), deleteslow (seconds every DELETE takes), unpinned
 (results without env_pinned; default env_pinned: true, as lts-check on a per-commit snapshot), env (the env_commit to
 answer with, default the oma_commit sent), delay (seconds before a "straggler" file's
-result, default 6), onpost (a bash command run once, at the next POST).
+result, default 6), onpost (a bash command run once, at the next POST), noid ("n": the next n POSTs make their batch,
+then answer 202 without a batch_id), made503 ("n": the next n POSTs make their batch, then answer 503, as a proxy
+whose upstream answer was lost), dup503 ("n": the next n POSTs of a client_batch_id that has a batch answer 503),
+capdelays (seconds, one a line, each taken by one capacity call before it answers).
 Verdicts by content: rejectme -> rejected (a Lean error line in the log), slowpoke -> fault timed_out in phase lean,
 slowbuild -> fault timed_out in phase build, flaky -> fault, lintbad -> fault "lint: ...", noparity -> accepted without
 the parity fields, sorrywarn -> accepted with a sorry warning in its log, silent -> accepted but no job event (only GET
@@ -145,6 +148,12 @@ class H(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         q = dict(urllib.parse.parse_qsl(u.query))
         if u.path == "/v1/capacity":
+            with LOCK:
+                ds = read("capdelays").split()
+                if ds:
+                    open(os.path.join(D, "capdelays"), "w").write("\n".join(ds[1:]))
+            if ds:
+                time.sleep(float(ds[0]))
             limit = int(read("limit", "120"))
             with LOCK:
                 q = queued_now()
@@ -223,6 +232,8 @@ class H(BaseHTTPRequestHandler):
         limit = int(read("limit", "120"))
         with LOCK:
             cb = b.get("client_batch_id")
+            if cb and cb in BY_CLIENT and take("dup503"):
+                return self.send(503, {"error": "mock: upstream lost"})
             if cb and cb in BY_CLIENT:
                 old = BATCHES[BY_CLIENT[cb]]
                 return self.send(200, {"batch_id": old["id"], "jobs": [], "duplicate": True})
@@ -242,6 +253,10 @@ class H(BaseHTTPRequestHandler):
                 BY_CLIENT[cb] = bid
         if take("postlate"):   # the batch is made, its answer comes late (the client may have given up)
             time.sleep(float(read("postlatesecs", "10") or 10))
+        if take("made503"):   # the batch is made, the answer lost on the way (a proxy's 503)
+            return self.send(503, {"error": "mock: upstream answer lost"})
+        if take("noid"):   # the batch is made, the answer names none
+            return self.send(202, {"jobs": []})
         return self.send(202, {"batch_id": bid, "jobs": [{"id": j["id"], "job_id": j["job_id"], "path": j["path"]} for j in jobs]})
 
     def do_DELETE(self):
