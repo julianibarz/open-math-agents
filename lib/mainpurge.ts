@@ -46,7 +46,7 @@ type Rule = { normLen: (src: string) => number; isShorter: (cur: number, next: n
 type Answer = { status: number; body: Record<string, unknown> };
 const errorOf = (e: unknown) => String(e instanceof Error ? e.message : e).slice(0, 200);
 
-/** purge_candidates {paths?}: {ok, candidates, commit, scanned, cursor, tail, bytes, skipped?}; the gate closed: skipped "closed". */
+/** purge_candidates {paths?}: {ok, candidates, commit, scanned, cursor, tail, tailDone, bytes, skipped?}; the gate closed: skipped "closed". */
 export async function purgeCandidatesAction(
   store: QueueStore, b: Record<string, unknown>, now: Date, rule: Rule, gate: () => Promise<boolean> = async () => false,
 ): Promise<Answer> {

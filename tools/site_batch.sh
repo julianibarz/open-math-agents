@@ -568,17 +568,23 @@ ms_bounded() {
 #   - purge_confirm: the confirmed ones (commit, when it was fetched), which the site rejects only if still as offered
 #     (queued, never claimed, received by then), with the offer's cursors (cursor, tail) once every candidate of it was
 #     judged: the site moves them only with the confirmations (and oma-purge-last is written only then), so a round cut
-#     short or lost is offered again. A round starts only with 20 s left, a candidate is judged only with 15 s left.
+#     short or lost is offered again. A round starts only with 20 s left, a candidate is judged only with 15 s left,
+#     and a blob read always leaves 10 s for the round's purge_confirm. Rounds go on until the sweep's cursor is back at
+#     0 and the tail is drained (tailDone).
 # Any failure (the fetch, a call, the tree) confirms nothing: the receipts stay queued for a claim to decide.
 PG_DIR="$BC/purge"
+# pg_secs: a blob read's time, at most 30 s, and always 10 s left after it for the round's purge_confirm
+pg_secs() { local s=$(( ms_end - $(date +%s) - 10 )); (( s > 30 )) && s=30; (( s >= 2 )) && echo "$s"; }
 # pg_len <main's blob> <the candidate's normLen>: "shorter|not_shorter <main's length>" (cached by blob), or fails
 pg_len() {
   local b=$1 n=$2 f="$PG_DIR/blob.$1" s m
   if [[ ! -f $f.len ]]; then
-    s=$(ms_secs 30) || return 1
-    # (each in a process group of its own, stopped whole at its time: run_grp, as every bounded git call of the job)
-    run_grp "$s" 2 "${G[@]}" cat-file blob "$b" > "$f" 2> /dev/null || return 1   # (a blob-less clone fetches it)
-    [[ $(run_grp "$s" 2 "${G[@]}" hash-object --no-filters -t blob "$f" 2> /dev/null) == "$b" ]] || return 1   # (read whole)
+    # (each in a process group of its own, stopped whole at its time: run_grp, as every bounded git call of the job; its
+    # stdin never the list of candidates being read; the time taken again for each call)
+    s=$(pg_secs) || return 1
+    run_grp "$s" 2 "${G[@]}" cat-file blob "$b" > "$f" 2> /dev/null < /dev/null || return 1   # (a blob-less clone fetches it)
+    s=$(pg_secs) || return 1
+    [[ $(run_grp "$s" 2 "${G[@]}" hash-object --no-filters -t blob "$f" 2> /dev/null < /dev/null) == "$b" ]] || return 1   # (read whole)
     python3 -I "$ROOT/tools/prooflen.py" "$f" > "$f.len.tmp" 2> /dev/null && mv "$f.len.tmp" "$f.len" || return 1
   fi
   m=$(cat "$f.len"); [[ $m =~ ^[0-9]+$ ]] || return 1
@@ -671,22 +677,26 @@ purge_run() {
     (( n == 0 )) || log "purge: round $round: $n offered, $k confirmed on main ${PC:0:12}, $rej rejected"
     (( whole )) || break
     cur=$(jq -r '.cursor // 0' <<< "$ans")
-    [[ $cur == 0 ]] && break   # (the sweep reached the end of the queue)
+    # (the sweep reached the end of the queue, and the tail was drained: a tail cut by its share of the scan is asked
+    # for again, whatever the sweep's place)
+    [[ $cur == 0 && $(jq -r 'if .tailDone == false then "no" else "yes" end' <<< "$ans") == yes ]] && break
   done
   log "purge: $conf queued receipt(s) rejected as on main"
   return 0
 }
-# purge_bounded <seconds>: purge_run in a process of its own, stopped at the end of that budget (as ms_bounded)
+# purge_bounded <seconds>: purge_run in a process of its own, never holding --main-sync's lock (fd 9), stopped at the
+# end of that budget exactly as ms_bounded stops a sync: its own deadline 6 s before the end (every bounded call of it,
+# run_grp with at most 2 s to KILL, over 4 s before the end), then kill_bounded (TERM to it, every process under it and
+# every process group of theirs, a leader-less one too, KILL within 2 s): no git helper of it outlives it, none keeps the
+# lock from the next --main-sync
 purge_bounded() {
-  local b=$1 end pid pids k
+  local b=$1 end pid
   end=$(( $(date +%s) + b ))
-  ( ms_end=$(( end - 4 )); purge_run ) & pid=$!
-  while kill -0 "$pid" 2> /dev/null && (( $(date +%s) < end - 2 )); do command sleep 0.2; done
+  ( exec 9>&-; ms_end=$(( end - 6 )); purge_run ) & pid=$!
+  while kill -0 "$pid" 2> /dev/null && (( $(date +%s) < end - 3 )); do command sleep 0.2; done
   if kill -0 "$pid" 2> /dev/null; then
     log "purge: ran out of its ${b} s: stopped"
-    pids=$(tree_pids "$pid"); kill -TERM $pids 2> /dev/null
-    for (( k = 0; k < 20; k++ )); do kill -0 "$pid" 2> /dev/null || break; command sleep 0.1; done
-    kill -KILL $pids 2> /dev/null
+    kill_bounded 2 "$pid"
   fi
   wait "$pid"
   rm -rf "${PG_DIR:?}" "${MS_DIR:?}"; return 0
@@ -695,7 +705,7 @@ if [[ ${1:-} == --main-sync ]]; then
   b=${SITE_MAIN_SYNC_FULL_SECONDS:-1500}; [[ $b =~ ^[0-9]+$ ]] || b=1500
   d=${SITE_DEADLINE:-0}; [[ $d =~ ^[0-9]+$ ]] || d=0
   (( d == 0 || d >= $(date +%s) + b )) || b=$(( d - $(date +%s) ))
-  (( b > 4 )) || { log "main index: no time for a sync before the deadline"; exit 0; }
+  (( b > 6 )) || { log "main index: no time for a sync before the deadline"; exit 0; }
   ms_bounded full "$b"
   # then the queue's purge, confirmed on main as this job fetches it (above), in its own budget
   if [[ ${SITE_PURGE:-1} != 0 ]]; then

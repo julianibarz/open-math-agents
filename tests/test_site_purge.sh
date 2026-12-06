@@ -12,8 +12,9 @@
 # carries the offer's cursors (cursor, tail) once every candidate was judged, even with no confirmation, and nothing
 # moves them otherwise (the site stores them with the confirmations: a lost round is offered again); oma-purge-last
 # moves only once the first round was confirmed whole; rounds go on while the cursor has not come back to 0, each only
-# with 20 s left (a candidate judged only with 15 s left); a slow site is stopped at SITE_PURGE_SECONDS; SITE_PURGE=0
-# runs none; a claim run never runs it.
+# with 20 s left (a candidate judged only with 15 s left), and also while the tail is not drained (tailDone false); a
+# slow site is stopped at SITE_PURGE_SECONDS; a stalled fetch whose helper ignores TERM leaves nothing running and the
+# --main-sync lock free, at its own time and at the purge's deadline; SITE_PURGE=0 runs none; a claim run never runs it.
 # Run: bash tests/test_site_purge.sh
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -172,13 +173,56 @@ rm -f "$MOCK_SITE/cands_delay"
 
 # 8. a slow site: stopped at SITE_PURGE_SECONDS; SITE_PURGE=0: none
 rm -f "$MOCK_SITE"/cands.*.json; echo 60 > "$MOCK_SITE/cands_delay"
-t=$(date +%s); SITE_PURGE_SECONDS=25 run --main-sync; t=$(( $(date +%s) - t ))
-(( t < 40 )) && grep -Eq "purge: ran out of its 25 s|candidates could not be read" "$fx/err" && [[ ! -s $MOCK_SITE/confirm.log ]] && ok "stopped at its budget ($t s)" || fail "budget: $t s $(grep purge "$fx/err")"
+t=$(date +%s); SITE_PURGE_SECONDS=27 run --main-sync; t=$(( $(date +%s) - t ))
+(( t < 40 )) && grep -Eq "purge: ran out of its 27 s|candidates could not be read" "$fx/err" && [[ ! -s $MOCK_SITE/confirm.log ]] && ok "stopped at its budget ($t s)" || fail "budget: $t s $(grep purge "$fx/err")"
 rm -f "$MOCK_SITE/cands_delay"
 SITE_PURGE=0 run --main-sync
 [[ ! -e $MOCK_SITE/candidates.log ]] && ok "SITE_PURGE=0: none" || fail "SITE_PURGE=0 still asked"
 SITE_DEADLINE=$(( $(date +%s) + 15 )) run --main-sync
 [[ ! -e $MOCK_SITE/candidates.log ]] && ok "no time before the deadline: none" || fail "purged past the deadline"
+
+# 8b. rounds go on while the tail is not drained, even with the sweep's cursor back at 0 (tailDone false)
+rm -f "$MOCK_SITE"/cands.*.json
+offer 1 0 "$(cand 71 statements/st.lean "$(blob a)")"; jq -c '.tailDone = false' "$MOCK_SITE/cands.1.json" > "$MOCK_SITE/c.tmp" && mv "$MOCK_SITE/c.tmp" "$MOCK_SITE/cands.1.json"
+offer 2 0 "$(cand 72 statements/st.lean "$(blob b)")"
+offer 3 0 "$(cand 73 statements/st.lean "$(blob c)")"
+run --main-sync
+[[ $(wc -l < "$MOCK_SITE/candidates.log") == 2 && $(confirmed | jq -c 'map(.seq)') == "[71,72]" ]] && ok "a tail not drained: asked again; drained and the cursor at 0: done" ||
+  fail "tail: $(wc -l < "$MOCK_SITE/candidates.log") rounds, $(confirmed)"
+
+# 8c. a purge fetch whose leader ends on TERM while its helper ignores TERM (git gone, its git-remote-https living on):
+# at its own time (a real --main-sync, holding its lock), and at purge_bounded's deadline (the call's own time made
+# longer than the budget): nothing of it survives, none was given the lock's fd 9, and the next --main-sync takes the lock
+realgit=$(command -v git); mkdir -p "$fx/stallbin"
+cat > "$fx/stallbin/git" <<EOF2
+#!/bin/bash
+if [[ " \$* " == *" fetch "* && "\$*" == *refs/batch/main-purge* ]]; then
+  ( trap '' TERM; exec -a oma-purge-helper-$PORT sleep 300 ) &
+  exec -a oma-purge-stall-$PORT sleep 300
+fi
+exec "$realgit" "\$@"
+EOF2
+chmod +x "$fx/stallbin/git"
+stalled() { pgrep -f "oma-purge-(helper|stall)-$PORT" > /dev/null; }
+lockf="$fx/ws/.git/oma-main-sync.flock"
+rm -f "$MOCK_SITE"/cands.*.json; offer 1 0 "$(cand 81 statements/st.lean "$(blob a)")"
+t=$(date +%s); PATH="$fx/stallbin:$PATH" SITE_PURGE_SECONDS=30 run --main-sync; t=$(( $(date +%s) - t )); sleep 0.3
+! stalled && flock -n "$lockf" true && grep -q "purge: main could not be fetched" "$fx/err" && [[ ! -s $MOCK_SITE/confirm.log ]] &&
+  ok "a stalled purge fetch, its helper ignoring TERM: stopped at its time ($t s), nothing left, the lock free" ||
+  { fail "stalled purge fetch ($t s): $(pgrep -af "oma-purge-.*-$PORT") lock $(flock -n "$lockf" true && echo free || echo held): $(tail -5 "$fx/err")"; pkill -KILL -f "oma-purge-.*-$PORT"; }
+SITE_PURGE=0 run --main-sync
+! grep -q "another --main-sync runs" "$fx/err" && ok "the next --main-sync takes the lock" || fail "the lock still held: $(cat "$fx/err")"
+rm -f "$MOCK_SITE"/cands.*.json "$MOCK_SITE"/candidates.log; offer 1 0 "$(cand 82 statements/st.lean "$(blob a)")"
+PATH="$fx/stallbin:$PATH" WS="$fx/ws" BC="$fx/bc9" ROOT="$fx/repo" bash -c '
+  source /dev/stdin <<< "$(sed -n "/^log() /p; /^SUB_RE=/p; /^grp_stop() {/,/^}/p; /^run_grp() {/,/^}/p; /^kill_bounded() {/,/^}/p; /^token() {/,/^}/p; /^SYNC_FETCH=/p; /^MS_DIR=/,/^main_sync_run()/p; /^PG_DIR=/,/^if \[\[ \${1:-} == --main-sync \]\]; then\$/p" "$0" | sed "\$d")"
+  exec 9> "$1"; flock -n 9 || { echo "no lock" >&2; exit 3; }
+  GD="$WS/.git/oma-main-sync"; G=(git -C "$GD"); SITE=$OMA_SITE; mkdir -p "$BC"; MAIN_REF=refs/batch/main-full
+  ms_secs() { echo 300; }   # (a call whose own time is past the budget: only purge_bounded stops it)
+  t0=$(date +%s); purge_bounded 30; echo "took $(( $(date +%s) - t0 ))" >&2' "$fx/repo/tools/site_batch.sh" "$lockf" 2> "$fx/err"
+dt=$(sed -n 's/^took //p' "$fx/err"); sleep 0.3
+[[ $dt =~ ^[0-9]+$ ]] && (( dt <= 31 )) && ! stalled && flock -n "$lockf" true && grep -q "purge: ran out of its 30 s: stopped" "$fx/err" &&
+  ok "the same at purge_bounded's deadline ($dt s): nothing left, the lock free" ||
+  { fail "purge deadline: $dt s, $(pgrep -af "oma-purge-.*-$PORT") lock $(flock -n "$lockf" true && echo free || echo held): $(cat "$fx/err")"; pkill -KILL -f "oma-purge-.*-$PORT"; }
 
 # 9. a claim run never purges
 run

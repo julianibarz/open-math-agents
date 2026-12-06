@@ -873,7 +873,7 @@ export interface QueueStore {
  */
 export type PurgeCandidate = { seq: number; path: string; gitBlob: string; normLen: number | null; reason: OnMainReason };
 /** cursor, tail: the sweep's and the tail's next starts, for purge_confirm to store (null: not read); bytes: the proof bodies read; skipped: no_index (no usable index). */
-export type PurgeOffer = { candidates: PurgeCandidate[]; commit: string | null; scanned: number; cursor: number | null; tail: number | null; bytes: number; skipped?: string };
+export type PurgeOffer = { candidates: PurgeCandidate[]; commit: string | null; scanned: number; cursor: number | null; tail: number | null; tailDone?: boolean; bytes: number; skipped?: string };
 /** A receipt the batch job confirmed on its own main (commit): already_on_main, or not_shorter with both lengths
  * (len: the candidate's, as offered; mainLen: main's proof, measured by the job with tools/prooflen.py). */
 export type PurgeConfirmItem = { seq: number; path: string; reason: OnMainReason; len?: number; mainLen?: number };

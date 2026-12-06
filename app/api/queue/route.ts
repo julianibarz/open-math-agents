@@ -143,7 +143,7 @@ async function post(req: Request) {
       return json(r.body, r.status);
     }
     default:
-      return json({ error: "bad_request", hint: "action: claim | renew | report | credit | owed | release | main_state | main_sync | purge_candidates | purge_confirm" }, 400);
+      return json({ error: "bad_request", hint: "action: claim | renew | report | credit | owed | release | main_state | main_sync | main_invalidate | purge_candidates | purge_confirm" }, 400);
   }
 }
 export const GET = guarded(get);

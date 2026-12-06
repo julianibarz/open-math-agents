@@ -906,7 +906,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    * the chain, so every later one is newer too), where the window goes back to the start and the tail waits. Bodies are
    * read only for proofs that differ from the copy's, in seq order, at most `batchBytes` a read and `maxBytes` a call. At
    * most `limit` candidates a call; when the limit or the byte budget stops it, each cursor stays at the last receipt of
-   * its own decided. Nothing is written: the offer names the cursors' next places (cursor, tail), which purgeConfirm
+   * its own decided; tailDone says whether the tail was drained (else the job asks again, whatever the window's cursor).
+   * Nothing is written: the offer names the cursors' next places (cursor, tail), which purgeConfirm
    * stores with the job's confirmations, so a round whose confirmations are lost moves neither.
    */
   async purgeCandidates(now: Date, o: {
@@ -1018,7 +1019,10 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     };
     const next = !window ? after : stopBefore === null && window.ended ? 0 : upTo(after, window.ids);
     const nextTail = !tail ? tailAfter : upTo(tailAfter, tail.ids);
-    return { candidates: out, commit: snap.commit, scanned: examined, cursor: next, tail: nextTail, bytes };
+    // (the tail drained: its stretch reached the end of the queue, or of what this copy may judge, and every receipt of
+    // it was decided; otherwise the job asks again even when the window came back to the start)
+    const tailDone = !!tail && tail.ended && (stopBefore === null || tail.ids.every((w) => w < stopBefore!));
+    return { candidates: out, commit: snap.commit, scanned: examined, cursor: next, tail: nextTail, tailDone, bytes };
   }
   /**
    * The receipts the batch job confirmed on main as it fetched it (o.commit, fetched at o.observedAt), rejected as the

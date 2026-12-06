@@ -457,6 +457,46 @@ OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=120 tools/oma.sh send 2
 mv "$T/upstream.off" "$T/upstream.git"
 check "OMA_SUBMIT=site: the confirmation fetch failing prints no hint; the files receipted" \
   '[ $RC -eq 0 ] && [ ! -s "$GH_LOG" ] && [[ "$OUT" != *"the site expects proofs/s-l"* ]] && grep -q "proofs/s-la.lean" .oma/batch/sent.tsv'
+# the hint step hangs (a confirmation fetch, then a blob fetched lazily, that never answer, their helper ignoring TERM):
+# bounded by OMA_HINT_SECONDS, its whole process group stopped; the receipted files' bookkeeping done before it (sent.tsv,
+# no sending.tsv, leases released, the batch lock free); the next send POSTs nothing again
+REALGIT=$(command -v git); mkdir -p "$T/hangbin"
+cat > "$T/hangbin/git" <<HANG
+#!/bin/bash
+if { [ -e "$T/hang_fetch" ] && [[ " \$* " == *" fetch "* && "\$*" == *refs/oma/confirm-main* ]]; } || { [ -e "$T/hang_blob" ] && [[ "\$1 \$2" == "cat-file blob" ]]; }; then
+  ( trap '' TERM; exec -a oma-hint-helper-$PORT sleep 300 ) &
+  exec -a oma-hint-stall-$PORT sleep 300
+fi
+exec "$REALGIT" "\$@"
+HANG
+chmod +x "$T/hangbin/git"
+hung() { pgrep -f "oma-hint-(helper|stall)-$PORT" > /dev/null; }
+posts() { grep -c '"method": "POST", "path": "/api/submit"' "$MOCK_LOG" 2>/dev/null || true; }
+for what in fetch blob; do
+  site_files "h${what:0:1}a" "h${what:0:1}b" "h${what:0:1}c"; main_has "h${what:0:1}a" "h${what:0:1}b"; : > "$GH_LOG"; : > "$MOCK_LOG"
+  echo "touch '$T/hang_$what'" > "$T/on_submit"   # (during the POST: after the batch's own reads)
+  t0=$(date +%s)
+  OUT="$(PATH="$T/hangbin:$PATH" OMA_HINT_SECONDS=3 OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=125 tools/oma.sh send 2>&1)"; RC=$?
+  dt=$(( $(date +%s) - t0 )); sleep 0.3
+  check "OMA_SUBMIT=site: a hung hint $what (lazy, its helper ignoring TERM) is stopped at OMA_HINT_SECONDS, nothing of it left (${dt} s)" \
+    '[ $RC -eq 0 ] && (( dt <= 12 )) && ! hung && [[ "$OUT" == *"could not be checked against upstream main in time"* ]] && ! git show-ref -q --verify refs/oma/confirm-main'
+  check "OMA_SUBMIT=site: ... the receipted files recorded before it (sent.tsv, no sending.tsv, leases released, lock free)" \
+    '! for x in a b c; do grep -q "proofs/s-h${what:0:1}$x.lean" .oma/batch/sent.tsv || echo missing; done | grep -q missing && [ ! -e .oma/batch/sending.tsv ] && [ ! -e .oma/batch/lock ] && [ "$(grep -c "/api/desk/release" "$MOCK_LOG")" = 3 ] && [ ! -e .oma/batch/site.hints ]'
+  pkill -KILL -f "oma-hint-(helper|stall)-$PORT" 2>/dev/null; rm -f "$T/hang_$what"
+  n=$(posts); OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=126 tools/oma.sh send 2>&1)"
+  check "OMA_SUBMIT=site: ... and the next send POSTs nothing again" '[ "$(posts)" = "$n" ] && [ ! -s "$GH_LOG" ]'
+done
+# the send stopped (^C) during a hung hint step: the bookkeeping was done before it; the step's group stopped with it
+site_files hka hkb hkc; main_has hka hkb; : > "$GH_LOG"; : > "$MOCK_LOG"
+echo "touch '$T/hang_fetch'" > "$T/on_submit"
+PATH="$T/hangbin:$PATH" OMA_HINT_SECONDS=100 OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=127 setsid tools/oma.sh send > "$T/kill.out" 2>&1 & sp=$!
+for i in $(seq 1 100); do hung && break; sleep 0.1; done
+sleep 0.5; kill -INT -- "-$sp" 2>/dev/null; wait "$sp" 2>/dev/null; sleep 0.5
+check "OMA_SUBMIT=site: a send stopped during the hint step: its fetch stopped too, the files already recorded, the lock free" \
+  '! hung && grep -q "proofs/s-hka.lean" .oma/batch/sent.tsv && grep -q "proofs/s-hkc.lean" .oma/batch/sent.tsv && [ ! -e .oma/batch/sending.tsv ] && [ ! -e .oma/batch/lock ]'
+pkill -KILL -f "oma-hint-(helper|stall)-$PORT" 2>/dev/null; rm -f "$T/hang_fetch"
+n=$(posts); OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=128 tools/oma.sh send 2>&1)"
+check "OMA_SUBMIT=site: ... and the next send POSTs nothing again" '[ "$(posts)" = "$n" ] && [ ! -s "$GH_LOG" ]'
 # the shortcut "main's proof is the very one the site compared with" only for a not_shorter hint: an already_on_main
 # hint on a proof whose bytes main does not have (main has a much longer one, at the very mainCommit) is not confirmed
 site_files ha hb hc; main_has hb; : > "$GH_LOG"

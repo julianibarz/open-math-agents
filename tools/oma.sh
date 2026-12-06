@@ -526,6 +526,36 @@ site_hints() {
   rm -f "$tmp" "$tmp.old" "$tmp.new"
   return 0
 }
+# hint_step <list>: the site's hints (site.hints) on the files of <list> (a copy of the batch as sent: the receipted
+# files' blobs), checked against upstream main fetched now (site_hints), the WHOLE step bounded by OMA_HINT_SECONDS
+# (60): the fetch and the blobs site_hints reads (which a partial clone fetches lazily) run in a process group of their
+# own (job control on for that one job), stopped whole at the deadline (TERM, KILL 2 s later), its remote helpers too.
+# Called only once the batch's bookkeeping is done (sent.tsv, sending.tsv, the leases), so nothing it does, nor its
+# failure, nor this process stopped meanwhile, makes a receipted file go out again. Advisory: no answer in time,
+# nothing printed.
+hint_step() {
+  local list=$1 secs=${OMA_HINT_SECONDS:-60} pid k=0
+  [[ $secs =~ ^[1-9][0-9]*$ ]] || secs=60
+  set -m
+  ( if git fetch -q --no-tags --no-write-fetch-head "https://github.com/$UPSTREAM_REPO.git" "+refs/heads/main:refs/oma/confirm-main" 2>/dev/null; then
+      site_hints "$list" "$(git rev-parse -q --verify 'refs/oma/confirm-main^{commit}' 2>/dev/null)"
+    fi ) < /dev/null & pid=$!
+  set +m
+  # (this send stopped meanwhile, ^C: the step's group stopped with it, never left fetching)
+  trap 'kill -KILL -- "-$pid" 2>/dev/null; exit 130' INT TERM HUP
+  while kill -0 "$pid" 2>/dev/null && (( k < secs * 10 )); do sleep 0.1; k=$((k + 1)); done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -TERM -- "-$pid" 2>/dev/null || true; k=0
+    while kill -0 -- "-$pid" 2>/dev/null && (( k < 20 )); do sleep 0.1; k=$((k + 1)); done
+    kill -KILL -- "-$pid" 2>/dev/null || true
+    echo "oma: the site's hints could not be checked against upstream main in time (${secs} s): none printed (your files are receipted)"
+  fi
+  wait "$pid" 2>/dev/null || true   # (set -e: its status, 143 once stopped, is not this send's)
+  trap - INT TERM HUP
+  git update-ref -d refs/oma/confirm-main 2>/dev/null || true
+  rm -f "$BATCH_DIR/site.hints" "$list"
+  return 0
+}
 batch_send() (
   batch_lock; trap 'rm -f "${idx:-}"; [ -z "${sending:-}" ] || rm -f "$sending.pushed" "$sending.order"; batch_unlock' EXIT
   sending="$BATCH_DIR/sending.tsv"
@@ -627,14 +657,13 @@ open(sys.argv[4], "w", encoding="utf-8").write("".join("\t".join(r) + "\n" for r
   if [[ ${OMA_SUBMIT:-} == site || ${OMA_SUBMIT:-} == shadow ]]; then
     rc=0; site_send "$sending" || rc=$?
     # the site's hints (advisory: the files are receipted, nothing changes for them), printed only once confirmed
-    # against upstream main fetched NOW, after the site answered, into a ref of its own; not fetched: none printed
-    if [[ $rc == 0 || $rc == 10 ]] && [ -s "$BATCH_DIR/site.hints" ]; then
-      if git fetch -q --no-tags --no-write-fetch-head "https://github.com/$UPSTREAM_REPO.git" "+refs/heads/main:refs/oma/confirm-main" 2>/dev/null; then
-        site_hints "$sending" "$(git rev-parse -q --verify 'refs/oma/confirm-main^{commit}' 2>/dev/null)"
-      fi
-      git update-ref -d refs/oma/confirm-main 2>/dev/null || true
-    fi
-    rm -f "$BATCH_DIR/site.hints"
+    # against upstream main fetched after the site answered (hint_step, bounded); in live mode only once the receipted
+    # files are recorded as sent and their leases released (below): a hint step that hangs or is stopped never sends
+    # them again. (A shadow site's receipts take nothing: those files go by pull request anyway.)
+    hints=""; hl="$BATCH_DIR/site.hintlist"
+    if [[ $rc == 0 || $rc == 10 ]] && [ -s "$BATCH_DIR/site.hints" ] && cp "$sending" "$hl" 2>/dev/null; then hints=1
+    else rm -f "$BATCH_DIR/site.hints"; fi
+    if [[ -n $hints ]] && ! [[ $rc == 0 && ${OMA_SUBMIT} == site ]]; then hint_step "$hl"; hints=""; fi
     if [[ $rc == 0 && ${OMA_SUBMIT} == site ]]; then   # the site lands what it took itself: no pull request for those
       url="$SITE/api/submissions/$(cat "$BATCH_DIR/site.last")"
       [ -f "$BATCH_DIR/site.unresolved" ] || { cut -f2 "$sending" > "$BATCH_DIR/site.unresolved"; : > "$BATCH_DIR/site.later"; }   # no answer read: all by pull request
@@ -681,9 +710,12 @@ open(sys.argv[4], "w", encoding="utf-8").write("".join("\t".join(r) + "\n" for r
       taken=$(grep -c . "$sending.taken" || true); waiting=$(grep -c . "$sending.wait" || true)
       rm -f "$sending.taken" "$sending.wait"
       n=$(grep -c . "$sending" || true)
+      (( n > 0 )) || rm -f "$sending" "$BATCH_DIR/branch" "$BATCH_DIR/commit" "$BATCH_DIR/failed-at"
       echo "Batch: $taken files sent to the site: $url"
       if (( waiting > 0 )); then echo "oma: $waiting files wait for another author's queued receipt of the same bytes (tools/oma.sh send tries them again)"; fi
-      if (( n == 0 )); then rm -f "$sending" "$BATCH_DIR/branch" "$BATCH_DIR/commit" "$BATCH_DIR/failed-at"; exit 0; fi
+      # (the bookkeeping is done: the hints now, bounded)
+      [[ -z $hints ]] || hint_step "$hl"
+      if (( n == 0 )); then exit 0; fi
       echo "oma: $n files the site did not take go by pull request"
     fi
   fi
