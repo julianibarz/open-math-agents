@@ -68,6 +68,34 @@ jobs:
       SITE_ORDER_RETRY_SECONDS: "21600"
       SITE_LANES: "site-0 site-1"   # the lanes the loop's shard 0 starts, and the only values of the input lane
     steps:
+      # SITE_NO_LOCAL_LEAN: on every runner that is not GitHub-hosted (the rented, self-hosted ones; or the repository
+      # variable SITE_NO_LOCAL_LEAN=1 anywhere), no submission's or pull request's Lean is ever run: [batch] pull requests
+      # are not checked (tools/batch_pr.sh), and the site's claims go to the checking server in land mode, each file it
+      # cannot land given back for a hosted runner (tools/site_batch.sh). So it needs that server in land mode; without
+      # it, or for a pull request's run or a dry run (both check a batch here), the job stops here, nothing checked. No
+      # Lean tree is set up either. (In the job's environment from here on: a step's own env does not change it.)
+      - name: Lean on this runner (SITE_NO_LOCAL_LEAN)
+        id: nolocal
+        env:
+          KIND: ${{ runner.environment }}
+          VAR: ${{ vars.SITE_NO_LOCAL_LEAN || '' }}
+          WAVES: ${{ vars.SITE_REMOTE_WAVES || '0' }}
+          ACCEPT: ${{ vars.SITE_REMOTE_ACCEPT || 'check' }}
+          SECOND_TRY: ${{ vars.SITE_SECOND_TRY || '1' }}
+          URL: ${{ vars.LEANFAST_URL || '' }}
+          KEYS: ${{ secrets.LEANFAST_KEY_ID != '' && secrets.LEANFAST_SECRET != '' && '1' || '' }}
+          CHECKS_HERE: ${{ (inputs.pr || inputs.dry_run) && '1' || '' }}
+        run: |
+          on=1; [[ $KIND == github-hosted && $VAR != 1 ]] && on=0   # (an unknown kind of runner: on)
+          echo "nolocal=$on" >> "$GITHUB_OUTPUT"; echo "SITE_NO_LOCAL_LEAN=$on" >> "$GITHUB_ENV"
+          if (( ! on )); then echo "a GitHub-hosted runner: submissions may be checked here"; exit 0; fi
+          if [[ -n $CHECKS_HERE ]]; then
+            echo "::error title=batch-pr::SITE_NO_LOCAL_LEAN=1 (runner: ${KIND:-unknown}): a pull request's run and a dry run check a [batch] pull request with Lean on this runner, which it must never do: run it on a GitHub-hosted runner"; exit 1
+          fi
+          if [[ $WAVES != 1 || $ACCEPT != land || $SECOND_TRY == 0 || -z $URL || -z $KEYS ]]; then
+            echo "::error title=batch-pr::SITE_NO_LOCAL_LEAN=1 (runner: ${KIND:-unknown}) needs the checking server in land mode (variables SITE_REMOTE_WAVES=1, SITE_REMOTE_ACCEPT=land, LEANFAST_URL; secrets LEANFAST_KEY_ID, LEANFAST_SECRET; SITE_SECOND_TRY not 0): nothing checked"; exit 1
+          fi
+          echo "SITE_NO_LOCAL_LEAN=1: no Lean on this runner; [batch] pull requests are left to a hosted runner, the site's claims go to the checking server"
       - name: The site lane asked for
         if: ${{ inputs.lane }}
         env:
@@ -123,6 +151,7 @@ jobs:
           mkdir -p "$BC"
       - name: Pinned formal-conjectures
         id: fc
+        if: ${{ steps.nolocal.outputs.nolocal != '1' }}
         run: |
           C=$(python3 -I -c 'import json;print(json.load(open("data/catalog.json"))["meta"]["upstreamCommit"])')
           echo "commit=$C" >> "$GITHUB_OUTPUT"
@@ -130,6 +159,7 @@ jobs:
           git remote add origin https://github.com/google-deepmind/formal-conjectures
           git fetch -q --depth 1 origin "$C" && git checkout -q FETCH_HEAD
       - uses: actions/cache/restore@v4
+        if: ${{ steps.nolocal.outputs.nolocal != '1' }}
         with:
           path: |
             /mnt/oma/elan
@@ -138,6 +168,7 @@ jobs:
           fail-on-cache-miss: true   # the prebuilt tree (warm-lean-cache.yml)
       - uses: actions/cache/restore@v4
         id: pinned_cache
+        if: ${{ steps.nolocal.outputs.nolocal != '1' }}
         continue-on-error: true
         with:
           path: /mnt/oma/fc-pinned-build
@@ -193,7 +224,7 @@ jobs:
           SHARD: ${{ matrix.shard }}
           # the remote checking server for the site's claims (tools/site_batch.sh "remote"): off unless the repository
           # variable SITE_REMOTE_WAVES is 1 and the three LEANFAST_* are set; SITE_REMOTE_ACCEPT check|land, SITE_REMOTE_FAULT
-          # defer|local (variables; defaults check, defer)
+          # defer|local (variables; defaults check, defer). SITE_NO_LOCAL_LEAN: from the first step (the job's environment)
           LEANFAST_URL: ${{ vars.LEANFAST_URL || '' }}
           LEANFAST_KEY_ID: ${{ secrets.LEANFAST_KEY_ID }}
           LEANFAST_SECRET: ${{ secrets.LEANFAST_SECRET }}

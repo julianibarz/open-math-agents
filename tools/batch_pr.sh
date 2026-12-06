@@ -24,14 +24,21 @@
 # at once, 2), BATCH_MAX (files, 200), HOLD_HOURS (48), DRY_RUN=1 (check and report only), CREDIT_ONLY=1 (send the
 # credit of a batch already on main again; the site records each file under its own link, so sending again is safe),
 # CHECK (the checker, default this checkout's tools/batch_check.sh), BATCH_PR_DEADLINE and BATCH_ALONE_SECONDS (below).
+# SITE_NO_LOCAL_LEAN=1 (a runner that must never run a submission's Lean: batch-pr.yml sets it on every runner that is
+# not GitHub-hosted): a batch's files are checked here with Lean (CHECK), so no batch is checked: a pull request's run
+# and --queue refuse (exit 9), the loop skips the batches (its site claims, tools/site_batch.sh, go to the checking
+# server, and the sweeps run); credit (CREDIT_ONLY, --sweep) and a batch already checked (the loop's group) are not checks.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 source "$ROOT/tools/batch_lib.sh" || { echo "cannot load tools/batch_lib.sh" >&2; exit 1; }
 REPO="${REPO:?}"; WS="${WS:?}"; BC="${BC:?}"
 LANES="${LANES:-2}"; BATCH_MAX="${BATCH_MAX:-200}"; DRY_RUN="${DRY_RUN:-0}"; CREDIT_ONLY="${CREDIT_ONLY:-0}"
 HOLD_HOURS="${HOLD_HOURS:-48}"; SWEEP="${SWEEP:-0}"
+NOLOCAL=0; [[ ${SITE_NO_LOCAL_LEAN:-0} == 0 ]] || NOLOCAL=1   # (anything but 0 or unset: on, fail closed)
+nolocal_msg="SITE_NO_LOCAL_LEAN=1: [batch] pull requests are checked with Lean on the runner (tools/batch_check.sh), which this runner must never do: they need a hosted runner"
 case "${1:-}" in
   --queue)  # every open [batch] pull request, oldest first (one search call), each in its own run of this script
+    (( ! NOLOCAL )) || { echo "$nolocal_msg: nothing checked" >&2; exit 9; }
     timeout 60 gh api -X GET search/issues -f q="repo:$REPO is:pr is:open base:main in:title \"[batch]\"" -f sort=created \
       -f order=asc -f per_page=30 --jq '.items[] | select(.title | test("^\\s*\\[batch\\]"; "i")) | .number' > "$BC.queue" 2>/dev/null ||
       { echo "cannot list open batches" >&2; exit 1; }
@@ -95,11 +102,12 @@ case "${1:-}" in
         rm -rf "$BC.site"; BC="$BC.site" SITE_DEADLINE=$(( end + ${SITE_DEADLINE_AFTER_LOOP:-4200} )) \
           BATCH_MAP_SECONDS=${SITE_PASS_MAP_SECONDS:-60} BATCH_MAP_DIFF_SECONDS=${SITE_PASS_MAP_DIFF_SECONDS:-60} \
           bash "$ROOT/tools/site_batch.sh" 2> "$BC.site.log"; src=$?
-        grep -q 'landed [1-9]' "$BC.site.log" 2>/dev/null && did=1
+        grep -qxE '[0-9]{2}:[0-9]{2}:[0-9]{2} claim c[0-9]+: [0-9]+ files, [1-9][0-9]* landed' "$BC.site.log" 2>/dev/null && did=1   # (its own line)
         cat "$BC.site.log" >&2
         # receipt numbers reused (the site's database restored, docs/site-submissions.md): every claim stops there until
         # it is put right, so say it where the owner sees it (an annotation on the run), not only in the log
         (( src != 5 )) || echo "::error title=Site queue halted::site_batch.sh: $(grep -m1 'receipt numbers are reused' "$BC.site.log" | cut -c1-300)"
+        (( src != 9 )) || echo "::error title=Site queue not taken::site_batch.sh: $(grep -m1 'SITE_NO_LOCAL_LEAN=1' "$BC.site.log" | cut -c1-300)"
         (( src == 6 && k < ${SITE_CLAIMS_PER_PASS:-6} )) || break
       done
     }
@@ -120,7 +128,8 @@ case "${1:-}" in
       build_open_paths "$BC.queue" "$BC.open-paths" || { BATCH_OPEN_PATHS=unavailable; echo "the open batches could not be read this pass: the filing order between batches is not checked" >&2; }
       did=0; declare -A this_pass=()
       if (( first_pass )); then first_pass=0; site_pass; pass_start=$(date +%s); fi   # (the batches still get their pass)
-      while read -r n author _opened; do
+      if (( NOLOCAL )); then echo "$(date -u +%H:%M:%S) $nolocal_msg: no batch checked in this pass" >&2; fi
+      (( NOLOCAL )) || while read -r n author _opened; do
         [[ $n =~ ^[1-9][0-9]*$ ]] && (( n % shards == shard )) || continue
         (( $(date +%s) - ${tried[$n]:-0} >= ${BATCH_RETRY_MINUTES:-20} * 60 )) || continue
         # one batch per author per pass: many batches from one author cannot hold up everyone else's
@@ -235,6 +244,8 @@ SUB_RE="^(proofs|reductions|statements)/[A-Za-z0-9_.'-]+\.lean$"
 # (BATCH_LAND_ONE="<main> <parent> <paths file>": prints its commit), then credited and reported (BATCH_RESUME).
 DEFER=${BATCH_DEFER:-0}; LAND_ONE=${BATCH_LAND_ONE:-}; RESUME=${BATCH_RESUME:-0}
 SAVED=0; [[ -z $LAND_ONE && $RESUME == 0 ]] || SAVED=1
+# (no batch is checked without Lean here: refused before anything is read, reported or commented)
+(( ! NOLOCAL || SAVED || CREDIT_ONLY == 1 )) || die "#$PR: $nolocal_msg: nothing checked" 9
 
 # --- who and what ----------------------------------------------------------------------------------------------------
 source "$ROOT/tools/gh_get.sh" || die "cannot load gh_get.sh"
@@ -382,6 +393,7 @@ with_files() {
 }
 check_one() {  # $1 index, $2 phase tip; writes $BC/v.<index>.json
   local i=$1 tip=$2 tree commit out
+  (( ! NOLOCAL )) || die "#$PR: $nolocal_msg: stopped before a check" 9   # (never reached: refused above)
   rm -f "$BC/check.$i.log"   # (log_times: this check's line or none)
   tree=$(with_files "$tip" "$i") &&
     commit=$("${G[@]}" -c user.name=batch -c user.email=batch@localhost commit-tree "$tree" -p "$tip" \

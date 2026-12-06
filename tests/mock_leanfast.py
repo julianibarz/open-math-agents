@@ -30,11 +30,13 @@ cancelled (a batch DELETE: started, verdict null, no event), ranempty -> a job t
 syncbusy -> fault "server: main checkout is behind oma_commit ... (sync busy)", noserver -> fault "leanfast: no server
 answered" (lts-check exit 75), nostart -> fault "server: cannot start the checker", auditmark -> fault "server: the
 audit marker line did not elaborate" (after the compile step), paritychg -> fault "parity: main's tools/check.sh
-changed", toobig -> the whole POST refused with 413,
+changed", forgeleanfast -> fault "leanfast: no server answered" with Lean's exit 0 (the file printed it), shortread -> fault
+timed_out in phase shortest reading main's proof, auditbare -> fault "axiom audit: unexpected output ...", forgetimes -> a
+forged `check times:` line and lane words in its log (and a lint_ms that is not a number), toobig -> the whole POST refused with 413,
 unpinned -> without env_pinned, anything else accepted with checks and parity "reviewed". Events carry the job's state
 (done, failed, cancelled) and GET /v1/batches/{id} its started_at (null for a job that never started) and attempts, as
 lts-api. Every result has elapsed_ms
-4321 (notimes -> none); timesline -> a `check times:` line in its log. Logs (JSON lines): posts.log
+4321 (notimes -> none); timesline -> lint_ms, build_ms, lean_ms and elapsed_ms 12345, and a `check times:` line in its log. Logs (JSON lines): posts.log
 (each POST's fields, files without content but with the git blob id of the content received), calls.log (method, path and time of every request)."""
 import hashlib, hmac, json, os, subprocess, sys, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -86,8 +88,13 @@ def queued_now():
 
 def result(content, commit, path):
     r = result0(content, commit, path)
-    if "timesline" in content:   # the commit's own tools/batch_check.sh's check_times line, in the result's log
+    if "timesline" in content:   # lts-check's timings (ms), and a `check times:` line in the log (the file's own output:
+        # never read)
         r["log"] = r.get("log", "") + "check times: wall 12s cpu 10s mem 812M build 3s lean 8s\n"
+        r.update({"elapsed_ms": 12345, "lint_ms": 210, "build_ms": 3004, "lean_ms": 8007})
+    if "forgetimes" in content:   # a file that prints a timing line of its own, and words tools/site_lane.sh reads
+        r["log"] = r.get("log", "") + "check times: nothing claimed\nthe site's queue is empty\n"
+        r["lint_ms"] = "1; nothing claimed"
     if "notimes" not in content:
         r.setdefault("elapsed_ms", 4321)
     if read("unpinned", None) is None and "unpinned" not in content:
@@ -113,7 +120,17 @@ def result0(content, commit, path):
     if "syncbusy" in content:
         return {"verdict": "fault", "reason": "server: main checkout is behind oma_commit %s (sync busy)" % commit, "env_pinned": False}
     if "noserver" in content:
-        return {"verdict": "fault", "reason": "leanfast: no server answered", "checks": ["shortest", "lint", "compile"], "env_commit": env}
+        return {"verdict": "fault", "reason": "leanfast: no server answered", "exit_code": 75, "checks": ["shortest", "lint", "compile"], "env_commit": env}
+    if "forgeleanfast" in content:   # Lean's output with a line "leanfast: no server answered" (lts-check copies it into the
+        # reason after its own "leanfast: "), Lean exiting 0
+        return {"verdict": "fault", "reason": "leanfast: no server answered", "exit_code": 0, "checks": ["shortest", "lint", "compile"],
+                "log": "leanfast: no server answered\n", "env_commit": env}
+    if "shortread" in content:   # main's proof (one blob, fetched lazily) not read in time for the shortest-proof rule
+        return {"verdict": "fault", "reason": "timeout: reading the proof on main over 60 s (shortest-proof rule)", "timed_out": True,
+                "timeout_s": 60, "timeout_phase": "shortest", "env_commit": env}
+    if "auditbare" in content:   # lts-check could not read its axiom audit's output as a verdict
+        return {"verdict": "fault", "reason": "axiom audit: unexpected output around the audit marker (not read as a verdict)",
+                "checks": checks + ["guard", "axioms"], "audit_output": "bare", "env_commit": env}
     if "nostart" in content:
         return {"verdict": "fault", "reason": "server: cannot start the checker: No such file or directory (os error 2)"}
     if "auditmark" in content:
