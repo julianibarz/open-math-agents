@@ -1,6 +1,6 @@
 import { guarded, json } from "@/lib/desk";
 import { acceptSubmission, PROTOCOL, readLimited, checkpointState, restoreGate, SUBMIT_BODY_MAX } from "@/lib/submitcore";
-import { isShorter, normLen } from "@/lib/mainindex";
+import { freshMainSnapshot, isShorter, normLen } from "@/lib/mainindex";
 import { githubKeys, mainIndexMaxAgeMs, submitDbMaxBytes, submitLive, submitRestoreGuard, submitSeqMark, submitSiteBytesPerDay, submitStore } from "@/lib/submitenv";
 
 /**
@@ -53,7 +53,7 @@ async function post(req: Request) {
     // paths' rows read together); no index, a sync in progress, or one older than MAIN_INDEX_MAX_AGE_MS (the Worker
     // variable overrides it): nothing refused for that
     main: async (paths: string[]) => {
-      const snap = await store.mainSnapshot(paths, now, mainIndexMaxAgeMs());
+      const snap = await freshMainSnapshot(store, paths, now, mainIndexMaxAgeMs());
       return snap ? { commit: snap.commit, gen: snap.gen, files: snap.files, normLen, isShorter } : null;
     },
   });

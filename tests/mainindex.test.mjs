@@ -371,7 +371,8 @@ test("POST /api/queue main_state, main_sync: the batch workflow's token only; GE
   globalThis.__store = new D1SubmitStore(d1(db));
   const { GET, POST } = await import("../app/api/queue/route.ts");
   const post = async (b) => { const r = await POST(new Request("https://x.y/api/queue", { method: "POST", body: JSON.stringify(b) })); return [r.status, await r.json()]; };
-  const body = { action: "main_sync", commit: C1, base: null, syncId: "sync-route1", seq: 1, observedAt: "2026-12-05T10:00:00Z", reset: true, added: [e("statements/a.lean", "a", null, "2026-11-01T00:00:00Z")], removed: [] };
+  // (observed now: the purge after the last chunk reads a fresh index; lib/mainindex.ts mainSnapshot)
+  const body = { action: "main_sync", commit: C1, base: null, syncId: "sync-route1", seq: 1, observedAt: new Date().toISOString().replace(/\.\d+Z$/, "Z"), reset: true, added: [e("statements/a.lean", "a", null, "2026-11-01T00:00:00Z")], removed: [] };
   assert.equal((await post({ ...body, oidc: "bad" }))[0], 401);
   assert.equal((await post({ ...body, oidc: "other" }))[0], 401);
   assert.equal((await post({ action: "main_state", oidc: "bad" }))[0], 401);
@@ -383,7 +384,7 @@ test("POST /api/queue main_state, main_sync: the batch workflow's token only; GE
   assert.equal(ans.result, "ok"); assert.equal(ans.ok, true);
   assert.equal(ans.state.commit, C1); assert.equal(ans.state.pending, null);
   // the last chunk of a sync runs the queue's purge (lib/mainpurge.ts): an empty queue, nothing purged
-  assert.deepEqual([ans.purged.rejected, ans.purged.already_on_main, ans.purged.not_shorter], [[], 0, 0]);
+  assert.deepEqual([ans.purged.rejected, ans.purged.already_on_main, ans.purged.not_shorter, ans.purged.skipped], [[], 0, 0, undefined]);
   // a chunk with more to come: no purge yet (the index is not complete)
   const [, part] = await post({ ...body, oidc: "good", commit: C2, expect: C1, syncId: "sync-part1", more: true });
   assert.deepEqual([part.result, part.purged, part.state.pending], ["ok", undefined, C2]);
