@@ -68,6 +68,8 @@ class Stub(http.server.BaseHTTPRequestHandler):
             return self.reply(400, {"error": "bad path"})
         if Stub.mode == "full":
             return self.reply(429, {"error": "queue full"})
+        if Stub.mode == "auth":
+            return self.reply(401, {"error": "bad signature"})
         assert body["client_batch_id"].startswith("shadow-") and body["lease_s"] == 600 and body["order"] > 10 ** 15
         assert all(f["path"].startswith(("proofs/", "statements/", "reductions/")) for f in body["files"])
         Stub.batches.append(body)
@@ -190,7 +192,18 @@ r, st, sm = run(FIRST_SINCE_H="1000")
 assert "::error" in r.stderr and sm["cursor_resets"][-1]["cursor"] == "0" * 40
 print("run 9 ok")
 
-# 10. a broken state file stops the run instead of starting over
+# 10. a 401 (not a file problem) stops the run and keeps the files; a non-UTF-8 file name is recorded, not a crash
+commit({"proofs/i.lean": "ok i"}, "land i")
+(main / "proofs").joinpath(b"bad\xff.lean".decode("utf-8", "surrogateescape")).write_text("ok")
+g("add", "-A"); g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "bad name")
+r, st, sm = run("auth")
+assert [b["key"] for b in st["backlog"]] == ["pos:proofs/i.lean"] and "HTTP 401" in r.stdout
+assert sm["skipped"][-1]["why"] == "file name is not UTF-8"
+r, st, sm = run()
+assert st["backlog"] == []
+print("run 10 ok")
+
+# 11. a broken state file stops the run instead of starting over
 (state / "live/state.json").write_text("{broken")
 r0 = subprocess.run([sys.executable, "-I", str(ROOT / "tools/leanfast_shadow_live.py")], env=env, capture_output=True, text=True)
 assert r0.returncode != 0

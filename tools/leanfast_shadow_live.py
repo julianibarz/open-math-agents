@@ -24,7 +24,8 @@ Polite to the server (it is FIFO and shared with real site jobs):
   - jobs still unanswered when the run's wait budget (WAIT_S) ends are cancelled and go back to the backlog.
 Nothing is lost silently: files not sent (server busy, 429, read failures, over MAX_FILES, cancelled jobs) stay in the
 backlog in live/state.json and go first next run; an item that fails ATTEMPTS_MAX times, a file the server cannot take
-(path or size outside its limits, a 4xx for that file alone: a refused batch is halved until the file is found) and
+(path or size outside its limits, a 400/413/422 for that file alone: a refused batch is halved until the file is found,
+other 4xx stop the run and keep the files) and
 backlog overflow are recorded under "skipped" in live/summary.json. A cursor that cannot be joined to main is an
 annotation and recorded under "cursor_resets".
 
@@ -154,20 +155,25 @@ def shallow() -> bool:
 
 
 def deepen(n: int) -> bool:
-    """One more slice of main's history; False when there is no more to get (or no remote: a local test repo)."""
+    """One more slice of main's history; False only when there is no more to get (complete history, or no remote: a
+    local test repo). A fetch that keeps failing stops the run: nothing is published, the next run tries again."""
     if not os.environ.get("MAIN_URL") or not shallow():
         return False
-    return git_ok("fetch", "-q", "--filter=blob:none", f"--deepen={n}", "origin", "HEAD")
+    for i in range(3):
+        if git_ok("fetch", "-q", "--filter=blob:none", f"--deepen={n}", "origin", "HEAD"):
+            return True
+        time.sleep(10 * (i + 1))
+    raise SystemExit("deepening main failed 3 times: nothing published, the next run tries again")
 
 
 def find_base(state: dict, head: str, notes: list):
     """The commit to diff from; returns (base or None for 'every file at head is new', reset record or None)."""
     cur = state.get("cursor")
     if cur:
-        for _ in range(10):  # deepen until the cursor joins main (at most ~10 x 500 commits)
+        for i in range(11):  # deepen until the cursor joins main (at most 10 x 500 commits), checking after the last
             if git_ok("cat-file", "-e", f"{cur}^{{commit}}") and git_ok("merge-base", "--is-ancestor", cur, head):
                 return cur, None
-            if not deepen(500):
+            if i == 10 or not deepen(500):
                 break
         # not on main: a force push. Its fork point still bounds what may be new (some files are sent twice).
         if os.environ.get("MAIN_URL") and git_ok("fetch", "-q", "--filter=blob:none", "origin", cur):
@@ -180,9 +186,9 @@ def find_base(state: dict, head: str, notes: list):
     hours = env_int("FIRST_SINCE_H", 2)
     since = int(time.time() - hours * 3600)
     b = ""
-    for _ in range(10):  # a commit at or before `since`, so nothing after it is missed
-        b = git("rev-list", "-1", f"--before={since}", head).strip()
-        if b or not deepen(500):
+    for i in range(11):  # a main commit at or before `since`, so nothing after it is missed
+        b = git("rev-list", "-1", "--first-parent", f"--before={since}", head).strip()
+        if b or i == 10 or not deepen(500):
             break
     if not b and shallow():
         raise SystemExit("cannot find a commit to start from (deepening main failed): nothing published, next run tries again")
@@ -200,11 +206,21 @@ def positives(state: dict, head: str, notes: list):
     """Files added or changed on main since the cursor; returns (items, new cursor, reset record or None)."""
     base, reset = find_base(state, head, notes)
     if base:
-        out = git("diff", "-z", "--name-only", "--no-renames", "--diff-filter=AM", base, head, "--", *DIRS)
+        cmd = ["diff", "-z", "--name-only", "--no-renames", "--diff-filter=AM", base, head, "--", *DIRS]
     else:  # main's whole history is newer than the start time: every file is new
-        out = git("ls-tree", "-r", "-z", "--name-only", head, "--", *DIRS)
-    names = [p for p in out.split("\0") if p]
-    return [{"key": "pos:" + p, "kind": "pos", "path": p} for p in names if is_candidate(p)], head, reset
+        cmd = ["ls-tree", "-r", "-z", "--name-only", head, "--", *DIRS]
+    out = subprocess.run(["git", "-C", os.environ["MAIN_DIR"], *cmd], check=True, capture_output=True).stdout
+    items, bad = [], []
+    for raw in out.split(b"\0"):
+        if not raw:
+            continue
+        try:
+            p = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            bad.append(raw.decode("utf-8", errors="backslashreplace")); continue
+        if is_candidate(p):
+            items.append({"key": "pos:" + p, "kind": "pos", "path": p})
+    return items, head, reset, bad
 
 
 def content_of(item: dict, head: str) -> str | None:
@@ -249,11 +265,18 @@ def capacity(notes: list) -> int:
     return room
 
 
+INVALID = (400, 413, 422)        # the gateway's answers for a batch it will never take (bad path, size, shape)
+AGAIN = (408,)                   # with 5xx and transport errors: the answer may be lost, ask again with the same id
+
+
 def submit(body: dict, notes: list):
     """POST /v1/batches; returns (batch_id, None) or (None, 'busy' | 'invalid' | 'error').
-    A lost answer (transport error, 5xx) is retried with the same client_batch_id: the server answers a repeated id
-    with the batch it already made, so one run never makes a batch twice."""
-    for wait in (5, 15, 0):
+    A lost answer (transport error, 408, 5xx) is retried with the same client_batch_id, after checking capacity again:
+    the server answers a repeated id with the batch it already made, so one run never makes a batch twice.
+    Any other 4xx (auth, routing) is 'error': the run stops and keeps its files."""
+    for i, wait in enumerate((5, 15, 0)):
+        if i and capacity(notes) <= 0:
+            return None, "busy"
         try:
             bid = lf.request("POST", "/v1/batches", body).get("batch_id")
             if isinstance(bid, str) and bid:
@@ -263,8 +286,10 @@ def submit(body: dict, notes: list):
             notes.append(f"submit {body['client_batch_id']}: HTTP {e.code}")
             if e.code == 429:
                 return None, "busy"
-            if 400 <= e.code < 500:
+            if e.code in INVALID:
                 return None, "invalid"
+            if 400 <= e.code < 500 and e.code not in AGAIN:
+                return None, "error"
         except Exception as e:  # noqa: BLE001
             notes.append(f"submit {body['client_batch_id']}: {type(e).__name__}")
         if wait:
@@ -290,7 +315,7 @@ def follow(bid: str, keys: set, deadline: float, notes: list) -> dict:
                     left.discard(k)
                     got[k] = {**res, "state": d.get("state")}
         except urllib.error.HTTPError as e:
-            if e.code != 429 and 400 <= e.code < 500:
+            if e.code not in (408, 429) and 400 <= e.code < 500:
                 notes.append(f"events {bid}: HTTP {e.code}, stop following"); break
             time.sleep(5); continue
         except Exception:  # noqa: BLE001  transport or shape: try again until the deadline
@@ -320,9 +345,10 @@ def main():
         clone_main(notes)
     head = git("rev-parse", "HEAD").strip()
 
-    pos, cursor, reset = positives(state, head, notes)
+    pos, cursor, reset, bad = positives(state, head, notes)
     queue, overflow = merge_backlog(list(state.get("backlog") or []), pos)
     skipped = [{"when": now, "key": it["key"], "path": it["path"], "why": "backlog overflow"} for it in overflow]
+    skipped += [{"when": now, "key": "pos:" + p, "path": p, "why": "file name is not UTF-8"} for p in bad]
     todo, later = queue[:max_files], queue[max_files:]
     rows, keep, k = [], [], 0
 
