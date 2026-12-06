@@ -582,3 +582,54 @@ there, in every case but T59 (see the T59 note below).
   sign, events, nonce ok.
 - `bash -n`: clean. `shellcheck -S warning`: `tools/site_batch.sh` the same findings as round 4 (identical list, all
   present at b90113a); `tools/site_batch_remote.sh` and the test: 0.
+
+## Round 6 (Antigravity: LGTM; Codex: CHANGES, one major)
+
+Head `57473cef4` (round 5: `53f86460f`).
+
+**Major. A 413 could drop an unresolved POST's identity (Codex).** Fixed.
+- lts-api answers 413 also from `read_body` (`main.rs:427-433`) when the body could not be read whole. That comes
+  after the header precheck but before the signature and the `client_batch_id` lookup, so like a 401 it refuses that
+  request only. It does not show that an earlier try of the same id made no batch.
+- `RAMB[<client_batch_id>]` (R:87) records that a try of the id may have made a batch without saying so: no answer,
+  a 5xx, a 200/202 without a batch id, or a POST the budget cut after it was sent (125). `r_post` (R:196) sets it and
+  exports it as `r_amb`. It also keeps across calls of `r_post` for the same id.
+- `r_refused` (R:240): 400 and 429 end the entry as before. 401 **and 413** end it only when `r_amb` is 0, that is,
+  for a refusal of the id's first try that may have reached the server. A POST never sent (126) ends the entry only
+  under the same condition (round 5 tested `t == 0`, which forgot a cut in an earlier call).
+- `r_submit` (R:340): only that initial 413 splits the part (as before: down to the one file). A 413 after an
+  ambiguous try goes to the `*` branch: the files are the server's doing (`r_infra`, "did not take the files (HTTP
+  413 ...)"), a new round, and the id stays pending.
+- `r_recover` (R:254) never takes a 413 as "no batch" (it already never took a 401): the entry stays for the next
+  try, the exit's, and is logged there as unresolved if every try fails.
+- M: `body413` ("n": the next n POSTs to `/v1/batches` answer 413 before the signature is checked).
+- T62: (a) the first try makes the batch and answers 503, the retry gets 413: the file is deferred as "did not take
+  the files (HTTP 413", the batch is found and cancelled (round 5: "refused to check it (HTTP 413)", the entry ended,
+  nothing cancelled). (b) a POST cut at `WAIT_MAX=3`, the 3 recovery POSTs at the end of the checks get 413: all 3
+  logged, the exit's recovery finds the batch and cancels it, nothing logged as "not known" (round 5: the first 413
+  ended the entry, nothing cancelled). (c) a 413 to the first try of a 2-file part still splits it: two 1-file POSTs,
+  both land (passes in round 5 too: a guard).
+
+**Antigravity minors.** All fixed.
+- `r_poll` at `rest == 2` (R:588): the poll that does not wait (`wait=0`) is made once per batch (`RFIN`); after it,
+  a batch is not polled again, and a call that polled nothing pauses to the end of the budget (R:622). Round 5 sent
+  `wait=0` polls in a loop for the last ~1 s of every wait that reached `SITE_REMOTE_WAIT_MAX`. T63: a straggler
+  that never comes, `WAIT_MAX=14`: at most one `wait=0` events request (round 5: 5 in that run).
+- `r_nap` (R:633): with no budget left (`r_budget`: `r_until`, the deadline less the tail) it returns at once
+  instead of sleeping 1 s; the main loop's top then ends the wait. Otherwise it is capped by the same budget, then the
+  Retry-After and the next wave, at least 1 s as before. No test of its own (a 1 s difference at the end of a wait).
+- RCUT wording: `RCUT` is set only for a part whose POST may have reached the server (`r_unsent == 2`, R:335). A
+  part whose POST was never sent (126, no earlier ambiguous try) is not marked, so it is reported as never sent, not
+  as "did not answer the POST that sent it". At the deadline (R:755), a part whose POST was cut now reads "the
+  checking server did not answer the POST that sent it before the run's deadline" instead of "the run's deadline
+  came before it was sent".
+
+### Round 6 tests and checks
+
+- `tests/test_site_batch_remote.sh`: 236 checks (230 in round 5), all passed (T1-T63; 20 min). Round-5 head with the
+  new mock and the new cases: 3 checks fail (T62a, T62b, T63); T62c passes there (a guard).
+- `tests/test_site_batch.sh`: all pass except the same two "tree-less sweep" checks that fail at b90113a here (git
+  2.43, lazy fetching). `tests/test_site_lane.sh`, `tests/test_batch_pr.sh`: all passed. `tests/test_leanfast_sign.py`:
+  sign, events, nonce ok.
+- `bash -n`: clean. `shellcheck -S warning`: `tools/site_batch_remote.sh` and the test: 0 (`tools/site_batch.sh`
+  unchanged in this round).
