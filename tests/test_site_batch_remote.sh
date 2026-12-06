@@ -811,15 +811,16 @@ ts=$(grep -m1 "checking server: accepted files" "$fx/err" | cut -d' ' -f1); t0=$
 late=$(awk -v u=$(( t0 + 6 + 1 )) '$2 ~ /^[0-9]+$/ && $2 >= 1 && $2 <= 100 && $1 + $2 >= u' "$fx/sleeps" 2>/dev/null)
 [[ -s $fx/sleeps && -z $late ]] && [[ $(reported 652) == defer* ]] || fail "Retry-After past the wait: $late (start $t0), $(reported 652)"
 
-# 66. (nit) The deadline less the tail: r_budget is spent exactly when time_left "$r_tail" fails (round 7: a second
-# before it, in which the main loop went round with no budget), at every second around it; SITE_REMOTE_WAIT_MAX's end
-# (r_until) as before.
+# 66. (nit) The deadline less the tail: no request can reach into the tail (now + budget <= deadline - r_tail, round 8),
+# and the loops' bound (time_left r_tail+1) holds exactly when the budget is at least 1 s, at every second around it;
+# SITE_REMOTE_WAIT_MAX's end (r_until) as before.
 out=$(bash -c '
   set -u; eval "$(grep -E "^time_left\(\)" "$1/tools/site_batch.sh")"; source "$1/tools/site_batch_remote.sh"
   date() { echo "$NOW"; }
   deadline=1000000; r_tail=600; r_until=0
   for (( NOW = deadline - r_tail - 3; NOW <= deadline - r_tail + 3; NOW++ )); do
-    b=$(r_budget 86400); if time_left "$r_tail"; then (( b >= 1 )) || echo "now $NOW: time left, budget $b"; else (( b < 1 )) || echo "now $NOW: no time left, budget $b"; fi
+    b=$(r_budget 86400); (( b < 1 || NOW + b <= deadline - r_tail )) || echo "now $NOW: budget $b reaches into the tail"
+    if time_left "$(( r_tail + 1 ))"; then (( b >= 1 )) || echo "now $NOW: time left, budget $b"; else (( b < 1 )) || echo "now $NOW: no time left, budget $b"; fi
   done
   r_until=999000; NOW=998999; [[ $(r_budget 86400) == 1 ]] || echo "r_until: $(r_budget 86400)"
   NOW=999000; [[ $(r_budget 86400) == 0 ]] || echo "r_until end: $(r_budget 86400)"' _ "$here" 2>&1)

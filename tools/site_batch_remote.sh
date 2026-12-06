@@ -91,12 +91,12 @@ r_backoff=0; r_unsent=0; r_amb=0; r_silent=0; r_limit=120; r_room=""; r_hold=0; 
 r_try=1800; r_tail=0
 # r_budget <seconds>: <seconds> cut at the time left (the run's deadline less SITE_REMOTE_TAIL, r_tail: the tail is
 # never spent on a request; while remote_checks waits for verdicts, also its SITE_REMOTE_WAIT_MAX, r_until); 0 or less:
-# the budget is spent. The deadline's second counts as time_left (tools/site_batch.sh) counts it (now + x <= deadline:
-# its last second still had), so the budget is spent exactly when time_left "$r_tail" fails, never a second before it
-# (the main loop and r_poll then never go round once more with no budget)
+# the budget is spent. A request never reaches into the tail: now + budget <= deadline - r_tail. The loops test the
+# same bound (time_left "$((r_tail + 1))", true exactly when the budget is at least 1 s), so they never go round once
+# more with no budget
 r_budget() {
   local b=$1 now; now=$(date +%s)
-  (( deadline > 0 && deadline - r_tail - now + 1 < b )) && b=$(( deadline - r_tail - now + 1 ))
+  (( deadline > 0 && deadline - r_tail - now < b )) && b=$(( deadline - r_tail - now ))
   (( r_until > 0 && r_until - now < b )) && b=$(( r_until - now ))
   echo "$b"
 }
@@ -586,7 +586,7 @@ r_poll() {
     now=$(date +%s)
     (( r_until > 0 && now >= r_until )) && return 0
     (( r_silent > r_lost )) && return 0
-    time_left "$r_tail" || return 0
+    time_left "$(( r_tail + 1 ))" || return 0
     w=20; (( ${#open[@]} > 1 )) && w=5
     rest=$(r_budget 86400)   # (the time left: r_until, the run's deadline less the tail)
     (( rest >= 2 )) || { sleep $(( rest < 1 ? 1 : rest )); return 0; }   # (no poll fits: the rest of the wait, not a spin)
@@ -720,7 +720,7 @@ remote_checks() {
   while :; do
     if (( lapsed )) || [[ -n $stop ]]; then why=stop; log "the claim's landing stopped (${stop:-its lease lapsed}): $(r_inflight) files on the checking server left, nothing more sent"; break; fi
     n=$(r_inflight); now=$(date +%s)
-    if ! time_left "$r_tail"; then why=deadline; r_backoff=1; log "the run's deadline: $n files still on the checking server go back"; break; fi
+    if ! time_left "$(( r_tail + 1 ))"; then why=deadline; r_backoff=1; log "the run's deadline: $n files still on the checking server go back"; break; fi
     if (( r_silent > r_lost )); then why=lost; log "the checking server has not answered for ${r_silent}s of polling: $n files left"; break; fi
     if (( now >= r_until )); then why="wait"; log "no verdict for $n files, or no room, within ${r_wait}s: left"; break; fi
     r_settle; todo=("${R_TODO[@]}")
