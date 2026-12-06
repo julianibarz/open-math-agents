@@ -16,7 +16,8 @@ answer with, default the oma_commit sent), delay (seconds before a "straggler" f
 result, default 6), onpost (a bash command run once, at the next POST), noid ("n": the next n POSTs make their batch,
 then answer 202 without a batch_id), made503 ("n": the next n POSTs make their batch, then answer 503, as a proxy
 whose upstream answer was lost), dup503 ("n": the next n POSTs of a client_batch_id that has a batch answer 503),
-capdelays (seconds, one a line, each taken by one capacity call before it answers).
+capdelays (seconds, one a line, each taken by one capacity call before it answers), body413 ("n": the next n POSTs
+answer 413 before the signature is checked, as lts-api's read_body for a body it could not read whole).
 Verdicts by content: rejectme -> rejected (a Lean error line in the log), slowpoke -> fault timed_out in phase lean,
 slowbuild -> fault timed_out in phase build, flaky -> fault, lintbad -> fault "lint: ...", noparity -> accepted without
 the parity fields, sorrywarn -> accepted with a sorry warning in its log, silent -> accepted but no job event (only GET
@@ -207,6 +208,8 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         raw = self.body()
+        if urllib.parse.urlparse(self.path).path == "/v1/batches" and take("body413"):   # lts-api read_body: a body not read whole, refused before auth and the client_batch_id lookup
+            return self.send(413, {"error": "body over 16 MiB or unreadable"})
         if not self.auth(raw):
             return
         u = urllib.parse.urlparse(self.path)
