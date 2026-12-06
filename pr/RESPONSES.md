@@ -176,3 +176,116 @@ answer `ok: true` for, so the final report sends them again. Test: T16, with a n
 - `shellcheck -S warning`:
   - `tools/site_batch.sh`: 7 findings, b90113a has 8 (the same codes, none new).
   - `tools/site_batch_remote.sh`, the test, `tools/site_lane.sh`: 0.
+
+## Round 2 (Codex, Antigravity: CHANGES)
+
+Every finding (A-P) was fixed; none is rebutted. Line numbers are in the round-2 head. `R`, `S`, `L`, `T`, `M` as above;
+`MS` = `tests/mock_site.py`. Round-2 tests are T22-T36, one per behavioral finding (A-O); P is nits. Off mode (no
+`SITE_REMOTE_WAVES`) is unchanged: the renewal loop for it is b90113a's, byte for byte (S:217-223), and `run_phases`
+runs as before (S:1123: the new guard needs `REMOTE`).
+
+**A. `sorry` disqualified statements (both).** Fixed. `r_parity` (R:300-309) mirrors PARITY.md: a statement stops at
+compile, so it needs `parity: "reviewed"` and `compile` only; the `sorry` rule and guard/axioms apply to proofs and
+reductions only. T22: a statement whose server log mentions `sorry` lands from the server, its proof after it, no
+check on the runner.
+
+**B. Room waits stalled waves (both).** Fixed. The main loop (R:512-528) is one loop: send (r_submit), then a wave when
+one is due (every `BATCH_WAVE_SECONDS`, and at once when nothing is in flight and files were accepted since the last
+wave, R:521), then poll what is in flight or nap (`r_nap`, R:448: never past the next wave's time or the deadline). A
+429's Retry-After is no longer a `sleep` inside r_submit either: it sets `r_hold` and returns 3 (R:213-218), so the
+loop keeps landing and polling. A wave that lands nothing is not repeated until `BATCH_WAVE_SECONDS` (no spin).
+T23: room 1, then 0 for ~12 capacity reads: the first file lands and is reported in a wave while the second waits (two
+landing commits, the first holding only the first file).
+
+**C. Unacknowledged wave rows (both).** Fixed. `report_wave` (S:333-344) marks REPORTED only the rows the site
+answered `ok: true` (and that were sent); an `ok: false` row, a row missing from `.results`, or a failed report is
+sent again by the next wave or the last report, and logged. `results wave` no longer marks anything. T24 (MS:
+`omitrows`): a wave row left out of the answer is sent again by the last report and lands as reported.
+
+**D. Rejections against the wrong context (Codex).** Fixed. `r_ctx_rej` (R:277-291), called for every rejection
+(R:326-331): each prerequisite in the file's chain must have at `env_commit` the blob it was meant to be checked
+against: START's for one not in the claim, the landing tip it was sent on (`RBASE`) for one in the claim. Different or
+unreadable: `r_infra` (checked again, bounded by the week rule), never rejected. T25: main moves to a commit with a
+changed statement (on main) and the server rejects the proof against it: deferred, "checked again".
+
+**E. Server renewals and the site lease (both).** Fixed. Remote mode has its own renewal loop (S:225-248): two clocks,
+each with its own due time, ticking every 2 s. The site claim is renewed first when due (every `SITE_RENEW_SECONDS`).
+The server batches are renewed when their due time (`lease_s / 3`) comes: each call is cut at 10 s (`renew` timeout,
+L:220, inside `timeout 15`), batches in `$BC/remote.done` (ended, lost, cancelled, or a cancel pending: `r_done`,
+R:74) are skipped (pruned), and if the site renewal falls due meanwhile the rest are left for the next tick, after it
+(the server due time is not advanced until all were renewed). T26 (M: `renewslow` 30 s): two batches, the first ended
+at once; the site claim is renewed within 72 s of the claim (`SITE_RENEW_SECONDS` 60), the ended batch is never
+renewed, the open one is.
+
+**F. Unbounded infra deferrals (both).** Fixed. Every deferral that is the server's doing goes through `r_infra`
+(R:120-135), which logs and uses `block` (the week rule; `SITE_REMOTE_FAULT=local`: checked here instead): a queue
+that stays full (R:219-221), a result with no verdict or a cancelled job (R:359), a lost batch (404, a batch that ended
+without the file's result: `r_lost_batch`, R:372-383), the server silent for `SITE_REMOTE_LOST_SECONDS`, and no verdict
+or no room within `SITE_REMOTE_WAIT_MAX` (R:538-545). Only the run's deadline and a stopped landing still use
+`keep_place` (not the server's doing). T27: a receipt past its week is rejected "(waited a week)" for a job with no
+verdict, a lost batch, and a queue that stays full (exit 7).
+
+**G. Dispatch and polling ignored the deadline (Codex).** Fixed. r_submit checks `time_left(try + tail)` before
+every part (R:189-191; the files not sent go back with `keep_place`); r_post retries only while that holds (R:165);
+r_poll stops at `deadline - SITE_REMOTE_TAIL` and shortens its long-poll to fit (R:411-412); the nap is bounded too
+(R:448). Files sent but unanswered at the deadline go back and their batches are cancelled (R:536-541, R:545).
+T28 (M: `postdelay` 8 s, deadline 73 s, try 60 s, tail 5 s): the first part is sent, the next two are not; the first
+lands, the others are deferred "the run's deadline is too near…"; one POST.
+
+**H. Failed cancellations forgotten (Codex; Antigravity: no retry on 404).** Fixed. `r_cancel_all` (R:461-484): a
+cancel that fails 3 times stays in `$BC/remote.batches` (RCANCEL; no longer renewed), and is tried again at the next
+opportunity: the EXIT trap (`r_exit`, R:487-491, S:216), which also logs what is still open. A 404 counts as done and
+is never retried. T29 (M: `deletefail` counted, `delete404`): 3 failures then success at the exit (4 DELETEs, "on a
+later try", nothing left open); a 404: one DELETE. T12 now expects 6 DELETEs and the "still open" log.
+
+**I. Lapsed/stopped claims still sent and checked (Antigravity).** Fixed. The loop tests `lapsed`/`stop` first
+(R:513), before any r_submit; after the loop, files left to check here are given back (`keep_place`, R:532-535), and
+`run_phases` is skipped in remote mode once landing stopped (S:1123). T30: the claim lapses at the first wave: one
+POST, no check on the runner, the lint-fault file deferred "the claim's landing stopped before it was checked".
+
+**J. Lean timeouts cut short counted as the author's (Antigravity).** Fixed. lts-check's `timeout_s` on a `lean`
+timeout is Lean's own limit (lts-check:232, 419: `min(LTS_CHECK_TIMEOUT, left − 20 s)`). The second-try rule applies
+only when `timeout_s >= SITE_REMOTE_MIN_LEAN_S` (default 1500, or 5/6 of a shorter `try_timeout_s`, R:501); otherwise
+`r_infra` ("left its Lean check only N s of the try", R:345-354). T31 (M: `slowcut`, timeout_s 900, `slow` 1): deferred,
+not rejected, not marked slow.
+
+**K. 400/413 and exit 6 (Antigravity).** Fixed. `r_infra` sets the back-off flag for every server-side failure
+(R:127), so a claim the server failed before anything was sent exits 7 (S:1151). 400/413 (R:222-229) are logged as
+errors ("a client bug or a file too big"); the part is halved until the file the server refuses is alone; that file is
+logged by name and goes through `r_infra` (`block`, or checked here with `SITE_REMOTE_FAULT=local`): never rejected.
+T32 (M: `toobig` → 413): two files, three POSTs, the good one lands, the big one deferred and logged; a claim of only
+the big file exits 7.
+
+**L. env_commit not on main; lazy fetch (Antigravity).** Fixed. `r_env_ok` (R:240-254) requires env_commit to be an
+ancestor of (or equal to) `refs/batch/main`, fetching main again once per unknown env_commit (`RENVF`), and returns 3
+otherwise (`r_infra`, for accepts and rejections alike, R:319-325). Every object probe (`cat-file -e`, `merge-base`,
+`ls-tree` in `r_blob`) runs with `GIT_NO_LAZY_FETCH=1`. T33: env_commit an open branch's commit that contains the
+base: the accept and the rejection are both deferred "not on main". T8 and T15 now use commits of main (an older main;
+a statement changed and changed back on main).
+
+**M. `fault=local` lost server deferred (Antigravity).** Fixed by F: `r_lost_batch` and the end-of-loop `lost`/`wait`
+paths use `r_infra`, which checks here under `SITE_REMOTE_FAULT=local`. T34: events 404 in land mode with `local`: the
+file is checked here and lands.
+
+**N. Check mode: a server-rejected prerequisite left its dependent local (Antigravity).** Fixed. `r_rejdep`
+(R:106-113), applied in every `r_settle` pass: a file to be checked here whose prerequisite in the claim was rejected is
+rejected with `plan()`'s reason, never checked. T35: check mode, a statement the server rejects and its proof: the proof
+is rejected "its prerequisite … was not merged", no check on the runner.
+
+**O. One-file parts as room trickles in (Antigravity).** Fixed. While files are in flight, a part waits until the room
+holds `SITE_REMOTE_MIN_PART` files (8, or all that are left) (R:193-198); with nothing in flight it is sent at once.
+Extracted content is cached per file (`RFILE`, R:179-183). T36: room 1 four times while a straggler runs, then 4: two
+POSTs, the second with the 3 files (b90113a's head: four POSTs).
+
+**P. Nits.** Fixed. `urllib.parse.quote(…, safe="")` everywhere (L:173, 215-222); `_submit` catches manifest/file read
+errors and answers status 0 with the reason (L:138-147); `r_post` resets the liveness clock only for answers below 500
+(R:164); the unused `sent=()` is gone; `r_cancel_all` treats 404 as done (R:471).
+
+### Round 2 tests and checks
+
+- `tests/test_site_batch_remote.sh`: 151 checks (105 in round 1), all passed (T1-T36).
+- `tests/test_site_batch.sh`: all pass except the two "tree-less sweep" checks, which fail identically on a b90113a
+  worktree in this environment (git 2.43, lazy fetching).
+- `tests/test_site_lane.sh`, `tests/test_batch_pr.sh`: all passed. `tests/test_leanfast_sign.py`: sign, events, nonce ok.
+- `bash -n`: clean. `shellcheck -S warning`: `tools/site_batch.sh` 8 findings, the same as b90113a (none new);
+  `tools/site_batch_remote.sh` and the test: 0.
