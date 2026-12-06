@@ -91,3 +91,7 @@ jobs:
             sleep $((i * 5))
           done
           echo "::error::could not publish live/ on leanfast-results"; exit 1
+      - name: Fail on a shadow protocol error
+        if: always()
+        run: |
+          if [ -s "$RUNNER_TEMP/out/FATAL" ]; then cat "$RUNNER_TEMP/out/FATAL"; exit 1; fi

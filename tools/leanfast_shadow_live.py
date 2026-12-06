@@ -129,6 +129,12 @@ def add_summary(summary: dict, rows: list, skipped: list, run: dict, reset: dict
     return s
 
 
+def not_shadow(result: dict) -> bool:
+    """A verdict the shadow must not count: accepted/rejected without parity "shadow" (the on-main check was not
+    skipped). Faults without it (the gateway's own timeouts, crashes) are retried, not fatal."""
+    return result.get("verdict") in ("accepted", "rejected") and result.get("parity") != "shadow"
+
+
 def cancelled(result: dict) -> bool:
     """A job the server cancelled (lease expired, DELETE): no verdict, to be sent again, not counted."""
     return result.get("state") == "cancelled" or (not result.get("verdict") and result.get("reason") == "cancelled")
@@ -259,17 +265,23 @@ def nonce() -> str:
     return secrets.token_hex(6)  # a signature is good once: two identical GETs in the same second would be refused
 
 
+FATAL: list = []  # protocol failures (not a shadow key, non-shadow answers): published, then the workflow fails
+
+
 def capacity(notes: list, ours: int = 0) -> int:
-    """How many files may be sent now (0 = do not send this run). `ours`: the size of a batch of ours just made, whose
-    queued jobs are not someone else's (queued_all beyond it is)."""
+    """How many files may be sent now (0 = do not send this run). `ours`: the size of a batch of ours just made: then
+    only other keys' queued jobs (queued_all - this key's queued; the shadow key is ours alone) mean busy, and a full
+    queue of our own does not. Without a per-key count, queued_all beyond `ours` is someone else's."""
     try:
         cap = lf.request("GET", f"/v1/capacity?n={nonce()}", timeout=30)
         q, room = int(cap.get("queued_all") or 0), int(cap["room"] if cap.get("room") is not None else 10 ** 6)
+        mine = int(cap["queued"]) if cap.get("queued") is not None else None
     except urllib.error.HTTPError as e:
         notes.append(f"capacity: HTTP {e.code}"); return 0
     except Exception as e:  # noqa: BLE001  any transport or shape problem: try next run
         notes.append(f"capacity: {type(e).__name__}"); return 0
-    if q > ours or (room <= 0 and not ours):
+    others = (q - mine) if (ours and mine is not None) else (q - ours)
+    if others > 0 or (room <= 0 and not ours):
         notes.append(f"server busy: {q} queued, {cap.get('running')} running, room {room}")
         return 0
     return max(room, 1) if ours else room  # our own batch filling the queue is not someone else's
@@ -304,9 +316,12 @@ def submit(body: dict, notes: list):
             except Exception:  # noqa: BLE001
                 detail = ""
             notes.append(f"submit {body['client_batch_id']}: HTTP {e.code} {detail[:120]}".rstrip())
-            if "skip_checks" in detail:  # the key is not a shadow key: nothing can be checked, stop and keep the files
-                print("::error title=leanfast shadow::the server refuses skip_checks: LEANFAST_SHADOW_KEY_ID is not a shadow key",
-                      file=sys.stderr)
+            try:
+                err_field = str(json.loads(detail).get("error") or "")
+            except (ValueError, AttributeError):
+                err_field = ""
+            if e.code in (400, 403) and err_field.startswith("skip_checks"):  # not a shadow key: stop, keep the files
+                FATAL.append("the server refuses skip_checks: LEANFAST_SHADOW_KEY_ID is not a shadow key")
                 return None, "error"
             if e.code == 429:
                 return None, "busy"
@@ -325,7 +340,7 @@ def submit(body: dict, notes: list):
 
 def follow(bid: str, keys: set, deadline: float, notes: list) -> dict:
     """{key: result} for every job answered before the deadline; unanswered jobs are cancelled (not in the result)."""
-    after, left, got = 0, set(keys), {}
+    after, left, got, left_over = 0, set(keys), {}, False
     while left and time.time() < deadline:
         try:
             q = f"after={after}&wait={min(30, max(1, int(deadline - time.time())))}&n={nonce()}"
@@ -340,6 +355,10 @@ def follow(bid: str, keys: set, deadline: float, notes: list) -> dict:
                     res = d.get("result") if isinstance(d.get("result"), dict) else {}
                     left.discard(k)
                     got[k] = {**res, "state": d.get("state")}
+                    if not_shadow(got[k]):
+                        left_over = True
+            if left_over:  # the server did not skip the on-main check: stop here, the rest is cancelled below
+                break
         except urllib.error.HTTPError as e:
             if e.code not in (408, 429) and 400 <= e.code < 500:
                 notes.append(f"events {bid}: HTTP {e.code}, stop following"); break
@@ -457,17 +476,17 @@ def main():
             keep.extend(bare(it) for it in g)
             break
         got = follow(bid, {it["key"] for it in g}, deadline, notes)
-        foreign = [k2 for k2, r in got.items() if not cancelled(r) and r.get("parity") != "shadow"]
-        if foreign:  # an answer that is not a shadow answer (no skip of the on-main checks): never counted
-            print(f"::error title=leanfast shadow::{len(foreign)} answer(s) without parity \"shadow\": stopping, files kept",
-                  file=sys.stderr)
-            notes.append(f"{len(foreign)} answer(s) without parity shadow: stopped")
+        foreign = [k2 for k2, r in got.items() if not_shadow(r)]
+        if foreign:  # verdicts that are not shadow verdicts (the on-main check was not skipped): never counted
+            FATAL.append(f"{len(foreign)} answer(s) without parity \"shadow\": the server did not skip the on-main check")
             keep.extend(bare(it) for it in g)
             break
         for it in g:
             r = got.get(it["key"])
             if r is None or cancelled(r):
                 keep.append(bare(it)); continue  # unanswered or cancelled: next run, not counted
+            if r.get("parity") != "shadow":  # a fault the gateway wrote itself (timeout, crash): counted as a try
+                again(it, f"fault without parity shadow: {str(r.get('reason') or '')[:80]}"); continue
             v = r.get("verdict") if r.get("verdict") in ("accepted", "rejected") else "fault"
             row = {"when": now, "run": os.environ.get("RUN_ID"), "oma_commit": head, "path": it["path"],
                    "sha256": it["sha256"], "official": "accepted", "leanfast": v,
@@ -512,6 +531,10 @@ def main():
           f"matrix {json.dumps(new_summary['matrix'], sort_keys=True)}")
     for note in notes[:20]:
         print(f"- {note}")
+    if FATAL:
+        for f in FATAL:
+            print(f"::error title=leanfast shadow::{f} (files kept for the next run)", file=sys.stderr)
+        (out_dir / "FATAL").write_text("\n".join(FATAL) + "\n", encoding="utf-8")  # the workflow fails after publishing
 
 
 if __name__ == "__main__":

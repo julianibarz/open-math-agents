@@ -56,6 +56,10 @@ class Stub(http.server.BaseHTTPRequestHandler):
             evs = [{"type": "job.failed", "data": {"id": f["id"], "path": f["path"], "state": "cancelled",
                     "result": {"verdict": None, "reason": "cancelled"}}} for f in b["files"]]
             return self.reply(200, {"events": evs, "next_after": len(evs), "batch_done": True})
+        if Stub.mode == "noshadowfault":
+            evs = [{"type": "job.failed", "data": {"id": f["id"], "path": f["path"], "state": "failed",
+                    "result": {"verdict": "fault", "reason": "timeout"}}} for f in b["files"]]
+            return self.reply(200, {"events": evs, "next_after": len(evs), "batch_done": True})
         evs = [{"type": "job.done", "data": {"id": f["id"], "path": f["path"], "state": "done",
                 "result": {"verdict": "rejected" if "BAD" in f["content"] else "accepted", "reason": "", "elapsed_ms": 1000, "log": "err",
                            **({} if Stub.mode == "noshadow" else {"shadow": True, "parity": "shadow"})}}}
@@ -90,6 +94,8 @@ class Stub(http.server.BaseHTTPRequestHandler):
         assert body["skip_checks"] == ["shortest"]
         if Stub.mode == "notshadowkey":
             return self.reply(400, {"error": "skip_checks: only for a shadow key"})
+        if any("skip_checks" in f["path"] for f in body["files"]):  # a per-file 400 quoting a path: not a key refusal
+            return self.reply(400, {"error": "path \"" + body["files"][0]["path"] + "\": bad"})
         assert all(f["path"].startswith(("proofs/", "statements/", "reductions/")) for f in body["files"])
         Stub.batches.append(body)
         self.reply(202, {"batch_id": str(len(Stub.batches) - 1), "jobs": []})
@@ -272,11 +278,23 @@ commit({"proofs/r2.lean": "ok r2"}, "land r2")
 before = dict(sm["matrix"])
 r, st, sm = run("notshadowkey", RUN_ID="20")
 assert [b["key"] for b in st["backlog"]] == ["pos:proofs/r2.lean"] and "not a shadow key" in r.stderr and sm["matrix"] == before
+assert "not a shadow key" in (out / "FATAL").read_text()
+(out / "FATAL").unlink()
 r, st, sm = run("noshadow", RUN_ID="21")
 assert [b["key"] for b in st["backlog"]] == ["pos:proofs/r2.lean"] and "parity" in r.stderr and sm["matrix"] == before
+assert (out / "FATAL").exists(); (out / "FATAL").unlink()
+# a fault the gateway wrote itself (no parity): retried with an attempt counted, not fatal
+r, st, sm = run("noshadowfault", RUN_ID="21b")
+assert st["backlog"][0]["attempts"] == 1 and not (out / "FATAL").exists() and sm["matrix"] == before
 r, st, sm = run(RUN_ID="22")
-assert st["backlog"] == []
+assert st["backlog"] == [] and not (out / "FATAL").exists()
 print("run 12 ok")
+
+# 12b. a per-file 400 whose path contains "skip_checks" is a refused file (halved, skipped), not a key refusal
+commit({"proofs/skip_checks_x.lean": "ok"}, "land sc")
+r, st, sm = run(RUN_ID="23")
+assert st["backlog"] == [] and sm["skipped"][-1]["path"] == "proofs/skip_checks_x.lean" and not (out / "FATAL").exists()
+print("run 12b ok")
 
 # 13. a broken state file stops the run instead of starting over
 (state / "live/state.json").write_text("{broken")
