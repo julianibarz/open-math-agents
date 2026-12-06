@@ -224,6 +224,22 @@ dt=$(sed -n 's/^took //p' "$fx/err"); sleep 0.3
   ok "the same at purge_bounded's deadline ($dt s): nothing left, the lock free" ||
   { fail "purge deadline: $dt s, $(pgrep -af "oma-purge-.*-$PORT") lock $(flock -n "$lockf" true && echo free || echo held): $(cat "$fx/err")"; pkill -KILL -f "oma-purge-.*-$PORT"; }
 
+# 8d. the LAST candidate a proof whose main blob cannot be read in its time (the read stopped at pg_secs): that proof
+# not judged, so the offer is not whole: what was confirmed before it is sent, the cursors are not (never moved past it)
+mkdir -p "$fx/slowbin"
+cat > "$fx/slowbin/git" <<EOF2
+#!/bin/bash
+[[ " \$* " == *" cat-file blob $(blob "$long") "* ]] && exec -a oma-purge-slowblob-$PORT sleep 300
+exec "$realgit" "\$@"
+EOF2
+chmod +x "$fx/slowbin/git"
+rm -f "$MOCK_SITE"/cands.*.json
+offer 1 5 "$(cand 91 statements/st.lean "$(blob a)")" "$(cand 92 proofs/ns.lean "$(blob "$long -- z")" "$L" not_shorter)"
+t=$(date +%s); PATH="$fx/slowbin:$PATH" SITE_PURGE_SECONDS=31 run --main-sync; t=$(( $(date +%s) - t )); sleep 0.3
+[[ $(confirmed | jq -c 'map(.seq)') == "[91]" && $(jq -c 'has("cursor") or has("tail")' "$MOCK_SITE/confirm.log") == false ]] && ! pgrep -f "oma-purge-slowblob-$PORT" > /dev/null &&
+  ok "the last proof's blob read out of time ($t s): not judged, the cursors not sent" ||
+  { fail "last proof out of time ($t s): $(cat "$MOCK_SITE/confirm.log"; grep purge "$fx/err")"; pkill -KILL -f "oma-purge-slowblob-$PORT"; }
+
 # 9. a claim run never purges
 run
 [[ ! -e $MOCK_SITE/candidates.log ]] && ok "a claim run: no purge" || fail "a claim run asked for candidates"

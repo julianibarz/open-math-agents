@@ -529,31 +529,41 @@ site_hints() {
 # hint_step <list>: the site's hints (site.hints) on the files of <list> (a copy of the batch as sent: the receipted
 # files' blobs), checked against upstream main fetched now (site_hints), the WHOLE step bounded by OMA_HINT_SECONDS
 # (60): the fetch and the blobs site_hints reads (which a partial clone fetches lazily) run in a process group of their
-# own (job control on for that one job), stopped whole at the deadline (TERM, KILL 2 s later), its remote helpers too.
+# own (job control on for that one job), its output into a file of its own (never this send's stdout: a helper left
+# behind holds no caller's pipe open), printed only once the step ended in time. However the step ends (in time, at the
+# deadline, its leader gone early with a helper still running), its group is stopped whole: TERM, up to 2 s, then KILL
+# to whatever is left of it; and the same when this send is stopped meanwhile (INT, TERM, HUP).
 # Called only once the batch's bookkeeping is done (sent.tsv, sending.tsv, the leases), so nothing it does, nor its
 # failure, nor this process stopped meanwhile, makes a receipted file go out again. Advisory: no answer in time,
-# nothing printed.
+# nothing printed. (Temporary files of a step stopped by KILL, $STATE/hint.*, are removed by the next one: steps run
+# under the batch lock only.)
 hint_step() {
-  local list=$1 secs=${OMA_HINT_SECONDS:-60} pid k=0
+  local list=$1 secs=${OMA_HINT_SECONDS:-60} pid="" k=0 out late=""
   [[ $secs =~ ^[1-9][0-9]*$ ]] || secs=60
+  rm -f "$STATE"/hint.* 2>/dev/null || true
+  out=$(mktemp "$STATE/hint.XXXXXX") || { rm -f "$BATCH_DIR/site.hints" "$list"; return 0; }
+  # (this send stopped meanwhile, ^C: the step's group stopped with it, never left fetching)
+  trap '[[ -z $pid ]] || kill -KILL -- "-$pid" 2>/dev/null || true; rm -f "$out" "$STATE"/hint.* 2>/dev/null; exit 130' INT TERM HUP
   set -m
   ( if git fetch -q --no-tags --no-write-fetch-head "https://github.com/$UPSTREAM_REPO.git" "+refs/heads/main:refs/oma/confirm-main" 2>/dev/null; then
       site_hints "$list" "$(git rev-parse -q --verify 'refs/oma/confirm-main^{commit}' 2>/dev/null)"
-    fi ) < /dev/null & pid=$!
+    fi ) < /dev/null > "$out" 2>/dev/null & pid=$!
   set +m
-  # (this send stopped meanwhile, ^C: the step's group stopped with it, never left fetching)
-  trap 'kill -KILL -- "-$pid" 2>/dev/null; exit 130' INT TERM HUP
   while kill -0 "$pid" 2>/dev/null && (( k < secs * 10 )); do sleep 0.1; k=$((k + 1)); done
-  if kill -0 "$pid" 2>/dev/null; then
+  kill -0 "$pid" 2>/dev/null && late=1
+  # (the whole group, every way out: a helper the leader left behind, or one ignoring TERM, never outlives the step)
+  if kill -0 -- "-$pid" 2>/dev/null; then
     kill -TERM -- "-$pid" 2>/dev/null || true; k=0
     while kill -0 -- "-$pid" 2>/dev/null && (( k < 20 )); do sleep 0.1; k=$((k + 1)); done
     kill -KILL -- "-$pid" 2>/dev/null || true
-    echo "oma: the site's hints could not be checked against upstream main in time (${secs} s): none printed (your files are receipted)"
   fi
   wait "$pid" 2>/dev/null || true   # (set -e: its status, 143 once stopped, is not this send's)
   trap - INT TERM HUP
+  if [[ -n $late ]]; then
+    echo "oma: the site's hints could not be checked against upstream main in time (${secs} s): none printed (your files are receipted)"
+  else cat "$out" 2>/dev/null || true; fi
   git update-ref -d refs/oma/confirm-main 2>/dev/null || true
-  rm -f "$BATCH_DIR/site.hints" "$list"
+  rm -f "$out" "$BATCH_DIR/site.hints" "$list"
   return 0
 }
 batch_send() (

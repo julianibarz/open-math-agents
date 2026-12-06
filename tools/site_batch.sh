@@ -575,16 +575,19 @@ ms_bounded() {
 PG_DIR="$BC/purge"
 # pg_secs: a blob read's time, at most 30 s, and always 10 s left after it for the round's purge_confirm
 pg_secs() { local s=$(( ms_end - $(date +%s) - 10 )); (( s > 30 )) && s=30; (( s >= 2 )) && echo "$s"; }
-# pg_len <main's blob> <the candidate's normLen>: "shorter|not_shorter <main's length>" (cached by blob), or fails
+# pg_len <main's blob> <the candidate's normLen>: "shorter|not_shorter <main's length>" (cached by blob), or fails: 2
+# when it ran out of time (no time left for a read, or a read stopped at its time: the proof not judged), 1 otherwise
 pg_len() {
-  local b=$1 n=$2 f="$PG_DIR/blob.$1" s m
+  local b=$1 n=$2 f="$PG_DIR/blob.$1" s m rc h
   if [[ ! -f $f.len ]]; then
     # (each in a process group of its own, stopped whole at its time: run_grp, as every bounded git call of the job; its
     # stdin never the list of candidates being read; the time taken again for each call)
-    s=$(pg_secs) || return 1
-    run_grp "$s" 2 "${G[@]}" cat-file blob "$b" > "$f" 2> /dev/null < /dev/null || return 1   # (a blob-less clone fetches it)
-    s=$(pg_secs) || return 1
-    [[ $(run_grp "$s" 2 "${G[@]}" hash-object --no-filters -t blob "$f" 2> /dev/null < /dev/null) == "$b" ]] || return 1   # (read whole)
+    s=$(pg_secs) || return 2
+    rc=0; run_grp "$s" 2 "${G[@]}" cat-file blob "$b" > "$f" 2> /dev/null < /dev/null || rc=$?   # (a blob-less clone fetches it)
+    (( rc == 124 )) && return 2; (( rc == 0 )) || return 1
+    s=$(pg_secs) || return 2
+    rc=0; h=$(run_grp "$s" 2 "${G[@]}" hash-object --no-filters -t blob "$f" 2> /dev/null < /dev/null) || rc=$?
+    (( rc == 124 )) && return 2; [[ $rc == 0 && $h == "$b" ]] || return 1   # (read whole)
     python3 -I "$ROOT/tools/prooflen.py" "$f" > "$f.len.tmp" 2> /dev/null && mv "$f.len.tmp" "$f.len" || return 1
   fi
   m=$(cat "$f.len"); [[ $m =~ ^[0-9]+$ ]] || return 1
@@ -648,7 +651,8 @@ purge_run() {
         elif [[ $len =~ ^[0-9]{1,9}$ ]]; then
           # (out of time: what is confirmed so far is sent, without the cursors: the rest is offered again)
           (( ms_end - $(date +%s) >= 15 )) || { whole=0; break; }
-          res=$(pg_len "$mb" "$len") || continue
+          # (a proof not judged for want of time: as above, the offer not whole, its cursors not moved past it)
+          res=$(pg_len "$mb" "$len") || { (( $? == 2 )) && { whole=0; break; }; continue; }
           [[ $res =~ ^not_shorter\ ([0-9]+)$ ]] || continue
           jq -nc --argjson s "$seq" --arg p "$path" --argjson l "$len" --argjson m "${BASH_REMATCH[1]}" \
             '{seq: $s, path: $p, reason: "not_shorter", len: $l, mainLen: $m}' >> "$PG_DIR/confirmed"

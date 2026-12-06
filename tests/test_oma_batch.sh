@@ -463,6 +463,10 @@ check "OMA_SUBMIT=site: the confirmation fetch failing prints no hint; the files
 REALGIT=$(command -v git); mkdir -p "$T/hangbin"
 cat > "$T/hangbin/git" <<HANG
 #!/bin/bash
+if { [ -e "$T/exit_fetch" ] && [[ " \$* " == *" fetch "* && "\$*" == *refs/oma/confirm-main* ]]; } || { [ -e "$T/exit_blob" ] && [[ "\$1 \$2" == "cat-file blob" ]]; }; then
+  ( trap '' TERM; exec -a oma-hint-helper-$PORT sleep 300 ) &
+  exit 1
+fi
 if { [ -e "$T/hang_fetch" ] && [[ " \$* " == *" fetch "* && "\$*" == *refs/oma/confirm-main* ]]; } || { [ -e "$T/hang_blob" ] && [[ "\$1 \$2" == "cat-file blob" ]]; }; then
   ( trap '' TERM; exec -a oma-hint-helper-$PORT sleep 300 ) &
   exec -a oma-hint-stall-$PORT sleep 300
@@ -486,6 +490,29 @@ for what in fetch blob; do
   n=$(posts); OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=126 tools/oma.sh send 2>&1)"
   check "OMA_SUBMIT=site: ... and the next send POSTs nothing again" '[ "$(posts)" = "$n" ] && [ ! -s "$GH_LOG" ]'
 done
+# the hint step's leader gone early (the confirmation fetch, or a lazy blob read, exits at once) while its helper lives
+# on, ignoring TERM, its stdout open: the step's group stopped all the same, the send done in bounded time (the helper
+# never holds the caller's pipe), nothing of it left, no POST again
+for what in fetch blob; do
+  site_files "x${what:0:1}a" "x${what:0:1}b" "x${what:0:1}c"; main_has "x${what:0:1}a" "x${what:0:1}b"; : > "$GH_LOG"; : > "$MOCK_LOG"
+  echo "touch '$T/exit_$what'" > "$T/on_submit"
+  t0=$(date +%s)
+  OUT="$(PATH="$T/hangbin:$PATH" OMA_HINT_SECONDS=30 OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=129 timeout 60 tools/oma.sh send 2>&1)"; RC=$?
+  dt=$(( $(date +%s) - t0 )); sleep 0.3
+  check "OMA_SUBMIT=site: a hint $what that exits at once, leaving a helper that ignores TERM with stdout open: the send ends in bounded time, nothing of it left (${dt} s)" \
+    '[ $RC -eq 0 ] && (( dt <= 12 )) && ! hung && [[ "$OUT" != *"could not be checked against upstream main in time"* ]] && ! git show-ref -q --verify refs/oma/confirm-main && [ ! -e .oma/batch/site.hints ] && ! ls .oma/hint.* > /dev/null 2>&1'
+  check "OMA_SUBMIT=site: ... the receipted files recorded (sent.tsv, no sending.tsv, leases released, lock free)" \
+    '! for x in a b c; do grep -q "proofs/s-x${what:0:1}$x.lean" .oma/batch/sent.tsv || echo missing; done | grep -q missing && [ ! -e .oma/batch/sending.tsv ] && [ ! -e .oma/batch/lock ] && [ "$(grep -c "/api/desk/release" "$MOCK_LOG")" = 3 ]'
+  pkill -KILL -f "oma-hint-(helper|stall)-$PORT" 2>/dev/null; rm -f "$T/exit_$what"
+  n=$(posts); OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=130 tools/oma.sh send 2>&1)"
+  check "OMA_SUBMIT=site: ... and the next send POSTs nothing again" '[ "$(posts)" = "$n" ] && [ ! -s "$GH_LOG" ]'
+done
+# hint.* left by a hint step stopped by KILL: removed by the next one
+touch .oma/hint.stale1 .oma/hint.stale2
+site_files ya yb; main_has ya; : > "$GH_LOG"; : > "$MOCK_LOG"
+OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=131 tools/oma.sh send 2>&1)"; RC=$?
+check "OMA_SUBMIT=site: temporary files a killed hint step left are removed by the next one" \
+  '[ $RC -eq 0 ] && ! ls .oma/hint.* > /dev/null 2>&1 && [[ "$OUT" == *"$(hint_of ya)"* ]]'
 # the send stopped (^C) during a hung hint step: the bookkeeping was done before it; the step's group stopped with it
 site_files hka hkb hkc; main_has hka hkb; : > "$GH_LOG"; : > "$MOCK_LOG"
 echo "touch '$T/hang_fetch'" > "$T/on_submit"
