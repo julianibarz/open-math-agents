@@ -230,10 +230,10 @@ def positives(state: dict, head: str, notes: list):
 def content_of(item: dict, head: str) -> str | None:
     """The file's text at head; None when it is not on main any more. Raises Retry when the blob cannot be read now."""
     listed = subprocess.run(["git", "-C", os.environ["MAIN_DIR"], "ls-tree", "-z", "--name-only", head, "--", item["path"]],
-                            capture_output=True, text=True)
+                            capture_output=True)  # bytes: no newline translation of the name
     if listed.returncode != 0:
         raise Retry("tree read failed")
-    if listed.stdout.rstrip("\0") != item["path"]:
+    if listed.stdout.rstrip(b"\0") != item["path"].encode("utf-8"):
         return None  # deleted (or renamed) on main since it landed
     r = subprocess.run(["git", "-C", os.environ["MAIN_DIR"], "show", f"{head}:{item['path']}"], capture_output=True)
     if r.returncode != 0:  # a blobless clone fetches the blob here: a network failure
@@ -255,8 +255,8 @@ def nonce() -> str:
 
 
 def capacity(notes: list, ours: int = 0) -> int:
-    """How many files may be sent now (0 = do not send this run). `ours`: jobs that may be our own batch whose submit
-    answer was lost; up to that many queued jobs do not count as someone else's."""
+    """How many files may be sent now (0 = do not send this run). `ours`: the size of a batch of ours just made, whose
+    queued jobs are not someone else's (queued_all beyond it is)."""
     try:
         cap = lf.request("GET", f"/v1/capacity?n={nonce()}", timeout=30)
         q, room = int(cap.get("queued_all") or 0), int(cap["room"] if cap.get("room") is not None else 10 ** 6)
@@ -264,7 +264,7 @@ def capacity(notes: list, ours: int = 0) -> int:
         notes.append(f"capacity: HTTP {e.code}"); return 0
     except Exception as e:  # noqa: BLE001  any transport or shape problem: try next run
         notes.append(f"capacity: {type(e).__name__}"); return 0
-    if q > ours or room <= 0:
+    if q > ours or (room <= 0 and not ours):
         notes.append(f"server busy: {q} queued, {cap.get('running')} running, room {room}")
         return 0
     return room
@@ -277,15 +277,23 @@ AGAIN = (408,)                   # with 5xx and transport errors: the answer may
 
 def submit(body: dict, notes: list):
     """POST /v1/batches; returns (batch_id, None) or (None, 'busy' | 'invalid' | 'too_big' | 'error').
-    A lost answer (transport error, 408, 5xx) is retried with the same client_batch_id: the server answers a repeated
-    id with the batch it already made, so one run never makes a batch twice. Before a retry, queued jobs beyond this
-    batch's own size (someone else's) mean busy. Any other 4xx (auth, routing) is 'error': the run stops, files kept."""
+    A lost answer (transport error, 408, 5xx) is retried with the same client_batch_id, whatever the queue: the server
+    answers a repeated id with the batch it already made ("duplicate": recovered, so one run never makes a batch twice).
+    If the retry made the batch only now (no "duplicate") and someone else's jobs are queued meanwhile, it is cancelled
+    at once and reported busy (capacity was checked before the first try only). Any other 4xx (auth, routing) is
+    'error': the run stops and keeps its files."""
     for i, wait in enumerate((5, 15, 0)):
-        if i and capacity(notes, ours=len(body["files"])) <= 0:
-            return None, "busy"
         try:
-            bid = lf.request("POST", "/v1/batches", body).get("batch_id")
+            ans = lf.request("POST", "/v1/batches", body)
+            bid = ans.get("batch_id") if isinstance(ans, dict) else None
             if isinstance(bid, str) and bid:
+                if i and not ans.get("duplicate") and capacity(notes, ours=len(body["files"])) <= 0:
+                    try:
+                        lf.request("DELETE", f"/v1/batches/{urllib.parse.quote(bid)}", timeout=30)
+                    except Exception:  # noqa: BLE001  the lease cancels its queued jobs anyway
+                        pass
+                    notes.append(f"submit {body['client_batch_id']}: made only on retry while others queued: cancelled")
+                    return None, "busy"
                 return bid, None
             notes.append(f"submit {body['client_batch_id']}: no batch_id in the answer"); return None, "error"
         except urllib.error.HTTPError as e:
@@ -376,14 +384,17 @@ def main():
             chunk, todo = todo[:min(batch_n, room)], todo[min(batch_n, room):]
             ready = []
             for it in chunk:
+                if not gateway_path_ok(it["path"]):
+                    skipped.append({"when": now, "key": it["key"], "path": it["path"], "why": "outside the server's path limits"})
+                    continue
                 try:
                     c = content_of(it, head)
                 except Retry as e:
                     notes.append(f"{it['key']}: {e}"); again(it, str(e)); continue
                 if c is None:
                     notes.append(f"{it['key']}: not on main any more, not sent"); continue
-                if not gateway_path_ok(it["path"]) or len(c.encode()) > MAX_FILE_BYTES:
-                    skipped.append({"when": now, "key": it["key"], "path": it["path"], "why": "outside the server's path or size limits"})
+                if len(c.encode()) > MAX_FILE_BYTES:
+                    skipped.append({"when": now, "key": it["key"], "path": it["path"], "why": "over the server's size limit"})
                     continue
                 ready.append({**it, "content": c, "sha256": hashlib.sha256(c.encode()).hexdigest()})
             if ready:

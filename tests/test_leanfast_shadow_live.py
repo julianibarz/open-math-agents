@@ -28,7 +28,7 @@ print("helpers ok")
 
 # stub server: rejects files containing "BAD", never answers files containing "SLOW"; mode "busy" = something queued, "full" = 429
 class Stub(http.server.BaseHTTPRequestHandler):
-    mode, batches, deleted, sigs, queued = "ok", [], [], set(), 0
+    mode, batches, deleted, sigs, queued, lost_mode, limit = "ok", [], [], set(), 0, "", 120
 
     def log_message(self, *a):
         pass
@@ -49,7 +49,7 @@ class Stub(http.server.BaseHTTPRequestHandler):
         u = urllib.parse.urlsplit(self.path)
         if u.path == "/v1/capacity":
             q = 3 if Stub.mode == "busy" else Stub.queued
-            return self.reply(200, {"queued_all": q, "running": 1, "room": 2 if Stub.mode == "room2" else 120})
+            return self.reply(200, {"queued_all": q, "running": 1, "room": 2 if Stub.mode == "room2" else max(0, Stub.limit - q)})
         bid = u.path.split("/")[3]
         b = Stub.batches[int(bid)]
         if Stub.mode == "cancel":
@@ -74,6 +74,11 @@ class Stub(http.server.BaseHTTPRequestHandler):
             if body["client_batch_id"] in tags:  # the repeated id: the batch it already made
                 return self.reply(200, {"batch_id": str(tags.index(body["client_batch_id"])), "jobs": [], "duplicate": True})
             Stub.batches.append(body); Stub.queued = len(body["files"])
+            if Stub.lost_mode == "late":  # the first try never made it; others' jobs arrived meanwhile
+                Stub.batches.pop(); Stub.queued = 5; Stub.lost_mode = "late2"
+            elif Stub.lost_mode == "late2":  # the retry makes it now
+                Stub.queued += len(body["files"])
+                return self.reply(202, {"batch_id": str(len(Stub.batches) - 1), "jobs": []})
             return self.reply(502, {"error": "bad gateway"})
         if Stub.mode == "auth":
             return self.reply(401, {"error": "bad signature"})
@@ -217,6 +222,22 @@ r, st, sm = run("lost", RUN_ID="11")
 Stub.queued = 0
 assert len(Stub.batches) == n + 1 and st["backlog"] == [] and sm["matrix"]["accepted->accepted"] == before + 2, r.stdout
 print("run 11 ok")
+
+# 11b. the lost batch fills the whole queue (room 0): still recovered as a duplicate
+commit({"proofs/l.lean": "ok l", "proofs/m.lean": "ok m"}, "land l m")
+Stub.limit = 2; before = sm["matrix"]["accepted->accepted"]
+r, st, sm = run("lost", RUN_ID="12")
+Stub.queued, Stub.limit = 0, 120
+assert st["backlog"] == [] and sm["matrix"]["accepted->accepted"] == before + 2, r.stdout
+# 11c. the first try never made it, someone else's jobs queued meanwhile: the retry's new batch is cancelled, files kept
+commit({"proofs/n.lean": "ok n"}, "land n")
+Stub.lost_mode = "late"; nd = len(Stub.deleted)
+r, st, sm = run("lost", RUN_ID="13")
+Stub.queued, Stub.lost_mode = 0, ""
+assert [b["key"] for b in st["backlog"]] == ["pos:proofs/n.lean"] and len(Stub.deleted) == nd + 1 and "cancelled" in r.stdout, r.stdout
+r, st, sm = run()
+assert st["backlog"] == []
+print("run 11b/c ok")
 
 # 12. a broken state file stops the run instead of starting over
 (state / "live/state.json").write_text("{broken")
