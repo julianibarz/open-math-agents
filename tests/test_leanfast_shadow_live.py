@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""tools/leanfast_shadow_live.py: helpers, and whole runs against a stub leanfast server and a scratch git repo."""
+import http.server, importlib.util, json, os, pathlib, subprocess, sys, tempfile, threading, urllib.parse
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+spec = importlib.util.spec_from_file_location("live", ROOT / "tools/leanfast_shadow_live.py")
+live = importlib.util.module_from_spec(spec); spec.loader.exec_module(live)
+
+# helpers
+assert live.is_candidate("proofs/a.lean") and live.is_candidate("statements/x/y.lean") and live.is_candidate("reductions/r.lean")
+assert not live.is_candidate("tools/a.lean") and not live.is_candidate("proofs/a.md") and not live.is_candidate("proofs/../x.lean")
+assert live.lean_reason("Rejected: does not compile\n```log```") == "does not compile"
+assert live.lean_reason("compiler reported errors") == "compiler reported errors"
+assert live.lean_reason("lint: forbidden axiom") is None and live.lean_reason("already on main") is None
+items, dropped = live.merge_backlog([{"key": "a"}, {"key": "b"}], [{"key": "b"}, {"key": "c"}], limit=2)
+assert [i["key"] for i in items] == ["b", "c"] and dropped == 1
+assert live.classify("accepted", "rejected") == "accepted->rejected" and live.classify("accepted", "fault") == "accepted->fault"
+assert live.classify("rejected", None) == "rejected->fault" and live.classify("accepted", "pending") == "accepted->pending"
+s = live.add_summary({}, [{"official": "accepted", "leanfast": "accepted"}, {"official": "accepted", "leanfast": "rejected", "path": "p"},
+                          {"official": "accepted", "leanfast": "pending"}], {"when": "t0"})
+assert s["matrix"] == {"accepted->accepted": 1, "accepted->rejected": 1} and s["false_reject_rate"] == 0.5
+assert s["false_rejects"][0]["path"] == "p" and s["since"] == "t0" and len(s["runs"]) == 1
+s2 = live.add_summary(s, [{"official": "accepted", "leanfast": "accepted"}], {"when": "t1"})
+assert s2["matrix"]["accepted->accepted"] == 2 and s2["since"] == "t0" and len(s2["runs"]) == 2
+print("helpers ok")
+
+
+# stub server: rejects files containing "BAD", never answers files containing "SLOW"; mode "busy" = something queued, "full" = 429
+class Stub(http.server.BaseHTTPRequestHandler):
+    mode, batches, deleted = "ok", [], []
+
+    def log_message(self, *a):
+        pass
+
+    def reply(self, code, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(code); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b)))
+        self.end_headers(); self.wfile.write(b)
+
+    def do_GET(self):
+        assert self.headers["X-LF-Key"] == "k" and self.headers["X-LF-Signature"]
+        u = urllib.parse.urlsplit(self.path)
+        if u.path == "/v1/capacity":
+            return self.reply(200, {"queued_all": 3 if Stub.mode == "busy" else 0, "running": 1})
+        bid = u.path.split("/")[3]
+        b = Stub.batches[int(bid)]
+        evs = [{"type": "job.done", "data": {"id": f["id"], "path": f["path"], "state": "done",
+                "result": {"verdict": "rejected" if "BAD" in f["content"] else "accepted", "reason": "", "elapsed_ms": 1000, "log": "err"}}}
+               for f in b["files"] if "SLOW" not in f["content"]]
+        done = all("SLOW" not in f["content"] for f in b["files"])
+        self.reply(200, {"events": evs, "next_after": len(evs), "batch_done": done})
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if Stub.mode == "full":
+            return self.reply(429, {"error": "queue full"})
+        assert body["client_batch_id"].startswith("shadow-") and body["lease_s"] == 600 and body["order"] > 10 ** 15
+        assert all(f["path"].startswith(("proofs/", "statements/", "reductions/")) for f in body["files"])
+        Stub.batches.append(body)
+        self.reply(202, {"batch_id": str(len(Stub.batches) - 1), "jobs": []})
+
+    def do_DELETE(self):
+        Stub.deleted.append(self.path); self.reply(200, {})
+
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+tmp = pathlib.Path(tempfile.mkdtemp())
+main, state, out = tmp / "main", tmp / "state", tmp / "out"
+for d in (main, state):
+    d.mkdir()
+
+
+def g(*a):
+    subprocess.run(["git", "-C", str(main), *a], check=True, capture_output=True)
+
+
+def commit(files, msg):
+    for p, c in files.items():
+        (main / p).parent.mkdir(parents=True, exist_ok=True); (main / p).write_text(c)
+    g("add", "-A"); g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", msg)
+
+
+g("init", "-q"); commit({"README.md": "x"}, "base")
+commit({"proofs/a.lean": "ok a", "proofs/b.lean": "BAD b", "tools/x.lean": "not sent", "statements/s.lean": "ok s"}, "land")
+env = dict(os.environ, LEANFAST_URL=f"http://127.0.0.1:{srv.server_address[1]}", LEANFAST_KEY_ID="k", LEANFAST_SECRET="00" * 32,
+           MAIN_DIR=str(main), STATE_DIR=str(state), OUT_DIR=str(out), MAX_NEG="0", RUN_ID="7", RUN_ATTEMPT="1", WAIT_S="20", GH_TOKEN="x")
+
+
+def run(mode="ok", **kw):
+    Stub.mode = mode
+    r = subprocess.run([sys.executable, "-I", str(ROOT / "tools/leanfast_shadow_live.py")], env={**env, **kw}, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    # publish: what the workflow does (state/summary replaced, rows appended)
+    (state / "live").mkdir(exist_ok=True)
+    for f in (out / "live").iterdir():
+        if f.name.startswith("rows-"):
+            with open(state / "live" / f.name, "a") as w:
+                w.write(f.read_text())
+        else:
+            (state / "live" / f.name).write_text(f.read_text())
+    return r, json.loads((state / "live/state.json").read_text()), json.loads((state / "live/summary.json").read_text())
+
+
+# 1. first run: no cursor -> starts FIRST_SINCE_H back (both commits are recent: base is the root, so all 3 files are new)
+r, st, sm = run(FIRST_SINCE_H="1000")
+assert st["cursor"] == subprocess.run(["git", "-C", str(main), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+assert sm["matrix"] == {"accepted->accepted": 2, "accepted->rejected": 1}, sm
+assert sm["false_rejects"][0]["path"] == "proofs/b.lean" and sm["false_rejects"][0]["log"] == "err"
+assert "leanfast false reject" in r.stderr and "proofs/b.lean" in r.stderr and st["backlog"] == []
+assert "content" not in json.dumps(sm) or "ok a" not in json.dumps(sm)
+rows = [json.loads(l) for l in next((state / "live").glob("rows-*")).read_text().splitlines()]
+assert len(rows) == 3 and all("content" not in x for x in rows) and all(len(x["sha256"]) == 64 for x in rows)
+print("run 1 ok")
+
+# 2. nothing new -> nothing sent
+n = len(Stub.batches); r, st, sm = run()
+assert len(Stub.batches) == n and sm["matrix"]["accepted->accepted"] == 2 and len(sm["runs"]) == 2
+print("run 2 ok")
+
+# 3. server busy -> nothing sent, new files kept in the backlog; then a 429 keeps them too; then they go
+commit({"proofs/c.lean": "ok c"}, "land c")
+r, st, sm = run("busy")
+assert len(Stub.batches) == n and [b["key"] for b in st["backlog"]] == ["pos:proofs/c.lean"] and "server busy" in r.stdout
+r, st, sm = run("full")
+assert len(Stub.batches) == n and len(st["backlog"]) == 1 and "HTTP 429" in r.stdout
+r, st, sm = run()
+assert len(Stub.batches) == n + 1 and st["backlog"] == [] and sm["matrix"]["accepted->accepted"] == 3
+print("run 3 ok")
+
+# 4. a file with no answer within the wait budget: batch cancelled, reported pending, back in the backlog
+commit({"proofs/d.lean": "SLOW d", "proofs/e.lean": "ok e"}, "land d e")
+r, st, sm = run(WAIT_S="3")
+assert Stub.deleted and [b["key"] for b in st["backlog"]] == ["pos:proofs/d.lean"] and sm["matrix"]["accepted->accepted"] == 4
+assert "accepted->pending" not in sm["matrix"]
+print("run 4 ok")
+
+# 5. batches of BATCH files, at most MAX_FILES per run, the rest waits
+commit({f"proofs/m{i}.lean": f"ok {i}" for i in range(7)}, "many")
+(main / "proofs/d.lean").write_text("ok d now"); g("add", "-A"); g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "d")
+n = len(Stub.batches); r, st, sm = run(BATCH="3", MAX_FILES="5")
+assert len(Stub.batches) == n + 2 and [len(b["files"]) for b in Stub.batches[n:]] == [3, 2] and len(st["backlog"]) == 3
+assert Stub.batches[n]["files"][0]["path"] == "proofs/d.lean"  # backlog first
+print("run 5 ok")
+srv.shutdown()
+print("all ok")

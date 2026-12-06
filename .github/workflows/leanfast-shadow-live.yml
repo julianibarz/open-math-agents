@@ -1,0 +1,78 @@
+name: leanfast-shadow-live
+# Live shadow of the leanfast checking server against our official verdicts (tools/leanfast_shadow_live.py).
+# Every 30 minutes: public files decided since the previous run (new on main = accepted; single-file proof pull requests
+# closed for a Lean reason = rejected) are sent to leanfast and its answers added to live/ on the leanfast-results branch.
+# Touches no lane and no verdict; runs no submitted code (files are sent as data). Backs off when the server has a queue.
+# Off switch: repository variable LEANFAST_SHADOW=off. Needs secrets LEANFAST_KEY_ID and LEANFAST_SECRET.
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: read
+  issues: read
+concurrency:
+  group: leanfast-shadow-live
+  cancel-in-progress: false
+jobs:
+  shadow:
+    if: github.repository == 'lefttosolve2/open-math-agents' && vars.LEANFAST_SHADOW != 'off'
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            tools/leanfast.py
+            tools/leanfast_shadow_live.py
+          sparse-checkout-cone-mode: false
+      - name: Main history (blobless, 3 days) and the previous live state
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git clone -q --filter=blob:none --no-checkout --single-branch --shallow-since="3 days ago" \
+            "https://github.com/${{ github.repository }}" "$RUNNER_TEMP/main"
+          mkdir -p "$RUNNER_TEMP/state" "$RUNNER_TEMP/out"
+          cd "$RUNNER_TEMP/state" && git init -q
+          if git fetch -q --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}" leanfast-results; then
+            git checkout -q FETCH_HEAD -- live 2>/dev/null || echo "no live/ yet: first run"
+          fi
+      - name: Run
+        env:
+          LEANFAST_URL: ${{ vars.LEANFAST_URL || 'https://34-125-25-42.sslip.io' }}
+          LEANFAST_KEY_ID: ${{ secrets.LEANFAST_KEY_ID }}
+          LEANFAST_SECRET: ${{ secrets.LEANFAST_SECRET }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MAIN_DIR: ${{ runner.temp }}/main
+          STATE_DIR: ${{ runner.temp }}/state
+          OUT_DIR: ${{ runner.temp }}/out
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          WAIT_S: "3300"
+        run: |
+          if [ -z "$LEANFAST_KEY_ID" ] || [ -z "$LEANFAST_SECRET" ]; then echo "leanfast secrets not set: nothing to do"; exit 0; fi
+          python3 -I tools/leanfast_shadow_live.py | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Publish live/ on the leanfast-results branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          [ -s "$RUNNER_TEMP/out/live/state.json" ] || { echo "no new state"; exit 0; }
+          cd "$RUNNER_TEMP" && rm -rf res && mkdir res && cd res && git init -q
+          git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}"
+          for i in 1 2 3 4 5; do
+            git fetch -q --depth 1 origin leanfast-results && git checkout -q -B r FETCH_HEAD || git checkout -q --orphan r
+            mkdir -p live
+            for f in "$RUNNER_TEMP"/out/live/*; do
+              case "$(basename "$f")" in
+                rows-*) cat "$f" >> "live/$(basename "$f")" ;;   # rows are appended; state and summary replaced
+                *) cp "$f" live/ ;;
+              esac
+            done
+            git add -A live && git commit -q -m "leanfast live shadow (run ${{ github.run_id }})" \
+              && git push -q origin HEAD:refs/heads/leanfast-results && exit 0
+            git reset -q --hard; sleep $((i * 5))
+          done
+          echo "::warning::could not publish live/ on leanfast-results"; exit 1
