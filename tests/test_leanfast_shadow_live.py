@@ -28,7 +28,7 @@ print("helpers ok")
 
 # stub server: rejects files containing "BAD", never answers files containing "SLOW"; mode "busy" = something queued, "full" = 429
 class Stub(http.server.BaseHTTPRequestHandler):
-    mode, batches, deleted, sigs = "ok", [], [], set()
+    mode, batches, deleted, sigs, queued = "ok", [], [], set(), 0
 
     def log_message(self, *a):
         pass
@@ -48,7 +48,8 @@ class Stub(http.server.BaseHTTPRequestHandler):
         self.sig_once()
         u = urllib.parse.urlsplit(self.path)
         if u.path == "/v1/capacity":
-            return self.reply(200, {"queued_all": 3 if Stub.mode == "busy" else 0, "running": 1, "room": 2 if Stub.mode == "room2" else 120})
+            q = 3 if Stub.mode == "busy" else Stub.queued
+            return self.reply(200, {"queued_all": q, "running": 1, "room": 2 if Stub.mode == "room2" else 120})
         bid = u.path.split("/")[3]
         b = Stub.batches[int(bid)]
         if Stub.mode == "cancel":
@@ -68,6 +69,12 @@ class Stub(http.server.BaseHTTPRequestHandler):
             return self.reply(400, {"error": "bad path"})
         if Stub.mode == "full":
             return self.reply(429, {"error": "queue full"})
+        if Stub.mode == "lost":
+            tags = [b["client_batch_id"] for b in Stub.batches]
+            if body["client_batch_id"] in tags:  # the repeated id: the batch it already made
+                return self.reply(200, {"batch_id": str(tags.index(body["client_batch_id"])), "jobs": [], "duplicate": True})
+            Stub.batches.append(body); Stub.queued = len(body["files"])
+            return self.reply(502, {"error": "bad gateway"})
         if Stub.mode == "auth":
             return self.reply(401, {"error": "bad signature"})
         assert body["client_batch_id"].startswith("shadow-") and body["lease_s"] == 600 and body["order"] > 10 ** 15
@@ -203,7 +210,15 @@ r, st, sm = run()
 assert st["backlog"] == []
 print("run 10 ok")
 
-# 11. a broken state file stops the run instead of starting over
+# 11. a submit committed but answered 502: retried with the same client_batch_id although its own jobs are queued
+commit({"proofs/j.lean": "ok j", "proofs/k.lean": "ok k"}, "land j k")
+n = len(Stub.batches); before = sm["matrix"]["accepted->accepted"]
+r, st, sm = run("lost", RUN_ID="11")
+Stub.queued = 0
+assert len(Stub.batches) == n + 1 and st["backlog"] == [] and sm["matrix"]["accepted->accepted"] == before + 2, r.stdout
+print("run 11 ok")
+
+# 12. a broken state file stops the run instead of starting over
 (state / "live/state.json").write_text("{broken")
 r0 = subprocess.run([sys.executable, "-I", str(ROOT / "tools/leanfast_shadow_live.py")], env=env, capture_output=True, text=True)
 assert r0.returncode != 0

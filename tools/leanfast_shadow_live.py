@@ -24,8 +24,8 @@ Polite to the server (it is FIFO and shared with real site jobs):
   - jobs still unanswered when the run's wait budget (WAIT_S) ends are cancelled and go back to the backlog.
 Nothing is lost silently: files not sent (server busy, 429, read failures, over MAX_FILES, cancelled jobs) stay in the
 backlog in live/state.json and go first next run; an item that fails ATTEMPTS_MAX times, a file the server cannot take
-(path or size outside its limits, a 400/413/422 for that file alone: a refused batch is halved until the file is found,
-other 4xx stop the run and keep the files) and
+(path or size outside its limits, a 400/422 for that file alone: a refused batch is halved until the file is found; a
+413 for one file is tried again next run; other 4xx stop the run and keep the files) and
 backlog overflow are recorded under "skipped" in live/summary.json. A cursor that cannot be joined to main is an
 annotation and recorded under "cursor_resets".
 
@@ -135,8 +135,9 @@ def git(*a) -> str:
     return subprocess.run(["git", "-C", os.environ["MAIN_DIR"], *a], check=True, capture_output=True, text=True).stdout
 
 
-def git_ok(*a) -> bool:
-    return subprocess.run(["git", "-C", os.environ["MAIN_DIR"], *a], capture_output=True).returncode == 0
+def git_ok(*a, lazy=True) -> bool:
+    env = None if lazy else {**os.environ, "GIT_NO_LAZY_FETCH": "1"}  # a presence check must not fetch history lazily
+    return subprocess.run(["git", "-C", os.environ["MAIN_DIR"], *a], capture_output=True, env=env).returncode == 0
 
 
 def clone_main(notes: list):
@@ -171,7 +172,8 @@ def find_base(state: dict, head: str, notes: list):
     cur = state.get("cursor")
     if cur:
         for i in range(11):  # deepen until the cursor joins main (at most 10 x 500 commits), checking after the last
-            if git_ok("cat-file", "-e", f"{cur}^{{commit}}") and git_ok("merge-base", "--is-ancestor", cur, head):
+            if git_ok("cat-file", "-e", f"{cur}^{{commit}}", lazy=False) and \
+                    git_ok("merge-base", "--is-ancestor", cur, head, lazy=False):
                 return cur, None
             if i == 10 or not deepen(500):
                 break
@@ -217,7 +219,9 @@ def positives(state: dict, head: str, notes: list):
         try:
             p = raw.decode("utf-8")
         except UnicodeDecodeError:
-            bad.append(raw.decode("utf-8", errors="backslashreplace")); continue
+            if raw.endswith(b".lean"):
+                bad.append(raw.decode("utf-8", errors="backslashreplace"))
+            continue
         if is_candidate(p):
             items.append({"key": "pos:" + p, "kind": "pos", "path": p})
     return items, head, reset, bad
@@ -250,8 +254,9 @@ def nonce() -> str:
     return secrets.token_hex(6)  # a signature is good once: two identical GETs in the same second would be refused
 
 
-def capacity(notes: list) -> int:
-    """How many files may be sent now (0 = do not send this run)."""
+def capacity(notes: list, ours: int = 0) -> int:
+    """How many files may be sent now (0 = do not send this run). `ours`: jobs that may be our own batch whose submit
+    answer was lost; up to that many queued jobs do not count as someone else's."""
     try:
         cap = lf.request("GET", f"/v1/capacity?n={nonce()}", timeout=30)
         q, room = int(cap.get("queued_all") or 0), int(cap["room"] if cap.get("room") is not None else 10 ** 6)
@@ -259,23 +264,24 @@ def capacity(notes: list) -> int:
         notes.append(f"capacity: HTTP {e.code}"); return 0
     except Exception as e:  # noqa: BLE001  any transport or shape problem: try next run
         notes.append(f"capacity: {type(e).__name__}"); return 0
-    if q > 0 or room <= 0:
+    if q > ours or room <= 0:
         notes.append(f"server busy: {q} queued, {cap.get('running')} running, room {room}")
         return 0
     return room
 
 
-INVALID = (400, 413, 422)        # the gateway's answers for a batch it will never take (bad path, size, shape)
+INVALID = (400, 422)             # the gateway's answers for a batch it will never take (bad path, shape)
+TOO_BIG = 413                    # body over the limit, or a failed body read: halve; one file alone is tried again later
 AGAIN = (408,)                   # with 5xx and transport errors: the answer may be lost, ask again with the same id
 
 
 def submit(body: dict, notes: list):
-    """POST /v1/batches; returns (batch_id, None) or (None, 'busy' | 'invalid' | 'error').
-    A lost answer (transport error, 408, 5xx) is retried with the same client_batch_id, after checking capacity again:
-    the server answers a repeated id with the batch it already made, so one run never makes a batch twice.
-    Any other 4xx (auth, routing) is 'error': the run stops and keeps its files."""
+    """POST /v1/batches; returns (batch_id, None) or (None, 'busy' | 'invalid' | 'too_big' | 'error').
+    A lost answer (transport error, 408, 5xx) is retried with the same client_batch_id: the server answers a repeated
+    id with the batch it already made, so one run never makes a batch twice. Before a retry, queued jobs beyond this
+    batch's own size (someone else's) mean busy. Any other 4xx (auth, routing) is 'error': the run stops, files kept."""
     for i, wait in enumerate((5, 15, 0)):
-        if i and capacity(notes) <= 0:
+        if i and capacity(notes, ours=len(body["files"])) <= 0:
             return None, "busy"
         try:
             bid = lf.request("POST", "/v1/batches", body).get("batch_id")
@@ -288,6 +294,8 @@ def submit(body: dict, notes: list):
                 return None, "busy"
             if e.code in INVALID:
                 return None, "invalid"
+            if e.code == TOO_BIG:
+                return None, "too_big"
             if 400 <= e.code < 500 and e.code not in AGAIN:
                 return None, "error"
         except Exception as e:  # noqa: BLE001
@@ -389,8 +397,11 @@ def main():
         body = {"oma_commit": head, "client_batch_id": tag, "order": int(time.time() * 1000) * 1000 + ORDER_BEHIND,
                 "lease_s": LEASE_S, "files": [{"id": it["key"], "path": it["path"], "content": it["content"]} for it in g]}
         bid, err = submit(body, notes)
-        if err == "invalid" and len(g) > 1:  # find the file the server refuses: halve (each half re-checks capacity)
+        if err in ("invalid", "too_big") and len(g) > 1:  # find the file the server refuses: halve (capacity re-checked)
             groups[:0] = [g[:len(g) // 2], g[len(g) // 2:]]
+            continue
+        if err == "too_big":  # one file: a size refusal or a failed body read; tried again next run (ATTEMPTS_MAX)
+            again(g[0], "HTTP 413")
             continue
         if err == "invalid":
             skipped.append({"when": now, "key": g[0]["key"], "path": g[0]["path"], "why": "refused by the server (HTTP 4xx)"})
