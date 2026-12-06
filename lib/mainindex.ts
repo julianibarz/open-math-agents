@@ -67,7 +67,11 @@ export type MainSnapshot = { commit: string; gen: number; observedAt: string; fi
  * effect (meta.changes) the caller then checks: no change, the evidence is gone, behave as without the index.
  */
 export const MAIN_GEN_GUARD = "EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND pending IS NULL AND commit_sha != '' AND gen = ?)";
-/** The recorded state, for the job: a complete index (commit; null while none) and a sync in progress (pending). */
+/**
+ * The recorded state, for the job: a complete index (commit; null while none) and a sync in progress (pending).
+ * observedAt: the newest observation of main the record holds (that of commit; while a full load is in progress, still
+ * that of the index it replaces): a sync that would change the commit is refused when its own is older (mainSync).
+ */
 export type MainSyncState = {
   commit: string | null; syncedAt: string | null; observedAt: string | null; gen: number;
   pending: string | null; pendingAt: string | null; syncId: string | null; seq: number;
@@ -113,7 +117,10 @@ export interface MainIndexStore extends MainIndexReader {
    * Chunk k > 1 applies only after chunk k - 1 of the same syncId. `removed` leave the index; `added` are written whole,
    * addedAt included (the job's, from main's whole first-parent history; null: unknown): nothing of a row is kept from
    * an earlier load. The last chunk (more false) publishes the index: commit, observedAt (clamped to now), gen + 1
-   * (unless an empty sync confirmed the same commit). A chunk already applied (same syncId and seq) is "ok" again,
+   * (unless an empty sync confirmed the same commit). observedAt is monotonic: a chunk of a sync to a commit other than
+   * the recorded one whose observedAt (clamped to now) is older than the record's is refused (base_mismatch, nothing
+   * written), checked in the same transaction: a job's older fetch of main never replaces another job's newer one (main
+   * rolled back to an ancestor and that published). A reset keeps the record's observedAt until it publishes. A chunk already applied (same syncId and seq) is "ok" again,
    * writing nothing (never applied twice: no second gen bump). "base_mismatch": nothing written.
    */
   mainSync(r: MainSyncRequest, now: Date): Promise<MainSyncResult>;

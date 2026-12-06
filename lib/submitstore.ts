@@ -897,7 +897,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     const r = await this.db.prepare("SELECT commit_sha, synced_at, observed_at, gen, pending, pending_at, sync_id, seq FROM main_sync WHERE k = 1")
       .first<{ commit_sha: string; synced_at: string; observed_at: string | null; gen: number; pending: string | null; pending_at: string | null; sync_id: string | null; seq: number }>();
     return {
-      commit: r?.commit_sha || null, syncedAt: r?.commit_sha ? r.synced_at : null, observedAt: r?.commit_sha ? r.observed_at ?? null : null,
+      commit: r?.commit_sha || null, syncedAt: r?.commit_sha ? r.synced_at : null, observedAt: r?.observed_at ?? null,
       gen: Number(r?.gen ?? 0), pending: r?.pending ?? null, pendingAt: r?.pending_at ?? null, syncId: r?.sync_id ?? null, seq: Number(r?.seq ?? 0),
     };
   }
@@ -959,17 +959,24 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     // (times stored as toISOString's, so they compare as strings; observed never after now: a clock ahead is not believed)
     const norm = (t: string) => new Date(Date.parse(t)).toISOString();
     const observed = norm(r.observedAt) < at ? norm(r.observedAt) : at;
-    const P = [r.commit, r.base ?? "", r.expect ?? "", r.syncId, r.seq, stale, r.expectSync?.syncId ?? "", r.expectSync?.seq ?? 0];
+    const P = [r.commit, r.base ?? "", r.expect ?? "", r.syncId, r.seq, stale, r.expectSync?.syncId ?? "", r.expectSync?.seq ?? 0, observed];
     // ?1 commit, ?2 base ('' for a full load), ?3 expect ('' none), ?4 syncId, ?5 seq, ?6 stale (a pending_at before it),
-    // ?7 ?8 the stale sync the job read and takes over ('' and 0: none)
+    // ?7 ?8 the stale sync the job read and takes over ('' and 0: none), ?9 when the job observed ?1 on main
     // (a takeover only of the very sync the job looked at, at the chunk it saw, still stale: never of one that moved on)
-    const applies = r.reset
+    // observedAt is monotonic: a sync that would change the recorded commit applies only when its observation of main is
+    // not older than the record's (an older fetch never replaces a newer one: a job that fetched C, main then reset to
+    // R and R published by another job, never brings C back over R). Checked in the guard itself, so in the same
+    // transaction as the write. A reset keeps the record's observed_at (below), so a full load in progress, or one taking
+    // over a stale one, is held to it too; a confirmation of the recorded commit is never refused by it.
+    const fresh = "NOT EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND commit_sha <> ?1 AND observed_at IS NOT NULL AND observed_at > ?9)";
+    const applies0 = r.reset
       ? `(NOT EXISTS (SELECT 1 FROM main_sync WHERE k = 1) OR EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND
            ((pending IS NULL AND ?7 = '' AND commit_sha = ?3) OR (pending IS NOT NULL AND pending_at < ?6 AND ?7 <> '' AND sync_id = ?7 AND seq = ?8))))`
       : r.seq === 1
         ? `EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND pending IS NULL AND ?2 <> '' AND commit_sha = ?2)`
         : `EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND pending = ?1 AND sync_id = ?4 AND seq = ?5 - 1)`;
-    const all = "COALESCE(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) IS NOT NULL";   // (every parameter named in each statement: D1 counts them)
+    const applies = `(${applies0} AND ${fresh})`;
+    const all = "COALESCE(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) IS NOT NULL";   // (every parameter named in each statement: D1 counts them)
     const applied = `EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND sync_id = ?4 AND seq = ?5 AND (pending = ?1 OR (pending IS NULL AND commit_sha = ?1)))`;
     // (a chunk already applied is never applied again, even where it would apply: a retried one-chunk sync of the commit
     // it published, whose record is then its own base or expect, must not bump gen twice)
@@ -977,7 +984,9 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     if (r.reset) {
       stmts.push(this.db.prepare("INSERT INTO main_sync (k, commit_sha, synced_at) VALUES (1, '', '') ON CONFLICT (k) DO NOTHING"));
       stmts.push(this.db.prepare(
-        `UPDATE main_sync SET gen = gen + 1, load_gen = gen + 1, commit_sha = '', synced_at = '', observed_at = NULL,
+        // (observed_at kept: the newest observation of main accepted so far, which every later sync is held to; nothing
+        // reads it while commit_sha is '')
+        `UPDATE main_sync SET gen = gen + 1, load_gen = gen + 1, commit_sha = '', synced_at = '',
            pending = ?1, pending_at = ?2, sync_id = ?3, seq = 1 WHERE k = 1`,
       ).bind(r.commit, at, r.syncId));
     } else {

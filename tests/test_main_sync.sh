@@ -19,7 +19,9 @@
 # nothing. A base_mismatch after main was rewritten and published again: main fetched again in that round, never a
 # full load of an earlier round's fetch. --main-sync in a git dir of its own: never stopped by the checkout's locks, nor
 # taking any there; stale locks it left removed; real concurrent fetches (a claim's, --main-sync's) all succeed. A
-# shallow clone: its first-addition index "partial", no addedAt sent from it; unshallowed, built again, complete.
+# shallow clone: its first-addition index "partial", no addedAt sent from it; unshallowed, built again, complete. An
+# ancestor rollback published by another shard after a base_mismatch: never undone from an older fetch (observedAt
+# monotonic, the job's side and the site's). A stalled fetch and a child it left: no process of it outlives its time.
 # Run: bash tests/test_main_sync.sh
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -216,7 +218,7 @@ tail -1 "$MOCK_SITE/main_sync.log" | jq -e --arg x "$side1" '.reset == true and 
 # the job reads the record again and sends from it
 record "$main3"; n=$(calls)
 WS="$fx/ws" BC="$fx/bc" ROOT="$fx/repo" bash -c '
-  source /dev/stdin <<< "$(sed -n "/^log() /p; /^token() {/,/^}/p; /^added_index() {/,/^}/p; /^MS_DIR=/,/^main_sync_run()/p" "$0")"
+  source /dev/stdin <<< "$(sed -n "/^log() /p; /^run_grp() {/,/^}/p; /^token() {/,/^}/p; /^added_index() {/,/^}/p; /^MS_DIR=/,/^main_sync_run()/p" "$0")"
   G=(git -C "$WS"); SITE=$OMA_SITE; mkdir -p "$BC"; MAIN_OBSERVED=$(date +%s); ms_end=$(( $(date +%s) + 60 )); MAIN_REF=refs/batch/main
   eval "orig_$(declare -f main_api)"
   main_api() {   # (the record moves to $2 just before the first chunk reaches the site)
@@ -266,6 +268,7 @@ python3 -I - "$here/tools" "$fx/full" "$b" <<'EOF' || fail "a blob read short wa
 import io, subprocess, sys
 sys.path.insert(0, sys.argv[1]); import main_sync
 class P:
+    pid = 2 ** 30   # (above any pid_max: no such process group, so stopping it is a no-op)
     def __init__(self, out): self.stdin, self.stdout = io.BytesIO(), io.BytesIO(out)
     def poll(self): return 0
     def kill(self): pass
@@ -340,7 +343,7 @@ rm -f "$MOCK_SITE/main_state_delay"
 grep -q "record could not be read" "$fx/err" || fail "a slow site: $(grep 'main index' "$fx/err")"
 # ... and a token that never comes (the call ignoring its own time): stopped at the budget, nothing of it left running
 WS="$fx/ws" BC="$fx/bc2" ROOT="$fx/repo" bash -c '
-  source /dev/stdin <<< "$(sed -n "/^log() /p; /^added_index() {/,/^}/p; /^MS_DIR=/,/^main_sync_run()/p; /^tree_pids()/p; /^ms_bounded() {/,/^}/p" "$0")"
+  source /dev/stdin <<< "$(sed -n "/^log() /p; /^run_grp() {/,/^}/p; /^added_index() {/,/^}/p; /^MS_DIR=/,/^main_sync_run()/p; /^tree_pids()/p; /^ms_bounded() {/,/^}/p" "$0")"
   G=(git -C "$WS"); SITE=$OMA_SITE; mkdir -p "$BC"; MAIN_OBSERVED=$(date +%s); MAIN_REF=refs/batch/main
   token() { command sleep 97; echo late; }
   t0=$(date +%s); ms_bounded delta 12; echo "took $(( $(date +%s) - t0 ))" >&2' "$fx/repo/tools/site_batch.sh" 2> "$fx/err"
@@ -359,7 +362,7 @@ git -C "$fx/ws" fetch -q origin "+refs/heads/main:refs/shardb" 2> /dev/null   # 
 record "$D"; n=$(calls)
 shard_a() {   # main_sync full, as shard A with its older fetch C of main
   WS="$fx/ws" BC="$fx/bc3" ROOT="$fx/repo" bash -c '
-    source /dev/stdin <<< "$(sed -n "/^log() /p; /^token() {/,/^}/p; /^SYNC_FETCH=/p; /^added_index() {/,/^}/p; /^MS_DIR=/,/^main_sync_run()/p" "$0")"
+    source /dev/stdin <<< "$(sed -n "/^log() /p; /^run_grp() {/,/^}/p; /^token() {/,/^}/p; /^SYNC_FETCH=/p; /^added_index() {/,/^}/p; /^MS_DIR=/,/^main_sync_run()/p" "$0")"
     G=(git -C "$WS"); SITE=$OMA_SITE; mkdir -p "$BC"; MAIN_OBSERVED=$(date +%s); ms_end=$(( $(date +%s) + 400 )); MAIN_REF=refs/batch/main-full
     "${G[@]}" update-ref "$MAIN_REF" "$1"; "${G[@]}" update-ref -d "$MAIN_REF-sync"; main_sync full' "$fx/repo/tools/site_batch.sh" "$cold" 2> "$fx/err"
 }
@@ -383,7 +386,7 @@ jq --arg c "\$(git --git-dir="$fx/origin.git" rev-parse main)" '.commit = \$c' "
 EOF2
 record "$D"; n=$(calls)
 WS="$fx/ws" BC="$fx/bc3" ROOT="$fx/repo" bash -c '
-  source /dev/stdin <<< "$(sed -n "/^log() /p; /^token() {/,/^}/p; /^SYNC_FETCH=/p; /^added_index() {/,/^}/p; /^MS_DIR=/,/^main_sync_run()/p" "$0")"
+  source /dev/stdin <<< "$(sed -n "/^log() /p; /^run_grp() {/,/^}/p; /^token() {/,/^}/p; /^SYNC_FETCH=/p; /^added_index() {/,/^}/p; /^MS_DIR=/,/^main_sync_run()/p" "$0")"
   G=(git -C "$WS"); SITE=$OMA_SITE; mkdir -p "$BC"; MAIN_OBSERVED=$(date +%s); ms_end=$(( $(date +%s) + 400 )); MAIN_REF=refs/batch/main-full
   eval "orig_$(declare -f main_api)"
   main_api() {   # (main rewritten again and E published just before the first chunk reaches the site)
@@ -396,6 +399,50 @@ E=$(git --git-dir="$fx/origin.git" rev-parse main)
 ! tail -n +$(( n + 1 )) "$MOCK_SITE/main_sync.log" | grep -q '"reset": true' || fail "a reset was sent over E after a base_mismatch: $(grep 'main index' "$fx/err")"
 grep -q "record moved: read again" "$fx/err" && [[ $(git -C "$fx/ws" rev-parse refs/batch/main-full-sync) == "$E" ]] || fail "19b: no base_mismatch, or main not fetched again in round 2: $(cat "$fx/err")"
 rm -f "$fx/bc3/moved"
+
+# 19c. an ancestor rollback (main S -> R -> C, first parent): shard A fetched C and prepared S -> C; before it reaches
+# the site, main is reset to R and shard B, fetching after the reset, publishes R (S -> R). A's chunk: base_mismatch.
+# A reads R again: R is on C's first-parent chain, but observed after A's fetch: --main-sync fetches main again (R: a
+# confirmation), never sends R -> C over B's newer observation; a claim run (no fetch) leaves it alone; and the site
+# refuses such a sync anyway (observedAt monotonic: the mock as lib/submitstore.ts)
+S=$(git --git-dir="$fx/origin.git" rev-parse main)
+echo "theorem rr : True" > "$fx/seed/statements/rr.lean"; commit 2026-11-14T01:00:00Z rr; Rr=$(git -C "$fx/seed" rev-parse HEAD)
+echo "theorem cc : True" > "$fx/seed/statements/cc.lean"; commit 2026-11-14T02:00:00Z cc; Cc=$(git -C "$fx/seed" rev-parse HEAD)
+git -C "$fx/ws" fetch -q origin "+refs/heads/main:refs/shardc" 2> /dev/null   # (C in the clone: A's fetch)
+cat > "$fx/rollback.sh" <<EOF2
+git -C "$fx/seed" reset -q --hard $Rr && git -C "$fx/seed" push -q -f "file://$fx/origin.git" main &&
+jq --arg c $Rr --arg o "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" '.commit = \$c | .observedAt = \$o | .syncedAt = \$o' "$MOCK_SITE/main.json" > "$MOCK_SITE/m.tmp" && mv "$MOCK_SITE/m.tmp" "$MOCK_SITE/main.json"
+EOF2
+shard_rb() {   # <mode>: main_sync as shard A, its fetch of C 5 s old; main rolled back to R and R published before its first chunk
+  WS="$fx/ws" BC="$fx/bc6" ROOT="$fx/repo" bash -c '
+    source /dev/stdin <<< "$(sed -n "/^log() /p; /^run_grp() {/,/^}/p; /^token() {/,/^}/p; /^SYNC_FETCH=/p; /^added_index() {/,/^}/p; /^MS_DIR=/,/^main_sync_run()/p" "$0")"
+    G=(git -C "$WS"); SITE=$OMA_SITE; mkdir -p "$BC"; MAIN_OBSERVED=$(( $(date +%s) - 5 )); ms_end=$(( $(date +%s) + 400 ))
+    MAIN_REF=refs/batch/main-full; [[ $3 == full ]] || MAIN_REF=refs/batch/main
+    eval "orig_$(declare -f main_api)"
+    main_api() {
+      if [[ $1 == */chunks/0001.json && -n $RB && ! -e $BC/moved ]]; then : > "$BC/moved"; bash "$RB" > "$BC/rb.log" 2>&1 || echo "rollback failed: $(cat "$BC/rb.log")" >&2; fi
+      orig_main_api "$1"
+    }
+    RB=$2; "${G[@]}" update-ref "$MAIN_REF" "$1"; "${G[@]}" update-ref -d "$MAIN_REF-sync"; main_sync "$3"' "$fx/repo/tools/site_batch.sh" "$Cc" "${RB-$fx/rollback.sh}" "$1" 2> "$fx/err"
+  rm -f "$fx/bc6/moved"
+}
+record "$S" "$(date -u -d '-60 sec' +%Y-%m-%dT%H:%M:%SZ)"; n=$(calls)
+shard_rb full
+[[ $(jq -r .commit "$MOCK_SITE/main.json") == "$Rr" ]] || fail "19c: an older fetch brought C back over the rolled-back R: $(jq -r .commit "$MOCK_SITE/main.json") (R $Rr, C $Cc): $(grep 'main index' "$fx/err")"
+tail -n +$(( n + 1 )) "$MOCK_SITE/main_sync.log" | jq -sc '[.[] | [.base, .commit]]' | grep -qx "\[\[\"$S\",\"$Cc\"\],\[\"$Rr\",\"$Rr\"\]\]" ||
+  fail "19c: not (S -> C refused, then a confirmation of R): $(tail -n +$(( n + 1 )) "$MOCK_SITE/main_sync.log" | jq -c '[.base, .commit, .observedAt]'): $(grep 'main index' "$fx/err")"
+grep -q "record moved: read again" "$fx/err" && [[ $(git -C "$fx/ws" rev-parse refs/batch/main-full-sync) == "$Rr" ]] ||
+  fail "19c: main not fetched again after the record moved: $(grep 'main index' "$fx/err")"
+# (a claim run, which fetches nothing again: R observed after its fetch of C, so left alone, nothing sent)
+record "$Rr"; n=$(calls); RB= shard_rb delta
+[[ $(calls) == "$n" && $(jq -r .commit "$MOCK_SITE/main.json") == "$Rr" ]] && grep -q "observed on main after this fetch" "$fx/err" ||
+  fail "19c: a claim run sent R -> C from a fetch older than R's: $(tail -1 "$MOCK_SITE/main_sync.log"): $(grep 'main index' "$fx/err")"
+# (the site's side: R -> C observed before R's record, sent as it is: refused, nothing written)
+o=$(jq -r .observedAt "$MOCK_SITE/main.json")
+jq -nc --arg r "$Rr" --arg c "$Cc" --arg o "$(date -u -d "$o -30 sec" +%Y-%m-%dT%H:%M:%SZ)" \
+  '{action: "main_sync", oidc: "test-oidc", commit: $c, base: $r, syncId: "sync-rollback-1", seq: 1, observedAt: $o, reset: false, more: false, added: [], removed: []}' |
+  curl -s -H 'Content-Type: application/json' --data-binary @- "$OMA_SITE/api/queue" | jq -e '.result == "base_mismatch"' > /dev/null &&
+  [[ $(jq -r .commit "$MOCK_SITE/main.json") == "$Rr" ]] || fail "19c: the site took an older observation over a newer one"
 
 # 20. git locks: --main-sync works in a git dir of its own (borrowing the checkout's objects), so the locks a claim's
 # fetch holds in the checkout (its commit graph, written on fetch here as in the batch job; refs/remotes/origin/main;
@@ -475,8 +522,55 @@ echo '{}' > "$MOCK_SITE/main.json"; runm2
 [[ $(f statements/q.lean addedAt) == 2026-09-01T00:00:00Z && $(f statements/r.lean addedAt) == 2026-09-08T00:00:00Z ]] ||
   fail "a partial index used as a base after unshallowing: q $(f statements/q.lean addedAt) r $(f statements/r.lean addedAt)"
 # (the claim's own index, in the checkout's git dir, is marked the same way)
-WS="$fx/ws2" BC="$fx/bc5" G=(git -C "$fx/ws2") bash -c 'G=(git -C "$WS"); source /dev/stdin <<< "$(sed -n "/^added_index() {/,/^}/p" "$0")"; mkdir -p "$BC"; added_index "$1"' \
+WS="$fx/ws2" BC="$fx/bc5" G=(git -C "$fx/ws2") bash -c 'G=(git -C "$WS"); source /dev/stdin <<< "$(sed -n "/^run_grp() {/,/^}/p; /^added_index() {/,/^}/p" "$0")"; mkdir -p "$BC"; added_index "$1"' \
   "$fx/repo/tools/site_batch.sh" "$C2" > "$fx/out" 2> "$fx/err" && head -n 1 "$(cat "$fx/out")" | grep -qx '#oma-added complete' || fail "the claim's index: $(cat "$fx/out" "$fx/err")"
+
+# 22. a fetch that outlives its time leaves nothing running: every blob fetch of main_sync.py, and every bounded git
+# call of the sync (run_grp), runs in a process group of its own, stopped whole (TERM, then KILL) at its time; a fake
+# fetch that stalls and starts a child that ignores TERM (as a git-remote-https helper left behind would run on): no
+# process of it survives, within the bound; main_sync.py stopped (TERM) during such a fetch stops it too
+realgit=$(command -v git); mkdir -p "$fx/fakebin"
+cat > "$fx/fakebin/git" <<EOF2
+#!/bin/bash
+for a in "\$@"; do
+  if [[ \$a == fetch ]]; then
+    ( trap '' TERM; exec -a oma-stalled-helper-$PORT sleep 300 ) &
+    trap '' TERM; exec -a oma-stalled-fetch-$PORT sleep 300
+  fi
+done
+exec "$realgit" "\$@"
+EOF2
+chmod +x "$fx/fakebin/git"
+alive() { pgrep -f "oma-stalled-(helper|fetch)-$PORT" > /dev/null; }
+git clone -q --filter=blob:none --no-checkout "file://$fx/origin.git" "$fx/ws3" 2> /dev/null
+c3=$(git -C "$fx/ws3" rev-parse origin/main)
+t0=$(date +%s)
+n=$(PATH="$fx/fakebin:$PATH" MAIN_SYNC_DEADLINE=$(( t0 + 6 )) python3 -I "$here/tools/main_sync.py" "$fx/ws3" "$c3" - "$fx/ch22" sync-stalled-22 "$(now_iso)" 2> "$fx/err")
+dt=$(( $(date +%s) - t0 ))
+sleep 0.3
+[[ $n =~ ^[1-9] ]] && (( dt <= 9 )) || fail "22: main_sync.py with a stalled fetch: $n in $dt s: $(cat "$fx/err")"
+jq -e '[.added[] | select(.path | startswith("proofs/")) | .normLen] | all(. == null)' "$fx/ch22/0001.json" > /dev/null || fail "22: a length read with no blob fetched"
+! alive || { fail "22: a stalled fetch (or its child) outlived main_sync.py's timeout: $(pgrep -af "oma-stalled-.*-$PORT")"; pkill -KILL -f "oma-stalled-.*-$PORT"; }
+# (main_sync.py stopped by TERM while it waits on the fetch: the fetch's group stopped with it)
+PATH="$fx/fakebin:$PATH" python3 -I "$here/tools/main_sync.py" "$fx/ws3" "$c3" - "$fx/ch22b" sync-stalled-22b "$(now_iso)" > /dev/null 2>&1 & py=$!
+for i in $(seq 1 50); do alive && break; sleep 0.1; done
+alive || fail "22: the fake fetch did not start"
+sleep 0.3; kill -TERM "$py"; t0=$(date +%s); wait "$py"; dt=$(( $(date +%s) - t0 )); sleep 0.3
+(( dt <= 3 )) && ! alive || { fail "22: main_sync.py stopped (TERM) left its fetch running ($dt s): $(pgrep -af "oma-stalled-.*-$PORT")"; pkill -KILL -f "oma-stalled-.*-$PORT"; }
+# (run_grp, the shell's bounded git calls: mgit, ms_t, ai_t, the initial and repeated fetches, main_sync.py itself)
+WS="$fx/ws3" bash -c 'source /dev/stdin <<< "$(sed -n "/^run_grp() {/,/^}/p" "$0")"; t0=$EPOCHSECONDS
+  run_grp 2 1 "$1/git" -C "$WS" fetch origin; echo "rc $? took $(( EPOCHSECONDS - t0 ))"' "$fx/repo/tools/site_batch.sh" "$fx/fakebin" > "$fx/out" 2> "$fx/err"
+sleep 0.3
+grep -qE '^rc 124 took [2-4]$' "$fx/out" && ! alive || { fail "22: run_grp: $(cat "$fx/out" "$fx/err") $(pgrep -af "oma-stalled-.*-$PORT")"; pkill -KILL -f "oma-stalled-.*-$PORT"; }
+# (and a sync stopped by ms_bounded at its budget while main_sync.py's fetch stalls: nothing of it left)
+echo '{}' > "$MOCK_SITE/main.json"
+PATH="$fx/fakebin:$PATH" WS="$fx/ws3" BC="$fx/bc7" ROOT="$fx/repo" SITE_MAIN_SYNC_FULL_MIN=0 bash -c '
+  source /dev/stdin <<< "$(sed -n "/^log() /p; /^run_grp() {/,/^}/p; /^token() {/,/^}/p; /^SYNC_FETCH=/p; /^added_index() {/,/^}/p; /^MS_DIR=/,/^main_sync_run()/p; /^tree_pids()/p; /^ms_bounded() {/,/^}/p" "$0")"
+  G=(git -C "$WS"); SITE=$OMA_SITE; mkdir -p "$BC"; MAIN_OBSERVED=$(date +%s); MAIN_REF=refs/remotes/origin/main
+  t0=$(date +%s); ms_bounded full 30; echo "took $(( $(date +%s) - t0 ))" >&2' "$fx/repo/tools/site_batch.sh" 2> "$fx/err"
+sleep 0.3
+dt=$(sed -n 's/^took //p' "$fx/err")
+[[ $dt =~ ^[0-9]+$ ]] && (( dt <= 31 )) && ! alive || { fail "22: ms_bounded with a stalled blob fetch: $dt s, $(pgrep -af "oma-stalled-.*-$PORT"): $(grep 'main index' "$fx/err")"; pkill -KILL -f "oma-stalled-.*-$PORT"; }
 
 # 14. SITE_MAIN_SYNC=0: nothing sent
 record "$main1" 2026-01-01T00:00:00Z

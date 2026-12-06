@@ -18,7 +18,8 @@ and sends each chunk it writes through POST /api/queue {action: "main_sync"}, in
   history, after its first line "#oma-added complete"); unset, unreadable, or not complete (a shallow clone's, "#oma-added
   partial ..."): every addedAt is null (unknown).
   MAIN_SYNC_BACKFILL (a delta only): "<path>\t<blob>" lines, proofs the site holds with normLen null (main_state's
-  unknownLens); those still on COMMIT with that blob whose length can now be read are sent again with it.
+  unknownLens); those still on COMMIT with that blob whose length can now be read are sent again with it. Read (and
+  fetched) only after the delta's own proofs, in batches of their own, with the time then left.
 
 The caller makes sure BASE is on COMMIT's first-parent chain (tools/site_batch.sh main_relation). From the trees, as the
 job's other checks read them (tools/site_batch.sh on_tree): in the job's blob-less clone, ls-tree and diff-tree on trees
@@ -43,7 +44,7 @@ fetch nothing (every read-only git call here runs with GIT_NO_LAZY_FETCH=1); no 
     length (and lists it in unknownLens, for a later backfill). Statements and reductions: null.
 Chunks: at most MAX entries (MAIN_SYNC_MAX is 2,000) and BYTES of JSON (the site reads at most 512,000 bytes a call).
 """
-import hashlib, io, json, os, re, subprocess, sys, tempfile, threading, time
+import hashlib, io, json, os, re, signal, subprocess, sys, tempfile, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import prooflen  # noqa: E402
@@ -60,10 +61,54 @@ BACKFILL_MAX = 500        # proofs of unknown normLen read again in one delta
 NO_LAZY = {"GIT_NO_LAZY_FETCH": "1"}   # (a missing object is an error, never fetched one by one)
 
 
+GRACE_S = 2               # TERM to a stopped call's process group, then KILL this long after
+GROUPS = set()            # the process groups of the calls running now (stopped with this process: on_term)
+
+
+def stop_group(pgid, grace=GRACE_S):
+    """TERM to the whole process group, then KILL once it is still there after GRACE (bounded)."""
+    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 0)):
+        try: os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError): return
+        end = time.time() + wait
+        while time.time() < end:
+            try: os.killpg(pgid, 0)
+            except (ProcessLookupError, PermissionError): return
+            time.sleep(0.05)
+
+
+def on_term(signum, _frame):
+    """Stopped (tools/site_batch.sh run_grp or ms_bounded: TERM): the calls' process groups, which are not this one's,
+    stopped too (TERM, then KILL), never left running after it."""
+    for g in list(GROUPS): stop_group(g, 1)
+    os._exit(128 + signum)
+
+
+def run(cmd, inp=None, timeout=None, env=None):
+    """cmd in a session (so a process group) of its own: a fetch's remote helper (git-remote-https), or anything else it
+    starts, is in that group. At TIMEOUT the whole group is stopped (TERM, then KILL after GRACE_S), and so is anything of
+    the group still there once cmd ends; subprocess.TimeoutExpired then. CalledProcessError on a non-zero status."""
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE if inp is not None else subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, env=env, start_new_session=True)
+    GROUPS.add(p.pid)
+    try:
+        try:
+            out, err = p.communicate(inp, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            stop_group(p.pid)
+            p.communicate()
+            raise
+        stop_group(p.pid)   # (a helper cmd left behind: none, normally)
+    finally:
+        GROUPS.discard(p.pid)
+        if p.poll() is None: p.kill(); p.wait()
+    if p.returncode: raise subprocess.CalledProcessError(p.returncode, cmd, out, err)
+    return out
+
+
 def git(ws, *args, inp=None, lazy=False, timeout=None):
     """git in WS; read-only calls never fetch a missing object (GIT_NO_LAZY_FETCH) unless lazy (a fetch itself)."""
-    return subprocess.run(["git", "-C", ws, *args], input=inp, capture_output=True, check=True, timeout=timeout,
-                          env={**os.environ, **({} if lazy else NO_LAZY)}).stdout
+    return run(["git", "-C", ws, *args], inp=inp, timeout=timeout, env={**os.environ, **({} if lazy else NO_LAZY)})
 
 
 def iso(epoch):
@@ -212,8 +257,9 @@ def read_blobs(ws, want, end):
     t = left(end)
     if t is not None and t <= 0: return out
     p = subprocess.Popen(["git", "-C", ws, "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                         stderr=subprocess.DEVNULL, env={**os.environ, **NO_LAZY})
-    timer = threading.Timer(t, p.kill) if t is not None else None
+                         stderr=subprocess.DEVNULL, env={**os.environ, **NO_LAZY}, start_new_session=True)
+    GROUPS.add(p.pid)
+    timer = threading.Timer(t, stop_group, (p.pid,)) if t is not None else None
     if timer: timer.daemon = True; timer.start()
     def feed():   # (from a thread: written all at once, the two pipes would fill and wait on each other)
         try: p.stdin.write(("\n".join(want) + "\n").encode()); p.stdin.close()
@@ -235,7 +281,8 @@ def read_blobs(ws, want, end):
         if timer: timer.cancel()
         try: p.stdout.close()
         except OSError: pass
-        if p.poll() is None: p.kill()
+        stop_group(p.pid, 0.5)
+        GROUPS.discard(p.pid)
         p.wait()
     return out
 
@@ -321,7 +368,10 @@ def plan(ws, commit, base, end=None, index_file=None, backfill=()):
     else:
         files, removed = files_of(ws, commit), []
     proofs = [b for p, b in sorted(files.items()) if p.startswith("proofs/")]
-    lens = norm_lens(ws, commit, proofs + sorted(set(again.values()) - set(proofs)), end)
+    # (the delta's own proofs first, in batches of their own; the backfill only with the time then left)
+    lens = norm_lens(ws, commit, proofs, end)
+    rest = sorted(set(again.values()) - set(proofs))
+    if rest: lens.update(norm_lens(ws, commit, rest, end))
     added = []
     for path in sorted(files):
         b = files[path]
@@ -355,6 +405,7 @@ def chunks(commit, base, added, removed, sync_id="", observed_at="", expect=None
 
 
 def main():
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(sig, on_term)
     a = sys.argv[1:]
     if len(a) not in (6, 7, 9):
         sys.exit("usage: main_sync.py WS COMMIT BASE|- OUTDIR SYNC_ID OBSERVED_AT [EXPECT|- [EXPECT_SYNC EXPECT_SEQ]]")
