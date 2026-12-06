@@ -11,14 +11,6 @@ assert live.is_candidate("proofs/a.lean") and live.is_candidate("statements/x/y.
 assert not live.is_candidate("tools/a.lean") and not live.is_candidate("proofs/a.md") and not live.is_candidate("proofs/../x.lean")
 assert live.gateway_path_ok("proofs/Erdos1.foo_bar.R1.H2.lean") and live.gateway_path_ok("x.lean")
 assert not live.gateway_path_ok("statements/a/b.lean") and not live.gateway_path_ok("proofs/a b.lean") and not live.gateway_path_ok("proofs/.lean")
-assert live.lean_rejection("**REJECTED**: does not compile\n```log```") == "does not compile"
-assert live.lean_rejection("**REJECTED**: compiler reported errors. Push a fixed file") == "compiler reported errors"
-assert live.lean_rejection("**REJECTED**: does not compile (exit 1: x)") == "does not compile"
-assert live.lean_rejection("**REJECTED**: does not compile (exit 137: killed)") is None
-assert live.lean_rejection("**REJECTED**: lint: forbidden axiom; does not compile") is None
-assert live.lean_rejection("Thanks! I think this does not compile") is None
-assert live.lean_rejection("Closing: x.\n\nThe merger's reason: does not compile\n\nYours\n<!-- oma:close-rejected -->") == "does not compile"
-assert live.is_verdict_comment("**REJECTED**: x") and live.is_verdict_comment("Accepted. GitHub refused") and not live.is_verdict_comment("ping")
 items, dropped = live.merge_backlog([{"key": "a"}, {"key": "b", "attempts": 2}], [{"key": "b", "v": 1}, {"key": "c"}], limit=2)
 assert [i["key"] for i in items] == ["b", "c"] and [i["key"] for i in dropped] == ["a"] and items[0] == {"key": "b", "v": 1, "attempts": 2}
 assert live.classify("accepted", "rejected") == "accepted->rejected" and live.classify("accepted", "fault") == "accepted->fault"
@@ -26,49 +18,13 @@ assert live.classify("rejected", None) == "rejected->fault"
 assert live.cancelled({"verdict": None, "reason": "cancelled", "state": "cancelled"}) and live.cancelled({"verdict": None, "reason": "cancelled"})
 assert not live.cancelled({"verdict": "fault", "reason": "timeout", "state": "failed"})
 s = live.add_summary({}, [{"official": "accepted", "leanfast": "accepted"}, {"official": "accepted", "leanfast": "rejected", "path": "p"}],
-                     [{"key": "x", "why": "w"}], {"when": "t0"})
+                     [{"key": "x", "why": "w"}], {"when": "t0"}, {"cursor": "c"})
 assert s["matrix"] == {"accepted->accepted": 1, "accepted->rejected": 1} and s["false_reject_rate"] == 0.5 and s["skipped_total"] == 1
+assert s["cursor_resets"] == [{"cursor": "c"}]
 assert s["false_rejects"][0]["path"] == "p" and s["since"] == "t0" and len(s["runs"]) == 1
 s2 = live.add_summary(s, [{"official": "accepted", "leanfast": "accepted"}], [], {"when": "t1"})
 assert s2["matrix"]["accepted->accepted"] == 2 and s2["since"] == "t0" and len(s2["runs"]) == 2 and s2["skipped_total"] == 1
 print("helpers ok")
-
-# closed-PR scan: watermark, cap, a retryable failure, PRs closed in the same second, last verdict decides
-T = live.iso(live.time.time() - 3 * 3600)
-def at(m):
-    return live.iso(live.parse_iso(T) + 60 * m)
-PRS = {1: ("does not compile", at(1)), 2: ("lint: x", at(2)), 3: ("does not compile", at(3)), 4: ("does not compile", at(3)),
-       5: ("compiler reported errors", at(4))}
-fail = set()
-def fake_gh(path, raw=False):
-    if path.startswith("search/issues"):
-        return {"total_count": len(PRS), "incomplete_results": False,
-                "items": [{"number": n, "closed_at": c} for n, (_, c) in PRS.items()]}
-    n = int(path.split("/pulls/")[-1].split("/")[0]) if "/pulls/" in path else int(path.split("/issues/")[-1].split("/")[0]) if "/issues/" in path else 0
-    if n in fail:
-        raise live.Retry("GitHub HTTP 502")
-    if path.endswith(f"/pulls/{n}"):
-        return {"merged_at": None, "base": {"ref": "main"}, "head": {"sha": f"h{n}"}}
-    if "/files" in path:
-        return [{"filename": f"proofs/p{n}.lean", "status": "added"}]
-    if "/commits/" in path:
-        return {"commit": {"committer": {"date": "2000-01-01T00:00:00Z"}}}
-    if "/comments" in path:
-        return [{"body": "**REJECTED**: " + PRS[n][0], "created_at": "2001-01-01T00:00:00Z"}, {"body": "thanks"}]
-    raise AssertionError(path)
-live.gh = fake_gh
-notes = []
-out, mark, seen = live.negatives({"neg_since": T}, notes, 30)
-assert [o["pr"] for o in out] == [1, 3, 4, 5] and mark > at(4) and seen == [], (out, mark, seen)
-out, mark, seen = live.negatives({"neg_since": T}, notes, 2)                       # cap: stops after #3, same second as #4
-assert [o["pr"] for o in out] == [1, 3] and mark == at(3) and seen == [[3, at(3)]]
-out2, mark2, seen2 = live.negatives({"neg_since": mark, "neg_seen": seen}, notes, 2)  # next run: #3 not again, #4 and #5
-assert [o["pr"] for o in out2] == [4, 5], out2
-fail.add(3)                                                                         # a 5xx: the watermark stays before #3
-out, mark, seen = live.negatives({"neg_since": T}, notes, 30)
-assert [o["pr"] for o in out] == [1] and mark == at(2) and seen == [[2, at(2)]] and any("#3" in x for x in notes)
-print("negatives ok")
-
 
 # stub server: rejects files containing "BAD", never answers files containing "SLOW"; mode "busy" = something queued, "full" = 429
 class Stub(http.server.BaseHTTPRequestHandler):
@@ -143,7 +99,7 @@ def commit(files, msg):
 g("init", "-q"); commit({"README.md": "x"}, "base")
 commit({"proofs/a.lean": "ok a", "proofs/b.lean": "BAD b", "tools/x.lean": "not sent", "statements/s.lean": "ok s"}, "land")
 env = dict(os.environ, LEANFAST_URL=f"http://127.0.0.1:{srv.server_address[1]}", LEANFAST_KEY_ID="k", LEANFAST_SECRET="00" * 32,
-           MAIN_DIR=str(main), STATE_DIR=str(state), OUT_DIR=str(out), MAX_NEG="0", RUN_ID="7", RUN_ATTEMPT="1", WAIT_S="20", GH_TOKEN="x")
+           MAIN_DIR=str(main), STATE_DIR=str(state), OUT_DIR=str(out), RUN_ID="7", RUN_ATTEMPT="1", WAIT_S="20")
 
 
 def run(mode="ok", **kw):
@@ -222,7 +178,19 @@ assert st["backlog"] == [] and sm["matrix"]["accepted->accepted"] == before["acc
 assert sm["skipped"][-1]["path"] == "proofs/REFUSE.lean" and "skipped" in r.stderr
 print("run 8 ok")
 
-# 9. a broken state file stops the run instead of starting over
+# 9. a file deleted from main while in the backlog is dropped; a lost cursor is an error annotation, recorded
+commit({"proofs/h.lean": "ok h"}, "land h")
+r, st, sm = run("busy")
+assert [b["key"] for b in st["backlog"]] == ["pos:proofs/h.lean"]
+(main / "proofs/h.lean").unlink(); g("add", "-A"); g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "rm h")
+r, st, sm = run()
+assert st["backlog"] == [] and "not on main any more" in r.stdout
+s0 = json.loads((state / "live/state.json").read_text()); s0["cursor"] = "0" * 40; (state / "live/state.json").write_text(json.dumps(s0))
+r, st, sm = run(FIRST_SINCE_H="1000")
+assert "::error" in r.stderr and sm["cursor_resets"][-1]["cursor"] == "0" * 40
+print("run 9 ok")
+
+# 10. a broken state file stops the run instead of starting over
 (state / "live/state.json").write_text("{broken")
 r0 = subprocess.run([sys.executable, "-I", str(ROOT / "tools/leanfast_shadow_live.py")], env=env, capture_output=True, text=True)
 assert r0.returncode != 0

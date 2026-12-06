@@ -1,7 +1,7 @@
 name: leanfast-shadow-live
 # Live shadow of the leanfast checking server against our official verdicts (tools/leanfast_shadow_live.py).
-# Every 30 minutes: public files decided since the previous run (new on main = accepted; single-file proof pull requests
-# closed for a Lean reason = rejected) are sent to leanfast and its answers added to live/ on the leanfast-results branch.
+# Every 30 minutes: .lean files new or changed on main since the previous run (officially accepted) are sent to leanfast
+# and its answers added to live/ on the leanfast-results branch; a leanfast rejection of one of them is a false reject.
 # Touches no lane and no verdict; runs no submitted code (files are sent as data). Backs off when the server has a queue.
 # Off switch: repository variable LEANFAST_SHADOW=off. Needs secrets LEANFAST_KEY_ID and LEANFAST_SECRET.
 on:
@@ -10,8 +10,6 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
-  pull-requests: read
-  issues: read
 concurrency:
   group: leanfast-shadow-live
   cancel-in-progress: false
@@ -49,7 +47,6 @@ jobs:
           LEANFAST_URL: ${{ vars.LEANFAST_URL || 'https://34-125-25-42.sslip.io' }}
           LEANFAST_KEY_ID: ${{ secrets.LEANFAST_KEY_ID }}
           LEANFAST_SECRET: ${{ secrets.LEANFAST_SECRET }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MAIN_URL: https://github.com/${{ github.repository }}
           MAIN_DIR: ${{ runner.temp }}/main
           STATE_DIR: ${{ runner.temp }}/state
@@ -75,7 +72,8 @@ jobs:
               git fetch -q --depth 20 "$url" leanfast-results || { sleep $((i * 5)); continue; }
               git checkout -q -B r FETCH_HEAD
               # published already (a push whose answer was lost): never append the rows twice
-              if git log -20 --format=%s | grep -qxF "$tag"; then echo "already published"; exit 0; fi
+              subjects=$(git log -20 --format=%s)   # captured, not piped: grep -q would SIGPIPE git log under pipefail
+              if grep -qxF -- "$tag" <<< "$subjects"; then echo "already published"; exit 0; fi
             elif [ "$rc" = 2 ]; then
               git checkout -q --orphan r
             else
