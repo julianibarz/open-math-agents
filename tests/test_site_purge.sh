@@ -55,6 +55,7 @@ printf '%s' "$long" > "$fx/seed/proofs/len.lean"
 push two
 git clone -q --filter=blob:none --no-checkout "file://$fx/origin.git" "$fx/ws" 2>/dev/null
 mkdir -p "$fx/repo/tools"; cp "$here/tools/site_batch.sh" "$here/tools/batch_lib.sh" "$here/tools/main_sync.py" "$here/tools/prooflen.py" "$fx/repo/tools/"
+MSG="$fx/ws/.git/oma-main-sync"   # (--main-sync's own git dir: the purge fetches and reads there, never in the checkout's)
 run() { RC=0; rm -f "$MOCK_SITE"/candidates.log "$MOCK_SITE"/confirm.log; WS="$fx/ws" BC="$fx/bc" bash "$fx/repo/tools/site_batch.sh" "$@" > "$fx/out" 2> "$fx/err" || RC=$?; }
 cand() { jq -nc --argjson s "$1" --arg p "$2" --arg b "$3" --argjson n "${4:-null}" --arg r "${5:-already_on_main}" '{seq: $s, path: $p, gitBlob: $b, normLen: $n, reason: $r}'; }
 offer() {  # <n> <cursor> <candidate lines...>: the answer to the n-th purge_candidates call
@@ -84,7 +85,9 @@ want='[{"seq":1,"reason":"already_on_main","len":null,"mainLen":null},{"seq":2,"
 C=$(git -C "$fx/origin.git" rev-parse main)
 [[ $(jq -r .commit "$MOCK_SITE/confirm.log") == "$C" ]] && ok "the commit sent is main as fetched after the offer" || fail "commit: $(jq -r .commit "$MOCK_SITE/confirm.log")"
 o=$(jq -r .observedAt "$MOCK_SITE/confirm.log"); [[ $o =~ ^20[0-9-]+T[0-9:]+Z$ ]] && (( $(date -u -d "$o" +%s) <= $(date +%s) )) && ok "observedAt: when main was fetched" || fail "observedAt $o"
-[[ $(git -C "$fx/ws" rev-parse refs/batch/main-purge) == "$C" ]] && ok "fetched into refs/batch/main-purge" || fail "no purge ref"
+[[ $(git -C "$MSG" rev-parse refs/batch/main-purge) == "$C" ]] && ok "fetched into refs/batch/main-purge of --main-sync's own git dir" || fail "no purge ref"
+! git -C "$fx/ws" rev-parse -q --verify refs/batch/main-purge > /dev/null && [[ ! -e $fx/ws/.git/oma-purge-last && $(cat "$MSG/oma-purge-last") =~ ^[0-9a-f]{40}$ ]] &&
+  ! ls "$fx/ws/.git" | grep -q '\.lock$' && ok "nothing of the purge's in the checkout's git dir (no ref, no state, no lock)" || fail "the purge wrote in the checkout's git dir"
 [[ $(jq -c .paths "$MOCK_SITE/candidates.log") == "[]" ]] && ok "first purge: no paths (no earlier purge in this checkout)" || fail "paths: $(cat "$MOCK_SITE/candidates.log")"
 grep -q "purge: 4 queued receipt(s) rejected" "$fx/err" && ok "logged" || fail "log: $(grep purge "$fx/err")"
 
@@ -112,9 +115,9 @@ run --main-sync
 git -C "$fx/ws" remote set-url origin "file://$fx/origin.git"
 
 # 5. the candidates unreadable, or nothing offered (the gate closed): no fetch, nothing sent
-echo 503 > "$MOCK_SITE/cands_status"; git -C "$fx/ws" update-ref -d refs/batch/main-purge
+echo 503 > "$MOCK_SITE/cands_status"; git -C "$MSG" update-ref -d refs/batch/main-purge
 run --main-sync
-[[ ! -s $MOCK_SITE/confirm.log ]] && ! git -C "$fx/ws" rev-parse -q --verify refs/batch/main-purge > /dev/null && grep -q "candidates could not be read" "$fx/err" &&
+[[ ! -s $MOCK_SITE/confirm.log ]] && ! git -C "$MSG" rev-parse -q --verify refs/batch/main-purge > /dev/null && grep -q "candidates could not be read" "$fx/err" &&
   ok "candidates unreadable: nothing" || fail "candidates unreadable: $(grep purge "$fx/err")"
 rm -f "$MOCK_SITE/cands_status"
 echo '{"ok": true, "candidates": [], "skipped": "closed"}' > "$MOCK_SITE/cands.1.json"

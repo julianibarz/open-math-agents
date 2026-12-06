@@ -170,7 +170,7 @@ ms_gitdir() {
   if [[ ! -f $d/HEAD ]]; then
     rm -rf "$d.new" && ms_t git init -q --bare "$d.new" && mv "$d.new" "$d" || return 1
     if [[ -d $d.old ]]; then
-      for k in "$d.old"/oma-added "$d.old"/oma-normlen.*.tsv; do [[ -e $k ]] && mv "$k" "$d/"; done
+      for k in "$d.old"/oma-added "$d.old"/oma-normlen.*.tsv "$d.old"/oma-purge-last; do [[ -e $k ]] && mv "$k" "$d/"; done
     fi
   fi
   rm -rf "$d.old"
@@ -193,7 +193,7 @@ ms_gitdir() {
   fi
   # (a ref of its own whose commit is gone, say pruned from the checkout's objects it borrowed: deleted, never a fetch
   # or a walk failing on it run after run)
-  for k in refs/batch/main-full refs/batch/main-full-sync; do
+  for k in refs/batch/main-full refs/batch/main-full-sync refs/batch/main-purge; do
     GIT_NO_LAZY_FETCH=1 ms_t git --git-dir="$d" rev-parse -q --verify "$k" > /dev/null 2>&1 || continue
     GIT_NO_LAZY_FETCH=1 ms_t git --git-dir="$d" cat-file -e "$k^{commit}" 2> /dev/null || ms_t git --git-dir="$d" update-ref -d "$k" 2> /dev/null
   done
@@ -556,9 +556,10 @@ ms_bounded() {
 # none. Up to SITE_PURGE_ROUNDS (5) rounds of:
 #   - purge_candidates: the site offers at most 200 receipts its copy says cannot land (seq, path, gitBlob, the
 #     candidate's normLen for a proof that differs, a reason it guesses), first those at the paths main added or changed
-#     since this checkout's last purge (oma-purge-last in its git dir), then a sweep of the queue;
-#   - each judged on main as fetched by THIS job after the first offer (refs/batch/main-purge: the same fetch of origin's
-#     main as a claim's refs/batch/main, in a ref of its own so a claim's fetch never waits on it), exactly as a claim
+#     since this checkout's last purge (oma-purge-last in --main-sync's own git dir, ${GD}), then a sweep of the queue;
+#   - each judged on main as fetched by THIS job after the first offer (refs/batch/main-purge in --main-sync's own git
+#     dir: a SYNC_FETCH of origin's main, as the sync's own, that takes no lock in the checkout and leaves none; never the
+#     sync's earlier fetch, which predates the offer), every tree and blob read there ("${G[@]}"), exactly as a claim
 #     judges a file before its checks: the path in that tree (a regular file) with the candidate's blob, or a statement or
 #     reduction there (already_on_main); a proof there whose length (tools/prooflen.py, of main's blob read here) the
 #     candidate's is not shorter than by the shortest-proof rule (prooflen.py's own `shorter`): not_shorter. A path not
@@ -588,8 +589,8 @@ purge_run() {
   local -A on=()
   rm -rf "${PG_DIR:?}"; mkdir -p "$PG_DIR" "$MS_DIR" || return 1
   C0=$("${G[@]}" rev-parse --verify -q "$MAIN_REF") || return 1
-  lastf=$("${G[@]}" rev-parse --git-path oma-purge-last 2> /dev/null) || return 1
-  [[ $lastf == /* ]] || lastf="$WS/$lastf"
+  [[ $GD != "$WS" && -d $GD ]] || return 1   # (--main-sync only: its own git dir, never the checkout's)
+  lastf="$GD/oma-purge-last"
   last=$(cat "$lastf" 2> /dev/null) || last=""
   : > "$PG_DIR/paths"
   if [[ $last =~ ^[0-9a-f]{40}$ && $last != "$C0" ]]; then
@@ -612,7 +613,7 @@ purge_run() {
       if [[ -z $PC ]]; then
         # main as it is now, fetched after the offer: the tree every candidate is judged on
         pobs=$(date -u +%s)
-        mgit fetch -q --no-tags --no-write-fetch-head origin "+refs/heads/main:refs/batch/main-purge" 2> /dev/null &&
+        mgit "${SYNC_FETCH[@]}" origin "+refs/heads/main:refs/batch/main-purge" 2> /dev/null &&
           PC=$("${G[@]}" rev-parse --verify -q refs/batch/main-purge) && [[ $PC =~ ^[0-9a-f]{40}$ ]] ||
           { log "purge: main could not be fetched: nothing purged"; return 1; }
       fi
