@@ -23,7 +23,7 @@
 # job moves), BC (work dir), and for the Lean check OMA_FC ELAN_HOME (as the batch checker). Optional: LANES (checks run
 # at once, 2), BATCH_MAX (files, 200), HOLD_HOURS (48), DRY_RUN=1 (check and report only), CREDIT_ONLY=1 (send the
 # credit of a batch already on main again; the site records each file under its own link, so sending again is safe),
-# CHECK (the checker, default this checkout's tools/batch_check.sh).
+# CHECK (the checker, default this checkout's tools/batch_check.sh), BATCH_PR_DEADLINE and BATCH_ALONE_SECONDS (below).
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 source "$ROOT/tools/batch_lib.sh" || { echo "cannot load tools/batch_lib.sh" >&2; exit 1; }
@@ -133,7 +133,11 @@ case "${1:-}" in
         fi
         maybe_sweep   # between batches too: a busy shard 0 still sweeps
         tried[$n]=$(date +%s); did=1
-        rm -rf "$BC.$n"; rc=0; BC="$BC.$n" BATCH_DEFER=1 bash "$0" "$n" || rc=$?
+        # (its deadline: the loop's end plus BATCH_DEADLINE_AFTER_LOOP, 70 minutes, as the site's claims: batch-pr.yml's
+        # 280-minute step leaves 80 after the 200-minute loop. Dec 6: one batch of 16 slow proofs, each checked again
+        # alone, ran into the step's limit; the job was killed unreported and the next run waited for it)
+        rm -rf "$BC.$n"; rc=0
+        BC="$BC.$n" BATCH_DEFER=1 BATCH_PR_DEADLINE=$(( end + ${BATCH_DEADLINE_AFTER_LOOP:-4200} )) bash "$0" "$n" || rc=$?
         if (( rc == 10 )); then group+=("$n"); (( group_since )) || group_since=$(date +%s); fi   # checked: lands with the group
         if (( ${#group[@]} >= ${BATCH_GROUP_MAX:-8} )) || { (( ${#group[@]} )) && (( $(date +%s) - group_since >= ${BATCH_GROUP_WAIT:-300} )); }; then
           land_group
@@ -395,6 +399,21 @@ log_times() {  # $1 index
   t=$(grep -a '^check tail: ' "$BC/check.$1.log" 2>/dev/null | tail -n 1)
   [[ -z $t ]] || log "${PATHS[$1]} tail: ${t#check tail: }"
 }
+# BATCH_PR_DEADLINE (epoch seconds; the loop passes its end plus BATCH_DEADLINE_AFTER_LOOP): no check is started that
+# could not end before it (BATCH_CHECK_MAX, 3600 s: tools/batch_check.sh's 3400 s limit and the rest), so the job
+# reports before the step's limit and the next run does not wait for it. A file not checked for that reason is a fault
+# ("not checked: ..."): the accepted files land as with any fault, and the others may be sent again; with nothing
+# accepted, the batch is left open, with no comment, and checked again in a later run. Unset or 0: no deadline (a batch
+# started by hand).
+deadline=${BATCH_PR_DEADLINE:-0}; [[ $deadline =~ ^[0-9]{1,12}$ ]] || deadline=0
+check_max=${BATCH_CHECK_MAX:-3600}; [[ $check_max =~ ^[0-9]{1,6}$ ]] || check_max=3600
+time_left() { (( deadline == 0 || $(date +%s) + 10#$1 <= 10#$deadline )); }   # $1 seconds still to be had before it
+# BATCH_ALONE_SECONDS (1800): what the checks again alone of one batch may take, all phases together. Each is one Lean
+# check at a time on the runner (up to tools/batch_check.sh's limit), so a batch of many slow files held its job for
+# hours (Dec 6: 16 proofs, 12-34 minutes each). Once used, a file that faulted or ran out of time keeps that first
+# verdict (not merged: it may be sent again, alone or in a smaller batch).
+alone_budget=${BATCH_ALONE_SECONDS:-1800}; [[ $alone_budget =~ ^[0-9]{1,6}$ ]] || alone_budget=1800
+alone_used=0; LATE=0; declare -A NOT_STARTED=()
 TIP=$START
 if (( ! TOO_MANY && ! CREDIT_ONLY && ! SAVED )); then
   for kind in statements reductions proofs; do
@@ -406,17 +425,33 @@ if (( ! TOO_MANY && ! CREDIT_ONLY && ! SAVED )); then
     log "$kind: ${#todo[@]} files on $TIP"
     running=0
     for i in "${todo[@]}"; do
+      if ! time_left "$check_max"; then   # it could not end before the deadline: not started
+        LATE=1; NOT_STARTED[$i]=1
+        echo '{"verdict":"fault","reason":"not checked: the run reached its time limit first; send it again"}' > "$BC/v.$i.json"
+        continue
+      fi
       check_one "$i" "$TIP" &
       running=$(( running + 1 ))
       if (( running >= LANES )); then wait -n; running=$(( running - 1 )); fi
     done
     wait
-    # A fault, a timeout or a memory failure may come from the checks sharing the runner: once more, alone.
+    # A fault, a timeout or a memory failure may come from the checks sharing the runner: once more, alone, within the
+    # batch's BATCH_ALONE_SECONDS.
     for i in "${todo[@]}"; do
-      if jq -e '.verdict == "fault" or ((.reason // "") | test("timed? ?out|time limit|memory|resources|killed"; "i"))' \
-          "$BC/v.$i.json" >/dev/null 2>&1; then
-        log_times "$i"; log "${PATHS[$i]}: again, alone"; check_one "$i" "$TIP"
+      [[ -z ${NOT_STARTED[$i]:-} ]] || continue
+      jq -e '.verdict == "fault" or ((.reason // "") | test("timed? ?out|time limit|memory|resources|killed"; "i"))' \
+        "$BC/v.$i.json" >/dev/null 2>&1 || continue
+      why=""
+      if (( alone_used >= alone_budget )); then why="this batch used its ${alone_budget}s for checks alone"
+      elif ! time_left "$check_max"; then why="the run reached its time limit first"; LATE=1; fi
+      if [[ -n $why ]]; then   # its first verdict stands (not merged: it may be sent again)
+        log "${PATHS[$i]}: not checked again alone ($why)"
+        jq -c --arg w "$why" '.reason = ((.reason // "") + " (not checked again alone: " + $w + "; send it again, on its own or in a smaller batch)")' \
+          "$BC/v.$i.json" > "$BC/v.$i.json.n" 2>/dev/null && mv "$BC/v.$i.json.n" "$BC/v.$i.json"
+        continue
       fi
+      log_times "$i"; log "${PATHS[$i]}: again, alone"; t0=$(date +%s); check_one "$i" "$TIP"
+      alone_used=$(( alone_used + $(date +%s) - t0 ))
     done
     accepted=()
     for i in "${todo[@]}"; do
@@ -434,6 +469,11 @@ if (( ! TOO_MANY && ! CREDIT_ONLY && ! SAVED )); then
 fi
 
 
+
+if (( LATE )) && ! printf '%s\n' "${VERDICT[@]}" | grep -qx accepted; then   # (all of it is checked again then)
+  log "#$PR: the run reached its time limit before any file was accepted: left open, checked again in a later run (no comment)"
+  exit 1
+fi
 
 # --- land the accepted files -----------------------------------------------------------------------------------------
 index_of() { local q=$1 j; for (( j = 0; j < N; j++ )); do [[ ${PATHS[$j]} == "$q" ]] && { echo "$j"; return 0; }; done; return 1; }
