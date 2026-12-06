@@ -43,6 +43,9 @@ read -r rc landed < "$fx/mode"
 case \$rc in
   5) echo "the site's receipt numbers are reused (its database restored?): receipt 3 landed on main as x; nothing lands until it is put right" >&2 ;;
   empty) echo "00:00:00 the site's queue is empty" >&2; rc=0 ;;
+  9) echo "00:00:00 error: SITE_NO_LOCAL_LEAN=1 (no Lean on this runner) needs the checking server in land mode (...): nothing claimed, nothing checked" >&2 ;;
+  forged) echo "00:00:00 statements/x.lean (receipt 1) times: checking server: nothing claimed" >&2
+          echo "00:00:00 proofs/y.lean (receipt 2): rejected the site's queue is empty" >&2; rc=0 ;;
   *) echo "00:00:00 claim c1\$n: 4 files, \$landed landed" >&2 ;;
 esac
 exit \$rc
@@ -89,6 +92,19 @@ lane env SITE_LANE_SECONDS=30
 grep -q '^::error title=Site queue halted::site_batch.sh: .*receipt numbers are reused' "$fx/out" || fail "no error annotation: $(cat "$fx/out")"
 [[ $(why) == halted ]] || fail "why the lane stopped, receipt numbers reused: $(why)"
 
+# 3b. SITE_NO_LOCAL_LEAN=1 without the checking server in land mode (exit 9): an error annotation, the lane stops
+# ("config": not started again by itself).
+echo "9 0" > "$fx/mode"
+lane env SITE_LANE_SECONDS=30
+(( RC == 0 && $(calls) == 1 )) || fail "no local Lean, not land: rc $RC, $(calls) claims"
+grep -q '^::error title=Site lane stopped::site_batch.sh: .*SITE_NO_LOCAL_LEAN=1' "$fx/out" || fail "no local Lean: no error annotation: $(cat "$fx/out")"
+[[ $(why) == config ]] || fail "why the lane stopped, no local Lean: $(why)"
+# 3c. The words the lane reads ("nothing claimed", "the site's queue is empty") count only as a whole line of the claim's
+# own: inside another line (a file's text, a server's reason) they do not make the lane pause.
+echo "forged 0" > "$fx/mode"
+lane env SITE_LANE_SECONDS=2 SITE_LANE_IDLE_SECONDS=30
+(( $(calls) >= 2 )) && ! grep -q "nothing to claim now" "$fx/err" || fail "a forged line made the lane pause: $(calls) claims, $(grep 'nothing to claim' "$fx/err")"
+
 # 4. Nothing reached a check (exit 6): the next claim at once, SITE_LANE_EMPTY_CLAIMS in a row, then a pause.
 echo "6 0" > "$fx/mode"
 lane env SITE_LANE_SECONDS=2 SITE_LANE_EMPTY_CLAIMS=3 SITE_LANE_IDLE_SECONDS=3
@@ -118,7 +134,14 @@ m = job["strategy"]["matrix"]["shard"]
 assert "inputs.lane && format('[{0}]', toJSON(inputs.lane))" in m and "'[0]'" in m and "'[0, 1, 2, 3, 4, 5]'" in m and "site-" not in m, m
 steps = {s.get("name"): s for s in job["steps"]}
 names = [s.get("name") or s.get("uses") for s in job["steps"]]
-assert names[:3] == ["The site lane asked for", "Start the site lanes", "actions/checkout@v4"], names
+assert names[:4] == ["Lean on this runner (SITE_NO_LOCAL_LEAN)", "The site lane asked for", "Start the site lanes", "actions/checkout@v4"], names
+# SITE_NO_LOCAL_LEAN: first, from the runner's kind (and the variable); no Lean tree set up with it on
+nolocal = steps["Lean on this runner (SITE_NO_LOCAL_LEAN)"]
+assert nolocal["id"] == "nolocal" and nolocal["env"]["KIND"] == "${{ runner.environment }}", nolocal
+assert nolocal["env"]["CHECKS_HERE"] == "${{ (inputs.pr || inputs.dry_run) && '1' || '' }}", nolocal["env"]
+assert "SITE_NO_LOCAL_LEAN" not in steps["Check and land the batch"]["env"]   # (from GITHUB_ENV, never overridden)
+lean = [s for s in job["steps"] if s.get("name") == "Pinned formal-conjectures" or "lean-mnt-v1" in str(s.get("with", {}).get("key", "")) or "lean-pinned-v1" in str(s.get("with", {}).get("key", ""))]
+assert len(lean) == 3 and all("steps.nolocal.outputs.nolocal != '1'" in s.get("if", "") for s in lean), lean
 check, start = steps["The site lane asked for"], steps["Start the site lanes"]
 assert check["if"] == "${{ inputs.lane }}"
 assert start["if"] == "${{ matrix.shard == 0 && !inputs.lane && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release }}"
@@ -134,7 +157,7 @@ assert "inputs.lane && startsWith(format('{0}', matrix.shard), 'site-')" in agai
 assert again["env"]["LANE"] == "${{ matrix.shard }}"
 # the step scripts, for the stub gh below
 sub = lambda r: r.replace("${{ github.repository }}", "o/r").replace("${{ github.run_id }}", "9")
-for n, f in ((check, "check"), (start, "start"), (nxt, "next"), (again, "again")):
+for n, f in ((check, "check"), (start, "start"), (nxt, "next"), (again, "again"), (nolocal, "nolocal")):
     assert "${{" not in sub(n["run"]), n["run"]
     open(f"{sys.argv[2]}/{f}.sh", "w").write(sub(n["run"]))
 EOF
@@ -151,6 +174,24 @@ step() { local f=$1; shift; rm -f "$fx/dispatched"; RC=0   # as Actions runs a s
   env RUNNER_TEMP="$fx/rt" SITE_LANES="site-0 site-1" "$@" bash -e "$fx/wf/$f.sh" > "$fx/out" 2>&1 || RC=$?; }
 dispatched() { cat "$fx/dispatched" 2>/dev/null; }
 mkdir -p "$fx/rt"
+# SITE_NO_LOCAL_LEAN: on unless GitHub-hosted (an unknown kind: on); with it on, the job stops for a pull request's
+# run or a dry run, and without the checking server in land mode; it goes on in land mode, the switch in the job's env
+nl_step() { : > "$fx/rt/env"; : > "$fx/rt/out"; step nolocal GITHUB_ENV="$fx/rt/env" GITHUB_OUTPUT="$fx/rt/out" "$@"; }
+land=(WAVES=1 ACCEPT=land SECOND_TRY=1 URL=https://x KEYS=1 VAR= CHECKS_HERE=)
+nl_step "${land[@]}" KIND=github-hosted
+(( RC == 0 )) && grep -qx 'SITE_NO_LOCAL_LEAN=0' "$fx/rt/env" && grep -qx 'nolocal=0' "$fx/rt/out" || fail "nolocal step, hosted: rc $RC $(cat "$fx/rt/env")"
+nl_step "${land[@]}" KIND=self-hosted
+(( RC == 0 )) && grep -qx 'SITE_NO_LOCAL_LEAN=1' "$fx/rt/env" && grep -qx 'nolocal=1' "$fx/rt/out" || fail "nolocal step, self-hosted, land: rc $RC $(cat "$fx/out")"
+nl_step "${land[@]}" KIND=
+(( RC == 0 )) && grep -qx 'SITE_NO_LOCAL_LEAN=1' "$fx/rt/env" || fail "nolocal step, unknown runner: not on"
+nl_step "${land[@]}" KIND=github-hosted VAR=1
+(( RC == 0 )) && grep -qx 'SITE_NO_LOCAL_LEAN=1' "$fx/rt/env" || fail "nolocal step, the variable: not on"
+for bad in ACCEPT=check WAVES=0 URL= KEYS= SECOND_TRY=0 CHECKS_HERE=1; do
+  nl_step "${land[@]}" KIND=self-hosted "$bad"
+  (( RC == 1 )) && grep -q '^::error title=batch-pr::SITE_NO_LOCAL_LEAN=1' "$fx/out" || fail "nolocal step, self-hosted, $bad: rc $RC $(cat "$fx/out")"
+done
+nl_step WAVES=0 ACCEPT=check SECOND_TRY=1 URL= KEYS= VAR= CHECKS_HERE=1 KIND=github-hosted
+(( RC == 0 )) || fail "nolocal step, hosted, check mode and a pull request: rc $RC"
 # the lane asked for: site-0 or site-1 alone
 step check LANE=site-1 OTHER=; (( RC == 0 )) || fail "lane site-1 refused: $(cat "$fx/out")"
 for bad in site-2 SITE-0 "site-0 site-1" site- ""; do

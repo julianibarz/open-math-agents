@@ -832,3 +832,51 @@ New branch `site-ordered-dispatch-r4` = `site-ordered-dispatch-r3` (cb9f110c9) +
 - Antigravity 5 asks to gate `REMOTE` on `second_try_ok`. That flag also needs the claimed files' counts, which exist only after the claim (sized by the capacity call). I gate on its environment half (`SITE_SECOND_TRY`), which is what makes the path "fully off"; a site without the counts still costs one capacity call, as before.
 - Antigravity 4: `slowPassed` stays for a pass of the meant context when `plan()` is not reached (push budget, lapse, stop). That is the runner path's rule (site-second-try): a pass that goes back for a reason not its own clears the counts. Only a pass of a context the claim did not mean (`r_ctx_rej` fails, which is the case where `plan()` refuses with `r_ctx_same` rc 3) is no longer one.
 - The core rule also moves the lock waits ("timeout: waited over …", module build lock and content lock) to `r_infra`: they never reach Lean. Before, they were runner failures. A real build timeout ("building imported module(s) … over N s") stays a runner failure.
+
+## Round 11 (Guillaume: no PR code on rented runners; Codex 1-3, Antigravity 1-5, nits): site-ordered-dispatch-r5
+
+New branch `site-ordered-dispatch-r5` = `site-ordered-dispatch-r4` (97f34a175) + one commit (head 189e2a98c). `site-ordered-dispatch` (the head of PR #209588), `-r4` and older are not touched. Patch: `site-ordered-dispatch-r5.patch` (`git diff 3aef98a6e site-ordered-dispatch-r5`). The audit of every place land mode still runs Lean on the runner is GUILLAUME-LANDMODE.md.
+
+**Guillaume. The rented boxes never run a PR's or a submission's Lean: `SITE_NO_LOCAL_LEAN=1`, fail closed.**
+- `batch-pr.yml` first step (`id: nolocal`, lines 71-98): on whenever `runner.environment` is not `github-hosted` (or the repo variable `SITE_NO_LOCAL_LEAN=1`). It goes to `GITHUB_ENV`. A `pr` or dry run fails with `::error`, and so does a run without full land mode (`SITE_REMOTE_WAVES=1`, `SITE_REMOTE_ACCEPT=land`, `LEANFAST_URL`, both secrets, `SITE_SECOND_TRY` not 0). The pinned formal-conjectures checkout and both Lean cache restores are skipped (`if: steps.nolocal.outputs.nolocal != '1'`).
+- `tools/site_batch.sh` (lines 860-874): without the checking server in land mode, the script exits 9 having claimed nothing. With the gateway down at capacity, `SITE_REMOTE_FAULT=local` claims nothing (and is taken as `defer` in `remote_checks`). Every file that would be checked here — the runner-fault cap, check-alone, lint:/parity:/audit faults, an unlandable accept, an env mismatch, a site without counts, and their dependents — goes back with `needs_hosted` (`keep_place`, line 969: no try, no `runnerFault`, no week), with `needsLocal: true`, after `SITE_NO_LOCAL_RETRY` (3600 s). `run_phases` gives back anything still undecided, and `check_one` dies if it is reached anyway (two nets: mutation m9 removes the first and m12 both).
+- The site: a claim sends `noLocal: true` (echoed by `/api/queue`). A deferral with `needsLocal` marks the row in `sub_needs_local`, and a `noLocal` claim leaves that submission out (`subReady`). A claim without `noLocal` (a hosted lane) takes it, and its next deferral without the flag clears the mark. A site that does not echo `noLocal` is logged: those files come back every hour.
+- `tools/batch_pr.sh`: single-PR mode and `--queue` exit 9 (except a saved or credit-only run, which checks nothing), the loop checks no `[batch]` PR, and `check_one` dies. `site_lane.sh` turns exit 9 into `::error title=Site lane stopped::` (why=config).
+*Tests:* remote case 77 (nothing reaches the checker; the server's verdicts land or are rejected as before; every local route — cap, alone, fault, audit, unpinned, non-UTF-8 — is given back with needsLocal and no flags; a dependent waits without needsLocal of its own; `FAULT=local` is taken as defer; a non-land run exits 9 with no claim; capacity down claims nothing even with `FAULT=local`; a site with no counts gives everything back; an older site without the noLocal echo is logged, and the files return an hour later); batch_pr case 18; site_lane cases 3b and 3c, and the nolocal step's script (hosted/self-hosted/variable, pr, dry run, land incomplete); submit.test.mjs "the queue: needsLocal".
+
+**Codex 1 + Antigravity 4. The local-check reserve is spent by cancels and waves.** Fixed.
+- `r_cancel_all <recover> <total>` (sbr:800) has a total budget, and each DELETE has `timeout -k 1 min(10, left)`. It is called with 15/30 at the end of `remote_checks` and 30/90 at the exit.
+- With a reserve (`resv`), a wave is not started within 30 s of `r_until`. A wave that runs sets `land_until=r_until`, and `land_accepted` (sb:1690-1721) stops before a push or a push gap would cross it ("the rest lands after them").
+*Test:* case 71b. The capped file needs its check here, the batch DELETEs fail slowly (`deletefail`, `deleteslow`), and a 100 s push gap is pending. The file is still checked here and lands, and the logs show both stops. Mutations m1 (no cap) and m2 (no land_until) fail it.
+
+**Codex 2. A file owed a check alone is sent to the server.** Fixed. Before dispatch, an `alone_due` file (`SLOW > 0`, or its last attempt) is `r_local` "owed a check alone (slow X, attempt Y)" and goes through main's scheduling in `run_phases` (alone, its own turn). Under the switch it is given back. *Tests:* case 78; case 3's second try is now checked here alone (no POST); `slow` was dropped from cases 19, 31 and 38, which test other things. Mutation m3.
+
+**Codex 3. Routing at the cap.** Fixed: `RUNF >= runner_max` alone (sbr:880), with no `RUNF > 0` guard, so `SITE_RUNNER_FAULTS=0` checks every file here (or, under the switch, gives it back), as main's cap of 0 does. *Tests:* case 79, plus case 74 (`runf 741 1`). Mutation m4.
+
+**Antigravity 1. Forgeable times and classification.** Fixed.
+- `r_times` (sbr:538) is built only from `elapsed_ms`, `lint_ms`, `build_ms` and `lean_ms`, each one used only if it is a whole number (jq type check plus `^[0-9]{1,12}$`). A `leanfast:` line in Lean's output is never read.
+- `"leanfast: no server answered"` is infra only with `exit_code == 75`: lts-check copies `leanfast: ` lines from Lean's out.log, so a file can print one.
+- Parity needs `.parity == "changed"`.
+- `site_lane.sh`'s greps are anchored to the script's own whole lines.
+*Tests:* case 70 rewritten (numeric fields, `forgetimes`, a forged line in file 705; the site_lane pattern is pulled out of the script and run on forged text); case 80 (`forgeleanfast` with exit_code 0 is a runner failure). Mutations m5b/m5c and m6.
+
+**Antigravity 2. A bare audit fault.** "axiom audit: …" (lts-check cannot read the audit's output) is checked here (`r_local`), not a runner failure and not infra. Case 80 (`auditbare`), mutation m8.
+
+**Antigravity 3. The remote suite in its own CI job.** `test.yml` job `site-remote` (ubuntu-latest, timeout-minutes 40, persist-credentials false): test_site_batch_remote.sh and test_leanfast_sign.py.
+
+**Antigravity 5. Reading the shortest-rule proof timed out.** lts-check (parity-r5) still fetches that blob lazily: "timeout: reading the proof on main over N s", `timeout_phase: shortest`. That is the server's doing, so it is `r_infra` (`r_noreach`, sbr:569). Case 80 (`shortread`), mutation m7.
+
+**Nits.** The remote header's check-mode accept (check.sh's only with parity and a pin), the second-try note, exit_code 75, the cancel budgets; `leanfast.py` `batch()` no longer claims lts-check runs batch_check.sh (it runs Lean itself); the round-11 paragraph on the switch.
+
+**Not changed, and why.**
+- A deferral without `needsLocal` clears the mark. This is on purpose: a hosted lane's deferral means "try again anywhere".
+- Files that become LOCAL during the wait (lint, parity, unlandable) still get no reserve: the reserve is sized before dispatch, from what is known then. Under the switch they are given back, so no Lean runs.
+- lts-check's `leanfast:` reason is still forgeable on the server: it is fixed client-side by `exit_code`. A file that makes Lean exit 75 itself is bounded by `r_infra`'s week.
+
+**Results.**
+- `test_site_batch_remote.sh`: all checks passed (27m41s).
+- `test_site_batch.sh`: only the 2 known tree-less sweep failures. A first run also hit "kept map: the head of #89 does not sort last", a random setup check that did not recur.
+- `test_batch_pr`, `test_site_lane`, `test_check_times`, `test_batch_lanes`, `test_batch_early`, `test_leanfast_sign.py`: all pass.
+- submit + prereqhold: 125/125.
+- `bash -n`: clean; shellcheck -S warning: the same 17 findings as r4, none new.
+- Mutations: m1-m12 and the two TS mutations (no `noLocal` clause; no DELETE) are each caught.

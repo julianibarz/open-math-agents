@@ -182,8 +182,9 @@ def events(batch_id: str, after: int = 0, wait: int = 30):
 
 def batch(paths: list[str], commit: str, deadline_s: int = 3600):
     """Yields one result per file as it finishes; a file with no answer by the deadline yields verdict 'fault'.
-    `commit` must be a commit on main (the server refuses others); it commits each file on top and runs that commit's
-    own tools/batch_check.sh. A proof whose statement is not on main yet gets the missing-prerequisite rejection."""
+    `commit` must be a commit on main (the server refuses others); the server's lts-check runs Lean on the file itself,
+    against that main (its own reviewed copy of tools/check.sh's rules, PARITY.md: not the commit's tools/batch_check.sh).
+    A proof whose statement is not on main yet gets the missing-prerequisite rejection."""
     b = request("POST", "/v1/batches", {"oma_commit": commit, "files": [_file(p) for p in paths]})
     bid, after, left = b["batch_id"], 0, set(paths)
     end = time.time() + deadline_s

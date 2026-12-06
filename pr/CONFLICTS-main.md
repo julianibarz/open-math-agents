@@ -1,5 +1,7 @@
 # site-ordered-dispatch-r3: conflicts with upstream main
 
+**r5 (round 11).** `site-ordered-dispatch-r5` (189e2a98c) = r4 97f34a175 + one commit, on the same base, main 3aef98a6e: 3 + 2 commits above it, with no new merge and no new conflict. Upstream was not fetched again for r5 (it stalls), so a newer main is not checked here. r5's commit also touches `lib/submitcore.ts`, `lib/submitstore.ts` and `app/api/queue/route.ts` (the `noLocal` / `needsLocal` mark), on top of main's versions as they are at 3aef98a6e.
+
 - Base: upstream main **3aef98a6e448a3739e80f8eb93396246b91badea** (`git ls-remote upstream refs/heads/main`, 16:27Z Dec 6). It contains caaef4e8831211b81cea054661b2386e7f60fc0d ("Merge main into the infra merges (#200056, #200340, #202381, #202396)", 1,009 first-parent commits below the head) and 63bac52 (site-second-try), both checked with `git merge-base --is-ancestor`.
 - From: `site-ordered-dispatch-r2` 0e755111d = 63bac52 + 12 commits.
 - To: `site-ordered-dispatch-r3` = main 3aef98a6e + 3 commits (the 12 squashed):
