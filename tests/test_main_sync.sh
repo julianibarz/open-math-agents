@@ -2,23 +2,28 @@
 # The site's index of main, the batch job's side (tools/site_batch.sh main_sync, tools/main_sync.py) against a local
 # origin, a blob-less clone and the mock site (tests/mock_site.py, whose main_state and main_sync keep the store's rules):
 # a full load (--main-sync only: a claim run never sends one; every regular statements/, reductions/, proofs/ file, its
-# blob, normLen for proofs as tools/prooflen.py counts it, added_at the first-parent commit that first added it; a
-# symlink is never in the index); deltas from the recorded commit (added, replaced, removed; a replaced proof keeps its
-# first time; a path removed and added again keeps its first time, across syncs and across a full load, in first-parent
-# order even when the commit dates go back); an unchanged main confirms the index in one call; chunks (reset first, more
-# until the last, one sync id, numbered), a 400 KB chunk sent (never in a command's arguments), a chunk whose answer is
-# lost sent again and not applied twice; the record read through main_state, never taken for "none" when unreadable; a
-# site's commit not in the clone: main fetched again, then left alone while recent, a full load once stale; a site's
-# commit newer than main: left alone; a site's commit reached through a merge's second parent: a full load; another
-# job's sync in progress left alone, a stale one taken over; the time budget (SITE_MAIN_SYNC_SECONDS, SITE_DEADLINE);
-# normLen from a full clone too, cached by blob, a blob read short never counted; SITE_MAIN_SYNC=0 sends nothing.
+# blob, normLen for proofs as tools/prooflen.py counts it, addedAt from the job's first-addition index of main's whole
+# history (added_index), null for proofs; a symlink is never in the index); deltas from the recorded commit (added,
+# replaced, removed; a path removed and added again, even added and removed between two syncs, gets its first
+# first-parent addition, in first-parent order even when the commit dates go back; a full load says the same); an
+# unchanged main confirms the index in one call; chunks (reset first, more until the last, one sync id, numbered), a
+# 400 KB chunk sent (never in a command's arguments), a chunk whose answer is lost sent again and not applied twice; the
+# record read through main_state, never taken for "none" when unreadable; a site's commit not in the clone: main fetched
+# again, then left alone while recent, a full load once stale; a site's commit newer than main: left alone; one that
+# diverged (two shards across a rewrite of main): main fetched again first, the newer index kept; a site's commit
+# reached through a merge's second parent: a full load; another job's sync in progress left alone, a stale one taken
+# over by --main-sync only, bound to that sync; the time budget (SITE_MAIN_SYNC_SECONDS, SITE_DEADLINE; a slow site or a
+# token that never comes stopped at the budget, the claim going on); a delta of more than 5 calls left to --main-sync;
+# normLen from a full clone too, cached by blob (a cache line cut short never believed), a blob read short never
+# counted, an unknown one read again later (backfill); no first-addition index: addedAt null; SITE_MAIN_SYNC=0 sends
+# nothing.
 # Run: bash tests/test_main_sync.sh
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 fx=$(mktemp -d)
 PORT=$((20000 + RANDOM % 20000))
 export MOCK_SITE="$fx/site"; mkdir -p "$MOCK_SITE"
-python3 -I "$here/tests/mock_site.py" "$PORT" & MOCK=$!
+MOCK_THREADS=1 python3 -I "$here/tests/mock_site.py" "$PORT" & MOCK=$!
 trap 'kill $MOCK 2>/dev/null; rm -rf "$fx"' EXIT
 FAILS=0
 fail() { echo "FAIL: $*" >&2; FAILS=$((FAILS + 1)); }
@@ -63,10 +68,12 @@ calls() { [[ -f $MOCK_SITE/main_sync.log ]] && wc -l < "$MOCK_SITE/main_sync.log
 f() { jq -r --arg p "$1" ".[\$p].$2" "$MOCK_SITE/main_files.json"; }
 plen() { git -C "$fx/seed" show "main:$1" > "$fx/len.lean"; python3 -I "$here/tools/prooflen.py" "$fx/len.lean"; }
 now_iso() { date -u +%Y-%m-%dT%H:%M:%SZ; }
-record() {   # <commit> [observedAt] [pending] [pendingAt]: the site's record
-  jq -nc --arg c "$1" --arg o "${2:-$(now_iso)}" --arg p "${3:-}" --arg pa "${4:-}" \
-    '{commit: $c, syncedAt: $o, observedAt: $o, gen: 7, pending: (if $p == "" then null else $p end), pendingAt: (if $pa == "" then null else $pa end), syncId: null, seq: 0}' > "$MOCK_SITE/main.json"
+record() {   # <commit> [observedAt] [pending] [pendingAt] [syncId] [seq]: the site's record
+  jq -nc --arg c "$1" --arg o "${2:-$(now_iso)}" --arg p "${3:-}" --arg pa "${4:-}" --arg s "${5:-}" --argjson k "${6:-0}" \
+    '{commit: (if $c == "" then null else $c end), syncedAt: $o, observedAt: $o, gen: 7, pending: (if $p == "" then null else $p end),
+      pendingAt: (if $pa == "" then null else $pa end), syncId: (if $s == "" then null else $s end), seq: $k}' > "$MOCK_SITE/main.json"
 }
+body() { jq -c --arg p "$1" 'select(.added) | .added[] | select(.path == $p)' "$MOCK_SITE/main_sync.bodies" | tail -1; }
 
 # 0. a claim run with no index: no full load (left to --main-sync); the record read through main_state
 run
@@ -87,7 +94,10 @@ main1=$(git --git-dir="$fx/origin.git" rev-parse main)
 [[ $(f statements/s1.lean addedAt) == 2026-11-01T00:00:00Z ]] || fail "addedAt s1: $(f statements/s1.lean addedAt)"
 [[ $(f reductions/s2.R1.lean addedAt) == 2026-11-02T00:00:00Z ]] || fail "addedAt s2.R1: $(f reductions/s2.R1.lean addedAt)"
 [[ $(f statements/s3.lean addedAt) == 2026-11-03T00:00:00Z ]] || fail "addedAt of a merged file is not the merge's: $(f statements/s3.lean addedAt)"
-[[ $(jq -r '.["statements/g1.lean"]' "$MOCK_SITE/main_gone.json") == 2026-11-01T00:00:00Z ]] || fail "a path removed before the full load: its first time not sent (gone)"
+[[ $(f proofs/s1.lean addedAt) == null ]] || fail "a proof's addedAt is sent (no decision uses it: null): $(f proofs/s1.lean addedAt)"
+[[ $(f statements/g1.lean blob) == null ]] || fail "a path removed before the full load is in the index"
+ls "$fx"/ws/.git/oma-added/"$(git --git-dir="$fx/origin.git" rev-parse main)" > /dev/null 2>&1 || fail "the full load did not use (build) the job's first-addition index"
+! grep -q '"gone"' "$MOCK_SITE/main_sync.bodies" || fail "gone sent"
 jq -e 'select(.reset == true and .base == null and .more == false and .seq == 1 and .expect == null and (.syncId | test("^[A-Za-z0-9_-]{8,64}$")))' "$MOCK_SITE/main_sync.log" > /dev/null || fail "the full load is not one reset call"
 tail -1 "$MOCK_SITE/main_sync.log" | jq -e --arg t "$(now_iso)" '.observedAt <= $t and .observedAt > "2026-01-01"' > /dev/null || fail "observedAt: $(tail -1 "$MOCK_SITE/main_sync.log")"
 ls "$fx"/ws/.git/oma-normlen.*.tsv > /dev/null 2>&1 || fail "no normLen cache"
@@ -116,11 +126,12 @@ tail -1 "$MOCK_SITE/main_sync.log" | jq -e --arg b "$main1" --arg c "$main2" '.b
 [[ $(f statements/s2.lean blob) == null ]] || fail "a removed statement is still in the index"
 [[ $(f proofs/s1.lean normLen) == $(plen proofs/s1.lean) ]] || fail "the replaced proof's normLen"
 [[ $(f proofs/s1.lean blob) == $(git -C "$fx/seed" rev-parse main:proofs/s1.lean) ]] || fail "the replaced proof's blob"
-[[ $(f proofs/s1.lean addedAt) == 2026-11-01T00:00:00Z ]] || fail "the replaced proof lost its first time: $(f proofs/s1.lean addedAt)"
-[[ $(f proofs/s3.lean addedAt) == 2026-11-04T00:00:00Z ]] || fail "the new proof's time: $(f proofs/s3.lean addedAt)"
+[[ $(f proofs/s1.lean addedAt) == null && $(f proofs/s3.lean addedAt) == null ]] || fail "proofs' addedAt: $(f proofs/s1.lean addedAt) $(f proofs/s3.lean addedAt)"
+# (a symlink become a file: the path's first addition, as the job's filed-early check reads it, the symlink's)
+[[ $(f statements/link.lean addedAt) == 2026-11-01T00:00:00Z ]] || fail "a symlink become a file: its addedAt $(f statements/link.lean addedAt)"
 [[ $(f proofs/s3.lean normLen) == $(plen proofs/s3.lean) ]] || fail "the new proof's normLen"
 [[ $(f statements/link.lean blob) == $(git -C "$fx/seed" rev-parse main:statements/link.lean) ]] || fail "a symlink become a file is not in the index"
-[[ $(f statements/g1.lean addedAt) == 2026-11-01T00:00:00Z ]] || fail "a path removed before the full load and added again lost its first time: $(f statements/g1.lean addedAt)"
+[[ $(f statements/g1.lean addedAt) == 2026-11-01T00:00:00Z ]] || fail "a path removed before the full load and added again: not its first first-parent addition: $(f statements/g1.lean addedAt)"
 
 # 3b. removed and added again across syncs, the dates going back: the first first-parent addition's time is kept
 git -C "$fx/seed" rm -q statements/s3.lean; commit 2026-11-05T00:00:00Z four
@@ -134,9 +145,13 @@ run
 main3=$(git --git-dir="$fx/origin.git" rev-parse main)
 # (a full load says the same: the first addition in first-parent order, from the whole history)
 cp "$MOCK_SITE/main_files.json" "$fx/expected.json"
-record "$main3" 2026-01-01T00:00:00Z "$main3" 2026-01-01T00:00:00Z   # (a stale sync in progress: taken over)
+record "$main3" 2026-01-01T00:00:00Z "$main3" 2026-01-01T00:00:00Z stale-sync-1 3   # (a stale sync in progress: taken over)
+n=$(calls); run
+[[ $(calls) == "$n" ]] && grep -q "left half-written: left to the next --main-sync run" "$fx/err" || fail "a claim run took a stale sync over: $(grep 'main index' "$fx/err")"
 runm
 grep -q "(full load" "$fx/err" || fail "a stale sync was not taken over: $(grep 'main index' "$fx/err")"
+jq -se 'map(select(.reset)) | last | .expectSync == {syncId: "stale-sync-1", seq: 3}' "$MOCK_SITE/main_sync.log" > /dev/null || fail "the takeover is not bound to the sync it read: $(tail -1 "$MOCK_SITE/main_sync.log")"
+git -C "$fx/ws" rev-parse -q --verify refs/batch/main-full-sync > /dev/null || fail "a stale sync taken over without fetching main again"
 cmp -s <(jq -S . "$fx/expected.json") <(jq -S . "$MOCK_SITE/main_files.json") ||
   fail "the full load's index differs from the deltas': $(diff <(jq -S . "$fx/expected.json") <(jq -S . "$MOCK_SITE/main_files.json") | head -5)"
 
@@ -172,7 +187,7 @@ rm -f "$MOCK_SITE/main_state_error"
 fake=0123456789012345678901234567890123456789
 record "$fake"; n=$(calls); runm
 [[ $(calls) == "$n" ]] && grep -q "not on main as fetched, and recent: left alone" "$fx/err" || fail "an unknown recent commit: $(grep 'main index' "$fx/err")"
-git -C "$fx/ws" rev-parse -q --verify refs/batch/main-sync > /dev/null || fail "main was not fetched again"
+git -C "$fx/ws" rev-parse -q --verify refs/batch/main-full-sync > /dev/null || fail "main was not fetched again"
 record "$fake" 2026-01-01T00:00:00Z; runm
 tail -1 "$MOCK_SITE/main_sync.log" | jq -e --arg x "$fake" '.reset == true and .expect == $x' > /dev/null && [[ $(jq -r .commit "$MOCK_SITE/main.json") == "$main3" ]] ||
   fail "an unknown stale commit: $(grep 'main index' "$fx/err") $(tail -1 "$MOCK_SITE/main_sync.log")"
@@ -196,8 +211,8 @@ tail -1 "$MOCK_SITE/main_sync.log" | jq -e --arg x "$side1" '.reset == true and 
 # the job reads the record again and sends from it
 record "$main3"; n=$(calls)
 WS="$fx/ws" BC="$fx/bc" ROOT="$fx/repo" bash -c '
-  source /dev/stdin <<< "$(sed -n "/^log() /p; /^token() {/,/^}/p; /^MS_DIR=/,/^main_sync_run()/p" "$0")"
-  G=(git -C "$WS"); SITE=$OMA_SITE; mkdir -p "$BC"; MAIN_OBSERVED=$(date +%s); ms_end=$(( $(date +%s) + 60 ))
+  source /dev/stdin <<< "$(sed -n "/^log() /p; /^token() {/,/^}/p; /^added_index() {/,/^}/p; /^MS_DIR=/,/^main_sync_run()/p" "$0")"
+  G=(git -C "$WS"); SITE=$OMA_SITE; mkdir -p "$BC"; MAIN_OBSERVED=$(date +%s); ms_end=$(( $(date +%s) + 60 )); MAIN_REF=refs/batch/main
   eval "orig_$(declare -f main_api)"
   main_api() {   # (the record moves to $2 just before the first chunk reaches the site)
     if [[ $1 == */chunks/0001.json && ! -e $BC/moved ]]; then
@@ -260,6 +275,93 @@ for out in [f"{oid} blob 100\n".encode() + b"x" * 10,          # truncated
 subprocess.Popen = lambda *a, **k: P(f"{oid} blob 3\nabc\n".encode())
 assert main_sync.read_blobs(sys.argv[2], [oid], None) == {oid: 3}
 EOF
+
+# 13b. a cache cut short (its last line without its newline) is not believed, and is published again whole; no
+# first-addition index (MAIN_SYNC_ADDED_INDEX unset): every addedAt null (unknown), never a guess
+printf '%s\t4242\n%s\t7' "$(printf 'e%.0s' {1..40})" "$b" > "$cache"; rm -rf "$fx/plan"
+python3 -I "$here/tools/main_sync.py" "$fx/full" "$c" - "$fx/plan" abcdefgh12 2026-11-07T00:00:00Z > /dev/null
+jq -e --argjson l "$(plen proofs/s1.lean)" '.added[] | select(.path == "proofs/s1.lean") | .normLen == $l' "$fx/plan/0001.json" > /dev/null ||
+  fail "a cache line cut short was believed: $(jq -c '.added[] | select(.path == "proofs/s1.lean")' "$fx/plan/0001.json")"
+[[ $(tail -c 1 "$cache" | od -An -c | tr -d ' ') == '\n' ]] && grep -q "^$b	$(plen proofs/s1.lean)$" "$cache" || fail "the cache was not published again whole: $(tail -c 80 "$cache")"
+[[ -z $(ls -A "$fx/full/.git" | grep '^\.oma-normlen') ]] || fail "a temporary cache file left behind"
+jq -e '[.added[] | select(.path | startswith("statements/")) | .addedAt] | length > 0 and all(. == null)' "$fx/plan/0001.json" > /dev/null ||
+  fail "addedAt with no first-addition index: not null"
+python3 -I - "$here/tools" "$fx/full" <<'EOF' || fail "the first-addition index as main_sync.py reads it"
+import os, sys, tempfile
+sys.path.insert(0, sys.argv[1]); import main_sync
+a, b = "a" * 40, "b" * 40
+fd, p = tempfile.mkstemp(); os.write(fd, f"statements/x.lean\t{a}\t1700000000\nstatements/y.lean\t{b}\t1700000001\nreductions/z.lean\t{a}\t17".encode()); os.close(fd)
+ix = main_sync.added_index(p, {b})   # (b: where a shallow history begins: maybe added earlier)
+assert ix == {"statements/x.lean": "2023-11-14T22:13:20Z", "statements/y.lean": None}, ix   # (a line cut short: not read)
+assert main_sync.added_index(p + ".none", set()) is None and main_sync.added_index(None, set()) is None
+EOF
+
+# 15. a path added and removed between two syncs (absent at both ends of that delta), added again later: its addedAt is
+# still its first first-parent addition (from the job's index of main's whole history, never the delta's interval)
+echo '{}' > "$MOCK_SITE/main.json"; runm
+echo "theorem z1 : True" > "$fx/seed/statements/z1.lean"; commit 2026-11-08T00:00:00Z z1-added
+git -C "$fx/seed" rm -q statements/z1.lean; commit 2026-11-09T00:00:00Z z1-removed
+run
+[[ $(f statements/z1.lean blob) == null ]] || fail "z1 (added and removed between syncs) in the index"
+echo "theorem z1 : True -- again" > "$fx/seed/statements/z1.lean"; commit 2026-11-10T00:00:00Z z1-again
+run
+[[ $(f statements/z1.lean addedAt) == 2026-11-08T00:00:00Z ]] || fail "added, removed between syncs, added again: addedAt $(f statements/z1.lean addedAt) (expected 2026-11-08)"
+
+# 16. a delta of more than 5 calls: left by a claim run to --main-sync, which sends it
+for i in 1 2 3 4 5 6 7 8 9 10 11; do echo "theorem m$i : True" > "$fx/seed/statements/many$i.lean"; done; commit 2026-11-11T00:00:00Z many
+n=$(calls); MAIN_SYNC_CHUNK=2 run
+[[ $(calls) == "$n" ]] && grep -q "a delta of 6 calls: left to the next --main-sync run" "$fx/err" || fail "a 6-call delta in a claim run: $(grep 'main index' "$fx/err")"
+MAIN_SYNC_CHUNK=2 runm
+grep -q "(from .*, 6 call(s))" "$fx/err" || fail "a 6-call delta in --main-sync: $(grep 'main index' "$fx/err")"
+
+# 17. normLen of a proof whose blob was not fetched (no time left for it: a sync of 30 s keeps its last 25 for the
+# calls): null, then read again by a later sync of the same main (main_state's unknownLens: a bounded backfill)
+echo "theorem p9 : True := by trivial" > "$fx/seed/proofs/p9.lean"; commit 2026-11-12T00:00:00Z p9
+SITE_MAIN_SYNC_SECONDS=30 run
+[[ $(f proofs/p9.lean blob) == $(git -C "$fx/seed" rev-parse main:proofs/p9.lean) && $(f proofs/p9.lean normLen) == null ]] ||
+  fail "a blob not fetched: $(jq -c '.["proofs/p9.lean"]' "$MOCK_SITE/main_files.json") $(grep 'main index' "$fx/err")"
+run
+[[ $(f proofs/p9.lean normLen) == $(plen proofs/p9.lean) ]] || fail "the unknown length not read again (main unchanged): $(f proofs/p9.lean normLen)"
+tail -1 "$MOCK_SITE/main_sync.log" | jq -e '.base == .commit and .added == 1 and .removed == 0' > /dev/null || fail "backfill: $(tail -1 "$MOCK_SITE/main_sync.log")"
+
+# 18. the whole sync of a claim run is bounded (SITE_MAIN_SYNC_SECONDS), and the claim then goes on: a slow site
+echo 30 > "$MOCK_SITE/main_state_delay"
+t0=$(date +%s); SITE_MAIN_SYNC_SECONDS=10 run; dt=$(( $(date +%s) - t0 ))
+rm -f "$MOCK_SITE/main_state_delay"
+(( dt <= 16 )) && grep -q "the site's queue is empty" "$fx/err" || fail "a slow site held the claim run ${dt}s: $(grep -v '^$' "$fx/err" | tail -3)"
+grep -q "record could not be read" "$fx/err" || fail "a slow site: $(grep 'main index' "$fx/err")"
+# ... and a token that never comes (the call ignoring its own time): stopped at the budget, nothing of it left running
+WS="$fx/ws" BC="$fx/bc2" ROOT="$fx/repo" bash -c '
+  source /dev/stdin <<< "$(sed -n "/^log() /p; /^added_index() {/,/^}/p; /^MS_DIR=/,/^main_sync_run()/p; /^tree_pids()/p; /^ms_bounded() {/,/^}/p" "$0")"
+  G=(git -C "$WS"); SITE=$OMA_SITE; mkdir -p "$BC"; MAIN_OBSERVED=$(date +%s); MAIN_REF=refs/batch/main
+  token() { command sleep 97; echo late; }
+  t0=$(date +%s); ms_bounded delta 12; echo "took $(( $(date +%s) - t0 ))" >&2' "$fx/repo/tools/site_batch.sh" 2> "$fx/err"
+dt=$(sed -n 's/^took //p' "$fx/err")
+[[ $dt =~ ^[0-9]+$ ]] && (( dt <= 13 )) && grep -q "ran out of its 12 s: stopped" "$fx/err" || fail "a token that never comes: $(cat "$fx/err")"
+sleep 0.5; ! pgrep -f "sleep 97" > /dev/null || fail "the stopped sync left a process running: $(pgrep -af 'sleep 97')"
+
+# 19. two shards across a rewrite of main, both commits in the clone: shard B published the rewritten main D; shard A,
+# whose fetch is older (C, before the rewrite), finds D "diverged": main is fetched again and D kept, never replaced
+cold=$(git --git-dir="$fx/origin.git" rev-parse main)
+git -C "$fx/seed" checkout -q -b rewrite main~1; echo "theorem rw : True" > "$fx/seed/statements/rw.lean"
+git -C "$fx/seed" add -A; GIT_COMMITTER_DATE=2026-11-13T00:00:00Z git -C "$fx/seed" commit -qm rewrite
+git -C "$fx/seed" push -q -f "file://$fx/origin.git" rewrite:main; git -C "$fx/seed" checkout -q main; git -C "$fx/seed" reset -q --hard rewrite
+D=$(git --git-dir="$fx/origin.git" rev-parse main)
+git -C "$fx/ws" fetch -q origin "+refs/heads/main:refs/shardb" 2> /dev/null   # (D in the clone, as shard B's sync left it)
+record "$D"; n=$(calls)
+shard_a() {   # main_sync full, as shard A with its older fetch C of main
+  WS="$fx/ws" BC="$fx/bc3" ROOT="$fx/repo" bash -c '
+    source /dev/stdin <<< "$(sed -n "/^log() /p; /^token() {/,/^}/p; /^added_index() {/,/^}/p; /^MS_DIR=/,/^main_sync_run()/p" "$0")"
+    G=(git -C "$WS"); SITE=$OMA_SITE; mkdir -p "$BC"; MAIN_OBSERVED=$(date +%s); ms_end=$(( $(date +%s) + 400 )); MAIN_REF=refs/batch/main-full
+    "${G[@]}" update-ref "$MAIN_REF" "$1"; "${G[@]}" update-ref -d "$MAIN_REF-sync"; main_sync full' "$fx/repo/tools/site_batch.sh" "$cold" 2> "$fx/err"
+}
+shard_a
+[[ $(jq -r .commit "$MOCK_SITE/main.json") == "$D" ]] || fail "a newer rewritten main replaced by an older fetch: $(jq -r .commit "$MOCK_SITE/main.json") (D $D)"
+! tail -n +$(( n + 1 )) "$MOCK_SITE/main_sync.log" | grep -q '"reset": true' || fail "a reset was sent over the newer index: $(grep 'main index' "$fx/err")"
+# (main cannot be fetched again: nothing replaces D either)
+git -C "$fx/ws" remote set-url origin "file://$fx/nowhere.git"; n=$(calls); shard_a
+git -C "$fx/ws" remote set-url origin "file://$fx/origin.git"
+[[ $(calls) == "$n" && $(jq -r .commit "$MOCK_SITE/main.json") == "$D" ]] || fail "D replaced with main not fetched again: $(grep 'main index' "$fx/err")"
 
 # 14. SITE_MAIN_SYNC=0: nothing sent
 record "$main1" 2026-01-01T00:00:00Z

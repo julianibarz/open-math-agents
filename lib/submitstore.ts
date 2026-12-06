@@ -89,13 +89,16 @@ export const SCHEMA = [
   // killed or timed out), counted by the claim that finds them (claim, sweepLapsed): n, and the latest. Not attempts.
   `CREATE TABLE IF NOT EXISTS sub_lapses (seq INTEGER PRIMARY KEY, n INTEGER NOT NULL, last_at TEXT NOT NULL)`,
   // The index of main (lib/mainindex.ts; kept by the batch job, tools/main_sync.py): every statements/, reductions/ and
-  // proofs/ *.lean file ever seen on main, its blob, its length for the shortest-proof rule (norm_len: tools/prooflen.py,
-  // null when the job could not read it) and added_at, when the first-parent commit that first added it reached main.
-  // load_gen: the full load (main_sync.load_gen) whose index holds it; any other value or NULL, not on main (a row kept
-  // only for its added_at: a path removed and added again keeps its first time). A full load begins a new load_gen, so
-  // emptying the index writes nothing (never a DELETE of every row in one statement).
-  `CREATE TABLE IF NOT EXISTS main_files (path TEXT PRIMARY KEY, blob TEXT NOT NULL, norm_len INTEGER, added_at TEXT NOT NULL,
+  // proofs/ *.lean file seen on main, its blob, its length for the shortest-proof rule (norm_len: tools/prooflen.py,
+  // null when the job could not read it) and added_at, when the first-parent commit that first added it reached main
+  // (from main's whole history, as the job's filed-early check reads it; NULL: unknown; proofs: NULL), written by
+  // every load that sends the row (never kept from an earlier one). load_gen: the full load (main_sync.load_gen) whose
+  // index holds it; any other value or NULL, not on main (left behind, never read). A full load begins a new load_gen,
+  // so emptying the index writes nothing (never a DELETE of every row in one statement).
+  `CREATE TABLE IF NOT EXISTS main_files (path TEXT PRIMARY KEY, blob TEXT NOT NULL, norm_len INTEGER, added_at TEXT,
      load_gen INTEGER) WITHOUT ROWID`,
+  // (the proofs whose length is unknown, for main_state's backfill list: read without a scan of the index)
+  `CREATE INDEX IF NOT EXISTS main_files_nolen ON main_files (load_gen, path) WHERE norm_len IS NULL AND path >= 'proofs/' AND path < 'proofs0'`,
   // the commit of main that main_files describes ('' while none: a full load in progress), when a sync last confirmed it
   // (synced_at) and when the job observed it on main (observed_at: freshness counts from it), gen (bumped by every
   // publish that may change the index and by every reset: lib/mainindex.ts MAIN_GEN_GUARD), load_gen (the full load
@@ -924,8 +927,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       const files = new Map<string, MainFile>();
       for (const r of res.slice(1)) {
         if (!Array.isArray(r?.results)) return null;
-        for (const x of r.results as { path: string; blob: string; norm_len: number | null; added_at: string }[]) {
-          files.set(x.path, { blob: x.blob, normLen: x.norm_len === null ? null : Number(x.norm_len), addedAt: x.added_at });
+        for (const x of r.results as { path: string; blob: string; norm_len: number | null; added_at: string | null }[]) {
+          files.set(x.path, { blob: x.blob, normLen: x.norm_len === null ? null : Number(x.norm_len), addedAt: x.added_at ?? null });
         }
       }
       return { commit: m.commit_sha, gen, observedAt: m.observed_at as string, files };
@@ -933,12 +936,22 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       return null;
     }
   }
+  /** Up to `limit` proofs of the current index whose norm_len is NULL (main_files_nolen: no scan of the index). */
+  async mainUnknownLens(limit: number): Promise<{ path: string; blob: string }[]> {
+    await this.init();
+    const r = await this.db.prepare(
+      `SELECT path, blob FROM main_files WHERE load_gen = (SELECT load_gen FROM main_sync WHERE k = 1) AND norm_len IS NULL
+         AND path >= 'proofs/' AND path < 'proofs0' ORDER BY path LIMIT ?`,
+    ).bind(Math.max(0, Math.min(1000, Math.floor(limit)))).all<{ path: string; blob: string }>();
+    return (r.results ?? []).map((x) => ({ path: x.path, blob: x.blob }));
+  }
   /**
    * One chunk of a sync (lib/mainindex.ts MainIndexStore.mainSync), in ONE transaction: whether it applies checked first
-   * (a row of sub_guard whose CHECK fails the transaction otherwise), then the record moved (a reset: a new gen and
-   * load_gen; the sync's id and this chunk's number), the removed paths out of the index, the added ones written, the
-   * gone ones' first additions kept, and on the last chunk the index published. A chunk that does not apply writes
-   * nothing: "ok" when it is one already applied (a retry: same syncId and seq), "base_mismatch" otherwise.
+   * (a row of sub_guard whose CHECK fails the transaction otherwise: it must apply and must not be already applied), then
+   * the record moved (a reset: a new gen and load_gen; the sync's id and this chunk's number), the removed paths out of
+   * the index, the added ones written (all of the row, added_at included), and on the last chunk the index published. A
+   * chunk that does not apply writes nothing: "ok" when it is one already applied (a retry: same syncId and seq),
+   * "base_mismatch" otherwise.
    */
   async mainSync(r: MainSyncRequest, now: Date): Promise<MainSyncResult> {
     await this.init();
@@ -946,17 +959,21 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     // (times stored as toISOString's, so they compare as strings; observed never after now: a clock ahead is not believed)
     const norm = (t: string) => new Date(Date.parse(t)).toISOString();
     const observed = norm(r.observedAt) < at ? norm(r.observedAt) : at;
-    const P = [r.commit, r.base ?? "", r.expect ?? "", r.syncId, r.seq, stale];
-    // ?1 commit, ?2 base ('' for a full load), ?3 expect ('' none), ?4 syncId, ?5 seq, ?6 stale (a pending_at before it)
+    const P = [r.commit, r.base ?? "", r.expect ?? "", r.syncId, r.seq, stale, r.expectSync?.syncId ?? "", r.expectSync?.seq ?? 0];
+    // ?1 commit, ?2 base ('' for a full load), ?3 expect ('' none), ?4 syncId, ?5 seq, ?6 stale (a pending_at before it),
+    // ?7 ?8 the stale sync the job read and takes over ('' and 0: none)
+    // (a takeover only of the very sync the job looked at, at the chunk it saw, still stale: never of one that moved on)
     const applies = r.reset
       ? `(NOT EXISTS (SELECT 1 FROM main_sync WHERE k = 1) OR EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND
-           ((pending IS NULL AND commit_sha = ?3) OR (pending IS NOT NULL AND pending_at < ?6))))`
+           ((pending IS NULL AND ?7 = '' AND commit_sha = ?3) OR (pending IS NOT NULL AND pending_at < ?6 AND ?7 <> '' AND sync_id = ?7 AND seq = ?8))))`
       : r.seq === 1
         ? `EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND pending IS NULL AND ?2 <> '' AND commit_sha = ?2)`
         : `EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND pending = ?1 AND sync_id = ?4 AND seq = ?5 - 1)`;
-    const all = "COALESCE(?1, ?2, ?3, ?4, ?5, ?6) IS NOT NULL";   // (every parameter named in each statement: D1 counts them)
+    const all = "COALESCE(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) IS NOT NULL";   // (every parameter named in each statement: D1 counts them)
     const applied = `EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND sync_id = ?4 AND seq = ?5 AND (pending = ?1 OR (pending IS NULL AND commit_sha = ?1)))`;
-    const stmts = [this.db.prepare(`INSERT OR REPLACE INTO sub_guard (id, ok) VALUES (3, (SELECT CASE WHEN ${applies} AND ${all} THEN 1 ELSE 0 END))`).bind(...P)];
+    // (a chunk already applied is never applied again, even where it would apply: a retried one-chunk sync of the commit
+    // it published, whose record is then its own base or expect, must not bump gen twice)
+    const stmts = [this.db.prepare(`INSERT OR REPLACE INTO sub_guard (id, ok) VALUES (3, (SELECT CASE WHEN ${applies} AND NOT ${applied} AND ${all} THEN 1 ELSE 0 END))`).bind(...P)];
     if (r.reset) {
       stmts.push(this.db.prepare("INSERT INTO main_sync (k, commit_sha, synced_at) VALUES (1, '', '') ON CONFLICT (k) DO NOTHING"));
       stmts.push(this.db.prepare(
@@ -972,24 +989,16 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       ).bind(JSON.stringify(r.removed)));
     }
     if (r.added.length) {
-      // (a delta keeps the first added_at the site knows for the path, held or removed earlier; a full load's is the job's,
-      // read from the whole first-parent history)
+      // (the whole row is the job's, added_at included: the oldest first-parent addition over main's whole history, or
+      // NULL, unknown; nothing kept from a row of an earlier or abandoned load)
       stmts.push(this.db.prepare(
         `INSERT INTO main_files (path, blob, norm_len, added_at, load_gen)
          SELECT json_extract(value, '$.path'), json_extract(value, '$.blob'), json_extract(value, '$.normLen'), json_extract(value, '$.addedAt'),
            (SELECT load_gen FROM main_sync WHERE k = 1)
          FROM json_each(?1) WHERE true
          ON CONFLICT (path) DO UPDATE SET blob = excluded.blob, norm_len = excluded.norm_len, load_gen = excluded.load_gen,
-           added_at = CASE WHEN ?2 = 1 THEN excluded.added_at ELSE main_files.added_at END`,
-      ).bind(JSON.stringify(r.added.map((e) => ({ path: e.path, blob: e.blob, normLen: e.normLen, addedAt: norm(e.addedAt) }))), r.base === null ? 1 : 0));
-    }
-    if (r.gone.length) {
-      stmts.push(this.db.prepare(
-        `INSERT INTO main_files (path, blob, norm_len, added_at, load_gen)
-         SELECT json_extract(value, '$.path'), '', NULL, json_extract(value, '$.addedAt'), NULL FROM json_each(?1) WHERE true
-         ON CONFLICT (path) DO UPDATE SET added_at = excluded.added_at
-           WHERE main_files.load_gen IS NOT (SELECT load_gen FROM main_sync WHERE k = 1)`,
-      ).bind(JSON.stringify(r.gone.map((g) => ({ path: g.path, addedAt: norm(g.addedAt) })))));
+           added_at = excluded.added_at`,
+      ).bind(JSON.stringify(r.added.map((e) => ({ path: e.path, blob: e.blob, normLen: e.normLen, addedAt: e.addedAt === null ? null : norm(e.addedAt) })))));
     }
     if (!r.more) {
       // published: an empty one-chunk sync of the commit recorded only confirms it (observed again), its gen kept

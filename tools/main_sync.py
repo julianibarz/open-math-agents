@@ -3,38 +3,45 @@
 commit it records (BASE) to main as fetched (COMMIT). tools/site_batch.sh (main_sync) runs it after its fetch of main
 and sends each chunk it writes through POST /api/queue {action: "main_sync"}, in order.
 
-  main_sync.py WS COMMIT BASE|- OUTDIR SYNC_ID OBSERVED_AT [EXPECT|-]
+  main_sync.py WS COMMIT BASE|- OUTDIR SYNC_ID OBSERVED_AT [EXPECT|- [EXPECT_SYNC EXPECT_SEQ]]
       -> OUTDIR/0001.json, 0002.json, ...: the bodies (no token), in order; prints their number.
          BASE "-": a full load (the first chunk begins a new index; EXPECT, the commit the job read as recorded, "-" for
-         none, is the site's precondition for it). SYNC_ID: this sync's id (every chunk carries it and its number, seq:
-         the site applies a chunk only after the one before it, and answers a chunk already applied "ok" again).
-         OBSERVED_AT: when the job observed COMMIT on main (its fetch), ISO UTC: the index's freshness counts from it.
+         none, is the site's precondition for it; EXPECT_SYNC EXPECT_SEQ, the stale sync in progress it takes over, as the
+         job read it: the site lets only that very sync be taken over). SYNC_ID: this sync's id (every chunk carries it
+         and its number, seq: the site applies a chunk only after the one before it, and answers a chunk already applied
+         "ok" again, applying it once). OBSERVED_AT: when the job observed COMMIT on main (its fetch), ISO UTC: the
+         index's freshness counts from it.
   MAIN_SYNC_DEADLINE (epoch seconds): no fetch of blobs is started after it, none runs past it (the files whose bytes
   are not read by then are sent with normLen null).
+  MAIN_SYNC_ADDED_INDEX: the batch job's first-addition index of COMMIT (tools/site_batch.sh added_index: "<path>\t<commit>
+  \t<epoch>" lines, the oldest first-parent addition of every statements/ and reductions/ path over main's whole
+  history); unset or unreadable: every addedAt is null (unknown).
+  MAIN_SYNC_BACKFILL (a delta only): "<path>\t<blob>" lines, proofs the site holds with normLen null (main_state's
+  unknownLens); those still on COMMIT with that blob whose length can now be read are sent again with it.
 
-The caller makes sure BASE is on COMMIT's first-parent chain (tools/site_batch.sh main_relation). From the trees and
-main's first-parent history, as the job's other checks read them (tools/site_batch.sh on_tree): in the job's blob-less
-clone, ls-tree and diff-tree on trees fetch nothing; no rename detection (it reads blobs).
+The caller makes sure BASE is on COMMIT's first-parent chain (tools/site_batch.sh main_relation). From the trees, as the
+job's other checks read them (tools/site_batch.sh on_tree): in the job's blob-less clone, ls-tree and diff-tree on trees
+fetch nothing (every read-only git call here runs with GIT_NO_LAZY_FETCH=1); no rename detection (it reads blobs).
   - the files: every regular file (mode 100644/100755, a blob: never a symlink or a submodule) statements/,
     reductions/, proofs/ <id>.lean on COMMIT (tools/site_batch.sh SUB_RE), the same predicate for a full load and a
     delta; a delta is `diff-tree -r --no-renames BASE COMMIT`: files new to the index (added, or a symlink become a
-    file) and changed ones are sent (upserts), those that left it removed
-  - added_at: the committer time of the first-parent commit that first added the path, oldest in first-parent order
-    (as reached_main and added_index in tools/site_batch.sh). In a full load, from the whole history; the paths added
-    once and no longer on COMMIT are sent too ("gone": the site keeps their first time, so a path removed and added again
-    keeps it). In a delta, a path new to the index gets the first addition in BASE..COMMIT, and the site keeps any
-    earlier time it knows for it (held, or removed earlier); a changed path is sent as 1970-01-01T00:00:00Z ("long
-    ago"), which the site never uses for a path it holds. One where the history cannot tell (an addition at the shallow
-    boundary of a shallow clone, or none found) is long ago too: a time that can only make a file look older, so
-    nothing using it ever finds a file filed before its prerequisite that was not.
+    file) and changed ones are sent (upserts, the whole row), those that left it removed
+  - addedAt (statements/ and reductions/): from MAIN_SYNC_ADDED_INDEX, for EVERY path sent, in a delta as in a full load
+    (never from the delta's own interval: a path added and removed between two syncs and added again keeps its first
+    time): the committer time of the oldest first-parent commit that added it, as the job's filed-early check reads it
+    (tools/site_batch.sh reached_main). Null (UNKNOWN: the site decides nothing on it) when the index is not there, does
+    not list the path, or that commit is where a shallow history begins. Proofs: null (no decision uses a proof's).
+    The site writes what each load sends; nothing is kept from an earlier load.
   - normLen: proofs/ only (the shortest-proof rule; tools/prooflen.py, the file read as batch_check.sh reads it), cached
-    by blob id in the clone (oma-normlen.<prooflen.py's hash>.tsv). The blobs not in the clone (a partial clone) are
-    found without fetching (rev-list --missing=print) and fetched in batches of MAIN_SYNC_FETCH_BATCH (1000) until
-    MAIN_SYNC_DEADLINE; a batch that fails is skipped. A blob that cannot be read (or reads short, or is not a blob)
-    is sent with normLen null: the site then refuses nothing on its length. Statements and reductions: null.
+    by blob id in the clone (oma-normlen.<prooflen.py's hash>.tsv, rewritten whole and atomically, a line without its
+    newline never believed). The blobs in the clone are found without fetching (rev-list --missing=print, bounded) and read and
+    cached first; the others (a partial clone) are fetched in batches of MAIN_SYNC_FETCH_BATCH (1000), each read and
+    cached as it arrives, each fetch at most 60 s, until MAIN_SYNC_DEADLINE or 3 failed batches in a row. A blob that
+    cannot be read (or reads short, or is not a blob) is sent with normLen null: the site then refuses nothing on its
+    length (and lists it in unknownLens, for a later backfill). Statements and reductions: null.
 Chunks: at most MAX entries (MAIN_SYNC_MAX is 2,000) and BYTES of JSON (the site reads at most 512,000 bytes a call).
 """
-import hashlib, io, json, os, re, subprocess, sys, threading, time
+import hashlib, io, json, os, re, subprocess, sys, tempfile, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import prooflen  # noqa: E402
@@ -42,16 +49,19 @@ import prooflen  # noqa: E402
 SUB_RE = re.compile(r"^(proofs|reductions|statements)/[A-Za-z0-9_.'-]+\.lean$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 DIRS = ["statements", "reductions", "proofs"]
-LONG_AGO = "1970-01-01T00:00:00Z"
 MAX = int(os.environ.get("MAIN_SYNC_CHUNK", "1500"))
 BYTES = int(os.environ.get("MAIN_SYNC_BYTES", "400000"))
 FETCH_BATCH = max(1, int(os.environ.get("MAIN_SYNC_FETCH_BATCH", "1000")))
+FETCH_MAX_S = 60          # one batch's fetch at most
+FETCH_FAILS_MAX = 3       # failed batches in a row: no more fetching
+BACKFILL_MAX = 500        # proofs of unknown normLen read again in one delta
 NO_LAZY = {"GIT_NO_LAZY_FETCH": "1"}   # (a missing object is an error, never fetched one by one)
 
 
-def git(ws, *args, inp=None, env=None, timeout=None):
+def git(ws, *args, inp=None, lazy=False, timeout=None):
+    """git in WS; read-only calls never fetch a missing object (GIT_NO_LAZY_FETCH) unless lazy (a fetch itself)."""
     return subprocess.run(["git", "-C", ws, *args], input=inp, capture_output=True, check=True, timeout=timeout,
-                          env={**os.environ, **(env or {})}).stdout
+                          env={**os.environ, **({} if lazy else NO_LAZY)}).stdout
 
 
 def iso(epoch):
@@ -81,22 +91,27 @@ def member(mode, typ, path):
     return typ == "blob" and mode.startswith("100") and bool(SUB_RE.match(path))
 
 
-def first_added(ws, rng):
-    """{path: (commit, epoch)}: the oldest first-parent commit in rng (a range or a commit) that added each path."""
-    out, c, t = {}, None, None
-    log = git(ws, "log", "--first-parent", "--diff-merges=first-parent", "--no-renames", "--diff-filter=A", "--name-only",
-              "--format=@%H %ct", *rng, "--", *DIRS)
-    for line in log.decode("utf-8", "replace").splitlines():
-        if line.startswith("@"):
-            c, t = line[1:].split(); continue
-        if line and c: out[line] = (c, int(t))   # newest first: the last one seen is the oldest
+def added_index(path, shallow):
+    """{path: ISO time or None} from the job's first-addition index (tools/site_batch.sh added_index); None: no index
+    (every addedAt unknown). A path whose first addition is where a shallow history begins: None (maybe earlier)."""
+    if not path: return None
+    out = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.endswith("\n"): break   # (a line cut short is not believed)
+                p = line[:-1].split("\t")
+                if len(p) != 3 or not SUB_RE.match(p[0]) or not SHA_RE.match(p[1]) or not p[2].isdigit(): continue
+                out[p[0]] = None if p[1] in shallow else iso(int(p[2]))
+    except OSError:
+        return None
     return out
 
 
-def files_of(ws, commit):
-    """{path: blob} of every file of the index on COMMIT."""
+def files_of(ws, commit, paths=None):
+    """{path: blob} of every file of the index on COMMIT (or of these paths only)."""
     out = {}
-    for line in git(ws, "ls-tree", "-r", "-z", commit, "--", *DIRS).decode("utf-8", "replace").split("\0"):
+    for line in git(ws, "ls-tree", "-r", "-z", commit, "--", *(paths or DIRS)).decode("utf-8", "replace").split("\0"):
         if not line: continue
         meta, path = line.split("\t", 1)
         mode, typ, oid = meta.split()
@@ -128,37 +143,69 @@ def cache_path(ws):
 
 
 def load_cache(path):
+    """{blob: normLen}; a line that does not end with its newline (a write cut short) is not believed."""
     out = {}
     try:
         with open(path) as f:
             for line in f:
-                p = line.rstrip("\n").split("\t")
+                if not line.endswith("\n"): break
+                p = line[:-1].split("\t")
                 if len(p) == 2 and SHA_RE.match(p[0]) and p[1].isdigit(): out[p[0]] = int(p[1])
     except OSError:
         pass
     return out
 
 
-def missing_of(ws, commit):
-    """The blobs under COMMIT's proofs/ that are not in the clone, found without fetching any (None: unknown)."""
+def save_cache(path, got):
+    """The cache with these lengths added, published whole (a temporary file renamed over it: never half-written)."""
+    if not got: return
     try:
-        tree = git(ws, "rev-parse", "--verify", "-q", commit + ":proofs", env=NO_LAZY).decode().strip()
+        merged = {**load_cache(path), **got}
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".oma-normlen.")
+        try:
+            with os.fdopen(fd, "w") as f: f.write("".join(f"{b}\t{n}\n" for b, n in sorted(merged.items())))
+            os.replace(tmp, path)
+        except BaseException:
+            try: os.unlink(tmp)
+            except OSError: pass
+            raise
+    except OSError:
+        pass
+
+
+def in_clone(ws, commit, blobs, end):
+    """(the blobs in the clone, the ones not in it): blobs of COMMIT's proofs/, the tree walked once with --missing=print
+    (no fetch, within FETCH_MAX_S and END). None when that fails. (Not `cat-file --batch-check`: with lazy fetches off, it
+    stops at the first blob a partial clone lacks instead of saying "missing".)"""
+    if not blobs: return [], []
+    t = left(end)
+    tm = min(FETCH_MAX_S, max(1, t)) if t is not None else FETCH_MAX_S
+    try:
+        tree = git(ws, "rev-parse", "--verify", "-q", commit + ":proofs", timeout=tm).decode().strip()
     except subprocess.CalledProcessError:
-        return set()   # (no proofs/)
-    try:
-        out = git(ws, "rev-list", "--objects", "--no-object-names", "--missing=print", "--no-walk", tree, env=NO_LAZY)
-    except (subprocess.CalledProcessError, OSError):
+        return [], list(blobs)   # (no proofs/: none of them is there)
+    except (subprocess.TimeoutExpired, OSError):
         return None
-    return {x[1:] for x in out.decode().split() if x.startswith("?")}
+    try:
+        out = git(ws, "rev-list", "--objects", "--no-object-names", "--missing=print", "--no-walk", tree, timeout=tm)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+        return None
+    missing = {x[1:] for x in out.decode().split() if x.startswith("?")}
+    return [b for b in blobs if b not in missing], [b for b in blobs if b in missing]
 
 
 def read_blobs(ws, want, end):
-    """{blob: normLen} of these blobs (all in the clone), each read checked: its id, a blob, its whole size and the
-    newline after it; at the first answer that is not that, the reading stops (the rest are left out: null)."""
+    """{blob: normLen} of these blobs, each read checked: its id, a blob, its whole size and the newline after it; one the
+    clone lacks is skipped; at the first answer that is not that, the reading stops (the rest are left out: null). Never
+    past END (the reading is killed then)."""
     out = {}
     if not want: return out
+    t = left(end)
+    if t is not None and t <= 0: return out
     p = subprocess.Popen(["git", "-C", ws, "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.DEVNULL, env={**os.environ, **NO_LAZY})
+    timer = threading.Timer(t, p.kill) if t is not None else None
+    if timer: timer.daemon = True; timer.start()
     def feed():   # (from a thread: written all at once, the two pipes would fill and wait on each other)
         try: p.stdin.write(("\n".join(want) + "\n").encode()); p.stdin.close()
         except (OSError, ValueError): pass
@@ -167,7 +214,8 @@ def read_blobs(ws, want, end):
         for oid in want:
             if end is not None and time.time() > end: break
             head = p.stdout.readline().split()
-            if len(head) != 3 or head[0].decode() != oid or head[1] != b"blob" or not head[2].isdigit(): break
+            if len(head) == 2 and head[0] == oid.encode() and head[1] == b"missing": continue
+            if len(head) != 3 or head[0] != oid.encode() or head[1] != b"blob" or not head[2].isdigit(): break
             size = int(head[2])
             data = p.stdout.read(size)
             if len(data) != size or p.stdout.read(1) != b"\n": break
@@ -175,6 +223,7 @@ def read_blobs(ws, want, end):
             text = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace").read()
             out[oid] = len(prooflen.strip(text))
     finally:
+        if timer: timer.cancel()
         try: p.stdout.close()
         except OSError: pass
         if p.poll() is None: p.kill()
@@ -183,102 +232,134 @@ def read_blobs(ws, want, end):
 
 
 def norm_lens(ws, commit, blobs, end=None):
-    """{blob: normLen} for these blobs (proofs/ on COMMIT); those that cannot be read in time are left out (null)."""
-    want = sorted(set(blobs))
+    """{blob: normLen} for these blobs (proofs/, in this order of priority); those that cannot be read in time are left
+    out (null). The cache first, then the blobs already in the clone (read and cached before any fetch), then the others
+    fetched a batch at a time, each batch read and cached as it arrives."""
+    want = list(dict.fromkeys(blobs))
     if not want: return {}
     cpath = cache_path(ws)
     cache = load_cache(cpath)
     out = {b: cache[b] for b in want if b in cache}
     need = [b for b in want if b not in out]
     if not need: return out
-    missing = missing_of(ws, commit)
-    if missing is None: return out   # (what is in the clone is not known: nothing read, nothing fetched)
-    absent = [b for b in need if b in missing]
+    seen = in_clone(ws, commit, need, end)
+    if seen is None: return out   # (what the clone holds is not known: nothing read, nothing fetched)
+    have, absent = seen
+    got = read_blobs(ws, have, end)
+    out.update(got); save_cache(cpath, got)
+    if not absent: return out
     try:
-        promisor = git(ws, "config", "--get", "remote.origin.promisor", env=None).strip() == b"true"
+        promisor = git(ws, "config", "--get", "remote.origin.promisor").strip() == b"true"
     except subprocess.CalledProcessError:
         promisor = False   # (unset: not a partial clone)
-    if absent and promisor:
-        # only the blobs not in the clone, in batches, while there is time (what git does for its own lazy fetches, in one
-        # request a batch); a batch that fails is skipped, the others go on
-        for i in range(0, len(absent), FETCH_BATCH):
-            t = left(end)
-            if t is not None and t < 5: break
-            try:
-                git(ws, "-c", "fetch.negotiationAlgorithm=noop", "fetch", "-q", "--no-tags", "--no-write-fetch-head",
-                    "--recurse-submodules=no", "--filter=blob:none", "--stdin", "origin",
-                    inp="\n".join(absent[i:i + FETCH_BATCH]).encode() + b"\n", timeout=None if t is None else max(1, t - 2))
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
-                continue
-        missing = missing_of(ws, commit)
-        if missing is None: missing = set(absent)
-    got = read_blobs(ws, [b for b in need if b not in missing], end)
-    out.update(got)
-    if got:
+    if not promisor: return out
+    # only the blobs not in the clone, in batches, while there is time (what git does for its own lazy fetches, in one
+    # request a batch); a batch that fails is skipped, three in a row end the fetching
+    fails = 0
+    for i in range(0, len(absent), FETCH_BATCH):
+        t = left(end)
+        if t is not None and t < 5: break
+        batch = absent[i:i + FETCH_BATCH]
         try:
-            with open(cpath, "a") as f: f.write("".join(f"{b}\t{n}\n" for b, n in sorted(got.items())))
-        except OSError:
-            pass
+            git(ws, "-c", "fetch.negotiationAlgorithm=noop", "fetch", "-q", "--no-tags", "--no-write-fetch-head",
+                "--recurse-submodules=no", "--filter=blob:none", "--stdin", "origin",
+                inp="\n".join(batch).encode() + b"\n", lazy=True,
+                timeout=min(FETCH_MAX_S, max(1, t - 2)) if t is not None else FETCH_MAX_S)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+            fails += 1
+            if fails >= FETCH_FAILS_MAX: break
+            continue
+        fails = 0
+        got = read_blobs(ws, batch, end)
+        out.update(got); save_cache(cpath, got)
     return out
 
 
-def plan(ws, commit, base, end=None):
+def read_backfill(path):
+    """[(path, blob)] of MAIN_SYNC_BACKFILL (proofs only, at most BACKFILL_MAX)."""
+    out = []
+    if not path: return out
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.endswith("\n"): break
+                p = line[:-1].split("\t")
+                if len(p) == 2 and p[0].startswith("proofs/") and SUB_RE.match(p[0]) and SHA_RE.match(p[1]): out.append((p[0], p[1]))
+                if len(out) >= BACKFILL_MAX: break
+    except OSError:
+        pass
+    return out
+
+
+def plan(ws, commit, base, end=None, index_file=None, backfill=()):
     commit = git(ws, "rev-parse", "--verify", commit + "^{commit}").decode().strip()
     shallow = shallow_commits(ws)
-    gone = []
+    first = added_index(index_file, shallow)
+    again = {}
     if base:
         base = git(ws, "rev-parse", "--verify", base + "^{commit}").decode().strip()
         new, changed, removed = delta(ws, base, commit)
-        firsts = first_added(ws, [f"{base}..{commit}"]) if new else {}
         files = {**new, **changed}
+        # (the backfill: proofs the site holds with no length, still there with the same blob, not sent anyway)
+        cand = [(p, b) for p, b in backfill if p not in files and p not in removed]
+        if cand:
+            on = {}
+            for i in range(0, len(cand), 200): on.update(files_of(ws, commit, [p for p, _ in cand[i:i + 200]]))
+            again = {p: b for p, b in cand if on.get(p) == b}
     else:
-        files, removed, changed = files_of(ws, commit), [], {}
-        firsts = first_added(ws, [commit])
-        for path in sorted(firsts):
-            if path in files or not SUB_RE.match(path): continue
-            c, t = firsts[path]
-            gone.append({"path": path, "addedAt": LONG_AGO if c in shallow else iso(t)})
-    lens = norm_lens(ws, commit, [b for p, b in files.items() if p.startswith("proofs/")], end)
+        files, removed = files_of(ws, commit), []
+    proofs = [b for p, b in sorted(files.items()) if p.startswith("proofs/")]
+    lens = norm_lens(ws, commit, proofs + sorted(set(again.values()) - set(proofs)), end)
     added = []
     for path in sorted(files):
-        c, t = firsts.get(path, (None, None))
-        if path in changed or c is None or c in shallow: at = LONG_AGO   # (see above: kept by the site / cannot tell)
-        else: at = iso(t)
         b = files[path]
+        at = None if first is None or path.startswith("proofs/") else first.get(path)
         added.append({"path": path, "blob": b, "normLen": lens.get(b) if path.startswith("proofs/") else None, "addedAt": at})
-    return commit, base, added, sorted(removed), gone
+    for path in sorted(again):
+        if again[path] in lens:
+            added.append({"path": path, "blob": again[path], "normLen": lens[again[path]], "addedAt": None})
+    return commit, base, added, sorted(removed)
 
 
-def chunks(commit, base, added, removed, gone=(), sync_id="", observed_at="", expect=None):
-    entries = [("removed", p) for p in removed] + [("added", e) for e in added] + [("gone", g) for g in gone]
-    out, cur, size = [], {"removed": [], "added": [], "gone": []}, 0
+def chunks(commit, base, added, removed, sync_id="", observed_at="", expect=None, expect_sync=None):
+    entries = [("removed", p) for p in removed] + [("added", e) for e in added]
+    out, cur, size = [], {"removed": [], "added": []}, 0
     for kind, e in entries:
         n = len(json.dumps(e)) + 1
-        if cur["removed"] or cur["added"] or cur["gone"]:
-            if len(cur["removed"]) + len(cur["added"]) + len(cur["gone"]) >= MAX or size + n > BYTES:
-                out.append(cur); cur, size = {"removed": [], "added": [], "gone": []}, 0
+        if cur["removed"] or cur["added"]:
+            if len(cur["removed"]) + len(cur["added"]) >= MAX or size + n > BYTES:
+                out.append(cur); cur, size = {"removed": [], "added": []}, 0
         cur[kind].append(e); size += n
     out.append(cur)   # (an empty delta is one empty chunk: it confirms the index as of now)
     bodies = []
     for i, c in enumerate(out):
         b = {"action": "main_sync", "commit": commit, "base": base, "syncId": sync_id, "seq": i + 1, "observedAt": observed_at,
              "added": c["added"], "removed": c["removed"], "reset": base is None and i == 0, "more": i < len(out) - 1}
-        if c["gone"]: b["gone"] = c["gone"]
-        if base is None and i == 0: b["expect"] = expect
+        if base is None and i == 0:
+            b["expect"] = expect
+            b["expectSync"] = expect_sync
         bodies.append(b)
     return bodies
 
 
 def main():
-    if len(sys.argv) not in (7, 8):
-        sys.exit("usage: main_sync.py WS COMMIT BASE|- OUTDIR SYNC_ID OBSERVED_AT [EXPECT|-]")
-    ws, commit, base, outdir, sync_id, observed = sys.argv[1:7]
-    expect = sys.argv[7] if len(sys.argv) == 8 and sys.argv[7] != "-" else None
+    a = sys.argv[1:]
+    if len(a) not in (6, 7, 9):
+        sys.exit("usage: main_sync.py WS COMMIT BASE|- OUTDIR SYNC_ID OBSERVED_AT [EXPECT|- [EXPECT_SYNC EXPECT_SEQ]]")
+    ws, commit, base, outdir, sync_id, observed = a[:6]
+    expect = a[6] if len(a) >= 7 and a[6] != "-" else None
+    expect_sync = None
+    if len(a) == 9 and a[7] != "-":
+        if not re.match(r"^[A-Za-z0-9_-]{8,64}$", a[7]) or not re.match(r"^[1-9][0-9]{0,8}$", a[8]):
+            sys.exit("EXPECT_SYNC EXPECT_SEQ: a sync id and its last chunk, or - -")
+        expect_sync = {"syncId": a[7], "seq": int(a[8])}
     if not re.match(r"^[A-Za-z0-9_-]{8,64}$", sync_id): sys.exit("SYNC_ID: 8 to 64 of A-Z a-z 0-9 _ -")
     if not re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", observed): sys.exit("OBSERVED_AT: YYYY-MM-DDTHH:MM:SSZ")
     if expect is not None and not SHA_RE.match(expect): sys.exit("EXPECT: 40 hex or -")
-    commit, base, added, removed, gone = plan(ws, commit, None if base == "-" else base, deadline())
-    bodies = chunks(commit, base, added, removed, gone, sync_id, observed, expect)
+    base = None if base == "-" else base
+    commit, base, added, removed = plan(ws, commit, base, deadline(), os.environ.get("MAIN_SYNC_ADDED_INDEX") or None,
+                                        read_backfill(os.environ.get("MAIN_SYNC_BACKFILL")) if base else ())
+    bodies = chunks(commit, base, added, removed, sync_id, observed, expect, expect_sync)
     os.makedirs(outdir, exist_ok=True)
     for i, b in enumerate(bodies, 1):
         with open(os.path.join(outdir, f"{i:04d}.json"), "w") as f: json.dump(b, f, separators=(",", ":"))

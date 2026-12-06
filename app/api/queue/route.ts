@@ -51,10 +51,11 @@ async function get(req: Request) {
  *   owed   {limit}: landed files whose credit is still owed (the sweep)
  *   release {seq}: a MAINTAINER's action (tools/site_batch.sh --release, run by batch-pr.yml's site_release input):
  *          the quarantined receipt (its submission's quarantined receipts) back to the queue; the receipts released
- *   main_state: the record of the site's index of main (lib/mainindex.ts), for the batch job's next sync: {ok, state};
- *          503 when it cannot be read (never an empty record: the job would send a full load)
- *   main_sync {commit, base, expect?, syncId, seq, observedAt, added: [{path, blob, normLen, addedAt}], removed: [path],
- *          gone?: [{path, addedAt}], reset?, more?}: one chunk of a sync of the site's index of main from base (the
+ *   main_state: the record of the site's index of main (lib/mainindex.ts), for the batch job's next sync: {ok, state}
+ *          (state.unknownLens: proofs whose normLen is unknown, for the job to read again); 503 when it cannot be read
+ *          (never an empty record: the job would send a full load)
+ *   main_sync {commit, base, expect?, expectSync?, syncId, seq, observedAt, added: [{path, blob, normLen, addedAt|null}],
+ *          removed: [path], reset?, more?}: one chunk of a sync of the site's index of main from base (the
  *          commit it records; null: a full load) to commit, at most MAIN_SYNC_MAX entries a call (more: further chunks
  *          follow); {ok, result: ok|base_mismatch, state} (tools/site_batch.sh main_sync, tools/main_sync.py)
  */

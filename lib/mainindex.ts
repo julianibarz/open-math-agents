@@ -1,6 +1,6 @@
 /**
  * The site's index of main (submit-time dedupe): every statements/, reductions/ and proofs/ *.lean file on main, with its
- * git blob id, its length for the shortest-proof rule (normLen, below) and when it first reached main. The batch job keeps
+ * git blob id, its length for the shortest-proof rule (normLen, below) and when it first reached main (addedAt). The batch job keeps
  * it (tools/main_sync.py, run by tools/site_batch.sh after its fetch of main) through POST /api/queue {action:
  * "main_sync"} (mainSyncAction) and reads the record through {action: "main_state"}; the store keeps it in D1
  * (lib/submitstore.ts main_files, main_sync).
@@ -25,8 +25,10 @@
 
 /** An index older than this (from when the job observed main) is not used (the Worker's MAIN_INDEX_MAX_AGE_MS overrides it). */
 export const MAIN_INDEX_MAX_AGE_MS = 30 * 60_000;
-/** Entries (added, removed and gone together) in one main_sync call: a full load (~106,000 files) is sent in chunks. */
+/** Entries (added and removed together) in one main_sync call: a full load (~106,000 files) is sent in chunks. */
 export const MAIN_SYNC_MAX = 2000;
+/** Proofs on main whose normLen the index does not know, listed to the job by main_state (it reads them again: a backfill). */
+export const MAIN_UNKNOWN_LENS_MAX = 500;
 /** A sync left half-written (a job that died between chunks) for this long may be replaced by a full load. */
 export const MAIN_SYNC_STALE_MS = 15 * 60_000;
 /** The paths the index holds: lib/submitcore.ts PATH_SHAPE_RE (not imported: this module stays importable alone). */
@@ -37,11 +39,16 @@ export const SYNC_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 /** The times the index takes: ISO 8601 UTC, seconds, optional milliseconds (stored as toISOString's, so they compare as strings). */
 export const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
 
-/** A file on main: its blob id, its normLen (null: not known) and when it first reached main (ISO). */
-export type MainFile = { blob: string; normLen: number | null; addedAt: string };
+/**
+ * A file on main: its blob id, its normLen (null: not known) and addedAt, when it first reached main (ISO): the time of the
+ * oldest first-parent commit of main's whole history that added the path, as the batch job's filed-early check reads it
+ * (tools/site_batch.sh added_index / reached_main). NULL: UNKNOWN (the job could not read that history: none built in
+ * time, a shallow history that may begin after the addition, a path it does not list). Nothing may refuse, reject or
+ * hold a file on an unknown addedAt. Every load writes the addedAt of every row it sends (never kept from an earlier
+ * load: a reset's history may differ). Proofs: always null (no decision uses a proof's addedAt).
+ */
+export type MainFile = { blob: string; normLen: number | null; addedAt: string | null };
 export type MainEntry = { path: string } & MainFile;
-/** A path no longer on main (or never on it at this commit) whose first addition is kept: provenance, never membership. */
-export type MainGone = { path: string; addedAt: string };
 /**
  * The index as recorded: the commit of main it describes, when the job observed that commit on main (freshness counts
  * from it), when a sync last confirmed it, and its generation (bumped whenever its contents may have changed).
@@ -64,6 +71,8 @@ export const MAIN_GEN_GUARD = "EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND p
 export type MainSyncState = {
   commit: string | null; syncedAt: string | null; observedAt: string | null; gen: number;
   pending: string | null; pendingAt: string | null; syncId: string | null; seq: number;
+  /** (main_state only) up to MAIN_UNKNOWN_LENS_MAX proofs of the index whose normLen is null: the job reads them again */
+  unknownLens?: { path: string; blob: string }[];
 };
 
 /** What reads the index (the door, the claim, the purge). Optional on lib/submitcore.ts SubmitStore: a store without it has none. */
@@ -83,26 +92,34 @@ export type MainSyncRequest = {
   base: string | null;
   /** a full load's first chunk: the record the job read (the commit it holds; null: none). Ignored otherwise. */
   expect: string | null;
+  /**
+   * a full load's first chunk taking over a stale sync in progress: the sync the job read (its syncId and its last chunk,
+   * seq). The takeover applies only while that very sync is still the one in progress, at that chunk, and stale.
+   * Null: no takeover (the record must have no sync in progress).
+   */
+  expectSync: { syncId: string; seq: number } | null;
   syncId: string; seq: number; reset: boolean; more: boolean;
   /** when the job observed `commit` on main (its fetch of main): the index's freshness counts from it */
   observedAt: string;
-  added: MainEntry[]; removed: string[]; gone: MainGone[];
+  added: MainEntry[]; removed: string[];
 };
 export type MainSyncResult = "ok" | "base_mismatch";
 export interface MainIndexStore extends MainIndexReader {
   /**
    * One chunk of a sync, in one transaction. Chunk 1 of a delta (base) applies when the record is `base` with no sync in
    * progress; chunk 1 of a full load (reset, base null) when there is no record, or the record is `expect` with no sync
-   * in progress, or the sync in progress is stale (MAIN_SYNC_STALE_MS since its last chunk): it begins a new generation
-   * and empties the index (membership; the first additions are kept). Chunk k > 1 applies only after chunk k - 1 of
-   * the same syncId. `removed` leave the index; `added` are written: in a delta a path the site knew (held or removed
-   * earlier) keeps its first addedAt, in a full load addedAt is the job's (the oldest first-parent addition, from the
-   * whole history); `gone` (full loads) records the first addition of paths not on main. The last chunk (more false)
-   * publishes the index: commit, observedAt (clamped to now), gen + 1 (unless an empty sync confirmed the same commit).
-   * A chunk already applied (same syncId and seq) is "ok" again, writing nothing. "base_mismatch": nothing written.
+   * in progress (expectSync null), or the sync in progress is the one in expectSync (same syncId, same last chunk) and
+   * stale (MAIN_SYNC_STALE_MS since its last chunk): it begins a new generation and empties the index (membership).
+   * Chunk k > 1 applies only after chunk k - 1 of the same syncId. `removed` leave the index; `added` are written whole,
+   * addedAt included (the job's, from main's whole first-parent history; null: unknown): nothing of a row is kept from
+   * an earlier load. The last chunk (more false) publishes the index: commit, observedAt (clamped to now), gen + 1
+   * (unless an empty sync confirmed the same commit). A chunk already applied (same syncId and seq) is "ok" again,
+   * writing nothing (never applied twice: no second gen bump). "base_mismatch": nothing written.
    */
   mainSync(r: MainSyncRequest, now: Date): Promise<MainSyncResult>;
   mainSyncState(): Promise<MainSyncState>;
+  /** Up to `limit` proofs of the index whose normLen is null (path, blob): main_state lists them for the job's backfill. */
+  mainUnknownLens?(limit: number): Promise<{ path: string; blob: string }[]>;
 }
 
 /** Whether a recorded index may be used at `now`: complete, no sync in progress, main observed within maxAgeMs (not in the future). */
@@ -205,8 +222,9 @@ function isoTime(v: unknown): string | null {
 }
 
 /**
- * Validates a main_sync body: {commit, base, expect?, syncId, seq, observedAt, added: [{path, blob, normLen, addedAt}],
- * removed: [path], gone?: [{path, addedAt}], reset?, more?}. Times are ISO UTC and stored as toISOString's.
+ * Validates a main_sync body: {commit, base, expect?, expectSync?: {syncId, seq}, syncId, seq, observedAt, added: [{path,
+ * blob, normLen, addedAt}], removed: [path], reset?, more?}. Times are ISO UTC and stored as toISOString's; addedAt may be
+ * null (unknown).
  */
 export function parseMainSync(b: Record<string, unknown>): MainSyncRequest | { error: string; hint: string } {
   const bad = (hint: string) => ({ error: "bad_request", hint });
@@ -214,6 +232,14 @@ export function parseMainSync(b: Record<string, unknown>): MainSyncRequest | { e
   const sha = (v: unknown) => v === null || v === undefined || (typeof v === "string" && SHA1_RE.test(v));
   if (!sha(b.base)) return bad("base: 40 hex or null");
   if (!sha(b.expect)) return bad("expect: 40 hex or null");
+  let expectSync: { syncId: string; seq: number } | null = null;
+  if (b.expectSync !== undefined && b.expectSync !== null) {
+    const x = b.expectSync as Record<string, unknown>;
+    if (typeof x !== "object" || typeof x.syncId !== "string" || !SYNC_ID_RE.test(x.syncId) || !Number.isSafeInteger(x.seq) || (x.seq as number) < 1) {
+      return bad("expectSync: {syncId, seq} of the sync in progress taken over, or null");
+    }
+    expectSync = { syncId: x.syncId, seq: x.seq as number };
+  }
   if (!bool(b.reset) || !bool(b.more)) return bad("reset, more: true or false");
   const base = (b.base as string | null | undefined) ?? null, expect = (b.expect as string | null | undefined) ?? null;
   const reset = b.reset === true, more = b.more === true;
@@ -223,10 +249,10 @@ export function parseMainSync(b: Record<string, unknown>): MainSyncRequest | { e
   if (reset !== (base === null && seq === 1)) return bad("reset: exactly the first chunk of a full load (base null)");
   const observedAt = isoTime(b.observedAt);
   if (!observedAt) return bad("observedAt: an ISO UTC time");
-  const addedIn = b.added ?? [], removedIn = b.removed ?? [], goneIn = b.gone ?? [];
-  if (!Array.isArray(addedIn) || !Array.isArray(removedIn) || !Array.isArray(goneIn)) return bad("added, removed, gone: arrays");
-  if (addedIn.length + removedIn.length + goneIn.length > MAIN_SYNC_MAX) return bad(`at most ${MAIN_SYNC_MAX} entries a call`);
-  if (goneIn.length && base !== null) return bad("gone: full loads only");
+  if (b.gone !== undefined) return bad("gone: no longer taken (every load sends each path's addedAt)");
+  const addedIn = b.added ?? [], removedIn = b.removed ?? [];
+  if (!Array.isArray(addedIn) || !Array.isArray(removedIn)) return bad("added, removed: arrays");
+  if (addedIn.length + removedIn.length > MAIN_SYNC_MAX) return bad(`at most ${MAIN_SYNC_MAX} entries a call`);
   const added: MainEntry[] = [];
   for (const x of addedIn) {
     const o = x as Record<string, unknown>;
@@ -234,22 +260,15 @@ export function parseMainSync(b: Record<string, unknown>): MainSyncRequest | { e
     if (typeof o.blob !== "string" || !SHA1_RE.test(o.blob)) return bad("added[].blob: 40 hex");
     const nl = o.normLen ?? null;
     if (!(nl === null || (Number.isSafeInteger(nl) && (nl as number) >= 0))) return bad("added[].normLen: a whole number or null");
-    const t = isoTime(o.addedAt);
-    if (!t) return bad("added[].addedAt: an ISO UTC time");
+    if (!("addedAt" in o)) return bad("added[].addedAt: an ISO UTC time or null (unknown)");
+    const t = o.addedAt === null ? null : isoTime(o.addedAt);
+    if (o.addedAt !== null && !t) return bad("added[].addedAt: an ISO UTC time or null (unknown)");
     added.push({ path: o.path, blob: o.blob, normLen: nl as number | null, addedAt: t });
   }
-  const gone: MainGone[] = [];
-  for (const x of goneIn) {
-    const o = x as Record<string, unknown>;
-    if (!o || typeof o !== "object" || typeof o.path !== "string" || !MAIN_PATH_RE.test(o.path)) return bad("gone[].path: proofs|reductions|statements/<id>.lean");
-    const t = isoTime(o.addedAt);
-    if (!t) return bad("gone[].addedAt: an ISO UTC time");
-    gone.push({ path: o.path, addedAt: t });
-  }
   if (!removedIn.every((p) => typeof p === "string" && MAIN_PATH_RE.test(p))) return bad("removed[]: proofs|reductions|statements/<id>.lean");
-  const paths = [...added.map((x) => x.path), ...(removedIn as string[]), ...gone.map((x) => x.path)];
+  const paths = [...added.map((x) => x.path), ...(removedIn as string[])];
   if (new Set(paths).size !== paths.length) return bad("a path at most once a call");
-  return { commit: b.commit, base, expect: reset ? expect : null, syncId: b.syncId, seq, reset, more, observedAt, added, removed: removedIn as string[], gone };
+  return { commit: b.commit, base, expect: reset ? expect : null, expectSync: reset ? expectSync : null, syncId: b.syncId, seq, reset, more, observedAt, added, removed: removedIn as string[] };
 }
 
 /** The answer to a main_sync call: {ok, result: ok|base_mismatch, state} (state: mainSyncState after it; null if unreadable). */
@@ -262,8 +281,14 @@ export async function mainSyncAction(store: MainIndexStore, b: Record<string, un
 }
 
 /** The answer to a main_state call (the job's read of the record, authenticated): {ok, state}; 503 when it cannot be read
- * (never an empty record: the job would take it for "no index" and send a full load). */
+ * (never an empty record: the job would take it for "no index" and send a full load). state.unknownLens: the proofs whose
+ * normLen is unknown (at most MAIN_UNKNOWN_LENS_MAX; left out when they cannot be read: only a backfill is missed). */
 export async function mainStateAction(store: MainIndexStore) {
-  try { return { status: 200, body: { ok: true, state: await store.mainSyncState() } }; }
+  let state: MainSyncState;
+  try { state = await store.mainSyncState(); }
   catch { return { status: 503, body: { ok: false, error: "unavailable" } }; }
+  if (state.commit && !state.pending && typeof store.mainUnknownLens === "function") {
+    try { state = { ...state, unknownLens: await store.mainUnknownLens(MAIN_UNKNOWN_LENS_MAX) }; } catch { /* (no backfill this time) */ }
+  }
+  return { status: 200, body: { ok: true, state } };
 }

@@ -54,10 +54,11 @@ die() { log "$1"; exit "${2:-1}"; }
 qstate=$(curl -sS -m 20 "$SITE/api/queue" 2>/dev/null) || qstate=""
 live=$(jq -r '.live // false' <<< "$qstate" 2>/dev/null) || live=false
 [[ $live == true ]] || { log "the site is not live: nothing to take"; exit 0; }
-token() {
+token() {  # [$1: seconds at most, 30]
   if [[ -n ${SITE_OIDC:-} ]]; then printf '%s' "$SITE_OIDC"; return; fi
   [[ -n ${ACTIONS_ID_TOKEN_REQUEST_URL:-} ]] || return 1
-  curl -sS -m 30 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=lefttosolve.com" | jq -er '.value'
+  local m=${1:-30}; [[ $m =~ ^[0-9]+$ ]] && (( m >= 1 )) || m=1
+  curl -sS -m "$m" -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=lefttosolve.com" | jq -er '.value'
 }
 token > /dev/null || die "no OIDC token: the site would refuse the job"
 # A fresh token for every call: GitHub's tokens last minutes, and a claim's checks can take an hour.
@@ -83,41 +84,103 @@ if [[ ${1:-} == --release ]]; then
 fi
 auth=()
 [[ -n ${GH_TOKEN:-} ]] && auth=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)")
+# --main-sync (tools/batch_pr.sh runs it in the background, never waited for by a claim): one at a time on a checkout
+# (a lock in its git dir: a second one leaves it to the first), main fetched into its own ref (refs/batch/main-full: a
+# claim's fetch of refs/batch/main never waits on it or fails on its lock), within SITE_MAIN_SYNC_FETCH_SECONDS (300)
+MAIN_REF=refs/batch/main; fetch_t=()
+if [[ ${1:-} == --main-sync ]]; then
+  [[ ${SITE_MAIN_SYNC:-1} != 0 ]] || exit 0
+  MAIN_REF=refs/batch/main-full
+  lk=$("${G[@]}" rev-parse --git-path oma-main-sync.lock 2>/dev/null) || die "main index: no git dir"
+  [[ $lk == /* ]] || lk="$WS/$lk"
+  exec 9> "$lk" || die "main index: cannot open its lock"
+  flock -n 9 || { log "main index: another --main-sync runs on this checkout: left to it"; exit 0; }
+  t=${SITE_MAIN_SYNC_FETCH_SECONDS:-300}; [[ $t =~ ^[1-9][0-9]*$ ]] || t=300
+  fetch_t=(timeout -k 5 "$t")
+fi
 MAIN_OBSERVED=$(date -u +%s)   # (main is at least as new as this once fetched: the index's observedAt, lib/mainindex.ts)
-"${G[@]}" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" || die "cannot fetch main"
+"${fetch_t[@]}" "${G[@]}" fetch -q --no-tags origin "+refs/heads/main:$MAIN_REF" || die "cannot fetch main"
+
+# --- the first addition of each statement and reduction on main ------------------------------------------------------
+# added_index [<commit> [<end>]]: prints the path of the index of <commit> (default START, the claim's main) ("<path>\t
+# <commit>\t<epoch>", the first addition of each statements/ and reductions/ file), kept in the checkout
+# ($WS/.git/oma-added/<commit>) for later runs on the same runner: one of them scans only the first-parent commits
+# since a kept index whose commit is on <commit>'s first-parent chain (main's earlier tips are). The same index, for the
+# claim's filed-early check (reached_main, below) and for the site's index of main (its addedAt, main_sync below).
+# Fails when it cannot be built (then, without <end>, $BC/added.failed: not tried again in this run); with <end> (epoch
+# seconds) every git call ends by then (failing: not marked, a claim may still build it).
+added_index() {
+  local at=${1:-${START:-}} end=${2:-} dir out base k tmp s T=() ch="$BC/added.chain.$BASHPID"   # (a file of this call's own)
+  [[ $at =~ ^[0-9a-f]{40}$ ]] || return 1
+  if [[ -n $end ]]; then s=$(( end - $(date +%s) )); (( s >= 2 )) || return 1; T=(timeout -k 2 "$s")
+  else [[ -e $BC/added.failed ]] && return 1; fi
+  dir=$("${G[@]}" rev-parse --git-path oma-added 2>/dev/null) || return 1
+  [[ $dir == /* ]] || dir="$WS/$dir"
+  out="$dir/$at"
+  [[ -s $out ]] && { printf '%s\n' "$out"; return 0; }
+  mkdir -p "$dir" && "${T[@]}" "${G[@]}" rev-list --first-parent "$at" > "$ch" 2>/dev/null ||
+    { rm -f "$ch"; [[ -n $end ]] || : > "$BC/added.failed"; return 1; }
+  base=""
+  for k in $(ls -t "$dir" 2>/dev/null | grep -xE '[0-9a-f]{40}' | head -20); do
+    grep -qxF "$k" "$ch" && [[ -s $dir/$k ]] && { base=$k; break; }
+  done
+  rm -f "$ch"
+  tmp=$(mktemp "$dir/.scan.XXXXXX") || { [[ -n $end ]] || : > "$BC/added.failed"; return 1; }
+  # newest first, then the kept index (older): the last line for a path is its oldest addition
+  if { "${T[@]}" "${G[@]}" log --first-parent --no-renames --diff-filter=A --name-only --format='@%H %ct' "$at" ${base:+"^$base"} -- statements reductions |
+         awk '/^@/ { c = substr($1, 2); t = $2; next } NF { print $0 "\t" c "\t" t }' &&
+       { [[ -z $base ]] || cat "$dir/$base"; }; } | awk -F'\t' 'NF == 3 { l[$1] = $0 } END { for (p in l) print l[p] }' > "$tmp" &&
+     [[ -s $tmp ]] && mv -f "$tmp" "$out"; then
+    ls -t "$dir" | grep -xE '[0-9a-f]{40}' | tail -n +6 | while read -r k; do rm -f "${dir:?}/${k:?}"; done   # the 5 newest kept
+    printf '%s\n' "$out"; return 0
+  fi
+  rm -f "$tmp"; [[ -n $end ]] || : > "$BC/added.failed"; return 1
+}
 
 # --- the site's index of main (lib/mainindex.ts) ----------------------------------------------------------------------
 # After the fetch of main, the site's index is brought to it (tools/main_sync.py: what changed since the commit the site
 # records, from the trees), so the site can refuse at its door the files main has already (already on main, a proof not
 # shorter) and purge them from the queue. Never in the way of a claim, and FAIL OPEN: a failure is logged, and the site,
 # with no fresh index, refuses nothing by it.
-#   - a claim run (before its claim): a delta or a confirmation only, all of it (the record read, the plan, every call)
-#     within SITE_MAIN_SYNC_SECONDS (60), and only when that and a claim's checks still fit before SITE_DEADLINE
-#   - --main-sync (tools/batch_pr.sh, with the sweeps; never a claim): a full load too, when the site records no index,
-#     one left half-written (MAIN_SYNC_STALE minutes, 15), or one the job cannot build on, within
-#     SITE_MAIN_SYNC_FULL_SECONDS (1500) and before SITE_DEADLINE; never begun with less than SITE_MAIN_SYNC_FULL_MIN (300) s
+#   - a claim run (before its claim): a delta or a confirmation only, the whole of it (the record read, the token, the
+#     plan, every call and retry) in its own processes, stopped at the end of SITE_MAIN_SYNC_SECONDS (60) whatever it
+#     is doing (ms_bounded), and only when that and a claim's checks still fit before SITE_DEADLINE (checked again
+#     after it). A delta of more than 5 calls, or one whose calls no longer fit (8 s each), is left to --main-sync.
+#   - --main-sync (tools/batch_pr.sh, in the background, never a claim): a full load too, when the site records no
+#     index, one left half-written (MAIN_SYNC_STALE minutes, 15), or one the job cannot build on, within
+#     SITE_MAIN_SYNC_FULL_SECONDS (1500) and before SITE_DEADLINE, stopped at its end the same way; never begun with less
+#     than SITE_MAIN_SYNC_FULL_MIN (300) s, nor its first call sent without 3 s a call and 30 more left.
 # The record is read through the authenticated main_state action, after the fetch: unreadable is "nothing sent", never
 # "no index". The site's commit R and main's C: R = C, a confirmation; R on C's first-parent chain, a delta from R; R
-# an ancestor of C otherwise, or main rewritten (neither is the other's ancestor, in a full clone), a full load to C;
-# C an ancestor of R (the site's is newer), nothing. R not in the clone: main fetched again once (a bounded fetch) and
+# an ancestor of C otherwise, a full load to C; neither the other's ancestor (main rewritten, in a full clone): main
+# fetched again (bounded) and the relation read again before any full load replaces R (R may be the newer main another
+# shard synced); C an ancestor of R (the site's is newer), nothing. R not in the clone: main fetched again once and
 # looked at again; still not there, a full load only if the site's index is stale anyway (MAIN_INDEX_MAX_AGE minutes,
-# 30). Any relation that cannot be read (a git error, a timeout: no lazy fetch is ever made, GIT_NO_LAZY_FETCH) is
-# nothing sent: never a full load to an older commit. A full load is sent with the record it replaces (expect): the
-# site refuses it if the record moved meanwhile. A first chunk refused (base_mismatch: another job synced) reads the
-# record again, up to 3 times. Every chunk carries the sync's id and its number: sent again after a lost answer, the
-# site answers "ok" without applying it twice. Another job's sync in progress (pending, its last chunk within
-# MAIN_SYNC_STALE minutes): left to it. SITE_MAIN_SYNC=0: no sync.
+# 30; an unreadable age: left alone). Any relation that cannot be read (a git error, a timeout: no lazy fetch is ever
+# made, GIT_NO_LAZY_FETCH) is nothing sent: never a full load to an older commit. A full load is sent with the record
+# it replaces (expect): the site refuses it if the record moved meanwhile. Another job's sync in progress (pending, its
+# last chunk within MAIN_SYNC_STALE minutes): left to it; a stale one is taken over only by --main-sync, after main is
+# fetched again and found not older than it, and bound to that very sync (its id and last chunk, expectSync). A first
+# chunk refused (base_mismatch: another job synced) reads the record again, up to 3 times. Every chunk carries the
+# sync's id and its number: sent again after a lost answer, the site answers "ok" without applying it twice.
+# addedAt: from added_index of C (the claim's own filed-early index, built or extended within the time; none in time:
+# addedAt null, unknown, which the site never decides on). The proofs the site lists with an unknown normLen
+# (main_state unknownLens) are read again in a delta (a bounded backfill). SITE_MAIN_SYNC=0: no sync.
 MS_DIR="$BC/main_sync"; ms_end=0
 ms_secs() { local s=$(( ms_end - $(date +%s) )); (( s > ${1:-60} )) && s=${1:-60}; (( s >= 2 )) && echo "$s"; }   # a step's time
 mgit() { local s; s=$(ms_secs 60) || return 124; GIT_NO_LAZY_FETCH=1 timeout -k 5 "$s" "${G[@]}" "$@"; }
 main_api() {  # $1: a file holding the body (no token); prints the answer; tried until answered (HTTP 200) or ms_end
-  local f=$1 t s code="" ao="$MS_DIR/api.out"
+  local f=$1 t s code="" ao="$MS_DIR/api.out" oidc
   for t in 1 2 3; do
     s=$(ms_secs 60) && (( s >= 5 )) || break
-    code=$( (OIDC=$(token) || exit 1; export OIDC; jq -c '. + {oidc: env.OIDC}' "$f") |
-      curl -sS -m "$s" -o "$ao" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary @- "$SITE/api/queue" 2>/dev/null) || code=000
-    [[ $code == 200 ]] && { cat "$ao"; rm -f "$ao"; return 0; }
-    [[ $code == 4[0-9][0-9] ]] && break   # (refused: the same body again changes nothing)
+    # (the token first, in the time left: never a call sent without one)
+    if oidc=$(token $(( s > 30 ? 30 : s - 2 ))) && [[ -n $oidc ]] && s=$(ms_secs 60) && (( s >= 3 )); then
+      code=$(OIDC="$oidc" jq -c '. + {oidc: env.OIDC}' "$f" |
+        curl -sS -m "$s" -o "$ao" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary @- "$SITE/api/queue" 2>/dev/null) || code=000
+      [[ $code == 200 ]] && { cat "$ao"; rm -f "$ao"; return 0; }
+      [[ $code == 4[0-9][0-9] ]] && break   # (refused: the same body again changes nothing)
+    else code="no token"; fi
+    (( t < 3 )) && s=$(ms_secs 60) && (( s >= 2 * t + 5 )) || break
     sleep $(( 2 * t ))
   done
   log "main index: the site answered HTTP ${code:-nothing}: $(head -c 200 "$ao" 2>/dev/null)"; rm -f "$ao"; return 1
@@ -125,16 +188,17 @@ main_api() {  # $1: a file holding the body (no token); prints the answer; tried
 # main_relation <R> <C>: same | fp (R on C's first-parent chain) | ancestor (R an ancestor of C, not on that chain) |
 # newer (C an ancestor of R) | diverged (neither, in a full clone) | absent (R not in the clone) | unknown
 main_relation() {
-  local R=$1 C=$2 rc x
+  local R=$1 C=$2 rc x x1
   [[ $R == "$C" ]] && { echo same; return; }
   mgit cat-file -e "$R^{commit}" 2> /dev/null; rc=$?
   (( rc == 0 )) || { (( rc == 128 || rc == 1 )) && echo absent || echo unknown; return; }
   mgit merge-base --is-ancestor "$R" "$C" 2> /dev/null; rc=$?
   if (( rc == 0 )); then
-    # (the oldest commit of R..C on C's first-parent chain has R for its first parent)
+    # (the oldest commit of R..C on C's first-parent chain has R for its first parent; a root there, R is not on it)
     x=$(mgit rev-list --first-parent "$R..$C" 2> /dev/null | tail -n 1) && [[ $x =~ ^[0-9a-f]{40}$ ]] || { echo unknown; return; }
-    x=$(mgit rev-parse --verify -q "$x^1" 2> /dev/null) || { echo unknown; return; }
-    [[ $x == "$R" ]] && echo fp || echo ancestor
+    if x1=$(mgit rev-parse --verify -q "$x^1" 2> /dev/null); then [[ $x1 == "$R" ]] && echo fp || echo ancestor
+    elif [[ $(mgit rev-list --parents -n 1 "$x" 2> /dev/null) == "$x" ]]; then echo ancestor
+    else echo unknown; fi
   elif (( rc == 1 )); then
     mgit merge-base --is-ancestor "$C" "$R" 2> /dev/null; rc=$?
     if (( rc == 0 )); then echo newer
@@ -142,44 +206,65 @@ main_relation() {
     else echo unknown; fi   # (a shallow clone cannot prove that neither is the other's ancestor)
   else echo unknown; fi
 }
+# main fetched again (bounded) into its own ref: C and obs (main_sync's) are then that fetch's
+ms_refetch() {
+  local s; s=$(date -u +%s); fetched=1
+  mgit fetch -q --no-tags origin "+refs/heads/main:$MAIN_REF-sync" 2> /dev/null && C=$("${G[@]}" rev-parse --verify -q "$MAIN_REF-sync") || return 1
+  obs=$s
+}
 main_sync() {  # $1: delta (a claim run: never a full load) | full (--main-sync)
-  local mode=$1 round st R P PA OBS pa C obs rel base expect n k ans res sid s fetched=0 f full_min
+  local mode=$1 round st R P PA OBS SID SSEQ pa C obs rel base expect esync eseq n k ans res sid s fetched=0 f full_min idx bf
   full_min=${SITE_MAIN_SYNC_FULL_MIN:-300}; [[ $full_min =~ ^[0-9]+$ ]] || full_min=300
-  rm -rf "$MS_DIR"; mkdir -p "$MS_DIR" || return 1
-  C=$("${G[@]}" rev-parse --verify -q refs/batch/main) || return 1; obs=$MAIN_OBSERVED
+  rm -rf "${MS_DIR:?}"; mkdir -p "$MS_DIR" || return 1
+  C=$("${G[@]}" rev-parse --verify -q "$MAIN_REF") || return 1; obs=$MAIN_OBSERVED
   printf '{"action":"main_state"}' > "$MS_DIR/state.json"
   for round in 1 2 3; do
     st=$(main_api "$MS_DIR/state.json") && jq -e '.ok == true and (.state | type == "object")' <<< "$st" > /dev/null 2>&1 ||
       { log "main index: the site's record could not be read: nothing sent"; return 1; }
     R=$(jq -r '.state.commit // ""' <<< "$st"); P=$(jq -r '.state.pending // ""' <<< "$st")
     PA=$(jq -r '.state.pendingAt // ""' <<< "$st"); OBS=$(jq -r '.state.observedAt // ""' <<< "$st")
+    SID=$(jq -r '.state.syncId // ""' <<< "$st"); SSEQ=$(jq -r '.state.seq // 0' <<< "$st")
     [[ ( -z $R || $R =~ ^[0-9a-f]{40}$ ) && ( -z $P || $P =~ ^[0-9a-f]{40}$ ) ]] ||
       { log "main index: the site's record is not readable: nothing sent"; return 1; }
-    base=""; expect=-
+    bf="$MS_DIR/backfill.tsv"
+    jq -r '.state.unknownLens // [] | .[] | select((.path | type == "string") and (.blob | type == "string")) | "\(.path)\t\(.blob)"' <<< "$st" > "$bf" 2> /dev/null || : > "$bf"
+    base=""; expect=-; esync=-; eseq=-
     if [[ -n $P ]]; then
       [[ -n $PA ]] && pa=$(date -u -d "$PA" +%s 2> /dev/null) ||
         { log "main index: a sync to ${P:0:12} in progress, of unreadable age: left alone"; return 0; }
       if (( $(date +%s) - pa < ${MAIN_SYNC_STALE:-15} * 60 )); then
         log "main index: another job's sync to ${P:0:12} is in progress"; return 0
       fi
-      base=-; expect=${R:--}   # a sync left half-written: a full load (the site lets one take a stale one over)
+      [[ $SID =~ ^[A-Za-z0-9_-]{8,64}$ && $SSEQ =~ ^[1-9][0-9]{0,8}$ ]] ||
+        { log "main index: a sync to ${P:0:12} left half-written, not identified: left alone"; return 0; }
+      [[ $mode == full ]] || { log "main index: a sync to ${P:0:12} left half-written: left to the next --main-sync run"; return 0; }
+      # (taken over only for a main at least as new as the one it was going to: fetched again, and looked at)
+      (( fetched )) || ms_refetch || { log "main index: main could not be fetched again: the stale sync left alone"; return 1; }
+      rel=$(main_relation "$P" "$C")
+      case $rel in
+        same|fp|ancestor|diverged|absent) ;;
+        newer) log "main index: the stale sync's ${P:0:12} is newer than main as fetched: left alone"; return 0 ;;
+        *) log "main index: how the stale sync's ${P:0:12} and main's ${C:0:12} relate could not be read: nothing sent"; return 1 ;;
+      esac
+      base=-; expect=${R:--}; esync=$SID; eseq=$SSEQ   # (the site lets only that very sync, still stale, be taken over)
     elif [[ -z $R ]]; then base=-
     else
       rel=$(main_relation "$R" "$C")
-      if [[ $rel == absent && $fetched == 0 ]]; then
-        # the site's commit is not in the clone (a newer main than this fetch?): main fetched again, once, and looked at again
-        fetched=1; s=$(date -u +%s)
-        if mgit fetch -q --no-tags origin "+refs/heads/main:refs/batch/main-sync" 2> /dev/null &&
-           C=$("${G[@]}" rev-parse --verify -q refs/batch/main-sync); then obs=$s; rel=$(main_relation "$R" "$C")
-        else rel=unknown; fi
+      if [[ $rel == absent || ( $rel == diverged && $mode == full ) ]] && (( ! fetched )); then
+        # the site's commit is not in the clone (a newer main than this fetch?), or not on main as fetched (another
+        # shard's newer main, after a rewrite?): main fetched again, once, and looked at again before anything replaces it
+        if ms_refetch; then rel=$(main_relation "$R" "$C"); else rel=unknown; fi
       fi
       case $rel in
         same|fp) base=$R ;;
         ancestor|diverged) base=-; expect=$R ;;
         newer) log "main index: the site's (${R:0:12}) is newer than this fetch"; return 0 ;;
         absent)
-          if [[ -n $OBS ]] && s=$(date -u -d "$OBS" +%s 2> /dev/null) && (( $(date +%s) - s < ${MAIN_INDEX_MAX_AGE:-30} * 60 )); then
-            log "main index: the site's commit ${R:0:12} is not on main as fetched, and recent: left alone"; return 0
+          if [[ -n $OBS ]]; then
+            s=$(date -u -d "$OBS" +%s 2> /dev/null) || { log "main index: the site's commit ${R:0:12} is not on main as fetched, of unreadable age: left alone"; return 0; }
+            if (( $(date +%s) - s < ${MAIN_INDEX_MAX_AGE:-30} * 60 )); then
+              log "main index: the site's commit ${R:0:12} is not on main as fetched, and recent: left alone"; return 0
+            fi
           fi
           base=-; expect=$R ;;
         *) log "main index: how the site's ${R:0:12} and main's ${C:0:12} relate could not be read: nothing sent"; return 1 ;;
@@ -189,16 +274,32 @@ main_sync() {  # $1: delta (a claim run: never a full load) | full (--main-sync)
       [[ $mode == full ]] || { log "main index: a full load is needed: left to the next --main-sync run"; return 0; }
       (( ms_end - $(date +%s) >= full_min )) || { log "main index: a full load is needed, and no time for one in this run"; return 0; }
     fi
+    # the first additions (addedAt): the job's own index of C, built or extended in the time it may take (a full load:
+    # half of it; a delta: all but 25 s, and only when statements or reductions changed); none: addedAt unknown (null)
+    idx=""; s=$(( ms_end - $(date +%s) ))
+    if [[ $base == - ]] || [[ -n $(mgit diff-tree -r --name-only --no-renames "$base" "$C" -- statements reductions 2> /dev/null | head -n 1) ]]; then
+      if [[ $base == - ]]; then s=$(( s / 2 )); else s=$(( s - 25 )); fi
+      idx=$(added_index "$C" $(( $(date +%s) + s ))) || { idx=""; log "main index: no first-addition index of ${C:0:12} in time: addedAt sent as unknown"; }
+    fi
     sid="m$(date -u +%Y%m%d%H%M%S)$RANDOM$RANDOM"
     s=$(ms_secs 100000) || { log "main index: out of time"; return 1; }
-    rm -rf "$MS_DIR/chunks"
-    # (the blobs' fetches stop halfway for a full load, 20 s before the end for a delta: the calls have the rest)
-    f=$(( s - 20 )); [[ $base == - ]] && f=$(( s / 2 ))
-    n=$(MAIN_SYNC_DEADLINE=$(( $(date +%s) + f )) timeout -k 10 "$s" \
-        python3 -I "$ROOT/tools/main_sync.py" "$WS" "$C" "$base" "$MS_DIR/chunks" "$sid" "$(date -u -d "@$obs" +%Y-%m-%dT%H:%M:%SZ)" "$expect") ||
+    rm -rf "${MS_DIR:?}/chunks"
+    # (the blobs' fetches stop halfway for a full load, 25 s before the end for a delta: the calls have the rest)
+    f=$(( s - 25 )); (( f < 0 )) && f=0; [[ $base == - ]] && f=$(( s / 2 ))
+    n=$(MAIN_SYNC_DEADLINE=$(( $(date +%s) + f )) MAIN_SYNC_ADDED_INDEX="$idx" MAIN_SYNC_BACKFILL="$bf" timeout -k 10 "$s" \
+        python3 -I "$ROOT/tools/main_sync.py" "$WS" "$C" "$base" "$MS_DIR/chunks" "$sid" "$(date -u -d "@$obs" +%Y-%m-%dT%H:%M:%SZ)" "$expect" "$esync" "$eseq") ||
       { log "main index: the sync could not be planned in time"; return 1; }
     [[ $n =~ ^[1-9][0-9]{0,5}$ && $(find "$MS_DIR/chunks" -maxdepth 1 -name '*.json' | wc -l) == "$n" ]] ||
       { log "main index: the plan is not readable: nothing sent"; return 1; }
+    # (calls begun only when they can all end in time: a sync cut short leaves the site's index pending, unusable,
+    # until it is stale and taken over by a full load)
+    s=$(( ms_end - $(date +%s) ))
+    if [[ $base == - ]]; then
+      (( s >= n * 3 + 30 )) || { log "main index: no time left to send a full load of $n calls: nothing sent"; return 0; }
+    elif (( n > 1 )); then
+      if [[ $mode == delta ]] && (( n > 5 )); then log "main index: a delta of $n calls: left to the next --main-sync run"; return 0; fi
+      (( s >= n * 8 + 10 )) || { log "main index: no time left to send $n calls: nothing sent"; return 0; }
+    fi
     for (( k = 1; k <= n; k++ )); do
       f="$MS_DIR/chunks/$(printf '%04d' "$k").json"
       ans=$(main_api "$f") || { log "main index: chunk $k of $n not answered: the sync stops there (taken over once stale)"; return 1; }
@@ -212,14 +313,31 @@ main_sync() {  # $1: delta (a claim run: never a full load) | full (--main-sync)
   done
   log "main index: the site's record moved three times meanwhile; next run"; return 1
 }
-main_sync_run() { local rc; main_sync "$@"; rc=$?; rm -rf "$MS_DIR"; return $rc; }
+main_sync_run() { local rc; main_sync "$@"; rc=$?; rm -rf "${MS_DIR:?}"; return $rc; }
+# ms_bounded <mode> <seconds>: main_sync_run in a process of its own, with that budget (its own deadline 4 s before the
+# end), and stopped whatever it is doing at the end (TERM to it and every process under it, KILL 2 s later): a slow token,
+# a slow site, a retry or a git call that ignores its timeout cannot hold the caller past it
+tree_pids() { local c; echo "$1"; for c in $(ps -o pid= --ppid "$1" 2>/dev/null); do tree_pids "$c"; done; }
+ms_bounded() {
+  local mode=$1 b=$2 end pid rc pids k
+  end=$(( $(date +%s) + b ))
+  ( ms_end=$(( end - 4 )); main_sync_run "$mode" ) & pid=$!
+  while kill -0 "$pid" 2> /dev/null && (( $(date +%s) < end - 2 )); do command sleep 0.2; done
+  if kill -0 "$pid" 2> /dev/null; then
+    log "main index: the sync ran out of its ${b} s: stopped"
+    pids=$(tree_pids "$pid"); kill -TERM $pids 2> /dev/null
+    for (( k = 0; k < 20; k++ )); do kill -0 "$pid" 2> /dev/null || break; command sleep 0.1; done
+    kill -KILL $pids 2> /dev/null
+  fi
+  wait "$pid"; rc=$?
+  rm -rf "${MS_DIR:?}"; return $rc
+}
 if [[ ${1:-} == --main-sync ]]; then
-  [[ ${SITE_MAIN_SYNC:-1} != 0 ]] || exit 0
   b=${SITE_MAIN_SYNC_FULL_SECONDS:-1500}; [[ $b =~ ^[0-9]+$ ]] || b=1500
-  ms_end=$(( $(date +%s) + b ))
   d=${SITE_DEADLINE:-0}; [[ $d =~ ^[0-9]+$ ]] || d=0
-  (( d == 0 || d >= ms_end )) || ms_end=$d
-  main_sync_run full; exit 0
+  (( d == 0 || d >= $(date +%s) + b )) || b=$(( d - $(date +%s) ))
+  (( b > 4 )) || { log "main index: no time for a sync before the deadline"; exit 0; }
+  ms_bounded full "$b"; exit 0
 fi
 
 # --- credit (both modes) ---------------------------------------------------------------------------------------------
@@ -326,8 +444,9 @@ renewal_stop() {
 time_left "$check_max" || { log "the run's deadline is too near for a claim's checks: nothing claimed"; exit 0; }
 if [[ ${SITE_MAIN_SYNC:-1} != 0 ]]; then   # the site's index of main (above): a delta, before the claim, in its budget
   b=${SITE_MAIN_SYNC_SECONDS:-60}; [[ $b =~ ^[0-9]+$ ]] || b=60
-  if (( b > 0 )) && time_left $(( check_max + b )); then ms_end=$(( $(date +%s) + b )); main_sync_run delta || true
+  if (( b > 0 )) && time_left $(( check_max + b )); then ms_bounded delta "$b" || true
   else log "main index: no time for a sync before this claim's checks"; fi
+  time_left "$check_max" || { log "the run's deadline is too near for a claim's checks: nothing claimed"; exit 0; }
 fi
 rm -f "$BC/renewal.stop"
 trap renewal_stop EXIT
@@ -477,33 +596,7 @@ done
 # first-parent commits each scan took ~16 s, so a claim with many new proofs spent most of its time here, before its
 # filing-order checks, even when every file was then deferred (4 Dec). Same answer: the oldest first-parent commit
 # that added the file. Any other path, or an index that cannot be built: one scan of that file, as before.
-# added_index: prints the index for START ("<path>\t<commit>\t<epoch>", the first addition of each file), kept in the
-# checkout ($WS/.git/oma-added/<START>) for later claims on the same runner: one of them scans only the first-parent
-# commits since a kept index whose commit is on START's first-parent chain (main's earlier tips are). Fails when it
-# cannot be built (then $BC/added.failed: not tried again in this run).
-added_index() {
-  local dir out base k tmp
-  [[ -e $BC/added.failed ]] && return 1
-  dir=$("${G[@]}" rev-parse --git-path oma-added 2>/dev/null) || return 1
-  [[ $dir == /* ]] || dir="$WS/$dir"
-  out="$dir/$START"
-  [[ -s $out ]] && { printf '%s\n' "$out"; return 0; }
-  mkdir -p "$dir" && "${G[@]}" rev-list --first-parent "$START" > "$BC/added.chain" 2>/dev/null || { : > "$BC/added.failed"; return 1; }
-  base=""
-  for k in $(ls -t "$dir" 2>/dev/null | grep -xE '[0-9a-f]{40}' | head -20); do
-    grep -qxF "$k" "$BC/added.chain" && [[ -s $dir/$k ]] && { base=$k; break; }
-  done
-  tmp=$(mktemp "$dir/.scan.XXXXXX") || { : > "$BC/added.failed"; return 1; }
-  # newest first, then the kept index (older): the last line for a path is its oldest addition
-  if { "${G[@]}" log --first-parent --no-renames --diff-filter=A --name-only --format='@%H %ct' "$START" ${base:+"^$base"} -- statements reductions |
-         awk '/^@/ { c = substr($1, 2); t = $2; next } NF { print $0 "\t" c "\t" t }' &&
-       { [[ -z $base ]] || cat "$dir/$base"; }; } | awk -F'\t' 'NF == 3 { l[$1] = $0 } END { for (p in l) print l[p] }' > "$tmp" &&
-     [[ -s $tmp ]] && mv -f "$tmp" "$out"; then
-    ls -t "$dir" | grep -xE '[0-9a-f]{40}' | tail -n +6 | while read -r k; do rm -f "$dir/$k"; done   # the 5 newest kept
-    printf '%s\n' "$out"; return 0
-  fi
-  rm -f "$tmp"; : > "$BC/added.failed"; return 1
-}
+# (added_index: above, with the site's index of main, which reads the same index)
 reached_main() {
   local line c t shallow idx
   if [[ $1 == statements/* || $1 == reductions/* ]] && idx=$(added_index); then
