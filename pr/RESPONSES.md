@@ -488,3 +488,97 @@ not cancel").
   events, nonce ok.
 - `bash -n`: clean. `shellcheck -S warning`: `tools/site_batch.sh` the same findings as round 3 (identical list; all
   present at b90113a); `tools/site_batch_remote.sh` and the test: 0.
+
+## Round 5 (Antigravity: LGTM; Codex: CHANGES, two majors)
+
+R = `tools/site_batch_remote.sh`, S = `tools/site_batch.sh`, M = `tests/mock_leanfast.py`, T = `tests/test_site_batch_remote.sh`
+(case numbers). Off mode is unchanged: the only line touched in S is the `rm -f` of the claim's working files (S:216),
+which already ran in both modes and now also names `remote.pending`; `tests/test_site_batch.sh` covers off mode. Each
+round-5 case (T53-T61) was also run against the round-4 head (90415964e, with the new mock and test): 11 checks fail
+there, in every case but T59 (see the T59 note below).
+
+**Major 1. A pending POST was dropped before its batch was safely found (Codex).** Fixed.
+- A `client_batch_id` now leaves `$BC/remote.pending` only when (a) its batch id was validated and registered in
+  `remote.batches` (R:338, in `r_submit` after `RB`/`remote.batches` are written; R:262 in `r_recover`), or (b) the
+  server refused that POST outright, so it made nothing (`r_refused`, R:233). The gateway was checked for (b)
+  (lts-api `main.rs` `post_batch` and `create_batch`): 400 and 413 depend only on the body (validation, JSON, body
+  size), so every try of the same body gets them; a 429 comes after the `client_batch_id` lookup found no batch
+  (`main.rs:556-575`), so none exists; a 401 refuses that request only, so it counts as "no batch" only when it
+  answers the id's only POST (`t == 0` in `r_post`). Every other answer keeps the entry: no answer, a cut, a 5xx, any
+  other 4xx, and a 200/202 without a usable batch id.
+- `r_post` (R:195) no longer ends the entry on any status below 500 (it never sees the batch registered); it adds
+  the entry once per id (a 429's resend of the same id does not add a second line).
+- `r_submit` 200/202 without a batch id (R:332): logged as an error, the files are the server's doing (`r_infra`, as
+  before), and the entry stays, so `r_recover` finds the batch and cancels it.
+- `r_recover <budget>` (R:247): up to 3 POSTs per entry, each cut at 15 s, all within a fixed budget of its own: 15 s
+  at the end of `remote_checks`, 30 s at the exit (`r_exit` -> `r_cancel_all 30`, R:663). A 401 is never taken as "no
+  batch" here (an earlier try may have made one). An unresolved entry is kept for the exit's tries. Whatever is still
+  pending after them is logged at the exit, one line per id: "error: whether the checking server made a batch for
+  <id> is not known (...): not cancelled; a lease (<n> s) ends its queued jobs, not running ones". `r_exit` and the
+  open-batches log line now say what Codex pointed out: lts-api's lease expiry (`expire_leases`, main.rs:662-690)
+  cancels queued jobs only.
+- M: `dup503` (a repeated id answers 503), `made503` (the batch is made, then a 503), `noid` (202 without a batch id).
+- T53: the POST's answer comes after `WAIT_MAX=3` and the recovery POSTs at the end of the checks get 503 three
+  times: the entry stays, the exit's recovery finds `b_N` and cancels it (5 POSTs of one id, a DELETE, no
+  "not known" line). Round 4: one recovery POST, entry dropped, no DELETE. With 503 every time: the exit logs the id as
+  unresolved, at most 7 POSTs, no DELETE.
+- T54: (a) a 202 without a batch id: the file deferred ("the checking server's answer had no batch"), its batch found
+  and cancelled (round 4: never cancelled); (b) the first try makes the batch and answers 503, the retry gets 401
+  (twice: `tools/leanfast.py` signs again once): the files deferred (HTTP 401), the batch found and cancelled (round
+  4: the 401 ended the entry, nothing cancelled).
+- T14 updated: a server that answers 503 to every POST now sees 9 POSTs of one id (3 in the run, 3 at the end of the
+  checks, 3 at the exit), then the id is logged as unresolved (round 4: 4, then dropped).
+- T45 updated: a POST that hangs 30 s is cut at `WAIT_MAX=4`, then tried for 15 s at the end and 30 s at the exit;
+  the run's bound in the test goes from 35 s to 65 s.
+
+**Major 2. The deadline's tail was not fully protected (Codex).** Fixed.
+- `r_budget` (R:95) cuts at `deadline - r_tail` (and `r_until`), not at the deadline. So every request through `r_lf`
+  stops before the tail: the POST, the capacity call, `r_reconcile`, the events long-polls, and `r_env_ok`'s fetch
+  (R:378, `r_budget 60`). `r_tail` is 0 until `remote_checks` sets it, so the pre-claim capacity call in S is still cut
+  at the deadline alone. The cancels and `r_recover` keep their own fixed budgets.
+- `r_poll` (R:563): the wait it asks for is at most `rest - 2`, where `rest` is now this tail-aware budget, and the
+  call is cut at the same budget by `r_lf`, so a long-poll gets no time past it (the separate deadline-tail line is
+  gone, folded into `r_budget`).
+- The admission (`r_try + r_tail` before the deadline) is checked again in `r_submit` right before the POST, after the
+  capacity call (R:320). If it fails, the files left go back with "the run's deadline is too near to send it to the
+  checking server" (keeping their place, exit 7 if nothing was checked), as at the top of the loop.
+- M: `capdelays` (one delay per capacity call). T55: 72 s left, `TRY_TIMEOUT=60`, `TAIL=5`, the second capacity call
+  takes 20 s: no POST, the file goes back, exit 7 (round 4: POSTed and landed). T56: events requests that hang, a
+  deadline 80 s away, `TAIL=15`: the cancel comes at most 12 s before the deadline (round 4: at the deadline).
+- T50 updated: its hanging long-polls are now cut at the tail's start, so the loop reaches the waiting statement once
+  more before the tail and sends it back as "the run's deadline is too near to send it" instead of "the run's
+  deadline came before it was sent". Both are `keep_place` with no try used, and the case's point holds: its proof
+  goes back with it, and nothing is left to check here. The test accepts either wording.
+
+**Antigravity nits.** All fixed.
+- `remote.pending` is removed at the start with `remote.batches` and `remote.done` (S:216). T57: an entry left by an
+  earlier run is never POSTed (round 4: `r_recover` POSTed `cold-r1-p1`).
+- `r_try` and `r_tail` get values when R is sourced (R:91), so `r_post` and `r_recover` are safe under `set -u` even
+  before `remote_checks` (`r_recover` also uses `${r_try:-1800}`, `${r_lease:-900}`). This only guards: with the
+  pending file removed at the start, no entry can exist before `remote_checks`, so no case can trigger it.
+- `r_poll` dead zone (R:573): a poll runs whenever at least 2 s are left, asking for a wait of `rest - 2` (down to 0)
+  instead of sleeping through the last 1-4 s; under 2 s it pauses to the end. T58: with a straggler that never comes
+  in time, events requests go on until 2 s before `WAIT_MAX=14` (round 4: none in the last 4 s; the round-4 run
+  above: the last one 5 s before the end).
+- The error spin (R:588): after an events error the pause is `r_budget 5`, i.e. 5 s or what is left of the wait,
+  instead of no pause at all once fewer than 5 s were left. T59: `eventsdown` with `WAIT_MAX=12`: at most 5 events
+  requests. Note: round 4 spun only when an error came in the second in which exactly 5 s were left, which depends on
+  where the run's start falls within a second. So T59 passes at round 4 in most runs; it guards the bound but does
+  not reliably show the old spin.
+- `r_nap` (R:620) sleeps to `r_until`, not one second past it. T60 (a `sleep` wrapper logs every pause): with no
+  room and `ROOM_SECONDS=600`, no pause ends at or after the wait's end + 1 s (round 4: the pause ended 1 s after it).
+- Land mode, a POST cut at the wait's end: its files were reported as "the checking server had no room for it within
+  Ns". `r_submit` marks a cut part's files (`RCUT`, R:327), and the exit routing (R:732) reports them as "the
+  checking server did not answer the POST that sent it within the Ns wait" (still `r_infra`). T61: `land`, the POST's
+  answer comes after `WAIT_MAX=3`: the new wording, and its batch found and cancelled (round 4: "had no room").
+
+### Round 5 tests and checks
+
+- `tests/test_site_batch_remote.sh`: 230 checks (214 in round 4), all passed (T1-T61). Round-4 head with the new mock
+  and test: the round-5 cases fail 11 checks (T53 x2, T54 x2, T55 x2, T56, T57, T58, T60, T61); T59 passes there (note
+  above).
+- `tests/test_site_batch.sh`: all pass except the same two "tree-less sweep" checks that fail at b90113a here (git
+  2.43, lazy fetching). `tests/test_site_lane.sh`, `tests/test_batch_pr.sh`: all passed. `tests/test_leanfast_sign.py`:
+  sign, events, nonce ok.
+- `bash -n`: clean. `shellcheck -S warning`: `tools/site_batch.sh` the same findings as round 4 (identical list, all
+  present at b90113a); `tools/site_batch_remote.sh` and the test: 0.
