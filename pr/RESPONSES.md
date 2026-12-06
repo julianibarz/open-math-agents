@@ -380,3 +380,111 @@ to send anything → exit 7, no POST (before: 6); a file whose content cannot be
   events, nonce ok.
 - `bash -n`: clean. `shellcheck -S warning`: `tools/site_batch.sh` 7 findings, all present at b90113a (b90113a has 8:
   `MERGED` is now used through the sourced file); `tools/site_batch_remote.sh` and the test: 0.
+
+## Round 4 (Codex, Antigravity: CHANGES; one blocker)
+
+R = `tools/site_batch_remote.sh`, S = `tools/site_batch.sh`, L = `tools/leanfast.py`, M = `tests/mock_leanfast.py`,
+T = `tests/test_site_batch_remote.sh` (case numbers). Off mode (no `SITE_REMOTE_WAVES=1`) is unchanged: every line
+touched in S is behind `REMOTE` (the trap order and the pre-claim capacity call); `tests/test_site_batch.sh` covers it.
+Each round-4 case (T46-T52) was also run against the round-3 head (bb405a3e7, with the new mock): all seven fail there
+(15 failed checks).
+
+**1. BLOCKER: mutable server environment (Codex).** Fixed on the site side; the rest is a server dependency.
+- `land` lands a server accept only when its result carries `env_pinned: true` (R:411 `r_pinned`, R:413-440): the field
+  lts-check will add once it compiles against an immutable per-commit snapshot named by `env_commit`. Without it the
+  accept is checked on the runner (`LOCAL`, the official check), as in `check` mode, and logged ("does not say its
+  environment was pinned"). The full landing condition is now: `land`, a new file, its prerequisite in the claim landed,
+  parity (`r_parity`), `env_pinned`; then the env rules (`r_env_ok`) and, at landing, the blob rule (`r_ctx_same`).
+- Rejections: mirrored from `check` mode, as asked. `check` mode takes a server rejection (and a Lean timeout that
+  counts) as final when `r_env_ok` passes (env_commit a commit of main containing the commit the file was sent on) and
+  `r_ctx_rej` passes (each prerequisite at env_commit is the one meant; the file's own path as on START). That is
+  unchanged and now the same in both modes, with or without `env_pinned` (documented in R's header and at `r_pinned`).
+  Residual risk, stated in PR-BODY: on an unpinned server a rejection can come from a context that was briefly
+  different (a statement added and reverted mid-check); it then costs the author a resubmission, never a wrong landing.
+- PR-BODY "Rollout" step 3: `land` needs the parity build **and** `env_pinned` results; "Known limits" updated.
+- T46: `land`, results without `env_pinned`: both files checked on the runner (2 local checks) and landed from there
+  (round 3: landed with no local check); with `env_pinned` and parity: landed, 0 local checks; an unpinned rejection is
+  still final.
+
+**2. Wait/request budget (both).** Fixed.
+- `r_budget` (R:88) is the time left (deadline; `r_until` while waiting). `r_lf` (R:98) no longer grants 5 s after it:
+  once the budget is spent no call is made (exit 126); a call the budget cut short exits 125. Only the cancels have a
+  budget of their own (finding 6) and `r_recover` (finding 4).
+- `r_poll` (R:525) checks `r_until`, the loss limit and the deadline tail before every batch and stops; a long-poll's
+  wait is min(20, or 5 with several batches open; time left − 2), none under 3 s (then it pauses to the end of the
+  wait instead of spinning). A long-poll the budget cut (125/126)
+  ends the pass and is not added to `r_silent`; only the server's own non-answers are.
+- The POST after a capacity call: `r_submit` re-checks `r_until` between `r_cap` and the POST; the POST goes through
+  `r_lf`. A POST the budget cut or never sent (125/126, R:186-217) means "not sent, the wait is over" (`r_unsent`):
+  `r_submit` returns 3 and the main loop ends the wait, so the files are routed as unsent (check: checked here; land:
+  `r_infra`), not as a server failure; its pending entry stays for `r_recover`.
+- `r_env_ok`'s fetch (R:342) is cut at min(60 s, the time left), and skipped once that is spent.
+- `remote_checks` (R:656, R:668): the wait ends at `now >= r_until` (was `> r_wait`), and the loop never enters
+  `r_poll` or `r_nap` at or after `r_until`.
+- T47: (a) `land`, a straggler, `WAIT_MAX=7`: no events request asks for a wait reaching past the wait's end, and no
+  GET is made after it (round 3: four long-polls with `wait=20` after the end); (b) every events request takes 40 s,
+  `WAIT_MAX=35`, `LOST_SECONDS=30`: the wait ends "no verdict within 35s", not "stopped answering" (round 3: the cut
+  long-poll counted 39 s of silence).
+- Earlier cases updated for the new rules: T40 and T45, a POST cut at the wait's end is no longer a server failure
+  (`check`: the files are checked here; the part's `client_batch_id` is recovered); T7b, `SITE_REMOTE_WAIT_MAX` 6 instead
+  of 2 (with 2 s no long-poll of 3 s fits, so the rejection was never read); T14, a 503 refused three times is
+  followed by one recovery POST of the same `client_batch_id` (4 POSTs, one id).
+
+**3. Submitted bytes differ from landed bytes (Codex).** Fixed.
+- L:140-155: `_submit` and `_file` read each file as bytes (`open(..., "rb")`, manifest with `newline=""`) and decode
+  strict UTF-8; a file that is not UTF-8 raises (nothing sent, never altered).
+- R:255-268: before a file is sent, the bytes extracted for it must hash (`git hash-object --stdin`, no filters) to the
+  receipt's `BLOB`, and be valid UTF-8 (`iconv`); otherwise it is checked on the runner (logged). Receipts reach the
+  runner as JSON strings (`jq -j .content`), so in practice they are always UTF-8; the check is a guard. The gateway
+  takes `content` as a JSON string and stores `content.as_bytes()` (lts-api main.rs:620-623), so UTF-8 bytes round-trip.
+- M logs the git blob id of each file's content as received. T48: a CR-only and a CRLF statement arrive with their
+  receipt's blob ids and land with them (round 3: sent with LF line ends, other blob ids).
+
+**4. A POST timeout could abandon a batch the server made (Codex).** Fixed.
+- `r_post` (R:186) appends `client_batch_id`, base and manifest to `$BC/remote.pending` before sending; an answer that
+  says whether the batch was made (< 500) removes it (`r_pending_end`, R:219). The in-budget recovery is `r_post`'s
+  own retry with the same `client_batch_id` (the server answers 200 `duplicate: true` with the batch).
+- `r_recover` (R:227), run first by `r_cancel_all` (end of `remote_checks`, and `r_exit`): each pending id is POSTed
+  again with its manifest (15 s, a budget of its own; the server needs the files, an empty batch is a 400), the batch it
+  names is added to `remote.batches` and cancelled. A refusal (< 500) means none was made; no answer is logged (the
+  lease ends it).
+- M: `postlate` makes the batch, then answers late. T49: `check`, the POST's answer comes after `WAIT_MAX=3`: the file
+  is checked here and lands, the same `client_batch_id` is POSTed again and its batch cancelled (round 3: one POST, no
+  DELETE, the file deferred a week).
+
+**5. Deadline: unsent prerequisites deferred after `r_settle` (Antigravity).** Fixed. The exit-time routing (R:678-692)
+now also handles `why=deadline` and `why=stop`: a ready file never sent goes back (`keep_place`, "the run's deadline came
+before it was sent to the checking server") before `r_settle`, whose `defer_dependents` then sends its dependents back
+with it, a `LOCAL` one included. Note: before, `run_phases` deferred such a dependent itself (its first step is
+`defer_dependents`), so no wrong check ran; it was left undecided by `remote_checks`, which is what the fix removes.
+T50: `check`, three stragglers whose long-polls hang take the run past the deadline while a statement waits for room:
+the statement goes back with the new reason, its proof "its statements/z50.lean waits", "0 files left to check here"
+(round 3: "1 files left to check here", the statement "not checked in this run").
+
+**6. `r_exit` with a stale budget and before `renewal_stop` (Antigravity).** Fixed. The EXIT trap is now
+`renewal_stop; r_exit` (S:219): the renewal loops stop first. `r_exit` clears `r_until`, and `r_cancel_all` tries each
+DELETE 3 times, each cut at 10 s, without `r_lf` (a fixed budget, not the run's). T51: a run killed mid-wait, every
+DELETE taking 7 s: its batch is cancelled, nothing left open, no renewal after the DELETE (round 3: cut at 5 s, "could
+not cancel").
+
+**7. Nits (Antigravity).** Fixed.
+- `r_ctx_rej` (R:377): the file's own path at env_commit is compared with START (was `RBASE`), and a prerequisite in the
+  claim with its claim blob `BLOB[j]` (was its blob on `RBASE`). T52 (b): a file sent after a wave, on the landing tip,
+  whose own path another lane landed after START: deferred "its own path … not the one this claim meant" (round 3:
+  rejected).
+- The pre-claim capacity call goes through `r_lf` (S:209): cut at the run's deadline. (No separate case: it is the same
+  call with a bound that the deadline test T42 already exercises.)
+- `r_verdict` no longer runs `r_env_ok` on an accept that is checked here anyway (`check` mode, or not landable): T52
+  (a): `check`, an accept against an older main is checked here and lands (round 3: deferred "an older main").
+
+### Round 4 tests and checks
+
+- `tests/test_site_batch_remote.sh`: 214 checks (183 in round 3), all passed (T1-T52). Each round-4 case (T46-T52) was
+  also run against the round-3 head (bb405a3e7, with the new mock): all seven fail there (15 failed checks). T28's
+  deadline is now +72 s instead of +73 s: with +73 the second part could still be sent when the run started early in
+  a second (the 8 s POST then ended exactly 65 s before the deadline); seen once in this round's runs.
+- `tests/test_site_batch.sh`: all pass except the same two "tree-less sweep" checks that fail at b90113a here (git 2.43,
+  lazy fetching). `tests/test_site_lane.sh`, `tests/test_batch_pr.sh`: all passed. `tests/test_leanfast_sign.py`: sign,
+  events, nonce ok.
+- `bash -n`: clean. `shellcheck -S warning`: `tools/site_batch.sh` the same findings as round 3 (identical list; all
+  present at b90113a); `tools/site_batch_remote.sh` and the test: 0.
