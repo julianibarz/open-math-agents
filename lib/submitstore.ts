@@ -720,10 +720,12 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     // (CLAIM_SHARE, CLAIM_STARVE_HOURS, above). Each submission is claimed by one statement, so two
     // jobs never split one.
     for (let round = 0; round < 3 && got < n; round++) {
-      const cand = await holding((hd) => this.db.prepare(
-        `SELECT *, ROW_NUMBER() OVER (PARTITION BY back, failed, lower(handle) ORDER BY first) AS turn FROM (
-         SELECT *, CASE WHEN penalized = 1 AND NOT (starved = 1 AND first_keep <= ?5) THEN 1 ELSE 0 END AS back FROM (
-         SELECT g.*, CASE WHEN g.ever = 1 AND g.last_keep < ?3 THEN 1 ELSE 0 END AS starved,
+      // The window: the 200 first in turns (penalized handles last); and, outside it, at most one more row only the
+      // starvation guard may take (guard_only): the oldest overdue starved submission (first keep
+      // CLAIM_STARVE_OVERDUE_HOURS old; a non-penalized handle's first), so the guard reaches it however many others wait
+      // (Metavert's P1 on #202397) without it, or its handle, counting in the window's turns or shares.
+      const rows = await holding((hd) => this.db.prepare(
+        `WITH c AS MATERIALIZED (SELECT g.*, CASE WHEN g.ever = 1 AND g.last_keep < ?3 THEN 1 ELSE 0 END AS starved,
            CASE WHEN w.handle IS NULL THEN 0 ELSE 1 END AS penalized
          FROM (SELECT q.submission, MIN(q.seq) AS first, COUNT(*) AS files, SUM(b.size) AS size, '[' || GROUP_CONCAT(q.seq) || ']' AS seqs, MIN(r.handle) AS handle,
            MIN(r.received_at) AS received, MAX(CASE WHEN k.last_at >= ?4 THEN 1 ELSE 0 END) AS failed,
@@ -731,33 +733,41 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
          FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq JOIN sub_blobs b ON b.sha256 = r.sha256
          LEFT JOIN sub_keeps k ON k.seq = q.seq LEFT JOIN sub_lapses l ON l.seq = q.seq
          WHERE ${rowClaimable(!!hd, 6)} GROUP BY q.submission HAVING ${subReady("q.submission", !!hd, 6)}) g
-         LEFT JOIN sub_waste w ON w.handle = lower(g.handle) AND w.until > ?1)) ORDER BY back, failed, turn, first LIMIT 200`,
-      ).bind(nowIso, receivedBefore, starve, recent, new Date(overdue).toISOString(), ...(hd ? [hd.since, hd.gen] : [])).all<{ submission: string; first: number; files: number; size: number; seqs: string; handle: string; received: string; failed: number; ever: number; starved: number; last_keep: string; first_keep: string | null; lapses: number; penalized: number; turn: number }>());
-      // (a penalized handle's submission that the guard owes, starved and overdue, is not sorted to the back: it must be
-      // in the LIMIT 200 window, however many others wait, for the guard to take it before the backstop ends it)
+         LEFT JOIN sub_waste w ON w.handle = lower(g.handle) AND w.until > ?1)
+         SELECT * FROM (SELECT *, 0 AS guard_only, ROW_NUMBER() OVER (PARTITION BY penalized, failed, lower(handle) ORDER BY first) AS turn FROM c
+           ORDER BY penalized, failed, turn, first LIMIT 200)
+         UNION ALL
+         SELECT * FROM (SELECT *, 1 AS guard_only, 0 AS turn FROM c WHERE starved = 1 AND first_keep <= ?5 ORDER BY penalized, first LIMIT 1)`,
+      ).bind(nowIso, receivedBefore, starve, recent, new Date(overdue).toISOString(), ...(hd ? [hd.since, hd.gen] : [])).all<{ submission: string; first: number; files: number; size: number; seqs: string; handle: string; received: string; failed: number; ever: number; starved: number; last_keep: string; first_keep: string | null; lapses: number; penalized: number; guard_only: number; turn: number }>());
+      const win = rows.results.filter((g) => !Number(g.guard_only));
+      const extra = rows.results.filter((g) => Number(g.guard_only) && !win.some((x) => x.submission === g.submission));
       // A penalized handle (waste rate) is at the back: while any other handle's submission is a candidate, its
       // submissions are not taken in this round (a later round, or claim, takes them once nobody else's wait), they
       // count in no share (the authors, the refused) and do not hold the guard back; the guard takes one of them only
       // once its first keep is CLAIM_STARVE_OVERDUE_HOURS old (before the backstop, KEEP_MAX_HOURS, would end it).
-      const othersWait = cand.results.some((g) => !Number(g.penalized));
-      const live = othersWait ? cand.results.filter((g) => !Number(g.penalized)) : cand.results;
-      // the shares count only who can still be served in this claim: a submission that no longer fits its room (files,
-      // bytes) does not hold the others back (else a big one leaves the claim short, P2 of #202397's review)
-      const fits = (g: { files: number; size: number }) => got === 0 || (got + Number(g.files) <= n && bytes + Number(g.size) <= maxBytes);
-      const authors = new Set(live.filter(fits).map((g) => String(g.handle).toLowerCase()));
+      const othersWait = win.some((g) => !Number(g.penalized));
+      const live = othersWait ? win.filter((g) => !Number(g.penalized)) : win;
+      // the shares count only who can still be served in this claim (P2 of #202397's review): not a submission that no
+      // longer fits its room (files, bytes), one claimed alone once anything is taken, or a refused one over the
+      // refused share (else they hold the others' shares down and leave the claim short); later rounds recount
+      const fits = (g: { files: number; size: number; lapses: number }) => got === 0 ||
+        (Number(g.lapses) < LAPSES_ALONE && got + Number(g.files) <= n && bytes + Number(g.size) <= maxBytes);
       const cleanWaits = live.some((g) => !Number(g.failed) && fits(g));
+      const canTake = (g: { files: number; size: number; lapses: number; failed: number }) =>
+        fits(g) && !(Number(g.failed) && cleanWaits && refusedTaken + Number(g.files) > cap);
+      const authors = new Set(live.filter(canTake).map((g) => String(g.handle).toLowerCase()));
       // one author's share: CLAIM_SHARE, or an equal split when fewer authors wait (two: half each), so the claim fills
       const authorCap = Math.max(cap, Math.ceil(n / Math.max(authors.size, 1)));
       const freshSince = Math.min(...live.filter((g) => !Number(g.ever)).map((g) => Date.parse(g.received)), Infinity);
       // the starvation guard (CLAIM_STARVE_*, above), only for a claim that has taken nothing yet (so its slot is never
       // spent on a submission that cannot be first): the oldest starved submission (ever kept; a penalized handle's
-      // after every other's), whatever its size, not
+      // after every other's; the window's, or the guard-only row), whatever its size, not
       // behind a fresh submission that has waited longer (unless its first keep is CLAIM_STARVE_OVERDUE_HOURS old), goes
       // first; one a claim, once an interval across all claims
-      let order = cand.results, starvedSub = "", slot: string | null = null;
-      const sv = starvedTaken || got > 0 ? undefined : cand.results.filter((g) => Number(g.starved) > 0 && !(othersWait && Number(g.penalized) && Date.parse(String(g.first_keep)) > overdue) && (!(freshSince < Date.parse(g.last_keep)) || Date.parse(String(g.first_keep)) <= overdue))
+      let order = win, starvedSub = "", slot: string | null = null;
+      const sv = starvedTaken || got > 0 ? undefined : [...win, ...extra].filter((g) => Number(g.starved) > 0 && !(othersWait && Number(g.penalized) && Date.parse(String(g.first_keep)) > overdue) && (!(freshSince < Date.parse(g.last_keep)) || Date.parse(String(g.first_keep)) <= overdue))
         .sort((x, y) => Number(x.penalized) - Number(y.penalized) || Number(x.first) - Number(y.first))[0];
-      if (sv && (slot = await this.starveSlot(now)) !== null) { starvedSub = sv.submission; starvedTaken = true; order = [sv, ...cand.results.filter((g) => g !== sv)]; }
+      if (sv && (slot = await this.starveSlot(now)) !== null) { starvedSub = sv.submission; starvedTaken = true; order = [sv, ...win.filter((g) => g !== sv)]; }
       let progressed = false;
       for (const g of order) {
         const h = String(g.handle).toLowerCase(), mine = (per.get(h) ?? 0) + Number(g.files);

@@ -1487,7 +1487,8 @@ test("the queue: a penalized handle's overdue starved submission is in the claim
   await bulk(db, s, "p1a", 110, H(-5), "pa");
   await bulk(db, s, "p1b", 110, H(-5), "pb");
   const [z] = await bulk(db, s, "pz", 1, H(-60), "pz");
-  db.prepare("INSERT INTO sub_keeps (seq, n, since, last_at, kept, first_at) VALUES (?, 1, ?, ?, 1, ?)").run(z, H(-50), H(-50), H(-50));
+  // (refused lately too: its latest keep 3 h ago, so it sorts with the refused, after 220 clean ones)
+  db.prepare("INSERT INTO sub_keeps (seq, n, since, last_at, kept, first_at) VALUES (?, 1, ?, ?, 1, ?)").run(z, H(-50), H(-3), H(-50));
   db.prepare("INSERT INTO sub_waste (handle, until, rate, decided, wasted, penalized_at) VALUES ('pz', ?, 1, 50, 50, ?)").run(H(40), H(-32));
   const got = await s.claim(10, 8e6, "claimp1", 3600, t0, FAR);
   // the guard takes it (220 others wait, over the 200 window: before, it was sorted out of the window)
@@ -1512,6 +1513,48 @@ test("the queue: in turns, a submission over the claim's bytes is passed over, n
   const by = (h) => got.filter((f) => f.handle === h).length;
   // the big one does not fit: the 48 small ones after it are still taken
   assert.deepEqual([by("p2a"), by("p2b"), by("p2c")], [a.length, 0, c.length]);
+});
+
+test("the queue: overdue starved submissions of a penalized handle never take its place at the back (round 9 of #202397)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const s = new D1SubmitStore(d1(db));
+  const t0 = new Date(), H = (h) => new Date(t0.getTime() + h * 3600_000).toISOString();
+  for (const h of ["r9p", "r9n"]) keysOf[h] = OTHER.pub;
+  const pz = await bulk(db, s, "r9p", 200, H(-60), "rp");
+  for (const q of pz) db.prepare("INSERT INTO sub_keeps (seq, n, since, last_at, kept, first_at) VALUES (?, 1, ?, ?, 1, ?)").run(q, H(-50), H(-30), H(-50));
+  db.prepare("INSERT INTO sub_waste (handle, until, rate, decided, wasted, penalized_at) VALUES ('r9p', ?, 1, 50, 50, ?)").run(H(40), H(-32));
+  const [nq] = await bulk(db, s, "r9n", 1, H(-5), "rn");
+  db.prepare("INSERT INTO sub_keeps (seq, n, since, last_at, kept, first_at) VALUES (?, 1, ?, ?, 1, ?)").run(nq, H(-3), H(-3), H(-3));
+  db.prepare("INSERT OR REPLACE INTO sub_meta (k, v) VALUES ('starved_at', ?)").run(t0.toISOString());   // the guard's slot spent
+  // the other handle's refused submission is in the window and taken (before: 200 overdue penalized rows sorted ahead
+  // of it filled the window, so nobody else seemed to wait and the penalized handle took whole claims); once nobody
+  // else waits, the penalized handle is served as usual
+  const got = await s.claim(20, 8e6, "claimr9a", 3600, t0, FAR);
+  assert.ok(got.some((f) => f.seq === nq), JSON.stringify(got.map((f) => f.handle)));
+});
+
+test("the queue: the shares count only what can still be taken: a lone or over-the-refused-share submission leaves no claim short (round 9 of #202397)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const s = new D1SubmitStore(d1(db));
+  const t0 = new Date(), H = (h) => new Date(t0.getTime() + h * 3600_000).toISOString();
+  for (const h of ["r9a", "r9b", "r9c", "r9d", "r9e"]) keysOf[h] = OTHER.pub;
+  // a clean handle and a refused one (kept 3 h ago): the refused share stops the refused at 25, the clean one fills the rest
+  const pa = await bulk(db, s, "r9a", 100, H(-9), "ra");
+  const pb = await bulk(db, s, "r9b", 100, H(-9), "rb");
+  for (const q of pb) db.prepare("INSERT INTO sub_keeps (seq, n, since, last_at, kept, first_at) VALUES (?, 1, ?, ?, 1, ?)").run(q, H(-3), H(-3), H(-3));
+  db.prepare("INSERT OR REPLACE INTO sub_meta (k, v) VALUES ('starved_at', ?)").run(t0.toISOString());   // no guard turn
+  const got = await s.claim(100, 8e6, "claimr9b", 3600, t0, FAR);
+  assert.deepEqual([got.filter((f) => f.handle === "r9a").length, got.filter((f) => f.handle === "r9b").length], [75, 25]);
+  await s.report("claimr9b", got.map((f) => ({ seq: f.seq, outcome: "landed", sha: "e".repeat(40) })), t0);
+  db.exec("DELETE FROM sub_queue WHERE state = 'queued'");
+  // a submission claimed alone (lapsed LAPSES_ALONE times), not first: passed over, and its handle holds no share
+  const c = await bulk(db, s, "r9c", 12, H(-8), "rc");
+  const [d] = await bulk(db, s, "r9d", 1, H(-7), "rd");
+  db.prepare("INSERT INTO sub_lapses (seq, n, last_at) VALUES (?, ?, ?)").run(d, LAPSES_ALONE, H(-6));
+  const e = await bulk(db, s, "r9e", 48, H(-6), "re");
+  const two = await s.claim(60, 8e6, "claimr9c", 3600, t0, FAR);
+  const by = (h) => two.filter((f) => f.handle === h).length;
+  assert.deepEqual([by("r9c"), by("r9d"), by("r9e")], [c.length, 0, e.length]);
 });
 
 // --- door storage: what a submission may add is reserved before anything is written; files only with their receipts ----
