@@ -335,6 +335,14 @@ const pauseDays = (first: string, handle: string, maxHours: number) => {
          WHERE y.handle = x.handle AND y.until > ${first} AND y.since < x.since), 0)), 0)`;
 };
 /**
+ * Whether the receipt `seq` (SQL) is past its keep backstop at `now` (SQL), its pause included (pauseDays): checked
+ * again inside the statement that rejects it, so a penalty committed between the backstop's read and its write (a run
+ * that began before the deadline) moves the deadline back instead of the receipt being ended.
+ */
+const pastBackstop = (seq: string, now: string, maxHours: number) => `EXISTS (SELECT 1 FROM sub_keeps bk JOIN sub_receipts br ON br.seq = bk.seq
+  WHERE bk.seq = ${seq} AND julianday(${now}) >= julianday(COALESCE(bk.first_at, bk.since)) + ${Number(maxHours)} / 24.0
+    + ${pauseDays("COALESCE(bk.first_at, bk.since)", "br.handle", maxHours)})`;
+/**
  * A Lean error, as tools/check.sh reports it (the batch job passes check.sh's reason on): "does not compile" is Lean's
  * exit 1 only (any other exit, an out-of-memory kill or a signal, is "does not compile (exit N)": not counted), errors in
  * Lean's output, forbidden axioms. Not "timeout: ...", not a missing axiom report.
@@ -425,6 +433,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   private db: D1Like;
   private loneHours: number;
   private maxHours: number;
+  /** Receipts overKept found past the backstop (report: the rejection is written only if still past it). */
+  private backstopped = new Set<number>();
   private mainMaxAgeMs: number | undefined;
   private prereqDeps: PrereqHoldDeps | null;
   constructor(db: D1Like, opts: { keepLoneHours?: number; keepMaxHours?: number; mainIndexMaxAgeMs?: number; prereqHold?: PrereqHoldDeps } = {}) {
@@ -747,7 +757,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       // count in no share (the authors, the refused) and do not hold the guard back; the guard takes one of them only
       // once its first keep is CLAIM_STARVE_OVERDUE_HOURS old (before the backstop, KEEP_MAX_HOURS, would end it).
       const othersWait = win.some((g) => !Number(g.penalized));
-      if (prevOthersWait && !othersWait) capOff = false;   // (the penalized handles' turn: their shares from the start)
+      if (othersWait !== prevOthersWait) capOff = false;   // (another tier's turn, e.g. the penalized handles': shares from the start)
       prevOthersWait = othersWait;
       const live = othersWait ? win.filter((g) => !Number(g.penalized)) : win;
       // the shares count only who can still be served in this claim (P2 of #202397's review): not a submission that no
@@ -762,7 +772,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       // one author's share: CLAIM_SHARE, or an equal split when fewer authors wait (two: half each), so the claim fills
       // (a fill round, after a round the cap held back and left the claim short: no author's share, so the room left goes
       // to whoever can take it, in turns; else a cap below the others' submissions leaves claims mostly empty)
-      const authorCap = capOff ? n : Math.max(cap, Math.ceil(n / Math.max(authors.size, 1)));
+      const authorCap = capOff ? Infinity : Math.max(cap, Math.ceil(n / Math.max(authors.size, 1)));
       let capHeld = false;
       const freshSince = Math.min(...live.filter((g) => !Number(g.ever)).map((g) => Date.parse(g.received)), Infinity);
       // the starvation guard (CLAIM_STARVE_*, above), only for a claim that has taken nothing yet (so its slot is never
@@ -784,7 +794,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         if (othersWait && Number(g.penalized) && !starved) continue;   // at the back (above)
         const first = (got === 0 && !Number(g.ever) && Date.parse(g.received) <= waited) || (starved && got === 0) || alone;
         if (failed && cleanWaits && refusedTaken + Number(g.files) > cap && !first) continue;   // the refused, together
-        if (authors.size > 1 && mine > authorCap && !first) { if (got + Number(g.files) <= n && bytes + Number(g.size) <= maxBytes) capHeld = true; continue; }   // one author
+        if (authors.size > 1 && mine > authorCap && !first) { if (fits(g)) capHeld = true; continue; }   // one author
         // (one that does not fit is passed over, not the end of the claim: in turns, the next handle's may fit)
         if (got > 0 && (got + Number(g.files) > n || bytes + Number(g.size) > maxBytes)) continue;
         const took = changes(await holding((hd) => this.db.prepare(
@@ -804,7 +814,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       if (solo) break;
       // the fill round only after a round that took nothing because of the cap (a round that took something recounts
       // the shares first: those who drained no longer count)
-      if (!progressed) { if (!capHeld || capOff) break; capOff = true; }
+      if (!progressed) { if (!capHeld || capOff) break; capOff = true; } else capOff = false;   // (one fill round at a time)
     }
     if (got) await record();
     return this.withGroups((await held()).results.map(toQueueFile));
@@ -952,6 +962,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     const nowIso = now.toISOString();
     const out: { seq: number; ok: boolean; rejected?: string }[] = [];
     for (let r of results) {
+      const asSent = r;
       let res: unknown;
       const ended = r.outcome !== "defer" ? null : r.keep ? await this.keep(claim, r, now)
         : await this.db.prepare("SELECT 1 AS x FROM sub_queue WHERE seq = ? AND claim = ? AND state = 'claimed'").bind(r.seq, claim).first()
@@ -992,13 +1003,24 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         res = pre.length ? (await this.db.batch([...pre, release]))[pre.length] : await release.run();
       } else if (r.outcome === "rejected") {
         const tally = !ended && isWaste(r.reason) ? this.tallyWaste(r.seq, claim, true, now) : [];
+        // (the backstop's rejection only if still past it, pause included, when written: pastBackstop)
+        const backstop = Boolean(ended) && this.backstopped.delete(r.seq);
         res = (await this.db.batch([
           ...tally,
           this.db.prepare(
-            `UPDATE sub_queue SET state = 'rejected', reason = ?, claim_until = NULL, updated_at = ? WHERE seq = ? AND claim = ? AND state = 'claimed'`,
+            `UPDATE sub_queue SET state = 'rejected', reason = ?1, claim_until = NULL, updated_at = ?2 WHERE seq = ?3 AND claim = ?4 AND state = 'claimed'
+               ${backstop ? `AND ${pastBackstop("?3", "?2", this.maxHours)}` : ""}`,
           ).bind(r.reason ?? "", nowIso, r.seq, claim),
           this.release(r.seq),
         ]))[tally.length];
+        if (backstop && changes(res) === 0) {   // a penalty moved the backstop meanwhile: the deferral it was, kept
+          res = await this.db.prepare(
+            `UPDATE sub_queue SET state = 'queued', reason = ?4, retry_at = ?5, claim = NULL, claim_until = NULL, attempts = MAX(attempts - 1, 0), updated_at = ?1
+             WHERE seq = ?2 AND claim = ?3 AND state = 'claimed'`,
+          ).bind(nowIso, r.seq, claim, asSent.reason ?? "", asSent.retryAt ?? null).run();
+          out.push({ seq: r.seq, ok: changes(res) > 0 });
+          continue;
+        }
       } else {   // a fault: back in the queue, or rejected after MAX_ATTEMPTS
         res = (await this.db.batch([
           this.db.prepare(
@@ -1130,6 +1152,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
        FROM sub_keeps k JOIN sub_receipts r ON r.seq = k.seq WHERE k.seq = ?`,
     ).bind(seq).first<{ first: string; pause: number }>();
     if (!k?.first || now.getTime() < Date.parse(k.first) + this.maxHours * 3600_000 + Number(k.pause) * 86400_000) return null;
+    this.backstopped.add(seq);   // (report re-checks it when it writes the rejection: pastBackstop)
     return `${(reason ?? "").slice(0, 120)} (kept since ${k.first}, not landed within ${this.maxHours} hours: rejected, so it holds no place; send it again)`.slice(0, 300);
   }
   /** The backstop at a claim: receipts kept since KEEP_MAX_HOURS, not held by a live claim, rejected. */
@@ -1146,9 +1169,9 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     for (const x of r.results) {
       await this.db.batch([
         this.db.prepare(
-          `UPDATE sub_queue SET state = 'rejected', reason = ?, claim = NULL, claim_until = NULL, updated_at = ?
-           WHERE seq = ? AND (state = 'queued' OR (state = 'claimed' AND claim_until < ?))`,
-        ).bind(`kept since ${x.first}, not landed within ${this.maxHours} hours: rejected, so it holds no place; send it again`, nowIso, x.seq, nowIso),
+          `UPDATE sub_queue SET state = 'rejected', reason = ?1, claim = NULL, claim_until = NULL, updated_at = ?2
+           WHERE seq = ?3 AND (state = 'queued' OR (state = 'claimed' AND claim_until < ?2)) AND ${pastBackstop("?3", "?2", this.maxHours)}`,
+        ).bind(`kept since ${x.first}, not landed within ${this.maxHours} hours: rejected, so it holds no place; send it again`, nowIso, x.seq),
         this.release(Number(x.seq)),
       ]);
     }

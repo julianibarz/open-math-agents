@@ -1604,6 +1604,59 @@ test("the queue: a share cap below the others' submissions leaves no claim mostl
   }
 });
 
+test("the queue: a penalty committed between the backstop's read and its write moves the deadline back (round 12 of #202397)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const base = d1(db), hook = { at: null };
+  const tagged = (st, sql) => ({ ...st, _sql: sql, bind: (...a) => tagged(st.bind(...a), sql) });
+  const s = new D1SubmitStore({
+    prepare: (sql) => tagged(base.prepare(sql), sql),
+    async batch(stmts) {   // (the race: the penalty's run commits just before the rejection's batch)
+      if (hook.at && stmts.some((x) => /SET state = 'rejected'/.test(x._sql))) { hook.at(); hook.at = null; }
+      return base.batch(stmts);
+    },
+  });
+  const t0 = new Date(), H = (h) => new Date(t0.getTime() + h * 3600_000).toISOString();
+  keysOf.rc12 = OTHER.pub;
+  const run = () => db.prepare("INSERT OR IGNORE INTO sub_waste_runs (handle, since, until) VALUES ('rc12', ?, ?)").run(H(-2), H(70));
+  // the claim's sweep (expireKept): first keep 97 h ago (deadline 1 h ago); a run that began 2 h ago commits meanwhile
+  const [a] = await bulk(db, s, "rc12", 1, H(-120), "rca");
+  db.prepare("INSERT INTO sub_keeps (seq, n, since, last_at, kept, first_at) VALUES (?, 1, ?, ?, 1, ?)").run(a, H(-97), H(-97), H(-97));
+  hook.at = run;
+  await s.claim(10, 8e6, "claimrc12a", 3600, t0, H(-130));   // (the cut-off before it: the sweep only)
+  assert.equal(hook.at, null, "the sweep's rejection was reached");
+  assert.equal(db.prepare("SELECT state FROM sub_queue WHERE seq = ?").get(a).state, "queued");
+  // the report's deferral past the backstop (overKept): the same race, the deferral kept
+  const got = await s.claim(10, 8e6, "claimrc12b", 3600, t0, FAR);
+  assert.deepEqual(got.map((f) => f.seq), [a]);
+  db.exec("DELETE FROM sub_waste_runs");   // (as if not committed yet when the report reads the backstop)
+  hook.at = run;
+  const [rep] = await s.report("claimrc12b", [{ seq: a, outcome: "defer", reason: "an earlier pull request", retryAt: H(1) }], t0);
+  assert.equal(hook.at, null, "the report's rejection was reached");
+  assert.ok(rep.ok);
+  const row = db.prepare("SELECT state, reason FROM sub_queue WHERE seq = ?").get(a);
+  assert.deepEqual([row.state, row.reason], ["queued", "an earlier pull request"]);
+  // with no penalty, the backstop ends it
+  db.exec("DELETE FROM sub_waste_runs");
+  await s.claim(10, 8e6, "claimrc12c", 3600, new Date(H(2)), H(-130));
+  assert.equal(db.prepare("SELECT state FROM sub_queue WHERE seq = ?").get(a).state, "rejected");
+});
+
+test("the queue: fresh submissions each over the claim's size are not stuck behind each other's share (round 12 of #202397)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const s = new D1SubmitStore(d1(db));
+  const t0 = new Date();
+  for (const h of ["ov1", "ov2"]) {
+    keysOf[h] = OTHER.pub;
+    const files = {};
+    for (let j = 0; j < 25; j++) files[`statements/${h}x${j}.lean`] = `${h} ${j}`;
+    assert.ok((await acceptSubmission(s, lookup, await body(h, files, OTHER.key), new Date(t0.getTime() - 600_000), { live: true })).ok);
+  }
+  // n = 20: each 25-file submission is over the claim (the door allows them); one is taken (the first in a claim), not none
+  const got = await s.claim(20, 8e6, "claimov", 3600, t0, FAR);
+  assert.equal(got.length, 25);
+  assert.equal(new Set(got.map((f) => f.handle)).size, 1);
+});
+
 // --- door storage: what a submission may add is reserved before anything is written; files only with their receipts ----
 const count = (db, sql, ...a) => Number(db.prepare(sql).get(...a).n);
 const seedHour = (db, handle, n, at = new Date().toISOString()) => {
