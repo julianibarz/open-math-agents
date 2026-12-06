@@ -433,8 +433,6 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   private db: D1Like;
   private loneHours: number;
   private maxHours: number;
-  /** Receipts overKept found past the backstop (report: the rejection is written only if still past it). */
-  private backstopped = new Set<number>();
   private mainMaxAgeMs: number | undefined;
   private prereqDeps: PrereqHoldDeps | null;
   constructor(db: D1Like, opts: { keepLoneHours?: number; keepMaxHours?: number; mainIndexMaxAgeMs?: number; prereqHold?: PrereqHoldDeps } = {}) {
@@ -964,10 +962,12 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     for (let r of results) {
       const asSent = r;
       let res: unknown;
-      const ended = r.outcome !== "defer" ? null : r.keep ? await this.keep(claim, r, now)
+      // (ended.backstop: the 96 h backstop, re-checked when the rejection is written, pastBackstop; the other limits not)
+      const ended: { reason: string; backstop: boolean } | null = r.outcome !== "defer" ? null : r.keep ? await this.keep(claim, r, now)
         : await this.db.prepare("SELECT 1 AS x FROM sub_queue WHERE seq = ? AND claim = ? AND state = 'claimed'").bind(r.seq, claim).first()
-          ? await this.overKept(r.seq, now, r.reason) : null;   // the backstop holds for a deferral with no keep too
-      if (ended) r = { seq: r.seq, outcome: "rejected", reason: ended };
+          ? await this.overKept(r.seq, now, r.reason).then((x) => (x ? { reason: x, backstop: true } : null)) : null;   // the backstop holds for a deferral with no keep too
+      let rejected = ended?.reason;
+      if (ended) r = { seq: r.seq, outcome: "rejected", reason: ended.reason };
       if (r.outcome === "landed") {   // only from the claim that holds the file (its lease may have run out, if no other
         // claim took the file since): a lapsed claim's push is recognised on main by the claim that holds it now
         // (tools/site_batch.sh, "landed earlier"), so a landing is never recorded, or credited, from a claim that lost it
@@ -982,44 +982,29 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         // not a failed attempt (the claim's count is given back). slow: a second try owed, counted (sub_slow) in the same
         // batch as the release, only while this claim holds the file: per receipt, both or neither (a report that fails part-way
         // leaves the receipts it did not reach as they were)
-        const release = this.db.prepare(
-          `UPDATE sub_queue SET state = 'queued', reason = ?, retry_at = ?, claim = NULL, claim_until = NULL,
-             attempts = MAX(attempts - 1, 0), updated_at = ? WHERE seq = ? AND claim = ? AND state = 'claimed'`,
-        ).bind(r.reason ?? "", r.retryAt, nowIso, r.seq, claim);
-        // (per receipt, one batch, each statement only while this claim holds the file: slowPassed clears the counts,
-        // slow and runnerFault add to them, then the release)
-        // (binds are contiguous: ?1 seq, ?2 claim, then ?3 the time where a statement uses it)
-        const held = "FROM sub_queue WHERE seq = ?1 AND claim = ?2 AND state = 'claimed'";
-        const pre: D1Stmt[] = [];
-        if (r.slowPassed) pre.push(this.db.prepare(`DELETE FROM sub_slow WHERE seq IN (SELECT seq ${held})`).bind(r.seq, claim));
-        if (r.slow) {
-          pre.push(this.db.prepare(`INSERT INTO sub_slow (seq, n, f, at) SELECT seq, 1, 0, ?3 ${held}
-              ON CONFLICT(seq) DO UPDATE SET n = n + 1, at = excluded.at`).bind(r.seq, claim, nowIso));
-        }
-        if (r.runnerFault) {
-          pre.push(this.db.prepare(`INSERT INTO sub_slow (seq, n, f, at) SELECT seq, 0, 1, ?3 ${held}
-              ON CONFLICT(seq) DO UPDATE SET f = f + 1, at = excluded.at`).bind(r.seq, claim, nowIso));
-        }
-        res = pre.length ? (await this.db.batch([...pre, release]))[pre.length] : await release.run();
+        const d = this.deferStmts(r, claim, nowIso);
+        res = d.length > 1 ? (await this.db.batch(d)).at(-1) : await d[0].run();
       } else if (r.outcome === "rejected") {
         const tally = !ended && isWaste(r.reason) ? this.tallyWaste(r.seq, claim, true, now) : [];
         // (the backstop's rejection only if still past it, pause included, when written: pastBackstop)
-        const backstop = Boolean(ended) && this.backstopped.delete(r.seq);
-        res = (await this.db.batch([
+        // the backstop: in the same transaction, the rejection only if still past it (a penalty committed meanwhile moves
+        // it back), else the deferral as sent, its second-try counts with it (each only while this claim holds the file)
+        const backstop = Boolean(ended?.backstop);
+        const fallback = backstop ? this.deferStmts(asSent, claim, nowIso) : [];
+        const out1 = await this.db.batch([
           ...tally,
           this.db.prepare(
             `UPDATE sub_queue SET state = 'rejected', reason = ?1, claim_until = NULL, updated_at = ?2 WHERE seq = ?3 AND claim = ?4 AND state = 'claimed'
                ${backstop ? `AND ${pastBackstop("?3", "?2", this.maxHours)}` : ""}`,
           ).bind(r.reason ?? "", nowIso, r.seq, claim),
+          ...fallback,
           this.release(r.seq),
-        ]))[tally.length];
-        if (backstop && changes(res) === 0) {   // a penalty moved the backstop meanwhile: the deferral it was, kept
-          res = await this.db.prepare(
-            `UPDATE sub_queue SET state = 'queued', reason = ?4, retry_at = ?5, claim = NULL, claim_until = NULL, attempts = MAX(attempts - 1, 0), updated_at = ?1
-             WHERE seq = ?2 AND claim = ?3 AND state = 'claimed'`,
-          ).bind(nowIso, r.seq, claim, asSent.reason ?? "", asSent.retryAt ?? null).run();
-          out.push({ seq: r.seq, ok: changes(res) > 0 });
-          continue;
+        ]);
+        res = out1[tally.length];
+        if (backstop && changes(res) === 0) {   // not rejected: deferred (the backstop moved), or the same report again
+          if (changes(out1[tally.length + fallback.length]) > 0) { out.push({ seq: r.seq, ok: true }); continue; }
+          const cur = await this.db.prepare("SELECT state, claim FROM sub_queue WHERE seq = ?").bind(r.seq).first<{ state: string; claim: string | null }>();
+          if (!(cur?.state === "rejected" && cur.claim === claim)) { out.push({ seq: r.seq, ok: false }); continue; }
         }
       } else {   // a fault: back in the queue, or rejected after MAX_ATTEMPTS
         res = (await this.db.batch([
@@ -1038,7 +1023,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         ok = Boolean(cur && ((r.outcome === "landed" && cur.state === "landed" && cur.landed_sha === r.sha) ||
           (cur.claim === claim && r.outcome === "rejected" && cur.state === "rejected")));
       }
-      out.push({ seq: r.seq, ok, ...(ended ? { rejected: ended } : {}) });
+      out.push({ seq: r.seq, ok, ...(rejected ? { rejected } : {}) });
     }
     return out;
   }
@@ -1110,7 +1095,29 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    * A deferral that keeps a refused push's place, counted (only from the claim that holds the file): null while it may
    * keep it, else the reason it is rejected with.
    */
-  private async keep(claim: string, r: QueueResult, now: Date): Promise<string | null> {
+  private deferStmts(r: QueueResult, claim: string, nowIso: string): D1Stmt[] {
+    // not a failed attempt (the claim's count is given back). slow: a second try owed, counted (sub_slow) in the same
+    // batch as the release, only while this claim holds the file: per receipt, both or neither (a report that fails part-way
+    // leaves the receipts it did not reach as they were). slowPassed clears the counts, slow and runnerFault add to them,
+    // then the release (the last statement)
+    // (binds are contiguous: ?1 seq, ?2 claim, then ?3 the time where a statement uses it)
+    const held = "FROM sub_queue WHERE seq = ?1 AND claim = ?2 AND state = 'claimed'";
+    const pre: D1Stmt[] = [];
+    if (r.slowPassed) pre.push(this.db.prepare(`DELETE FROM sub_slow WHERE seq IN (SELECT seq ${held})`).bind(r.seq, claim));
+    if (r.slow) {
+      pre.push(this.db.prepare(`INSERT INTO sub_slow (seq, n, f, at) SELECT seq, 1, 0, ?3 ${held}
+          ON CONFLICT(seq) DO UPDATE SET n = n + 1, at = excluded.at`).bind(r.seq, claim, nowIso));
+    }
+    if (r.runnerFault) {
+      pre.push(this.db.prepare(`INSERT INTO sub_slow (seq, n, f, at) SELECT seq, 0, 1, ?3 ${held}
+          ON CONFLICT(seq) DO UPDATE SET f = f + 1, at = excluded.at`).bind(r.seq, claim, nowIso));
+    }
+    return [...pre, this.db.prepare(
+      `UPDATE sub_queue SET state = 'queued', reason = ?, retry_at = ?, claim = NULL, claim_until = NULL,
+         attempts = MAX(attempts - 1, 0), updated_at = ? WHERE seq = ? AND claim = ? AND state = 'claimed'`,
+    ).bind(r.reason ?? "", r.retryAt ?? null, nowIso, r.seq, claim)];
+  }
+  private async keep(claim: string, r: QueueResult, now: Date): Promise<{ reason: string; backstop: boolean } | null> {
     const held = await this.db.prepare("SELECT 1 AS x FROM sub_queue WHERE seq = ? AND claim = ? AND state = 'claimed'").bind(r.seq, claim).first();
     if (!held) return null;
     const nowIso = now.toISOString(), gap = new Date(now.getTime() - KEEP_GAP_HOURS * 3600_000).toISOString();
@@ -1120,16 +1127,19 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
          n = CASE WHEN last_at < ?4 THEN 0 ELSE n END + excluded.n, since = CASE WHEN last_at < ?4 THEN excluded.since ELSE since END,
          kept = CASE WHEN last_at < ?4 THEN 0 ELSE kept END + 1, last_at = excluded.last_at, first_at = COALESCE(first_at, since, excluded.first_at)`,
     ).bind(r.seq, r.keep === "count" ? 1 : 0, nowIso, gap).run();
-    const over = await this.overKept(r.seq, now, r.reason);
-    if (over) return over;
     if (r.keep === "lone") {   // the run of "lone" keeps: a new one after a gap of KEEP_GAP_HOURS
       await this.db.prepare("UPDATE sub_keeps SET lone_since = CASE WHEN lone_since IS NULL OR lone_at < ?1 THEN ?2 ELSE lone_since END, lone_at = ?2 WHERE seq = ?3")
         .bind(gap, nowIso, r.seq).run();
     }
     if (r.keep === "mark") {   // not pushed alone (the job's budget): it does not break a run of lone keeps
       await this.db.prepare("UPDATE sub_keeps SET lone_at = ?1 WHERE seq = ?2 AND lone_since IS NOT NULL AND lone_at >= ?3").bind(nowIso, r.seq, gap).run();
-      return null;
     }
+    const limit = r.keep === "mark" ? null : await this.keepLimit(r, now);   // (KEEP_LONE_HOURS, KEEP_MAX, KEEP_HOURS first)
+    if (limit) return { reason: limit, backstop: false };
+    const over = await this.overKept(r.seq, now, r.reason);   // then the backstop
+    return over ? { reason: over, backstop: true } : null;
+  }
+  private async keepLimit(r: QueueResult, now: Date): Promise<string | null> {
     const k = await this.db.prepare("SELECT n, since, lone_since FROM sub_keeps WHERE seq = ?").bind(r.seq).first<{ n: number; since: string; lone_since: string | null }>();
     if (!k) return null;
     const why = (r.reason ?? "").slice(0, 160);
@@ -1152,7 +1162,6 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
        FROM sub_keeps k JOIN sub_receipts r ON r.seq = k.seq WHERE k.seq = ?`,
     ).bind(seq).first<{ first: string; pause: number }>();
     if (!k?.first || now.getTime() < Date.parse(k.first) + this.maxHours * 3600_000 + Number(k.pause) * 86400_000) return null;
-    this.backstopped.add(seq);   // (report re-checks it when it writes the rejection: pastBackstop)
     return `${(reason ?? "").slice(0, 120)} (kept since ${k.first}, not landed within ${this.maxHours} hours: rejected, so it holds no place; send it again)`.slice(0, 300);
   }
   /** The backstop at a claim: receipts kept since KEEP_MAX_HOURS, not held by a live claim, rejected. */

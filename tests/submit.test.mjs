@@ -1630,15 +1630,27 @@ test("the queue: a penalty committed between the backstop's read and its write m
   assert.deepEqual(got.map((f) => f.seq), [a]);
   db.exec("DELETE FROM sub_waste_runs");   // (as if not committed yet when the report reads the backstop)
   hook.at = run;
-  const [rep] = await s.report("claimrc12b", [{ seq: a, outcome: "defer", reason: "an earlier pull request", retryAt: H(1) }], t0);
+  // (two reports of it at once, a retried request: neither ends it; the second try's count goes with the deferral)
+  const deferral = { seq: a, outcome: "defer", reason: "second try: over its time limit", retryAt: H(1), slow: true };
+  const [[rep], [rep2]] = await Promise.all([s.report("claimrc12b", [deferral], t0), s.report("claimrc12b", [deferral], t0)]);
   assert.equal(hook.at, null, "the report's rejection was reached");
-  assert.ok(rep.ok);
+  assert.ok((rep.ok || rep2.ok) && !rep.rejected && !rep2.rejected, JSON.stringify([rep, rep2]));
   const row = db.prepare("SELECT state, reason FROM sub_queue WHERE seq = ?").get(a);
-  assert.deepEqual([row.state, row.reason], ["queued", "an earlier pull request"]);
+  assert.deepEqual([row.state, row.reason], ["queued", "second try: over its time limit"]);
+  assert.equal(db.prepare("SELECT n FROM sub_slow WHERE seq = ?").get(a).n, 1);
   // with no penalty, the backstop ends it
   db.exec("DELETE FROM sub_waste_runs");
   await s.claim(10, 8e6, "claimrc12c", 3600, new Date(H(2)), H(-130));
   assert.equal(db.prepare("SELECT state FROM sub_queue WHERE seq = ?").get(a).state, "rejected");
+  // the other keep limits are not paused: KEEP_MAX refusals alone end it even while the handle is deprioritized
+  const [b] = await bulk(db, s, "rc12", 1, H(-120), "rcb");
+  db.prepare("INSERT INTO sub_keeps (seq, n, since, last_at, kept, first_at) VALUES (?, ?, ?, ?, 1, ?)").run(b, KEEP_MAX - 1, H(-1), H(-1), H(-1));
+  db.prepare("INSERT OR IGNORE INTO sub_waste_runs (handle, since, until) VALUES ('rc12', ?, ?)").run(H(-2), H(70));
+  const gb = await s.claim(10, 8e6, "claimrc12d", 3600, new Date(H(2)), FAR);
+  assert.deepEqual(gb.map((f) => f.seq), [b]);
+  const [rb] = await s.report("claimrc12d", [{ seq: b, outcome: "defer", reason: "refused", keep: "count", retryAt: H(3) }], new Date(H(2)));
+  assert.ok(rb.ok && /refused with this file alone/.test(rb.rejected ?? ""), JSON.stringify(rb));
+  assert.equal(db.prepare("SELECT state FROM sub_queue WHERE seq = ?").get(b).state, "rejected");
 });
 
 test("the queue: fresh submissions each over the claim's size are not stuck behind each other's share (round 12 of #202397)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
