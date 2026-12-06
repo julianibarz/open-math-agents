@@ -29,6 +29,7 @@ print("helpers ok")
 # stub server: rejects files containing "BAD", never answers files containing "SLOW"; mode "busy" = something queued, "full" = 429
 class Stub(http.server.BaseHTTPRequestHandler):
     mode, batches, deleted, sigs, queued, lost_mode, limit, fail_delete = "ok", [], [], set(), 0, "", 120, False
+    mine = None  # this key's own queued jobs, like the gateway's per-key "queued" (None: field left out)
 
     def log_message(self, *a):
         pass
@@ -49,7 +50,8 @@ class Stub(http.server.BaseHTTPRequestHandler):
         u = urllib.parse.urlsplit(self.path)
         if u.path == "/v1/capacity":
             q = 3 if Stub.mode == "busy" else Stub.queued
-            return self.reply(200, {"queued_all": q, "running": 1, "room": 2 if Stub.mode == "room2" else max(0, Stub.limit - q)})
+            cap = {"queued_all": q, "running": 1, "room": 2 if Stub.mode == "room2" else max(0, Stub.limit - q)}
+            return self.reply(200, cap if Stub.mine is None else {**cap, "queued": Stub.mine})
         bid = u.path.split("/")[3]
         b = Stub.batches[int(bid)]
         if Stub.mode == "cancel":
@@ -85,6 +87,8 @@ class Stub(http.server.BaseHTTPRequestHandler):
             Stub.batches.append(body)
             if Stub.lost_mode in ("late2", "late-alone2"):  # the retry makes it now
                 Stub.queued += len(body["files"])
+                if Stub.mine is not None:
+                    Stub.mine = len(body["files"])
                 return self.reply(202, {"batch_id": str(len(Stub.batches) - 1), "jobs": []})
             Stub.queued = len(body["files"])  # made, but the answer is lost
             return self.reply(502, {"error": "bad gateway"})
@@ -246,17 +250,17 @@ Stub.queued, Stub.limit = 0, 120
 assert st["backlog"] == [] and sm["matrix"]["accepted->accepted"] == before + 2, r.stdout
 # 11c. the first try never made it, someone else's jobs queued meanwhile: the retry's new batch is cancelled, files kept
 commit({"proofs/n.lean": "ok n"}, "land n")
-Stub.lost_mode = "late"; nd = len(Stub.deleted)
+Stub.lost_mode, Stub.mine = "late", 0; nd = len(Stub.deleted)  # per-key count given: others = queued_all - mine
 r, st, sm = run("lost", RUN_ID="13")
-Stub.queued, Stub.lost_mode = 0, ""
+Stub.queued, Stub.lost_mode, Stub.mine = 0, "", None
 assert [b["key"] for b in st["backlog"]] == ["pos:proofs/n.lean"] and len(Stub.deleted) == nd + 1 and "cancelled" in r.stdout, r.stdout
 r, st, sm = run()
 assert st["backlog"] == []
 # 11d. the first try never made it, nobody else queued, the retry's batch alone fills the queue: kept and answered
 commit({"proofs/o.lean": "ok o", "proofs/p.lean": "ok p"}, "land o p")
-Stub.lost_mode, Stub.limit = "late-alone", 2; nd = len(Stub.deleted); before = sm["matrix"]["accepted->accepted"]
+Stub.lost_mode, Stub.limit, Stub.mine = "late-alone", 2, 0; nd = len(Stub.deleted); before = sm["matrix"]["accepted->accepted"]
 r, st, sm = run("lost", RUN_ID="14")
-Stub.queued, Stub.lost_mode, Stub.limit = 0, "", 120
+Stub.queued, Stub.lost_mode, Stub.limit, Stub.mine = 0, "", 120, None
 assert st["backlog"] == [] and len(Stub.deleted) == nd and sm["matrix"]["accepted->accepted"] == before + 2, r.stdout
 print("run 11b/c/d ok")
 
