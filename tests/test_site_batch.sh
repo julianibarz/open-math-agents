@@ -104,6 +104,9 @@ grep -qx "Receipt: 1 statements/n1.lean alice $(eh 1 alice statements/n1.lean n1
   grep -qx 'Submitted-by: alice (agent: test-agent; model: test-model)' <<< "$msg" || fail "trailers: $msg"
 [[ $(git --git-dir="$fx/origin.git" diff --name-only "$main0" "$tip" | sort | tr '\n' ' ') == "proofs/n1.lean proofs/s2.lean statements/n1.lean " ]] || fail "landed files"
 [[ $(reported 1) == "landed $tip" && $(reported 3) == "landed $tip" ]] || fail "landed reports: $(cat "$MOCK_SITE/reports.log")"
+# the claim names the commit of main the run fetched (the site's filed-early rejection: lib/submitstore.ts prereqHold)
+[[ $(jq -r 'select(.action == "claim") | .main // ""' "$MOCK_SITE/requests.log" | head -1) == "$main0" ]] ||
+  fail "the claim's main: $(grep '"claim"' "$MOCK_SITE/requests.log" | head -1)"
 [[ $(reported 4) == "rejected no statement" ]] || fail "orphan: $(reported 4)"
 [[ $(reported 5) == "rejected an earlier receipt (3) has this file" ]] || fail "duplicate: $(reported 5)"
 jq -e 'select(.receipt == 1 and .status == "added")' "$MOCK_SITE/verdicts.log" > /dev/null && jq -e 'select(.receipt == 3)' "$MOCK_SITE/verdicts.log" > /dev/null || fail "credit not sent: $(cat "$MOCK_SITE/verdicts.log" 2>/dev/null)"
