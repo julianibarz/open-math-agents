@@ -12,8 +12,8 @@ concurrency:
   group: test-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 # 6 Dec: as one serial job the suite took 28-30 min against its 30-minute limit. It now runs as three jobs
-# on separate runners, with the same tests in the same order within each job. The merger tests share fixed
-# /tmp lock and clock files, so they stay in one job.
+# on separate runners (about 10 min each), with the same tests in the same order within each job. The merger tests
+# share fixed /tmp lock and clock files, so they stay in one job; only the site job installs the npm packages.
 jobs:
   merger:
     name: test (merger, writer, client)
@@ -30,11 +30,10 @@ jobs:
           --health-cmd pg_isready --health-interval 3s --health-timeout 3s --health-retries 10
     steps:
       - uses: actions/checkout@v4
+      # (node 22 for test_oma_batch.sh's type-stripped lib/submitcore.ts check; no package of node_modules is read here)
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-      - run: npm ci
       - name: Verify group merge commits
         run: python3 -I tests/test_group_commits.py && python3 -I tests/test_group_receipt.py && python3 -I tests/test_publication_guard.py
       - name: Submission gate (lint)
@@ -105,12 +104,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
+      - uses: actions/checkout@v4   # (bash, git, jq and python only: no Node here)
       - name: Shared batch proof discovery
         run: bash tests/test_batch_list.sh && bash tests/test_batch_discovery.sh && bash tests/test_batch_early.sh && bash tests/test_batch_heads.sh && bash tests/test_batch_merge_heads.sh && bash tests/test_batch_pr.sh
       - name: The site's queue landed by the batch job (tools/site_batch.sh against a mock site)
