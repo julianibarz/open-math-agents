@@ -729,7 +729,9 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     // jobs never split one.
     let capOff = false, prevOthersWait = false;   // (a fill round: below)
     for (let round = 0; round < 6 && got < n; round++) {
-      // The window: the 200 first in turns (penalized handles last); and, outside it, at most one more row only the
+      // The window: the 200 first in turns (penalized handles last), once the claim has taken something only of those
+      // that can still be taken (that fit the room left, not claimed alone), so a later round's window is not filled
+      // again with what was passed over; and, outside it, at most one more row only the
       // starvation guard may take (guard_only): the oldest overdue starved submission (first keep
       // CLAIM_STARVE_OVERDUE_HOURS old; a non-penalized handle's first), so the guard reaches it however many others wait
       // (Metavert's P1 on #202397) without it, or its handle, counting in the window's turns or shares.
@@ -744,10 +746,12 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
          WHERE ${rowClaimable(!!hd, 6)} GROUP BY q.submission HAVING ${subReady("q.submission", !!hd, 6)}) g
          LEFT JOIN sub_waste w ON w.handle = lower(g.handle) AND w.until > ?1)
          SELECT * FROM (SELECT *, 0 AS guard_only, ROW_NUMBER() OVER (PARTITION BY penalized, failed, lower(handle) ORDER BY first) AS turn FROM c
+           WHERE ?8 = 0 OR (files <= ?9 AND size <= ?10 AND lapses < ?11)
            ORDER BY penalized, failed, turn, first LIMIT 200)
          UNION ALL
          SELECT * FROM (SELECT *, 1 AS guard_only, 0 AS turn FROM c WHERE starved = 1 AND first_keep <= ?5 ORDER BY penalized, first LIMIT 1)`,
-      ).bind(nowIso, receivedBefore, starve, recent, new Date(overdue).toISOString(), ...(hd ? [hd.since, hd.gen] : [])).all<{ submission: string; first: number; files: number; size: number; seqs: string; handle: string; received: string; failed: number; ever: number; starved: number; last_keep: string; first_keep: string | null; lapses: number; penalized: number; guard_only: number; turn: number }>());
+      ).bind(nowIso, receivedBefore, starve, recent, new Date(overdue).toISOString(), hd ? hd.since : null, hd ? hd.gen : null,
+        got > 0 ? 1 : 0, n - got, maxBytes - bytes, LAPSES_ALONE).all<{ submission: string; first: number; files: number; size: number; seqs: string; handle: string; received: string; failed: number; ever: number; starved: number; last_keep: string; first_keep: string | null; lapses: number; penalized: number; guard_only: number; turn: number }>());
       const win = rows.results.filter((g) => !Number(g.guard_only));
       const extra = rows.results.filter((g) => Number(g.guard_only) && !win.some((x) => x.submission === g.submission));
       // A penalized handle (waste rate) is at the back: while any other handle's submission is a candidate, its

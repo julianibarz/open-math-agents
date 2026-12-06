@@ -1669,6 +1669,24 @@ test("the queue: fresh submissions each over the claim's size are not stuck behi
   assert.equal(new Set(got.map((f) => f.handle)).size, 1);
 });
 
+test("the queue: a later round's window holds only what can still fit (round 14 of #202397)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const s = new D1SubmitStore(d1(db));
+  const t0 = new Date(), H = (h) => new Date(t0.getTime() + h * 3600_000).toISOString();
+  keysOf.wsa = OTHER.pub;
+  const a = await bulk(db, s, "wsa", 200, H(-9), "wa");
+  for (let j = 0; j < 24; j++) {
+    keysOf[`wsb${j}`] = OTHER.pub;
+    const b = await bulk(db, s, `wsb${j}`, 8, H(-5), `wb${j}x`);
+    db.prepare("UPDATE sub_blobs SET size = 1500000 WHERE sha256 = (SELECT sha256 FROM sub_receipts WHERE seq = ?)").run(b[0]);
+  }
+  // 1 MB a claim: every other handle's file is over it; before, each round's window was 8 of wsa's and 192 of those
+  const got = await s.claim(60, 1e6, "claimws", 3600, t0, FAR);
+  assert.equal(got.length, 60);
+  assert.ok(got.every((f) => f.handle === "wsa"));
+  assert.ok(a.length >= 60);
+});
+
 // --- door storage: what a submission may add is reserved before anything is written; files only with their receipts ----
 const count = (db, sql, ...a) => Number(db.prepare(sql).get(...a).n);
 const seedHour = (db, handle, n, at = new Date().toISOString()) => {
