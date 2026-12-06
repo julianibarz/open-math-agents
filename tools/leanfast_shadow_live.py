@@ -267,7 +267,7 @@ def capacity(notes: list, ours: int = 0) -> int:
     if q > ours or (room <= 0 and not ours):
         notes.append(f"server busy: {q} queued, {cap.get('running')} running, room {room}")
         return 0
-    return room
+    return max(room, 1) if ours else room  # our own batch filling the queue is not someone else's
 
 
 INVALID = (400, 422)             # the gateway's answers for a batch it will never take (bad path, shape)
@@ -288,10 +288,7 @@ def submit(body: dict, notes: list):
             bid = ans.get("batch_id") if isinstance(ans, dict) else None
             if isinstance(bid, str) and bid:
                 if i and not ans.get("duplicate") and capacity(notes, ours=len(body["files"])) <= 0:
-                    try:
-                        lf.request("DELETE", f"/v1/batches/{urllib.parse.quote(bid)}", timeout=30)
-                    except Exception:  # noqa: BLE001  the lease cancels its queued jobs anyway
-                        pass
+                    cancel(bid, notes)
                     notes.append(f"submit {body['client_batch_id']}: made only on retry while others queued: cancelled")
                     return None, "busy"
                 return bid, None
@@ -339,11 +336,35 @@ def follow(bid: str, keys: set, deadline: float, notes: list) -> dict:
         if done:
             break
     if left:
-        try:
-            lf.request("DELETE", f"/v1/batches/{urllib.parse.quote(bid)}", timeout=30)
-        except Exception:  # noqa: BLE001  the lease cancels it anyway
-            pass
+        cancel(bid, notes)
     return got
+
+
+ORPHANS: list = []  # batches whose cancel could not be confirmed: cancelled again by later runs (state "orphans")
+
+
+def cancel(bid: str, notes: list):
+    """DELETE a batch of ours. The lease alone is not enough: polling GET /v1/events with the shared key renews the
+    leases of all its batches. A cancel that fails is kept and tried again by the next runs."""
+    try:
+        lf.request("DELETE", f"/v1/batches/{urllib.parse.quote(bid)}?n={nonce()}", timeout=30)
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            ORPHANS.append({"batch_id": bid, "tries": 1}); notes.append(f"cancel {bid}: HTTP {e.code}, kept to retry")
+    except Exception as e:  # noqa: BLE001
+        ORPHANS.append({"batch_id": bid, "tries": 1}); notes.append(f"cancel {bid}: {type(e).__name__}, kept to retry")
+
+
+def retry_orphans(old: list, notes: list):
+    for o in old:
+        if not isinstance(o, dict) or not isinstance(o.get("batch_id"), str):
+            continue
+        n = len(ORPHANS)
+        cancel(o["batch_id"], notes)
+        if len(ORPHANS) > n:
+            ORPHANS[-1]["tries"] = int(o.get("tries") or 0) + 1
+            if ORPHANS[-1]["tries"] > 20:
+                notes.append(f"cancel {o['batch_id']}: given up after 20 tries"); ORPHANS.pop()
 
 
 def bare(it: dict) -> dict:
@@ -361,6 +382,7 @@ def main():
         clone_main(notes)
     head = git("rev-parse", "HEAD").strip()
 
+    retry_orphans(list(state.get("orphans") or []), notes)
     pos, cursor, reset, bad = positives(state, head, notes)
     queue, overflow = merge_backlog(list(state.get("backlog") or []), pos)
     skipped = [{"when": now, "key": it["key"], "path": it["path"], "why": "backlog overflow"} for it in overflow]
@@ -441,7 +463,7 @@ def main():
            "answered": len(rows), "backlog": len(backlog), "skipped": len(skipped), "wall_s": round(time.time() - t0, 1),
            "notes": notes[:20]}
     new_summary = add_summary(summary, rows, skipped, run, reset)
-    new_state = {"cursor": cursor, "backlog": backlog, "updated": now}
+    new_state = {"cursor": cursor, "backlog": backlog, "orphans": ORPHANS, "updated": now}
 
     live = out_dir / "live"; live.mkdir(parents=True, exist_ok=True)
     (live / "state.json").write_text(json.dumps(new_state, indent=1) + "\n", encoding="utf-8")

@@ -28,7 +28,7 @@ print("helpers ok")
 
 # stub server: rejects files containing "BAD", never answers files containing "SLOW"; mode "busy" = something queued, "full" = 429
 class Stub(http.server.BaseHTTPRequestHandler):
-    mode, batches, deleted, sigs, queued, lost_mode, limit = "ok", [], [], set(), 0, "", 120
+    mode, batches, deleted, sigs, queued, lost_mode, limit, fail_delete = "ok", [], [], set(), 0, "", 120, False
 
     def log_message(self, *a):
         pass
@@ -73,12 +73,15 @@ class Stub(http.server.BaseHTTPRequestHandler):
             tags = [b["client_batch_id"] for b in Stub.batches]
             if body["client_batch_id"] in tags:  # the repeated id: the batch it already made
                 return self.reply(200, {"batch_id": str(tags.index(body["client_batch_id"])), "jobs": [], "duplicate": True})
-            Stub.batches.append(body); Stub.queued = len(body["files"])
-            if Stub.lost_mode == "late":  # the first try never made it; others' jobs arrived meanwhile
-                Stub.batches.pop(); Stub.queued = 5; Stub.lost_mode = "late2"
-            elif Stub.lost_mode == "late2":  # the retry makes it now
+            if Stub.lost_mode in ("late", "late-alone"):  # the first try never made it (others queued meanwhile, or not)
+                Stub.queued = 5 if Stub.lost_mode == "late" else 0
+                Stub.lost_mode += "2"
+                return self.reply(502, {"error": "bad gateway"})
+            Stub.batches.append(body)
+            if Stub.lost_mode in ("late2", "late-alone2"):  # the retry makes it now
                 Stub.queued += len(body["files"])
                 return self.reply(202, {"batch_id": str(len(Stub.batches) - 1), "jobs": []})
+            Stub.queued = len(body["files"])  # made, but the answer is lost
             return self.reply(502, {"error": "bad gateway"})
         if Stub.mode == "auth":
             return self.reply(401, {"error": "bad signature"})
@@ -89,6 +92,8 @@ class Stub(http.server.BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         self.sig_once()
+        if Stub.fail_delete:
+            return self.reply(503, {"error": "unavailable"})
         Stub.deleted.append(self.path); self.reply(200, {})
 
 
@@ -237,7 +242,26 @@ Stub.queued, Stub.lost_mode = 0, ""
 assert [b["key"] for b in st["backlog"]] == ["pos:proofs/n.lean"] and len(Stub.deleted) == nd + 1 and "cancelled" in r.stdout, r.stdout
 r, st, sm = run()
 assert st["backlog"] == []
-print("run 11b/c ok")
+# 11d. the first try never made it, nobody else queued, the retry's batch alone fills the queue: kept and answered
+commit({"proofs/o.lean": "ok o", "proofs/p.lean": "ok p"}, "land o p")
+Stub.lost_mode, Stub.limit = "late-alone", 2; nd = len(Stub.deleted); before = sm["matrix"]["accepted->accepted"]
+r, st, sm = run("lost", RUN_ID="14")
+Stub.queued, Stub.lost_mode, Stub.limit = 0, "", 120
+assert st["backlog"] == [] and len(Stub.deleted) == nd and sm["matrix"]["accepted->accepted"] == before + 2, r.stdout
+print("run 11b/c/d ok")
+
+# 11e. a cancel that fails is kept in the state and done by the next run
+commit({"proofs/q.lean": "SLOW q"}, "land q")
+Stub.fail_delete = True
+r, st, sm = run(WAIT_S="3", RUN_ID="15")
+assert len(st["orphans"]) == 1 and "kept to retry" in r.stdout
+Stub.fail_delete = False; nd = len(Stub.deleted)
+r, st, sm = run("busy", RUN_ID="16")
+assert st["orphans"] == [] and len(Stub.deleted) == nd + 1, (st["orphans"], Stub.deleted[-3:], nd, r.stdout)
+(main / "proofs/q.lean").write_text("ok q"); g("add", "-A"); g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "q")
+r, st, sm = run(RUN_ID="17")
+assert st["backlog"] == []
+print("run 11e ok")
 
 # 12. a broken state file stops the run instead of starting over
 (state / "live/state.json").write_text("{broken")
