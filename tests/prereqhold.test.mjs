@@ -64,14 +64,16 @@ function d1(db, hook = { stmt() {}, batch() {} }) {
   };
 }
 const FAR = "2999-01-01T00:00:00.000Z", MAIN = "c".repeat(40);
-// the stub of the main index: files on main (path -> when it reached main) and the sync time
+// the stub of the main index: files on main (path -> when it reached main) and the sync time. A row is on main only
+// when its load_gen is main_sync's (lib/mainindex.ts): the stub writes the current one.
 function index(db, files, syncedAt, commit = MAIN) {
-  for (const [path, at] of Object.entries(files)) {
-    db.prepare("INSERT OR REPLACE INTO main_files (path, blob, norm_len, added_at) VALUES (?, ?, NULL, ?)").run(path, "b".repeat(40), at);
-  }
   // (a sync publishing: the generation moves, as lib/submitstore.ts mainSync moves it)
   db.prepare(`INSERT INTO main_sync (k, commit_sha, synced_at, observed_at, gen) VALUES (1, ?1, ?2, ?2, 1)
     ON CONFLICT (k) DO UPDATE SET commit_sha = ?1, synced_at = ?2, observed_at = ?2, pending = NULL, gen = gen + 1`).run(commit, syncedAt);
+  for (const [path, at] of Object.entries(files)) {
+    db.prepare(`INSERT OR REPLACE INTO main_files (path, blob, norm_len, added_at, load_gen)
+      VALUES (?, ?, NULL, ?, (SELECT load_gen FROM main_sync WHERE k = 1))`).run(path, "b".repeat(40), at);
+  }
 }
 const iso = (t, ms = 0) => new Date(t.getTime() + ms).toISOString();
 const state = (db, seq) => ({ ...db.prepare("SELECT state, reason FROM sub_queue WHERE seq = ?").get(seq) });
@@ -329,4 +331,40 @@ test("fail open: a store built without the hold, or a sync in progress, holds an
     const got = await s.claim(10, 8e6, `claimopen${pending ? 1 : 0}`, 3600, new Date(t0.getTime() + 180_000), FAR);
     assert.deepEqual(got.map((f) => f.seq).sort((x, y) => x - y), [a["proofs/pr.lean"], c["proofs/w.lean"]], name);
   }
+});
+
+test("a main_files row of another load (stale load_gen) is not on main: no rejection, no exemption, no 'on main by its receipt'", { skip }, async () => {
+  const { db, s } = await fresh();
+  const t0 = new Date();
+  const stale = (path, at) => db.prepare(`INSERT OR REPLACE INTO main_files (path, blob, norm_len, added_at, load_gen)
+    VALUES (?, ?, NULL, ?, (SELECT load_gen FROM main_sync WHERE k = 1) - 1)`).run(path, "b".repeat(40), at);
+  // (1) the prerequisite's only row is of an older load, added after the proof was received: not filed early (claimed)
+  const a = await send(s, "alice", { "proofs/lg1.lean": "p" }, t0);
+  index(db, {}, iso(t0, 120_000));
+  db.prepare("UPDATE main_sync SET load_gen = 5 WHERE k = 1").run();
+  stale("statements/lg1.lean", iso(t0, 60_000));
+  const t1 = new Date(t0.getTime() + 180_000);
+  assert.deepEqual((await s.claim(10, 8e6, "claimlg0001", 3600, t1, FAR, { main: MAIN })).map((f) => f.seq), [a["proofs/lg1.lean"]]);
+  // (2) the prerequisite on main (this load) after the receipt, the proof's own path only in an older load: no
+  // replacement exemption, rejected as filed early; and the same with the path in this load: exempt
+  const b = await send(s, "bob", { "proofs/lg2.lean": "p2", "proofs/lg3.lean": "p3" }, t0);
+  index(db, { "statements/lg2.lean": iso(t0, 60_000), "statements/lg3.lean": iso(t0, 60_000), "proofs/lg3.lean": iso(t0, -86_400_000) }, iso(t1));
+  stale("proofs/lg2.lean", iso(t0, -86_400_000));
+  await s.claim(10, 8e6, "claimlg0002", 3600, t1, FAR, { main: MAIN });
+  assert.equal(state(db, b["proofs/lg2.lean"]).state, "rejected");
+  assert.equal(state(db, b["proofs/lg3.lean"]).state, "claimed");
+  // (3) the hold: a prerequisite whose only row is of an older load, added before the receipt, is not "on main by the
+  // receipt": the proof is held while another submission's statement waits; with the row in this load it is not held
+  const c = await send(s, "carol", { "statements/lg4.lean": "s4", "statements/lg5.lean": "s5", "statements/lg6.lean": "s6" }, t0);
+  for (const seq of Object.values(c)) db.prepare("UPDATE sub_queue SET retry_at = ? WHERE seq = ?").run(FAR, seq);
+  const d = await send(s, "alice", { "proofs/lg4.lean": "p4" }, new Date(t0.getTime() + 1000));
+  const e = await send(s, "bob", { "proofs/lg5.lean": "p5" }, new Date(t0.getTime() + 1000));
+  // (and a proof whose own path is only in an older load: not a replacement, held as well)
+  const g = await send(s, "carol", { "proofs/lg6.lean": "p6" }, new Date(t0.getTime() + 1000));
+  index(db, { "statements/lg5.lean": iso(t0, -3600_000) }, iso(t1));
+  stale("statements/lg4.lean", iso(t0, -3600_000));
+  stale("proofs/lg6.lean", iso(t0, -86_400_000));
+  assert.deepEqual((await s.claim(10, 8e6, "claimlg0003", 3600, t1, FAR)).map((f) => f.seq), [e["proofs/lg5.lean"]]);
+  assert.equal(state(db, d["proofs/lg4.lean"]).state, "queued");
+  assert.equal(state(db, g["proofs/lg6.lean"]).state, "queued");
 });

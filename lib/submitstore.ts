@@ -242,14 +242,19 @@ export type PrereqHoldDeps = { prerequisiteOf: typeof prerequisiteOf; mainGenGua
 const PREREQ_SCAN = 2000, FILED_EARLY_MAX = 200, FILED_EARLY_CHUNK = 50;
 const sec = (x: string) => `CAST(strftime('%s', ${x}) AS INTEGER)`;
 /**
+ * A main_files row (alias `m`) that is in the index: of the load main_sync records (lib/mainindex.ts: rows of other
+ * loads, or removed, keep only their first addition and are not on main). Every read of main_files here carries it.
+ */
+const onMain = (m: string) => `${m}.load_gen = (SELECT load_gen FROM main_sync WHERE k = 1)`;
+/**
  * Held (PREREQ_HOLD_MAX_HOURS): the queue row `q` and receipt `r` named (fixed aliases, written by claim() only). ?6 the
  * window's start, ?7 the index generation prereqHold read (guard: lib/mainindex.ts MAIN_GEN_GUARD, its parameter ?7).
  * Cheap tests first (main_files by primary key), the scan of the prerequisite's receipts last.
  */
 const prereqHeld = (q: string, r: string, guard: string) => `EXISTS (SELECT 1 FROM sub_prereq hp WHERE hp.seq = ${q}.seq
           AND ${q}.state = 'queued' AND ${r}.received_at > ?6
-          AND NOT EXISTS (SELECT 1 FROM main_files hm WHERE hm.path = hp.pre AND ${sec("hm.added_at")} <= ${sec(`${r}.received_at`)})
-          AND NOT EXISTS (SELECT 1 FROM main_files ho WHERE ho.path = ${r}.path)
+          AND NOT EXISTS (SELECT 1 FROM main_files hm WHERE hm.path = hp.pre AND ${onMain("hm")} AND ${sec("hm.added_at")} <= ${sec(`${r}.received_at`)})
+          AND NOT EXISTS (SELECT 1 FROM main_files ho WHERE ho.path = ${r}.path AND ${onMain("ho")})
           AND NOT EXISTS (SELECT 1 FROM sub_keeps hk WHERE hk.seq = ${q}.seq)
           AND NOT EXISTS (SELECT 1 FROM sub_receipts hs INDEXED BY sub_receipts_submission WHERE hs.submission = ${r}.submission AND hs.path = hp.pre)
           AND ${guard.replace("?", "?7")}
@@ -955,9 +960,9 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         const early = (await this.db.prepare(
           `WITH e AS MATERIALIZED (SELECT q.seq, p.pre, r.submission, r.path FROM sub_prereq p CROSS JOIN sub_queue q ON q.seq = p.seq
              CROSS JOIN sub_receipts r ON r.seq = q.seq CROSS JOIN main_files m ON m.path = p.pre
-             WHERE q.state = 'queued' AND ${sec("m.added_at")} > ${sec("r.received_at")})
+             WHERE q.state = 'queued' AND ${onMain("m")} AND ${sec("m.added_at")} > ${sec("r.received_at")})
            SELECT e.seq FROM e WHERE NOT EXISTS (SELECT 1 FROM sub_claim_files cf WHERE cf.seq = e.seq)
-             AND NOT EXISTS (SELECT 1 FROM main_files mo WHERE mo.path = e.path)
+             AND NOT EXISTS (SELECT 1 FROM main_files mo WHERE mo.path = e.path AND ${onMain("mo")})
              AND NOT EXISTS (SELECT 1 FROM sub_receipts rs INDEXED BY sub_receipts_submission WHERE rs.submission = e.submission AND rs.path = e.pre)
            ORDER BY e.seq LIMIT ${FILED_EARLY_MAX}`,
         ).all<{ seq: number }>()).results.map((x) => Number(x.seq));
@@ -975,8 +980,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
                  AND NOT EXISTS (SELECT 1 FROM sub_claim_files cf WHERE cf.seq = sub_queue.seq)
                  AND ${guard} AND EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND commit_sha = ?)
                  AND EXISTS (SELECT 1 FROM sub_prereq p CROSS JOIN sub_receipts r ON r.seq = p.seq CROSS JOIN main_files m ON m.path = p.pre
-                   WHERE p.seq = sub_queue.seq AND ${sec("m.added_at")} > ${sec("r.received_at")}
-                     AND NOT EXISTS (SELECT 1 FROM main_files mo WHERE mo.path = r.path)
+                   WHERE p.seq = sub_queue.seq AND ${onMain("m")} AND ${sec("m.added_at")} > ${sec("r.received_at")}
+                     AND NOT EXISTS (SELECT 1 FROM main_files mo WHERE mo.path = r.path AND ${onMain("mo")})
                      AND NOT EXISTS (SELECT 1 FROM sub_receipts rs INDEXED BY sub_receipts_submission WHERE rs.submission = r.submission AND rs.path = p.pre))`,
             ).bind(nowIso, chunk, gen, main),
             this.db.prepare(
