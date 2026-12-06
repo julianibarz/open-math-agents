@@ -6,7 +6,8 @@ signature is refused with 401, as lts-api's seen_sigs). State in $MOCK_LF: limit
 POST that would queue more is refused with 429, as lts-api), room (the capacity's room; default limit minus the jobs
 still queued), rooms (one room per line, each used by one capacity call before the default), full (429 for every POST
 while it exists; "n" in it: only the next n POSTs; fullskip n: the next n POSTs pass before it applies), down (every POST answers 503), auth401 (n: the next n signed
-requests get 401), gone (every events request answers 404), deletefail (every DELETE answers 500; "n" in it: only the
+requests get 401), gone (every events request answers 404), eventsdown (every events request answers 503),
+retryafter (the Retry-After of a 429, default 1), deletefail (every DELETE answers 500; "n" in it: only the
 next n), delete404 (every DELETE answers 404), renewslow (seconds every renew takes), postdelay (seconds every POST
 takes), env (the env_commit to answer with, default the oma_commit sent), delay (seconds before a "straggler" file's
 result, default 6), onpost (a bash command run once, at the next POST).
@@ -154,6 +155,8 @@ class H(BaseHTTPRequestHandler):
             bid, after, wait = parts[3], int(q.get("after", 0)), min(int(q.get("wait", 0)), 2)
             if read("gone", None) is not None:
                 return self.send(404, {"error": "no such batch"})
+            if read("eventsdown", None) is not None:
+                return self.send(503, {"error": "mock: events down"})
             end = time.time() + wait
             while True:
                 with LOCK:
@@ -198,7 +201,8 @@ class H(BaseHTTPRequestHandler):
         if read("down", None) is not None:
             return self.send(503, {"error": "mock: down"})
         if not take("fullskip") and take("full"):
-            return self.send(429, {"error": "queue full", "queued_all": 120, "limit": 120, "retry_after_s": 1}, {"Retry-After": "1"})
+            ra = read("retryafter", "1") or "1"
+            return self.send(429, {"error": "queue full", "queued_all": 120, "limit": 120, "retry_after_s": int(ra)}, {"Retry-After": ra})
         limit = int(read("limit", "120"))
         with LOCK:
             cb = b.get("client_batch_id")

@@ -2,7 +2,8 @@
 """A stand-in for the site's queue (app/api/queue), its list of open pull requests (/api/pending?view=earliest) and its
 ledger (/api/verdict), for testing tools/site_batch.sh. State in the directory $MOCK_SITE: live ("true"/"false"),
 claim.json (the files of the next claim, served once), notrecorded (receipt numbers a report answers ok: false for,
-once), omitrows (receipt numbers a report's answer leaves out of its results, not recorded, once), owed.json (the
+once), omitrows (receipt numbers a report's answer leaves out of its results, not recorded, once), renewslow (seconds
+the next renewal takes, once; this server answers one request at a time), owed.json (the
 sweep's files), earliest.json; every request is logged to requests.log, reports to reports.log, credit states to credits.log, ledger calls to verdicts.log (JSON lines)."""
 import json, os, sys, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -52,6 +53,9 @@ class H(BaseHTTPRequestHandler):
                 with open(os.path.join(D, "held.json"), "w") as f: json.dump([x["seq"] for x in files], f)
             return self.send(200, {"live": True, "claim": b.get("claim"), "files": files})
         if a == "renew":   # "lapsed" in the state directory: the claim holds nothing any more
+            slow = read("renewslow", "").strip()   # renewslow: seconds the next renewal takes (once)
+            if slow:
+                os.remove(os.path.join(D, "renewslow")); time.sleep(float(slow))
             held = [] if os.path.exists(os.path.join(D, "lapsed")) else json.loads(read("held.json", "[]"))
             return self.send(200, {"ok": True, "held": held})
         if a == "report":   # notrecorded (optional): receipt numbers answered ok: false, once (the file is then removed)
