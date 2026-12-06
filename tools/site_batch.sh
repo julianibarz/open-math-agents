@@ -193,9 +193,12 @@ time_left "$check_max" || { log "the run's deadline is too near for a claim's ch
 #                       official verdict: the server has no statement guard, axiom audit or shortest-proof rule); its
 #                       rejections (a genuine Lean error) are final. land: a new file the server accepts lands without
 #                       that check, in waves (BATCH_WAVE_SECONDS, 150), and its proofs follow in a later round.
-#   SITE_REMOTE_FAULT   defer (default): a server fault that is not a timeout goes back to the queue, no try used (block:
-#                       a week at most); local: checked here instead (Guillaume's client's plan). A lint fault is always
-#                       checked here (the official lint gives the author the reason).
+#   SITE_REMOTE_FAULT   defer (default): a check on the server that ended with no verdict (a fault, a timeout outside
+#                       Lean's own) is a runner failure, as one here: back to the queue with runnerFault, no try used, at
+#                       most SITE_RUNNER_FAULTS (3) times a file, then checked here; the server's other failures (a POST
+#                       refused, no room, a lost batch, the server silent) go back, no try used (block: a week at most);
+#                       local: checked here instead (Guillaume's client's plan). A lint fault is always checked here (the
+#                       official lint gives the author the reason).
 # The server unreachable: nothing is claimed (SITE_REMOTE_FAULT=local: the claim is checked here instead). A claim may
 # still hold more files than the room (whole submissions): tools/site_batch_remote.sh sends them in parts that fit.
 # The server failing before any file of the claim was sent: exit 7 (back off), below.
@@ -253,7 +256,7 @@ else
 fi
 ans=$(queue_api "$(jq -nc --arg c "$CLAIM" --argjson n "$claim_n" '{action: "claim", claim: $c, n: $n}')") || die "cannot claim from the site's queue"
 jq -e '.files | length > 0' <<< "$ans" > /dev/null || { log "the site's queue is empty"; exit 0; }
-declare -A SLOWREP=() REPORTED=() ENVC=(); declare -a AT_MS=() SLOW=() ATTEMPTS=() SEQ=() ENTRY=() PATHS=() BLOB=() HANDLE=() AT=() AT_ISO=() AGENT=() MODEL=() KIND=() STATUS=() VERDICT=() REASON=() WAIT=() RETRY=() KEEP=() SUBM=() GROUP=() REFUSED=() CLAIMS=()
+declare -A SLOWREP=() RUNREP=() PASSED=() REPORTED=() ENVC=(); declare -a AT_MS=() SLOW=() ATTEMPTS=() RUNF=() SEQ=() ENTRY=() PATHS=() BLOB=() HANDLE=() AT=() AT_ISO=() AGENT=() MODEL=() KIND=() STATUS=() VERDICT=() REASON=() WAIT=() RETRY=() KEEP=() SUBM=() GROUP=() REFUSED=() CLAIMS=()
 # a blocker that may clear (an earlier pull request or batch, a review flag): the file waits and is tried again, for a
 # week from its first try; after that it is rejected (and can be sent again)
 # The week counts from the receipt's first claim, not from when it was received: a receipt that sat unclaimed in a backlog
@@ -304,6 +307,8 @@ while IFS= read -r row; do
   SLOW+=("$(jq -r 'if (.slow | type) == "number" and .slow >= 0 and .slow < 1e6 then (.slow | floor) else "" end' <<< "$row" 2>/dev/null)")
   # its attempts so far, this claim included (the site's sub_queue.attempts: faults and this claim)
   ATTEMPTS+=("$(jq -r 'if (.attempts | type) == "number" and .attempts >= 0 and .attempts < 1e6 then (.attempts | floor) else "" end' <<< "$row" 2>/dev/null)")
+  # its checks that ended with no verdict (a runner failure) and went back without spending an attempt (sub_slow.f)
+  RUNF+=("$(jq -r 'if (.runnerFaults | type) == "number" and .runnerFaults >= 0 and .runnerFaults < 1e6 then (.runnerFaults | floor) else "" end' <<< "$row" 2>/dev/null)")
   if [[ $b != "$(jq -r .gitBlob <<< "$row")" ]]; then VERDICT[N]=rejected; REASON[N]="the content does not match its receipt"; fi
   N=$(( N + 1 ))
 done < <(jq -c '.files[]' <<< "$ans")
@@ -320,8 +325,9 @@ results() {  # the report: landed / defer / rejected / fault for every file (not
     if [[ -n ${LANDED_AT[$i]:-} ]]; then out+=$(jq -nc --argjson s "${SEQ[$i]}" --arg c "${LANDED_AT[$i]}" '{seq: $s, outcome: "landed", sha: $c}')
     elif [[ ${VERDICT[$i]} == defer ]]; then
       out+=$(jq -nc --argjson s "${SEQ[$i]}" --arg r "${REASON[$i]}" --arg t "$(date -u -d "@${RETRY[$i]:-$(( $(date +%s) + 7200 ))}" +%Y-%m-%dT%H:%M:%SZ)" \
-        --arg k "${KEEP[$i]:-}" --arg w "${SLOWREP[$i]:-}" \
-        '{seq: $s, outcome: "defer", reason: $r, retryAt: $t} + (if $k == "" then {} else {keep: $k} end) + (if $w == "" then {} else {slow: true} end)')
+        --arg k "${KEEP[$i]:-}" --arg w "${SLOWREP[$i]:-}" --arg f "${RUNREP[$i]:-}" --arg p "${PASSED[$i]:-}" \
+        '{seq: $s, outcome: "defer", reason: $r, retryAt: $t} + (if $k == "" then {} else {keep: $k} end) + (if $w == "" then {} else {slow: true} end)
+         + (if $f == "" then {} else {runnerFault: true} end) + (if $p == "" then {} else {slowPassed: true} end)')
     elif [[ ${VERDICT[$i]} == rejected ]]; then out+=$(jq -nc --argjson s "${SEQ[$i]}" --arg r "${REASON[$i]}" '{seq: $s, outcome: "rejected", reason: $r}')
     else out+=$(jq -nc --argjson s "${SEQ[$i]}" --arg r "${REASON[$i]:-not landed this time}" '{seq: $s, outcome: "fault", reason: $r}'); fi
     out+=$'\n'
@@ -675,7 +681,8 @@ check_one() {  # $1 index, $2 phase tip; writes $BC/v.<index>.json
 # resource failure is checked again alone in this claim, as before.
 second_try_ok=0
 (( N > 0 )) && [[ ${SITE_SECOND_TRY:-1} != 0 ]] && second_try_ok=1
-for (( i = 0; i < N; i++ )); do [[ ${SLOW[$i]} =~ ^[0-9]{1,6}$ && ${ATTEMPTS[$i]} =~ ^[0-9]{1,6}$ ]] || second_try_ok=0; done
+for (( i = 0; i < N; i++ )); do [[ ${SLOW[$i]} =~ ^[0-9]{1,6}$ && ${ATTEMPTS[$i]} =~ ^[0-9]{1,6}$ && ${RUNF[$i]} =~ ^[0-9]{1,6}$ ]] || second_try_ok=0; done
+runner_max=${SITE_RUNNER_FAULTS:-3}; [[ $runner_max =~ ^[0-9]{1,2}$ ]] || runner_max=3
 max_attempts=${SITE_MAX_ATTEMPTS:-5}; [[ $max_attempts =~ ^[1-9][0-9]?$ ]] || max_attempts=5   # lib/submitstore.ts MAX_ATTEMPTS
 second_retry=${SITE_SECOND_TRY_SECONDS:-600}; [[ $second_retry =~ ^[0-9]{1,6}$ ]] || second_retry=600
 second_retry=$(( 10#$second_retry < 60 ? 60 : 10#$second_retry ))
@@ -686,6 +693,12 @@ retry_worthy() {  # $1 index (an older site): a fault, a timeout or a resource f
 # minutes, far from any limit (Dec 4-5 logs); nor is "out of memory", which the memory cap's kill and others share:
 # both are faults, so the site's MAX_ATTEMPTS, not this rule, decides them)
 timed_out() { jq -e 'select(.verdict == "rejected" or .verdict == "fault") | (.reason // "") | startswith("timeout: ")' "$BC/v.$1.json" > /dev/null 2>&1; }
+# A runner failure: the checker gave no verdict at all ("checker produced no verdict (exit N)", tools/batch_check.sh;
+# "the checker printed no verdict"), whole reason, nothing of the file's in it. On the site lane most came after about two
+# minutes, far from any limit (Dec 4-5 logs: 73 of 87 re-checks), so they are not the file's doing: such a file goes
+# back to the queue without spending an attempt (runnerFault, counted in sub_slow.f), at most SITE_RUNNER_FAULTS (3)
+# times; after that, a fault as any other (the site's MAX_ATTEMPTS, the last checked alone).
+runner_failed() { jq -e '.verdict == "fault" and ((.reason // "") | test("^(checker produced no verdict \\(exit [0-9]{1,3}\\)|the checker printed no verdict)$"))' "$BC/v.$1.json" > /dev/null 2>&1; }
 alone_due() { (( second_try_ok && ( SLOW[$1] > 0 || ATTEMPTS[$1] >= max_attempts ) )); }
 TIP=$START; declare -A LATE=(); checked=0
 # (a function, run after the landing's definitions below: on the remote path, after remote_checks, on what is left to
@@ -758,6 +771,15 @@ for kind in statements reductions proofs; do
     if [[ -n ${LATE[$i]:-} ]]; then keep_place "$i" "the run's deadline came before this file was checked: tried again"; continue; fi
     VERDICT[$i]=$(jq -r '.verdict // "fault"' "$BC/v.$i.json" 2>/dev/null || echo fault)
     REASON[$i]=$(jq -r '.reason // ""' "$BC/v.$i.json" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//' | cut -c1-300)
+    if (( second_try_ok )) && (( RUNF[i] < runner_max )) && runner_failed "$i"; then
+      log "${PATHS[$i]} (receipt ${SEQ[$i]}): ${REASON[$i]}: a runner failure, tried again in a later batch"
+      keep_place "$i" "the checker gave no verdict (a runner failure, not the file's): tried again in a later batch" "$second_retry"
+      RUNREP[$i]=1
+      continue
+    fi
+    # (a file owed a second try that passes: its counts are cleared if it goes back for another reason, so a later
+    # timeout of a file that has passed is a first one again)
+    (( second_try_ok )) && [[ ${VERDICT[$i]} == accepted ]] && (( SLOW[i] > 0 || RUNF[i] > 0 )) && PASSED[$i]=1
     if (( second_try_ok )) && timed_out "$i"; then
       if (( SLOW[i] == 0 )); then
         log "${PATHS[$i]} (receipt ${SEQ[$i]}): ${VERDICT[$i]} ${REASON[$i]}: its second try comes in a later claim"
