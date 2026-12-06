@@ -115,6 +115,15 @@ jobs:
           CREDIT_ONLY: ${{ inputs.credit_only && '1' || '0' }}
           SITE_RELEASE: ${{ inputs.site_release || '' }}
           SHARD: ${{ matrix.shard }}
+          # the remote checking server for the site's claims (tools/site_batch.sh "remote"): off unless the repository
+          # variable SITE_REMOTE_WAVES is 1 and the three LEANFAST_* are set; SITE_REMOTE_ACCEPT check|land, SITE_REMOTE_FAULT
+          # defer|local (variables; defaults check, defer)
+          LEANFAST_URL: ${{ vars.LEANFAST_URL || '' }}
+          LEANFAST_KEY_ID: ${{ secrets.LEANFAST_KEY_ID }}
+          LEANFAST_SECRET: ${{ secrets.LEANFAST_SECRET }}
+          SITE_REMOTE_WAVES: ${{ vars.SITE_REMOTE_WAVES || '0' }}
+          SITE_REMOTE_ACCEPT: ${{ vars.SITE_REMOTE_ACCEPT || 'check' }}
+          SITE_REMOTE_FAULT: ${{ vars.SITE_REMOTE_FAULT || 'defer' }}
         run: |
           set -o pipefail
           date +%s > "$RUNNER_TEMP/work-start"
