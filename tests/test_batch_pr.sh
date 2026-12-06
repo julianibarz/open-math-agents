@@ -153,8 +153,19 @@ BATCH_ALONE_SECONDS=0 FAULT_ONCE=proofs/s2.lean run || fail "alone budget: $(tai
   fail "alone budget not kept: $(grep 'proofs/s2.lean' "$fx/err")"
 changes=$(git --git-dir="$fx/origin.git" diff --name-only "$main0" "$(git --git-dir="$fx/origin.git" rev-parse main)" | sort | tr '\n' ' ')
 [[ $changes == "proofs/new.lean statements/new.lean " ]] || fail "alone budget landed: $changes"
-jq -r .body "$fx/comment.json" | grep -qF '`proofs/s2.lean` | fault | simulated (not checked again alone: this batch used its 0s for checks alone; send it again' ||
+jq -r .body "$fx/comment.json" | grep -qF '`proofs/s2.lean` | fault | not checked again alone (this batch used its 0s for checks alone; send it again, on its own or in a smaller batch): simulated' ||
   fail "alone budget report: $(jq -r .body "$fx/comment.json" | grep s2)"
+
+# (the budget counts what the checks alone took: two proofs fault at first, each check alone takes 2 s; with 1 s, the
+# first is checked again alone and the second is not)
+setup; main0=$(git --git-dir="$fx/origin.git" rev-parse main)
+printf '#!/usr/bin/env bash\nf=$(git -C "$WS" diff --name-only "$4^" "$4")\nif [[ $f == proofs/new.lean || $f == proofs/s2.lean ]]; then m="$BC/f.${f//\\//_}"\n  if [[ ! -e $m ]]; then touch "$m"; echo "{\\"verdict\\":\\"fault\\",\\"reason\\":\\"simulated\\"}"; exit 0; fi; sleep 2; fi\nexec bash %q "$@"\n' \
+  "$fx/check.sh" > "$fx/fault2-check.sh"
+CHECK="$fx/fault2-check.sh" BATCH_ALONE_SECONDS=1 run || fail "alone budget, two faults: $(tail -5 "$fx/err")"
+[[ $(grep -c ': again, alone$' "$fx/err") == 1 && $(grep -c 'not checked again alone (this batch used its 1s for checks alone)' "$fx/err") == 1 ]] ||
+  fail "alone budget not counted: $(grep -E 'alone' "$fx/err")"
+changes=$(git --git-dir="$fx/origin.git" diff --name-only "$main0" "$(git --git-dir="$fx/origin.git" rev-parse main)" | sort | tr '\n' ' ')
+[[ $changes == "proofs/new.lean statements/new.lean " || $changes == "proofs/s2.lean statements/new.lean " ]] || fail "alone budget, two faults landed: $changes"
 
 # 3c. The run's deadline (BATCH_PR_DEADLINE, from the loop) leaves no time for a check: nothing is started, nothing is
 # accepted, so nothing lands, no comment, not closed: the batch is left open for a later run (exit 1).
@@ -167,14 +178,39 @@ grep -q "#7: the run reached its time limit before any file was accepted: left o
 # (the statements fit, then the clock passes the deadline: the proofs are not started; the accepted statement lands and
 # the proofs are reported as not checked, to be sent again)
 setup; main0=$(git --git-dir="$fx/origin.git" rev-parse main)
-printf '#!/usr/bin/env bash\nout=$(bash %q "$@")\n[[ $(git -C "$WS" diff --name-only "$4^" "$4") == statements/* ]] && sleep 3\necho "$out"\n' \
-  "$fx/check.sh" > "$fx/late-check.sh"
-CHECK="$fx/late-check.sh" BATCH_CHECK_MAX=4 BATCH_PR_DEADLINE=$(( $(date +%s) + 6 )) run || fail "late proofs: $(tail -5 "$fx/err")"
+# (generous margins for a loaded runner: the statements start if setup took under 15 s; they end past deadline - 30)
+dl=$(( $(date +%s) + 45 ))
+printf '#!/usr/bin/env bash\nout=$(bash %q "$@")\n[[ $(git -C "$WS" diff --name-only "$4^" "$4") == statements/* ]] && while (( $(date +%%s) < %d )); do sleep 0.2; done\necho "$out"\n' \
+  "$fx/check.sh" $(( dl - 29 )) > "$fx/late-check.sh"
+CHECK="$fx/late-check.sh" BATCH_CHECK_MAX=30 BATCH_PR_DEADLINE=$dl run || fail "late proofs: $(tail -5 "$fx/err")"
 grep -q ' statements/new.lean times: ' "$fx/err" && ! grep -q ' proofs/[^ ]* times: ' "$fx/err" || fail "late proofs were started: $(grep ' times: ' "$fx/err")"
 changes=$(git --git-dir="$fx/origin.git" diff --name-only "$main0" "$(git --git-dir="$fx/origin.git" rev-parse main)" | tr '\n' ' ')
 [[ $changes == "statements/new.lean " ]] || fail "late proofs landed: $changes"
 jq -r .body "$fx/comment.json" | grep -qF '`proofs/s2.lean` | fault | not checked: the run reached its time limit first; send it again' ||
   fail "late proofs report: $(jq -r .body "$fx/comment.json" | grep proofs/)"
+# (the deadline comes during a faulted proof's first check: not checked again alone; the rest lands)
+setup; main0=$(git --git-dir="$fx/origin.git" rev-parse main)
+dl=$(( $(date +%s) + 45 ))
+printf '#!/usr/bin/env bash\nif [[ $(git -C "$WS" diff --name-only "$4^" "$4") == proofs/s2.lean ]]; then while (( $(date +%%s) < %d )); do sleep 0.2; done\n  echo "{\\"verdict\\":\\"fault\\",\\"reason\\":\\"simulated\\"}"; exit 0; fi\nexec bash %q "$@"\n' \
+  $(( dl - 29 )) "$fx/check.sh" > "$fx/late-fault.sh"
+CHECK="$fx/late-fault.sh" BATCH_CHECK_MAX=30 BATCH_PR_DEADLINE=$dl run || fail "late alone: $(tail -5 "$fx/err")"
+grep -q 'proofs/s2.lean: not checked again alone (the run reached its time limit first)' "$fx/err" && ! grep -q 'proofs/s2.lean: again, alone' "$fx/err" ||
+  fail "late alone: $(grep 'proofs/s2.lean' "$fx/err")"
+changes=$(git --git-dir="$fx/origin.git" diff --name-only "$main0" "$(git --git-dir="$fx/origin.git" rev-parse main)" | sort | tr '\n' ' ')
+[[ $changes == "proofs/new.lean statements/new.lean " ]] || fail "late alone landed: $changes"
+# (a batch that had BATCH_FULL_WINDOW and still nothing accepted: reported and closed, not taken again run after run)
+setup; main0=$(git --git-dir="$fx/origin.git" rev-parse main)
+BATCH_FULL_WINDOW=500 BATCH_PR_DEADLINE=$(( $(date +%s) + 600 )) run || fail "too slow: $(tail -5 "$fx/err")"
+[[ $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" && -e $fx/closed ]] || fail "too slow: main moved or not closed"
+jq -r .body "$fx/comment.json" | grep -qF 'none merged: its checks need more time than a run allows, so it is closed' &&
+  jq -r .body "$fx/comment.json" | grep -qF '`proofs/s2.lean` | fault | not checked: the run reached its time limit first' ||
+  fail "too slow report: $(jq -r .body "$fx/comment.json" | head -5)"
+# (padded with zeros, the settings are decimal: 0599 is 599 s and 0700 is 700 s, so nothing fits in 590 s and the
+# batch is left open quietly; read as octal, 0599 is an error and 0700 is 448 s, which would close it)
+setup; main0=$(git --git-dir="$fx/origin.git" rev-parse main)
+rc=0; BATCH_FULL_WINDOW=0700 BATCH_CHECK_MAX=0599 BATCH_PR_DEADLINE=0$(( $(date +%s) + 590 )) run || rc=$?
+[[ $rc == 1 && ! -e $fx/comment.json && ! -e $fx/closed ]] && ! grep -q 'value too great' "$fx/err" ||
+  fail "padded settings: rc $rc: $(tail -3 "$fx/err")"
 # far off, it changes nothing
 setup; main0=$(git --git-dir="$fx/origin.git" rev-parse main)
 BATCH_PR_DEADLINE=$(( $(date +%s) + 86400 )) run || fail "far deadline: $(tail -5 "$fx/err")"
@@ -317,6 +353,12 @@ WS="$fx/ws" BC="$fx/bc" BATCH_LOOP_SECONDS=4 BATCH_IDLE_SLEEP=1 HOLD_HOURS=0 \
 [[ $(git --git-dir="$fx/origin.git" rev-parse main) != "$main0" ]] || fail "loop merged nothing"
 [[ $(git --git-dir="$fx/origin.git" rev-list --first-parent --count "$main0..main") == 1 ]] || fail "loop landed the batch more than once"
 [[ -s $fx/bc.last-push ]] || fail "loop did not record its landing"
+# the loop gives each batch its deadline (its end plus BATCH_DEADLINE_AFTER_LOOP): with none after it, no check starts
+setup; main0=$(git --git-dir="$fx/origin.git" rev-parse main)
+WS="$fx/ws" BC="$fx/bc" BATCH_LOOP_SECONDS=3 BATCH_IDLE_SLEEP=1 BATCH_DEADLINE_AFTER_LOOP=0 \
+  bash "$fx/repo/tools/batch_pr.sh" --loop > "$fx/out" 2> "$fx/err" || fail "loop deadline: $(tail -5 "$fx/err")"
+[[ $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" ]] && grep -q '#7: the run reached its time limit before any file was accepted' "$fx/err" ||
+  fail "loop deadline not passed: $(tail -3 "$fx/err")"
 # another shard's loop leaves batch 7 alone
 setup; main0=$(git --git-dir="$fx/origin.git" rev-parse main)
 WS="$fx/ws" BC="$fx/bc" BATCH_LOOP_SECONDS=2 BATCH_IDLE_SLEEP=1 BATCH_SHARDS=2 BATCH_SHARD=0 \

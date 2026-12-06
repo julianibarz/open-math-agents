@@ -402,18 +402,23 @@ log_times() {  # $1 index
 # BATCH_PR_DEADLINE (epoch seconds; the loop passes its end plus BATCH_DEADLINE_AFTER_LOOP): no check is started that
 # could not end before it (BATCH_CHECK_MAX, 3600 s: tools/batch_check.sh's 3400 s limit and the rest), so the job
 # reports before the step's limit and the next run does not wait for it. A file not checked for that reason is a fault
-# ("not checked: ..."): the accepted files land as with any fault, and the others may be sent again; with nothing
-# accepted, the batch is left open, with no comment, and checked again in a later run. Unset or 0: no deadline (a batch
-# started by hand).
+# ("not checked: ..."): the accepted files land as with any fault, and the others may be sent again. With nothing
+# accepted: a batch whose checks began less than BATCH_FULL_WINDOW (7200 s) before the deadline is left open, with no
+# comment, and checked again in a later run, which may give it more time; one that had that long is reported and
+# closed (its checks need more than a run allows: sent again in smaller batches, the slow files on their own), so it
+# does not take a shard's run again and again. Unset or 0: no deadline (a batch started by hand).
 deadline=${BATCH_PR_DEADLINE:-0}; [[ $deadline =~ ^[0-9]{1,12}$ ]] || deadline=0
 check_max=${BATCH_CHECK_MAX:-3600}; [[ $check_max =~ ^[0-9]{1,6}$ ]] || check_max=3600
-time_left() { (( deadline == 0 || $(date +%s) + 10#$1 <= 10#$deadline )); }   # $1 seconds still to be had before it
+full_window=${BATCH_FULL_WINDOW:-7200}; [[ $full_window =~ ^[0-9]{1,6}$ ]] || full_window=7200
+deadline=$(( 10#$deadline )); check_max=$(( 10#$check_max )); full_window=$(( 10#$full_window ))   # (08 is 8, not octal)
+time_left() { (( deadline == 0 || $(date +%s) + $1 <= deadline )); }   # $1 seconds still to be had before it
 # BATCH_ALONE_SECONDS (1800): what the checks again alone of one batch may take, all phases together. Each is one Lean
 # check at a time on the runner (up to tools/batch_check.sh's limit), so a batch of many slow files held its job for
 # hours (Dec 6: 16 proofs, 12-34 minutes each). Once used, a file that faulted or ran out of time keeps that first
 # verdict (not merged: it may be sent again, alone or in a smaller batch).
 alone_budget=${BATCH_ALONE_SECONDS:-1800}; [[ $alone_budget =~ ^[0-9]{1,6}$ ]] || alone_budget=1800
-alone_used=0; LATE=0; declare -A NOT_STARTED=()
+alone_budget=$(( 10#$alone_budget ))
+alone_used=0; LATE=0; TOO_SLOW=0; declare -A NOT_STARTED=(); check_t0=$(date +%s)
 TIP=$START
 if (( ! TOO_MANY && ! CREDIT_ONLY && ! SAVED )); then
   for kind in statements reductions proofs; do
@@ -425,7 +430,7 @@ if (( ! TOO_MANY && ! CREDIT_ONLY && ! SAVED )); then
     log "$kind: ${#todo[@]} files on $TIP"
     running=0
     for i in "${todo[@]}"; do
-      if ! time_left "$check_max"; then   # it could not end before the deadline: not started
+      if (( LATE )) || ! time_left "$check_max"; then   # it could not end before the deadline: not started
         LATE=1; NOT_STARTED[$i]=1
         echo '{"verdict":"fault","reason":"not checked: the run reached its time limit first; send it again"}' > "$BC/v.$i.json"
         continue
@@ -443,11 +448,13 @@ if (( ! TOO_MANY && ! CREDIT_ONLY && ! SAVED )); then
         "$BC/v.$i.json" >/dev/null 2>&1 || continue
       why=""
       if (( alone_used >= alone_budget )); then why="this batch used its ${alone_budget}s for checks alone"
-      elif ! time_left "$check_max"; then why="the run reached its time limit first"; LATE=1; fi
+      elif (( LATE )) || ! time_left "$check_max"; then why="the run reached its time limit first"; LATE=1; fi
       if [[ -n $why ]]; then   # its first verdict stands (not merged: it may be sent again)
         log "${PATHS[$i]}: not checked again alone ($why)"
-        jq -c --arg w "$why" '.reason = ((.reason // "") + " (not checked again alone: " + $w + "; send it again, on its own or in a smaller batch)")' \
-          "$BC/v.$i.json" > "$BC/v.$i.json.n" 2>/dev/null && mv "$BC/v.$i.json.n" "$BC/v.$i.json"
+        # (the note first: the report keeps 300 characters of a reason)
+        jq -c --arg w "$why" '.reason = ("not checked again alone (" + $w + "; send it again, on its own or in a smaller batch)"
+            + (if (.reason // "") == "" then "" else ": " + .reason end))' \
+          "$BC/v.$i.json" > "$BC/v.$i.json.n" 2>/dev/null && mv "$BC/v.$i.json.n" "$BC/v.$i.json" || rm -f "$BC/v.$i.json.n"
         continue
       fi
       log_times "$i"; log "${PATHS[$i]}: again, alone"; t0=$(date +%s); check_one "$i" "$TIP"
@@ -470,15 +477,19 @@ fi
 
 
 
-if (( LATE )) && ! printf '%s\n' "${VERDICT[@]}" | grep -qx accepted; then   # (all of it is checked again then)
-  log "#$PR: the run reached its time limit before any file was accepted: left open, checked again in a later run (no comment)"
-  exit 1
+accepted_any=0; for (( i = 0; i < N; i++ )); do [[ ${VERDICT[$i]:-} == accepted ]] && accepted_any=1; done
+if (( LATE && ! accepted_any )); then
+  if (( deadline - check_t0 < full_window )); then   # (all of it is checked again then, maybe with more time)
+    log "#$PR: the run reached its time limit before any file was accepted: left open, checked again in a later run (no comment)"
+    exit 1
+  fi
+  TOO_SLOW=1   # it had a run's time: reported and closed below
+  log "#$PR: no file accepted in $(( deadline - check_t0 ))s of checks before the run's limit: reported and closed"
 fi
 
 # --- land the accepted files -----------------------------------------------------------------------------------------
 index_of() { local q=$1 j; for (( j = 0; j < N; j++ )); do [[ ${PATHS[$j]} == "$q" ]] && { echo "$j"; return 0; }; done; return 1; }
 MERGED=""; PUSH_FAILED=0; HEAD_MOVED=0; NOTHING_LEFT=0; declare -a LANDED=() NEWPRE=()
-accepted_any=0; for (( i = 0; i < N; i++ )); do [[ ${VERDICT[$i]} == accepted ]] && accepted_any=1; done
 # The pull request must still be open at the head that was checked (a contributor may update it meanwhile): read once
 # before landing (and again after ten attempts), not on every attempt; main moves every minute or two here, and each
 # attempt is kept short so it lands between other pushes.
@@ -729,6 +740,8 @@ pending=0; held_any=0
       printf '**Batch #%s**: the pull request changed while it was checked; nothing was merged. A maintainer can run the batch again.\n\n' "$PR"
     elif (( PUSH_FAILED )); then
       printf '**Batch #%s**: %d files passed, but GitHub refused the push to main or could not be read; nothing was merged. A maintainer can run the batch again.\n\n' "$PR" "$n_ok"
+    elif (( TOO_SLOW )); then
+      printf '**Batch #%s**: %d files, none merged: its checks need more time than a run allows, so it is closed. Send the files again in smaller batches, and the slow ones on their own.\n\n' "$PR" "$N"
     else
       printf '**Batch #%s**: %d files, none merged.\n\n' "$PR" "$N"
     fi
@@ -770,11 +783,11 @@ for t in 1 2 3 4; do
   sleep $(( 10 * t ))
 done
 # Closed only when every file was turned away for a reason of its own: never after a refused push, a moved head, or a
-# checker fault, which a maintainer can retry.
+# checker fault, which a maintainer can retry; and a batch whose checks need more than a run (TOO_SLOW, above).
 if (( CLOSE_MOVED )) || [[ -z $MERGED && $CREDIT_ONLY == 0 && $HEAD_MOVED == 0 && $PUSH_FAILED == 0 ]]; then
   # (defer: the checker could not read main, tools/batch_check.sh prepare: as a fault, tried again)
   faults=0; for (( i = 0; i < N; i++ )); do [[ ${VERDICT[$i]} == fault || ${VERDICT[$i]} == defer ]] && faults=1; done
-  if (( ! faults || CLOSE_MOVED )); then
+  if (( ! faults || CLOSE_MOVED || TOO_SLOW )); then
     for t in 1 2 3; do timeout 60 gh api -X PATCH "repos/$REPO/pulls/$PR" -f state=closed >/dev/null 2>&1 && break; sleep $(( 10 * t )); done
   fi
 fi
