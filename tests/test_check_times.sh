@@ -77,7 +77,7 @@ fi
 grep -q '^check times: lint=' "$T/err" || fail "no times line with the verdict on standard output"
 
 # --- tools/batch_check.sh sandbox(): bubblewrap, sudo and GNU time are stubs ---------------------------------------------
-export BC="$T/bc" WS="$T/ws" OMA_FC="$T/fcb" ELAN_HOME="$T/elan"
+export BC="$T/bc" WS="$T/ws" OMA_FC="$T/fcb" ELAN_HOME="$T/elan" OMA_TEST_STUB_BWRAP=1
 mkdir -p "$BC" "$WS" "$OMA_FC/.lake/packages" "$ELAN_HOME" "$T/sbin"
 source <(sed '/^case "\$CMD" in/,$d' "$repo/tools/batch_check.sh")
 # The lint sandbox (--batch-lint-only) passes the file after 0.2 s. The check prints check.sh's line (lintread first
@@ -113,17 +113,27 @@ done
     forged-huge) { printf 'check times:'; yes ' lean=1.00' | tr -d '\n' | head -c 1048570; echo; } >&2 ;;
     forged-lint) echo 'check times: lint=99.00 lintread=0.02 total=9.99' >&2 ;;
     noisy) { printf 'lake: building A\n%s\n' "$(printf '%0900d' 0)"; printf 'error: \033[31mred\033[0m\tbuild failed\n'
-             echo 'check times: lint=0.10 build=36.77 total=39.17'; echo '::error::injected'; } >&2; exit 124 ;;
+             echo 'check times: lint=0.10 build=36.77 total=39.17'; echo '::error::injected'; echo '##[warning]legacy'; } >&2
+           exit 124 ;;
     exit:*) exit "${FAKE#exit:}" ;;
     signal:*) kill -s "${FAKE#signal:}" $BASHPID ;;
   esac
 ); rc=$?
 # GNU time (1.9): a line on how the command ended when it did not exit 0, then the format's line; its own status is the
-# command's (128 + the signal). time-huge / time-mem: figures past the bounds the harness reads.
+# command's (128 + the signal). time-huge / time-mem: figures past the bounds the harness reads; time-zeros: figures
+# with leading zeros (decimal, not octal). The submission can also leave something else at that path: time-fifo a
+# FIFO nobody writes, time-zero a link to /dev/zero, time-link a link to a well-formed file, time-dir a directory.
 if [[ -n $timed ]]; then
   line="1.25 0.50 2097152"; [[ $FAKE == time-huge ]] && line="1234567890.00 0.50 2097152"; [[ $FAKE == time-mem ]] && line="1.25 0.50 1234567890123"
+  [[ $FAKE == time-zeros ]] && line="01.25 00.50 0812345"
   { if (( rc > 128 )); then echo "Command terminated by signal $(( rc - 128 ))"; elif (( rc )); then echo "Command exited with non-zero status $rc"; fi
     echo "$line"; } > "$out/$timed"
+  case $FAKE in
+    time-fifo) rm -f "$out/$timed"; mkfifo "$out/$timed" ;;
+    time-zero) rm -f "$out/$timed"; ln -s /dev/zero "$out/$timed" ;;
+    time-link) mv "$out/$timed" "$out/elsewhere"; ln -s "$out/elsewhere" "$out/$timed" ;;
+    time-dir) rm -f "$out/$timed"; mkdir "$out/$timed" ;;
+  esac
 fi
 exit $rc
 EOF
@@ -208,19 +218,26 @@ exit:0|lint=$lw lintread=0.01 prepare=0.20 lean=3.00 audit=0.10 total=3.31
 forged-lint|lint=$lw lintread=0.02 total=9.99
 EOF
 
-# GNU time's figures past their bounds (a submission can write its file): no cpu or maxrss_mb, the rest as before.
-for fake in time-huge time-mem; do
-  in_sandbox "$fake" "$T/sbin/gnu-time" ""
+# GNU time's figures past their bounds, or no regular file at its path (a submission can write there): no cpu or
+# maxrss_mb, the rest as before, at once. Figures with leading zeros are decimal.
+for fake in time-huge time-mem time-fifo time-zero time-link time-dir; do
+  start=$SECONDS; in_sandbox "$fake" "$T/sbin/gnu-time" ""
   [[ $R == "checker produced no verdict (exit 0)" && $TM =~ ^wall=[0-9]+\.[0-9]{2}\ (.*)$ && ${BASH_REMATCH[1]} == "${phases# }" ]] ||
     fail "$fake: reason '$R', times '$TM'"
+  (( SECONDS - start < 4 )) || fail "$fake: $(( SECONDS - start )) s"
 done
-# No verdict: the end of the sandbox's log, one printable line of at most 600 bytes, without check times lines, its
-# lines joined by " | "; a check with a verdict leaves none. The verdict itself is unchanged.
+in_sandbox time-zeros "$T/sbin/gnu-time" ""
+[[ $R == "checker produced no verdict (exit 0)" && $TM =~ ^wall=[0-9]+\.[0-9]{2}\ (.*)$ && ${BASH_REMATCH[1]} == "cpu=1.75 maxrss_mb=793$phases" ]] ||
+  fail "time-zeros: reason '$R', times '$TM'"
+# No verdict: the end of the sandbox's log, one printable line of at most 600 bytes, without check times lines or
+# workflow commands ("::", "##"), its lines joined by " | "; a check with a verdict leaves none. The verdict itself is
+# unchanged.
 in_sandbox noisy "$T/sbin/gnu-time" ""
 TL=$(cat "$T/w/tail" 2>/dev/null)
 [[ $R == "checker produced no verdict (exit 124)" ]] || fail "noisy: reason '$R'"
-[[ ${#TL} -le 600 && $TL == *"build failed | ::error::injected | " && $TL != *"check times"* && $TL != *$'\033'* &&
-   $TL != *$'\t'* && $TL != *$'\n'* && $TL =~ ^[[:print:]]+$ ]] || fail "noisy: tail '$TL'"
+[[ ${#TL} -le 600 && $TL == *"build failed | :%3Aerror:%3Ainjected | #%23[warning]legacy | " && $TL != *"check times"* &&
+   $TL != *"::"* && $TL != *"##"* && $TL != *$'\033'* && $TL != *$'\t'* && $TL != *$'\n'* && $TL =~ ^[[:print:]]+$ ]] ||
+  fail "noisy: tail '$TL'"
 [[ $TM == *" build=36.77 total=39.17" && $TM == *"cpu=1.75 maxrss_mb=2048"* ]] || fail "noisy: times '$TM'"
 in_sandbox verdict "$T/sbin/gnu-time" ""
 [[ ! -e $T/w/tail ]] || fail "a verdict leaves no tail: '$(cat "$T/w/tail")'"
@@ -233,8 +250,10 @@ FAKE=verdict OMA_GNU_TIME="$T/sbin/gnu-time" CHECK_MEM= commit_check "$T/wc" 7 a
 [[ $(cat "$T/out") == '{"verdict": "accepted", "reason": "stub"}' ]] || fail "commit output: $(cat "$T/out")"
 [[ $(cat "$T/err") =~ ^check\ times:\ wall=[0-9.]+\ cpu=1\.75\ maxrss_mb=2048\ lint=0\.10 ]] || fail "commit times: $(cat "$T/err")"
 FAKE=noisy OMA_GNU_TIME="$T/sbin/gnu-time" CHECK_MEM= commit_check "$T/wc" 7 abc > "$T/out" 2> "$T/err"
-[[ $(jq -r .reason "$T/out") == "checker produced no verdict (exit 124)" && $(wc -l < "$T/out") == 1 ]] || fail "commit, no verdict: $(cat "$T/out")"
-[[ $(sed -n 1p "$T/err") == "check times: wall="* && $(sed -n 2p "$T/err") == "check tail: "*"build failed | ::error::injected | " && $(wc -l < "$T/err") == 2 ]] ||
+[[ $(jq -r .reason "$T/out") == "checker produced no verdict (exit 124)" ]] && (( $(wc -l < "$T/out") == 1 )) ||
+  fail "commit, no verdict: $(cat "$T/out")"
+[[ $(sed -n 1p "$T/err") == "check times: wall="* && $(sed -n 2p "$T/err") == "check tail: "*"error:%3Ainjected | #%23[warning]legacy | " ]] &&
+  (( $(wc -l < "$T/err") == 2 )) ||
   fail "commit, no verdict, standard error: $(cat "$T/err")"
 prepare() { rm -rf "$1"; mkdir -p "$1"; echo '{"verdict":"rejected","reason":"decided before compiling"}' > "$1/verdict.json"; return 0; }
 commit_check "$T/wc" 7 abc > "$T/out" 2> "$T/err"
