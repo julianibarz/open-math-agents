@@ -8,6 +8,11 @@ the current main head with their real repo paths, and adds the comparison to the
 touches no lane, runs no file and never changes a verdict: files are only sent to leanfast as data and its answers
 recorded. Only public files are used (nothing from a site claim before it lands).
 
+These files are on main, so the server's own on-main rule (shortest proof / already on main) would refuse every one of
+them: the run signs with a SHADOW key (LEANFAST_KEY_ID = the gateway's shadow key, e.g. lts-shadow-1) and asks
+"skip_checks": ["shortest"]; lint, compile, guard and axioms run as usual. Only answers marked parity "shadow" are
+counted; any other answer, or a refusal of skip_checks, stops the run with an error and keeps the files.
+
 The figure that matters for a fast-reject pre-pass is a FALSE REJECT: a file on main that leanfast rejects. Each one is
 printed as a workflow warning and kept in live/summary.json. (Officially rejected files are not followed here: the only
 trustworthy per-file source for them is the merger's own record, not pull request comments anyone can write. The
@@ -294,7 +299,15 @@ def submit(body: dict, notes: list):
                 return bid, None
             notes.append(f"submit {body['client_batch_id']}: no batch_id in the answer"); return None, "error"
         except urllib.error.HTTPError as e:
-            notes.append(f"submit {body['client_batch_id']}: HTTP {e.code}")
+            try:
+                detail = e.read(2000).decode("utf-8", "replace")
+            except Exception:  # noqa: BLE001
+                detail = ""
+            notes.append(f"submit {body['client_batch_id']}: HTTP {e.code} {detail[:120]}".rstrip())
+            if "skip_checks" in detail:  # the key is not a shadow key: nothing can be checked, stop and keep the files
+                print("::error title=leanfast shadow::the server refuses skip_checks: LEANFAST_SHADOW_KEY_ID is not a shadow key",
+                      file=sys.stderr)
+                return None, "error"
             if e.code == 429:
                 return None, "busy"
             if e.code in INVALID:
@@ -427,7 +440,8 @@ def main():
             groups.insert(0, g[room:]); g = g[:room]
         k += 1
         tag = f"shadow-{os.environ.get('RUN_ID', 'local')}-{os.environ.get('RUN_ATTEMPT', '1')}-{k}"
-        body = {"oma_commit": head, "client_batch_id": tag, "order": int(time.time() * 1000) * 1000 + ORDER_BEHIND,
+        body = {"oma_commit": head, "client_batch_id": tag, "skip_checks": ["shortest"],
+                "order": int(time.time() * 1000) * 1000 + ORDER_BEHIND,
                 "lease_s": LEASE_S, "files": [{"id": it["key"], "path": it["path"], "content": it["content"]} for it in g]}
         bid, err = submit(body, notes)
         if err in ("invalid", "too_big") and len(g) > 1:  # find the file the server refuses: halve (capacity re-checked)
@@ -443,6 +457,13 @@ def main():
             keep.extend(bare(it) for it in g)
             break
         got = follow(bid, {it["key"] for it in g}, deadline, notes)
+        foreign = [k2 for k2, r in got.items() if not cancelled(r) and r.get("parity") != "shadow"]
+        if foreign:  # an answer that is not a shadow answer (no skip of the on-main checks): never counted
+            print(f"::error title=leanfast shadow::{len(foreign)} answer(s) without parity \"shadow\": stopping, files kept",
+                  file=sys.stderr)
+            notes.append(f"{len(foreign)} answer(s) without parity shadow: stopped")
+            keep.extend(bare(it) for it in g)
+            break
         for it in g:
             r = got.get(it["key"])
             if r is None or cancelled(r):

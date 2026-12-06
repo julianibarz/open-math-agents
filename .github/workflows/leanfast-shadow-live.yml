@@ -3,7 +3,8 @@ name: leanfast-shadow-live
 # Every 30 minutes: .lean files new or changed on main since the previous run (officially accepted) are sent to leanfast
 # and its answers added to live/ on the leanfast-results branch; a leanfast rejection of one of them is a false reject.
 # Touches no lane and no verdict; runs no submitted code (files are sent as data). Backs off when the server has a queue.
-# Off switch: repository variable LEANFAST_SHADOW=off. Needs secrets LEANFAST_KEY_ID and LEANFAST_SECRET.
+# Off switch: repository variable LEANFAST_SHADOW=off. Needs secrets LEANFAST_SHADOW_KEY_ID and LEANFAST_SHADOW_SECRET
+# (the server's SHADOW key, not the site's: only it may skip the on-main check, and its batches stay apart).
 on:
   schedule:
     - cron: "7,37 * * * *"
@@ -45,8 +46,8 @@ jobs:
       - name: Run
         env:
           LEANFAST_URL: ${{ vars.LEANFAST_URL || 'https://34-125-25-42.sslip.io' }}
-          LEANFAST_KEY_ID: ${{ secrets.LEANFAST_KEY_ID }}
-          LEANFAST_SECRET: ${{ secrets.LEANFAST_SECRET }}
+          LEANFAST_KEY_ID: ${{ secrets.LEANFAST_SHADOW_KEY_ID }}
+          LEANFAST_SECRET: ${{ secrets.LEANFAST_SHADOW_SECRET }}
           MAIN_URL: https://github.com/${{ github.repository }}
           MAIN_DIR: ${{ runner.temp }}/main
           STATE_DIR: ${{ runner.temp }}/state
@@ -55,7 +56,7 @@ jobs:
           RUN_ATTEMPT: ${{ github.run_attempt }}
           WAIT_S: "3300"
         run: |
-          if [ -z "$LEANFAST_KEY_ID" ] || [ -z "$LEANFAST_SECRET" ]; then echo "leanfast secrets not set: nothing to do"; exit 0; fi
+          if [ -z "$LEANFAST_KEY_ID" ] || [ -z "$LEANFAST_SECRET" ]; then echo "LEANFAST_SHADOW_KEY_ID / LEANFAST_SHADOW_SECRET not set: nothing to do"; exit 0; fi
           python3 -I tools/leanfast_shadow_live.py | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Publish live/ on the leanfast-results branch
         env:

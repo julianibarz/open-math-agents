@@ -57,7 +57,8 @@ class Stub(http.server.BaseHTTPRequestHandler):
                     "result": {"verdict": None, "reason": "cancelled"}}} for f in b["files"]]
             return self.reply(200, {"events": evs, "next_after": len(evs), "batch_done": True})
         evs = [{"type": "job.done", "data": {"id": f["id"], "path": f["path"], "state": "done",
-                "result": {"verdict": "rejected" if "BAD" in f["content"] else "accepted", "reason": "", "elapsed_ms": 1000, "log": "err"}}}
+                "result": {"verdict": "rejected" if "BAD" in f["content"] else "accepted", "reason": "", "elapsed_ms": 1000, "log": "err",
+                           **({} if Stub.mode == "noshadow" else {"shadow": True, "parity": "shadow"})}}}
                for f in b["files"] if "SLOW" not in f["content"]]
         done = all("SLOW" not in f["content"] for f in b["files"])
         self.reply(200, {"events": evs, "next_after": len(evs), "batch_done": done})
@@ -86,6 +87,9 @@ class Stub(http.server.BaseHTTPRequestHandler):
         if Stub.mode == "auth":
             return self.reply(401, {"error": "bad signature"})
         assert body["client_batch_id"].startswith("shadow-") and body["lease_s"] == 600 and body["order"] > 10 ** 15
+        assert body["skip_checks"] == ["shortest"]
+        if Stub.mode == "notshadowkey":
+            return self.reply(400, {"error": "skip_checks: only for a shadow key"})
         assert all(f["path"].startswith(("proofs/", "statements/", "reductions/")) for f in body["files"])
         Stub.batches.append(body)
         self.reply(202, {"batch_id": str(len(Stub.batches) - 1), "jobs": []})
@@ -263,7 +267,18 @@ r, st, sm = run(RUN_ID="17")
 assert st["backlog"] == []
 print("run 11e ok")
 
-# 12. a broken state file stops the run instead of starting over
+# 12. a key that is not a shadow key (400 skip_checks) or an answer without parity "shadow": error, files kept, nothing counted
+commit({"proofs/r2.lean": "ok r2"}, "land r2")
+before = dict(sm["matrix"])
+r, st, sm = run("notshadowkey", RUN_ID="20")
+assert [b["key"] for b in st["backlog"]] == ["pos:proofs/r2.lean"] and "not a shadow key" in r.stderr and sm["matrix"] == before
+r, st, sm = run("noshadow", RUN_ID="21")
+assert [b["key"] for b in st["backlog"]] == ["pos:proofs/r2.lean"] and "parity" in r.stderr and sm["matrix"] == before
+r, st, sm = run(RUN_ID="22")
+assert st["backlog"] == []
+print("run 12 ok")
+
+# 13. a broken state file stops the run instead of starting over
 (state / "live/state.json").write_text("{broken")
 r0 = subprocess.run([sys.executable, "-I", str(ROOT / "tools/leanfast_shadow_live.py")], env=env, capture_output=True, text=True)
 assert r0.returncode != 0
