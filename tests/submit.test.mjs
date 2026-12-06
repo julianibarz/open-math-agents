@@ -1926,6 +1926,55 @@ test("the queue: starved submissions sort with the rest; the guard reaches them 
   }
 });
 
+test("the queue: the refused share holds while clean work waits even if it does not fit this claim; one handle alone is not over its own share (round 21 of #202397)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const t0 = new Date(), H = (h) => new Date(t0.getTime() + h * 3600_000).toISOString();
+  const mk = () => { const db = new sqlite.DatabaseSync(":memory:"); return { db, s: new D1SubmitStore(d1(db)) }; };
+  const multi = async (db, s, h, k, files, at, tag) => {
+    keysOf[h] = OTHER.pub;
+    const out = [];
+    for (let x = 0; x < k; x++) {
+      const fs = {};
+      for (let j = 0; j < files; j++) fs[`statements/${tag}${x}z${j}.lean`] = `${tag} ${x} ${j}`;
+      const r = await acceptSubmission(s, lookup, await body(h, fs, OTHER.key), new Date(t0.getTime() - 60_000), { live: true });
+      assert.ok(r.ok);
+      const seqs = r.receipts.map((y) => y.seq);
+      db.prepare(`UPDATE sub_receipts SET received_at = ? WHERE seq IN (${seqs.join(",")})`).run(at);
+      db.prepare("UPDATE sub_submissions SET received_at = ? WHERE id = (SELECT submission FROM sub_receipts WHERE seq = ?)").run(at, seqs[0]);
+      out.push(seqs);
+    }
+    return out;
+  };
+  const keep = (db, seqs, first, last) => { for (const q of seqs.flat()) db.prepare("INSERT INTO sub_keeps (seq, n, since, last_at, kept, first_at) VALUES (?, 1, ?, ?, 1, ?)").run(q, first, last, first); };
+  const refused = (got) => got.filter((f) => f.handle.startsWith("r21r")).length;
+  {
+    // Antigravity (a): 200 refused one-file submissions and one fresh clean 76-file one: refused work keeps to its share
+    const { db, s } = mk();
+    keysOf.r21ra = OTHER.pub;
+    keep(db, await bulk(db, s, "r21ra", 200, H(-5), "r21ra"), H(-1), H(-1));
+    await multi(db, s, "r21a", 1, 76, H(-0.2), "r21a");
+    const got = await s.claim(100, 8e6, "claimr21a", 3600, t0, FAR);
+    assert.ok(refused(got) <= 25, `refused ${refused(got)} of ${got.length}`);
+  }
+  {
+    // Antigravity (b): a clean one-file submission, a clean 100-file one past its 2 hours, 99 refused one-file ones
+    const { db, s } = mk();
+    await multi(db, s, "r21c", 1, 1, H(-4), "r21c");
+    await multi(db, s, "r21b", 1, 100, H(-3), "r21b");
+    keysOf.r21rb = OTHER.pub;
+    keep(db, await bulk(db, s, "r21rb", 99, H(-5), "r21rb"), H(-1), H(-1));
+    const got = await s.claim(100, 8e6, "claimr21b", 3600, t0, FAR);
+    assert.ok(refused(got) <= 25, `refused ${refused(got)} of ${got.length}`);
+  }
+  {
+    // Antigravity issue 2: alice alone, an older 25-file submission and a newer one-file one, n = 20: the older goes first
+    const { db, s } = mk();
+    const [old] = await multi(db, s, "r21al", 1, 25, H(-10 / 60), "r21o");
+    await multi(db, s, "r21al", 1, 1, H(-5 / 60), "r21n");
+    const got = await s.claim(20, 8e6, "claimr21c", 3600, t0, FAR);
+    assert.ok(old.every((q) => got.some((f) => f.seq === q)), JSON.stringify(got.map((f) => f.path)));
+  }
+});
+
 // --- door storage: what a submission may add is reserved before anything is written; files only with their receipts ----
 const count = (db, sql, ...a) => Number(db.prepare(sql).get(...a).n);
 const seedHour = (db, handle, n, at = new Date().toISOString()) => {

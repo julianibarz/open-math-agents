@@ -749,13 +749,13 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
          t AS (SELECT c.*, o.others FROM c CROSS JOIN o WHERE c.penalized = 0 OR o.others = 0),
          f AS MATERIALIZED (SELECT * FROM t WHERE ?6 = 0 OR (files <= ?7 AND size <= ?8 AND lapses < ?9)),
          p AS MATERIALIZED (SELECT key AS h, value AS taken FROM json_each(?10)),
-         cw AS (SELECT EXISTS (SELECT 1 FROM f WHERE failed = 0) AS cw),
+         cw AS (SELECT EXISTS (SELECT 1 FROM t WHERE failed = 0) AS cw),
          na AS (SELECT MAX(COUNT(DISTINCT lower(handle)), 1) AS na FROM f CROSS JOIN cw WHERE NOT (f.failed = 1 AND cw.cw = 1 AND ?13 + f.files > ?11)),
          -- over: would put its handle over its share (or the refused over theirs), sorted after the rest; never one that
          -- may go first in an empty claim (waited CLAIM_SHARE_WAIT_HOURS, never kept; alone); the starved: the guard-only rows
          e AS (SELECT f.*, na.na, cw.cw, CASE
              WHEN ?6 = 0 AND ((f.ever = 0 AND f.received <= ?14) OR f.lapses >= ?9) THEN 0
-             WHEN (f.failed = 1 AND cw.cw = 1 AND ?13 + f.files > ?11) OR COALESCE(p.taken, 0) + f.files > MAX(?11, (?12 + na.na - 1) / na.na) THEN 1
+             WHEN (f.failed = 1 AND cw.cw = 1 AND ?13 + f.files > ?11) OR (na.na > 1 AND COALESCE(p.taken, 0) + f.files > MAX(?11, (?12 + na.na - 1) / na.na)) THEN 1
              ELSE 0 END AS over
            FROM f CROSS JOIN na CROSS JOIN cw LEFT JOIN p ON p.h = lower(f.handle)
            WHERE NOT (?6 = 1 AND f.failed = 1 AND cw.cw = 1 AND ?13 + f.files > ?11))
@@ -786,8 +786,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       // refused share (else they hold the others' shares down and leave the claim short); later rounds recount
       const fits = (g: { files: number; size: number; lapses: number }) => got === 0 ||
         (Number(g.lapses) < LAPSES_ALONE && got + Number(g.files) <= n && bytes + Number(g.size) <= maxBytes);
-      // (whether clean work waits: the whole tier's that fits, from the query, else the window's)
-      const cleanWaits = win.length ? Boolean(Number(win[0].cw)) : live.some((g) => !Number(g.failed) && fits(g));
+      // (whether clean work waits: the whole tier's, fitting or not, from the query, else the window's)
+      const cleanWaits = win.length ? Boolean(Number(win[0].cw)) : live.some((g) => !Number(g.failed));
       const canTake = (g: { files: number; size: number; lapses: number; failed: number; handle: string }) =>
         fits(g) && !(Number(g.failed) && cleanWaits && refusedTaken + Number(g.files) > cap);
       const authors = new Set(live.filter(canTake).map((g) => String(g.handle).toLowerCase()));
