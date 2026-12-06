@@ -384,14 +384,15 @@ rm -f "$MOCK_SITE/main_state_delay"
 (( dt <= 16 )) && grep -q "the site's queue is empty" "$fx/err" || fail "a slow site held the claim run ${dt}s: $(grep -v '^$' "$fx/err" | tail -3)"
 grep -q "record could not be read" "$fx/err" || fail "a slow site: $(grep 'main index' "$fx/err")"
 # ... and a token that never comes (the call ignoring its own time): stopped at the budget, nothing of it left running
-WS="$fx/ws" BC="$fx/bc2" ROOT="$fx/repo" bash -c '
+SLP="97.$$"  # unique to this run, so a suite running beside it is not counted
+SLP=$SLP WS="$fx/ws" BC="$fx/bc2" ROOT="$fx/repo" bash -c '
   source /dev/stdin <<< "$(sed -n "/^log() /p; /^grp_stop() {/,/^}/p; /^run_grp() {/,/^}/p; /^added_index() {/,/^}/p; /^MS_DIR=/,/^main_sync_run()/p; /^kill_bounded() {/,/^}/p; /^ms_bounded() {/,/^}/p" "$0")"
   G=(git -C "$WS"); SITE=$OMA_SITE; mkdir -p "$BC"; MAIN_OBSERVED=$(date +%s); MAIN_REF=refs/batch/main
-  token() { command sleep 97; echo late; }
+  token() { command sleep "$SLP"; echo late; }
   t0=$(date +%s); ms_bounded delta 12; echo "took $(( $(date +%s) - t0 ))" >&2' "$fx/repo/tools/site_batch.sh" 2> "$fx/err"
 dt=$(sed -n 's/^took //p' "$fx/err")
 [[ $dt =~ ^[0-9]+$ ]] && (( dt <= 13 )) && grep -q "ran out of its 12 s: stopped" "$fx/err" || fail "a token that never comes: $(cat "$fx/err")"
-sleep 0.5; ! pgrep -f "sleep 97" > /dev/null || fail "the stopped sync left a process running: $(pgrep -af 'sleep 97')"
+sleep 0.5; ! pgrep -f "sleep $SLP" > /dev/null || fail "the stopped sync left a process running: $(pgrep -af "sleep $SLP")"
 
 # 19. two shards across a rewrite of main, both commits in the clone: shard B published the rewritten main D; shard A,
 # whose fetch is older (C, before the rewrite), finds D "diverged": main is fetched again and D kept, never replaced
