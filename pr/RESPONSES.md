@@ -633,3 +633,49 @@ Head `57473cef4` (round 5: `53f86460f`).
   sign, events, nonce ok.
 - `bash -n`: clean. `shellcheck -S warning`: `tools/site_batch_remote.sh` and the test: 0 (`tools/site_batch.sh`
   unchanged in this round).
+
+## Follow-up after round 7 (Codex, Antigravity: LGTM; Antigravity's two minors and a nit)
+
+Head `4bfa66715` (round 6: `57473cef4`). `tools/site_batch.sh` is not changed, so off mode stays the same.
+
+**Minor 1. A stale `RAMB[<client_batch_id>]` after a 429 (Antigravity).** Fixed.
+- The scenario: try 1 of an id gets no answer or a 503, which sets `RAMB`. Try 2 gets a 429, which ended the pending
+  entry but left `RAMB` set. After the Retry-After (`r_hold`), the same part goes out again under the same id. A real
+  413 to that POST was then taken as ambiguous: the files went to `r_infra` (deferred) and the part was not split. A
+  budget cut (126) or a 401 on that id would also have kept a pending entry for a batch that was never made.
+- `r_pending_end` (R:248) now also clears `RAMB[<id>]`, since the entry ends only once the server has named the batch
+  or refused the id without making one. `r_post` (R:232) clears `r_amb` when `r_refused` ends the entry. The next POST
+  of the id starts fresh, so a 413 to it is treated as the body's and splits the part, as for a first try.
+- M: `lost503` ("n": the next n POSTs answer 503 and make no batch, like a proxy that never reached lts-api).
+- T64: a 2-file part gets 503 (no batch made), then 429 on the retry, then 413 after the Retry-After. It is split
+  into two 1-file POSTs (posts `[2,2,1,1]`), both land, and `remote.pending` ends empty. Round 6 instead deferred both
+  files as "did not take the files (HTTP 413", without a split.
+
+**Minor 2. `r_nap` capped a 429's Retry-After at `SITE_REMOTE_ROOM_SECONDS` (Antigravity).** Fixed.
+- `r_nap` (R:640) uses the Retry-After as the pause whenever one is pending (`r_hold`), whether it is longer or
+  shorter than `SITE_REMOTE_ROOM_SECONDS`. Only after that does it apply the budget (`r_budget`: `r_until`, and the
+  deadline less the tail) and the next wave. So Retry-After 120 with `ROOM_SECONDS=30` is now one 120 s pause, still
+  bounded by the budget. Round 6 slept 30 s four times, and `r_submit` sent nothing in between (`r_hold`).
+- T65: (a) Retry-After 12, `ROOM_SECONDS=2`: exactly one pause of 10-12 s and none of 2 s, and the file lands. Round
+  6 made 5 pauses of 2 s. (b) Retry-After 60 with `WAIT_MAX=6`: no pause runs past the end of the wait, and the file
+  goes back. This is a guard, and it passes in round 6 too.
+
+**Nit. A 1 s mismatch at the deadline less the tail (Antigravity).** Fixed on the `r_budget` side.
+- `time_left` (`tools/site_batch.sh:163`, `now + x <= deadline`) still has time at `now == deadline - r_tail`, but
+  `r_budget` (R:97) treated that second as spent (budget 0). For that one second, the main loop went round with no
+  budget: `r_poll` slept 1 s and `r_nap` returned at once. `r_budget` now counts the deadline's second the way
+  `time_left` does (`deadline - r_tail - now + 1`). Its budget is therefore spent exactly when `time_left "$r_tail"`
+  fails. `time_left` and off mode are unchanged. `r_until` (`SITE_REMOTE_WAIT_MAX`) is unchanged: the main loop
+  already stops at `now >= r_until`, where the budget reaches 0.
+- T66 (a unit case: `tools/site_batch_remote.sh` is sourced with `date` stubbed). At every second from 3 s before to
+  3 s after `deadline - r_tail`, `r_budget 86400 >= 1` exactly when `time_left "$r_tail"` holds. `r_until`'s end is
+  as before. Round 6 failed at `now == deadline - r_tail` (time left, budget 0).
+
+### Follow-up tests and checks
+
+- `tests/test_site_batch_remote.sh`: 242 checks (236 in round 6), all passed (T1-T66, 20 min). With the round-6
+  `tools/site_batch_remote.sh`, 4 of them fail (T64's run and its outcome, T65a, T66). T65b passes there too (a guard).
+- `tests/test_site_lane.sh`, `tests/test_batch_pr.sh`: all passed. `tests/test_leanfast_sign.py`: sign, events,
+  nonce ok.
+- `bash -n`: clean. `shellcheck -S warning`: 0 on `tools/site_batch_remote.sh` and the test. `tools/site_batch.sh`
+  is not changed.

@@ -33,10 +33,10 @@ index 2b9fba656..9519fec06 100644
        - name: Team board helpers (snippet rules, PLAN parsing, credit matching, suggestions)
 diff --git a/tests/mock_leanfast.py b/tests/mock_leanfast.py
 new file mode 100644
-index 000000000..0786ac874
+index 000000000..dbf02a249
 --- /dev/null
 +++ b/tests/mock_leanfast.py
-@@ -0,0 +1,276 @@
+@@ -0,0 +1,279 @@
 +#!/usr/bin/env python3
 +"""A stand-in for the checking server's API (lts-api: /v1/capacity, POST /v1/batches, GET /v1/batches/{id}/events,
 +POST /v1/batches/{id}/renew, DELETE /v1/batches/{id}) for testing tools/site_batch.sh's remote path. Requests must carry
@@ -56,7 +56,8 @@ index 000000000..0786ac874
 +then answer 202 without a batch_id), made503 ("n": the next n POSTs make their batch, then answer 503, as a proxy
 +whose upstream answer was lost), dup503 ("n": the next n POSTs of a client_batch_id that has a batch answer 503),
 +capdelays (seconds, one a line, each taken by one capacity call before it answers), body413 ("n": the next n POSTs
-+answer 413 before the signature is checked, as lts-api's read_body for a body it could not read whole).
++answer 413 before the signature is checked, as lts-api's read_body for a body it could not read whole), lost503 ("n": the
++next n POSTs answer 503 and make no batch, as a proxy that never reached lts-api).
 +Verdicts by content: rejectme -> rejected (a Lean error line in the log), slowpoke -> fault timed_out in phase lean,
 +slowbuild -> fault timed_out in phase build, flaky -> fault, lintbad -> fault "lint: ...", noparity -> accepted without
 +the parity fields, sorrywarn -> accepted with a sorry warning in its log, silent -> accepted but no job event (only GET
@@ -266,6 +267,8 @@ index 000000000..0786ac874
 +        if hook is not None:   # a test's hook, run once at the next POST (e.g. main moves while the files are checked)
 +            os.remove(os.path.join(D, "onpost"))
 +            subprocess.run(["bash", "-c", hook], check=False)
++        if take("lost503"):   # the request never reached the server: no batch made
++            return self.send(503, {"error": "mock: upstream unreachable"})
 +        if read("down", None) is not None:
 +            return self.send(503, {"error": "mock: down"})
 +        if not take("fullskip") and take("full"):
@@ -405,10 +408,10 @@ index 000000000..3c1ccddf8
 +print("nonce ok")
 diff --git a/tests/test_site_batch_remote.sh b/tests/test_site_batch_remote.sh
 new file mode 100644
-index 000000000..93a47ba9e
+index 000000000..e29a10c67
 --- /dev/null
 +++ b/tests/test_site_batch_remote.sh
-@@ -0,0 +1,791 @@
+@@ -0,0 +1,829 @@
 +#!/usr/bin/env bash
 +# tools/site_batch.sh's remote path (tools/site_batch_remote.sh, SITE_REMOTE_WAVES=1) against a local origin, the mock
 +# site (tests/mock_site.py) and a mock checking server (tests/mock_leanfast.py, signed requests): the claim sized to the
@@ -419,7 +422,7 @@ index 000000000..93a47ba9e
 +# infra deferrals and exit 7, the env_commit blob rule, unrecorded wave rows, lost batches, parity for land, timeout
 +# phases, catalogue and local prerequisites, chains. Round 2 (22-36): one case per finding A-O. Round 3 (37-45): one
 +# case per behavioural fix (findings 1-5, 7, 8). Round 4 (46-52): findings 1-7. Round 5 (53-61): one case per
-+# behavioural fix (two majors, the nits).
++# behavioural fix (two majors, the nits). Round 6 (62-63). After round 7 (64-66): the follow-up minors and nit.
 +# Without SITE_REMOTE_WAVES nothing changes: tests/test_site_batch.sh. Run: bash tests/test_site_batch_remote.sh
 +set -uo pipefail
 +here=$(cd "$(dirname "$0")/.." && pwd)
@@ -1198,6 +1201,44 @@ index 000000000..93a47ba9e
 +(( nz <= 1 )) && [[ $(reported 631) == "defer no verdict from the checking server within 14s: tried again" ]] ||
 +  fail "last poll: $nz events requests with wait=0, $(reported 631)"
 +
++# --- the follow-up after round 7 (RESPONSES.md "Follow-up after round 7") ---------------------------------------------
++# 64. (minor) A 429 ends a client_batch_id's ambiguity (RAMB) with its pending entry: a try lost (503, no batch made),
++# the retry refused with 429, the same part sent again after the Retry-After gets 413: the body's (as for a first try),
++# so the part is split [1,1] and both land; no pending entry is left (round 7: the stale RAMB made it "did not take the
++# files (HTTP 413", deferred).
++setup; echo 1 > "$MOCK_LF/lost503"; printf '%s\n' "641 statements/w641.lean alice w641" "642 statements/w642.lean bob w642" | claim
++echo "echo 1 > '$MOCK_LF/full'; echo \"echo 1 > '$MOCK_LF/body413'\" > '$MOCK_LF/onpost'" > "$MOCK_LF/onpost"
++SITE_REMOTE_ACCEPT=land run || fail "429 then 413: $(tail -5 "$fx/err")"
++grep -q "refused round 1 part 1 of 2 files (HTTP 413" "$fx/err" && [[ $(jq -s -c '[.[].files | length]' "$MOCK_LF/posts.log") == "[2,2,1,1]" ]] &&
++  [[ $(reported 641) == landed* && $(reported 642) == landed* && ! -s $fx/bc/remote.pending ]] ||
++  fail "429 then 413: posts $(jq -s -c '[.[].files | length]' "$MOCK_LF/posts.log"), $(reported 641), $(reported 642), pending $(cat "$fx/bc/remote.pending" 2>/dev/null)"
++
++# 65. (minor) A 429's Retry-After longer than SITE_REMOTE_ROOM_SECONDS is one pause of its own length, not a pause of
++# SITE_REMOTE_ROOM_SECONDS (round 7: capped at it, so a pause of 2 s again and again); still never past the wait's end.
++setup; echo 1 > "$MOCK_LF/full"; echo 12 > "$MOCK_LF/retryafter"; echo "651 statements/w651.lean alice w651" | claim
++rm -f "$fx/sleeps"; PATH="$fx/sb:$PATH" SITE_REMOTE_ACCEPT=land SITE_REMOTE_ROOM_SECONDS=2 run || fail "Retry-After: $(tail -5 "$fx/err")"
++long=$(awk '$2 ~ /^[0-9]+$/ && $2 >= 10 && $2 <= 12' "$fx/sleeps" 2>/dev/null | wc -l); short=$(awk '$2 == 2' "$fx/sleeps" 2>/dev/null | wc -l)
++(( long == 1 && short == 0 )) && [[ $(reported 651) == landed* ]] || fail "Retry-After: $long pauses of 10-12 s, $short of 2 s, $(reported 651)"
++setup; echo 1 > "$MOCK_LF/full"; echo 60 > "$MOCK_LF/retryafter"; echo "652 statements/w652.lean alice w652" | claim
++rm -f "$fx/sleeps"; PATH="$fx/sb:$PATH" SITE_REMOTE_ACCEPT=land SITE_REMOTE_WAIT_MAX=6 SITE_REMOTE_ROOM_SECONDS=2 run
++ts=$(grep -m1 "checking server: accepted files" "$fx/err" | cut -d' ' -f1); t0=$(date -u -d "$(date -u +%F) $ts" +%s)
++late=$(awk -v u=$(( t0 + 6 + 1 )) '$2 ~ /^[0-9]+$/ && $2 >= 1 && $2 <= 100 && $1 + $2 >= u' "$fx/sleeps" 2>/dev/null)
++[[ -s $fx/sleeps && -z $late ]] && [[ $(reported 652) == defer* ]] || fail "Retry-After past the wait: $late (start $t0), $(reported 652)"
++
++# 66. (nit) The deadline less the tail: r_budget is spent exactly when time_left "$r_tail" fails (round 7: a second
++# before it, in which the main loop went round with no budget), at every second around it; SITE_REMOTE_WAIT_MAX's end
++# (r_until) as before.
++out=$(bash -c '
++  set -u; eval "$(grep -E "^time_left\(\)" "$1/tools/site_batch.sh")"; source "$1/tools/site_batch_remote.sh"
++  date() { echo "$NOW"; }
++  deadline=1000000; r_tail=600; r_until=0
++  for (( NOW = deadline - r_tail - 3; NOW <= deadline - r_tail + 3; NOW++ )); do
++    b=$(r_budget 86400); if time_left "$r_tail"; then (( b >= 1 )) || echo "now $NOW: time left, budget $b"; else (( b < 1 )) || echo "now $NOW: no time left, budget $b"; fi
++  done
++  r_until=999000; NOW=998999; [[ $(r_budget 86400) == 1 ]] || echo "r_until: $(r_budget 86400)"
++  NOW=999000; [[ $(r_budget 86400) == 0 ]] || echo "r_until end: $(r_budget 86400)"' _ "$here" 2>&1)
++[[ -z $out ]] || fail "budget at the tail: $out"
++
 +echo
 +if (( FAILS == 0 )); then echo "site batch remote: all checks passed"; else echo "site batch remote: $FAILS FAILED"; exit 1; fi
 diff --git a/tools/leanfast.py b/tools/leanfast.py
@@ -1690,10 +1731,10 @@ index 215cc8d3e..b411dc193 100644
  exit 0
 diff --git a/tools/site_batch_remote.sh b/tools/site_batch_remote.sh
 new file mode 100644
-index 000000000..543529ef2
+index 000000000..7ef22a746
 --- /dev/null
 +++ b/tools/site_batch_remote.sh
-@@ -0,0 +1,774 @@
+@@ -0,0 +1,781 @@
 +# shellcheck shell=bash disable=SC2034,SC2153,SC2154  # (sourced by tools/site_batch.sh: its globals, set and read there)
 +# The claim's checks on the remote checking server (tools/leanfast.py), for tools/site_batch.sh: sourced by it only
 +# when SITE_REMOTE_WAVES=1 and LEANFAST_URL, LEANFAST_KEY_ID and LEANFAST_SECRET are all set (its "remote" section says
@@ -1787,10 +1828,12 @@ index 000000000..543529ef2
 +r_try=1800; r_tail=0
 +# r_budget <seconds>: <seconds> cut at the time left (the run's deadline less SITE_REMOTE_TAIL, r_tail: the tail is
 +# never spent on a request; while remote_checks waits for verdicts, also its SITE_REMOTE_WAIT_MAX, r_until); 0 or less:
-+# the budget is spent
++# the budget is spent. The deadline's second counts as time_left (tools/site_batch.sh) counts it (now + x <= deadline:
++# its last second still had), so the budget is spent exactly when time_left "$r_tail" fails, never a second before it
++# (the main loop and r_poll then never go round once more with no budget)
 +r_budget() {
 +  local b=$1 now; now=$(date +%s)
-+  (( deadline > 0 && deadline - r_tail - now < b )) && b=$(( deadline - r_tail - now ))
++  (( deadline > 0 && deadline - r_tail - now + 1 < b )) && b=$(( deadline - r_tail - now + 1 ))
 +  (( r_until > 0 && r_until - now < b )) && b=$(( r_until - now ))
 +  echo "$b"
 +}
@@ -1886,7 +1929,7 @@ index 000000000..543529ef2
 +
 +# r_post <base> <client batch id> <index>...: one POST (retried with the same client_batch_id on no answer or a server
 +# error: never queued twice); sets r_st (HTTP status), r_bid, r_ra (Retry-After, clamped), r_out, r_amb (1: a try of
-+# this client_batch_id may have made a batch without saying so: RAMB). Its client_batch_id stays pending
++# this client_batch_id may have made a batch without saying so: RAMB, until its entry ends). Its client_batch_id stays pending
 +# ($BC/remote.pending) unless the server refused it outright (r_refused); a batch id is registered and the entry ended
 +# by the caller (r_submit), never here
 +r_post() {
@@ -1923,7 +1966,7 @@ index 000000000..543529ef2
 +       (( r_until == 0 || $(date +%s) + 5 * t < r_until )); then sleep $(( 5 * t )); continue; fi
 +    # (a refusal that made nothing: no longer pending. A 200/202: the caller registers its batch id first. No answer, a
 +    # 5xx, any other answer: kept, r_recover)
-+    r_refused "$r_st" "$r_amb" && r_pending_end "$cbid"
++    r_refused "$r_st" "$r_amb" && { r_pending_end "$cbid"; r_amb=0; }
 +    return 0
 +  done
 +}
@@ -1936,7 +1979,11 @@ index 000000000..543529ef2
 +r_refused() {
 +  case $1 in 400|429) return 0 ;; 401|413) (( $2 == 0 )) ;; *) return 1 ;; esac
 +}
-+r_pending_end() {  # <client batch id>: dropped from $BC/remote.pending
++# r_pending_end <client batch id>: dropped from $BC/remote.pending, and no longer ambiguous (RAMB): its entry ends
++# only when the server named its batch or refused it so that it made none (a 429: the id was looked up and found
++# unused), so a later POST of the same id (a 429's part sent again) starts afresh: a 413 to it is the body's, split
++r_pending_end() {
++  unset "RAMB[$1]"
 +  [[ -s $BC/remote.pending ]] || return 0
 +  awk -F '\t' -v c="$1" '$1 != c' "$BC/remote.pending" > "$BC/remote.pending.tmp" && mv -f "$BC/remote.pending.tmp" "$BC/remote.pending"
 +}
@@ -2323,14 +2370,15 @@ index 000000000..543529ef2
 +  land_accepted; report_wave; defer_dependents; r_last_wave=$(date +%s); r_wave_unl=$(r_unlanded)
 +}
 +# r_nap: nothing in flight and files waiting (for room, a Retry-After): a pause until the next capacity call
-+# (SITE_REMOTE_ROOM_SECONDS, or the Retry-After), never past the next wave's time, the end of the wait for verdicts or
++# (SITE_REMOTE_ROOM_SECONDS; a 429's Retry-After instead while one holds, longer or shorter: one pause, r_submit sends
++# nothing before it), never past the next wave's time, the end of the wait for verdicts or
 +# room (SITE_REMOTE_WAIT_MAX: r_until) or the deadline less the tail (r_budget); none at all once that is spent (the
 +# main loop ends the wait)
 +r_nap() {
 +  local now s d; now=$(date +%s); s=$r_roomwait
 +  d=$(r_budget 86400); (( d >= 1 )) || return 0
++  (( r_hold > now )) && s=$(( r_hold - now ))
 +  (( d < s )) && s=$d
-+  (( r_hold > now && r_hold - now < s )) && s=$(( r_hold - now ))
 +  if [[ $r_acc == land ]] && (( $(r_unlanded) > 0 )); then d=$(( r_last_wave + r_wave_s - now )); (( d < s )) && s=$d; fi
 +  (( s < 1 )) && s=1
 +  sleep "$s"
