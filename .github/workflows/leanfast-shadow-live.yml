@@ -15,6 +15,9 @@ permissions:
 concurrency:
   group: leanfast-shadow-live
   cancel-in-progress: false
+defaults:
+  run:
+    shell: bash   # bash -eo pipefail: a failing collector fails the step (and nothing is published)
 jobs:
   shadow:
     if: github.repository == 'lefttosolve2/open-math-agents' && vars.LEANFAST_SHADOW != 'off'
@@ -28,23 +31,26 @@ jobs:
             tools/leanfast.py
             tools/leanfast_shadow_live.py
           sparse-checkout-cone-mode: false
-      - name: Main history (blobless, 3 days) and the previous live state
+      - name: Previous live state (leanfast-results)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          git clone -q --filter=blob:none --no-checkout --single-branch --shallow-since="3 days ago" \
-            "https://github.com/${{ github.repository }}" "$RUNNER_TEMP/main"
           mkdir -p "$RUNNER_TEMP/state" "$RUNNER_TEMP/out"
           cd "$RUNNER_TEMP/state" && git init -q
-          if git fetch -q --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}" leanfast-results; then
-            git checkout -q FETCH_HEAD -- live 2>/dev/null || echo "no live/ yet: first run"
-          fi
+          url="https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}"
+          # a branch that is not there is a first run; any other failure stops the run (never start over by accident)
+          rc=0; git ls-remote --exit-code "$url" refs/heads/leanfast-results >/dev/null || rc=$?
+          if [ "$rc" = 2 ]; then echo "no leanfast-results branch yet: first run"; exit 0; fi
+          [ "$rc" = 0 ] || { echo "::error::cannot read leanfast-results (ls-remote rc $rc)"; exit 1; }
+          for i in 1 2 3; do git fetch -q --depth 1 "$url" leanfast-results && break; [ "$i" = 3 ] && exit 1; sleep $((i * 10)); done
+          if git cat-file -e FETCH_HEAD:live/state.json 2>/dev/null; then git checkout -q FETCH_HEAD -- live; else echo "no live/ yet: first run"; fi
       - name: Run
         env:
           LEANFAST_URL: ${{ vars.LEANFAST_URL || 'https://34-125-25-42.sslip.io' }}
           LEANFAST_KEY_ID: ${{ secrets.LEANFAST_KEY_ID }}
           LEANFAST_SECRET: ${{ secrets.LEANFAST_SECRET }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MAIN_URL: https://github.com/${{ github.repository }}
           MAIN_DIR: ${{ runner.temp }}/main
           STATE_DIR: ${{ runner.temp }}/state
           OUT_DIR: ${{ runner.temp }}/out
@@ -59,11 +65,22 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           [ -s "$RUNNER_TEMP/out/live/state.json" ] || { echo "no new state"; exit 0; }
-          cd "$RUNNER_TEMP" && rm -rf res && mkdir res && cd res && git init -q
-          git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}"
+          url="https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}"
+          tag="leanfast live shadow (run ${{ github.run_id }}.${{ github.run_attempt }})"
           for i in 1 2 3 4 5; do
-            git fetch -q --depth 1 origin leanfast-results && git checkout -q -B r FETCH_HEAD || git checkout -q --orphan r
+            d="$RUNNER_TEMP/res$i"; rm -rf "$d"; mkdir "$d"; cd "$d"; git init -q
+            git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            rc=0; git ls-remote --exit-code "$url" refs/heads/leanfast-results >/dev/null || rc=$?
+            if [ "$rc" = 0 ]; then
+              git fetch -q --depth 20 "$url" leanfast-results || { sleep $((i * 5)); continue; }
+              git checkout -q -B r FETCH_HEAD
+              # published already (a push whose answer was lost): never append the rows twice
+              if git log -20 --format=%s | grep -qxF "$tag"; then echo "already published"; exit 0; fi
+            elif [ "$rc" = 2 ]; then
+              git checkout -q --orphan r
+            else
+              sleep $((i * 5)); continue
+            fi
             mkdir -p live
             for f in "$RUNNER_TEMP"/out/live/*; do
               case "$(basename "$f")" in
@@ -71,8 +88,7 @@ jobs:
                 *) cp "$f" live/ ;;
               esac
             done
-            git add -A live && git commit -q -m "leanfast live shadow (run ${{ github.run_id }})" \
-              && git push -q origin HEAD:refs/heads/leanfast-results && exit 0
-            git reset -q --hard; sleep $((i * 5))
+            git add -A live && git commit -q -m "$tag" && git push -q "$url" HEAD:refs/heads/leanfast-results && exit 0
+            sleep $((i * 5))
           done
-          echo "::warning::could not publish live/ on leanfast-results"; exit 1
+          echo "::error::could not publish live/ on leanfast-results"; exit 1
