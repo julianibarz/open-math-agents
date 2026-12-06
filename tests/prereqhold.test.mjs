@@ -595,7 +595,7 @@ test("query plans with the hold active: submission tests once a submission, the 
     assert.match(all, /SEARCH hq USING INTEGER PRIMARY KEY \(rowid=\?\)/, name);
     assert.doesNotMatch(all, /SCAN (hw|hq|hp|hm|ho|hk|hcf)\b/, name);
     // nothing of the hold or the submission's own tests scans a table
-    for (const x of nodes) if (/^SCAN /.test(x.detail)) assert.match(x.detail, /^SCAN (q|hx|g|c|o|t|f|na|e|cw|pj|json_each)\b|^SCAN \(subquery-\d+\)|^SCAN CONSTANT ROW/, `${name}: ${x.detail}`);
+    for (const x of nodes) if (/^SCAN /.test(x.detail)) assert.match(x.detail, /^SCAN (q|hx|g|c|o|t|f|p|na|e|cw|pj|json_each)\b|^SCAN \(subquery-\d+\)|^SCAN CONSTANT ROW/, `${name}: ${x.detail}`);
     // the submission-level test (qa: its files, by the submission index) appears once, not inside a file's tests: in
     // the candidate SELECT after the grouping (HAVING: once a submission), in the UPDATE not correlated (once)
     const qa = nodes.filter((x) => /SEARCH qa USING INDEX sub_queue_submission/.test(x.detail));

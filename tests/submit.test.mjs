@@ -1817,6 +1817,64 @@ test("the queue: room is given past the shares only after they are recounted, so
   assert.equal(by("big"), 0);
 });
 
+test("the queue: the over-share sort never takes an aged submission's first turn, nor lets refused work past the refused share (round 19 of #202397)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  let db0;
+  const mk = () => { const db = new sqlite.DatabaseSync(":memory:"); db0 = db; return { db, s: new D1SubmitStore(d1(db)) }; };
+  const t0 = new Date(), H = (h) => new Date(t0.getTime() + h * 3600_000).toISOString();
+  const big = async (s, h, k, at, tag) => {
+    keysOf[h] = OTHER.pub;
+    const files = {};
+    for (let j = 0; j < k; j++) files[`statements/${tag}${j}.lean`] = `${tag} ${j}`;
+    const r = await acceptSubmission(s, lookup, await body(h, files, OTHER.key), new Date(t0.getTime() - 60_000), { live: true });
+    assert.ok(r.ok, JSON.stringify(r));
+    const seqs = r.receipts.map((x) => x.seq), when = new Date(at).toISOString();
+    db0.prepare(`UPDATE sub_receipts SET received_at = ? WHERE seq IN (${seqs.join(",")})`).run(when);
+    db0.prepare("UPDATE sub_submissions SET received_at = ? WHERE id = (SELECT submission FROM sub_receipts WHERE seq = ?)").run(when, seqs[0]);
+    return seqs;
+  };
+  const refuse = (db, seqs) => { for (const q of seqs) db.prepare("INSERT INTO sub_keeps (seq, n, since, last_at, kept, first_at) VALUES (?, 1, ?, ?, 1, ?)").run(q, H(-1), H(-1), H(-1)); };
+  {
+    // an old (3 h), never kept 100-file submission and 200 newer one-file ones: it goes first, whole
+    const { db, s } = mk();
+    const a = await big(s, "r19a", 100, H(-3), "r19a");
+    keysOf.r19b = OTHER.pub;
+    await bulk(db, s, "r19b", 200, H(-1), "r19b");
+    const got = await s.claim(100, 8e6, "claimr19a", 3600, t0, FAR);
+    assert.deepEqual(got.map((f) => f.seq), a);
+  }
+  {
+    // the same with 51 files, 10 h old, and 100 one-file ones a minute old
+    const { db, s } = mk();
+    await big(s, "r19c", 51, H(-10), "r19c");
+    keysOf.r19d = OTHER.pub;
+    await bulk(db, s, "r19d", 100, new Date(t0.getTime() - 60_000).toISOString(), "r19d");
+    const got = await s.claim(100, 8e6, "claimr19b", 3600, t0, FAR);
+    assert.equal(got.filter((f) => f.handle === "r19c").length, 51);
+  }
+  {
+    // refused one-file work (kept an hour ago) and a fresh clean 60-file submission: the refused stay within their share
+    const { db, s } = mk();
+    keysOf.r19r = OTHER.pub;
+    refuse(db, await bulk(db, s, "r19r", 200, H(-5), "r19r"));
+    await big(s, "r19e", 60, t0.getTime() - 600_000, "r19e");
+    const got = await s.claim(100, 8e6, "claimr19c", 3600, t0, FAR);
+    // (25 while the clean one waits; once it is taken, nothing clean waits and the refused fill the room left)
+    assert.deepEqual([got.filter((f) => f.handle === "r19r").length, got.filter((f) => f.handle === "r19e").length], [40, 60]);
+  }
+  {
+    // two clean handles and two refused ones: the refused, together, at most their share
+    const { db, s } = mk();
+    for (const h of ["r19f", "r19g", "r19h", "r19i"]) keysOf[h] = OTHER.pub;
+    await bulk(db, s, "r19f", 100, H(-5), "r19f");
+    await bulk(db, s, "r19g", 100, H(-5), "r19g");
+    refuse(db, await bulk(db, s, "r19h", 100, H(-6), "r19h"));
+    refuse(db, await bulk(db, s, "r19i", 100, H(-6), "r19i"));
+    const got = await s.claim(100, 8e6, "claimr19d", 3600, t0, FAR);
+    assert.equal(got.length, 100);
+    assert.equal(got.filter((f) => f.handle === "r19h" || f.handle === "r19i").length, 25);
+  }
+});
+
 // --- door storage: what a submission may add is reserved before anything is written; files only with their receipts ----
 const count = (db, sql, ...a) => Number(db.prepare(sql).get(...a).n);
 const seedHour = (db, handle, n, at = new Date().toISOString()) => {

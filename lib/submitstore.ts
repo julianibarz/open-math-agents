@@ -743,22 +743,29 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
            MAX(CASE WHEN k.seq IS NOT NULL THEN 1 ELSE 0 END) AS ever, MAX(k.last_at) AS last_keep, MIN(COALESCE(k.first_at, k.since)) AS first_keep, MAX(COALESCE(l.n, 0)) AS lapses
          FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq JOIN sub_blobs b ON b.sha256 = r.sha256
          LEFT JOIN sub_keeps k ON k.seq = q.seq LEFT JOIN sub_lapses l ON l.seq = q.seq
-         WHERE ${rowClaimable(!!hd, 14)} GROUP BY q.submission HAVING ${subReady("q.submission", !!hd, 14)}) g
+         WHERE ${rowClaimable(!!hd, 15)} GROUP BY q.submission HAVING ${subReady("q.submission", !!hd, 15)}) g
          LEFT JOIN sub_waste w ON w.handle = lower(g.handle) AND w.until > ?1),
          o AS (SELECT EXISTS (SELECT 1 FROM c WHERE penalized = 0) AS others),
          t AS (SELECT c.*, o.others FROM c CROSS JOIN o WHERE c.penalized = 0 OR o.others = 0),
-         f AS (SELECT * FROM t WHERE ?6 = 0 OR (files <= ?7 AND size <= ?8 AND lapses < ?9)),
-         cw AS (SELECT EXISTS (SELECT 1 FROM f WHERE failed = 0 AND (penalized = 0 OR others = 0)) AS cw),
+         f AS MATERIALIZED (SELECT * FROM t WHERE ?6 = 0 OR (files <= ?7 AND size <= ?8 AND lapses < ?9)),
+         p AS MATERIALIZED (SELECT key AS h, value AS taken FROM json_each(?10)),
+         cw AS (SELECT EXISTS (SELECT 1 FROM f WHERE failed = 0) AS cw),
          na AS (SELECT MAX(COUNT(DISTINCT lower(handle)), 1) AS na FROM f CROSS JOIN cw WHERE NOT (f.failed = 1 AND cw.cw = 1 AND ?13 + f.files > ?11)),
-         e AS (SELECT f.*, na.na, CASE WHEN COALESCE(pj.value, 0) + f.files > MAX(?11, (?12 + na.na - 1) / na.na) THEN 1 ELSE 0 END AS over
-           FROM f CROSS JOIN na LEFT JOIN json_each(?10) pj ON pj.key = lower(f.handle))
+         -- over: would put its handle over its share (or the refused over theirs), sorted after the rest; never one that
+         -- may go first in an empty claim (waited CLAIM_SHARE_WAIT_HOURS, never kept; alone; starved)
+         e AS (SELECT f.*, na.na, cw.cw, CASE
+             WHEN ?6 = 0 AND ((f.ever = 0 AND f.received <= ?14) OR f.lapses >= ?9 OR f.starved = 1) THEN 0
+             WHEN (f.failed = 1 AND cw.cw = 1 AND ?13 + f.files > ?11) OR COALESCE(p.taken, 0) + f.files > MAX(?11, (?12 + na.na - 1) / na.na) THEN 1
+             ELSE 0 END AS over
+           FROM f CROSS JOIN na CROSS JOIN cw LEFT JOIN p ON p.h = lower(f.handle)
+           WHERE NOT (?6 = 1 AND f.failed = 1 AND cw.cw = 1 AND ?13 + f.files > ?11))
          SELECT * FROM (SELECT *, 0 AS guard_only, ROW_NUMBER() OVER (PARTITION BY penalized, over, failed, lower(handle) ORDER BY first) AS turn FROM e
            ORDER BY penalized, over, failed, turn, first LIMIT 200)
          UNION ALL
-         SELECT * FROM (SELECT c.*, o.others, 1 AS na, 0 AS over, 1 AS guard_only, 0 AS turn FROM c CROSS JOIN o WHERE ?6 = 0 AND starved = 1 AND first_keep <= ?5 ORDER BY penalized, first LIMIT 1)`,
+         SELECT * FROM (SELECT c.*, o.others, 1 AS na, 0 AS cw, 0 AS over, 1 AS guard_only, 0 AS turn FROM c CROSS JOIN o WHERE ?6 = 0 AND starved = 1 AND first_keep <= ?5 ORDER BY penalized, first LIMIT 1)`,
       ).bind(nowIso, receivedBefore, starve, recent, new Date(overdue).toISOString(),
-        got > 0 ? 1 : 0, n - got, maxBytes - bytes, LAPSES_ALONE, JSON.stringify(Object.fromEntries(per)), cap, n, refusedTaken,
-        ...(hd ? [hd.since, hd.gen] : [])).all<{ others: number; na: number; over: number; submission: string; first: number; files: number; size: number; seqs: string; handle: string; received: string; failed: number; ever: number; starved: number; last_keep: string; first_keep: string | null; lapses: number; penalized: number; guard_only: number; turn: number }>());
+        got > 0 ? 1 : 0, n - got, maxBytes - bytes, LAPSES_ALONE, JSON.stringify(Object.fromEntries(per)), cap, n, refusedTaken, new Date(waited).toISOString(),
+        ...(hd ? [hd.since, hd.gen] : [])).all<{ others: number; na: number; cw: number; over: number; submission: string; first: number; files: number; size: number; seqs: string; handle: string; received: string; failed: number; ever: number; starved: number; last_keep: string; first_keep: string | null; lapses: number; penalized: number; guard_only: number; turn: number }>());
       const win = rows.results.filter((g) => !Number(g.guard_only));
       const extra = rows.results.filter((g) => Number(g.guard_only) === 1 && !win.some((x) => x.submission === g.submission));
       // A penalized handle (waste rate) is at the back: while any other handle's submission is a candidate, its
@@ -776,7 +783,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       // refused share (else they hold the others' shares down and leave the claim short); later rounds recount
       const fits = (g: { files: number; size: number; lapses: number }) => got === 0 ||
         (Number(g.lapses) < LAPSES_ALONE && got + Number(g.files) <= n && bytes + Number(g.size) <= maxBytes);
-      const cleanWaits = live.some((g) => !Number(g.failed) && fits(g));
+      // (whether clean work waits: the whole tier's that fits, from the query, else the window's)
+      const cleanWaits = win.length ? Boolean(Number(win[0].cw)) : live.some((g) => !Number(g.failed) && fits(g));
       const canTake = (g: { files: number; size: number; lapses: number; failed: number; handle: string }) =>
         fits(g) && !(Number(g.failed) && cleanWaits && refusedTaken + Number(g.files) > cap);
       const authors = new Set(live.filter(canTake).map((g) => String(g.handle).toLowerCase()));
