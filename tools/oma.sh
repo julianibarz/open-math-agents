@@ -480,8 +480,8 @@ open(sys.argv[3], "w").write(o["submission"])
 # receipt). Turned away as on main (site.dropped: path, reason and mainCommit, the commit of main the site decided on),
 # in live AND shadow mode: "already_on_main" (main has that path: the same bytes, or a statement or reduction) and
 # "not_shorter" (a proof on main that yours is not 5% and 20 characters shorter than). batch_send drops them (not sent
-# again, not by pull request: the batch job and the check of a pull request would reject them the same way) unless main
-# has moved past mainCommit since and no longer says so. Anything else (no answer for it) goes by pull request.
+# again, not by pull request: the batch job and the check of a pull request would reject them the same way) only when upstream main
+# as just fetched confirms it (site_drop); else by pull request. Anything else (no answer for it) goes by pull request.
 sent = [l.split("\t")[0] for l in open(sys.argv[4], encoding="utf-8") if l.strip()]
 rej = o.get("rejected", [])
 mc = o.get("mainCommit") if isinstance(o.get("mainCommit"), str) else ""
@@ -494,35 +494,46 @@ open(sys.argv[7], "w", encoding="utf-8").write("".join("%s\t%s\t%s\n" % (p, drop
 sys.exit(0 if o.get("mode") == "live" else 10)' "$d/out.json" "$BATCH_DIR/site.tsv" "$BATCH_DIR/site.last" "$d/list" "$BATCH_DIR/site.unresolved" "$BATCH_DIR/site.later" "$BATCH_DIR/site.dropped"
 )
 # The files of a batch ($1) the site turned away as on main (site.dropped: path, reason, mainCommit), against upstream
-# main as just fetched ($2): dropped (their kept copy deleted, their wait for another author's receipt ended, their
-# lease released; not in sent.tsv: nothing was sent) unless the site's index was STALE: mainCommit a strict ancestor of
-# main now, and main now no longer has the file, or has a proof that this one is shorter than (tools/prooflen.py). Then it
-# goes by pull request (site.unresolved) like any file the site did not take.
+# main as just fetched ($2, its tree read locally: a shallow clone has it). A file is dropped (its kept copy deleted,
+# its wait for another author's receipt ended, its lease released; not in sent.tsv: nothing was sent) ONLY when that
+# tree confirms the refusal by itself:
+#   - $base has the file with the same bytes; or a statement or reduction at that path (never replaced);
+#   - $base has another proof there, and either it is the very blob the site judged against ($mc:$file, when mainCommit
+#     is known here) or tools/prooflen.py says plainly that this one is not shorter than it ("not_shorter").
+# Anything else goes by pull request (site.unresolved), like any file the site did not take: $base without the file
+# (main moved past the site's index, or the index was ahead of this fetch), a shorter proof, no $base, a read or a
+# comparison that fails or answers anything else. The site's mainCommit is never trusted for the decision itself:
+# whatever its relation to $base (older, newer, rewritten, unknown in a shallow clone), only $base's tree confirms.
 site_drop() {
-  local list="$1" base="$2" at file blob problem lease reason mc on stale n=0 tmp
-  tmp=$(mktemp "$STATE/drop.XXXXXX") || return 0
-  : > "$list.dropped"
+  local list="$1" base="$2" at file blob problem lease reason mc on was verdict sure n=0 tmp
+  tmp=$(mktemp "$STATE/drop.XXXXXX") || die "could not write your batch"
+  : > "$list.dropped" || { rm -f "$tmp"; die "could not write your batch"; }
   while IFS=$'\t' read -r at file blob problem lease; do
     reason=""; mc=""
     IFS=$'\t' read -r _ reason mc < <(awk -F'\t' -v f="$file" '$1 == f { print; exit }' "$BATCH_DIR/site.dropped") || true
-    if [[ -z $reason ]]; then printf '%s\t%s\t%s\t%s\t%s\n' "$at" "$file" "$blob" "$problem" "$lease" >> "$tmp"; continue; fi
-    stale=0
-    if [[ $mc =~ ^[0-9a-f]{40}$ && -n $base && $mc != "$base" ]] && git merge-base --is-ancestor "$mc" "$base" 2>/dev/null; then
-      if ! on=$(git rev-parse -q --verify "$base:$file" 2>/dev/null); then
-        stale=1   # main no longer has it
-      elif [[ $file == proofs/* && $on != "$blob" ]] && git cat-file blob "$on" > "$tmp.old" 2>/dev/null && git cat-file blob "$blob" > "$tmp.new" 2>/dev/null &&
-          [[ $(python3 -I "$ROOT/tools/prooflen.py" "$tmp.old" "$tmp.new" 2>/dev/null) == shorter* ]]; then
-        stale=1   # main has another proof now, and this one is shorter than it
+    if [[ -z $reason ]]; then printf '%s\t%s\t%s\t%s\t%s\n' "$at" "$file" "$blob" "$problem" "$lease" >> "$tmp" || die "could not write your batch"; continue; fi
+    sure=""
+    if [[ $base =~ ^[0-9a-f]{40}$ ]] && on=$(git rev-parse -q --verify "$base:$file" 2>/dev/null) && [[ $on =~ ^[0-9a-f]{40}$ ]]; then
+      if [[ $on == "$blob" ]]; then sure="the same file is on upstream main"
+      elif [[ $file != proofs/* ]]; then sure="upstream main has another $file (a statement or reduction is never replaced)"
+      elif [[ $mc =~ ^[0-9a-f]{40}$ ]] && was=$(git rev-parse -q --verify "$mc:$file" 2>/dev/null) && [[ $was == "$on" ]]; then
+        sure="upstream main's proof is the one the site compared it with"
+      else
+        verdict=""
+        if git cat-file blob "$on" > "$tmp.old" 2>/dev/null && git cat-file blob "$blob" > "$tmp.new" 2>/dev/null; then
+          verdict=$(python3 -I "$ROOT/tools/prooflen.py" "$tmp.old" "$tmp.new" 2>/dev/null) || verdict=""
+        fi
+        [[ $verdict =~ ^not_shorter\ [0-9]+\ [0-9]+$ ]] && sure="not shorter than upstream main's proof (tools/prooflen.py: $verdict)"
       fi
     fi
-    if (( stale )); then
-      echo "oma: the site turned $file away as $reason on main at ${mc:0:12}, but main has moved since and no longer says so: it goes by pull request"
+    if [[ -z $sure ]]; then
+      echo "oma: the site turned $file away as $reason${mc:+ on main at ${mc:0:12}}, but upstream main as fetched does not confirm it: it goes by pull request"
       printf '%s\n' "$file" >> "$BATCH_DIR/site.unresolved"
-      printf '%s\t%s\t%s\t%s\t%s\n' "$at" "$file" "$blob" "$problem" "$lease" >> "$tmp"
+      printf '%s\t%s\t%s\t%s\t%s\n' "$at" "$file" "$blob" "$problem" "$lease" >> "$tmp" || die "could not write your batch"
       continue
     fi
-    echo "oma: dropped $file: $reason (on upstream main; not sent again, not by pull request)"
-    printf '%s\t%s\t%s\t%s\t%s\n' "$at" "$file" "$blob" "$problem" "$lease" >> "$list.dropped"
+    echo "oma: dropped $file: $reason ($sure; not sent again, not by pull request)"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$at" "$file" "$blob" "$problem" "$lease" >> "$list.dropped" || die "could not write your batch"
     rm -f "$BATCH_DIR/files/$blob"; n=$(( n + 1 ))
   done < "$list"
   rm -f "$tmp.old" "$tmp.new"
@@ -533,7 +544,7 @@ site_drop() {
     [ -s "$BATCH_DIR/site-wait.tsv" ] || rm -f "$BATCH_DIR/site-wait.tsv"
   fi
   release_dropped "$list.dropped"
-  rm -f "$list.dropped"
+  rm -f "$list.dropped" "$BATCH_DIR/site.dropped"
   if (( n > 0 )); then echo "oma: $n files dropped as already on upstream main (already_on_main, not_shorter): take other problems"; fi
   return 0
 }
@@ -650,7 +661,7 @@ open(sys.argv[4], "w", encoding="utf-8").write("".join("\t".join(r) + "\n" for r
     if [[ $rc == 0 || $rc == 10 ]] && [ -s "$BATCH_DIR/site.dropped" ]; then
       site_drop "$sending" "$base"
       n=$(grep -c . "$sending" || true)
-      if (( n == 0 )); then rm -f "$sending" "$BATCH_DIR/branch" "$BATCH_DIR/commit" "$BATCH_DIR/failed-at"; echo "oma: nothing left to send in your batch"; exit 0; fi
+      if (( n == 0 )); then rm -f "$sending" "$BATCH_DIR/branch" "$BATCH_DIR/commit" "$BATCH_DIR/failed-at" "$BATCH_DIR/site.dropped"; echo "oma: nothing left to send in your batch"; exit 0; fi
     fi
     rm -f "$BATCH_DIR/site.dropped"
     if [[ $rc == 0 && ${OMA_SUBMIT} == site ]]; then   # the site lands what it took itself: no pull request for those
