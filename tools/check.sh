@@ -230,28 +230,17 @@ sys.stdout.buffer.write(os.fsencode("\n".join(out)))
 ' "$ERR" "$SUB" "$INSERTED")" || LOG="$MSGS"
 # Lean's exit 1 that is the checker's own failure, not the file's: Lean's out-of-memory panic (on standard error, which
 # the file cannot write to: IO and #eval are forbidden) or a compiled module (.olean) that is unreadable, or missing
-# when it is not one the file chose to import (Lean's own message, with the file's private name, which the file cannot
-# know; a module the file chose that does not exist is the file's own error). A fault, tried again, never
+# while its source is in its package (Lean's own message, with the file's private name, which the file cannot know; a
+# module that does not exist, no source either, is the file's own error). A fault, tried again, never
 # a rejection charged to the author (lib/submitstore.ts isWaste).
 INFRA=""
 if [ $RC -eq 1 ]; then
   if grep -aqE '^INTERNAL PANIC: out of memory' "$ERR" 2>/dev/null; then INFRA="Lean ran out of memory"
-  elif printf '%s\n' "$MSGS" | SUB="$SUB" SRC="$ROOT/$FILE" SRC2="$FILE" python3 -I -c '
+  elif printf '%s\n' "$MSGS" | SUB="$SUB" python3 -I -c '
 import json, os, re, sys
 # Lean 4.33: "object file \x27<path>\x27 of module <M> does not exist", "failed to read file \x27<path>.olean\x27..."
-missing = re.compile(r"^object file \x27[^\x27]*\.olean\x27 of module (\S+) does not exist")
+missing = re.compile(r"^object file \x27([^\x27]*)/\.lake/build/lib/lean/([^\x27]*)\.olean\x27 of module \S+ does not exist")
 unreadable = re.compile(r"^failed to read file \x27[^\x27]*\.olean\x27")
-# the modules the file itself chose to import (after its first import, which lint.py pins): one of those missing is
-# an error of the file itself (a module that does not exist), any other (the pinned one, or one an import imports) is ours
-src = []
-for f in (os.environ["SRC"], os.environ["SRC2"]):   # (as the file is read above: under ROOT, or as given)
-    try:
-        src = open(f, encoding="utf-8", errors="replace").read().split("\n")
-        break
-    except OSError:
-        pass
-own = [m for line in src for m in re.findall(r"^\s*import\s+(.*)$", line) for m in m.split()]
-chosen = set(own[1:])
 data = os.fsdecode(sys.stdin.buffer.read())
 for line in data.split("\n"):
     try:
@@ -261,8 +250,12 @@ for line in data.split("\n"):
     if not isinstance(m, dict) or m.get("severity") != "error" or m.get("fileName") != os.environ["SUB"]:
         continue
     text = str(m.get("data", ""))
+    if unreadable.match(text):
+        sys.exit(0)
     g = missing.match(text)
-    if (g and g.group(1) not in chosen) or unreadable.match(text):
+    # missing, but its source is in the package (a module that exists, not built here): ours; no source: no such
+    # module, an error of the file itself
+    if g and os.path.isfile(g.group(1) + "/" + g.group(2) + ".lean"):
         sys.exit(0)
 sys.exit(1)'; then INFRA="an imported module's compiled file (.olean) is missing or unreadable"; fi
 fi
