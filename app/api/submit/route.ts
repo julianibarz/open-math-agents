@@ -1,7 +1,7 @@
 import { guarded, json } from "@/lib/desk";
 import { acceptSubmission, PROTOCOL, readLimited, checkpointState, restoreGate, SUBMIT_BODY_MAX } from "@/lib/submitcore";
-import { freshMainIndex, isShorter, normLen } from "@/lib/mainindex";
-import { githubKeys, submitDbMaxBytes, submitLive, submitRestoreGuard, submitSeqMark, submitSiteBytesPerDay, submitStore } from "@/lib/submitenv";
+import { isShorter, normLen } from "@/lib/mainindex";
+import { githubKeys, mainIndexMaxAgeMs, submitDbMaxBytes, submitLive, submitRestoreGuard, submitSeqMark, submitSiteBytesPerDay, submitStore } from "@/lib/submitenv";
 
 /**
  * Submissions through the site: signed, checked at the door, stored, receipted (lib/submitcore.ts); while the site is
@@ -49,8 +49,13 @@ async function post(req: Request) {
   const out = await acceptSubmission(store, githubKeys, body as Record<string, unknown>, now, {
     live: await submitLive(), guard: await submitRestoreGuard(), siteBytesPerDay: submitSiteBytesPerDay(), dbMaxBytes: submitDbMaxBytes(), seqMark: submitSeqMark,
     // main as the batch job last synced it (lib/mainindex.ts): files already there that cannot land are refused at the
-    // door (already_on_main, not_shorter); no index, or one older than MAIN_INDEX_MAX_AGE_MS: nothing refused for that
-    main: async () => ((await freshMainIndex(store, now)) ? { files: (paths: string[]) => store.mainFiles(paths), normLen, isShorter } : null),
+    // door (already_on_main, not_shorter), each attempt on ONE snapshot of the index (its commit, generation and these
+    // paths' rows read together); no index, a sync in progress, or one older than MAIN_INDEX_MAX_AGE_MS (the Worker
+    // variable overrides it): nothing refused for that
+    main: async (paths: string[]) => {
+      const snap = await store.mainSnapshot(paths, now, mainIndexMaxAgeMs());
+      return snap ? { commit: snap.commit, gen: snap.gen, files: snap.files, normLen, isShorter } : null;
+    },
   });
   const { status, ...rest } = out;
   return json(rest, status);

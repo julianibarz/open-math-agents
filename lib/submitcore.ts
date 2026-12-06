@@ -406,7 +406,7 @@ export type ReserveResult = "ok" | "hour" | "handle_bytes" | "site_bytes" | "db_
 export type KeyLookup = (handle: string, fresh: boolean) => Promise<Uint8Array[] | null>;
 export type SubmitResult =
   | { ok: true; status: 200; mode: "shadow" | "live"; submission: string; receipts: { seq: number; path: string; sha256: string; entryHash: string }[];
-      rejected: SubmissionRow["rejected"] }
+      rejected: SubmissionRow["rejected"]; mainCommit?: string }
   | { ok: false; status: number; error: string; hint?: string };
 
 const fail = (status: number, error: string, hint?: string): SubmitResult => ({ ok: false, status, error, hint });
@@ -511,48 +511,61 @@ export async function restoreGate(store: Pick<SubmitStore, "head" | "receiptHash
 }
 
 /**
- * What the site knows of main, for the door (app/api/submit builds it from lib/mainindex.ts: the index the batch job keeps
- * in sync, main_files). `files` gives, for the paths asked about that are on main, the blob there and its length for
- * the shortest-proof rule (normLen, tools/prooflen.py; null when unknown); `normLen` measures a submitted file the same
- * way and `isShorter` is the rule itself (both lib/mainindex.ts, passed in: this module imports no values). The view is
- * null (and nothing is refused for being on main) when there is no index or it is older than MAIN_INDEX_MAX_AGE_MS: the
- * door refuses only what it is sure of, and the batch job keeps every one of its own checks.
+ * What the site knows of main, for the door (app/api/submit builds it from ONE consistent read of the index,
+ * lib/mainindex.ts store.mainSnapshot: the commit, its generation and the files of the paths asked about). `files`
+ * holds, for those paths that are on main, the blob there and its length for the shortest-proof rule (normLen,
+ * tools/prooflen.py; null when unknown); `normLen` measures a submitted file the same way and `isShorter` is the rule
+ * itself (both lib/mainindex.ts, passed in: this module imports no values). The view is null (and nothing is refused
+ * for being on main) when there is no index, a sync is in progress, or it is older than MAIN_INDEX_MAX_AGE_MS: the door
+ * refuses only what it is sure of, and the batch job keeps every one of its own checks.
  */
 export type MainView = {
-  files(paths: string[]): Promise<Map<string, { blob: string; normLen: number | null }>>;
+  /** The commit of main the index describes (answered as mainCommit: the client checks it against main as it is now). */
+  commit: string;
+  gen: number;
+  files: Map<string, { blob: string; normLen: number | null }>;
   normLen(src: string): number;
   /** lib/mainindex.ts isShorter (tools/prooflen.py shorter): a proof of length `next` replaces one of length `cur`. */
   isShorter(cur: number, next: number): boolean;
 };
+/** The door's reader of main: one snapshot for these paths (null: no usable index). */
+export type MainReader = (paths: string[]) => Promise<MainView | null>;
 /** The reasons a file on main cannot land, at the door (onMainRefusals) and in the queue's purge after a main sync
  * (lib/submitstore.ts purgeDead): the same two codes, the batch job's "already on main" and "already proved". */
 export type OnMainReason = "already_on_main" | "not_shorter";
 /**
- * The files of a submission that cannot land because their path is on main (as the index says), each with its reason,
- * the batch job's own rules (tools/site_batch.sh "already on main", tools/batch_check.sh "already proved"):
+ * The files of a submission that cannot land because their path is on main (as ONE snapshot of the index says), each
+ * with its reason, the batch job's own rules (tools/site_batch.sh "already on main", tools/batch_check.sh "already
+ * proved"):
  * - already_on_main: the same bytes are on main at that path; or a statement or reduction is there (only a proof can be
  *   replaced: a different statements/ or reductions/ file at that path is "already on main (a different version)");
  * - not_shorter: a proof is there and this one is not at least 5% and 20 characters shorter (normLen, isShorter).
  * A shorter proof is let through (the batch job checks and lands it as a replacement). Fail-open: no view, a view that
  * cannot be read, a path the index does not list, a proof on main whose length is unknown: nothing is refused.
+ * `commit`: the index commit the refusals were decided on (null: none). `lens` caches the submitted files' normLen
+ * (pure: kept across receipt()'s attempts, unlike the snapshot, which is read again on each).
  */
-export async function onMainRefusals(main: (() => Promise<MainView | null>) | undefined, files: { path: string; gitBlob: string; content: string }[]): Promise<Map<string, OnMainReason>> {
+export async function onMainRefusals(
+  main: MainReader | undefined, files: { path: string; gitBlob: string; content: string }[], lens: Map<string, number> = new Map(),
+): Promise<{ refusals: Map<string, OnMainReason>; commit: string | null }> {
   const out = new Map<string, OnMainReason>();
-  if (!main || !files.length) return out;
+  if (!main || !files.length) return { refusals: out, commit: null };
   try {
-    const view = await main();
-    if (!view) return out;
-    const on = await view.files([...new Set(files.map((f) => f.path))]);
+    const view = await main([...new Set(files.map((f) => f.path))]);
+    if (!view || typeof view.commit !== "string" || !view.commit) return { refusals: out, commit: null };
     for (const f of files) {
-      const m = on.get(f.path);
+      const m = view.files.get(f.path);
       if (!m) continue;
       if (m.blob === f.gitBlob || !f.path.startsWith("proofs/")) { out.set(f.path, "already_on_main"); continue; }
       if (typeof m.normLen !== "number" || !Number.isFinite(m.normLen)) continue;
-      if (!view.isShorter(m.normLen, view.normLen(f.content))) out.set(f.path, "not_shorter");
+      const key = `${f.gitBlob} ${f.path}`;
+      let mine = lens.get(key);
+      if (mine === undefined) { mine = view.normLen(f.content); lens.set(key, mine); }
+      if (!view.isShorter(m.normLen, mine)) out.set(f.path, "not_shorter");
     }
-    return out;
+    return { refusals: out, commit: out.size ? view.commit : null };
   } catch {
-    return new Map();   // the index could not be read: as without one
+    return { refusals: new Map(), commit: null };   // the index could not be read: as without one
   }
 }
 
@@ -560,7 +573,7 @@ export async function onMainRefusals(main: (() => Promise<MainView | null>) | un
 export async function acceptSubmission(
   store: SubmitStore, keys: KeyLookup,
   body: { manifest?: unknown; signature?: unknown; files?: unknown }, now = new Date(),
-  opts: { live?: boolean; guard?: RestoreGuard; siteBytesPerDay?: number; dbMaxBytes?: number; seqMark?: SeqMark; main?: () => Promise<MainView | null> } = {},
+  opts: { live?: boolean; guard?: RestoreGuard; siteBytesPerDay?: number; dbMaxBytes?: number; seqMark?: SeqMark; main?: MainReader } = {},
 ): Promise<SubmitResult> {
   // live (phase 2, the site's switch): the receipted files are queued for the batch job, which checks and lands them and
   // credits their authors; shadow: receipted only (the sender's pull request does the rest)
@@ -645,10 +658,7 @@ export async function acceptSubmission(
   if (reserved === "in_progress") return fail(409, "in_progress", "another request with this nonce is being received; wait for its answer (a new manifest needs a new nonce)");
   let committed = false;
   try {
-    // files whose path is on main and that cannot replace what is there: refused here, not queued for a claim that can
-    // only reject them (read once, outside receipt's retries: main moves by the batch job's sync, not by this request)
-    const onMain = await onMainRefusals(opts.main, m.files.map((f, i) => ({ path: f.path, gitBlob: f.gitBlob, content: blobs[i].content })));
-    const out = await receipt(store, m, body.manifest, body.signature, sig, blobs, id, hold, mode, now, opts.guard, opts.seqMark, onMain);
+    const out = await receipt(store, m, body.manifest, body.signature, sig, blobs, id, hold, mode, now, opts.guard, opts.seqMark, opts.main);
     committed = out.ok;
     return out;
   } finally {
@@ -659,7 +669,7 @@ export async function acceptSubmission(
 
 async function receipt(
   store: SubmitStore, m: Manifest, manifest: string, signature: string, sig: SshSig, blobs: Blob[], id: string, hold: Hold,
-  mode: "shadow" | "live", now: Date, guard?: RestoreGuard, seqMark?: SeqMark, onMain: Map<string, OnMainReason> = new Map(),
+  mode: "shadow" | "live", now: Date, guard?: RestoreGuard, seqMark?: SeqMark, main?: MainReader,
 ): Promise<SubmitResult> {
   // first come, first receipted: a file (the same bytes at the same path) with a live receipt still queued or landed is
   // taken. Decided again on every attempt, and the claims are written in the same transaction as the receipts, so two
@@ -670,7 +680,12 @@ async function receipt(
     sinceHour: new Date(now.getTime() - 3600_000).toISOString(), sinceDay: new Date(now.getTime() - 86_400_000).toISOString(),
     perHour: LIMITS.submissionsPerHour, perDay: LIMITS.filesPerDay,
   };
+  const lens = new Map<string, number>();
   for (let attempt = 0; attempt < 6; attempt++) {
+    // files whose path is on main and that cannot replace what is there: refused here, not queued for a claim that can
+    // only reject them. Read again on every attempt (one snapshot of the index each: its commit, generation and these
+    // paths' rows together), so a refusal never rests on an index that a sync replaced while this request retried
+    const { refusals: onMain, commit: mainCommit } = await onMainRefusals(main, m.files.map((f, i) => ({ path: f.path, gitBlob: f.gitBlob, content: blobs[i].content })), lens);
     const firsts = await store.firstReceipts(m.files.map((f) => ({ sha256: f.sha256, path: f.path })), { handle: m.handle, live: mode === "live" });
     const rejected: SubmissionRow["rejected"] = [];
     const fresh: { f: ManifestFile; blob: Blob }[] = [];
@@ -726,7 +741,10 @@ async function receipt(
       // rejection releases the receipt's claim (lib/submitstore.ts report), so a resend never keeps the old place in the
       // filing order. Rejections that were not the author's doing are not rejections: the batch job defers those, and
       // they keep their receipt and their place.)
-      return { ok: true, status: 200, mode, submission: id, receipts: receipts.map((r) => ({ seq: r.seq, path: r.path, sha256: r.sha256, entryHash: r.entryHash })), rejected };
+      // mainCommit: the commit of main the on-main refusals were decided on (the client sends such a file by pull request
+      // instead when main has moved past it and no longer has the file, or no longer has a proof it is not shorter than)
+      const onMainCommit = mainCommit && rejected.some((x) => x.reason === "already_on_main" || x.reason === "not_shorter") ? { mainCommit } : {};
+      return { ok: true, status: 200, mode, submission: id, receipts: receipts.map((r) => ({ seq: r.seq, path: r.path, sha256: r.sha256, entryHash: r.entryHash })), rejected, ...onMainCommit };
     }
     await new Promise((res) => setTimeout(res, 20 + Math.random() * 80 * (attempt + 1)));
   }
@@ -825,9 +843,17 @@ export interface QueueStore {
   counts(): Promise<Record<string, number>>;
   /** After a main sync: queued receipts that can no longer land (their path on main, a proof not shorter) rejected
    * before any claim, a bounded number a call (lib/submitstore.ts purgeDead; lib/mainpurge.ts). */
-  purgeDead?(now: Date, o: { normLen: (src: string) => number; shorter: (cur: number, next: number) => boolean; paths?: string[]; commit?: string; limit?: number; scan?: number }): Promise<PurgeResult>;
+  purgeDead?(now: Date, o: {
+    normLen: (src: string) => number; shorter: (cur: number, next: number) => boolean; guard: string;
+    paths?: string[]; commit?: string; limit?: number; scan?: number; maxBytes?: number; batchBytes?: number;
+  }): Promise<PurgeResult>;
 }
-export type PurgeResult = { rejected: { seq: number; reason: string }[]; already_on_main: number; not_shorter: number; scanned: number; cursor: number };
+/** cursor: the sweep's next start (null: not read, skipped); bytes: the proof bodies read; skipped: no_index (none
+ * usable), index_moved (not the sync's commit); indexChanged: the index moved before the writes, nothing written. */
+export type PurgeResult = {
+  rejected: { seq: number; reason: string }[]; already_on_main: number; not_shorter: number; scanned: number; cursor: number | null; bytes: number;
+  skipped?: string; indexChanged?: boolean;
+};
 /**
  * GET /api/queue?view=earliest: for each file, the earliest receipt not yet landed or rejected from another author (the
  * filing order the batch jobs keep); without an author (by=), the earliest and, as "other", the earliest from a handle
@@ -910,7 +936,7 @@ export const PROTOCOL = {
   sign: `ssh-keygen -Y sign -f <a key on https://github.com/<handle>.keys> -n ${NAMESPACE} manifest  (Ed25519, ECDSA or RSA with SHA-2; not sk- security keys)`,
   post: "POST /api/submit with JSON {manifest, signature (the armored text), files: {<path>: <UTF-8 content>}}",
   receipts: "GET /api/receipts?after=<seq>&limit=<n>: each receipt's line and SHA-256; each line names the hash before it",
-  rejected: "files not receipted, each with a reason: already_received (your own live receipt of these bytes at this path, queued or landed); identical_to_an_earlier_receipt (another author's, landed: taken for good); identical_to_a_queued_receipt (another author's, still queued: not taken yet; send it again later, and it is receipted if theirs is rejected); already_on_main (main has this path, as the site's copy of main's index says: these same bytes, or a statement or reduction, which is never replaced; take another problem); not_shorter (main has a proof at this path and yours is not at least 5% and 20 characters shorter, comments and spaces not counted, tools/prooflen.py: the batch job's shortest-proof rule; take another problem). Only refused when the site's index of main is recent; otherwise the batch job decides, as before",
+  rejected: "files not receipted, each with a reason: already_received (your own live receipt of these bytes at this path, queued or landed); identical_to_an_earlier_receipt (another author's, landed: taken for good); identical_to_a_queued_receipt (another author's, still queued: not taken yet; send it again later, and it is receipted if theirs is rejected); already_on_main (main has this path, as the site's copy of main's index says: these same bytes, or a statement or reduction, which is never replaced; take another problem); not_shorter (main has a proof at this path and yours is not at least 5% and 20 characters shorter, comments and spaces not counted, tools/prooflen.py: the batch job's shortest-proof rule; take another problem). Only refused when the site's index of main is recent; otherwise the batch job decides, as before. With either of these two, the answer carries mainCommit: the commit of main they were decided on (if main has moved past it and no longer has the file, or a shorter proof of yours than main's now, send it by pull request)",
   status: "GET /api/submissions/<id> (or /r/<seq>): the signed manifest and its signature (check them with ssh-keygen -Y verify; the SHA-256 of the signature's decoded bytes is each receipt's sig digest) and each receipt's state once live: queued, landed (with the commit on main) or rejected (with the reason)",
   limits: { ...LIMITS, bodyBytes: SUBMIT_BODY_MAX },
   paths: PATH_RE.source,
