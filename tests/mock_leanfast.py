@@ -9,15 +9,18 @@ while it exists; "n" in it: only the next n POSTs; fullskip n: the next n POSTs 
 requests get 401), gone (every events request answers 404), eventsdown (every events request answers 503),
 retryafter (the Retry-After of a 429, default 1), deletefail (every DELETE answers 500; "n" in it: only the
 next n), delete404 (every DELETE answers 404), renewslow (seconds every renew takes), postdelay (seconds every POST
-takes), env (the env_commit to answer with, default the oma_commit sent), delay (seconds before a "straggler" file's
+takes), postlate ("n": the next n POSTs make their batch, then answer only after postlatesecs, default 10), eventshang (seconds every
+events request takes before it answers), deleteslow (seconds every DELETE takes), unpinned
+(results without env_pinned; default env_pinned: true, as lts-check on a per-commit snapshot), env (the env_commit to
+answer with, default the oma_commit sent), delay (seconds before a "straggler" file's
 result, default 6), onpost (a bash command run once, at the next POST).
 Verdicts by content: rejectme -> rejected (a Lean error line in the log), slowpoke -> fault timed_out in phase lean,
 slowbuild -> fault timed_out in phase build, flaky -> fault, lintbad -> fault "lint: ...", noparity -> accepted without
 the parity fields, sorrywarn -> accepted with a sorry warning in its log, silent -> accepted but no job event (only GET
 /v1/batches/{id} has it), slowcut -> fault timed_out in phase lean with Lean's limit cut to 900 s (the build used the
 rest), noverdict -> a failed job whose result has no verdict (cancelled), toobig -> the whole POST refused with 413,
-anything else accepted with checks and parity "reviewed". Logs (JSON lines): posts.log (each POST's fields, files without
-content), calls.log (method, path and time of every request)."""
+unpinned -> without env_pinned, anything else accepted with checks and parity "reviewed". Logs (JSON lines): posts.log
+(each POST's fields, files without content but with the git blob id of the content received), calls.log (method, path and time of every request)."""
 import hashlib, hmac, json, os, subprocess, sys, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -55,12 +58,25 @@ def take(name):
     return True
 
 
+def blob(content):
+    """The git blob id of a file's content as received (UTF-8 bytes): what lands if it is sent unaltered."""
+    data = content.encode("utf-8", "surrogatepass")
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
 def queued_now():
     now = time.time()
     return sum(1 for b in BATCHES.values() for j in b["jobs"] if j["ready"] > now)
 
 
 def result(content, commit, path):
+    r = result0(content, commit, path)
+    if read("unpinned", None) is None and "unpinned" not in content:
+        r["env_pinned"] = True
+    return r
+
+
+def result0(content, commit, path):
     env = read("env") or commit
     checks = ["shortest", "lint", "compile"] + ([] if path.startswith("statements/") else ["guard", "axioms"])
     if "rejectme" in content:
@@ -157,6 +173,7 @@ class H(BaseHTTPRequestHandler):
                 return self.send(404, {"error": "no such batch"})
             if read("eventsdown", None) is not None:
                 return self.send(503, {"error": "mock: events down"})
+            time.sleep(float(read("eventshang", "0") or 0))
             end = time.time() + wait
             while True:
                 with LOCK:
@@ -190,7 +207,7 @@ class H(BaseHTTPRequestHandler):
         if u.path != "/v1/batches":
             return self.send(404, {"error": "mock: unknown path"})
         b = json.loads(raw)
-        log("posts.log", {k: v for k, v in b.items() if k != "files"} | {"files": [{k: v for k, v in f.items() if k != "content"} for f in b["files"]]})
+        log("posts.log", {k: v for k, v in b.items() if k != "files"} | {"files": [{k: v for k, v in f.items() if k != "content"} | {"blob": blob(f.get("content", ""))} for f in b["files"]]})
         time.sleep(float(read("postdelay", "0") or 0))
         if any("toobig" in f.get("content", "") for f in b["files"]):
             return self.send(413, {"error": "payload too large"})
@@ -223,11 +240,14 @@ class H(BaseHTTPRequestHandler):
             BATCHES[bid] = {"id": bid, "jobs": jobs}
             if cb:
                 BY_CLIENT[cb] = bid
+        if take("postlate"):   # the batch is made, its answer comes late (the client may have given up)
+            time.sleep(float(read("postlatesecs", "10") or 10))
         return self.send(202, {"batch_id": bid, "jobs": [{"id": j["id"], "job_id": j["job_id"], "path": j["path"]} for j in jobs]})
 
     def do_DELETE(self):
         if not self.auth(b""):
             return
+        time.sleep(float(read("deleteslow", "0") or 0))
         if read("delete404", None) is not None:
             return self.send(404, {"error": "no such batch"})
         if take("deletefail"):

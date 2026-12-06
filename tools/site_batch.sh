@@ -206,7 +206,7 @@ if (( REMOTE )); then
   source "$ROOT/tools/site_batch_remote.sh" || die "cannot load tools/site_batch_remote.sh"
   # (the server batches' leases are renewed at least every lease_s / 3, the site's claim still every renew_every)
   r_lease=$(r_num "${SITE_REMOTE_LEASE:-}" 900 60 7200)
-  room=$("${LF[@]}" capacity 2>/dev/null | jq -r 'if .status == 200 and (.body.room | type) == "number" and .body.room >= 0 then .body.room | floor else "" end' 2>/dev/null) || room=""
+  room=$(r_lf 35 capacity 2>/dev/null | jq -r 'if .status == 200 and (.body.room | type) == "number" and .body.room >= 0 then .body.room | floor else "" end' 2>/dev/null) || room=""
   if [[ ! $room =~ ^[0-9]+$ ]]; then
     [[ ${SITE_REMOTE_FAULT:-defer} == local ]] || { log "the checking server did not answer (capacity): nothing claimed"; exit 0; }
     log "the checking server did not answer (capacity): this claim is checked here"; REMOTE=0
@@ -215,7 +215,8 @@ if (( REMOTE )); then
 fi
 rm -f "$BC/renewal.stop" "$BC/remote.batches" "$BC/remote.done"
 # (remote: the claim's batches on the checking server still open are cancelled on any exit, die and signals included)
-if (( REMOTE )); then trap 'r_exit; renewal_stop' EXIT; else trap renewal_stop EXIT; fi
+# (the renewal loops stopped first, so none races the cancels; r_exit then cancels with a budget of its own)
+if (( REMOTE )); then trap 'renewal_stop; r_exit' EXIT; else trap renewal_stop EXIT; fi
 if (( ! REMOTE )); then
 ( main_pid=$$; ( trap 'kill "$s" 2>/dev/null; exit 0' TERM
     while kill -0 "$main_pid" 2>/dev/null; do

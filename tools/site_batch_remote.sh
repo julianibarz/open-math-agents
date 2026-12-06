@@ -21,7 +21,12 @@
 # while a try can still end before the deadline, within SITE_REMOTE_WAIT_MAX and while the server answers; a file never
 # sent at the deadline goes back, keeping its place, no try used; one never sent for want of room within
 # SITE_REMOTE_WAIT_MAX, or because the server stopped answering: check, checked here; land, the server's doing (r_infra).
-# Every request to the server is cut at the time left (r_lf: the deadline, SITE_REMOTE_WAIT_MAX; 5 s at least).
+# Every request to the server is cut at the time left (r_lf: the deadline, SITE_REMOTE_WAIT_MAX); once it is spent no
+# request is made (no fresh seconds after it), but the cancels at the end (a fixed budget of their own: 3 tries, 10 s
+# each). Every POST's client_batch_id is recorded before it is sent ($BC/remote.pending); one whose answer was lost is
+# POSTed again with the same id at the end (r_recover: the server answers with the batch it made) and that batch
+# cancelled. A file is sent as its exact bytes (CR, CRLF kept), only when they hash to the receipt's blob and are UTF-8
+# (else it is checked here).
 # Waves (land): every BATCH_WAVE_SECONDS (150), and at once when nothing is in flight and files were accepted since the
 # last wave, the files accepted so far land (land_accepted: the same plan, push and refusal rules) and the decided files
 # are reported (report_wave: a row the site did not acknowledge is sent again). Once the claim lapsed or its landing
@@ -29,10 +34,13 @@
 # Verdicts (each needs env_commit, the main the server checked against, to be a commit of main (refs/batch/main) that
 # contains the commit the file was sent on: else it is the server's doing, r_infra):
 #   rejected (a genuine Lean error)  final, if the file's prerequisites at env_commit are those it was meant to be
-#                                   checked against (START's for one not in the claim, the landing tip it was sent on
-#                                   for one in it), and its own path there is as on the commit it was sent on (the
-#                                   shortest-proof rule); else checked again (r_infra), never rejected
-#   accepted                        land: a new file lands if the result shows the parity checks (parity "reviewed";
+#                                   checked against (START's for one not in the claim, the claim's own blob for one in
+#                                   it), and its own path there is as on START (the shortest-proof rule); else checked
+#                                   again (r_infra), never rejected. In both modes, env_pinned or not (as check mode
+#                                   has always taken a rejection)
+#   accepted                        land: a new file lands if the result says its environment was pinned
+#                                   (env_pinned: true: lts-check compiled against an immutable snapshot of exactly
+#                                   env_commit, not a live checkout that may change mid-check) and shows the parity checks (parity "reviewed";
 #                                   a proof or reduction: guard and axioms and no sorry in its log or reason; a
 #                                   statement, which stops at compile and may hold sorry placeholders: compile), and
 #                                   only while its prerequisites' blobs on main are those at env_commit (plan:
@@ -74,16 +82,26 @@ r_num() {  # $1 value, $2 default, $3 min, $4 max
 }
 r_ra() { r_num "${1:-}" 60 5 600; }   # a Retry-After, clamped to 5..600 s
 declare -gA RSTATE=() RBASE=() RBAT=() LOCAL=() BYID=() RAFTER=() RDONE=() RCANCEL=() RFILE=() RENVF=(); declare -ga RB=() R_TODO=()
-r_backoff=0; r_silent=0; r_limit=120; r_room=""; r_hold=0; r_full=0; r_newround=1; r_part=1; r_wave_unl=0; r_until=0
-# r_lf <seconds> <step> <arg>...: tools/leanfast.py, cut at <seconds> and at the time left (the run's deadline; while
-# remote_checks waits for verdicts, also its SITE_REMOTE_WAIT_MAX, r_until), never under 5 s. A call cut short prints
-# nothing: no answer (status 0), as the caller reads it
-r_lf() {
-  local b=$1 now; shift; now=$(date +%s)
+r_backoff=0; r_unsent=0; r_silent=0; r_limit=120; r_room=""; r_hold=0; r_full=0; r_newround=1; r_part=1; r_wave_unl=0; r_until=0
+# r_budget <seconds>: <seconds> cut at the time left (the run's deadline; while remote_checks waits for verdicts, also
+# its SITE_REMOTE_WAIT_MAX, r_until); 0 or less: the budget is spent
+r_budget() {
+  local b=$1 now; now=$(date +%s)
   (( deadline > 0 && deadline - now < b )) && b=$(( deadline - now ))
   (( r_until > 0 && r_until - now < b )) && b=$(( r_until - now ))
-  (( b < 5 )) && b=5
-  timeout -k 2 "$b" "${LF[@]}" "$@"
+  echo "$b"
+}
+# r_lf <seconds> <step> <arg>...: tools/leanfast.py, cut at <seconds> and at the time left (r_budget). Once the budget
+# is spent no call is made at all (no fresh seconds after it: only the cancels, r_cancel_all, have a budget of their
+# own). A call cut short, or not made, prints nothing: no answer (status 0), as the caller reads it; its exit status
+# is then 125 when the budget cut it, 126 when it was not made: not the server's silence (r_poll does not count it)
+r_lf() {
+  local want=$1 b rc; shift
+  b=$(r_budget "$want")
+  (( b >= 1 )) || return 126
+  timeout -k 2 "$b" "${LF[@]}" "$@"; rc=$?
+  (( b < want && ( rc == 124 || rc == 137 ) )) && return 125
+  return "$rc"
 }
 # r_done <batch>: the batch needs nothing more from the server (ended, lost, cancelled, or its cancel pending): the
 # renewal loop (tools/site_batch.sh) stops renewing it ($BC/remote.done)
@@ -166,22 +184,61 @@ r_cap() {
 # r_post <base> <client batch id> <index>...: one POST (retried with the same client_batch_id on no answer or a server
 # error: never queued twice); sets r_st (HTTP status), r_bid, r_ra (Retry-After, clamped), r_out
 r_post() {
-  local base=$1 cbid=$2 man="$BC/rf/manifest.$2" k o t=0; shift 2
+  local base=$1 cbid=$2 man="$BC/rf/manifest.$2" k o t=0 rc; shift 2
   mkdir -p "$BC/rf"; : > "$man"
   for k; do
     o=${AT_MS[$k]}; [[ $o =~ ^[1-9][0-9]{9,14}$ ]] || o=$(date +%s%3N)   # order: receipt time (ms) * 1000 + seq mod 1000
     printf 's%s\t%s\t%s\t%s\n' "${SEQ[$k]}" "${PATHS[$k]}" "$(( o * 1000 + SEQ[k] % 1000 ))" "$BC/rf/$k.lean" >> "$man"
   done
+  # (recorded before it is sent: a POST whose answer is lost may still have made the batch; r_pending_end drops it once
+  # the answer is known, r_recover finds and cancels a batch made for it that is no longer wanted)
+  printf '%s\t%s\t%s\n' "$cbid" "$base" "$man" >> "$BC/remote.pending"
+  r_unsent=0
   while :; do
-    r_out=$(r_lf 130 submit "$man" --commit "$base" --client-batch-id "$cbid" --try-timeout "$r_try" --lease "$r_lease" 2>/dev/null) || r_out=""
+    r_out=$(r_lf 130 submit "$man" --commit "$base" --client-batch-id "$cbid" --try-timeout "$r_try" --lease "$r_lease" 2>/dev/null)
+    rc=$?
+    # (the wait's budget, not the server, ended it: cut (125) or spent before it was sent (126). The files count as
+    # not sent (the wait is over: remote_checks routes them as such); a batch the server may have made is pending,
+    # r_recover finds and cancels it; a first try never sent leaves nothing to find)
+    if (( rc == 125 || rc == 126 )); then
+      r_st=0; r_ra=60; r_bid=""; r_out=""; r_unsent=1
+      (( rc == 126 && t == 0 )) && r_pending_end "$cbid"
+      return 0
+    fi
     r_st=$(jq -r '.status // 0' <<< "$r_out" 2>/dev/null) || r_st=0; [[ $r_st =~ ^[0-9]+$ ]] || r_st=0
     r_ra=$(r_ra "$(jq -r '.retry_after // .body.retry_after_s // empty | numbers | floor' <<< "$r_out" 2>/dev/null)")
     r_bid=$(jq -r '.body.batch_id // empty' <<< "$r_out" 2>/dev/null)
     (( r_st > 0 && r_st < 500 )) && r_ok
     if (( r_st == 0 || r_st >= 500 )) && (( ++t < 3 )) && time_left $(( 5 * t + r_try + r_tail )) &&
        (( r_until == 0 || $(date +%s) + 5 * t < r_until )); then sleep $(( 5 * t )); continue; fi
+    # (an answer that says whether the batch was made: no longer pending; no answer or a 5xx: kept, r_recover)
+    (( r_st > 0 && r_st < 500 )) && r_pending_end "$cbid"
     return 0
   done
+}
+r_pending_end() {  # <client batch id>: dropped from $BC/remote.pending
+  [[ -s $BC/remote.pending ]] || return 0
+  awk -F '\t' -v c="$1" '$1 != c' "$BC/remote.pending" > "$BC/remote.pending.tmp" && mv -f "$BC/remote.pending.tmp" "$BC/remote.pending"
+}
+# r_recover: each POST whose answer was lost (a cut, no answer, a 5xx: $BC/remote.pending) may have made a batch the
+# claim no longer wants (its files went back or are checked here): the same client_batch_id is POSTed again (the server
+# answers 200 duplicate with the batch it made; a new batch if it made none), within a fixed budget of its own (15 s,
+# not the run's: it only frees the server), and the batch it names is cancelled (r_cancel_all)
+r_recover() {
+  local cbid base man out st bid
+  [[ -s $BC/remote.pending ]] || return 0
+  while IFS=$'\t' read -r cbid base man; do
+    [[ $cbid =~ ^[A-Za-z0-9_.:-]{1,128}$ && -s $man ]] || { r_pending_end "$cbid"; continue; }
+    out=$(timeout -k 2 15 "${LF[@]}" submit "$man" --commit "$base" --client-batch-id "$cbid" --try-timeout "$r_try" --lease "$r_lease" 2>/dev/null) || out=""
+    st=$(jq -r '.status // 0' <<< "$out" 2>/dev/null) || st=0; [[ $st =~ ^[0-9]+$ ]] || st=0
+    bid=$(jq -r '.body.batch_id // empty' <<< "$out" 2>/dev/null)
+    if [[ $st =~ ^20[02]$ && $bid =~ ^[A-Za-z0-9_-]{1,80}$ ]]; then
+      log "batch $bid on the checking server (client_batch_id $cbid, its POST's answer lost): not wanted, cancelled"
+      grep -qxF -- "$bid" "$BC/remote.batches" 2>/dev/null || printf '%s\n' "$bid" >> "$BC/remote.batches"
+      unset "RDONE[$bid]"; r_pending_end "$cbid"
+    elif (( st > 0 && st < 500 )); then r_pending_end "$cbid"   # (refused: no batch was made)
+    else log "error: whether the checking server made a batch for $cbid is not known (HTTP $st): its lease (${r_lease:-?} s) ends it"; r_pending_end "$cbid"; fi
+  done < <(cat "$BC/remote.pending")
 }
 
 # r_submit <base commit> <index>...: the files sent, in receipt order, in parts that fit the server's room. Returns 0
@@ -197,6 +254,14 @@ r_submit() {
     if [[ -z ${RFILE[$k]:-} ]]; then
       if ! "${G[@]}" cat-file blob "${BLOB[$k]}" > "$BC/rf/$k.lean" 2>/dev/null; then   # (not the author's: exit 7)
         r_backoff=1; keep_place "$k" "the file could not be read to send it: tried again"; continue
+      fi
+      # (the server is sent exactly the receipt's bytes (tools/leanfast.py reads them as bytes: a CR or CRLF kept), as
+      # a JSON string: so only a file that is valid UTF-8, and whose bytes hash to the receipt's blob; else checked here)
+      if [[ $("${G[@]}" hash-object --stdin < "$BC/rf/$k.lean" 2>/dev/null) != "${BLOB[$k]}" ]]; then
+        log "${PATHS[$k]} (receipt ${SEQ[$k]}): the bytes read to send it are not the receipt's blob: checked here"; LOCAL[$k]=1; continue
+      fi
+      if ! iconv -f UTF-8 -t UTF-8 < "$BC/rf/$k.lean" > /dev/null 2>&1; then
+        log "${PATHS[$k]} (receipt ${SEQ[$k]}): not valid UTF-8, so it cannot be sent as it is: checked here"; LOCAL[$k]=1; continue
       fi
       RFILE[$k]=1
     fi
@@ -222,8 +287,11 @@ r_submit() {
     fi
     size=${#left[@]}; (( size > r_room )) && size=$r_room; (( size > r_limit )) && size=$r_limit; (( size > cap )) && size=$cap
     chunk=("${left[@]:0:size}")
+    # (the capacity call took time: the POST only within the wait's budget)
+    if (( r_until > 0 && $(date +%s) >= r_until )); then return 3; fi
     if (( r_newround )); then r_round=$(( r_round + 1 )); r_part=1; r_newround=0; fi
     r_post "$base" "$CLAIM-r$r_round-p$r_part" "${chunk[@]}"
+    (( r_unsent )) && return 3   # (not sent: the budget was spent; the main loop ends the wait)
     case $r_st in
       200|202)
         r_part=$(( r_part + 1 )); r_full=0
@@ -266,11 +334,13 @@ r_submit() {
 # sent on; 1 it does not contain it; 3 it is not on main (an open pull request's commit, say); 2 env_commit malformed or
 # not fetchable. Every object probe with GIT_NO_LAZY_FETCH=1 (never a lazy fetch in the blob-less clone)
 r_env_ok() {
-  local e=$1
+  local e=$1 fb
   [[ $e =~ ^[0-9a-f]{40}$ ]] || return 2
   if [[ -z ${RENVF[$e]:-} ]] && ! { GIT_NO_LAZY_FETCH=1 "${G[@]}" cat-file -e "$e^{commit}" 2>/dev/null &&
                                    GIT_NO_LAZY_FETCH=1 "${G[@]}" merge-base --is-ancestor "$e" refs/batch/main 2>/dev/null; }; then
-    RENVF[$e]=1; timeout -k 2 60 "${G[@]}" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" 2>/dev/null
+    # (cut at 60 s and at the time left; none once that is spent: then the commit is not known, 2)
+    RENVF[$e]=1; fb=$(r_budget 60)
+    (( fb >= 1 )) && timeout -k 2 "$fb" "${G[@]}" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" 2>/dev/null
   fi
   GIT_NO_LAZY_FETCH=1 "${G[@]}" cat-file -e "$e^{commit}" 2>/dev/null || return 2
   GIT_NO_LAZY_FETCH=1 "${G[@]}" merge-base --is-ancestor "$2" "$e" 2>/dev/null || return 1
@@ -300,17 +370,17 @@ r_ctx_same() {
 }
 # r_ctx_rej <index> <env_commit>: for a rejection (a Lean timeout that counts included): 0 when every prerequisite of the
 # file (its chain) has at env_commit the blob the file was meant to be checked against: START's for one that is not a
-# file of this claim, the landing tip it was sent on (RBASE) for one that is (landed in a wave); 1 one differs (the
+# file of this claim, the claim's own blob (BLOB, the one landed in a wave) for one that is; 1 one differs (the
 # rejection may be the other statement's doing: checked again, never rejected); 4 the file's own path differs at
-# env_commit from the commit it was sent on (lts-check's shortest-proof rule weighs it against main's file there: a
-# file landed, or a landing reverted, meanwhile; checked again); 2 unreadable
+# env_commit from START (lts-check's shortest-proof rule weighs it against main's file there: a file landed, or a
+# landing reverted, meanwhile; checked again); 2 unreadable
 r_ctx_rej() {
-  local i=$1 ec=$2 p=${PATHS[$1]} pre a b
-  a=$(r_blob "$ec" "$p") || return 2; b=$(r_blob "${RBASE[$i]}" "$p") || return 2
+  local i=$1 ec=$2 p=${PATHS[$1]} pre a b j
+  a=$(r_blob "$ec" "$p") || return 2; b=$(r_blob "$START" "$p") || return 2
   [[ $a == "$b" ]] || return 4
   while pre=$(prerequisite_of "$p"); do
     a=$(r_blob "$ec" "$pre") || return 2
-    if index_of "$pre" > /dev/null; then b=$(r_blob "${RBASE[$i]}" "$pre") || return 2
+    if j=$(index_of "$pre"); then b=${BLOB[$j]}
     else b=$(r_blob "$START" "$pre") || return 2; fi
     [[ $a == "$b" ]] || return 1
     p=$pre
@@ -335,6 +405,10 @@ r_parity() {
          else ((.checks | index("guard")) != null and (.checks | index("axioms")) != null
                and ((((.log // "") | tostring) + " " + ((.reason // "") | tostring)) | test("sorry"; "i") | not)) end)' "$BC/v.$1.json" > /dev/null 2>&1
 }
+# r_pinned <index>: the result says lts-check compiled against an immutable snapshot of exactly its env_commit
+# (env_pinned: true). Without it an accept never lands (checked here). A rejection (or a counted Lean timeout) needs
+# no pin: it is final under the env and prerequisite rules in both modes, as check mode has always taken it
+r_pinned() { jq -e '.env_pinned == true' "$BC/v.$1.json" > /dev/null 2>&1; }
 # r_verdict <index>: the server's result ($BC/v.<index>.json) as this claim's verdict (or LOCAL: checked here)
 r_verdict() {
   local i=$1 f="$BC/v.$1.json" v reason to ph ec err rc tos lean
@@ -350,6 +424,20 @@ r_verdict() {
   [[ $v != accepted && $v != rejected && $to == true && $ph == lean && $reason != "timeout: waited over"* ]] && (( 10#$tos >= r_minlean )) && lean=1
   # (every verdict that counts for or against the author, a counted timeout included: bounded, as every deferral that
   # is the server's doing: r_infra)
+  # (an accept lands only in land mode, for a new file whose prerequisite landed, with the parity checks and an
+  # immutable environment (env_pinned: lts-check compiled against a snapshot of exactly env_commit; else the live
+  # checkout may have changed mid-check: a statement added and reverted, the proof checked on a context never on main).
+  # Any other accept is checked here (as in check mode), so its env is not looked at: it cannot defer it)
+  if [[ $v == accepted ]]; then
+    if [[ $r_acc == land && ${STATUS[$i]} == A ]] && r_pre_on_base "$i" && r_parity "$i" && r_pinned "$i"; then :
+    else
+      if [[ $r_acc == land ]]; then
+        if ! r_parity "$i"; then log "${PATHS[$i]}: the server's accept has no parity checks (or a proof's log mentions sorry): checked here"
+        elif ! r_pinned "$i"; then log "${PATHS[$i]}: the server's accept does not say its environment was pinned (env_pinned): checked here"; fi
+      fi
+      LOCAL[$i]=1; return
+    fi
+  fi
   if [[ $v == accepted || $v == rejected ]] || (( lean )); then
     r_env_ok "$ec" "${RBASE[$i]}"; rc=$?
     case $rc in
@@ -368,13 +456,7 @@ r_verdict() {
     rejected)
       err=$(jq -r '.log // ""' "$f" 2>/dev/null | grep -m1 -E ':[0-9]+:[0-9]+: error' | cut -c1-200)
       VERDICT[$i]=rejected; REASON[$i]=$(printf '%s' "${reason:-Lean error}${err:+: $err}" | tr '\n' ' ' | cut -c1-300) ;;
-    accepted)
-      if [[ $r_acc == land && ${STATUS[$i]} == A ]] && r_pre_on_base "$i" && r_parity "$i"; then
-        VERDICT[$i]=accepted; REASON[$i]=""; ENVC[$i]=$ec
-      else
-        [[ $r_acc == land ]] && ! r_parity "$i" && log "${PATHS[$i]}: the server's accept has no parity checks (or a proof's log mentions sorry): checked here"
-        LOCAL[$i]=1
-      fi ;;
+    accepted) VERDICT[$i]=accepted; REASON[$i]=""; ENVC[$i]=$ec ;;   # (landable: above)
     *)
       if (( lean )); then
         # (the second-try rule, as a timeout here: only when Lean itself had (nearly) the whole try)
@@ -435,25 +517,39 @@ r_reconcile() {
   fi
   r_lost_batch "$b" "the checking server ended its batch without a result for it: tried again"
 }
-# r_poll: one long-poll of each open batch, never past the run's deadline less SITE_REMOTE_TAIL; its results recorded
+# r_poll: one long-poll of each open batch, its results recorded. Before each: the wait's limits (SITE_REMOTE_WAIT_MAX,
+# r_until; the server silent for SITE_REMOTE_LOST_SECONDS; the run's deadline less SITE_REMOTE_TAIL): one reached, no
+# more polls (the main loop ends the wait). A long-poll's wait is min(20, or 5 with several batches open; the time left
+# less 2 s), none under 3 s (then a pause to the end of the wait); one the budget cut short (r_lf 125) is not the
+# server's silence
 r_poll() {
-  local b out st w=20 open=() id ev k nxt t0 rest
+  local b out st w open=() id ev k nxt t0 rest now rc
   for b in "${RB[@]}"; do [[ -n ${RDONE[$b]:-} ]] || open+=("$b"); done
-  (( ${#open[@]} > 1 )) && w=5
   (( ${#open[@]} )) || { sleep 2; return; }
   for b in "${open[@]}"; do
+    now=$(date +%s)
+    (( r_until > 0 && now >= r_until )) && return 0
+    (( r_silent > r_lost )) && return 0
     time_left "$r_tail" || return 0
-    if (( deadline > 0 )); then rest=$(( deadline - r_tail - $(date +%s) )); (( rest < w )) && w=$(( rest < 1 ? 1 : rest )); fi
+    w=20; (( ${#open[@]} > 1 )) && w=5
+    rest=$(r_budget 86400)   # (the time left: r_until, the deadline; and the deadline less the tail)
+    if (( deadline > 0 && deadline - r_tail - now < rest )); then rest=$(( deadline - r_tail - now )); fi
+    (( rest - 2 < w )) && w=$(( rest - 2 ))
+    (( w >= 3 )) || { sleep $(( rest < 1 ? 1 : rest )); return 0; }   # (no long-poll fits: the rest of the wait, not a spin)
     t0=$(date +%s)
-    out=$(r_lf $(( w + 25 )) events "$b" "${RAFTER[$b]}" "$w" 2>/dev/null) || out=""
-    st=$(jq -r '.status // 0' <<< "$out" 2>/dev/null) || st=0
+    out=$(r_lf $(( w + 25 )) events "$b" "${RAFTER[$b]}" "$w" 2>/dev/null); rc=$?
+    (( rc == 125 || rc == 126 )) && return 0   # (the budget cut it: no answer, but not the server's silence)
+    st=$(jq -r '.status // 0' <<< "$out" 2>/dev/null) || st=0; [[ $st =~ ^[0-9]+$ ]] || st=0
     if [[ $st == 404 ]]; then   # (the server no longer knows the batch: its files go back)
       r_ok; log "the checking server lost batch $b (HTTP 404)"
       r_lost_batch "$b" "the checking server lost its batch: tried again"; continue
     fi
     if [[ $st != 200 ]]; then
-      log "the checking server's events (batch $b): HTTP $st"; time_left $(( r_tail + 5 )) && sleep 5
-      r_silent=$(( r_silent + $(date +%s) - t0 )); continue
+      log "the checking server's events (batch $b): HTTP $st"
+      r_silent=$(( r_silent + $(date +%s) - t0 ))
+      # (a pause before the next, within the wait's budget)
+      time_left $(( r_tail + 5 )) && (( r_until == 0 || $(date +%s) + 5 < r_until )) && { sleep 5; r_silent=$(( r_silent + 5 )); }
+      continue
     fi
     r_ok
     while IFS=$'\x1f' read -r id ev; do
@@ -490,12 +586,15 @@ r_nap() {
   sleep "$s"
 }
 # r_cancel_all: every batch of the claim not done is cancelled on the server (its queued and running jobs freed);
-# DELETE tried 3 times (a 404: the server has it no more, done). A cancel that failed is logged and kept
+# DELETE tried 3 times, each cut at 10 s, a fixed budget of its own (not the run's deadline or SITE_REMOTE_WAIT_MAX,
+# both maybe spent: a cancel only frees the server) (a 404: the server has it no more, done); first the batches a POST
+# whose answer was lost may have made (r_recover). A cancel that failed is logged and kept
 # ($BC/remote.batches, RCANCEL: no longer renewed) for the next try: the end of remote_checks, then the EXIT trap (die,
 # a signal, the end), which logs what is still open (their leases end them). The server not answering at all: the
 # other batches are not tried this time, so an exit near the deadline is not held up
 r_cancel_all() {
   local b t st ok down=0 keep=()
+  r_recover
   [[ -s $BC/remote.batches ]] || return 0
   while read -r b; do
     [[ $b =~ ^[A-Za-z0-9_-]{1,80}$ ]] || continue
@@ -503,7 +602,7 @@ r_cancel_all() {
     ok=0; st=0
     if (( ! down )); then
       for (( t = 1; t <= 3; t++ )); do
-        st=$(r_lf 35 cancel "$b" 2>/dev/null | jq -r '.status // 0' 2>/dev/null) || st=0
+        st=$(timeout -k 2 10 "${LF[@]}" cancel "$b" 2>/dev/null | jq -r '.status // 0' 2>/dev/null) || st=0   # (its own budget)
         [[ $st =~ ^(20[02]|404)$ ]] && { ok=1; break; }
         (( t < 3 )) && sleep "$t"
       done
@@ -522,7 +621,8 @@ r_cancel_all() {
   else rm -f "$BC/remote.batches"; fi
 }
 # r_exit (the EXIT trap): the cancels still owed tried once more; what is left open is logged
-r_exit() {
+r_exit() {   # (after renewal_stop: no renewal races the cancels; the wait's budget is over)
+  r_until=0
   r_cancel_all
   [[ -s $BC/remote.batches ]] && log "error: batches still open on the checking server (their leases, ${r_lease:-?} s, end them): $(tr '\n' ' ' < "$BC/remote.batches")"
   return 0
@@ -553,7 +653,7 @@ remote_checks() {
     n=$(r_inflight); now=$(date +%s)
     if ! time_left "$r_tail"; then why=deadline; r_backoff=1; log "the run's deadline: $n files still on the checking server go back"; break; fi
     if (( r_silent > r_lost )); then why=lost; log "the checking server has not answered for ${r_silent}s of polling: $n files left"; break; fi
-    if (( now - start > r_wait )); then why="wait"; log "no verdict for $n files, or no room, within ${r_wait}s: left"; break; fi
+    if (( now >= r_until )); then why="wait"; log "no verdict for $n files, or no room, within ${r_wait}s: left"; break; fi
     r_settle; todo=("${R_TODO[@]}")
     rs=0
     if (( ${#todo[@]} )); then
@@ -565,6 +665,7 @@ remote_checks() {
       r_wave; continue
     fi
     (( n == 0 && rs != 3 )) && break
+    (( $(date +%s) >= r_until )) && continue   # (the wait is over: never a poll or a nap past it; the top ends it)
     if (( n > 0 )); then r_poll; else r_nap; fi
   done
   r_until=0
@@ -582,6 +683,9 @@ remote_checks() {
       else keep_place "$ri" "no verdict from the checking server in this run: tried again"; fi
     elif [[ $why == lost || $why == wait ]] && r_ready "$ri"; then
       if [[ $r_acc == check ]]; then LOCAL[$ri]=1; else unsent+=("$ri"); fi
+    elif [[ $why == deadline || $why == stop ]] && r_ready "$ri"; then   # (never sent: back, keeping its place; its
+      # dependents follow it in r_settle (defer_dependents), a LOCAL one included, never checked here without it)
+      keep_place "$ri" "$([[ $why == stop ]] && echo "the claim's landing stopped before it was checked" || echo "the run's deadline came before it was sent to the checking server"): tried again"
     fi
   done
   (( ${#infra[@]} )) && r_infra "$([[ $why == lost ]] && echo "the checking server stopped answering" || echo "no verdict from the checking server within ${r_wait}s"): tried again" "${infra[@]}"
