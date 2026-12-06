@@ -296,7 +296,9 @@ export function githubKeyLookup(kv: () => KeyKV | null, fetchFn: typeof fetch = 
  * guard, not a dependency.
  */
 export type SeqMarkKV = { get(k: string, t: "json"): Promise<unknown>; put(k: string, v: string): Promise<void> };
-export type SeqMark = { floor(): Promise<number>; seen(seq: number): Promise<void> };
+/** strictFloor: the mark read from KV now (no copy kept from an earlier read, no fallback): null when KV cannot be read,
+ * 0 only when it was read and holds none (the queue's purge, lib/mainpurge.ts purgeGate: any doubt, no purge). */
+export type SeqMark = { floor(): Promise<number>; seen(seq: number): Promise<void>; strictFloor?(): Promise<number | null> };
 export const SEQ_MARK_KEY = "submit:seqmark:v1";
 export function kvSeqMark(
   kv: () => SeqMarkKV | null, every = 1, clock: () => number = Date.now, log: (msg: string) => void = (m) => console.warn(m),
@@ -314,6 +316,10 @@ export function kvSeqMark(
   };
   return {
     async floor() { return Math.max(await read(), seenMax); },
+    async strictFloor() {
+      if (!kv()) return seenMax;   // (no binding: no mark can have been written)
+      try { return Math.max(await fetchMark(), seenMax); } catch { return null; }
+    },
     async seen(seq: number) {
       if (!Number.isSafeInteger(seq) || seq <= 0) return;
       seenMax = Math.max(seenMax, seq);
@@ -392,8 +398,16 @@ export interface SubmitStore extends Partial<MainIndexReader> {
    * one of the files meanwhile, "quota" when the limits are reached, "replay" when this nonce was used, "lost" when the
    * reservation is no longer this request's.
    */
-  commit(sub: SubmissionRow, nonce: string, receipts: Receipt[], limits: CommitLimits, blobs: Blob[], hold: Hold): Promise<"ok" | "conflict" | "replay" | "quota" | "lost">;
+  commit(sub: SubmissionRow, nonce: string, receipts: Receipt[], limits: CommitLimits, blobs: Blob[], hold: Hold, main?: MainGuard): Promise<CommitResult>;
 }
+/**
+ * `main` (when the submission's answer carries on-main refusals, receipt()): the index generation they were decided on
+ * and lib/mainindex.ts MAIN_GEN_GUARD (one positional parameter, the generation); checked inside the commit's
+ * transaction, which writes nothing and answers "main_moved" when the index is no longer that generation (a sync
+ * published or began since the snapshot).
+ */
+export type MainGuard = { gen: number; guard: string };
+export type CommitResult = "ok" | "conflict" | "replay" | "quota" | "lost" | "main_moved";
 export type CommitLimits = { sinceHour: string; sinceDay: string; perHour: number; perDay: number };
 /** A request's reservation: its submission id, and a token of this request alone. */
 export type Hold = { key: string; token: string };
@@ -490,6 +504,29 @@ export function restoreGuardReader(kv: () => GuardKV | null, vars: () => { close
     return parseRestoreGuard({ closed: mem!.closed, checkpoint: mem!.checkpoint }, vars());
   };
 }
+/**
+ * The guard read from KV now, for the queue's purge (lib/mainpurge.ts purgeGate): no copy kept from an earlier read and
+ * no stale fallback; KV that cannot be read is `unreadable` (closed). Absent keys (read, none) are an open guard.
+ */
+export async function restoreGuardStrict(kv: GuardKV | null, vars: { closed?: unknown; checkpoint?: unknown } = {}): Promise<RestoreGuard> {
+  try {
+    const [closed, checkpoint] = kv ? await Promise.all([kv.get(GUARD_KEYS.closed, "text"), kv.get(GUARD_KEYS.checkpoint, "text")]) : [null, null];
+    return parseRestoreGuard({ closed: closed ?? null, checkpoint: checkpoint ?? null }, vars);
+  } catch {
+    return { ...parseRestoreGuard({}, vars), closed: true, unreadable: `KV ${GUARD_KEYS.closed} and ${GUARD_KEYS.checkpoint} could not be read` };
+  }
+}
+/** The live switch's KV key (lib/submitenv.ts submitLive). */
+export const LIVE_KEY = "submit:live:v1";
+/**
+ * The live switch read now, for the queue's purge (lib/mainpurge.ts purgeGate): the Worker variable ("1"/"0") wins; else
+ * KV's key read afresh (no copy kept): true or false when read (absent: false), null when KV cannot be read.
+ */
+export async function liveStrict(kv: { get(k: string, t: "json"): Promise<unknown> } | null, variable?: unknown): Promise<boolean | null> {
+  if (variable === "1" || variable === "0") return variable === "1";
+  if (!kv) return false;
+  try { return ((await kv.get(LIVE_KEY, "json")) as { live?: unknown } | null)?.live === true; } catch { return null; }
+}
 /** Where the log stands against a checkpoint: it holds that receipt (number and hash), is behind it, or has another
  * receipt under that number (refilled from another chain). Two reads by primary key. */
 export async function checkpointState(store: Pick<SubmitStore, "head" | "receiptHash">, cp: { seq: number; hash: string }): Promise<"holds" | "behind" | "diverged"> {
@@ -527,6 +564,9 @@ export type MainView = {
   normLen(src: string): number;
   /** lib/mainindex.ts isShorter (tools/prooflen.py shorter): a proof of length `next` replaces one of length `cur`. */
   isShorter(cur: number, next: number): boolean;
+  /** lib/mainindex.ts MAIN_GEN_GUARD: the commit's check that the index is still generation `gen` (store.commit's
+   * `main`). A view without it refuses nothing (a refusal is only recorded on the generation it was decided on). */
+  guard?: string;
 };
 /** The door's reader of main: one snapshot for these paths (null: no usable index). */
 export type MainReader = (paths: string[]) => Promise<MainView | null>;
@@ -542,17 +582,20 @@ export type OnMainReason = "already_on_main" | "not_shorter";
  * - not_shorter: a proof is there and this one is not at least 5% and 20 characters shorter (normLen, isShorter).
  * A shorter proof is let through (the batch job checks and lands it as a replacement). Fail-open: no view, a view that
  * cannot be read, a path the index does not list, a proof on main whose length is unknown: nothing is refused.
- * `commit`: the index commit the refusals were decided on (null: none). `lens` caches the submitted files' normLen
- * (pure: kept across receipt()'s attempts, unlike the snapshot, which is read again on each).
+ * `commit`: the index commit the refusals were decided on (null: none); `guard`: its generation and MAIN_GEN_GUARD, for
+ * store.commit's `main` (null: none). `lens` caches the submitted files' normLen (pure: kept across receipt()'s
+ * attempts, unlike the snapshot, which is read again on each).
  */
 export async function onMainRefusals(
   main: MainReader | undefined, files: { path: string; gitBlob: string; content: string }[], lens: Map<string, number> = new Map(),
-): Promise<{ refusals: Map<string, OnMainReason>; commit: string | null }> {
+): Promise<{ refusals: Map<string, OnMainReason>; commit: string | null; guard: MainGuard | null }> {
   const out = new Map<string, OnMainReason>();
-  if (!main || !files.length) return { refusals: out, commit: null };
+  if (!main || !files.length) return { refusals: out, commit: null, guard: null };
   try {
     const view = await main([...new Set(files.map((f) => f.path))]);
-    if (!view || typeof view.commit !== "string" || !view.commit) return { refusals: out, commit: null };
+    if (!view || typeof view.commit !== "string" || !view.commit) return { refusals: out, commit: null, guard: null };
+    // (no generation guard, or no generation: the refusals could not be checked in the commit's transaction)
+    if (typeof view.guard !== "string" || !view.guard || !Number.isSafeInteger(view.gen)) return { refusals: out, commit: null, guard: null };
     for (const f of files) {
       const m = view.files.get(f.path);
       if (!m) continue;
@@ -563,9 +606,9 @@ export async function onMainRefusals(
       if (mine === undefined) { mine = view.normLen(f.content); lens.set(key, mine); }
       if (!view.isShorter(m.normLen, mine)) out.set(f.path, "not_shorter");
     }
-    return { refusals: out, commit: out.size ? view.commit : null };
+    return { refusals: out, commit: out.size ? view.commit : null, guard: out.size ? { gen: view.gen, guard: view.guard } : null };
   } catch {
-    return { refusals: new Map(), commit: null };   // the index could not be read: as without one
+    return { refusals: new Map(), commit: null, guard: null };   // the index could not be read: as without one
   }
 }
 
@@ -681,11 +724,16 @@ async function receipt(
     perHour: LIMITS.submissionsPerHour, perDay: LIMITS.filesPerDay,
   };
   const lens = new Map<string, number>();
+  let mainMoved = 0;
   for (let attempt = 0; attempt < 6; attempt++) {
     // files whose path is on main and that cannot replace what is there: refused here, not queued for a claim that can
     // only reject them. Read again on every attempt (one snapshot of the index each: its commit, generation and these
-    // paths' rows together), so a refusal never rests on an index that a sync replaced while this request retried
-    const { refusals: onMain, commit: mainCommit } = await onMainRefusals(main, m.files.map((f, i) => ({ path: f.path, gitBlob: f.gitBlob, content: blobs[i].content })), lens);
+    // paths' rows together), so a refusal never rests on an index that a sync replaced while this request retried; and
+    // the commit checks that generation in its own transaction (main_moved: the index changed after the snapshot, before
+    // the commit). Once again on a fresh snapshot; if the index moves again, the files are taken without the index's
+    // refusals (the batch job decides them, as before)
+    const reader = mainMoved >= 2 ? undefined : main;
+    const { refusals: onMain, commit: mainCommit, guard: mainGuard } = await onMainRefusals(reader, m.files.map((f, i) => ({ path: f.path, gitBlob: f.gitBlob, content: blobs[i].content })), lens);
     const firsts = await store.firstReceipts(m.files.map((f) => ({ sha256: f.sha256, path: f.path })), { handle: m.handle, live: mode === "live" });
     const rejected: SubmissionRow["rejected"] = [];
     const fresh: { f: ManifestFile; blob: Blob }[] = [];
@@ -731,7 +779,10 @@ async function receipt(
       receipts.push(r);
       prev = { seq: r.seq, hash: r.entryHash };
     }
-    const out = await store.commit(row, m.nonce, receipts, limits, fresh.map((x) => x.blob), hold);
+    // (the generation guard only when this answer records an on-main refusal: nothing else rests on the index)
+    const onMainRefused = rejected.some((x) => x.reason === "already_on_main" || x.reason === "not_shorter");
+    const out = await store.commit(row, m.nonce, receipts, limits, fresh.map((x) => x.blob), hold, onMainRefused && mainGuard ? mainGuard : undefined);
+    if (out === "main_moved") { mainMoved++; continue; }   // nothing stored: decided again on a fresh snapshot
     if (out === "lost") return fail(503, "busy", "the receipt log is busy; send again (nothing was received)");
     if (out === "ok" && receipts.length) { try { await seqMark?.seen(prev.seq); } catch { /* a guard only */ } }
     if (out === "replay") return fail(409, "replay", "this manifest was received already");
@@ -743,7 +794,7 @@ async function receipt(
       // they keep their receipt and their place.)
       // mainCommit: the commit of main the on-main refusals were decided on (the client sends such a file by pull request
       // instead when main has moved past it and no longer has the file, or no longer has a proof it is not shorter than)
-      const onMainCommit = mainCommit && rejected.some((x) => x.reason === "already_on_main" || x.reason === "not_shorter") ? { mainCommit } : {};
+      const onMainCommit = mainCommit && onMainRefused ? { mainCommit } : {};
       return { ok: true, status: 200, mode, submission: id, receipts: receipts.map((r) => ({ seq: r.seq, path: r.path, sha256: r.sha256, entryHash: r.entryHash })), rejected, ...onMainCommit };
     }
     await new Promise((res) => setTimeout(res, 20 + Math.random() * 80 * (attempt + 1)));
@@ -845,7 +896,7 @@ export interface QueueStore {
    * before any claim, a bounded number a call (lib/submitstore.ts purgeDead; lib/mainpurge.ts). */
   purgeDead?(now: Date, o: {
     normLen: (src: string) => number; shorter: (cur: number, next: number) => boolean; guard: string;
-    paths?: string[]; commit?: string; limit?: number; scan?: number; maxBytes?: number; batchBytes?: number;
+    paths?: string[]; commit?: string; limit?: number; scan?: number; maxBytes?: number; batchBytes?: number; maxAgeMs?: number;
   }): Promise<PurgeResult>;
 }
 /** cursor: the sweep's next start (null: not read, skipped); bytes: the proof bodies read; skipped: no_index (none
