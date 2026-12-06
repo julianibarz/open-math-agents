@@ -181,17 +181,44 @@ renewal_stop() {
   rm -f "$BC/renewal.pid"
 }
 time_left "$check_max" || { log "the run's deadline is too near for a claim's checks: nothing claimed"; exit 0; }
-rm -f "$BC/renewal.stop"
+# --- the remote checking server (tools/leanfast.py; on only with SITE_REMOTE_WAVES=1 and LEANFAST_URL, LEANFAST_KEY_ID,
+# LEANFAST_SECRET all set: else every line below "remote" is skipped and the claim is checked here, as before) ---------
+# The claim is sized to the server's room (GET /v1/capacity), its files sent at once (one POST per round, ordered by
+# receipt: order = receivedAt in ms * 1000 + seq mod 1000; client_batch_id = the claim and round, so a retried POST
+# never queues twice; try_timeout_s SITE_REMOTE_TRY_TIMEOUT, 1800; lease_s SITE_REMOTE_LEASE, 900, kept by the event
+# polls and the renewal below), with no phase barrier for a file whose prerequisite is not in the claim (remote_checks).
+#   SITE_REMOTE_ACCEPT  check (default): a file the server accepts is still checked here (tools/batch_check.sh, the
+#                       official verdict: the server has no statement guard, axiom audit or shortest-proof rule); its
+#                       rejections (a genuine Lean error) are final. land: a new file the server accepts lands without
+#                       that check, in waves (BATCH_WAVE_SECONDS, 150), and its proofs follow in a later round.
+#   SITE_REMOTE_FAULT   defer (default): a server fault that is not a timeout goes back to the queue, no try used (block:
+#                       a week at most); local: checked here instead (Guillaume's client's plan). A lint fault is always
+#                       checked here (the official lint gives the author the reason).
+# The server unreachable: nothing is claimed (SITE_REMOTE_FAULT=local: the claim is checked here instead).
+REMOTE=0; LF=(python3 -I "$ROOT/tools/leanfast.py")
+[[ ${SITE_REMOTE_WAVES:-0} == 1 && -n ${LEANFAST_URL:-} && -n ${LEANFAST_KEY_ID:-} && -n ${LEANFAST_SECRET:-} ]] && REMOTE=1
+claim_n=${SITE_BATCH_MAX:-100}
+if (( REMOTE )); then
+  room=$("${LF[@]}" capacity 2>/dev/null | jq -r 'if .status == 200 and (.body.room | type) == "number" and .body.room >= 0 then .body.room | floor else "" end' 2>/dev/null) || room=""
+  if [[ ! $room =~ ^[0-9]+$ ]]; then
+    [[ ${SITE_REMOTE_FAULT:-defer} == local ]] || { log "the checking server did not answer (capacity): nothing claimed"; exit 0; }
+    log "the checking server did not answer (capacity): this claim is checked here"; REMOTE=0
+  elif (( room == 0 )); then log "the checking server's queue is full (room 0): nothing claimed"; exit 0
+  else [[ $claim_n =~ ^[0-9]{1,6}$ ]] && (( room >= 10#$claim_n )) || claim_n=$room; log "the checking server has room for $room files: claiming up to $claim_n"; fi
+fi
+rm -f "$BC/renewal.stop" "$BC/remote.batches"
 trap renewal_stop EXIT
 ( main_pid=$$; ( trap 'kill "$s" 2>/dev/null; exit 0' TERM
     while kill -0 "$main_pid" 2>/dev/null; do
       command sleep "$renew_every" & s=$!; wait "$s"   # (the program: never a shell function named sleep)
       kill -0 "$main_pid" 2>/dev/null && [[ ! -e $BC/renewal.stop ]] || break
       queue_api "$(jq -nc --arg c "$CLAIM" '{action: "renew", claim: $c}')" > /dev/null 2>&1 || true
+      # (and the leases of this claim's batches on the checking server: a landing wave does not poll their events)
+      if [[ -s $BC/remote.batches ]]; then while read -r b; do "${LF[@]}" renew "$b" > /dev/null 2>&1 || true; done < "$BC/remote.batches"; fi
     done ) > /dev/null 2>&1 & echo $! > "$BC/renewal.pid" )
-ans=$(queue_api "$(jq -nc --arg c "$CLAIM" --argjson n "${SITE_BATCH_MAX:-100}" '{action: "claim", claim: $c, n: $n}')") || die "cannot claim from the site's queue"
+ans=$(queue_api "$(jq -nc --arg c "$CLAIM" --argjson n "$claim_n" '{action: "claim", claim: $c, n: $n}')") || die "cannot claim from the site's queue"
 jq -e '.files | length > 0' <<< "$ans" > /dev/null || { log "the site's queue is empty"; exit 0; }
-declare -A SLOWREP=(); declare -a SLOW=() ATTEMPTS=() SEQ=() ENTRY=() PATHS=() BLOB=() HANDLE=() AT=() AT_ISO=() AGENT=() MODEL=() KIND=() STATUS=() VERDICT=() REASON=() WAIT=() RETRY=() KEEP=() SUBM=() GROUP=() REFUSED=() CLAIMS=()
+declare -A SLOWREP=() REPORTED=(); declare -a AT_MS=() SLOW=() ATTEMPTS=() SEQ=() ENTRY=() PATHS=() BLOB=() HANDLE=() AT=() AT_ISO=() AGENT=() MODEL=() KIND=() STATUS=() VERDICT=() REASON=() WAIT=() RETRY=() KEEP=() SUBM=() GROUP=() REFUSED=() CLAIMS=()
 # a blocker that may clear (an earlier pull request or batch, a review flag): the file waits and is tried again, for a
 # week from its first try; after that it is rejected (and can be sent again)
 # The week counts from the receipt's first claim, not from when it was received: a receipt that sat unclaimed in a backlog
@@ -232,6 +259,7 @@ while IFS= read -r row; do
   # every claim that has held this receipt, as the site recorded them ("landed earlier" below)
   CLAIMS+=("$(jq -r '[.claims // [] | .[] | strings | select(test("^[A-Za-z0-9_-]{1,64}$"))] | join(" ")' <<< "$row" 2>/dev/null)")
   AT+=("$(date -u -d "$(jq -r .receivedAt <<< "$row")" +%s 2>/dev/null || echo 0)")
+  AT_MS+=("$(date -u -d "$(jq -r .receivedAt <<< "$row")" +%s%3N 2>/dev/null || echo 0)")   # (the server's order key)
   AT_ISO+=("$(date -u -d "@${AT[N]}" +%Y-%m-%dT%H:%M:%SZ)")   # whole seconds, as GitHub's times
   AGENT+=("$(jq -r '.agent | gsub("[^ -~]"; "")' <<< "$row")"); MODEL+=("$(jq -r '.model | gsub("[^ -~]"; "")' <<< "$row")")
   b=$(jq -j .content <<< "$row" | "${G[@]}" hash-object -w --stdin) || b=""
@@ -246,9 +274,15 @@ while IFS= read -r row; do
 done < <(jq -c '.files[]' <<< "$ans")
 log "claim $CLAIM: $N files (receipts ${SEQ[0]}..${SEQ[N-1]})"
 START=$("${G[@]}" rev-parse refs/batch/main)
-results() {  # the report: landed / defer / rejected / fault for every file
+results() {  # the report: landed / defer / rejected / fault for every file (not reported in a wave already); $1 "wave":
+  # only the files landed or rejected so far (marked as reported)
   local i out=""
   for (( i = 0; i < N; i++ )); do
+    [[ -z ${REPORTED[$i]:-} ]] || continue
+    if [[ ${1:-} == wave ]]; then
+      [[ -n ${LANDED_AT[$i]:-} || ${VERDICT[$i]} == rejected ]] || continue
+      REPORTED[$i]=1
+    fi
     if [[ -n ${LANDED_AT[$i]:-} ]]; then out+=$(jq -nc --argjson s "${SEQ[$i]}" --arg c "${LANDED_AT[$i]}" '{seq: $s, outcome: "landed", sha: $c}')
     elif [[ ${VERDICT[$i]} == defer ]]; then
       out+=$(jq -nc --argjson s "${SEQ[$i]}" --arg r "${REASON[$i]}" --arg t "$(date -u -d "@${RETRY[$i]:-$(( $(date +%s) + 7200 ))}" +%Y-%m-%dT%H:%M:%SZ)" \
@@ -265,6 +299,17 @@ report() {
   ans=$(queue_api "$(jq -nc --arg c "$CLAIM" --argjson r "$(results)" '{action: "report", claim: $c, results: $r}')") ||
     die "could not report the outcomes (the claim returns to the queue in an hour; landed files are recognised on main by their Receipt line)"
   jq -e '[.results[] | select(.ok != true)] | length == 0' <<< "$ans" > /dev/null || log "some outcomes were not recorded: $(jq -c '[.results[] | select(.ok != true) | .seq]' <<< "$ans")"
+}
+report_wave() {  # (remote waves) the files landed or rejected so far, reported now; on failure the last report has them
+  local r ans; declare -A before=(); for r in "${!REPORTED[@]}"; do before[$r]=1; done
+  results wave > "$BC/wave.json"   # (not in a subshell: it marks them reported)
+  r=$(cat "$BC/wave.json"); [[ $r != "[]" ]] || return 0
+  if ans=$(queue_api "$(jq -nc --arg c "$CLAIM" --argjson r "$r" '{action: "report", claim: $c, results: $r}')"); then
+    log "wave: reported $(jq length <<< "$r") decided files"
+    jq -e '[.results[] | select(.ok != true)] | length == 0' <<< "$ans" > /dev/null || log "some outcomes were not recorded: $(jq -c '[.results[] | select(.ok != true) | .seq]' <<< "$ans")"
+  else
+    REPORTED=(); for r in "${!before[@]}"; do REPORTED[$r]=1; done; log "wave: the report failed (the last report has these files)"
+  fi
 }
 declare -a LANDED_AT=()
 
@@ -604,6 +649,10 @@ retry_worthy() {  # $1 index (an older site): a fault, a timeout or a resource f
 # both are faults, so the site's MAX_ATTEMPTS, not this rule, decides them)
 timed_out() { jq -e 'select(.verdict == "rejected" or .verdict == "fault") | (.reason // "") | startswith("timeout: ")' "$BC/v.$1.json" > /dev/null 2>&1; }
 alone_due() { (( second_try_ok && ( SLOW[$1] > 0 || ATTEMPTS[$1] >= max_attempts ) )); }
+TIP=$START; declare -A LATE=(); checked=0
+# (a function, run after the landing's definitions below: on the remote path, after remote_checks, on what is left to
+# check here; else on every file, as before)
+run_phases() {
 alone_turn=""
 if (( second_try_ok )); then
   for (( i = 0; i < N; i++ )); do
@@ -621,7 +670,18 @@ if (( second_try_ok )); then
     alone_due "$cur" && alone_turn=$cur
   done
 fi
-TIP=$START; declare -A LATE=(); checked=0
+if (( REMOTE )); then   # (the files accepted so far are on the tip the files left to check here are checked on)
+  # (not a file an earlier run landed: on START already, or replaced on main since)
+  acc=(); for (( i = 0; i < N; i++ )); do
+    [[ ${VERDICT[$i]} == accepted ]] || continue
+    [[ -n ${LANDED_AT[$i]:-} ]] && "${G[@]}" merge-base --is-ancestor "${LANDED_AT[$i]}" "$START" 2>/dev/null && continue
+    acc+=("$i")
+  done
+  if (( ${#acc[@]} )); then
+    tree=$(with_files "$START" "${acc[@]}") &&
+      TIP=$("${G[@]}" -c user.name=batch -c user.email=batch@localhost commit-tree "$tree" -p "$START" -m "site claim: checking server") || die "cannot build the remote tip"
+  fi
+fi
 for kind in statements reductions proofs; do
   # (a file whose statement or reduction in this claim went back to the queue, or faulted, goes back with it: checked
   # now, on a tip without it, a proof would be rejected for a missing prerequisite)
@@ -679,6 +739,7 @@ for kind in statements reductions proofs; do
   fi
   queue_api "$(jq -nc --arg c "$CLAIM" '{action: "renew", claim: $c}')" > /dev/null || true   # the lease, kept
 done
+}
 
 # --- land the accepted files (as tools/batch_pr.sh: in phase order, on main as it is at the push) ---------------------
 index_of() { local q=$1 j; for (( j = 0; j < N; j++ )); do [[ ${PATHS[$j]} == "$q" ]] && { echo "$j"; return 0; }; done; return 1; }
@@ -877,9 +938,13 @@ took_late() {  # $1 the main just fetched: every remembered push that is on it, 
   S=("${ns[@]}")
   return 0
 }
+# (a function: the remote path lands in waves, calling it again as verdicts come; the run's budgets and its stop are
+# kept across the calls)
+gap_waits=0; pushes=0; iters=0; any_landed=0; github_up=0; ttries=0; races=0; probes=0; lapsed=0; stop=""; last_refusal=""
+land_accepted() {
 has_accepted=0; for (( i = 0; i < N; i++ )); do [[ ${VERDICT[$i]} == accepted && -z ${LANDED_AT[$i]:-} ]] && has_accepted=1; done
 if (( has_accepted )); then
-  gap_waits=0; pushes=0; iters=0; any_landed=0; github_up=0; ttries=0; races=0; probes=0; lapsed=0; stop=""; last_refusal=""
+  ttries=0; races=0; Q=(); S=(); PENDING=(); KEPT_BEFORE=()
   g0=""
   for (( i = 0; i < N; i++ )); do
     [[ ${VERDICT[$i]} == accepted && -z ${LANDED_AT[$i]:-} ]] || continue
@@ -890,7 +955,7 @@ if (( has_accepted )); then
   # different part of them each run)
   while read -r _ i; do enqueue s "$i"; done < <(for i in "${!KEPT_BEFORE[@]}"; do printf '%s %s\n' "$(printf '%s %s' "$CLAIM" "${SEQ[$i]}" | sha256sum | cut -c1-16)" "$i"; done | sort)
   push_max=${SITE_PUSH_MAX:-60}; tries_max=${SITE_TRANSIENT_TRIES:-3}; probe_max=${SITE_PROBES:-8}
-  while (( pushes < push_max && iters < 4 * push_max + 4 * N )); do
+  while (( pushes < push_max && iters < 4 * push_max + 4 * N && ! lapsed )) && [[ -z $stop ]]; do
     if (( ! ${#Q[@]} )); then   # the queue done: the files kept before, each alone
       (( ${#S[@]} )) || break
       enqueue q "${S[0]}"; S=("${S[@]:1}"); ttries=0; races=0
@@ -1012,6 +1077,10 @@ if (( has_accepted )); then
     fi
   done
 fi
+}
+if (( REMOTE )); then source "$ROOT/tools/site_batch_remote.sh" || die "cannot load tools/site_batch_remote.sh"; remote_checks; fi
+run_phases
+land_accepted
 for (( i = 0; i < N; i++ )); do   # filing order not decidable yet: in a quarter of an hour
   [[ -n ${WAIT[$i]:-} && -z ${VERDICT[$i]} ]] && { VERDICT[$i]=defer; RETRY[$i]=$(( $(date +%s) + 900 )); }
 done
