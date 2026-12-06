@@ -137,7 +137,8 @@ case "${1:-}" in
         # 280-minute step leaves 80 after the 200-minute loop. Dec 6: one batch of 16 slow proofs, each checked again
         # alone, ran into the step's limit; the job was killed unreported and the next run waited for it)
         rm -rf "$BC.$n"; rc=0
-        BC="$BC.$n" BATCH_DEFER=1 BATCH_PR_DEADLINE=$(( end + ${BATCH_DEADLINE_AFTER_LOOP:-4200} )) bash "$0" "$n" || rc=$?
+        after=${BATCH_DEADLINE_AFTER_LOOP:-4200}; [[ $after =~ ^[0-9]{1,6}$ ]] || after=4200
+        BC="$BC.$n" BATCH_DEFER=1 BATCH_PR_DEADLINE=$(( end + 10#$after )) bash "$0" "$n" || rc=$?
         if (( rc == 10 )); then group+=("$n"); (( group_since )) || group_since=$(date +%s); fi   # checked: lands with the group
         if (( ${#group[@]} >= ${BATCH_GROUP_MAX:-8} )) || { (( ${#group[@]} )) && (( $(date +%s) - group_since >= ${BATCH_GROUP_WAIT:-300} )); }; then
           land_group
@@ -404,9 +405,10 @@ log_times() {  # $1 index
 # reports before the step's limit and the next run does not wait for it. A file not checked for that reason is a fault
 # ("not checked: ..."): the accepted files land as with any fault, and the others may be sent again. With nothing
 # accepted: a batch whose checks began less than BATCH_FULL_WINDOW (7200 s) before the deadline is left open, with no
-# comment, and checked again in a later run, which may give it more time; one that had that long is reported and
-# closed (its checks need more than a run allows: sent again in smaller batches, the slow files on their own), so it
-# does not take a shard's run again and again. Unset or 0: no deadline (a batch started by hand).
+# comment, and checked again in a later run, which may give it more time; one that had that long, started checks and
+# still has none accepted is reported and closed (its checks need more than a run allows: sent again in smaller
+# batches, the slow files on their own), so it does not take a shard's run again and again; never when its head moved
+# or could not be read, or a file was deferred. Unset or 0: no deadline (a batch started by hand).
 deadline=${BATCH_PR_DEADLINE:-0}; [[ $deadline =~ ^[0-9]{1,12}$ ]] || deadline=0
 check_max=${BATCH_CHECK_MAX:-3600}; [[ $check_max =~ ^[0-9]{1,6}$ ]] || check_max=3600
 full_window=${BATCH_FULL_WINDOW:-7200}; [[ $full_window =~ ^[0-9]{1,6}$ ]] || full_window=7200
@@ -418,7 +420,7 @@ time_left() { (( deadline == 0 || $(date +%s) + $1 <= deadline )); }   # $1 seco
 # verdict (not merged: it may be sent again, alone or in a smaller batch).
 alone_budget=${BATCH_ALONE_SECONDS:-1800}; [[ $alone_budget =~ ^[0-9]{1,6}$ ]] || alone_budget=1800
 alone_budget=$(( 10#$alone_budget ))
-alone_used=0; LATE=0; TOO_SLOW=0; declare -A NOT_STARTED=(); check_t0=$(date +%s)
+alone_used=0; LATE=0; TOO_SLOW=0; started_any=0; declare -A NOT_STARTED=(); check_t0=$(date +%s)
 TIP=$START
 if (( ! TOO_MANY && ! CREDIT_ONLY && ! SAVED )); then
   for kind in statements reductions proofs; do
@@ -435,7 +437,7 @@ if (( ! TOO_MANY && ! CREDIT_ONLY && ! SAVED )); then
         echo '{"verdict":"fault","reason":"not checked: the run reached its time limit first; send it again"}' > "$BC/v.$i.json"
         continue
       fi
-      check_one "$i" "$TIP" &
+      started_any=1; check_one "$i" "$TIP" &
       running=$(( running + 1 ))
       if (( running >= LANES )); then wait -n; running=$(( running - 1 )); fi
     done
@@ -453,12 +455,12 @@ if (( ! TOO_MANY && ! CREDIT_ONLY && ! SAVED )); then
         log "${PATHS[$i]}: not checked again alone ($why)"
         # (the note first: the report keeps 300 characters of a reason)
         jq -c --arg w "$why" '.reason = ("not checked again alone (" + $w + "; send it again, on its own or in a smaller batch)"
-            + (if (.reason // "") == "" then "" else ": " + .reason end))' \
+            + (if (.reason // "") == "" then "" else ": " + (.reason | tostring) end))' \
           "$BC/v.$i.json" > "$BC/v.$i.json.n" 2>/dev/null && mv "$BC/v.$i.json.n" "$BC/v.$i.json" || rm -f "$BC/v.$i.json.n"
         continue
       fi
       log_times "$i"; log "${PATHS[$i]}: again, alone"; t0=$(date +%s); check_one "$i" "$TIP"
-      alone_used=$(( alone_used + $(date +%s) - t0 ))
+      dt=$(( $(date +%s) - t0 )); (( dt > 0 )) && alone_used=$(( alone_used + dt ))   # (a clock stepping back adds nothing)
     done
     accepted=()
     for i in "${todo[@]}"; do
@@ -479,12 +481,12 @@ fi
 
 accepted_any=0; for (( i = 0; i < N; i++ )); do [[ ${VERDICT[$i]:-} == accepted ]] && accepted_any=1; done
 if (( LATE && ! accepted_any )); then
-  if (( deadline - check_t0 < full_window )); then   # (all of it is checked again then, maybe with more time)
+  deferred=0; for (( i = 0; i < N; i++ )); do [[ ${VERDICT[$i]:-} == defer ]] && deferred=1; done
+  if (( ! started_any || deferred || deadline - check_t0 < full_window )); then   # (all of it checked again then)
     log "#$PR: the run reached its time limit before any file was accepted: left open, checked again in a later run (no comment)"
     exit 1
   fi
-  TOO_SLOW=1   # it had a run's time: reported and closed below
-  log "#$PR: no file accepted in $(( deadline - check_t0 ))s of checks before the run's limit: reported and closed"
+  TOO_SLOW=1   # it had a run's time: reported and closed below, if its head is still the one checked
 fi
 
 # --- land the accepted files -----------------------------------------------------------------------------------------
@@ -504,6 +506,14 @@ head_still_checked() {
   done
   return 2   # unreadable: not landed without seeing the head
 }
+if (( TOO_SLOW )); then   # closed below: only at the head that was checked
+  head_still_checked; hs=$?
+  if (( hs )); then
+    log "#$PR: no file accepted before the run's limit, and $( (( hs == 1 )) && echo "it changed while it was checked" || echo "its head could not be read"): left open, checked again in a later run (no comment)"
+    exit 1
+  fi
+  log "#$PR: no file accepted in $(( $(date +%s) - check_t0 ))s of checks before the run's limit: reported and closed"
+fi
 # Which accepted files land on main as fetched ($1), in phase order: a file lands only if its statement or reduction is
 # on main unchanged since the checks, or lands with it in this batch (so leaving out a reduction leaves out the proofs
 # of its steps too); with $2, a file listing what earlier batches of the same push land, those paths are left out.
@@ -783,7 +793,8 @@ for t in 1 2 3 4; do
   sleep $(( 10 * t ))
 done
 # Closed only when every file was turned away for a reason of its own: never after a refused push, a moved head, or a
-# checker fault, which a maintainer can retry; and a batch whose checks need more than a run (TOO_SLOW, above).
+# checker fault, which a maintainer can retry. TOO_SLOW (above) deliberately overrides the fault rule: its faults are
+# files the run had no time for, and checking it again would take a shard's run again and again.
 if (( CLOSE_MOVED )) || [[ -z $MERGED && $CREDIT_ONLY == 0 && $HEAD_MOVED == 0 && $PUSH_FAILED == 0 ]]; then
   # (defer: the checker could not read main, tools/batch_check.sh prepare: as a fault, tried again)
   faults=0; for (( i = 0; i < N; i++ )); do [[ ${VERDICT[$i]} == fault || ${VERDICT[$i]} == defer ]] && faults=1; done

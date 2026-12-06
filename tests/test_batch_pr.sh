@@ -198,17 +198,33 @@ grep -q 'proofs/s2.lean: not checked again alone (the run reached its time limit
   fail "late alone: $(grep 'proofs/s2.lean' "$fx/err")"
 changes=$(git --git-dir="$fx/origin.git" diff --name-only "$main0" "$(git --git-dir="$fx/origin.git" rev-parse main)" | sort | tr '\n' ' ')
 [[ $changes == "proofs/new.lean statements/new.lean " ]] || fail "late alone landed: $changes"
-# (a batch that had BATCH_FULL_WINDOW and still nothing accepted: reported and closed, not taken again run after run)
+# (a batch that had BATCH_FULL_WINDOW, started checks and still has nothing accepted: reported and closed, not taken
+# again run after run. The statements are slow and rejected; the third statement and the proofs are not started.)
 setup; main0=$(git --git-dir="$fx/origin.git" rev-parse main)
-BATCH_FULL_WINDOW=500 BATCH_PR_DEADLINE=$(( $(date +%s) + 600 )) run || fail "too slow: $(tail -5 "$fx/err")"
+dl=$(( $(date +%s) + 45 ))
+printf '#!/usr/bin/env bash\nif [[ $(git -C "$WS" diff --name-only "$4^" "$4") == statements/* ]]; then if [[ -n ${SLOW_MOVE_HEAD:-} ]]; then jq %q "$PR_JSON" > "$PR_JSON.$$" && mv "$PR_JSON.$$" "$PR_JSON"; fi\n  while (( $(date +%%s) < %d )); do sleep 0.2; done; echo "{\\"verdict\\":\\"rejected\\",\\"reason\\":\\"simulated\\"}"; exit 0; fi\nexec bash %q "$@"\n' \
+  '.head.sha = "0000000000000000000000000000000000000000"' $(( dl - 29 )) "$fx/check.sh" > "$fx/slow-reject.sh"
+CHECK="$fx/slow-reject.sh" BATCH_CHECK_MAX=30 BATCH_FULL_WINDOW=40 BATCH_PR_DEADLINE=$dl run || fail "too slow: $(tail -5 "$fx/err")"
 [[ $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" && -e $fx/closed ]] || fail "too slow: main moved or not closed"
+grep -q '#7: no file accepted in [0-9]*s of checks before the run.s limit: reported and closed' "$fx/err" || fail "too slow log: $(tail -3 "$fx/err")"
 jq -r .body "$fx/comment.json" | grep -qF 'none merged: its checks need more time than a run allows, so it is closed' &&
   jq -r .body "$fx/comment.json" | grep -qF '`proofs/s2.lean` | fault | not checked: the run reached its time limit first' ||
   fail "too slow report: $(jq -r .body "$fx/comment.json" | head -5)"
-# (padded with zeros, the settings are decimal: 0599 is 599 s and 0700 is 700 s, so nothing fits in 590 s and the
-# batch is left open quietly; read as octal, 0599 is an error and 0700 is 448 s, which would close it)
+# (the same, the pull request's head changed meanwhile: not closed unseen; left open, no comment)
 setup; main0=$(git --git-dir="$fx/origin.git" rev-parse main)
-rc=0; BATCH_FULL_WINDOW=0700 BATCH_CHECK_MAX=0599 BATCH_PR_DEADLINE=0$(( $(date +%s) + 590 )) run || rc=$?
+dl=$(( $(date +%s) + 45 ))
+sed -i "s/ < [0-9]* ));/ < $(( dl - 29 )) ));/" "$fx/slow-reject.sh"
+rc=0; SLOW_MOVE_HEAD=1 CHECK="$fx/slow-reject.sh" BATCH_CHECK_MAX=30 BATCH_FULL_WINDOW=40 BATCH_PR_DEADLINE=$dl run || rc=$?
+[[ $rc == 1 && ! -e $fx/comment.json && ! -e $fx/closed ]] && grep -q '#7: no file accepted before the run.s limit, and it changed while it was checked: left open' "$fx/err" ||
+  fail "too slow, head moved: rc $rc: $(tail -3 "$fx/err")"
+# (a full window but no check started: nothing learned about the files, so left open quietly, not closed)
+setup
+rc=0; BATCH_FULL_WINDOW=500 BATCH_PR_DEADLINE=$(( $(date +%s) + 600 )) run || rc=$?
+[[ $rc == 1 && ! -e $fx/comment.json && ! -e $fx/closed ]] || fail "too slow, nothing started: rc $rc"
+# (padded with zeros, the settings are decimal: 0599 is 599 s, so nothing fits in 590 s and the batch is left open
+# quietly; read as octal, 0599 and 08 are errors)
+setup; main0=$(git --git-dir="$fx/origin.git" rev-parse main)
+rc=0; BATCH_ALONE_SECONDS=08 BATCH_FULL_WINDOW=0700 BATCH_CHECK_MAX=0599 BATCH_PR_DEADLINE=0$(( $(date +%s) + 590 )) run || rc=$?
 [[ $rc == 1 && ! -e $fx/comment.json && ! -e $fx/closed ]] && ! grep -q 'value too great' "$fx/err" ||
   fail "padded settings: rc $rc: $(tail -3 "$fx/err")"
 # far off, it changes nothing
@@ -355,7 +371,7 @@ WS="$fx/ws" BC="$fx/bc" BATCH_LOOP_SECONDS=4 BATCH_IDLE_SLEEP=1 HOLD_HOURS=0 \
 [[ -s $fx/bc.last-push ]] || fail "loop did not record its landing"
 # the loop gives each batch its deadline (its end plus BATCH_DEADLINE_AFTER_LOOP): with none after it, no check starts
 setup; main0=$(git --git-dir="$fx/origin.git" rev-parse main)
-WS="$fx/ws" BC="$fx/bc" BATCH_LOOP_SECONDS=3 BATCH_IDLE_SLEEP=1 BATCH_DEADLINE_AFTER_LOOP=0 \
+WS="$fx/ws" BC="$fx/bc" BATCH_LOOP_SECONDS=8 BATCH_IDLE_SLEEP=1 BATCH_DEADLINE_AFTER_LOOP=00 \
   bash "$fx/repo/tools/batch_pr.sh" --loop > "$fx/out" 2> "$fx/err" || fail "loop deadline: $(tail -5 "$fx/err")"
 [[ $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" ]] && grep -q '#7: the run reached its time limit before any file was accepted' "$fx/err" ||
   fail "loop deadline not passed: $(tail -3 "$fx/err")"
