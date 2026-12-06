@@ -112,6 +112,8 @@ export const SCHEMA = [
   // lib/prereq.ts prerequisiteOf), written by the claims as they reach new receipts (sub_meta prereq_seq: the last
   // receipt read) and dropped once the receipt is decided, so only outstanding proofs have a row
   `CREATE TABLE IF NOT EXISTS sub_prereq (seq INTEGER PRIMARY KEY, pre TEXT NOT NULL)`,
+  // (prereqHold's cheap check: statements or reductions landed within the hold's window)
+  `CREATE INDEX IF NOT EXISTS sub_queue_landed ON sub_queue (landed_at) WHERE state = 'landed'`,
 ];
 // lib/mainindex.ts MAIN_INDEX_MAX_AGE_MS, MAIN_SYNC_STALE_MS and mainIndexUsable, restated: this module imports no values,
 // so the tests load it alone (tests/mainindex.test.mjs checks that the two agree)
@@ -209,28 +211,50 @@ export const KEEP_RECENT_HOURS = 24, CLAIM_SHARE = 0.25, CLAIM_SHARE_MIN = 10, C
 /**
  * Filed early (the owner's rule, 30 Nov, #146024; tools/verdict_one.sh and tools/site_batch.sh "before the checks"): a
  * new proof received before its statement (or, for a step, its reduction) was on main is rejected for good, unless that
- * prerequisite came in the same submission; sent again once it is on main, it is a new receipt, behind those who waited.
- * So holding such a proof until its prerequisite lands would not save it (its receipt time does not move), and it is
- * not refused at the door either: the site's copy of main (the main index) lags main by up to a sync, and a proof sent
- * the minute its statement merged (tools/oma.sh "wait for ... to merge") would be refused wrongly. Instead, at each claim
- * (prereqHold), while the main index is fresh (lib/mainindex.ts freshMainIndex): a queued proof whose prerequisite
- * the index shows reaching main AFTER the proof was received (whole seconds, as the job's t > AT) is rejected with the
- * job's own reason, no claim spent; and a queued proof whose prerequisite is not shown on main by then but waits at the
- * site from another submission (queued or claimed, or landed after the proof was received and not in the index yet) is
- * not handed out: whatever that receipt's fate, the job would only reject the proof or check it once main has its
- * prerequisite (landed: filed early, rejected here at a later claim; rejected: the proof is claimed as today, and the
- * checks decide: a catalogue problem has no statement file, so "no statement on main" alone never rejects anything
- * here). Held at most PREREQ_HOLD_MAX_HOURS from its receipt, then claimed as today. The proof alone is held, not its
- * submission (nothing depends on a proof). Stale or missing index: nothing is held or rejected (fail open), and the
- * job's own check stays the authority either way.
+ * prerequisite came in the same submission or the proof's own path is on main (a shorter replacement); sent again once
+ * it is on main, it is a new receipt, behind those who waited. So holding such a proof until its prerequisite lands
+ * would not save it (its receipt time does not move), and it is not refused at the door either: the site's copy of main
+ * (the main index) lags main by up to a sync, and a proof sent the minute its statement merged would be refused wrongly.
+ * Instead, at each claim (prereqHold, before the claim is recorded; any error: nothing held or rejected):
+ * - REJECTED (no claim spent): a queued proof never claimed yet, which the index shows filed early (prerequisite
+ *   added_at > received_at, whole seconds, as the job's t > AT; no exemption), only when the claim names the commit of
+ *   main the job fetched (`main`) and the index is complete for exactly that commit: else the job decides, as before.
+ *   Every piece of evidence is checked again inside the write, guarded by the index's generation (MAIN_GEN_GUARD): an
+ *   index that changed meanwhile rejects nothing.
+ * - HELD (not handed out; its submission's other files are): a queued proof with no keep (sub_keeps: a proof the job
+ *   already handled is never held, so no keep clock runs while it waits), received within PREREQ_HOLD_MAX_HOURS, whose
+ *   prerequisite the index does not show on main by its receipt and which waits at the site from another submission
+ *   (queued or claimed, or landed after the proof was received and not in the index yet): whatever that receipt's fate,
+ *   the job would only reject the proof or check it once main has its prerequisite. A catalogue problem has no
+ *   statement file, so "no statement on main" alone never holds or rejects anything. A held proof never keeps a later
+ *   submission's receipt of the same path waiting (receipt order skips it). Skipped whole while no statement or
+ *   reduction is outstanding or landed within the window, and while the index is stale, pending or changing.
+ * The job's own check stays the authority either way.
  */
-export const PREREQ_HOLD_MAX_HOURS = 168;
+export const PREREQ_HOLD_MAX_HOURS = 72;   // (under KEEP_MAX_HOURS: and capped at 3/4 of the store's keepMaxHours)
 /**
- * What the filed-early hold reads the main index and a proof's prerequisite with (lib/mainindex.ts freshMainIndex,
- * lib/prereq.ts prerequisiteOf), passed in by lib/submitenv.ts: this module imports no values (node --test runs it as it
- * is). A store built without them holds and rejects nothing for it (fail open), as before.
+ * What the filed-early rule reads a proof's prerequisite with (lib/prereq.ts prerequisiteOf) and guards its writes with
+ * (lib/mainindex.ts MAIN_GEN_GUARD), passed in by lib/submitenv.ts: this module imports no values (node --test runs it
+ * as it is). A store built without them holds and rejects nothing for it (fail open), as before.
  */
-export type PrereqHoldDeps = { freshMainIndex: typeof freshMainIndex; prerequisiteOf: typeof prerequisiteOf };
+export type PrereqHoldDeps = { prerequisiteOf: typeof prerequisiteOf; mainGenGuard: string };
+/** prereqHold: proofs given their prerequisite a claim; filed-early rejections a claim (one transaction), 50 a statement. */
+const PREREQ_SCAN = 2000, FILED_EARLY_MAX = 200, FILED_EARLY_CHUNK = 50;
+const sec = (x: string) => `CAST(strftime('%s', ${x}) AS INTEGER)`;
+/**
+ * Held (PREREQ_HOLD_MAX_HOURS): the queue row `q` and receipt `r` named (fixed aliases, written by claim() only). ?6 the
+ * window's start, ?7 the index generation prereqHold read (guard: lib/mainindex.ts MAIN_GEN_GUARD, its parameter ?7).
+ * Cheap tests first (main_files by primary key), the scan of the prerequisite's receipts last.
+ */
+const prereqHeld = (q: string, r: string, guard: string) => `EXISTS (SELECT 1 FROM sub_prereq hp WHERE hp.seq = ${q}.seq
+          AND ${q}.state = 'queued' AND ${r}.received_at > ?6
+          AND NOT EXISTS (SELECT 1 FROM main_files hm WHERE hm.path = hp.pre AND ${sec("hm.added_at")} <= ${sec(`${r}.received_at`)})
+          AND NOT EXISTS (SELECT 1 FROM main_files ho WHERE ho.path = ${r}.path)
+          AND NOT EXISTS (SELECT 1 FROM sub_keeps hk WHERE hk.seq = ${q}.seq)
+          AND NOT EXISTS (SELECT 1 FROM sub_receipts hs INDEXED BY sub_receipts_submission WHERE hs.submission = ${r}.submission AND hs.path = hp.pre)
+          AND ${guard.replace("?", "?7")}
+          AND EXISTS (SELECT 1 FROM sub_receipts hr CROSS JOIN sub_queue hq ON hq.seq = hr.seq WHERE hr.path = hp.pre
+                AND hq.submission != ${q}.submission AND (hq.state IN ('queued', 'claimed') OR (hq.state = 'landed' AND hq.landed_at > ${r}.received_at))))`;
 /** Columns added to sub_keeps after it was first created (init adds those missing, e.g. on staging). */
 const KEEP_COLUMNS: [string, string][] = [["kept", "INTEGER NOT NULL DEFAULT 0"], ["lone_since", "TEXT"], ["lone_at", "TEXT"], ["first_at", "TEXT"]];
 const COUNTS_TTL_MS = 60_000;
@@ -274,7 +298,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   private prereqDeps: PrereqHoldDeps | null;
   constructor(db: D1Like, opts: { keepLoneHours?: number; keepMaxHours?: number; mainIndexMaxAgeMs?: number; prereqHold?: PrereqHoldDeps } = {}) {
     this.db = db;
-    this.mainMaxAgeMs = opts.mainIndexMaxAgeMs && opts.mainIndexMaxAgeMs > 0 ? opts.mainIndexMaxAgeMs : undefined;   // (freshMainIndex's default)
+    this.mainMaxAgeMs = opts.mainIndexMaxAgeMs && opts.mainIndexMaxAgeMs > 0 ? opts.mainIndexMaxAgeMs : undefined;   // (mainSnapshot's default)
     this.prereqDeps = opts.prereqHold ?? null;
     this.loneHours = opts.keepLoneHours && opts.keepLoneHours > 0 ? opts.keepLoneHours : KEEP_LONE_HOURS;
     this.maxHours = opts.keepMaxHours && opts.keepMaxHours > 0 ? opts.keepMaxHours : KEEP_MAX_HOURS;
@@ -502,7 +526,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   }
 
   // --- the queue (phase 2) -------------------------------------------------------------------------------------------
-  async claim(n: number, maxBytes: number, claim: string, leaseSeconds: number, now: Date, receivedBefore: string): Promise<QueueFile[]> {
+  async claim(n: number, maxBytes: number, claim: string, leaseSeconds: number, now: Date, receivedBefore: string, opts: { main?: string } = {}): Promise<QueueFile[]> {
     await this.init();
     const nowIso = now.toISOString(), until = new Date(now.getTime() + leaseSeconds * 1000).toISOString();
     // (with every claim that has held each file, this one included: tools/site_batch.sh "landed earlier")
@@ -517,19 +541,24 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     // every file this claim holds, in its history (also on a retry: an earlier attempt may have stopped before writing it)
     const record = () => this.db.prepare("INSERT OR IGNORE INTO sub_claim_files (claim, seq) SELECT claim, seq FROM sub_queue WHERE claim = ? AND state = 'claimed'")
       .bind(claim).run();
+    // filed early (prereqHold): before this claim is recorded, so a retry after any failure claims as the first try would;
+    // null (nothing held) unless the index is fresh and a prerequisite waits at the site. Never throws.
+    const hold = await this.prereqHold(now, opts.main);
     const fresh = changes(await this.db.prepare("INSERT OR IGNORE INTO sub_claim_ids (claim, at) VALUES (?, ?)").bind(claim, nowIso).run());
     if (!fresh) { await record(); return this.withGroups((await held()).results.map(toQueueFile)); }
     // Claimable: queued (and not deferred), or claimed under a lease that ran out; received before the cut-off; and no
     // earlier receipt of the same path from another submission still outstanding (receipt order holds across jobs).
     // A submission is claimed whole or not at all: none of its files deferred, held by a live claim, or behind an earlier
     // outstanding receipt of the same path (from another submission).
-    const waits = await this.prereqHold(now);   // filed early: "" while the main index is stale (prereqHold)
+    // (held, and a held receipt never keeps a later one of its path waiting: ?6, ?7, bound by hb only while hold applies)
+    const notHeld = (q: string, r: string) => hold ? `${q === "q" ? "\n      AND" : " AND"} NOT ${prereqHeld(q, r, this.prereqDeps!.mainGenGuard)}` : "";
+    const hb = (...a: unknown[]) => hold ? [...a, ...Array(5 - a.length).fill(null), hold.since, hold.gen] : a;
     const claimable = `((q.state = 'queued' AND (q.retry_at IS NULL OR q.retry_at <= ?1)) OR (q.state = 'claimed' AND q.claim_until < ?1))
-      AND r.received_at <= ?2${waits}
+      AND r.received_at <= ?2${notHeld("q", "r")}
       AND NOT EXISTS (SELECT 1 FROM sub_queue qa JOIN sub_receipts ra ON ra.seq = qa.seq WHERE qa.submission = q.submission AND (
             (qa.state = 'queued' AND qa.retry_at > ?1) OR (qa.state = 'claimed' AND qa.claim_until >= ?1)
             OR (qa.state IN ('queued', 'claimed') AND EXISTS (SELECT 1 FROM sub_receipts r2 JOIN sub_queue q2 ON q2.seq = r2.seq
-                  WHERE r2.path = ra.path AND r2.seq < ra.seq AND q2.submission != qa.submission AND q2.state IN ('queued', 'claimed')))))`;
+                  WHERE r2.path = ra.path AND r2.seq < ra.seq AND q2.submission != qa.submission AND q2.state IN ('queued', 'claimed')${notHeld("q2", "r2")}))))`;
     await this.sweepLapsed(now);
     await this.expireLone(now);
     await this.expireKept(now);
@@ -553,7 +582,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
          FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq JOIN sub_blobs b ON b.sha256 = r.sha256
          LEFT JOIN sub_keeps k ON k.seq = q.seq LEFT JOIN sub_lapses l ON l.seq = q.seq
          WHERE ${claimable} GROUP BY q.submission) ORDER BY failed, first LIMIT 200`,
-      ).bind(nowIso, receivedBefore, starve, recent).all<{ submission: string; first: number; files: number; size: number; handle: string; received: string; failed: number; ever: number; starved: number; last_keep: string; first_keep: string | null; lapses: number }>();
+      ).bind(...hb(nowIso, receivedBefore, starve, recent)).all<{ submission: string; first: number; files: number; size: number; handle: string; received: string; failed: number; ever: number; starved: number; last_keep: string; first_keep: string | null; lapses: number }>();
       const authors = new Set(cand.results.map((g) => String(g.handle).toLowerCase()));
       const cleanWaits = cand.results.some((g) => !Number(g.failed));
       const freshSince = Math.min(...cand.results.filter((g) => !Number(g.ever)).map((g) => Date.parse(g.received)), Infinity);
@@ -581,7 +610,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
           `UPDATE sub_queue SET state = 'claimed', claim = ?3, claim_until = ?4,
              attempts = attempts + (CASE WHEN state = 'queued' THEN 1 ELSE 0 END), updated_at = ?1
            WHERE submission = ?5 AND seq IN (SELECT q.seq FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq WHERE q.submission = ?5 AND ${claimable})`,
-        ).bind(nowIso, receivedBefore, claim, until, g.submission).run());
+        ).bind(...hb(nowIso, receivedBefore, claim, until, g.submission)).run());
         if (took) { got += took; bytes += Number(g.size); progressed = true; per.set(h, (per.get(h) ?? 0) + took); if (failed) refusedTaken += took; }
         if (starved && !took && slot !== null) await this.starveRefund(slot);   // the slot is spent only on a claim that took it
         if (alone && took) { solo = true; break; }   // nothing else in this claim
@@ -881,75 +910,103 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     }
   }
   /**
-   * Filed early, at a claim (PREREQ_HOLD_MAX_HOURS, above): new proof receipts get their prerequisite (sub_prereq);
-   * outstanding ones the fresh main index shows filed early are rejected (their path claims given up, as report's
-   * rejections); and the claim's extra condition is returned, which keeps a proof whose prerequisite waits at the site
-   * out of the claim: "" (nothing held) when the index is missing or stale. Read in whole seconds, as the job compares
-   * a commit's time with a receipt's (tools/site_batch.sh: t > AT). A proof whose own path is on main (a shorter
-   * replacement) or whose prerequisite came in its own submission is never filed early.
+   * Filed early, at a claim (PREREQ_HOLD_MAX_HOURS, above), while the main index is fresh: new proof receipts get their
+   * prerequisite (sub_prereq; decided ones lose it); never-claimed proofs the index of exactly the job's commit of main
+   * (`main`) shows filed early are rejected, their path claims given up (as report's rejections); and the hold's window
+   * and the index generation are returned, or null: nothing held (no index, stale, pending, no prerequisite waiting at
+   * the site, or any error: fail open). Bounded: PREREQ_SCAN receipts read, FILED_EARLY_MAX rejected, a claim.
    */
-  private async prereqHold(now: Date): Promise<string> {
+  private async prereqHold(now: Date, main?: string): Promise<{ since: string; gen: number } | null> {
     const deps = this.prereqDeps;
-    if (!deps) return "";   // (a store built without the hold: nothing held, as before)
-    const nowIso = now.toISOString();
-    // the new outstanding receipts, from where the last claim stopped (the first claim reads the backlog, 2,000 a claim); a
-    // receipt committed after this read is only claimed as today (not held) if a claim takes it before the next one reads it
-    await this.db.prepare("INSERT OR IGNORE INTO sub_meta (k, v) VALUES ('prereq_seq', '0')").run();
-    const from = Number((await this.db.prepare("SELECT v FROM sub_meta WHERE k = 'prereq_seq'").first<{ v: string }>())?.v ?? 0) || 0;
-    const fresh = await this.db.prepare(
-      `SELECT q.seq, r.path FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq WHERE q.seq > ? AND q.state IN ('queued', 'claimed')
-       ORDER BY q.seq LIMIT 2000`,
-    ).bind(from).all<{ seq: number; path: string }>();
-    if (fresh.results.length) {
-      // (proofs only: the owner's filed-early rule is about proofs; prerequisiteOf also answers for reductions)
-      const rows = fresh.results.flatMap((x) => {
-        const pre = x.path.startsWith("proofs/") ? deps.prerequisiteOf(x.path) : null;
-        return pre ? [[Number(x.seq), pre] as const] : [];
-      });
-      const stmts = [];
-      for (let i = 0; i < rows.length; i += 45) {   // (2 parameters a row, under D1's 100)
-        const chunk = rows.slice(i, i + 45);
-        stmts.push(this.db.prepare(`INSERT OR IGNORE INTO sub_prereq (seq, pre) VALUES ${chunk.map(() => "(?, ?)").join(",")}`).bind(...chunk.flat()));
+    if (!deps) return null;   // (a store built without the hold: nothing held, as before)
+    try {
+      const snap = await this.mainSnapshot([], now, this.mainMaxAgeMs);
+      if (!snap) return null;   // missing, stale, a sync in progress or unreadable: nothing more (fail open)
+      const nowIso = now.toISOString(), gen = snap.gen, guard = deps.mainGenGuard;
+      const since = new Date(now.getTime() - Math.min(PREREQ_HOLD_MAX_HOURS, this.maxHours * 0.75) * 3600_000).toISOString();
+      // the new outstanding receipts, from where the last claim stopped (the backlog: PREREQ_SCAN a claim), each state by
+      // its own index range (sub_queue_state), merged in seq order; and decided receipts' rows dropped (sub_prereq first)
+      await this.db.prepare("INSERT OR IGNORE INTO sub_meta (k, v) VALUES ('prereq_seq', '0')").run();
+      const from = Number((await this.db.prepare("SELECT v FROM sub_meta WHERE k = 'prereq_seq'").first<{ v: string }>())?.v ?? 0) || 0;
+      const fresh = (await this.db.prepare(
+        `SELECT c.seq, r.path FROM (SELECT seq FROM sub_queue WHERE state = 'queued' AND seq > ?1
+           UNION ALL SELECT seq FROM sub_queue WHERE state = 'claimed' AND seq > ?1 ORDER BY seq LIMIT ${PREREQ_SCAN}) c
+         CROSS JOIN sub_receipts r ON r.seq = c.seq`,
+      ).bind(from).all<{ seq: number; path: string }>()).results;
+      const maint = [this.db.prepare(
+        `DELETE FROM sub_prereq WHERE seq IN (SELECT p.seq FROM sub_prereq p CROSS JOIN sub_queue q ON q.seq = p.seq
+           WHERE q.state IN ('landed', 'rejected') LIMIT 1000)`,
+      )];
+      if (fresh.length) {
+        // (proofs only: the owner's filed-early rule is about proofs; prerequisiteOf also answers for reductions)
+        const rows = fresh.flatMap((x) => {
+          const pre = x.path.startsWith("proofs/") ? deps.prerequisiteOf(x.path) : null;
+          return pre ? [[Number(x.seq), pre]] : [];
+        });
+        if (rows.length) {
+          maint.push(this.db.prepare("INSERT OR IGNORE INTO sub_prereq (seq, pre) SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)").bind(JSON.stringify(rows)));
+        }
+        maint.push(this.db.prepare("UPDATE sub_meta SET v = ?1 WHERE k = 'prereq_seq' AND CAST(v AS INTEGER) < ?1").bind(Math.max(...fresh.map((x) => Number(x.seq)))));
       }
-      const last = Number(fresh.results[fresh.results.length - 1].seq);
-      stmts.push(this.db.prepare("UPDATE sub_meta SET v = ?1 WHERE k = 'prereq_seq' AND CAST(v AS INTEGER) < ?1").bind(last));
-      await this.db.batch(stmts);
+      await this.db.batch(maint);
+      if (main && main === snap.commit) {
+        // filed early, by the index of the job's own commit: queued, never claimed (a claim that lapsed may have pushed:
+        // the job credits that, "landed earlier"), no exemption. The candidates (e: materialized, by primary keys)...
+        const early = (await this.db.prepare(
+          `WITH e AS MATERIALIZED (SELECT q.seq, p.pre, r.submission, r.path FROM sub_prereq p CROSS JOIN sub_queue q ON q.seq = p.seq
+             CROSS JOIN sub_receipts r ON r.seq = q.seq CROSS JOIN main_files m ON m.path = p.pre
+             WHERE q.state = 'queued' AND ${sec("m.added_at")} > ${sec("r.received_at")})
+           SELECT e.seq FROM e WHERE NOT EXISTS (SELECT 1 FROM sub_claim_files cf WHERE cf.seq = e.seq)
+             AND NOT EXISTS (SELECT 1 FROM main_files mo WHERE mo.path = e.path)
+             AND NOT EXISTS (SELECT 1 FROM sub_receipts rs INDEXED BY sub_receipts_submission WHERE rs.submission = e.submission AND rs.path = e.pre)
+           ORDER BY e.seq LIMIT ${FILED_EARLY_MAX}`,
+        ).all<{ seq: number }>()).results.map((x) => Number(x.seq));
+        // ...then rejected in ONE transaction, every condition checked again in the write, guarded by the index's
+        // generation and commit (a sync or reset since: nothing changes), with their path claims and rows given up
+        const stmts = [];
+        for (let i = 0; i < early.length; i += FILED_EARLY_CHUNK) {
+          const chunk = JSON.stringify(early.slice(i, i + FILED_EARLY_CHUNK));
+          stmts.push(
+            this.db.prepare(
+              `UPDATE sub_queue SET state = 'rejected', claim = NULL, claim_until = NULL, updated_at = ?,
+                 reason = 'filed early: received before its prerequisite ' || (SELECT p.pre FROM sub_prereq p WHERE p.seq = sub_queue.seq)
+                   || ' was on main; send it again now that it is'
+               WHERE seq IN (SELECT value FROM json_each(?)) AND state = 'queued'
+                 AND NOT EXISTS (SELECT 1 FROM sub_claim_files cf WHERE cf.seq = sub_queue.seq)
+                 AND ${guard} AND EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND commit_sha = ?)
+                 AND EXISTS (SELECT 1 FROM sub_prereq p CROSS JOIN sub_receipts r ON r.seq = p.seq CROSS JOIN main_files m ON m.path = p.pre
+                   WHERE p.seq = sub_queue.seq AND ${sec("m.added_at")} > ${sec("r.received_at")}
+                     AND NOT EXISTS (SELECT 1 FROM main_files mo WHERE mo.path = r.path)
+                     AND NOT EXISTS (SELECT 1 FROM sub_receipts rs INDEXED BY sub_receipts_submission WHERE rs.submission = r.submission AND rs.path = p.pre))`,
+            ).bind(nowIso, chunk, gen, main),
+            this.db.prepare(
+              `DELETE FROM sub_taken WHERE seq IN (SELECT value FROM json_each(?1))
+                 AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_taken.seq AND q.state = 'rejected')`,
+            ).bind(chunk),
+            this.db.prepare(
+              `DELETE FROM sub_prereq WHERE seq IN (SELECT value FROM json_each(?1))
+                 AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_prereq.seq AND q.state = 'rejected')`,
+            ).bind(chunk),
+          );
+        }
+        if (stmts.length) {
+          const out = await this.db.batch(stmts);
+          let done = 0;
+          for (let i = 0; i < out.length; i += 3) done += changes(out[i]);
+          if (done < early.length) return null;   // the index (or a receipt) moved meanwhile: nothing held this claim
+        }
+      }
+      // the hold, only while a statement or reduction is outstanding or landed within the window (else none can wait)
+      const on = await this.db.prepare(
+        `SELECT EXISTS (SELECT 1 FROM sub_queue q INDEXED BY sub_queue_state CROSS JOIN sub_receipts r ON r.seq = q.seq
+             WHERE q.state IN ('queued', 'claimed') AND substr(r.path, 1, 11) IN ('statements/', 'reductions/'))
+           OR EXISTS (SELECT 1 FROM sub_queue q INDEXED BY sub_queue_landed CROSS JOIN sub_receipts r ON r.seq = q.seq
+             WHERE q.state = 'landed' AND q.landed_at > ? AND substr(r.path, 1, 11) IN ('statements/', 'reductions/')) AS x`,
+      ).bind(since).first<{ x: number }>();
+      return Number(on?.x) ? { since, gen } : null;
+    } catch {
+      return null;   // fail open: the claim goes on as without the rule
     }
-    // decided receipts need no row
-    await this.db.prepare(
-      `DELETE FROM sub_prereq WHERE seq IN (SELECT p.seq FROM sub_prereq p JOIN sub_queue q ON q.seq = p.seq
-         WHERE q.state IN ('landed', 'rejected') LIMIT 1000)`,
-    ).run();
-    // the main index: missing, stale, a sync in progress or unreadable, nothing more (fail open)
-    if (!(await deps.freshMainIndex(this, now, this.mainMaxAgeMs))) return "";
-    const sec = (x: string) => `CAST(strftime('%s', ${x}) AS INTEGER)`;
-    // (p: the proof's sub_prereq row, r its receipt, q its queue row)
-    const exempt = `(EXISTS (SELECT 1 FROM sub_receipts rs WHERE rs.submission = r.submission AND rs.path = p.pre)
-      OR EXISTS (SELECT 1 FROM main_files mo WHERE mo.path = r.path))`;
-    const early = await this.db.prepare(
-      `SELECT q.seq, p.pre FROM sub_prereq p JOIN sub_queue q ON q.seq = p.seq JOIN sub_receipts r ON r.seq = q.seq
-       JOIN main_files m ON m.path = p.pre
-       WHERE (q.state = 'queued' OR (q.state = 'claimed' AND q.claim_until < ?1)) AND ${sec("m.added_at")} > ${sec("r.received_at")}
-         AND NOT ${exempt} LIMIT 500`,
-    ).bind(nowIso).all<{ seq: number; pre: string }>();
-    for (const x of early.results) {
-      await this.db.batch([
-        this.db.prepare(
-          `UPDATE sub_queue SET state = 'rejected', reason = ?, claim = NULL, claim_until = NULL, updated_at = ?
-           WHERE seq = ? AND (state = 'queued' OR (state = 'claimed' AND claim_until < ?))`,
-        ).bind(`filed early: received before its prerequisite ${x.pre} was on main; send it again now that it is`, nowIso, x.seq, nowIso),
-        this.release(Number(x.seq)),
-      ]);
-    }
-    // held: its prerequisite not on main when it was received (as far as the index shows), and waiting at the site from
-    // another submission (outstanding, or landed after this proof was received: the index shows it at its next sync)
-    const since = new Date(now.getTime() - PREREQ_HOLD_MAX_HOURS * 3600_000).toISOString();
-    return `
-      AND NOT EXISTS (SELECT 1 FROM sub_prereq p WHERE p.seq = q.seq AND r.received_at > '${since}'
-        AND EXISTS (SELECT 1 FROM sub_receipts rp JOIN sub_queue qp ON qp.seq = rp.seq WHERE rp.path = p.pre AND qp.submission != q.submission
-              AND (qp.state IN ('queued', 'claimed') OR (qp.state = 'landed' AND qp.landed_at > r.received_at)))
-        AND NOT EXISTS (SELECT 1 FROM main_files m WHERE m.path = p.pre AND ${sec("m.added_at")} <= ${sec("r.received_at")})
-        AND NOT ${exempt})`;
   }
   /**
    * A rejected receipt gives its claim up (in the same transaction as the rejection): the same file sent again is a new
