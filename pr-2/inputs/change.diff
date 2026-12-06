@@ -1,0 +1,2471 @@
+diff --git a/.github/workflows/test.yml b/.github/workflows/test.yml
+index 90a5f840b..b9f5c23f6 100644
+--- a/.github/workflows/test.yml
++++ b/.github/workflows/test.yml
+@@ -86,6 +86,8 @@ jobs:
+         run: node --experimental-strip-types --no-warnings --test tests/submit.test.mjs
+       - name: The site's queue landed by the batch job (tools/site_batch.sh against a mock site)
+         run: bash tests/test_site_batch.sh
++      - name: The queue's purge, confirmed by the batch job on main as it fetched it (tools/site_batch.sh --main-sync)
++        run: bash tests/test_site_purge.sh
+       - name: The site's index of main (lib/mainindex.ts, tools/main_sync.py, the main_sync queue action)
+         run: node --experimental-strip-types --no-warnings --test tests/mainindex.test.mjs && bash tests/test_main_sync.sh
+       - name: The site's own lane in the batch job (tools/site_lane.sh, batch-pr.yml's site-<n> jobs)
+diff --git a/app/api/queue/route.ts b/app/api/queue/route.ts
+index 5478eb6f9..d58afb6d1 100644
+--- a/app/api/queue/route.ts
++++ b/app/api/queue/route.ts
+@@ -3,8 +3,9 @@ import { verifyWorkflowToken } from "@/lib/ghoidc";
+ import { getPrList } from "@/lib/submissions";
+ import { cachedJSON } from "@/lib/edgecache";
+ import { EARLIEST_TTL, PATH_SHAPE_RE, HANDLE_RE, QUEUE_BODY_MAX, earliestCacheKey, earliestView, parseCredits, parseResults, readLimited, restoreGate } from "@/lib/submitcore";
+-import { submitLive, submitRestoreGuard, submitStore } from "@/lib/submitenv";
+-import { mainStateAction, mainSyncAction } from "@/lib/mainindex";
++import { mainIndexMaxAgeMs, submitLive, submitLiveStrict, submitRestoreGuard, submitRestoreGuardStrict, submitSeqMark, submitStore } from "@/lib/submitenv";
++import { isShorter, mainStateAction, mainSyncAction, normLen } from "@/lib/mainindex";
++import { purgeCandidatesAction, purgeConfirmAction, purgeGate } from "@/lib/mainpurge";
+ 
+ /** A receipt is claimed only once the merger's list of open pull requests is this much newer than it: the batch job then
+  * sees every pull request opened before the receipt (the filing order between the two; the listing takes minutes). */
+@@ -58,6 +59,12 @@ async function get(req: Request) {
+  *          removed: [path], reset?, more?}: one chunk of a sync of the site's index of main from base (the
+  *          commit it records; null: a full load) to commit, at most MAIN_SYNC_MAX entries a call (more: further chunks
+  *          follow); {ok, result: ok|base_mismatch, state} (tools/site_batch.sh main_sync, tools/main_sync.py)
++ *   purge_candidates {paths?}: queued receipts the site's index of main says can no longer land, OFFERED to the job
++ *          (never rejected on the site's index alone): {ok, candidates: [{seq, path, gitBlob, normLen|null, reason}],
++ *          commit, cursor, scanned, bytes, skipped?} (lib/mainpurge.ts; tools/site_batch.sh --main-sync)
++ *   purge_confirm {commit, observedAt, confirmed: [{seq, path, reason, len?, mainLen?}]}: those the job confirmed on
++ *          main as it fetched it, rejected if still never claimed: {ok, rejected, already_on_main, not_shorter}
++ * (purge_*: nothing while the site is not live or its receipt log is being restored: skipped "closed")
+  */
+ async function post(req: Request) {
+   const store = submitStore();
+@@ -116,8 +123,20 @@ async function post(req: Request) {
+       const r = await mainSyncAction(store, b, now);
+       return json(r.body, r.status);
+     }
++    case "purge_candidates":
++    case "purge_confirm": {
++      // the queue's purge, job-confirmed (lib/mainpurge.ts): only while the site is live and its receipt log whole (a
++      // restored D1 shows receipts that landed after its snapshot as queued: never offered nor rejected), each read
++      // afresh (strict readers: unreadable is not absent); any doubt, nothing. Candidates only from an index observed at
++      // most 5 minutes ago (or MAIN_INDEX_MAX_AGE_MS if shorter)
++      const whole = purgeGate({ store, live: submitLiveStrict, guard: submitRestoreGuardStrict, seqMark: submitSeqMark, restoreGate });
++      const r = b.action === "purge_candidates"
++        ? await purgeCandidatesAction(store, b, now, { normLen, isShorter, maxAgeMs: mainIndexMaxAgeMs() }, whole)
++        : await purgeConfirmAction(store, b, now, { isShorter }, whole);
++      return json(r.body, r.status);
++    }
+     default:
+-      return json({ error: "bad_request", hint: "action: claim | renew | report | credit | owed | release | main_state | main_sync" }, 400);
++      return json({ error: "bad_request", hint: "action: claim | renew | report | credit | owed | release | main_state | main_sync | purge_candidates | purge_confirm" }, 400);
+   }
+ }
+ export const GET = guarded(get);
+diff --git a/app/api/submit/route.ts b/app/api/submit/route.ts
+index a9a972b3d..8ff425c7a 100644
+--- a/app/api/submit/route.ts
++++ b/app/api/submit/route.ts
+@@ -1,6 +1,7 @@
+ import { guarded, json } from "@/lib/desk";
+ import { acceptSubmission, PROTOCOL, readLimited, checkpointState, restoreGate, SUBMIT_BODY_MAX } from "@/lib/submitcore";
+-import { githubKeys, submitDbMaxBytes, submitLive, submitRestoreGuard, submitSeqMark, submitSiteBytesPerDay, submitStore } from "@/lib/submitenv";
++import { freshMainSnapshot, isShorter, MAIN_GEN_GUARD, normLen } from "@/lib/mainindex";
++import { githubKeys, mainIndexMaxAgeMs, submitDbMaxBytes, submitLive, submitRestoreGuard, submitSeqMark, submitSiteBytesPerDay, submitStore } from "@/lib/submitenv";
+ 
+ /**
+  * Submissions through the site: signed, checked at the door, stored, receipted (lib/submitcore.ts); while the site is
+@@ -44,8 +45,18 @@ async function post(req: Request) {
+   try { body = JSON.parse(text); } catch { return json({ error: "bad_request", hint: "the body must be JSON" }, 400); }
+   text = null;
+   if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "bad_request" }, 400);
+-  const out = await acceptSubmission(store, githubKeys, body as Record<string, unknown>, new Date(), {
++  const now = new Date();
++  const out = await acceptSubmission(store, githubKeys, body as Record<string, unknown>, now, {
+     live: await submitLive(), guard: await submitRestoreGuard(), siteBytesPerDay: submitSiteBytesPerDay(), dbMaxBytes: submitDbMaxBytes(), seqMark: submitSeqMark,
++    // main as the batch job last synced it (lib/mainindex.ts): files already there that cannot land are refused at the
++    // door (already_on_main, not_shorter), each attempt on ONE snapshot of the index (its commit, generation and these
++    // paths' rows read together); no index, a sync in progress, or one older than MAIN_INDEX_MAX_AGE_MS (the Worker
++    // variable overrides it): nothing refused for that. The commit checks the snapshot's generation (MAIN_GEN_GUARD) in
++    // its transaction whenever it records such a refusal
++    main: async (paths: string[]) => {
++      const snap = await freshMainSnapshot(store, paths, now, mainIndexMaxAgeMs());
++      return snap ? { commit: snap.commit, gen: snap.gen, files: snap.files, normLen, isShorter, guard: MAIN_GEN_GUARD } : null;
++    },
+   });
+   const { status, ...rest } = out;
+   return json(rest, status);
+diff --git a/lib/mainpurge.ts b/lib/mainpurge.ts
+new file mode 100644
+index 000000000..15a3a004f
+--- /dev/null
++++ b/lib/mainpurge.ts
+@@ -0,0 +1,132 @@
++/**
++ * The queue's purge, JOB-CONFIRMED: queued receipts that can no longer land (their path on main, a proof not shorter
++ * than main's) rejected before any claim, so they cost no claim slot and none of the batch job's checks. The site never
++ * rejects a receipt on its own copy of main (main_files, lib/mainindex.ts): that copy may lag main (an upstream revert or
++ * a lengthened proof leaves no trace in it until the next sync). Instead, two calls of the batch job (tools/site_batch.sh
++ * --main-sync, in the background, never in a claim's way), POST /api/queue:
++ *   purge_candidates {paths?}: the site OFFERS a bounded list of candidates from its copy of main (lib/submitstore.ts
++ *     purgeCandidates: seq, path, gitBlob, the candidate's normLen for a proof that differs, the reason it guesses);
++ *   purge_confirm {commit, observedAt, confirmed: [{seq, path, reason, len?, mainLen?}]}: the job sends back those it
++ *     CONFIRMED against main as it fetched it itself after the offer (commit, fetched at observedAt): the path on that
++ *     tree with the same blob, or a statement or reduction there (already_on_main), or a proof there that the candidate
++ *     is not shorter than (not_shorter: main's length measured by the job with tools/prooflen.py, the shortest-proof
++ *     rule). The site rejects each only if it is still as it was offered (queued, never claimed: purgeConfirm).
++ * That is the batch job's own judgement on its own fetched main, the one it makes on every file it claims; anything it
++ * cannot confirm (its fetch failed, a blob it cannot read) is not purged, and stays queued for a claim to decide.
++ *
++ * Only while the site is live and its receipt log whole (`gate`: the live switch, the restore guard open, D1's last
++ * receipt at or past the high-water mark, each read afresh by a strict reader that tells "read, absent" from "could not
++ * be read": submitLiveStrict, submitRestoreGuardStrict, submitSeqMark.strictFloor): after a restore of D1, receipts that
++ * landed after the snapshot read as queued again (their own bytes on main), and must be left to the batch job's "landed
++ * earlier". A gate that is closed, or that cannot be read: nothing offered, nothing rejected.
++ *
++ * Candidates only from a recent copy (at most PURGE_MAX_AGE_MS old, or the operator's MAIN_INDEX_MAX_AGE_MS if shorter),
++ * and only receipts received by the time main was observed; a confirmation only of receipts received by the job's own
++ * observation of main. FAIL OPEN everywhere: a call that fails leaves the queue as it was.
++ */
++import type { PurgeConfirmItem, QueueStore, RestoreGuard, SeqMark, SubmitStore } from "@/lib/submitcore";
++
++/** At most this many candidates offered (and confirmations taken) a call, this many receipts examined (paths and window
++ * together), this many bytes of proof bodies a call and this many a read (D1; the Worker's memory). */
++export const PURGE_LIMIT = 200, PURGE_SCAN = 2000, PURGE_MAX_BYTES = 8_000_000, PURGE_BATCH_BYTES = 2_000_000;
++/** At most this many paths a purge_candidates call names (the job's last sync's added paths). */
++export const PURGE_PATHS_MAX = 500;
++/** The oldest copy of main (from its observation) the site offers candidates from. */
++export const PURGE_MAX_AGE_MS = 5 * 60_000;
++/** The purge's freshness: PURGE_MAX_AGE_MS, or the operator's MAIN_INDEX_MAX_AGE_MS (lib/submitenv.ts) when shorter. */
++export function purgeMaxAgeMs(override?: number): number {
++  return typeof override === "number" && Number.isFinite(override) && override > 0 ? Math.min(override, PURGE_MAX_AGE_MS) : PURGE_MAX_AGE_MS;
++}
++const PATH_RE = /^(proofs|reductions|statements)\/[A-Za-z0-9_.'-]+\.lean$/;
++type Rule = { normLen: (src: string) => number; isShorter: (cur: number, next: number) => boolean; maxAgeMs?: number };
++type Answer = { status: number; body: Record<string, unknown> };
++const errorOf = (e: unknown) => String(e instanceof Error ? e.message : e).slice(0, 200);
++
++/** purge_candidates {paths?}: {ok, candidates, commit, scanned, cursor, bytes, skipped?}; the gate closed: skipped "closed". */
++export async function purgeCandidatesAction(
++  store: QueueStore, b: Record<string, unknown>, now: Date, rule: Rule, gate: () => Promise<boolean> = async () => false,
++): Promise<Answer> {
++  const paths = b.paths ?? [];
++  if (!Array.isArray(paths) || paths.length > PURGE_PATHS_MAX || !paths.every((p) => typeof p === "string" && PATH_RE.test(p))) {
++    return { status: 400, body: { error: "bad_request", hint: `paths: at most ${PURGE_PATHS_MAX} paths of statements/, reductions/ or proofs/` } };
++  }
++  if (!store.purgeCandidates || !store.purgeConfirm) return { status: 200, body: { ok: true, candidates: [], skipped: "unsupported" } };
++  try { if (!(await gate())) return { status: 200, body: { ok: true, candidates: [], skipped: "closed" } }; } catch { return { status: 200, body: { ok: true, candidates: [], skipped: "closed" } }; }
++  try {
++    const r = await store.purgeCandidates(now, {
++      normLen: rule.normLen, shorter: rule.isShorter, paths: paths as string[],
++      limit: PURGE_LIMIT, scan: PURGE_SCAN, maxBytes: PURGE_MAX_BYTES, batchBytes: PURGE_BATCH_BYTES, maxAgeMs: purgeMaxAgeMs(rule.maxAgeMs),
++    });
++    return { status: 200, body: { ok: true, ...r } };
++  } catch (e) {
++    return { status: 200, body: { ok: true, candidates: [], skipped: "failed", error: errorOf(e) } };
++  }
++}
++
++/**
++ * The confirmations, as the job sends them: each {seq, path, reason}, and for not_shorter both lengths (whole numbers)
++ * with the candidate's not shorter than main's (isShorter: the rule the job applied). Anything malformed: null.
++ */
++export function parseConfirmed(v: unknown, isShorter: Rule["isShorter"]): PurgeConfirmItem[] | null {
++  if (!Array.isArray(v) || v.length > PURGE_LIMIT) return null;
++  const out: PurgeConfirmItem[] = [];
++  const seen = new Set<number>();
++  const len = (x: unknown) => Number.isSafeInteger(x) && (x as number) >= 0;
++  for (const x of v as Record<string, unknown>[]) {
++    if (!x || typeof x !== "object" || !Number.isSafeInteger(x.seq) || (x.seq as number) <= 0 || seen.has(x.seq as number)) return null;
++    if (typeof x.path !== "string" || !PATH_RE.test(x.path)) return null;
++    if (x.reason === "already_on_main") out.push({ seq: x.seq as number, path: x.path, reason: "already_on_main" });
++    else if (x.reason === "not_shorter" && x.path.startsWith("proofs/") && len(x.len) && len(x.mainLen) && !isShorter(x.mainLen as number, x.len as number)) {
++      out.push({ seq: x.seq as number, path: x.path, reason: "not_shorter", len: x.len as number, mainLen: x.mainLen as number });
++    } else return null;
++    seen.add(x.seq as number);
++  }
++  return out;
++}
++
++/** purge_confirm {commit, observedAt, confirmed}: {ok, rejected, already_on_main, not_shorter}; the gate closed: skipped. */
++export async function purgeConfirmAction(
++  store: QueueStore, b: Record<string, unknown>, now: Date, rule: Pick<Rule, "isShorter">, gate: () => Promise<boolean> = async () => false,
++): Promise<Answer> {
++  const items = parseConfirmed(b.confirmed, rule.isShorter);
++  const observed = typeof b.observedAt === "string" ? Date.parse(b.observedAt) : NaN;
++  if (typeof b.commit !== "string" || !/^[0-9a-f]{40}$/.test(b.commit) || !Number.isFinite(observed) || !items) {
++    return { status: 400, body: { error: "bad_request", hint: `commit (40 hex), observedAt (ISO time), confirmed: at most ${PURGE_LIMIT} [{seq, path, reason: already_on_main | not_shorter, len?, mainLen?}]` } };
++  }
++  const none = (skipped: string, extra: Record<string, unknown> = {}) => ({ status: 200, body: { ok: true, rejected: [], already_on_main: 0, not_shorter: 0, skipped, ...extra } });
++  if (!store.purgeConfirm) return none("unsupported");
++  try { if (!(await gate())) return none("closed"); } catch { return none("closed"); }
++  try {
++    const r = await store.purgeConfirm(now, { commit: b.commit, observedAt: new Date(observed).toISOString(), items });
++    return { status: 200, body: { ok: true, ...r } };
++  } catch (e) {
++    return none("failed", { error: errorOf(e) });
++  }
++}
++
++/**
++ * The purge's gate (the route's, injected): true only when the live switch reads true, the restore guard reads open
++ * (lib/submitcore.ts restoreGate answers null; an unreadable guard is closed) and D1's last receipt is at or past the
++ * receipt log's high-water mark. Strict readers only (lib/submitenv.ts submitLiveStrict, submitRestoreGuardStrict,
++ * submitSeqMark.strictFloor): each answers what KV holds now, null when it cannot be read; a reader that answers null,
++ * anything but a whole number for the mark, a mark without strictFloor, or a read that throws: false.
++ */
++export function purgeGate(d: {
++  store: Pick<SubmitStore, "head" | "receiptHash">; live: () => Promise<boolean | null>; guard: () => Promise<RestoreGuard>; seqMark: SeqMark;
++  restoreGate: (store: Pick<SubmitStore, "head" | "receiptHash">, guard?: RestoreGuard) => Promise<unknown>;
++}): () => Promise<boolean> {
++  return async () => {
++    try {
++      if ((await d.live()) !== true) return false;
++      const guard = await d.guard();
++      if (!guard || guard.unreadable) return false;
++      if (await d.restoreGate(d.store, guard)) return false;
++      if (typeof d.seqMark.strictFloor !== "function") return false;
++      const floor = await d.seqMark.strictFloor();
++      if (typeof floor !== "number" || !Number.isSafeInteger(floor) || floor < 0) return false;
++      return !(floor && (await d.store.head()).seq < floor);
++    } catch {
++      return false;
++    }
++  };
++}
+diff --git a/lib/submitcore.ts b/lib/submitcore.ts
+index 4b5b287ae..cd33d98eb 100644
+--- a/lib/submitcore.ts
++++ b/lib/submitcore.ts
+@@ -296,7 +296,9 @@ export function githubKeyLookup(kv: () => KeyKV | null, fetchFn: typeof fetch =
+  * guard, not a dependency.
+  */
+ export type SeqMarkKV = { get(k: string, t: "json"): Promise<unknown>; put(k: string, v: string): Promise<void> };
+-export type SeqMark = { floor(): Promise<number>; seen(seq: number): Promise<void> };
++/** strictFloor: the mark read from KV now (no copy kept from an earlier read, no fallback): null when KV cannot be read,
++ * 0 only when it was read and holds none (the queue's purge, lib/mainpurge.ts purgeGate: any doubt, no purge). */
++export type SeqMark = { floor(): Promise<number>; seen(seq: number): Promise<void>; strictFloor?(): Promise<number | null> };
+ export const SEQ_MARK_KEY = "submit:seqmark:v1";
+ export function kvSeqMark(
+   kv: () => SeqMarkKV | null, every = 1, clock: () => number = Date.now, log: (msg: string) => void = (m) => console.warn(m),
+@@ -314,6 +316,10 @@ export function kvSeqMark(
+   };
+   return {
+     async floor() { return Math.max(await read(), seenMax); },
++    async strictFloor() {
++      if (!kv()) return seenMax;   // (no binding: no mark can have been written)
++      try { return Math.max(await fetchMark(), seenMax); } catch { return null; }
++    },
+     async seen(seq: number) {
+       if (!Number.isSafeInteger(seq) || seq <= 0) return;
+       seenMax = Math.max(seenMax, seq);
+@@ -392,8 +398,16 @@ export interface SubmitStore extends Partial<MainIndexReader> {
+    * one of the files meanwhile, "quota" when the limits are reached, "replay" when this nonce was used, "lost" when the
+    * reservation is no longer this request's.
+    */
+-  commit(sub: SubmissionRow, nonce: string, receipts: Receipt[], limits: CommitLimits, blobs: Blob[], hold: Hold): Promise<"ok" | "conflict" | "replay" | "quota" | "lost">;
++  commit(sub: SubmissionRow, nonce: string, receipts: Receipt[], limits: CommitLimits, blobs: Blob[], hold: Hold, main?: MainGuard): Promise<CommitResult>;
+ }
++/**
++ * `main` (when the submission's answer carries on-main refusals, receipt()): the index generation they were decided on
++ * and lib/mainindex.ts MAIN_GEN_GUARD (one positional parameter, the generation); checked inside the commit's
++ * transaction, which writes nothing and answers "main_moved" when the index is no longer that generation (a sync
++ * published or began since the snapshot).
++ */
++export type MainGuard = { gen: number; guard: string };
++export type CommitResult = "ok" | "conflict" | "replay" | "quota" | "lost" | "main_moved";
+ export type CommitLimits = { sinceHour: string; sinceDay: string; perHour: number; perDay: number };
+ /** A request's reservation: its submission id, and a token of this request alone. */
+ export type Hold = { key: string; token: string };
+@@ -406,7 +420,7 @@ export type ReserveResult = "ok" | "hour" | "handle_bytes" | "site_bytes" | "db_
+ export type KeyLookup = (handle: string, fresh: boolean) => Promise<Uint8Array[] | null>;
+ export type SubmitResult =
+   | { ok: true; status: 200; mode: "shadow" | "live"; submission: string; receipts: { seq: number; path: string; sha256: string; entryHash: string }[];
+-      rejected: SubmissionRow["rejected"] }
++      rejected: SubmissionRow["rejected"]; mainCommit?: string }
+   | { ok: false; status: number; error: string; hint?: string };
+ 
+ const fail = (status: number, error: string, hint?: string): SubmitResult => ({ ok: false, status, error, hint });
+@@ -490,6 +504,29 @@ export function restoreGuardReader(kv: () => GuardKV | null, vars: () => { close
+     return parseRestoreGuard({ closed: mem!.closed, checkpoint: mem!.checkpoint }, vars());
+   };
+ }
++/**
++ * The guard read from KV now, for the queue's purge (lib/mainpurge.ts purgeGate): no copy kept from an earlier read and
++ * no stale fallback; KV that cannot be read is `unreadable` (closed). Absent keys (read, none) are an open guard.
++ */
++export async function restoreGuardStrict(kv: GuardKV | null, vars: { closed?: unknown; checkpoint?: unknown } = {}): Promise<RestoreGuard> {
++  try {
++    const [closed, checkpoint] = kv ? await Promise.all([kv.get(GUARD_KEYS.closed, "text"), kv.get(GUARD_KEYS.checkpoint, "text")]) : [null, null];
++    return parseRestoreGuard({ closed: closed ?? null, checkpoint: checkpoint ?? null }, vars);
++  } catch {
++    return { ...parseRestoreGuard({}, vars), closed: true, unreadable: `KV ${GUARD_KEYS.closed} and ${GUARD_KEYS.checkpoint} could not be read` };
++  }
++}
++/** The live switch's KV key (lib/submitenv.ts submitLive). */
++export const LIVE_KEY = "submit:live:v1";
++/**
++ * The live switch read now, for the queue's purge (lib/mainpurge.ts purgeGate): the Worker variable ("1"/"0") wins; else
++ * KV's key read afresh (no copy kept): true or false when read (absent: false), null when KV cannot be read.
++ */
++export async function liveStrict(kv: { get(k: string, t: "json"): Promise<unknown> } | null, variable?: unknown): Promise<boolean | null> {
++  if (variable === "1" || variable === "0") return variable === "1";
++  if (!kv) return false;
++  try { return ((await kv.get(LIVE_KEY, "json")) as { live?: unknown } | null)?.live === true; } catch { return null; }
++}
+ /** Where the log stands against a checkpoint: it holds that receipt (number and hash), is behind it, or has another
+  * receipt under that number (refilled from another chain). Two reads by primary key. */
+ export async function checkpointState(store: Pick<SubmitStore, "head" | "receiptHash">, cp: { seq: number; hash: string }): Promise<"holds" | "behind" | "diverged"> {
+@@ -510,11 +547,76 @@ export async function restoreGate(store: Pick<SubmitStore, "head" | "receiptHash
+   return null;
+ }
+ 
++/**
++ * What the site knows of main, for the door (app/api/submit builds it from ONE consistent read of the index,
++ * lib/mainindex.ts store.mainSnapshot: the commit, its generation and the files of the paths asked about). `files`
++ * holds, for those paths that are on main, the blob there and its length for the shortest-proof rule (normLen,
++ * tools/prooflen.py; null when unknown); `normLen` measures a submitted file the same way and `isShorter` is the rule
++ * itself (both lib/mainindex.ts, passed in: this module imports no values). The view is null (and nothing is refused
++ * for being on main) when there is no index, a sync is in progress, or it is older than MAIN_INDEX_MAX_AGE_MS: the door
++ * refuses only what it is sure of, and the batch job keeps every one of its own checks.
++ */
++export type MainView = {
++  /** The commit of main the index describes (answered as mainCommit: the client checks it against main as it is now). */
++  commit: string;
++  gen: number;
++  files: Map<string, { blob: string; normLen: number | null }>;
++  normLen(src: string): number;
++  /** lib/mainindex.ts isShorter (tools/prooflen.py shorter): a proof of length `next` replaces one of length `cur`. */
++  isShorter(cur: number, next: number): boolean;
++  /** lib/mainindex.ts MAIN_GEN_GUARD: the commit's check that the index is still generation `gen` (store.commit's
++   * `main`). A view without it refuses nothing (a refusal is only recorded on the generation it was decided on). */
++  guard?: string;
++};
++/** The door's reader of main: one snapshot for these paths (null: no usable index). */
++export type MainReader = (paths: string[]) => Promise<MainView | null>;
++/** The reasons a file on main cannot land, at the door (onMainRefusals) and in the queue's purge after a main sync
++ * (lib/submitstore.ts purgeCandidates, confirmed by the batch job: purgeConfirm): the same two codes, the batch job's "already on main" and "already proved". */
++export type OnMainReason = "already_on_main" | "not_shorter";
++/**
++ * The files of a submission that cannot land because their path is on main (as ONE snapshot of the index says), each
++ * with its reason, the batch job's own rules (tools/site_batch.sh "already on main", tools/batch_check.sh "already
++ * proved"):
++ * - already_on_main: the same bytes are on main at that path; or a statement or reduction is there (only a proof can be
++ *   replaced: a different statements/ or reductions/ file at that path is "already on main (a different version)");
++ * - not_shorter: a proof is there and this one is not at least 5% and 20 characters shorter (normLen, isShorter).
++ * A shorter proof is let through (the batch job checks and lands it as a replacement). Fail-open: no view, a view that
++ * cannot be read, a path the index does not list, a proof on main whose length is unknown: nothing is refused.
++ * `commit`: the index commit the refusals were decided on (null: none); `guard`: its generation and MAIN_GEN_GUARD, for
++ * store.commit's `main` (null: none). `lens` caches the submitted files' normLen (pure: kept across receipt()'s
++ * attempts, unlike the snapshot, which is read again on each).
++ */
++export async function onMainRefusals(
++  main: MainReader | undefined, files: { path: string; gitBlob: string; content: string }[], lens: Map<string, number> = new Map(),
++): Promise<{ refusals: Map<string, OnMainReason>; commit: string | null; guard: MainGuard | null }> {
++  const out = new Map<string, OnMainReason>();
++  if (!main || !files.length) return { refusals: out, commit: null, guard: null };
++  try {
++    const view = await main([...new Set(files.map((f) => f.path))]);
++    if (!view || typeof view.commit !== "string" || !view.commit) return { refusals: out, commit: null, guard: null };
++    // (no generation guard, or no generation: the refusals could not be checked in the commit's transaction)
++    if (typeof view.guard !== "string" || !view.guard || !Number.isSafeInteger(view.gen)) return { refusals: out, commit: null, guard: null };
++    for (const f of files) {
++      const m = view.files.get(f.path);
++      if (!m) continue;
++      if (m.blob === f.gitBlob || !f.path.startsWith("proofs/")) { out.set(f.path, "already_on_main"); continue; }
++      if (typeof m.normLen !== "number" || !Number.isFinite(m.normLen)) continue;
++      const key = `${f.gitBlob} ${f.path}`;
++      let mine = lens.get(key);
++      if (mine === undefined) { mine = view.normLen(f.content); lens.set(key, mine); }
++      if (!view.isShorter(m.normLen, mine)) out.set(f.path, "not_shorter");
++    }
++    return { refusals: out, commit: out.size ? view.commit : null, guard: out.size ? { gen: view.gen, guard: view.guard } : null };
++  } catch {
++    return { refusals: new Map(), commit: null, guard: null };   // the index could not be read: as without one
++  }
++}
++
+ /** Everything the door checks, then the receipts. `files` maps each path to its content (UTF-8 text). */
+ export async function acceptSubmission(
+   store: SubmitStore, keys: KeyLookup,
+   body: { manifest?: unknown; signature?: unknown; files?: unknown }, now = new Date(),
+-  opts: { live?: boolean; guard?: RestoreGuard; siteBytesPerDay?: number; dbMaxBytes?: number; seqMark?: SeqMark } = {},
++  opts: { live?: boolean; guard?: RestoreGuard; siteBytesPerDay?: number; dbMaxBytes?: number; seqMark?: SeqMark; main?: MainReader } = {},
+ ): Promise<SubmitResult> {
+   // live (phase 2, the site's switch): the receipted files are queued for the batch job, which checks and lands them and
+   // credits their authors; shadow: receipted only (the sender's pull request does the rest)
+@@ -599,7 +701,7 @@ export async function acceptSubmission(
+   if (reserved === "in_progress") return fail(409, "in_progress", "another request with this nonce is being received; wait for its answer (a new manifest needs a new nonce)");
+   let committed = false;
+   try {
+-    const out = await receipt(store, m, body.manifest, body.signature, sig, blobs, id, hold, mode, now, opts.guard, opts.seqMark);
++    const out = await receipt(store, m, body.manifest, body.signature, sig, blobs, id, hold, mode, now, opts.guard, opts.seqMark, opts.main);
+     committed = out.ok;
+     return out;
+   } finally {
+@@ -610,7 +712,7 @@ export async function acceptSubmission(
+ 
+ async function receipt(
+   store: SubmitStore, m: Manifest, manifest: string, signature: string, sig: SshSig, blobs: Blob[], id: string, hold: Hold,
+-  mode: "shadow" | "live", now: Date, guard?: RestoreGuard, seqMark?: SeqMark,
++  mode: "shadow" | "live", now: Date, guard?: RestoreGuard, seqMark?: SeqMark, main?: MainReader,
+ ): Promise<SubmitResult> {
+   // first come, first receipted: a file (the same bytes at the same path) with a live receipt still queued or landed is
+   // taken. Decided again on every attempt, and the claims are written in the same transaction as the receipts, so two
+@@ -621,13 +723,28 @@ async function receipt(
+     sinceHour: new Date(now.getTime() - 3600_000).toISOString(), sinceDay: new Date(now.getTime() - 86_400_000).toISOString(),
+     perHour: LIMITS.submissionsPerHour, perDay: LIMITS.filesPerDay,
+   };
++  const lens = new Map<string, number>();
++  let mainMoved = 0;
+   for (let attempt = 0; attempt < 6; attempt++) {
++    // files whose path is on main and that cannot replace what is there: refused here, not queued for a claim that can
++    // only reject them. Read again on every attempt (one snapshot of the index each: its commit, generation and these
++    // paths' rows together), so a refusal never rests on an index that a sync replaced while this request retried; and
++    // the commit checks that generation in its own transaction (main_moved: the index changed after the snapshot, before
++    // the commit). Once again on a fresh snapshot; if the index moves again, the files are taken without the index's
++    // refusals (the batch job decides them, as before)
++    const reader = mainMoved >= 2 ? undefined : main;
++    const { refusals: onMain, commit: mainCommit, guard: mainGuard } = await onMainRefusals(reader, m.files.map((f, i) => ({ path: f.path, gitBlob: f.gitBlob, content: blobs[i].content })), lens);
+     const firsts = await store.firstReceipts(m.files.map((f) => ({ sha256: f.sha256, path: f.path })), { handle: m.handle, live: mode === "live" });
+     const rejected: SubmissionRow["rejected"] = [];
+     const fresh: { f: ManifestFile; blob: Blob }[] = [];
+     m.files.forEach((f, i) => {
+       const first = firsts.get(`${f.sha256} ${f.path}`);
+-      if (!first) fresh.push({ f, blob: blobs[i] });
++      const dead = onMain.get(f.path);
++      // on main (onMainRefusals): a file that cannot land is not receipted. A receipt of these bytes that is the
++      // sender's own or landed keeps its answer (it names that receipt); one only queued is no reason to wait: this
++      // copy cannot land whatever becomes of that receipt
++      if (dead && (!first || (first.handle.toLowerCase() !== m.handle.toLowerCase() && !first.landed))) rejected.push({ path: f.path, reason: dead });
++      else if (!first) fresh.push({ f, blob: blobs[i] });
+       else if (first.handle.toLowerCase() === m.handle.toLowerCase()) rejected.push({ path: f.path, reason: "already_received", receipt: first.seq });
+       // another author's: landed, the file is theirs for good; only queued, it may still be rejected (filed early, a
+       // missing statement...), which frees the file: then this sender's copy is receivable, so the client keeps it and
+@@ -662,7 +779,10 @@ async function receipt(
+       receipts.push(r);
+       prev = { seq: r.seq, hash: r.entryHash };
+     }
+-    const out = await store.commit(row, m.nonce, receipts, limits, fresh.map((x) => x.blob), hold);
++    // (the generation guard only when this answer records an on-main refusal: nothing else rests on the index)
++    const onMainRefused = rejected.some((x) => x.reason === "already_on_main" || x.reason === "not_shorter");
++    const out = await store.commit(row, m.nonce, receipts, limits, fresh.map((x) => x.blob), hold, onMainRefused && mainGuard ? mainGuard : undefined);
++    if (out === "main_moved") { mainMoved++; continue; }   // nothing stored: decided again on a fresh snapshot
+     if (out === "lost") return fail(503, "busy", "the receipt log is busy; send again (nothing was received)");
+     if (out === "ok" && receipts.length) { try { await seqMark?.seen(prev.seq); } catch { /* a guard only */ } }
+     if (out === "replay") return fail(409, "replay", "this manifest was received already");
+@@ -672,7 +792,10 @@ async function receipt(
+       // rejection releases the receipt's claim (lib/submitstore.ts report), so a resend never keeps the old place in the
+       // filing order. Rejections that were not the author's doing are not rejections: the batch job defers those, and
+       // they keep their receipt and their place.)
+-      return { ok: true, status: 200, mode, submission: id, receipts: receipts.map((r) => ({ seq: r.seq, path: r.path, sha256: r.sha256, entryHash: r.entryHash })), rejected };
++      // mainCommit: the commit of main the on-main refusals were decided on (the client sends such a file by pull request
++      // instead when main has moved past it and no longer has the file, or no longer has a proof it is not shorter than)
++      const onMainCommit = mainCommit && onMainRefused ? { mainCommit } : {};
++      return { ok: true, status: 200, mode, submission: id, receipts: receipts.map((r) => ({ seq: r.seq, path: r.path, sha256: r.sha256, entryHash: r.entryHash })), rejected, ...onMainCommit };
+     }
+     await new Promise((res) => setTimeout(res, 20 + Math.random() * 80 * (attempt + 1)));
+   }
+@@ -769,7 +892,30 @@ export interface QueueStore {
+   owed(now: Date, limit: number): Promise<CreditReceipt[]>;
+   receiptForCredit(seq: number): Promise<CreditReceipt | null>;
+   counts(): Promise<Record<string, number>>;
++  /**
++   * The queue's purge, JOB-CONFIRMED (lib/mainpurge.ts; app/api/queue purge_candidates / purge_confirm): the site only
++   * OFFERS candidates its copy of main says can no longer land (purgeCandidates: bounded, nothing written but the
++   * sweep's cursor); the batch job judges each against main as it fetched it itself, as it judges a claimed file, and
++   * sends back those it confirms (purgeConfirm), which are rejected only if still never claimed (lib/submitstore.ts).
++   */
++  purgeCandidates?(now: Date, o: {
++    normLen: (src: string) => number; shorter: (cur: number, next: number) => boolean;
++    paths?: string[]; limit?: number; scan?: number; maxBytes?: number; batchBytes?: number; maxAgeMs?: number;
++  }): Promise<PurgeOffer>;
++  purgeConfirm?(now: Date, o: { commit: string; observedAt: string; items: PurgeConfirmItem[] }): Promise<PurgeConfirmResult>;
+ }
++/**
++ * A purge candidate as offered to the batch job: the receipt, its path and git blob, its reason on the site's copy of
++ * main (a guess the job never takes on trust) and, for a proof that differs from that copy's, its length for the
++ * shortest-proof rule (normLen, tools/prooflen.py's measure, from the bytes the site holds; null otherwise).
++ */
++export type PurgeCandidate = { seq: number; path: string; gitBlob: string; normLen: number | null; reason: OnMainReason };
++/** cursor: the sweep's next start (null: not read); bytes: the proof bodies read; skipped: no_index (no usable index). */
++export type PurgeOffer = { candidates: PurgeCandidate[]; commit: string | null; scanned: number; cursor: number | null; bytes: number; skipped?: string };
++/** A receipt the batch job confirmed on its own main (commit): already_on_main, or not_shorter with both lengths
++ * (len: the candidate's, as offered; mainLen: main's proof, measured by the job with tools/prooflen.py). */
++export type PurgeConfirmItem = { seq: number; path: string; reason: OnMainReason; len?: number; mainLen?: number };
++export type PurgeConfirmResult = { rejected: { seq: number; reason: OnMainReason }[]; already_on_main: number; not_shorter: number };
+ /**
+  * GET /api/queue?view=earliest: for each file, the earliest receipt not yet landed or rejected from another author (the
+  * filing order the batch jobs keep); without an author (by=), the earliest and, as "other", the earliest from a handle
+@@ -852,7 +998,7 @@ export const PROTOCOL = {
+   sign: `ssh-keygen -Y sign -f <a key on https://github.com/<handle>.keys> -n ${NAMESPACE} manifest  (Ed25519, ECDSA or RSA with SHA-2; not sk- security keys)`,
+   post: "POST /api/submit with JSON {manifest, signature (the armored text), files: {<path>: <UTF-8 content>}}",
+   receipts: "GET /api/receipts?after=<seq>&limit=<n>: each receipt's line and SHA-256; each line names the hash before it",
+-  rejected: "files not receipted, each with a reason: already_received (your own live receipt of these bytes at this path, queued or landed); identical_to_an_earlier_receipt (another author's, landed: taken for good); identical_to_a_queued_receipt (another author's, still queued: not taken yet; send it again later, and it is receipted if theirs is rejected)",
++  rejected: "files not receipted, each with a reason: already_received (your own live receipt of these bytes at this path, queued or landed); identical_to_an_earlier_receipt (another author's, landed: taken for good); identical_to_a_queued_receipt (another author's, still queued: not taken yet; send it again later, and it is receipted if theirs is rejected); already_on_main (main has this path, as the site's copy of main's index says: these same bytes, or a statement or reduction, which is never replaced; take another problem); not_shorter (main has a proof at this path and yours is not at least 5% and 20 characters shorter, comments and spaces not counted, tools/prooflen.py: the batch job's shortest-proof rule; take another problem). Only refused when the site's index of main is recent; otherwise the batch job decides, as before. With either of these two, the answer carries mainCommit: the commit of main they were decided on (if main has moved past it and no longer has the file, or a shorter proof of yours than main's now, send it by pull request). Both are advisory: nothing is stored for them, and tools/oma.sh drops such a file only when upstream main, fetched after this answer, confirms it",
+   status: "GET /api/submissions/<id> (or /r/<seq>): the signed manifest and its signature (check them with ssh-keygen -Y verify; the SHA-256 of the signature's decoded bytes is each receipt's sig digest) and each receipt's state once live: queued, landed (with the commit on main) or rejected (with the reason)",
+   limits: { ...LIMITS, bodyBytes: SUBMIT_BODY_MAX },
+   paths: PATH_RE.source,
+diff --git a/lib/submitenv.ts b/lib/submitenv.ts
+index 6a618494a..42fb8ecc5 100644
+--- a/lib/submitenv.ts
++++ b/lib/submitenv.ts
+@@ -1,7 +1,8 @@
+ import "server-only";
+ import { env } from "cloudflare:workers";
+-import { githubKeyLookup, kvSeqMark, LIMITS, restoreGuardReader, type GuardKV, type KeyKV, type RestoreGuard, type SeqMark, type SeqMarkKV } from "@/lib/submitcore";
++import { githubKeyLookup, kvSeqMark, LIMITS, liveStrict, restoreGuardReader, restoreGuardStrict, type GuardKV, type KeyKV, type RestoreGuard, type SeqMark, type SeqMarkKV } from "@/lib/submitcore";
+ import { D1SubmitStore, type D1Like } from "@/lib/submitstore";
++import { MAIN_INDEX_MAX_AGE_MS } from "@/lib/mainindex";
+ 
+ /**
+  * Bindings for submissions through the site. The D1 database is optional: without the SUBMISSIONS binding the
+@@ -36,6 +37,14 @@ export async function submitLive(): Promise<boolean> {
+   liveMem = { at: Date.now(), live };
+   return live;
+ }
++/**
++ * The live switch as the queue's purge reads it (lib/mainpurge.ts purgeGate): SUBMIT_LIVE, else KV read now, with no
++ * copy kept and no fallback (lib/submitcore.ts liveStrict): null when it cannot be read. Without the D1 binding: false.
++ */
++export async function submitLiveStrict(): Promise<boolean | null> {
++  if (!submitStore()) return false;
++  return liveStrict(kv(), (env as unknown as { SUBMIT_LIVE?: string }).SUBMIT_LIVE);
++}
+ /**
+  * The restore guard (lib/submitcore.ts restoreGuardReader; docs/site-submissions.md): the KV keys submit:closed:v1
+  * ({"closed": true}: no receipt, shadow or live, and no claim) and submit:checkpoint:v1 ({"seq": n, "hash": "..."}: no
+@@ -52,6 +61,11 @@ const readGuard = restoreGuardReader(
+ export function submitRestoreGuard(): Promise<RestoreGuard> {
+   return readGuard();
+ }
++/** The same guard read now, with no copy kept and no stale fallback (lib/submitcore.ts restoreGuardStrict): the purge's. */
++export function submitRestoreGuardStrict(): Promise<RestoreGuard> {
++  const e = env as unknown as { DESK_KV?: GuardKV; SUBMIT_CLOSED?: unknown; SUBMIT_CHECKPOINT?: unknown };
++  return restoreGuardStrict(e.DESK_KV ?? null, { closed: e.SUBMIT_CLOSED, checkpoint: e.SUBMIT_CHECKPOINT });
++}
+ /** The SSH keys of a GitHub account, kept in memory and DESK_KV (lib/submitcore.ts githubKeyLookup). */
+ export const githubKeys = githubKeyLookup(kv);
+ /**
+@@ -69,6 +83,15 @@ export function submitDbMaxBytes(): number {
+   const v = Number(String((env as unknown as { SUBMIT_DB_MAX_BYTES?: unknown }).SUBMIT_DB_MAX_BYTES ?? "").trim() || NaN);
+   return Number.isSafeInteger(v) && v > 0 ? v : LIMITS.dbMaxBytes;
+ }
++/**
++ * How old the site's index of main may be and still refuse a file at the door (already_on_main, not_shorter):
++ * lib/mainindex.ts MAIN_INDEX_MAX_AGE_MS (30 minutes), or the Worker variable MAIN_INDEX_MAX_AGE_MS (milliseconds, a whole
++ * number from 1 to a day; declare it in cloudflare.config.ts so a deploy keeps it). 0 or anything else: the default.
++ */
++export function mainIndexMaxAgeMs(): number {
++  const v = Number(String((env as unknown as { MAIN_INDEX_MAX_AGE_MS?: unknown }).MAIN_INDEX_MAX_AGE_MS ?? "").trim() || NaN);
++  return Number.isSafeInteger(v) && v > 0 && v <= 86_400_000 ? v : MAIN_INDEX_MAX_AGE_MS;
++}
+ /**
+  * The receipt log's high-water mark in DESK_KV (lib/submitcore.ts kvSeqMark): written after each submission that
+  * receipted files (SUBMIT_SEQ_MARK_EVERY, 1: or at most once per that many receipts; a variable kept, like the ones
+@@ -82,4 +105,4 @@ const markEvery = () => {
+ };
+ let seqMark: SeqMark | null = null;
+ const theMark = () => (seqMark ??= kvSeqMark(() => (env as unknown as { DESK_KV?: SeqMarkKV }).DESK_KV ?? null, markEvery()));
+-export const submitSeqMark: SeqMark = { floor: () => theMark().floor(), seen: (seq) => theMark().seen(seq) };
++export const submitSeqMark: SeqMark = { floor: () => theMark().floor(), seen: (seq) => theMark().seen(seq), strictFloor: () => theMark().strictFloor!() };
+diff --git a/lib/submitstore.ts b/lib/submitstore.ts
+index f56e7f236..bfad1dc4d 100644
+--- a/lib/submitstore.ts
++++ b/lib/submitstore.ts
+@@ -5,7 +5,7 @@
+  */
+ import type { MainFile, MainIndexStore, MainSnapshot, MainSyncRequest, MainSyncResult, MainSyncState } from "@/lib/mainindex";
+ import type {
+-  Blob, CommitLimits, CreditReceipt, CreditState, Hold, QueueFile, QueueResult, QueueStore, Receipt, ReserveLimits, ReserveResult,
++  Blob, CommitLimits, CommitResult, CreditReceipt, CreditState, Hold, MainGuard, PurgeCandidate, PurgeConfirmItem, PurgeConfirmResult, PurgeOffer, QueueFile, QueueResult, QueueStore, Receipt, ReserveLimits, ReserveResult,
+   SubmissionRow, SubmitStore,
+ } from "@/lib/submitcore";
+ 
+@@ -204,6 +204,18 @@ export const KEEP_RECENT_HOURS = 24, CLAIM_SHARE = 0.25, CLAIM_SHARE_MIN = 10, C
+ /** Columns added to sub_keeps after it was first created (init adds those missing, e.g. on staging). */
+ const KEEP_COLUMNS: [string, string][] = [["kept", "INTEGER NOT NULL DEFAULT 0"], ["lone_since", "TEXT"], ["lone_at", "TEXT"], ["first_at", "TEXT"]];
+ const COUNTS_TTL_MS = 60_000;
++/** The purge's candidates (purgeCandidates): the newest receipts of each path named that it reads (older ones: the sweep). */
++const PURGE_PER_PATH = 16;
++/** The oldest index the purge acts on by default (lib/mainpurge.ts PURGE_MAX_AGE_MS, which the route passes). */
++const PURGE_MAX_AGE_MS = 5 * 60_000;
++/** The purge's candidates and confirmations (purgeCandidates, purgeConfirm): receipts that nothing but their bytes decides
++ * (queued, never claimed, lapsed, tried, deferred or kept), and a statement or reduction only once no other receipt of
++ * its submission is waiting (queued, claimed, quarantined: a proof filed with it needs it). q: sub_queue, r: sub_receipts. */
++const PURGE_ELIG = `q.state = 'queued' AND q.attempts = 0 AND q.reason IS NULL AND q.retry_at IS NULL
++  AND NOT EXISTS (SELECT 1 FROM sub_claim_files cf WHERE cf.seq = q.seq)
++  AND NOT EXISTS (SELECT 1 FROM sub_lapses l WHERE l.seq = q.seq) AND NOT EXISTS (SELECT 1 FROM sub_keeps k WHERE k.seq = q.seq)`;
++const PURGE_LONE = `(substr(r.path, 1, 7) = 'proofs/' OR NOT EXISTS (SELECT 1 FROM sub_queue o
++  WHERE o.submission = q.submission AND o.seq <> q.seq AND o.state NOT IN ('landed', 'rejected')))`;
+ const changes = (out: unknown) => {
+   const o = out as { meta?: { changes?: number }; changes?: number | bigint } | null;
+   return Number(o?.meta?.changes ?? o?.changes ?? 0);
+@@ -390,7 +402,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+       this.db.prepare(`DELETE FROM sub_reserve WHERE ${mine}`).bind(hold.key, hold.token),
+     ]);
+   }
+-  async commit(sub: SubmissionRow, nonce: string, receipts: Receipt[], limits: CommitLimits, blobs: Blob[], hold: Hold): Promise<"ok" | "conflict" | "replay" | "quota" | "lost"> {
++  async commit(sub: SubmissionRow, nonce: string, receipts: Receipt[], limits: CommitLimits, blobs: Blob[], hold: Hold, main?: MainGuard): Promise<CommitResult> {
+     await this.init();
+     const stmts = [
+       // first, this request's reservation (its token, still held): else the transaction fails and nothing is written
+@@ -428,6 +440,9 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+            (SELECT COUNT(*) FROM sub_submissions WHERE handle = ? COLLATE NOCASE AND received_at >= ?) <= ?
+            AND (SELECT COALESCE(SUM(files), 0) FROM sub_submissions WHERE handle = ? COLLATE NOCASE AND received_at >= ?) <= ?)`,
+       ).bind(sub.handle, limits.sinceHour, limits.perHour, sub.handle, limits.sinceDay, limits.perDay),
++      // on-main refusals in this submission's answer (receipt()): the index is still the generation they were decided on
++      // (lib/mainindex.ts MAIN_GEN_GUARD), in this transaction; else nothing is written ("main_moved")
++      ...(main ? [this.db.prepare(`INSERT OR REPLACE INTO sub_guard (id, ok) VALUES (4, (SELECT CASE WHEN ${main.guard} THEN 1 ELSE 0 END))`).bind(main.gen)] : []),
+     ];
+     try {
+       await this.db.batch(stmts);
+@@ -437,6 +452,11 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+       if (await this.hasNonce(sub.handle, nonce)) return "replay";
+       const held = await this.db.prepare("SELECT 1 AS x FROM sub_reserve WHERE key = ? AND token = ? AND state = 'held'").bind(hold.key, hold.token).first();
+       if (!held) return "lost";
++      if (main) {
++        // (the index unreadable counts as moved: the caller decides again, then without the index)
++        const same = await this.db.prepare(`SELECT CASE WHEN ${main.guard} THEN 1 ELSE 0 END AS ok`).bind(main.gen).first<{ ok: number }>().catch(() => null);
++        if (!same || Number(same.ok) !== 1) return "main_moved";
++      }
+       const h = await this.recent(sub.handle, limits.sinceHour), d = await this.recent(sub.handle, limits.sinceDay);
+       if (h.submissions + 1 > limits.perHour || d.files + sub.files > limits.perDay) return "quota";
+       return "conflict";
+@@ -854,6 +874,179 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+       "DELETE FROM sub_taken WHERE seq = ?1 AND EXISTS (SELECT 1 FROM sub_queue WHERE seq = ?1 AND state = 'rejected')",
+     ).bind(seq);
+   }
++  /**
++   * The queue's purge, JOB-CONFIRMED (POST /api/queue purge_candidates then purge_confirm, from tools/site_batch.sh
++   * --main-sync; lib/mainpurge.ts). The site never rejects a receipt on its copy of main alone: it OFFERS candidates
++   * (here), the batch job judges each against main as it fetched it itself (the same judgement as a claim's "already
++   * on main" / "already proved", on its own tree), and only the receipts it confirms are rejected (purgeConfirm).
++   *
++   * purgeCandidates: queued receipts that the site's copy of main (main_files, one snapshot) says can no longer land:
++   *   - a statements/ or reductions/ path on main, or any path whose bytes on main are the receipt's: already_on_main;
++   *   - a proofs/ path on main whose proof is not at least 5% and 20 characters shorter than main's, comments and
++   *     spaces not counted (o.normLen and o.shorter, lib/mainindex.ts normLen and isShorter): not_shorter; such a
++   *     candidate carries its own length (normLen), so the job need not read its bytes.
++   * Only receipts that nothing but their bytes decides (ELIG): state 'queued', never claimed (sub_claim_files), never
++   * lapsed (sub_lapses), never tried, deferred or kept (attempts, reason, retry_at, sub_keeps: receipts from before
++   * those tables); received by the time the copy of main was observed (received_at <= observedAt), on a copy at most
++   * maxAgeMs old (lib/mainpurge.ts PURGE_MAX_AGE_MS); and never a statement or reduction while another receipt of its
++   * submission is still queued, claimed or quarantined (LONE: a proof sent with it needs it, as filed with it, whoever's
++   * statement main has). A proof whose length on the copy is unknown, or whose bytes the store does not hold or are
++   * larger than the call's budget, is not offered. A path the copy does not list, or lists from another load, neither.
++   * Bounded (D1, the Worker's memory): at most `scan` receipts examined a call, shared between the receipts at `paths`
++   * (the newest PURGE_PER_PATH of each, by receipt number first, then by key) and a window of the queue after a cursor
++   * kept in sub_meta ('purge_after'), taken from the (state, seq) index alone, at most the rest of `scan` ids: the
++   * window stops at the first receipt received after the observation (receipt times never go back along the chain, so
++   * every later one is newer too) and the cursor then goes back to the start, never past it. Bodies are read only for
++   * proofs that differ from the copy's, in seq order, at most `batchBytes` a read and `maxBytes` a call. At most `limit`
++   * candidates a call; when the limit or the byte budget stops it, the cursor stays at the last window receipt decided.
++   */
++  async purgeCandidates(now: Date, o: {
++    normLen: (src: string) => number; shorter: (cur: number, next: number) => boolean;
++    paths?: string[]; limit?: number; scan?: number; maxBytes?: number; batchBytes?: number; maxAgeMs?: number;
++  }): Promise<PurgeOffer> {
++    await this.init();
++    const limit = Math.max(1, o.limit ?? 200), scan = Math.max(1, o.scan ?? 2000);
++    const maxBytes = Math.max(1, o.maxBytes ?? 8_000_000), batchBytes = Math.max(1, o.batchBytes ?? 2_000_000);
++    const empty = (skipped: string): PurgeOffer => ({ candidates: [], commit: null, scanned: 0, cursor: null, bytes: 0, skipped });
++    // a recent copy of main only (lib/mainpurge.ts PURGE_MAX_AGE_MS: 5 minutes from main's observation, or less)
++    const snap = await this.mainSnapshot([], now, Math.max(1, o.maxAgeMs ?? PURGE_MAX_AGE_MS));
++    if (!snap) return empty("no_index");
++    const observed = Date.parse(snap.observedAt);
++    if (!Number.isFinite(observed)) return empty("no_index");
++    const seenBy = new Date(observed).toISOString();
++    const META = `q.seq, r.path, r.git_blob, r.sha256, m.blob AS main_blob, m.norm_len, (SELECT b.size FROM sub_blobs b WHERE b.sha256 = r.sha256) AS size`;
++    type Meta = { seq: number; path: string; git_blob: string; sha256: string; main_blob: string; norm_len: number | null; size: number | null };
++    // the candidates' metadata, by receipt number (primary keys only: sub_queue, sub_receipts, main_files by path)
++    const bySeq = async (seqs: number[]) => (await this.db.prepare(
++      `SELECT ${META} FROM json_each(?) s CROSS JOIN sub_queue q ON q.seq = s.value CROSS JOIN sub_receipts r ON r.seq = q.seq
++         JOIN main_files m ON m.path = r.path AND m.load_gen = (SELECT load_gen FROM main_sync WHERE k = 1)
++       WHERE r.received_at <= ? AND ${PURGE_ELIG} AND ${PURGE_LONE}`,
++    ).bind(JSON.stringify(seqs), seenBy).all<Meta>()).results;
++    const cand = new Map<number, Meta>();
++    let examined = 0;
++    const paths = [...new Set(o.paths ?? [])];
++    for (let i = 0; i < paths.length && examined < scan; i += 500) {
++      // first the receipt numbers: each path's newest PURGE_PER_PATH receipts (sub_receipts_path, a range per path from
++      // json_each: rows read bounded by the paths, whatever else is queued); then those receipts by primary key
++      const ids = (await this.db.prepare(
++        `SELECT r.seq FROM json_each(?) p CROSS JOIN sub_receipts r INDEXED BY sub_receipts_path ON r.path = p.value
++           AND r.seq >= COALESCE((SELECT x.seq FROM sub_receipts x INDEXED BY sub_receipts_path WHERE x.path = p.value ORDER BY x.seq DESC LIMIT 1 OFFSET ${PURGE_PER_PATH - 1}), 0)`,
++      ).bind(JSON.stringify(paths.slice(i, i + 500))).all<{ seq: number }>()).results.map((x) => Number(x.seq)).sort((a, b) => a - b);
++      const take = ids.slice(0, scan - examined);
++      examined += take.length;
++      for (let j = 0; j < take.length; j += 500) for (const x of await bySeq(take.slice(j, j + 500))) cand.set(Number(x.seq), x);
++    }
++    const after = Number((await this.db.prepare("SELECT v FROM sub_meta WHERE k = 'purge_after'").first<{ v: string }>())?.v ?? 0) || 0;
++    const winLimit = scan - examined;
++    let win: number[] = [], ended = false;
++    if (winLimit > 0) {
++      // the window: at most winLimit queue ids from the (state, seq) index, nothing else read; then their receipt times
++      // by primary key, and the window cut at the first received after the observation (the end of what this copy of
++      // main may judge: the cursor goes back to the start)
++      const ids = (await this.db.prepare(
++        "SELECT seq FROM sub_queue INDEXED BY sub_queue_state WHERE state = 'queued' AND seq > ? ORDER BY seq LIMIT ?",
++      ).bind(after, winLimit).all<{ seq: number }>()).results.map((x) => Number(x.seq));
++      ended = ids.length < winLimit;
++      const late = ids.length ? (await this.db.prepare(
++        "SELECT MIN(r.seq) AS seq FROM json_each(?) s CROSS JOIN sub_receipts r ON r.seq = s.value WHERE r.received_at > ?",
++      ).bind(JSON.stringify(ids), seenBy).first<{ seq: number | null }>())?.seq ?? null : null;
++      win = late === null ? ids : ids.filter((x) => x < Number(late));
++      if (late !== null) ended = true;
++      examined += ids.length;
++      for (let i = 0; i < win.length; i += 500) for (const x of await bySeq(win.slice(i, i + 500))) cand.set(Number(x.seq), x);
++    }
++    const all = [...cand.values()].sort((a, b) => Number(a.seq) - Number(b.seq));
++    // a proof that differs from the copy's, of known length on both sides, and whose bytes fit in a call's budget (a
++    // larger one is left alone: never read, never a stop): its body is needed
++    const needsBody = (h: Meta) => h.path.startsWith("proofs/") && h.main_blob !== h.git_blob && h.norm_len !== null && h.size !== null && Number(h.size) <= maxBytes;
++    const sure = (h: Meta) => h.main_blob === h.git_blob || !h.path.startsWith("proofs/");
++    const out: PurgeCandidate[] = [];
++    const lens = new Map<number, number>();
++    let bytes = 0, stopBefore: number | null = null;
++    for (let k = 0; k < all.length; k++) {
++      const h = all[k], seq = Number(h.seq);
++      if (out.length >= limit) { stopBefore = seq; break; }
++      if (sure(h)) {
++        out.push({ seq, path: h.path, gitBlob: h.git_blob, normLen: null, reason: "already_on_main" });
++      } else if (needsBody(h)) {
++        if (!lens.has(seq)) {
++          // the next bodies needed, from this one on: at most batchBytes a read (this one at least), maxBytes a call, and
++          // no more than the candidates still allowed (those certain on the way, already_on_main, count) or 500 a read
++          const take: number[] = [];
++          let sum = 0, certain = 0;
++          const rem = limit - out.length;
++          for (let j = k; j < all.length; j++) {
++            if (take.length + certain >= rem || take.length >= 500) break;
++            if (sure(all[j])) { certain++; continue; }
++            if (!needsBody(all[j])) continue;
++            const sz = Number(all[j].size);
++            if (take.length && (sum + sz > batchBytes)) break;
++            if (bytes + sum + sz > maxBytes) break;
++            take.push(Number(all[j].seq)); sum += sz;
++          }
++          if (!take.length) { stopBefore = seq; break; }   // the byte budget: the rest next time
++          bytes += sum;
++          const r = await this.db.prepare(
++            "SELECT r.seq, b.content FROM sub_receipts r JOIN sub_blobs b ON b.sha256 = r.sha256 WHERE r.seq IN (SELECT value FROM json_each(?))",
++          ).bind(JSON.stringify(take)).all<{ seq: number; content: string }>();
++          for (const x of r.results) lens.set(Number(x.seq), o.normLen(x.content));
++          for (const t of take) if (!lens.has(t)) lens.set(t, -1);   // (its bytes gone: left alone)
++        }
++        const mine = lens.get(seq)!, cur = Number(h.norm_len);
++        if (mine >= 0 && !o.shorter(cur, mine)) out.push({ seq, path: h.path, gitBlob: h.git_blob, normLen: mine, reason: "not_shorter" });
++        // (a shorter proof: the batch job checks it when it claims it, tools/prooflen.py shorter)
++      }
++    }
++    // the cursor: past the window; when the limit or the byte budget stopped before seq X, at the last window receipt
++    // before X (never before where it was); back to the start once the window reached the end of the queue or of what
++    // this copy of main may judge
++    let next: number;
++    if (stopBefore !== null) {
++      let c = after;
++      for (const w of win) { if (w < stopBefore) c = Math.max(c, w); else break; }
++      next = c;
++    } else if (winLimit <= 0) next = after;
++    else next = ended ? 0 : win[win.length - 1];
++    if (next !== after) {
++      await this.db.prepare("INSERT INTO sub_meta (k, v) VALUES ('purge_after', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v").bind(String(next)).run();
++    }
++    return { candidates: out, commit: snap.commit, scanned: examined, cursor: next, bytes };
++  }
++  /**
++   * The receipts the batch job confirmed on main as it fetched it (o.commit, fetched at o.observedAt), rejected as the
++   * lane rejects (state rejected, the reason, its path claim given up: release; no credit, no attempt counted), one
++   * transaction, each only if still as a candidate is (ELIG: queued and never claimed, lapsed, tried or kept; LONE),
++   * received by o.observedAt, and at the path the job judged. Anything else is left as it is (a claim meanwhile: the
++   * lane decides it).
++   */
++  async purgeConfirm(now: Date, o: { commit: string; observedAt: string; items: PurgeConfirmItem[] }): Promise<PurgeConfirmResult> {
++    await this.init();
++    const by = Date.parse(o.observedAt);
++    if (!o.items.length || !Number.isFinite(by)) return { rejected: [], already_on_main: 0, not_shorter: 0 };
++    const seenBy = new Date(Math.min(by, now.getTime())).toISOString(), at = ` (main at ${o.commit.slice(0, 12)})`, nowIso = now.toISOString();
++    const reasonOf = (x: PurgeConfirmItem) => x.reason === "not_shorter"
++      ? `not_shorter: already proved: ${x.path} is on main${at}. A new proof replaces it only if it is at least 5% and 20 characters shorter, comments and spaces not counted (yours: ${x.len}, current: ${x.mainLen}); otherwise take another problem`
++      : `already_on_main: already on main: ${x.path}${at} (someone else's was merged first, or the same file); rejected before any check; take another problem`;
++    const stmts: D1Stmt[] = [];
++    for (const x of o.items) {
++      stmts.push(
++        this.db.prepare(
++          `UPDATE sub_queue AS q SET state = 'rejected', reason = ?, claim = NULL, claim_until = NULL, retry_at = NULL, updated_at = ?
++           WHERE q.seq = ? AND ${PURGE_ELIG}
++             AND EXISTS (SELECT 1 FROM sub_receipts r WHERE r.seq = q.seq AND r.path = ? AND r.received_at <= ? AND ${PURGE_LONE})`,
++        ).bind(reasonOf(x).slice(0, 300), nowIso, x.seq, x.path, seenBy),
++        this.release(x.seq),
++      );
++    }
++    const res = await this.db.batch(stmts);   // one transaction
++    const done = o.items.filter((_, i) => changes(res[2 * i]) > 0);
++    if (done.length) this.countsMem = null;
++    return {
++      rejected: done.map((d) => ({ seq: d.seq, reason: d.reason })),
++      already_on_main: done.filter((d) => d.reason === "already_on_main").length,
++      not_shorter: done.filter((d) => d.reason === "not_shorter").length,
++    };
++  }
+   async credit(results: CreditState[], now: Date) {
+     await this.init();
+     let n = 0;
+diff --git a/tests/mainindex.test.mjs b/tests/mainindex.test.mjs
+index 56849eae6..8e86098f5 100644
+--- a/tests/mainindex.test.mjs
++++ b/tests/mainindex.test.mjs
+@@ -351,8 +351,11 @@ const STUBS = {
+     : t === "other" ? { repository: "o/r", workflow_ref: "o/r/.github/workflows/check-proof.yml@refs/heads/main" } : null;`,
+   "@/lib/submissions": "export const getPrList = async () => null;",
+   "@/lib/edgecache": "export const cachedJSON = async (k, t, f) => f();",
+-  "@/lib/submitenv": `export const submitStore = () => globalThis.__store; export const submitLive = async () => true;
+-    export const submitRestoreGuard = async () => ({});`,
++  "@/lib/submitenv": `export const submitStore = () => globalThis.__store; export const submitLive = async () => globalThis.__live ?? true;
++    export const submitLiveStrict = async () => globalThis.__live === undefined ? true : globalThis.__live;
++    export const submitRestoreGuard = async () => ({}); export const submitRestoreGuardStrict = async () => ({ closed: false, checkpoint: null });
++    export const mainIndexMaxAgeMs = () => 1800000;
++    export const submitSeqMark = { floor: async () => globalThis.__floor ?? 0, seen: async () => {}, strictFloor: async () => globalThis.__floor === undefined ? 0 : globalThis.__floor };`,
+ };
+ registerHooks({
+   resolve(specifier, context, next) {
+@@ -398,3 +401,37 @@ test("POST /api/queue main_state, main_sync: the batch workflow's token only; GE
+   assert.deepEqual(await post({ action: "main_state", oidc: "good" }), [503, { ok: false, error: "unavailable" }]);
+   globalThis.__store = real;
+ });
++
++test("POST /api/queue purge_candidates, purge_confirm: the batch workflow's token only; offered from a fresh index, rejected only when the job confirms; nothing while not live or below the high-water mark (PR 2, round 4)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const db = new sqlite.DatabaseSync(":memory:");
++  globalThis.__store = new D1SubmitStore(d1(db));
++  const { POST } = await import("../app/api/queue/route.ts");
++  const post = async (b) => { const r = await POST(new Request("https://x.y/api/queue", { method: "POST", body: JSON.stringify(b) })); return [r.status, await r.json()]; };
++  const now = new Date(), iso = (t) => new Date(t).toISOString();
++  // a fresh index of main: statements/pa.lean there (another's); a queued receipt of a different statement at that path
++  assert.equal((await post({ action: "main_sync", oidc: "good", commit: C1, base: null, syncId: "sync-purge1", seq: 1, observedAt: iso(now).replace(/\.\d+Z$/, "Z"), reset: true, added: [e("statements/pa.lean", "c", null, "2026-11-01T00:00:00Z")], removed: [] }))[1].result, "ok");
++  db.prepare("INSERT INTO sub_receipts (seq, received_at, handle, path, git_blob, sha256, submission, sig_digest, prev_hash, entry_hash) VALUES (1, ?, 'zed', 'statements/pa.lean', ?, ?, 'subpa', 'd', 'p', 'e')").run(iso(now.getTime() - 60_000), "1".repeat(40), "2".repeat(64));
++  db.prepare("INSERT INTO sub_queue (seq, submission, state, updated_at) VALUES (1, 'subpa', 'queued', ?)").run(iso(now));
++  assert.equal((await post({ action: "purge_candidates", oidc: "bad" }))[0], 401);
++  assert.equal((await post({ action: "purge_confirm", oidc: "other" }))[0], 401);
++  const [st, offer] = await post({ action: "purge_candidates", oidc: "good", paths: ["statements/pa.lean"] });
++  assert.equal(st, 200);
++  assert.deepEqual(offer.candidates, [{ seq: 1, path: "statements/pa.lean", gitBlob: "1".repeat(40), normLen: null, reason: "already_on_main" }]);
++  assert.equal(offer.commit, C1);
++  assert.equal(db.prepare("SELECT state FROM sub_queue WHERE seq = 1").get().state, "queued", "an offer rejects nothing");
++  assert.equal((await post({ action: "purge_candidates", oidc: "good", paths: "statements/pa.lean" }))[0], 400);
++  const confirm = { action: "purge_confirm", oidc: "good", commit: C2, observedAt: iso(now), confirmed: [{ seq: 1, path: "statements/pa.lean", reason: "already_on_main" }] };
++  assert.equal((await post({ ...confirm, commit: "nope" }))[0], 400);
++  // not live, the live switch unreadable, or below the receipt log's high-water mark (a restored D1): nothing either way
++  for (const [live, floor] of [[false, undefined], [null, undefined], [true, null], [true, 99]]) {
++    globalThis.__live = live; globalThis.__floor = floor;
++    assert.equal((await post({ action: "purge_candidates", oidc: "good" }))[1].skipped, "closed");
++    assert.equal((await post(confirm))[1].skipped, "closed");
++  }
++  globalThis.__live = undefined; globalThis.__floor = undefined;
++  assert.equal(db.prepare("SELECT state FROM sub_queue WHERE seq = 1").get().state, "queued");
++  const [cs, done] = await post(confirm);
++  assert.equal(cs, 200);
++  assert.deepEqual([done.rejected, done.already_on_main], [[{ seq: 1, reason: "already_on_main" }], 1]);
++  assert.match(db.prepare("SELECT reason FROM sub_queue WHERE seq = 1").get().reason, new RegExp(`main at ${C2.slice(0, 12)}`));
++});
+diff --git a/tests/mock_desk.py b/tests/mock_desk.py
+index 15328e7b9..3ebda789f 100644
+--- a/tests/mock_desk.py
++++ b/tests/mock_desk.py
+@@ -134,6 +134,19 @@ class H(BaseHTTPRequestHandler):
+                 return self.send(200, {"ok": True, "mode": "live", "submission": "a" * 24,
+                     "receipts": [{"seq": i + 2, "path": p, "sha256": "0" * 64, "entryHash": "1" * 64} for i, p in enumerate(paths[1:])],
+                     "rejected": [{"path": paths[0], "reason": "already_received", "receipt": 1}]})
++            if mode in ("live-onmain", "shadow-onmain"):   # the first file is on main already, the second a proof not shorter
++                # (dropped, no pull request), decided on main at the commit in the file "main_commit" next to the log, if any
++                mcf = os.path.join(os.path.dirname(LOG), "main_commit")
++                mc = open(mcf).read().strip() if os.path.exists(mcf) else ""
++                # on_submit next to the log: a script run (then removed) while this request is answered, e.g. upstream
++                # main changed during the send (after the client's own fetch, before its confirmation fetch)
++                hook = os.path.join(os.path.dirname(LOG), "on_submit")
++                if os.path.exists(hook):
++                    subprocess.run(["bash", hook], capture_output=True); os.remove(hook)
++                return self.send(200, {"ok": True, "mode": mode.split("-")[0], "submission": "a" * 24,
++                    "receipts": [{"seq": i + 2, "path": p, "sha256": "0" * 64, "entryHash": "1" * 64} for i, p in enumerate(paths[2:])],
++                    "rejected": [{"path": paths[0], "reason": "already_on_main"}, {"path": paths[1], "reason": "not_shorter"}],
++                    **({"mainCommit": mc} if mc else {})})
+             if mode == "live-queued":   # the first file: identical to another author's receipt that is only queued
+                 return self.send(200, {"ok": True, "mode": "live", "submission": "a" * 24,
+                     "receipts": [{"seq": i + 2, "path": p, "sha256": "0" * 64, "entryHash": "1" * 64} for i, p in enumerate(paths[1:])],
+diff --git a/tests/mock_purge_site.py b/tests/mock_purge_site.py
+new file mode 100644
+index 000000000..9746d1c58
+--- /dev/null
++++ b/tests/mock_purge_site.py
+@@ -0,0 +1,53 @@
++#!/usr/bin/env python3
++"""A stand-in for the site's queue for the purge (tools/site_batch.sh --main-sync, purge_run; app/api/queue
++purge_candidates / purge_confirm, lib/mainpurge.ts). State in the directory $MOCK_SITE: cands.<n>.json (the answer to the
++n-th purge_candidates call, n from 1; none: no candidates and the cursor at 0), cands_status (purge_candidates answers
++that HTTP status), cands_delay (purge_candidates answers after that many seconds), confirm_status (purge_confirm answers
++that HTTP status). Each purge_candidates body is logged to candidates.log, each purge_confirm body to confirm.log (JSON
++lines); main_state answers 503 (no sync: the purge alone); claim answers no files."""
++import json, os, sys, time
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++
++D = os.environ["MOCK_SITE"]
++def read(name, default=""):
++    try:
++        with open(os.path.join(D, name), encoding="utf-8") as f: return f.read()
++    except FileNotFoundError: return default
++def log(name, obj):
++    with open(os.path.join(D, name), "a", encoding="utf-8") as f: f.write(json.dumps(obj) + "\n")
++
++class H(BaseHTTPRequestHandler):
++    def log_message(self, *a): pass
++    def send(self, code, body):
++        b = json.dumps(body).encode()
++        self.send_response(code); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b)))
++        self.end_headers(); self.wfile.write(b)
++    def do_GET(self):
++        if self.path.startswith("/api/queue"): return self.send(200, {"live": True})
++        if self.path.startswith("/api/pending"): return self.send(200, {"asOf": "2099-01-01T00:00:00Z", "earliest": {}})
++        return self.send(404, {"error": "mock: unknown path"})
++    def do_POST(self):
++        n = int(self.headers.get("Content-Length") or 0)
++        b = json.loads(self.rfile.read(n) or b"{}")
++        if b.get("oidc") != "test-oidc": return self.send(401, {"error": "unauthorized"})
++        a = b.get("action"); b.pop("oidc", None)
++        if a == "main_state": return self.send(503, {"ok": False, "error": "unavailable"})
++        if a == "claim": return self.send(200, {"live": True, "files": []})
++        if a == "purge_candidates":
++            log("candidates.log", b)
++            k = sum(1 for _ in open(os.path.join(D, "candidates.log")))
++            d = read("cands_delay").strip()
++            if d: time.sleep(float(d))
++            st = read("cands_status").strip()
++            if st: return self.send(int(st), {"error": "mock"})
++            return self.send(200, json.loads(read(f"cands.{k}.json", '{"ok": true, "candidates": [], "cursor": 0}')))
++        if a == "purge_confirm":
++            log("confirm.log", b)
++            st = read("confirm_status").strip()
++            if st: return self.send(int(st), {"error": "mock"})
++            rej = [{"seq": x["seq"], "reason": x["reason"]} for x in b.get("confirmed", [])]
++            return self.send(200, {"ok": True, "rejected": rej, "already_on_main": sum(x["reason"] == "already_on_main" for x in rej),
++                                   "not_shorter": sum(x["reason"] == "not_shorter" for x in rej)})
++        return self.send(400, {"error": "bad_request"})
++
++ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+diff --git a/tests/submit.test.mjs b/tests/submit.test.mjs
+index d4b96de11..1de3a8ef9 100644
+--- a/tests/submit.test.mjs
++++ b/tests/submit.test.mjs
+@@ -13,6 +13,7 @@ import {
+   readLimited, QUEUE_BODY_MAX, parseRestoreGuard, restoreGate, checkpointState, restoreGuardReader, GUARD_KEYS, GUARD_TTL_MS, GUARD_STALE_MS,
+   kvSeqMark, SEQ_MARK_KEY, earliestCacheKey, EARLIEST_TTL,
+ } from "../lib/submitcore.ts";
++import { isShorter, MAIN_GEN_GUARD, normLen } from "../lib/mainindex.ts";
+ import { D1SubmitStore, KEEP_HOURS, KEEP_LONE_HOURS, KEEP_MAX, KEEP_MAX_HOURS, MAX_ATTEMPTS, LAPSES_ALONE, LAPSES_ALONE_MAX } from "../lib/submitstore.ts";
+ 
+ const dir = mkdtempSync(join(tmpdir(), "oma-submit-"));
+@@ -82,8 +83,12 @@ class MemStore {
+     return "ok";
+   }
+   async unreserve(hold) { const x = this.reserved.get(hold.key); if (x?.token === hold.token && x.state === "held") this.reserved.delete(hold.key); }
+-  async commit(sub, nonce, rs, limits, blobs, hold) {   // the files only with the receipts (as lib/submitstore.ts)
++  mainGen = null;   // the index's generation now (null: never checked); commit's `main` guard compares it (as MAIN_GEN_GUARD)
++  mainGuards = [];
++  async commit(sub, nonce, rs, limits, blobs, hold, main) {   // the files only with the receipts (as lib/submitstore.ts)
++    if (main) this.mainGuards.push(main);
+     if (this.conflicts > 0) { this.conflicts--; return "conflict"; }
++    if (main && this.mainGen !== null && main.gen !== this.mainGen) return "main_moved";
+     const held = this.reserved.get(hold.key);
+     if (!held || held.token !== hold.token || held.state !== "held") return (await this.hasNonce(sub.handle, nonce)) ? "replay" : "lost";
+     if (await this.hasNonce(sub.handle, nonce)) return "replay";
+@@ -210,6 +215,137 @@ test("the door: the restore guard (closed, or a checkpoint the log does not hold
+   assert.equal(await verifyChain(s.receipts), true);
+ });
+ 
++// main as the site's index knows it (opts.main, lib/mainindex.ts): files that cannot land are refused at the door
++const squeeze = (src) => [...src.replace(/\s+/gu, "")].length;   // a stand-in for normLen (tools/prooflen.py, lib/mainindex.ts)
++async function mainOf(files, { normLen = squeeze, commit = "c".repeat(40), gen = 1 } = {}) {   // path -> content on main
++  const on = new Map();
++  for (const [p, c] of Object.entries(files)) on.set(p, { blob: await gitBlobId(enc.encode(c)), normLen: c === null ? null : normLen(c) });
++  const asked = [];
++  const reads = { n: 0 };
++  const g = { gen };
++  return { asked, reads, on, g, view: async (paths) => { reads.n++; asked.push(...paths); return { commit, gen: g.gen, files: new Map(paths.filter((p) => on.has(p)).map((p) => [p, on.get(p)])), normLen, isShorter, guard: MAIN_GEN_GUARD }; } };
++}
++test("the door: a file on main that cannot land is refused (already_on_main, not_shorter); a shorter proof and new paths are receipted", async () => {
++  const s = new MemStore();
++  const old = "theorem p : True := by\n  " + "simp only [and_self]; ".repeat(20) + "trivial\n";   // 22 + 20*19 + 7 = 409 counted
++  const main = await mainOf({
++    "statements/a.lean": "theorem sa : Prop := True\n", "reductions/a.R1.lean": "theorem r : True := trivial\n",
++    "proofs/same.lean": old, "proofs/long.lean": old, "proofs/short.lean": old,
++  });
++  const files = {
++    "statements/a.lean": "theorem sa : Prop := True -- reworded\n",          // a statement is never replaced
++    "reductions/a.R1.lean": "theorem r : True := by trivial\n",               // nor a reduction
++    "proofs/same.lean": old,                                                  // the same bytes
++    "proofs/long.lean": old.replace("trivial\n", "trivial -- shorter only in comments and spaces\n").replace(/; /g, ";  "),
++    "proofs/short.lean": "theorem p : True := by\n  " + "simp only [and_self]; ".repeat(18) + "trivial\n",   // 371: 9.3%, 38 shorter
++    "proofs/new.lean": "theorem n : True := trivial\n",                      // not on main
++  };
++  const r = await acceptSubmission(s, lookup, await body("alice", files), new Date(), { live: true, main: main.view });
++  assert.equal(r.ok, true, JSON.stringify(r));
++  assert.deepEqual(r.rejected.map((x) => [x.path, x.reason]).sort(), [
++    ["proofs/long.lean", "not_shorter"], ["proofs/same.lean", "already_on_main"], ["reductions/a.R1.lean", "already_on_main"], ["statements/a.lean", "already_on_main"],
++  ]);
++  assert.ok(r.rejected.every((x) => x.receipt === undefined));
++  assert.deepEqual(r.receipts.map((x) => x.path).sort(), ["proofs/new.lean", "proofs/short.lean"]);
++  assert.equal(s.subs[0].accepted, 2);
++  assert.deepEqual(s.subs[0].rejected.map((x) => x.reason).sort(), ["already_on_main", "already_on_main", "already_on_main", "not_shorter"]);
++  assert.deepEqual([...new Set(main.asked)].sort(), Object.keys(files).sort());   // one read for the submission's paths
++  // nothing of a refused file is stored (only the receipted files' bytes)
++  assert.equal(s.blobs.size, 2);
++});
++
++test("the door's on-main check fails open: no index, a stale or unreadable one, a path it does not list, an unknown length", async () => {
++  const files = { "statements/b.lean": "theorem sb : Prop := True\n", "proofs/b.lean": "theorem b : True := trivial\n" };
++  const onMain = { "statements/b.lean": "theorem sb : Prop := False\n", "proofs/b.lean": "theorem b : True := by\n  trivial\n" };
++  const views = {
++    none: undefined,
++    absent: async () => null,                                                      // no index, or older than MAIN_INDEX_MAX_AGE_MS
++    throws: async () => { throw new Error("no such table: main_sync"); },
++    noCommit: async (p) => ({ commit: "", gen: 1, files: new Map(p.map((x) => [x, { blob: "0".repeat(40), normLen: 1000 }])), normLen: squeeze, isShorter, guard: MAIN_GEN_GUARD }),
++    normLenThrows: async (p) => ({ commit: "c".repeat(40), gen: 1, files: new Map(p.map((x) => [x, { blob: "0".repeat(40), normLen: 1000 }])), normLen: () => { throw new Error("x"); }, guard: MAIN_GEN_GUARD }),
++    unlisted: async () => ({ commit: "c".repeat(40), gen: 1, files: new Map(), normLen: squeeze, isShorter, guard: MAIN_GEN_GUARD }),
++    // no generation guard: a refusal could not be checked in the commit's transaction
++    noGuard: async (p) => ({ commit: "c".repeat(40), gen: 1, files: new Map(p.map((x) => [x, { blob: "0".repeat(40), normLen: 1000 }])), normLen: squeeze, isShorter }),
++  };
++  for (const [name, main] of Object.entries(views)) {
++    const s = new MemStore();
++    const r = await acceptSubmission(s, lookup, await body("alice", files), new Date(), { live: true, main });
++    assert.equal(r.ok, true, name);
++    assert.deepEqual(r.rejected, [], name);
++    assert.equal(r.receipts.length, 2, name);
++  }
++  // a proof on main whose length the index does not know: let through (the statement there is still refused)
++  const unknown = await mainOf({ ...onMain, "proofs/b.lean": null });
++  const r = await acceptSubmission(new MemStore(), lookup, await body("alice", files), new Date(), { live: true, main: unknown.view });
++  assert.deepEqual(r.rejected.map((x) => [x.path, x.reason]), [["statements/b.lean", "already_on_main"]]);
++  assert.deepEqual(r.receipts.map((x) => x.path), ["proofs/b.lean"]);
++});
++
++test("the door's on-main check and earlier receipts: your own or a landed one keeps its answer; a copy of a queued one cannot land either", async () => {
++  const s = new MemStore();
++  const f = { "statements/c.lean": "theorem sc : Prop := True\n" };
++  // alice's own live receipt first (main did not have it then)
++  const first = await acceptSubmission(s, lookup, await body("alice", f), new Date(), { live: true });
++  assert.equal(first.receipts.length, 1);
++  const main = await mainOf({ "statements/c.lean": "theorem sc : Prop := True -- someone else's\n" });
++  const own = await acceptSubmission(s, lookup, await body("alice", f), new Date(), { live: true, main: main.view });
++  assert.deepEqual(own.rejected, [{ path: "statements/c.lean", reason: "already_received", receipt: 1 }]);
++  // bob's copy of alice's queued receipt: identical_to_a_queued_receipt would have the client wait and send it again;
++  // the path is on main with other bytes, so that receipt cannot land and neither can this copy
++  const copy = await acceptSubmission(s, lookup, await body("bob", f, OTHER.key), new Date(), { live: true, main: main.view });
++  assert.deepEqual(copy.rejected, [{ path: "statements/c.lean", reason: "already_on_main" }]);
++  // landed: theirs for good, named
++  s.taken.set([...s.taken.keys()][0], { seq: 1, handle: "alice", landed: true });
++  const landed = await acceptSubmission(s, lookup, await body("bob", f, OTHER.key), new Date(), { live: true, main: (await mainOf(f)).view });
++  assert.deepEqual(landed.rejected, [{ path: "statements/c.lean", reason: "identical_to_an_earlier_receipt", receipt: 1 }]);
++});
++
++test("the door's on-main refusals carry mainCommit, the index commit they were decided on; none without one", async () => {
++  const f = { "statements/mc.lean": "theorem mc : Prop := True\n", "proofs/mc2.lean": "theorem mc2 : True := trivial\n" };
++  const main = await mainOf({ "statements/mc.lean": "theorem mc : Prop := False\n" }, { commit: "d".repeat(40) });
++  const r = await acceptSubmission(new MemStore(), lookup, await body("alice", f), new Date(), { live: true, main: main.view });
++  assert.deepEqual(r.rejected, [{ path: "statements/mc.lean", reason: "already_on_main" }]);
++  assert.equal(r.mainCommit, "d".repeat(40));
++  const none = await acceptSubmission(new MemStore(), lookup, await body("alice", f), new Date(), { live: true, main: (await mainOf({})).view });
++  assert.equal(none.receipts.length, 2);
++  assert.equal("mainCommit" in none, false);
++});
++
++test("the door reads ONE index snapshot per attempt: a sync between two attempts (the path left main) is not refused on the old one", async () => {
++  const s = new MemStore();
++  const f = { "proofs/moved.lean": "theorem moved : True := trivial\n" };
++  const main = await mainOf({ "proofs/moved.lean": "theorem moved : True := trivial\n" }, { commit: "1".repeat(40) });
++  // the first attempt's commit loses a race (conflict): meanwhile a sync removed the file from main
++  s.conflicts = 1;
++  const view = async (paths) => { const v = await main.view(paths); if (main.reads.n > 1) { v.files = new Map(); v.commit = "2".repeat(40); } return v; };
++  const r = await acceptSubmission(s, lookup, await body("alice", f), new Date(), { live: true, main: view });
++  assert.equal(r.ok, true, JSON.stringify(r));
++  assert.equal(main.reads.n, 2, "read again on the second attempt");
++  assert.deepEqual(r.rejected, []);
++  assert.deepEqual(r.receipts.map((x) => x.path), ["proofs/moved.lean"]);
++  // and the other way: the path reached main between attempts: refused on the snapshot the receipts were decided on
++  const s2 = new MemStore();
++  s2.conflicts = 1;
++  const late = await mainOf({ "proofs/moved.lean": "theorem moved : True := trivial\n" }, { commit: "3".repeat(40) });
++  const view2 = async (paths) => { const v = await late.view(paths); if (late.reads.n === 1) v.files = new Map(); return v; };
++  const r2 = await acceptSubmission(s2, lookup, await body("alice", f), new Date(), { live: true, main: view2 });
++  assert.deepEqual(r2.rejected, [{ path: "proofs/moved.lean", reason: "already_on_main" }]);
++  assert.equal(r2.mainCommit, "3".repeat(40));
++});
++
++test("isShorter (lib/mainindex.ts) is tools/prooflen.py's shortest-proof rule (5% and 20 characters), value for value", async () => {
++  const pairs = [];
++  for (const old of [0, 1, 19, 20, 21, 100, 399, 400, 401, 420, 1000, 1234, 99999]) for (let d = -2; d <= 70; d++) pairs.push([old, old - d]);
++  for (let old = 380; old <= 460; old++) for (const d of [19, 20, 21, Math.ceil(old * 0.05) - 1, Math.ceil(old * 0.05), Math.ceil(old * 0.05) + 1]) pairs.push([old, old - d]);
++  const py = execFileSync("python3", ["-I", "-c",
++    "import json, sys; sys.path.insert(0, sys.argv[1]); import prooflen; print(json.dumps([prooflen.shorter(o, n) for o, n in json.load(sys.stdin)]))",
++    join(import.meta.dirname, "..", "tools")], { input: JSON.stringify(pairs), encoding: "utf8" });
++  assert.deepEqual(pairs.map(([o, n]) => isShorter(o, n)), JSON.parse(py));
++  assert.equal(isShorter(400, 380), true);    // exactly 5% and exactly 20
++  assert.equal(isShorter(400, 381), false);
++  assert.equal(isShorter(100, 81), false);    // 19% but 19 characters
++});
++
+ // a DESK_KV stand-in: get(key, "text"); `fail` makes every read throw
+ function guardKV(values = {}) {
+   const kv = { values: { ...values }, reads: 0, fail: false,
+@@ -1912,3 +2048,746 @@ test("the queue: a submission over the share kept only by its claims' lapses is
+   assert.equal(late.filter((f) => al.has(f.seq)).length, 40, "an overdue starved submission is tried again");
+   assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM sub_queue WHERE state = 'landed' AND seq IN (${[...al].join(",")})`).get().n, 40);
+ });
++
++// --- the purge after a main sync (lib/submitstore.ts purgeDead, lib/mainpurge.ts) --------------------------------------
++// main_files is the main index's (lib/mainindex.ts, created by the store's schema); normLen and isShorter as there. A
++// row is on main only in the load main_sync records (load_gen; LOAD here, both written by these stubs)
++const LOAD = 7;
++const onMain = async (db, path, content, len = normLen(content), load = LOAD) =>
++  db.prepare("INSERT OR REPLACE INTO main_files (path, blob, norm_len, added_at, load_gen) VALUES (?, ?, ?, ?, ?)").run(path, await gitBlobId(enc.encode(content)), len, "2026-12-01T00:00:00Z", load);
++// the index's record: complete at `commit`, main observed at `at` (generation gen); mainSync's own bump is tested in mainindex
++const indexAt = (db, at, commit = "a".repeat(40), gen = 1) =>
++  db.prepare("INSERT OR REPLACE INTO main_sync (k, commit_sha, synced_at, observed_at, pending, pending_at, gen, load_gen) VALUES (1, ?, ?, ?, NULL, NULL, ?, ?)")
++    .run(commit, at.toISOString(), at.toISOString(), gen, LOAD);
++// the purge as the batch job runs it (lib/mainpurge.ts, tools/site_batch.sh purge_run): the site's candidates, each
++// "confirmed" by a job whose main is the site's copy here (o.mainOf(path) -> {blob, normLen} | null overrides it: main
++// as the job fetched it), then purgeConfirm; answered as one result
++const purge = async (s, now, o = {}) => {
++  const { commit = "a".repeat(40), observedAt = now.toISOString(), mainOf, ...rest } = o;
++  const offer = await s.purgeCandidates(now, { normLen, shorter: isShorter, ...rest });
++  const snap = mainOf ? null : await s.mainSnapshot(offer.candidates.map((c) => c.path), now, 1e15);
++  const items = [];
++  for (const c of offer.candidates) {
++    const m = mainOf ? mainOf(c.path) : snap?.files.get(c.path);
++    if (!m) continue;
++    if (m.blob === c.gitBlob || !c.path.startsWith("proofs/")) items.push({ seq: c.seq, path: c.path, reason: "already_on_main" });
++    else if (typeof c.normLen === "number" && typeof m.normLen === "number" && !isShorter(m.normLen, c.normLen)) items.push({ seq: c.seq, path: c.path, reason: "not_shorter", len: c.normLen, mainLen: m.normLen });
++  }
++  const done = items.length ? await s.purgeConfirm(now, { commit, observedAt, items }) : { rejected: [], already_on_main: 0, not_shorter: 0 };
++  return { ...done, candidates: offer.candidates, scanned: offer.scanned, cursor: offer.cursor, bytes: offer.bytes, ...(offer.skipped ? { skipped: offer.skipped } : {}) };
++};
++
++test("the purge after a main sync: queued receipts whose path is on main, or a proof not shorter, are rejected before any claim; anything unsure is left", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const db = new sqlite.DatabaseSync(":memory:");
++  const s = new D1SubmitStore(d1(db));
++  const t0 = new Date("2026-12-04T00:00:00Z");
++  const long = "theorem t : 1 + 1 = 2 := by\n  " + "simp only [Nat.add_eq, Nat.succ_eq_add_one] <;> ".repeat(4) + "rfl\n";
++  const time = t0.toISOString().replace(/\.\d+Z$/, "Z");
++  const send = async (who, files, key = ED.key) => (await acceptSubmission(s, lookup, await body(who, files, key, { time }), t0, { live: true })).receipts.map((r) => r.seq);
++  // h: claimed (and deferred) earlier, the same bytes as main's: it may be its own landing; l: its claims lapsed
++  const [h] = await send("alice", { "proofs/held.lean": "held proof" });
++  const [cl] = (await s.claim(10, 8e6, "claimpurge0", 3600, t0, FAR)).map((f) => f.seq);
++  assert.equal(cl, h);
++  await s.report("claimpurge0", [{ seq: h, outcome: "defer", reason: "an earlier pull request", retryAt: t0.toISOString() }], t0);
++  const [st] = await send("alice", { "statements/st.lean": "my statement" });
++  const [same] = await send("bob", { "proofs/same.lean": "the very proof on main" }, OTHER.key);
++  const [notShorter] = await send("bob", { "proofs/ns.lean": long.replace("rfl", "rfl -- a comment does not count") }, OTHER.key);
++  const [shorter] = await send("bob", { "proofs/sh.lean": "theorem t : 1 + 1 = 2 := by rfl\n" }, OTHER.key);
++  const [unknown] = await send("bob", { "proofs/unk.lean": "unknown length" }, OTHER.key);
++  const [absent] = await send("bob", { "proofs/absent.lean": "not on main" }, OTHER.key);
++  const [lapsed] = await send("bob", { "reductions/lap.R1.lean": "lapsed" }, OTHER.key);
++  db.prepare("INSERT INTO sub_lapses (seq, n, last_at) VALUES (?, 1, ?)").run(lapsed, t0.toISOString());
++  await onMain(db, "proofs/held.lean", "held proof");
++  await onMain(db, "statements/st.lean", "someone else's statement");
++  await onMain(db, "proofs/same.lean", "the very proof on main");
++  await onMain(db, "proofs/ns.lean", long);
++  await onMain(db, "proofs/sh.lean", long);
++  await onMain(db, "proofs/unk.lean", "x", null);
++  await onMain(db, "reductions/lap.R1.lean", "theirs");
++  await indexAt(db, t0);
++  const got = await purge(s, t0, { commit: "a".repeat(40), paths: ["statements/st.lean"] });
++  assert.deepEqual(got.rejected, [{ seq: st, reason: "already_on_main" }, { seq: same, reason: "already_on_main" }, { seq: notShorter, reason: "not_shorter" }]);
++  assert.deepEqual([got.already_on_main, got.not_shorter], [2, 1]);
++  const row = (q) => ({ ...db.prepare("SELECT state, reason FROM sub_queue WHERE seq = ?").get(q) });
++  for (const q of [h, shorter, unknown, absent, lapsed]) assert.equal(row(q).state, "queued", `receipt ${q} is left queued`);
++  assert.match(row(st).reason, /^already_on_main: already on main: statements\/st\.lean \(main at aaaaaaaaaaaa\)/);
++  const len = normLen(long);
++  assert.match(row(notShorter).reason, new RegExp(`^not_shorter: already proved: proofs/ns\\.lean is on main.*\\(yours: ${len}, current: ${len}\\)`));
++  // as the lane's rejection: its path claim given up (the same bytes are receivable again), no credit
++  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sub_taken WHERE seq IN (?, ?, ?)").get(st, same, notShorter).n, 0);
++  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sub_queue WHERE credit IS NOT NULL").get().n, 0);
++  const again = await acceptSubmission(s, lookup, await body("alice", { "statements/st.lean": "my statement" }, ED.key, { time }), t0, { live: true });
++  assert.equal(again.receipts.length, 1, "sent again, it is a new receipt (the purge freed its claim)");
++  // the claim never hands out a purged receipt
++  const claimed = (await s.claim(50, 8e6, "claimpurge1", 3600, new Date(t0.getTime() + 60_000), FAR)).map((f) => f.seq);
++  for (const q of [st, same, notShorter]) assert.ok(!claimed.includes(q));
++  assert.ok(claimed.includes(again.receipts[0].seq));
++  // a second sync: nothing more (the resent receipt is held by a claim: never purged, the lane decides it)
++  const twice = await purge(s, t0, { paths: ["statements/st.lean"] });
++  assert.deepEqual(twice.rejected, []);
++  assert.equal(row(again.receipts[0].seq).state, "claimed");
++});
++
++test("the purge after a main sync is bounded: at most `limit` rejections and a window of `scan` receipts a call, the cursor sweeping the whole queue", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const db = new sqlite.DatabaseSync(":memory:");
++  const s = new D1SubmitStore(d1(db));
++  const t0 = new Date("2026-12-04T00:00:00Z");
++  const seqs = [], time = t0.toISOString().replace(/\.\d+Z$/, "Z");
++  for (let i = 0; i < 7; i++) seqs.push(...(await acceptSubmission(s, lookup, await body(i % 2 ? "alice" : "bob", { [`statements/b${i}.lean`]: `s${i}` }, i % 2 ? ED.key : OTHER.key, { time }), t0, { live: true })).receipts.map((r) => r.seq));
++  for (const i of [1, 2, 3, 4, 6]) await onMain(db, `statements/b${i}.lean`, `theirs ${i}`);
++  await indexAt(db, t0);
++  const reads = [];
++  let sweeps = 0;
++  for (let k = 0; k < 6; k++) {
++    const r = await purge(s, t0, { limit: 2, scan: 3 });
++    assert.ok(r.rejected.length <= 2 && r.scanned <= 3, JSON.stringify(r));
++    reads.push(...r.rejected.map((x) => x.seq));
++    if (r.cursor === 0) sweeps++;
++  }
++  assert.deepEqual(reads.sort((a, b) => a - b), [1, 2, 3, 4, 6].map((i) => seqs[i]));
++  assert.ok(sweeps >= 1, "the cursor went back to the start");
++  assert.deepEqual(db.prepare("SELECT seq FROM sub_queue WHERE state = 'queued' ORDER BY seq").all().map((x) => Number(x.seq)), [seqs[0], seqs[5]]);
++});
++
++test("the purge fails open: main_files unreadable, or a store without it, leaves the queue as it was; a confirmation that fails rejects nothing", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const { purgeCandidatesAction, purgeConfirmAction } = await import("../lib/mainpurge.ts");
++  const db = new sqlite.DatabaseSync(":memory:");
++  const s = new D1SubmitStore(d1(db));
++  const [q] = (await acceptSubmission(s, lookup, await body("alice", { "statements/fo.lean": "fo" }), new Date(), { live: true })).receipts.map((r) => r.seq);
++  await indexAt(db, new Date(), "b".repeat(40));
++  const rule = { normLen, isShorter };
++  const conf = { commit: "b".repeat(40), observedAt: new Date().toISOString(), confirmed: [{ seq: q, path: "statements/fo.lean", reason: "already_on_main" }] };
++  db.exec("DROP TABLE main_files");   // (unreadable: candidates that fail)
++  const r = await purgeCandidatesAction(s, {}, new Date(), rule, async () => true);
++  assert.equal(r.status, 200);
++  assert.deepEqual([r.body.candidates, r.body.skipped], [[], "failed"]);
++  assert.match(r.body.error, /main_files/);
++  assert.equal(db.prepare("SELECT state FROM sub_queue WHERE seq = ?").get(q).state, "queued");
++  db.exec("DROP TABLE sub_lapses");   // (a confirmation that fails: its transaction writes nothing)
++  const c = await purgeConfirmAction(s, conf, new Date(), rule, async () => true);
++  assert.deepEqual([c.status, c.body.rejected, c.body.skipped], [200, [], "failed"]);
++  assert.equal(db.prepare("SELECT state FROM sub_queue WHERE seq = ?").get(q).state, "queued");
++  assert.equal((await purgeCandidatesAction({}, {}, new Date(), rule, async () => true)).body.skipped, "unsupported");
++  assert.equal((await purgeConfirmAction({}, conf, new Date(), rule, async () => true)).body.skipped, "unsupported");
++});
++
++test("the D1 store's index snapshot at the door: one batch, null while a sync is in progress or stale; the route's reader", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const db = new sqlite.DatabaseSync(":memory:");
++  const s = new D1SubmitStore(d1(db));
++  const t0 = new Date("2026-12-04T00:00:00Z"), C1 = "1".repeat(40), C2 = "2".repeat(40);
++  const st = "theorem dsn : Prop := False\n";
++  const blob = await gitBlobId(enc.encode(st));
++  const chunk = (o) => ({ base: null, expect: null, syncId: "sync-door-1", seq: 1, reset: false, more: false, observedAt: t0.toISOString(), added: [], removed: [], expectSync: null, ...o });
++  assert.equal(await s.mainSync(chunk({ commit: C1, reset: true, added: [{ path: "statements/dsn.lean", blob, normLen: 10, addedAt: t0.toISOString() }] }), t0), "ok");
++  const reader = async (paths) => { const x = await s.mainSnapshot(paths, t0); return x ? { commit: x.commit, gen: x.gen, files: x.files, normLen, isShorter, guard: MAIN_GEN_GUARD } : null; };
++  const f = { "statements/dsn.lean": "theorem dsn : Prop := True\n" };
++  const r = await acceptSubmission(s, lookup, await body("alice", f, ED.key, { time: t0.toISOString().replace(/\.\d+Z$/, "Z") }), t0, { live: true, main: reader });
++  assert.deepEqual(r.rejected, [{ path: "statements/dsn.lean", reason: "already_on_main" }]);
++  assert.equal(r.mainCommit, C1);
++  // a delta under way (pending): no snapshot, nothing refused
++  assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: "sync-door-2", more: true, removed: ["statements/dsn.lean"] }), t0), "ok");
++  assert.equal(await s.mainSnapshot(["statements/dsn.lean"], t0), null);
++  const r2 = await acceptSubmission(s, lookup, await body("alice", f, ED.key, { time: t0.toISOString().replace(/\.\d+Z$/, "Z") }), t0, { live: true, main: reader });
++  assert.equal(r2.receipts.length, 1);
++});
++
++// --- the purge, round 2: never a receipt ever claimed or lapsed; the index generation; budgets; the cursor; the gate ---
++// a d1() whose batch runs `before` first (what another request does between the purge's reads and its writes)
++function d1Hooked(db, hook) {
++  const base = d1(db);
++  const tag = (st, sql) => ({ ...st, _sql: sql, bind: (...a) => tag(st.bind(...a), sql) });
++  return {
++    prepare: (sql) => tag(base.prepare(sql), sql),
++    async batch(stmts) {   // (the purge's writes: the batch that moves its cursor)
++      if (hook.before && stmts.some((x) => /purge_after/.test(x._sql))) { const f = hook.before; hook.before = null; f(); }
++      return base.batch(stmts);
++    },
++  };
++}
++// a d1() that records the SQL of each read (and its JSON parameter), to see which bodies were read
++function d1Logged(db, log) {
++  const base = d1(db);
++  const wrap = (st, sql) => ({ ...st, bind: (...a) => wrap(st.bind(...a), sql), all: async () => { log.push({ sql, args: st._args }); return st.all(); }, _args: st._args });
++  return { ...base, prepare: (sql) => { const st = base.prepare(sql); const w = wrap(st, sql); const bind = (...a) => { const b = st.bind(...a); return { ...wrap(b, sql), _args: a, all: async () => { log.push({ sql, args: a }); return b.all(); }, first: async () => { log.push({ sql, args: a }); return b.first(); } }; }; return { ...w, bind }; } };
++}
++const sendAt = (s, t) => async (who, files, key) => (await acceptSubmission(s, lookup, await body(who, files, key, { time: t.toISOString().replace(/\.\d+Z$/, "Z") }), t, { live: true })).receipts.map((r) => r.seq);
++
++test("the purge never rejects a receipt that any claim ever held or whose lease lapsed, whatever its bytes (a lost reply, a released quarantine)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const db = new sqlite.DatabaseSync(":memory:");
++  const log = [];
++  const s = new D1SubmitStore(d1Logged(db, log));
++  const t0 = new Date("2026-12-04T00:00:00Z");
++  const send = sendAt(s, t0);
++  const long = "theorem t : 1 + 1 = 2 := by\n  " + "simp only [Nat.add_eq, Nat.succ_eq_add_one] <;> ".repeat(4) + "rfl\n";
++  // claimed then deferred (a push whose reply was lost: its landing may be the very commit main has now), other bytes
++  const [cst] = await send("alice", { "statements/cst.lean": "my statement" });
++  const [cpr] = await send("alice", { "proofs/cpr.lean": long + "-- mine\n" });
++  const c0 = (await s.claim(10, 8e6, "claimrr0", 3600, t0, FAR)).map((f) => f.seq);
++  assert.deepEqual(c0.sort((a, b) => a - b), [cst, cpr]);
++  await s.report("claimrr0", [cst, cpr].map((seq) => ({ seq, outcome: "defer", reason: "push answer lost", retryAt: t0.toISOString() })), t0);
++  // claimed, lapsed, quarantined and released by a maintainer: its lapses forgotten, its claim not
++  const [rel] = await send("bob", { "reductions/rel.R1.lean": "released" }, OTHER.key);
++  db.prepare("INSERT INTO sub_claim_files (claim, seq) VALUES ('claimold', ?)").run(rel);
++  db.prepare("INSERT INTO sub_lapses (seq, n, last_at) VALUES (?, 3, ?)").run(rel, t0.toISOString());
++  db.prepare("UPDATE sub_queue SET state = 'quarantined' WHERE seq = ?").run(rel);
++  assert.deepEqual(await s.releaseQuarantine(rel, t0), [rel]);
++  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sub_lapses WHERE seq = ?").get(rel).n, 0);
++  // lapsed only (no claim row: an older store)
++  const [lap] = await send("bob", { "proofs/lap.lean": long + "-- lapsed\n" }, OTHER.key);
++  db.prepare("INSERT INTO sub_lapses (seq, n, last_at) VALUES (?, 1, ?)").run(lap, t0.toISOString());
++  // never claimed: purged
++  const [fresh] = await send("bob", { "statements/fresh.lean": "fresh" }, OTHER.key);
++  await onMain(db, "statements/cst.lean", "theirs");
++  await onMain(db, "proofs/cpr.lean", long);
++  await onMain(db, "reductions/rel.R1.lean", "theirs");
++  await onMain(db, "proofs/lap.lean", long);
++  await onMain(db, "statements/fresh.lean", "theirs");
++  await indexAt(db, t0);
++  log.length = 0;
++  const got = await purge(s, t0, { paths: ["statements/cst.lean", "proofs/cpr.lean", "reductions/rel.R1.lean", "proofs/lap.lean"] });
++  assert.deepEqual(got.rejected, [{ seq: fresh, reason: "already_on_main" }]);
++  for (const q of [cst, cpr, rel, lap]) assert.equal(db.prepare("SELECT state FROM sub_queue WHERE seq = ?").get(q).state, "queued", `receipt ${q} left`);
++  // their bodies were never read (excluded in SQL, before any body)
++  assert.equal(got.bytes, 0);
++  assert.equal(log.filter((x) => /b\.content/.test(x.sql)).length, 0);
++});
++
++test("the purge is the job's: candidates come from one recent snapshot (none, pending or stale: none) and write nothing but the cursor; a confirmation rejects only what is still as offered (round 4, Codex 2)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const db = new sqlite.DatabaseSync(":memory:");
++  const s = new D1SubmitStore(d1(db));
++  const t0 = new Date("2026-12-04T00:00:00Z");
++  const send = sendAt(s, t0);
++  const [a] = await send("alice", { "statements/ga.lean": "a" });
++  const [b] = await send("bob", { "statements/gb.lean": "b" }, OTHER.key);
++  const [c] = await send("bob", { "statements/gc.lean": "c" }, OTHER.key);
++  await onMain(db, "statements/ga.lean", "theirs a");
++  await onMain(db, "statements/gb.lean", "theirs b");
++  await onMain(db, "statements/gc.lean", "theirs c");
++  const queued = () => db.prepare("SELECT COUNT(*) AS n FROM sub_queue WHERE state = 'queued'").get().n;
++  const offer = (now = t0) => s.purgeCandidates(now, { normLen, shorter: isShorter });
++  assert.equal((await offer()).skipped, "no_index");
++  await indexAt(db, t0);
++  db.prepare("UPDATE main_sync SET pending = ? WHERE k = 1").run("b".repeat(40));
++  assert.equal((await offer()).skipped, "no_index", "a sync in progress");
++  await indexAt(db, new Date(t0.getTime() - 3 * 3600_000));
++  assert.equal((await offer()).skipped, "no_index", "stale");
++  await indexAt(db, t0);
++  // the site's copy of main says all three are dead: offered, and nothing rejected on that alone
++  const o = await offer();
++  assert.deepEqual(o.candidates.map((x) => [x.seq, x.path, x.reason, x.normLen]), [[a, "statements/ga.lean", "already_on_main", null], [b, "statements/gb.lean", "already_on_main", null], [c, "statements/gc.lean", "already_on_main", null]]);
++  assert.equal(o.commit, "a".repeat(40));
++  assert.equal(queued(), 3, "an offer rejects nothing");
++  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sub_taken").get().n, 3, "no path claim released");
++  // upstream main moved with no sync of the site's copy (no generation change): ga reverted on main, gc's statement
++  // there; the job confirms only gc on the main it fetched: ga and gb stay queued
++  const job = await purge(s, t0, { mainOf: (p) => (p === "statements/gc.lean" ? { blob: "f".repeat(40), normLen: null } : null) });
++  assert.deepEqual(job.rejected, [{ seq: c, reason: "already_on_main" }]);
++  assert.equal(queued(), 2);
++  // a confirmation of a receipt a claim took after the offer: left to the claim
++  db.prepare("INSERT INTO sub_claim_files (claim, seq) VALUES ('claimrace', ?)").run(a);
++  const conf = (items, observedAt = t0.toISOString()) => s.purgeConfirm(t0, { commit: "c".repeat(40), observedAt, items });
++  assert.deepEqual((await conf([{ seq: a, path: "statements/ga.lean", reason: "already_on_main" }])).rejected, []);
++  // the wrong path for that receipt, or a receipt received after the job's observation of main: nothing
++  assert.deepEqual((await conf([{ seq: b, path: "statements/ga.lean", reason: "already_on_main" }])).rejected, []);
++  assert.deepEqual((await conf([{ seq: b, path: "statements/gb.lean", reason: "already_on_main" }], new Date(t0.getTime() - 1000).toISOString())).rejected, []);
++  assert.equal(queued(), 2);
++  const ok = await conf([{ seq: b, path: "statements/gb.lean", reason: "already_on_main" }]);
++  assert.deepEqual(ok.rejected, [{ seq: b, reason: "already_on_main" }]);
++  assert.match(db.prepare("SELECT reason FROM sub_queue WHERE seq = ?").get(b).reason, /^already_on_main: already on main: statements\/gb\.lean \(main at cccccccccccc\)/);
++  assert.equal(db.prepare("SELECT state FROM sub_queue WHERE seq = ?").get(a).state, "queued");
++});
++
++test("the purge's budgets: candidates capped at scan (paths and window together), bodies read in bounded batches, stopped by the byte budget with the cursor kept", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const db = new sqlite.DatabaseSync(":memory:");
++  const log = [];
++  const s = new D1SubmitStore(d1Logged(db, log));
++  const t0 = new Date("2026-12-04T00:00:00Z");
++  const send = sendAt(s, t0);
++  const main = "theorem big : True := by\n  " + "simp only [and_self]; ".repeat(40) + "trivial\n";
++  const seqs = [];
++  for (let i = 0; i < 8; i++) {
++    const mine = main + `-- version ${i} ` + "x".repeat(200) + "\n";   // not shorter (a comment): not_shorter
++    seqs.push(...await send(i % 2 ? "alice" : "bob", { [`proofs/big${i}.lean`]: mine }, i % 2 ? ED.key : OTHER.key));
++    await onMain(db, `proofs/big${i}.lean`, main);
++  }
++  const size = Number(db.prepare("SELECT size FROM sub_blobs LIMIT 1").get().size);
++  await indexAt(db, t0);
++  // scan 5: 3 from the paths, 2 from the window, never more
++  log.length = 0;
++  const capped = await purge(s, t0, { scan: 5, paths: ["proofs/big5.lean", "proofs/big6.lean", "proofs/big7.lean"], maxBytes: 1e9, batchBytes: 2 * size + 1 });
++  assert.equal(capped.scanned, 5);
++  assert.deepEqual(log.filter((x) => /b\.content/.test(x.sql)).map((x) => JSON.parse(x.args[0]).length), [2, 2, 1], "at most batchBytes a read");
++  assert.deepEqual(capped.rejected.map((x) => x.seq), [seqs[0], seqs[1], seqs[5], seqs[6], seqs[7]]);
++  assert.equal(capped.cursor, seqs[1], "the window: the first two queued receipts");
++  // bodies: at most 2 a call (maxBytes); stopped there, the cursor at the last window receipt decided
++  log.length = 0;
++  const r = await purge(s, t0, { scan: 100, batchBytes: 2 * size + 1, maxBytes: 2 * size + 1 });
++  assert.deepEqual(log.filter((x) => /b\.content/.test(x.sql)).map((x) => JSON.parse(x.args[0]).length), [2]);
++  assert.equal(r.bytes, 2 * size);
++  assert.deepEqual(r.rejected.map((x) => x.seq), [seqs[2], seqs[3]]);
++  assert.equal(r.cursor, seqs[3], "stopped by the budget: the cursor at the last decided, not past the window");
++  const rest = await purge(s, t0, { scan: 100, batchBytes: 2 * size + 1, maxBytes: 2 * size + 1 });
++  assert.deepEqual(rest.rejected.map((x) => x.seq), [seqs[4]]);
++  assert.equal(rest.cursor, 0, "the end of the queue: back to the start");
++  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sub_queue WHERE state = 'queued'").get().n, 0);
++});
++
++test("the purge's cursor never moves back: the limit reached on the sync's paths, below the cursor, keeps it", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const db = new sqlite.DatabaseSync(":memory:");
++  const s = new D1SubmitStore(d1(db));
++  const t0 = new Date("2026-12-04T00:00:00Z");
++  const send = sendAt(s, t0);
++  const seqs = [];
++  for (let i = 0; i < 6; i++) seqs.push(...await send(i % 2 ? "alice" : "bob", { [`statements/cb${i}.lean`]: `c${i}` }, i % 2 ? ED.key : OTHER.key));
++  for (let i = 0; i < 6; i++) await onMain(db, `statements/cb${i}.lean`, `theirs ${i}`);
++  await indexAt(db, t0);
++  db.prepare("INSERT INTO sub_meta (k, v) VALUES ('purge_after', ?)").run(String(seqs[3]));
++  const r = await purge(s, t0, { limit: 2, paths: ["statements/cb0.lean", "statements/cb1.lean", "statements/cb2.lean"] });
++  assert.deepEqual(r.rejected.map((x) => x.seq), [seqs[0], seqs[1]]);
++  assert.equal(r.cursor, seqs[3], "not back below where it was");
++  assert.equal(db.prepare("SELECT v FROM sub_meta WHERE k = 'purge_after'").get().v, String(seqs[3]));
++  const r2 = await purge(s, t0, { limit: 10 });
++  assert.deepEqual(r2.rejected.map((x) => x.seq), [seqs[4], seqs[5]]);
++});
++
++test("the purge reads only the newest receipts of each path the sync added (the rest: the sweep)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const db = new sqlite.DatabaseSync(":memory:");
++  const s = new D1SubmitStore(d1(db));
++  const t0 = new Date("2026-12-04T00:00:00Z");
++  const send = sendAt(s, t0);
++  const seqs = [];
++  for (let i = 0; i < 20; i++) seqs.push(...await send(i % 2 ? "alice" : "bob", { "statements/many.lean": `version ${i}` }, i % 2 ? ED.key : OTHER.key));
++  await onMain(db, "statements/many.lean", "theirs");
++  await indexAt(db, t0);
++  db.prepare("INSERT INTO sub_meta (k, v) VALUES ('purge_after', ?)").run(String(seqs.at(-1)));   // (the window past them all)
++  const r = await purge(s, t0, { paths: ["statements/many.lean"] });
++  assert.deepEqual(r.rejected.map((x) => x.seq), seqs.slice(4), "the newest 16");
++});
++
++test("the purge's gate: only live, the restore guard open and the receipt log at its high-water mark; any doubt, nothing offered and nothing rejected", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const { purgeCandidatesAction, purgeConfirmAction, purgeGate } = await import("../lib/mainpurge.ts");
++  const { restoreGate } = await import("../lib/submitcore.ts");
++  const db = new sqlite.DatabaseSync(":memory:");
++  const s = new D1SubmitStore(d1(db));
++  const t0 = new Date();
++  const [q] = await sendAt(s, t0)("alice", { "statements/gate.lean": "g" });
++  await onMain(db, "statements/gate.lean", "theirs");
++  await indexAt(db, t0, "c".repeat(40));
++  const open = { closed: false, checkpoint: null };
++  const mark = (f) => ({ floor: async () => 0, seen: async () => {}, strictFloor: f });
++  const gate = (o = {}) => purgeGate({ store: s, live: async () => true, guard: async () => open, seqMark: mark(async () => 0), restoreGate, ...o });
++  const rule = { normLen, isShorter };
++  const conf = { commit: "c".repeat(40), observedAt: new Date(t0.getTime() + 1000).toISOString(), confirmed: [{ seq: q, path: "statements/gate.lean", reason: "already_on_main" }] };
++  for (const [name, g] of [
++    ["shadow", gate({ live: async () => false })],
++    ["live unknown (null)", gate({ live: async () => null })],
++    ["closed", gate({ guard: async () => ({ closed: true, checkpoint: null }) })],
++    ["guard unreadable", gate({ guard: async () => ({ closed: false, checkpoint: null, unreadable: "kv down" }) })],
++    ["behind its checkpoint", gate({ guard: async () => ({ closed: false, checkpoint: { seq: q + 5, hash: "0".repeat(64) } }) })],
++    ["below the high-water mark", gate({ seqMark: mark(async () => q + 1) })],
++    ["mark unreadable (null)", gate({ seqMark: mark(async () => null) })],
++    ["mark throws", gate({ seqMark: mark(async () => { throw new Error("kv down"); }) })],
++    ["a mark without a strict reader", gate({ seqMark: { floor: async () => 0, seen: async () => {} } })],
++    ["live throws", gate({ live: async () => { throw new Error("kv down"); } })],
++  ]) {
++    assert.equal(await g(), false, name);
++    assert.deepEqual((await purgeCandidatesAction(s, {}, t0, rule, g)).body, { ok: true, candidates: [], skipped: "closed" }, name);
++    assert.equal((await purgeConfirmAction(s, conf, t0, rule, g)).body.skipped, "closed", name);
++    assert.equal(db.prepare("SELECT state FROM sub_queue WHERE seq = ?").get(q).state, "queued", name);
++  }
++  assert.equal((await purgeCandidatesAction(s, {}, t0, rule)).body.skipped, "closed", "no gate: none");
++  const offered = await purgeCandidatesAction(s, {}, t0, rule, gate());
++  assert.deepEqual(offered.body.candidates.map((x) => x.seq), [q]);
++  const ok = await purgeConfirmAction(s, conf, t0, rule, gate());
++  assert.deepEqual(ok.body.rejected, [{ seq: q, reason: "already_on_main" }]);
++  // malformed requests: 400, nothing done
++  for (const bad of [{ ...conf, commit: "x" }, { ...conf, observedAt: "soon" }, { ...conf, confirmed: [{ seq: q, path: "statements/gate.lean", reason: "maybe" }] },
++    { ...conf, confirmed: [{ seq: q, path: "proofs/p.lean", reason: "not_shorter", len: 10, mainLen: 100 }] },   // (shorter: not a rejection)
++    { ...conf, confirmed: [{ seq: q, path: "statements/gate.lean", reason: "not_shorter", len: 10, mainLen: 10 }] },   // (only a proof)
++    { ...conf, confirmed: [{ seq: q, path: "../x.lean", reason: "already_on_main" }] }, { ...conf, confirmed: Array.from({ length: 201 }, (_, i) => ({ seq: i + 1, path: "statements/a.lean", reason: "already_on_main" })) }]) {
++    assert.equal((await purgeConfirmAction(s, bad, t0, rule, gate())).status, 400, JSON.stringify(bad).slice(0, 120));
++  }
++  assert.equal((await purgeCandidatesAction(s, { paths: ["nope"] }, t0, rule, gate())).status, 400);
++  assert.equal((await purgeCandidatesAction(s, { paths: Array.from({ length: 501 }, (_, i) => `statements/p${i}.lean`) }, t0, rule, gate())).status, 400);
++});
++
++test("the purge's gate with the real strict readers: KV that fails is not KV that holds nothing (round 3, Codex 4)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const { purgeGate } = await import("../lib/mainpurge.ts");
++  const { restoreGate, kvSeqMark, restoreGuardStrict, liveStrict, SEQ_MARK_KEY, GUARD_KEYS, LIVE_KEY } = await import("../lib/submitcore.ts");
++  const db = new sqlite.DatabaseSync(":memory:");
++  const s = new D1SubmitStore(d1(db));
++  const [q] = await sendAt(s, new Date())("alice", { "statements/strict.lean": "g" });
++  // one KV for all three keys; `down` makes every read throw
++  const kv = { down: false, data: new Map([[LIVE_KEY, JSON.stringify({ live: true })], [SEQ_MARK_KEY, JSON.stringify({ seq: q })]]),
++    async get(k, t) { if (this.down) throw new Error("KV unavailable"); const v = this.data.get(k) ?? null; return v === null ? null : t === "json" ? JSON.parse(v) : v; },
++    async put(k, v) { if (this.down) throw new Error("KV unavailable"); this.data.set(k, v); } };
++  const seqMark = kvSeqMark(() => kv);
++  const gate = purgeGate({ store: s, live: () => liveStrict(kv), guard: () => restoreGuardStrict(kv), seqMark, restoreGate });
++  assert.equal(await gate(), true, "read, live, open, at the mark");
++  assert.equal(await seqMark.floor(), q, "(the door's reader now holds a copy)");
++  kv.down = true;
++  assert.equal(await seqMark.floor(), q, "the door's reader serves its copy");
++  assert.equal(await seqMark.strictFloor(), null, "the strict one does not");
++  assert.equal(await liveStrict(kv), null);
++  assert.equal((await restoreGuardStrict(kv)).unreadable !== undefined, true);
++  assert.equal(await gate(), false, "KV down: no purge");
++  // each reader alone failing closes the gate
++  kv.down = false;
++  const only = (name) => purgeGate({
++    store: s, restoreGate,
++    live: () => liveStrict(name === "live" ? { get: async () => { throw new Error("x"); } } : kv),
++    guard: () => restoreGuardStrict(name === "guard" ? { get: async () => { throw new Error("x"); } } : kv),
++    seqMark: name === "mark" ? kvSeqMark(() => ({ get: async () => { throw new Error("x"); }, put: async () => {} })) : seqMark,
++  });
++  for (const n of ["live", "guard", "mark"]) assert.equal(await only(n)(), false, n);
++  assert.equal(await only("none")(), true);
++  // read and absent: no mark (0) is a mark of 0, no live key is not live, no guard key is open
++  kv.data.delete(SEQ_MARK_KEY);
++  assert.equal(await kvSeqMark(() => kv).strictFloor(), 0);
++  kv.data.delete(LIVE_KEY);
++  assert.equal(await liveStrict(kv), false);
++  assert.equal(await liveStrict(kv, "1"), true, "the Worker variable wins");
++  kv.data.set(GUARD_KEYS.closed, JSON.stringify({ closed: true }));
++  assert.equal((await restoreGuardStrict(kv)).closed, true);
++});
++
++test("the queue route: the purge's two actions behind the strict gate with the freshness override; main_sync rejects nothing", () => {
++  const route = readFileSync(new URL("../app/api/queue/route.ts", import.meta.url), "utf8");
++  assert.match(route, /const r = await mainSyncAction\(store, b, now\);/);
++  assert.match(route, /purgeCandidatesAction\(store, b, now, \{ normLen, isShorter, maxAgeMs: mainIndexMaxAgeMs\(\) \}, whole\)/);
++  assert.match(route, /purgeConfirmAction\(store, b, now, \{ isShorter \}, whole\)/);
++  assert.match(route, /purgeGate\(\{ store, live: submitLiveStrict, guard: submitRestoreGuardStrict, seqMark: submitSeqMark, restoreGate \}\)/);
++  const env = readFileSync(new URL("../lib/submitenv.ts", import.meta.url), "utf8");
++  assert.match(env, /strictFloor: \(\) => theMark\(\)\.strictFloor!\(\)/);
++  const submit = readFileSync(new URL("../app/api/submit/route.ts", import.meta.url), "utf8");
++  assert.match(submit, /guard: MAIN_GEN_GUARD \}/, "the door's view carries the generation guard");
++  const store = readFileSync(new URL("../lib/submitstore.ts", import.meta.url), "utf8");
++  assert.doesNotMatch(store, /purgeDead/, "no purge on the site's copy alone");
++});
++
++test("the purge never takes a main_files row of another load (stale load_gen) for main: by the sync's paths or by the window", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const db = new sqlite.DatabaseSync(":memory:");
++  const s = new D1SubmitStore(d1(db));
++  const t0 = new Date("2026-12-04T00:00:00Z");
++  const long = "theorem t : 1 + 1 = 2 := by\n  " + "simp only [Nat.add_eq, Nat.succ_eq_add_one] <;> ".repeat(4) + "rfl\n";
++  const time = t0.toISOString().replace(/\.\d+Z$/, "Z");
++  const send = async (who, files) => (await acceptSubmission(s, lookup, await body(who, files, ED.key, { time }), t0, { live: true })).receipts.map((r) => r.seq);
++  // rows kept from an older load (a path removed from main, or not in the full load that began this one): provenance
++  // only, not on main; the same receipts' paths in this load are
++  const [st] = await send("alice", { "statements/lgs.lean": "my statement" });
++  const [same] = await send("alice", { "proofs/lgp.lean": "the very proof" });
++  const [ns] = await send("alice", { "proofs/lgn.lean": long });
++  const [cur] = await send("alice", { "statements/lgc.lean": "mine" });
++  await onMain(db, "statements/lgs.lean", "someone else's statement", undefined, LOAD - 1);
++  await onMain(db, "proofs/lgp.lean", "the very proof", undefined, LOAD - 1);
++  await onMain(db, "proofs/lgn.lean", long, undefined, null);
++  await onMain(db, "statements/lgc.lean", "theirs");
++  await indexAt(db, t0);
++  const got = await purge(s, t0, { commit: "a".repeat(40), paths: ["statements/lgs.lean", "proofs/lgp.lean", "proofs/lgn.lean", "statements/lgc.lean"] });
++  assert.deepEqual(got.rejected, [{ seq: cur, reason: "already_on_main" }]);
++  for (const q of [st, same, ns]) assert.equal(db.prepare("SELECT state FROM sub_queue WHERE seq = ?").get(q).state, "queued");
++  // the window alone (a full load names no paths): the same
++  db.prepare("DELETE FROM sub_meta WHERE k = 'purge_after'").run();
++  const win = await purge(s, t0, { commit: "a".repeat(40), paths: [] });
++  assert.deepEqual(win.rejected, []);
++  for (const q of [st, same, ns]) assert.equal(db.prepare("SELECT state FROM sub_queue WHERE seq = ?").get(q).state, "queued");
++  // and once this load holds them, they go
++  db.prepare("UPDATE main_files SET load_gen = ? WHERE path IN ('statements/lgs.lean', 'proofs/lgp.lean', 'proofs/lgn.lean')").run(LOAD);
++  db.prepare("DELETE FROM sub_meta WHERE k = 'purge_after'").run();
++  const now = await purge(s, t0, { commit: "a".repeat(40), paths: [] });
++  assert.deepEqual(now.rejected.map((x) => x.seq).sort((a, b) => a - b), [st, same, ns]);
++});
++
++// --- round 3 ------------------------------------------------------------------------------------------------------------
++test("the door records an on-main refusal only on the index generation it was decided on: a sync between the snapshot and the commit, with no receipt conflict (round 3, Codex 1)", async () => {
++  const f = { "statements/gg.lean": "theorem gg : Prop := True\n" };
++  // all refused (no receipt to conflict on): the first commit finds generation 2, not the snapshot's 1, and writes nothing
++  const s = new MemStore();
++  s.mainGen = 2;
++  const main = await mainOf({ "statements/gg.lean": "theorem gg : Prop := False\n" }, { gen: 1 });
++  // the sync removed the file from main: the fresh snapshot (generation 2) does not have it, so it is receipted
++  const view = async (paths) => { const v = await main.view(paths); if (main.reads.n > 1) { v.gen = 2; v.files = new Map(); } return v; };
++  const r = await acceptSubmission(s, lookup, await body("alice", f), new Date(), { live: true, main: view });
++  assert.equal(r.ok, true, JSON.stringify(r));
++  assert.equal(main.reads.n, 2, "a fresh snapshot after main_moved");
++  assert.deepEqual(r.rejected, []);
++  assert.deepEqual(r.receipts.map((x) => x.path), ["statements/gg.lean"]);
++  assert.equal(s.subs.length, 1, "the first attempt stored nothing");
++  assert.deepEqual(s.mainGuards.map((g) => [g.gen, g.guard]), [[1, MAIN_GEN_GUARD]]);
++  // the file still on main in the new generation: refused on generation 2
++  const s2 = new MemStore();
++  s2.mainGen = 2;
++  const m2 = await mainOf({ "statements/gg.lean": "theorem gg : Prop := False\n" }, { gen: 1 });
++  const view2 = async (paths) => { const v = await m2.view(paths); if (m2.reads.n > 1) v.gen = 2; return v; };
++  const r2 = await acceptSubmission(s2, lookup, await body("alice", f), new Date(), { live: true, main: view2 });
++  assert.deepEqual(r2.rejected, [{ path: "statements/gg.lean", reason: "already_on_main" }]);
++  assert.deepEqual(s2.mainGuards.map((g) => g.gen), [1, 2]);
++  // the index keeps moving: after a second main_moved the files are taken without the index's refusals
++  const s3 = new MemStore();
++  s3.mainGen = 99;
++  const m3 = await mainOf({ "statements/gg.lean": "theorem gg : Prop := False\n" });
++  const r3 = await acceptSubmission(s3, lookup, await body("alice", f), new Date(), { live: true, main: m3.view });
++  assert.equal(r3.ok, true, JSON.stringify(r3));
++  assert.deepEqual(r3.rejected, []);
++  assert.equal(r3.receipts.length, 1);
++  assert.equal("mainCommit" in r3, false);
++  assert.equal(m3.reads.n, 2, "two snapshots, then none");
++  // no on-main refusal: no guard asked (nothing rests on the index)
++  const s4 = new MemStore();
++  s4.mainGen = 99;
++  const r4 = await acceptSubmission(s4, lookup, await body("alice", f), new Date(), { live: true, main: (await mainOf({})).view });
++  assert.equal(r4.receipts.length, 1);
++  assert.deepEqual(s4.mainGuards, []);
++});
++
++test("the D1 commit checks MAIN_GEN_GUARD in its transaction: a sync published after the door's snapshot (all files refused) commits nothing, then the fresh snapshot decides", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const db = new sqlite.DatabaseSync(":memory:");
++  const s = new D1SubmitStore(d1(db));
++  const t0 = new Date("2026-12-04T00:00:00Z"), C1 = "1".repeat(40), C2 = "2".repeat(40);
++  const theirs = "theorem dg : Prop := False\n";
++  const blob = await gitBlobId(enc.encode(theirs));
++  const chunk = (o) => ({ base: null, expect: null, syncId: "sync-dg-1", seq: 1, reset: false, more: false, observedAt: t0.toISOString(), added: [], removed: [], expectSync: null, ...o });
++  assert.equal(await s.mainSync(chunk({ commit: C1, reset: true, added: [{ path: "statements/dg.lean", blob, normLen: 10, addedAt: t0.toISOString() }] }), t0), "ok");
++  let reads = 0;
++  const reader = async (paths) => {
++    const x = await s.mainSnapshot(paths, t0);
++    reads++;
++    // right after the first snapshot, before the commit: a delta that removes the file is published
++    if (reads === 1) assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: "sync-dg-2", removed: ["statements/dg.lean"] }), t0), "ok");
++    return x ? { commit: x.commit, gen: x.gen, files: x.files, normLen, isShorter, guard: MAIN_GEN_GUARD } : null;
++  };
++  const f = { "statements/dg.lean": "theorem dg : Prop := True\n" };
++  const time = t0.toISOString().replace(/\.\d+Z$/, "Z");
++  const r = await acceptSubmission(s, lookup, await body("alice", f, ED.key, { time }), t0, { live: true, main: reader });
++  assert.equal(r.ok, true, JSON.stringify(r));
++  assert.equal(reads, 2);
++  assert.deepEqual(r.rejected, [], "not refused on the replaced index");
++  assert.equal(r.receipts.length, 1);
++  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sub_submissions").get().n, 1, "the guarded attempt wrote nothing");
++  // the store's answer itself: main_moved on another generation, ok on this one
++  const g = (await s.mainSnapshot([], t0)).gen;
++  const sub = { id: "s".repeat(64), handle: "alice", receivedAt: t0.toISOString(), agent: "a", model: "m", manifest: "x", signature: "y", keyType: "ed25519", files: 1, accepted: 0, state: "live", rejected: [{ path: "statements/dg.lean", reason: "already_on_main" }] };
++  const lim = { sinceHour: "2000-01-01T00:00:00Z", sinceDay: "2000-01-01T00:00:00Z", perHour: 60, perDay: 5000 };
++  const hold = { key: sub.id, token: "t".repeat(32) };
++  assert.equal(await s.reserve("alice", hold, 1, t0, { sinceHour: "2000", sinceDay: "2000", staleBefore: "2000", perHour: 60, bytesPerDay: 1e9, siteBytesPerDay: 1e12 }), "ok");
++  assert.equal(await s.commit(sub, "8".repeat(32), [], lim, [], hold, { gen: g - 1, guard: MAIN_GEN_GUARD }), "main_moved");
++  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sub_submissions WHERE id = ?").get(sub.id).n, 0);
++  assert.equal(await s.commit(sub, "8".repeat(32), [], lim, [], hold, { gen: g, guard: MAIN_GEN_GUARD }), "ok");
++});
++
++test("the purge judges only receipts received by the time main was observed, on an index at most 5 minutes old (or the operator's shorter window) (round 3, Codex 2 / Antigravity 1)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const { purgeCandidatesAction, PURGE_MAX_AGE_MS, purgeMaxAgeMs } = await import("../lib/mainpurge.ts");
++  const db = new sqlite.DatabaseSync(":memory:");
++  const s = new D1SubmitStore(d1(db));
++  const t0 = new Date("2026-12-04T00:00:00Z"), later = new Date(t0.getTime() + 60_000);
++  const [before] = await sendAt(s, t0)("alice", { "statements/ob1.lean": "mine 1" });
++  // received after main was observed (main may have moved since: the path removed, the proof lengthened)
++  const [after] = await sendAt(s, later)("bob", { "statements/ob2.lean": "mine 2" }, OTHER.key);
++  await onMain(db, "statements/ob1.lean", "theirs 1");
++  await onMain(db, "statements/ob2.lean", "theirs 2");
++  await indexAt(db, t0);
++  const state = (q) => db.prepare("SELECT state FROM sub_queue WHERE seq = ?").get(q).state;
++  const r = await purge(s, later, { paths: ["statements/ob1.lean", "statements/ob2.lean"] });
++  assert.deepEqual(r.rejected, [{ seq: before, reason: "already_on_main" }]);
++  assert.equal(state(after), "queued", "received after observedAt: never judged on it");
++  assert.equal(r.cursor, 0, "the window ended at the observation: back to the start, the later receipt not skipped");
++  // an index observed more than 5 minutes ago: nothing (the default and the action's)
++  await indexAt(db, t0);
++  assert.equal((await purge(s, new Date(t0.getTime() + PURGE_MAX_AGE_MS + 1000))).skipped, "no_index");
++  const gate = async () => true, rule = { normLen, isShorter };
++  assert.equal((await purgeCandidatesAction(s, {}, new Date(t0.getTime() + 6 * 60_000), rule, gate)).body.skipped, "no_index");
++  // the operator's MAIN_INDEX_MAX_AGE_MS, shorter, wins; longer, 5 minutes still
++  assert.equal(purgeMaxAgeMs(60_000), 60_000);
++  assert.equal(purgeMaxAgeMs(3_600_000), PURGE_MAX_AGE_MS);
++  assert.equal(purgeMaxAgeMs(undefined), PURGE_MAX_AGE_MS);
++  assert.equal((await purgeCandidatesAction(s, {}, new Date(t0.getTime() + 2 * 60_000), { ...rule, maxAgeMs: 60_000 }, gate)).body.skipped, "no_index");
++  // a later observation covers it (the window found it again)
++  await indexAt(db, later);
++  const r2 = await purge(s, later);
++  assert.deepEqual(r2.rejected, [{ seq: after, reason: "already_on_main" }]);
++  // an observedAt without milliseconds compares by time, not by text
++  const [edge] = await sendAt(s, new Date(t0.getTime() + 120_500))("alice", { "statements/ob3.lean": "mine 3" });
++  await onMain(db, "statements/ob3.lean", "theirs 3");
++  db.prepare("UPDATE main_sync SET observed_at = ?, synced_at = ? WHERE k = 1").run("2026-12-04T00:02:00Z", "2026-12-04T00:02:00Z");
++  assert.deepEqual((await purge(s, new Date(t0.getTime() + 150_000), { paths: ["statements/ob3.lean"] })).rejected, [], "received at 00:02:00.500, after 00:02:00Z");
++  assert.equal(state(edge), "queued");
++});
++
++test("the purge's targeted lookup reads receipt numbers per path first, then receipts by key: bounded by the paths, whatever the unrelated backlog (round 3, Codex 5)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const db = new sqlite.DatabaseSync(":memory:");
++  const log = [];
++  const s = new D1SubmitStore(d1Logged(db, log));
++  const t0 = new Date("2026-12-04T00:00:00Z");
++  const [mine] = await sendAt(s, t0)("alice", { "statements/tl.lean": "mine" });
++  // a large unrelated backlog: 5000 queued receipts at other paths
++  const ins = db.prepare("INSERT INTO sub_receipts (seq, received_at, handle, path, git_blob, sha256, submission, sig_digest, prev_hash, entry_hash) VALUES (?, ?, 'zed', ?, ?, ?, 'backlog', 'd', 'p', 'e')");
++  const insq = db.prepare("INSERT INTO sub_queue (seq, submission, state, updated_at) VALUES (?, 'backlog', 'queued', ?)");
++  db.exec("BEGIN");
++  for (let i = 0; i < 5000; i++) { ins.run(1000 + i, t0.toISOString(), `statements/bk${i}.lean`, "0".repeat(40), String(i).padStart(64, "0")); insq.run(1000 + i, t0.toISOString()); }
++  db.exec("COMMIT");
++  db.exec("ANALYZE");
++  await onMain(db, "statements/tl.lean", "theirs");
++  await indexAt(db, t0);
++  db.prepare("INSERT INTO sub_meta (k, v) VALUES ('purge_after', '999999')").run();   // (no window: the paths alone)
++  log.length = 0;
++  const r = await purge(s, t0, { paths: ["statements/tl.lean"] });
++  assert.deepEqual(r.rejected, [{ seq: mine, reason: "already_on_main" }]);
++  const ids = log.find((x) => /INDEXED BY sub_receipts_path ON r\.path = p\.value/.test(x.sql));
++  assert.ok(ids, "the receipt numbers first");
++  assert.doesNotMatch(ids.sql, /sub_queue/, "no queue table in the per-path read");
++  const plan = (sql, args) => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args).map((x) => x.detail).join("\n");
++  const p1 = plan(ids.sql, ids.args);
++  assert.match(p1, /SCAN p|SCAN json_each/, p1);
++  assert.match(p1, /SEARCH r USING (COVERING )?INDEX sub_receipts_path \(path=\? AND seq>\?\)/, p1);
++  const meta = log.find((x) => /FROM json_each\(\?\) s CROSS JOIN sub_queue q/.test(x.sql));
++  const p2 = plan(meta.sql, meta.args);
++  assert.match(p2, /SEARCH q USING INTEGER PRIMARY KEY/, p2);
++  assert.match(p2, /SEARCH r USING INTEGER PRIMARY KEY/, p2);
++  assert.doesNotMatch(p2, /SCAN q|SCAN r\b|sub_queue_state/, p2);
++  // and the rows they touch: the per-path read returns this path's receipts only
++  assert.deepEqual(db.prepare(ids.sql).all(...ids.args).map((x) => Number(x.seq)), [mine]);
++});
++
++test("the purge's body reads: a blob larger than the call's budget is left alone, never a stop; a read takes no more bodies than rejections still allowed (round 3, Antigravity 3)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const db = new sqlite.DatabaseSync(":memory:");
++  const log = [];
++  const s = new D1SubmitStore(d1Logged(db, log));
++  const t0 = new Date("2026-12-04T00:00:00Z");
++  const send = sendAt(s, t0);
++  const main = "theorem big : True := by\n  " + "simp only [and_self]; ".repeat(40) + "trivial\n";
++  const seqs = [];
++  // the first: a huge proof (not shorter), larger than maxBytes; then five ordinary not-shorter ones
++  seqs.push(...await send("bob", { "proofs/huge0.lean": main + "-- " + "x".repeat(5000) + "\n" }, OTHER.key));
++  for (let i = 1; i < 6; i++) seqs.push(...await send(i % 2 ? "alice" : "bob", { [`proofs/huge${i}.lean`]: main + `-- v${i}\n` }, i % 2 ? ED.key : OTHER.key));
++  for (let i = 0; i < 6; i++) await onMain(db, `proofs/huge${i}.lean`, main);
++  await indexAt(db, t0);
++  const size1 = Number(db.prepare("SELECT b.size FROM sub_blobs b JOIN sub_receipts r ON r.sha256 = b.sha256 WHERE r.seq = ?").get(seqs[1]).size);
++  log.length = 0;
++  const r = await purge(s, t0, { maxBytes: 3 * size1 + 1, batchBytes: 1e9, limit: 2 });
++  assert.deepEqual(r.rejected.map((x) => x.seq), [seqs[1], seqs[2]], "the huge one skipped, not a stop");
++  assert.deepEqual(log.filter((x) => /b\.content/.test(x.sql)).map((x) => JSON.parse(x.args[0])), [[seqs[1], seqs[2]]], "two bodies: the limit");
++  assert.equal(db.prepare("SELECT state FROM sub_queue WHERE seq = ?").get(seqs[0]).state, "queued");
++  // further calls go on past it (no livelock on the huge one)
++  const r2 = await purge(s, t0, { maxBytes: 3 * size1 + 1, batchBytes: 1e9, limit: 10 });
++  assert.deepEqual(r2.rejected.map((x) => x.seq), [seqs[3], seqs[4], seqs[5]]);
++  assert.equal(db.prepare("SELECT state FROM sub_queue WHERE seq = ?").get(seqs[0]).state, "queued");
++  // certain rejections on the way count toward the limit: limit 2 with an already_on_main first reads one body
++  const db2 = new sqlite.DatabaseSync(":memory:");
++  const log2 = [];
++  const s2 = new D1SubmitStore(d1Logged(db2, log2));
++  const send2 = sendAt(s2, t0);
++  const [st] = await send2("alice", { "statements/cert.lean": "mine" });
++  const ps = [];
++  for (let i = 0; i < 3; i++) ps.push(...await send2(i % 2 ? "alice" : "bob", { [`proofs/cert${i}.lean`]: main + `-- c${i}\n` }, i % 2 ? ED.key : OTHER.key));
++  await onMain(db2, "statements/cert.lean", "theirs");
++  for (let i = 0; i < 3; i++) await onMain(db2, `proofs/cert${i}.lean`, main);
++  await indexAt(db2, t0);
++  log2.length = 0;
++  const r3 = await purge(s2, t0, { limit: 2 });
++  assert.deepEqual(r3.rejected.map((x) => x.seq), [st, ps[0]]);
++  assert.deepEqual(log2.filter((x) => /b\.content/.test(x.sql)).map((x) => JSON.parse(x.args[0]).length), [1]);
++});
++
++test("the purge leaves receipts from before sub_claim_files and sub_lapses that show any sign of a claim: attempts, a reason, a retry time, a keep (round 3, Antigravity 6)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const db = new sqlite.DatabaseSync(":memory:");
++  const s = new D1SubmitStore(d1(db));
++  const t0 = new Date("2026-12-04T00:00:00Z");
++  const send = sendAt(s, t0);
++  const q = {};
++  for (const k of ["attempts", "reason", "retry", "keep", "clean"]) {
++    [q[k]] = await send(k.length % 2 ? "alice" : "bob", { [`statements/lg${k}.lean`]: `mine ${k}` }, k.length % 2 ? ED.key : OTHER.key);
++    await onMain(db, `statements/lg${k}.lean`, `theirs ${k}`);
++  }
++  db.prepare("UPDATE sub_queue SET attempts = 1 WHERE seq = ?").run(q.attempts);
++  db.prepare("UPDATE sub_queue SET reason = 'deferred: an earlier pull request' WHERE seq = ?").run(q.reason);
++  db.prepare("UPDATE sub_queue SET retry_at = ? WHERE seq = ?").run(t0.toISOString(), q.retry);
++  db.prepare("INSERT INTO sub_keeps (seq, n, since, last_at) VALUES (?, 1, ?, ?)").run(q.keep, t0.toISOString(), t0.toISOString());
++  await indexAt(db, t0);
++  const r = await purge(s, t0);
++  assert.deepEqual(r.rejected, [{ seq: q.clean, reason: "already_on_main" }]);
++  for (const k of ["attempts", "reason", "retry", "keep"]) assert.equal(db.prepare("SELECT state FROM sub_queue WHERE seq = ?").get(q[k]).state, "queued", k);
++});
++
++// --- round 4 ------------------------------------------------------------------------------------------------------------
++test("the purge never offers nor rejects a statement or reduction while another receipt of its submission waits: a proof filed with it keeps its prerequisite (round 4, Codex 1)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const db = new sqlite.DatabaseSync(":memory:");
++  const s = new D1SubmitStore(d1(db));
++  const t0 = new Date("2026-12-04T00:00:00Z");
++  const send = sendAt(s, t0);
++  // (receipts come in path order: each looked up by its path)
++  const at = (p) => Number(db.prepare("SELECT MAX(seq) AS q FROM sub_receipts WHERE path = ?").get(p).q);
++  const pair = async (...a) => { const r = await send(...a); assert.equal(r.length, 2); return Object.keys(a[1]).map(at); };
++  // a statement and its proof, together; a reduction and a proof that uses it, together; another author's statement and
++  // reduction land on main at those paths (a different version)
++  const [st, pr] = await pair("alice", { "statements/co.lean": "my statement", "proofs/co.lean": "my proof" });
++  const [rd, rp] = await pair("bob", { "reductions/co.R1.lean": "my reduction", "proofs/co2.lean": "uses it" }, OTHER.key);
++  await onMain(db, "statements/co.lean", "their statement");
++  await onMain(db, "reductions/co.R1.lean", "their reduction");
++  await indexAt(db, t0);
++  const state = (q) => db.prepare("SELECT state FROM sub_queue WHERE seq = ?").get(q).state;
++  const offer = () => s.purgeCandidates(t0, { normLen, shorter: isShorter, paths: ["statements/co.lean", "reductions/co.R1.lean"] });
++  assert.deepEqual((await offer()).candidates, [], "their proofs still queued: never offered");
++  // nor rejected if the job confirms one anyway (a confirmation is checked as the offer is)
++  const conf = (items) => s.purgeConfirm(t0, { commit: "a".repeat(40), observedAt: t0.toISOString(), items });
++  assert.deepEqual((await conf([{ seq: st, path: "statements/co.lean", reason: "already_on_main" }, { seq: rd, path: "reductions/co.R1.lean", reason: "already_on_main" }])).rejected, []);
++  // claimed (the lane decides them together, the same-submission exception kept): still not offered
++  const c = (await s.claim(10, 8e6, "claimco0", 3600, new Date(t0.getTime() + 1000), FAR)).map((f) => f.seq);
++  assert.deepEqual(c.sort((a, b) => a - b), [st, pr, rd, rp].sort((a, b) => a - b));
++  await s.report("claimco0", [{ seq: st, outcome: "defer", reason: "x", retryAt: t0.toISOString() }, { seq: rd, outcome: "defer", reason: "x", retryAt: t0.toISOString() }], t0);
++  assert.deepEqual((await offer()).candidates, []);
++  for (const q of [st, pr, rd, rp]) assert.notEqual(state(q), "rejected");
++  // a fresh pair whose proof is rejected (not by the purge): the statement alone, then offered and rejected
++  const [st2, pr2] = await pair("alice", { "statements/co3.lean": "mine 3", "proofs/co3.lean": "proof 3" });
++  await onMain(db, "statements/co3.lean", "theirs 3");
++  const quarantine = () => db.prepare("UPDATE sub_queue SET state = 'quarantined' WHERE seq = ?").run(pr2);
++  quarantine();
++  assert.deepEqual((await s.purgeCandidates(t0, { normLen, shorter: isShorter, paths: ["statements/co3.lean"] })).candidates, [], "a quarantined proof still needs it");
++  db.prepare("UPDATE sub_queue SET state = 'rejected', reason = 'lean error' WHERE seq = ?").run(pr2);
++  const got = await purge(s, t0, { paths: ["statements/co3.lean"] });
++  assert.deepEqual(got.rejected, [{ seq: st2, reason: "already_on_main" }]);
++  // a proof never waits on this rule (nothing needs it)
++  const [st4, pr4] = await pair("bob", { "statements/co4.lean": "mine 4", "proofs/co4.lean": "proof 4" }, OTHER.key);
++  await onMain(db, "proofs/co4.lean", "proof 4");
++  const p4 = await purge(s, t0, { paths: ["proofs/co4.lean"] });
++  assert.deepEqual(p4.rejected, [{ seq: pr4, reason: "already_on_main" }]);
++  assert.equal(state(st4), "queued");
++});
++
++test("the purge's sweep reads at most its budget of queue ids, whatever the receipts received after the observation, and goes back to the start there (round 4, Codex 4)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const db = new sqlite.DatabaseSync(":memory:");
++  const log = [];
++  const s = new D1SubmitStore(d1Logged(db, log));
++  const t0 = new Date("2026-12-04T00:00:00Z"), later = new Date(t0.getTime() + 60_000);
++  const [mine] = await sendAt(s, t0)("alice", { "statements/sw.lean": "mine" });
++  // 5000 queued receipts received after main was observed
++  const ins = db.prepare("INSERT INTO sub_receipts (seq, received_at, handle, path, git_blob, sha256, submission, sig_digest, prev_hash, entry_hash) VALUES (?, ?, 'zed', ?, ?, ?, ?, 'd', 'p', 'e')");
++  const insq = db.prepare("INSERT INTO sub_queue (seq, submission, state, updated_at) VALUES (?, ?, 'queued', ?)");
++  db.exec("BEGIN");
++  for (let i = 0; i < 5000; i++) { ins.run(1000 + i, later.toISOString(), `statements/sw${i}.lean`, "0".repeat(40), String(i).padStart(64, "0"), `late${i}`); insq.run(1000 + i, `late${i}`, later.toISOString()); }
++  db.exec("COMMIT");
++  db.exec("ANALYZE");
++  await onMain(db, "statements/sw.lean", "theirs");
++  await onMain(db, "statements/sw7.lean", "theirs");
++  await indexAt(db, t0);
++  log.length = 0;
++  const o = await s.purgeCandidates(later, { normLen, shorter: isShorter, scan: 100 });
++  assert.deepEqual(o.candidates.map((x) => x.seq), [mine]);
++  assert.equal(o.cursor, 0, "the window met the observation: back to the start");
++  assert.ok(o.scanned <= 100, String(o.scanned));
++  const w = log.find((x) => /INDEXED BY sub_queue_state/.test(x.sql));
++  assert.ok(w, "the window's ids from the (state, seq) index");
++  assert.equal(w.args[1], 100, "at most the scan budget of ids");
++  assert.doesNotMatch(w.sql, /sub_receipts|received_at/, "no receipt read, no time filter, in the window's ids");
++  const plan = (sql, args) => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args).map((x) => x.detail).join("\n");
++  assert.match(plan(w.sql, w.args), /SEARCH sub_queue USING (COVERING )?INDEX sub_queue_state \(state=\? AND seq>\?\)/);
++  assert.equal(db.prepare(w.sql).all(...w.args).length, 100);
++  const t = log.find((x) => /WHERE r\.received_at > \?/.test(x.sql));
++  assert.ok(t && JSON.parse(t.args[0]).length === 100, "the receipt times of those ids only, by key");
++  assert.match(plan(t.sql, t.args), /SEARCH r USING INTEGER PRIMARY KEY/);
++  // the next sweep starts again at the start: never past a receipt it has not judged
++  db.prepare("INSERT OR REPLACE INTO sub_meta (k, v) VALUES ('purge_after', '0')").run();
++  await indexAt(db, new Date(later.getTime() + 1000));
++  const o2 = await s.purgeCandidates(new Date(later.getTime() + 1000), { normLen, shorter: isShorter, scan: 100 });
++  assert.equal(o2.cursor, 1098, "observed later: the window goes on (100 ids: the first receipt and 1000..1098)");
++  assert.deepEqual(o2.candidates.map((x) => x.seq), [mine, 1007]);
++});
+diff --git a/tests/test_oma_batch.sh b/tests/test_oma_batch.sh
+index 509b63617..1119bd493 100644
+--- a/tests/test_oma_batch.sh
++++ b/tests/test_oma_batch.sh
+@@ -399,6 +399,141 @@ site_files j k; : > "$GH_LOG"; echo live-already > "$T/submit_mode"
+ OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=103 tools/oma.sh send 2>&1)"; RC=$?
+ check "OMA_SUBMIT=site: a file the live site already holds (your own receipt, still queued) needs no pull request" \
+   '[ $RC -eq 0 ] && [ ! -s "$GH_LOG" ] && [[ "$OUT" == *"proofs/s-j.lean already_received"* ]] && [ ! -e .oma/batch/sending.tsv ]'
++# main_has x...: upstream main gets proofs/s-x.lean, the same proof reformatted (another blob, the same counted length:
++# yours is not shorter), after the file was submitted (the submit's own check would refuse it otherwise). A refusal as on
++# main is dropped only when upstream main as fetched confirms it (tools/oma.sh site_drop)
++main_has() {
++  git -C "$T/seed" pull -q origin main 2>/dev/null
++  for x in "$@"; do echo "theorem $x : True :=  trivial" > "$T/seed/proofs/s-$x.lean"; done
++  git -C "$T/seed" add -A && git -C "$T/seed" commit -qm "on main: $*" && git -C "$T/seed" push -q origin HEAD:main
++}
++site_files oa ob oc; main_has oa ob; : > "$GH_LOG"; : > "$MOCK_LOG"; echo live-onmain > "$T/submit_mode"
++dropped_blobs=$(awk -F'\t' '$2 ~ /s-o[ab]\.lean$/ { print $3 }' .oma/batch/queue.tsv)
++OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=107 tools/oma.sh send 2>&1)"; RC=$?
++check "OMA_SUBMIT=site: files the site refuses as on main (already_on_main, not_shorter) are dropped, not sent again nor by pull request" \
++  '[ $RC -eq 0 ] && [ ! -s "$GH_LOG" ] && [[ "$OUT" == *"proofs/s-oa.lean already_on_main"*"proofs/s-ob.lean not_shorter"* ]] && [ ! -e .oma/batch/sending.tsv ] && ! grep -q "s-o[ab]" .oma/batch/queue.tsv 2>/dev/null'
++check "OMA_SUBMIT=site: dropped files are not recorded as sent nor counted as sent; their kept copies deleted, their leases released" \
++  '[[ "$OUT" == *"dropped proofs/s-oa.lean: already_on_main"*"dropped proofs/s-ob.lean: not_shorter"*"2 files dropped"*"Batch: 1 files sent to the site"* ]] && ! grep -q "s-o[ab]" .oma/batch/sent.tsv && grep -q "proofs/s-oc.lean" .oma/batch/sent.tsv && [ "$(echo "$dropped_blobs" | grep -c .)" = 2 ] && [ -z "$(for b in $dropped_blobs; do ls ".oma/batch/files/$b" 2>/dev/null; done)" ] && [ "$(grep "/api/desk/release" "$MOCK_LOG" | grep -c "\"reason\": \"other\"")" = 2 ] && [ ! -e .oma/batch/site.dropped ]'
++# the shadow configurations drop them too: the pull request carries the others only (a mixed batch)
++site_files sa sb sc; main_has sa sb; : > "$GH_LOG"; : > "$MOCK_LOG"; echo live-onmain > "$T/submit_mode"
++OUT="$(OMA_SUBMIT=shadow OMA_SSH_KEY="$T/sshkey" PR_NUMBER=108 tools/oma.sh send 2>&1)"; RC=$?
++check "OMA_SUBMIT=shadow, a live site: files refused as on main are dropped, the pull request carries the rest" \
++  '[ $RC -eq 0 ] && grep -qx "\[batch\] 1 files: s-sc" "$GH_LOG" && [[ "$OUT" == *"2 files dropped"*"/pull/108"* ]] && ! grep -q "s-s[ab]" .oma/batch/sent.tsv && [ ! -e .oma/batch/sending.tsv ]'
++site_files ta tb tc; main_has ta tb; : > "$GH_LOG"; echo shadow-onmain > "$T/submit_mode"
++OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=109 tools/oma.sh send 2>&1)"; RC=$?
++check "OMA_SUBMIT=site, a site in shadow mode: files refused as on main are dropped, the pull request carries the rest" \
++  '[ $RC -eq 0 ] && grep -qx "\[batch\] 1 files: s-tc" "$GH_LOG" && [[ "$OUT" == *"2 files dropped"*"/pull/109"* ]] && ! grep -q "s-t[ab]" .oma/batch/sent.tsv'
++site_files ua ub; main_has ua ub; : > "$GH_LOG"; echo shadow-onmain > "$T/submit_mode"
++OUT="$(OMA_SUBMIT=shadow OMA_SSH_KEY="$T/sshkey" PR_NUMBER=110 tools/oma.sh send 2>&1)"; RC=$?
++check "OMA_SUBMIT=shadow, a site in shadow mode: every file refused as on main: no pull request at all" \
++  '[ $RC -eq 0 ] && [ ! -s "$GH_LOG" ] && [[ "$OUT" == *"nothing left to send"* ]] && [ ! -e .oma/batch/sending.tsv ] && ! grep -q "s-u[ab]" .oma/batch/sent.tsv'
++# a STALE index: decided on a commit main has moved past (a strict ancestor of main now) that main no longer says so of
++# (main lacks the file, or has a proof that this one is shorter than): by pull request, not dropped
++git -C "$T/seed" pull -q origin main 2>/dev/null
++old_main=$(git -C "$T/seed" rev-parse HEAD)
++echo "theorem pl : True := by
++  $(printf 'simp only [and_self]; %.0s' $(seq 1 30))trivial" > "$T/seed/proofs/s-vb.lean"
++git -C "$T/seed" add -A && git -C "$T/seed" commit -qm "a long proof of s-vb" && git -C "$T/seed" push -q origin HEAD:main
++echo "$old_main" > "$T/main_commit"
++site_files va vb vc; : > "$GH_LOG"; echo live-onmain > "$T/submit_mode"
++OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=111 tools/oma.sh send 2>&1)"; RC=$?
++check "OMA_SUBMIT=site: a stale refusal (main moved past mainCommit and lacks the file; a shorter proof than main's now) goes by pull request" \
++  '[ $RC -eq 0 ] && grep -qx "\[batch\] 2 files: s-va, s-vb" "$GH_LOG" && [[ "$OUT" == *"proofs/s-va.lean away as already_on_main"*"does not confirm it"*"proofs/s-vb.lean away as not_shorter"*"/pull/111"* ]] && [[ "$OUT" != *"dropped proofs/s-v"* ]]'
++site_files wa wb wc; main_has wa wb; : > "$GH_LOG"
++git -C "$T/seed" rev-parse HEAD > "$T/main_commit"   # main itself, which has them: confirmed, dropped
++OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=112 tools/oma.sh send 2>&1)"; RC=$?
++check "OMA_SUBMIT=site: a refusal decided on main as it is now, which has the files, is confirmed (dropped)" \
++  '[ $RC -eq 0 ] && [ ! -s "$GH_LOG" ] && [[ "$OUT" == *"2 files dropped"* ]]'
++# Only upstream main's tree as fetched decides, never the site's mainCommit (round 3: Codex 3, Antigravity 2):
++# - a mainCommit this clone does not have (a shallow clone, a main rewritten since, or the site's index ahead of this
++#   fetch because main moved during the send), main lacking the files: by pull request
++echo "f00df00df00df00df00df00df00df00df00df00d" > "$T/main_commit"
++site_files xa xb xc; : > "$GH_LOG"
++OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=113 tools/oma.sh send 2>&1)"; RC=$?
++check "OMA_SUBMIT=site: refused on a mainCommit unknown here (shallow, rewritten, or newer than the fetch), main without the files: by pull request" \
++  '[ $RC -eq 0 ] && grep -qx "\[batch\] 2 files: s-xa, s-xb" "$GH_LOG" && [[ "$OUT" == *"s-xa.lean away as already_on_main on main at f00df00df00d"*"does not confirm it"* ]] && [[ "$OUT" != *"dropped proofs/s-x"* ]]'
++# - the same unknown mainCommit, main having not-shorter proofs there: confirmed by main's tree alone (prooflen.py)
++site_files ya yb yc; main_has ya yb; : > "$GH_LOG"
++OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=114 tools/oma.sh send 2>&1)"; RC=$?
++check "OMA_SUBMIT=site: refused on an unknown mainCommit, main's tree confirming it (not shorter): dropped" \
++  '[ $RC -eq 0 ] && [ ! -s "$GH_LOG" ] && [[ "$OUT" == *"dropped proofs/s-ya.lean: already_on_main (not shorter than upstream main"*"2 files dropped"* ]]'
++# - no mainCommit at all: the same (main's tree)
++rm -f "$T/main_commit"
++site_files za zb zc; : > "$GH_LOG"
++OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=115 tools/oma.sh send 2>&1)"; RC=$?
++check "OMA_SUBMIT=site: refused without a mainCommit, main without the files: by pull request" \
++  '[ $RC -eq 0 ] && grep -qx "\[batch\] 2 files: s-za, s-zb" "$GH_LOG" && [[ "$OUT" != *"dropped proofs/s-z"* ]]'
++# - the comparison fails (tools/prooflen.py cannot run), main having proofs there that the site never saw: by pull request
++mkdir -p "$T/bin-pyfail"
++printf '#!/usr/bin/env bash\nfor a in "$@"; do [[ $a == */prooflen.py ]] && exit 3; done\nexec %q "$@"\n' "$(command -v python3)" > "$T/bin-pyfail/python3"
++chmod +x "$T/bin-pyfail/python3"
++site_files qa qb qc; main_has qa qb; : > "$GH_LOG"
++OUT="$(PATH="$T/bin-pyfail:$PATH" OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=116 tools/oma.sh send 2>&1)"; RC=$?
++check "OMA_SUBMIT=site: a proof comparison that fails confirms nothing: by pull request" \
++  '[ $RC -eq 0 ] && grep -qx "\[batch\] 2 files: s-qa, s-qb" "$GH_LOG" && [[ "$OUT" == *"s-qb.lean away as not_shorter"*"does not confirm it"* ]] && [[ "$OUT" != *"dropped proofs/s-q"* ]]'
++# - every file refused and confirmed: nothing left, no pull request, no site.dropped left behind
++site_files ra rb; main_has ra rb; : > "$GH_LOG"
++OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=117 tools/oma.sh send 2>&1)"; RC=$?
++check "OMA_SUBMIT=site: every file refused and confirmed: nothing left to send, site.dropped cleaned up" \
++  '[ $RC -eq 0 ] && [ ! -s "$GH_LOG" ] && [[ "$OUT" == *"nothing left to send"* ]] && [ ! -e .oma/batch/site.dropped ] && [ ! -e .oma/batch/sending.tsv ]'
++# - a temporary file that cannot be made: the send stops (the batch kept), nothing dropped
++mkdir -p "$T/bin-mkfail"
++printf '#!/usr/bin/env bash\nfor a in "$@"; do [[ $a == */drop.XXXXXX ]] && exit 1; done\nexec %q "$@"\n' "$(command -v mktemp)" > "$T/bin-mkfail/mktemp"
++chmod +x "$T/bin-mkfail/mktemp"
++site_files na nb; main_has na nb; : > "$GH_LOG"
++OUT="$(PATH="$T/bin-mkfail:$PATH" OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=118 tools/oma.sh send 2>&1)"; RC=$?
++check "OMA_SUBMIT=site: when site_drop cannot write its temporary file, the send stops and keeps the batch" \
++  '[ $RC -ne 0 ] && [[ "$OUT" == *"could not write your batch"* ]] && [[ "$OUT" != *"dropped proofs/s-n"* ]] && grep -q "proofs/s-na.lean" .oma/batch/sending.tsv'
++echo live-all > "$T/submit_mode"; OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" tools/oma.sh send > /dev/null 2>&1   # (empties the batch)
++echo live-onmain > "$T/submit_mode"
++# Round 4 (Codex 3): the refusals are confirmed against upstream main fetched AFTER the site answered, never against the
++# main fetched before the send. Upstream main changes DURING the POST (tests/mock_desk.py on_submit): s-ka removed, s-kb's
++# proof lengthened (yours now shorter). Both were on main when the send began (main_has): by pull request, not dropped
++site_files ka kb kc; main_has ka kb; : > "$GH_LOG"
++long_kb="theorem kb : True := by
++  $(printf 'simp only [and_self]; %.0s' $(seq 1 30))trivial"
++cat > "$T/on_submit" <<HOOK
++set -e
++cd "$T/seed"; git pull -q origin main
++git rm -q proofs/s-ka.lean
++printf '%s\n' "$long_kb" > proofs/s-kb.lean
++git add -A; git -c user.name=t -c user.email=t@t commit -qm "upstream moved during the send"; git push -q origin HEAD:main
++HOOK
++OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=119 tools/oma.sh send 2>&1)"; RC=$?
++check "OMA_SUBMIT=site: upstream main removes a file and lengthens a proof during the POST: both by pull request (confirmed after the answer)" \
++  '[ $RC -eq 0 ] && [ ! -e "$T/on_submit" ] && grep -qx "\[batch\] 2 files: s-ka, s-kb" "$GH_LOG" && [[ "$OUT" == *"s-ka.lean away as already_on_main"*"does not confirm it"*"s-kb.lean away as not_shorter"*"does not confirm it"* ]] && [[ "$OUT" != *"dropped proofs/s-k"* ]] && ! git show-ref -q --verify refs/oma/confirm-main'
++# - the confirmation fetch fails (upstream unreachable after the answer): nothing dropped, by pull request
++site_files la lb lc; main_has la lb; : > "$GH_LOG"
++printf 'mv "%s/upstream.git" "%s/upstream.off"\n' "$T" "$T" > "$T/on_submit"
++OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=120 tools/oma.sh send 2>&1)"; RC=$?
++mv "$T/upstream.off" "$T/upstream.git"
++check "OMA_SUBMIT=site: the confirmation fetch failing confirms nothing: by pull request" \
++  '[ $RC -eq 0 ] && grep -qx "\[batch\] 2 files: s-la, s-lb" "$GH_LOG" && [[ "$OUT" == *"could not fetch upstream main to confirm"* ]] && [[ "$OUT" != *"dropped proofs/s-l"* ]]'
++# Antigravity (round 3): the shortcut "main's proof is the very one the site compared with" only for a not_shorter
++# refusal: an already_on_main refusal of a proof whose bytes main does not have (here main has a much longer proof than
++# yours, at the very mainCommit the site names) is not confirmed by it, and prooflen.py says yours is shorter: by PR
++site_files ha hb hc; main_has hb; : > "$GH_LOG"
++git -C "$T/seed" pull -q origin main 2>/dev/null
++printf '%s\n' "theorem ha : True := by
++  $(printf 'simp only [and_self]; %.0s' $(seq 1 30))trivial" > "$T/seed/proofs/s-ha.lean"
++git -C "$T/seed" add -A && git -C "$T/seed" commit -qm "a long proof of s-ha" && git -C "$T/seed" push -q origin HEAD:main
++git -C "$T/seed" rev-parse HEAD > "$T/main_commit"
++OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=122 tools/oma.sh send 2>&1)"; RC=$?
++rm -f "$T/main_commit"
++check "OMA_SUBMIT=site: an already_on_main refusal is never confirmed by the not_shorter shortcut (a shorter proof: by pull request)" \
++  '[ $RC -eq 0 ] && grep -qx "\[batch\] 1 files: s-ha" "$GH_LOG" && [[ "$OUT" == *"s-ha.lean away as already_on_main"*"does not confirm it"*"dropped proofs/s-hb.lean: not_shorter"* ]]'
++# Antigravity (round 3): the kept copies of dropped files are deleted only once the batch's list is rewritten: a list
++# that cannot be written stops the send with every copy kept
++mkdir -p "$T/bin-mvfail"
++printf '#!/usr/bin/env bash\n[[ ${@: -1} == */sending.tsv && ${@: -2:1} == */drop.* ]] && exit 1\nexec %q "$@"\n' "$(command -v mv)" > "$T/bin-mvfail/mv"
++chmod +x "$T/bin-mvfail/mv"
++site_files ga gb; main_has ga gb; : > "$GH_LOG"
++kept=$(awk -F'\t' '$2 ~ /s-g[ab]\.lean$/ { print $3 }' .oma/batch/queue.tsv)
++OUT="$(PATH="$T/bin-mvfail:$PATH" OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=121 tools/oma.sh send 2>&1)"; RC=$?
++check "OMA_SUBMIT=site: the batch's list not rewritten: the send stops, the kept copies of the files it would drop are still there" \
++  '[ $RC -ne 0 ] && [[ "$OUT" == *"dropped proofs/s-ga.lean"*"could not write your batch"* ]] && [ "$(echo "$kept" | grep -c .)" = 2 ] && [ -z "$(for b in $kept; do [ -s ".oma/batch/files/$b" ] || echo "$b"; done)" ]'
++echo live-all > "$T/submit_mode"; OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" tools/oma.sh send > /dev/null 2>&1   # (empties the batch)
++echo live-onmain > "$T/submit_mode"
+ # another author's identical receipt only QUEUED: not taken yet (theirs may be rejected); kept here, not by pull request,
+ # its lease released; sent again later and receipted once theirs is rejected; after OMA_SITE_WAIT_DAYS, by pull request
+ site_files m n; : > "$MOCK_LOG"; : > "$GH_LOG"; echo live-queued > "$T/submit_mode"
+diff --git a/tests/test_site_purge.sh b/tests/test_site_purge.sh
+new file mode 100644
+index 000000000..fa68720b4
+--- /dev/null
++++ b/tests/test_site_purge.sh
+@@ -0,0 +1,156 @@
++#!/usr/bin/env bash
++# The queue's purge, the batch job's side (tools/site_batch.sh --main-sync, purge_run; lib/mainpurge.ts), against a
++# local origin, a blob-less clone and a mock site (tests/mock_purge_site.py): the site only OFFERS candidates from its
++# copy of main; the job confirms each on main as it fetches it itself, after the offer, and sends back only those:
++# a statement or reduction on main (any bytes), a file with the same blob (already_on_main); a proof on main that the
++# candidate is not shorter than, main's length measured here with tools/prooflen.py (not_shorter, both lengths sent).
++# Never confirmed: a path main no longer has (removed upstream after the site's copy was synced), a proof main
++# lengthened since (the candidate now shorter), a symlink, a candidate without its length, a malformed one; nothing at
++# all when main cannot be fetched or its tree read, when the candidates cannot be read, when the site offers nothing
++# (closed), or when main's proof cannot be measured (prooflen.py failing). The paths main added since this checkout's
++# last purge are named in the first call; rounds go on while the cursor has not come back to 0; a slow site is stopped
++# at SITE_PURGE_SECONDS; SITE_PURGE=0 runs none; a claim run never runs it.
++# Run: bash tests/test_site_purge.sh
++set -uo pipefail
++here=$(cd "$(dirname "$0")/.." && pwd)
++fx=$(mktemp -d)
++PORT=$((20000 + RANDOM % 20000))
++export MOCK_SITE="$fx/site"; mkdir -p "$MOCK_SITE"
++python3 -I "$here/tests/mock_purge_site.py" "$PORT" & MOCK=$!
++trap 'kill $MOCK 2>/dev/null; rm -rf "$fx"' EXIT
++FAILS=0
++fail() { echo "FAIL: $*" >&2; FAILS=$((FAILS + 1)); }
++ok() { echo "PASS: $*"; }
++export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
++export REPO=o/r OMA_SITE="http://127.0.0.1:$PORT" SITE_OIDC=test-oidc
++for i in $(seq 1 30); do curl -s -o /dev/null "$OMA_SITE/api/queue" && break; sleep 0.2; done
++
++git init -q --bare -b main "$fx/origin.git"
++git -C "$fx/origin.git" config uploadpack.allowFilter true
++git -C "$fx/origin.git" config uploadpack.allowAnySHA1InWant true
++git init -q -b main "$fx/seed"; mkdir -p "$fx/seed/statements" "$fx/seed/proofs" "$fx/seed/reductions"
++push() { git -C "$fx/seed" add -A && git -C "$fx/seed" commit -qm "$1" && git -C "$fx/seed" push -q "file://$fx/origin.git" main; }
++blob() { printf '%s' "$1" | git hash-object --stdin; }
++plen() { printf '%s' "$1" > "$fx/len.lean"; python3 -I "$here/tools/prooflen.py" "$fx/len.lean"; }
++long="theorem p : True := by
++  $(printf 'simp only [and_self, and_true, true_and]; %.0s' $(seq 1 12))
++  trivial
++"
++short="theorem p : True := by trivial
++"
++printf '%s' "theirs" > "$fx/seed/statements/st.lean"
++printf '%s' "red" > "$fx/seed/reductions/rd.R1.lean"
++printf '%s' "$long" > "$fx/seed/proofs/ns.lean"          # a long proof: a candidate of the same length is not shorter
++printf '%s' "$long" > "$fx/seed/proofs/sh.lean"          # a candidate much shorter: shorter, never confirmed
++printf '%s' "same" > "$fx/seed/proofs/same.lean"
++printf '%s' "$short" > "$fx/seed/proofs/len.lean"        # lengthened upstream below
++printf '%s' "gone" > "$fx/seed/statements/gone.lean"     # removed upstream below
++printf '%s' "$long" > "$fx/seed/proofs/nolen.lean"
++ln -s st.lean "$fx/seed/statements/link.lean"
++push one
++# upstream main moves after the site's copy was synced (the site still lists both as on main): one statement removed,
++# one proof lengthened
++git -C "$fx/seed" rm -q statements/gone.lean
++printf '%s' "$long" > "$fx/seed/proofs/len.lean"
++push two
++git clone -q --filter=blob:none --no-checkout "file://$fx/origin.git" "$fx/ws" 2>/dev/null
++mkdir -p "$fx/repo/tools"; cp "$here/tools/site_batch.sh" "$here/tools/batch_lib.sh" "$here/tools/main_sync.py" "$here/tools/prooflen.py" "$fx/repo/tools/"
++MSG="$fx/ws/.git/oma-main-sync"   # (--main-sync's own git dir: the purge fetches and reads there, never in the checkout's)
++run() { RC=0; rm -f "$MOCK_SITE"/candidates.log "$MOCK_SITE"/confirm.log; WS="$fx/ws" BC="$fx/bc" bash "$fx/repo/tools/site_batch.sh" "$@" > "$fx/out" 2> "$fx/err" || RC=$?; }
++cand() { jq -nc --argjson s "$1" --arg p "$2" --arg b "$3" --argjson n "${4:-null}" --arg r "${5:-already_on_main}" '{seq: $s, path: $p, gitBlob: $b, normLen: $n, reason: $r}'; }
++offer() {  # <n> <cursor> <candidate lines...>: the answer to the n-th purge_candidates call
++  local n=$1 c=$2; shift 2
++  printf '%s\n' "$@" | jq -sc --argjson c "$c" '{ok: true, candidates: ., commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", scanned: 9, cursor: $c, bytes: 0}' > "$MOCK_SITE/cands.$n.json"
++}
++confirmed() { jq -c '.confirmed[]' "$MOCK_SITE/confirm.log" 2>/dev/null | jq -sc 'map({seq, reason, len, mainLen}) | sort_by(.seq)'; }
++
++# 1. one round: each candidate judged on main as fetched now
++L=$(plen "$long")
++offer 1 0 \
++  "$(cand 1 statements/st.lean "$(blob mine)")" \
++  "$(cand 2 reductions/rd.R1.lean "$(blob other)")" \
++  "$(cand 3 proofs/same.lean "$(blob same)")" \
++  "$(cand 4 proofs/ns.lean "$(blob "$long -- mine")" "$L" not_shorter)" \
++  "$(cand 5 proofs/sh.lean "$(blob "$short")" "$(plen "$short")" not_shorter)" \
++  "$(cand 6 statements/gone.lean "$(blob mine)")" \
++  "$(cand 7 proofs/len.lean "$(blob "$short -- x")" "$(plen "$short")" not_shorter)" \
++  "$(cand 8 statements/link.lean "$(blob x)")" \
++  "$(cand 9 proofs/nolen.lean "$(blob y)" null not_shorter)" \
++  "$(cand 10 'proofs/../x.lean' "$(blob y)")" \
++  "$(cand 11 statements/absent.lean nothex)"
++run --main-sync
++want='[{"seq":1,"reason":"already_on_main","len":null,"mainLen":null},{"seq":2,"reason":"already_on_main","len":null,"mainLen":null},{"seq":3,"reason":"already_on_main","len":null,"mainLen":null},{"seq":4,"reason":"not_shorter","len":'"$L"',"mainLen":'"$L"'}]'
++[[ $(confirmed) == "$want" ]] && ok "only what main as fetched confirms (removed upstream, lengthened upstream, shorter, symlink, no length, malformed: not)" ||
++  fail "confirmed: $(confirmed) / want $want; $(grep purge "$fx/err")"
++C=$(git -C "$fx/origin.git" rev-parse main)
++[[ $(jq -r .commit "$MOCK_SITE/confirm.log") == "$C" ]] && ok "the commit sent is main as fetched after the offer" || fail "commit: $(jq -r .commit "$MOCK_SITE/confirm.log")"
++o=$(jq -r .observedAt "$MOCK_SITE/confirm.log"); [[ $o =~ ^20[0-9-]+T[0-9:]+Z$ ]] && (( $(date -u -d "$o" +%s) <= $(date +%s) )) && ok "observedAt: when main was fetched" || fail "observedAt $o"
++[[ $(git -C "$MSG" rev-parse refs/batch/main-purge) == "$C" ]] && ok "fetched into refs/batch/main-purge of --main-sync's own git dir" || fail "no purge ref"
++! git -C "$fx/ws" rev-parse -q --verify refs/batch/main-purge > /dev/null && [[ ! -e $fx/ws/.git/oma-purge-last && $(cat "$MSG/oma-purge-last") =~ ^[0-9a-f]{40}$ ]] &&
++  ! ls "$fx/ws/.git" | grep -q '\.lock$' && ok "nothing of the purge's in the checkout's git dir (no ref, no state, no lock)" || fail "the purge wrote in the checkout's git dir"
++[[ $(jq -c .paths "$MOCK_SITE/candidates.log") == "[]" ]] && ok "first purge: no paths (no earlier purge in this checkout)" || fail "paths: $(cat "$MOCK_SITE/candidates.log")"
++grep -q "purge: 4 queued receipt(s) rejected" "$fx/err" && ok "logged" || fail "log: $(grep purge "$fx/err")"
++
++# 2. the next purge names the paths main added or changed since this checkout's last one
++rm -f "$MOCK_SITE"/cands.*.json
++printf '%s' "new" > "$fx/seed/statements/new.lean"; printf '%s' "$long " > "$fx/seed/proofs/same.lean"; printf '%s' x > "$fx/seed/README"; push three
++run --main-sync
++[[ $(jq -c .paths "$MOCK_SITE/candidates.log") == '["proofs/same.lean","statements/new.lean"]' ]] && ok "paths since the last purge" || fail "paths: $(cat "$MOCK_SITE/candidates.log")"
++[[ ! -s $MOCK_SITE/confirm.log ]] && ok "no candidates: nothing sent" || fail "a confirm with no candidates"
++
++# 3. rounds while the cursor has not come back to 0, at most SITE_PURGE_ROUNDS
++offer 1 5 "$(cand 21 statements/st.lean "$(blob a)")"; offer 2 9 "$(cand 22 statements/st.lean "$(blob b)")"; offer 3 0 "$(cand 23 statements/st.lean "$(blob c)")"
++run --main-sync
++[[ $(wc -l < "$MOCK_SITE/candidates.log") == 3 && $(confirmed | jq -c 'map(.seq)') == "[21,22,23]" ]] && ok "three rounds, up to the cursor back at 0" || fail "rounds: $(wc -l < "$MOCK_SITE/candidates.log") $(confirmed)"
++[[ $(sed -n 2p "$MOCK_SITE/candidates.log" | jq -c .paths) == null ]] && ok "paths only in the first round" || fail "paths in round 2"
++rm -f "$MOCK_SITE"/cands.*.json; offer 1 5 "$(cand 21 statements/st.lean "$(blob a)")"; offer 2 9; offer 3 0
++SITE_PURGE_ROUNDS=2 run --main-sync
++[[ $(wc -l < "$MOCK_SITE/candidates.log") == 2 ]] && ok "SITE_PURGE_ROUNDS" || fail "rounds: $(wc -l < "$MOCK_SITE/candidates.log")"
++
++# 4. main cannot be fetched: nothing confirmed, nothing sent
++rm -f "$MOCK_SITE"/cands.*.json; offer 1 0 "$(cand 31 statements/st.lean "$(blob a)")"
++git -C "$fx/ws" remote set-url origin "file://$fx/nowhere.git"
++run --main-sync
++[[ ! -s $MOCK_SITE/confirm.log ]] && ok "main not fetched: nothing confirmed" || fail "confirmed without a fetch: $(cat "$MOCK_SITE/confirm.log")"
++git -C "$fx/ws" remote set-url origin "file://$fx/origin.git"
++
++# 5. the candidates unreadable, or nothing offered (the gate closed): no fetch, nothing sent
++echo 503 > "$MOCK_SITE/cands_status"; git -C "$MSG" update-ref -d refs/batch/main-purge
++run --main-sync
++[[ ! -s $MOCK_SITE/confirm.log ]] && ! git -C "$MSG" rev-parse -q --verify refs/batch/main-purge > /dev/null && grep -q "candidates could not be read" "$fx/err" &&
++  ok "candidates unreadable: nothing" || fail "candidates unreadable: $(grep purge "$fx/err")"
++rm -f "$MOCK_SITE/cands_status"
++echo '{"ok": true, "candidates": [], "skipped": "closed"}' > "$MOCK_SITE/cands.1.json"
++run --main-sync
++[[ ! -s $MOCK_SITE/confirm.log ]] && grep -q "nothing offered (closed)" "$fx/err" && ok "closed: nothing" || fail "closed: $(grep purge "$fx/err")"
++
++# 6. main's proof cannot be measured (prooflen.py fails): the proof not confirmed, the statement still is
++rm -f "$MOCK_SITE"/cands.*.json
++offer 1 0 "$(cand 41 statements/st.lean "$(blob a)")" "$(cand 42 proofs/ns.lean "$(blob "$long -- v")" "$L" not_shorter)"
++mkdir -p "$fx/shim"; real=$(command -v python3)
++printf '#!/bin/sh\nfor a in "$@"; do case "$a" in *prooflen.py) [ "$1" = -I ] && [ "$2" = "$a" ] && exit 1;; esac; done\nexec %s "$@"\n' "$real" > "$fx/shim/python3"; chmod +x "$fx/shim/python3"
++rm -rf "$fx/bc"; PATH="$fx/shim:$PATH" run --main-sync
++[[ $(confirmed | jq -c 'map(.seq)') == "[41]" ]] && ok "a proof that cannot be measured: not confirmed" || fail "prooflen failing: $(confirmed)"
++
++# 7. the confirmations not answered: logged, nothing more
++rm -f "$MOCK_SITE"/cands.*.json; offer 1 5 "$(cand 51 statements/st.lean "$(blob a)")"; offer 2 0 "$(cand 52 statements/st.lean "$(blob b)")"
++echo 500 > "$MOCK_SITE/confirm_status"
++run --main-sync
++[[ $(wc -l < "$MOCK_SITE/candidates.log") == 1 ]] && grep -q "confirmations were not answered" "$fx/err" && ok "confirm failing: stops" || fail "confirm failing: $(grep purge "$fx/err")"
++rm -f "$MOCK_SITE/confirm_status"
++
++# 8. a slow site: stopped at SITE_PURGE_SECONDS; SITE_PURGE=0: none
++rm -f "$MOCK_SITE"/cands.*.json; echo 60 > "$MOCK_SITE/cands_delay"
++t=$(date +%s); SITE_PURGE_SECONDS=25 run --main-sync; t=$(( $(date +%s) - t ))
++(( t < 40 )) && grep -Eq "purge: ran out of its 25 s|candidates could not be read" "$fx/err" && [[ ! -s $MOCK_SITE/confirm.log ]] && ok "stopped at its budget ($t s)" || fail "budget: $t s $(grep purge "$fx/err")"
++rm -f "$MOCK_SITE/cands_delay"
++SITE_PURGE=0 run --main-sync
++[[ ! -e $MOCK_SITE/candidates.log ]] && ok "SITE_PURGE=0: none" || fail "SITE_PURGE=0 still asked"
++SITE_DEADLINE=$(( $(date +%s) + 15 )) run --main-sync
++[[ ! -e $MOCK_SITE/candidates.log ]] && ok "no time before the deadline: none" || fail "purged past the deadline"
++
++# 9. a claim run never purges
++run
++[[ ! -e $MOCK_SITE/candidates.log ]] && ok "a claim run: no purge" || fail "a claim run asked for candidates"
++
++(( FAILS == 0 )) && echo "test_site_purge: all passed" || { echo "test_site_purge: $FAILS failed"; exit 1; }
+diff --git a/tools/oma.sh b/tools/oma.sh
+index 5cfe203d3..e7bad2105 100755
+--- a/tools/oma.sh
++++ b/tools/oma.sh
+@@ -422,7 +422,7 @@ site_send() (
+     echo "oma: OMA_SUBMIT: no SSH key at $key (set OMA_SSH_KEY to a key on your GitHub account); sending the pull request"; exit 1
+   fi
+   owner=$(handle) || exit 1
+-  rm -f "$BATCH_DIR/site.unresolved" "$BATCH_DIR/site.later"
++  rm -f "$BATCH_DIR/site.unresolved" "$BATCH_DIR/site.later" "$BATCH_DIR/site.dropped"
+   d=$(mktemp -d "$STATE/site.XXXXXX") || exit 1
+   trap 'rm -rf "$d"' EXIT
+   while IFS=$'\t' read -r at file blob problem lease; do
+@@ -477,15 +477,92 @@ open(sys.argv[3], "w").write(o["submission"])
+ # ("identical_to_a_queued_receipt") is not taken yet: that receipt may still be rejected, which frees the file, so it
+ # waits here and is sent again later (site.later: path and receipt). The site counts only live receipts that are queued
+ # or landed: a shadow-mode receipt, or a rejected one, takes nothing (sent again, a file the site rejected gets a new
+-# receipt). Anything else (no answer for it) goes by pull request.
++# receipt). Turned away as on main (site.dropped: path, reason and mainCommit, the commit of main the site decided on),
++# in live AND shadow mode: "already_on_main" (main has that path: the same bytes, or a statement or reduction) and
++# "not_shorter" (a proof on main that yours is not 5% and 20 characters shorter than). batch_send drops them (not sent
++# again, not by pull request: the batch job and the check of a pull request would reject them the same way) only when upstream main
++# as just fetched confirms it (site_drop); else by pull request. Anything else (no answer for it) goes by pull request.
+ sent = [l.split("\t")[0] for l in open(sys.argv[4], encoding="utf-8") if l.strip()]
+ rej = o.get("rejected", [])
++mc = o.get("mainCommit") if isinstance(o.get("mainCommit"), str) else ""
++dropped = {r["path"]: r["reason"] for r in rej if r.get("reason") in ("already_on_main", "not_shorter")}
+ done = {r["path"] for r in o.get("receipts", [])} | {r["path"] for r in rej if r.get("reason") in ("identical_to_an_earlier_receipt", "already_received")}
+ later = {r["path"]: r.get("receipt", "") for r in rej if r.get("reason") == "identical_to_a_queued_receipt" and r["path"] not in done}
+-open(sys.argv[5], "w", encoding="utf-8").write("".join(p + "\n" for p in sent if p not in done and p not in later))
++open(sys.argv[5], "w", encoding="utf-8").write("".join(p + "\n" for p in sent if p not in done and p not in later and p not in dropped))
+ open(sys.argv[6], "w", encoding="utf-8").write("".join("%s\t%s\n" % (p, later[p]) for p in sent if p in later))
+-sys.exit(0 if o.get("mode") == "live" else 10)' "$d/out.json" "$BATCH_DIR/site.tsv" "$BATCH_DIR/site.last" "$d/list" "$BATCH_DIR/site.unresolved" "$BATCH_DIR/site.later"
++open(sys.argv[7], "w", encoding="utf-8").write("".join("%s\t%s\t%s\n" % (p, dropped[p], mc) for p in sent if p in dropped and p not in done))
++sys.exit(0 if o.get("mode") == "live" else 10)' "$d/out.json" "$BATCH_DIR/site.tsv" "$BATCH_DIR/site.last" "$d/list" "$BATCH_DIR/site.unresolved" "$BATCH_DIR/site.later" "$BATCH_DIR/site.dropped"
+ )
++# The files of a batch ($1) the site turned away as on main (site.dropped: path, reason, mainCommit), against upstream
++# main as fetched AFTER the site answered ($2: batch_send's refs/oma/confirm-main, its tree read locally: a shallow clone
++# has it). The site's refusals are advisory (it stores nothing for them): a file is dropped (its kept copy deleted, its
++# wait for another author's receipt ended, its lease released; not in sent.tsv: nothing was sent) ONLY when that tree
++# confirms the refusal by itself, so a file removed from main or a proof lengthened there while the send was under way
++# goes by pull request:
++#   - $base has the file with the same bytes; or a statement or reduction at that path (never replaced);
++#   - $base has another proof there, and either the refusal is not_shorter and that proof is the very blob the site
++#     judged against ($mc:$file, when mainCommit is known here), or tools/prooflen.py says plainly that this one is not
++#     shorter than it ("not_shorter").
++# Anything else goes by pull request (site.unresolved), like any file the site did not take: $base without the file
++# (main moved past the site's index, or the index was ahead of this fetch), a shorter proof, no $base, a read or a
++# comparison that fails or answers anything else. The site's mainCommit is never trusted for the decision itself:
++# whatever its relation to $base (older, newer, rewritten, unknown in a shallow clone), only $base's tree confirms. The
++# kept copies of the dropped files are deleted only once the batch's list is rewritten (a write that fails keeps them).
++site_drop() {
++  local list="$1" base="$2" at file blob problem lease reason mc on was verdict sure n=0 tmp b
++  local -a gone=()
++  tmp=$(mktemp "$STATE/drop.XXXXXX") || die "could not write your batch"
++  : > "$list.dropped" || { rm -f "$tmp"; die "could not write your batch"; }
++  while IFS=$'\t' read -r at file blob problem lease; do
++    reason=""; mc=""
++    IFS=$'\t' read -r _ reason mc < <(awk -F'\t' -v f="$file" '$1 == f { print; exit }' "$BATCH_DIR/site.dropped") || true
++    if [[ -z $reason ]]; then printf '%s\t%s\t%s\t%s\t%s\n' "$at" "$file" "$blob" "$problem" "$lease" >> "$tmp" || die "could not write your batch"; continue; fi
++    sure=""
++    if [[ $base =~ ^[0-9a-f]{40}$ ]] && on=$(git rev-parse -q --verify "$base:$file" 2>/dev/null) && [[ $on =~ ^[0-9a-f]{40}$ ]]; then
++      if [[ $on == "$blob" ]]; then sure="the same file is on upstream main"
++      elif [[ $file != proofs/* ]]; then sure="upstream main has another $file (a statement or reduction is never replaced)"
++      elif [[ $reason == not_shorter && $mc =~ ^[0-9a-f]{40}$ ]] && was=$(git rev-parse -q --verify "$mc:$file" 2>/dev/null) && [[ $was == "$on" ]]; then
++        sure="upstream main's proof is the one the site compared it with"
++      else
++        verdict=""
++        if git cat-file blob "$on" > "$tmp.old" 2>/dev/null && git cat-file blob "$blob" > "$tmp.new" 2>/dev/null; then
++          verdict=$(python3 -I "$ROOT/tools/prooflen.py" "$tmp.old" "$tmp.new" 2>/dev/null) || verdict=""
++        fi
++        [[ $verdict =~ ^not_shorter\ [0-9]+\ [0-9]+$ ]] && sure="not shorter than upstream main's proof (tools/prooflen.py: $verdict)"
++      fi
++    fi
++    if [[ -z $sure ]]; then
++      echo "oma: the site turned $file away as $reason${mc:+ on main at ${mc:0:12}}, but upstream main as fetched does not confirm it: it goes by pull request"
++      printf '%s\n' "$file" >> "$BATCH_DIR/site.unresolved"
++      printf '%s\t%s\t%s\t%s\t%s\n' "$at" "$file" "$blob" "$problem" "$lease" >> "$tmp" || die "could not write your batch"
++      continue
++    fi
++    echo "oma: dropped $file: $reason ($sure; not sent again, not by pull request)"
++    printf '%s\t%s\t%s\t%s\t%s\n' "$at" "$file" "$blob" "$problem" "$lease" >> "$list.dropped" || die "could not write your batch"
++    gone+=("$blob"); n=$(( n + 1 ))
++  done < "$list"
++  rm -f "$tmp.old" "$tmp.new"
++  mv -f "$tmp" "$list" || die "could not write your batch"
++  for b in ${gone[@]+"${gone[@]}"}; do rm -f "$BATCH_DIR/files/$b"; done   # (only now: the list no longer names them)
++  if [ -s "$BATCH_DIR/site-wait.tsv" ]; then
++    awk -F'\t' 'FILENAME == ARGV[1] { d[$2] = 1; next } !($2 in d)' "$list.dropped" "$BATCH_DIR/site-wait.tsv" > "$BATCH_DIR/site-wait.tmp" &&
++      mv -f "$BATCH_DIR/site-wait.tmp" "$BATCH_DIR/site-wait.tsv"
++    [ -s "$BATCH_DIR/site-wait.tsv" ] || rm -f "$BATCH_DIR/site-wait.tsv"
++  fi
++  release_dropped "$list.dropped"
++  rm -f "$list.dropped" "$BATCH_DIR/site.dropped"
++  if (( n > 0 )); then echo "oma: $n files dropped as already on upstream main (already_on_main, not_shorter): take other problems"; fi
++  return 0
++}
++release_dropped() {  # $1: queue lines of files dropped as on main: their leases given back (reason other: nothing sent)
++  local at file blob problem lease
++  while IFS=$'\t' read -r at file blob problem lease; do
++    [[ -n ${lease:-} && $lease != none ]] || continue
++    curl -sS -m 30 -o /dev/null -X POST "$SITE/api/desk/release?lease=$lease&reason=other" 2>/dev/null || true
++    [[ "$(cat "$STATE/leases/$problem" 2>/dev/null)" != "$lease" ]] || rm -f "$STATE/leases/$problem"
++    rm -f "$BATCH_DIR/beats/$lease"
++  done < "$1"
++}
+ batch_send() (
+   batch_lock; trap 'rm -f "${idx:-}"; [ -z "${sending:-}" ] || rm -f "$sending.pushed" "$sending.order"; batch_unlock' EXIT
+   sending="$BATCH_DIR/sending.tsv"
+@@ -586,6 +663,21 @@ open(sys.argv[4], "w", encoding="utf-8").write("".join("\t".join(r) + "\n" for r
+   if (( n == 0 )); then rm -f "$sending" "$BATCH_DIR/branch" "$BATCH_DIR/commit"; echo "oma: nothing left to send in your batch"; exit 0; fi
+   if [[ ${OMA_SUBMIT:-} == site || ${OMA_SUBMIT:-} == shadow ]]; then
+     rc=0; site_send "$sending" || rc=$?
++    # turned away as on main (site.dropped), whichever mode: dropped here, before either way of sending the rest
++    if [[ $rc == 0 || $rc == 10 ]] && [ -s "$BATCH_DIR/site.dropped" ]; then
++      # (the site's refusals are advisory: confirmed against upstream main fetched NOW, after the site answered, into a
++      # ref of its own; never against $base, fetched before the send. Not fetched: nothing is confirmed, all by pull request)
++      confirm=""
++      if git fetch -q --no-tags --no-write-fetch-head "https://github.com/$UPSTREAM_REPO.git" "+refs/heads/main:refs/oma/confirm-main" 2>/dev/null; then
++        confirm=$(git rev-parse -q --verify 'refs/oma/confirm-main^{commit}' 2>/dev/null) || confirm=""
++      fi
++      [[ -n $confirm ]] || echo "oma: could not fetch upstream main to confirm the site's refusals: those files go by pull request"
++      site_drop "$sending" "$confirm"
++      git update-ref -d refs/oma/confirm-main 2>/dev/null || true
++      n=$(grep -c . "$sending" || true)
++      if (( n == 0 )); then rm -f "$sending" "$BATCH_DIR/branch" "$BATCH_DIR/commit" "$BATCH_DIR/failed-at" "$BATCH_DIR/site.dropped"; echo "oma: nothing left to send in your batch"; exit 0; fi
++    fi
++    rm -f "$BATCH_DIR/site.dropped"
+     if [[ $rc == 0 && ${OMA_SUBMIT} == site ]]; then   # the site lands what it took itself: no pull request for those
+       url="$SITE/api/submissions/$(cat "$BATCH_DIR/site.last")"
+       [ -f "$BATCH_DIR/site.unresolved" ] || { cut -f2 "$sending" > "$BATCH_DIR/site.unresolved"; : > "$BATCH_DIR/site.later"; }   # no answer read: all by pull request
+diff --git a/tools/site_batch.sh b/tools/site_batch.sh
+index 112a7d6cb..d3b6011df 100644
+--- a/tools/site_batch.sh
++++ b/tools/site_batch.sh
+@@ -110,7 +110,7 @@ ms_gitdir() {
+   if [[ ! -f $d/HEAD ]]; then
+     rm -rf "$d.new" && ms_t git init -q --bare "$d.new" && mv "$d.new" "$d" || return 1
+     if [[ -d $d.old ]]; then
+-      for k in "$d.old"/oma-added "$d.old"/oma-normlen.*.tsv; do [[ -e $k ]] && mv "$k" "$d/"; done
++      for k in "$d.old"/oma-added "$d.old"/oma-normlen.*.tsv "$d.old"/oma-purge-last; do [[ -e $k ]] && mv "$k" "$d/"; done
+     fi
+   fi
+   rm -rf "$d.old"
+@@ -129,7 +129,7 @@ ms_gitdir() {
+   fi
+   # (a ref of its own whose commit is gone, say pruned from the checkout's objects it borrowed: deleted, never a fetch
+   # or a walk failing on it run after run)
+-  for k in refs/batch/main-full refs/batch/main-full-sync; do
++  for k in refs/batch/main-full refs/batch/main-full-sync refs/batch/main-purge; do
+     GIT_NO_LAZY_FETCH=1 ms_t git --git-dir="$d" rev-parse -q --verify "$k" > /dev/null 2>&1 || continue
+     GIT_NO_LAZY_FETCH=1 ms_t git --git-dir="$d" cat-file -e "$k^{commit}" 2> /dev/null || ms_t git --git-dir="$d" update-ref -d "$k" 2> /dev/null
+   done
+@@ -413,12 +413,144 @@ ms_bounded() {
+   wait "$pid"; rc=$?
+   rm -rf "${MS_DIR:?}"; return $rc
+ }
++# --- the queue's purge, confirmed by this job (lib/mainpurge.ts) ------------------------------------------------------
++# Queued receipts that can no longer land are rejected before any claim, but never on the site's copy of main alone
++# (it may lag main: an upstream revert or a lengthened proof leaves no trace in it until the next sync). In --main-sync
++# only (tools/batch_pr.sh runs it in the background, never waited for by a claim: a claim is never delayed by it), after
++# the sync, within SITE_PURGE_SECONDS (180) and before SITE_DEADLINE, stopped at its end whatever it is doing; SITE_PURGE=0:
++# none. Up to SITE_PURGE_ROUNDS (5) rounds of:
++#   - purge_candidates: the site offers at most 200 receipts its copy says cannot land (seq, path, gitBlob, the
++#     candidate's normLen for a proof that differs, a reason it guesses), first those at the paths main added or changed
++#     since this checkout's last purge (oma-purge-last in --main-sync's own git dir, ${GD}), then a sweep of the queue;
++#   - each judged on main as fetched by THIS job after the first offer (refs/batch/main-purge in --main-sync's own git
++#     dir: a SYNC_FETCH of origin's main, as the sync's own, that takes no lock in the checkout and leaves none; never the
++#     sync's earlier fetch, which predates the offer), every tree and blob read there ("${G[@]}"), exactly as a claim
++#     judges a file before its checks: the path in that tree (a regular file) with the candidate's blob, or a statement or
++#     reduction there (already_on_main); a proof there whose length (tools/prooflen.py, of main's blob read here) the
++#     candidate's is not shorter than by the shortest-proof rule (prooflen.py's own `shorter`): not_shorter. A path not
++#     there, a shorter proof, a blob that cannot be read in time, a length unknown, anything malformed: not confirmed;
++#   - purge_confirm: the confirmed ones (commit, when it was fetched), which the site rejects only if still as offered
++#     (queued, never claimed, received by then).
++# Any failure (the fetch, a call, the tree) confirms nothing: the receipts stay queued for a claim to decide.
++PG_DIR="$BC/purge"
++# pg_len <main's blob> <the candidate's normLen>: "shorter|not_shorter <main's length>" (cached by blob), or fails
++pg_len() {
++  local b=$1 n=$2 f="$PG_DIR/blob.$1" s m
++  if [[ ! -f $f.len ]]; then
++    s=$(ms_secs 30) || return 1
++    timeout -k 2 "$s" "${G[@]}" cat-file blob "$b" > "$f" 2> /dev/null || return 1   # (a blob-less clone fetches it)
++    [[ $(timeout -k 2 "$s" "${G[@]}" hash-object --no-filters -t blob "$f" 2> /dev/null) == "$b" ]] || return 1   # (read whole)
++    python3 -I "$ROOT/tools/prooflen.py" "$f" > "$f.len.tmp" 2> /dev/null && mv "$f.len.tmp" "$f.len" || return 1
++  fi
++  m=$(cat "$f.len"); [[ $m =~ ^[0-9]+$ ]] || return 1
++  python3 -I -c 'import runpy, sys
++m = runpy.run_path(sys.argv[1])
++o, n = int(sys.argv[2]), int(sys.argv[3])
++print("shorter" if m["shorter"](o, n) else "not_shorter", o)' "$ROOT/tools/prooflen.py" "$m" "$n" 2> /dev/null
++}
++purge_run() {
++  local C0 lastf last round rounds ans sk n PC="" pobs="" k seq path blob len line mb conf=0 rej res cur
++  local -a P=()
++  local -A on=()
++  rm -rf "${PG_DIR:?}"; mkdir -p "$PG_DIR" "$MS_DIR" || return 1
++  C0=$("${G[@]}" rev-parse --verify -q "$MAIN_REF") || return 1
++  [[ $GD != "$WS" && -d $GD ]] || return 1   # (--main-sync only: its own git dir, never the checkout's)
++  lastf="$GD/oma-purge-last"
++  last=$(cat "$lastf" 2> /dev/null) || last=""
++  : > "$PG_DIR/paths"
++  if [[ $last =~ ^[0-9a-f]{40}$ && $last != "$C0" ]]; then
++    mgit diff-tree -r --name-only --no-renames --diff-filter=AM "$last" "$C0" -- statements reductions proofs 2> /dev/null |
++      grep -E "$SUB_RE" | head -n 500 > "$PG_DIR/paths" || : > "$PG_DIR/paths"
++  fi
++  rounds=${SITE_PURGE_ROUNDS:-5}; [[ $rounds =~ ^[1-9][0-9]?$ ]] || rounds=5
++  for (( round = 1; round <= rounds; round++ )); do
++    if (( round == 1 )); then jq -R . "$PG_DIR/paths" | jq -sc '{action: "purge_candidates", paths: .}' > "$PG_DIR/req.json"
++    else printf '{"action":"purge_candidates"}' > "$PG_DIR/req.json"; fi
++    ans=$(main_api "$PG_DIR/req.json") && jq -e '.ok == true and (.candidates | type == "array")' <<< "$ans" > /dev/null 2>&1 ||
++      { log "purge: the site's candidates could not be read: nothing purged"; return 1; }
++    (( round == 1 )) && { echo "$C0" > "$lastf.tmp" && mv "$lastf.tmp" "$lastf"; } 2> /dev/null
++    sk=$(jq -r '.skipped // ""' <<< "$ans")
++    [[ -z $sk ]] || { log "purge: nothing offered ($sk)"; return 0; }
++    jq -r '.candidates[] | [(.seq | tostring), (.path | tostring), (.gitBlob | tostring), (if (.normLen | type) == "number" then .normLen | tostring else "-" end)] | @tsv' \
++      <<< "$ans" > "$PG_DIR/cands.tsv" 2> /dev/null || { log "purge: the site's candidates are not readable: nothing purged"; return 1; }
++    n=$(wc -l < "$PG_DIR/cands.tsv")
++    if (( n > 0 )); then
++      if [[ -z $PC ]]; then
++        # main as it is now, fetched after the offer: the tree every candidate is judged on
++        pobs=$(date -u +%s)
++        mgit "${SYNC_FETCH[@]}" origin "+refs/heads/main:refs/batch/main-purge" 2> /dev/null &&
++          PC=$("${G[@]}" rev-parse --verify -q refs/batch/main-purge) && [[ $PC =~ ^[0-9a-f]{40}$ ]] ||
++          { log "purge: main could not be fetched: nothing purged"; return 1; }
++      fi
++      cut -f2 "$PG_DIR/cands.tsv" | grep -E "$SUB_RE" | sort -u > "$PG_DIR/cpaths"
++      on=()
++      if [[ -s $PG_DIR/cpaths ]]; then
++        mapfile -t P < "$PG_DIR/cpaths"
++        mgit ls-tree -z "$PC" -- "${P[@]}" > "$PG_DIR/tree" 2> /dev/null || { log "purge: main's tree could not be read: nothing purged"; return 1; }
++        while IFS= read -r -d '' line; do
++          # "<mode> <type> <blob>\t<path>": a regular file only (a symlink or anything else: not confirmed)
++          [[ $line =~ ^(100644|100755)\ blob\ ([0-9a-f]{40})$'\t'(.+)$ ]] && on[${BASH_REMATCH[3]}]=${BASH_REMATCH[2]}
++        done < "$PG_DIR/tree"
++      fi
++      : > "$PG_DIR/confirmed"
++      while IFS=$'\t' read -r seq path blob len; do
++        [[ $seq =~ ^[1-9][0-9]{0,15}$ && $path =~ $SUB_RE && $blob =~ ^[0-9a-f]{40}$ ]] || continue
++        mb=${on[$path]:-}; [[ -n $mb ]] || continue   # not on main as fetched: not confirmed
++        if [[ $mb == "$blob" || $path != proofs/* ]]; then
++          jq -nc --argjson s "$seq" --arg p "$path" '{seq: $s, path: $p, reason: "already_on_main"}' >> "$PG_DIR/confirmed"
++        elif [[ $len =~ ^[0-9]{1,9}$ ]]; then
++          ms_secs 10 > /dev/null || break   # (out of time: what is confirmed so far is sent)
++          res=$(pg_len "$mb" "$len") || continue
++          [[ $res =~ ^not_shorter\ ([0-9]+)$ ]] || continue
++          jq -nc --argjson s "$seq" --arg p "$path" --argjson l "$len" --argjson m "${BASH_REMATCH[1]}" \
++            '{seq: $s, path: $p, reason: "not_shorter", len: $l, mainLen: $m}' >> "$PG_DIR/confirmed"
++        fi
++      done < "$PG_DIR/cands.tsv"
++      k=$(wc -l < "$PG_DIR/confirmed")
++      if (( k > 0 )); then
++        jq -sc --arg c "$PC" --arg o "$(date -u -d "@$pobs" +%Y-%m-%dT%H:%M:%SZ)" '{action: "purge_confirm", commit: $c, observedAt: $o, confirmed: .}' \
++          "$PG_DIR/confirmed" > "$PG_DIR/req.json" || return 1
++        res=$(main_api "$PG_DIR/req.json") && jq -e '.ok == true and (.rejected | type == "array")' <<< "$res" > /dev/null 2>&1 ||
++          { log "purge: the confirmations were not answered (nothing is rejected that the site did not answer for)"; return 1; }
++        rej=$(jq '.rejected | length' <<< "$res"); conf=$(( conf + rej ))
++      else rej=0; fi
++      log "purge: round $round: $n offered, $k confirmed on main ${PC:0:12}, $rej rejected"
++    fi
++    cur=$(jq -r '.cursor // 0' <<< "$ans")
++    [[ $cur == 0 ]] && break   # (the sweep reached the end of the queue)
++    ms_secs 20 > /dev/null || break
++  done
++  log "purge: $conf queued receipt(s) rejected as on main"
++  return 0
++}
++# purge_bounded <seconds>: purge_run in a process of its own, stopped at the end of that budget (as ms_bounded)
++purge_bounded() {
++  local b=$1 end pid pids k
++  end=$(( $(date +%s) + b ))
++  ( ms_end=$(( end - 4 )); purge_run ) & pid=$!
++  while kill -0 "$pid" 2> /dev/null && (( $(date +%s) < end - 2 )); do command sleep 0.2; done
++  if kill -0 "$pid" 2> /dev/null; then
++    log "purge: ran out of its ${b} s: stopped"
++    pids=$(tree_pids "$pid"); kill -TERM $pids 2> /dev/null
++    for (( k = 0; k < 20; k++ )); do kill -0 "$pid" 2> /dev/null || break; command sleep 0.1; done
++    kill -KILL $pids 2> /dev/null
++  fi
++  wait "$pid"
++  rm -rf "${PG_DIR:?}" "${MS_DIR:?}"; return 0
++}
+ if [[ ${1:-} == --main-sync ]]; then
+   b=${SITE_MAIN_SYNC_FULL_SECONDS:-1500}; [[ $b =~ ^[0-9]+$ ]] || b=1500
+   d=${SITE_DEADLINE:-0}; [[ $d =~ ^[0-9]+$ ]] || d=0
+   (( d == 0 || d >= $(date +%s) + b )) || b=$(( d - $(date +%s) ))
+   (( b > 4 )) || { log "main index: no time for a sync before the deadline"; exit 0; }
+-  ms_bounded full "$b"; exit 0
++  ms_bounded full "$b"
++  # then the queue's purge, confirmed on main as this job fetches it (above), in its own budget
++  if [[ ${SITE_PURGE:-1} != 0 ]]; then
++    p=${SITE_PURGE_SECONDS:-180}; [[ $p =~ ^[0-9]+$ ]] || p=180
++    (( d == 0 || d >= $(date +%s) + p )) || p=$(( d - $(date +%s) ))
++    if (( p > 20 )); then purge_bounded "$p"; else log "purge: no time before the deadline"; fi
++  fi
++  exit 0
+ fi
+ 
+ # --- credit (both modes) ---------------------------------------------------------------------------------------------

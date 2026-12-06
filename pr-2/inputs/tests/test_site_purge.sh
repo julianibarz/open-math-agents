@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# The queue's purge, the batch job's side (tools/site_batch.sh --main-sync, purge_run; lib/mainpurge.ts), against a
+# local origin, a blob-less clone and a mock site (tests/mock_purge_site.py): the site only OFFERS candidates from its
+# copy of main; the job confirms each on main as it fetches it itself, after the offer, and sends back only those:
+# a statement or reduction on main (any bytes), a file with the same blob (already_on_main); a proof on main that the
+# candidate is not shorter than, main's length measured here with tools/prooflen.py (not_shorter, both lengths sent).
+# Never confirmed: a path main no longer has (removed upstream after the site's copy was synced), a proof main
+# lengthened since (the candidate now shorter), a symlink, a candidate without its length, a malformed one; nothing at
+# all when main cannot be fetched or its tree read, when the candidates cannot be read, when the site offers nothing
+# (closed), or when main's proof cannot be measured (prooflen.py failing). The paths main added since this checkout's
+# last purge are named in the first call; rounds go on while the cursor has not come back to 0; a slow site is stopped
+# at SITE_PURGE_SECONDS; SITE_PURGE=0 runs none; a claim run never runs it.
+# Run: bash tests/test_site_purge.sh
+set -uo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+fx=$(mktemp -d)
+PORT=$((20000 + RANDOM % 20000))
+export MOCK_SITE="$fx/site"; mkdir -p "$MOCK_SITE"
+python3 -I "$here/tests/mock_purge_site.py" "$PORT" & MOCK=$!
+trap 'kill $MOCK 2>/dev/null; rm -rf "$fx"' EXIT
+FAILS=0
+fail() { echo "FAIL: $*" >&2; FAILS=$((FAILS + 1)); }
+ok() { echo "PASS: $*"; }
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+export REPO=o/r OMA_SITE="http://127.0.0.1:$PORT" SITE_OIDC=test-oidc
+for i in $(seq 1 30); do curl -s -o /dev/null "$OMA_SITE/api/queue" && break; sleep 0.2; done
+
+git init -q --bare -b main "$fx/origin.git"
+git -C "$fx/origin.git" config uploadpack.allowFilter true
+git -C "$fx/origin.git" config uploadpack.allowAnySHA1InWant true
+git init -q -b main "$fx/seed"; mkdir -p "$fx/seed/statements" "$fx/seed/proofs" "$fx/seed/reductions"
+push() { git -C "$fx/seed" add -A && git -C "$fx/seed" commit -qm "$1" && git -C "$fx/seed" push -q "file://$fx/origin.git" main; }
+blob() { printf '%s' "$1" | git hash-object --stdin; }
+plen() { printf '%s' "$1" > "$fx/len.lean"; python3 -I "$here/tools/prooflen.py" "$fx/len.lean"; }
+long="theorem p : True := by
+  $(printf 'simp only [and_self, and_true, true_and]; %.0s' $(seq 1 12))
+  trivial
+"
+short="theorem p : True := by trivial
+"
+printf '%s' "theirs" > "$fx/seed/statements/st.lean"
+printf '%s' "red" > "$fx/seed/reductions/rd.R1.lean"
+printf '%s' "$long" > "$fx/seed/proofs/ns.lean"          # a long proof: a candidate of the same length is not shorter
+printf '%s' "$long" > "$fx/seed/proofs/sh.lean"          # a candidate much shorter: shorter, never confirmed
+printf '%s' "same" > "$fx/seed/proofs/same.lean"
+printf '%s' "$short" > "$fx/seed/proofs/len.lean"        # lengthened upstream below
+printf '%s' "gone" > "$fx/seed/statements/gone.lean"     # removed upstream below
+printf '%s' "$long" > "$fx/seed/proofs/nolen.lean"
+ln -s st.lean "$fx/seed/statements/link.lean"
+push one
+# upstream main moves after the site's copy was synced (the site still lists both as on main): one statement removed,
+# one proof lengthened
+git -C "$fx/seed" rm -q statements/gone.lean
+printf '%s' "$long" > "$fx/seed/proofs/len.lean"
+push two
+git clone -q --filter=blob:none --no-checkout "file://$fx/origin.git" "$fx/ws" 2>/dev/null
+mkdir -p "$fx/repo/tools"; cp "$here/tools/site_batch.sh" "$here/tools/batch_lib.sh" "$here/tools/main_sync.py" "$here/tools/prooflen.py" "$fx/repo/tools/"
+MSG="$fx/ws/.git/oma-main-sync"   # (--main-sync's own git dir: the purge fetches and reads there, never in the checkout's)
+run() { RC=0; rm -f "$MOCK_SITE"/candidates.log "$MOCK_SITE"/confirm.log; WS="$fx/ws" BC="$fx/bc" bash "$fx/repo/tools/site_batch.sh" "$@" > "$fx/out" 2> "$fx/err" || RC=$?; }
+cand() { jq -nc --argjson s "$1" --arg p "$2" --arg b "$3" --argjson n "${4:-null}" --arg r "${5:-already_on_main}" '{seq: $s, path: $p, gitBlob: $b, normLen: $n, reason: $r}'; }
+offer() {  # <n> <cursor> <candidate lines...>: the answer to the n-th purge_candidates call
+  local n=$1 c=$2; shift 2
+  printf '%s\n' "$@" | jq -sc --argjson c "$c" '{ok: true, candidates: ., commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", scanned: 9, cursor: $c, bytes: 0}' > "$MOCK_SITE/cands.$n.json"
+}
+confirmed() { jq -c '.confirmed[]' "$MOCK_SITE/confirm.log" 2>/dev/null | jq -sc 'map({seq, reason, len, mainLen}) | sort_by(.seq)'; }
+
+# 1. one round: each candidate judged on main as fetched now
+L=$(plen "$long")
+offer 1 0 \
+  "$(cand 1 statements/st.lean "$(blob mine)")" \
+  "$(cand 2 reductions/rd.R1.lean "$(blob other)")" \
+  "$(cand 3 proofs/same.lean "$(blob same)")" \
+  "$(cand 4 proofs/ns.lean "$(blob "$long -- mine")" "$L" not_shorter)" \
+  "$(cand 5 proofs/sh.lean "$(blob "$short")" "$(plen "$short")" not_shorter)" \
+  "$(cand 6 statements/gone.lean "$(blob mine)")" \
+  "$(cand 7 proofs/len.lean "$(blob "$short -- x")" "$(plen "$short")" not_shorter)" \
+  "$(cand 8 statements/link.lean "$(blob x)")" \
+  "$(cand 9 proofs/nolen.lean "$(blob y)" null not_shorter)" \
+  "$(cand 10 'proofs/../x.lean' "$(blob y)")" \
+  "$(cand 11 statements/absent.lean nothex)"
+run --main-sync
+want='[{"seq":1,"reason":"already_on_main","len":null,"mainLen":null},{"seq":2,"reason":"already_on_main","len":null,"mainLen":null},{"seq":3,"reason":"already_on_main","len":null,"mainLen":null},{"seq":4,"reason":"not_shorter","len":'"$L"',"mainLen":'"$L"'}]'
+[[ $(confirmed) == "$want" ]] && ok "only what main as fetched confirms (removed upstream, lengthened upstream, shorter, symlink, no length, malformed: not)" ||
+  fail "confirmed: $(confirmed) / want $want; $(grep purge "$fx/err")"
+C=$(git -C "$fx/origin.git" rev-parse main)
+[[ $(jq -r .commit "$MOCK_SITE/confirm.log") == "$C" ]] && ok "the commit sent is main as fetched after the offer" || fail "commit: $(jq -r .commit "$MOCK_SITE/confirm.log")"
+o=$(jq -r .observedAt "$MOCK_SITE/confirm.log"); [[ $o =~ ^20[0-9-]+T[0-9:]+Z$ ]] && (( $(date -u -d "$o" +%s) <= $(date +%s) )) && ok "observedAt: when main was fetched" || fail "observedAt $o"
+[[ $(git -C "$MSG" rev-parse refs/batch/main-purge) == "$C" ]] && ok "fetched into refs/batch/main-purge of --main-sync's own git dir" || fail "no purge ref"
+! git -C "$fx/ws" rev-parse -q --verify refs/batch/main-purge > /dev/null && [[ ! -e $fx/ws/.git/oma-purge-last && $(cat "$MSG/oma-purge-last") =~ ^[0-9a-f]{40}$ ]] &&
+  ! ls "$fx/ws/.git" | grep -q '\.lock$' && ok "nothing of the purge's in the checkout's git dir (no ref, no state, no lock)" || fail "the purge wrote in the checkout's git dir"
+[[ $(jq -c .paths "$MOCK_SITE/candidates.log") == "[]" ]] && ok "first purge: no paths (no earlier purge in this checkout)" || fail "paths: $(cat "$MOCK_SITE/candidates.log")"
+grep -q "purge: 4 queued receipt(s) rejected" "$fx/err" && ok "logged" || fail "log: $(grep purge "$fx/err")"
+
+# 2. the next purge names the paths main added or changed since this checkout's last one
+rm -f "$MOCK_SITE"/cands.*.json
+printf '%s' "new" > "$fx/seed/statements/new.lean"; printf '%s' "$long " > "$fx/seed/proofs/same.lean"; printf '%s' x > "$fx/seed/README"; push three
+run --main-sync
+[[ $(jq -c .paths "$MOCK_SITE/candidates.log") == '["proofs/same.lean","statements/new.lean"]' ]] && ok "paths since the last purge" || fail "paths: $(cat "$MOCK_SITE/candidates.log")"
+[[ ! -s $MOCK_SITE/confirm.log ]] && ok "no candidates: nothing sent" || fail "a confirm with no candidates"
+
+# 3. rounds while the cursor has not come back to 0, at most SITE_PURGE_ROUNDS
+offer 1 5 "$(cand 21 statements/st.lean "$(blob a)")"; offer 2 9 "$(cand 22 statements/st.lean "$(blob b)")"; offer 3 0 "$(cand 23 statements/st.lean "$(blob c)")"
+run --main-sync
+[[ $(wc -l < "$MOCK_SITE/candidates.log") == 3 && $(confirmed | jq -c 'map(.seq)') == "[21,22,23]" ]] && ok "three rounds, up to the cursor back at 0" || fail "rounds: $(wc -l < "$MOCK_SITE/candidates.log") $(confirmed)"
+[[ $(sed -n 2p "$MOCK_SITE/candidates.log" | jq -c .paths) == null ]] && ok "paths only in the first round" || fail "paths in round 2"
+rm -f "$MOCK_SITE"/cands.*.json; offer 1 5 "$(cand 21 statements/st.lean "$(blob a)")"; offer 2 9; offer 3 0
+SITE_PURGE_ROUNDS=2 run --main-sync
+[[ $(wc -l < "$MOCK_SITE/candidates.log") == 2 ]] && ok "SITE_PURGE_ROUNDS" || fail "rounds: $(wc -l < "$MOCK_SITE/candidates.log")"
+
+# 4. main cannot be fetched: nothing confirmed, nothing sent
+rm -f "$MOCK_SITE"/cands.*.json; offer 1 0 "$(cand 31 statements/st.lean "$(blob a)")"
+git -C "$fx/ws" remote set-url origin "file://$fx/nowhere.git"
+run --main-sync
+[[ ! -s $MOCK_SITE/confirm.log ]] && ok "main not fetched: nothing confirmed" || fail "confirmed without a fetch: $(cat "$MOCK_SITE/confirm.log")"
+git -C "$fx/ws" remote set-url origin "file://$fx/origin.git"
+
+# 5. the candidates unreadable, or nothing offered (the gate closed): no fetch, nothing sent
+echo 503 > "$MOCK_SITE/cands_status"; git -C "$MSG" update-ref -d refs/batch/main-purge
+run --main-sync
+[[ ! -s $MOCK_SITE/confirm.log ]] && ! git -C "$MSG" rev-parse -q --verify refs/batch/main-purge > /dev/null && grep -q "candidates could not be read" "$fx/err" &&
+  ok "candidates unreadable: nothing" || fail "candidates unreadable: $(grep purge "$fx/err")"
+rm -f "$MOCK_SITE/cands_status"
+echo '{"ok": true, "candidates": [], "skipped": "closed"}' > "$MOCK_SITE/cands.1.json"
+run --main-sync
+[[ ! -s $MOCK_SITE/confirm.log ]] && grep -q "nothing offered (closed)" "$fx/err" && ok "closed: nothing" || fail "closed: $(grep purge "$fx/err")"
+
+# 6. main's proof cannot be measured (prooflen.py fails): the proof not confirmed, the statement still is
+rm -f "$MOCK_SITE"/cands.*.json
+offer 1 0 "$(cand 41 statements/st.lean "$(blob a)")" "$(cand 42 proofs/ns.lean "$(blob "$long -- v")" "$L" not_shorter)"
+mkdir -p "$fx/shim"; real=$(command -v python3)
+printf '#!/bin/sh\nfor a in "$@"; do case "$a" in *prooflen.py) [ "$1" = -I ] && [ "$2" = "$a" ] && exit 1;; esac; done\nexec %s "$@"\n' "$real" > "$fx/shim/python3"; chmod +x "$fx/shim/python3"
+rm -rf "$fx/bc"; PATH="$fx/shim:$PATH" run --main-sync
+[[ $(confirmed | jq -c 'map(.seq)') == "[41]" ]] && ok "a proof that cannot be measured: not confirmed" || fail "prooflen failing: $(confirmed)"
+
+# 7. the confirmations not answered: logged, nothing more
+rm -f "$MOCK_SITE"/cands.*.json; offer 1 5 "$(cand 51 statements/st.lean "$(blob a)")"; offer 2 0 "$(cand 52 statements/st.lean "$(blob b)")"
+echo 500 > "$MOCK_SITE/confirm_status"
+run --main-sync
+[[ $(wc -l < "$MOCK_SITE/candidates.log") == 1 ]] && grep -q "confirmations were not answered" "$fx/err" && ok "confirm failing: stops" || fail "confirm failing: $(grep purge "$fx/err")"
+rm -f "$MOCK_SITE/confirm_status"
+
+# 8. a slow site: stopped at SITE_PURGE_SECONDS; SITE_PURGE=0: none
+rm -f "$MOCK_SITE"/cands.*.json; echo 60 > "$MOCK_SITE/cands_delay"
+t=$(date +%s); SITE_PURGE_SECONDS=25 run --main-sync; t=$(( $(date +%s) - t ))
+(( t < 40 )) && grep -Eq "purge: ran out of its 25 s|candidates could not be read" "$fx/err" && [[ ! -s $MOCK_SITE/confirm.log ]] && ok "stopped at its budget ($t s)" || fail "budget: $t s $(grep purge "$fx/err")"
+rm -f "$MOCK_SITE/cands_delay"
+SITE_PURGE=0 run --main-sync
+[[ ! -e $MOCK_SITE/candidates.log ]] && ok "SITE_PURGE=0: none" || fail "SITE_PURGE=0 still asked"
+SITE_DEADLINE=$(( $(date +%s) + 15 )) run --main-sync
+[[ ! -e $MOCK_SITE/candidates.log ]] && ok "no time before the deadline: none" || fail "purged past the deadline"
+
+# 9. a claim run never purges
+run
+[[ ! -e $MOCK_SITE/candidates.log ]] && ok "a claim run: no purge" || fail "a claim run asked for candidates"
+
+(( FAILS == 0 )) && echo "test_site_purge: all passed" || { echo "test_site_purge: $FAILS failed"; exit 1; }
