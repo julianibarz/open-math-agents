@@ -494,18 +494,23 @@ open(sys.argv[7], "w", encoding="utf-8").write("".join("%s\t%s\t%s\n" % (p, drop
 sys.exit(0 if o.get("mode") == "live" else 10)' "$d/out.json" "$BATCH_DIR/site.tsv" "$BATCH_DIR/site.last" "$d/list" "$BATCH_DIR/site.unresolved" "$BATCH_DIR/site.later" "$BATCH_DIR/site.dropped"
 )
 # The files of a batch ($1) the site turned away as on main (site.dropped: path, reason, mainCommit), against upstream
-# main as just fetched ($2, its tree read locally: a shallow clone has it). A file is dropped (its kept copy deleted,
-# its wait for another author's receipt ended, its lease released; not in sent.tsv: nothing was sent) ONLY when that
-# tree confirms the refusal by itself:
+# main as fetched AFTER the site answered ($2: batch_send's refs/oma/confirm-main, its tree read locally: a shallow clone
+# has it). The site's refusals are advisory (it stores nothing for them): a file is dropped (its kept copy deleted, its
+# wait for another author's receipt ended, its lease released; not in sent.tsv: nothing was sent) ONLY when that tree
+# confirms the refusal by itself, so a file removed from main or a proof lengthened there while the send was under way
+# goes by pull request:
 #   - $base has the file with the same bytes; or a statement or reduction at that path (never replaced);
-#   - $base has another proof there, and either it is the very blob the site judged against ($mc:$file, when mainCommit
-#     is known here) or tools/prooflen.py says plainly that this one is not shorter than it ("not_shorter").
+#   - $base has another proof there, and either the refusal is not_shorter and that proof is the very blob the site
+#     judged against ($mc:$file, when mainCommit is known here), or tools/prooflen.py says plainly that this one is not
+#     shorter than it ("not_shorter").
 # Anything else goes by pull request (site.unresolved), like any file the site did not take: $base without the file
 # (main moved past the site's index, or the index was ahead of this fetch), a shorter proof, no $base, a read or a
 # comparison that fails or answers anything else. The site's mainCommit is never trusted for the decision itself:
-# whatever its relation to $base (older, newer, rewritten, unknown in a shallow clone), only $base's tree confirms.
+# whatever its relation to $base (older, newer, rewritten, unknown in a shallow clone), only $base's tree confirms. The
+# kept copies of the dropped files are deleted only once the batch's list is rewritten (a write that fails keeps them).
 site_drop() {
-  local list="$1" base="$2" at file blob problem lease reason mc on was verdict sure n=0 tmp
+  local list="$1" base="$2" at file blob problem lease reason mc on was verdict sure n=0 tmp b
+  local -a gone=()
   tmp=$(mktemp "$STATE/drop.XXXXXX") || die "could not write your batch"
   : > "$list.dropped" || { rm -f "$tmp"; die "could not write your batch"; }
   while IFS=$'\t' read -r at file blob problem lease; do
@@ -516,7 +521,7 @@ site_drop() {
     if [[ $base =~ ^[0-9a-f]{40}$ ]] && on=$(git rev-parse -q --verify "$base:$file" 2>/dev/null) && [[ $on =~ ^[0-9a-f]{40}$ ]]; then
       if [[ $on == "$blob" ]]; then sure="the same file is on upstream main"
       elif [[ $file != proofs/* ]]; then sure="upstream main has another $file (a statement or reduction is never replaced)"
-      elif [[ $mc =~ ^[0-9a-f]{40}$ ]] && was=$(git rev-parse -q --verify "$mc:$file" 2>/dev/null) && [[ $was == "$on" ]]; then
+      elif [[ $reason == not_shorter && $mc =~ ^[0-9a-f]{40}$ ]] && was=$(git rev-parse -q --verify "$mc:$file" 2>/dev/null) && [[ $was == "$on" ]]; then
         sure="upstream main's proof is the one the site compared it with"
       else
         verdict=""
@@ -534,10 +539,11 @@ site_drop() {
     fi
     echo "oma: dropped $file: $reason ($sure; not sent again, not by pull request)"
     printf '%s\t%s\t%s\t%s\t%s\n' "$at" "$file" "$blob" "$problem" "$lease" >> "$list.dropped" || die "could not write your batch"
-    rm -f "$BATCH_DIR/files/$blob"; n=$(( n + 1 ))
+    gone+=("$blob"); n=$(( n + 1 ))
   done < "$list"
   rm -f "$tmp.old" "$tmp.new"
   mv -f "$tmp" "$list" || die "could not write your batch"
+  for b in ${gone[@]+"${gone[@]}"}; do rm -f "$BATCH_DIR/files/$b"; done   # (only now: the list no longer names them)
   if [ -s "$BATCH_DIR/site-wait.tsv" ]; then
     awk -F'\t' 'FILENAME == ARGV[1] { d[$2] = 1; next } !($2 in d)' "$list.dropped" "$BATCH_DIR/site-wait.tsv" > "$BATCH_DIR/site-wait.tmp" &&
       mv -f "$BATCH_DIR/site-wait.tmp" "$BATCH_DIR/site-wait.tsv"
@@ -659,7 +665,15 @@ open(sys.argv[4], "w", encoding="utf-8").write("".join("\t".join(r) + "\n" for r
     rc=0; site_send "$sending" || rc=$?
     # turned away as on main (site.dropped), whichever mode: dropped here, before either way of sending the rest
     if [[ $rc == 0 || $rc == 10 ]] && [ -s "$BATCH_DIR/site.dropped" ]; then
-      site_drop "$sending" "$base"
+      # (the site's refusals are advisory: confirmed against upstream main fetched NOW, after the site answered, into a
+      # ref of its own; never against $base, fetched before the send. Not fetched: nothing is confirmed, all by pull request)
+      confirm=""
+      if git fetch -q --no-tags --no-write-fetch-head "https://github.com/$UPSTREAM_REPO.git" "+refs/heads/main:refs/oma/confirm-main" 2>/dev/null; then
+        confirm=$(git rev-parse -q --verify 'refs/oma/confirm-main^{commit}' 2>/dev/null) || confirm=""
+      fi
+      [[ -n $confirm ]] || echo "oma: could not fetch upstream main to confirm the site's refusals: those files go by pull request"
+      site_drop "$sending" "$confirm"
+      git update-ref -d refs/oma/confirm-main 2>/dev/null || true
       n=$(grep -c . "$sending" || true)
       if (( n == 0 )); then rm -f "$sending" "$BATCH_DIR/branch" "$BATCH_DIR/commit" "$BATCH_DIR/failed-at" "$BATCH_DIR/site.dropped"; echo "oma: nothing left to send in your batch"; exit 0; fi
     fi

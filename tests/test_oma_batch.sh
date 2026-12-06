@@ -486,6 +486,54 @@ check "OMA_SUBMIT=site: when site_drop cannot write its temporary file, the send
   '[ $RC -ne 0 ] && [[ "$OUT" == *"could not write your batch"* ]] && [[ "$OUT" != *"dropped proofs/s-n"* ]] && grep -q "proofs/s-na.lean" .oma/batch/sending.tsv'
 echo live-all > "$T/submit_mode"; OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" tools/oma.sh send > /dev/null 2>&1   # (empties the batch)
 echo live-onmain > "$T/submit_mode"
+# Round 4 (Codex 3): the refusals are confirmed against upstream main fetched AFTER the site answered, never against the
+# main fetched before the send. Upstream main changes DURING the POST (tests/mock_desk.py on_submit): s-ka removed, s-kb's
+# proof lengthened (yours now shorter). Both were on main when the send began (main_has): by pull request, not dropped
+site_files ka kb kc; main_has ka kb; : > "$GH_LOG"
+long_kb="theorem kb : True := by
+  $(printf 'simp only [and_self]; %.0s' $(seq 1 30))trivial"
+cat > "$T/on_submit" <<HOOK
+set -e
+cd "$T/seed"; git pull -q origin main
+git rm -q proofs/s-ka.lean
+printf '%s\n' "$long_kb" > proofs/s-kb.lean
+git add -A; git -c user.name=t -c user.email=t@t commit -qm "upstream moved during the send"; git push -q origin HEAD:main
+HOOK
+OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=119 tools/oma.sh send 2>&1)"; RC=$?
+check "OMA_SUBMIT=site: upstream main removes a file and lengthens a proof during the POST: both by pull request (confirmed after the answer)" \
+  '[ $RC -eq 0 ] && [ ! -e "$T/on_submit" ] && grep -qx "\[batch\] 2 files: s-ka, s-kb" "$GH_LOG" && [[ "$OUT" == *"s-ka.lean away as already_on_main"*"does not confirm it"*"s-kb.lean away as not_shorter"*"does not confirm it"* ]] && [[ "$OUT" != *"dropped proofs/s-k"* ]] && ! git show-ref -q --verify refs/oma/confirm-main'
+# - the confirmation fetch fails (upstream unreachable after the answer): nothing dropped, by pull request
+site_files la lb lc; main_has la lb; : > "$GH_LOG"
+printf 'mv "%s/upstream.git" "%s/upstream.off"\n' "$T" "$T" > "$T/on_submit"
+OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=120 tools/oma.sh send 2>&1)"; RC=$?
+mv "$T/upstream.off" "$T/upstream.git"
+check "OMA_SUBMIT=site: the confirmation fetch failing confirms nothing: by pull request" \
+  '[ $RC -eq 0 ] && grep -qx "\[batch\] 2 files: s-la, s-lb" "$GH_LOG" && [[ "$OUT" == *"could not fetch upstream main to confirm"* ]] && [[ "$OUT" != *"dropped proofs/s-l"* ]]'
+# Antigravity (round 3): the shortcut "main's proof is the very one the site compared with" only for a not_shorter
+# refusal: an already_on_main refusal of a proof whose bytes main does not have (here main has a much longer proof than
+# yours, at the very mainCommit the site names) is not confirmed by it, and prooflen.py says yours is shorter: by PR
+site_files ha hb hc; main_has hb; : > "$GH_LOG"
+git -C "$T/seed" pull -q origin main 2>/dev/null
+printf '%s\n' "theorem ha : True := by
+  $(printf 'simp only [and_self]; %.0s' $(seq 1 30))trivial" > "$T/seed/proofs/s-ha.lean"
+git -C "$T/seed" add -A && git -C "$T/seed" commit -qm "a long proof of s-ha" && git -C "$T/seed" push -q origin HEAD:main
+git -C "$T/seed" rev-parse HEAD > "$T/main_commit"
+OUT="$(OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=122 tools/oma.sh send 2>&1)"; RC=$?
+rm -f "$T/main_commit"
+check "OMA_SUBMIT=site: an already_on_main refusal is never confirmed by the not_shorter shortcut (a shorter proof: by pull request)" \
+  '[ $RC -eq 0 ] && grep -qx "\[batch\] 1 files: s-ha" "$GH_LOG" && [[ "$OUT" == *"s-ha.lean away as already_on_main"*"does not confirm it"*"dropped proofs/s-hb.lean: not_shorter"* ]]'
+# Antigravity (round 3): the kept copies of dropped files are deleted only once the batch's list is rewritten: a list
+# that cannot be written stops the send with every copy kept
+mkdir -p "$T/bin-mvfail"
+printf '#!/usr/bin/env bash\n[[ ${@: -1} == */sending.tsv && ${@: -2:1} == */drop.* ]] && exit 1\nexec %q "$@"\n' "$(command -v mv)" > "$T/bin-mvfail/mv"
+chmod +x "$T/bin-mvfail/mv"
+site_files ga gb; main_has ga gb; : > "$GH_LOG"
+kept=$(awk -F'\t' '$2 ~ /s-g[ab]\.lean$/ { print $3 }' .oma/batch/queue.tsv)
+OUT="$(PATH="$T/bin-mvfail:$PATH" OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=121 tools/oma.sh send 2>&1)"; RC=$?
+check "OMA_SUBMIT=site: the batch's list not rewritten: the send stops, the kept copies of the files it would drop are still there" \
+  '[ $RC -ne 0 ] && [[ "$OUT" == *"dropped proofs/s-ga.lean"*"could not write your batch"* ]] && [ "$(echo "$kept" | grep -c .)" = 2 ] && [ -z "$(for b in $kept; do [ -s ".oma/batch/files/$b" ] || echo "$b"; done)" ]'
+echo live-all > "$T/submit_mode"; OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" tools/oma.sh send > /dev/null 2>&1   # (empties the batch)
+echo live-onmain > "$T/submit_mode"
 # another author's identical receipt only QUEUED: not taken yet (theirs may be rejected); kept here, not by pull request,
 # its lease released; sent again later and receipted once theirs is rejected; after OMA_SITE_WAIT_DAYS, by pull request
 site_files m n; : > "$MOCK_LOG"; : > "$GH_LOG"; echo live-queued > "$T/submit_mode"
