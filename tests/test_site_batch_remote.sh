@@ -8,7 +8,8 @@
 # infra deferrals and exit 7, the env_commit blob rule, unrecorded wave rows, lost batches, parity for land, timeout
 # phases, catalogue and local prerequisites, chains. Round 2 (22-36): one case per finding A-O. Round 3 (37-45): one
 # case per behavioural fix (findings 1-5, 7, 8). Round 4 (46-52): findings 1-7. Round 5 (53-61): one case per
-# behavioural fix (two majors, the nits). Round 6 (62-63). After round 7 (64-66): the follow-up minors and nit.
+# behavioural fix (two majors, the nits). Round 6 (62-63). After round 7 (64-66): the follow-up minors and nit. Rebased on site-second-try 68e6418 (67-68):
+# runner failures on the server (runnerFault, at most SITE_RUNNER_FAULTS) and slowPassed.
 # Without SITE_REMOTE_WAVES nothing changes: tests/test_site_batch.sh. Run: bash tests/test_site_batch_remote.sh
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -64,7 +65,7 @@ setup() {
 }
 ago() { date -u -d "@$(( $(date +%s) - $1 ))" +%Y-%m-%dT%H:%M:%S.%3NZ; }
 claim() {   # "<seq>[/<submission>] <path> <handle> <content>" lines -> claim.json (receipt k received 3600-k s ago),
-  local seq p h c out="" b s sub k=0 lines=()   # every file with slow 0 and attempts 1 (the second-try site)
+  local seq p h c out="" b s sub k=0 lines=()   # every file with slow 0, attempts 1, runnerFaults 0 (the second-try site)
   mapfile -t lines
   for l in "${lines[@]}"; do read -r seq _ <<< "$l"; sub=s${seq%%/*}; [[ $seq == */* ]] && sub=${seq#*/}; echo "$sub ${seq%%/*}" >> "$fx/groups"; done
   for l in "${lines[@]}"; do
@@ -73,12 +74,15 @@ claim() {   # "<seq>[/<submission>] <path> <handle> <content>" lines -> claim.js
     b=$(printf '%s' "$c" | git hash-object --stdin); s=$(printf '%s' "$c" | sha256sum | cut -d' ' -f1)
     out+=$(jq -nc --argjson q "$seq" --arg p "$p" --arg h "$h" --arg c "$c" --arg b "$b" --arg s "$s" --arg at "$(ago $(( 3600 - k )))" \
       --arg sub "$sub" --argjson g "$(awk -v s="$sub" '$1 == s { print $2 }' "$fx/groups" | sort -nu | jq -sc '.')" \
-      '{seq: $q, path: $p, gitBlob: $b, sha256: $s, content: $c, handle: $h, receivedAt: $at, submission: $sub, group: $g, agent: "a", model: "m", claims: [], slow: 0, attempts: 1}')
+      '{seq: $q, path: $p, gitBlob: $b, sha256: $s, content: $c, handle: $h, receivedAt: $at, submission: $sub, group: $g, agent: "a", model: "m", claims: [], slow: 0, attempts: 1, runnerFaults: 0}')
     out+=$'\n'
   done
   jq -sc '.' <<< "$out" > "$MOCK_SITE/claim.json"
 }
 slow() { jq --argjson s "$1" --argjson n "$2" 'map(if .seq == $s then . + {slow: $n} else . end)' "$MOCK_SITE/claim.json" > "$fx/cj" && mv "$fx/cj" "$MOCK_SITE/claim.json"; }
+runf() { jq --argjson s "$1" --argjson n "$2" 'map(if .seq == $s then . + {runnerFaults: $n} else . end)' "$MOCK_SITE/claim.json" > "$fx/cj" && mv "$fx/cj" "$MOCK_SITE/claim.json"; }
+# flags <seq>: the deferral's flags as reported ("slow runnerFault slowPassed keep", those present, in that order)
+flags() { jq -r --argjson s "$1" 'select(.seq == $s) | [(if .slow then "slow" else empty end), (if .runnerFault then "runnerFault" else empty end), (if .slowPassed then "slowPassed" else empty end), (if .keep then "keep" else empty end)] | join(" ")' "$MOCK_SITE/reports.log" 2>/dev/null | tail -1; }
 # shellcheck disable=SC2120  # (no arguments here: one claim each)
 run() { RC=0; WS="$fx/ws" BC="$fx/bc" LANES=2 bash "$fx/repo/tools/site_batch.sh" "$@" > "$fx/out" 2> "$fx/err" || RC=$?; return $(( RC == 6 ? 0 : RC )); }
 reported() { jq -r --argjson s "$1" 'select(.seq == $s) | .outcome + " " + (.sha // .reason // "")' "$MOCK_SITE/reports.log" 2>/dev/null | tail -1; }
@@ -138,7 +142,7 @@ SITE_REMOTE_ACCEPT=land run || fail "timeout, second: $(tail -5 "$fx/err")"
 setup
 printf '%s\n' "41 statements/f1.lean alice flaky" "42 statements/f2.lean bob lintbad" "43 statements/f3.lean carol rejectme" | claim
 SITE_REMOTE_ACCEPT=land run || fail "faults: $(tail -5 "$fx/err")"
-[[ $(reported 41) == "defer the checking server could not check it (leanfast: server crash): tried again" ]] || fail "fault: $(reported 41)"
+[[ $(reported 41) == "defer the checking server could not check it (leanfast: server crash): tried again" && $(flags 41) == runnerFault ]] || fail "fault: $(reported 41) [$(flags 41)]"
 [[ $(reported 42) == landed* && $(cat "$fx/calls") == statements/f2.lean ]] || fail "lint fault: $(reported 42) / $(cat "$fx/calls" 2>/dev/null)"
 [[ $(reported 43) == "rejected Lean error: Main.lean:3:1: error: unknown identifier 'foo'" ]] || fail "rejected: $(reported 43)"
 setup; echo "44 statements/f1.lean alice flaky" | claim
@@ -313,7 +317,7 @@ SITE_REMOTE_ACCEPT=land run || fail "parity: $(tail -5 "$fx/err")"
 # 19. (timeout phases) A timeout outside Lean (the module build lock) is the server's: back, no slow, no try used.
 setup; echo "191 statements/t9.lean alice slowbuild" | claim; slow 191 1
 SITE_REMOTE_ACCEPT=land run || fail "build timeout: $(tail -5 "$fx/err")"
-[[ $(reported 191) == "defer the checking server ran out of time before its Lean check ended (build"* ]] || fail "build timeout: $(reported 191)"
+[[ $(reported 191) == "defer the checking server ran out of time before its Lean check ended (build"* && $(flags 191) == runnerFault ]] || fail "build timeout: $(reported 191) [$(flags 191)]"
 ! jq -e 'select(.seq == 191 and .slow)' "$MOCK_SITE/reports.log" > /dev/null || fail "build timeout: counted as slow"
 
 # 20. (prerequisites) A catalogue problem's proof (no statements/ file on main) lands from the server. A proof whose
@@ -386,11 +390,12 @@ mapfile -t bs < <(grep -oE 'files sent to the checking server at once \(batch b_
 ! jq -e --arg b "${bs[0]:-x}" 'select(.path | startswith("/v1/batches/" + $b + "/renew"))' "$MOCK_LF/calls.log" > /dev/null || fail "E: the ended batch ${bs[0]:-} renewed"
 jq -e --arg b "${bs[1]:-x}" 'select(.path | startswith("/v1/batches/" + $b + "/renew"))' "$MOCK_LF/calls.log" > /dev/null || fail "E: ${bs[1]:-} never renewed"
 
-# 27. (F) Every infra deferral is bounded by the week rule: a job with no verdict (cancelled), a lost batch, a queue
-# that stays full; a receipt past its week is rejected, saying so.
+# 27. (F) Every infra deferral is bounded by the week rule: a lost batch, a queue that stays full; a receipt past its
+# week is rejected, saying so. (Rebased on 68e6418: a job with no verdict (cancelled) is a runner failure, bounded by
+# its count (SITE_RUNNER_FAULTS), not the week: past its week it still goes back, with runnerFault; case 67.)
 setup; echo "271 proofs/s2.lean alice noverdict-s2" | claim; old 271
 SITE_REMOTE_ACCEPT=land run || fail "F no verdict: $(tail -5 "$fx/err")"
-[[ $(reported 271) == "rejected its check on the checking server ended without a verdict (cancelled): tried again (waited a week)" ]] || fail "F no verdict: $(reported 271)"
+[[ $(reported 271) == "defer its check on the checking server ended without a verdict (cancelled): tried again" && $(flags 271) == runnerFault ]] || fail "F no verdict: $(reported 271) [$(flags 271)]"
 setup; : > "$MOCK_LF/gone"; echo "272 proofs/s2.lean alice p-s2" | claim; old 272
 SITE_REMOTE_ACCEPT=land run || fail "F lost: $(tail -5 "$fx/err")"
 [[ $(reported 272) == "rejected the checking server lost its batch: tried again (waited a week)" ]] || fail "F lost: $(reported 272)"
@@ -424,7 +429,7 @@ SITE_REMOTE_ACCEPT=land BATCH_WAVE_SECONDS=1 run || fail "I: $(tail -5 "$fx/err"
 # 31. (J) A Lean timeout whose limit the build cut short (timeout_s 900 < 1500): the server's doing, not a second try.
 setup; echo "311 statements/j1.lean alice slowcut" | claim; slow 311 1
 SITE_REMOTE_ACCEPT=land run || fail "J: $(tail -5 "$fx/err")"
-[[ $(reported 311) == "defer the checking server left its Lean check only 900s of the try"* ]] || fail "J: $(reported 311)"
+[[ $(reported 311) == "defer the checking server left its Lean check only 900s of the try"* && $(flags 311) == runnerFault ]] || fail "J: $(reported 311) [$(flags 311)]"
 ! jq -e 'select(.seq == 311 and .slow)' "$MOCK_SITE/reports.log" > /dev/null || fail "J: counted as slow"
 
 # 32. (K) A POST refused with 413: split down to the file the server refuses (back, bounded; never rejected), the
@@ -825,6 +830,55 @@ out=$(bash -c '
   r_until=999000; NOW=998999; [[ $(r_budget 86400) == 1 ]] || echo "r_until: $(r_budget 86400)"
   NOW=999000; [[ $(r_budget 86400) == 0 ]] || echo "r_until end: $(r_budget 86400)"' _ "$here" 2>&1)
 [[ -z $out ]] || fail "budget at the tail: $out"
+
+# --- rebased on site-second-try 68e6418: runner failures (runnerFault, sub_slow.f) and slowPassed -------------------
+# 67. A check on the server that ended with no verdict (a fault, a timeout outside Lean, a cancelled job) is a runner
+# failure: back with runnerFault, no try used, while the file has had fewer than SITE_RUNNER_FAULTS (3); then checked
+# here (no runnerFault), where it lands. What never ran a check of the file (a lost batch) is not counted: r_infra, no
+# runnerFault, whatever the count. A site that sends no runnerFaults: the claim is checked here, as one without slow.
+setup; echo "671 statements/f1.lean alice flaky" | claim; runf 671 2
+SITE_REMOTE_ACCEPT=land run || fail "runner 2: $(tail -5 "$fx/err")"
+[[ $(reported 671) == "defer the checking server could not check it (leanfast: server crash): tried again" && $(flags 671) == runnerFault && $(local_checks) == 0 ]] ||
+  fail "runner 2: $(reported 671) [$(flags 671)], local $(local_checks)"
+grep -q "a runner failure (3 of 3)" "$fx/err" || fail "runner 2: log"
+setup; printf '%s
+' "672 statements/f1.lean alice flaky" "673 statements/t9.lean bob slowbuild" "674 proofs/s2.lean carol noverdict-s2" | claim
+runf 672 3; runf 673 3; runf 674 3
+SITE_REMOTE_ACCEPT=land run || fail "runner 3: $(tail -5 "$fx/err")"
+for q in 672 673 674; do [[ $(reported $q) == landed* ]] || fail "runner 3: $q $(reported $q) [$(flags $q)]"; done
+(( $(local_checks) == 3 )) && grep -q "3 runner failures already: checked here" "$fx/err" || fail "runner 3: local $(local_checks)"
+setup; : > "$MOCK_LF/gone"; echo "675 proofs/s2.lean alice p-s2" | claim; runf 675 3
+SITE_REMOTE_ACCEPT=land run || fail "runner, lost batch: $(tail -5 "$fx/err")"
+[[ $(reported 675) == "defer the checking server lost its batch: tried again" && -z $(flags 675) ]] || fail "runner, lost batch: $(reported 675) [$(flags 675)]"
+setup; echo "676 statements/f1.lean alice flaky" | claim; runf 676 0
+SITE_REMOTE_FAULT=local SITE_REMOTE_ACCEPT=land run || fail "runner, local: $(tail -5 "$fx/err")"
+[[ $(reported 676) == landed* && $(local_checks) == 1 ]] || fail "runner, local: $(reported 676), local $(local_checks)"
+setup; echo "677 statements/n7.lean alice n7" | claim
+jq 'map(del(.runnerFaults))' "$MOCK_SITE/claim.json" > "$fx/cj" && mv "$fx/cj" "$MOCK_SITE/claim.json"
+SITE_REMOTE_ACCEPT=land run || fail "no runnerFaults: $(tail -5 "$fx/err")"
+[[ $(reported 677) == landed* && $(local_checks) == 1 && $(posts) == 0 ]] && grep -q "this claim is checked here" "$fx/err" || fail "no runnerFaults: $(reported 677), local $(local_checks), posts $(posts)"
+
+# 68. slowPassed: a file owed a second try (slow) or with runner failures that the server accepts, and that then goes
+# back for another reason (here: no push this run), reports slowPassed (its counts cleared), as the local path; one
+# that lands sends none (land, in a wave). Check mode: the accept is checked here, the local path sets it. A file that
+# was neither slow nor failed sends none; a deferral for a runner failure is not a pass.
+setup; printf '%s
+' "681 statements/p1.lean alice fine-p1" "682 statements/p2.lean bob fine-p2" "683 statements/p3.lean carol fine-p3" | claim
+slow 681 1; runf 682 2
+SITE_REMOTE_ACCEPT=land SITE_PUSH_MAX=0 run || fail "passed: $(tail -5 "$fx/err")"
+[[ $(reported 681) == defer* && $(flags 681) == slowPassed && $(reported 682) == defer* && $(flags 682) == slowPassed &&
+   $(reported 683) == defer* && -z $(flags 683) && $(local_checks) == 0 ]] ||
+  fail "passed: $(reported 681) [$(flags 681)] / $(reported 682) [$(flags 682)] / $(reported 683) [$(flags 683)], local $(local_checks)"
+setup; echo 6 > "$MOCK_LF/delay"
+printf '%s
+' "684 statements/p4.lean alice fine-p4" "685 statements/p5.lean bob straggler-p5" | claim; slow 684 1; runf 685 1
+SITE_REMOTE_ACCEPT=land BATCH_WAVE_SECONDS=1 run || fail "passed, landed: $(tail -5 "$fx/err")"
+[[ $(reported 684) == landed* && $(reported 685) == landed* ]] || fail "passed, landed: $(reported 684) / $(reported 685)"
+! jq -e 'select((.seq == 684 or .seq == 685) and (.slowPassed or .runnerFault or .slow))' "$MOCK_SITE/reports.log" > /dev/null || fail "passed, landed: flags $(grep -E '"seq": ?68[45]' "$MOCK_SITE/reports.log")"
+grep -q "wave: reported" "$fx/err" || fail "passed, landed: no wave report"
+setup; echo "686 statements/p6.lean alice fine-p6" | claim; slow 686 1
+SITE_PUSH_MAX=0 run || fail "passed, check: $(tail -5 "$fx/err")"
+[[ $(reported 686) == defer* && $(flags 686) == slowPassed && $(local_checks) == 1 ]] || fail "passed, check: $(reported 686) [$(flags 686)], local $(local_checks)"
 
 echo
 if (( FAILS == 0 )); then echo "site batch remote: all checks passed"; else echo "site batch remote: $FAILS FAILED"; exit 1; fi

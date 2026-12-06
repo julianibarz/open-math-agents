@@ -193,9 +193,12 @@ time_left "$check_max" || { log "the run's deadline is too near for a claim's ch
 #                       official verdict: the server has no statement guard, axiom audit or shortest-proof rule); its
 #                       rejections (a genuine Lean error) are final. land: a new file the server accepts lands without
 #                       that check, in waves (BATCH_WAVE_SECONDS, 150), and its proofs follow in a later round.
-#   SITE_REMOTE_FAULT   defer (default): a server fault that is not a timeout goes back to the queue, no try used (block:
-#                       a week at most); local: checked here instead (Guillaume's client's plan). A lint fault is always
-#                       checked here (the official lint gives the author the reason).
+#   SITE_REMOTE_FAULT   defer (default): a check on the server that ended with no verdict (a fault, a timeout outside
+#                       Lean's own) is a runner failure, as one here: back to the queue with runnerFault, no try used, at
+#                       most SITE_RUNNER_FAULTS (3) times a file, then checked here; the server's other failures (a POST
+#                       refused, no room, a lost batch, the server silent) go back, no try used (block: a week at most);
+#                       local: checked here instead (Guillaume's client's plan). A lint fault is always checked here (the
+#                       official lint gives the author the reason).
 # The server unreachable: nothing is claimed (SITE_REMOTE_FAULT=local: the claim is checked here instead). A claim may
 # still hold more files than the room (whole submissions): tools/site_batch_remote.sh sends them in parts that fit.
 # The server failing before any file of the claim was sent: exit 7 (back off), below.
