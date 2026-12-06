@@ -727,7 +727,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     // others; the first one always (the door keeps a submission within a claim's limits), within the shares
     // (CLAIM_SHARE, CLAIM_STARVE_HOURS, above). Each submission is claimed by one statement, so two
     // jobs never split one.
-    let capOff = false, prevOthersWait = false;   // (a fill round: below)
+    let capOff = false, prevOthersWait = false, prevCap = n;   // (a fill round: below)
     for (let round = 0; round < 6 && got < n; round++) {
       // The window: the 200 first in turns (penalized handles last), once the claim has taken something only of those
       // that can still be taken (that fit the room left, not claimed alone), so a later round's window is not filled
@@ -743,24 +743,36 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
            MAX(CASE WHEN k.seq IS NOT NULL THEN 1 ELSE 0 END) AS ever, MAX(k.last_at) AS last_keep, MIN(COALESCE(k.first_at, k.since)) AS first_keep, MAX(COALESCE(l.n, 0)) AS lapses
          FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq JOIN sub_blobs b ON b.sha256 = r.sha256
          LEFT JOIN sub_keeps k ON k.seq = q.seq LEFT JOIN sub_lapses l ON l.seq = q.seq
-         WHERE ${rowClaimable(!!hd, 6)} GROUP BY q.submission HAVING ${subReady("q.submission", !!hd, 6)}) g
-         LEFT JOIN sub_waste w ON w.handle = lower(g.handle) AND w.until > ?1)
-         SELECT * FROM (SELECT *, 0 AS guard_only, ROW_NUMBER() OVER (PARTITION BY penalized, failed, lower(handle) ORDER BY first) AS turn FROM c
-           WHERE ?8 = 0 OR (files <= ?9 AND size <= ?10 AND lapses < ?11)
+         WHERE ${rowClaimable(!!hd, 11)} GROUP BY q.submission HAVING ${subReady("q.submission", !!hd, 11)}) g
+         LEFT JOIN sub_waste w ON w.handle = lower(g.handle) AND w.until > ?1),
+         o AS (SELECT EXISTS (SELECT 1 FROM c WHERE penalized = 0) AS others),
+         t AS (SELECT c.*, o.others FROM c CROSS JOIN o WHERE c.penalized = 0 OR o.others = 0)
+         SELECT * FROM (SELECT *, 0 AS guard_only, ROW_NUMBER() OVER (PARTITION BY penalized, failed, lower(handle) ORDER BY first) AS turn FROM t
+           WHERE ?6 = 0 OR (files <= ?7 AND size <= ?8 AND lapses < ?9 AND files <= ?10)
            ORDER BY penalized, failed, turn, first LIMIT 200)
          UNION ALL
-         SELECT * FROM (SELECT *, 1 AS guard_only, 0 AS turn FROM c WHERE starved = 1 AND first_keep <= ?5 ORDER BY penalized, first LIMIT 1)`,
-      ).bind(nowIso, receivedBefore, starve, recent, new Date(overdue).toISOString(), hd ? hd.since : null, hd ? hd.gen : null,
-        got > 0 ? 1 : 0, n - got, maxBytes - bytes, LAPSES_ALONE).all<{ submission: string; first: number; files: number; size: number; seqs: string; handle: string; received: string; failed: number; ever: number; starved: number; last_keep: string; first_keep: string | null; lapses: number; penalized: number; guard_only: number; turn: number }>());
+         SELECT * FROM (SELECT *, 2 AS guard_only, 0 AS turn FROM t WHERE ?6 = 1 AND files > ?10 AND files <= ?7 AND size <= ?8 AND lapses < ?9 ORDER BY first LIMIT 1)
+         UNION ALL
+         SELECT * FROM (SELECT c.*, o.others, 1 AS guard_only, 0 AS turn FROM c CROSS JOIN o WHERE ?6 = 0 AND starved = 1 AND first_keep <= ?5 ORDER BY penalized, first LIMIT 1)`,
+      ).bind(nowIso, receivedBefore, starve, recent, new Date(overdue).toISOString(),
+        got > 0 ? 1 : 0, n - got, maxBytes - bytes, LAPSES_ALONE, capOff ? n : prevCap, ...(hd ? [hd.since, hd.gen] : [])).all<{ others: number; submission: string; first: number; files: number; size: number; seqs: string; handle: string; received: string; failed: number; ever: number; starved: number; last_keep: string; first_keep: string | null; lapses: number; penalized: number; guard_only: number; turn: number }>());
       const win = rows.results.filter((g) => !Number(g.guard_only));
-      const extra = rows.results.filter((g) => Number(g.guard_only) && !win.some((x) => x.submission === g.submission));
+      const extra = rows.results.filter((g) => Number(g.guard_only) === 1 && !win.some((x) => x.submission === g.submission));
+      // (one that fits the room left but is over the last round's author share: left out of the window, so only a
+      // marker row, for the fill round)
+      const overCap = rows.results.some((g) => Number(g.guard_only) === 2 && !per.get(String(g.handle).toLowerCase()));
       // A penalized handle (waste rate) is at the back: while any other handle's submission is a candidate, its
       // submissions are not taken in this round (a later round, or claim, takes them once nobody else's wait), they
       // count in no share (the authors, the refused) and do not hold the guard back; the guard takes one of them only
       // once its first keep is CLAIM_STARVE_OVERDUE_HOURS old (before the backstop, KEEP_MAX_HOURS, would end it).
-      const othersWait = win.some((g) => !Number(g.penalized));
+      // (whether any other handle's submission is claimable at all, fitting this claim's room left or not: the penalized
+      // ones are not in the window while one is)
+      const othersWait = rows.results.length > 0 ? Boolean(Number(rows.results[0].others)) : false;
       if (othersWait !== prevOthersWait) capOff = false;   // (another tier's turn, e.g. the penalized handles': shares from the start)
       prevOthersWait = othersWait;
+      // a submission that fits the room left was over the last round's author share (left out of this window): the
+      // fill round now, its window again with them (else they hold no share and wait behind the one handle left)
+      if (overCap && !capOff) { capOff = true; continue; }
       const live = othersWait ? win.filter((g) => !Number(g.penalized)) : win;
       // the shares count only who can still be served in this claim (P2 of #202397's review): not a submission that no
       // longer fits its room (files, bytes), one claimed alone once anything is taken, or a refused one over the
@@ -774,8 +786,11 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       // one author's share: CLAIM_SHARE, or an equal split when fewer authors wait (two: half each), so the claim fills
       // (a fill round, after a round the cap held back and left the claim short: no author's share, so the room left goes
       // to whoever can take it, in turns; else a cap below the others' submissions leaves claims mostly empty)
-      const authorCap = capOff ? Infinity : Math.max(cap, Math.ceil(n / Math.max(authors.size, 1)));
-      let capHeld = false;
+      // (in a fill round the last round's share holds, but a handle that has taken nothing in this claim may take one
+      // submission over it: so a submission over the share is never stuck, and no handle takes two at once)
+      const authorCap = capOff ? prevCap : Math.max(cap, Math.ceil(n / Math.max(authors.size, 1)));
+      let capHeld = overCap;
+      prevCap = authorCap;
       const freshSince = Math.min(...live.filter((g) => !Number(g.ever)).map((g) => Date.parse(g.received)), Infinity);
       // the starvation guard (CLAIM_STARVE_*, above), only for a claim that has taken nothing yet (so its slot is never
       // spent on a submission that cannot be first): the oldest starved submission (ever kept; a penalized handle's
@@ -796,7 +811,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         if (othersWait && Number(g.penalized) && !starved) continue;   // at the back (above)
         const first = (got === 0 && !Number(g.ever) && Date.parse(g.received) <= waited) || (starved && got === 0) || alone;
         if (failed && cleanWaits && refusedTaken + Number(g.files) > cap && !first) continue;   // the refused, together
-        if (authors.size > 1 && mine > authorCap && !first) { if (fits(g)) capHeld = true; continue; }   // one author
+        if (authors.size > 1 && mine > authorCap && !first && !(capOff && !per.get(h))) { if (fits(g)) capHeld = true; continue; }   // one author
         // (one that does not fit is passed over, not the end of the claim: in turns, the next handle's may fit)
         if (got > 0 && (got + Number(g.files) > n || bytes + Number(g.size) > maxBytes)) continue;
         const took = changes(await holding((hd) => this.db.prepare(
