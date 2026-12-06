@@ -858,5 +858,5 @@ export const PROTOCOL = {
   limits: { ...LIMITS, bodyBytes: SUBMIT_BODY_MAX },
   paths: PATH_RE.source,
   keys: "Ed25519, ECDSA (P-256/384/521) or RSA (2048 bits or more, signed with SHA-2) keys on https://github.com/<handle>.keys, as read in the last 10 minutes; security-key (FIDO, sk-...) keys are refused with 400 unsupported_key_type",
-  held: "live: a proof whose statement (or reduction) waits at the site from another submission stays queued (at most 72 hours, and never once the batch job has handled it) until the site's copy of main shows whether that prerequisite was on main when the proof was received; one received before it was is rejected without a check (filed early: send it again once its prerequisite is on main)",
+  held: "live: a proof whose statement (or reduction) waits at the site from another submission received before it stays queued (at most 72 hours, and never once the batch job has handled it) until the site's copy of main shows that prerequisite on main; one received before its prerequisite was on main is rejected without a check (filed early: send it again once its prerequisite is on main)",
 };
