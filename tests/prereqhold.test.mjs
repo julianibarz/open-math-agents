@@ -146,12 +146,17 @@ test("held, its prerequisite rejected: the proof is claimed as today (the checks
 test("not held: prerequisite on main when received, in the same submission, a replacement, or no index", { skip }, async () => {
   const { db, s } = await fresh();
   const t1 = new Date();
+  // another submission's copy of each prerequisite, received before the proofs, waits at the site (queued, not
+  // claimable now; same.lean's landed after the proofs' receipt and not in the index yet: alice's own statement of that
+  // path is not behind it)
+  const b = await send(s, "bob", { "statements/on.lean": "s1", "statements/same.lean": "s2", "statements/rep.lean": "s3", "statements/stale.lean": "s4" }, new Date(t1.getTime() - 1000));
   const a = await send(s, "alice", { "proofs/on.lean": "p1", "statements/same.lean": "mine", "proofs/same.lean": "p2", "proofs/rep.lean": "p3" }, t1);
   const c = await send(s, "alice", { "proofs/stale.lean": "p4" }, t1);
-  // another submission's copy of each prerequisite waits at the site (queued, not claimable now)
-  const b = await send(s, "bob", { "statements/on.lean": "s1", "statements/same.lean": "s2", "statements/rep.lean": "s3", "statements/stale.lean": "s4" }, new Date(t1.getTime() + 1000));
   for (const seq of [...Object.values(b), c["proofs/stale.lean"]]) db.prepare("UPDATE sub_queue SET retry_at = ? WHERE seq = ?").run(FAR, seq);
   const t2 = new Date(t1.getTime() + 60_000);
+  index(db, {}, iso(t2));
+  assert.deepEqual(await s.claim(20, 8e6, "claimnot000", 3600, t2, FAR), []);   // (alice's same.lean behind bob's)
+  db.prepare("UPDATE sub_queue SET state = 'landed', landed_sha = ?, landed_at = ? WHERE seq = ?").run("d".repeat(40), iso(t1, 5000), b["statements/same.lean"]);
   // on.lean's statement reached main in the second the proof was received (the job: rejected only when t > AT; an
   // added_at without milliseconds); rep.lean is a replacement (the proof on main)
   const rec = db.prepare("SELECT received_at FROM sub_receipts WHERE seq = ?").get(a["proofs/on.lean"]).received_at;
@@ -260,7 +265,7 @@ test("a kept catalogue proof is never held; a held one is claimed before the kee
   assert.equal(state(db, c["proofs/Erdos2.bar.lean"]).state, "claimed");
 });
 
-test("a held proof never keeps a later submission's files of its path waiting (Antigravity 6a)", { skip }, async () => {
+test("a held proof never keeps its own submission's other files waiting (Antigravity 6a)", { skip }, async () => {
   const { db, s } = await fresh();
   const t0 = new Date();
   const b = await send(s, "bob", { "statements/x.lean": "stmt x" }, t0);
@@ -269,13 +274,14 @@ test("a held proof never keeps a later submission's files of its path waiting (A
   const c = await send(s, "carol", { "proofs/x.lean": "proof x2", "proofs/z.lean": "proof z" }, new Date(t0.getTime() + 2000));
   const t1 = new Date(t0.getTime() + 60_000);
   index(db, {}, iso(t1));
-  // both proofs of x held (the statement waits at the site); carol's other file is claimed, not kept behind alice's
+  // both proofs of x held (the statement waits at the site); carol's other file is claimed: her held proof (itself
+  // behind alice's) does not keep it waiting
   assert.deepEqual((await s.claim(10, 8e6, "claimsib001", 3600, t1, FAR)).map((f) => f.seq), [c["proofs/z.lean"]]);
   assert.equal(state(db, a["proofs/x.lean"]).state, "queued");
 });
 
 test("maintenance failing never fails the claim, and a retry of the claim gets its files (Antigravity 3, Codex P2)", { skip }, async () => {
-  for (const bad of ["INSERT OR IGNORE INTO sub_prereq", "FROM main_sync", "WITH e AS MATERIALIZED", "sub_queue_landed"]) {
+  for (const bad of ["INSERT OR IGNORE INTO sub_prereq", "FROM main_sync", "WITH e AS MATERIALIZED", "FROM sub_prereq_wait ORDER BY seq"]) {
     let armed = false;
     const boom = (sql) => { if (armed && sql.includes(bad)) { armed = false; throw new Error("D1_ERROR: overloaded"); } };
     const f = await fresh(DEPS, { stmt: boom, batch: (sqls) => sqls.forEach(boom) });
@@ -367,4 +373,184 @@ test("a main_files row of another load (stale load_gen) is not on main: no rejec
   assert.deepEqual((await s.claim(10, 8e6, "claimlg0003", 3600, t1, FAR)).map((f) => f.seq), [e["proofs/lg5.lean"]]);
   assert.equal(state(db, d["proofs/lg4.lean"]).state, "queued");
   assert.equal(state(db, g["proofs/lg6.lean"]).state, "queued");
+});
+
+// --- round 3 ---------------------------------------------------------------------------------------------------------
+// (the main index through the real main_sync path, lib/submitstore.ts mainSync, as the queue action applies the job's chunks)
+let syncN = 0;
+const sync = (s, o, at) => s.mainSync({ base: null, expect: null, seq: 1, more: false, added: [], removed: [], expectSync: null, observedAt: iso(at),
+  syncId: `sync-r3-${++syncN}-xx`, ...o, reset: (o.base ?? null) === null }, at);
+const entry = (path, addedAt) => ({ path, blob: "b".repeat(40), normLen: null, addedAt });
+const waitAt = (db, seqs) => { for (const seq of seqs) db.prepare("UPDATE sub_queue SET retry_at = ? WHERE seq = ?").run(FAR, seq); };
+
+test("a prerequisite added and removed between syncs, added again later: an unknown first addition never rejects nor holds (Codex P1)", { skip }, async () => {
+  const { db, s } = await fresh();
+  const C1 = "1".repeat(40), C2 = "2".repeat(40), C3 = "3".repeat(40);
+  const t0 = new Date(Date.now() - 600_000), at = (ms) => new Date(t0.getTime() + ms);
+  assert.equal(await sync(s, { commit: C1 }, t0), "ok");
+  // another submission's copy of nzA's statement waits at the site (not claimable): the hold would apply if it could
+  const b = await send(s, "bob", { "statements/nzA.lean": "sa" }, at(5_000));
+  waitAt(db, Object.values(b));
+  // statements/nz*.lean reach main at t0 + 10 s and leave it again before the next sync; the proofs are received in
+  // between (filed on time)
+  const a = await send(s, "alice", { "proofs/nzA.lean": "a", "proofs/nzB.lean": "b", "proofs/nzC.lean": "c" }, at(20_000));
+  // delta 1 (C1 -> C2): the add and the delete cancel out, the delta has nothing of them
+  assert.equal(await sync(s, { commit: C2, base: C1 }, at(60_000)), "ok");
+  // delta 2 (C2 -> C3): added again. nzA: the job could not tell the first addition (null, unknown); nzB: its full
+  // first-parent index has it (t0 + 10 s); nzC (the control): first added only now, after the proof was received
+  assert.equal(await sync(s, { commit: C3, base: C2, added: [entry("statements/nzA.lean", null), entry("statements/nzB.lean", iso(at(10_000))),
+    entry("statements/nzC.lean", iso(at(90_000)))] }, at(120_000)), "ok");
+  assert.equal((await s.mainSnapshot(["statements/nzA.lean"], at(130_000))).files.get("statements/nzA.lean").addedAt, null);
+  const got = (await s.claim(10, 8e6, "claimnz0001", 3600, at(130_000), FAR, { main: C3 })).map((f) => f.seq).sort((x, y) => x - y);
+  assert.deepEqual(got, [a["proofs/nzA.lean"], a["proofs/nzB.lean"]], "nzA: unknown, neither rejected nor held; nzB: on time");
+  assert.equal(state(db, a["proofs/nzC.lean"]).state, "rejected");
+});
+
+test("a claim statement carrying the hold that fails: run again without it, files kept, retries the same (Codex P2, Antigravity 3)", { skip }, async () => {
+  // each fault: [statement, which occurrence (1st, 2nd) of it carrying the hold fails, or every one]
+  for (const [what, nth] of [["GROUP BY q.submission", 1], ["UPDATE sub_queue SET state = 'claimed'", 1], ["UPDATE sub_queue SET state = 'claimed'", 2],
+    ["GROUP BY q.submission", Infinity], ["UPDATE sub_queue SET state = 'claimed'", Infinity]]) {
+    let seen = 0, fired = 0;
+    const boom = (sql) => { if (sql.includes(what) && sql.includes("sub_prereq hp") && (++seen === nth || nth === Infinity)) { fired++; throw new Error("D1_ERROR: too complex"); } };
+    const f = await fresh(DEPS, { stmt: boom, batch() {} });
+    const t0 = new Date();
+    const c = await send(f.s, "carol", { "proofs/c1.lean": "c1" }, t0);
+    const b = await send(f.s, "bob", { "statements/h.lean": "s" }, new Date(t0.getTime() + 500));
+    waitAt(f.db, Object.values(b));
+    const a = await send(f.s, "alice", { "proofs/h.lean": "p", "proofs/k.lean": "q" }, new Date(t0.getTime() + 1000));
+    index(f.db, {}, iso(t0, 2000));
+    const t1 = new Date(t0.getTime() + 3000), id = `claimfault${seen}${nth}${what.length}`;
+    const got = (await f.s.claim(10, 8e6, id, 3600, t1, FAR)).map((x) => x.seq).sort((x, y) => x - y);
+    const label = `${what} #${nth}`;
+    assert.ok(fired > 0, label);
+    // never an empty claim: carol's and alice's files; held h until the fault, then (no hold) claimed as before the rule
+    assert.ok(got.includes(c["proofs/c1.lean"]) && got.includes(a["proofs/k.lean"]), label);
+    // (a fault at the selection: no hold from then on, h is claimed as before the rule; at an acquisition: alice's
+    // files counted were those of the selection, with the hold, so h stays queued)
+    assert.equal(got.includes(a["proofs/h.lean"]), what.startsWith("GROUP"), label);
+    assert.equal(state(f.db, a["proofs/h.lean"]).state, what.startsWith("GROUP") ? "claimed" : "queued", label);
+    // the same claim again: what it holds, the same files
+    assert.deepEqual((await f.s.claim(10, 8e6, id, 3600, t1, FAR)).map((x) => x.seq).sort((x, y) => x - y), got, label);
+  }
+});
+
+test("holds vanishing between the selection and the acquisition: only the budgeted files are taken (Codex P2 #3)", { skip }, async () => {
+  for (const change of ["gen", "prerequisite"]) {
+    let updates = 0, g;
+    const hook = { batch() {}, stmt(sql) {
+      // after carol's submission was acquired, before alice's: the index moves on, or the statement waited for is rejected
+      if (sql.startsWith("UPDATE sub_queue SET state = 'claimed'") && ++updates === 2) {
+        if (change === "gen") g.db.prepare("UPDATE main_sync SET gen = gen + 1 WHERE k = 1").run();
+        else g.db.prepare("UPDATE sub_queue SET state = 'rejected', reason = 'x' WHERE seq = ?").run(b["statements/h.lean"]);
+      }
+    } };
+    g = await fresh(DEPS, hook);
+    const t0 = new Date();
+    const c = await send(g.s, "carol", { "proofs/c1.lean": "c1" }, t0);
+    var b = await send(g.s, "bob", { "statements/h.lean": "s" }, new Date(t0.getTime() + 500));
+    waitAt(g.db, Object.values(b));
+    const a = await send(g.s, "alice", { "proofs/h.lean": "p", "proofs/k.lean": "q" }, new Date(t0.getTime() + 1000));
+    index(g.db, {}, iso(t0, 2000));
+    // a claim of 2 files: carol's 1 and alice's 1 not held (k); h, no longer held at the acquisition, is not taken
+    const got = (await g.s.claim(2, 8e6, `claimvanish${change.length}`, 3600, new Date(t0.getTime() + 3000), FAR)).map((x) => x.seq).sort((x, y) => x - y);
+    assert.equal(updates, 2, change);
+    assert.deepEqual(got, [c["proofs/c1.lean"], a["proofs/k.lean"]], change);
+    assert.equal(state(g.db, a["proofs/h.lean"]).state, "queued", change);
+  }
+});
+
+test("a held proof keeps its place: a later receipt of its path waits behind it (Antigravity 1)", { skip }, async () => {
+  const { db, s } = await fresh();
+  const t0 = new Date();
+  const b = await send(s, "bob", { "statements/x.lean": "stmt x" }, t0);
+  waitAt(db, Object.values(b));
+  const a = await send(s, "alice", { "proofs/x.lean": "proof x" }, new Date(t0.getTime() + 1000));
+  const t1 = new Date(t0.getTime() + 60_000);
+  index(db, {}, iso(t1));
+  assert.deepEqual(await s.claim(10, 8e6, "claimorder0", 3600, t1, FAR), []);
+  // bob's statement lands (after alice's receipt), not in the index yet: alice's proof stays held. Carol's proof of x
+  // comes with its own statement (never held), and another file: her whole submission waits behind alice's held proof
+  // (the filing order), never landing first
+  db.prepare("UPDATE sub_queue SET state = 'landed', landed_sha = ?, landed_at = ? WHERE seq = ?").run("d".repeat(40), iso(t0, 30_000), b["statements/x.lean"]);
+  const c = await send(s, "carol", { "statements/x.lean": "stmt x2", "proofs/x.lean": "proof x2", "proofs/z.lean": "z" }, new Date(t0.getTime() + 40_000));
+  assert.deepEqual(await s.claim(10, 8e6, "claimorder1", 3600, t1, FAR), []);
+  assert.equal(state(db, a["proofs/x.lean"]).state, "queued");
+  // the index shows the statement: the hold ends, alice's proof goes first, carol's still waits behind it
+  index(db, { "statements/x.lean": iso(t0, 30_000) }, iso(t1));
+  assert.deepEqual((await s.claim(10, 8e6, "claimorder2", 3600, t1, FAR)).map((f) => f.seq), [a["proofs/x.lean"]]);
+  await s.report("claimorder2", [{ seq: a["proofs/x.lean"], outcome: "rejected", reason: "filed early" }], t1);
+  assert.deepEqual((await s.claim(10, 8e6, "claimorder3", 3600, t1, FAR)).map((f) => f.seq).sort((x, y) => x - y), Object.values(c).sort((x, y) => x - y));
+});
+
+test("a proof once claimed is never held, even deferred without a keep (Antigravity 4)", { skip }, async () => {
+  const { db, s } = await fresh();
+  const t0 = new Date();
+  // bob's statement waits at the site (not claimable); alice's proof, received after it, is claimed while there is no
+  // index, then deferred without a keep (not reached)
+  const b = await send(s, "bob", { "statements/d.lean": "s" }, t0);
+  waitAt(db, Object.values(b));
+  const a = await send(s, "alice", { "proofs/d.lean": "p" }, new Date(t0.getTime() + 1000));
+  assert.deepEqual((await s.claim(10, 8e6, "claimdef001", 3600, t0, FAR)).map((f) => f.seq), [a["proofs/d.lean"]]);
+  await s.report("claimdef001", [{ seq: a["proofs/d.lean"], outcome: "defer", retryAt: iso(t0), reason: "not reached" }], t0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sub_keeps").get().n, 0);
+  const t1 = new Date(t0.getTime() + 60_000);
+  index(db, {}, iso(t1));
+  assert.deepEqual((await s.claim(10, 8e6, "claimdef002", 3600, t1, FAR)).map((f) => f.seq), [a["proofs/d.lean"]]);
+});
+
+test("the hold's switch: a statement landed and already in the index holds nothing (Antigravity 2a); with null added_at either", { skip }, async () => {
+  const { db, s } = await fresh();
+  const t0 = new Date();
+  const b = await send(s, "bob", { "statements/l.lean": "s" }, t0);
+  const a = await send(s, "alice", { "proofs/l.lean": "p" }, new Date(t0.getTime() + 1000));
+  waitAt(db, Object.values(a));
+  // bob's statement claimed and landed (after alice's receipt); the index shows it, first addition unknown
+  index(db, {}, iso(t0, 2000));
+  assert.deepEqual((await s.claim(10, 8e6, "claimsw0001", 3600, new Date(t0.getTime() + 2000), FAR)).map((f) => f.seq), [b["statements/l.lean"]]);
+  await s.report("claimsw0001", [{ seq: b["statements/l.lean"], outcome: "landed", sha: "d".repeat(40) }], new Date(t0.getTime() + 3000));
+  index(db, { "statements/l.lean": null }, iso(t0, 4000));
+  db.prepare("UPDATE sub_queue SET retry_at = NULL WHERE seq = ?").run(a["proofs/l.lean"]);
+  const t1 = new Date(t0.getTime() + 5000);
+  const got = await s.claim(10, 8e6, "claimsw0002", 3600, t1, FAR, { main: MAIN });
+  assert.deepEqual(got.map((f) => f.seq), [a["proofs/l.lean"]], "neither held nor rejected");
+  // the landed statement's row is dropped by the cleanup, so the switch stays off
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sub_prereq_wait").get().n, 0);
+});
+
+test("maintenance is bounded on a large non-matching backlog: rotating windows; a repeated claim runs none of it (Codex P2 #4)", { skip }, async () => {
+  const sqls = [];
+  const f = await fresh(DEPS, { stmt: (x) => sqls.push(x), batch: (xs) => sqls.push(...xs) });
+  const { db, s } = f;
+  const t0 = new Date();
+  // 1200 catalogue proofs (their statements never on main, nothing waits), then one filed early per the index
+  const all = [];
+  for (let i = 0; i < 6; i++) {
+    const files = {};
+    for (let j = 0; j < 200; j++) files[`proofs/Erdos${i * 200 + j}.cat.lean`] = `p${i}-${j}`;
+    all.push(...Object.values(await send(s, ["alice", "bob", "carol"][i % 3], files, t0)));
+  }
+  const e = await send(s, "alice", { "proofs/late.lean": "late" }, t0);
+  waitAt(db, [...all, e["proofs/late.lean"]]);
+  index(db, { "statements/late.lean": iso(t0, 60_000) }, iso(t0, 120_000));
+  const t1 = new Date(t0.getTime() + 180_000);
+  const cursor = () => Number(db.prepare("SELECT v FROM sub_meta WHERE k = 'prereq_gc'").get()?.v ?? 0);
+  const seqs = [...all, e["proofs/late.lean"]].sort((x, y) => x - y);
+  // claim 1 reads the 1201 new receipts once; each claim looks at the next 500 rows of sub_prereq only: the filed-early
+  // proof (the 1201st) is found by the third claim, and the cursor starts again from the beginning after it
+  for (const [id, want, rejected] of [["claimbig001", seqs[499], false], ["claimbig002", seqs[999], false], ["claimbig003", 0, true]]) {
+    assert.deepEqual(await s.claim(10, 8e6, id, 3600, t1, FAR, { main: MAIN }), [], id);
+    assert.equal(cursor(), want, id);
+    assert.equal(state(db, e["proofs/late.lean"]).state === "rejected", rejected, id);
+  }
+  assert.equal(Number(db.prepare("SELECT v FROM sub_meta WHERE k = 'prereq_seq'").get().v), seqs.at(-1));
+  // every maintenance statement reads a bounded window: a LIMIT on each read of sub_prereq, sub_prereq_wait and the backlog
+  for (const x of sqls.filter((q) => /sub_prereq|prereq_seq/.test(q) && !q.includes("sub_prereq hp") && !/^\s*CREATE/.test(q))) {
+    if (/^\s*(INSERT OR IGNORE INTO sub_prereq|INSERT INTO sub_meta|DELETE FROM sub_prereq WHERE seq IN \(SELECT value)/.test(x) || /SELECT \(SELECT v FROM sub_meta/.test(x)) continue;
+    if (/UPDATE sub_queue SET state = 'rejected'/.test(x)) continue;   // (by json_each of the window's candidates)
+    assert.match(x, /LIMIT (500|2000)\b/, x.slice(0, 120));
+  }
+  // the same claim again: what it holds, nothing of the rule's maintenance run
+  sqls.length = 0;
+  await s.claim(10, 8e6, "claimbig003", 3600, t1, FAR, { main: MAIN });
+  assert.deepEqual(sqls.filter((x) => /prereq|main_sync/.test(x)), []);
 });
