@@ -757,5 +757,35 @@ SITE_REMOTE_ACCEPT=land SITE_REMOTE_WAIT_MAX=3 run
 [[ $(reported 611) == "defer the checking server did not answer the POST that sent it within the 3s wait: tried again" ]] && deleted "$(recovered)" ||
   fail "cut wording: $(reported 611)"
 
+# --- round 6 of the reviews (RESPONSES.md "Round 6") ------------------------------------------------------------------
+# 62. (Major) lts-api answers 413 also for a body it could not read whole (read_body, before the signature and the
+# client_batch_id lookup), so a 413 after a try that may have made the batch is not the end of its pending entry:
+# (a) the first try makes the batch, its answer is lost (503), the retry gets 413: the files are the server's doing
+# (not split, not "refused"), the batch is found and cancelled; (b) a POST cut at the wait's end, the 3 recovery POSTs
+# at the end of the checks get 413: the entry stays, the exit's recovery finds the batch and cancels it; (c) a 413 to
+# the first try of an id still splits the part.
+setup; echo 1 > "$MOCK_LF/made503"; echo "621 statements/w621.lean alice w621" | claim
+echo "echo 1 > '$MOCK_LF/body413'" > "$MOCK_LF/onpost"
+SITE_REMOTE_ACCEPT=land run
+[[ $(reported 621) == "defer the checking server did not take the files (HTTP 413"* ]] && deleted "$(recovered)" ||
+  fail "413 retry: $(reported 621), posts $(cbids), DELETEs $(jq -c 'select(.method == "DELETE") | .path' "$MOCK_LF/calls.log")"
+setup; echo 1 > "$MOCK_LF/postlate"; echo 10 > "$MOCK_LF/postlatesecs"; echo "622 proofs/s2.lean alice p-s2" | claim
+echo "echo 3 > '$MOCK_LF/body413'" > "$MOCK_LF/onpost"
+SITE_REMOTE_WAIT_MAX=3 run || fail "413 recovery: $(tail -5 "$fx/err")"
+(( $(grep -c "did not say whether it made a batch for .* (HTTP 413)" "$fx/err") == 3 )) && deleted "$(recovered)" && ! grep -q "is not known" "$fx/err" ||
+  fail "413 recovery: $(grep -c "HTTP 413" "$fx/err") 413s logged, posts $(cbids), DELETEs $(jq -c 'select(.method == "DELETE") | .path' "$MOCK_LF/calls.log")"
+setup; echo 1 > "$MOCK_LF/body413"; printf '%s\n' "623 statements/w623.lean alice w623" "624 statements/w624.lean bob w624" | claim
+SITE_REMOTE_ACCEPT=land run || fail "413 split: $(tail -5 "$fx/err")"
+grep -q "refused round 1 part 1 of 2 files (HTTP 413" "$fx/err" && [[ $(jq -s -c '[.[].files | length]' "$MOCK_LF/posts.log") == "[1,1]" ]] &&
+  [[ $(reported 623) == landed* && $(reported 624) == landed* ]] || fail "413 split: $(jq -s -c '[.[].files | length]' "$MOCK_LF/posts.log"), $(reported 623), $(reported 624)"
+
+# 63. (nits) The wait's end: one last poll of a batch that does not wait (events?wait=0), not a loop of them; a nap
+# never once the budget is spent.
+setup; echo 60 > "$MOCK_LF/delay"; echo "631 statements/w631.lean alice straggler-w631" | claim
+SITE_REMOTE_ACCEPT=land SITE_REMOTE_WAIT_MAX=14 run
+nz=$(jq -s '[.[] | select(.method == "GET" and (.path | test("/events\\?.*wait=0($|&)")))] | length' "$MOCK_LF/calls.log")
+(( nz <= 1 )) && [[ $(reported 631) == "defer no verdict from the checking server within 14s: tried again" ]] ||
+  fail "last poll: $nz events requests with wait=0, $(reported 631)"
+
 echo
 if (( FAILS == 0 )); then echo "site batch remote: all checks passed"; else echo "site batch remote: $FAILS FAILED"; exit 1; fi
