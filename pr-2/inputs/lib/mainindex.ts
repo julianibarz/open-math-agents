@@ -1,0 +1,275 @@
+/**
+ * The site's index of main (submit-time dedupe): every statements/, reductions/ and proofs/ *.lean file on main, with its
+ * git blob id, its length for the shortest-proof rule (normLen, below) and when it first reached main. The batch job keeps
+ * it (tools/main_sync.py, run by tools/site_batch.sh after its fetch of main) through POST /api/queue {action:
+ * "main_sync"} (mainSyncAction) and reads the record through {action: "main_state"}; the store keeps it in D1
+ * (lib/submitstore.ts main_files, main_sync).
+ *
+ * FAIL OPEN: the index only ever lets the site refuse, hold or purge a file it is SURE about. Absent, half-written (a
+ * sync in progress), stale (main observed longer ago than MAIN_INDEX_MAX_AGE_MS: the job stopped syncing), from the
+ * future, or unreadable, there is no index (mainSnapshot and freshMainIndex are null) and the site behaves as it did
+ * without one; a path the index does not hold is not on main as far as the site knows, and the batch job, which keeps
+ * all its own checks, decides. A missing normLen (the job could not read the file's bytes) decides nothing either.
+ *
+ * One read, one generation: a decision is taken on ONE mainSnapshot (the record and the files in one D1 batch, so one
+ * transaction), and a write acting on it carries MAIN_GEN_GUARD bound to the snapshot's gen, so it writes nothing when
+ * the index changed (another sync published, a reset began, a sync is in progress) between the read and the write.
+ *
+ * A sync is sent in chunks, each its own transaction, identified by the job's syncId and numbered from 1 (seq): a chunk
+ * is applied only when it is the next one of the sync in progress (or the first one of a sync from the recorded commit,
+ * or of a full load the record allows), and a chunk already applied is answered "ok" again without writing (a retry).
+ * The index is published (commit, observedAt, gen + 1) by the last chunk, so only when every chunk of the sync is in.
+ *
+ * Pure (no Workers imports), so node --test runs it.
+ */
+
+/** An index older than this (from when the job observed main) is not used (the Worker's MAIN_INDEX_MAX_AGE_MS overrides it). */
+export const MAIN_INDEX_MAX_AGE_MS = 30 * 60_000;
+/** Entries (added, removed and gone together) in one main_sync call: a full load (~106,000 files) is sent in chunks. */
+export const MAIN_SYNC_MAX = 2000;
+/** A sync left half-written (a job that died between chunks) for this long may be replaced by a full load. */
+export const MAIN_SYNC_STALE_MS = 15 * 60_000;
+/** The paths the index holds: lib/submitcore.ts PATH_SHAPE_RE (not imported: this module stays importable alone). */
+export const MAIN_PATH_RE = /^(proofs|reductions|statements)\/[A-Za-z0-9_.'-]+\.lean$/;
+const SHA1_RE = /^[0-9a-f]{40}$/;
+/** A sync's id (the job's): letters, digits, - and _. */
+export const SYNC_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+/** The times the index takes: ISO 8601 UTC, seconds, optional milliseconds (stored as toISOString's, so they compare as strings). */
+export const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
+
+/** A file on main: its blob id, its normLen (null: not known) and when it first reached main (ISO). */
+export type MainFile = { blob: string; normLen: number | null; addedAt: string };
+export type MainEntry = { path: string } & MainFile;
+/** A path no longer on main (or never on it at this commit) whose first addition is kept: provenance, never membership. */
+export type MainGone = { path: string; addedAt: string };
+/**
+ * The index as recorded: the commit of main it describes, when the job observed that commit on main (freshness counts
+ * from it), when a sync last confirmed it, and its generation (bumped whenever its contents may have changed).
+ */
+export type MainIndex = { commit: string; syncedAt: string; observedAt: string; gen: number };
+/**
+ * One consistent read of the index (store.mainSnapshot): the commit, the generation (main_sync.gen, bumped at every
+ * publish that changed it and at every reset), when main was observed at that commit, and the files of the paths asked
+ * about (a path the index does not hold is left out). Null: no index, a sync in progress, stale, from the future, or any
+ * error.
+ */
+export type MainSnapshot = { commit: string; gen: number; observedAt: string; files: Map<string, MainFile> };
+/**
+ * A SQL condition with ONE positional parameter (the gen a decision was read at, MainSnapshot.gen): true only while the
+ * index is still that complete generation. Appended to a write that acts on index evidence (a conditional UPDATE), whose
+ * effect (meta.changes) the caller then checks: no change, the evidence is gone, behave as without the index.
+ */
+export const MAIN_GEN_GUARD = "EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND pending IS NULL AND commit_sha != '' AND gen = ?)";
+/** The recorded state, for the job: a complete index (commit; null while none) and a sync in progress (pending). */
+export type MainSyncState = {
+  commit: string | null; syncedAt: string | null; observedAt: string | null; gen: number;
+  pending: string | null; pendingAt: string | null; syncId: string | null; seq: number;
+};
+
+/** What reads the index (the door, the claim, the purge). Optional on lib/submitcore.ts SubmitStore: a store without it has none. */
+export interface MainIndexReader {
+  /** The recorded index, metadata only, from ONE row read (null: none yet, or a full load in progress); pending while a sync is in progress. */
+  mainIndex(): Promise<(MainIndex & { pending?: string }) | null>;
+  /**
+   * The index metadata and these paths' files in ONE read (one D1 batch): null when there is no index usable now (none,
+   * a sync in progress, observed longer than maxAgeMs ago or in the future) or on ANY error. Never throws.
+   */
+  mainSnapshot(paths: string[], now: Date, maxAgeMs?: number): Promise<MainSnapshot | null>;
+}
+/** One chunk of a sync (POST /api/queue main_sync, validated by parseMainSync). */
+export type MainSyncRequest = {
+  commit: string;
+  /** a delta: the commit the site records, the sync's starting point; null: a full load */
+  base: string | null;
+  /** a full load's first chunk: the record the job read (the commit it holds; null: none). Ignored otherwise. */
+  expect: string | null;
+  syncId: string; seq: number; reset: boolean; more: boolean;
+  /** when the job observed `commit` on main (its fetch of main): the index's freshness counts from it */
+  observedAt: string;
+  added: MainEntry[]; removed: string[]; gone: MainGone[];
+};
+export type MainSyncResult = "ok" | "base_mismatch";
+export interface MainIndexStore extends MainIndexReader {
+  /**
+   * One chunk of a sync, in one transaction. Chunk 1 of a delta (base) applies when the record is `base` with no sync in
+   * progress; chunk 1 of a full load (reset, base null) when there is no record, or the record is `expect` with no sync
+   * in progress, or the sync in progress is stale (MAIN_SYNC_STALE_MS since its last chunk): it begins a new generation
+   * and empties the index (membership; the first additions are kept). Chunk k > 1 applies only after chunk k - 1 of
+   * the same syncId. `removed` leave the index; `added` are written: in a delta a path the site knew (held or removed
+   * earlier) keeps its first addedAt, in a full load addedAt is the job's (the oldest first-parent addition, from the
+   * whole history); `gone` (full loads) records the first addition of paths not on main. The last chunk (more false)
+   * publishes the index: commit, observedAt (clamped to now), gen + 1 (unless an empty sync confirmed the same commit).
+   * A chunk already applied (same syncId and seq) is "ok" again, writing nothing. "base_mismatch": nothing written.
+   */
+  mainSync(r: MainSyncRequest, now: Date): Promise<MainSyncResult>;
+  mainSyncState(): Promise<MainSyncState>;
+}
+
+/** Whether a recorded index may be used at `now`: complete, no sync in progress, main observed within maxAgeMs (not in the future). */
+export function mainIndexUsable(ix: { commit?: string | null; observedAt?: string | null; pending?: string | null } | null | undefined, now: Date, maxAgeMs = MAIN_INDEX_MAX_AGE_MS): boolean {
+  if (!ix || ix.pending || !ix.commit || typeof ix.observedAt !== "string") return false;
+  const at = Date.parse(ix.observedAt), t = now instanceof Date ? now.getTime() : NaN;
+  if (!Number.isFinite(at) || !Number.isFinite(t) || !(maxAgeMs > 0)) return false;
+  // (a time ahead of now by more than a minute is not believed either: a clock that went back)
+  return t - at <= maxAgeMs && at - t <= 60_000;
+}
+
+/**
+ * The index if it can be used now (metadata only: commit, gen, observedAt, syncedAt, read in ONE row). Null otherwise,
+ * or when the store has no index or cannot be read: the caller then does exactly what it did without an index. A caller
+ * that also needs files reads mainSnapshot instead (never this and then the files: two reads, two indexes).
+ */
+export async function freshMainIndex(store: Partial<MainIndexReader> | null | undefined, now: Date, maxAgeMs = MAIN_INDEX_MAX_AGE_MS): Promise<MainIndex | null> {
+  if (!store || typeof store.mainIndex !== "function") return null;
+  let ix: (MainIndex & { pending?: string }) | null;
+  try { ix = await store.mainIndex(); } catch { return null; }
+  if (!ix || !mainIndexUsable(ix, now, maxAgeMs) || !Number.isSafeInteger(ix.gen)) return null;
+  return { commit: ix.commit, syncedAt: ix.syncedAt, observedAt: ix.observedAt, gen: ix.gen };
+}
+
+/** store.mainSnapshot, failing open: null for a store without the index, or on any error. */
+export async function freshMainSnapshot(store: Partial<MainIndexReader> | null | undefined, paths: string[], now: Date, maxAgeMs = MAIN_INDEX_MAX_AGE_MS): Promise<MainSnapshot | null> {
+  if (!store || typeof store.mainSnapshot !== "function") return null;
+  try { return await store.mainSnapshot(paths, now, maxAgeMs); } catch { return null; }
+}
+
+// --- the shortest-proof length ---------------------------------------------------------------------------------------
+// tools/prooflen.py, character for character: the batch job's "already proved: ... A new proof replaces it only if it is
+// at least 5% and 20 characters shorter, comments and spaces not counted" (tools/batch_check.sh). Comments (-- to the end
+// of the line, /- -/ nested) and all whitespace removed, string literals kept (a comment marker inside one is not a
+// comment); the length is in characters (code points, as Python counts them, not UTF-16 units). Python reads the file
+// with universal newlines (\r\n and \r are \n: a -- comment ends there) and its \s is Unicode whitespace
+// (str.isspace), which is not JavaScript's \s (that has U+FEFF, and lacks U+001C-U+001F and U+0085): the class below
+// is Python's, checked over every code point by tests/mainindex.test.mjs.
+const PY_SPACE = /[\t\n\v\f\r \x1c-\x1f\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/g;
+export const MIN_RATIO = 0.95, MIN_CHARS = 20;
+
+/**
+ * Lone surrogates (a JS string that is not well-formed UTF-16) as U+FFFD, one each: what the file's bytes hold once
+ * encoded (TextEncoder writes U+FFFD for each), so what Python counts when it reads them.
+ */
+function wellFormed(src: string): string {
+  const s = src as string & { toWellFormed?: () => string };
+  return typeof s.toWellFormed === "function" ? s.toWellFormed()
+    : src.replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, "�");
+}
+
+/** prooflen.py strip(): the code without comments, and (unless keepWhitespace) without whitespace. */
+export function stripLean(src: string, keepWhitespace = false): string {
+  src = wellFormed(src).replace(/\r\n?/g, "\n");
+  const out: string[] = [];   // (runs of code, as slices: not one string a character)
+  const n = src.length;
+  let i = 0, depth = 0, from = 0;
+  const flush = (to: number) => { if (to > from) out.push(src.slice(from, to)); };
+  while (i < n) {
+    if (depth) {
+      if (src.startsWith("/-", i)) { depth++; i += 2; } else if (src.startsWith("-/", i)) { depth--; i += 2; } else i++;
+      if (!depth) from = i;
+      continue;
+    }
+    if (src.startsWith("/-", i)) { flush(i); depth++; i += 2; continue; }
+    if (src.startsWith("--", i)) { flush(i); const j = src.indexOf("\n", i); i = j < 0 ? n : j; from = i; continue; }
+    if (src.charCodeAt(i) === 34) {   // '"'
+      // (UTF-16 units here, code points in Python: the markers are ASCII, so the same text is kept)
+      let j = i + 1;
+      while (j < n && src.charCodeAt(j) !== 34) j += src.charCodeAt(j) === 92 ? 2 : 1;
+      i = Math.min(j + 1, n); continue;
+    }
+    i++;
+  }
+  if (!depth) flush(n);
+  const code = out.join("");
+  return keepWhitespace ? code : code.replace(PY_SPACE, "");
+}
+/** The length the shortest-proof rule compares (prooflen.py length): code points of stripLean(src). */
+export function normLen(src: string): number {
+  const s = stripLean(src);
+  let k = s.length;
+  for (let i = 0; i < s.length; i++) {   // (a surrogate pair is one code point; stripLean leaves no lone ones)
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) { k--; i++; }
+  }
+  return k;
+}
+/** prooflen.py shorter(): a proof of length `next` replaces one of length `cur` only if 5% and 20 characters shorter. */
+export function isShorter(cur: number, next: number): boolean {
+  return next <= cur * MIN_RATIO && cur - next >= MIN_CHARS;
+}
+
+// --- POST /api/queue {action: "main_sync"} ---------------------------------------------------------------------------
+const bool = (v: unknown) => v === undefined || typeof v === "boolean";
+function isoTime(v: unknown): string | null {
+  if (typeof v !== "string" || !ISO_UTC_RE.test(v)) return null;
+  const t = Date.parse(v);
+  return Number.isFinite(t) ? new Date(t).toISOString() : null;
+}
+
+/**
+ * Validates a main_sync body: {commit, base, expect?, syncId, seq, observedAt, added: [{path, blob, normLen, addedAt}],
+ * removed: [path], gone?: [{path, addedAt}], reset?, more?}. Times are ISO UTC and stored as toISOString's.
+ */
+export function parseMainSync(b: Record<string, unknown>): MainSyncRequest | { error: string; hint: string } {
+  const bad = (hint: string) => ({ error: "bad_request", hint });
+  if (typeof b.commit !== "string" || !SHA1_RE.test(b.commit)) return bad("commit: 40 hex");
+  const sha = (v: unknown) => v === null || v === undefined || (typeof v === "string" && SHA1_RE.test(v));
+  if (!sha(b.base)) return bad("base: 40 hex or null");
+  if (!sha(b.expect)) return bad("expect: 40 hex or null");
+  if (!bool(b.reset) || !bool(b.more)) return bad("reset, more: true or false");
+  const base = (b.base as string | null | undefined) ?? null, expect = (b.expect as string | null | undefined) ?? null;
+  const reset = b.reset === true, more = b.more === true;
+  if (typeof b.syncId !== "string" || !SYNC_ID_RE.test(b.syncId)) return bad("syncId: 8 to 64 of A-Z a-z 0-9 _ -");
+  if (!Number.isSafeInteger(b.seq) || (b.seq as number) < 1) return bad("seq: 1, 2, ... (the chunk's number in its sync)");
+  const seq = b.seq as number;
+  if (reset !== (base === null && seq === 1)) return bad("reset: exactly the first chunk of a full load (base null)");
+  const observedAt = isoTime(b.observedAt);
+  if (!observedAt) return bad("observedAt: an ISO UTC time");
+  const addedIn = b.added ?? [], removedIn = b.removed ?? [], goneIn = b.gone ?? [];
+  if (!Array.isArray(addedIn) || !Array.isArray(removedIn) || !Array.isArray(goneIn)) return bad("added, removed, gone: arrays");
+  if (addedIn.length + removedIn.length + goneIn.length > MAIN_SYNC_MAX) return bad(`at most ${MAIN_SYNC_MAX} entries a call`);
+  if (goneIn.length && base !== null) return bad("gone: full loads only");
+  const added: MainEntry[] = [];
+  for (const x of addedIn) {
+    const o = x as Record<string, unknown>;
+    if (!o || typeof o !== "object" || typeof o.path !== "string" || !MAIN_PATH_RE.test(o.path)) return bad("added[].path: proofs|reductions|statements/<id>.lean");
+    if (typeof o.blob !== "string" || !SHA1_RE.test(o.blob)) return bad("added[].blob: 40 hex");
+    const nl = o.normLen ?? null;
+    if (!(nl === null || (Number.isSafeInteger(nl) && (nl as number) >= 0))) return bad("added[].normLen: a whole number or null");
+    const t = isoTime(o.addedAt);
+    if (!t) return bad("added[].addedAt: an ISO UTC time");
+    added.push({ path: o.path, blob: o.blob, normLen: nl as number | null, addedAt: t });
+  }
+  const gone: MainGone[] = [];
+  for (const x of goneIn) {
+    const o = x as Record<string, unknown>;
+    if (!o || typeof o !== "object" || typeof o.path !== "string" || !MAIN_PATH_RE.test(o.path)) return bad("gone[].path: proofs|reductions|statements/<id>.lean");
+    const t = isoTime(o.addedAt);
+    if (!t) return bad("gone[].addedAt: an ISO UTC time");
+    gone.push({ path: o.path, addedAt: t });
+  }
+  if (!removedIn.every((p) => typeof p === "string" && MAIN_PATH_RE.test(p))) return bad("removed[]: proofs|reductions|statements/<id>.lean");
+  const paths = [...added.map((x) => x.path), ...(removedIn as string[]), ...gone.map((x) => x.path)];
+  if (new Set(paths).size !== paths.length) return bad("a path at most once a call");
+  return { commit: b.commit, base, expect: reset ? expect : null, syncId: b.syncId, seq, reset, more, observedAt, added, removed: removedIn as string[], gone };
+}
+
+/**
+ * The answer to a main_sync call: {ok, result: ok|base_mismatch, state} (state: mainSyncState after it; null if
+ * unreadable). `after` runs once the store took the LAST chunk of a sync (ok, no `more`: the index is complete again),
+ * with the request (app/api/queue/route.ts: the queue's purge, lib/mainpurge.ts); its result is answered as `purged`.
+ * It must not throw (purgeAfterSync answers its own failure): the sync is recorded whatever it does.
+ */
+export async function mainSyncAction(store: MainIndexStore, b: Record<string, unknown>, now: Date, after?: (r: MainSyncRequest) => Promise<unknown>) {
+  const r = parseMainSync(b);
+  if ("error" in r) return { status: 400, body: r };
+  const result = await store.mainSync(r, now);
+  const purged = result === "ok" && !r.more && after ? await after(r) : undefined;
+  const state = await store.mainSyncState().catch(() => null);
+  return { status: 200, body: { ok: result === "ok", result, state, ...(purged === undefined ? {} : { purged }) } };
+}
+
+/** The answer to a main_state call (the job's read of the record, authenticated): {ok, state}; 503 when it cannot be read
+ * (never an empty record: the job would take it for "no index" and send a full load). */
+export async function mainStateAction(store: MainIndexStore) {
+  try { return { status: 200, body: { ok: true, state: await store.mainSyncState() } }; }
+  catch { return { status: 503, body: { ok: false, error: "unavailable" } }; }
+}

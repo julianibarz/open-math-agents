@@ -1,0 +1,1796 @@
+diff --git a/.github/workflows/test.yml b/.github/workflows/test.yml
+index 2b9fba656..90a5f840b 100644
+--- a/.github/workflows/test.yml
++++ b/.github/workflows/test.yml
+@@ -86,6 +86,8 @@ jobs:
+         run: node --experimental-strip-types --no-warnings --test tests/submit.test.mjs
+       - name: The site's queue landed by the batch job (tools/site_batch.sh against a mock site)
+         run: bash tests/test_site_batch.sh
++      - name: The site's index of main (lib/mainindex.ts, tools/main_sync.py, the main_sync queue action)
++        run: node --experimental-strip-types --no-warnings --test tests/mainindex.test.mjs && bash tests/test_main_sync.sh
+       - name: The site's own lane in the batch job (tools/site_lane.sh, batch-pr.yml's site-<n> jobs)
+         run: bash tests/test_site_lane.sh
+       - name: Team board helpers (snippet rules, PLAN parsing, credit matching, suggestions)
+diff --git a/app/api/queue/route.ts b/app/api/queue/route.ts
+index 7357dbf37..26d750f37 100644
+--- a/app/api/queue/route.ts
++++ b/app/api/queue/route.ts
+@@ -4,6 +4,7 @@ import { getPrList } from "@/lib/submissions";
+ import { cachedJSON } from "@/lib/edgecache";
+ import { EARLIEST_TTL, PATH_SHAPE_RE, HANDLE_RE, QUEUE_BODY_MAX, earliestCacheKey, earliestView, parseCredits, parseResults, readLimited, restoreGate } from "@/lib/submitcore";
+ import { submitLive, submitRestoreGuard, submitStore } from "@/lib/submitenv";
++import { mainStateAction, mainSyncAction } from "@/lib/mainindex";
+ 
+ /** A receipt is claimed only once the merger's list of open pull requests is this much newer than it: the batch job then
+  * sees every pull request opened before the receipt (the filing order between the two; the listing takes minutes). */
+@@ -50,6 +51,12 @@ async function get(req: Request) {
+  *   owed   {limit}: landed files whose credit is still owed (the sweep)
+  *   release {seq}: a MAINTAINER's action (tools/site_batch.sh --release, run by batch-pr.yml's site_release input):
+  *          the quarantined receipt (its submission's quarantined receipts) back to the queue; the receipts released
++ *   main_state: the record of the site's index of main (lib/mainindex.ts), for the batch job's next sync: {ok, state};
++ *          503 when it cannot be read (never an empty record: the job would send a full load)
++ *   main_sync {commit, base, expect?, syncId, seq, observedAt, added: [{path, blob, normLen, addedAt}], removed: [path],
++ *          gone?: [{path, addedAt}], reset?, more?}: one chunk of a sync of the site's index of main from base (the
++ *          commit it records; null: a full load) to commit, at most MAIN_SYNC_MAX entries a call (more: further chunks
++ *          follow); {ok, result: ok|base_mismatch, state} (tools/site_batch.sh main_sync, tools/main_sync.py)
+  */
+ async function post(req: Request) {
+   const store = submitStore();
+@@ -99,8 +106,17 @@ async function post(req: Request) {
+     }
+     case "owed":
+       return json({ ok: true, files: await store.owed(now, Math.min(200, Math.max(1, Math.floor(Number(b.limit) || 100)))) });
++    case "main_state": {
++      const r = await mainStateAction(store);
++      return json(r.body, r.status);
++    }
++    case "main_sync": {
++      // (whether or not the site is live: the index is main's, and only read by the door while it is fresh)
++      const r = await mainSyncAction(store, b, now);
++      return json(r.body, r.status);
++    }
+     default:
+-      return json({ error: "bad_request", hint: "action: claim | renew | report | credit | owed | release" }, 400);
++      return json({ error: "bad_request", hint: "action: claim | renew | report | credit | owed | release | main_state | main_sync" }, 400);
+   }
+ }
+ export const GET = guarded(get);
+diff --git a/lib/mainindex.ts b/lib/mainindex.ts
+new file mode 100644
+index 000000000..1d0de491d
+--- /dev/null
++++ b/lib/mainindex.ts
+@@ -0,0 +1,269 @@
++/**
++ * The site's index of main (submit-time dedupe): every statements/, reductions/ and proofs/ *.lean file on main, with its
++ * git blob id, its length for the shortest-proof rule (normLen, below) and when it first reached main. The batch job keeps
++ * it (tools/main_sync.py, run by tools/site_batch.sh after its fetch of main) through POST /api/queue {action:
++ * "main_sync"} (mainSyncAction) and reads the record through {action: "main_state"}; the store keeps it in D1
++ * (lib/submitstore.ts main_files, main_sync).
++ *
++ * FAIL OPEN: the index only ever lets the site refuse, hold or purge a file it is SURE about. Absent, half-written (a
++ * sync in progress), stale (main observed longer ago than MAIN_INDEX_MAX_AGE_MS: the job stopped syncing), from the
++ * future, or unreadable, there is no index (mainSnapshot and freshMainIndex are null) and the site behaves as it did
++ * without one; a path the index does not hold is not on main as far as the site knows, and the batch job, which keeps
++ * all its own checks, decides. A missing normLen (the job could not read the file's bytes) decides nothing either.
++ *
++ * One read, one generation: a decision is taken on ONE mainSnapshot (the record and the files in one D1 batch, so one
++ * transaction), and a write acting on it carries MAIN_GEN_GUARD bound to the snapshot's gen, so it writes nothing when
++ * the index changed (another sync published, a reset began, a sync is in progress) between the read and the write.
++ *
++ * A sync is sent in chunks, each its own transaction, identified by the job's syncId and numbered from 1 (seq): a chunk
++ * is applied only when it is the next one of the sync in progress (or the first one of a sync from the recorded commit,
++ * or of a full load the record allows), and a chunk already applied is answered "ok" again without writing (a retry).
++ * The index is published (commit, observedAt, gen + 1) by the last chunk, so only when every chunk of the sync is in.
++ *
++ * Pure (no Workers imports), so node --test runs it.
++ */
++
++/** An index older than this (from when the job observed main) is not used (the Worker's MAIN_INDEX_MAX_AGE_MS overrides it). */
++export const MAIN_INDEX_MAX_AGE_MS = 30 * 60_000;
++/** Entries (added, removed and gone together) in one main_sync call: a full load (~106,000 files) is sent in chunks. */
++export const MAIN_SYNC_MAX = 2000;
++/** A sync left half-written (a job that died between chunks) for this long may be replaced by a full load. */
++export const MAIN_SYNC_STALE_MS = 15 * 60_000;
++/** The paths the index holds: lib/submitcore.ts PATH_SHAPE_RE (not imported: this module stays importable alone). */
++export const MAIN_PATH_RE = /^(proofs|reductions|statements)\/[A-Za-z0-9_.'-]+\.lean$/;
++const SHA1_RE = /^[0-9a-f]{40}$/;
++/** A sync's id (the job's): letters, digits, - and _. */
++export const SYNC_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
++/** The times the index takes: ISO 8601 UTC, seconds, optional milliseconds (stored as toISOString's, so they compare as strings). */
++export const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
++
++/** A file on main: its blob id, its normLen (null: not known) and when it first reached main (ISO). */
++export type MainFile = { blob: string; normLen: number | null; addedAt: string };
++export type MainEntry = { path: string } & MainFile;
++/** A path no longer on main (or never on it at this commit) whose first addition is kept: provenance, never membership. */
++export type MainGone = { path: string; addedAt: string };
++/**
++ * The index as recorded: the commit of main it describes, when the job observed that commit on main (freshness counts
++ * from it), when a sync last confirmed it, and its generation (bumped whenever its contents may have changed).
++ */
++export type MainIndex = { commit: string; syncedAt: string; observedAt: string; gen: number };
++/**
++ * One consistent read of the index (store.mainSnapshot): the commit, the generation (main_sync.gen, bumped at every
++ * publish that changed it and at every reset), when main was observed at that commit, and the files of the paths asked
++ * about (a path the index does not hold is left out). Null: no index, a sync in progress, stale, from the future, or any
++ * error.
++ */
++export type MainSnapshot = { commit: string; gen: number; observedAt: string; files: Map<string, MainFile> };
++/**
++ * A SQL condition with ONE positional parameter (the gen a decision was read at, MainSnapshot.gen): true only while the
++ * index is still that complete generation. Appended to a write that acts on index evidence (a conditional UPDATE), whose
++ * effect (meta.changes) the caller then checks: no change, the evidence is gone, behave as without the index.
++ */
++export const MAIN_GEN_GUARD = "EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND pending IS NULL AND commit_sha != '' AND gen = ?)";
++/** The recorded state, for the job: a complete index (commit; null while none) and a sync in progress (pending). */
++export type MainSyncState = {
++  commit: string | null; syncedAt: string | null; observedAt: string | null; gen: number;
++  pending: string | null; pendingAt: string | null; syncId: string | null; seq: number;
++};
++
++/** What reads the index (the door, the claim, the purge). Optional on lib/submitcore.ts SubmitStore: a store without it has none. */
++export interface MainIndexReader {
++  /** The recorded index, metadata only, from ONE row read (null: none yet, or a full load in progress); pending while a sync is in progress. */
++  mainIndex(): Promise<(MainIndex & { pending?: string }) | null>;
++  /**
++   * The index metadata and these paths' files in ONE read (one D1 batch): null when there is no index usable now (none,
++   * a sync in progress, observed longer than maxAgeMs ago or in the future) or on ANY error. Never throws.
++   */
++  mainSnapshot(paths: string[], now: Date, maxAgeMs?: number): Promise<MainSnapshot | null>;
++}
++/** One chunk of a sync (POST /api/queue main_sync, validated by parseMainSync). */
++export type MainSyncRequest = {
++  commit: string;
++  /** a delta: the commit the site records, the sync's starting point; null: a full load */
++  base: string | null;
++  /** a full load's first chunk: the record the job read (the commit it holds; null: none). Ignored otherwise. */
++  expect: string | null;
++  syncId: string; seq: number; reset: boolean; more: boolean;
++  /** when the job observed `commit` on main (its fetch of main): the index's freshness counts from it */
++  observedAt: string;
++  added: MainEntry[]; removed: string[]; gone: MainGone[];
++};
++export type MainSyncResult = "ok" | "base_mismatch";
++export interface MainIndexStore extends MainIndexReader {
++  /**
++   * One chunk of a sync, in one transaction. Chunk 1 of a delta (base) applies when the record is `base` with no sync in
++   * progress; chunk 1 of a full load (reset, base null) when there is no record, or the record is `expect` with no sync
++   * in progress, or the sync in progress is stale (MAIN_SYNC_STALE_MS since its last chunk): it begins a new generation
++   * and empties the index (membership; the first additions are kept). Chunk k > 1 applies only after chunk k - 1 of
++   * the same syncId. `removed` leave the index; `added` are written: in a delta a path the site knew (held or removed
++   * earlier) keeps its first addedAt, in a full load addedAt is the job's (the oldest first-parent addition, from the
++   * whole history); `gone` (full loads) records the first addition of paths not on main. The last chunk (more false)
++   * publishes the index: commit, observedAt (clamped to now), gen + 1 (unless an empty sync confirmed the same commit).
++   * A chunk already applied (same syncId and seq) is "ok" again, writing nothing. "base_mismatch": nothing written.
++   */
++  mainSync(r: MainSyncRequest, now: Date): Promise<MainSyncResult>;
++  mainSyncState(): Promise<MainSyncState>;
++}
++
++/** Whether a recorded index may be used at `now`: complete, no sync in progress, main observed within maxAgeMs (not in the future). */
++export function mainIndexUsable(ix: { commit?: string | null; observedAt?: string | null; pending?: string | null } | null | undefined, now: Date, maxAgeMs = MAIN_INDEX_MAX_AGE_MS): boolean {
++  if (!ix || ix.pending || !ix.commit || typeof ix.observedAt !== "string") return false;
++  const at = Date.parse(ix.observedAt), t = now instanceof Date ? now.getTime() : NaN;
++  if (!Number.isFinite(at) || !Number.isFinite(t) || !(maxAgeMs > 0)) return false;
++  // (a time ahead of now by more than a minute is not believed either: a clock that went back)
++  return t - at <= maxAgeMs && at - t <= 60_000;
++}
++
++/**
++ * The index if it can be used now (metadata only: commit, gen, observedAt, syncedAt, read in ONE row). Null otherwise,
++ * or when the store has no index or cannot be read: the caller then does exactly what it did without an index. A caller
++ * that also needs files reads mainSnapshot instead (never this and then the files: two reads, two indexes).
++ */
++export async function freshMainIndex(store: Partial<MainIndexReader> | null | undefined, now: Date, maxAgeMs = MAIN_INDEX_MAX_AGE_MS): Promise<MainIndex | null> {
++  if (!store || typeof store.mainIndex !== "function") return null;
++  let ix: (MainIndex & { pending?: string }) | null;
++  try { ix = await store.mainIndex(); } catch { return null; }
++  if (!ix || !mainIndexUsable(ix, now, maxAgeMs) || !Number.isSafeInteger(ix.gen)) return null;
++  return { commit: ix.commit, syncedAt: ix.syncedAt, observedAt: ix.observedAt, gen: ix.gen };
++}
++
++/** store.mainSnapshot, failing open: null for a store without the index, or on any error. */
++export async function freshMainSnapshot(store: Partial<MainIndexReader> | null | undefined, paths: string[], now: Date, maxAgeMs = MAIN_INDEX_MAX_AGE_MS): Promise<MainSnapshot | null> {
++  if (!store || typeof store.mainSnapshot !== "function") return null;
++  try { return await store.mainSnapshot(paths, now, maxAgeMs); } catch { return null; }
++}
++
++// --- the shortest-proof length ---------------------------------------------------------------------------------------
++// tools/prooflen.py, character for character: the batch job's "already proved: ... A new proof replaces it only if it is
++// at least 5% and 20 characters shorter, comments and spaces not counted" (tools/batch_check.sh). Comments (-- to the end
++// of the line, /- -/ nested) and all whitespace removed, string literals kept (a comment marker inside one is not a
++// comment); the length is in characters (code points, as Python counts them, not UTF-16 units). Python reads the file
++// with universal newlines (\r\n and \r are \n: a -- comment ends there) and its \s is Unicode whitespace
++// (str.isspace), which is not JavaScript's \s (that has U+FEFF, and lacks U+001C-U+001F and U+0085): the class below
++// is Python's, checked over every code point by tests/mainindex.test.mjs.
++const PY_SPACE = /[\t\n\v\f\r \x1c-\x1f\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/g;
++export const MIN_RATIO = 0.95, MIN_CHARS = 20;
++
++/**
++ * Lone surrogates (a JS string that is not well-formed UTF-16) as U+FFFD, one each: what the file's bytes hold once
++ * encoded (TextEncoder writes U+FFFD for each), so what Python counts when it reads them.
++ */
++function wellFormed(src: string): string {
++  const s = src as string & { toWellFormed?: () => string };
++  return typeof s.toWellFormed === "function" ? s.toWellFormed()
++    : src.replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, "�");
++}
++
++/** prooflen.py strip(): the code without comments, and (unless keepWhitespace) without whitespace. */
++export function stripLean(src: string, keepWhitespace = false): string {
++  src = wellFormed(src).replace(/\r\n?/g, "\n");
++  const out: string[] = [];   // (runs of code, as slices: not one string a character)
++  const n = src.length;
++  let i = 0, depth = 0, from = 0;
++  const flush = (to: number) => { if (to > from) out.push(src.slice(from, to)); };
++  while (i < n) {
++    if (depth) {
++      if (src.startsWith("/-", i)) { depth++; i += 2; } else if (src.startsWith("-/", i)) { depth--; i += 2; } else i++;
++      if (!depth) from = i;
++      continue;
++    }
++    if (src.startsWith("/-", i)) { flush(i); depth++; i += 2; continue; }
++    if (src.startsWith("--", i)) { flush(i); const j = src.indexOf("\n", i); i = j < 0 ? n : j; from = i; continue; }
++    if (src.charCodeAt(i) === 34) {   // '"'
++      // (UTF-16 units here, code points in Python: the markers are ASCII, so the same text is kept)
++      let j = i + 1;
++      while (j < n && src.charCodeAt(j) !== 34) j += src.charCodeAt(j) === 92 ? 2 : 1;
++      i = Math.min(j + 1, n); continue;
++    }
++    i++;
++  }
++  if (!depth) flush(n);
++  const code = out.join("");
++  return keepWhitespace ? code : code.replace(PY_SPACE, "");
++}
++/** The length the shortest-proof rule compares (prooflen.py length): code points of stripLean(src). */
++export function normLen(src: string): number {
++  const s = stripLean(src);
++  let k = s.length;
++  for (let i = 0; i < s.length; i++) {   // (a surrogate pair is one code point; stripLean leaves no lone ones)
++    const c = s.charCodeAt(i);
++    if (c >= 0xd800 && c <= 0xdbff) { k--; i++; }
++  }
++  return k;
++}
++/** prooflen.py shorter(): a proof of length `next` replaces one of length `cur` only if 5% and 20 characters shorter. */
++export function isShorter(cur: number, next: number): boolean {
++  return next <= cur * MIN_RATIO && cur - next >= MIN_CHARS;
++}
++
++// --- POST /api/queue {action: "main_sync"} ---------------------------------------------------------------------------
++const bool = (v: unknown) => v === undefined || typeof v === "boolean";
++function isoTime(v: unknown): string | null {
++  if (typeof v !== "string" || !ISO_UTC_RE.test(v)) return null;
++  const t = Date.parse(v);
++  return Number.isFinite(t) ? new Date(t).toISOString() : null;
++}
++
++/**
++ * Validates a main_sync body: {commit, base, expect?, syncId, seq, observedAt, added: [{path, blob, normLen, addedAt}],
++ * removed: [path], gone?: [{path, addedAt}], reset?, more?}. Times are ISO UTC and stored as toISOString's.
++ */
++export function parseMainSync(b: Record<string, unknown>): MainSyncRequest | { error: string; hint: string } {
++  const bad = (hint: string) => ({ error: "bad_request", hint });
++  if (typeof b.commit !== "string" || !SHA1_RE.test(b.commit)) return bad("commit: 40 hex");
++  const sha = (v: unknown) => v === null || v === undefined || (typeof v === "string" && SHA1_RE.test(v));
++  if (!sha(b.base)) return bad("base: 40 hex or null");
++  if (!sha(b.expect)) return bad("expect: 40 hex or null");
++  if (!bool(b.reset) || !bool(b.more)) return bad("reset, more: true or false");
++  const base = (b.base as string | null | undefined) ?? null, expect = (b.expect as string | null | undefined) ?? null;
++  const reset = b.reset === true, more = b.more === true;
++  if (typeof b.syncId !== "string" || !SYNC_ID_RE.test(b.syncId)) return bad("syncId: 8 to 64 of A-Z a-z 0-9 _ -");
++  if (!Number.isSafeInteger(b.seq) || (b.seq as number) < 1) return bad("seq: 1, 2, ... (the chunk's number in its sync)");
++  const seq = b.seq as number;
++  if (reset !== (base === null && seq === 1)) return bad("reset: exactly the first chunk of a full load (base null)");
++  const observedAt = isoTime(b.observedAt);
++  if (!observedAt) return bad("observedAt: an ISO UTC time");
++  const addedIn = b.added ?? [], removedIn = b.removed ?? [], goneIn = b.gone ?? [];
++  if (!Array.isArray(addedIn) || !Array.isArray(removedIn) || !Array.isArray(goneIn)) return bad("added, removed, gone: arrays");
++  if (addedIn.length + removedIn.length + goneIn.length > MAIN_SYNC_MAX) return bad(`at most ${MAIN_SYNC_MAX} entries a call`);
++  if (goneIn.length && base !== null) return bad("gone: full loads only");
++  const added: MainEntry[] = [];
++  for (const x of addedIn) {
++    const o = x as Record<string, unknown>;
++    if (!o || typeof o !== "object" || typeof o.path !== "string" || !MAIN_PATH_RE.test(o.path)) return bad("added[].path: proofs|reductions|statements/<id>.lean");
++    if (typeof o.blob !== "string" || !SHA1_RE.test(o.blob)) return bad("added[].blob: 40 hex");
++    const nl = o.normLen ?? null;
++    if (!(nl === null || (Number.isSafeInteger(nl) && (nl as number) >= 0))) return bad("added[].normLen: a whole number or null");
++    const t = isoTime(o.addedAt);
++    if (!t) return bad("added[].addedAt: an ISO UTC time");
++    added.push({ path: o.path, blob: o.blob, normLen: nl as number | null, addedAt: t });
++  }
++  const gone: MainGone[] = [];
++  for (const x of goneIn) {
++    const o = x as Record<string, unknown>;
++    if (!o || typeof o !== "object" || typeof o.path !== "string" || !MAIN_PATH_RE.test(o.path)) return bad("gone[].path: proofs|reductions|statements/<id>.lean");
++    const t = isoTime(o.addedAt);
++    if (!t) return bad("gone[].addedAt: an ISO UTC time");
++    gone.push({ path: o.path, addedAt: t });
++  }
++  if (!removedIn.every((p) => typeof p === "string" && MAIN_PATH_RE.test(p))) return bad("removed[]: proofs|reductions|statements/<id>.lean");
++  const paths = [...added.map((x) => x.path), ...(removedIn as string[]), ...gone.map((x) => x.path)];
++  if (new Set(paths).size !== paths.length) return bad("a path at most once a call");
++  return { commit: b.commit, base, expect: reset ? expect : null, syncId: b.syncId, seq, reset, more, observedAt, added, removed: removedIn as string[], gone };
++}
++
++/** The answer to a main_sync call: {ok, result: ok|base_mismatch, state} (state: mainSyncState after it; null if unreadable). */
++export async function mainSyncAction(store: MainIndexStore, b: Record<string, unknown>, now: Date) {
++  const r = parseMainSync(b);
++  if ("error" in r) return { status: 400, body: r };
++  const result = await store.mainSync(r, now);
++  const state = await store.mainSyncState().catch(() => null);
++  return { status: 200, body: { ok: result === "ok", result, state } };
++}
++
++/** The answer to a main_state call (the job's read of the record, authenticated): {ok, state}; 503 when it cannot be read
++ * (never an empty record: the job would take it for "no index" and send a full load). */
++export async function mainStateAction(store: MainIndexStore) {
++  try { return { status: 200, body: { ok: true, state: await store.mainSyncState() } }; }
++  catch { return { status: 503, body: { ok: false, error: "unavailable" } }; }
++}
+diff --git a/lib/submitcore.ts b/lib/submitcore.ts
+index 0122f1742..4b5b287ae 100644
+--- a/lib/submitcore.ts
++++ b/lib/submitcore.ts
+@@ -14,6 +14,8 @@
+  * This module is pure (no Workers imports) so it can be tested with node --test; lib/submitstore.ts keeps it in D1.
+  */
+ 
++import type { MainIndexReader } from "@/lib/mainindex";
++
+ export const NAMESPACE = "lefttosolve-submit";
+ export const MANIFEST_HEADER = "lefttosolve submission v1";
+ /** The licence consent every manifest carries, word for word (a new wording gets a new version). */
+@@ -357,7 +359,8 @@ export type SubmissionRow = {
+   id: string; handle: string; receivedAt: string; agent: string; model: string; manifest: string; signature: string;
+   keyType: string; files: number; accepted: number; state: "shadow" | "live"; rejected: { path: string; reason: string; receipt?: number }[];
+ };
+-export interface SubmitStore {
++/** (the index of main, lib/mainindex.ts, is optional: a store without it, or without a fresh one, refuses nothing by it) */
++export interface SubmitStore extends Partial<MainIndexReader> {
+   /** The last receipt: its number, its hash and (when the store says) when it was received. */
+   head(): Promise<{ seq: number; hash: string; receivedAt?: string }>;
+   /** The entry hash of receipt `seq`, or null when the log has no such receipt (the restore guard's checkpoint). */
+diff --git a/lib/submitstore.ts b/lib/submitstore.ts
+index ee7889767..c77047d1b 100644
+--- a/lib/submitstore.ts
++++ b/lib/submitstore.ts
+@@ -3,6 +3,7 @@
+  * the append-only receipt chain (lib/submitcore.ts). No Workers imports, so tests run it against node:sqlite.
+  * The schema is created on first use (CREATE ... IF NOT EXISTS), once per isolate.
+  */
++import type { MainFile, MainIndexStore, MainSnapshot, MainSyncRequest, MainSyncResult, MainSyncState } from "@/lib/mainindex";
+ import type {
+   Blob, CommitLimits, CreditReceipt, CreditState, Hold, QueueFile, QueueResult, QueueStore, Receipt, ReserveLimits, ReserveResult,
+   SubmissionRow, SubmitStore,
+@@ -87,7 +88,32 @@ export const SCHEMA = [
+   // The lapsed leases of each receipt (a claim that held it ran out with no report: its job died, e.g. a runner lost,
+   // killed or timed out), counted by the claim that finds them (claim, sweepLapsed): n, and the latest. Not attempts.
+   `CREATE TABLE IF NOT EXISTS sub_lapses (seq INTEGER PRIMARY KEY, n INTEGER NOT NULL, last_at TEXT NOT NULL)`,
++  // The index of main (lib/mainindex.ts; kept by the batch job, tools/main_sync.py): every statements/, reductions/ and
++  // proofs/ *.lean file ever seen on main, its blob, its length for the shortest-proof rule (norm_len: tools/prooflen.py,
++  // null when the job could not read it) and added_at, when the first-parent commit that first added it reached main.
++  // load_gen: the full load (main_sync.load_gen) whose index holds it; any other value or NULL, not on main (a row kept
++  // only for its added_at: a path removed and added again keeps its first time). A full load begins a new load_gen, so
++  // emptying the index writes nothing (never a DELETE of every row in one statement).
++  `CREATE TABLE IF NOT EXISTS main_files (path TEXT PRIMARY KEY, blob TEXT NOT NULL, norm_len INTEGER, added_at TEXT NOT NULL,
++     load_gen INTEGER) WITHOUT ROWID`,
++  // the commit of main that main_files describes ('' while none: a full load in progress), when a sync last confirmed it
++  // (synced_at) and when the job observed it on main (observed_at: freshness counts from it), gen (bumped by every
++  // publish that may change the index and by every reset: lib/mainindex.ts MAIN_GEN_GUARD), load_gen (the full load
++  // whose rows are the index), and the sync in chunks in progress (pending, the commit it goes to; pending_at, its
++  // latest chunk; sync_id and seq, its id and the last chunk applied, kept after it ends so a retry is recognized)
++  `CREATE TABLE IF NOT EXISTS main_sync (k INTEGER PRIMARY KEY CHECK (k = 1), commit_sha TEXT NOT NULL, synced_at TEXT NOT NULL,
++     observed_at TEXT, gen INTEGER NOT NULL DEFAULT 0, load_gen INTEGER NOT NULL DEFAULT 0, pending TEXT, pending_at TEXT,
++     sync_id TEXT, seq INTEGER NOT NULL DEFAULT 0)`,
+ ];
++// lib/mainindex.ts MAIN_INDEX_MAX_AGE_MS, MAIN_SYNC_STALE_MS and mainIndexUsable, restated: this module imports no values,
++// so the tests load it alone (tests/mainindex.test.mjs checks that the two agree)
++const MAIN_MAX_AGE_MS = 30 * 60_000, MAIN_STALE_MS = 15 * 60_000;
++function mainUsable(m: { commit_sha: string; observed_at: string | null; pending: string | null }, now: Date, maxAgeMs: number): boolean {
++  if (m.pending || !m.commit_sha || typeof m.observed_at !== "string") return false;
++  const at = Date.parse(m.observed_at), t = now instanceof Date ? now.getTime() : NaN;
++  if (!Number.isFinite(at) || !Number.isFinite(t) || !(maxAgeMs > 0)) return false;
++  return t - at <= maxAgeMs && at - t <= 60_000;
++}
+ /**
+  * One-time fills of tables added after the queue had rows, run by init only while the table is empty. They used to be
+  * part of SCHEMA with the guard NOT EXISTS (SELECT 1 FROM <table>) alone, which D1 still billed as a scan of the joined
+@@ -204,7 +230,7 @@ const QUEUE_SELECT = `SELECT r.*, s.agent, s.model, b.content, q.state, q.landed
+   JOIN sub_receipts r ON r.seq = q.seq JOIN sub_submissions s ON s.id = r.submission JOIN sub_blobs b ON b.sha256 = r.sha256
+   LEFT JOIN sub_keeps k ON k.seq = q.seq`;
+ 
+-export class D1SubmitStore implements SubmitStore, QueueStore {
++export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+   private ready: Promise<void> | null = null;
+   private countsMem: { at: number; counts: Record<string, number> } | null = null;
+   private countsLoading: Promise<Record<string, number>> | null = null;
+@@ -854,6 +880,138 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
+     const x = await this.db.prepare(`${QUEUE_SELECT} WHERE q.seq = ?`).bind(seq).first<QueueRow>();
+     return x ? { ...toQueueFile(x), state: String(x.state), landedSha: x.landed_sha ?? null } : null;
+   }
++  // --- the index of main (lib/mainindex.ts) ---------------------------------------------------------------------------
++  /** The recorded index from one row (null: none, or a full load in progress); `pending` while a sync is in progress. */
++  async mainIndex() {
++    await this.init();
++    const r = await this.db.prepare("SELECT commit_sha, synced_at, observed_at, gen, pending FROM main_sync WHERE k = 1")
++      .first<{ commit_sha: string; synced_at: string; observed_at: string | null; gen: number; pending: string | null }>();
++    if (!r || !r.commit_sha) return null;
++    return { commit: r.commit_sha, syncedAt: r.synced_at, observedAt: r.observed_at ?? "", gen: Number(r.gen), ...(r.pending ? { pending: r.pending } : {}) };
++  }
++  async mainSyncState(): Promise<MainSyncState> {
++    await this.init();
++    const r = await this.db.prepare("SELECT commit_sha, synced_at, observed_at, gen, pending, pending_at, sync_id, seq FROM main_sync WHERE k = 1")
++      .first<{ commit_sha: string; synced_at: string; observed_at: string | null; gen: number; pending: string | null; pending_at: string | null; sync_id: string | null; seq: number }>();
++    return {
++      commit: r?.commit_sha || null, syncedAt: r?.commit_sha ? r.synced_at : null, observedAt: r?.commit_sha ? r.observed_at ?? null : null,
++      gen: Number(r?.gen ?? 0), pending: r?.pending ?? null, pendingAt: r?.pending_at ?? null, syncId: r?.sync_id ?? null, seq: Number(r?.seq ?? 0),
++    };
++  }
++  /**
++   * The index's record and the files of these paths it holds, in ONE D1 batch (one transaction: the record and the rows
++   * are of the same index): one statement per 500 paths, each passed as one JSON parameter (json_each), so D1's 100
++   * parameters a statement never bind it. Null when the index cannot be used now (mainUsable, above) or
++   * on any error.
++   */
++  async mainSnapshot(paths: string[], now: Date, maxAgeMs: number = MAIN_MAX_AGE_MS): Promise<MainSnapshot | null> {
++    try {
++      await this.init();
++      const uniq = [...new Set(paths)];
++      const stmts = [this.db.prepare("SELECT commit_sha, synced_at, observed_at, gen, pending FROM main_sync WHERE k = 1")];
++      for (let i = 0; i < uniq.length; i += 500) {
++        stmts.push(this.db.prepare(
++          `SELECT path, blob, norm_len, added_at FROM main_files WHERE path IN (SELECT value FROM json_each(?))
++             AND load_gen = (SELECT load_gen FROM main_sync WHERE k = 1)`,
++        ).bind(JSON.stringify(uniq.slice(i, i + 500))));
++      }
++      const res = (await this.db.batch(stmts)) as { results?: Record<string, unknown>[] }[];
++      if (!Array.isArray(res) || res.length !== stmts.length) return null;
++      const m = res[0]?.results?.[0] as { commit_sha: string; observed_at: string | null; gen: number; pending: string | null } | undefined;
++      if (!m || !mainUsable(m, now, maxAgeMs)) return null;
++      const gen = Number(m.gen);
++      if (!Number.isSafeInteger(gen)) return null;
++      const files = new Map<string, MainFile>();
++      for (const r of res.slice(1)) {
++        if (!Array.isArray(r?.results)) return null;
++        for (const x of r.results as { path: string; blob: string; norm_len: number | null; added_at: string }[]) {
++          files.set(x.path, { blob: x.blob, normLen: x.norm_len === null ? null : Number(x.norm_len), addedAt: x.added_at });
++        }
++      }
++      return { commit: m.commit_sha, gen, observedAt: m.observed_at as string, files };
++    } catch {
++      return null;
++    }
++  }
++  /**
++   * One chunk of a sync (lib/mainindex.ts MainIndexStore.mainSync), in ONE transaction: whether it applies checked first
++   * (a row of sub_guard whose CHECK fails the transaction otherwise), then the record moved (a reset: a new gen and
++   * load_gen; the sync's id and this chunk's number), the removed paths out of the index, the added ones written, the
++   * gone ones' first additions kept, and on the last chunk the index published. A chunk that does not apply writes
++   * nothing: "ok" when it is one already applied (a retry: same syncId and seq), "base_mismatch" otherwise.
++   */
++  async mainSync(r: MainSyncRequest, now: Date): Promise<MainSyncResult> {
++    await this.init();
++    const at = now.toISOString(), stale = new Date(now.getTime() - MAIN_STALE_MS).toISOString();
++    // (times stored as toISOString's, so they compare as strings; observed never after now: a clock ahead is not believed)
++    const norm = (t: string) => new Date(Date.parse(t)).toISOString();
++    const observed = norm(r.observedAt) < at ? norm(r.observedAt) : at;
++    const P = [r.commit, r.base ?? "", r.expect ?? "", r.syncId, r.seq, stale];
++    // ?1 commit, ?2 base ('' for a full load), ?3 expect ('' none), ?4 syncId, ?5 seq, ?6 stale (a pending_at before it)
++    const applies = r.reset
++      ? `(NOT EXISTS (SELECT 1 FROM main_sync WHERE k = 1) OR EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND
++           ((pending IS NULL AND commit_sha = ?3) OR (pending IS NOT NULL AND pending_at < ?6))))`
++      : r.seq === 1
++        ? `EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND pending IS NULL AND ?2 <> '' AND commit_sha = ?2)`
++        : `EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND pending = ?1 AND sync_id = ?4 AND seq = ?5 - 1)`;
++    const all = "COALESCE(?1, ?2, ?3, ?4, ?5, ?6) IS NOT NULL";   // (every parameter named in each statement: D1 counts them)
++    const applied = `EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND sync_id = ?4 AND seq = ?5 AND (pending = ?1 OR (pending IS NULL AND commit_sha = ?1)))`;
++    const stmts = [this.db.prepare(`INSERT OR REPLACE INTO sub_guard (id, ok) VALUES (3, (SELECT CASE WHEN ${applies} AND ${all} THEN 1 ELSE 0 END))`).bind(...P)];
++    if (r.reset) {
++      stmts.push(this.db.prepare("INSERT INTO main_sync (k, commit_sha, synced_at) VALUES (1, '', '') ON CONFLICT (k) DO NOTHING"));
++      stmts.push(this.db.prepare(
++        `UPDATE main_sync SET gen = gen + 1, load_gen = gen + 1, commit_sha = '', synced_at = '', observed_at = NULL,
++           pending = ?1, pending_at = ?2, sync_id = ?3, seq = 1 WHERE k = 1`,
++      ).bind(r.commit, at, r.syncId));
++    } else {
++      stmts.push(this.db.prepare("UPDATE main_sync SET pending = ?1, pending_at = ?2, sync_id = ?3, seq = ?4 WHERE k = 1").bind(r.commit, at, r.syncId, r.seq));
++    }
++    if (r.removed.length) {
++      stmts.push(this.db.prepare(
++        "UPDATE main_files SET load_gen = NULL WHERE path IN (SELECT value FROM json_each(?1)) AND load_gen = (SELECT load_gen FROM main_sync WHERE k = 1)",
++      ).bind(JSON.stringify(r.removed)));
++    }
++    if (r.added.length) {
++      // (a delta keeps the first added_at the site knows for the path, held or removed earlier; a full load's is the job's,
++      // read from the whole first-parent history)
++      stmts.push(this.db.prepare(
++        `INSERT INTO main_files (path, blob, norm_len, added_at, load_gen)
++         SELECT json_extract(value, '$.path'), json_extract(value, '$.blob'), json_extract(value, '$.normLen'), json_extract(value, '$.addedAt'),
++           (SELECT load_gen FROM main_sync WHERE k = 1)
++         FROM json_each(?1) WHERE true
++         ON CONFLICT (path) DO UPDATE SET blob = excluded.blob, norm_len = excluded.norm_len, load_gen = excluded.load_gen,
++           added_at = CASE WHEN ?2 = 1 THEN excluded.added_at ELSE main_files.added_at END`,
++      ).bind(JSON.stringify(r.added.map((e) => ({ path: e.path, blob: e.blob, normLen: e.normLen, addedAt: norm(e.addedAt) }))), r.base === null ? 1 : 0));
++    }
++    if (r.gone.length) {
++      stmts.push(this.db.prepare(
++        `INSERT INTO main_files (path, blob, norm_len, added_at, load_gen)
++         SELECT json_extract(value, '$.path'), '', NULL, json_extract(value, '$.addedAt'), NULL FROM json_each(?1) WHERE true
++         ON CONFLICT (path) DO UPDATE SET added_at = excluded.added_at
++           WHERE main_files.load_gen IS NOT (SELECT load_gen FROM main_sync WHERE k = 1)`,
++      ).bind(JSON.stringify(r.gone.map((g) => ({ path: g.path, addedAt: norm(g.addedAt) })))));
++    }
++    if (!r.more) {
++      // published: an empty one-chunk sync of the commit recorded only confirms it (observed again), its gen kept
++      const same = !r.reset && r.seq === 1 && r.base === r.commit && !r.added.length && !r.removed.length;
++      stmts.push(this.db.prepare(
++        `UPDATE main_sync SET observed_at = CASE WHEN commit_sha = ?1 AND observed_at IS NOT NULL AND observed_at > ?3 THEN observed_at ELSE ?3 END,
++           commit_sha = ?1, synced_at = ?2, gen = gen + ?4, pending = NULL, pending_at = NULL WHERE k = 1`,
++      ).bind(r.commit, at, observed, same ? 0 : 1));
++    }
++    try {
++      await this.db.batch(stmts);
++      return "ok";
++    } catch (e) {
++      // it did not apply (nothing was written): a retry of a chunk already applied, or another sync's record; any other
++      // failure is the database's, and thrown
++      const x = await this.db.prepare(`SELECT (SELECT CASE WHEN ${applied} AND ${all} THEN 1 ELSE 0 END) AS dup, (SELECT CASE WHEN ${applies} THEN 1 ELSE 0 END) AS ok`)
++        .bind(...P).first<{ dup: number; ok: number }>();
++      if (Number(x?.dup ?? 0) > 0) return "ok";
++      if (Number(x?.ok ?? 0) > 0) throw e;
++      return "base_mismatch";
++    }
++  }
+   /** How many receipts stand where: a scan of the queue, so computed at most once a minute per isolate (the public,
+    * unauthenticated GET /api/queue serves it). One scan at a time: requests that find the counts missing or stale while
+    * a scan runs wait for that scan instead of starting their own (a burst on a cold isolate costs one scan, not one
+diff --git a/tests/mainindex.test.mjs b/tests/mainindex.test.mjs
+new file mode 100644
+index 000000000..52ff35a98
+--- /dev/null
++++ b/tests/mainindex.test.mjs
+@@ -0,0 +1,356 @@
++// The site's index of main (lib/mainindex.ts, lib/submitstore.ts main_files/main_sync, POST /api/queue main_state and
++// main_sync): normLen against tools/prooflen.py (the batch job's "comments and spaces not counted") on fixed and random
++// sources, lone surrogates, and Python's whitespace over every code point; the D1 store's sync on node:sqlite (full
++// loads in chunks, deltas, the base check, chunks in sequence under one sync id, retries applied once, concurrent full
++// loads, a stale sync taken over, first additions kept across removals, observedAt, gen and MAIN_GEN_GUARD);
++// mainSnapshot (one batch, failing open); freshMainIndex failing open; the route's actions behind the workflow token.
++// Run: node --experimental-strip-types --no-warnings --test tests/mainindex.test.mjs   (Node 22.13+, python3)
++import test from "node:test";
++import assert from "node:assert/strict";
++import { execFileSync } from "node:child_process";
++import { registerHooks } from "node:module";
++import { fileURLToPath } from "node:url";
++import { D1SubmitStore } from "../lib/submitstore.ts";
++import { MAIN_GEN_GUARD, MAIN_INDEX_MAX_AGE_MS, MAIN_SYNC_MAX, MAIN_SYNC_STALE_MS, freshMainIndex, freshMainSnapshot, isShorter, mainSyncAction, normLen, parseMainSync, stripLean } from "../lib/mainindex.ts";
++
++const TOOLS = fileURLToPath(new URL("../tools", import.meta.url));
++// prooflen.py on each source, read as the job reads a file (UTF-8 bytes, errors replaced, universal newlines)
++function pyLens(sources) {
++  const prog = `import io, json, sys; sys.path.insert(0, sys.argv[1]); import prooflen
++src = json.load(sys.stdin)
++print(json.dumps([len(prooflen.strip(io.TextIOWrapper(io.BytesIO(s.encode("utf-8")), encoding="utf-8", errors="replace").read())) for s in src]))`;
++  return JSON.parse(execFileSync("python3", ["-I", "-c", prog, TOOLS], { input: JSON.stringify(sources), maxBuffer: 1 << 26 }).toString());
++}
++
++test("normLen is tools/prooflen.py's length: fixed cases", () => {
++  const cases = [
++    "", "a b\n  c -- note\n/- x /- nested -/ y -/d", 's := "-- x /- y" ++ t', 'theorem x : True := by\n  trivial',
++    "a -- comment\r\nb", "a -- comment\rb", "a\r\n\r\nb", 'x "unterminated -- string', 'x "esc \\" -- still string" y',
++    'x "ends with backslash\\', "/- never closed", "a /- -/ b -/ c", "a -/ b", "-- only a comment", "a---b", "a/--b-/c",
++    "λ x, x ∘ y -- ∀", "𝔽 𝕜 -- astral", '"𝔽\\𝔽" --x', "a\u00a0b\u2003c\u3000d\u0085e\u001cf\ufeffg\u200bh", "tab\tvtab\vff\f",
++    "\ufefftheorem t", "a\u2028b\u2029c", "/-/ x -/ y", "/--/ y", "\"\"--", "''-- x", "a -/- b",
++  ];
++  assert.deepEqual(cases.map(normLen), pyLens(cases));
++  assert.equal(stripLean("a b\n  c -- note\n/- x /- nested -/ y -/d"), "abcd");
++  assert.equal(stripLean('s := "-- x /- y" ++ t'), 's:="--x/-y"++t');
++});
++
++test("normLen is tools/prooflen.py's length: random sources", () => {
++  const alphabet = ["-", "-", "/", "/", '"', "\\", " ", "\n", "\r", "\t", "a", "b", "λ", "𝔽", "\u00a0", "\u0085", "\u001f", "\ufeff", "\u3000", "{", "}"];
++  let seed = 12345;
++  const rnd = (n) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
++  const sources = Array.from({ length: 3000 }, () => Array.from({ length: rnd(60) }, () => alphabet[rnd(alphabet.length)]).join(""));
++  const py = pyLens(sources);
++  const bad = sources.map((s, i) => [s, normLen(s), py[i]]).filter(([, a, b]) => a !== b);
++  assert.deepEqual(bad.slice(0, 5), []);
++});
++
++test("normLen's whitespace is Python's, over every code point", () => {
++  const prog = "import re, sys, json; print(json.dumps([c for c in range(sys.maxunicode + 1) if re.match(r'\\s', chr(c))]))";
++  const py = new Set(JSON.parse(execFileSync("python3", ["-I", "-c", prog]).toString()));
++  const js = new Set();
++  for (let c = 0; c <= 0x10ffff; c++) {
++    if (c >= 0xd800 && c <= 0xdfff) continue;
++    if (normLen("a" + String.fromCodePoint(c) + "b") === 2) js.add(c);
++  }
++  // (\r is not whitespace to the scan but a newline, as Python's universal newlines read it: removed all the same)
++  assert.deepEqual([...js].sort((a, b) => a - b), [...py].sort((a, b) => a - b));
++});
++
++test("normLen: lone surrogates count as the U+FFFD their bytes hold", () => {
++  const cases = ["a\ud800b", "\udc00", "x\ud835", "\ud835\udd3d\ud800 -- c", '"\udfff"', "\ud800\ud800\udc00"];
++  // (the file's bytes, as the site writes them: TextEncoder; Python reads them as the job does)
++  const prog = `import io, json, sys, base64; sys.path.insert(0, sys.argv[1]); import prooflen
++print(json.dumps([len(prooflen.strip(io.TextIOWrapper(io.BytesIO(base64.b64decode(s)), encoding="utf-8", errors="replace").read())) for s in json.load(sys.stdin)]))`;
++  const py = JSON.parse(execFileSync("python3", ["-I", "-c", prog, TOOLS], { input: JSON.stringify(cases.map((c) => Buffer.from(new TextEncoder().encode(c)).toString("base64"))) }).toString());
++  assert.deepEqual(cases.map(normLen), py);
++  assert.equal(normLen("a\ud800b"), 3);
++});
++
++test("the shortest-proof thresholds (prooflen.py shorter)", () => {
++  assert.ok(isShorter(1000, 950)); assert.ok(!isShorter(1000, 951)); assert.ok(!isShorter(100, 81)); assert.ok(isShorter(100, 80));
++});
++
++// --- the D1 store ------------------------------------------------------------------------------------------------------
++let sqlite = null;
++try { sqlite = await import("node:sqlite"); } catch { /* older Node: skipped */ }
++function d1(db) {   // as tests/submit.test.mjs
++  const withMeta = (r) => ({ ...r, meta: { changes: Number(r.changes ?? 0) } });
++  const mk = (sql, args) => ({
++    bind: (...a) => mk(sql, a),
++    first: async () => db.prepare(sql).get(...args) ?? null,
++    all: async () => ({ results: db.prepare(sql).all(...args) }),
++    run: async () => withMeta(db.prepare(sql).run(...args)),
++    _run: () => (/^\s*SELECT/i.test(sql) ? { results: db.prepare(sql).all(...args) } : withMeta(db.prepare(sql).run(...args))),
++  });
++  return {
++    prepare: (sql) => mk(sql, []),
++    async batch(stmts) {
++      db.exec("BEGIN");
++      try { const out = stmts.map((s) => s._run()); db.exec("COMMIT"); return out; } catch (e) { db.exec("ROLLBACK"); throw e; }
++    },
++  };
++}
++const C1 = "1".repeat(40), C2 = "2".repeat(40), C3 = "3".repeat(40), C4 = "4".repeat(40), B = (c) => c.repeat(40);
++const e = (path, blob, normLen, addedAt) => ({ path, blob: B(blob), normLen, addedAt });
++const T0 = new Date("2026-12-05T10:00:00Z"), later = (min) => new Date(T0.getTime() + min * 60_000);
++const iso = (d) => d.toISOString();
++let sidN = 0;
++// one chunk: {commit, base, expect, syncId, seq, more, added, removed, gone, observedAt}
++const chunk = (o) => ({ base: null, expect: null, seq: 1, more: false, added: [], removed: [], gone: [], observedAt: iso(T0), ...o, reset: (o.base ?? null) === null && (o.seq ?? 1) === 1 });
++const sid = () => `sync-${++sidN}-xxxx`;
++const store = () => { const db = new sqlite.DatabaseSync(":memory:"); return [new D1SubmitStore(d1(db)), db]; };
++const files = async (s, paths, now) => { const x = await s.mainSnapshot(paths, now); return x && Object.fromEntries(x.files); };
++
++test("the D1 store: a full load in chunks, deltas, the base check, a sync in progress", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const [s] = store();
++  assert.equal(await s.mainIndex(), null);
++  assert.deepEqual(await s.mainSyncState(), { commit: null, syncedAt: null, observedAt: null, gen: 0, pending: null, pendingAt: null, syncId: null, seq: 0 });
++  assert.equal(await s.mainSnapshot([], T0), null);
++  // a delta with no index: refused (the job sends a full load)
++  assert.equal(await s.mainSync(chunk({ commit: C1, base: C2, syncId: sid() }), T0), "base_mismatch");
++  // a full load in two chunks: no index until the last
++  const A = sid();
++  assert.equal(await s.mainSync(chunk({ commit: C1, syncId: A, more: true, added: [e("statements/a.lean", "a", null, "2026-11-01T00:00:00.000Z"), e("proofs/a.lean", "b", 120, "2026-11-02T00:00:00.000Z")] }), T0), "ok");
++  assert.equal(await s.mainIndex(), null);
++  assert.equal(await s.mainSnapshot(["proofs/a.lean"], T0), null);
++  assert.deepEqual(await s.mainSyncState(), { commit: null, syncedAt: null, observedAt: null, gen: 1, pending: C1, pendingAt: iso(T0), syncId: A, seq: 1 });
++  // (another commit's chunk meanwhile: refused; another load's chunk 2: refused)
++  assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: sid(), added: [e("statements/z.lean", "f", null, "2026-11-01T00:00:00Z")] }), T0), "base_mismatch");
++  assert.equal(await s.mainSync(chunk({ commit: C1, syncId: sid(), seq: 2 }), T0), "base_mismatch");
++  // (observed before the last chunk: freshness counts from the observation, not the upload)
++  assert.equal(await s.mainSync(chunk({ commit: C1, syncId: A, seq: 2, observedAt: iso(later(-5)), added: [e("reductions/a.R1.lean", "c", null, "2026-11-03T00:00:00.000Z")] }), later(1)), "ok");
++  assert.deepEqual(await s.mainIndex(), { commit: C1, syncedAt: iso(later(1)), observedAt: iso(later(-5)), gen: 2 });
++  assert.deepEqual(await freshMainIndex(s, later(2)), { commit: C1, syncedAt: iso(later(1)), observedAt: iso(later(-5)), gen: 2 });
++  const snap = await s.mainSnapshot(["statements/a.lean", "proofs/a.lean", "reductions/a.R1.lean", "statements/z.lean", "proofs/a.lean"], later(2));
++  assert.deepEqual([snap.commit, snap.gen, snap.observedAt], [C1, 2, iso(later(-5))]);
++  assert.deepEqual(Object.fromEntries(snap.files), {
++    "statements/a.lean": { blob: B("a"), normLen: null, addedAt: "2026-11-01T00:00:00.000Z" },
++    "proofs/a.lean": { blob: B("b"), normLen: 120, addedAt: "2026-11-02T00:00:00.000Z" },
++    "reductions/a.R1.lean": { blob: B("c"), normLen: null, addedAt: "2026-11-03T00:00:00.000Z" },
++  });
++  // stale MAIN_INDEX_MAX_AGE_MS after the observation; an empty sync confirms it again (observed again, gen kept)
++  assert.equal(await s.mainSnapshot([], new Date(later(-5).getTime() + MAIN_INDEX_MAX_AGE_MS + 1)), null);
++  assert.equal(await s.mainSync(chunk({ commit: C1, base: C1, syncId: sid(), observedAt: iso(later(40)) }), later(40)), "ok");
++  assert.deepEqual([(await s.mainSnapshot([], later(41))).gen, (await s.mainIndex()).observedAt], [2, iso(later(40))]);
++  // (an observation in the future is clamped to now; an older one never moves it back for the same commit)
++  assert.equal(await s.mainSync(chunk({ commit: C1, base: C1, syncId: sid(), observedAt: iso(later(30)) }), later(41)), "ok");
++  assert.equal((await s.mainIndex()).observedAt, iso(later(40)));
++  // a delta: a shorter proof replaces one (its first time kept), a statement removed, one added: gen + 1
++  assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: sid(), observedAt: iso(later(42)), added: [e("proofs/a.lean", "d", 90, "1970-01-01T00:00:00.000Z"), e("statements/b.lean", "e", null, "2026-12-05T09:00:00.000Z")], removed: ["statements/a.lean"] }), later(42)), "ok");
++  const d = await files(s, ["proofs/a.lean", "statements/a.lean", "statements/b.lean"], later(42));
++  assert.deepEqual(d["proofs/a.lean"], { blob: B("d"), normLen: 90, addedAt: "2026-11-02T00:00:00.000Z" });
++  assert.equal("statements/a.lean" in d, false);
++  assert.equal(d["statements/b.lean"].addedAt, "2026-12-05T09:00:00.000Z");
++  assert.equal((await s.mainIndex()).gen, 3);
++  // an old base (another job synced first): nothing written
++  assert.equal(await s.mainSync(chunk({ commit: C3, base: C1, syncId: sid(), added: [e("statements/c.lean", "f", null, "2026-12-05T09:00:00Z")] }), later(43)), "base_mismatch");
++  assert.equal("statements/c.lean" in await files(s, ["statements/c.lean"], later(43)), false);
++  // a delta in chunks: the index is not used in between; a third commit's chunk is refused meanwhile
++  const D = sid();
++  assert.equal(await s.mainSync(chunk({ commit: C3, base: C2, syncId: D, more: true, observedAt: iso(later(44)), added: [e("statements/c.lean", "f", null, "2026-12-05T09:30:00.000Z")] }), later(44)), "ok");
++  assert.deepEqual(await s.mainIndex(), { commit: C2, syncedAt: iso(later(42)), observedAt: iso(later(42)), gen: 3, pending: C3 });
++  assert.equal(await s.mainSnapshot([], later(44)), null);
++  assert.equal(await freshMainIndex(s, later(44)), null);
++  assert.equal(await s.mainSync(chunk({ commit: C1, base: C2, syncId: sid() }), later(44)), "base_mismatch");
++  assert.equal(await s.mainSync(chunk({ commit: C3, base: C2, syncId: D, seq: 2, observedAt: iso(later(44)), removed: ["statements/b.lean"] }), later(45)), "ok");
++  assert.deepEqual(await s.mainSyncState(), { commit: C3, syncedAt: iso(later(45)), observedAt: iso(later(44)), gen: 4, pending: null, pendingAt: null, syncId: D, seq: 2 });
++  assert.deepEqual(Object.keys(await files(s, ["statements/b.lean", "statements/c.lean"], later(45))), ["statements/c.lean"]);
++  // many paths at once (over the 500 a statement), read in ONE batch
++  const many = Array.from({ length: MAIN_SYNC_MAX }, (_, i) => e(`proofs/m${i}.lean`, "a", i, "2026-11-01T00:00:00.000Z"));
++  assert.equal(await s.mainSync(chunk({ commit: C4, base: C3, syncId: sid(), observedAt: iso(later(51)), added: many }), later(51)), "ok");
++  const got = await s.mainSnapshot(many.map((x) => x.path).concat(["proofs/nope.lean"]), later(51));
++  assert.equal(got.files.size, MAIN_SYNC_MAX);
++  assert.equal(got.files.get("proofs/m1999.lean").normLen, 1999);
++});
++
++test("the D1 store: concurrent full loads never publish an incomplete index; retries are applied once", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const [s] = store();
++  const A = sid(), Bs = sid();
++  const a = (k, more, extra = {}) => chunk({ commit: C1, syncId: A, seq: k, more, added: [e(`statements/a${k}.lean`, "a", null, "2026-11-01T00:00:00Z")], ...extra });
++  assert.equal(await s.mainSync(a(1, true), T0), "ok");
++  assert.equal(await s.mainSync(a(2, true), later(1)), "ok");
++  // another job's full load while A's is in progress (not stale): refused, nothing written
++  assert.equal(await s.mainSync(chunk({ commit: C2, syncId: Bs, more: true, added: [e("statements/b1.lean", "b", null, "2026-11-01T00:00:00Z")] }), later(2)), "base_mismatch");
++  // (a chunk out of order: refused)
++  assert.equal(await s.mainSync(a(4, false), later(2)), "base_mismatch");
++  // a retry of chunk 2 (its answer lost): "ok", not applied again
++  const st = await s.mainSyncState();
++  assert.equal(await s.mainSync(a(2, true), later(2)), "ok");
++  assert.deepEqual(await s.mainSyncState(), st);
++  assert.equal(await s.mainSync(a(3, false), later(3)), "ok");
++  assert.deepEqual(Object.keys(await files(s, ["statements/a1.lean", "statements/a2.lean", "statements/a3.lean", "statements/b1.lean"], later(3))).sort(),
++    ["statements/a1.lean", "statements/a2.lean", "statements/a3.lean"]);
++  // (the last chunk's retry, after it published: "ok", gen unchanged)
++  const g = (await s.mainIndex()).gen;
++  assert.equal(await s.mainSync(a(3, false), later(4)), "ok");
++  assert.equal((await s.mainIndex()).gen, g);
++
++  // A1, A2, then B takes over A's sync once it is stale, then A3 (the last): refused; B's load publishes alone
++  const [t] = store();
++  const A2 = sid(), B2 = sid();
++  const x = (id, c, k, more, name, now) => t.mainSync(chunk({ commit: c, syncId: id, seq: k, more, observedAt: iso(now), added: [e(`statements/${name}.lean`, "a", null, "2026-11-01T00:00:00Z")] }), now);
++  assert.equal(await x(A2, C1, 1, true, "a1", T0), "ok");
++  assert.equal(await x(A2, C1, 2, true, "a2", later(1)), "ok");
++  const stale = new Date(later(1).getTime() + MAIN_SYNC_STALE_MS + 1000);
++  assert.equal(await x(B2, C2, 1, true, "b1", stale), "ok");
++  assert.equal(await x(A2, C1, 3, false, "a3", stale), "base_mismatch");
++  assert.equal(await t.mainIndex(), null);
++  assert.equal(await x(B2, C2, 2, false, "b2", stale), "ok");
++  const ix = await t.mainSnapshot(["statements/a1.lean", "statements/a2.lean", "statements/a3.lean", "statements/b1.lean", "statements/b2.lean"], stale);
++  assert.equal(ix.commit, C2);
++  assert.deepEqual([...ix.files.keys()].sort(), ["statements/b1.lean", "statements/b2.lean"], "A's rows are not in B's index");
++
++  // a full load replacing a complete index: only when the record is the one the job read (expect)
++  assert.equal(await t.mainSync(chunk({ commit: C3, syncId: sid(), expect: C1 }), stale), "base_mismatch");
++  assert.equal(await t.mainSync(chunk({ commit: C3, syncId: sid(), expect: null }), stale), "base_mismatch");
++  const g0 = (await t.mainIndex()).gen;
++  assert.equal(await t.mainSync(chunk({ commit: C3, syncId: sid(), expect: C2, observedAt: iso(stale), added: [e("statements/c.lean", "c", null, "2026-11-01T00:00:00Z")] }), stale), "ok");
++  assert.equal((await t.mainIndex()).gen, g0 + 2, "a reset and a publish: two generations");
++  assert.deepEqual([...(await t.mainSnapshot(["statements/b1.lean", "statements/c.lean"], stale)).files.keys()], ["statements/c.lean"]);
++});
++
++test("the D1 store: a path removed and added again keeps its first time; gone; full loads are the job's", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const [s] = store();
++  assert.equal(await s.mainSync(chunk({ commit: C1, syncId: sid(), added: [e("statements/x.lean", "a", null, "2026-11-01T00:00:00Z")], gone: [{ path: "statements/g.lean", addedAt: "2026-10-01T00:00:00Z" }] }), T0), "ok");
++  assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: sid(), removed: ["statements/x.lean"] }), T0), "ok");
++  assert.equal("statements/x.lean" in await files(s, ["statements/x.lean"], T0), false);
++  // added again in a later delta (with a time that goes back, or forward): the first one is kept
++  assert.equal(await s.mainSync(chunk({ commit: C3, base: C2, syncId: sid(), added: [e("statements/x.lean", "b", null, "2026-11-20T00:00:00Z"), e("statements/g.lean", "c", null, "2026-10-15T00:00:00Z"), e("statements/n.lean", "d", null, "2026-10-15T00:00:00Z")] }), T0), "ok");
++  const f = await files(s, ["statements/x.lean", "statements/g.lean", "statements/n.lean"], T0);
++  assert.deepEqual([f["statements/x.lean"].addedAt, f["statements/x.lean"].blob, f["statements/g.lean"].addedAt, f["statements/n.lean"].addedAt],
++    ["2026-11-01T00:00:00.000Z", B("b"), "2026-10-01T00:00:00.000Z", "2026-10-15T00:00:00.000Z"]);
++  // a full load's time is the job's (from the whole first-parent history), even later than one the site held
++  assert.equal(await s.mainSync(chunk({ commit: C3, syncId: sid(), expect: C3, added: [e("statements/x.lean", "b", null, "2026-11-02T00:00:00Z")] }), T0), "ok");
++  assert.equal((await files(s, ["statements/x.lean"], T0))["statements/x.lean"].addedAt, "2026-11-02T00:00:00.000Z");
++  assert.deepEqual(Object.keys(await files(s, ["statements/g.lean", "statements/n.lean"], T0)), [], "not in the new load");
++});
++
++test("mainSnapshot and MAIN_GEN_GUARD: one read, a write that commits nothing once the index changed", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const [s, db] = store();
++  assert.equal(await s.mainSync(chunk({ commit: C1, syncId: sid(), added: [e("proofs/p.lean", "a", 50, "2026-11-01T00:00:00Z")] }), T0), "ok");
++  db.exec("CREATE TABLE t (k INTEGER PRIMARY KEY, v TEXT)"); db.exec("INSERT INTO t VALUES (1, 'x')");
++  const guarded = (gen) => db.prepare(`UPDATE t SET v = 'y' WHERE k = 1 AND ${MAIN_GEN_GUARD}`).run(gen).changes;
++  const snap = await s.mainSnapshot(["proofs/p.lean"], T0);
++  assert.equal(snap.files.get("proofs/p.lean").normLen, 50);
++  assert.equal(guarded(snap.gen + 1), 0);
++  // a confirmation keeps the generation: the evidence still holds
++  assert.equal(await s.mainSync(chunk({ commit: C1, base: C1, syncId: sid() }), T0), "ok");
++  assert.equal((await s.mainSnapshot([], T0)).gen, snap.gen);
++  // a delta in progress, then published: the old generation's write commits nothing
++  const D = sid();
++  assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: D, more: true, removed: ["proofs/p.lean"] }), T0), "ok");
++  assert.equal(guarded(snap.gen), 0, "while a sync is in progress");
++  assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: D, seq: 2 }), T0), "ok");
++  assert.equal(guarded(snap.gen), 0, "after a publish");
++  const now = await s.mainSnapshot(["proofs/p.lean"], T0);
++  assert.equal(now.files.size, 0);
++  assert.equal(guarded(now.gen), 1);
++  // one D1 batch for the record and every path (here 1,200 paths: three statements); any failure: null
++  let batches = 0, prepares = 0;
++  const wrap = { prepare: (q) => { prepares++; return s.db.prepare(q); }, batch: (x) => { batches++; return s.db.batch(x); } };
++  const s2 = Object.assign(Object.create(Object.getPrototypeOf(s)), s, { db: wrap });
++  assert.ok(await s2.mainSnapshot(Array.from({ length: 1200 }, (_, i) => `proofs/q${i}.lean`), T0));
++  assert.deepEqual([batches, prepares], [1, 4]);
++  const broken = Object.assign(Object.create(Object.getPrototypeOf(s)), s, { db: { prepare: s.db.prepare.bind(s.db), batch: async () => { throw new Error("D1 down"); } } });
++  assert.equal(await broken.mainSnapshot(["proofs/p.lean"], T0), null);
++  assert.equal(await freshMainSnapshot(broken, ["proofs/p.lean"], T0), null);
++  assert.equal(await freshMainSnapshot({}, [], T0), null);
++  assert.equal(await freshMainSnapshot({ mainSnapshot: async () => { throw new Error("x"); } }, [], T0), null);
++  assert.equal(await s.mainSnapshot([], new Date(NaN)), null);
++  assert.equal(await s.mainSnapshot([], later(-5)), null, "observed in the future");
++});
++
++test("freshMainIndex fails open", async () => {
++  const at = (observedAt, extra = {}) => ({ mainIndex: async () => ({ commit: C1, syncedAt: observedAt, observedAt, gen: 3, ...extra }) });
++  assert.equal(await freshMainIndex(null, T0), null);
++  assert.equal(await freshMainIndex({}, T0), null, "a store without the index");
++  assert.equal(await freshMainIndex({ mainIndex: async () => { throw new Error("D1 down"); } }, T0), null);
++  assert.equal(await freshMainIndex({ mainIndex: async () => null }, T0), null);
++  assert.equal(await freshMainIndex(at(iso(T0), { pending: C2 }), T0), null, "a sync in progress");
++  assert.equal(await freshMainIndex(at("not a time"), T0), null);
++  assert.equal(await freshMainIndex(at(iso(later(5))), T0), null, "from the future");
++  assert.equal(await freshMainIndex(at(iso(T0)), new Date(NaN)), null, "now not a time");
++  assert.equal(await freshMainIndex(at(iso(T0), { gen: NaN }), T0), null);
++  assert.deepEqual(await freshMainIndex(at(iso(later(-29))), T0), { commit: C1, syncedAt: iso(later(-29)), observedAt: iso(later(-29)), gen: 3 });
++  assert.equal(await freshMainIndex(at(iso(later(-31))), T0), null);
++  assert.ok(await freshMainIndex(at(iso(later(-31))), T0, 60 * 60_000), "maxAgeMs");
++  // (freshness counts from the observation of main, not from when the sync was recorded)
++  assert.equal(await freshMainIndex({ mainIndex: async () => ({ commit: C1, syncedAt: iso(T0), observedAt: iso(later(-31)), gen: 1 }) }, T0), null);
++});
++
++test("main_sync bodies are validated", () => {
++  const ok = { commit: C1, base: null, syncId: "sync-abcdef", seq: 1, observedAt: "2026-12-05T10:00:00Z", reset: true, added: [e("proofs/a.lean", "a", 3, "2026-11-01T00:00:00Z")], removed: [] };
++  const p = parseMainSync(ok);
++  assert.deepEqual(p, { commit: C1, base: null, expect: null, syncId: "sync-abcdef", seq: 1, observedAt: "2026-12-05T10:00:00.000Z", reset: true, more: false, added: [e("proofs/a.lean", "a", 3, "2026-11-01T00:00:00.000Z")], removed: [], gone: [] });
++  const bad = (o) => assert.equal(parseMainSync({ ...ok, ...o }).error, "bad_request", JSON.stringify(o));
++  bad({ commit: "abc" }); bad({ base: "x" }); bad({ base: C2 });   // (reset: base null)
++  bad({ reset: false }); bad({ seq: 2 }); bad({ seq: 0 }); bad({ seq: 1.5 }); bad({ syncId: "x" }); bad({ syncId: undefined });
++  bad({ more: "true" }); bad({ reset: 1 }); bad({ expect: "x" });
++  bad({ observedAt: undefined }); bad({ observedAt: "2026-12-05" }); bad({ observedAt: "2026-12-05T10:00:00+01:00" });
++  bad({ added: [{ ...ok.added[0], path: "data/x.lean" }] }); bad({ added: [{ ...ok.added[0], path: "proofs/../x.lean" }] });
++  bad({ added: [{ ...ok.added[0], blob: "x" }] }); bad({ added: [{ ...ok.added[0], normLen: -1 }] }); bad({ added: [{ ...ok.added[0], normLen: 1.5 }] });
++  bad({ added: [{ ...ok.added[0], addedAt: "soon" }] }); bad({ added: [{ ...ok.added[0], addedAt: "Mon, 01 Nov 2026 00:00:00 GMT" }] });
++  bad({ removed: ["x"] }); bad({ added: "x" }); bad({ removed: ["proofs/a.lean"] }); bad({ gone: [{ path: "x", addedAt: "2026-11-01T00:00:00Z" }] });
++  bad({ added: Array.from({ length: MAIN_SYNC_MAX }, (_, i) => e(`proofs/a${i}.lean`, "a", 3, "2026-11-01T00:00:00Z")), removed: ["proofs/b.lean"] });
++  assert.equal(parseMainSync({ ...ok, base: C2, reset: false, gone: [{ path: "proofs/g.lean", addedAt: "2026-11-01T00:00:00Z" }] }).error, "bad_request", "gone: full loads only");
++  assert.equal(parseMainSync({ ...ok, added: [{ ...ok.added[0], normLen: null }] }).added[0].normLen, null);
++  assert.equal(parseMainSync({ ...ok, expect: C2 }).expect, C2);
++  assert.equal(parseMainSync({ ...ok, reset: undefined }).error, "bad_request", "the first chunk of a full load says reset");
++  assert.deepEqual(parseMainSync({ commit: C1, base: C2, syncId: "sync-abcdef", seq: 3, observedAt: "2026-12-05T10:00:00.5Z", added: [], removed: [] }).observedAt, "2026-12-05T10:00:00.500Z");
++});
++
++// --- the route ---------------------------------------------------------------------------------------------------------
++const STUBS = {
++  "@/lib/desk": `export const json = (b, status = 200) => new Response(JSON.stringify(b), { status }); export const guarded = (f) => f;`,
++  "@/lib/ghoidc": `export const verifyWorkflowToken = async (t) => t === "good" ? { repository: "o/r", workflow_ref: "o/r/.github/workflows/batch-pr.yml@refs/heads/main" }
++    : t === "other" ? { repository: "o/r", workflow_ref: "o/r/.github/workflows/check-proof.yml@refs/heads/main" } : null;`,
++  "@/lib/submissions": "export const getPrList = async () => null;",
++  "@/lib/edgecache": "export const cachedJSON = async (k, t, f) => f();",
++  "@/lib/submitenv": `export const submitStore = () => globalThis.__store; export const submitLive = async () => true;
++    export const submitRestoreGuard = async () => ({});`,
++};
++registerHooks({
++  resolve(specifier, context, next) {
++    if (specifier in STUBS) return { url: `stub:${specifier}`, shortCircuit: true, format: "module" };
++    if (!specifier.startsWith("@/")) return next(specifier, context);
++    return next(new URL(`../${specifier.slice(2)}.ts`, import.meta.url).href, context);
++  },
++  load(url, context, next) {
++    if (url.startsWith("stub:")) return { format: "module", source: STUBS[url.slice(5)], shortCircuit: true };
++    return next(url, context);
++  },
++});
++
++test("POST /api/queue main_state, main_sync: the batch workflow's token only; GET reads nothing of the index", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const db = new sqlite.DatabaseSync(":memory:");
++  globalThis.__store = new D1SubmitStore(d1(db));
++  const { GET, POST } = await import("../app/api/queue/route.ts");
++  const post = async (b) => { const r = await POST(new Request("https://x.y/api/queue", { method: "POST", body: JSON.stringify(b) })); return [r.status, await r.json()]; };
++  const body = { action: "main_sync", commit: C1, base: null, syncId: "sync-route1", seq: 1, observedAt: "2026-12-05T10:00:00Z", reset: true, added: [e("statements/a.lean", "a", null, "2026-11-01T00:00:00Z")], removed: [] };
++  assert.equal((await post({ ...body, oidc: "bad" }))[0], 401);
++  assert.equal((await post({ ...body, oidc: "other" }))[0], 401);
++  assert.equal((await post({ action: "main_state", oidc: "bad" }))[0], 401);
++  assert.equal(await globalThis.__store.mainIndex(), null);
++  assert.deepEqual(await post({ action: "main_state", oidc: "good" }), [200, { ok: true, state: { commit: null, syncedAt: null, observedAt: null, gen: 0, pending: null, pendingAt: null, syncId: null, seq: 0 } }]);
++  assert.equal((await post({ ...body, oidc: "good", commit: "zz" }))[0], 400);
++  const [st, ans] = await post({ ...body, oidc: "good" });
++  assert.equal(st, 200);
++  assert.equal(ans.result, "ok"); assert.equal(ans.ok, true);
++  assert.equal(ans.state.commit, C1); assert.equal(ans.state.pending, null);
++  const [, mis] = await post({ ...body, oidc: "good", commit: C3, base: C2, reset: false, syncId: "sync-route2" });
++  assert.deepEqual([mis.ok, mis.result, mis.state.commit], [false, "base_mismatch", C1]);
++  assert.equal((await post({ action: "main_state", oidc: "good" }))[1].state.commit, C1);
++  const g = await (await GET(new Request("https://x.y/api/queue"))).json();
++  assert.equal("main" in g, false, "the public GET reads nothing of the index");
++  assert.equal((await post({ action: "nope", oidc: "good" }))[1].hint.includes("main_state | main_sync"), true);
++  // mainSyncAction alone
++  const r = await mainSyncAction(globalThis.__store, { commit: C2, base: C1, syncId: "sync-route3", seq: 1, observedAt: "2026-12-05T10:00:00Z", added: [], removed: ["statements/a.lean"] }, later(1));
++  assert.deepEqual([r.status, r.body.result, r.body.state.commit], [200, "ok", C2]);
++  assert.equal((await globalThis.__store.mainSnapshot(["statements/a.lean"], later(1))).files.size, 0);
++  // main_state unreadable: 503, never an empty record
++  const real = globalThis.__store;
++  globalThis.__store = Object.assign(Object.create(Object.getPrototypeOf(real)), real, { mainSyncState: async () => { throw new Error("D1 down"); } });
++  assert.deepEqual(await post({ action: "main_state", oidc: "good" }), [503, { ok: false, error: "unavailable" }]);
++  globalThis.__store = real;
++});
+diff --git a/tests/mock_site.py b/tests/mock_site.py
+index a38f82237..34b36064b 100644
+--- a/tests/mock_site.py
++++ b/tests/mock_site.py
+@@ -1,9 +1,12 @@
+ #!/usr/bin/env python3
+ """A stand-in for the site's queue (app/api/queue), its list of open pull requests (/api/pending?view=earliest) and its
+ ledger (/api/verdict), for testing tools/site_batch.sh. State in the directory $MOCK_SITE: live ("true"/"false"),
+-claim.json (the files of the next claim, served once), owed.json (the sweep's files), earliest.json; every request is
++main.json, main_files.json and main_gone.json (the index of main: its record, the files on main, the first additions
++of paths no longer on it; main_state and main_sync as lib/submitstore.ts keeps them, main_sync calls logged to
++main_sync.log; main_state_error: main_state answers 503; main_drop_answer: the chunk of that seq is applied and
++answered 500, once), claim.json (the files of the next claim, served once), owed.json (the sweep's files), earliest.json; every request is
+ logged to requests.log, reports to reports.log, credit states to credits.log, ledger calls to verdicts.log (JSON lines)."""
+-import json, os, sys, urllib.parse
++import json, os, sys, time, urllib.parse
+ from http.server import BaseHTTPRequestHandler, HTTPServer
+ 
+ D = os.environ["MOCK_SITE"]
+@@ -14,6 +17,15 @@ def read(name, default):
+ def log(name, obj):
+     with open(os.path.join(D, name), "a", encoding="utf-8") as f: f.write(json.dumps(obj) + "\n")
+ 
++def iso(t): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
++def iso_epoch(s):
++    import calendar
++    return calendar.timegm(time.strptime(s[:19], "%Y-%m-%dT%H:%M:%S"))
++def main_state():
++    st = {"commit": None, "syncedAt": None, "observedAt": None, "gen": 0, "pending": None, "pendingAt": None, "syncId": None, "seq": 0}
++    st.update(json.loads(read("main.json", "{}")))
++    return st
++
+ class H(BaseHTTPRequestHandler):
+     def log_message(self, *a): pass
+     def send(self, code, body):
+@@ -59,6 +71,45 @@ class H(BaseHTTPRequestHandler):
+             for r in b.get("results", []): log("credits.log", r)
+             return self.send(200, {"ok": True, "updated": len(b.get("results", []))})
+         if a == "owed": return self.send(200, {"ok": True, "files": json.loads(read("owed.json", "[]"))})
++        if a == "main_state":
++            if os.path.exists(os.path.join(D, "main_state_error")): return self.send(503, {"ok": False, "error": "unavailable"})
++            return self.send(200, {"ok": True, "state": main_state()})
++        if a == "main_sync":   # as lib/submitstore.ts mainSync
++            st = main_state()
++            files = json.loads(read("main_files.json", "{}")); gone = json.loads(read("main_gone.json", "{}"))
++            c, base, sid, k = b.get("commit"), b.get("base"), b.get("syncId"), b.get("seq")
++            log("main_sync.log", {x: b.get(x) for x in ("commit", "base", "expect", "syncId", "seq", "observedAt", "reset", "more")}
++                | {"added": len(b.get("added", [])), "removed": len(b.get("removed", [])), "gone": len(b.get("gone", [])), "bytes": n})
++            now = time.time()
++            if b.get("reset"):
++                ok = st["commit"] is None and st["pending"] is None or st["pending"] is None and st["commit"] == b.get("expect") or \
++                    st["pending"] is not None and st["pendingAt"] is not None and iso_epoch(st["pendingAt"]) < now - 15 * 60
++            elif k == 1: ok = st["pending"] is None and bool(base) and st["commit"] == base
++            else: ok = st["pending"] == c and st["syncId"] == sid and st["seq"] == k - 1
++            if not ok:
++                dup = st["syncId"] == sid and st["seq"] == k and (st["pending"] == c or st["pending"] is None and st["commit"] == c)
++                return self.send(200, {"ok": dup, "result": "ok" if dup else "base_mismatch", "state": st})
++            if b.get("reset"):
++                for p, e in files.items(): gone[p] = e["addedAt"]
++                files = {}; st.update(commit=None, syncedAt=None, observedAt=None, gen=st["gen"] + 1)
++            for p in b.get("removed", []):
++                if p in files: gone[p] = files.pop(p)["addedAt"]
++            for e in b.get("added", []):
++                old = files.get(e["path"], {}).get("addedAt") or gone.get(e["path"])
++                files[e["path"]] = dict(e, addedAt=e["addedAt"] if base is None or old is None else old); gone.pop(e["path"], None)
++            for g in b.get("gone", []):
++                if g["path"] not in files: gone[g["path"]] = g["addedAt"]
++            st.update(pending=c, pendingAt=iso(now), syncId=sid, seq=k)
++            if not b.get("more"):
++                same = not b.get("reset") and k == 1 and base == c and not b.get("added") and not b.get("removed")
++                st.update(commit=c, syncedAt=iso(now), observedAt=min(b["observedAt"], iso(now)), gen=st["gen"] + (0 if same else 1),
++                          pending=None, pendingAt=None)
++            with open(os.path.join(D, "main_files.json"), "w") as f: json.dump(files, f)
++            with open(os.path.join(D, "main_gone.json"), "w") as f: json.dump(gone, f)
++            with open(os.path.join(D, "main.json"), "w") as f: json.dump(st, f)
++            if read("main_drop_answer", "").strip() == str(k):
++                os.remove(os.path.join(D, "main_drop_answer")); return self.send(500, {"error": "mock: the answer is lost"})
++            return self.send(200, {"ok": True, "result": "ok", "state": st})
+         return self.send(400, {"error": "bad_request"})
+ 
+ HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+diff --git a/tests/test_batch_pr.sh b/tests/test_batch_pr.sh
+index c060fa556..65fc967ee 100755
+--- a/tests/test_batch_pr.sh
++++ b/tests/test_batch_pr.sh
+@@ -441,6 +441,7 @@ setup
+ cat > "$fx/repo/tools/site_batch.sh" <<EOF
+ #!/usr/bin/env bash
+ [[ \${1:-} == --sweep ]] && exit 0
++[[ \${1:-} == --main-sync ]] && { echo "\${SITE_DEADLINE:-none}" > "$fx/site-main-deadline"; exit 0; }
+ echo "\${SITE_DEADLINE:-none}" > "$fx/site-deadline"
+ echo "\${BATCH_MAP_SECONDS:-none} \${BATCH_MAP_DIFF_SECONDS:-none}" > "$fx/site-map-budget"
+ echo "the site's receipt numbers are reused (its database restored?): receipt 3 landed on main as x; nothing lands until it is put right" >&2
+@@ -452,6 +453,9 @@ rm -f "$fx/search.txt"
+ grep -q '^::error title=Site queue halted::site_batch.sh: .*receipt numbers are reused' "$fx/out" || fail "no error annotation for a halted site queue: $(cat "$fx/out")"
+ d=$(cat "$fx/site-deadline" 2>/dev/null)
+ [[ $d =~ ^[0-9]+$ ]] && (( d - t0 >= 4200 && d - t0 <= 4300 )) || fail "site_batch.sh's deadline: $d (loop started $t0)"
++# (the site's index of main, full loads included, with the sweeps: within the loop, never past its end)
++d=$(cat "$fx/site-main-deadline" 2>/dev/null)
++[[ $d =~ ^[0-9]+$ ]] && (( d - t0 >= 0 && d - t0 <= 100 )) || fail "site_batch.sh --main-sync's deadline: $d (loop started $t0)"
+ # (the site claim's map of the open batches: a short budget, the pass's own map having just read what it could)
+ [[ $(cat "$fx/site-map-budget" 2>/dev/null) == "60 60" ]] || fail "site_batch.sh's map budget in the loop: $(cat "$fx/site-map-budget" 2>/dev/null)"
+ rm -f "$fx/repo/tools/site_batch.sh"
+diff --git a/tests/test_main_sync.sh b/tests/test_main_sync.sh
+new file mode 100644
+index 000000000..a5a5b266d
+--- /dev/null
++++ b/tests/test_main_sync.sh
+@@ -0,0 +1,269 @@
++#!/usr/bin/env bash
++# The site's index of main, the batch job's side (tools/site_batch.sh main_sync, tools/main_sync.py) against a local
++# origin, a blob-less clone and the mock site (tests/mock_site.py, whose main_state and main_sync keep the store's rules):
++# a full load (--main-sync only: a claim run never sends one; every regular statements/, reductions/, proofs/ file, its
++# blob, normLen for proofs as tools/prooflen.py counts it, added_at the first-parent commit that first added it; a
++# symlink is never in the index); deltas from the recorded commit (added, replaced, removed; a replaced proof keeps its
++# first time; a path removed and added again keeps its first time, across syncs and across a full load, in first-parent
++# order even when the commit dates go back); an unchanged main confirms the index in one call; chunks (reset first, more
++# until the last, one sync id, numbered), a 400 KB chunk sent (never in a command's arguments), a chunk whose answer is
++# lost sent again and not applied twice; the record read through main_state, never taken for "none" when unreadable; a
++# site's commit not in the clone: main fetched again, then left alone while recent, a full load once stale; a site's
++# commit newer than main: left alone; a site's commit reached through a merge's second parent: a full load; another
++# job's sync in progress left alone, a stale one taken over; the time budget (SITE_MAIN_SYNC_SECONDS, SITE_DEADLINE);
++# normLen from a full clone too, cached by blob, a blob read short never counted; SITE_MAIN_SYNC=0 sends nothing.
++# Run: bash tests/test_main_sync.sh
++set -uo pipefail
++here=$(cd "$(dirname "$0")/.." && pwd)
++fx=$(mktemp -d)
++PORT=$((20000 + RANDOM % 20000))
++export MOCK_SITE="$fx/site"; mkdir -p "$MOCK_SITE"
++python3 -I "$here/tests/mock_site.py" "$PORT" & MOCK=$!
++trap 'kill $MOCK 2>/dev/null; rm -rf "$fx"' EXIT
++FAILS=0
++fail() { echo "FAIL: $*" >&2; FAILS=$((FAILS + 1)); }
++export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
++export REPO=o/r OMA_SITE="http://127.0.0.1:$PORT" SITE_OIDC=test-oidc
++for i in $(seq 1 30); do curl -s -o /dev/null "$OMA_SITE/api/queue" && break; sleep 0.2; done
++echo true > "$MOCK_SITE/live"
++
++git init -q --bare -b main "$fx/origin.git"
++git -C "$fx/origin.git" config uploadpack.allowFilter true
++git -C "$fx/origin.git" config uploadpack.allowAnySHA1InWant true
++git init -q -b main "$fx/seed"; mkdir -p "$fx/seed/statements" "$fx/seed/proofs" "$fx/seed/reductions" "$fx/seed/data"
++commit() {   # <ISO time> <message>: everything in the seed, committed at that time and pushed
++  git -C "$fx/seed" add -A && GIT_COMMITTER_DATE="$1" GIT_AUTHOR_DATE="$1" git -C "$fx/seed" commit -qm "$2" &&
++    git -C "$fx/seed" push -q "file://$fx/origin.git" main
++}
++echo "theorem s1 : True" > "$fx/seed/statements/s1.lean"
++echo "theorem s2 : True" > "$fx/seed/statements/s2.lean"
++echo "theorem g1 : True" > "$fx/seed/statements/g1.lean"   # (removed before the first full load, added again after it)
++printf 'theorem p1 : True := by\n  -- a comment\n  trivial /- block /- nested -/ -/\n  exact "-- not a comment"\n' > "$fx/seed/proofs/s1.lean"
++echo "{}" > "$fx/seed/data/catalog.json"; echo "x" > "$fx/seed/statements/README.md"
++ln -s s1.lean "$fx/seed/statements/link.lean"   # a symlink: never in the index
++commit 2026-11-01T00:00:00Z one
++echo "reduction" > "$fx/seed/reductions/s2.R1.lean"
++printf 'theorem p2 : True := by\r\n  trivial -- done\r\n' > "$fx/seed/proofs/s2.lean"
++git -C "$fx/seed" rm -q statements/g1.lean
++commit 2026-11-02T00:00:00Z two
++# a merge on main: its first-parent time is when its files reached main, not the side branch's commit time
++git -C "$fx/seed" checkout -q -b side
++echo "theorem s3 : True" > "$fx/seed/statements/s3.lean"; commit 2026-10-01T00:00:00Z side
++side1=$(git -C "$fx/seed" rev-parse HEAD)
++git -C "$fx/seed" checkout -q main
++GIT_COMMITTER_DATE=2026-11-03T00:00:00Z GIT_AUTHOR_DATE=2026-11-03T00:00:00Z git -C "$fx/seed" merge -q --no-ff -m merge side
++git -C "$fx/seed" push -q "file://$fx/origin.git" main
++git clone -q --filter=blob:none --no-checkout "file://$fx/origin.git" "$fx/ws" 2>/dev/null
++[[ $(git -C "$fx/ws" config --get remote.origin.promisor) == true ]] || fail "the test clone is not a partial clone"
++mkdir -p "$fx/repo/tools"; cp "$here/tools/site_batch.sh" "$here/tools/batch_lib.sh" "$here/tools/main_sync.py" "$here/tools/prooflen.py" "$fx/repo/tools/"
++
++run() { RC=0; WS="$fx/ws" BC="$fx/bc" bash "$fx/repo/tools/site_batch.sh" "$@" > "$fx/out" 2> "$fx/err" || RC=$?; }
++runm() { run --main-sync; }
++calls() { [[ -f $MOCK_SITE/main_sync.log ]] && wc -l < "$MOCK_SITE/main_sync.log" || echo 0; }
++f() { jq -r --arg p "$1" ".[\$p].$2" "$MOCK_SITE/main_files.json"; }
++plen() { git -C "$fx/seed" show "main:$1" > "$fx/len.lean"; python3 -I "$here/tools/prooflen.py" "$fx/len.lean"; }
++now_iso() { date -u +%Y-%m-%dT%H:%M:%SZ; }
++record() {   # <commit> [observedAt] [pending] [pendingAt]: the site's record
++  jq -nc --arg c "$1" --arg o "${2:-$(now_iso)}" --arg p "${3:-}" --arg pa "${4:-}" \
++    '{commit: $c, syncedAt: $o, observedAt: $o, gen: 7, pending: (if $p == "" then null else $p end), pendingAt: (if $pa == "" then null else $pa end), syncId: null, seq: 0}' > "$MOCK_SITE/main.json"
++}
++
++# 0. a claim run with no index: no full load (left to --main-sync); the record read through main_state
++run
++[[ $(calls) == 0 ]] && grep -q "a full load is needed: left to the next --main-sync run" "$fx/err" || fail "a claim run sent a full load: $(grep 'main index' "$fx/err")"
++grep -q '"action": "main_state"' "$MOCK_SITE/requests.log" || fail "the record was not read through main_state"
++
++# 1. a full load (--main-sync)
++runm
++grep -q "main index: .* (full load, 1 call(s))" "$fx/err" || fail "no full load: $(grep 'main index' "$fx/err")"
++main1=$(git --git-dir="$fx/origin.git" rev-parse main)
++[[ $(jq -r .commit "$MOCK_SITE/main.json") == "$main1" ]] || fail "the recorded commit is not main"
++[[ $(jq -r 'keys | join(" ")' "$MOCK_SITE/main_files.json") == "proofs/s1.lean proofs/s2.lean reductions/s2.R1.lean statements/s1.lean statements/s2.lean statements/s3.lean" ]] ||
++  fail "files (a symlink in?): $(jq -c keys "$MOCK_SITE/main_files.json")"
++[[ $(f proofs/s1.lean blob) == $(git -C "$fx/seed" rev-parse main:proofs/s1.lean) ]] || fail "blob of proofs/s1.lean"
++[[ $(f proofs/s1.lean normLen) == $(plen proofs/s1.lean) ]] || fail "normLen of proofs/s1.lean: $(f proofs/s1.lean normLen) vs $(plen proofs/s1.lean)"
++[[ $(f proofs/s2.lean normLen) == $(plen proofs/s2.lean) ]] || fail "normLen of proofs/s2.lean (CRLF): $(f proofs/s2.lean normLen) vs $(plen proofs/s2.lean)"
++[[ $(f statements/s1.lean normLen) == null ]] || fail "a statement has a normLen"
++[[ $(f statements/s1.lean addedAt) == 2026-11-01T00:00:00Z ]] || fail "addedAt s1: $(f statements/s1.lean addedAt)"
++[[ $(f reductions/s2.R1.lean addedAt) == 2026-11-02T00:00:00Z ]] || fail "addedAt s2.R1: $(f reductions/s2.R1.lean addedAt)"
++[[ $(f statements/s3.lean addedAt) == 2026-11-03T00:00:00Z ]] || fail "addedAt of a merged file is not the merge's: $(f statements/s3.lean addedAt)"
++[[ $(jq -r '.["statements/g1.lean"]' "$MOCK_SITE/main_gone.json") == 2026-11-01T00:00:00Z ]] || fail "a path removed before the full load: its first time not sent (gone)"
++jq -e 'select(.reset == true and .base == null and .more == false and .seq == 1 and .expect == null and (.syncId | test("^[A-Za-z0-9_-]{8,64}$")))' "$MOCK_SITE/main_sync.log" > /dev/null || fail "the full load is not one reset call"
++tail -1 "$MOCK_SITE/main_sync.log" | jq -e --arg t "$(now_iso)" '.observedAt <= $t and .observedAt > "2026-01-01"' > /dev/null || fail "observedAt: $(tail -1 "$MOCK_SITE/main_sync.log")"
++ls "$fx"/ws/.git/oma-normlen.*.tsv > /dev/null 2>&1 || fail "no normLen cache"
++[[ ! -e $fx/bc/main_sync ]] || fail "the sync's work dir was left behind"
++
++# 2. main unchanged: one empty call confirms it (a claim run)
++n=$(calls); run
++[[ $(calls) == $((n + 1)) ]] || fail "unchanged main: $(( $(calls) - n )) calls"
++tail -1 "$MOCK_SITE/main_sync.log" | jq -e --arg c "$main1" '.base == $c and .commit == $c and .added == 0 and .removed == 0 and .reset == false' > /dev/null ||
++  fail "unchanged main: $(tail -1 "$MOCK_SITE/main_sync.log")"
++
++# 3. a delta (a claim run): a shorter proof replaces one, a statement removed, a new proof, a file outside the index, a
++# symlink become a file, the statement removed before the full load added again
++printf 'theorem p1 : True := trivial\n' > "$fx/seed/proofs/s1.lean"
++git -C "$fx/seed" rm -q statements/s2.lean
++echo "theorem p3 : True := trivial" > "$fx/seed/proofs/s3.lean"
++echo "y" > "$fx/seed/data/other.json"
++rm "$fx/seed/statements/link.lean"; echo "theorem link : True" > "$fx/seed/statements/link.lean"
++echo "theorem g1 : True" > "$fx/seed/statements/g1.lean"
++commit 2026-11-04T00:00:00Z three
++main2=$(git --git-dir="$fx/origin.git" rev-parse main)
++n=$(calls); run
++grep -q "main index: .* (from ${main1:0:12}, 1 call(s))" "$fx/err" || fail "no delta: $(grep 'main index' "$fx/err")"
++tail -1 "$MOCK_SITE/main_sync.log" | jq -e --arg b "$main1" --arg c "$main2" '.base == $b and .commit == $c and .added == 4 and .removed == 1' > /dev/null ||
++  fail "delta: $(tail -1 "$MOCK_SITE/main_sync.log")"
++[[ $(f statements/s2.lean blob) == null ]] || fail "a removed statement is still in the index"
++[[ $(f proofs/s1.lean normLen) == $(plen proofs/s1.lean) ]] || fail "the replaced proof's normLen"
++[[ $(f proofs/s1.lean blob) == $(git -C "$fx/seed" rev-parse main:proofs/s1.lean) ]] || fail "the replaced proof's blob"
++[[ $(f proofs/s1.lean addedAt) == 2026-11-01T00:00:00Z ]] || fail "the replaced proof lost its first time: $(f proofs/s1.lean addedAt)"
++[[ $(f proofs/s3.lean addedAt) == 2026-11-04T00:00:00Z ]] || fail "the new proof's time: $(f proofs/s3.lean addedAt)"
++[[ $(f proofs/s3.lean normLen) == $(plen proofs/s3.lean) ]] || fail "the new proof's normLen"
++[[ $(f statements/link.lean blob) == $(git -C "$fx/seed" rev-parse main:statements/link.lean) ]] || fail "a symlink become a file is not in the index"
++[[ $(f statements/g1.lean addedAt) == 2026-11-01T00:00:00Z ]] || fail "a path removed before the full load and added again lost its first time: $(f statements/g1.lean addedAt)"
++
++# 3b. removed and added again across syncs, the dates going back: the first first-parent addition's time is kept
++git -C "$fx/seed" rm -q statements/s3.lean; commit 2026-11-05T00:00:00Z four
++run
++[[ $(f statements/s3.lean blob) == null ]] || fail "s3 removed: still in the index"
++echo "theorem s3 : True -- again" > "$fx/seed/statements/s3.lean"; echo "theorem s9 : True" > "$fx/seed/statements/s9.lean"
++commit 2026-10-20T00:00:00Z "five (a committer date that goes back)"
++run
++[[ $(f statements/s3.lean addedAt) == 2026-11-03T00:00:00Z ]] || fail "removed and added again: $(f statements/s3.lean addedAt) (expected its first time)"
++[[ $(f statements/s9.lean addedAt) == 2026-10-20T00:00:00Z ]] || fail "s9: $(f statements/s9.lean addedAt)"
++main3=$(git --git-dir="$fx/origin.git" rev-parse main)
++# (a full load says the same: the first addition in first-parent order, from the whole history)
++cp "$MOCK_SITE/main_files.json" "$fx/expected.json"
++record "$main3" 2026-01-01T00:00:00Z "$main3" 2026-01-01T00:00:00Z   # (a stale sync in progress: taken over)
++runm
++grep -q "(full load" "$fx/err" || fail "a stale sync was not taken over: $(grep 'main index' "$fx/err")"
++cmp -s <(jq -S . "$fx/expected.json") <(jq -S . "$MOCK_SITE/main_files.json") ||
++  fail "the full load's index differs from the deltas': $(diff <(jq -S . "$fx/expected.json") <(jq -S . "$MOCK_SITE/main_files.json") | head -5)"
++
++# 4. chunks: a full load in calls of 2 entries (reset only first, more until the last, one sync id, seq 1..n); a lost
++# answer (chunk 2 applied, answered 500) sent again, not applied twice; the same index
++echo '{}' > "$MOCK_SITE/main.json"; echo 2 > "$MOCK_SITE/main_drop_answer"
++n=$(calls); MAIN_SYNC_CHUNK=2 runm
++k=$(( $(calls) - n ))
++grep -q "main index: .* (full load, [0-9]* call(s))" "$fx/err" || fail "no chunked full load: $(grep 'main index' "$fx/err")"
++tail -"$k" "$MOCK_SITE/main_sync.log" | jq -sc '[.[] | .seq]' | grep -q '^\[1,2,2,3,' || fail "chunk 2 not sent again: $(tail -"$k" "$MOCK_SITE/main_sync.log" | jq -sc '[.[] | .seq]')"
++tail -"$k" "$MOCK_SITE/main_sync.log" | jq -se 'map(.syncId) | unique | length == 1' > /dev/null || fail "chunks of one load with several ids"
++tail -"$k" "$MOCK_SITE/main_sync.log" | jq -se '(.[0].reset == true) and (map(select(.reset)) | length == 1) and (.[-1].more == false) and (.[:-1] | all(.more))' > /dev/null ||
++  fail "chunks: $(tail -"$k" "$MOCK_SITE/main_sync.log" | jq -sc '[.[] | [.seq, .reset, .more]]')"
++cmp -s <(jq -S . "$fx/expected.json") <(jq -S . "$MOCK_SITE/main_files.json") || fail "the chunked full load differs from the deltas' index"
++[[ $(jq -r .commit "$MOCK_SITE/main.json") == "$main3" ]] || fail "after the chunks: $(cat "$MOCK_SITE/main.json")"
++
++# 5. another job's sync in progress: left to it; one of unreadable age: left alone too
++record "$main1" "" "$main2" "$(now_iso)"
++n=$(calls); runm
++[[ $(calls) == "$n" ]] && grep -q "another job's sync" "$fx/err" || fail "a sync in progress was not left alone"
++record "$main1" "" "$main2" ""
++runm
++[[ $(calls) == "$n" ]] && grep -q "unreadable age" "$fx/err" || fail "a sync in progress with no time: $(grep 'main index' "$fx/err")"
++
++# 6. the record cannot be read (main_state 503): nothing sent, never a full load
++record "$main3"; : > "$MOCK_SITE/main_state_error"
++n=$(calls); runm
++[[ $(calls) == "$n" ]] && grep -q "record could not be read: nothing sent" "$fx/err" || fail "an unreadable record: $(grep 'main index' "$fx/err")"
++rm -f "$MOCK_SITE/main_state_error"
++
++# 7. the site's commit is not in the clone (nor on main once fetched again): recent, left alone; stale, a full load
++# (expect: the record it replaces)
++fake=0123456789012345678901234567890123456789
++record "$fake"; n=$(calls); runm
++[[ $(calls) == "$n" ]] && grep -q "not on main as fetched, and recent: left alone" "$fx/err" || fail "an unknown recent commit: $(grep 'main index' "$fx/err")"
++git -C "$fx/ws" rev-parse -q --verify refs/batch/main-sync > /dev/null || fail "main was not fetched again"
++record "$fake" 2026-01-01T00:00:00Z; runm
++tail -1 "$MOCK_SITE/main_sync.log" | jq -e --arg x "$fake" '.reset == true and .expect == $x' > /dev/null && [[ $(jq -r .commit "$MOCK_SITE/main.json") == "$main3" ]] ||
++  fail "an unknown stale commit: $(grep 'main index' "$fx/err") $(tail -1 "$MOCK_SITE/main_sync.log")"
++
++# 8. the site's commit is newer than this fetch (main is its ancestor): left alone, never a full load to an older commit
++git -C "$fx/seed" checkout -q -b ahead; echo "theorem n : True" > "$fx/seed/statements/n.lean"
++git -C "$fx/seed" add -A; git -C "$fx/seed" commit -qm ahead; git -C "$fx/seed" push -q "file://$fx/origin.git" ahead
++git -C "$fx/seed" checkout -q main
++git -C "$fx/ws" fetch -q origin ahead 2>/dev/null
++ahead=$(git -C "$fx/seed" rev-parse ahead)
++record "$ahead" 2026-01-01T00:00:00Z; n=$(calls); runm
++[[ $(calls) == "$n" ]] && grep -q "is newer than this fetch" "$fx/err" || fail "a newer site commit: $(grep 'main index' "$fx/err")"
++
++# 9. the site's commit reached through a merge's second parent: no delta from it (a claim run leaves it to --main-sync)
++record "$side1"; n=$(calls); run
++[[ $(calls) == "$n" ]] && grep -q "a full load is needed" "$fx/err" || fail "a second-parent base: $(grep 'main index' "$fx/err")"
++runm
++tail -1 "$MOCK_SITE/main_sync.log" | jq -e --arg x "$side1" '.reset == true and .expect == $x' > /dev/null || fail "a second-parent base: no full load"
++
++# 10. the site's record moved since the job read it (another job synced): the first call is refused (base_mismatch),
++# the job reads the record again and sends from it
++record "$main3"; n=$(calls)
++WS="$fx/ws" BC="$fx/bc" ROOT="$fx/repo" bash -c '
++  source /dev/stdin <<< "$(sed -n "/^log() /p; /^token() {/,/^}/p; /^MS_DIR=/,/^main_sync_run()/p" "$0")"
++  G=(git -C "$WS"); SITE=$OMA_SITE; mkdir -p "$BC"; MAIN_OBSERVED=$(date +%s); ms_end=$(( $(date +%s) + 60 ))
++  eval "orig_$(declare -f main_api)"
++  main_api() {   # (the record moves to $2 just before the first chunk reaches the site)
++    if [[ $1 == */chunks/0001.json && ! -e $BC/moved ]]; then
++      : > "$BC/moved"; jq --arg c "$MOVED_TO" ".commit = \$c" "$MOCK_SITE/main.json" > "$MOCK_SITE/m.tmp" && mv "$MOCK_SITE/m.tmp" "$MOCK_SITE/main.json"
++    fi
++    orig_main_api "$1"
++  }
++  MOVED_TO=$2; "${G[@]}" update-ref refs/batch/main "$1"
++  main_sync delta' "$fx/repo/tools/site_batch.sh" "$main3" "$main2" 2> "$fx/err" || fail "main_sync after a moved record: $(cat "$fx/err")"
++tail -2 "$MOCK_SITE/main_sync.log" | jq -sc '[.[] | .base]' | grep -qx "\[\"$main3\",\"$main2\"\]" || fail "moved record: $(tail -2 "$MOCK_SITE/main_sync.log" | jq -c '[.base, .commit]')"
++[[ $(jq -r .commit "$MOCK_SITE/main.json") == "$main3" ]] || fail "moved record: not synced after reading it again"
++
++# 11. a production-sized chunk (~400 KB, past Linux's 128 KB for one argument): sent on stdin (main_sync's calls and queue_api)
++for i in $(seq 1 1300); do printf 'theorem t : True\n' > "$fx/seed/statements/$(printf 'long%04d%0180d' "$i" 0).lean"; done
++commit 2026-11-06T00:00:00Z big
++n=$(calls); run
++tail -n +$(( n + 1 )) "$MOCK_SITE/main_sync.log" | jq -se 'map(.added) | add == 1300' > /dev/null &&
++  tail -n +$(( n + 1 )) "$MOCK_SITE/main_sync.log" | jq -se 'map(.bytes) | max > 300000' > /dev/null && grep -q "(from ${main3:0:12}, 2 call(s))" "$fx/err" ||
++  fail "a 400 KB chunk: $(grep 'main index' "$fx/err") $(tail -1 "$MOCK_SITE/main_sync.log")"
++jq -nc '{action: "credit", results: [range(0; 9000) | {seq: ., credit: "owed"}]}' > "$fx/big.json"
++WS="$fx/ws" BC="$fx/bc" bash -c 'source /dev/stdin <<< "$(sed -n "/^log() /p; /^token() {/,/^}/p; /^queue_api() {/,/^}/p" "$0")"
++  SITE=$OMA_SITE; queue_api "$(cat "$1")" > /dev/null' "$fx/repo/tools/site_batch.sh" "$fx/big.json" 2> "$fx/err" && [[ $(wc -l < "$MOCK_SITE/credits.log") -ge 9000 ]] ||
++  fail "queue_api with a $(wc -c < "$fx/big.json")-byte body: $(cat "$fx/err")"
++
++# 12. the time budget: SITE_MAIN_SYNC_SECONDS=0, or a deadline that leaves no room besides a claim's checks: nothing
++# sent; --main-sync with less than SITE_MAIN_SYNC_FULL_MIN before SITE_DEADLINE: no full load
++echo "theorem t2 : True" > "$fx/seed/statements/t2.lean"; commit 2026-11-07T00:00:00Z t2
++n=$(calls); SITE_MAIN_SYNC_SECONDS=0 run
++[[ $(calls) == "$n" ]] || fail "SITE_MAIN_SYNC_SECONDS=0 still synced"
++SITE_DEADLINE=$(( $(date +%s) + 3600 + 30 )) run
++[[ $(calls) == "$n" ]] && grep -q "no time for a sync before this claim's checks" "$fx/err" || fail "a near deadline: $(grep 'main index' "$fx/err")"
++echo '{}' > "$MOCK_SITE/main.json"
++SITE_DEADLINE=$(( $(date +%s) + 100 )) runm
++[[ $(calls) == "$n" ]] && grep -q "no time for one in this run" "$fx/err" || fail "a full load with no time: $(grep 'main index' "$fx/err")"
++
++# 13. normLen from a full clone (no promisor setting), and from the cache; a blob read short is never counted
++git clone -q --no-checkout "file://$fx/origin.git" "$fx/full" 2>/dev/null
++c=$(git -C "$fx/full" rev-parse origin/main)
++python3 -I "$here/tools/main_sync.py" "$fx/full" "$c" - "$fx/plan" abcdefgh12 2026-11-07T00:00:00Z > /dev/null || fail "plan in a full clone"
++jq -e --argjson l "$(plen proofs/s1.lean)" '.added[] | select(.path == "proofs/s1.lean") | .normLen == $l' "$fx/plan/0001.json" > /dev/null || fail "no normLen in a full clone"
++cache=$(ls "$fx"/full/.git/oma-normlen.*.tsv) && b=$(git -C "$fx/full" rev-parse "$c:proofs/s1.lean") && grep -q "^$b	" "$cache" || fail "the cache has no proofs/s1.lean"
++sed -i "s/^$b	.*/$b	4242/" "$cache"; rm -rf "$fx/plan"
++python3 -I "$here/tools/main_sync.py" "$fx/full" "$c" - "$fx/plan" abcdefgh12 2026-11-07T00:00:00Z > /dev/null
++jq -e '.added[] | select(.path == "proofs/s1.lean") | .normLen == 4242' "$fx/plan/0001.json" > /dev/null || fail "the cache was not used"
++python3 -I - "$here/tools" "$fx/full" "$b" <<'EOF' || fail "a blob read short was counted"
++import io, subprocess, sys
++sys.path.insert(0, sys.argv[1]); import main_sync
++class P:
++    def __init__(self, out): self.stdin, self.stdout = io.BytesIO(), io.BytesIO(out)
++    def poll(self): return 0
++    def kill(self): pass
++    def wait(self): return 0
++oid = sys.argv[3]
++for out in [f"{oid} blob 100\n".encode() + b"x" * 10,          # truncated
++            f"{oid} tree 3\nabc\n".encode(),                     # not a blob
++            f"{'f' * 40} blob 3\nabc\n".encode(),                # another object
++            f"{oid} blob 3\nabcX".encode()]:                     # no newline after it
++    subprocess.Popen = lambda *a, **k: P(out)
++    assert main_sync.read_blobs(sys.argv[2], [oid], None) == {}, out
++subprocess.Popen = lambda *a, **k: P(f"{oid} blob 3\nabc\n".encode())
++assert main_sync.read_blobs(sys.argv[2], [oid], None) == {oid: 3}
++EOF
++
++# 14. SITE_MAIN_SYNC=0: nothing sent
++record "$main1" 2026-01-01T00:00:00Z
++n=$(calls); SITE_MAIN_SYNC=0 run; SITE_MAIN_SYNC=0 runm
++[[ $(calls) == "$n" ]] || fail "SITE_MAIN_SYNC=0 still synced"
++
++(( FAILS == 0 )) && echo "test_main_sync: all passed" || { echo "test_main_sync: $FAILS failed"; exit 1; }
+diff --git a/tools/batch_pr.sh b/tools/batch_pr.sh
+index 7070433ea..9671f3788 100644
+--- a/tools/batch_pr.sh
++++ b/tools/batch_pr.sh
+@@ -57,6 +57,9 @@ case "${1:-}" in
+       last_sweep=$(date +%s)
+       SWEEP_DEADLINE=$end bash "$0" --sweep || true
+       [[ ! -f $ROOT/tools/site_batch.sh ]] || BC="$BC.site-sweep" bash "$ROOT/tools/site_batch.sh" --sweep || true   # the site's receipts (nothing unless live)
++      # the site's index of main, full loads included (tools/site_batch.sh --main-sync: never in a claim's way; the claims
++      # send only deltas), within the loop
++      [[ ! -f $ROOT/tools/site_batch.sh ]] || BC="$BC.site-main" SITE_DEADLINE=$end bash "$ROOT/tools/site_batch.sh" --main-sync || true
+     }
+     declare -A tried=()
+     # Checked batches land together: one push for up to BATCH_GROUP_MAX of them, at the latest BATCH_GROUP_WAIT seconds
+diff --git a/tools/main_sync.py b/tools/main_sync.py
+new file mode 100755
+index 000000000..f0cbd3b05
+--- /dev/null
++++ b/tools/main_sync.py
+@@ -0,0 +1,289 @@
++#!/usr/bin/env python3
++"""The site's index of main (lib/mainindex.ts), the batch job's side: what to send the site so its index goes from the
++commit it records (BASE) to main as fetched (COMMIT). tools/site_batch.sh (main_sync) runs it after its fetch of main
++and sends each chunk it writes through POST /api/queue {action: "main_sync"}, in order.
++
++  main_sync.py WS COMMIT BASE|- OUTDIR SYNC_ID OBSERVED_AT [EXPECT|-]
++      -> OUTDIR/0001.json, 0002.json, ...: the bodies (no token), in order; prints their number.
++         BASE "-": a full load (the first chunk begins a new index; EXPECT, the commit the job read as recorded, "-" for
++         none, is the site's precondition for it). SYNC_ID: this sync's id (every chunk carries it and its number, seq:
++         the site applies a chunk only after the one before it, and answers a chunk already applied "ok" again).
++         OBSERVED_AT: when the job observed COMMIT on main (its fetch), ISO UTC: the index's freshness counts from it.
++  MAIN_SYNC_DEADLINE (epoch seconds): no fetch of blobs is started after it, none runs past it (the files whose bytes
++  are not read by then are sent with normLen null).
++
++The caller makes sure BASE is on COMMIT's first-parent chain (tools/site_batch.sh main_relation). From the trees and
++main's first-parent history, as the job's other checks read them (tools/site_batch.sh on_tree): in the job's blob-less
++clone, ls-tree and diff-tree on trees fetch nothing; no rename detection (it reads blobs).
++  - the files: every regular file (mode 100644/100755, a blob: never a symlink or a submodule) statements/,
++    reductions/, proofs/ <id>.lean on COMMIT (tools/site_batch.sh SUB_RE), the same predicate for a full load and a
++    delta; a delta is `diff-tree -r --no-renames BASE COMMIT`: files new to the index (added, or a symlink become a
++    file) and changed ones are sent (upserts), those that left it removed
++  - added_at: the committer time of the first-parent commit that first added the path, oldest in first-parent order
++    (as reached_main and added_index in tools/site_batch.sh). In a full load, from the whole history; the paths added
++    once and no longer on COMMIT are sent too ("gone": the site keeps their first time, so a path removed and added again
++    keeps it). In a delta, a path new to the index gets the first addition in BASE..COMMIT, and the site keeps any
++    earlier time it knows for it (held, or removed earlier); a changed path is sent as 1970-01-01T00:00:00Z ("long
++    ago"), which the site never uses for a path it holds. One where the history cannot tell (an addition at the shallow
++    boundary of a shallow clone, or none found) is long ago too: a time that can only make a file look older, so
++    nothing using it ever finds a file filed before its prerequisite that was not.
++  - normLen: proofs/ only (the shortest-proof rule; tools/prooflen.py, the file read as batch_check.sh reads it), cached
++    by blob id in the clone (oma-normlen.<prooflen.py's hash>.tsv). The blobs not in the clone (a partial clone) are
++    found without fetching (rev-list --missing=print) and fetched in batches of MAIN_SYNC_FETCH_BATCH (1000) until
++    MAIN_SYNC_DEADLINE; a batch that fails is skipped. A blob that cannot be read (or reads short, or is not a blob)
++    is sent with normLen null: the site then refuses nothing on its length. Statements and reductions: null.
++Chunks: at most MAX entries (MAIN_SYNC_MAX is 2,000) and BYTES of JSON (the site reads at most 512,000 bytes a call).
++"""
++import hashlib, io, json, os, re, subprocess, sys, threading, time
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import prooflen  # noqa: E402
++
++SUB_RE = re.compile(r"^(proofs|reductions|statements)/[A-Za-z0-9_.'-]+\.lean$")
++SHA_RE = re.compile(r"^[0-9a-f]{40}$")
++DIRS = ["statements", "reductions", "proofs"]
++LONG_AGO = "1970-01-01T00:00:00Z"
++MAX = int(os.environ.get("MAIN_SYNC_CHUNK", "1500"))
++BYTES = int(os.environ.get("MAIN_SYNC_BYTES", "400000"))
++FETCH_BATCH = max(1, int(os.environ.get("MAIN_SYNC_FETCH_BATCH", "1000")))
++NO_LAZY = {"GIT_NO_LAZY_FETCH": "1"}   # (a missing object is an error, never fetched one by one)
++
++
++def git(ws, *args, inp=None, env=None, timeout=None):
++    return subprocess.run(["git", "-C", ws, *args], input=inp, capture_output=True, check=True, timeout=timeout,
++                          env={**os.environ, **(env or {})}).stdout
++
++
++def iso(epoch):
++    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(epoch)))
++
++
++def deadline():
++    try: return float(os.environ.get("MAIN_SYNC_DEADLINE", "0")) or None
++    except ValueError: return None
++
++
++def left(end):
++    return None if end is None else end - time.time()
++
++
++def shallow_commits(ws):
++    p = git(ws, "rev-parse", "--git-path", "shallow").decode().strip()
++    p = p if os.path.isabs(p) else os.path.join(ws, p)
++    try:
++        with open(p) as f: return {x.strip() for x in f if x.strip()}
++    except FileNotFoundError:
++        return set()
++
++
++def member(mode, typ, path):
++    """The one predicate of the index: a regular file (a blob, mode 100644 or 100755) at a submission path."""
++    return typ == "blob" and mode.startswith("100") and bool(SUB_RE.match(path))
++
++
++def first_added(ws, rng):
++    """{path: (commit, epoch)}: the oldest first-parent commit in rng (a range or a commit) that added each path."""
++    out, c, t = {}, None, None
++    log = git(ws, "log", "--first-parent", "--diff-merges=first-parent", "--no-renames", "--diff-filter=A", "--name-only",
++              "--format=@%H %ct", *rng, "--", *DIRS)
++    for line in log.decode("utf-8", "replace").splitlines():
++        if line.startswith("@"):
++            c, t = line[1:].split(); continue
++        if line and c: out[line] = (c, int(t))   # newest first: the last one seen is the oldest
++    return out
++
++
++def files_of(ws, commit):
++    """{path: blob} of every file of the index on COMMIT."""
++    out = {}
++    for line in git(ws, "ls-tree", "-r", "-z", commit, "--", *DIRS).decode("utf-8", "replace").split("\0"):
++        if not line: continue
++        meta, path = line.split("\t", 1)
++        mode, typ, oid = meta.split()
++        if member(mode, typ, path): out[path] = oid
++    return out
++
++
++def delta(ws, base, commit):
++    """({path: blob} new to the index, {path: blob} changed, [path] removed) from BASE to COMMIT."""
++    new, changed, removed = {}, {}, []
++    raw = git(ws, "diff-tree", "-r", "-z", "--no-renames", base, commit, "--", *DIRS).decode("utf-8", "replace").split("\0")
++    i = 0
++    while i + 1 < len(raw):
++        meta, path = raw[i], raw[i + 1]; i += 2
++        if not meta.startswith(":"): continue
++        old_mode, new_mode, _, new_oid, status = meta[1:].split()
++        was = member(old_mode, "blob", path) and status[0] != "A"
++        now = status[0] != "D" and member(new_mode, "blob", path)
++        if now: (changed if was else new)[path] = new_oid
++        elif was: removed.append(path)
++    return new, changed, removed
++
++
++def cache_path(ws):
++    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "prooflen.py"), "rb") as f:
++        h = hashlib.sha256(f.read()).hexdigest()[:12]
++    d = git(ws, "rev-parse", "--git-dir").decode().strip()
++    return os.path.join(d if os.path.isabs(d) else os.path.join(ws, d), f"oma-normlen.{h}.tsv")
++
++
++def load_cache(path):
++    out = {}
++    try:
++        with open(path) as f:
++            for line in f:
++                p = line.rstrip("\n").split("\t")
++                if len(p) == 2 and SHA_RE.match(p[0]) and p[1].isdigit(): out[p[0]] = int(p[1])
++    except OSError:
++        pass
++    return out
++
++
++def missing_of(ws, commit):
++    """The blobs under COMMIT's proofs/ that are not in the clone, found without fetching any (None: unknown)."""
++    try:
++        tree = git(ws, "rev-parse", "--verify", "-q", commit + ":proofs", env=NO_LAZY).decode().strip()
++    except subprocess.CalledProcessError:
++        return set()   # (no proofs/)
++    try:
++        out = git(ws, "rev-list", "--objects", "--no-object-names", "--missing=print", "--no-walk", tree, env=NO_LAZY)
++    except (subprocess.CalledProcessError, OSError):
++        return None
++    return {x[1:] for x in out.decode().split() if x.startswith("?")}
++
++
++def read_blobs(ws, want, end):
++    """{blob: normLen} of these blobs (all in the clone), each read checked: its id, a blob, its whole size and the
++    newline after it; at the first answer that is not that, the reading stops (the rest are left out: null)."""
++    out = {}
++    if not want: return out
++    p = subprocess.Popen(["git", "-C", ws, "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
++                         stderr=subprocess.DEVNULL, env={**os.environ, **NO_LAZY})
++    def feed():   # (from a thread: written all at once, the two pipes would fill and wait on each other)
++        try: p.stdin.write(("\n".join(want) + "\n").encode()); p.stdin.close()
++        except (OSError, ValueError): pass
++    threading.Thread(target=feed, daemon=True).start()
++    try:
++        for oid in want:
++            if end is not None and time.time() > end: break
++            head = p.stdout.readline().split()
++            if len(head) != 3 or head[0].decode() != oid or head[1] != b"blob" or not head[2].isdigit(): break
++            size = int(head[2])
++            data = p.stdout.read(size)
++            if len(data) != size or p.stdout.read(1) != b"\n": break
++            # as tools/prooflen.py length() reads a file: UTF-8, errors replaced, universal newlines
++            text = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace").read()
++            out[oid] = len(prooflen.strip(text))
++    finally:
++        try: p.stdout.close()
++        except OSError: pass
++        if p.poll() is None: p.kill()
++        p.wait()
++    return out
++
++
++def norm_lens(ws, commit, blobs, end=None):
++    """{blob: normLen} for these blobs (proofs/ on COMMIT); those that cannot be read in time are left out (null)."""
++    want = sorted(set(blobs))
++    if not want: return {}
++    cpath = cache_path(ws)
++    cache = load_cache(cpath)
++    out = {b: cache[b] for b in want if b in cache}
++    need = [b for b in want if b not in out]
++    if not need: return out
++    missing = missing_of(ws, commit)
++    if missing is None: return out   # (what is in the clone is not known: nothing read, nothing fetched)
++    absent = [b for b in need if b in missing]
++    try:
++        promisor = git(ws, "config", "--get", "remote.origin.promisor", env=None).strip() == b"true"
++    except subprocess.CalledProcessError:
++        promisor = False   # (unset: not a partial clone)
++    if absent and promisor:
++        # only the blobs not in the clone, in batches, while there is time (what git does for its own lazy fetches, in one
++        # request a batch); a batch that fails is skipped, the others go on
++        for i in range(0, len(absent), FETCH_BATCH):
++            t = left(end)
++            if t is not None and t < 5: break
++            try:
++                git(ws, "-c", "fetch.negotiationAlgorithm=noop", "fetch", "-q", "--no-tags", "--no-write-fetch-head",
++                    "--recurse-submodules=no", "--filter=blob:none", "--stdin", "origin",
++                    inp="\n".join(absent[i:i + FETCH_BATCH]).encode() + b"\n", timeout=None if t is None else max(1, t - 2))
++            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
++                continue
++        missing = missing_of(ws, commit)
++        if missing is None: missing = set(absent)
++    got = read_blobs(ws, [b for b in need if b not in missing], end)
++    out.update(got)
++    if got:
++        try:
++            with open(cpath, "a") as f: f.write("".join(f"{b}\t{n}\n" for b, n in sorted(got.items())))
++        except OSError:
++            pass
++    return out
++
++
++def plan(ws, commit, base, end=None):
++    commit = git(ws, "rev-parse", "--verify", commit + "^{commit}").decode().strip()
++    shallow = shallow_commits(ws)
++    gone = []
++    if base:
++        base = git(ws, "rev-parse", "--verify", base + "^{commit}").decode().strip()
++        new, changed, removed = delta(ws, base, commit)
++        firsts = first_added(ws, [f"{base}..{commit}"]) if new else {}
++        files = {**new, **changed}
++    else:
++        files, removed, changed = files_of(ws, commit), [], {}
++        firsts = first_added(ws, [commit])
++        for path in sorted(firsts):
++            if path in files or not SUB_RE.match(path): continue
++            c, t = firsts[path]
++            gone.append({"path": path, "addedAt": LONG_AGO if c in shallow else iso(t)})
++    lens = norm_lens(ws, commit, [b for p, b in files.items() if p.startswith("proofs/")], end)
++    added = []
++    for path in sorted(files):
++        c, t = firsts.get(path, (None, None))
++        if path in changed or c is None or c in shallow: at = LONG_AGO   # (see above: kept by the site / cannot tell)
++        else: at = iso(t)
++        b = files[path]
++        added.append({"path": path, "blob": b, "normLen": lens.get(b) if path.startswith("proofs/") else None, "addedAt": at})
++    return commit, base, added, sorted(removed), gone
++
++
++def chunks(commit, base, added, removed, gone=(), sync_id="", observed_at="", expect=None):
++    entries = [("removed", p) for p in removed] + [("added", e) for e in added] + [("gone", g) for g in gone]
++    out, cur, size = [], {"removed": [], "added": [], "gone": []}, 0
++    for kind, e in entries:
++        n = len(json.dumps(e)) + 1
++        if cur["removed"] or cur["added"] or cur["gone"]:
++            if len(cur["removed"]) + len(cur["added"]) + len(cur["gone"]) >= MAX or size + n > BYTES:
++                out.append(cur); cur, size = {"removed": [], "added": [], "gone": []}, 0
++        cur[kind].append(e); size += n
++    out.append(cur)   # (an empty delta is one empty chunk: it confirms the index as of now)
++    bodies = []
++    for i, c in enumerate(out):
++        b = {"action": "main_sync", "commit": commit, "base": base, "syncId": sync_id, "seq": i + 1, "observedAt": observed_at,
++             "added": c["added"], "removed": c["removed"], "reset": base is None and i == 0, "more": i < len(out) - 1}
++        if c["gone"]: b["gone"] = c["gone"]
++        if base is None and i == 0: b["expect"] = expect
++        bodies.append(b)
++    return bodies
++
++
++def main():
++    if len(sys.argv) not in (7, 8):
++        sys.exit("usage: main_sync.py WS COMMIT BASE|- OUTDIR SYNC_ID OBSERVED_AT [EXPECT|-]")
++    ws, commit, base, outdir, sync_id, observed = sys.argv[1:7]
++    expect = sys.argv[7] if len(sys.argv) == 8 and sys.argv[7] != "-" else None
++    if not re.match(r"^[A-Za-z0-9_-]{8,64}$", sync_id): sys.exit("SYNC_ID: 8 to 64 of A-Z a-z 0-9 _ -")
++    if not re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", observed): sys.exit("OBSERVED_AT: YYYY-MM-DDTHH:MM:SSZ")
++    if expect is not None and not SHA_RE.match(expect): sys.exit("EXPECT: 40 hex or -")
++    commit, base, added, removed, gone = plan(ws, commit, None if base == "-" else base, deadline())
++    bodies = chunks(commit, base, added, removed, gone, sync_id, observed, expect)
++    os.makedirs(outdir, exist_ok=True)
++    for i, b in enumerate(bodies, 1):
++        with open(os.path.join(outdir, f"{i:04d}.json"), "w") as f: json.dump(b, f, separators=(",", ":"))
++    print(len(bodies))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/site_batch.sh b/tools/site_batch.sh
+index 0bfca2e28..5317a50bb 100644
+--- a/tools/site_batch.sh
++++ b/tools/site_batch.sh
+@@ -12,6 +12,8 @@
+ #   site_batch.sh --release <seq>   a maintainer's action (batch-pr.yml's site_release input): a receipt quarantined
+ #                           for lapsed claims (lib/submitstore.ts LAPSES_*) back to the queue, with the other
+ #                           quarantined receipts of its submission
++#   site_batch.sh --main-sync   the site's index of main only, full loads included (tools/batch_pr.sh, with the sweeps;
++#                           see "the site's index of main" below)
+ #   site_batch.sh --sweep   credit still owed (not recorded yet, held and now due, or withheld by a review flag); credit
+ #                           the ledger refuses for good (unknown problem, bad reduction...) is "refused", never sent again
+ # Needs: REPO, WS (the batch job's checkout of main, with history; this script moves its HEAD), BC (work dir), GH_TOKEN
+@@ -49,7 +51,8 @@ on_tree() { local o; o=$("${G[@]}" ls-tree "$1" -- "$2" 2>/dev/null) || return 2
+ die() { log "$1"; exit "${2:-1}"; }
+ 
+ # --- the site --------------------------------------------------------------------------------------------------------
+-live=$(curl -sS -m 20 "$SITE/api/queue" 2>/dev/null | jq -r '.live // false' 2>/dev/null) || live=false
++qstate=$(curl -sS -m 20 "$SITE/api/queue" 2>/dev/null) || qstate=""
++live=$(jq -r '.live // false' <<< "$qstate" 2>/dev/null) || live=false
+ [[ $live == true ]] || { log "the site is not live: nothing to take"; exit 0; }
+ token() {
+   if [[ -n ${SITE_OIDC:-} ]]; then printf '%s' "$SITE_OIDC"; return; fi
+@@ -59,11 +62,14 @@ token() {
+ token > /dev/null || die "no OIDC token: the site would refuse the job"
+ # A fresh token for every call: GitHub's tokens last minutes, and a claim's checks can take an hour.
+ queue_api() {  # $1: a JSON object (the action and its fields); prints the answer; fails unless HTTP 200
+-  local body out code t oidc ao="$BC/api.$BASHPID.out"   # (one file per process: the lease renewal calls it meanwhile)
++  # (the body reaches curl on its stdin and the token reaches jq in its environment: never in a command's arguments,
++  # where the process list shows them and Linux refuses one longer than 128 KB)
++  local out code t oidc ao="$BC/api.$BASHPID.out"   # (one file per process: the lease renewal calls it meanwhile)
+   for t in 1 2 3; do
+     oidc=$(token) || { sleep 5; continue; }
+-    body=$(jq -c --arg o "$oidc" '. + {oidc: $o}' <<< "$1") || return 1
+-    out=$(curl -sS -m 60 -o "$ao" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary "$body" "$SITE/api/queue" 2>/dev/null) && code=$out || code=000
++    out=$(OIDC="$oidc" jq -c '. + {oidc: env.OIDC}' <<< "$1" |
++      curl -sS -m 60 -o "$ao" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary @- "$SITE/api/queue" 2>/dev/null) &&
++      code=$out || code=000
+     [[ $code == 200 ]] && { cat "$ao"; rm -f "$ao"; return 0; }
+     sleep $(( 5 * t ))
+   done
+@@ -77,8 +83,145 @@ if [[ ${1:-} == --release ]]; then
+ fi
+ auth=()
+ [[ -n ${GH_TOKEN:-} ]] && auth=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)")
++MAIN_OBSERVED=$(date -u +%s)   # (main is at least as new as this once fetched: the index's observedAt, lib/mainindex.ts)
+ "${G[@]}" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" || die "cannot fetch main"
+ 
++# --- the site's index of main (lib/mainindex.ts) ----------------------------------------------------------------------
++# After the fetch of main, the site's index is brought to it (tools/main_sync.py: what changed since the commit the site
++# records, from the trees), so the site can refuse at its door the files main has already (already on main, a proof not
++# shorter) and purge them from the queue. Never in the way of a claim, and FAIL OPEN: a failure is logged, and the site,
++# with no fresh index, refuses nothing by it.
++#   - a claim run (before its claim): a delta or a confirmation only, all of it (the record read, the plan, every call)
++#     within SITE_MAIN_SYNC_SECONDS (60), and only when that and a claim's checks still fit before SITE_DEADLINE
++#   - --main-sync (tools/batch_pr.sh, with the sweeps; never a claim): a full load too, when the site records no index,
++#     one left half-written (MAIN_SYNC_STALE minutes, 15), or one the job cannot build on, within
++#     SITE_MAIN_SYNC_FULL_SECONDS (1500) and before SITE_DEADLINE; never begun with less than SITE_MAIN_SYNC_FULL_MIN (300) s
++# The record is read through the authenticated main_state action, after the fetch: unreadable is "nothing sent", never
++# "no index". The site's commit R and main's C: R = C, a confirmation; R on C's first-parent chain, a delta from R; R
++# an ancestor of C otherwise, or main rewritten (neither is the other's ancestor, in a full clone), a full load to C;
++# C an ancestor of R (the site's is newer), nothing. R not in the clone: main fetched again once (a bounded fetch) and
++# looked at again; still not there, a full load only if the site's index is stale anyway (MAIN_INDEX_MAX_AGE minutes,
++# 30). Any relation that cannot be read (a git error, a timeout: no lazy fetch is ever made, GIT_NO_LAZY_FETCH) is
++# nothing sent: never a full load to an older commit. A full load is sent with the record it replaces (expect): the
++# site refuses it if the record moved meanwhile. A first chunk refused (base_mismatch: another job synced) reads the
++# record again, up to 3 times. Every chunk carries the sync's id and its number: sent again after a lost answer, the
++# site answers "ok" without applying it twice. Another job's sync in progress (pending, its last chunk within
++# MAIN_SYNC_STALE minutes): left to it. SITE_MAIN_SYNC=0: no sync.
++MS_DIR="$BC/main_sync"; ms_end=0
++ms_secs() { local s=$(( ms_end - $(date +%s) )); (( s > ${1:-60} )) && s=${1:-60}; (( s >= 2 )) && echo "$s"; }   # a step's time
++mgit() { local s; s=$(ms_secs 60) || return 124; GIT_NO_LAZY_FETCH=1 timeout -k 5 "$s" "${G[@]}" "$@"; }
++main_api() {  # $1: a file holding the body (no token); prints the answer; tried until answered (HTTP 200) or ms_end
++  local f=$1 t s code="" ao="$MS_DIR/api.out"
++  for t in 1 2 3; do
++    s=$(ms_secs 60) && (( s >= 5 )) || break
++    code=$( (OIDC=$(token) || exit 1; export OIDC; jq -c '. + {oidc: env.OIDC}' "$f") |
++      curl -sS -m "$s" -o "$ao" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary @- "$SITE/api/queue" 2>/dev/null) || code=000
++    [[ $code == 200 ]] && { cat "$ao"; rm -f "$ao"; return 0; }
++    [[ $code == 4[0-9][0-9] ]] && break   # (refused: the same body again changes nothing)
++    sleep $(( 2 * t ))
++  done
++  log "main index: the site answered HTTP ${code:-nothing}: $(head -c 200 "$ao" 2>/dev/null)"; rm -f "$ao"; return 1
++}
++# main_relation <R> <C>: same | fp (R on C's first-parent chain) | ancestor (R an ancestor of C, not on that chain) |
++# newer (C an ancestor of R) | diverged (neither, in a full clone) | absent (R not in the clone) | unknown
++main_relation() {
++  local R=$1 C=$2 rc x
++  [[ $R == "$C" ]] && { echo same; return; }
++  mgit cat-file -e "$R^{commit}" 2> /dev/null; rc=$?
++  (( rc == 0 )) || { (( rc == 128 || rc == 1 )) && echo absent || echo unknown; return; }
++  mgit merge-base --is-ancestor "$R" "$C" 2> /dev/null; rc=$?
++  if (( rc == 0 )); then
++    # (the oldest commit of R..C on C's first-parent chain has R for its first parent)
++    x=$(mgit rev-list --first-parent "$R..$C" 2> /dev/null | tail -n 1) && [[ $x =~ ^[0-9a-f]{40}$ ]] || { echo unknown; return; }
++    x=$(mgit rev-parse --verify -q "$x^1" 2> /dev/null) || { echo unknown; return; }
++    [[ $x == "$R" ]] && echo fp || echo ancestor
++  elif (( rc == 1 )); then
++    mgit merge-base --is-ancestor "$C" "$R" 2> /dev/null; rc=$?
++    if (( rc == 0 )); then echo newer
++    elif (( rc == 1 )) && [[ $("${G[@]}" rev-parse --is-shallow-repository 2> /dev/null) == false ]]; then echo diverged
++    else echo unknown; fi   # (a shallow clone cannot prove that neither is the other's ancestor)
++  else echo unknown; fi
++}
++main_sync() {  # $1: delta (a claim run: never a full load) | full (--main-sync)
++  local mode=$1 round st R P PA OBS pa C obs rel base expect n k ans res sid s fetched=0 f full_min
++  full_min=${SITE_MAIN_SYNC_FULL_MIN:-300}; [[ $full_min =~ ^[0-9]+$ ]] || full_min=300
++  rm -rf "$MS_DIR"; mkdir -p "$MS_DIR" || return 1
++  C=$("${G[@]}" rev-parse --verify -q refs/batch/main) || return 1; obs=$MAIN_OBSERVED
++  printf '{"action":"main_state"}' > "$MS_DIR/state.json"
++  for round in 1 2 3; do
++    st=$(main_api "$MS_DIR/state.json") && jq -e '.ok == true and (.state | type == "object")' <<< "$st" > /dev/null 2>&1 ||
++      { log "main index: the site's record could not be read: nothing sent"; return 1; }
++    R=$(jq -r '.state.commit // ""' <<< "$st"); P=$(jq -r '.state.pending // ""' <<< "$st")
++    PA=$(jq -r '.state.pendingAt // ""' <<< "$st"); OBS=$(jq -r '.state.observedAt // ""' <<< "$st")
++    [[ ( -z $R || $R =~ ^[0-9a-f]{40}$ ) && ( -z $P || $P =~ ^[0-9a-f]{40}$ ) ]] ||
++      { log "main index: the site's record is not readable: nothing sent"; return 1; }
++    base=""; expect=-
++    if [[ -n $P ]]; then
++      [[ -n $PA ]] && pa=$(date -u -d "$PA" +%s 2> /dev/null) ||
++        { log "main index: a sync to ${P:0:12} in progress, of unreadable age: left alone"; return 0; }
++      if (( $(date +%s) - pa < ${MAIN_SYNC_STALE:-15} * 60 )); then
++        log "main index: another job's sync to ${P:0:12} is in progress"; return 0
++      fi
++      base=-; expect=${R:--}   # a sync left half-written: a full load (the site lets one take a stale one over)
++    elif [[ -z $R ]]; then base=-
++    else
++      rel=$(main_relation "$R" "$C")
++      if [[ $rel == absent && $fetched == 0 ]]; then
++        # the site's commit is not in the clone (a newer main than this fetch?): main fetched again, once, and looked at again
++        fetched=1; s=$(date -u +%s)
++        if mgit fetch -q --no-tags origin "+refs/heads/main:refs/batch/main-sync" 2> /dev/null &&
++           C=$("${G[@]}" rev-parse --verify -q refs/batch/main-sync); then obs=$s; rel=$(main_relation "$R" "$C")
++        else rel=unknown; fi
++      fi
++      case $rel in
++        same|fp) base=$R ;;
++        ancestor|diverged) base=-; expect=$R ;;
++        newer) log "main index: the site's (${R:0:12}) is newer than this fetch"; return 0 ;;
++        absent)
++          if [[ -n $OBS ]] && s=$(date -u -d "$OBS" +%s 2> /dev/null) && (( $(date +%s) - s < ${MAIN_INDEX_MAX_AGE:-30} * 60 )); then
++            log "main index: the site's commit ${R:0:12} is not on main as fetched, and recent: left alone"; return 0
++          fi
++          base=-; expect=$R ;;
++        *) log "main index: how the site's ${R:0:12} and main's ${C:0:12} relate could not be read: nothing sent"; return 1 ;;
++      esac
++    fi
++    if [[ $base == - ]]; then
++      [[ $mode == full ]] || { log "main index: a full load is needed: left to the next --main-sync run"; return 0; }
++      (( ms_end - $(date +%s) >= full_min )) || { log "main index: a full load is needed, and no time for one in this run"; return 0; }
++    fi
++    sid="m$(date -u +%Y%m%d%H%M%S)$RANDOM$RANDOM"
++    s=$(ms_secs 100000) || { log "main index: out of time"; return 1; }
++    rm -rf "$MS_DIR/chunks"
++    # (the blobs' fetches stop halfway for a full load, 20 s before the end for a delta: the calls have the rest)
++    f=$(( s - 20 )); [[ $base == - ]] && f=$(( s / 2 ))
++    n=$(MAIN_SYNC_DEADLINE=$(( $(date +%s) + f )) timeout -k 10 "$s" \
++        python3 -I "$ROOT/tools/main_sync.py" "$WS" "$C" "$base" "$MS_DIR/chunks" "$sid" "$(date -u -d "@$obs" +%Y-%m-%dT%H:%M:%SZ)" "$expect") ||
++      { log "main index: the sync could not be planned in time"; return 1; }
++    [[ $n =~ ^[1-9][0-9]{0,5}$ && $(find "$MS_DIR/chunks" -maxdepth 1 -name '*.json' | wc -l) == "$n" ]] ||
++      { log "main index: the plan is not readable: nothing sent"; return 1; }
++    for (( k = 1; k <= n; k++ )); do
++      f="$MS_DIR/chunks/$(printf '%04d' "$k").json"
++      ans=$(main_api "$f") || { log "main index: chunk $k of $n not answered: the sync stops there (taken over once stale)"; return 1; }
++      res=$(jq -r '.result // ""' <<< "$ans" 2> /dev/null)
++      [[ $res == ok ]] && continue
++      if [[ $res == base_mismatch && $k == 1 ]]; then log "main index: the site's record moved: read again"; continue 2; fi
++      log "main index: chunk $k of $n answered ${res:-nothing}"; return 1
++    done
++    log "main index: ${C:0:12} ($([[ $base == - ]] && echo "full load" || echo "from ${base:0:12}"), $n call(s))"
++    return 0
++  done
++  log "main index: the site's record moved three times meanwhile; next run"; return 1
++}
++main_sync_run() { local rc; main_sync "$@"; rc=$?; rm -rf "$MS_DIR"; return $rc; }
++if [[ ${1:-} == --main-sync ]]; then
++  [[ ${SITE_MAIN_SYNC:-1} != 0 ]] || exit 0
++  b=${SITE_MAIN_SYNC_FULL_SECONDS:-1500}; [[ $b =~ ^[0-9]+$ ]] || b=1500
++  ms_end=$(( $(date +%s) + b ))
++  d=${SITE_DEADLINE:-0}; [[ $d =~ ^[0-9]+$ ]] || d=0
++  (( d == 0 || d >= ms_end )) || ms_end=$d
++  main_sync_run full; exit 0
++fi
++
+ # --- credit (both modes) ---------------------------------------------------------------------------------------------
+ # held_due <landed commit> <path>: 0 and the due epoch when the file's statement (or reduction) reached main less than
+ # HOLD_HOURS before that commit (its own or earlier, any path); 1 when not held. Scans cached per commit.
+@@ -181,6 +324,11 @@ renewal_stop() {
+   rm -f "$BC/renewal.pid"
+ }
+ time_left "$check_max" || { log "the run's deadline is too near for a claim's checks: nothing claimed"; exit 0; }
++if [[ ${SITE_MAIN_SYNC:-1} != 0 ]]; then   # the site's index of main (above): a delta, before the claim, in its budget
++  b=${SITE_MAIN_SYNC_SECONDS:-60}; [[ $b =~ ^[0-9]+$ ]] || b=60
++  if (( b > 0 )) && time_left $(( check_max + b )); then ms_end=$(( $(date +%s) + b )); main_sync_run delta || true
++  else log "main index: no time for a sync before this claim's checks"; fi
++fi
+ rm -f "$BC/renewal.stop"
+ trap renewal_stop EXIT
+ ( main_pid=$$; ( trap 'kill "$s" 2>/dev/null; exit 0' TERM
