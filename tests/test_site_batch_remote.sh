@@ -9,7 +9,7 @@
 # phases, catalogue and local prerequisites, chains. Round 2 (22-36): one case per finding A-O. Round 3 (37-45): one
 # case per behavioural fix (findings 1-5, 7, 8). Round 4 (46-52): findings 1-7. Round 5 (53-61): one case per
 # behavioural fix (two majors, the nits). Round 6 (62-63). After round 7 (64-66): the follow-up minors and nit. Rebased on site-second-try 68e6418 (67-68):
-# runner failures on the server (runnerFault, at most SITE_RUNNER_FAULTS) and slowPassed.
+# runner failures on the server (runnerFault, at most SITE_RUNNER_FAULTS) and slowPassed. Rebased on main (70): timing logs.
 # Without SITE_REMOTE_WAVES nothing changes: tests/test_site_batch.sh. Run: bash tests/test_site_batch_remote.sh
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -892,6 +892,26 @@ setup; printf '%s\n' "692 statements/p1.lean alice fine-p1" "693 statements/p2.l
 SITE_SECOND_TRY=0 SITE_REMOTE_ACCEPT=land SITE_PUSH_MAX=0 run || fail "second try off, passed: $(tail -5 "$fx/err")"
 [[ $(reported 692) == defer* && $(flags 692) == slowPassed && $(reported 693) == defer* && $(flags 693) == slowPassed && $(posts) == 0 ]] ||
   fail "second try off, passed: $(reported 692) [$(flags 692)] / $(reported 693) [$(flags 693)], posts $(posts)"
+
+# --- rebased on main (shared open-batch map, lane groups, timing logs) ---------------------------------------------------
+# 70. Timing logs: each verdict from the checking server is followed by the times of its check there, as a check here
+# is by its `check times:` line (tools/site_batch.sh log_times): the result's own `check times:` line when its log has
+# one, else its elapsed_ms; neither, no line. A file the server accepts and that is then checked here (check mode) gets
+# both lines: the server's and the local check's.
+setup
+printf '%s\n' "701 statements/t1.lean alice fine-t1-timesline" "702 statements/t2.lean bob fine-t2" "703 statements/t3.lean carol fine-t3-notimes" | claim
+SITE_REMOTE_ACCEPT=land run || fail "times: $(tail -5 "$fx/err")"
+[[ $(reported 701) == landed* && $(reported 702) == landed* && $(reported 703) == landed* ]] || fail "times: $(reported 701) / $(reported 702) / $(reported 703)"
+grep -qxE '[0-9:]{8} statements/t1\.lean \(receipt 701\) times: checking server: wall 12s cpu 10s mem 812M build 3s lean 8s' "$fx/err" &&
+  grep -qE 'statements/t2\.lean \(receipt 702\) times: checking server: elapsed 4\.321 s$' "$fx/err" &&
+  ! grep -qE 'statements/t3\.lean \(receipt 703\) times:' "$fx/err" || fail "times: $(grep ' times: ' "$fx/err")"
+setup; printf '%s\n' "check times: wall 2s cpu 1s mem 100M" > "$fx/times"
+sed -i 's|^echo .{"verdict":"accepted","reason":"official"}.$|cat "'"$fx"'/times" >\&2; &|' "$fx/check.sh"
+echo "704 statements/t4.lean alice fine-t4" | claim
+SITE_PUSH_MAX=0 run || fail "times, check: $(tail -5 "$fx/err")"
+grep -qE 'statements/t4\.lean \(receipt 704\) times: checking server: elapsed 4\.321 s$' "$fx/err" &&
+  grep -qE 'statements/t4\.lean \(receipt 704\) times: wall 2s cpu 1s mem 100M$' "$fx/err" || fail "times, check: $(grep ' times: ' "$fx/err")"
+sed -i 's|^cat "'"$fx"'/times" >&2; ||' "$fx/check.sh"
 
 echo
 if (( FAILS == 0 )); then echo "site batch remote: all checks passed"; else echo "site batch remote: $FAILS FAILED"; exit 1; fi

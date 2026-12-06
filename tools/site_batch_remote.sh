@@ -497,6 +497,20 @@ r_parity() {
 # (env_pinned: true). Without it an accept never lands (checked here). A rejection (or a counted Lean timeout) needs
 # no pin: it is final under the env and prerequisite rules in both modes, as check mode has always taken it
 r_pinned() { jq -e '.env_pinned == true' "$BC/v.$1.json" > /dev/null 2>&1; }
+# r_times <index>: what the file's check on the server cost, next to its verdict, as tools/site_batch.sh log_times does
+# for a check here: the last `check times:` line in the result's log (the server runs the commit's own
+# tools/batch_check.sh, whose check_times prints it), else the result's elapsed_ms; neither: no line. Printable ASCII,
+# 300 characters at most (the server's text)
+r_times() {
+  local f="$BC/v.$1.json" t
+  t=$(jq -r '.log // "" | strings' "$f" 2>/dev/null | grep -a '^check times: ' | tail -n 1 | tr -cd ' -~' | cut -c1-300)
+  if [[ -n ${t#check times: } && $t == "check times: "* ]]; then t="checking server: ${t#check times: }"
+  else
+    t=$(jq -r '.elapsed_ms // empty | numbers | floor' "$f" 2>/dev/null)
+    [[ $t =~ ^[0-9]{1,10}$ ]] && t="checking server: elapsed $(( 10#$t / 1000 )).$(printf '%03d' $(( 10#$t % 1000 ))) s" || t=""
+  fi
+  [[ -z $t ]] || log "${PATHS[$1]} (receipt ${SEQ[$1]}) times: $t"
+}
 # r_verdict <index>: the server's result ($BC/v.<index>.json) as this claim's verdict (or LOCAL: checked here)
 r_verdict() {
   local i=$1 f="$BC/v.$1.json" v reason to ph ec err rc tos lean
@@ -505,7 +519,7 @@ r_verdict() {
   to=$(jq -r '.timed_out == true' "$f" 2>/dev/null)
   ph=$(jq -r '.timeout_phase // "job" | tostring' "$f" 2>/dev/null)
   ec=$(jq -r '.env_commit // ""' "$f" 2>/dev/null)
-  log "${PATHS[$i]} (receipt ${SEQ[$i]}): checking server: $v $reason (attempt $(jq -r '.attempt // "?"' "$f" 2>/dev/null), env ${ec:0:12})"
+  log "${PATHS[$i]} (receipt ${SEQ[$i]}): checking server: $v $reason (attempt $(jq -r '.attempt // "?"' "$f" 2>/dev/null), env ${ec:0:12})"; r_times "$i"
   tos=$(jq -r '.timeout_s // 0 | numbers | floor' "$f" 2>/dev/null); [[ $tos =~ ^[0-9]{1,7}$ ]] || tos=0
   # (a Lean timeout that counts as the author's: Lean had (nearly) the whole try; the second-try rule below)
   lean=0

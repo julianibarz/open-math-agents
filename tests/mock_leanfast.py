@@ -24,7 +24,8 @@ slowbuild -> fault timed_out in phase build, flaky -> fault, lintbad -> fault "l
 the parity fields, sorrywarn -> accepted with a sorry warning in its log, silent -> accepted but no job event (only GET
 /v1/batches/{id} has it), slowcut -> fault timed_out in phase lean with Lean's limit cut to 900 s (the build used the
 rest), noverdict -> a failed job whose result has no verdict (cancelled), toobig -> the whole POST refused with 413,
-unpinned -> without env_pinned, anything else accepted with checks and parity "reviewed". Logs (JSON lines): posts.log
+unpinned -> without env_pinned, anything else accepted with checks and parity "reviewed". Every result has elapsed_ms
+4321 (notimes -> none); timesline -> a `check times:` line in its log. Logs (JSON lines): posts.log
 (each POST's fields, files without content but with the git blob id of the content received), calls.log (method, path and time of every request)."""
 import hashlib, hmac, json, os, subprocess, sys, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -76,6 +77,10 @@ def queued_now():
 
 def result(content, commit, path):
     r = result0(content, commit, path)
+    if "timesline" in content:   # the commit's own tools/batch_check.sh's check_times line, in the result's log
+        r["log"] = r.get("log", "") + "check times: wall 12s cpu 10s mem 812M build 3s lean 8s\n"
+    if "notimes" not in content:
+        r.setdefault("elapsed_ms", 4321)
     if read("unpinned", None) is None and "unpinned" not in content:
         r["env_pinned"] = True
     return r
