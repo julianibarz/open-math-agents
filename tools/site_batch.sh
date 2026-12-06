@@ -576,8 +576,9 @@ pg_len() {
   local b=$1 n=$2 f="$PG_DIR/blob.$1" s m
   if [[ ! -f $f.len ]]; then
     s=$(ms_secs 30) || return 1
-    timeout -k 2 "$s" "${G[@]}" cat-file blob "$b" > "$f" 2> /dev/null || return 1   # (a blob-less clone fetches it)
-    [[ $(timeout -k 2 "$s" "${G[@]}" hash-object --no-filters -t blob "$f" 2> /dev/null) == "$b" ]] || return 1   # (read whole)
+    # (each in a process group of its own, stopped whole at its time: run_grp, as every bounded git call of the job)
+    run_grp "$s" 2 "${G[@]}" cat-file blob "$b" > "$f" 2> /dev/null || return 1   # (a blob-less clone fetches it)
+    [[ $(run_grp "$s" 2 "${G[@]}" hash-object --no-filters -t blob "$f" 2> /dev/null) == "$b" ]] || return 1   # (read whole)
     python3 -I "$ROOT/tools/prooflen.py" "$f" > "$f.len.tmp" 2> /dev/null && mv "$f.len.tmp" "$f.len" || return 1
   fi
   m=$(cat "$f.len"); [[ $m =~ ^[0-9]+$ ]] || return 1
