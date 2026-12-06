@@ -5,8 +5,11 @@ main.json and main_files.json (the index of main: its record and the files on ma
 lib/submitstore.ts keeps them, main_state listing the proofs of unknown normLen as unknownLens, main_sync calls logged to
 main_sync.log and their bodies to main_sync.bodies; main_state_error: main_state answers 503; main_drop_answer: the chunk
 of that seq is applied and answered 500, once; main_state_delay: main_state answers after that many seconds; GET /oidc:
-a token endpoint, token_slow "<n> <seconds>": the calls after the first n answered that late), claim.json (the files of the next claim, served once), owed.json (the sweep's files), earliest.json; every request is
-logged to requests.log, reports to reports.log, credit states to credits.log, ledger calls to verdicts.log (JSON lines)."""
+a token endpoint, token_slow "<n> <seconds>": the calls after the first n answered that late), claim.json (the files of
+the next claim, served once), notrecorded (receipt numbers a report answers ok: false for, once), omitrows (receipt
+numbers a report's answer leaves out of its results, not recorded, once), renewslow (seconds the next renewal takes,
+once; this server answers one request at a time), owed.json (the sweep's files), earliest.json; every request is logged
+to requests.log, reports to reports.log, credit states to credits.log, ledger calls to verdicts.log (JSON lines)."""
 import json, os, sys, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -57,7 +60,9 @@ class H(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         n = int(self.headers.get("Content-Length") or 0)
         b = json.loads(self.rfile.read(n) or b"{}")
-        log("requests.log", {"method": "POST", "path": u.path, "action": b.get("action"), "oidc": b.get("oidc"), **({"main": b["main"]} if "main" in b else {})})
+        log("requests.log", {"method": "POST", "path": u.path, "action": b.get("action"), "oidc": b.get("oidc"), "n": b.get("n"),
+                                 "results": len(b["results"]) if isinstance(b.get("results"), list) else None, "t": time.time(),
+                                 **({"main": b["main"]} if "main" in b else {})})
         if b.get("oidc") != "test-oidc": return self.send(401, {"error": "unauthorized"})
         if u.path == "/api/verdict":
             log("verdicts.log", {"receipt": b.get("receipt"), "mergeSha": b.get("mergeSha"), "status": b.get("status")})
@@ -73,11 +78,19 @@ class H(BaseHTTPRequestHandler):
                 with open(os.path.join(D, "held.json"), "w") as f: json.dump([x["seq"] for x in files], f)
             return self.send(200, {"live": True, "claim": b.get("claim"), "files": files})
         if a == "renew":   # "lapsed" in the state directory: the claim holds nothing any more
+            slow = read("renewslow", "").strip()   # renewslow: seconds the next renewal takes (once)
+            if slow:
+                os.remove(os.path.join(D, "renewslow")); time.sleep(float(slow))
             held = [] if os.path.exists(os.path.join(D, "lapsed")) else json.loads(read("held.json", "[]"))
             return self.send(200, {"ok": True, "held": held})
-        if a == "report":
-            for r in b.get("results", []): log("reports.log", dict(r, claim=b.get("claim")))
-            return self.send(200, {"ok": True, "results": [{"seq": r["seq"], "ok": True} for r in b.get("results", [])]})
+        if a == "report":   # notrecorded (optional): receipt numbers answered ok: false, once (the file is then removed)
+            bad = read("notrecorded", "").split()
+            if bad: os.remove(os.path.join(D, "notrecorded"))
+            omit = read("omitrows", "").split()
+            if omit: os.remove(os.path.join(D, "omitrows"))
+            for r in b.get("results", []):
+                if str(r["seq"]) not in bad + omit: log("reports.log", dict(r, claim=b.get("claim")))
+            return self.send(200, {"ok": True, "results": [{"seq": r["seq"], "ok": str(r["seq"]) not in bad} for r in b.get("results", []) if str(r["seq"]) not in omit]})
         if a == "credit":
             for r in b.get("results", []): log("credits.log", r)
             return self.send(200, {"ok": True, "updated": len(b.get("results", []))})
