@@ -711,3 +711,22 @@ New branch `site-ordered-dispatch-r` = origin/site-second-try (68e6418) + the te
 - `tests/test_site_lane.sh`, `tests/test_batch_pr.sh`: all checks pass. `tests/test_leanfast_sign.py`: sign ok, events ok, nonce ok.
 - `bash -n` is clean. `shellcheck -S warning`: `tools/site_batch.sh` has the same 9 findings as 68e6418, message for message; `tools/site_batch_remote.sh` and the remote test are clean.
 - `tests/mock_site.py` needs no change: it logs reported rows as sent (the flags included), and the claim's `runnerFaults` comes from the test's fixtures, as `slow` and `attempts` do.
+
+## Rebase on 63bac52
+
+site-second-try (PR #202396) moved from 68e6418 to 63bac52 (review 7). What changed there: the `report` defer statements in `lib/submitstore.ts` bind contiguously (`?1` seq, `?2` claim, `?3` the time) and both `INSERT`s into `sub_slow` list `seq, n, f, at`; `tools/site_batch.sh` sets `PASSED` (so `slowPassed`) whenever a file with counts passes, matched as digits, no longer only when `second_try_ok`, so counts kept from before never outlive a pass even with `SITE_SECOND_TRY=0`; `SITE_RUNNER_FAULTS` is read as decimal (`08` is eight, not a bad octal); comments and tests (`tests/submit.test.mjs`, `tests/test_site_batch.sh` cases 168-173).
+
+New branch `site-ordered-dispatch-r2` = origin/site-second-try (63bac52) + the eleven commits of `site-ordered-dispatch-r` (68e6418..63630057d), rebased, + one commit to align with the base (head 0e755111d). `site-ordered-dispatch-r` is left at 63630057d. Patch: `site-ordered-dispatch-r2.patch` (`git diff origin/site-second-try HEAD`).
+
+**Conflicts.** None. 63bac52 touches `lib/submitstore.ts`, `app/api/queue/route.ts` (a comment), `tests/submit.test.mjs`, `tests/test_site_batch.sh` and three spots of `tools/site_batch.sh` (the second-try comment, `runner_max`, the `PASSED` line in `run_phases`), none of which our commits change.
+
+**Aligned with the base.**
+- `PASSED` on the remote path (`r_verdict`, an accept the claim takes): was `(( SLOW[i] > 0 || RUNF[i] > 0 ))`, now the base's test, `[[ ${SLOW[$i]} =~ ^[1-9][0-9]*$ || ${RUNF[$i]} =~ ^[1-9][0-9]*$ ]]`, so the two paths decide `slowPassed` by the same rule and nothing the site sent is evaluated arithmetically. The remote path runs only with `second_try_ok` (a claim without numeric counts, or with `SITE_SECOND_TRY=0`, is checked on the runner, where the base's own line sets `PASSED`), so this changes no outcome today; it keeps the rule in one shape if that gate moves.
+- `runner_max`: the remote path's `r_runner` uses `tools/site_batch.sh`'s `runner_max`, now decimal; no change needed beyond a test.
+- `lib/submitstore.ts`: our branch does not touch it; `tests/mock_site.py` logs reported rows as sent and needs no change for the bind order.
+
+**Tests and checks.**
+- `tests/test_site_batch_remote.sh`: 266 checks (262 + 4, new case 69), all pass (about 22 min). Case 69: `SITE_RUNNER_FAULTS=08` with a file at 3 runner failures goes back with `runnerFault` ("4 of 8") instead of being checked here; `SITE_SECOND_TRY=0` with `slow` 1 and `runnerFaults` 2 given: no POST, the claim is checked on the runner, both files pass and, not pushed, report `slowPassed`.
+- `tests/test_site_batch.sh`: everything passes except the two "tree-less sweep" checks (git 2.43 lazy fetch). 63bac52 itself, run in a separate worktree, fails the same 2; its new cases 168-173 pass on the rebased branch.
+- `tests/test_site_lane.sh`, `tests/test_batch_pr.sh`: all checks pass. `tests/test_leanfast_sign.py`: sign ok, events ok, nonce ok.
+- `bash -n` is clean. `shellcheck -S warning`: `tools/site_batch.sh` has 9 findings, the same 9 as 63bac52; `tests/test_site_batch.sh` 2, the same as 63bac52; `tools/site_batch_remote.sh` and the remote test are clean.

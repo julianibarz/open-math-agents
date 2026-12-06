@@ -544,10 +544,11 @@ r_verdict() {
     rejected)
       err=$(jq -r '.log // ""' "$f" 2>/dev/null | grep -m1 -E ':[0-9]+:[0-9]+: error' | cut -c1-200)
       VERDICT[$i]=rejected; REASON[$i]=$(printf '%s' "${reason:-Lean error}${err:+: $err}" | tr '\n' ' ' | cut -c1-300) ;;
-    accepted)   # (landable: above; a file owed a second try, or with runner failures, that passed: slowPassed if it
-      # goes back for another reason (a refused push, its prerequisite went back), as tools/site_batch.sh)
+    accepted)   # (landable: above; a file with counts (slow or runnerFaults) that passed: slowPassed if it goes back
+      # for another reason (a refused push, its prerequisite went back), whenever the claim gave the counts as numbers,
+      # as tools/site_batch.sh (63bac52: not tied to second_try_ok, so counts never outlive a pass))
       VERDICT[$i]=accepted; REASON[$i]=""; ENVC[$i]=$ec
-      if (( SLOW[i] > 0 || RUNF[i] > 0 )); then PASSED[$i]=1; fi ;;
+      if [[ ${SLOW[$i]} =~ ^[1-9][0-9]*$ || ${RUNF[$i]} =~ ^[1-9][0-9]*$ ]]; then PASSED[$i]=1; fi ;;
     *)
       if (( lean )); then
         # (the second-try rule, as a timeout here: only when Lean itself had (nearly) the whole try)
