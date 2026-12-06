@@ -6,13 +6,17 @@ signature is refused with 401, as lts-api's seen_sigs). State in $MOCK_LF: limit
 POST that would queue more is refused with 429, as lts-api), room (the capacity's room; default limit minus the jobs
 still queued), rooms (one room per line, each used by one capacity call before the default), full (429 for every POST
 while it exists; "n" in it: only the next n POSTs; fullskip n: the next n POSTs pass before it applies), down (every POST answers 503), auth401 (n: the next n signed
-requests get 401), gone (every events request answers 404), deletefail (every DELETE answers 500), env (the env_commit
-to answer with, default the oma_commit sent), delay (seconds before a "straggler" file's result, default 6), onpost (a bash command run once, at the next POST).
+requests get 401), gone (every events request answers 404), deletefail (every DELETE answers 500; "n" in it: only the
+next n), delete404 (every DELETE answers 404), renewslow (seconds every renew takes), postdelay (seconds every POST
+takes), env (the env_commit to answer with, default the oma_commit sent), delay (seconds before a "straggler" file's
+result, default 6), onpost (a bash command run once, at the next POST).
 Verdicts by content: rejectme -> rejected (a Lean error line in the log), slowpoke -> fault timed_out in phase lean,
 slowbuild -> fault timed_out in phase build, flaky -> fault, lintbad -> fault "lint: ...", noparity -> accepted without
 the parity fields, sorrywarn -> accepted with a sorry warning in its log, silent -> accepted but no job event (only GET
-/v1/batches/{id} has it), anything else accepted with checks and parity "reviewed". Logs (JSON lines): posts.log (each
-POST's fields, files without content), calls.log (method and path of every request)."""
+/v1/batches/{id} has it), slowcut -> fault timed_out in phase lean with Lean's limit cut to 900 s (the build used the
+rest), noverdict -> a failed job whose result has no verdict (cancelled), toobig -> the whole POST refused with 413,
+anything else accepted with checks and parity "reviewed". Logs (JSON lines): posts.log (each POST's fields, files without
+content), calls.log (method, path and time of every request)."""
 import hashlib, hmac, json, os, subprocess, sys, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -62,6 +66,10 @@ def result(content, commit, path):
         return {"verdict": "rejected", "reason": "Lean error", "log": "Main.lean:3:1: error: unknown identifier 'foo'\n", "env_commit": env}
     if "slowpoke" in content:
         return {"verdict": "fault", "reason": "timeout: Lean over 1780 s", "timed_out": True, "timeout_s": 1780, "timeout_phase": "lean", "env_commit": env}
+    if "slowcut" in content:
+        return {"verdict": "fault", "reason": "timeout: Lean over 900 s", "timed_out": True, "timeout_s": 900, "timeout_phase": "lean", "env_commit": env}
+    if "noverdict" in content:
+        return {"reason": "cancelled", "env_commit": env}
     if "slowbuild" in content:
         return {"verdict": "fault", "reason": "timeout: waited over 1500 s for the module build lock", "timed_out": True, "timeout_s": 1500, "timeout_phase": "build", "env_commit": env}
     if "flaky" in content:
@@ -89,7 +97,10 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(b)))
         self.end_headers()
-        self.wfile.write(b)
+        try:
+            self.wfile.write(b)
+        except (BrokenPipeError, ConnectionResetError):  # (the client gave up: a renew cut at its timeout)
+            pass
 
     def auth(self, body):
         ts, sig = self.headers.get("X-LF-Timestamp", ""), self.headers.get("X-LF-Signature", "")
@@ -101,7 +112,7 @@ class H(BaseHTTPRequestHandler):
                 ok, replay = False, True
             SEEN.add(sig)
         forced = ok and take("auth401")
-        log("calls.log", {"method": self.command, "path": self.path, "auth": ok and not forced, "replay": replay, "forced401": forced})
+        log("calls.log", {"method": self.command, "path": self.path, "auth": ok and not forced, "replay": replay, "forced401": forced, "t": time.time()})
         if not ok or forced:
             self.send(401, {"error": "signature already used" if replay else "bad signature"})
             return False
@@ -171,11 +182,15 @@ class H(BaseHTTPRequestHandler):
             return
         u = urllib.parse.urlparse(self.path)
         if u.path.endswith("/renew"):
+            time.sleep(float(read("renewslow", "0") or 0))
             return self.send(200, {"batch_id": u.path.split("/")[3], "lease_until": int(time.time()) + 900})
         if u.path != "/v1/batches":
             return self.send(404, {"error": "mock: unknown path"})
         b = json.loads(raw)
         log("posts.log", {k: v for k, v in b.items() if k != "files"} | {"files": [{k: v for k, v in f.items() if k != "content"} for f in b["files"]]})
+        time.sleep(float(read("postdelay", "0") or 0))
+        if any("toobig" in f.get("content", "") for f in b["files"]):
+            return self.send(413, {"error": "payload too large"})
         hook = read("onpost", None)
         if hook is not None:   # a test's hook, run once at the next POST (e.g. main moves while the files are checked)
             os.remove(os.path.join(D, "onpost"))
@@ -199,6 +214,8 @@ class H(BaseHTTPRequestHandler):
             jobs = [{"job_id": "j_%s_%d" % (bid, n), "id": f.get("id"), "path": f["path"], "seq": None,
                      "ready": time.time() + (delay if "straggler" in f["content"] else 0.2), "silent": "silent" in f["content"],
                      "result": result(f["content"], b.get("oma_commit", ""), f["path"])} for n, f in enumerate(b["files"])]
+            for j in jobs:
+                j["result"].setdefault("verdict", None)
             BATCHES[bid] = {"id": bid, "jobs": jobs}
             if cb:
                 BY_CLIENT[cb] = bid
@@ -207,7 +224,9 @@ class H(BaseHTTPRequestHandler):
     def do_DELETE(self):
         if not self.auth(b""):
             return
-        if read("deletefail", None) is not None:
+        if read("delete404", None) is not None:
+            return self.send(404, {"error": "no such batch"})
+        if take("deletefail"):
             return self.send(500, {"error": "mock: delete failed"})
         return self.send(202, {"cancelled": True})
 
