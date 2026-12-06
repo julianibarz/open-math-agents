@@ -719,7 +719,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     // others; the first one always (the door keeps a submission within a claim's limits), within the shares
     // (CLAIM_SHARE, CLAIM_STARVE_HOURS, above). Each submission is claimed by one statement, so two
     // jobs never split one.
-    for (let round = 0; round < 3 && got < n; round++) {
+    let capOff = false;   // (a fill round: below)
+    for (let round = 0; round < 6 && got < n; round++) {
       // The window: the 200 first in turns (penalized handles last); and, outside it, at most one more row only the
       // starvation guard may take (guard_only): the oldest overdue starved submission (first keep
       // CLAIM_STARVE_OVERDUE_HOURS old; a non-penalized handle's first), so the guard reaches it however many others wait
@@ -757,7 +758,10 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         fits(g) && !(Number(g.failed) && cleanWaits && refusedTaken + Number(g.files) > cap);
       const authors = new Set(live.filter(canTake).map((g) => String(g.handle).toLowerCase()));
       // one author's share: CLAIM_SHARE, or an equal split when fewer authors wait (two: half each), so the claim fills
-      const authorCap = Math.max(cap, Math.ceil(n / Math.max(authors.size, 1)));
+      // (a fill round, after a round the cap held back and left the claim short: no author's share, so the room left goes
+      // to whoever can take it, in turns; else a cap below the others' submissions leaves claims mostly empty)
+      const authorCap = capOff ? n : Math.max(cap, Math.ceil(n / Math.max(authors.size, 1)));
+      let capHeld = false;
       const freshSince = Math.min(...live.filter((g) => !Number(g.ever)).map((g) => Date.parse(g.received)), Infinity);
       // the starvation guard (CLAIM_STARVE_*, above), only for a claim that has taken nothing yet (so its slot is never
       // spent on a submission that cannot be first): the oldest starved submission (ever kept; a penalized handle's
@@ -778,7 +782,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         if (othersWait && Number(g.penalized) && !starved) continue;   // at the back (above)
         const first = (got === 0 && !Number(g.ever) && Date.parse(g.received) <= waited) || (starved && got === 0) || alone;
         if (failed && cleanWaits && refusedTaken + Number(g.files) > cap && !first) continue;   // the refused, together
-        if (authors.size > 1 && mine > authorCap && !first) continue;   // one author
+        if (authors.size > 1 && mine > authorCap && !first) { if (got + Number(g.files) <= n && bytes + Number(g.size) <= maxBytes) capHeld = true; continue; }   // one author
         // (one that does not fit is passed over, not the end of the claim: in turns, the next handle's may fit)
         if (got > 0 && (got + Number(g.files) > n || bytes + Number(g.size) > maxBytes)) continue;
         const took = changes(await holding((hd) => this.db.prepare(
@@ -795,7 +799,9 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         if (starved && !took && slot !== null) await this.starveRefund(slot);   // the slot is spent only on a claim that took it
         if (alone && took) { solo = true; break; }   // nothing else in this claim
       }
-      if (!progressed || solo) break;
+      if (solo) break;
+      if (!progressed && !(capHeld && !capOff)) break;
+      if (capHeld && got < n) capOff = true;
     }
     if (got) await record();
     return this.withGroups((await held()).results.map(toQueueFile));

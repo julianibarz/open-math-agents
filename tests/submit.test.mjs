@@ -1557,6 +1557,39 @@ test("the queue: the shares count only what can still be taken: a lone or over-t
   assert.deepEqual([by("r9c"), by("r9d"), by("r9e")], [c.length, 0, e.length]);
 });
 
+test("the queue: a share cap below the others' submissions leaves no claim mostly empty: a fill round gives the room left (round 10 of #202397)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const multi = async (s, handle, k, tag, at) => {
+    const files = {};
+    for (let j = 0; j < k; j++) files[`statements/${tag}${j}.lean`] = `${tag} ${j}`;
+    const t = await acceptSubmission(s, lookup, await body(handle, files, OTHER.key), at, { live: true });
+    assert.ok(t.ok, JSON.stringify(t));
+  };
+  for (const h of ["f1a", "f1b", "f1c", "f1d"]) keysOf[h] = OTHER.pub;
+  {
+    // Codex: n = 60, one handle's 260 older one-file submissions, two fresh 21-file ones (not "first" yet): the cap (20) holds
+    // the bulk handle and is under the others' submissions; before, the claim stopped at 20
+    const db = new sqlite.DatabaseSync(":memory:");
+    const s = new D1SubmitStore(d1(db));
+    const t0 = new Date(), H = (h) => new Date(t0.getTime() + h * 3600_000).toISOString();
+    await bulk(db, s, "f1a", 260, H(-9), "fa");
+    await multi(s, "f1b", 21, "fb", new Date(t0.getTime() - 600_000));
+    await multi(s, "f1c", 21, "fc", new Date(t0.getTime() - 600_000));
+    const got = await s.claim(60, 8e6, "claimf1a", 3600, t0, FAR);
+    assert.equal(got.length, 60, JSON.stringify(got.map((f) => f.handle)));
+    assert.ok(got.some((f) => f.handle === "f1b"));
+  }
+  {
+    // Antigravity: n = 100, 100 one-file submissions and three fresh 26-file ones (cap 25): 100, not 25
+    const db = new sqlite.DatabaseSync(":memory:");
+    const s = new D1SubmitStore(d1(db));
+    const t0 = new Date(), H = (h) => new Date(t0.getTime() + h * 3600_000).toISOString();
+    await bulk(db, s, "f1a", 100, H(-9), "ga");
+    for (const h of ["f1b", "f1c", "f1d"]) await multi(s, h, 26, `g${h}`, new Date(t0.getTime() - 600_000));
+    const got = await s.claim(100, 8e6, "claimf1b", 3600, t0, FAR);
+    assert.equal(got.length, 100, JSON.stringify(got.map((f) => f.handle)));
+  }
+});
+
 // --- door storage: what a submission may add is reserved before anything is written; files only with their receipts ----
 const count = (db, sql, ...a) => Number(db.prepare(sql).get(...a).n);
 const seedHour = (db, handle, n, at = new Date().toISOString()) => {
