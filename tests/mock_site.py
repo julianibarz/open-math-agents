@@ -2,9 +2,9 @@
 """A stand-in for the site's queue (app/api/queue), its list of open pull requests (/api/pending?view=earliest) and its
 ledger (/api/verdict), for testing tools/site_batch.sh. State in the directory $MOCK_SITE: live ("true"/"false"),
 claim.json (the files of the next claim, served once), notrecorded (receipt numbers a report answers ok: false for,
-once), owed.json (the sweep's files), earliest.json; every request is
-logged to requests.log, reports to reports.log, credit states to credits.log, ledger calls to verdicts.log (JSON lines)."""
-import json, os, sys, urllib.parse
+once), omitrows (receipt numbers a report's answer leaves out of its results, not recorded, once), owed.json (the
+sweep's files), earliest.json; every request is logged to requests.log, reports to reports.log, credit states to credits.log, ledger calls to verdicts.log (JSON lines)."""
+import json, os, sys, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 D = os.environ["MOCK_SITE"]
@@ -36,7 +36,7 @@ class H(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         b = json.loads(self.rfile.read(n) or b"{}")
         log("requests.log", {"method": "POST", "path": u.path, "action": b.get("action"), "oidc": b.get("oidc"), "n": b.get("n"),
-                                 "results": len(b["results"]) if isinstance(b.get("results"), list) else None})
+                                 "results": len(b["results"]) if isinstance(b.get("results"), list) else None, "t": time.time()})
         if b.get("oidc") != "test-oidc": return self.send(401, {"error": "unauthorized"})
         if u.path == "/api/verdict":
             log("verdicts.log", {"receipt": b.get("receipt"), "mergeSha": b.get("mergeSha"), "status": b.get("status")})
@@ -57,9 +57,11 @@ class H(BaseHTTPRequestHandler):
         if a == "report":   # notrecorded (optional): receipt numbers answered ok: false, once (the file is then removed)
             bad = read("notrecorded", "").split()
             if bad: os.remove(os.path.join(D, "notrecorded"))
+            omit = read("omitrows", "").split()
+            if omit: os.remove(os.path.join(D, "omitrows"))
             for r in b.get("results", []):
-                if str(r["seq"]) not in bad: log("reports.log", dict(r, claim=b.get("claim")))
-            return self.send(200, {"ok": True, "results": [{"seq": r["seq"], "ok": str(r["seq"]) not in bad} for r in b.get("results", [])]})
+                if str(r["seq"]) not in bad + omit: log("reports.log", dict(r, claim=b.get("claim")))
+            return self.send(200, {"ok": True, "results": [{"seq": r["seq"], "ok": str(r["seq"]) not in bad} for r in b.get("results", []) if str(r["seq"]) not in omit]})
         if a == "credit":
             for r in b.get("results", []): log("credits.log", r)
             return self.send(200, {"ok": True, "updated": len(b.get("results", []))})
