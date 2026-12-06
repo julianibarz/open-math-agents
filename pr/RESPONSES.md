@@ -289,3 +289,94 @@ errors and answers status 0 with the reason (L:138-147); `r_post` resets the liv
 - `tests/test_site_lane.sh`, `tests/test_batch_pr.sh`: all passed. `tests/test_leanfast_sign.py`: sign, events, nonce ok.
 - `bash -n`: clean. `shellcheck -S warning`: `tools/site_batch.sh` 8 findings, the same as b90113a (none new);
   `tools/site_batch_remote.sh` and the test: 0.
+
+## Round 3 (Codex, Antigravity: CHANGES, no blockers)
+
+R = `tools/site_batch_remote.sh`, S = `tools/site_batch.sh`, T = `tests/test_site_batch_remote.sh` (case numbers).
+Off mode (no `SITE_REMOTE_WAVES=1`) is unchanged: `renewal_stop` (S:175-184) now loops over the pid lines of
+`renewal.pid`, which holds the one pid it held before; T9 and `tests/test_site_batch.sh` cover it.
+
+**1. Unsent files at the end of the wait (both).** Fixed. The exit-time routing (R:571-597) now runs *before* `r_settle`,
+so dependents follow their prerequisite (checked here with a prerequisite checked here, back with one that went back,
+rejected with a rejected one), and covers both `wait` and `lost`:
+- sent, no verdict: `check` → checked here (as before); `land` → `r_infra` (as before);
+- never sent (`r_ready`), `wait` or `lost`: `check` → checked here (`LOCAL`, then `run_phases`: the official check, so
+  never worse than without the server); `land` → `r_infra` ("had no room for it within …" / "stopped answering before it
+  was sent": `block`, a week at most; `SITE_REMOTE_FAULT=local`: checked here). The unbounded `keep_place` is left only
+  for the deadline and a stopped landing.
+T37: (a) `check`, room 0 throughout: both files checked here and landed, no POST (b90113a+round 2: deferred a week);
+(b) `land` + `local`, room 0: the statement is checked here and its proof (waiting for it to land) follows it, both land
+(before: the proof was kept, "not checked in this run"); (c) `land`, a straggler in flight, the next part held by a
+429's Retry-After (120 s) while the events answer 503: after `SITE_REMOTE_LOST_SECONDS` the sent file and the two unsent
+ones go through `r_infra`, and the unsent one past its week is rejected "(waited a week)" (before: `keep_place`).
+
+**2. Timeout-derived rejections skipped the env rules (both).** Fixed. `r_verdict` (R:339-366) computes `lean` (a Lean
+timeout that counts: phase `lean`, not a lock wait, `timeout_s >= SITE_REMOTE_MIN_LEAN_S`) first, and applies `r_env_ok`
+to accepted, rejected *and* `lean`, and `r_ctx_rej` to rejected and `lean`, before `SLOWREP` (first timeout) or the
+second-try rejection. T38: a second-try timeout against an older env_commit → deferred "older main" (before: rejected);
+a first timeout whose statement at env_commit is not the one meant → deferred "a prerequisite … not the one this claim
+meant", not counted as slow (before: `slow: true`).
+
+**3. Minimum part above what can ever fit (both).** Fixed. `want` = min(files left, `SITE_REMOTE_MIN_PART`,
+`limit_queued_all` − this claim's files in flight, 1 at least) (R:213-217); a part never waits for room the server can
+never show while our own files hold it. (`want` above `room` still waits, which is the point of the minimum part; it is
+never above what can fit.) T39: limit 4, a straggler in flight, room 3, `MIN_PART` 8: the 3 files go at once (second
+POST < 5 s after the first; before: held ~8 s until the straggler ended).
+
+**4. Time budgets (both).** Fixed.
+- `r_nap` (R:480-491) is clamped to min(Retry-After or `SITE_REMOTE_ROOM_SECONDS`, the next wave, the end of the wait
+  `r_until` = start + `SITE_REMOTE_WAIT_MAX`, the deadline less the tail).
+- The loop (R:551-569) checks the deadline, `SITE_REMOTE_LOST_SECONDS` and `SITE_REMOTE_WAIT_MAX` at its top, before
+  `r_submit`; `r_submit` checks `r_until` and the silence again before every part (R:211-212), and `r_post` retries
+  only within `r_until` (R:181-182).
+- Every call to the server goes through `r_lf` (R:78-86): `timeout` at min(the step's own bound, the deadline, `r_until`
+  while waiting), 5 s at least; a call cut short is "no answer" (status 0). The fetch in `r_env_ok` is cut at 60 s
+  (R:273); the renewal calls at 15 s (S:241-247).
+T40: (a) room 0 with `SITE_REMOTE_ROOM_SECONDS=600`, `WAIT_MAX=3`: the run ends in seconds and the file is checked here
+(before: a 600 s nap); (b) a POST that takes 3 s ends the 2 s wait: no second or third part is sent, the three files are
+checked here (before: three POSTs). T45: a POST that hangs 30 s is cut at 5 s, not retried past the wait, the file
+deferred, exit 7, the run < 20 s.
+
+**5. Site renewal could starve server leases (Codex).** Fixed. Remote mode runs two background loops (S:226-251): the
+site's claim every `SITE_RENEW_SECONDS` (as off mode's loop), and the server batches every `lease_s / 3` from the start of
+the previous round, all open batches renewed in parallel, each cut at 15 s (< the 20 s minimum of `lease_s / 3`), batches
+in `remote.done` skipped. Neither loop waits on the other; `renewal_stop` kills both. T41: the site's renewal hangs 50 s
+(the mock site answers one request at a time) and every server renewal hangs 30 s: the open batch is still renewed in
+[+30, +50) and [+50, +72] s after the claim (before: nothing between ~+40 and ~+110, past a 60 s lease), and the site's
+claim is renewed within 72 s. T26 (round 2) still passes.
+
+**6. Mutable checked environment (Codex).** Rebuttal (site side) plus a documented server dependency. lts-check
+(`lts-api/deploy/lts-check`, lines 14 and 28-32) reads `ENV_COMMIT` once from `/srv/lts/fcmain/.oma-main` and re-reads
+it only after it ran `lts-fcsync` itself (`sync_main`, lines 91 and 179); the `lts-fcsync` timer can still refresh
+fcmain/omamain during a compile. Its results carry no other identity of the compiled tree: `lint_commit` is the same
+value ("kept for older callers; the same value as env_commit", line 167), `checksh_sha`/`parity` identify main's
+check.sh, not the modules compiled, and there is no sync generation or tree hash. So the site cannot pin what was
+compiled; it keeps the blob comparison against env_commit (`r_ctx_same` at landing, `r_ctx_rej` for rejections), which
+is exact whenever fcmain did not move mid-check; lts-check's own note (line 30) is that statements and reductions are
+add-only there, so a mid-compile refresh can only add modules. Server follow-up (PR-BODY "Known
+limits"): build each main into its own directory and flip a symlink, so env_commit is exactly what was compiled.
+
+**7. Exit 6 instead of 7 when nothing was checked for the server's or runner's sake (Antigravity).** Fixed. `r_backoff`
+is now also set by the round's deadline deferral (R:209, R:560), the deadline break (R:554) and a file that could not be
+read to send it (R:198-199); S:1152-1156 exits 7 when `REMOTE`, nothing checked and `r_backoff`. T42: a deadline too near
+to send anything → exit 7, no POST (before: 6); a file whose content cannot be written for the POST → exit 7 (before: 6).
+
+**8. Nits (Antigravity).**
+- cap after a single-file isolation: restored to 500 (R:253). T43: `[toobig, a, b, c]` → 4 POSTs (4, 2, 1 refused; then
+  the 3 in one), before 6.
+- shortest-proof rule on a reverted landing: handled. `r_ctx_rej` (R:301-319) also compares the file's *own* path at
+  env_commit with the commit it was sent on (`RBASE`); a difference (a landing, or a reverted landing, meanwhile: the
+  rule lts-check applies weighs the file against main's copy there) returns 4 → `r_infra`, checked again, never rejected.
+  T44: a proof rejected by a server whose env_commit added that proof path → deferred (before: rejected).
+- `remote.batches` rewrite: written to `remote.batches.tmp` and `mv`ed (R:520-522).
+- the container path in the test comment: removed (T, round-2 header).
+
+### Round 3 tests and checks
+
+- `tests/test_site_batch_remote.sh`: 183 checks (151 in round 2), all passed (T1-T45). Each round-3 case (T37-T45) was
+  also run against the round-2 head (01e2f2eea, with the new mocks): all nine cases fail there (18 failed checks).
+- `tests/test_site_batch.sh`: all pass except the same two "tree-less sweep" checks that fail at b90113a here (git 2.43,
+  lazy fetching). `tests/test_site_lane.sh`, `tests/test_batch_pr.sh`: all passed. `tests/test_leanfast_sign.py`: sign,
+  events, nonce ok.
+- `bash -n`: clean. `shellcheck -S warning`: `tools/site_batch.sh` 7 findings, all present at b90113a (b90113a has 8:
+  `MERGED` is now used through the sourced file); `tools/site_batch_remote.sh` and the test: 0.

@@ -33,10 +33,10 @@ index 2b9fba656..9519fec06 100644
        - name: Team board helpers (snippet rules, PLAN parsing, credit matching, suggestions)
 diff --git a/tests/mock_leanfast.py b/tests/mock_leanfast.py
 new file mode 100644
-index 000000000..2148bae9b
+index 000000000..0c018f2bb
 --- /dev/null
 +++ b/tests/mock_leanfast.py
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,238 @@
 +#!/usr/bin/env python3
 +"""A stand-in for the checking server's API (lts-api: /v1/capacity, POST /v1/batches, GET /v1/batches/{id}/events,
 +POST /v1/batches/{id}/renew, DELETE /v1/batches/{id}) for testing tools/site_batch.sh's remote path. Requests must carry
@@ -45,7 +45,8 @@ index 000000000..2148bae9b
 +POST that would queue more is refused with 429, as lts-api), room (the capacity's room; default limit minus the jobs
 +still queued), rooms (one room per line, each used by one capacity call before the default), full (429 for every POST
 +while it exists; "n" in it: only the next n POSTs; fullskip n: the next n POSTs pass before it applies), down (every POST answers 503), auth401 (n: the next n signed
-+requests get 401), gone (every events request answers 404), deletefail (every DELETE answers 500; "n" in it: only the
++requests get 401), gone (every events request answers 404), eventsdown (every events request answers 503),
++retryafter (the Retry-After of a 429, default 1), deletefail (every DELETE answers 500; "n" in it: only the
 +next n), delete404 (every DELETE answers 404), renewslow (seconds every renew takes), postdelay (seconds every POST
 +takes), env (the env_commit to answer with, default the oma_commit sent), delay (seconds before a "straggler" file's
 +result, default 6), onpost (a bash command run once, at the next POST).
@@ -193,6 +194,8 @@ index 000000000..2148bae9b
 +            bid, after, wait = parts[3], int(q.get("after", 0)), min(int(q.get("wait", 0)), 2)
 +            if read("gone", None) is not None:
 +                return self.send(404, {"error": "no such batch"})
++            if read("eventsdown", None) is not None:
++                return self.send(503, {"error": "mock: events down"})
 +            end = time.time() + wait
 +            while True:
 +                with LOCK:
@@ -237,7 +240,8 @@ index 000000000..2148bae9b
 +        if read("down", None) is not None:
 +            return self.send(503, {"error": "mock: down"})
 +        if not take("fullskip") and take("full"):
-+            return self.send(429, {"error": "queue full", "queued_all": 120, "limit": 120, "retry_after_s": 1}, {"Retry-After": "1"})
++            ra = read("retryafter", "1") or "1"
++            return self.send(429, {"error": "queue full", "queued_all": 120, "limit": 120, "retry_after_s": int(ra)}, {"Retry-After": ra})
 +        limit = int(read("limit", "120"))
 +        with LOCK:
 +            cb = b.get("client_batch_id")
@@ -272,10 +276,10 @@ index 000000000..2148bae9b
 +
 +ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 diff --git a/tests/mock_site.py b/tests/mock_site.py
-index a38f82237..12079a915 100644
+index a38f82237..063727fe6 100644
 --- a/tests/mock_site.py
 +++ b/tests/mock_site.py
-@@ -1,9 +1,10 @@
+@@ -1,9 +1,11 @@
  #!/usr/bin/env python3
  """A stand-in for the site's queue (app/api/queue), its list of open pull requests (/api/pending?view=earliest) and its
  ledger (/api/verdict), for testing tools/site_batch.sh. State in the directory $MOCK_SITE: live ("true"/"false"),
@@ -283,13 +287,14 @@ index a38f82237..12079a915 100644
 -logged to requests.log, reports to reports.log, credit states to credits.log, ledger calls to verdicts.log (JSON lines)."""
 -import json, os, sys, urllib.parse
 +claim.json (the files of the next claim, served once), notrecorded (receipt numbers a report answers ok: false for,
-+once), omitrows (receipt numbers a report's answer leaves out of its results, not recorded, once), owed.json (the
++once), omitrows (receipt numbers a report's answer leaves out of its results, not recorded, once), renewslow (seconds
++the next renewal takes, once; this server answers one request at a time), owed.json (the
 +sweep's files), earliest.json; every request is logged to requests.log, reports to reports.log, credit states to credits.log, ledger calls to verdicts.log (JSON lines)."""
 +import json, os, sys, time, urllib.parse
  from http.server import BaseHTTPRequestHandler, HTTPServer
  
  D = os.environ["MOCK_SITE"]
-@@ -34,7 +35,8 @@ class H(BaseHTTPRequestHandler):
+@@ -34,7 +36,8 @@ class H(BaseHTTPRequestHandler):
          u = urllib.parse.urlparse(self.path)
          n = int(self.headers.get("Content-Length") or 0)
          b = json.loads(self.rfile.read(n) or b"{}")
@@ -299,8 +304,13 @@ index a38f82237..12079a915 100644
          if b.get("oidc") != "test-oidc": return self.send(401, {"error": "unauthorized"})
          if u.path == "/api/verdict":
              log("verdicts.log", {"receipt": b.get("receipt"), "mergeSha": b.get("mergeSha"), "status": b.get("status")})
-@@ -52,9 +54,14 @@ class H(BaseHTTPRequestHandler):
+@@ -50,11 +53,19 @@ class H(BaseHTTPRequestHandler):
+                 with open(os.path.join(D, "held.json"), "w") as f: json.dump([x["seq"] for x in files], f)
+             return self.send(200, {"live": True, "claim": b.get("claim"), "files": files})
          if a == "renew":   # "lapsed" in the state directory: the claim holds nothing any more
++            slow = read("renewslow", "").strip()   # renewslow: seconds the next renewal takes (once)
++            if slow:
++                os.remove(os.path.join(D, "renewslow")); time.sleep(float(slow))
              held = [] if os.path.exists(os.path.join(D, "lapsed")) else json.loads(read("held.json", "[]"))
              return self.send(200, {"ok": True, "held": held})
 -        if a == "report":
@@ -357,10 +367,10 @@ index 000000000..3c1ccddf8
 +print("nonce ok")
 diff --git a/tests/test_site_batch_remote.sh b/tests/test_site_batch_remote.sh
 new file mode 100644
-index 000000000..b47034823
+index 000000000..8e9940045
 --- /dev/null
 +++ b/tests/test_site_batch_remote.sh
-@@ -0,0 +1,460 @@
+@@ -0,0 +1,565 @@
 +#!/usr/bin/env bash
 +# tools/site_batch.sh's remote path (tools/site_batch_remote.sh, SITE_REMOTE_WAVES=1) against a local origin, the mock
 +# site (tests/mock_site.py) and a mock checking server (tests/mock_leanfast.py, signed requests): the claim sized to the
@@ -369,7 +379,8 @@ index 000000000..b47034823
 +# and its proof in one submission; the default mode (the server's acceptance checked here); an older env_commit. Then
 +# one case per review finding (10-21): parts that fit the room, liveness and leases, cancelling, signatures, bounded
 +# infra deferrals and exit 7, the env_commit blob rule, unrecorded wave rows, lost batches, parity for land, timeout
-+# phases, catalogue and local prerequisites, chains. Round 2 (22-36): one case per finding A-O.
++# phases, catalogue and local prerequisites, chains. Round 2 (22-36): one case per finding A-O. Round 3 (37-45): one
++# case per behavioural fix (findings 1-5, 7, 8).
 +# Without SITE_REMOTE_WAVES nothing changes: tests/test_site_batch.sh. Run: bash tests/test_site_batch_remote.sh
 +set -uo pipefail
 +here=$(cd "$(dirname "$0")/.." && pwd)
@@ -698,7 +709,7 @@ index 000000000..b47034823
 +SITE_REMOTE_ACCEPT=land run || fail "rejected prerequisite: $(tail -5 "$fx/err")"
 +[[ $(reported 218) == "rejected its prerequisite statements/c3.lean in this claim was not merged" && $(jq -s '[.[].files[]] | length' "$MOCK_LF/posts.log") == 1 ]] || fail "rejected prerequisite: $(reported 218)"
 +
-+# --- round 2 of the reviews (A-P in /mnt/project-files/ordered-dispatch/RESPONSES.md): one case each ----------------
++# --- round 2 of the reviews (A-P in RESPONSES.md, "Round 2"): one case each ---------------------------------------
 +dels() { jq -s '[.[] | select(.method == "DELETE")] | length' "$MOCK_LF/calls.log"; }
 +
 +# 22. (A) A statement's server log mentions sorry (a placeholder, as statements hold): it lands from the server, and its
@@ -818,6 +829,110 @@ index 000000000..b47034823
 +SITE_REMOTE_ACCEPT=land run || fail "O: $(tail -5 "$fx/err")"
 +for s in 361 362 363 364; do [[ $(reported "$s") == landed* ]] || fail "O: $s $(reported "$s")"; done
 +[[ $(posts) == 2 && $(jq -s '.[1].files | length' "$MOCK_LF/posts.log") == 3 ]] || fail "O: $(jq -c '[.client_batch_id, (.files | length)]' "$MOCK_LF/posts.log")"
++
++# --- round 3 of the reviews (RESPONSES.md "Round 3", findings 1-8): one case per behavioural fix --------------------
++dtime() { jq -s --arg b "$1" '[.[] | select(.method == "POST" and (.path | startswith("/v1/batches/" + $b + "/renew"))) | .t]' "$MOCK_LF/calls.log"; }
++
++# 37. (1) The wait for room ends with files never sent. check: they are checked here (never worse than without the
++# server), not deferred. land with SITE_REMOTE_FAULT=local: the statement is checked here and its proof, which waited
++# for it to land, follows it (the exit-time routing comes before r_settle). land, the server silent while files wait
++# (a 429's Retry-After): the files never sent are the server's doing (r_infra: bounded by the week), not kept unbounded.
++setup; echo 0 > "$MOCK_LF/room"; echo 2 > "$MOCK_LF/rooms"
++printf '%s\n' "371 proofs/s2.lean alice p-s2" "372 proofs/s3.lean bob p-s3" | claim
++SITE_REMOTE_WAIT_MAX=3 SITE_REMOTE_ROOM_SECONDS=1 run || fail "1 check: $(tail -5 "$fx/err")"
++[[ $(reported 371) == landed* && $(reported 372) == landed* && $(local_checks) == 2 && $(posts) == 0 ]] || fail "1 check: $(reported 371) / $(reported 372), local $(local_checks), posts $(posts)"
++setup; echo 0 > "$MOCK_LF/room"; echo 2 > "$MOCK_LF/rooms"
++printf '%s\n' "373/sQ statements/q1.lean alice q1" "374/sQ proofs/q1.lean alice p-q1" | claim
++SITE_REMOTE_FAULT=local SITE_REMOTE_ACCEPT=land SITE_REMOTE_WAIT_MAX=3 SITE_REMOTE_ROOM_SECONDS=1 run || fail "1 local: $(tail -5 "$fx/err")"
++[[ $(reported 373) == landed* && $(reported 374) == landed* && $(local_checks) == 2 ]] || fail "1 local: $(reported 373) / $(reported 374), local $(local_checks)"
++setup; echo 60 > "$MOCK_LF/delay"; printf '3\n1\n5\n' > "$MOCK_LF/rooms"; echo 1 > "$MOCK_LF/fullskip"; echo 1 > "$MOCK_LF/full"
++echo 120 > "$MOCK_LF/retryafter"; : > "$MOCK_LF/eventsdown"
++printf '%s\n' "375 statements/u1.lean alice straggler-u1" "376 statements/u2.lean bob u2" "377 statements/u3.lean carol u3" | claim; old 377
++SITE_REMOTE_ACCEPT=land SITE_REMOTE_MIN_PART=1 SITE_REMOTE_LOST_SECONDS=30 SITE_REMOTE_429_TRIES=10 run || fail "1 lost: $(tail -5 "$fx/err")"
++[[ $(reported 375) == "defer the checking server stopped answering: tried again" &&
++   $(reported 376) == "defer the checking server stopped answering before it was sent: tried again" &&
++   $(reported 377) == "rejected the checking server stopped answering before it was sent: tried again (waited a week)" ]] ||
++  fail "1 lost: $(reported 375) / $(reported 376) / $(reported 377)"
++
++# 38. (2) A Lean timeout that would count (a second try: rejected; a first: back with slow) is held to the rejection's
++# env rules: an env_commit older than the file's base, or a prerequisite other than the one meant: checked again.
++setup; echo "381 proofs/s2.lean alice slowpoke-s2" | claim; slow 381 1
++echo s5 > "$fx/seed/statements/s5.lean"; git -C "$fx/seed" add -A; git -C "$fx/seed" commit -qm newer; git -C "$fx/seed" push -q "file://$fx/origin.git" main
++echo "$main0" > "$MOCK_LF/env"
++SITE_REMOTE_ACCEPT=land run || fail "2 env: $(tail -5 "$fx/err")"
++[[ $(reported 381) == "defer the checking server checked it against an older main than this claim needs"* ]] || fail "2 env: $(reported 381)"
++setup; echo "382 proofs/s2.lean alice slowpoke-s2" | claim
++echo "s2 changed" > "$fx/seed/statements/s2.lean"; git -C "$fx/seed" commit -qam m1; git -C "$fx/seed" rev-parse HEAD > "$MOCK_LF/env"
++echo "git -C '$fx/seed' push -q 'file://$fx/origin.git' main" > "$MOCK_LF/onpost"
++SITE_REMOTE_ACCEPT=land run || fail "2 ctx: $(tail -5 "$fx/err")"
++[[ $(reported 382) == "defer a prerequisite the checking server checked it against is not the one this claim meant: checked again" ]] || fail "2 ctx: $(reported 382)"
++! jq -e 'select(.seq == 382 and .slow)' "$MOCK_SITE/reports.log" > /dev/null || fail "2 ctx: counted as slow"
++
++# 39. (3) A part never waits for more room than can ever be had: the server's limit (4) less this claim's file in
++# flight (1) is 3, below SITE_REMOTE_MIN_PART (8): 3 files are sent while the straggler runs, not after it.
++setup; echo 4 > "$MOCK_LF/limit"; echo 8 > "$MOCK_LF/delay"; printf '4\n1\n3\n' > "$MOCK_LF/rooms"
++printf '%s\n' "391 statements/v1.lean alice straggler-v1" "392 statements/v2.lean bob v2" "393 statements/v3.lean carol v3" \
++  "394 statements/v4.lean dan v4" "395 statements/v5.lean erin v5" | claim
++SITE_REMOTE_ACCEPT=land run || fail "3: $(tail -5 "$fx/err")"
++for s in 391 392 393 394 395; do [[ $(reported "$s") == landed* ]] || fail "3: $s $(reported "$s")"; done
++pt=$(jq -s '[.[] | select(.method == "POST" and (.path | startswith("/v1/batches?"))) | .t]' "$MOCK_LF/calls.log")
++python3 -c "import json, sys; t = json.loads(sys.argv[1]); sys.exit(0 if len(t) >= 2 and t[1] - t[0] < 5 else 1)" "$pt" &&
++  [[ $(jq -s '.[1].files | length' "$MOCK_LF/posts.log") == 3 ]] || fail "3: the second part waited for the straggler: $pt $(jq -c '[.client_batch_id, (.files | length)]' "$MOCK_LF/posts.log")"
++
++# 40. (4) Budgets: a pause for room never outlasts SITE_REMOTE_WAIT_MAX (SITE_REMOTE_ROOM_SECONDS 600); no part is sent
++# once the wait is over (a slow POST took it: the rest are checked here, check mode).
++setup; echo 0 > "$MOCK_LF/room"; echo 2 > "$MOCK_LF/rooms"; echo "401 proofs/s2.lean alice p-s2" | claim
++t0=$(date +%s); SITE_REMOTE_WAIT_MAX=3 SITE_REMOTE_ROOM_SECONDS=600 run || fail "4 nap: $(tail -5 "$fx/err")"
++(( $(date +%s) - t0 < 60 )) && [[ $(reported 401) == landed* ]] || fail "4 nap: $(( $(date +%s) - t0 )) s, $(reported 401)"
++setup; echo 3 > "$MOCK_LF/postdelay"; printf '3\n1\n1\n1\n' > "$MOCK_LF/rooms"
++printf '%s\n' "402 statements/x1.lean alice x1" "403 statements/x2.lean bob x2" "404 statements/x3.lean carol x3" | claim
++SITE_REMOTE_WAIT_MAX=2 SITE_REMOTE_MIN_PART=1 run || fail "4 parts: $(tail -5 "$fx/err")"
++[[ $(posts) == 1 && $(local_checks) == 3 && $(reported 402) == landed* && $(reported 403) == landed* && $(reported 404) == landed* ]] ||
++  fail "4 parts: posts $(posts), local $(local_checks), $(reported 403)"
++
++# 41. (5) The site's renewal and the server's leases never wait for each other: the site's renewal hangs (50 s) and
++# every server renewal hangs (30 s, cut at 15 s), yet the open batch is renewed every lease_s / 3 (20 s) throughout,
++# and the site's claim on time.
++setup; echo 75 > "$MOCK_LF/delay"; echo 30 > "$MOCK_LF/renewslow"; echo 50 > "$MOCK_SITE/renewslow"
++echo "411 statements/y1.lean alice straggler-y1" | claim
++SITE_RENEW_SECONDS=60 SITE_REMOTE_LEASE=60 SITE_REMOTE_WAIT_MAX=200 run || fail "5: $(tail -5 "$fx/err")"
++t0=$(jq -s '[.[] | select(.action == "claim") | .t] | min' "$MOCK_SITE/requests.log")
++t1=$(jq -s '[.[] | select(.action == "renew") | .t] | min // 1e12' "$MOCK_SITE/requests.log")
++b=$(grep -oE 'files sent to the checking server at once \(batch b_[0-9]+' "$fx/err" | grep -oE 'b_[0-9]+$' | head -1)
++rt=$(dtime "${b:-x}")
++python3 -c "import json, sys; t0 = float(sys.argv[1]); t = json.loads(sys.argv[2]); sys.exit(0 if any(t0 + 50 <= x <= t0 + 72 for x in t) and any(t0 + 30 <= x < t0 + 50 for x in t) else 1)" "$t0" "$rt" ||
++  fail "5: the batch's renewals (from the claim): $(python3 -c "import json, sys; print([round(x - float(sys.argv[1])) for x in json.loads(sys.argv[2])])" "$t0" "$rt")"
++python3 -c "import sys; sys.exit(0 if $t1 - $t0 <= 72 else 1)" || fail "5: the site's claim first renewed $(python3 -c "print(int($t1 - $t0))") s after the claim"
++[[ $(reported 411) == landed* ]] || fail "5: $(reported 411)"
++
++# 42. (7) Nothing checked for the runner's sake before anything was sent: exit 7, not 6 (the deadline too near to send
++# anything; a file that could not be read to send it).
++setup; echo "421 proofs/s2.lean alice p-s2" | claim
++SITE_DEADLINE=$(( $(date +%s) + 40 )) SITE_CHECK_MAX=1 SITE_REMOTE_TRY_TIMEOUT=60 SITE_REMOTE_TAIL=5 SITE_REMOTE_ACCEPT=land run; (( RC == 7 )) || fail "7 deadline: exit $RC (want 7)"
++[[ $(reported 421) == "defer the run's deadline is too near to send it to the checking server: tried again" && $(posts) == 0 ]] || fail "7 deadline: $(reported 421), posts $(posts)"
++setup; echo "422 proofs/s2.lean alice p-s2" | claim; mkdir -p "$fx/bc/rf/0.lean"
++SITE_REMOTE_ACCEPT=land run; (( RC == 7 )) || fail "7 unreadable: exit $RC (want 7)"
++[[ $(reported 422) == "defer the file could not be read to send it: tried again" ]] || fail "7 unreadable: $(reported 422)"
++
++# 43. (8) After a 413 isolates the file the server refuses, the rest go in one part again (not one POST each).
++setup; printf '%s\n' "431 statements/z1.lean alice toobig-z1" "432 statements/z2.lean bob z2" "433 statements/z3.lean carol z3" "434 statements/z4.lean dan z4" | claim
++SITE_REMOTE_ACCEPT=land run || fail "8 cap: $(tail -5 "$fx/err")"
++[[ $(reported 431) == "defer the checking server refused to check it (HTTP 413): tried again" && $(reported 432) == landed* && $(reported 434) == landed* && $(posts) == 4 ]] ||
++  fail "8 cap: $(reported 431) / $(reported 432), posts $(jq -c '[.client_batch_id, (.files | length)]' "$MOCK_LF/posts.log")"
++
++# 44. (8) A rejection whose own path changed on main between the commit it was sent on and env_commit (lts-check's
++# shortest-proof rule weighs it against main's file: a landing, or a reverted one): checked again, never rejected.
++setup; echo "441 proofs/s2.lean alice rejectme-s2" | claim
++echo "theorem s2 : True := trivial" > "$fx/seed/proofs/s2.lean"; git -C "$fx/seed" add -A; git -C "$fx/seed" commit -qm p2; git -C "$fx/seed" rev-parse HEAD > "$MOCK_LF/env"
++echo "git -C '$fx/seed' push -q 'file://$fx/origin.git' main" > "$MOCK_LF/onpost"
++SITE_REMOTE_ACCEPT=land run || fail "8 own path: $(tail -5 "$fx/err")"
++[[ $(reported 441) == "defer its own path on the main the checking server checked it against is not the one this claim meant: checked again" ]] || fail "8 own path: $(reported 441)"
++
++# 45. (4, last: the mock's POST thread sleeps on) Every request is cut at the time left: a POST that hangs (30 s) is cut
++# at SITE_REMOTE_WAIT_MAX (5 s at least) and not tried again past it: the file back, bounded, exit 7.
++setup; echo 30 > "$MOCK_LF/postdelay"; echo "451 proofs/s2.lean alice p-s2" | claim
++t0=$(date +%s); SITE_REMOTE_WAIT_MAX=4 run; (( RC == 7 )) || fail "4 cut: exit $RC (want 7)"
++(( $(date +%s) - t0 < 20 )) && [[ $(reported 451) == "defer the checking server did not take the files (HTTP 0"* ]] || fail "4 cut: $(( $(date +%s) - t0 )) s, $(reported 451)"
 +
 +echo
 +if (( FAILS == 0 )); then echo "site batch remote: all checks passed"; else echo "site batch remote: $FAILS FAILED"; exit 1; fi
@@ -1056,10 +1171,19 @@ index 000000000..fcc8dc93d
 +if __name__ == "__main__":
 +    main(sys.argv[1:])
 diff --git a/tools/site_batch.sh b/tools/site_batch.sh
-index 215cc8d3e..444ed0b55 100644
+index 215cc8d3e..b2fc09aa4 100644
 --- a/tools/site_batch.sh
 +++ b/tools/site_batch.sh
-@@ -181,17 +181,74 @@ renewal_stop() {
+@@ -176,22 +176,83 @@ renewal_stop() {
+   local p k
+   : > "$BC/renewal.stop" 2>/dev/null
+   [[ -s $BC/renewal.pid ]] || return 0
+-  p=$(cat "$BC/renewal.pid"); kill_tree "$p"
+-  for (( k = 0; k < 100; k++ )); do kill -0 "$p" 2>/dev/null || break; command sleep 0.1; done
++  for p in $(cat "$BC/renewal.pid"); do   # (remote: two loops, one pid a line)
++    kill_tree "$p"
++    for (( k = 0; k < 100; k++ )); do kill -0 "$p" 2>/dev/null || break; command sleep 0.1; done
++  done
    rm -f "$BC/renewal.pid"
  }
  time_left "$check_max" || { log "the run's deadline is too near for a claim's checks: nothing claimed"; exit 0; }
@@ -1107,29 +1231,31 @@ index 215cc8d3e..444ed0b55 100644
      done ) > /dev/null 2>&1 & echo $! > "$BC/renewal.pid" )
 -ans=$(queue_api "$(jq -nc --arg c "$CLAIM" --argjson n "${SITE_BATCH_MAX:-100}" '{action: "claim", claim: $c, n: $n}')") || die "cannot claim from the site's queue"
 +else
-+# (remote: two clocks, each with its own due time: the site's claim every renew_every, first, never held up by the
-+# server; the leases of this claim's batches on the checking server open (in $BC/remote.batches, not in remote.done)
-+# every lease_s / 3 (a landing wave does not poll their events), each call cut at 10 s, and the rest left for the
-+# next tick (after the site's renewal) when the site's renewal falls due meanwhile)
++# (remote: two loops, neither waiting for the other: the site's claim every renew_every, as in the loop above (a slow
++# or failing site renewal holds up only itself); the leases of this claim's batches on the checking server still open
++# (in $BC/remote.batches, not in remote.done) every lease_s / 3 from the start of the last round of renewals, all
++# renewed at once, each call cut at 15 s, so a round never takes more than 15 s of the lease_s / 3 (20 s at least))
 +( main_pid=$$; ( trap 'kill "$s" 2>/dev/null; exit 0' TERM
-+    now=$(date +%s); site_due=$(( now + renew_every )); srv_due=$(( now + r_lease / 3 ))
 +    while kill -0 "$main_pid" 2>/dev/null; do
-+      command sleep 2 & s=$!; wait "$s"
++      command sleep "$renew_every" & s=$!; wait "$s"
 +      kill -0 "$main_pid" 2>/dev/null && [[ ! -e $BC/renewal.stop ]] || break
-+      if (( $(date +%s) >= site_due )); then
-+        site_due=$(( $(date +%s) + renew_every )); queue_api "$(jq -nc --arg c "$CLAIM" '{action: "renew", claim: $c}')" > /dev/null 2>&1 || true
-+      fi
-+      (( $(date +%s) >= srv_due )) || continue
-+      all=1
++      queue_api "$(jq -nc --arg c "$CLAIM" '{action: "renew", claim: $c}')" > /dev/null 2>&1 || true
++    done ) > /dev/null 2>&1 & echo $! > "$BC/renewal.pid" )
++( main_pid=$$; ( trap 'kill "$s" 2>/dev/null; exit 0' TERM
++    due=$(( $(date +%s) + r_lease / 3 ))
++    while kill -0 "$main_pid" 2>/dev/null; do
++      d=$(( due - $(date +%s) )); command sleep "$(( d < 1 ? 1 : d ))" & s=$!; wait "$s"
++      kill -0 "$main_pid" 2>/dev/null && [[ ! -e $BC/renewal.stop ]] || break
++      due=$(( $(date +%s) + r_lease / 3 )); rn=()
 +      if [[ -s $BC/remote.batches ]]; then
 +        while read -r b; do
-+          (( $(date +%s) < site_due )) || { all=0; break; }
++          [[ $b =~ ^[A-Za-z0-9_-]{1,80}$ ]] || continue
 +          grep -qxF -- "$b" "$BC/remote.done" 2> /dev/null && continue
-+          timeout 15 "${LF[@]}" renew "$b" > /dev/null 2>&1 || true
++          timeout -k 2 15 "${LF[@]}" renew "$b" > /dev/null 2>&1 & rn+=($!)
 +        done < "$BC/remote.batches"
 +      fi
-+      (( all )) && srv_due=$(( $(date +%s) + r_lease / 3 ))
-+    done ) > /dev/null 2>&1 & echo $! > "$BC/renewal.pid" )
++      (( ${#rn[@]} )) && wait "${rn[@]}"
++    done ) > /dev/null 2>&1 & echo $! >> "$BC/renewal.pid" )
 +fi
 +ans=$(queue_api "$(jq -nc --arg c "$CLAIM" --argjson n "$claim_n" '{action: "claim", claim: $c, n: $n}')") || die "cannot claim from the site's queue"
  jq -e '.files | length > 0' <<< "$ans" > /dev/null || { log "the site's queue is empty"; exit 0; }
@@ -1138,7 +1264,7 @@ index 215cc8d3e..444ed0b55 100644
  # a blocker that may clear (an earlier pull request or batch, a review flag): the file waits and is tried again, for a
  # week from its first try; after that it is rejected (and can be sent again)
  # The week counts from the receipt's first claim, not from when it was received: a receipt that sat unclaimed in a backlog
-@@ -232,6 +289,7 @@ while IFS= read -r row; do
+@@ -232,6 +293,7 @@ while IFS= read -r row; do
    # every claim that has held this receipt, as the site recorded them ("landed earlier" below)
    CLAIMS+=("$(jq -r '[.claims // [] | .[] | strings | select(test("^[A-Za-z0-9_-]{1,64}$"))] | join(" ")' <<< "$row" 2>/dev/null)")
    AT+=("$(date -u -d "$(jq -r .receivedAt <<< "$row")" +%s 2>/dev/null || echo 0)")
@@ -1146,7 +1272,7 @@ index 215cc8d3e..444ed0b55 100644
    AT_ISO+=("$(date -u -d "@${AT[N]}" +%Y-%m-%dT%H:%M:%SZ)")   # whole seconds, as GitHub's times
    AGENT+=("$(jq -r '.agent | gsub("[^ -~]"; "")' <<< "$row")"); MODEL+=("$(jq -r '.model | gsub("[^ -~]"; "")' <<< "$row")")
    b=$(jq -j .content <<< "$row" | "${G[@]}" hash-object -w --stdin) || b=""
-@@ -246,9 +304,14 @@ while IFS= read -r row; do
+@@ -246,9 +308,14 @@ while IFS= read -r row; do
  done < <(jq -c '.files[]' <<< "$ans")
  log "claim $CLAIM: $N files (receipts ${SEQ[0]}..${SEQ[N-1]})"
  START=$("${G[@]}" rev-parse refs/batch/main)
@@ -1162,7 +1288,7 @@ index 215cc8d3e..444ed0b55 100644
      if [[ -n ${LANDED_AT[$i]:-} ]]; then out+=$(jq -nc --argjson s "${SEQ[$i]}" --arg c "${LANDED_AT[$i]}" '{seq: $s, outcome: "landed", sha: $c}')
      elif [[ ${VERDICT[$i]} == defer ]]; then
        out+=$(jq -nc --argjson s "${SEQ[$i]}" --arg r "${REASON[$i]}" --arg t "$(date -u -d "@${RETRY[$i]:-$(( $(date +%s) + 7200 ))}" +%Y-%m-%dT%H:%M:%SZ)" \
-@@ -261,11 +324,26 @@ results() {  # the report: landed / defer / rejected / fault for every file
+@@ -261,11 +328,26 @@ results() {  # the report: landed / defer / rejected / fault for every file
    jq -sc '.' <<< "$out"
  }
  report() {
@@ -1191,7 +1317,7 @@ index 215cc8d3e..444ed0b55 100644
  declare -a LANDED_AT=()
  
  # --- landed earlier (a report lost, or a lapsed claim's push): its commit on main names the receipt -------------------
-@@ -604,6 +682,10 @@ retry_worthy() {  # $1 index (an older site): a fault, a timeout or a resource f
+@@ -604,6 +686,10 @@ retry_worthy() {  # $1 index (an older site): a fault, a timeout or a resource f
  # both are faults, so the site's MAX_ATTEMPTS, not this rule, decides them)
  timed_out() { jq -e 'select(.verdict == "rejected" or .verdict == "fault") | (.reason // "") | startswith("timeout: ")' "$BC/v.$1.json" > /dev/null 2>&1; }
  alone_due() { (( second_try_ok && ( SLOW[$1] > 0 || ATTEMPTS[$1] >= max_attempts ) )); }
@@ -1202,7 +1328,7 @@ index 215cc8d3e..444ed0b55 100644
  alone_turn=""
  if (( second_try_ok )); then
    for (( i = 0; i < N; i++ )); do
-@@ -621,7 +703,18 @@ if (( second_try_ok )); then
+@@ -621,7 +707,18 @@ if (( second_try_ok )); then
      alone_due "$cur" && alone_turn=$cur
    done
  fi
@@ -1222,7 +1348,7 @@ index 215cc8d3e..444ed0b55 100644
  for kind in statements reductions proofs; do
    # (a file whose statement or reduction in this claim went back to the queue, or faulted, goes back with it: checked
    # now, on a tip without it, a proof would be rejected for a missing prerequisite)
-@@ -679,6 +772,7 @@ for kind in statements reductions proofs; do
+@@ -679,6 +776,7 @@ for kind in statements reductions proofs; do
    fi
    queue_api "$(jq -nc --arg c "$CLAIM" '{action: "renew", claim: $c}')" > /dev/null || true   # the lease, kept
  done
@@ -1230,7 +1356,7 @@ index 215cc8d3e..444ed0b55 100644
  
  # --- land the accepted files (as tools/batch_pr.sh: in phase order, on main as it is at the push) ---------------------
  index_of() { local q=$1 j; for (( j = 0; j < N; j++ )); do [[ ${PATHS[$j]} == "$q" ]] && { echo "$j"; return 0; }; done; return 1; }
-@@ -707,6 +801,13 @@ plan() {  # $1 main as fetched: LANDED (indexes; only those in ONLY when it is s
+@@ -707,6 +805,13 @@ plan() {  # $1 main as fetched: LANDED (indexes; only those in ONLY when it is s
        p=${PATHS[$i]}
        # (checked again against main as it is now: already there, or a shorter proof to weigh)
        if grep -qxF -- "$p" <<< "$changed"; then keep_place "$i" "$p changed on main while this file was checked: checked again"; continue; fi
@@ -1244,7 +1370,7 @@ index 215cc8d3e..444ed0b55 100644
        if [[ $p == proofs/* && ${STATUS[$i]} == A ]]; then
          flagged_on "$live" "$(basename "$p" .lean)"; fr=$?
          if (( fr == 2 )); then FLAGS_UNKNOWN=1; LANDED=(); return 0; fi
-@@ -877,9 +978,13 @@ took_late() {  # $1 the main just fetched: every remembered push that is on it,
+@@ -877,9 +982,13 @@ took_late() {  # $1 the main just fetched: every remembered push that is on it,
    S=("${ns[@]}")
    return 0
  }
@@ -1259,7 +1385,7 @@ index 215cc8d3e..444ed0b55 100644
    g0=""
    for (( i = 0; i < N; i++ )); do
      [[ ${VERDICT[$i]} == accepted && -z ${LANDED_AT[$i]:-} ]] || continue
-@@ -890,7 +995,7 @@ if (( has_accepted )); then
+@@ -890,7 +999,7 @@ if (( has_accepted )); then
    # different part of them each run)
    while read -r _ i; do enqueue s "$i"; done < <(for i in "${!KEPT_BEFORE[@]}"; do printf '%s %s\n' "$(printf '%s %s' "$CLAIM" "${SEQ[$i]}" | sha256sum | cut -c1-16)" "$i"; done | sort)
    push_max=${SITE_PUSH_MAX:-60}; tries_max=${SITE_TRANSIENT_TRIES:-3}; probe_max=${SITE_PROBES:-8}
@@ -1268,7 +1394,7 @@ index 215cc8d3e..444ed0b55 100644
      if (( ! ${#Q[@]} )); then   # the queue done: the files kept before, each alone
        (( ${#S[@]} )) || break
        enqueue q "${S[0]}"; S=("${S[@]:1}"); ttries=0; races=0
-@@ -1012,6 +1117,11 @@ if (( has_accepted )); then
+@@ -1012,6 +1121,11 @@ if (( has_accepted )); then
      fi
    done
  fi
@@ -1280,11 +1406,12 @@ index 215cc8d3e..444ed0b55 100644
  for (( i = 0; i < N; i++ )); do   # filing order not decidable yet: in a quarter of an hour
    [[ -n ${WAIT[$i]:-} && -z ${VERDICT[$i]} ]] && { VERDICT[$i]=defer; RETRY[$i]=$(( $(date +%s) + 900 )); }
  done
-@@ -1035,5 +1145,9 @@ log "claim $CLAIM: $N files, $landed landed"
+@@ -1035,5 +1149,10 @@ log "claim $CLAIM: $N files, $landed landed"
  # nothing in this claim reached a check (every file decided or deferred by filing order first): exit 6, so the loop
  # claims again in the same pass (tools/batch_pr.sh site_pass); the files just deferred are not claimable until their
  # retry time, so the next claim takes the submissions behind them
-+# (remote: the checking server failed before any file was sent, the files back with no try used: exit 7, so the loop
++# (remote: nothing checked for the checking server's or the runner's sake (the server failed, a file could not be read,
++# the run's deadline too near to send anything), the files back with no try used: exit 7, so the loop
 +# backs off instead of claiming again at once: tools/site_lane.sh waits SITE_LANE_ERROR_SECONDS, tools/batch_pr.sh
 +# ends its site pass)
 +(( REMOTE && ! checked && r_backoff )) && exit 7
@@ -1292,10 +1419,10 @@ index 215cc8d3e..444ed0b55 100644
  exit 0
 diff --git a/tools/site_batch_remote.sh b/tools/site_batch_remote.sh
 new file mode 100644
-index 000000000..ae018fab7
+index 000000000..72cb7237d
 --- /dev/null
 +++ b/tools/site_batch_remote.sh
-@@ -0,0 +1,548 @@
+@@ -0,0 +1,601 @@
 +# shellcheck shell=bash disable=SC2034,SC2153,SC2154  # (sourced by tools/site_batch.sh: its globals, set and read there)
 +# The claim's checks on the remote checking server (tools/leanfast.py), for tools/site_batch.sh: sourced by it only
 +# when SITE_REMOTE_WAVES=1 and LEANFAST_URL, LEANFAST_KEY_ID and LEANFAST_SECRET are all set (its "remote" section says
@@ -1313,10 +1440,13 @@ index 000000000..ae018fab7
 +# Room: a round is sent in parts that fit the server's room (GET /v1/capacity: room, limit_queued_all; never more than
 +# limit_queued_all or 500 files in one POST), each with its own client_batch_id (<claim>-r<round>-p<part>, so a retried
 +# POST never queues twice). While files are in flight, a part waits until it can hold SITE_REMOTE_MIN_PART files (8, or
-+# all that are left). Files that do not fit wait for room (polling what is in flight, or SITE_REMOTE_ROOM_SECONDS
-+# between capacity calls), up to SITE_REMOTE_WAIT_MAX and never past the run's deadline; waves and polls go on while they
-+# wait. A part is sent only while a try can still end before the deadline; a file never sent goes back, keeping its
-+# place, no try used.
++# all that are left, and never more than the server's limit less this claim's files in flight). Files that do not fit
++# wait for room (polling what is in flight, or SITE_REMOTE_ROOM_SECONDS between capacity calls), up to
++# SITE_REMOTE_WAIT_MAX and never past the run's deadline; waves and polls go on while they wait. A part is sent only
++# while a try can still end before the deadline, within SITE_REMOTE_WAIT_MAX and while the server answers; a file never
++# sent at the deadline goes back, keeping its place, no try used; one never sent for want of room within
++# SITE_REMOTE_WAIT_MAX, or because the server stopped answering: check, checked here; land, the server's doing (r_infra).
++# Every request to the server is cut at the time left (r_lf: the deadline, SITE_REMOTE_WAIT_MAX; 5 s at least).
 +# Waves (land): every BATCH_WAVE_SECONDS (150), and at once when nothing is in flight and files were accepted since the
 +# last wave, the files accepted so far land (land_accepted: the same plan, push and refusal rules) and the decided files
 +# are reported (report_wave: a row the site did not acknowledge is sent again). Once the claim lapsed or its landing
@@ -1325,7 +1455,8 @@ index 000000000..ae018fab7
 +# contains the commit the file was sent on: else it is the server's doing, r_infra):
 +#   rejected (a genuine Lean error)  final, if the file's prerequisites at env_commit are those it was meant to be
 +#                                   checked against (START's for one not in the claim, the landing tip it was sent on
-+#                                   for one in it); else checked again (r_infra), never rejected
++#                                   for one in it), and its own path there is as on the commit it was sent on (the
++#                                   shortest-proof rule); else checked again (r_infra), never rejected
 +#   accepted                        land: a new file lands if the result shows the parity checks (parity "reviewed";
 +#                                   a proof or reduction: guard and axioms and no sorry in its log or reason; a
 +#                                   statement, which stops at compile and may hold sorry placeholders: compile), and
@@ -1334,7 +1465,8 @@ index 000000000..ae018fab7
 +#                                   checked here; check: checked here
 +#   fault, timed_out in phase lean  the second-try rule (tools/site_batch.sh "Second tries") when Lean had (nearly) the
 +#   with timeout_s >= MIN_LEAN_S    whole try: the first goes back with "slow" (no try used), a second one is rejected,
-+#                                   saying so; never re-run alone here. Lean's limit cut short (the build, a lock wait
++#                                   saying so; never re-run alone here. Both only under the rejection's env rules (an
++#                                   env_commit of main with the file's base, the prerequisites meant); else r_infra. Lean's limit cut short (the build, a lock wait
 +#                                   used the rest): the server's doing (r_infra)
 +#   fault, timed_out otherwise      (build, lint, shortest, a lock wait, the gateway's "job"): the server's doing
 +#   fault, lint                     checked here (the official lint's reason goes to the author)
@@ -1345,11 +1477,12 @@ index 000000000..ae018fab7
 +# rejected, saying so); local: checked here. Logged. Not the server's doing (the run's deadline, the claim's landing
 +# stopped): back, keeping its place. A POST refused with 400 or 413 is logged as an error (a client bug, or a file too
 +# big) and split down to the file refused, which alone is the server's doing.
-+# The server failing before anything of the claim was sent: the run exits 7 (tools/site_lane.sh waits
++# Nothing of the claim checked for the server's or the runner's sake (the server failed, a file could not be read, the
++# run's deadline too near to send anything): the run exits 7 (tools/site_lane.sh waits
 +# SITE_LANE_ERROR_SECONDS, tools/batch_pr.sh ends its site pass), never 6 (claimed again at once).
-+# Leases: each server batch has lease_s (SITE_REMOTE_LEASE), renewed at least every lease_s / 3 by the claim's renewal
-+# loop (tools/site_batch.sh: its own clock, after the site's claim, each call cut at 10 s; a batch ended or lost is no
-+# longer renewed) and by every event poll; the batches still open are cancelled at the end and on any exit (r_cancel_all,
++# Leases: each server batch has lease_s (SITE_REMOTE_LEASE), renewed every lease_s / 3 by its own renewal loop
++# (tools/site_batch.sh: apart from the site's claim's, so neither waits for the other; all at once, each call cut at
++# 15 s; a batch ended or lost is no longer renewed) and by every event poll; the batches still open are cancelled at the end and on any exit (r_cancel_all,
 +# r_exit from the EXIT trap; DELETE tried 3 times, a 404 is done; a failed cancel is tried again at the exit, and what
 +# is left open logged).
 +# Env: SITE_REMOTE_TRY_TIMEOUT (1800, 60..3600), SITE_REMOTE_LEASE (900, 60..7200), BATCH_WAVE_SECONDS (150),
@@ -1366,7 +1499,17 @@ index 000000000..ae018fab7
 +}
 +r_ra() { r_num "${1:-}" 60 5 600; }   # a Retry-After, clamped to 5..600 s
 +declare -gA RSTATE=() RBASE=() RBAT=() LOCAL=() BYID=() RAFTER=() RDONE=() RCANCEL=() RFILE=() RENVF=(); declare -ga RB=() R_TODO=()
-+r_backoff=0; r_silent=0; r_limit=120; r_room=""; r_hold=0; r_full=0; r_newround=1; r_part=1; r_wave_unl=0
++r_backoff=0; r_silent=0; r_limit=120; r_room=""; r_hold=0; r_full=0; r_newround=1; r_part=1; r_wave_unl=0; r_until=0
++# r_lf <seconds> <step> <arg>...: tools/leanfast.py, cut at <seconds> and at the time left (the run's deadline; while
++# remote_checks waits for verdicts, also its SITE_REMOTE_WAIT_MAX, r_until), never under 5 s. A call cut short prints
++# nothing: no answer (status 0), as the caller reads it
++r_lf() {
++  local b=$1 now; shift; now=$(date +%s)
++  (( deadline > 0 && deadline - now < b )) && b=$(( deadline - now ))
++  (( r_until > 0 && r_until - now < b )) && b=$(( r_until - now ))
++  (( b < 5 )) && b=5
++  timeout -k 2 "$b" "${LF[@]}" "$@"
++}
 +# r_done <batch>: the batch needs nothing more from the server (ended, lost, cancelled, or its cancel pending): the
 +# renewal loop (tools/site_batch.sh) stops renewing it ($BC/remote.done)
 +r_done() { RDONE[$1]=1; printf '%s\n' "$1" >> "$BC/remote.done"; }
@@ -1436,7 +1579,7 @@ index 000000000..ae018fab7
 +# r_cap: the server's room and limit (r_room, r_limit); 1 when it did not answer
 +r_cap() {
 +  local out
-+  out=$("${LF[@]}" capacity 2>/dev/null) || out=""
++  out=$(r_lf 35 capacity 2>/dev/null) || out=""
 +  [[ $(jq -r '.status // 0' <<< "$out" 2>/dev/null) == 200 ]] || return 1
 +  r_ok
 +  r_room=$(jq -r '.body.room // empty | numbers | floor' <<< "$out" 2>/dev/null)
@@ -1455,12 +1598,13 @@ index 000000000..ae018fab7
 +    printf 's%s\t%s\t%s\t%s\n' "${SEQ[$k]}" "${PATHS[$k]}" "$(( o * 1000 + SEQ[k] % 1000 ))" "$BC/rf/$k.lean" >> "$man"
 +  done
 +  while :; do
-+    r_out=$("${LF[@]}" submit "$man" --commit "$base" --client-batch-id "$cbid" --try-timeout "$r_try" --lease "$r_lease" 2>/dev/null) || r_out=""
++    r_out=$(r_lf 130 submit "$man" --commit "$base" --client-batch-id "$cbid" --try-timeout "$r_try" --lease "$r_lease" 2>/dev/null) || r_out=""
 +    r_st=$(jq -r '.status // 0' <<< "$r_out" 2>/dev/null) || r_st=0; [[ $r_st =~ ^[0-9]+$ ]] || r_st=0
 +    r_ra=$(r_ra "$(jq -r '.retry_after // .body.retry_after_s // empty | numbers | floor' <<< "$r_out" 2>/dev/null)")
 +    r_bid=$(jq -r '.body.batch_id // empty' <<< "$r_out" 2>/dev/null)
 +    (( r_st > 0 && r_st < 500 )) && r_ok
-+    if (( r_st == 0 || r_st >= 500 )) && (( ++t < 3 )) && time_left $(( 5 * t + r_try + r_tail )); then sleep $(( 5 * t )); continue; fi
++    if (( r_st == 0 || r_st >= 500 )) && (( ++t < 3 )) && time_left $(( 5 * t + r_try + r_tail )) &&
++       (( r_until == 0 || $(date +%s) + 5 * t < r_until )); then sleep $(( 5 * t )); continue; fi
 +    return 0
 +  done
 +}
@@ -1476,7 +1620,9 @@ index 000000000..ae018fab7
 +  mkdir -p "$BC/rf"
 +  for k; do
 +    if [[ -z ${RFILE[$k]:-} ]]; then
-+      if ! "${G[@]}" cat-file blob "${BLOB[$k]}" > "$BC/rf/$k.lean" 2>/dev/null; then keep_place "$k" "the file could not be read to send it: tried again"; continue; fi
++      if ! "${G[@]}" cat-file blob "${BLOB[$k]}" > "$BC/rf/$k.lean" 2>/dev/null; then   # (not the author's: exit 7)
++        r_backoff=1; keep_place "$k" "the file could not be read to send it: tried again"; continue
++      fi
 +      RFILE[$k]=1
 +    fi
 +    left+=("$k")
@@ -1484,11 +1630,16 @@ index 000000000..ae018fab7
 +  (( ${#left[@]} )) || return 0
 +  (( $(date +%s) >= r_hold )) || return 3   # (a 429's Retry-After)
 +  while (( ${#left[@]} )); do
-+    if ! time_left $(( r_try + r_tail )); then
-+      r_back "the run's deadline is too near to send it to the checking server: tried again" "${left[@]}"; r_newround=1; return 0
++    if ! time_left $(( r_try + r_tail )); then   # (nothing checked for want of time: exit 7 if nothing was sent)
++      r_backoff=1; r_back "the run's deadline is too near to send it to the checking server: tried again" "${left[@]}"; r_newround=1; return 0
 +    fi
++    # (the wait for verdicts or room is over, or the server went silent: no more parts; the main loop ends the wait)
++    if (( r_until > 0 && $(date +%s) >= r_until )) || (( r_silent > r_lost )); then return 3; fi
 +    if ! r_cap; then r_room=$r_limit; fi   # (no capacity answer: the POST's own 429 bounds it)
++    # (a part waits for SITE_REMOTE_MIN_PART files' room, never for more than can ever fit: the server's limit less
++    # this claim's own files in flight, which hold their room until they end)
 +    want=${#left[@]}; (( want > r_minpart )) && want=$r_minpart
++    k=$(( r_limit - $(r_inflight) )); (( k < 1 )) && k=1; (( want > k )) && want=$k
 +    if (( r_room <= 0 )) || (( r_room < want && $(r_inflight) > 0 )); then
 +      if (( r_room <= 0 )); then log "round $(( r_round + r_newround )): the checking server has no room now: ${#left[@]} files wait"
 +      else log "round $(( r_round + r_newround )): the checking server has room for $r_room files, others are in flight: ${#left[@]} files wait for room for $want"; fi
@@ -1524,7 +1675,7 @@ index 000000000..ae018fab7
 +        if (( size > 1 )); then cap=$(( (size + 1) / 2 )); continue; fi
 +        log "error: the checking server refuses ${PATHS[${chunk[0]}]} (receipt ${SEQ[${chunk[0]}]}) on its own (HTTP $r_st)"
 +        r_infra "the checking server refused to check it (HTTP $r_st): tried again" "${chunk[@]}"
-+        left=("${left[@]:1}") ;;
++        left=("${left[@]:1}"); cap=500 ;;   # (the file refused isolated: the rest in parts of full size again)
 +      *)
 +        r_part=$(( r_part + 1 )); r_newround=1
 +        r_infra "the checking server did not take the files (HTTP $r_st: $(jq -c '.body' <<< "$r_out" 2>/dev/null | cut -c1-160)): tried again" "${left[@]}"
@@ -1544,7 +1695,7 @@ index 000000000..ae018fab7
 +  [[ $e =~ ^[0-9a-f]{40}$ ]] || return 2
 +  if [[ -z ${RENVF[$e]:-} ]] && ! { GIT_NO_LAZY_FETCH=1 "${G[@]}" cat-file -e "$e^{commit}" 2>/dev/null &&
 +                                   GIT_NO_LAZY_FETCH=1 "${G[@]}" merge-base --is-ancestor "$e" refs/batch/main 2>/dev/null; }; then
-+    RENVF[$e]=1; "${G[@]}" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" 2>/dev/null
++    RENVF[$e]=1; timeout -k 2 60 "${G[@]}" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" 2>/dev/null
 +  fi
 +  GIT_NO_LAZY_FETCH=1 "${G[@]}" cat-file -e "$e^{commit}" 2>/dev/null || return 2
 +  GIT_NO_LAZY_FETCH=1 "${G[@]}" merge-base --is-ancestor "$2" "$e" 2>/dev/null || return 1
@@ -1572,12 +1723,16 @@ index 000000000..ae018fab7
 +  done
 +  return 0
 +}
-+# r_ctx_rej <index> <env_commit>: for a rejection: 0 when every prerequisite of the file (its chain) has at env_commit
-+# the blob the file was meant to be checked against: START's for one that is not a file of this claim, the landing tip
-+# it was sent on (RBASE) for one that is (landed in a wave); 1 one differs (the rejection may be the other statement's
-+# doing: checked again, never rejected); 2 unreadable
++# r_ctx_rej <index> <env_commit>: for a rejection (a Lean timeout that counts included): 0 when every prerequisite of the
++# file (its chain) has at env_commit the blob the file was meant to be checked against: START's for one that is not a
++# file of this claim, the landing tip it was sent on (RBASE) for one that is (landed in a wave); 1 one differs (the
++# rejection may be the other statement's doing: checked again, never rejected); 4 the file's own path differs at
++# env_commit from the commit it was sent on (lts-check's shortest-proof rule weighs it against main's file there: a
++# file landed, or a landing reverted, meanwhile; checked again); 2 unreadable
 +r_ctx_rej() {
 +  local i=$1 ec=$2 p=${PATHS[$1]} pre a b
++  a=$(r_blob "$ec" "$p") || return 2; b=$(r_blob "${RBASE[$i]}" "$p") || return 2
++  [[ $a == "$b" ]] || return 4
 +  while pre=$(prerequisite_of "$p"); do
 +    a=$(r_blob "$ec" "$pre") || return 2
 +    if index_of "$pre" > /dev/null; then b=$(r_blob "${RBASE[$i]}" "$pre") || return 2
@@ -1607,14 +1762,20 @@ index 000000000..ae018fab7
 +}
 +# r_verdict <index>: the server's result ($BC/v.<index>.json) as this claim's verdict (or LOCAL: checked here)
 +r_verdict() {
-+  local i=$1 f="$BC/v.$1.json" v reason to ph ec err rc tos
++  local i=$1 f="$BC/v.$1.json" v reason to ph ec err rc tos lean
 +  v=$(jq -r '.verdict // "none"' "$f" 2>/dev/null) || v=none
 +  reason=$(jq -r '.reason // ""' "$f" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//' | cut -c1-240)
 +  to=$(jq -r '.timed_out == true' "$f" 2>/dev/null)
 +  ph=$(jq -r '.timeout_phase // "job" | tostring' "$f" 2>/dev/null)
 +  ec=$(jq -r '.env_commit // ""' "$f" 2>/dev/null)
 +  log "${PATHS[$i]} (receipt ${SEQ[$i]}): checking server: $v $reason (attempt $(jq -r '.attempt // "?"' "$f" 2>/dev/null), env ${ec:0:12})"
-+  if [[ $v == accepted || $v == rejected ]]; then   # (bounded, as every deferral that is the server's doing: r_infra)
++  tos=$(jq -r '.timeout_s // 0 | numbers | floor' "$f" 2>/dev/null); [[ $tos =~ ^[0-9]{1,7}$ ]] || tos=0
++  # (a Lean timeout that counts as the author's: Lean had (nearly) the whole try; the second-try rule below)
++  lean=0
++  [[ $v != accepted && $v != rejected && $to == true && $ph == lean && $reason != "timeout: waited over"* ]] && (( 10#$tos >= r_minlean )) && lean=1
++  # (every verdict that counts for or against the author, a counted timeout included: bounded, as every deferral that
++  # is the server's doing: r_infra)
++  if [[ $v == accepted || $v == rejected ]] || (( lean )); then
 +    r_env_ok "$ec" "${RBASE[$i]}"; rc=$?
 +    case $rc in
 +      2) r_infra "the checking server did not say which main it checked against (${ec:-none}): tried again" "$i"; return ;;
@@ -1622,9 +1783,10 @@ index 000000000..ae018fab7
 +      3) r_infra "the checking server checked it against a commit that is not on main (${ec}): checked again" "$i"; return ;;
 +    esac
 +  fi
-+  if [[ $v == rejected ]]; then   # (a rejection holds only for the prerequisites it was meant to be checked against)
++  if [[ $v == rejected ]] || (( lean )); then   # (a rejection holds only for what it was meant to be checked against)
 +    r_ctx_rej "$i" "$ec"; rc=$?
 +    if (( rc == 1 )); then r_infra "a prerequisite the checking server checked it against is not the one this claim meant: checked again" "$i"; return
++    elif (( rc == 4 )); then r_infra "its own path on the main the checking server checked it against is not the one this claim meant: checked again" "$i"; return
 +    elif (( rc != 0 )); then r_infra "whether the checking server checked it against the right prerequisites could not be read: tried again" "$i"; return; fi
 +  fi
 +  case $v in
@@ -1639,8 +1801,7 @@ index 000000000..ae018fab7
 +        LOCAL[$i]=1
 +      fi ;;
 +    *)
-+      tos=$(jq -r '.timeout_s // 0 | numbers | floor' "$f" 2>/dev/null); [[ $tos =~ ^[0-9]{1,7}$ ]] || tos=0
-+      if [[ $to == true && $ph == lean && $reason != "timeout: waited over"* ]] && (( 10#$tos >= r_minlean )); then
++      if (( lean )); then
 +        # (the second-try rule, as a timeout here: only when Lean itself had (nearly) the whole try)
 +        if (( SLOW[i] == 0 )); then
 +          keep_place "$i" "second try: a check ran over its time limit; it is checked once more in a later batch" "$second_retry"; SLOWREP[$i]=1
@@ -1683,7 +1844,7 @@ index 000000000..ae018fab7
 +# /v1/batches/{id} (a job cancelled, or an event missed); a file without one: r_lost_batch
 +r_reconcile() {
 +  local b=$1 out k id st res
-+  out=$("${LF[@]}" status "$b" 2>/dev/null) || out=""
++  out=$(r_lf 35 status "$b" 2>/dev/null) || out=""
 +  if [[ $(jq -r '.status // 0' <<< "$out" 2>/dev/null) == 200 ]]; then
 +    r_ok
 +    while IFS=$'\x1f' read -r id st res; do
@@ -1709,7 +1870,7 @@ index 000000000..ae018fab7
 +    time_left "$r_tail" || return 0
 +    if (( deadline > 0 )); then rest=$(( deadline - r_tail - $(date +%s) )); (( rest < w )) && w=$(( rest < 1 ? 1 : rest )); fi
 +    t0=$(date +%s)
-+    out=$("${LF[@]}" events "$b" "${RAFTER[$b]}" "$w" 2>/dev/null) || out=""
++    out=$(r_lf $(( w + 25 )) events "$b" "${RAFTER[$b]}" "$w" 2>/dev/null) || out=""
 +    st=$(jq -r '.status // 0' <<< "$out" 2>/dev/null) || st=0
 +    if [[ $st == 404 ]]; then   # (the server no longer knows the batch: its files go back)
 +      r_ok; log "the checking server lost batch $b (HTTP 404)"
@@ -1742,11 +1903,13 @@ index 000000000..ae018fab7
 +  land_accepted; report_wave; defer_dependents; r_last_wave=$(date +%s); r_wave_unl=$(r_unlanded)
 +}
 +# r_nap: nothing in flight and files waiting (for room, a Retry-After): a pause until the next capacity call
-+# (SITE_REMOTE_ROOM_SECONDS, or the Retry-After), never past the next wave's time or the deadline less the tail
++# (SITE_REMOTE_ROOM_SECONDS, or the Retry-After), never past the next wave's time, the end of the wait for verdicts or
++# room (SITE_REMOTE_WAIT_MAX: r_until) or the deadline less the tail
 +r_nap() {
 +  local now s d; now=$(date +%s); s=$r_roomwait
 +  (( r_hold > now )) && s=$(( r_hold - now ))
 +  if [[ $r_acc == land ]] && (( $(r_unlanded) > 0 )); then d=$(( r_last_wave + r_wave_s - now )); (( d < s )) && s=$d; fi
++  if (( r_until > 0 )); then d=$(( r_until - now + 1 )); (( d < s )) && s=$d; fi
 +  if (( deadline > 0 )); then d=$(( deadline - r_tail - now )); (( d < s )) && s=$d; fi
 +  (( s < 1 )) && s=1
 +  sleep "$s"
@@ -1765,7 +1928,7 @@ index 000000000..ae018fab7
 +    ok=0; st=0
 +    if (( ! down )); then
 +      for (( t = 1; t <= 3; t++ )); do
-+        st=$("${LF[@]}" cancel "$b" 2>/dev/null | jq -r '.status // 0' 2>/dev/null) || st=0
++        st=$(r_lf 35 cancel "$b" 2>/dev/null | jq -r '.status // 0' 2>/dev/null) || st=0
 +        [[ $st =~ ^(20[02]|404)$ ]] && { ok=1; break; }
 +        (( t < 3 )) && sleep "$t"
 +      done
@@ -1779,7 +1942,9 @@ index 000000000..ae018fab7
 +      [[ -n ${RDONE[$b]:-} ]] || r_done "$b"; RCANCEL[$b]=1; keep+=("$b")
 +    fi
 +  done < "$BC/remote.batches"
-+  if (( ${#keep[@]} )); then printf '%s\n' "${keep[@]}" > "$BC/remote.batches"; else rm -f "$BC/remote.batches"; fi
++  # (atomic: the renewal loop reads the file meanwhile)
++  if (( ${#keep[@]} )); then printf '%s\n' "${keep[@]}" > "$BC/remote.batches.tmp" && mv -f "$BC/remote.batches.tmp" "$BC/remote.batches"
++  else rm -f "$BC/remote.batches"; fi
 +}
 +# r_exit (the EXIT trap): the cancels still owed tried once more; what is left open is logged
 +r_exit() {
@@ -1801,18 +1966,23 @@ index 000000000..ae018fab7
 +  # (check: the server only rejects early, so its stragglers are not waited for long: they are checked here)
 +  if [[ $r_acc == check ]]; then r_wait=$(r_num "${SITE_REMOTE_WAIT_MAX:-}" 300 1 86400); else r_wait=$(r_num "${SITE_REMOTE_WAIT_MAX:-}" 5400 1 86400); fi
 +  r_fault=${SITE_REMOTE_FAULT:-defer}; [[ $r_fault == local ]] || r_fault=defer
-+  r_round=0; start=$(date +%s); r_silent=0; r_last_wave=$start
++  r_round=0; start=$(date +%s); r_silent=0; r_last_wave=$start; r_until=$(( start + r_wait ))
 +  log "checking server: accepted files $([[ $r_acc == land ]] && echo land || echo "are checked here too"), faults $r_fault, $r_try s a try"
-+  # One loop: send what can be sent (r_submit), land and report a wave when one is due (land: every BATCH_WAVE_SECONDS,
-+  # and at once when nothing is in flight and new files were accepted), poll what is in flight, or wait for room; a
-+  # wait for room never holds up a wave or a poll. Once the claim's landing stopped (its lease lapsed, a refusal, the
-+  # deadline), nothing more is sent
++  # One loop: the wait's limits first (the run's deadline, the server silent, SITE_REMOTE_WAIT_MAX: nothing more is
++  # sent once one is reached), then send what can be sent (r_submit), land and report a wave when one is due (land:
++  # every BATCH_WAVE_SECONDS, and at once when nothing is in flight and new files were accepted), poll what is in
++  # flight, or wait for room; a wait for room never holds up a wave or a poll. Once the claim's landing stopped (its
++  # lease lapsed, a refusal, the deadline), nothing more is sent
 +  while :; do
 +    if (( lapsed )) || [[ -n $stop ]]; then why=stop; log "the claim's landing stopped (${stop:-its lease lapsed}): $(r_inflight) files on the checking server left, nothing more sent"; break; fi
++    n=$(r_inflight); now=$(date +%s)
++    if ! time_left "$r_tail"; then why=deadline; r_backoff=1; log "the run's deadline: $n files still on the checking server go back"; break; fi
++    if (( r_silent > r_lost )); then why=lost; log "the checking server has not answered for ${r_silent}s of polling: $n files left"; break; fi
++    if (( now - start > r_wait )); then why="wait"; log "no verdict for $n files, or no room, within ${r_wait}s: left"; break; fi
 +    r_settle; todo=("${R_TODO[@]}")
 +    rs=0
 +    if (( ${#todo[@]} )); then
-+      if ! time_left $(( r_try + r_tail )); then r_back "the run's deadline is too near to send it to the checking server: tried again" "${todo[@]}"
++      if ! time_left $(( r_try + r_tail )); then r_backoff=1; r_back "the run's deadline is too near to send it to the checking server: tried again" "${todo[@]}"
 +      else r_submit "${MERGED:-$START}" "${todo[@]}"; rs=$?; fi
 +    fi
 +    n=$(r_inflight); unl=$(r_unlanded); now=$(date +%s)
@@ -1820,26 +1990,36 @@ index 000000000..ae018fab7
 +      r_wave; continue
 +    fi
 +    (( n == 0 && rs != 3 )) && break
-+    if ! time_left "$r_tail"; then why=deadline; log "the run's deadline: $n files still on the checking server go back"; break; fi
-+    if (( r_silent > r_lost )); then why=lost; log "the checking server has not answered for ${r_silent}s of polling: $n files left"; break; fi
-+    if (( now - start > r_wait )); then why="wait"; log "no verdict for $n files, or no room, within ${r_wait}s: left"; break; fi
 +    if (( n > 0 )); then r_poll; else r_nap; fi
 +  done
-+  r_settle   # (a file whose prerequisite the last results sent here goes with it; a rejected one's dependents too)
++  r_until=0
++  # The files left undecided, routed before r_settle, so that their dependents follow them (checked here with a
++  # prerequisite checked here; back with a prerequisite that went back; rejected with a rejected one):
++  #   sent, no verdict    check: checked here (not at the deadline, not once the landing stopped); land: the server
++  #                       silent or no verdict within SITE_REMOTE_WAIT_MAX: the server's doing (r_infra); else back
++  #   never sent          the server silent, or no room within SITE_REMOTE_WAIT_MAX: check, checked here (never worse
++  #                       than without the server); land, the server's doing (r_infra: bounded; local: checked here)
++  for (( ri = 0; ri < N; ri++ )); do
++    [[ -z ${VERDICT[$ri]} && -z ${WAIT[$ri]:-} && -z ${LOCAL[$ri]:-} ]] || continue
++    if [[ ${RSTATE[$ri]:-} == sent ]]; then
++      if [[ $r_acc == check && $why != deadline && $why != stop ]]; then LOCAL[$ri]=1
++      elif [[ $why == lost || $why == wait ]]; then infra+=("$ri")
++      else keep_place "$ri" "no verdict from the checking server in this run: tried again"; fi
++    elif [[ $why == lost || $why == wait ]] && r_ready "$ri"; then
++      if [[ $r_acc == check ]]; then LOCAL[$ri]=1; else unsent+=("$ri"); fi
++    fi
++  done
++  (( ${#infra[@]} )) && r_infra "$([[ $why == lost ]] && echo "the checking server stopped answering" || echo "no verdict from the checking server within ${r_wait}s"): tried again" "${infra[@]}"
++  (( ${#unsent[@]} )) && r_infra "$([[ $why == lost ]] && echo "the checking server stopped answering before it was sent" || echo "the checking server had no room for it within ${r_wait}s"): tried again" "${unsent[@]}"
++  r_settle   # (the dependents follow: a file whose prerequisite is checked here, went back or was rejected)
 +  for (( ri = 0; ri < N; ri++ )); do
 +    [[ -z ${VERDICT[$ri]} && -z ${WAIT[$ri]:-} ]] || continue
 +    if [[ -n ${LOCAL[$ri]:-} ]]; then   # (the landing stopped: no check here either; else run_phases checks it)
 +      [[ $why == stop ]] && { unset "LOCAL[$ri]"; keep_place "$ri" "the claim's landing stopped before it was checked: tried again"; }
 +      continue
 +    fi
-+    if [[ ${RSTATE[$ri]:-} == sent && $r_acc == check && $why != deadline && $why != stop ]]; then LOCAL[$ri]=1   # (check: here)
-+    elif [[ ${RSTATE[$ri]:-} == sent && ( $why == lost || $why == wait ) ]]; then infra+=("$ri")   # (the server's doing)
-+    elif [[ ${RSTATE[$ri]:-} == sent ]]; then keep_place "$ri" "no verdict from the checking server in this run: tried again"
-+    elif [[ $why == wait ]] && r_ready "$ri"; then unsent+=("$ri")   # (never sent: no room on the server)
-+    else keep_place "$ri" "not checked in this run: tried again"; fi
++    keep_place "$ri" "not checked in this run: tried again"
 +  done
-+  (( ${#infra[@]} )) && r_infra "$([[ $why == lost ]] && echo "the checking server stopped answering" || echo "no verdict from the checking server within ${r_wait}s"): tried again" "${infra[@]}"
-+  (( ${#unsent[@]} )) && r_infra "the checking server had no room for it within ${r_wait}s: tried again" "${unsent[@]}"
 +  r_cancel_all   # (frees their queued jobs; a failed cancel is tried again at the exit)
 +  n=0; for (( ri = 0; ri < N; ri++ )); do [[ -n ${LOCAL[$ri]:-} && -z ${VERDICT[$ri]} ]] && n=$(( n + 1 )); done
 +  log "checking server: $r_round rounds; $n files left to check here"
