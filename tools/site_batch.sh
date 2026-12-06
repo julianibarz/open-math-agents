@@ -176,8 +176,10 @@ renewal_stop() {
   local p k
   : > "$BC/renewal.stop" 2>/dev/null
   [[ -s $BC/renewal.pid ]] || return 0
-  p=$(cat "$BC/renewal.pid"); kill_tree "$p"
-  for (( k = 0; k < 100; k++ )); do kill -0 "$p" 2>/dev/null || break; command sleep 0.1; done
+  for p in $(cat "$BC/renewal.pid"); do   # (remote: two loops, one pid a line)
+    kill_tree "$p"
+    for (( k = 0; k < 100; k++ )); do kill -0 "$p" 2>/dev/null || break; command sleep 0.1; done
+  done
   rm -f "$BC/renewal.pid"
 }
 time_left "$check_max" || { log "the run's deadline is too near for a claim's checks: nothing claimed"; exit 0; }
@@ -222,29 +224,31 @@ if (( ! REMOTE )); then
       queue_api "$(jq -nc --arg c "$CLAIM" '{action: "renew", claim: $c}')" > /dev/null 2>&1 || true
     done ) > /dev/null 2>&1 & echo $! > "$BC/renewal.pid" )
 else
-# (remote: two clocks, each with its own due time: the site's claim every renew_every, first, never held up by the
-# server; the leases of this claim's batches on the checking server open (in $BC/remote.batches, not in remote.done)
-# every lease_s / 3 (a landing wave does not poll their events), each call cut at 10 s, and the rest left for the
-# next tick (after the site's renewal) when the site's renewal falls due meanwhile)
+# (remote: two loops, neither waiting for the other: the site's claim every renew_every, as in the loop above (a slow
+# or failing site renewal holds up only itself); the leases of this claim's batches on the checking server still open
+# (in $BC/remote.batches, not in remote.done) every lease_s / 3 from the start of the last round of renewals, all
+# renewed at once, each call cut at 15 s, so a round never takes more than 15 s of the lease_s / 3 (20 s at least))
 ( main_pid=$$; ( trap 'kill "$s" 2>/dev/null; exit 0' TERM
-    now=$(date +%s); site_due=$(( now + renew_every )); srv_due=$(( now + r_lease / 3 ))
     while kill -0 "$main_pid" 2>/dev/null; do
-      command sleep 2 & s=$!; wait "$s"
+      command sleep "$renew_every" & s=$!; wait "$s"
       kill -0 "$main_pid" 2>/dev/null && [[ ! -e $BC/renewal.stop ]] || break
-      if (( $(date +%s) >= site_due )); then
-        site_due=$(( $(date +%s) + renew_every )); queue_api "$(jq -nc --arg c "$CLAIM" '{action: "renew", claim: $c}')" > /dev/null 2>&1 || true
-      fi
-      (( $(date +%s) >= srv_due )) || continue
-      all=1
+      queue_api "$(jq -nc --arg c "$CLAIM" '{action: "renew", claim: $c}')" > /dev/null 2>&1 || true
+    done ) > /dev/null 2>&1 & echo $! > "$BC/renewal.pid" )
+( main_pid=$$; ( trap 'kill "$s" 2>/dev/null; exit 0' TERM
+    due=$(( $(date +%s) + r_lease / 3 ))
+    while kill -0 "$main_pid" 2>/dev/null; do
+      d=$(( due - $(date +%s) )); command sleep "$(( d < 1 ? 1 : d ))" & s=$!; wait "$s"
+      kill -0 "$main_pid" 2>/dev/null && [[ ! -e $BC/renewal.stop ]] || break
+      due=$(( $(date +%s) + r_lease / 3 )); rn=()
       if [[ -s $BC/remote.batches ]]; then
         while read -r b; do
-          (( $(date +%s) < site_due )) || { all=0; break; }
+          [[ $b =~ ^[A-Za-z0-9_-]{1,80}$ ]] || continue
           grep -qxF -- "$b" "$BC/remote.done" 2> /dev/null && continue
-          timeout 15 "${LF[@]}" renew "$b" > /dev/null 2>&1 || true
+          timeout -k 2 15 "${LF[@]}" renew "$b" > /dev/null 2>&1 & rn+=($!)
         done < "$BC/remote.batches"
       fi
-      (( all )) && srv_due=$(( $(date +%s) + r_lease / 3 ))
-    done ) > /dev/null 2>&1 & echo $! > "$BC/renewal.pid" )
+      (( ${#rn[@]} )) && wait "${rn[@]}"
+    done ) > /dev/null 2>&1 & echo $! >> "$BC/renewal.pid" )
 fi
 ans=$(queue_api "$(jq -nc --arg c "$CLAIM" --argjson n "$claim_n" '{action: "claim", claim: $c, n: $n}')") || die "cannot claim from the site's queue"
 jq -e '.files | length > 0' <<< "$ans" > /dev/null || { log "the site's queue is empty"; exit 0; }
@@ -1145,7 +1149,8 @@ log "claim $CLAIM: $N files, $landed landed"
 # nothing in this claim reached a check (every file decided or deferred by filing order first): exit 6, so the loop
 # claims again in the same pass (tools/batch_pr.sh site_pass); the files just deferred are not claimable until their
 # retry time, so the next claim takes the submissions behind them
-# (remote: the checking server failed before any file was sent, the files back with no try used: exit 7, so the loop
+# (remote: nothing checked for the checking server's or the runner's sake (the server failed, a file could not be read,
+# the run's deadline too near to send anything), the files back with no try used: exit 7, so the loop
 # backs off instead of claiming again at once: tools/site_lane.sh waits SITE_LANE_ERROR_SECONDS, tools/batch_pr.sh
 # ends its site pass)
 (( REMOTE && ! checked && r_backoff )) && exit 7
