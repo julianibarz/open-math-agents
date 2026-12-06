@@ -1,0 +1,117 @@
+diff --git a/tests/test_main_sync.sh b/tests/test_main_sync.sh
+index e37ecc9df..8aec2ff82 100644
+--- a/tests/test_main_sync.sh
++++ b/tests/test_main_sync.sh
+@@ -675,21 +675,56 @@ sleep 0.3
+ grep -qx 'rc 143' "$fx/out" && ! alive || { fail "22b: run_grp stopped by TERM left its group: $(cat "$fx/out" "$fx/err") $(pgrep -af "oma-stalled-.*-$PORT")"; pkill -KILL -f "oma-stalled-.*-$PORT"; }
+ 
+ # 23. the purge after a long sync (a full load takes ~10 minutes; the site offers candidates only from an index
+-# observed within 5): --main-sync observes main again, in a later second, and confirms the index before the purge
+-# (SITE_PURGE_REOBSERVE=0: any sync counts as long); a short sync (the default 120 s): no second observation
++# observed within 5): --main-sync fetches main again, in a later second, and syncs once more as a claim run would, ONE
++# call at most (a confirmation, or a one-chunk delta: never left pending), before the purge (SITE_PURGE_REOBSERVE=0:
++# any sync counts as long); a short sync (the default 120 s): no second observation; a larger delta: nothing sent
+ mn=$(git --git-dir="$fx/origin.git" rev-parse main)
++pact() { jq -r 'select(.method == "POST") | .action' "$MOCK_SITE/requests.log" | grep -nE '^(main_sync|purge_candidates)$' | tail -n "$1" | cut -d: -f2 | paste -sd,; }
+ record "$mn"
+ n=$(calls); runm
+ [[ $(calls) == $((n + 1)) ]] || fail "23: a short --main-sync observed main again: $(( $(calls) - n )) calls: $(grep 'main index' "$fx/err")"
++# (a) main unchanged: a confirmation, observed later, sent before the purge's first offer
+ record "$mn"
+ n=$(calls); SITE_PURGE_REOBSERVE=0 runm
+ o1=$(tail -n 2 "$MOCK_SITE/main_sync.log" | head -n 1 | jq -r .observedAt); o2=$(tail -n 1 "$MOCK_SITE/main_sync.log" | jq -r .observedAt)
+ [[ $(calls) == $((n + 2)) ]] && tail -n 2 "$MOCK_SITE/main_sync.log" | jq -se --arg c "$mn" 'all(.base == $c and .commit == $c and .reset == false)' > /dev/null &&
+-  [[ $o2 > $o1 ]] && [[ $(jq -r .observedAt "$MOCK_SITE/main.json") == "$o2" ]] ||
+-  fail "23: no confirmation observed later before the purge: $(( $(calls) - n )) calls, $o1 / $o2: $(grep 'main index' "$fx/err")"
+-record "$mn"
++  [[ $o2 > $o1 ]] && [[ $(jq -r .observedAt "$MOCK_SITE/main.json") == "$o2" ]] && [[ $(pact 3) == main_sync,main_sync,purge_candidates ]] ||
++  fail "23a: no confirmation observed later before the purge: $(( $(calls) - n )) calls, $o1 / $o2, order $(pact 3): $(grep 'main index' "$fx/err")"
++# (b) main moved during the first sync (pushed just before the second fetch of main): a one-chunk delta to it
++mkdir -p "$fx/fakebin23"
++cat > "$fx/fakebin23/git" <<EOF2
++#!/bin/bash
++if [[ " \$* " == *" +refs/heads/main:refs/batch/main-full "* ]]; then
++  k=\$(( \$(cat "$fx/fetch23" 2>/dev/null || echo 0) + 1 )); echo \$k > "$fx/fetch23"
++  (( k == 2 )) && [[ -x $fx/advance23 ]] && "$fx/advance23" > /dev/null 2>&1
++fi
++exec "$realgit" "\$@"
++EOF2
++chmod +x "$fx/fakebin23/git"
++printf '#!/bin/bash\nfor i in "$@"; do echo "theorem r$i : True" > "%s/seed/statements/r23$i.lean"; done\ncd "%s/seed" && "%s" add -A && GIT_COMMITTER_DATE=2026-11-20T00:00:00Z GIT_AUTHOR_DATE=2026-11-20T00:00:00Z "%s" commit -qm r23 && "%s" push -q "file://%s/origin.git" main\n' \
++  "$fx" "$fx" "$realgit" "$realgit" "$realgit" "$fx" > "$fx/advance23.sh"
++printf '#!/bin/bash\nexec bash "%s/advance23.sh" a\n' "$fx" > "$fx/advance23"; chmod +x "$fx/advance23"
++record "$mn"; rm -f "$fx/fetch23"
++n=$(calls); PATH="$fx/fakebin23:$PATH" SITE_PURGE_REOBSERVE=0 runm
++mn2=$(git --git-dir="$fx/origin.git" rev-parse main)
++[[ $mn2 != "$mn" && $(calls) == $((n + 2)) ]] && tail -n 1 "$MOCK_SITE/main_sync.log" | jq -e --arg b "$mn" --arg c "$mn2" '.base == $b and .commit == $c and .reset == false and .more == false' > /dev/null &&
++  [[ $(jq -r .commit "$MOCK_SITE/main.json") == "$mn2" && $(jq -r '.pending // ""' "$MOCK_SITE/main.json") == "" ]] ||
++  fail "23b: main moved during the sync: no one-chunk delta to it before the purge: $(( $(calls) - n )) calls: $(grep 'main index' "$fx/err")"
++# (c) main moved by more than one chunk: nothing sent, nothing left pending, the index as the first sync left it
++printf '#!/bin/bash\nexec bash "%s/advance23.sh" b c d\n' "$fx" > "$fx/advance23"
++record "$mn2"; rm -f "$fx/fetch23"
++n=$(calls); PATH="$fx/fakebin23:$PATH" MAIN_SYNC_CHUNK=1 SITE_PURGE_REOBSERVE=0 runm
++[[ $(calls) == $((n + 1)) && $(jq -r .commit "$MOCK_SITE/main.json") == "$mn2" && $(jq -r '.pending // ""' "$MOCK_SITE/main.json") == "" ]] &&
++  grep -q "a delta of [2-9] calls: left to the next --main-sync run" "$fx/err" ||
++  fail "23c: a multi-chunk delta before the purge: $(( $(calls) - n )) calls, $(jq -c '{commit, pending}' "$MOCK_SITE/main.json"): $(grep 'main index' "$fx/err")"
++rm -f "$fx/advance23"
++# (d) SITE_PURGE=0: no second observation
++record "$(git --git-dir="$fx/origin.git" rev-parse main)"
+ n=$(calls); SITE_PURGE_REOBSERVE=0 SITE_PURGE=0 runm
+-[[ $(calls) == $((n + 1)) ]] || fail "23: SITE_PURGE=0 still observed main again for the purge"
++[[ $(calls) == $((n + 1)) ]] || fail "23d: SITE_PURGE=0 still observed main again for the purge"
++# (e) too little time before SITE_DEADLINE: no second observation
++n=$(calls); SITE_PURGE_REOBSERVE=0 SITE_DEADLINE=$(( $(date +%s) + 25 )) runm
++[[ $(calls) == $((n + 1)) ]] && grep -q "no time to observe main again before the purge" "$fx/err" || fail "23e: a second observation with no time for it: $(grep 'main index' "$fx/err")"
+ 
+ # 14. SITE_MAIN_SYNC=0: nothing sent
+ record "$main1" 2026-01-01T00:00:00Z
+diff --git a/tools/site_batch.sh b/tools/site_batch.sh
+index d27d7cf3d..ebf38d587 100644
+--- a/tools/site_batch.sh
++++ b/tools/site_batch.sh
+@@ -400,7 +400,7 @@ ms_invalidate() {
+   log "main index: main (${C:0:12}) is an ancestor of the site's ${R:0:12}, observed after it (main rolled back): the index invalidated"
+ }
+ main_sync() {  # $1: delta (a claim run: never a full load) | full (--main-sync)
+-  local mode=$1 round st R P PA OBS OC GEN SID SSEQ pa C obs rel base expect esync eseq n k ans res sid s fetched=0 f full_min idx bf
++  local mode=$1 round st R P PA OBS OC GEN SID SSEQ pa C obs rel base expect esync eseq n k ans res sid s fetched=0 f full_min idx bf m
+   full_min=${SITE_MAIN_SYNC_FULL_MIN:-300}; [[ $full_min =~ ^[0-9]+$ ]] || full_min=300
+   rm -rf "${MS_DIR:?}"; mkdir -p "$MS_DIR" || return 1
+   C=$("${G[@]}" rev-parse --verify -q "$MAIN_REF") || return 1; obs=$MAIN_OBSERVED
+@@ -514,7 +514,8 @@ main_sync() {  # $1: delta (a claim run: never a full load) | full (--main-sync)
+     if [[ $base == - ]]; then
+       (( s >= n * 3 + 30 )) || { log "main index: no time left to send a full load of $n calls: nothing sent"; return 0; }
+     elif (( n > 1 )); then
+-      if [[ $mode == delta ]] && (( n > 5 )); then log "main index: a delta of $n calls: left to the next --main-sync run"; return 0; fi
++      m=${MS_MAX_CALLS:-5}; [[ $m =~ ^[1-9]$ ]] || m=5
++      if [[ $mode == delta ]] && (( n > m )); then log "main index: a delta of $n calls: left to the next --main-sync run"; return 0; fi
+       (( s >= n * 8 + 10 )) || { log "main index: no time left to send $n calls: nothing sent"; return 0; }
+     fi
+     for (( k = 1; k <= n; k++ )); do
+@@ -717,17 +718,20 @@ if [[ ${1:-} == --main-sync ]]; then
+     # PURGE_MAX_AGE_MS, 5 minutes), and a sync's observation is its fetch of main, before it began: a sync that took
+     # longer (a full load: about 10 minutes) left an index too old for the purge right after it ("nothing offered
+     # (no_index)"). So, when the sync took SITE_PURGE_REOBSERVE seconds (120) or more: main fetched again (in a later
+-    # second: ordered after the sync's own observation) and the index confirmed (one call), or moved on by a delta, in a
+-    # short budget of its own (SITE_PURGE_RESYNC_SECONDS, 90: never a full load, which needs SITE_MAIN_SYNC_FULL_MIN)
++    # second: ordered after the sync's own observation), then a sync as a claim run's (delta mode: never a full load,
++    # never a takeover of another sync, no fetch of its own) of ONE call at most (MS_MAX_CALLS=1: a confirmation or a
++    # one-chunk delta, each applied and published in one transaction, so nothing is ever left pending; a larger delta is
++    # left to the next sync), in a short budget of its own (SITE_PURGE_RESYNC_SECONDS, 90)
+     r=${SITE_PURGE_REOBSERVE:-120}; [[ $r =~ ^[0-9]+$ ]] || r=120
+     if (( $(date -u +%s) - MAIN_OBSERVED >= r )); then
++      while (( $(date -u +%s) <= MAIN_OBSERVED )); do command sleep 0.1; done
+       q=${SITE_PURGE_RESYNC_SECONDS:-90}; [[ $q =~ ^[0-9]+$ ]] || q=90
+       (( d == 0 || d >= $(date +%s) + q )) || q=$(( d - $(date +%s) ))
+-      if (( q > 20 )); then
+-        while (( $(date -u +%s) <= MAIN_OBSERVED )); do command sleep 0.1; done
++      if (( q >= 30 )); then
+         t0=$(date +%s); MAIN_OBSERVED=$(date -u +%s)
+-        if run_grp $(( q / 2 )) 5 "${G[@]}" "${SYNC_FETCH[@]}" origin "+refs/heads/main:$MAIN_REF"; then
+-          ms_bounded full $(( q - ($(date +%s) - t0) ))
++        if run_grp $(( q / 3 )) 3 "${G[@]}" "${SYNC_FETCH[@]}" origin "+refs/heads/main:$MAIN_REF"; then
++          q=$(( q - ($(date +%s) - t0) ))
++          if (( q >= 20 )); then MS_MAX_CALLS=1 ms_bounded delta "$q"; else log "main index: no time left to confirm the index before the purge"; fi
+         else
+           log "main index: main could not be fetched again before the purge"
+         fi
