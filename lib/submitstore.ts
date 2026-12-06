@@ -552,7 +552,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
     // jobs never split one.
     for (let round = 0; round < 3 && got < n; round++) {
       const cand = await this.db.prepare(
-        `SELECT *, ROW_NUMBER() OVER (PARTITION BY penalized, failed, lower(handle) ORDER BY first) AS turn FROM (
+        `SELECT *, ROW_NUMBER() OVER (PARTITION BY back, failed, lower(handle) ORDER BY first) AS turn FROM (
+         SELECT *, CASE WHEN penalized = 1 AND NOT (starved = 1 AND first_keep <= ?5) THEN 1 ELSE 0 END AS back FROM (
          SELECT g.*, CASE WHEN g.ever = 1 AND g.last_keep < ?3 THEN 1 ELSE 0 END AS starved,
            CASE WHEN w.handle IS NULL THEN 0 ELSE 1 END AS penalized
          FROM (SELECT q.submission, MIN(q.seq) AS first, COUNT(*) AS files, SUM(b.size) AS size, MIN(r.handle) AS handle,
@@ -560,16 +561,21 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
            MAX(CASE WHEN k.seq IS NOT NULL THEN 1 ELSE 0 END) AS ever, MAX(k.last_at) AS last_keep, MIN(COALESCE(k.first_at, k.since)) AS first_keep, MAX(COALESCE(l.n, 0)) AS lapses
          FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq JOIN sub_blobs b ON b.sha256 = r.sha256
          LEFT JOIN sub_keeps k ON k.seq = q.seq LEFT JOIN sub_lapses l ON l.seq = q.seq
-         WHERE ${claimable} GROUP BY q.submission) g LEFT JOIN sub_waste w ON w.handle = lower(g.handle) AND w.until > ?1) ORDER BY penalized, failed, turn, first LIMIT 200`,
-      ).bind(nowIso, receivedBefore, starve, recent).all<{ submission: string; first: number; files: number; size: number; handle: string; received: string; failed: number; ever: number; starved: number; last_keep: string; first_keep: string | null; lapses: number; penalized: number; turn: number }>();
+         WHERE ${claimable} GROUP BY q.submission) g LEFT JOIN sub_waste w ON w.handle = lower(g.handle) AND w.until > ?1)) ORDER BY back, failed, turn, first LIMIT 200`,
+      ).bind(nowIso, receivedBefore, starve, recent, new Date(overdue).toISOString()).all<{ submission: string; first: number; files: number; size: number; handle: string; received: string; failed: number; ever: number; starved: number; last_keep: string; first_keep: string | null; lapses: number; penalized: number; turn: number }>();
+      // (a penalized handle's submission that the guard owes, starved and overdue, is not sorted to the back: it must be
+      // in the LIMIT 200 window, however many others wait, for the guard to take it before the backstop ends it)
       // A penalized handle (waste rate) is at the back: while any other handle's submission is a candidate, its
       // submissions are not taken in this round (a later round, or claim, takes them once nobody else's wait), they
       // count in no share (the authors, the refused) and do not hold the guard back; the guard takes one of them only
       // once its first keep is CLAIM_STARVE_OVERDUE_HOURS old (before the backstop, KEEP_MAX_HOURS, would end it).
       const othersWait = cand.results.some((g) => !Number(g.penalized));
       const live = othersWait ? cand.results.filter((g) => !Number(g.penalized)) : cand.results;
-      const authors = new Set(live.map((g) => String(g.handle).toLowerCase()));
-      const cleanWaits = live.some((g) => !Number(g.failed));
+      // the shares count only who can still be served in this claim: a submission that no longer fits its room (files,
+      // bytes) does not hold the others back (else a big one leaves the claim short, P2 of #202397's review)
+      const fits = (g: { files: number; size: number }) => got === 0 || (got + Number(g.files) <= n && bytes + Number(g.size) <= maxBytes);
+      const authors = new Set(live.filter(fits).map((g) => String(g.handle).toLowerCase()));
+      const cleanWaits = live.some((g) => !Number(g.failed) && fits(g));
       // one author's share: CLAIM_SHARE, or an equal split when fewer authors wait (two: half each), so the claim fills
       const authorCap = Math.max(cap, Math.ceil(n / Math.max(authors.size, 1)));
       const freshSince = Math.min(...live.filter((g) => !Number(g.ever)).map((g) => Date.parse(g.received)), Infinity);
@@ -818,7 +824,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
     const cut = new Date(now.getTime() - WASTE_WINDOW_DAYS * 86400_000).toISOString().slice(0, 13);
     const until = new Date(now.getTime() + WASTE_PENALTY_HOURS * 3600_000).toISOString();
     const handle = "(SELECT lower(r.handle) FROM sub_receipts r WHERE r.seq = ?1)";
-    return [
+    const all = [
       this.db.prepare(
         `INSERT INTO sub_waste_hours (handle, hour, decided, wasted)
            SELECT lower(r.handle), ?2, 1, ?3 FROM sub_receipts r JOIN sub_queue q ON q.seq = r.seq
@@ -830,10 +836,10 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
         `INSERT INTO sub_waste (handle, until, rate, decided, wasted, penalized_at)
            SELECT h, ?2, CAST(w AS REAL) / d, d, w, ?3 FROM (SELECT ${handle} AS h, SUM(decided) AS d, SUM(wasted) AS w FROM sub_waste_hours
              WHERE handle = ${handle} AND hour > ?6 AND hour > COALESCE((SELECT substr(penalized_at, 1, 13) FROM sub_waste WHERE handle = ${handle}), ''))
-           WHERE ?8 = 1 AND h IS NOT NULL AND d >= ?4 AND w > d * ?5 AND EXISTS (SELECT 1 FROM sub_queue WHERE seq = ?1 AND state = 'claimed' AND claim = ?7)
+           WHERE h IS NOT NULL AND d >= ?4 AND w > d * ?5 AND EXISTS (SELECT 1 FROM sub_queue WHERE seq = ?1 AND state = 'claimed' AND claim = ?7)
          ON CONFLICT (handle) DO UPDATE SET until = excluded.until, rate = excluded.rate, decided = excluded.decided,
            wasted = excluded.wasted, penalized_at = excluded.penalized_at`,
-      ).bind(seq, until, nowIso, WASTE_MIN_DECIDED, WASTE_RATE, cut, claim, wasted ? 1 : 0),
+      ).bind(seq, until, nowIso, WASTE_MIN_DECIDED, WASTE_RATE, cut, claim),
       // a penalty set now (penalized_at = now): extends the handle's run that still holds, or starts a new one
       this.db.prepare(
         `UPDATE sub_waste_runs SET until = ?2 WHERE handle = ${handle} AND until > ?3
@@ -844,6 +850,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
            WHERE handle = ${handle} AND penalized_at = ?2 AND NOT EXISTS (SELECT 1 FROM sub_waste_runs WHERE handle = ${handle} AND until > ?2)`,
       ).bind(seq, nowIso),
     ];
+    return wasted ? all : all.slice(0, 2);   // only a wasted file can start a penalty
   }
   /**
    * A handle's waste rate (WASTE_*): its rolling window (decided, wasted) and, while it holds, its penalty (deprioritized

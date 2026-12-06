@@ -237,9 +237,19 @@ INFRA=""
 if [ $RC -eq 1 ]; then
   if grep -aqE '^INTERNAL PANIC: out of memory' "$ERR" 2>/dev/null; then INFRA="Lean ran out of memory"
   elif printf '%s\n' "$MSGS" | SUB="$SUB" python3 -I -c '
-import json, os, re, sys
+import glob, json, os, re, sys
 # Lean 4.33: "object file \x27<path>\x27 of module <M> does not exist", "failed to read file \x27<path>.olean\x27..."
-missing = re.compile(r"^object file \x27([^\x27]*)/\.lake/build/lib/lean/([^\x27]*)\.olean\x27 of module \S+ does not exist")
+missing = re.compile(r"^object file \x27(?:([^\x27]*)/)?\.lake/build/lib/lean/([^\x27]*)\.olean\x27 of module \S+ does not exist")
+# a whole library not built here (an empty Mathlib cache): "unknown module prefix \x27<Root>\x27" (then the search path)
+prefix = re.compile(r"^unknown module prefix \x27\W*(\w+)\W*\x27")
+def library(root):
+    # a library root the checker provides: Lean\x27s own, or a source tree in this workspace or one of its packages
+    if root in ("Init", "Std", "Lean", "Lake"):
+        return True
+    for d in ["."] + glob.glob(".lake/packages/*"):
+        if os.path.isfile(d + "/" + root + ".lean") or os.path.isdir(d + "/" + root):
+            return True
+    return False
 unreadable = re.compile(r"^failed to read file \x27[^\x27]*\.olean\x27")
 data = os.fsdecode(sys.stdin.buffer.read())
 for line in data.split("\n"):
@@ -255,7 +265,10 @@ for line in data.split("\n"):
     g = missing.match(text)
     # missing, but its source is in the package (a module that exists, not built here): ours; no source: no such
     # module, an error of the file itself
-    if g and os.path.isfile(g.group(1) + "/" + g.group(2) + ".lean"):
+    if g and os.path.isfile((g.group(1) or ".") + "/" + g.group(2) + ".lean"):
+        sys.exit(0)
+    g = prefix.match(text)
+    if g and library(g.group(1)):
         sys.exit(0)
 sys.exit(1)'; then INFRA="an imported module's compiled file (.olean) is missing or unreadable"; fi
 fi

@@ -437,6 +437,31 @@ class CheckTest(unittest.TestCase):
         # a module that does not exist (no source in its package either) is the file's own error, whatever imports it
         log = f"@SUB@:2:0: error: object file '{pkg}/.lake/build/lib/lean/Mathlib/NoSuchModule.olean' of module Mathlib.NoSuchModule does not exist\n"
         self.check(log, 1, "rejected", "does not compile", compiler_exit=1)
+        # a relative path to a package-local module is read the same way (the workspace itself)
+        (Path(self.fc) / "Rel").mkdir(exist_ok=True)
+        (Path(self.fc) / "Rel" / "Foo.lean").write_text("-- a module of the workspace\n", encoding="utf-8")
+        try:
+            log = "@SUB@:1:0: error: object file '.lake/build/lib/lean/Rel/Foo.olean' of module Rel.Foo does not exist\n"
+            self.check(log, 2, "fault", "checker infrastructure: an imported module's compiled file (.olean) is missing or unreadable (Lean exit 1)",
+                       compiler_exit=1)
+        finally:
+            shutil.rmtree(Path(self.fc) / "Rel")
+        # a whole library not built (an empty Mathlib cache): Lean's "unknown module prefix" for a root the checker
+        # provides (Lean's own, or a source tree of a package) is ours; for a root nothing provides, the file's own error
+        lib = Path(self.fc) / ".lake" / "packages" / "testpkg"
+        (lib / "TestLib").mkdir(parents=True, exist_ok=True)
+        try:
+            for root in ("Init", "TestLib", "«TestLib»"):
+                with self.subTest(root=root):
+                    log = f"@SUB@:1:0: error: unknown module prefix '{root}'\n\nNo directory '{root}' or file '{root}.olean' in the search path entries:\n/x\n"
+                    self.check(log, 2, "fault", "checker infrastructure: an imported module's compiled file (.olean) is missing or unreadable (Lean exit 1)",
+                               compiler_exit=1, shown_log=log.replace("\n\nNo directory", "\n\nNo directory"))
+            for log in ("@SUB@:1:0: error: unknown module prefix 'NoSuchLib'\n",
+                        "other.lean:1:0: error: unknown module prefix 'Init'\n"):
+                with self.subTest(log):
+                    self.check(log, 1, "rejected", "does not compile", compiler_exit=1)
+        finally:
+            shutil.rmtree(Path(self.fc) / ".lake" / "packages" / "testpkg")
 
     def test_compiler_exit(self):
         for code, reason in ((1, "does not compile"), (124, "timeout: over 30 minutes"), (137, "does not compile (exit 137: killed)"), (2, "does not compile (exit 2)")):

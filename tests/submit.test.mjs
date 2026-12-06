@@ -1357,6 +1357,41 @@ test("the queue: the keep backstop's clock stops while a handle is deprioritized
   assert.equal(KEEP_MAX_HOURS, 96);
 });
 
+test("the queue: a penalized handle's overdue starved submission is in the claim window however many others wait (Metavert's review of #202397, P1)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const s = new D1SubmitStore(d1(db));
+  const t0 = new Date(), H = (h) => new Date(t0.getTime() + h * 3600_000).toISOString();
+  for (const h of ["p1a", "p1b", "pz"]) keysOf[h] = OTHER.pub;
+  await bulk(db, s, "p1a", 110, H(-5), "pa");
+  await bulk(db, s, "p1b", 110, H(-5), "pb");
+  const [z] = await bulk(db, s, "pz", 1, H(-60), "pz");
+  db.prepare("INSERT INTO sub_keeps (seq, n, since, last_at, kept, first_at) VALUES (?, 1, ?, ?, 1, ?)").run(z, H(-50), H(-50), H(-50));
+  db.prepare("INSERT INTO sub_waste (handle, until, rate, decided, wasted, penalized_at) VALUES ('pz', ?, 1, 50, 50, ?)").run(H(40), H(-32));
+  const got = await s.claim(10, 8e6, "claimp1", 3600, t0, FAR);
+  // the guard takes it (220 others wait, over the 200 window: before, it was sorted out of the window)
+  assert.ok(got.some((f) => f.seq === z), JSON.stringify(got.map((f) => f.handle)));
+  // not overdue yet (first keep 30 h ago): it waits at the back
+  const [y] = await bulk(db, s, "pz", 1, H(-60), "py");
+  db.prepare("INSERT INTO sub_keeps (seq, n, since, last_at, kept, first_at) VALUES (?, 1, ?, ?, 1, ?)").run(y, H(-30), H(-30), H(-30));
+  const next = await s.claim(10, 8e6, "claimp2", 3600, new Date(H(2)), FAR);
+  assert.ok(next.every((f) => f.handle !== "pz"));
+});
+
+test("the queue: in turns, a submission over the claim's bytes is passed over, not the end of the claim (Metavert's review of #202397, P2)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const s = new D1SubmitStore(d1(db));
+  const t0 = new Date(), H = (h) => new Date(t0.getTime() + h * 3600_000).toISOString();
+  for (const h of ["p2a", "p2b", "p2c"]) keysOf[h] = OTHER.pub;
+  const a = await bulk(db, s, "p2a", 12, H(-9), "qa");
+  const [big] = await bulk(db, s, "p2b", 1, H(-8), "qb");
+  db.prepare("UPDATE sub_blobs SET size = 5000000 WHERE sha256 = (SELECT sha256 FROM sub_receipts WHERE seq = ?)").run(big);
+  const c = await bulk(db, s, "p2c", 48, H(-7), "qc");
+  const got = await s.claim(60, 1e6, "claimp2a", 3600, t0, FAR);
+  const by = (h) => got.filter((f) => f.handle === h).length;
+  // the big one does not fit: the 48 small ones after it are still taken
+  assert.deepEqual([by("p2a"), by("p2b"), by("p2c")], [a.length, 0, c.length]);
+});
+
 // --- door storage: what a submission may add is reserved before anything is written; files only with their receipts ----
 const count = (db, sql, ...a) => Number(db.prepare(sql).get(...a).n);
 const seedHour = (db, handle, n, at = new Date().toISOString()) => {
