@@ -1588,6 +1588,20 @@ test("the queue: a share cap below the others' submissions leaves no claim mostl
     const got = await s.claim(100, 8e6, "claimf1b", 3600, t0, FAR);
     assert.equal(got.length, 100, JSON.stringify(got.map((f) => f.handle)));
   }
+  {
+    // round 11: the fill round only once the cap took nothing; a round that took something recounts the shares (a
+    // handle of 35-file submissions does not take 70 when the one-file handles left can fill the claim)
+    const db = new sqlite.DatabaseSync(":memory:");
+    const s = new D1SubmitStore(d1(db));
+    const t0 = new Date(), H = (h) => new Date(t0.getTime() + h * 3600_000).toISOString();
+    for (const h of ["f2c", "f2d", "f2e"]) keysOf[h] = OTHER.pub;
+    for (let j = 0; j < 4; j++) await multi(s, "f1a", 35, `h${j}x`, new Date(t0.getTime() - 600_000));
+    await bulk(db, s, "f1b", 100, H(-9), "hb");
+    for (const h of ["f2c", "f2d", "f2e"]) await bulk(db, s, h, 1, H(-9), `h${h}`);
+    const got = await s.claim(100, 8e6, "claimf1c", 3600, t0, FAR);
+    const by = (h) => got.filter((f) => f.handle === h).length;
+    assert.deepEqual([by("f1a"), by("f1b"), by("f2c") + by("f2d") + by("f2e")], [35, 62, 3]);
+  }
 });
 
 // --- door storage: what a submission may add is reserved before anything is written; files only with their receipts ----

@@ -719,7 +719,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     // others; the first one always (the door keeps a submission within a claim's limits), within the shares
     // (CLAIM_SHARE, CLAIM_STARVE_HOURS, above). Each submission is claimed by one statement, so two
     // jobs never split one.
-    let capOff = false;   // (a fill round: below)
+    let capOff = false, prevOthersWait = false;   // (a fill round: below)
     for (let round = 0; round < 6 && got < n; round++) {
       // The window: the 200 first in turns (penalized handles last); and, outside it, at most one more row only the
       // starvation guard may take (guard_only): the oldest overdue starved submission (first keep
@@ -747,6 +747,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       // count in no share (the authors, the refused) and do not hold the guard back; the guard takes one of them only
       // once its first keep is CLAIM_STARVE_OVERDUE_HOURS old (before the backstop, KEEP_MAX_HOURS, would end it).
       const othersWait = win.some((g) => !Number(g.penalized));
+      if (prevOthersWait && !othersWait) capOff = false;   // (the penalized handles' turn: their shares from the start)
+      prevOthersWait = othersWait;
       const live = othersWait ? win.filter((g) => !Number(g.penalized)) : win;
       // the shares count only who can still be served in this claim (P2 of #202397's review): not a submission that no
       // longer fits its room (files, bytes), one claimed alone once anything is taken, or a refused one over the
@@ -800,8 +802,9 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         if (alone && took) { solo = true; break; }   // nothing else in this claim
       }
       if (solo) break;
-      if (!progressed && !(capHeld && !capOff)) break;
-      if (capHeld && got < n) capOff = true;
+      // the fill round only after a round that took nothing because of the cap (a round that took something recounts
+      // the shares first: those who drained no longer count)
+      if (!progressed) { if (!capHeld || capOff) break; capOff = true; }
     }
     if (got) await record();
     return this.withGroups((await held()).results.map(toQueueFile));
