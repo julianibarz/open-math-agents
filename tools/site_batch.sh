@@ -199,11 +199,11 @@ time_left "$check_max" || { log "the run's deadline is too near for a claim's ch
 # The server failing before any file of the claim was sent: exit 7 (back off), below.
 REMOTE=0; r_backoff=0; LF=(python3 -I "$ROOT/tools/leanfast.py")
 [[ ${SITE_REMOTE_WAVES:-0} == 1 && -n ${LEANFAST_URL:-} && -n ${LEANFAST_KEY_ID:-} && -n ${LEANFAST_SECRET:-} ]] && REMOTE=1
-claim_n=${SITE_BATCH_MAX:-100}; renew_tick=$renew_every
+claim_n=${SITE_BATCH_MAX:-100}
 if (( REMOTE )); then
   source "$ROOT/tools/site_batch_remote.sh" || die "cannot load tools/site_batch_remote.sh"
   # (the server batches' leases are renewed at least every lease_s / 3, the site's claim still every renew_every)
-  r_lease=$(r_num "${SITE_REMOTE_LEASE:-}" 900 60 7200); (( r_lease / 3 < renew_tick )) && renew_tick=$(( r_lease / 3 ))
+  r_lease=$(r_num "${SITE_REMOTE_LEASE:-}" 900 60 7200)
   room=$("${LF[@]}" capacity 2>/dev/null | jq -r 'if .status == 200 and (.body.room | type) == "number" and .body.room >= 0 then .body.room | floor else "" end' 2>/dev/null) || room=""
   if [[ ! $room =~ ^[0-9]+$ ]]; then
     [[ ${SITE_REMOTE_FAULT:-defer} == local ]] || { log "the checking server did not answer (capacity): nothing claimed"; exit 0; }
@@ -211,19 +211,41 @@ if (( REMOTE )); then
   elif (( room == 0 )); then log "the checking server's queue is full (room 0): nothing claimed"; exit 0
   else [[ $claim_n =~ ^[0-9]{1,6}$ ]] && (( room >= 10#$claim_n )) || claim_n=$room; log "the checking server has room for $room files: claiming up to $claim_n"; fi
 fi
-rm -f "$BC/renewal.stop" "$BC/remote.batches"
+rm -f "$BC/renewal.stop" "$BC/remote.batches" "$BC/remote.done"
 # (remote: the claim's batches on the checking server still open are cancelled on any exit, die and signals included)
-if (( REMOTE )); then trap 'r_cancel_all; renewal_stop' EXIT; else trap renewal_stop EXIT; fi
+if (( REMOTE )); then trap 'r_exit; renewal_stop' EXIT; else trap renewal_stop EXIT; fi
+if (( ! REMOTE )); then
 ( main_pid=$$; ( trap 'kill "$s" 2>/dev/null; exit 0' TERM
-    ticks=0; per=$(( (renew_every + renew_tick - 1) / renew_tick ))   # (1 unless remote: a renewal every tick)
     while kill -0 "$main_pid" 2>/dev/null; do
-      command sleep "$renew_tick" & s=$!; wait "$s"   # (the program: never a shell function named sleep)
+      command sleep "$renew_every" & s=$!; wait "$s"   # (the program: never a shell function named sleep)
       kill -0 "$main_pid" 2>/dev/null && [[ ! -e $BC/renewal.stop ]] || break
-      ticks=$(( ticks + 1 ))
-      if (( ticks >= per )); then ticks=0; queue_api "$(jq -nc --arg c "$CLAIM" '{action: "renew", claim: $c}')" > /dev/null 2>&1 || true; fi
-      # (and the leases of this claim's batches on the checking server: a landing wave does not poll their events)
-      if [[ -s $BC/remote.batches ]]; then while read -r b; do "${LF[@]}" renew "$b" > /dev/null 2>&1 || true; done < "$BC/remote.batches"; fi
+      queue_api "$(jq -nc --arg c "$CLAIM" '{action: "renew", claim: $c}')" > /dev/null 2>&1 || true
     done ) > /dev/null 2>&1 & echo $! > "$BC/renewal.pid" )
+else
+# (remote: two clocks, each with its own due time: the site's claim every renew_every, first, never held up by the
+# server; the leases of this claim's batches on the checking server open (in $BC/remote.batches, not in remote.done)
+# every lease_s / 3 (a landing wave does not poll their events), each call cut at 10 s, and the rest left for the
+# next tick (after the site's renewal) when the site's renewal falls due meanwhile)
+( main_pid=$$; ( trap 'kill "$s" 2>/dev/null; exit 0' TERM
+    now=$(date +%s); site_due=$(( now + renew_every )); srv_due=$(( now + r_lease / 3 ))
+    while kill -0 "$main_pid" 2>/dev/null; do
+      command sleep 2 & s=$!; wait "$s"
+      kill -0 "$main_pid" 2>/dev/null && [[ ! -e $BC/renewal.stop ]] || break
+      if (( $(date +%s) >= site_due )); then
+        site_due=$(( $(date +%s) + renew_every )); queue_api "$(jq -nc --arg c "$CLAIM" '{action: "renew", claim: $c}')" > /dev/null 2>&1 || true
+      fi
+      (( $(date +%s) >= srv_due )) || continue
+      all=1
+      if [[ -s $BC/remote.batches ]]; then
+        while read -r b; do
+          (( $(date +%s) < site_due )) || { all=0; break; }
+          grep -qxF -- "$b" "$BC/remote.done" 2> /dev/null && continue
+          timeout 15 "${LF[@]}" renew "$b" > /dev/null 2>&1 || true
+        done < "$BC/remote.batches"
+      fi
+      (( all )) && srv_due=$(( $(date +%s) + r_lease / 3 ))
+    done ) > /dev/null 2>&1 & echo $! > "$BC/renewal.pid" )
+fi
 ans=$(queue_api "$(jq -nc --arg c "$CLAIM" --argjson n "$claim_n" '{action: "claim", claim: $c, n: $n}')") || die "cannot claim from the site's queue"
 jq -e '.files | length > 0' <<< "$ans" > /dev/null || { log "the site's queue is empty"; exit 0; }
 declare -A SLOWREP=() REPORTED=() ENVC=(); declare -a AT_MS=() SLOW=() ATTEMPTS=() SEQ=() ENTRY=() PATHS=() BLOB=() HANDLE=() AT=() AT_ISO=() AGENT=() MODEL=() KIND=() STATUS=() VERDICT=() REASON=() WAIT=() RETRY=() KEEP=() SUBM=() GROUP=() REFUSED=() CLAIMS=()
@@ -283,13 +305,12 @@ done < <(jq -c '.files[]' <<< "$ans")
 log "claim $CLAIM: $N files (receipts ${SEQ[0]}..${SEQ[N-1]})"
 START=$("${G[@]}" rev-parse refs/batch/main)
 results() {  # the report: landed / defer / rejected / fault for every file (not reported in a wave already); $1 "wave":
-  # only the files landed or rejected so far (marked as reported)
+  # only the files landed or rejected so far
   local i out=""
   for (( i = 0; i < N; i++ )); do
     [[ -z ${REPORTED[$i]:-} ]] || continue
     if [[ ${1:-} == wave ]]; then
       [[ -n ${LANDED_AT[$i]:-} || ${VERDICT[$i]} == rejected ]] || continue
-      REPORTED[$i]=1
     fi
     if [[ -n ${LANDED_AT[$i]:-} ]]; then out+=$(jq -nc --argjson s "${SEQ[$i]}" --arg c "${LANDED_AT[$i]}" '{seq: $s, outcome: "landed", sha: $c}')
     elif [[ ${VERDICT[$i]} == defer ]]; then
@@ -309,21 +330,19 @@ report() {
     die "could not report the outcomes (the claim returns to the queue in an hour; landed files are recognised on main by their Receipt line)"
   jq -e '[.results[] | select(.ok != true)] | length == 0' <<< "$ans" > /dev/null || log "some outcomes were not recorded: $(jq -c '[.results[] | select(.ok != true) | .seq]' <<< "$ans")"
 }
-report_wave() {  # (remote waves) the files landed or rejected so far, reported now; on failure the last report has them
-  # (a row the site did not record, ok not true, is not marked reported: the last report sends it again)
-  local r ans s k; declare -A before=(); for r in "${!REPORTED[@]}"; do before[$r]=1; done
-  results wave > "$BC/wave.json"   # (not in a subshell: it marks them reported)
-  r=$(cat "$BC/wave.json"); [[ $r != "[]" ]] || return 0
-  if ans=$(queue_api "$(jq -nc --arg c "$CLAIM" --argjson r "$r" '{action: "report", claim: $c, results: $r}')"); then
-    log "wave: reported $(jq length <<< "$r") decided files"
-    if ! jq -e '[.results[] | select(.ok != true)] | length == 0' <<< "$ans" > /dev/null; then
-      log "some outcomes were not recorded (the last report sends them again): $(jq -c '[.results[] | select(.ok != true) | .seq]' <<< "$ans")"
-      while read -r s; do for (( k = 0; k < N; k++ )); do [[ ${SEQ[$k]} == "$s" ]] && unset "REPORTED[$k]"; done; done < <(
-        jq -r --argjson sent "$r" '([.results[]? | select(.ok == true) | .seq] ) as $ok | $sent[] | .seq | select(. as $q | $ok | index($q) | not)' <<< "$ans" 2>/dev/null)
-    fi
-  else
-    REPORTED=(); for r in "${!before[@]}"; do REPORTED[$r]=1; done; log "wave: the report failed (the last report has these files)"
+report_wave() {  # (remote waves) the files landed or rejected so far, reported now: only a row the site acknowledged
+  # (ok: true) is marked reported; any other (ok: false, missing from its answer, the report failed) is sent again by the
+  # next wave or the last report
+  local r ans s k
+  r=$(results wave); [[ $r != "[]" ]] || return 0
+  if ! ans=$(queue_api "$(jq -nc --arg c "$CLAIM" --argjson r "$r" '{action: "report", claim: $c, results: $r}')"); then
+    log "wave: the report failed (the next report has these files)"; return 0
   fi
+  while read -r s; do for (( k = 0; k < N; k++ )); do [[ ${SEQ[$k]} == "$s" ]] && REPORTED[$k]=1; done; done < <(
+    jq -r --argjson sent "$r" '[$sent[].seq] as $q | .results[]? | select(.ok == true) | .seq | select(. as $s | $q | index($s))' <<< "$ans" 2>/dev/null)
+  log "wave: reported $(jq length <<< "$r") decided files"
+  s=$(jq -c --argjson sent "$r" '([.results[]? | select(.ok == true) | .seq]) as $ok | [$sent[].seq | select(. as $q | $ok | index($q) | not)]' <<< "$ans" 2>/dev/null)
+  [[ -z $s || $s == "[]" ]] || log "some outcomes were not recorded (the next report sends them again): $s"
 }
 declare -a LANDED_AT=()
 
@@ -1100,7 +1119,8 @@ if (( has_accepted )); then
 fi
 }
 if (( REMOTE )); then remote_checks; fi
-run_phases
+# (remote: once the claim lapsed or its landing stopped, nothing is checked here: remote_checks gave those files back)
+if (( REMOTE )) && { (( lapsed )) || [[ -n $stop ]]; }; then log "the claim's landing stopped: no checks here"; else run_phases; fi
 land_accepted
 for (( i = 0; i < N; i++ )); do   # filing order not decidable yet: in a quarter of an hour
   [[ -n ${WAIT[$i]:-} && -z ${VERDICT[$i]} ]] && { VERDICT[$i]=defer; RETRY[$i]=$(( $(date +%s) + 900 )); }

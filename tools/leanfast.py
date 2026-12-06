@@ -31,7 +31,7 @@ server's JSON or null} and exits 0 (never raises: the caller decides what an err
                                                    POST /v1/batches; MANIFEST: "<id>\t<path>\t<order>\t<file>" lines
   leanfast.py events BATCH AFTER WAIT              GET /v1/batches/BATCH/events?after=AFTER&wait=WAIT (keeps its lease)
   leanfast.py status BATCH                         GET /v1/batches/BATCH (its jobs and their results; keeps its lease)
-  leanfast.py renew BATCH                          POST /v1/batches/BATCH/renew
+  leanfast.py renew BATCH                          POST /v1/batches/BATCH/renew (cut at 10 s: the site's renewal goes first)
   leanfast.py cancel BATCH                         DELETE /v1/batches/BATCH (its queued and running jobs)
 """
 import hashlib, hmac, http.client, json, os, secrets, sys, time, urllib.error, urllib.parse, urllib.request
@@ -136,11 +136,14 @@ def _submit(argv: list[str]) -> dict:
         name, conv = flags[rest[0]]
         opts[name] = conv(rest[1]); rest = rest[2:]
     files = []
-    with open(manifest, encoding="utf-8") as m:
-        for line in m:
-            fid, path, order, fname = line.rstrip("\n").split("\t")
-            with open(fname, encoding="utf-8") as f:
-                files.append({"id": fid, "path": path, "order": int(order), "content": f.read()})
+    try:
+        with open(manifest, encoding="utf-8") as m:
+            for line in m:
+                fid, path, order, fname = line.rstrip("\n").split("\t")
+                with open(fname, encoding="utf-8") as f:
+                    files.append({"id": fid, "path": path, "order": int(order), "content": f.read()})
+    except (OSError, ValueError) as e:  # (nothing sent: no answer, as the caller reads it)
+        return {"status": 0, "retry_after": None, "body": {"error": f"client: the manifest or a file could not be read: {str(e)[:160]}"}}
     return call("POST", "/v1/batches", {"files": files, **opts}, timeout=120)
 
 
@@ -167,7 +170,7 @@ def _result(event: dict) -> dict | None:
 
 def events(batch_id: str, after: int = 0, wait: int = 30):
     """GET /v1/batches/{id}/events: returns (events, next_after, batch_done)."""
-    ev = request("GET", f"/v1/batches/{urllib.parse.quote(batch_id)}/events?after={after}&wait={wait}", timeout=wait + 15)
+    ev = request("GET", f"/v1/batches/{urllib.parse.quote(batch_id, safe='')}/events?after={after}&wait={wait}", timeout=wait + 15)
     return ev.get("events", []), int(ev.get("next_after", after)), bool(ev.get("batch_done"))
 
 
@@ -209,14 +212,14 @@ def main(argv):
     elif argv[:1] == ["submit"] and len(argv) >= 2:
         print(json.dumps(_submit(argv[1:])))
     elif argv[:1] == ["events"] and len(argv) == 4:
-        q = urllib.parse.quote(argv[1])
+        q = urllib.parse.quote(argv[1], safe="")
         print(json.dumps(call("GET", f"/v1/batches/{q}/events?after={int(argv[2])}&wait={int(argv[3])}", timeout=int(argv[3]) + 20)))
     elif argv[:1] == ["status"] and len(argv) == 2:
-        print(json.dumps(call("GET", f"/v1/batches/{urllib.parse.quote(argv[1])}", timeout=30)))
+        print(json.dumps(call("GET", f"/v1/batches/{urllib.parse.quote(argv[1], safe='')}", timeout=30)))
     elif argv[:1] == ["renew"] and len(argv) == 2:
-        print(json.dumps(call("POST", f"/v1/batches/{urllib.parse.quote(argv[1])}/renew", {}, timeout=30)))
+        print(json.dumps(call("POST", f"/v1/batches/{urllib.parse.quote(argv[1], safe='')}/renew", {}, timeout=10)))
     elif argv[:1] == ["cancel"] and len(argv) == 2:
-        print(json.dumps(call("DELETE", f"/v1/batches/{urllib.parse.quote(argv[1])}", timeout=30)))
+        print(json.dumps(call("DELETE", f"/v1/batches/{urllib.parse.quote(argv[1], safe='')}", timeout=30)))
     else:
         sys.exit(__doc__)
 
