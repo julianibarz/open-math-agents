@@ -862,6 +862,19 @@ fi
 # which it turns into defer, ...) goes back unchecked: "needs hosted runner: <why>", keeping its place (no try,
 # runnerFault or week used; tried again after SITE_NO_LOCAL_RETRY, 3600 s), reported with needsLocal, and the claim
 # asks the site for noLocal: a submission with such a file is left to a claim without it (a GitHub-hosted lane).
+# OMA_NO_LOCAL_CHECKS=1: the runner's own hard switch, read from this process's environment only (the rented runner sets
+# it in its .env or service environment, so every step of every job on it has it; it is no repository variable, and no
+# workflow sets or clears it). It implies SITE_NO_LOCAL_LEAN=1 (all of the above) and forces SITE_REMOTE_ACCEPT=land and
+# SITE_REMOTE_FAULT=defer whatever the repository's variables say: without the checking server (SITE_REMOTE_WAVES=1,
+# LEANFAST_*, SITE_SECOND_TRY not 0) exit 9 before anything is claimed. tools/batch_check.sh and tools/check.sh refuse
+# to start under it.
+OMA_NOLOCAL=0; [[ ${OMA_NO_LOCAL_CHECKS:-0} == 0 ]] || OMA_NOLOCAL=1   # (anything but 0 or unset: on, fail closed)
+nl_src="no Lean on this runner"
+if (( OMA_NOLOCAL )); then
+  SITE_NO_LOCAL_LEAN=1; SITE_REMOTE_ACCEPT=land; SITE_REMOTE_FAULT=defer
+  nl_src="OMA_NO_LOCAL_CHECKS=1, this runner's own switch: no Lean on this runner"
+  log "OMA_NO_LOCAL_CHECKS=1: no Lean on this runner; SITE_NO_LOCAL_LEAN=1, SITE_REMOTE_ACCEPT=land and SITE_REMOTE_FAULT=defer forced"
+fi
 REMOTE=0; r_backoff=0; LF=(python3 -I "$ROOT/tools/leanfast.py")
 NOLOCAL=0; [[ ${SITE_NO_LOCAL_LEAN:-0} == 0 ]] || NOLOCAL=1   # (anything but 0 or unset: on, fail closed)
 nolocal_retry=${SITE_NO_LOCAL_RETRY:-3600}; [[ $nolocal_retry =~ ^[0-9]{1,6}$ ]] || nolocal_retry=3600
@@ -870,7 +883,7 @@ if (( REMOTE )) && [[ ${SITE_SECOND_TRY:-1} == 0 ]]; then   # (second_try_ok, be
   REMOTE=0; log "SITE_SECOND_TRY=0: the checking server is not used; this claim is checked here"
 fi
 if (( NOLOCAL )) && { (( ! REMOTE )) || [[ ${SITE_REMOTE_ACCEPT:-check} != land ]]; }; then
-  log "error: SITE_NO_LOCAL_LEAN=1 (no Lean on this runner) needs the checking server in land mode (SITE_REMOTE_WAVES=1, SITE_REMOTE_ACCEPT=land, LEANFAST_URL, LEANFAST_KEY_ID, LEANFAST_SECRET; SITE_SECOND_TRY not 0): nothing claimed, nothing checked"
+  log "error: SITE_NO_LOCAL_LEAN=1 ($nl_src) needs the checking server in land mode (SITE_REMOTE_WAVES=1, SITE_REMOTE_ACCEPT=land, LEANFAST_URL, LEANFAST_KEY_ID, LEANFAST_SECRET; SITE_SECOND_TRY not 0): nothing claimed, nothing checked"
   exit 9
 fi
 claim_n=${SITE_BATCH_MAX:-100}
@@ -1315,7 +1328,7 @@ with_files() {  # a tree of commit $1 plus the files whose indexes follow
 check_one() {  # $1 index, $2 phase tip; writes $BC/v.<index>.json
   local i=$1 tip=$2 tree commit out
   # (SITE_NO_LOCAL_LEAN=1: never reached, run_phases gives every file back; should it be, no Lean here, ever)
-  (( ! NOLOCAL )) || die "SITE_NO_LOCAL_LEAN=1: a check here was about to run (${PATHS[$i]}): stopped, nothing compiled"
+  (( ! NOLOCAL )) || die "SITE_NO_LOCAL_LEAN=1 ($nl_src): a check here was about to run (${PATHS[$i]}): stopped, nothing compiled"
   rm -f "$BC/check.$i.log"   # (log_times: this check's line or none)
   tree=$(with_files "$tip" "$i") &&
     commit=$("${G[@]}" -c user.name=batch -c user.email=batch@localhost commit-tree "$tree" -p "$tip" -m "site receipt ${SEQ[$i]}: ${PATHS[$i]}") ||
@@ -1375,7 +1388,9 @@ TIP=$START; declare -A LATE=(); checked=0
 # (a function, run after the landing's definitions below: on the remote path, after remote_checks, on what is left to
 # check here; else on every file, as before)
 run_phases() {
-if (( NOLOCAL )); then   # (no Lean here: whatever is left undecided goes back for a hosted runner, never checked)
+if (( NOLOCAL )); then   # (no Lean here: the checks here never start; whatever is left undecided goes back for a
+  # hosted runner, never checked: an exit here instead would leave the claim to lapse, its files neither checked nor back)
+  log "SITE_NO_LOCAL_LEAN=1 ($nl_src): the checks here do not start"
   for (( i = 0; i < N; i++ )); do
     [[ -z ${VERDICT[$i]} && -z ${WAIT[$i]:-} ]] && needs_hosted "$i" "${LOCALWHY[$i]:-not decided by the checking server}"
   done

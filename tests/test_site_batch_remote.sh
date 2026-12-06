@@ -19,7 +19,8 @@
 # changed; 71b, 77-80): the time kept for the checks here (no wave past it, cancels within 30 s); SITE_NO_LOCAL_LEAN=1
 # (nothing checked here: back for a hosted runner, needsLocal, noLocal; refused without land mode); a check alone owed
 # is made here, never sent; a cap of 0; classification by lts-check's own words and fields (a forged "leanfast:" line,
-# the shortest rule's lazy read, the audit's output); timing lines from numbers only.
+# the shortest rule's lazy read, the audit's output); timing lines from numbers only. OMA_NO_LOCAL_CHECKS (81): the
+# runner's own switch implies SITE_NO_LOCAL_LEAN and forces land and defer; every route that would check here goes back.
 # Without SITE_REMOTE_WAVES nothing changes: tests/test_site_batch.sh. Run: bash tests/test_site_batch_remote.sh
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -1142,4 +1143,62 @@ grep -qE 'statements/t4\.lean \(receipt 704\) times: checking server: wall=4\.32
 sed -i 's|^cat "'"$fx"'/times" >&2; ||' "$fx/check.sh"
 
 echo
+# 81. OMA_NO_LOCAL_CHECKS=1 (the rented runner's own hard switch, from its environment; SITE_NO_LOCAL_LEAN 0 or unset):
+# it implies SITE_NO_LOCAL_LEAN=1 and forces SITE_REMOTE_ACCEPT=land and SITE_REMOTE_FAULT=defer (the variables say
+# check and local here). Without the checking server (SITE_REMOTE_WAVES not 1, a LEANFAST_* missing, SITE_SECOND_TRY=0):
+# exit 9, nothing claimed or sent; the server down at capacity: nothing claimed. With it, nothing is checked here: every
+# route that would check here goes back unchecked, "needs hosted runner: <why>", needsLocal, no try (no slow,
+# runnerFault or keep; never rejected for its week): a shorter proof replacing one on main, an accept without parity,
+# one without env_pinned, a lint fault, a file that is not valid UTF-8, the runner-fault cap, a check alone owed; a
+# proof whose statement goes back waits with it; a server fault is a deferral (runnerFault), never a check here; the
+# server's own verdicts land (land forced) or are rejected; run_phases' checks do not start.
+oma=(OMA_NO_LOCAL_CHECKS=1 SITE_NO_LOCAL_LEAN=0 SITE_REMOTE_ACCEPT=check SITE_REMOTE_FAULT=local)
+for v in "SITE_REMOTE_WAVES=0" "LEANFAST_URL=" "LEANFAST_KEY_ID=" "LEANFAST_SECRET=" "SITE_SECOND_TRY=0" "-u SITE_REMOTE_WAVES"; do
+  setup; echo "810 statements/n1.lean alice fine-n1" | claim
+  # shellcheck disable=SC2086  # (word-split on purpose)
+  env $v "${oma[@]}" bash -c 'WS="$1/ws" BC="$1/bc" LANES=2 bash "$1/repo/tools/site_batch.sh" > "$1/out" 2> "$1/err"' _ "$fx"; rc=$?
+  (( rc == 9 )) && [[ $(local_checks) == 0 && ! -s $MOCK_LF/calls.log ]] && ! jq -e 'select(.action == "claim")' "$MOCK_SITE/requests.log" > /dev/null &&
+    grep -q "SITE_NO_LOCAL_LEAN=1 (OMA_NO_LOCAL_CHECKS=1, this runner's own switch: no Lean on this runner) needs the checking server" "$fx/err" ||
+    fail "OMA_NO_LOCAL_CHECKS=1, no server ($v): exit $rc, local $(local_checks): $(tail -2 "$fx/err")"
+done
+setup; echo "809 statements/n1.lean alice fine-n1" | claim
+env LEANFAST_URL=http://127.0.0.1:9 "${oma[@]}" bash -c 'WS="$1/ws" BC="$1/bc" LANES=2 bash "$1/repo/tools/site_batch.sh" > "$1/out" 2> "$1/err"' _ "$fx"; rc=$?
+(( rc == 0 && $(local_checks) == 0 )) && grep -q "the checking server did not answer (capacity): nothing claimed" "$fx/err" &&
+  ! jq -e 'select(.action == "claim")' "$MOCK_SITE/requests.log" > /dev/null || fail "OMA_NO_LOCAL_CHECKS=1, capacity down: exit $rc: $(tail -3 "$fx/err")"
+setup
+echo "theorem s2 : True := trivial" > "$fx/seed/proofs/s2.lean"; git -C "$fx/seed" add -A; git -C "$fx/seed" commit -qm p2; git -C "$fx/seed" push -q "file://$fx/origin.git" main
+printf '%s\n' "811 proofs/s2.lean alice p-s2" "812 statements/k2.lean bob noparity-k2" "813 statements/k3.lean carol unpinned-k3" \
+  "814 statements/k4.lean dave lintbad-k4" "815/s814 proofs/k4.lean dave p-k4" "816 statements/k6.lean erin notutf8-k6" \
+  "817 statements/k7.lean frank fine-k7" "818 statements/k8.lean gina fine-k8" "819 statements/k9.lean hal flaky-k9" \
+  "820 statements/k0.lean ivy fine-k0" "821 statements/kr.lean jay rejectme-kr" | claim
+runf 817 3; slow 818 1; old 812; old 814; old 816
+# (a file that is not valid UTF-8: the site's JSON cannot carry one, so iconv is made to say so for this one)
+mkdir -p "$fx/bin-iconv"; real_iconv=$(command -v iconv)
+printf '%s\n' '#!/usr/bin/env bash' 'c=$(cat; printf x); c=${c%x}' "if [[ \$c == *notutf8* ]]; then exit 1; fi" "printf '%s' \"\$c\" | '$real_iconv' \"\$@\"" > "$fx/bin-iconv/iconv"
+chmod +x "$fx/bin-iconv/iconv"
+PATH="$fx/bin-iconv:$PATH" env -u SITE_NO_LOCAL_LEAN OMA_NO_LOCAL_CHECKS=1 SITE_REMOTE_ACCEPT=check SITE_REMOTE_FAULT=local \
+  bash -c 'WS="$1/ws" BC="$1/bc" LANES=2 bash "$1/repo/tools/site_batch.sh" > "$1/out" 2> "$1/err"' _ "$fx"; rc=$?
+(( rc == 0 || rc == 6 )) || fail "OMA_NO_LOCAL_CHECKS=1: exit $rc: $(tail -5 "$fx/err")"
+(( $(local_checks) == 0 )) || fail "OMA_NO_LOCAL_CHECKS=1: checked here: $(cat "$fx/calls")"
+grep -q "OMA_NO_LOCAL_CHECKS=1: no Lean on this runner; SITE_NO_LOCAL_LEAN=1, SITE_REMOTE_ACCEPT=land and SITE_REMOTE_FAULT=defer forced" "$fx/err" ||
+  fail "OMA_NO_LOCAL_CHECKS=1: the forced settings not logged"
+[[ $(reported 820) == landed* && $(reported 821) == rejected* ]] || fail "OMA_NO_LOCAL_CHECKS=1: land forced, the server's verdicts: $(reported 820) / $(reported 821)"
+for q in 811 812 813 814 816 817 818; do
+  [[ $(reported $q) == "defer needs hosted runner: "* && $(nl $q) == 1 && -z $(flags $q) ]] || fail "OMA_NO_LOCAL_CHECKS=1: $q $(reported $q) [$(flags $q)] needsLocal $(nl $q)"
+done
+want=("811 it replaces a file on main" "812 the checking server's accept has no parity checks" "813 the checking server's accept does not say its environment was pinned"
+  "814 the checking server's lint failed" "816 not valid UTF-8" "817 3 runner failures already (SITE_RUNNER_FAULTS 3)" "818 owed a check alone (slow 1, attempt 1)")
+for w in "${want[@]}"; do
+  [[ $(reported "${w%% *}") == "defer needs hosted runner: ${w#* }"* ]] || fail "OMA_NO_LOCAL_CHECKS=1, ${w%% *}: $(reported "${w%% *}")"
+done
+[[ $(reported 815) == "defer its statements/k4.lean waits" && $(nl 815) == 0 ]] || fail "OMA_NO_LOCAL_CHECKS=1, dependent: $(reported 815) needsLocal $(nl 815)"
+[[ $(reported 819) == "defer the checking server could not check it (leanfast: server crash): tried again" && $(flags 819) == runnerFault && $(nl 819) == 0 ]] ||
+  fail "OMA_NO_LOCAL_CHECKS=1, a server fault (SITE_REMOTE_FAULT=local forced to defer): $(reported 819) [$(flags 819)]"
+jq -e 'select(.action == "claim" and .noLocal == true)' "$MOCK_SITE/requests.log" > /dev/null || fail "OMA_NO_LOCAL_CHECKS=1: the claim did not ask for noLocal"
+grep -q "the checks here do not start" "$fx/err" || fail "OMA_NO_LOCAL_CHECKS=1: run_phases not stopped: $(tail -3 "$fx/err")"
+# (OMA_NO_LOCAL_CHECKS=0 is off: the claim in check mode is checked here, as before)
+setup; echo "822 statements/k1.lean alice fine-k1" | claim
+OMA_NO_LOCAL_CHECKS=0 SITE_REMOTE_ACCEPT=check run || fail "OMA_NO_LOCAL_CHECKS=0: exit $RC: $(tail -3 "$fx/err")"
+[[ $(reported 822) == landed* && $(local_checks) == 1 ]] || fail "OMA_NO_LOCAL_CHECKS=0: $(reported 822), local $(local_checks)"
+
 if (( FAILS == 0 )); then echo "site batch remote: all checks passed"; else echo "site batch remote: $FAILS FAILED"; exit 1; fi
