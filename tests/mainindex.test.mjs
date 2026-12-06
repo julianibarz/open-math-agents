@@ -351,8 +351,8 @@ const STUBS = {
     : t === "other" ? { repository: "o/r", workflow_ref: "o/r/.github/workflows/check-proof.yml@refs/heads/main" } : null;`,
   "@/lib/submissions": "export const getPrList = async () => null;",
   "@/lib/edgecache": "export const cachedJSON = async (k, t, f) => f();",
-  "@/lib/submitenv": `export const submitStore = () => globalThis.__store; export const submitLive = async () => true;
-    export const submitRestoreGuard = async () => ({});`,
+  "@/lib/submitenv": `export const submitStore = () => globalThis.__store; export const submitLive = async () => globalThis.__live ?? true;
+    export const submitRestoreGuard = async () => ({}); export const submitSeqMark = { floor: async () => globalThis.__floor ?? 0, seen: async () => {} };`,
 };
 registerHooks({
   resolve(specifier, context, next) {
@@ -389,8 +389,17 @@ test("POST /api/queue main_state, main_sync: the batch workflow's token only; GE
   assert.deepEqual([part.result, part.purged, part.state.pending], ["ok", undefined, C2]);
   const [, last] = await post({ ...body, oidc: "good", commit: C2, syncId: "sync-part1", seq: 2, reset: false });   // its last chunk
   assert.deepEqual([last.result, last.state.commit, Array.isArray(last.purged.rejected)], ["ok", C2, true]);
-  const [, back] = await post({ ...body, oidc: "good", expect: C2, syncId: "sync-back1" });   // a full load back to C1 for what follows
+  // the site in shadow mode, or its receipt log below its high-water mark (a restored D1): the sync, no purge
+  globalThis.__live = false;
+  const [, shadow] = await post({ ...body, oidc: "good", expect: C2, syncId: "sync-shadow1" });
+  assert.deepEqual([shadow.result, shadow.purged], ["ok", null]);
+  globalThis.__live = true; globalThis.__floor = 99;
+  const [, behind] = await post({ ...body, oidc: "good", expect: C1, syncId: "sync-behind1" });
+  assert.deepEqual([behind.result, behind.purged], ["ok", null]);
+  globalThis.__floor = 0;
+  const [, back] = await post({ ...body, oidc: "good", expect: C1, syncId: "sync-back1" });   // a full load to C1 for what follows
   assert.equal(back.state.commit, C1);
+  assert.equal(back.purged.cursor, 0, "purged after a full load (the window alone)");
   const [, mis] = await post({ ...body, oidc: "good", commit: C3, base: C2, reset: false, syncId: "sync-route2" });
   assert.deepEqual([mis.ok, mis.result, mis.state.commit], [false, "base_mismatch", C1]);
   assert.equal((await post({ action: "main_state", oidc: "good" }))[1].state.commit, C1);

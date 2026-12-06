@@ -2,6 +2,7 @@ import "server-only";
 import { env } from "cloudflare:workers";
 import { githubKeyLookup, kvSeqMark, LIMITS, restoreGuardReader, type GuardKV, type KeyKV, type RestoreGuard, type SeqMark, type SeqMarkKV } from "@/lib/submitcore";
 import { D1SubmitStore, type D1Like } from "@/lib/submitstore";
+import { MAIN_INDEX_MAX_AGE_MS } from "@/lib/mainindex";
 
 /**
  * Bindings for submissions through the site. The D1 database is optional: without the SUBMISSIONS binding the
@@ -68,6 +69,15 @@ export function submitSiteBytesPerDay(): number {
 export function submitDbMaxBytes(): number {
   const v = Number(String((env as unknown as { SUBMIT_DB_MAX_BYTES?: unknown }).SUBMIT_DB_MAX_BYTES ?? "").trim() || NaN);
   return Number.isSafeInteger(v) && v > 0 ? v : LIMITS.dbMaxBytes;
+}
+/**
+ * How old the site's index of main may be and still refuse a file at the door (already_on_main, not_shorter):
+ * lib/mainindex.ts MAIN_INDEX_MAX_AGE_MS (30 minutes), or the Worker variable MAIN_INDEX_MAX_AGE_MS (milliseconds, a whole
+ * number from 1 to a day; declare it in cloudflare.config.ts so a deploy keeps it). 0 or anything else: the default.
+ */
+export function mainIndexMaxAgeMs(): number {
+  const v = Number(String((env as unknown as { MAIN_INDEX_MAX_AGE_MS?: unknown }).MAIN_INDEX_MAX_AGE_MS ?? "").trim() || NaN);
+  return Number.isSafeInteger(v) && v > 0 && v <= 86_400_000 ? v : MAIN_INDEX_MAX_AGE_MS;
 }
 /**
  * The receipt log's high-water mark in DESK_KV (lib/submitcore.ts kvSeqMark): written after each submission that

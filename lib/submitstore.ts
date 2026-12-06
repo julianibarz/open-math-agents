@@ -204,6 +204,8 @@ export const KEEP_RECENT_HOURS = 24, CLAIM_SHARE = 0.25, CLAIM_SHARE_MIN = 10, C
 /** Columns added to sub_keeps after it was first created (init adds those missing, e.g. on staging). */
 const KEEP_COLUMNS: [string, string][] = [["kept", "INTEGER NOT NULL DEFAULT 0"], ["lone_since", "TEXT"], ["lone_at", "TEXT"], ["first_at", "TEXT"]];
 const COUNTS_TTL_MS = 60_000;
+/** The purge after a main sync (purgeDead): the newest receipts of each added path it reads (older ones: the sweep). */
+const PURGE_PER_PATH = 16;
 const changes = (out: unknown) => {
   const o = out as { meta?: { changes?: number }; changes?: number | bigint } | null;
   return Number(o?.meta?.changes ?? o?.changes ?? 0);
@@ -855,10 +857,11 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     ).bind(seq);
   }
   /**
-   * The purge after a main sync (POST /api/queue {action: "main_sync"}, once the store took it: mainSync "ok"): queued
-   * receipts that can no longer land are rejected here, before any claim, instead of costing a claim slot and the
-   * batch job's pre-checks only to be rejected there. The batch job's own rules (tools/site_batch.sh "before the checks",
-   * tools/batch_check.sh "Already on main?"), on the site's copy of main (main_files):
+   * The purge after a main sync (POST /api/queue {action: "main_sync"}, once the store took the last chunk and the site
+   * is live with its receipt log whole: lib/mainpurge.ts): queued receipts that can no longer land are rejected here,
+   * before any claim, instead of costing a claim slot and the batch job's pre-checks only to be rejected there. The
+   * batch job's own rules (tools/site_batch.sh "before the checks", tools/batch_check.sh "Already on main?"), on the
+   * site's copy of main (main_files):
    *   - a statements/ or reductions/ path on main, or any path whose bytes on main are the receipt's: already_on_main;
    *   - a proofs/ path on main whose proof is not at least 5% and 20 characters shorter than main's, comments and
    *     spaces not counted (tools/prooflen.py, the same normalization as main_files.norm_len: o.normLen and the rule
@@ -867,88 +870,135 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    * A rejection here is the lane's (report, "rejected"): state rejected, the reason, its path claim given up (release),
    * one transaction per call; no credit (nothing landed) and no attempt counted. The batch job stays the authority: it
    * still checks everything it claims. FAIL OPEN, a receipt is left queued whenever this is not sure:
-   *   - only state 'queued' (never one a claim holds, even with its lease run out: that claim's push may have landed);
-   *   - never one whose claims ever lapsed (sub_lapses), nor one ever claimed (sub_claim_files) whose bytes are main's:
-   *     its own landing may be on main, which the next claim recognises as "landed earlier" (and credits);
-   *   - a proof whose main length is unknown (norm_len NULL) is left to the batch job;
-   *   - a path not in main_files is left as it is (a partial index, a chunked load under way, only purges less).
-   * (Left over: a receipt released from quarantine, whose lapses were forgotten, that landed during a lapsed claim and
-   * was then replaced on main by a shorter proof, would be rejected here as not_shorter; it needs a lapsed landing, a
-   * quarantine, a release and a replacement, in that order.)
-   * Bounded (D1): the receipts at the paths this sync added (`paths`, the sync's chunk: at most a few thousand, read by
-   * sub_receipts_path), and a window of `scan` queued receipts after a cursor kept in sub_meta ('purge_after'; back to
-   * the start once it reaches the end), so the whole queue is swept a window per sync; at most `limit` rejections a
-   * call (the cursor stops at the last receipt decided, so the rest are found next time).
+   *   - the index: one snapshot first (store.mainSnapshot: none, a sync in progress, stale, or another commit than the
+   *     sync's o.commit: nothing done), and every write guarded by its generation (o.guard, lib/mainindex.ts
+   *     MAIN_GEN_GUARD): if the index moved after it was read, nothing is written (indexChanged);
+   *   - only state 'queued', and never a receipt that any claim ever held (sub_claim_files) or whose lease ever lapsed
+   *     (sub_lapses), whatever its bytes: its own landing may be on main (a reply lost after the push, a lapsed claim,
+   *     a released quarantine), which only the batch job's "landed earlier" recognises and credits. In SQL, in the
+   *     candidates' read (their bodies are never read) and again in each UPDATE (a claim meanwhile: left to it);
+   *   - a proof whose main length is unknown (norm_len NULL), or whose bytes the store does not hold, is left alone;
+   *   - a path not in the index is left as it is (a partial index only purges less); a main_files row is in the index
+   *     only when its load_gen is main_sync's (lib/mainindex.ts: rows of older loads keep provenance only).
+   * Bounded (D1, the Worker's memory): at most `scan` candidates a call, shared between the receipts at the paths this
+   * sync added (`paths`, the last chunk's; the newest few receipts of each path, the rest found by the sweep) and a
+   * window of queued receipts after a cursor kept in sub_meta ('purge_after'; back to the start at the end of the queue),
+   * read as metadata only (no bodies). The bodies are read only for proofs that differ from main's, in seq order, in
+   * batches of at most `batchBytes` and `maxBytes` a call, each measured and dropped. At most `limit` rejections a call.
+   * When the limit or the byte budget stops it, the cursor stays at the last window receipt decided (never moves back).
    */
-  async purgeDead(now: Date, o: { normLen: (src: string) => number; shorter: (cur: number, next: number) => boolean; paths?: string[]; commit?: string; limit?: number; scan?: number }): Promise<PurgeResult> {
+  async purgeDead(now: Date, o: {
+    normLen: (src: string) => number; shorter: (cur: number, next: number) => boolean; guard: string;
+    paths?: string[]; commit?: string; limit?: number; scan?: number; maxBytes?: number; batchBytes?: number;
+  }): Promise<PurgeResult> {
     await this.init();
     const limit = Math.max(1, o.limit ?? 200), scan = Math.max(1, o.scan ?? 2000);
-    const cand = new Set<number>();
+    const maxBytes = Math.max(1, o.maxBytes ?? 8_000_000), batchBytes = Math.max(1, o.batchBytes ?? 2_000_000);
+    const empty = (skipped: string): PurgeResult => ({ rejected: [], already_on_main: 0, not_shorter: 0, scanned: 0, cursor: null, bytes: 0, skipped });
+    const snap = await this.mainSnapshot([], now);
+    if (!snap) return empty("no_index");
+    if (o.commit && snap.commit !== o.commit) return empty("index_moved");
+    const gen = snap.gen;
+    // (eligible: queued, never claimed, never lapsed; a statement's correlated q.seq)
+    const ELIG = `q.state = 'queued' AND NOT EXISTS (SELECT 1 FROM sub_claim_files cf WHERE cf.seq = q.seq)
+      AND NOT EXISTS (SELECT 1 FROM sub_lapses l WHERE l.seq = q.seq)`;
+    const META = `q.seq, r.path, r.git_blob, r.sha256, m.blob AS main_blob, m.norm_len, (SELECT b.size FROM sub_blobs b WHERE b.sha256 = r.sha256) AS size`;
+    type Meta = { seq: number; path: string; git_blob: string; sha256: string; main_blob: string; norm_len: number | null; size: number | null };
+    const cand = new Map<number, Meta>();
     const paths = [...new Set(o.paths ?? [])];
-    for (let i = 0; i < paths.length && cand.size < scan; i += 90) {
-      const chunk = paths.slice(i, i + 90);
+    for (let i = 0; i < paths.length && cand.size < scan; i += 500) {
+      // a path's newest PURGE_PER_PATH receipts only (sub_receipts_path: rows read bounded however many it has had)
       const r = await this.db.prepare(
-        `SELECT q.seq FROM sub_receipts r JOIN sub_queue q ON q.seq = r.seq WHERE r.path IN (${chunk.map(() => "?").join(",")}) AND q.state = 'queued' LIMIT ?`,
-      ).bind(...chunk, scan).all<{ seq: number }>();
-      for (const x of r.results) cand.add(Number(x.seq));
+        `SELECT ${META} FROM json_each(?) p JOIN main_files m ON m.path = p.value AND m.load_gen = (SELECT load_gen FROM main_sync WHERE k = 1)
+           JOIN sub_receipts r ON r.path = p.value
+             AND r.seq >= COALESCE((SELECT x.seq FROM sub_receipts x WHERE x.path = p.value ORDER BY x.seq DESC LIMIT 1 OFFSET ${PURGE_PER_PATH - 1}), 0)
+           JOIN sub_queue q ON q.seq = r.seq
+         WHERE ${ELIG} LIMIT ?`,
+      ).bind(JSON.stringify(paths.slice(i, i + 500)), scan - cand.size).all<Meta>();
+      for (const x of r.results) if (cand.size < scan) cand.set(Number(x.seq), x);
     }
     const after = Number((await this.db.prepare("SELECT v FROM sub_meta WHERE k = 'purge_after'").first<{ v: string }>())?.v ?? 0) || 0;
-    const win = (await this.db.prepare("SELECT seq FROM sub_queue WHERE state = 'queued' AND seq > ? ORDER BY seq LIMIT ?")
-      .bind(after, scan).all<{ seq: number }>()).results.map((x) => Number(x.seq));
-    for (const s of win) cand.add(s);
-    type Hit = { seq: number; path: string; git_blob: string; main_blob: string; norm_len: number | null; lapsed: number; claimed: number; content: string | null };
-    const hits: Hit[] = [];
-    const all = [...cand];
-    for (let i = 0; i < all.length; i += 90) {
-      const chunk = all.slice(i, i + 90);
-      // (the content only for a proof that differs from main's: the only case that needs its length)
+    const winLimit = scan - cand.size;
+    const win = winLimit > 0
+      ? (await this.db.prepare("SELECT seq FROM sub_queue WHERE state = 'queued' AND seq > ? ORDER BY seq LIMIT ?")
+        .bind(after, winLimit).all<{ seq: number }>()).results.map((x) => Number(x.seq))
+      : [];
+    for (let i = 0; i < win.length; i += 500) {
       const r = await this.db.prepare(
-        `SELECT q.seq, r.path, r.git_blob, m.blob AS main_blob, m.norm_len,
-           EXISTS (SELECT 1 FROM sub_lapses l WHERE l.seq = q.seq) AS lapsed, EXISTS (SELECT 1 FROM sub_claim_files cf WHERE cf.seq = q.seq) AS claimed,
-           CASE WHEN r.path LIKE 'proofs/%' AND m.blob != r.git_blob AND m.norm_len IS NOT NULL
-             THEN (SELECT b.content FROM sub_blobs b WHERE b.sha256 = r.sha256) END AS content
-         FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq JOIN main_files m ON m.path = r.path
-         WHERE q.seq IN (${chunk.map(() => "?").join(",")}) AND q.state = 'queued'`,
-      ).bind(...chunk).all<Hit>();
-      hits.push(...r.results);
+        `SELECT ${META} FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq JOIN main_files m ON m.path = r.path
+           AND m.load_gen = (SELECT load_gen FROM main_sync WHERE k = 1)
+         WHERE q.seq IN (SELECT value FROM json_each(?)) AND ${ELIG}`,
+      ).bind(JSON.stringify(win.slice(i, i + 500))).all<Meta>();
+      for (const x of r.results) cand.set(Number(x.seq), x);
     }
-    hits.sort((a, b) => Number(a.seq) - Number(b.seq));
+    const all = [...cand.values()].sort((a, b) => Number(a.seq) - Number(b.seq));
+    // a proof that differs from main's, of known length on both sides: its body is needed
+    const needsBody = (h: Meta) => h.path.startsWith("proofs/") && h.main_blob !== h.git_blob && h.norm_len !== null && h.size !== null;
     const at = o.commit ? ` (main at ${o.commit.slice(0, 12)})` : "";
     const dead: { seq: number; code: OnMainReason; reason: string }[] = [];
-    let stop: number | null = null;   // the last receipt decided, when the limit cut the window short
-    for (const h of hits) {
-      if (dead.length >= limit) break;
-      const seq = Number(h.seq), same = h.main_blob === h.git_blob;
-      if (Number(h.lapsed) || (same && Number(h.claimed))) continue;   // its own landing may be on main
-      if (same || !h.path.startsWith("proofs/")) {
+    const lens = new Map<number, number>();
+    let bytes = 0, stopBefore: number | null = null;
+    for (let k = 0; k < all.length; k++) {
+      const h = all[k], seq = Number(h.seq);
+      if (dead.length >= limit) { stopBefore = seq; break; }
+      if (h.main_blob === h.git_blob || !h.path.startsWith("proofs/")) {
         dead.push({ seq, code: "already_on_main", reason: `already_on_main: already on main: ${h.path}${at} (someone else's was merged first, or the same file); rejected before any check; take another problem` });
-      } else if (h.norm_len !== null && h.content !== null) {
-        const cur = Number(h.norm_len), mine = o.normLen(h.content);
-        if (o.shorter(cur, mine)) continue;   // a shorter proof: the batch job checks it (tools/prooflen.py shorter)
-        dead.push({ seq, code: "not_shorter", reason: `not_shorter: already proved: ${h.path} is on main${at}. A new proof replaces it only if it is at least 5% and 20 characters shorter, comments and spaces not counted (yours: ${mine}, current: ${cur}); otherwise take another problem` });
+      } else if (needsBody(h)) {
+        if (!lens.has(seq)) {
+          // the next bodies needed, from this one on: at most batchBytes a read (this one at least), maxBytes a call
+          const take: number[] = [];
+          let sum = 0;
+          for (let j = k; j < all.length; j++) {
+            if (!needsBody(all[j])) continue;
+            const sz = Number(all[j].size);
+            if (take.length && (sum + sz > batchBytes)) break;
+            if (bytes + sum + sz > maxBytes) break;
+            take.push(Number(all[j].seq)); sum += sz;
+          }
+          if (!take.length) { stopBefore = seq; break; }   // the byte budget: the rest next time
+          bytes += sum;
+          const r = await this.db.prepare(
+            "SELECT r.seq, b.content FROM sub_receipts r JOIN sub_blobs b ON b.sha256 = r.sha256 WHERE r.seq IN (SELECT value FROM json_each(?))",
+          ).bind(JSON.stringify(take)).all<{ seq: number; content: string }>();
+          for (const x of r.results) lens.set(Number(x.seq), o.normLen(x.content));
+          for (const t of take) if (!lens.has(t)) lens.set(t, -1);   // (its bytes gone: left alone)
+        }
+        const mine = lens.get(seq)!, cur = Number(h.norm_len);
+        if (mine >= 0 && !o.shorter(cur, mine)) {
+          dead.push({ seq, code: "not_shorter", reason: `not_shorter: already proved: ${h.path} is on main${at}. A new proof replaces it only if it is at least 5% and 20 characters shorter, comments and spaces not counted (yours: ${mine}, current: ${cur}); otherwise take another problem` });
+        }   // a shorter proof: the batch job checks it (tools/prooflen.py shorter)
       }
-      if (dead.length >= limit) stop = seq;
     }
+    // the cursor: past the window; when the limit or the byte budget stopped before seq X, at the last window receipt
+    // before X (never before where it was); back to the start once the window reached the end of the queue
+    let next: number;
+    if (stopBefore !== null) {
+      let c = after;
+      for (const w of win) { if (w < stopBefore) c = Math.max(c, w); else break; }
+      next = c;
+    } else if (winLimit <= 0) next = after;
+    else next = win.length < winLimit ? 0 : win[win.length - 1];
     const nowIso = now.toISOString(), stmts: D1Stmt[] = [];
     for (const d of dead) {
       stmts.push(
         this.db.prepare(
-          `UPDATE sub_queue SET state = 'rejected', reason = ?, claim = NULL, claim_until = NULL, retry_at = NULL, updated_at = ? WHERE seq = ? AND state = 'queued'`,
-        ).bind(d.reason.slice(0, 300), nowIso, d.seq),
+          `UPDATE sub_queue AS q SET state = 'rejected', reason = ?, claim = NULL, claim_until = NULL, retry_at = NULL, updated_at = ?
+           WHERE q.seq = ? AND ${ELIG} AND ${o.guard}`,
+        ).bind(d.reason.slice(0, 300), nowIso, d.seq, gen),
         this.release(d.seq),
       );
     }
-    // the cursor: past the window (or where the limit stopped), back to the start at the end of the queue
-    const next = stop !== null && win.length && stop < win[win.length - 1] ? stop : win.length < scan ? 0 : win[win.length - 1];
-    stmts.push(this.db.prepare("INSERT INTO sub_meta (k, v) VALUES ('purge_after', ?1) ON CONFLICT (k) DO UPDATE SET v = ?1").bind(String(next)));
+    stmts.push(this.db.prepare(`INSERT INTO sub_meta (k, v) SELECT 'purge_after', ? WHERE ${o.guard} ON CONFLICT (k) DO UPDATE SET v = excluded.v`).bind(String(next), gen));
     const res = await this.db.batch(stmts);   // one transaction
+    const indexChanged = changes(res[res.length - 1]) === 0;   // (the guard: the index moved since the snapshot)
     const done = dead.filter((_, i) => changes(res[2 * i]) > 0);   // (a claim may have taken one meanwhile: left to it)
     if (done.length) this.countsMem = null;
     return {
       rejected: done.map((d) => ({ seq: d.seq, reason: d.code })),
       already_on_main: done.filter((d) => d.code === "already_on_main").length,
       not_shorter: done.filter((d) => d.code === "not_shorter").length,
-      scanned: cand.size, cursor: next,
+      scanned: cand.size, cursor: indexChanged ? after : next, bytes,
+      ...(indexChanged ? { indexChanged: true } : {}),
     };
   }
   async credit(results: CreditState[], now: Date) {

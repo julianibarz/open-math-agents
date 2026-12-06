@@ -3,9 +3,9 @@ import { verifyWorkflowToken } from "@/lib/ghoidc";
 import { getPrList } from "@/lib/submissions";
 import { cachedJSON } from "@/lib/edgecache";
 import { EARLIEST_TTL, PATH_SHAPE_RE, HANDLE_RE, QUEUE_BODY_MAX, earliestCacheKey, earliestView, parseCredits, parseResults, readLimited, restoreGate } from "@/lib/submitcore";
-import { submitLive, submitRestoreGuard, submitStore } from "@/lib/submitenv";
-import { isShorter, mainStateAction, mainSyncAction, normLen } from "@/lib/mainindex";
-import { purgeAfterSync } from "@/lib/mainpurge";
+import { submitLive, submitRestoreGuard, submitSeqMark, submitStore } from "@/lib/submitenv";
+import { isShorter, MAIN_GEN_GUARD, mainStateAction, mainSyncAction, normLen } from "@/lib/mainindex";
+import { purgeAfterSync, purgeGate } from "@/lib/mainpurge";
 
 /** A receipt is claimed only once the merger's list of open pull requests is this much newer than it: the batch job then
  * sees every pull request opened before the receipt (the filing order between the two; the listing takes minutes). */
@@ -60,7 +60,8 @@ async function get(req: Request) {
  *          commit it records; null: a full load) to commit, at most MAIN_SYNC_MAX entries a call (more: further chunks
  *          follow); {ok, result: ok|base_mismatch, state, purged} (tools/site_batch.sh main_sync, tools/main_sync.py).
  *          purged, after the last chunk: the queued receipts that can no longer land, rejected before any claim
- *          (lib/mainpurge.ts; {error} when it failed, the sync kept)
+ *          (lib/mainpurge.ts; {error} when it failed, the sync kept; null while the site is not live or its receipt log
+ *          is being restored)
  */
 async function post(req: Request) {
   const store = submitStore();
@@ -116,9 +117,12 @@ async function post(req: Request) {
     }
     case "main_sync": {
       // (whether or not the site is live: the index is main's, and only read by the door while it is fresh)
-      // after the last chunk: the queue's purge (the receipts at this chunk's added paths, and a window of the rest)
+      // after the last chunk: the queue's purge (the receipts at this chunk's added paths, none for a full load, and a
+      // window of the rest), only while the site is live and its receipt log whole (a restored D1 shows receipts that
+      // landed after its snapshot as queued: never purged); any doubt, no purge
+      const whole = purgeGate({ store, live: submitLive, guard: submitRestoreGuard, seqMark: submitSeqMark, restoreGate });
       const r = await mainSyncAction(store, b, now,
-        (m) => purgeAfterSync(store, { commit: m.commit, paths: m.added.map((a) => a.path) }, now, { normLen, isShorter }));
+        (m) => purgeAfterSync(store, { commit: m.commit, paths: m.base === null ? [] : m.added.map((a) => a.path) }, now, { normLen, isShorter, guard: MAIN_GEN_GUARD }, whole));
       return json(r.body, r.status);
     }
     default:
