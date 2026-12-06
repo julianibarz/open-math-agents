@@ -16,7 +16,10 @@
 # token that never comes stopped at the budget, the claim going on); a delta of more than 5 calls left to --main-sync;
 # normLen from a full clone too, cached by blob (a cache line cut short never believed), a blob read short never
 # counted, an unknown one read again later (backfill); no first-addition index: addedAt null; SITE_MAIN_SYNC=0 sends
-# nothing.
+# nothing. A base_mismatch after main was rewritten and published again: main fetched again in that round, never a
+# full load of an earlier round's fetch. --main-sync in a git dir of its own: never stopped by the checkout's locks, nor
+# taking any there; stale locks it left removed; real concurrent fetches (a claim's, --main-sync's) all succeed. A
+# shallow clone: its first-addition index "partial", no addedAt sent from it; unshallowed, built again, complete.
 # Run: bash tests/test_main_sync.sh
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -96,11 +99,13 @@ main1=$(git --git-dir="$fx/origin.git" rev-parse main)
 [[ $(f statements/s3.lean addedAt) == 2026-11-03T00:00:00Z ]] || fail "addedAt of a merged file is not the merge's: $(f statements/s3.lean addedAt)"
 [[ $(f proofs/s1.lean addedAt) == null ]] || fail "a proof's addedAt is sent (no decision uses it: null): $(f proofs/s1.lean addedAt)"
 [[ $(f statements/g1.lean blob) == null ]] || fail "a path removed before the full load is in the index"
-ls "$fx"/ws/.git/oma-added/"$(git --git-dir="$fx/origin.git" rev-parse main)" > /dev/null 2>&1 || fail "the full load did not use (build) the job's first-addition index"
+head -n 1 "$fx"/ws/.git/oma-main-sync/oma-added/"$(git --git-dir="$fx/origin.git" rev-parse main)" 2> /dev/null | grep -qx "#oma-added complete" ||
+  fail "the full load did not use (build) the job's first-addition index, marked complete, in its own git dir"
 ! grep -q '"gone"' "$MOCK_SITE/main_sync.bodies" || fail "gone sent"
 jq -e 'select(.reset == true and .base == null and .more == false and .seq == 1 and .expect == null and (.syncId | test("^[A-Za-z0-9_-]{8,64}$")))' "$MOCK_SITE/main_sync.log" > /dev/null || fail "the full load is not one reset call"
 tail -1 "$MOCK_SITE/main_sync.log" | jq -e --arg t "$(now_iso)" '.observedAt <= $t and .observedAt > "2026-01-01"' > /dev/null || fail "observedAt: $(tail -1 "$MOCK_SITE/main_sync.log")"
-ls "$fx"/ws/.git/oma-normlen.*.tsv > /dev/null 2>&1 || fail "no normLen cache"
+ls "$fx"/ws/.git/oma-main-sync/oma-normlen.*.tsv > /dev/null 2>&1 || fail "no normLen cache"
+[[ -z $(git -C "$fx/ws" for-each-ref refs/batch/main-full) ]] || fail "--main-sync wrote a ref in the checkout's git dir"
 [[ ! -e $fx/bc/main_sync ]] || fail "the sync's work dir was left behind"
 
 # 2. main unchanged: one empty call confirms it (a claim run)
@@ -151,7 +156,7 @@ n=$(calls); run
 runm
 grep -q "(full load" "$fx/err" || fail "a stale sync was not taken over: $(grep 'main index' "$fx/err")"
 jq -se 'map(select(.reset)) | last | .expectSync == {syncId: "stale-sync-1", seq: 3}' "$MOCK_SITE/main_sync.log" > /dev/null || fail "the takeover is not bound to the sync it read: $(tail -1 "$MOCK_SITE/main_sync.log")"
-git -C "$fx/ws" rev-parse -q --verify refs/batch/main-full-sync > /dev/null || fail "a stale sync taken over without fetching main again"
+git -C "$fx/ws/.git/oma-main-sync" rev-parse -q --verify refs/batch/main-full-sync > /dev/null || fail "a stale sync taken over without fetching main again"
 cmp -s <(jq -S . "$fx/expected.json") <(jq -S . "$MOCK_SITE/main_files.json") ||
   fail "the full load's index differs from the deltas': $(diff <(jq -S . "$fx/expected.json") <(jq -S . "$MOCK_SITE/main_files.json") | head -5)"
 
@@ -187,7 +192,7 @@ rm -f "$MOCK_SITE/main_state_error"
 fake=0123456789012345678901234567890123456789
 record "$fake"; n=$(calls); runm
 [[ $(calls) == "$n" ]] && grep -q "not on main as fetched, and recent: left alone" "$fx/err" || fail "an unknown recent commit: $(grep 'main index' "$fx/err")"
-git -C "$fx/ws" rev-parse -q --verify refs/batch/main-full-sync > /dev/null || fail "main was not fetched again"
+git -C "$fx/ws/.git/oma-main-sync" rev-parse -q --verify refs/batch/main-full-sync > /dev/null || fail "main was not fetched again"
 record "$fake" 2026-01-01T00:00:00Z; runm
 tail -1 "$MOCK_SITE/main_sync.log" | jq -e --arg x "$fake" '.reset == true and .expect == $x' > /dev/null && [[ $(jq -r .commit "$MOCK_SITE/main.json") == "$main3" ]] ||
   fail "an unknown stale commit: $(grep 'main index' "$fx/err") $(tail -1 "$MOCK_SITE/main_sync.log")"
@@ -290,10 +295,13 @@ python3 -I - "$here/tools" "$fx/full" <<'EOF' || fail "the first-addition index 
 import os, sys, tempfile
 sys.path.insert(0, sys.argv[1]); import main_sync
 a, b = "a" * 40, "b" * 40
-fd, p = tempfile.mkstemp(); os.write(fd, f"statements/x.lean\t{a}\t1700000000\nstatements/y.lean\t{b}\t1700000001\nreductions/z.lean\t{a}\t17".encode()); os.close(fd)
+fd, p = tempfile.mkstemp(); os.write(fd, f"#oma-added complete\nstatements/x.lean\t{a}\t1700000000\nstatements/y.lean\t{b}\t1700000001\nreductions/z.lean\t{a}\t17".encode()); os.close(fd)
 ix = main_sync.added_index(p, {b})   # (b: where a shallow history begins: maybe added earlier)
 assert ix == {"statements/x.lean": "2023-11-14T22:13:20Z", "statements/y.lean": None}, ix   # (a line cut short: not read)
 assert main_sync.added_index(p + ".none", set()) is None and main_sync.added_index(None, set()) is None
+for head in ["#oma-added partial " + "c" * 40 + "\n", ""]:   # (a shallow clone's index, or one with no first line: not believed)
+    with open(p, "w") as f: f.write(head + "statements/x.lean\t" + a + "\t1700000000\n")
+    assert main_sync.added_index(p, set()) is None, head
 EOF
 
 # 15. a path added and removed between two syncs (absent at both ends of that delta), added again later: its addedAt is
@@ -351,7 +359,7 @@ git -C "$fx/ws" fetch -q origin "+refs/heads/main:refs/shardb" 2> /dev/null   # 
 record "$D"; n=$(calls)
 shard_a() {   # main_sync full, as shard A with its older fetch C of main
   WS="$fx/ws" BC="$fx/bc3" ROOT="$fx/repo" bash -c '
-    source /dev/stdin <<< "$(sed -n "/^log() /p; /^token() {/,/^}/p; /^added_index() {/,/^}/p; /^MS_DIR=/,/^main_sync_run()/p" "$0")"
+    source /dev/stdin <<< "$(sed -n "/^log() /p; /^token() {/,/^}/p; /^SYNC_FETCH=/p; /^added_index() {/,/^}/p; /^MS_DIR=/,/^main_sync_run()/p" "$0")"
     G=(git -C "$WS"); SITE=$OMA_SITE; mkdir -p "$BC"; MAIN_OBSERVED=$(date +%s); ms_end=$(( $(date +%s) + 400 )); MAIN_REF=refs/batch/main-full
     "${G[@]}" update-ref "$MAIN_REF" "$1"; "${G[@]}" update-ref -d "$MAIN_REF-sync"; main_sync full' "$fx/repo/tools/site_batch.sh" "$cold" 2> "$fx/err"
 }
@@ -362,6 +370,113 @@ shard_a
 git -C "$fx/ws" remote set-url origin "file://$fx/nowhere.git"; n=$(calls); shard_a
 git -C "$fx/ws" remote set-url origin "file://$fx/origin.git"
 [[ $(calls) == "$n" && $(jq -r .commit "$MOCK_SITE/main.json") == "$D" ]] || fail "D replaced with main not fetched again: $(grep 'main index' "$fx/err")"
+
+# 19b. ... and once more after the record moves: shard A's first round fetches main again (D, the same: a confirmation
+# is sent); before it reaches the site, main is rewritten again (E) and shard B publishes E (base_mismatch). The second
+# round finds E diverged from A's D: it fetches main AGAIN (E), never full-loads its round-1 D over E
+cat > "$fx/rewrite2.sh" <<EOF2
+git -C "$fx/seed" checkout -q -b rewrite2 main~1 && echo "theorem rw2 : True" > "$fx/seed/statements/rw2.lean" &&
+git -C "$fx/seed" add -A && GIT_COMMITTER_DATE=2026-11-14T00:00:00Z git -C "$fx/seed" commit -qm rewrite2 &&
+git -C "$fx/seed" push -q -f "file://$fx/origin.git" rewrite2:main && git -C "$fx/seed" checkout -q main &&
+git -C "$fx/seed" reset -q --hard rewrite2 && git -C "$fx/ws" fetch -q origin "+refs/heads/main:refs/shardb2" &&
+jq --arg c "\$(git --git-dir="$fx/origin.git" rev-parse main)" '.commit = \$c' "$MOCK_SITE/main.json" > "$MOCK_SITE/m.tmp" && mv "$MOCK_SITE/m.tmp" "$MOCK_SITE/main.json"
+EOF2
+record "$D"; n=$(calls)
+WS="$fx/ws" BC="$fx/bc3" ROOT="$fx/repo" bash -c '
+  source /dev/stdin <<< "$(sed -n "/^log() /p; /^token() {/,/^}/p; /^SYNC_FETCH=/p; /^added_index() {/,/^}/p; /^MS_DIR=/,/^main_sync_run()/p" "$0")"
+  G=(git -C "$WS"); SITE=$OMA_SITE; mkdir -p "$BC"; MAIN_OBSERVED=$(date +%s); ms_end=$(( $(date +%s) + 400 )); MAIN_REF=refs/batch/main-full
+  eval "orig_$(declare -f main_api)"
+  main_api() {   # (main rewritten again and E published just before the first chunk reaches the site)
+    if [[ $1 == */chunks/0001.json && ! -e $BC/moved ]]; then : > "$BC/moved"; bash "$RW" > "$BC/rw.log" 2>&1 || echo "rewrite2 failed: $(cat "$BC/rw.log")" >&2; fi
+    orig_main_api "$1"
+  }
+  RW=$2; "${G[@]}" update-ref "$MAIN_REF" "$1"; "${G[@]}" update-ref -d "$MAIN_REF-sync"; main_sync full' "$fx/repo/tools/site_batch.sh" "$cold" "$fx/rewrite2.sh" 2> "$fx/err"
+E=$(git --git-dir="$fx/origin.git" rev-parse main)
+[[ $E != "$D" && $(jq -r .commit "$MOCK_SITE/main.json") == "$E" ]] || fail "after a base_mismatch, an older fetch replaced the newer rewritten main: $(jq -r .commit "$MOCK_SITE/main.json") (E $E, D $D): $(grep 'main index' "$fx/err")"
+! tail -n +$(( n + 1 )) "$MOCK_SITE/main_sync.log" | grep -q '"reset": true' || fail "a reset was sent over E after a base_mismatch: $(grep 'main index' "$fx/err")"
+grep -q "record moved: read again" "$fx/err" && [[ $(git -C "$fx/ws" rev-parse refs/batch/main-full-sync) == "$E" ]] || fail "19b: no base_mismatch, or main not fetched again in round 2: $(cat "$fx/err")"
+rm -f "$fx/bc3/moved"
+
+# 20. git locks: --main-sync works in a git dir of its own (borrowing the checkout's objects), so the locks a claim's
+# fetch holds in the checkout (its commit graph, written on fetch here as in the batch job; refs/remotes/origin/main;
+# refs/batch/...) never stop it, and it takes none there; the lock files a stopped run of it left in its own git dir are
+# removed (and only those)
+gd="$fx/ws/.git"; sd="$gd/oma-main-sync"
+git -C "$fx/ws" config fetch.writeCommitGraph true; git -C "$fx/ws" commit-graph write --reachable --split 2> /dev/null
+mkdir -p "$gd/objects/info/commit-graphs" "$gd/refs/remotes/origin" "$gd/refs/batch" "$sd/refs/batch"
+held=("$gd/objects/info/commit-graphs/commit-graph-chain.lock" "$gd/refs/remotes/origin/main.lock" "$gd/refs/batch/main-full.lock"
+      "$gd/refs/batch/main-full-sync.lock" "$gd/shallow.lock" "$gd/packed-refs.lock")
+for l in "${held[@]}"; do : > "$l"; done
+stale=("$sd/refs/batch/main-full.lock" "$sd/refs/batch/main-full-sync.lock" "$sd/packed-refs.lock" "$sd/shallow.lock" "$sd/config.lock")
+for l in "${stale[@]}"; do : > "$l"; done
+echo 1111111111111111111111111111111111111111 > "$sd/refs/batch/main-full-sync"   # (a ref of its own whose commit is gone)
+Eh=$(jq -r .commit "$MOCK_SITE/main.json")
+echo "theorem lk : True" > "$fx/seed/statements/lk.lean"; commit 2026-11-15T00:00:00Z lk
+lk=$(git --git-dir="$fx/origin.git" rev-parse main)
+runm
+grep -q "main index: ${lk:0:12} (from ${Eh:0:12}, 1 call(s))" "$fx/err" && [[ $(jq -r .commit "$MOCK_SITE/main.json") == "$lk" ]] ||
+  fail "--main-sync with the checkout's locks held, and stale ones in its own git dir: $(grep -v '^$' "$fx/err" | tail -3)"
+for l in "${held[@]}"; do [[ -e $l ]] || fail "--main-sync removed a lock it did not take: $l"; done
+for l in "${stale[@]}"; do [[ ! -e $l ]] || fail "a stale lock left in its own git dir: $l"; done
+[[ $(GIT_NO_LAZY_FETCH=1 git -C "$sd" rev-parse -q --verify refs/batch/main-full-sync) != 1111111111111111111111111111111111111111 ]] || fail "a ref to a missing commit kept"
+rm -f "${held[@]}"
+[[ $(git -C "$fx/ws/.git/oma-main-sync" config --get fetch.writeCommitGraph) == false && $(git -C "$fx/ws/.git/oma-main-sync" config --get gc.auto) == 0 ]] ||
+  fail "its own git dir: $(git -C "$sd" config -l | tr '\n' ' ')"
+# ... and real concurrent fetches: --main-sync six times in a row in the background while a claim fetches main into
+# refs/batch/main (its commit graph written) twenty times, and claim runs (their delta syncs), new commits arriving
+# meanwhile: every fetch and every run succeeds
+( for i in 1 2 3 4 5 6; do
+    WS="$fx/ws" BC="$fx/bcbg" bash "$fx/repo/tools/site_batch.sh" --main-sync > /dev/null 2>> "$fx/bg.err" || echo "run $i: rc $?" >> "$fx/bg.err"
+  done ) & bg=$!
+cf=0
+for i in $(seq 1 20); do
+  echo "theorem cc$i : True" > "$fx/seed/statements/cc$i.lean"; commit "2026-11-16T00:$(printf %02d "$i"):00Z" "cc$i" 2> /dev/null
+  git -C "$fx/ws" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" 2>> "$fx/fg.err" || { cf=$((cf + 1)); echo "claim fetch $i failed" >> "$fx/fg.err"; }
+  if (( i % 5 == 0 )); then run; [[ $RC == 0 ]] && grep -q "the site's queue is empty" "$fx/err" || { cf=$((cf + 1)); echo "claim run $i: $(tail -3 "$fx/err")" >> "$fx/fg.err"; }; fi
+done
+wait "$bg"
+(( cf == 0 )) || fail "a claim's fetch failed while --main-sync ran: $(cat "$fx/fg.err")"
+! grep -qE "rc [0-9]|cannot fetch main|could not be set up|lock" "$fx/bg.err" || fail "--main-sync failed beside a claim's fetches: $(grep -E 'rc |cannot|lock' "$fx/bg.err" | head -3)"
+[[ $(grep -c "main index: " "$fx/bg.err") -ge 6 ]] || fail "the background syncs: $(tail -3 "$fx/bg.err")"
+[[ -z $(find "$gd" "$sd" -name '*.lock' 2> /dev/null) ]] || fail "a lock left: $(find "$gd" -name '*.lock')"
+
+# 21. a shallow clone: its first-addition index is "partial" and no addedAt is sent from it (a path added, removed
+# before where the history begins, and added again would otherwise be sent as added the second time, as if known);
+# once the clone is unshallowed, the partial index (of that commit, or as a base for a newer one) is never reused: built
+# again from the whole history
+git init -q --bare -b main "$fx/o2.git"; git -C "$fx/o2.git" config uploadpack.allowFilter true; git -C "$fx/o2.git" config uploadpack.allowAnySHA1InWant true
+git init -q -b main "$fx/s2"; mkdir -p "$fx/s2/statements"
+c2() { git -C "$fx/s2" add -A && GIT_COMMITTER_DATE="$1" GIT_AUTHOR_DATE="$1" git -C "$fx/s2" commit -qm "$2" && git -C "$fx/s2" push -q "file://$fx/o2.git" main 2> /dev/null; }
+echo "theorem q : True" > "$fx/s2/statements/q.lean"; c2 2026-09-01T00:00:00Z q-added
+echo "theorem k : True" > "$fx/s2/statements/k.lean"; c2 2026-09-02T00:00:00Z k-added
+git -C "$fx/s2" rm -q statements/q.lean; c2 2026-09-03T00:00:00Z q-removed
+echo 1 > "$fx/s2/x1"; c2 2026-09-04T00:00:00Z x1; echo 2 > "$fx/s2/x2"; c2 2026-09-05T00:00:00Z x2
+echo "theorem q : True -- again" > "$fx/s2/statements/q.lean"; c2 2026-09-06T00:00:00Z q-again
+echo 3 > "$fx/s2/x3"; c2 2026-09-07T00:00:00Z x3
+C2=$(git -C "$fx/s2" rev-parse HEAD)
+git clone -q --depth 3 --filter=blob:none --no-checkout "file://$fx/o2.git" "$fx/ws2" 2> /dev/null
+[[ $(git -C "$fx/ws2" rev-parse --is-shallow-repository) == true ]] || fail "21: the clone is not shallow"
+runm2() { RC=0; WS="$fx/ws2" BC="$fx/bc4" bash "$fx/repo/tools/site_batch.sh" --main-sync > "$fx/out" 2> "$fx/err" || RC=$?; }
+echo '{}' > "$MOCK_SITE/main.json"; runm2
+grep -q "(full load" "$fx/err" && [[ $(f statements/q.lean blob) != null ]] || fail "21: no full load of the shallow clone: $(grep 'main index' "$fx/err")"
+[[ $(f statements/q.lean addedAt) == null ]] || fail "a shallow clone's addedAt sent as known: q $(f statements/q.lean addedAt) (first added 2026-09-01)"
+head -n 1 "$fx/ws2/.git/oma-main-sync/oma-added/$C2" | grep -q '^#oma-added partial [0-9a-f]\{40\}$' || fail "the shallow clone's index not marked partial: $(head -n 1 "$fx/ws2/.git/oma-main-sync/oma-added/$C2")"
+git -C "$fx/ws2" fetch -q --unshallow origin 2> /dev/null
+[[ $(git -C "$fx/ws2" rev-parse --is-shallow-repository) == false ]] || fail "21: not unshallowed"
+echo '{}' > "$MOCK_SITE/main.json"; runm2
+[[ $(f statements/q.lean addedAt) == 2026-09-01T00:00:00Z && $(f statements/k.lean addedAt) == 2026-09-02T00:00:00Z ]] ||
+  fail "after unshallowing, the partial index reused: q $(f statements/q.lean addedAt) k $(f statements/k.lean addedAt)"
+head -n 1 "$fx/ws2/.git/oma-main-sync/oma-added/$C2" | grep -qx '#oma-added complete' || fail "the index not built again, complete"
+# (a newer main: extended from the complete index; a partial one of an older commit is never its base)
+printf '#oma-added partial %040d\nstatements/q.lean\t%s\t1788000000\n' 0 "$C2" > "$fx/ws2/.git/oma-main-sync/oma-added/$C2"
+touch -d '+1 minute' "$fx/ws2/.git/oma-main-sync/oma-added/$C2"
+echo "theorem r : True" > "$fx/s2/statements/r.lean"; c2 2026-09-08T00:00:00Z r-added
+echo '{}' > "$MOCK_SITE/main.json"; runm2
+[[ $(f statements/q.lean addedAt) == 2026-09-01T00:00:00Z && $(f statements/r.lean addedAt) == 2026-09-08T00:00:00Z ]] ||
+  fail "a partial index used as a base after unshallowing: q $(f statements/q.lean addedAt) r $(f statements/r.lean addedAt)"
+# (the claim's own index, in the checkout's git dir, is marked the same way)
+WS="$fx/ws2" BC="$fx/bc5" G=(git -C "$fx/ws2") bash -c 'G=(git -C "$WS"); source /dev/stdin <<< "$(sed -n "/^added_index() {/,/^}/p" "$0")"; mkdir -p "$BC"; added_index "$1"' \
+  "$fx/repo/tools/site_batch.sh" "$C2" > "$fx/out" 2> "$fx/err" && head -n 1 "$(cat "$fx/out")" | grep -qx '#oma-added complete' || fail "the claim's index: $(cat "$fx/out" "$fx/err")"
 
 # 14. SITE_MAIN_SYNC=0: nothing sent
 record "$main1" 2026-01-01T00:00:00Z

@@ -15,7 +15,8 @@ and sends each chunk it writes through POST /api/queue {action: "main_sync"}, in
   are not read by then are sent with normLen null).
   MAIN_SYNC_ADDED_INDEX: the batch job's first-addition index of COMMIT (tools/site_batch.sh added_index: "<path>\t<commit>
   \t<epoch>" lines, the oldest first-parent addition of every statements/ and reductions/ path over main's whole
-  history); unset or unreadable: every addedAt is null (unknown).
+  history, after its first line "#oma-added complete"); unset, unreadable, or not complete (a shallow clone's, "#oma-added
+  partial ..."): every addedAt is null (unknown).
   MAIN_SYNC_BACKFILL (a delta only): "<path>\t<blob>" lines, proofs the site holds with normLen null (main_state's
   unknownLens); those still on COMMIT with that blob whose length can now be read are sent again with it.
 
@@ -29,8 +30,9 @@ fetch nothing (every read-only git call here runs with GIT_NO_LAZY_FETCH=1); no 
   - addedAt (statements/ and reductions/): from MAIN_SYNC_ADDED_INDEX, for EVERY path sent, in a delta as in a full load
     (never from the delta's own interval: a path added and removed between two syncs and added again keeps its first
     time): the committer time of the oldest first-parent commit that added it, as the job's filed-early check reads it
-    (tools/site_batch.sh reached_main). Null (UNKNOWN: the site decides nothing on it) when the index is not there, does
-    not list the path, or that commit is where a shallow history begins. Proofs: null (no decision uses a proof's).
+    (tools/site_batch.sh reached_main). Null (UNKNOWN: the site decides nothing on it) when the index is not there, is not
+    marked complete (read from a shallow history), does not list the path, or that commit is where a shallow history
+    begins. Proofs: null (no decision uses a proof's).
     The site writes what each load sends; nothing is kept from an earlier load.
   - normLen: proofs/ only (the shortest-proof rule; tools/prooflen.py, the file read as batch_check.sh reads it), cached
     by blob id in the clone (oma-normlen.<prooflen.py's hash>.tsv, rewritten whole and atomically, a line without its
@@ -91,13 +93,19 @@ def member(mode, typ, path):
     return typ == "blob" and mode.startswith("100") and bool(SUB_RE.match(path))
 
 
+COMPLETE = "#oma-added complete\n"   # (tools/site_batch.sh added_index: read from main's whole first-parent history)
+
+
 def added_index(path, shallow):
-    """{path: ISO time or None} from the job's first-addition index (tools/site_batch.sh added_index); None: no index
-    (every addedAt unknown). A path whose first addition is where a shallow history begins: None (maybe earlier)."""
+    """{path: ISO time or None} from the job's first-addition index (tools/site_batch.sh added_index); None: no index, or
+    one not read from main's whole first-parent history (its first line is not COMPLETE: a shallow clone's, where a path
+    added, removed and added again may have its first addition cut off): every addedAt unknown. A path whose first
+    addition is where a shallow history begins: None (maybe earlier; cannot happen in a complete index)."""
     if not path: return None
     out = {}
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
+            if f.readline() != COMPLETE: return None
             for line in f:
                 if not line.endswith("\n"): break   # (a line cut short is not believed)
                 p = line[:-1].split("\t")
@@ -179,7 +187,8 @@ def in_clone(ws, commit, blobs, end):
     stops at the first blob a partial clone lacks instead of saying "missing".)"""
     if not blobs: return [], []
     t = left(end)
-    tm = min(FETCH_MAX_S, max(1, t)) if t is not None else FETCH_MAX_S
+    if t is not None and t < 1: return None   # (past the deadline: no walk begun)
+    tm = min(FETCH_MAX_S, t) if t is not None else FETCH_MAX_S
     try:
         tree = git(ws, "rev-parse", "--verify", "-q", commit + ":proofs", timeout=tm).decode().strip()
     except subprocess.CalledProcessError:
@@ -261,7 +270,10 @@ def norm_lens(ws, commit, blobs, end=None):
         if t is not None and t < 5: break
         batch = absent[i:i + FETCH_BATCH]
         try:
-            git(ws, "-c", "fetch.negotiationAlgorithm=noop", "fetch", "-q", "--no-tags", "--no-write-fetch-head",
+            # (as tools/site_batch.sh SYNC_FETCH: no commit graph, no gc or maintenance, no FETCH_HEAD, no ref
+            # written: no lock of a ref or of the commit graph taken, none left if stopped)
+            git(ws, "-c", "fetch.negotiationAlgorithm=noop", "-c", "fetch.writeCommitGraph=false", "-c", "gc.auto=0",
+                "-c", "maintenance.auto=false", "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--refmap=",
                 "--recurse-submodules=no", "--filter=blob:none", "--stdin", "origin",
                 inp="\n".join(batch).encode() + b"\n", lazy=True,
                 timeout=min(FETCH_MAX_S, max(1, t - 2)) if t is not None else FETCH_MAX_S)
