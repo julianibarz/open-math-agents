@@ -776,8 +776,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         fits(g) && !(Number(g.failed) && cleanWaits && refusedTaken + Number(g.files) > cap);
       const authors = new Set(live.filter(canTake).map((g) => String(g.handle).toLowerCase()));
       // one author's share: CLAIM_SHARE, or an equal split among the authors who can still take something (two: half
-      // each), recounted every round; a handle's first submission in a claim may be over it once the claim has taken
-      // something (so one larger than the share is never stuck; it never goes first: the "first" rule, above). After a round that took nothing because of the shares, one fill round without them
+      // each), recounted every round; the room the shares leave is given in a second pass (below). After a round that took nothing because of the shares, one fill round without them
       // gives the room left in turns (then the shares are counted again).
       const authorCap = capOff ? Infinity : Math.max(cap, Math.ceil(n / Math.max(authors.size, 1)));
       let capHeld = false;
@@ -792,8 +791,17 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         .sort((x, y) => Number(x.penalized) - Number(y.penalized) || Number(x.first) - Number(y.first))[0];
       if (sv && (slot = await this.starveSlot(now)) !== null) { starvedSub = sv.submission; starvedTaken = true; order = [sv, ...win.filter((g) => g !== sv)]; }
       let progressed = false;
+      const taken = new Set<string>(), extraFor = new Set<string>();
+      // two passes: within the shares; then, if the shares held something back and room is left, the room left in turns
+      // without them, one submission a handle (it would stay empty: every handle with work under its share has taken it;
+      // the next round recounts the shares), never the claim's first
+      for (let pass = 0; pass < 2 && !solo; pass++) {
+      if (pass === 1 && !(capHeld && got > 0 && got < n)) break;
       for (const g of order) {
-        const h = String(g.handle).toLowerCase(), mine = (per.get(h) ?? 0) + Number(g.files);
+        if (taken.has(g.submission)) continue;
+        const h = String(g.handle).toLowerCase();
+        if (pass === 1 && extraFor.has(h)) continue;
+        const mine = (per.get(h) ?? 0) + Number(g.files);
         const failed = Number(g.failed) > 0, starved = g.submission === starvedSub;
         // lapsed LAPSES_ALONE times or more: claimed alone, as a claim's only submission (skipped once anything is taken)
         const alone = Number(g.lapses) >= LAPSES_ALONE;
@@ -801,7 +809,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         if (othersWait && Number(g.penalized) && !starved) continue;   // at the back (above)
         const first = (got === 0 && !Number(g.ever) && Date.parse(g.received) <= waited) || (starved && got === 0) || alone;
         if (failed && cleanWaits && refusedTaken + Number(g.files) > cap && !first) continue;   // the refused, together
-        if (authors.size > 1 && mine > authorCap && !first && (got === 0 || (per.get(h) ?? 0) > 0)) { if (fits(g)) capHeld = true; continue; }   // one author
+        if (pass === 0 && authors.size > 1 && mine > authorCap && !first) { if (fits(g)) capHeld = true; continue; }   // one author
         // (one that does not fit is passed over, not the end of the claim: in turns, the next handle's may fit)
         if (got > 0 && (got + Number(g.files) > n || bytes + Number(g.size) > maxBytes)) continue;
         const took = changes(await holding((hd) => this.db.prepare(
@@ -814,9 +822,11 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
            WHERE submission = ?5 AND ${subReady("?5", !!hd, 7)} AND seq IN (SELECT q.seq FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq WHERE q.submission = ?5
              AND q.seq IN (SELECT value FROM json_each(?6)) AND ${rowClaimable(!!hd, 7)})`,
         ).bind(nowIso, receivedBefore, claim, until, g.submission, g.seqs, ...(hd ? [hd.since, hd.gen] : [])).run()));
-        if (took) { got += took; bytes += Number(g.size); progressed = true; per.set(h, (per.get(h) ?? 0) + took); if (failed && (!othersWait || !Number(g.penalized))) refusedTaken += took; }
-        if (starved && !took && slot !== null) await this.starveRefund(slot);   // the slot is spent only on a claim that took it
+        if (took && pass === 1) extraFor.add(h);
+        if (took) { taken.add(g.submission); got += took; bytes += Number(g.size); progressed = true; per.set(h, (per.get(h) ?? 0) + took); if (failed && (!othersWait || !Number(g.penalized))) refusedTaken += took; }
+        if (starved && !took && slot !== null && pass === 0) await this.starveRefund(slot);   // the slot is spent only on a claim that took it
         if (alone && took) { solo = true; break; }   // nothing else in this claim
+      }
       }
       if (solo) break;
       // the fill round only after a round that took nothing because of the cap (a round that took something recounts

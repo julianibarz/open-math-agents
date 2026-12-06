@@ -1601,6 +1601,8 @@ test("the queue: a share cap below the others' submissions leaves no claim mostl
     const got = await s.claim(100, 8e6, "claimf1c", 3600, t0, FAR);
     const by = (h) => got.filter((f) => f.handle === h).length;
     assert.deepEqual([by("f1a"), by("f1b"), by("f2c") + by("f2d") + by("f2e")], [35, 62, 3]);
+    // (a handle's own submissions in filing order: its oldest is the one taken)
+    assert.ok(got.some((f) => f.path === "statements/h0x0.lean"), JSON.stringify(got.filter((f) => f.handle === "f1a").map((f) => f.path).slice(0, 2)));
   }
 });
 
@@ -1748,6 +1750,42 @@ test("the queue: shares recounted every round, a handle's first submission may g
     const got = await s.claim(100, 8e6, `claimr16x${i}`, 3600, t0, FAR);
     assert.equal(got.length, want, JSON.stringify(subs));
   }
+});
+
+test("the queue: fresh large submissions never take the shares of handles with small ones waiting (round 17 of #202397)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const s = new D1SubmitStore(d1(db));
+  const t0 = new Date(), H = (h) => new Date(t0.getTime() + h * 3600_000).toISOString();
+  for (const h of ["bka", "bkb", "bkc", "bkd", "bkz"]) keysOf[h] = OTHER.pub;
+  await bulk(db, s, "bka", 50, H(-9), "ka");
+  for (let k = 0; k < 5; k++) {
+    const files = {};
+    for (let j = 0; j < 99; j++) files[`statements/kz${k}y${j}.lean`] = `kz ${k} ${j}`;
+    assert.ok((await acceptSubmission(s, lookup, await body("bkz", files, OTHER.key), new Date(t0.getTime() - 600_000), { live: true })).ok);
+  }
+  for (const h of ["bkb", "bkc", "bkd"]) await bulk(db, s, h, 50, H(-8), `k${h}`);
+  const got = await s.claim(100, 8e6, "claimbk", 3600, t0, FAR);
+  const by = (h) => got.filter((f) => f.handle === h).length;
+  assert.deepEqual(["bka", "bkb", "bkc", "bkd", "bkz"].map(by), [25, 25, 25, 25, 0]);
+});
+
+test("the queue: many handles each with a small file and larger ones over the share still fill the claim within its rounds (round 17 of #202397)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const s = new D1SubmitStore(d1(db));
+  const t0 = new Date(), H = (h) => new Date(t0.getTime() + h * 3600_000).toISOString();
+  keysOf.mho = OTHER.pub;
+  await bulk(db, s, "mho", 100, H(-9), "mo");
+  for (let i = 0; i < 33; i++) {
+    keysOf[`mh${i}`] = OTHER.pub;
+    await bulk(db, s, `mh${i}`, 1, H(-8), `mh${i}s`);
+    for (let k = 0; k < 6; k++) {
+      const files = {};
+      for (let j = 0; j < 25; j++) files[`statements/mh${i}y${k}z${j}.lean`] = `mh ${i} ${k} ${j}`;
+      assert.ok((await acceptSubmission(s, lookup, await body(`mh${i}`, files, OTHER.key), new Date(t0.getTime() - 600_000), { live: true })).ok);
+    }
+  }
+  const got = await s.claim(100, 8e6, "claimmh", 3600, t0, FAR);
+  assert.ok(got.length >= 95, String(got.length));
 });
 
 // --- door storage: what a submission may add is reserved before anything is written; files only with their receipts ----
