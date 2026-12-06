@@ -880,5 +880,18 @@ setup; echo "686 statements/p6.lean alice fine-p6" | claim; slow 686 1
 SITE_PUSH_MAX=0 run || fail "passed, check: $(tail -5 "$fx/err")"
 [[ $(reported 686) == defer* && $(flags 686) == slowPassed && $(local_checks) == 1 ]] || fail "passed, check: $(reported 686) [$(flags 686)], local $(local_checks)"
 
+# --- rebased on site-second-try 63bac52: slowPassed whenever the counts are numbers; SITE_RUNNER_FAULTS decimal --------
+# 69. SITE_RUNNER_FAULTS with a leading zero is decimal (08: eight): a file with 3 runner failures goes back again with
+# runnerFault (not checked here). SITE_SECOND_TRY=0 with counts given: the claim is checked here and a pass of a file
+# with counts that goes back still sends slowPassed (counts never outlive a pass), as tools/site_batch.sh.
+setup; echo "691 statements/f1.lean alice flaky" | claim; runf 691 3
+SITE_RUNNER_FAULTS=08 SITE_REMOTE_ACCEPT=land run || fail "runner max 08: $(tail -5 "$fx/err")"
+[[ $(reported 691) == defer* && $(flags 691) == runnerFault && $(local_checks) == 0 ]] && grep -q "a runner failure (4 of 8)" "$fx/err" ||
+  fail "runner max 08: $(reported 691) [$(flags 691)], local $(local_checks)"
+setup; printf '%s\n' "692 statements/p1.lean alice fine-p1" "693 statements/p2.lean bob fine-p2" | claim; slow 692 1; runf 693 2
+SITE_SECOND_TRY=0 SITE_REMOTE_ACCEPT=land SITE_PUSH_MAX=0 run || fail "second try off, passed: $(tail -5 "$fx/err")"
+[[ $(reported 692) == defer* && $(flags 692) == slowPassed && $(reported 693) == defer* && $(flags 693) == slowPassed && $(posts) == 0 ]] ||
+  fail "second try off, passed: $(reported 692) [$(flags 692)] / $(reported 693) [$(flags 693)], posts $(posts)"
+
 echo
 if (( FAILS == 0 )); then echo "site batch remote: all checks passed"; else echo "site batch remote: $FAILS FAILED"; exit 1; fi
