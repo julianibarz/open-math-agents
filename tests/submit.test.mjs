@@ -1307,11 +1307,17 @@ test("the queue: waste rate, a landing never starts a penalty; with only penaliz
   assert.equal((await s.waste("zed", H(-2))).deprioritized, false, "the 50th decision is a landing: no penalty");
   await s.report("claimzed1", [{ seq: z[50], outcome: "rejected", reason: "does not compile" }], H(-2));
   assert.equal((await s.waste("zed", H(-2))).deprioritized, true);
+  // renewed while it holds (50 more wasted, in a later hour): the pause's start (paused_since) stays the run's first
+  const z2 = await bulk(db, s, "zed", 50, H(-3).toISOString(), "zz");
+  await s.claim(100, 8e6, "claimzed2", 3600, H(-1), FAR);
+  await s.report("claimzed2", z2.map((q) => ({ seq: q, outcome: "rejected", reason: "does not compile" })), H(-1));
+  const zw = db.prepare("SELECT penalized_at, paused_since, until FROM sub_waste WHERE handle = 'zed'").get();
+  assert.deepEqual([zw.penalized_at, zw.paused_since, zw.until], [H(-1).toISOString(), H(-2).toISOString(), H(-1 + WASTE_PENALTY_HOURS).toISOString()]);
   // pa (clean files) and pb (refused files: kept lately), both penalized, nobody else waiting: pb takes at most the
   // refused share (CLAIM_SHARE) while pa's clean files wait
   const pa = await bulk(db, s, "pa", 100, H(-1).toISOString(), "pa"), pb = await bulk(db, s, "pb", 100, H(-1).toISOString(), "pb");
   for (const q of pb) db.prepare("INSERT INTO sub_keeps (seq, n, since, last_at, kept, first_at) VALUES (?, 0, ?, ?, 1, ?)").run(q, t0.toISOString(), t0.toISOString(), t0.toISOString());
-  for (const h of ["pa", "pb"]) db.prepare("INSERT INTO sub_waste (handle, until, rate, decided, wasted, penalized_at) VALUES (?, ?, 1, 50, 50, ?)").run(h, H(72).toISOString(), t0.toISOString());
+  for (const h of ["pa", "pb"]) db.prepare("INSERT INTO sub_waste (handle, until, rate, decided, wasted, penalized_at, paused_since) VALUES (?, ?, 1, 50, 50, ?, ?)").run(h, H(72).toISOString(), t0.toISOString(), t0.toISOString());
   const got = await s.claim(100, 8e6, "claimpen1", 3600, t0, FAR);
   const b = got.filter((f) => f.handle === "pb").length;
   assert.ok(b <= 25, `pb took ${b}`);
@@ -1328,7 +1334,7 @@ test("the queue: the keep backstop's clock stops while a handle is deprioritized
   // deprioritized from t0 for WASTE_PENALTY_HOURS; the claims never reach it (their cut-off is before it was received)
   const [q] = await bulk(db, s, "kp", 1, H(-100).toISOString(), "kp");
   db.prepare("INSERT INTO sub_keeps (seq, n, since, last_at, kept, first_at) VALUES (?, 0, ?, ?, 1, ?)").run(q, H(-90).toISOString(), H(-90).toISOString(), H(-90).toISOString());
-  db.prepare("INSERT INTO sub_waste (handle, until, rate, decided, wasted, penalized_at) VALUES ('kp', ?, 1, 50, 50, ?)").run(H(WASTE_PENALTY_HOURS).toISOString(), t0.toISOString());
+  db.prepare("INSERT INTO sub_waste (handle, until, rate, decided, wasted, penalized_at, paused_since) VALUES ('kp', ?, 1, 50, 50, ?, ?)").run(H(WASTE_PENALTY_HOURS).toISOString(), t0.toISOString(), t0.toISOString());
   const st = () => db.prepare("SELECT state FROM sub_queue WHERE seq = ?").get(q).state;
   const before = H(-101).toISOString();
   for (const [h, want] of [[7, "queued"], [WASTE_PENALTY_HOURS, "queued"], [WASTE_PENALTY_HOURS + 5, "queued"], [WASTE_PENALTY_HOURS + 7, "rejected"]]) {
@@ -1336,6 +1342,21 @@ test("the queue: the keep backstop's clock stops while a handle is deprioritized
     assert.equal(st(), want, `+${h} h`);
   }
   assert.equal(KEEP_MAX_HOURS, 96);
+  // a renewal while the penalty holds keeps the pause from the run's start; a keep first made after the run ended gets
+  // no pause at all
+  const [q2] = await bulk(db, s, "kp", 1, H(-100).toISOString(), "kq");
+  const T = WASTE_PENALTY_HOURS + 10;
+  db.prepare("UPDATE sub_waste SET paused_since = ?, penalized_at = ?, until = ? WHERE handle = 'kp'").run(H(T).toISOString(), H(T + 40).toISOString(), H(T + 112).toISOString());
+  db.prepare("INSERT INTO sub_keeps (seq, n, since, last_at, kept, first_at) VALUES (?, 0, ?, ?, 1, ?)").run(q2, H(T - 90).toISOString(), H(T - 90).toISOString(), H(T - 90).toISOString());
+  // backstop T + 6 h, after the run began at T (renewed at T + 40): paused until T + 112, so it ends at T + 118
+  for (const [h, want] of [[T + 100, "queued"], [T + 117, "queued"], [T + 119, "rejected"]]) {
+    await s.claim(10, 8e6, `claimkq${h}`, 3600, H(h), before);
+    assert.equal(db.prepare("SELECT state FROM sub_queue WHERE seq = ?").get(q2).state, want, `renewal +${h} h`);
+  }
+  const [q3] = await bulk(db, s, "kp", 1, H(-100).toISOString(), "kr");
+  db.prepare("INSERT INTO sub_keeps (seq, n, since, last_at, kept, first_at) VALUES (?, 0, ?, ?, 1, ?)").run(q3, H(T + 113).toISOString(), H(T + 113).toISOString(), H(T + 113).toISOString());
+  await s.claim(10, 8e6, "claimkr", 3600, H(T + 113 + KEEP_MAX_HOURS + 1), before);
+  assert.equal(db.prepare("SELECT state FROM sub_queue WHERE seq = ?").get(q3).state, "rejected", "no pause for a keep after the run");
 });
 
 // --- door storage: what a submission may add is reserved before anything is written; files only with their receipts ----

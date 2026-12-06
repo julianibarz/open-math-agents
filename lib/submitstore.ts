@@ -95,8 +95,10 @@ export const SCHEMA = [
      PRIMARY KEY (handle, hour)) WITHOUT ROWID`,
   // A handle's latest penalty: its submissions go to the back of the claims' order until `until`; rate, decided and
   // wasted: the window that set it, at penalized_at.
+  // paused_since: when the handle's current unbroken run of penalties began (a renewal while one holds keeps it): the
+  // keep backstop's clock stops from then until `until` (paused).
   `CREATE TABLE IF NOT EXISTS sub_waste (handle TEXT PRIMARY KEY, until TEXT NOT NULL, rate REAL NOT NULL, decided INTEGER NOT NULL,
-     wasted INTEGER NOT NULL, penalized_at TEXT NOT NULL) WITHOUT ROWID`,
+     wasted INTEGER NOT NULL, penalized_at TEXT NOT NULL, paused_since TEXT NOT NULL) WITHOUT ROWID`,
 ];
 /**
  * One-time fills of tables added after the queue had rows, run by init only while the table is empty. They used to be
@@ -198,13 +200,16 @@ export const KEEP_RECENT_HOURS = 24, CLAIM_SHARE = 0.25, CLAIM_SHARE_MIN = 10, C
  */
 export const WASTE_MIN_DECIDED = 50, WASTE_RATE = 0.9, WASTE_PENALTY_HOURS = 72, WASTE_WINDOW_DAYS = 7;
 /**
- * The keep backstop's pause (KEEP_MAX_HOURS, overKept/expireKept): a deprioritized handle's receipts wait at the back,
- * maybe for the whole penalty, so a backstop that would fall after its latest penalty began is moved back by that
- * penalty's length (the clock stops while the handle is deprioritized), in ms. Only the latest penalty is known.
+ * The keep backstop's pause (KEEP_MAX_HOURS, overKept/expireKept), in ms: a deprioritized handle's receipts wait at the
+ * back, maybe for its whole run of penalties (sub_waste.paused_since to until), so a backstop that would fall after
+ * that run began is moved back by the part of the run after the receipt's first keep (the clock stops while the handle
+ * is deprioritized). Only the latest run is known.
  */
-const paused = (first: string, maxHours: number, w: { penalized_at: string | null; until: string | null }) =>
-  w.penalized_at && w.until && Date.parse(first) + maxHours * 3600_000 > Date.parse(w.penalized_at)
-    ? Date.parse(w.until) - Date.parse(w.penalized_at) : 0;
+const paused = (first: string, maxHours: number, w: { paused_since: string | null; until: string | null }) => {
+  if (!w.paused_since || !w.until) return 0;
+  const f = Date.parse(first), since = Date.parse(w.paused_since), until = Date.parse(w.until);
+  return f + maxHours * 3600_000 > since && f < until ? until - Math.max(f, since) : 0;
+};
 /**
  * A Lean error, as tools/check.sh reports it (the batch job passes check.sh's reason on): "does not compile" is Lean's
  * exit 1 only (any other exit, an out-of-memory kill or a signal, is "does not compile (exit N)": not counted), errors in
@@ -582,7 +587,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
         const first = (got === 0 && !Number(g.ever) && Date.parse(g.received) <= waited) || (starved && got === 0) || alone;
         if (failed && cleanWaits && refusedTaken + Number(g.files) > cap && !first) continue;   // the refused, together
         if (authors.size > 1 && mine > authorCap && !first) continue;   // one author
-        if (got > 0 && (got + Number(g.files) > n || bytes + Number(g.size) > maxBytes)) { if (failed) continue; break; }
+        // (one that does not fit is passed over, not the end of the claim: in turns, the next handle's may fit)
+        if (got > 0 && (got + Number(g.files) > n || bytes + Number(g.size) > maxBytes)) continue;
         const took = changes(await this.db.prepare(
           // (an attempt is counted when a QUEUED file is claimed; one taken again after its lease ran out was held by a job
           // that died or lost it: not the author's doing, so not another attempt. attempts = fault reports + this claim)
@@ -815,12 +821,12 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
       ).bind(seq, hour, wasted ? 1 : 0, claim),
       this.db.prepare(`DELETE FROM sub_waste_hours WHERE handle = ${handle} AND hour <= ?2`).bind(seq, cut),
       this.db.prepare(
-        `INSERT INTO sub_waste (handle, until, rate, decided, wasted, penalized_at)
-           SELECT h, ?2, CAST(w AS REAL) / d, d, w, ?3 FROM (SELECT ${handle} AS h, SUM(decided) AS d, SUM(wasted) AS w FROM sub_waste_hours
+        `INSERT INTO sub_waste (handle, until, rate, decided, wasted, penalized_at, paused_since)
+           SELECT h, ?2, CAST(w AS REAL) / d, d, w, ?3, ?3 FROM (SELECT ${handle} AS h, SUM(decided) AS d, SUM(wasted) AS w FROM sub_waste_hours
              WHERE handle = ${handle} AND hour > ?6 AND hour > COALESCE((SELECT substr(penalized_at, 1, 13) FROM sub_waste WHERE handle = ${handle}), ''))
            WHERE ?8 = 1 AND h IS NOT NULL AND d >= ?4 AND w > d * ?5 AND EXISTS (SELECT 1 FROM sub_queue WHERE seq = ?1 AND state = 'claimed' AND claim = ?7)
-         ON CONFLICT (handle) DO UPDATE SET until = excluded.until, rate = excluded.rate, decided = excluded.decided,
-           wasted = excluded.wasted, penalized_at = excluded.penalized_at`,
+         ON CONFLICT (handle) DO UPDATE SET paused_since = CASE WHEN until > excluded.penalized_at THEN paused_since ELSE excluded.paused_since END,
+           until = excluded.until, rate = excluded.rate, decided = excluded.decided, wasted = excluded.wasted, penalized_at = excluded.penalized_at`,
       ).bind(seq, until, nowIso, WASTE_MIN_DECIDED, WASTE_RATE, cut, claim, wasted ? 1 : 0),
     ];
   }
@@ -889,9 +895,9 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
   /** The backstop (KEEP_MAX_HOURS): the reason a receipt whose first keep is that old is rejected, else null. */
   private async overKept(seq: number, now: Date, reason?: string): Promise<string | null> {
     const k = await this.db.prepare(
-      `SELECT COALESCE(k.first_at, k.since) AS first, w.penalized_at, w.until FROM sub_keeps k JOIN sub_receipts r ON r.seq = k.seq
+      `SELECT COALESCE(k.first_at, k.since) AS first, w.paused_since, w.until FROM sub_keeps k JOIN sub_receipts r ON r.seq = k.seq
        LEFT JOIN sub_waste w ON w.handle = lower(r.handle) WHERE k.seq = ?`,
-    ).bind(seq).first<{ first: string; penalized_at: string | null; until: string | null }>();
+    ).bind(seq).first<{ first: string; paused_since: string | null; until: string | null }>();
     if (!k?.first || now.getTime() < Date.parse(k.first) + this.maxHours * 3600_000 + paused(k.first, this.maxHours, k)) return null;
     return `${(reason ?? "").slice(0, 120)} (kept since ${k.first}, not landed within ${this.maxHours} hours: rejected, so it holds no place; send it again)`.slice(0, 300);
   }
@@ -904,8 +910,9 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
        JOIN sub_receipts r ON r.seq = q.seq LEFT JOIN sub_waste w ON w.handle = lower(r.handle)
        WHERE COALESCE(k.first_at, k.since) <= ?1 AND (q.state = 'queued' OR (q.state = 'claimed' AND q.claim_until < ?2))
          AND julianday(?2) >= julianday(COALESCE(k.first_at, k.since)) + ?3 / 24.0 + (CASE WHEN w.handle IS NOT NULL
-           AND julianday(COALESCE(k.first_at, k.since)) + ?3 / 24.0 > julianday(w.penalized_at)
-           THEN julianday(w.until) - julianday(w.penalized_at) ELSE 0 END)
+           AND julianday(COALESCE(k.first_at, k.since)) + ?3 / 24.0 > julianday(w.paused_since)
+           AND julianday(COALESCE(k.first_at, k.since)) < julianday(w.until)
+           THEN julianday(w.until) - MAX(julianday(COALESCE(k.first_at, k.since)), julianday(w.paused_since)) ELSE 0 END)
        LIMIT 500`,
     ).bind(cut, nowIso, this.maxHours).all<{ seq: number; first: string }>();
     for (const x of r.results) {

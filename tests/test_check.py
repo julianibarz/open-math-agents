@@ -415,18 +415,31 @@ class CheckTest(unittest.TestCase):
         cases = {
             "out of memory": ("@ERR@INTERNAL PANIC: out of memory\n", "INTERNAL PANIC: out of memory",
                               "checker infrastructure: Lean ran out of memory (Lean exit 1)"),
-            "missing olean": ("@SUB@:1:0: error: object file /x/Mathlib/Foo.olean of module Mathlib.Foo does not exist\n",
-                              "@SUB@:1:0: error: object file /x/Mathlib/Foo.olean of module Mathlib.Foo does not exist",
+            # (Lean 4.33's own wording: the path quoted; a module the file did not choose, here one its import imports)
+            "missing olean": ("@SUB@:1:0: error: object file '/x/Mathlib/Foo.olean' of module Mathlib.Foo does not exist\n",
+                              "@SUB@:1:0: error: object file '/x/Mathlib/Foo.olean' of module Mathlib.Foo does not exist",
                               "checker infrastructure: an imported module's compiled file (.olean) is missing or unreadable (Lean exit 1)"),
+            "unreadable olean": ("@SUB@:1:0: error: failed to read file '/x/Mathlib/Foo.olean', invalid header\n",
+                                 "@SUB@:1:0: error: failed to read file '/x/Mathlib/Foo.olean', invalid header",
+                                 "checker infrastructure: an imported module's compiled file (.olean) is missing or unreadable (Lean exit 1)"),
         }
         for name, (log, shown, reason) in cases.items():
             with self.subTest(name):
                 self.check(log, 2, "fault", reason, compiler_exit=1, shown_log=shown + "\n")
         # the same words from the file itself (an identifier, a message of another file) are the file's own error
         for log in ("@SUB@:3:0: error: unknown identifier '«INTERNAL PANIC: out of memory»'\n",
-                    "other.lean:1:0: error: object file /x/Mathlib/Foo.olean of module Mathlib.Foo does not exist\n"):
+                    "other.lean:1:0: error: object file '/x/Mathlib/Foo.olean' of module Mathlib.Foo does not exist\n"):
             with self.subTest(log):
                 self.check(log, 1, "rejected", "does not compile", compiler_exit=1)
+        # a module the file chose to import that does not exist is the file's own error
+        original = (self.root / self.proof).read_text(encoding="utf-8")
+        first, rest = original.split("\n", 1)
+        try:
+            (self.root / self.proof).write_text(first + "\nimport Mathlib.NoSuchModule\n" + rest, encoding="utf-8")
+            log = "@SUB@:2:0: error: object file '/x/Mathlib/NoSuchModule.olean' of module Mathlib.NoSuchModule does not exist\n"
+            self.check(log, 1, "rejected", "does not compile", compiler_exit=1)
+        finally:
+            (self.root / self.proof).write_text(original, encoding="utf-8")
 
     def test_compiler_exit(self):
         for code, reason in ((1, "does not compile"), (124, "timeout: over 30 minutes"), (137, "does not compile (exit 137: killed)"), (2, "does not compile (exit 2)")):
