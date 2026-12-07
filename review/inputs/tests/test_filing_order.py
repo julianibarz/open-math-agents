@@ -53,17 +53,19 @@ def iso(t):
 
 
 def details(n, by, head, created, files=(P9,), title="proof", commits=1, push=None, reopen=None, retarget=None,
-            base="main", more=(), bot=False):
-    """GitHub's answer for a pull request; push = (time, head after the force push); more = files past page one."""
+            base="main", more=(), bot=False, change=None):
+    """GitHub's answer for a pull request; push = (time, head after the force push); more = files past page one;
+    change: path -> changeType (default ADDED)."""
+    node_of = lambda p: {"path": p, "changeType": (change or {}).get(p, "ADDED")}
     node = lambda t: {"nodes": [{"createdAt": iso(t)}] if t else []}
     d = {"number": n, "headRefOid": head, "baseRefName": base, "title": title, "createdAt": iso(created),
          "author": {"login": by, "__typename": "Bot" if bot else "User"}, "commits": {"totalCount": commits},
          "pushes": {"totalCount": 1 if push else 0,
                     "nodes": [{"createdAt": iso(push[0]), "afterCommit": {"oid": push[1]}}] if push else []},
          "reopens": node(reopen), "retargets": node(retarget),
-         "files": {"totalCount": len(files) + len(more), "nodes": [{"path": p} for p in files],
+         "files": {"totalCount": len(files) + len(more), "nodes": [node_of(p) for p in files],
                    "pageInfo": {"hasNextPage": bool(more), "endCursor": "c1" if more else None}}}
-    page = {"headRefOid": head, "files": {"nodes": [{"path": p} for p in more],
+    page = {"headRefOid": head, "files": {"nodes": [node_of(p) for p in more],
                                           "pageInfo": {"hasNextPage": False, "endCursor": None}}} if more else None
     return d, page
 
@@ -121,6 +123,11 @@ class Filing:
 
     def open(self):
         return json.loads((self.dir / "open.json").read_text())
+
+    def warm(self):
+        """As a merger whose warm-up is over (every open pull request read once)."""
+        self.dir.mkdir(parents=True, exist_ok=True)
+        (self.dir / "ready").write_text(f"{T0 - 99999}\n")
 
     def gql_calls(self):
         return len(self.log.read_text().splitlines())
@@ -209,6 +216,43 @@ class FilingOrderUnit(unittest.TestCase):
         self.assertEqual((o["10"]["filed"], o["11"]["filed"]), (T0 - 200, T0 - 100))
         self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 60), ["clear"])
 
+    def test_warm_up_unread_hold_nothing_until_all_are_read(self):
+        # switched on over open pull requests none of which is read: the first refresh reads only some (points cap)
+        prs = [details(n, "bob", H(n), T0 - 9000 + n) for n in range(100, 160)] + [details(20, "alice", H(20), T0 - 600)]
+        self.f.refresh(prs, env={"OMA_FILING_POINTS": "1"})   # one call: 30 pull requests read
+        o = self.f.open()
+        self.assertFalse(o["ready"])
+        self.assertEqual(sum(1 for v in o["prs"].values() if v["files"] is None), 31)
+        d = self.f.decision(P9, "alice", 20, H(20), T0 + 60)   # (#20 read first: oldest first) the 29 read hold
+        self.assertEqual([l.split()[0] for l in d], ["late"] + ["earlier"] * 29)
+        self.assertIn("31 earlier pull requests not read yet (warming up)", d[0])
+        # a head not read yet goes ahead while warming up, filed at its first sighting
+        self.assertEqual(self.f.check(P9, "carol", 159, H(159), T0 + 60)[:2], [f"filed {iso(T0)}", f"late warming up, this head is not read yet: taken as filed {iso(T0)}"])
+        out = json.loads(subprocess.check_output([sys.executable, "-I", TOOL, "since", self.f.root], text=True))
+        self.assertFalse(any("u" in v for v in out.values()))   # nothing unresolved for the other lanes either
+        self.f.refresh(prs, end=T0 + 900)
+        self.assertTrue(self.f.open()["ready"])
+        self.assertTrue((self.f.dir / "ready").exists())
+        # after the warm-up, an unread one holds
+        self.f.refresh(prs, end=T0 + 1800, listed=[(d["number"], d["headRefOid"], d["createdAt"]) for d, _ in prs] + [(30, H(30), T0 - 9999)], fail=True)
+        self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 1860)[-1].split()[0], "unknown")
+
+    def test_only_files_that_can_land_count(self):
+        # a deleted proof, a modified statement: cannot land, hold nothing; a modified proof (shorter) can
+        self.f.refresh([details(10, "bob", H(10), T0 - 9000, title="[batch] 3", files=(P9, "statements/mo-9.lean", "proofs/mo-1.lean"),
+                                change={P9: "REMOVED", "statements/mo-9.lean": "MODIFIED", "proofs/mo-1.lean": "MODIFIED"}),
+                        details(20, "alice", H(20), T0 - 600)])
+        self.assertEqual(self.f.open()["prs"]["10"]["files"], ["proofs/mo-1.lean"])
+        self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 60), ["clear"])
+        # a [batch] over BATCH_MAX files lands nothing, so it holds nothing (and is not paged)
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        f = Filing(Path(t.name))
+        many = tuple(f"proofs/a-{i}.lean" for i in range(30))
+        f.refresh([details(10, "bob", H(10), T0 - 9000, title="[batch] big", files=many, more=(P9,)), details(20, "alice", H(20), T0 - 600)],
+                  env={"BATCH_MAX": "25"})
+        self.assertEqual((f.gql_calls(), f.decision(P9, "alice", 20, H(20), T0 + 60)), (1, ["clear"]))
+
     def test_heads_read_once_and_unread_ones_hold(self):
         bob, alice = details(10, "bob", H(10), T0 - 9000), details(20, "alice", H(20), T0 - 600)
         self.f.refresh([bob, alice])
@@ -229,6 +273,7 @@ class FilingOrderUnit(unittest.TestCase):
         self.assertEqual(self.f.decision(P9, "carol", 30, H(30), T0 + 1860)[0].split()[0], "unknown")
 
     def test_failed_reads_and_outages(self):
+        self.f.warm()
         self.f.refresh([details(10, "bob", H(10), T0 - 9000), details(20, "alice", H(20), T0 - 600)], fail=True)
         self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 60)[0].split()[0], "unknown")
         # no listing yet: wait, then (after OMA_FILING_STALE_GO from the merger's start) go ahead
@@ -260,6 +305,7 @@ class FilingOrderUnit(unittest.TestCase):
         self.assertEqual(self.f.decision(P9, "helper", 20, H(20), T0 + 60)[0].split()[:2], ["earlier", "10"])
 
     def test_since_for_the_site(self):
+        self.f.warm()
         self.f.refresh([details(10, "bob", H(10), T0 - 9000, title="anything"),
                         details(11, "carol", H(11), T0 - 900, title="[batch] 2", files=(P9, "proofs/mo-1.lean"))],
                        listed=[(10, H(10), T0 - 9000), (11, H(11), T0 - 900), (12, H(12), T0 - 5)])
@@ -396,6 +442,7 @@ class FilingOrderUnit(unittest.TestCase):
         self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 60)[0].split()[0], "unknown")
 
     def test_own_head_unread_for_hours_goes_ahead_with_known_holds(self):
+        self.f.warm()
         self.f.refresh([details(10, "bob", H(10), T0 - 9000)], listed=[(10, H(10), T0 - 9000), (20, H(20), T0 - 600)])
         self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 60)[0].split()[0], "unknown")
         self.f.refresh([details(10, "bob", H(10), T0 - 9000)], end=T0 + 7200,

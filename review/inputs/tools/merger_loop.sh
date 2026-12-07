@@ -382,7 +382,9 @@ state_save() {
   else : > "$D/filing-seen.tsv" || return 1; fi
   if [[ -s "$ROOT/filing/heads.json" ]]; then cp "$ROOT/filing/heads.json" "$D/filing-heads.json" || return 1
   else : > "$D/filing-heads.json" || return 1; fi
-  T=$(for F in queue.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv flaghold.tsv filing-seen.tsv filing-heads.json saved vlog.txt status.txt writer-decisions.log writer-selection.json; do
+  if [[ -s "$ROOT/filing/ready" ]]; then cp "$ROOT/filing/ready" "$D/filing-ready" || return 1
+  else : > "$D/filing-ready" || return 1; fi
+  T=$(for F in queue.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv flaghold.tsv filing-seen.tsv filing-heads.json filing-ready saved vlog.txt status.txt writer-decisions.log writer-selection.json; do
         printf '100644 blob %s\t%s\n' "$($G hash-object -w "$D/$F")" "$F"; done | $G mktree) || return 0
   C=$($G -c user.name=oma-merger -c user.email=oma-merger@users.noreply.github.com commit-tree "$T" -m "merger state") || return 0
   timeout 60 $G push -q --force origin "$C:refs/heads/merger-state" 2>/dev/null && echo "merger: state saved ($(wc -l < "$D/queue.tsv") queued)"
@@ -405,7 +407,7 @@ state_load() {  # a new merger (not a restart in place): what the previous one l
   [ $(( $(date -u +%s) - S )) -lt 43200 ] || { echo "merger: saved state too old, ignored"; return 0; }
   D=$(mktemp -d "$ROOT/state-load.XXXXXXXX") || return 1
   files=$($G ls-tree --name-only "$ref") || return 1
-  for F in queue.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv writer-decisions.log flaghold.tsv filing-seen.tsv filing-heads.json; do
+  for F in queue.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv writer-decisions.log flaghold.tsv filing-seen.tsv filing-heads.json filing-ready; do
     if grep -Fqx "$F" <<< "$files"; then $G show "$ref:$F" > "$D/$F" || return 1
     elif [[ $F == queue.tsv || $F == done.list ]]; then return 1
     else : > "$D/$F" || return 1; fi   # older checkpoints predate some of the retry files
@@ -415,6 +417,7 @@ state_load() {  # a new merger (not a restart in place): what the previous one l
   fi
   if [[ -s "$D/filing-seen.tsv" ]]; then mkdir -p "$ROOT/filing" && cp "$D/filing-seen.tsv" "$ROOT/filing/seen.tsv" || return 1; fi
   if [[ -s "$D/filing-heads.json" ]]; then mkdir -p "$ROOT/filing" && cp "$D/filing-heads.json" "$ROOT/filing/heads.json" || return 1; fi
+  if [[ -s "$D/filing-ready" ]]; then mkdir -p "$ROOT/filing" && cp "$D/filing-ready" "$ROOT/filing/ready" || return 1; fi
   cat "$D/queue.tsv" >> "$ROOT/queue.tsv" || return 1
   (cd "$ROOT/done" && awk '/^[A-Za-z0-9._-]+$/' "$D/done.list" | xargs -r touch --) || return 1
   while IFS=$'\t' read -r F N; do
@@ -833,7 +836,7 @@ verdict() {  # $1 run id, $2 head sha, $3 attempt, $4 url, $5 old (1/0), $6 slot
   # run's own pull request number. Kind and polarity come from the trusted re-lint either way.
   # Held for the filing order (verdict_one.sh, tools/filing_order.py) at this head: no worker until the next listing
   # (filing_hold_save, filing_held). The switch turned off on main ends every wait at once.
-  if [[ $TITLE =~ \#([1-9][0-9]*)$ ]] && filing_held "${BASH_REMATCH[1]}" "$SHA"; then
+  if [[ $TITLE =~ \#([1-9][0-9]*)$ ]] && declare -F filing_held >/dev/null && filing_held "${BASH_REMATCH[1]}" "$SHA"; then
     rm -f "$ROOT/done/$ID.$ATT"; return 0
   fi
   local GREEN_PR="" STEP_NOTE=""
@@ -1333,7 +1336,9 @@ filing_order_on() {
 # open_all.jsonl), the filing order's view of every open submission (tools/filing_order.py refresh: $ROOT/filing/
 # open.json, read by verdict_one.sh). Reads only heads it has not read (GraphQL, no search). Switch off: nothing.
 filing_refresh() {
-  [[ -s open_all.jsonl ]] && filing_order_on "$ROOT/base/.github/merger-filing-order" || return 0
+  # (switched off: the next switch-on warms up again, whatever was read before)
+  filing_order_on "$ROOT/base/.github/merger-filing-order" || { rm -f "$ROOT/filing/ready"; return 0; }
+  [[ -s open_all.jsonl ]] || return 0
   local started=$SECONDS
   python3 -I "$ROOT/base/tools/filing_order.py" refresh "$ROOT" open_all.jsonl "$1" "$2" >> "$ROOT/merger_out.txt" 2>&1 ||
     echo "$(date -u +%H:%M:%S) filing order: refresh failed" >> "$ROOT/merger_out.txt"
