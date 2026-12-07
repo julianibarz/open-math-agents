@@ -58,7 +58,7 @@ case "${1:-}" in
            # the whole queue takes longer than a run, so otherwise an author got one batch per run).
     end=$(( $(date +%s) + ${BATCH_LOOP_SECONDS:-$(( ${BATCH_LOOP_MINUTES:-200} * 60 ))} ))
     pass_len=${BATCH_PASS_SECONDS:-$(( ${BATCH_PASS_MINUTES:-45} * 60 ))}
-    [[ $pass_len =~ ^[0-9]+$ ]] || pass_len=2700
+    [[ $pass_len =~ ^[0-9]+$ ]] || pass_len=2700; pass_len=$(( 10#$pass_len ))   # (decimal: 0800 is no octal)
     export BATCH_PUSH_GAP="${BATCH_PUSH_GAP:-150}" BATCH_PUSH_STAMP="$BC.last-push" BATCH_MOVED_DIR="$BC.moved"
     # the sweep (credit still owed, see --sweep) at the start and then every BATCH_SWEEP_MINUTES, in shard 0
     last_sweep=0

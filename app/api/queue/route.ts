@@ -44,7 +44,7 @@ async function get(req: Request) {
 /**
  * The batch job's side of the queue (tools/site_batch.sh), only from .github/workflows/batch-pr.yml on main, proved by
  * its GitHub OIDC token: {oidc, action, ...}
- *   claim  {n, claim, main?, noLocal?}: up to n files (oldest receipt first, whole submissions), this claim's for an hour; none while
+ *   claim  {n, claim, main?, noLocal?, needsLocalOnly?}: up to n files (oldest receipt first, whole submissions), this claim's for an hour; none while
  *          the receipt log is closed or behind its checkpoint (lib/submitcore.ts restoreGate)
  *   renew  {claim}: the claim's lease extended; the receipts it still holds (only those may be landed)
  *   report {claim, results: [{seq, outcome: landed|rejected|fault|defer, sha?, reason?, retryAt?, keep?, slow?, runnerFault?, slowPassed?, needsLocal?}]} (on a defer only: slow, its check ran over its time limit, counted for its second try; runnerFault, the checker gave no verdict, counted without spending an attempt; slowPassed, it passed, its counts cleared; needsLocal, it needs a check with Lean on a runner the job may not run, so a claim with noLocal leaves its submission out until a deferral without it)
@@ -103,8 +103,12 @@ async function post(req: Request) {
       // noLocal (a job that runs no Lean: tools/site_batch.sh SITE_NO_LOCAL_LEAN): the submissions with a file a job gave
       // back for a hosted runner (needsLocal) are left out; echoed, so the job knows they are
       const noLocal = b.noLocal === true;
-      const files = await store.claim(n, MAX_BYTES, b.claim, LEASE_SECONDS, now, new Date(cutoff).toISOString(), { main, noLocal });
-      return json({ live: true, claim: b.claim, leaseSeconds: LEASE_SECONDS, listAt: list!.at, files, ...(noLocal ? { noLocal: true } : {}) });
+      // needsLocalOnly (a job with Lean whose checking server is down or full): only the submissions with a file marked
+      // needsLocal, checked there; echoed too. Both at once ask for nothing: refused
+      const needsLocalOnly = b.needsLocalOnly === true;
+      if (noLocal && needsLocalOnly) return json({ error: "bad_request", hint: "noLocal and needsLocalOnly" }, 400);
+      const files = await store.claim(n, MAX_BYTES, b.claim, LEASE_SECONDS, now, new Date(cutoff).toISOString(), { main, noLocal, needsLocalOnly });
+      return json({ live: true, claim: b.claim, leaseSeconds: LEASE_SECONDS, listAt: list!.at, files, ...(noLocal ? { noLocal: true } : {}), ...(needsLocalOnly ? { needsLocalOnly: true } : {}) });
     }
     case "renew": {
       if (typeof b.claim !== "string") return json({ error: "bad_request" }, 400);

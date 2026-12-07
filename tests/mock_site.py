@@ -8,7 +8,7 @@ of that seq is applied and answered 500, once; main_state_delay: main_state answ
 a token endpoint, token_slow "<n> <seconds>": the calls after the first n answered that late), claim.json (the files of
 the next claim, served once), notrecorded (receipt numbers a report answers ok: false for, once), omitrows (receipt
 numbers a report's answer leaves out of its results, not recorded, once), renewslow (seconds the next renewal takes,
-once; this server answers one request at a time), nonolocal (a claim's noLocal is not echoed: an older site), owed.json (the sweep's files), earliest.json; every request is logged
+once; this server answers one request at a time), nonolocal (a claim's noLocal is not echoed: an older site), claim_local.json (the files of the next claim with needsLocalOnly, served once; nolocalonly: an older site, ignored), owed.json (the sweep's files), earliest.json; every request is logged
 to requests.log, reports to reports.log, credit states to credits.log, ledger calls to verdicts.log (JSON lines)."""
 import json, os, sys, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -61,7 +61,7 @@ class H(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         b = json.loads(self.rfile.read(n) or b"{}")
         log("requests.log", {"method": "POST", "path": u.path, "action": b.get("action"), "oidc": b.get("oidc"), "n": b.get("n"),
-                                 "results": len(b["results"]) if isinstance(b.get("results"), list) else None, "t": time.time(), "noLocal": b.get("noLocal"),
+                                 "results": len(b["results"]) if isinstance(b.get("results"), list) else None, "t": time.time(), "noLocal": b.get("noLocal"), "needsLocalOnly": b.get("needsLocalOnly"),
                                  **({"main": b["main"]} if "main" in b else {})})
         if b.get("oidc") != "test-oidc": return self.send(401, {"error": "unauthorized"})
         if u.path == "/api/verdict":
@@ -72,12 +72,17 @@ class H(BaseHTTPRequestHandler):
         if u.path != "/api/queue": return self.send(404, {"error": "mock: unknown path"})
         a = b.get("action")
         if a == "claim":
-            files = json.loads(read("claim.json", "[]"))
-            if os.path.exists(os.path.join(D, "claim.json")): os.rename(os.path.join(D, "claim.json"), os.path.join(D, "claim.served"))
+            # (needsLocalOnly: only claim_local.json, the files marked needsLocal, served once; echoed unless
+            # "nolocalonly" exists: an older site, which serves claim.json as any claim)
+            lo = b.get("needsLocalOnly") is True and not os.path.exists(os.path.join(D, "nolocalonly"))
+            src = "claim_local.json" if lo else "claim.json"
+            files = json.loads(read(src, "[]"))
+            if os.path.exists(os.path.join(D, src)): os.rename(os.path.join(D, src), os.path.join(D, src.replace(".json", ".served")))
             if files:
                 with open(os.path.join(D, "held.json"), "w") as f: json.dump([x["seq"] for x in files], f)
             # (noLocal: echoed, as the site does, unless "nonolocal" exists: an older site that ignores it)
             nl = {"noLocal": True} if b.get("noLocal") is True and not os.path.exists(os.path.join(D, "nonolocal")) else {}
+            if lo: nl["needsLocalOnly"] = True
             return self.send(200, {"live": True, "claim": b.get("claim"), "files": files, **nl})
         if a == "renew":   # "lapsed" in the state directory: the claim holds nothing any more
             slow = read("renewslow", "").strip()   # renewslow: seconds the next renewal takes (once)

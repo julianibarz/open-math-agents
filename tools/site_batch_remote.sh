@@ -91,7 +91,8 @@
 # SITE_REMOTE_FAULT=local: checked here at once.
 # SITE_NO_LOCAL_LEAN=1 (tools/site_batch.sh): "checked here" anywhere above means given back unchecked instead, at the end
 # of remote_checks: "needs hosted runner: <why>" (needs_hosted: keeping its place, needsLocal; its dependents in the claim
-# wait with it); SITE_REMOTE_FAULT=local is taken as defer; no time is kept for checks here (none are made).
+# wait with it); SITE_REMOTE_FAULT=local is taken as defer; no time is kept for checks here (none are made). A wave
+# while time is kept for the checks here (resv) is cut there in every step (land_until: tools/site_batch.sh land_accepted).
 # The server's doing (r_infra): SITE_REMOTE_FAULT defer: back to the queue, no try used, a week at most (block: then
 # rejected, saying so); local: checked here. Logged. (Not counted as runner failures: nothing of the file was checked,
 # and an outage counted per file would use up every file's three.) Not the server's doing (the run's deadline, the claim's landing
@@ -845,7 +846,9 @@ r_exit() {   # (after renewal_stop: no renewal races the cancels; the wait's bud
 remote_checks() {
   local ri todo start now n unl why="" rs infra=() unsent=() cut=() capped=0 alone=0 resv=0
   if (( ! second_try_ok )); then
-    if (( NOLOCAL )); then   # (no Lean here: the whole claim back for a hosted runner, nothing sent)
+    if (( NOLOCAL )); then   # (no Lean here: the whole claim back for a hosted runner, nothing sent; exit 7, so the
+      # loop backs off instead of claiming again at once, as for any claim the server's side could not take)
+      r_backoff=1
       for (( ri = 0; ri < N; ri++ )); do
         [[ -z ${VERDICT[$ri]} && -z ${WAIT[$ri]:-} ]] && needs_hosted "$ri" "the site gives no slow/attempts/runnerFaults counts"
       done
@@ -957,8 +960,12 @@ remote_checks() {
   r_settle   # (the dependents follow: a file whose prerequisite is checked here, went back or was rejected)
   for (( ri = 0; ri < N; ri++ )); do
     [[ -z ${VERDICT[$ri]} && -z ${WAIT[$ri]:-} ]] || continue
-    if [[ -n ${LOCAL[$ri]:-} ]]; then   # (the landing stopped: no check here either; else run_phases checks it)
-      [[ $why == stop ]] && { unset "LOCAL[$ri]"; keep_place "$ri" "the claim's landing stopped before it was checked: tried again"; }
+    if [[ -n ${LOCAL[$ri]:-} ]]; then   # (the landing stopped: no check here either; else run_phases checks it. One to be
+      # checked here for a reason of its own still needs that check: needsLocal kept, NEEDLOC)
+      if [[ $why == stop ]]; then
+        own_local "$ri" && NEEDLOC[$ri]=1
+        unset "LOCAL[$ri]"; keep_place "$ri" "the claim's landing stopped before it was checked: tried again"
+      fi
       continue
     fi
     keep_place "$ri" "not checked in this run: tried again"
@@ -968,7 +975,7 @@ remote_checks() {
     # checked here for a reason of their own, then those only for their prerequisite, which wait with it as any file)
     for (( ri = 0; ri < N; ri++ )); do
       [[ -n ${LOCAL[$ri]:-} && -z ${VERDICT[$ri]} && -z ${WAIT[$ri]:-} ]] || continue
-      [[ ${LOCALWHY[$ri]} == "its prerequisite "*" is checked on the runner" ]] && continue
+      [[ ${LOCALWHY[$ri]:-} == "its prerequisite "*" is checked on the runner" ]] && continue
       unset "LOCAL[$ri]"; needs_hosted "$ri" "${LOCALWHY[$ri]:-checked on the runner}"
     done
     defer_dependents
