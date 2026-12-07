@@ -251,8 +251,8 @@ for bad in "EVENT=pull_request REF=refs/heads/main" "EVENT=pull_request_target R
   step guard REPOSITORY=lefttosolve2/open-math-agents $bad
   (( RC == 1 )) && grep -q '^::error title=Rented runner::' "$fx/out" || fail "rented guard: $bad let through: rc $RC $(cat "$fx/out")"
 done
-# runs-on: the rented label (repository variable RENTED_RUNNER_LABEL) for a site lane's run only; the merger has its
-# own variable MERGER_RUNNER_LABEL (no merger secret on a rented box); unset, every run on ubuntu-latest (as before). The expressions evaluated: && and || return an operand, as
+# runs-on: the rented label (repository variable RENTED_RUNNER_LABEL) for a site lane's run only; the merger
+# (backlog.yml) is always ubuntu-latest, whatever the variables (its secrets never reach a self-hosted runner). The expressions evaluated: && and || return an operand, as
 # GitHub's do; an empty string is false.
 python3 -I - "$here/.github/workflows/batch-pr.yml" "$here/.github/workflows/backlog.yml" <<'PY' || fail "runs-on"
 import json, re, sys, yaml
@@ -268,16 +268,20 @@ def ev(expr, inputs, vars):
     return eval(py, {"I": inputs.get("lane", ""), "V": vars.get("RENTED_RUNNER_LABEL", ""), "M": vars.get("MERGER_RUNNER_LABEL", ""), "fromJSON": json.loads, "toJSON": json.dumps, "format": fmt})
 bp = yaml.safe_load(open(sys.argv[1]))["jobs"]["batch"]["runs-on"]
 bl = yaml.safe_load(open(sys.argv[2]))["jobs"]["merge"]["runs-on"]
+assert bl == "ubuntu-latest", ("the merger must always be GitHub-hosted", bl)
 lbl = {"RENTED_RUNNER_LABEL": "lts-rented"}
 assert ev(bp, {}, {}) == "ubuntu-latest" and ev(bp, {"lane": "site-0"}, {}) == "ubuntu-latest", bp   # (unset: as before)
 assert ev(bp, {"lane": "site-1"}, lbl) == ["self-hosted", "lts-rented"], ev(bp, {"lane": "site-1"}, lbl)
 assert ev(bp, {}, lbl) == "ubuntu-latest" and ev(bp, {"lane": ""}, lbl) == "ubuntu-latest"   # (the shards, a maintainer's run)
 assert ev(bp, {"lane": "site-0"}, {"RENTED_RUNNER_LABEL": 'a"b'}) == ["self-hosted", 'a"b']   # (quoted: toJSON)
-assert ev(bl, {}, {}) == "ubuntu-latest" and ev(bl, {}, lbl) == "ubuntu-latest", bl   # (the rented label never moves the merger)
-assert ev(bl, {}, {"MERGER_RUNNER_LABEL": "lts-merger"}) == ["self-hosted", "lts-merger"], bl
-assert ev(bl, {}, {"MERGER_RUNNER_LABEL": 'a"b', **lbl}) == ["self-hosted", 'a"b'], bl
-assert ev(bp, {"lane": "site-0"}, {"MERGER_RUNNER_LABEL": "lts-merger"}) == "ubuntu-latest", bp   # (and the merger's never moves a lane)
-assert "RENTED_RUNNER_LABEL" not in bl and "MERGER_RUNNER_LABEL" not in bp
+assert ev(bp, {"lane": "site-0"}, {"MERGER_RUNNER_LABEL": "lts-rented"}) == "ubuntu-latest", bp   # (no other variable moves a lane)
+assert ev(bp, {}, {"RENTED_RUNNER_LABEL": "lts-rented", "MERGER_RUNNER_LABEL": "lts-rented"}) == "ubuntu-latest", bp   # (a batch run)
+assert "MERGER_RUNNER_LABEL" not in bp
+import glob, os
+for w in glob.glob(os.path.join(os.path.dirname(sys.argv[1]), "*.yml")):
+    t = open(w).read()
+    if os.path.basename(w) != "batch-pr.yml":
+        assert "vars.RENTED_RUNNER_LABEL" not in t and not re.search(r"runs-on:.*(self-hosted|vars\.)", t), ("only batch-pr.yml may leave GitHub-hosted runners", w)
 PY
 # OMA_NO_LOCAL_CHECKS comes from the runner's own environment: no workflow sets, clears or overrides it (no env: key of
 # that name at any level, no env: from an expression, no write to GITHUB_ENV, no unset/export/assignment in a step),

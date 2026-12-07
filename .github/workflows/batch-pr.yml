@@ -74,8 +74,8 @@ jobs:
       # A runner that is not GitHub-hosted (a rented one) takes only this repository's own runs from main: a schedule, a
       # dispatch or a push, on refs/heads/main, in lefttosolve2/open-math-agents; anything else stops here (a fork, a
       # trigger added by mistake, a dispatch from another branch). Not a boundary by itself: a pull request's copy of
-      # this file could drop the step, so the runner group must also be limited to batch-pr.yml and backlog.yml on
-      # refs/heads/main. GitHub-hosted runs skip it, unchanged.
+      # this file could drop the step, so the runner group must also be limited to batch-pr.yml on refs/heads/main
+      # (the merger, backlog.yml, always runs GitHub-hosted). GitHub-hosted runs skip it, unchanged.
       - name: Rented runner, this repository's main only
         if: ${{ runner.environment != 'github-hosted' }}
         env:
