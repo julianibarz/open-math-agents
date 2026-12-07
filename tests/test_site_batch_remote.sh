@@ -46,11 +46,15 @@ ALLCASES=" $(awk '/^if want [^;[:space:]]+; then/ { c = $3; sub(/;$/, "", c); pr
 MINE=""
 if [[ -n ${TEST_CASES+x} ]]; then
   [[ -z ${TEST_SHARD:-}${TEST_PARALLEL:-} ]] || { echo "TEST_CASES with TEST_SHARD or TEST_PARALLEL: give one of them" >&2; exit 2; }
-  read -r -a sel <<< "$TEST_CASES"
+  read -r -a sel <<< "${TEST_CASES//[$'\n\r']/ }"   # (newlines too: every line of it, not the first only)
   (( ${#sel[@]} )) || { echo "TEST_CASES is empty: want case ids, e.g. TEST_CASES=\"3 7b 41\"" >&2; exit 2; }
-  for c in "${sel[@]}"; do [[ $ALLCASES == *" $c "* ]] || { echo "TEST_CASES: no case $c (cases:$ALLCASES)" >&2; exit 2; }; done
-  MINE=" ${sel[*]} "
+  MINE=" "
+  for c in "${sel[@]}"; do
+    [[ $ALLCASES == *" $c "* ]] || { echo "TEST_CASES: no case $c (cases:$ALLCASES)" >&2; exit 2; }
+    [[ $MINE == *" $c "* ]] || MINE+="$c "   # (a case named twice: once)
+  done
 elif [[ -n ${TEST_SHARD:-} ]]; then
+  [[ -z ${TEST_PARALLEL:-} ]] || { echo "TEST_SHARD with TEST_PARALLEL: give one of them" >&2; exit 2; }
   [[ $TEST_SHARD =~ ^([1-9])/([1-9])$ ]] && (( BASH_REMATCH[1] <= BASH_REMATCH[2] )) || { echo "TEST_SHARD=$TEST_SHARD: want i/n, 1 <= i <= n <= 9" >&2; exit 2; }
   SHARD_I=${BASH_REMATCH[1]}
   # (the weights through the environment, not awk -v: a -v value with a newline is an error in BSD awk)
@@ -77,8 +81,19 @@ case_done() { [[ -z ${CASE:-} ]] || echo "case $CASE: $(( SECONDS - CASE_T0 )) s
 if [[ -n ${TEST_PARALLEL:-} && -z ${TEST_SHARD:-} ]]; then
   [[ $TEST_PARALLEL =~ ^[1-9]$ ]] || { echo "TEST_PARALLEL=$TEST_PARALLEL: want 1..9" >&2; exit 2; }
   logs=$(mktemp -d); pids=(); rc=0
-  # (set -m: each shard in a process group of its own, so a stop reaches the run it has in flight too, not only the shard)
-  trap 'for p in "${pids[@]}"; do kill -TERM -- "-$p" 2>/dev/null; done; (( ${#pids[@]} )) && wait "${pids[@]}" 2>/dev/null; rm -rf -- "$logs"' EXIT
+  # (set -m: each shard in a process group of its own. A stop reaches every process under the shards, those in process
+  # groups of their own included (timeout(1) makes one: case 71c's push): all of them and their groups get TERM, KILL
+  # after 5 s for any still there)
+  tree() { local c; for c in $(pgrep -P "$1" 2>/dev/null); do echo "$c"; tree "$c"; done; }
+  stop_shards() {
+    local all=() p g k
+    for p in "${pids[@]}"; do all+=("$p"); while read -r k; do [[ -n $k ]] && all+=("$k"); done < <(tree "$p"); done
+    (( ${#all[@]} )) || return 0
+    for p in "${all[@]}"; do g=$(ps -o pgid= -p "$p" 2>/dev/null | tr -d ' '); [[ -n $g && $g != "$(ps -o pgid= -p $$ | tr -d ' ')" ]] && kill -TERM -- "-$g" 2>/dev/null; kill -TERM "$p" 2>/dev/null; done
+    for (( k = 0; k < 50; k++ )); do kill -0 "${all[@]}" 2>/dev/null || break; sleep 0.1; done
+    kill -KILL "${all[@]}" 2>/dev/null; wait "${pids[@]}" 2>/dev/null
+  }
+  trap '(( ${#pids[@]} )) && stop_shards; rm -rf -- "$logs"' EXIT
   trap 'exit 130' INT; trap 'exit 143' TERM
   set -m
   for (( i = 1; i <= TEST_PARALLEL; i++ )); do TEST_SHARD="$i/$TEST_PARALLEL" TEST_PARALLEL="" "$BASH" "$0" > "$logs/$i" 2>&1 & pids+=($!); done
@@ -1649,5 +1664,5 @@ grep -q "the claim holds nothing any more (its lease lapsed): nothing lands" "$f
 
 fi
 case_done
-[[ -z $MINE ]] || (( ${CASES_RUN:-0} == $(wc -w <<< "$MINE") )) || fail "ran ${CASES_RUN:-0} cases of the$(wc -w <<< "$MINE") selected"
+[[ -z $MINE ]] || (( ${CASES_RUN:-0} == $(wc -w <<< "$MINE") )) || fail "ran ${CASES_RUN:-0} cases of the $(( $(wc -w <<< "$MINE") )) selected"
 if (( FAILS == 0 )); then echo "site batch remote: all checks passed"; else echo "site batch remote: $FAILS FAILED"; exit 1; fi

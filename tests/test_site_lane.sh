@@ -278,14 +278,14 @@ assert ev(bp, {"lane": "site-0"}, {"MERGER_RUNNER_LABEL": "lts-rented"}) == "ubu
 assert ev(bp, {}, {"RENTED_RUNNER_LABEL": "lts-rented", "MERGER_RUNNER_LABEL": "lts-rented"}) == "ubuntu-latest", bp   # (a batch run)
 assert "MERGER_RUNNER_LABEL" not in bp
 import glob, os
-for w in glob.glob(os.path.join(os.path.dirname(sys.argv[1]), "*.yml")):
+wfs = glob.glob(os.path.join(os.path.dirname(sys.argv[1]), "*.yml")) + glob.glob(os.path.join(os.path.dirname(sys.argv[1]), "*.yaml"))
+assert len(wfs) > 5, wfs
+for w in wfs:
     t = open(w).read()
     if os.path.basename(w) != "batch-pr.yml":
         assert "vars.RENTED_RUNNER_LABEL" not in t and not re.search(r"runs-on:.*(self-hosted|vars\.)", t), ("only batch-pr.yml may leave GitHub-hosted runners", w)
 # (parsed, not only read as text: every job of every workflow, .yml and .yaml, runs on "ubuntu-latest" itself, a reusable
 # workflow's call with no runs-on fails too); batch-pr.yml's batch job is the one exception, checked above
-wfs = glob.glob(os.path.join(os.path.dirname(sys.argv[1]), "*.yml")) + glob.glob(os.path.join(os.path.dirname(sys.argv[1]), "*.yaml"))
-assert len(wfs) > 5, wfs
 for w in wfs:
     for name, job in (yaml.safe_load(open(w)).get("jobs") or {}).items():
         if (os.path.basename(w), name) == ("batch-pr.yml", "batch"):
