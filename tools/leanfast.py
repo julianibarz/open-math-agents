@@ -159,7 +159,7 @@ def _file(path: str) -> dict:
 
 
 def check(path: str, commit: str) -> dict:
-    return request("POST", "/v1/check", {"oma_commit": commit, "file": _file(path)}, timeout=75)
+    return request("POST", "/v1/check", {"oma_commit": commit, **_file(path)}, timeout=75)  # path/content/id at the top
 
 
 def _result(event: dict) -> dict | None:

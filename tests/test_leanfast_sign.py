@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# (the key is the hex-decoded secret, as tools/leanfast.py _key does by default since 8bcfcaf6)
 """tools/leanfast.py: the request signature follows the server's spec, and callbacks are verified the same way."""
 import hashlib, hmac, importlib.util, pathlib
 spec = importlib.util.spec_from_file_location("leanfast", pathlib.Path(__file__).resolve().parent.parent / "tools/leanfast.py")
@@ -15,6 +14,13 @@ assert lf.verify_callback(secret, h, "POST", "/v1/batches", body, now=int(ts) + 
 assert not lf.verify_callback(secret, h, "POST", "/v1/batches", body, now=int(ts) + 301)      # too old
 assert not lf.verify_callback(secret, h, "POST", "/v1/batches", body + b" ", now=int(ts))     # body changed
 assert not lf.verify_callback(secret, {}, "POST", "/v1/batches", body)                         # no headers
+# the key is the hex-decoded secret; LEANFAST_KEY_MODE=raw uses the string itself; surrounding whitespace is dropped
+assert lf.sign(secret + "\n", ts, "POST", "/v1/batches", body) == want
+import os
+os.environ["LEANFAST_KEY_MODE"] = "raw"
+assert lf.sign(secret, ts, "POST", "/v1/batches", body) == hmac.new(
+    secret.encode(), f"{ts}.POST./v1/batches.{hashlib.sha256(body).hexdigest()}".encode(), hashlib.sha256).hexdigest()
+del os.environ["LEANFAST_KEY_MODE"]
 print("sign ok")
 # events: job results are flattened from data.result; other events are skipped; a failed job without a verdict is a fault
 ev = {"event_id": 3, "type": "job.done", "batch_id": "b_x", "created": "t",

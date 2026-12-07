@@ -1,0 +1,479 @@
+# r10 -> r11 range-diff. r10 = site-ordered-dispatch-r10 9f097c6b8 (fb73c46ba + 9 commits), squashed here into b5770578c83f145dc8856fc1c18b118f53f06b91
+# (same tree as 9f097c6b8, parent fb73c46ba) so it pairs 1:1 with r11's single commit 4e87cb6c7 on main 4627329e0.
+# git range-diff fb73c46ba..b5770578c83f145dc8856fc1c18b118f53f06b91 4627329e0..4e87cb6c7
+
+1:  b5770578c ! 1:  4e87cb6c7 site-ordered-dispatch-r10 9f097c6b8 squashed (fb73c46ba + its 9 commits, tree unchanged)
+    @@ Metadata
+     Author: Claude <noreply@anthropic.com>
+     
+      ## Commit message ##
+    -    site-ordered-dispatch-r10 9f097c6b8 squashed (fb73c46ba + its 9 commits, tree unchanged)
+    +    site claims on the checking server (ordered dispatch), rebased on main 4627329e0
+    +
+    +    The nine commits of site-ordered-dispatch-r10 (9f097c6b8, on main fb73c46ba), squashed and rebased on main
+    +    4627329e0 (fair share #202397, #218122, #219145, #219669 and later merges). Six conflicts, each resolved keeping both
+    +    sides' behaviour (CONFLICTS-main3.md on site-ordered-dispatch-review):
+    +    - lib/submitstore.ts claim(): main's fair-share rounds, passes, starvation guard and penalized tier, plus our noLocal /
+    +      needsLocalOnly filter (subReady, so also the window query and the guard-only rows) and the needsLocalOnly turns
+    +      (now `na > 1`, main's count of the authors who can still take something). The returned needsLocal field merged clean.
+    +    - lib/submitstore.ts report(): main's deferStmts; our needsLocal mark / clear moved into it, so the backstop's
+    +      fallback deferral marks as a plain deferral does.
+    +    - tools/leanfast.py: ours (nonce, 401 retry, call(), the lane steps); request() keeps its signature and return, so
+    +      tools/leanfast_shadow_live.py works unchanged. From main: check() sends id/path/content at the top level (the
+    +      server's CheckIn; ours nested them under "file").
+    +    - tests/test_leanfast_sign.py: main's LEANFAST_KEY_MODE / whitespace cases plus our nonce cases.
+    +    - tools/batch_pr.sh, tools/site_batch.sh check_one(): main's CHECK_MEM_ALONE ("alone") plus our NOLOCAL stop, first;
+    +      site_batch.sh verdicts: main's killed-is-a-fault line plus our CHECKED mark.
+    +    - .github/workflows/test.yml: main's three jobs; our site-remote job (50 min) as a fourth, named like them;
+    +      test_leanfast_sign.py runs only in main's merger job.
+    +    tests/submit.test.mjs: the turns test's "ordinary claim" case expects main's turn order (one of each author).
+    +
+    +    Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+    +    Claude-Session: https://claude.ai/code/session_011eLtqb97sVuobRSFCpGRem
+     
+      ## .github/workflows/backlog.yml ##
+     @@ .github/workflows/backlog.yml: permissions:
+    @@ .github/workflows/test.yml
+     @@ .github/workflows/test.yml: jobs:
+            - name: Report which step failed
+              if: failure()
+    -         run: echo "::error title=failed steps::lint=${{ steps.lint.outcome }} client=${{ steps.client.outcome }} team=${{ steps.team.outcome }} physics=${{ steps.physics.outcome }} badges=${{ steps.badges.outcome }} d1sync=${{ steps.d1sync.outcome }} build=${{ steps.build.outcome }} browser=${{ steps.browser.outcome }} sweep=${{ steps.sweep.outcome }}"
+    +         run: echo "::error title=failed steps::team=${{ steps.team.outcome }} badges=${{ steps.badges.outcome }} d1sync=${{ steps.d1sync.outcome }} physics=${{ steps.physics.outcome }} auth=${{ steps.auth.outcome }} build=${{ steps.build.outcome }} browser=${{ steps.browser.outcome }} sweep=${{ steps.sweep.outcome }}"
+     +  # The site's claims on the remote checking server: about 31 minutes on its own (many cases wait for the mock server's
+    -+  # timings), so in a job of its own, alongside the suite above rather than inside its 30 minutes. Same triggers.
+    ++  # timings), so in a job of its own, alongside the three jobs above rather than inside one of their 30 minutes. Same triggers.
+     +  site-remote:
+    ++    name: test (site claims on the remote checking server)
+     +    runs-on: ubuntu-latest
+     +    timeout-minutes: 50
+     +    steps:
+    @@ .github/workflows/test.yml: jobs:
+     +        with:
+     +          persist-credentials: false
+     +      - name: The site's claims on the remote checking server (tools/site_batch_remote.sh, tools/leanfast.py, mock server)
+    -+        run: bash tests/test_site_batch_remote.sh && python3 -I tests/test_leanfast_sign.py
+    ++        run: bash tests/test_site_batch_remote.sh   # (tests/test_leanfast_sign.py: in the merger job)
+     
+      ## app/api/queue/route.ts ##
+     @@ app/api/queue/route.ts: async function get(req: Request) {
+    @@ lib/submitstore.ts: export class D1SubmitStore implements SubmitStore, QueueStor
+          // statement runs again without it (a failed statement wrote nothing; files already taken stay taken)
+          const holding = async <T>(f: (h: { since: string; gen: number } | null) => Promise<T>): Promise<T> => {
+     @@ lib/submitstore.ts: export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+    -       const sv = starvedTaken ? undefined : cand.results.filter((g) => Number(g.starved) > 0 && (!(freshSince < Date.parse(g.last_keep)) || Date.parse(String(g.first_keep)) <= overdue))
+    -         .sort((x, y) => Number(x.first) - Number(y.first))[0];
+    -       if (sv && (slot = await this.starveSlot(now)) !== null) { starvedSub = sv.submission; starvedTaken = true; order = [sv, ...cand.results.filter((g) => g !== sv)]; }
+    +       const sv = starvedTaken || got > 0 ? undefined : [...win, ...extra].filter((g) => Number(g.starved) > 0 && !(othersWait && Number(g.penalized) && Date.parse(String(g.first_keep)) > overdue) && (!(freshSince < Date.parse(g.last_keep)) || Date.parse(String(g.first_keep)) <= overdue))
+    +         .sort((x, y) => Number(x.penalized) - Number(y.penalized) || Number(x.first) - Number(y.first))[0];
+    +       if (sv && (slot = await this.starveSlot(now)) !== null) { starvedSub = sv.submission; starvedTaken = true; order = [sv, ...win.filter((g) => g !== sv)]; }
+     +      // (needsLocalOnly: a claim of a few files, SITE_NEEDS_LOCAL_MAX, at most CLAIM_SHARE_MIN, so the share below never
+    -+      // binds; there each author with marked work waiting takes turns: one submission a round while another author has
+    -+      // marked work too)
+    ++      // binds (authorCap >= cap = n); there each author with marked work waiting takes turns: one submission a round while
+    ++      // another author can still take marked work too, na)
+     +      const turn = new Set<string>();
+            let progressed = false;
+    -       for (const g of order) {
+    -         const h = String(g.handle).toLowerCase(), mine = (per.get(h) ?? 0) + Number(g.files);
+    +       const taken = new Set<string>(), extraFor = new Set<string>();
+    +       // two passes: within the shares; then, if the shares held something back and room is left, the room left in turns
+     @@ lib/submitstore.ts: export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+              const first = (got === 0 && !Number(g.ever) && Date.parse(g.received) <= waited) || (starved && got === 0) || alone;
+              if (failed && cleanWaits && refusedTaken + Number(g.files) > cap && !first) continue;   // the refused, together
+    -         if (authors.size > 1 && mine > cap && !first) continue;   // one author
+    -+        if (opts.needsLocalOnly && authors.size > 1 && turn.has(h)) continue;   // one author, in turns (needsLocalOnly)
+    -         if (got > 0 && (got + Number(g.files) > n || bytes + Number(g.size) > maxBytes)) { if (failed) continue; break; }
+    +         if (pass === 0 && na > 1 && mine > authorCap && !first) { if (fits(g)) capHeld = true; continue; }   // one author
+    ++        if (opts.needsLocalOnly && na > 1 && turn.has(h)) continue;   // one author, in turns (needsLocalOnly)
+    +         // (one that does not fit is passed over, not the end of the claim: in turns, the next handle's may fit)
+    +         if (got > 0 && (got + Number(g.files) > n || bytes + Number(g.size) > maxBytes)) continue;
+              const took = changes(await holding((hd) => this.db.prepare(
+    -           // (an attempt is counted when a QUEUED file is claimed; one taken again after its lease ran out was held by a job
+     @@ lib/submitstore.ts: export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+    -            WHERE submission = ?5 AND ${subReady("?5", !!hd, 7)} AND seq IN (SELECT q.seq FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq WHERE q.submission = ?5
+                   AND q.seq IN (SELECT value FROM json_each(?6)) AND ${rowClaimable(!!hd, 7)})`,
+              ).bind(nowIso, receivedBefore, claim, until, g.submission, g.seqs, ...(hd ? [hd.since, hd.gen] : [])).run()));
+    --        if (took) { got += took; bytes += Number(g.size); progressed = true; per.set(h, (per.get(h) ?? 0) + took); if (failed) refusedTaken += took; }
+    -+        if (took) { got += took; bytes += Number(g.size); progressed = true; per.set(h, (per.get(h) ?? 0) + took); turn.add(h); if (failed) refusedTaken += took; }
+    -         if (starved && !took && slot !== null) await this.starveRefund(slot);   // the slot is spent only on a claim that took it
+    +         if (took && pass === 1) extraFor.add(h);
+    +-        if (took) { taken.add(g.submission); got += took; bytes += Number(g.size); progressed = true; per.set(h, (per.get(h) ?? 0) + took); if (failed && (!othersWait || !Number(g.penalized))) refusedTaken += took; }
+    ++        if (took) { taken.add(g.submission); got += took; bytes += Number(g.size); progressed = true; per.set(h, (per.get(h) ?? 0) + took); turn.add(h); if (failed && (!othersWait || !Number(g.penalized))) refusedTaken += took; }
+    +         if (starved && !took && slot !== null) { await this.starveRefund(slot); starvedSub = ""; slot = null; }   // the slot is spent only on a claim that took it
+              if (alone && took) { solo = true; break; }   // nothing else in this claim
+            }
+     @@ lib/submitstore.ts: export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+    -           pre.push(this.db.prepare(`INSERT INTO sub_slow (seq, n, f, at) SELECT seq, 0, 1, ?3 ${held}
+    -               ON CONFLICT(seq) DO UPDATE SET f = f + 1, at = excluded.at`).bind(r.seq, claim, nowIso));
+    -         }
+    -+        // needsLocal: marked (a claim with noLocal leaves its submission out); any other deferral clears the mark
+    -+        pre.push(r.needsLocal
+    -+          ? this.db.prepare(`INSERT INTO sub_needs_local (seq, at) SELECT seq, ?3 ${held} ON CONFLICT(seq) DO UPDATE SET at = excluded.at`).bind(r.seq, claim, nowIso)
+    -+          : this.db.prepare(`DELETE FROM sub_needs_local WHERE seq IN (SELECT seq ${held})`).bind(r.seq, claim));
+    -         res = pre.length ? (await this.db.batch([...pre, release]))[pre.length] : await release.run();
+    -       } else if (r.outcome === "rejected") {
+    -         res = (await this.db.batch([
+    +       pre.push(this.db.prepare(`INSERT INTO sub_slow (seq, n, f, at) SELECT seq, 0, 1, ?3 ${held}
+    +           ON CONFLICT(seq) DO UPDATE SET f = f + 1, at = excluded.at`).bind(r.seq, claim, nowIso));
+    +     }
+    ++    // needsLocal: marked (a claim with noLocal leaves its submission out); any other deferral clears the mark
+    ++    pre.push(r.needsLocal
+    ++      ? this.db.prepare(`INSERT INTO sub_needs_local (seq, at) SELECT seq, ?3 ${held} ON CONFLICT(seq) DO UPDATE SET at = excluded.at`).bind(r.seq, claim, nowIso)
+    ++      : this.db.prepare(`DELETE FROM sub_needs_local WHERE seq IN (SELECT seq ${held})`).bind(r.seq, claim));
+    +     return [...pre, this.db.prepare(
+    +       `UPDATE sub_queue SET state = 'queued', reason = ?, retry_at = ?, claim = NULL, claim_until = NULL,
+    +          attempts = MAX(attempts - 1, 0), updated_at = ? WHERE seq = ? AND claim = ? AND state = 'claimed'`,
+     
+      ## tests/mock_leanfast.py (new) ##
+     @@
+    @@ tests/submit.test.mjs: test("the queue: second tries (sub_slow): counted from a
+     +  // only alice's left: she takes the rest of the claim (no turn to wait for)
+     +  const c3 = await s.claim(10, 8e6, "claimtu03", 3600, H(1.2), FAR, { needsLocalOnly: true });
+     +  assert.deepEqual(c3.map((f) => f.seq).sort((x, y) => x - y), [a2, a3], "needsLocalOnly: a lone author is not held back");
+    -+  // an ordinary claim is unchanged: one author may take several submissions within the share
+    ++  // an ordinary claim is not touched by the rule: main's fair share (#202397) already orders the window in turns
+    ++  // (alice's first, bob's first, alice's second), so a claim of 2 takes one of each there too
+     +  const d = new sqlite.DatabaseSync(":memory:"), s2 = new D1SubmitStore(d1(d));
+     +  const o = [];
+     +  for (const k of [1, 2]) o.push(await acceptSubmission(s2, lookup, await body("alice", { [`statements/oa${k}.lean`]: `alice's oa${k}` }), t0, { live: true }));
+     +  o.push(await acceptSubmission(s2, lookup, await body("bob", { "statements/ob1.lean": "bob's ob1" }, OTHER.key), t0, { live: true }));
+     +  const c4 = await s2.claim(2, 8e6, "claimtu04", 3600, t0, FAR);
+    -+  assert.deepEqual(c4.map((f) => f.seq).sort((x, y) => x - y), o.slice(0, 2).map((x) => x.receipts[0].seq), "an ordinary claim: as before");
+    ++  assert.deepEqual(c4.map((f) => f.seq).sort((x, y) => x - y), [o[0], o[2]].map((x) => x.receipts[0].seq), "an ordinary claim: main's turns");
+     +});
+     +
+      // --- the purge after a main sync (lib/submitstore.ts purgeDead, lib/mainpurge.ts) --------------------------------------
+    @@ tests/test_check_times.sh
+     +# No Lean and no bubblewrap here: stubs.
+      # Run: bash tests/test_check_times.sh
+      set -uo pipefail
+    - repo=$(cd "$(dirname "$0")/.." && pwd)
+    + unset CHECK_MEM_ALONE
+     @@ tests/test_check_times.sh: commit_check "$T/wc" 7 abc > "$T/out" 2> "$T/err"
+    -     '#5 head5aaaaa check times: wall=1.00 total=0.90' | diff -u - "$BC/got"
+    +   [[ $(sed -E "s|^$BC/||" "$BC/mem" | tr '\n' ' ') == "w1 6G w0 13G " && $CHECK_MEM == 6G ]] || { echo "memory caps: $(cat "$BC/mem"), after: $CHECK_MEM"; false; }
+      ) || fail "worker log: $(tail -n 20 "$T/worker/log")"
+      
+     +# --- OMA_NO_LOCAL_CHECKS=1 (a rented runner's own switch, from its environment): tools/check.sh and tools/batch_check.sh
+    @@ tests/test_check_times.sh: commit_check "$T/wc" 7 abc > "$T/out" 2> "$T/err"
+      if (( FAILS )); then echo "check times: $FAILS FAILED" >&2; exit 1; fi
+      echo "check times: all checks passed"
+     
+    - ## tests/test_leanfast_sign.py (new) ##
+    -@@
+    -+#!/usr/bin/env python3
+    -+# (the key is the hex-decoded secret, as tools/leanfast.py _key does by default since 8bcfcaf6)
+    -+"""tools/leanfast.py: the request signature follows the server's spec, and callbacks are verified the same way."""
+    -+import hashlib, hmac, importlib.util, pathlib
+    -+spec = importlib.util.spec_from_file_location("leanfast", pathlib.Path(__file__).resolve().parent.parent / "tools/leanfast.py")
+    -+lf = importlib.util.module_from_spec(spec); spec.loader.exec_module(lf)
+    -+secret, ts, body = "00" * 32, "1796500000", b'{"a":1}'
+    -+want = hmac.new(bytes.fromhex(secret), f"{ts}.POST./v1/batches.{hashlib.sha256(body).hexdigest()}".encode(), hashlib.sha256).hexdigest()
+    -+assert lf.sign(secret, ts, "post", "/v1/batches", body) == want
+    -+empty = hashlib.sha256(b"").hexdigest()
+    -+assert lf.sign(secret, ts, "GET", "/v1/batches/x/events?after=0&wait=30", b"") == hmac.new(
+    -+    bytes.fromhex(secret), f"{ts}.GET./v1/batches/x/events?after=0&wait=30.{empty}".encode(), hashlib.sha256).hexdigest()
+    -+h = {"X-LF-Timestamp": ts, "X-LF-Signature": want}
+    -+assert lf.verify_callback(secret, h, "POST", "/v1/batches", body, now=int(ts) + 10)
+    -+assert not lf.verify_callback(secret, h, "POST", "/v1/batches", body, now=int(ts) + 301)      # too old
+    -+assert not lf.verify_callback(secret, h, "POST", "/v1/batches", body + b" ", now=int(ts))     # body changed
+    -+assert not lf.verify_callback(secret, {}, "POST", "/v1/batches", body)                         # no headers
+    -+print("sign ok")
+    -+# events: job results are flattened from data.result; other events are skipped; a failed job without a verdict is a fault
+    -+ev = {"event_id": 3, "type": "job.done", "batch_id": "b_x", "created": "t",
+    -+      "data": {"job_id": "j1", "id": "f1", "path": "proofs/a.lean", "state": "done", "result": {"verdict": "accepted", "reason": "", "elapsed_ms": 5}}}
+    -+r = lf._result(ev)
+    -+assert r["id"] == "f1" and r["verdict"] == "accepted" and r["job_id"] == "j1" and r["elapsed_ms"] == 5
+    -+assert lf._result({"type": "batch.done", "data": {"states": {}}}) is None
+    -+assert lf._result({"type": "job.failed", "data": {"id": "f2", "state": "failed"}})["verdict"] == "fault"
+    -+print("events ok")
+    + ## tests/test_leanfast_sign.py ##
+    +@@ tests/test_leanfast_sign.py: assert r["id"] == "f1" and r["verdict"] == "accepted" and r["job_id"] == "j1" an
+    + assert lf._result({"type": "batch.done", "data": {"states": {}}}) is None
+    + assert lf._result({"type": "job.failed", "data": {"id": "f2", "state": "failed"}})["verdict"] == "fault"
+    + print("events ok")
+     +# every request target carries a fresh nonce (the gateway accepts a signature once; timestamps are whole seconds)
+     +a, b = lf._with_nonce("/v1/capacity"), lf._with_nonce("/v1/capacity")
+     +assert a != b and a.startswith("/v1/capacity?nonce=") and len(a) == len("/v1/capacity?nonce=") + 24
+    @@ tools/batch_pr.sh: SUB_RE="^(proofs|reductions|statements)/[A-Za-z0-9_.'-]+\.lea
+      source "$ROOT/tools/gh_get.sh" || die "cannot load gh_get.sh"
+     @@ tools/batch_pr.sh: with_files() {
+      }
+    - check_one() {  # $1 index, $2 phase tip; writes $BC/v.<index>.json
+    -   local i=$1 tip=$2 tree commit out
+    + check_one() {  # $1 index, $2 phase tip, $3 "alone" (the runner runs it alone: CHECK_MEM_ALONE); writes $BC/v.<index>.json
+    +   local i=$1 tip=$2 tree commit out mem=${CHECK_MEM:-}
+     +  (( ! NOLOCAL )) || die "#$PR: $nolocal_msg: stopped before a check" 9   # (never reached: refused above)
+    +   [[ ${3:-} == alone ]] && mem=$(alone_mem)
+        rm -f "$BC/check.$i.log"   # (log_times: this check's line or none)
+        tree=$(with_files "$tip" "$i") &&
+    -     commit=$("${G[@]}" -c user.name=batch -c user.email=batch@localhost commit-tree "$tree" -p "$tip" \
+     
+      ## tools/check.sh ##
+     @@
+    @@ tools/check.sh
+      ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+      # The verdict path is made absolute now: the script later moves into the formal-conjectures checkout, and a relative
+     
+    - ## tools/leanfast.py (new) ##
+    -@@
+    -+#!/usr/bin/env python3
+    -+"""Client for the leanfast checking server (offered by Julian Ibarz, 5 Dec 2026). Not wired into any lane yet.
+    -+
+    -+Intended use, pending Metavert's and the owner's decision: a FAST-REJECT pre-pass only. A file leanfast rejects on a
+    -+clear compile error can be rejected at once; a file it accepts (or one that faults or times out) still goes through
+    -+tools/check.sh as today, so the official Lean toolchain stays the only thing that can make a proof count.
+    -+
+    -+Configuration, all from the environment (repository secrets / variables, never committed):
+    -+  LEANFAST_URL     base URL, e.g. https://leanfast.example.org   (unset: the client refuses to run)
+    -+  LEANFAST_KEY_ID  key id sent in X-LF-Key
+    -+  LEANFAST_SECRET  HMAC secret (hex string, used as given)
+    -+
+    -+Auth (server spec): X-LF-Timestamp = unix seconds; X-LF-Signature = hex HMAC-SHA256(secret,
+    -+  timestamp + "." + METHOD + "." + path + "." + sha256_hex(body)); requests more than 5 min off are rejected.
+    -+  The signed path is the full request target: path, plus "?" and the query exactly as sent (confirmed 5 Dec).
+    + ## tools/leanfast.py ##
+    +@@ tools/leanfast.py: Configuration, all from the environment (repository secrets / variables, never c
+    + Auth (server spec): X-LF-Timestamp = unix seconds; X-LF-Signature = hex HMAC-SHA256(secret,
+    +   timestamp + "." + METHOD + "." + path + "." + sha256_hex(body)); requests more than 5 min off are rejected.
+    +   The signed path is the full request target: path, plus "?" and the query exactly as sent (confirmed 5 Dec).
+     +  The gateway accepts a signature once (lts-api authenticate: seen_sigs), and timestamps are whole seconds, so two
+     +  identical requests in one second (two lanes asking /v1/capacity) would share a signature: every request carries a
+     +  random `nonce` query parameter, part of the signed target (the gateway's query structs ignore unknown parameters;
+     +  routes without a query ignore the query), and a 401 is retried once with a fresh timestamp, nonce and signature.
+    -+
+    -+Usage:
+    -+  leanfast.py check FILE [--commit SHA]            one file (POST /v1/check, waits up to 60 s); prints the JSON result
+    -+  leanfast.py batch --commit SHA FILE...           POST /v1/batches, then follows /events until batch.done;
+    -+                                                   prints one JSON result per line (id = file path)
+    + 
+    + Usage:
+    +   leanfast.py check FILE [--commit SHA]            one file (POST /v1/check, waits up to 60 s); prints the JSON result
+    +   leanfast.py batch --commit SHA FILE...           POST /v1/batches, then follows /events until batch.done;
+    +                                                    prints one JSON result per line (id = file path)
+     +
+     +Steps for tools/site_batch.sh (the site's remote lanes, SITE_REMOTE_WAVES=1). Each prints ONE JSON line
+     +{"status": HTTP status as the server sent it (202 stays 202; 0: no answer), "retry_after": s or null, "body": the
+    @@ tools/leanfast.py (new)
+     +  leanfast.py status BATCH                         GET /v1/batches/BATCH (its jobs and their results; keeps its lease)
+     +  leanfast.py renew BATCH                          POST /v1/batches/BATCH/renew (cut at 10 s: the site's renewal goes first)
+     +  leanfast.py cancel BATCH                         DELETE /v1/batches/BATCH (its queued and running jobs)
+    -+"""
+    + """
+    +-import hashlib, hmac, json, os, sys, time, urllib.error, urllib.parse, urllib.request
+     +import hashlib, hmac, http.client, json, os, secrets, sys, time, urllib.error, urllib.parse, urllib.request
+    -+
+    -+TIMEOUT = 90
+    -+
+    -+
+    -+def _key(secret: str) -> bytes:
+    -+    """HMAC key: the hex-decoded secret (confirmed against the live server, 5 Dec); LEANFAST_KEY_MODE=raw uses the UTF-8 string.
+    -+    Surrounding whitespace (e.g. a trailing newline pasted into a repository secret) is always dropped."""
+    -+    s = secret.strip()
+    -+    return bytes.fromhex(s) if os.environ.get("LEANFAST_KEY_MODE", "hex") == "hex" else s.encode()
+    -+
+    -+
+    -+def sign(secret: str, ts: str, method: str, path: str, body: bytes) -> str:
+    -+    msg = f"{ts}.{method.upper()}.{path}.{hashlib.sha256(body).hexdigest()}"
+    -+    return hmac.new(_key(secret), msg.encode(), hashlib.sha256).hexdigest()
+    -+
+    -+
+    -+def verify_callback(secret: str, headers: dict, method: str, path: str, body: bytes, now: float | None = None) -> bool:
+    -+    """True when a callback really comes from the server: valid signature and a timestamp within 5 minutes."""
+    -+    try:
+    -+        ts = headers["X-LF-Timestamp"]
+    -+        if abs((now or time.time()) - int(ts)) > 300:
+    -+            return False
+    -+        return hmac.compare_digest(sign(secret, ts, method, path, body), headers["X-LF-Signature"])
+    -+    except (KeyError, ValueError):
+    -+        return False
+    -+
+    -+
+    -+def _config():
+    -+    url, key, secret = (os.environ.get(k, "").strip() for k in ("LEANFAST_URL", "LEANFAST_KEY_ID", "LEANFAST_SECRET"))
+    -+    if not (url and key and secret):
+    -+        sys.exit("leanfast: LEANFAST_URL, LEANFAST_KEY_ID and LEANFAST_SECRET must all be set")
+    -+    return url.rstrip("/"), key, secret
+    -+
+    -+
+    + 
+    + TIMEOUT = 90
+    + 
+    +@@ tools/leanfast.py: def _config():
+    +     return url.rstrip("/"), key, secret
+    + 
+    + 
+    +-def request(method: str, path: str, payload=None, timeout: int = TIMEOUT):
+     +def _with_nonce(path: str) -> str:
+     +    """The path with a fresh random nonce query parameter (it makes every signed target, and so every signature, unique)."""
+     +    return path + ("&" if "?" in path else "?") + "nonce=" + secrets.token_hex(12)
+    @@ tools/leanfast.py (new)
+     +
+     +def _send(method: str, path: str, payload=None, timeout: int = TIMEOUT):
+     +    """One signed request; returns (status, body bytes, headers). Raises urllib.error.HTTPError for an HTTP error."""
+    -+    base, key, secret = _config()
+    -+    body = b"" if payload is None else json.dumps(payload, separators=(",", ":")).encode()
+    -+    ts = str(int(time.time()))
+    +     base, key, secret = _config()
+    +     body = b"" if payload is None else json.dumps(payload, separators=(",", ":")).encode()
+    +     ts = str(int(time.time()))
+    +-    req = urllib.request.Request(base + path, data=body if payload is not None else None, method=method)
+     +    target = _with_nonce(path)
+     +    req = urllib.request.Request(base + target, data=body if payload is not None else None, method=method)
+    -+    req.add_header("X-LF-Key", key)
+    -+    req.add_header("X-LF-Timestamp", ts)
+    +     req.add_header("X-LF-Key", key)
+    +     req.add_header("X-LF-Timestamp", ts)
+    +-    u = urllib.parse.urlsplit(base + path)
+     +    u = urllib.parse.urlsplit(base + target)
+    -+    req.add_header("X-LF-Signature", sign(secret, ts, method, u.path + ("?" + u.query if u.query else ""), body))
+    -+    if payload is not None:
+    -+        req.add_header("Content-Type", "application/json")
+    -+    with urllib.request.urlopen(req, timeout=timeout) as r:
+    +     req.add_header("X-LF-Signature", sign(secret, ts, method, u.path + ("?" + u.query if u.query else ""), body))
+    +     if payload is not None:
+    +         req.add_header("Content-Type", "application/json")
+    +     with urllib.request.urlopen(req, timeout=timeout) as r:
+    +-        return json.load(r)
+     +        return r.status, r.read(), r.headers
+     +
+     +
+    @@ tools/leanfast.py (new)
+     +    altered)."""
+     +    with open(fname, "rb") as f:
+     +        return f.read().decode("utf-8")
+    -+
+    -+
+    -+def _file(path: str) -> dict:
+    + 
+    + 
+    + def _file(path: str) -> dict:
+    +-    with open(path, encoding="utf-8") as f:
+    +-        return {"id": path, "path": path, "content": f.read()}
+     +    return {"id": path, "path": path, "content": _content(path)}
+    -+
+    -+
+    -+def check(path: str, commit: str) -> dict:
+    -+    return request("POST", "/v1/check", {"oma_commit": commit, "file": _file(path)}, timeout=75)
+    -+
+    -+
+    -+def _result(event: dict) -> dict | None:
+    -+    """A job event as one flat result {id, path, verdict, reason, log, elapsed_ms, ...}; None for other events.
+    -+    Event shape (server author, 5 Dec): {"event_id", "type": "job.done"|"job.failed"|"batch.done", "batch_id", "created",
+    -+    "data"}; job data = {"job_id", "id", "path", "state": "done"|"failed", "result": {"verdict", "reason", "log", ...}}."""
+    -+    if event.get("type") not in ("job.done", "job.failed"):
+    -+        return None
+    -+    d = event.get("data") or {}
+    -+    r = dict(d.get("result") or {})
+    -+    r.setdefault("verdict", "fault")  # a failed job without a verdict is a fault: fall back to the official check
+    -+    return {"id": d.get("id"), "path": d.get("path"), "job_id": d.get("job_id"), "state": d.get("state"), **r}
+    -+
+    -+
+    -+def events(batch_id: str, after: int = 0, wait: int = 30):
+    -+    """GET /v1/batches/{id}/events: returns (events, next_after, batch_done)."""
+    + 
+    + 
+    + def check(path: str, commit: str) -> dict:
+    +@@ tools/leanfast.py: def _result(event: dict) -> dict | None:
+    + 
+    + def events(batch_id: str, after: int = 0, wait: int = 30):
+    +     """GET /v1/batches/{id}/events: returns (events, next_after, batch_done)."""
+    +-    ev = request("GET", f"/v1/batches/{urllib.parse.quote(batch_id)}/events?after={after}&wait={wait}", timeout=wait + 15)
+     +    ev = request("GET", f"/v1/batches/{urllib.parse.quote(batch_id, safe='')}/events?after={after}&wait={wait}", timeout=wait + 15)
+    -+    return ev.get("events", []), int(ev.get("next_after", after)), bool(ev.get("batch_done"))
+    -+
+    -+
+    -+def batch(paths: list[str], commit: str, deadline_s: int = 3600):
+    -+    """Yields one result per file as it finishes; a file with no answer by the deadline yields verdict 'fault'.
+    +     return ev.get("events", []), int(ev.get("next_after", after)), bool(ev.get("batch_done"))
+    + 
+    + 
+    + def batch(paths: list[str], commit: str, deadline_s: int = 3600):
+    +     """Yields one result per file as it finishes; a file with no answer by the deadline yields verdict 'fault'.
+    +-    `commit` must be a commit on main (the server refuses others); it commits each file on top and runs that commit's
+    +-    own tools/batch_check.sh. A proof whose statement is not on main yet gets the missing-prerequisite rejection."""
+     +    `commit` must be a commit on main (the server refuses others); the server's lts-check runs Lean on the file itself,
+     +    against that main (its own reviewed copy of tools/check.sh's rules, PARITY.md: not the commit's tools/batch_check.sh).
+     +    A proof whose statement is not on main yet gets the missing-prerequisite rejection."""
+    -+    b = request("POST", "/v1/batches", {"oma_commit": commit, "files": [_file(p) for p in paths]})
+    -+    bid, after, left = b["batch_id"], 0, set(paths)
+    -+    end = time.time() + deadline_s
+    -+    while left and time.time() < end:
+    -+        try:
+    -+            evs, after, done = events(bid, after)
+    -+        except (urllib.error.URLError, TimeoutError):
+    -+            time.sleep(5)
+    -+            continue
+    -+        for e in evs:
+    -+            r = _result(e)
+    -+            if r and r["id"] in left:
+    -+                left.discard(r["id"])
+    -+                yield r
+    -+        if done:
+    -+            break
+    -+    for p in sorted(left):
+    -+        yield {"id": p, "verdict": "fault", "reason": "no answer from leanfast before the deadline"}
+    -+
+    -+
+    -+def main(argv):
+    -+    if len(argv) >= 2 and argv[0] == "check":
+    -+        commit = argv[argv.index("--commit") + 1] if "--commit" in argv else os.environ.get("OMA_COMMIT", "")
+    -+        print(json.dumps(check(argv[1], commit)))
+    -+    elif argv[:1] == ["batch"] and "--commit" in argv:
+    -+        i = argv.index("--commit")
+    -+        commit, files = argv[i + 1], argv[1:i] + argv[i + 2:]
+    -+        for r in batch(files, commit):
+    -+            print(json.dumps(r), flush=True)
+    +     b = request("POST", "/v1/batches", {"oma_commit": commit, "files": [_file(p) for p in paths]})
+    +     bid, after, left = b["batch_id"], 0, set(paths)
+    +     end = time.time() + deadline_s
+    +@@ tools/leanfast.py: def main(argv):
+    +         commit, files = argv[i + 1], argv[1:i] + argv[i + 2:]
+    +         for r in batch(files, commit):
+    +             print(json.dumps(r), flush=True)
+     +    elif argv[:1] == ["capacity"]:
+     +        print(json.dumps(call("GET", "/v1/capacity", timeout=30)))
+     +    elif argv[:1] == ["submit"] and len(argv) >= 2:
+    @@ tools/leanfast.py (new)
+     +        print(json.dumps(call("POST", f"/v1/batches/{urllib.parse.quote(argv[1], safe='')}/renew", {}, timeout=10)))
+     +    elif argv[:1] == ["cancel"] and len(argv) == 2:
+     +        print(json.dumps(call("DELETE", f"/v1/batches/{urllib.parse.quote(argv[1], safe='')}", timeout=30)))
+    -+    else:
+    -+        sys.exit(__doc__)
+    -+
+    -+
+    -+if __name__ == "__main__":
+    -+    main(sys.argv[1:])
+    +     else:
+    +         sys.exit(__doc__)
+    + 
+     
+      ## tools/site_batch.sh ##
+     @@
+    @@ tools/site_batch.sh: for kind in missing nohead; do
+          elif [[ $kind == missing && ${SITE_MISSING_HOLD:-1} != 0 ]]; then
+     @@ tools/site_batch.sh: with_files() {  # a tree of commit $1 plus the files whose indexes follow
+      }
+    - check_one() {  # $1 index, $2 phase tip; writes $BC/v.<index>.json
+    -   local i=$1 tip=$2 tree commit out
+    + check_one() {  # $1 index, $2 phase tip, $3 "alone" (the runner runs it alone: CHECK_MEM_ALONE); writes $BC/v.<index>.json
+    +   local i=$1 tip=$2 tree commit out mem=${CHECK_MEM:-}
+     +  # (SITE_NO_LOCAL_LEAN=1: never reached, run_phases gives every file back; should it be, no Lean here, ever)
+     +  (( ! NOLOCAL )) || die "SITE_NO_LOCAL_LEAN=1 ($nl_src): a check here was about to run (${PATHS[$i]}): stopped, nothing compiled"
+    +   [[ ${3:-} == alone ]] && mem=$(alone_mem)
+        rm -f "$BC/check.$i.log"   # (log_times: this check's line or none)
+        tree=$(with_files "$tip" "$i") &&
+    -     commit=$("${G[@]}" -c user.name=batch -c user.email=batch@localhost commit-tree "$tree" -p "$tip" -m "site receipt ${SEQ[$i]}: ${PATHS[$i]}") ||
+     @@ tools/site_batch.sh: timed_out() { jq -e 'select(.verdict == "rejected" or .verdict == "fault") | (.r
+      # times; after that, a fault as any other (the site's MAX_ATTEMPTS, the last checked alone).
+      runner_failed() { jq -e '.verdict == "fault" and ((.reason // "") | test("^(checker produced no verdict \\(exit [0-9]{1,3}\\)|the checker printed no verdict)$"))' "$BC/v.$1.json" > /dev/null 2>&1; }
+    @@ tools/site_batch.sh: for kind in statements reductions proofs; do
+     +    fi
+          VERDICT[$i]=$(jq -r '.verdict // "fault"' "$BC/v.$i.json" 2>/dev/null || echo fault)
+          REASON[$i]=$(jq -r '.reason // ""' "$BC/v.$i.json" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//' | cut -c1-300)
+    +     # (killed: a signal, an out-of-memory kill, not the file's verdict: with second tries, "again, alone" (retry_worthy)
+    +     # no longer runs, so a fault: tried again in a later claim, the last attempt alone (alone_due))
+    +     if (( second_try_ok )) && [[ ${VERDICT[$i]} == rejected && ${REASON[$i]} =~ ^does\ not\ compile\ \(exit\ [0-9]+:\ killed\)$ ]]; then VERDICT[$i]=fault; fi
+     +    CHECKED[$i]=1   # (checked here: its stored needsLocal no longer holds by itself, needs_lean)
+          if (( second_try_ok )) && (( RUNF[i] < runner_max )) && runner_failed "$i"; then
+            log "${PATHS[$i]} (receipt ${SEQ[$i]}): ${REASON[$i]}: a runner failure, tried again in a later batch"
