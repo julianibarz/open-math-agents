@@ -146,6 +146,14 @@ assert nolocal["env"]["CHECKS_HERE"] == "${{ (inputs.pr || inputs.dry_run) && '1
 assert "SITE_NO_LOCAL_LEAN" not in steps["Check and land the batch"]["env"]   # (from GITHUB_ENV, never overridden)
 lean = [s for s in job["steps"] if s.get("name") == "Pinned formal-conjectures" or "lean-mnt-v1" in str(s.get("with", {}).get("key", "")) or "lean-pinned-v1" in str(s.get("with", {}).get("key", ""))]
 assert len(lean) == 3 and all("steps.nolocal.outputs.nolocal != '1'" in s.get("if", "") for s in lean), lean
+# (round 12, Antigravity 6) the sandbox (sudo, apt, the AppArmor sysctl, the bwrap self-test) only with Lean here; the
+# work directory always, and with SITE_NO_LOCAL_LEAN on without any of those (its script run below)
+workdir, sandbox = steps["Work directory"], steps["Sandbox (bubblewrap)"]
+assert sandbox["if"] == "${{ steps.nolocal.outputs.nolocal != '1' }}", sandbox
+assert all(w in sandbox["run"] for w in ("apt-get install", "kernel.apparmor_restrict_unprivileged_userns", "bwrap --unshare-all")), sandbox["run"]
+assert "if" not in workdir and workdir["env"] == {"NOLOCAL": "${{ steps.nolocal.outputs.nolocal }}"}, workdir
+assert not any(w in workdir["run"] for w in ("apt", "sysctl", "bwrap")), workdir["run"]
+assert names.index("Work directory") + 1 == names.index("Sandbox (bubblewrap)") < names.index("Pinned formal-conjectures"), names
 check, start = steps["The site lane asked for"], steps["Start the site lanes"]
 assert check["if"] == "${{ inputs.lane }}"
 assert start["if"] == "${{ matrix.shard == 0 && !inputs.lane && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release }}"
@@ -164,9 +172,9 @@ sub = lambda r: r.replace("${{ github.repository }}", "o/r").replace("${{ github
 # the merger (backlog.yml): the same guard, first, with the same script
 b = yaml.safe_load(open(sys.argv[1].replace("batch-pr.yml", "backlog.yml")))["jobs"]["merge"]
 assert b["steps"][0] == guard, b["steps"][0]
-for n, f in ((check, "check"), (start, "start"), (nxt, "next"), (again, "again"), (nolocal, "nolocal"), (guard, "guard")):
+for n, f in ((check, "check"), (start, "start"), (nxt, "next"), (again, "again"), (nolocal, "nolocal"), (guard, "guard"), (workdir, "workdir")):
     assert "${{" not in sub(n["run"]), n["run"]
-    open(f"{sys.argv[2]}/{f}.sh", "w").write(sub(n["run"]))
+    open(f"{sys.argv[2]}/{f}.sh", "w").write(sub(n["run"]).replace("/mnt/oma", "${MNT_OMA:?}"))
 EOF
 # a stub gh: "run list" answers the runs in $fx/runs.json through the step's --jq filter; "workflow run" is recorded
 cat > "$fx/bin/gh" <<EOF
@@ -199,6 +207,23 @@ for bad in ACCEPT=check WAVES=0 URL= KEYS= SECOND_TRY=0 CHECKS_HERE=1; do
 done
 nl_step WAVES=0 ACCEPT=check SECOND_TRY=1 URL= KEYS= VAR= CHECKS_HERE=1 KIND=github-hosted
 (( RC == 0 )) || fail "nolocal step, hosted, check mode and a pull request: rc $RC"
+# (round 12, Antigravity 9) the variable read as the switches: anything but empty or 0 turns it on (true, yes, 2 too)
+for v in 1 true yes 2 on; do
+  nl_step "${land[@]}" KIND=github-hosted VAR=$v
+  (( RC == 0 )) && grep -qx 'SITE_NO_LOCAL_LEAN=1' "$fx/rt/env" && grep -qx 'nolocal=1' "$fx/rt/out" || fail "nolocal step, the variable '$v': not on ($(cat "$fx/rt/env"))"
+done
+nl_step "${land[@]}" KIND=github-hosted VAR=0
+(( RC == 0 )) && grep -qx 'SITE_NO_LOCAL_LEAN=0' "$fx/rt/env" || fail "nolocal step, the variable 0: not off"
+# (round 12, Antigravity 6) the work directory: with SITE_NO_LOCAL_LEAN on, no sudo (nor apt, sysctl, bwrap: not in the
+# step at all); off, as before (sudo makes /mnt/oma)
+mkdir -p "$fx/sbin"; printf '%s\n' '#!/usr/bin/env bash' "echo \"\$*\" >> '$fx/sudo.log'" 'exec "$@"' > "$fx/sbin/sudo"; chmod +x "$fx/sbin/sudo"
+for nl in 1 0; do
+  rm -rf "${fx:?}/mnt" "$fx/sudo.log"
+  step workdir NOLOCAL=$nl MNT_OMA="$fx/mnt/oma" BC="$fx/mnt/oma/batch" PATH="$fx/sbin:$PATH"
+  (( RC == 0 )) && [[ -d $fx/mnt/oma/batch && -s $fx/rt/job-start ]] || fail "work directory, nolocal=$nl: rc $RC $(cat "$fx/out")"
+  if (( nl )); then [[ ! -e $fx/sudo.log ]] || fail "work directory, nolocal=1: sudo ran: $(cat "$fx/sudo.log")"
+  else grep -q '^mkdir -p ' "$fx/sudo.log" || fail "work directory, nolocal=0: no sudo mkdir"; fi
+done
 # OMA_NO_LOCAL_CHECKS=1, from the runner's own environment (no step sets it): on whatever the runner's kind or the
 # variable; land mode forced (SITE_REMOTE_ACCEPT=check is no error), the server itself still required; 0: off
 for kind in github-hosted self-hosted; do
@@ -252,28 +277,68 @@ assert ev(bl, {}, {}) == "ubuntu-latest" and ev(bl, {}, lbl) == ["self-hosted", 
 PY
 # OMA_NO_LOCAL_CHECKS comes from the runner's own environment: no workflow sets, clears or overrides it (no env: key of
 # that name at any level, no env: from an expression, no write to GITHUB_ENV, no unset/export/assignment in a step),
-# and no tool assigns or unsets it
-python3 -I - "$here" <<'PY' || fail "OMA_NO_LOCAL_CHECKS overridden somewhere"
+# and no tool assigns or unsets it. SITE_NO_LOCAL_LEAN, as the nolocal step sets it: no env: key of it anywhere (a
+# step's env would override GITHUB_ENV), and the nolocal step's line the only write of it to GITHUB_ENV. (Round 12,
+# Antigravity 8: a write is any step that names GITHUB_ENV and either switch, quoted or not, in any form: echo, printf,
+# a heredoc, a group, a variable holding the file's name)
+python3 -I - "$here" <<'PY' || fail "OMA_NO_LOCAL_CHECKS or SITE_NO_LOCAL_LEAN overridden somewhere"
 import glob, os, re, sys, yaml
-root = sys.argv[1]; bad = []
-def walk(o, where):
-    if isinstance(o, dict):
-        for k, v in o.items():
-            if k == "env" and isinstance(v, dict) and "OMA_NO_LOCAL_CHECKS" in v: bad.append(f"{where}: env: OMA_NO_LOCAL_CHECKS")
-            if k == "env" and isinstance(v, str): bad.append(f"{where}: env from an expression ({v})")
-            walk(v, where)
-    elif isinstance(o, list):
-        for v in o: walk(v, where)
-setters = re.compile(r"(unset|export|declare|typeset|local|readonly|env\s+-u)\b[^\n#]*\bOMA_NO_LOCAL_CHECKS\b|(^|[\s;&|(])OMA_NO_LOCAL_CHECKS=|OMA_NO_LOCAL_CHECKS[^\n]*GITHUB_ENV|GITHUB_ENV[^\n]*OMA_NO_LOCAL_CHECKS|env\s+-i\b", re.M)
-def code(f):   # (comments and double-quoted strings left out: messages may name the switch)
-    return "\n".join(re.sub(r'"[^"\n]*"', '""', l) for l in open(f).read().splitlines() if not l.lstrip().startswith("#"))
+root = sys.argv[1]
+SW = re.compile(r"OMA_NO_LOCAL_CHECKS|SITE_NO_LOCAL_LEAN")
+NOLOCAL_STEP = ("batch-pr.yml", "Lean on this runner (SITE_NO_LOCAL_LEAN)")
+NOLOCAL_WRITE = 'echo "nolocal=$on" >> "$GITHUB_OUTPUT"; echo "SITE_NO_LOCAL_LEAN=$on" >> "$GITHUB_ENV"'
+setters = re.compile(r"(unset|export|declare|typeset|local|readonly|env\s+-u)\b[^\n#]*\bOMA_NO_LOCAL_CHECKS\b|(^|[\s;&|(])OMA_NO_LOCAL_CHECKS=|env\s+-i\b", re.M)
+def lines(text):   # (comment lines left out)
+    return [l for l in text.splitlines() if not l.lstrip().startswith("#")]
+def strip(text):   # (double-quoted strings left out too: messages may name the switch)
+    return "\n".join(re.sub(r'"[^"\n]*"', '""', l) for l in lines(text))
+def scan(name, doc):
+    bad = []
+    def walk(o, step):
+        if isinstance(o, dict):
+            if "run" in o and isinstance(o["run"], str): step = (name, o.get("name") or o.get("id") or o["run"][:40])
+            for k, v in o.items():
+                if k == "env" and isinstance(v, dict):
+                    bad.extend(f"{name}: env: {key}" for key in v if SW.search(str(key)))
+                if k == "env" and isinstance(v, str): bad.append(f"{name}: env from an expression ({v})")
+                if k == "run" and isinstance(v, str):
+                    code = lines(v)
+                    if any("GITHUB_ENV" in l for l in code) and any(SW.search(l) for l in code):
+                        writes = [l.strip() for l in code if "GITHUB_ENV" in l]
+                        if step != NOLOCAL_STEP or writes != [NOLOCAL_WRITE] or any("OMA_NO_LOCAL_CHECKS" in l for l in writes):
+                            bad.append(f"{name}: {step[1]}: GITHUB_ENV and a switch in one step: {writes}")
+                    bad.extend(f"{name}: {m.group(0)}" for m in setters.finditer(strip(v)))
+                walk(v, step)
+        elif isinstance(o, list):
+            for v in o: walk(v, step)
+    walk(doc, None)
+    return bad
+# the scanner itself, on overrides it must catch (each alone) and on the nolocal step it must let through
+step = lambda run, **kw: {"jobs": {"j": {"steps": [dict({"name": "x", "run": run}, **kw)]}}}
+caught = [
+    step('echo "OMA_NO_LOCAL_CHECKS=0" >> "$GITHUB_ENV"'), step("echo OMA_NO_LOCAL_CHECKS=0 >> $GITHUB_ENV"),
+    step("printf 'SITE_NO_LOCAL_LEAN=0\\n' >> \"$GITHUB_ENV\""), step('cat >> "$GITHUB_ENV" <<EOF\nOMA_NO_LOCAL_CHECKS=0\nEOF'),
+    step('{\n  echo "SITE_NO_LOCAL_LEAN=0"\n} >> "$GITHUB_ENV"'), step('f=$GITHUB_ENV\necho "OMA_NO_LOCAL_CHECKS=" >> "$f"'),
+    step("true", env={"OMA_NO_LOCAL_CHECKS": "0"}), step("true", env={"SITE_NO_LOCAL_LEAN": "0"}),
+    {"env": {"OMA_NO_LOCAL_CHECKS": 0}, "jobs": {}}, {"jobs": {"j": {"env": {"SITE_NO_LOCAL_LEAN": ""}, "steps": []}}},
+    step("true", env="${{ fromJSON(vars.E) }}"), step("unset OMA_NO_LOCAL_CHECKS"), step("env -u OMA_NO_LOCAL_CHECKS bash x"),
+    step('export OMA_NO_LOCAL_CHECKS=0'),
+    {"jobs": {"j": {"steps": [{"name": NOLOCAL_STEP[1], "run": NOLOCAL_WRITE + '\necho "OMA_NO_LOCAL_CHECKS=0" >> "$GITHUB_ENV"'}]}}},
+]
+for d in caught:
+    assert scan("batch-pr.yml", d), d
+ok = {"jobs": {"j": {"steps": [{"name": NOLOCAL_STEP[1], "run": 'oma=0; [[ ${OMA_NO_LOCAL_CHECKS:-0} == 0 ]] || oma=1\n' + NOLOCAL_WRITE + '\necho "SITE_NO_LOCAL_LEAN=1: no Lean"'}]}}}
+assert not scan("batch-pr.yml", ok), scan("batch-pr.yml", ok)
+assert scan("other.yml", ok)   # (that step's write, in any other workflow: caught)
+bad = []
 wfs = glob.glob(f"{root}/.github/workflows/*.y*ml") + glob.glob(f"{root}/.github/actions/**/*.y*ml", recursive=True)
 assert len(wfs) > 5, wfs
 for f in wfs:
-    walk(yaml.safe_load(open(f)), os.path.basename(f))
-    bad += [f"{os.path.basename(f)}: {m.group(0)}" for m in setters.finditer(code(f))]
+    bad += scan(os.path.basename(f), yaml.safe_load(open(f)))
 for f in ("batch_pr.sh", "site_batch.sh", "site_batch_remote.sh", "site_lane.sh", "batch_lib.sh"):
-    bad += [f"{f}: {m.group(0)}" for m in setters.finditer(code(f"{root}/tools/{f}"))]
+    t = open(f"{root}/tools/{f}").read()
+    bad += [f"{f}: {m.group(0)}" for m in setters.finditer(strip(t))]
+    if any("GITHUB_ENV" in l for l in lines(t)) and any("OMA_NO_LOCAL_CHECKS" in l for l in lines(t)): bad.append(f"{f}: GITHUB_ENV and OMA_NO_LOCAL_CHECKS")
 assert not bad, bad
 PY
 # the lane asked for: site-0 or site-1 alone

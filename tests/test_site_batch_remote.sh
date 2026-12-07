@@ -21,6 +21,10 @@
 # is made here, never sent; a cap of 0; classification by lts-check's own words and fields (a forged "leanfast:" line,
 # the shortest rule's lazy read, the audit's output); timing lines from numbers only. OMA_NO_LOCAL_CHECKS (81): the
 # runner's own switch implies SITE_NO_LOCAL_LEAN and forces land and defer; every route that would check here goes back.
+# Round 12 (2, 77 changed; 71c, 82-84): every step of a wave cut at the time kept for the checks here (a slow push); the
+# server down or full: a runner with Lean claims only the needsLocal files (needsLocalOnly) and checks them; needsLocal
+# kept on deferrals of files that still need a check with Lean on a runner; a short retry once the site routes them;
+# leading zeros in numbers from the environment; exit 7 for a claim without counts under SITE_NO_LOCAL_LEAN.
 # Without SITE_REMOTE_WAVES nothing changes: tests/test_site_batch.sh. Run: bash tests/test_site_batch_remote.sh
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -123,10 +127,12 @@ jq -e '[.files[].order] as $o | ($o == ($o | sort)) and ($o | all(. > 1700000000
 ! jq -e 'select(.auth != true)' "$MOCK_LF/calls.log" > /dev/null || fail "an unsigned or badly signed request"
 (( $(wc -l < "$MOCK_LF/posts.log") == 1 )) || fail "more than one POST"
 
-# 2. Room 0: nothing claimed. A full queue (429) at the POST: every file back, keeping its place, nothing checked here.
+# 2. Room 0: no ordinary claim (only one of the files that need a check with Lean on a runner, needsLocalOnly: none
+# here, case 82). A full queue (429) at the POST: every file back, keeping its place, nothing checked here.
 setup; echo 0 > "$MOCK_LF/room"; echo "21 proofs/s2.lean alice p-s2" | claim
 run || fail "room 0: $(tail -5 "$fx/err")"
-! jq -e 'select(.action == "claim")' "$MOCK_SITE/requests.log" > /dev/null && grep -q "nothing claimed" "$fx/err" || fail "room 0: claimed"
+! jq -e 'select(.action == "claim" and .needsLocalOnly != true)' "$MOCK_SITE/requests.log" > /dev/null && grep -q "the site's queue is empty" "$fx/err" &&
+  (( $(local_checks) == 0 )) || fail "room 0: claimed: $(grep claim "$MOCK_SITE/requests.log")"
 setup; echo full > "$MOCK_LF/full"
 printf '%s\n' "22 proofs/s2.lean alice p-s2" "23 proofs/s3.lean bob p-s3" | claim
 SITE_REMOTE_429_TRIES=2 run; (( RC == 7 )) || fail "429: exit $RC (want 7: back off): $(tail -5 "$fx/err")"
@@ -1050,6 +1056,8 @@ done
 jq -e 'select(.action == "claim" and .noLocal == true)' "$MOCK_SITE/requests.log" > /dev/null || fail "no local: the claim did not ask for noLocal"
 ! grep -q "the site does not leave the files that need a hosted runner out" "$fx/err" || fail "no local: the site's noLocal echo not read"
 grep -q "SITE_REMOTE_FAULT=local is taken as defer" "$fx/err" || fail "no local: SITE_REMOTE_FAULT=local not logged"
+# (round 12, Antigravity 3: the site echoed noLocal, so it routes them to the hosted lanes: back soon, not in an hour)
+jq -e 'select(.seq == 772) | (.retryAt | fromdateiso8601) - now | . > 200 and . < 400' "$MOCK_SITE/reports.log" > /dev/null || fail "no local: not back soon: $(grep '"seq": 772' "$MOCK_SITE/reports.log")"
 # (the site without capacity: nothing claimed even with SITE_REMOTE_FAULT=local; a site that gives no counts: all back,
 # nothing sent; an older site that ignores noLocal: said so)
 setup; echo "781 statements/n1.lean alice fine-n1" | claim
@@ -1057,7 +1065,7 @@ LEANFAST_URL=http://127.0.0.1:9 SITE_NO_LOCAL_LEAN=1 SITE_REMOTE_FAULT=local SIT
 (( rc == 0 && $(local_checks) == 0 )) && grep -q "the checking server did not answer (capacity): nothing claimed" "$fx/err" || fail "no local, capacity down: exit $rc, local $(local_checks): $(tail -3 "$fx/err")"
 setup; printf '%s\n' "782 statements/n2.lean alice fine-n2" "783 statements/n3.lean bob fine-n3" | claim; touch "$MOCK_SITE/nonolocal"
 jq 'map(. + {runnerFaults: null})' "$MOCK_SITE/claim.json" > "$fx/cj" && mv "$fx/cj" "$MOCK_SITE/claim.json"
-SITE_NO_LOCAL_LEAN=1 SITE_REMOTE_ACCEPT=land run || fail "no local, no counts: $(tail -5 "$fx/err")"
+SITE_NO_LOCAL_LEAN=1 SITE_REMOTE_ACCEPT=land run; (( RC == 7 )) || fail "no local, no counts: exit $RC (want 7: back off, round 12 Antigravity 7): $(tail -5 "$fx/err")"
 [[ $(reported 782) == "defer needs hosted runner: the site gives no slow/attempts/runnerFaults counts" && $(nl 782) == 1 && $(nl 783) == 1 && $(posts) == 0 && $(local_checks) == 0 ]] ||
   fail "no local, no counts: $(reported 782) / $(nl 783), posts $(posts), local $(local_checks)"
 grep -q "the site does not leave the files that need a hosted runner out of this claim (no noLocal): they go back again, every 3600s" "$fx/err" || fail "no local: an older site not said"
@@ -1110,6 +1118,26 @@ SITE_DEADLINE=$(( $(date +%s) + 140 )) SITE_CHECK_MAX=20 SITE_REMOTE_TRY_TIMEOUT
 grep -q "wave: the push gap (.*) runs into the time kept for the checks here: the rest lands after them" "$fx/err" || fail "kept time: the wave did not stop at the time kept"
 grep -q "error: could not cancel batch .* on the checking server (HTTP 0): tried again later" "$fx/err" || fail "kept time: the cancels not cut at 30 s"
 (( $(site_commits) == 1 )) || fail "kept time: $(site_commits) landing commits (want 1, after the checks here)"
+# 71c. (round 12, Codex 1) Every step of a wave is cut at the time kept for the checks here, the push included: a wave
+# that starts long before the wait's end, whose push takes 130 s (a pre-receive hook that waits, then refuses), is cut
+# at that end, not after it; the file at the runner-fault cap is still checked here, and both files land after that
+# check (the push cut there did not land). Before: the push ran 130 s into the time kept, and the capped file went back.
+setup
+printf '%s\n' "721 statements/d5.lean alice fine-d5" "722 statements/d9.lean erin fine-d9" | claim; runf 722 3
+cat > "$fx/origin.git/hooks/pre-receive" <<EOF
+#!/usr/bin/env bash
+if [[ -e "$fx/slowpush" ]]; then rm -f "$fx/slowpush"; sleep 130 & echo \$! > "$fx/slowpush.pid"; wait; exit 1; fi
+exit 0
+EOF
+chmod +x "$fx/origin.git/hooks/pre-receive"; touch "$fx/slowpush"; t0=$(date +%s)
+SITE_DEADLINE=$(( t0 + 150 )) SITE_CHECK_MAX=20 SITE_REMOTE_TRY_TIMEOUT=60 SITE_REMOTE_TAIL=5 BATCH_WAVE_SECONDS=2 SITE_REMOTE_ACCEPT=land run ||
+  fail "slow push: $(tail -5 "$fx/err")"
+kill "$(cat "$fx/slowpush.pid" 2>/dev/null)" 2>/dev/null
+[[ $(reported 722) == landed* && $(reported 721) == landed* && $(cat "$fx/calls" 2>/dev/null) == statements/d9.lean ]] ||
+  fail "slow push: $(reported 722) / $(reported 721), local $(cat "$fx/calls" 2>/dev/null): $(grep -E 'wave|kept|push' "$fx/err" | tail -5)"
+grep -q "wave: the push of 1 files cut (found on main later if it landed): the time left is kept for the checks here: the rest lands after them" "$fx/err" ||
+  fail "slow push: the push not cut at the time kept: $(grep -E 'wave|push' "$fx/err" | tail -4)"
+(( $(date +%s) - t0 < 120 )) || fail "slow push: the run took $(( $(date +%s) - t0 )) s"
 
 # --- rebased on main (shared open-batch map, lane groups, timing logs) ---------------------------------------------------
 # 70. Timing logs: each verdict from the checking server is followed by the times of its check there, as a check here
@@ -1200,5 +1228,70 @@ grep -q "the checks here do not start" "$fx/err" || fail "OMA_NO_LOCAL_CHECKS=1:
 setup; echo "822 statements/k1.lean alice fine-k1" | claim
 OMA_NO_LOCAL_CHECKS=0 SITE_REMOTE_ACCEPT=check run || fail "OMA_NO_LOCAL_CHECKS=0: exit $RC: $(tail -3 "$fx/err")"
 [[ $(reported 822) == landed* && $(local_checks) == 1 ]] || fail "OMA_NO_LOCAL_CHECKS=0: $(reported 822), local $(local_checks)"
+
+# --- round 12 (Codex 1-2, 4-5; Antigravity 3, 7) -------------------------------------------------------------------------
+# 82. (Codex 2) A runner with Lean whose checking server is down or full claims only the submissions with a file that
+# needs a check with Lean on a runner (needsLocalOnly; at most SITE_NEEDS_LOCAL_MAX, 10) and checks them here, as on
+# main (a check alone owed, then its proof): they drain while the server cannot take the rest, whose files the claim
+# never gets. An older site that does not echo needsLocalOnly: said so, its claim checked here. A runner without Lean
+# claims nothing then.
+for how in down full; do
+  setup
+  printf '%s\n' "821/sL statements/l1.lean alice fine-l1" "822/sL proofs/l1.lean alice p-l1" | claim; slow 821 1
+  mv "$MOCK_SITE/claim.json" "$MOCK_SITE/claim_local.json"; echo "828 statements/n9.lean zed fine-n9" | claim
+  if [[ $how == down ]]; then cap=(LEANFAST_URL=http://127.0.0.1:9); else echo 0 > "$MOCK_LF/room"; cap=(); fi
+  env "${cap[@]}" SITE_NEEDS_LOCAL_MAX=4 SITE_REMOTE_ACCEPT=land bash -c 'WS="$1/ws" BC="$1/bc" LANES=2 bash "$1/repo/tools/site_batch.sh" > "$1/out" 2> "$1/err"' _ "$fx"; rc=$?
+  (( rc == 0 )) && [[ $(reported 821) == landed* && $(reported 822) == landed* && -z $(reported 828) && $(local_checks) == 2 && $(posts) == 0 ]] ||
+    fail "needsLocalOnly ($how): exit $rc, $(reported 821) / $(reported 822) / $(reported 828), local $(local_checks), posts $(posts): $(tail -3 "$fx/err")"
+  jq -e 'select(.action == "claim" and .needsLocalOnly == true and .n == 4 and .noLocal != true)' "$MOCK_SITE/requests.log" > /dev/null &&
+    ! jq -e 'select(.action == "claim" and .needsLocalOnly != true)' "$MOCK_SITE/requests.log" > /dev/null || fail "needsLocalOnly ($how): $(grep claim "$MOCK_SITE/requests.log")"
+  grep -q "only files that need a check with Lean on a runner (needsLocal) are claimed, up to 4, and checked here" "$fx/err" || fail "needsLocalOnly ($how): not logged"
+  ! grep -q "an older site" "$fx/err" || fail "needsLocalOnly ($how): the echo not read"
+done
+setup; echo "829 statements/n8.lean zed fine-n8" | claim; touch "$MOCK_SITE/nolocalonly"
+LEANFAST_URL=http://127.0.0.1:9 SITE_REMOTE_ACCEPT=land run || fail "needsLocalOnly, older site: $(tail -3 "$fx/err")"
+[[ $(reported 829) == landed* && $(local_checks) == 1 ]] && grep -q "the site does not know needsLocalOnly (an older site): this claim, of at most 10 files, is checked here" "$fx/err" ||
+  fail "needsLocalOnly, older site: $(reported 829), local $(local_checks)"
+setup; echo 0 > "$MOCK_LF/room"; echo "827 statements/n7.lean zed fine-n7" | claim
+SITE_NO_LOCAL_LEAN=1 SITE_REMOTE_ACCEPT=land run; rc=$RC
+(( rc == 0 && $(local_checks) == 0 )) && grep -q "the checking server has a full queue (room 0): nothing claimed" "$fx/err" &&
+  ! jq -e 'select(.action == "claim")' "$MOCK_SITE/requests.log" > /dev/null || fail "no local, room 0: exit $rc: $(tail -3 "$fx/err")"
+
+# 83. (Antigravity 3, Codex 4) needsLocal stays on every deferral of a file that still needs a check with Lean on a
+# runner, whatever runner had it: on a hosted lane, the files owed a check alone beyond the claim's one (and one the
+# server timed out, owed one now), and a file to be checked here for a reason of its own (a lint fault) that the run's
+# deadline or a landing that stopped (stop=closed) left unchecked; never on a file checked, or without such a reason.
+setup
+printf '%s\n' "831 statements/m1.lean alice fine-m1" "832 statements/m2.lean bob fine-m2" "833 statements/m3.lean carol slowpoke-m3" \
+  "834 statements/m4.lean dave fine-m4" | claim; slow 831 1; slow 832 1
+SITE_REMOTE_ACCEPT=land run || fail "alone extras: $(tail -5 "$fx/err")"
+[[ $(reported 831) == landed* && $(reported 834) == landed* && $(local_checks) == 1 && $(nl 834) == 0 ]] || fail "alone extras: $(reported 831) / $(reported 834), local $(local_checks)"
+[[ $(reported 832) == "defer waits for a batch where it can be checked alone" && $(nl 832) == 1 ]] || fail "alone extras: $(reported 832) needsLocal $(nl 832)"
+[[ $(flags 833) == slow && $(nl 833) == 1 ]] || fail "a first timeout on the server: $(reported 833) [$(flags 833)] needsLocal $(nl 833)"
+setup; echo 25 > "$MOCK_LF/delay"; echo "835 statements/m5.lean erin straggler-lintbad-m5" | claim
+SITE_DEADLINE=$(( $(date +%s) + 75 )) SITE_CHECK_MAX=55 SITE_REMOTE_TRY_TIMEOUT=60 SITE_REMOTE_TAIL=5 SITE_REMOTE_ACCEPT=land run || fail "deadline: $(tail -5 "$fx/err")"
+[[ $(reported 835) == "defer the run's deadline came before this file was checked: tried again" && $(nl 835) == 1 && $(local_checks) == 0 ]] ||
+  fail "a lint fault left unchecked by the deadline: $(reported 835) needsLocal $(nl 835), local $(local_checks)"
+setup
+printf '%s\n' '#!/usr/bin/env bash' 'echo "GH006: Protected branch update failed for refs/heads/main." >&2; exit 1' > "$fx/origin.git/hooks/pre-receive"
+chmod +x "$fx/origin.git/hooks/pre-receive"
+printf '%s\n' "836 statements/m6.lean frank fine-m6" "837 statements/m7.lean gina lintbad-m7" | claim
+SITE_REMOTE_ACCEPT=land run || fail "stop=closed: $(tail -5 "$fx/err")"
+[[ $(reported 837) == "defer the claim's landing stopped before it was checked: tried again" && $(nl 837) == 1 && $(local_checks) == 0 ]] ||
+  fail "stop=closed: $(reported 837) needsLocal $(nl 837), local $(local_checks)"
+[[ $(reported 836) == "defer main refuses every push"* && $(nl 836) == 0 ]] || fail "stop=closed, the accepted file: $(reported 836) needsLocal $(nl 836)"
+
+# 84. (Antigravity 3, Codex 5) A file given back for a hosted runner comes back soon when the site echoes noLocal (it
+# routes them: SITE_NO_LOCAL_ROUTED_RETRY, 300 s), not before SITE_NO_LOCAL_RETRY (3600 s) when it does not. Whole
+# numbers from the environment with leading zeros (0800, 0090, 0900) are decimal: no arithmetic error, the report sent.
+setup; echo "841 statements/o1.lean alice fine-o1" | claim; runf 841 3; touch "$MOCK_SITE/nonolocal"
+SITE_NO_LOCAL_LEAN=1 SITE_NO_LOCAL_RETRY=0800 SITE_DEADLINE=$(( $(date +%s) + 7200 )) SITE_CHECK_MAX=0900 SITE_REMOTE_ACCEPT=land run || fail "SITE_NO_LOCAL_RETRY=0800: exit $RC: $(tail -3 "$fx/err")"
+[[ $(reported 841) == "defer needs hosted runner: "* && $(nl 841) == 1 ]] &&
+  jq -e 'select(.seq == 841) | (.retryAt | fromdateiso8601) - now | . > 740 and . < 820' "$MOCK_SITE/reports.log" > /dev/null ||
+  fail "SITE_NO_LOCAL_RETRY=0800: $(grep '"seq": 841' "$MOCK_SITE/reports.log")"
+setup; echo "842 statements/o2.lean bob fine-o2" | claim; runf 842 3
+SITE_NO_LOCAL_LEAN=1 SITE_NO_LOCAL_ROUTED_RETRY=0090 SITE_REMOTE_ACCEPT=land run || fail "SITE_NO_LOCAL_ROUTED_RETRY=0090: exit $RC: $(tail -3 "$fx/err")"
+jq -e 'select(.seq == 842) | (.retryAt | fromdateiso8601) - now | . > 30 and . < 100' "$MOCK_SITE/reports.log" > /dev/null ||
+  fail "SITE_NO_LOCAL_ROUTED_RETRY=0090: $(grep '"seq": 842' "$MOCK_SITE/reports.log")"
 
 if (( FAILS == 0 )); then echo "site batch remote: all checks passed"; else echo "site batch remote: $FAILS FAILED"; exit 1; fi

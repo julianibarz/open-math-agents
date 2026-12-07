@@ -141,11 +141,11 @@ jobs:
       - name: Report which step failed
         if: failure()
         run: echo "::error title=failed steps::lint=${{ steps.lint.outcome }} client=${{ steps.client.outcome }} team=${{ steps.team.outcome }} physics=${{ steps.physics.outcome }} badges=${{ steps.badges.outcome }} d1sync=${{ steps.d1sync.outcome }} build=${{ steps.build.outcome }} browser=${{ steps.browser.outcome }} sweep=${{ steps.sweep.outcome }}"
-  # The site's claims on the remote checking server: about 22 minutes on its own (many cases wait for the mock server's
+  # The site's claims on the remote checking server: about 31 minutes on its own (many cases wait for the mock server's
   # timings), so in a job of its own, alongside the suite above rather than inside its 30 minutes. Same triggers.
   site-remote:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
         with:
