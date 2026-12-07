@@ -22,8 +22,9 @@ keeping those that can land (new submission files, changed proofs: as batch_pr.s
 pull request not titled [batch] with more than one file, or a [batch] with more than BATCH_MAX (200), cannot land any
 (verdict_one.sh, batch_pr.sh): its files are not read and it holds nothing.
 
-WARM-UP: switched on over many open pull requests none of which is read yet, the unread ones hold nothing until a
-listing ends with all of them read (filing/ready); known earlier submissions hold from the start. Reads go batches
+WARM-UP: switched on over many open pull requests none of which is read yet, the unread ones hold nothing in the
+merger (and are not "unresolved" for the other lanes, which keep matching them by title, as before) until a refresh
+reads all it set out to read (filing/ready); known earlier submissions hold from the start. Reads go batches
 first, then oldest first, at most OMA_FILING_POINTS GraphQL points a refresh (1,000) and never below
 OMA_FILING_MIN_BUDGET points left (2,000, more than the merger's own listing needs). What may change without a new head (title,
 base, reopening, retargeting) is read again whenever the listing shows the pull request updated.
@@ -123,6 +124,10 @@ def gh_graphql(query, timeout=120, partial=False, **variables):
         print(f"filing order: GitHub GraphQL errors: {json.dumps(d['errors'])[:200]}", file=sys.stderr)
         if not (partial and isinstance(data, dict)):
             raise RuntimeError("GitHub GraphQL errors")
+        # (a partial answer: only a pull request not found is an expected gap; anything else is a failed read)
+        data = {**data, "_other_errors": any(not (isinstance(e, dict) and e.get("type") == "NOT_FOUND" and
+                                                  len(e.get("path") or []) == 2 and e["path"][0] == "repository")
+                                             for e in d["errors"])}
     elif p.returncode != 0 or not isinstance(data, dict):
         raise RuntimeError(f"GitHub GraphQL failed: {p.stderr.strip()[:200]}")
     return data
@@ -224,8 +229,12 @@ def read_details(repo, numbers, deadline, files, budget):
             f"p{n}: pullRequest(number:{n}){{{DETAILS if files else LIFE}}}" for n in part)
         try:
             d = gh_graphql(q, timeout=int(left), partial=True, o=owner, r=name)
-            repo_d = d.get("repository") or {}
             note_budget(budget, d)
+            repo_d = d.get("repository")
+            if not isinstance(repo_d, dict):
+                raise RuntimeError("GitHub GraphQL answered without the repository")
+            if d.get("_other_errors"):
+                budget["stopped"] = True   # (what came back is used; the rest is read again, and warm-up goes on)
         except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
             print(f"filing order: {e}", file=sys.stderr)
             budget["stopped"] = True
@@ -381,9 +390,9 @@ def refresh(root, open_all, start, end):
     write_whole(fdir / "heads.json", json.dumps(recs, separators=(",", ":")))
     write_whole(fdir / "seen.tsv", "".join(f"{n}\t{h}\t{t}\n" for (n, h), t in sorted(new_seen.items())))
     started = old.get("started") if isinstance(old, dict) and isinstance(old.get("started"), int) else start
-    # WARM-UP: until a listing ends with every open pull request into main read, unread ones hold nothing (no wait, no
-    # "unresolved" for the other lanes), so switching on over tens of thousands of open pull requests pauses nothing;
-    # known earlier submissions hold from the start. Once all are read: ready, for good (open.json, and filing/ready).
+    # WARM-UP: until every open pull request into main is read, unread ones hold nothing in the merger and are not
+    # "unresolved" for the other lanes (which match them by title, as before), so switching on over tens of thousands
+    # of open pull requests pauses nothing; known earlier submissions hold from the start.
     unread = sum(1 for v in prs.values() if v["files"] is None and not v.get("out"))
     # (filing/ready is the one record of it; ready once a refresh read everything it set out to read without stopping
     # for time, budget or an error: what is still unread then was pushed again or deleted since the listing)
@@ -415,9 +424,10 @@ def since(root):
         elif not isinstance(v.get("filed"), int):
             # not read yet: its files are unknown (view=earliest lists it as unresolved, the batch job waits for it),
             # for at most OMA_FILING_STALE_GO after its first sighting, as check() (then matched by its title only)
-            # (warming up: they hold nothing, also not by their title in the site's view=earliest)
+            # (warming up: no wait for them, but the site's view=earliest still matches them by their title, as before the
+            # filing order, so the other lanes keep main's order meanwhile)
             if not ready:
-                out[k] = {"x": 1}
+                out[k] = {}
             else:
                 out[k] = {"u": 1} if now - int(v.get("unread", v.get("seen", now))) <= stale_go else {}
         else:
