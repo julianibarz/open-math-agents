@@ -12,37 +12,46 @@ author's: the latest of its opening, its last reopening, its last retargeting (b
 head. The push time is GitHub's: the opening time while the pull request still has its one first commit and was never
 force-pushed, or the time of the force push that made the current head. Any other history (commits pushed onto it, a
 force push followed by more commits) has no server time: the merger then uses when it first saw that head (the end of
-the listing that first showed it, every 15 minutes: an upper bound), and the batch job, which keeps no listing, now.
+the listing that first showed it, every 15 minutes: an upper bound), and the batch job takes the same time from the
+site's list (the merger publishes it with the head it is for).
 So a placeholder opened early and pushed later with someone else's proof does not keep its early place, and neither
 does a pull request closed and reopened, or retargeted to main.
 
-FILES of a pull request: GitHub's list of the files it changes (up to 3,000), read for its current head. Never its
-title or description.
+FILES of a pull request: GitHub's list of the submission files it changes (up to 3,000), read once for each pull request
+and head. Never its title or description. A pull request not titled [batch] with more than one file cannot be merged as
+a submission (verdict_one.sh): its files are not read and it holds nothing. What may change without a new head (title,
+base, reopening, retargeting) is read again whenever the listing shows the pull request updated.
 
 Commands:
   refresh <merger root> <open_all.jsonl> <listing start, unix> <listing end, unix>
-      After each listing of the open pull requests (merger_loop.sh, publish_pending). Reads the details of every head not
-      read before (GraphQL, 30 pull requests a call, within OMA_FILING_READ_SECONDS, 240), keeps them per head
+      After each listing of the open pull requests (merger_loop.sh, publish_pending). Reads the details of every pull
+      request and head not read before, and again those updated since (GraphQL, 30 pull requests a call, within
+      OMA_FILING_READ_SECONDS, 240, and while the GraphQL budget lasts), keeps them per pull request and head
       (<root>/filing/heads.json) and the first sighting of each head (filing/seen.tsv), both saved with the merger's
-      state, and writes filing/open.json: every open pull request into main (not [infra] or [site]) with its author,
-      head, filing time, files (null while its head is not read yet) and whether the merger rejected it at that head.
+      state, and writes filing/open.json: every open pull request with its author, head, filing time, files (null
+      while not read yet), whether it is out (not into main, or [infra]/[site]) and whether the merger rejected it at
+      that head; and filing/listed (the listing's end: merger_loop.sh filing_held).
   since <merger root>
-      {"<number>": {"since": "<filing time>", "f": "<its one file>"}} for publish_pending: the "since" the site's list
-      of open pull requests shows and its view=earliest orders by, so tools/batch_pr.sh and tools/site_batch.sh compare
-      filing times too; "f" (a single pull request's one file) makes view=earliest match its file, not its title.
+      {"<number>": {"since": "<filing time>", "r": <rejected at its head>, "f": "<its one file>", "h": "<head>"}} for
+      publish_pending: the "since" the site's list of open pull requests shows and its view=earliest orders by, so
+      tools/batch_pr.sh and tools/site_batch.sh compare filing times too; "f" (a single pull request's one file) makes
+      view=earliest match its file, not its title; "h" the head a first-sighting time is for. {"x": 1}: out, holds
+      nothing; {"u": 1}: not read yet (unresolved, for at most OMA_FILING_STALE_GO).
   check <filing dir> <path> <author> <number> <head> [<now>]
       First line "filed <time>": this pull request's filing time (tools/site_receipt.sh compares it with the receipts';
       now when not known). Then "clear"; or "earlier <number> <head> <time>" for each earlier open pull request (single
       or batch) from another author, not rejected at its head, whose files include <path>, oldest first; or "unknown
       <reason>" when that cannot be decided yet (no listing, this head not listed and read yet, an open pull request
       opened before this filing whose files are not read yet): held, asked again after the next listing. When the
-      listings have failed for OMA_FILING_STALE_GO seconds (7200; from the merger's start when there is none yet), what
-      cannot be decided goes ahead ("late ..." lines, logged), but every known earlier submission still holds. An
+      listings have failed for OMA_FILING_STALE_GO seconds (7200; from the merger's start when there is none yet), or
+      a head has stayed unread that long, what cannot be decided goes ahead ("late ..." lines, logged), but every
+      known earlier submission still holds. An
       earlier submission holds for at most OMA_FILING_HOLD_HOURS (120, as SITE_MISSING_HOLD_HOURS) after its filing
       time: one whose check never runs cannot hold a problem for good (the merger gives verdicts oldest pull request
       first, so one that has a check is decided long before).
-  filed <repo> <number>
-      For tools/batch_pr.sh: "<time>" (this pull request's filing time by GitHub's clock) or "now" when it has none.
+  filed <repo> <number> <head>
+      For tools/batch_pr.sh: "<time>" (this pull request's filing time by GitHub's clock) or "now" when it has none
+      (then the merger's first sighting, from the site's list). Fails when the pull request is not at <head>.
 """
 import json
 import os
@@ -57,12 +66,13 @@ HEAD_RE = re.compile(r"[0-9a-f]{40}")
 PATH_RE = re.compile(r"(proofs|reductions|statements)/[A-Za-z0-9_.'-]{1,200}\.lean")
 SKIP_TITLE = re.compile(r"^[\s\x00-\x1f\x7f]*\[(infra|site)\]", re.I)   # never merged as submissions (verdict_one.sh)
 BATCH_TITLE = re.compile(r"^[\s\x00-\x1f\x7f]*\[batch\]", re.I)
-DETAILS = """number headRefOid baseRefName title createdAt author{login __typename}
+LIFE = """number headRefOid baseRefName title createdAt author{login __typename}
   commits{totalCount}
   pushes: timelineItems(itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT], last:1){totalCount nodes{... on HeadRefForcePushedEvent{createdAt afterCommit{oid}}}}
   reopens: timelineItems(itemTypes:[REOPENED_EVENT], last:1){nodes{... on ReopenedEvent{createdAt}}}
-  retargets: timelineItems(itemTypes:[BASE_REF_CHANGED_EVENT], last:1){nodes{... on BaseRefChangedEvent{createdAt}}}
-  files(first:100){totalCount nodes{path} pageInfo{hasNextPage endCursor}}"""
+  retargets: timelineItems(itemTypes:[BASE_REF_CHANGED_EVENT], last:1){nodes{... on BaseRefChangedEvent{createdAt}}}"""
+DETAILS = LIFE + "\n  files(first:100){totalCount nodes{path} pageInfo{hasNextPage endCursor}}"
+LOW_BUDGET = 500   # GraphQL points left: below, no more reads until the next listing (as pending_index.py's 120)
 
 
 def iso(t):
@@ -87,18 +97,25 @@ def write_whole(path, text):
     os.replace(tmp, path)
 
 
-def gh_graphql(query, **variables):
-    """One GraphQL call through the caller's gh (the merger's exported function and token, or plain gh)."""
+def gh_graphql(query, timeout=120, partial=False, **variables):
+    """One GraphQL call through the caller's gh (the merger's exported function and token, or plain gh). partial: an
+    answer with errors (a pull request deleted since the listing: NOT_FOUND) still gives the parts that came back."""
     args = ["api", "graphql", "-f", "query=" + query]
     for k, v in variables.items():
         args += ["-F" if isinstance(v, int) else "-f", f"{k}={v}"]
-    p = subprocess.run(["bash", "-c", 'gh "$@"', "_", *args], capture_output=True, text=True, timeout=120)
-    if p.returncode != 0:
+    p = subprocess.run(["bash", "-c", 'gh "$@"', "_", *args], capture_output=True, text=True, timeout=max(1, timeout))
+    try:
+        d = json.loads(p.stdout)
+    except ValueError:
+        d = {}
+    data = d.get("data") if isinstance(d, dict) else None
+    if d.get("errors") if isinstance(d, dict) else False:
+        print(f"filing order: GitHub GraphQL errors: {json.dumps(d['errors'])[:200]}", file=sys.stderr)
+        if not (partial and isinstance(data, dict)):
+            raise RuntimeError("GitHub GraphQL errors")
+    elif p.returncode != 0 or not isinstance(data, dict):
         raise RuntimeError(f"GitHub GraphQL failed: {p.stderr.strip()[:200]}")
-    d = json.loads(p.stdout)
-    if d.get("errors"):
-        raise RuntimeError(f"GitHub GraphQL errors: {json.dumps(d['errors'])[:200]}")
-    return d["data"]
+    return data
 
 
 def push_time(pr):
@@ -123,47 +140,64 @@ def floor_time(pr):
     return max(t)
 
 
-def all_files(repo, number, pr):
-    """The pull request's files, every page (GitHub lists at most 3,000)."""
-    files = [n["path"] for n in pr["files"]["nodes"]]
-    page = pr["files"]["pageInfo"]
+def all_files(repo, number, pr, deadline):
+    """The pull request's submission files (proofs/, reductions/, statements/), every page (GitHub lists at most 3,000),
+    or None when it cannot be merged as a submission anyway: a pull request not titled [batch] with more than one
+    file (verdict_one.sh merges single files only), so its many files are not read."""
+    files = pr["files"]
+    if not BATCH_TITLE.match(pr.get("title") or "") and files["totalCount"] > 1:
+        return None
+    out = [n["path"] for n in files["nodes"]]
+    page = files["pageInfo"]
     owner, name = repo.split("/", 1)
     while page["hasNextPage"]:
+        left = deadline - time.time()
+        if left < 5:
+            raise RuntimeError("out of time for its files: read at the next listing")
         q = ("query($o:String!,$r:String!,$n:Int!,$c:String!){repository(owner:$o,name:$r){pullRequest(number:$n){"
              "headRefOid files(first:100,after:$c){nodes{path} pageInfo{hasNextPage endCursor}}}}}")
-        d = gh_graphql(q, o=owner, r=name, n=number, c=page["endCursor"])["repository"]["pullRequest"]
+        d = gh_graphql(q, timeout=int(left), o=owner, r=name, n=number, c=page["endCursor"])["repository"]["pullRequest"]
         if d["headRefOid"] != pr["headRefOid"]:
             raise RuntimeError("head moved while its files were read")
-        files += [n["path"] for n in d["files"]["nodes"]]
+        out += [n["path"] for n in d["files"]["nodes"]]
         page = d["files"]["pageInfo"]
-    return files
+    return [f for f in out if PATH_RE.fullmatch(f)]
 
 
-def read_details(repo, numbers, deadline):
-    """number -> GraphQL details (with every file), for as many as fit before the deadline."""
+def read_details(repo, numbers, deadline, files, budget_low=None):
+    """number -> GraphQL details (files: with every submission file), for as many as fit before the deadline and the
+    GraphQL budget (LOW_BUDGET points left, or the merger's budget_low file: stop until the next listing). A pull
+    request that does not come back (deleted since the listing) or does not read is left out: read at the next one."""
     owner, name = repo.split("/", 1)
     out = {}
     for i in range(0, len(numbers), 30):
-        if time.time() > deadline:
+        left = deadline - time.time()
+        if left < 5 or (budget_low is not None and budget_low.exists()):
             break
         part = numbers[i:i + 30]
-        q = "query($o:String!,$r:String!){repository(owner:$o,name:$r){%s}}" % " ".join(
-            f"p{n}: pullRequest(number:{n}){{{DETAILS}}}" for n in part)
+        q = "query($o:String!,$r:String!){rateLimit{remaining} repository(owner:$o,name:$r){%s}}" % " ".join(
+            f"p{n}: pullRequest(number:{n}){{{DETAILS if files else LIFE}}}" for n in part)
         try:
-            repo_d = gh_graphql(q, o=owner, r=name)["repository"]
+            d = gh_graphql(q, timeout=int(left), partial=True, o=owner, r=name)
+            repo_d = d.get("repository") or {}
+            remaining = (d.get("rateLimit") or {}).get("remaining")
         except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
             print(f"filing order: {e}", file=sys.stderr)
             break
         for n in part:
             pr = repo_d.get(f"p{n}")
-            if not pr:
+            if not isinstance(pr, dict):
                 continue
-            try:
-                pr["allFiles"] = all_files(repo, n, pr)
-            except (RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as e:
-                print(f"filing order: #{n}: {e}", file=sys.stderr)
-                continue
+            if files:
+                try:
+                    pr["allFiles"] = all_files(repo, n, pr, deadline)
+                except (RuntimeError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
+                    print(f"filing order: #{n}: {e}", file=sys.stderr)
+                    continue
             out[n] = pr
+        if isinstance(remaining, int) and remaining < LOW_BUDGET:
+            print(f"filing order: GraphQL budget low ({remaining} left): the rest is read at the next listing", file=sys.stderr)
+            break
     return out
 
 
@@ -198,6 +232,16 @@ def rejected_heads(root):
     return out
 
 
+def life(pr):
+    """What may change without a new head (title, base, reopening, retargeting), and the push time, from GitHub."""
+    a = pr.get("author") or {}
+    by = a.get("login") or ""
+    if a.get("__typename") == "Bot" and by and not by.endswith("[bot]"):
+        by += "[bot]"
+    return {"by": by, "base": pr.get("baseRefName"), "title": (pr.get("title") or "")[:200], "push": push_time(pr),
+            "floor": floor_time(pr)}
+
+
 def refresh(root, open_all, start, end):
     root, start, end = Path(root), int(start), int(end)
     fdir = root / "filing"
@@ -205,9 +249,11 @@ def refresh(root, open_all, start, end):
     repo = os.environ["REPO"]
     seen = read_seen(fdir / "seen.tsv")
     try:
-        heads = json.loads((fdir / "heads.json").read_text())
+        recs = json.loads((fdir / "heads.json").read_text())   # "<number>:<head>" -> what GitHub said of it
+        if not isinstance(recs, dict):
+            raise ValueError
     except (OSError, ValueError):
-        heads = {}
+        recs = {}
     try:
         old = json.loads((fdir / "open.json").read_text())
     except (OSError, ValueError):
@@ -221,61 +267,82 @@ def refresh(root, open_all, start, end):
                 continue
             n, head, created = row.get("number"), row.get("head"), unix(row.get("created_at"))
             if type(n) is int and isinstance(head, str) and HEAD_RE.fullmatch(head) and created is not None:
-                listed[n] = (head, created)
-    want = sorted(n for n, (h, _) in listed.items() if h not in heads)
-    got = read_details(repo, want, time.time() + env_int("OMA_FILING_READ_SECONDS", 240))
+                listed[n] = (head, created, row.get("base"), row.get("updated_at"))
+    key = lambda n: f"{n}:{listed[n][0]}"
+    deadline = time.time() + env_int("OMA_FILING_READ_SECONDS", 240)
+    budget_low = root / "budget_low"
+    # heads not read yet: everything, files included; heads read before whose pull request changed since (its
+    # updatedAt in the listing moved: a reopening, retargeting, new title): what may change without a new head
+    want = sorted(n for n in listed if key(n) not in recs)
+    again = sorted(n for n in listed if key(n) in recs and listed[n][3] and recs[key(n)].get("updated") != listed[n][3])
+    got = read_details(repo, want, deadline, True, budget_low)
     for n, pr in got.items():
+        if pr.get("headRefOid") == listed[n][0]:   # (else pushed again since the listing: read at the next one)
+            recs[key(n)] = {**life(pr), "files": pr["allFiles"], "updated": listed[n][3]}
+    for n, pr in read_details(repo, again, deadline, False, budget_low).items():
+        r = recs[key(n)]
         if pr.get("headRefOid") != listed[n][0]:
-            continue   # pushed again since the listing: read at the next one
-        a = pr.get("author") or {}
-        by = a.get("login") or ""
-        if a.get("__typename") == "Bot" and by and not by.endswith("[bot]"):
-            by += "[bot]"
-        heads[listed[n][0]] = {"pr": n, "by": by, "base": pr.get("baseRefName"), "title": (pr.get("title") or "")[:200],
-                               "push": push_time(pr), "floor": floor_time(pr), "files": pr["allFiles"]}
+            continue
+        r.update(life(pr), updated=listed[n][3])
+        if r["files"] is None and BATCH_TITLE.match(r["title"]):
+            del recs[key(n)]   # retitled [batch]: its files were not read (many files, not a batch then): read them
     rejected = rejected_heads(root)
     prs, new_seen = {}, {}
-    for n, (head, created) in listed.items():
+    for n, (head, created, base, _) in listed.items():
         first = seen.get((n, head), end)   # first sighting: the end of the listing that first showed it
         new_seen[(n, head)] = first
-        d = heads.get(head)
-        if d is not None and d.get("pr") != n:
-            d = None
-        if d is not None and (d["base"] != "main" or SKIP_TITLE.match(d["title"])):
-            continue   # not a submission into main: verdict_one.sh never merges it
+        d = recs.get(key(n))
         entry = {"head": head, "created": created, "seen": first}
         if d is None:
+            if base is not None and base != "main":
+                entry["out"] = True   # not into main: verdict_one.sh never merges it (known from the listing)
             entry["files"] = None
         else:
+            if (base or d["base"]) != "main" or SKIP_TITLE.match(d["title"]):
+                entry["out"] = True   # not a submission into main: verdict_one.sh never merges it
             push = d["push"] if d["push"] is not None else first
-            entry.update(by=d["by"], filed=max(push, d["floor"]), files=d["files"], batch=bool(BATCH_TITLE.match(d["title"])))
+            entry.update(by=d["by"], filed=max(push, d["floor"]), files=d["files"] or [],
+                         batch=bool(BATCH_TITLE.match(d["title"])), sighted=d["push"] is None)
         if head in rejected.get(n, ()):
             entry["rejected"] = True
         prs[str(n)] = entry
-    live = {h for h, _ in listed.values()}
-    heads = {h: v for h, v in heads.items() if h in live}
-    write_whole(fdir / "heads.json", json.dumps(heads, separators=(",", ":")))
+    live = {key(n) for n in listed}
+    recs = {k: v for k, v in recs.items() if k in live}
+    write_whole(fdir / "heads.json", json.dumps(recs, separators=(",", ":")))
     write_whole(fdir / "seen.tsv", "".join(f"{n}\t{h}\t{t}\n" for (n, h), t in sorted(new_seen.items())))
     started = old.get("started") if isinstance(old, dict) and isinstance(old.get("started"), int) else start
-    write_whole(fdir / "open.json", json.dumps({"asof": start, "started": started, "prs": prs}, separators=(",", ":")))
-    unread = sum(1 for v in prs.values() if v["files"] is None)
-    print(f"filing order: {len(prs)} open pull requests into main, {len(got)} heads read now, {unread} not read yet; "
-          f"listing {iso(start)} to {iso(end)}")
+    write_whole(fdir / "open.json", json.dumps({"asof": start, "end": end, "started": started, "prs": prs},
+                                               separators=(",", ":")))
+    write_whole(fdir / "listed", f"{end}\n")   # (merger_loop.sh filing_held: a listing since a hold releases it)
+    unread = sum(1 for v in prs.values() if v["files"] is None and not v.get("out"))
+    print(f"filing order: {len(prs)} open pull requests, {len(got)} heads read now, {len(again)} changed, {unread} not "
+          f"read yet; listing {iso(start)} to {iso(end)}")
 
 
 def since(root):
+    now, stale_go = int(time.time()), env_int("OMA_FILING_STALE_GO", 7200)
     try:
         prs = json.loads((Path(root) / "filing/open.json").read_text())["prs"]
     except (OSError, ValueError, KeyError, TypeError):
         prs = {}
     out = {}
     for k, v in prs.items():
-        if isinstance(v, dict) and isinstance(v.get("filed"), int):
-            out[k] = {"since": iso(v["filed"])}
-            files = [f for f in v.get("files") or () if PATH_RE.fullmatch(f)]
+        if not isinstance(v, dict):
+            continue
+        if v.get("out"):
+            out[k] = {"x": 1}   # not a submission into main: holds nothing back (the site's view=earliest skips it)
+        elif not isinstance(v.get("filed"), int):
+            # not read yet: its files are unknown (view=earliest lists it as unresolved, the batch job waits for it),
+            # for at most OMA_FILING_STALE_GO after its first sighting, as check() (then matched by its title only)
+            out[k] = {"u": 1} if now - int(v.get("seen", now)) <= stale_go else {}
+        else:
+            out[k] = {"since": iso(v["filed"]), "r": bool(v.get("rejected"))}
+            files = v.get("files") or []
             if not v.get("batch") and len(files) == 1:
                 out[k]["f"] = files[0]   # the site's view=earliest then matches it by its file, not its title
-    print(json.dumps(out))
+            if v.get("sighted"):
+                out[k]["h"] = v["head"]   # a filing time from the merger's first sighting: for this head only
+    print(json.dumps(out, separators=(",", ":")))
 
 
 def check(fdir, path, author, pr, head, now=None):
@@ -300,17 +367,22 @@ def check(fdir, path, author, pr, head, now=None):
         return [f"filed {iso(now)}", "unknown no listing of the open pull requests yet"]
     late = now - asof > stale_go
     notes, me = [], prs.get(pr)
-    if isinstance(me, dict) and me.get("head") == head and isinstance(me.get("filed"), int):
+    mine = isinstance(me, dict) and me.get("head") == head
+    if mine and isinstance(me.get("filed"), int):
         filed = me["filed"]
-    elif late:
+    elif mine and now - int(me.get("seen", now)) > stale_go:
+        filed = int(me["seen"])   # listed for hours but never read: its first sighting (an upper bound) stands
+        notes.append(f"late this head has not been read since {iso(filed)}: taken as filed then")
+    elif not mine and late:
         filed = now
         notes.append(f"late this head is not in the listings (last {iso(asof)}): taken as filed now")
     else:
-        return [f"filed {iso(now)}", f"unknown this head is not listed and read yet (last listing {iso(asof)})"]
+        what = "read" if mine else "listed and read"
+        return [f"filed {iso(now)}", f"unknown this head is not {what} yet (last listing {iso(asof)})"]
     me_by = author.lower()
     earlier, unknown = [], []
     for k, o in prs.items():
-        if k == pr or not k.isdigit() or not isinstance(o, dict) or o.get("rejected"):
+        if k == pr or not k.isdigit() or not isinstance(o, dict) or o.get("rejected") or o.get("out"):
             continue
         if o.get("files") is None:   # not read yet: author, time and files unknown; opened after this filing: later
             if int(o.get("created", 0)) > filed:
@@ -335,10 +407,12 @@ def check(fdir, path, author, pr, head, now=None):
     return out
 
 
-def filed_of(repo, number):
+def filed_of(repo, number, head):
     owner, name = repo.split("/", 1)
-    q = "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){%s}}}" % DETAILS
+    q = "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){%s}}}" % LIFE
     pr = gh_graphql(q, o=owner, r=name, n=int(number))["repository"]["pullRequest"]
+    if not isinstance(pr, dict) or pr.get("headRefOid") != head:
+        raise RuntimeError(f"#{number} is not at {head[:12]} on GitHub")
     p = push_time(pr)
     return "now" if p is None else iso(max(p, floor_time(pr)))
 
@@ -351,8 +425,8 @@ def main(argv):
             since(argv[1])
         elif len(argv) in (6, 7) and argv[0] == "check":
             print("\n".join(check(*argv[1:])))
-        elif len(argv) == 3 and argv[0] == "filed":
-            print(filed_of(argv[1], argv[2]))
+        elif len(argv) == 4 and argv[0] == "filed":
+            print(filed_of(*argv[1:]))
         else:
             print(__doc__.split("Commands:")[1], file=sys.stderr)
             return 2
