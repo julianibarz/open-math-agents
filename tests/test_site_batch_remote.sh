@@ -81,24 +81,38 @@ case_done() { [[ -z ${CASE:-} ]] || echo "case $CASE: $(( SECONDS - CASE_T0 )) s
 if [[ -n ${TEST_PARALLEL:-} && -z ${TEST_SHARD:-} ]]; then
   [[ $TEST_PARALLEL =~ ^[1-9]$ ]] || { echo "TEST_PARALLEL=$TEST_PARALLEL: want 1..9" >&2; exit 2; }
   logs=$(mktemp -d); pids=(); rc=0
-  # (set -m: each shard in a process group of its own. A stop reaches every process under the shards, those in process
-  # groups of their own included (timeout(1) makes one: case 71c's push): all of them and their groups get TERM, KILL
-  # after 5 s for any still there)
+  # (set -m: each shard in a process group of its own.) A stop: one TERM to each process group under the shards (the
+  # shard's own, and those timeout(1) makes: case 71c's push and its hook), then to every process still running from a
+  # shard's files (its $fx, which every tool it runs is started from: tools/site_batch.sh's renewal loops leave the run's
+  # tree on purpose, and their requests run under timeout(1)); up to 5 s, then KILL to all of them. A second INT or TERM
+  # during it changes nothing (the trap ignores them), so the shards' own EXIT traps (mocks stopped, $fx removed) and
+  # the removal of the logs always run.
+  own=$(ps -o pgid= -p $$ | tr -d ' ')
   tree() { local c; for c in $(pgrep -P "$1" 2>/dev/null); do echo "$c"; tree "$c"; done; }
+  strays() { local f; for f in "$logs"/*.fx; do [[ -s $f ]] && pgrep -f -- "$(cat "$f")/"; done 2>/dev/null; }
   stop_shards() {
-    local all=() p g k
-    for p in "${pids[@]}"; do all+=("$p"); while read -r k; do [[ -n $k ]] && all+=("$k"); done < <(tree "$p"); done
-    (( ${#all[@]} )) || return 0
-    for p in "${all[@]}"; do g=$(ps -o pgid= -p "$p" 2>/dev/null | tr -d ' '); [[ -n $g && $g != "$(ps -o pgid= -p $$ | tr -d ' ')" ]] && kill -TERM -- "-$g" 2>/dev/null; kill -TERM "$p" 2>/dev/null; done
-    for (( k = 0; k < 50; k++ )); do kill -0 "${all[@]}" 2>/dev/null || break; sleep 0.1; done
-    kill -KILL "${all[@]}" 2>/dev/null; wait "${pids[@]}" 2>/dev/null
+    local p g k groups=" " left
+    for p in "${pids[@]}" $(for p in "${pids[@]}"; do tree "$p"; done); do
+      g=$(ps -o pgid= -p "$p" 2>/dev/null | tr -d ' ')
+      [[ -n $g && -n $own && $g != "$own" && $groups != *" $g "* ]] && groups+="$g "
+    done
+    for g in $groups; do kill -TERM -- "-$g" 2>/dev/null; done
+    for (( k = 0; k < 50; k++ )); do
+      left=0; for g in $groups; do kill -0 -- "-$g" 2>/dev/null && left=1; done
+      (( k == 10 )) && for p in $(strays); do kill -TERM "$p" 2>/dev/null; done   # (after the shards' own traps ran)
+      (( left )) || [[ -n $(strays) ]] || break
+      sleep 0.1
+    done
+    for g in $groups; do kill -KILL -- "-$g" 2>/dev/null; done
+    for p in $(strays); do kill -KILL "$p" 2>/dev/null; done
+    wait "${pids[@]}" 2>/dev/null
   }
-  trap '(( ${#pids[@]} )) && stop_shards; rm -rf -- "$logs"' EXIT
+  trap 'trap "" INT TERM; (( ${#pids[@]} )) && stop_shards; rm -rf -- "$logs"' EXIT
   trap 'exit 130' INT; trap 'exit 143' TERM
   set -m
-  for (( i = 1; i <= TEST_PARALLEL; i++ )); do TEST_SHARD="$i/$TEST_PARALLEL" TEST_PARALLEL="" "$BASH" "$0" > "$logs/$i" 2>&1 & pids+=($!); done
+  for (( i = 1; i <= TEST_PARALLEL; i++ )); do TEST_SHARD="$i/$TEST_PARALLEL" TEST_PARALLEL="" TEST_FX_FILE="$logs/$i.fx" "$BASH" "$0" > "$logs/$i" 2>&1 & pids+=($!); done
   for (( i = 1; i <= TEST_PARALLEL; i++ )); do
-    st=0; wait "${pids[i - 1]}" || st=$?
+    st=0; wait "${pids[i - 1]}" || st=$?; unset "pids[i - 1]"   # (waited for: never signalled again)
     [[ -z ${GITHUB_ACTIONS:-} ]] || echo "::group::shard $i/$TEST_PARALLEL (exit $st)"
     cat "$logs/$i"
     [[ -z ${GITHUB_ACTIONS:-} ]] || echo "::endgroup::"
@@ -107,12 +121,12 @@ if [[ -n ${TEST_PARALLEL:-} && -z ${TEST_SHARD:-} ]]; then
       if [[ -n ${GITHUB_ACTIONS:-} ]]; then echo "::error title=site batch remote::$msg"; else echo "$msg"; fi
     fi
   done
-  pids=()
   if (( rc == 0 )); then echo "site batch remote: all $TEST_PARALLEL shards passed"; else echo "site batch remote: a shard FAILED"; fi
   exit "$rc"
 fi
 here=$(cd "$(dirname "$0")/.." && pwd)
 fx=$(mktemp -d)
+[[ -z ${TEST_FX_FILE:-} ]] || echo "$fx" > "$TEST_FX_FILE"   # (TEST_PARALLEL: the parent stops what runs from it)
 # (ports: a range of its own for each shard i (1..9): 20000 + 1300 (i - 1) and up, so shards at once never collide, all
 # below Linux's ephemeral ports (32768 up); no shard: anywhere in 20000-31999)
 if [[ -n ${SHARD_I:-} ]]; then PORT=$((20000 + 1300 * (SHARD_I - 1) + 2 * (RANDOM % 650))); else PORT=$((20000 + 2 * (RANDOM % 6000))); fi
