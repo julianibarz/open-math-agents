@@ -29,7 +29,7 @@
 # (and their prerequisites) first; the stored needsLocal kept on a deferral of a file not checked. Round 13,
 # Antigravity (88): a renewal cut at the time kept is not a lapse; a real lapse still is.
 # Without SITE_REMOTE_WAVES nothing changes: tests/test_site_batch.sh. Run: bash tests/test_site_batch_remote.sh
-# (CI: TEST_PARALLEL=6, six shards at once, below; one case alone: TEST_CASES=41)
+# (CI: TEST_PARALLEL=6, six shards at once, below; one case alone: TEST_CASES=41; unknown ids refused)
 set -uo pipefail
 # Parallel shards (CI): TEST_SHARD=i/n runs only the cases dealt to shard i of n. The cases are dealt by their measured
 # seconds (CASE_SECONDS, each case alone on a 4-vCPU box; longest first, each to the least loaded shard; a case not listed counts 20 s), so every case
@@ -40,44 +40,67 @@ CASE_SECONDS="1:3 2:15 3:4 4:5 5:11 6:3 7:3 8:2 7b:8 9:2 10:7 11:44 12:12 13:1 1
 45:51 46:7 47:43 48:2 49:5 50:76 51:9 52:10 53:17 54:9 55:21 56:66 57:2 58:16 59:13 60:8 61:3 62:17 63:15 64:13 65:21
 66:1 67:9 68:12 69:3 71:61 72:6 73:5 74:4 75:2 76:5 77:8 78:3 79:1 80:3 71b:172 71c:71 70:5 81:11 82:6 83:31 84:3
 85:64 86:83 87:3 88:73"
+# The case ids, from this file's own guards (a guard that is not `if want <id>; then` at a line's start is no case)
+ALLCASES=" $(awk '/^if want [^;[:space:]]+; then/ { c = $3; sub(/;$/, "", c); printf "%s ", c }' "$0") "
+[[ $ALLCASES =~ [^[:space:]] ]] || { echo "no cases found in $0" >&2; exit 2; }
 MINE=""
-if [[ -n ${TEST_CASES:-} ]]; then MINE=" $TEST_CASES "
+if [[ -n ${TEST_CASES+x} ]]; then
+  [[ -z ${TEST_SHARD:-}${TEST_PARALLEL:-} ]] || { echo "TEST_CASES with TEST_SHARD or TEST_PARALLEL: give one of them" >&2; exit 2; }
+  read -r -a sel <<< "$TEST_CASES"
+  (( ${#sel[@]} )) || { echo "TEST_CASES is empty: want case ids, e.g. TEST_CASES=\"3 7b 41\"" >&2; exit 2; }
+  for c in "${sel[@]}"; do [[ $ALLCASES == *" $c "* ]] || { echo "TEST_CASES: no case $c (cases:$ALLCASES)" >&2; exit 2; }; done
+  MINE=" ${sel[*]} "
 elif [[ -n ${TEST_SHARD:-} ]]; then
-  [[ $TEST_SHARD =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] && (( 10#${BASH_REMATCH[1]} <= 10#${BASH_REMATCH[2]} )) || { echo "TEST_SHARD=$TEST_SHARD: want i/n" >&2; exit 2; }
-  MINE=" $(grep -oE '^if want [0-9]+[a-z]?;' "$0" | awk -v w="$CASE_SECONDS" -v i="${BASH_REMATCH[1]}" -v n="${BASH_REMATCH[2]}" '
-    BEGIN { m = split(w, a, /[ \n]+/); for (k = 1; k <= m; k++) { split(a[k], p, ":"); s[p[1]] = p[2] } }
-    { c = $3; sub(/;$/, "", c); id[++N] = c; t[N] = (c in s) ? s[c] : 20 }
-    END { # longest first (ties: file order), each to the least loaded shard (ties: the lowest)
+  [[ $TEST_SHARD =~ ^([1-9])/([1-9])$ ]] && (( BASH_REMATCH[1] <= BASH_REMATCH[2] )) || { echo "TEST_SHARD=$TEST_SHARD: want i/n, 1 <= i <= n <= 9" >&2; exit 2; }
+  SHARD_I=${BASH_REMATCH[1]}
+  # (the weights through the environment, not awk -v: a -v value with a newline is an error in BSD awk)
+  MINE=$(W="$CASE_SECONDS" awk -v i="$SHARD_I" -v n="${BASH_REMATCH[2]}" '
+    BEGIN { m = split(ENVIRON["W"], a, /[[:space:]]+/); for (k = 1; k <= m; k++) if (split(a[k], p, ":") == 2) s[p[1]] = p[2] + 0
+            for (j = 1; j <= n; j++) load[j] = 0 }
+    /^if want [^;[:space:]]+; then/ { c = $3; sub(/;$/, "", c); id[++N] = c; t[N] = (c in s) ? s[c] : 20 }
+    END { if (N == 0) exit 1
+      # longest first (ties: file order), each to the least loaded shard (ties: the lowest)
       for (k = 1; k <= N; k++) o[k] = k
-      for (k = 2; k <= N; k++) for (j = k; j > 1 && (t[o[j]] > t[o[j-1]] || (t[o[j]] == t[o[j-1]] && o[j] < o[j-1])); j--) { x = o[j]; o[j] = o[j-1]; o[j-1] = x }
+      for (k = 2; k <= N; k++) for (j = k; j > 1 && t[o[j]] > t[o[j-1]]; j--) { x = o[j]; o[j] = o[j-1]; o[j-1] = x }
       for (k = 1; k <= N; k++) { b = 1; for (j = 2; j <= n; j++) if (load[j] < load[b]) b = j; load[b] += t[o[k]]; if (b == i) printf "%s ", id[o[k]] }
-    }') "
+    }' "$0") || { echo "TEST_SHARD=$TEST_SHARD: the cases could not be dealt to the shards" >&2; exit 2; }
+  [[ $MINE =~ [^[:space:]] ]] || { echo "TEST_SHARD=$TEST_SHARD: no case in this shard (fewer cases than shards?)" >&2; exit 2; }
+  MINE=" $MINE "
   echo "shard $TEST_SHARD: cases$MINE" >&2
 fi
 # Each case's seconds go to stderr ("case 41: 114 s"): the numbers for CASE_SECONDS when the cases change
-want() { [[ -z $MINE || $MINE == *" $1 "* ]] || return 1; case_done; CASE=$1; CASE_T0=$SECONDS; }
+want() { [[ -z $MINE || $MINE == *" $1 "* ]] || return 1; case_done; CASE=$1; CASE_T0=$SECONDS; CASES_RUN=$(( ${CASES_RUN:-0} + 1 )); }
 case_done() { [[ -z ${CASE:-} ]] || echo "case $CASE: $(( SECONDS - CASE_T0 )) s" >&2; CASE=""; }
 # TEST_PARALLEL=n (CI: one job, one runner): the n shards at once, each a run of this file with TEST_SHARD=i/n; their
-# output in shard order once all are done; fails if any shard fails
-if [[ -n ${TEST_PARALLEL:-} && -z ${TEST_SHARD:-} && -z ${TEST_CASES:-} ]]; then
+# output in shard order once all are done; fails if any shard fails. Stopped (a cancel, Ctrl-C): every process of every
+# shard (its mock servers, the run in flight) is stopped, the shards waited for, and the logs removed
+if [[ -n ${TEST_PARALLEL:-} && -z ${TEST_SHARD:-} ]]; then
   [[ $TEST_PARALLEL =~ ^[1-9]$ ]] || { echo "TEST_PARALLEL=$TEST_PARALLEL: want 1..9" >&2; exit 2; }
   logs=$(mktemp -d); pids=(); rc=0
-  for (( i = 1; i <= TEST_PARALLEL; i++ )); do TEST_SHARD="$i/$TEST_PARALLEL" TEST_PARALLEL="" bash "$0" > "$logs/$i" 2>&1 & pids+=($!); done
+  # (set -m: each shard in a process group of its own, so a stop reaches the run it has in flight too, not only the shard)
+  trap 'for p in "${pids[@]}"; do kill -TERM -- "-$p" 2>/dev/null; done; (( ${#pids[@]} )) && wait "${pids[@]}" 2>/dev/null; rm -rf -- "$logs"' EXIT
+  trap 'exit 130' INT; trap 'exit 143' TERM
+  set -m
+  for (( i = 1; i <= TEST_PARALLEL; i++ )); do TEST_SHARD="$i/$TEST_PARALLEL" TEST_PARALLEL="" "$BASH" "$0" > "$logs/$i" 2>&1 & pids+=($!); done
   for (( i = 1; i <= TEST_PARALLEL; i++ )); do
     st=0; wait "${pids[i - 1]}" || st=$?
     [[ -z ${GITHUB_ACTIONS:-} ]] || echo "::group::shard $i/$TEST_PARALLEL (exit $st)"
     cat "$logs/$i"
     [[ -z ${GITHUB_ACTIONS:-} ]] || echo "::endgroup::"
-    (( st == 0 )) || { rc=1; echo "::error title=site batch remote::shard $i/$TEST_PARALLEL failed (exit $st): $(grep -m3 '^FAIL' "$logs/$i" | tr '\n' ' ')"; }
+    if (( st != 0 )); then
+      rc=1; msg="shard $i/$TEST_PARALLEL failed (exit $st): $(grep -m3 '^FAIL' "$logs/$i" | tr '\n' ' ')"
+      if [[ -n ${GITHUB_ACTIONS:-} ]]; then echo "::error title=site batch remote::$msg"; else echo "$msg"; fi
+    fi
   done
-  rm -rf -- "$logs"
+  pids=()
   if (( rc == 0 )); then echo "site batch remote: all $TEST_PARALLEL shards passed"; else echo "site batch remote: a shard FAILED"; fi
   exit "$rc"
 fi
 here=$(cd "$(dirname "$0")/.." && pwd)
 fx=$(mktemp -d)
-# (ports: a range of its own for each shard, TEST_SHARD i: 20000 + 2000 (i - 1) and up, so shards at once never collide)
-PORT=$((20000 + RANDOM % 20000)); [[ ${TEST_SHARD:-} =~ ^([1-9])/ ]] && PORT=$((20000 + 2000 * (BASH_REMATCH[1] - 1) + 2 * (RANDOM % 1000)))
+# (ports: a range of its own for each shard i (1..9): 20000 + 1300 (i - 1) and up, so shards at once never collide, all
+# below Linux's ephemeral ports (32768 up); no shard: anywhere in 20000-31999)
+if [[ -n ${SHARD_I:-} ]]; then PORT=$((20000 + 1300 * (SHARD_I - 1) + 2 * (RANDOM % 650))); else PORT=$((20000 + 2 * (RANDOM % 6000))); fi
 LPORT=$((PORT + 1))
 export MOCK_SITE="$fx/site" MOCK_LF="$fx/lf" MOCK_LF_SECRET=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff
 mkdir -p "$MOCK_SITE" "$MOCK_LF"
@@ -90,7 +113,12 @@ export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER
 export REPO=o/r OMA_SITE="http://127.0.0.1:$PORT" SITE_OIDC=test-oidc NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
 export BATCH_LIST_GAP=0 BATCH_LIST_RETRY_SLEEP=0 SITE_LIST_RETRY_SECONDS=0
 export LEANFAST_URL="http://127.0.0.1:$LPORT" LEANFAST_KEY_ID=test-key LEANFAST_SECRET=$MOCK_LF_SECRET SITE_REMOTE_WAVES=1
-for _ in $(seq 1 30); do curl -s -o /dev/null "$OMA_SITE/api/queue" && curl -s -o /dev/null "$LEANFAST_URL/v1/health" && break; sleep 0.2; done
+up=0
+for _ in $(seq 1 50); do
+  kill -0 "$MOCK" 2>/dev/null && kill -0 "$MOCKLF" 2>/dev/null || break   # (a mock that could not bind its port: gone)
+  curl -s -o /dev/null "$OMA_SITE/api/queue" && curl -s -o /dev/null "$LEANFAST_URL/v1/health" && { up=1; break; }; sleep 0.2
+done
+(( up )) || { echo "FAIL: the mock servers did not start (ports $PORT, $LPORT)" >&2; exit 1; }
 
 mkdir -p "$fx/bin"
 # a sleep that logs each pause ("<epoch> <seconds>" in $fx/sleeps) before it sleeps: PATH="$fx/sb:$PATH" (cases 60, 65)
@@ -149,8 +177,12 @@ claim() {   # "<seq>[/<submission>] <path> <handle> <content>" lines -> claim.js
   done
   jq -sc '.' <<< "$out" > "$MOCK_SITE/claim.json"
 }
-# until_file <file> <seconds>: back as soon as <file> has content (the run recorded its batch), or after <seconds>
-until_file() { local end=$(( SECONDS + $2 )); until [[ -s $1 ]] || (( SECONDS >= end )); do sleep 0.05; done; }
+# until_polled <seconds>: back as soon as the run long-polls its batch's events (it is in its wait), else a FAIL after
+# <seconds>
+until_polled() {
+  local end=$(( SECONDS + $1 ))
+  until grep -q '"path": "/v1/batches/[^"]*/events' "$MOCK_LF/calls.log" 2>/dev/null; do (( SECONDS < end )) || { fail "the run never polled its batch"; return 1; }; sleep 0.05; done
+}
 slow() { jq --argjson s "$1" --argjson n "$2" 'map(if .seq == $s then . + {slow: $n} else . end)' "$MOCK_SITE/claim.json" > "$fx/cj" && mv "$fx/cj" "$MOCK_SITE/claim.json"; }
 runf() { jq --argjson s "$1" --argjson n "$2" 'map(if .seq == $s then . + {runnerFaults: $n} else . end)' "$MOCK_SITE/claim.json" > "$fx/cj" && mv "$fx/cj" "$MOCK_SITE/claim.json"; }
 # flags <seq>: the deferral's flags as reported ("slow runnerFault slowPassed keep", those present, in that order)
@@ -354,7 +386,7 @@ grep -q "the claim's landing stopped" "$fx/err" || fail "lapsed: polling went on
 (( $(jq -s '[.[] | select(.method == "DELETE")] | length' "$MOCK_LF/calls.log") == 6 )) && grep -q "could not cancel batch" "$fx/err" && grep -q "batches still open on the checking server" "$fx/err" || fail "lapsed: DELETE tries $(jq -s '[.[] | select(.method == "DELETE")] | length' "$MOCK_LF/calls.log")"
 setup; echo 30 > "$MOCK_LF/delay"; echo "123 statements/m3.lean alice straggler-m3" | claim
 ( WS="$fx/ws" BC="$fx/bc" LANES=2 SITE_REMOTE_ACCEPT=land exec bash "$fx/repo/tools/site_batch.sh" > "$fx/out" 2> "$fx/err" ) & kp=$!
-until_file "$fx/bc/remote.batches" 10; kill -TERM "$kp"; wait "$kp" 2>/dev/null
+until_polled 20; kill -TERM "$kp"; wait "$kp" 2>/dev/null
 jq -e 'select(.method == "DELETE")' "$MOCK_LF/calls.log" > /dev/null || fail "killed: its batch not cancelled"
 
 fi
@@ -852,7 +884,7 @@ fi
 if want 51; then
 setup; echo 60 > "$MOCK_LF/delay"; echo 7 > "$MOCK_LF/deleteslow"; echo "511 statements/w511.lean alice straggler-w511" | claim
 ( WS="$fx/ws" BC="$fx/bc" LANES=2 SITE_REMOTE_ACCEPT=land SITE_REMOTE_WAIT_MAX=6 SITE_REMOTE_LEASE=60 exec bash "$fx/repo/tools/site_batch.sh" > "$fx/out" 2> "$fx/err" ) & kp=$!
-until_file "$fx/bc/remote.batches" 10; kill -TERM "$kp"; wait "$kp" 2>/dev/null
+until_polled 20; kill -TERM "$kp"; wait "$kp" 2>/dev/null
 ! grep -q "could not cancel batch" "$fx/err" && ! grep -q "batches still open" "$fx/err" || fail "6: $(grep -E 'cancel|still open' "$fx/err")"
 td=$(jq -s '[.[] | select(.method == "DELETE") | .t] | min // 0' "$MOCK_LF/calls.log")
 [[ $td != 0 ]] && [[ $(jq -s --argjson td "$td" '[.[] | select(.method == "POST" and (.path | test("/renew")) and .t > $td)] | length' "$MOCK_LF/calls.log") == 0 ]] || fail "6: no DELETE, or a renewal after it"
@@ -1617,4 +1649,5 @@ grep -q "the claim holds nothing any more (its lease lapsed): nothing lands" "$f
 
 fi
 case_done
+[[ -z $MINE ]] || (( ${CASES_RUN:-0} == $(wc -w <<< "$MINE") )) || fail "ran ${CASES_RUN:-0} cases of the$(wc -w <<< "$MINE") selected"
 if (( FAILS == 0 )); then echo "site batch remote: all checks passed"; else echo "site batch remote: $FAILS FAILED"; exit 1; fi
