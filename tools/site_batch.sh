@@ -18,7 +18,7 @@
 #                           the ledger refuses for good (unknown problem, bad reduction...) is "refused", never sent again
 # Needs: REPO, WS (the batch job's checkout of main, with history; this script moves its HEAD), BC (work dir), GH_TOKEN
 # (the push), a GitHub OIDC token (GitHub Actions' id-token, or SITE_OIDC), and for the Lean check OMA_FC and ELAN_HOME
-# (as tools/batch_pr.sh). Optional: OMA_SITE (https://lefttosolve.com), SITE_BATCH_MAX (files per claim, 100), LANES
+# (as tools/batch_pr.sh). Optional: OMA_SITE (https://lefttosolve.com), SITE_BATCH_MAX (files per claim, 100; 0: none), LANES
 # (2), HOLD_HOURS (48), ORDER_MARGIN (1800 s), CHECK (default tools/batch_check.sh), BATCH_PUSH_GAP/BATCH_PUSH_STAMP,
 # SITE_PUSH_MAX (push attempts per run, 60), SITE_TRANSIENT_TRIES (tries of a push failing with a server or network
 # error, 3), SITE_PROBE_REF (prefix of the probe's refs, refs/heads/site-batch-probe; "none": no probe), SITE_PROBES
@@ -67,22 +67,27 @@ queue_api() {  # $1: a JSON object (the action and its fields); prints the answe
   # where the process list shows them and Linux refuses one longer than 128 KB)
   # (remote: while a wave lands in the time kept for the checks here, land_until, every call and pause is cut there: none
   # once it has passed; the renewal loops, started before it is ever set, never are)
-  local out code=000 t oidc m lu=${land_until:-0} ao="$BC/api.$BASHPID.out"   # (one file per process: the lease renewal calls it meanwhile)
+  # Returns 3, not 1, when it was cut there before its tries were spent: no answer from the site, so its caller must not
+  # read the failure as the site's (land_accepted: the renewal cut is not a lapsed lease).
+  local out code=000 t oidc m cut=0 lu=${land_until:-0} ao="$BC/api.$BASHPID.out"   # (one file per process: the lease renewal calls it meanwhile)
   for t in 1 2 3; do
-    m=60; if (( lu > 0 )); then m=$(( lu - $(date +%s) )); (( m > 60 )) && m=60; (( m >= 1 )) || { code="none (the time kept for the checks here)"; break; }; fi
+    m=60; if (( lu > 0 )); then m=$(( lu - $(date +%s) )); (( m > 60 )) && m=60; (( m >= 1 )) || { code="none (the time kept for the checks here)"; cut=1; break; }; fi
     if oidc=$(token "$(( m < 30 ? m : 30 ))"); then
       # (the token's own wait spent part of it: the call gets only what is left before land_until)
-      if (( lu > 0 )); then m=$(( lu - $(date +%s) )); (( m > 60 )) && m=60; (( m >= 1 )) || { code="none (the time kept for the checks here)"; break; }; fi
+      if (( lu > 0 )); then m=$(( lu - $(date +%s) )); (( m > 60 )) && m=60; (( m >= 1 )) || { code="none (the time kept for the checks here)"; cut=1; break; }; fi
       out=$(OIDC="$oidc" jq -c '. + {oidc: env.OIDC}' <<< "$1" |
         curl -sS -m "$m" -o "$ao" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary @- "$SITE/api/queue" 2>/dev/null) &&
         code=$out || code=000
       [[ $code == 200 ]] && { cat "$ao"; rm -f "$ao"; return 0; }
       m=$(( 5 * t ))
     else m=5; fi
-    (( lu > 0 && $(date +%s) + m >= lu )) && { code="$code, then none (the time kept for the checks here)"; break; }
+    # (its pause would reach land_until: cut there, unless that was the last try: the tries spent, a failure as before)
+    if (( lu > 0 && $(date +%s) + m >= lu )); then
+      (( t < 3 )) && { code="$code, then none (the time kept for the checks here)"; cut=1; }; break
+    fi
     sleep "$m"
   done
-  log "the site's queue answered HTTP $code: $(head -c 200 "$ao" 2>/dev/null)"; rm -f "$ao"; return 1
+  log "the site's queue answered HTTP $code: $(head -c 200 "$ao" 2>/dev/null)"; rm -f "$ao"; return $(( cut ? 3 : 1 ))
 }
 if [[ ${1:-} == --release ]]; then
   [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die "usage: site_batch.sh --release <receipt number>"
@@ -848,7 +853,16 @@ time_left() { (( deadline == 0 || $(date +%s) + ${1:-0} <= deadline )); }   # $1
 # never revives a lapsed claim.
 renew_every=${SITE_RENEW_SECONDS:-600}; [[ $renew_every =~ ^[0-9]{1,6}$ ]] || renew_every=600
 renew_every=$(( 10#$renew_every < 60 ? 60 : 10#$renew_every > 1800 ? 1800 : 10#$renew_every ))
-kill_tree() { local c; for c in $(ps -o pid= --ppid "$1" 2>/dev/null); do kill_tree "$c"; done; kill "$1" 2>/dev/null; }
+kill_tree() {  # $1 and every process under it: TERM to all, then KILL to those still there after up to 2 s
+  local all=() todo=("$1") p c k
+  while (( ${#todo[@]} )); do
+    p=${todo[0]}; todo=("${todo[@]:1}"); all+=("$p")
+    for c in $(ps -o pid= --ppid "$p" 2>/dev/null); do todo+=("$c"); done
+  done
+  kill "${all[@]}" 2>/dev/null
+  for (( k = 0; k < 20; k++ )); do kill -0 "${all[@]}" 2>/dev/null || return 0; command sleep 0.1; done
+  kill -KILL "${all[@]}" 2>/dev/null; return 0
+}
 renewal_stop() {
   local p k
   : > "$BC/renewal.stop" 2>/dev/null
@@ -933,6 +947,8 @@ if (( NOLOCAL )) && { (( ! REMOTE )) || [[ ${SITE_REMOTE_ACCEPT:-check} != land 
   exit 9
 fi
 claim_n=${SITE_BATCH_MAX:-100}; LOCAL_ONLY=0
+# (0: claim nothing. The site reads a claim's n of 0 as its default, 100, so n 0 is never sent)
+if [[ $claim_n =~ ^0+$ ]]; then log "SITE_BATCH_MAX=0: nothing claimed"; exit 0; fi
 if (( REMOTE )); then
   source "$ROOT/tools/site_batch_remote.sh" || die "cannot load tools/site_batch_remote.sh"
   # (the server batches' leases are renewed at least every lease_s / 3, the site's claim still every renew_every)
@@ -1889,8 +1905,11 @@ if (( has_accepted )); then
       log "push gap: landing in ${w}s"; gap_waits=$(( gap_waits + 1 )); sleep "$w"; continue
     fi
     # only what this claim still holds may land (a lapsed lease: another job may have it now)
-    held=$(queue_api "$(jq -nc --arg c "$CLAIM" '{action: "renew", claim: $c}')" | jq -r '.held[]?' 2>/dev/null) || held=""
-    if [[ -z $held ]] && lu_over; then lu_stop "the site's renewal cut"; return 0; fi
+    # (a renewal cut at land_until, queue_api 3, says nothing of the lease: the wave stops as at every cut step, and the
+    # files land after the checks here, renewed again then; a lapse is the site's answer, or its failure after every try)
+    rq=0; rans=$(queue_api "$(jq -nc --arg c "$CLAIM" '{action: "renew", claim: $c}')") || rq=$?
+    held=""; (( rq )) || held=$(jq -r '.held[]?' <<< "$rans" 2>/dev/null) || held=""
+    if [[ -z $held ]] && { (( rq == 3 )) || lu_over; }; then lu_stop "the site's renewal cut"; return 0; fi
     if [[ -z $held ]]; then log "the claim holds nothing any more (its lease lapsed): nothing lands"; lapsed=1; break; fi
     for (( i = 0; i < N; i++ )); do
       if [[ ${VERDICT[$i]} == accepted && -z ${LANDED_AT[$i]:-} ]] && ! grep -qx "${SEQ[$i]}" <<< "$held"; then

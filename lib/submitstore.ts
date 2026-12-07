@@ -681,6 +681,10 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       const sv = starvedTaken ? undefined : cand.results.filter((g) => Number(g.starved) > 0 && (!(freshSince < Date.parse(g.last_keep)) || Date.parse(String(g.first_keep)) <= overdue))
         .sort((x, y) => Number(x.first) - Number(y.first))[0];
       if (sv && (slot = await this.starveSlot(now)) !== null) { starvedSub = sv.submission; starvedTaken = true; order = [sv, ...cand.results.filter((g) => g !== sv)]; }
+      // (needsLocalOnly: a claim of a few files, SITE_NEEDS_LOCAL_MAX, at most CLAIM_SHARE_MIN, so the share below never
+      // binds; there each author with marked work waiting takes turns: one submission a round while another author has
+      // marked work too)
+      const turn = new Set<string>();
       let progressed = false;
       for (const g of order) {
         const h = String(g.handle).toLowerCase(), mine = (per.get(h) ?? 0) + Number(g.files);
@@ -691,6 +695,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         const first = (got === 0 && !Number(g.ever) && Date.parse(g.received) <= waited) || (starved && got === 0) || alone;
         if (failed && cleanWaits && refusedTaken + Number(g.files) > cap && !first) continue;   // the refused, together
         if (authors.size > 1 && mine > cap && !first) continue;   // one author
+        if (opts.needsLocalOnly && authors.size > 1 && turn.has(h)) continue;   // one author, in turns (needsLocalOnly)
         if (got > 0 && (got + Number(g.files) > n || bytes + Number(g.size) > maxBytes)) { if (failed) continue; break; }
         const took = changes(await holding((hd) => this.db.prepare(
           // (an attempt is counted when a QUEUED file is claimed; one taken again after its lease ran out was held by a job
@@ -702,7 +707,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
            WHERE submission = ?5 AND ${subReady("?5", !!hd, 7)} AND seq IN (SELECT q.seq FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq WHERE q.submission = ?5
              AND q.seq IN (SELECT value FROM json_each(?6)) AND ${rowClaimable(!!hd, 7)})`,
         ).bind(nowIso, receivedBefore, claim, until, g.submission, g.seqs, ...(hd ? [hd.since, hd.gen] : [])).run()));
-        if (took) { got += took; bytes += Number(g.size); progressed = true; per.set(h, (per.get(h) ?? 0) + took); if (failed) refusedTaken += took; }
+        if (took) { got += took; bytes += Number(g.size); progressed = true; per.set(h, (per.get(h) ?? 0) + took); turn.add(h); if (failed) refusedTaken += took; }
         if (starved && !took && slot !== null) await this.starveRefund(slot);   // the slot is spent only on a claim that took it
         if (alone && took) { solo = true; break; }   // nothing else in this claim
       }

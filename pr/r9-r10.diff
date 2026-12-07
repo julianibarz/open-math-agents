@@ -1,0 +1,296 @@
+diff --git a/lib/submitstore.ts b/lib/submitstore.ts
+index cc77e2923..12e1f4f23 100644
+--- a/lib/submitstore.ts
++++ b/lib/submitstore.ts
+@@ -681,6 +681,10 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+       const sv = starvedTaken ? undefined : cand.results.filter((g) => Number(g.starved) > 0 && (!(freshSince < Date.parse(g.last_keep)) || Date.parse(String(g.first_keep)) <= overdue))
+         .sort((x, y) => Number(x.first) - Number(y.first))[0];
+       if (sv && (slot = await this.starveSlot(now)) !== null) { starvedSub = sv.submission; starvedTaken = true; order = [sv, ...cand.results.filter((g) => g !== sv)]; }
++      // (needsLocalOnly: a claim of a few files, SITE_NEEDS_LOCAL_MAX, at most CLAIM_SHARE_MIN, so the share below never
++      // binds; there each author with marked work waiting takes turns: one submission a round while another author has
++      // marked work too)
++      const turn = new Set<string>();
+       let progressed = false;
+       for (const g of order) {
+         const h = String(g.handle).toLowerCase(), mine = (per.get(h) ?? 0) + Number(g.files);
+@@ -691,6 +695,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+         const first = (got === 0 && !Number(g.ever) && Date.parse(g.received) <= waited) || (starved && got === 0) || alone;
+         if (failed && cleanWaits && refusedTaken + Number(g.files) > cap && !first) continue;   // the refused, together
+         if (authors.size > 1 && mine > cap && !first) continue;   // one author
++        if (opts.needsLocalOnly && authors.size > 1 && turn.has(h)) continue;   // one author, in turns (needsLocalOnly)
+         if (got > 0 && (got + Number(g.files) > n || bytes + Number(g.size) > maxBytes)) { if (failed) continue; break; }
+         const took = changes(await holding((hd) => this.db.prepare(
+           // (an attempt is counted when a QUEUED file is claimed; one taken again after its lease ran out was held by a job
+@@ -702,7 +707,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+            WHERE submission = ?5 AND ${subReady("?5", !!hd, 7)} AND seq IN (SELECT q.seq FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq WHERE q.submission = ?5
+              AND q.seq IN (SELECT value FROM json_each(?6)) AND ${rowClaimable(!!hd, 7)})`,
+         ).bind(nowIso, receivedBefore, claim, until, g.submission, g.seqs, ...(hd ? [hd.since, hd.gen] : [])).run()));
+-        if (took) { got += took; bytes += Number(g.size); progressed = true; per.set(h, (per.get(h) ?? 0) + took); if (failed) refusedTaken += took; }
++        if (took) { got += took; bytes += Number(g.size); progressed = true; per.set(h, (per.get(h) ?? 0) + took); turn.add(h); if (failed) refusedTaken += took; }
+         if (starved && !took && slot !== null) await this.starveRefund(slot);   // the slot is spent only on a claim that took it
+         if (alone && took) { solo = true; break; }   // nothing else in this claim
+       }
+diff --git a/tests/mock_site.py b/tests/mock_site.py
+index 08668aec3..2d231c9cb 100644
+--- a/tests/mock_site.py
++++ b/tests/mock_site.py
+@@ -8,7 +8,8 @@ of that seq is applied and answered 500, once; main_state_delay: main_state answ
+ a token endpoint, token_slow "<n> <seconds>": the calls after the first n answered that late), claim.json (the files of
+ the next claim, served once), notrecorded (receipt numbers a report answers ok: false for, once), omitrows (receipt
+ numbers a report's answer leaves out of its results, not recorded, once), renewslow (seconds the next renewal takes,
+-once; this server answers one request at a time), nonolocal (a claim's noLocal is not echoed: an older site), claim_local.json (the files of the next claim with needsLocalOnly, served once; nolocalonly: an older site, ignored), owed.json (the sweep's files), earliest.json; every request is logged
++once; this server answers one request at a time), renew503 ("<from> <to>", epoch seconds: renewals then answer 503,
++logged to renew503.log), nonolocal (a claim's noLocal is not echoed: an older site), claim_local.json (the files of the next claim with needsLocalOnly, served once; nolocalonly: an older site, ignored), owed.json (the sweep's files), earliest.json; every request is logged
+ to requests.log, reports to reports.log, credit states to credits.log, ledger calls to verdicts.log (JSON lines)."""
+ import json, os, sys, time, urllib.parse
+ from http.server import BaseHTTPRequestHandler, HTTPServer
+@@ -88,6 +89,9 @@ class H(BaseHTTPRequestHandler):
+             slow = read("renewslow", "").strip()   # renewslow: seconds the next renewal takes (once)
+             if slow:
+                 os.remove(os.path.join(D, "renewslow")); time.sleep(float(slow))
++            w = read("renew503", "").split()   # renew503 "<from> <to>" (epoch seconds): the renewals in that window answer 503
++            if len(w) == 2 and float(w[0]) <= time.time() < float(w[1]):
++                log("renew503.log", {"t": time.time()}); return self.send(503, {"error": "unavailable"})
+             held = [] if os.path.exists(os.path.join(D, "lapsed")) else json.loads(read("held.json", "[]"))
+             return self.send(200, {"ok": True, "held": held})
+         if a == "report":   # notrecorded (optional): receipt numbers answered ok: false, once (the file is then removed)
+diff --git a/tests/submit.test.mjs b/tests/submit.test.mjs
+index 7d7e91983..17fcc1c60 100644
+--- a/tests/submit.test.mjs
++++ b/tests/submit.test.mjs
+@@ -2198,6 +2198,35 @@ test("the queue: needsLocalOnly (a job with Lean whose checking server is down o
+   assert.deepEqual(c5.map((f) => f.seq), [bq]);
+ });
+ 
++test("the queue: needsLocalOnly claims take turns between authors (round 13, Antigravity 2: SITE_NEEDS_LOCAL_MAX equals CLAIM_SHARE_MIN, so the share never binds)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const db = new sqlite.DatabaseSync(":memory:");
++  const s = new D1SubmitStore(d1(db));
++  const t0 = new Date();
++  // alice: three marked submissions, received first; bob: one, received after them
++  const subs = [];
++  for (const k of [1, 2, 3]) subs.push(await acceptSubmission(s, lookup, await body("alice", { [`statements/ta${k}.lean`]: `alice's ta${k}` }), t0, { live: true }));
++  subs.push(await acceptSubmission(s, lookup, await body("bob", { "statements/tb1.lean": "bob's tb1" }, OTHER.key), t0, { live: true }));
++  assert.ok(subs.every((x) => x.ok));
++  const [a1, a2, a3, b1] = subs.map((x) => x.receipts[0].seq);
++  const H = (h) => new Date(t0.getTime() + h * 3600_000);
++  const c1 = await s.claim(10, 8e6, "claimtu01", 3600, t0, FAR, { noLocal: true });
++  assert.equal(c1.length, 4);
++  await s.report("claimtu01", parseResults([a1, a2, a3, b1].map((seq) => ({ seq, outcome: "defer", retryAt: H(1).toISOString(), reason: "needs hosted runner: owed a check alone", needsLocal: true }))), t0);
++  // a claim of 2: alice's oldest, then bob's (his turn), not alice's second
++  const c2 = await s.claim(2, 8e6, "claimtu02", 3600, H(1.1), FAR, { needsLocalOnly: true });
++  assert.deepEqual(c2.map((f) => f.seq).sort((x, y) => x - y), [a1, b1], "needsLocalOnly: one submission an author while another author has marked work");
++  // only alice's left: she takes the rest of the claim (no turn to wait for)
++  const c3 = await s.claim(10, 8e6, "claimtu03", 3600, H(1.2), FAR, { needsLocalOnly: true });
++  assert.deepEqual(c3.map((f) => f.seq).sort((x, y) => x - y), [a2, a3], "needsLocalOnly: a lone author is not held back");
++  // an ordinary claim is unchanged: one author may take several submissions within the share
++  const d = new sqlite.DatabaseSync(":memory:"), s2 = new D1SubmitStore(d1(d));
++  const o = [];
++  for (const k of [1, 2]) o.push(await acceptSubmission(s2, lookup, await body("alice", { [`statements/oa${k}.lean`]: `alice's oa${k}` }), t0, { live: true }));
++  o.push(await acceptSubmission(s2, lookup, await body("bob", { "statements/ob1.lean": "bob's ob1" }, OTHER.key), t0, { live: true }));
++  const c4 = await s2.claim(2, 8e6, "claimtu04", 3600, t0, FAR);
++  assert.deepEqual(c4.map((f) => f.seq).sort((x, y) => x - y), o.slice(0, 2).map((x) => x.receipts[0].seq), "an ordinary claim: as before");
++});
++
+ // --- the purge after a main sync (lib/submitstore.ts purgeDead, lib/mainpurge.ts) --------------------------------------
+ // main_files is the main index's (lib/mainindex.ts, created by the store's schema); normLen and isShorter as there. A
+ // row is on main only in the load main_sync records (load_gen; LOAD here, both written by these stubs)
+diff --git a/tests/test_site_batch.sh b/tests/test_site_batch.sh
+index 62b4c0c6d..e804328a8 100644
+--- a/tests/test_site_batch.sh
++++ b/tests/test_site_batch.sh
+@@ -1611,5 +1611,12 @@ jq 'map(del(.runnerFaults))' "$MOCK_SITE/claim.json" > "$fx/cj" && mv "$fx/cj" "
+ CHECK="$fx/check-124.sh" run || fail "no runnerFaults: $(tail -5 "$fx/err")"
+ [[ $(reported 173) == "fault checker produced no verdict (exit 124)" ]] && ! jq -e 'select(.seq == 173 and .runnerFault)' "$MOCK_SITE/reports.log" > /dev/null || fail "no runnerFaults: $(reported 173)"
+ 
++# (round 13, Antigravity 3) SITE_BATCH_MAX=0 claims nothing (the site would read n 0 as its default, 100): no claim
++# sent, exit 0, the queue untouched.
++setup; echo "175 statements/n0.lean alice n0" | claim
++SITE_BATCH_MAX=0 run || fail "batch max 0: exit $RC: $(tail -3 "$fx/err")"
++grep -q "SITE_BATCH_MAX=0: nothing claimed" "$fx/err" && ! jq -e 'select(.action == "claim")' "$MOCK_SITE/requests.log" > /dev/null &&
++  [[ -e $MOCK_SITE/claim.json && -z $(reported 175) ]] || fail "batch max 0: a claim sent, or not logged: $(tail -3 "$fx/err")"
++
+ echo
+ if (( FAILS == 0 )); then echo "site batch: all checks passed"; else echo "site batch: $FAILS FAILED"; exit 1; fi
+diff --git a/tests/test_site_batch_remote.sh b/tests/test_site_batch_remote.sh
+index 6f55132a0..bfcfdb1cd 100644
+--- a/tests/test_site_batch_remote.sh
++++ b/tests/test_site_batch_remote.sh
+@@ -26,7 +26,8 @@
+ # kept on deferrals of files that still need a check with Lean on a runner; a short retry once the site routes them;
+ # leading zeros in numbers from the environment; exit 7 for a claim without counts under SITE_NO_LOCAL_LEAN. Round 13
+ # (85-87): a slow read of the review flags never runs a wave past the time kept; the files that must be checked here
+-# (and their prerequisites) first; the stored needsLocal kept on a deferral of a file not checked.
++# (and their prerequisites) first; the stored needsLocal kept on a deferral of a file not checked. Round 13,
++# Antigravity (88): a renewal cut at the time kept is not a lapse; a real lapse still is.
+ # Without SITE_REMOTE_WAVES nothing changes: tests/test_site_batch.sh. Run: bash tests/test_site_batch_remote.sh
+ set -uo pipefail
+ here=$(cd "$(dirname "$0")/.." && pwd)
+@@ -1359,4 +1360,28 @@ LEANFAST_URL=http://127.0.0.1:9 SITE_REMOTE_ACCEPT=land run || fail "needsLocal,
+ [[ $(reported 874) == landed* && $(reported 873) == "defer the checker gave no verdict"* && $(flags 873) == runnerFault && $(nl 873) == 0 && $(local_checks) == 2 ]] ||
+   fail "needsLocal, checked: $(reported 873) [$(flags 873)] needsLocal $(nl 873), $(reported 874), local $(local_checks)"
+ 
++# 88. (round 13, Antigravity 1) A renewal cut at the time kept for the checks here is not a lapsed lease: the wave
++# waits a push gap up to 10 s before the wait's end (land_until), and its renewal then gets 503 (twice): queue_api stops
++# before land_until (its next pause would pass it), the wave stops there as at every cut step, the capped file is
++# checked here, and both land after it. Before: the empty renewal was read as a lapse (no checks here, the proof given
++# back, its batch cancelled). (b) A real lapse (the site answers that the claim holds nothing) is still one.
++setup
++printf '%s\n' "881 proofs/s2.lean alice p-s2" "882 statements/e9.lean erin fine-e9" | claim; runf 882 3
++t0=$(date +%s); echo "$t0" > "$fx/stamp"; echo "$(( t0 + 50 )) $(( t0 + 70 ))" > "$MOCK_SITE/renew503"
++SITE_DEADLINE=$(( t0 + 150 )) SITE_CHECK_MAX=20 SITE_REMOTE_TRY_TIMEOUT=60 SITE_REMOTE_TAIL=5 BATCH_WAVE_SECONDS=2 \
++  BATCH_PUSH_GAP=60 BATCH_PUSH_STAMP="$fx/stamp" SITE_REMOTE_ACCEPT=land run || fail "renewal cut: $(tail -5 "$fx/err")"
++[[ $(reported 882) == landed* && $(reported 881) == landed* && $(cat "$fx/calls" 2>/dev/null) == statements/e9.lean ]] ||
++  fail "renewal cut: $(reported 882) / $(reported 881), local $(cat "$fx/calls" 2>/dev/null): $(grep -E 'wave|kept|lapse|queue' "$fx/err" | tail -5)"
++grep -q "wave: the site's renewal cut: the time left is kept for the checks here: the rest lands after them" "$fx/err" ||
++  fail "renewal cut: the wave did not stop at the cut: $(grep -E 'wave|lapse|queue' "$fx/err" | tail -4)"
++! grep -q "its lease lapsed\|the claim's landing stopped" "$fx/err" || fail "renewal cut: taken for a lapse"
++(( $(grep -c . "$MOCK_SITE/renew503.log" 2>/dev/null || echo 0) >= 2 )) || fail "renewal cut: the wave's renewal never answered 503"
++(( $(site_commits) == 1 )) || fail "renewal cut: $(site_commits) landing commits (want 1, after the checks here)"
++setup
++printf '%s\n' "883 proofs/s2.lean alice p-s2" "884 statements/e8.lean erin fine-e8" | claim; runf 884 3; : > "$MOCK_SITE/lapsed"
++SITE_DEADLINE=$(( $(date +%s) + 150 )) SITE_CHECK_MAX=20 SITE_REMOTE_TRY_TIMEOUT=60 SITE_REMOTE_TAIL=5 BATCH_WAVE_SECONDS=2 \
++  SITE_REMOTE_ACCEPT=land run || fail "real lapse: $(tail -5 "$fx/err")"
++grep -q "the claim holds nothing any more (its lease lapsed): nothing lands" "$fx/err" && [[ $(local_checks) == 0 && $(site_commits) == 0 ]] ||
++  fail "real lapse: local $(local_checks), $(site_commits) commits: $(grep -E 'wave|lapse' "$fx/err" | tail -3)"
++
+ if (( FAILS == 0 )); then echo "site batch remote: all checks passed"; else echo "site batch remote: $FAILS FAILED"; exit 1; fi
+diff --git a/tests/test_site_lane.sh b/tests/test_site_lane.sh
+index 450bb5d05..5da4ff754 100644
+--- a/tests/test_site_lane.sh
++++ b/tests/test_site_lane.sh
+@@ -287,7 +287,9 @@ root = sys.argv[1]
+ SW = re.compile(r"OMA_NO_LOCAL_CHECKS|SITE_NO_LOCAL_LEAN")
+ NOLOCAL_STEP = ("batch-pr.yml", "Lean on this runner (SITE_NO_LOCAL_LEAN)")
+ NOLOCAL_WRITE = 'echo "nolocal=$on" >> "$GITHUB_OUTPUT"; echo "SITE_NO_LOCAL_LEAN=$on" >> "$GITHUB_ENV"'
+-setters = re.compile(r"(unset|export|declare|typeset|local|readonly|env\s+-u)\b[^\n#]*\bOMA_NO_LOCAL_CHECKS\b|(^|[\s;&|(])OMA_NO_LOCAL_CHECKS=|env\s+-i\b", re.M)
++setters = re.compile(r"(unset|export|declare|typeset|local|readonly|env\s+-u|env\s+--unset)\b[^\n#]*\bOMA_NO_LOCAL_CHECKS\b|(^|[\s;&|(])OMA_NO_LOCAL_CHECKS=|env\s+(-i|--ignore-environment)\b", re.M)
++# (round 13: the name double-quoted, as the first quoted word after the command: strip() would drop it)
++qsetters = re.compile(r'(unset|export|declare|typeset|local|readonly|env\s+-u|env\s+--unset)\b[^\n#"]*"OMA_NO_LOCAL_CHECKS\b', re.M)
+ def lines(text):   # (comment lines left out)
+     return [l for l in text.splitlines() if not l.lstrip().startswith("#")]
+ def strip(text):   # (double-quoted strings left out too: messages may name the switch)
+@@ -308,6 +310,7 @@ def scan(name, doc):
+                         if step != NOLOCAL_STEP or writes != [NOLOCAL_WRITE] or any("OMA_NO_LOCAL_CHECKS" in l for l in writes):
+                             bad.append(f"{name}: {step[1]}: GITHUB_ENV and a switch in one step: {writes}")
+                     bad.extend(f"{name}: {m.group(0)}" for m in setters.finditer(strip(v)))
++                    bad.extend(f"{name}: {m.group(0)}" for m in qsetters.finditer("\n".join(lines(v))))
+                 walk(v, step)
+         elif isinstance(o, list):
+             for v in o: walk(v, step)
+@@ -322,7 +325,10 @@ caught = [
+     step("true", env={"OMA_NO_LOCAL_CHECKS": "0"}), step("true", env={"SITE_NO_LOCAL_LEAN": "0"}),
+     {"env": {"OMA_NO_LOCAL_CHECKS": 0}, "jobs": {}}, {"jobs": {"j": {"env": {"SITE_NO_LOCAL_LEAN": ""}, "steps": []}}},
+     step("true", env="${{ fromJSON(vars.E) }}"), step("unset OMA_NO_LOCAL_CHECKS"), step("env -u OMA_NO_LOCAL_CHECKS bash x"),
+-    step('export OMA_NO_LOCAL_CHECKS=0'),
++    step('export OMA_NO_LOCAL_CHECKS=0'), step('unset "OMA_NO_LOCAL_CHECKS"'), step("unset 'OMA_NO_LOCAL_CHECKS'"),
++    step('export "OMA_NO_LOCAL_CHECKS=0"'), step('declare -x "OMA_NO_LOCAL_CHECKS=0"'), step('env -u "OMA_NO_LOCAL_CHECKS" bash x'),
++    step("env --unset=OMA_NO_LOCAL_CHECKS bash x"), step("env --unset OMA_NO_LOCAL_CHECKS bash x"),
++    step('env --unset="OMA_NO_LOCAL_CHECKS" bash x'), step("env --ignore-environment bash x"),
+     {"jobs": {"j": {"steps": [{"name": NOLOCAL_STEP[1], "run": NOLOCAL_WRITE + '\necho "OMA_NO_LOCAL_CHECKS=0" >> "$GITHUB_ENV"'}]}}},
+ ]
+ for d in caught:
+@@ -335,10 +341,15 @@ wfs = glob.glob(f"{root}/.github/workflows/*.y*ml") + glob.glob(f"{root}/.github
+ assert len(wfs) > 5, wfs
+ for f in wfs:
+     bad += scan(os.path.basename(f), yaml.safe_load(open(f)))
+-for f in ("batch_pr.sh", "site_batch.sh", "site_batch_remote.sh", "site_lane.sh", "batch_lib.sh"):
++for f in ("batch_pr.sh", "site_batch.sh", "site_batch_remote.sh", "site_lane.sh", "batch_lib.sh", "check.sh", "batch_check.sh"):
+     t = open(f"{root}/tools/{f}").read()
+     bad += [f"{f}: {m.group(0)}" for m in setters.finditer(strip(t))]
+-    if any("GITHUB_ENV" in l for l in lines(t)) and any("OMA_NO_LOCAL_CHECKS" in l for l in lines(t)): bad.append(f"{f}: GITHUB_ENV and OMA_NO_LOCAL_CHECKS")
++    bad += [f"{f}: {m.group(0)}" for m in qsetters.finditer("\n".join(lines(t)))]
++    # (the checkers write other variables to GITHUB_ENV, BV_CHANGED, and refuse on the switch: there, a GITHUB_ENV line
++    # that names it)
++    envl = [l for l in lines(t) if "GITHUB_ENV" in l]
++    if any("OMA_NO_LOCAL_CHECKS" in l for l in envl) or f not in ("check.sh", "batch_check.sh") and envl and any("OMA_NO_LOCAL_CHECKS" in l for l in lines(t)):
++        bad.append(f"{f}: GITHUB_ENV and OMA_NO_LOCAL_CHECKS")
+ assert not bad, bad
+ PY
+ # the lane asked for: site-0 or site-1 alone
+diff --git a/tools/site_batch.sh b/tools/site_batch.sh
+index afe9c46e0..5784d6a43 100644
+--- a/tools/site_batch.sh
++++ b/tools/site_batch.sh
+@@ -18,7 +18,7 @@
+ #                           the ledger refuses for good (unknown problem, bad reduction...) is "refused", never sent again
+ # Needs: REPO, WS (the batch job's checkout of main, with history; this script moves its HEAD), BC (work dir), GH_TOKEN
+ # (the push), a GitHub OIDC token (GitHub Actions' id-token, or SITE_OIDC), and for the Lean check OMA_FC and ELAN_HOME
+-# (as tools/batch_pr.sh). Optional: OMA_SITE (https://lefttosolve.com), SITE_BATCH_MAX (files per claim, 100), LANES
++# (as tools/batch_pr.sh). Optional: OMA_SITE (https://lefttosolve.com), SITE_BATCH_MAX (files per claim, 100; 0: none), LANES
+ # (2), HOLD_HOURS (48), ORDER_MARGIN (1800 s), CHECK (default tools/batch_check.sh), BATCH_PUSH_GAP/BATCH_PUSH_STAMP,
+ # SITE_PUSH_MAX (push attempts per run, 60), SITE_TRANSIENT_TRIES (tries of a push failing with a server or network
+ # error, 3), SITE_PROBE_REF (prefix of the probe's refs, refs/heads/site-batch-probe; "none": no probe), SITE_PROBES
+@@ -67,22 +67,27 @@ queue_api() {  # $1: a JSON object (the action and its fields); prints the answe
+   # where the process list shows them and Linux refuses one longer than 128 KB)
+   # (remote: while a wave lands in the time kept for the checks here, land_until, every call and pause is cut there: none
+   # once it has passed; the renewal loops, started before it is ever set, never are)
+-  local out code=000 t oidc m lu=${land_until:-0} ao="$BC/api.$BASHPID.out"   # (one file per process: the lease renewal calls it meanwhile)
++  # Returns 3, not 1, when it was cut there before its tries were spent: no answer from the site, so its caller must not
++  # read the failure as the site's (land_accepted: the renewal cut is not a lapsed lease).
++  local out code=000 t oidc m cut=0 lu=${land_until:-0} ao="$BC/api.$BASHPID.out"   # (one file per process: the lease renewal calls it meanwhile)
+   for t in 1 2 3; do
+-    m=60; if (( lu > 0 )); then m=$(( lu - $(date +%s) )); (( m > 60 )) && m=60; (( m >= 1 )) || { code="none (the time kept for the checks here)"; break; }; fi
++    m=60; if (( lu > 0 )); then m=$(( lu - $(date +%s) )); (( m > 60 )) && m=60; (( m >= 1 )) || { code="none (the time kept for the checks here)"; cut=1; break; }; fi
+     if oidc=$(token "$(( m < 30 ? m : 30 ))"); then
+       # (the token's own wait spent part of it: the call gets only what is left before land_until)
+-      if (( lu > 0 )); then m=$(( lu - $(date +%s) )); (( m > 60 )) && m=60; (( m >= 1 )) || { code="none (the time kept for the checks here)"; break; }; fi
++      if (( lu > 0 )); then m=$(( lu - $(date +%s) )); (( m > 60 )) && m=60; (( m >= 1 )) || { code="none (the time kept for the checks here)"; cut=1; break; }; fi
+       out=$(OIDC="$oidc" jq -c '. + {oidc: env.OIDC}' <<< "$1" |
+         curl -sS -m "$m" -o "$ao" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary @- "$SITE/api/queue" 2>/dev/null) &&
+         code=$out || code=000
+       [[ $code == 200 ]] && { cat "$ao"; rm -f "$ao"; return 0; }
+       m=$(( 5 * t ))
+     else m=5; fi
+-    (( lu > 0 && $(date +%s) + m >= lu )) && { code="$code, then none (the time kept for the checks here)"; break; }
++    # (its pause would reach land_until: cut there, unless that was the last try: the tries spent, a failure as before)
++    if (( lu > 0 && $(date +%s) + m >= lu )); then
++      (( t < 3 )) && { code="$code, then none (the time kept for the checks here)"; cut=1; }; break
++    fi
+     sleep "$m"
+   done
+-  log "the site's queue answered HTTP $code: $(head -c 200 "$ao" 2>/dev/null)"; rm -f "$ao"; return 1
++  log "the site's queue answered HTTP $code: $(head -c 200 "$ao" 2>/dev/null)"; rm -f "$ao"; return $(( cut ? 3 : 1 ))
+ }
+ if [[ ${1:-} == --release ]]; then
+   [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die "usage: site_batch.sh --release <receipt number>"
+@@ -848,7 +853,16 @@ time_left() { (( deadline == 0 || $(date +%s) + ${1:-0} <= deadline )); }   # $1
+ # never revives a lapsed claim.
+ renew_every=${SITE_RENEW_SECONDS:-600}; [[ $renew_every =~ ^[0-9]{1,6}$ ]] || renew_every=600
+ renew_every=$(( 10#$renew_every < 60 ? 60 : 10#$renew_every > 1800 ? 1800 : 10#$renew_every ))
+-kill_tree() { local c; for c in $(ps -o pid= --ppid "$1" 2>/dev/null); do kill_tree "$c"; done; kill "$1" 2>/dev/null; }
++kill_tree() {  # $1 and every process under it: TERM to all, then KILL to those still there after up to 2 s
++  local all=() todo=("$1") p c k
++  while (( ${#todo[@]} )); do
++    p=${todo[0]}; todo=("${todo[@]:1}"); all+=("$p")
++    for c in $(ps -o pid= --ppid "$p" 2>/dev/null); do todo+=("$c"); done
++  done
++  kill "${all[@]}" 2>/dev/null
++  for (( k = 0; k < 20; k++ )); do kill -0 "${all[@]}" 2>/dev/null || return 0; command sleep 0.1; done
++  kill -KILL "${all[@]}" 2>/dev/null; return 0
++}
+ renewal_stop() {
+   local p k
+   : > "$BC/renewal.stop" 2>/dev/null
+@@ -933,6 +947,8 @@ if (( NOLOCAL )) && { (( ! REMOTE )) || [[ ${SITE_REMOTE_ACCEPT:-check} != land
+   exit 9
+ fi
+ claim_n=${SITE_BATCH_MAX:-100}; LOCAL_ONLY=0
++# (0: claim nothing. The site reads a claim's n of 0 as its default, 100, so n 0 is never sent)
++if [[ $claim_n =~ ^0+$ ]]; then log "SITE_BATCH_MAX=0: nothing claimed"; exit 0; fi
+ if (( REMOTE )); then
+   source "$ROOT/tools/site_batch_remote.sh" || die "cannot load tools/site_batch_remote.sh"
+   # (the server batches' leases are renewed at least every lease_s / 3, the site's claim still every renew_every)
+@@ -1889,8 +1905,11 @@ if (( has_accepted )); then
+       log "push gap: landing in ${w}s"; gap_waits=$(( gap_waits + 1 )); sleep "$w"; continue
+     fi
+     # only what this claim still holds may land (a lapsed lease: another job may have it now)
+-    held=$(queue_api "$(jq -nc --arg c "$CLAIM" '{action: "renew", claim: $c}')" | jq -r '.held[]?' 2>/dev/null) || held=""
+-    if [[ -z $held ]] && lu_over; then lu_stop "the site's renewal cut"; return 0; fi
++    # (a renewal cut at land_until, queue_api 3, says nothing of the lease: the wave stops as at every cut step, and the
++    # files land after the checks here, renewed again then; a lapse is the site's answer, or its failure after every try)
++    rq=0; rans=$(queue_api "$(jq -nc --arg c "$CLAIM" '{action: "renew", claim: $c}')") || rq=$?
++    held=""; (( rq )) || held=$(jq -r '.held[]?' <<< "$rans" 2>/dev/null) || held=""
++    if [[ -z $held ]] && { (( rq == 3 )) || lu_over; }; then lu_stop "the site's renewal cut"; return 0; fi
+     if [[ -z $held ]]; then log "the claim holds nothing any more (its lease lapsed): nothing lands"; lapsed=1; break; fi
+     for (( i = 0; i < N; i++ )); do
+       if [[ ${VERDICT[$i]} == accepted && -z ${LANDED_AT[$i]:-} ]] && ! grep -qx "${SEQ[$i]}" <<< "$held"; then

@@ -26,7 +26,8 @@
 # kept on deferrals of files that still need a check with Lean on a runner; a short retry once the site routes them;
 # leading zeros in numbers from the environment; exit 7 for a claim without counts under SITE_NO_LOCAL_LEAN. Round 13
 # (85-87): a slow read of the review flags never runs a wave past the time kept; the files that must be checked here
-# (and their prerequisites) first; the stored needsLocal kept on a deferral of a file not checked.
+# (and their prerequisites) first; the stored needsLocal kept on a deferral of a file not checked. Round 13,
+# Antigravity (88): a renewal cut at the time kept is not a lapse; a real lapse still is.
 # Without SITE_REMOTE_WAVES nothing changes: tests/test_site_batch.sh. Run: bash tests/test_site_batch_remote.sh
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -1358,5 +1359,29 @@ jq 'map(. + {needsLocal: true})' "$MOCK_SITE/claim.json" > "$MOCK_SITE/claim_loc
 LEANFAST_URL=http://127.0.0.1:9 SITE_REMOTE_ACCEPT=land run || fail "needsLocal, checked: exit $RC: $(tail -3 "$fx/err")"
 [[ $(reported 874) == landed* && $(reported 873) == "defer the checker gave no verdict"* && $(flags 873) == runnerFault && $(nl 873) == 0 && $(local_checks) == 2 ]] ||
   fail "needsLocal, checked: $(reported 873) [$(flags 873)] needsLocal $(nl 873), $(reported 874), local $(local_checks)"
+
+# 88. (round 13, Antigravity 1) A renewal cut at the time kept for the checks here is not a lapsed lease: the wave
+# waits a push gap up to 10 s before the wait's end (land_until), and its renewal then gets 503 (twice): queue_api stops
+# before land_until (its next pause would pass it), the wave stops there as at every cut step, the capped file is
+# checked here, and both land after it. Before: the empty renewal was read as a lapse (no checks here, the proof given
+# back, its batch cancelled). (b) A real lapse (the site answers that the claim holds nothing) is still one.
+setup
+printf '%s\n' "881 proofs/s2.lean alice p-s2" "882 statements/e9.lean erin fine-e9" | claim; runf 882 3
+t0=$(date +%s); echo "$t0" > "$fx/stamp"; echo "$(( t0 + 50 )) $(( t0 + 70 ))" > "$MOCK_SITE/renew503"
+SITE_DEADLINE=$(( t0 + 150 )) SITE_CHECK_MAX=20 SITE_REMOTE_TRY_TIMEOUT=60 SITE_REMOTE_TAIL=5 BATCH_WAVE_SECONDS=2 \
+  BATCH_PUSH_GAP=60 BATCH_PUSH_STAMP="$fx/stamp" SITE_REMOTE_ACCEPT=land run || fail "renewal cut: $(tail -5 "$fx/err")"
+[[ $(reported 882) == landed* && $(reported 881) == landed* && $(cat "$fx/calls" 2>/dev/null) == statements/e9.lean ]] ||
+  fail "renewal cut: $(reported 882) / $(reported 881), local $(cat "$fx/calls" 2>/dev/null): $(grep -E 'wave|kept|lapse|queue' "$fx/err" | tail -5)"
+grep -q "wave: the site's renewal cut: the time left is kept for the checks here: the rest lands after them" "$fx/err" ||
+  fail "renewal cut: the wave did not stop at the cut: $(grep -E 'wave|lapse|queue' "$fx/err" | tail -4)"
+! grep -q "its lease lapsed\|the claim's landing stopped" "$fx/err" || fail "renewal cut: taken for a lapse"
+(( $(grep -c . "$MOCK_SITE/renew503.log" 2>/dev/null || echo 0) >= 2 )) || fail "renewal cut: the wave's renewal never answered 503"
+(( $(site_commits) == 1 )) || fail "renewal cut: $(site_commits) landing commits (want 1, after the checks here)"
+setup
+printf '%s\n' "883 proofs/s2.lean alice p-s2" "884 statements/e8.lean erin fine-e8" | claim; runf 884 3; : > "$MOCK_SITE/lapsed"
+SITE_DEADLINE=$(( $(date +%s) + 150 )) SITE_CHECK_MAX=20 SITE_REMOTE_TRY_TIMEOUT=60 SITE_REMOTE_TAIL=5 BATCH_WAVE_SECONDS=2 \
+  SITE_REMOTE_ACCEPT=land run || fail "real lapse: $(tail -5 "$fx/err")"
+grep -q "the claim holds nothing any more (its lease lapsed): nothing lands" "$fx/err" && [[ $(local_checks) == 0 && $(site_commits) == 0 ]] ||
+  fail "real lapse: local $(local_checks), $(site_commits) commits: $(grep -E 'wave|lapse' "$fx/err" | tail -3)"
 
 if (( FAILS == 0 )); then echo "site batch remote: all checks passed"; else echo "site batch remote: $FAILS FAILED"; exit 1; fi
