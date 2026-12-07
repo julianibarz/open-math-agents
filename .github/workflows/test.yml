@@ -184,15 +184,23 @@ jobs:
       - name: Report which step failed
         if: failure()
         run: echo "::error title=failed steps::team=${{ steps.team.outcome }} badges=${{ steps.badges.outcome }} d1sync=${{ steps.d1sync.outcome }} physics=${{ steps.physics.outcome }} auth=${{ steps.auth.outcome }} build=${{ steps.build.outcome }} browser=${{ steps.browser.outcome }} sweep=${{ steps.sweep.outcome }}"
-  # The site's claims on the remote checking server: about 31 minutes on its own (many cases wait for the mock server's
-  # timings), so in a job of its own, alongside the three jobs above rather than inside one of their 30 minutes. Same triggers.
+  # The site's claims on the remote checking server: about 34 minutes serially (many cases wait for the mock server's
+  # timings), so in three shards of about 11-12 minutes each, alongside the three jobs above. REMOTE_SHARD=i/3 deals the
+  # cases by their measured times (case_secs in the test; REMOTE_SHARD=list/3 lists them); each shard first checks that
+  # the three together cover every case and check exactly once. Same triggers.
   site-remote:
-    name: test (site claims on the remote checking server)
+    name: test (site claims on the remote checking server, shard ${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: The site's claims on the remote checking server (tools/site_batch_remote.sh, tools/leanfast.py, mock server)
         run: bash tests/test_site_batch_remote.sh   # (tests/test_leanfast_sign.py: in the merger job)
+        env:
+          REMOTE_SHARD: ${{ matrix.shard }}/3
