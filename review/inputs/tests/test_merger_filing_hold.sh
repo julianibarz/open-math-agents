@@ -29,7 +29,7 @@ esac
 SH
 export MARK="$ROOT/runs"; : > "$MARK"
 sha=$(printf '%040x' 7)
-runs() { wc -l < "$MARK"; }
+runs() { wc -l < "$MARK" | tr -d " "; }
 case_run() {
   mkdir -p "$ROOT/batch/$1"; echo 7 > "$ROOT/batch/$1/pr.txt"; echo '{"verdict":"accepted"}' > "$ROOT/batch/$1/verdict.json"
   touch "$ROOT/done/$1.3"

@@ -286,7 +286,7 @@ class FilingOrderUnit(unittest.TestCase):
         (self.f.work / "fixture.json").write_text(json.dumps({"prs": {"10": d10, "11": d11}, "pages": {}}))
         filed = lambda n, h: subprocess.run([sys.executable, "-I", TOOL, "filed", "example/test", str(n), h],
                                             capture_output=True, text=True, env=self.f.env())
-        self.assertEqual((filed(10, H(11)).stdout.strip(), filed(11, H(12)).stdout.strip()), (iso(T0 - 300), "now"))
+        self.assertEqual((filed(10, H(11)).stdout.strip(), filed(11, H(12)).stdout.strip()), (iso(T0 - 300), f"now {iso(T0 - 90000)}"))
         self.assertEqual(filed(10, H(10)).returncode, 1)   # not at that head on GitHub: no time
 
     def test_two_pull_requests_on_one_head(self):
@@ -294,6 +294,18 @@ class FilingOrderUnit(unittest.TestCase):
         o = self.f.open()["prs"]
         self.assertEqual((o["10"]["by"], o["20"]["by"]), ("bob", "alice"))
         self.assertEqual(self.f.decision(P9, "alice", 20, H(10), T0 + 60)[0].split()[:2], ["earlier", "10"])
+
+    def test_retargeted_away_and_back_reads_its_files_again(self):
+        self.f.refresh([details(10, "bob", H(10), T0 - 90000, files=("proofs/mo-1.lean",)), details(20, "alice", H(20), T0 - 600)],
+                       listed=[(10, H(10), T0 - 90000, "main", "u1"), (20, H(20), T0 - 600)])
+        # retargeted to dev: out; then back to main, its files now (against main) include mo-9
+        self.f.refresh([details(10, "bob", H(10), T0 - 90000, base="dev", retarget=T0 - 400), details(20, "alice", H(20), T0 - 600)],
+                       end=T0 + 900, listed=[(10, H(10), T0 - 90000, "dev", "u2"), (20, H(20), T0 - 600)])
+        self.assertTrue(self.f.open()["prs"]["10"]["out"])
+        self.f.refresh([details(10, "bob", H(10), T0 - 90000, retarget=T0 - 700, files=(P9,)), details(20, "alice", H(20), T0 - 600)],
+                       end=T0 + 1800, listed=[(10, H(10), T0 - 90000, "main", "u3"), (20, H(20), T0 - 600)])
+        self.assertEqual(self.f.open()["prs"]["10"]["files"], [P9])
+        self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 1860)[0].split()[:2], ["earlier", "10"])
 
     def test_reopened_retargeted_or_retitled_after_it_was_read(self):
         bob = details(10, "bob", H(10), T0 - 90000, base="dev")
@@ -313,6 +325,12 @@ class FilingOrderUnit(unittest.TestCase):
         self.f.refresh([bob, alice2], end=T0 + 1800, listed=[(10, H(10), T0 - 90000, "main", "u2"), (20, H(20), T0 - 600, "main", "u3")])
         self.assertEqual(self.f.open()["prs"]["20"]["filed"], T0 + 1000)
         self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 1860)[0].split()[:2], ["earlier", "10"])
+        # updated again but the read fails: unknown until read (not its old place)
+        self.f.refresh([bob, alice2], end=T0 + 2000, fail=True,
+                       listed=[(10, H(10), T0 - 90000, "main", "u4"), (20, H(20), T0 - 600, "main", "u3")])
+        self.assertIsNone(self.f.open()["prs"]["10"]["files"])
+        self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 2060)[0].split()[0], "unknown")
+        self.f.refresh([bob, alice2], end=T0 + 2100, listed=[(10, H(10), T0 - 90000, "main", "u2"), (20, H(20), T0 - 600, "main", "u3")])
         # nothing updated: nothing read
         calls = self.f.gql_calls()
         self.f.refresh([bob, alice2], end=T0 + 2700, listed=[(10, H(10), T0 - 90000, "main", "u2"), (20, H(20), T0 - 600, "main", "u3")])
@@ -323,6 +341,8 @@ class FilingOrderUnit(unittest.TestCase):
         self.f.refresh([details(10, "bob", H(10), T0 - 9000, files=many, more=(P9,)), details(20, "alice", H(20), T0 - 600)])
         self.assertEqual(self.f.gql_calls(), 1)
         self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 60), ["clear"])
+        out = json.loads(subprocess.check_output([sys.executable, "-I", TOOL, "since", self.f.root], text=True))
+        self.assertEqual(out["10"], {"x": 1})   # the site's view=earliest does not match it by its title either
         # retitled [batch] later: its files are read then
         self.f.refresh([details(10, "bob", H(10), T0 - 9000, title="[batch] 101", files=many, more=(P9,)),
                         details(20, "alice", H(20), T0 - 600)], end=T0 + 900,
