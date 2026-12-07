@@ -387,10 +387,10 @@ index 3a914d36c..a887c4cb1 100755
  printf '7 Alice\n9 Bob\n' > "$fx/search.txt"
 diff --git a/tests/test_filing_order.py b/tests/test_filing_order.py
 new file mode 100644
-index 000000000..8cbe29cce
+index 000000000..496ab8310
 --- /dev/null
 +++ b/tests/test_filing_order.py
-@@ -0,0 +1,607 @@
+@@ -0,0 +1,620 @@
 +"""Filing order (tools/filing_order.py, tools/verdict_one.sh): an accepted single-file pull request waits while an
 +earlier open pull request or batch from another author has the same file at its head (issue #219053: fresh pull
 +requests that checked quickly were merged ahead of earlier submissions still waiting, and took the first solve).
@@ -440,6 +440,10 @@ index 000000000..8cbe29cce
 +errors = [{"type": "NOT_FOUND", "path": ["repository", k]} for k, v in data["repository"].items() if v is None]
 +if os.environ.get("GH_INTERNAL") and errors:   # the nulls are not NOT_FOUND but a server error
 +    errors = [{"type": "INTERNAL", "path": e["path"]} for e in errors]
++nested = os.environ.get("GH_NESTED")   # an error inside one answer: its reopenings not returned
++if nested and "$c:" not in q and isinstance(data["repository"].get(f"p{nested}"), dict):
++    data["repository"][f"p{nested}"] = {**data["repository"][f"p{nested}"], "reopens": {"nodes": None}}
++    errors.append({"type": "INTERNAL", "path": ["repository", f"p{nested}", "reopens", "nodes"]})
 +print(json.dumps({"data": data, **({"errors": errors} if errors else {})}))
 +'''
 +
@@ -694,6 +698,15 @@ index 000000000..8cbe29cce
 +        self.assertEqual(out["10"], {})   # warming up: matched by its title on the site, as before; no wait
 +        self.f.refresh([details(20, "alice", H(20), T0 - 600)], end=T0 + 900, listed=listed)   # #10 NOT_FOUND: deleted
 +        self.assertTrue(self.f.open()["ready"])
++
++    def test_an_error_inside_one_answer_is_not_kept(self):
++        prs = [details(10, "bob", H(10), T0 - 90000, reopen=T0 - 100), details(20, "alice", H(20), T0 - 600)]
++        self.f.refresh(prs, env={"GH_NESTED": "10"})
++        o = self.f.open()
++        self.assertEqual((o["ready"], o["prs"]["10"]["files"], o["prs"]["20"]["by"]), (False, None, "alice"))
++        self.f.refresh(prs, end=T0 + 900)   # a healthy listing reads it whole: filed at its reopening, after #20
++        self.assertEqual(self.f.open()["prs"]["10"]["filed"], T0 - 100)
++        self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 960), ["clear"])
 +
 +    def test_switched_off_and_on_warms_up_again(self):
 +        self.f.refresh([details(10, "bob", H(10), T0 - 9000)])
@@ -1238,10 +1251,10 @@ index 5cc03afcc..9f63c71c6 100644
      fi
 diff --git a/tools/filing_order.py b/tools/filing_order.py
 new file mode 100644
-index 000000000..d97c2cf7c
+index 000000000..2c27bf3f1
 --- /dev/null
 +++ b/tools/filing_order.py
-@@ -0,0 +1,545 @@
+@@ -0,0 +1,555 @@
 +"""Filing order: an earlier open submission of the same file, from another author, goes first, in every lane.
 +
 +The batch job (tools/batch_pr.sh) and the site's lanes (tools/site_batch.sh) already let an earlier open pull request,
@@ -1369,9 +1382,17 @@ index 000000000..d97c2cf7c
 +        if not (partial and isinstance(data, dict)):
 +            raise RuntimeError("GitHub GraphQL errors")
 +        # (a partial answer: only a pull request not found is an expected gap; anything else is a failed read)
-+        data = {**data, "_other_errors": any(not (isinstance(e, dict) and e.get("type") == "NOT_FOUND" and
-+                                                  len(e.get("path") or []) == 2 and e["path"][0] == "repository")
-+                                             for e in d["errors"])}
++        # an error inside one pull request's answer (any field) makes that answer unusable: its alias is "bad"; an
++        # error with no such path, a failed read of everything
++        bad, other = set(), False
++        for e in d["errors"]:
++            path = e.get("path") if isinstance(e, dict) else None
++            if e.get("type") == "NOT_FOUND" and isinstance(path, list) and len(path) == 2 and path[0] == "repository":
++                continue
++            if isinstance(path, list) and len(path) >= 2 and path[0] == "repository" and isinstance(path[1], str):
++                bad.add(path[1])
++            other = True
++        data = {**data, "_other_errors": other, "_bad": sorted(bad)}
 +    elif p.returncode != 0 or not isinstance(data, dict):
 +        raise RuntimeError(f"GitHub GraphQL failed: {p.stderr.strip()[:200]}")
 +    return data
@@ -1478,7 +1499,9 @@ index 000000000..d97c2cf7c
 +            if not isinstance(repo_d, dict):
 +                raise RuntimeError("GitHub GraphQL answered without the repository")
 +            if d.get("_other_errors"):
-+                budget["stopped"] = True   # (what came back is used; the rest is read again, and warm-up goes on)
++                budget["stopped"] = True   # (what came back whole is used; the rest is read again, and warm-up goes on)
++            for alias in d.get("_bad") or ():
++                repo_d.pop(alias, None)   # (an answer with an error inside: not kept, read again at the next listing)
 +        except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
 +            print(f"filing order: {e}", file=sys.stderr)
 +            budget["stopped"] = True

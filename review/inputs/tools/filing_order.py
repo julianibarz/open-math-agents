@@ -125,9 +125,17 @@ def gh_graphql(query, timeout=120, partial=False, **variables):
         if not (partial and isinstance(data, dict)):
             raise RuntimeError("GitHub GraphQL errors")
         # (a partial answer: only a pull request not found is an expected gap; anything else is a failed read)
-        data = {**data, "_other_errors": any(not (isinstance(e, dict) and e.get("type") == "NOT_FOUND" and
-                                                  len(e.get("path") or []) == 2 and e["path"][0] == "repository")
-                                             for e in d["errors"])}
+        # an error inside one pull request's answer (any field) makes that answer unusable: its alias is "bad"; an
+        # error with no such path, a failed read of everything
+        bad, other = set(), False
+        for e in d["errors"]:
+            path = e.get("path") if isinstance(e, dict) else None
+            if e.get("type") == "NOT_FOUND" and isinstance(path, list) and len(path) == 2 and path[0] == "repository":
+                continue
+            if isinstance(path, list) and len(path) >= 2 and path[0] == "repository" and isinstance(path[1], str):
+                bad.add(path[1])
+            other = True
+        data = {**data, "_other_errors": other, "_bad": sorted(bad)}
     elif p.returncode != 0 or not isinstance(data, dict):
         raise RuntimeError(f"GitHub GraphQL failed: {p.stderr.strip()[:200]}")
     return data
@@ -234,7 +242,9 @@ def read_details(repo, numbers, deadline, files, budget):
             if not isinstance(repo_d, dict):
                 raise RuntimeError("GitHub GraphQL answered without the repository")
             if d.get("_other_errors"):
-                budget["stopped"] = True   # (what came back is used; the rest is read again, and warm-up goes on)
+                budget["stopped"] = True   # (what came back whole is used; the rest is read again, and warm-up goes on)
+            for alias in d.get("_bad") or ():
+                repo_d.pop(alias, None)   # (an answer with an error inside: not kept, read again at the next listing)
         except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
             print(f"filing order: {e}", file=sys.stderr)
             budget["stopped"] = True
