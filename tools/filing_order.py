@@ -17,9 +17,15 @@ site's list (the merger publishes it with the head it is for).
 So a placeholder opened early and pushed later with someone else's proof does not keep its early place, and neither
 does a pull request closed and reopened, or retargeted to main.
 
-FILES of a pull request: GitHub's list of the submission files it changes (up to 3,000), read once for each pull request
-and head. Never its title or description. A pull request not titled [batch] with more than one file cannot be merged as
-a submission (verdict_one.sh): its files are not read and it holds nothing. What may change without a new head (title,
+FILES of a pull request: GitHub's list of the files it changes (up to 3,000), read once for each pull request and head,
+keeping those that can land (new submission files, changed proofs: as batch_pr.sh). Never its title or description. A
+pull request not titled [batch] with more than one file, or a [batch] with more than BATCH_MAX (200), cannot land any
+(verdict_one.sh, batch_pr.sh): its files are not read and it holds nothing.
+
+WARM-UP: switched on over many open pull requests none of which is read yet, the unread ones hold nothing until a
+listing ends with all of them read (filing/ready); known earlier submissions hold from the start. Reads go batches
+first, then oldest first, at most OMA_FILING_POINTS GraphQL points a refresh (1,000) and never below
+OMA_FILING_MIN_BUDGET points left (2,000, more than the merger's own listing needs). What may change without a new head (title,
 base, reopening, retargeting) is read again whenever the listing shows the pull request updated.
 
 Commands:
@@ -72,8 +78,11 @@ LIFE = """number headRefOid baseRefName title createdAt author{login __typename}
   pushes: timelineItems(itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT], last:1){totalCount nodes{... on HeadRefForcePushedEvent{createdAt afterCommit{oid}}}}
   reopens: timelineItems(itemTypes:[REOPENED_EVENT], last:1){nodes{... on ReopenedEvent{createdAt}}}
   retargets: timelineItems(itemTypes:[BASE_REF_CHANGED_EVENT], last:1){nodes{... on BaseRefChangedEvent{createdAt}}}"""
-DETAILS = LIFE + "\n  files(first:100){totalCount nodes{path} pageInfo{hasNextPage endCursor}}"
-LOW_BUDGET = 500   # GraphQL points left: below, no more reads until the next listing (as pending_index.py's 120)
+# (first page of 30 files: most pull requests have one, and a page of 100 costs about three times the points)
+DETAILS = LIFE + "\n  files(first:30){totalCount nodes{path changeType} pageInfo{hasNextPage endCursor}}"
+# GraphQL points: below OMA_FILING_MIN_BUDGET left (2,000: more than the merger's own listing of every open pull
+# request needs, one point a page of 100), or past OMA_FILING_POINTS spent in one refresh (1,000: about 4,000 an
+# hour), no more reads until the next listing
 
 
 def iso(t):
@@ -141,14 +150,24 @@ def floor_time(pr):
     return max(t)
 
 
+def landable(node):
+    """A file that can land as a submission: a new file under proofs/, reductions/ or statements/ (a rename's or copy's
+    new path is one too: the batch job diffs without renames), or a changed proof (a shorter one); as batch_pr.sh."""
+    path, change = node.get("path") or "", node.get("changeType") or ""
+    return bool(PATH_RE.fullmatch(path)) and (change in ("ADDED", "RENAMED", "COPIED") or
+                                              (change in ("MODIFIED", "CHANGED") and path.startswith("proofs/")))
+
+
 def all_files(repo, number, pr, deadline, budget):
-    """The pull request's submission files (proofs/, reductions/, statements/), every page (GitHub lists at most 3,000),
-    or None when it cannot be merged as a submission anyway: a pull request not titled [batch] with more than one
-    file (verdict_one.sh merges single files only), so its many files are not read."""
+    """The pull request's files that can land (landable), every page (GitHub lists at most 3,000), or None when it
+    cannot land any as a submission anyway: a pull request not titled [batch] with more than one file (verdict_one.sh
+    merges single files only), or a [batch] with more than the batch job's BATCH_MAX files (200: it lands none of
+    them); so its many files are not read, and it holds nothing."""
     files = pr["files"]
-    if not BATCH_TITLE.match(pr.get("title") or "") and files["totalCount"] > 1:
+    batch = bool(BATCH_TITLE.match(pr.get("title") or ""))
+    if files["totalCount"] > (env_int("BATCH_MAX", 200) if batch else 1):
         return None
-    out = [n["path"] for n in files["nodes"]]
+    out = [n for n in files["nodes"]]
     page = files["pageInfo"]
     owner, name = repo.split("/", 1)
     while page["hasNextPage"]:
@@ -158,28 +177,35 @@ def all_files(repo, number, pr, deadline, budget):
         if budget["low"]:
             raise RuntimeError("GraphQL budget low: its files are read at the next listing")
         q = ("query($o:String!,$r:String!,$n:Int!,$c:String!){repository(owner:$o,name:$r){pullRequest(number:$n){"
-             "headRefOid files(first:100,after:$c){nodes{path} pageInfo{hasNextPage endCursor}}}}}")
-        q = q.replace("){repository", "){rateLimit{remaining} repository", 1)
+             "headRefOid files(first:100,after:$c){nodes{path changeType} pageInfo{hasNextPage endCursor}}}}}")
+        q = q.replace("){repository", "){rateLimit{remaining cost} repository", 1)
         d = gh_graphql(q, timeout=int(left), o=owner, r=name, n=number, c=page["endCursor"])
         note_budget(budget, d)
         d = d["repository"]["pullRequest"]
         if d["headRefOid"] != pr["headRefOid"]:
             raise RuntimeError("head moved while its files were read")
-        out += [n["path"] for n in d["files"]["nodes"]]
+        out += d["files"]["nodes"]
         page = d["files"]["pageInfo"]
-    return [f for f in out if PATH_RE.fullmatch(f)]
+    return [n["path"] for n in out if landable(n)]
 
 
 def note_budget(budget, d):
-    remaining = (d.get("rateLimit") or {}).get("remaining") if isinstance(d, dict) else None
-    if isinstance(remaining, int) and remaining < LOW_BUDGET and not budget["low"]:
+    rl = (d.get("rateLimit") or {}) if isinstance(d, dict) else {}
+    remaining, cost = rl.get("remaining"), rl.get("cost")
+    budget["spent"] += cost if isinstance(cost, int) else 1
+    why = None
+    if isinstance(remaining, int) and remaining < env_int("OMA_FILING_MIN_BUDGET", 2000):
+        why = f"GraphQL budget low ({remaining} left)"
+    elif budget["spent"] >= env_int("OMA_FILING_POINTS", 1000):
+        why = f"{budget['spent']} GraphQL points spent in this refresh"
+    if why and not budget["low"]:
         budget["low"] = True
-        print(f"filing order: GraphQL budget low ({remaining} left): the rest is read at the next listing", file=sys.stderr)
+        print(f"filing order: {why}: the rest is read at the next listing", file=sys.stderr)
 
 
 def read_details(repo, numbers, deadline, files, budget):
     """number -> GraphQL details (files: with every submission file), for as many as fit before the deadline and the
-    GraphQL budget (LOW_BUDGET points left, or the merger's budget_low file: stop until the next listing). A pull
+    GraphQL budget (OMA_FILING_MIN_BUDGET points left, OMA_FILING_POINTS spent, or the merger's budget_low file: stop until the next listing). A pull
     request that does not come back (deleted since the listing) or does not read is left out: read at the next one."""
     owner, name = repo.split("/", 1)
     out = {}
@@ -188,7 +214,7 @@ def read_details(repo, numbers, deadline, files, budget):
         if left < 5 or budget["low"] or budget["file"].exists():
             break
         part = numbers[i:i + 30]
-        q = "query($o:String!,$r:String!){rateLimit{remaining} repository(owner:$o,name:$r){%s}}" % " ".join(
+        q = "query($o:String!,$r:String!){rateLimit{remaining cost} repository(owner:$o,name:$r){%s}}" % " ".join(
             f"p{n}: pullRequest(number:{n}){{{DETAILS if files else LIFE}}}" for n in part)
         try:
             d = gh_graphql(q, timeout=int(left), partial=True, o=owner, r=name)
@@ -277,16 +303,18 @@ def refresh(root, open_all, start, end):
                 continue
             n, head, created = row.get("number"), row.get("head"), unix(row.get("created_at"))
             if type(n) is int and isinstance(head, str) and HEAD_RE.fullmatch(head) and created is not None:
-                listed[n] = (head, created, row.get("base"), row.get("updated_at"))
+                listed[n] = (head, created, row.get("base"), row.get("updated_at"), str(row.get("title") or ""))
     key = lambda n: f"{n}:{listed[n][0]}"
     deadline = time.time() + env_int("OMA_FILING_READ_SECONDS", 240)
-    budget = {"low": False, "file": root / "budget_low"}
+    budget = {"low": False, "file": root / "budget_low", "spent": 0}
     into_main = lambda n: listed[n][2] in (None, "main")   # (the listing's base: older listings do not say)
     # heads not read yet (into main): everything, files included; heads read before whose pull request changed since
     # (its updatedAt in the listing moved: a reopening, retargeting, new title): what may change without a new head,
     # and everything again when its base changed (its files are against the new base) or it is now titled [batch]
     # with files not read (many files, not a batch then)
-    want = sorted(n for n in listed if key(n) not in recs and into_main(n))
+    # (batches first: a batch whose head has no server time needs its own row read; then oldest first, as verdicts go)
+    want = sorted((n for n in listed if key(n) not in recs and into_main(n)),
+                  key=lambda n: (not BATCH_TITLE.match(listed[n][4]), n))
     again = sorted(n for n in listed if key(n) in recs and listed[n][3] and recs[key(n)].get("updated") != listed[n][3])
     got = read_details(repo, want, deadline, True, budget)
     reread = []
@@ -310,7 +338,7 @@ def refresh(root, open_all, start, end):
     rejected = rejected_heads(root)
     old_prs = old.get("prs") if isinstance(old, dict) and isinstance(old.get("prs"), dict) else {}
     prs, new_seen = {}, {}
-    for n, (head, created, base, _) in listed.items():   # (_: updated_at in the listing)
+    for n, (head, created, base, _, _t) in listed.items():   # (_: updated_at in the listing)
         first = seen.get((n, head), end)   # first sighting: the end of the listing that first showed it
         if base in (None, "main"):
             new_seen[(n, head)] = first   # (not while into another branch: retargeted to main later, first seen then)
@@ -342,20 +370,30 @@ def refresh(root, open_all, start, end):
     write_whole(fdir / "heads.json", json.dumps(recs, separators=(",", ":")))
     write_whole(fdir / "seen.tsv", "".join(f"{n}\t{h}\t{t}\n" for (n, h), t in sorted(new_seen.items())))
     started = old.get("started") if isinstance(old, dict) and isinstance(old.get("started"), int) else start
-    write_whole(fdir / "open.json", json.dumps({"asof": start, "end": end, "started": started, "prs": prs},
+    # WARM-UP: until a listing ends with every open pull request into main read, unread ones hold nothing (no wait, no
+    # "unresolved" for the other lanes), so switching on over tens of thousands of open pull requests pauses nothing;
+    # known earlier submissions hold from the start. Once all are read: ready, for good (open.json, and filing/ready).
+    unread = sum(1 for v in prs.values() if v["files"] is None and not v.get("out"))
+    was_ready = bool(old.get("ready")) if isinstance(old, dict) else False
+    ready = was_ready or (fdir / "ready").exists() or unread == 0
+    if ready and not (fdir / "ready").exists():
+        write_whole(fdir / "ready", f"{end}\n")
+        print(f"filing order: every open pull request read: warm-up over, unread pull requests now hold")
+    write_whole(fdir / "open.json", json.dumps({"asof": start, "end": end, "started": started, "ready": ready, "prs": prs},
                                                separators=(",", ":")))
     write_whole(fdir / "listed", f"{end}\n")   # (merger_loop.sh filing_held: a listing since a hold releases it)
-    unread = sum(1 for v in prs.values() if v["files"] is None and not v.get("out"))
     print(f"filing order: {len(prs)} open pull requests, {len(got)} heads read now, {len(again)} changed, {unread} not "
-          f"read yet; listing {iso(start)} to {iso(end)}")
+          f"read yet{'' if ready else ' (warming up: they hold nothing yet)'}, {budget['spent']} GraphQL points; "
+          f"listing {iso(start)} to {iso(end)}")
 
 
 def since(root):
     now, stale_go = int(time.time()), env_int("OMA_FILING_STALE_GO", 7200)
     try:
-        prs = json.loads((Path(root) / "filing/open.json").read_text())["prs"]
+        data = json.loads((Path(root) / "filing/open.json").read_text())
+        prs, ready = data["prs"], bool(data.get("ready"))
     except (OSError, ValueError, KeyError, TypeError):
-        prs = {}
+        prs, ready = {}, False
     out = {}
     for k, v in prs.items():
         if not isinstance(v, dict):
@@ -365,7 +403,8 @@ def since(root):
         elif not isinstance(v.get("filed"), int):
             # not read yet: its files are unknown (view=earliest lists it as unresolved, the batch job waits for it),
             # for at most OMA_FILING_STALE_GO after its first sighting, as check() (then matched by its title only)
-            out[k] = {"u": 1} if now - int(v.get("unread", v.get("seen", now))) <= stale_go else {}
+            # (warming up: none; they hold nothing yet)
+            out[k] = {"u": 1} if ready and now - int(v.get("unread", v.get("seen", now))) <= stale_go else {}
         else:
             files = v.get("files") or []
             if not v.get("batch") and len(files) != 1:
@@ -388,7 +427,7 @@ def check(fdir, path, author, pr, head, now=None):
         return [f"filed {iso(now)}", "unknown bad arguments"]
     try:
         data = json.loads((fdir / "open.json").read_text())
-        asof, prs = int(data["asof"]), data["prs"]
+        asof, prs, ready = int(data["asof"]), data["prs"], bool(data.get("ready"))
         if not isinstance(prs, dict):
             raise ValueError
     except (OSError, ValueError, KeyError, TypeError):
@@ -404,10 +443,11 @@ def check(fdir, path, author, pr, head, now=None):
     mine = isinstance(me, dict) and me.get("head") == head
     if mine and isinstance(me.get("filed"), int):
         filed = me["filed"]
-    elif mine and now - int(me.get("unread", me.get("seen", now))) > stale_go:
+    elif mine and (not ready or now - int(me.get("unread", me.get("seen", now))) > stale_go):
         # listed for hours but not read (or not read again since it changed): then (an upper bound) stands
         filed = max(int(me.get("seen", now)), int(me.get("unread", 0)))
-        notes.append(f"late this head has not been read since {iso(filed)}: taken as filed then")
+        notes.append(f"late this head has not been read since {iso(filed)}: taken as filed then" if ready else
+                     f"late warming up, this head is not read yet: taken as filed {iso(filed)}")
     elif not mine and late:
         filed = now
         notes.append(f"late this head is not in the listings (last {iso(asof)}): taken as filed now")
@@ -415,16 +455,15 @@ def check(fdir, path, author, pr, head, now=None):
         what = "read" if mine else "listed and read"
         return [f"filed {iso(now)}", f"unknown this head is not {what} yet (last listing {iso(asof)})"]
     me_by = author.lower()
-    earlier, unknown = [], []
+    earlier, unknown, late_unread = [], [], []
     for k, o in prs.items():
         if k == pr or not k.isdigit() or not isinstance(o, dict) or o.get("rejected") or o.get("out"):
             continue
         if o.get("files") is None:   # not read yet: author, time and files unknown; opened after this filing: later
             if int(o.get("created", 0)) > filed:
                 continue
-            since_t = int(o.get("unread", o.get("seen", now)))
-            if now - since_t > stale_go:
-                notes.append(f"late #{k}: it has not been read since {iso(since_t)}")
+            if not ready or now - int(o.get("unread", o.get("seen", now))) > stale_go:
+                late_unread.append(k)
             else:
                 unknown.append(k)
             continue
@@ -434,6 +473,11 @@ def check(fdir, path, author, pr, head, now=None):
         if (of, int(k)) >= (filed, int(pr)) or now - of >= hold or path not in o["files"]:
             continue
         earlier.append((of, int(k), o["head"]))
+    if late_unread:   # one line, however many
+        u = sorted(late_unread, key=int)
+        notes.append(f"late {len(u)} earlier pull request{'s' * (len(u) > 1)} not read "
+                     f"{'yet (warming up)' if not ready else f'for {stale_go // 3600} h'}, not waited for: #"
+                     f"{', #'.join(u[:5])}{' and more' if len(u) > 5 else ''}")
     out = [f"filed {iso(filed)}"] + notes + [f"earlier {k} {h} {iso(t)}" for t, k, h in sorted(earlier)]
     if unknown:
         u = sorted(unknown, key=int)
