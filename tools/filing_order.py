@@ -127,13 +127,18 @@ def gh_graphql(query, timeout=120, partial=False, **variables):
         # (a partial answer: only a pull request not found is an expected gap; anything else is a failed read)
         # an error inside one pull request's answer (any field) makes that answer unusable: its alias is "bad"; an
         # error with no such path, a failed read of everything
+        if not isinstance(d["errors"], list):
+            raise RuntimeError("GitHub GraphQL errors")
         bad, other = set(), False
         for e in d["errors"]:
-            path = e.get("path") if isinstance(e, dict) else None
+            if not isinstance(e, dict):
+                raise RuntimeError("GitHub GraphQL errors")
+            path = e.get("path")
             if e.get("type") == "NOT_FOUND" and isinstance(path, list) and len(path) == 2 and path[0] == "repository":
                 continue
-            if isinstance(path, list) and len(path) >= 2 and path[0] == "repository" and isinstance(path[1], str):
-                bad.add(path[1])
+            if not (isinstance(path, list) and len(path) >= 2 and path[0] == "repository" and isinstance(path[1], str)):
+                raise RuntimeError("GitHub GraphQL errors")
+            bad.add(path[1])
             other = True
         data = {**data, "_other_errors": other, "_bad": sorted(bad)}
     elif p.returncode != 0 or not isinstance(data, dict):

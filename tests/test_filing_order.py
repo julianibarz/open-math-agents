@@ -51,6 +51,8 @@ nested = os.environ.get("GH_NESTED")   # an error inside one answer: its reopeni
 if nested and "$c:" not in q and isinstance(data["repository"].get(f"p{nested}"), dict):
     data["repository"][f"p{nested}"] = {**data["repository"][f"p{nested}"], "reopens": {"nodes": None}}
     errors.append({"type": "INTERNAL", "path": ["repository", f"p{nested}", "reopens", "nodes"]})
+if os.environ.get("GH_PATHLESS") and "$c:" not in q:   # an error that names no pull request
+    errors.append({"type": "INTERNAL", "message": "something went wrong"})
 print(json.dumps({"data": data, **({"errors": errors} if errors else {})}))
 '''
 
@@ -314,6 +316,14 @@ class FilingOrderUnit(unittest.TestCase):
         self.f.refresh(prs, end=T0 + 900)   # a healthy listing reads it whole: filed at its reopening, after #20
         self.assertEqual(self.f.open()["prs"]["10"]["filed"], T0 - 100)
         self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 960), ["clear"])
+
+    def test_an_error_naming_no_pull_request_keeps_nothing(self):
+        prs = [details(10, "bob", H(10), T0 - 9000), details(20, "alice", H(20), T0 - 600)]
+        self.f.refresh(prs, env={"GH_PATHLESS": "1"})
+        o = self.f.open()
+        self.assertEqual((o["ready"], o["prs"]["10"]["files"], o["prs"]["20"]["files"]), (False, None, None))
+        self.f.refresh(prs, end=T0 + 900)
+        self.assertTrue(self.f.open()["ready"])
 
     def test_switched_off_and_on_warms_up_again(self):
         self.f.refresh([details(10, "bob", H(10), T0 - 9000)])
