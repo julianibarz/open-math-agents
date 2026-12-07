@@ -328,11 +328,11 @@ def refresh(root, open_all, start, end):
             push = d["push"] if d["push"] is not None else first
             entry.update(by=d["by"], filed=max(push, d["floor"]), files=d["files"] or [],
                          batch=bool(BATCH_TITLE.match(d["title"])), sighted=d["push"] is None)
-        if entry["files"] is None:
+        if entry["files"] is None and not entry.get("out"):
             # unread since when: the earlier listing's time if it was unread at this head then too, else this one's
             # (a pull request read before whose details changed starts a fresh wait, not its old first sighting)
             o = old_prs.get(str(n))
-            u = o.get("unread") if isinstance(o, dict) and o.get("head") == head and o.get("files") is None else None
+            u = o.get("unread") if isinstance(o, dict) and o.get("head") == head and o.get("files") is None and not o.get("out") else None
             entry["unread"] = u if isinstance(u, int) else end
         if head in rejected.get(n, ()):
             entry["rejected"] = True
