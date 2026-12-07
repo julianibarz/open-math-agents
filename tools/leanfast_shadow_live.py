@@ -41,8 +41,7 @@ fetched into MAIN_DIR without history; unset: MAIN_DIR is used as it is), STATE_
 very first run), OUT_DIR (where the new live/ files are written), RUN_ID, RUN_ATTEMPT, and optional MAX_FILES (200),
 BATCH (50), WAIT_S (2400: no submit or wait after it), RUN_BUDGET_S (3000: every git command, the wait and the
 cancels end within it, well under the job's timeout), START_AT (a commit to start from: used
-only on the first run or when a force push took the cursor away; default main's head, nothing sent), GITHUB_REPOSITORY / GITHUB_API_URL / GH_TOKEN (the commits API, asked only to resume after a
-force push took the cursor away). Progress lines go to stderr as they happen (the step log).
+only on the first run or when a force push took the cursor away; default main's head, nothing sent). Progress lines go to stderr as they happen (the step log).
 Writes OUT_DIR/live/state.json, summary.json and rows-<UTC day>.jsonl (only this run's rows); a Markdown digest on stdout.
 Never stores file contents (only path, sha256, verdicts, reasons and a log tail for disagreements); never prints the key.
 """
@@ -148,15 +147,26 @@ def cancelled(result: dict) -> bool:
 # ---------------------------------------------------------------- git
 
 GIT_TIMEOUT = 300                # any one git command; also clipped to what is left of the run's budget
-RUN_END = [float("inf")]         # nothing (git, HTTP, sleeps) runs past this (set in main from RUN_BUDGET_S)
+RUN_END = [float("inf")]
+WAIT_END = [float("inf")]        # no submit, capacity check or wait past this (WAIT_S)         # nothing (git, HTTP, sleeps) runs past this (set in main from RUN_BUDGET_S)
 SHA = re.compile(r"[0-9a-f]{40}")
 GIT_CFG = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")   # no background gc/maintenance child holding pipes
 MISSING = ("not our ref", "unadvertised object", "no such remote ref", "couldn't find remote ref")
 
 
+def flat(x, n: int = 300) -> str:
+    """Server- or file-derived text for one log line: no line breaks (a line starting '::' is a workflow command)."""
+    return re.sub(r"[\r\n\x00-\x08\x0b-\x1f]+", " ", str(x))[:n]
+
+
+def esc(x) -> str:
+    """The message of a ::warning:: / ::error:: workflow command."""
+    return str(x).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
 def log(msg: str):
     """Progress on stderr, at once (the step log shows where a run spends its time)."""
-    print(f"[{time.strftime('%H:%M:%SZ', time.gmtime())}] {msg}", file=sys.stderr, flush=True)
+    print(f"[{time.strftime('%H:%M:%SZ', time.gmtime())}] {flat(msg, 500)}", file=sys.stderr, flush=True)
 
 
 def left() -> float:
@@ -171,6 +181,8 @@ def nap(s: float):
 def _stop(p: subprocess.Popen):
     """End a git process group: TERM (git removes its lock files), then KILL; drain the pipes without hanging."""
     for sig, wait in ((signal.SIGTERM, 2), (signal.SIGKILL, 5)):
+        if p.returncode is not None:  # reaped already: its group id may belong to someone else now
+            return
         try:
             os.killpg(p.pid, sig)
         except (ProcessLookupError, PermissionError):
@@ -288,33 +300,13 @@ def get_commit(c) -> str:
     return "failed"
 
 
-def commit_before(when) -> str | None:
-    """The newest main commit at or before `when` (ISO time), from the GitHub API: where to resume after a force push
-    took the cursor away. None when it cannot be asked (no repository, network, shape)."""
-    repo = os.environ.get("GITHUB_REPOSITORY", "")
-    if not (isinstance(when, str) and re.fullmatch(r"[0-9T:+\-.Z]{10,40}", when) and re.fullmatch(r"[\w.-]+/[\w.-]+", repo)):
-        return None
-    api = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
-    q = urllib.parse.urlencode({"sha": os.environ.get("MAIN_BRANCH", "main"), "until": when, "per_page": "1"})
-    req = urllib.request.Request(f"{api}/repos/{repo}/commits?{q}", headers={"Accept": "application/vnd.github+json"})
-    if os.environ.get("GH_TOKEN"):
-        req.add_header("Authorization", "Bearer " + os.environ["GH_TOKEN"])
-    try:
-        ans = call(lambda: json.load(urllib.request.urlopen(req, timeout=30)), 40)
-        sha = ans[0]["sha"] if isinstance(ans, list) and ans and isinstance(ans[0], dict) else None
-    except Exception as e:  # noqa: BLE001
-        log(f"commits API: {type(e).__name__}"); return None
-    return sha if isinstance(sha, str) and SHA.fullmatch(sha) else None
-
-
 def find_base(state: dict, head: str, notes: list):
     """The snapshot to diff from; returns (base, reset record or None). The cursor is the main head of the last run
     that published; files are new when they differ between that snapshot and the head (a diff of two trees, not of
     history). A cursor that cannot be fetched NOW (network, timeout) stops the run: nothing published, the cursor
-    stays. A cursor the server no longer has (gone after a force push): the run resumes from START_AT if given (a
-    dispatch by hand), else from the newest main commit at the previous run's time (GitHub commits API) when that is
-    a fetchable commit other than the head; an error annotation, recorded. When neither is clean, the run stops with
-    nothing published (never jumps to the head: files would be missed) until someone dispatches it with start_at.
+    stays. A cursor the server no longer has (gone after a force push): the run resumes only from START_AT (a
+    dispatch by hand, recorded under cursor_resets); without it the run stops with nothing published and an error
+    saying so. It never guesses a place to resume (the head, or a commit picked by date, can skip landed files).
     First run: START_AT (a full sha) if given, else main's head (nothing sent)."""
     cur = state.get("cursor")
     if cur:
@@ -331,15 +323,10 @@ def find_base(state: dict, head: str, notes: list):
                 raise SystemExit(f"{gone}; START_AT {start[:60]!r} cannot be used ({how}): nothing published")
             base, why = start, f"START_AT {start[:12]}"
         else:
-            alt = commit_before(state.get("updated"))
-            how = get_commit(alt) if alt and alt != head else "none"
-            if how != "ok":
-                msg = (f"{gone} and no clean commit to resume from (commits API: {str(alt)[:12] if alt else 'no answer'}, "
-                       f"{how}): nothing published; run the workflow by hand with start_at = a main commit from before "
-                       f"the force push")
-                print(f"::error title=leanfast shadow::{msg}", file=sys.stderr, flush=True)
-                raise SystemExit(msg)
-            base, why = alt, f"{alt[:12]}, the newest main commit at the previous run's time (some files may be sent twice)"
+            msg = (f"{gone}: nothing published; run the workflow by hand with start_at = the last main commit you know "
+                   f"was covered (from before the force push)")
+            print(f"::error title=leanfast shadow::{msg}", file=sys.stderr, flush=True)
+            raise SystemExit(msg)
         msg = f"{gone}: resuming from {why}"
         print(f"::error title=leanfast shadow::{msg}", file=sys.stderr, flush=True); notes.append(msg)
         return base, {"when": iso(time.time()), "cursor": cur, "base": base, "why": msg}
@@ -359,7 +346,7 @@ def positives(state: dict, head: str, notes: list):
     out = b""
     if base != head:
         try:
-            r = git_run("diff", "-z", "--name-only", "--no-renames", "--diff-filter=AM", base, head, "--", *DIRS)
+            r = git_run("diff", "-z", "--name-only", "--no-renames", "--diff-filter=AMT", base, head, "--", *DIRS)
         except subprocess.TimeoutExpired:
             raise SystemExit("git diff timed out: nothing published, the next run tries again") from None
         if r.returncode != 0:
@@ -401,30 +388,47 @@ def tree_entries(head: str, paths: list, cap=120) -> dict:
     return got
 
 
-def prefetch(paths: list, head: str, cap: float = 180):
-    """Best effort: fetch the blobs of a chunk in one request (one lazy fetch per file is ~1 s each)."""
-    if not os.environ.get("MAIN_URL") or not paths or cap < 1:
+def prefetch(paths: list, head: str, until: float = float("inf")):
+    """Best effort: fetch the blobs of a chunk in one request (one lazy fetch per file is ~1 s each). Never past `until`."""
+    if not os.environ.get("MAIN_URL") or not paths or until - time.time() < 2:
         return
     try:
-        oids = [o for m, o in tree_entries(head, paths, cap=min(60, cap)).values() if m in FILE_MODES and SHA.fullmatch(o)]
-        if oids:
+        oids = [o for m, o in tree_entries(head, paths, cap=min(60, until - time.time())).values()
+                if m in FILE_MODES and SHA.fullmatch(o)]
+        if oids and until - time.time() >= 2:
             r = git_run("-c", "fetch.negotiationAlgorithm=noop", "fetch", "-q", "--no-tags", "--no-write-fetch-head",
-                        "--recurse-submodules=no", "--filter=blob:none", "origin", *oids, cap=cap)
+                        "--recurse-submodules=no", "--filter=blob:none", "origin", *oids, cap=min(180, until - time.time()))
             if r.returncode != 0:
                 _unlock(); log(f"prefetch failed (files are read one by one): {r.stderr.decode('utf-8', 'replace')[-200:]!r}")
     except (Retry, subprocess.TimeoutExpired) as e:
         _unlock(); log(f"prefetch: {e or type(e).__name__} (files are read one by one)")
 
 
-def content_of(item: dict, head: str, cap: float = 120) -> str | None:
+class OutOfTime(Exception):
+    """The deadline came before the read could be done (not the file's fault)."""
+
+
+def content_of(item: dict, head: str, until: float = float("inf")) -> str | None:
     """The file's text at head; None when it is not a regular file on main any more. Raises Retry when it cannot be
-    read now."""
-    ent = tree_entries(head, [item["path"]], cap=cap).get(item["path"])
+    read now, OutOfTime when `until` comes first (each git command gets only the time left)."""
+    def cap():
+        t = min(120, until - time.time())
+        if t < 1:
+            raise OutOfTime()
+        return t
+    try:
+        ent = tree_entries(head, [item["path"]], cap=cap()).get(item["path"])
+    except Retry:
+        if until - time.time() < 1:
+            raise OutOfTime() from None
+        raise
     if ent is None or ent[0] not in FILE_MODES:
         return None  # deleted or renamed on main since it landed (or a symlink, a submodule, a directory)
     try:
-        r = git_run("cat-file", "blob", ent[1], cap=cap)
+        r = git_run("cat-file", "blob", ent[1], cap=cap())
     except subprocess.TimeoutExpired:
+        if until - time.time() < 1:
+            raise OutOfTime() from None
         raise Retry("git read timed out") from None
     if r.returncode != 0:  # the blob is fetched here when the prefetch missed it: a network failure
         raise Retry("blob fetch failed")
@@ -468,9 +472,9 @@ def call(fn, total: float):
     return box.get("v")
 
 
-def req(method: str, path: str, body=None, timeout: float = 30):
-    """A signed request to the server, within `timeout` seconds of wall clock and never past the run's end."""
-    t = min(timeout, left())
+def req(method: str, path: str, body=None, timeout: float = 30, until: float = float("inf")):
+    """A signed request to the server, within `timeout` seconds of wall clock and never past `until` or the run's end."""
+    t = min(timeout, left(), until - time.time())
     if t <= 1:
         raise TimeoutError("run budget spent")
     def go():
@@ -490,7 +494,7 @@ def capacity(notes: list, ours: int = 0) -> int:
     only other keys' queued jobs (queued_all - this key's queued; the shadow key is ours alone) mean busy, and a full
     queue of our own does not. Without a per-key count, queued_all beyond `ours` is someone else's."""
     try:
-        cap = req("GET", f"/v1/capacity?n={nonce()}", timeout=30)
+        cap = req("GET", f"/v1/capacity?n={nonce()}", timeout=30, until=WAIT_END[0])
         q, room = int(cap.get("queued_all") or 0), int(cap["room"] if cap.get("room") is not None else 10 ** 6)
         mine = int(cap["queued"]) if cap.get("queued") is not None else None
     except urllib.error.HTTPError as e:
@@ -521,8 +525,10 @@ def submit(body: dict, notes: list, until: float = float("inf")):
             notes.append(f"submit {body['client_batch_id']}: out of time, not retried")  # with its lease)
             return None, "busy"
         try:
-            ans = req("POST", "/v1/batches", body, timeout=90)
+            ans = req("POST", "/v1/batches", body, timeout=90, until=until)
             bid = ans.get("batch_id") if isinstance(ans, dict) else None
+            if isinstance(bid, str) and bid and not bid_ok(bid):
+                notes.append(f"submit {body['client_batch_id']}: unusable batch_id {bid[:40]!r}"); return None, "error"
             if isinstance(bid, str) and bid:
                 if i and not ans.get("duplicate") and capacity(notes, ours=len(body["files"])) <= 0:
                     cancel(bid, notes)
@@ -551,7 +557,9 @@ def submit(body: dict, notes: list, until: float = float("inf")):
         except Exception as e:  # noqa: BLE001
             notes.append(f"submit {body['client_batch_id']}: {type(e).__name__}")
         if wait:
-            nap(min(wait, until - time.time()))
+            if time.time() + wait >= until:  # no time for another try
+                notes.append(f"submit {body['client_batch_id']}: out of time, not retried"); return None, "busy"
+            nap(wait)
     return None, "error"
 
 
@@ -560,8 +568,8 @@ def follow(bid: str, keys: set, deadline: float, notes: list) -> dict:
     after, left, got, left_over = 0, set(keys), {}, False
     while left and time.time() < deadline:
         try:
-            q = f"after={after}&wait={min(30, max(1, int(deadline - time.time())))}&n={nonce()}"
-            ev = req("GET", f"/v1/batches/{urllib.parse.quote(bid)}/events?{q}", timeout=min(50, max(5, deadline - time.time() + 10)))
+            q = f"after={after}&wait={min(30, max(1, int(deadline - time.time()) - 5))}&n={nonce()}"
+            ev = req("GET", f"/v1/batches/{urllib.parse.quote(bid, safe='')}/events?{q}", timeout=50, until=deadline)
             evs, after, done = list(ev.get("events") or []), int(ev.get("next_after", after)), bool(ev.get("batch_done"))
             for e in evs:
                 if not isinstance(e, dict) or e.get("type") not in ("job.done", "job.failed"):
@@ -592,11 +600,16 @@ def follow(bid: str, keys: set, deadline: float, notes: list) -> dict:
 ORPHANS: list = []  # batches whose cancel could not be confirmed: cancelled again by later runs (state "orphans")
 
 
+def bid_ok(bid) -> bool:
+    """A batch id we may put in a request path (from the server's answer or our own state file)."""
+    return isinstance(bid, str) and bool(re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}", bid))
+
+
 def cancel(bid: str, notes: list):
     """DELETE a batch of ours. The lease alone is not enough: polling GET /v1/events with the shared key renews the
     leases of all its batches. A cancel that fails is kept and tried again by the next runs."""
     try:
-        req("DELETE", f"/v1/batches/{urllib.parse.quote(bid)}?n={nonce()}", timeout=30)
+        req("DELETE", f"/v1/batches/{urllib.parse.quote(bid, safe='')}?n={nonce()}", timeout=30)
     except urllib.error.HTTPError as e:
         if e.code != 404:
             ORPHANS.append({"batch_id": bid, "tries": 1}); notes.append(f"cancel {bid}: HTTP {e.code}, kept to retry")
@@ -606,7 +619,7 @@ def cancel(bid: str, notes: list):
 
 def retry_orphans(old: list, notes: list, until: float = float("inf")):
     for o in old:
-        if not isinstance(o, dict) or not isinstance(o.get("batch_id"), str):
+        if not isinstance(o, dict) or not bid_ok(o.get("batch_id")):
             continue
         if time.time() >= until:  # out of time: kept as they are for the next run
             ORPHANS.append(o); continue
@@ -631,6 +644,7 @@ def main():
     budget = env_int("RUN_BUDGET_S", 3000, 600)
     RUN_END[0] = t0 + budget - 60                                       # git: never past this
     deadline = min(t0 + env_int("WAIT_S", 2400, 1), t0 + budget - 240)  # no new submit or wait past this (cancels after)
+    WAIT_END[0] = deadline
     log(f"start: wait budget {int(deadline - t0)} s, run budget {budget} s")
     head = fetch_main()
     log(f"main head {head[:12]}")
@@ -658,7 +672,7 @@ def main():
             break
         if not groups:
             chunk, todo = todo[:min(batch_n, room)], todo[min(batch_n, room):]
-            prefetch([it["path"] for it in chunk if gateway_path_ok(it["path"])], head, min(180, deadline - time.time()))
+            prefetch([it["path"] for it in chunk if gateway_path_ok(it["path"])], head, deadline)
             ready = []
             for n_read, it in enumerate(chunk):
                 if time.time() >= deadline:  # out of time while reading: the rest waits for the next run
@@ -668,11 +682,11 @@ def main():
                     skipped.append({"when": now, "key": it["key"], "path": it["path"], "why": "outside the server's path limits"})
                     continue
                 try:
-                    c = content_of(it, head, max(1, min(120, deadline - time.time())))
+                    c = content_of(it, head, deadline)
+                except OutOfTime:  # cut by the deadline, not the file's fault: no try counted
+                    todo[:0] = chunk[n_read:]
+                    break
                 except Retry as e:
-                    if time.time() >= deadline:  # cut by the deadline, not the file's fault: no try counted
-                        todo[:0] = chunk[n_read:]
-                        break
                     notes.append(f"{it['key']}: {e}"); again(it, str(e)); continue
                 if c is None:
                     notes.append(f"{it['key']}: not on main any more, not sent"); continue
@@ -746,7 +760,7 @@ def main():
         c = classify(r["official"], r["leanfast"]); m[c] = m.get(c, 0) + 1
     for r in rows:
         if r["leanfast"] == "rejected":
-            print(f"::warning title=leanfast false reject::{r['path']} (on main at {head[:12]}) rejected by leanfast: {r['reason'][:150]}",
+            print(f"::warning title=leanfast false reject::{esc(r['path'])} (on main at {head[:12]}) rejected by leanfast: {esc(flat(r['reason'], 150))}",
                   file=sys.stderr)
     if skipped:
         print(f"::warning title=leanfast shadow::{len(skipped)} file(s) skipped this run (see live/summary.json)", file=sys.stderr)
@@ -761,7 +775,7 @@ def main():
     print(f"\nall runs since {new_summary['since']}: false-reject rate {new_summary['false_reject_rate']}, "
           f"matrix {json.dumps(new_summary['matrix'], sort_keys=True)}")
     for note in notes[:20]:
-        print(f"- {note}")
+        print(f"- {flat(note)}")
     log(f"done: {len(rows)} answered, backlog {len(backlog)}, skipped {len(skipped)}")
     if FATAL:
         for f in FATAL:

@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       start_at:
-        description: "Main commit (full sha) to start from: used only on a first run or when a force push took the cursor away"
+        description: "Main commit (full sha) to start from. Used only on a first run, or to resume after a force push took the cursor away (the run says so)"
         required: false
         default: ""
 permissions:
@@ -72,7 +72,6 @@ jobs:
           WAIT_S: "2400"
           RUN_BUDGET_S: "3000"
           START_AT: ${{ inputs.start_at }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}   # read-only use: the commits API, to resume after a force push
         run: |
           if [ -z "$LEANFAST_KEY_ID" ] || [ -z "$LEANFAST_SECRET" ]; then echo "LEANFAST_SHADOW_KEY_ID / LEANFAST_SHADOW_SECRET not set: nothing to do"; exit 0; fi
           python3 -I -u tools/leanfast_shadow_live.py | tee -a "$GITHUB_STEP_SUMMARY"

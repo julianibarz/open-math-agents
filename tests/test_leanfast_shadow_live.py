@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """tools/leanfast_shadow_live.py: helpers, and whole runs against a stub leanfast server and a scratch git repo."""
+import time as _time
 import http.server, importlib.util, json, os, pathlib, subprocess, sys, tempfile, threading, urllib.parse
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -29,8 +30,7 @@ print("helpers ok")
 # stub server: rejects files containing "BAD", never answers files containing "SLOW"; mode "busy" = something queued, "full" = 429
 class Stub(http.server.BaseHTTPRequestHandler):
     mode, batches, deleted, sigs, queued, lost_mode, limit, fail_delete = "ok", [], [], set(), 0, "", 120, False
-    mine = None
-    api_sha = None   # the commits API stub's answer (None: an empty list)  # this key's own queued jobs, like the gateway's per-key "queued" (None: field left out)
+    mine = None  # this key's own queued jobs, like the gateway's per-key "queued" (None: field left out)
 
     def log_message(self, *a):
         pass
@@ -46,10 +46,6 @@ class Stub(http.server.BaseHTTPRequestHandler):
         Stub.sigs.add(s)
 
     def do_GET(self):
-        if self.path.startswith("/repos/t/r/commits?"):  # the GitHub commits API (resume after a force push)
-            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-            assert q["sha"] == ["main"] and q["per_page"] == ["1"] and q["until"]
-            return self.reply(200, [{"sha": Stub.api_sha}] if Stub.api_sha else [])
         assert self.headers["X-LF-Key"] == "k"
         self.sig_once()
         u = urllib.parse.urlsplit(self.path)
@@ -107,6 +103,8 @@ class Stub(http.server.BaseHTTPRequestHandler):
             return self.reply(400, {"error": "path \"" + body["files"][0]["path"] + "\": bad"})
         assert all(f["path"].startswith(("proofs/", "statements/", "reductions/")) for f in body["files"])
         Stub.batches.append(body)
+        if Stub.mode == "badbid":
+            return self.reply(202, {"batch_id": "../../v1/capacity", "jobs": []})
         self.reply(202, {"batch_id": str(len(Stub.batches) - 1), "jobs": []})
 
     def do_DELETE(self):
@@ -137,8 +135,7 @@ def commit(files, msg):
 g("init", "-q"); commit({"README.md": "x"}, "base")
 commit({"proofs/a.lean": "ok a", "proofs/b.lean": "BAD b", "tools/x.lean": "not sent", "statements/s.lean": "ok s"}, "land")
 env = dict(os.environ, LEANFAST_URL=f"http://127.0.0.1:{srv.server_address[1]}", LEANFAST_KEY_ID="k", LEANFAST_SECRET="00" * 32,
-           MAIN_DIR=str(main), STATE_DIR=str(state), OUT_DIR=str(out), RUN_ID="7", RUN_ATTEMPT="1", WAIT_S="20",
-           GITHUB_REPOSITORY="t/r", GITHUB_API_URL=f"http://127.0.0.1:{srv.server_address[1]}", GH_TOKEN="")
+           MAIN_DIR=str(main), STATE_DIR=str(state), OUT_DIR=str(out), RUN_ID="7", RUN_ATTEMPT="1", WAIT_S="20")
 
 
 def run(mode="ok", **kw):
@@ -314,63 +311,96 @@ r, st, sm = run(RUN_ID="23")
 assert st["backlog"] == [] and sm["skipped"][-1]["path"] == "proofs/skip_checks_x.lean" and not (out / "FATAL").exists()
 print("run 12b ok")
 
+# 12c. an unusable batch id in the server's answer is never put in a request path; the files are kept
+commit({"proofs/bb.lean": "ok bb"}, "land bb")
+nd = len(Stub.deleted)
+r, st, sm = run("badbid", RUN_ID="24")
+assert [b["key"] for b in st["backlog"]] == ["pos:proofs/bb.lean"] and "unusable batch_id" in r.stdout and len(Stub.deleted) == nd
+r, st, sm = run(RUN_ID="25")
+assert st["backlog"] == []
+assert live.bid_ok("b_12ab") and not live.bid_ok("..") and not live.bid_ok("a/b") and not live.bid_ok(".x") and not live.bid_ok(5)
+assert live.flat("a\n::error::x") == "a ::error::x" and live.esc("50%\nx") == "50%25%0Ax"
+print("run 12c ok")
+
 # 14. main fetched from a URL (treeless, depth 1: no history): the cursor commit fetched alone, blobs prefetched
-g("config", "uploadpack.allowFilter", "true"); g("config", "uploadpack.allowAnySHA1InWant", "true")
+g("config", "uploadpack.allowFilter", "true"); g("config", "uploadpack.allowAnySHA1InWant", "false")
+g("config", "uploadpack.allowReachableSHA1InWant", "true")  # like GitHub: only reachable commits are served
 commit({"proofs/u1.lean": "ok u1", "statements/u2.lean": "BAD u2"}, "land u1 u2")
 clone = tmp / "clone"
+import shutil
+
+
+def urlrun(rid, **kw):
+    try:
+        return run(RUN_ID=rid, MAIN_URL=main.as_uri(), MAIN_DIR=str(clone), **kw)
+    finally:
+        shutil.rmtree(clone, ignore_errors=True)
+
+
+def urlfail(rid, **kw):
+    try:
+        return subprocess.run([sys.executable, "-I", str(ROOT / "tools/leanfast_shadow_live.py")],
+                              env={**env, "RUN_ID": rid, "MAIN_URL": main.as_uri(), "MAIN_DIR": str(clone),
+                                   "OUT_DIR": str(tmp / f"out{rid}"), **kw}, capture_output=True, text=True)
+    finally:
+        shutil.rmtree(clone, ignore_errors=True)
+
+
+def head_of():
+    return subprocess.run(["git", "-C", str(main), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+
+
 before = dict(sm["matrix"])
-r, st, sm = run(RUN_ID="30", MAIN_URL=main.as_uri(), MAIN_DIR=str(clone))
-assert st["backlog"] == [] and sm["matrix"].get("accepted->rejected", 0) == before.get("accepted->rejected", 0) + 1, r.stderr
-assert subprocess.run(["git", "-C", str(clone), "rev-parse", "--is-shallow-repository"], capture_output=True, text=True).stdout.strip() == "true"
-import shutil; shutil.rmtree(clone)
-s0 = json.loads((state / "live/state.json").read_text()); s0["cursor"] = "1" * 40; (state / "live/state.json").write_text(json.dumps(s0))
-Stub.api_sha = subprocess.run(["git", "-C", str(main), "rev-parse", "HEAD~1"], capture_output=True, text=True).stdout.strip()
-r, st, sm = run(RUN_ID="31", MAIN_URL=main.as_uri(), MAIN_DIR=str(clone))
-assert "::error" in r.stderr and sm["cursor_resets"][-1]["cursor"] == "1" * 40 and sm["cursor_resets"][-1]["base"] == Stub.api_sha
-Stub.api_sha = None; shutil.rmtree(clone)
-# prefetch: the blobs of a chunk are here afterwards without any lazy fetch
-commit({"proofs/v1.lean": "ok v1", "proofs/v2.lean": "ok v2"}, "land v1 v2")
 os.environ.update(MAIN_URL=main.as_uri(), MAIN_DIR=str(clone))
 h = live.fetch_main()
-live.prefetch(["proofs/v1.lean", "proofs/v2.lean", "proofs"], h)
-for p in ("proofs/v1.lean", "proofs/v2.lean"):
+assert subprocess.run(["git", "-C", str(clone), "rev-parse", "--is-shallow-repository"], capture_output=True, text=True).stdout.strip() == "true"
+# prefetch: the blobs of a chunk are here afterwards without any lazy fetch
+live.prefetch(["proofs/u1.lean", "statements/u2.lean", "proofs"], h)
+for p in ("proofs/u1.lean", "statements/u2.lean"):
     oid = live.tree_entries(h, [p])[p][1]
     assert subprocess.run(["git", "-C", str(clone), "cat-file", "-e", oid], env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}).returncode == 0
 assert live.content_of({"path": "proofs"}, h) is None  # a directory is not a file
+try:
+    live.content_of({"path": "proofs/u1.lean"}, h, until=_time.time()); raise AssertionError("read past the deadline")
+except live.OutOfTime:
+    pass
 del os.environ["MAIN_URL"]; shutil.rmtree(clone)
-r, st, sm = run(RUN_ID="32", MAIN_URL=main.as_uri(), MAIN_DIR=str(clone)); shutil.rmtree(clone)
-assert st["backlog"] == []
-# force push: the server serves only reachable commits; the old cursor is gone -> resume from the commits API's answer
-g("config", "uploadpack.allowAnySHA1InWant", "false"); g("config", "uploadpack.allowReachableSHA1InWant", "true")
-keep_sha = subprocess.run(["git", "-C", str(main), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-commit({"proofs/w1.lean": "ok w1"}, "land w1 (to be rewritten)")
-r, st, sm = run(RUN_ID="33", MAIN_URL=main.as_uri(), MAIN_DIR=str(clone)); shutil.rmtree(clone)
-g("reset", "-q", "--hard", keep_sha); commit({"proofs/w2.lean": "ok w2"}, "land w2 after a force push")
-g("reflog", "expire", "--expire=now", "--all"); g("gc", "-q", "--prune=now")  # the server drops the rewritten commit
-Stub.api_sha = keep_sha; n = len(Stub.batches)
-r, st, sm = run(RUN_ID="34", MAIN_URL=main.as_uri(), MAIN_DIR=str(clone)); shutil.rmtree(clone); Stub.api_sha = None
-assert "not on the server any more" in r.stderr and sm["cursor_resets"][-1]["base"] == keep_sha, r.stderr
-assert [f["path"] for b in Stub.batches[n:] for f in b["files"]] == ["proofs/w2.lean"]
-# ... and when there is no clean commit to resume from: stop, nothing published, cursor kept; start_at resumes by hand
-keep_sha = subprocess.run(["git", "-C", str(main), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+r, st, sm = urlrun("30")
+assert st["backlog"] == [] and sm["matrix"].get("accepted->rejected", 0) == before.get("accepted->rejected", 0) + 1, r.stderr
+n = len(Stub.batches); r, st, sm = urlrun("31")  # nothing new over the URL: base == head, nothing sent
+assert len(Stub.batches) == n and st["backlog"] == []
+# a cursor the server does not have: stop, nothing published, cursor kept; START_AT resumes (a tree sha is refused)
+s0 = json.loads((state / "live/state.json").read_text()); good = s0["cursor"]; s0["cursor"] = "1" * 40
+(state / "live/state.json").write_text(json.dumps(s0)); before_state = (state / "live/state.json").read_text()
+r0 = urlfail("32")
+assert r0.returncode != 0 and "start_at" in r0.stderr and not (tmp / "out32/live").exists(), r0.stderr
+assert (state / "live/state.json").read_text() == before_state
+tree = subprocess.run(["git", "-C", str(main), "rev-parse", "HEAD^{tree}"], capture_output=True, text=True).stdout.strip()
+r0 = urlfail("33", START_AT=tree)
+assert r0.returncode != 0 and "START_AT" in r0.stderr, r0.stderr
+r, st, sm = urlrun("34", START_AT=good)
+assert "::error" in r.stderr and sm["cursor_resets"][-1]["cursor"] == "1" * 40 and sm["cursor_resets"][-1]["base"] == good
+# force push: the rewritten cursor is gone from the server -> stop until start_at is given, then resume from it
+keep_sha = head_of()
 commit({"proofs/w3.lean": "ok w3"}, "land w3 (to be rewritten)")
-r, st, sm = run(RUN_ID="36", MAIN_URL=main.as_uri(), MAIN_DIR=str(clone)); shutil.rmtree(clone)
+r, st, sm = urlrun("36")
 g("reset", "-q", "--hard", keep_sha); commit({"proofs/w4.lean": "ok w4"}, "land w4 after a force push")
-g("reflog", "expire", "--expire=now", "--all"); g("gc", "-q", "--prune=now")
+g("reflog", "expire", "--expire=now", "--all"); g("gc", "-q", "--prune=now")  # the server drops the rewritten commit
 before_state = (state / "live/state.json").read_text()
-r0 = subprocess.run([sys.executable, "-I", str(ROOT / "tools/leanfast_shadow_live.py")],
-                    env={**env, "RUN_ID": "37", "MAIN_URL": main.as_uri(), "MAIN_DIR": str(clone), "OUT_DIR": str(tmp / "out37")},
-                    capture_output=True, text=True); shutil.rmtree(clone)
-assert r0.returncode != 0 and "start_at" in r0.stderr and not (tmp / "out37/live").exists(), r0.stderr
+r0 = urlfail("37")
+assert r0.returncode != 0 and "not on the server any more" in r0.stderr and "start_at" in r0.stderr, r0.stderr
 assert (state / "live/state.json").read_text() == before_state
 n = len(Stub.batches)
-r, st, sm = run(RUN_ID="38", MAIN_URL=main.as_uri(), MAIN_DIR=str(clone), START_AT=keep_sha); shutil.rmtree(clone)
+r, st, sm = urlrun("38", START_AT=keep_sha)
 assert [f["path"] for b in Stub.batches[n:] for f in b["files"]] == ["proofs/w4.lean"] and sm["cursor_resets"][-1]["base"] == keep_sha
-# a symlink named .lean is not sent (its target path would be sent as Lean source)
+# a symlink named .lean is not sent (its target path would be sent as Lean source); replaced by a file later, it is
 os.symlink("a.lean", main / "proofs/link.lean"); commit({}, "symlink")
 n = len(Stub.batches)
-r, st, sm = run(RUN_ID="39", MAIN_URL=main.as_uri(), MAIN_DIR=str(clone)); shutil.rmtree(clone)
+r, st, sm = urlrun("39")
 assert len(Stub.batches) == n and "proofs/link.lean: not on main any more" in r.stdout and st["backlog"] == []
+(main / "proofs/link.lean").unlink(); commit({"proofs/link.lean": "ok now a file"}, "symlink -> file")
+r, st, sm = urlrun("40")
+assert [f["path"] for b in Stub.batches[n:] for f in b["files"]] == ["proofs/link.lean"]
 print("run 14 ok")
 
 # 14b. a cursor that cannot be fetched NOW (network) stops the run: nothing published, cursor kept
