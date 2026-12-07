@@ -359,7 +359,7 @@ after two more.
 
 The batch loop claims from the site once per pass in each of its six shards (`tools/batch_pr.sh` `site_pass`), after
 that pass's batches; a pass can take the whole run, so the queue got about two claims an hour (4 Dec: ~12,000 receipts
-queued, ~480 received and ~56 landed an hour). batch-pr.yml therefore also runs two site lanes, `site-0` and `site-1`
+queued, ~480 received and ~56 landed an hour). batch-pr.yml therefore also runs site lanes, `site-0` to `site-5` (two until 7 Dec)
 (`tools/site_lane.sh`): each claims again as soon as a claim ends, for 200 minutes, while the public count
 `counts.queued` is at least `SITE_LANE_MIN_QUEUED` (500); under it, the lane looks again every
 `SITE_LANE_IDLE_SECONDS` (300) and stops after `SITE_LANE_IDLE_EXIT_MINUTES` (30). Every claim is `tools/site_batch.sh`

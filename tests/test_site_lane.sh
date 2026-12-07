@@ -129,7 +129,7 @@ assert w["concurrency"] == {"group": "${{ inputs.lane && format('batch-pr-{0}', 
 assert w["run-name"] == "${{ inputs.lane && format('batch-pr site lane {0}', inputs.lane) || github.workflow }}", w["run-name"]
 assert "lane" in w[True]["workflow_dispatch"]["inputs"]   # "on" reads as True
 job = w["jobs"]["batch"]
-assert job["env"]["SITE_LANES"] == "site-0 site-1"
+assert job["env"]["SITE_LANES"] == "site-0 site-1 site-2 site-3 site-4 site-5"
 m = job["strategy"]["matrix"]["shard"]
 assert "inputs.lane && format('[{0}]', toJSON(inputs.lane))" in m and "'[0]'" in m and "'[0, 1, 2, 3, 4, 5]'" in m and "site-" not in m, m
 steps = {s.get("name"): s for s in job["steps"]}
@@ -186,7 +186,7 @@ EOF
 runs() { printf '[%s]\n' "$(IFS=,; echo "$*")" > "$fx/runs.json"; }
 run() { printf '{"databaseId": %s, "status": "%s", "displayTitle": "%s"}' "$1" "$2" "$3"; }
 step() { local f=$1; shift; rm -f "$fx/dispatched"; RC=0   # as Actions runs a step: bash -e
-  env -u OMA_NO_LOCAL_CHECKS RUNNER_TEMP="$fx/rt" SITE_LANES="site-0 site-1" "$@" bash -e "$fx/wf/$f.sh" > "$fx/out" 2>&1 || RC=$?; }
+  env -u OMA_NO_LOCAL_CHECKS RUNNER_TEMP="$fx/rt" SITE_LANES="site-0 site-1 site-2 site-3 site-4 site-5" "$@" bash -e "$fx/wf/$f.sh" > "$fx/out" 2>&1 || RC=$?; }
 dispatched() { cat "$fx/dispatched" 2>/dev/null; }
 mkdir -p "$fx/rt"
 # SITE_NO_LOCAL_LEAN: on unless GitHub-hosted (an unknown kind: on); with it on, the job stops for a pull request's
@@ -368,17 +368,19 @@ for f in ("batch_pr.sh", "site_batch.sh", "site_batch_remote.sh", "site_lane.sh"
         bad.append(f"{f}: GITHUB_ENV and OMA_NO_LOCAL_CHECKS")
 assert not bad, bad
 PY
-# the lane asked for: site-0 or site-1 alone
-step check LANE=site-1 OTHER=; (( RC == 0 )) || fail "lane site-1 refused: $(cat "$fx/out")"
-for bad in site-2 SITE-0 "site-0 site-1" site- ""; do
+# the lane asked for: one of SITE_LANES alone
+for ok in site-1 site-5; do step check LANE=$ok OTHER=; (( RC == 0 )) || fail "lane $ok refused: $(cat "$fx/out")"; done
+for bad in site-6 SITE-0 "site-0 site-1" site- site-00 ""; do
   step check LANE="$bad" OTHER=; (( RC != 0 )) && grep -q '^::error' "$fx/out" || fail "lane '$bad' accepted: $(cat "$fx/out")"
 done
 step check LANE=site-0 OTHER=1; (( RC != 0 )) || fail "a lane with a pull request's number accepted"
 # shard 0 starts the lanes that have no run queued or running (completed runs and the loop's own runs do not count)
 runs "$(run 1 in_progress 'batch-pr site lane site-1')" "$(run 2 completed 'batch-pr site lane site-0')" "$(run 3 in_progress batch-pr)"
 step start
-(( RC == 0 )) && [[ $(dispatched) == "workflow run batch-pr.yml -R o/r --ref main -f lane=site-0" ]] || fail "lanes started: rc $RC, $(dispatched) ($(cat "$fx/out"))"
-runs "$(run 1 queued 'batch-pr site lane site-1')" "$(run 2 pending 'batch-pr site lane site-0')"
+want=$(for l in site-0 site-2 site-3 site-4 site-5; do echo "workflow run batch-pr.yml -R o/r --ref main -f lane=$l"; done)
+(( RC == 0 )) && [[ $(dispatched) == "$want" ]] || fail "lanes started: rc $RC, $(dispatched) ($(cat "$fx/out"))"
+runs "$(run 1 queued 'batch-pr site lane site-1')" "$(run 2 pending 'batch-pr site lane site-0')" "$(run 3 in_progress 'batch-pr site lane site-2')" \
+  "$(run 4 queued 'batch-pr site lane site-3')" "$(run 5 in_progress 'batch-pr site lane site-4')" "$(run 6 waiting 'batch-pr site lane site-5')"
 step start; (( RC == 0 )) && [[ -z $(dispatched) ]] || fail "lanes already queued started again: $(dispatched)"
 rm -f "$fx/runs.json"   # the runs cannot be listed: nothing started, and the shard goes on
 step start; (( RC == 0 )) && [[ -z $(dispatched) ]] || fail "the runs unreadable: rc $RC, $(dispatched)"

@@ -26,14 +26,14 @@ on:
       dry_run: { description: "Check and report in the job log only (no merge, credit or comment)", type: boolean, default: false }
       credit_only: { description: "Send the credit of a batch already merged again (e.g. once the site lists statements it added); without a pull request, the held credit that became due", type: boolean, default: false }
       site_release: { description: "Receipt number of a site submission quarantined for lapsed claims: release it to the queue (docs/site-submissions.md); nothing else runs", required: false }
-      lane: { description: "A site lane alone (site-0 or site-1, tools/site_lane.sh) in its own concurrency group; started by the loop's shard 0 and by the lane's previous run", required: false }
+      lane: { description: "A site lane alone (one of SITE_LANES: site-0 to site-5, tools/site_lane.sh) in its own concurrency group; started by the loop's shard 0 and by the lane's previous run", required: false }
 permissions:
   contents: write        # one push to main per batch
   pull-requests: write   # close a batch with nothing to merge
   issues: write          # the report comment
   actions: write         # the loop starts its next run itself (schedules barely fire on this repository)
   id-token: write        # credit: proves to the site that it comes from this workflow on main (lib/ghoidc.ts)
-# One group for the loop and a maintainer's runs; one for each site lane (batch-pr-site-0, batch-pr-site-1). The lanes
+# One group for the loop and a maintainer's runs; one for each site lane (batch-pr-site-0 ... batch-pr-site-5). The lanes
 # used to be jobs of the loop's run, and a run ends with its slowest job: the next loop waited for the lanes, the lanes
 # for the slowest shard (4-5 Dec: runs waited a median 54 minutes for the previous one, the lanes idle 10% of the time).
 # The lanes stay in this workflow: the site takes the queue's OIDC token from batch-pr.yml on main only (lib/ghoidc.ts,
@@ -69,7 +69,9 @@ jobs:
       # blocked receipts are the queue's oldest, so at 2 hours they came back faster than the claims could take them and
       # filled every claim (4 Dec: about a third of the queue, most claims landing 1-2 files)
       SITE_ORDER_RETRY_SECONDS: "21600"
-      SITE_LANES: "site-0 site-1"   # the lanes the loop's shard 0 starts, and the only values of the input lane
+      # Six lanes (was two, 7 Dec): with SITE_REMOTE_ACCEPT=land a lane mostly waits on the checking server, so lanes, not
+      # runners, bound the site's landings; the server's capacity answer still caps what all lanes send together.
+      SITE_LANES: "site-0 site-1 site-2 site-3 site-4 site-5"   # the lanes the loop's shard 0 starts, and the only values of the input lane
     steps:
       # A runner that is not GitHub-hosted (a rented one) takes only this repository's own runs from main: a schedule, a
       # dispatch or a push, on refs/heads/main, in lefttosolve2/open-math-agents; anything else stops here (a fork, a
