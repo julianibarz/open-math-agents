@@ -251,8 +251,8 @@ for bad in "EVENT=pull_request REF=refs/heads/main" "EVENT=pull_request_target R
   step guard REPOSITORY=lefttosolve2/open-math-agents $bad
   (( RC == 1 )) && grep -q '^::error title=Rented runner::' "$fx/out" || fail "rented guard: $bad let through: rc $RC $(cat "$fx/out")"
 done
-# runs-on: the rented label (repository variable RENTED_RUNNER_LABEL) for a site lane's run and the merger only; the
-# variable unset, every run on ubuntu-latest (as before). The expressions evaluated: && and || return an operand, as
+# runs-on: the rented label (repository variable RENTED_RUNNER_LABEL) for a site lane's run only; the merger has its
+# own variable MERGER_RUNNER_LABEL (no merger secret on a rented box); unset, every run on ubuntu-latest (as before). The expressions evaluated: && and || return an operand, as
 # GitHub's do; an empty string is false.
 python3 -I - "$here/.github/workflows/batch-pr.yml" "$here/.github/workflows/backlog.yml" <<'PY' || fail "runs-on"
 import json, re, sys, yaml
@@ -262,10 +262,10 @@ def ev(expr, inputs, vars):
     e = e[3:-2].strip()
     py = e.replace("&&", " and ").replace("||", " or ")
     names = set(re.findall(r"[A-Za-z_][A-Za-z_.]*", re.sub(r"'[^']*'", "", py)))
-    assert names <= {"and", "or", "inputs.lane", "vars.RENTED_RUNNER_LABEL", "fromJSON", "format", "toJSON"}, names
-    py = py.replace("inputs.lane", "I").replace("vars.RENTED_RUNNER_LABEL", "V")
+    assert names <= {"and", "or", "inputs.lane", "vars.RENTED_RUNNER_LABEL", "vars.MERGER_RUNNER_LABEL", "fromJSON", "format", "toJSON"}, names
+    py = py.replace("inputs.lane", "I").replace("vars.RENTED_RUNNER_LABEL", "V").replace("vars.MERGER_RUNNER_LABEL", "M")
     fmt = lambda f, *a: re.sub(r"\{(\d+)\}", lambda m: str(a[int(m.group(1))]), f)
-    return eval(py, {"I": inputs.get("lane", ""), "V": vars.get("RENTED_RUNNER_LABEL", ""), "fromJSON": json.loads, "toJSON": json.dumps, "format": fmt})
+    return eval(py, {"I": inputs.get("lane", ""), "V": vars.get("RENTED_RUNNER_LABEL", ""), "M": vars.get("MERGER_RUNNER_LABEL", ""), "fromJSON": json.loads, "toJSON": json.dumps, "format": fmt})
 bp = yaml.safe_load(open(sys.argv[1]))["jobs"]["batch"]["runs-on"]
 bl = yaml.safe_load(open(sys.argv[2]))["jobs"]["merge"]["runs-on"]
 lbl = {"RENTED_RUNNER_LABEL": "lts-rented"}
@@ -273,7 +273,11 @@ assert ev(bp, {}, {}) == "ubuntu-latest" and ev(bp, {"lane": "site-0"}, {}) == "
 assert ev(bp, {"lane": "site-1"}, lbl) == ["self-hosted", "lts-rented"], ev(bp, {"lane": "site-1"}, lbl)
 assert ev(bp, {}, lbl) == "ubuntu-latest" and ev(bp, {"lane": ""}, lbl) == "ubuntu-latest"   # (the shards, a maintainer's run)
 assert ev(bp, {"lane": "site-0"}, {"RENTED_RUNNER_LABEL": 'a"b'}) == ["self-hosted", 'a"b']   # (quoted: toJSON)
-assert ev(bl, {}, {}) == "ubuntu-latest" and ev(bl, {}, lbl) == ["self-hosted", "lts-rented"], bl
+assert ev(bl, {}, {}) == "ubuntu-latest" and ev(bl, {}, lbl) == "ubuntu-latest", bl   # (the rented label never moves the merger)
+assert ev(bl, {}, {"MERGER_RUNNER_LABEL": "lts-merger"}) == ["self-hosted", "lts-merger"], bl
+assert ev(bl, {}, {"MERGER_RUNNER_LABEL": 'a"b', **lbl}) == ["self-hosted", 'a"b'], bl
+assert ev(bp, {"lane": "site-0"}, {"MERGER_RUNNER_LABEL": "lts-merger"}) == "ubuntu-latest", bp   # (and the merger's never moves a lane)
+assert "RENTED_RUNNER_LABEL" not in bl and "MERGER_RUNNER_LABEL" not in bp
 PY
 # OMA_NO_LOCAL_CHECKS comes from the runner's own environment: no workflow sets, clears or overrides it (no env: key of
 # that name at any level, no env: from an expression, no write to GITHUB_ENV, no unset/export/assignment in a step),

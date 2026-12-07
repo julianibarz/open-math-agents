@@ -32,10 +32,11 @@ permissions:
 # tools/merger_loop.sh), so there is no gap between two mergers while a new job waits in the runner queue.
 jobs:
   merge:
-    # On a rented (self-hosted) runner when the repository variable RENTED_RUNNER_LABEL names its label (the merger runs
-    # no Lean: main's code on the pull requests' data); unset, on ubuntu-latest, as before. A merger waits on standby
-    # for the running one (no concurrency group), so the rented pool needs two runners free for it.
-    runs-on: ${{ vars.RENTED_RUNNER_LABEL && fromJSON(format('["self-hosted",{0}]', toJSON(vars.RENTED_RUNNER_LABEL))) || 'ubuntu-latest' }}
+    # On a self-hosted runner only when the repository variable MERGER_RUNNER_LABEL names its label, a variable of its
+    # own: RENTED_RUNNER_LABEL (the rented boxes) moves only the site lanes, so the merger's App key, writer database
+    # URL and merger key never reach a rented box. Unset, on ubuntu-latest, as before. A merger waits on standby for the
+    # running one (no concurrency group), so a pool for it needs two runners free.
+    runs-on: ${{ vars.MERGER_RUNNER_LABEL && fromJSON(format('["self-hosted",{0}]', toJSON(vars.MERGER_RUNNER_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 355
     steps:
       # A runner that is not GitHub-hosted (a rented one) takes only this repository's own runs from main (as in
