@@ -387,10 +387,10 @@ index 3a914d36c..a887c4cb1 100755
  printf '7 Alice\n9 Bob\n' > "$fx/search.txt"
 diff --git a/tests/test_filing_order.py b/tests/test_filing_order.py
 new file mode 100644
-index 000000000..d67fd06e7
+index 000000000..93f1b4a0e
 --- /dev/null
 +++ b/tests/test_filing_order.py
-@@ -0,0 +1,494 @@
+@@ -0,0 +1,502 @@
 +"""Filing order (tools/filing_order.py, tools/verdict_one.sh): an accepted single-file pull request waits while an
 +earlier open pull request or batch from another author has the same file at its head (issue #219053: fresh pull
 +requests that checked quickly were merged ahead of earlier submissions still waiting, and took the first solve).
@@ -736,7 +736,6 @@ index 000000000..d67fd06e7
 +        self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 60), ["clear"])
 +        out = json.loads(subprocess.check_output([sys.executable, "-I", TOOL, "since", self.f.root], text=True))
 +        self.assertEqual(out["10"], {"x": 1})   # the site's view=earliest does not match it by its title either
-+        # retitled [batch] later: its files are read then
 +        # retitled [batch] later: its files are read then, in the same listing
 +        self.f.refresh([details(10, "bob", H(10), T0 - 9000, title="[batch] 101", files=many, more=(P9,)),
 +                        details(20, "alice", H(20), T0 - 600)], end=T0 + 900,
@@ -779,6 +778,15 @@ index 000000000..d67fd06e7
 +        late = self.f.check(P9, "alice", 20, H(20), T0 + 7300)
 +        self.assertEqual(late[0], f"filed {iso(T0)}")   # its own fallback: not before the change was seen
 +        self.assertEqual([l.split()[0] for l in late[1:]], ["late", "late", "clear"])
++
++    def test_retargeted_to_main_after_hours_with_a_failed_read_waits_fresh(self):
++        listed = lambda base, upd: [(10, H(10), T0 - 90000, base, upd), (20, H(20), T0 - 600)]
++        alice = details(20, "alice", H(20), T0 - 600)
++        self.f.refresh([alice], end=T0 - 20000, listed=listed("dev", "a"))   # on dev for hours: out, never read
++        self.assertNotIn("unread", self.f.open()["prs"]["10"])
++        self.f.refresh([alice], end=T0, fail=True, listed=listed("main", "b"))   # retargeted; the read fails
++        self.assertEqual(self.f.open()["prs"]["10"]["unread"], T0)
++        self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 60)[0].split()[0], "unknown")
 +
 +    def test_own_head_unread_for_hours_goes_ahead_with_known_holds(self):
 +        self.f.refresh([details(10, "bob", H(10), T0 - 9000)], listed=[(10, H(10), T0 - 9000), (20, H(20), T0 - 600)])
@@ -1125,7 +1133,7 @@ index 5cc03afcc..9f63c71c6 100644
      fi
 diff --git a/tools/filing_order.py b/tools/filing_order.py
 new file mode 100644
-index 000000000..fb67c3f54
+index 000000000..c85733ad4
 --- /dev/null
 +++ b/tools/filing_order.py
 @@ -0,0 +1,476 @@
@@ -1459,11 +1467,11 @@ index 000000000..fb67c3f54
 +            push = d["push"] if d["push"] is not None else first
 +            entry.update(by=d["by"], filed=max(push, d["floor"]), files=d["files"] or [],
 +                         batch=bool(BATCH_TITLE.match(d["title"])), sighted=d["push"] is None)
-+        if entry["files"] is None:
++        if entry["files"] is None and not entry.get("out"):
 +            # unread since when: the earlier listing's time if it was unread at this head then too, else this one's
 +            # (a pull request read before whose details changed starts a fresh wait, not its old first sighting)
 +            o = old_prs.get(str(n))
-+            u = o.get("unread") if isinstance(o, dict) and o.get("head") == head and o.get("files") is None else None
++            u = o.get("unread") if isinstance(o, dict) and o.get("head") == head and o.get("files") is None and not o.get("out") else None
 +            entry["unread"] = u if isinstance(u, int) else end
 +        if head in rejected.get(n, ()):
 +            entry["rejected"] = True
