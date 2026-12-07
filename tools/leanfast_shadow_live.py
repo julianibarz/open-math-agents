@@ -45,7 +45,7 @@ only on the first run or when a force push took the cursor away; default main's 
 Writes OUT_DIR/live/state.json, summary.json and rows-<UTC day>.jsonl (only this run's rows); a Markdown digest on stdout.
 Never stores file contents (only path, sha256, verdicts, reasons and a log tail for disagreements); never prints the key.
 """
-import hashlib, importlib.util, json, os, pathlib, re, secrets, signal, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
+import hashlib, http.client, importlib.util, json, os, pathlib, re, secrets, signal, socket, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
 
 root = pathlib.Path(__file__).resolve().parent.parent
 _spec = importlib.util.spec_from_file_location("leanfast", root / "tools/leanfast.py")
@@ -147,16 +147,17 @@ def cancelled(result: dict) -> bool:
 # ---------------------------------------------------------------- git
 
 GIT_TIMEOUT = 300                # any one git command; also clipped to what is left of the run's budget
-RUN_END = [float("inf")]
-WAIT_END = [float("inf")]        # no submit, capacity check or wait past this (WAIT_S)         # nothing (git, HTTP, sleeps) runs past this (set in main from RUN_BUDGET_S)
+STOP_S = 10                      # what stopping a git command can take (TERM, KILL, reap): kept out of its allowance
+RUN_END = [float("inf")]         # nothing (git, HTTP, sleeps) runs past this (set in main from RUN_BUDGET_S)
+WAIT_END = [float("inf")]        # no submit, capacity check or wait past this (WAIT_S)
 SHA = re.compile(r"[0-9a-f]{40}")
 GIT_CFG = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")   # no background gc/maintenance child holding pipes
 MISSING = ("not our ref", "unadvertised object", "no such remote ref", "couldn't find remote ref")
 
 
 def flat(x, n: int = 300) -> str:
-    """Server- or file-derived text for one log line: no line breaks (a line starting '::' is a workflow command)."""
-    return re.sub(r"[\r\n\x00-\x08\x0b-\x1f]+", " ", str(x))[:n]
+    """Server- or file-derived text for one log line: no line breaks, no '::' (workflow command markers)."""
+    return re.sub(r":(?=:)", ": ", re.sub(r"[\r\n\x00-\x08\x0b-\x1f]+", " ", str(x)))[:n]
 
 
 def esc(x) -> str:
@@ -206,7 +207,7 @@ def git_run(*a, lazy=True, cap=GIT_TIMEOUT) -> subprocess.CompletedProcess:
     """git in MAIN_DIR with a timeout (cap, and never past the run's end). On timeout, or any interruption, the whole
     process group is stopped (a lazy fetch's git-remote-https would otherwise keep the pipes open), and
     subprocess.TimeoutExpired (or the interruption) is raised."""
-    t = min(cap, left())
+    t = min(cap, left() - STOP_S)
     if t <= 0:
         raise subprocess.TimeoutExpired(["git", *a], 0)
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_LITERAL_PATHSPECS": "1"}
@@ -390,14 +391,15 @@ def tree_entries(head: str, paths: list, cap=120) -> dict:
 
 def prefetch(paths: list, head: str, until: float = float("inf")):
     """Best effort: fetch the blobs of a chunk in one request (one lazy fetch per file is ~1 s each). Never past `until`."""
-    if not os.environ.get("MAIN_URL") or not paths or until - time.time() < 2:
+    room = lambda: until - STOP_S - time.time()  # noqa: E731
+    if not os.environ.get("MAIN_URL") or not paths or room() < 2:
         return
     try:
-        oids = [o for m, o in tree_entries(head, paths, cap=min(60, until - time.time())).values()
+        oids = [o for m, o in tree_entries(head, paths, cap=min(60, room())).values()
                 if m in FILE_MODES and SHA.fullmatch(o)]
-        if oids and until - time.time() >= 2:
+        if oids and room() >= 2:
             r = git_run("-c", "fetch.negotiationAlgorithm=noop", "fetch", "-q", "--no-tags", "--no-write-fetch-head",
-                        "--recurse-submodules=no", "--filter=blob:none", "origin", *oids, cap=min(180, until - time.time()))
+                        "--recurse-submodules=no", "--filter=blob:none", "origin", *oids, cap=min(180, room()))
             if r.returncode != 0:
                 _unlock(); log(f"prefetch failed (files are read one by one): {r.stderr.decode('utf-8', 'replace')[-200:]!r}")
     except (Retry, subprocess.TimeoutExpired) as e:
@@ -412,14 +414,14 @@ def content_of(item: dict, head: str, until: float = float("inf")) -> str | None
     """The file's text at head; None when it is not a regular file on main any more. Raises Retry when it cannot be
     read now, OutOfTime when `until` comes first (each git command gets only the time left)."""
     def cap():
-        t = min(120, until - time.time())
+        t = min(120, until - STOP_S - time.time())
         if t < 1:
             raise OutOfTime()
         return t
     try:
         ent = tree_entries(head, [item["path"]], cap=cap()).get(item["path"])
     except Retry:
-        if until - time.time() < 1:
+        if until - STOP_S - time.time() < 1:
             raise OutOfTime() from None
         raise
     if ent is None or ent[0] not in FILE_MODES:
@@ -427,7 +429,7 @@ def content_of(item: dict, head: str, until: float = float("inf")) -> str | None
     try:
         r = git_run("cat-file", "blob", ent[1], cap=cap())
     except subprocess.TimeoutExpired:
-        if until - time.time() < 1:
+        if until - STOP_S - time.time() < 1:
             raise OutOfTime() from None
         raise Retry("git read timed out") from None
     if r.returncode != 0:  # the blob is fetched here when the prefetch missed it: a network failure
@@ -451,42 +453,61 @@ def nonce() -> str:
 FATAL: list = []  # protocol failures (not a shadow key, non-shadow answers): published, then the workflow fails
 
 
-def call(fn, total: float):
-    """fn() with a wall-clock limit (a socket timeout bounds each read, not a slow trickle of a whole answer).
-    Raises TimeoutError when it has not returned in time, or when the run's end has come."""
-    t = min(total, left())
-    if t <= 0:
+def req(method: str, path: str, body=None, timeout: float = 30, until: float = float("inf")):
+    """A signed request to the server (signed as tools/leanfast.py signs), within `timeout` seconds of wall clock and
+    never past `until` or the run's end. At the limit the connection is shut down, so the request really stops (a
+    socket timeout alone bounds each read, not a slow trickle), and a request not yet sent is never sent late.
+    Returns the JSON answer; raises urllib.error.HTTPError (with .detail, the first 2000 bytes of its body) for a
+    status >= 400, TimeoutError at the limit, OSError for a transport failure."""
+    t = min(timeout, left(), until - time.time())
+    if t <= 1:
         raise TimeoutError("run budget spent")
-    box = {}
+    base, key, secret = lf._config()
+    data = b"" if body is None else json.dumps(body, separators=(",", ":")).encode()
+    u = urllib.parse.urlsplit(base + path)
+    target = u.path + ("?" + u.query if u.query else "")
+    ts = str(int(time.time()))
+    headers = {"X-LF-Key": key, "X-LF-Timestamp": ts, "X-LF-Signature": lf.sign(secret, ts, method, target, data)}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    if u.scheme == "https":
+        conn = http.client.HTTPSConnection(u.hostname, u.port, timeout=t)
+    elif u.scheme == "http":
+        conn = http.client.HTTPConnection(u.hostname, u.port, timeout=t)
+    else:
+        raise ValueError(f"LEANFAST_URL scheme {u.scheme!r}")
+    box, stop = {}, threading.Event()
 
     def go():
         try:
-            box["v"] = fn()
+            conn.connect()
+            if stop.is_set():  # the limit came while connecting: never send late
+                return
+            conn.request(method, target, body=data if body is not None else None, headers=headers)
+            r = conn.getresponse()
+            raw = r.read(2000) if r.status >= 400 else r.read()
+            box["v"] = (r.status, r.reason, r.headers, raw)
         except BaseException as e:  # noqa: BLE001  handed to the caller
             box["e"] = e
     th = threading.Thread(target=go, daemon=True); th.start(); th.join(t)
     if th.is_alive():
+        stop.set()
+        try:
+            if conn.sock is not None:
+                conn.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        conn.close(); th.join(2)
         raise TimeoutError(f"no answer in {t:.0f} s")
+    conn.close()
     if "e" in box:
         raise box["e"]
-    return box.get("v")
-
-
-def req(method: str, path: str, body=None, timeout: float = 30, until: float = float("inf")):
-    """A signed request to the server, within `timeout` seconds of wall clock and never past `until` or the run's end."""
-    t = min(timeout, left(), until - time.time())
-    if t <= 1:
-        raise TimeoutError("run budget spent")
-    def go():
-        try:
-            return lf.request(method, path, body, timeout=t)
-        except urllib.error.HTTPError as e:  # its body is read here, inside the same wall-clock limit
-            try:
-                e.detail = e.read(2000).decode("utf-8", "replace")
-            except Exception:  # noqa: BLE001
-                e.detail = ""
-            raise
-    return call(go, t)
+    status, reason, hdrs, raw = box["v"]
+    if status >= 400:
+        e = urllib.error.HTTPError(base + path, status, reason, hdrs, None)
+        e.detail = raw.decode("utf-8", "replace")
+        raise e
+    return json.loads(raw)
 
 
 def capacity(notes: list, ours: int = 0) -> int:
@@ -605,11 +626,11 @@ def bid_ok(bid) -> bool:
     return isinstance(bid, str) and bool(re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}", bid))
 
 
-def cancel(bid: str, notes: list):
+def cancel(bid: str, notes: list, until: float = float("inf")):
     """DELETE a batch of ours. The lease alone is not enough: polling GET /v1/events with the shared key renews the
     leases of all its batches. A cancel that fails is kept and tried again by the next runs."""
     try:
-        req("DELETE", f"/v1/batches/{urllib.parse.quote(bid, safe='')}?n={nonce()}", timeout=30)
+        req("DELETE", f"/v1/batches/{urllib.parse.quote(bid, safe='')}?n={nonce()}", timeout=30, until=until)
     except urllib.error.HTTPError as e:
         if e.code != 404:
             ORPHANS.append({"batch_id": bid, "tries": 1}); notes.append(f"cancel {bid}: HTTP {e.code}, kept to retry")
@@ -624,7 +645,7 @@ def retry_orphans(old: list, notes: list, until: float = float("inf")):
         if time.time() >= until:  # out of time: kept as they are for the next run
             ORPHANS.append(o); continue
         n = len(ORPHANS)
-        cancel(o["batch_id"], notes)
+        cancel(o["batch_id"], notes, until)
         if len(ORPHANS) > n:
             ORPHANS[-1]["tries"] = int(o.get("tries") or 0) + 1
             if ORPHANS[-1]["tries"] > 20:

@@ -186,7 +186,7 @@ print("run 3 ok")
 
 # 4. a file with no answer within the wait budget: batch cancelled, reported pending, back in the backlog
 commit({"proofs/d.lean": "SLOW d", "proofs/e.lean": "ok e"}, "land d e")
-r, st, sm = run(WAIT_S="3")
+r, st, sm = run(WAIT_S="14")
 assert Stub.deleted and [b["key"] for b in st["backlog"]] == ["pos:proofs/d.lean"] and sm["matrix"]["accepted->accepted"] == 4
 assert "accepted->pending" not in sm["matrix"]
 print("run 4 ok")
@@ -278,7 +278,7 @@ print("run 11b/c/d ok")
 # 11e. a cancel that fails is kept in the state and done by the next run
 commit({"proofs/q.lean": "SLOW q"}, "land q")
 Stub.fail_delete = True
-r, st, sm = run(WAIT_S="3", RUN_ID="15")
+r, st, sm = run(WAIT_S="14", RUN_ID="15")
 assert len(st["orphans"]) == 1 and "kept to retry" in r.stdout
 Stub.fail_delete = False; nd = len(Stub.deleted)
 r, st, sm = run("busy", RUN_ID="16")
@@ -319,7 +319,7 @@ assert [b["key"] for b in st["backlog"]] == ["pos:proofs/bb.lean"] and "unusable
 r, st, sm = run(RUN_ID="25")
 assert st["backlog"] == []
 assert live.bid_ok("b_12ab") and not live.bid_ok("..") and not live.bid_ok("a/b") and not live.bid_ok(".x") and not live.bid_ok(5)
-assert live.flat("a\n::error::x") == "a ::error::x" and live.esc("50%\nx") == "50%25%0Ax"
+assert "::" not in live.flat("a\n::error::x :::y") and "\n" not in live.flat("a\nb") and live.esc("50%\nx") == "50%25%0Ax"
 print("run 12c ok")
 
 # 14. main fetched from a URL (treeless, depth 1: no history): the cursor commit fetched alone, blobs prefetched
@@ -477,6 +477,17 @@ for status in (200, 500):
     except TimeoutError:
         pass
     assert _t.time() - t < 5, (status, _t.time() - t)
+# ... and the request itself stops (its thread ends), also when cut by `until`
+base_threads = threading.active_count()
+os.environ["LEANFAST_URL"] = trickle(200)
+t = _t.time()
+try:
+    live.req("GET", "/v1/capacity", timeout=30, until=_t.time() + 3); raise AssertionError("no limit")
+except TimeoutError:
+    pass
+assert _t.time() - t < 6
+_t.sleep(0.5)
+assert threading.active_count() <= base_threads, (threading.active_count(), base_threads)
 live.retry_orphans([{"batch_id": "b1", "tries": 3}], [], _t.time() - 1)  # out of time: kept as they are
 assert live.ORPHANS == [{"batch_id": "b1", "tries": 3}]
 print("run 15 ok")
