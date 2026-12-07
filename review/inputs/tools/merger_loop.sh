@@ -1337,7 +1337,7 @@ filing_order_on() {
 # open.json, read by verdict_one.sh). Reads only heads it has not read (GraphQL, no search). Switch off: nothing.
 filing_refresh() {
   # (switched off: the next switch-on warms up again, whatever was read before)
-  filing_order_on "$ROOT/base/.github/merger-filing-order" || { rm -f "$ROOT/filing/ready"; return 0; }
+  filing_order_on "$ROOT/base/.github/merger-filing-order" || { rm -f "$ROOT/filing/ready" "$ROOT/filing/open.json"; return 0; }
   [[ -s open_all.jsonl ]] || return 0
   local started=$SECONDS
   python3 -I "$ROOT/base/tools/filing_order.py" refresh "$ROOT" open_all.jsonl "$1" "$2" >> "$ROOT/merger_out.txt" 2>&1 ||

@@ -387,10 +387,10 @@ index 3a914d36c..a887c4cb1 100755
  printf '7 Alice\n9 Bob\n' > "$fx/search.txt"
 diff --git a/tests/test_filing_order.py b/tests/test_filing_order.py
 new file mode 100644
-index 000000000..d9656cf3a
+index 000000000..513f493c4
 --- /dev/null
 +++ b/tests/test_filing_order.py
-@@ -0,0 +1,549 @@
+@@ -0,0 +1,595 @@
 +"""Filing order (tools/filing_order.py, tools/verdict_one.sh): an accepted single-file pull request waits while an
 +earlier open pull request or batch from another author has the same file at its head (issue #219053: fresh pull
 +requests that checked quickly were merged ahead of earlier submissions still waiting, and took the first solve).
@@ -429,13 +429,14 @@ index 000000000..d9656cf3a
 +v = dict(x.split("=", 1) for x in a[2:] if "=" in x)
 +fx = json.load(open(os.environ["GH_FIXTURE"]))
 +q = v["query"]
++cost = {"remaining": int(os.environ.get("GH_LEFT", "5000")), "cost": int(os.environ.get("GH_COST", "1"))}
 +if "$c:" in q:
-+    data = {"repository": {"pullRequest": fx["pages"].get(f"{v['n']}:{v['c']}")}}
++    data = {"repository": {"pullRequest": fx["pages"].get(f"{v['n']}:{v['c']}")}, "rateLimit": cost}
 +elif "$n:" in q:
 +    data = {"repository": {"pullRequest": fx["prs"].get(v["n"])}}
 +else:
 +    data = {"repository": {f"p{n}": fx["prs"].get(n) for n in re.findall(r"p([0-9]+): pullRequest", q)},
-+            "rateLimit": {"remaining": int(os.environ.get("GH_LEFT", "5000"))}}
++            "rateLimit": cost}
 +errors = [{"type": "NOT_FOUND", "path": ["repository", k]} for k, v in data["repository"].items() if v is None]
 +print(json.dumps({"data": data, **({"errors": errors} if errors else {})}))
 +'''
@@ -633,7 +634,7 @@ index 000000000..d9656cf3a
 +    def test_only_files_that_can_land_count(self):
 +        # a deleted proof, a modified statement: cannot land, hold nothing; a modified proof (shorter) can
 +        self.f.refresh([details(10, "bob", H(10), T0 - 9000, title="[batch] 3", files=(P9, "statements/mo-9.lean", "proofs/mo-1.lean"),
-+                                change={P9: "REMOVED", "statements/mo-9.lean": "MODIFIED", "proofs/mo-1.lean": "MODIFIED"}),
++                                change={P9: "DELETED", "statements/mo-9.lean": "MODIFIED", "proofs/mo-1.lean": "MODIFIED"}),
 +                        details(20, "alice", H(20), T0 - 600)])
 +        self.assertEqual(self.f.open()["prs"]["10"]["files"], ["proofs/mo-1.lean"])
 +        self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 60), ["clear"])
@@ -645,6 +646,51 @@ index 000000000..d9656cf3a
 +        f.refresh([details(10, "bob", H(10), T0 - 9000, title="[batch] big", files=many, more=(P9,)), details(20, "alice", H(20), T0 - 600)],
 +                  env={"BATCH_MAX": "25"})
 +        self.assertEqual((f.gql_calls(), f.decision(P9, "alice", 20, H(20), T0 + 60)), (1, ["clear"]))
++
++    def test_change_types_per_lane(self):
++        ch = {"proofs/r.lean": "RENAMED", "proofs/c.lean": "COPIED", "proofs/t.lean": "CHANGED", "proofs/d.lean": "DELETED",
++              "proofs/m.lean": "MODIFIED", "statements/m.lean": "MODIFIED", "proofs/a.lean": "ADDED"}
++        self.f.refresh([details(10, "bob", H(10), T0 - 9000, title="[batch] 7", files=tuple(ch), change=ch)] +
++                       [details(11 + i, "bob", H(11 + i), T0 - 9000, files=(p,), change=ch) for i, p in enumerate(ch)])
++        o = self.f.open()["prs"]
++        self.assertEqual(sorted(o["10"]["files"]), ["proofs/a.lean", "proofs/c.lean", "proofs/m.lean", "proofs/r.lean"])
++        singles = {p: o[str(11 + i)]["files"] for i, p in enumerate(ch)}   # a single pull request: added, or a changed proof
++        self.assertEqual({p for p, f in singles.items() if f}, {"proofs/a.lean", "proofs/m.lean"})
++
++    def test_renames_count_twice_against_batch_max(self):
++        ren = tuple(f"proofs/r-{i}.lean" for i in range(13))
++        self.f.refresh([details(10, "bob", H(10), T0 - 9000, title="[batch] 13 renames", files=ren,
++                                change={p: "RENAMED" for p in ren})], env={"BATCH_MAX": "25"})
++        self.assertEqual(self.f.open()["prs"]["10"]["files"], [])   # 26 entries for the batch job: it lands none
++
++    def test_points_spent_counted_from_github(self):
++        prs = [details(n, "bob", H(n), T0 - 9000) for n in range(100, 200)]
++        self.f.refresh(prs, env={"GH_COST": "400", "OMA_FILING_POINTS": "1000"})   # 3 calls of 400 points: stop
++        self.assertEqual(self.f.gql_calls(), 3)
++        self.assertFalse(self.f.open()["ready"])
++
++    def test_warm_up_rereads_known_ones_first(self):
++        # bob's #10 and alice's #20 are read; then 60 new ones appear and #10 gets a comment (updated): with room for
++        # one call, #10 is read again first and still holds alice's later #20 during the warm-up
++        bob, alice = details(10, "bob", H(10), T0 - 9000), details(20, "alice", H(20), T0 - 600)
++        self.f.refresh([bob, alice], listed=[(10, H(10), T0 - 9000, "main", "a"), (20, H(20), T0 - 600, "main", "a")],
++                       env={"OMA_FILING_POINTS": "1"})
++        (self.f.dir / "ready").unlink(missing_ok=True)   # (as if switched on with many unread)
++        new = [details(n, "carol", H(n), T0 - 300) for n in range(100, 160)]
++        self.f.refresh([bob, alice] + new, end=T0 + 900, env={"OMA_FILING_POINTS": "1"},
++                       listed=[(10, H(10), T0 - 9000, "main", "b"), (20, H(20), T0 - 600, "main", "a")] +
++                              [(d["number"], d["headRefOid"], d["createdAt"]) for d, _ in new])
++        self.assertFalse(self.f.open()["ready"])
++        self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 960)[-1].split()[:2], ["earlier", "10"])
++
++    def test_switched_off_and_on_warms_up_again(self):
++        self.f.refresh([details(10, "bob", H(10), T0 - 9000)])
++        self.assertTrue((self.f.dir / "ready").exists())
++        # (merger_loop.sh filing_refresh with the switch off removes both)
++        (self.f.dir / "ready").unlink()
++        (self.f.dir / "open.json").unlink()
++        self.f.refresh([details(n, "bob", H(n), T0 - 9000) for n in range(100, 160)], env={"OMA_FILING_POINTS": "1"})
++        self.assertFalse(self.f.open()["ready"])
 +
 +    def test_heads_read_once_and_unread_ones_hold(self):
 +        bob, alice = details(10, "bob", H(10), T0 - 9000), details(20, "alice", H(20), T0 - 600)
@@ -1180,10 +1226,10 @@ index 5cc03afcc..9f63c71c6 100644
      fi
 diff --git a/tools/filing_order.py b/tools/filing_order.py
 new file mode 100644
-index 000000000..71dc1561d
+index 000000000..6c604faaa
 --- /dev/null
 +++ b/tools/filing_order.py
-@@ -0,0 +1,520 @@
+@@ -0,0 +1,535 @@
 +"""Filing order: an earlier open submission of the same file, from another author, goes first, in every lane.
 +
 +The batch job (tools/batch_pr.sh) and the site's lanes (tools/site_batch.sh) already let an earlier open pull request,
@@ -1336,12 +1382,14 @@ index 000000000..71dc1561d
 +    return max(t)
 +
 +
-+def landable(node):
-+    """A file that can land as a submission: a new file under proofs/, reductions/ or statements/ (a rename's or copy's
-+    new path is one too: the batch job diffs without renames), or a changed proof (a shorter one); as batch_pr.sh."""
++def landable(node, batch):
++    """A file that can land as a submission: a new file under proofs/, reductions/ or statements/, or a changed proof
++    (a shorter one), as verdict_one.sh (added, or modified proofs/) and batch_pr.sh (git diff --no-renames: A, or M
++    under proofs/; a rename's or a copy's new path is an A there, so it counts in a [batch] only). Not a type change
++    (CHANGED) or a deletion."""
 +    path, change = node.get("path") or "", node.get("changeType") or ""
-+    return bool(PATH_RE.fullmatch(path)) and (change in ("ADDED", "RENAMED", "COPIED") or
-+                                              (change in ("MODIFIED", "CHANGED") and path.startswith("proofs/")))
++    new = ("ADDED", "RENAMED", "COPIED") if batch else ("ADDED",)
++    return bool(PATH_RE.fullmatch(path)) and (change in new or (change == "MODIFIED" and path.startswith("proofs/")))
 +
 +
 +def all_files(repo, number, pr, deadline, budget):
@@ -1372,7 +1420,10 @@ index 000000000..71dc1561d
 +            raise RuntimeError("head moved while its files were read")
 +        out += d["files"]["nodes"]
 +        page = d["files"]["pageInfo"]
-+    return [n["path"] for n in out if landable(n)]
++    # (the batch job counts a rename twice, its deletion and its addition: past BATCH_MAX it lands nothing)
++    if batch and len(out) + sum(1 for n in out if n.get("changeType") == "RENAMED") > env_int("BATCH_MAX", 200):
++        return None
++    return [n["path"] for n in out if landable(n, batch)]
 +
 +
 +def note_budget(budget, d):
@@ -1398,6 +1449,7 @@ index 000000000..71dc1561d
 +    for i in range(0, len(numbers), 30):
 +        left = deadline - time.time()
 +        if left < 5 or budget["low"] or budget["file"].exists():
++            budget["stopped"] = True
 +            break
 +        part = numbers[i:i + 30]
 +        q = "query($o:String!,$r:String!){rateLimit{remaining cost} repository(owner:$o,name:$r){%s}}" % " ".join(
@@ -1408,6 +1460,7 @@ index 000000000..71dc1561d
 +            note_budget(budget, d)
 +        except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
 +            print(f"filing order: {e}", file=sys.stderr)
++            budget["stopped"] = True
 +            break
 +        for n in part:
 +            pr = repo_d.get(f"p{n}")
@@ -1418,6 +1471,8 @@ index 000000000..71dc1561d
 +                    pr["allFiles"] = all_files(repo, n, pr, deadline, budget)
 +                except (RuntimeError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
 +                    print(f"filing order: #{n}: {e}", file=sys.stderr)
++                    if "head moved" not in str(e):   # (moved: read at the next listing, not a stop)
++                        budget["stopped"] = True
 +                    continue
 +            out[n] = pr
 +    return out
@@ -1492,7 +1547,7 @@ index 000000000..71dc1561d
 +                listed[n] = (head, created, row.get("base"), row.get("updated_at"), str(row.get("title") or ""))
 +    key = lambda n: f"{n}:{listed[n][0]}"
 +    deadline = time.time() + env_int("OMA_FILING_READ_SECONDS", 240)
-+    budget = {"low": False, "file": root / "budget_low", "spent": 0}
++    budget = {"low": False, "file": root / "budget_low", "spent": 0, "stopped": False}
 +    into_main = lambda n: listed[n][2] in (None, "main")   # (the listing's base: older listings do not say)
 +    # heads not read yet (into main): everything, files included; heads read before whose pull request changed since
 +    # (its updatedAt in the listing moved: a reopening, retargeting, new title): what may change without a new head,
@@ -1501,8 +1556,10 @@ index 000000000..71dc1561d
 +    # (batches first: a batch whose head has no server time needs its own row read; then oldest first, as verdicts go)
 +    want = sorted((n for n in listed if key(n) not in recs and into_main(n)),
 +                  key=lambda n: (not BATCH_TITLE.match(listed[n][4]), n))
-+    again = sorted(n for n in listed if key(n) in recs and listed[n][3] and recs[key(n)].get("updated") != listed[n][3])
-+    got = read_details(repo, want, deadline, True, budget)
++    # (pull requests read before and changed since go first, batches first: cheap, and a known earlier submission must
++    # not stop holding, nor a batch lose its published row, while tens of thousands of new ones are read)
++    again = sorted((n for n in listed if key(n) in recs and listed[n][3] and recs[key(n)].get("updated") != listed[n][3]),
++                   key=lambda n: (not BATCH_TITLE.match(recs[key(n)]["title"]), n))
 +    reread = []
 +    for n, pr in read_details(repo, again, deadline, False, budget).items():
 +        r = recs[key(n)]
@@ -1517,7 +1574,7 @@ index 000000000..71dc1561d
 +                reread.append(n)
 +            continue
 +        r.update(new, updated=listed[n][3])
-+    got.update(read_details(repo, reread, deadline, True, budget))
++    got = read_details(repo, reread + want, deadline, True, budget)
 +    for n, pr in got.items():
 +        if pr.get("headRefOid") == listed[n][0]:   # (else pushed again since the listing: read at the next one)
 +            recs[key(n)] = {**life(pr), "files": pr["allFiles"], "updated": listed[n][3]}
@@ -1560,8 +1617,9 @@ index 000000000..71dc1561d
 +    # "unresolved" for the other lanes), so switching on over tens of thousands of open pull requests pauses nothing;
 +    # known earlier submissions hold from the start. Once all are read: ready, for good (open.json, and filing/ready).
 +    unread = sum(1 for v in prs.values() if v["files"] is None and not v.get("out"))
-+    was_ready = bool(old.get("ready")) if isinstance(old, dict) else False
-+    ready = was_ready or (fdir / "ready").exists() or unread == 0
++    # (filing/ready is the one record of it; ready once a refresh read everything it set out to read without stopping
++    # for time, budget or an error: what is still unread then was pushed again or deleted since the listing)
++    ready = (fdir / "ready").exists() or unread == 0 or not budget["stopped"]
 +    if ready and not (fdir / "ready").exists():
 +        write_whole(fdir / "ready", f"{end}\n")
 +        print(f"filing order: every open pull request read: warm-up over, unread pull requests now hold")
@@ -1589,8 +1647,11 @@ index 000000000..71dc1561d
 +        elif not isinstance(v.get("filed"), int):
 +            # not read yet: its files are unknown (view=earliest lists it as unresolved, the batch job waits for it),
 +            # for at most OMA_FILING_STALE_GO after its first sighting, as check() (then matched by its title only)
-+            # (warming up: none; they hold nothing yet)
-+            out[k] = {"u": 1} if ready and now - int(v.get("unread", v.get("seen", now))) <= stale_go else {}
++            # (warming up: they hold nothing, also not by their title in the site's view=earliest)
++            if not ready:
++                out[k] = {"x": 1}
++            else:
++                out[k] = {"u": 1} if now - int(v.get("unread", v.get("seen", now))) <= stale_go else {}
 +        else:
 +            files = v.get("files") or []
 +            if not v.get("batch") and len(files) != 1:
@@ -1705,7 +1766,7 @@ index 000000000..71dc1561d
 +if __name__ == "__main__":
 +    sys.exit(main(sys.argv[1:]))
 diff --git a/tools/merger_loop.sh b/tools/merger_loop.sh
-index 413497268..80961d7b3 100755
+index 413497268..38267f686 100755
 --- a/tools/merger_loop.sh
 +++ b/tools/merger_loop.sh
 @@ -21,6 +21,8 @@ MAX_TRIAL_SLOTS=56
@@ -1885,7 +1946,7 @@ index 413497268..80961d7b3 100755
 +# open.json, read by verdict_one.sh). Reads only heads it has not read (GraphQL, no search). Switch off: nothing.
 +filing_refresh() {
 +  # (switched off: the next switch-on warms up again, whatever was read before)
-+  filing_order_on "$ROOT/base/.github/merger-filing-order" || { rm -f "$ROOT/filing/ready"; return 0; }
++  filing_order_on "$ROOT/base/.github/merger-filing-order" || { rm -f "$ROOT/filing/ready" "$ROOT/filing/open.json"; return 0; }
 +  [[ -s open_all.jsonl ]] || return 0
 +  local started=$SECONDS
 +  python3 -I "$ROOT/base/tools/filing_order.py" refresh "$ROOT" open_all.jsonl "$1" "$2" >> "$ROOT/merger_out.txt" 2>&1 ||
