@@ -1,7 +1,10 @@
-Read-only review, round 10 (delta). Do not edit, push or post anything.
+Read-only review, round 11 (delta). Do not edit, push or post anything.
 
-PR lefttosolve2/open-math-agents#224748, head julianibarz:queue-fair e4697dfd0. `delta.diff` = changes since round 9 (2aef05217); `change.diff` = whole PR; `inputs/` full files. Read your own review9-<you>.md first.
+PR lefttosolve2/open-math-agents#224748, head julianibarz:queue-fair 682c21e8a. `delta.diff` = changes since round 10 (e4697dfd0); `change.diff` = whole PR; `inputs/` full files. Read your own review10-<you>.md first.
 
-Round-9 fix (tools/filing_order.py), Codex medium / Antigravity low: an error inside one PR's answer (e.g. path ["repository","p10","reopens","nodes"]) left that alias in the answer, so its lifecycle times could be cached incomplete. Now gh_graphql(partial=True) collects every alias named at path[1] by a non-NOT_FOUND error into `_bad`; read_details drops those aliases (not cached, stay unread, re-read next refresh) and sets budget["stopped"] (warm-up does not end). New test test_an_error_inside_one_answer_is_not_kept. 39 unit tests + tests/test_merger_filing_hold.sh pass.
+Round-10 fixes (Antigravity), tools/filing_order.py gh_graphql partial branch:
+- R10-1: an error that names no pull request (no path, or a path not ["repository", "<alias>", ...]) now raises RuntimeError, so read_details drops the batch, sets stopped and stops (as the comment says). New test test_an_error_naming_no_pull_request_keeps_nothing.
+- R10-2: errors not a list, or an element not a dict, raise RuntimeError before any .get.
+40 unit tests + tests/test_merger_filing_hold.sh pass.
 
-Confirm the round-9 finding is fixed and check the delta. Findings with file:line, severity and a concrete fix. End with a single line: VERDICT: LGTM or VERDICT: CHANGES
+Confirm the round-10 findings are fixed and check the delta. Findings with file:line, severity and a concrete fix. End with a single line: VERDICT: LGTM or VERDICT: CHANGES
