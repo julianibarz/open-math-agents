@@ -1,0 +1,92 @@
+1:  ddc9e49ce = 1:  1cbce7c07 [infra] leanfast client: steps for the site's lanes; signature test with the hex key
+2:  f7fc83268 ! 2:  bffd57d62 site claims on the checking server: sized to its room, sent at once in receipt order, decided in waves
+    @@ .github/workflows/batch-pr.yml: jobs:
+     
+      ## .github/workflows/test.yml ##
+     @@ .github/workflows/test.yml: jobs:
+    -         run: bash tests/test_site_purge.sh
+    +         run: bash tests/test_site_batch.sh
+            - name: The site's index of main (lib/mainindex.ts, tools/main_sync.py, the main_sync queue action)
+              run: node --experimental-strip-types --no-warnings --test tests/mainindex.test.mjs && bash tests/test_main_sync.sh
+     +      - name: The site's claims on the remote checking server (tools/site_batch_remote.sh, tools/leanfast.py, mock server)
+3:  cb9f110c9 = 3:  e9be6aadf site claims on the checking server: the timing log of each server verdict, as the runner's
+4:  97f34a175 = 4:  815a41aa6 site claims on the checking server: only a check that reached Lean is a runner failure (round 10)
+5:  189e2a98c ! 5:  1adb93212 site claims on the checking server: SITE_NO_LOCAL_LEAN, a kept local-check reserve, routing by the cap alone (round 11)
+    @@ .github/workflows/batch-pr.yml: jobs:
+     
+      ## .github/workflows/test.yml ##
+     @@ .github/workflows/test.yml: jobs:
+    -         run: bash tests/test_site_purge.sh
+    +         run: bash tests/test_site_batch.sh
+            - name: The site's index of main (lib/mainindex.ts, tools/main_sync.py, the main_sync queue action)
+              run: node --experimental-strip-types --no-warnings --test tests/mainindex.test.mjs && bash tests/test_main_sync.sh
+     -      - name: The site's claims on the remote checking server (tools/site_batch_remote.sh, tools/leanfast.py, mock server)
+    @@ tools/batch_pr.sh
+     @@
+      # at once, 2), BATCH_MAX (files, 200), HOLD_HOURS (48), DRY_RUN=1 (check and report only), CREDIT_ONLY=1 (send the
+      # credit of a batch already on main again; the site records each file under its own link, so sending again is safe),
+    - # CHECK (the checker, default this checkout's tools/batch_check.sh).
+    + # CHECK (the checker, default this checkout's tools/batch_check.sh), BATCH_PR_DEADLINE and BATCH_ALONE_SECONDS (below).
+     +# SITE_NO_LOCAL_LEAN=1 (a runner that must never run a submission's Lean: batch-pr.yml sets it on every runner that is
+     +# not GitHub-hosted): a batch's files are checked here with Lean (CHECK), so no batch is checked: a pull request's run
+     +# and --queue refuse (exit 9), the loop skips the batches (its site claims, tools/site_batch.sh, go to the checking
+6:  17183356a ! 6:  9613ec1f6 site claims on the checking server: OMA_NO_LOCAL_CHECKS, the rented label for the site lanes and the merger only
+    @@ tests/test_batch_pr.sh: rc=0; WS="$fx/ws" BC="$fx/bc" CHECK="$fx/check-nl.sh" SI
+     
+      ## tests/test_check_times.sh ##
+     @@
+    - # reads the check's exit status exactly (137 under the memory cap is "out of memory"); it takes check.sh's phases from
+    - # the sandbox's log, where the submission can forge lines, only as known names and bounded values, and never its wall,
+    - # CPU, memory or the lint it timed itself; `commit` prints the line on standard error and one verdict line on standard
+    --# output; the worker logs it with the pull request. No Lean and no bubblewrap here: stubs. Run: bash tests/test_check_times.sh
+    -+# output; the worker logs it with the pull request. Under OMA_NO_LOCAL_CHECKS=1 both refuse to start. No Lean and no bubblewrap here: stubs. Run: bash tests/test_check_times.sh
+    + # sandbox's log, where the submission can forge lines, only as known names and bounded values, and never its wall or the
+    + # lint it timed itself; GNU time's figures only bounded; a check with no verdict leaves the end of its log ($W/tail,
+    + # one printable line, check times lines left out); `commit` prints the lines on standard error and one verdict line on
+    +-# standard output; the worker logs them with the pull request. No Lean and no bubblewrap here: stubs.
+    ++# standard output; the worker logs them with the pull request. Under OMA_NO_LOCAL_CHECKS=1 both refuse to start.
+    ++# No Lean and no bubblewrap here: stubs.
+    + # Run: bash tests/test_check_times.sh
+      set -uo pipefail
+      repo=$(cd "$(dirname "$0")/.." && pwd)
+    - T=$(mktemp -d)
+     @@ tests/test_check_times.sh: commit_check "$T/wc" 7 abc > "$T/out" 2> "$T/err"
+          '#5 head5aaaaa check times: wall=1.00 total=0.90' | diff -u - "$BC/got"
+      ) || fail "worker log: $(tail -n 20 "$T/worker/log")"
+7:  59f617336 ! 7:  e291480aa site claims on the checking server: round 12 (Codex 1, 2, 4, 5; Antigravity 3, 6-9; nits)
+    @@ tools/site_batch.sh: if [[ ${1:-} == --main-sync ]]; then
+     @@ tools/site_batch.sh: ms_invalidate() {
+      }
+      main_sync() {  # $1: delta (a claim run: never a full load) | full (--main-sync)
+    -   local mode=$1 round st R P PA OBS OC GEN SID SSEQ pa C obs rel base expect esync eseq n k ans res sid s fetched=0 f full_min idx bf
+    +   local mode=$1 round st R P PA OBS OC GEN SID SSEQ pa C obs rel base expect esync eseq n k ans res sid s fetched=0 f full_min idx bf m
+     -  full_min=${SITE_MAIN_SYNC_FULL_MIN:-300}; [[ $full_min =~ ^[0-9]+$ ]] || full_min=300
+     +  full_min=${SITE_MAIN_SYNC_FULL_MIN:-300}; [[ $full_min =~ ^[0-9]+$ ]] || full_min=300; full_min=$(( 10#$full_min ))
+        rm -rf "${MS_DIR:?}"; mkdir -p "$MS_DIR" || return 1
+    @@ tools/site_batch.sh: purge_bounded() {
+        (( d == 0 || d >= $(date +%s) + b )) || b=$(( d - $(date +%s) ))
+        (( b > 6 )) || { log "main index: no time for a sync before the deadline"; exit 0; }
+        ms_bounded full "$b"
+    -   # then the queue's purge, confirmed on main as this job fetches it (above), in its own budget
+    -   if [[ ${SITE_PURGE:-1} != 0 ]]; then
+    +@@ tools/site_batch.sh: if [[ ${1:-} == --main-sync ]]; then
+    +     # never a takeover of another sync, no fetch of its own) of ONE call at most (MS_MAX_CALLS=1: a confirmation or a
+    +     # one-chunk delta, each applied and published in one transaction, so nothing is ever left pending; a larger delta is
+    +     # left to the next sync), in a short budget of its own (SITE_PURGE_RESYNC_SECONDS, 90)
+    +-    r=${SITE_PURGE_REOBSERVE:-120}; [[ $r =~ ^[0-9]+$ ]] || r=120
+    ++    r=${SITE_PURGE_REOBSERVE:-120}; [[ $r =~ ^[0-9]+$ ]] || r=120; r=$(( 10#$r ))
+    +     if (( $(date -u +%s) - MAIN_OBSERVED >= r )); then
+    +       while (( $(date -u +%s) <= MAIN_OBSERVED )); do command sleep 0.1; done
+    +-      q=${SITE_PURGE_RESYNC_SECONDS:-90}; [[ $q =~ ^[0-9]+$ ]] || q=90
+    ++      q=${SITE_PURGE_RESYNC_SECONDS:-90}; [[ $q =~ ^[0-9]+$ ]] || q=90; q=$(( 10#$q ))
+    +       (( d == 0 || d >= $(date +%s) + q )) || q=$(( d - $(date +%s) ))
+    +       if (( q >= 30 )); then
+    +         t0=$(date +%s); MAIN_OBSERVED=$(date -u +%s)
+    +@@ tools/site_batch.sh: if [[ ${1:-} == --main-sync ]]; then
+    +         log "main index: no time to observe main again before the purge"
+    +       fi
+    +     fi
+     -    p=${SITE_PURGE_SECONDS:-180}; [[ $p =~ ^[0-9]+$ ]] || p=180
+     +    p=${SITE_PURGE_SECONDS:-180}; [[ $p =~ ^[0-9]+$ ]] || p=180; p=$(( 10#$p ))
+          (( d == 0 || d >= $(date +%s) + p )) || p=$(( d - $(date +%s) ))
+-:  --------- > 8:  886a9229f rebase on main fb73c46ba: #217929's deadline run is refused under both switches (test 18c)
