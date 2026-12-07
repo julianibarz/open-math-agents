@@ -29,7 +29,8 @@ print("helpers ok")
 # stub server: rejects files containing "BAD", never answers files containing "SLOW"; mode "busy" = something queued, "full" = 429
 class Stub(http.server.BaseHTTPRequestHandler):
     mode, batches, deleted, sigs, queued, lost_mode, limit, fail_delete = "ok", [], [], set(), 0, "", 120, False
-    mine = None  # this key's own queued jobs, like the gateway's per-key "queued" (None: field left out)
+    mine = None
+    api_sha = None   # the commits API stub's answer (None: an empty list)  # this key's own queued jobs, like the gateway's per-key "queued" (None: field left out)
 
     def log_message(self, *a):
         pass
@@ -45,6 +46,10 @@ class Stub(http.server.BaseHTTPRequestHandler):
         Stub.sigs.add(s)
 
     def do_GET(self):
+        if self.path.startswith("/repos/t/r/commits?"):  # the GitHub commits API (resume after a force push)
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            assert q["sha"] == ["main"] and q["per_page"] == ["1"] and q["until"]
+            return self.reply(200, [{"sha": Stub.api_sha}] if Stub.api_sha else [])
         assert self.headers["X-LF-Key"] == "k"
         self.sig_once()
         u = urllib.parse.urlsplit(self.path)
@@ -132,7 +137,8 @@ def commit(files, msg):
 g("init", "-q"); commit({"README.md": "x"}, "base")
 commit({"proofs/a.lean": "ok a", "proofs/b.lean": "BAD b", "tools/x.lean": "not sent", "statements/s.lean": "ok s"}, "land")
 env = dict(os.environ, LEANFAST_URL=f"http://127.0.0.1:{srv.server_address[1]}", LEANFAST_KEY_ID="k", LEANFAST_SECRET="00" * 32,
-           MAIN_DIR=str(main), STATE_DIR=str(state), OUT_DIR=str(out), RUN_ID="7", RUN_ATTEMPT="1", WAIT_S="20")
+           MAIN_DIR=str(main), STATE_DIR=str(state), OUT_DIR=str(out), RUN_ID="7", RUN_ATTEMPT="1", WAIT_S="20",
+           GITHUB_REPOSITORY="t/r", GITHUB_API_URL=f"http://127.0.0.1:{srv.server_address[1]}", GH_TOKEN="")
 
 
 def run(mode="ok", **kw):
@@ -150,8 +156,13 @@ def run(mode="ok", **kw):
     return r, json.loads((state / "live/state.json").read_text()), json.loads((state / "live/summary.json").read_text())
 
 
-# 1. first run: no cursor -> starts FIRST_SINCE_H back (both commits are recent: base is the root, so all 3 files are new)
-r, st, sm = run(FIRST_SINCE_H="1000")
+# 1. first run: no cursor -> follows main from its head, nothing sent; START_AT (the root) sends all 3 files
+n0 = len(Stub.batches); r, st, sm = run()
+assert len(Stub.batches) == n0 and st["cursor"] and sm["matrix"] == {} and "following main from" in r.stdout
+(state / "live/state.json").unlink(); (state / "live/summary.json").unlink()
+root_sha = subprocess.run(["git", "-C", str(main), "rev-list", "--max-parents=0", "HEAD"], capture_output=True, text=True).stdout.strip()
+r, st, sm = run(START_AT=root_sha)
+assert "[" in r.stderr and "main head" in r.stderr  # progress lines on stderr
 assert st["cursor"] == subprocess.run(["git", "-C", str(main), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
 assert sm["matrix"] == {"accepted->accepted": 2, "accepted->rejected": 1}, sm
 assert sm["false_rejects"][0]["path"] == "proofs/b.lean" and sm["false_rejects"][0]["log"] == "err"
@@ -219,7 +230,7 @@ assert [b["key"] for b in st["backlog"]] == ["pos:proofs/h.lean"]
 r, st, sm = run()
 assert st["backlog"] == [] and "not on main any more" in r.stdout
 s0 = json.loads((state / "live/state.json").read_text()); s0["cursor"] = "0" * 40; (state / "live/state.json").write_text(json.dumps(s0))
-r, st, sm = run(FIRST_SINCE_H="1000")
+r, st, sm = run()
 assert "::error" in r.stderr and sm["cursor_resets"][-1]["cursor"] == "0" * 40
 print("run 9 ok")
 
@@ -299,6 +310,86 @@ commit({"proofs/skip_checks_x.lean": "ok"}, "land sc")
 r, st, sm = run(RUN_ID="23")
 assert st["backlog"] == [] and sm["skipped"][-1]["path"] == "proofs/skip_checks_x.lean" and not (out / "FATAL").exists()
 print("run 12b ok")
+
+# 14. main fetched from a URL (treeless, depth 1: no history): the cursor commit fetched alone, blobs prefetched
+g("config", "uploadpack.allowFilter", "true"); g("config", "uploadpack.allowAnySHA1InWant", "true")
+commit({"proofs/u1.lean": "ok u1", "statements/u2.lean": "BAD u2"}, "land u1 u2")
+clone = tmp / "clone"
+before = dict(sm["matrix"])
+r, st, sm = run(RUN_ID="30", MAIN_URL=main.as_uri(), MAIN_DIR=str(clone))
+assert st["backlog"] == [] and sm["matrix"].get("accepted->rejected", 0) == before.get("accepted->rejected", 0) + 1, r.stderr
+assert subprocess.run(["git", "-C", str(clone), "rev-parse", "--is-shallow-repository"], capture_output=True, text=True).stdout.strip() == "true"
+import shutil; shutil.rmtree(clone)
+s0 = json.loads((state / "live/state.json").read_text()); s0["cursor"] = "1" * 40; (state / "live/state.json").write_text(json.dumps(s0))
+r, st, sm = run(RUN_ID="31", MAIN_URL=main.as_uri(), MAIN_DIR=str(clone))
+assert "::error" in r.stderr and sm["cursor_resets"][-1]["cursor"] == "1" * 40; shutil.rmtree(clone)
+# prefetch: the blobs of a chunk are here afterwards without any lazy fetch
+commit({"proofs/v1.lean": "ok v1", "proofs/v2.lean": "ok v2"}, "land v1 v2")
+os.environ.update(MAIN_URL=main.as_uri(), MAIN_DIR=str(clone))
+h = live.fetch_main()
+live.prefetch(["proofs/v1.lean", "proofs/v2.lean", "proofs"], h)
+for p in ("proofs/v1.lean", "proofs/v2.lean"):
+    oid = live.tree_entries(h, [p])[p][1]
+    assert subprocess.run(["git", "-C", str(clone), "cat-file", "-e", oid], env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}).returncode == 0
+assert live.content_of({"path": "proofs"}, h) is None  # a directory is not a file
+del os.environ["MAIN_URL"]; shutil.rmtree(clone)
+r, st, sm = run(RUN_ID="32", MAIN_URL=main.as_uri(), MAIN_DIR=str(clone)); shutil.rmtree(clone)
+assert st["backlog"] == []
+# force push: the server serves only reachable commits; the old cursor is gone -> resume from the commits API's answer
+g("config", "uploadpack.allowAnySHA1InWant", "false"); g("config", "uploadpack.allowReachableSHA1InWant", "true")
+keep_sha = subprocess.run(["git", "-C", str(main), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+commit({"proofs/w1.lean": "ok w1"}, "land w1 (to be rewritten)")
+r, st, sm = run(RUN_ID="33", MAIN_URL=main.as_uri(), MAIN_DIR=str(clone)); shutil.rmtree(clone)
+g("reset", "-q", "--hard", keep_sha); commit({"proofs/w2.lean": "ok w2"}, "land w2 after a force push")
+g("reflog", "expire", "--expire=now", "--all"); g("gc", "-q", "--prune=now")  # the server drops the rewritten commit
+Stub.api_sha = keep_sha; n = len(Stub.batches)
+r, st, sm = run(RUN_ID="34", MAIN_URL=main.as_uri(), MAIN_DIR=str(clone)); shutil.rmtree(clone); Stub.api_sha = None
+assert "not on the server any more" in r.stderr and sm["cursor_resets"][-1]["base"] == keep_sha, r.stderr
+assert [f["path"] for b in Stub.batches[n:] for f in b["files"]] == ["proofs/w2.lean"]
+print("run 14 ok")
+
+# 14b. a cursor that cannot be fetched NOW (network) stops the run: nothing published, cursor kept
+os.environ["MAIN_URL"] = "https://example.invalid/x"
+real = live.fetch, live.have_commit
+live.fetch, live.have_commit = (lambda *a, **k: "failed"), (lambda c: False)
+live.nap = lambda s: None
+try:
+    live.find_base({"cursor": "2" * 40}, "3" * 40, []); raise AssertionError("no stop")
+except SystemExit as e:
+    assert "nothing published" in str(e)
+assert live.get_commit("--upload-pack=x") == "missing" and live.get_commit(5) == "missing"
+live.fetch, live.have_commit = real
+del os.environ["MAIN_URL"]
+# START_AT: refused unless a full sha of a commit; ignored when a cursor exists
+for bad in ("--upload-pack=touch /tmp/x", "abc", "0" * 40):
+    r0 = subprocess.run([sys.executable, "-I", str(ROOT / "tools/leanfast_shadow_live.py")], env={**env, "START_AT": bad, "STATE_DIR": str(tmp / "nostate")},
+                        capture_output=True, text=True)
+    assert r0.returncode != 0 and "START_AT" in r0.stderr and "\n" not in bad, r0.stderr
+r, st, sm = run(RUN_ID="35", START_AT="0" * 40)  # a cursor exists: START_AT is not used
+print("run 14b ok")
+
+# 15. a git command that hangs is killed (with its children) at its timeout
+import time as _t
+os.environ["MAIN_DIR"] = str(main)
+t = _t.time()
+try:
+    live.git_run("-c", "alias.hang=!sh -c 'sleep 60 & sleep 60'", "hang", cap=1); raise AssertionError("no timeout")
+except subprocess.TimeoutExpired:
+    pass
+assert _t.time() - t < 5, _t.time() - t
+live.RUN_END[0] = _t.time() - 1  # the run's end has come: no git command starts
+try:
+    live.git_run("status"); raise AssertionError("ran past the end")
+except subprocess.TimeoutExpired:
+    pass
+try:
+    live.req("GET", "/v1/capacity"); raise AssertionError("ran past the end")
+except TimeoutError:
+    pass
+live.ORPHANS.clear(); live.RUN_END[0] = float("inf")
+live.retry_orphans([{"batch_id": "b1", "tries": 3}], [], _t.time() - 1)  # out of time: kept as they are
+assert live.ORPHANS == [{"batch_id": "b1", "tries": 3}]
+print("run 15 ok")
 
 # 13. a broken state file stops the run instead of starting over
 (state / "live/state.json").write_text("{broken")
