@@ -36,13 +36,14 @@ if os.environ.get("GH_FAIL") or a[:2] != ["api", "graphql"]:
 v = dict(x.split("=", 1) for x in a[2:] if "=" in x)
 fx = json.load(open(os.environ["GH_FIXTURE"]))
 q = v["query"]
+cost = {"remaining": int(os.environ.get("GH_LEFT", "5000")), "cost": int(os.environ.get("GH_COST", "1"))}
 if "$c:" in q:
-    data = {"repository": {"pullRequest": fx["pages"].get(f"{v['n']}:{v['c']}")}}
+    data = {"repository": {"pullRequest": fx["pages"].get(f"{v['n']}:{v['c']}")}, "rateLimit": cost}
 elif "$n:" in q:
     data = {"repository": {"pullRequest": fx["prs"].get(v["n"])}}
 else:
     data = {"repository": {f"p{n}": fx["prs"].get(n) for n in re.findall(r"p([0-9]+): pullRequest", q)},
-            "rateLimit": {"remaining": int(os.environ.get("GH_LEFT", "5000"))}}
+            "rateLimit": cost}
 errors = [{"type": "NOT_FOUND", "path": ["repository", k]} for k, v in data["repository"].items() if v is None]
 print(json.dumps({"data": data, **({"errors": errors} if errors else {})}))
 '''
@@ -240,7 +241,7 @@ class FilingOrderUnit(unittest.TestCase):
     def test_only_files_that_can_land_count(self):
         # a deleted proof, a modified statement: cannot land, hold nothing; a modified proof (shorter) can
         self.f.refresh([details(10, "bob", H(10), T0 - 9000, title="[batch] 3", files=(P9, "statements/mo-9.lean", "proofs/mo-1.lean"),
-                                change={P9: "REMOVED", "statements/mo-9.lean": "MODIFIED", "proofs/mo-1.lean": "MODIFIED"}),
+                                change={P9: "DELETED", "statements/mo-9.lean": "MODIFIED", "proofs/mo-1.lean": "MODIFIED"}),
                         details(20, "alice", H(20), T0 - 600)])
         self.assertEqual(self.f.open()["prs"]["10"]["files"], ["proofs/mo-1.lean"])
         self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 60), ["clear"])
@@ -252,6 +253,51 @@ class FilingOrderUnit(unittest.TestCase):
         f.refresh([details(10, "bob", H(10), T0 - 9000, title="[batch] big", files=many, more=(P9,)), details(20, "alice", H(20), T0 - 600)],
                   env={"BATCH_MAX": "25"})
         self.assertEqual((f.gql_calls(), f.decision(P9, "alice", 20, H(20), T0 + 60)), (1, ["clear"]))
+
+    def test_change_types_per_lane(self):
+        ch = {"proofs/r.lean": "RENAMED", "proofs/c.lean": "COPIED", "proofs/t.lean": "CHANGED", "proofs/d.lean": "DELETED",
+              "proofs/m.lean": "MODIFIED", "statements/m.lean": "MODIFIED", "proofs/a.lean": "ADDED"}
+        self.f.refresh([details(10, "bob", H(10), T0 - 9000, title="[batch] 7", files=tuple(ch), change=ch)] +
+                       [details(11 + i, "bob", H(11 + i), T0 - 9000, files=(p,), change=ch) for i, p in enumerate(ch)])
+        o = self.f.open()["prs"]
+        self.assertEqual(sorted(o["10"]["files"]), ["proofs/a.lean", "proofs/c.lean", "proofs/m.lean", "proofs/r.lean"])
+        singles = {p: o[str(11 + i)]["files"] for i, p in enumerate(ch)}   # a single pull request: added, or a changed proof
+        self.assertEqual({p for p, f in singles.items() if f}, {"proofs/a.lean", "proofs/m.lean"})
+
+    def test_renames_count_twice_against_batch_max(self):
+        ren = tuple(f"proofs/r-{i}.lean" for i in range(13))
+        self.f.refresh([details(10, "bob", H(10), T0 - 9000, title="[batch] 13 renames", files=ren,
+                                change={p: "RENAMED" for p in ren})], env={"BATCH_MAX": "25"})
+        self.assertEqual(self.f.open()["prs"]["10"]["files"], [])   # 26 entries for the batch job: it lands none
+
+    def test_points_spent_counted_from_github(self):
+        prs = [details(n, "bob", H(n), T0 - 9000) for n in range(100, 200)]
+        self.f.refresh(prs, env={"GH_COST": "400", "OMA_FILING_POINTS": "1000"})   # 3 calls of 400 points: stop
+        self.assertEqual(self.f.gql_calls(), 3)
+        self.assertFalse(self.f.open()["ready"])
+
+    def test_warm_up_rereads_known_ones_first(self):
+        # bob's #10 and alice's #20 are read; then 60 new ones appear and #10 gets a comment (updated): with room for
+        # one call, #10 is read again first and still holds alice's later #20 during the warm-up
+        bob, alice = details(10, "bob", H(10), T0 - 9000), details(20, "alice", H(20), T0 - 600)
+        self.f.refresh([bob, alice], listed=[(10, H(10), T0 - 9000, "main", "a"), (20, H(20), T0 - 600, "main", "a")],
+                       env={"OMA_FILING_POINTS": "1"})
+        (self.f.dir / "ready").unlink(missing_ok=True)   # (as if switched on with many unread)
+        new = [details(n, "carol", H(n), T0 - 300) for n in range(100, 160)]
+        self.f.refresh([bob, alice] + new, end=T0 + 900, env={"OMA_FILING_POINTS": "1"},
+                       listed=[(10, H(10), T0 - 9000, "main", "b"), (20, H(20), T0 - 600, "main", "a")] +
+                              [(d["number"], d["headRefOid"], d["createdAt"]) for d, _ in new])
+        self.assertFalse(self.f.open()["ready"])
+        self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 960)[-1].split()[:2], ["earlier", "10"])
+
+    def test_switched_off_and_on_warms_up_again(self):
+        self.f.refresh([details(10, "bob", H(10), T0 - 9000)])
+        self.assertTrue((self.f.dir / "ready").exists())
+        # (merger_loop.sh filing_refresh with the switch off removes both)
+        (self.f.dir / "ready").unlink()
+        (self.f.dir / "open.json").unlink()
+        self.f.refresh([details(n, "bob", H(n), T0 - 9000) for n in range(100, 160)], env={"OMA_FILING_POINTS": "1"})
+        self.assertFalse(self.f.open()["ready"])
 
     def test_heads_read_once_and_unread_ones_hold(self):
         bob, alice = details(10, "bob", H(10), T0 - 9000), details(20, "alice", H(20), T0 - 600)

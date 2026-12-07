@@ -150,12 +150,14 @@ def floor_time(pr):
     return max(t)
 
 
-def landable(node):
-    """A file that can land as a submission: a new file under proofs/, reductions/ or statements/ (a rename's or copy's
-    new path is one too: the batch job diffs without renames), or a changed proof (a shorter one); as batch_pr.sh."""
+def landable(node, batch):
+    """A file that can land as a submission: a new file under proofs/, reductions/ or statements/, or a changed proof
+    (a shorter one), as verdict_one.sh (added, or modified proofs/) and batch_pr.sh (git diff --no-renames: A, or M
+    under proofs/; a rename's or a copy's new path is an A there, so it counts in a [batch] only). Not a type change
+    (CHANGED) or a deletion."""
     path, change = node.get("path") or "", node.get("changeType") or ""
-    return bool(PATH_RE.fullmatch(path)) and (change in ("ADDED", "RENAMED", "COPIED") or
-                                              (change in ("MODIFIED", "CHANGED") and path.startswith("proofs/")))
+    new = ("ADDED", "RENAMED", "COPIED") if batch else ("ADDED",)
+    return bool(PATH_RE.fullmatch(path)) and (change in new or (change == "MODIFIED" and path.startswith("proofs/")))
 
 
 def all_files(repo, number, pr, deadline, budget):
@@ -186,7 +188,10 @@ def all_files(repo, number, pr, deadline, budget):
             raise RuntimeError("head moved while its files were read")
         out += d["files"]["nodes"]
         page = d["files"]["pageInfo"]
-    return [n["path"] for n in out if landable(n)]
+    # (the batch job counts a rename twice, its deletion and its addition: past BATCH_MAX it lands nothing)
+    if batch and len(out) + sum(1 for n in out if n.get("changeType") == "RENAMED") > env_int("BATCH_MAX", 200):
+        return None
+    return [n["path"] for n in out if landable(n, batch)]
 
 
 def note_budget(budget, d):
@@ -212,6 +217,7 @@ def read_details(repo, numbers, deadline, files, budget):
     for i in range(0, len(numbers), 30):
         left = deadline - time.time()
         if left < 5 or budget["low"] or budget["file"].exists():
+            budget["stopped"] = True
             break
         part = numbers[i:i + 30]
         q = "query($o:String!,$r:String!){rateLimit{remaining cost} repository(owner:$o,name:$r){%s}}" % " ".join(
@@ -222,6 +228,7 @@ def read_details(repo, numbers, deadline, files, budget):
             note_budget(budget, d)
         except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
             print(f"filing order: {e}", file=sys.stderr)
+            budget["stopped"] = True
             break
         for n in part:
             pr = repo_d.get(f"p{n}")
@@ -232,6 +239,8 @@ def read_details(repo, numbers, deadline, files, budget):
                     pr["allFiles"] = all_files(repo, n, pr, deadline, budget)
                 except (RuntimeError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
                     print(f"filing order: #{n}: {e}", file=sys.stderr)
+                    if "head moved" not in str(e):   # (moved: read at the next listing, not a stop)
+                        budget["stopped"] = True
                     continue
             out[n] = pr
     return out
@@ -306,7 +315,7 @@ def refresh(root, open_all, start, end):
                 listed[n] = (head, created, row.get("base"), row.get("updated_at"), str(row.get("title") or ""))
     key = lambda n: f"{n}:{listed[n][0]}"
     deadline = time.time() + env_int("OMA_FILING_READ_SECONDS", 240)
-    budget = {"low": False, "file": root / "budget_low", "spent": 0}
+    budget = {"low": False, "file": root / "budget_low", "spent": 0, "stopped": False}
     into_main = lambda n: listed[n][2] in (None, "main")   # (the listing's base: older listings do not say)
     # heads not read yet (into main): everything, files included; heads read before whose pull request changed since
     # (its updatedAt in the listing moved: a reopening, retargeting, new title): what may change without a new head,
@@ -315,8 +324,10 @@ def refresh(root, open_all, start, end):
     # (batches first: a batch whose head has no server time needs its own row read; then oldest first, as verdicts go)
     want = sorted((n for n in listed if key(n) not in recs and into_main(n)),
                   key=lambda n: (not BATCH_TITLE.match(listed[n][4]), n))
-    again = sorted(n for n in listed if key(n) in recs and listed[n][3] and recs[key(n)].get("updated") != listed[n][3])
-    got = read_details(repo, want, deadline, True, budget)
+    # (pull requests read before and changed since go first, batches first: cheap, and a known earlier submission must
+    # not stop holding, nor a batch lose its published row, while tens of thousands of new ones are read)
+    again = sorted((n for n in listed if key(n) in recs and listed[n][3] and recs[key(n)].get("updated") != listed[n][3]),
+                   key=lambda n: (not BATCH_TITLE.match(recs[key(n)]["title"]), n))
     reread = []
     for n, pr in read_details(repo, again, deadline, False, budget).items():
         r = recs[key(n)]
@@ -331,7 +342,7 @@ def refresh(root, open_all, start, end):
                 reread.append(n)
             continue
         r.update(new, updated=listed[n][3])
-    got.update(read_details(repo, reread, deadline, True, budget))
+    got = read_details(repo, reread + want, deadline, True, budget)
     for n, pr in got.items():
         if pr.get("headRefOid") == listed[n][0]:   # (else pushed again since the listing: read at the next one)
             recs[key(n)] = {**life(pr), "files": pr["allFiles"], "updated": listed[n][3]}
@@ -374,8 +385,9 @@ def refresh(root, open_all, start, end):
     # "unresolved" for the other lanes), so switching on over tens of thousands of open pull requests pauses nothing;
     # known earlier submissions hold from the start. Once all are read: ready, for good (open.json, and filing/ready).
     unread = sum(1 for v in prs.values() if v["files"] is None and not v.get("out"))
-    was_ready = bool(old.get("ready")) if isinstance(old, dict) else False
-    ready = was_ready or (fdir / "ready").exists() or unread == 0
+    # (filing/ready is the one record of it; ready once a refresh read everything it set out to read without stopping
+    # for time, budget or an error: what is still unread then was pushed again or deleted since the listing)
+    ready = (fdir / "ready").exists() or unread == 0 or not budget["stopped"]
     if ready and not (fdir / "ready").exists():
         write_whole(fdir / "ready", f"{end}\n")
         print(f"filing order: every open pull request read: warm-up over, unread pull requests now hold")
@@ -403,8 +415,11 @@ def since(root):
         elif not isinstance(v.get("filed"), int):
             # not read yet: its files are unknown (view=earliest lists it as unresolved, the batch job waits for it),
             # for at most OMA_FILING_STALE_GO after its first sighting, as check() (then matched by its title only)
-            # (warming up: none; they hold nothing yet)
-            out[k] = {"u": 1} if ready and now - int(v.get("unread", v.get("seen", now))) <= stale_go else {}
+            # (warming up: they hold nothing, also not by their title in the site's view=earliest)
+            if not ready:
+                out[k] = {"x": 1}
+            else:
+                out[k] = {"u": 1} if now - int(v.get("unread", v.get("seen", now))) <= stale_go else {}
         else:
             files = v.get("files") or []
             if not v.get("batch") and len(files) != 1:
