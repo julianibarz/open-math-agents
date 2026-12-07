@@ -253,7 +253,7 @@ for bad in "EVENT=pull_request REF=refs/heads/main" "EVENT=pull_request_target R
 done
 # runs-on: the rented label (repository variable RENTED_RUNNER_LABEL) for a site lane's run only; the merger
 # (backlog.yml) is always ubuntu-latest, whatever the variables (its secrets never reach a self-hosted runner). The expressions evaluated: && and || return an operand, as
-# GitHub's do; an empty string is false.
+# GitHub's do; an empty string is false. Every other job of every workflow (.yml and .yaml, as parsed) runs on ubuntu-latest.
 python3 -I - "$here/.github/workflows/batch-pr.yml" "$here/.github/workflows/backlog.yml" <<'PY' || fail "runs-on"
 import json, re, sys, yaml
 def ev(expr, inputs, vars):
@@ -278,10 +278,18 @@ assert ev(bp, {"lane": "site-0"}, {"MERGER_RUNNER_LABEL": "lts-rented"}) == "ubu
 assert ev(bp, {}, {"RENTED_RUNNER_LABEL": "lts-rented", "MERGER_RUNNER_LABEL": "lts-rented"}) == "ubuntu-latest", bp   # (a batch run)
 assert "MERGER_RUNNER_LABEL" not in bp
 import glob, os
-for w in glob.glob(os.path.join(os.path.dirname(sys.argv[1]), "*.yml")):
+wd = os.path.dirname(sys.argv[1])
+ws = sorted(glob.glob(os.path.join(wd, "*.yml")) + glob.glob(os.path.join(wd, "*.yaml")))
+assert len(ws) > 1 and sys.argv[1] in ws and sys.argv[2] in ws, ws
+for w in ws:
     t = open(w).read()
     if os.path.basename(w) != "batch-pr.yml":
         assert "vars.RENTED_RUNNER_LABEL" not in t and not re.search(r"runs-on:.*(self-hosted|vars\.)", t), ("only batch-pr.yml may leave GitHub-hosted runners", w)
+    # (every job of every workflow GitHub-hosted, as parsed: a runs-on in any YAML form, a list or a block, included;
+    # the one exception batch-pr.yml's batch job, checked above)
+    for job, spec in (yaml.safe_load(t).get("jobs") or {}).items():
+        if (os.path.basename(w), job) != ("batch-pr.yml", "batch"):
+            assert spec.get("runs-on") == "ubuntu-latest", ("every job but batch-pr.yml's batch runs on ubuntu-latest", w, job, spec.get("runs-on"))
 PY
 # OMA_NO_LOCAL_CHECKS comes from the runner's own environment: no workflow sets, clears or overrides it (no env: key of
 # that name at any level, no env: from an expression, no write to GITHUB_ENV, no unset/export/assignment in a step),

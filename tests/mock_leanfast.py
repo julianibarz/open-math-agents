@@ -19,6 +19,10 @@ whose upstream answer was lost), dup503 ("n": the next n POSTs of a client_batch
 capdelays (seconds, one a line, each taken by one capacity call before it answers), body413 ("n": the next n POSTs
 answer 413 before the signature is checked, as lts-api's read_body for a body it could not read whole), lost503 ("n": the
 next n POSTs answer 503 and make no batch, as a proxy that never reached lts-api).
+One mock serves every case of a test script: POST /mock/reset (unsigned, not logged) starts a new case, before its
+setup empties $MOCK_LF. A request of an earlier case still sleeping in the mock (postlate, postdelay, capdelays,
+deleteslow: its client long gone) is stale when it wakes: it answers 503 and touches no state file, so it never takes a
+counted state file (made503, noid, rooms, deletefail, an onpost hook, ...) meant for the case that follows.
 Verdicts by content: rejectme -> rejected (a Lean error line in the log), slowpoke -> fault timed_out in phase lean,
 slowbuild -> fault timed_out in phase build, flaky -> fault, lintbad -> fault "lint: ...", noparity -> accepted without
 the parity fields, sorrywarn -> accepted with a sorry warning in its log, silent -> accepted but no job event (only GET
@@ -47,6 +51,8 @@ LOCK = threading.Lock()
 BATCHES, BY_CLIENT = {}, {}
 SEQ = [0]
 SEEN = set()
+EPOCH = [0]   # (the case: POST /mock/reset; a request reads it when it arrives and, under LOCK, before each state file it
+# takes after a sleep: a request from an earlier case is stale)
 
 
 def read(name, default=""):
@@ -159,6 +165,13 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def stale(self):
+        """True (and a 503 sent) when this request arrived in an earlier case (POST /mock/reset since): call under LOCK."""
+        if self.epoch == EPOCH[0]:
+            return False
+        self.send(503, {"error": "mock: a request from an earlier case"})
+        return True
+
     def send(self, code, body, headers=None):
         b = json.dumps(body).encode()
         self.send_response(code)
@@ -193,6 +206,7 @@ class H(BaseHTTPRequestHandler):
         return self.rfile.read(n) if n else b""
 
     def do_GET(self):
+        self.epoch = EPOCH[0]
         if not self.auth(b""):
             return
         u = urllib.parse.urlparse(self.path)
@@ -206,6 +220,8 @@ class H(BaseHTTPRequestHandler):
                 time.sleep(float(ds[0]))
             limit = int(read("limit", "120"))
             with LOCK:
+                if self.stale():
+                    return
                 q = queued_now()
                 rooms = read("rooms").split()
                 if rooms:
@@ -258,7 +274,12 @@ class H(BaseHTTPRequestHandler):
         return self.send(404, {"error": "mock: unknown path"})
 
     def do_POST(self):
+        self.epoch = EPOCH[0]
         raw = self.body()
+        if self.path == "/mock/reset":   # (the test's setup: a new case)
+            with LOCK:
+                EPOCH[0] += 1
+            return self.send(200, {"epoch": EPOCH[0]})
         if urllib.parse.urlparse(self.path).path == "/v1/batches" and take("body413"):   # lts-api read_body: a body not read whole, refused before auth and the client_batch_id lookup
             return self.send(413, {"error": "body over 16 MiB or unreadable"})
         if not self.auth(raw):
@@ -274,19 +295,31 @@ class H(BaseHTTPRequestHandler):
         time.sleep(float(read("postdelay", "0") or 0))
         if any("toobig" in f.get("content", "") for f in b["files"]):
             return self.send(413, {"error": "payload too large"})
-        hook = read("onpost", None)
+        with LOCK:
+            if self.stale():
+                return
+            hook = read("onpost", None)
+            if hook is not None:
+                os.remove(os.path.join(D, "onpost"))
         if hook is not None:   # a test's hook, run once at the next POST (e.g. main moves while the files are checked)
-            os.remove(os.path.join(D, "onpost"))
             subprocess.run(["bash", "-c", hook], check=False)
-        if take("lost503"):   # the request never reached the server: no batch made
+        with LOCK:   # (the hook took time: the case may be over)
+            if self.stale():
+                return
+            lost = take("lost503")
+            down = not lost and read("down", None) is not None
+            full = not lost and not down and not take("fullskip") and take("full")
+        if lost:   # the request never reached the server: no batch made
             return self.send(503, {"error": "mock: upstream unreachable"})
-        if read("down", None) is not None:
+        if down:
             return self.send(503, {"error": "mock: down"})
-        if not take("fullskip") and take("full"):
+        if full:
             ra = read("retryafter", "1") or "1"
             return self.send(429, {"error": "queue full", "queued_all": 120, "limit": 120, "retry_after_s": int(ra)}, {"Retry-After": ra})
         limit = int(read("limit", "120"))
         with LOCK:
+            if self.stale():
+                return
             cb = b.get("client_batch_id")
             if cb and cb in BY_CLIENT and take("dup503"):
                 return self.send(503, {"error": "mock: upstream lost"})
@@ -315,19 +348,31 @@ class H(BaseHTTPRequestHandler):
                 BY_CLIENT[cb] = bid
         if take("postlate"):   # the batch is made, its answer comes late (the client may have given up)
             time.sleep(float(read("postlatesecs", "10") or 10))
-        if take("made503"):   # the batch is made, the answer lost on the way (a proxy's 503)
+        with LOCK:   # (after postlate's sleep the case may be over: its made503 and noid are not the next case's)
+            if self.stale():
+                return
+            lost = take("made503")
+            noid = not lost and take("noid")
+        if lost:   # the batch is made, the answer lost on the way (a proxy's 503)
             return self.send(503, {"error": "mock: upstream answer lost"})
-        if take("noid"):   # the batch is made, the answer names none
+        if noid:   # the batch is made, the answer names none
             return self.send(202, {"jobs": []})
         return self.send(202, {"batch_id": bid, "jobs": [{"id": j["id"], "job_id": j["job_id"], "path": j["path"]} for j in jobs]})
 
     def do_DELETE(self):
+        self.epoch = EPOCH[0]
         if not self.auth(b""):
             return
         time.sleep(float(read("deleteslow", "0") or 0))
-        if read("delete404", None) is not None:
+        with LOCK:
+            if self.stale():
+                return
+            gone, fail = read("delete404", None) is not None, False
+            if not gone:
+                fail = take("deletefail")
+        if gone:
             return self.send(404, {"error": "no such batch"})
-        if take("deletefail"):
+        if fail:
             return self.send(500, {"error": "mock: delete failed"})
         return self.send(202, {"cancelled": True})
 

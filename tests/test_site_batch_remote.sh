@@ -71,7 +71,10 @@ echo '{"verdict":"accepted","reason":"official"}'
 EOF
 chmod +x "$fx/check.sh"; export CHECK="$fx/check.sh"
 
+# setup: a new case. The mock checking server is told first (POST /mock/reset): a request of an earlier case still
+# sleeping in it (a postlate POST whose client gave up, say) then takes none of this case's state files when it wakes
 setup() {
+  curl -sf -o /dev/null -X POST "$LEANFAST_URL/mock/reset" || fail "the mock checking server did not start a new case"
   rm -rf "$fx/origin.git" "$fx/seed" "$fx/ws" "$fx/bc"* "${MOCK_SITE:?}"/* "${MOCK_LF:?}"/* "$fx/groups" "$fx/calls" "$fx/slowflags" "$fx/ghfail"
   git init -q --bare -b main "$fx/origin.git"; git init -q -b main "$fx/seed"
   mkdir -p "$fx/seed/statements" "$fx/seed/proofs" "$fx/seed/data"; echo '{}' > "$fx/seed/data/catalog.json"
