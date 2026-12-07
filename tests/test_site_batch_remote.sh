@@ -52,6 +52,12 @@ printf '%s\n' '#!/usr/bin/env bash' 'echo "unexpected gh $*" >&2; exit 1' > "$fx
 cat > "$fx/bin/gh" <<EOF
 #!/usr/bin/env bash
 [[ -e "$fx/ghfail" ]] && exit 1   # (87: the open batches cannot be listed)
+[[ " \$* " == *" search/issues "* ]] && echo search >> "$fx/searches"
+# (89-90: GitHub's secondary rate limit for the next n searches, ghlimit n; -1, every search)
+if [[ -s "$fx/ghlimit" ]] && n=\$(cat "$fx/ghlimit") && [[ \$n != 0 ]]; then
+  (( n > 0 )) && echo \$(( n - 1 )) > "$fx/ghlimit"
+  echo "gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)" >&2; exit 1
+fi
 if [[ " \$* " == *" search/issues "* ]]; then jq -r "\${!#}" <<< '{"total_count": 0, "incomplete_results": false, "items": []}'; exit \$?; fi
 echo "unexpected gh \$*" >&2; exit 1
 EOF
@@ -75,7 +81,7 @@ chmod +x "$fx/check.sh"; export CHECK="$fx/check.sh"
 # sleeping in it (a postlate POST whose client gave up, say) then takes none of this case's state files when it wakes
 setup() {
   curl -sf -o /dev/null -X POST "$LEANFAST_URL/mock/reset" || fail "the mock checking server did not start a new case"
-  rm -rf "$fx/origin.git" "$fx/seed" "$fx/ws" "$fx/bc"* "${MOCK_SITE:?}"/* "${MOCK_LF:?}"/* "$fx/groups" "$fx/calls" "$fx/slowflags" "$fx/ghfail"
+  rm -rf "$fx/origin.git" "$fx/seed" "$fx/ws" "$fx/bc"* "${MOCK_SITE:?}"/* "${MOCK_LF:?}"/* "$fx/groups" "$fx/calls" "$fx/slowflags" "$fx/ghfail" "$fx/ghlimit" "$fx/searches"
   git init -q --bare -b main "$fx/origin.git"; git init -q -b main "$fx/seed"
   mkdir -p "$fx/seed/statements" "$fx/seed/proofs" "$fx/seed/data"; echo '{}' > "$fx/seed/data/catalog.json"
   echo "s2" > "$fx/seed/statements/s2.lean"; echo "s3" > "$fx/seed/statements/s3.lean"; echo "s4" > "$fx/seed/statements/s4.lean"
@@ -1386,5 +1392,42 @@ SITE_DEADLINE=$(( $(date +%s) + 150 )) SITE_CHECK_MAX=20 SITE_REMOTE_TRY_TIMEOUT
   SITE_REMOTE_ACCEPT=land run || fail "real lapse: $(tail -5 "$fx/err")"
 grep -q "the claim holds nothing any more (its lease lapsed): nothing lands" "$fx/err" && [[ $(local_checks) == 0 && $(site_commits) == 0 ]] ||
   fail "real lapse: local $(local_checks), $(site_commits) commits: $(grep -E 'wave|lapse' "$fx/err" | tail -3)"
+
+# --- filing order unknown (7 Dec: GitHub's search rate limit) ---------------------------------------------------------
+# 89. The open batches cannot be listed at the claim (a secondary rate limit, HTTP 403): the claim is not given back; its
+# files are sent, the list is read again at the wave (backoff SITE_FO_RETRY_SECONDS) and, read, the files land in their
+# filing order; the proof whose statement is in the claim is sent after the statement landed, as always. Before: every
+# file back, exit 4, nothing sent.
+searches() { if [[ -s $fx/searches ]]; then grep -c . "$fx/searches"; else echo 0; fi; }
+setup; echo 6 > "$fx/ghlimit"
+printf '%s\n' "891 statements/f1.lean alice f1" "892/s891 proofs/f1.lean alice p-f1" "893 proofs/s2.lean bob p-s2" | claim
+SITE_FO_RETRY_SECONDS=0 SITE_REMOTE_ACCEPT=land BATCH_WAVE_SECONDS=1 run || fail "order unknown, then read: exit $RC: $(tail -5 "$fx/err")"
+[[ $(reported 891) == landed* && $(reported 892) == landed* && $(reported 893) == landed* && $(posts) == 2 && $(local_checks) == 0 ]] ||
+  fail "order unknown, then read: $(reported 891) / $(reported 892) / $(reported 893), $(posts) POSTs, local $(local_checks): $(tail -5 "$fx/err")"
+for m in "the open batches could not be read (filing order unknown): the files are checked" "the open batches read: filing order known" \
+  "GitHub's search rate limit: again in 0s"; do grep -qF "$m" "$fx/err" || fail "order unknown, then read: not logged: $m"; done
+! grep -q "cannot read the open batches" "$fx/err" || fail "order unknown, then read: the claim was given back"
+# (one search failed 6 times at the claim, no second list there; then the list once: its window and the updated one)
+(( $(searches) == 8 )) || fail "order unknown, then read: $(searches) searches (want 8)"
+
+# 90. The open batches cannot be listed at all: the files are still sent (the server got the POST); the accepted files go
+# back keeping their place (no try, no needsLocal), the proof of the accepted statement too (never sent); the server's
+# rejection is reported; nothing lands.
+setup; echo -1 > "$fx/ghlimit"
+printf '%s\n' "901 statements/f2.lean alice f2" "902/s901 proofs/f2.lean alice p-f2" "903 proofs/s2.lean bob rejectme" "904 proofs/s3.lean carol p-s3" | claim
+SITE_FO_RETRY_SECONDS=0 SITE_FO_LIST_SECONDS=10 SITE_REMOTE_ACCEPT=land BATCH_WAVE_SECONDS=1 run || fail "order never known: exit $RC: $(tail -5 "$fx/err")"
+fo="defer the open batches could not be read (filing order): tried again"
+[[ $(reported 901) == "$fo" && $(reported 904) == "$fo" && $(reported 902) == "defer not checked in this run: tried again" && $(reported 903) == "rejected Lean error"* ]] ||
+  fail "order never known: $(reported 901) / $(reported 902) / $(reported 903) / $(reported 904)"
+[[ $(nl 901) == 0 && $(nl 904) == 0 && $(site_commits) == 0 && $(local_checks) == 0 ]] || fail "order never known: needsLocal $(nl 901)/$(nl 904), $(site_commits) commits, local $(local_checks)"
+[[ $(jq -r '[.files[].path] | join(" ")' "$MOCK_LF/posts.log") == "statements/f2.lean proofs/s2.lean proofs/s3.lean" ]] ||
+  fail "order never known: sent $(jq -c '[.files[].path]' "$MOCK_LF/posts.log" 2>/dev/null)"
+grep -q "filing order unknown: 2 accepted files go back, keeping their place" "$fx/err" || fail "order never known: not logged: $(grep -E 'filing' "$fx/err" | tail -3)"
+
+# 91. The local path (no checking server) unchanged: the list tried twice, then every file back, exit 4, nothing sent.
+setup; echo -1 > "$fx/ghlimit"; echo "911 statements/f3.lean alice f3" | claim
+SITE_REMOTE_WAVES=0 run; rc=$RC
+if ! { (( rc == 4 )) && [[ $(reported 911) == "defer the open batches could not be read (filing order)" && $(posts) == 0 && $(local_checks) == 0 ]] &&
+  grep -q "the open batches could not be listed: again in" "$fx/err"; }; then fail "local path: exit $rc, $(reported 911), $(posts) POSTs, local $(local_checks)"; fi
 
 if (( FAILS == 0 )); then echo "site batch remote: all checks passed"; else echo "site batch remote: $FAILS FAILED"; exit 1; fi

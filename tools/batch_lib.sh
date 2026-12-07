@@ -247,8 +247,9 @@ prune_open_map() {
 # missed: each of those changes its update time, so at the end the batches updated since the list began are read (in
 # windows of their update time, as above: updated:>=<last update time seen>) and the ones not yet listed are added.
 # Search allows 30 requests a minute: requests are spaced by BATCH_LIST_GAP
-# (2 s), and a failed one is retried after 1, 2, 3 minutes (BATCH_LIST_RETRY_SLEEP, 60 s), GitHub's advice for a
-# rate limit with no reset time given.
+# (2 s), and a failed one is retried after 1, 2, 3 minutes (BATCH_LIST_RETRY_SLEEP, 60 s); one refused by a rate limit
+# (gh: HTTP 403 or 429, "rate limit") after GitHub's own wait if gh shows it, else 1, 2, 4, 8, 10 minutes (GitHub's
+# advice for a secondary rate limit with no reset time given), all within BATCH_LIST_SECONDS.
 list_open_batches() {
   local out=$1 since="" got q last count n a c u rest deadline windows=0 began ulast fail="" fresh
   local -A seen=()
@@ -257,17 +258,33 @@ list_open_batches() {
   began=$(date -u -d "@$(( $(date +%s) - 120 ))" +%Y-%m-%dT%H:%M:%SZ) || return 1
   _lob_search() {  # $1 query, $2 sort -> got: "<number> <author> <opened>" (a batch), then "P <number> <path>" for each
                    # file its description lists, or "- <opened>" lines; sort updated: each line starts with the update time
-    local tries=0 pre=""
+    local tries=0 pre="" err pause
     [[ $2 == updated ]] && pre='\($u) '
+    err=$(mktemp) || return 1
     until got=$(timeout 60 gh api -X GET search/issues -f q="$1" -f sort="$2" -f order=asc -f per_page=100 -f page=1 \
         --jq 'if .incomplete_results then error("incomplete search")
           else (.items[] | .number as $n | .updated_at as $u | if (.title | test("^\\s*\\[batch\\]"; "i"))
             then ("'"$pre"'\($n) \(.user.login) \(.created_at)",
               ([(.body // "") | scan("\\| `((?:proofs|reductions|statements)/[A-Za-z0-9_.\\x27-]+\\.lean)` \\|") | .[0]] | unique[] | "'"$pre"'P \($n) \(.)"))
-            else "'"$pre"'- \(.created_at)" end) end'); do
-      (( ++tries < 4 )) && (( $(date +%s) + tries * ${BATCH_LIST_RETRY_SLEEP:-60} < deadline )) || return 1
-      sleep $(( tries * ${BATCH_LIST_RETRY_SLEEP:-60} ))
+            else "'"$pre"'- \(.created_at)" end) end' 2> "$err"); do
+      tries=$(( tries + 1 )); head -3 "$err" | cut -c1-300 >&2
+      # a rate limit (HTTP 403 or 429, "rate limit"): its own wait when GitHub gives one (retry-after, x-ratelimit-reset),
+      # else 1, 2, 4, 8 minutes up to 10 (BATCH_LIST_RETRY_SLEEP the minute), up to 6 tries, within the deadline
+      if grep -qiE 'rate limit|HTTP 403|HTTP 429' "$err"; then
+        pause=$(grep -oiE 'retry-after: *[0-9]+' "$err" | grep -oE '[0-9]+$' | head -1)
+        if [[ -z $pause ]]; then pause=$(grep -oiE 'x-ratelimit-reset: *[0-9]+' "$err" | grep -oE '[0-9]+$' | head -1)
+          [[ -z $pause ]] || pause=$(( pause - $(date +%s) + 1 )); fi
+        [[ $pause =~ ^[0-9]{1,4}$ ]] && (( pause <= 600 )) || pause=$(( (1 << (tries - 1)) * ${BATCH_LIST_RETRY_SLEEP:-60} ))
+        (( pause <= 600 )) || pause=600
+        echo "open batches: GitHub's search rate limit: again in ${pause}s" >&2
+        if (( tries >= 6 || $(date +%s) + pause >= deadline )); then rm -f "$err"; return 1; fi
+      else
+        pause=$(( tries * ${BATCH_LIST_RETRY_SLEEP:-60} ))
+        if (( tries >= 4 || $(date +%s) + pause >= deadline )); then rm -f "$err"; return 1; fi
+      fi
+      sleep "$pause"
     done
+    rm -f "$err"
   }
   _lob_take() {  # got -> new batches appended to $out (their listed files to $out.paths); count, last (the last opening
                  # time on the page)
@@ -285,7 +302,7 @@ list_open_batches() {
   while :; do
     if (( ++windows > ${BATCH_LIST_WINDOWS:-500} )); then fail="over ${BATCH_LIST_WINDOWS:-500} search windows"; break; fi
     q="repo:$REPO is:pr is:open base:main in:title \"[batch]\""; [[ -z $since ]] || q="$q created:>=$since"
-    _lob_search "$q" created || { fail="the search failed 4 times"; break; }
+    _lob_search "$q" created || { fail="the search failed after its retries"; break; }
     _lob_take || return 1
     (( count >= 100 )) || break   # a short page: the end
     # a full page: the next window starts at its last opening time, which must have moved on (else over 100 pull
@@ -304,7 +321,7 @@ list_open_batches() {
       if (( ++windows > ${BATCH_LIST_WINDOWS:-500} )); then fail="over ${BATCH_LIST_WINDOWS:-500} search windows"; break; fi
       sleep "${BATCH_LIST_GAP:-2}"
       _lob_search "repo:$REPO is:pr is:open base:main in:title \"[batch]\" updated:>=$ulast" updated ||
-        { fail="the search of updated batches failed 4 times"; break; }
+        { fail="the search of updated batches failed after its retries"; break; }
       count=0; last=""; fresh=""
       while read -r u n a c rest; do
         [[ -n $u ]] || continue

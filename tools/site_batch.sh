@@ -1311,24 +1311,45 @@ open_listed() {
     log "the open batches: the loop's list from $(date -u -d "@$SITE_OPEN_QUEUE_AT" +%H:%M:%S) ($(wc -l < "$BC/open-queue") batches; $late receipts received since wait for the next)"; return 0
   fi
   list_open_batches "$BC/open-queue" && return 0
+  (( ! REMOTE )) || return 1   # (remote: read again later, with a backoff: fo_resolve)
   log "the open batches could not be listed: again in ${SITE_LIST_RETRY_SECONDS:-60} s"; sleep "${SITE_LIST_RETRY_SECONDS:-60}"
   list_open_batches "$BC/open-queue"
 }
 # (the batches that may hold this claim's files are read first: tools/batch_lib.sh build_open_paths, $3)
 for (( i = 0; i < N; i++ )); do [[ -n ${VERDICT[$i]} ]] || printf '%s\n' "${PATHS[$i]}"; done | sort -u > "$BC/needed-paths"
-open_listed && build_open_paths "$BC/open-queue" "$BC/open-paths" "$BC/needed-paths" || {
+# Remote (REMOTE=1): the checks on the server do not depend on filing order, only the landing does. A list that cannot
+# be read (GitHub's search rate limit, 7 Dec) does not give the claim back: its filing order is unknown (FO_UNKNOWN),
+# the files are sent, and the list is read again with a backoff (fo_resolve: at each wave, and once more after the
+# checks); only the landing waits for it. Still unreadable then: the accepted files go back, keeping their place
+# (fo_giveback); rejections stand (no rejection here depends on the open batches). Listed once here (no second try
+# after SITE_LIST_RETRY_SECONDS: fo_resolve's tries are the retry), within SITE_FO_LIST_SECONDS (300).
+FO_UNKNOWN=0; FO_LATE=0; FO_NEXT=0; FO_WAIT=0; declare -A FODONE=()
+if (( REMOTE )); then
+  if ! { BATCH_LIST_SECONDS=$(r_num "${SITE_FO_LIST_SECONDS:-}" 300 10 3600) open_listed &&
+         build_open_paths "$BC/open-queue" "$BC/open-paths" "$BC/needed-paths"; }; then
+    FO_UNKNOWN=1; FO_WAIT=$(r_num "${SITE_FO_RETRY_SECONDS:-}" 60 0 600); FO_NEXT=$(( $(date +%s) + FO_WAIT ))
+    log "the open batches could not be read (filing order unknown): the files are checked; the list is read again before they land"
+  fi
+elif ! { open_listed && build_open_paths "$BC/open-queue" "$BC/open-paths" "$BC/needed-paths"; }; then
   for (( i = 0; i < N; i++ )); do [[ -n ${VERDICT[$i]} ]] || keep_place "$i" "the open batches could not be read (filing order)"; done
   report; die "cannot read the open batches (filing order): the claim's files return to the queue" 4
+fi
+# fo_due <index>: a file filing order decides now: at the claim, one undecided; later (FO_LATE: the list read only
+# after the checks began), one accepted and not landed that it has not decided yet
+fo_due() {
+  if (( FO_LATE )); then [[ ${VERDICT[$1]} == accepted && -z ${LANDED_AT[$1]:-} && -z ${FODONE[$1]:-} ]]
+  else [[ -z ${VERDICT[$1]} ]]; fi
 }
+filing_order() {
 # a file behind an earlier open pull request or batch is tried again after SITE_ORDER_RETRY_SECONDS (7200): the same rule
 # (that one goes first), only how often the claim asks again; the week's bound (block) is unchanged
 order_retry=${SITE_ORDER_RETRY_SECONDS:-7200}; [[ $order_retry =~ ^[0-9]{1,6}$ ]] && (( 10#$order_retry >= 900 )) || order_retry=7200
 order_retry=$(( 10#$order_retry ))
 : > "$BC/earliest.tsv"
-for h in $(for (( i = 0; i < N; i++ )); do [[ -z ${VERDICT[$i]} ]] && printf '%s\n' "${HANDLE[$i]}"; done | sort -fu); do
+for h in $(for (( i = 0; i < N; i++ )); do fo_due "$i" && printf '%s\n' "${HANDLE[$i]}"; done | sort -fu); do
   q=""
   for (( i = 0; i < N; i++ )); do
-    [[ -z ${VERDICT[$i]} && ${HANDLE[$i],,} == "${h,,}" ]] || continue
+    fo_due "$i" && [[ ${HANDLE[$i],,} == "${h,,}" ]] || continue
     q="${q:+$q,}$(jq -rn --arg p "${PATHS[$i]}" '$p | @uri')"
   done
   json=$(curl -sS -m 30 --fail "$SITE/api/pending?view=earliest&paths=$q&by=$(jq -rn --arg a "$h" '$a | @uri')" 2>/dev/null) || json=""
@@ -1337,7 +1358,7 @@ for h in $(for (( i = 0; i < N; i++ )); do [[ -z ${VERDICT[$i]} ]] && printf '%s
   from=$(jq -r '.listedFrom // empty' <<< "$json" 2>/dev/null); [[ -n $from ]] && from=$(date -u -d "$from" +%s 2>/dev/null) || from=0
   (( from <= as_of )) || from=0   # never later than the list itself: else the margin decides
   for (( i = 0; i < N; i++ )); do
-    [[ -z ${VERDICT[$i]} && ${HANDLE[$i],,} == "${h,,}" ]] || continue
+    fo_due "$i" && [[ ${HANDLE[$i],,} == "${h,,}" ]] || continue
     if (( from > 0 )); then ready=$(( from >= AT[i] )); else ready=$(( as_of >= AT[i] + ${ORDER_MARGIN:-1800} )); fi
     if (( AT[i] == 0 || ! ready )); then REASON[$i]="the list of open pull requests is not yet newer than this file (filing order)"; WAIT[$i]=1; continue; fi
     e=$(jq -r --arg p "${PATHS[$i]}" '.earliest[$p] // empty | "\(.pr) \(.since)"' <<< "$json")
@@ -1382,7 +1403,7 @@ for kind in missing nohead; do
   awk 'NR == FNR { if ($1 ~ /^[0-9]+$/) m[$1] = 1; next } ($1 in m) { print tolower($2) "\t" $3 "\t" $1 }' \
     "$BC/open-paths.$kind" "$BC/open-queue" > "$BC/open-$kind"
   for (( i = 0; i < N; i++ )); do
-    [[ -z ${VERDICT[$i]} && -z ${WAIT[$i]:-} ]] || continue
+    fo_due "$i" && [[ -z ${WAIT[$i]:-} ]] || continue
     m_pr=$(awk -F'\t' -v me="${HANDLE[$i],,}" -v at="${AT_ISO[$i]}" -v p="${PATHS[$i]}" \
       'FILENAME == ARGV[1] { listed[$1] = 1; has[$1 SUBSEP $2] = 1; next }
        $1 != me && ($2 !~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$/ || $2 <= at) && (!($3 in listed) || (($3, p) in has)) { print $3; exit }' \
@@ -1400,6 +1421,8 @@ for kind in missing nohead; do
     fi
   done
 done
+}
+(( FO_UNKNOWN )) || filing_order
 
 # a file whose statement or reduction in this claim waits (deferred, waiting, or faulted), waits with it; whole chains,
 # until nothing changes (also before each check phase, below)
@@ -1880,7 +1903,58 @@ lu_flags() {  # under land_until: the review flags at $1 read (and cached: flags
   [[ -f $BC/flags.$c ]]
 }
 lu_stop() { log "wave: $1: the time left is kept for the checks here: the rest lands after them"; }
-land_accepted() {
+# fo_resolve [final]: filing order unknown (FO_UNKNOWN, a remote claim): the open batches listed and read again once
+# the backoff is due (FO_NEXT; final: after the checks on the server, waited for within the run's time), each try within
+# SITE_FO_LIST_SECONDS (300); read, filing order decides each accepted file before it lands (FO_LATE: fo_apply). Not
+# read: the backoff doubles (SITE_FO_RETRY_SECONDS, 60, up to 600 s). Never in a wave cut at land_until (the time kept)
+fo_resolve() {
+  local now w secs
+  (( FO_UNKNOWN )) || return 0
+  (( land_until == 0 )) || return 1
+  now=$(date +%s); w=$(( FO_NEXT - now ))
+  if [[ ${1:-} == final ]]; then
+    (( deadline == 0 || now + w + 300 <= deadline )) || w=$(( deadline - now - 300 ))
+    if (( w > 0 )); then log "filing order unknown: the open batches listed again in ${w}s"; sleep "$w"; fi
+  elif (( w > 0 )); then return 1; fi
+  secs=$(r_num "${SITE_FO_LIST_SECONDS:-}" 300 10 3600)
+  if (( deadline > 0 )); then w=$(( deadline - $(date +%s) - 240 )); (( w < secs )) && secs=$w; fi
+  if (( secs >= 10 )) && BATCH_LIST_SECONDS=$secs list_open_batches "$BC/open-queue" &&
+     build_open_paths "$BC/open-queue" "$BC/open-paths" "$BC/needed-paths"; then
+    FO_UNKNOWN=0; FO_LATE=1; log "the open batches read: filing order known, the accepted files land in it"; return 0
+  fi
+  FO_WAIT=$(( FO_WAIT * 2 > 600 ? 600 : FO_WAIT * 2 )); FO_NEXT=$(( $(date +%s) + FO_WAIT ))
+  log "the open batches could not be read (filing order unknown): listed again in ${FO_WAIT}s at the earliest"; return 1
+}
+# fo_apply (FO_LATE): filing order for the files accepted since it was last applied: one it holds back (block) or that
+# must wait (WAIT) goes back, keeping its place as at the claim; its dependents with it
+fo_apply() {
+  local i
+  filing_order
+  for (( i = 0; i < N; i++ )); do
+    fo_due "$i" || continue
+    [[ -z ${WAIT[$i]:-} ]] || keep_place "$i" "${REASON[$i]}"
+    FODONE[$i]=1
+  done
+  defer_dependents
+}
+# fo_giveback: filing order still unknown when the files would land: every accepted file goes back, keeping its place
+# (no try used); its dependents with it. Rejections stand: the server's do not depend on the open batches, and the
+# claim's own (filed early: prerequisites on main) never read them
+fo_giveback() {
+  local i n=0
+  for (( i = 0; i < N; i++ )); do
+    [[ ${VERDICT[$i]} == accepted && -z ${LANDED_AT[$i]:-} ]] || continue
+    keep_place "$i" "the open batches could not be read (filing order): tried again"; n=$(( n + 1 ))
+  done
+  (( n == 0 )) || log "filing order unknown: $n accepted files go back, keeping their place"
+  defer_dependents
+}
+land_accepted() {  # $1: final (the run's last landing: filing order still unknown, the accepted files go back)
+if (( FO_UNKNOWN )) && ! fo_resolve; then
+  if [[ ${1:-} == final ]]; then fo_giveback; else log "wave: filing order unknown (the open batches not read yet): nothing lands yet"; fi
+  return 0
+fi
+(( ! FO_LATE )) || fo_apply
 has_accepted=0; for (( i = 0; i < N; i++ )); do [[ ${VERDICT[$i]} == accepted && -z ${LANDED_AT[$i]:-} ]] && has_accepted=1; done
 if (( has_accepted )); then
   ttries=0; races=0; Q=(); S=(); PENDING=(); KEPT_BEFORE=()
@@ -2035,9 +2109,12 @@ if (( has_accepted )); then
 fi
 }
 if (( REMOTE )); then remote_checks; fi
+# (filing order unknown: read once more after the checks on the server; not read, what the server accepted goes back,
+# its dependents with it, before any check here)
+if (( FO_UNKNOWN && ! lapsed )) && [[ -z $stop ]] && ! fo_resolve final; then fo_giveback; fi
 # (remote: once the claim lapsed or its landing stopped, nothing is checked here: remote_checks gave those files back)
 if (( REMOTE )) && { (( lapsed )) || [[ -n $stop ]]; }; then log "the claim's landing stopped: no checks here"; else run_phases; fi
-land_accepted
+land_accepted final
 for (( i = 0; i < N; i++ )); do   # filing order not decidable yet: in a quarter of an hour
   [[ -n ${WAIT[$i]:-} && -z ${VERDICT[$i]} ]] && { VERDICT[$i]=defer; RETRY[$i]=$(( $(date +%s) + 900 )); }
 done
