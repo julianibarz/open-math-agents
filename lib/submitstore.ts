@@ -325,7 +325,7 @@ export const toReceipt = (r: ReceiptRow): Receipt => ({
   submission: r.submission, sigDigest: r.sig_digest, prevHash: r.prev_hash, entryHash: r.entry_hash,
 });
 
-type QueueRow = ReceiptRow & { agent: string; model: string; content: string; state?: string; landed_sha?: string | null; refused?: number | null; claims?: string | null; slow?: number | null; runner_faults?: number | null; attempts?: number | null };
+type QueueRow = ReceiptRow & { agent: string; model: string; content: string; state?: string; landed_sha?: string | null; refused?: number | null; claims?: string | null; slow?: number | null; runner_faults?: number | null; attempts?: number | null; needs_local?: number | null };
 const toQueueFile = (r: QueueRow): QueueFile => ({
   seq: Number(r.seq), path: r.path, gitBlob: r.git_blob, sha256: r.sha256, content: r.content, handle: r.handle,
   receivedAt: r.received_at, submission: r.submission, agent: r.agent, model: r.model, entryHash: r.entry_hash,
@@ -334,6 +334,7 @@ const toQueueFile = (r: QueueRow): QueueFile => ({
   ...(r.slow !== undefined ? { slow: Number(r.slow ?? 0) } : {}),
   ...(r.attempts !== undefined ? { attempts: Number(r.attempts ?? 0) } : {}),
   ...(r.runner_faults !== undefined ? { runnerFaults: Number(r.runner_faults ?? 0) } : {}),
+  ...(Number(r.needs_local ?? 0) > 0 ? { needsLocal: true } : {}),
 });
 // (refused: the keeps of the file's push in the current run of them, counted or by time, sub_keeps; the batch job pushes
 // such files last, each alone)
@@ -599,9 +600,10 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     // (with every claim that has held each file, this one included: tools/site_batch.sh "landed earlier")
     const held = () => this.db.prepare(
       `SELECT r.*, s.agent, s.model, b.content, q.state, q.landed_sha, k.kept AS refused, COALESCE(sl.n, 0) AS slow, COALESCE(sl.f, 0) AS runner_faults, q.attempts AS attempts,
+         CASE WHEN nl.seq IS NULL THEN 0 ELSE 1 END AS needs_local,
          (SELECT GROUP_CONCAT(cf.claim, ' ') FROM sub_claim_files cf WHERE cf.seq = q.seq) AS claims FROM sub_queue q
        JOIN sub_receipts r ON r.seq = q.seq JOIN sub_submissions s ON s.id = r.submission JOIN sub_blobs b ON b.sha256 = r.sha256
-       LEFT JOIN sub_keeps k ON k.seq = q.seq LEFT JOIN sub_slow sl ON sl.seq = q.seq
+       LEFT JOIN sub_keeps k ON k.seq = q.seq LEFT JOIN sub_slow sl ON sl.seq = q.seq LEFT JOIN sub_needs_local nl ON nl.seq = q.seq
        WHERE q.claim = ? AND q.state = 'claimed' ORDER BY q.seq`,
     ).bind(claim).all<QueueRow>();
     // the same claim again (a retried request whose answer was lost, even one still running): what it holds, nothing more

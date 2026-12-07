@@ -2146,6 +2146,9 @@ test("the queue: needsLocal (a job without Lean gave a file back for a hosted ru
   const c3 = await s.claim(10, 8e6, "claimnl03", 3600, H(1.2), FAR);
   assert.deepEqual(c3.map((f) => f.seq).sort((x, y) => x - y), [st, pr], "a claim without noLocal takes the marked submission");
   assert.equal(c3.find((f) => f.seq === st).attempts, att, "a needsLocal deferral spends no attempt");
+  // the claim's answer carries each file's stored mark (the job keeps it on a deferral unless it checks the file)
+  assert.equal(c3.find((f) => f.seq === st).needsLocal, true, "the marked file carries needsLocal");
+  assert.equal(c3.find((f) => f.seq === pr).needsLocal, undefined, "its unmarked proof does not");
   // the hosted runner defers it for another reason (no needsLocal): the mark is cleared, noLocal takes it again
   await s.report("claimnl03", parseResults([
     { seq: st, outcome: "defer", retryAt: H(1.3).toISOString(), reason: "the push to main was refused" },
@@ -2154,6 +2157,7 @@ test("the queue: needsLocal (a job without Lean gave a file back for a hosted ru
   assert.equal(db.prepare("SELECT COUNT(*) AS c FROM sub_needs_local").get().c, 0, "a deferral without needsLocal clears the mark");
   const c4 = await s.claim(10, 8e6, "claimnl04", 3600, H(1.4), FAR, { noLocal: true });
   assert.deepEqual(c4.map((f) => f.seq).sort((x, y) => x - y), [st, pr]);
+  assert.ok(c4.every((f) => f.needsLocal === undefined), "the mark cleared: no longer in the claim's answer");
   // a report from a claim that does not hold the file marks nothing
   await s.report("claimother9", parseResults([{ seq: st, outcome: "defer", retryAt: H(2).toISOString(), reason: "x", needsLocal: true }]), H(1.4));
   assert.equal(db.prepare("SELECT COUNT(*) AS c FROM sub_needs_local").get().c, 0);
@@ -2186,6 +2190,7 @@ test("the queue: needsLocalOnly (a job with Lean whose checking server is down o
   // after it: alice's whole submission (the marked statement and its proof), never bob's unmarked one
   const c3 = await s.claim(10, 8e6, "claimlo03", 3600, H(1.1), FAR, { needsLocalOnly: true });
   assert.deepEqual(c3.map((f) => f.seq).sort((x, y) => x - y), [st, pr], "needsLocalOnly: the marked submission, whole");
+  assert.deepEqual(c3.map((f) => [f.seq, f.needsLocal]).sort((x, y) => x[0] - y[0]), [[st, true], [pr, undefined]], "needsLocalOnly: the stored mark in the answer");
   // checked there (landed): the mark no longer counts; bob's file stays for an ordinary claim
   await s.report("claimlo03", parseResults([{ seq: st, outcome: "landed", sha: "e".repeat(40) }, { seq: pr, outcome: "landed", sha: "e".repeat(40) }]), H(1.1));
   assert.deepEqual(await s.claim(10, 8e6, "claimlo04", 3600, H(1.2), FAR, { needsLocalOnly: true }), [], "landed: no longer taken");
