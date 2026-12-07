@@ -45,7 +45,7 @@ only on the first run or when a force push took the cursor away; default main's 
 Writes OUT_DIR/live/state.json, summary.json and rows-<UTC day>.jsonl (only this run's rows); a Markdown digest on stdout.
 Never stores file contents (only path, sha256, verdicts, reasons and a log tail for disagreements); never prints the key.
 """
-import hashlib, http.client, importlib.util, json, os, pathlib, re, secrets, signal, socket, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
+import hashlib, importlib.util, json, os, pathlib, re, secrets, signal, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 
 root = pathlib.Path(__file__).resolve().parent.parent
 _spec = importlib.util.spec_from_file_location("leanfast", root / "tools/leanfast.py")
@@ -165,6 +165,11 @@ def esc(x) -> str:
     return str(x).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
+def md(x) -> str:
+    """Server text in the Markdown step summary: flattened, Markdown/HTML characters escaped."""
+    return re.sub(r"([\\`*_\[\]<>|#!~&])", r"\\\1", flat(x))
+
+
 def log(msg: str):
     """Progress on stderr, at once (the step log shows where a run spends its time)."""
     print(f"[{time.strftime('%H:%M:%SZ', time.gmtime())}] {flat(msg, 500)}", file=sys.stderr, flush=True)
@@ -226,7 +231,7 @@ def git_run(*a, lazy=True, cap=GIT_TIMEOUT) -> subprocess.CompletedProcess:
 def git(*a) -> str:
     r = git_run(*a)
     if r.returncode != 0:
-        raise SystemExit(f"git {a[0]} failed: {r.stderr.decode('utf-8', 'replace')[-300:]!r}")
+        raise SystemExit(f"git {a[0]} failed: {flat(r.stderr.decode('utf-8', 'replace')[-300:])}")
     return r.stdout.decode("utf-8")
 
 
@@ -315,26 +320,26 @@ def find_base(state: dict, head: str, notes: list):
         if how == "ok":
             return cur, None
         if how == "failed":
-            raise SystemExit(f"cannot fetch the cursor {str(cur)[:40]!r} now: nothing published, the next run tries again")
-        gone = f"cursor {str(cur)[:40]!r} is not on the server any more (force push?)"
+            raise SystemExit(f"cannot fetch the cursor {flat(cur, 40)!r} now: nothing published, the next run tries again")
+        gone = f"cursor {flat(cur, 40)!r} is not on the server any more (force push?)"
         start = os.environ.get("START_AT", "").strip()
         if start:
             how = get_commit(start)
             if how != "ok":
-                raise SystemExit(f"{gone}; START_AT {start[:60]!r} cannot be used ({how}): nothing published")
+                raise SystemExit(f"{gone}; START_AT {flat(start, 60)!r} cannot be used ({how}): nothing published")
             base, why = start, f"START_AT {start[:12]}"
         else:
             msg = (f"{gone}: nothing published; run the workflow by hand with start_at = the last main commit you know "
                    f"was covered (from before the force push)")
-            print(f"::error title=leanfast shadow::{msg}", file=sys.stderr, flush=True)
+            print(f"::error title=leanfast shadow::{esc(msg)}", file=sys.stderr, flush=True)
             raise SystemExit(msg)
         msg = f"{gone}: resuming from {why}"
-        print(f"::error title=leanfast shadow::{msg}", file=sys.stderr, flush=True); notes.append(msg)
+        print(f"::error title=leanfast shadow::{esc(msg)}", file=sys.stderr, flush=True); notes.append(msg)
         return base, {"when": iso(time.time()), "cursor": cur, "base": base, "why": msg}
     start = os.environ.get("START_AT", "").strip()
     if start:
         if get_commit(start) != "ok":
-            raise SystemExit(f"START_AT {start[:60]!r} is not a main commit that can be fetched (a full 40-hex sha)")
+            raise SystemExit(f"START_AT {flat(start, 60)!r} is not a main commit that can be fetched (a full 40-hex sha)")
         notes.append(f"no cursor yet: starting at START_AT {start[:12]}")
         return start, None
     notes.append(f"no cursor yet: following main from {head[:12]} (nothing sent this run)")
@@ -351,7 +356,7 @@ def positives(state: dict, head: str, notes: list):
         except subprocess.TimeoutExpired:
             raise SystemExit("git diff timed out: nothing published, the next run tries again") from None
         if r.returncode != 0:
-            raise SystemExit(f"git diff failed: {r.stderr.decode('utf-8', 'replace')[-300:]!r}")
+            raise SystemExit(f"git diff failed: {flat(r.stderr.decode('utf-8', 'replace')[-300:])}")
         out = r.stdout
     items, bad = [], []
     for raw in out.split(b"\0"):
@@ -454,60 +459,61 @@ FATAL: list = []  # protocol failures (not a shadow key, non-shadow answers): pu
 
 
 def req(method: str, path: str, body=None, timeout: float = 30, until: float = float("inf")):
-    """A signed request to the server (signed as tools/leanfast.py signs), within `timeout` seconds of wall clock and
-    never past `until` or the run's end. At the limit the connection is shut down, so the request really stops (a
-    socket timeout alone bounds each read, not a slow trickle), and a request not yet sent is never sent late.
-    Returns the JSON answer; raises urllib.error.HTTPError (with .detail, the first 2000 bytes of its body) for a
-    status >= 400, TimeoutError at the limit, OSError for a transport failure."""
-    t = min(timeout, left(), until - time.time())
-    if t <= 1:
+    """A signed request to the server (tools/leanfast.py's request), within `timeout` seconds of wall clock and never
+    past `until` or the run's end. It runs in a child process that is killed at the limit: the request really stops,
+    and one not sent yet is never sent late. Returns the JSON answer; raises urllib.error.HTTPError (with .detail,
+    the first 2000 bytes of its body) for a status >= 400, TimeoutError at the limit, OSError for a transport
+    failure."""
+    t = min(timeout, left(), until - time.time()) - 1  # 1 s kept for killing and reaping the child
+    if t < 1:
         raise TimeoutError("run budget spent")
-    base, key, secret = lf._config()
-    data = b"" if body is None else json.dumps(body, separators=(",", ":")).encode()
-    u = urllib.parse.urlsplit(base + path)
-    target = u.path + ("?" + u.query if u.query else "")
-    ts = str(int(time.time()))
-    headers = {"X-LF-Key": key, "X-LF-Timestamp": ts, "X-LF-Signature": lf.sign(secret, ts, method, target, data)}
-    if body is not None:
-        headers["Content-Type"] = "application/json"
-    if u.scheme == "https":
-        conn = http.client.HTTPSConnection(u.hostname, u.port, timeout=t)
-    elif u.scheme == "http":
-        conn = http.client.HTTPConnection(u.hostname, u.port, timeout=t)
-    else:
-        raise ValueError(f"LEANFAST_URL scheme {u.scheme!r}")
-    box, stop = {}, threading.Event()
-
-    def go():
+    spec = json.dumps({"method": method, "path": path, "body": body, "timeout": t}).encode()
+    p = subprocess.Popen([sys.executable, "-I", str(pathlib.Path(__file__).resolve()), "--request"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        out, _ = p.communicate(spec, timeout=max(0.1, min(t, until - time.time() - 1, left() - 1)))
+    except BaseException:
         try:
-            conn.connect()
-            if stop.is_set():  # the limit came while connecting: never send late
-                return
-            conn.request(method, target, body=data if body is not None else None, headers=headers)
-            r = conn.getresponse()
-            raw = r.read(2000) if r.status >= 400 else r.read()
-            box["v"] = (r.status, r.reason, r.headers, raw)
-        except BaseException as e:  # noqa: BLE001  handed to the caller
-            box["e"] = e
-    th = threading.Thread(target=go, daemon=True); th.start(); th.join(t)
-    if th.is_alive():
-        stop.set()
-        try:
-            if conn.sock is not None:
-                conn.sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
             pass
-        conn.close(); th.join(2)
-        raise TimeoutError(f"no answer in {t:.0f} s")
-    conn.close()
-    if "e" in box:
-        raise box["e"]
-    status, reason, hdrs, raw = box["v"]
-    if status >= 400:
-        e = urllib.error.HTTPError(base + path, status, reason, hdrs, None)
-        e.detail = raw.decode("utf-8", "replace")
+        for f in (p.stdin, p.stdout):
+            try:
+                f.close()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            p.wait(timeout=0.9)
+        except subprocess.TimeoutExpired:
+            pass
+        raise TimeoutError(f"no answer in {t:.0f} s") from None
+    try:
+        ans = json.loads(out)
+    except ValueError:
+        raise OSError(f"request helper failed (exit {p.returncode})") from None
+    if ans.get("status") == "http":
+        e = urllib.error.HTTPError(path, int(ans["code"]), "", None, None)
+        e.detail = str(ans.get("detail") or "")
         raise e
-    return json.loads(raw)
+    if ans.get("status") != "ok":
+        raise OSError(str(ans.get("error") or "transport failure"))
+    return ans.get("value")
+
+
+def _request_helper():
+    """The child side of req(): one request with tools/leanfast.py, the outcome as one JSON line on stdout."""
+    spec = json.loads(sys.stdin.buffer.read())
+    try:
+        out = {"status": "ok", "value": lf.request(spec["method"], spec["path"], spec["body"], timeout=spec["timeout"])}
+    except urllib.error.HTTPError as e:
+        try:
+            detail = e.read(2000).decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            detail = ""
+        out = {"status": "http", "code": e.code, "detail": detail}
+    except Exception as e:  # noqa: BLE001
+        out = {"status": "error", "error": type(e).__name__}
+    sys.stdout.write(json.dumps(out)); sys.stdout.flush()
 
 
 def capacity(notes: list, ours: int = 0) -> int:
@@ -642,7 +648,7 @@ def retry_orphans(old: list, notes: list, until: float = float("inf")):
     for o in old:
         if not isinstance(o, dict) or not bid_ok(o.get("batch_id")):
             continue
-        if time.time() >= until:  # out of time: kept as they are for the next run
+        if until - time.time() < 3:  # out of time (req needs > 2 s): kept as they are for the next run, no try counted
             ORPHANS.append(o); continue
         n = len(ORPHANS)
         cancel(o["batch_id"], notes, until)
@@ -692,6 +698,8 @@ def main():
         if room <= 0 or time.time() >= deadline:
             break
         if not groups:
+            if deadline - STOP_S - time.time() < 2:  # no time left to read a chunk: the rest waits for the next run
+                break
             chunk, todo = todo[:min(batch_n, room)], todo[min(batch_n, room):]
             prefetch([it["path"] for it in chunk if gateway_path_ok(it["path"])], head, deadline)
             ready = []
@@ -796,13 +804,16 @@ def main():
     print(f"\nall runs since {new_summary['since']}: false-reject rate {new_summary['false_reject_rate']}, "
           f"matrix {json.dumps(new_summary['matrix'], sort_keys=True)}")
     for note in notes[:20]:
-        print(f"- {flat(note)}")
+        print(f"- {md(note)}")
     log(f"done: {len(rows)} answered, backlog {len(backlog)}, skipped {len(skipped)}")
     if FATAL:
         for f in FATAL:
-            print(f"::error title=leanfast shadow::{f} (files kept for the next run)", file=sys.stderr)
+            print(f"::error title=leanfast shadow::{esc(f)} (files kept for the next run)", file=sys.stderr)
         (out_dir / "FATAL").write_text("\n".join(FATAL) + "\n", encoding="utf-8")  # the workflow fails after publishing
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--request"]:
+        _request_helper()
+    else:
+        main()

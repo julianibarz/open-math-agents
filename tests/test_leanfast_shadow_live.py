@@ -30,6 +30,7 @@ print("helpers ok")
 # stub server: rejects files containing "BAD", never answers files containing "SLOW"; mode "busy" = something queued, "full" = 429
 class Stub(http.server.BaseHTTPRequestHandler):
     mode, batches, deleted, sigs, queued, lost_mode, limit, fail_delete = "ok", [], [], set(), 0, "", 120, False
+    caps = 0  # capacity requests seen
     mine = None  # this key's own queued jobs, like the gateway's per-key "queued" (None: field left out)
 
     def log_message(self, *a):
@@ -50,6 +51,7 @@ class Stub(http.server.BaseHTTPRequestHandler):
         self.sig_once()
         u = urllib.parse.urlsplit(self.path)
         if u.path == "/v1/capacity":
+            Stub.caps += 1
             q = 3 if Stub.mode == "busy" else Stub.queued
             cap = {"queued_all": q, "running": 1, "room": 2 if Stub.mode == "room2" else max(0, Stub.limit - q)}
             return self.reply(200, cap if Stub.mine is None else {**cap, "queued": Stub.mine})
@@ -315,12 +317,21 @@ print("run 12b ok")
 commit({"proofs/bb.lean": "ok bb"}, "land bb")
 nd = len(Stub.deleted)
 r, st, sm = run("badbid", RUN_ID="24")
-assert [b["key"] for b in st["backlog"]] == ["pos:proofs/bb.lean"] and "unusable batch_id" in r.stdout and len(Stub.deleted) == nd
+assert [b["key"] for b in st["backlog"]] == ["pos:proofs/bb.lean"] and "unusable batch" in r.stdout and len(Stub.deleted) == nd, (st["backlog"], r.stdout[-800:])
 r, st, sm = run(RUN_ID="25")
 assert st["backlog"] == []
 assert live.bid_ok("b_12ab") and not live.bid_ok("..") and not live.bid_ok("a/b") and not live.bid_ok(".x") and not live.bid_ok(5)
 assert "::" not in live.flat("a\n::error::x :::y") and "\n" not in live.flat("a\nb") and live.esc("50%\nx") == "50%25%0Ax"
 print("run 12c ok")
+
+# 12d. no time to read a chunk (WAIT_S inside the git stop reserve): the run ends at once, no capacity storm
+commit({"proofs/dd.lean": "ok dd"}, "land dd")
+c0 = Stub.caps
+r, st, sm = run(RUN_ID="26", WAIT_S="11")
+assert [b["key"] for b in st["backlog"]] == ["pos:proofs/dd.lean"] and Stub.caps - c0 <= 1, Stub.caps - c0
+r, st, sm = run(RUN_ID="27")
+assert st["backlog"] == []
+print("run 12d ok")
 
 # 14. main fetched from a URL (treeless, depth 1: no history): the cursor commit fetched alone, blobs prefetched
 g("config", "uploadpack.allowFilter", "true"); g("config", "uploadpack.allowAnySHA1InWant", "false")
@@ -416,10 +427,10 @@ assert live.get_commit("--upload-pack=x") == "missing" and live.get_commit(5) ==
 live.fetch, live.have_commit, live.nap = real[0], real[1], real_nap
 del os.environ["MAIN_URL"]
 # START_AT: refused unless a full sha of a commit; ignored when a cursor exists
-for bad in ("--upload-pack=touch /tmp/x", "abc", "0" * 40, "0" * 39 + "\n::error::injected"):
+for bad in ("--upload-pack=touch /tmp/x", "abc", "0" * 40, "0" * 39 + "\n::error::injected", "::error::injected"):
     r0 = subprocess.run([sys.executable, "-I", str(ROOT / "tools/leanfast_shadow_live.py")], env={**env, "START_AT": bad, "STATE_DIR": str(tmp / "nostate")},
                         capture_output=True, text=True)
-    assert r0.returncode != 0 and "START_AT" in r0.stderr and "\n::error::injected" not in r0.stderr, r0.stderr
+    assert r0.returncode != 0 and "START_AT" in r0.stderr and "::error::injected" not in r0.stderr, r0.stderr
 r, st, sm = run(RUN_ID="35", START_AT="0" * 40)  # a cursor exists: START_AT is not used
 print("run 14b ok")
 
@@ -453,18 +464,22 @@ assert _t.time() - t < 10, _t.time() - t
 import socket
 
 
-def trickle(status):
+CLOSED = []  # when the trickle server saw the client go away
+
+
+def trickle(status, close=False):
     ls = socket.socket(); ls.bind(("127.0.0.1", 0)); ls.listen(1)
 
     def serve():
         c, _ = ls.accept(); c.recv(65536)
-        c.sendall(f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: 100000\r\n\r\n".encode())
-        for _i in range(40):
+        conn_hdr = "Connection: close\r\n" if close else ""
+        c.sendall(f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{conn_hdr}Content-Length: 100000\r\n\r\n".encode())
+        for _i in range(80):
             try:
-                c.sendall(b" "); _t.sleep(0.5)
+                c.sendall(b" "); _t.sleep(0.25)
             except OSError:
                 break
-        c.close()
+        CLOSED.append(_t.time()); c.close()
     threading.Thread(target=serve, daemon=True).start()
     return f"http://127.0.0.1:{ls.getsockname()[1]}"
 
@@ -477,17 +492,18 @@ for status in (200, 500):
     except TimeoutError:
         pass
     assert _t.time() - t < 5, (status, _t.time() - t)
-# ... and the request itself stops (its thread ends), also when cut by `until`
-base_threads = threading.active_count()
-os.environ["LEANFAST_URL"] = trickle(200)
-t = _t.time()
-try:
-    live.req("GET", "/v1/capacity", timeout=30, until=_t.time() + 3); raise AssertionError("no limit")
-except TimeoutError:
-    pass
-assert _t.time() - t < 6
-_t.sleep(0.5)
-assert threading.active_count() <= base_threads, (threading.active_count(), base_threads)
+# ... and the request itself stops (its process is killed: the server sees the connection go), also when cut by
+# `until` and with "Connection: close"; never past `until`
+for close in (False, True):
+    os.environ["LEANFAST_URL"] = trickle(200, close); CLOSED.clear()
+    t = _t.time(); end = t + 3
+    try:
+        live.req("GET", "/v1/capacity", timeout=30, until=end); raise AssertionError("no limit")
+    except TimeoutError:
+        pass
+    assert _t.time() <= end + 0.2, _t.time() - end
+    _t.sleep(1.5)
+    assert CLOSED and CLOSED[0] <= end + 1.5, (CLOSED, end)
 live.retry_orphans([{"batch_id": "b1", "tries": 3}], [], _t.time() - 1)  # out of time: kept as they are
 assert live.ORPHANS == [{"batch_id": "b1", "tries": 3}]
 print("run 15 ok")
