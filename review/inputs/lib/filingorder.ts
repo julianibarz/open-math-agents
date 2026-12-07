@@ -60,8 +60,10 @@ export function earliestFor(prs: PublishedPr[], paths: string[], by: string, me?
     const id = x.slice(x.indexOf("/") + 1, -5).toLowerCase();
     byId.set(id, [...(byId.get(id) ?? []), x]);
   }
+  // a total order: filing time (none: last), then number
+  const key = (x: { since: string }) => x.since || "\uffff";
   const before = (a: { pr: number; since: string }, b: { pr: number; since: string }) =>
-    a.since && b.since && a.since !== b.since ? a.since < b.since : a.pr < b.pr;
+    key(a) !== key(b) ? key(a) < key(b) : a.pr < b.pr;
   const earliest: Earliest["earliest"] = {};
   const unresolved: Earliest["unresolved"] = [];
   let mine: Earliest["mine"];

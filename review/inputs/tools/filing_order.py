@@ -295,7 +295,9 @@ def refresh(root, open_all, start, end):
         if pr.get("headRefOid") != listed[n][0]:
             continue
         new = life(pr)
-        if new["base"] != r["base"] or (r["files"] is None and BATCH_TITLE.match(new["title"])):
+        # base changed (its files are against the new base), or it changed between [batch] and a single pull
+        # request (a single one's files are kept only when it has one file): its files are read again
+        if new["base"] != r["base"] or bool(BATCH_TITLE.match(new["title"])) != bool(BATCH_TITLE.match(r["title"])):
             del recs[key(n)]
             if into_main(n):
                 reread.append(n)
@@ -306,10 +308,12 @@ def refresh(root, open_all, start, end):
         if pr.get("headRefOid") == listed[n][0]:   # (else pushed again since the listing: read at the next one)
             recs[key(n)] = {**life(pr), "files": pr["allFiles"], "updated": listed[n][3]}
     rejected = rejected_heads(root)
+    old_prs = old.get("prs") if isinstance(old, dict) and isinstance(old.get("prs"), dict) else {}
     prs, new_seen = {}, {}
     for n, (head, created, base, _) in listed.items():   # (_: updated_at in the listing)
         first = seen.get((n, head), end)   # first sighting: the end of the listing that first showed it
-        new_seen[(n, head)] = first
+        if base in (None, "main"):
+            new_seen[(n, head)] = first   # (not while into another branch: retargeted to main later, first seen then)
         d = recs.get(key(n))
         if d is not None and ((_ and d.get("updated") and _ != d["updated"]) or (base == "main" and d["base"] != "main")):
             d = None   # changed since it was read (reopened, retargeted, retitled?) and not read again yet: unknown
@@ -319,11 +323,17 @@ def refresh(root, open_all, start, end):
                 entry["out"] = True   # not into main: verdict_one.sh never merges it (known from the listing)
             entry["files"] = None
         else:
-            if (base or d["base"]) != "main" or SKIP_TITLE.match(d["title"]):
+            if (base is not None and base != "main") or d["base"] != "main" or SKIP_TITLE.match(d["title"]):
                 entry["out"] = True   # not a submission into main: verdict_one.sh never merges it
             push = d["push"] if d["push"] is not None else first
             entry.update(by=d["by"], filed=max(push, d["floor"]), files=d["files"] or [],
                          batch=bool(BATCH_TITLE.match(d["title"])), sighted=d["push"] is None)
+        if entry["files"] is None:
+            # unread since when: the earlier listing's time if it was unread at this head then too, else this one's
+            # (a pull request read before whose details changed starts a fresh wait, not its old first sighting)
+            o = old_prs.get(str(n))
+            u = o.get("unread") if isinstance(o, dict) and o.get("head") == head and o.get("files") is None else None
+            entry["unread"] = u if isinstance(u, int) else end
         if head in rejected.get(n, ()):
             entry["rejected"] = True
         prs[str(n)] = entry
@@ -355,7 +365,7 @@ def since(root):
         elif not isinstance(v.get("filed"), int):
             # not read yet: its files are unknown (view=earliest lists it as unresolved, the batch job waits for it),
             # for at most OMA_FILING_STALE_GO after its first sighting, as check() (then matched by its title only)
-            out[k] = {"u": 1} if now - int(v.get("seen", now)) <= stale_go else {}
+            out[k] = {"u": 1} if now - int(v.get("unread", v.get("seen", now))) <= stale_go else {}
         else:
             files = v.get("files") or []
             if not v.get("batch") and len(files) != 1:
@@ -394,8 +404,9 @@ def check(fdir, path, author, pr, head, now=None):
     mine = isinstance(me, dict) and me.get("head") == head
     if mine and isinstance(me.get("filed"), int):
         filed = me["filed"]
-    elif mine and now - int(me.get("seen", now)) > stale_go:
-        filed = int(me["seen"])   # listed for hours but never read: its first sighting (an upper bound) stands
+    elif mine and now - int(me.get("unread", me.get("seen", now))) > stale_go:
+        # listed for hours but not read (or not read again since it changed): then (an upper bound) stands
+        filed = max(int(me.get("seen", now)), int(me.get("unread", 0)))
         notes.append(f"late this head has not been read since {iso(filed)}: taken as filed then")
     elif not mine and late:
         filed = now
@@ -411,8 +422,9 @@ def check(fdir, path, author, pr, head, now=None):
         if o.get("files") is None:   # not read yet: author, time and files unknown; opened after this filing: later
             if int(o.get("created", 0)) > filed:
                 continue
-            if now - int(o.get("seen", now)) > stale_go:
-                notes.append(f"late #{k}: its head has not been read since {iso(o.get('seen', now))}")
+            since_t = int(o.get("unread", o.get("seen", now)))
+            if now - since_t > stale_go:
+                notes.append(f"late #{k}: it has not been read since {iso(since_t)}")
             else:
                 unknown.append(k)
             continue

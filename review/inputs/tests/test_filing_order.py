@@ -344,13 +344,15 @@ class FilingOrderUnit(unittest.TestCase):
         out = json.loads(subprocess.check_output([sys.executable, "-I", TOOL, "since", self.f.root], text=True))
         self.assertEqual(out["10"], {"x": 1})   # the site's view=earliest does not match it by its title either
         # retitled [batch] later: its files are read then
+        # retitled [batch] later: its files are read then, in the same listing
         self.f.refresh([details(10, "bob", H(10), T0 - 9000, title="[batch] 101", files=many, more=(P9,)),
                         details(20, "alice", H(20), T0 - 600)], end=T0 + 900,
                        listed=[(10, H(10), T0 - 9000, "main", "u9"), (20, H(20), T0 - 600)])
-        self.f.refresh([details(10, "bob", H(10), T0 - 9000, title="[batch] 101", files=many, more=(P9,)),
-                        details(20, "alice", H(20), T0 - 600)], end=T0 + 1800,
-                       listed=[(10, H(10), T0 - 9000, "main", "u9"), (20, H(20), T0 - 600)])
-        self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 1860)[0].split()[:2], ["earlier", "10"])
+        self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 960)[0].split()[:2], ["earlier", "10"])
+        # and back to a single title: several files, holds nothing again
+        self.f.refresh([details(10, "bob", H(10), T0 - 9000, files=many, more=(P9,)), details(20, "alice", H(20), T0 - 600)],
+                       end=T0 + 1800, listed=[(10, H(10), T0 - 9000, "main", "u10"), (20, H(20), T0 - 600)])
+        self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 1860), ["clear"])
 
     def test_a_missing_pull_request_or_a_low_budget(self):
         # #30 deleted since the listing: the others still read
@@ -368,6 +370,22 @@ class FilingOrderUnit(unittest.TestCase):
         (f.root / "budget_low").write_text("")
         f.refresh(prs, end=T0 + 900)
         self.assertEqual(f.gql_calls(), 1)
+
+    def test_changed_and_not_read_again_starts_a_fresh_wait(self):
+        # both read long ago; then both change (a comment, a reopening) and the reads fail: unknown for two hours from
+        # then, not from their first sighting
+        bob, alice = details(10, "bob", H(10), T0 - 30000), details(20, "alice", H(20), T0 - 25000)
+        self.f.refresh([bob, alice], end=T0 - 20000, listed=[(10, H(10), T0 - 30000, "main", "a"), (20, H(20), T0 - 25000, "main", "a")])
+        self.f.refresh([bob, alice], end=T0, fail=True, listed=[(10, H(10), T0 - 30000, "main", "b"), (20, H(20), T0 - 25000, "main", "b")])
+        self.assertEqual(self.f.open()["prs"]["10"]["unread"], T0)
+        self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 60)[0].split()[0], "unknown")
+        self.f.refresh([bob, alice], end=T0 + 900, fail=True, listed=[(10, H(10), T0 - 30000, "main", "b"), (20, H(20), T0 - 25000, "main", "b")])
+        self.assertEqual(self.f.open()["prs"]["10"]["unread"], T0)   # (kept while unread at this head)
+        out = json.loads(subprocess.check_output([sys.executable, "-I", TOOL, "since", self.f.root], text=True))
+        self.assertEqual(out["10"], {"u": 1})
+        late = self.f.check(P9, "alice", 20, H(20), T0 + 7300)
+        self.assertEqual(late[0], f"filed {iso(T0)}")   # its own fallback: not before the change was seen
+        self.assertEqual([l.split()[0] for l in late[1:]], ["late", "late", "clear"])
 
     def test_own_head_unread_for_hours_goes_ahead_with_known_holds(self):
         self.f.refresh([details(10, "bob", H(10), T0 - 9000)], listed=[(10, H(10), T0 - 9000), (20, H(20), T0 - 600)])

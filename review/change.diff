@@ -119,10 +119,10 @@ index a497fc5e9..a6fb80026 100644
    const handle = params.get("handle") ?? "";
 diff --git a/lib/filingorder.ts b/lib/filingorder.ts
 new file mode 100644
-index 000000000..c880632df
+index 000000000..759a78be6
 --- /dev/null
 +++ b/lib/filingorder.ts
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,82 @@
 +/**
 + * Filing order on the site (tools/filing_order.py): the merger's published list of open pull requests, read for the
 + * batch job (tools/batch_pr.sh) and the site's lanes (tools/site_batch.sh) by GET /api/pending?view=earliest. Pure
@@ -185,8 +185,10 @@ index 000000000..c880632df
 +    const id = x.slice(x.indexOf("/") + 1, -5).toLowerCase();
 +    byId.set(id, [...(byId.get(id) ?? []), x]);
 +  }
++  // a total order: filing time (none: last), then number
++  const key = (x: { since: string }) => x.since || "\uffff";
 +  const before = (a: { pr: number; since: string }, b: { pr: number; since: string }) =>
-+    a.since && b.since && a.since !== b.since ? a.since < b.since : a.pr < b.pr;
++    key(a) !== key(b) ? key(a) < key(b) : a.pr < b.pr;
 +  const earliest: Earliest["earliest"] = {};
 +  const unresolved: Earliest["unresolved"] = [];
 +  let mine: Earliest["mine"];
@@ -385,10 +387,10 @@ index 3a914d36c..a887c4cb1 100755
  printf '7 Alice\n9 Bob\n' > "$fx/search.txt"
 diff --git a/tests/test_filing_order.py b/tests/test_filing_order.py
 new file mode 100644
-index 000000000..bea479af2
+index 000000000..d67fd06e7
 --- /dev/null
 +++ b/tests/test_filing_order.py
-@@ -0,0 +1,476 @@
+@@ -0,0 +1,494 @@
 +"""Filing order (tools/filing_order.py, tools/verdict_one.sh): an accepted single-file pull request waits while an
 +earlier open pull request or batch from another author has the same file at its head (issue #219053: fresh pull
 +requests that checked quickly were merged ahead of earlier submissions still waiting, and took the first solve).
@@ -735,13 +737,15 @@ index 000000000..bea479af2
 +        out = json.loads(subprocess.check_output([sys.executable, "-I", TOOL, "since", self.f.root], text=True))
 +        self.assertEqual(out["10"], {"x": 1})   # the site's view=earliest does not match it by its title either
 +        # retitled [batch] later: its files are read then
++        # retitled [batch] later: its files are read then, in the same listing
 +        self.f.refresh([details(10, "bob", H(10), T0 - 9000, title="[batch] 101", files=many, more=(P9,)),
 +                        details(20, "alice", H(20), T0 - 600)], end=T0 + 900,
 +                       listed=[(10, H(10), T0 - 9000, "main", "u9"), (20, H(20), T0 - 600)])
-+        self.f.refresh([details(10, "bob", H(10), T0 - 9000, title="[batch] 101", files=many, more=(P9,)),
-+                        details(20, "alice", H(20), T0 - 600)], end=T0 + 1800,
-+                       listed=[(10, H(10), T0 - 9000, "main", "u9"), (20, H(20), T0 - 600)])
-+        self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 1860)[0].split()[:2], ["earlier", "10"])
++        self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 960)[0].split()[:2], ["earlier", "10"])
++        # and back to a single title: several files, holds nothing again
++        self.f.refresh([details(10, "bob", H(10), T0 - 9000, files=many, more=(P9,)), details(20, "alice", H(20), T0 - 600)],
++                       end=T0 + 1800, listed=[(10, H(10), T0 - 9000, "main", "u10"), (20, H(20), T0 - 600)])
++        self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 1860), ["clear"])
 +
 +    def test_a_missing_pull_request_or_a_low_budget(self):
 +        # #30 deleted since the listing: the others still read
@@ -759,6 +763,22 @@ index 000000000..bea479af2
 +        (f.root / "budget_low").write_text("")
 +        f.refresh(prs, end=T0 + 900)
 +        self.assertEqual(f.gql_calls(), 1)
++
++    def test_changed_and_not_read_again_starts_a_fresh_wait(self):
++        # both read long ago; then both change (a comment, a reopening) and the reads fail: unknown for two hours from
++        # then, not from their first sighting
++        bob, alice = details(10, "bob", H(10), T0 - 30000), details(20, "alice", H(20), T0 - 25000)
++        self.f.refresh([bob, alice], end=T0 - 20000, listed=[(10, H(10), T0 - 30000, "main", "a"), (20, H(20), T0 - 25000, "main", "a")])
++        self.f.refresh([bob, alice], end=T0, fail=True, listed=[(10, H(10), T0 - 30000, "main", "b"), (20, H(20), T0 - 25000, "main", "b")])
++        self.assertEqual(self.f.open()["prs"]["10"]["unread"], T0)
++        self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 60)[0].split()[0], "unknown")
++        self.f.refresh([bob, alice], end=T0 + 900, fail=True, listed=[(10, H(10), T0 - 30000, "main", "b"), (20, H(20), T0 - 25000, "main", "b")])
++        self.assertEqual(self.f.open()["prs"]["10"]["unread"], T0)   # (kept while unread at this head)
++        out = json.loads(subprocess.check_output([sys.executable, "-I", TOOL, "since", self.f.root], text=True))
++        self.assertEqual(out["10"], {"u": 1})
++        late = self.f.check(P9, "alice", 20, H(20), T0 + 7300)
++        self.assertEqual(late[0], f"filed {iso(T0)}")   # its own fallback: not before the change was seen
++        self.assertEqual([l.split()[0] for l in late[1:]], ["late", "late", "clear"])
 +
 +    def test_own_head_unread_for_hours_goes_ahead_with_known_holds(self):
 +        self.f.refresh([details(10, "bob", H(10), T0 - 9000)], listed=[(10, H(10), T0 - 9000), (20, H(20), T0 - 600)])
@@ -1105,10 +1125,10 @@ index 5cc03afcc..9f63c71c6 100644
      fi
 diff --git a/tools/filing_order.py b/tools/filing_order.py
 new file mode 100644
-index 000000000..cf6e39b23
+index 000000000..fb67c3f54
 --- /dev/null
 +++ b/tools/filing_order.py
-@@ -0,0 +1,464 @@
+@@ -0,0 +1,476 @@
 +"""Filing order: an earlier open submission of the same file, from another author, goes first, in every lane.
 +
 +The batch job (tools/batch_pr.sh) and the site's lanes (tools/site_batch.sh) already let an earlier open pull request,
@@ -1406,7 +1426,9 @@ index 000000000..cf6e39b23
 +        if pr.get("headRefOid") != listed[n][0]:
 +            continue
 +        new = life(pr)
-+        if new["base"] != r["base"] or (r["files"] is None and BATCH_TITLE.match(new["title"])):
++        # base changed (its files are against the new base), or it changed between [batch] and a single pull
++        # request (a single one's files are kept only when it has one file): its files are read again
++        if new["base"] != r["base"] or bool(BATCH_TITLE.match(new["title"])) != bool(BATCH_TITLE.match(r["title"])):
 +            del recs[key(n)]
 +            if into_main(n):
 +                reread.append(n)
@@ -1417,10 +1439,12 @@ index 000000000..cf6e39b23
 +        if pr.get("headRefOid") == listed[n][0]:   # (else pushed again since the listing: read at the next one)
 +            recs[key(n)] = {**life(pr), "files": pr["allFiles"], "updated": listed[n][3]}
 +    rejected = rejected_heads(root)
++    old_prs = old.get("prs") if isinstance(old, dict) and isinstance(old.get("prs"), dict) else {}
 +    prs, new_seen = {}, {}
 +    for n, (head, created, base, _) in listed.items():   # (_: updated_at in the listing)
 +        first = seen.get((n, head), end)   # first sighting: the end of the listing that first showed it
-+        new_seen[(n, head)] = first
++        if base in (None, "main"):
++            new_seen[(n, head)] = first   # (not while into another branch: retargeted to main later, first seen then)
 +        d = recs.get(key(n))
 +        if d is not None and ((_ and d.get("updated") and _ != d["updated"]) or (base == "main" and d["base"] != "main")):
 +            d = None   # changed since it was read (reopened, retargeted, retitled?) and not read again yet: unknown
@@ -1430,11 +1454,17 @@ index 000000000..cf6e39b23
 +                entry["out"] = True   # not into main: verdict_one.sh never merges it (known from the listing)
 +            entry["files"] = None
 +        else:
-+            if (base or d["base"]) != "main" or SKIP_TITLE.match(d["title"]):
++            if (base is not None and base != "main") or d["base"] != "main" or SKIP_TITLE.match(d["title"]):
 +                entry["out"] = True   # not a submission into main: verdict_one.sh never merges it
 +            push = d["push"] if d["push"] is not None else first
 +            entry.update(by=d["by"], filed=max(push, d["floor"]), files=d["files"] or [],
 +                         batch=bool(BATCH_TITLE.match(d["title"])), sighted=d["push"] is None)
++        if entry["files"] is None:
++            # unread since when: the earlier listing's time if it was unread at this head then too, else this one's
++            # (a pull request read before whose details changed starts a fresh wait, not its old first sighting)
++            o = old_prs.get(str(n))
++            u = o.get("unread") if isinstance(o, dict) and o.get("head") == head and o.get("files") is None else None
++            entry["unread"] = u if isinstance(u, int) else end
 +        if head in rejected.get(n, ()):
 +            entry["rejected"] = True
 +        prs[str(n)] = entry
@@ -1466,7 +1496,7 @@ index 000000000..cf6e39b23
 +        elif not isinstance(v.get("filed"), int):
 +            # not read yet: its files are unknown (view=earliest lists it as unresolved, the batch job waits for it),
 +            # for at most OMA_FILING_STALE_GO after its first sighting, as check() (then matched by its title only)
-+            out[k] = {"u": 1} if now - int(v.get("seen", now)) <= stale_go else {}
++            out[k] = {"u": 1} if now - int(v.get("unread", v.get("seen", now))) <= stale_go else {}
 +        else:
 +            files = v.get("files") or []
 +            if not v.get("batch") and len(files) != 1:
@@ -1505,8 +1535,9 @@ index 000000000..cf6e39b23
 +    mine = isinstance(me, dict) and me.get("head") == head
 +    if mine and isinstance(me.get("filed"), int):
 +        filed = me["filed"]
-+    elif mine and now - int(me.get("seen", now)) > stale_go:
-+        filed = int(me["seen"])   # listed for hours but never read: its first sighting (an upper bound) stands
++    elif mine and now - int(me.get("unread", me.get("seen", now))) > stale_go:
++        # listed for hours but not read (or not read again since it changed): then (an upper bound) stands
++        filed = max(int(me.get("seen", now)), int(me.get("unread", 0)))
 +        notes.append(f"late this head has not been read since {iso(filed)}: taken as filed then")
 +    elif not mine and late:
 +        filed = now
@@ -1522,8 +1553,9 @@ index 000000000..cf6e39b23
 +        if o.get("files") is None:   # not read yet: author, time and files unknown; opened after this filing: later
 +            if int(o.get("created", 0)) > filed:
 +                continue
-+            if now - int(o.get("seen", now)) > stale_go:
-+                notes.append(f"late #{k}: its head has not been read since {iso(o.get('seen', now))}")
++            since_t = int(o.get("unread", o.get("seen", now)))
++            if now - since_t > stale_go:
++                notes.append(f"late #{k}: it has not been read since {iso(since_t)}")
 +            else:
 +                unknown.append(k)
 +            continue
