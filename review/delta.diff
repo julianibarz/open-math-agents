@@ -1,213 +1,97 @@
 diff --git a/tests/test_filing_order.py b/tests/test_filing_order.py
-index d9656cf3a..513f493c4 100644
+index 513f493c4..8cbe29cce 100644
 --- a/tests/test_filing_order.py
 +++ b/tests/test_filing_order.py
-@@ -36,13 +36,14 @@ if os.environ.get("GH_FAIL") or a[:2] != ["api", "graphql"]:
- v = dict(x.split("=", 1) for x in a[2:] if "=" in x)
- fx = json.load(open(os.environ["GH_FIXTURE"]))
- q = v["query"]
-+cost = {"remaining": int(os.environ.get("GH_LEFT", "5000")), "cost": int(os.environ.get("GH_COST", "1"))}
- if "$c:" in q:
--    data = {"repository": {"pullRequest": fx["pages"].get(f"{v['n']}:{v['c']}")}}
-+    data = {"repository": {"pullRequest": fx["pages"].get(f"{v['n']}:{v['c']}")}, "rateLimit": cost}
- elif "$n:" in q:
-     data = {"repository": {"pullRequest": fx["prs"].get(v["n"])}}
- else:
+@@ -45,6 +45,8 @@ else:
      data = {"repository": {f"p{n}": fx["prs"].get(n) for n in re.findall(r"p([0-9]+): pullRequest", q)},
--            "rateLimit": {"remaining": int(os.environ.get("GH_LEFT", "5000"))}}
-+            "rateLimit": cost}
+             "rateLimit": cost}
  errors = [{"type": "NOT_FOUND", "path": ["repository", k]} for k, v in data["repository"].items() if v is None]
++if os.environ.get("GH_INTERNAL") and errors:   # the nulls are not NOT_FOUND but a server error
++    errors = [{"type": "INTERNAL", "path": e["path"]} for e in errors]
  print(json.dumps({"data": data, **({"errors": errors} if errors else {})}))
  '''
-@@ -240,7 +241,7 @@ class FilingOrderUnit(unittest.TestCase):
-     def test_only_files_that_can_land_count(self):
-         # a deleted proof, a modified statement: cannot land, hold nothing; a modified proof (shorter) can
-         self.f.refresh([details(10, "bob", H(10), T0 - 9000, title="[batch] 3", files=(P9, "statements/mo-9.lean", "proofs/mo-1.lean"),
--                                change={P9: "REMOVED", "statements/mo-9.lean": "MODIFIED", "proofs/mo-1.lean": "MODIFIED"}),
-+                                change={P9: "DELETED", "statements/mo-9.lean": "MODIFIED", "proofs/mo-1.lean": "MODIFIED"}),
-                         details(20, "alice", H(20), T0 - 600)])
-         self.assertEqual(self.f.open()["prs"]["10"]["files"], ["proofs/mo-1.lean"])
-         self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 60), ["clear"])
-@@ -253,6 +254,51 @@ class FilingOrderUnit(unittest.TestCase):
-                   env={"BATCH_MAX": "25"})
-         self.assertEqual((f.gql_calls(), f.decision(P9, "alice", 20, H(20), T0 + 60)), (1, ["clear"]))
  
-+    def test_change_types_per_lane(self):
-+        ch = {"proofs/r.lean": "RENAMED", "proofs/c.lean": "COPIED", "proofs/t.lean": "CHANGED", "proofs/d.lean": "DELETED",
-+              "proofs/m.lean": "MODIFIED", "statements/m.lean": "MODIFIED", "proofs/a.lean": "ADDED"}
-+        self.f.refresh([details(10, "bob", H(10), T0 - 9000, title="[batch] 7", files=tuple(ch), change=ch)] +
-+                       [details(11 + i, "bob", H(11 + i), T0 - 9000, files=(p,), change=ch) for i, p in enumerate(ch)])
-+        o = self.f.open()["prs"]
-+        self.assertEqual(sorted(o["10"]["files"]), ["proofs/a.lean", "proofs/c.lean", "proofs/m.lean", "proofs/r.lean"])
-+        singles = {p: o[str(11 + i)]["files"] for i, p in enumerate(ch)}   # a single pull request: added, or a changed proof
-+        self.assertEqual({p for p, f in singles.items() if f}, {"proofs/a.lean", "proofs/m.lean"})
+@@ -290,6 +292,16 @@ class FilingOrderUnit(unittest.TestCase):
+         self.assertFalse(self.f.open()["ready"])
+         self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 960)[-1].split()[:2], ["earlier", "10"])
+ 
++    def test_a_server_error_in_a_partial_answer_does_not_end_the_warm_up(self):
++        listed = [(10, H(10), T0 - 9000), (20, H(20), T0 - 600)]
++        self.f.refresh([details(20, "alice", H(20), T0 - 600)], listed=listed, env={"GH_INTERNAL": "1"})
++        o = self.f.open()
++        self.assertEqual((o["ready"], o["prs"]["20"]["by"], o["prs"]["10"]["files"]), (False, "alice", None))
++        out = json.loads(subprocess.check_output([sys.executable, "-I", TOOL, "since", self.f.root], text=True))
++        self.assertEqual(out["10"], {})   # warming up: matched by its title on the site, as before; no wait
++        self.f.refresh([details(20, "alice", H(20), T0 - 600)], end=T0 + 900, listed=listed)   # #10 NOT_FOUND: deleted
++        self.assertTrue(self.f.open()["ready"])
 +
-+    def test_renames_count_twice_against_batch_max(self):
-+        ren = tuple(f"proofs/r-{i}.lean" for i in range(13))
-+        self.f.refresh([details(10, "bob", H(10), T0 - 9000, title="[batch] 13 renames", files=ren,
-+                                change={p: "RENAMED" for p in ren})], env={"BATCH_MAX": "25"})
-+        self.assertEqual(self.f.open()["prs"]["10"]["files"], [])   # 26 entries for the batch job: it lands none
-+
-+    def test_points_spent_counted_from_github(self):
-+        prs = [details(n, "bob", H(n), T0 - 9000) for n in range(100, 200)]
-+        self.f.refresh(prs, env={"GH_COST": "400", "OMA_FILING_POINTS": "1000"})   # 3 calls of 400 points: stop
-+        self.assertEqual(self.f.gql_calls(), 3)
-+        self.assertFalse(self.f.open()["ready"])
-+
-+    def test_warm_up_rereads_known_ones_first(self):
-+        # bob's #10 and alice's #20 are read; then 60 new ones appear and #10 gets a comment (updated): with room for
-+        # one call, #10 is read again first and still holds alice's later #20 during the warm-up
-+        bob, alice = details(10, "bob", H(10), T0 - 9000), details(20, "alice", H(20), T0 - 600)
-+        self.f.refresh([bob, alice], listed=[(10, H(10), T0 - 9000, "main", "a"), (20, H(20), T0 - 600, "main", "a")],
-+                       env={"OMA_FILING_POINTS": "1"})
-+        (self.f.dir / "ready").unlink(missing_ok=True)   # (as if switched on with many unread)
-+        new = [details(n, "carol", H(n), T0 - 300) for n in range(100, 160)]
-+        self.f.refresh([bob, alice] + new, end=T0 + 900, env={"OMA_FILING_POINTS": "1"},
-+                       listed=[(10, H(10), T0 - 9000, "main", "b"), (20, H(20), T0 - 600, "main", "a")] +
-+                              [(d["number"], d["headRefOid"], d["createdAt"]) for d, _ in new])
-+        self.assertFalse(self.f.open()["ready"])
-+        self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 960)[-1].split()[:2], ["earlier", "10"])
-+
-+    def test_switched_off_and_on_warms_up_again(self):
-+        self.f.refresh([details(10, "bob", H(10), T0 - 9000)])
-+        self.assertTrue((self.f.dir / "ready").exists())
-+        # (merger_loop.sh filing_refresh with the switch off removes both)
-+        (self.f.dir / "ready").unlink()
-+        (self.f.dir / "open.json").unlink()
-+        self.f.refresh([details(n, "bob", H(n), T0 - 9000) for n in range(100, 160)], env={"OMA_FILING_POINTS": "1"})
-+        self.assertFalse(self.f.open()["ready"])
-+
-     def test_heads_read_once_and_unread_ones_hold(self):
-         bob, alice = details(10, "bob", H(10), T0 - 9000), details(20, "alice", H(20), T0 - 600)
-         self.f.refresh([bob, alice])
+     def test_switched_off_and_on_warms_up_again(self):
+         self.f.refresh([details(10, "bob", H(10), T0 - 9000)])
+         self.assertTrue((self.f.dir / "ready").exists())
 diff --git a/tools/filing_order.py b/tools/filing_order.py
-index 71dc1561d..6c604faaa 100644
+index 6c604faaa..d97c2cf7c 100644
 --- a/tools/filing_order.py
 +++ b/tools/filing_order.py
-@@ -150,12 +150,14 @@ def floor_time(pr):
-     return max(t)
+@@ -22,8 +22,9 @@ keeping those that can land (new submission files, changed proofs: as batch_pr.s
+ pull request not titled [batch] with more than one file, or a [batch] with more than BATCH_MAX (200), cannot land any
+ (verdict_one.sh, batch_pr.sh): its files are not read and it holds nothing.
  
- 
--def landable(node):
--    """A file that can land as a submission: a new file under proofs/, reductions/ or statements/ (a rename's or copy's
--    new path is one too: the batch job diffs without renames), or a changed proof (a shorter one); as batch_pr.sh."""
-+def landable(node, batch):
-+    """A file that can land as a submission: a new file under proofs/, reductions/ or statements/, or a changed proof
-+    (a shorter one), as verdict_one.sh (added, or modified proofs/) and batch_pr.sh (git diff --no-renames: A, or M
-+    under proofs/; a rename's or a copy's new path is an A there, so it counts in a [batch] only). Not a type change
-+    (CHANGED) or a deletion."""
-     path, change = node.get("path") or "", node.get("changeType") or ""
--    return bool(PATH_RE.fullmatch(path)) and (change in ("ADDED", "RENAMED", "COPIED") or
--                                              (change in ("MODIFIED", "CHANGED") and path.startswith("proofs/")))
-+    new = ("ADDED", "RENAMED", "COPIED") if batch else ("ADDED",)
-+    return bool(PATH_RE.fullmatch(path)) and (change in new or (change == "MODIFIED" and path.startswith("proofs/")))
- 
- 
- def all_files(repo, number, pr, deadline, budget):
-@@ -186,7 +188,10 @@ def all_files(repo, number, pr, deadline, budget):
-             raise RuntimeError("head moved while its files were read")
-         out += d["files"]["nodes"]
-         page = d["files"]["pageInfo"]
--    return [n["path"] for n in out if landable(n)]
-+    # (the batch job counts a rename twice, its deletion and its addition: past BATCH_MAX it lands nothing)
-+    if batch and len(out) + sum(1 for n in out if n.get("changeType") == "RENAMED") > env_int("BATCH_MAX", 200):
-+        return None
-+    return [n["path"] for n in out if landable(n, batch)]
- 
- 
- def note_budget(budget, d):
-@@ -212,6 +217,7 @@ def read_details(repo, numbers, deadline, files, budget):
-     for i in range(0, len(numbers), 30):
-         left = deadline - time.time()
-         if left < 5 or budget["low"] or budget["file"].exists():
-+            budget["stopped"] = True
-             break
-         part = numbers[i:i + 30]
-         q = "query($o:String!,$r:String!){rateLimit{remaining cost} repository(owner:$o,name:$r){%s}}" % " ".join(
-@@ -222,6 +228,7 @@ def read_details(repo, numbers, deadline, files, budget):
+-WARM-UP: switched on over many open pull requests none of which is read yet, the unread ones hold nothing until a
+-listing ends with all of them read (filing/ready); known earlier submissions hold from the start. Reads go batches
++WARM-UP: switched on over many open pull requests none of which is read yet, the unread ones hold nothing in the
++merger (and are not "unresolved" for the other lanes, which keep matching them by title, as before) until a refresh
++reads all it set out to read (filing/ready); known earlier submissions hold from the start. Reads go batches
+ first, then oldest first, at most OMA_FILING_POINTS GraphQL points a refresh (1,000) and never below
+ OMA_FILING_MIN_BUDGET points left (2,000, more than the merger's own listing needs). What may change without a new head (title,
+ base, reopening, retargeting) is read again whenever the listing shows the pull request updated.
+@@ -123,6 +124,10 @@ def gh_graphql(query, timeout=120, partial=False, **variables):
+         print(f"filing order: GitHub GraphQL errors: {json.dumps(d['errors'])[:200]}", file=sys.stderr)
+         if not (partial and isinstance(data, dict)):
+             raise RuntimeError("GitHub GraphQL errors")
++        # (a partial answer: only a pull request not found is an expected gap; anything else is a failed read)
++        data = {**data, "_other_errors": any(not (isinstance(e, dict) and e.get("type") == "NOT_FOUND" and
++                                                  len(e.get("path") or []) == 2 and e["path"][0] == "repository")
++                                             for e in d["errors"])}
+     elif p.returncode != 0 or not isinstance(data, dict):
+         raise RuntimeError(f"GitHub GraphQL failed: {p.stderr.strip()[:200]}")
+     return data
+@@ -224,8 +229,12 @@ def read_details(repo, numbers, deadline, files, budget):
+             f"p{n}: pullRequest(number:{n}){{{DETAILS if files else LIFE}}}" for n in part)
+         try:
+             d = gh_graphql(q, timeout=int(left), partial=True, o=owner, r=name)
+-            repo_d = d.get("repository") or {}
              note_budget(budget, d)
++            repo_d = d.get("repository")
++            if not isinstance(repo_d, dict):
++                raise RuntimeError("GitHub GraphQL answered without the repository")
++            if d.get("_other_errors"):
++                budget["stopped"] = True   # (what came back is used; the rest is read again, and warm-up goes on)
          except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
              print(f"filing order: {e}", file=sys.stderr)
-+            budget["stopped"] = True
-             break
-         for n in part:
-             pr = repo_d.get(f"p{n}")
-@@ -232,6 +239,8 @@ def read_details(repo, numbers, deadline, files, budget):
-                     pr["allFiles"] = all_files(repo, n, pr, deadline, budget)
-                 except (RuntimeError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
-                     print(f"filing order: #{n}: {e}", file=sys.stderr)
-+                    if "head moved" not in str(e):   # (moved: read at the next listing, not a stop)
-+                        budget["stopped"] = True
-                     continue
-             out[n] = pr
-     return out
-@@ -306,7 +315,7 @@ def refresh(root, open_all, start, end):
-                 listed[n] = (head, created, row.get("base"), row.get("updated_at"), str(row.get("title") or ""))
-     key = lambda n: f"{n}:{listed[n][0]}"
-     deadline = time.time() + env_int("OMA_FILING_READ_SECONDS", 240)
--    budget = {"low": False, "file": root / "budget_low", "spent": 0}
-+    budget = {"low": False, "file": root / "budget_low", "spent": 0, "stopped": False}
-     into_main = lambda n: listed[n][2] in (None, "main")   # (the listing's base: older listings do not say)
-     # heads not read yet (into main): everything, files included; heads read before whose pull request changed since
-     # (its updatedAt in the listing moved: a reopening, retargeting, new title): what may change without a new head,
-@@ -315,8 +324,10 @@ def refresh(root, open_all, start, end):
-     # (batches first: a batch whose head has no server time needs its own row read; then oldest first, as verdicts go)
-     want = sorted((n for n in listed if key(n) not in recs and into_main(n)),
-                   key=lambda n: (not BATCH_TITLE.match(listed[n][4]), n))
--    again = sorted(n for n in listed if key(n) in recs and listed[n][3] and recs[key(n)].get("updated") != listed[n][3])
--    got = read_details(repo, want, deadline, True, budget)
-+    # (pull requests read before and changed since go first, batches first: cheap, and a known earlier submission must
-+    # not stop holding, nor a batch lose its published row, while tens of thousands of new ones are read)
-+    again = sorted((n for n in listed if key(n) in recs and listed[n][3] and recs[key(n)].get("updated") != listed[n][3]),
-+                   key=lambda n: (not BATCH_TITLE.match(recs[key(n)]["title"]), n))
-     reread = []
-     for n, pr in read_details(repo, again, deadline, False, budget).items():
-         r = recs[key(n)]
-@@ -331,7 +342,7 @@ def refresh(root, open_all, start, end):
-                 reread.append(n)
-             continue
-         r.update(new, updated=listed[n][3])
--    got.update(read_details(repo, reread, deadline, True, budget))
-+    got = read_details(repo, reread + want, deadline, True, budget)
-     for n, pr in got.items():
-         if pr.get("headRefOid") == listed[n][0]:   # (else pushed again since the listing: read at the next one)
-             recs[key(n)] = {**life(pr), "files": pr["allFiles"], "updated": listed[n][3]}
-@@ -374,8 +385,9 @@ def refresh(root, open_all, start, end):
-     # "unresolved" for the other lanes), so switching on over tens of thousands of open pull requests pauses nothing;
-     # known earlier submissions hold from the start. Once all are read: ready, for good (open.json, and filing/ready).
+             budget["stopped"] = True
+@@ -381,9 +390,9 @@ def refresh(root, open_all, start, end):
+     write_whole(fdir / "heads.json", json.dumps(recs, separators=(",", ":")))
+     write_whole(fdir / "seen.tsv", "".join(f"{n}\t{h}\t{t}\n" for (n, h), t in sorted(new_seen.items())))
+     started = old.get("started") if isinstance(old, dict) and isinstance(old.get("started"), int) else start
+-    # WARM-UP: until a listing ends with every open pull request into main read, unread ones hold nothing (no wait, no
+-    # "unresolved" for the other lanes), so switching on over tens of thousands of open pull requests pauses nothing;
+-    # known earlier submissions hold from the start. Once all are read: ready, for good (open.json, and filing/ready).
++    # WARM-UP: until every open pull request into main is read, unread ones hold nothing in the merger and are not
++    # "unresolved" for the other lanes (which match them by title, as before), so switching on over tens of thousands
++    # of open pull requests pauses nothing; known earlier submissions hold from the start.
      unread = sum(1 for v in prs.values() if v["files"] is None and not v.get("out"))
--    was_ready = bool(old.get("ready")) if isinstance(old, dict) else False
--    ready = was_ready or (fdir / "ready").exists() or unread == 0
-+    # (filing/ready is the one record of it; ready once a refresh read everything it set out to read without stopping
-+    # for time, budget or an error: what is still unread then was pushed again or deleted since the listing)
-+    ready = (fdir / "ready").exists() or unread == 0 or not budget["stopped"]
-     if ready and not (fdir / "ready").exists():
-         write_whole(fdir / "ready", f"{end}\n")
-         print(f"filing order: every open pull request read: warm-up over, unread pull requests now hold")
-@@ -403,8 +415,11 @@ def since(root):
+     # (filing/ready is the one record of it; ready once a refresh read everything it set out to read without stopping
+     # for time, budget or an error: what is still unread then was pushed again or deleted since the listing)
+@@ -415,9 +424,10 @@ def since(root):
          elif not isinstance(v.get("filed"), int):
              # not read yet: its files are unknown (view=earliest lists it as unresolved, the batch job waits for it),
              # for at most OMA_FILING_STALE_GO after its first sighting, as check() (then matched by its title only)
--            # (warming up: none; they hold nothing yet)
--            out[k] = {"u": 1} if ready and now - int(v.get("unread", v.get("seen", now))) <= stale_go else {}
-+            # (warming up: they hold nothing, also not by their title in the site's view=earliest)
-+            if not ready:
-+                out[k] = {"x": 1}
-+            else:
-+                out[k] = {"u": 1} if now - int(v.get("unread", v.get("seen", now))) <= stale_go else {}
+-            # (warming up: they hold nothing, also not by their title in the site's view=earliest)
++            # (warming up: no wait for them, but the site's view=earliest still matches them by their title, as before the
++            # filing order, so the other lanes keep main's order meanwhile)
+             if not ready:
+-                out[k] = {"x": 1}
++                out[k] = {}
+             else:
+                 out[k] = {"u": 1} if now - int(v.get("unread", v.get("seen", now))) <= stale_go else {}
          else:
-             files = v.get("files") or []
-             if not v.get("batch") and len(files) != 1:
-diff --git a/tools/merger_loop.sh b/tools/merger_loop.sh
-index 80961d7b3..38267f686 100755
---- a/tools/merger_loop.sh
-+++ b/tools/merger_loop.sh
-@@ -1337,7 +1337,7 @@ filing_order_on() {
- # open.json, read by verdict_one.sh). Reads only heads it has not read (GraphQL, no search). Switch off: nothing.
- filing_refresh() {
-   # (switched off: the next switch-on warms up again, whatever was read before)
--  filing_order_on "$ROOT/base/.github/merger-filing-order" || { rm -f "$ROOT/filing/ready"; return 0; }
-+  filing_order_on "$ROOT/base/.github/merger-filing-order" || { rm -f "$ROOT/filing/ready" "$ROOT/filing/open.json"; return 0; }
-   [[ -s open_all.jsonl ]] || return 0
-   local started=$SECONDS
-   python3 -I "$ROOT/base/tools/filing_order.py" refresh "$ROOT" open_all.jsonl "$1" "$2" >> "$ROOT/merger_out.txt" 2>&1 ||

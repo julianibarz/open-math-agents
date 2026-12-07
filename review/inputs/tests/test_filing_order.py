@@ -45,6 +45,8 @@ else:
     data = {"repository": {f"p{n}": fx["prs"].get(n) for n in re.findall(r"p([0-9]+): pullRequest", q)},
             "rateLimit": cost}
 errors = [{"type": "NOT_FOUND", "path": ["repository", k]} for k, v in data["repository"].items() if v is None]
+if os.environ.get("GH_INTERNAL") and errors:   # the nulls are not NOT_FOUND but a server error
+    errors = [{"type": "INTERNAL", "path": e["path"]} for e in errors]
 print(json.dumps({"data": data, **({"errors": errors} if errors else {})}))
 '''
 
@@ -289,6 +291,16 @@ class FilingOrderUnit(unittest.TestCase):
                               [(d["number"], d["headRefOid"], d["createdAt"]) for d, _ in new])
         self.assertFalse(self.f.open()["ready"])
         self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 960)[-1].split()[:2], ["earlier", "10"])
+
+    def test_a_server_error_in_a_partial_answer_does_not_end_the_warm_up(self):
+        listed = [(10, H(10), T0 - 9000), (20, H(20), T0 - 600)]
+        self.f.refresh([details(20, "alice", H(20), T0 - 600)], listed=listed, env={"GH_INTERNAL": "1"})
+        o = self.f.open()
+        self.assertEqual((o["ready"], o["prs"]["20"]["by"], o["prs"]["10"]["files"]), (False, "alice", None))
+        out = json.loads(subprocess.check_output([sys.executable, "-I", TOOL, "since", self.f.root], text=True))
+        self.assertEqual(out["10"], {})   # warming up: matched by its title on the site, as before; no wait
+        self.f.refresh([details(20, "alice", H(20), T0 - 600)], end=T0 + 900, listed=listed)   # #10 NOT_FOUND: deleted
+        self.assertTrue(self.f.open()["ready"])
 
     def test_switched_off_and_on_warms_up_again(self):
         self.f.refresh([details(10, "bob", H(10), T0 - 9000)])

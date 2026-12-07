@@ -387,10 +387,10 @@ index 3a914d36c..a887c4cb1 100755
  printf '7 Alice\n9 Bob\n' > "$fx/search.txt"
 diff --git a/tests/test_filing_order.py b/tests/test_filing_order.py
 new file mode 100644
-index 000000000..513f493c4
+index 000000000..8cbe29cce
 --- /dev/null
 +++ b/tests/test_filing_order.py
-@@ -0,0 +1,595 @@
+@@ -0,0 +1,607 @@
 +"""Filing order (tools/filing_order.py, tools/verdict_one.sh): an accepted single-file pull request waits while an
 +earlier open pull request or batch from another author has the same file at its head (issue #219053: fresh pull
 +requests that checked quickly were merged ahead of earlier submissions still waiting, and took the first solve).
@@ -438,6 +438,8 @@ index 000000000..513f493c4
 +    data = {"repository": {f"p{n}": fx["prs"].get(n) for n in re.findall(r"p([0-9]+): pullRequest", q)},
 +            "rateLimit": cost}
 +errors = [{"type": "NOT_FOUND", "path": ["repository", k]} for k, v in data["repository"].items() if v is None]
++if os.environ.get("GH_INTERNAL") and errors:   # the nulls are not NOT_FOUND but a server error
++    errors = [{"type": "INTERNAL", "path": e["path"]} for e in errors]
 +print(json.dumps({"data": data, **({"errors": errors} if errors else {})}))
 +'''
 +
@@ -682,6 +684,16 @@ index 000000000..513f493c4
 +                              [(d["number"], d["headRefOid"], d["createdAt"]) for d, _ in new])
 +        self.assertFalse(self.f.open()["ready"])
 +        self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 960)[-1].split()[:2], ["earlier", "10"])
++
++    def test_a_server_error_in_a_partial_answer_does_not_end_the_warm_up(self):
++        listed = [(10, H(10), T0 - 9000), (20, H(20), T0 - 600)]
++        self.f.refresh([details(20, "alice", H(20), T0 - 600)], listed=listed, env={"GH_INTERNAL": "1"})
++        o = self.f.open()
++        self.assertEqual((o["ready"], o["prs"]["20"]["by"], o["prs"]["10"]["files"]), (False, "alice", None))
++        out = json.loads(subprocess.check_output([sys.executable, "-I", TOOL, "since", self.f.root], text=True))
++        self.assertEqual(out["10"], {})   # warming up: matched by its title on the site, as before; no wait
++        self.f.refresh([details(20, "alice", H(20), T0 - 600)], end=T0 + 900, listed=listed)   # #10 NOT_FOUND: deleted
++        self.assertTrue(self.f.open()["ready"])
 +
 +    def test_switched_off_and_on_warms_up_again(self):
 +        self.f.refresh([details(10, "bob", H(10), T0 - 9000)])
@@ -1226,10 +1238,10 @@ index 5cc03afcc..9f63c71c6 100644
      fi
 diff --git a/tools/filing_order.py b/tools/filing_order.py
 new file mode 100644
-index 000000000..6c604faaa
+index 000000000..d97c2cf7c
 --- /dev/null
 +++ b/tools/filing_order.py
-@@ -0,0 +1,535 @@
+@@ -0,0 +1,545 @@
 +"""Filing order: an earlier open submission of the same file, from another author, goes first, in every lane.
 +
 +The batch job (tools/batch_pr.sh) and the site's lanes (tools/site_batch.sh) already let an earlier open pull request,
@@ -1254,8 +1266,9 @@ index 000000000..6c604faaa
 +pull request not titled [batch] with more than one file, or a [batch] with more than BATCH_MAX (200), cannot land any
 +(verdict_one.sh, batch_pr.sh): its files are not read and it holds nothing.
 +
-+WARM-UP: switched on over many open pull requests none of which is read yet, the unread ones hold nothing until a
-+listing ends with all of them read (filing/ready); known earlier submissions hold from the start. Reads go batches
++WARM-UP: switched on over many open pull requests none of which is read yet, the unread ones hold nothing in the
++merger (and are not "unresolved" for the other lanes, which keep matching them by title, as before) until a refresh
++reads all it set out to read (filing/ready); known earlier submissions hold from the start. Reads go batches
 +first, then oldest first, at most OMA_FILING_POINTS GraphQL points a refresh (1,000) and never below
 +OMA_FILING_MIN_BUDGET points left (2,000, more than the merger's own listing needs). What may change without a new head (title,
 +base, reopening, retargeting) is read again whenever the listing shows the pull request updated.
@@ -1355,6 +1368,10 @@ index 000000000..6c604faaa
 +        print(f"filing order: GitHub GraphQL errors: {json.dumps(d['errors'])[:200]}", file=sys.stderr)
 +        if not (partial and isinstance(data, dict)):
 +            raise RuntimeError("GitHub GraphQL errors")
++        # (a partial answer: only a pull request not found is an expected gap; anything else is a failed read)
++        data = {**data, "_other_errors": any(not (isinstance(e, dict) and e.get("type") == "NOT_FOUND" and
++                                                  len(e.get("path") or []) == 2 and e["path"][0] == "repository")
++                                             for e in d["errors"])}
 +    elif p.returncode != 0 or not isinstance(data, dict):
 +        raise RuntimeError(f"GitHub GraphQL failed: {p.stderr.strip()[:200]}")
 +    return data
@@ -1456,8 +1473,12 @@ index 000000000..6c604faaa
 +            f"p{n}: pullRequest(number:{n}){{{DETAILS if files else LIFE}}}" for n in part)
 +        try:
 +            d = gh_graphql(q, timeout=int(left), partial=True, o=owner, r=name)
-+            repo_d = d.get("repository") or {}
 +            note_budget(budget, d)
++            repo_d = d.get("repository")
++            if not isinstance(repo_d, dict):
++                raise RuntimeError("GitHub GraphQL answered without the repository")
++            if d.get("_other_errors"):
++                budget["stopped"] = True   # (what came back is used; the rest is read again, and warm-up goes on)
 +        except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
 +            print(f"filing order: {e}", file=sys.stderr)
 +            budget["stopped"] = True
@@ -1613,9 +1634,9 @@ index 000000000..6c604faaa
 +    write_whole(fdir / "heads.json", json.dumps(recs, separators=(",", ":")))
 +    write_whole(fdir / "seen.tsv", "".join(f"{n}\t{h}\t{t}\n" for (n, h), t in sorted(new_seen.items())))
 +    started = old.get("started") if isinstance(old, dict) and isinstance(old.get("started"), int) else start
-+    # WARM-UP: until a listing ends with every open pull request into main read, unread ones hold nothing (no wait, no
-+    # "unresolved" for the other lanes), so switching on over tens of thousands of open pull requests pauses nothing;
-+    # known earlier submissions hold from the start. Once all are read: ready, for good (open.json, and filing/ready).
++    # WARM-UP: until every open pull request into main is read, unread ones hold nothing in the merger and are not
++    # "unresolved" for the other lanes (which match them by title, as before), so switching on over tens of thousands
++    # of open pull requests pauses nothing; known earlier submissions hold from the start.
 +    unread = sum(1 for v in prs.values() if v["files"] is None and not v.get("out"))
 +    # (filing/ready is the one record of it; ready once a refresh read everything it set out to read without stopping
 +    # for time, budget or an error: what is still unread then was pushed again or deleted since the listing)
@@ -1647,9 +1668,10 @@ index 000000000..6c604faaa
 +        elif not isinstance(v.get("filed"), int):
 +            # not read yet: its files are unknown (view=earliest lists it as unresolved, the batch job waits for it),
 +            # for at most OMA_FILING_STALE_GO after its first sighting, as check() (then matched by its title only)
-+            # (warming up: they hold nothing, also not by their title in the site's view=earliest)
++            # (warming up: no wait for them, but the site's view=earliest still matches them by their title, as before the
++            # filing order, so the other lanes keep main's order meanwhile)
 +            if not ready:
-+                out[k] = {"x": 1}
++                out[k] = {}
 +            else:
 +                out[k] = {"u": 1} if now - int(v.get("unread", v.get("seen", now))) <= stale_go else {}
 +        else:
