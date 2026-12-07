@@ -47,6 +47,10 @@ else:
 errors = [{"type": "NOT_FOUND", "path": ["repository", k]} for k, v in data["repository"].items() if v is None]
 if os.environ.get("GH_INTERNAL") and errors:   # the nulls are not NOT_FOUND but a server error
     errors = [{"type": "INTERNAL", "path": e["path"]} for e in errors]
+nested = os.environ.get("GH_NESTED")   # an error inside one answer: its reopenings not returned
+if nested and "$c:" not in q and isinstance(data["repository"].get(f"p{nested}"), dict):
+    data["repository"][f"p{nested}"] = {**data["repository"][f"p{nested}"], "reopens": {"nodes": None}}
+    errors.append({"type": "INTERNAL", "path": ["repository", f"p{nested}", "reopens", "nodes"]})
 print(json.dumps({"data": data, **({"errors": errors} if errors else {})}))
 '''
 
@@ -301,6 +305,15 @@ class FilingOrderUnit(unittest.TestCase):
         self.assertEqual(out["10"], {})   # warming up: matched by its title on the site, as before; no wait
         self.f.refresh([details(20, "alice", H(20), T0 - 600)], end=T0 + 900, listed=listed)   # #10 NOT_FOUND: deleted
         self.assertTrue(self.f.open()["ready"])
+
+    def test_an_error_inside_one_answer_is_not_kept(self):
+        prs = [details(10, "bob", H(10), T0 - 90000, reopen=T0 - 100), details(20, "alice", H(20), T0 - 600)]
+        self.f.refresh(prs, env={"GH_NESTED": "10"})
+        o = self.f.open()
+        self.assertEqual((o["ready"], o["prs"]["10"]["files"], o["prs"]["20"]["by"]), (False, None, "alice"))
+        self.f.refresh(prs, end=T0 + 900)   # a healthy listing reads it whole: filed at its reopening, after #20
+        self.assertEqual(self.f.open()["prs"]["10"]["filed"], T0 - 100)
+        self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 960), ["clear"])
 
     def test_switched_off_and_on_warms_up_again(self):
         self.f.refresh([details(10, "bob", H(10), T0 - 9000)])
