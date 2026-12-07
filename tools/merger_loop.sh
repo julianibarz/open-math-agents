@@ -833,7 +833,7 @@ verdict() {  # $1 run id, $2 head sha, $3 attempt, $4 url, $5 old (1/0), $6 slot
   # run's own pull request number. Kind and polarity come from the trusted re-lint either way.
   # Held for the filing order (verdict_one.sh, tools/filing_order.py) at this head: no worker until the next listing
   # (filing_hold_save, filing_held). The switch turned off on main ends every wait at once.
-  if [[ $TITLE =~ \#([1-9][0-9]*)$ ]] && filing_held "${BASH_REMATCH[1]}" "$SHA"; then
+  if [[ $TITLE =~ \#([1-9][0-9]*)$ ]] && declare -F filing_held >/dev/null && filing_held "${BASH_REMATCH[1]}" "$SHA"; then
     rm -f "$ROOT/done/$ID.$ATT"; return 0
   fi
   local GREEN_PR="" STEP_NOTE=""
