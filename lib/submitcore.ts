@@ -813,6 +813,9 @@ export type QueueFile = {
   /** (a claim's answer) the times its check ended with no verdict (a runner failure) and it went back without spending
    * an attempt (sub_slow.f): tools/site_batch.sh does so at most SITE_RUNNER_FAULTS times */
   runnerFaults?: number;
+  /** (a claim's answer) its stored needsLocal mark (sub_needs_local): it still needs a check with Lean on a runner;
+   * tools/site_batch.sh keeps the mark on any deferral of it unless it was checked in that claim */
+  needsLocal?: true;
 };
 /**
  * keep (defer only): a deferral that keeps the file's place although its push, with this file ALONE, failed

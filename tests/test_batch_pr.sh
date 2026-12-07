@@ -608,15 +608,25 @@ rc=0; CHECK="$fx/check-nl.sh" OMA_NO_LOCAL_CHECKS=0 run || rc=$?
 [[ -s $fx/nolocal-calls ]] || fail "OMA_NO_LOCAL_CHECKS=0: the batch not checked (exit $rc)"
 # 18c. Main's batch deadline (#217929: BATCH_PR_DEADLINE, as the loop passes it with BATCH_DEFER=1 to one batch, and the
 # checks again alone in BATCH_ALONE_SECONDS) runs Lean only through check_one: under either switch that run refuses
-# (exit 9) before any check, first or alone; the checker is never called, nothing commented or landed
+# (exit 9) before any check, first or alone; the checker is never called, nothing commented or landed. The checker here
+# faults on proofs/s2.lean's first check (FAULT_ONCE), so the run would reach the check again alone: the control, with
+# both switches off, does (first check, then again alone), so the refusal is what stops it
+printf '%s\n' '#!/usr/bin/env bash' "echo called >> '$fx/nolocal-calls'" 'f=$(git -C "$WS" diff --name-only "$4^" "$4")' \
+  'if [[ $f == "${FAULT_ONCE:-}" && ! -e $BC/fault-once ]]; then touch "$BC/fault-once"; echo "{\"verdict\":\"fault\",\"reason\":\"simulated\"}"; exit 0; fi' \
+  'echo {\"verdict\":\"accepted\"}' > "$fx/check-nl-fault.sh"
 setup; main0=$(git --git-dir="$fx/origin.git" rev-parse main); rm -f "$fx/nolocal-calls"
 for v in "SITE_NO_LOCAL_LEAN=1" "OMA_NO_LOCAL_CHECKS=1"; do
   rc=0
   # shellcheck disable=SC2086  # (word-split on purpose)
   env $v BATCH_DEFER=1 BATCH_PR_DEADLINE=$(( $(date +%s) + 86400 )) BATCH_ALONE_SECONDS=1800 FAULT_ONCE=proofs/s2.lean \
-    CHECK="$fx/check-nl.sh" WS="$fx/ws" BC="$fx/bc" LANES=2 bash "$fx/repo/tools/batch_pr.sh" 7 > "$fx/out" 2> "$fx/err" || rc=$?
+    CHECK="$fx/check-nl-fault.sh" WS="$fx/ws" BC="$fx/bc" LANES=2 bash "$fx/repo/tools/batch_pr.sh" 7 > "$fx/out" 2> "$fx/err" || rc=$?
   (( rc == 9 )) && grep -q "#7: SITE_NO_LOCAL_LEAN=1.*: \[batch\] pull requests are checked with Lean" "$fx/err" || fail "deadline run, $v: exit $rc: $(tail -2 "$fx/err")"
 done
-[[ ! -e $fx/nolocal-calls && ! -e $fx/comment.json && $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" ]] || fail "deadline run under the switch: a batch was checked, commented or landed"
+[[ ! -e $fx/nolocal-calls && ! -e $fx/comment.json && ! -e $fx/bc/fault-once && $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" ]] ||
+  fail "deadline run under the switch: a batch was checked, commented or landed"
+rc=0; SITE_NO_LOCAL_LEAN=0 OMA_NO_LOCAL_CHECKS=0 BATCH_DEFER=1 BATCH_PR_DEADLINE=$(( $(date +%s) + 86400 )) BATCH_ALONE_SECONDS=1800 FAULT_ONCE=proofs/s2.lean \
+  CHECK="$fx/check-nl-fault.sh" WS="$fx/ws" BC="$fx/bc" LANES=2 bash "$fx/repo/tools/batch_pr.sh" 7 > "$fx/out" 2> "$fx/err" || rc=$?
+[[ -e $fx/bc/fault-once ]] && grep -q 'proofs/s2.lean: again, alone' "$fx/err" && grep -qE ' proofs/s2.lean: accepted' "$fx/err" ||
+  fail "deadline run, the control (switches off): the fault not checked again alone: exit $rc: $(grep 'proofs/s2.lean' "$fx/err" | tail -3)"
 
 echo "batch pull requests: all checks passed"

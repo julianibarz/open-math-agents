@@ -617,16 +617,16 @@ r_verdict() {
     elif (( rc != 0 )); then r_infra "whether the checking server checked it against the right prerequisites could not be read: tried again" "$i"; return; fi
   fi
   case $v in
-    rejected)
+    rejected)   # (CHECKED: checked, by the server: its stored needsLocal no longer holds by itself, needs_lean)
       err=$(jq -r '.log // ""' "$f" 2>/dev/null | grep -m1 -E ':[0-9]+:[0-9]+: error' | cut -c1-200)
-      VERDICT[$i]=rejected; REASON[$i]=$(printf '%s' "${reason:-Lean error}${err:+: $err}" | tr '\n' ' ' | cut -c1-300) ;;
+      VERDICT[$i]=rejected; CHECKED["$i"]=1; REASON[$i]=$(printf '%s' "${reason:-Lean error}${err:+: $err}" | tr '\n' ' ' | cut -c1-300) ;;
     accepted)   # (landable: above; a file with counts (slow or runnerFaults) that passed: slowPassed if it goes back
       # for another reason (a refused push, its prerequisite went back, plan() not reached), whenever the claim gave
       # the counts as numbers, as tools/site_batch.sh (63bac52: not tied to second_try_ok, so counts never outlive a
       # pass); only a pass of what this claim meant to check: its prerequisites and own path at env_commit those of
       # START or this claim (r_ctx_rej, as for a rejection), else its counts stay (an accept plan() then refuses with
       # r_ctx_same, a context never meant, is no pass)
-      VERDICT[$i]=accepted; REASON[$i]=""; ENVC[$i]=$ec
+      VERDICT[$i]=accepted; REASON[$i]=""; ENVC[$i]=$ec; CHECKED["$i"]=1
       if [[ ${SLOW[$i]} =~ ^[1-9][0-9]*$ || ${RUNF[$i]} =~ ^[1-9][0-9]*$ ]]; then
         if r_ctx_rej "$i" "$ec"; then PASSED[$i]=1
         else log "${PATHS[$i]} (receipt ${SEQ[$i]}): the checking server's accept was against prerequisites this claim did not mean: not a pass (its counts stay)"; fi

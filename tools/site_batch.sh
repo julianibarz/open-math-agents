@@ -71,6 +71,8 @@ queue_api() {  # $1: a JSON object (the action and its fields); prints the answe
   for t in 1 2 3; do
     m=60; if (( lu > 0 )); then m=$(( lu - $(date +%s) )); (( m > 60 )) && m=60; (( m >= 1 )) || { code="none (the time kept for the checks here)"; break; }; fi
     if oidc=$(token "$(( m < 30 ? m : 30 ))"); then
+      # (the token's own wait spent part of it: the call gets only what is left before land_until)
+      if (( lu > 0 )); then m=$(( lu - $(date +%s) )); (( m > 60 )) && m=60; (( m >= 1 )) || { code="none (the time kept for the checks here)"; break; }; fi
       out=$(OIDC="$oidc" jq -c '. + {oidc: env.OIDC}' <<< "$1" |
         curl -sS -m "$m" -o "$ao" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary @- "$SITE/api/queue" 2>/dev/null) &&
         code=$out || code=000
@@ -888,7 +890,11 @@ fi
 # them): with SITE_SECOND_TRY=0 it is off whatever SITE_REMOTE_WAVES says (no capacity call, no lease renewals).
 # The server unreachable or full (room 0): only the submissions with a file reported needsLocal (below), at most
 # SITE_NEEDS_LOCAL_MAX (10) files, are claimed (needsLocalOnly) and checked here, as on main, so those drain while the
-# server cannot take the rest; under SITE_NO_LOCAL_LEAN=1 nothing is claimed (SITE_REMOTE_FAULT=local, unreachable:
+# server cannot take the rest. The cap is the claim's n, as SITE_BATCH_MAX: the site claims whole submissions only (a
+# proof travels with its statement; two jobs never split one), and the first one always, so a single marked submission
+# of more files than the cap is claimed alone, whole (up to the door's 200 files, as a SITE_BATCH_MAX claim may be);
+# after the first, none that would pass it. Not split per file, on purpose: a part of a submission checked here while
+# the rest waits elsewhere would break that rule. Under SITE_NO_LOCAL_LEAN=1 nothing is claimed (SITE_REMOTE_FAULT=local, unreachable:
 # the whole claim is checked here instead, as before). A claim may still hold more files than the room (whole
 # submissions): tools/site_batch_remote.sh sends them in parts that fit.
 # The server failing before any file of the claim was sent: exit 7 (back off), below.
@@ -1003,7 +1009,10 @@ fi
 if (( LOCAL_ONLY )) && ! jq -e '.needsLocalOnly == true' <<< "$ans" > /dev/null 2>&1; then
   log "the site does not know needsLocalOnly (an older site): this claim, of at most $claim_n files, is checked here"
 fi
-declare -A SLOWREP=() RUNREP=() PASSED=() REPORTED=() ENVC=() NEEDLOC=(); declare -a AT_MS=() SLOW=() ATTEMPTS=() RUNF=() SEQ=() ENTRY=() PATHS=() BLOB=() HANDLE=() AT=() AT_ISO=() AGENT=() MODEL=() KIND=() STATUS=() VERDICT=() REASON=() WAIT=() RETRY=() KEEP=() SUBM=() GROUP=() REFUSED=() CLAIMS=()
+# (second_try_ok: set below, once the claim is read; 0 until then, so a report made before (the filing-order map not
+# built) reads it set: next_local)
+second_try_ok=0
+declare -A SLOWREP=() RUNREP=() PASSED=() REPORTED=() ENVC=() NEEDLOC=() CHECKED=(); declare -a NLIN=() AT_MS=() SLOW=() ATTEMPTS=() RUNF=() SEQ=() ENTRY=() PATHS=() BLOB=() HANDLE=() AT=() AT_ISO=() AGENT=() MODEL=() KIND=() STATUS=() VERDICT=() REASON=() WAIT=() RETRY=() KEEP=() SUBM=() GROUP=() REFUSED=() CLAIMS=()
 # a blocker that may clear (an earlier pull request or batch, a review flag): the file waits and is tried again, for a
 # week from its first try; after that it is rejected (and can be sent again)
 # The week counts from the receipt's first claim, not from when it was received: a receipt that sat unclaimed in a backlog
@@ -1045,7 +1054,11 @@ needs_hosted() {  # $1 index, $2 why
 # or to be checked here for a reason of its own (own_local) and not checked (NEEDLOC: the deadline, a landing that
 # stopped), or never to be sent to the checking server at its next claim (next_local). Any other deferral clears the
 # mark: the file was checked, or the reason went away
-needs_lean() { [[ -n ${NEEDLOC[$1]:-} ]] || next_local "$1"; }
+# A file the site gave with its stored mark (needsLocal in the claim's answer, NLIN) keeps it on any deferral unless it
+# was checked in this run (CHECKED: a verdict from Lean here, or the checking server's accept or rejection), whatever
+# runner had it: so the fallback of a runner with Lean (needsLocalOnly, no remote path, LOCAL never set) that gives it
+# back unchecked (the deadline, the filing order, a check alone it cannot make now) never drops it.
+needs_lean() { [[ -n ${NEEDLOC[$1]:-} ]] || next_local "$1" || { [[ -n ${NLIN[$1]:-} ]] && [[ -z ${CHECKED[$1]:-} ]]; }; }
 # own_local <index>: to be checked here (remote: LOCAL) for a reason of its own, not only for its prerequisite
 own_local() { [[ -n ${LOCAL[$1]:-} && ${LOCALWHY[$1]:-} != "its prerequisite "*" is checked on the runner" ]]; }
 # next_local <index>: at its next claim the file is owed a check alone (a second try: slow, counted now or before; or its
@@ -1082,6 +1095,8 @@ while IFS= read -r row; do
   ATTEMPTS+=("$(jq -r 'if (.attempts | type) == "number" and .attempts >= 0 and .attempts < 1e6 then (.attempts | floor) else "" end' <<< "$row" 2>/dev/null)")
   # its checks that ended with no verdict (a runner failure) and went back without spending an attempt (sub_slow.f)
   RUNF+=("$(jq -r 'if (.runnerFaults | type) == "number" and .runnerFaults >= 0 and .runnerFaults < 1e6 then (.runnerFaults | floor) else "" end' <<< "$row" 2>/dev/null)")
+  # its stored needsLocal mark (the site's sub_needs_local): kept on a deferral unless it is checked (needs_lean)
+  NLIN+=("$(jq -r 'if .needsLocal == true then 1 else "" end' <<< "$row" 2>/dev/null)")
   if [[ $b != "$(jq -r .gitBlob <<< "$row")" ]]; then VERDICT[N]=rejected; REASON[N]="the content does not match its receipt"; fi
   N=$(( N + 1 ))
 done < <(jq -c '.files[]' <<< "$ans")
@@ -1503,12 +1518,35 @@ if (( REMOTE )); then   # (the files accepted so far are on the tip the files le
       TIP=$("${G[@]}" -c user.name=batch -c user.email=batch@localhost commit-tree "$tree" -p "$START" -m "site claim: checking server") || die "cannot build the remote tip"
   fi
 fi
+# The files that must be checked here (a check alone owed; SITE_RUNNER_FAULTS runner failures: the checking server
+# never gets them, and on the remote path the time kept for the checks here, SITE_CHECK_MAX, is kept for them) and
+# their chain of prerequisites in this claim go first, in a pass of their own (statements, reductions, proofs), before
+# any other file checked here: so no other check spends that time first. Then the rest, as before.
+declare -A FIRST=(); rest=0
+if (( second_try_ok )); then
+  for (( i = 0; i < N; i++ )); do
+    [[ -z ${VERDICT[$i]} && -z ${WAIT[$i]:-} ]] || continue
+    if ! alone_due "$i" && (( RUNF[i] < runner_max )); then continue; fi
+    cur=$i; FIRST[$cur]=1
+    for (( hop = 0; hop < N; hop++ )); do
+      pre=$(prerequisite_of "${PATHS[$cur]}") || break
+      j=""; for (( k = 0; k < N; k++ )); do [[ ${PATHS[$k]} == "$pre" ]] && { j=$k; break; }; done
+      [[ -n $j && -z ${VERDICT[$j]} && -z ${WAIT[$j]:-} && -z ${FIRST[$j]:-} ]] || break
+      cur=$j; FIRST[$cur]=1
+    done
+  done
+  for (( i = 0; i < N; i++ )); do [[ -z ${VERDICT[$i]} && -z ${WAIT[$i]:-} && -z ${FIRST[$i]:-} ]] && rest=1; done
+fi
+passes=(all); (( ${#FIRST[@]} && rest )) && { passes=(first all); log "first the ${#FIRST[@]} files that must be checked here and their prerequisites, then the rest"; }
+for pass in "${passes[@]}"; do
 for kind in statements reductions proofs; do
   # (a file whose statement or reduction in this claim went back to the queue, or faulted, goes back with it: checked
   # now, on a tip without it, a proof would be rejected for a missing prerequisite)
   defer_dependents
   todo=()
-  for (( i = 0; i < N; i++ )); do [[ ${KIND[$i]} == "$kind" && -z ${VERDICT[$i]} && -z ${WAIT[$i]:-} ]] && todo+=("$i"); done
+  for (( i = 0; i < N; i++ )); do
+    [[ ${KIND[$i]} == "$kind" && -z ${VERDICT[$i]} && -z ${WAIT[$i]:-} ]] && [[ $pass == all || -n ${FIRST[$i]:-} ]] && todo+=("$i")
+  done
   (( ${#todo[@]} )) || continue
   checked=1
   "${G[@]}" checkout -q -f --detach "$TIP" || die "cannot check out $TIP in $WS"
@@ -1543,6 +1581,7 @@ for kind in statements reductions proofs; do
     fi
     VERDICT[$i]=$(jq -r '.verdict // "fault"' "$BC/v.$i.json" 2>/dev/null || echo fault)
     REASON[$i]=$(jq -r '.reason // ""' "$BC/v.$i.json" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//' | cut -c1-300)
+    CHECKED[$i]=1   # (checked here: its stored needsLocal no longer holds by itself, needs_lean)
     if (( second_try_ok )) && (( RUNF[i] < runner_max )) && runner_failed "$i"; then
       log "${PATHS[$i]} (receipt ${SEQ[$i]}): ${REASON[$i]}: a runner failure, tried again in a later batch"
       keep_place "$i" "the checker gave no verdict (a runner failure, not the file's): tried again in a later batch" "$second_retry"
@@ -1571,6 +1610,7 @@ for kind in statements reductions proofs; do
       TIP=$("${G[@]}" -c user.name=batch -c user.email=batch@localhost commit-tree "$tree" -p "$TIP" -m "site claim: $kind") || die "cannot build the $kind phase"
   fi
   queue_api "$(jq -nc --arg c "$CLAIM" '{action: "renew", claim: $c}')" > /dev/null || true   # the lease, kept
+done
 done
 }
 
@@ -1788,6 +1828,8 @@ gap_waits=0; pushes=0; iters=0; any_landed=0; github_up=0; ttries=0; races=0; pr
 # the site's calls (queue_api: the renewal, the wave's report), each push and its ls-remote, the probe, the pauses. A
 # push cut there may still have landed: remembered (TRIED_C), found on main by the landing after the checks
 land_until=0
+# shellcheck disable=SC2034  # (read by tools/batch_lib.sh flags_of; never from the environment)
+FLAGS_CACHE_ONLY=0
 lu_cap() {  # $1 seconds: cut at land_until (none set: $1); 0 once it has passed
   local w=$1 r; (( land_until > 0 )) || { echo "$w"; return; }
   r=$(( land_until - $(date +%s) )); (( r < w )) && w=$r; (( w < 0 )) && w=0; echo "$w"
@@ -1801,13 +1843,18 @@ lu_fetch() {  # main fetched into refs/batch/main, cut at land_until (none set: 
   else "${G[@]}" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main"; fi
 }
 lu_flags() {  # under land_until: the review flags at $1 read (and cached: flags_of) within it, so plan() reads them here
-  local w p k
+  # (from the cache only: FLAGS_CACHE_ONLY). 0 once they are cached (or no land_until: plan() reads them as before);
+  # 1 when they are not (the read cut at land_until or at 60 s, or failed): the wave then does not reach plan()
+  local w p k c
   (( land_until > 0 )) || return 0
-  w=$(lu_cap 60); (( w >= 1 )) || return 0
+  c=$("${G[@]}" rev-parse -q --verify "$1^{commit}") || return 1
+  [[ -f $BC/flags.$c ]] && return 0
+  w=$(lu_cap 60); (( w >= 1 )) || return 1
   ( flags_of "$1" > /dev/null 2>&1 ) & p=$!
   for (( k = 0; k < w * 5; k++ )); do kill -0 "$p" 2>/dev/null || break; command sleep 0.2; done
   kill -0 "$p" 2>/dev/null && kill_tree "$p"
-  wait "$p" 2>/dev/null; return 0
+  wait "$p" 2>/dev/null
+  [[ -f $BC/flags.$c ]]
 }
 lu_stop() { log "wave: $1: the time left is kept for the checks here: the rest lands after them"; }
 land_accepted() {
@@ -1850,8 +1897,11 @@ if (( has_accepted )); then
         VERDICT[$i]=lapsed; REASON[$i]="its claim lapsed: another run has it"
       fi
     done
-    lu_flags "$LIVE"; if lu_over; then lu_stop "the review flags' read cut"; return 0; fi
-    plan "$LIVE"
+    # (under land_until plan() is reached only with the flags cached, and reads only the cache: never an unbounded
+    # read of a review file past the time kept; not read in time, the wave stops and the rest lands after the checks)
+    if ! lu_flags "$LIVE"; then lu_stop "the review flags not read in time"; return 0; fi
+    if lu_over; then lu_stop "the review flags' read cut"; return 0; fi
+    FLAGS_CACHE_ONLY=$(( land_until > 0 )) plan "$LIVE"   # (for plan() only: tools/batch_lib.sh flags_of reads it)
     if (( FLAGS_UNKNOWN )); then log "the review flags could not be read: again"; pushes=$(( pushes + 1 )); lu_sleep $(( 5 + 5 * (pushes % 4) )); continue; fi
     if (( ! ${#LANDED[@]} )); then drop_head; requeue_postponed; continue; fi
     tree=$(with_files "$LIVE" "${LANDED[@]}") || die "cannot build the landing commit"

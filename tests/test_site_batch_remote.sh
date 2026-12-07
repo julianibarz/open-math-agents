@@ -24,7 +24,9 @@
 # Round 12 (2, 77 changed; 71c, 82-84): every step of a wave cut at the time kept for the checks here (a slow push); the
 # server down or full: a runner with Lean claims only the needsLocal files (needsLocalOnly) and checks them; needsLocal
 # kept on deferrals of files that still need a check with Lean on a runner; a short retry once the site routes them;
-# leading zeros in numbers from the environment; exit 7 for a claim without counts under SITE_NO_LOCAL_LEAN.
+# leading zeros in numbers from the environment; exit 7 for a claim without counts under SITE_NO_LOCAL_LEAN. Round 13
+# (85-87): a slow read of the review flags never runs a wave past the time kept; the files that must be checked here
+# (and their prerequisites) first; the stored needsLocal kept on a deferral of a file not checked.
 # Without SITE_REMOTE_WAVES nothing changes: tests/test_site_batch.sh. Run: bash tests/test_site_batch_remote.sh
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -48,6 +50,7 @@ printf '%s\n' '#!/usr/bin/env bash' 'echo "unexpected gh $*" >&2; exit 1' > "$fx
 # a search with no open batch (tools/batch_lib.sh list_open_batches reads it through gh: none here)
 cat > "$fx/bin/gh" <<EOF
 #!/usr/bin/env bash
+[[ -e "$fx/ghfail" ]] && exit 1   # (87: the open batches cannot be listed)
 if [[ " \$* " == *" search/issues "* ]]; then jq -r "\${!#}" <<< '{"total_count": 0, "incomplete_results": false, "items": []}'; exit \$?; fi
 echo "unexpected gh \$*" >&2; exit 1
 EOF
@@ -56,6 +59,8 @@ export PATH="$fx/bin:$PATH"
 cat > "$fx/check.sh" <<EOF
 #!/usr/bin/env bash
 c=\$4; f=\$(git -C "\$WS" diff --name-only "\$c^" "\$c"); echo "\$f" >> "$fx/calls"
+if git -C "\$WS" show "\$c:\$f" | grep -q clearflags; then rm -f "$fx/slowflags"; fi   # (85: the slow review read ends)
+if git -C "\$WS" show "\$c:\$f" | grep -q slowlocal; then sleep 80; fi   # (86: a long check here)
 if git -C "\$WS" show "\$c:\$f" | grep -q localnov; then exit 0; fi   # (no verdict at all: a runner failure here)
 if git -C "\$WS" show "\$c:\$f" | grep -q sorry; then echo '{"verdict":"rejected","reason":"uses sorry"}'; exit 0; fi
 id=\$(basename "\$f" .lean); pre=""
@@ -66,7 +71,7 @@ EOF
 chmod +x "$fx/check.sh"; export CHECK="$fx/check.sh"
 
 setup() {
-  rm -rf "$fx/origin.git" "$fx/seed" "$fx/ws" "$fx/bc"* "${MOCK_SITE:?}"/* "${MOCK_LF:?}"/* "$fx/groups" "$fx/calls"
+  rm -rf "$fx/origin.git" "$fx/seed" "$fx/ws" "$fx/bc"* "${MOCK_SITE:?}"/* "${MOCK_LF:?}"/* "$fx/groups" "$fx/calls" "$fx/slowflags" "$fx/ghfail"
   git init -q --bare -b main "$fx/origin.git"; git init -q -b main "$fx/seed"
   mkdir -p "$fx/seed/statements" "$fx/seed/proofs" "$fx/seed/data"; echo '{}' > "$fx/seed/data/catalog.json"
   echo "s2" > "$fx/seed/statements/s2.lean"; echo "s3" > "$fx/seed/statements/s3.lean"; echo "s4" > "$fx/seed/statements/s4.lean"
@@ -1276,6 +1281,8 @@ setup
 printf '%s\n' '#!/usr/bin/env bash' 'echo "GH006: Protected branch update failed for refs/heads/main." >&2; exit 1' > "$fx/origin.git/hooks/pre-receive"
 chmod +x "$fx/origin.git/hooks/pre-receive"
 printf '%s\n' "836 statements/m6.lean frank fine-m6" "837 statements/m7.lean gina lintbad-m7" | claim
+# (round 13: 836 comes with a stored needsLocal; the server's accept is a check, so its deferral clears it)
+jq 'map(if .seq == 836 then . + {needsLocal: true} else . end)' "$MOCK_SITE/claim.json" > "$fx/cj" && mv "$fx/cj" "$MOCK_SITE/claim.json"
 SITE_REMOTE_ACCEPT=land run || fail "stop=closed: $(tail -5 "$fx/err")"
 [[ $(reported 837) == "defer the claim's landing stopped before it was checked: tried again" && $(nl 837) == 1 && $(local_checks) == 0 ]] ||
   fail "stop=closed: $(reported 837) needsLocal $(nl 837), local $(local_checks)"
@@ -1293,5 +1300,63 @@ setup; echo "842 statements/o2.lean bob fine-o2" | claim; runf 842 3
 SITE_NO_LOCAL_LEAN=1 SITE_NO_LOCAL_ROUTED_RETRY=0090 SITE_REMOTE_ACCEPT=land run || fail "SITE_NO_LOCAL_ROUTED_RETRY=0090: exit $RC: $(tail -3 "$fx/err")"
 jq -e 'select(.seq == 842) | (.retryAt | fromdateiso8601) - now | . > 30 and . < 100' "$MOCK_SITE/reports.log" > /dev/null ||
   fail "SITE_NO_LOCAL_ROUTED_RETRY=0090: $(grep '"seq": 842' "$MOCK_SITE/reports.log")"
+
+# --- round 13 (Codex 1-3) ------------------------------------------------------------------------------------------------
+# 85. (Codex 1) A slow read of the review files never runs a wave into the time kept for the checks here: the wave's
+# bounded read (lu_flags) is cut, and plan() is then not reached (it would read the same blob again, with no limit): the
+# wave stops, the capped file is checked here, and both land after that check. The review file's blob is read slowly
+# (100 s) until the check here starts (it clears the slowness). Before: plan()'s read ran 100 s more, past the time
+# kept and the run's deadline, and the capped file went back unchecked.
+setup
+mkdir -p "$fx/seed/content"; echo '{"flagged": {}}' > "$fx/seed/content/open_review.json"
+git -C "$fx/seed" add -A && git -C "$fx/seed" commit -qm review && git -C "$fx/seed" push -q "file://$fx/origin.git" main
+rvb=$(git -C "$fx/seed" rev-parse HEAD:content/open_review.json); main0=$(git --git-dir="$fx/origin.git" rev-parse main)
+realgit=$(command -v git); mkdir -p "$fx/slowgit"
+printf '%s\n' '#!/usr/bin/env bash' \
+  "if [[ \" \$* \" == *\" cat-file blob $rvb \"* && -e '$fx/slowflags' ]]; then date +%s >> '$fx/slowreads'; sleep 100; fi" \
+  "exec '$realgit' \"\$@\"" > "$fx/slowgit/git"
+chmod +x "$fx/slowgit/git"; rm -f "$fx/slowreads"; touch "$fx/slowflags"
+printf '%s\n' "851 proofs/s2.lean alice p-s2" "852 statements/d8.lean erin fine-clearflags-d8" | claim; runf 852 3
+t0=$(date +%s)
+PATH="$fx/slowgit:$PATH" SITE_DEADLINE=$(( t0 + 150 )) SITE_CHECK_MAX=20 SITE_REMOTE_TRY_TIMEOUT=60 SITE_REMOTE_TAIL=5 BATCH_WAVE_SECONDS=2 \
+  SITE_REMOTE_ACCEPT=land run || fail "slow flags: $(tail -5 "$fx/err")"
+[[ $(reported 852) == landed* && $(reported 851) == landed* && $(cat "$fx/calls" 2>/dev/null) == statements/d8.lean ]] ||
+  fail "slow flags: $(reported 852) / $(reported 851), local $(cat "$fx/calls" 2>/dev/null): $(grep -E 'wave|kept|flags' "$fx/err" | tail -5)"
+grep -q "wave: the review flags not read in time: the time left is kept for the checks here: the rest lands after them" "$fx/err" ||
+  fail "slow flags: the wave did not stop: $(grep -E 'wave|flags' "$fx/err" | tail -4)"
+[[ $(grep -c . "$fx/slowreads" 2>/dev/null) == 1 ]] || fail "slow flags: $(grep -c . "$fx/slowreads" 2>/dev/null) slow reads (want 1, the bounded one)"
+(( $(date +%s) - t0 < 120 )) || fail "slow flags: the run took $(( $(date +%s) - t0 )) s"
+
+# 86. (Codex 2) The files that must be checked here (a check alone owed, the runner-fault cap) and their prerequisites
+# are checked first, before any other file checked here: a statement whose lint failed on the server (checked here,
+# 80 s) does not spend the time kept for the capped proof first. Before: statements first, the capped proof went back
+# ("the run's deadline came before this file was checked").
+setup
+printf '%s\n' "861 statements/u1.lean alice lintbad-slowlocal-u1" "862 proofs/s3.lean bob p-s3" | claim; runf 862 3
+SITE_DEADLINE=$(( $(date +%s) + 100 )) SITE_CHECK_MAX=20 SITE_REMOTE_TRY_TIMEOUT=60 SITE_REMOTE_TAIL=5 SITE_REMOTE_ACCEPT=land run ||
+  fail "first the capped: $(tail -5 "$fx/err")"
+[[ $(reported 862) == landed* && $(reported 861) == landed* && $(tr '\n' ' ' < "$fx/calls" 2>/dev/null) == "proofs/s3.lean statements/u1.lean " ]] ||
+  fail "first the capped: $(reported 862) / $(reported 861), local $(tr '\n' ' ' < "$fx/calls" 2>/dev/null)"
+grep -q "first the 1 files that must be checked here and their prerequisites, then the rest" "$fx/err" || fail "first the capped: not logged"
+
+# 87. (Codex 3) The site gives each file's stored needsLocal in the claim; the runner keeps it on any deferral of a file
+# it did not check, so the fallback of a runner with Lean (the server down: needsLocalOnly, no remote path) never drops
+# it: the filing-order map not built (the claim's files back, exit 4; reported before second_try_ok was set: no unset
+# variable) keeps it on the marked file with no counts, never adds it to an unmarked one; a marked file checked here
+# that goes back (a runner failure, below the cap) has it cleared.
+setup
+printf '%s\n' "871 statements/l7.lean alice fine-l7" "872/sB statements/l8.lean bob fine-l8" | claim
+jq 'map(if .seq == 871 then . + {needsLocal: true} else . end)' "$MOCK_SITE/claim.json" > "$MOCK_SITE/claim_local.json"; rm -f "$MOCK_SITE/claim.json"
+touch "$fx/ghfail"
+LEANFAST_URL=http://127.0.0.1:9 SITE_REMOTE_ACCEPT=land run; rc=$RC
+(( rc == 4 )) && [[ $(reported 871) == "defer the open batches could not be read (filing order)" && $(nl 871) == 1 && $(nl 872) == 0 && $(local_checks) == 0 ]] ||
+  fail "needsLocal kept, no map: exit $rc, $(reported 871) needsLocal $(nl 871) / $(nl 872): $(tail -3 "$fx/err")"
+! grep -q "unbound variable" "$fx/err" || fail "needsLocal kept, no map: $(grep "unbound variable" "$fx/err" | head -2)"
+setup
+printf '%s\n' "873 statements/l9.lean carol localnov-l9" "874/sD statements/la.lean dave fine-la" | claim
+jq 'map(. + {needsLocal: true})' "$MOCK_SITE/claim.json" > "$MOCK_SITE/claim_local.json"; rm -f "$MOCK_SITE/claim.json"
+LEANFAST_URL=http://127.0.0.1:9 SITE_REMOTE_ACCEPT=land run || fail "needsLocal, checked: exit $RC: $(tail -3 "$fx/err")"
+[[ $(reported 874) == landed* && $(reported 873) == "defer the checker gave no verdict"* && $(flags 873) == runnerFault && $(nl 873) == 0 && $(local_checks) == 2 ]] ||
+  fail "needsLocal, checked: $(reported 873) [$(flags 873)] needsLocal $(nl 873), $(reported 874), local $(local_checks)"
 
 if (( FAILS == 0 )); then echo "site batch remote: all checks passed"; else echo "site batch remote: $FAILS FAILED"; exit 1; fi
