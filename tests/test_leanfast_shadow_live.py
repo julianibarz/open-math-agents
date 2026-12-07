@@ -230,8 +230,11 @@ assert [b["key"] for b in st["backlog"]] == ["pos:proofs/h.lean"]
 r, st, sm = run()
 assert st["backlog"] == [] and "not on main any more" in r.stdout
 s0 = json.loads((state / "live/state.json").read_text()); s0["cursor"] = "0" * 40; (state / "live/state.json").write_text(json.dumps(s0))
-r, st, sm = run()
-assert "::error" in r.stderr and sm["cursor_resets"][-1]["cursor"] == "0" * 40
+r0 = subprocess.run([sys.executable, "-I", str(ROOT / "tools/leanfast_shadow_live.py")], env=env, capture_output=True, text=True)
+assert r0.returncode != 0 and "start_at" in r0.stderr  # gone, no clean commit to resume from: stop
+head_sha = subprocess.run(["git", "-C", str(main), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+r, st, sm = run(START_AT=head_sha)  # resumed by hand
+assert "::error" in r.stderr and sm["cursor_resets"][-1]["cursor"] == "0" * 40 and st["cursor"] == head_sha
 print("run 9 ok")
 
 # 10. a 401 (not a file problem) stops the run and keeps the files; a non-UTF-8 file name is recorded, not a crash
@@ -321,8 +324,10 @@ assert st["backlog"] == [] and sm["matrix"].get("accepted->rejected", 0) == befo
 assert subprocess.run(["git", "-C", str(clone), "rev-parse", "--is-shallow-repository"], capture_output=True, text=True).stdout.strip() == "true"
 import shutil; shutil.rmtree(clone)
 s0 = json.loads((state / "live/state.json").read_text()); s0["cursor"] = "1" * 40; (state / "live/state.json").write_text(json.dumps(s0))
+Stub.api_sha = subprocess.run(["git", "-C", str(main), "rev-parse", "HEAD~1"], capture_output=True, text=True).stdout.strip()
 r, st, sm = run(RUN_ID="31", MAIN_URL=main.as_uri(), MAIN_DIR=str(clone))
-assert "::error" in r.stderr and sm["cursor_resets"][-1]["cursor"] == "1" * 40; shutil.rmtree(clone)
+assert "::error" in r.stderr and sm["cursor_resets"][-1]["cursor"] == "1" * 40 and sm["cursor_resets"][-1]["base"] == Stub.api_sha
+Stub.api_sha = None; shutil.rmtree(clone)
 # prefetch: the blobs of a chunk are here afterwards without any lazy fetch
 commit({"proofs/v1.lean": "ok v1", "proofs/v2.lean": "ok v2"}, "land v1 v2")
 os.environ.update(MAIN_URL=main.as_uri(), MAIN_DIR=str(clone))
@@ -346,25 +351,45 @@ Stub.api_sha = keep_sha; n = len(Stub.batches)
 r, st, sm = run(RUN_ID="34", MAIN_URL=main.as_uri(), MAIN_DIR=str(clone)); shutil.rmtree(clone); Stub.api_sha = None
 assert "not on the server any more" in r.stderr and sm["cursor_resets"][-1]["base"] == keep_sha, r.stderr
 assert [f["path"] for b in Stub.batches[n:] for f in b["files"]] == ["proofs/w2.lean"]
+# ... and when there is no clean commit to resume from: stop, nothing published, cursor kept; start_at resumes by hand
+keep_sha = subprocess.run(["git", "-C", str(main), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+commit({"proofs/w3.lean": "ok w3"}, "land w3 (to be rewritten)")
+r, st, sm = run(RUN_ID="36", MAIN_URL=main.as_uri(), MAIN_DIR=str(clone)); shutil.rmtree(clone)
+g("reset", "-q", "--hard", keep_sha); commit({"proofs/w4.lean": "ok w4"}, "land w4 after a force push")
+g("reflog", "expire", "--expire=now", "--all"); g("gc", "-q", "--prune=now")
+before_state = (state / "live/state.json").read_text()
+r0 = subprocess.run([sys.executable, "-I", str(ROOT / "tools/leanfast_shadow_live.py")],
+                    env={**env, "RUN_ID": "37", "MAIN_URL": main.as_uri(), "MAIN_DIR": str(clone), "OUT_DIR": str(tmp / "out37")},
+                    capture_output=True, text=True); shutil.rmtree(clone)
+assert r0.returncode != 0 and "start_at" in r0.stderr and not (tmp / "out37/live").exists(), r0.stderr
+assert (state / "live/state.json").read_text() == before_state
+n = len(Stub.batches)
+r, st, sm = run(RUN_ID="38", MAIN_URL=main.as_uri(), MAIN_DIR=str(clone), START_AT=keep_sha); shutil.rmtree(clone)
+assert [f["path"] for b in Stub.batches[n:] for f in b["files"]] == ["proofs/w4.lean"] and sm["cursor_resets"][-1]["base"] == keep_sha
+# a symlink named .lean is not sent (its target path would be sent as Lean source)
+os.symlink("a.lean", main / "proofs/link.lean"); commit({}, "symlink")
+n = len(Stub.batches)
+r, st, sm = run(RUN_ID="39", MAIN_URL=main.as_uri(), MAIN_DIR=str(clone)); shutil.rmtree(clone)
+assert len(Stub.batches) == n and "proofs/link.lean: not on main any more" in r.stdout and st["backlog"] == []
 print("run 14 ok")
 
 # 14b. a cursor that cannot be fetched NOW (network) stops the run: nothing published, cursor kept
 os.environ["MAIN_URL"] = "https://example.invalid/x"
 real = live.fetch, live.have_commit
 live.fetch, live.have_commit = (lambda *a, **k: "failed"), (lambda c: False)
-live.nap = lambda s: None
+real_nap = live.nap; live.nap = lambda s: None
 try:
     live.find_base({"cursor": "2" * 40}, "3" * 40, []); raise AssertionError("no stop")
 except SystemExit as e:
     assert "nothing published" in str(e)
 assert live.get_commit("--upload-pack=x") == "missing" and live.get_commit(5) == "missing"
-live.fetch, live.have_commit = real
+live.fetch, live.have_commit, live.nap = real[0], real[1], real_nap
 del os.environ["MAIN_URL"]
 # START_AT: refused unless a full sha of a commit; ignored when a cursor exists
-for bad in ("--upload-pack=touch /tmp/x", "abc", "0" * 40):
+for bad in ("--upload-pack=touch /tmp/x", "abc", "0" * 40, "0" * 39 + "\n::error::injected"):
     r0 = subprocess.run([sys.executable, "-I", str(ROOT / "tools/leanfast_shadow_live.py")], env={**env, "START_AT": bad, "STATE_DIR": str(tmp / "nostate")},
                         capture_output=True, text=True)
-    assert r0.returncode != 0 and "START_AT" in r0.stderr and "\n" not in bad, r0.stderr
+    assert r0.returncode != 0 and "START_AT" in r0.stderr and "\n::error::injected" not in r0.stderr, r0.stderr
 r, st, sm = run(RUN_ID="35", START_AT="0" * 40)  # a cursor exists: START_AT is not used
 print("run 14b ok")
 
@@ -387,6 +412,41 @@ try:
 except TimeoutError:
     pass
 live.ORPHANS.clear(); live.RUN_END[0] = float("inf")
+# a TERM-ignoring git child is still stopped (KILL after 2 s)
+t = _t.time()
+try:
+    live.git_run("-c", "alias.stub=!sh -c 'trap \"\" TERM; sleep 60'", "stub", cap=1); raise AssertionError("no timeout")
+except subprocess.TimeoutExpired:
+    pass
+assert _t.time() - t < 10, _t.time() - t
+# a server answer (or an error body) that trickles in is cut at the request's wall-clock limit
+import socket
+
+
+def trickle(status):
+    ls = socket.socket(); ls.bind(("127.0.0.1", 0)); ls.listen(1)
+
+    def serve():
+        c, _ = ls.accept(); c.recv(65536)
+        c.sendall(f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: 100000\r\n\r\n".encode())
+        for _i in range(40):
+            try:
+                c.sendall(b" "); _t.sleep(0.5)
+            except OSError:
+                break
+        c.close()
+    threading.Thread(target=serve, daemon=True).start()
+    return f"http://127.0.0.1:{ls.getsockname()[1]}"
+
+
+for status in (200, 500):
+    os.environ.update(LEANFAST_URL=trickle(status), LEANFAST_KEY_ID="k", LEANFAST_SECRET="00" * 32)
+    t = _t.time()
+    try:
+        live.req("GET", "/v1/capacity", timeout=3); raise AssertionError("no limit")
+    except TimeoutError:
+        pass
+    assert _t.time() - t < 5, (status, _t.time() - t)
 live.retry_orphans([{"batch_id": "b1", "tries": 3}], [], _t.time() - 1)  # out of time: kept as they are
 assert live.ORPHANS == [{"batch_id": "b1", "tries": 3}]
 print("run 15 ok")

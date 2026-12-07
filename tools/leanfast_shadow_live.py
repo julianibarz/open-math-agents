@@ -40,8 +40,8 @@ Env: LEANFAST_URL / LEANFAST_KEY_ID / LEANFAST_SECRET (as tools/leanfast.py), MA
 fetched into MAIN_DIR without history; unset: MAIN_DIR is used as it is), STATE_DIR (holds live/ of leanfast-results; empty on the
 very first run), OUT_DIR (where the new live/ files are written), RUN_ID, RUN_ATTEMPT, and optional MAX_FILES (200),
 BATCH (50), WAIT_S (2400: no submit or wait after it), RUN_BUDGET_S (3000: every git command, the wait and the
-cancels end within it, well under the job's timeout), START_AT (first run only: a commit to start from; default main's
-head, nothing sent), GITHUB_REPOSITORY / GITHUB_API_URL / GH_TOKEN (the commits API, asked only to resume after a
+cancels end within it, well under the job's timeout), START_AT (a commit to start from: used
+only on the first run or when a force push took the cursor away; default main's head, nothing sent), GITHUB_REPOSITORY / GITHUB_API_URL / GH_TOKEN (the commits API, asked only to resume after a
 force push took the cursor away). Progress lines go to stderr as they happen (the step log).
 Writes OUT_DIR/live/state.json, summary.json and rows-<UTC day>.jsonl (only this run's rows); a Markdown digest on stdout.
 Never stores file contents (only path, sha256, verdicts, reasons and a log tail for disagreements); never prints the key.
@@ -179,11 +179,15 @@ def _stop(p: subprocess.Popen):
             p.communicate(timeout=wait); return
         except subprocess.TimeoutExpired:
             continue
-    for f in (p.stdout, p.stderr):
+    for f in (p.stdout, p.stderr):  # a detached grandchild still holds a pipe: stop reading it
         try:
             f.close()
         except Exception:  # noqa: BLE001
             pass
+    try:
+        p.wait(timeout=2)  # reap git itself (KILLed above)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def git_run(*a, lazy=True, cap=GIT_TIMEOUT) -> subprocess.CompletedProcess:
@@ -307,9 +311,11 @@ def find_base(state: dict, head: str, notes: list):
     """The snapshot to diff from; returns (base, reset record or None). The cursor is the main head of the last run
     that published; files are new when they differ between that snapshot and the head (a diff of two trees, not of
     history). A cursor that cannot be fetched NOW (network, timeout) stops the run: nothing published, the cursor
-    stays. A cursor the server no longer has (gone after a force push): an error annotation, recorded, and the run
-    resumes from the newest main commit at the previous run's time (GitHub API), else from main's head (files landed
-    in between are missed). First run: START_AT (a full sha) if given, else main's head (nothing sent)."""
+    stays. A cursor the server no longer has (gone after a force push): the run resumes from START_AT if given (a
+    dispatch by hand), else from the newest main commit at the previous run's time (GitHub commits API) when that is
+    a fetchable commit other than the head; an error annotation, recorded. When neither is clean, the run stops with
+    nothing published (never jumps to the head: files would be missed) until someone dispatches it with start_at.
+    First run: START_AT (a full sha) if given, else main's head (nothing sent)."""
     cur = state.get("cursor")
     if cur:
         how = get_commit(cur)
@@ -317,11 +323,24 @@ def find_base(state: dict, head: str, notes: list):
             return cur, None
         if how == "failed":
             raise SystemExit(f"cannot fetch the cursor {str(cur)[:40]!r} now: nothing published, the next run tries again")
-        base, why = head, "main's head (files landed in between are missed)"
-        alt = commit_before(state.get("updated"))
-        if alt and get_commit(alt) == "ok":
+        gone = f"cursor {str(cur)[:40]!r} is not on the server any more (force push?)"
+        start = os.environ.get("START_AT", "").strip()
+        if start:
+            how = get_commit(start)
+            if how != "ok":
+                raise SystemExit(f"{gone}; START_AT {start[:60]!r} cannot be used ({how}): nothing published")
+            base, why = start, f"START_AT {start[:12]}"
+        else:
+            alt = commit_before(state.get("updated"))
+            how = get_commit(alt) if alt and alt != head else "none"
+            if how != "ok":
+                msg = (f"{gone} and no clean commit to resume from (commits API: {str(alt)[:12] if alt else 'no answer'}, "
+                       f"{how}): nothing published; run the workflow by hand with start_at = a main commit from before "
+                       f"the force push")
+                print(f"::error title=leanfast shadow::{msg}", file=sys.stderr, flush=True)
+                raise SystemExit(msg)
             base, why = alt, f"{alt[:12]}, the newest main commit at the previous run's time (some files may be sent twice)"
-        msg = f"cursor {str(cur)[:40]!r} is not on the server any more (force push?): resuming from {why}"
+        msg = f"{gone}: resuming from {why}"
         print(f"::error title=leanfast shadow::{msg}", file=sys.stderr, flush=True); notes.append(msg)
         return base, {"when": iso(time.time()), "cursor": cur, "base": base, "why": msg}
     start = os.environ.get("START_AT", "").strip()
@@ -361,8 +380,12 @@ def positives(state: dict, head: str, notes: list):
     return items, head, reset, bad
 
 
+FILE_MODES = ("100644", "100755")  # regular files; a symlink (120000) would send its target path as Lean source
+
+
 def tree_entries(head: str, paths: list, cap=120) -> dict:
-    """{path: (type, oid)} at head for the given paths (exact names). Raises Retry when the tree cannot be read."""
+    """{path: (mode, oid)} at head for the given paths (exact names; only blobs). Raises Retry when the tree cannot
+    be read."""
     try:
         r = git_run("ls-tree", "-z", head, "--", *paths, cap=cap)
     except subprocess.TimeoutExpired:
@@ -373,33 +396,34 @@ def tree_entries(head: str, paths: list, cap=120) -> dict:
     for e in r.stdout.split(b"\0"):
         meta, sep, name = e.partition(b"\t")
         f = meta.split()
-        if sep and len(f) == 3:
-            got[name.decode("utf-8", "surrogateescape")] = (f[1].decode(), f[2].decode())
+        if sep and len(f) == 3 and f[1] == b"blob":
+            got[name.decode("utf-8", "surrogateescape")] = (f[0].decode(), f[2].decode())
     return got
 
 
-def prefetch(paths: list, head: str):
+def prefetch(paths: list, head: str, cap: float = 180):
     """Best effort: fetch the blobs of a chunk in one request (one lazy fetch per file is ~1 s each)."""
-    if not os.environ.get("MAIN_URL") or not paths:
+    if not os.environ.get("MAIN_URL") or not paths or cap < 1:
         return
     try:
-        oids = [o for t, o in tree_entries(head, paths).values() if t == "blob" and SHA.fullmatch(o)]
+        oids = [o for m, o in tree_entries(head, paths, cap=min(60, cap)).values() if m in FILE_MODES and SHA.fullmatch(o)]
         if oids:
             r = git_run("-c", "fetch.negotiationAlgorithm=noop", "fetch", "-q", "--no-tags", "--no-write-fetch-head",
-                        "--recurse-submodules=no", "--filter=blob:none", "origin", *oids, cap=180)
+                        "--recurse-submodules=no", "--filter=blob:none", "origin", *oids, cap=cap)
             if r.returncode != 0:
                 _unlock(); log(f"prefetch failed (files are read one by one): {r.stderr.decode('utf-8', 'replace')[-200:]!r}")
     except (Retry, subprocess.TimeoutExpired) as e:
         _unlock(); log(f"prefetch: {e or type(e).__name__} (files are read one by one)")
 
 
-def content_of(item: dict, head: str) -> str | None:
-    """The file's text at head; None when it is not a file on main any more. Raises Retry when it cannot be read now."""
-    ent = tree_entries(head, [item["path"]]).get(item["path"])
-    if ent is None or ent[0] != "blob":
-        return None  # deleted or renamed on main since it landed (or not a regular file)
+def content_of(item: dict, head: str, cap: float = 120) -> str | None:
+    """The file's text at head; None when it is not a regular file on main any more. Raises Retry when it cannot be
+    read now."""
+    ent = tree_entries(head, [item["path"]], cap=cap).get(item["path"])
+    if ent is None or ent[0] not in FILE_MODES:
+        return None  # deleted or renamed on main since it landed (or a symlink, a submodule, a directory)
     try:
-        r = git_run("cat-file", "blob", ent[1], cap=120)
+        r = git_run("cat-file", "blob", ent[1], cap=cap)
     except subprocess.TimeoutExpired:
         raise Retry("git read timed out") from None
     if r.returncode != 0:  # the blob is fetched here when the prefetch missed it: a network failure
@@ -449,7 +473,16 @@ def req(method: str, path: str, body=None, timeout: float = 30):
     t = min(timeout, left())
     if t <= 1:
         raise TimeoutError("run budget spent")
-    return call(lambda: lf.request(method, path, body, timeout=t), t)
+    def go():
+        try:
+            return lf.request(method, path, body, timeout=t)
+        except urllib.error.HTTPError as e:  # its body is read here, inside the same wall-clock limit
+            try:
+                e.detail = e.read(2000).decode("utf-8", "replace")
+            except Exception:  # noqa: BLE001
+                e.detail = ""
+            raise
+    return call(go, t)
 
 
 def capacity(notes: list, ours: int = 0) -> int:
@@ -498,10 +531,7 @@ def submit(body: dict, notes: list, until: float = float("inf")):
                 return bid, None
             notes.append(f"submit {body['client_batch_id']}: no batch_id in the answer"); return None, "error"
         except urllib.error.HTTPError as e:
-            try:
-                detail = e.read(2000).decode("utf-8", "replace")
-            except Exception:  # noqa: BLE001
-                detail = ""
+            detail = getattr(e, "detail", "")
             notes.append(f"submit {body['client_batch_id']}: HTTP {e.code} {detail[:120]}".rstrip())
             try:
                 err_field = str(json.loads(detail).get("error") or "")
@@ -521,7 +551,7 @@ def submit(body: dict, notes: list, until: float = float("inf")):
         except Exception as e:  # noqa: BLE001
             notes.append(f"submit {body['client_batch_id']}: {type(e).__name__}")
         if wait:
-            nap(wait)
+            nap(min(wait, until - time.time()))
     return None, "error"
 
 
@@ -628,7 +658,7 @@ def main():
             break
         if not groups:
             chunk, todo = todo[:min(batch_n, room)], todo[min(batch_n, room):]
-            prefetch([it["path"] for it in chunk if gateway_path_ok(it["path"])], head)
+            prefetch([it["path"] for it in chunk if gateway_path_ok(it["path"])], head, min(180, deadline - time.time()))
             ready = []
             for n_read, it in enumerate(chunk):
                 if time.time() >= deadline:  # out of time while reading: the rest waits for the next run
@@ -638,8 +668,11 @@ def main():
                     skipped.append({"when": now, "key": it["key"], "path": it["path"], "why": "outside the server's path limits"})
                     continue
                 try:
-                    c = content_of(it, head)
+                    c = content_of(it, head, max(1, min(120, deadline - time.time())))
                 except Retry as e:
+                    if time.time() >= deadline:  # cut by the deadline, not the file's fault: no try counted
+                        todo[:0] = chunk[n_read:]
+                        break
                     notes.append(f"{it['key']}: {e}"); again(it, str(e)); continue
                 if c is None:
                     notes.append(f"{it['key']}: not on main any more, not sent"); continue
