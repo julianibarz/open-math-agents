@@ -17,7 +17,9 @@ import { REPO, SITE } from "@/lib/site";
 export const PRS_KEY = "pending:prs:v1";
 const CHECK_MINUTES = 2;
 
-export type PublishedPr = { pr: number; id: string; by: string; since: string; st?: string; reason?: string; reasonHead?: string; f?: string };
+/** Filing order (tools/filing_order.py): `f` the single pull request's file, `h` the head a first-sighting `since` is for,
+ * `x` not a submission into main (holds nothing back), `u` its files not read yet (unresolved). */
+export type PublishedPr = { pr: number; id: string; by: string; since: string; st?: string; reason?: string; reasonHead?: string; f?: string; h?: string; x?: true; u?: true };
 /** `listedFrom`: when the merger's listing began (when it sends it): every pull request opened before then is on the list. */
 export type PrList = { at: string; listedFrom?: string; queue: { running: number; queued: number | null; perHour?: number | null }; prs: PublishedPr[] };
 export type SubmissionState = "sent" | "queued" | "checking" | "verdict" | "review" | "accepted" | "rejected" | "checked" | "fault";

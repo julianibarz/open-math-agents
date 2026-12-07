@@ -41,8 +41,10 @@ if "$c:" in q:
 elif "$n:" in q:
     data = {"repository": {"pullRequest": fx["prs"].get(v["n"])}}
 else:
-    data = {"repository": {f"p{n}": fx["prs"].get(n) for n in re.findall(r"p([0-9]+): pullRequest", q)}}
-print(json.dumps({"data": data}))
+    data = {"repository": {f"p{n}": fx["prs"].get(n) for n in re.findall(r"p([0-9]+): pullRequest", q)},
+            "rateLimit": {"remaining": int(os.environ.get("GH_LEFT", "5000"))}}
+errors = [{"type": "NOT_FOUND", "path": ["repository", k]} for k, v in data["repository"].items() if v is None]
+print(json.dumps({"data": data, **({"errors": errors} if errors else {})}))
 '''
 
 
@@ -85,8 +87,9 @@ class Filing:
         return {**os.environ, "REPO": "example/test", "GH_FIXTURE": str(self.work / "fixture.json"),
                 "GH_GQL_LOG": str(self.log), "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", **(extra or {})}
 
-    def refresh(self, prs, end=T0, listed=None, fail=False):
-        """prs: details() pairs (GitHub's view); listed: (number, head, created) rows of the listing (default: prs)."""
+    def refresh(self, prs, end=T0, listed=None, fail=False, env=None):
+        """prs: details() pairs (GitHub's view); listed: (number, head, created[, base, updated]) rows of the listing
+        (default: prs, base main, updated "u0")."""
         fx = {"prs": {}, "pages": {}}
         for d, page in prs:
             fx["prs"][str(d["number"])] = d
@@ -94,13 +97,16 @@ class Filing:
                 fx["pages"][f"{d['number']}:c1"] = page
         (self.work / "fixture.json").write_text(json.dumps(fx))
         if listed is None:
-            listed = [(d["number"], d["headRefOid"], d["createdAt"]) for d, _ in prs]
-        rows = [{"number": n, "head": h, "created_at": c if isinstance(c, str) else iso(c), "title": "x", "by": "x"}
-                for n, h, c in listed]
+            listed = [(d["number"], d["headRefOid"], d["createdAt"], d["baseRefName"]) for d, _ in prs]
+        rows = []
+        for row in listed:
+            n, h, c, base, updated = (*row, "main", "u0")[:5] if len(row) == 3 else (*row, "u0")[:5] if len(row) == 4 else row
+            rows.append({"number": n, "head": h, "created_at": c if isinstance(c, str) else iso(c), "title": "x", "by": "x",
+                         "base": base, "updated_at": updated})
         (self.work / "open_all.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
         r = subprocess.run([sys.executable, "-I", TOOL, "refresh", self.root, self.work / "open_all.jsonl",
                             str(end - 120), str(end)], capture_output=True, text=True,
-                           env=self.env({"GH_FAIL": "1"} if fail else None))
+                           env=self.env({**({"GH_FAIL": "1"} if fail else {}), **(env or {})}))
         assert r.returncode == 0, r.stdout + r.stderr
         return r.stdout + r.stderr
 
@@ -165,9 +171,12 @@ class FilingOrderUnit(unittest.TestCase):
     def test_not_into_main_or_infra_or_site_holds_nothing(self):
         for kw in ({"base": "dev"}, {"title": "[infra] tools"}, {"title": " [SITE] 3 files"}):
             with self.subTest(**kw):
-                self.f.refresh([details(10, "bob", H(10), T0 - 9000, **kw), details(20, "alice", H(20), T0 - 600)])
-                self.assertNotIn("10", self.f.open()["prs"])
-                self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 60), ["clear"])
+                t = tempfile.TemporaryDirectory()
+                self.addCleanup(t.cleanup)
+                f = Filing(Path(t.name))
+                f.refresh([details(10, "bob", H(10), T0 - 9000, **kw), details(20, "alice", H(20), T0 - 600)])
+                self.assertTrue(f.open()["prs"]["10"]["out"])
+                self.assertEqual(f.decision(P9, "alice", 20, H(20), T0 + 60), ["clear"])
 
     def test_force_push_onto_an_old_pull_request_is_a_new_filing(self):
         self.f.refresh([details(10, "bob", H(11), T0 - 90000, commits=3, push=(T0 - 300, H(11))),
@@ -255,15 +264,99 @@ class FilingOrderUnit(unittest.TestCase):
                         details(11, "carol", H(11), T0 - 900, title="[batch] 2", files=(P9, "proofs/mo-1.lean"))],
                        listed=[(10, H(10), T0 - 9000), (11, H(11), T0 - 900), (12, H(12), T0 - 5)])
         out = json.loads(subprocess.check_output([sys.executable, "-I", TOOL, "since", self.f.root], text=True))
-        self.assertEqual(out, {"10": {"since": iso(T0 - 9000), "f": P9}, "11": {"since": iso(T0 - 900)}})
+        self.assertEqual(out, {"10": {"since": iso(T0 - 9000), "r": False, "f": P9}, "11": {"since": iso(T0 - 900), "r": False},
+                               "12": {"u": 1}})
+        # out of main, rejected at its head, a first-sighting time (with its head), an unread one listed for hours
+        (self.f.root / "rejected.txt").write_text("11\n")
+        (self.f.root / "done").mkdir()
+        (self.f.root / "done" / f"pr.11.{H(11)}").write_text("")
+        self.f.refresh([details(10, "bob", H(10), T0 - 9000, base="dev"),
+                        details(11, "carol", H(11), T0 - 900, title="[batch] 2", files=(P9, "proofs/mo-1.lean")),
+                        details(13, "dan", H(13), T0 - 90000, commits=2)],
+                       listed=[(10, H(10), T0 - 9000, "dev"), (11, H(11), T0 - 900), (12, H(12), T0 - 5), (13, H(13), T0 - 90000)],
+                       end=T0 + 7300)
+        out = json.loads(subprocess.check_output([sys.executable, "-I", TOOL, "since", self.f.root], text=True,
+                                                 env={**os.environ, "OMA_FILING_STALE_GO": "100"}))
+        self.assertEqual(out, {"10": {"x": 1}, "11": {"since": iso(T0 - 900), "r": True}, "12": {"u": 1},
+                               "13": {"since": iso(T0 + 7300), "r": False, "f": P9, "h": H(13)}})
 
     def test_filed_for_the_batch_job(self):
         d10, _ = details(10, "bob", H(11), T0 - 90000, commits=4, push=(T0 - 300, H(11)))
         d11, _ = details(11, "bob", H(12), T0 - 90000, commits=4)
         (self.f.work / "fixture.json").write_text(json.dumps({"prs": {"10": d10, "11": d11}, "pages": {}}))
-        filed = lambda n: subprocess.check_output([sys.executable, "-I", TOOL, "filed", "example/test", str(n)],
-                                                  text=True, env=self.f.env()).strip()
-        self.assertEqual((filed(10), filed(11)), (iso(T0 - 300), "now"))
+        filed = lambda n, h: subprocess.run([sys.executable, "-I", TOOL, "filed", "example/test", str(n), h],
+                                            capture_output=True, text=True, env=self.f.env())
+        self.assertEqual((filed(10, H(11)).stdout.strip(), filed(11, H(12)).stdout.strip()), (iso(T0 - 300), "now"))
+        self.assertEqual(filed(10, H(10)).returncode, 1)   # not at that head on GitHub: no time
+
+    def test_two_pull_requests_on_one_head(self):
+        self.f.refresh([details(10, "bob", H(10), T0 - 9000), details(20, "alice", H(10), T0 - 600)])
+        o = self.f.open()["prs"]
+        self.assertEqual((o["10"]["by"], o["20"]["by"]), ("bob", "alice"))
+        self.assertEqual(self.f.decision(P9, "alice", 20, H(10), T0 + 60)[0].split()[:2], ["earlier", "10"])
+
+    def test_reopened_retargeted_or_retitled_after_it_was_read(self):
+        bob = details(10, "bob", H(10), T0 - 90000, base="dev")
+        alice = details(20, "alice", H(20), T0 - 600)
+        self.f.refresh([bob, alice], listed=[(10, H(10), T0 - 90000, "dev", "u1"), (20, H(20), T0 - 600)])
+        self.assertTrue(self.f.open()["prs"]["10"]["out"])
+        calls = self.f.gql_calls()
+        # retargeted to main between listings: the listing says main and updated; read again (no files)
+        bob = details(10, "bob", H(10), T0 - 90000, retarget=T0 - 100)
+        self.f.refresh([bob, alice], end=T0 + 900, listed=[(10, H(10), T0 - 90000, "main", "u2"), (20, H(20), T0 - 600)])
+        self.assertEqual(self.f.gql_calls(), calls + 1)
+        o = self.f.open()["prs"]["10"]
+        self.assertEqual((o.get("out"), o["filed"]), (None, T0 - 100))   # in, filed when retargeted: after alice
+        self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 960), ["clear"])
+        # closed and reopened between listings: a new filing
+        alice2 = details(20, "alice", H(20), T0 - 600, reopen=T0 + 1000)
+        self.f.refresh([bob, alice2], end=T0 + 1800, listed=[(10, H(10), T0 - 90000, "main", "u2"), (20, H(20), T0 - 600, "main", "u3")])
+        self.assertEqual(self.f.open()["prs"]["20"]["filed"], T0 + 1000)
+        self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 1860)[0].split()[:2], ["earlier", "10"])
+        # nothing updated: nothing read
+        calls = self.f.gql_calls()
+        self.f.refresh([bob, alice2], end=T0 + 2700, listed=[(10, H(10), T0 - 90000, "main", "u2"), (20, H(20), T0 - 600, "main", "u3")])
+        self.assertEqual(self.f.gql_calls(), calls)
+
+    def test_many_files_not_a_batch_holds_nothing_and_is_not_paged(self):
+        many = tuple(f"proofs/a-{i}.lean" for i in range(100))
+        self.f.refresh([details(10, "bob", H(10), T0 - 9000, files=many, more=(P9,)), details(20, "alice", H(20), T0 - 600)])
+        self.assertEqual(self.f.gql_calls(), 1)
+        self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 60), ["clear"])
+        # retitled [batch] later: its files are read then
+        self.f.refresh([details(10, "bob", H(10), T0 - 9000, title="[batch] 101", files=many, more=(P9,)),
+                        details(20, "alice", H(20), T0 - 600)], end=T0 + 900,
+                       listed=[(10, H(10), T0 - 9000, "main", "u9"), (20, H(20), T0 - 600)])
+        self.f.refresh([details(10, "bob", H(10), T0 - 9000, title="[batch] 101", files=many, more=(P9,)),
+                        details(20, "alice", H(20), T0 - 600)], end=T0 + 1800,
+                       listed=[(10, H(10), T0 - 9000, "main", "u9"), (20, H(20), T0 - 600)])
+        self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 1860)[0].split()[:2], ["earlier", "10"])
+
+    def test_a_missing_pull_request_or_a_low_budget(self):
+        # #30 deleted since the listing: the others still read
+        self.f.refresh([details(10, "bob", H(10), T0 - 9000), details(20, "alice", H(20), T0 - 600)],
+                       listed=[(10, H(10), T0 - 9000), (20, H(20), T0 - 600), (30, H(30), T0 - 99999)])
+        o = self.f.open()["prs"]
+        self.assertEqual((o["10"]["by"], o["30"]["files"]), ("bob", None))
+        # a low GraphQL budget: stops after the call that showed it; the merger's budget_low file: no call
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        f = Filing(Path(t.name))
+        prs = [details(n, "bob", H(n), T0 - 9000) for n in range(100, 160)]
+        f.refresh(prs, env={"GH_LEFT": "10"})
+        self.assertEqual(f.gql_calls(), 1)
+        (f.root / "budget_low").write_text("")
+        f.refresh(prs, end=T0 + 900)
+        self.assertEqual(f.gql_calls(), 1)
+
+    def test_own_head_unread_for_hours_goes_ahead_with_known_holds(self):
+        self.f.refresh([details(10, "bob", H(10), T0 - 9000)], listed=[(10, H(10), T0 - 9000), (20, H(20), T0 - 600)])
+        self.assertEqual(self.f.decision(P9, "alice", 20, H(20), T0 + 60)[0].split()[0], "unknown")
+        self.f.refresh([details(10, "bob", H(10), T0 - 9000)], end=T0 + 7200,
+                       listed=[(10, H(10), T0 - 9000), (20, H(20), T0 - 600)])   # listings go on, the read keeps failing
+        d = self.f.check(P9, "alice", 20, H(20), T0 + 7300)
+        self.assertEqual(d[0], f"filed {iso(T0)}")
+        self.assertEqual([l.split()[0] for l in d[1:]], ["late", "earlier"])
 
 
 class FilingOrderVerdict(unittest.TestCase):

@@ -319,14 +319,28 @@ if (( ! TOO_MANY && ! CREDIT_ONLY )); then
   # latest of its opening, reopening, retargeting and the push of its current head, so a batch pushed later with a copy
   # of an earlier submission does not keep its opening time; the site's list orders single pull requests by the same
   # time (the merger publishes it as "since"). A head pushed by ordinary commits after the opening has no server time:
-  # its files count as filed now (they yield to every earlier single pull request and receipt); the list then only has
-  # to be newer than the opening. Switch off: the opening time, as before.
+  # the merger's first sighting of that head, as the merger itself orders it (published with the site's list as "since"
+  # with the head, "h"): the batch waits until the merger has listed this head. The site's list must then be newer than
+  # that filing time. Switch off: the opening time, as before.
   filed=$opened; fresh=$opened; filing=0
-  if filing_order_on "$WS/.github/merger-filing-order"; then
+  # (the switch as main has it at this batch's start: $WS checks out no .github, so read from the commit)
+  if "${G[@]}" show "$START:.github/merger-filing-order" > "$BC/filing-switch" 2>/dev/null &&
+     filing_order_on "$BC/filing-switch"; then
     filing=1
-    t=$(python3 -I "$ROOT/tools/filing_order.py" filed "$REPO" "$PR") || die "cannot read when #$PR was filed (filing order): tried again later" 4
-    if [[ $t == now ]]; then filed=$(date -u +%s); log "#$PR: its head was pushed after the opening without a time from GitHub: its files count as filed now"
-    else filed=$(date -u -d "$t" +%s 2>/dev/null) && (( filed >= opened )) || die "unreadable filing time '$t' for #$PR" 4; fresh=$filed; fi
+    t=$(python3 -I "$ROOT/tools/filing_order.py" filed "$REPO" "$PR" "$HEAD_SHA") || die "cannot read when #$PR was filed (filing order): tried again later" 4
+    if [[ $t == now ]]; then
+      p0=proofs/x.lean   # (any submission path: view=earliest asks for one; only "mine" is read here)
+      for (( i = 0; i < N; i++ )); do [[ ${PATHS[$i]} =~ ^(proofs|reductions|statements)/[A-Za-z0-9_.\'-]{1,200}\.lean$ ]] && { p0=${PATHS[$i]}; break; }; done
+      if [[ -n ${BATCH_ORDER_FILE:-} ]]; then json=$(cat "$BATCH_ORDER_FILE") || die "cannot read BATCH_ORDER_FILE" 4
+      else
+        json=$(curl -sS -m 30 --fail "${OMA_SITE:-https://lefttosolve.com}/api/pending?view=earliest&paths=$(jq -rn --arg p "$p0" '$p | @uri')&by=$(jq -rn --arg a "$AUTHOR" '$a | @uri')&pr=$PR") ||
+          die "cannot read the site's list of open pull requests (filing order): tried again later" 4
+      fi
+      t=$(jq -r --arg h "$HEAD_SHA" '.mine | select(.h == $h) | .since // empty' <<< "$json" 2>/dev/null)
+      [[ -n $t ]] || die "#$PR: its head was pushed after the opening without a time from GitHub, and the merger has not listed it yet (filing order): tried again later" 4
+      log "#$PR: its head was pushed after the opening without a time from GitHub: filed when the merger first listed it, $t"
+    fi
+    filed=$(date -u -d "$t" +%s 2>/dev/null) && (( filed >= opened )) || die "unreadable filing time '$t' for #$PR" 4; fresh=$filed
   fi
   by_q=$(jq -rn --arg a "$AUTHOR" '$a | @uri')
   ask_site() {  # $1: paths, comma-joined and encoded
@@ -347,6 +361,13 @@ if (( ! TOO_MANY && ! CREDIT_ONLY )); then
     fi
     jq -r '.earliest | to_entries[] | [.key, (.value.pr | tostring), .value.by, (.value.since // "")] | @tsv' <<< "$json" >> "$BC/earliest.tsv" ||
       die "the site's list of open pull requests is unreadable (filing order): tried again later" 4
+    # open pull requests from other authors whose files the merger has not read yet, filed (opened) before this batch:
+    # any of them may hold one of these files, so the batch waits for the next list (the merger reads them within one)
+    if [[ $filing == 1 ]]; then
+      t=$(jq -r --arg me "${AUTHOR,,}" '[.unresolved[]? | select((.by | ascii_downcase) != $me) | "#\(.pr) \(.since)"] | .[]' <<< "$json" |
+        while read -r u_pr u_since; do u_t=$(date -u -d "$u_since" +%s 2>/dev/null) || u_t=0; (( u_t <= filed )) && { echo "$u_pr"; break; }; done)
+      [[ -z $t ]] || die "the files of $t (opened before #$PR) are not read yet (filing order): tried again later" 4
+    fi
     # submissions received by the site and still in its queue (phase 2): an earlier receipt from another author goes
     # first. A site without the queue (404) has none.
     if [[ -n ${BATCH_RECEIPTS_FILE:-} ]]; then cp "$BATCH_RECEIPTS_FILE" "$BC/receipts.json" || die "cannot read BATCH_RECEIPTS_FILE" 4

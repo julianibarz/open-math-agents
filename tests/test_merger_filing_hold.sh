@@ -16,7 +16,7 @@ eval "$(sed -n '/^verdict() {/,/^}/p' "$root/tools/merger_loop.sh")"
 declare -F filing_hold_save filing_held filing_order_on verdict >/dev/null
 ROOT="$tmp"; B="$ROOT/base_1"
 mkdir -p "$ROOT/done" "$B/tools" "$ROOT/base/.github" "$ROOT/filing"
-listing() { printf '{"asof":%s,"started":1,"prs":{}}\n' "$1" > "$ROOT/filing/open.json"; }
+listing() { printf '%s\n' "$1" > "$ROOT/filing/listed"; }   # the end of the last listing (filing_order.py refresh)
 listing 1000000000
 switch() { printf '%s\n' "$1" > "$ROOT/base/.github/merger-filing-order"; }
 cat > "$B/tools/verdict_one.sh" <<'SH'
@@ -51,12 +51,12 @@ HOLD=earlier case_run r2; case_run r3
 # a new listing since the hold: asked again at once (held again here)
 listing $(( $(date -u +%s) + 5 )); HOLD=earlier case_run r3b
 [[ $(runs) == 2 && -e "$H" ]]
-listing 1000000000; sed -i 's/^\([0-9]*\) [0-9]*$/\1 1999999999/' "$H"   # (the hold is newer than any listing again)
+listing 1000000000; read -r t a < "$H"; echo "$t 1999999999" > "$H"   # (the hold is newer than any listing again)
 # another pull request at the same head is not held by this one's wait
 mkdir -p "$ROOT/batch/r3c"; echo 8 > "$ROOT/batch/r3c/pr.txt"; echo '{"verdict":"accepted"}' > "$ROOT/batch/r3c/verdict.json"
 touch "$ROOT/done/r3c.3"; HOLD=earlier verdict r3c "$sha" 3 "https://example.invalid/run" 0 1 success "batch #8" batch > /dev/null
 [[ $(runs) == 3 ]]
-sed -i '$d' "$MARK"; rm -f "$ROOT/orderhold/8.$sha"
+head -n 2 "$MARK" > "$MARK.tmp" && mv "$MARK.tmp" "$MARK"; rm -f "$ROOT/orderhold/8.$sha"
 # the wait passed: asked again; a listing that does not cover the head yet holds the same way
 expire; HOLD=stale case_run r4
 [[ $(runs) == 3 && -e "$H" && ! -e "$ROOT/done/r4.3" ]]

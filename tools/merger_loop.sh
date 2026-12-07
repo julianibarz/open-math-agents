@@ -638,7 +638,7 @@ list_pending_pulls() {
   query='query($owner:String!, $repo:String!, $after:String) {
     repository(owner:$owner,name:$repo) {
       pullRequests(first:100,states:OPEN,orderBy:{field:CREATED_AT,direction:DESC},after:$after) {
-        nodes {number title headRefOid createdAt author{login __typename} labels(first:100){nodes{name} pageInfo{hasNextPage}}}
+        nodes {number title headRefOid baseRefName createdAt updatedAt author{login __typename} labels(first:100){nodes{name} pageInfo{hasNextPage}}}
         pageInfo {hasNextPage endCursor}
       }
     }
@@ -659,7 +659,7 @@ list_pending_pulls() {
       (.data.repository.pullRequests | (.nodes | type) == "array" and
        (.pageInfo.hasNextPage | type) == "boolean")' open_page.json >/dev/null || return 1
     jq -c '.data.repository.pullRequests.nodes[] |
-      {number, title, head: .headRefOid, created_at: .createdAt, by: (if .author.__typename == "Bot" and
+      {number, title, head: .headRefOid, base: .baseRefName, created_at: .createdAt, updated_at: .updatedAt, by: (if .author.__typename == "Bot" and
        (.author.login | endswith("[bot]") | not) then (.author.login + "[bot]") else .author.login end),
        review: any(.labels.nodes[]; .name == "needs-human-review"),
        moreLabels: .labels.pageInfo.hasNextPage}' open_page.json > open_page.jsonl || return 1
@@ -717,17 +717,22 @@ publish_pending() {  # the open pull requests, by problem id (their title), to t
   python3 -I "$ROOT/base/tools/pending_states.py" "$ROOT" open_all.jsonl || return 1
   # the filing order (tools/filing_order.py): every open pull request's filing time and files, from this listing
   filing_refresh "$LISTED" "$(date -u +%s)"
-  local FILED='{}'
+  # (a file, not an argument: about 80 bytes a pull request, past Linux's 128 KiB limit for one argument)
+  echo '{}' > st_filed.json
   if filing_order_on "$ROOT/base/.github/merger-filing-order"; then
-    FILED=$(python3 -I "$ROOT/base/tools/filing_order.py" since "$ROOT" 2>/dev/null) && jq -e 'type == "object"' <<< "$FILED" >/dev/null || FILED='{}'
+    python3 -I "$ROOT/base/tools/filing_order.py" since "$ROOT" > st_filed.tmp 2>/dev/null &&
+      jq -e 'type == "object"' st_filed.tmp >/dev/null && mv st_filed.tmp st_filed.json || rm -f st_filed.tmp
   fi
   jq -c --arg cut "$CUT" --slurpfile rej st_rejected.json "$PID"' select(.created_at > $cut and ($rej[0][.number|tostring] | not)) | {id: pid, pr: .number, since: .created_at}' \
     open_all.jsonl | jq -s '.' > open_prs.json || return 1
   local QUEUED RUNNING PERHOUR
-  jq -c --argjson filed "$FILED" --slurpfile rej st_rejected.json --slurpfile chk st_checking.json --slurpfile ver st_verdict.json --slurpfile why st_reasons.json "$PID"'
-    (.number|tostring) as $key | {pr: .number, id: pid, by: .by, since: ($filed[$key].since // .created_at)} + ($filed[$key] | if .f then {f: .f} else {} end) +
+  # With the filing order: "since" is the filing time (tools/filing_order.py since), "f" a single pull request's file,
+  # "h" the head a first-sighting time is for, "x" not a submission into main, "u" not read yet; rejected at its head.
+  jq -c --slurpfile filed st_filed.json --slurpfile rej st_rejected.json --slurpfile chk st_checking.json --slurpfile ver st_verdict.json --slurpfile why st_reasons.json "$PID"'
+    (.number|tostring) as $key | ($filed[0][$key] // {}) as $fo |
+    {pr: .number, id: pid, by: .by, since: ($fo.since // .created_at)} + ($fo | with_entries(select(.key == "f" or .key == "h" or .key == "x" or .key == "u"))) +
     (if $chk[0][$key] then {st: "checking"} elif $ver[0][$key] then {st: "verdict"}
-     elif $rej[0][$key] then {st: "rejected"} + ($why[0][$key] // {})
+     elif (if $fo | has("r") then $fo.r else $rej[0][$key] end) then {st: "rejected"} + ($why[0][$key] // {})
      elif .review then {st: "review"} else {} end)' open_all.jsonl | jq -s '.' > open_states.json || return 1
   QUEUED=$(gh api "repos/$REPO/actions/workflows/check-proof.yml/runs?status=queued&per_page=1" --jq '.total_count' 2>/dev/null)
   [[ "$QUEUED" =~ ^[0-9]+$ ]] || QUEUED=null
@@ -789,12 +794,12 @@ filing_hold_save() {
 }
 # filing_held <pr> <head>: whether that wait still runs (switch on, before its time, no listing since it was saved)
 filing_held() {
-  local f="$ROOT/orderhold/$1.$2" until at asof
+  local f="$ROOT/orderhold/$1.$2" until at listed
   [[ -e $f ]] && filing_order_on "$ROOT/base/.github/merger-filing-order" || return 1
   read -r until at < "$f" 2>/dev/null && [[ $until =~ ^[1-9][0-9]{9}$ && $at =~ ^[1-9][0-9]{9}$ ]] || return 1
   (( $(date -u +%s) < until )) || return 1
-  asof=$(jq -r '.asof // 0' "$ROOT/filing/open.json" 2>/dev/null) && [[ $asof =~ ^[0-9]+$ ]] || asof=0
-  (( asof <= at ))
+  read -r listed < "$ROOT/filing/listed" 2>/dev/null && [[ $listed =~ ^[0-9]+$ ]] || listed=0
+  (( listed <= at ))
 }
 pin_batch_verdict() {
   local dir=$1 id=$2 head=$3 when=$4 pr=$5
