@@ -333,6 +333,13 @@ r, st, sm = run(RUN_ID="27")
 assert st["backlog"] == []
 print("run 12d ok")
 
+# 12e. a batch carries at most BATCH_BYTES of source: 5 files of 1.9 MB go in two batches
+commit({f"proofs/big{i}.lean": "ok " + "x" * 1_900_000 for i in range(5)}, "land big")
+n = len(Stub.batches); r, st, sm = run(RUN_ID="28")
+sizes = [sum(len(f["content"]) for f in b["files"]) for b in Stub.batches[n:]]
+assert len(sizes) == 2 and max(sizes) <= live.BATCH_BYTES and st["backlog"] == [], sizes
+print("run 12e ok")
+
 # 14. main fetched from a URL (treeless, depth 1: no history): the cursor commit fetched alone, blobs prefetched
 g("config", "uploadpack.allowFilter", "true"); g("config", "uploadpack.allowAnySHA1InWant", "false")
 g("config", "uploadpack.allowReachableSHA1InWant", "true")  # like GitHub: only reachable commits are served
@@ -511,6 +518,32 @@ try:
     live.req("GET", "/v1/capacity", until=_t.time() + 1.2); raise AssertionError("started with no time left")
 except TimeoutError:
     pass
+# building a request that eats the time left: no child is started, nothing is sent
+CLOSED = []; os.environ["LEANFAST_URL"] = trickle(200, False, CLOSED)
+real_dumps = live.json.dumps
+
+
+class SlowJson:
+    def __getattr__(self, k):
+        return getattr(json, k)
+
+    @staticmethod
+    def dumps(*a, **k):
+        _t.sleep(2); return real_dumps(*a, **k)
+
+
+live.json = SlowJson()
+t = _t.time()
+try:
+    live.req("POST", "/v1/batches", {"files": []}, timeout=30, until=_t.time() + 3); raise AssertionError("sent late")
+except TimeoutError:
+    pass
+live.json = json
+assert _t.time() - t < 3.2 and not CLOSED  # the trickle server was never contacted (it would log a close)
+# an answer over ANSWER_MAX is refused by the child (the parent never parses it); an interruption is re-raised
+assert live.ANSWER_MAX == 8 << 20
+# a batch is cut at BATCH_BYTES of source
+assert live.BATCH_BYTES <= 16 << 20
 print("run 15 ok")
 
 # 13. a broken state file stops the run instead of starting over

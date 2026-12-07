@@ -26,7 +26,7 @@ jobs:
   shadow:
     if: github.repository == 'lefttosolve2/open-math-agents' && vars.LEANFAST_SHADOW != 'off'
     runs-on: ubuntu-latest
-    timeout-minutes: 90   # checkout 5 + state 8 + Run 55 + publish 20 + slack
+    timeout-minutes: 90   # checkout 5 + state 9 + Run 55 + publish 20 + slack
     steps:
       - uses: actions/checkout@v4
         timeout-minutes: 5
@@ -37,7 +37,7 @@ jobs:
             tools/leanfast_shadow_live.py
           sparse-checkout-cone-mode: false
       - name: Previous live state (leanfast-results)
-        timeout-minutes: 8
+        timeout-minutes: 9
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -52,7 +52,7 @@ jobs:
           done
           if [ "$rc" = 2 ]; then echo "no leanfast-results branch yet: first run"; exit 0; fi
           [ "$rc" = 0 ] || { echo "::error::cannot read leanfast-results (ls-remote rc $rc)"; exit 1; }
-          for i in 1 2 3; do  # worst case 3 x (30 + 10) + 3 x (90 + 10) + 60 s of sleeps: under the step's 8 min
+          for i in 1 2 3; do  # worst case 3 x (30 + 10) + 3 x (90 + 10) + 60 s of sleeps: under the step's 9 min
             timeout -k 10 90 git fetch -q --depth 1 "$url" leanfast-results && break
             [ "$i" = 3 ] && exit 1; rm -f .git/*.lock; sleep $((i * 10))
           done

@@ -57,6 +57,7 @@ LEASE_S = 600
 BACKLOG_MAX = 5000
 ATTEMPTS_MAX = 5
 MAX_FILE_BYTES = 2 << 20         # the gateway's per-file limit
+BATCH_BYTES = 8 << 20            # source bytes per batch: encoding one request stays well under a second
 KEEP_LIST = 200
 
 
@@ -468,7 +469,7 @@ def req(method: str, path: str, body=None, timeout: float = 30, until: float = f
     if t < 1:
         raise TimeoutError("run budget spent")
     spec = json.dumps({"method": method, "path": path, "body": body, "timeout": t}).encode()
-    wait = min(t, until - time.time() - 1, left() - 1)  # what is left after building the request
+    wait = min(t, until - time.time() - 1, left() - 1)  # what is left after building it (BATCH_BYTES keeps that short)
     if wait < 0.5:
         raise TimeoutError("no time left to send")
     p = subprocess.Popen([sys.executable, "-I", str(pathlib.Path(__file__).resolve()), "--request"],
@@ -714,7 +715,7 @@ def main():
                 break
             chunk, todo = todo[:min(batch_n, room)], todo[min(batch_n, room):]
             prefetch([it["path"] for it in chunk if gateway_path_ok(it["path"])], head, deadline)
-            ready = []
+            ready, size = [], 0
             for n_read, it in enumerate(chunk):
                 if time.time() >= deadline:  # out of time while reading: the rest waits for the next run
                     todo[:0] = chunk[n_read:]
@@ -734,6 +735,10 @@ def main():
                 if len(c.encode()) > MAX_FILE_BYTES:
                     skipped.append({"when": now, "key": it["key"], "path": it["path"], "why": "over the server's size limit"})
                     continue
+                if ready and size + len(c.encode()) > BATCH_BYTES:  # the batch is full: this file and the rest next
+                    todo[:0] = chunk[n_read:]
+                    break
+                size += len(c.encode())
                 ready.append({**it, "content": c, "sha256": hashlib.sha256(c.encode()).hexdigest()})
             if ready:
                 groups.append(ready)
