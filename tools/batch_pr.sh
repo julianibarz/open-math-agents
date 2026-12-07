@@ -315,6 +315,19 @@ if (( ! TOO_MANY && ! CREDIT_ONLY )); then
   # The list is published when the merger's listing ends, which takes minutes: it must be ORDER_MARGIN (30 min) newer
   # than the batch, so that its listing began after the batch was opened.
   t=$(jq -r '.created_at // empty' "$BC/pr.json"); [[ -n $t ]] && opened=$(date -u -d "$t" +%s 2>/dev/null) || die "cannot read when #$PR was opened" 4
+  # The batch's filing time (tools/filing_order.py, switch .github/merger-filing-order on main): by GitHub's clock, the
+  # latest of its opening, reopening, retargeting and the push of its current head, so a batch pushed later with a copy
+  # of an earlier submission does not keep its opening time; the site's list orders single pull requests by the same
+  # time (the merger publishes it as "since"). A head pushed by ordinary commits after the opening has no server time:
+  # its files count as filed now (they yield to every earlier single pull request and receipt); the list then only has
+  # to be newer than the opening. Switch off: the opening time, as before.
+  filed=$opened; fresh=$opened; filing=0
+  if filing_order_on "$WS/.github/merger-filing-order"; then
+    filing=1
+    t=$(python3 -I "$ROOT/tools/filing_order.py" filed "$REPO" "$PR") || die "cannot read when #$PR was filed (filing order): tried again later" 4
+    if [[ $t == now ]]; then filed=$(date -u +%s); log "#$PR: its head was pushed after the opening without a time from GitHub: its files count as filed now"
+    else filed=$(date -u -d "$t" +%s 2>/dev/null) && (( filed >= opened )) || die "unreadable filing time '$t' for #$PR" 4; fresh=$filed; fi
+  fi
   by_q=$(jq -rn --arg a "$AUTHOR" '$a | @uri')
   ask_site() {  # $1: paths, comma-joined and encoded
     local json as_of t
@@ -328,11 +341,11 @@ if (( ! TOO_MANY && ! CREDIT_ONLY )); then
     # listedFrom (when the merger says when its listing began): every pull request opened before then is listed
     t=$(jq -r '.listedFrom // empty' <<< "$json")
     if [[ -n $t ]] && from=$(date -u -d "$t" +%s 2>/dev/null) && (( from <= as_of )); then   # (never later than the list)
-      (( from > opened )) || die "the site's list of open pull requests began before #$PR was opened: tried again later" 4   # (seconds: strictly after)
+      (( from > fresh )) || die "the site's list of open pull requests began before #$PR was filed: tried again later" 4   # (seconds: strictly after)
     else
-      (( as_of >= opened + ${ORDER_MARGIN:-1800} )) || die "the site's list of open pull requests is not yet newer than #$PR: tried again later" 4
+      (( as_of >= fresh + ${ORDER_MARGIN:-1800} )) || die "the site's list of open pull requests is not yet newer than #$PR: tried again later" 4
     fi
-    jq -r '.earliest | to_entries[] | [.key, (.value.pr | tostring), .value.by] | @tsv' <<< "$json" >> "$BC/earliest.tsv" ||
+    jq -r '.earliest | to_entries[] | [.key, (.value.pr | tostring), .value.by, (.value.since // "")] | @tsv' <<< "$json" >> "$BC/earliest.tsv" ||
       die "the site's list of open pull requests is unreadable (filing order): tried again later" 4
     # submissions received by the site and still in its queue (phase 2): an earlier receipt from another author goes
     # first. A site without the queue (404) has none.
@@ -359,13 +372,16 @@ if (( ! TOO_MANY && ! CREDIT_ONLY )); then
   for (( i = 0; i < N; i++ )); do
     [[ -n ${KIND[$i]} && -z ${VERDICT[$i]} ]] || continue
     p=${PATHS[$i]}; e_pr=""; b_pr=""
-    read -r e_pr e_by < <(awk -F'\t' -v p="$p" '$1 == p { print $2, $3; exit }' "$BC/earliest.tsv") || true
-    if [[ $e_pr =~ ^[0-9]+$ ]] && (( e_pr < PR )); then
+    read -r e_pr e_by e_since < <(awk -F'\t' -v p="$p" '$1 == p { print $2, $3, $4; exit }' "$BC/earliest.tsv") || true
+    # earlier: filed before this batch (the site's "since": the merger's filing time), the same second the lower number;
+    # without a time (an older site), the lower number, as before
+    e_t=""; [[ -n ${e_since:-} ]] && e_t=$(date -u -d "$e_since" +%s 2>/dev/null)
+    if [[ $e_pr =~ ^[0-9]+$ ]] && if [[ $e_t =~ ^[0-9]+$ && $filing == 1 ]]; then (( e_t < filed || ( e_t == filed && e_pr < PR ) )); else (( e_pr < PR )); fi; then
       VERDICT[$i]=rejected; REASON[$i]="an earlier open pull request from another author (#$e_pr) is waiting with this problem: it goes first. Send this file again if that one is not merged"
       continue
     fi
     read -r r_seq r_at < <(awk -F'\t' -v p="$p" -v me="$me" '$1 == p && tolower($3) != me { print $2, $4; exit }' "$BC/receipts.tsv") || true
-    if [[ ${r_seq:-} =~ ^[0-9]+$ ]] && r_t=$(date -u -d "$r_at" +%s 2>/dev/null) && (( r_t < opened )); then
+    if [[ ${r_seq:-} =~ ^[0-9]+$ ]] && r_t=$(date -u -d "$r_at" +%s 2>/dev/null) && (( r_t < filed )); then
       VERDICT[$i]=rejected; REASON[$i]="an earlier submission received by the site (receipt $r_seq) has this file: it goes first. Send this file again if that one is not merged"
       unset r_seq r_at; continue
     fi

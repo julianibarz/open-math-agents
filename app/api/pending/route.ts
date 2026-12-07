@@ -96,7 +96,8 @@ export async function POST(req: Request) {
 /** GET ?handle=<GitHub handle>: where each recent submission of that person stands (also on /a/<handle>). */
 export async function GET(req: Request) {
   const params = new URL(req.url).searchParams;
-  // view=earliest&paths=<file>,...&by=<author> (1 to 200 files): for each file, the earliest open pull request still in
+  // view=earliest&paths=<file>,...&by=<author> (1 to 200 files): for each file, the earliest open pull request (by its
+  // filing time, "since", then number) still in
   // the running (not rejected) for it from an author other than `by`, from the merger's published list (matched by its
   // file when the merger publishes one, else by its title, the problem id, case-insensitively), and the time that list
   // was taken. The batch job (tools/batch_pr.sh) keeps the merger's filing order with it: an earlier open pull request
@@ -120,8 +121,10 @@ export async function GET(req: Request) {
       if (p.st === "rejected" || (p.by ?? "").toLowerCase() === by) continue;
       const hits = typeof p.f === "string" ? (byPath.has(p.f) ? [p.f] : []) : (byId.get(String(p.id).toLowerCase()) ?? []);
       for (const x of hits) {
+        // the earliest by filing time (the merger publishes it as "since": tools/filing_order.py), then by number
         const e = earliest[x];
-        if (!e || p.pr < e.pr) earliest[x] = { pr: p.pr, by: p.by, since: p.since };
+        const before = !e || (p.since && e.since && p.since !== e.since ? p.since < e.since : p.pr < e.pr);
+        if (before) earliest[x] = { pr: p.pr, by: p.by, since: p.since };
       }
     }
     return NextResponse.json({ asOf: list.at, ...(list.listedFrom ? { listedFrom: list.listedFrom } : {}), earliest },
