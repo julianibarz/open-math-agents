@@ -32,9 +32,28 @@ permissions:
 # tools/merger_loop.sh), so there is no gap between two mergers while a new job waits in the runner queue.
 jobs:
   merge:
-    runs-on: ubuntu-latest
+    # On a rented (self-hosted) runner when the repository variable RENTED_RUNNER_LABEL names its label (the merger runs
+    # no Lean: main's code on the pull requests' data); unset, on ubuntu-latest, as before. A merger waits on standby
+    # for the running one (no concurrency group), so the rented pool needs two runners free for it.
+    runs-on: ${{ vars.RENTED_RUNNER_LABEL && fromJSON(format('["self-hosted",{0}]', toJSON(vars.RENTED_RUNNER_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 355
     steps:
+      # A runner that is not GitHub-hosted (a rented one) takes only this repository's own runs from main (as in
+      # batch-pr.yml: not a boundary by itself, the runner group must be limited too). GitHub-hosted runs skip it.
+      - name: Rented runner, this repository's main only
+        if: ${{ runner.environment != 'github-hosted' }}
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          ok=0
+          case $EVENT in schedule|workflow_dispatch|push) [[ $REF == refs/heads/main ]] && ok=1 ;; esac
+          [[ $REPOSITORY == lefttosolve2/open-math-agents ]] || ok=0
+          if (( ! ok )); then
+            echo "::error title=Rented runner::only a schedule, a dispatch or a push on refs/heads/main of lefttosolve2/open-math-agents runs here (this run: $EVENT on $REF of $REPOSITORY): stopped"; exit 1
+          fi
+          echo "rented runner: $EVENT on $REF of $REPOSITORY"
       - uses: actions/checkout@v4
         with: { ref: main, path: base }
       - name: Verdicts and backlog, in a loop
