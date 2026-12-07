@@ -374,7 +374,10 @@ state_save() {
   if [[ -f "$ROOT/writer-selection.json" ]]; then
     cp "$ROOT/writer-selection.json" "$D/writer-selection.json" || return 1
   else : > "$D/writer-selection.json" || return 1; fi
-  T=$(for F in queue.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv flaghold.tsv saved vlog.txt status.txt writer-decisions.log writer-selection.json; do
+  # the filing order's first sightings of each head (tools/filing_order.py): a new merger keeps every filing time
+  if [[ -s "$ROOT/filing/seen.tsv" ]]; then cp "$ROOT/filing/seen.tsv" "$D/filing-seen.tsv" || return 1
+  else : > "$D/filing-seen.tsv" || return 1; fi
+  T=$(for F in queue.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv flaghold.tsv filing-seen.tsv saved vlog.txt status.txt writer-decisions.log writer-selection.json; do
         printf '100644 blob %s\t%s\n' "$($G hash-object -w "$D/$F")" "$F"; done | $G mktree) || return 0
   C=$($G -c user.name=oma-merger -c user.email=oma-merger@users.noreply.github.com commit-tree "$T" -m "merger state") || return 0
   timeout 60 $G push -q --force origin "$C:refs/heads/merger-state" 2>/dev/null && echo "merger: state saved ($(wc -l < "$D/queue.tsv") queued)"
@@ -397,7 +400,7 @@ state_load() {  # a new merger (not a restart in place): what the previous one l
   [ $(( $(date -u +%s) - S )) -lt 43200 ] || { echo "merger: saved state too old, ignored"; return 0; }
   D=$(mktemp -d "$ROOT/state-load.XXXXXXXX") || return 1
   files=$($G ls-tree --name-only "$ref") || return 1
-  for F in queue.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv writer-decisions.log flaghold.tsv; do
+  for F in queue.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv writer-decisions.log flaghold.tsv filing-seen.tsv; do
     if grep -Fqx "$F" <<< "$files"; then $G show "$ref:$F" > "$D/$F" || return 1
     elif [[ $F == queue.tsv || $F == done.list ]]; then return 1
     else : > "$D/$F" || return 1; fi   # older checkpoints predate some of the retry files
@@ -405,6 +408,7 @@ state_load() {  # a new merger (not a restart in place): what the previous one l
   if [[ -s "$D/writer-turns.tsv" ]]; then
     python3 -I "$ROOT/base/tools/merger_turn.py" restore-writer "$D/writer-turns.tsv" "$ROOT/writer-turns" || return 1
   fi
+  if [[ -s "$D/filing-seen.tsv" ]]; then mkdir -p "$ROOT/filing" && cp "$D/filing-seen.tsv" "$ROOT/filing/seen.tsv" || return 1; fi
   cat "$D/queue.tsv" >> "$ROOT/queue.tsv" || return 1
   (cd "$ROOT/done" && awk '/^[A-Za-z0-9._-]+$/' "$D/done.list" | xargs -r touch --) || return 1
   while IFS=$'\t' read -r F N; do
@@ -681,7 +685,8 @@ publish_pending() {  # the open pull requests, by problem id (their title), to t
   # and waiting for its verdict, rejected with the reason, labelled needs-human-review) and the size of GitHub's queue:
   # the site shows each contributor where their submissions stand (/a/<handle>, /api/pending?handle=). Same single
   # listing of the open pull requests as before, plus one call for the number of queued checks.
-  local CUT PID reply; CUT=$(iso $(( $(date -u +%s) - 129600 )))
+  local CUT PID reply LISTED; CUT=$(iso $(( $(date -u +%s) - 129600 ))); LISTED=$(( $(date -u +%s) - 120 ))
+  FILING_LISTED=""
   PID='def pid: .title | sub("^(proof|disproof|statement|reduction|reduce|step|formalize|Proof)\\s*:\\s*"; "") | gsub("^\\s+|\\s+$"; "");'
   list_pending_pulls || { echo "$(date -u +%H:%M:%S) pending: incomplete GitHub listing, retaining published snapshot" >> "$ROOT/merger_out.txt"; return 1; }
   local OIDC=""
@@ -705,6 +710,7 @@ publish_pending() {  # the open pull requests, by problem id (their title), to t
     fi
   fi
   python3 -I "$ROOT/base/tools/pending_states.py" "$ROOT" open_all.jsonl || return 1
+  FILING_LISTED=$LISTED   # a complete listing, for the filing order (filing_refresh)
   jq -c --arg cut "$CUT" --slurpfile rej st_rejected.json "$PID"' select(.created_at > $cut and ($rej[0][.number|tostring] | not)) | {id: pid, pr: .number, since: .created_at}' \
     open_all.jsonl | jq -s '.' > open_prs.json || return 1
   local QUEUED RUNNING PERHOUR
@@ -755,6 +761,23 @@ site_hold_save() {
   fi
   return 0
 }
+# filing_hold_save <pr> <head> <worker dir>: after a worker that verdict_one.sh held for the filing order (an earlier
+# open submission of the file from another author, or a listing that does not cover this head yet), the time before
+# it is asked again: after the next listing of the open pull requests (OMA_FILING_RECHECK seconds, 900, plus up to 120
+# at random). No worker, no API read until then. Any other outcome forgets the wait.
+filing_hold_save() {
+  local f="$ROOT/orderhold/$2" wait=${OMA_FILING_RECHECK:-900}
+  if [[ -e $3/order_hold.flag ]] && grep -q '^held: filing order' "$3/log.txt" 2>/dev/null; then
+    [[ $wait =~ ^[0-9]{1,5}$ ]] || wait=900
+    wait=$(( wait + RANDOM % 121 ))
+    mkdir -p "$ROOT/orderhold" && printf '%s %s\n' "$1" "$(( $(date -u +%s) + wait ))" > "$f.tmp" && mv -f "$f.tmp" "$f" ||
+      rm -f "$f.tmp"
+    echo "$(date -u +%H:%M:%S) #$1: $(grep -m1 '^held: filing order' "$3/log.txt" | cut -c7-200), asked again in ${wait}s" >> "$ROOT/vlog.txt"
+  else
+    rm -f "$f"
+  fi
+  return 0
+}
 pin_batch_verdict() {
   local dir=$1 id=$2 head=$3 when=$4 pr=$5
   # Both mergers can read the locked ticket. The worker below consumes this very
@@ -785,6 +808,15 @@ verdict() {  # $1 run id, $2 head sha, $3 attempt, $4 url, $5 old (1/0), $6 slot
   # an old copy of the workflow on another branch is green whatever the verdict and is titled with the PR title, so
   # its title must never be trusted; those runs (and anything unusual) go through the artifact, whose pr.txt is the
   # run's own pull request number. Kind and polarity come from the trusted re-lint either way.
+  # Held for the filing order (verdict_one.sh, tools/filing_order.py) at this head: no worker until the wait saved in
+  # orderhold/<head> has passed (filing_hold_save). The switch turned off on main ends every wait at once.
+  local OHP OHT OHM
+  if [[ -e "$ROOT/orderhold/$SHA" && -r "$ROOT/base/.github/merger-filing-order" ]] &&
+     read -r OHP OHT < "$ROOT/orderhold/$SHA" 2>/dev/null && [[ $OHP =~ ^[1-9][0-9]{0,11}$ && $OHT =~ ^[1-9][0-9]{9}$ ]] &&
+     read -r OHM _ < "$ROOT/base/.github/merger-filing-order" 2>/dev/null && [[ $OHM == on ]] &&
+     (( $(date -u +%s) < OHT )); then
+    rm -f "$ROOT/done/$ID.$ATT"; return 0
+  fi
   local GREEN_PR="" STEP_NOTE=""
   if [ "$CONC" = success ] && [[ "$TITLE" =~ ^check-proof\ \#([0-9]+)$ ]]; then
     GREEN_PR="${BASH_REMATCH[1]}"
@@ -890,7 +922,7 @@ verdict() {  # $1 run id, $2 head sha, $3 attempt, $4 url, $5 old (1/0), $6 slot
   fi
   local VT0; VT0=$(date +%s)
   ( cd "$W" && VERDICT_MODE="$MODE" OMA_GONE_DIR="$ROOT/gone-prs" RELINT="$W/relint.json" RUN_ID="$ID" RUN_ATTEMPT="$ATT" HEAD_SHA="$SHA" RUN_URL="$URL" REMERGE="$RM" \
-      OMA_SITE_YIELD_DIR="$ROOT/siteyield" timeout 1200 bash "$B/tools/verdict_one.sh" ) > "$W/log.txt" 2>&1
+      OMA_SITE_YIELD_DIR="$ROOT/siteyield" OMA_FILING_DIR="$ROOT/filing" timeout 1200 bash "$B/tools/verdict_one.sh" ) > "$W/log.txt" 2>&1
   local RC=$? SUM VT; VT=$(( $(date +%s) - VT0 ))
   # GitHub health for the dispatcher's back-off (tools/merger_backoff.sh)
   if declare -F github_backoff_record >/dev/null; then github_backoff_record "$RC" "$W/log.txt" || true; fi
@@ -903,6 +935,7 @@ verdict() {  # $1 run id, $2 head sha, $3 attempt, $4 url, $5 old (1/0), $6 slot
   fi
   echo "$SUM"
   if declare -F site_hold_save >/dev/null; then site_hold_save "$PR" "$SHA" "$W"; fi
+  if declare -F filing_hold_save >/dev/null; then filing_hold_save "$PR" "$SHA" "$W"; fi
   # readable while the job runs (the job log is not): the last lines of each verdict go to the saved state (state_save)
   { echo "$(date -u +%H:%M:%S) $SUM"; [ "$RC" = 0 ] || tail -n 4 "$W/log.txt" | cut -c1-300 | sed 's/^/    /'; } >> "$ROOT/vlog.txt"
   if [[ -e "$W/writer-pending.flag" ]]; then
@@ -1270,6 +1303,25 @@ slow_poll() {
     sleep 10
   done
 }
+# filing_refresh: after a complete listing of the open pull requests (publish_pending), the open batches and the files
+# their descriptions list (tools/batch_lib.sh list_open_batches), then the filing order's view of every open submission
+# (tools/filing_order.py refresh: $ROOT/filing/open.json, read by verdict_one.sh). A batch list that cannot be read keeps
+# the last one; a pull request filed after the newest lists is held until a list covers it (verdict_one.sh).
+filing_refresh() {
+  [[ -n ${FILING_LISTED:-} && -s open_all.jsonl ]] || return 0
+  [[ -r "$ROOT/base/.github/merger-filing-order" ]] || return 0
+  local batches=- started=$SECONDS
+  if ( source "$ROOT/base/tools/batch_lib.sh" && list_open_batches filing-batches.txt ) 2>> "$ROOT/merger_out.txt"; then
+    batches=filing-batches.txt
+  else
+    echo "$(date -u +%H:%M:%S) filing order: the open batches could not be listed, the last list is kept" >> "$ROOT/merger_out.txt"
+  fi
+  [[ -s st_rejected.json ]] || echo '{}' > st_rejected.json
+  python3 -I "$ROOT/base/tools/filing_order.py" refresh "$ROOT/filing" open_all.jsonl st_rejected.json "$FILING_LISTED" "$batches" \
+    >> "$ROOT/merger_out.txt" 2>&1 || echo "$(date -u +%H:%M:%S) filing order: refresh failed" >> "$ROOT/merger_out.txt"
+  echo "$(date -u +%H:%M:%S) filing order: refreshed in $(( SECONDS - started ))s" >> "$ROOT/merger_out.txt"
+  FILING_LISTED=""
+}
 pending_poll() {
   # Keep slow listings off the checkpoint and artifact poller. On restart the
   # poller is stopped with its peers. Its temporary files belong to this run.
@@ -1278,7 +1330,7 @@ pending_poll() {
   trap 'rm -rf -- "$PENDING_WORK"' EXIT
   cd "$PENDING_WORK" || return
   while (( $(date -u +%s) < END )); do
-    if publish_pending; then sleep 900; else sleep 180; fi
+    if publish_pending; then filing_refresh; sleep 900; else filing_refresh; sleep 180; fi
   done
 }
 pending_poll & PNPID=$!

@@ -431,8 +431,66 @@ tick lintprep
   fi
 fi
 tick lint
+# The filing-order switch on main: "on" (or "on <unix time>" until then); anything else, or no file, is off.
+filing_order_on() {
+  local mode="" until="" extra=""
+  [[ -r $1 ]] && read -r mode until extra < "$1" 2>/dev/null; [[ $mode == on && -z $extra ]] || return 1
+  [[ -z $until ]] || { [[ $until =~ ^[1-9][0-9]{9}$ ]] && (( $(date -u +%s) < until )); }
+}
+# filing_has_file <head> <path>: prints yes or no (whether that commit has the file), kept per head and file in
+# $OMA_FILING_DIR/has/ (a commit never changes); fails when GitHub gives no clear answer.
+filing_has_file() {
+  local key out
+  [[ $1 =~ ^[0-9a-f]{40}$ ]] || return 1
+  key="$OMA_FILING_DIR/has/$1.$(printf '%s' "$2" | sha256sum | cut -c1-16)"
+  if [[ -r $key ]] && read -r out < "$key" && [[ $out == yes || $out == no ]]; then printf '%s\n' "$out"; return 0; fi
+  if out=$(gh api "repos/$REPO/contents/${2//\'/%27}?ref=$1" --jq '.type' 2>&1); then
+    [[ $out == file ]] && out=yes || out=no
+  elif [[ $out == *"HTTP 404"* ]]; then out=no
+  else return 1
+  fi
+  mkdir -p "$OMA_FILING_DIR/has" && printf '%s\n' "$out" > "$key.$$" && mv -f "$key.$$" "$key" || rm -f "$key.$$"
+  printf '%s\n' "$out"
+}
+source "$(dirname "${BASH_SOURCE[0]}")/site_receipt.sh" || true   # (site_receipt_comment_once, also for the filing order)
 case "$VERDICT" in
   accepted)
+    # Filing order (tools/filing_order.py; switch .github/merger-filing-order on main): an earlier open pull request or
+    # batch from another author with this file goes first, as in the batch job and the site's lanes. Held, never
+    # rejected: once the earlier one lands, this file is on main and this pull request is rejected at its next turn like
+    # any duplicate; once it is rejected (or closed), this one is merged in its turn. The merger asks again after its
+    # next listing of the open pull requests (merger_loop.sh, orderhold/). A candidate holds only once its head is seen
+    # to have the file (one contents read, kept per head and file); a read that fails holds, as a busy check.
+    if [[ -n ${OMA_FILING_DIR:-} ]] && filing_order_on "${GITHUB_WORKSPACE:-.}/base/.github/merger-filing-order"; then
+      tick filingorder
+      FILING_HOLD=""
+      FILING=$(python3 -I base/tools/filing_order.py check "$OMA_FILING_DIR" "$FPATH" "$(jq -r '.user.login // empty' pr.json)" "$PR" "$HEAD_SHA") ||
+        FILING="stale the filing order could not be read"
+      while read -r kind rest; do
+        case "$kind" in
+          clear) ;;
+          late) echo "filing order: $rest; went ahead without it" ;;
+          stale) FILING_HOLD="held: filing order not known yet for $FPATH ($rest), asked again after the next listing"; break ;;
+          earlier)
+            read -r e_pr e_head e_at e_kind <<< "$rest"
+            if ! has=$(filing_has_file "$e_head" "$FPATH"); then
+              FILING_HOLD="held: filing order not known yet for $FPATH (the head of #$e_pr could not be read), asked again after the next listing"; break
+            fi
+            [[ $has == yes ]] || continue
+            FILING_HOLD="held: filing order: earlier #$e_pr ($e_kind, filed $e_at) has $FPATH before this pull request"
+            what="pull request"; [[ $e_kind == batch ]] && what="batch"
+            ! declare -F site_receipt_comment_once >/dev/null || site_receipt_comment_once "$PR" "Waiting: an earlier open $what from another author (#$e_pr, filed $e_at) has \`$FPATH\` too, before this pull request. It goes first, whichever check finishes first: once it lands, this file is on main and this pull request cannot merge; if it is rejected or closed, this pull request is merged in its turn. Nothing to do for now; this is said once." filing
+            break ;;
+          *) FILING_HOLD="held: filing order unreadable for $FPATH, asked again after the next listing"; break ;;
+        esac
+      done <<< "$FILING"
+      if [[ -n $FILING_HOLD ]]; then
+        if [[ -n ${OMA_ORDER_TICKET:-} ]]; then
+          { printf 'none\n' > "$OMA_ORDER_TICKET.path.tmp" && mv -- "$OMA_ORDER_TICKET.path.tmp" "$OMA_ORDER_TICKET.path"; } || true
+        fi
+        touch order_hold.flag; echo "$FILING_HOLD"; exit 0
+      fi
+    fi
     # Site submissions, step 3 (tools/site_receipt.sh; switch .github/merger-site-yield on main, off by default): an
     # earlier receipt of the site on the same path, from another author, goes first while the site's live switch is on.
     # Held, not rejected: the run is not marked done (order_hold.flag) and the merger asks again later, with a growing
