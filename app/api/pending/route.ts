@@ -6,10 +6,10 @@ import { PRS_KEY, getPrList, openRejections, submissionsOf, submissionMeaning, t
 import { getProfile } from "@/lib/db";
 import { HANDLE_RE } from "@/lib/params";
 import { NextResponse } from "next/server";
+import { earliestFor, publishedRow } from "@/lib/filingorder";
 
 const ID_RE = /^[A-Za-z0-9_.'-]{1,200}$/;
 const HEAD_RE = /^[0-9a-f]{40}$/;
-const STATES = new Set(["checking", "verdict", "rejected", "review"]);
 const SUBMISSION_PATH_RE = /^(proofs|reductions|statements)\/[A-Za-z0-9_.'-]{1,200}\.lean$/;
 
 function recoveredReasons(kv: PendingKv): Response {
@@ -70,24 +70,7 @@ export async function POST(req: Request) {
   await writeSnapshot(kv, PENDING_KEY, "items", { at }, items);
   let prs = 0;
   if (Array.isArray(b.prs)) {
-    const list: PublishedPr[] = b.prs
-      .map((x) => x as { pr?: unknown; id?: unknown; by?: unknown; since?: unknown; st?: unknown; reason?: unknown; reasonHead?: unknown; f?: unknown; h?: unknown; x?: unknown; u?: unknown })
-      // (a title that is not a problem id is kept when the merger sends the file: view=earliest matches by the file)
-      .filter((x) => Number.isInteger(x.pr) && typeof x.id === "string" && (ID_RE.test(x.id) || (typeof x.f === "string" && SUBMISSION_PATH_RE.test(x.f))) &&
-        typeof x.by === "string" && HANDLE_RE.test(x.by.replace(/\[bot\]$/, "")))
-      .map((x) => ({
-        pr: x.pr as number, id: ID_RE.test(x.id as string) ? x.id as string : (x.f as string).slice((x.f as string).indexOf("/") + 1, -5),
-        by: x.by as string, since: typeof x.since === "string" ? x.since.slice(0, 25) : "",
-        ...(typeof x.st === "string" && STATES.has(x.st) ? { st: x.st } : {}),
-        ...(x.st === "rejected" && typeof x.reason === "string" && x.reason &&
-          typeof x.reasonHead === "string" && HEAD_RE.test(x.reasonHead) ? { reasonHead: x.reasonHead } : {}),
-        ...(typeof x.reason === "string" && x.reason ? { reason: x.reason.replace(/\s+/g, " ").slice(0, 300) } : {}),
-        // the submitted file, when the merger sends it: view=earliest matches by it instead of the title
-        ...(typeof x.f === "string" && SUBMISSION_PATH_RE.test(x.f) ? { f: x.f } : {}),
-        ...(typeof x.h === "string" && HEAD_RE.test(x.h) ? { h: x.h } : {}),
-        ...(x.x ? { x: true as const } : {}),
-        ...(x.u ? { u: true as const } : {}),
-      }));
+    const list: PublishedPr[] = b.prs.map((x) => publishedRow(x, HANDLE_RE)).filter((x): x is PublishedPr => x !== null);
     const n = (v: unknown) => (Number.isInteger(v) && (v as number) >= 0 ? (v as number) : null);
     const queue = { running: n(b.queue?.running) ?? 0, queued: n(b.queue?.queued), perHour: n(b.queue?.perHour) };
     // when the merger's listing began, if it says (filing order: every pull request opened before then is listed)
@@ -116,32 +99,11 @@ export async function GET(req: Request) {
     }
     const list = await getPrList();
     if (!list) return json({ error: "submission_list_unavailable" }, 503);
-    const byPath = new Map<string, string>(), byId = new Map<string, string[]>();
-    for (const x of paths) {
-      byPath.set(x, x);
-      const id = x.slice(x.indexOf("/") + 1, -5).toLowerCase();
-      byId.set(id, [...(byId.get(id) ?? []), x]);
-    }
-    const earliest: Record<string, { pr: number; by: string; since: string }> = {};
-    // filing order: `pr=<number>` adds that pull request's own entry (`mine`: its filing time, and the head a
-    // first-sighting time is for); `unresolved` lists the open pull requests from other authors whose files the merger
-    // has not read yet (any of them may hold one of these files: the batch job waits for those filed before it)
+    // filing order (lib/filingorder.ts): `pr=<number>` adds that pull request's own row (`mine`); `unresolved` lists
+    // the open pull requests from other authors whose files the merger has not read yet (the batch job waits for those
+    // filed before it)
     const me = Number(params.get("pr") ?? "");
-    let mine: { since: string; h?: string } | undefined;
-    const unresolved: { pr: number; by: string; since: string }[] = [];
-    for (const p of list.prs) {
-      if (Number.isInteger(me) && me > 0 && p.pr === me) mine = { since: p.since, ...(p.h ? { h: p.h } : {}) };
-      if (p.x || p.st === "rejected" || (p.by ?? "").toLowerCase() === by) continue;
-      // (still matched by its title below, as before the filing order)
-      if (p.u && unresolved.length < 200) unresolved.push({ pr: p.pr, by: p.by, since: p.since });
-      const hits = typeof p.f === "string" ? (byPath.has(p.f) ? [p.f] : []) : (byId.get(String(p.id).toLowerCase()) ?? []);
-      for (const x of hits) {
-        // the earliest by filing time (the merger publishes it as "since": tools/filing_order.py), then by number
-        const e = earliest[x];
-        const before = !e || (p.since && e.since && p.since !== e.since ? p.since < e.since : p.pr < e.pr);
-        if (before) earliest[x] = { pr: p.pr, by: p.by, since: p.since };
-      }
-    }
+    const { earliest, unresolved, mine } = earliestFor(list.prs, paths, by, Number.isInteger(me) && me > 0 ? me : undefined);
     return NextResponse.json({ asOf: list.at, ...(list.listedFrom ? { listedFrom: list.listedFrom } : {}), earliest,
       unresolved, ...(mine ? { mine } : {}) },
       { headers: { "Cache-Control": "public, s-maxage=60" } });

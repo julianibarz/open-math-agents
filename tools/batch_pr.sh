@@ -328,7 +328,8 @@ if (( ! TOO_MANY && ! CREDIT_ONLY )); then
      filing_order_on "$BC/filing-switch"; then
     filing=1
     t=$(python3 -I "$ROOT/tools/filing_order.py" filed "$REPO" "$PR" "$HEAD_SHA") || die "cannot read when #$PR was filed (filing order): tried again later" 4
-    if [[ $t == now ]]; then
+    if [[ $t =~ ^now\ ([0-9TZ:-]{20})$ ]]; then
+      floor=${BASH_REMATCH[1]}
       p0=proofs/x.lean   # (any submission path: view=earliest asks for one; only "mine" is read here)
       for (( i = 0; i < N; i++ )); do [[ ${PATHS[$i]} =~ ^(proofs|reductions|statements)/[A-Za-z0-9_.\'-]{1,200}\.lean$ ]] && { p0=${PATHS[$i]}; break; }; done
       if [[ -n ${BATCH_ORDER_FILE:-} ]]; then json=$(cat "$BATCH_ORDER_FILE") || die "cannot read BATCH_ORDER_FILE" 4
@@ -338,7 +339,8 @@ if (( ! TOO_MANY && ! CREDIT_ONLY )); then
       fi
       t=$(jq -r --arg h "$HEAD_SHA" '.mine | select(.h == $h) | .since // empty' <<< "$json" 2>/dev/null)
       [[ -n $t ]] || die "#$PR: its head was pushed after the opening without a time from GitHub, and the merger has not listed it yet (filing order): tried again later" 4
-      log "#$PR: its head was pushed after the opening without a time from GitHub: filed when the merger first listed it, $t"
+      [[ $floor > $t ]] && t=$floor   # (reopened or retargeted since the merger saw this head: then)
+      log "#$PR: its head was pushed after the opening without a time from GitHub: filed when the merger first listed it (or reopened, retargeted), $t"
     fi
     filed=$(date -u -d "$t" +%s 2>/dev/null) && (( filed >= opened )) || die "unreadable filing time '$t' for #$PR" 4; fresh=$filed
   fi

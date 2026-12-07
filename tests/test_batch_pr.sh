@@ -500,12 +500,12 @@ done
 # push at 01:00 made its head), compared with the singles' filing times ("since"), not their numbers. A head without a
 # server time takes the merger's first sighting ("mine" with this head), else the batch waits; so does an earlier
 # single from another author whose files the merger has not read yet ("unresolved").
-gql() {  # $1: the force push's time, or "" (two commits pushed normally: no server time)
+gql() {  # $1: the force push's time, or "" (two commits pushed normally: no server time); $2: a reopening's time
   local h; h=$(jq -r .head.sha "$fx/pr.json")
-  jq -n --arg h "$h" --arg t "$1" '{data: {repository: {pullRequest: {number: 7, headRefOid: $h, baseRefName: "main",
+  jq -n --arg h "$h" --arg t "$1" --arg r "${2:-}" '{data: {repository: {pullRequest: {number: 7, headRefOid: $h, baseRefName: "main",
     title: "[batch] seven files", createdAt: "2026-12-01T00:00:00Z", author: {login: "Alice", __typename: "User"},
     commits: {totalCount: 2}, pushes: (if $t == "" then {totalCount: 0, nodes: []} else {totalCount: 1, nodes: [{createdAt: $t, afterCommit: {oid: $h}}]} end),
-    reopens: {nodes: []}, retargets: {nodes: []}}}}}' > "$fx/graphql.json"
+    reopens: {nodes: (if $r == "" then [] else [{createdAt: $r}] end)}, retargets: {nodes: []}}}}}' > "$fx/graphql.json"
 }
 FILING=1 setup; gql 2026-12-01T01:00:00Z
 echo '{"asOf": "2099-01-01T00:00:00Z", "earliest": {"proofs/s2.lean": {"pr": 9, "by": "Carol", "since": "2026-12-01T00:30:00Z"}}, "unresolved": []}' > "$fx/order.json"
@@ -518,6 +518,11 @@ echo "{\"asOf\": \"2099-01-01T00:00:00Z\", \"earliest\": {\"proofs/s2.lean\": {\
   \"unresolved\": [{\"pr\": 3, \"by\": \"alice\", \"since\": \"2026-11-30T00:00:00Z\"}], \"mine\": {\"since\": \"2026-12-01T00:20:00Z\", \"h\": \"$h\"}}" > "$fx/order.json"
 run || fail "first sighting: $(tail -5 "$fx/err")"   # filed 00:20: before #9; #3 unread but the same author
 jq -r .body "$fx/comment.json" | grep -qF '`proofs/s2.lean` | merged' || fail "first sighting: s2 not merged: $(jq -r .body "$fx/comment.json" | head -12)"
+FILING=1 setup; gql "" 2026-12-01T00:40:00Z; h=$(jq -r .head.sha "$fx/pr.json")   # reopened after the merger saw it
+echo "{\"asOf\": \"2099-01-01T00:00:00Z\", \"earliest\": {\"proofs/s2.lean\": {\"pr\": 9, \"by\": \"Carol\", \"since\": \"2026-12-01T00:30:00Z\"}},
+  \"unresolved\": [], \"mine\": {\"since\": \"2026-12-01T00:20:00Z\", \"h\": \"$h\"}}" > "$fx/order.json"
+run || fail "reopened: $(tail -5 "$fx/err")"
+jq -r .body "$fx/comment.json" | grep -qF '`proofs/s2.lean` | rejected | an earlier open pull request from another author (#9)' || fail "reopened: kept its sighting time: $(grep -i filed "$fx/err" | tail -3) $(jq -r .body "$fx/comment.json" | grep s2)"
 FILING=1 setup; gql 2026-12-01T01:00:00Z; main0=$(git --git-dir="$fx/origin.git" rev-parse main); rc=0
 echo '{"asOf": "2099-01-01T00:00:00Z", "earliest": {}, "unresolved": [{"pr": 3, "by": "Bob", "since": "2026-12-01T00:50:00Z"}]}' > "$fx/order.json"
 run || rc=$?
