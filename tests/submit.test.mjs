@@ -2162,6 +2162,37 @@ test("the queue: needsLocal (a job without Lean gave a file back for a hosted ru
   assert.equal(parseResults([{ seq: st, outcome: "fault", reason: "x", needsLocal: true }])[0].needsLocal, undefined);
 });
 
+test("the queue: needsLocalOnly (a job with Lean whose checking server is down or full): only the submissions with a file marked needsLocal, whole, oldest first, within n; nothing else", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const s = new D1SubmitStore(d1(db));
+  const t0 = new Date();
+  // alice: a statement and its proof (one submission); bob: a proof; carol: a statement
+  const a = await acceptSubmission(s, lookup, await body("alice", { "statements/nlo.lean": "alice's nlo", "proofs/nlo.lean": "alice's p-nlo" }), t0, { live: true });
+  const b = await acceptSubmission(s, lookup, await body("bob", { "proofs/q2.lean": "bob's q2" }, OTHER.key), t0, { live: true });
+  assert.ok(a.ok && b.ok);
+  const [st, pr] = a.receipts.map((r) => r.seq).sort((x, y) => x - y), bq = b.receipts[0].seq;
+  const H = (h) => new Date(t0.getTime() + h * 3600_000);
+  // nothing marked: a needsLocalOnly claim takes nothing (the rest waits for the checking server)
+  assert.deepEqual(await s.claim(10, 8e6, "claimlo00", 3600, t0, FAR, { needsLocalOnly: true }), [], "nothing marked: nothing taken");
+  const c1 = await s.claim(10, 8e6, "claimlo01", 3600, t0, FAR, { noLocal: true });
+  assert.equal(c1.length, 3);
+  await s.report("claimlo01", parseResults([
+    { seq: st, outcome: "defer", retryAt: H(1).toISOString(), reason: "needs hosted runner: owed a check alone", needsLocal: true },
+    { seq: pr, outcome: "defer", retryAt: H(1).toISOString(), reason: "its statements/nlo.lean waits" },
+    { seq: bq, outcome: "defer", retryAt: H(1).toISOString(), reason: "an earlier pull request" },
+  ]), t0);
+  // before the retry time: nothing (the deferral's retryAt holds for this claim too)
+  assert.deepEqual(await s.claim(10, 8e6, "claimlo02", 3600, H(0.5), FAR, { needsLocalOnly: true }), []);
+  // after it: alice's whole submission (the marked statement and its proof), never bob's unmarked one
+  const c3 = await s.claim(10, 8e6, "claimlo03", 3600, H(1.1), FAR, { needsLocalOnly: true });
+  assert.deepEqual(c3.map((f) => f.seq).sort((x, y) => x - y), [st, pr], "needsLocalOnly: the marked submission, whole");
+  // checked there (landed): the mark no longer counts; bob's file stays for an ordinary claim
+  await s.report("claimlo03", parseResults([{ seq: st, outcome: "landed", sha: "e".repeat(40) }, { seq: pr, outcome: "landed", sha: "e".repeat(40) }]), H(1.1));
+  assert.deepEqual(await s.claim(10, 8e6, "claimlo04", 3600, H(1.2), FAR, { needsLocalOnly: true }), [], "landed: no longer taken");
+  const c5 = await s.claim(10, 8e6, "claimlo05", 3600, H(1.2), FAR);
+  assert.deepEqual(c5.map((f) => f.seq), [bq]);
+});
+
 // --- the purge after a main sync (lib/submitstore.ts purgeDead, lib/mainpurge.ts) --------------------------------------
 // main_files is the main index's (lib/mainindex.ts, created by the store's schema); normLen and isShorter as there. A
 // row is on main only in the load main_sync records (load_gen; LOAD here, both written by these stubs)
