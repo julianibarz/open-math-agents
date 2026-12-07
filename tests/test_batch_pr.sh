@@ -606,5 +606,17 @@ rc=0; WS="$fx/ws" BC="$fx/bc" CHECK="$fx/check-nl.sh" OMA_NO_LOCAL_CHECKS=1 SITE
 [[ ! -e $fx/nolocal-calls && ! -e $fx/comment.json && $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" ]] || fail "OMA_NO_LOCAL_CHECKS=1: a batch was checked, commented or landed"
 rc=0; CHECK="$fx/check-nl.sh" OMA_NO_LOCAL_CHECKS=0 run || rc=$?
 [[ -s $fx/nolocal-calls ]] || fail "OMA_NO_LOCAL_CHECKS=0: the batch not checked (exit $rc)"
+# 18c. Main's batch deadline (#217929: BATCH_PR_DEADLINE, as the loop passes it with BATCH_DEFER=1 to one batch, and the
+# checks again alone in BATCH_ALONE_SECONDS) runs Lean only through check_one: under either switch that run refuses
+# (exit 9) before any check, first or alone; the checker is never called, nothing commented or landed
+setup; main0=$(git --git-dir="$fx/origin.git" rev-parse main); rm -f "$fx/nolocal-calls"
+for v in "SITE_NO_LOCAL_LEAN=1" "OMA_NO_LOCAL_CHECKS=1"; do
+  rc=0
+  # shellcheck disable=SC2086  # (word-split on purpose)
+  env $v BATCH_DEFER=1 BATCH_PR_DEADLINE=$(( $(date +%s) + 86400 )) BATCH_ALONE_SECONDS=1800 FAULT_ONCE=proofs/s2.lean \
+    CHECK="$fx/check-nl.sh" WS="$fx/ws" BC="$fx/bc" LANES=2 bash "$fx/repo/tools/batch_pr.sh" 7 > "$fx/out" 2> "$fx/err" || rc=$?
+  (( rc == 9 )) && grep -q "#7: SITE_NO_LOCAL_LEAN=1.*: \[batch\] pull requests are checked with Lean" "$fx/err" || fail "deadline run, $v: exit $rc: $(tail -2 "$fx/err")"
+done
+[[ ! -e $fx/nolocal-calls && ! -e $fx/comment.json && $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" ]] || fail "deadline run under the switch: a batch was checked, commented or landed"
 
 echo "batch pull requests: all checks passed"
