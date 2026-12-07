@@ -2198,6 +2198,35 @@ test("the queue: needsLocalOnly (a job with Lean whose checking server is down o
   assert.deepEqual(c5.map((f) => f.seq), [bq]);
 });
 
+test("the queue: needsLocalOnly claims take turns between authors (round 13, Antigravity 2: SITE_NEEDS_LOCAL_MAX equals CLAIM_SHARE_MIN, so the share never binds)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const s = new D1SubmitStore(d1(db));
+  const t0 = new Date();
+  // alice: three marked submissions, received first; bob: one, received after them
+  const subs = [];
+  for (const k of [1, 2, 3]) subs.push(await acceptSubmission(s, lookup, await body("alice", { [`statements/ta${k}.lean`]: `alice's ta${k}` }), t0, { live: true }));
+  subs.push(await acceptSubmission(s, lookup, await body("bob", { "statements/tb1.lean": "bob's tb1" }, OTHER.key), t0, { live: true }));
+  assert.ok(subs.every((x) => x.ok));
+  const [a1, a2, a3, b1] = subs.map((x) => x.receipts[0].seq);
+  const H = (h) => new Date(t0.getTime() + h * 3600_000);
+  const c1 = await s.claim(10, 8e6, "claimtu01", 3600, t0, FAR, { noLocal: true });
+  assert.equal(c1.length, 4);
+  await s.report("claimtu01", parseResults([a1, a2, a3, b1].map((seq) => ({ seq, outcome: "defer", retryAt: H(1).toISOString(), reason: "needs hosted runner: owed a check alone", needsLocal: true }))), t0);
+  // a claim of 2: alice's oldest, then bob's (his turn), not alice's second
+  const c2 = await s.claim(2, 8e6, "claimtu02", 3600, H(1.1), FAR, { needsLocalOnly: true });
+  assert.deepEqual(c2.map((f) => f.seq).sort((x, y) => x - y), [a1, b1], "needsLocalOnly: one submission an author while another author has marked work");
+  // only alice's left: she takes the rest of the claim (no turn to wait for)
+  const c3 = await s.claim(10, 8e6, "claimtu03", 3600, H(1.2), FAR, { needsLocalOnly: true });
+  assert.deepEqual(c3.map((f) => f.seq).sort((x, y) => x - y), [a2, a3], "needsLocalOnly: a lone author is not held back");
+  // an ordinary claim is unchanged: one author may take several submissions within the share
+  const d = new sqlite.DatabaseSync(":memory:"), s2 = new D1SubmitStore(d1(d));
+  const o = [];
+  for (const k of [1, 2]) o.push(await acceptSubmission(s2, lookup, await body("alice", { [`statements/oa${k}.lean`]: `alice's oa${k}` }), t0, { live: true }));
+  o.push(await acceptSubmission(s2, lookup, await body("bob", { "statements/ob1.lean": "bob's ob1" }, OTHER.key), t0, { live: true }));
+  const c4 = await s2.claim(2, 8e6, "claimtu04", 3600, t0, FAR);
+  assert.deepEqual(c4.map((f) => f.seq).sort((x, y) => x - y), o.slice(0, 2).map((x) => x.receipts[0].seq), "an ordinary claim: as before");
+});
+
 // --- the purge after a main sync (lib/submitstore.ts purgeDead, lib/mainpurge.ts) --------------------------------------
 // main_files is the main index's (lib/mainindex.ts, created by the store's schema); normLen and isShorter as there. A
 // row is on main only in the load main_sync records (load_gen; LOAD here, both written by these stubs)

@@ -8,7 +8,8 @@ of that seq is applied and answered 500, once; main_state_delay: main_state answ
 a token endpoint, token_slow "<n> <seconds>": the calls after the first n answered that late), claim.json (the files of
 the next claim, served once), notrecorded (receipt numbers a report answers ok: false for, once), omitrows (receipt
 numbers a report's answer leaves out of its results, not recorded, once), renewslow (seconds the next renewal takes,
-once; this server answers one request at a time), nonolocal (a claim's noLocal is not echoed: an older site), claim_local.json (the files of the next claim with needsLocalOnly, served once; nolocalonly: an older site, ignored), owed.json (the sweep's files), earliest.json; every request is logged
+once; this server answers one request at a time), renew503 ("<from> <to>", epoch seconds: renewals then answer 503,
+logged to renew503.log), nonolocal (a claim's noLocal is not echoed: an older site), claim_local.json (the files of the next claim with needsLocalOnly, served once; nolocalonly: an older site, ignored), owed.json (the sweep's files), earliest.json; every request is logged
 to requests.log, reports to reports.log, credit states to credits.log, ledger calls to verdicts.log (JSON lines)."""
 import json, os, sys, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -88,6 +89,9 @@ class H(BaseHTTPRequestHandler):
             slow = read("renewslow", "").strip()   # renewslow: seconds the next renewal takes (once)
             if slow:
                 os.remove(os.path.join(D, "renewslow")); time.sleep(float(slow))
+            w = read("renew503", "").split()   # renew503 "<from> <to>" (epoch seconds): the renewals in that window answer 503
+            if len(w) == 2 and float(w[0]) <= time.time() < float(w[1]):
+                log("renew503.log", {"t": time.time()}); return self.send(503, {"error": "unavailable"})
             held = [] if os.path.exists(os.path.join(D, "lapsed")) else json.loads(read("held.json", "[]"))
             return self.send(200, {"ok": True, "held": held})
         if a == "report":   # notrecorded (optional): receipt numbers answered ok: false, once (the file is then removed)

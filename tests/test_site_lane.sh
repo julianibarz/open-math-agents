@@ -287,7 +287,9 @@ root = sys.argv[1]
 SW = re.compile(r"OMA_NO_LOCAL_CHECKS|SITE_NO_LOCAL_LEAN")
 NOLOCAL_STEP = ("batch-pr.yml", "Lean on this runner (SITE_NO_LOCAL_LEAN)")
 NOLOCAL_WRITE = 'echo "nolocal=$on" >> "$GITHUB_OUTPUT"; echo "SITE_NO_LOCAL_LEAN=$on" >> "$GITHUB_ENV"'
-setters = re.compile(r"(unset|export|declare|typeset|local|readonly|env\s+-u)\b[^\n#]*\bOMA_NO_LOCAL_CHECKS\b|(^|[\s;&|(])OMA_NO_LOCAL_CHECKS=|env\s+-i\b", re.M)
+setters = re.compile(r"(unset|export|declare|typeset|local|readonly|env\s+-u|env\s+--unset)\b[^\n#]*\bOMA_NO_LOCAL_CHECKS\b|(^|[\s;&|(])OMA_NO_LOCAL_CHECKS=|env\s+(-i|--ignore-environment)\b", re.M)
+# (round 13: the name double-quoted, as the first quoted word after the command: strip() would drop it)
+qsetters = re.compile(r'(unset|export|declare|typeset|local|readonly|env\s+-u|env\s+--unset)\b[^\n#"]*"OMA_NO_LOCAL_CHECKS\b', re.M)
 def lines(text):   # (comment lines left out)
     return [l for l in text.splitlines() if not l.lstrip().startswith("#")]
 def strip(text):   # (double-quoted strings left out too: messages may name the switch)
@@ -308,6 +310,7 @@ def scan(name, doc):
                         if step != NOLOCAL_STEP or writes != [NOLOCAL_WRITE] or any("OMA_NO_LOCAL_CHECKS" in l for l in writes):
                             bad.append(f"{name}: {step[1]}: GITHUB_ENV and a switch in one step: {writes}")
                     bad.extend(f"{name}: {m.group(0)}" for m in setters.finditer(strip(v)))
+                    bad.extend(f"{name}: {m.group(0)}" for m in qsetters.finditer("\n".join(lines(v))))
                 walk(v, step)
         elif isinstance(o, list):
             for v in o: walk(v, step)
@@ -322,7 +325,10 @@ caught = [
     step("true", env={"OMA_NO_LOCAL_CHECKS": "0"}), step("true", env={"SITE_NO_LOCAL_LEAN": "0"}),
     {"env": {"OMA_NO_LOCAL_CHECKS": 0}, "jobs": {}}, {"jobs": {"j": {"env": {"SITE_NO_LOCAL_LEAN": ""}, "steps": []}}},
     step("true", env="${{ fromJSON(vars.E) }}"), step("unset OMA_NO_LOCAL_CHECKS"), step("env -u OMA_NO_LOCAL_CHECKS bash x"),
-    step('export OMA_NO_LOCAL_CHECKS=0'),
+    step('export OMA_NO_LOCAL_CHECKS=0'), step('unset "OMA_NO_LOCAL_CHECKS"'), step("unset 'OMA_NO_LOCAL_CHECKS'"),
+    step('export "OMA_NO_LOCAL_CHECKS=0"'), step('declare -x "OMA_NO_LOCAL_CHECKS=0"'), step('env -u "OMA_NO_LOCAL_CHECKS" bash x'),
+    step("env --unset=OMA_NO_LOCAL_CHECKS bash x"), step("env --unset OMA_NO_LOCAL_CHECKS bash x"),
+    step('env --unset="OMA_NO_LOCAL_CHECKS" bash x'), step("env --ignore-environment bash x"),
     {"jobs": {"j": {"steps": [{"name": NOLOCAL_STEP[1], "run": NOLOCAL_WRITE + '\necho "OMA_NO_LOCAL_CHECKS=0" >> "$GITHUB_ENV"'}]}}},
 ]
 for d in caught:
@@ -335,10 +341,15 @@ wfs = glob.glob(f"{root}/.github/workflows/*.y*ml") + glob.glob(f"{root}/.github
 assert len(wfs) > 5, wfs
 for f in wfs:
     bad += scan(os.path.basename(f), yaml.safe_load(open(f)))
-for f in ("batch_pr.sh", "site_batch.sh", "site_batch_remote.sh", "site_lane.sh", "batch_lib.sh"):
+for f in ("batch_pr.sh", "site_batch.sh", "site_batch_remote.sh", "site_lane.sh", "batch_lib.sh", "check.sh", "batch_check.sh"):
     t = open(f"{root}/tools/{f}").read()
     bad += [f"{f}: {m.group(0)}" for m in setters.finditer(strip(t))]
-    if any("GITHUB_ENV" in l for l in lines(t)) and any("OMA_NO_LOCAL_CHECKS" in l for l in lines(t)): bad.append(f"{f}: GITHUB_ENV and OMA_NO_LOCAL_CHECKS")
+    bad += [f"{f}: {m.group(0)}" for m in qsetters.finditer("\n".join(lines(t)))]
+    # (the checkers write other variables to GITHUB_ENV, BV_CHANGED, and refuse on the switch: there, a GITHUB_ENV line
+    # that names it)
+    envl = [l for l in lines(t) if "GITHUB_ENV" in l]
+    if any("OMA_NO_LOCAL_CHECKS" in l for l in envl) or f not in ("check.sh", "batch_check.sh") and envl and any("OMA_NO_LOCAL_CHECKS" in l for l in lines(t)):
+        bad.append(f"{f}: GITHUB_ENV and OMA_NO_LOCAL_CHECKS")
 assert not bad, bad
 PY
 # the lane asked for: site-0 or site-1 alone
