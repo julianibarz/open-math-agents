@@ -464,10 +464,9 @@ assert _t.time() - t < 10, _t.time() - t
 import socket
 
 
-CLOSED = []  # when the trickle server saw the client go away
-
-
-def trickle(status, close=False):
+def trickle(status, close=False, closed=None):
+    """A server that answers a byte every 0.25 s; `closed` gets the time it saw the client go away."""
+    closed = [] if closed is None else closed
     ls = socket.socket(); ls.bind(("127.0.0.1", 0)); ls.listen(1)
 
     def serve():
@@ -479,7 +478,7 @@ def trickle(status, close=False):
                 c.sendall(b" "); _t.sleep(0.25)
             except OSError:
                 break
-        CLOSED.append(_t.time()); c.close()
+        closed.append(_t.time()); c.close()
     threading.Thread(target=serve, daemon=True).start()
     return f"http://127.0.0.1:{ls.getsockname()[1]}"
 
@@ -495,7 +494,7 @@ for status in (200, 500):
 # ... and the request itself stops (its process is killed: the server sees the connection go), also when cut by
 # `until` and with "Connection: close"; never past `until`
 for close in (False, True):
-    os.environ["LEANFAST_URL"] = trickle(200, close); CLOSED.clear()
+    CLOSED = []; os.environ["LEANFAST_URL"] = trickle(200, close, CLOSED)
     t = _t.time(); end = t + 3
     try:
         live.req("GET", "/v1/capacity", timeout=30, until=end); raise AssertionError("no limit")
@@ -504,8 +503,14 @@ for close in (False, True):
     assert _t.time() <= end + 0.2, _t.time() - end
     _t.sleep(1.5)
     assert CLOSED and CLOSED[0] <= end + 1.5, (CLOSED, end)
-live.retry_orphans([{"batch_id": "b1", "tries": 3}], [], _t.time() - 1)  # out of time: kept as they are
-assert live.ORPHANS == [{"batch_id": "b1", "tries": 3}]
+for until in (_t.time() - 1, _t.time() + 1):  # out of time (or under 3 s left): kept as they are, no try counted
+    live.ORPHANS.clear()
+    live.retry_orphans([{"batch_id": "b1", "tries": 3}], [], until)
+    assert live.ORPHANS == [{"batch_id": "b1", "tries": 3}], live.ORPHANS
+try:
+    live.req("GET", "/v1/capacity", until=_t.time() + 1.2); raise AssertionError("started with no time left")
+except TimeoutError:
+    pass
 print("run 15 ok")
 
 # 13. a broken state file stops the run instead of starting over

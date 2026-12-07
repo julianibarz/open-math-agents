@@ -468,15 +468,19 @@ def req(method: str, path: str, body=None, timeout: float = 30, until: float = f
     if t < 1:
         raise TimeoutError("run budget spent")
     spec = json.dumps({"method": method, "path": path, "body": body, "timeout": t}).encode()
+    wait = min(t, until - time.time() - 1, left() - 1)  # what is left after building the request
+    if wait < 0.5:
+        raise TimeoutError("no time left to send")
     p = subprocess.Popen([sys.executable, "-I", str(pathlib.Path(__file__).resolve()), "--request"],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
     try:
-        out, _ = p.communicate(spec, timeout=max(0.1, min(t, until - time.time() - 1, left() - 1)))
-    except BaseException:
-        try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+        out, _ = p.communicate(spec, timeout=wait)
+    except BaseException as e:
+        if p.returncode is None:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
         for f in (p.stdin, p.stdout):
             try:
                 f.close()
@@ -486,7 +490,9 @@ def req(method: str, path: str, body=None, timeout: float = 30, until: float = f
             p.wait(timeout=0.9)
         except subprocess.TimeoutExpired:
             pass
-        raise TimeoutError(f"no answer in {t:.0f} s") from None
+        if not isinstance(e, subprocess.TimeoutExpired):
+            raise  # an interruption (the run being cancelled), not a timeout
+        raise TimeoutError(f"no answer in {wait:.0f} s") from None
     try:
         ans = json.loads(out)
     except ValueError:
@@ -498,6 +504,9 @@ def req(method: str, path: str, body=None, timeout: float = 30, until: float = f
     if ans.get("status") != "ok":
         raise OSError(str(ans.get("error") or "transport failure"))
     return ans.get("value")
+
+
+ANSWER_MAX = 8 << 20  # bytes of JSON a request may hand back (events of one batch are far smaller)
 
 
 def _request_helper():
@@ -513,7 +522,10 @@ def _request_helper():
         out = {"status": "http", "code": e.code, "detail": detail}
     except Exception as e:  # noqa: BLE001
         out = {"status": "error", "error": type(e).__name__}
-    sys.stdout.write(json.dumps(out)); sys.stdout.flush()
+    text = json.dumps(out)
+    if len(text) > ANSWER_MAX:  # the parent parses this after the limit: keep it small
+        text = json.dumps({"status": "error", "error": f"answer over {ANSWER_MAX} bytes"})
+    sys.stdout.write(text); sys.stdout.flush()
 
 
 def capacity(notes: list, ours: int = 0) -> int:
@@ -801,8 +813,8 @@ def main():
         print(f"| {c} | {m[c]} |")
     if t:
         print(f"\nleanfast time per file: p50 {t[len(t) // 2] / 1000:.1f} s, p95 {t[min(len(t) - 1, int(len(t) * 0.95))] / 1000:.1f} s")
-    print(f"\nall runs since {new_summary['since']}: false-reject rate {new_summary['false_reject_rate']}, "
-          f"matrix {json.dumps(new_summary['matrix'], sort_keys=True)}")
+    print(f"\nall runs since {md(new_summary['since'])}: false-reject rate {md(new_summary['false_reject_rate'])}, "
+          f"matrix {md(json.dumps(new_summary['matrix'], sort_keys=True))}")  # stored data: escaped too
     for note in notes[:20]:
         print(f"- {md(note)}")
     log(f"done: {len(rows)} answered, backlog {len(backlog)}, skipped {len(skipped)}")
