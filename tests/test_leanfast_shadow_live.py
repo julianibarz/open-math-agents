@@ -546,6 +546,22 @@ assert live.ANSWER_MAX == 8 << 20
 assert live.BATCH_BYTES <= 16 << 20
 print("run 15 ok")
 
+# 16. a transport failure's note says what failed (type and text), never only "OSError"
+import socket as _so
+_s = _so.socket(); _s.bind(("127.0.0.1", 0)); _port = _s.getsockname()[1]; _s.close()  # a closed port
+_old = {k: os.environ.get(k) for k in ("LEANFAST_URL", "LEANFAST_KEY_ID", "LEANFAST_SECRET", "HTTPS_PROXY", "https_proxy")}
+live.RUN_END[0] = live.WAIT_END[0] = _t.time() + 60
+for url, secret, want in ((f"https://127.0.0.1:{_port}", "abcd", "URLError"), (f"https://127.0.0.1:{_port}", "not-hex", "ValueError: non-hexadecimal"),
+                          ("", "abcd", "must all be set")):
+    os.environ.update({"LEANFAST_URL": url, "LEANFAST_KEY_ID": "k", "LEANFAST_SECRET": secret})
+    for k in ("HTTPS_PROXY", "https_proxy"):
+        os.environ.pop(k, None)
+    n = []
+    assert live.capacity(n) == 0 and len(n) == 1 and want in n[0] and "not-hex" not in n[0], n
+for k, v in _old.items():
+    os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+print("run 16 ok")
+
 # 13. a broken state file stops the run instead of starting over
 (state / "live/state.json").write_text("{broken")
 r0 = subprocess.run([sys.executable, "-I", str(ROOT / "tools/leanfast_shadow_live.py")], env=env, capture_output=True, text=True)

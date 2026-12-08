@@ -166,6 +166,14 @@ def esc(x) -> str:
     return str(x).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
+def why(e: BaseException) -> str:
+    """An exception as one short, printable line: its type and its text (e.g. "URLError: <urlopen error [Errno -2]
+    Name or service not known>"), so a run's notes say what failed, not only which kind of error it was. Never holds
+    the key: tools/leanfast.py's errors name the URL, the HTTP status or the failing call, not the secret."""
+    t = str(e).strip()
+    return flat(f"{type(e).__name__}: {t}" if t else type(e).__name__, 240)
+
+
 def md(x) -> str:
     """Server text in the Markdown step summary: flattened, Markdown/HTML characters escaped."""
     return re.sub(r"([\\`*_\[\]<>|#!~&])", r"\\\1", flat(x))
@@ -473,16 +481,16 @@ def req(method: str, path: str, body=None, timeout: float = 30, until: float = f
     if wait < 0.5:
         raise TimeoutError("no time left to send")
     p = subprocess.Popen([sys.executable, "-I", str(pathlib.Path(__file__).resolve()), "--request"],
-                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     try:
-        out, _ = p.communicate(spec, timeout=wait)
+        out, err = p.communicate(spec, timeout=wait)
     except BaseException as e:
         if p.returncode is None:
             try:
                 os.killpg(p.pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass
-        for f in (p.stdin, p.stdout):
+        for f in (p.stdin, p.stdout, p.stderr):
             try:
                 f.close()
             except Exception:  # noqa: BLE001
@@ -497,7 +505,8 @@ def req(method: str, path: str, body=None, timeout: float = 30, until: float = f
     try:
         ans = json.loads(out)
     except ValueError:
-        raise OSError(f"request helper failed (exit {p.returncode})") from None
+        tail = err.decode("utf-8", "replace").strip().splitlines()[-1:]  # a crash's last line (e.g. the exception)
+        raise OSError(f"request helper failed (exit {p.returncode}){': ' + tail[0] if tail else ''}") from None
     if ans.get("status") == "http":
         e = urllib.error.HTTPError(path, int(ans["code"]), "", None, None)
         e.detail = str(ans.get("detail") or "")
@@ -521,8 +530,8 @@ def _request_helper():
         except Exception:  # noqa: BLE001
             detail = ""
         out = {"status": "http", "code": e.code, "detail": detail}
-    except Exception as e:  # noqa: BLE001
-        out = {"status": "error", "error": type(e).__name__}
+    except (Exception, SystemExit) as e:  # noqa: BLE001  SystemExit: tools/leanfast.py's missing-configuration exit
+        out = {"status": "error", "error": why(e)}
     text = json.dumps(out)
     if len(text) > ANSWER_MAX:  # the parent parses this after the limit: keep it small
         text = json.dumps({"status": "error", "error": f"answer over {ANSWER_MAX} bytes"})
@@ -540,7 +549,7 @@ def capacity(notes: list, ours: int = 0) -> int:
     except urllib.error.HTTPError as e:
         notes.append(f"capacity: HTTP {e.code}"); return 0
     except Exception as e:  # noqa: BLE001  any transport or shape problem: try next run
-        notes.append(f"capacity: {type(e).__name__}"); return 0
+        log(f"capacity: {why(e)}"); notes.append(f"capacity: {why(e)}"); return 0
     others = (q - mine) if (ours and mine is not None) else (q - ours)
     if others > 0 or (room <= 0 and not ours):
         notes.append(f"server busy: {q} queued, {cap.get('running')} running, room {room}")
@@ -595,7 +604,7 @@ def submit(body: dict, notes: list, until: float = float("inf")):
             if 400 <= e.code < 500 and e.code not in AGAIN:
                 return None, "error"
         except Exception as e:  # noqa: BLE001
-            notes.append(f"submit {body['client_batch_id']}: {type(e).__name__}")
+            log(f"submit {body['client_batch_id']}: {why(e)}"); notes.append(f"submit {body['client_batch_id']}: {why(e)}")
         if wait:
             if time.time() + wait >= until:  # no time for another try
                 notes.append(f"submit {body['client_batch_id']}: out of time, not retried"); return None, "busy"
@@ -654,7 +663,7 @@ def cancel(bid: str, notes: list, until: float = float("inf")):
         if e.code != 404:
             ORPHANS.append({"batch_id": bid, "tries": 1}); notes.append(f"cancel {bid}: HTTP {e.code}, kept to retry")
     except Exception as e:  # noqa: BLE001
-        ORPHANS.append({"batch_id": bid, "tries": 1}); notes.append(f"cancel {bid}: {type(e).__name__}, kept to retry")
+        ORPHANS.append({"batch_id": bid, "tries": 1}); notes.append(f"cancel {bid}: {why(e)}, kept to retry")
 
 
 def retry_orphans(old: list, notes: list, until: float = float("inf")):
