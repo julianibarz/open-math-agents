@@ -547,14 +547,14 @@ assert live.BATCH_BYTES <= 16 << 20
 print("run 15 ok")
 
 # 16. a transport failure's note and log line say what failed (type and text), never only "OSError", never the secret
-import contextlib as _cl, io as _io, socket as _so
+import contextlib as _cl, errno as _errno, io as _io, socket as _so
 _s = _so.socket(); _s.bind(("127.0.0.1", 0)); _port = _s.getsockname()[1]; _s.close()  # a closed port
 _keys = ("LEANFAST_URL", "LEANFAST_KEY_ID", "LEANFAST_SECRET", "LEANFAST_KEY_MODE", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy")
 _old = {k: os.environ.get(k) for k in _keys}
 for k in _keys:
     os.environ.pop(k, None)
 live.RUN_END[0] = live.WAIT_END[0] = _t.time() + 60
-for url, secret, want in ((f"https://127.0.0.1:{_port}", "abcd", "URLError: <urlopen error [Errno 111] Connection refused>"),
+for url, secret, want in ((f"https://127.0.0.1:{_port}", "abcd", f"URLError: <urlopen error [Errno {_errno.ECONNREFUSED}] {os.strerror(_errno.ECONNREFUSED)}>"),
                           (f"https://127.0.0.1:{_port}", "not-hex", "ValueError: non-hexadecimal number found in fromhex()"),
                           ("", "abcd", "SystemExit: leanfast: LEANFAST_URL, LEANFAST_KEY_ID and LEANFAST_SECRET must all be set")):
     os.environ.update({"LEANFAST_URL": url, "LEANFAST_KEY_ID": "k", "LEANFAST_SECRET": secret})
