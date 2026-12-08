@@ -68,7 +68,7 @@ GIT_COMMITTER_DATE=2026-11-03T00:00:00Z GIT_AUTHOR_DATE=2026-11-03T00:00:00Z git
 git -C "$fx/seed" push -q "file://$fx/origin.git" main
 git clone -q --filter=blob:none --no-checkout "file://$fx/origin.git" "$fx/ws" 2>/dev/null
 [[ $(git -C "$fx/ws" config --get remote.origin.promisor) == true ]] || fail "the test clone is not a partial clone"
-mkdir -p "$fx/repo/tools"; cp "$here/tools/site_batch.sh" "$here/tools/batch_lib.sh" "$here/tools/main_sync.py" "$here/tools/prooflen.py" "$fx/repo/tools/"
+mkdir -p "$fx/repo/tools"; cp "$here/tools/site_batch.sh" "$here/tools/batch_lib.sh" "$here/tools/oma_timing.sh" "$here/tools/main_sync.py" "$here/tools/prooflen.py" "$fx/repo/tools/"
 
 # (a run never starts in the very second the site's record was observed: two observations of different commits in one
 # second are unordered, so its sync would be left alone; real runs follow each other by minutes)

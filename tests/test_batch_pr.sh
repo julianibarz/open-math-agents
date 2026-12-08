@@ -99,7 +99,7 @@ EOF
   git -C "$fx/ws" sparse-checkout set tools data reductions statements
   git -C "$fx/ws" checkout -q main
   mkdir -p "$fx/repo/.github" "$fx/repo/tools"
-  cp "$here/tools/batch_pr.sh" "$here/tools/batch_lib.sh" "$here/tools/gh_get.sh" "$fx/repo/tools/"
+  cp "$here/tools/batch_pr.sh" "$here/tools/batch_lib.sh" "$here/tools/oma_timing.sh" "$here/tools/gh_get.sh" "$fx/repo/tools/"
 }
 run() { WS="$fx/ws" BC="$fx/bc" LANES=2 bash "$fx/repo/tools/batch_pr.sh" 7 > "$fx/out" 2> "$fx/err"; }
 due_now() {  # the held credit of batch 7 is due now: its ok marker says so (as 48 hours later)

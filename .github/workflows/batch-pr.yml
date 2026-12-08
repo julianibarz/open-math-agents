@@ -28,6 +28,7 @@ on:
       site_release: { description: "Receipt number of a site submission quarantined for lapsed claims: release it to the queue (docs/site-submissions.md); nothing else runs", required: false }
       lane: { description: "A site lane alone (site-0 or site-1, tools/site_lane.sh) in its own concurrency group; started by the loop's shard 0 and by the lane's previous run", required: false }
       empties: { description: "A site lane's run under the site lane split: how many of the lane's runs in a row before it found nothing for the checking server (set by the lane's previous run; at 3 the lane stops starting itself)", required: false }
+      queued_at: { description: "When the run that started this one asked for it (epoch seconds; set by this workflow's own restarts): the timing's wait for a runner (tools/oma_timing.sh)", required: false }
 permissions:
   contents: write        # one push to main per batch
   pull-requests: write   # close a batch with nothing to merge
@@ -160,7 +161,7 @@ jobs:
           for lane in $SITE_LANES; do
             if grep -qxF "batch-pr site lane $lane" <<< "$runs"; then echo "$lane: a run is queued or running"; continue; fi
             for t in 1 2; do
-              if timeout 30 gh workflow run batch-pr.yml -R "${{ github.repository }}" --ref main -f lane="$lane"; then
+              if timeout 30 gh workflow run batch-pr.yml -R "${{ github.repository }}" --ref main -f lane="$lane" -f queued_at="$(date +%s)"; then
                 echo "$lane: started"; break
               fi
               echo "$lane: could not start it (try $t)" >&2; (( t == 2 )) || sleep 5
@@ -175,6 +176,16 @@ jobs:
             tools
             data
             .github
+      # Timing (tools/oma_timing.sh, 8 Dec): every stage of this job and every gh call, one short line each in a file under
+      # RUNNER_TEMP, sent in one request to the checking server at the job's end (Timing, sent); no other GitHub call
+      # (gh api rate_limit, read here and at the end, is not counted by GitHub). Best effort: never the job's failure
+      - name: Timing, on
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OT_QUEUED_AT: ${{ inputs.queued_at || '' }}
+        run: bash tools/oma_timing.sh install "batch-${{ matrix.shard }}"
       # The work directory. With SITE_NO_LOCAL_LEAN on (no Lean on this runner) nothing more: no sudo, apt, sysctl or
       # sandbox, which only a Lean check needs (/mnt/oma must then be writable by the runner's user, as on the rented
       # boxes); else the sandbox Lean runs in (bubblewrap), as before.
@@ -227,9 +238,11 @@ jobs:
         run: cp -a /mnt/oma/fc-pinned-build/. "$OMA_FC/.lake/build/"
       - name: Main with history, for the checks and the batch commit
         run: |
+          bash tools/oma_timing.sh mark main_clone begin
           git clone -q --filter=blob:none --no-checkout "https://github.com/${{ github.repository }}" "$WS"
           git -C "$WS" sparse-checkout set tools data reductions statements
           git -C "$WS" checkout -q main
+          bash tools/oma_timing.sh mark main_clone end
       # The shared open-batch map (tools/batch_lib.sh build_open_paths): the file lists of the batch heads read by the
       # last jobs on main that saved it (the loop's shard 0 and the site lanes, below), so this job does not start by reading ~4,000 heads again
       # (each job used to start with an empty map, and a site claim then held its receipts until the map was read:
@@ -282,6 +295,7 @@ jobs:
         run: |
           set -o pipefail
           date +%s > "$RUNNER_TEMP/work-start"
+          bash tools/oma_timing.sh mark work begin
           if [[ -n $SITE_RELEASE ]]; then
             bash tools/site_batch.sh --release "$SITE_RELEASE" 2>&1 | tee batch-report.txt   # a maintainer's release, alone
           elif [[ -n $PR ]]; then
@@ -299,6 +313,11 @@ jobs:
             BATCH_LOOP_MINUTES=200 BATCH_SHARDS=6 BATCH_SHARD=${{ matrix.shard }} SITE_CLAIMS_PER_PASS=1 \
               bash tools/batch_pr.sh --loop 2>&1 | tee batch-report.txt   # shard 0 also sweeps
           fi
+      - name: Timing, the work's end
+        if: ${{ always() }}
+        continue-on-error: true
+        timeout-minutes: 1
+        run: bash tools/oma_timing.sh mark work end
       - name: Start the next loop
         # After work that really ran (not after a failed setup or a cancellation): unless a loop ended within 30
         # minutes (something is wrong: the schedule starts the next), or another run of this workflow is queued or
@@ -325,7 +344,7 @@ jobs:
             if others=$(timeout 60 gh run list -R "${{ github.repository }}" -w batch-pr.yml -L 50 --json databaseId,status,displayTitle --jq \
               '[.[] | select(.databaseId != ${{ github.run_id }} and .status != "completed" and ((.displayTitle // "") | startswith("batch-pr site lane ") | not))] | length') && [[ $others =~ ^[0-9]+$ ]]; then
               if (( others > 0 )); then echo "another batch-pr run is queued or running: not starting one"; exit 0; fi
-              if timeout 60 gh workflow run batch-pr.yml -R "${{ github.repository }}" --ref main; then echo "started the next loop (try $t)"; exit 0; fi
+              if timeout 60 gh workflow run batch-pr.yml -R "${{ github.repository }}" --ref main -f queued_at="$(date +%s)"; then echo "started the next loop (try $t)"; exit 0; fi
             else
               echo "could not list the runs of batch-pr (try $t)" >&2
             fi
@@ -354,7 +373,7 @@ jobs:
             if others=$(timeout 60 gh run list -R "${{ github.repository }}" -w batch-pr.yml -L 50 --json databaseId,status,displayTitle --jq \
               "[.[] | select(.databaseId != ${{ github.run_id }} and .status != \"completed\" and .displayTitle == \"batch-pr site lane $LANE\")] | length") && [[ $others =~ ^[0-9]+$ ]]; then
               if (( others > 0 )); then echo "another run of the lane $LANE is queued or running: not starting one"; exit 0; fi
-              if timeout 60 gh workflow run batch-pr.yml -R "${{ github.repository }}" --ref main -f lane="$LANE"; then echo "started the lane's next run (try $t)"; exit 0; fi
+              if timeout 60 gh workflow run batch-pr.yml -R "${{ github.repository }}" --ref main -f lane="$LANE" -f queued_at="$(date +%s)"; then echo "started the lane's next run (try $t)"; exit 0; fi
             else
               echo "could not list the runs of batch-pr (try $t)" >&2
             fi
@@ -452,6 +471,18 @@ jobs:
             timeout 20 gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$id" > /dev/null 2>&1 && dropped=$(( dropped + 1 ))
           done
           echo "older open-batch map saves dropped: $dropped"
+      - name: Timing, sent
+        if: ${{ always() }}
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LEANFAST_URL: ${{ vars.LEANFAST_URL || '' }}
+          LEANFAST_KEY_ID: ${{ secrets.LEANFAST_KEY_ID }}
+          LEANFAST_SECRET: ${{ secrets.LEANFAST_SECRET }}
+        run: |
+          bash tools/oma_timing.sh mark work end
+          bash tools/oma_timing.sh send
   # The site lane split (tools/site_split.sh says what each job does and what the land job checks): with the repository
   # variables SITE_LANE_SPLIT=1 and RENTED_RUNNER_LABEL, a site lane's run is ONE claim, and the rented runner holds no
   # write access, no OIDC token, no cache of main's and nothing that can land a file. Every job here is GitHub-hosted.
@@ -491,6 +522,9 @@ jobs:
       SITE_ORDER_RETRY_SECONDS: "21600"
       BATCH_MAP_KEEP: /mnt/oma/open-map
     steps:
+      # Timing (tools/oma_timing.sh): the job's start, before anything else
+      - name: Timing, the job's start
+        run: date +%s%3N > "$RUNNER_TEMP/ot-job-start"
       - name: The site lane asked for
         env:
           LANE: ${{ inputs.lane }}
@@ -508,13 +542,25 @@ jobs:
           sparse-checkout: |
             tools
             data
+      # Timing (tools/oma_timing.sh, 8 Dec): every stage of this job and every gh call, one short line each in a file under
+      # RUNNER_TEMP, sent in one request to the checking server at the job's end (Timing, sent); no other GitHub call
+      # (gh api rate_limit, read here and at the end, is not counted by GitHub). Best effort: never the job's failure
+      - name: Timing, on
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OT_QUEUED_AT: ${{ inputs.queued_at || '' }}
+        run: bash tools/oma_timing.sh install "claim-${{ inputs.lane }}"
       - name: Main with history, for the rules
         run: |
+          bash tools/oma_timing.sh mark main_clone begin
           sudo mkdir -p /mnt/oma && sudo chown "$(id -u):$(id -g)" /mnt/oma
           mkdir -p "$RUNNER_TEMP/split"
           git clone -q --filter=blob:none --no-checkout "https://github.com/${{ github.repository }}" "$RUNNER_TEMP/split/ws"
           git -C "$RUNNER_TEMP/split/ws" sparse-checkout set tools data reductions statements
           git -C "$RUNNER_TEMP/split/ws" checkout -q main
+          bash tools/oma_timing.sh mark main_clone end
       # the shared open-batch map (the batch job's), for the filing order; restored only: the loop's shard 0 saves it
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830   # v4
         continue-on-error: true
@@ -534,6 +580,7 @@ jobs:
           SITE_REMOTE_WAVES: ${{ vars.SITE_REMOTE_WAVES || '0' }}
         run: |
           set -o pipefail
+          bash tools/oma_timing.sh mark work begin
           D=$RUNNER_TEMP/split
           export WS="$D/ws" BC="$D/bc" SITE_SPLIT=claim SITE_SPLIT_CLAIM="$D/claim.json" SITE_SPLIT_OUT="$D/out" SITE_SPLIT_ACQUIRED="$D/acquired"
           SITE_DEADLINE=$(( $(date +%s) + 140 * 60 )); export SITE_DEADLINE   # (the work job's time limit, 150 minutes, less 10)
@@ -596,6 +643,18 @@ jobs:
           [[ -n $CLAIM_ID ]] || { echo "no claim taken: nothing to give back"; exit 0; }
           WS="$D/ws" BC="$D/bc-back" SITE_SPLIT=release SITE_SPLIT_CLAIM_ID="$CLAIM_ID" SITE_SPLIT_RECEIPTS="$RECEIPTS" SITE_SPLIT_NEEDLOC="$NEEDLOC" SITE_SPLIT_LANDED="$LANDED" \
             bash tools/site_batch.sh
+      - name: Timing, sent
+        if: ${{ always() }}
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LEANFAST_URL: ${{ vars.LEANFAST_URL || '' }}
+          LEANFAST_KEY_ID: ${{ secrets.LEANFAST_KEY_ID }}
+          LEANFAST_SECRET: ${{ secrets.LEANFAST_SECRET }}
+        run: |
+          bash tools/oma_timing.sh mark work end
+          bash tools/oma_timing.sh send
   site_renew:
     needs: site_claim
     if: ${{ needs.site_claim.outputs.work == '1' }}
@@ -647,13 +706,26 @@ jobs:
           sparse-checkout: |
             tools
             data
+      # Timing (tools/oma_timing.sh, 8 Dec): every stage of this job and every gh call, one short line each in a file under
+      # RUNNER_TEMP, sent in one request to the checking server at the job's end (Timing, sent); no other GitHub call
+      # (gh api rate_limit, read here and at the end, is not counted by GitHub). Best effort: never the job's failure
+      - name: Timing, on
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OT_QUEUED_AT: ${{ inputs.queued_at || '' }}
+          OT_JOB_START: ${{ env.LAND_T0 }}   # (the job's first step)
+        run: bash tools/oma_timing.sh install "land-${{ inputs.lane }}"
       - name: Main with history, for the landing
         if: ${{ needs.site_claim.outputs.work == '1' }}
         run: |
+          bash tools/oma_timing.sh mark main_clone begin
           mkdir -p "$RUNNER_TEMP/split"
           git clone -q --filter=blob:none --no-checkout "https://github.com/${{ github.repository }}" "$RUNNER_TEMP/split/ws"
           git -C "$RUNNER_TEMP/split/ws" sparse-checkout set tools data reductions statements
           git -C "$RUNNER_TEMP/split/ws" checkout -q main
+          bash tools/oma_timing.sh mark main_clone end
       # (claim.json, from this run's claim job; checked against its digest. Missing or changed: the claim is given back
       # from the claim job's outputs)
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093   # v4
@@ -682,6 +754,7 @@ jobs:
           SITE_REMOTE_WAVES: ${{ vars.SITE_REMOTE_WAVES || '0' }}
         run: |
           D=$RUNNER_TEMP/split; rc=0
+          bash tools/oma_timing.sh mark work begin
           # (the deadline: this job's time limit less 10 minutes, from the job's start; the wait for the work run, then
           # SITE_SPLIT_LAND_MIN of its own)
           [[ $LAND_T0 =~ ^[0-9]{10}$ ]] || LAND_T0=$(date +%s)
@@ -713,7 +786,7 @@ jobs:
             if others=$(timeout 60 gh run list -R "${{ github.repository }}" -w batch-pr.yml -L 50 --json databaseId,status,displayTitle --jq \
               "[.[] | select(.databaseId != ${{ github.run_id }} and .status != \"completed\" and .displayTitle == \"batch-pr site lane $LANE\")] | length") && [[ $others =~ ^[0-9]+$ ]]; then
               if (( others > 0 )); then echo "another run of the lane $LANE is queued or running: not starting one"; exit 0; fi
-              if timeout 60 gh workflow run batch-pr.yml -R "${{ github.repository }}" --ref main -f lane="$LANE" -f empties="$n"; then echo "started the lane's next run (try $t)"; exit 0; fi
+              if timeout 60 gh workflow run batch-pr.yml -R "${{ github.repository }}" --ref main -f lane="$LANE" -f empties="$n" -f queued_at="$(date +%s)"; then echo "started the lane's next run (try $t)"; exit 0; fi
             else
               echo "could not list the runs of batch-pr (try $t)" >&2
             fi
@@ -721,6 +794,18 @@ jobs:
             sleep $(( t < 6 ? 10 * t : 60 ))
           done
           echo "could not start the lane's next run in $t tries; the loop's next run starts it" >&2
+      - name: Timing, sent
+        if: ${{ always() }}
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LEANFAST_URL: ${{ vars.LEANFAST_URL || '' }}
+          LEANFAST_KEY_ID: ${{ secrets.LEANFAST_KEY_ID }}
+          LEANFAST_SECRET: ${{ secrets.LEANFAST_SECRET }}
+        run: |
+          bash tools/oma_timing.sh mark work end
+          bash tools/oma_timing.sh send
   site_final:
     # (the claim given back when anything before it failed or the run was cancelled: keyed on the claim job's outputs, the
     # claim id and its receipts, never on an artifact; idempotent, a claim that holds nothing is left alone)

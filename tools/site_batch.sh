@@ -103,6 +103,9 @@ queue_api() {  # $1: a JSON object (the action and its fields); prints the answe
   done
   log "the site's queue answered HTTP $code: $(head -c 200 "$ao" 2>/dev/null)"; rm -f "$ao"; return $(( cut ? 3 : 1 ))
 }
+# timing (tools/oma_timing.sh, when the job turned it on): every call to the site's queue, with its action
+ot_desc_site_api() { printf 'act=%s' "$(jq -r '.action // ""' <<< "${1:-}" 2> /dev/null)"; }
+ot_wrap site_api queue_api
 if [[ ${1:-} == --release ]]; then
   [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die "usage: site_batch.sh --release <receipt number>"
   ans=$(queue_api "$(jq -nc --argjson s "$2" '{action: "release", seq: $s}')") || die "the site refused or failed the release"
@@ -741,6 +744,9 @@ purge_bounded() {
   wait "$pid"
   rm -rf "${PG_DIR:?}" "${MS_DIR:?}"; return 0
 }
+# timing (tools/oma_timing.sh, when the job turned it on): the index of main (its mode) and the purge
+ot_desc_main_sync() { printf 'mode=%s' "${1:-}"; }
+ot_wrap main_sync ms_bounded; ot_wrap purge purge_bounded
 if [[ ${1:-} == --main-sync ]]; then
   b=${SITE_MAIN_SYNC_FULL_SECONDS:-1500}; [[ $b =~ ^[0-9]+$ ]] || b=1500; b=$(( 10#$b ))
   d=${SITE_DEADLINE:-0}; [[ $d =~ ^[0-9]+$ ]] || d=0; d=$(( 10#$d ))
@@ -991,6 +997,9 @@ claim_n=${SITE_BATCH_MAX:-100}; LOCAL_ONLY=0
 if [[ $claim_n =~ ^0+$ ]]; then log "SITE_BATCH_MAX=0: nothing claimed"; exit 0; fi
 if (( REMOTE )); then
   source "$ROOT/tools/site_batch_remote.sh" || die "cannot load tools/site_batch_remote.sh"
+  # timing: every call to the checking server (its command), and the remote checks as a whole
+  ot_desc_lf_api() { printf 'cmd=%s' "${2:-}"; }
+  ot_wrap lf_api r_lf; ot_wrap remote_checks remote_checks
   # (the server batches' leases are renewed at least every lease_s / 3, the site's claim still every renew_every)
   r_lease=$(r_num "${SITE_REMOTE_LEASE:-}" 900 60 7200)
   room=""
@@ -1186,6 +1195,12 @@ while IFS= read -r row; do
   N=$(( N + 1 ))
 done < <(jq -c '.files[]' <<< "$ans")
 log "claim $CLAIM: $N files (receipts ${SEQ[0]}..${SEQ[N-1]})"
+# timing (tools/oma_timing.sh): how long this claim's receipts waited in the site's queue (received to claimed), median and
+# longest, in seconds
+if [[ -n ${OT_FILE:-} ]]; then
+  ot_waits=$(now=$(date +%s); for t in "${AT[@]}"; do (( t > 0 )) && echo $(( now - t )); done | sort -n | awk '{ w[NR] = $1 } END { if (NR) print w[int((NR + 1) / 2)], w[NR]; else print 0, 0 }')
+  ot_event claim_files "files=$N" "wait_p50=${ot_waits% *}" "wait_max=${ot_waits#* }" "remote=${REMOTE:-0}"
+fi
 SPLIT_TAKEN=1   # (SITE_SPLIT=claim: claimed, so a failure from here gives the files back, split_claim_exit)
 START=$("${G[@]}" rev-parse refs/batch/main)
 [[ $SPLIT != work && $SPLIT != land ]] || START=$SPLIT_START   # (the main the claim job claimed on, as every decision of it)
@@ -1418,6 +1433,8 @@ open_listed() {
 }
 # (the batches that may hold this claim's files are read first: tools/batch_lib.sh build_open_paths, $3)
 for (( i = 0; i < N; i++ )); do [[ -n ${VERDICT[$i]} ]] || printf '%s\n' "${PATHS[$i]}"; done | sort -u > "$BC/needed-paths"
+# timing: the open batches and their files, for the filing order (open_list / open_map: tools/batch_lib.sh)
+ot_wrap open_order open_listed
 open_listed && build_open_paths "$BC/open-queue" "$BC/open-paths" "$BC/needed-paths" || {
   for (( i = 0; i < N; i++ )); do [[ -n ${VERDICT[$i]} ]] || keep_place "$i" "the open batches could not be read (filing order)"; done
   report; die "cannot read the open batches (filing order): the claim's files return to the queue" 4
@@ -1558,6 +1575,9 @@ log_times() {  # $1 index
   local t; t=$(grep -a '^check times: ' "$BC/check.$1.log" 2>/dev/null | tail -n 1)
   [[ -z $t ]] || log "${PATHS[$1]} (receipt ${SEQ[$1]}) times: ${t#check times: }"
 }
+# timing (tools/oma_timing.sh, when the job turned it on): each file's check here, alone or not, and its verdict
+ot_desc_check_file() { printf 'alone=%s verdict=%s' "$([[ ${3:-} == alone ]] && echo 1 || echo 0)" "$(jq -r '.verdict // "none"' "$BC/v.$1.json" 2> /dev/null || echo none)"; }
+ot_wrap check_file check_one
 # Second tries. A check that ran over its time limit (tools/check.sh stops Lean at 30 minutes: "timeout: ", its own
 # words, matched from their start, so no file name or Lean message can match) may have lost to its neighbour on the
 # runner, so it gets ONE more check, in a LATER claim: a phase already waits for its slowest check, and checking it again
@@ -2152,6 +2172,8 @@ land_finish() {
     fi
   done
 }
+# timing (tools/oma_timing.sh, when the job turned it on): the checks, the landing, the reports to the site
+ot_wrap checks run_phases; ot_wrap land land_accepted land_finish; ot_wrap report report report_wave
 # SITE_SPLIT (tools/site_split.sh): claim, claim.json handed to the rented runner (or, with nothing in it for the checking
 # server, the claim finished here as below); work, the checking server's checks, only their batch ids written to
 # result.json, and the end; land, every outcome decided from the server's results (split_gate), then landed, reported

@@ -52,7 +52,7 @@ setup() {   # main: statements/old.lean and statements/s2.lean, long on main; th
   git -C "$fx/seed" push -q "file://$fx/origin.git" main
   git clone -q --filter=blob:none --no-checkout "file://$fx/origin.git" "$fx/ws" 2>/dev/null
   git -C "$fx/ws" checkout -q main
-  mkdir -p "$fx/repo/tools"; cp "$here/tools/site_batch.sh" "$here/tools/batch_lib.sh" "$fx/repo/tools/"
+  mkdir -p "$fx/repo/tools"; cp "$here/tools/site_batch.sh" "$here/tools/batch_lib.sh" "$here/tools/oma_timing.sh" "$fx/repo/tools/"
   echo '{"total_count": 0, "incomplete_results": false, "items": []}' > "$fx/search.json"
   echo true > "$MOCK_SITE/live"
   main0=$(git --git-dir="$fx/origin.git" rev-parse main)

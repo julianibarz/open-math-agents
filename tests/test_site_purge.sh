@@ -59,7 +59,7 @@ git -C "$fx/seed" rm -q statements/gone.lean
 printf '%s' "$long" > "$fx/seed/proofs/len.lean"
 push two
 git clone -q --filter=blob:none --no-checkout "file://$fx/origin.git" "$fx/ws" 2>/dev/null
-mkdir -p "$fx/repo/tools"; cp "$here/tools/site_batch.sh" "$here/tools/batch_lib.sh" "$here/tools/main_sync.py" "$here/tools/prooflen.py" "$fx/repo/tools/"
+mkdir -p "$fx/repo/tools"; cp "$here/tools/site_batch.sh" "$here/tools/batch_lib.sh" "$here/tools/oma_timing.sh" "$here/tools/main_sync.py" "$here/tools/prooflen.py" "$fx/repo/tools/"
 MSG="$fx/ws/.git/oma-main-sync"   # (--main-sync's own git dir: the purge fetches and reads there, never in the checkout's)
 run() { RC=0; rm -f "$MOCK_SITE"/candidates.log "$MOCK_SITE"/confirm.log; WS="$fx/ws" BC="$fx/bc" bash "$fx/repo/tools/site_batch.sh" "$@" > "$fx/out" 2> "$fx/err" || RC=$?; }
 cand() { jq -nc --argjson s "$1" --arg p "$2" --arg b "$3" --argjson n "${4:-null}" --arg r "${5:-already_on_main}" '{seq: $s, path: $p, gitBlob: $b, normLen: $n, reason: $r}'; }

@@ -193,7 +193,7 @@ setup() {
   git clone -q --filter=blob:none --no-checkout "file://$fx/origin.git" "$fx/ws" 2>/dev/null
   git -C "$fx/ws" checkout -q main
   mkdir -p "$fx/repo/tools"
-  cp "$here/tools/site_batch.sh" "$here/tools/site_batch_remote.sh" "$here/tools/batch_lib.sh" "$here/tools/leanfast.py" "$fx/repo/tools/"
+  cp "$here/tools/site_batch.sh" "$here/tools/site_batch_remote.sh" "$here/tools/batch_lib.sh" "$here/tools/oma_timing.sh" "$here/tools/leanfast.py" "$fx/repo/tools/"
   echo true > "$MOCK_SITE/live"
   main0=$(git --git-dir="$fx/origin.git" rev-parse main)
 }

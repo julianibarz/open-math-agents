@@ -32,7 +32,7 @@ cat > "$fx/search.json" <<'EOF'
 {"total_count": 1, "incomplete_results": false, "items": [{"number": 7, "title": "[batch] 1 files", "user": {"login": "bob"},
  "created_at": "2026-11-01T00:00:00Z", "updated_at": "2026-11-01T00:00:00Z", "body": "| `proofs/x.lean` | x |"}]}
 EOF
-cp "$here/tools/site_lane.sh" "$here/tools/batch_lib.sh" "$fx/repo/tools/"
+cp "$here/tools/site_lane.sh" "$here/tools/batch_lib.sh" "$here/tools/oma_timing.sh" "$fx/repo/tools/"
 # the stub claim: records what it was given, then behaves as $fx/mode says (exit code, landed count)
 cat > "$fx/repo/tools/site_batch.sh" <<EOF
 #!/usr/bin/env bash
@@ -405,7 +405,7 @@ step check LANE=site-0 OTHER=1; (( RC != 0 )) || fail "a lane with a pull reques
 # shard 0 starts the lanes that have no run queued or running (completed runs and the loop's own runs do not count)
 runs "$(run 1 in_progress 'batch-pr site lane site-1')" "$(run 2 completed 'batch-pr site lane site-0')" "$(run 3 in_progress batch-pr)"
 step start
-(( RC == 0 )) && [[ $(dispatched) == "workflow run batch-pr.yml -R o/r --ref main -f lane=site-0" ]] || fail "lanes started: rc $RC, $(dispatched) ($(cat "$fx/out"))"
+(( RC == 0 )) && [[ $(dispatched) =~ ^"workflow run batch-pr.yml -R o/r --ref main -f lane=site-0 -f queued_at="[0-9]{10}$ ]] || fail "lanes started: rc $RC, $(dispatched) ($(cat "$fx/out"))"
 runs "$(run 1 queued 'batch-pr site lane site-1')" "$(run 2 pending 'batch-pr site lane site-0')"
 step start; (( RC == 0 )) && [[ -z $(dispatched) ]] || fail "lanes already queued started again: $(dispatched)"
 rm -f "$fx/runs.json"   # the runs cannot be listed: nothing started, and the shard goes on
@@ -414,14 +414,14 @@ step start; (( RC == 0 )) && [[ -z $(dispatched) ]] || fail "the runs unreadable
 echo $(( $(date +%s) - 3600 )) > "$fx/rt/work-start"; date +%s > "$fx/rt/job-start"
 runs "$(run 9 in_progress batch-pr)" "$(run 1 in_progress 'batch-pr site lane site-0')" "$(run 2 pending 'batch-pr site lane site-1')"
 step next PR=
-(( RC == 0 )) && [[ $(dispatched) == "workflow run batch-pr.yml -R o/r --ref main" ]] || fail "the loop not restarted beside a lane: $(dispatched) ($(cat "$fx/out"))"
+(( RC == 0 )) && [[ $(dispatched) =~ ^"workflow run batch-pr.yml -R o/r --ref main -f queued_at="[0-9]{10}$ ]] || fail "the loop not restarted beside a lane: $(dispatched) ($(cat "$fx/out"))"
 runs "$(run 9 in_progress batch-pr)" "$(run 1 in_progress 'batch-pr site lane site-0')" "$(run 4 queued batch-pr)"
 step next PR=; [[ -z $(dispatched) ]] || fail "the loop restarted while another loop run is queued: $(dispatched)"
 # a lane whose time ran out starts its next run, unless one of the same lane is queued or running
 echo time > "$fx/rt/lane-end"
 runs "$(run 9 in_progress 'batch-pr site lane site-0')" "$(run 1 in_progress 'batch-pr site lane site-1')" "$(run 3 queued batch-pr)"
 step again LANE=site-0
-(( RC == 0 )) && [[ $(dispatched) == "workflow run batch-pr.yml -R o/r --ref main -f lane=site-0" ]] || fail "the lane's next run: $(dispatched) ($(cat "$fx/out"))"
+(( RC == 0 )) && [[ $(dispatched) =~ ^"workflow run batch-pr.yml -R o/r --ref main -f lane=site-0 -f queued_at="[0-9]{10}$ ]] || fail "the lane's next run: $(dispatched) ($(cat "$fx/out"))"
 runs "$(run 9 in_progress 'batch-pr site lane site-0')" "$(run 5 pending 'batch-pr site lane site-0')"
 step again LANE=site-0; (( RC == 0 )) && [[ -z $(dispatched) ]] || fail "the lane's next run already queued, started again: $(dispatched)"
 runs "$(run 9 in_progress 'batch-pr site lane site-0')"   # nothing else: only the reason holds the next run back

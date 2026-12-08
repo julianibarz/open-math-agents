@@ -114,6 +114,8 @@ case "${1:-}" in
         (( src == 6 && k < ${SITE_CLAIMS_PER_PASS:-6} )) || break
       done
     }
+    # timing (tools/oma_timing.sh, when the job turned it on): the sweeps, each site pass, each group's landing
+    ot_wrap sweep maybe_sweep; ot_wrap site_pass site_pass; ot_wrap land_group land_group
     first_pass=1
     shards=${BATCH_SHARDS:-1} shard=${BATCH_SHARD:-0}
     [[ $shards =~ ^[1-9][0-9]*$ && $shard =~ ^[0-9]+$ ]] && (( shard < shards )) || { echo "bad BATCH_SHARD/BATCH_SHARDS" >&2; exit 2; }
@@ -151,7 +153,9 @@ case "${1:-}" in
         # alone, ran into the step's limit; the job was killed unreported and the next run waited for it)
         rm -rf "$BC.$n"; rc=0
         after=${BATCH_DEADLINE_AFTER_LOOP:-4200}; [[ $after =~ ^[0-9]{1,6}$ ]] || after=4200
+        ot_begin batch
         BC="$BC.$n" BATCH_DEFER=1 BATCH_PR_DEADLINE=$(( end + 10#$after )) bash "$0" "$n" || rc=$?
+        ot_end batch "pr=$n" "exit=$rc"
         if (( rc == 10 )); then group+=("$n"); (( group_since )) || group_since=$(date +%s); fi   # checked: lands with the group
         if (( ${#group[@]} >= ${BATCH_GROUP_MAX:-8} )) || { (( ${#group[@]} )) && (( $(date +%s) - group_since >= ${BATCH_GROUP_WAIT:-300} )); }; then
           land_group
@@ -176,7 +180,7 @@ case "${1:-}" in
       if [[ -n $tried_tip ]] && git -C "$WS" merge-base --is-ancestor "$tried_tip" "$live"; then merged=1; break; fi
       w=$(gap_wait_for "$live")
       if (( w > 0 && gap_waits < 40 )); then
-        echo "$(date -u +%H:%M:%S) push gap: the group lands in ${w}s" >&2; gap_waits=$(( gap_waits + 1 )); attempts=$(( attempts - 1 )); sleep "$w"; continue
+        echo "$(date -u +%H:%M:%S) push gap: the group lands in ${w}s" >&2; gap_waits=$(( gap_waits + 1 )); attempts=$(( attempts - 1 )); ot_begin push_gap; sleep "$w"; ot_end push_gap; continue
       fi
       tip=$live; members=(); chainf="$BC.group.paths"; : > "$chainf"
       for n in "$@"; do
@@ -187,10 +191,12 @@ case "${1:-}" in
       tried_tip=$tip
       auth=()
       [[ -n ${GH_TOKEN:-} ]] && auth=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)")
+      ot_begin push
       if out=$(timeout -k 5 150 git -C "$WS" "${auth[@]}" push -q origin "$tip:refs/heads/main" 2>&1) ||
          [[ $(timeout 15 git -C "$WS" ls-remote --refs origin refs/heads/main 2>/dev/null | cut -f1) == "$tip" ]]; then
-        merged=1; break
+        ot_end push ok=1 "batches=${#members[@]}" "try=$attempts"; merged=1; break
       fi
+      ot_end push ok=0 "batches=${#members[@]}" "try=$attempts"
       echo "$(date -u +%H:%M:%S) group push $attempts refused: $(printf '%s' "$out" | grep -E 'rejected|error|remote:' | head -2 | tr '\n' ' ' | cut -c1-200)" >&2
       if printf '%s' "$out" | grep -qiE 'fetch first|non-fast-forward|cannot lock ref|incorrect old value|failed to update ref'; then
         sleep $(( 1 + RANDOM % 3 ))   # another push landed first: again at once on the new main
@@ -417,6 +423,9 @@ log_times() {  # $1 index
   t=$(grep -a '^check tail: ' "$BC/check.$1.log" 2>/dev/null | tail -n 1)
   [[ -z $t ]] || log "${PATHS[$1]} tail: ${t#check tail: }"
 }
+# timing (tools/oma_timing.sh, when the job turned it on): each file's check, alone or not, and its verdict
+ot_desc_check_file() { printf 'alone=%s verdict=%s' "$([[ ${3:-} == alone ]] && echo 1 || echo 0)" "$(jq -r '.verdict // "none"' "$BC/v.$1.json" 2> /dev/null || echo none)"; }
+ot_wrap check_file check_one
 # BATCH_PR_DEADLINE (epoch seconds; the loop passes its end plus BATCH_DEADLINE_AFTER_LOOP): no check is started that
 # could not end before it (BATCH_CHECK_MAX, 3600 s: tools/batch_check.sh's 3400 s limit and the rest), so the job
 # reports before the step's limit and the next run does not wait for it. A file not checked for that reason is a fault

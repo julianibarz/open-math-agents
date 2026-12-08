@@ -52,7 +52,7 @@ while (( $(date +%s) < end )); do
   if [[ $queued =~ ^[0-9]+$ ]] && (( queued < min_queued )); then
     (( low_since )) || low_since=$(date +%s)
     if (( $(date +%s) - low_since >= idle_exit * 60 )); then log "the queue has stayed under $min_queued receipts for ${idle_exit} minutes ($queued now): the lane stops"; why=short; break; fi
-    log "$queued receipts queued (under $min_queued): looking again in ${idle}s"; sleep "$idle"; continue
+    log "$queued receipts queued (under $min_queued): looking again in ${idle}s"; ot_begin lane_wait; sleep "$idle"; ot_end lane_wait why=short; continue
   fi
   low_since=0
   # the open batches, taken again when the list is older than SITE_LANE_LIST_MINUTES (10): the list every job shares
@@ -67,12 +67,14 @@ while (( $(date +%s) < end )); do
     else log "the open batches could not all be listed: the claim lists them itself"; fi
   fi
   claims=$(( claims + 1 ))
+  ot_begin site_claim   # (timing, tools/oma_timing.sh: the whole claim; its parts are site_batch.sh's own stages)
   rm -rf "$BC.site"; BC="$BC.site" SITE_DEADLINE=$(( end + after )) bash "$ROOT/tools/site_batch.sh" 2> "$BC.site.log"; src=$?
   cat "$BC.site.log" >&2
   # (the claim's own log lines only, whole lines: "HH:MM:SS <message>"; a file's or the checking server's text appears
   # inside other lines, never as one of these)
   n=$(grep -oxE '[0-9]{2}:[0-9]{2}:[0-9]{2} claim c[0-9]+: [0-9]+ files, [0-9]+ landed' "$BC.site.log" | tail -1 | awk '{ print $(NF-1) }')
   [[ $n =~ ^[0-9]+$ ]] && landed=$(( landed + n ))
+  ot_end site_claim "exit=$src" "landed=${n:-0}"
   if (( src == 5 )); then
     echo "::error title=Site queue halted::site_batch.sh: $(grep -m1 'receipt numbers are reused' "$BC.site.log" | cut -c1-300)"
     log "receipt numbers reused: the lane stops"; why=halted; break
@@ -85,14 +87,14 @@ while (( $(date +%s) < end )); do
   # in a row (then a pause: the queue's claimable head is all deferred for now)
   if (( src == 6 )); then
     empty=$(( empty + 1 )); (( empty < empty_max )) && continue
-    log "$empty claims in a row with nothing to check: again in ${idle}s"; empty=0; sleep "$idle"; continue
+    log "$empty claims in a row with nothing to check: again in ${idle}s"; empty=0; ot_begin lane_wait; sleep "$idle"; ot_end lane_wait why=empty; continue
   fi
   empty=0
   if grep -qxE "[0-9]{2}:[0-9]{2}:[0-9]{2} (the site is not live: nothing to take|the site's queue is empty|the run's deadline is too near for a claim's checks: nothing claimed|the checking server[^:]*: nothing claimed)" "$BC.site.log"; then
-    log "nothing to claim now: again in ${idle}s"; sleep "$idle"
+    log "nothing to claim now: again in ${idle}s"; ot_begin lane_wait; sleep "$idle"; ot_end lane_wait why=nothing
   elif (( src != 0 )); then
     (( src == 4 )) && { list_at=0; list_checked=0; }   # the open batches could not be read: listed again before the next claim
-    log "the claim failed (exit $src): again in ${err_wait}s"; sleep "$err_wait"
+    log "the claim failed (exit $src): again in ${err_wait}s"; ot_begin lane_wait; sleep "$err_wait"; ot_end lane_wait why=failed
   fi
 done
 log "$claims claims, $landed files landed"
