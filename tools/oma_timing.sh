@@ -2,13 +2,13 @@
 # the batch-pr jobs (waiting for a runner, setup, listing the open batches, a site claim and its parts, the checks, the
 # pushes to main) and every `gh` call the job makes are written, one short JSON line each, to the job's own file
 # ($OT_FILE, under $RUNNER_TEMP, never in the repository). At the job's end (tools/oma_timing.sh send, a step that always
-# runs and never fails) the file is sent in ONE request to the checking server (tools/leanfast.py timing: POST
+# runs and never fails) the file's summary is sent to the checking server (one POST; again once, newly signed, on a 401) (tools/leanfast.py timing: POST
 # /v1/timing, signed like every other request; LEANFAST_URL unset: nothing is sent), which keeps an hourly rollup (count,
 # p50, p95, max per stage) and the raw lines in a ring of fixed size, and the job's log gets a one-line summary.
 #
 # GitHub: the `gh` calls are timed by a wrapper put first on PATH (install), which runs the real `gh` with the same
-# arguments, input and output and exit status (its standard error is passed on when the call ends; a TERM, INT or HUP,
-# as from `timeout`, is passed to the real gh, and the call is still recorded) and notes the call's kind (the API path
+# arguments, input and output and exit status (its standard error passed on as it comes, on the very file descriptor the
+# caller gave, never reopened; a TERM, INT or HUP, as from `timeout`, is passed to the real gh, and the call is still recorded) and notes the call's kind (the API path
 # with numbers and names of files dropped: never a query, token or body), how long it took, its exit status and HTTP
 # status, and whether GitHub answered with a rate limit. `gh api rate_limit` is read at the job's start and end (GitHub
 # does not count it against the primary rate limits; 2 calls a job; OT_RATE=0: not read). Nothing else is read from
@@ -69,7 +69,7 @@ ot_begin() {  # NAME: the stage starts now (kept in this shell: ot_end NAME in t
 ot_end() {  # NAME [k=v ...]: the stage ends now (not begun in this shell: a zero-length stage, b = e)
   [[ -n ${OT_FILE:-} ]] || return 0
   local n=${1//[^A-Za-z0-9_]/_} v b e; shift; n=${n:0:48}
-  e=$(ot_ms); v="__ot_b_$n"; b=${!v:-}; [[ $b =~ ^[0-9]{13}$ ]] || b=$e; unset "$v" 2> /dev/null
+  e=$(ot_ms); v="__ot_b_$n"; b=${!v:-}; [[ $b =~ ^[0-9]{13}$ ]] && (( b <= e )) || b=$e; unset "$v" 2> /dev/null
   ot_put "{\"k\":\"stage\",\"s\":\"$n\",\"b\":$b,\"e\":$e$(ot_kv "$@")}"
 }
 ot_event() {  # NAME [k=v ...]: a point in time (b = e)
@@ -83,9 +83,10 @@ ot_call() {  # STAGE FUNC ARGS...: FUNC run with its arguments (output and statu
   local __ot_s=$1 __ot_f=$2 __ot_b __ot_rc __ot_d=""; shift 2
   [[ -n ${OT_FILE:-} ]] || { "$__ot_f" "$@"; return; }
   __ot_b=$(ot_ms); "$__ot_f" "$@"; __ot_rc=$?
+  local __ot_e; __ot_e=$(ot_ms); (( __ot_b <= __ot_e )) || __ot_b=$__ot_e
   if declare -F "ot_desc_$__ot_s" > /dev/null; then __ot_d=$("ot_desc_$__ot_s" "$@" 2> /dev/null) || __ot_d=""; fi
   local -a __ot_w=(); read -r -a __ot_w <<< "$__ot_d" || true
-  ot_put "{\"k\":\"stage\",\"s\":\"${__ot_s//[^A-Za-z0-9_]/_}\",\"b\":$__ot_b,\"e\":$(ot_ms)$(ot_kv "exit=$__ot_rc" "${__ot_w[@]}")}"
+  ot_put "{\"k\":\"stage\",\"s\":\"${__ot_s//[^A-Za-z0-9_]/_}\",\"b\":$__ot_b,\"e\":$__ot_e$(ot_kv "exit=$__ot_rc" "${__ot_w[@]}")}"
   return $__ot_rc
 }
 
@@ -99,18 +100,26 @@ real='@REAL@'
 ms() { local t=${EPOCHREALTIME:-}; t=${t//[!0-9]/}; if [[ $t =~ ^[0-9]{16}$ ]]; then printf '%s' "${t:0:13}"; else date +%s%3N; fi; }
 # gh's standard error goes on to ours as it comes (through a FIFO and tee); only its last 8 KB are kept, in a file next to
 # OT_FILE that is removed on exit, for the HTTP status and the rate-limit words
-d=${OT_FILE%/*}; tl="$d/gh-err.$$"; fifo="$d/gh-err.$$.p"
-mkfifo -- "$fifo" 2> /dev/null || exec "$real" "$@"
-trap 'rm -f -- "$tl" "$fifo"' EXIT
-{ tee /dev/fd/3 < "$fifo" | tail -c 8192 > "$tl"; } 3>&2 2> /dev/null & rd=$!
+# gh's standard error goes on to ours as it comes, through tee whose OUTPUT is our own fd 2 (inherited, never reopened:
+# a caller's log file is neither truncated nor rewritten) and whose one file is a pipe to tail, keeping its last 8 KB in
+# a file next to OT_FILE (removed on exit) for the HTTP status and the rate-limit words. Both ignore TERM, INT and HUP
+# (timeout signals the whole process group): they end when gh's standard error closes, so the tail is always written.
+d=${OT_FILE%/*}; tl="$d/gh-err.$$"
+trap 'rm -f -- "$tl" "$tl.t"' EXIT
+exec {ew}> >(trap '' TERM INT HUP; tee >(trap '' TERM INT HUP; tail -c 8192 > "$tl.t"; mv -f -- "$tl.t" "$tl") >&2 2> /dev/null) || exec "$real" "$@"
+rd=$!
 # the real gh as a child (standard input passed on; SIGINT back to its default, which bash sets to ignored in a background
-# child); a TERM, INT or HUP (timeout's) is passed on to it and the call is recorded with its status (143 ...) like any other
-di=(); env --default-signal=INT true 2> /dev/null && di=(env --default-signal=INT)
-t0=$(ms); "${di[@]}" "$real" "$@" 2> "$fifo" <&0 & pid=$!
-trap 'kill -TERM "$pid" 2> /dev/null' TERM; trap 'kill -INT "$pid" 2> /dev/null' INT; trap 'kill -HUP "$pid" 2> /dev/null' HUP
-wait "$pid"; rc=$?
-(( rc > 128 )) && kill -0 "$pid" 2> /dev/null && { wait "$pid"; rc=$?; }   # (a wait cut short by a passed-on signal)
-trap - TERM INT HUP; t1=$(ms); wait "$rd" 2> /dev/null
+# child: install wrote the env call below when this runner's env can do it); a TERM, INT or HUP is passed on to it, and
+# the wrapper waits again until gh itself has ended; the call is recorded with its status (143 ...) like any other
+di=(@DI@)
+t0=$(ms); "${di[@]}" "$real" "$@" 2>&$ew <&0 & pid=$!
+exec {ew}>&-
+sig=0
+trap 'sig=1; kill -TERM "$pid" 2> /dev/null' TERM; trap 'sig=1; kill -INT "$pid" 2> /dev/null' INT; trap 'sig=1; kill -HUP "$pid" 2> /dev/null' HUP
+while :; do sig=0; wait "$pid"; rc=$?; (( sig )) || break; done
+trap - TERM INT HUP; t1=$(ms)
+# (tee ends when gh's standard error closes; then tail writes its file: at most 2 s for both)
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [[ -e $tl ]] && ! kill -0 "$rd" 2> /dev/null && break; sleep 0.1; done
 # the call's kind: "api" and its path (no query; numbers and hashes -> N, owner/repository -> X, a file name -> F, at most
 # 7 parts), else gh's first two words ("run list", "workflow run", "pr view")
 kind=""; skip=0; api=0; path=""
@@ -167,7 +176,8 @@ ot_install() {  # $1 the job's name; the job's environment gets OT_FILE (and PAT
   export OT_FILE="$dir/lines.jsonl"; : > "$OT_FILE" || return 0
   real=$(type -P gh 2>/dev/null || true)
   if [[ -n $real && $real != "$dir/bin/gh" ]]; then
-    ot_wrapper | sed "s|@REAL@|${real//|/}|" > "$dir/bin/gh" && chmod +x "$dir/bin/gh" && printf '%s\n' "$dir/bin" >> "$GITHUB_PATH"
+    local di=""; env --default-signal=INT true 2> /dev/null && di="env --default-signal=INT"   # (probed once, here)
+    ot_wrapper | sed -e "s|@REAL@|${real//|/}|" -e "s|@DI@|$di|" > "$dir/bin/gh" && chmod +x "$dir/bin/gh" && printf '%s\n' "$dir/bin" >> "$GITHUB_PATH"
     printf 'OT_REAL_GH=%s\n' "$real" >> "$GITHUB_ENV"; export OT_REAL_GH=$real
   fi
   printf 'OT_FILE=%s\n' "$OT_FILE" >> "$GITHUB_ENV"
@@ -222,7 +232,7 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
           # a workflow step's stage: begin and end are in different processes, so the start is kept under the job's file
           if [[ $w == begin ]]; then [[ -n ${OT_FILE:-} ]] && ot_ms > "$OT_FILE.step.${n//[^A-Za-z0-9_]/_}" 2>/dev/null
           elif [[ $w == end && -n ${OT_FILE:-} && -f $OT_FILE.step.${n//[^A-Za-z0-9_]/_} ]]; then   # (never begun: no line)
-            f="$OT_FILE.step.${n//[^A-Za-z0-9_]/_}"; b=$(cat -- "$f" 2>/dev/null); rm -f -- "$f"; e=$(ot_ms); [[ $b =~ ^[0-9]{13}$ ]] || b=$e
+            f="$OT_FILE.step.${n//[^A-Za-z0-9_]/_}"; b=$(cat -- "$f" 2>/dev/null); rm -f -- "$f"; e=$(ot_ms); [[ $b =~ ^[0-9]{13}$ ]] && (( b <= e )) || b=$e
             ot_put "{\"k\":\"stage\",\"s\":\"${n//[^A-Za-z0-9_]/_}\",\"b\":$b,\"e\":$e$(ot_kv "$@")}"
           fi ;;
     send) ot_send ;;

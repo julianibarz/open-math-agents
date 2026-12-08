@@ -12,6 +12,7 @@ case "$*" in
   "api rate_limit") echo '{"resources":{"core":{"used":5,"remaining":995,"reset":1},"search":{"used":1,"remaining":29,"reset":2}}}'; exit 0 ;;
   sleep*) exec sleep 31.7 ;;
   errslow) echo "early line" >&2; sleep 1; exit 0 ;;
+  slowfail) echo "gh: You have exceeded a secondary rate limit (HTTP 403)" >&2; exec sleep 31.7 ;;
   *fail*) echo "gh: You have exceeded a secondary rate limit (HTTP 403)" >&2; exit 1 ;;
 esac
 echo "args: $*"; [[ ${1:-} == stdin ]] && cat; exit 0
@@ -42,6 +43,15 @@ s=$(OT_FILE="" bash -c 'source "$1/tools/oma_timing.sh"; ot_begin x; ot_end x; e
 # standard error as it comes, before the call ends; no file left behind
 (gh errslow 2> "$T/early" > /dev/null &) ; sleep 0.6; grep -q "early line" "$T/early" && ok "wrapper: standard error streamed" || bad "stderr not streamed: $(cat "$T/early")"
 sleep 1.5; ! ls "${F%/*}"/gh-err.* > /dev/null 2>&1 && ok "wrapper: no file left" || bad "left: $(ls "${F%/*}")"
+# a caller's standard error that is a regular file (site_batch.sh 2> "$BC.site.log"): appended to, never truncated
+{ echo before >&2; gh fail/z > /dev/null; echo after >&2; } 2> "$T/log"
+[[ $(head -n 1 "$T/log") == before && $(tail -n 1 "$T/log") == after ]] && ! tr -d '\000' < "$T/log" | cmp -s - "$T/log" && bad "NUL in the log" || true
+[[ $(head -n 1 "$T/log") == before && $(tail -n 1 "$T/log") == after && $(grep -c "secondary rate limit" "$T/log") == 1 ]] && ! grep -qaP '\x00' "$T/log" &&
+  ok "wrapper: a caller's log file kept whole" || bad "log: $(od -c "$T/log" | head -5)"
+# timeout signals the whole process group: the call's HTTP status and rate limit are still recorded
+timeout -s TERM 1 gh slowfail > /dev/null 2>&1; sleep 0.3
+jq -se 'map(select(.k == "gh" and .c == "slowfail")) | .[0] | .rc == 143 and .http == 403 and .lim == 2' "$F" > /dev/null && ok "wrapper: timeout, status and limit kept" || bad "timeout line: $(grep slowfail "$F")"
+pkill -f "sleep 31.7" 2> /dev/null || true
 # ot_call: output, status and globals unchanged (the function runs in this shell); ot_desc_<stage> adds k=v words
 work() { echo "out $1"; G1=set; return "$2"; }
 ot_desc_work() { printf 'arg=%s' "$1"; }
@@ -63,6 +73,13 @@ n0=$(wc -l < "$F"); OT_MAX_BYTES=10 gh api x > /dev/null; OT_MAX_BYTES=10 ot_eve
 rm -f "$F.cut"; n0=$(wc -l < "$F"); OT_HARD_BYTES=10 ot_event later; OT_HARD_BYTES=10 gh api fail/y > /dev/null 2>&1
 [[ $(wc -l < "$F") == "$n0" && -f $F.cut ]] && ok "hard cap: nothing written, marked cut" || bad "hard cap"
 unset LEANFAST_URL; sum=$(bash "$ROOT/tools/oma_timing.sh" send 2>&1)
-[[ $sum == *"timing: "*"claim 1x"*"(cut at the size cap)"*"gh: 10 calls"*"3 failed, 1 rate-limited"* && $sum == *"not sent"* ]] && ok "send: summary" || bad "send: $sum"
-jq -e '.truncated == 1 and .job.job == "shard-3" and (.gh_slow | length) == 3 and (.rate | length) == 2 and (.stages | length) >= 4' "$F.send.json" > /dev/null && ok "send: body" || bad "body: $(cat "$F.send.json")"
+[[ $sum == *"timing: "*"claim 1x"*"(cut at the size cap)"*"gh: 12 calls"*"5 failed, 3 rate-limited"* && $sum == *"not sent"* ]] && ok "send: summary" || bad "send: $sum"
+jq -e '.truncated == 1 and .job.job == "shard-3" and (.gh_slow | length) == 5 and (.rate | length) == 2 and (.stages | length) >= 4' "$F.send.json" > /dev/null && ok "send: body" || bad "body: $(cat "$F.send.json")"
+# over 4,000 stage lines: every name keeps its latest lines in proportion (at least 50), the count dropped reported
+G="$T/many.jsonl"; : > "$G"
+{ for i in $(seq 1 6000); do echo "{\"k\":\"stage\",\"s\":\"check_file\",\"b\":$((1796000000000 + i)),\"e\":$((1796000000000 + i))}"; done
+  echo '{"k":"stage","s":"main_clone","b":1796000000000,"e":1796000300000}'; } > "$G"
+OT_FILE=$G OT_RATE=0 bash "$ROOT/tools/oma_timing.sh" send > /dev/null 2>&1
+jq -e '(.stages | map(select(.s == "main_clone")) | length) == 1 and (.stages | length) <= 4051 and .dropped > 1900 and .truncated == 2' "$G.send.json" > /dev/null &&
+  ok "send: stages sampled, a rare stage kept" || bad "sampling: $(jq -c '{n: (.stages | length), dropped, truncated}' "$G.send.json")"
 exit $fail
