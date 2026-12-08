@@ -119,7 +119,8 @@ trap 'sig=1; kill -TERM "$pid" 2> /dev/null' TERM; trap 'sig=1; kill -INT "$pid"
 while :; do sig=0; wait "$pid"; rc=$?; (( sig )) || break; done
 trap - TERM INT HUP; t1=$(ms)
 # (the pipeline ends when gh's standard error closes: reaped here, no polling)
-wait "$rd" 2> /dev/null || { for _ in $(seq 1 200); do kill -0 "$rd" 2> /dev/null || break; sleep 0.01; done; }
+# (127 = not a child of this shell here: then wait for it by polling, at most 2 s)
+wait "$rd" 2> /dev/null; (( $? == 127 )) && for (( i = 0; i < 200; i++ )); do kill -0 "$rd" 2> /dev/null || break; sleep 0.01; done
 # the call's kind: "api" and its path (no query; numbers and hashes -> N, owner/repository -> X, a file name -> F, at most
 # 7 parts), else gh's first two words ("run list", "workflow run", "pr view")
 kind=""; skip=0; api=0; path=""
@@ -209,7 +210,7 @@ ot_send() {  # the summary in the job's log, and the one request; always exits 0
     # every stage: its count, total, longest and a histogram of its durations (ms <= each edge of $E, then over), from ALL its
     # lines, before any sampling: the collector reads these (the kept lines are examples)
     | [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000, 500000, 1000000, 2000000, 5000000] as $E
-    | ($all | group_by(.s) | map((map(.e - .b | if . < 0 then 0 else . end)) as $d
+    | ($all | group_by(.s) | map((map([0, .e - .b] | max)) as $d
         | {s: .[0].s, n: ($d | length), ms: ($d | add), max: ($d | max),
            h: (reduce $d[] as $x ([range(0; ($E | length) + 1) | 0]; .[[$E[] | select(. < $x)] | length] += 1))})) as $stats
     | {v: 1, sent: $now, truncated: ($cut + (if ($kept | length) < $n then 2 else 0 end)), dropped: ($n - ($kept | length)),

@@ -56,6 +56,7 @@ if (( $(id -u) != 0 )); then
   mkdir -p "$T/ro"; cp "$F" "$T/ro/f"; chmod 555 "$T/ro"
   { echo before >&2; OT_FILE="$T/ro/f" gh fail/w > /dev/null; echo after >&2; } 2> "$T/log2"
   [[ $(cat "$T/log2") == $'before\ngh: You have exceeded a secondary rate limit (HTTP 403)\nafter' ]] && ok "wrapper: tail unwritable, stderr whole" || bad "ro: $(cat "$T/log2")"
+  jq -se 'map(select(.k == "gh" and .c == "fail/w")) | length == 1' "$T/ro/f" > /dev/null && ok "wrapper: tail unwritable, call recorded" || bad "ro line: $(grep fail/w "$T/ro/f")"
   chmod 755 "$T/ro"
 fi
 # timeout signals the whole process group: the call's HTTP status and rate limit are still recorded
@@ -87,9 +88,9 @@ unset LEANFAST_URL; sum=$(bash "$ROOT/tools/oma_timing.sh" send 2>&1)
 jq -e '.truncated == 1 and .job.job == "shard-3" and (.gh_slow | length) == 5 and (.rate | length) == 2 and (.stages | length) >= 4' "$F.send.json" > /dev/null && ok "send: body" || bad "body: $(cat "$F.send.json")"
 # over 4,000 stage lines: every name keeps its latest lines in proportion (at least 50), the count dropped reported
 G="$T/many.jsonl"; : > "$G"
-{ for i in $(seq 1 6000); do echo "{\"k\":\"stage\",\"s\":\"check_file\",\"b\":$((1796000000000 + i)),\"e\":$((1796000000000 + i))}"; done
+{ for i in $(seq 1 6000); do d=100; (( i <= 2000 )) && d=2000; echo "{\"k\":\"stage\",\"s\":\"check_file\",\"b\":$((1796000000000 + i)),\"e\":$((1796000000000 + i + d))}"; done
   echo '{"k":"stage","s":"main_clone","b":1796000000000,"e":1796000300000}'; } > "$G"
 OT_FILE=$G OT_RATE=0 bash "$ROOT/tools/oma_timing.sh" send > /dev/null 2>&1
-jq -e '(.stage_stats | map(select(.s == "check_file"))[0] | .n == 6000 and (.h | add) == 6000) and (.stages | map(select(.s == "main_clone")) | length) == 1 and (.stages | length) <= 4051 and .dropped > 1900 and .truncated == 2' "$G.send.json" > /dev/null &&
+jq -e '(.stage_stats | map(select(.s == "check_file"))[0] | .n == 6000 and (.h | add) == 6000 and .ms == 4400000 and .max == 2000 and .h[7] == 2000 and .h[3] == 4000) and (.stages | map(select(.s == "main_clone")) | length) == 1 and (.stages | length) <= 4051 and .dropped > 1900 and .truncated == 2' "$G.send.json" > /dev/null &&
   ok "send: stages sampled, a rare stage kept" || bad "sampling: $(jq -c '{n: (.stages | length), dropped, truncated}' "$G.send.json")"
 exit $fail
