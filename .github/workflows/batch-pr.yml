@@ -118,6 +118,7 @@ jobs:
           KEYS: ${{ secrets.LEANFAST_KEY_ID != '' && secrets.LEANFAST_SECRET != '' && '1' || '' }}
           CHECKS_HERE: ${{ (inputs.pr || inputs.dry_run) && '1' || '' }}
         run: |
+          date +%s%3N > "$RUNNER_TEMP/ot-job-start" 2> /dev/null || true   # (timing, tools/oma_timing.sh: the job's start)
           oma=0; [[ ${OMA_NO_LOCAL_CHECKS:-0} == 0 ]] || oma=1   # (the runner's own environment; anything but 0 or unset: on)
           # (the variable as the switches: anything but empty or 0 turns it on, true and yes included; an unknown kind of
           # runner: on)
@@ -186,7 +187,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           OT_QUEUED_AT: ${{ inputs.queued_at || '' }}
           OT_JOB: batch-${{ matrix.shard }}
-        run: bash tools/oma_timing.sh install "$OT_JOB"
+        run: '[[ -f tools/oma_timing.sh ]] || exit 0; bash tools/oma_timing.sh install "$OT_JOB"'
       # The work directory. With SITE_NO_LOCAL_LEAN on (no Lean on this runner) nothing more: no sudo, apt, sysctl or
       # sandbox, which only a Lean check needs (/mnt/oma must then be writable by the runner's user, as on the rented
       # boxes); else the sandbox Lean runs in (bubblewrap), as before.
@@ -555,7 +556,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           OT_QUEUED_AT: ${{ inputs.queued_at || '' }}
           OT_JOB: claim-${{ inputs.lane }}
-        run: bash tools/oma_timing.sh install "$OT_JOB"
+        run: '[[ -f tools/oma_timing.sh ]] || exit 0; bash tools/oma_timing.sh install "$OT_JOB"'
       - name: Main with history, for the rules
         run: |
           bash tools/oma_timing.sh mark main_clone begin || true
@@ -607,13 +608,13 @@ jobs:
           path: ${{ runner.temp }}/split/claim.json
           if-no-files-found: error
           retention-days: 3
-      # (the work, on the rented runner: rented-lane.yml on the branch rented-lane, its inputs set here and nowhere else;
-      # a dispatch tried again after an error may make two runs of one correlation id: the land job then uses neither)
       - name: Timing, the claim's end
         if: ${{ always() }}
         continue-on-error: true
         timeout-minutes: 1
         run: '[[ -f tools/oma_timing.sh ]] || exit 0; bash tools/oma_timing.sh mark work end'
+      # (the work, on the rented runner: rented-lane.yml on the branch rented-lane, its inputs set here and nowhere else;
+      # a dispatch tried again after an error may make two runs of one correlation id: the land job then uses neither)
       - name: The work run (rented-lane.yml, on the rented runner)
         if: ${{ steps.claim.outputs.work == '1' }}
         env:

@@ -110,7 +110,8 @@ case "${1:-}" in
           BATCH_MAP_SECONDS=${SITE_PASS_MAP_SECONDS:-60} BATCH_MAP_DIFF_SECONDS=${SITE_PASS_MAP_DIFF_SECONDS:-60} \
           bash "$ROOT/tools/site_batch.sh" 2> "$BC.site.log"; src=$?
         grep -qxE '[0-9]{2}:[0-9]{2}:[0-9]{2} claim c[0-9]+: [0-9]+ files, [1-9][0-9]* landed' "$BC.site.log" 2>/dev/null && did=1   # (its own line)
-        ot_end site_claim "exit=$src" "landed=$(grep -oxE '[0-9]{2}:[0-9]{2}:[0-9]{2} claim c[0-9]+: [0-9]+ files, [0-9]+ landed' "$BC.site.log" 2> /dev/null | tail -n 1 | awk '{ print $(NF-1) }')"
+        ot_n=$(grep -oxE '[0-9]{2}:[0-9]{2}:[0-9]{2} claim c[0-9]+: [0-9]+ files, [0-9]+ landed' "$BC.site.log" 2> /dev/null | tail -n 1 | awk '{ print $(NF-1) }')
+        ot_end site_claim "exit=$src" "landed=${ot_n:-0}"
         cat "$BC.site.log" >&2
         # receipt numbers reused (the site's database restored, docs/site-submissions.md): every claim stops there until
         # it is put right, so say it where the owner sees it (an annotation on the run), not only in the log
@@ -413,7 +414,7 @@ check_one() {  # $1 index, $2 phase tip, $3 "alone" (the runner runs it alone: C
   ot_begin check_file   # (timing, tools/oma_timing.sh: this check, alone or not, and its verdict)
   tree=$(with_files "$tip" "$i") &&
     commit=$("${G[@]}" -c user.name=batch -c user.email=batch@localhost commit-tree "$tree" -p "$tip" \
-      -m "batch #$PR: ${PATHS[$i]}") || { echo '{"verdict":"fault","reason":"could not build the check commit"}' > "$BC/v.$i.json"; return; }
+      -m "batch #$PR: ${PATHS[$i]}") || { echo '{"verdict":"fault","reason":"could not build the check commit"}' > "$BC/v.$i.json"; ot_end check_file verdict=no_commit; return; }
   out=$(BC="$BC" WS="$WS" CHECK_MEM="$mem" bash "$CHECK" commit "$BC/w.$i" "$PR" "$commit" 2> "$BC/check.$i.log" | tail -n 1)
   [[ -n $out ]] || out='{"verdict":"fault","reason":"the checker printed no verdict"}'
   printf '%s\n' "$out" > "$BC/v.$i.json"
@@ -633,7 +634,7 @@ if (( accepted_any && ! DRY_RUN && ! CREDIT_ONLY && ! SAVED )); then
     gap_wait=$(gap_wait_for "$LIVE")
     if (( gap_wait > 0 && ${gap_waits:-0} < 40 )); then
       log "push gap: landing in ${gap_wait}s"; gap_waits=$(( ${gap_waits:-0} + 1 )); try=$(( try - 1 ))
-      sleep "$gap_wait"; continue
+      ot_begin push_gap; sleep "$gap_wait"; ot_end push_gap; continue
     fi
     plan_landing "$LIVE"
     if (( FLAGS_UNKNOWN )); then

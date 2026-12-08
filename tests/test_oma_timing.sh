@@ -11,12 +11,13 @@ mkdir -p "$T/real"; cat > "$T/real/gh" <<'G'
 case "$*" in
   "api rate_limit") echo '{"resources":{"core":{"used":5,"remaining":995,"reset":1},"search":{"used":1,"remaining":29,"reset":2}}}'; exit 0 ;;
   sleep*) exec sleep 31.7 ;;
+  errslow) echo "early line" >&2; sleep 1; exit 0 ;;
   *fail*) echo "gh: You have exceeded a secondary rate limit (HTTP 403)" >&2; exit 1 ;;
 esac
 echo "args: $*"; [[ ${1:-} == stdin ]] && cat; exit 0
 G
 chmod +x "$T/real/gh"
-export RUNNER_TEMP="$T/rt" GITHUB_ENV="$T/env" GITHUB_PATH="$T/path" GITHUB_RUN_ID=77 GITHUB_RUN_ATTEMPT=1 GITHUB_EVENT_NAME=workflow_dispatch OT_QUEUED_AT=1765200000
+export RUNNER_TEMP="$T/rt" GITHUB_ENV="$T/env" GITHUB_PATH="$T/path" GITHUB_RUN_ID=77 GITHUB_RUN_ATTEMPT=1 GITHUB_EVENT_NAME=workflow_dispatch OT_QUEUED_AT=1765200000 GH_TOKEN=dummy OT_RATE=1
 mkdir -p "$RUNNER_TEMP"; : > "$GITHUB_ENV"; : > "$GITHUB_PATH"
 PATH="$T/real:$PATH" bash "$ROOT/tools/oma_timing.sh" install shard-3 2> /dev/null
 F=$(sed -n 's/^OT_FILE=//p' "$GITHUB_ENV"); W=$(cat "$GITHUB_PATH")
@@ -29,8 +30,8 @@ out=$(gh api repos/a/b/pulls/123/files?per_page=100 --jq .x); rc=$?
 out=$(printf 'hello\n' | gh stdin x); [[ $out == $'args: stdin x\nhello' ]] && ok "wrapper: standard input" || bad "stdin: $out"
 err=$(gh api -X POST repos/a/b/fail 2>&1 > /dev/null); rc=$?
 [[ $rc == 1 && $err == *"secondary rate limit"* ]] && ok "wrapper: exit status and standard error" || bad "fail: $rc $err"
-gh run list -R a/b -w batch-pr.yml > /dev/null
-jq -se 'map(select(.k == "gh")) | map(.c) == ["api repos/X/X/pulls/N/files", "stdin x", "api repos/X/X/fail", "run list"]' "$F" > /dev/null && ok "kinds" || bad "kinds: $(jq -c 'select(.k == "gh") | .c' "$F")"
+gh run list -R a/b -w batch-pr.yml > /dev/null; gh api repos/a/b/commits/0123456789abcdef0123456789abcdef01234567/status > /dev/null; gh api > /dev/null
+jq -se 'map(select(.k == "gh")) | map(.c) == ["api repos/X/X/pulls/N/files", "stdin x", "api repos/X/X/fail", "run list", "api repos/X/X/commits/N/status", "api"]' "$F" > /dev/null && ok "kinds" || bad "kinds: $(jq -c 'select(.k == "gh") | .c' "$F")"
 jq -se 'map(select(.k == "gh" and .c == "api repos/X/X/fail")) | .[0] | .rc == 1 and .http == 403 and .lim == 2' "$F" > /dev/null && ok "failure: http and limit" || bad "failure line"
 source "$ROOT/tools/oma_timing.sh"
 ot_begin claim; ot_end claim n=12 exit=0 why='a b"c' s=x b=1; ot_event listed n=7974
@@ -38,6 +39,9 @@ jq -se 'map(select(.k == "stage" and .s == "claim")) | .[0] | .n == 12 and .exit
 bash "$ROOT/tools/oma_timing.sh" mark setup begin; sleep 0.05; bash "$ROOT/tools/oma_timing.sh" mark setup end ok=1
 jq -se 'map(select(.k == "stage" and .s == "setup")) | .[0] | .e - .b >= 40' "$F" > /dev/null && ok "mark across processes" || bad "mark"
 s=$(OT_FILE="" bash -c 'source "$1/tools/oma_timing.sh"; ot_begin x; ot_end x; echo done' _ "$ROOT"); [[ $s == done ]] && ok "off without OT_FILE" || bad "off"
+# standard error as it comes, before the call ends; no file left behind
+(gh errslow 2> "$T/early" > /dev/null &) ; sleep 0.6; grep -q "early line" "$T/early" && ok "wrapper: standard error streamed" || bad "stderr not streamed: $(cat "$T/early")"
+sleep 1.5; ! ls "${F%/*}"/gh-err.* > /dev/null 2>&1 && ok "wrapper: no file left" || bad "left: $(ls "${F%/*}")"
 # ot_call: output, status and globals unchanged (the function runs in this shell); ot_desc_<stage> adds k=v words
 work() { echo "out $1"; G1=set; return "$2"; }
 ot_desc_work() { printf 'arg=%s' "$1"; }
@@ -50,12 +54,15 @@ o=$(OT_FILE="" ot_call work work d 4); rc=$?; [[ $o == "out d" && $rc == 4 ]] &&
 t0=$(date +%s); timeout -s TERM 1 gh sleep > /dev/null 2>&1; rc=$?; t1=$(date +%s)
 sleep 0.3; [[ $rc == 124 ]] && (( t1 - t0 < 5 )) && ! pgrep -f "sleep 31.7" > /dev/null && ok "wrapper: TERM passed on" || bad "TERM: $rc $((t1 - t0)) s"
 jq -se 'map(select(.k == "gh" and .c == "sleep")) | length == 1' "$F" > /dev/null && ok "wrapper: TERM, call recorded" || bad "TERM line"
+# (as from a foreground caller: SIGINT not ignored)
+env --default-signal=INT gh sleep > /dev/null 2>&1 & wp=$!; sleep 0.5; kill -INT "$wp"; t0=$(date +%s); wait "$wp"; rc=$?; sleep 0.3
+[[ $rc == 130 ]] && (( $(date +%s) - t0 < 5 )) && ! pgrep -f "sleep 31.7" > /dev/null && ok "wrapper: INT passed on" || { bad "INT: $rc"; pkill -f "sleep 31.7"; }
 # caps: past the soft cap a stage line is kept and an ordinary gh call dropped; past the hard cap nothing is written
 n0=$(wc -l < "$F"); OT_MAX_BYTES=10 gh api x > /dev/null; OT_MAX_BYTES=10 ot_event late
 [[ $(wc -l < "$F") == $((n0 + 1)) ]] && tail -n 1 "$F" | grep -q '"s":"late"' && ok "cap: stage kept, gh dropped" || bad "cap"
-n0=$(wc -l < "$F"); OT_HARD_BYTES=10 ot_event later; OT_HARD_BYTES=10 gh api fail/y > /dev/null 2>&1
+rm -f "$F.cut"; n0=$(wc -l < "$F"); OT_HARD_BYTES=10 ot_event later; OT_HARD_BYTES=10 gh api fail/y > /dev/null 2>&1
 [[ $(wc -l < "$F") == "$n0" && -f $F.cut ]] && ok "hard cap: nothing written, marked cut" || bad "hard cap"
 unset LEANFAST_URL; sum=$(bash "$ROOT/tools/oma_timing.sh" send 2>&1)
-[[ $sum == *"timing: "*"claim 1x"*"(cut at the size cap)"*"gh: 6 calls"*"2 failed, 1 rate-limited"* && $sum == *"not sent"* ]] && ok "send: summary" || bad "send: $sum"
-jq -e '.truncated == 1 and .job.job == "shard-3" and (.gh_slow | length) == 2 and (.rate | length) == 2 and (.stages | length) >= 4' "$F.send.json" > /dev/null && ok "send: body" || bad "body: $(cat "$F.send.json")"
+[[ $sum == *"timing: "*"claim 1x"*"(cut at the size cap)"*"gh: 10 calls"*"3 failed, 1 rate-limited"* && $sum == *"not sent"* ]] && ok "send: summary" || bad "send: $sum"
+jq -e '.truncated == 1 and .job.job == "shard-3" and (.gh_slow | length) == 3 and (.rate | length) == 2 and (.stages | length) >= 4' "$F.send.json" > /dev/null && ok "send: body" || bad "body: $(cat "$F.send.json")"
 exit $fail

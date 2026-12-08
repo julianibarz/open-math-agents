@@ -1190,7 +1190,7 @@ done < <(jq -c '.files[]' <<< "$ans")
 log "claim $CLAIM: $N files (receipts ${SEQ[0]}..${SEQ[N-1]})"
 # timing (tools/oma_timing.sh): how long this claim's receipts waited in the site's queue (received to claimed), median and
 # longest, in seconds
-if [[ -n ${OT_FILE:-} && -z $SPLIT ]]; then   # (a lane's claim here: SITE_SPLIT's are timed by their own jobs' stages)
+if [[ -n ${OT_FILE:-} && ( -z $SPLIT || $SPLIT == claim ) ]]; then   # (a lane's claim, or the split lane's claim job)
   ot_waits=$(now=$(date +%s); for t in "${AT[@]}"; do (( t > 0 )) && echo $(( now - t )); done | sort -n | awk '{ w[NR] = $1 } END { if (NR) print w[int((NR + 1) / 2)], w[NR]; else print 0, 0 }')
   ot_event claim_files "files=$N" "wait_p50=${ot_waits% *}" "wait_max=${ot_waits#* }" "remote=${REMOTE:-0}"
 fi
@@ -1556,7 +1556,7 @@ check_one() {  # $1 index, $2 phase tip, $3 "alone" (the runner runs it alone: C
   ot_begin check_file   # (timing, tools/oma_timing.sh: this check, alone or not, and its verdict)
   tree=$(with_files "$tip" "$i") &&
     commit=$("${G[@]}" -c user.name=batch -c user.email=batch@localhost commit-tree "$tree" -p "$tip" -m "site receipt ${SEQ[$i]}: ${PATHS[$i]}") ||
-    { echo '{"verdict":"fault","reason":"could not build the check commit"}' > "$BC/v.$i.json"; return; }
+    { echo '{"verdict":"fault","reason":"could not build the check commit"}' > "$BC/v.$i.json"; ot_end check_file verdict=no_commit; return; }
   out=$(BC="$BC" WS="$WS" CHECK_MEM="$mem" bash "$CHECK" commit "$BC/w.$i" "${SEQ[$i]}" "$commit" 2> "$BC/check.$i.log" | tail -n 1)
   [[ -n $out ]] || out='{"verdict":"fault","reason":"the checker printed no verdict"}'
   printf '%s\n' "$out" > "$BC/v.$i.json"; rm -rf "$BC/w.$i"
@@ -2029,7 +2029,7 @@ if (( has_accepted )); then
     w=$(gap_wait_for "$LIVE")
     if (( w > 0 && gap_waits < 40 )); then
       if (( land_until > 0 && $(date +%s) + w >= land_until )); then log "wave: the push gap (${w}s) runs into the time kept for the checks here: the rest lands after them"; return 0; fi
-      log "push gap: landing in ${w}s"; gap_waits=$(( gap_waits + 1 )); sleep "$w"; continue
+      log "push gap: landing in ${w}s"; gap_waits=$(( gap_waits + 1 )); ot_begin push_gap; sleep "$w"; ot_end push_gap; continue
     fi
     # only what this claim still holds may land (a lapsed lease: another job may have it now)
     # (a renewal cut at land_until, queue_api 3, says nothing of the lease: the wave stops as at every cut step, and the

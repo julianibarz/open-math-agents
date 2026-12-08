@@ -797,7 +797,8 @@ r_poll() {
 }
 r_wave() {
   log "wave: landing $(r_unlanded) accepted files"
-  land_accepted; report_wave; defer_dependents; r_last_wave=$(date +%s); r_wave_unl=$(r_unlanded)
+  ot_call land land_accepted; ot_call report report_wave; defer_dependents;   # (ot_call: timing, tools/oma_timing.sh)
+  r_last_wave=$(date +%s); r_wave_unl=$(r_unlanded)
 }
 # r_nap: nothing in flight and files waiting (for room, a Retry-After): a pause until the next capacity call
 # (SITE_REMOTE_ROOM_SECONDS; a 429's Retry-After instead while one holds, longer or shorter: one pause, r_submit sends

@@ -16,7 +16,8 @@
 #
 # Size: a line is under 400 bytes. Past OT_MAX_BYTES (4 MB) only stage lines and the gh calls that failed, hit a limit or
 # took 2 s or more are written; past OT_HARD_BYTES (8 MB) nothing more is (the summary then says it was cut). send keeps
-# every stage line (the last 4,000), the failed, limited or slow gh calls (the last 300) and per-kind gh counts.
+# every stage line (over 4,000: each stage name its latest lines in proportion, at least 50, and the count dropped), the
+# failed, limited or slow gh calls (the last 300) and per-kind gh counts. truncated: 1 the file was cut, 2 stages sampled.
 #
 # Sourced (OT_FILE set by install, in the job's environment): ot_begin NAME / ot_end NAME [k=v ...] / ot_event NAME
 # [k=v ...] / ot_call STAGE FUNC ARGS... (FUNC run as before, then its stage line). No eval anywhere. Unset OT_FILE: every
@@ -24,11 +25,16 @@
 # lane's land and work jobs, which never turn timing on).
 # Values: k=v pairs (not k, s, b or e: the line's own), v cut to 120 characters of [A-Za-z0-9._:/@+-] (anything else becomes _); numbers stay numbers.
 #
-# Commands: bash tools/oma_timing.sh install JOB   (once, early: the file, the gh wrapper, the job's start)
+# Commands: bash tools/oma_timing.sh install JOB   (once, early: the file, the gh wrapper; the job's start from
+#                                                  $RUNNER_TEMP/ot-job-start, else now)
 #           bash tools/oma_timing.sh mark NAME begin|end [k=v ...]   (a workflow step's stage)
 #           bash tools/oma_timing.sh send           (the job's end: the summary and the one request)
 
-ot_ms() { local t; t=$(date +%s%3N 2>/dev/null) && [[ $t =~ ^[0-9]{13}$ ]] && printf '%s\n' "$t" || printf '%s000\n' "$(date +%s)"; }
+ot_ms() {  # epoch milliseconds (bash 5's EPOCHREALTIME: no fork; else date)
+  local t=${EPOCHREALTIME:-}; t=${t//[!0-9]/}
+  if [[ $t =~ ^[0-9]{16}$ ]]; then printf '%s\n' "${t:0:13}"; return; fi
+  t=$(date +%s%3N 2>/dev/null) && [[ $t =~ ^[0-9]{13}$ ]] && printf '%s\n' "$t" || printf '%s000\n' "$(date +%s)"
+}
 ot_kv() {  # k=v ... -> ,"k":v,... (k: [a-z0-9_]{1,24}; v: a number or a cleaned string)
   local a k v o=""
   for a in "$@"; do
@@ -43,7 +49,7 @@ ot_kv() {  # k=v ... -> ,"k":v,... (k: [a-z0-9_]{1,24}; v: a number or a cleaned
 }
 ot_room() {  # $1 1 for a line kept past the soft cap (a stage, a failed or slow call): 0 when it may be written
   local sz soft=4194304 hard=8388608
-  [[ ${OT_MAX_BYTES:-} =~ ^[0-9]{1,10}$ ]] && soft=$OT_MAX_BYTES; [[ ${OT_HARD_BYTES:-} =~ ^[0-9]{1,10}$ ]] && hard=$OT_HARD_BYTES
+  [[ ${OT_MAX_BYTES:-} =~ ^[0-9]{1,10}$ ]] && soft=$((10#$OT_MAX_BYTES)); [[ ${OT_HARD_BYTES:-} =~ ^[0-9]{1,10}$ ]] && hard=$((10#$OT_HARD_BYTES))
   sz=$(stat -c %s -- "$OT_FILE" 2>/dev/null || echo 0)
   if (( sz > hard || ( sz > soft && ! ${1:-0} ) )); then : > "$OT_FILE.cut" 2>/dev/null; return 1; fi
   return 0
@@ -90,48 +96,58 @@ ot_wrapper() {
 # tools/oma_timing.sh: times this call of gh and runs the real one unchanged
 real='@REAL@'
 [[ -n ${OT_FILE:-} && -w ${OT_FILE:-/nonexistent} ]] || exec "$real" "$@"
-err=$(mktemp 2>/dev/null) || exec "$real" "$@"
-# the real gh as a child (its standard input passed on explicitly); a TERM, INT or HUP (timeout's) is passed to it, the
-# wrapper waits for it to end, and the call is recorded with its status (143 ...) like any other
-t0=$(date +%s%3N); "$real" "$@" 2> "$err" <&0 & pid=$!
+ms() { local t=${EPOCHREALTIME:-}; t=${t//[!0-9]/}; if [[ $t =~ ^[0-9]{16}$ ]]; then printf '%s' "${t:0:13}"; else date +%s%3N; fi; }
+# gh's standard error goes on to ours as it comes (through a FIFO and tee); only its last 8 KB are kept, in a file next to
+# OT_FILE that is removed on exit, for the HTTP status and the rate-limit words
+d=${OT_FILE%/*}; tl="$d/gh-err.$$"; fifo="$d/gh-err.$$.p"
+mkfifo -- "$fifo" 2> /dev/null || exec "$real" "$@"
+trap 'rm -f -- "$tl" "$fifo"' EXIT
+{ tee /dev/fd/3 < "$fifo" | tail -c 8192 > "$tl"; } 3>&2 2> /dev/null & rd=$!
+# the real gh as a child (standard input passed on; SIGINT back to its default, which bash sets to ignored in a background
+# child); a TERM, INT or HUP (timeout's) is passed on to it and the call is recorded with its status (143 ...) like any other
+di=(); env --default-signal=INT true 2> /dev/null && di=(env --default-signal=INT)
+t0=$(ms); "${di[@]}" "$real" "$@" 2> "$fifo" <&0 & pid=$!
 trap 'kill -TERM "$pid" 2> /dev/null' TERM; trap 'kill -INT "$pid" 2> /dev/null' INT; trap 'kill -HUP "$pid" 2> /dev/null' HUP
-wait "$pid"; rc=$?; while kill -0 "$pid" 2> /dev/null; do wait "$pid"; rc=$?; done
-trap - TERM INT HUP; t1=$(date +%s%3N)
-[[ -s $err ]] && cat -- "$err" >&2
-# the call's kind: "api" and its path (no query; numbers and hashes -> N, owner/repository -> X, a file name -> F), else
-# gh's first two words ("run list", "workflow run", "pr view")
-kind=""; skip=0; api=0
+wait "$pid"; rc=$?
+(( rc > 128 )) && kill -0 "$pid" 2> /dev/null && { wait "$pid"; rc=$?; }   # (a wait cut short by a passed-on signal)
+trap - TERM INT HUP; t1=$(ms); wait "$rd" 2> /dev/null
+# the call's kind: "api" and its path (no query; numbers and hashes -> N, owner/repository -> X, a file name -> F, at most
+# 7 parts), else gh's first two words ("run list", "workflow run", "pr view")
+kind=""; skip=0; api=0; path=""
 for a in "$@"; do
   if (( skip )); then skip=0; continue; fi
   case $a in
     -X|--method|-f|-F|--field|--raw-field|-H|--header|-q|--jq|-t|--template|--input|--cache|-p|--preview|-R|--repo) skip=1; continue ;;
     -*) continue ;;
   esac
-  if (( api )); then kind+=" $a"; break; fi
-  kind+="${kind:+ }$a"; [[ $a == api && $kind == api ]] && { api=1; continue; }
+  if (( api )); then path=$a; break; fi
+  kind+="${kind:+ }$a"; [[ $kind == api ]] && { api=1; continue; }
   [[ $kind == *" "* ]] && break
 done
-if (( api )); then
-  p=${kind#api }; p=${p%%\?*}; p=${p#/}
-  kind="api $(printf '%s' "$p" | awk -F/ '{ o = ""; for (i = 1; i <= NF && i <= 7; i++) { s = $i
-    if ($1 == "repos" && (i == 2 || i == 3)) s = "X"; else if (s ~ /^[0-9]+$/ || s ~ /^[0-9a-f]{7,40}$/) s = "N"; else if (s ~ /[.]/) s = "F"
-    o = o (i > 1 ? "/" : "") s } print o }')"
+if (( api )) && [[ -n $path ]]; then
+  path=${path%%\?*}; path=${path#/}; IFS=/ read -r -a parts <<< "$path"; out=""; i=0
+  for x in "${parts[@]:0:7}"; do
+    if [[ ${parts[0]} == repos ]] && (( i == 1 || i == 2 )); then x=X
+    elif [[ $x =~ ^[0-9]+$ || $x =~ ^[0-9a-f]{7,40}$ ]]; then x=N
+    elif [[ $x == *.* ]]; then x=F; fi
+    out+="${out:+/}$x"; i=$(( i + 1 ))
+  done
+  kind="api $out"
 fi
 kind=${kind:0:80}; kind=${kind//[^A-Za-z0-9 ._\/-]/_}
 st=0; lim=0
-if [[ -s $err ]]; then
-  st=$(grep -aoE 'HTTP [0-9]{3}' -- "$err" | tail -n 1 | cut -c6-); [[ $st =~ ^[0-9]{3}$ ]] || st=0
-  grep -aqiE 'secondary rate limit' -- "$err" && lim=2; (( lim )) || ! grep -aqiE 'rate limit' -- "$err" || lim=1
+if [[ -s $tl ]]; then
+  st=$(grep -aoE 'HTTP [0-9]{3}' -- "$tl" | tail -n 1 | cut -c6-); [[ $st =~ ^[0-9]{3}$ ]] || st=0
+  grep -aqiE 'secondary rate limit' -- "$tl" && lim=2; (( lim )) || ! grep -aqiE 'rate limit' -- "$tl" || lim=1
 fi
-rm -f -- "$err"
 [[ $t0 =~ ^[0-9]{13}$ && $t1 =~ ^[0-9]{13}$ ]] || exit $rc
+(( t1 >= t0 )) || t1=$t0   # (a clock stepped back: zero, never negative)
 # the size caps (tools/oma_timing.sh ot_room): past 4 MB only a call that failed, hit a limit or took 2 s or more; past
 # 8 MB none (and the summary says it was cut)
 soft=4194304; hard=8388608
-[[ ${OT_MAX_BYTES:-} =~ ^[0-9]{1,10}$ ]] && soft=$OT_MAX_BYTES; [[ ${OT_HARD_BYTES:-} =~ ^[0-9]{1,10}$ ]] && hard=$OT_HARD_BYTES
+[[ ${OT_MAX_BYTES:-} =~ ^[0-9]{1,10}$ ]] && soft=$((10#$OT_MAX_BYTES)); [[ ${OT_HARD_BYTES:-} =~ ^[0-9]{1,10}$ ]] && hard=$((10#$OT_HARD_BYTES))
 sz=$(stat -c %s -- "$OT_FILE" 2>/dev/null || echo 0)
 if (( sz > hard || ( sz > soft && rc == 0 && lim == 0 && t1 - t0 < 2000 ) )); then : > "$OT_FILE.cut" 2> /dev/null; exit $rc; fi
-
 printf '{"k":"gh","c":"%s","b":%s,"e":%s,"rc":%s,"http":%s,"lim":%s}\n' "$kind" "$t0" "$t1" "$rc" "$((10#$st))" "$lim" >> "$OT_FILE" 2>/dev/null
 exit $rc
 EOF
@@ -155,9 +171,8 @@ ot_install() {  # $1 the job's name; the job's environment gets OT_FILE (and PAT
     printf 'OT_REAL_GH=%s\n' "$real" >> "$GITHUB_ENV"; export OT_REAL_GH=$real
   fi
   printf 'OT_FILE=%s\n' "$OT_FILE" >> "$GITHUB_ENV"
-  # the job's start: OT_JOB_START (epoch seconds, a step of the job's own), else $RUNNER_TEMP/ot-job-start (ms), else now
-  start=$(cat -- "$RUNNER_TEMP/ot-job-start" 2>/dev/null)
-  [[ ${OT_JOB_START:-} =~ ^[0-9]{9,11}$ ]] && start=$(( 10#$OT_JOB_START * 1000 ))
+  # the job's start: $RUNNER_TEMP/ot-job-start (ms, written by the job's first step), else now
+  start=$(head -c 20 -- "$RUNNER_TEMP/ot-job-start" 2>/dev/null)
   [[ $start =~ ^[0-9]{13}$ ]] || start=$(ot_ms)
   # when its run was asked for: the queued_at input of a run this workflow started itself (epoch seconds), else unknown (0:
   # a schedule's or a push's run, whose request time the job cannot see without asking GitHub)
@@ -176,16 +191,22 @@ ot_send() {  # the summary in the job's log, and the one request; always exits 0
   local cut=0; [[ -e $OT_FILE.cut ]] && cut=1
   jq -cs --argjson now "$now" --argjson cut "$cut" '
     (map(select(.k == "gh"))) as $gh
-    | {v: 1, sent: $now, truncated: $cut,
+    | (map(select(.k == "stage"))) as $all | ($all | length) as $n
+    # over 4,000 stage lines: every stage name keeps its last lines in proportion to its count, at least 50 (so a rare
+    # stage such as main_clone is never lost to a frequent one), and the summary says how many were dropped
+    | (if $n <= 4000 then $all
+       else [$all | group_by(.s)[] | .[-([length, ([50, (4000 * length / $n | floor)] | max)] | min):][]] | sort_by(.b) end) as $kept
+    | {v: 1, sent: $now, truncated: ($cut + (if ($kept | length) < $n then 2 else 0 end)), dropped: ($n - ($kept | length)),
        job: (map(select(.k == "job")) | first // {}),
-       stages: map(select(.k == "stage")) | .[-4000:],
+       stages: $kept,
        rate: map(select(.k == "rate")),
        gh_slow: ($gh | map(select(.rc != 0 or .lim > 0 or (.e - .b) >= 2000)) | .[-300:]),
        gh: ($gh | group_by(.c) | map({c: .[0].c, n: length, ms: (map(.e - .b) | add), max: (map(.e - .b) | max),
              fail: (map(select(.rc != 0)) | length), lim: (map(select(.lim > 0)) | length)}))}' "$OT_FILE" > "$body" 2>/dev/null \
     || { echo "timing: could not summarise $OT_FILE" >&2; return 0; }
   jq -r '"timing: " + ([.stages | group_by(.s)[] | "\(.[0].s) \(length)x \((map(.e - .b) | add) / 1000 | floor)s"] | join(", "))
-         + (if .truncated == 1 then " (cut at the size cap)" else "" end)
+         + (if .truncated % 2 == 1 then " (cut at the size cap)" else "" end)
+         + (if .dropped > 0 then " (\(.dropped) stage lines sampled out of the summary)" else "" end)
          + "; gh: \([.gh[].n] | add // 0) calls, \(([.gh[].ms] | add // 0) / 1000 | floor)s, \([.gh[].fail] | add // 0) failed, \([.gh[].lim] | add // 0) rate-limited"' "$body" >&2 2>/dev/null || true
   if [[ -n ${LEANFAST_URL:-} && -n ${LEANFAST_KEY_ID:-} && -n ${LEANFAST_SECRET:-} ]]; then
     local here; here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
