@@ -45,9 +45,19 @@ s=$(OT_FILE="" bash -c 'source "$1/tools/oma_timing.sh"; ot_begin x; ot_end x; e
 sleep 1.5; ! ls "${F%/*}"/gh-err.* > /dev/null 2>&1 && ok "wrapper: no file left" || bad "left: $(ls "${F%/*}")"
 # a caller's standard error that is a regular file (site_batch.sh 2> "$BC.site.log"): appended to, never truncated
 { echo before >&2; gh fail/z > /dev/null; echo after >&2; } 2> "$T/log"
-[[ $(head -n 1 "$T/log") == before && $(tail -n 1 "$T/log") == after ]] && ! tr -d '\000' < "$T/log" | cmp -s - "$T/log" && bad "NUL in the log" || true
-[[ $(head -n 1 "$T/log") == before && $(tail -n 1 "$T/log") == after && $(grep -c "secondary rate limit" "$T/log") == 1 ]] && ! grep -qaP '\x00' "$T/log" &&
+[[ $(head -n 1 "$T/log") == before && $(tail -n 1 "$T/log") == after && $(grep -c "secondary rate limit" "$T/log") == 1 ]] && tr -d '\000' < "$T/log" | cmp -s - "$T/log" &&
   ok "wrapper: a caller's log file kept whole" || bad "log: $(od -c "$T/log" | head -5)"
+# no polling: 20 calls well under a second each on top of the fake gh
+t0=$(date +%s%3N); for _ in $(seq 1 20); do gh api x > /dev/null; done; t1=$(date +%s%3N)
+(( t1 - t0 < 2000 )) && ok "wrapper: 20 calls in $((t1 - t0)) ms" || bad "wrapper slow: 20 calls in $((t1 - t0)) ms"
+# the tail's file cannot be written (a directory without write access; not as root): stderr still passed through whole,
+# nothing else written to it, the call still recorded
+if (( $(id -u) != 0 )); then
+  mkdir -p "$T/ro"; cp "$F" "$T/ro/f"; chmod 555 "$T/ro"
+  { echo before >&2; OT_FILE="$T/ro/f" gh fail/w > /dev/null; echo after >&2; } 2> "$T/log2"
+  [[ $(cat "$T/log2") == $'before\ngh: You have exceeded a secondary rate limit (HTTP 403)\nafter' ]] && ok "wrapper: tail unwritable, stderr whole" || bad "ro: $(cat "$T/log2")"
+  chmod 755 "$T/ro"
+fi
 # timeout signals the whole process group: the call's HTTP status and rate limit are still recorded
 timeout -s TERM 1 gh slowfail > /dev/null 2>&1; sleep 0.3
 jq -se 'map(select(.k == "gh" and .c == "slowfail")) | .[0] | .rc == 143 and .http == 403 and .lim == 2' "$F" > /dev/null && ok "wrapper: timeout, status and limit kept" || bad "timeout line: $(grep slowfail "$F")"
@@ -73,13 +83,13 @@ n0=$(wc -l < "$F"); OT_MAX_BYTES=10 gh api x > /dev/null; OT_MAX_BYTES=10 ot_eve
 rm -f "$F.cut"; n0=$(wc -l < "$F"); OT_HARD_BYTES=10 ot_event later; OT_HARD_BYTES=10 gh api fail/y > /dev/null 2>&1
 [[ $(wc -l < "$F") == "$n0" && -f $F.cut ]] && ok "hard cap: nothing written, marked cut" || bad "hard cap"
 unset LEANFAST_URL; sum=$(bash "$ROOT/tools/oma_timing.sh" send 2>&1)
-[[ $sum == *"timing: "*"claim 1x"*"(cut at the size cap)"*"gh: 12 calls"*"5 failed, 3 rate-limited"* && $sum == *"not sent"* ]] && ok "send: summary" || bad "send: $sum"
+[[ $sum == *"timing: "*"claim 1x"*"(cut at the size cap)"*"gh: 32 calls"*"5 failed, 3 rate-limited"* && $sum == *"not sent"* ]] && ok "send: summary" || bad "send: $sum"
 jq -e '.truncated == 1 and .job.job == "shard-3" and (.gh_slow | length) == 5 and (.rate | length) == 2 and (.stages | length) >= 4' "$F.send.json" > /dev/null && ok "send: body" || bad "body: $(cat "$F.send.json")"
 # over 4,000 stage lines: every name keeps its latest lines in proportion (at least 50), the count dropped reported
 G="$T/many.jsonl"; : > "$G"
 { for i in $(seq 1 6000); do echo "{\"k\":\"stage\",\"s\":\"check_file\",\"b\":$((1796000000000 + i)),\"e\":$((1796000000000 + i))}"; done
   echo '{"k":"stage","s":"main_clone","b":1796000000000,"e":1796000300000}'; } > "$G"
 OT_FILE=$G OT_RATE=0 bash "$ROOT/tools/oma_timing.sh" send > /dev/null 2>&1
-jq -e '(.stages | map(select(.s == "main_clone")) | length) == 1 and (.stages | length) <= 4051 and .dropped > 1900 and .truncated == 2' "$G.send.json" > /dev/null &&
+jq -e '(.stage_stats | map(select(.s == "check_file"))[0] | .n == 6000 and (.h | add) == 6000) and (.stages | map(select(.s == "main_clone")) | length) == 1 and (.stages | length) <= 4051 and .dropped > 1900 and .truncated == 2' "$G.send.json" > /dev/null &&
   ok "send: stages sampled, a rare stage kept" || bad "sampling: $(jq -c '{n: (.stages | length), dropped, truncated}' "$G.send.json")"
 exit $fail

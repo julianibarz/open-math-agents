@@ -98,15 +98,15 @@ ot_wrapper() {
 real='@REAL@'
 [[ -n ${OT_FILE:-} && -w ${OT_FILE:-/nonexistent} ]] || exec "$real" "$@"
 ms() { local t=${EPOCHREALTIME:-}; t=${t//[!0-9]/}; if [[ $t =~ ^[0-9]{16}$ ]]; then printf '%s' "${t:0:13}"; else date +%s%3N; fi; }
-# gh's standard error goes on to ours as it comes (through a FIFO and tee); only its last 8 KB are kept, in a file next to
-# OT_FILE that is removed on exit, for the HTTP status and the rate-limit words
 # gh's standard error goes on to ours as it comes, through tee whose OUTPUT is our own fd 2 (inherited, never reopened:
-# a caller's log file is neither truncated nor rewritten) and whose one file is a pipe to tail, keeping its last 8 KB in
-# a file next to OT_FILE (removed on exit) for the HTTP status and the rate-limit words. Both ignore TERM, INT and HUP
-# (timeout signals the whole process group): they end when gh's standard error closes, so the tail is always written.
-d=${OT_FILE%/*}; tl="$d/gh-err.$$"
-trap 'rm -f -- "$tl" "$tl.t"' EXIT
-exec {ew}> >(trap '' TERM INT HUP; tee >(trap '' TERM INT HUP; tail -c 8192 > "$tl.t"; mv -f -- "$tl.t" "$tl") >&2 2> /dev/null) || exec "$real" "$@"
+# a caller's log file is neither truncated nor rewritten) and whose one file is the pipe to tail, keeping its last 8 KB in
+# a file next to OT_FILE (removed on exit) for the HTTP status and the rate-limit words: one pipeline, reaped below. Both
+# ignore TERM, INT and HUP (timeout signals the whole process group), so the tail is always written; tee -p goes on
+# passing standard error through if tail cannot write its file (the call is then recorded without a status); nothing of
+# theirs reaches the caller's standard error but gh's own.
+d=${OT_FILE%/*}; [[ $OT_FILE == */* ]] || d=.; tl="$d/gh-err.$$"
+trap 'rm -f -- "$tl"' EXIT
+exec {ew}> >({ trap '' TERM INT HUP; { tee -p /dev/fd/5 >&3; } 5>&1 | tail -c 8192 > "$tl"; } 3>&2 1>&2 2> /dev/null) || exec "$real" "$@"
 rd=$!
 # the real gh as a child (standard input passed on; SIGINT back to its default, which bash sets to ignored in a background
 # child: install wrote the env call below when this runner's env can do it); a TERM, INT or HUP is passed on to it, and
@@ -118,8 +118,8 @@ sig=0
 trap 'sig=1; kill -TERM "$pid" 2> /dev/null' TERM; trap 'sig=1; kill -INT "$pid" 2> /dev/null' INT; trap 'sig=1; kill -HUP "$pid" 2> /dev/null' HUP
 while :; do sig=0; wait "$pid"; rc=$?; (( sig )) || break; done
 trap - TERM INT HUP; t1=$(ms)
-# (tee ends when gh's standard error closes; then tail writes its file: at most 2 s for both)
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [[ -e $tl ]] && ! kill -0 "$rd" 2> /dev/null && break; sleep 0.1; done
+# (the pipeline ends when gh's standard error closes: reaped here, no polling)
+wait "$rd" 2> /dev/null || { for _ in $(seq 1 200); do kill -0 "$rd" 2> /dev/null || break; sleep 0.01; done; }
 # the call's kind: "api" and its path (no query; numbers and hashes -> N, owner/repository -> X, a file name -> F, at most
 # 7 parts), else gh's first two words ("run list", "workflow run", "pr view")
 kind=""; skip=0; api=0; path=""
@@ -206,7 +206,14 @@ ot_send() {  # the summary in the job's log, and the one request; always exits 0
     # stage such as main_clone is never lost to a frequent one), and the summary says how many were dropped
     | (if $n <= 4000 then $all
        else [$all | group_by(.s)[] | .[-([length, ([50, (4000 * length / $n | floor)] | max)] | min):][]] | sort_by(.b) end) as $kept
+    # every stage: its count, total, longest and a histogram of its durations (ms <= each edge of $E, then over), from ALL its
+    # lines, before any sampling: the collector reads these (the kept lines are examples)
+    | [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000, 500000, 1000000, 2000000, 5000000] as $E
+    | ($all | group_by(.s) | map((map(.e - .b | if . < 0 then 0 else . end)) as $d
+        | {s: .[0].s, n: ($d | length), ms: ($d | add), max: ($d | max),
+           h: (reduce $d[] as $x ([range(0; ($E | length) + 1) | 0]; .[[$E[] | select(. < $x)] | length] += 1))})) as $stats
     | {v: 1, sent: $now, truncated: ($cut + (if ($kept | length) < $n then 2 else 0 end)), dropped: ($n - ($kept | length)),
+       stage_stats: $stats,
        job: (map(select(.k == "job")) | first // {}),
        stages: $kept,
        rate: map(select(.k == "rate")),
@@ -214,7 +221,7 @@ ot_send() {  # the summary in the job's log, and the one request; always exits 0
        gh: ($gh | group_by(.c) | map({c: .[0].c, n: length, ms: (map(.e - .b) | add), max: (map(.e - .b) | max),
              fail: (map(select(.rc != 0)) | length), lim: (map(select(.lim > 0)) | length)}))}' "$OT_FILE" > "$body" 2>/dev/null \
     || { echo "timing: could not summarise $OT_FILE" >&2; return 0; }
-  jq -r '"timing: " + ([.stages | group_by(.s)[] | "\(.[0].s) \(length)x \((map(.e - .b) | add) / 1000 | floor)s"] | join(", "))
+  jq -r '"timing: " + ([.stage_stats[] | "\(.s) \(.n)x \(.ms / 1000 | floor)s"] | join(", "))
          + (if .truncated % 2 == 1 then " (cut at the size cap)" else "" end)
          + (if .dropped > 0 then " (\(.dropped) stage lines sampled out of the summary)" else "" end)
          + "; gh: \([.gh[].n] | add // 0) calls, \(([.gh[].ms] | add // 0) / 1000 | floor)s, \([.gh[].fail] | add // 0) failed, \([.gh[].lim] | add // 0) rate-limited"' "$body" >&2 2>/dev/null || true
