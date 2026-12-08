@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tools/oma_timing.sh: stage lines, the gh wrapper (same output, input and exit status; kind, HTTP status, rate limit),
-# off without OT_FILE, the size cap, and send's summary (no checking server set: nothing sent).
+# off without OT_FILE, ot_call, a TERM, the size caps, and send's summary (no checking server set: nothing sent).
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
@@ -10,6 +10,7 @@ mkdir -p "$T/real"; cat > "$T/real/gh" <<'G'
 #!/usr/bin/env bash
 case "$*" in
   "api rate_limit") echo '{"resources":{"core":{"used":5,"remaining":995,"reset":1},"search":{"used":1,"remaining":29,"reset":2}}}'; exit 0 ;;
+  sleep*) exec sleep 31.7 ;;
   *fail*) echo "gh: You have exceeded a secondary rate limit (HTTP 403)" >&2; exit 1 ;;
 esac
 echo "args: $*"; [[ ${1:-} == stdin ]] && cat; exit 0
@@ -37,16 +38,24 @@ jq -se 'map(select(.k == "stage" and .s == "claim")) | .[0] | .n == 12 and .exit
 bash "$ROOT/tools/oma_timing.sh" mark setup begin; sleep 0.05; bash "$ROOT/tools/oma_timing.sh" mark setup end ok=1
 jq -se 'map(select(.k == "stage" and .s == "setup")) | .[0] | .e - .b >= 40' "$F" > /dev/null && ok "mark across processes" || bad "mark"
 s=$(OT_FILE="" bash -c 'source "$1/tools/oma_timing.sh"; ot_begin x; ot_end x; echo done' _ "$ROOT"); [[ $s == done ]] && ok "off without OT_FILE" || bad "off"
-# ot_wrap: output, status and globals unchanged; ot_desc_<stage> adds words from the arguments
+# ot_call: output, status and globals unchanged (the function runs in this shell); ot_desc_<stage> adds k=v words
 work() { echo "out $1"; G1=set; return "$2"; }
 ot_desc_work() { printf 'arg=%s' "$1"; }
-ot_wrap work work work   # (twice: wrapped once)
-o=$(work a 0); work b 3 > /dev/null; rc=$?
-[[ $o == "out a" && $rc == 3 && $G1 == set ]] && ok "wrap: output, status, globals" || bad "wrap: $o $rc ${G1:-}"
-jq -se 'map(select(.k == "stage" and .s == "work")) | map([.arg, .exit]) == [["a", 0], ["b", 3]]' "$F" > /dev/null && ok "wrap: lines" || bad "wrap lines: $(grep '"work"' "$F")"
+o=$(ot_call work work a 0); ot_call work work b 3 > /dev/null; rc=$?
+[[ $o == "out a" && $rc == 3 && $G1 == set ]] && ok "ot_call: output, status, globals" || bad "ot_call: $o $rc ${G1:-}"
+jq -se 'map(select(.k == "stage" and .s == "work")) | map([.arg, .exit]) == [["a", 0], ["b", 3]]' "$F" > /dev/null && ok "ot_call: lines" || bad "ot_call lines: $(grep '"work"' "$F")"
+ot_desc_bad() { return 1; }; ot_call bad work c 0 > /dev/null && ok "ot_call: a failing description" || bad "ot_call desc"
+o=$(OT_FILE="" ot_call work work d 4); rc=$?; [[ $o == "out d" && $rc == 4 ]] && ok "ot_call: off" || bad "ot_call off: $o $rc"
+# a TERM from timeout reaches the real gh (no orphan), and the call is still recorded
+t0=$(date +%s); timeout -s TERM 1 gh sleep > /dev/null 2>&1; rc=$?; t1=$(date +%s)
+sleep 0.3; [[ $rc == 124 ]] && (( t1 - t0 < 5 )) && ! pgrep -f "sleep 31.7" > /dev/null && ok "wrapper: TERM passed on" || bad "TERM: $rc $((t1 - t0)) s"
+jq -se 'map(select(.k == "gh" and .c == "sleep")) | length == 1' "$F" > /dev/null && ok "wrapper: TERM, call recorded" || bad "TERM line"
+# caps: past the soft cap a stage line is kept and an ordinary gh call dropped; past the hard cap nothing is written
 n0=$(wc -l < "$F"); OT_MAX_BYTES=10 gh api x > /dev/null; OT_MAX_BYTES=10 ot_event late
 [[ $(wc -l < "$F") == $((n0 + 1)) ]] && tail -n 1 "$F" | grep -q '"s":"late"' && ok "cap: stage kept, gh dropped" || bad "cap"
+n0=$(wc -l < "$F"); OT_HARD_BYTES=10 ot_event later; OT_HARD_BYTES=10 gh api fail/y > /dev/null 2>&1
+[[ $(wc -l < "$F") == "$n0" && -f $F.cut ]] && ok "hard cap: nothing written, marked cut" || bad "hard cap"
 unset LEANFAST_URL; sum=$(bash "$ROOT/tools/oma_timing.sh" send 2>&1)
-[[ $sum == *"timing: "*"claim 1x"*"gh: 5 calls"*"1 failed, 1 rate-limited"* && $sum == *"not sent"* ]] && ok "send: summary" || bad "send: $sum"
-jq -e '.job.job == "shard-3" and (.gh_slow | length) == 1 and (.rate | length) == 2 and (.stages | length) >= 4' "$F.send.json" > /dev/null && ok "send: body" || bad "body: $(cat "$F.send.json")"
+[[ $sum == *"timing: "*"claim 1x"*"(cut at the size cap)"*"gh: 6 calls"*"2 failed, 1 rate-limited"* && $sum == *"not sent"* ]] && ok "send: summary" || bad "send: $sum"
+jq -e '.truncated == 1 and .job.job == "shard-3" and (.gh_slow | length) == 2 and (.rate | length) == 2 and (.stages | length) >= 4' "$F.send.json" > /dev/null && ok "send: body" || bad "body: $(cat "$F.send.json")"
 exit $fail

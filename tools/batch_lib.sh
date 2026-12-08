@@ -2,10 +2,11 @@
 # Shared by the batch job's two inputs: [batch] pull requests (tools/batch_pr.sh) and submissions received by the site
 # (tools/site_batch.sh). Sourced, never run. The functions read the caller's globals at call time: WS (the checkout of
 # main), REPO, BC (work dir), G (git -C "$WS"), BATCH_PUSH_GAP/BATCH_PUSH_STAMP (landing gap).
-# Production timing (tools/oma_timing.sh): its functions, which do nothing unless the job turned timing on (OT_FILE); the
-# stages wrapped here and in the scripts that source this file (ot_wrap) are written to the job's timing file.
-source "$(dirname "${BASH_SOURCE[0]}")/oma_timing.sh" 2> /dev/null ||
-  { ot_wrap() { :; }; ot_begin() { :; }; ot_end() { :; }; ot_event() { :; }; }
+# Production timing (tools/oma_timing.sh): ot_begin / ot_end / ot_event / ot_call, which do nothing (ot_call: only the call)
+# unless the job turned timing on (OT_FILE); without the file, the same as stubs. Sourced as every tool here: $ROOT/tools.
+# (ROOT unset, as where a workflow step sources this file for one function: the stubs)
+[[ -n ${ROOT:-} ]] && source "$ROOT/tools/oma_timing.sh" 2> /dev/null ||
+  { ot_begin() { :; }; ot_end() { :; }; ot_event() { :; }; ot_call() { shift; "$@"; }; }
 
 # Every open batch's files, for the filing order between batches: "<path> <number> <author> <opened>" lines in $2, from the
 # queue file $1 ("<number> <author> <opened>" lines). Time-boxed (BATCH_MAP_SECONDS, 240): which heads exist comes from
@@ -705,9 +706,7 @@ md_cell() {  # text safe in a table cell: no line break, pipe, backtick, mention
 alone_mem() { local m=${CHECK_MEM_ALONE:-13G}
   [[ ${CHECK_MEM:-} =~ ^([1-9][0-9]{0,14}(\.[0-9]{1,6})?[KMGT]?|[1-9][0-9]{0,2}(\.[0-9]{1,6})?%|infinity)$ ]] || { echo ""; return; }
   [[ $m =~ ^([1-9][0-9]{0,14}(\.[0-9]{1,6})?[KMGT]?|[1-9][0-9]{0,2}(\.[0-9]{1,6})?%|infinity)$ ]] || m=13G; echo "$m"; }
-# Timing (tools/oma_timing.sh, on only when the job turned it on): listing the open batches (shared or listed here, and how
-# many) and reading their heads' file lists (the open-batch map), wherever they are called from.
-ot_desc_open_list() { printf 'local=%s n=%s' "${OPEN_LIST_LOCAL:-0}" "$(wc -l < "$1" 2> /dev/null || echo 0)"; }
-ot_desc_open_map() { printf 'n=%s missing=%s' "$(wc -l < "$2" 2> /dev/null || echo 0)" "$(wc -l < "$2.missing" 2> /dev/null || echo 0)"; }
-ot_wrap open_list shared_open_batches
-ot_wrap open_map build_open_paths
+# Timing (tools/oma_timing.sh ot_call, on only when the job turned it on): what the callers' open_list (shared_open_batches)
+# and open_map (build_open_paths) lines add: shared or listed here, and how many
+ot_desc_open_list() { printf 'local=%s n=%s' "${OPEN_LIST_LOCAL:-0}" "$(wc -l < "$1" 2> /dev/null | tr -d ' ' || echo 0)"; }
+ot_desc_open_map() { printf 'n=%s missing=%s' "$(wc -l < "$2" 2> /dev/null | tr -d ' ' || echo 0)" "$(wc -l < "$2.missing" 2> /dev/null | tr -d ' ' || echo 0)"; }

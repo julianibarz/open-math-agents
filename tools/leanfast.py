@@ -230,12 +230,16 @@ def main(argv):
         print(json.dumps(call("DELETE", f"/v1/batches/{urllib.parse.quote(argv[1], safe='')}", timeout=30)))
     elif argv[:1] == ["timing"] and len(argv) == 2:
         # a job's timing summary (tools/oma_timing.sh send): one POST, at most 2 MB, 20 s; prints the server's status
-        with open(argv[1], "rb") as f:
-            raw = f.read(2_000_001)
-        if len(raw) > 2_000_000:
-            print(json.dumps({"status": 0, "retry_after": None, "body": {"error": "timing summary over 2 MB: not sent"}}))
-            return
-        print(json.dumps(call("POST", "/v1/timing", json.loads(raw), timeout=20)))
+        # (best effort: any failure is one line on stdout and exit 0, never the job's failure)
+        try:
+            with open(argv[1], "rb") as f:
+                raw = f.read(2_000_001)
+            if len(raw) > 2_000_000:
+                print(json.dumps({"status": 0, "retry_after": None, "body": {"error": "timing summary over 2 MB: not sent"}}))
+                return
+            print(json.dumps(call("POST", "/v1/timing", json.loads(raw), timeout=20)))
+        except (OSError, ValueError, SystemExit) as e:
+            print(json.dumps({"status": 0, "retry_after": None, "body": {"error": f"timing summary not sent: {type(e).__name__}"}}))
     else:
         sys.exit(__doc__)
 

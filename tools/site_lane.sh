@@ -62,7 +62,8 @@ while (( $(date +%s) < end )); do
   # (looked at once a minute at most: a list taken stale while another job lists keeps its old time)
   if (( $(date +%s) - list_at >= list_every * 60 && $(date +%s) - list_checked >= 60 )); then
     list_checked=$(date +%s); unset SITE_OPEN_QUEUE SITE_OPEN_QUEUE_AT; list_at=0
-    if shared_open_batches "$BC.queue"; then export SITE_OPEN_QUEUE="$BC.queue" SITE_OPEN_QUEUE_AT=$OPEN_LIST_AT; list_at=$OPEN_LIST_AT
+    # (ot_call: the listing's timing, tools/oma_timing.sh)
+    if ot_call open_list shared_open_batches "$BC.queue"; then export SITE_OPEN_QUEUE="$BC.queue" SITE_OPEN_QUEUE_AT=$OPEN_LIST_AT; list_at=$OPEN_LIST_AT
       log "the open batches: $(wc -l < "$BC.queue") listed"
     else log "the open batches could not all be listed: the claim lists them itself"; fi
   fi

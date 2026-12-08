@@ -144,7 +144,9 @@ r_lf() {
   local want=$1 b rc; shift
   b=$(r_budget "$want")
   (( b >= 1 )) || return 126
+  ot_begin lf_api   # (timing, tools/oma_timing.sh: every call to the checking server, its command)
   timeout -k 2 "$b" "${LF[@]}" "$@"; rc=$?
+  ot_end lf_api "cmd=${1:-}" "exit=$rc"
   (( b < want && ( rc == 124 || rc == 137 ) )) && return 125
   return "$rc"
 }

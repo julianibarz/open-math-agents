@@ -64,7 +64,7 @@ case "${1:-}" in
     last_sweep=0
     maybe_sweep() {
       (( shard == 0 && $(date +%s) < end && $(date +%s) - last_sweep >= ${BATCH_SWEEP_MINUTES:-120} * 60 )) || return 0
-      last_sweep=$(date +%s)
+      last_sweep=$(date +%s); ot_begin sweep   # (timing, tools/oma_timing.sh: a sweep that ran)
       # the site's index of main, full loads included (tools/site_batch.sh --main-sync), in the BACKGROUND: never waited
       # for, so a full load (up to SITE_MAIN_SYNC_FULL_SECONDS) or a stalled fetch never holds a claim; its own lock (one
       # at a time: a run still going leaves the next to it), its own git dir ($WS/.git/oma-main-sync: no lock of the
@@ -75,6 +75,7 @@ case "${1:-}" in
       fi
       SWEEP_DEADLINE=$end bash "$0" --sweep || true
       [[ ! -f $ROOT/tools/site_batch.sh ]] || BC="$BC.site-sweep" bash "$ROOT/tools/site_batch.sh" --sweep || true   # the site's receipts (nothing unless live)
+      ot_end sweep
     }
     declare -A tried=()
     # Checked batches land together: one push for up to BATCH_GROUP_MAX of them, at the latest BATCH_GROUP_WAIT seconds
@@ -82,7 +83,9 @@ case "${1:-}" in
     group=(); group_since=0
     land_group() {
       (( ${#group[@]} )) || return 0
+      ot_begin land_group   # (timing, tools/oma_timing.sh: a group that had batches)
       bash "$0" --land-group "${group[@]}" || true
+      ot_end land_group "batches=${#group[@]}"
       group=(); group_since=0
     }
     # the site's queue (submissions received by the site, tools/site_batch.sh): one claim per pass in every shard
@@ -102,10 +105,12 @@ case "${1:-}" in
         # fetched and read again for up to 240 + 600 s in every claim, up to SITE_CLAIMS_PER_PASS claims, while no batch
         # lands. A batch still unread holds the receipts it may hold, as before (tools/site_batch.sh: .missing). The
         # site's lanes, tools/site_lane.sh, keep the full budget)
+        ot_begin site_claim   # (timing, tools/oma_timing.sh: the whole claim; its parts are site_batch.sh's own stages)
         rm -rf "$BC.site"; BC="$BC.site" SITE_DEADLINE=$(( end + ${SITE_DEADLINE_AFTER_LOOP:-4200} )) \
           BATCH_MAP_SECONDS=${SITE_PASS_MAP_SECONDS:-60} BATCH_MAP_DIFF_SECONDS=${SITE_PASS_MAP_DIFF_SECONDS:-60} \
           bash "$ROOT/tools/site_batch.sh" 2> "$BC.site.log"; src=$?
         grep -qxE '[0-9]{2}:[0-9]{2}:[0-9]{2} claim c[0-9]+: [0-9]+ files, [1-9][0-9]* landed' "$BC.site.log" 2>/dev/null && did=1   # (its own line)
+        ot_end site_claim "exit=$src" "landed=$(grep -oxE '[0-9]{2}:[0-9]{2}:[0-9]{2} claim c[0-9]+: [0-9]+ files, [0-9]+ landed' "$BC.site.log" 2> /dev/null | tail -n 1 | awk '{ print $(NF-1) }')"
         cat "$BC.site.log" >&2
         # receipt numbers reused (the site's database restored, docs/site-submissions.md): every claim stops there until
         # it is put right, so say it where the owner sees it (an annotation on the run), not only in the log
@@ -114,8 +119,6 @@ case "${1:-}" in
         (( src == 6 && k < ${SITE_CLAIMS_PER_PASS:-6} )) || break
       done
     }
-    # timing (tools/oma_timing.sh, when the job turned it on): the sweeps, each site pass, each group's landing
-    ot_wrap sweep maybe_sweep; ot_wrap site_pass site_pass; ot_wrap land_group land_group
     first_pass=1
     shards=${BATCH_SHARDS:-1} shard=${BATCH_SHARD:-0}
     [[ $shards =~ ^[1-9][0-9]*$ && $shard =~ ^[0-9]+$ ]] && (( shard < shards )) || { echo "bad BATCH_SHARD/BATCH_SHARDS" >&2; exit 2; }
@@ -126,12 +129,13 @@ case "${1:-}" in
       # limits refuse 6 shards listing twice at once; and the list is the one every job shares, tools/batch_lib.sh
       # shared_open_batches: 8 jobs each listing ~8,000 batches were refused from 7 Dec)
       unset SITE_OPEN_QUEUE SITE_OPEN_QUEUE_AT
-      if shared_open_batches "$BC.queue"; then export SITE_OPEN_QUEUE="$BC.queue" SITE_OPEN_QUEUE_AT=$OPEN_LIST_AT
+      # (ot_call: timing, tools/oma_timing.sh, when the job turned it on; the call itself unchanged)
+      if ot_call open_list shared_open_batches "$BC.queue"; then export SITE_OPEN_QUEUE="$BC.queue" SITE_OPEN_QUEUE_AT=$OPEN_LIST_AT
       else echo "the open batches could not all be listed: none this pass" >&2; fi
       # every open batch's files (one git fetch), for the filing order between batches: an earlier batch from someone
       # else with the same file goes first. Unreadable: the batches of this pass wait (BATCH_OPEN_PATHS=unavailable).
       export BATCH_OPEN_PATHS="$BC.open-paths"
-      build_open_paths "$BC.queue" "$BC.open-paths" || { BATCH_OPEN_PATHS=unavailable; echo "the open batches could not be read this pass: the filing order between batches is not checked" >&2; }
+      ot_call open_map build_open_paths "$BC.queue" "$BC.open-paths" || { BATCH_OPEN_PATHS=unavailable; echo "the open batches could not be read this pass: the filing order between batches is not checked" >&2; }
       did=0; declare -A this_pass=()
       if (( first_pass )); then first_pass=0; site_pass; pass_start=$(date +%s); fi   # (the batches still get their pass)
       if (( NOLOCAL )); then echo "$(date -u +%H:%M:%S) $nolocal_msg: no batch checked in this pass" >&2; fi
@@ -406,6 +410,7 @@ check_one() {  # $1 index, $2 phase tip, $3 "alone" (the runner runs it alone: C
   (( ! NOLOCAL )) || die "#$PR: $nolocal_msg: stopped before a check" 9   # (never reached: refused above)
   [[ ${3:-} == alone ]] && mem=$(alone_mem)
   rm -f "$BC/check.$i.log"   # (log_times: this check's line or none)
+  ot_begin check_file   # (timing, tools/oma_timing.sh: this check, alone or not, and its verdict)
   tree=$(with_files "$tip" "$i") &&
     commit=$("${G[@]}" -c user.name=batch -c user.email=batch@localhost commit-tree "$tree" -p "$tip" \
       -m "batch #$PR: ${PATHS[$i]}") || { echo '{"verdict":"fault","reason":"could not build the check commit"}' > "$BC/v.$i.json"; return; }
@@ -413,6 +418,7 @@ check_one() {  # $1 index, $2 phase tip, $3 "alone" (the runner runs it alone: C
   [[ -n $out ]] || out='{"verdict":"fault","reason":"the checker printed no verdict"}'
   printf '%s\n' "$out" > "$BC/v.$i.json"
   rm -rf "$BC/w.$i"
+  ot_end check_file "alone=$([[ ${3:-} == alone ]] && echo 1 || echo 0)" "verdict=$(jq -r '.verdict // "none"' <<< "$out" 2> /dev/null || echo none)"
 }
 # What a file's check cost, next to its verdict (as tools/site_batch.sh): the checker's `check times:` line, when the
 # file was compiled; a file checked again alone has two, the first check's and the second's.
@@ -423,9 +429,6 @@ log_times() {  # $1 index
   t=$(grep -a '^check tail: ' "$BC/check.$1.log" 2>/dev/null | tail -n 1)
   [[ -z $t ]] || log "${PATHS[$1]} tail: ${t#check tail: }"
 }
-# timing (tools/oma_timing.sh, when the job turned it on): each file's check, alone or not, and its verdict
-ot_desc_check_file() { printf 'alone=%s verdict=%s' "$([[ ${3:-} == alone ]] && echo 1 || echo 0)" "$(jq -r '.verdict // "none"' "$BC/v.$1.json" 2> /dev/null || echo none)"; }
-ot_wrap check_file check_one
 # BATCH_PR_DEADLINE (epoch seconds; the loop passes its end plus BATCH_DEADLINE_AFTER_LOOP): no check is started that
 # could not end before it (BATCH_CHECK_MAX, 3600 s: tools/batch_check.sh's 3400 s limit and the rest), so the job
 # reports before the step's limit and the next run does not wait for it. A file not checked for that reason is a fault

@@ -113,7 +113,7 @@ setup() {
     git clone -q --filter=blob:none --no-checkout "file://$fx/origin.git" "$fx/ws-$w" 2>/dev/null; git -C "$fx/ws-$w" checkout -q main
   done
   mkdir -p "$fx/repo/tools"
-  cp "$TOOLS/site_batch.sh" "$TOOLS/site_batch_remote.sh" "$TOOLS/site_split.sh" "$TOOLS/batch_lib.sh" "$TOOLS/leanfast.py" "$fx/repo/tools/"
+  cp "$TOOLS/site_batch.sh" "$TOOLS/site_batch_remote.sh" "$TOOLS/site_split.sh" "$TOOLS/batch_lib.sh" "$TOOLS/leanfast.py" "$TOOLS/oma_timing.sh" "$fx/repo/tools/"
   echo true > "$MOCK_SITE/live"; : > "$MOCK_SITE/report_releases"
   echo "lts-1:lts-sitelane-1" > "$MOCK_LF/read_grants"   # (lts-api LTS_READ_GRANTS: the hosted key reads the rented key's batches)
   main0=$(git --git-dir="$fx/origin.git" rev-parse main)
@@ -782,7 +782,8 @@ PY
 # result.json are named only in tools/site_split.sh, and its functions that read them (split_load, split_restore,
 # split_batches, split_gate) pass them only to jq, stat, sha256sum (split_sha) and file tests; the artifact
 # (split_fetch_result) is only listed and read by unzip (-Z, -Z1, -p: never unpacked to a directory) into files of its
-# own naming, under a directory it removes and makes itself; no tool of the split evaluates anything, and each sources
+# own naming, under a directory it removes and makes itself; no tool of the split (nor tools/oma_timing.sh, which
+# batch_lib.sh sources) evaluates anything, and each sources
 # only main's own tools, by their fixed paths. (Comments are cut by a scanner that knows quotes and ${...}: a " #"
 # inside a string or an expansion hides no code)
 python3 -I - "$here/tools" <<'PY' || fail "12b: the land job's tools could run what the downloads hold"
@@ -813,7 +814,7 @@ def code_lines(text):
     return out
 # (the scanner itself)
 assert code_lines('a=1 # x; eval y\nb="c # d"; eval z\ne=${f// #/}; eval w\ng=${#h[@]} # i') == ["a=1 ", 'b="c # d"; eval z', "e=${f// #/}; eval w", "g=${#h[@]} "]
-src = {n: open(os.path.join(T, n)).read() for n in ("site_split.sh", "site_batch.sh", "site_batch_remote.sh", "batch_lib.sh")}
+src = {n: open(os.path.join(T, n)).read() for n in ("site_split.sh", "site_batch.sh", "site_batch_remote.sh", "batch_lib.sh", "oma_timing.sh")}
 for n, t in src.items():
     for l in code_lines(t):
         assert not re.search(r"(^|[;&|({\s])eval\s", l), (n, l)
@@ -1269,7 +1270,7 @@ for c in "${CASES[@]}"; do "$c"; done
 # mutant <name> <case> <file> <from> <to> [<from> <to>]...: every <from> in <file> exactly once, else the check itself fails
 mutant() {
   local name=$1 cs=$2 f=$3 before; shift 3
-  rm -rf "$fx/mut"; mkdir -p "$fx/mut"; cp "$here/tools/"{site_batch.sh,site_batch_remote.sh,site_split.sh,batch_lib.sh,leanfast.py} "$fx/mut/"
+  rm -rf "$fx/mut"; mkdir -p "$fx/mut"; cp "$here/tools/"{site_batch.sh,site_batch_remote.sh,site_split.sh,batch_lib.sh,leanfast.py,oma_timing.sh} "$fx/mut/"
   python3 -I - "$fx/mut/$f" "$@" <<'PY' || { fail "18: mutant '$name': its guard is not in $f"; return; }
 import sys
 p, pairs = sys.argv[1], sys.argv[2:]
