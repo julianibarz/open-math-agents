@@ -166,11 +166,17 @@ def esc(x) -> str:
     return str(x).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
+class ReqFailed(OSError):
+    """req()'s transport failure: its text is already the child's "Type: text" line, so why() shows it as it is."""
+
+
 def why(e: BaseException) -> str:
     """An exception as one short, printable line: its type and its text (e.g. "URLError: <urlopen error [Errno -2]
     Name or service not known>"), so a run's notes say what failed, not only which kind of error it was. Never holds
     the key: tools/leanfast.py's errors name the URL, the HTTP status or the failing call, not the secret."""
     t = str(e).strip()
+    if isinstance(e, ReqFailed) and t:
+        return flat(t, 240)
     return flat(f"{type(e).__name__}: {t}" if t else type(e).__name__, 240)
 
 
@@ -506,13 +512,13 @@ def req(method: str, path: str, body=None, timeout: float = 30, until: float = f
         ans = json.loads(out)
     except ValueError:
         tail = err.decode("utf-8", "replace").strip().splitlines()[-1:]  # a crash's last line (e.g. the exception)
-        raise OSError(f"request helper failed (exit {p.returncode}){': ' + tail[0] if tail else ''}") from None
+        raise ReqFailed(flat(f"request helper failed (exit {p.returncode})" + (f": {tail[0]}" if tail else ""), 240)) from None
     if ans.get("status") == "http":
         e = urllib.error.HTTPError(path, int(ans["code"]), "", None, None)
         e.detail = str(ans.get("detail") or "")
         raise e
     if ans.get("status") != "ok":
-        raise OSError(str(ans.get("error") or "transport failure"))
+        raise ReqFailed(flat(ans.get("error") or "transport failure", 240))
     return ans.get("value")
 
 
@@ -661,9 +667,11 @@ def cancel(bid: str, notes: list, until: float = float("inf")):
         req("DELETE", f"/v1/batches/{urllib.parse.quote(bid, safe='')}?n={nonce()}", timeout=30, until=until)
     except urllib.error.HTTPError as e:
         if e.code != 404:
-            ORPHANS.append({"batch_id": bid, "tries": 1}); notes.append(f"cancel {bid}: HTTP {e.code}, kept to retry")
+            ORPHANS.append({"batch_id": bid, "tries": 1}); log(f"cancel {bid}: HTTP {e.code}, kept to retry")
+            notes.append(f"cancel {bid}: HTTP {e.code}, kept to retry")
     except Exception as e:  # noqa: BLE001
-        ORPHANS.append({"batch_id": bid, "tries": 1}); notes.append(f"cancel {bid}: {why(e)}, kept to retry")
+        ORPHANS.append({"batch_id": bid, "tries": 1}); log(f"cancel {bid}: {why(e)}, kept to retry")
+        notes.append(f"cancel {bid}: {why(e)}, kept to retry")
 
 
 def retry_orphans(old: list, notes: list, until: float = float("inf")):
