@@ -500,7 +500,7 @@ jobs:
           (( ok )) || { echo "::error title=batch-pr::input lane: '$LANE' is not one of: $SITE_LANES"; exit 1; }
           if [[ -n $OTHER ]]; then echo "::error title=batch-pr::input lane: a lane runs alone (no pr, dry_run, credit_only or site_release)"; exit 1; fi
           echo "the site lane $LANE (split)"
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
+      - uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 1
@@ -516,7 +516,7 @@ jobs:
           git -C "$RUNNER_TEMP/split/ws" sparse-checkout set tools data reductions statements
           git -C "$RUNNER_TEMP/split/ws" checkout -q main
       # the shared open-batch map (the batch job's), for the filing order; restored only: the loop's shard 0 saves it
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830   # v4
+      - uses: actions/cache/restore@v4
         continue-on-error: true
         timeout-minutes: 5
         with:
@@ -549,7 +549,7 @@ jobs:
             if [[ $c =~ ^c[0-9]{15,24}$ ]]; then echo "correlation=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$c" >> "$GITHUB_OUTPUT"; fi
           fi
           case $rc in 0|6|7) ;; *) echo "::error title=Site lane split::the claim ended with exit $rc"; exit "$rc" ;; esac
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4
+      - uses: actions/upload-artifact@v4
         if: ${{ steps.claim.outputs.work == '1' }}
         with:
           name: site-claim
@@ -606,7 +606,7 @@ jobs:
       actions: read     # the jobs API: when site-land and site-final have ended
       id-token: write   # the site's queue: the claim's lease
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
+      - uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 1
@@ -639,7 +639,7 @@ jobs:
       # (the job's start, for its deadline: the time limit counts the setup too)
       - name: The job's start
         run: echo "LAND_T0=$(date +%s)" >> "$GITHUB_ENV"
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
+      - uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 1
@@ -656,7 +656,7 @@ jobs:
           git -C "$RUNNER_TEMP/split/ws" checkout -q main
       # (claim.json, from this run's claim job; checked against its digest. Missing or changed: the claim is given back
       # from the claim job's outputs)
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093   # v4
+      - uses: actions/download-artifact@v4
         if: ${{ needs.site_claim.outputs.work == '1' }}
         continue-on-error: true
         with:
@@ -733,7 +733,7 @@ jobs:
       contents: read    # this repository's tools
       id-token: write   # the site's queue: the claim's report
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
+      - uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 1

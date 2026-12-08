@@ -73,7 +73,7 @@ jobs:
           git -C "$D/ws" sparse-checkout set tools data reductions statements
           git -C "$D/ws" checkout -q main
           cp -R "$D/ws/tools" "$D/run/tools"   # (run from a copy: the checkout's HEAD may move)
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093   # v4
+      - uses: actions/download-artifact@v4
         with:
           name: site-claim
           path: ${{ runner.temp }}/split/claim
@@ -94,7 +94,7 @@ jobs:
           D=$RUNNER_TEMP/split
           WS="$D/ws" BC="$D/bc" SITE_SPLIT=work SITE_SPLIT_CLAIM="$D/claim/claim.json" SITE_SPLIT_SHA256="$SHA" SITE_SPLIT_RESULT="$D/result.json" \
             bash "$D/run/tools/site_batch.sh"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4
+      - uses: actions/upload-artifact@v4
         with:
           name: site-result
           path: ${{ runner.temp }}/split/result.json
