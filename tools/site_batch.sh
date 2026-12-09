@@ -2082,6 +2082,8 @@ if (( has_accepted )); then
     # proof: modified), nothing else)
     [[ $SPLIT != land ]] || split_diff_ok "$LIVE" "$C" "${LANDED[@]}" || die "the landing commit is not exactly the gated files: nothing pushed"
     w=$(lu_cap 150); (( w >= 1 )) || { lu_stop "no time for a push"; return 0; }
+    # (the merger's turn, again after the push was prepared: its opening may have passed meanwhile)
+    if (( ${yield_waits:-0} < 90 )) && ! merger_push_ok "$LIVE"; then yield_waits=$(( ${yield_waits:-0} + 1 )); log "the merger's turn: its opening passed while the push was prepared: not pushed"; continue; fi
     pushes=$(( pushes + 1 ))
     out=$(timeout -k 5 "$w" "${G[@]}" "${auth[@]}" push -q origin "$C:refs/heads/main" 2>&1); rc=$?
     if (( rc == 0 )) || { w=$(lu_cap 15); (( w >= 1 )) && [[ $(timeout "$w" "${G[@]}" ls-remote --refs origin refs/heads/main 2>/dev/null | cut -f1) == "$C" ]]; }; then

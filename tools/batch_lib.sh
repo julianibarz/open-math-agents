@@ -671,39 +671,66 @@ gap_wait_for() {  # $1 main as fetched: seconds before a landing may push (BATCH
   echo "$w"
 }
 
-# merger_yield_for <main as fetched>: seconds a landing waits for the merger's turn (0: none), at most
-# BATCH_MERGER_SLICE (20) at a time, so a waiting landing sees the merger's next group at once. 9 Dec 07:53:54-08:21:31Z
-# no pull request merged while the site lanes pushed every ~155 s: the merger pushes a group at most every 180 s
-# (.github/merger-push-gap) after its last, fetching main and building the group from ~92 s before that, and its push
-# is refused when main moved since; the landings' push gap counted only [batch]/[site] commits. The merger's group
-# commits are built before their push (up to minutes), so their commit time says nothing of when they landed: this job
-# notes when it first SAW the newest one on main (BATCH_PUSH_STAMP.merger, "<sha> <epoch>"). A landing may push in the
-# BATCH_MERGER_OPEN (45) seconds after that, the merger fetching for its next group only later; after them it waits
-# for the merger's next group, at most until BATCH_MERGER_YIELD (600) seconds after the first sight (a merger with
-# nothing to merge, or stuck, holds nothing back longer). BATCH_MERGER_YIELD=0 turns it off. The merger's group commit:
-# a merge on main's first-parent line whose subject ends in "(#<pull request>)" and is no [batch]/[site] landing, the
-# newest among main's last 200 first-parent commits (no date cutoff); one made over BATCH_MERGER_YIELD ago gives no
-# turn (it landed long ago too: the merger is idle). Only with a push gap (BATCH_PUSH_GAP), as gap_wait_for.
-merger_yield_for() {
-  local y o sl f m s t now seen age
-  y=${BATCH_MERGER_YIELD:-600}; [[ $y =~ ^[0-9]{1,5}$ ]] || y=600; y=$(( 10#$y ))
-  o=${BATCH_MERGER_OPEN:-45}; [[ $o =~ ^[0-9]{1,4}$ ]] || o=45; o=$(( 10#$o ))
-  sl=${BATCH_MERGER_SLICE:-20}; [[ $sl =~ ^[1-9][0-9]{0,3}$ ]] || sl=20; sl=$(( 10#$sl ))
-  (( y > o )) && [[ ${BATCH_PUSH_GAP:-0} =~ ^[1-9][0-9]*$ ]] || { echo 0; return 0; }   # (no push gap: no turns either)
-  f="${BATCH_PUSH_STAMP:-${BC:-/tmp}/push-stamp}.merger"
-  m=$(git -C "$WS" log --first-parent -n 200 --format='%H %ct %P%x09%s' "$1" 2>/dev/null |
-      awk -F'\t' '{ n = split($1, h, " ") } n == 4 && $2 !~ /^\[(batch|site)\] / && $2 ~ /\(#[0-9]+\)$/ { print h[1], h[2]; exit }')
-  read -r m t <<< "$m"
+# The merger's turn (9 Dec, 07:53:54-08:21:31Z: no pull request merged while the site lanes pushed every ~155 s): the
+# merger pushes a group at most every 180 s (.github/merger-push-gap) after its last, fetching main and building the group
+# from ~88 s after that, and its push is refused when main moved since. A group's commit time is when it was built (up to
+# minutes before its push), so it says nothing of when it landed; nor does the first time a job sees it, unless that job
+# was looking just before (a job that slept, or just started, sees a group late). So a landing may push only in the
+# BATCH_MERGER_OPEN (30) seconds after this job saw a NEW merger group appear while it was polling (its previous look at
+# most BATCH_MERGER_SLICE + 30 s before: the group landed within that), and checks it again right before the push
+# (merger_push_ok, after the push was prepared). Otherwise it waits, BATCH_MERGER_SLICE (20) seconds at a time, for the
+# next group, at most BATCH_MERGER_YIELD (300) seconds after it first saw the current one (a merger with nothing to
+# merge, or stuck, holds nothing back longer); a group built over BATCH_MERGER_IDLE (1800) seconds ago: no turns (the
+# merger idle since). BATCH_MERGER_YIELD=0: off. Only with a push gap (BATCH_PUSH_GAP), as gap_wait_for. State per job:
+# BATCH_PUSH_STAMP.merger, "<group sha> <first seen> <open until> <last look>". The merger's group: a merge on main's
+# first-parent line whose subject ends in "(#<pull request>)" and is no [batch]/[site] landing, the newest among main's
+# last 200 first-parent commits.
+merger_params() {
+  my_y=${BATCH_MERGER_YIELD:-300}; [[ $my_y =~ ^[0-9]{1,5}$ ]] || my_y=300; my_y=$(( 10#$my_y ))
+  my_o=${BATCH_MERGER_OPEN:-30}; [[ $my_o =~ ^[0-9]{1,4}$ ]] || my_o=30; my_o=$(( 10#$my_o ))
+  my_sl=${BATCH_MERGER_SLICE:-20}; [[ $my_sl =~ ^[1-9][0-9]{0,3}$ ]] || my_sl=20; my_sl=$(( 10#$my_sl ))
+  my_idle=${BATCH_MERGER_IDLE:-1800}; [[ $my_idle =~ ^[1-9][0-9]{0,5}$ ]] || my_idle=1800; my_idle=$(( 10#$my_idle ))
+  my_f="${BATCH_PUSH_STAMP:-${BC:-/tmp}/push-stamp}.merger"
+  (( my_y > 0 )) && [[ ${BATCH_PUSH_GAP:-0} =~ ^[1-9][0-9]*$ ]]
+}
+merger_group() {  # $1 main: "<sha> <commit time>" of the merger's newest group, or nothing
+  git -C "$WS" log --first-parent -n 200 --format='%H %ct %P%x09%s' "$1" 2>/dev/null |
+    awk -F'\t' '{ n = split($1, h, " ") } n == 4 && $2 !~ /^\[(batch|site)\] / && $2 ~ /\(#[0-9]+\)$/ { print h[1], h[2]; exit }'
+}
+merger_state() {  # reads $my_f into ms_sha ms_seen ms_open ms_look (decimal; nothing usable: empty / 0)
+  local a b c d
+  ms_sha=""; ms_seen=0; ms_open=0; ms_look=0
+  read -r a b c d < "$my_f" 2>/dev/null || return 0
+  [[ $a =~ ^[0-9a-f]{40}$ && $b =~ ^[0-9]{1,12}$ && $c =~ ^[0-9]{1,12}$ && $d =~ ^[0-9]{1,12}$ ]] || return 0
+  ms_sha=$a; ms_seen=$(( 10#$b )); ms_open=$(( 10#$c )); ms_look=$(( 10#$d ))
+}
+merger_yield_for() {  # $1 main as fetched: seconds to wait for the merger's turn (0: none)
+  local my_y my_o my_sl my_idle my_f ms_sha ms_seen ms_open ms_look m t now
+  merger_params || { echo 0; return 0; }
+  read -r m t <<< "$(merger_group "$1")"
   [[ $m =~ ^[0-9a-f]{40}$ && $t =~ ^[0-9]{1,12}$ ]] || { echo 0; return 0; }
-  now=$(date +%s); seen=0
-  # (made over BATCH_MERGER_YIELD ago: pushed long ago too, the merger idle since: never its turn)
-  (( now - t < y )) || { echo 0; return 0; }
-  if read -r s t < "$f" 2>/dev/null && [[ $s == "$m" && $t =~ ^[0-9]{1,12}$ ]] && (( t <= now )); then seen=$t
-  else seen=$now; printf '%s %s\n' "$m" "$now" > "$f.tmp" 2>/dev/null && mv -f "$f.tmp" "$f" 2>/dev/null; fi
-  age=$(( now - seen ))
-  if (( age < o || age >= y )); then echo 0; return 0; fi
-  t=$(( y - age )); (( t <= sl )) || t=$sl
+  now=$(date +%s); merger_state
+  if (( now - 10#$t >= my_idle )); then ms_sha=$m; ms_seen=$now; ms_open=0
+  elif [[ $ms_sha != "$m" ]]; then
+    # (a new group: an opening only when this job looked at main just before, so the group landed within that time)
+    if (( ms_look > 0 && now >= ms_look && now - ms_look <= my_sl + 30 )); then ms_open=$(( now + my_o )); else ms_open=0; fi
+    ms_sha=$m; ms_seen=$now
+  fi
+  { printf '%s %s %s %s\n' "$ms_sha" "$ms_seen" "$ms_open" "$now" > "$my_f.$$" && mv -f "$my_f.$$" "$my_f"; } 2>/dev/null
+  if (( now - 10#$t >= my_idle || now < ms_open || now - ms_seen >= my_y || now < ms_seen )); then echo 0; return 0; fi
+  t=$(( my_y - (now - ms_seen) )); (( t <= my_sl )) || t=$my_sl
   echo "$t"
+}
+merger_push_ok() {  # $1 main the prepared push goes on: 0 when it may go now (checked right before the push)
+  local my_y my_o my_sl my_idle my_f ms_sha ms_seen ms_open ms_look m t now
+  merger_params || return 0
+  read -r m t <<< "$(merger_group "$1")"
+  [[ $m =~ ^[0-9a-f]{40}$ && $t =~ ^[0-9]{1,12}$ ]] || return 0
+  now=$(date +%s)
+  (( now - 10#$t >= my_idle )) && return 0
+  merger_state
+  [[ $ms_sha == "$m" ]] || return 1   # (a group not weighed yet: merger_yield_for first)
+  (( now < ms_open || now - ms_seen >= my_y ))
 }
 
 # The ids flagged in the review files the merger reads (tools/flagged_hold.sh) at commit $1, one per line, in a file

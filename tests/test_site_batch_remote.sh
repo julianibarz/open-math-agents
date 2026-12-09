@@ -1741,9 +1741,10 @@ SITE_REMOTE_ACCEPT=land run || fail "89f: $(tail -5 "$fx/err")"
 
 fi
 # 91. (9 Dec, 07:53:54-08:21:31Z: no pull request merged while the site lanes pushed every ~155 s) The merger's turn
-# (tools/batch_lib.sh merger_yield_for): BATCH_MERGER_OPEN seconds after this job first saw the merger's newest group on
-# main a landing may push; after that it waits for the merger's next group (released at once when it appears), at most
-# BATCH_MERGER_YIELD after the first sight; BATCH_MERGER_YIELD=0: no turns; a group made over BATCH_MERGER_YIELD ago: none
+# (tools/batch_lib.sh merger_yield_for, merger_push_ok): a landing pushes only in the BATCH_MERGER_OPEN seconds after it
+# saw a NEW merger group appear while it was looking (released at once); a group first seen late (no look just before),
+# whatever its commit time, gives no opening: it waits for the next, at most BATCH_MERGER_YIELD after the first sight;
+# BATCH_MERGER_YIELD=0: no turns; a group built over BATCH_MERGER_IDLE ago: none
 if want 91; then
 merger_commit() {   # a merge commit on main as the merger's group makes, made $1 seconds ago
   local t; t=$(( $(date +%s) - $1 ))
@@ -1752,29 +1753,47 @@ merger_commit() {   # a merge commit on main as the merger's group makes, made $
     GIT_COMMITTER_DATE="@$t +0000" GIT_AUTHOR_DATE="@$t +0000" git merge -q --no-ff -m "mo-1 (#77$RANDOM)" "$b" &&
     git push -q "file://$fx/origin.git" HEAD:main ) > /dev/null 2>&1 || fail "91: the merger commit"
 }
-yrun() { BATCH_PUSH_GAP=1 BATCH_MERGER_OPEN=2 BATCH_MERGER_SLICE=1 SITE_REMOTE_ACCEPT=land run; }   # run is a function: no env
-setup; echo "911 statements/n9.lean alice fine-n9" | claim; merger_commit 5
-printf '%s %s\n' "$(git --git-dir="$fx/origin.git" rev-parse main)" $(( $(date +%s) - 5 )) > "$fx/st91.merger"
+yrun() { BATCH_PUSH_GAP=1 BATCH_MERGER_OPEN=20 BATCH_MERGER_SLICE=1 SITE_REMOTE_ACCEPT=land run; }   # run is a function: no env
+# (a) waiting since the current group, released by the next one, seen while looking
+setup; echo "911 statements/n9.lean alice fine-n9" | claim; merger_commit 5; now=$(date +%s)
+echo "$(git --git-dir="$fx/origin.git" rev-parse main) $(( now - 5 )) 0 $(( now - 1 ))" > "$fx/st91.merger"
 ( sleep 6; merger_commit 0 ) & mp=$!; t0=$(date +%s)
 BATCH_PUSH_STAMP="$fx/st91" BATCH_MERGER_YIELD=60 yrun || fail "91: $(tail -5 "$fx/err")"
 wait "$mp"; el=$(( $(date +%s) - t0 ))
-grep -q "the merger's turn" "$fx/err" && [[ $(reported 911) == landed* ]] && (( el < 45 )) ||
+grep -q "the merger's turn" "$fx/err" && [[ $(reported 911) == landed* ]] && (( el >= 5 && el < 45 )) ||
   fail "91: waits/release: ${el}s, $(grep -E "merger|push gap|landed" "$fx/err" | tail -3) / $(reported 911)"
 (( $(git --git-dir="$fx/origin.git" log --first-parent --format=%s -3 main | grep -c '(#77') >= 1 )) &&
   [[ $(git --git-dir="$fx/origin.git" log --first-parent --format=%s -1 main) == '[site]'* ]] || fail "91: the landing did not follow the merger's next group: $(git --git-dir="$fx/origin.git" log --first-parent --format=%s -3 main)"
+# (b) BATCH_MERGER_YIELD=0: no turns
 setup; echo "912 statements/n9.lean alice fine-n9" | claim; merger_commit 5
-printf '%s %s\n' "$(git --git-dir="$fx/origin.git" rev-parse main)" $(( $(date +%s) - 5 )) > "$fx/st91b.merger"
 BATCH_PUSH_STAMP="$fx/st91b" BATCH_MERGER_YIELD=0 yrun || fail "91b: $(tail -5 "$fx/err")"
 ! grep -q "the merger's turn" "$fx/err" && [[ $(reported 912) == landed* ]] || fail "91b: $(grep -E "merger" "$fx/err" | tail -2) / $(reported 912)"
-# (a group made over BATCH_MERGER_YIELD ago: the merger idle since, no turn)
+# (c) a group built over BATCH_MERGER_IDLE ago: the merger idle since, no turn
 setup; echo "913 statements/n9.lean alice fine-n9" | claim; merger_commit 100
-BATCH_PUSH_STAMP="$fx/st91c" BATCH_MERGER_YIELD=30 yrun || fail "91c: $(tail -5 "$fx/err")"
+BATCH_PUSH_STAMP="$fx/st91c" BATCH_MERGER_YIELD=30 BATCH_MERGER_IDLE=60 yrun || fail "91c: $(tail -5 "$fx/err")"
 ! grep -q "the merger's turn" "$fx/err" && [[ $(reported 913) == landed* ]] || fail "91c: $(grep -E "merger" "$fx/err" | tail -2) / $(reported 913)"
-# (the yield ends BATCH_MERGER_YIELD after the first sight, with no next group)
-setup; echo "914 statements/n9.lean alice fine-n9" | claim; merger_commit 5
-printf '%s %s\n' "$(git --git-dir="$fx/origin.git" rev-parse main)" $(( $(date +%s) - 5 )) > "$fx/st91d.merger"; t0=$(date +%s)
-BATCH_PUSH_STAMP="$fx/st91d" BATCH_MERGER_YIELD=12 yrun || fail "91d: $(tail -5 "$fx/err")"
-grep -q "the merger's turn" "$fx/err" && [[ $(reported 914) == landed* ]] || fail "91d: $(grep -E "merger" "$fx/err" | tail -2) / $(reported 914)"
+# (d) first sight late (no state: a job just started), the group built long before it was seen (commit time 50 s ago,
+# over BATCH_MERGER_YIELD): no opening, it waits BATCH_MERGER_YIELD from the first sight, then lands
+setup; echo "914 statements/n9.lean alice fine-n9" | claim; merger_commit 50; t0=$(date +%s)
+BATCH_PUSH_STAMP="$fx/st91d" BATCH_MERGER_YIELD=12 yrun || fail "91d: $(tail -5 "$fx/err")"; el=$(( $(date +%s) - t0 ))
+grep -q "the merger's turn" "$fx/err" && [[ $(reported 914) == landed* ]] && (( el >= 11 )) ||
+  fail "91d: ${el}s, $(grep -E "merger" "$fx/err" | tail -2) / $(reported 914)"
+# (e) merger_yield_for / merger_push_ok themselves: an opening only for a group seen right after a look; the push check
+# refuses an unweighed group and a passed opening, allows inside the opening and after the yield
+setup; merger_commit 5; main1=$(git --git-dir="$fx/origin.git" rev-parse main)
+git clone -q "file://$fx/origin.git" "$fx/ylib"
+yl() { ( cd "$fx/ylib" && git fetch -q origin main && WS="$fx/ylib" BATCH_PUSH_GAP=1 BATCH_PUSH_STAMP="$fx/yl" BATCH_MERGER_YIELD=100 BATCH_MERGER_OPEN=30 \
+  BATCH_MERGER_SLICE=20 bash -c 'source "$0"; '"$1"' FETCH_HEAD' "$fx/repo/tools/batch_lib.sh" ) 2>/dev/null; }
+r=$(yl merger_yield_for); [[ $r == 20 ]] || fail "91e: late first sight: wait ${r:-none} (want 20)"
+yl merger_push_ok && fail "91e: push allowed before the next group"
+merger_commit 0; r=$(yl merger_yield_for); [[ $r == 0 ]] || fail "91e: a new group seen right after a look: wait ${r:-none} (want 0)"
+yl merger_push_ok || fail "91e: push refused inside the opening"
+read -r a b c d < "$fx/yl.merger"; echo "$a $(( b - 40 )) $(( c - 40 )) $d" > "$fx/yl.merger"
+yl merger_push_ok && fail "91e: push allowed after the opening passed"
+merger_commit 0; yl merger_push_ok && fail "91e: push allowed on a group not weighed yet"
+echo "$(git --git-dir="$fx/origin.git" rev-parse main) $(( $(date +%s) - 200 )) 0 $(( $(date +%s) - 200 ))" > "$fx/yl.merger"
+yl merger_push_ok || fail "91e: push refused after the yield ended"
+r=$(yl merger_yield_for); [[ $r == 0 ]] || fail "91e: yield past BATCH_MERGER_YIELD: ${r:-none}"
 
 fi
 case_done
