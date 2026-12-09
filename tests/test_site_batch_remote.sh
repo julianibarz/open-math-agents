@@ -42,7 +42,7 @@ CASE_SECONDS="1:3 2:15 3:4 4:5 5:11 6:3 7:3 8:2 7b:8 9:2 10:7 11:44 12:12 13:1 1
 24:10 25:2 26:77 27:7 28:10 29:10 30:2 31:2 32:4 33:3 34:2 35:2 36:11 37:43 38:3 39:11 40:12 41:111 42:3 43:4 44:2
 45:51 46:7 47:43 48:2 49:5 50:76 51:9 52:10 53:17 54:9 55:21 56:66 57:2 58:16 59:13 60:8 61:3 62:17 63:15 64:13 65:21
 66:1 67:9 68:12 69:3 71:61 72:6 73:5 74:4 75:2 76:5 77:8 78:3 79:1 80:3 71b:172 71c:71 70:5 81:11 82:6 83:31 84:3
-85:64 86:83 87:3 88:73 89:30"
+85:64 86:83 87:3 88:73 89:30 91:40"
 # The case ids, from this file's own guards (a guard that is not `if want <id>; then` at a line's start is no case)
 ALLCASES=" $(awk '/^if want [^;[:space:]]+; then/ { c = $3; sub(/;$/, "", c); printf "%s ", c }' "$0") "
 [[ $ALLCASES =~ [^[:space:]] ]] || { echo "no cases found in $0" >&2; exit 2; }
@@ -1738,6 +1738,29 @@ SITE_REMOTE_ACCEPT=land run || fail "89e: $(tail -5 "$fx/err")"
 setup; seed_proof; echo "896 proofs/s2.lean alice p-s2 replacesmain noshort" | claim
 SITE_REMOTE_ACCEPT=land run || fail "89f: $(tail -5 "$fx/err")"
 [[ $(local_checks) == 1 && $(cat "$fx/calls") == proofs/s2.lean ]] || fail "89f: $(reported 896), local $(local_checks)"
+
+fi
+# 91. (9 Dec, 07:53-08:21Z: no pull request merged while the site lanes pushed every ~155 s) The merger's turn: once
+# BATCH_MERGER_GAP - 100 s passed since the last merger commit (a merge that is no landing), a landing waits for its
+# next group, at most BATCH_MERGER_YIELD after it; BATCH_MERGER_YIELD=0: no wait
+if want 91; then
+merger_commit() {   # a merge commit on main, as the merger's group makes, dated $1 seconds ago
+  local t; t=$(( $(date +%s) - $1 ))
+  ( cd "$fx/seed" && git checkout -q -b "m$1-$RANDOM" main && echo "$1" > "mfile$1" && git add -A && git commit -qm side &&
+    git checkout -q main && GIT_COMMITTER_DATE="@$t +0000" GIT_AUTHOR_DATE="@$t +0000" git merge -q --no-ff -m "mo-1 (#77$1)" - &&
+    git push -q "file://$fx/origin.git" main ) > /dev/null 2>&1 || fail "91: the merger commit"
+}
+setup; echo "911 statements/n9.lean alice fine-n9" | claim; merger_commit 100; t0=$(date +%s)
+BATCH_PUSH_GAP=5 BATCH_PUSH_STAMP="$fx/stamp91" BATCH_MERGER_GAP=180 BATCH_MERGER_YIELD=110 SITE_REMOTE_ACCEPT=land run || fail "91: $(tail -5 "$fx/err")"
+grep -q "the merger's turn: its last group" "$fx/err" && [[ $(reported 911) == landed* ]] && (( $(date +%s) - t0 >= 8 )) ||
+  fail "91: no wait for the merger: $(grep -E "merger|push gap|landed" "$fx/err" | tail -3) / $(reported 911)"
+setup; echo "912 statements/n9.lean alice fine-n9" | claim; merger_commit 100
+BATCH_PUSH_GAP=5 BATCH_PUSH_STAMP="$fx/stamp91b" BATCH_MERGER_GAP=180 BATCH_MERGER_YIELD=0 SITE_REMOTE_ACCEPT=land run || fail "91b: $(tail -5 "$fx/err")"
+! grep -q "the merger's turn" "$fx/err" && [[ $(reported 912) == landed* ]] || fail "91b: $(grep -E "merger" "$fx/err" | tail -2) / $(reported 912)"
+# (a merger commit older than BATCH_MERGER_GAP - 100 s: before its turn, nothing waits)
+setup; echo "913 statements/n9.lean alice fine-n9" | claim; merger_commit 10
+BATCH_PUSH_GAP=5 BATCH_PUSH_STAMP="$fx/stamp91c" BATCH_MERGER_GAP=180 BATCH_MERGER_YIELD=600 SITE_REMOTE_ACCEPT=land run || fail "91c: $(tail -5 "$fx/err")"
+! grep -q "the merger's turn" "$fx/err" && [[ $(reported 913) == landed* ]] || fail "91c: $(grep -E "merger" "$fx/err" | tail -2) / $(reported 913)"
 
 fi
 case_done

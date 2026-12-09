@@ -668,6 +668,26 @@ gap_wait_for() {  # $1 main as fetched: seconds before a landing may push (BATCH
   on=$(git -C "$WS" log -1 --first-parent --since=1.hour.ago --format=%ct -E --grep='^\[(batch|site)\] ' "$1" 2>/dev/null)
   [[ $on =~ ^[0-9]+$ ]] && (( on > last )) && last=$on
   w=$(( last + BATCH_PUSH_GAP - $(date +%s) )); (( w <= BATCH_PUSH_GAP )) || w=$BATCH_PUSH_GAP; (( w > 0 )) || w=0
+  # The merger's turn (9 Dec, 07:53-08:21Z: no pull request merged while the site lanes pushed every ~155 s): the
+  # merger pushes a group at most every BATCH_MERGER_GAP (180 s, .github/merger-push-gap) from its last one, fetching
+  # main and building the group from FETCH_TIMEOUT (90 s) + 2 before that (tools/git_merge.sh prefetch_paced_batch), and
+  # its push is refused when main moved since. From BATCH_MERGER_GAP - 100 s after the last merger commit on main (a merge
+  # commit that is no [batch]/[site] landing; its commit time, a little before its push), a landing waits for the next
+  # group, at most until BATCH_MERGER_YIELD (600 s) after its last one: a merger with nothing to merge, or stuck, holds
+  # nothing back longer. BATCH_MERGER_YIELD=0 turns it off.
+  local y g m age yw
+  y=${BATCH_MERGER_YIELD:-600}; [[ $y =~ ^[0-9]{1,5}$ ]] || y=600; y=$(( 10#$y ))
+  g=${BATCH_MERGER_GAP:-180}; [[ $g =~ ^[0-9]{1,5}$ ]] || g=180; g=$(( 10#$g ))
+  if (( y > 0 )); then
+    m=$(git -C "$WS" log -1 --first-parent --merges --since=1.hour.ago --format=%ct --invert-grep -E --grep='^\[(batch|site)\] ' "$1" 2>/dev/null)
+    if [[ $m =~ ^[0-9]+$ ]]; then
+      age=$(( $(date +%s) - m ))
+      if (( age >= (g > 100 ? g - 100 : 0) && age < y )); then
+        yw=$(( y - age )); (( yw <= w )) || w=$yw; (( w <= BATCH_PUSH_GAP )) || w=$BATCH_PUSH_GAP
+        echo "the merger's turn: its last group ${age}s ago (gap ${g}s): waiting for its next, at most ${y}s after its last" >&2
+      fi
+    fi
+  fi
   echo "$w"
 }
 
