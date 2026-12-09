@@ -216,7 +216,7 @@ case "${1:-}" in
   --land-group)  # batches the loop checked (their saved state in $BC.<n>) land in ONE push: each one's commit (the head
                  # as second parent, as alone) on top of the one before; then each is credited and reported as alone
     shift; (( $# )) || exit 0
-    members=(); merged=0; attempts=0; gap_waits=0; tried_tip=""; nothing=0
+    members=(); merged=0; attempts=0; gap_waits=0; yield_waits=0; quiet_waits=0; tried_tip=""; nothing=0
     : > "$BC.group.log"
     while (( attempts < 20 )); do
       attempts=$(( attempts + 1 ))
@@ -224,10 +224,19 @@ case "${1:-}" in
       live=$(git -C "$WS" rev-parse refs/batch/main)
       # a push GitHub took without answering: the last attempt's chain is on main already
       if [[ -n $tried_tip ]] && git -C "$WS" merge-base --is-ancestor "$tried_tip" "$live"; then merged=1; break; fi
-      w=$(merger_yield_for "$live")   # (the merger's turn: tools/batch_lib.sh; waits of their own, not counted as attempts)
-      if (( w > 0 && ${yield_waits:-0} < 90 )); then
-        (( ${yield_waits:-0} % 6 )) || echo "$(date -u +%H:%M:%S) the merger's turn: the group waits for its next" >&2
-        yield_waits=$(( ${yield_waits:-0} + 1 )); attempts=$(( attempts - 1 )); sleep "$w"; continue
+      # (the merger's turn: tools/batch_lib.sh; waits of their own, not counted as attempts; past 90 yield waits a quiet
+      # main only; past MERGER_QUIET_WAITS quiet waits the group is not pushed in this run: PUSH_FAILED, tried again later)
+      read -r w wk <<< "$(merger_yield_for "$live" $(( ${yield_waits:-0} >= 90 )))"
+      if (( ${w:-0} > 0 )); then
+        if [[ $wk == quiet ]]; then
+          if (( ${quiet_waits:-0} >= ${MERGER_QUIET_WAITS:-160} )); then echo "$(date -u +%H:%M:%S) the merger's turn: main never quiet long enough: the group is not pushed in this run" >&2; break; fi
+          (( ${quiet_waits:-0} % 8 )) || echo "$(date -u +%H:%M:%S) the merger's turn: the group waits for a quiet main" >&2
+          quiet_waits=$(( ${quiet_waits:-0} + 1 ))
+        else
+          (( ${yield_waits:-0} % 6 )) || echo "$(date -u +%H:%M:%S) the merger's turn: the group waits for its next" >&2
+          yield_waits=$(( ${yield_waits:-0} + 1 ))
+        fi
+        attempts=$(( attempts - 1 )); sleep "$w"; continue
       fi
       w=$(gap_wait_for "$live")
       if (( w > 0 && gap_waits < 40 )); then
@@ -243,9 +252,10 @@ case "${1:-}" in
       auth=()
       [[ -n ${GH_TOKEN:-} ]] && auth=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)")
       merger_push_s=150
-      if (( ${yield_waits:-0} < 90 )) && ! merger_push_ok "$live"; then   # (the merger's turn, again after the group was prepared)
-        yield_waits=$(( ${yield_waits:-0} + 1 ))
-        echo "$(date -u +%H:%M:%S) the merger's turn: its opening passed while the group was prepared: not pushed" >&2
+      if ! merger_push_ok "$live" $(( ${yield_waits:-0} >= 90 )); then   # (the merger's turn, again after the group was prepared)
+        if (( ${yield_waits:-0} < 90 )); then yield_waits=$(( ${yield_waits:-0} + 1 )); else quiet_waits=$(( ${quiet_waits:-0} + 1 )); fi
+        echo "$(date -u +%H:%M:%S) the merger's turn: its opening passed, or main moved, while the group was prepared: not pushed" >&2
+        (( ${quiet_waits:-0} < ${MERGER_QUIET_WAITS:-160} )) || break
         tried_tip=""; attempts=$(( attempts - 1 )); continue
       fi
       if out=$(timeout -k 5 "$merger_push_s" git -C "$WS" "${auth[@]}" push -q origin "$tip:refs/heads/main" 2>&1) ||
@@ -668,6 +678,7 @@ fi
 if (( RESUME )); then source "$BC/land.sh" || die "no landing record for #$PR"; fi
 if (( accepted_any && ! DRY_RUN && ! CREDIT_ONLY && ! SAVED )); then
   head_still_checked; hs=$?
+  yield_waits=0; quiet_waits=0   # (the merger's turn: its waits counted per landing)
   for (( try = 1; try <= 20 && hs == 0; try++ )); do
     if (( try == 11 )); then head_still_checked || break; fi
     # The head again before every attempt, through git (fast here, unlike the API): a pull request updated meanwhile
@@ -680,10 +691,18 @@ if (( accepted_any && ! DRY_RUN && ! CREDIT_ONLY && ! SAVED )); then
     # --loop: landings at least BATCH_PUSH_GAP apart, across jobs too (main's last batch commit), checked again before
     # every attempt (a waiting attempt is not counted)
     # the merger's turn (tools/batch_lib.sh merger_yield_for): waits of their own, in slices, not counted as tries
-    gap_wait=$(merger_yield_for "$LIVE")
-    if (( gap_wait > 0 && ${yield_waits:-0} < 90 )); then
-      (( ${yield_waits:-0} % 6 )) || log "the merger's turn: waiting for its next group"
-      yield_waits=$(( ${yield_waits:-0} + 1 )); try=$(( try - 1 )); sleep "$gap_wait"; continue
+    # (past 90 yield waits a quiet main only; past MERGER_QUIET_WAITS quiet waits not pushed in this run: PUSH_FAILED)
+    read -r gap_wait wk <<< "$(merger_yield_for "$LIVE" $(( ${yield_waits:-0} >= 90 )))"
+    if (( ${gap_wait:-0} > 0 )); then
+      if [[ $wk == quiet ]]; then
+        if (( ${quiet_waits:-0} >= ${MERGER_QUIET_WAITS:-160} )); then log "the merger's turn: main never quiet long enough: not pushed in this run"; break; fi
+        (( ${quiet_waits:-0} % 8 )) || log "the merger's turn: waiting for a quiet main"
+        quiet_waits=$(( ${quiet_waits:-0} + 1 ))
+      else
+        (( ${yield_waits:-0} % 6 )) || log "the merger's turn: waiting for its next group"
+        yield_waits=$(( ${yield_waits:-0} + 1 ))
+      fi
+      try=$(( try - 1 )); sleep "$gap_wait"; continue
     fi
     gap_wait=$(gap_wait_for "$LIVE")
     if (( gap_wait > 0 && ${gap_waits:-0} < 40 )); then
@@ -699,7 +718,12 @@ if (( accepted_any && ! DRY_RUN && ! CREDIT_ONLY && ! SAVED )); then
     auth=()
     [[ -n ${GH_TOKEN:-} ]] && auth=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)")
     merger_push_s=150
-    if (( ${yield_waits:-0} < 90 )) && ! merger_push_ok "$LIVE"; then yield_waits=$(( ${yield_waits:-0} + 1 )); log "the merger's turn: its opening passed while the landing was prepared: not pushed"; try=$(( try - 1 )); continue; fi
+    if ! merger_push_ok "$LIVE" $(( ${yield_waits:-0} >= 90 )); then
+      if (( ${yield_waits:-0} < 90 )); then yield_waits=$(( ${yield_waits:-0} + 1 )); else quiet_waits=$(( ${quiet_waits:-0} + 1 )); fi
+      log "the merger's turn: its opening passed, or main moved, while the landing was prepared: not pushed"
+      (( ${quiet_waits:-0} < ${MERGER_QUIET_WAITS:-160} )) || break
+      try=$(( try - 1 )); continue
+    fi
     if out=$(timeout -k 5 "$merger_push_s" "${G[@]}" "${auth[@]}" push -q origin "$C:refs/heads/main" 2>&1); then MERGED=$C; break; fi
     if [[ $(timeout 15 "${G[@]}" ls-remote --refs origin refs/heads/main 2>/dev/null | cut -f1) == "$C" ]]; then MERGED=$C; break; fi
     log "push $try refused: $(printf '%s' "$out" | grep -E 'rejected|error|remote:' | head -2 | tr '\n' ' ' | cut -c1-200)"

@@ -690,21 +690,31 @@ gap_wait_for() {  # $1 main as fetched: seconds before a landing may push (BATCH
 # first-parent line whose subject ends in "(#<pull request>)" and is no [batch]/[site] landing, the newest among main's
 # last 200 first-parent commits.
 # Quiet main (9 Dec, 14:06-14:37Z: no group for 31 min, 2,234 pull requests queued, while [site] landings pushed every
-# ~150-200 s from 14:20Z once each job's 600 s yield for the 14:06:04Z group was over): once the yield is over, or the
-# merger idle, a landing pushes only when main has not moved for BATCH_MERGER_QUIET (360) seconds, so a stuck merger
-# still gets windows (it fetches main, builds and pushes a group in ~90-180 s once its gap is over) and the landings
-# space themselves out across jobs (all read the same main). When main moved: its tip's commit time, or, when later and
-# this job was looking just before (its previous look at most BATCH_MERGER_SLICE + 30 s earlier), the start of the
-# look that first saw that tip. BATCH_MERGER_QUIET=0: off (pushes as soon as the yield is over, as before).
+# ~150-200 s from 14:20Z once each job's 600 s yield for the 14:06:04Z group was over): once the yield is over (its time,
+# or the caller's yield waits spent: <spent> 1), or the merger idle, a landing pushes only when main has not moved for
+# BATCH_MERGER_QUIET (480) seconds plus a jitter of this job's own (0-59 s, from its run, job, shard and process: jobs that wait
+# together do not all push in the same slice), so a stuck merger still gets windows (it fetches main, builds and pushes
+# a group in ~90-180 s once its gap of 180 s is over, and holds its next turn ~280 s after a refused push) and the
+# landings space themselves out across jobs (all read the same main). A heuristic, not a bound. Main's quiet starts
+# when this job first noted its tip: then, when the previous look was just before (at most
+# BATCH_MERGER_SLICE + 30 s earlier), else at the tip's commit time, never later than when it was noted (a commit dated
+# ahead of this clock: from then). The callers bound the quiet waits themselves (MERGER_QUIET_WAITS slices) and, past
+# them, land nothing (the files wait for the next run), never a push on a main that is not quiet. merger_push_ok refuses
+# a tip other than the one noted (found by a retip: merger_yield_for weighs it first). BATCH_MERGER_QUIET=0: off.
 merger_params() {
   my_y=${BATCH_MERGER_YIELD:-600}; [[ $my_y =~ ^[0-9]{1,5}$ ]] || my_y=600; my_y=$(( 10#$my_y ))
   my_o=${BATCH_MERGER_OPEN:-45}; [[ $my_o =~ ^[0-9]{1,4}$ ]] || my_o=45; my_o=$(( 10#$my_o ))
   my_sl=${BATCH_MERGER_SLICE:-15}; [[ $my_sl =~ ^[1-9][0-9]{0,3}$ ]] || my_sl=15; my_sl=$(( 10#$my_sl ))
   my_idle=${BATCH_MERGER_IDLE:-1800}; [[ $my_idle =~ ^[1-9][0-9]{0,5}$ ]] || my_idle=1800; my_idle=$(( 10#$my_idle ))
   my_d=${BATCH_MERGER_DONE:-70}; [[ $my_d =~ ^[0-9]{1,4}$ ]] || my_d=70; my_d=$(( 10#$my_d ))
-  my_q=${BATCH_MERGER_QUIET:-360}; [[ $my_q =~ ^[0-9]{1,5}$ ]] || my_q=360; my_q=$(( 10#$my_q ))
   (( my_o <= my_d - 10 )) || { my_o=$(( my_d - 10 )); (( my_o >= 0 )) || my_o=0; }   # (an opening leaves a push 10 s)
   my_f="${BATCH_PUSH_STAMP:-${BC:-/tmp}/push-stamp}.merger"
+  my_q=${BATCH_MERGER_QUIET:-480}; [[ $my_q =~ ^[0-9]{1,5}$ ]] || my_q=480; my_q=$(( 10#$my_q ))
+  if (( my_q > 0 )); then
+    local j jt; j=$(printf '%s' "${GITHUB_RUN_ID:-} ${GITHUB_JOB:-} ${BATCH_SHARD:-} $$ $my_f" | cksum | cut -d' ' -f1); [[ $j =~ ^[0-9]+$ ]] || j=0
+    jt=${BATCH_MERGER_JITTER:-60}; [[ $jt =~ ^[0-9]{1,4}$ ]] || jt=60; jt=$(( 10#$jt ))
+    (( jt == 0 )) || my_q=$(( my_q + j % jt ))
+  fi
   (( my_y > 0 )) && [[ ${BATCH_PUSH_GAP:-0} =~ ^[1-9][0-9]*$ ]]
 }
 merger_group() {  # $1 main: "<sha> <commit time>" of the merger's newest group, or nothing
@@ -715,33 +725,42 @@ merger_state() {  # reads $my_f into ms_sha ms_seen ms_open ms_look ms_tip ms_ts
   local a b c d e f
   ms_sha=""; ms_seen=0; ms_open=0; ms_look=0; ms_tip=""; ms_tseen=0
   [[ -r $my_f ]] || return 0
-  read -r a b c d e f < "$my_f" 2>/dev/null || return 0
+  read -r a b c d e f < "$my_f" 2>/dev/null || [[ -n ${a:-} ]] || return 0
   [[ $a =~ ^[0-9a-f]{40}$ && $b =~ ^[0-9]{1,12}$ && $c =~ ^[0-9]{1,12}$ && $d =~ ^[0-9]{1,12}$ ]] || return 0
   ms_sha=$a; ms_seen=$(( 10#$b )); ms_open=$(( 10#$c )); ms_look=$(( 10#$d ))
-  # (a state file written before the quiet rule has four fields: the tip unknown, its commit time alone counts)
-  [[ $e =~ ^[0-9a-f]{40}$ && $f =~ ^[0-9]{1,12}$ ]] && { ms_tip=$e; ms_tseen=$(( 10#$f )); }
+  # (a state file written before the quiet rule has four fields: no tip noted, merger_yield_for notes it)
+  [[ ${e:-} =~ ^[0-9a-f]{40}$ && ${f:-} =~ ^[0-9]{1,12}$ ]] && { ms_tip=$e; ms_tseen=$(( 10#$f )); }
   return 0
 }
-merger_quiet() {  # $1 main, $2 now: seconds main must still stay quiet before a landing may push (0: may push now);
-                  # reads ms_tip ms_tseen (the tip as last noted and when it was first seen)
-  local ct since
-  (( my_q > 0 )) || { echo 0; return 0; }
-  ct=$(git -C "$WS" log -1 --format=%ct "$1" 2>/dev/null); [[ $ct =~ ^[0-9]{1,12}$ ]] || { echo 0; return 0; }
-  since=$(( 10#$ct ))
-  [[ $ms_tip == $(git -C "$WS" rev-parse -q --verify "$1^{commit}" 2>/dev/null) ]] && (( ms_tseen > since )) && since=$ms_tseen
-  (( since <= $2 )) || since=$2   # (a commit dated ahead of this clock: quiet counted from now)
-  since=$(( since + my_q - $2 )); (( since > 0 )) || since=0
-  echo "$since"
+merger_note_tip() {  # $1 tip of main as fetched, $2 this look's start, $3 now: notes when main's quiet started (ms_tip ms_tseen)
+  local ct
+  [[ $1 =~ ^[0-9a-f]{40}$ ]] || return 0
+  [[ $1 == "$ms_tip" ]] && (( ms_tseen <= $3 )) && return 0   # (noted before, by a clock not ahead of this one)
+  if [[ $1 == "$ms_tip" ]]; then ms_tseen=$3; return 0; fi    # (noted by a clock ahead: quiet from now)
+  if (( ms_look > 0 && $2 - ms_look <= my_sl + 30 )); then ms_tseen=$3   # (landed since the previous look: quiet from now, the later bound)
+  else
+    ct=$(git -C "$WS" log -1 --format=%ct "$1" 2>/dev/null); [[ $ct =~ ^[0-9]{1,12}$ ]] || ct=$3
+    ms_tseen=$(( 10#$ct ))
+  fi
+  (( ms_tseen <= $3 )) || ms_tseen=$3   # (a commit dated ahead of this clock: quiet from now)
+  ms_tip=$1
 }
-merger_yield_for() {  # $1 main as fetched: seconds to wait for the merger's turn (0: none)
+merger_quiet() {  # $1 now: seconds main must still stay quiet (0: a landing may push), from ms_tseen
+  local q
+  (( my_q > 0 )) && [[ -n $ms_tip ]] || { echo 0; return 0; }
+  q=$(( ms_tseen + my_q - $1 )); (( q > 0 )) || q=0
+  echo "$q"
+}
+merger_yield_for() {  # $1 main as fetched, $2 1: the caller's yield waits spent; prints "<seconds to wait> <why>"
+                      # (why: yield, quiet or none; 0 seconds: a landing may push now)
   local my_y my_o my_sl my_idle my_d my_q my_f ms_sha ms_seen ms_open ms_look ms_tip ms_tseen m t now look tip q
-  merger_params || { echo 0; return 0; }
+  merger_params || { echo "0 none"; return 0; }
   read -r m t <<< "$(merger_group "$1")"
-  [[ $m =~ ^[0-9a-f]{40}$ && $t =~ ^[0-9]{1,12}$ ]] || { echo 0; return 0; }
+  [[ $m =~ ^[0-9a-f]{40}$ && $t =~ ^[0-9]{1,12}$ ]] || { echo "0 none"; return 0; }
   now=$(date +%s); merger_state
   look=$now; [[ ${merger_t0:-} =~ ^[0-9]{1,12}$ ]] && (( 10#$merger_t0 <= now )) && look=$(( 10#$merger_t0 ))   # (the fetch's start)
-  # (the clock stepped back: what was noted is weighed again from now, no opening)
-  if (( ms_seen > now || ms_look > look )); then ms_seen=$now; ms_open=0; ms_look=0; fi
+  # (the clock stepped back: what was noted is weighed again from now, no opening, the tip noted again)
+  if (( ms_seen > now || ms_look > look || ms_tseen > now )); then ms_seen=$now; ms_open=0; ms_look=0; ms_tip=""; ms_tseen=0; fi
   if (( now - 10#$t >= my_idle )); then ms_sha=$m; ms_seen=$now; ms_open=0
   elif [[ $ms_sha != "$m" ]]; then
     # (a new group: an opening only when this job's previous look started just before this one, so the group landed
@@ -749,47 +768,51 @@ merger_yield_for() {  # $1 main as fetched: seconds to wait for the merger's tur
     if (( ms_look > 0 && look - ms_look <= my_sl + 30 )); then ms_open=$(( ms_look + my_o )); else ms_open=0; fi
     ms_sha=$m; ms_seen=$now
   fi
-  # (main's tip: first seen at this look's start when the previous look was just before, else its commit time alone)
   tip=$(git -C "$WS" rev-parse -q --verify "$1^{commit}" 2>/dev/null) || tip=""
-  if [[ -n $tip && $tip != "$ms_tip" ]]; then
-    if (( ms_look > 0 && look - ms_look <= my_sl + 30 )); then ms_tseen=$look; else ms_tseen=0; fi
-    ms_tip=$tip
-  fi
+  merger_note_tip "$tip" "$look" "$now"
   { printf '%s %s %s %s %s %s\n' "$ms_sha" "$ms_seen" "$ms_open" "$look" "${ms_tip:-0}" "$ms_tseen" > "$my_f.$BASHPID" && mv -f "$my_f.$BASHPID" "$my_f" || rm -f "$my_f.$BASHPID"; } 2>/dev/null
-  (( now < ms_open )) && { echo 0; return 0; }
-  if (( now - 10#$t >= my_idle || now - ms_seen >= my_y )); then
-    # (the yield over, or the merger idle: quiet main)
-    q=$(merger_quiet "$1" "$now"); (( q <= my_sl )) || q=$my_sl
-    echo "$q"; return 0
+  (( now < ms_open )) && { echo "0 none"; return 0; }
+  if (( now - 10#$t >= my_idle || now - ms_seen >= my_y )) || [[ ${2:-0} == 1 ]]; then
+    # (the yield over, or spent, or the merger idle: a quiet main)
+    q=$(merger_quiet "$now"); (( q <= my_sl )) || q=$my_sl
+    if (( q > 0 )); then echo "$q quiet"; else echo "0 none"; fi
+    return 0
   fi
   t=$(( my_y - (now - ms_seen) )); (( t <= my_sl )) || t=$my_sl
-  echo "$t"
+  echo "$t yield"
 }
-# merger_push_ok <main the prepared push goes on>: 0 when it may go now (checked right before the push), and
+# merger_push_ok <main the prepared push goes on> [<spent>]: 0 when it may go now (checked right before the push), and
 # merger_push_s: the seconds the push may take (callers cut their push's timeout to it). Inside an opening the push must
 # END by BATCH_MERGER_DONE (70) seconds after the previous look's start (timeout -k 5: killed by 75, leaving GitHub ~15 s
 # to finish a push already sent) (the group landed after it; the merger's next
 # group reads main from ~91 s after its landing at the earliest, tools/merger_spacing.sh): a push cut there is looked for
-# on main as any cut push (took_late / ls-remote). Under 10 s left: no push. Outside openings (no turns, the yield over,
-# the merger idle): 150, as before.
+# on main as any cut push (took_late / ls-remote). Under 10 s left: no push. Outside openings (the yield over or spent,
+# the merger idle): only on the tip merger_yield_for noted, quiet long enough; 150 s then, as before.
 merger_push_ok() {
-  local my_y my_o my_sl my_idle my_d my_q my_f ms_sha ms_seen ms_open ms_look ms_tip ms_tseen m t now
+  local my_y my_o my_sl my_idle my_d my_q my_f ms_sha ms_seen ms_open ms_look ms_tip ms_tseen m t now tip
   merger_push_s=150
   merger_params || return 0
   read -r m t <<< "$(merger_group "$1")"
   [[ $m =~ ^[0-9a-f]{40}$ && $t =~ ^[0-9]{1,12}$ ]] || return 0
   now=$(date +%s)
   merger_state
-  # (the yield over, or the merger idle: only on a main quiet long enough, as merger_yield_for)
-  if (( now - 10#$t >= my_idle )) || { [[ $ms_sha == "$m" ]] && (( now - ms_seen >= my_y && now >= ms_open )); }; then
-    (( $(merger_quiet "$1" "$now") == 0 ))
+  if (( ms_seen > now || ms_tseen > now )); then return 1; fi   # (the clock stepped back: merger_yield_for first)
+  [[ $ms_sha == "$m" ]] || (( now - 10#$t >= my_idle )) || return 1   # (a group not weighed yet: merger_yield_for first)
+  if [[ $ms_sha == "$m" ]] && (( now < ms_open )); then
+    merger_push_s=$(( ms_open - my_o + my_d - now ))
+    (( merger_push_s >= 10 )) || { merger_push_s=150; return 1; }
+    (( merger_push_s <= 150 )) || merger_push_s=150
+    return 0
+  fi
+  if (( now - 10#$t >= my_idle || now - ms_seen >= my_y )) || [[ ${2:-0} == 1 ]]; then
+    (( my_q > 0 )) || return 0
+    # (only the tip merger_yield_for noted: one found since, by a retip, is weighed there first)
+    tip=$(git -C "$WS" rev-parse -q --verify "$1^{commit}" 2>/dev/null) || return 1
+    [[ -n $ms_tip && $tip == "$ms_tip" ]] || return 1
+    (( $(merger_quiet "$now") == 0 ))
     return
   fi
-  [[ $ms_sha == "$m" ]] || return 1   # (a group not weighed yet: merger_yield_for first)
-  (( now < ms_open )) || return 1
-  merger_push_s=$(( ms_open - my_o + my_d - now ))
-  (( merger_push_s >= 10 )) || { merger_push_s=150; return 1; }
-  (( merger_push_s <= 150 )) || merger_push_s=150
+  return 1
 }
 
 # The ids flagged in the review files the merger reads (tools/flagged_hold.sh) at commit $1, one per line, in a file

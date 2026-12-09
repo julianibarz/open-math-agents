@@ -1810,7 +1810,7 @@ merger_commit() {   # a merge commit on main as the merger's group makes, made $
     git push -q "file://$fx/origin.git" HEAD:main ) > /dev/null 2>&1 || fail "91: the merger commit"
 }
 # (BATCH_MERGER_QUIET: 0 unless YQ is set, as before the quiet rule: (f) and (g) test it)
-yrun() { BATCH_PUSH_GAP=1 BATCH_MERGER_OPEN=20 BATCH_MERGER_SLICE=1 BATCH_MERGER_QUIET=${YQ:-0} SITE_REMOTE_ACCEPT=land run; }   # run is a function: no env
+yrun() { BATCH_PUSH_GAP=1 BATCH_MERGER_OPEN=20 BATCH_MERGER_SLICE=1 BATCH_MERGER_QUIET=${YQ:-0} BATCH_MERGER_JITTER=0 SITE_REMOTE_ACCEPT=land run; }   # run is a function: no env
 # (a) waiting since the current group, released by the next one, seen while looking
 setup; echo "911 statements/n9.lean alice fine-n9" | claim; merger_commit 5; now=$(date +%s)
 echo "$(git --git-dir="$fx/origin.git" rev-parse main) $(( now - 5 )) 0 $(( now - 1 ))" > "$fx/st91.merger"
@@ -1840,10 +1840,12 @@ grep -q "the merger's turn" "$fx/err" && [[ $(reported 914) == landed* ]] && (( 
 setup; merger_commit 5
 git clone -q "file://$fx/origin.git" "$fx/ylib"
 yl() { ( cd "$fx/ylib" && git fetch -q origin main && WS="$fx/ylib" BATCH_PUSH_GAP=1 BATCH_PUSH_STAMP="$fx/yl" BATCH_MERGER_YIELD=100 BATCH_MERGER_OPEN=30 \
-  BATCH_MERGER_SLICE=20 BATCH_MERGER_QUIET=${YQ:-0} BATCH_MERGER_IDLE=${YI:-1800} bash -c 'source "$0"; '"$1"' FETCH_HEAD' "$fx/repo/tools/batch_lib.sh" ) 2>/dev/null; }
-r=$(yl merger_yield_for); [[ $r == 20 ]] || fail "91e: late first sight: wait ${r:-none} (want 20)"
+  BATCH_MERGER_SLICE=20 BATCH_MERGER_QUIET=${YQ:-0} BATCH_MERGER_IDLE=${YI:-1800} BATCH_MERGER_JITTER=${YJ:-0} bash -c 'source "$0"; '"$1"' FETCH_HEAD' "$fx/repo/tools/batch_lib.sh" ) 2>/dev/null; }
+yw() { yl "$@" | cut -d' ' -f1; }   # (merger_yield_for prints "<seconds> <why>")
+yk() { yl "$@" | cut -d' ' -f2; }
+r=$(yw merger_yield_for); [[ $r == 20 ]] || fail "91e: late first sight: wait ${r:-none} (want 20)"
 yl merger_push_ok && fail "91e: push allowed before the next group"
-merger_commit 0; r=$(yl merger_yield_for); [[ $r == 0 ]] || fail "91e: a new group seen right after a look: wait ${r:-none} (want 0)"
+merger_commit 0; r=$(yw merger_yield_for); [[ $r == 0 ]] || fail "91e: a new group seen right after a look: wait ${r:-none} (want 0)"
 yl merger_push_ok || fail "91e: push refused inside the opening"
 r=$(yl 'f() { merger_push_ok "$1"; echo "$merger_push_s"; }; f'); (( r >= 10 && r <= 70 )) || fail "91e: push budget inside the opening: ${r:-none} (want 10-70)"
 read -r a b c d < "$fx/yl.merger"; echo "$a $(( b - 40 )) $(( c - 40 )) $d" > "$fx/yl.merger"
@@ -1851,44 +1853,90 @@ yl merger_push_ok && fail "91e: push allowed after the opening passed"
 merger_commit 0; yl merger_push_ok && fail "91e: push allowed on a group not weighed yet"
 echo "$(git --git-dir="$fx/origin.git" rev-parse main) $(( $(date +%s) - 200 )) 0 $(( $(date +%s) - 200 ))" > "$fx/yl.merger"
 yl merger_push_ok || fail "91e: push refused after the yield ended"
-r=$(yl merger_yield_for); [[ $r == 0 ]] || fail "91e: yield past BATCH_MERGER_YIELD: ${r:-none}"
+r=$(yw merger_yield_for); [[ $r == 0 ]] || fail "91e: yield past BATCH_MERGER_YIELD: ${r:-none}"
 # (the clock stepped back: what was noted is weighed again from now, both functions agree: wait, no push)
 echo "$(git --git-dir="$fx/origin.git" rev-parse main) $(( $(date +%s) + 500 )) $(( $(date +%s) + 520 )) $(( $(date +%s) + 500 ))" > "$fx/yl.merger"
-r=$(yl merger_yield_for); [[ $r == 20 ]] || fail "91e: clock back: wait ${r:-none} (want 20)"
+r=$(yw merger_yield_for); [[ $r == 20 ]] || fail "91e: clock back: wait ${r:-none} (want 20)"
 yl merger_push_ok && fail "91e: clock back: push allowed while yielding"
 # (the opening ends BATCH_MERGER_OPEN after the previous look's start, not after the new sight)
 # (a group seen 40 s after the previous look: its opening ended 10 s ago, a wait)
 t40=$(( $(date +%s) - 40 )); echo "$(git --git-dir="$fx/origin.git" rev-parse main) $(( t40 + 30 )) 0 $t40" > "$fx/yl.merger"
-merger_commit 0; r=$(yl merger_yield_for); [[ $r == 20 ]] || fail "91e: a group seen 40 s after the previous look: wait ${r:-none} (want 20)"
+merger_commit 0; r=$(yw merger_yield_for); [[ $r == 20 ]] || fail "91e: a group seen 40 s after the previous look: wait ${r:-none} (want 20)"
 read -r a b c d < "$fx/yl.merger"; (( c == t40 + 30 )) || fail "91e: the opening ends at ${c}, not 30 s after the previous look ($(( t40 + 30 )))"
-# (f) quiet main (9 Dec, 14:06-14:37Z): the yield over, or the merger idle, a landing pushes only when main has not moved
-# for BATCH_MERGER_QUIET: from its tip's commit time, or from the look that first saw it when the previous look was just
-# before; a state file of four fields (before the rule): the commit time alone
-yover() { echo "$(git --git-dir="$fx/origin.git" rev-parse main) $(( $(date +%s) - 200 )) 0 $(( $(date +%s) - ${1:-200} ))" > "$fx/yl.merger"; }
-merger_commit 5; yover
-r=$(YQ=60 yl merger_yield_for); [[ $r == 20 ]] || fail "91f: yield over, main moved 5 s ago: wait ${r:-none} (want 20)"
-YQ=60 yl merger_push_ok && fail "91f: yield over, main moved 5 s ago: push allowed"
-r=$(YQ=0 yl merger_yield_for); [[ $r == 0 ]] || fail "91f: BATCH_MERGER_QUIET=0: wait ${r:-none} (want 0)"
-merger_commit 100; yover
-r=$(YQ=60 yl merger_yield_for); [[ $r == 0 ]] || fail "91f: yield over, main quiet 100 s: wait ${r:-none} (want 0)"
-YQ=60 yl merger_push_ok || fail "91f: yield over, main quiet 100 s: push refused"
+# (f) quiet main (9 Dec, 14:06-14:37Z: [site] landings every ~150-200 s above an expired group): the yield over (or
+# spent: <spent> 1), or the merger idle, a landing pushes only when main has not moved for BATCH_MERGER_QUIET, counted
+# from when this job first noted its tip (then, when its previous look was just before; else the tip's commit time, never
+# ahead of this clock); a retip's new tip is refused until weighed; the opening is not held back by it
+site_commit() {   # a [site] landing on main (one parent), dated $1 seconds ago (negative: ahead of this clock)
+  local t; t=$(( $(date +%s) - $1 ))
+  ( cd "$fx/seed" && git fetch -q "file://$fx/origin.git" main && git checkout -q -B "s$RANDOM" FETCH_HEAD && echo "$RANDOM" > "sfile$RANDOM" &&
+    git add -A && GIT_COMMITTER_DATE="@$t +0000" GIT_AUTHOR_DATE="@$t +0000" git commit -qm "[site] 1 files (claim c1)" &&
+    git push -q "file://$fx/origin.git" HEAD:main ) > /dev/null 2>&1 || fail "91: the site commit"
+}
+yover() {   # this job saw main's newest merger group 200 s ago (its yield over), its previous look $1 (200) s ago; no tip noted
+  echo "$(git --git-dir="$fx/origin.git" log --first-parent --merges -1 --format=%H main) $(( $(date +%s) - 200 )) 0 $(( $(date +%s) - ${1:-200} ))" > "$fx/yl.merger"
+}
+mainsha() { git --git-dir="$fx/origin.git" rev-parse main; }
+merger_commit 300; yover; site_commit 5
+r=$(YQ=60 yw merger_yield_for); [[ $r == 20 ]] || fail "91f: [site] 5 s ago above an expired group: wait ${r:-none} (want 20)"
+[[ $(YQ=60 yk merger_yield_for) == quiet ]] || fail "91f: the wait is not a quiet wait"
+YQ=60 yl merger_push_ok && fail "91f: [site] 5 s ago above an expired group: push allowed"
+r=$(YQ=0 yw merger_yield_for); [[ $r == 0 ]] || fail "91f: BATCH_MERGER_QUIET=0: wait ${r:-none} (want 0)"
+merger_commit 300; yover; site_commit 100; yover
+r=$(YQ=60 yw merger_yield_for); [[ $r == 0 ]] || fail "91f: main quiet 100 s: wait ${r:-none} (want 0)"
+YQ=60 yl merger_push_ok || fail "91f: main quiet 100 s: push refused"
 r=$(YQ=60 yl 'f() { merger_push_ok "$1"; echo "$merger_push_s"; }; f'); [[ $r == 150 ]] || fail "91f: push budget outside an opening: ${r:-none} (want 150)"
-# (the tip first seen at a look just after the previous one: quiet from then, whatever its commit time)
-merger_commit 100; yover 5
-r=$(YQ=60 yl merger_yield_for); [[ $r == 20 ]] || fail "91f: a tip first seen now (previous look 5 s ago): wait ${r:-none} (want 20)"
-YQ=60 yl merger_push_ok && fail "91f: a tip first seen now: push allowed"
-read -r a b c d e f < "$fx/yl.merger"; [[ $e == "$(git --git-dir="$fx/origin.git" rev-parse main)" ]] && (( f > 0 )) || fail "91f: the tip not noted: $e $f"
+# (a retip's tip: a [site] commit dated 1,000 s ago found after the look: refused until merger_yield_for notes it, then
+# quiet from then, as its previous look was just before)
+site_commit 1000
+YQ=60 yl merger_push_ok && fail "91f: a tip found by a retip: push allowed before it was weighed"
+r=$(YQ=60 yw merger_yield_for); [[ $r == 20 ]] || fail "91f: a new tip noted right after a look: wait ${r:-none} (want 20)"
+YQ=60 yl merger_push_ok && fail "91f: a new tip noted right after a look: push allowed"
+read -r a b c d e f < "$fx/yl.merger"; [[ $e == "$(mainsha)" ]] && (( f >= $(date +%s) - 5 )) || fail "91f: the tip not noted at its sight: $e $f"
+# (quiet counted from the noted time: 70 s later, the same tip: free)
+echo "$a $b $c $(( d - 70 )) $e $(( f - 70 ))" > "$fx/yl.merger"
+r=$(YQ=60 yw merger_yield_for); [[ $r == 0 ]] || fail "91f: the noted tip quiet 70 s: wait ${r:-none} (want 0)"
+YQ=60 yl merger_push_ok || fail "91f: the noted tip quiet 70 s: push refused"
+# (a tip dated 1,000 s ahead of this clock: quiet from when it was noted, not from its date; 70 s later: free)
+merger_commit 300; yover; site_commit -1000; yover
+r=$(YQ=60 yw merger_yield_for); [[ $r == 20 ]] || fail "91f: a tip dated ahead: wait ${r:-none} (want 20)"
+read -r a b c d e f < "$fx/yl.merger"; (( f <= $(date +%s) )) || fail "91f: a tip dated ahead noted ahead: $f"
+echo "$a $b $c $(( d - 70 )) $e $(( f - 70 ))" > "$fx/yl.merger"
+r=$(YQ=60 yw merger_yield_for); [[ $r == 0 ]] || fail "91f: a tip dated ahead, noted 70 s ago: wait ${r:-none} (want 0)"
+# (the clock stepped back with a six-field state: the tip noted again from now, no push meanwhile)
+merger_commit 300; site_commit 100
+echo "$(mainsha) $(( $(date +%s) + 500 )) 0 $(( $(date +%s) + 500 )) $(mainsha) $(( $(date +%s) + 500 ))" > "$fx/yl.merger"
+YQ=60 yl merger_push_ok && fail "91f: clock back: push allowed"
+r=$(YQ=60 yw merger_yield_for); read -r a b c d e f < "$fx/yl.merger"
+(( b <= $(date +%s) && f <= $(date +%s) )) || fail "91f: clock back: still noted ahead: $b $f (wait ${r:-none})"
+# (the yield spent by the caller (<spent> 1), inside the yield's time: the quiet rule)
+merger_commit 300; site_commit 5; rm -f "$fx/yl.merger"; YQ=60 yl merger_yield_for > /dev/null
+r=$(YQ=60 yl 'f() { merger_yield_for "$1" 1; }; f'); [[ $r == "20 quiet" ]] || fail "91f: yield spent: ${r:-none} (want 20 quiet)"
+YQ=60 yl 'f() { merger_push_ok "$1" 1; }; f' && fail "91f: yield spent, main moved 5 s ago: push allowed"
+# (the opening is not held back by the quiet rule)
+merger_commit 300; yover 5; merger_commit 0
+r=$(YQ=60 yw merger_yield_for); [[ $r == 0 ]] || fail "91f: an opening with the quiet rule on: wait ${r:-none} (want 0)"
+YQ=60 yl merger_push_ok || fail "91f: an opening with the quiet rule on: push refused"
 # (the merger idle: the quiet rule too)
 merger_commit 100; rm -f "$fx/yl.merger"
-r=$(YQ=60 YI=60 yl merger_yield_for); [[ $r == 0 ]] || fail "91f: idle merger, main quiet 100 s: wait ${r:-none} (want 0)"
-rm -f "$fx/yl.merger"; r=$(YQ=200 YI=60 yl merger_yield_for); [[ $r == 20 ]] || fail "91f: idle merger, main quiet 100 of 200 s: wait ${r:-none} (want 20)"
-rm -f "$fx/yl.merger"; YQ=200 YI=60 yl merger_push_ok && fail "91f: idle merger, main quiet 100 of 200 s: push allowed"
-# (g) a landing whose yield is over waits for a quiet main, then lands
-setup; echo "915 statements/n9.lean alice fine-n9" | claim; merger_commit 0; now=$(date +%s)
-echo "$(git --git-dir="$fx/origin.git" rev-parse main) $(( now - 100 )) 0 $(( now - 100 ))" > "$fx/st91g.merger"; t0=$(date +%s)
+r=$(YQ=60 YI=60 yw merger_yield_for); [[ $r == 0 ]] || fail "91f: idle merger, main quiet 100 s: wait ${r:-none} (want 0)"
+rm -f "$fx/yl.merger"; r=$(YQ=200 YI=60 yw merger_yield_for); [[ $r == 20 ]] || fail "91f: idle merger, main quiet 100 of 200 s: wait ${r:-none} (want 20)"
+YQ=200 YI=60 yl merger_push_ok && fail "91f: idle merger, main quiet 100 of 200 s: push allowed"
+# (the jitter: within 0-59 s, the same for the same job)
+r=$(YQ=60 YJ=60 yl 'f() { merger_params; echo "$my_q"; }; f'); (( r >= 60 && r < 120 )) || fail "91f: quiet with jitter: ${r:-none}"
+# (g) a landing whose yield is over waits for a quiet main, then lands, long before its waits run out
+setup; echo "915 statements/n9.lean alice fine-n9" | claim; merger_commit 300; msha=$(mainsha); site_commit 0; now=$(date +%s)
+echo "$msha $(( now - 100 )) 0 $(( now - 100 ))" > "$fx/st91g.merger"; t0=$(date +%s)
 YQ=10 BATCH_PUSH_STAMP="$fx/st91g" BATCH_MERGER_YIELD=60 yrun || fail "91g: $(tail -5 "$fx/err")"; el=$(( $(date +%s) - t0 ))
-grep -q "the merger's turn" "$fx/err" && [[ $(reported 915) == landed* ]] && (( el >= 8 )) ||
+grep -q "waiting for a quiet main" "$fx/err" && [[ $(reported 915) == landed* ]] && (( el >= 8 && el < 40 )) ||
   fail "91g: ${el}s, $(grep -E "merger|landed" "$fx/err" | tail -2) / $(reported 915)"
+# (h) main never quiet within the quiet waits: nothing pushed in this run, the file kept for the next (never a push on a
+# main that is not quiet)
+setup; echo "916 statements/n9.lean alice fine-n9" | claim; merger_commit 300; msha=$(mainsha); site_commit 0; m0=$(mainsha); now=$(date +%s)
+echo "$msha $(( now - 100 )) 0 $(( now - 100 ))" > "$fx/st91h.merger"
+YQ=600 MERGER_QUIET_WAITS=3 BATCH_PUSH_STAMP="$fx/st91h" BATCH_MERGER_YIELD=60 yrun || fail "91h: $(tail -5 "$fx/err")"
+[[ $(mainsha) == "$m0" ]] && grep -q "no more pushes in this run" "$fx/err" && [[ $(reported 916) == *"never stayed quiet"* ]] ||
+  fail "91h: $(grep -E "merger" "$fx/err" | tail -2) / $(reported 916) / main moved: $([[ $(mainsha) != "$m0" ]] && echo yes)"
 
 fi
 case_done
