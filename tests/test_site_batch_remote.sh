@@ -1788,7 +1788,7 @@ r=$(yl merger_yield_for); [[ $r == 20 ]] || fail "91e: late first sight: wait ${
 yl merger_push_ok && fail "91e: push allowed before the next group"
 merger_commit 0; r=$(yl merger_yield_for); [[ $r == 0 ]] || fail "91e: a new group seen right after a look: wait ${r:-none} (want 0)"
 yl merger_push_ok || fail "91e: push refused inside the opening"
-r=$(yl 'f() { merger_push_ok "$1"; echo "$merger_push_s"; }; f'); (( r >= 10 && r <= 85 )) || fail "91e: push budget inside the opening: ${r:-none} (want 10-85)"
+r=$(yl 'f() { merger_push_ok "$1"; echo "$merger_push_s"; }; f'); (( r >= 10 && r <= 70 )) || fail "91e: push budget inside the opening: ${r:-none} (want 10-70)"
 read -r a b c d < "$fx/yl.merger"; echo "$a $(( b - 40 )) $(( c - 40 )) $d" > "$fx/yl.merger"
 yl merger_push_ok && fail "91e: push allowed after the opening passed"
 merger_commit 0; yl merger_push_ok && fail "91e: push allowed on a group not weighed yet"

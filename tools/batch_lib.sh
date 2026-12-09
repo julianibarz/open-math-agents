@@ -694,6 +694,8 @@ merger_params() {
   my_o=${BATCH_MERGER_OPEN:-45}; [[ $my_o =~ ^[0-9]{1,4}$ ]] || my_o=45; my_o=$(( 10#$my_o ))
   my_sl=${BATCH_MERGER_SLICE:-15}; [[ $my_sl =~ ^[1-9][0-9]{0,3}$ ]] || my_sl=15; my_sl=$(( 10#$my_sl ))
   my_idle=${BATCH_MERGER_IDLE:-1800}; [[ $my_idle =~ ^[1-9][0-9]{0,5}$ ]] || my_idle=1800; my_idle=$(( 10#$my_idle ))
+  my_d=${BATCH_MERGER_DONE:-70}; [[ $my_d =~ ^[0-9]{1,4}$ ]] || my_d=70; my_d=$(( 10#$my_d ))
+  (( my_o <= my_d - 10 )) || { my_o=$(( my_d - 10 )); (( my_o >= 0 )) || my_o=0; }   # (an opening leaves a push 10 s)
   my_f="${BATCH_PUSH_STAMP:-${BC:-/tmp}/push-stamp}.merger"
   (( my_y > 0 )) && [[ ${BATCH_PUSH_GAP:-0} =~ ^[1-9][0-9]*$ ]]
 }
@@ -710,7 +712,7 @@ merger_state() {  # reads $my_f into ms_sha ms_seen ms_open ms_look (decimal; no
   ms_sha=$a; ms_seen=$(( 10#$b )); ms_open=$(( 10#$c )); ms_look=$(( 10#$d ))
 }
 merger_yield_for() {  # $1 main as fetched: seconds to wait for the merger's turn (0: none)
-  local my_y my_o my_sl my_idle my_f ms_sha ms_seen ms_open ms_look m t now look
+  local my_y my_o my_sl my_idle my_d my_f ms_sha ms_seen ms_open ms_look m t now look
   merger_params || { echo 0; return 0; }
   read -r m t <<< "$(merger_group "$1")"
   [[ $m =~ ^[0-9a-f]{40}$ && $t =~ ^[0-9]{1,12}$ ]] || { echo 0; return 0; }
@@ -732,12 +734,13 @@ merger_yield_for() {  # $1 main as fetched: seconds to wait for the merger's tur
 }
 # merger_push_ok <main the prepared push goes on>: 0 when it may go now (checked right before the push), and
 # merger_push_s: the seconds the push may take (callers cut their push's timeout to it). Inside an opening the push must
-# END by BATCH_MERGER_DONE (85) seconds after the previous look's start (the group landed after it; the merger's next
+# END by BATCH_MERGER_DONE (70) seconds after the previous look's start (timeout -k 5: killed by 75, leaving GitHub ~15 s
+# to finish a push already sent) (the group landed after it; the merger's next
 # group reads main from ~91 s after its landing at the earliest, tools/merger_spacing.sh): a push cut there is looked for
 # on main as any cut push (took_late / ls-remote). Under 10 s left: no push. Outside openings (no turns, the yield over,
 # the merger idle): 150, as before.
 merger_push_ok() {
-  local my_y my_o my_sl my_idle my_f ms_sha ms_seen ms_open ms_look m t now d
+  local my_y my_o my_sl my_idle my_d my_f ms_sha ms_seen ms_open ms_look m t now
   merger_push_s=150
   merger_params || return 0
   read -r m t <<< "$(merger_group "$1")"
@@ -748,8 +751,7 @@ merger_push_ok() {
   [[ $ms_sha == "$m" ]] || return 1   # (a group not weighed yet: merger_yield_for first)
   (( now - ms_seen >= my_y )) && return 0
   (( now < ms_open )) || return 1
-  d=${BATCH_MERGER_DONE:-85}; [[ $d =~ ^[0-9]{1,4}$ ]] || d=85; d=$(( 10#$d ))
-  merger_push_s=$(( ms_open - my_o + d - now ))
+  merger_push_s=$(( ms_open - my_o + my_d - now ))
   (( merger_push_s >= 10 )) || { merger_push_s=150; return 1; }
   (( merger_push_s <= 150 )) || merger_push_s=150
 }
