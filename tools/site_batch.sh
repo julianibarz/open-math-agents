@@ -1995,6 +1995,7 @@ lu_over() { (( land_until > 0 && $(date +%s) >= land_until )); }
 lu_sleep() { local w; w=$(lu_cap "$1"); (( w > 0 )) && sleep "$w"; return 0; }
 lu_fetch() {  # main fetched into refs/batch/main, cut at land_until (none set: as before, no limit of its own)
   local w
+  merger_t0=$(date +%s)   # (the look's start: tools/batch_lib.sh merger_yield_for)
   if (( land_until > 0 )); then w=$(lu_cap 120); (( w >= 1 )) || return 1
     timeout -k 2 "$w" "${G[@]}" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main"
   else "${G[@]}" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main"; fi
@@ -2048,7 +2049,7 @@ if (( has_accepted )); then
     w=$(merger_yield_for "$LIVE")
     if (( w > 0 && ${yield_waits:-0} < 90 )); then
       if (( land_until > 0 && $(date +%s) + w >= land_until )); then log "wave: the merger's turn runs into the time kept for the checks here: the rest lands after them"; return 0; fi
-      (( ${yield_waits:-0} % 6 )) || log "the merger's turn: its newest group was first seen on main over ${BATCH_MERGER_OPEN:-45}s ago: waiting for its next"
+      (( ${yield_waits:-0} % 6 )) || log "the merger's turn: no opening after its newest group on main: waiting for its next"
       yield_waits=$(( ${yield_waits:-0} + 1 )); sleep "$w"; continue
     fi
     w=$(gap_wait_for "$LIVE")

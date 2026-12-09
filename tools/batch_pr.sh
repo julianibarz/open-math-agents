@@ -170,7 +170,7 @@ case "${1:-}" in
     : > "$BC.group.log"
     while (( attempts < 20 )); do
       attempts=$(( attempts + 1 ))
-      git -C "$WS" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" || { sleep 5; continue; }
+      merger_t0=$(date +%s); git -C "$WS" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" || { sleep 5; continue; }
       live=$(git -C "$WS" rev-parse refs/batch/main)
       # a push GitHub took without answering: the last attempt's chain is on main already
       if [[ -n $tried_tip ]] && git -C "$WS" merge-base --is-ancestor "$tried_tip" "$live"; then merged=1; break; fi
@@ -624,7 +624,7 @@ if (( accepted_any && ! DRY_RUN && ! CREDIT_ONLY && ! SAVED )); then
     cur=$(timeout 20 "${G[@]}" ls-remote origin "refs/pull/$PR/head" 2>/dev/null | cut -f1)
     if [[ -z $cur ]]; then sleep 5; continue; fi
     if [[ $cur != "$HEAD_SHA" ]]; then HEAD_MOVED=1; break; fi
-    "${G[@]}" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" || { sleep 5; continue; }
+    merger_t0=$(date +%s); "${G[@]}" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" || { sleep 5; continue; }
     LIVE=$("${G[@]}" rev-parse refs/batch/main)
     # --loop: landings at least BATCH_PUSH_GAP apart, across jobs too (main's last batch commit), checked again before
     # every attempt (a waiting attempt is not counted)

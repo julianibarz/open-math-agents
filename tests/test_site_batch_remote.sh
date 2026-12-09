@@ -1762,7 +1762,7 @@ BATCH_PUSH_STAMP="$fx/st91" BATCH_MERGER_YIELD=60 yrun || fail "91: $(tail -5 "$
 wait "$mp"; el=$(( $(date +%s) - t0 ))
 grep -q "the merger's turn" "$fx/err" && [[ $(reported 911) == landed* ]] && (( el >= 5 && el < 45 )) ||
   fail "91: waits/release: ${el}s, $(grep -E "merger|push gap|landed" "$fx/err" | tail -3) / $(reported 911)"
-(( $(git --git-dir="$fx/origin.git" log --first-parent --format=%s -3 main | grep -c '(#77') >= 1 )) &&
+(( $(git --git-dir="$fx/origin.git" log --first-parent --format=%s -3 main | grep -c '(#77') >= 2 )) &&
   [[ $(git --git-dir="$fx/origin.git" log --first-parent --format=%s -1 main) == '[site]'* ]] || fail "91: the landing did not follow the merger's next group: $(git --git-dir="$fx/origin.git" log --first-parent --format=%s -3 main)"
 # (b) BATCH_MERGER_YIELD=0: no turns
 setup; echo "912 statements/n9.lean alice fine-n9" | claim; merger_commit 5
@@ -1794,6 +1794,15 @@ merger_commit 0; yl merger_push_ok && fail "91e: push allowed on a group not wei
 echo "$(git --git-dir="$fx/origin.git" rev-parse main) $(( $(date +%s) - 200 )) 0 $(( $(date +%s) - 200 ))" > "$fx/yl.merger"
 yl merger_push_ok || fail "91e: push refused after the yield ended"
 r=$(yl merger_yield_for); [[ $r == 0 ]] || fail "91e: yield past BATCH_MERGER_YIELD: ${r:-none}"
+# (the clock stepped back: what was noted is weighed again from now, both functions agree: wait, no push)
+echo "$(git --git-dir="$fx/origin.git" rev-parse main) $(( $(date +%s) + 500 )) $(( $(date +%s) + 520 )) $(( $(date +%s) + 500 ))" > "$fx/yl.merger"
+r=$(yl merger_yield_for); [[ $r == 20 ]] || fail "91e: clock back: wait ${r:-none} (want 20)"
+yl merger_push_ok && fail "91e: clock back: push allowed while yielding"
+# (the opening ends BATCH_MERGER_OPEN after the previous look's start, not after the new sight)
+# (a group seen 40 s after the previous look: its opening ended 10 s ago, a wait)
+t40=$(( $(date +%s) - 40 )); echo "$(git --git-dir="$fx/origin.git" rev-parse main) $(( t40 + 30 )) 0 $t40" > "$fx/yl.merger"
+merger_commit 0; r=$(yl merger_yield_for); [[ $r == 20 ]] || fail "91e: a group seen 40 s after the previous look: wait ${r:-none} (want 20)"
+read -r a b c d < "$fx/yl.merger"; (( c == t40 + 30 )) || fail "91e: the opening ends at ${c}, not 30 s after the previous look ($(( t40 + 30 )))"
 
 fi
 case_done
