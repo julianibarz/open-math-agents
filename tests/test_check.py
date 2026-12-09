@@ -407,6 +407,39 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(lakefile.count("leanOptions"), 1, lakefile)
         self.assertIn('globs = ["OMAStatements.+"]\nleanOptions = { autoImplicit = true, relaxedAutoImplicit = true }\n', lakefile)
 
+    def test_guard_names_the_theorem_with_at(self):
+        # the statement guard compares the whole types (`@`): an unused implicit binder in the statement must not make
+        # Lean insert an unsolvable argument (Erdos757, #dev 9 Dec 2026)
+        tail = [line for line in self.check(NO_AXIOMS, 0, "accepted", ACCEPTED)["_src"].splitlines() if line.strip()][-3]
+        self.assertRegex(tail, r"^example : type_of% @_root_\.\S+ := @_root_\.OMA\.solution$")
+        src = self.check(ALLOWED_AXIOMS, 0, "accepted", ACCEPTED, submission=self.value,
+                         audit_line=f"#oma_axioms _root_.OMA.solution skipping _root_.{self.placeholder}")["_src"]
+        tail = [line for line in src.splitlines() if line.strip()][-3]
+        self.assertTrue(tail.startswith(f"example : _root_.{self.placeholder} = _root_.OMA.answer → "), tail)
+        self.assertTrue(tail.endswith(" := @_root_.OMA.solution"), tail)
+        # every form of the guard (reduction, value, disproof, proof): the GUARD program of tools/check.sh, run alone
+        text = (ROOT / "tools/check.sh").read_text(encoding="utf-8")
+        program = re.search(r"GUARD=\"\$\(python3 -I -c '(.*?)' \"\$LINT\"\)\"", text, re.S).group(1)
+        cases = {
+            "reduction": ({"type": "reduction", "target": "type_of% @X.y", "theorem": "OMA.R_x.main",
+                           "hypotheses": ["h"]},
+                          "example : _root_.OMA.R_x.H1 → type_of% @_root_.X.y := @_root_.OMA.R_x.main"),
+            "reduction without hypotheses": ({"type": "reduction", "target": "type_of% @X.y", "theorem": "OMA.R_x.main"},
+                                             "example : type_of% @_root_.X.y := @_root_.OMA.R_x.main"),
+            "value": ({"type": "proof", "target": "type_of% @X.y", "theorem": "OMA.solution", "skipAxiomsOf": ["X.a"]},
+                      "example : _root_.X.a = _root_.OMA.answer → type_of% @_root_.X.y := @_root_.OMA.solution"),
+            "disproof": ({"type": "proof", "target": "type_of% @X.y", "theorem": "OMA.disproof"},
+                         "example : ¬ (type_of% @_root_.X.y) := @_root_.OMA.disproof"),
+            "proof": ({"type": "proof", "target": "type_of% @X.y", "theorem": "OMA.solution"},
+                      "example : type_of% @_root_.X.y := @_root_.OMA.solution"),
+            "statement": ({"type": "statement", "target": "type_of% @X.y", "theorem": "OMA.S_x.main"}, ""),
+        }
+        for name, (lint, want) in cases.items():
+            with self.subTest(name=name):
+                out = subprocess.run([sys.executable, "-I", "-c", program, json.dumps(lint)], capture_output=True,
+                                     text=True, encoding="utf-8", check=True).stdout.strip()
+                self.assertEqual(out, want)
+
     def test_proof_keeps_default_options(self):
         self.assertEqual(self.check(NO_AXIOMS, 0, "accepted", ACCEPTED)["_flags"], "")
 
