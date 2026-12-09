@@ -709,6 +709,10 @@ jobs:
           LEANFAST_KEY_ID: ${{ secrets.LEANFAST_KEY_ID }}
           LEANFAST_SECRET: ${{ secrets.LEANFAST_SECRET }}
           SITE_REMOTE_WAVES: ${{ vars.SITE_REMOTE_WAVES || '0' }}
+          # the split land job lands in waves too, as it looks the work run's batches up (tools/site_batch_remote.sh): the
+          # same variables as the lanes' (defaults 150 and 0: as before)
+          BATCH_WAVE_SECONDS: ${{ vars.SITE_WAVE_SECONDS || '150' }}
+          SITE_WAVE_MIN_SECONDS: ${{ vars.SITE_WAVE_MIN_SECONDS || '0' }}
         run: |
           D=$RUNNER_TEMP/split; rc=0
           # (the deadline: this job's time limit less 10 minutes, from the job's start; the wait for the work run, then
