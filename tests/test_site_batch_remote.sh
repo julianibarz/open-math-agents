@@ -1780,7 +1780,7 @@ grep -q "the merger's turn" "$fx/err" && [[ $(reported 914) == landed* ]] && (( 
   fail "91d: ${el}s, $(grep -E "merger" "$fx/err" | tail -2) / $(reported 914)"
 # (e) merger_yield_for / merger_push_ok themselves: an opening only for a group seen right after a look; the push check
 # refuses an unweighed group and a passed opening, allows inside the opening and after the yield
-setup; merger_commit 5; main1=$(git --git-dir="$fx/origin.git" rev-parse main)
+setup; merger_commit 5
 git clone -q "file://$fx/origin.git" "$fx/ylib"
 yl() { ( cd "$fx/ylib" && git fetch -q origin main && WS="$fx/ylib" BATCH_PUSH_GAP=1 BATCH_PUSH_STAMP="$fx/yl" BATCH_MERGER_YIELD=100 BATCH_MERGER_OPEN=30 \
   BATCH_MERGER_SLICE=20 bash -c 'source "$0"; '"$1"' FETCH_HEAD' "$fx/repo/tools/batch_lib.sh" ) 2>/dev/null; }
@@ -1788,6 +1788,7 @@ r=$(yl merger_yield_for); [[ $r == 20 ]] || fail "91e: late first sight: wait ${
 yl merger_push_ok && fail "91e: push allowed before the next group"
 merger_commit 0; r=$(yl merger_yield_for); [[ $r == 0 ]] || fail "91e: a new group seen right after a look: wait ${r:-none} (want 0)"
 yl merger_push_ok || fail "91e: push refused inside the opening"
+r=$(yl 'f() { merger_push_ok "$1"; echo "$merger_push_s"; }; f'); (( r >= 10 && r <= 85 )) || fail "91e: push budget inside the opening: ${r:-none} (want 10-85)"
 read -r a b c d < "$fx/yl.merger"; echo "$a $(( b - 40 )) $(( c - 40 )) $d" > "$fx/yl.merger"
 yl merger_push_ok && fail "91e: push allowed after the opening passed"
 merger_commit 0; yl merger_push_ok && fail "91e: push allowed on a group not weighed yet"

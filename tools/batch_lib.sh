@@ -673,17 +673,17 @@ gap_wait_for() {  # $1 main as fetched: seconds before a landing may push (BATCH
 
 # (A look's time is when its fetch of main STARTED: callers set merger_t0 before it; the group landed after the
 # previous look's start, so the opening ends BATCH_MERGER_OPEN after that, not after now: a push starts at most OPEN after
-# the group landed, and the merger fetches for its next group ~88 s after its push. BATCH_MERGER_YIELD (600) covers the
+# the group landed, and the merger reads main for its next group ~91 s after its push at the earliest (tools/merger_spacing.sh). BATCH_MERGER_YIELD (600) covers the
 # merger's slow cycles, 180 s + up to ~180 s of fetch, build and push.)
 # The merger's turn (9 Dec, 07:53:54-08:21:31Z: no pull request merged while the site lanes pushed every ~155 s): the
 # merger pushes a group at most every 180 s (.github/merger-push-gap) after its last, fetching main and building the group
-# from ~88 s after that, and its push is refused when main moved since. A group's commit time is when it was built (up to
+# from ~91 s after that at the earliest, and its push is refused when main moved since. A group's commit time is when it was built (up to
 # minutes before its push), so it says nothing of when it landed; nor does the first time a job sees it, unless that job
 # was looking just before (a job that slept, or just started, sees a group late). So a landing may push only in the
-# BATCH_MERGER_OPEN (30) seconds after this job saw a NEW merger group appear while it was polling (its previous look at
+# BATCH_MERGER_OPEN (45) seconds after the previous look started, when this job saw a NEW merger group appear while it was polling (its previous look at
 # most BATCH_MERGER_SLICE + 30 s before: the group landed within that), and checks it again right before the push
-# (merger_push_ok, after the push was prepared). Otherwise it waits, BATCH_MERGER_SLICE (20) seconds at a time, for the
-# next group, at most BATCH_MERGER_YIELD (300) seconds after it first saw the current one (a merger with nothing to
+# (merger_push_ok, after the push was prepared). Otherwise it waits, BATCH_MERGER_SLICE (15) seconds at a time, for the
+# next group, at most BATCH_MERGER_YIELD (600) seconds after it first saw the current one (a merger with nothing to
 # merge, or stuck, holds nothing back longer); a group built over BATCH_MERGER_IDLE (1800) seconds ago: no turns (the
 # merger idle since; such a group first seen late stops its yield at that cutoff). BATCH_MERGER_YIELD=0: off. Only with a push gap (BATCH_PUSH_GAP), as gap_wait_for. State per job:
 # BATCH_PUSH_STAMP.merger, "<group sha> <first seen> <open until> <last look>". The merger's group: a merge on main's
@@ -717,7 +717,7 @@ merger_yield_for() {  # $1 main as fetched: seconds to wait for the merger's tur
   now=$(date +%s); merger_state
   look=$now; [[ ${merger_t0:-} =~ ^[0-9]{1,12}$ ]] && (( 10#$merger_t0 <= now )) && look=$(( 10#$merger_t0 ))   # (the fetch's start)
   # (the clock stepped back: what was noted is weighed again from now, no opening)
-  if (( ms_seen > now || ms_look > now )); then ms_seen=$now; ms_open=0; ms_look=0; fi
+  if (( ms_seen > now || ms_look > look )); then ms_seen=$now; ms_open=0; ms_look=0; fi
   if (( now - 10#$t >= my_idle )); then ms_sha=$m; ms_seen=$now; ms_open=0
   elif [[ $ms_sha != "$m" ]]; then
     # (a new group: an opening only when this job's previous look started just before this one, so the group landed
@@ -730,8 +730,15 @@ merger_yield_for() {  # $1 main as fetched: seconds to wait for the merger's tur
   t=$(( my_y - (now - ms_seen) )); (( t <= my_sl )) || t=$my_sl
   echo "$t"
 }
-merger_push_ok() {  # $1 main the prepared push goes on: 0 when it may go now (checked right before the push)
-  local my_y my_o my_sl my_idle my_f ms_sha ms_seen ms_open ms_look m t now
+# merger_push_ok <main the prepared push goes on>: 0 when it may go now (checked right before the push), and
+# merger_push_s: the seconds the push may take (callers cut their push's timeout to it). Inside an opening the push must
+# END by BATCH_MERGER_DONE (85) seconds after the previous look's start (the group landed after it; the merger's next
+# group reads main from ~91 s after its landing at the earliest, tools/merger_spacing.sh): a push cut there is looked for
+# on main as any cut push (took_late / ls-remote). Under 10 s left: no push. Outside openings (no turns, the yield over,
+# the merger idle): 150, as before.
+merger_push_ok() {
+  local my_y my_o my_sl my_idle my_f ms_sha ms_seen ms_open ms_look m t now d
+  merger_push_s=150
   merger_params || return 0
   read -r m t <<< "$(merger_group "$1")"
   [[ $m =~ ^[0-9a-f]{40}$ && $t =~ ^[0-9]{1,12}$ ]] || return 0
@@ -739,7 +746,12 @@ merger_push_ok() {  # $1 main the prepared push goes on: 0 when it may go now (c
   (( now - 10#$t >= my_idle )) && return 0
   merger_state
   [[ $ms_sha == "$m" ]] || return 1   # (a group not weighed yet: merger_yield_for first)
-  (( now < ms_open || now - ms_seen >= my_y ))
+  (( now - ms_seen >= my_y )) && return 0
+  (( now < ms_open )) || return 1
+  d=${BATCH_MERGER_DONE:-85}; [[ $d =~ ^[0-9]{1,4}$ ]] || d=85; d=$(( 10#$d ))
+  merger_push_s=$(( ms_open - my_o + d - now ))
+  (( merger_push_s >= 10 )) || { merger_push_s=150; return 1; }
+  (( merger_push_s <= 150 )) || merger_push_s=150
 }
 
 # The ids flagged in the review files the merger reads (tools/flagged_hold.sh) at commit $1, one per line, in a file
