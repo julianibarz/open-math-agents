@@ -2086,13 +2086,12 @@ if (( has_accepted )); then
     LIVE=$("${G[@]}" rev-parse refs/batch/main)
     if (( ${#TRIED_C[@]} )) && took_late "$LIVE"; then continue; fi   # a push whose answer was lost, on main after all
     # the merger's turn (tools/batch_lib.sh merger_yield_for): waits of their own, in slices
-    # (past 90 yield waits: a quiet main only; past MERGER_QUIET_WAITS quiet waits: nothing more lands in this run, never a
-    # push on a main that is not quiet; neither kind of wait counts against the loop's iters)
+    # (past 90 yield waits: a quiet main only, as long as the run's deadline and the wave's land_until allow, never a push on
+    # a main that is not quiet; neither kind of wait counts against the loop's iters)
     read -r w wk <<< "$(merger_yield_for "$LIVE" $(( ${yield_waits:-0} >= 90 )))"
     if (( ${w:-0} > 0 )); then
       if (( land_until > 0 && $(date +%s) + w >= land_until )); then log "wave: the merger's turn runs into the time kept for the checks here: the rest lands after them"; return 0; fi
       if [[ $wk == quiet ]]; then
-        if (( ${quiet_waits:-0} >= ${MERGER_QUIET_WAITS:-160} )); then stop=merger; log "the merger's turn: main not quiet for $(( ${quiet_waits:-0} * 15 / 60 )) min of waits: no more pushes in this run"; break; fi
         (( ${quiet_waits:-0} % 8 )) || log "the merger's turn: waiting for a quiet main (${w}s at a time)"
         quiet_waits=$(( ${quiet_waits:-0} + 1 ))
       else
@@ -2142,8 +2141,7 @@ if (( has_accepted )); then
     if ! merger_push_ok "$LIVE" $(( ${yield_waits:-0} >= 90 )); then
       if (( ${yield_waits:-0} < 90 )); then yield_waits=$(( ${yield_waits:-0} + 1 )); else quiet_waits=$(( ${quiet_waits:-0} + 1 )); fi
       log "the merger's turn: its opening passed, or main moved, while the push was prepared: not pushed"
-      if (( ${quiet_waits:-0} >= ${MERGER_QUIET_WAITS:-160} )); then stop=merger; log "the merger's turn: no more pushes in this run"; break; fi
-      continue
+      iters=$(( iters - 1 )); sleep 2; continue
     fi
     (( w <= merger_push_s )) || w=$merger_push_s   # (inside an opening: the push ends before the merger reads main)
     pushes=$(( pushes + 1 ))
@@ -2242,7 +2240,6 @@ land_finish() {
     if [[ ${VERDICT[$i]} == accepted && -z ${LANDED_AT[$i]:-} ]]; then
       if (( lapsed )); then keep_place "$i" "the claim lapsed before this file was pushed: tried again"
       elif [[ $stop == deadline ]]; then keep_place "$i" "the run's deadline came before this file was pushed: tried again"
-      elif [[ $stop == merger ]]; then keep_place "$i" "main never stayed quiet long enough for the merger's turn in this run: tried again"
       elif [[ $stop == outage ]]; then keep_place "$i" "the push to main failed (${last_refusal}), a push with no file too: GitHub, not a file; tried again"
       elif [[ $stop == closed ]]; then keep_place "$i" "main refuses every push for a reason no file controls (${last_refusal}): tried again"
       elif [[ ${ONEAUTH[$i]:-0} == 1 ]]; then   # one of its author's files is refused: at least "lone" (an end in time)

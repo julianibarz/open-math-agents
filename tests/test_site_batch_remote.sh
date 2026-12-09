@@ -1922,21 +1922,25 @@ merger_commit 100; rm -f "$fx/yl.merger"
 r=$(YQ=60 YI=60 yw merger_yield_for); [[ $r == 0 ]] || fail "91f: idle merger, main quiet 100 s: wait ${r:-none} (want 0)"
 rm -f "$fx/yl.merger"; r=$(YQ=200 YI=60 yw merger_yield_for); [[ $r == 20 ]] || fail "91f: idle merger, main quiet 100 of 200 s: wait ${r:-none} (want 20)"
 YQ=200 YI=60 yl merger_push_ok && fail "91f: idle merger, main quiet 100 of 200 s: push allowed"
-# (the jitter: within 0-59 s, the same for the same job)
-r=$(YQ=60 YJ=60 yl 'f() { merger_params; echo "$my_q"; }; f'); (( r >= 60 && r < 120 )) || fail "91f: quiet with jitter: ${r:-none}"
 # (g) a landing whose yield is over waits for a quiet main, then lands, long before its waits run out
 setup; echo "915 statements/n9.lean alice fine-n9" | claim; merger_commit 300; msha=$(mainsha); site_commit 0; now=$(date +%s)
 echo "$msha $(( now - 100 )) 0 $(( now - 100 ))" > "$fx/st91g.merger"; t0=$(date +%s)
 YQ=10 BATCH_PUSH_STAMP="$fx/st91g" BATCH_MERGER_YIELD=60 yrun || fail "91g: $(tail -5 "$fx/err")"; el=$(( $(date +%s) - t0 ))
 grep -q "waiting for a quiet main" "$fx/err" && [[ $(reported 915) == landed* ]] && (( el >= 8 && el < 40 )) ||
   fail "91g: ${el}s, $(grep -E "merger|landed" "$fx/err" | tail -2) / $(reported 915)"
-# (h) main never quiet within the quiet waits: nothing pushed in this run, the file kept for the next (never a push on a
-# main that is not quiet)
-setup; echo "916 statements/n9.lean alice fine-n9" | claim; merger_commit 300; msha=$(mainsha); site_commit 0; m0=$(mainsha); now=$(date +%s)
-echo "$msha $(( now - 100 )) 0 $(( now - 100 ))" > "$fx/st91h.merger"
-YQ=600 MERGER_QUIET_WAITS=3 BATCH_PUSH_STAMP="$fx/st91h" BATCH_MERGER_YIELD=60 yrun || fail "91h: $(tail -5 "$fx/err")"
-[[ $(mainsha) == "$m0" ]] && grep -q "no more pushes in this run" "$fx/err" && [[ $(reported 916) == *"never stayed quiet"* ]] ||
-  fail "91h: $(grep -E "merger" "$fx/err" | tail -2) / $(reported 916) / main moved: $([[ $(mainsha) != "$m0" ]] && echo yes)"
+# (i) the clock stepped back: the tip's quiet counted from now, whatever its commit time (1,000 s ago)
+merger_commit 300; site_commit 1000
+echo "$(git --git-dir="$fx/origin.git" log --first-parent --merges -1 --format=%H main) $(( $(date +%s) - 200 )) 0 $(( $(date +%s) + 30 ))" > "$fx/yl.merger"
+YQ=60 yl merger_push_ok && fail "91i: clock back (look ahead): push allowed"
+r=$(YQ=60 yw merger_yield_for); [[ $r == 20 ]] || fail "91i: clock back: wait ${r:-none} (want 20: quiet from now)"
+YQ=60 yl merger_push_ok && fail "91i: clock back: push allowed right after"
+read -r a b c d e f < "$fx/yl.merger"; echo "$a $(( b - 200 )) $c $(( d - 70 )) $e $(( f - 70 ))" > "$fx/yl.merger"
+YQ=60 yl merger_push_ok || fail "91i: clock back: push refused after the full quiet"
+# (j) the jitter: per job and tip, the same for the same job and tip, within 0-59 s
+jq1() { YQ=60 YJ=60 GITHUB_RUN_ID=$1 yl 'f() { merger_params; merger_state; ms_tseen=$(date +%s); merger_quiet "$ms_tseen"; }; f'; }
+r1=$(jq1 7); r2=$(jq1 7); r3=$(jq1 8); r4=$(jq1 9); r5=$(jq1 10)
+(( r1 >= 60 && r1 < 120 && r1 == r2 )) || fail "91j: jitter not stable or out of range: $r1 $r2"
+[[ "$r1 $r1 $r1 $r1" != "$r1 $r3 $r4 $r5" ]] || fail "91j: the same jitter for four jobs: $r1 $r3 $r4 $r5"
 
 fi
 case_done

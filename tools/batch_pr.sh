@@ -229,7 +229,7 @@ case "${1:-}" in
       read -r w wk <<< "$(merger_yield_for "$live" $(( ${yield_waits:-0} >= 90 )))"
       if (( ${w:-0} > 0 )); then
         if [[ $wk == quiet ]]; then
-          if (( ${quiet_waits:-0} >= ${MERGER_QUIET_WAITS:-160} )); then echo "$(date -u +%H:%M:%S) the merger's turn: main never quiet long enough: the group is not pushed in this run" >&2; break; fi
+          if (( ${quiet_waits:-0} >= $(merger_quiet_waits) )); then echo "$(date -u +%H:%M:%S) the merger's turn: main never quiet long enough: the group is not pushed in this run" >&2; break; fi
           (( ${quiet_waits:-0} % 8 )) || echo "$(date -u +%H:%M:%S) the merger's turn: the group waits for a quiet main" >&2
           quiet_waits=$(( ${quiet_waits:-0} + 1 ))
         else
@@ -255,7 +255,7 @@ case "${1:-}" in
       if ! merger_push_ok "$live" $(( ${yield_waits:-0} >= 90 )); then   # (the merger's turn, again after the group was prepared)
         if (( ${yield_waits:-0} < 90 )); then yield_waits=$(( ${yield_waits:-0} + 1 )); else quiet_waits=$(( ${quiet_waits:-0} + 1 )); fi
         echo "$(date -u +%H:%M:%S) the merger's turn: its opening passed, or main moved, while the group was prepared: not pushed" >&2
-        (( ${quiet_waits:-0} < ${MERGER_QUIET_WAITS:-160} )) || break
+        (( ${quiet_waits:-0} < $(merger_quiet_waits) )) || break
         tried_tip=""; attempts=$(( attempts - 1 )); continue
       fi
       if out=$(timeout -k 5 "$merger_push_s" git -C "$WS" "${auth[@]}" push -q origin "$tip:refs/heads/main" 2>&1) ||
@@ -695,7 +695,7 @@ if (( accepted_any && ! DRY_RUN && ! CREDIT_ONLY && ! SAVED )); then
     read -r gap_wait wk <<< "$(merger_yield_for "$LIVE" $(( ${yield_waits:-0} >= 90 )))"
     if (( ${gap_wait:-0} > 0 )); then
       if [[ $wk == quiet ]]; then
-        if (( ${quiet_waits:-0} >= ${MERGER_QUIET_WAITS:-160} )); then log "the merger's turn: main never quiet long enough: not pushed in this run"; break; fi
+        if (( ${quiet_waits:-0} >= $(merger_quiet_waits) )); then log "the merger's turn: main never quiet long enough: not pushed in this run"; break; fi
         (( ${quiet_waits:-0} % 8 )) || log "the merger's turn: waiting for a quiet main"
         quiet_waits=$(( ${quiet_waits:-0} + 1 ))
       else
@@ -721,7 +721,7 @@ if (( accepted_any && ! DRY_RUN && ! CREDIT_ONLY && ! SAVED )); then
     if ! merger_push_ok "$LIVE" $(( ${yield_waits:-0} >= 90 )); then
       if (( ${yield_waits:-0} < 90 )); then yield_waits=$(( ${yield_waits:-0} + 1 )); else quiet_waits=$(( ${quiet_waits:-0} + 1 )); fi
       log "the merger's turn: its opening passed, or main moved, while the landing was prepared: not pushed"
-      (( ${quiet_waits:-0} < ${MERGER_QUIET_WAITS:-160} )) || break
+      (( ${quiet_waits:-0} < $(merger_quiet_waits) )) || break
       try=$(( try - 1 )); continue
     fi
     if out=$(timeout -k 5 "$merger_push_s" "${G[@]}" "${auth[@]}" push -q origin "$C:refs/heads/main" 2>&1); then MERGED=$C; break; fi
