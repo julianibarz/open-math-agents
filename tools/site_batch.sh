@@ -2021,7 +2021,7 @@ land_accepted() {
 [[ $SPLIT != work ]] || split_forbidden "a landing was about to start"
 has_accepted=0; for (( i = 0; i < N; i++ )); do [[ ${VERDICT[$i]} == accepted && -z ${LANDED_AT[$i]:-} ]] && has_accepted=1; done
 if (( has_accepted )); then
-  ttries=0; races=0; Q=(); S=(); PENDING=(); KEPT_BEFORE=()
+  ttries=0; races=0; yield_waits=0; Q=(); S=(); PENDING=(); KEPT_BEFORE=()
   g0=""
   for (( i = 0; i < N; i++ )); do
     [[ ${VERDICT[$i]} == accepted && -z ${LANDED_AT[$i]:-} ]] || continue
@@ -2044,6 +2044,13 @@ if (( has_accepted )); then
     if ! lu_fetch; then lu_over && { lu_stop "the fetch of main cut"; return 0; }; pushes=$(( pushes + 1 )); lu_sleep 5; continue; fi
     LIVE=$("${G[@]}" rev-parse refs/batch/main)
     if (( ${#TRIED_C[@]} )) && took_late "$LIVE"; then continue; fi   # a push whose answer was lost, on main after all
+    # the merger's turn (tools/batch_lib.sh merger_yield_for): waits of their own, in slices
+    w=$(merger_yield_for "$LIVE")
+    if (( w > 0 && ${yield_waits:-0} < 90 )); then
+      if (( land_until > 0 && $(date +%s) + w >= land_until )); then log "wave: the merger's turn runs into the time kept for the checks here: the rest lands after them"; return 0; fi
+      (( ${yield_waits:-0} % 6 )) || log "the merger's turn: its newest group was first seen on main over ${BATCH_MERGER_OPEN:-45}s ago: waiting for its next"
+      yield_waits=$(( ${yield_waits:-0} + 1 )); sleep "$w"; continue
+    fi
     w=$(gap_wait_for "$LIVE")
     if (( w > 0 && gap_waits < 40 )); then
       if (( land_until > 0 && $(date +%s) + w >= land_until )); then log "wave: the push gap (${w}s) runs into the time kept for the checks here: the rest lands after them"; return 0; fi

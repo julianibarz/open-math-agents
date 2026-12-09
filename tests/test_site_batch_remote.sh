@@ -1740,27 +1740,41 @@ SITE_REMOTE_ACCEPT=land run || fail "89f: $(tail -5 "$fx/err")"
 [[ $(local_checks) == 1 && $(cat "$fx/calls") == proofs/s2.lean ]] || fail "89f: $(reported 896), local $(local_checks)"
 
 fi
-# 91. (9 Dec, 07:53-08:21Z: no pull request merged while the site lanes pushed every ~155 s) The merger's turn: once
-# BATCH_MERGER_GAP - 100 s passed since the last merger commit (a merge that is no landing), a landing waits for its
-# next group, at most BATCH_MERGER_YIELD after it; BATCH_MERGER_YIELD=0: no wait
+# 91. (9 Dec, 07:53:54-08:21:31Z: no pull request merged while the site lanes pushed every ~155 s) The merger's turn
+# (tools/batch_lib.sh merger_yield_for): BATCH_MERGER_OPEN seconds after this job first saw the merger's newest group on
+# main a landing may push; after that it waits for the merger's next group (released at once when it appears), at most
+# BATCH_MERGER_YIELD after the first sight; BATCH_MERGER_YIELD=0: no turns; a group made over BATCH_MERGER_YIELD ago: none
 if want 91; then
-merger_commit() {   # a merge commit on main, as the merger's group makes, dated $1 seconds ago
+merger_commit() {   # a merge commit on main as the merger's group makes, made $1 seconds ago
   local t; t=$(( $(date +%s) - $1 ))
-  ( cd "$fx/seed" && git checkout -q -b "m$1-$RANDOM" main && echo "$1" > "mfile$1" && git add -A && git commit -qm side &&
-    git checkout -q main && GIT_COMMITTER_DATE="@$t +0000" GIT_AUTHOR_DATE="@$t +0000" git merge -q --no-ff -m "mo-1 (#77$1)" - &&
-    git push -q "file://$fx/origin.git" main ) > /dev/null 2>&1 || fail "91: the merger commit"
+  ( cd "$fx/seed" && git fetch -q "file://$fx/origin.git" main && git checkout -q -B "m$RANDOM" FETCH_HEAD && echo "$RANDOM" > "mfile$RANDOM" &&
+    git add -A && git commit -qm side && b=$(git rev-parse HEAD) && git checkout -q -B mm FETCH_HEAD &&
+    GIT_COMMITTER_DATE="@$t +0000" GIT_AUTHOR_DATE="@$t +0000" git merge -q --no-ff -m "mo-1 (#77$RANDOM)" "$b" &&
+    git push -q "file://$fx/origin.git" HEAD:main ) > /dev/null 2>&1 || fail "91: the merger commit"
 }
-setup; echo "911 statements/n9.lean alice fine-n9" | claim; merger_commit 100; t0=$(date +%s)
-BATCH_PUSH_GAP=5 BATCH_PUSH_STAMP="$fx/stamp91" BATCH_MERGER_GAP=180 BATCH_MERGER_YIELD=110 SITE_REMOTE_ACCEPT=land run || fail "91: $(tail -5 "$fx/err")"
-grep -q "the merger's turn: its last group" "$fx/err" && [[ $(reported 911) == landed* ]] && (( $(date +%s) - t0 >= 8 )) ||
-  fail "91: no wait for the merger: $(grep -E "merger|push gap|landed" "$fx/err" | tail -3) / $(reported 911)"
-setup; echo "912 statements/n9.lean alice fine-n9" | claim; merger_commit 100
-BATCH_PUSH_GAP=5 BATCH_PUSH_STAMP="$fx/stamp91b" BATCH_MERGER_GAP=180 BATCH_MERGER_YIELD=0 SITE_REMOTE_ACCEPT=land run || fail "91b: $(tail -5 "$fx/err")"
+yrun() { BATCH_PUSH_GAP=1 BATCH_MERGER_OPEN=2 BATCH_MERGER_SLICE=1 SITE_REMOTE_ACCEPT=land run; }   # run is a function: no env
+setup; echo "911 statements/n9.lean alice fine-n9" | claim; merger_commit 5
+printf '%s %s\n' "$(git --git-dir="$fx/origin.git" rev-parse main)" $(( $(date +%s) - 5 )) > "$fx/st91.merger"
+( sleep 6; merger_commit 0 ) & mp=$!; t0=$(date +%s)
+BATCH_PUSH_STAMP="$fx/st91" BATCH_MERGER_YIELD=60 yrun || fail "91: $(tail -5 "$fx/err")"
+wait "$mp"; el=$(( $(date +%s) - t0 ))
+grep -q "the merger's turn" "$fx/err" && [[ $(reported 911) == landed* ]] && (( el < 45 )) ||
+  fail "91: waits/release: ${el}s, $(grep -E "merger|push gap|landed" "$fx/err" | tail -3) / $(reported 911)"
+(( $(git --git-dir="$fx/origin.git" log --first-parent --format=%s -3 main | grep -c '(#77') >= 1 )) &&
+  [[ $(git --git-dir="$fx/origin.git" log --first-parent --format=%s -1 main) == '[site]'* ]] || fail "91: the landing did not follow the merger's next group: $(git --git-dir="$fx/origin.git" log --first-parent --format=%s -3 main)"
+setup; echo "912 statements/n9.lean alice fine-n9" | claim; merger_commit 5
+printf '%s %s\n' "$(git --git-dir="$fx/origin.git" rev-parse main)" $(( $(date +%s) - 5 )) > "$fx/st91b.merger"
+BATCH_PUSH_STAMP="$fx/st91b" BATCH_MERGER_YIELD=0 yrun || fail "91b: $(tail -5 "$fx/err")"
 ! grep -q "the merger's turn" "$fx/err" && [[ $(reported 912) == landed* ]] || fail "91b: $(grep -E "merger" "$fx/err" | tail -2) / $(reported 912)"
-# (a merger commit older than BATCH_MERGER_GAP - 100 s: before its turn, nothing waits)
-setup; echo "913 statements/n9.lean alice fine-n9" | claim; merger_commit 10
-BATCH_PUSH_GAP=5 BATCH_PUSH_STAMP="$fx/stamp91c" BATCH_MERGER_GAP=180 BATCH_MERGER_YIELD=600 SITE_REMOTE_ACCEPT=land run || fail "91c: $(tail -5 "$fx/err")"
+# (a group made over BATCH_MERGER_YIELD ago: the merger idle since, no turn)
+setup; echo "913 statements/n9.lean alice fine-n9" | claim; merger_commit 100
+BATCH_PUSH_STAMP="$fx/st91c" BATCH_MERGER_YIELD=30 yrun || fail "91c: $(tail -5 "$fx/err")"
 ! grep -q "the merger's turn" "$fx/err" && [[ $(reported 913) == landed* ]] || fail "91c: $(grep -E "merger" "$fx/err" | tail -2) / $(reported 913)"
+# (the yield ends BATCH_MERGER_YIELD after the first sight, with no next group)
+setup; echo "914 statements/n9.lean alice fine-n9" | claim; merger_commit 5
+printf '%s %s\n' "$(git --git-dir="$fx/origin.git" rev-parse main)" $(( $(date +%s) - 5 )) > "$fx/st91d.merger"; t0=$(date +%s)
+BATCH_PUSH_STAMP="$fx/st91d" BATCH_MERGER_YIELD=12 yrun || fail "91d: $(tail -5 "$fx/err")"
+grep -q "the merger's turn" "$fx/err" && [[ $(reported 914) == landed* ]] || fail "91d: $(grep -E "merger" "$fx/err" | tail -2) / $(reported 914)"
 
 fi
 case_done

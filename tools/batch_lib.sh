@@ -668,27 +668,42 @@ gap_wait_for() {  # $1 main as fetched: seconds before a landing may push (BATCH
   on=$(git -C "$WS" log -1 --first-parent --since=1.hour.ago --format=%ct -E --grep='^\[(batch|site)\] ' "$1" 2>/dev/null)
   [[ $on =~ ^[0-9]+$ ]] && (( on > last )) && last=$on
   w=$(( last + BATCH_PUSH_GAP - $(date +%s) )); (( w <= BATCH_PUSH_GAP )) || w=$BATCH_PUSH_GAP; (( w > 0 )) || w=0
-  # The merger's turn (9 Dec, 07:53-08:21Z: no pull request merged while the site lanes pushed every ~155 s): the
-  # merger pushes a group at most every BATCH_MERGER_GAP (180 s, .github/merger-push-gap) from its last one, fetching
-  # main and building the group from FETCH_TIMEOUT (90 s) + 2 before that (tools/git_merge.sh prefetch_paced_batch), and
-  # its push is refused when main moved since. From BATCH_MERGER_GAP - 100 s after the last merger commit on main (a merge
-  # commit that is no [batch]/[site] landing; its commit time, a little before its push), a landing waits for the next
-  # group, at most until BATCH_MERGER_YIELD (600 s) after its last one: a merger with nothing to merge, or stuck, holds
-  # nothing back longer. BATCH_MERGER_YIELD=0 turns it off.
-  local y g m age yw
-  y=${BATCH_MERGER_YIELD:-600}; [[ $y =~ ^[0-9]{1,5}$ ]] || y=600; y=$(( 10#$y ))
-  g=${BATCH_MERGER_GAP:-180}; [[ $g =~ ^[0-9]{1,5}$ ]] || g=180; g=$(( 10#$g ))
-  if (( y > 0 )); then
-    m=$(git -C "$WS" log -1 --first-parent --merges --since=1.hour.ago --format=%ct --invert-grep -E --grep='^\[(batch|site)\] ' "$1" 2>/dev/null)
-    if [[ $m =~ ^[0-9]+$ ]]; then
-      age=$(( $(date +%s) - m ))
-      if (( age >= (g > 100 ? g - 100 : 0) && age < y )); then
-        yw=$(( y - age )); (( yw <= w )) || w=$yw; (( w <= BATCH_PUSH_GAP )) || w=$BATCH_PUSH_GAP
-        echo "the merger's turn: its last group ${age}s ago (gap ${g}s): waiting for its next, at most ${y}s after its last" >&2
-      fi
-    fi
-  fi
   echo "$w"
+}
+
+# merger_yield_for <main as fetched>: seconds a landing waits for the merger's turn (0: none), at most
+# BATCH_MERGER_SLICE (20) at a time, so a waiting landing sees the merger's next group at once. 9 Dec 07:53:54-08:21:31Z
+# no pull request merged while the site lanes pushed every ~155 s: the merger pushes a group at most every 180 s
+# (.github/merger-push-gap) after its last, fetching main and building the group from ~92 s before that, and its push
+# is refused when main moved since; the landings' push gap counted only [batch]/[site] commits. The merger's group
+# commits are built before their push (up to minutes), so their commit time says nothing of when they landed: this job
+# notes when it first SAW the newest one on main (BATCH_PUSH_STAMP.merger, "<sha> <epoch>"). A landing may push in the
+# BATCH_MERGER_OPEN (45) seconds after that, the merger fetching for its next group only later; after them it waits
+# for the merger's next group, at most until BATCH_MERGER_YIELD (600) seconds after the first sight (a merger with
+# nothing to merge, or stuck, holds nothing back longer). BATCH_MERGER_YIELD=0 turns it off. The merger's group commit:
+# a merge on main's first-parent line whose subject ends in "(#<pull request>)" and is no [batch]/[site] landing, the
+# newest among main's last 200 first-parent commits (no date cutoff); one made over BATCH_MERGER_YIELD ago gives no
+# turn (it landed long ago too: the merger is idle). Only with a push gap (BATCH_PUSH_GAP), as gap_wait_for.
+merger_yield_for() {
+  local y o sl f m s t now seen age
+  y=${BATCH_MERGER_YIELD:-600}; [[ $y =~ ^[0-9]{1,5}$ ]] || y=600; y=$(( 10#$y ))
+  o=${BATCH_MERGER_OPEN:-45}; [[ $o =~ ^[0-9]{1,4}$ ]] || o=45; o=$(( 10#$o ))
+  sl=${BATCH_MERGER_SLICE:-20}; [[ $sl =~ ^[1-9][0-9]{0,3}$ ]] || sl=20; sl=$(( 10#$sl ))
+  (( y > o )) && [[ ${BATCH_PUSH_GAP:-0} =~ ^[1-9][0-9]*$ ]] || { echo 0; return 0; }   # (no push gap: no turns either)
+  f="${BATCH_PUSH_STAMP:-${BC:-/tmp}/push-stamp}.merger"
+  m=$(git -C "$WS" log --first-parent -n 200 --format='%H %ct %P%x09%s' "$1" 2>/dev/null |
+      awk -F'\t' '{ n = split($1, h, " ") } n == 4 && $2 !~ /^\[(batch|site)\] / && $2 ~ /\(#[0-9]+\)$/ { print h[1], h[2]; exit }')
+  read -r m t <<< "$m"
+  [[ $m =~ ^[0-9a-f]{40}$ && $t =~ ^[0-9]{1,12}$ ]] || { echo 0; return 0; }
+  now=$(date +%s); seen=0
+  # (made over BATCH_MERGER_YIELD ago: pushed long ago too, the merger idle since: never its turn)
+  (( now - t < y )) || { echo 0; return 0; }
+  if read -r s t < "$f" 2>/dev/null && [[ $s == "$m" && $t =~ ^[0-9]{1,12}$ ]] && (( t <= now )); then seen=$t
+  else seen=$now; printf '%s %s\n' "$m" "$now" > "$f.tmp" 2>/dev/null && mv -f "$f.tmp" "$f" 2>/dev/null; fi
+  age=$(( now - seen ))
+  if (( age < o || age >= y )); then echo 0; return 0; fi
+  t=$(( y - age )); (( t <= sl )) || t=$sl
+  echo "$t"
 }
 
 # The ids flagged in the review files the merger reads (tools/flagged_hold.sh) at commit $1, one per line, in a file
