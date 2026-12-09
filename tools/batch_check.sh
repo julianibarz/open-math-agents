@@ -175,13 +175,17 @@ prepare() {  # $1 work dir, $2 PR, $3 merge commit
 # The merger re-reads the diff and re-runs the lint from main before merging (tools/verdict_one.sh).
 remote_check() {  # $1 work dir; 0: $1/verdict.json is the server's accept; 1: check here
   [[ ${CMD:-} == worker && ${BATCH_REMOTE:-0} == 1 && -n ${LEANFAST_URL:-} && -n ${LEANFAST_KEY_ID:-} && -n ${LEANFAST_SECRET:-} ]] || return 1
-  local W="$1" F C D out left wait
+  local W="$1" F C D out left wait lane
+  # Only the first BATCH_REMOTE_LANES lanes of a shard ask the server (default 1: 64 in flight for its 60 open jobs of
+  # this key; 9 Dec, run 48320840800: 128 lanes queued 117 files at once, 8 server workers answer ~5 a minute, so most
+  # waits ran out before the answer). The other lanes check here.
+  lane=${W##*/w}; [[ $lane =~ ^[0-9]+$ ]] && (( lane >= 1 && lane <= ${BATCH_REMOTE_LANES:-1} )) || return 1
   [[ $W == /* && -s $W/submission.lean && -s $W/lint.json && -s $W/main_commit && -f $W/root/tools/leanfast.py ]] || return 1
   F=$(<"$W/file") || return 1
   C=$(<"$W/main_commit"); [[ $C =~ ^[0-9a-f]{40}$ ]] || return 1
   jq -e --arg f "$F" '.ok == true and .file == $f' "$W/lint.json" > /dev/null 2>&1 || return 1
   # (never past the run's deadline by much: a check here still has its own time after it)
-  wait=${BATCH_REMOTE_WAIT:-420}; [[ $wait =~ ^[0-9]{1,5}$ ]] || wait=420
+  wait=${BATCH_REMOTE_WAIT:-900}; [[ $wait =~ ^[0-9]{1,5}$ ]] || wait=900
   if [[ ${BATCH_DEADLINE:-} =~ ^[0-9]+$ ]]; then left=$(( BATCH_DEADLINE - $(date -u +%s) )); (( left < wait )) && wait=$left; fi
   (( wait >= 30 )) || return 1
   D="$W/remote"; rm -rf "$D"; mkdir -p "$D/$(dirname "$F")" && cp "$W/submission.lean" "$D/$F" || return 1
@@ -189,7 +193,7 @@ remote_check() {  # $1 work dir; 0: $1/verdict.json is the server's accept; 1: c
   out=$( (cd "$D" && timeout -k 5 "$wait" python3 -I "$W/root/tools/leanfast.py" batch --commit "$C" "$F") 2> "$W/remote.err" | tail -n 1)
   local T1=${EPOCHREALTIME/[.,]/}
   safe() { LC_ALL=C tr -c '[:print:]' ' ' | LC_ALL=C sed 's/::/:%3A/g; s/##/#%23/g' | head -c 200; }
-  [[ -n $out ]] || { log "remote: $F: no answer ($(tail -c 200 "$W/remote.err" 2>/dev/null | safe)): checked here"; return 1; }
+  [[ -n $out ]] || { log "remote: $F: no answer in $(secs "$T0" "$T1") s of $wait ($(tail -c 200 "$W/remote.err" 2>/dev/null | safe)): checked here"; return 1; }
   # (the server checks against the newest main it fetched when only proofs changed since the one sent: env_commit then
   # counts when it is on main's first-parent line after the main sent and the two trees differ in proofs/ only, so
   # every statement, reduction, catalogue pin and checker file is the same. Read in a bare clone of its own, one lane
@@ -214,8 +218,8 @@ remote_check() {  # $1 work dir; 0: $1/verdict.json is the server's accept; 1: c
         # (EC strictly after C on the first-parent line; then the two root trees, fetched on demand, under a time limit)
         line=$(LC_ALL=C grep -nxE "$EC|$C" <<< "$fp" | cut -d: -f2 | tr '\n' ' ')
         if [[ $line == "$EC $C " ]] &&
-           chg=$(GIT_TERMINAL_PROMPT=0 timeout -k 5 60 git -C "$R" diff-tree -r --no-renames --name-only "$C" "$EC" 2>/dev/null) &&
-           ! LC_ALL=C grep -qv '^proofs/' <<< "${chg:-proofs/}"; then echo 1; else echo 0; fi
+           chg=$(GIT_TERMINAL_PROMPT=0 timeout -k 5 60 git -C "$R" diff-tree -r --no-renames --name-status "$C" "$EC" 2>/dev/null) &&
+           ! LC_ALL=C grep -qvE $'^(.\tproofs/|A\t(statements|reductions)/)' <<< "${chg:-$'M\tproofs/'}"; then echo 1; else echo 0; fi
       )
     fi
   fi
@@ -224,20 +228,22 @@ import hashlib, json, os, re, sys
 r = json.loads(sys.stdin.read()); C, F = os.environ["C"], os.environ["F"]
 assert isinstance(r, dict)
 sha = hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest()
-if r.get("verdict") != "accepted" or r.get("id") != F or r.get("path") != F or r.get("state") != "done": sys.exit(1)
-if r.get("content_sha256") != sha or r.get("timed_out") is True: sys.exit(1)
-if r.get("env_commit") != C and os.environ.get("EC_OK") != "1": sys.exit(1)
+def no(why):
+    print(why, file=sys.stderr); sys.exit(1)
+if r.get("verdict") != "accepted" or r.get("id") != F or r.get("path") != F or r.get("state") != "done": no("not an accept of this file")
+if r.get("content_sha256") != sha or r.get("timed_out") is True: no("other bytes or timed out")
+if r.get("env_commit") != C and os.environ.get("EC_OK") != "1": no("env_commit not main sent nor a later main with only proofs/new statements or reductions changed")
 checks = r.get("checks") if isinstance(r.get("checks"), list) else []
 need = ["compile"] if F.startswith("statements/") else ["compile", "guard", "axioms"]
-if r.get("env_pinned") is not True or r.get("parity") != "reviewed" or any(c not in checks for c in need): sys.exit(1)
+if r.get("env_pinned") is not True or r.get("parity") != "reviewed" or any(c not in checks for c in need): no("not pinned, not parity reviewed or a check missing")
 text = str(r.get("log") or "") + " " + str(r.get("reason") or "")
-if not F.startswith("statements/") and re.search("sorry", text, re.I): sys.exit(1)
+if not F.startswith("statements/") and re.search("sorry", text, re.I): no("sorry in the log")
 lint = json.load(open(sys.argv[2]))
 assert isinstance(lint, dict) and lint.get("ok") is True and lint.get("file") == F
 lint.update(verdict="accepted", reason="", checker="remote")
 json.dump(lint, open(sys.argv[3], "w"))
-' "$W/submission.lean" "$W/lint.json" "$W/verdict.json.remote" 2>/dev/null; then
-    log "remote: $F: $(printf '%s' "$out" | jq -r '"\(.verdict // "?") \(.reason // "" | tostring | .[0:120])"' 2>/dev/null | safe): checked here"
+' "$W/submission.lean" "$W/lint.json" "$W/verdict.json.remote" 2> "$W/remote.why"; then
+    log "remote: $F: $(printf '%s' "$out" | jq -r '"\(.verdict // "?") \(.reason // "" | tostring | .[0:120])"' 2>/dev/null | safe) [$(tail -n 1 "$W/remote.why" 2>/dev/null | safe)]: checked here"
     rm -f "$W/verdict.json.remote"; return 1
   fi
   mv "$W/verdict.json.remote" "$W/verdict.json" || return 1
