@@ -190,8 +190,10 @@ remote_check() {  # $1 work dir; 0: $1/verdict.json is the server's accept; 1: c
   (( wait >= 30 )) || return 1
   D="$W/remote"; rm -rf "$D"; mkdir -p "$D/$(dirname "$F")" && cp "$W/submission.lean" "$D/$F" || return 1
   local T0=${EPOCHREALTIME/[.,]/}
+  touch "$W/remote-wait"
   out=$( (cd "$D" && timeout -k 5 "$wait" python3 -I "$W/root/tools/leanfast.py" batch --commit "$C" "$F") 2> "$W/remote.err" | tail -n 1)
   local T1=${EPOCHREALTIME/[.,]/}
+  rm -f "$W/remote-wait"
   safe() { LC_ALL=C tr -c '[:print:]' ' ' | LC_ALL=C sed 's/::/:%3A/g; s/##/#%23/g' | head -c 200; }
   [[ -n $out ]] || { log "remote: $F: no answer in $(secs "$T0" "$T1") s of $wait ($(tail -c 200 "$W/remote.err" 2>/dev/null | safe)): checked here"; return 1; }
   # (the server checks against the newest main it fetched when only proofs changed since the one sent: env_commit then
@@ -255,8 +257,18 @@ json.dump(lint, open(sys.argv[3], "w"))
 # formal-conjectures template into its private project only after lint passes.
 # Mathlib and the toolchain are always read-only.
 sandbox() {  # $1 work dir
-  local W="$1" F FW RC; rm -f "$W/times" "$W/tail"
+  local W="$1" F FW RC o; rm -f "$W/times" "$W/tail"
   if remote_check "$W"; then return 0; fi
+  # Checked here from now on. A lane waiting on the server is not a check that shares the runner (the worker does not
+  # count it as overlap): overlap with a local check that is running is marked here, on both lanes, and a check run
+  # alone (solo.active) is waited for. Only in a lane's own background process (a check alone runs in the worker).
+  if [[ $BASHPID != "$$" && -d ${BC:-} ]]; then
+    while [[ -e $BC/solo.active ]]; do sleep 2; done
+    touch "$W/local"; trap 'rm -f "$W/local"' EXIT
+    for o in "$BC"/w*/local; do
+      [[ -e $o && $o != "$W/local" ]] && touch "$W/overlap" "${o%/local}/overlap"
+    done
+  fi
   F=$(cat "$W/file"); FW="$W/up"; mkdir -p "$FW/.lake/packages"
   local TEMPLATE_ARGS=() LINT_ARGS=() CHECK_ARGS=() source name
   if [[ -f "$W/lint.json" ]]; then
@@ -1126,12 +1138,17 @@ worker() {
   load_worker_routes
   log "worker: shard $SHARD of $SHARDS, $LANES lanes; $(wc -l < "$BC/done.tsv") heads answered by this checker and $(wc -l < "$BC/rej.tsv") rejected by check-proof are not checked again"
   busy() { local n=0 l; for l in "${!LANE_PID[@]}"; do n=$((n + 1)); done; echo "$n"; }
+  # lanes that are not only waiting on the server
+  local_busy() { local n=0 l; for l in "${!LANE_PID[@]}"; do
+      [[ -e $BC/w$l/remote-wait && ! -e $BC/w$l/local ]] || n=$((n + 1)); done; echo "$n"; }
+  # a lane that asks the server first (remote_check): overlap with it is marked by sandbox() once it checks here
+  remote_lane() { [[ ${BATCH_REMOTE:-0} == 1 && -n ${LEANFAST_URL:-} ]] && (( $1 >= 1 && $1 <= ${BATCH_REMOTE_LANES:-1} )); }
   finish() {  # $1 lane: its check ended
     local L="$1" P H M W="$BC/w$1" t; read -r P H M <<< "${LANE_ITEM[$1]}"
     t=$(check_times "$W") && log "#$P ${H:0:10} $t"
     t=$(check_tail "$W") && log "#$P ${H:0:10} $t"
     if { [[ -n ${SHARED_EXTRA[$L]:-} ]] && ! jq -e '.verdict == "accepted"' "$W/verdict.json" >/dev/null 2>&1; } ||
-        { (( LANES > 1 )) && needs_solo_retry "$W" "${LANE_OVERLAP[$L]:-0}"; }; then
+        { (( LANES > 1 )) && needs_solo_retry "$W" "$( [[ ${LANE_OVERLAP[$L]:-0} == 1 || -e $W/overlap ]] && echo 1 || echo 0)"; }; then
       SOLO+=("$P $H $M")
       log "#$P ${H:0:10}: checking again alone, at the memory limit of a check alone"
     else
@@ -1152,7 +1169,11 @@ worker() {
     fi
     # a check to repeat alone: wait until the runner is free, then run it in the foreground
     if (( ${#SOLO[@]} )); then
-      [ "$(busy)" = 0 ] || { sleep 2; continue; }
+      # lanes that only wait on the server do not hold a check alone; one that turns to a local check meanwhile waits
+      # for it (solo.active, sandbox())
+      [ "$(local_busy)" = 0 ] || { sleep 2; continue; }
+      touch "$BC/solo.active"
+      [ "$(local_busy)" = 0 ] || { rm -f "$BC/solo.active"; sleep 2; continue; }
       local P H M; read -r P H M <<< "${SOLO[0]}"; SOLO=("${SOLO[@]:1}")
       local T0; T0=$(date -u +%s)
       LANE_ITEM[0]="$P $H $M"
@@ -1160,6 +1181,7 @@ worker() {
       local t; t=$(check_times "$BC/w0") && log "#$P ${H:0:10} $t"
       t=$(check_tail "$BC/w0") && log "#$P ${H:0:10} $t"
       record "$BC/w0" "$P" "$M" "$H"; unset "LANE_ITEM[0]"
+      rm -f "$BC/solo.active"
       log "#$P checked alone in $(( $(date -u +%s) - T0 )) s"; continue
     fi
     local NOW limit=$LANES
@@ -1220,8 +1242,11 @@ worker() {
     if (( limit > LANES )) && ! extra_lane_ready "$(date -u +%s)"; then
       unset "LANE_ITEM[$L]" "LANE_T0[$L]"; continue
     fi
+    rm -f "$BC/w$L/overlap" "$BC/w$L/local" "$BC/w$L/remote-wait"
     for active in "${!LANE_PID[@]}"; do
-      if kill -0 "${LANE_PID[$active]}" 2>/dev/null; then
+      # a lane waiting on the server shares nothing; if it turns to a local check, sandbox() marks the overlap
+      if kill -0 "${LANE_PID[$active]}" 2>/dev/null && [[ ! -e $BC/w$active/remote-wait || -e $BC/w$active/local ]] &&
+          ! remote_lane "$L"; then
         LANE_OVERLAP[$active]=1
         LANE_OVERLAP[$L]=1
       fi
