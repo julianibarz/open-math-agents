@@ -2410,6 +2410,14 @@ test("filing-order hold: the open list ([batch] included, rejected not), sibling
   const retry = (seq) => db.prepare("SELECT retry_at AS r FROM sub_queue WHERE seq = ?").get(seq).r;
   const want = new Date(t0.getTime() + ORDER_HOLD_SECONDS * 1000).toISOString();
   assert.deepEqual([retry(1), retry(2), retry(3), retry(4), retry(123)], [past, past, past, want, want]);
+  // a sibling deferred only because its statement waits ("its <path> waits") does not free the submission
+  db.prepare("UPDATE sub_queue SET retry_at = ?, reason = 'its statements/s1.lean waits' WHERE seq = 2").run(past);
+  db.prepare("UPDATE sub_queue SET retry_at = ? WHERE seq = 1").run(past);
+  assert.equal(await s.holdBlocked(new Set([100]), t0), 1);
+  assert.equal(retry(1), want);
+  assert.deepEqual(s.lastHold, { due: 1, open: 1, freed: 0 });
+  db.prepare("UPDATE sub_queue SET retry_at = ?, reason = 'second try: no verdict' WHERE seq = 2").run(past);
+  db.prepare("UPDATE sub_queue SET retry_at = ? WHERE seq = 1").run(past);
   // held already: a second pass changes nothing
   assert.equal(await s.holdBlocked(new Set([100]), t0), 0);
   // the claim takes the submission of 1 and 2 whole, and 3 (for the job's week rule), none of 4..123

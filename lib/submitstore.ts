@@ -465,6 +465,8 @@ export const BLOCKER_PR = "an earlier open pull request from another author (#";
 export const claimTimeBad = (col: string) =>
   `strftime('%Y%m%d%H%M%S', substr(${col}, 2, 4) || '-' || substr(${col}, 6, 2) || '-' || substr(${col}, 8, 2) || ' ' || ` +
   `substr(${col}, 10, 2) || ':' || substr(${col}, 12, 2) || ':' || substr(${col}, 14, 2), '+0 seconds') IS NOT substr(${col}, 2, 14)`;
+/** tools/site_batch.sh defer_dependents: a file deferred only because its statement or reduction waits. */
+export const DEPENDENT_WAIT_RE = /^its (?:statements|reductions)\/\S+\.lean waits$/;
 export const ORDER_HOLD_SECONDS = 3600, ORDER_HOLD_SCAN = 5000, ORDER_HOLD_WEEK_MARGIN = 2 * 3600, HOLD_CHUNK = 500;
 export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   private ready: Promise<void> | null = null;
@@ -733,10 +735,13 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     // before the claim id is registered; fail open: a failed hold leaves the claim as it was)
     if (opts.openPrs?.size) {
       const held = await this.holdBlocked(opts.openPrs, now).catch((e: unknown) => {
-        console.error(`claim ${claim}: filing-order hold failed (claim goes on without it): ${e instanceof Error ? e.message : String(e)}`);
+        const c = e instanceof Error && e.cause ? ` (${String(e.cause)})` : "";
+        console.error(`claim ${claim}: filing-order hold failed (claim goes on without it): ${(e instanceof Error ? e.message : String(e)).slice(0, 300)}${c.slice(0, 300)}`);
         return -1;
       });
-      if (held >= 0) console.log(`claim ${claim}: filing-order hold: ${held} held, ${opts.openPrs.size} open pull requests`);
+      const st = this.lastHold;
+      if (held >= 0) console.log(`claim ${claim}: filing-order hold: ${held} held, ${opts.openPrs.size} open pull requests` +
+        (st ? ` (due ${st.due}, behind an open one ${st.open}, freed by a sibling ${st.freed})` : ""));
     } else console.log(`claim ${claim}: filing-order hold off: no open list`);
     const fresh = changes(await this.db.prepare("INSERT OR IGNORE INTO sub_claim_ids (claim, at) VALUES (?, ?)").bind(claim, nowIso).run());
     if (!fresh) { await record(); return this.withGroups((await held()).results.map(toQueueFile)); }
@@ -1028,8 +1033,11 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    * index sub_queue_hold by due time; written only while still queued, due and with the same reason (a concurrent claim
    * or report wins). Returns how many were held.
    */
+  /** The last holdBlocked's counts (logged by claim): due rows read, behind an open #N, freed by a due sibling. */
+  lastHold: { due: number; open: number; freed: number } | null = null;
   async holdBlocked(open: ReadonlySet<number>, now: Date): Promise<number> {
     await this.init();
+    this.lastHold = null;
     const nowIso = now.toISOString(), until = new Date(now.getTime() + ORDER_HOLD_SECONDS * 1000).toISOString();
     // (a claim id is cYYYYMMDDHHMMSS...: the receipts first claimed before `week` are left to the job's week rule, and so
     // is any receipt a claim with another kind of id held, or an id whose time is no real date or is in the future: its
@@ -1050,20 +1058,23 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       const m = lo ? /^([1-9][0-9]{0,8})\)/.exec(reason.slice(lo.length)) : null;
       if (m && open.has(Number(m[1]))) pick.set(Number(x.seq), { sub: String(x.submission), reason });
     }
-    if (!pick.size) return 0;
+    if (!pick.size) { this.lastHold = { due: due.results.length, open: 0, freed: 0 }; return 0; }
     // a submission is held only when every file of it that is due now is held (else its other files would wait behind it)
     const subs = [...new Set([...pick.values()].map((x) => x.sub))];
     const free = new Set<string>();
     for (let i = 0; i < subs.length; i += 500) {
       // (driven by the candidates: each submission's rows by sub_queue_submission, never a read of the queue)
       const r = await this.db.prepare(
-        `SELECT q.seq AS seq, q.submission AS submission FROM json_each(?1) s CROSS JOIN sub_queue q INDEXED BY sub_queue_submission
+        `SELECT q.seq AS seq, q.submission AS submission, q.reason AS reason FROM json_each(?1) s CROSS JOIN sub_queue q INDEXED BY sub_queue_submission
            ON q.submission = s.value
          WHERE (q.state = 'queued' AND (q.retry_at IS NULL OR q.retry_at <= ?2)) OR (q.state = 'claimed' AND q.claim_until < ?2)`,
-      ).bind(JSON.stringify(subs.slice(i, i + 500)), nowIso).all<{ seq: number; submission: string }>();
-      for (const x of r.results) if (!pick.has(Number(x.seq))) free.add(String(x.submission));
+      ).bind(JSON.stringify(subs.slice(i, i + 500)), nowIso).all<{ seq: number; submission: string; reason: string | null }>();
+      // (a file deferred only because its statement or reduction waits, tools/site_batch.sh defer_dependents "its <path>
+      // waits", is no free sibling: it waits with the file held)
+      for (const x of r.results) if (!pick.has(Number(x.seq)) && !DEPENDENT_WAIT_RE.test(String(x.reason ?? ""))) free.add(String(x.submission));
     }
     const rows = [...pick].filter(([, v]) => !free.has(v.sub)).map(([seq, v]) => [seq, v.reason]);
+    this.lastHold = { due: due.results.length, open: pick.size, freed: pick.size - rows.length };
     if (!rows.length) return 0;
     // still queued, still due, the same reason (a concurrent report or claim wins): the candidates joined by primary key,
     // HOLD_CHUNK a statement, one batch
