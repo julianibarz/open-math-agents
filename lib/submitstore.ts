@@ -731,7 +731,13 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     let hold = await this.prereqHold(now, opts.main);
     // (filing-order deferrals still behind an open pull request or batch: kept waiting, not claimed to be deferred again;
     // before the claim id is registered; fail open: a failed hold leaves the claim as it was)
-    if (opts.openPrs?.size) await this.holdBlocked(opts.openPrs, now).catch(() => 0);
+    if (opts.openPrs?.size) {
+      const held = await this.holdBlocked(opts.openPrs, now).catch((e: unknown) => {
+        console.error(`claim ${claim}: filing-order hold failed (claim goes on without it): ${e instanceof Error ? e.message : String(e)}`);
+        return -1;
+      });
+      if (held >= 0) console.log(`claim ${claim}: filing-order hold: ${held} held, ${opts.openPrs.size} open pull requests`);
+    } else console.log(`claim ${claim}: filing-order hold off: no open list`);
     const fresh = changes(await this.db.prepare("INSERT OR IGNORE INTO sub_claim_ids (claim, at) VALUES (?, ?)").bind(claim, nowIso).run());
     if (!fresh) { await record(); return this.withGroups((await held()).results.map(toQueueFile)); }
     // Claimable: queued (and not deferred), or claimed under a lease that ran out; received before the cut-off; and no
