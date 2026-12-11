@@ -411,12 +411,18 @@ done
 grep -q 'shard 0: credit sweeps only' "$fx/err" && fail "sweep-alone: shard 1 says it only sweeps"
 # shard 0 of 7 owns batch 7 (7 % 7 = 0) without it, and takes nothing with it (nor asks for blockers); shard 2 of 7 then
 # owns it (7 % 6 = 1: shard 2); one shard alone takes everything, sweep-alone or not
-setup; main0=$(git --git-dir="$fx/origin.git" rev-parse main); rm -f "$fx/blockers.called"
-WS="$fx/ws" BC="$fx/bc" BATCH_LOOP_SECONDS=2 BATCH_IDLE_SLEEP=1 BATCH_SHARDS=7 BATCH_SHARD=0 BATCH_SWEEP_ALONE=1 \
+setup; main0=$(git --git-dir="$fx/origin.git" rev-parse main)
+echo '{"blockers": [{"pr": 7, "files": 2, "authors": 1}]}' > "$fx/blockers.json"   # (batch 7 holds receipts: a blocker)
+WS="$fx/ws" BC="$fx/bc" BATCH_LOOP_SECONDS=2 BATCH_IDLE_SLEEP=1 BATCH_SHARDS=7 BATCH_SHARD=0 BATCH_SWEEP_ALONE=1 BATCH_BLOCKERS_FILE="$fx/blockers.json" \
   bash "$fx/repo/tools/batch_pr.sh" --loop > "$fx/out" 2> "$fx/err" || fail "sweep-alone shard 0 of 7: $(tail -5 "$fx/err")"
 [[ $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" ]] || fail "sweep-alone: shard 0 of 7 took batch 7"
 grep -q 'shard 0: credit sweeps only' "$fx/err" || fail "sweep-alone: shard 0 does not say it only sweeps"
 ! grep -q 'blockers first' "$fx/err" || fail "sweep-alone: shard 0 asked for blockers"
+# (the same blockers view without sweep-alone: shard 0 of 7 reads it, so the check above is not empty)
+setup
+WS="$fx/ws" BC="$fx/bc" BATCH_LOOP_SECONDS=2 BATCH_IDLE_SLEEP=1 BATCH_SHARDS=7 BATCH_SHARD=0 BATCH_BLOCKERS_FILE="$fx/blockers.json" BATCH_DEADLINE_AFTER_LOOP=00 \
+  bash "$fx/repo/tools/batch_pr.sh" --loop > "$fx/out" 2> "$fx/err" || fail "blockers control: $(tail -5 "$fx/err")"
+grep -q 'blockers first' "$fx/err" || fail "blockers control: shard 0 of 7 did not read the blockers view: $(tail -3 "$fx/err")"
 for sh in "7 2" "1 0"; do
   set -- $sh; setup; main0=$(git --git-dir="$fx/origin.git" rev-parse main)
   WS="$fx/ws" BC="$fx/bc" BATCH_LOOP_SECONDS=4 BATCH_IDLE_SLEEP=1 BATCH_SHARDS=$1 BATCH_SHARD=$2 BATCH_SWEEP_ALONE=1 HOLD_HOURS=0 \

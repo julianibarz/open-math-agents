@@ -308,11 +308,12 @@ jobs:
             SITE_LANE_MINUTES=200 SITE_LANE_END_FILE="$RUNNER_TEMP/lane-end" bash tools/site_lane.sh 2>&1 | tee batch-report.txt
           else
             # site claims per pass (SITE_CLAIMS_PER_PASS, tools/batch_pr.sh site_pass; the variable SITE_CLAIMS_PER_PASS,
-            # default 1), each of at most SHARD_SITE_BATCH_MAX files (the variable, default 10; was the lanes' 100): the
+            # default 1), each of SHARD_SITE_BATCH_MAX files (the variable, default 10; was the lanes' 100; a soft cap: the
+            # site claims whole submissions, and the first may be larger, lib/submitstore.ts): the
             # site lanes take the bulk of the site's queue, the shards what only they take (needsLocal files, a queue under
             # 500, the lanes down). 10 Dec: a shard's one claim of 100 files held 4 of the 6 shards for 80-231 minutes
             # each (42% of their time), checking no [batch] meanwhile
-            BATCH_LOOP_MINUTES=200 BATCH_SHARDS=6 BATCH_SHARD=${{ matrix.shard }} SITE_CLAIMS_PER_PASS=$SHARD_SITE_CLAIMS SITE_BATCH_MAX=$SHARD_SITE_MAX \
+            BATCH_LOOP_MINUTES=200 BATCH_SHARDS=6 BATCH_SHARD=${{ matrix.shard }} SITE_CLAIMS_PER_PASS="$SHARD_SITE_CLAIMS" SITE_BATCH_MAX="$SHARD_SITE_MAX" \
               bash tools/batch_pr.sh --loop 2>&1 | tee batch-report.txt   # shard 0 also sweeps
           fi
       - name: Start the next loop
@@ -575,9 +576,11 @@ jobs:
             rc=0; : > "$SITE_SPLIT_OUT"; bash tools/site_batch.sh || rc=$?
             if (( rc != 0 )) || grep -qE '^work=' "$SITE_SPLIT_OUT"; then break; fi
             if grep -qE '^emptynote=' "$SITE_SPLIT_OUT"; then
-              # (its record kept for the log; this job gives back only the claim of its last try, as before)
-              { cat "$SITE_SPLIT_ACQUIRED" 2> /dev/null || true; } >> "$D/acquired.empty"
-              echo "an empty answer with a reason or after a retried request (try $try of 4): that claim is left to lapse if it holds anything; the next try is a fresh claim"
+              # (another try only if there is time for one; else the emptynote stands, as before: no work=0 output, the
+              # loop's next run starts the lane, past any lease a lost answer left)
+              (( try < 4 && $(date +%s) + 300 + 55 * 60 <= CLAIM_T0 + 75 * 60 )) || break
+              ec=$(sed -n 's/^claim=//p' "$SITE_SPLIT_ACQUIRED" 2> /dev/null | head -1) || ec=""
+              echo "an empty answer with a reason or after a retried request (try $try of 4, claim ${ec:-unknown}): that claim is left as it is (anything it holds lapses with its lease); the next try is a fresh claim"
               rm -f "$SITE_SPLIT_ACQUIRED"; : > "$SITE_SPLIT_OUT"
             fi
             (( try < 4 && $(date +%s) + 300 + 55 * 60 <= CLAIM_T0 + 75 * 60 )) || break
@@ -591,8 +594,9 @@ jobs:
             if [[ $c =~ ^c[0-9]{15,24}$ ]]; then echo "correlation=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$c" >> "$GITHUB_OUTPUT"; fi
           fi
           # (a claim that got nothing (the site's queue empty for this claim, or nothing claimable): work=0, so site-land
-          # starts the lane's next run, as a hosted lane claims again; from 3 in a row after a pause, after SITE_LANE_MAX_EMPTIES (8) not (the empties count). Not
-          # after an emptynote answer: the loop's next run starts the lane, past any lease a lost answer left)
+          # starts the lane's next run, as a hosted lane claims again; from 3 in a row after a pause, after
+          # SITE_LANE_MAX_EMPTIES (8) not (the empties count). Not after an emptynote answer on the last try (an earlier
+          # one was followed by a fresh claim, above): the loop's next run starts the lane, past any lease a lost answer left)
           if (( rc == 0 )) && ! grep -qE '^(work|emptynote)=' "$SITE_SPLIT_OUT" 2> /dev/null; then printf 'claimed=0\nwork=0\n' >> "$GITHUB_OUTPUT"; fi
           case $rc in 0|6|7) ;; *) echo "::error title=Site lane split::the claim ended with exit $rc"; exit "$rc" ;; esac
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4
