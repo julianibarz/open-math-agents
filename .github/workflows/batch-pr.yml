@@ -39,8 +39,13 @@ permissions:
 # for the slowest shard (4-5 Dec: runs waited a median 54 minutes for the previous one, the lanes idle 10% of the time).
 # The lanes stay in this workflow: the site takes the queue's OIDC token from batch-pr.yml on main only (lib/ghoidc.ts,
 # app/api/queue).
+# The loop's runs (not a lane's, not a maintainer's): a group of their own each, and each shard in its own job group
+# below (batch-pr-shard-<n>), so the next loop's shards start as the previous run's same shard ends, not when its
+# slowest shard does. 11 Dec: the next loop, dispatched at 16:15, waited 71 minutes for one shard still in its tail
+# (a check may start up to 10 minutes after the loop's end and run 60): no [batch] landed 16:34-18:34. The variable
+# BATCH_SHARD_CONCURRENCY=0: one group for the whole run, as before.
 concurrency:
-  group: ${{ inputs.lane && format('batch-pr-{0}', inputs.lane) || 'batch-pr' }}
+  group: ${{ inputs.lane && format('batch-pr-{0}', inputs.lane) || (inputs.pr || inputs.dry_run || inputs.credit_only || inputs.site_release || vars.BATCH_SHARD_CONCURRENCY == '0') && 'batch-pr' || format('batch-pr-loop-{0}', github.run_id) }}
   cancel-in-progress: false
 jobs:
   batch:
@@ -53,6 +58,9 @@ jobs:
     # before
     if: ${{ !(inputs.lane && vars.SITE_LANE_SPLIT == '1' && vars.RENTED_RUNNER_LABEL) }}
     runs-on: ubuntu-latest
+    concurrency:   # (one job per shard at a time across runs: the loop's runs no longer share one group, above)
+      group: ${{ format('batch-pr-shard-{0}', matrix.shard) }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:   # the loop: 6 jobs, each its share of the open batches; a site lane's run: that lane ("site-<n>": claims
@@ -293,13 +301,9 @@ jobs:
           SHARD_SITE_CLAIMS: ${{ vars.SITE_CLAIMS_PER_PASS || '1' }}   # (the loop's shards: site claims per pass, below)
           SHARD_SITE_MAX: ${{ vars.SHARD_SITE_BATCH_MAX || '10' }}   # (the loop's shards: files per site claim, below)
           BATCH_SWEEP_ALONE: ${{ vars.BATCH_SWEEP_ALONE || '1' }}   # (shard 0 sweeps credit only; 0: it also checks its share, tools/batch_pr.sh)
-          # the loop's tail (the loop's shards only, not the lanes): a check or a site claim may run past the loop's end
-          # by LOOP_BATCH_TAIL / LOOP_SITE_TAIL seconds (variables; were 4200 each, tools/batch_pr.sh), and the first
-          # pass takes its extra site claim before any batch only with LOOP_FIRST_SITE_PASS=1. 11 Dec: the next loop,
-          # dispatched at 16:15, waited 71 minutes (concurrency: batch-pr) for one shard still in its 70-minute tail,
-          # then its first pass spent 67 minutes on site claims: no [batch] landed 16:34-18:34
-          LOOP_BATCH_TAIL: ${{ vars.LOOP_BATCH_TAIL || '1200' }}
-          LOOP_SITE_TAIL: ${{ vars.LOOP_SITE_TAIL || '1200' }}
+          # the first pass takes its extra site claim before any batch only with LOOP_FIRST_SITE_PASS=1 (variable; the
+          # pass's own claim at its end still runs). 11 Dec: a new loop's first pass spent 67 minutes on site claims
+          # before its first batch
           LOOP_FIRST_SITE_PASS: ${{ vars.LOOP_FIRST_SITE_PASS || '0' }}
         run: |
           set -o pipefail
@@ -322,7 +326,7 @@ jobs:
             # 500, the lanes down). 10 Dec: a shard's one claim of 100 files held 4 of the 6 shards for 80-231 minutes
             # each (42% of their time), checking no [batch] meanwhile
             BATCH_LOOP_MINUTES=200 BATCH_SHARDS=6 BATCH_SHARD=${{ matrix.shard }} SITE_CLAIMS_PER_PASS="$SHARD_SITE_CLAIMS" SITE_BATCH_MAX="$SHARD_SITE_MAX" \
-              BATCH_DEADLINE_AFTER_LOOP="$LOOP_BATCH_TAIL" SITE_DEADLINE_AFTER_LOOP="$LOOP_SITE_TAIL" BATCH_FIRST_SITE_PASS="$LOOP_FIRST_SITE_PASS" \
+              BATCH_FIRST_SITE_PASS="$LOOP_FIRST_SITE_PASS" \
               bash tools/batch_pr.sh --loop 2>&1 | tee batch-report.txt   # shard 0 also sweeps
           fi
       - name: Start the next loop
