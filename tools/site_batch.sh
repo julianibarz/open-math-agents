@@ -153,7 +153,12 @@ if [[ $SPLIT == work ]]; then
   queue_api() { split_forbidden "the site's queue was about to be called"; }
 fi
 if [[ $SPLIT == renew ]]; then split_renew; exit $?; fi
-if [[ $SPLIT == release ]]; then split_release "the claim's landing did not finish: tried again"; exit $?; fi
+# (SITE_SPLIT_RELEASE_WHY: the claim job's give-back of a claim whose answer came empty after a retried request)
+if [[ $SPLIT == release ]]; then
+  rel_why="the claim's landing did not finish: tried again"
+  [[ ${SITE_SPLIT_RELEASE_WHY:-} == empty-retry ]] && rel_why="the claim's answer was lost (the site busy): tried again"
+  split_release "$rel_why"; exit $?
+fi
 auth=()
 [[ -n ${GH_TOKEN:-} ]] && auth=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)")
 # --main-sync (tools/batch_pr.sh runs it in the background, never waited for by a claim): one at a time on a checkout
