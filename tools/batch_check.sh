@@ -547,6 +547,23 @@ head_graph() {  # $1 a main commit the graph must hold
     timeout 120 git -C "$graph" fetch -q --no-tags --filter=tree:0 --depth "${HEAD_GRAPH_DEPTH:-20000}" origin "$1"
 }
 
+# time_left <deadline>: seconds left before it (0 when past), or 999999 with no deadline (0)
+time_left() { if (( ${1:-0} > 0 )); then local l=$(( $1 - $(date -u +%s) )); echo $(( l > 0 ? l : 0 )); else echo 999999; fi; }
+# cut_secs <deadline> <cap>: the cap, or the time left before the deadline when less
+cut_secs() { local l; l=$(time_left "$1"); echo $(( l < $2 ? l : $2 )); }
+# fetch_named <deadline> <fetch options...>: refspecs on stdin fetched 100 at a time (the named-ref fallback), each
+# fetch cut at 120 s or the time left, none started past the deadline (0: none)
+fetch_named() {
+  local dl=$1 t; shift; local -a specs=() part=()
+  mapfile -t specs
+  local i
+  for (( i=0; i<${#specs[@]}; i+=100 )); do
+    t=$(cut_secs "$dl" 120); (( t > 0 )) || return 0
+    part=("${specs[@]:i:100}")
+    timeout -k 5 "$t" git -C "$WS" fetch -q --no-tags "$@" origin "${part[@]}" 2>/dev/null || true
+  done
+}
+
 # Heads by SHA from one trusted listing, 400 at a time, as fetch_batch_refs does for merge commits ($2: extra options).
 fetch_heads() {  # $1 rows "pr head"
   local offset; local -a refs=() chunk=() named=()
@@ -556,10 +573,14 @@ fetch_heads() {  # $1 rows "pr head"
       log "heads: deadline reached, $(( ${#refs[@]} - offset )) heads left unfetched"; return 0
     fi
     chunk=("${refs[@]:offset:400}")
-    # depth 2: the head and its parent, nothing older, whatever history a head brings
-    timeout 300 git -C "$WS" fetch -q --no-tags --depth 2 "${@:2}" origin "${chunk[@]}" 2>/dev/null && continue
+    # depth 2: the head and its parent, nothing older, whatever history a head brings (each fetch cut at 300 s, or at
+    # what is left before HEAD_DEADLINE; one cut there ends the heads' fetching, the fallback too)
+    local hdl=${HEAD_DEADLINE:-0} t rc=0
+    t=$(cut_secs "$hdl" 300); (( t > 0 )) || return 0
+    timeout -k 5 "$t" git -C "$WS" fetch -q --no-tags --depth 2 "${@:2}" origin "${chunk[@]}" 2>/dev/null && continue || rc=$?
+    if (( rc == 124 && hdl > 0 )) && (( $(time_left "$hdl") == 0 )); then log "heads: deadline reached during a fetch"; return 0; fi
     named=(); for spec in "${chunk[@]}"; do named+=("+refs/pull/${spec##*/}/head:${spec#*:}"); done
-    printf '%s\n' "${named[@]}" | xargs -r -n 100 timeout 120 git -C "$WS" fetch -q --no-tags --depth 2 "${@:2}" origin 2>/dev/null || true
+    printf '%s\n' "${named[@]}" | fetch_named "$hdl" --depth 2 "${@:2}"
   done
 }
 
@@ -656,21 +677,27 @@ fetch_batch_refs() {
   local -a refs=() chunk=() named=() filter=()
   # The census derives routes from trees, with rename detection disabled.
   # Leave fetching the submitted blobs to the worker that checks them.
-  # (the census's discovery: each fetch cut at 300 s, so one stalled chunk cannot run past the census's wait)
-  local -a cut=()
-  if [[ $CMD == discover ]]; then filter=(--filter=blob:none); cut=(timeout -k 5 300); fi
+  # (the census's discovery: each fetch cut at 120 s or at what is left before BATCH_DEADLINE; a fetch cut there ends
+  # the fetching, the named-ref fallback too, so the chunk is described and published before the census's wait ends)
+  local disc=0 t rc
+  if [[ $CMD == discover ]]; then filter=(--filter=blob:none); disc=1; fi
   mapfile -t refs < <(awk '$1 ~ /^[0-9]+$/ && length($3) == 40 && $3 ~ /^[0-9a-f]+$/ {
     print "+" $3 ":refs/oma/m/" $1
   }' "$BC/missing.txt")
   for (( offset=0; offset<${#refs[@]}; offset+=400 )); do
     if past_deadline; then log "batch: deadline reached, $(( ${#refs[@]} - offset )) merge refs left unfetched"; return 0; fi
     chunk=("${refs[@]:offset:400}")
-    if "${cut[@]}" git -C "$WS" fetch -q --no-tags --depth 2 "${filter[@]}" origin "${chunk[@]}" 2>/dev/null; then continue; fi
+    if (( disc )); then
+      t=$(cut_secs "${BATCH_DEADLINE:-0}" 120); (( t > 0 )) || return 0
+      rc=0; timeout -k 5 "$t" git -C "$WS" fetch -q --no-tags --depth 2 "${filter[@]}" origin "${chunk[@]}" 2>/dev/null && continue || rc=$?
+      if past_deadline; then log "batch: deadline reached during a fetch"; return 0; fi
+    elif git -C "$WS" fetch -q --no-tags --depth 2 "${filter[@]}" origin "${chunk[@]}" 2>/dev/null; then continue; fi
     named=()
     for spec in "${chunk[@]}"; do
       named+=("+refs/pull/${spec##*/}/merge:${spec#*:}")
     done
-    printf '%s\n' "${named[@]}" | xargs -r -n 100 "${cut[@]}" git -C "$WS" fetch -q --no-tags --depth 2 "${filter[@]}" origin 2>/dev/null || true
+    if (( disc )); then printf '%s\n' "${named[@]}" | fetch_named "${BATCH_DEADLINE:-0}" --depth 2 "${filter[@]}"
+    else printf '%s\n' "${named[@]}" | xargs -r -n 100 git -C "$WS" fetch -q --no-tags --depth 2 "${filter[@]}" origin 2>/dev/null || true; fi
   done
 }
 
@@ -854,7 +881,7 @@ discover_heads() {  # $1 answered heads, $2 previous head cache, $3 head cache o
     main=$(git -C "$WS" rev-parse refs/oma/main) && head_graph "$main" || return 1
   log "heads: $(wc -l < "$BC/heads_open.txt") open pull requests without a merge ref, $(wc -l < "$BC/heads_todo.txt") unanswered"
   # cached heads need no objects; the others in chunks (no blobs: only the owner reads the file)
-  while mapfile -t -n 400 rows && (( ${#rows[@]} )); do
+  while (( ${HEAD_DEADLINE:-0} == 0 || $(time_left "${HEAD_DEADLINE:-0}") > 0 )) && mapfile -t -n 400 rows && (( ${#rows[@]} )); do
     printf '%s\n' "${rows[@]}" > "$BC/heads_chunk.txt"
     awk 'FILENAME == ARGV[1] {c[$1] = 1; next} !($2 in c)' "$previous" "$BC/heads_chunk.txt" > "$BC/heads_fetch.txt"
     fetch_heads "$BC/heads_fetch.txt" --filter=blob:none
@@ -883,7 +910,11 @@ discover() {  # $1 historical routes, $2 answered heads, $3 previous discovery, 
        !(($3, $2) in known) && !(($1, $2, $3) in routed) && !(($1, $2) in answered)' \
     "$BC/known.tsv" "$BC/previous.tsv" "$done" "$BC/open.txt" > "$BC/pending.txt" || return 1
   log "discovery: $(wc -l < "$BC/pending.txt") unknown revisions, $(wc -l < "$BC/previous.tsv") exact routes reused"
-  local -a refs
+  # (with a deadline (the census's wait): the exact routes get DISCOVERY_EXACT_SHARE percent (60) of the time left, the
+  # heads the rest (at most HEAD_BUDGET), so neither starves the other)
+  local -a refs; local full_dl=${BATCH_DEADLINE:-0} share=${DISCOVERY_EXACT_SHARE:-60} BATCH_DEADLINE=${BATCH_DEADLINE:-0}
+  [[ $share =~ ^[0-9]{1,2}$|^100$ ]] || share=60
+  if (( full_dl > 0 )); then BATCH_DEADLINE=$(( $(date -u +%s) + $(time_left "$full_dl") * 10#$share / 100 )); fi
   while ! past_deadline && mapfile -t -n 400 refs && (( ${#refs[@]} )); do
     printf '%s\n' "${refs[@]}" > "$BC/new.txt"
     : > "$BC/meta.tsv"
@@ -891,11 +922,15 @@ discover() {  # $1 historical routes, $2 answered heads, $3 previous discovery, 
     python3 -I "$WS/tools/batch_routes.py" publish-exact "$BC/new.txt" "$BC/meta.tsv" >> "$output"
   done < "$BC/pending.txt"
   log "discovery: $(wc -l < "$output") exact routes ready"
+  BATCH_DEADLINE=$full_dl
   if [[ -n ${HEAD_ROUTES_OUT:-} ]] && head_routes_on; then
     local hd=$(( $(date -u +%s) + ${HEAD_BUDGET:-300} ))
-    (( ${BATCH_DEADLINE:-0} > 0 && BATCH_DEADLINE < hd )) && hd=$BATCH_DEADLINE
-    HEAD_DEADLINE=$hd discover_heads "$done" "${HEAD_CACHE:-/dev/null}" \
-      "${HEAD_CACHE_OUT:-/dev/null}" "$HEAD_ROUTES_OUT" || log "heads: not described this time"
+    (( full_dl > 0 && full_dl < hd )) && hd=$full_dl
+    if (( hd - $(date -u +%s) < 30 )); then log "heads: under 30 s left: not described this time (the cached answers are kept)"
+    else
+      HEAD_DEADLINE=$hd discover_heads "$done" "${HEAD_CACHE:-/dev/null}" \
+        "${HEAD_CACHE_OUT:-/dev/null}" "$HEAD_ROUTES_OUT" || log "heads: not described this time"
+    fi
   fi
 }
 
