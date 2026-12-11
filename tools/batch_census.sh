@@ -98,7 +98,7 @@ for K in $(seq 0 $(( MAX_SHARDS - 1 ))); do
     if [[ -s "$T/s$K/routes.tsv" ]]; then cat "$T/s$K/routes.tsv" >> "$OUT/routes.tsv"; fi
   fi
 done
-DISCOVERY_PID=""
+DISCOVERY_PID=""; DISCOVERY_T0=$(date -u +%s)
 if (( ${CENSUS_DISCOVERY_BUDGET:-0} > 0 )); then
   OLD_DISCOVERY="$T/prev/discovery.tsv"
   [[ -f "$OLD_DISCOVERY" ]] || OLD_DISCOVERY=/dev/null
@@ -108,8 +108,12 @@ if (( ${CENSUS_DISCOVERY_BUDGET:-0} > 0 )); then
   HEAD_CACHE="$T/prev/heads.tsv"
   [[ -f "$HEAD_CACHE" ]] || HEAD_CACHE=/dev/null
   : > "$T/heads.tsv"; : > "$T/head-routes.tsv"
+  # (BATCH_DEADLINE: no new chunk of merge refs is fetched after it, so the discovery ends by itself with what it
+  # described, the wait below; CENSUS_DISCOVERY_WAIT from the discovery's start, 0: none, as before)
+  dwait=${CENSUS_DISCOVERY_WAIT:-0}; [[ $dwait =~ ^[0-9]{1,5}$ ]] && dwait=$(( 10#$dwait )) || dwait=0
+  ddl=0; (( dwait > 0 )) && ddl=$(( DISCOVERY_T0 + dwait - 30 ))
   WS="$GITHUB_WORKSPACE" BC="$T/discovery" HEAD_CACHE="$HEAD_CACHE" HEAD_CACHE_OUT="$T/heads.tsv" \
-    HEAD_ROUTES_OUT="$T/head-routes.tsv" HEAD_BUDGET="${CENSUS_HEAD_BUDGET:-300}" \
+    HEAD_ROUTES_OUT="$T/head-routes.tsv" HEAD_BUDGET="${CENSUS_HEAD_BUDGET:-300}" BATCH_DEADLINE="$ddl" \
     timeout -k 5 $(( CENSUS_DISCOVERY_BUDGET + ${CENSUS_HEAD_BUDGET:-300} )) \
     bash "$GITHUB_WORKSPACE/tools/batch_check.sh" discover \
     "$OUT/routes.tsv" "$T/done.tsv" "$OLD_DISCOVERY" "$T/discovery.tsv" &
@@ -332,6 +336,13 @@ if [[ "$REJECTION_FILE" == rej-partial.tsv ]]; then
   mv "$T/rejection-gaps.tsv" "$OUT/rejection-gaps.tsv" || exit 1
 fi
 if [[ -n "$DISCOVERY_PID" ]]; then
+  # The discovery gets until CENSUS_DISCOVERY_WAIT after its start to end by itself (its own deadline above), then is
+  # stopped as before. 10-11 Dec: stopped as soon as the census ended (~2.5 minutes, still in its heads part), it
+  # published "0 shared exact routes" every run, so all 64 shards described the same ~16,300 open merge refs (one
+  # spent 38 of its 45 minutes on it). What it publishes is reused by the next census (prev/discovery.tsv, only the
+  # still-open refs), so the routes add up from run to run.
+  while (( $(date -u +%s) < DISCOVERY_T0 + ${dwait:-0} )) && kill -0 "$DISCOVERY_PID" 2>/dev/null; do sleep 5; done
+  kill -0 "$DISCOVERY_PID" 2>/dev/null && echo "census: route discovery still running after $(( $(date -u +%s) - DISCOVERY_T0 ))s: stopped"
   kill -TERM "$DISCOVERY_PID" 2>/dev/null || true
   wait "$DISCOVERY_PID" 2>/dev/null || true
   mv "$T/discovery.tsv" "$OUT/discovery.tsv" || exit 1

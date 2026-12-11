@@ -228,4 +228,19 @@ grep -q "^7	$H6	" "$T/out/rej.tsv"
 cmp "$T/control-rej" "$T/out/rej.tsv"
 cmp "$T/control-cursor" "$T/out/cursor"
 [[ ! -e "$T/out/rejection-gaps.tsv" ]]
+# The route discovery (batch_check.sh discover, in the background) is waited for up to CENSUS_DISCOVERY_WAIT from its
+# start, then published; without the wait it is stopped as soon as the census ends, as before (nothing published here)
+mkdir -p "$T/gw/tools"
+cat > "$T/gw/tools/batch_check.sh" <<'EOF2'
+#!/usr/bin/env bash
+[[ $1 == discover ]] || exit 9
+[[ ${BATCH_DEADLINE:-0} =~ ^[0-9]+$ ]] || exit 8
+echo "$BATCH_DEADLINE" > "$FAKE/discover.deadline"
+sleep 3; printf '5\t%s\t%s\tm5\n' "$H8" "$H9" >> "$5"
+EOF2
+run env GITHUB_WORKSPACE="$T/gw" CENSUS_DISCOVERY_BUDGET=60 CENSUS_DISCOVERY_WAIT=40 || { cat "$T/log"; exit 1; }
+grep -q "^5	$H8	" "$T/out/discovery.tsv" && grep -q "census: 1 shared exact routes" "$T/log" || { echo "discovery not waited for"; cat "$T/log"; exit 1; }
+d=$(cat "$T/discover.deadline"); (( d > now && d <= $(date -u +%s) + 40 )) || { echo "discovery deadline $d"; exit 1; }
+run env GITHUB_WORKSPACE="$T/gw" CENSUS_DISCOVERY_BUDGET=60 || { cat "$T/log"; exit 1; }
+grep -q "census: 0 shared exact routes" "$T/log" && [[ $(cat "$T/discover.deadline") == 0 ]] || { echo "no wait: discovery not stopped at once"; cat "$T/log"; exit 1; }
 echo "batch census: newest-first slices, retries, window splits, listing budgets, always-finish (bootstrap and all-fail) and exact-head recovery after a pagination failure passed."
