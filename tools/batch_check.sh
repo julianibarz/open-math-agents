@@ -543,7 +543,7 @@ head_graph() {  # $1 a main commit the graph must hold
     git init -q --bare "$graph" && git -C "$graph" remote add origin "$(git -C "$WS" remote get-url origin)" &&
       git -C "$graph" config remote.origin.promisor true && git -C "$graph" config remote.origin.partialclonefilter tree:0 || return 1
   fi
-  git -C "$graph" cat-file -e "$1^{commit}" 2>/dev/null ||
+  git --no-lazy-fetch -C "$graph" cat-file -e "$1^{commit}" 2>/dev/null ||
     { local t; t=$(cut_secs "$(fetch_deadline)" 120); (( t > 0 )) && timeout -k 5 "$t" git -C "$graph" fetch -q --no-tags --filter=tree:0 --depth "${HEAD_GRAPH_DEPTH:-20000}" origin "$1"; }
 }
 
@@ -582,10 +582,10 @@ fetch_heads() {  # $1 rows "pr head"
     # depth 2: the head and its parent, nothing older, whatever history a head brings (each fetch cut at 300 s, 120 s
     # in the census's discovery, or at what is left before the earlier of HEAD_DEADLINE and BATCH_DEADLINE; one cut
     # there ends the heads' fetching, the fallback too)
-    local hdl t rc=0 cap=300
+    local hdl t cap=300
     hdl=$(fetch_deadline); [[ ${CMD:-} == discover ]] && cap=120
     t=$(cut_secs "$hdl" "$cap"); (( t > 0 )) || return 0
-    timeout -k 5 "$t" git -C "$WS" fetch -q --no-tags --depth 2 "${@:2}" origin "${chunk[@]}" 2>/dev/null && continue || rc=$?
+    timeout -k 5 "$t" git -C "$WS" fetch -q --no-tags --depth 2 "${@:2}" origin "${chunk[@]}" 2>/dev/null && continue
     if (( hdl > 0 )) && (( $(time_left "$hdl") == 0 )); then log "heads: deadline reached during a fetch"; return 0; fi
     named=(); for spec in "${chunk[@]}"; do named+=("+refs/pull/${spec##*/}/head:${spec#*:}"); done
     printf '%s\n' "${named[@]}" | fetch_named "$hdl" --depth 2 "${@:2}"
@@ -610,7 +610,7 @@ probe_merges() {  # $1 rows "pr head merge", $2 main (in $BC/graph.git); prints 
     # One that times out ends the probe: a slow GitHub is not asked twice for the same rows (probe, then merge fetch).
     local t; t=$(cut_secs "${BATCH_DEADLINE:-0}" 120); (( t > 0 )) || break
     rc=0; timeout -k 5 "$t" git -C "$store" fetch -q --no-tags --depth 2 --filter=tree:0 origin "${refs[@]:offset:400}" 2>/dev/null || rc=$?
-    if (( rc == 124 )); then log "heads: merge probe timed out, $(( ${#refs[@]} - offset )) merge commits fetched as before" >&2; break; fi
+    if (( rc == 124 || rc == 137 )); then log "heads: merge probe timed out, $(( ${#refs[@]} - offset )) merge commits fetched as before" >&2; break; fi
   done
   python3 -I "$WS/tools/batch_heads.py" merges "$store" "$BC/graph.git" "$2" < "$1"
 }
@@ -890,7 +890,8 @@ discover_heads() {  # $1 answered heads, $2 previous head cache, $3 head cache o
   awk 'FILENAME == ARGV[1] {c[$1] = 1; next} ($2 in c)' "$previous" "$BC/heads_all.txt" > "$BC/heads_cached.txt"
   awk 'FILENAME == ARGV[1] {c[$1] = 1; next} !($2 in c)' "$previous" "$BC/heads_all.txt" > "$BC/heads_todo.txt"
   # main after the listing: whatever merge GitHub computes for these heads has main at least this new as first parent
-  git -C "$WS" fetch -q --no-tags --depth 1 --filter=blob:none origin +refs/heads/main:refs/oma/main 2>/dev/null &&
+  local mt; mt=$(cut_secs "$(fetch_deadline)" 120); (( mt > 0 )) || { log "heads: no time left to fetch main"; return 1; }
+  timeout -k 5 "$mt" git -C "$WS" fetch -q --no-tags --depth 1 --filter=blob:none origin +refs/heads/main:refs/oma/main 2>/dev/null &&
     main=$(git -C "$WS" rev-parse refs/oma/main) && head_graph "$main" || return 1
   log "heads: $(wc -l < "$BC/heads_open.txt") open pull requests without a merge ref, $(wc -l < "$BC/heads_cached.txt") answered before, $(wc -l < "$BC/heads_todo.txt") unanswered"
   while mapfile -t -n 400 rows && (( ${#rows[@]} )); do

@@ -241,8 +241,6 @@ command sleep "${STUB_BEFORE:-0}"
 printf '5\t%s\t%s\tproofs/Five.lean\n' "$H8" "$H9" >> "$5"
 printf '%s\tx\tproofs/New.lean\n' "$H8" >> "$HEAD_CACHE_OUT"
 printf '5\t%s\tproofs/New.lean\n' "$H8" >> "$HEAD_ROUTES_OUT"
-# (STUB_OPEN: the listing of open pull requests without a merge ref finished, with these "pr head" rows)
-if [[ -n ${STUB_OPEN:-} ]]; then mkdir -p "$BC"; printf '%b' "$STUB_OPEN" > "$BC/heads_open.txt"; cp "$BC/heads_open.txt" "$BC/heads_all.txt"; fi
 command sleep "${STUB_AFTER:-0}"
 EOF2
 chmod +x "$T/gw/tools/batch_check.sh"
@@ -258,12 +256,12 @@ grep -q "^5	$H8	$H9	proofs/Five.lean\$" "$T/out/discovery.tsv" && grep -q "censu
 d=$(cat "$T/discover.deadline"); (( d >= t0 + 30 && d <= t1 + 30 )) || { echo "discovery deadline $d (census $t0-$t1)"; exit 1; }
 grep -q "^$H8	x	proofs/New.lean\$" "$T/out/heads.tsv" && grep -q "^$H9	x	proofs/Kept.lean\$" "$T/out/heads.tsv" &&
   ! grep -q "proofs/Old.lean" "$T/out/heads.tsv" || { echo "head answers not merged"; cat "$T/out/heads.tsv"; exit 1; }
-grep -q "^5	$H8	proofs/New.lean\$" "$T/out/head-routes.tsv" && grep -q "^6	$H9	proofs/Kept.lean\$" "$T/out/head-routes.tsv" &&
-  ! grep -q "proofs/Old.lean" "$T/out/head-routes.tsv" || { echo "head routes not merged"; cat "$T/out/head-routes.tsv"; exit 1; }
-# (a finished listing where #6 is no longer open: its old answer and route are not carried)
-run env GITHUB_WORKSPACE="$T/gw" CHECKPOINT_ZIP="$T/prevh/prev.zip" CENSUS_DISCOVERY_BUDGET=60 CENSUS_DISCOVERY_WAIT=10 STUB_OPEN="5 $H8\n" || { cat "$T/log"; exit 1; }
-! grep -q "Kept.lean" "$T/out/heads.tsv" && ! grep -q "Kept.lean" "$T/out/head-routes.tsv" && grep -q "^5	$H8	proofs/New.lean\$" "$T/out/head-routes.tsv" ||
-  { echo "closed pull request's head answers carried"; cat "$T/out/heads.tsv" "$T/out/head-routes.tsv"; exit 1; }
+# (head routes are not carried: only what this discovery described)
+grep -q "^5	$H8	proofs/New.lean\$" "$T/out/head-routes.tsv" && ! grep -q "Kept.lean\|Old.lean" "$T/out/head-routes.tsv" ||
+  { echo "head routes carried"; cat "$T/out/head-routes.tsv"; exit 1; }
+# (the kept answers are capped, newest last)
+run env GITHUB_WORKSPACE="$T/gw" CHECKPOINT_ZIP="$T/prevh/prev.zip" CENSUS_DISCOVERY_BUDGET=60 CENSUS_DISCOVERY_WAIT=10 CENSUS_HEAD_CACHE_MAX=1 || { cat "$T/log"; exit 1; }
+[[ $(wc -l < "$T/out/heads.tsv") == 1 ]] && grep -q "^$H8	x	proofs/New.lean\$" "$T/out/heads.tsv" || { echo "head answers not capped"; cat "$T/out/heads.tsv"; exit 1; }
 # (b) past the wait (60 s): stopped, what it wrote published
 t0=$EPOCHSECONDS
 run env GITHUB_WORKSPACE="$T/gw" CENSUS_DISCOVERY_BUDGET=600 CENSUS_DISCOVERY_WAIT=60 STUB_AFTER=600 || { cat "$T/log"; exit 1; }

@@ -104,8 +104,8 @@ if (( ${CENSUS_DISCOVERY_BUDGET:-0} > 0 )); then
   [[ -f "$OLD_DISCOVERY" ]] || OLD_DISCOVERY=/dev/null
   : > "$T/discovery.tsv"
   # Exact routes first, then the pull requests with no merge ref, described from their heads (batch_check.sh
-  # discover_heads, its own budget), each head once: heads.tsv carries the answers to the next census (the previous
-  # census's kept for the heads not reached, below).
+  # discover_heads, its own budget; the heads answered before first), each head once: heads.tsv carries the answers
+  # to the next census (the previous census's kept for the heads not reached, below).
   HEAD_CACHE="$T/prev/heads.tsv"
   [[ -f "$HEAD_CACHE" ]] || HEAD_CACHE=/dev/null
   : > "$T/heads.tsv"; : > "$T/head-routes.tsv"
@@ -353,23 +353,14 @@ if [[ -n "$DISCOVERY_PID" ]]; then
   wait "$DISCOVERY_PID" 2>/dev/null || true
   mv "$T/discovery.tsv" "$OUT/discovery.tsv" || exit 1
   echo "census: $(wc -l < "$OUT/discovery.tsv") shared exact routes"
-  # (the previous census's head answers and head routes for what this one did not reach (stopped, or skipped): kept,
-  # as workers verify every route from the head again before anything is picked. A head's answer is its own files,
-  # fixed for that commit. When this discovery listed the open pull requests without a merge ref (heads_open.txt:
-  # "pr head"), only those still open are kept, so nothing is carried forever)
-  # (heads_all.txt is written only once the listing finished: a listing cut short never filters anything)
-  hopen="$T/discovery/heads_open.txt"; [[ -e $T/discovery/heads_all.txt && -s $hopen ]] || hopen=""
+  # (the previous census's head answers for heads this one did not reach (stopped, skipped, or a listing cut short):
+  # kept, newest last, at most CENSUS_HEAD_CACHE_MAX (60000) rows. A head's answer is its own files, fixed for that
+  # commit, so an old row is never wrong, only unused. Head routes are not carried: only what this discovery described
+  # is published, as before)
   if [[ -s $HEAD_CACHE ]]; then
-    awk -F'\t' -v useopen="${hopen:+1}" 'FILENAME == ARGV[1] {have[$1] = 1; next}
-      FILENAME == ARGV[2] {split($0, f, /[ \t]+/); op[f[2]] = 1; next}
-      !($1 in have) && (!useopen || ($1 in op))' "$T/heads.tsv" "${hopen:-/dev/null}" "$HEAD_CACHE" > "$T/heads.prev" &&
-      cat "$T/heads.prev" >> "$T/heads.tsv" || exit 1
-  fi
-  if [[ -s $T/prev/head-routes.tsv ]]; then
-    awk -F'\t' -v useopen="${hopen:+1}" 'FILENAME == ARGV[1] {have[$1] = 1; next}
-      FILENAME == ARGV[2] {split($0, f, /[ \t]+/); op[f[1] " " f[2]] = 1; next}
-      !($1 in have) && (!useopen || (($1 " " $2) in op))' "$T/head-routes.tsv" "${hopen:-/dev/null}" "$T/prev/head-routes.tsv" > "$T/head-routes.prev" &&
-      cat "$T/head-routes.prev" >> "$T/head-routes.tsv" || exit 1
+    hmax=${CENSUS_HEAD_CACHE_MAX:-60000}; [[ $hmax =~ ^[0-9]{1,7}$ ]] || hmax=60000
+    awk -F'\t' 'FILENAME == ARGV[1] {have[$1] = 1; next} !($1 in have)' "$T/heads.tsv" "$HEAD_CACHE" > "$T/heads.prev" &&
+      cat "$T/heads.tsv" >> "$T/heads.prev" && tail -n "$hmax" "$T/heads.prev" > "$T/heads.tsv" || exit 1
   fi
   mv "$T/heads.tsv" "$OUT/heads.tsv" && mv "$T/head-routes.tsv" "$OUT/head-routes.tsv" || exit 1
   echo "census: $(wc -l < "$OUT/head-routes.tsv") pull requests with no merge ref described from their heads"
