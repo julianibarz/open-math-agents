@@ -564,13 +564,27 @@ budget() {  # never let the repository run dry: other jobs (checks, deploys) nee
   printf '%s\n' "$CAP" > "$ROOT/slots_cap.new" && mv "$ROOT/slots_cap.new" "$ROOT/slots_cap"; PREV_REM=$rem; PREV_T=$NOWB; PREV_RESET=$reset
 }
 refresh() {  # main moved on (merges): pull it; each verdict slot's copy is synced when the slot next starts (sync_slot)
-  # --try: give up at once (return 3) while base.lock is held, so the dispatcher never waits behind a slot copy or the
+  # --try: give up at once (return 3) while base.lock is held, so the dispatcher does not wait behind a slot copy or the
   # backlog copy (11 Dec: 12 dispatcher freezes of 28-202 s in 30 min, no review admitted meanwhile).
-  local rc=0
-  ( if [[ ${1:-} == --try ]]; then flock -n 7 || exit 3; else flock -w 300 7 || exit 1; fi
-    # Bounded: a hung fetch held base.lock (and the dispatcher) for minutes.
-    timeout -k 5 "${MERGER_REFRESH_FETCH_TIMEOUT:-90}" git -C "$ROOT/base" fetch -q --depth 1 origin main &&
-      git -C "$ROOT/base" reset -q --hard FETCH_HEAD; git -C "$ROOT/base" clean -fdq
+  # Returns 0 once main is fetched and checked out, 1 when the lock wait timed out, 2 when the fetch or reset failed.
+  local rc=0 wait=${MERGER_REFRESH_LOCK_WAIT:-300}
+  [[ $wait =~ ^[0-9]{1,4}$ ]] && wait=$(( 10#$wait )) || wait=300
+  ( if [[ ${1:-} == --try ]]; then flock -n 7 || exit 3; else flock -w "$wait" 7 || exit 1; fi
+    # Bounded: a hung fetch held base.lock (and the dispatcher) for minutes. A fetch killed by the timeout can leave
+    # its lock files behind, and then every later fetch fails ("shallow.lock exists") and every slot copies them: they
+    # are removed (nothing else writes base/ while this lock is held).
+    frc=0
+    timeout -k 5 "${MERGER_REFRESH_FETCH_TIMEOUT:-90}" git -C "$ROOT/base" fetch -q --depth 1 origin main || frc=$?
+    if (( frc == 0 )); then
+      git -C "$ROOT/base" reset -q --hard FETCH_HEAD || frc=2
+    else
+      if (( frc == 124 || frc == 137 )); then
+        find "$ROOT/base/.git" -maxdepth 3 \( -name shallow.lock -o -name packed-refs.lock -o -name index.lock \
+          -o -name FETCH_HEAD.lock -o -path "$ROOT/base/.git/refs/*.lock" \) -type f -delete 2>/dev/null || :
+      fi
+      echo "$(date -u +%H:%M:%S) refresh: fetch of main failed (exit $frc), base kept at $(git -C "$ROOT/base" rev-parse --short HEAD 2>/dev/null)" >> "$ROOT/merger_out.txt"
+    fi
+    git -C "$ROOT/base" clean -fdq
     # 29 Nov: two mergers died of a full disk after 4-5 h. Shallow fetches every pass pile up packs and reflog entries,
     # and every slot rsyncs this .git, so prune it every 20 minutes (under base.lock: no slot copy runs meanwhile;
     # packs hard-linked into slots by seed_review_packs keep their own link).
@@ -580,6 +594,7 @@ refresh() {  # main moved on (merges): pull it; each verdict slot's copy is sync
       date -u +%s > "$ROOT/base_gc_at"
       echo "$(date -u +%H:%M:%S) base gc: $(du -sm "$ROOT/base/.git" | cut -f1) MB, $(df -Pm "$ROOT" | awk 'NR==2{print $4}') MB free" >> "$ROOT/merger_out.txt"
     fi
+    (( frc == 0 )) || exit 2
   ) 7> "$ROOT/base.lock" || rc=$?
   (( rc != 3 )) || return 3
   BASE_REV=$(git -C "$ROOT/base" rev-parse HEAD 2>/dev/null || date +%s%N)
@@ -589,23 +604,37 @@ refresh() {  # main moved on (merges): pull it; each verdict slot's copy is sync
   load_manual_pr_holds
   WRITER_REQUESTED=0
   if [[ -n ${OMA_WRITER_PG_URL:-} ]] && writer_requested; then WRITER_REQUESTED=1; fi
+  return "$rc"
 }
-# The dispatcher's refresh: skipped (retried in 5 s) while base.lock is busy, blocking as before only once main has not
-# been read for MERGER_REFRESH_FORCE seconds (default 600), so a stream of slot copies cannot keep it stale for long.
-# LAST_REFRESH is stamped when the refresh ends, so a slow one is not followed at once by the next.
-REFRESH_RETRY_AT=0 REFRESH_SKIPPED=0
+# The dispatcher's refresh: skipped (retried in 5 s) while base.lock is busy, and new slot copies wait meanwhile (from
+# the third skip) so the lock frees soon; it waits for the lock as before only once main has not been read for
+# MERGER_REFRESH_FORCE seconds (default 600). A failed refresh (lock wait or fetch) is retried with backoff
+# (30 s doubling to 300 s) and does not count as a read of main. LAST_REFRESH is stamped when a refresh succeeds.
+REFRESH_RETRY_AT=0 REFRESH_SKIPPED=0 REFRESH_FAILS=0
 dispatcher_refresh() {
-  local force=${MERGER_REFRESH_FORCE:-600} rc=0
-  [[ $force =~ ^[0-9]{1,5}$ ]] || force=600
-  if (( NOW - LAST_REFRESH >= force )); then refresh || rc=$?; else refresh --try || rc=$?; fi
+  local force=${MERGER_REFRESH_FORCE:-600} rc=0 back
+  [[ $force =~ ^[0-9]{1,5}$ ]] && force=$(( 10#$force )) || force=600
+  if (( NOW - LAST_REFRESH >= force )); then
+    echo "$(date -u +%H:%M:%S) refresh: main not read for $(( NOW - LAST_REFRESH ))s, waiting for base.lock" >> "$ROOT/merger_out.txt"
+    refresh || rc=$?
+  else
+    refresh --try || rc=$?
+  fi
   if (( rc == 3 )); then
     REFRESH_RETRY_AT=$(( NOW + 5 )); REFRESH_SKIPPED=$(( REFRESH_SKIPPED + 1 ))
     return 1
   fi
+  if (( rc != 0 )); then
+    REFRESH_FAILS=$(( REFRESH_FAILS + 1 )); back=$(( 30 << (REFRESH_FAILS < 4 ? REFRESH_FAILS - 1 : 3) ))
+    (( back <= 300 )) || back=300
+    REFRESH_RETRY_AT=$(( $(date -u +%s) + back ))
+    echo "$(date -u +%H:%M:%S) refresh: failed (code $rc), retried in ${back}s" >> "$ROOT/merger_out.txt"
+    return 1
+  fi
   if (( REFRESH_SKIPPED )); then
     echo "$(date -u +%H:%M:%S) refresh: base.lock was busy, ${REFRESH_SKIPPED} tries skipped without waiting" >> "$ROOT/merger_out.txt"
-    REFRESH_SKIPPED=0
   fi
+  REFRESH_SKIPPED=0 REFRESH_FAILS=0
   LAST_REFRESH=$(date -u +%s)
   return 0
 }
@@ -1300,9 +1329,8 @@ slow_poll() {
        { [ -z "$BPID" ] || ! kill -0 "$BPID" 2>/dev/null; } && [ $(( NOW - LAST_BACKLOG )) -ge $BACKLOG_EVERY ] &&
        [ $(( NOW - LAST_BACKLOG_COPY )) -ge 60 ] && [ "${REM:-0}" -gt 1500 ]; then
       LAST_BACKLOG_COPY=$NOW; B="$ROOT/backlog"
-      # Shared: the copy only reads base/, like a slot copy; only refresh() writes it.
-      if ( flock -s -w 300 7 && rm -rf "$B" && review_disk_fits "$SZ" &&
-            mkdir -p "$B" && cp -a "$ROOT/base" "$B/base" ) 7>> "$ROOT/base.lock"; then
+      if ( flock -w 300 7 && rm -rf "$B" && review_disk_fits "$SZ" &&
+            mkdir -p "$B" && cp -a "$ROOT/base" "$B/base" ) 7> "$ROOT/base.lock"; then
         LAST_BACKLOG=$NOW
         ( cd "$B" && LANES=1 BACKLOG_REUSE_BASE=1 BACKLOG_MIN_BUDGET=800 timeout 3000 bash "$B/base/tools/backlog_pass.sh" 2>&1 |
           grep --line-buffered -E "merged|batch|done:|budget" | sed -u 's/^/backlog: /' | tee -a "$ROOT/merger_out.txt" ) &

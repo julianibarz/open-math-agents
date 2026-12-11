@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# The dispatcher's refresh of main (tools/merger_loop.sh dispatcher_refresh/refresh) never waits behind base.lock:
-# while a slot copy (shared) or another holder has it, the try returns at once and is retried in 5 s; once main has
-# not been read for MERGER_REFRESH_FORCE seconds it waits as before; a hung fetch is bounded; LAST_REFRESH is stamped
-# at the end of a refresh.
+# The dispatcher's refresh of main (tools/merger_loop.sh dispatcher_refresh/refresh) does not wait behind base.lock:
+# while another holder has it the try returns at once and is retried in 5 s; once main has not been read for
+# MERGER_REFRESH_FORCE seconds it waits as before; a failed lock wait or fetch is not a read of main (no stamp,
+# retried with backoff); a fetch killed by its timeout leaves no lock file in base/; LAST_REFRESH is stamped on success.
 set -euo pipefail
 ROOT_REPO=$(cd "$(dirname "$0")/.." && pwd)
-T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+T=$(mktemp -d)
+holder=""
+trap '[[ -z $holder ]] || kill "$holder" 2>/dev/null || :; rm -rf "$T"' EXIT
 fail() { echo "FAIL: $*"; exit 1; }
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
-# the two functions, taken from the script
 awk '/^refresh\(\) \{/,/^\}/' "$ROOT_REPO/tools/merger_loop.sh" > "$T/fns.sh"
 awk '/^dispatcher_refresh\(\) \{/,/^\}/' "$ROOT_REPO/tools/merger_loop.sh" >> "$T/fns.sh"
 grep -q '^dispatcher_refresh() {' "$T/fns.sh" || fail "dispatcher_refresh not found"
-# stubs for what refresh() calls after the fetch
 cat >> "$T/fns.sh" <<'S'
 review_tools_rev() { return 1; }
 use_reviewed_checkout_revision() { :; }
@@ -20,50 +20,78 @@ load_held_batch_rows() { :; }
 load_manual_pr_holds() { :; }
 S
 git init -q --bare -b main "$T/origin.git"
-git init -q "$T/seed" && git -C "$T/seed" commit -q --allow-empty -m one && git -C "$T/seed" push -q "$T/origin.git" HEAD:main
-ROOT=$T/root; mkdir -p "$ROOT"; git clone -q -b main "$T/origin.git" "$ROOT/base"
+git init -q "$T/seed" && git -C "$T/seed" commit -q --allow-empty -m one && git -C "$T/seed" push -q "$T/origin.git" HEAD:main 2>/dev/null
+ROOT=$T/root; mkdir -p "$ROOT"; git clone -q -b main "$T/origin.git" "$ROOT/base" 2>/dev/null
 echo "$(date -u +%s)" > "$ROOT/base_gc_at"
-git -C "$T/seed" commit -q --allow-empty -m two && git -C "$T/seed" push -q "$T/origin.git" HEAD:main
-two=$(git -C "$T/seed" rev-parse HEAD); one=$(git -C "$ROOT/base" rev-parse HEAD)
+one=$(git -C "$ROOT/base" rev-parse HEAD)
+advance() { git -C "$T/seed" commit -q --allow-empty -m "$1" && git -C "$T/seed" push -q "$T/origin.git" HEAD:main 2>/dev/null; git -C "$T/seed" rev-parse HEAD; }
+hold() {  # $1 seconds: hold base.lock (shared, like a slot copy) in the background; returns once it is held
+  rm -f "$T/held"; ( flock -s 7; : > "$T/held"; sleep "$1" ) 7>> "$ROOT/base.lock" & holder=$!
+  for _ in $(seq 50); do [[ -e $T/held ]] && return 0; sleep 0.1; done; fail "holder never got the lock"
+}
+stamp_ago() { NOW=$(date -u +%s); LAST_REFRESH=$(( NOW - $1 )); }
 source "$T/fns.sh"
-REFRESH_RETRY_AT=0 REFRESH_SKIPPED=0
+REFRESH_RETRY_AT=0 REFRESH_SKIPPED=0 REFRESH_FAILS=0
+two=$(advance two)
 
-# 1. base.lock held (shared, like a slot copy): the try returns at once, no refresh, retry in 5 s.
-( flock -s 7; sleep 4 ) 7>> "$ROOT/base.lock" & holder=$!
-sleep 0.5
-NOW=$(date -u +%s) LAST_REFRESH=$(( $(date -u +%s) - 130 )); t0=$SECONDS
+# 1. Lock held: the try returns at once, nothing refreshed, retry in 5 s.
+hold 4; stamp_ago 130; t0=$SECONDS; before=$LAST_REFRESH
 if dispatcher_refresh; then fail "refreshed while base.lock was held"; fi
 (( SECONDS - t0 <= 1 )) || fail "the try waited $(( SECONDS - t0 ))s"
-(( REFRESH_RETRY_AT == NOW + 5 && REFRESH_SKIPPED == 1 )) || fail "retry not set: $REFRESH_RETRY_AT/$REFRESH_SKIPPED"
+(( REFRESH_RETRY_AT == NOW + 5 && REFRESH_SKIPPED == 1 && LAST_REFRESH == before )) || fail "retry/stamp wrong"
 [[ $(git -C "$ROOT/base" rev-parse HEAD) == "$one" ]] || fail "base moved without the lock"
 echo "ok 1 busy lock: skipped at once"
 
-# 2. Past MERGER_REFRESH_FORCE it waits for the lock as before, then refreshes and logs the skips.
-NOW=$(date -u +%s) LAST_REFRESH=$(( $(date -u +%s) - 700 )); t0=$SECONDS
+# 2. Forced (main unread past MERGER_REFRESH_FORCE): a lock wait that times out is a failure, not a read.
+stamp_ago 700; before=$LAST_REFRESH
+if MERGER_REFRESH_LOCK_WAIT=1 dispatcher_refresh; then fail "lock timeout counted as a refresh"; fi
+(( LAST_REFRESH == before && REFRESH_FAILS == 1 && REFRESH_RETRY_AT >= NOW + 29 )) || fail "lock timeout: stamp/backoff wrong ($REFRESH_FAILS, $(( REFRESH_RETRY_AT - NOW )))"
+grep -q 'refresh: failed (code 1), retried in 30s' "$ROOT/merger_out.txt" || fail "lock timeout not logged"
+echo "ok 2 forced lock wait that times out: not a read, backoff"
+
+# 3. Forced with the default wait: waits for the holder, refreshes, logs the skips, resets the counters.
+stamp_ago 700; t0=$SECONDS
 dispatcher_refresh || fail "forced refresh failed"
-(( SECONDS - t0 >= 2 )) || fail "forced refresh did not wait for the lock"
+(( SECONDS - t0 >= 1 )) || fail "forced refresh did not wait for the lock"
 [[ $(git -C "$ROOT/base" rev-parse HEAD) == "$two" ]] || fail "base not refreshed"
 grep -q 'refresh: base.lock was busy, 1 tries skipped' "$ROOT/merger_out.txt" || fail "skips not logged"
-(( LAST_REFRESH >= $(date -u +%s) - 1 )) || fail "LAST_REFRESH not stamped at the end"
-wait "$holder"
-echo "ok 2 forced refresh waits, then refreshes"
+grep -q 'refresh: main not read for 700s, waiting for base.lock' "$ROOT/merger_out.txt" || fail "forced attempt not logged"
+(( LAST_REFRESH >= $(date -u +%s) - 1 && REFRESH_SKIPPED == 0 && REFRESH_FAILS == 0 )) || fail "counters not reset"
+wait "$holder" || :; holder=""
+echo "ok 3 forced refresh waits, then refreshes"
 
-# 3. Lock free: the try refreshes.
-git -C "$T/seed" commit -q --allow-empty -m three && git -C "$T/seed" push -q "$T/origin.git" HEAD:main
-NOW=$(date -u +%s) LAST_REFRESH=$(( $(date -u +%s) - 130 ))
-dispatcher_refresh || fail "free lock: no refresh"
-[[ $(git -C "$ROOT/base" rev-parse HEAD) == "$(git -C "$T/seed" rev-parse HEAD)" ]] || fail "free lock: base not refreshed"
-echo "ok 3 free lock: refreshed"
+# 4. A failing fetch: base kept, no stamp, backoff doubles.
+mkdir -p "$T/bin"
+printf '#!/usr/bin/env bash\n[[ " $* " == *" fetch "* ]] && exit 1\nexec %s "$@"\n' "$(command -v git)" > "$T/bin/git"; chmod +x "$T/bin/git"
+three=$(advance three); stamp_ago 130; before=$LAST_REFRESH; REFRESH_FAILS=1
+if PATH="$T/bin:$PATH" dispatcher_refresh; then fail "failed fetch counted as a refresh"; fi
+(( LAST_REFRESH == before && REFRESH_FAILS == 2 && REFRESH_RETRY_AT >= NOW + 59 )) || fail "failed fetch: stamp/backoff wrong"
+[[ $(git -C "$ROOT/base" rev-parse HEAD) == "$two" ]] || fail "failed fetch moved base"
+grep -q 'refresh: fetch of main failed (exit 1)' "$ROOT/merger_out.txt" || fail "failed fetch not logged"
+echo "ok 4 failed fetch: base kept, not a read, backoff"
 
-# 4. A hung fetch is cut by MERGER_REFRESH_FETCH_TIMEOUT and the lock is released.
-mkdir -p "$T/bin"; printf '#!/usr/bin/env bash\n[[ " $* " == *" fetch "* ]] && exec sleep 60\nexec %s "$@"\n' "$(command -v git)" > "$T/bin/git"; chmod +x "$T/bin/git"
-NOW=$(date -u +%s) LAST_REFRESH=$(( $(date -u +%s) - 130 )); t0=$SECONDS
-PATH="$T/bin:$PATH" MERGER_REFRESH_FETCH_TIMEOUT=2 dispatcher_refresh || fail "hung fetch: refresh reported failure"
-(( SECONDS - t0 <= 10 )) || fail "hung fetch took $(( SECONDS - t0 ))s"
-( flock -n 7 ) 7>> "$ROOT/base.lock" || fail "lock still held after a hung fetch"
-echo "ok 4 hung fetch bounded"
+# 5. A fetch that hangs past its timeout and ignores TERM, holding shallow.lock: killed, the lock file removed,
+#    the next refresh works.
+printf '#!/usr/bin/env bash\nif [[ " $* " == *" fetch "* ]]; then : > "$ROOT/base/.git/shallow.lock"; trap "" TERM; sleep 60; fi\nexec %s "$@"\n' "$(command -v git)" > "$T/bin/git"
+stamp_ago 130; t0=$SECONDS; REFRESH_FAILS=0
+if ROOT=$ROOT PATH="$T/bin:$PATH" MERGER_REFRESH_FETCH_TIMEOUT=1 dispatcher_refresh; then fail "killed fetch counted as a refresh"; fi
+(( SECONDS - t0 <= 12 )) || fail "killed fetch took $(( SECONDS - t0 ))s"
+[[ ! -e $ROOT/base/.git/shallow.lock ]] || fail "shallow.lock left behind"
+grep -q 'refresh: fetch of main failed (exit 137)' "$ROOT/merger_out.txt" || fail "killed fetch not logged"
+( flock -n 7 ) 7>> "$ROOT/base.lock" || fail "base.lock still held"
+stamp_ago 130; REFRESH_RETRY_AT=0
+dispatcher_refresh || fail "refresh after a killed fetch failed"
+[[ $(git -C "$ROOT/base" rev-parse HEAD) == "$three" ]] || fail "base not refreshed after a killed fetch"
+echo "ok 5 killed fetch: lock files removed, next refresh works"
 
-# 5. The backlog copy takes base.lock shared (it only reads base/).
-grep -q 'flock -s -w 300 7 && rm -rf "$B"' "$ROOT_REPO/tools/merger_loop.sh" || fail "backlog copy not shared"
-echo "ok 5 backlog copy shared"
+# 6. Leading zeros are decimal.
+stamp_ago 130; MERGER_REFRESH_FORCE=0900 dispatcher_refresh || fail "force 0900 refused"
+! grep -q 'main not read for 130s' "$ROOT/merger_out.txt" || fail "0900 read as octal (forced at 130 s)"
+echo "ok 6 decimal settings"
+
+# 7. The backlog copy keeps base.lock exclusive (its disk use is not reserved against slot copies); new slot copies
+#    wait while the refresh keeps finding the lock busy.
+grep -q 'flock -w 300 7 && rm -rf "$B"' "$ROOT_REPO/tools/merger_loop.sh" || fail "backlog copy not exclusive"
+grep -q 'REFRESH_SKIPPED:-0} < 3 )) || return 1' "$ROOT_REPO/tools/merger_workers.sh" || fail "slot copies do not yield to a starved refresh"
+echo "ok 7 backlog copy exclusive, slot copies yield"
 echo "all passed"
