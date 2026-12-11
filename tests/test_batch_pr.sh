@@ -678,6 +678,23 @@ d=$(cat "$fx/site-main-deadline" 2>/dev/null)
 [[ $d =~ ^[0-9]+$ ]] && (( d - t0 >= 0 && d - t0 <= 100 )) || fail "site_batch.sh --main-sync's deadline: $d (loop started $t0)"
 # (the site claim's map of the open batches: a short budget, the pass's own map having just read what it could)
 [[ $(cat "$fx/site-map-budget" 2>/dev/null) == "60 60" ]] || fail "site_batch.sh's map budget in the loop: $(cat "$fx/site-map-budget" 2>/dev/null)"
+# 17b. The loop's tails from batch-pr.yml (LOOP_SITE_TAIL -> SITE_DEADLINE_AFTER_LOOP; not a number: 4200 as
+# before) and BATCH_FIRST_SITE_PASS=0: no extra claim before the first pass's batches (the pass's own claim still runs)
+rm -f "$fx/site-deadline" "$fx/site-claim-start"; : > "$fx/search.txt"; t0=$(date +%s)
+WS="$fx/ws" BC="$fx/bc" BATCH_LOOP_SECONDS=3 BATCH_IDLE_SLEEP=1 SITE_DEADLINE_AFTER_LOOP=1200 BATCH_FIRST_SITE_PASS=0 \
+  bash "$fx/repo/tools/batch_pr.sh" --loop > "$fx/out" 2> "$fx/err" || fail "loop with tail 1200: $(tail -5 "$fx/err")"
+d=$(cat "$fx/site-deadline" 2>/dev/null)
+[[ $d =~ ^[0-9]+$ ]] && (( d - t0 >= 1200 && d - t0 <= 1300 )) || fail "site_batch.sh's deadline with a 1200 s tail: $d (loop started $t0)"
+grep -q 'first pass: no extra site claim before the batches (BATCH_FIRST_SITE_PASS=0)' "$fx/err" || fail "BATCH_FIRST_SITE_PASS=0 not logged: $(tail -3 "$fx/err")"
+p=$(cat "$fx/site-main-pid" 2>/dev/null); [[ $p =~ ^[0-9]+$ ]] && kill "$p" 2>/dev/null || :
+rm -f "$fx/site-deadline"; t0=$(date +%s)
+WS="$fx/ws" BC="$fx/bc" BATCH_LOOP_SECONDS=3 BATCH_IDLE_SLEEP=1 SITE_DEADLINE_AFTER_LOOP=12x \
+  bash "$fx/repo/tools/batch_pr.sh" --loop > "$fx/out" 2> "$fx/err" || fail "loop with a bad tail: $(tail -5 "$fx/err")"
+d=$(cat "$fx/site-deadline" 2>/dev/null)
+[[ $d =~ ^[0-9]+$ ]] && (( d - t0 >= 4200 && d - t0 <= 4300 )) || fail "a bad tail is not 4200: $d (loop started $t0)"
+! grep -q 'BATCH_FIRST_SITE_PASS=0' "$fx/err" || fail "first-pass claim skipped by default"
+p=$(cat "$fx/site-main-pid" 2>/dev/null); [[ $p =~ ^[0-9]+$ ]] && kill "$p" 2>/dev/null || :
+rm -f "$fx/search.txt"
 rm -f "$fx/repo/tools/site_batch.sh"
 
 # 18. SITE_NO_LOCAL_LEAN=1 (a rented runner: no pull request's Lean, ever): a pull request's run and --queue refuse

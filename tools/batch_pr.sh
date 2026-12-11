@@ -105,7 +105,8 @@ case "${1:-}" in
         # fetched and read again for up to 240 + 600 s in every claim, up to SITE_CLAIMS_PER_PASS claims, while no batch
         # lands. A batch still unread holds the receipts it may hold, as before (tools/site_batch.sh: .missing). The
         # site's lanes, tools/site_lane.sh, keep the full budget)
-        rm -rf "$BC.site"; BC="$BC.site" SITE_DEADLINE=$(( end + ${SITE_DEADLINE_AFTER_LOOP:-4200} )) \
+        local stail=${SITE_DEADLINE_AFTER_LOOP:-4200}; [[ $stail =~ ^[0-9]{1,6}$ ]] || stail=4200
+        rm -rf "$BC.site"; BC="$BC.site" SITE_DEADLINE=$(( end + 10#$stail )) \
           BATCH_MAP_SECONDS=${SITE_PASS_MAP_SECONDS:-60} BATCH_MAP_DIFF_SECONDS=${SITE_PASS_MAP_DIFF_SECONDS:-60} \
           bash "$ROOT/tools/site_batch.sh" 2> "$BC.site.log"; src=$?
         grep -qxE '[0-9]{2}:[0-9]{2}:[0-9]{2} claim c[0-9]+: [0-9]+ files, [1-9][0-9]* landed' "$BC.site.log" 2>/dev/null && did=1   # (its own line)
@@ -188,7 +189,14 @@ case "${1:-}" in
       blk_share=${BATCH_BLOCKERS_SHARE:-50}; [[ $blk_share =~ ^[0-9]{1,2}$|^100$ ]] || blk_share=50; blk_share=$(( 10#$blk_share ))
       # (the first pass's extra claim, before its batches; shard 0 sweeping alone takes no batch, so its pass's own
       # claim below is enough)
-      if (( first_pass )); then first_pass=0; (( sweep_only )) || site_pass; pass_start=$(date +%s); fi   # (the batches still get their pass)
+      # (BATCH_FIRST_SITE_PASS=0: none; the pass's own claims below still run. batch-pr.yml's loop sets it from the
+      # variable LOOP_FIRST_SITE_PASS, default 0: 11 Dec it held a new loop's first [batch] for 67 minutes)
+      if (( first_pass )); then
+        first_pass=0
+        if [[ ${BATCH_FIRST_SITE_PASS:-1} == 0 ]]; then echo "$(date -u +%H:%M:%S) first pass: no extra site claim before the batches (BATCH_FIRST_SITE_PASS=0)" >&2
+        elif (( ! sweep_only )); then site_pass; fi
+        pass_start=$(date +%s)
+      fi   # (the batches still get their pass)
       if (( NOLOCAL )); then echo "$(date -u +%H:%M:%S) $nolocal_msg: no batch checked in this pass" >&2; fi
       (( NOLOCAL )) || while read -r n author _opened; do
         li=$(( li + 1 )); isblk=$(( li <= BLOCKERS ))
