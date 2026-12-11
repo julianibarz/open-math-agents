@@ -4,6 +4,10 @@
 # the batch-check watchdog relies on, was in the workflow but not in the generator).
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
-diff <(python3 -I "$repo/tools/batch_check_yml.py") "$repo/.github/workflows/batch-check.yml" ||
+out=$(mktemp); trap 'rm -f "$out"' EXIT
+# (into a file first: a generator that fails stops here under set -e; empty output is refused)
+python3 -I "$repo/tools/batch_check_yml.py" > "$out"
+[[ -s $out ]] || { echo "tools/batch_check_yml.py printed nothing" >&2; exit 1; }
+diff -u "$repo/.github/workflows/batch-check.yml" "$out" ||
   { echo "batch-check.yml differs from tools/batch_check_yml.py's output: edit the generator and regenerate" >&2; exit 1; }
 echo "batch-check.yml: matches its generator."
