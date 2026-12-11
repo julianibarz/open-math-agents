@@ -656,19 +656,21 @@ fetch_batch_refs() {
   local -a refs=() chunk=() named=() filter=()
   # The census derives routes from trees, with rename detection disabled.
   # Leave fetching the submitted blobs to the worker that checks them.
-  if [[ $CMD == discover ]]; then filter=(--filter=blob:none); fi
+  # (the census's discovery: each fetch cut at 300 s, so one stalled chunk cannot run past the census's wait)
+  local -a cut=()
+  if [[ $CMD == discover ]]; then filter=(--filter=blob:none); cut=(timeout -k 5 300); fi
   mapfile -t refs < <(awk '$1 ~ /^[0-9]+$/ && length($3) == 40 && $3 ~ /^[0-9a-f]+$/ {
     print "+" $3 ":refs/oma/m/" $1
   }' "$BC/missing.txt")
   for (( offset=0; offset<${#refs[@]}; offset+=400 )); do
     if past_deadline; then log "batch: deadline reached, $(( ${#refs[@]} - offset )) merge refs left unfetched"; return 0; fi
     chunk=("${refs[@]:offset:400}")
-    if git -C "$WS" fetch -q --no-tags --depth 2 "${filter[@]}" origin "${chunk[@]}" 2>/dev/null; then continue; fi
+    if "${cut[@]}" git -C "$WS" fetch -q --no-tags --depth 2 "${filter[@]}" origin "${chunk[@]}" 2>/dev/null; then continue; fi
     named=()
     for spec in "${chunk[@]}"; do
       named+=("+refs/pull/${spec##*/}/merge:${spec#*:}")
     done
-    printf '%s\n' "${named[@]}" | xargs -r -n 100 git -C "$WS" fetch -q --no-tags --depth 2 "${filter[@]}" origin 2>/dev/null || true
+    printf '%s\n' "${named[@]}" | xargs -r -n 100 "${cut[@]}" git -C "$WS" fetch -q --no-tags --depth 2 "${filter[@]}" origin 2>/dev/null || true
   done
 }
 
@@ -869,10 +871,9 @@ discover_heads() {  # $1 answered heads, $2 previous head cache, $3 head cache o
 discover() {  # $1 historical routes, $2 answered heads, $3 previous discovery, $4 output
   local historical="$1" done="$2" previous="$3" output="$4"
   read_open_refs || return 1
-  if [[ -n ${HEAD_ROUTES_OUT:-} ]] && head_routes_on; then
-    HEAD_DEADLINE=$(( $(date -u +%s) + ${HEAD_BUDGET:-300} )) discover_heads "$done" "${HEAD_CACHE:-/dev/null}" \
-      "${HEAD_CACHE_OUT:-/dev/null}" "$HEAD_ROUTES_OUT" || log "heads: not described this time"
-  fi
+  # (the exact routes first: the previous census's, still open, into the output at once, then the new ones, up to
+  # BATCH_DEADLINE; the heads after them, so a census that stops the discovery (tools/batch_census.sh) still publishes
+  # every exact route found. 10-11 Dec: heads first, then stopped, it published none)
   python3 -I "$WS/tools/batch_routes.py" known "$historical" "$BC/known.tsv" || return 1
   python3 -I "$WS/tools/batch_routes.py" filter-exact "$previous" "$BC/previous.tsv" "$BC/open.txt" || return 1
   cat "$BC/previous.tsv" >> "$output" || return 1
@@ -890,6 +891,12 @@ discover() {  # $1 historical routes, $2 answered heads, $3 previous discovery, 
     python3 -I "$WS/tools/batch_routes.py" publish-exact "$BC/new.txt" "$BC/meta.tsv" >> "$output"
   done < "$BC/pending.txt"
   log "discovery: $(wc -l < "$output") exact routes ready"
+  if [[ -n ${HEAD_ROUTES_OUT:-} ]] && head_routes_on; then
+    local hd=$(( $(date -u +%s) + ${HEAD_BUDGET:-300} ))
+    (( ${BATCH_DEADLINE:-0} > 0 && BATCH_DEADLINE < hd )) && hd=$BATCH_DEADLINE
+    HEAD_DEADLINE=$hd discover_heads "$done" "${HEAD_CACHE:-/dev/null}" \
+      "${HEAD_CACHE_OUT:-/dev/null}" "$HEAD_ROUTES_OUT" || log "heads: not described this time"
+  fi
 }
 
 # pick(): the next pull request for this shard, or nothing
