@@ -564,8 +564,13 @@ budget() {  # never let the repository run dry: other jobs (checks, deploys) nee
   printf '%s\n' "$CAP" > "$ROOT/slots_cap.new" && mv "$ROOT/slots_cap.new" "$ROOT/slots_cap"; PREV_REM=$rem; PREV_T=$NOWB; PREV_RESET=$reset
 }
 refresh() {  # main moved on (merges): pull it; each verdict slot's copy is synced when the slot next starts (sync_slot)
-  ( flock -w 300 7 || exit 1
-    git -C "$ROOT/base" fetch -q --depth 1 origin main && git -C "$ROOT/base" reset -q --hard FETCH_HEAD; git -C "$ROOT/base" clean -fdq
+  # --try: give up at once (return 3) while base.lock is held, so the dispatcher never waits behind a slot copy or the
+  # backlog copy (11 Dec: 12 dispatcher freezes of 28-202 s in 30 min, no review admitted meanwhile).
+  local rc=0
+  ( if [[ ${1:-} == --try ]]; then flock -n 7 || exit 3; else flock -w 300 7 || exit 1; fi
+    # Bounded: a hung fetch held base.lock (and the dispatcher) for minutes.
+    timeout -k 5 "${MERGER_REFRESH_FETCH_TIMEOUT:-90}" git -C "$ROOT/base" fetch -q --depth 1 origin main &&
+      git -C "$ROOT/base" reset -q --hard FETCH_HEAD; git -C "$ROOT/base" clean -fdq
     # 29 Nov: two mergers died of a full disk after 4-5 h. Shallow fetches every pass pile up packs and reflog entries,
     # and every slot rsyncs this .git, so prune it every 20 minutes (under base.lock: no slot copy runs meanwhile;
     # packs hard-linked into slots by seed_review_packs keep their own link).
@@ -575,7 +580,8 @@ refresh() {  # main moved on (merges): pull it; each verdict slot's copy is sync
       date -u +%s > "$ROOT/base_gc_at"
       echo "$(date -u +%H:%M:%S) base gc: $(du -sm "$ROOT/base/.git" | cut -f1) MB, $(df -Pm "$ROOT" | awk 'NR==2{print $4}') MB free" >> "$ROOT/merger_out.txt"
     fi
-  ) 7> "$ROOT/base.lock"
+  ) 7> "$ROOT/base.lock" || rc=$?
+  (( rc != 3 )) || return 3
   BASE_REV=$(git -C "$ROOT/base" rev-parse HEAD 2>/dev/null || date +%s%N)
   TOOLS_REV=$(review_tools_rev "$ROOT/base" || git -C "$ROOT/base" rev-parse HEAD:tools 2>/dev/null || echo "$BASE_REV")
   use_reviewed_checkout_revision
@@ -583,6 +589,25 @@ refresh() {  # main moved on (merges): pull it; each verdict slot's copy is sync
   load_manual_pr_holds
   WRITER_REQUESTED=0
   if [[ -n ${OMA_WRITER_PG_URL:-} ]] && writer_requested; then WRITER_REQUESTED=1; fi
+}
+# The dispatcher's refresh: skipped (retried in 5 s) while base.lock is busy, blocking as before only once main has not
+# been read for MERGER_REFRESH_FORCE seconds (default 600), so a stream of slot copies cannot keep it stale for long.
+# LAST_REFRESH is stamped when the refresh ends, so a slow one is not followed at once by the next.
+REFRESH_RETRY_AT=0 REFRESH_SKIPPED=0
+dispatcher_refresh() {
+  local force=${MERGER_REFRESH_FORCE:-600} rc=0
+  [[ $force =~ ^[0-9]{1,5}$ ]] || force=600
+  if (( NOW - LAST_REFRESH >= force )); then refresh || rc=$?; else refresh --try || rc=$?; fi
+  if (( rc == 3 )); then
+    REFRESH_RETRY_AT=$(( NOW + 5 )); REFRESH_SKIPPED=$(( REFRESH_SKIPPED + 1 ))
+    return 1
+  fi
+  if (( REFRESH_SKIPPED )); then
+    echo "$(date -u +%H:%M:%S) refresh: base.lock was busy, ${REFRESH_SKIPPED} tries skipped without waiting" >> "$ROOT/merger_out.txt"
+    REFRESH_SKIPPED=0
+  fi
+  LAST_REFRESH=$(date -u +%s)
+  return 0
 }
 declare -A SYNCED=() SYNCED_AT=() SYNC_RETRY=() SYNC_PIDS=() SYNC_REVS=()
 COLD_SYNC=""
@@ -1275,8 +1300,9 @@ slow_poll() {
        { [ -z "$BPID" ] || ! kill -0 "$BPID" 2>/dev/null; } && [ $(( NOW - LAST_BACKLOG )) -ge $BACKLOG_EVERY ] &&
        [ $(( NOW - LAST_BACKLOG_COPY )) -ge 60 ] && [ "${REM:-0}" -gt 1500 ]; then
       LAST_BACKLOG_COPY=$NOW; B="$ROOT/backlog"
-      if ( flock -w 300 7 && rm -rf "$B" && review_disk_fits "$SZ" &&
-            mkdir -p "$B" && cp -a "$ROOT/base" "$B/base" ) 7> "$ROOT/base.lock"; then
+      # Shared: the copy only reads base/, like a slot copy; only refresh() writes it.
+      if ( flock -s -w 300 7 && rm -rf "$B" && review_disk_fits "$SZ" &&
+            mkdir -p "$B" && cp -a "$ROOT/base" "$B/base" ) 7>> "$ROOT/base.lock"; then
         LAST_BACKLOG=$NOW
         ( cd "$B" && LANES=1 BACKLOG_REUSE_BASE=1 BACKLOG_MIN_BUDGET=800 timeout 3000 bash "$B/base/tools/backlog_pass.sh" 2>&1 |
           grep --line-buffered -E "merged|batch|done:|budget" | sed -u 's/^/backlog: /' | tee -a "$ROOT/merger_out.txt" ) &
@@ -1319,8 +1345,7 @@ while [ "$(date -u +%s)" -lt "$END" ]; do
       WRITER_CREDIT_PID=$!
     fi
   fi
-  if [ $(( NOW - LAST_REFRESH )) -ge 120 ]; then
-    LAST_REFRESH=$NOW; refresh
+  if (( NOW - LAST_REFRESH >= 120 && NOW >= REFRESH_RETRY_AT )) && dispatcher_refresh; then
     TKO=$(cat base/tools/merger_takeover 2>/dev/null | tr -cd '0-9')
     if [ -n "$TKO" ] && [ "$START" -lt "$TKO" ] && [ -n "${GITHUB_RUN_ID:-}" ]; then
       echo "merger: takeover asked on main: handing over to the newer job"; break
