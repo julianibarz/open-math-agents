@@ -575,15 +575,17 @@ jobs:
             SITE_DEADLINE=$(( $(date +%s) + 140 * 60 )); export SITE_DEADLINE   # (the work job's time limit, 150 minutes, less 10)
             rc=0; : > "$SITE_SPLIT_OUT"; bash tools/site_batch.sh || rc=$?
             if (( rc != 0 )) || grep -qE '^work=' "$SITE_SPLIT_OUT"; then break; fi
+            # (one time gate for both cases, read once: another try only if there is time for one)
+            more=0; (( try < 4 && $(date +%s) + 300 + 55 * 60 <= CLAIM_T0 + 75 * 60 )) && more=1
             if grep -qE '^emptynote=' "$SITE_SPLIT_OUT"; then
-              # (another try only if there is time for one; else the emptynote stands, as before: no work=0 output, the
-              # loop's next run starts the lane, past any lease a lost answer left)
-              (( try < 4 && $(date +%s) + 300 + 55 * 60 <= CLAIM_T0 + 75 * 60 )) || break
               ec=$(sed -n 's/^claim=//p' "$SITE_SPLIT_ACQUIRED" 2> /dev/null | head -1) || ec=""
+              # (no time for another try: the emptynote stands, as before: no work=0 output, the loop's next run starts
+              # the lane, past any lease a lost answer left)
+              if (( ! more )); then echo "an empty answer with a reason or after a retried request (try $try of 4, claim ${ec:-unknown}): no time for another try; the lane is left to the loop's next run"; break; fi
               echo "an empty answer with a reason or after a retried request (try $try of 4, claim ${ec:-unknown}): that claim is left as it is (anything it holds lapses with its lease); the next try is a fresh claim"
               rm -f "$SITE_SPLIT_ACQUIRED"; : > "$SITE_SPLIT_OUT"
             fi
-            (( try < 4 && $(date +%s) + 300 + 55 * 60 <= CLAIM_T0 + 75 * 60 )) || break
+            (( more )) || break
             echo "the claim got nothing (try $try of 4): again in 300 s"; sleep 300
           done
           if [[ -s $SITE_SPLIT_OUT ]]; then
