@@ -570,18 +570,21 @@ refresh() {  # main moved on (merges): pull it; each verdict slot's copy is sync
   local rc=0 wait=${MERGER_REFRESH_LOCK_WAIT:-300}
   [[ $wait =~ ^[0-9]{1,4}$ ]] && wait=$(( 10#$wait )) || wait=300
   ( if [[ ${1:-} == --try ]]; then flock -n 7 || exit 3; else flock -w "$wait" 7 || exit 1; fi
-    # Bounded: a hung fetch held base.lock (and the dispatcher) for minutes. A fetch killed by the timeout can leave
-    # its lock files behind, and then every later fetch fails ("shallow.lock exists") and every slot copies them: they
-    # are removed (nothing else writes base/ while this lock is held).
+    # Bounded: a hung fetch held base.lock (and the dispatcher) for minutes. TERM first: git removes its own lock files
+    # on TERM; KILL only if it is still there 30 s later. A lock file this fetch would need that is older than 10
+    # minutes is stale (every writer of base/ is bounded well under that: this fetch, receipt recovery's fetch, the
+    # state push), so a killed fetch cannot wedge every later one ("shallow.lock exists") and every slot copy.
     frc=0
-    timeout -k 5 "${MERGER_REFRESH_FETCH_TIMEOUT:-90}" git -C "$ROOT/base" fetch -q --depth 1 origin main || frc=$?
+    timeout -k 30 "${MERGER_REFRESH_FETCH_TIMEOUT:-90}" git -C "$ROOT/base" fetch -q --depth 1 origin main || frc=$?
     if (( frc == 0 )); then
       git -C "$ROOT/base" reset -q --hard FETCH_HEAD || frc=2
     else
-      if (( frc == 124 || frc == 137 )); then
-        find "$ROOT/base/.git" -maxdepth 3 \( -name shallow.lock -o -name packed-refs.lock -o -name index.lock \
-          -o -name FETCH_HEAD.lock -o -path "$ROOT/base/.git/refs/*.lock" \) -type f -delete 2>/dev/null || :
-      fi
+      for stale in shallow.lock packed-refs.lock index.lock refs/remotes/origin/main.lock; do
+        if [[ -n $(find "$ROOT/base/.git/$stale" -maxdepth 0 -type f -mmin +10 2>/dev/null) ]]; then
+          rm -f -- "$ROOT/base/.git/$stale" &&
+            echo "$(date -u +%H:%M:%S) refresh: removed a stale $stale (older than 10 min)" >> "$ROOT/merger_out.txt"
+        fi
+      done
       echo "$(date -u +%H:%M:%S) refresh: fetch of main failed (exit $frc), base kept at $(git -C "$ROOT/base" rev-parse --short HEAD 2>/dev/null)" >> "$ROOT/merger_out.txt"
     fi
     git -C "$ROOT/base" clean -fdq
@@ -610,22 +613,25 @@ refresh() {  # main moved on (merges): pull it; each verdict slot's copy is sync
 # the third skip) so the lock frees soon; it waits for the lock as before only once main has not been read for
 # MERGER_REFRESH_FORCE seconds (default 600). A failed refresh (lock wait or fetch) is retried with backoff
 # (30 s doubling to 300 s) and does not count as a read of main. LAST_REFRESH is stamped when a refresh succeeds.
-REFRESH_RETRY_AT=0 REFRESH_SKIPPED=0 REFRESH_FAILS=0
+REFRESH_RETRY_AT=0 REFRESH_SKIPPED=0 REFRESH_FAILS=0 REFRESH_YIELD=0
 dispatcher_refresh() {
   local force=${MERGER_REFRESH_FORCE:-600} rc=0 back
   [[ $force =~ ^[0-9]{1,5}$ ]] && force=$(( 10#$force )) || force=600
   if (( NOW - LAST_REFRESH >= force )); then
-    echo "$(date -u +%H:%M:%S) refresh: main not read for $(( NOW - LAST_REFRESH ))s, waiting for base.lock" >> "$ROOT/merger_out.txt"
+    (( LAST_REFRESH == 0 )) ||
+      echo "$(date -u +%H:%M:%S) refresh: main not read for $(( NOW - LAST_REFRESH ))s, waiting for base.lock" >> "$ROOT/merger_out.txt"
     refresh || rc=$?
   else
     refresh --try || rc=$?
   fi
   if (( rc == 3 )); then
     REFRESH_RETRY_AT=$(( NOW + 5 )); REFRESH_SKIPPED=$(( REFRESH_SKIPPED + 1 ))
+    (( REFRESH_SKIPPED < 3 )) || REFRESH_YIELD=1   # new slot copies wait (ready_review_slot) until the lock is taken
     return 1
   fi
+  REFRESH_YIELD=0   # the lock was taken (or its wait timed out): slot copies go on, whatever the fetch did
   if (( rc != 0 )); then
-    REFRESH_FAILS=$(( REFRESH_FAILS + 1 )); back=$(( 30 << (REFRESH_FAILS < 4 ? REFRESH_FAILS - 1 : 3) ))
+    REFRESH_FAILS=$(( REFRESH_FAILS + 1 )); back=$(( 30 << (REFRESH_FAILS < 5 ? REFRESH_FAILS - 1 : 4) ))
     (( back <= 300 )) || back=300
     REFRESH_RETRY_AT=$(( $(date -u +%s) + back ))
     echo "$(date -u +%H:%M:%S) refresh: failed (code $rc), retried in ${back}s" >> "$ROOT/merger_out.txt"
@@ -1016,7 +1022,7 @@ verdict() {  # $1 run id, $2 head sha, $3 attempt, $4 url, $5 old (1/0), $6 slot
   fi
   git -C "$B" clean -fdq -- proofs reductions statements 2>/dev/null || true
 }
-refresh
+refresh && LAST_REFRESH=$(date -u +%s)
 configure_durable_writer || exit 1
 if [[ -z ${MERGER_RESUME:-} ]]; then
   state_load || { echo "merger: checkpoint restore failed, leaving saved state intact" >&2; exit 1; }
