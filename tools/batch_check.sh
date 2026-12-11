@@ -544,7 +544,7 @@ head_graph() {  # $1 a main commit the graph must hold
       git -C "$graph" config remote.origin.promisor true && git -C "$graph" config remote.origin.partialclonefilter tree:0 || return 1
   fi
   git -C "$graph" cat-file -e "$1^{commit}" 2>/dev/null ||
-    timeout 120 git -C "$graph" fetch -q --no-tags --filter=tree:0 --depth "${HEAD_GRAPH_DEPTH:-20000}" origin "$1"
+    { local t; t=$(cut_secs "$(fetch_deadline)" 120); (( t > 0 )) && timeout -k 5 "$t" git -C "$graph" fetch -q --no-tags --filter=tree:0 --depth "${HEAD_GRAPH_DEPTH:-20000}" origin "$1"; }
 }
 
 # time_left <deadline>: seconds left before it (0 when past), or 999999 with no deadline (0)
@@ -558,12 +558,18 @@ fetch_named() {
   mapfile -t specs
   local i
   for (( i=0; i<${#specs[@]}; i+=100 )); do
+    [[ ! -e $BC/stop ]] || return 0
     t=$(cut_secs "$dl" 120); (( t > 0 )) || return 0
     part=("${specs[@]:i:100}")
     timeout -k 5 "$t" git -C "$WS" fetch -q --no-tags "$@" origin "${part[@]}" 2>/dev/null || true
   done
 }
 
+# fetch_deadline: the earlier of HEAD_DEADLINE and BATCH_DEADLINE that is set (0: neither)
+fetch_deadline() {
+  local h=${HEAD_DEADLINE:-0} b=${BATCH_DEADLINE:-0}
+  if (( h > 0 && b > 0 )); then echo $(( h < b ? h : b )); elif (( h > 0 )); then echo "$h"; else echo "$b"; fi
+}
 # Heads by SHA from one trusted listing, 400 at a time, as fetch_batch_refs does for merge commits ($2: extra options).
 fetch_heads() {  # $1 rows "pr head"
   local offset; local -a refs=() chunk=() named=()
@@ -573,12 +579,14 @@ fetch_heads() {  # $1 rows "pr head"
       log "heads: deadline reached, $(( ${#refs[@]} - offset )) heads left unfetched"; return 0
     fi
     chunk=("${refs[@]:offset:400}")
-    # depth 2: the head and its parent, nothing older, whatever history a head brings (each fetch cut at 300 s, or at
-    # what is left before HEAD_DEADLINE; one cut there ends the heads' fetching, the fallback too)
-    local hdl=${HEAD_DEADLINE:-0} t rc=0
-    t=$(cut_secs "$hdl" 300); (( t > 0 )) || return 0
+    # depth 2: the head and its parent, nothing older, whatever history a head brings (each fetch cut at 300 s, 120 s
+    # in the census's discovery, or at what is left before the earlier of HEAD_DEADLINE and BATCH_DEADLINE; one cut
+    # there ends the heads' fetching, the fallback too)
+    local hdl t rc=0 cap=300
+    hdl=$(fetch_deadline); [[ ${CMD:-} == discover ]] && cap=120
+    t=$(cut_secs "$hdl" "$cap"); (( t > 0 )) || return 0
     timeout -k 5 "$t" git -C "$WS" fetch -q --no-tags --depth 2 "${@:2}" origin "${chunk[@]}" 2>/dev/null && continue || rc=$?
-    if (( rc == 124 && hdl > 0 )) && (( $(time_left "$hdl") == 0 )); then log "heads: deadline reached during a fetch"; return 0; fi
+    if (( hdl > 0 )) && (( $(time_left "$hdl") == 0 )); then log "heads: deadline reached during a fetch"; return 0; fi
     named=(); for spec in "${chunk[@]}"; do named+=("+refs/pull/${spec##*/}/head:${spec#*:}"); done
     printf '%s\n' "${named[@]}" | fetch_named "$hdl" --depth 2 "${@:2}"
   done
@@ -600,7 +608,8 @@ probe_merges() {  # $1 rows "pr head merge", $2 main (in $BC/graph.git); prints 
     if past_deadline; then log "heads: deadline reached, $(( ${#refs[@]} - offset )) merge commits not probed" >&2; break; fi
     # a chunk that fails (a commit no longer advertised) is simply not judged from its heads: today's path takes it.
     # One that times out ends the probe: a slow GitHub is not asked twice for the same rows (probe, then merge fetch).
-    rc=0; timeout 120 git -C "$store" fetch -q --no-tags --depth 2 --filter=tree:0 origin "${refs[@]:offset:400}" 2>/dev/null || rc=$?
+    local t; t=$(cut_secs "${BATCH_DEADLINE:-0}" 120); (( t > 0 )) || break
+    rc=0; timeout -k 5 "$t" git -C "$store" fetch -q --no-tags --depth 2 --filter=tree:0 origin "${refs[@]:offset:400}" 2>/dev/null || rc=$?
     if (( rc == 124 )); then log "heads: merge probe timed out, $(( ${#refs[@]} - offset )) merge commits fetched as before" >&2; break; fi
   done
   python3 -I "$WS/tools/batch_heads.py" merges "$store" "$BC/graph.git" "$2" < "$1"
@@ -679,7 +688,7 @@ fetch_batch_refs() {
   # Leave fetching the submitted blobs to the worker that checks them.
   # (the census's discovery: each fetch cut at 120 s or at what is left before BATCH_DEADLINE; a fetch cut there ends
   # the fetching, the named-ref fallback too, so the chunk is described and published before the census's wait ends)
-  local disc=0 t rc
+  local disc=0 t
   if [[ $CMD == discover ]]; then filter=(--filter=blob:none); disc=1; fi
   mapfile -t refs < <(awk '$1 ~ /^[0-9]+$/ && length($3) == 40 && $3 ~ /^[0-9a-f]+$/ {
     print "+" $3 ":refs/oma/m/" $1
@@ -689,7 +698,7 @@ fetch_batch_refs() {
     chunk=("${refs[@]:offset:400}")
     if (( disc )); then
       t=$(cut_secs "${BATCH_DEADLINE:-0}" 120); (( t > 0 )) || return 0
-      rc=0; timeout -k 5 "$t" git -C "$WS" fetch -q --no-tags --depth 2 "${filter[@]}" origin "${chunk[@]}" 2>/dev/null && continue || rc=$?
+      timeout -k 5 "$t" git -C "$WS" fetch -q --no-tags --depth 2 "${filter[@]}" origin "${chunk[@]}" 2>/dev/null && continue
       if past_deadline; then log "batch: deadline reached during a fetch"; return 0; fi
     elif git -C "$WS" fetch -q --no-tags --depth 2 "${filter[@]}" origin "${chunk[@]}" 2>/dev/null; then continue; fi
     named=()
@@ -875,11 +884,21 @@ discover_heads() {  # $1 answered heads, $2 previous head cache, $3 head cache o
   python3 -I "$WS/tools/batch_heads.py" open "$BC/refs.txt" "${REPO:-${GITHUB_REPOSITORY:-}}" > "$BC/heads_open.txt" || return 1
   # oldest first: when the time budget runs out, the earliest filings have been described (filing order, as the
   # merge-ref path keeps it); the listing itself is newest first so it can stop at the old PRs that have merge refs
-  awk 'FILENAME == ARGV[1] {answered[$1, $2] = 1; next} !(($1, $2) in answered)' "$done" "$BC/heads_open.txt" | sort -n -k1,1 > "$BC/heads_todo.txt"
+  awk 'FILENAME == ARGV[1] {answered[$1, $2] = 1; next} !(($1, $2) in answered)' "$done" "$BC/heads_open.txt" | sort -n -k1,1 > "$BC/heads_all.txt"
+  # (heads the previous census answered first (no fetch: they are described again from the cache whatever the time
+  # left), then the others, oldest first, while HEAD_DEADLINE allows)
+  awk 'FILENAME == ARGV[1] {c[$1] = 1; next} ($2 in c)' "$previous" "$BC/heads_all.txt" > "$BC/heads_cached.txt"
+  awk 'FILENAME == ARGV[1] {c[$1] = 1; next} !($2 in c)' "$previous" "$BC/heads_all.txt" > "$BC/heads_todo.txt"
   # main after the listing: whatever merge GitHub computes for these heads has main at least this new as first parent
   git -C "$WS" fetch -q --no-tags --depth 1 --filter=blob:none origin +refs/heads/main:refs/oma/main 2>/dev/null &&
     main=$(git -C "$WS" rev-parse refs/oma/main) && head_graph "$main" || return 1
-  log "heads: $(wc -l < "$BC/heads_open.txt") open pull requests without a merge ref, $(wc -l < "$BC/heads_todo.txt") unanswered"
+  log "heads: $(wc -l < "$BC/heads_open.txt") open pull requests without a merge ref, $(wc -l < "$BC/heads_cached.txt") answered before, $(wc -l < "$BC/heads_todo.txt") unanswered"
+  while mapfile -t -n 400 rows && (( ${#rows[@]} )); do
+    printf '%s\n' "${rows[@]}" > "$BC/heads_chunk.txt"
+    python3 -I "$WS/tools/batch_heads.py" describe "$WS" "$BC/graph.git" "$main" "$previous" < "$BC/heads_chunk.txt" > "$BC/heads_out.txt" || continue
+    awk -F'\t' '$3 != "-" {print $1 "\t" $2 "\t" $3}' "$BC/heads_out.txt" >> "$routes"
+    awk -F'\t' '$5 != "" {print $2 "\t" $5 "\t" $3}' "$BC/heads_out.txt" >> "$cache"
+  done < "$BC/heads_cached.txt"
   # cached heads need no objects; the others in chunks (no blobs: only the owner reads the file)
   while (( ${HEAD_DEADLINE:-0} == 0 || $(time_left "${HEAD_DEADLINE:-0}") > 0 )) && mapfile -t -n 400 rows && (( ${#rows[@]} )); do
     printf '%s\n' "${rows[@]}" > "$BC/heads_chunk.txt"
