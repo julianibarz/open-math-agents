@@ -136,7 +136,7 @@ shared_push_landed() {
     if [[ ${MERGER_LANDED_ANCESTOR:-1} == 1 && $last_observed_main =~ ^[0-9a-f]{40}$ ]]; then
       landed_in_main; case $? in
         0) return 0 ;;
-        1) return 1 ;;   # (main read and the tip not in its last 200: not landed; no more probes under the main lock)
+        1) return 1 ;;   # (a main past MAIN without the tip: not landed; no more probes under the main lock)
       esac
     fi
   done
@@ -144,17 +144,20 @@ shared_push_landed() {
 }
 # The tip in main's last 200 first-parent commits: commits only (no trees, no blobs), into a bare repo of its own (never
 # the slot's shallow checkout, which a fetch could deepen toward the root), removed after. Bounded (30 s).
-landed_in_main() {  # 0 landed, 1 not (main read: the tip not in its last 200), 2 main not readable now
+landed_in_main() {  # 0 landed, 1 not (a main past MAIN without the tip in its last 200), 2 not known now
   local d fp url hk hv rc=2
   url=$($G remote get-url origin 2>/dev/null) || return 2
   # (the checkout's own auth header, as actions/checkout set it: exported in a subshell, never in an argument)
-  read -r hk hv < <($G config --get-regexp '^http\..*\.extraheader$' 2>/dev/null | head -1) || :
+  read -r hk hv < <($G config --local --get-regexp '^http\..*\.extraheader$' 2>/dev/null | tail -1) || :
   d=$(mktemp -d "${RUNNER_TEMP:-/tmp}/oma-landed.XXXXXX") || return 2
   if git init -q --bare "$d" 2>/dev/null &&
      ( if [[ -n ${hk:-} ]]; then export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=$hk GIT_CONFIG_VALUE_0=$hv; fi
        timeout -k 2 30 git -C "$d" fetch -q --no-tags --filter=tree:0 --depth=200 "$url" "+refs/heads/main:refs/heads/main" ) 2>/dev/null &&
      fp=$(git -C "$d" rev-list --first-parent --max-count=200 refs/heads/main 2>/dev/null); then
-    rc=1; grep -qxF "$TIP" <<< "$fp" && rc=0
+    # (landed: the tip there. Not landed only when this read is past MAIN (a newer main without the tip); a read at or
+    # behind MAIN (a lagging replica) proves nothing: 2, probed again)
+    if grep -qxF "$TIP" <<< "$fp"; then rc=0
+    elif [[ ${fp%%$'\n'*} != "$MAIN" ]] && grep -qxF "$MAIN" <<< "$fp"; then rc=1; fi
   fi
   rm -rf "$d"
   return "$rc"

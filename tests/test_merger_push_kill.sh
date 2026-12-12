@@ -25,14 +25,15 @@ T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
   mkdir -p "$T/base/.github"; printf '180\n' > "$T/base/.github/merger-push-gap"
   slow_push() { fixture_now=$(( fixture_now + 120 )); }
   echo 0 > "$OMA_WRITER_CLOCK"; start=$fixture_now
-  ( unset MERGER_PUSH_KILL; OMA_ORDINARY_GROUP_TURN=1 writer_transport slow_push; echo "$fixture_now" > "$T/end" )
+  export OMA_ORDINARY_GROUP_TURN=1
+  ( unset MERGER_PUSH_KILL; writer_transport slow_push; echo "$fixture_now" > "$T/end" )
   end=$(cat "$T/end")
-  if declare -F ordinary_group_clock_enabled >/dev/null && ordinary_group_clock_enabled "$end"; then
-    r=$( unset MERGER_PUSH_KILL; OMA_ORDINARY_GROUP_TURN=1 writer_gap_remaining "$end" )
-    [[ $r == 91 ]] || echo "120 s push: next turn in $r s (want 91: start+180 is earlier than end+91)"
-    r=$( MERGER_PUSH_KILL=90 OMA_ORDINARY_GROUP_TURN=1 writer_gap_remaining "$end" )
-    [[ $r == 180 ]] || echo "120 s push with kill 90: next turn in $r s (want 180: end-based, as before)"
-  fi
+  [[ $(cat "$OMA_WRITER_CLOCK.ordinary" 2>/dev/null) == "$start $end" ]] || echo "120 s push: no ordinary record ($(cat "$OMA_WRITER_CLOCK.ordinary" 2>/dev/null))"
+  r=$( unset MERGER_PUSH_KILL; writer_gap_remaining "$end" )
+  [[ $r == 91 ]] || echo "120 s push: next turn in $r s (want 91: start+180 is earlier than end+91)"
+  r=$( MERGER_PUSH_KILL=90 writer_gap_remaining "$end" )
+  [[ $r == 180 ]] || echo "120 s push with kill 90: next turn in $r s (want 180: end-based, as before)"
+  unset OMA_ORDINARY_GROUP_TURN
 ) > "$T/out1" 2>&1
 
 # git_merge.sh's own push limit follows MERGER_PUSH_KILL
@@ -56,6 +57,15 @@ run() {  # $1 main on the server (a sha in src), $2 MERGER_LANDED_ANCESTOR -> 0 
     sleep() { :; }; shared_group_main() { git -C "$T/origin.git" rev-parse refs/heads/main; }
     eval "$fn"; shared_push_landed )
 }
+# a lagging read first (the fetch still sees MAIN while the probe saw the lane's commit), then the fresh main: landed
+stale() {
+  git -C "$T/origin.git" update-ref refs/heads/main "$(cat "$T/main0")"
+  ( G="git -C $T/slot"; RUNNER_TEMP=$T; MAIN=$(cat "$T/main0"); TIP=$(cat "$T/tip"); export MERGER_LANDED_ANCESTOR=1
+    n=0; sleep() { git -C "$T/origin.git" update-ref refs/heads/main "$(cat "$T/lane")"; }
+    shared_group_main() { cat "$T/lane"; }
+    eval "$fn"; shared_push_landed )
+}
+stale || fail "a lagging read (main still MAIN) then the fresh main: landed"
 run "$(cat "$T/tip")" 1 || fail "main == tip: landed"
 run "$(cat "$T/lane")" 1 || fail "a lane's push on top of the tip: landed"
 run "$(cat "$T/lane")" 0 && fail "MERGER_LANDED_ANCESTOR=0: only the exact tip, as before"
