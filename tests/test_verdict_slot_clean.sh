@@ -21,6 +21,7 @@ commit() {  # $1: tag; adds proofs and statements, enough objects for a pack (> 
 }
 commit 1; commit 2; commit 3
 git clone -q --depth 2 --no-local "file://$up" "$t/base"
+git -C "$t/base" config core.logAllRefUpdates true
 git -C "$t/base" config gc.auto 0
 cp -a "$t/base" "$t/base_1"
 mkdir "$t/work_1"; ln -s "$t/base_1" "$t/work_1/base"
@@ -28,17 +29,19 @@ cd "$t/work_1"
 gd=$t/base_1/.git
 count() { ( cd "$gd/objects" && { find pack -name 'pack-*.pack'; find . -mindepth 2 -maxdepth 2 -type f -path './[0-9a-f][0-9a-f]/*'; } | wc -l ); }
 
-review() {  # what one review fetches into the slot
-  git -C base fetch -q --atomic --no-tags --no-write-fetch-head --refmap= --depth 2 "file://$up" \
+review() {  # what one review (and a group it leads, git_merge.sh) fetches and writes into the slot
+  git -C base fetch -q --atomic --no-tags --no-write-fetch-head --refmap= --depth 2 origin \
     "+refs/heads/main:refs/oma/review/head" "+refs/heads/main:refs/oma/review/main"
   git -C "$up" checkout -q -B pr main && echo "pr $RANDOM" > "$up/proofs/pr.lean" && git -C "$up" add -A &&
     git -C "$up" commit -qm pr && git -C "$up" checkout -q main
-  git -C base -c fetch.unpackLimit=100000 fetch -q --depth 3 "file://$up" pr   # a few objects: unpacked loose
-  git -C base fetch -q --depth 2 "file://$up" main
+  git -C base -c fetch.unpackLimit=100000 fetch -q --depth 3 origin pr   # a few objects: unpacked loose
+  git -C base fetch -q --depth 2 origin main   # moves refs/remotes/origin/main (and its reflog)
   lint_main=$(git -C base rev-parse --verify 'FETCH_HEAD^{commit}')
-  git -C base checkout -q "$lint_main" -- statements reductions data 2>/dev/null ||
-    git -C base checkout -q "$lint_main" -- statements data
+  git -C base checkout -q "$lint_main" -- statements data
   git -C base checkout -q "$lint_main" -- content/proposals
+  local c; c=$(git -C base commit-tree -p "$lint_main" -m group "$lint_main^{tree}")
+  git -C base update-ref refs/oma/req/1 "$lint_main"; git -C base update-ref refs/oma/main "$lint_main"
+  git -C base update-ref refs/oma/paced/0 "$c"; git -C base update-ref "refs/oma/group-$RANDOM" "$c"
 }
 
 # 1: the first review records the slot as copied, removes nothing
@@ -57,18 +60,24 @@ git -C base cat-file -e "$lint_main" || fail "fetched commit missing"
 out=$(slot_clean)
 [[ $out == "slot clean: "* ]] || fail "no clean line: $out"
 [[ $(count) == "$before" ]] || fail "left $(count) object files, expected $before"
-git -C base show-ref | grep -q refs/oma/ && fail "review refs kept"
+git -C base show-ref | grep -q refs/oma/ && fail "review/group refs kept"
+[[ $(git -C base rev-parse refs/remotes/origin/main) == $(git -C "$t/base" rev-parse refs/remotes/origin/main) ]] ||
+  fail "origin/main not put back"
+[[ ! -e $gd/logs/refs/remotes/origin/main ]] || fail "origin/main reflog kept"
+[[ $(git -C base config --get core.logAllRefUpdates) == false ]] || fail "reflogs not off"
 [[ ! -e $gd/FETCH_HEAD ]] || fail "FETCH_HEAD kept"
 cmp -s "$gd/shallow" "$t/shallow.orig" || fail "shallow file not restored"
 git -C base cat-file -e "$lint_main" 2>/dev/null && fail "fetched commit still present"
 git -C base fsck --no-progress --connectivity-only 2>"$t/fsck" || { cat "$t/fsck"; fail "fsck after clean"; }
+git -C base rev-list --all >/dev/null 2>"$t/rl" || { cat "$t/rl"; fail "rev-list --all after clean"; }
 git -C base status --porcelain >/dev/null 2>"$t/st" || { cat "$t/st"; fail "status after clean"; }
 [[ -z $(cat "$t/st") ]] || { cat "$t/st"; fail "status complained"; }
 git -C base diff --quiet --cached HEAD -- statements data content/proposals || fail "index not back at HEAD"
 git -C base ls-files -s data/catalog.json | while read -r _ oid _; do git -C base cat-file -e "$oid" || fail "index blob missing"; done
 
-# 3: the slot still works: the next review fetches and reads, and is cleaned again
+# 3: the slot still works: the next review fetches (no dangling-ref noise) and reads, and is cleaned again
 commit 6
+git -C base fetch -q --depth 2 origin main 2>"$t/fe"; grep -q "valid object" "$t/fe" && { cat "$t/fe"; fail "dangling refs"; }
 review
 [[ $(git -C base show "$lint_main:data/catalog.json") == '{"c":"6"}' ]] || fail "second review read wrong main"
 slot_clean >/dev/null
@@ -79,7 +88,7 @@ git -C base fsck --no-progress --connectivity-only || fail "fsck after second cl
 commit 7; review; n=$(count)
 MERGER_SLOT_CLEAN=0 slot_clean; [[ $(count) == "$n" ]] || fail "MERGER_SLOT_CLEAN=0 removed objects"
 touch "$gd/gc.pid"; slot_clean; [[ $(count) == "$n" ]] || fail "cleaned during gc"; rm "$gd/gc.pid"
-sed -i '$d' "$gd/oma-slot-objects/list"; slot_clean; [[ $(count) == "$n" && ! -e $gd/oma-slot-objects ]] || fail "cut record used"
+awk 'NR > 1 {print p} {p = $0}' "$gd/oma-slot-objects/list" > "$t/cut" && cp "$t/cut" "$gd/oma-slot-objects/list"; slot_clean; [[ $(count) == "$n" && ! -e $gd/oma-slot-objects ]] || fail "cut record used"
 slot_clean; [[ -s $gd/oma-slot-objects/list && $(count) == "$n" ]] || fail "record not taken again"
 slot_clean >/dev/null; [[ $(count) == "$n" ]] || fail "objects recorded after a cut record must stay"
 

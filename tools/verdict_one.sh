@@ -325,38 +325,57 @@ main_graph() {  # $1: a commit of main. Afterwards the shared commits-only graph
         --depth "${HEAD_GRAPH_DEPTH:-20000}" origin "+$1:refs/graph/main"
   ) 9> "$HEAD_GRAPH.lock"
 }
-# Per-review fetches (head_files, the merge ref, the lint and landed reads of main below) write their objects into
-# this slot's repository, and nothing collects them before the slot's next refresh: 12 Dec 03:38Z, 48 slots held
-# 11.2 GB of such private packs and 2.6 GB of loose objects (disk_diag), the review disk fell ~260 MB/min. Every one
-# of these fetches is shallow and lands under refs/oma/review/*, FETCH_HEAD, the index (lint checkout) and .git/shallow
-# only. So, before this review's first fetch, drop what the previous review in this slot added: the first review
-# after a slot copy records its packs, loose objects and shallow file; each later one puts the index paths it may
-# have moved back to HEAD, drops the review refs and FETCH_HEAD, restores the shallow file and deletes every pack and
-# loose object that is not on that list. No reachability walk (seconds of CPU per review); the slot's own refs, HEAD
-# and index point only into recorded objects. A refresh (rsync --delete) removes the record, so it is taken again.
-# MERGER_SLOT_CLEAN=0 turns it off.
+# Per-review fetches (head_files, the merge ref, the lint and landed reads of main below) and the group leader's
+# refs (git_merge.sh) write their objects into this slot's repository, and nothing collects them before the slot's
+# next refresh: 12 Dec 03:38Z, 48 slots held 11.2 GB of such private packs and 2.6 GB of loose objects (disk_diag),
+# the review disk fell ~260 MB/min. So, before this review's first fetch, put the slot back as it was copied: the
+# first review after a slot copy records its refs, packs, loose objects and shallow file; each later one resets the
+# lint-checkout index paths to HEAD, puts every ref back (deletes new ones, restores moved ones, one transaction),
+# drops the reflogs and FETCH_HEAD, restores the shallow file and only then deletes every pack and loose object
+# that is not on the record. No reachability walk; every step that fails stops before any object is deleted.
+# A refresh (rsync --delete) removes the record, so it is taken again. MERGER_SLOT_CLEAN=0 turns it off.
 slot_clean() {
   [[ ${MERGER_SLOT_CLEAN:-1} != 0 ]] || return 0
-  local gd rec n=0 kb=0 f name
+  local gd rec n=0 kb=0 f name oid ref sym
   gd=$(git -C base rev-parse --absolute-git-dir 2>/dev/null) && [[ -d $gd/objects/pack ]] || return 0
   rec=$gd/oma-slot-objects
   [[ ! -e $gd/gc.pid ]] || return 0   # a repack in progress here may be moving recorded objects into a new pack
   if [[ ! -s $rec/list ]]; then
-    # never let git repack this slot behind the record's back (actions/checkout sets 0; the slot copies that config)
+    # never let git repack this slot behind the record's back (actions/checkout sets 0; the slot copies that config),
+    # and keep no reflog that could point at an object this cleanup deletes
     [[ $(git -C base config --get gc.auto 2>/dev/null) == 0 ]] || git -C base config gc.auto 0 || return 0
     [[ $(git -C base config --get maintenance.auto 2>/dev/null) == false ]] || git -C base config maintenance.auto false || return 0
+    [[ $(git -C base config --get core.logAllRefUpdates 2>/dev/null) == false ]] || git -C base config core.logAllRefUpdates false || return 0
     rm -rf -- "$rec" && mkdir -p "$rec" || return 0
     if [[ -f $gd/shallow ]]; then cp -p -- "$gd/shallow" "$rec/shallow" || { rm -rf -- "$rec"; return 0; }; fi
+    git -C base for-each-ref --format='%(objectname) %(refname) %(symref)' > "$rec/refs" || { rm -rf -- "$rec"; return 0; }
     ( cd "$gd/objects" && { find pack -maxdepth 1 -type f -name 'pack-*'; find . -mindepth 2 -maxdepth 2 -type f -path './[0-9a-f][0-9a-f]/*'; } ) |
       LC_ALL=C sort > "$rec/list.new" && echo end >> "$rec/list.new" && mv -- "$rec/list.new" "$rec/list" || rm -rf -- "$rec"
     return 0
   fi
-  [[ $(tail -n 1 "$rec/list") == end ]] || { rm -rf -- "$rec"; return 0; }   # a cut record: take it again next time
+  [[ $(tail -n 1 "$rec/list") == end && -f $rec/refs ]] || { rm -rf -- "$rec"; return 0; }   # a cut record: take it again
   git -C base reset -q -- statements reductions data content/proposals 2>/dev/null || return 0
-  git -C base update-ref -d refs/oma/review/head 2>/dev/null || :
-  git -C base update-ref -d refs/oma/review/main 2>/dev/null || :
-  rm -f -- "$gd/FETCH_HEAD"
-  if [[ -f $rec/shallow ]]; then cp -p -- "$rec/shallow" "$gd/shallow" || return 0; else rm -f -- "$gd/shallow"; fi
+  # refs: every ref that is not on the record goes, every recorded one gets its recorded value (symbolic refs are left)
+  awk 'NF == 2 {print $2}' "$rec/refs" > "$rec/refnames" || return 0
+  {
+    while read -r oid ref sym; do
+      [[ -z $sym ]] || continue
+      grep -qxF -- "$ref" "$rec/refnames" || printf 'delete %s\n' "$ref"
+    done < <(git -C base for-each-ref --format='%(objectname) %(refname) %(symref)')
+    while read -r oid ref sym; do
+      [[ -z $sym ]] || continue
+      [[ $(git -C base rev-parse -q --verify "$ref" 2>/dev/null) == "$oid" ]] || printf 'update %s %s\n' "$ref" "$oid"
+    done < "$rec/refs"
+  } > "$rec/refs.todo" || return 0
+  if [[ -s $rec/refs.todo ]]; then git -C base update-ref --stdin < "$rec/refs.todo" || return 0; fi
+  rm -f -- "$gd/FETCH_HEAD" && rm -rf -- "$gd/logs/refs/oma" "$gd/logs/refs/remotes" || return 0
+  # shallow: replaced whole (a truncated shallow file reads as "not shallow": walks from HEAD then fail)
+  if [[ -f $rec/shallow ]]; then
+    cp -p -- "$rec/shallow" "$gd/shallow.oma-tmp" && mv -f -- "$gd/shallow.oma-tmp" "$gd/shallow" ||
+      { rm -f -- "$gd/shallow.oma-tmp"; return 0; }
+  else
+    rm -f -- "$gd/shallow" || return 0
+  fi
   while IFS= read -r f; do
     name=${f##*/}
     # packs: whole pack-<hash>.* sets only (never a tmp_pack_* or tmp_idx_* that some other git may be writing)
