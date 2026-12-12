@@ -102,6 +102,8 @@ REFS_FAIL="fatal error in commit_refs"
 # (1 Dec 11:12-11:36: a group push hung ~20 min, every slot timed out, then the push landed). Bounded here; a timed-out
 # push is treated like a lost answer: confirmed against live main, else retried or handed back.
 PUSH_TIMEOUT=150 FETCH_TIMEOUT=90
+# (the push limit follows tools/merger_spacing.sh: MERGER_PUSH_KILL, so writer_transport's kill and this one agree)
+if declare -F merger_push_kill >/dev/null; then PUSH_TIMEOUT=$(merger_push_kill); fi
 refs_landed() {  # $1: the commit just pushed. True when main is exactly that commit now.
   local live
   live=$(timeout 15 $G ls-remote --refs origin refs/heads/main 2>/dev/null | cut -f1) || return 1
@@ -131,15 +133,31 @@ shared_push_landed() {
     last_observed_main=$(shared_group_main) || { last_observed_main=""; continue; }
     [[ $last_observed_main != "$TIP" ]] || return 0
     [[ $last_observed_main == "$MAIN" ]] && continue
-    if [[ ${MERGER_LANDED_ANCESTOR:-1} == 1 && $last_observed_main =~ ^[0-9a-f]{40}$ ]] &&
-       timeout -k 2 30 $G fetch -q --no-tags origin "+refs/heads/main:refs/oma/landed-check" 2>/dev/null &&
-       $G rev-list --first-parent --max-count=200 refs/oma/landed-check 2>/dev/null | grep -qxF "$TIP"; then
-      $G update-ref -d refs/oma/landed-check 2>/dev/null || :
-      return 0
+    if [[ ${MERGER_LANDED_ANCESTOR:-1} == 1 && $last_observed_main =~ ^[0-9a-f]{40}$ ]]; then
+      landed_in_main; case $? in
+        0) return 0 ;;
+        1) return 1 ;;   # (main read and the tip not in its last 200: not landed; no more probes under the main lock)
+      esac
     fi
-    $G update-ref -d refs/oma/landed-check 2>/dev/null || :
   done
   return 1
+}
+# The tip in main's last 200 first-parent commits: commits only (no trees, no blobs), into a bare repo of its own (never
+# the slot's shallow checkout, which a fetch could deepen toward the root), removed after. Bounded (30 s).
+landed_in_main() {  # 0 landed, 1 not (main read: the tip not in its last 200), 2 main not readable now
+  local d fp url hk hv rc=2
+  url=$($G remote get-url origin 2>/dev/null) || return 2
+  # (the checkout's own auth header, as actions/checkout set it: exported in a subshell, never in an argument)
+  read -r hk hv < <($G config --get-regexp '^http\..*\.extraheader$' 2>/dev/null | head -1) || :
+  d=$(mktemp -d "${RUNNER_TEMP:-/tmp}/oma-landed.XXXXXX") || return 2
+  if git init -q --bare "$d" 2>/dev/null &&
+     ( if [[ -n ${hk:-} ]]; then export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=$hk GIT_CONFIG_VALUE_0=$hv; fi
+       timeout -k 2 30 git -C "$d" fetch -q --no-tags --filter=tree:0 --depth=200 "$url" "+refs/heads/main:refs/heads/main" ) 2>/dev/null &&
+     fp=$(git -C "$d" rev-list --first-parent --max-count=200 refs/heads/main 2>/dev/null); then
+    rc=1; grep -qxF "$TIP" <<< "$fp" && rc=0
+  fi
+  rm -rf "$d"
+  return "$rc"
 }
 
 # The one-by-one merge (v1), used when the group commit hands a request back.

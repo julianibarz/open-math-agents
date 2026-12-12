@@ -26,11 +26,19 @@ writer_gap_remaining() {
   if [[ -f $clock.ordinary ]] && ordinary_group_clock_enabled "$now" &&
       read -r started ended extra < "$clock.ordinary" &&
       [[ -z $extra && $started =~ ^[1-9][0-9]{9}$ && $ended == "$last" ]] &&
-      (( started <= last && last <= now && last - started <= 90 )); then
+      (( started <= last && last <= now && last - started <= $(merger_push_kill) )); then
     due=$((started + gap))
     (( due >= last + 91 )) || due=$((last + 91))
   fi
   echo "$((due - now))"
+}
+
+# The merger's push time limit in seconds (MERGER_PUSH_KILL: 60-300, default 150; 90 before 12 Dec): writer_transport's
+# kill, git_merge.sh's own push timeout, and how long a push may take and still start the next turn's clock.
+merger_push_kill() {
+  local k=${MERGER_PUSH_KILL:-150}
+  [[ $k =~ ^[1-9][0-9]{1,2}$ ]] && (( k >= 60 && k <= 300 )) || k=150
+  echo "$k"
 }
 
 writer_pacing_ready() {
@@ -61,9 +69,7 @@ writer_transport() {
   # The push's time limit (MERGER_PUSH_KILL, 150 s; 90 before 12 Dec) and the quiet time stamped while it runs (10 s more).
   # 12 Dec 17:22-17:42Z: group pushes took 84 s and 94 s against the 90 s kill, and a push cut there that landed late, or
   # under a lane's push, sent its whole group back to review (git_merge.sh shared_push_landed: 37 at 17:40:15Z).
-  local kill=${MERGER_PUSH_KILL:-150}
-  [[ $kill =~ ^[0-9]{2,3}$ ]] && (( 10#$kill >= 60 && 10#$kill <= 300 )) || kill=150
-  kill=$(( 10#$kill ))
+  local kill; kill=$(merger_push_kill)
   # Remember the previous end (and the previous ordinary start record) so a
   # caller that sees a definite client-side refusal (writer_clock_restore)
   # can give back the window it never used.
