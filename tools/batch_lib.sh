@@ -29,6 +29,7 @@
 build_open_paths() {
   local queue=$1 out=$2 nums=() refs=() n a c mb sha ref chunk=() deadline left rc kept files diff_deadline i t step order
   local -A unread=()
+  local t0_map=$(date +%s)
   [[ -r $queue ]] || { echo "open batches map: the list $queue cannot be read" >&2; return 1; }
   : > "$out" && : > "$out.missing" && : > "$out.nohead" && rm -f "$out.partial" ||
     { echo "open batches map: cannot write $out" >&2; return 1; }
@@ -93,12 +94,25 @@ build_open_paths() {
   local GIT_NO_LAZY_FETCH=1; export GIT_NO_LAZY_FETCH
   # fetch what this checkout does not have yet, 50 heads at a time, while the budget lasts (a head whose files are kept
   # needs no fetch: its entry is read below)
+  # which heads this checkout already has: one git cat-file for all of them (was one git per head: ~4,000-8,000 runs
+  # a pass), and their refs in one update-ref. A head whose check fails is fetched below, as before.
+  local -A here=() head_of=()
+  local t_start=$(date +%s) t_fetch t_read
+  while read -r sha ref; do [[ $sha =~ ^[0-9a-f]{40}$ ]] && { n=${ref#refs/pull/}; n=${n%/head}; head_of[$n]=$sha; }; done < "$out.heads"
+  awk '$1 ~ /^[0-9a-f]{40}$/ { print $1 }' "$out.heads" | sort -u |
+    GIT_NO_LAZY_FETCH=1 timeout 120 git -C "$WS" cat-file --batch-check='%(objectname) %(objecttype)' 2>/dev/null > "$out.here" || : > "$out.here"
+  while read -r sha t; do [[ $t == commit ]] && here[$sha]=1; done < "$out.here"
+  rm -f "$out.here"
   while read -r sha ref; do
     n=${ref#refs/pull/}; n=${n%/head}
     [[ -n ${good[$sha]:-} ]] && continue
+    [[ -n ${here[$sha]:-} ]] && printf 'update refs/batch/open/%s %s\n' "$n" "$sha"
+  done < "$out.heads" | git -C "$WS" update-ref --stdin 2>/dev/null || true
+  while read -r sha ref; do
+    n=${ref#refs/pull/}; n=${n%/head}
+    [[ -n ${good[$sha]:-} || -n ${here[$sha]:-} ]] && continue
     # GIT_NO_LAZY_FETCH: $WS is a partial clone, where a missing object makes git fetch it from origin one by one, with
     # no time limit (37 silent minutes on 1 Dec, ~950 heads); a head not here is fetched below, in chunks, under the budget
-    if GIT_NO_LAZY_FETCH=1 git -C "$WS" cat-file -e "$sha^{commit}" 2>/dev/null; then git -C "$WS" update-ref "refs/batch/open/$n" "$sha"; continue; fi
     chunk+=("+$ref:refs/batch/open/$n")
     if (( ${#chunk[@]} >= 50 )); then
       left=$(( deadline - $(date +%s) )); (( left > 10 )) || { : > "$out.partial"; break; }
@@ -111,15 +125,20 @@ build_open_paths() {
     if (( left > 10 )); then timeout "$left" git -C "$WS" fetch -q --no-tags origin "${chunk[@]}" 2>/dev/null || : > "$out.partial"
     else : > "$out.partial"; fi
   fi
-  local used=0 fresh=0
+  local used=0 fresh=0 line
+  t_fetch=$(date +%s)
   diff_deadline=$(( $(date +%s) + ${BATCH_MAP_DIFF_SECONDS:-600} ))
   while read -r n a c; do
     [[ $n =~ ^[1-9][0-9]*$ ]] || continue
     if [[ -n ${unread[$n]:-} ]]; then echo "$n" >> "$out.missing"; continue; fi   # its head could not be listed
-    sha=$(awk -v r="refs/pull/$n/head" '$2 == r { print $1; exit }' "$out.heads")
+    sha=${head_of[$n]:-}   # (looked up in memory: was one awk over every head per batch)
     if [[ -z $sha ]]; then echo "$n" >> "$out.nohead"; continue; fi   # no head on GitHub: it cannot land
     if [[ -n ${good[$sha]:-} ]]; then   # read before (this job or an earlier one) and still right: its files, as then
-      awk -v n="$n" -v a="$a" -v c="${c:-}" 'FNR > 2 && $0 != "oma-open-map end" { print $0 "\t" n "\t" a "\t" c }' "$kept/$sha" >> "$out" || return 1
+      # (read here, no process per batch: _open_map_valid found the entry whole, its paths lines 3 to the end line)
+      { read -r _ && read -r _ && while IFS= read -r line; do
+          [[ $line == "oma-open-map end" ]] && break
+          printf '%s\t%s\t%s\t%s\n' "$line" "$n" "$a" "${c:-}"
+        done; } < "$kept/$sha" >> "$out" || return 1
       used=$(( used + 1 )); continue
     fi
     if (( $(date +%s) > diff_deadline )); then echo "$n" >> "$out.missing"; : > "$out.partial"; continue; fi   # out of time: not covered
@@ -138,7 +157,8 @@ build_open_paths() {
     _open_map_entry "$kept" "$sha" "$mb" "$files" && fresh=$(( fresh + 1 ))
     [[ -z $files ]] || awk -v n="$n" -v a="$a" -v c="${c:-}" 'NF { print $0 "\t" n "\t" a "\t" c }' <<< "$files" >> "$out" || return 1
   done < "$order"
-  echo "open batches map: $used heads from the kept file lists, $fresh read now" >&2
+  t_read=$(date +%s)
+  echo "open batches map: $used heads from the kept file lists, $fresh read now (heads listed and checked $(( t_start - t0_map ))s, fetched $(( t_fetch - t_start ))s, read $(( t_read - t_fetch ))s)" >&2
   [[ -s $out.missing ]] && echo "open batches with a head not in the map this pass (not fetched in time): $(wc -l < "$out.missing")" >&2
   [[ -s $out.nohead ]] && echo "open batches with no head on GitHub, or a head sharing no history with main (cannot land, not mapped): $(wc -l < "$out.nohead")" >&2
   unset GIT_NO_LAZY_FETCH
