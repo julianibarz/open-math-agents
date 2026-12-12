@@ -26,4 +26,9 @@ n=$(grep -cE 'yield_waits:-0\} < 90 \)\) && land_yield_capped' "$bp"); (( n == 4
 n=$(grep -c 'land_yield_stamp' "$bp"); (( n == 4 )) || fail "batch_pr.sh: $n of 4 waits stamp the start"
 n=$(grep -c 'land_yield_t0=0' "$bp"); (( n == 2 )) || fail "batch_pr.sh: $n of 2 landings start their own cap"
 grep -q "BATCH_LAND_YIELD_CAP: \${{ vars.BATCH_LAND_YIELD_CAP || '600' }}" "$here/.github/workflows/batch-pr.yml" || fail "batch-pr.yml: the variable is not passed"
+for v in "BATCH_GROUP_MAX: \${{ vars.BATCH_GROUP_MAX || '8' }}" "BATCH_GROUP_WAIT: \${{ vars.BATCH_GROUP_WAIT || '300' }}"; do
+  grep -qF "$v" "$here/.github/workflows/batch-pr.yml" || fail "batch-pr.yml: not passed: $v"
+done
+# a junk cap falls back to 600, not to 0 (no cap): 5 s after the first wait it is not capped, 700 s after it is
+land_yield_t0=$(( $(date +%s) - 700 )); BATCH_LAND_YIELD_CAP=x land_yield_capped && fail "junk cap: not the default 600 (700 s)"
 if (( FAILS == 0 )); then echo "batch land yield: all checks passed"; else echo "batch land yield: $FAILS FAILED"; exit 1; fi
