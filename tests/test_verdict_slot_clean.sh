@@ -92,6 +92,18 @@ awk 'NR > 1 {print p} {p = $0}' "$gd/oma-slot-objects/list" > "$t/cut" && cp "$t
 slot_clean; [[ -s $gd/oma-slot-objects/list && $(count) == "$n" ]] || fail "record not taken again"
 slot_clean >/dev/null; [[ $(count) == "$n" ]] || fail "objects recorded after a cut record must stay"
 
+# 4b: a git that outlived its review (still in the slot) or a fresh lock: no cleanup this time
+base4=$n; commit 8; review; n=$(count)
+( cd "$t/base_1" && exec sleep 30 ) & sp=$!
+sleep 0.3; out=$(slot_clean); kill "$sp" 2>/dev/null; wait "$sp" 2>/dev/null || :
+[[ $out == *"still in the slot"* && $(count) == "$n" ]] || fail "cleaned while a process was in the slot: $out"
+( exec -a "git --git-dir=$t/base_1/.git fetch" sleep 30 ) & sp=$!
+sleep 0.3; out=$(slot_clean); kill "$sp" 2>/dev/null; wait "$sp" 2>/dev/null || :
+[[ $out == *"still in the slot"* && $(count) == "$n" ]] || fail "cleaned while a process named the slot: $out"
+: > "$gd/shallow.lock"; out=$(slot_clean); rm -f "$gd/shallow.lock"
+[[ $out == *"lock"* && $(count) == "$n" ]] || fail "cleaned under a lock: $out"
+out=$(slot_clean); [[ $out == "slot clean: "*MB && $(count) == "$base4" ]] || fail "no clean once free: $out ($(count))"
+
 # 5: after a refresh (rsync --delete from base) the record is gone and taken again
 if command -v rsync >/dev/null; then
   rsync -a --delete "$t/base/" "$t/base_1/"

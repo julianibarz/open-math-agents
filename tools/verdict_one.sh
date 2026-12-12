@@ -354,14 +354,29 @@ slot_clean() {
     return 0
   fi
   [[ $(tail -n 1 "$rec/list") == end && -f $rec/refs ]] || { rm -rf -- "$rec"; return 0; }   # a cut record: take it again
+  # A git that outlived the previous review here (an inner timeout's fetch or push survives the worker's outer
+  # timeout: each GNU timeout is its own process group) may still be writing refs or reading objects: leave the
+  # slot alone this time. Busy = a live process working in it or naming it, or a lock/temporary pack under 20 min old.
+  local top=${gd%/.git} pid cwd
+  if [[ -n $(find "$gd" -maxdepth 4 \( -name '*.lock' -o -name 'tmp_pack_*' -o -name 'tmp_idx_*' \) -mmin -20 -print -quit 2>/dev/null) ]]; then
+    echo "slot clean: skipped (lock or temporary pack)"; return 0
+  fi
+  for pid in /proc/[0-9]*; do
+    pid=${pid#/proc/}; [[ $pid != "$$" && $pid != "$BASHPID" ]] || continue
+    cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null) || continue
+    if [[ $cwd == "$top" || $cwd == "$top"/* ]] || tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qF -- "$top/"; then
+      echo "slot clean: skipped (pid $pid still in the slot)"; return 0
+    fi
+  done
   git -C base reset -q -- statements reductions data content/proposals 2>/dev/null || return 0
   # refs: every ref that is not on the record goes, every recorded one gets its recorded value (symbolic refs are left)
-  awk 'NF == 2 {print $2}' "$rec/refs" > "$rec/refnames" || return 0
+  awk 'NF == 2 {print $2}' "$rec/refs" > "$rec/refnames" &&
+    git -C base for-each-ref --format='%(objectname) %(refname) %(symref)' > "$rec/refs.now" || return 0
   {
     while read -r oid ref sym; do
       [[ -z $sym ]] || continue
       grep -qxF -- "$ref" "$rec/refnames" || printf 'delete %s\n' "$ref"
-    done < <(git -C base for-each-ref --format='%(objectname) %(refname) %(symref)')
+    done < "$rec/refs.now"
     while read -r oid ref sym; do
       [[ -z $sym ]] || continue
       [[ $(git -C base rev-parse -q --verify "$ref" 2>/dev/null) == "$oid" ]] || printf 'update %s %s\n' "$ref" "$oid"
