@@ -117,7 +117,7 @@ fi
 : > "$gd/shallow.lock"; : > "$gd/index.lock"; mkdir -p "$gd/refs/oma/review"; : > "$gd/refs/oma/review/head.lock"
 head -c 4096 /dev/urandom > "$gd/objects/pack/tmp_pack_Ab12Cd"; mkdir -p "$gd/objects/ab"; : > "$gd/objects/ab/tmp_obj_Xy"
 out=$(slot_clean)
-[[ $out == "slot clean: "*", 5 leftover lock/tmp" && $(count) == "$base4" ]] || fail "leftovers not cleared: $out ($(count))"
+[[ $out == "slot clean: "*", 5 leftover lock/tmp ("*"s)" && $out == *"lock:"* && $(count) == "$base4" ]] || fail "leftovers not cleared: $out ($(count))"
 [[ -z $(find "$gd" \( -name '*.lock' -o -name 'tmp_*' \) ! -path "*/oma-slot-objects/*") ]] || fail "leftover kept"
 git -C base fsck --no-progress --connectivity-only || fail "fsck after leftover clean"
 commit 10; review; n=$(count)

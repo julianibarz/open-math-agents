@@ -407,8 +407,12 @@ PY
   # Nobody else is in the slot, so every lock and temporary object file left in it is a leftover of a killed git
   # (head_files' 30 s fetch timeout kills about half of them: 12 Dec 07:30-07:50Z, 47 of 48 cleanups skipped on
   # such files when they still counted as "busy"). Remove them first: a ref lock would fail the ref transaction.
-  local stale=0
+  local stale=0 stale_names="" age
   while IFS= read -r -d '' f; do
+    if (( stale < 3 )); then   # name the first few (path in .git, age), so the vlog shows what killed gits leave
+      age=$(( $(date +%s) - $(stat -c %Y "$f" 2>/dev/null || date +%s) ))
+      stale_names+=" ${f#"$gd"/}:${age}s"
+    fi
     kb=$(( kb + $(stat -c %b "$f" 2>/dev/null || echo 0) / 2 )); rm -f -- "$f" && stale=$((stale + 1))
   done < <(
     find "$gd" -maxdepth 4 -type f \( -name '*.lock' -o -name 'tmp_pack_*' -o -name 'tmp_idx_*' -o -name 'tmp_rev_*' \
@@ -445,7 +449,7 @@ PY
     rm -f -- "$gd/objects/$f" && n=$((n + 1))
   done < <( cd "$gd/objects" && { find pack -maxdepth 1 -type f -name 'pack-*'; find . -mindepth 2 -maxdepth 2 -type f -path './[0-9a-f][0-9a-f]/*'; } |
             LC_ALL=C sort | LC_ALL=C comm -23 - <(sed '$d' "$rec/list") )
-  (( n == 0 && stale == 0 )) || echo "slot clean: $n files, $(( kb / 1024 )) MB, $stale leftover lock/tmp"
+  (( n == 0 && stale == 0 )) || echo "slot clean: $n files, $(( kb / 1024 )) MB, $stale leftover lock/tmp${stale_names:+ (}${stale_names# }${stale_names:+)}"
 }
 head_files() {
   local main
