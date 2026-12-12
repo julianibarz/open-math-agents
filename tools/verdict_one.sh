@@ -356,18 +356,57 @@ slot_clean() {
   [[ $(tail -n 1 "$rec/list") == end && -f $rec/refs ]] || { rm -rf -- "$rec"; return 0; }   # a cut record: take it again
   # A git that outlived the previous review here (an inner timeout's fetch or push survives the worker's outer
   # timeout: each GNU timeout is its own process group) may still be writing refs or reading objects: leave the
-  # slot alone this time. Busy = a live process working in it or naming it, or a lock/temporary pack under 20 min old.
-  local top=${gd%/.git} pid cwd
+  # slot alone this time. Busy = a fresh lock or temporary pack, or a live process, other than this review's own
+  # (its launcher above, its watchdog and children below), that works in the slot, names its .git or this slot's
+  # work_N/base, or has its .git in GIT_DIR/alternates. One scan of /proc; any doubt (no /proc, an error) skips.
   if [[ -n $(find "$gd" -maxdepth 4 \( -name '*.lock' -o -name 'tmp_pack_*' -o -name 'tmp_idx_*' \) -mmin -20 -print -quit 2>/dev/null) ]]; then
     echo "slot clean: skipped (lock or temporary pack)"; return 0
   fi
-  for pid in /proc/[0-9]*; do
-    pid=${pid#/proc/}; [[ $pid != "$$" && $pid != "$BASHPID" ]] || continue
-    cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null) || continue
-    if [[ $cwd == "$top" || $cwd == "$top"/* ]] || tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qF -- "$top/"; then
-      echo "slot clean: skipped (pid $pid still in the slot)"; return 0
-    fi
-  done
+  local busy
+  busy=$(python3 -I - "${gd%/.git}" "$gd" "$$" "${GITHUB_WORKSPACE:-}" 2>/dev/null <<'PY'
+import os, re, sys
+top, gd, me, ws = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+m = re.search(r"/base_([0-9]+)$", top)
+work = os.path.join(os.path.dirname(top), "work_" + m.group(1), "base") if m else None
+ppid = {}
+for d in os.listdir("/proc"):
+    if d.isdigit():
+        try:
+            st = open("/proc/%s/stat" % d).read()
+            ppid[int(d)] = int(st[st.rindex(")") + 2:].split()[1])
+        except (OSError, ValueError):
+            pass
+if not ppid:
+    print("no /proc"); sys.exit(0)
+own, p = set(), me
+while p > 1 and p not in own:          # this review's launcher chain
+    own.add(p); p = ppid.get(p, 0)
+def mine(p):                           # this review's watchdog, its children, this scan
+    seen = set()
+    while p > 1 and p not in seen:
+        if p == me: return True
+        seen.add(p); p = ppid.get(p, 0)
+    return False
+needles = [gd + "/", gd + "\0", top + "\0"] + ([work] if work else [])
+for p in ppid:
+    if p in own or p == os.getpid() or mine(p):
+        continue
+    try:
+        cwd = os.readlink("/proc/%d/cwd" % p)
+    except OSError:
+        continue                       # not ours to read: another user's process
+    if cwd == top or cwd.startswith(top + "/"):
+        print("pid %d works in the slot" % p); sys.exit(0)
+    for f in ("cmdline", "environ"):
+        try:
+            b = open("/proc/%d/%s" % (p, f), "rb").read().decode("utf-8", "replace") + "\0"
+        except OSError:
+            continue
+        if any(n in b for n in needles):
+            print("pid %d names the slot" % p); sys.exit(0)
+PY
+  ) || busy="scan failed"
+  if [[ -n $busy ]]; then echo "slot clean: skipped ($busy)"; return 0; fi
   git -C base reset -q -- statements reductions data content/proposals 2>/dev/null || return 0
   # refs: every ref that is not on the record goes, every recorded one gets its recorded value (symbolic refs are left)
   awk 'NF == 2 {print $2}' "$rec/refs" > "$rec/refnames" &&

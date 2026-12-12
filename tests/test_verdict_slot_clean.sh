@@ -92,17 +92,36 @@ awk 'NR > 1 {print p} {p = $0}' "$gd/oma-slot-objects/list" > "$t/cut" && cp "$t
 slot_clean; [[ -s $gd/oma-slot-objects/list && $(count) == "$n" ]] || fail "record not taken again"
 slot_clean >/dev/null; [[ $(count) == "$n" ]] || fail "objects recorded after a cut record must stay"
 
-# 4b: a git that outlived its review (still in the slot) or a fresh lock: no cleanup this time
+# 4b: a process that outlived its review (works in the slot, names its .git or work_N/base) or a fresh lock: no
+# cleanup this time; this review's own launcher and watchdog (the real shape: timeout ... bash base_N/tools/...) are not
 base4=$n; commit 8; review; n=$(count)
-( cd "$t/base_1" && exec sleep 30 ) & sp=$!
-sleep 0.3; out=$(slot_clean); kill "$sp" 2>/dev/null; wait "$sp" 2>/dev/null || :
-[[ $out == *"still in the slot"* && $(count) == "$n" ]] || fail "cleaned while a process was in the slot: $out"
-( exec -a "git --git-dir=$t/base_1/.git fetch" sleep 30 ) & sp=$!
-sleep 0.3; out=$(slot_clean); kill "$sp" 2>/dev/null; wait "$sp" 2>/dev/null || :
-[[ $out == *"still in the slot"* && $(count) == "$n" ]] || fail "cleaned while a process named the slot: $out"
+if [[ -d /proc/self ]]; then
+  # each process is orphaned (double fork), as a git that outlived the previous review is: not this shell's child
+  orphan() { local dir=$1; shift; ( cd "$dir" && { "$@" python3 -c 'import time; time.sleep(30)' "${A[@]}" & echo $! > "$t/opid"; } ); sleep 0.3; }
+  probe() { out=$(slot_clean); kill "$(cat "$t/opid")" 2>/dev/null || :; }
+  A=(); orphan "$t/base_1" env; probe
+  [[ $out == *"works in the slot"* && $(count) == "$n" ]] || fail "cleaned while a process was in the slot: $out"
+  A=("--git-dir=$gd"); orphan "$t" env; probe
+  [[ $out == *"names the slot"* && $(count) == "$n" ]] || fail "cleaned while --git-dir named it: $out"
+  A=("$t/work_1/base/x"); orphan "$t" env; probe
+  [[ $out == *"names the slot"* && $(count) == "$n" ]] || fail "cleaned while work_1/base named: $out"
+  A=(); orphan "$t" env GIT_DIR="$gd"; probe
+  [[ $out == *"names the slot"* && $(count) == "$n" ]] || fail "cleaned while GIT_DIR named it: $out"
+  A=("$t/work_10/base/x"); orphan "$t" env; probe
+  [[ $out == "slot clean: "*MB ]] || fail "work_10 taken for work_1: $out"
+  commit 9; review; n=$(count)
+fi
 : > "$gd/shallow.lock"; out=$(slot_clean); rm -f "$gd/shallow.lock"
 [[ $out == *"lock"* && $(count) == "$n" ]] || fail "cleaned under a lock: $out"
-out=$(slot_clean); [[ $out == "slot clean: "*MB && $(count) == "$base4" ]] || fail "no clean once free: $out ($(count))"
+# the real launcher: timeout -> bash base_1/tools/... (cmdline names the slot), an armed watchdog subshell forked
+mkdir -p "$t/base_1/tools"; cp "$t/fn.sh" "$t/base_1/tools/fn.sh"
+cat > "$t/base_1/tools/launch.sh" <<'L'
+source "$(dirname "${BASH_SOURCE[0]}")/fn.sh"
+( trap 'exit 0' TERM; sleep 30 & wait ) & w=$!
+cd "$1" && slot_clean; kill "$w" 2>/dev/null; wait "$w" 2>/dev/null || :
+L
+out=$(timeout 60 bash "$t/base_1/tools/launch.sh" "$t/work_1")
+[[ $out == "slot clean: "*MB && $(count) == "$base4" ]] || fail "no clean under the real launcher: $out ($(count))"
 
 # 5: after a refresh (rsync --delete from base) the record is gone and taken again
 if command -v rsync >/dev/null; then
