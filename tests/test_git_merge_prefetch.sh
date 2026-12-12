@@ -271,7 +271,14 @@ PYTHON
     [[ $started == "$push_at" && $ended == "$((push_at + 50))" && $(cat "$STATE/oma-last-group-push") == "$ended" ]]
   else
     (( push_at >= DUE ))
-    if [[ $CASE == shared-small-turn ]] && grep -Eq 'ordinary-early=[1-9]' "$STATE/log"; then exit 1; fi
+    if [[ $CASE == shared-small-turn ]]; then
+      # no early turn for a small group, but its one prefetch is kept, and its heads are read live again
+      # at the plain turn before the push (a head prefetched ~140 s earlier may have moved)
+      if grep -Eq 'ordinary-early=[1-9]' "$STATE/log"; then exit 1; fi
+      [[ $(grep -c '^fetch ' "$STATE/events") == 1 ]] && grep -q prefetched "$STATE/log"
+      (( push_at <= DUE + 10 ))
+      [[ $(awk -v d="$DUE" '$1 == "read" && $2 >= d' "$STATE/events" | wc -l) -ge 1 ]]
+    fi
   fi
   if [[ $CASE == shared-prefix* ]]; then
     base=$first; accepted=(1 2 3 4 5)
