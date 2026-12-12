@@ -922,7 +922,7 @@ lead() {
   local TRY REQS R P H F M PID B64 SRC MAIN TIP C TREE CHANGES RES OUT HEADS INDEX_TIP BUILDER N=0 IDX="$PWD/gm_index_lead"
   local stage="$PWD/gm-filtered.git" transfer_note="" complete_objects=0 individual kept reason push_refused
   local handoff_request gap last wait_s refs_retries=0 push_started=0 push_clean=0
-  local refreshed=0 recheck=0 race_retries=0 observed last_observed_main shared_rc reused=0 ordinary_turn=0 prior_wait
+  local refreshed=0 recheck=0 race_retries=0 observed last_observed_main shared_rc reused=0 ordinary_turn=0 early_turn=0 prior_wait
   local paced=${shared_paced:-0} verified_main mode minimum prefix_tried=0
   local -a group_refs alt_prs
   local leader_slot="${PWD##*/work_}" publish_status
@@ -942,8 +942,15 @@ lead() {
       # The dedicated publisher may build while the clock runs. Never sleep
       # across that clock with the sole writer lock held.
       ordinary_turn=1
+      # The early turn (previous push start + gap) is for a full wave only. 12 Dec 05:11-06:15Z: 4 of 11 pushes
+      # took it with 3-24 requests while the slots that the previous push freed were still refilling (full waves
+      # averaged 46), stranding PRs ready 15-90 s later for a whole cycle. A smaller group waits for the plain turn
+      # (previous push end + gap), at most one push duration later. MERGER_EARLY_MIN_GROUP=1 restores the old rule.
       if (( handoff_request )) || group_receipt_mode; then ordinary_turn=0; fi
-      OMA_ORDINARY_GROUP_TURN=$ordinary_turn writer_pacing_ready || return 0
+      early_turn=$ordinary_turn
+      # (a rebuild after a refused push keeps the turn it had: writer_clock_restore gave its window back)
+      (( race_retries || ${#REQS[@]} >= ${MERGER_EARLY_MIN_GROUP:-36} )) || early_turn=0
+      OMA_ORDINARY_GROUP_TURN=$early_turn writer_pacing_ready || return 0
       if (( ! handoff_request )); then
         for R in "${REQS[@]}"; do
           [[ ! -e $Q/req/.rq.$R ]] || { paced=1; recheck=1; break; }
