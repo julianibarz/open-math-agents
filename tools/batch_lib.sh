@@ -137,7 +137,8 @@ build_open_paths() {
       # (read here, no process per batch: _open_map_valid found the entry whole, its paths lines 3 to the end line)
       # (its P path lines exactly, the count in its header, which _open_map_valid checked: a file named "oma-open-map end"
       # is a path like any other; a write that fails fails the map)
-      { read -r _ _ _ _ np && read -r _ && [[ $np =~ ^[0-9]+$ ]] || return 1
+      { read -r _ _ _ _ np && read -r _ && [[ $np =~ ^[0-9]{1,9}$ ]] || return 1
+        np=$(( 10#$np ))   # (decimal, as _open_map_valid's awk reads it: "010" is 10, not octal 8)
         for (( k = 0; k < np; k++ )); do
           IFS= read -r line || return 1
           printf '%s\t%s\t%s\t%s\n' "$line" "$n" "$a" "${c:-}" || return 1

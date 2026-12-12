@@ -23,7 +23,8 @@ claims() {  # $1 SITE_CLAIM_SHARDS (or "-" unset), $2 shard -> the claims per pa
 [[ $(claims "0 3" 3) == 1 && $(claims "0 3" 0) == 1 && $(claims "0 3" 1) == 0 ]] || fail "space-separated numbers: a list"
 [[ $(claims "ALL " 4) == 1 && $(claims " All" 4) == 1 ]] || fail "all, any case, spaces around: every shard"
 [[ $(claims none 0) == 0 && $(claims NONE 3) == 0 ]] || fail "none: no shard claims"
-[[ $(claims "0;1" 3) == 1 && $(claims "shard0" 2) == 1 && $(claims "0,,1" 1) == 1 ]] || fail "a value that is no list: every shard claims (warned), never none"
+[[ $(claims "0;1" 3) == 1 && $(claims "shard0" 2) == 1 && $(claims "0-1" 4) == 1 ]] || fail "a value that is no list: every shard claims (warned), never none"
+[[ $(claims "0,,1" 1) == 1 && $(claims "0,,1" 2) == 0 ]] || fail "doubled commas: still the list 0,1"
 
 # 2. reuse_open_paths
 fn=$(sed -n '/^reuse_open_paths() {/,/^}/p' "$ROOT/tools/site_batch.sh")
@@ -64,7 +65,7 @@ grep -q 'BATCH_OPEN_PATHS_AT=$(date +%s)' "$ROOT/tools/batch_pr.sh" || fail "bat
 G0=$T/g; mkdir -p "$G0"
 ( set -e; cd "$G0"; export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
   git init -q -b main src; cd src; echo a > a; git add a; git commit -qm base
-  git checkout -q -b pr; echo e > "oma-open-map end"; mkdir proofs; echo x > proofs/x.lean; git add -A; git commit -qm pr
+  git checkout -q -b pr; echo e > "oma-open-map end"; mkdir proofs; echo x > proofs/x.lean; for i in 1 2 3 4 5 6 7 8; do echo "$i" > "proofs/p$i.lean"; done; git add -A; git commit -qm pr
   git checkout -q main; cd ..; git clone -q --bare src origin.git; git -C origin.git fetch -q ../src pr:refs/pull/101/head
   git clone -q origin.git ws ) >/dev/null 2>&1 || fail "test repo"
 echo "101 alice 2026-12-01T00:00:00Z" > "$T/q"
@@ -77,6 +78,11 @@ ls "$G0/keep" 2>/dev/null | grep -qE '^[0-9a-f]{40}$' || fail "first read: the h
 mapped "$T/o2" && grep -q '^proofs/x.lean	101	' "$T/o2" && grep -q '^oma-open-map end	101	' "$T/o2" ||
   fail "kept list read back: a file named 'oma-open-map end' stopped the read ($(tr '\n' '|' < "$T/o2"))"
 cmp -s "$T/o1" "$T/o2" || fail "kept list read back differs from the first read"
+# a count written with a leading zero ("010", read as decimal by _open_map_valid) reads all 10 paths, not octal 8
+e=$(ls "$G0/keep" | grep -E '^[0-9a-f]{40}$' | head -1)
+[[ $(head -1 "$G0/keep/$e" | awk '{ print $5 }') == 10 ]] || fail "test entry: 10 paths expected"
+sed -i.bak '1s/ 10$/ 010/' "$G0/keep/$e" && rm -f "$G0/keep/$e.bak"
+mapped "$T/o3" && cmp -s "$T/o1" "$T/o3" || fail "a zero-padded path count (010): $(wc -l < "$T/o3") of 10 paths read"
 if [[ -w /dev/full ]]; then
   mkdir -p "$T/full"; ln -s /dev/full "$T/full/map"
   mapped "$T/full/map" && fail "a write that fails (disk full): the map is not returned as read"
