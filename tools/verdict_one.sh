@@ -780,26 +780,29 @@ case "$VERDICT" in
       tick orderstart
       if ORDER_RESULT=$(python3 -I base/tools/merger_turn.py "$OMA_ORDER_MODE" "$OMA_ORDER_TICKET" "$FPATH"); then
         tick "order$ORDER_RESULT"
-        # Waited behind an earlier review of the same file (12 Dec 13:30-15:24Z: 72 of 87 such reviews then ended
-        # "already on main", ~5 min later, after a group turn): read the file at the LIVE main now (one ls-remote, one
-        # contents read of that exact commit) and decide it here when it is listed there. Any doubt (a read that fails,
-        # a 404, the API budget low, MERGER_POST_ORDER_ON_MAIN=0 or base/.github/merger-post-order-on-main "off"): the
-        # usual path, as before.
-        if [[ $ORDER_RESULT == same && ${MODE:-} == new && -z ${WRITER_ADMISSION:-} && ${MERGER_POST_ORDER_ON_MAIN:-1} == 1 &&
-              $(head -c 3 base/.github/merger-post-order-on-main 2>/dev/null) != off ]] &&
-           post_live=$(timeout -k 1 15 git -C base ls-remote --refs origin refs/heads/main 2>/dev/null | cut -f1) &&
-           [[ $post_live =~ ^[0-9a-f]{40}$ ]] &&
-           post_enc=$(jq -rn --arg p "$FPATH" '$p | split("/") | map(@uri) | join("/")') &&
-           post_path=$(timeout -k 1 20 gh api "repos/$REPO/contents/$post_enc?ref=$post_live" --jq '.type + " " + .path' 2>/dev/null) &&
-           [[ $post_path == "file $FPATH" ]]; then
-          EARLY_ON_MAIN=1; lint_main=$post_live; tick postorderonmain
-          { printf 'none\n' > "$OMA_ORDER_TICKET.path.tmp" && mv -- "$OMA_ORDER_TICKET.path.tmp" "$OMA_ORDER_TICKET.path"; } || true
-        fi
         if [[ "$OMA_ORDER_MODE" != observe && "$ORDER_RESULT" != clear && -n ${GITHUB_WORKSPACE:-} ]]; then
           HOLD="$GITHUB_WORKSPACE/base/tools/merger_hold.txt"
           if [[ -s "$HOLD" ]] && grep -qx "$PR" <(sed 's/#.*//; s/[^0-9]//g' "$HOLD"); then
             touch order_hold.flag; echo "held before merge"; exit 0
           fi
+        fi
+        # Waited behind an earlier review of the same file (12 Dec 13:30-15:24Z: 72 of 87 such reviews then ended
+        # "already on main", ~5 min later, after a group turn): read the file at the LIVE main now (one ls-remote, one
+        # contents read of that exact commit, App token through the gh wrapper) and decide it here when it is listed
+        # there. Any doubt (a read that fails, a 404, budget_low, a durable-writer offer, MERGER_POST_ORDER_ON_MAIN=0 or
+        # the control file $GITHUB_WORKSPACE/base/.github/merger-post-order-on-main saying "off"): the usual path.
+        post_ctl=""; read -r post_ctl 2>/dev/null < "${GITHUB_WORKSPACE:-.}/base/.github/merger-post-order-on-main" || :
+        if [[ $ORDER_RESULT == same && $OMA_ORDER_MODE != observe && ${MODE:-} == new && -z ${WRITER_ADMISSION:-} &&
+              ${MERGER_POST_ORDER_ON_MAIN:-1} == 1 && ${post_ctl,,} != off* && ! -e ${GITHUB_WORKSPACE:-.}/budget_low ]] &&
+           ! [[ ${OMA_DEDICATED_WRITER_STORE:-} == 1 && -n ${GITHUB_WORKSPACE:-} &&
+                ( -e $GITHUB_WORKSPACE/writer-has-claims || -e $GITHUB_WORKSPACE/writer-block-main ) ]] &&
+           post_live=$(timeout -k 1 15 git -C base ls-remote --refs origin refs/heads/main 2>/dev/null | cut -f1) &&
+           [[ $post_live =~ ^[0-9a-f]{40}$ ]] &&
+           post_enc=$(jq -rn --arg p "$FPATH" '$p | split("/") | map(@uri) | join("/")') &&
+           post_path=$(timeout -k 1 20 bash -c 'gh "$@"' _ api "repos/$REPO/contents/$post_enc?ref=$post_live" --jq '.type + " " + .path' 2>/dev/null) &&
+           [[ $post_path == "file $FPATH" ]]; then
+          EARLY_ON_MAIN=1; lint_main=$post_live; tick postorderonmain
+          { printf 'none\n' > "$OMA_ORDER_TICKET.path.tmp" && mv -- "$OMA_ORDER_TICKET.path.tmp" "$OMA_ORDER_TICKET.path"; } || true
         fi
       elif [[ "$OMA_ORDER_MODE" = observe ]]; then tick orderunavailable
       else
