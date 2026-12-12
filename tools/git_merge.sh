@@ -119,13 +119,25 @@ shared_group_main() {
 }
 
 # GitHub can expose the new main several seconds after a lost push reply.
-# All probes are reads. Only the exact tip proves every member of this chain.
+# All probes are reads. The exact tip proves every member of this chain; so does
+# a main that has the tip in its first-parent history (a [site]/[batch] landing
+# pushed on top of it within these seconds: 12 Dec 17:40:15Z, 37 members of a
+# landed group sent back to review). That main is fetched into a ref of its own
+# (bounded); not readable in time: not proven, as before.
 shared_push_landed() {
   local delay
   for delay in 0 4 8; do
     (( delay == 0 )) || sleep "$delay"
     last_observed_main=$(shared_group_main) || { last_observed_main=""; continue; }
     [[ $last_observed_main != "$TIP" ]] || return 0
+    [[ $last_observed_main == "$MAIN" ]] && continue
+    if [[ ${MERGER_LANDED_ANCESTOR:-1} == 1 && $last_observed_main =~ ^[0-9a-f]{40}$ ]] &&
+       timeout -k 2 30 $G fetch -q --no-tags origin "+refs/heads/main:refs/oma/landed-check" 2>/dev/null &&
+       $G rev-list --first-parent --max-count=200 refs/oma/landed-check 2>/dev/null | grep -qxF "$TIP"; then
+      $G update-ref -d refs/oma/landed-check 2>/dev/null || :
+      return 0
+    fi
+    $G update-ref -d refs/oma/landed-check 2>/dev/null || :
   done
   return 1
 }

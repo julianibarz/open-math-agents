@@ -58,14 +58,20 @@ writer_transport() {
   fi
   [[ -z $ord_extra && $ord_started =~ ^[0-9]+$ && $ord_ended =~ ^[0-9]+$ ]] || ord_started= ord_ended=
   now=$(date +%s) || return 75
+  # The push's time limit (MERGER_PUSH_KILL, 150 s; 90 before 12 Dec) and the quiet time stamped while it runs (10 s more).
+  # 12 Dec 17:22-17:42Z: group pushes took 84 s and 94 s against the 90 s kill, and a push cut there that landed late, or
+  # under a lane's push, sent its whole group back to review (git_merge.sh shared_push_landed: 37 at 17:40:15Z).
+  local kill=${MERGER_PUSH_KILL:-150}
+  [[ $kill =~ ^[0-9]{2,3}$ ]] && (( 10#$kill >= 60 && 10#$kill <= 300 )) || kill=150
+  kill=$(( 10#$kill ))
   # Remember the previous end (and the previous ordinary start record) so a
   # caller that sees a definite client-side refusal (writer_clock_restore)
   # can give back the window it never used.
   if [[ $before =~ ^[0-9]+$ ]]; then
-    printf '%s %s%s\n' "$before" "$((now + 100))" "${ord_started:+ $ord_started $ord_ended}" > "$clock.before" || :
+    printf '%s %s%s\n' "$before" "$((now + kill + 10))" "${ord_started:+ $ord_started $ord_ended}" > "$clock.before" || :
   else rm -f "$clock.before"; fi
-  printf '%s\n' "$((now + 100))" > "$clock" || return 75
-  timeout -k 3 90 "$@" || rc=$?
+  printf '%s\n' "$((now + kill + 10))" > "$clock" || return 75
+  timeout -k 3 "$kill" "$@" || rc=$?
   # API 5xx responses can be ambiguous. Keep the conservative deadline on
   # failure, including if the shell is interrupted while transport is open.
   (( rc == 0 )) || return "$rc"
