@@ -125,7 +125,7 @@ build_open_paths() {
     if (( left > 10 )); then timeout "$left" git -C "$WS" fetch -q --no-tags origin "${chunk[@]}" 2>/dev/null || : > "$out.partial"
     else : > "$out.partial"; fi
   fi
-  local used=0 fresh=0 line
+  local used=0 fresh=0 line np k
   t_fetch=$(date +%s)
   diff_deadline=$(( $(date +%s) + ${BATCH_MAP_DIFF_SECONDS:-600} ))
   while read -r n a c; do
@@ -135,9 +135,12 @@ build_open_paths() {
     if [[ -z $sha ]]; then echo "$n" >> "$out.nohead"; continue; fi   # no head on GitHub: it cannot land
     if [[ -n ${good[$sha]:-} ]]; then   # read before (this job or an earlier one) and still right: its files, as then
       # (read here, no process per batch: _open_map_valid found the entry whole, its paths lines 3 to the end line)
-      { read -r _ && read -r _ && while IFS= read -r line; do
-          [[ $line == "oma-open-map end" ]] && break
-          printf '%s\t%s\t%s\t%s\n' "$line" "$n" "$a" "${c:-}"
+      # (its P path lines exactly, the count in its header, which _open_map_valid checked: a file named "oma-open-map end"
+      # is a path like any other; a write that fails fails the map)
+      { read -r _ _ _ _ np && read -r _ && [[ $np =~ ^[0-9]+$ ]] || return 1
+        for (( k = 0; k < np; k++ )); do
+          IFS= read -r line || return 1
+          printf '%s\t%s\t%s\t%s\n' "$line" "$n" "$a" "${c:-}" || return 1
         done; } < "$kept/$sha" >> "$out" || return 1
       used=$(( used + 1 )); continue
     fi

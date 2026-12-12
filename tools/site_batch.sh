@@ -1475,11 +1475,12 @@ open_listed() {
 for (( i = 0; i < N; i++ )); do [[ -n ${VERDICT[$i]} ]] || printf '%s\n' "${PATHS[$i]}"; done | sort -u > "$BC/needed-paths"
 # The loop's own map of this pass (tools/batch_pr.sh: BATCH_OPEN_PATHS, built from the same list, SITE_OPEN_QUEUE, at
 # BATCH_OPEN_PATHS_AT) is used as it is when it is whole (no .partial: every head read) and at most SITE_MAP_REUSE_SECONDS
-# (1800; 0: never) old: built again here it read the same heads a second time (12 Dec: ~7.7 minutes a claim on the
-# shards). A partial map is built again, as before, with this claim's batches first.
+# old (default 0: never, built again here as before). Off by default: the loop's map does not see a head pushed again
+# since it was read (a file added to an earlier open batch), which a map built here would. A partial map is always built
+# again, with this claim's batches first.
 reuse_open_paths() {
-  local max=${SITE_MAP_REUSE_SECONDS:-1800} m=${BATCH_OPEN_PATHS:-} at=${BATCH_OPEN_PATHS_AT:-0} x
-  [[ $max =~ ^[0-9]{1,6}$ ]] || max=1800
+  local max=${SITE_MAP_REUSE_SECONDS:-0} m=${BATCH_OPEN_PATHS:-} at=${BATCH_OPEN_PATHS_AT:-0} x
+  [[ $max =~ ^[0-9]{1,6}$ ]] || max=0
   (( 10#$max > 0 )) && (( OPEN_FROM_LOOP )) && [[ $at =~ ^[0-9]+$ && -n $m && $m != unavailable ]] || return 1
   (( at > 0 && $(date +%s) - at <= 10#$max && at <= $(date +%s) + 60 )) || return 1
   [[ -f $m && -r $m && -f $m.missing && -f $m.nohead && ! -e $m.partial ]] || return 1
