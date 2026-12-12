@@ -325,6 +325,49 @@ main_graph() {  # $1: a commit of main. Afterwards the shared commits-only graph
         --depth "${HEAD_GRAPH_DEPTH:-20000}" origin "+$1:refs/graph/main"
   ) 9> "$HEAD_GRAPH.lock"
 }
+# Per-review fetches (head_files, the merge ref, the lint and landed reads of main below) write their objects into
+# this slot's repository, and nothing collects them before the slot's next refresh: 12 Dec 03:38Z, 48 slots held
+# 11.2 GB of such private packs and 2.6 GB of loose objects (disk_diag), the review disk fell ~260 MB/min. Every one
+# of these fetches is shallow and lands under refs/oma/review/*, FETCH_HEAD, the index (lint checkout) and .git/shallow
+# only. So, before this review's first fetch, drop what the previous review in this slot added: the first review
+# after a slot copy records its packs, loose objects and shallow file; each later one puts the index paths it may
+# have moved back to HEAD, drops the review refs and FETCH_HEAD, restores the shallow file and deletes every pack and
+# loose object that is not on that list. No reachability walk (seconds of CPU per review); the slot's own refs, HEAD
+# and index point only into recorded objects. A refresh (rsync --delete) removes the record, so it is taken again.
+# MERGER_SLOT_CLEAN=0 turns it off.
+slot_clean() {
+  [[ ${MERGER_SLOT_CLEAN:-1} != 0 ]] || return 0
+  local gd rec n=0 kb=0 f name
+  gd=$(git -C base rev-parse --absolute-git-dir 2>/dev/null) && [[ -d $gd/objects/pack ]] || return 0
+  rec=$gd/oma-slot-objects
+  [[ ! -e $gd/gc.pid ]] || return 0   # a repack in progress here may be moving recorded objects into a new pack
+  if [[ ! -s $rec/list ]]; then
+    # never let git repack this slot behind the record's back (actions/checkout sets 0; the slot copies that config)
+    [[ $(git -C base config --get gc.auto 2>/dev/null) == 0 ]] || git -C base config gc.auto 0 || return 0
+    [[ $(git -C base config --get maintenance.auto 2>/dev/null) == false ]] || git -C base config maintenance.auto false || return 0
+    rm -rf -- "$rec" && mkdir -p "$rec" || return 0
+    if [[ -f $gd/shallow ]]; then cp -p -- "$gd/shallow" "$rec/shallow" || { rm -rf -- "$rec"; return 0; }; fi
+    ( cd "$gd/objects" && { find pack -maxdepth 1 -type f -name 'pack-*'; find . -mindepth 2 -maxdepth 2 -type f -path './[0-9a-f][0-9a-f]/*'; } ) |
+      LC_ALL=C sort > "$rec/list.new" && echo end >> "$rec/list.new" && mv -- "$rec/list.new" "$rec/list" || rm -rf -- "$rec"
+    return 0
+  fi
+  [[ $(tail -n 1 "$rec/list") == end ]] || { rm -rf -- "$rec"; return 0; }   # a cut record: take it again next time
+  git -C base reset -q -- statements reductions data content/proposals 2>/dev/null || return 0
+  git -C base update-ref -d refs/oma/review/head 2>/dev/null || :
+  git -C base update-ref -d refs/oma/review/main 2>/dev/null || :
+  rm -f -- "$gd/FETCH_HEAD"
+  if [[ -f $rec/shallow ]]; then cp -p -- "$rec/shallow" "$gd/shallow" || return 0; else rm -f -- "$gd/shallow"; fi
+  while IFS= read -r f; do
+    name=${f##*/}
+    # packs: whole pack-<hash>.* sets only (never a tmp_pack_* or tmp_idx_* that some other git may be writing)
+    [[ $f == pack/pack-* || $f =~ ^\./[0-9a-f]{2}/[0-9a-f]{38,62}$ ]] || continue
+    [[ $f == pack/* && ! $name =~ ^pack-[0-9a-f]{40,64}\.(pack|idx|rev|bitmap|keep|promisor|mtimes)$ ]] && continue
+    kb=$(( kb + $(stat -c %b "$gd/objects/$f" 2>/dev/null || echo 0) / 2 ))
+    rm -f -- "$gd/objects/$f" && n=$((n + 1))
+  done < <( cd "$gd/objects" && { find pack -maxdepth 1 -type f -name 'pack-*'; find . -mindepth 2 -maxdepth 2 -type f -path './[0-9a-f][0-9a-f]/*'; } |
+            LC_ALL=C sort | LC_ALL=C comm -23 - <(sed '$d' "$rec/list") )
+  (( n == 0 )) || echo "slot clean: $n files, $(( kb / 1024 )) MB"
+}
 head_files() {
   local main
   [[ -r ${GITHUB_WORKSPACE:-}/base/.github/batch-head-routes ]] || return 1
@@ -337,6 +380,7 @@ head_files() {
   GIT_NO_LAZY_FETCH=1 python3 -I base/tools/batch_heads.py files base "$HEAD_GRAPH" "$main" "$PR" "$HEAD_SHA" > head-files.json || return 1
   mv head-files.json files.json && echo "$main" > mergebase.txt
 }
+slot_clean || :
 GITREF=0
 if head_files; then
   tick headref; GITREF=1
