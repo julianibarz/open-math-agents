@@ -600,6 +600,18 @@ request_can_wait() {  # $1: request name, "<epoch ns>.<pr>.<pid>[.handoff]"
   [[ $born =~ ^[1-9][0-9]{9}$ && ${gap:-} =~ ^[0-9]+$ && ! -e "$Q/req/.rq.$1" ]] &&
     (( now - born + 90 + 10#$gap + FETCH_TIMEOUT + PUSH_TIMEOUT + 30 + 120 < 1200 ))
 }
+# Writer spacing: can request $1 wait for the next paced turn? The same budget as request_can_wait, with the gap still
+# to run on the shared clock (and a reserved next turn, as retry_shared_group reads them).
+alone_can_wait() {
+  local gap now reserved
+  now=$(date +%s) && gap=$(writer_gap_remaining "$now") && [[ $gap =~ ^-?[0-9]+$ ]] || return 1
+  (( gap > 0 )) || gap=0
+  if [[ -e $GITHUB_WORKSPACE/writer-next-push ]]; then
+    read -r reserved < "$GITHUB_WORKSPACE/writer-next-push" && [[ $reserved =~ ^[0-9]{1,10}$ ]] || return 1
+    (( reserved - now <= gap )) || gap=$((reserved - now))
+  fi
+  request_can_wait "$1"
+}
 # True while a request handed back alone may still need the main lock: its result is unread, or its worker (alive,
 # the pid in its name) marked that it went to merge_alone.
 alone_pending() {
@@ -1107,6 +1119,15 @@ lead() {
     while IFS=$'\t' read -r R S X; do
       if (( push_refused == 2 )) && [[ $S == OK ]]; then : > "$Q/req/.rq.$R"; kept=$((kept + 1)); continue; fi
       if (( push_refused )) && [[ $S == OK ]]; then S=ALONE; X=-; fi
+      # Writer spacing: a request this leader could not build (its head not read in time, git_merge.sh build_group) is
+      # kept for the next paced group, once (.rq) and only while it can still wait (request_can_wait), instead of going
+      # alone: merge_alone right after this group's push only meets the writer cooldown (exit 3), and the review is then
+      # done again from the start. 11 Dec 00:13: a 170 s fetch, "4 merges ... requests=49", 45 x "writer cooldown".
+      # MERGER_ALONE_REQUEUE=0: as before.
+      if (( ! push_refused && ! handoff_request )) && [[ $S == ALONE && ${OMA_WRITER_SPACING:-} == 1 &&
+          ${MERGER_ALONE_REQUEUE:-1} != 0 ]] && alone_can_wait "$R"; then
+        : > "$Q/req/.rq.$R"; kept=$((kept + 1)); continue
+      fi
       [[ $S != ALONE ]] || individual=$((individual + 1))
       if [[ $S == OK && $transfer_note == *journal* ]]; then S=JOURNALED; fi
       printf '%s\t%s\n' "$S" "$X" > "$Q/res/.$R"; mv "$Q/res/.$R" "$Q/res/$R"; rm -f "$Q/req/$R"
