@@ -358,14 +358,14 @@ slot_clean() {
   # timeout: each GNU timeout is its own process group) may still be writing refs or reading objects: leave the
   # slot alone this time. Busy = a fresh lock or temporary pack, or a live process, other than this review's own
   # (its launcher above, its watchdog and children below), that works in the slot, names its .git or this slot's
-  # work_N/base, or has its .git in GIT_DIR/alternates. One scan of /proc; any doubt (no /proc, an error) skips.
+  # work_N/base, or has its .git in GIT_DIR/alternates. One scan of /proc; no /proc or a failed scan skips.
   if [[ -n $(find "$gd" -maxdepth 4 \( -name '*.lock' -o -name 'tmp_pack_*' -o -name 'tmp_idx_*' \) -mmin -20 -print -quit 2>/dev/null) ]]; then
     echo "slot clean: skipped (lock or temporary pack)"; return 0
   fi
   local busy
-  busy=$(python3 -I - "${gd%/.git}" "$gd" "$$" "${GITHUB_WORKSPACE:-}" 2>/dev/null <<'PY'
+  busy=$(python3 -I - "${gd%/.git}" "$gd" "$$" 2>/dev/null <<'PY'
 import os, re, sys
-top, gd, me, ws = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+top, gd, me = sys.argv[1], sys.argv[2], int(sys.argv[3])
 m = re.search(r"/base_([0-9]+)$", top)
 work = os.path.join(os.path.dirname(top), "work_" + m.group(1), "base") if m else None
 ppid = {}

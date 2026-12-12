@@ -7,6 +7,7 @@ src=$PWD
 t=$(mktemp -d); trap 'rm -rf -- "$t"' EXIT
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t GIT_CONFIG_NOSYSTEM=1 HOME=$t
 fail() { echo "FAIL: $*"; exit 1; }
+[[ -d /proc/self ]] || { echo "SKIP test_verdict_slot_clean: needs /proc (slot_clean never cleans without it)"; exit 0; }
 sed -n '/^slot_clean() {$/,/^}$/p' tools/verdict_one.sh > "$t/fn.sh"
 [[ -s $t/fn.sh ]] || fail "slot_clean not found"
 source "$t/fn.sh"
