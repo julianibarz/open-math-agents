@@ -1889,6 +1889,13 @@ now=$(date +%s); echo "$msha $(( now - 100 )) 0 $(( now - 100 ))" > "$fx/st91g.m
 YSG=12 BATCH_PUSH_STAMP="$fx/st91g" BATCH_MERGER_YIELD=60 yrun || fail "91g: $(tail -5 "$fx/err")"; el=$(( $(date +%s) - t0 ))
 grep -q "push gap: landing in" "$fx/err" && [[ $(reported 915) == landed* ]] && (( el >= 6 && el < 40 )) ||
   fail "91g: ${el}s, $(grep -E "gap|landed" "$fx/err" | tail -2) / $(reported 915)"
+# (h) a landing's own cap (SITE_LAND_YIELD_CAP, 12 Dec 00-07Z: 7 of 11 landings missed every opening and waited 34-39 min,
+# the yield counted from each newest group so it never ran out): first sight late, BATCH_MERGER_YIELD 120, the cap 6 s:
+# it waits ~6 s, not 120, then lands
+setup; echo "916 statements/n9.lean alice fine-n9" | claim; merger_commit 50; t0=$(date +%s)
+BATCH_PUSH_STAMP="$fx/st91h" BATCH_MERGER_YIELD=120 SITE_LAND_YIELD_CAP=6 yrun || fail "91h: $(tail -5 "$fx/err")"; el=$(( $(date +%s) - t0 ))
+grep -q "the merger's turn" "$fx/err" && [[ $(reported 916) == landed* ]] && (( el >= 5 && el < 60 )) ||
+  fail "91h: ${el}s, $(grep -E "merger" "$fx/err" | tail -2) / $(reported 916)"
 
 fi
 case_done
