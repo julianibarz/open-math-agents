@@ -607,7 +607,7 @@ request_can_wait() {  # $1: request name, "<epoch ns>.<pr>.<pid>[.handoff]"
 # OMA_VERDICT_T0), with the gap still to run on the shared clock (and a reserved next turn, as retry_shared_group).
 alone_can_wait() {
   local gap now reserved t0
-  [[ ! -e "$Q/req/.rq.$1" ]] && read -r t0 < "$Q/req/.t0.$1" 2>/dev/null && [[ $t0 =~ ^[1-9][0-9]{9}$ ]] || return 1
+  [[ ! -e "$Q/req/.rq.$1" ]] && { read -r t0 < "$Q/req/.t0.$1"; } 2>/dev/null && [[ $t0 =~ ^[1-9][0-9]{9}$ ]] || return 1
   now=$(date +%s) && gap=$(writer_gap_remaining "$now") && [[ $gap =~ ^-?[0-9]+$ ]] || return 1
   (( gap > 0 )) || gap=0
   if [[ -e $GITHUB_WORKSPACE/writer-next-push ]]; then
@@ -1125,7 +1125,7 @@ lead() {
       if (( push_refused == 2 )) && [[ $S == OK ]]; then : > "$Q/req/.rq.$R"; kept=$((kept + 1)); continue; fi
       if (( push_refused )) && [[ $S == OK ]]; then S=ALONE; X=-; fi
       # Writer spacing: a request this leader could not build (its head not read in time, git_merge.sh build_group) is
-      # kept for the next paced group, once (.rq) and only while it can still wait (request_can_wait), instead of going
+      # kept for the next paced group, once (.rq) and only while it can still wait (alone_can_wait), instead of going
       # alone: merge_alone right after this group's push only meets the writer cooldown (exit 3), and the review is then
       # done again from the start. 11 Dec 00:13: a 170 s fetch, "4 merges ... requests=49", 45 x "writer cooldown".
       # MERGER_ALONE_REQUEUE=0: as before.
