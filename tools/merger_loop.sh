@@ -381,7 +381,7 @@ state_save() {
    done; exit 0) > "$D/flaghold.tsv" || : > "$D/flaghold.tsv" || return 1
   date -u +%s > "$D/saved" || return 1
   tail -n 400 "$ROOT/vlog.txt" > "$D/vlog.txt" 2>/dev/null || : > "$D/vlog.txt"
-  { tail -n 40 "$ROOT/merger_out.txt" 2>/dev/null; } > "$D/status.txt"
+  { tail -n 12 "$ROOT/disk-diag.txt" 2>/dev/null || :; tail -n 40 "$ROOT/merger_out.txt" 2>/dev/null; } > "$D/status.txt"
   if [[ -f "$ROOT/writer-decisions.log" ]]; then
     tail -n 2048 "$ROOT/writer-decisions.log" > "$D/writer-decisions.log" || return 1
   else : > "$D/writer-decisions.log" || return 1; fi
@@ -456,10 +456,33 @@ state_load() {  # a new merger (not a restart in place): what the previous one l
 LAST_STATE=0
 JQ_RUN='[.id, .head_sha, .run_attempt, .html_url, .updated_at, (.conclusion // ""), (.display_title // "")] | @tsv'
 remaining() { gh api rate_limit --jq '"\(.resources.core.remaining) \(.resources.core.reset)"' 2>/dev/null || echo "999 0"; }
+# Where the review disk goes (11-12 Dec: free space fell 200-300 MB/min for hours on a runner, then recovered at slot
+# refreshes): every MERGER_DISK_DIAG_SECONDS (600; 0: off), in the background at low priority and bounded, one line in
+# disk-diag.txt (the last 12 lead status.txt on merger-state): the base repository, all slot repositories together
+# (hard-linked packs counted once), their pack and loose-object counts, the work directories, the largest entries.
+disk_diag() {
+  local now last=0 every=${MERGER_DISK_DIAG_SECONDS:-600}
+  [[ $every =~ ^[0-9]{1,5}$ ]] && (( 10#$every > 0 )) || return 0
+  now=$(date -u +%s); { read -r last < "$ROOT/disk-diag.at"; } 2>/dev/null || last=0
+  [[ $last =~ ^[0-9]+$ ]] || last=0
+  (( now - last >= 10#$every )) || return 0
+  echo "$now" > "$ROOT/disk-diag.at" || return 0
+  ( shopt -s nullglob
+    nice -n 19 bash -c '
+      R=$1; b=$(timeout 60 du -sm "$R/base/.git" | cut -f1); s=$(timeout 120 du -smc "$R"/base_*/.git | tail -n1 | cut -f1)
+      w=$(timeout 60 du -smc "$R"/work_* | tail -n1 | cut -f1)
+      bp=$(find "$R/base/.git/objects/pack" -maxdepth 1 -name "*.pack" | wc -l)
+      sp=$(find "$R"/base_*/.git/objects/pack -maxdepth 1 -name "*.pack" 2>/dev/null | wc -l)
+      sl=$(find "$R"/base_*/.git/objects -mindepth 2 -maxdepth 2 -type f ! -path "*/pack/*" 2>/dev/null | wc -l)
+      top=$(timeout 120 du -sm "$R"/* /tmp 2>/dev/null | sort -n | tail -n 4 | awk "{printf \"%s=%s \", \$2, \$1}")
+      echo "$(date -u +%H:%M:%S) disk use: free $(df -m --output=avail "$R" | tail -n1 | tr -d " ")MB; base/.git ${b}MB packs $bp; slots .git ${s}MB packs $sp loose $sl; work ${w}MB; largest: $top"
+    ' _ "$ROOT" >> "$ROOT/disk-diag.txt" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+}
 budget() {  # never let the repository run dry: other jobs (checks, deploys) need the API too; GraphQL is checked too
   local rem reset grem greset limit glimit gused; read -r rem reset grem greset limit glimit gused < <(gh api rate_limit --jq '"\(.resources.core.remaining) \(.resources.core.reset) \(.resources.graphql.remaining) \(.resources.graphql.reset) \(.resources.core.limit) \(.resources.graphql.limit) \(.resources.graphql.used)"' 2>/dev/null || echo "999 0 999 0 0")
   local NOWB TARGET_SLOTS CAP=$SLOTS disk_ok=0 free
   NOWB=$(date -u +%s); review_worker_target "$NOWB"
+  disk_diag
   if [[ -r "$ROOT/base/.github/merger-step-reads" ]]; then
     step_read_budget "$NOWB" "${grem:-}" "${glimit:-}" "${greset:-}" "${gused:-}"
   fi
