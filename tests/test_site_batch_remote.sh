@@ -1896,6 +1896,17 @@ setup; echo "916 statements/n9.lean alice fine-n9" | claim; merger_commit 50; t0
 BATCH_PUSH_STAMP="$fx/st91h" BATCH_MERGER_YIELD=120 SITE_LAND_YIELD_CAP=6 yrun || fail "91h: $(tail -5 "$fx/err")"; el=$(( $(date +%s) - t0 ))
 grep -q "the merger's turn" "$fx/err" && [[ $(reported 916) == landed* ]] && (( el >= 5 && el < 60 )) ||
   fail "91h: ${el}s, $(grep -E "merger" "$fx/err" | tail -2) / $(reported 916)"
+! grep -q "opening passed while the push was prepared" "$fx/err" || fail "91h: a capped landing still waited for an opening before its push"
+# (i) the cap counts from the landing's first real wait only: no wait yet (an opening, a push gap, a starved merger) uses
+# none of it, however long ago the landing began; after a wait, SITE_LAND_YIELD_CAP from that wait; 0: no cap of its own
+eval "$(sed -n '/^yield_capped() {/,/^}/p; /^yield_stamp() {/p' "$here/tools/site_batch.sh")"
+declare -F yield_capped > /dev/null && declare -F yield_stamp > /dev/null || fail "91i: yield_capped/yield_stamp not found"
+yield_t0=0; SITE_LAND_YIELD_CAP=2 yield_capped || fail "91i: no wait yet, yet capped"
+yield_stamp; t=$yield_t0; SITE_LAND_YIELD_CAP=2 yield_capped || fail "91i: capped right after its first wait"
+yield_stamp; [[ $yield_t0 == "$t" ]] || fail "91i: a later wait moved the start"
+yield_t0=$(( $(date +%s) - 5 )); SITE_LAND_YIELD_CAP=2 yield_capped && fail "91i: not capped 5 s after its first wait (cap 2)"
+SITE_LAND_YIELD_CAP=0 yield_capped || fail "91i: SITE_LAND_YIELD_CAP=0 capped"
+yield_t0=0
 
 fi
 case_done

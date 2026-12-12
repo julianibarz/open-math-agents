@@ -2022,14 +2022,13 @@ lu_cap() {  # $1 seconds: cut at land_until (none set: $1); 0 once it has passed
 }
 lu_over() { (( land_until > 0 && $(date +%s) >= land_until )); }
 lu_sleep() { local w; w=$(lu_cap "$1"); (( w > 0 )) && sleep "$w"; return 0; }
-yield_capped() {  # 0 while this landing may still wait for the merger's turn: SITE_LAND_YIELD_CAP (600) s from its first wait (0: no cap of its own)
-  local y=${SITE_LAND_YIELD_CAP:-600} now
+yield_capped() {  # 0 while this landing may still wait for the merger's turn: SITE_LAND_YIELD_CAP (600) s from its first real wait (0: no cap of its own)
+  local y=${SITE_LAND_YIELD_CAP:-600}
   [[ $y =~ ^[0-9]{1,5}$ ]] || y=600
-  (( 10#$y > 0 )) || return 0
-  now=$(date +%s)
-  (( ${yield_t0:-0} > 0 )) || yield_t0=$now
-  (( now - yield_t0 < 10#$y ))
+  (( 10#$y > 0 && ${yield_t0:-0} > 0 )) || return 0   # (no wait yet: nothing used; an opening, a push gap or a starved merger use none of it)
+  (( $(date +%s) - yield_t0 < 10#$y ))
 }
+yield_stamp() { (( ${yield_t0:-0} > 0 )) || yield_t0=$(date +%s); }   # (the landing's first wait for the merger's turn)
 lu_fetch() {  # main fetched into refs/batch/main, cut at land_until (none set: as before, no limit of its own)
   local w
   merger_t0=$(date +%s)   # (the look's start: tools/batch_lib.sh merger_yield_for)
@@ -2128,8 +2127,8 @@ if (( has_accepted )); then
     # outside any turn. merger_yield_for counts its 600 s from the newest group seen, so with groups ~3-5 min apart it
     # never ran out, and only the 90-wait cap ended it: 12 Dec 00-07Z, 7 of 11 landings missed 5-11 openings in a row
     # (this lane's fetch of main takes 38-195 s, past the 45 s opening) and waited 34-39 min each (~37% of lane time).
-    yield_capped || w=0
-    if (( w > 0 && ${yield_waits:-0} < 90 )); then
+    if (( w > 0 && ${yield_waits:-0} < 90 )) && yield_capped; then
+      yield_stamp
       if (( land_until > 0 && $(date +%s) + w >= land_until )); then log "wave: the merger's turn runs into the time kept for the checks here: the rest lands after them"; return 0; fi
       (( ${yield_waits:-0} % 6 )) || log "the merger's turn: no opening after its newest group on main: waiting for its next"
       yield_waits=$(( ${yield_waits:-0} + 1 )); sleep "$w"; continue
@@ -2173,7 +2172,7 @@ if (( has_accepted )); then
     w=$(lu_cap 150); (( w >= 1 )) || { lu_stop "no time for a push"; return 0; }
     # (the merger's turn, again after the push was prepared: its opening may have passed meanwhile)
     merger_push_s=150
-    if (( ${yield_waits:-0} < 90 )) && yield_capped && ! merger_push_ok "$LIVE"; then yield_waits=$(( ${yield_waits:-0} + 1 )); log "the merger's turn: its opening passed while the push was prepared: not pushed"; continue; fi
+    if (( ${yield_waits:-0} < 90 )) && yield_capped && ! merger_push_ok "$LIVE"; then yield_stamp; yield_waits=$(( ${yield_waits:-0} + 1 )); log "the merger's turn: its opening passed while the push was prepared: not pushed"; continue; fi
     (( w <= merger_push_s )) || w=$merger_push_s   # (inside an opening: the push ends before the merger reads main)
     pushes=$(( pushes + 1 ))
     out=$(timeout -k 5 "$w" "${G[@]}" "${auth[@]}" push -q origin "$C:refs/heads/main" 2>&1); rc=$?
