@@ -81,8 +81,13 @@ cmp -s "$T/o1" "$T/o2" || fail "kept list read back differs from the first read"
 # a count written with a leading zero ("010", read as decimal by _open_map_valid) reads all 10 paths, not octal 8
 e=$(ls "$G0/keep" | grep -E '^[0-9a-f]{40}$' | head -1)
 [[ $(head -1 "$G0/keep/$e" | awk '{ print $5 }') == 10 ]] || fail "test entry: 10 paths expected"
-sed -i.bak '1s/ 10$/ 010/' "$G0/keep/$e" && rm -f "$G0/keep/$e.bak"
-mapped "$T/o3" && cmp -s "$T/o1" "$T/o3" || fail "a zero-padded path count (010): $(wc -l < "$T/o3") of 10 paths read"
+# (and one _open_map_valid does not take as written, e.g. "0000000010", is read again from the head, never the whole map
+# unavailable)
+for pad in 010 0000000010; do
+  sed -i.bak "1s/ [0-9]*\$/ $pad/" "$G0/keep/$e" && rm -f "$G0/keep/$e.bak"
+  mapped "$T/o3" && cmp -s "$T/o1" "$T/o3" || fail "a zero-padded path count ($pad): $(wc -l < "$T/o3" 2>/dev/null) of 10 paths read"
+  [[ -f $G0/keep/$e ]] || fail "test entry gone after $pad"
+done
 if [[ -w /dev/full ]]; then
   mkdir -p "$T/full"; ln -s /dev/full "$T/full/map"
   mapped "$T/full/map" && fail "a write that fails (disk full): the map is not returned as read"
