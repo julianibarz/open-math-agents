@@ -257,8 +257,8 @@ start_unbuilt_group() {
   printf '0\n' > "$OMA_WRITER_CLOCK"
   : > "$fixture/merger_out.txt"
   flock 8
-  merge 1 11 > "$fixture/result11" & a=$!
-  merge 2 13 "$@" > "$fixture/result13" & b=$!
+  merge 1 11 OMA_VERDICT_T0="$(date +%s)" "$@" > "$fixture/result11" & a=$!
+  merge 2 13 OMA_VERDICT_T0="$(date +%s)" "$@" > "$fixture/result13" & b=$!
   for _ in $(seq 100); do [[ $(ls "$Q/req" 2>/dev/null | grep -vc '^\.') == 2 ]] && break; command sleep 0.1; done
   [[ $(ls "$Q/req" | grep -vc '^\.') == 2 ]]
   touch "$fixture/hide13"   # (both spooled: the leader now fails to read #13's file, as an unfetched head)
@@ -268,6 +268,7 @@ export FAIL_MODE=landed
 start_unbuilt_group
 for _ in $(seq 150); do compgen -G "$Q/req/.rq.*.13.*" >/dev/null && break; command sleep 0.1; done
 compgen -G "$Q/req/.rq.*.13.*" >/dev/null
+for _ in $(seq 150); do grep -q 'kept for the next paced group' "$fixture/merger_out.txt" && break; command sleep 0.1; done
 grep -q '1/2 kept for the next paced group.*reason=unbuilt-request' "$fixture/merger_out.txt"
 ! grep -q 'writer fallback' "$fixture/merger_out.txt"
 rm -f "$fixture/hide13"; echo 0 > "$OMA_WRITER_CLOCK"
@@ -278,6 +279,8 @@ two_parents main && two_parents main~1
 start_unbuilt_group MERGER_ALONE_REQUEUE=0
 rc=0; wait "$b" || rc=$?
 wait "$a"
+[[ $rc == 3 ]]
+if main_has proofs/p13.lean; then exit 1; fi
 main_has proofs/p11.lean
 ! compgen -G "$Q/req/.rq.*" >/dev/null
 grep -q 'writer fallback: 1/2 individual' "$fixture/merger_out.txt"
