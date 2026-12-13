@@ -119,7 +119,7 @@ KIND_STEP = "reduction step"
 KIND_LOOPHOLE = "only exploits a loophole"
 KIND_CONFIRM = "genuinely new"
 CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f​-‏‪-‮⁦-⁩]")
-THROTTLED = re.compile(r"gitmon refuses|fail-fast|HTTP 429|\b429\b|haproxy|rate limit", re.I)
+THROTTLED = re.compile(r"gitmon refuses|fail-fast:network|(HTTP|status)\s*429|429 Too Many Requests|haproxy|secondary rate limit|API rate limit", re.I)
 URL = re.compile(r"https://[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[^\s<>\"'()\[\]`]*)?")
 
 
@@ -164,6 +164,16 @@ def get_file(path, local=False):
     return json.loads(base64.b64decode(r["content"]).decode("utf-8")), r["sha"]
 
 
+def records(path, pid, keys):
+    """The JSON of CR_PATH / SE_PATH for the "already recorded?" pre-checks: main's checkout when `pid` is under none of
+    `keys` there (a stale miss is safe: the commit reads main's tree again and apply_finding decides), else main itself
+    through the API (a stale hit would close or answer a report on an entry no longer on main)."""
+    data, _ = get_file(path, local=True)
+    if any(pid in (data.get(k) or {}) for k in keys):
+        data, _ = get_file(path)
+    return data
+
+
 def put_file(path, data, sha, message):
     body = {"message": message, "branch": "main",
             "content": base64.b64encode((json.dumps(data, ensure_ascii=False, indent=1) + "\n").encode()).decode()}
@@ -180,8 +190,11 @@ def exists_on_main(path):
     try:
         api(f"repos/{REPO}/contents/{urllib.parse.quote(path)}?ref=main")
         return True
-    except RuntimeError:
-        return False
+    except RuntimeError as e:
+        # only a 404 means absent: a throttled or failed read must not route a finding (13 Dec review), it stops the pass
+        if "404" in str(e) or "Not Found" in str(e):
+            return False
+        raise
 
 
 def proof_authors(pid):
@@ -495,7 +508,7 @@ def process(issue, ids, reviewed):
     mine = lambda e: isinstance(e, dict) and str(e.get("issue", "")) in (str(num), issue_url)
     done_text = None
     if check:
-        path, (data, _) = CR_PATH, get_file(CR_PATH, local=True)
+        path, data = CR_PATH, records(CR_PATH, pid, ("checked", "flagged", "known"))
         state = "checked"
         what = "checked by the community (statement faithful, result new), awaiting maintainer sign-off"
         if mine(data.get("checked", {}).get(pid)):
@@ -507,7 +520,7 @@ def process(issue, ids, reviewed):
             comment(num, "\n".join(lines + ["Already recorded."]))
             return
     elif KIND_SETTLED in finding and not has_proof:
-        path, (data, _) = SE_PATH, get_file(SE_PATH, local=True)
+        path, data = SE_PATH, records(SE_PATH, pid, ("entries",))
         state = "entries"
         entry = {"reason": reason, "source": (links or [issue_url])[0], "issue": issue_url,
                  "date": entry["date"], "reporter": reporter, "confirmed_by": confirms}
@@ -519,7 +532,7 @@ def process(issue, ids, reviewed):
             return
     else:
         state = "known" if KIND_SETTLED in finding else "flagged"
-        path, (data, _) = CR_PATH, get_file(CR_PATH, local=True)
+        path, data = CR_PATH, records(CR_PATH, pid, ("flagged", "known"))
         what = "recorded as " + ("already known" if state == "known" else "mis-stated (the proof does not solve the problem)")
         if mine(data.get(state, {}).get(pid)):
             done_text = what
