@@ -730,20 +730,67 @@ writer_admission_mode() {
   esac
   printf "%s\n" "$mode"
 }
+# The runner's main for lint (13 Dec): $GITHUB_WORKSPACE/base as the dispatcher last refreshed it (merger_loop.sh
+# writes "<epoch> <sha>" to base_refreshed_at), read under a shared base.lock (a refresh takes it exclusively) when that
+# read is under MERGER_LOCAL_MAIN_AGE (120) seconds old and still the checkout's HEAD. statements, reductions, data and
+# content/proposals are copied into this slot's checkout (no git objects, nothing fetched). Off: env
+# MERGER_LOCAL_MAIN=0 or .github/merger-local-main 'off'. Never for a durable-writer admission.
+local_lint_main() {
+  local ws=${GITHUB_WORKSPACE:-} ctl=""
+  [[ ${MERGER_LOCAL_MAIN:-1} == 1 && -z ${WRITER_ADMISSION:-} && -n $ws && -r $ws/base_refreshed_at && -e $ws/base.lock ]] || return 1
+  read -r ctl 2>/dev/null < "$ws/base/.github/merger-local-main" || :
+  [[ ${ctl,,} != off* ]] || return 1
+  ( flock -s -w 5 9 || exit 1
+    read -r at sha < "$ws/base_refreshed_at" && [[ $at =~ ^[1-9][0-9]*$ && $sha =~ ^[0-9a-f]{40}$ ]] || exit 1
+    (( $(date -u +%s) - at < ${MERGER_LOCAL_MAIN_AGE:-120} )) || exit 1
+    [[ $(git -C "$ws/base" rev-parse --verify -q HEAD) == "$sha" ]] || exit 1
+    for d in statements reductions data content/proposals; do
+      if [[ -d $ws/base/$d ]]; then
+        if command -v rsync >/dev/null; then mkdir -p "base/$d" && rsync -a --delete "$ws/base/$d/" "base/$d/" || exit 1
+        else rm -rf -- "base/$d" && mkdir -p "$(dirname "base/$d")" && cp -a "$ws/base/$d" "base/$d" || exit 1; fi
+      elif [[ $d != content/proposals ]]; then exit 1; fi
+    done
+    if [[ -f $ws/base/$FPATH ]]; then echo "$sha 1"; else echo "$sha 0"; fi
+  ) 9< "$ws/base.lock" > local-main.txt 2>/dev/null || return 1
+  read -r lint_main LINT_MAIN_HAS_FPATH < local-main.txt && [[ $lint_main =~ ^[0-9a-f]{40}$ ]] || { lint_main=""; return 1; }
+}
+# Lint failed on the runner's main: once more on live main before any rejection (a statement or reduction merged in the
+# last two minutes is missing there). Live main unreadable: no verdict now (exit 1, the run is retried later).
+lint_live_retry() {
+  (( ! lint_main_live )) || return 1
+  tick lintlive
+  local keep=""
+  [[ -f base/$FPATH ]] && cp -- "base/$FPATH" lint-file.tmp && keep=1
+  if timeout -k 5 "${LINT_MAIN_FETCH_TIMEOUT:-60}" git -C base fetch -q --depth 1 origin main 2>/dev/null &&
+     lint_main=$(git -C base rev-parse --verify 'FETCH_HEAD^{commit}') &&
+     git -C base checkout -q "$lint_main" -- statements reductions data 2>/dev/null; then
+    git -C base checkout -q "$lint_main" -- content/proposals 2>/dev/null || :
+    [[ -z $keep ]] || cp -- lint-file.tmp "base/$FPATH"
+    lint_main_live=1; LINT_MAIN_HAS_FPATH=0
+    trusted_lint; return
+  fi
+  echo "lint failed on the runner's main and live main could not be read: no verdict, retried later" >&2
+  exit 1
+}
 WRITER_ADMISSION=""
 if [ "$VERDICT" = "accepted" ]; then
   WRITER_ADMISSION=$(writer_admission_mode) || WRITER_ADMISSION=""
   # main moves every few seconds (merges): lint against its latest statements, reductions and catalogue, so a proof of a
   # problem whose statement was merged minutes ago is not refused for a missing statement
-  lint_base_ready=0; lint_main=""
+  lint_base_ready=0; lint_main=""; lint_main_live=1; LINT_MAIN_HAS_FPATH=0
   if (( GITREF )) && read -r reviewed_main < mergebase.txt && [[ $reviewed_main =~ ^[0-9a-f]{40}$ ]] &&
       [[ $(python3 -I base/tools/verify_writer_head.py --group refs/heads/main 2>/dev/null) == "$reviewed_main"$'\t'refs/heads/main ]]; then
     lint_main=$reviewed_main
     tick lintreuse
-  elif git -C base fetch -q --depth 1 origin main 2>/dev/null; then
+  elif local_lint_main; then
+    # 13 Dec: the runner's own main, read by the dispatcher moments ago, instead of one more fetch of main per review
+    # (94% of reviews, mean 116 s under GitHub's git throttling). Lint failing on it is checked again on live main.
+    lint_main_live=0; lint_base_ready=1
+    tick lintlocal
+  elif timeout -k 5 "${LINT_MAIN_FETCH_TIMEOUT:-60}" git -C base fetch -q --depth 1 origin main 2>/dev/null; then
     lint_main=$(git -C base rev-parse --verify 'FETCH_HEAD^{commit}') || lint_main=""
   fi
-  if [[ -n $lint_main ]]; then
+  if [[ -n $lint_main ]] && (( lint_main_live )); then
     git -C base checkout -q "$lint_main" -- statements reductions data 2>/dev/null && lint_base_ready=1
     if git -C base checkout -q "$lint_main" -- content/proposals 2>/dev/null && [[ -n $WRITER_ADMISSION ]] && (( lint_base_ready )); then
       printf '%s\n' "$lint_main" > writer-lint-base
@@ -769,7 +816,7 @@ if [ "$VERDICT" = "accepted" ]; then
   fi
 tick lintprep
   if [ "$VERDICT" != accepted ]; then :
-  elif ! trusted_lint; then
+  elif ! trusted_lint && ! lint_live_retry; then
     VERDICT=rejected; REASON="lint (trusted re-check): $(python3 -I -c 'import json,os;print("; ".join(json.load(open(os.environ.get("RELINT","/tmp/relint.json")))["errors"]))')"
   elif [[ $MODE == new ]] && ! grandfathered && filed_before_prerequisite accepted; then
     # Opened before its statement or reduction was merged, pushed again after (#143154): checked here, at its merge turn.
@@ -825,7 +872,8 @@ case "$VERDICT" in
     if [[ ${MODE:-} == new && -n ${lint_main:-} && -z ${WRITER_ADMISSION:-} && ${MERGER_EARLY_ON_MAIN:-1} == 1 ]] &&
        ! [[ ${OMA_DEDICATED_WRITER_STORE:-} == 1 && -n ${GITHUB_WORKSPACE:-} &&
             ( -e $GITHUB_WORKSPACE/writer-has-claims || -e $GITHUB_WORKSPACE/writer-block-main ) ]] &&
-       [[ $(GIT_NO_LAZY_FETCH=1 git -C base ls-tree --name-only "$lint_main" -- "$FPATH" 2>/dev/null) == "$FPATH" ]]; then
+       { (( ${LINT_MAIN_HAS_FPATH:-0} )) ||
+         [[ $(GIT_NO_LAZY_FETCH=1 git -C base ls-tree --name-only "$lint_main" -- "$FPATH" 2>/dev/null) == "$FPATH" ]]; }; then
       EARLY_ON_MAIN=1; tick earlyonmain
       if [[ -n ${OMA_ORDER_TICKET:-} ]]; then
         { printf 'none\n' > "$OMA_ORDER_TICKET.path.tmp" && mv -- "$OMA_ORDER_TICKET.path.tmp" "$OMA_ORDER_TICKET.path"; } || true
