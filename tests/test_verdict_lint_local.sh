@@ -13,7 +13,7 @@ echo s1 > "$WS/base/statements/A.lean"; echo r > "$WS/base/reductions/R.lean"; m
 git -C "$WS/base" add -A && git -C "$WS/base" commit -qm main
 SHA=$(git -C "$WS/base" rev-parse HEAD); : > "$WS/base.lock"
 W=$T/work_1; mkdir -p "$W/base/statements" "$W/base/data"; echo stale > "$W/base/statements/OLD.lean"
-eval "$(sed -n '/^local_lint_main() {/,/^}/p;/^lint_live_retry() {/,/^}/p' tools/verdict_one.sh)"
+eval "$(sed -n '/^local_lint_main() {/,/^}/p;/^lint_live_retry() {/,/^}/p;/^main_lacks_proposals() {/,/^}/p;/^lint_keep_turn() {/,/^}/p' tools/verdict_one.sh)"
 tick() { TICKS+=" $1"; }
 run() {  # $1 stamp age (s) or '' for none, $2 sha in the stamp; prints rc lint_main flag
   ( cd "$W"; export GITHUB_WORKSPACE=$WS FPATH=${FPATH:-proofs/A.lean}; WRITER_ADMISSION=${WA:-}; lint_main=""; LINT_MAIN_HAS_FPATH=0
@@ -58,6 +58,21 @@ touch "$W/base/.git/index.lock"
 rm -f "$W/base/.git/index.lock"
 [[ $rc == 1 ]] && grep -q 'checkout or the file restore failed' "$T/o" && ! grep -q 'GitHub read failed' "$T/o" &&
   ok "local checkout failure: exit 1, not counted as GitHub's" || bad "local checkout failure: rc $rc $(cat "$T/o")"
+# the keep-copy failing still keeps the turn
+mkdir -p "$W/base/statements"; echo x > "$W/base/statements/K.lean"; chmod 000 "$W/base/statements/K.lean"
+( cd "$W"; FPATH=statements/K.lean PR=13 OMA_WRITER_TURN=$T/turns/t2; lint_main_live=0; lint_base_ready=1; lint_live_retry ) > "$T/o" 2>&1; rc=$?
+chmod 644 "$W/base/statements/K.lean"
+if [[ $(id -u) == 0 ]]; then ok "keep-copy failure (skipped as root)"
+else [[ $rc == 1 && $(cat "$T/turns/t2" 2>/dev/null) == $'13\tstatements/K.lean' ]] && ok "keep-copy failure: exit 1, turn kept" || bad "keep-copy failure: rc $rc"; fi
+# main_lacks_proposals: absent only when the trees say so
+L=$T/lp; git init -q -b main "$L/src"; mkdir -p "$L/src/content/other"; echo 1 > "$L/src/content/other/f"; git -C "$L/src" add -A; git -C "$L/src" commit -qm a
+mkdir -p "$L/w"; git -C "$L/w" init -q 2>/dev/null; mkdir -p "$L/w/base"; git -C "$L/w/base" init -q; git -C "$L/w/base" fetch -q "file://$L/src" main
+c=$(git -C "$L/w/base" rev-parse FETCH_HEAD)
+( cd "$L/w"; main_lacks_proposals "$c" ) && ok "no proposals dir: absent" || bad "absent not seen"
+mkdir -p "$L/src/content/proposals"; echo p > "$L/src/content/proposals/x"; git -C "$L/src" add -A; git -C "$L/src" commit -qm b
+git -C "$L/w/base" fetch -q "file://$L/src" main; c=$(git -C "$L/w/base" rev-parse FETCH_HEAD)
+( cd "$L/w"; ! main_lacks_proposals "$c" ) && ok "proposals present: not absent" || bad "present read as absent"
+( cd "$L/w"; ! main_lacks_proposals 0123456789012345678901234567890123456789 ) && ok "unreadable tree: unknown, not absent" || bad "unreadable read as absent"
 # wiring: rejection needs a live, ready tree; the dispatcher stamps main after a good refresh and drops it on a bad reset
 grep -q 'elif ! trusted_lint && ! lint_live_retry; then' tools/verdict_one.sh &&
   grep -q 'lint_main=""; lint_main_live=0;' tools/verdict_one.sh &&

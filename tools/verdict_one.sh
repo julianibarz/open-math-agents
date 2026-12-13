@@ -754,6 +754,20 @@ local_lint_main() {
   ) 9< "$ws/base.lock" > local-main.txt 2>/dev/null || return 1
   read -r lint_main LINT_MAIN_HAS_FPATH < local-main.txt && [[ $lint_main =~ ^[0-9a-f]{40}$ ]] || { lint_main=""; return 1; }
 }
+# main ($1) provably has no content/proposals: its root and content trees are read here without a lazy fetch (an
+# unreadable tree is "unknown", never "absent")
+main_lacks_proposals() {
+  local top sub
+  top=$(GIT_NO_LAZY_FETCH=1 git -C base ls-tree --name-only "$1" 2>/dev/null) || return 1
+  grep -qx content <<< "$top" || return 0
+  sub=$(GIT_NO_LAZY_FETCH=1 git -C base ls-tree --name-only "$1:content" 2>/dev/null) || return 1
+  ! grep -qx proposals <<< "$sub"
+}
+lint_keep_turn() {  # like save_writer_turn below: a retried review keeps its place in the file's filing order
+  [[ -n ${OMA_WRITER_TURN:-} && $PR =~ ^[1-9][0-9]{0,8}$ && -n $FPATH ]] || return 0
+  mkdir -p -- "${OMA_WRITER_TURN%/*}" && printf '%s\t%s\n' "$PR" "$FPATH" > "$OMA_WRITER_TURN.tmp" &&
+    mv -- "$OMA_WRITER_TURN.tmp" "$OMA_WRITER_TURN" || true
+}
 # Lint failed on a tree that is not live main's (the runner's copy, or a fetch or checkout that failed): once more on
 # live main before any rejection. Live main unreadable: no verdict now (exit 1, the run is retried later), its file turn
 # kept, and the failed read counted by the dispatcher's back-off ("GitHub read failed or timed out").
@@ -762,7 +776,7 @@ lint_live_retry() {
   tick lintlive
   local keep="" ok=0 fetched=0
   if [[ -f base/$FPATH ]]; then
-    cp -- "base/$FPATH" lint-file.tmp || { echo "lint: could not keep a copy of $FPATH: no verdict, retried later" >&2; exit 1; }
+    cp -- "base/$FPATH" lint-file.tmp || { lint_keep_turn; echo "lint: could not keep a copy of $FPATH: no verdict, retried later" >&2; exit 1; }
     keep=1
   fi
   if timeout -k 5 "${LINT_LIVE_FETCH_TIMEOUT:-120}" git -C base fetch -q --depth 1 origin main 2>/dev/null &&
@@ -770,9 +784,7 @@ lint_live_retry() {
     fetched=1
     if git -C base checkout -q "$lint_main" -- statements reductions data 2>/dev/null; then
       ok=1
-      if git -C base cat-file -e "$lint_main:content/proposals" 2>/dev/null; then
-        git -C base checkout -q "$lint_main" -- content/proposals 2>/dev/null || ok=0
-      fi
+      if ! git -C base checkout -q "$lint_main" -- content/proposals 2>/dev/null && ! main_lacks_proposals "$lint_main"; then ok=0; fi
     fi
     [[ -z $keep ]] || cp -- lint-file.tmp "base/$FPATH" || ok=0
   fi
@@ -780,10 +792,7 @@ lint_live_retry() {
     lint_main_live=1; lint_base_ready=1; LINT_MAIN_HAS_FPATH=0
     trusted_lint; return
   fi
-  if [[ -n ${OMA_WRITER_TURN:-} && $PR =~ ^[1-9][0-9]{0,8}$ && -n $FPATH ]]; then
-    mkdir -p -- "${OMA_WRITER_TURN%/*}" && printf '%s\t%s\n' "$PR" "$FPATH" > "$OMA_WRITER_TURN.tmp" &&
-      mv -- "$OMA_WRITER_TURN.tmp" "$OMA_WRITER_TURN" || true
-  fi
+  lint_keep_turn
   if (( fetched )); then
     echo "lint: live main $lint_main fetched but its checkout or the file restore failed in this slot: no verdict, retried later" >&2
   else
@@ -814,8 +823,7 @@ if [ "$VERDICT" = "accepted" ]; then
     git -C base checkout -q "$lint_main" -- statements reductions data 2>/dev/null && lint_base_ready=1
     lint_props=0   # 1: content/proposals checked out, 2: main has none
     if git -C base checkout -q "$lint_main" -- content/proposals 2>/dev/null; then lint_props=1
-    elif ! GIT_NO_LAZY_FETCH=1 git -C base cat-file -e "$lint_main:content/proposals" 2>/dev/null &&
-         GIT_NO_LAZY_FETCH=1 git -C base cat-file -e "$lint_main^{tree}" 2>/dev/null; then lint_props=2; fi
+    elif main_lacks_proposals "$lint_main"; then lint_props=2; fi
     (( lint_base_ready && lint_props )) && lint_main_live=1   # only a complete live tree may reject
     if (( lint_props == 1 )) && [[ -n $WRITER_ADMISSION ]] && (( lint_base_ready )); then
       printf '%s\n' "$lint_main" > writer-lint-base
