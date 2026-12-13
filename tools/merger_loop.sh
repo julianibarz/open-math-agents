@@ -678,7 +678,7 @@ refresh() {  # main moved on (merges): pull it; each verdict slot's copy is sync
     frc=0
     timeout -k 30 "${MERGER_REFRESH_FETCH_TIMEOUT:-90}" git -C "$ROOT/base" fetch -q --depth 1 origin main || frc=$?
     if (( frc == 0 )); then
-      git -C "$ROOT/base" reset -q --hard FETCH_HEAD || frc=2
+      git -C "$ROOT/base" reset -q --hard FETCH_HEAD || { frc=2; rm -f "$ROOT/base_refreshed_at"; }   # half-reset tree: no lint copy
     else
       echo "$(date -u +%H:%M:%S) refresh: fetch of main failed (exit $frc), base kept at $(git -C "$ROOT/base" rev-parse --short HEAD 2>/dev/null)" >> "$ROOT/merger_out.txt"
     fi
