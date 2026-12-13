@@ -918,7 +918,7 @@ case "$VERDICT" in
     # turn remains until the original trusted review makes a decision.
     # Under the sole publisher (PB3) the slot offers anyway: the publisher keeps that turn ahead of this row
     # (writer_blockers), and the store orders same-path rows by filing time. A finished review is never discarded.
-    if (( ! ${EARLY_ON_MAIN:-0} )) && [[ $PUBLISHER_MODE != use && -n ${OMA_WRITER_TURN:-} && -d ${OMA_WRITER_TURN%/*} ]] &&
+    if (( ! ${EARLY_ON_MAIN:-0} )) && [[ ${PUBLISHER_MODE:-} != use && -n ${OMA_WRITER_TURN:-} && -d ${OMA_WRITER_TURN%/*} ]] &&
        ! python3 -I base/tools/merger_turn.py writer "${OMA_WRITER_TURN%/*}" "$PR" "$FPATH"; then
       echo "waiting for an older checked writer on $FPATH"
       save_writer_turn   # keep this review's place too, or a younger one could pass it while it waits for a retry
@@ -926,7 +926,7 @@ case "$VERDICT" in
     fi
     # PB3: the sole publisher lands the decision. The slot offers it and ends: exit 0 once the store holds it, exit 75
     # with its row and file turn kept on full, closed or any error (tools/publisher_offer.sh). Never exit 1 here.
-    if [[ $PUBLISHER_MODE == use ]] && (( ! ${EARLY_ON_MAIN:-0} )); then
+    if [[ ${PUBLISHER_MODE:-} == use ]] && (( ! ${EARLY_ON_MAIN:-0} )); then
       # The publisher's eligibility read requires a ready pull request, as the merge API does.
       if jq -e '.draft == true' pr.json >/dev/null && ! gh pr ready "$PR" --repo "$REPO" >/dev/null 2>&1; then
         echo "publisher offer deferred (draft not marked ready): review row kept for retry"; exit 75
