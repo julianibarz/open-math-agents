@@ -1600,7 +1600,7 @@ while [ "$(date -u +%s)" -lt "$END" ]; do
     unset "SLOT_HEADS[$i]" "SLOT_TICKET[$i]" "SLOT_ROW[$i]" "SLOT_FAST[$i]"
     # 13 Dec: no new review in the last MERGER_ADMIT_STOP_BEFORE_END seconds (180: two 90 s GitHub reads of a worker's
     # preparation come before its 1200 s limit starts), so every worker ends before the final drain's deadline
-    (( $(date -u +%s) < END - ${MERGER_ADMIT_STOP_BEFORE_END:-180} )) || continue
+    [[ -z ${END:-} ]] || (( $(date -u +%s) < END - ${MERGER_ADMIT_STOP_BEFORE_END:-180} )) || continue
     (( QI < ${#QL[@]} && NOW >= ORDER_ADMIT_AFTER )) && can_admit_review_slot "$i" || continue
     # While GitHub fails most worker reads, admit fewer reviews and pause (tools/merger_backoff.sh)
     if declare -F github_backoff_admits >/dev/null && ! github_backoff_admits "$NOW"; then continue; fi
