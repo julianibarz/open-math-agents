@@ -9,6 +9,7 @@ import type {
   Blob, CommitLimits, CreditReceipt, CreditState, Hold, PurgeCandidate, PurgeConfirmItem, PurgeConfirmResult, PurgeOffer, QueueFile, QueueResult, QueueStore, Receipt, ReserveLimits, ReserveResult,
   SubmissionRow, SubmitStore,
 } from "@/lib/submitcore";
+import type { Bodies } from "@/lib/submitblobs";
 
 /** The part of the D1 API this store uses. */
 export interface D1Like {
@@ -469,6 +470,17 @@ export const claimTimeBad = (col: string) =>
   `substr(${col}, 10, 2) || ':' || substr(${col}, 12, 2) || ':' || substr(${col}, 14, 2), '+0 seconds') IS NOT substr(${col}, 2, 14)`;
 /** tools/site_batch.sh defer_dependents: a file deferred only because its statement or reduction waits. */
 export const DEPENDENT_WAIT_RE = /^its ((?:statements|reductions)\/[A-Za-z0-9_.'-]+\.lean) waits$/;
+/** Bodies in D1 only (no R2 binding, or SUBMIT_BLOB_MODE d1 with nothing ever written to R2): today's behaviour. The
+ * Worker passes lib/submitblobs.ts BlobBodies (lib/submitenv.ts), which also reads rows whose body went to R2. */
+export const D1_BODIES: Bodies = {
+  mode: "d1", bodiesInD1: true,
+  d1Content: (b) => b.content,
+  put: async () => {},
+  resolve: async (rows) => rows,
+};
+/** In r2 mode (lib/submitblobs.ts), what one reservation still in flight may add to D1 at most: its manifest and
+ * signature, and the rows and path copies of LIMITS.files files (lib/submitcore.ts), not their bodies. */
+export const RESERVE_META_BYTES = 64_000 + 16_000 + 200 * (1_500 + 3 * 220);
 export const ORDER_HOLD_SECONDS = 3600, ORDER_HOLD_SCAN = 5000, ORDER_HOLD_WEEK_MARGIN = 2 * 3600, HOLD_CHUNK = 500;
 export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   private ready: Promise<void> | null = null;
@@ -479,8 +491,11 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   private maxHours: number;
   private mainMaxAgeMs: number | undefined;
   private prereqDeps: PrereqHoldDeps | null;
-  constructor(db: D1Like, opts: { keepLoneHours?: number; keepMaxHours?: number; mainIndexMaxAgeMs?: number; prereqHold?: PrereqHoldDeps } = {}) {
+  /** Where file bodies are written and read (lib/submitblobs.ts: D1, R2 or both; default D1 only, as before). */
+  readonly bodies: Bodies;
+  constructor(db: D1Like, opts: { keepLoneHours?: number; keepMaxHours?: number; mainIndexMaxAgeMs?: number; prereqHold?: PrereqHoldDeps; bodies?: Bodies } = {}) {
     this.db = db;
+    this.bodies = opts.bodies ?? D1_BODIES;
     this.mainMaxAgeMs = opts.mainIndexMaxAgeMs && opts.mainIndexMaxAgeMs > 0 ? opts.mainIndexMaxAgeMs : undefined;   // (mainSnapshot's default)
     this.prereqDeps = opts.prereqHold ?? null;
     this.loneHours = opts.keepLoneHours && opts.keepLoneHours > 0 ? opts.keepLoneHours : KEEP_LONE_HOURS;
@@ -584,7 +599,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
          ON CONFLICT (hour) DO UPDATE SET bytes = bytes + excluded.bytes`,
       ).bind(nowIso, bytes, hold.key, hold.token),
       // what every request in flight may still write (this one included): their files are not in the database yet
-      this.db.prepare("SELECT COALESCE(SUM(bytes), 0) AS held FROM sub_reserve WHERE state = 'held'"),
+      this.db.prepare("SELECT COALESCE(SUM(bytes), 0) AS held, COUNT(*) AS n FROM sub_reserve WHERE state = 'held'"),
     ]);
     if (changes(out[4]) > 0) {
       // the hard cap: the database's size as D1 reports it after this batch (meta.size_after), plus what the
@@ -597,7 +612,10 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : NaN);
       const sizes = (out as { meta?: { size_after?: unknown } }[]).map((r) => num(r?.meta?.size_after)).filter(Number.isFinite);
       const size = sizes.length ? Math.max(...sizes) : NaN;
-      const held = num((out[6] as { results?: { held?: unknown }[] } | null)?.results?.[0]?.held);
+      // (bodies in R2 only, SUBMIT_BLOB_MODE=r2: what a request in flight adds to D1 is its metadata, at most
+      // RESERVE_META_BYTES each, not its files' bytes; the daily budgets above still count the bytes received)
+      const heldRow = (out[6] as { results?: { held?: unknown; n?: unknown }[] } | null)?.results?.[0];
+      const held = this.bodies.bodiesInD1 ? num(heldRow?.held) : num(heldRow?.n) * RESERVE_META_BYTES;
       const refuse = !Number.isFinite(size) || !Number.isFinite(held) ? "size_unknown" : size + held > l.dbMaxBytes ? "db_full" : null;
       if (refuse) {
         // given back; if that fails too, the row lapses (counted, never stored) and the refusal stands
@@ -633,6 +651,10 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   }
   async commit(sub: SubmissionRow, nonce: string, receipts: Receipt[], limits: CommitLimits, blobs: Blob[], hold: Hold): Promise<"ok" | "conflict" | "replay" | "quota" | "lost"> {
     await this.init();
+    // the bodies first, to R2 (SUBMIT_BLOB_MODE dual or r2; content-addressed, so a write left by a refused commit is
+    // harmless): a receipt committed below always has its body. In r2 mode a failed write refuses the submission
+    // ("lost": 503, nothing received)
+    try { await this.bodies.put(blobs); } catch (e) { console.error("submitstore: R2 write failed", e); return "lost"; }
     const stmts = [
       // first, this request's reservation (its token, still held): else the transaction fails and nothing is written
       this.db.prepare(
@@ -642,7 +664,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       // the new files, in the same transaction as the receipts that name them: a refused commit (the limits, a replay, a
       // moved chain) leaves none behind. One statement per file, each value under D1's 2 MB (LIMITS.fileBytes)
       ...blobs.map((b) => this.db.prepare("INSERT OR IGNORE INTO sub_blobs (sha256, git_blob, size, content) VALUES (?, ?, ?, ?)")
-        .bind(b.sha256, b.gitBlob, b.size, b.content)),
+        .bind(b.sha256, b.gitBlob, b.size, this.bodies.d1Content(b))),
       this.db.prepare("INSERT INTO sub_nonces (handle, nonce) VALUES (?, ?)").bind(sub.handle, nonce),
       this.db.prepare(
         `INSERT INTO sub_submissions (id, handle, received_at, agent, model, manifest, signature, key_type, files, accepted, state, rejected)
@@ -741,7 +763,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     // for it); otherwise before this claim is recorded, so a retry after any failure claims as the first try would; null
     // (nothing held) unless the index is fresh and a prerequisite waits at the site. Never throws.
     if ((this.prereqDeps || opts.openPrs?.size) && await this.db.prepare("SELECT 1 AS x FROM sub_claim_ids WHERE claim = ?").bind(claim).first()) {
-      await record(); return this.withGroups((await held()).results.map(toQueueFile));
+      await record(); return this.withGroups((await this.bodies.resolve((await held()).results)).map(toQueueFile));
     }
     let hold = await this.prereqHold(now, opts.main);
     // (filing-order deferrals still behind an open pull request or batch: kept waiting, not claimed to be deferred again;
@@ -761,7 +783,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       if (st) console.log(`claim ${claim}: filing-order hold: ${st.held} held, ${opts.openPrs.size} open pull requests (due ${st.due}, behind an open one ${st.open}, freed by a sibling ${st.freed})`);
     } else console.log(`claim ${claim}: filing-order hold off: no open pull requests on the list`);
     const fresh = changes(await this.db.prepare("INSERT OR IGNORE INTO sub_claim_ids (claim, at) VALUES (?, ?)").bind(claim, nowIso).run());
-    if (!fresh) { await record(); return this.withGroups((await held()).results.map(toQueueFile)); }
+    if (!fresh) { await record(); return this.withGroups((await this.bodies.resolve((await held()).results)).map(toQueueFile)); }
     // Claimable: queued (and not deferred), or claimed under a lease that ran out; received before the cut-off; and no
     // earlier receipt of the same path from another submission still outstanding (receipt order holds across jobs).
     // A submission is claimed whole or not at all: none of its files deferred, held by a live claim, or behind an earlier
@@ -936,7 +958,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       if (!progressed) { if (got > 0 || !capHeld || capOff) break; capOff = true; } else capOff = false;   // (one fill round at a time)
     }
     if (got) await record();
-    return this.withGroups((await held()).results.map(toQueueFile));
+    return this.withGroups((await this.bodies.resolve((await held()).results)).map(toQueueFile));
   }
   /**
    * Lapsed leases (claimed, the lease run out, no report), found by a claim: back to the queue with the claim's attempt
@@ -1747,9 +1769,10 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
           if (!take.length) { stopBefore = seq; break; }   // the byte budget: the rest next time
           bytes += sum;
           const r = await this.db.prepare(
-            "SELECT r.seq, b.content FROM sub_receipts r JOIN sub_blobs b ON b.sha256 = r.sha256 WHERE r.seq IN (SELECT value FROM json_each(?))",
-          ).bind(JSON.stringify(take)).all<{ seq: number; content: string }>();
-          for (const x of r.results) lens.set(Number(x.seq), o.normLen(x.content));
+            "SELECT r.seq, r.sha256, b.content FROM sub_receipts r JOIN sub_blobs b ON b.sha256 = r.sha256 WHERE r.seq IN (SELECT value FROM json_each(?))",
+          ).bind(JSON.stringify(take)).all<{ seq: number; sha256: string; content: string | null }>();
+          // (bodies through lib/submitblobs.ts: one found nowhere is left alone, as a body gone)
+          for (const x of await this.bodies.resolve(r.results, "skip")) if (x.content !== null) lens.set(Number(x.seq), o.normLen(x.content));
           for (const t of take) if (!lens.has(t)) lens.set(t, -1);   // (its bytes gone: left alone)
         }
         const mine = lens.get(seq)!, cur = Number(h.norm_len);
@@ -1841,6 +1864,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     await this.init();
     const x = await this.db.prepare(`${CREDIT_SELECT} WHERE q.seq = ?`).bind(seq)
       .first<QueueRow & { landed_at?: string | null }>();
+    if (x) await this.bodies.resolve([x]);   // (its body, from D1 or R2: lib/submitblobs.ts)
     return x ? { ...toQueueFile(x), state: String(x.state), landedSha: x.landed_sha ?? null, landedAt: x.landed_at ?? null } : null;
   }
   // --- the index of main (lib/mainindex.ts) ---------------------------------------------------------------------------
