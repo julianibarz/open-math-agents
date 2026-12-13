@@ -1132,6 +1132,8 @@ lead() {
               retry_shared_group main-moved
               return 0 ;;
             *"HTTP 4"[0-9][0-9]*|*"error: 4"[0-9][0-9]*|*"protected branch"*|*"repository rule"*|*"[remote rejected]"*"hook declined"*)
+              # 13 Dec: name GitHub's throttling here (the lead's log only), so the dispatcher's back-off counts it once
+              [[ $OUT =~ (HTTP|error:)\ ?429|gitmon ]] && echo "group push throttled by GitHub (HTTP 429)"
               finish_group DEFER; return 0 ;;
             124:*|137:*|*"$REFS_FAIL"*|*"RPC failed"*|*"hung up"*|*"disconnect"*|*"timed out"*|*"HTTP 50"[0-9]*)
               if shared_push_landed; then

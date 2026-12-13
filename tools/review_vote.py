@@ -120,6 +120,7 @@ KIND_LOOPHOLE = "only exploits a loophole"
 KIND_CONFIRM = "genuinely new"
 CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f​-‏‪-‮⁦-⁩]")
 THROTTLED = re.compile(r"gitmon refuses|fail-fast:network|(HTTP|status)\s*429|429 Too Many Requests|haproxy|secondary rate limit|API rate limit", re.I)
+NOT_FOUND = re.compile(r"(HTTP|status)\s*404|404 Not Found|Not Found \(HTTP 404\)", re.I)
 URL = re.compile(r"https://[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[^\s<>\"'()\[\]`]*)?")
 
 
@@ -192,7 +193,7 @@ def exists_on_main(path):
         return True
     except RuntimeError as e:
         # only a 404 means absent: a throttled or failed read must not route a finding (13 Dec review), it stops the pass
-        if "404" in str(e) or "Not Found" in str(e):
+        if NOT_FOUND.search(str(e)):
             return False
         raise
 
@@ -202,7 +203,9 @@ def proof_authors(pid):
     None when it cannot be read: a check is then not recorded this time."""
     try:
         cs = api(f"repos/{REPO}/commits?sha=main&path={urllib.parse.quote('proofs/' + pid + '.lean')}&per_page=100") or []
-    except RuntimeError:
+    except RuntimeError as e:
+        if THROTTLED.search(str(e)):
+            raise   # stops the pass (13 Dec)
         return None
     return {(c.get("author") or {}).get("login", "").lower() for c in cs} - {""}
 

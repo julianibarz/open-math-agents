@@ -34,7 +34,7 @@ github_backoff_on() {  # $1 now
 # 13 Dec: under git-backend throttling a worker fails on a git read of its own (head fetch, contents read), or is cut by
 # its own 1200 s limit (exit 124, 137 after the kill grace): those count as failed reads. A group's DEFER does not (one
 # group failure would be recorded by each of its members, and it also has causes that are not GitHub's).
-GH_BACKOFF_GIT_ERRORS='cannot fetch the head|base64: (error: )?invalid input'
+GH_BACKOFF_GIT_ERRORS='cannot fetch the (confirmed )?head|base64: (error: )?invalid input|group push throttled by GitHub'
 github_backoff_record() {  # $1 exit code of verdict_one.sh, $2 its log (git_merge.log beside it is read too)
   github_backoff_on || return 0
   local mark=S
@@ -46,7 +46,7 @@ github_backoff_record() {  # $1 exit code of verdict_one.sh, $2 its log (git_mer
 }
 
 github_backoff_update() {  # $1 now, $2 the dispatcher's own target
-  local now=$1 target=$2 total=0 failed=0 t m cap
+  local now=$1 target=$2 total=0 failed=0 new_total=0 new_failed=0 t m cap
   if ! github_backoff_on "$now"; then
     GH_BACKOFF_CAP=0; GH_BACKOFF_UNTIL=0; GH_BACKOFF_PAUSE=0
     return 0
@@ -55,17 +55,19 @@ github_backoff_update() {  # $1 now, $2 the dispatcher's own target
   GH_BACKOFF_LAST=$now
   [[ -s $ROOT/gh-health.tsv ]] || return 0
   while read -r t m; do
-    [[ $t =~ ^[1-9][0-9]{9}$ ]] && (( t <= now && now - t <= 180 && t > GH_BACKOFF_SINCE )) || continue
+    [[ $t =~ ^[1-9][0-9]{9}$ ]] && (( t <= now && now - t <= 180 )) || continue
     total=$(( total + 1 ))
     [[ $m == F ]] && failed=$(( failed + 1 ))
+    # a step-down counts only outcomes after the last one (a burst halves once); recovery reads the whole window
+    if (( t > GH_BACKOFF_SINCE )); then new_total=$(( new_total + 1 )); [[ $m == F ]] && new_failed=$(( new_failed + 1 )); fi
   done < <(tail -n 400 "$ROOT/gh-health.tsv")
   cap=$(( GH_BACKOFF_CAP > 0 ? GH_BACKOFF_CAP : target ))
-  if (( total >= 8 && 2 * failed >= total )); then
+  if (( new_total >= 8 && 2 * new_failed >= new_total )); then
     cap=$(( cap / 2 )); (( cap >= 4 )) || cap=4
     GH_BACKOFF_PAUSE=$(( GH_BACKOFF_PAUSE > 0 ? 2 * GH_BACKOFF_PAUSE : 30 ))
     (( GH_BACKOFF_PAUSE <= 300 )) || GH_BACKOFF_PAUSE=300
     GH_BACKOFF_CAP=$cap; GH_BACKOFF_UNTIL=$(( now + GH_BACKOFF_PAUSE )); GH_BACKOFF_SINCE=$now
-    echo "$(date -u +%H:%M:%S) github backoff: $failed of $total worker reads failed in 3 min; cap $cap, admissions paused ${GH_BACKOFF_PAUSE}s" >> "$ROOT/merger_out.txt"
+    echo "$(date -u +%H:%M:%S) github backoff: $new_failed of $new_total worker reads failed in 3 min; cap $cap, admissions paused ${GH_BACKOFF_PAUSE}s" >> "$ROOT/merger_out.txt"
   elif (( GH_BACKOFF_CAP > 0 && total > failed && (failed == 0 || (total >= 4 && 5 * failed < total)) )); then
     GH_BACKOFF_PAUSE=0; GH_BACKOFF_UNTIL=0; cap=$(( cap + 8 ))
     if (( cap >= target )); then

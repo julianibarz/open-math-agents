@@ -179,24 +179,26 @@ review_vote_schedule() {  # "<every s> <max s>" for tools/review_vote.py from .g
   echo "1800 1200"
 }
 restart_log() { echo "$*"; echo "$(date -u +%H:%M:%S) $*" >> "$ROOT/merger_out.txt"; }
-final_drain() {  # $1 deadline (epoch): see the job's end below
-  local deadline=$1 i n now limit=$(( 1200 + ${MERGER_WORKER_KILL_GRACE:-30} + 60 ))
+final_drain() {  # $1 deadline (epoch): wait for every slot until then, then stop what is left, all together
+  local deadline=$1 i n now pids=()
   while :; do
     n=0; now=$(date -u +%s)
     for i in "${!SPID[@]}"; do
       [[ -n ${SPID[$i]:-} ]] || continue
-      if ! kill -0 "${SPID[$i]}" 2>/dev/null; then wait "${SPID[$i]}" 2>/dev/null || :; SPID[$i]=""; continue; fi
-      if [[ ${SLOT_T0[$i]:-} =~ ^[1-9][0-9]*$ ]] && (( now - SLOT_T0[$i] > limit )); then
-        restart_log "final drain: slot $i worker running $(( now - SLOT_T0[$i] ))s (limit ${limit}s), stopped; its row stays queued"
-        restart_kill "${SPID[$i]}"; SLOT_T0[$i]=""
-      fi
-      n=$(( n + 1 ))
+      if kill -0 "${SPID[$i]}" 2>/dev/null; then n=$(( n + 1 )); else wait "${SPID[$i]}" 2>/dev/null || :; SPID[$i]=""; fi
     done
     finish_slot_sync; n=$(( n + ${#SYNC_PIDS[@]} ))
     (( n > 0 && now < deadline )) || break
     sleep 2
   done
-  (( n == 0 )) || restart_log "final drain: $n slot(s) still running at the deadline, left to the job's end"
+  (( n > 0 )) || return 0
+  for i in "${!SPID[@]}"; do
+    [[ -n ${SPID[$i]:-} ]] || continue
+    restart_log "final drain: stopped slot $i at the deadline, its row stays queued for the next run"; pids+=("${SPID[$i]}")
+  done
+  for i in "${!SYNC_PIDS[@]}"; do pids+=("${SYNC_PIDS[$i]}"); done
+  MERGER_RESTART_KILL_GRACE=${MERGER_FINAL_KILL_GRACE:-10} restart_kill "${pids[@]}"
+  for i in "${!SPID[@]}"; do [[ -n ${SPID[$i]:-} ]] && ! kill -0 "${SPID[$i]}" 2>/dev/null && { wait "${SPID[$i]}" 2>/dev/null || :; SPID[$i]=""; }; done
   return 0
 }
 restart_procs() {  # $@ root pids: "pid pgid" for each live root and each of its descendants
@@ -1632,7 +1634,7 @@ while [ "$(date -u +%s)" -lt "$END" ]; do
     SLOT_TICKET[$i]=$OMA_ORDER_TICKET
     if [[ "$OMA_ORDER_MODE" = use ]]; then SLOT_FAST[$i]=1; fi
     if [[ -n "$PICKED_HEAD" ]]; then SLOT_HEADS[$i]=$PICKED_HEAD; fi
-    ordered_verdict "$ID" "$SHA" "$ATT" "$URL" "$OLD" "$i" "$CONC" "$TITLE" "${MODE:-}" & SPID[$i]=$!; SLOT_T0[$i]=$NOW
+    ordered_verdict "$ID" "$SHA" "$ATT" "$URL" "$OLD" "$i" "$CONC" "$TITLE" "${MODE:-}" & SPID[$i]=$!
     exec {ORDER_FD}>&-
     RUNNING_REVIEWS=$(( RUNNING_REVIEWS + 1 ))
   done
@@ -1651,13 +1653,11 @@ stop_pollers
 request_durable_writer_stop || restart_log "merger: could not request durable writer stop"
 wait_durable_writer || exit 1
 # 13 Dec: an unbounded wait_slots here waited 20 minutes for one worker wedged since 11:28Z (its timeout had no -k)
-# until Actions cancelled the job: no final state save, the standby took over 41 minutes after the last merge.
-# final_drain waits for the slots until min(now + MERGER_FINAL_DRAIN (600), END + 900) (the job has 1,200 s past END),
-# stops only a worker older than its own limit (1200 s + kill grace + 60 s: wedged, past any push or credit), and
-# leaves the rest running (as the job's end always did; their rows stay queued for the next run).
-printf '%s\n' "${QL[@]:$QI}" | awk 'NF' > queue.tsv
-FINAL_DEADLINE=$(( $(date -u +%s) + ${MERGER_FINAL_DRAIN:-600} )); (( FINAL_DEADLINE <= END + 900 )) || FINAL_DEADLINE=$(( END + 900 ))
-final_drain "$FINAL_DEADLINE"
+# until Actions cancelled the job: no final state save, the standby took over 41 minutes after the last merge. The job
+# has 1,200 s past END (timeout-minutes 355 vs MERGER_SECONDS 20100) and a worker at most 1,230 s (timeout -k 30 1200):
+# wait for every slot until END + MERGER_FINAL_DRAIN_AFTER_END (1,020 s, leaving 180 s for the saves and the upload),
+# as before, then stop what is left together; its rows stay queued (the next run's recovery sweep). Saves come after.
+final_drain $(( END + ${MERGER_FINAL_DRAIN_AFTER_END:-1020} ))
 printf '%s\n' "${QL[@]:$QI}" | awk 'NF' > queue.tsv; state_save
 echo stop > "$ROOT/ledger_loop.id"; kill "$LLOOP" 2>/dev/null; timeout -k 5 120 bash "$ROOT/base/tools/ledger_post.sh" once   # last lines
 wait "$LLOOP" 2>/dev/null
