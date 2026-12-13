@@ -299,7 +299,11 @@ jobs:
           BATCH_BLOCKERS_PER_PASS: ${{ vars.BATCH_BLOCKERS_PER_PASS || '4' }}
           BATCH_BLOCKERS_SHARE: ${{ vars.BATCH_BLOCKERS_SHARE || '50' }}   # (percent of a pass blockers may start in)
           SHARD_SITE_CLAIMS: ${{ vars.SITE_CLAIMS_PER_PASS || '1' }}   # (the loop's shards: site claims per pass, below)
-          SHARD_SITE_MAX: ${{ vars.SHARD_SITE_BATCH_MAX || '10' }}   # (the loop's shards: files per site claim, below)
+          SHARD_SITE_MAX: ${{ vars.SHARD_SITE_BATCH_MAX || '' }}   # (the loop's shards: files per site claim, below; unset: 10, or 200 under .github/publisher-lanes)
+          # the decision store (tools/writer_admission.py offer-lane / wait), read only while .github/publisher-lanes is
+          # "use" on main (tools/batch_lib.sh publisher_lanes_on): the [batch] and [site] landings go to the publisher
+          OMA_WRITER_PG_URL: ${{ secrets.OMA_WRITER_PG_URL }}
+          OMA_WRITER_PG_CA_PEM: ${{ vars.OMA_WRITER_PG_CA_PEM }}
           BATCH_SWEEP_ALONE: ${{ vars.BATCH_SWEEP_ALONE || '1' }}   # (shard 0 sweeps credit only; 0: it also checks its share, tools/batch_pr.sh)
           # the loop's shards that take site claims (tools/batch_pr.sh SITE_CLAIM_SHARDS; variable, default "0,1": shard 0
           # and shard 1, which sweeps no credit, so needsLocal files never wait only behind shard 0's sweeps; the lanes take
@@ -308,6 +312,18 @@ jobs:
         run: |
           set -o pipefail
           date +%s > "$RUNNER_TEMP/work-start"
+          if [[ -n $OMA_WRITER_PG_CA_PEM ]]; then   # (the store's CA, as writer-database-preflight.yml)
+            OMA_WRITER_PG_CA_FILE=$(mktemp "$RUNNER_TEMP/oma-writer-ca.XXXXXXXX"); printf '%s\n' "$OMA_WRITER_PG_CA_PEM" > "$OMA_WRITER_PG_CA_FILE"
+            export OMA_WRITER_PG_CA_FILE
+          fi
+          unset OMA_WRITER_PG_CA_PEM
+          # files per site claim in the loop's shards: the variable SHARD_SITE_BATCH_MAX, else 10, or 200 while
+          # .github/publisher-lanes on main reads "use <expiry>" (PB4: one claim is one landing request to the publisher)
+          if [[ -z $SHARD_SITE_MAX ]]; then
+            SHARD_SITE_MAX=10
+            if read -r lanes_mode lanes_until _ < .github/publisher-lanes 2>/dev/null && [[ $lanes_mode == use && $lanes_until =~ ^[0-9]{1,12}$ ]] &&
+               (( 10#$lanes_until > $(date +%s) )); then SHARD_SITE_MAX=200; fi
+          fi
           if [[ -n $SITE_RELEASE ]]; then
             bash tools/site_batch.sh --release "$SITE_RELEASE" 2>&1 | tee batch-report.txt   # a maintainer's release, alone
           elif [[ -n $PR ]]; then

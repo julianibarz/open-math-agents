@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# PB4, the [batch] lane through the publisher (.github/publisher-lanes "use <expiry>" on main): tools/batch_pr.sh against
+# a local origin, a stub checker, gh and credit (as tests/test_batch_pr.sh) and a stub of the decision store's CLI and
+# the publisher (tests/publisher_stub.py). The landing commit is planned and offered as ONE row (lane batch, ref_key the
+# pull request, parents [its head], the accepted files in phase order, checked_base); merged: the comment, credit and
+# holds run on the publisher's commit; returned whole when one member fails at the publisher (another writer landed one
+# of its files first): planned again without it and offered again; not decided in time, or the offer refused: left open
+# as after a refused push; a group of the loop (--land-group): each member its own row; the control off: the batch
+# pushes itself as before and the store is never asked. Run: bash tests/test_publisher_lanes_batch.sh
+set -uo pipefail
+# (each case changes the stubbed search: the list shared between jobs, tools/batch_lib.sh shared_open_batches, is
+# tested in tests/test_open_share.sh)
+export BATCH_LIST_SHARE=0
+unset CHECK_MEM_ALONE CHECK_MEM
+here=$(cd "$(dirname "$0")/.." && pwd)
+fx=$(mktemp -d)
+trap 'rm -rf "$fx"' EXIT
+FAILS=0; fail() { echo "FAIL: $*" >&2; FAILS=$((FAILS + 1)); }
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+export REPO=o/r OMA_SITE=http://127.0.0.1:9   # no site: tools/site_batch.sh (in the loop) finds it not live
+export BATCH_LIST_GAP=0 BATCH_LIST_RETRY_SLEEP=0   # the open-batch listing's pauses (tools/batch_lib.sh list_open_batches)
+
+# stub gh: the pull request, the comment and the close are recorded
+mkdir -p "$fx/bin"
+cat > "$fx/bin/gh" <<EOF
+#!/usr/bin/env bash
+args=" \$* "
+if [[ \$args == *" -X POST "*"/comments "* ]]; then
+  dest="$fx/comment.json"; [[ \$args == *"/issues/8/comments "* ]] && dest="$fx/comment.8.json"
+  for (( i=1; i<=\$#; i++ )); do [[ \${!i} == --input ]] && { j=\$((i+1)); cp "\${!j}" "\$dest"; }; done; echo '{}'; exit 0
+fi
+if [[ \$args == *" -X PATCH "* ]]; then echo closed >> "$fx/closed"; echo '{}'; exit 0; fi
+if [[ \$args == *"search/issues"* ]]; then cat "$fx/search.txt" 2>/dev/null || echo 7; exit 0; fi
+if [[ \$args == *"repos/o/r/pulls/7 "* ]]; then cat "$fx/pr.json"; exit 0; fi
+if [[ \$args == *"repos/o/r/pulls/8 "* ]]; then cat "$fx/pr8.json"; exit 0; fi
+echo "unexpected gh \$*" >&2; exit 1
+EOF
+chmod +x "$fx/bin/gh"
+export PATH="$fx/bin:$PATH"
+
+# stub checker (tools/batch_check.sh commit <dir> <pr> <commit>): the file the commit adds is rejected if main ($WS's
+# HEAD) has it, if it says sorry, or if it is a proof whose statement is not in the checked tree; else accepted. Its
+# times line goes to standard error as tools/batch_check.sh's does; FAULT_ONCE: that file's first check is a fault.
+cat > "$fx/check.sh" <<'EOF'
+#!/usr/bin/env bash
+c=$4; f=$(git -C "$WS" diff --name-only "$c^" "$c")
+if [[ $f == "${FAULT_ONCE:-}" && ! -e $BC/fault-once ]]; then
+  touch "$BC/fault-once"; echo 'check times: wall=9.00 total=8.90' >&2; echo '{"verdict":"fault","reason":"simulated"}'; exit 0
+fi
+echo 'check times: wall=0.50 cpu=0.40 maxrss_mb=12 lint=0.10 total=0.45' >&2
+[[ -n ${DEFER_ON:-} && $f == "$DEFER_ON" ]] && { echo '{"verdict":"defer","reason":"could not read the proof on main"}'; exit 0; }
+if [[ -n ${ACCEPT_ALL:-} ]]; then [[ -n ${MOVE_MAIN_ON:-} && $f == "$MOVE_MAIN_ON" ]] && bash "$MOVE_MAIN_SCRIPT"; echo '{"verdict":"accepted","reason":""}'; exit 0; fi
+if git -C "$WS" cat-file -e "HEAD:$f" 2>/dev/null; then echo '{"verdict":"rejected","reason":"already on main"}'; exit 0; fi
+if git -C "$WS" show "$c:$f" | grep -q sorry; then echo '{"verdict":"rejected","reason":"uses sorry"}'; exit 0; fi
+id=$(basename "$f" .lean); pre=""
+case "$f" in
+  reductions/*) tgt=${id%.R*}; if [[ $tgt =~ ^(.+\.R[0-9]+)\.H[0-9]+$ ]]; then pre=reductions/${BASH_REMATCH[1]}.lean; else pre=statements/$tgt.lean; fi ;;
+  proofs/*) if [[ $id =~ ^(.+\.R[0-9]+)\.H[0-9]+$ ]]; then pre=reductions/${BASH_REMATCH[1]}.lean; else pre=statements/$id.lean; fi ;;
+esac
+if [[ -n $pre && " ${FC_IDS:-} " != *" $id "* ]] && ! git -C "$WS" cat-file -e "$c:$pre" 2>/dev/null; then echo '{"verdict":"rejected","reason":"no statement"}'; exit 0; fi
+[[ -n ${MOVE_MAIN_ON:-} && $f == "$MOVE_MAIN_ON" ]] && bash "$MOVE_MAIN_SCRIPT"
+[[ -n ${MOVE_HEAD_ON:-} && $f == "$MOVE_HEAD_ON" ]] && jq '.head.sha = "0000000000000000000000000000000000000000"' "$PR_JSON" > "$PR_JSON.n" && mv "$PR_JSON.n" "$PR_JSON"
+echo '{"verdict":"accepted","reason":""}'
+EOF
+export CHECK="$fx/check.sh" PR_JSON="$fx/pr.json"
+# the site's list of open pull requests (filing order): none waiting, unless a test says otherwise
+echo '{"asOf": "2099-01-01T00:00:00Z", "earliest": {}}' > "$fx/order.json"; export BATCH_ORDER_FILE="$fx/order.json"
+echo '{"earliest": {}}' > "$fx/receipts.json"; export BATCH_RECEIPTS_FILE="$fx/receipts.json"   # the site's queue: no receipts
+
+setup() {  # main: statements/old.lean, statements/s2.lean, a stub credit; PR 7 head: the batch
+  rm -rf "$fx/origin.git" "$fx/seed" "$fx/ws" "$fx/bc" "$fx/comment.json" "$fx/closed" "$fx/credits.log" "$fx/pending"
+  git init -q --bare -b main "$fx/origin.git"
+  git init -q -b main "$fx/seed"
+  mkdir -p "$fx/seed/tools" "$fx/seed/data" "$fx/seed/statements" "$fx/seed/proofs" "$fx/seed/reductions"
+  cat > "$fx/seed/tools/credit.sh" <<EOF
+#!/usr/bin/env bash
+f=\$(jq -r ".[0].filename" "\$CREDIT_FILES")
+echo "\$1 \$f \$(jq -r .html_url "\$CREDIT_PR") \$MERGE_SHA" >> $fx/credits.log
+if [[ -e $fx/pending && \$f == proofs/new.lean ]]; then echo '{"error":"not_formalized_yet"}'; else echo '{"ok":true}'; fi
+EOF
+  echo '{}' > "$fx/seed/data/catalog.json"
+  echo "old" > "$fx/seed/statements/old.lean"; echo "s2" > "$fx/seed/statements/s2.lean"
+  git -C "$fx/seed" add -A && GIT_COMMITTER_DATE="2026-11-01T00:00:00Z" git -C "$fx/seed" commit -qm main   # statements long on main
+  if [[ -n ${FRESH:-} ]]; then echo "fresh" > "$fx/seed/statements/fresh.lean"; git -C "$fx/seed" add -A && git -C "$fx/seed" commit -qm "a statement lands now"; fi
+  git -C "$fx/seed" push -q "file://$fx/origin.git" main
+  git -C "$fx/seed" checkout -q -b batch
+  echo "new statement" > "$fx/seed/statements/new.lean"     # accepted
+  echo "proof of new" > "$fx/seed/proofs/new.lean"          # accepted: its statement travels with it
+  echo "proof of s2" > "$fx/seed/proofs/s2.lean"            # accepted (statement on main)
+  echo "orphan" > "$fx/seed/proofs/orphan.lean"             # rejected: no statement
+  echo "again" > "$fx/seed/statements/old.lean"             # rejected: already on main (modified statement)
+  echo "sorry" > "$fx/seed/statements/bad.lean"             # rejected: sorry
+  echo "notes" > "$fx/seed/README.md"                       # rejected: not a submission
+  if [[ -n ${WITH_FC:-} ]]; then echo "fc proof" > "$fx/seed/proofs/Erdos1.lean"; fi
+  if [[ -n ${FRESH:-} ]]; then echo "proof of fresh" > "$fx/seed/proofs/fresh.lean"; fi
+  if [[ -n ${WITH_ODD:-} ]]; then echo "odd" > "$fx/seed/notes@x|y.md"; fi
+  if [[ -n ${WITH_REDUCTION:-} ]]; then echo "r" > "$fx/seed/reductions/s2.R1.lean"; echo "step" > "$fx/seed/proofs/s2.R1.H1.lean"; fi
+  git -C "$fx/seed" add -A && git -C "$fx/seed" commit -qm batch
+  git -C "$fx/seed" push -q "file://$fx/origin.git" "HEAD:refs/pull/7/head"
+  head=$(git -C "$fx/seed" rev-parse HEAD)
+  jq -n --arg h "$head" --arg t "${TITLE:-[batch] seven files}" --arg u "${AUTHOR:-Alice}" \
+    '{number: 7, state: "open", title: $t, user: {login: $u}, base: {ref: "main"}, head: {sha: $h}, html_url: "https://github.com/o/r/pull/7", created_at: "2026-12-01T00:00:00Z", body: ""}' > "$fx/pr.json"
+  git clone -q --filter=blob:none --no-checkout "file://$fx/origin.git" "$fx/ws"
+  git -C "$fx/ws" sparse-checkout set tools data reductions statements
+  git -C "$fx/ws" checkout -q main
+  mkdir -p "$fx/repo/.github" "$fx/repo/tools"
+  cp "$here/tools/batch_pr.sh" "$here/tools/batch_lib.sh" "$here/tools/gh_get.sh" "$fx/repo/tools/"
+}
+run() { WS="$fx/ws" BC="$fx/bc" LANES=2 bash "$fx/repo/tools/batch_pr.sh" 7 > "$fx/out" 2> "$fx/err"; }
+export PUB="$fx/pub" PUB_ORIGIN="$fx/origin.git" PUBLISHER_CLI="python3 -I $here/tests/publisher_stub.py" LANE_WAIT_SLICE=1
+lanes() {  # <mode line>: .github/publisher-lanes on origin's main (a commit of its own); the stub's state emptied
+  local d; d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; mkdir -p "$d/c/.github"
+  printf '%s\n' "$1" > "$d/c/.github/publisher-lanes"; git -C "$d/c" add -A && git -C "$d/c" commit -qm lanes && git -C "$d/c" push -q origin main
+  rm -rf "$d" "$PUB"; mkdir -p "$PUB"
+  main0=$(git --git-dir="$fx/origin.git" rev-parse main)
+}
+ON="use 4102444800"
+offers() { jq -c "$1" "$PUB/offers.log"; }
+body() { jq -r .body "$fx/comment.json" 2>/dev/null; }
+# (a push gap that would hold a push of the batch's own for 15 minutes: never waited for through the publisher)
+export BATCH_PUSH_GAP=900 BATCH_PUSH_STAMP="$fx/stamp"
+
+# P1. One row, merged: the publisher's two-parent commit is the landing; credit and comment on it.
+setup; lanes "$ON"; date +%s > "$fx/stamp"
+echo publish > "$PUB/answers"
+run || fail "P1: $(tail -5 "$fx/err")"
+[[ $(wc -l < "$PUB/offers.log") == 1 ]] || fail "P1: one offer: $(cat "$PUB/offers.log" 2>/dev/null)"
+offers 'select(.lane == "batch" and .key == "7" and .head == "'"$head"'" and .parents == ["'"$head"'"] and .checked_base == "'"$main0"'"
+  and [.files[].path] == ["statements/new.lean", "proofs/new.lean", "proofs/s2.lean"] and (.files | all(.mode == "100644" and (.blob | test("^[0-9a-f]{40}$"))))
+  and .at == "2026-12-01T00:00:00Z" and .objects_ref == "refs/pull/7/head" and (.message | startswith("[batch] 3 files from @Alice (#7)")))' | grep -q . || fail "P1: the request: $(cat "$PUB/offers.log")"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+[[ $(awk '{ print $3 }' "$PUB/published.log") == "$tip" && $(git --git-dir="$fx/origin.git" log -1 --format=%P "$tip") == "$main0 $head" ]] || fail "P1: main is not the publisher's two-parent commit"
+grep -qF "7 proofs/s2.lean https://github.com/o/r/pull/7#proofs/s2.lean $tip" "$fx/credits.log" || fail "P1: credit: $(cat "$fx/credits.log" 2>/dev/null)"
+grep -qF '3 merged in' <<< "$(body)" && grep -qF '`proofs/s2.lean` | merged |' <<< "$(body)" || fail "P1: comment: $(body)"
+! grep -q 'push gap\|merger.s turn' "$fx/err" || fail "P1: a push gap or the merger's turn waited for"
+
+# P2. Returned whole: another writer lands proofs/s2.lean first, so the publisher's re-validation fails one member and
+# returns the row; the batch is planned again on the new main without that file and offered again: the rest lands.
+setup; lanes "$ON"
+printf '%s\n' "intrude proofs/s2.lean someone-elses-proof" check > "$PUB/answers"
+run || fail "P2: $(tail -5 "$fx/err")"
+[[ $(wc -l < "$PUB/offers.log") == 2 ]] || fail "P2: two offers: $(cat "$PUB/offers.log")"
+[[ $(offers '[.files[].path] | join(" ")' | tr -d '"' | tr '\n' '|') == "statements/new.lean proofs/new.lean proofs/s2.lean|statements/new.lean proofs/new.lean|" ]] ||
+  fail "P2: the second offer without the file: $(offers '[.files[].path]')"
+grep -q '#7: returned whole by the publisher (inputs: proofs/s2.lean is on main): planned again on main' "$fx/err" || fail "P2: not logged: $(grep '#7' "$fx/err")"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+[[ $(git --git-dir="$fx/origin.git" diff --name-only "$tip^1" "$tip" | sort | tr '\n' ' ') == "proofs/new.lean statements/new.lean " && $(git --git-dir="$fx/origin.git" rev-parse "$tip^2") == "$head" ]] || fail "P2: landed"
+grep -qF '`proofs/s2.lean` | rejected | landed on main from another pull request while this batch was checked' <<< "$(body)" || fail "P2: comment: $(body)"
+
+# P3. Not decided in time: left open as after a refused push (nothing merged, not closed); its row stays in the store.
+setup; lanes "$ON"
+rc=0; BATCH_LANE_WAIT=2 run || rc=$?
+[[ $rc == 1 ]] || fail "P3: left open is exit 1, as a refused push: rc $rc"
+[[ $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" && ! -e $fx/closed ]] || fail "P3: merged or closed"
+grep -q '#7: offered, not merged within 2s: left open' "$fx/err" && grep -qF 'nothing was merged' <<< "$(body)" || fail "P3: $(grep '#7' "$fx/err") / $(body)"
+[[ ! -s $fx/credits.log ]] || fail "P3: credited"
+
+# P4. The offer refused (admission closed): not waited for, left open.
+setup; lanes "$ON"; echo closed > "$PUB/offer_answer"
+rc=0; run || rc=$?; [[ $rc == 1 ]] || fail "P4: rc $rc"
+[[ ! -e $PUB/waits.log && $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" && ! -e $fx/closed ]] || fail "P4: waited, merged or closed"
+grep -q '#7: the publisher took no row (closed): left open' "$fx/err" || fail "P4: not logged"
+
+# P5. The loop's group (--land-group): each checked member offered as its own row; merged, credited and reported as in a
+# group push.
+setup; lanes "$ON"
+rc=0; WS="$fx/ws" BC="$fx/bc.7" BATCH_DEFER=1 LANES=2 bash "$fx/repo/tools/batch_pr.sh" 7 > "$fx/out" 2> "$fx/err" || rc=$?
+[[ $rc == 10 ]] || fail "P5: checked and saved: rc $rc $(tail -3 "$fx/err")"
+echo publish > "$PUB/answers"
+WS="$fx/ws" BC="$fx/bc" LANES=2 bash "$fx/repo/tools/batch_pr.sh" --land-group 7 > "$fx/out" 2> "$fx/err" || fail "P5: $(tail -5 "$fx/err")"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+[[ $(wc -l < "$PUB/offers.log") == 1 && $(git --git-dir="$fx/origin.git" log -1 --format=%P "$tip") == "$main0 $head" ]] || fail "P5: $(cat "$PUB/offers.log") $(tail -5 "$fx/err")"
+grep -qx "MERGED=$tip" "$fx/bc.7/land.sh" && grep -q 'publisher lanes: 1 batches offered' "$fx/err" || fail "P5: land.sh: $(cat "$fx/bc.7/land.sh" 2>/dev/null)"
+grep -qF "7 proofs/s2.lean https://github.com/o/r/pull/7#proofs/s2.lean $tip" "$fx/credits.log" && grep -qF '3 merged in' <<< "$(body)" || fail "P5: credit / comment"
+# a member the publisher does not decide in time: left open (PUSH_FAILED), nothing merged
+setup; lanes "$ON"
+WS="$fx/ws" BC="$fx/bc.7" BATCH_DEFER=1 LANES=2 bash "$fx/repo/tools/batch_pr.sh" 7 > /dev/null 2>&1
+BATCH_LANE_WAIT=2 WS="$fx/ws" BC="$fx/bc" LANES=2 bash "$fx/repo/tools/batch_pr.sh" --land-group 7 > "$fx/out" 2> "$fx/err" || fail "P5b: $(tail -5 "$fx/err")"
+grep -qx 'PUSH_FAILED=1' "$fx/bc.7/land.sh" && [[ $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" && ! -e $fx/closed ]] || fail "P5b: $(cat "$fx/bc.7/land.sh")"
+
+# P6. The control off, or expired: the batch pushes itself (one commit, the head as second parent), the store never asked.
+for mode in "off 4102444800" "use 1000"; do
+  setup; lanes "$mode"
+  BATCH_PUSH_GAP=0 run || fail "P6 $mode: $(tail -5 "$fx/err")"
+  tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+  [[ ! -e $PUB/offers.log && ! -e $PUB/waits.log ]] || fail "P6 $mode: the store was asked"
+  [[ $(git --git-dir="$fx/origin.git" log -1 --format=%P "$tip") == "$main0 $head" ]] || fail "P6 $mode: not pushed by the batch"
+done
+
+if (( FAILS )); then echo "$FAILS failure(s)" >&2; exit 1; fi
+echo "test_publisher_lanes_batch: ok"

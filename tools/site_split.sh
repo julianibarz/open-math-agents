@@ -668,7 +668,7 @@ split_batches() {
 }
 # split_landed_here <index> (land, a file the claim still holds): 0 when this claim's own landing of it is on main (a
 # land job that pushed and then could not report: its rerun), LANDED_AT set to it. Only a "[site] N files (claim
-# <this claim>)" commit on main's first-parent line since START, with one parent, authored and committed by the job's
+# <this claim>)" (or the publisher's "(claims ... <this claim> ...)") commit on main's first-parent line since START, with one parent, authored and committed by the job's
 # identity, whose Receipt: line names this receipt at its path, and that holds the claim's blob there
 split_landed_here() {
   local i=$1 c
@@ -680,8 +680,12 @@ split_landed_here() {
     log "${PATHS[$i]} (receipt ${SEQ[$i]}): landed by this claim already ($c): reported landed"
     return 0
   done < <("${G[@]}" log --first-parent --format='%H%x09%P%x09%an%x09%ae%x09%cn%x09%ce%x09%s' "$SPLIT_START..refs/batch/main" -- 2> /dev/null |
-    awk -F'\t' -v n="$BOT_NAME" -v e="$BOT_EMAIL" -v s="[site] " -v t=" files (claim $CLAIM)" \
-      '$2 ~ /^[0-9a-f]+$/ && length($2) == 40 && $3 == n && $4 == e && $5 == n && $6 == e && index($7, s) == 1 && substr($7, length($7) - length(t) + 1) == t { print $1 }')
+    awk -F'\t' -v n="$BOT_NAME" -v e="$BOT_EMAIL" -v s="[site] " -v t=" files (claim $CLAIM)" -v cl="$CLAIM" \
+      '$2 ~ /^[0-9a-f]+$/ && length($2) == 40 && $3 == n && $4 == e && $5 == n && $6 == e {
+         if (index($7, s) == 1 && substr($7, length($7) - length(t) + 1) == t) { print $1; next }
+         # (the publisher'"'"'s aggregated [site] commit of a turn, .github/publisher-lanes: "(claims c1 c2 ...)" naming this claim)
+         if ($7 ~ /^\[site\] [0-9]+ files \(claims c[0-9]+( c[0-9]+)*\)$/) { x = $7; sub(/^.*\(claims /, "", x); sub(/\)$/, "", x)
+           k = split(x, a, " "); for (j = 1; j <= k; j++) if (a[j] == cl) { print $1; break } } }')
   return 1
 }
 # split_gate (land): only the files the claim still holds; those this claim landed already (split_landed_here) reported

@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# PB4 (.github/publisher-lanes): the lanes' shared pieces in tools/batch_lib.sh, against a stubbed decision-store CLI
+# (tools/writer_admission.py offer-lane / wait): the control file's reading, an offer and its wait (merged, returned,
+# timeout, a refused offer, conflict and a store that fails for a moment), the [site] subject of the publisher's
+# aggregated commit, and the site handoff's outbox (written before the offer, replayed idempotently by claim and entry
+# hash, a lost reply from the site sent again, compaction). Run: bash tests/test_publisher_lanes.sh
+set -uo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+fx=$(mktemp -d); trap 'rm -rf "$fx"' EXIT
+FAILS=0
+fail() { echo "FAIL: $*" >&2; FAILS=$((FAILS + 1)); }
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+WS="$fx/ws"; BC="$fx/bc"; ROOT=$here; mkdir -p "$BC"
+git init -q -b main "$WS"; echo x > "$WS/x"; git -C "$WS" add -A; git -C "$WS" commit -qm base
+source "$here/tools/batch_lib.sh"
+
+# --- the control file -------------------------------------------------------------------------------------------------
+ctl() { mkdir -p "$WS/.github"; if [[ $1 == none ]]; then git -C "$WS" rm -q -f --ignore-unmatch .github/publisher-lanes; else printf '%s\n' "$1" > "$WS/.github/publisher-lanes"; git -C "$WS" add -A; fi; git -C "$WS" commit -qm ctl --allow-empty; }
+ctl none;                                    ! publisher_lanes_on HEAD || fail "no control file: on"
+ctl "use $(( $(date +%s) + 3600 ))";         publisher_lanes_on HEAD || fail "use <future>: off"
+ctl "use $(( $(date +%s) - 1 ))";            ! publisher_lanes_on HEAD || fail "use <past>: on"
+ctl "off $(( $(date +%s) + 3600 ))";         ! publisher_lanes_on HEAD || fail "off: on"
+ctl "shadow $(( $(date +%s) + 3600 ))";      ! publisher_lanes_on HEAD || fail "shadow: on"
+ctl "use soon";                              ! publisher_lanes_on HEAD || fail "use <garbage>: on"
+! publisher_lanes_on "" || fail "no commit: on"
+
+# --- offer and wait, with a scripted CLI --------------------------------------------------------------------------------
+# $fx/offer: offer-lane's answer; $fx/waits: one answer per wait (none left: timeout); every call logged
+cat > "$fx/cli.sh" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "$fx/calls"
+case \$1 in
+  offer-lane) [[ -f \$6 ]] || { echo "no request" >&2; exit 2; }; cat "$fx/offer" ;;
+  wait) a=\$(head -1 "$fx/waits" 2>/dev/null); sed -i 1d "$fx/waits" 2>/dev/null; [[ \$a == FAIL ]] && exit 1; echo "\${a:-timeout}" ;;
+esac
+EOF
+chmod +x "$fx/cli.sh"; export PUBLISHER_CLI="bash $fx/cli.sh" LANE_WAIT_SLICE=1
+echo '{"files": []}' > "$fx/req.json"
+ow() { : > "$fx/calls"; printf '%s\n' "$1" > "$fx/offer"; printf '%s' "$2" > "$fx/waits"; lane_offer_wait batch 7 "$(printf 'a%.0s' {1..40})" 2026-12-01T00:00:00Z "$fx/req.json" "${3:-30}"; }
+M=$(printf 'b%.0s' {1..40}); M=${M//b/0}; M=1${M:1}
+[[ $(ow acknowledged "merged $M"$'\n') == "merged $M" ]] || fail "merged: $(ow acknowledged "merged $M"$'\n')"
+grep -q "^offer-lane batch 7 a\{40\} 2026-12-01T00:00:00Z $fx/req.json$" "$fx/calls" || fail "offer-lane arguments: $(cat "$fx/calls")"
+grep -q "^wait batch 7 a\{40\} 1$" "$fx/calls" || fail "wait arguments (slice): $(cat "$fx/calls")"
+[[ $(ow acknowledged $'returned inputs: proofs/x.lean on main\n') == "returned inputs: proofs/x.lean on main" ]] || fail "returned"
+[[ $(ow acknowledged $'timeout\ntimeout\n' 2) == timeout ]] || fail "timeout"
+(( $(grep -c '^wait ' "$fx/calls") >= 2 )) || fail "timeout: the budget is waited for in slices: $(cat "$fx/calls")"
+[[ $(ow acknowledged "timeout"$'\n'"merged $M"$'\n') == "merged $M" ]] || fail "merged after a slice timed out"
+[[ $(ow acknowledged $'FAIL\ngarbage\n'"merged $M"$'\n' 30) == "merged $M" ]] || fail "a failing store is asked again within the budget"
+for d in full closed retry; do [[ $(ow "$d" "") == "refused $d" ]] || fail "offer $d"; ! grep -q '^wait' "$fx/calls" || fail "offer $d: waited"; done
+[[ $(ow "" "") == "refused error" ]] || fail "offer printing nothing"
+[[ $(ow conflict "merged $M"$'\n') == "merged $M" ]] || fail "conflict: the stored row is waited for"
+[[ $(ow merged "merged $M"$'\n') == "merged $M" ]] || fail "decided already: its commit read by wait"
+[[ $(ow acknowledged $'merged nonsense\n'"merged $M"$'\n') == "merged $M" ]] || fail "a merged line without a commit id is not believed"
+
+# --- the publisher's aggregated [site] subject ---------------------------------------------------------------------------
+[[ $(site_subject_claims '[site] 3 files (claim c12)') == c12 ]] || fail "one claim"
+[[ $(site_subject_claims '[site] 9 files (claims c12 c13 c140)') == c12,c13,c140 ]] || fail "several claims"
+[[ -z $(site_subject_claims '[site] 9 files (claims c12 x13)') && -z $(site_subject_claims 'fix (#12)') && -z $(site_subject_claims '[site] 2 files (claim c1) extra') ]] ||
+  fail "not a landing subject"
+
+# --- the outbox -------------------------------------------------------------------------------------------------------------
+export SITE_OUTBOX="$fx/outbox.tsv"
+E1=$(printf 'e1' | sha256sum | cut -d' ' -f1); E2=$(printf 'e2' | sha256sum | cut -d' ' -f1); E3=$(printf 'e3' | sha256sum | cut -d' ' -f1)
+K1=$(printf '%040d' 1); K2=$(printf '%040d' 2)
+printf '%s\n' "11 $E1 statements/a.lean" "12 $E2 proofs/a.lean" | outbox_put offered c1 "$K1" - || fail "outbox_put"
+printf '%s\n' "13 $E3 proofs/b.lean" | outbox_put offered c2 "$K2" - || fail "outbox_put c2"
+[[ $(outbox_offered_elsewhere c9 "$E1") == "c1 $K1" ]] || fail "offered elsewhere: $(outbox_offered_elsewhere c9 "$E1")"
+[[ -z $(outbox_offered_elsewhere c1 "$E1") ]] || fail "offered by the same claim is not elsewhere"
+[[ -z $(outbox_offered_elsewhere c9 -) ]] || fail "no entry hash: nothing matched"
+# the site (queue_api, the caller's): $fx/site: "lost" (the reply lost: no answer, the report applied), else answers
+# ok true for every seq, except the seqs in $fx/gone (no longer held by that claim: ok false). Applied reports in sitelog.
+queue_api() {
+  local m; m=$(head -1 "$fx/site" 2>/dev/null); sed -i 1d "$fx/site" 2>/dev/null
+  jq -c '.' <<< "$1" >> "$fx/sitelog"
+  [[ $m == lost ]] && return 1
+  jq -c --slurpfile g <(cat "$fx/gone" 2>/dev/null) '{results: [.results[] | {seq, ok: (.seq as $s | $g | any(. == $s) | not)}]}' <<< "$1"
+}
+: > "$fx/gone"; : > "$fx/sitelog"
+# c1's row merged in the store, c2's not decided yet; the first report's reply is lost
+printf '%s\n' "merged $M" timeout > "$fx/waits"; echo lost > "$fx/site"
+outbox_replay 1
+[[ $(outbox_latest | awk -F'\t' '$3 == "c1" { print $2 }' | sort -u) == merged ]] || fail "replay 1: c1 merged, not yet acknowledged: $(outbox_latest)"
+[[ $(outbox_latest | awk -F'\t' '$3 == "c2" { print $2 }') == offered ]] || fail "replay 1: c2 still offered"
+[[ $(jq -c 'select(.claim == "c1") | .results' "$fx/sitelog") == "[{\"seq\":11,\"outcome\":\"landed\",\"sha\":\"$M\"},{\"seq\":12,\"outcome\":\"landed\",\"sha\":\"$M\"}]" ]] ||
+  fail "the landing reported under its claim: $(cat "$fx/sitelog")"
+# replay 2: the same report again (the site answers ok to the same landing), c2 returned by the store
+printf '%s\n' "returned filed later" > "$fx/waits"; : > "$fx/site"; : > "$fx/sitelog"
+outbox_replay 1
+grep -q "	reported	c1	" "$SITE_OUTBOX" 2>/dev/null && fail "replay 2: compaction left a reported row"
+[[ -z $(outbox_latest | awk -F'\t' '$3 == "c1"') ]] || fail "replay 2: c1 still open: $(outbox_latest)"
+[[ $(wc -l < "$fx/sitelog") == 1 ]] || fail "replay 2: one report"
+# compacted: nothing open is left, and a third replay asks nothing of anyone
+[[ ! -s $SITE_OUTBOX ]] || fail "compaction: $(cat "$SITE_OUTBOX")"
+: > "$fx/calls"; : > "$fx/sitelog"; outbox_replay 1
+[[ ! -s $fx/calls && ! -s $fx/sitelog ]] || fail "replay 3 did something: $(cat "$fx/calls" "$fx/sitelog")"
+# the same (claim, entry) offered twice (an offer repeated after a lost answer) is one row; merged under one claim, a seq
+# the site no longer holds there is handed to the claim that holds it now (ok false), never reported twice
+printf '%s\n' "21 $E1 statements/a.lean" | outbox_put offered c3 "$K1" -
+printf '%s\n' "21 $E1 statements/a.lean" | outbox_put offered c3 "$K1" -
+printf '%s\n' "22 $E2 proofs/a.lean" | outbox_put merged c3 "$K1" "$M"
+[[ $(outbox_latest | wc -l) == 2 ]] || fail "one row per (claim, seq, entry): $(outbox_latest)"
+echo 22 > "$fx/gone"; printf '%s\n' "merged $M" > "$fx/waits"; : > "$fx/site"; : > "$fx/sitelog"; : > "$fx/calls"
+outbox_replay 1
+[[ $(grep -c '^wait site c3 ' "$fx/calls") == 1 ]] || fail "one wait per (claim, key): $(cat "$fx/calls")"
+[[ $(outbox_latest | wc -l) == 0 && $(grep -c . "$fx/sitelog") == 1 ]] || fail "handed / reported: $(outbox_latest) / $(cat "$fx/sitelog")"
+[[ $(tail -2 "$SITE_OUTBOX" 2>/dev/null | wc -l) == 0 ]] || fail "compaction after handing"
+# an offered row the store cannot answer for is kept, then expires after SITE_OUTBOX_HOURS
+printf '%s\n' "31 $E3 proofs/c.lean" | outbox_put offered c4 "$K2" -
+: > "$fx/waits"; outbox_replay 1
+[[ $(outbox_latest | awk -F'\t' '{ print $2 }') == offered ]] || fail "undecided: kept"
+sed -i "s/^[0-9]*\t/1\t/" "$SITE_OUTBOX"; outbox_replay 1
+[[ ! -s $SITE_OUTBOX ]] || fail "expired: $(cat "$SITE_OUTBOX")"
+
+if (( FAILS )); then echo "$FAILS failure(s)" >&2; exit 1; fi
+echo "test_publisher_lanes: ok"
