@@ -329,7 +329,7 @@ configure_durable_writer() {
 # to the branch merger-state, as one commit that replaces the previous one, and read back by the next merger: a
 # hand-over used to drop the whole queue (2,805 items on 28 November). Git, not the API: no budget. Never main.
 state_save() {
-  local D="$ROOT/state_out" G="git -C $ROOT/base" T C F; rm -rf "$D" && mkdir -p "$D" || return 1
+  local D="$ROOT/state_out" G="git -C $ROOT/base" T C F INTAKE_OFF; rm -rf "$D" && mkdir -p "$D" || return 1
   # An unreadable queue or receipt directory must leave the previous checkpoint in place.
   : > "$D/writer-turns.tsv" || return 1
   cp "$ROOT/queue.tsv" "$D/queue.tsv" || return 1
@@ -392,7 +392,12 @@ state_save() {
   if [[ -f "$ROOT/writer-selection.json" ]]; then
     cp "$ROOT/writer-selection.json" "$D/writer-selection.json" || return 1
   else : > "$D/writer-selection.json" || return 1; fi
-  T=$(for F in queue.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv flaghold.tsv saved vlog.txt status.txt writer-decisions.log writer-selection.json; do
+  # Intake (tools/merger_intake.sh): heads whose reviews gave up their record; the file exists only when there are any
+  # (so with the switch off the checkpoint is the same as without it).
+  INTAKE_OFF=()
+  if declare -F intake_off_save >/dev/null; then intake_off_save "$D" || :; fi
+  [[ ! -s "$D/intake-off.tsv" ]] || INTAKE_OFF=(intake-off.tsv)
+  T=$(for F in queue.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv flaghold.tsv saved vlog.txt status.txt writer-decisions.log writer-selection.json "${INTAKE_OFF[@]}"; do
         printf '100644 blob %s\t%s\n' "$($G hash-object -w "$D/$F")" "$F"; done | $G mktree) || return 0
   C=$($G -c user.name=oma-merger -c user.email=oma-merger@users.noreply.github.com commit-tree "$T" -m "merger state") || return 0
   timeout 60 $G push -q --force origin "$C:refs/heads/merger-state" 2>/dev/null && echo "merger: state saved ($(wc -l < "$D/queue.tsv") queued)"
@@ -444,6 +449,11 @@ state_load() {  # a new merger (not a restart in place): what the previous one l
   done < "$D/flaghold.tsv"
   if [[ -s "$D/writer-decisions.log" ]]; then
     mv "$D/writer-decisions.log" "$ROOT/writer-decisions.log" || return 1
+  fi
+  # intake markers of heads whose reviews gave up their record (state_save; absent from most checkpoints)
+  if grep -Fqx intake-off.tsv <<< "$files" && declare -F intake_off_load >/dev/null; then
+    $G show "$ref:intake-off.tsv" > "$D/intake-off.tsv" && intake_off_load "$D/intake-off.tsv" ||
+      echo "merger: intake markers not restored" >&2
   fi
   if [[ -s "$D/writer-receipt.cursor" ]]; then
     mv "$D/writer-receipt.cursor" "$ROOT/writer-receipt.cursor" || return 1

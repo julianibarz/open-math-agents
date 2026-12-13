@@ -31,7 +31,8 @@ else
   writer_api_merge() { gh "$@"; }
 fi
 T0=$(date +%s); TL=""; tick() { TL="$TL $1=$(( $(date +%s) - T0 ))"; }
-trap 'if declare -F prepath_disarm >/dev/null; then prepath_disarm --exit; fi; tick end; echo "Tphases=${TL# }"' EXIT
+trap 'VERDICT_RC=$?; if (( VERDICT_RC )) && declare -F intake_keep_turn >/dev/null; then intake_keep_turn || :; fi
+  if declare -F prepath_disarm >/dev/null; then prepath_disarm --exit; fi; tick end; echo "Tphases=${TL# }"' EXIT
 # Comments and labels go through REST: the GraphQL budget of GITHUB_TOKEN (about 1,000 points an hour for the whole
 # repository) is kept for the merge itself.
 comment() { gh api "repos/$REPO/issues/$PR/comments" -f body="$1" >/dev/null; }
@@ -283,19 +284,23 @@ pr_current
 # label, a close, a re-run) the pull request is read live (today's read, once) and its state and head checked again.
 # A read that fails is a retry with today's path, never a verdict. (A merge needs no read here: it is pinned to the
 # head, which git_merge.sh's group leader confirms live before its push.)
-# Intake: a review that took a record and then cannot decide (no live read) exits for a retry on today's path. Its
-# filing-order claim stays: an accepted file (its path published for the order) keeps its file turn (pull request and
-# path, as save_writer_turn below writes it) while the row waits for its retry (tools/merger_order.sh
-# finish_ordered_review drops it once the row settles), so a younger review of the same path waits for it
-# (merger_turn.py writer) instead of merging first.
-intake_retry() {
+# Intake: a review that took a record and then leaves without a decision (any exit other than 0, from anywhere below:
+# a live read or relint that failed, git_merge.sh's deferral of a head it could not confirm, a merge API or writer
+# exit, an error) keeps its filing-order claim, from the EXIT trap above: an accepted file (its path published for the
+# order) keeps its file turn (pull request and path, as save_writer_turn below writes it) while the row waits for its
+# retry (tools/merger_order.sh finish_ordered_review drops the lease at once, and the turn only once the row
+# settles), so a younger review of the same path waits for it (merger_turn.py writer) instead of merging first.
+# Nothing here while the switch is off (INTAKE stays 0).
+intake_keep_turn() {
+  (( ${INTAKE:-0} )) || return 0
   if [[ -n ${FPATH:-} && -n ${OMA_WRITER_TURN:-} && $PR =~ ^[1-9][0-9]{0,8}$ ]] && [[ ${VERDICT:-} == accepted ||
        $(cat -- "${OMA_ORDER_TICKET:-/nonexistent}.path" 2>/dev/null) == "$FPATH" ]]; then
     mkdir -p -- "${OMA_WRITER_TURN%/*}" && printf '%s\t%s\n' "$PR" "$FPATH" > "$OMA_WRITER_TURN.tmp" &&
       mv -- "$OMA_WRITER_TURN.tmp" "$OMA_WRITER_TURN" || true
   fi
-  intake_drop; exit 1
 }
+# ... and a doubt about the record itself: the retry takes today's path (intake_drop).
+intake_retry() { intake_drop; exit 1; }
 intake_live() {
   (( ${INTAKE_LIVE:-0} )) || return 0
   INTAKE_LIVE=0

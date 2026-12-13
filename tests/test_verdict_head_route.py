@@ -27,9 +27,11 @@ printf '%s\\n' "$*" >> "$GH_LOG"
 case "$*" in
   "api repos/example/test/pulls/7") cat "$PR_JSON" ;;
   "api -X PUT repos/example/test/pulls/7/merge"*)
+    [ -z "$MERGE_FORBIDDEN" ] || { echo 'gh: Resource not accessible by integration (HTTP 403)'; exit 1; }
     [ -e "$MERGE_REFUSED" ] || { echo '{"sha": "0000000000000000000000000000000000000001"}'; exit 0; }
     echo 'gh: Base branch was modified. Review and try the merge again. (HTTP 405)'; exit 1 ;;
   *"/comments -f body="*) ;;
+  "pr merge 7"*) echo 'GraphQL: Resource not accessible by integration (mergePullRequest)'; exit 1 ;;
   *) exit 1 ;;
 esac
 """
@@ -102,7 +104,7 @@ class HeadRouteTest(unittest.TestCase):
 
     def verdict(self, head, verdict, routes, refused=False, keep_graph=False, advertise_at_lint=None, intake=None,
                 record=None, warm_main="main", lint=None, current_head=None, extra_env=None, rc=0,
-                git_merge=None, keep_intake=False):
+                git_merge=None, keep_intake=False, merge_by_git=True):
         ws = self.root / ("ws-on" if routes else "ws-off")
         kept = (("head-graph.git", "head-graph.git.lock") if keep_graph else ()) + (("intake",) if keep_intake else ())
         for name in kept:   # the shared graph and its lock (same inode, so a lock held on it stays held)
@@ -132,7 +134,8 @@ class HeadRouteTest(unittest.TestCase):
             'import json\nprint(json.dumps({"ok": True, "errors": [], "polarity": "proof", "type": "proof", "kind": "closed"}))\n')
         shutil.copy(REPO / "tools/merger_intake.sh", base / "tools")
         if git_merge is not None:   # merge by git (tools/merge_by_git), with this git_merge.sh
-            (base / "tools/merge_by_git").write_text("")
+            if merge_by_git:   # (else git_merge.sh is only the fallback after a merge API "not accessible")
+                (base / "tools/merge_by_git").write_text("")
             (base / "tools/git_merge.sh").write_text(git_merge)
         if intake:
             # the dispatcher's checkout of main (refresh()), its main noted for the reviews, and the switch
@@ -167,6 +170,7 @@ class HeadRouteTest(unittest.TestCase):
                "GIT_LOG": str(git_log),
                "OMA_FILED_EARLY_RULE_AT": "2100-01-01T00:00:00Z", "GH_GET_PAUSE": "0",
                "PATH": str(self.bin) + os.pathsep + os.environ["PATH"], **(extra_env or {})}
+        env.setdefault("MERGE_FORBIDDEN", "")
         for name in ("OMA_PREREQ_CACHE", "OMA_ORDER_TICKET", "OMA_ORDER_MODE", "RUNNER_TEMP", "REMERGE",
                      "MERGER_INTAKE_MAX_AGE", "MERGER_INTAKE_MAIN_AGE"):
             env.pop(name, None)
@@ -467,6 +471,38 @@ class HeadRouteTest(unittest.TestCase):
         again = self.verdict(head, "accepted", True, intake="use", record=rec, keep_intake=True)
         self.assertNotIn("intake=", again["out"])
         self.assertTrue(again["headref"])
+
+    def test_intake_unconfirmed_head_keeps_the_file_turn(self):
+        # round 3 (P1): git_merge.sh's deferral of a head it could not confirm (exit 3, intake flag) is a retry on today's
+        # path; finish_ordered_review drops the lease at once, so the file turn must be kept, or a younger proof of the
+        # same file lands first. Both places: merge by git first (tools/merge_by_git), and the merge API's fallback to
+        # git after "not accessible by integration".
+        gm = '#!/bin/sh\n[ -n "$OMA_INTAKE_FLAG" ] && : > "$OMA_INTAKE_FLAG"\necho deferred >&2\nexit 3\n'
+        head = self.pull({"proofs/New.lean": SHORT})
+        rec = self.record(head, [("proofs/New.lean", "ADDED")], SHORT)
+        turn = self.root / "turns" / "1.1"
+        for by_git in (True, False):
+            with self.subTest(merge_by_git=by_git):
+                shutil.rmtree(turn.parent, ignore_errors=True)   # (a turns directory: merger_turn.py asked)
+                out = self.verdict(head, "accepted", True, intake="use", record=rec, git_merge=gm, rc=1,
+                                   merge_by_git=by_git,
+                                   extra_env={"OMA_WRITER_TURN": str(turn), "MERGE_FORBIDDEN": "1"})
+                self.assertIn("intake=", out["out"])
+                self.assertIn("git merge (3)", out["out"])
+                self.assertTrue(out["dropped"])
+                self.assertEqual(turn.read_text() if turn.exists() else "", "7\tproofs/New.lean\n")
+        # any other way out without a decision after the record was taken keeps it too (here a deferral that says
+        # nothing about the head: the record stays usable)
+        shutil.rmtree(turn.parent)
+        gm = "#!/bin/sh\necho 'durable group publication not confirmed' >&2\nexit 3\n"
+        out = self.verdict(head, "accepted", True, intake="use", record=rec, git_merge=gm, rc=1,
+                           extra_env={"OMA_WRITER_TURN": str(turn)})
+        self.assertFalse(out["dropped"])
+        self.assertEqual(turn.read_text() if turn.exists() else "", "7\tproofs/New.lean\n")
+        # today's path (no record) is unchanged: such an exit writes no turn here
+        shutil.rmtree(turn.parent)
+        self.verdict(head, "accepted", True, git_merge=gm, rc=1, extra_env={"OMA_WRITER_TURN": str(turn)})
+        self.assertFalse(turn.exists())
 
     def test_intake_shorter_replacement_and_not_shorter(self):
         head = self.pull({"proofs/Old.lean": SHORT})

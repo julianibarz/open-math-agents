@@ -146,24 +146,77 @@ intake_fetch() {  # $1 root, $2 rows "pr head": runs in the background
   echo "$(date -u +%H:%M:%S) intake: $(python3 -I "$tools/merger_intake.py" write "$root/intake" "$REPO" "$dir/a1" "${answer2[@]}" <<< "$rows")"
 }
 
-# Admissions bound the read: no more pull requests are read than reviews could start (min of 32, the bucket's tokens,
-# the GitHub backoff's cap or else the live slot limit), and nothing while admissions are paused (GH_BACKOFF_UNTIL,
-# tools/merger_backoff.sh), held at that cap, or out of tokens: a read for reviews that cannot start is load for nothing.
-intake_capacity() {  # $1 now: prints how many pull requests to read now (0: none)
-  local now=$1 max=32 limit
+# Admissions bound the read: no more pull requests are read than reviews could start now, in queue order: the free
+# review slots (the admission limit, as can_admit_review_slot counts it: TARGET_SLOTS, slots_cap and SLOTS, and GitHub
+# backoff's cap, less the reviews running), at most 32 and the bucket's tokens; nothing while admissions are paused
+# (GH_BACKOFF_UNTIL, tools/merger_backoff.sh), held at that cap, out of tokens or with every slot taken: a read for
+# reviews that cannot start is load for nothing (its records are stale before a slot frees).
+intake_capacity() {  # $1 now: prints how many queued rows reviews could take now (0: none)
+  local now=$1 max=32 limit=${TARGET_SLOTS:-} cap="" running=${RUNNING_REVIEWS:-0}
   if declare -F github_backoff_admits >/dev/null; then
     github_backoff_admits "$now" || { printf '0\n'; return 0; }
   fi
   intake_bucket_admits "$now" || { printf '0\n'; return 0; }
   (( INTAKE_TOKENS / 1000 >= max )) || max=$(( INTAKE_TOKENS / 1000 ))
-  limit=${GH_BACKOFF_CAP:-0}
-  [[ $limit =~ ^[1-9][0-9]*$ ]] || limit=${LIVE_SLOT_LIMIT:-0}
-  if [[ $limit =~ ^[1-9][0-9]*$ ]] && (( limit < max )); then max=$limit; fi
+  [[ $limit =~ ^[1-9][0-9]{0,3}$ && $running =~ ^[0-9]+$ ]] || { printf '0\n'; return 0; }
+  # (can_admit_review_slot: fewer running than slots_cap, or else SLOTS, and than TARGET_SLOTS)
+  cap=${SLOTS:-}
+  if [[ -s ${ROOT:-}/slots_cap ]]; then read -r cap < "$ROOT/slots_cap" || cap=""; fi
+  [[ $cap =~ ^[1-9][0-9]{0,3}$ ]] || { printf '0\n'; return 0; }
+  (( cap >= limit )) || limit=$cap
+  [[ ${GH_BACKOFF_CAP:-0} =~ ^[1-9][0-9]*$ ]] && (( GH_BACKOFF_CAP < limit )) && limit=$GH_BACKOFF_CAP
+  limit=$(( limit - running ))
+  (( limit > 0 )) || limit=0
+  (( limit >= max )) || max=$limit
   printf '%s\n' "$max"
 }
 
+# A head given up by its review (<pr>.<head>.off, intake_drop) must never be read into a record again while its row can
+# still be retried: its marker is kept as long as a queued row (QL from QI) or a review row awaiting its retry
+# ($ORDER_ROWS) names that head, and checkpointed with the merger's state (intake_off_save / intake_off_load, called
+# by merger_loop.sh's state_save and state_load), so a new merger keeps it too. Only a marker of a head no row names,
+# older than a day, is deleted.
+intake_off_prune() {
+  local f name head i sha
+  local -A held=()
+  for (( i = QI; i < ${#QL[@]}; i++ )); do
+    IFS=$'\t' read -r _ sha _ <<< "${QL[$i]}"
+    [[ $sha =~ ^[0-9a-f]{40}$ ]] && held[$sha]=1
+  done
+  for f in "$ROOT"/intake/*.off; do
+    [[ -f $f ]] || continue
+    name=${f##*/}; head=${name%.off}; head=${head#*.}
+    [[ -z ${held[$head]:-} ]] || continue
+    [[ -n $(find "$f" -maxdepth 0 -mmin +1440 2>/dev/null) ]] || continue
+    if [[ -n ${ORDER_ROWS:-} && -d $ORDER_ROWS ]] && grep -rqsF -- "$head" "$ORDER_ROWS" 2>/dev/null; then continue; fi
+    rm -f -- "$f"
+  done
+}
+
+intake_off_save() {  # $1 the state directory: intake-off.tsv "<pr>.<head>\t<mtime>", only when there is a marker
+  local f name at out=""
+  for f in "$ROOT"/intake/*.off; do
+    [[ -f $f ]] || continue
+    name=${f##*/}; name=${name%.off}
+    [[ $name =~ ^[1-9][0-9]{0,8}\.[0-9a-f]{40}$ ]] && at=$(stat -c %Y "$f" 2>/dev/null) && [[ $at =~ ^[1-9][0-9]{0,9}$ ]] || continue
+    out+="$name"$'\t'"$at"$'\n'
+  done
+  [[ -n $out ]] || return 0
+  printf '%s' "$out" > "$1/intake-off.tsv"
+}
+
+intake_off_load() {  # $1 intake-off.tsv from a checkpoint
+  local name at
+  [[ -s $1 ]] || return 0
+  mkdir -p "$ROOT/intake" || return 1
+  while IFS=$'\t' read -r name at; do
+    [[ $name =~ ^[1-9][0-9]{0,8}\.[0-9a-f]{40}$ && $at =~ ^[1-9][0-9]{0,9}$ ]] || continue
+    : > "$ROOT/intake/$name.off" && touch -d "@$at" -- "$ROOT/intake/$name.off" || return 1
+  done < "$1"
+}
+
 intake_batch() {  # $1 now. The dispatcher's queue (QL from QI on): the next pull requests with no fresh record.
-  local now=$1 i id sha att url upd conc title kind pr n=0 rows="" age f at cap
+  local now=$1 i id sha att url upd conc title kind pr n=0 seen=0 rows="" age f at cap
   intake_mode "$ROOT" >/dev/null || return 0
   [[ ! -e $ROOT/budget_low && -n ${REPO:-} ]] || return 0
   if [[ -n $INTAKE_PID ]] && kill -0 "$INTAKE_PID" 2>/dev/null; then return 0; fi
@@ -175,23 +228,27 @@ intake_batch() {  # $1 now. The dispatcher's queue (QL from QI on): the next pul
   age=$(intake_max_age)
   mkdir -p "$ROOT/intake" || return 0
   # records nobody took (and .none markers) after 15 minutes; a head given up by its review (<pr>.<head>.off,
-  # intake_drop: a pull ref missing for days, a main that could not be read) keeps its marker for a week, so it is
-  # never read again into a record that its retry would take
+  # intake_drop: a pull ref missing for days, a main that could not be read) keeps its marker while a row names it
+  # (intake_off_prune), so it is never read again into a record that its retry would take
   find "$ROOT/intake" -maxdepth 1 -type f -mmin +15 ! -name '*.off' -delete 2>/dev/null || :
-  find "$ROOT/intake" -maxdepth 1 -type f -name '*.off' -mmin +10080 -delete 2>/dev/null || :
+  intake_off_prune
   cap=$(intake_capacity "$now")
   (( cap > 0 )) || return 0
-  for (( i = QI; i < ${#QL[@]} && n < cap && i < QI + 128; i++ )); do
+  # the next `cap` rows the dispatcher would start (each takes a slot, whatever its kind or record): only those of
+  # them that need a read are read
+  for (( i = QI; i < ${#QL[@]} && seen < cap && i < QI + 128; i++ )); do
     IFS=$'\t' read -r id sha att url upd conc title kind <<< "${QL[$i]}"
+    [[ ! -e $ROOT/done/$id.$att ]] || continue
+    seen=$(( seen + 1 ))
     # (the title last: its match is the one BASH_REMATCH keeps)
     [[ $kind != batch && $sha =~ ^[0-9a-f]{40}$ && $title =~ ^check-proof\ \#([1-9][0-9]{0,8})$ ]] || continue
     pr=${BASH_REMATCH[1]}
-    [[ ! -e $ROOT/done/$id.$att ]] || continue
     f="$ROOT/intake/$pr.$sha.json"
     # fresh enough to outlive the wait for a slot: not read again
     if [[ -s $f ]] && at=$(stat -c %Y "$f" 2>/dev/null) && (( now - at < age / 2 )); then continue; fi
     # read lately and not usable (several files, a missing blob, a closed pull request...), or given up by its review
-    # (<pr>.<head>.off): its review takes today's path; not read again (.none until the 15-minute cleanup, .off for a week)
+    # (<pr>.<head>.off): its review takes today's path; not read again (.none until the 15-minute cleanup, .off while a
+    # row names its head)
     [[ ! -e $ROOT/intake/$pr.$sha.none && ! -e $ROOT/intake/$pr.$sha.off ]] || continue
     rows+="$pr $sha"$'\n'; n=$(( n + 1 ))
   done

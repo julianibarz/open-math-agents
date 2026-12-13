@@ -6,6 +6,8 @@
 # 60 s, doubled per limited read; only gh's error output or GraphQL's error type counts as limited (never pull request
 # content); the bucket's token is taken only when a review starts; the main pointer is not written while off.
 # Round 2: a dropped head's marker outlives the 15-minute cleanup; the read honours GitHub backoff and admissions.
+# Round 3: the marker stays while a row names its head and crosses a merger hand-over (merger-state); the read is
+# bounded by the free review slots, in queue order.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 fixture=$(mktemp -d)
@@ -54,6 +56,7 @@ QL=("1	$H7	1	u	t	success	check-proof #7	"
     "2	$H8	1	u	t	success	batch #8	batch"
     "3	$H9	1	u	t	success	check-proof #9	")
 QI=0
+TARGET_SLOTS=8 SLOTS=8 RUNNING_REVIEWS=0   # (merger_loop.sh: review_worker_target, running_reviews)
 wait_batch() { [[ -z $INTAKE_PID ]] || wait "$INTAKE_PID" || :; }
 
 # off: nothing read
@@ -120,10 +123,50 @@ INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 320 ))"; wait_batch
 [[ -e $ROOT/intake/7.$H7.off ]] || fail "the 15-minute cleanup deleted a dropped head's marker"
 ! grep -q 'p7:' <(tail -n +$(( n0 + 1 )) "$ROOT/gh.log") || fail "a dropped head was read again after 15 minutes"
 [[ ! -e $ROOT/intake/7.$H7.json ]] || fail "a dropped head got a record again"
+# Round 3: no expiry while a row can still retry it: a week-old marker of a queued head stays (a pull ref can be
+# missing for longer); so does one that only a review row awaiting its retry names (review-rows); a marker of a head
+# no row names goes after a day
 touch -d '8 days ago' "$ROOT/intake/7.$H7.off"
 INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 400 ))"; wait_batch
-[[ ! -e $ROOT/intake/7.$H7.off ]] || fail "a week-old marker kept"
-rm -f "$ROOT/intake/7.$H7.off"
+[[ -e $ROOT/intake/7.$H7.off ]] || fail "the marker of a still-queued head expired"
+! grep -q 'p7:' <(tail -n +$(( n0 + 1 )) "$ROOT/gh.log") || fail "a dropped head was read again after a week"
+HX=$(printf 'f%.0s' {1..40})
+ORDER_ROWS=$fixture/review-rows; mkdir -p "$ORDER_ROWS"
+printf '5\t%s\t1\tu\tt\tsuccess\tcheck-proof #11\t\n' "$HX" > "$ORDER_ROWS/5.1"
+touch -d '8 days ago' "$ROOT/intake/11.$HX.off" "$ROOT/intake/12.$(printf '9%.0s' {1..40}).off"
+touch -d '2 hours ago' "$ROOT/intake/13.$(printf '8%.0s' {1..40}).off"
+INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 400 ))"; wait_batch
+[[ -e $ROOT/intake/11.$HX.off ]] || fail "the marker of a head awaiting its retry (review-rows) expired"
+[[ ! -e $ROOT/intake/12.$(printf '9%.0s' {1..40}).off ]] || fail "an old marker of a head no row names kept"
+[[ -e $ROOT/intake/13.$(printf '8%.0s' {1..40}).off ]] || fail "a marker younger than a day deleted"
+# ... and the markers cross a hand-over: state_save writes them to merger-state, state_load restores them (times kept)
+sed -n '/^state_save() {/,/^LAST_STATE=0/p' "$here/tools/merger_loop.sh" > "$fixture/state.sh"
+(
+  source "$fixture/state.sh"
+  iso() { date -u -d "@$1" +%FT%TZ; }
+  git init -q --bare "$fixture/remote"
+  runner() {
+    export ROOT="$fixture/$1" ORDER_ROWS="$fixture/$1/review-rows" CREDIT_RETRY_FILE="$fixture/$1/credit_retry.txt"
+    mkdir -p "$ROOT/base/tools" "$ROOT/remerge" "$ROOT/done" "$ORDER_ROWS"
+    git -C "$ROOT/base" init -q; git -C "$ROOT/base" remote add origin "file://$fixture/remote"
+    cp "$here/tools/credit_retries.py" "$here/tools/merger_turn.py" "$ROOT/base/tools/"
+    touch "$ROOT/queue.tsv" "$ROOT/vlog.txt" "$ROOT/merger_out.txt" "$CREDIT_RETRY_FILE"
+  }
+  END=$(( $(date +%s) + 600 ))
+  runner first
+  state_save >/dev/null
+  # none: the checkpoint is as it was before (switch off, or nothing dropped)
+  ! git -C "$fixture/remote" ls-tree --name-only merger-state | grep -qx intake-off.tsv || fail "an empty marker list saved"
+  mkdir -p "$ROOT/intake"; : > "$ROOT/intake/7.$H7.off"; touch -d '3 days ago' "$ROOT/intake/7.$H7.off"
+  : > "$ROOT/intake/7.$H7.json"; : > "$ROOT/intake/x.off"
+  state_save >/dev/null
+  runner next
+  state_load >/dev/null
+  [[ -e $ROOT/intake/7.$H7.off && ! -e $ROOT/intake/7.$H7.json && ! -e $ROOT/intake/x.off ]] || fail "markers not restored"
+  (( $(stat -c %Y "$ROOT/intake/7.$H7.off") == $(stat -c %Y "$fixture/first/intake/7.$H7.off") )) || fail "marker time lost"
+) || exit 1
+rm -f "$ROOT/intake/"*.off
+unset ORDER_ROWS
 
 # Round 2: the read honours the dispatcher's admissions: nothing while GitHub backoff pauses admissions
 # (GH_BACKOFF_UNTIL) or holds them at its cap, or the bucket is empty; never more rows than could be admitted
@@ -142,6 +185,26 @@ INTAKE_TOKENS=-1 GH_BACKOFF_CAP=1; INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(
 [[ $(head -n $(( n0 + 1 )) "$ROOT/gh.log" | tail -n 1 | grep -o 'pullRequest(number' | wc -l) == 1 ]] ||
   fail "more pull requests read than the backoff cap admits"
 GH_BACKOFF_CAP=0 GH_BACKOFF_UNTIL=0 RUNNING_REVIEWS=0 INTAKE_TOKENS=-1 INTAKE_RATE_AT=0 INTAKE_RATE_NOW=0
+# Round 3: the read is bounded by the free review slots, not the configured ones: every slot busy, nothing is read;
+# one free, only the next row the dispatcher would start; a row that already has its record takes its slot too
+rm -f "$ROOT/intake/"*.json "$ROOT/intake/"*.none
+n0=$(grep -c . "$ROOT/gh.log")
+RUNNING_REVIEWS=8; INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 500 ))"; wait_batch
+[[ $(grep -c . "$ROOT/gh.log") == "$n0" ]] || fail "read with every review slot taken"
+echo 3 > "$ROOT/slots_cap"; RUNNING_REVIEWS=3
+INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 500 ))"; wait_batch
+[[ $(grep -c . "$ROOT/gh.log") == "$n0" ]] || fail "read with the slots_cap reached"
+rm -f "$ROOT/slots_cap"; RUNNING_REVIEWS=7
+INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 500 ))"; wait_batch
+[[ $(grep -c . "$ROOT/gh.log") == $(( n0 + 2 )) && -s $ROOT/intake/7.$H7.json ]] || fail "no read with one free slot"
+[[ $(head -n $(( n0 + 1 )) "$ROOT/gh.log" | tail -n 1 | grep -o 'pullRequest(number' | wc -l) == 1 ]] ||
+  fail "more pull requests read than free slots"
+n0=$(grep -c . "$ROOT/gh.log"); touch -d "@$(( NOW + 500 ))" "$ROOT/intake/7.$H7.json"   # (fresh at that time)
+RUNNING_REVIEWS=6; INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 500 ))"; wait_batch
+[[ $(grep -c . "$ROOT/gh.log") == "$n0" ]] || fail "read past the free slots (#7 has its record, #8 is a batch row)"
+RUNNING_REVIEWS=5; INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 500 ))"; wait_batch
+grep -q 'p9:' <(tail -n +$(( n0 + 1 )) "$ROOT/gh.log") || fail "#9 not read with three free slots"
+RUNNING_REVIEWS=0
 
 # 429: the read notes it; each 5-minute window with one halves the rate (240 -> 120 -> 60), at least 4
 INTAKE_LAST=0 INTAKE_SCAN=0; rm -f "$ROOT/intake/"*.json "$ROOT/intake/"*.none; touch "$ROOT/limited"
