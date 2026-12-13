@@ -50,6 +50,6 @@ echo on > "$D/ws/base/.github/merger-post-order-on-main"; echo off > "$D/slot/ba
 # placed after the merger_hold.txt check; decided early, the rest is the early-on-main path
 v="$root/tools/verdict_one.sh"
 awk '/held before merge/{h=NR} /# Waited behind an earlier review of the same file/{w=NR} END{exit !(h && w && h < w)}' "$v"
-grep -q '^    if (( ! ${EARLY_ON_MAIN:-0} )) && \[\[ -n ${OMA_WRITER_TURN:-}' "$v"
+grep -q '^    if (( ! ${EARLY_ON_MAIN:-0} )) && \[\[ $PUBLISHER_MODE != use && -n ${OMA_WRITER_TURN:-}' "$v"
 grep -q '^      (( ! ${EARLY_ON_MAIN:-0} )) || GMRC=2$' "$v"
 echo "test_verdict_post_order: ok"

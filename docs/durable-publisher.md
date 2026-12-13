@@ -52,3 +52,28 @@ The publisher needs an active `.github/merger-dedicated-writer` control. PR #188
 2. Put `shadow <expiry-unix-second>` in `.github/merger-publisher` on `main`. Every review slot then runs `writer_admission.py offer ... --shadow` after an accepted decision, before today's merge, which is unchanged. The offer writes a row with disposition `shadow` that is never pending, staged, credited or blocking. Each offer logs one `vlog.txt` line, `#<pr> <head> shadow offer: <status> <ms>ms`. An offer is cut off after 3 s (`OMA_PUBLISHER_SHADOW_TIMEOUT`). A timeout or an offer slower than 2 s skips offers for the next minute. Any failure only logs.
 3. Measure the offer latency from those lines (p50/p99, target under 100 ms) and the parity of shadow rows against first-parent merges. `merger_handoff.prune_shadow(interval '7 days')` drops old shadow rows.
 4. Roll back: delete `.github/merger-publisher`, or write `off`. Without the file nothing is offered. [034_publisher_rollback.sql](../supabase/pending-review/034_publisher_rollback.sql) restores 028. It refuses while batch or site rows exist.
+
+## Sole publisher (Phase B, PB3)
+
+`.github/merger-publisher` holds `use <expiry-unix-second> [width]`. While it says `use` (and `tools/merge_by_git` is on main), `tools/writer_publish.py` runs as the only writer to `main` for the PR lane. Absent, `off`, `shadow`, expired or malformed: today's path, unchanged. The width is the chain length per push, 1 to 60, default 60.
+
+- Review slots offer each accepted, re-linted decision (`tools/publisher_offer.sh`, `writer_admission.py offer-lane`) and end: exit 0 on `acknowledged`, `merged` or `conflict`; exit 75 with the review row and its file turn kept on `full`, `closed`, `retry` or any error. The dispatcher re-reviews such a row and does not count it as a failure.
+- `git_merge.sh` is inert: a new request exits 3 (`publisher owns main`), and a leader hands every waiting request back (DEFER). A slot whose request comes back that way offers its decision instead of discarding it.
+- The publisher owns `/tmp/oma-last-group-push` (plus `.publisher` with the last push's start). It takes only the gap (`.github/merger-push-gap`, at least 30 s) and the push kill (`MERGER_PUSH_KILL`, 150 s) from `merger_spacing.sh`. A turn starts a gap after the previous push started. It writes none of `writer-block-main`, `writer-next-push`, `writer-has-claims` or `writer-publisher-ready`, and removes them once no attempt is staged.
+- Admission is kept open by its own thread: `admit_until = now() + 15 min`, refreshed once a minute, whatever a turn is doing.
+- Between turns it selects the earliest-filed undecided row per path (`merger_handoff.frontier`), fetches missing heads and checks new rows with `inputs_match` (trusted lint with `--id-cache`) in a process pool, each worker in its own worktree (`OMA_PUBLISHER_PREPARE_WORKERS`, default 4; 0 checks serially). Results are cached by `(main, review inputs)`; only a `main` moved by another writer invalidates them.
+- A turn: one `ls-remote`, the prepared rows, one GraphQL eligibility read per 32 members, the chain build, `stage(plan, gap)`, one atomic push (timeout: the push kill), reconcile, `confirm`, then credit is handed to `writer_credit.py`. `publisher-status.json` records turns, rebuilds, merges and push seconds.
+
+Requires migration 034 (lane columns, `review_file`, `publisher_limits`, `frontier`, the two-argument `stage`, the 15-minute `admission` and a `release_fenced` hold of at least the push kill) and the `offer-lane` CLI.
+
+### Cut-over
+
+1. Apply 034 and run PB1 (shadow offers) for at least 2 h with parity of at least 99.9%. Keep `OMA_WRITER_PG_URL` configured. Record the 30-minute baseline of first-parent merges, pushes and merges per push.
+2. In one PR, add `.github/merger-publisher` with `use <expiry> 60` and remove `.github/merger-dedicated-writer` if it is present. The expiry must fall inside the runner's deadline; the publisher also stops admitting at the runner's `END`.
+3. Ordinary groups drain on their own. Slots that see the control offer instead of calling `git_merge.sh`. A request already in the spool is handed back by the now-inert leader and offered. A push in flight finishes: the publisher's clock starts from its end stamp. At its next refresh (at most 120 s) the dispatcher sees the control, enables the store (restarting in place if needed) and starts the publisher, which fences `merger-writer-owner` and opens admission. Offers made before then answer `closed` and are retried (exit 75).
+4. Watch `merger_out.txt` (`sole publisher:` lines), `publisher-status.json`, `vlog.txt` exit codes (0 and 75 only after an acceptance), pending depth and the oldest pending age, for at least 2 h before PB4.
+
+### Roll back and drain
+
+1. Delete `.github/merger-publisher` (or let it expire). The publisher reconciles or fences any staged attempt, closes admission, returns every undecided PR-lane review to ordinary review (`return_to_review`: review row, file turn, disposition `retry`), and exits. Slots use `git_merge.sh` again as soon as they see the control gone. The ordinary leader respects the publisher's last clock stamp.
+2. Keep the database secret until `writer_credit.py` has acknowledged every credit. Then retire the owner ref with the teardown above.

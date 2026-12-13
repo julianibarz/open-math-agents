@@ -1,17 +1,21 @@
 """Prepare and publish checked requests without retaining review checkouts."""
 import base64
+from concurrent.futures import ProcessPoolExecutor, TimeoutError as FutureTimeout
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
 from functools import lru_cache
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import threading
 import time
 import uuid
 
@@ -109,7 +113,7 @@ def independent_library_additions(repo, checked_base, main):
     return None
 
 
-def inputs_match(repo, main, row):
+def inputs_match(repo, main, row, id_cache=None):
     """Retain the same lint policy and recheck the exact file at current main."""
     if git(repo, 'rev-parse', f'{main}:tools') != row['policy_tree']:
         return False
@@ -150,8 +154,10 @@ def inputs_match(repo, main, row):
                                                   cwd=repo, text=True, timeout=8)
             if lengths.split()[:1] != ['shorter']:
                 return False
-        result = subprocess.run([sys.executable, '-I', 'tools/lint.py', row['path'], 'data/catalog.json'], cwd=repo,
-                                capture_output=True, text=True, timeout=12)
+        # The sole publisher passes the slots' long-tail ID index (lint.py --id-cache), shared by its pool workers.
+        cache = ['--id-cache', str(id_cache)] if id_cache is not None else []
+        result = subprocess.run([sys.executable, '-I', 'tools/lint.py', row['path'], 'data/catalog.json', *cache],
+                                cwd=repo, capture_output=True, text=True, timeout=12)
         lint = json.loads(result.stdout)
         if result.returncode or lint.get('ok') is not True or lint.get('file') != row['path']:
             return False
@@ -228,6 +234,12 @@ def prepare(repo, github_repo, tips, rows, read, turn_clear, titles, scratch, re
         names[name] = row
     if not names:
         return None
+    return build_chain(repo, tips, spool, results, names, returned)
+
+
+def build_chain(repo, tips, spool, results, names, returned=None):
+    """Build and verify the 2-parent chain for spooled members, in order, on tips[MAIN]."""
+    main = tips[MAIN]
     with results.open('w') as out:
         built = subprocess.run([sys.executable, '-I', repo / 'tools/group_commits.py', main, spool, *names],
                                cwd=repo.parent, stdout=out, timeout=45)
@@ -315,6 +327,8 @@ def control(root, deadline):
     directory = root / 'base/.github'
     if not (root / 'base/tools/merge_by_git').is_file():
         return None
+    if publisher_control(root, deadline):
+        return None  # PB3: the sole publisher owns main. The dedicated writer drains.
     try:
         mode, slots, expiry, *width = (directory / 'merger-dedicated-writer').read_text().split()
         if mode == 'use' and re.fullmatch(r'pr-[1-9][0-9]*', expiry):
@@ -649,6 +663,572 @@ class Publisher:
             next_push.unlink(missing_ok=True)
 
 
+# --- PB3: the sole publisher ------------------------------------------------------------------------------------------
+# .github/merger-publisher "use <expiry> [width]" makes this process the only writer to main for the PR lane
+# (CLAUDE-PHASEB.md 2.3, PHASEB-RECONCILE.md). Review slots offer their decisions to the durable store and end
+# (tools/publisher_offer.sh); git_merge.sh's leader is inert (tools/merger_spacing.sh merger_publisher_use).
+# Against the Dec 7 trial it has: its own push clock (no shared lock, no writer-block-main, writer-next-push,
+# writer-has-claims or writer-publisher-ready), the merger's push kill (150 s) as push timeout, a start-based gap
+# instead of the 90 s DB cool-down, admission in its own thread, a prepare pool between turns with a plan cached by
+# (main, review_inputs), one GraphQL read per 32 members, and a chain of up to 60 2-parent merges per push.
+PUBLISHER_CONTROL = '.github/merger-publisher'
+CHAIN_WIDTH = 60          # The chain format's MAXCHAIN (git_merge.sh) and the receipt journal's limit.
+ADMISSION_WINDOW = 900    # publisher.admit_until = now() + 15 min ...
+ADMISSION_INTERVAL = 60   # ... set at most once a minute (migration 034).
+FRONTIER_LIMIT = 500      # publisher_limits.stage_members
+MIN_GAP = 30              # A malformed or zero push gap never means back-to-back pushes.
+PREPARE_TIMEOUT = 600
+
+
+def publisher_control(root, deadline):
+    """(width, until) while the control says use. Absent, off, shadow, expired or malformed: None (today's path)."""
+    if not (root / 'base/tools/merge_by_git').is_file():
+        return None
+    try:
+        text = (root / 'base' / PUBLISHER_CONTROL).read_text()
+    except (FileNotFoundError, NotADirectoryError, UnicodeDecodeError):
+        return None
+    fields = (text.splitlines() or [''])[0].split()  # The first line, as merger_publisher_use reads it.
+    if not 2 <= len(fields) <= 3 or fields[0] != 'use' or not re.fullmatch(r'[1-9][0-9]{9}', fields[1]):
+        return None
+    width = fields[2] if len(fields) == 3 else str(CHAIN_WIDTH)
+    if not re.fullmatch(r'[1-9][0-9]?', width) or int(width) > CHAIN_WIDTH:
+        return None
+    until = min(int(fields[1]), int(deadline))
+    return (int(width), until) if time.time() < until else None
+
+
+def spacing_values(root):
+    """(gap, kill) from merger_spacing.sh: the only things the publisher takes from the shared spacing code."""
+    script = Path(__file__).resolve().with_name('merger_spacing.sh')
+    result = subprocess.run(['bash', '-c', 'source "$1" && merger_push_gap && merger_push_kill', '_', script],
+                            capture_output=True, text=True, timeout=10, check=True,
+                            env=dict(os.environ, GITHUB_WORKSPACE=str(root)))
+    gap, kill = (int(value) for value in result.stdout.split())
+    return max(gap, MIN_GAP), kill
+
+
+class PushClock:
+    """The publisher's own clock. /tmp/oma-last-group-push keeps its one-number shape (the end of the last push, or a
+    conservative deadline while one is open) for every other reader; <clock>.publisher adds that push's start, so the
+    next turn starts gap seconds after the previous start: the old 90 s cool-down becomes gap minus push time."""
+
+    def __init__(self, path=None):
+        self.path = Path(path or os.environ.get('OMA_WRITER_CLOCK') or '/tmp/oma-last-group-push')
+        self.start_path = self.path.with_name(self.path.name + '.publisher')
+        self.started = None
+
+    def read(self):
+        try:
+            end = int(self.path.read_text().split()[0])
+        except (OSError, ValueError, IndexError):
+            return None, None
+        try:
+            start, recorded = (int(value) for value in self.start_path.read_text().split())
+            if recorded != end or start > end:
+                start = None
+        except (OSError, ValueError):
+            start = None
+        return start, end
+
+    def due(self, gap):
+        start, end = self.read()
+        if end is None:
+            return 0
+        if start is None:
+            return end + gap  # Another writer's stamp or a restart: the conservative end-based gap.
+        return max(start + gap, end)
+
+    def begin(self, kill):
+        # Stamped before transport: a killed publisher leaves a deadline that covers a late push.
+        self.started = int(time.time())
+        deadline = self.started + kill + 10
+        write(self.start_path, f'{self.started} {deadline}\n')
+        write(self.path, f'{deadline}\n')
+
+    def end(self, completed):
+        if not completed or self.started is None:
+            return  # An ambiguous transport keeps the conservative deadline.
+        ended = int(time.time())
+        write(self.start_path, f'{self.started} {ended}\n')
+        write(self.path, f'{ended}\n')
+
+
+def admission_window(until):
+    stamp = 'NULL' if until is None else f'to_timestamp({int(until)})'
+    if store(f'SELECT merger_handoff.admission({stamp});') != 't':
+        raise RuntimeError('could not update durable admission')
+
+
+class AdmissionHeartbeat:
+    """Keeps publisher.admit_until ahead of now from its own thread, so no turn length can close admission (R2)."""
+
+    def __init__(self, interval=ADMISSION_INTERVAL, window=ADMISSION_WINDOW, retry=10, send=None):
+        self.interval, self.window, self.retry = interval, window, retry
+        self.send = send or admission_window
+        self.until = None
+        self.beats = 0
+        self.failures = 0
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.stopping = False
+        self.thread = None
+
+    def open(self, until):
+        with self.lock:
+            changed = self.until != until
+            self.until = until
+        if self.thread is None:
+            self.thread = threading.Thread(target=self.run, name='admission', daemon=True)
+            self.thread.start()
+        elif changed:
+            self.wake.set()
+
+    def close(self):
+        # Serialized with the thread: no window can be sent after the close.
+        with self.lock:
+            self.until = None
+            self.send(None)
+
+    def stop(self):
+        self.stopping = True
+        self.wake.set()
+        if self.thread is not None:
+            self.thread.join(10)
+
+    def run(self):
+        while not self.stopping:
+            delay = self.interval
+            with self.lock:
+                until, now = self.until, time.time()
+                if until is not None and now < until:
+                    try:
+                        self.send(min(until, now + self.window))
+                        self.beats += 1
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                        self.failures += 1
+                        delay = self.retry
+            self.wake.wait(delay)
+            self.wake.clear()
+
+
+def sparse_patterns(repo):
+    try:
+        if git(repo, 'config', '--bool', 'core.sparseCheckout') != 'true':
+            return None
+    except subprocess.CalledProcessError:
+        return None
+    path = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-path', 'info/sparse-checkout'))
+    return path.read_text().splitlines() if path.is_file() else None
+
+
+def prepare_worktree(repo, path, main):
+    """A private worktree for one pool worker, with the publisher checkout's sparse patterns."""
+    if (path / '.git').exists():
+        return path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(['git', '-C', str(repo), 'worktree', 'prune'], capture_output=True, timeout=60)
+    git(repo, 'worktree', 'add', '--quiet', '--detach', '--no-checkout', str(path), main, timeout=60)
+    patterns = sparse_patterns(repo)
+    if patterns is not None:
+        git(path, 'sparse-checkout', 'set', '--no-cone', '--stdin', data='\n'.join(patterns) + '\n', timeout=180)
+    sync_worktree(path, main)
+    return path
+
+
+def sync_worktree(path, main):
+    if git(path, 'rev-parse', 'HEAD') == main and not git(
+            path, '--no-optional-locks', 'status', '--porcelain', '--untracked-files=all', '--',
+            'tools', 'data', 'content/proposals', 'proofs', 'statements', 'reductions', timeout=90):
+        return
+    result = subprocess.run(['timeout', '-k', '10', str(SWITCH_SECONDS), 'git', '-C', str(path), 'reset', '-q',
+                             '--hard', main])
+    if result.returncode in (124, 137, -9):
+        raise subprocess.TimeoutExpired('git reset', SWITCH_SECONDS)
+    result.check_returncode()
+    git(path, 'clean', '-fdq', '--', 'proofs', 'statements', 'reductions', timeout=60)
+
+
+def check_inputs(repo, main, row, id_cache=None, sync=True):
+    """inputs_match in one checkout. True or False is a result for (main, review_inputs); None is unknown."""
+    try:
+        if sync:
+            sync_worktree(repo, main)
+        return bool(inputs_match(repo, main, row, id_cache))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+_WORKTREE = None
+_WORKTREE_CLAIM = None
+
+
+def _pool_init(slots):
+    global _WORKTREE, _WORKTREE_CLAIM
+    for slot in slots:
+        claim = open(Path(slot).parent / 'claim.lock', 'a')
+        try:
+            fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            claim.close()
+            continue
+        _WORKTREE, _WORKTREE_CLAIM = Path(slot), claim
+        return
+    raise RuntimeError('no free prepare worktree')
+
+
+def _pool_check(main, row, id_cache):
+    return check_inputs(_WORKTREE, main, row, id_cache)
+
+
+class PreparePool:
+    """inputs_match is per file and independent: run it in a process pool, each worker in its own worktree, so one
+    candidate's file never sits in another's lint inputs. workers=0 checks serially in the publisher's checkout."""
+
+    def __init__(self, repo, workers=4, id_cache=None):
+        self.repo, self.workers, self.id_cache = Path(repo), int(workers), id_cache
+        self.executor = None
+
+    def start(self, main):
+        base = self.repo.parent / 'prepare-pool'
+        slots = [prepare_worktree(self.repo, base / f'w{i}' / 'base', main) for i in range(self.workers)]
+        # spawn, not fork: the admission thread may hold locks at fork time.
+        self.executor = ProcessPoolExecutor(self.workers, mp_context=multiprocessing.get_context('spawn'),
+                                            initializer=_pool_init, initargs=([str(slot) for slot in slots],))
+
+    def check(self, main, rows):
+        if not rows:
+            return []
+        id_cache = str(self.id_cache) if self.id_cache is not None else None
+        if self.workers <= 0:
+            return [check_inputs(self.repo, main, row, id_cache, sync=False) for row in rows]
+        if self.executor is None:
+            self.start(main)
+        futures = [self.executor.submit(_pool_check, main, row, id_cache) for row in rows]
+        results = []
+        for future in futures:
+            try:
+                results.append(future.result(timeout=PREPARE_TIMEOUT))
+            except (BrokenProcessPool, FutureTimeout, OSError, RuntimeError):
+                results.append(None)
+                self.close()
+        return results
+
+    def close(self):
+        if self.executor is not None:
+            self.executor.shutdown(wait=False, cancel_futures=True)
+            self.executor = None
+
+
+def valid_pr_row(row):
+    fields = row.get('queue_row', '').split('\t') if isinstance(row.get('queue_row'), str) else []
+    return (type(row.get('id')) is int and row['id'] > 0 and type(row.get('pr')) is int and 0 < row['pr'] < 10**9
+            and all(isinstance(row.get(key), str) and OID.fullmatch(row[key])
+                    for key in ('head', 'checked_base', 'policy_tree', 'blob'))
+            and isinstance(row.get('path'), str) and PATH.fullmatch(row['path'])
+            and row.get('mode') in ('new', 'replace') and (row['mode'] == 'new' or row['path'].startswith('proofs/'))
+            and len(fields) in (7, 8) and fields[1] == row['head'] and '\n' not in row['queue_row']
+            and '\r' not in row['queue_row'])
+
+
+def frontier(limit=FRONTIER_LIMIT):
+    """The earliest-filed undecided row per path across lanes, by (filing_at, id): PR-lane rows for this lane."""
+    output = store(f'SELECT row_to_json(r) FROM merger_handoff.frontier({int(limit)}) r;')
+    rows = []
+    for line in output.splitlines():
+        row = json.loads(line)
+        if row.get('lane', 'pr') != 'pr':
+            continue  # [batch] and [site] rows land through PB4. They still hold their paths in the frontier.
+        if not valid_pr_row(row):
+            raise ValueError('invalid pending review')
+        rows.append(row)
+    return rows
+
+
+def push_transport(repo, kill):
+    def send(*args):
+        # Give Git time to release its locks on timeout (as fetch_refs does). The push may still land: reconcile.
+        command = ['timeout', '-k', '5', str(kill), 'git', '-C', str(repo), *args]
+        subprocess.run(command, check=True, timeout=kill + 20, stdout=subprocess.DEVNULL)
+    return send
+
+
+def publish_chain(repo, plan, root, transport, gap, kill, clock):
+    """stage -> push -> reconcile -> confirm. No other writer shares the clock, the lock or the push."""
+    before = {MAIN: plan['main_before'], JOURNAL: plan['journal_before'], OWNER: plan['owner_before']}
+    after = {MAIN: plan['main_after'], JOURNAL: plan['journal_after'], OWNER: plan['owner_after']}
+    if ((root / 'budget_low').exists() or (root / 'writer-stop').exists()
+            or not git(repo, 'ls-tree', before[MAIN], '--', 'tools/merge_by_git')):
+        return False
+    wire = literal(json.dumps(plan, separators=(',', ':')))
+    # 034: stage refuses within gap seconds of the previous attempt's start (and before its settle).
+    if store(f'SET synchronous_commit = on;\nSELECT merger_handoff.stage({wire}::jsonb, {int(gap)});') != 't':
+        return False
+    clock.begin(kill)
+    pushed = False
+    try:
+        transport('-c', 'push.negotiate=true', 'push', '--quiet', '--atomic',
+                  *(f'--force-with-lease={ref}:{before[ref] or ""}' for ref in REFS), 'origin',
+                  *(f'{after[ref]}:{ref}' for ref in REFS))
+        pushed = True
+    except subprocess.SubprocessError:
+        pass
+    finally:
+        clock.end(pushed)
+    # A completed atomic push updated exactly these refs. Otherwise observe them (the push may have landed).
+    return reconcile(repo, plan, dict(after) if pushed else remote_tips(repo))
+
+
+def stale_checkout_lock(repo):
+    return next((name for name in ('shallow.lock', 'index.lock') if (repo / '.git' / name).exists()), None)
+
+
+LEGACY_WRITER_FILES = ('writer-block-main', 'writer-next-push', 'writer-has-claims', 'writer-publisher-ready')
+
+
+class SolePublisher:
+    def __init__(self, root, order_directory, repo, github_repo, deadline, read, *, transport=None, pool=None,
+                 heartbeat=None, clock=None, spacing=None, credit=None):
+        self.root, self.order_directory, self.repo = Path(root), Path(order_directory), Path(repo)
+        self.github_repo, self.deadline, self.read = github_repo, int(deadline), read
+        self.transport = transport
+        self.pool = pool if pool is not None else PreparePool(self.repo, 0)
+        self.heartbeat = heartbeat or AdmissionHeartbeat()
+        self.clock = clock or PushClock()
+        self.spacing = spacing or (lambda: spacing_values(self.root))
+        self.credit = credit
+        self.credit_process = None
+        self.owner = None
+        self.tips = None          # As observed by the last ls-remote, or as set by this publisher's own push.
+        self.checks = {}          # (main, review_inputs) -> bool: the prepared plan's per-file evidence.
+        self.deferred = {}
+        self.path_presence = {}
+        self.last_scan = None
+        self.not_before = 0
+        self.rebuilds = 0         # Plans invalidated by another writer moving main.
+        self.turns = 0
+        self.pushes = []
+
+    def log(self, message):
+        print(f'{datetime.now(timezone.utc):%H:%M:%S} sole publisher: {message}', flush=True)
+
+    def run(self):
+        try:
+            while time.time() < self.deadline and not (self.root / 'writer-stop').exists():
+                lock = stale_checkout_lock(self.repo)
+                if lock:
+                    # Admission stays open (R2). The dispatcher restarts this publisher in a fresh checkout.
+                    (self.repo.parent / 'fetch-lock-seen').touch()
+                    self.log(f'private Git {lock} persisted between turns; restarting publisher')
+                    return
+                try:
+                    delay = self.step()
+                except subprocess.TimeoutExpired as error:
+                    verbs = ('switch', 'reset', 'status', 'fetch', 'ls-remote', 'cat-file', 'ls-tree', 'diff', 'push')
+                    verb = next((v for v in verbs if isinstance(error.cmd, (list, tuple)) and v in error.cmd),
+                                'subprocess')
+                    self.log(f'deferred (timeout: {verb} after {error.timeout}s)')
+                    self.tips, delay = None, 5
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
+                    self.log(f'deferred ({type(error).__name__})')
+                    self.tips, delay = None, 5
+                if delay is None:
+                    return
+                time.sleep(delay)
+        finally:
+            self.heartbeat.stop()
+            self.pool.close()
+
+    def step(self):
+        """One loop pass. Seconds until the next pass, or None once drained."""
+        config = publisher_control(self.root, self.deadline)
+        plan = current_plan()
+        if plan:
+            self.recover(plan)
+            return 1 if config else 5
+        if config is None:
+            self.drain()
+            return None
+        width, until = config
+        self.heartbeat.open(until)
+        if (self.root / 'budget_low').exists():
+            return 10
+        if self.tips is None:
+            self.observe()
+        gap, kill = self.spacing()
+        wait = max(self.clock.due(gap), self.not_before) - time.time()
+        if wait > 0:
+            # Between turns: select, fetch and check in the pool. The next turn then only stages and pushes.
+            self.prepare(width)
+            return max(0.5, min(5, max(self.clock.due(gap), self.not_before) - time.time()))
+        self.turn(width, gap, kill)
+        return 1
+
+    def observe(self):
+        tips = remote_tips(self.repo, require_owner=False)
+        if self.owner is None:
+            self.owner = fence(self.repo, tips)
+            tips[OWNER] = self.owner
+        elif tips[OWNER] != self.owner:
+            raise RuntimeError('publisher lost ownership')
+        self.tips = tips
+        # No staged attempt: the dedicated writer's coordination files have no meaning with one writer.
+        for name in LEGACY_WRITER_FILES:
+            (self.root / name).unlink(missing_ok=True)
+
+    def recover(self, plan):
+        """A staged attempt from a lost reply or a previous process: reconcile it or fence it (028 semantics)."""
+        repo, root = self.repo, self.root
+        self.tips = None
+        tips = remote_tips(repo, require_owner=False)
+        if reconcile(repo, plan, tips):
+            self.owner = tips[OWNER]
+            self.settled(plan)
+            return
+        if tips[OWNER] in (plan['owner_before'], plan['owner_after']):
+            if self.owner and self.owner != tips[OWNER]:
+                raise RuntimeError('publisher lost ownership')
+            self.owner = fence(repo, tips)
+            if reconcile(repo, plan, remote_tips(repo)):
+                self.settled(plan)
+                return
+        elif self.owner not in (None, tips[OWNER], plan['owner_before']):
+            raise RuntimeError('publisher lost ownership')
+        else:
+            self.owner = tips[OWNER]
+        store(f"SELECT merger_handoff.release_fenced({literal(self.owner)}, "
+              f"{literal(tips[JOURNAL]) if tips[JOURNAL] else 'NULL'});")
+
+    def settled(self, plan):
+        restore_completed(self.root)
+        self.log(f'{len(plan["members"])} merges confirmed at {plan["main_after"]}')
+        self.hand_off_credit()
+
+    def drain(self):
+        """The control is off: close admission and give every undecided PR-lane row back to ordinary review."""
+        self.heartbeat.close()
+        rows = [row for row in waiting() if row.get('lane', 'pr') == 'pr']
+        return_to_review(self.root, rows)
+        self.log(f'control off: admission closed, {len(rows)} reviews returned; the ordinary path resumes')
+
+    def return_rows(self, rows):
+        if rows:
+            return_to_review(self.root, rows)
+            for row in rows:
+                self.checks.pop((self.tips[MAIN] if self.tips else None, review_inputs(row)), None)
+
+    def select(self, width, refresh):
+        rows = frontier()
+        blockers = writer_blockers(self.root, self.order_directory, rows)
+        now = time.monotonic()
+        self.deferred = {member: expires for member, expires in self.deferred.items() if expires > now}
+        eligible, _, blocked, _ = scan_candidates(rows, width, blockers, self.deferred, self.path_presence)
+        if refresh and blocked and len(eligible) < width:
+            # The GraphQL path read for unknown older reviews runs once per turn, not on every pass between turns.
+            writer_paths.refresh(self.github_repo, blockers, rows[:SCAN_LIMIT], self.path_presence)
+        eligible, scanned, blocked, stop = scan_candidates(rows, width, blockers, self.deferred, self.path_presence)
+        scan = (len(eligible), width, scanned, blocked, stop)
+        if scan != self.last_scan:
+            self.log(f'selection {len(eligible)}/{width}, scanned={scanned} blocked={blocked}, stop={stop}')
+            self.last_scan = scan
+        return eligible
+
+    def prepare(self, width, refresh=False):
+        """Rows ready for the next turn at self.tips[MAIN]. Checks are cached by (main, review_inputs): only rows new
+        since the last pass are checked, and only a main moved by another writer invalidates the plan."""
+        eligible = self.select(width, refresh)
+        if not eligible:
+            return []
+        main = self.tips[MAIN]
+        fetched = checkout_inputs(self.repo, self.tips, eligible)
+        self.return_rows([row for row in eligible if row not in fetched])
+        self.checks = {key: value for key, value in self.checks.items() if key[0] == main}
+        todo = [row for row in fetched if (main, review_inputs(row)) not in self.checks]
+        for row, result in zip(todo, self.pool.check(main, todo), strict=True):
+            if result is not None:
+                self.checks[(main, review_inputs(row))] = result
+        self.return_rows([row for row in fetched if self.checks.get((main, review_inputs(row))) is False])
+        return [row for row in fetched if self.checks.get((main, review_inputs(row))) is True]
+
+    def chain(self, tips, rows, scratch, returned):
+        main, repo = tips[MAIN], self.repo
+        if (git(repo, 'rev-parse', 'HEAD') != main
+                or git(repo, '--no-optional-locks', 'status', '--porcelain', '--', 'tools', 'data',
+                       'content/proposals', 'proofs', 'statements', 'reductions', timeout=90)):
+            raise ValueError('publisher requires a clean checkout of the proposed main tip')
+        spool, results = scratch / 'requests', scratch / 'results'
+        spool.mkdir()
+        names = {}
+        for row in rows:
+            name = f"1.{row['pr']}.1"
+            message = f"{row['path']} (#{row['pr']})".encode()
+            (spool / name).write_text(f"{row['pr']}\t{row['head']}\t{row['path']}\t{row['mode']}\t1\t"
+                                      f"{base64.b64encode(message).decode('ascii')}\t-\n")
+            names[name] = row
+        return build_chain(repo, tips, spool, results, names, returned)
+
+    def turn(self, width, gap, kill):
+        tips = remote_tips(self.repo)  # The turn's one ls-remote of main, journal and owner.
+        if tips[OWNER] != self.owner:
+            raise RuntimeError('publisher lost ownership')
+        if tips[MAIN] != self.tips[MAIN] or tips[JOURNAL] != self.tips[JOURNAL]:
+            # Only this publisher moves main for the PR lane; a maintainer, [batch] or [site] push did.
+            self.rebuilds += 1
+            self.log(f'main moved by another writer ({self.tips[MAIN][:12]} -> {tips[MAIN][:12]}): plan rebuilt')
+        self.tips = tips
+        rows = self.prepare(width, refresh=True)
+        if not rows:
+            return
+        main = tips[MAIN]
+        members = [Revision(row['pr'], row['head']) for row in rows]
+        # One GraphQL read per 32 members, right before the push; plus the hold list on main.
+        eligible = publication_guard.planning_subset(self.github_repo, main, members, self.read,
+                                                     publication_guard.hold_list(self.repo, main))
+        if eligible is None:
+            self.not_before = time.time() + 30  # No positive evidence: no push, and no hammering of GraphQL.
+            return
+        current = {(member.pr, member.head) for member in eligible}
+        self.return_rows([row for row in rows if (row['pr'], row['head']) not in current])
+        rows = [row for row in rows if (row['pr'], row['head']) in current]
+        if not rows:
+            return
+        returned = []
+        with TemporaryDirectory(dir=self.repo.parent) as directory:
+            prepared = self.chain(tips, rows, Path(directory), returned)
+        self.return_rows(returned)
+        if not prepared:
+            return
+        plan, merged = prepared
+        transport = self.transport or push_transport(self.repo, kill)
+        started = time.monotonic()
+        if publish_chain(self.repo, plan, self.root, transport, gap, kill, self.clock):
+            self.owner = plan['owner_after']
+            self.tips = {MAIN: plan['main_after'], JOURNAL: plan['journal_after'], OWNER: plan['owner_after']}
+            self.turns += 1
+            self.pushes.append((len(merged), round(time.monotonic() - started, 1)))
+            self.status(len(merged))
+            self.settled(plan)
+        else:
+            self.tips = None  # A staged attempt is reconciled or fenced by the next step.
+
+    def status(self, merged):
+        write(self.root / 'publisher-status.json', json.dumps(dict(
+            at=int(time.time()), turns=self.turns, rebuilds=self.rebuilds, last_merges=merged,
+            last_push_seconds=self.pushes[-1][1], checks_cached=len(self.checks),
+            admission_beats=self.heartbeat.beats, admission_failures=self.heartbeat.failures)) + '\n')
+
+    def hand_off_credit(self):
+        """Credit runs beside the next turn (writer_credit.py claims with skip locked; the dispatcher runs it too)."""
+        if self.credit is not None:
+            self.credit()
+            return
+        if self.credit_process is not None and self.credit_process.poll() is None:
+            return
+        tool = Path(__file__).resolve().with_name('writer_credit.py')
+        self.credit_process = subprocess.Popen(['timeout', '-k', '3', '130', sys.executable, '-I', str(tool),
+                                                str(self.root)], stdin=subprocess.DEVNULL)
+
+
 @contextmanager
 def publication_attempt(root):
     flag = root / 'writer-block-main'
@@ -685,6 +1265,13 @@ def replace_locked_checkout(root, repo, deadline):
 if __name__ == '__main__':
     root, order_dir, repo, github_repo, deadline = sys.argv[1:]
     root, repo = Path(root), Path(repo)
+    if publisher_control(root, int(deadline)):
+        workers = os.environ.get('OMA_PUBLISHER_PREPARE_WORKERS', '4')
+        SolePublisher(root, Path(order_dir), repo, github_repo, int(deadline),
+                      lambda members: publication_guard.github_state(github_repo, members, allow_missing=True),
+                      pool=PreparePool(repo, int(workers) if workers.isdigit() else 4,
+                                       id_cache=repo.parent / 'oma-lint-ids')).run()
+        sys.exit(0)
     write(root / 'writer-selection.json', json.dumps(dict(at=int(time.time()), rows=[])) + '\n')
     publisher = Publisher(root, Path(order_dir), repo, github_repo, int(deadline), Path('/tmp/oma-git-merge-main.lock'),
                           lambda members: publication_guard.github_state(github_repo, members, allow_missing=True),
@@ -704,5 +1291,8 @@ if __name__ == '__main__':
             (root / 'writer-publisher-ready').unlink(missing_ok=True)
             print(f'durable writer deferred ({type(error).__name__})', flush=True)
         if (root / 'writer-stop').exists():
+            break
+        # PB3 cut-over: once drained, exit so the dispatcher restarts this process as the sole publisher.
+        if publisher_control(root, publisher.deadline) and publisher.owner is None and not current_plan():
             break
         time.sleep(5)

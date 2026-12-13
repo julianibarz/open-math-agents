@@ -768,9 +768,17 @@ publisher_shadow_offer() {
 }
 WRITER_ADMISSION=""
 PUBLISHER_SHADOW=""
+PUBLISHER_MODE=""
 if [ "$VERDICT" = "accepted" ]; then
-  WRITER_ADMISSION=$(writer_admission_mode) || WRITER_ADMISSION=""
-  if publisher_shadow_mode 2>/dev/null; then PUBLISHER_SHADOW=1; fi
+  # PB3 (.github/merger-publisher use): the slot offers its decision to the sole publisher (tools/publisher_offer.sh)
+  # instead of the dedicated writer's admission or git_merge.sh. Absent, off or shadow: today's path (PB1: shadow
+  # additionally writes a 'shadow' row).
+  if declare -F merger_publisher_use >/dev/null && merger_publisher_use; then
+    PUBLISHER_MODE=use
+  else
+    WRITER_ADMISSION=$(writer_admission_mode) || WRITER_ADMISSION=""
+    if publisher_shadow_mode 2>/dev/null; then PUBLISHER_SHADOW=1; fi
+  fi
   # main moves every few seconds (merges): lint against its latest statements, reductions and catalogue, so a proof of a
   # problem whose statement was merged minutes ago is not refused for a missing statement
   lint_base_ready=0; lint_main=""
@@ -784,7 +792,7 @@ if [ "$VERDICT" = "accepted" ]; then
   if [[ -n $lint_main ]]; then
     git -C base checkout -q "$lint_main" -- statements reductions data 2>/dev/null && lint_base_ready=1
     if git -C base checkout -q "$lint_main" -- content/proposals 2>/dev/null &&
-       [[ -n $WRITER_ADMISSION || -n $PUBLISHER_SHADOW ]] && (( lint_base_ready )); then
+       [[ -n $WRITER_ADMISSION || -n $PUBLISHER_SHADOW || $PUBLISHER_MODE == use ]] && (( lint_base_ready )); then
       printf '%s\n' "$lint_main" > writer-lint-base
     fi
   fi
@@ -908,11 +916,23 @@ case "$VERDICT" in
     fi
     # A timed-out older writer may have released its live lease. Its saved
     # turn remains until the original trusted review makes a decision.
-    if (( ! ${EARLY_ON_MAIN:-0} )) && [[ -n ${OMA_WRITER_TURN:-} && -d ${OMA_WRITER_TURN%/*} ]] &&
+    # Under the sole publisher (PB3) the slot offers anyway: the publisher keeps that turn ahead of this row
+    # (writer_blockers), and the store orders same-path rows by filing time. A finished review is never discarded.
+    if (( ! ${EARLY_ON_MAIN:-0} )) && [[ $PUBLISHER_MODE != use && -n ${OMA_WRITER_TURN:-} && -d ${OMA_WRITER_TURN%/*} ]] &&
        ! python3 -I base/tools/merger_turn.py writer "${OMA_WRITER_TURN%/*}" "$PR" "$FPATH"; then
       echo "waiting for an older checked writer on $FPATH"
       save_writer_turn   # keep this review's place too, or a younger one could pass it while it waits for a retry
       exit 1
+    fi
+    # PB3: the sole publisher lands the decision. The slot offers it and ends: exit 0 once the store holds it, exit 75
+    # with its row and file turn kept on full, closed or any error (tools/publisher_offer.sh). Never exit 1 here.
+    if [[ $PUBLISHER_MODE == use ]] && (( ! ${EARLY_ON_MAIN:-0} )); then
+      # The publisher's eligibility read requires a ready pull request, as the merge API does.
+      if jq -e '.draft == true' pr.json >/dev/null && ! gh pr ready "$PR" --repo "$REPO" >/dev/null 2>&1; then
+        echo "publisher offer deferred (draft not marked ready): review row kept for retry"; exit 75
+      fi
+      source "$(dirname "${BASH_SOURCE[0]}")/publisher_offer.sh" && publisher_offer
+      echo "publisher offer deferred (offer unavailable): review row kept for retry"; exit 75
     fi
     if [[ ${OMA_DEDICATED_WRITER_STORE:-} == 1 &&
           ( -e $GITHUB_WORKSPACE/writer-has-claims || -e $GITHUB_WORKSPACE/writer-block-main || $WRITER_ADMISSION == use ) ]]; then
@@ -995,7 +1015,15 @@ case "$VERDICT" in
           GMRC=2; echo "already on main ($FPATH listed at $lint_main)" > git_merge.log; echo "git merge (2): already on main, seen before the group turn"
         elif GM="$(gitmerge)"; then MERGED=1; MERGE_SHA="$GM"; echo "merged by git: $GM"; else GMRC=$?; echo "git merge ($GMRC): $(tail -c 300 git_merge.log)"; fi
       fi
-      if [ "$GMRC" = 3 ]; then exit 1; fi  # The original review row stays available after a deferred grouped push.
+      if [ "$GMRC" = 3 ]; then  # The original review row stays available after a deferred grouped push.
+        # Cut-over: git_merge.sh is inert once the sole publisher owns main. Offer this finished review instead of
+        # discarding it (exit 0 when stored, else 75 with the row kept).
+        if declare -F merger_publisher_use >/dev/null && merger_publisher_use; then
+          source "$(dirname "${BASH_SOURCE[0]}")/publisher_offer.sh" && publisher_offer
+          exit 75
+        fi
+        exit 1
+      fi
       if [ "$MERGED" = 0 ] && [ "$GMRC" != 2 ]; then
       if [[ ${OMA_WRITER_SPACING:-} != 1 && ${REMERGE:-0} == 0 ]]; then comment "$MSG"; fi
       # Many verdicts merge at once: GitHub refuses a merge when main moved a moment before ("Base branch
