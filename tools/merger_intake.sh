@@ -16,14 +16,20 @@
 # the same code; the head is still confirmed live before any push (git_merge.sh's group leader, confirm_paced_refs),
 # and a review whose record does not match its head reads GitHub as today (head moved: stale).
 #
-# A token bucket in the dispatcher slows admissions while GitHub says 429 or gitmon (any worker log or intake read):
-# each 5-minute window with one halves the admission rate, down to 4 a minute.
+# Pacing: the intake read runs only while the queue has rows with neither a fresh record nor a recent answer that gave
+# none (<pr>.<head>.none), at most once every 60 s, and after an intake read that GitHub limited (429, gitmon,
+# secondary rate limit, RATE_LIMITED) the interval doubles for each such answer in the last 30 minutes (up to 16 min).
+# At most 2 GraphQL queries a minute (<= 120 an hour) stand for one pull request read per review, or more.
+# A token bucket in the dispatcher slows admissions while those intake reads are limited: each 5-minute window with
+# one halves the admission rate, down to 4 a minute. Only gh's own error output and GraphQL's error types count, never
+# an answer's data (titles and bodies are pull request content) or a worker log (which prints pull request content):
+# a pull request cannot throttle the merger.
 #
 # Switch (trusted, on main): .github/merger-intake = "use <expiry epoch>" or "shadow <expiry epoch>" (records are read
 # and compared with today's reads, never used). Missing, "off" or expired: today's path everywhere.
 # Sourced by tools/merger_loop.sh (dispatcher) and tools/verdict_one.sh (review).
 
-INTAKE_LIMITED='HTTP 429|gitmon|secondary rate limit|haproxy'
+INTAKE_LIMITED='HTTP 429|gitmon|secondary rate limit|API rate limit exceeded'
 
 intake_mode() {  # $1 the merger's root: prints use or shadow
   local control="${1:-}/base/.github/merger-intake" mode expiry extra
@@ -43,12 +49,6 @@ intake_max_age() {
 
 intake_note_limited() {  # $1 root: a 429 or gitmon answer was seen now
   date -u +%s >> "$1/intake-429" 2>/dev/null || :
-}
-
-intake_note_log() {  # $1 root, $2 a worker's log: note a 429 or gitmon answer in it
-  intake_mode "$1" >/dev/null || return 0
-  if grep -qE "$INTAKE_LIMITED" "$2" 2>/dev/null; then intake_note_limited "$1"; fi
-  return 0
 }
 
 intake_rate() {  # $1 root, $2 now: admissions a minute
@@ -71,8 +71,10 @@ intake_rate() {  # $1 root, $2 now: admissions a minute
   printf '%s\n' "$rate"
 }
 
-INTAKE_TOKENS=-1 INTAKE_TOKENS_AT=0 INTAKE_RATE_NOW=0 INTAKE_RATE_AT=0 INTAKE_PID="" INTAKE_LAST=0
-intake_bucket_admits() {  # $1 now: takes one token per admitted review while the switch is on
+INTAKE_TOKENS=-1 INTAKE_TOKENS_AT=0 INTAKE_RATE_NOW=0 INTAKE_RATE_AT=0 INTAKE_PID="" INTAKE_LAST=0 INTAKE_SCAN=0
+# The bucket is asked before a row is picked (intake_bucket_admits: is there a token?) and charged only once a review
+# is actually started (intake_bucket_take, after the worker is launched): a pass that picks nothing costs nothing.
+intake_bucket_admits() {  # $1 now: 0 while a token is there (or the switch is off); takes nothing
   intake_mode "$ROOT" >/dev/null || return 0
   local now=$1 rate cap=32000
   if (( now - INTAKE_RATE_AT >= 10 )); then
@@ -88,16 +90,21 @@ intake_bucket_admits() {  # $1 now: takes one token per admitted review while th
   INTAKE_TOKENS=$(( INTAKE_TOKENS + (now - INTAKE_TOKENS_AT) * INTAKE_RATE_NOW * 1000 / 60 ))
   INTAKE_TOKENS_AT=$now
   (( INTAKE_TOKENS <= cap )) || INTAKE_TOKENS=$cap
-  (( INTAKE_TOKENS >= 1000 )) || return 1
-  INTAKE_TOKENS=$(( INTAKE_TOKENS - 1000 ))
+  (( INTAKE_TOKENS >= 1000 ))
+}
+
+intake_bucket_take() {  # a review was started: one token
+  intake_mode "$ROOT" >/dev/null || return 0
+  (( INTAKE_TOKENS < 1000 )) || INTAKE_TOKENS=$(( INTAKE_TOKENS - 1000 ))
 }
 
 intake_refresh_every() {  # seconds between the dispatcher's reads of main: 60 while the switch is on (else 120)
   if intake_mode "$ROOT" >/dev/null; then printf '60\n'; else printf '120\n'; fi
 }
 
-intake_note_main() {  # $1 root: after a refresh, the main every review may read through alternates
+intake_note_main() {  # $1 root: after a refresh, the main every review may read through alternates (switch on only)
   local head
+  intake_mode "$1" >/dev/null || return 0
   head=$(git -C "$1/base" rev-parse --verify 'HEAD^{commit}' 2>/dev/null) && [[ $head =~ ^[0-9a-f]{40}$ ]] || return 0
   printf '%s %s\n' "$head" "$(date -u +%s)" > "$1/intake-main.tmp" && mv -f -- "$1/intake-main.tmp" "$1/intake-main"
 }
@@ -105,8 +112,25 @@ intake_note_main() {  # $1 root: after a refresh, the main every review may read
 intake_graphql() {  # $1 root, $2 query file, $3 answer file. GraphQL answers with errors still carry the other rows.
   timeout -k 2 25 bash -c 'gh "$@"' _ api graphql -f query="$(cat "$2")" -f owner="${REPO%/*}" -f name="${REPO#*/}" \
     > "$3" 2> "$3.err" || :
-  if grep -qE "$INTAKE_LIMITED" "$3.err" "$3" 2>/dev/null; then intake_note_limited "$1"; fi
+  # Limited: gh's own error output, or a GraphQL error typed RATE_LIMITED. Never the answer's data: it carries pull
+  # request titles and bodies, which anyone can fill with "HTTP 429".
+  if grep -qE "$INTAKE_LIMITED" "$3.err" 2>/dev/null ||
+     jq -e '[.errors[]? | objects | .type] | any(. == "RATE_LIMITED")' "$3" >/dev/null 2>&1; then
+    intake_note_limited "$1"
+  fi
   jq -e '.data.repository | type == "object"' "$3" >/dev/null 2>&1
+}
+
+intake_every() {  # $1 root, $2 now: seconds between intake reads, 60 at least, doubled per limited read in 30 min
+  local every=${MERGER_INTAKE_EVERY:-60} t k=0
+  [[ $every =~ ^[1-9][0-9]{0,3}$ ]] && (( every >= 60 )) || every=60
+  if [[ -s $1/intake-429 ]]; then
+    while read -r t; do
+      [[ $t =~ ^[1-9][0-9]{9}$ ]] && (( t <= $2 + 5 && $2 - t < 1800 )) && k=$(( k + 1 ))
+    done < <(tail -n 50 "$1/intake-429")
+  fi
+  (( k <= 4 )) || k=4
+  printf '%s\n' "$(( every << k ))"
 }
 
 intake_fetch() {  # $1 root, $2 rows "pr head": runs in the background
@@ -129,10 +153,9 @@ intake_batch() {  # $1 now. The dispatcher's queue (QL from QI on): the next pul
   if [[ -n $INTAKE_PID ]] && kill -0 "$INTAKE_PID" 2>/dev/null; then return 0; fi
   [[ -z $INTAKE_PID ]] || wait "$INTAKE_PID" 2>/dev/null || :
   INTAKE_PID=""
-  local every=${MERGER_INTAKE_EVERY:-15}
-  [[ $every =~ ^[1-9][0-9]{0,3}$ ]] || every=15
-  (( now - INTAKE_LAST >= every )) || return 0
-  INTAKE_LAST=$now
+  (( now - INTAKE_LAST >= $(intake_every "$ROOT" "$now") )) || return 0
+  (( now - INTAKE_SCAN >= 5 )) || return 0   # the queue is looked at every 5 s at most while nothing needs a read
+  INTAKE_SCAN=$now
   age=$(intake_max_age)
   mkdir -p "$ROOT/intake" || return 0
   for (( i = QI; i < ${#QL[@]} && n < 32 && i < QI + 128; i++ )); do
@@ -144,11 +167,15 @@ intake_batch() {  # $1 now. The dispatcher's queue (QL from QI on): the next pul
     f="$ROOT/intake/$pr.$sha.json"
     # fresh enough to outlive the wait for a slot: not read again
     if [[ -s $f ]] && at=$(stat -c %Y "$f" 2>/dev/null) && (( now - at < age / 2 )); then continue; fi
+    # read lately and not usable (several files, a missing blob, a closed pull request...), or given up by its review
+    # (<pr>.<head>.off): its review takes today's path; not read again (until the 15-minute cleanup)
+    [[ ! -e $ROOT/intake/$pr.$sha.none && ! -e $ROOT/intake/$pr.$sha.off ]] || continue
     rows+="$pr $sha"$'\n'; n=$(( n + 1 ))
   done
   # records nobody took
   find "$ROOT/intake" -maxdepth 1 -type f -mmin +15 -delete 2>/dev/null || :
   (( n )) || return 0
+  INTAKE_LAST=$now
   ( intake_fetch "$ROOT" "$rows" ) >> "$ROOT/merger_out.txt" 2>&1 &
   INTAKE_PID=$!
 }
@@ -158,7 +185,7 @@ intake_batch() {  # $1 now. The dispatcher's queue (QL from QI on): the next pul
 intake_record() {  # prints the record's path when it is this run's, fresh and well formed
   local root=${GITHUB_WORKSPACE:-} f now age
   f="$root/intake/$PR.$HEAD_SHA.json"
-  [[ -n $root && $PR =~ ^[1-9][0-9]*$ && $HEAD_SHA =~ ^[0-9a-f]{40}$ && -r $f ]] || return 1
+  [[ -n $root && $PR =~ ^[1-9][0-9]*$ && $HEAD_SHA =~ ^[0-9a-f]{40}$ && -r $f && ! -e ${f%.json}.off ]] || return 1
   now=${EPOCHSECONDS:-$(date -u +%s)}; age=$(intake_max_age)
   jq -e --argjson pr "$PR" --arg head "$HEAD_SHA" --argjson now "$now" --argjson age "$age" '
     .v == 1 and .pr == $pr and .head == $head and (.at | type) == "number" and .at <= $now + 5 and $now - .at <= $age and
@@ -172,29 +199,49 @@ intake_record() {  # prints the record's path when it is this run's, fresh and w
 
 # Use mode: pr.json, files.json (intake-files.json) and the checked file (intake-blob, its id in INTAKE_BLOB) from the
 # record. The blob's bytes must hash to the id GitHub gave, written into this slot's objects (git hash-object -w).
-INTAKE=0 INTAKE_BLOB="" INTAKE_MAIN="" INTAKE_ALT=""
+# The changed files are GitHub's list for the pull request (merge base to head), not the diff CI and today's review
+# read (main to the test merge, first parent). The two agree for one file F when main does not hold F (added), or holds
+# F with another blob (modified); so a record is used only for exactly one added file, or one modified proofs/ file,
+# that the dispatcher's main (intake_warm_main) shows in that state. Anything else (several files, where main may
+# already hold all but one; the file on main as the head has it; no readable main): today's path, never a verdict
+# from the record.
+INTAKE=0 INTAKE_BLOB="" INTAKE_MAIN="" INTAKE_ALT="" INTAKE_LIVE=0
 intake_take() {
-  local f oid
+  local f oid path status entry
   [[ $(intake_mode "${GITHUB_WORKSPACE:-}") == use ]] || return 1
   f=$(intake_record) || return 1
+  jq -e '.blob != null and (.files | length) == 1' "$f" >/dev/null 2>&1 || return 1
   jq '.files' "$f" > intake-files.json && jq '.pr_json' "$f" > intake-pr.json || return 1
-  if jq -e '.blob != null' "$f" >/dev/null; then
-    jq -j '.blob.text' "$f" > intake-blob || return 1
-    oid=$(git -C base hash-object -w --stdin < intake-blob) && [[ $oid == "$(jq -r '.blob.oid' "$f")" ]] || {
-      echo "intake: the blob's bytes do not hash to its id: today's path"; return 1; }
-    INTAKE_BLOB=$oid
-  elif python3 -I -c '
-import json, re, sys
-f = json.load(open(sys.argv[1]))
-needed = len(f) == 1 and re.fullmatch(r"(proofs|reductions|statements)/[A-Za-z0-9_.\x27\-]+\.lean", f[0]["filename"]) and (
-    f[0]["status"] == "added" or (f[0]["status"] == "modified" and f[0]["filename"].startswith("proofs/")))
-sys.exit(1 if needed else 0)' intake-files.json; then
-    :   # no checked file needed: the one-file rule rejects it
+  path=$(jq -r '.files[0].filename' "$f") && status=$(jq -r '.files[0].status' "$f") || return 1
+  [[ $path =~ ^(proofs|reductions|statements)/[A-Za-z0-9_.\'-]+\.lean$ && $(jq -r '.blob.path' "$f") == "$path" ]] &&
+    [[ $status == added || ( $status == modified && $path == proofs/* ) ]] || return 1
+  jq -j '.blob.text' "$f" > intake-blob || return 1
+  oid=$(git -C base hash-object -w --stdin < intake-blob) && [[ $oid == "$(jq -r '.blob.oid' "$f")" ]] || {
+    echo "intake: the blob's bytes do not hash to its id: today's path"; return 1; }
+  intake_warm_main || { echo "intake: no recent main to read the file list against: today's path"; return 1; }
+  entry=$(GIT_NO_LAZY_FETCH=1 GIT_ALTERNATE_OBJECT_DIRECTORIES=$INTAKE_ALT git -C base ls-tree "$INTAKE_MAIN" -- "$path" 2>/dev/null) ||
+    { INTAKE_MAIN="" INTAKE_ALT=""; return 1; }
+  if [[ $status == added && -z $entry ]] ||
+     [[ $status == modified && $entry =~ ^100644\ blob\ ([0-9a-f]{40})$'\t'"$path"$ && ${BASH_REMATCH[1]} != "$oid" ]]; then
+    :
   else
+    echo "intake: $path is $status in GitHub's list but not on main $INTAKE_MAIN: today's path"
+    INTAKE_MAIN="" INTAKE_ALT=""
     return 1
   fi
+  INTAKE_BLOB=$oid
   mv -f -- intake-pr.json pr.json || return 1
-  INTAKE=1
+  INTAKE=1 INTAKE_LIVE=1
+}
+
+# This head's record is not used again (a retry of its review takes today's path): a doubt found after the record was
+# taken (the live main could not be read for a second lint, git_merge.sh could not confirm the deferred head).
+intake_drop() {
+  local root=${GITHUB_WORKSPACE:-}
+  [[ -n $root && $PR =~ ^[1-9][0-9]*$ && $HEAD_SHA =~ ^[0-9a-f]{40}$ && -d $root/intake ]] || return 0
+  : > "$root/intake/$PR.$HEAD_SHA.off" || :
+  rm -f -- "$root/intake/$PR.$HEAD_SHA.json"
+  echo "intake: record of #$PR at $HEAD_SHA dropped: its retry takes today's path"
 }
 
 # The main the dispatcher fetched last (refresh(), $ROOT/base), readable here through alternates: INTAKE_MAIN and

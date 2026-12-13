@@ -22,7 +22,16 @@ set -uo pipefail
 # name carries it, so a leader can tell how much of the worker's 1200 s is already gone (request_can_wait).
 GM_T0NS=$(date +%s%N)
 G="git -C base"
-fail() { echo "$1" >&2; exit "${2:-1}"; }
+HEAD_DEFERRED=0 alternate_head=0
+# Intake: a deferral (exit 3) while this request's head was never confirmed here (deferred to the leader, which found it
+# moved or its pull ref missing), or was confirmed only by the alternate read, is noted for the review
+# (OMA_INTAKE_FLAG): its retry takes today's path, whose own head check recovers a missing pull ref (alternate head).
+fail() {
+  if [[ ${2:-1} == 3 && -n ${OMA_INTAKE_BLOB:-} && -n ${OMA_INTAKE_FLAG:-} ]] && (( HEAD_DEFERRED || alternate_head )); then
+    : > "$OMA_INTAKE_FLAG" 2>/dev/null || :
+  fi
+  echo "$1" >&2; exit "${2:-1}"
+}
 if [[ -r base/tools/merger_spacing.sh ]]; then
   source base/tools/merger_spacing.sh
 elif [[ ${OMA_WRITER_SPACING:-} == 1 ]]; then
@@ -37,7 +46,6 @@ printf '%s' "$FPATH" | grep -Eq "^(proofs|reductions|statements)/[A-Za-z0-9_.'-]
 # the head may not have moved since the check
 # The optional narrow advertisement still reads the live remote. Only a complete
 # positive reply can replace ls-remote. Shadow mode always uses the ordinary read.
-alternate_head=0
 verify_current_head() {
   local policy="${GITHUB_WORKSPACE:-}/base/.github/merger-head-reads"
   local slot="${PWD##*/work_}" mode limit expiry extra start matched=no current
@@ -84,7 +92,6 @@ confirm_head() {  # the head is still the pull request's, and its commit and the
 # right before its push (lead: confirm_paced_refs, or the filtered builder's pinned fetch) and fetches the heads it
 # lacks in one fetch, so this request reads nothing from GitHub now. Every other way out (a merge alone, a hand-off
 # to the dedicated writer) confirms and fetches the head first, as before (ensure_head).
-HEAD_DEFERRED=0
 if [[ ${OMA_INTAKE_BLOB:-} =~ ^[0-9a-f]{40}$ && ${OMA_WRITER_SPACING:-} == 1 && -z ${OMA_MERGE_ALONE:-} ]] &&
    [[ $($G cat-file -t "$OMA_INTAKE_BLOB" 2>/dev/null) == blob ]]; then
   HEAD_DEFERRED=1 BLOB=$OMA_INTAKE_BLOB

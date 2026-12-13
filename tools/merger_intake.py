@@ -10,7 +10,9 @@ Trusted: reads GitHub's answers only, never runs pull request content.
   merger_intake.py query1                          stdin "pr head" rows (at most 32): the first query
   merger_intake.py query2 <repo> <answer1>         stdin rows: the blob query, or exit 1 when no row needs a blob
   merger_intake.py write <dir> <repo> <answer1> [<answer2>]
-                                                   stdin rows: writes the records, prints "written N of M"
+                                                   stdin rows: writes the records, prints "written N of M"; a row
+                                                   the answer named but that gives no record gets <pr>.<head>.none
+                                                   (the dispatcher does not read it again; its review reads as today)
 """
 import hashlib
 import json
@@ -158,24 +160,39 @@ def main(argv):
     if mode == "write" and len(argv) in (5, 6):
         out, repo = argv[2], argv[3]
         rows = rows_in(sys.stdin)
-        main_oid, found = first_pass(repo, load(argv[4]), rows)
+        answer1 = load(argv[4])
+        main_oid, found = first_pass(repo, answer1, rows)
         blobs, bad = (repository(load(argv[5]), repo) if len(argv) == 6 else (None, set()))
         now, written = int(time.time()), 0
         os.makedirs(out, exist_ok=True)
+        usable, retry = set(), set()
         for pr, (pr_json, files) in sorted(found.items()):
             record = {"v": 1, "at": now, "pr": pr, "head": rows[pr], "main": main_oid, "pr_json": pr_json,
                       "files": files}
+            # Only one added file, or one modified proofs/ file, with its bytes: anything else (several files, a
+            # changed statement) is read by its review as today (tools/merger_intake.sh intake_take).
             path = needs_blob(files)
-            if path:
-                got = blob(blobs[f"b{pr}"]) if blobs and f"b{pr}" not in bad and isinstance(blobs.get(f"b{pr}"), dict) else None
-                if not got:
-                    continue   # its review reads the file itself, as today
-                record["blob"] = dict(got, path=path)
+            if not path:
+                continue
+            got = blob(blobs[f"b{pr}"]) if blobs and f"b{pr}" not in bad and isinstance(blobs.get(f"b{pr}"), dict) else None
+            if not got:
+                if not blobs or f"b{pr}" in bad:
+                    retry.add(pr)   # the blob answer failed: asked again at a later read
+                continue   # its review reads the file itself, as today
+            record["blob"] = dict(got, path=path)
+            usable.add(pr)
             name = os.path.join(out, f"{pr}.{rows[pr]}.json")
             with open(name + ".tmp", "w") as f:
                 json.dump(record, f)
             os.replace(name + ".tmp", name)
             written += 1
+        # A row this answer covered (its alias present, no error naming it) that gave no record: not asked again soon.
+        data, bad1 = repository(answer1, repo)
+        if data is not None:
+            for pr, head in rows.items():
+                if pr not in usable and pr not in retry and f"p{pr}" not in bad1 and f"p{pr}" in data:
+                    with open(os.path.join(out, f"{pr}.{head}.none"), "w"):
+                        pass
         print(f"written {written} of {len(rows)}")
         return 0
     print(__doc__, file=sys.stderr)

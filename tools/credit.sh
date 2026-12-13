@@ -91,6 +91,14 @@ if [[ $file =~ ^(proofs|reductions)/[A-Za-z0-9_.\'-]+\.lean$ && -n $merge_sha ]]
       && "${git[@]}" cat-file blob "$blob" > merged_source 2>/dev/null && break
     blob=""
   done
+  # The merger's intake (tools/merger_intake.sh): the review wrote the checked blob into this checkout, its bytes hashed
+  # to the id GitHub gave for the file at the head, and git_merge.sh merges exactly that blob. A slot that did not lead
+  # the group commit has neither the merge commit nor the head here: the blob stands for them, with no GitHub read.
+  if [[ -z $blob && ${CREDIT_SOURCE_BLOB:-} =~ ^[0-9a-f]{40}$ ]] &&
+     [[ $("${git[@]}" cat-file -t "$CREDIT_SOURCE_BLOB" 2>/dev/null) == blob ]] &&
+     "${git[@]}" cat-file blob "$CREDIT_SOURCE_BLOB" > merged_source 2>/dev/null; then
+    blob=$CREDIT_SOURCE_BLOB
+  fi
   if [ -z "$blob" ] && merge_commit; then
     blob=$(jq -r --arg f "$file" '[(.files // [])[] | select(.filename == $f and .status == "added")][0].sha // ""' <<< "$commit" 2>/dev/null) || blob=""
     jq -j --arg f "$file" '[(.files // [])[] | select(.filename == $f and .status == "added")][0].patch // ""

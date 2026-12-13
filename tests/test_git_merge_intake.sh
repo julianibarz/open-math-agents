@@ -42,10 +42,13 @@ git -C "$fixture/seed" checkout -q main
 head=$(git -C "$fixture/seed" rev-parse pr11)
 moved=$(git -C "$fixture/seed" rev-parse pr11b)
 
-run() {  # $1 spacing (1 or empty), $2 the pull request's head on GitHub now. Prints git_merge.sh's exit code.
+run() {  # $1 spacing (1 or empty), $2 the pull request's head on GitHub now ("" no pull ref). Prints the exit code.
   rm -rf "$Q" "$fixture/work_1" "$fixture/transport"
+  # (the unpaced writer's push gap: a push by an earlier run of this test must not make this one wait 180 s)
+  [[ -n $1 ]] || rm -f /tmp/oma-last-group-push
   git --git-dir="$fixture/origin.git" update-ref -d refs/heads/main
-  git -C "$fixture/seed" push -q -f "file://$fixture/origin.git" main "$2:refs/pull/11/head"
+  git --git-dir="$fixture/origin.git" update-ref -d refs/pull/11/head 2>/dev/null || :
+  git -C "$fixture/seed" push -q -f "file://$fixture/origin.git" main ${2:+"$2:refs/pull/11/head"}
   mkdir -p "$fixture/work_1"
   git clone -q "file://$fixture/origin.git" "$fixture/work_1/base"
   : > "$fixture/work_1/merger_out.txt"; : > "$fixture/transport"
@@ -56,7 +59,8 @@ run() {  # $1 spacing (1 or empty), $2 the pull request's head on GitHub now. Pr
   echo "$((now - 400))" > "$fixture/clock"; echo "$((now - 400)) $((now - 390))" > "$fixture/clock.ordinary"
   local rc=0
   ( cd "$fixture/work_1" && env PATH="$fixture/bin:$PATH" GITHUB_WORKSPACE="$fixture/work_1" ${1:+OMA_WRITER_SPACING=1} \
-      MERGER_EARLY_MIN_GROUP=1 OMA_WRITER_CLOCK="$fixture/clock" OMA_INTAKE_BLOB="$blob" REPO=o/r PR=11 HEAD_SHA=$head \
+      MERGER_EARLY_MIN_GROUP=1 OMA_WRITER_CLOCK="$fixture/clock" OMA_INTAKE_BLOB="$blob" \
+      OMA_INTAKE_FLAG="$fixture/work_1/intake-head.flag" REPO=o/r PR=11 HEAD_SHA=$head \
       FPATH=proofs/p11.lean MODE=new TITLE=p11 timeout 120 bash "$here/tools/git_merge.sh" > "$fixture/out" 2> "$fixture/gm.log" ) || rc=$?
   echo "$rc"
 }
@@ -68,11 +72,22 @@ rc=$(run 1 "$head")
 [[ $(git --git-dir="$fixture/origin.git" rev-parse main^2) == "$head" ]] || fail "head is not the second parent"
 ! grep -q "ls-remote origin refs/pull/11/head" "$fixture/transport" || fail "the review read its head"
 grep -q "ls-remote --refs origin refs/heads/main refs/pull/11/head" "$fixture/transport" || fail "the leader did not confirm the head"
+[[ ! -e $fixture/work_1/intake-head.flag ]] || fail "a merged request was flagged"
 
 # 2. The head moved after the intake read: the leader's live read refuses it; nothing lands.
 rc=$(run 1 "$moved")
 [[ $rc != 0 ]] || fail "a moved head merged"
 ! git --git-dir="$fixture/origin.git" cat-file -e main:proofs/p11.lean 2>/dev/null || fail "a moved head's file landed"
+
+[[ -e $fixture/work_1/intake-head.flag ]] || fail "a deferred head that moved was not flagged for today's path"
+
+# 2b. The pull ref is missing (it can be for days on a healthy pull request: today's per-review check recovers it with
+# the alternate read). The deferred head cannot be confirmed by the leader: exit 3, flagged, so the review's retry
+# takes today's path (verdict_one.sh drops the record) instead of deferring again and again.
+rc=$(run 1 "")
+[[ $rc == 3 ]] || fail "missing pull ref: exit $rc"
+[[ -e $fixture/work_1/intake-head.flag ]] || fail "missing pull ref not flagged for today's path"
+! git --git-dir="$fixture/origin.git" cat-file -e main:proofs/p11.lean 2>/dev/null || fail "merged without a confirmed head"
 
 # 3. Without the paced writer: today's head check by the review.
 rc=$(run "" "$head")
