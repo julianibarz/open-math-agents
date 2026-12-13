@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { BlobBodies, BlobUnavailableError, EMPTY_SHA256, R2_PUTS_MAX, blobKey, parseBlobMode, inD1 } from "../lib/submitblobs.ts";
 import { D1SubmitStore, RESERVE_META_BYTES } from "../lib/submitstore.ts";
+import * as storeMod from "../lib/submitstore.ts";
 import { INTAKE_DEFAULTS, LIMITS, intakeLimits } from "../lib/submitcore.ts";
 import { backfill, blobKey as scriptKey, EMPTY_SHA256 as scriptEmpty } from "../scripts/backfill_sub_blobs.mjs";
 
@@ -452,4 +453,154 @@ test("round 2, P2: unreadable submissions never fill a claim's window: a healthy
   const later = await s.claim(10, 8e6, "claimlater", LONG, new Date(at.getTime() + 3600_000), FAR);
   assert.equal(later.length, 10);
   assert.deepEqual(later.map((f) => f.seq), bad.slice(0, 10));
+});
+
+// --- round 3 review: one regression test per blocker (each fails on f1ee987) -----------------------------------------
+
+/** A Worker's subrequests in one request: every D1 call (a statement's first/all/run, a batch) and every R2 call counted
+ * together; past the Workers limit (1000) the call throws, as the runtime does ("Too many subrequests"). */
+const SUBREQUESTS = 1000;
+function metered(db, r2) {
+  // (counted from reset(), the start of the request measured: the setup's sends are not)
+  const m = { n: 0, on: false, reset() { this.n = 0; this.on = true; } };
+  const tick = () => { if (m.on && ++m.n > SUBREQUESTS) throw new Error("Too many subrequests"); };
+  const inner = d1(db);
+  const wrap = (s) => ({
+    bind: (...a) => wrap(s.bind(...a)),
+    first: async () => { tick(); return s.first(); },
+    all: async () => { tick(); return s.all(); },
+    run: async () => { tick(); return s.run(); },
+    _run: () => s._run(),
+  });
+  const mdb = { prepare: (sql) => wrap(inner.prepare(sql)), batch: async (stmts) => { tick(); return inner.batch(stmts); } };
+  if (r2) {
+    const get = r2.get.bind(r2), put = r2.put.bind(r2);
+    r2.get = async (k) => { tick(); return get(k); };
+    r2.put = async (k, v, o) => { tick(); return put(k, v, o); };
+  }
+  return { m, mdb };
+}
+const budget = () => storeMod.CLAIM_CALLS ?? SUBREQUESTS;
+
+test("round 3, P2: every binding call of a claim (D1 and R2) counts against one budget; a claim that reaches it answers what it took, and its retry the same", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const t0 = new Date(), r2 = new R2Stub();
+  const { m, mdb } = metered(db, r2);
+  const s = new D1SubmitStore(mdb, { bodies: new BlobBodies(r2, "r2", quiet) });
+  // 450 unreadable submissions interleaved with 200 healthy ones (one file each)
+  const good = new Map();
+  for (let i = 0; i < 650; i++) {
+    const c = `theorem b${i} : True := trivial\n`;
+    const x = await send(s, { [`proofs/b${i}.lean`]: c }, t0, `h${i % 40}`);
+    assert.equal(x.out, "ok");
+    if (i % 13 < 9) r2.objects.delete(blobKey(sha(c))); else good.set(x.receipts[0].seq, c);
+  }
+  assert.equal(good.size, 200);
+  m.reset();
+  const at = new Date(t0.getTime() + 60_000);
+  const got = await s.claim(200, 8e6, "claimbudget1", LONG, at, FAR);   // (on f1ee987: throws past 1000 calls)
+  assert.ok(m.n <= budget() && budget() < SUBREQUESTS, `calls ${m.n} within the claim's budget ${budget()}`);
+  assert.ok(got.length > 0, "it answers what it took");
+  for (const f of got) assert.equal(f.content, good.get(f.seq), "healthy ones only, with their bodies");
+  // the same claim id again (its answer lost): the same files, not nothing
+  m.reset();
+  const again = await s.claim(200, 8e6, "claimbudget1", LONG, new Date(at.getTime() + 1000), FAR);
+  assert.deepEqual(again.map((f) => [f.seq, f.content]), got.map((f) => [f.seq, f.content]));
+  assert.ok(m.n <= budget());
+  // the set-asides were written together: far fewer writes than unreadable submissions found
+  // (and the next claims, each within the budget, serve every healthy one)
+  let served = got.length;
+  for (let i = 0; i < 6 && served < good.size; i++) {
+    m.reset();
+    const more = await s.claim(200, 8e6, `claimbudget${i + 2}`, LONG, new Date(at.getTime() + (i + 1) * 60_000), FAR);
+    assert.ok(m.n <= budget(), `claim ${i + 2}: ${m.n} calls`);
+    for (const f of more) assert.equal(f.content, good.get(f.seq));
+    served += more.length;
+  }
+  assert.equal(served, good.size);
+});
+
+test("round 3, partial: no number of unreadable submissions starves a healthy one; set aside until a recheck reads them, not for a while", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const t0 = new Date(), r2 = new R2Stub();
+  const { m, mdb } = metered(db, r2);
+  const s = new D1SubmitStore(mdb, { bodies: new BlobBodies(r2, "r2", quiet) });
+  const bad = [];
+  for (let i = 0; i < 1000; i++) {
+    const c = `theorem z${i} : True := trivial\n`;
+    assert.equal((await send(s, { [`proofs/z${i}.lean`]: c }, t0, `h${i % 50}`)).out, "ok");
+    r2.objects.delete(blobKey(sha(c)));
+    bad.push(c);
+  }
+  const ok1 = "theorem fine1 : True := trivial\n";
+  assert.equal((await send(s, { "proofs/fine1.lean": ok1 }, t0, "zed")).out, "ok");
+  // claims a minute apart: each within the budget, never a throw; the healthy one served within a few, and every
+  // unreadable one found set aside (sub_blob_wait) within a few more
+  const aside = () => count(db, "SELECT COUNT(*) AS n FROM sub_blob_wait");
+  let served = null, k = 0;
+  for (; k < 8 && !(served && aside() === 1000); k++) {
+    m.reset();
+    const got = await s.claim(10, 8e6, `claimmany${k}`, LONG, new Date(t0.getTime() + (k + 1) * 60_000), FAR);
+    assert.ok(m.n <= budget(), `claim ${k}: ${m.n} calls`);
+    if (got.length) { assert.equal(served, null); served = got; }
+  }
+  assert.ok(k <= 4, `${k} claims`);
+  assert.deepEqual(served?.map((f) => [f.path, f.content]), [["proofs/fine1.lean", ok1]]);
+  assert.equal(aside(), 1000);
+  // an hour on (long past f1ee987's 15-minute exclusions), the bodies still missing: a new healthy submission is served
+  // by the first claim, which reads at most the recheck's R2 reads and the new one's
+  const ok2 = "theorem fine2 : True := trivial\n";
+  const t1 = new Date(t0.getTime() + 3600_000);
+  assert.equal((await send(s, { "proofs/fine2.lean": ok2 }, t1, "zed")).out, "ok");
+  for (let i = 0; i < 3; i++) {
+    m.reset(); r2.gets = 0;
+    const got = await s.claim(10, 8e6, `claimhour${i}`, LONG, new Date(t1.getTime() + i * 3600_000 + 60_000), FAR);
+    assert.deepEqual(got.map((f) => f.path), i === 0 ? ["proofs/fine2.lean"] : [], `hour ${i}`);
+    assert.ok(r2.gets <= storeMod.BLOB_RECHECK_READS + 1, `hour ${i}: ${r2.gets} R2 reads`);
+    assert.ok(m.n <= budget());
+  }
+  // every unreadable one still queued, never claimed, no attempt, no lapse
+  assert.equal(count(db, "SELECT COUNT(*) AS n FROM sub_queue WHERE state = 'queued' AND claim IS NULL AND attempts = 0"), 1000);
+  // the bodies back: the rechecks release them (oldest due first, BLOB_RECHECK_READS a claim), each claim within the
+  // budget, until none is set aside
+  for (const c of bad) r2.objects.set(blobKey(sha(c)), c);
+  const byPath = new Map(bad.map((c, i) => [`proofs/z${i}.lean`, c]));
+  let taken = 0;
+  for (let i = 0; i < 12 && taken < 1000; i++) {
+    m.reset();
+    const back = await s.claim(200, 8e6, `claimback${i}`, LONG, new Date(t1.getTime() + 5 * 3600_000 + i * 60_000), FAR);
+    assert.ok(m.n <= budget(), `back ${i}: ${m.n} calls`);
+    for (const f of back) assert.equal(f.content, byPath.get(f.path));
+    taken += back.length;
+  }
+  assert.equal(taken, 1000);
+  assert.equal(aside(), 0);
+});
+
+test("round 3, switch-off: with SUBMIT_BLOB_MODE=d1 (or dual) and the bodies in D1, a bound claim makes exactly the calls of one without R2", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const run = async (bodies) => {
+    const db = new sqlite.DatabaseSync(":memory:");
+    const t0 = new Date("2026-12-01T00:00:00Z");
+    const { m, mdb } = metered(db, null);
+    const s = new D1SubmitStore(mdb, { bodies });
+    for (let i = 0; i < 100; i++) assert.equal((await send(s, { [`proofs/d${i}.lean`]: `theorem d${i} : True := trivial\n` }, t0, `h${i % 7}`)).out, "ok");
+    const out = [];
+    for (let k = 0; k < 3; k++) {
+      m.reset();
+      const got = await s.claim(40, 8e6, `claimoff${k}`, LONG, new Date(t0.getTime() + (k + 1) * 60_000), FAR);
+      out.push({ calls: m.n, files: got.map((f) => [f.path, f.content]) });
+    }
+    m.reset();
+    await s.claim(40, 8e6, "claimoff0", LONG, new Date(t0.getTime() + 5 * 60_000), FAR);   // (a retry)
+    out.push({ calls: m.n });
+    return out;
+  };
+  const main = await run(undefined);   // D1_BODIES: the claim as on main
+  for (const mode of ["d1", "dual"]) {
+    const r2 = new R2Stub();
+    const bound = await run(new BlobBodies(r2, mode, quiet));
+    assert.deepEqual(bound, main, `${mode}: the same calls and files as without R2`);
+    assert.equal(r2.gets, 0, `${mode}: no R2 read`);
+  }
+  assert.equal(main[0].files.length, 40);
 });

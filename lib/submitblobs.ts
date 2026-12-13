@@ -10,8 +10,10 @@
  *   r2    bodies written to R2 only (the D1 row keeps sha256, git_blob and size, its content ''), read from R2 then D1
  *         (rows from before the switch, until the backfill has copied them).
  * A body read from R2 is checked against its SHA-256: a mismatch is never served (the D1 copy if there is one, else the
- * file is unavailable). A claim reads bodies before it claims a submission and leaves one it cannot read queued, in its
- * place, with no lapse (lib/submitstore.ts claim); the credit's read throws BlobUnavailableError (a 503; retried).
+ * file is unavailable). In r2 mode a claim reads bodies before it claims a submission and leaves one it cannot read
+ * queued, in its place, with no lapse, set aside until a recheck reads it (lib/submitstore.ts claim); in d1 and dual
+ * modes it reads R2 only for rows whose body is not in D1, after claiming, and gives back one it cannot read. The
+ * credit's read throws BlobUnavailableError (a 503; retried).
  */
 
 export type BlobMode = "d1" | "dual" | "r2";
@@ -53,7 +55,8 @@ export class BlobUnavailableError extends Error {
 export interface Bodies {
   readonly mode: BlobMode;
   readonly bodiesInD1: boolean;
-  /** Whether a read may go to R2 at all (a binding): false, and readers need not check bodies before using a row. */
+  /** Whether a read may go to R2 at all (a binding): false, and readers need not check bodies before using a row. Not
+   * whether they read R2 first: that is the mode (r2), and in d1 and dual only rows whose body is not in D1 are. */
   readonly readsR2: boolean;
   d1Content(b: { content: string }): string;
   put(blobs: { sha256: string; content: string }[]): Promise<void>;
