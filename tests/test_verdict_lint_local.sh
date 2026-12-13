@@ -51,10 +51,20 @@ echo mine > "$W/base/statements/A.lean"; rm -rf "$W/base/content"
   trusted_lint() { echo "LINTED $(cat base/statements/A.lean) $(cat base/reductions/R.lean) $(cat base/content/proposals/A.json)"; return 0; }
   lint_live_retry; echo "rc=$? live=$lint_main_live" ) > "$T/o" 2>&1
 grep -q 'LINTED mine r prop' "$T/o" && grep -q 'rc=0 live=1' "$T/o" && ok "lint again on live main, proposals checked out, the checked file kept" || bad "live relint: $(cat "$T/o")"
+# a good fetch whose checkout fails locally (leftover index.lock): exit 1 without the GitHub string
+touch "$W/base/.git/index.lock"
+( cd "$W"; FPATH=statements/A.lean PR=12; lint_main_live=0; lint_base_ready=1; trusted_lint() { echo LINTED; }
+  lint_live_retry; echo "rc=$?" ) > "$T/o" 2>&1; rc=$?
+rm -f "$W/base/.git/index.lock"
+[[ $rc == 1 ]] && grep -q 'checkout or the file restore failed' "$T/o" && ! grep -q 'GitHub read failed' "$T/o" &&
+  ok "local checkout failure: exit 1, not counted as GitHub's" || bad "local checkout failure: rc $rc $(cat "$T/o")"
 # wiring: rejection needs a live, ready tree; the dispatcher stamps main after a good refresh and drops it on a bad reset
 grep -q 'elif ! trusted_lint && ! lint_live_retry; then' tools/verdict_one.sh &&
-  grep -q 'lint_base_ready=1 && lint_main_live=1' tools/verdict_one.sh && grep -q 'lint_main=""; lint_main_live=0;' tools/verdict_one.sh &&
-  ok "reject only after the live retry, live only after a good checkout" || bad "lint call site"
+  grep -q 'lint_main=""; lint_main_live=0;' tools/verdict_one.sh &&
+  grep -q '(( lint_base_ready && lint_props )) && lint_main_live=1' tools/verdict_one.sh &&
+  grep -q '  elif local_lint_main; then' tools/verdict_one.sh &&
+  grep -q '{ (( ${LINT_MAIN_HAS_FPATH:-0} )) ||' tools/verdict_one.sh &&
+  ok "reject only after the live retry, live only after a complete checkout, local main wired" || bad "lint call site"
 grep -q 'mv -f "$ROOT/base_refreshed_at.tmp" "$ROOT/base_refreshed_at"' tools/merger_loop.sh &&
   grep -q 'frc=2; rm -f "$ROOT/base_refreshed_at"' tools/merger_loop.sh && ok "refresh stamp written / dropped" || bad "refresh stamp"
 (( fail == 0 )) && echo "verdict lint local main: all checks passed"

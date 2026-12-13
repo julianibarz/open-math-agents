@@ -760,14 +760,19 @@ local_lint_main() {
 lint_live_retry() {
   (( ! (lint_main_live && lint_base_ready) )) || return 1
   tick lintlive
-  local keep="" ok=0
-  [[ -f base/$FPATH ]] && cp -- "base/$FPATH" lint-file.tmp && keep=1
+  local keep="" ok=0 fetched=0
+  if [[ -f base/$FPATH ]]; then
+    cp -- "base/$FPATH" lint-file.tmp || { echo "lint: could not keep a copy of $FPATH: no verdict, retried later" >&2; exit 1; }
+    keep=1
+  fi
   if timeout -k 5 "${LINT_LIVE_FETCH_TIMEOUT:-120}" git -C base fetch -q --depth 1 origin main 2>/dev/null &&
-     lint_main=$(git -C base rev-parse --verify 'FETCH_HEAD^{commit}') &&
-     git -C base checkout -q "$lint_main" -- statements reductions data 2>/dev/null; then
-    ok=1
-    if git -C base cat-file -e "$lint_main:content/proposals" 2>/dev/null; then
-      git -C base checkout -q "$lint_main" -- content/proposals 2>/dev/null || ok=0
+     lint_main=$(git -C base rev-parse --verify 'FETCH_HEAD^{commit}'); then
+    fetched=1
+    if git -C base checkout -q "$lint_main" -- statements reductions data 2>/dev/null; then
+      ok=1
+      if git -C base cat-file -e "$lint_main:content/proposals" 2>/dev/null; then
+        git -C base checkout -q "$lint_main" -- content/proposals 2>/dev/null || ok=0
+      fi
     fi
     [[ -z $keep ]] || cp -- lint-file.tmp "base/$FPATH" || ok=0
   fi
@@ -779,7 +784,11 @@ lint_live_retry() {
     mkdir -p -- "${OMA_WRITER_TURN%/*}" && printf '%s\t%s\n' "$PR" "$FPATH" > "$OMA_WRITER_TURN.tmp" &&
       mv -- "$OMA_WRITER_TURN.tmp" "$OMA_WRITER_TURN" || true
   fi
-  echo "lint failed on a tree that is not live main's, and GitHub read failed or timed out for live main: no verdict, retried later" >&2
+  if (( fetched )); then
+    echo "lint: live main $lint_main fetched but its checkout or the file restore failed in this slot: no verdict, retried later" >&2
+  else
+    echo "lint failed on a tree that is not live main's, and GitHub read failed or timed out for live main: no verdict, retried later" >&2
+  fi
   exit 1
 }
 WRITER_ADMISSION=""
@@ -802,8 +811,13 @@ if [ "$VERDICT" = "accepted" ]; then
     lint_main=$(git -C base rev-parse --verify 'FETCH_HEAD^{commit}') || lint_main=""
   fi
   if [[ -n $lint_main ]] && (( lint_from_live )); then
-    git -C base checkout -q "$lint_main" -- statements reductions data 2>/dev/null && lint_base_ready=1 && lint_main_live=1
-    if git -C base checkout -q "$lint_main" -- content/proposals 2>/dev/null && [[ -n $WRITER_ADMISSION ]] && (( lint_base_ready )); then
+    git -C base checkout -q "$lint_main" -- statements reductions data 2>/dev/null && lint_base_ready=1
+    lint_props=0   # 1: content/proposals checked out, 2: main has none
+    if git -C base checkout -q "$lint_main" -- content/proposals 2>/dev/null; then lint_props=1
+    elif ! GIT_NO_LAZY_FETCH=1 git -C base cat-file -e "$lint_main:content/proposals" 2>/dev/null &&
+         GIT_NO_LAZY_FETCH=1 git -C base cat-file -e "$lint_main^{tree}" 2>/dev/null; then lint_props=2; fi
+    (( lint_base_ready && lint_props )) && lint_main_live=1   # only a complete live tree may reject
+    if (( lint_props == 1 )) && [[ -n $WRITER_ADMISSION ]] && (( lint_base_ready )); then
       printf '%s\n' "$lint_main" > writer-lint-base
     fi
   fi
