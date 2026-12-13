@@ -45,3 +45,10 @@ The publisher needs an active `.github/merger-dedicated-writer` control. PR #188
    ```
 
 4. Verify the owner ref is absent, then start a fresh ordinary merger and check its checkpoint, exact-head receipts, and credit recovery. Remove the Actions secret only after the ordinary merger has resumed. Keep the database and checkpoint until recovery is confirmed.
+
+## Phase B shadow store (PB1, migration 034)
+
+1. Apply [migration 034](../supabase/pending-review/034_publisher.sql) on top of 028 (`psql -1 -v ON_ERROR_STOP=1 -f`), then re-run the `grant` block above: 034 adds `review_file` and `publisher_limits` and replaces `offer`. Limits live in `merger_handoff.publisher_limits` (one row), not in code.
+2. Put `shadow <expiry-unix-second>` in `.github/merger-publisher` on `main`. Every review slot then runs `writer_admission.py offer ... --shadow` after an accepted decision, before today's merge, which is unchanged. The offer writes a row with disposition `shadow` that is never pending, staged, credited or blocking. Each offer logs one `vlog.txt` line, `#<pr> <head> shadow offer: <status> <ms>ms`. An offer is cut off after 3 s (`OMA_PUBLISHER_SHADOW_TIMEOUT`). A timeout or an offer slower than 2 s skips offers for the next minute. Any failure only logs.
+3. Measure the offer latency from those lines (p50/p99, target under 100 ms) and the parity of shadow rows against first-parent merges. `merger_handoff.prune_shadow(interval '7 days')` drops old shadow rows.
+4. Roll back: delete `.github/merger-publisher`, or write `off`. Without the file nothing is offered. [034_publisher_rollback.sql](../supabase/pending-review/034_publisher_rollback.sql) restores 028. It refuses while batch or site rows exist.

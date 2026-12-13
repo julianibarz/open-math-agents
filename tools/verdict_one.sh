@@ -730,9 +730,47 @@ writer_admission_mode() {
   esac
   printf "%s\n" "$mode"
 }
+# Phase B shadow (PB1): .github/merger-publisher "shadow <expiry-unix-second>" on main (absent, malformed, expired or any
+# other mode: off). Every slot then also offers its accepted decision to the durable store as a 'shadow' row (never
+# staged or published), after its decision and before today's merge, which is unchanged. Any failure only logs.
+publisher_shadow_mode() {
+  local control="${GITHUB_WORKSPACE:-}/base/.github/merger-publisher" mode="" expiry="" extra=""
+  [[ -n ${GITHUB_WORKSPACE:-} && -r $control ]] || return 1
+  read -r mode expiry extra < "$control" || return 1
+  [[ $mode == shadow && $expiry =~ ^[1-9][0-9]{9}$ && -z $extra ]] && (( ${EPOCHSECONDS:-$(date -u +%s)} < expiry ))
+}
+publisher_shadow_offer() {
+  local down="$GITHUB_WORKSPACE/publisher-shadow.down" status="" rc=0 filed="" started ms=0
+  if [[ -z ${OMA_ORDER_ROW:-} || ! -r $OMA_ORDER_ROW ]]; then
+    status="skipped (no review row)"
+  elif [[ ! -s writer-lint-base ]]; then
+    status="skipped (no trusted lint base)"
+  elif [[ -e $down ]] && (( $(date -u +%s) - $(stat -c %Y "$down" 2>/dev/null || echo 0) < 60 )); then
+    status="skipped (store slow or down in the last minute)"
+  else
+    filed=$(jq -r '.created_at // empty' pr.json 2>/dev/null) || filed=""
+    [[ $filed =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$ ]] || filed=""
+    started=$(date +%s%N)
+    status=$(timeout -k 1 "${OMA_PUBLISHER_SHADOW_TIMEOUT:-3}" python3 -I base/tools/writer_admission.py offer "$PWD" \
+               "$OMA_ORDER_ROW" "$PR" "$HEAD_SHA" "$FPATH" "$MODE" "${RELINT:-/tmp/relint.json}" --shadow \
+               ${filed:+"--filing-at=$filed"} 2>/dev/null) || rc=$?
+    ms=$(( ($(date +%s%N) - started) / 1000000 ))
+    if (( rc )); then
+      status="error $rc"
+      # A timeout or a slow store: the next minute of offers is skipped, so no slot pays for it twice.
+      if (( rc >= 124 || ms >= 2000 )); then touch "$down" 2>/dev/null || :; fi
+    fi
+    status="${status:0:40} ${ms}ms"
+  fi
+  printf '%s #%s %s shadow offer: %s\n' "$(date -u +%H:%M:%S)" "$PR" "${HEAD_SHA:0:12}" "$status" \
+    >> "$GITHUB_WORKSPACE/vlog.txt" 2>/dev/null || :
+  tick publishershadow
+}
 WRITER_ADMISSION=""
+PUBLISHER_SHADOW=""
 if [ "$VERDICT" = "accepted" ]; then
   WRITER_ADMISSION=$(writer_admission_mode) || WRITER_ADMISSION=""
+  if publisher_shadow_mode 2>/dev/null; then PUBLISHER_SHADOW=1; fi
   # main moves every few seconds (merges): lint against its latest statements, reductions and catalogue, so a proof of a
   # problem whose statement was merged minutes ago is not refused for a missing statement
   lint_base_ready=0; lint_main=""
@@ -745,7 +783,8 @@ if [ "$VERDICT" = "accepted" ]; then
   fi
   if [[ -n $lint_main ]]; then
     git -C base checkout -q "$lint_main" -- statements reductions data 2>/dev/null && lint_base_ready=1
-    if git -C base checkout -q "$lint_main" -- content/proposals 2>/dev/null && [[ -n $WRITER_ADMISSION ]] && (( lint_base_ready )); then
+    if git -C base checkout -q "$lint_main" -- content/proposals 2>/dev/null &&
+       [[ -n $WRITER_ADMISSION || -n $PUBLISHER_SHADOW ]] && (( lint_base_ready )); then
       printf '%s\n' "$lint_main" > writer-lint-base
     fi
   fi
@@ -916,6 +955,9 @@ case "$VERDICT" in
           *) exit 1 ;;
         esac
       fi
+    fi
+    if [[ -n ${PUBLISHER_SHADOW:-} ]] && (( ! ${EARLY_ON_MAIN:-0} )) && jq -e '.draft == false' pr.json >/dev/null 2>&1; then
+      publisher_shadow_offer || :
     fi
     # Everything Lean accepts is merged and credited at once (no human gate). A proof of an open problem shows
     # on the site as "proof accepted, statement being verified" until its formal statement is checked against

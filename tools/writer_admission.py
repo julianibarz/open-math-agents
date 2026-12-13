@@ -1,16 +1,32 @@
-"""Build and acknowledge a durable request from an accepted, re-linted verdict."""
+"""Build and acknowledge a durable request from an accepted, re-linted verdict.
+
+Migration 034 (supabase/pending-review/034_publisher.sql) adds the publication lanes. Commands:
+  offer <work> <row> <pr> <head> <path> <mode> <lint> [<pending limit>] [--shadow] [--filing-at=<ISO time>]
+  offer-lane <lane> <ref_key> <head> <filing_at> <request.json> [--shadow]
+      prints acknowledged|merged|conflict|full|closed|retry (or shadow with --shadow)
+  wait <lane> <ref_key> <head> <timeout_s>
+      prints "merged <commit>", "returned <reason>" or "timeout"
+  inspect, state, snapshot, restore, preflight, verify-teardown as before.
+"""
+from contextlib import contextmanager
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import re
+import select
 import subprocess
 import sys
 import tempfile
 import time
 from urllib.parse import parse_qsl, unquote, urlsplit
+import uuid
 
 OID = re.compile(r'[0-9a-f]{40}')
 PATH = re.compile(r"(proofs|statements|reductions)/[A-Za-z0-9_.'-]+\.lean")
+LANES = ('pr', 'batch', 'site')
+REF_KEY = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}')
+OFFER_STATES = ('acknowledged', 'full', 'conflict', 'merged', 'retry', 'closed')
 
 
 def git(repo, *args):
@@ -83,7 +99,79 @@ def database_environment():
     return env
 
 
+class Session:
+    """One psql process for many statements. Each call ends with an echoed marker,
+    so a lost reply, an SQL error (ON_ERROR_STOP ends psql) or a timeout all mean
+    "not confirmed" and the session is discarded."""
+
+    def __init__(self):
+        self.process = subprocess.Popen(['psql', '-XAtq', '-v', 'ON_ERROR_STOP=1'],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, env=database_environment())
+
+    def run(self, query, timeout=8):
+        marker = f'oma-{uuid.uuid4().hex}'
+        deadline = time.monotonic() + timeout
+        output = b''
+        try:
+            self.process.stdin.write(f'{query}\n\\echo {marker}\n'.encode('utf-8'))
+            self.process.stdin.flush()
+            stream = self.process.stdout.fileno()
+            while not (output == f'{marker}\n'.encode() or output.endswith(f'\n{marker}\n'.encode())):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([stream], [], [], remaining)[0]:
+                    raise TimeoutError
+                chunk = os.read(stream, 65536)
+                if not chunk:
+                    raise EOFError
+                output += chunk
+        except (OSError, EOFError, ValueError):
+            self.close()
+            raise RuntimeError('durable acknowledgement could not be confirmed') from None
+        return output[:-len(marker) - 1].decode('utf-8').strip()
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.kill()
+        self.process.wait()
+        for stream in (self.process.stdin, self.process.stdout):
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+_session = None
+_persistent = 0
+
+
+@contextmanager
+def persistent():
+    """Reuse one connection for every store() call inside this block (the publisher,
+    credit loop and wait). A single CLI offer keeps its one-shot psql call."""
+    global _persistent, _session
+    _persistent += 1
+    try:
+        yield
+    finally:
+        _persistent -= 1
+        if not _persistent and _session is not None:
+            _session.close()
+            _session = None
+
+
 def store(query):
+    global _session
+    if _persistent:
+        if not query.rstrip().endswith(';'):
+            raise ValueError('a stored query must end its statement')
+        if _session is None or _session.process.poll() is not None:
+            _session = Session()
+        try:
+            return _session.run(query)
+        except RuntimeError:
+            _session = None
+            raise
     result = subprocess.run(['psql', '-XAtq', '-v', 'ON_ERROR_STOP=1'],
                             input=query + '\n', env=database_environment(),
                             capture_output=True, text=True, timeout=8)
@@ -97,15 +185,94 @@ def literal(value):
     return f"convert_from(decode('{value.encode('utf-8').hex()}', 'hex'), 'UTF8')"
 
 
-def offer(request, limit):
-    if not 1 <= limit <= 512:
+def offer(request, limit=None, shadow=False):
+    """Offer a decided review. limit (optional) can only tighten publisher_limits.pending.
+    With shadow=True the row is stored with disposition 'shadow': never staged or credited."""
+    if limit is not None and (type(limit) is not int or not 1 <= limit <= 1000000):
         raise ValueError('invalid pending limit')
     wire = literal(json.dumps(request, separators=(',', ':')))
+    # Without --shadow this is exactly 028's call, so the tools also run before 034 is applied.
     status = store('SET synchronous_commit = on;\n'
-                   f'SELECT merger_handoff.offer({wire}::jsonb, {limit});')
-    if status not in ('acknowledged', 'full', 'conflict', 'merged', 'retry', 'closed'):
+                   f"SELECT merger_handoff.offer({wire}::jsonb, {'NULL' if limit is None else limit}"
+                   f"{', true' if shadow else ''});")
+    if status not in OFFER_STATES + (('shadow',) if shadow else ()):
         raise RuntimeError('invalid durable acknowledgement')
     return status
+
+
+def filing_time(text):
+    """An ISO 8601 time with a zone (2026-12-13T10:00:00Z), normalised to UTC."""
+    if not isinstance(text, str) or not re.fullmatch(r'[0-9T:.+Z-]{10,40}', text):
+        raise ValueError('invalid filing time')
+    stamp = datetime.fromisoformat(text.replace('Z', '+00:00'))
+    if stamp.tzinfo is None:
+        raise ValueError('filing time needs a zone')
+    return stamp.astimezone(timezone.utc).isoformat()
+
+
+def lane_request(lane, ref_key, head, filing_at, request):
+    """Validate a landing request of any lane (the 034 interface contract)."""
+    if lane not in LANES or not REF_KEY.fullmatch(ref_key) or not OID.fullmatch(head):
+        raise ValueError('invalid lane identity')
+    if not isinstance(request, dict) or set(request) - {
+            'files', 'receipts', 'parents', 'checked_base', 'policy_tree', 'queue_row'}:
+        raise ValueError('unknown landing request field')
+    files, parents = request.get('files'), request.get('parents', [head])
+    if (not isinstance(files, list) or not 1 <= len(files) <= 10000
+            or not isinstance(parents, list) or not 1 <= len(parents) <= 64
+            or not all(isinstance(p, str) and OID.fullmatch(p) for p in parents)
+            or not isinstance(request.get('checked_base'), str) or not OID.fullmatch(request['checked_base'])):
+        raise ValueError('invalid landing request')
+    seen = set()
+    for item in files:
+        if (not isinstance(item, dict) or set(item) != {'path', 'blob', 'mode'}
+                or not isinstance(item['path'], str) or not PATH.fullmatch(item['path'])
+                or not isinstance(item['blob'], str) or not OID.fullmatch(item['blob'])
+                or item['mode'] not in ('new', 'replace')
+                or item['mode'] == 'replace' and not item['path'].startswith('proofs/')
+                or item['path'] in seen):
+            raise ValueError('invalid landed file')
+        seen.add(item['path'])
+    receipts = request.get('receipts')
+    if receipts is not None and not isinstance(receipts, (list, dict)):
+        raise ValueError('invalid receipts')
+    policy = request.get('policy_tree')
+    if policy is not None and not (isinstance(policy, str) and OID.fullmatch(policy)):
+        raise ValueError('invalid policy tree')
+    item = dict(lane=lane, ref_key=ref_key, head=head, filing_at=filing_time(filing_at), files=files,
+                receipts=receipts, parents=parents, checked_base=request['checked_base'], policy_tree=policy)
+    if lane == 'pr':
+        row = request.get('queue_row')
+        if (not re.fullmatch(r'[1-9][0-9]{0,8}', ref_key) or len(files) != 1 or policy is None
+                or not isinstance(row, str) or '\n' in row or '\r' in row or not 1 <= len(row) <= 4096
+                or row.split('\t')[1:2] != [head]):
+            raise ValueError('a PR-lane request needs its PR number, one file, policy tree and queue row')
+        item.update(pr=int(ref_key), queue_row=row, **files[0])
+    elif 'queue_row' in request:
+        raise ValueError('only the PR lane has a queue row')
+    return item
+
+
+def wait(lane, ref_key, head, timeout):
+    """Poll the decision on one persistent connection until it is published or returned."""
+    if lane not in LANES or not REF_KEY.fullmatch(ref_key) or not OID.fullmatch(head) or not 0 <= timeout <= 3600:
+        raise ValueError('invalid wait')
+    deadline = time.monotonic() + timeout
+    query = f'SELECT merger_handoff.outcome({literal(lane)}, {literal(ref_key)}, {literal(head)});'
+    with persistent():
+        while True:
+            try:
+                answer = store(query)
+            except RuntimeError:
+                answer = ''  # Reconnect on the next poll.
+            if re.fullmatch(r'merged [0-9a-f]{40}|returned (retry|shadow|missing)', answer):
+                return answer
+            if answer not in ('', 'pending'):
+                raise RuntimeError('invalid durable outcome')
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return 'timeout'
+            time.sleep(min(2.0, remaining))
 
 
 def review_state(pr, head, path=None):
@@ -124,7 +291,8 @@ def saved_requests(source='waiting'):
     if source not in ('waiting', 'replay', 'completed'):
         raise ValueError('unknown durable view')
     output = store(f'SELECT row_to_json(r) FROM merger_handoff.{source}() r;')
-    reviews = [json.loads(line) for line in output.splitlines()]
+    # Batch and site rows are the publisher's (034); the ordinary journal holds PR reviews only.
+    reviews = [row for row in map(json.loads, output.splitlines()) if row.get('lane', 'pr') == 'pr']
     for row in reviews:
         fields = row['queue_row'].split('\t')
         if (len(fields) not in (7, 8) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', fields[0])
@@ -248,12 +416,35 @@ def main(args):
         root, = arguments
         snapshot(Path(root), restore=action == 'restore')
         return
+    if action == 'offer-lane':
+        shadow = arguments[-1:] == ['--shadow']
+        lane, ref_key, head, filing_at, request_file = arguments[:-1] if shadow else arguments
+        request = json.loads(Path(request_file).read_text(encoding='utf-8'))
+        print(offer(lane_request(lane, ref_key, head, filing_at, request), shadow=shadow))
+        return
+    if action == 'wait':
+        lane, ref_key, head, timeout = arguments
+        if not re.fullmatch(r'[0-9]{1,4}', timeout):
+            raise ValueError('invalid wait timeout')
+        print(wait(lane, ref_key, head, int(timeout)))
+        return
     work, original, pr, head, path, mode, lint, *options = arguments
+    shadow = '--shadow' in options
+    filed = [o for o in options if o.startswith('--filing-at=')]
+    limits = [o for o in options if not o.startswith('--')]
+    if action != 'offer' and (shadow or filed):
+        raise ValueError('invalid admission command')
+    if (options.count('--shadow') > 1 or len(filed) > 1 or len(limits) > 1
+            or len(options) != int(shadow) + len(filed) + len(limits)
+            or limits and not re.fullmatch(r'[1-9][0-9]{0,6}', limits[0])):
+        raise ValueError('invalid admission command')
     request = checked_request(Path(work), Path(original), pr, head, path, mode, Path(lint))
+    if filed:
+        request['filing_at'] = filing_time(filed[0].removeprefix('--filing-at='))
     if action == 'inspect' and not options:
         print(json.dumps(request, separators=(',', ':')))
-    elif action == 'offer' and len(options) == 1:
-        print(offer(request, int(options[0])))
+    elif action == 'offer' and (limits or shadow):
+        print(offer(request, int(limits[0]) if limits else None, shadow=shadow))
     else:
         raise ValueError('invalid admission command')
 

@@ -1,0 +1,235 @@
+-- Rollback of 034_publisher.sql. PENDING REVIEW, NOT APPLIED. Run in one transaction
+-- (psql -1 -v ON_ERROR_STOP=1 -f). Idempotent. Restores every 028 function exactly as 028 wrote it and
+-- drops what 034 added. Shadow rows (measurement only) are deleted. It refuses while any batch or site
+-- row exists: drain those lanes first (`.github/publisher-lanes` off, every row merged and credited),
+-- then delete them deliberately. PR-lane rows, their dispositions and credits are kept.
+begin;
+
+do $do$
+begin
+    if to_regclass('merger_handoff.review_file') is null then
+        return;  -- 034 is not applied.
+    end if;
+    if exists (select from merger_handoff.review where lane <> 'pr' and disposition is distinct from 'shadow') then
+        raise exception '034 rollback refused: batch or site rows exist';
+    end if;
+end;
+$do$;
+
+delete from merger_handoff.review where disposition = 'shadow'
+    and not exists (select from merger_handoff.credit c where c.review_id = review.id);
+-- 028 grants admission for at most 75 s at a time.
+update merger_handoff.publisher set admit_until = least(admit_until, clock_timestamp() + interval '75 seconds')
+    where singleton and admit_until is not null;
+
+drop function if exists merger_handoff.offer(jsonb, integer, boolean);
+drop function if exists merger_handoff.offer(jsonb, integer);
+drop function if exists merger_handoff.review_state(text, text, merger_handoff.oid, text, timestamptz);
+drop function if exists merger_handoff.outcome(text, text, merger_handoff.oid);
+drop function if exists merger_handoff.claim_credit_lane(text, uuid, integer);
+drop function if exists merger_handoff.prune_shadow(interval);
+
+-- 028 definitions, verbatim.
+create function merger_handoff.offer(item jsonb, pending_limit integer)
+returns text language plpgsql set search_path = merger_handoff, pg_catalog as $$
+declare
+    incoming review := jsonb_populate_record(null::review, item);
+    existing review;
+begin
+    if pending_limit not between 1 and 512 or pending_limit is null then
+        raise exception 'invalid pending limit';
+    end if;
+    perform 1 from publisher where singleton for update;
+    select * into existing from review where pr = incoming.pr and head = incoming.head;
+    if found then
+        if existing.disposition is not null then
+            return existing.disposition;
+        end if;
+        if (existing.checked_base, existing.policy_tree, existing.blob, existing.path, existing.mode, existing.queue_row)
+               = (incoming.checked_base, incoming.policy_tree, incoming.blob, incoming.path, incoming.mode, incoming.queue_row) then
+            return 'acknowledged';
+        end if;
+        return 'conflict';
+    end if;
+    if not exists (select from publisher where singleton and admit_until > clock_timestamp()) then
+        return 'closed';
+    end if;
+    if exists (select from attempt a join lateral jsonb_to_recordset(a.members) m(id bigint) on true
+        join review r on r.id = m.id where r.path = incoming.path and incoming.pr < r.pr) then
+        return 'closed';
+    end if;
+    if ((select count(*) from review where disposition is null) >= pending_limit or
+        (select count(*) from credit where acknowledged_at is null) >= 256) then
+        return 'full';
+    end if;
+    insert into review (pr, head, checked_base, policy_tree, blob, path, mode, queue_row)
+    values (incoming.pr, incoming.head, incoming.checked_base, incoming.policy_tree,
+            incoming.blob, incoming.path, incoming.mode, incoming.queue_row);
+    return 'acknowledged';
+end;
+$$;
+
+create or replace function merger_handoff.admission(window_end timestamptz)
+returns boolean language sql set search_path = merger_handoff, pg_catalog as $$
+    with changed as (
+        update publisher set admit_until = case when window_end is not null
+            then least(window_end, clock_timestamp() + interval '75 seconds') end where singleton
+        returning singleton
+    ) select exists(select from changed);
+$$;
+
+create or replace function merger_handoff.review_state(
+    number integer, revision merger_handoff.oid, file_path text
+) returns text language sql stable set search_path = merger_handoff, pg_catalog as $$
+    select case
+        when exists (select from review where pr = number and head = revision and disposition = 'merged') then 'merged'
+        when exists (select from review where pr = number and head = revision and disposition is null) then 'pending'
+        when exists (select from review where file_path = path and pr < number and disposition is null) then 'blocked'
+        else 'ordinary'
+    end;
+$$;
+
+create or replace function merger_handoff.waiting()
+returns setof merger_handoff.review language sql stable set search_path = merger_handoff, pg_catalog as $$
+    select * from review where disposition is null order by pr, id;
+$$;
+
+create or replace function merger_handoff.replay()
+returns setof merger_handoff.review language sql stable set search_path = merger_handoff, pg_catalog as $$
+    select * from review where disposition is null or disposition = 'retry' order by pr, id;
+$$;
+
+create or replace function merger_handoff.completed()
+returns table (pr integer, head merger_handoff.oid, merge merger_handoff.oid, queue_row text)
+language sql stable set search_path = merger_handoff, pg_catalog as $$
+    select r.pr, r.head, c.merge, r.queue_row from review r join credit c on c.review_id = r.id
+    order by r.id;
+$$;
+
+create or replace function merger_handoff.pending(batch_width integer)
+returns setof merger_handoff.review language sql stable set search_path = merger_handoff, pg_catalog as $$
+    select * from (
+        select distinct on (path) * from review where disposition is null order by path, pr, id
+    ) eligible order by pr, id limit greatest(0, least(batch_width, 64));
+$$;
+
+create or replace function merger_handoff.stage(plan jsonb)
+returns boolean language plpgsql set search_path = merger_handoff, pg_catalog as $$
+declare
+    proposed attempt := jsonb_populate_record(null::attempt, plan);
+    last_attempt timestamptz;
+    member_count integer;
+begin
+    select greatest(attempted_at, settled_at) into last_attempt from publisher where singleton for update;
+    if last_attempt + interval '90 seconds' > clock_timestamp() or exists (select from attempt) then
+        return false;
+    end if;
+    member_count := jsonb_array_length(proposed.members);
+    if member_count is null or member_count not between 1 and 64 or
+       proposed.members -> -1 ->> 'merge' is distinct from proposed.main_after then
+        return false;
+    end if;
+    if not (select count(distinct r.pr) = member_count and count(distinct r.path) = member_count
+                   and count(distinct m.merge) = member_count
+              from jsonb_to_recordset(proposed.members) m(id bigint, head oid, merge oid)
+              join review r on r.id = m.id and r.head = m.head and r.disposition is null
+             where not exists (select from review older where older.path = r.path and older.disposition is null
+                                   and (older.pr, older.id) < (r.pr, r.id))) then
+        return false;
+    end if;
+    insert into attempt (main_before, main_after, journal_before, journal_after, owner_before, owner_after, members)
+    values (proposed.main_before, proposed.main_after, proposed.journal_before, proposed.journal_after,
+            proposed.owner_before, proposed.owner_after, proposed.members);
+    update publisher set attempted_at = clock_timestamp() where singleton;
+    return true;
+end;
+$$;
+
+create or replace function merger_handoff.release_fenced(owner_tip merger_handoff.oid, journal_tip merger_handoff.oid)
+returns boolean language plpgsql set search_path = merger_handoff, pg_catalog as $$
+declare
+    last_attempt timestamptz;
+begin
+    select attempted_at into last_attempt from publisher where singleton for update;
+    if owner_tip is null or last_attempt is null or last_attempt + interval '90 seconds' > clock_timestamp() then
+        return false;
+    end if;
+    delete from attempt where singleton and owner_before <> owner_tip and owner_after <> owner_tip
+        and journal_before is not distinct from journal_tip;
+    if not found then
+        return false;
+    end if;
+    update publisher set settled_at = clock_timestamp() where singleton;
+    return true;
+end;
+$$;
+
+create or replace function merger_handoff.claim_credit(token uuid, batch_size integer)
+returns table (id bigint, pr integer, head merger_handoff.oid, merge merger_handoff.oid)
+language sql set search_path = merger_handoff, pg_catalog as $$
+    with selected as (
+        select c.review_id from credit c
+        where c.acknowledged_at is null and c.next_attempt_at <= statement_timestamp()
+        order by c.next_attempt_at, c.review_id
+        limit greatest(0, least(batch_size, 32)) for update skip locked
+    ), claimed as (
+        update credit c set claim = token, next_attempt_at = statement_timestamp() + interval '5 minutes'
+        from selected s where c.review_id = s.review_id and token is not null
+        returning c.review_id, c.merge
+    )
+    select r.id, r.pr, r.head, c.merge from claimed c join review r on r.id = c.review_id order by r.id;
+$$;
+
+create or replace function merger_handoff.cooled_down()
+returns boolean language sql stable set search_path = merger_handoff, pg_catalog as $$
+    select coalesce(greatest(attempted_at, settled_at) + interval '90 seconds' <= statement_timestamp(), true)
+        and not exists (select from attempt)
+    from publisher where singleton;
+$$;
+
+drop function if exists merger_handoff.has_older(bigint);
+drop table if exists merger_handoff.review_file;
+drop index if exists merger_handoff.review_file_order;
+drop index if exists merger_handoff.review_undecided;
+drop index if exists merger_handoff.review_pr_head;
+drop index if exists merger_handoff.credit_merge;
+
+do $do$
+begin
+    if exists (select from information_schema.columns
+               where table_schema = 'merger_handoff' and table_name = 'review' and column_name = 'lane') then
+        alter table merger_handoff.review
+            drop constraint if exists review_disposition_check,
+            drop constraint if exists review_lane_check,
+            drop constraint if exists review_ref_key_check,
+            drop constraint if exists review_pr_lane_check,
+            drop constraint if exists review_files_check,
+            drop constraint if exists review_receipts_check,
+            drop constraint if exists review_parents_check,
+            drop constraint if exists review_lane_ref_key_head_key,
+            drop column lane, drop column ref_key, drop column filing_at, drop column files,
+            drop column receipts, drop column parents, drop column offered_at,
+            alter column pr set not null,
+            alter column policy_tree set not null,
+            alter column blob set not null,
+            alter column path set not null,
+            alter column mode set not null,
+            alter column queue_row set not null,
+            add constraint review_disposition_check check (disposition in ('merged', 'retry')),
+            add constraint review_pr_head_key unique (pr, head);
+    end if;
+    if not exists (select from pg_constraint where conname = 'credit_merge_key'
+                   and conrelid = 'merger_handoff.credit'::regclass) then
+        alter table merger_handoff.credit add constraint credit_merge_key unique (merge);
+    end if;
+end;
+$do$;
+create index if not exists review_waiting on merger_handoff.review (path, pr, id) where disposition is null;
+drop function if exists merger_handoff.oids_ok(text[]);
+drop table if exists merger_handoff.publisher_limits;
+
+revoke all on all tables in schema merger_handoff from public;
+revoke all on all sequences in schema merger_handoff from public;
+revoke execute on all functions in schema merger_handoff from public;
+
+commit;

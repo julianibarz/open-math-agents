@@ -7,13 +7,31 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
-from writer_admission import checked_request, database_environment, offer, review_state, snapshot, waiting
+import writer_admission
+from writer_admission import (checked_request, database_environment, filing_time, lane_request, offer,
+                              persistent, restore_request, review_state, snapshot, store, waiting)
+
+PSQL = ['psql', '-XAtq', '-v', 'ON_ERROR_STOP=1']
+HANDOFF_DB = os.environ.get('OMA_TEST_HANDOFF_DB') == '1'
 
 
-class AdmissionTest(unittest.TestCase):
+def sql(query):
+    return subprocess.check_output(PSQL, input=query, text=True).strip()
+
+
+def has_034():
+    return HANDOFF_DB and sql("select to_regclass('merger_handoff.review_file') is not null;") == 't'
+
+
+def oid(n):
+    return f'{n:040x}'
+
+
+class Fixture(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(['git', '-C', self.repo, *args], text=True).strip()
 
@@ -48,13 +66,15 @@ class AdmissionTest(unittest.TestCase):
         self.lint = self.work / 'relint.json'
         self.lint.write_text(json.dumps(dict(ok=True, file=self.path)))
         (self.work / 'writer-lint-base').write_text(self.base + '\n')
-        self.row = self.work / '50.1'
+        self.row = self.row_path = self.work / '50.1'
         self.queue_row = f'50\t{self.head}\t1\turl\ttime\tsuccess\tReviewer’s proof'
         self.row.write_text(self.queue_row + '\n')
 
     def request(self):
         return checked_request(self.work, self.row, '19', self.head, self.path, 'new', self.lint)
 
+
+class AdmissionTest(Fixture):
     def test_exact_blob_and_original_row(self):
         request = self.request()
         self.assertEqual(request['head'], self.head)
@@ -159,6 +179,274 @@ class AdmissionTest(unittest.TestCase):
         self.assertEqual(offer(request, 2), 'retry')
         self.assertEqual(review_state(19, self.head, self.path), 'ordinary')
         self.assertEqual([r['pr'] for r in waiting()], [20])
+
+
+class LaneContractTest(unittest.TestCase):
+    """034 request validation (no database)."""
+
+    def test_lane_request_validation(self):
+        files = [dict(path='proofs/a.lean', blob=oid(1), mode='new'),
+                 dict(path='statements/b.lean', blob=oid(2), mode='new')]
+        item = lane_request('site', 'claim-7', oid(9), '2026-12-13T10:00:00Z',
+                            dict(files=files, receipts=[{'seq': 7}], checked_base=oid(3)))
+        self.assertEqual((item['lane'], item['ref_key'], item['parents']), ('site', 'claim-7', [oid(9)]))
+        self.assertEqual(item['filing_at'], '2026-12-13T10:00:00+00:00')
+        self.assertNotIn('pr', item)
+        bad = [
+            ('mail', 'claim-7', oid(9), '2026-12-13T10:00:00Z', dict(files=files, checked_base=oid(3))),
+            ('site', '-x', oid(9), '2026-12-13T10:00:00Z', dict(files=files, checked_base=oid(3))),
+            ('site', 'c', 'HEAD', '2026-12-13T10:00:00Z', dict(files=files, checked_base=oid(3))),
+            ('site', 'c', oid(9), '2026-12-13T10:00:00', dict(files=files, checked_base=oid(3))),
+            ('site', 'c', oid(9), '2026-12-13T10:00:00Z', dict(files=files)),
+            ('site', 'c', oid(9), '2026-12-13T10:00:00Z', dict(files=[], checked_base=oid(3))),
+            ('site', 'c', oid(9), '2026-12-13T10:00:00Z', dict(files=files + files[:1], checked_base=oid(3))),
+            ('site', 'c', oid(9), '2026-12-13T10:00:00Z',
+             dict(files=[dict(files[1], mode='replace')], checked_base=oid(3))),
+            ('site', 'c', oid(9), '2026-12-13T10:00:00Z',
+             dict(files=[dict(files[0], path='tools/x.lean')], checked_base=oid(3))),
+            ('site', 'c', oid(9), '2026-12-13T10:00:00Z', dict(files=files, checked_base=oid(3), extra=1)),
+            ('batch', '5', oid(9), '2026-12-13T10:00:00Z', dict(files=files, checked_base=oid(3), queue_row='x')),
+            # The PR lane needs its PR number, exactly one file, the policy tree and the original row.
+            ('pr', '19', oid(9), '2026-12-13T10:00:00Z', dict(files=files, checked_base=oid(3), policy_tree=oid(4),
+                                                             queue_row=f'50\t{oid(9)}\t1')),
+            ('pr', '19', oid(9), '2026-12-13T10:00:00Z', dict(files=files[:1], checked_base=oid(3),
+                                                             queue_row=f'50\t{oid(9)}\t1')),
+            ('pr', 'c7', oid(9), '2026-12-13T10:00:00Z', dict(files=files[:1], checked_base=oid(3),
+                                                             policy_tree=oid(4), queue_row=f'50\t{oid(9)}\t1')),
+        ]
+        for args in bad:
+            with self.assertRaises(ValueError, msg=args[:2]):
+                lane_request(*args)
+        pr = lane_request('pr', '19', oid(9), '2026-12-13T11:00:00+01:00',
+                          dict(files=files[:1], checked_base=oid(3), policy_tree=oid(4),
+                               queue_row=f'50\t{oid(9)}\t1'))
+        self.assertEqual((pr['pr'], pr['path'], pr['blob'], pr['mode']), (19, 'proofs/a.lean', oid(1), 'new'))
+        self.assertEqual(pr['filing_at'], '2026-12-13T10:00:00+00:00')
+        self.assertRaises(ValueError, filing_time, '13 Dec 2026')
+
+    def test_cli_rejects_malformed_offer_options(self):
+        for options in (['--shadow', '--shadow'], ['128', '256'], ['--fast'], ['0'], ['--filing-at=yesterday']):
+            result = subprocess.run([sys.executable, '-I', str(ROOT / 'tools/writer_admission.py'), 'offer',
+                                     'w', 'r', '19', oid(1), 'proofs/a.lean', 'new', 'l', *options],
+                                    capture_output=True, text=True, env=dict(os.environ, PATH='/nonexistent'))
+            self.assertEqual(result.returncode, 1, options)
+            self.assertEqual(result.stdout, '')
+
+
+@unittest.skipUnless(has_034(), 'requires isolated Postgres fixture with migration 034')
+class PublisherStoreTest(Fixture):
+    """Migration 034: lanes, filing order across lanes, limits, shadow rows."""
+
+    def setUp(self):
+        super().setUp()
+        self.reset()
+        self.addCleanup(self.reset)
+
+    @staticmethod
+    def reset():
+        sql("""TRUNCATE merger_handoff.review_file, merger_handoff.credit, merger_handoff.attempt,
+                        merger_handoff.review RESTART IDENTITY;
+               UPDATE merger_handoff.publisher SET attempted_at = NULL, settled_at = NULL, admit_until = NULL;
+               DELETE FROM merger_handoff.publisher_limits;
+               INSERT INTO merger_handoff.publisher_limits DEFAULT VALUES;""")
+
+    def open_admission(self):
+        self.assertEqual(sql("SELECT merger_handoff.admission(now() + interval '10 minutes');"), 't')
+
+    def close_admission(self):
+        self.assertEqual(sql('SELECT merger_handoff.admission(NULL);'), 't')
+
+    def cli(self, *args):
+        return subprocess.check_output([sys.executable, '-I', str(ROOT / 'tools/writer_admission.py'), *args],
+                                       text=True).strip()
+
+    def lane_file(self, name, **request):
+        path = self.work / name
+        path.write_text(json.dumps(request))
+        return str(path)
+
+    def pending_ids(self, width=50):
+        return [int(n) for n in sql(f'SELECT id FROM merger_handoff.pending({width});').split()]
+
+    def stage(self, *members, main=None):
+        main = main or members[-1][2]
+        plan = dict(main_before=oid(0xa), main_after=main, journal_before=None, journal_after=oid(0xb),
+                    owner_before=oid(0xc), owner_after=oid(0xd),
+                    members=[dict(id=i, head=h, merge=m) for i, h, m in members])
+        return sql(f"SELECT merger_handoff.stage('{json.dumps(plan)}'::jsonb);")
+
+    def stored(self, lane, key):
+        return json.loads(sql(f"SELECT row_to_json(r) FROM merger_handoff.review r "
+                              f"WHERE lane = '{lane}' AND ref_key = '{key}';"))
+
+    def test_lane_filing_order_across_lanes(self):
+        self.open_admission()
+        request = dict(self.request(), filing_at=filing_time('2026-12-13T10:05:00Z'))
+        self.assertEqual(offer(request), 'acknowledged')
+        pr_row = self.stored('pr', '19')
+        self.assertEqual((pr_row['lane'], pr_row['parents'], pr_row['files']),
+                         ('pr', [self.head], [dict(path=self.path, blob=request['blob'], mode='new')]))
+        # A site claim filed earlier on the same path goes first, whatever lane.
+        site = self.lane_file('site.json', files=[dict(path=self.path, blob=oid(0x51), mode='new'),
+                                                  dict(path='statements/other.lean', blob=oid(0x52), mode='new')],
+                              receipts=[dict(seq=7, handle='h')], checked_base=self.base)
+        self.assertEqual(self.cli('offer-lane', 'site', 'claim-7', oid(0x50), '2026-12-13T10:00:00Z', site),
+                         'acknowledged')
+        self.assertEqual(self.cli('offer-lane', 'site', 'claim-7', oid(0x50), '2026-12-13T10:00:00Z', site),
+                         'acknowledged')
+        # Unique key (lane, ref_key, head): the same key in another lane is another row.
+        batch = self.lane_file('batch.json', files=[dict(path='proofs/batch.lean', blob=oid(0x61), mode='new')],
+                               parents=[oid(0x60)], checked_base=self.base)
+        self.assertEqual(self.cli('offer-lane', 'batch', '19', self.head, '2026-12-13T10:10:00Z', batch),
+                         'acknowledged')
+        site_row = self.stored('site', 'claim-7')
+        batch_row = self.stored('batch', '19')
+        self.assertIsNone(site_row['pr'])
+        self.assertEqual(site_row['receipts'], [dict(seq=7, handle='h')])
+        self.assertEqual(sql(f"SELECT string_agg(path, ',' ORDER BY path) FROM merger_handoff.review_file "
+                             f"WHERE review_id = {site_row['id']};"), f'{self.path},statements/other.lean')
+        self.assertEqual(self.pending_ids(), [site_row['id'], batch_row['id']])
+        self.assertEqual(review_state(19, self.head, self.path), 'pending')
+        self.assertEqual(review_state(30, oid(0x30), self.path), 'blocked')
+        five = "SELECT merger_handoff.review_state('pr', '31', '{}', '{}', '{}');"
+        self.assertEqual(sql(five.format(oid(0x31), self.path, '2026-12-13T09:00:00Z')), 'ordinary')
+        self.assertEqual(sql(five.format(oid(0x31), self.path, '2026-12-13T10:01:00Z')), 'blocked')
+        self.assertEqual(sql(five.format(oid(0x31), 'proofs/free.lean', '2026-12-13T10:01:00Z')), 'ordinary')
+        # stage() refuses a member with an older undecided same-path row in another lane.
+        self.assertEqual(self.stage((pr_row['id'], self.head, oid(0x70))), 'f')
+        self.assertEqual(self.cli('wait', 'site', 'claim-7', oid(0x50), '0'), 'timeout')
+        self.assertEqual(self.stage((site_row['id'], oid(0x50), oid(0x71)),
+                                    (batch_row['id'], self.head, oid(0x72))), 't')
+        self.assertEqual(sql(f"SELECT merger_handoff.confirm('{oid(0x72)}', '{oid(0xb)}');"), 't')
+        self.assertEqual(self.cli('wait', 'site', 'claim-7', oid(0x50), '5'), f'merged {oid(0x71)}')
+        self.assertEqual(self.cli('wait', 'site', 'claim-8', oid(0x50), '5'), 'returned missing')
+        self.assertEqual(self.pending_ids(), [pr_row['id']])
+        self.assertEqual(review_state(18, oid(0x18), self.path), 'ordinary')  # the site claim has landed
+        self.assertEqual(review_state(30, oid(0x30), self.path), 'blocked')  # PR 19 is still undecided
+        # PR-lane credits stay with writer_credit.py; the other lanes claim their own.
+        self.assertEqual(sql(f"SELECT count(*) FROM merger_handoff.claim_credit('{uuid4()}', 32);"), '0')
+        claimed = sql(f"SELECT lane || ' ' || ref_key FROM merger_handoff.claim_credit_lane('site', '{uuid4()}', 32);")
+        self.assertEqual(claimed, 'site claim-7')
+        self.assertEqual([r['pr'] for r in waiting()], [19])
+
+    def test_site_members_share_one_aggregated_commit(self):
+        sql('UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 0;')
+        self.open_admission()
+        ids = []
+        for n in (1, 2):
+            request = dict(files=[dict(path=f'proofs/s{n}.lean', blob=oid(0x80 + n), mode='new')],
+                           checked_base=self.base)
+            self.assertEqual(offer(lane_request('site', f'c{n}', oid(0x90 + n), '2026-12-13T10:00:00Z', request)),
+                             'acknowledged')
+            ids.append(self.stored('site', f'c{n}')['id'])
+        self.assertEqual(offer(dict(self.request(), filing_at=filing_time('2026-12-13T10:00:00Z'))), 'acknowledged')
+        pr_id = self.stored('pr', '19')['id']
+        # A site commit cannot be shared with a PR member, and PR merges stay distinct.
+        self.assertEqual(self.stage((ids[0], oid(0x91), oid(0x99)), (pr_id, self.head, oid(0x99))), 'f')
+        self.assertEqual(self.stage((ids[0], oid(0x91), oid(0x99)), (ids[1], oid(0x92), oid(0x99))), 't')
+        self.assertEqual(sql(f"SELECT merger_handoff.confirm('{oid(0x99)}', '{oid(0xb)}');"), 't')
+        self.assertEqual(sql(f"SELECT count(*) FROM merger_handoff.credit WHERE merge = '{oid(0x99)}';"), '2')
+
+    def test_closed_admission_keeps_a_retry_row_and_decided_rows_pass(self):
+        self.close_admission()
+        request = self.request()
+        self.assertEqual(offer(request, 128), 'closed')
+        self.assertEqual(sql('SELECT count(*) FROM merger_handoff.review;'), '0')
+        # The slot keeps its decision as an ordinary retry row (review-rows plus writer-turns) and exits 75.
+        root = self.work / 'state'
+        (root / 'review-rows').mkdir(parents=True)
+        restore_request(root, request)
+        self.assertEqual((root / 'review-rows/50.1').read_text(), self.queue_row + '\n')
+        self.assertEqual((root / 'writer-turns/50.1').read_text(), f'19\t{self.path}\n')
+        self.open_admission()
+        self.assertEqual(offer(request, 128), 'acknowledged')
+        # Already decided: answered while admission is closed.
+        self.close_admission()
+        self.assertEqual(offer(request), 'acknowledged')
+        self.assertEqual(offer(dict(request, checked_base=oid(5))), 'conflict')
+        self.assertEqual(offer(dict(request, pr=20, queue_row=self.queue_row.replace('50\t', '51\t', 1))), 'closed')
+        row_id = self.stored('pr', '19')['id']
+        self.assertEqual(sql(f'SELECT merger_handoff.return_to_review(ARRAY[{row_id}]::bigint[]);'), 't')
+        self.assertEqual(offer(request), 'retry')
+        self.assertEqual(self.cli('wait', 'pr', '19', self.head, '0'), 'returned retry')
+        # No 75 s window: one admission call lasts until its own end (at most admit_window_seconds).
+        self.assertEqual(sql("SELECT merger_handoff.admission(now() + interval '10 minutes');"), 't')
+        self.assertEqual(sql("SELECT admit_until > now() + interval '9 minutes' FROM merger_handoff.publisher;"), 't')
+        self.assertEqual(sql("SELECT merger_handoff.admission(now() + interval '2 hours');"), 't')
+        self.assertEqual(sql("SELECT admit_until <= now() + interval '15 minutes' FROM merger_handoff.publisher;"),
+                         't')
+
+    def test_shadow_rows_are_never_staged(self):
+        self.close_admission()
+        request = self.request()
+        self.assertEqual(offer(request, shadow=True), 'shadow')
+        self.assertEqual(offer(dict(request, checked_base=oid(6)), shadow=True), 'shadow')
+        row = self.stored('pr', '19')
+        self.assertEqual((row['disposition'], row['checked_base']), ('shadow', oid(6)))
+        self.assertEqual(waiting(), [])
+        self.assertEqual(self.pending_ids(), [])
+        self.assertEqual(review_state(19, self.head, self.path), 'ordinary')
+        self.assertEqual(review_state(20, oid(0x20), self.path), 'ordinary')
+        self.assertEqual(self.stage((row['id'], self.head, oid(0x70))), 'f')
+        self.assertEqual(sql('SELECT merger_handoff.cooled_down() AND NOT EXISTS (SELECT FROM merger_handoff.waiting());'),
+                         't')
+        self.assertEqual(self.cli('wait', 'pr', '19', self.head, '0'), 'returned shadow')
+        # The CLI form a slot runs.
+        args = [str(self.work), str(self.row_path), '19', self.head, self.path, 'new', str(self.lint)]
+        self.assertEqual(self.cli('offer', *args, '--shadow', '--filing-at=2026-12-13T10:00:00Z'), 'shadow')
+        self.assertEqual(self.stored('pr', '19')['filing_at'][:19], '2026-12-13T10:00:00')
+        # A real offer of the same head turns the shadow row into a pending one, under admission.
+        self.assertEqual(offer(request, 128), 'closed')
+        self.open_admission()
+        self.assertEqual(offer(request, 128), 'acknowledged')
+        self.assertEqual(self.stored('pr', '19')['id'], row['id'])
+        self.assertIsNone(self.stored('pr', '19')['disposition'])
+        # A shadow offer never changes a real row.
+        self.assertEqual(offer(request, shadow=True), 'acknowledged')
+        self.assertIsNone(self.stored('pr', '19')['disposition'])
+        self.assertEqual(self.cli('offer', *args, '--shadow', '--filing-at=2026-12-13T10:00:00Z'), 'conflict')
+        # Shadow rows do not count against the pending limit; prune removes old ones.
+        sql('UPDATE merger_handoff.publisher_limits SET pending = 1;')
+        site = lane_request('site', 'c1', oid(0x41), '2026-12-13T10:00:00Z',
+                            dict(files=[dict(path='proofs/s.lean', blob=oid(0x42), mode='new')], checked_base=self.base))
+        self.assertEqual(offer(site, shadow=True), 'shadow')
+        self.assertEqual(offer(site), 'full')
+        self.assertEqual(sql("SELECT merger_handoff.prune_shadow(interval '0 seconds');"), '1')
+
+    def test_limits_come_from_publisher_limits(self):
+        self.open_admission()
+        sql('UPDATE merger_handoff.publisher_limits SET pending = 2, stage_members = 1, credit_stop = 1, '
+            'credit_claim_batch = 1, cooldown_seconds = 0;')
+        request = self.request()
+        sibling = lambda n: dict(request, pr=n, queue_row=self.queue_row.replace('50\t', f'{n + 40}\t', 1),
+                                 path=f'proofs/p{n}.lean')
+        self.assertEqual(offer(request), 'acknowledged')
+        self.assertEqual(offer(sibling(20)), 'acknowledged')
+        self.assertEqual(offer(sibling(21)), 'full')
+        with self.assertRaisesRegex(RuntimeError, 'could not be confirmed'):
+            offer(sibling(21), 3)  # A caller's limit can only tighten the table's.
+        first, second = map(int, sql('SELECT id FROM merger_handoff.review ORDER BY id;').split())
+        self.assertEqual(self.pending_ids(50), [first])  # stage_members caps the selection
+        self.assertEqual(self.stage((first, self.head, oid(0x71)), (second, self.head, oid(0x72))), 'f')
+        self.assertEqual(self.stage((first, self.head, oid(0x71))), 't')
+        self.assertEqual(sql(f"SELECT merger_handoff.confirm('{oid(0x71)}', '{oid(0xb)}');"), 't')
+        sql('UPDATE merger_handoff.publisher_limits SET pending = 20000;')
+        self.assertEqual(offer(sibling(21)), 'full')  # one unacknowledged credit reaches credit_stop
+        sql('UPDATE merger_handoff.publisher_limits SET credit_stop = 5000;')
+        self.assertEqual(offer(sibling(21)), 'acknowledged')
+        self.assertEqual(self.stage((second, self.head, oid(0x73))), 't')  # no cool-down when it is 0
+        self.assertEqual(sql(f"SELECT merger_handoff.confirm('{oid(0x73)}', '{oid(0xb)}');"), 't')
+        self.assertEqual(sql(f"SELECT count(*) FROM merger_handoff.claim_credit('{uuid4()}', 32);"), '1')
+
+    def test_persistent_session_reuses_one_connection(self):
+        with persistent():
+            first = store('SELECT pg_backend_pid();')
+            self.assertEqual(store('SET synchronous_commit = on;\nSELECT pg_backend_pid();'), first)
+            self.assertEqual(store("SELECT 'a\nb';"), 'a\nb')
+            with self.assertRaisesRegex(RuntimeError, 'could not be confirmed'):
+                store('SELECT no_such_function();')
+            self.assertNotEqual(store('SELECT pg_backend_pid();'), first)
+        self.assertIsNone(writer_admission._session)
 
 
 if __name__ == '__main__':
