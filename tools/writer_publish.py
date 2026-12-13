@@ -24,6 +24,7 @@ import group_receipt
 from merger_turn import first_writer_blocker, writer_blockers, writer_turn_clear
 import publication_guard
 import writer_paths
+import writer_admission
 from writer_admission import OID, PATH, literal, restore_completed, restore_request, store, waiting, write
 
 MAIN = 'refs/heads/main'
@@ -237,9 +238,12 @@ def prepare(repo, github_repo, tips, rows, read, turn_clear, titles, scratch, re
     return build_chain(repo, tips, spool, results, names, returned)
 
 
-def build_chain(repo, tips, spool, results, names, returned=None):
-    """Build and verify the 2-parent chain for spooled members, in order, on tips[MAIN]."""
+def build_chain(repo, tips, spool, results, names, returned=None, batch=(), site=()):
+    """Build and verify the 2-parent chain for spooled members, in order, on tips[MAIN]; then (PB4) one 2-parent
+    commit per [batch] row and ONE single-parent commit for every [site] row, journaled after the PR receipts."""
     main = tips[MAIN]
+    if not names:
+        return lane_chain(repo, tips, main, tips[JOURNAL], [], batch, site)
     with results.open('w') as out:
         built = subprocess.run([sys.executable, '-I', repo / 'tools/group_commits.py', main, spool, *names],
                                cwd=repo.parent, stdout=out, timeout=45)
@@ -252,13 +256,40 @@ def build_chain(repo, tips, spool, results, names, returned=None):
     if returned is not None:
         returned.extend(names[name] for name, status, _ in records if status == 'RULE')
     if not merged:
-        return None
+        return lane_chain(repo, tips, main, tips[JOURNAL], [], batch, site)
     tip = merged[-1][1]
     receipt = group_receipt.prepare_chain(str(repo), spool, results, main, tip, tips[JOURNAL])
+    if batch or site:
+        return lane_chain(repo, tips, tip, receipt, merged, batch, site)
     plan = dict(main_before=main, main_after=tip, journal_before=tips[JOURNAL], journal_after=receipt,
                 owner_before=tips[OWNER], owner_after=owner_commit(repo, tips[OWNER]),
                 members=[dict(id=row['id'], head=row['head'], merge=oid) for row, oid in merged])
     return plan, [row for row, _ in merged]
+
+
+def lane_chain(repo, tips, tip, journal, merged, batch, site):
+    """The lane commits on top of the PR chain (tip) and their journal entry (receipt version 2: PR credit recovery
+    reads none of it). The plan's members are PR rows, then [batch] rows, then [site] rows (one shared merge)."""
+    members = [dict(id=row['id'], head=row['head'], merge=oid) for row, oid in merged]
+    landed = [row for row, _ in merged]
+    base, lanes = tip, []
+    for row in batch:
+        tip = lane_commit(repo, tip, row['files'], row['landing']['message'], row['head'])
+        members.append(dict(id=row['id'], head=row['head'], merge=tip))
+        lanes.append(['batch', row['ref_key'], row['head'], tip])
+        landed.append(row)
+    if site:
+        tip = lane_commit(repo, tip, [item for row in site for item in row['files']], site_message(site))
+        for row in site:
+            members.append(dict(id=row['id'], head=row['head'], merge=tip))
+            lanes.append(['site', row['ref_key'], row['head'], tip])
+            landed.append(row)
+    if not lanes:
+        return None
+    journal = group_receipt.write_lane_receipt(str(repo), base, tip, lanes, journal)
+    plan = dict(main_before=tips[MAIN], main_after=tip, journal_before=tips[JOURNAL], journal_after=journal,
+                owner_before=tips[OWNER], owner_after=owner_commit(repo, tips[OWNER]), members=members)
+    return plan, landed
 
 
 def current_plan():
@@ -931,18 +962,169 @@ def valid_pr_row(row):
             and '\r' not in row['queue_row'])
 
 
-def frontier(limit=FRONTIER_LIMIT):
-    """The earliest-filed undecided row per path across lanes, by (filing_at, id): PR-lane rows for this lane."""
+def frontier(limit=FRONTIER_LIMIT, lanes=None):
+    """The earliest-filed undecided row per path across lanes, by (filing_at, id). PR-lane rows are returned; [batch]
+    and [site] rows (PB4) are appended to `lanes` when it is given (else they only hold their paths)."""
     output = store(f'SELECT row_to_json(r) FROM merger_handoff.frontier({int(limit)}) r;')
     rows = []
     for line in output.splitlines():
         row = json.loads(line)
         if row.get('lane', 'pr') != 'pr':
-            continue  # [batch] and [site] rows land through PB4. They still hold their paths in the frontier.
+            if lanes is not None:
+                lanes.append(row)
+            continue
         if not valid_pr_row(row):
             raise ValueError('invalid pending review')
         rows.append(row)
     return rows
+
+
+# --- PB4 lanes through the sole publisher ------------------------------------------------------------------------------
+# A [batch] row lands as ONE 2-parent commit (main so far, the pull request's head) with the lane's message verbatim. All
+# [site] rows of a turn land as ONE single-parent commit by github-actions[bot]: "[site] N files (claim cX)" or
+# "(claims c1 c2 ...)", the body every row's Receipt: lines, then the sorted unique Submitted-by: lines. The PR chain
+# goes first, then the [batch] commits, then the [site] commit; same-path order across lanes is the store's (frontier,
+# stage). A row whose any file fails at the current main is returned whole (return_lane, "returned <reason>"); the lane
+# plans again. The lanes report to the site and credit themselves (they settle the store's credit with
+# `writer_admission.py settle`); the publisher never calls /api/queue.
+BOT = ('-c', 'user.name=github-actions[bot]', '-c', 'user.email=41898282+github-actions[bot]@users.noreply.github.com')
+BATCH_SUBJECT = re.compile(r'\[batch\] ([1-9][0-9]*) files? from @\S+ \(#([1-9][0-9]*)\)')
+RECEIPT_LINE = re.compile(r'Receipt: ([0-9]+) (\S+) \S+( [0-9a-f]{64})?')
+SUBMITTED_LINE = re.compile(r'Submitted-by: [^\n]{1,300}')
+STAGING_TAGS = 'refs/tags/oma-lane/site/'
+STAGING_SWEEP = 600       # Seconds between sweeps of stale staging tags, and a never-offered tag's grace.
+
+
+def lane_problem(row):
+    """None when a batch or site row is well formed; else the reason it goes back to its lane."""
+    files, landing = row.get('files'), row.get('landing')
+    if (row.get('lane') not in ('batch', 'site') or type(row.get('id')) is not int or row['id'] <= 0
+            or not isinstance(row.get('head'), str) or not OID.fullmatch(row['head'])
+            or not isinstance(files, list) or not files or not isinstance(landing, dict)
+            or not isinstance(landing.get('message'), str) or not isinstance(landing.get('objects_ref'), str)):
+        return 'invalid'
+    paths = set()
+    for item in files:
+        if (not isinstance(item, dict) or not isinstance(item.get('path'), str) or not PATH.fullmatch(item['path'])
+                or not isinstance(item.get('blob'), str) or not OID.fullmatch(item['blob'])
+                or item.get('mode') not in ('new', 'replace')
+                or item['mode'] == 'replace' and not item['path'].startswith('proofs/') or item['path'] in paths):
+            return 'invalid'
+        paths.add(item['path'])
+    lines = landing['message'].splitlines()
+    if row['lane'] == 'batch':
+        subject = BATCH_SUBJECT.fullmatch(lines[0]) if lines else None
+        parents = row.get('parents') or []
+        if (not subject or subject[2] != row.get('ref_key') or int(subject[1]) != len(files)
+                or parents[:1] != [row['head']] or landing['objects_ref'] != f"refs/pull/{row['ref_key']}/head"):
+            return 'invalid'
+    else:
+        receipts = [RECEIPT_LINE.fullmatch(line) for line in lines if line.startswith('Receipt: ')]
+        if (not re.fullmatch(r'c[0-9]{1,64}', row.get('ref_key', '')) or row.get('parents')
+                or not landing['objects_ref'].startswith(f"{STAGING_TAGS}{row['ref_key']}/")
+                or not all(receipts) or sorted(m[2] for m in receipts) != sorted(paths)
+                or any(line.startswith('Submitted-by: ') and not SUBMITTED_LINE.fullmatch(line) for line in lines)):
+            return 'invalid'
+    return None
+
+
+def site_message(rows):
+    """The ONE aggregated [site] commit message of a turn."""
+    claims = list(dict.fromkeys(row['ref_key'] for row in rows))
+    count = sum(len(row['files']) for row in rows)
+    named = f'claim {claims[0]}' if len(claims) == 1 else 'claims ' + ' '.join(claims)
+    receipts, submitted = [], set()
+    for row in rows:
+        for line in row['landing']['message'].splitlines():
+            if line.startswith('Receipt: '):
+                receipts.append(line)
+            elif line.startswith('Submitted-by: '):
+                submitted.add(line)
+    return f'[site] {count} files ({named})\n\n' + ''.join(f'{line}\n' for line in receipts + sorted(submitted))
+
+
+def files_tree(repo, parent, files):
+    with TemporaryDirectory(dir=repo.parent) as directory:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(directory) / 'index'))
+        subprocess.run(['git', '-C', str(repo), 'read-tree', parent], env=env, check=True, timeout=60)
+        cache = ''.join(f"100644 {item['blob']}\t{item['path']}\n" for item in files)
+        subprocess.run(['git', '-C', str(repo), 'update-index', '--add', '--index-info'], input=cache, text=True,
+                       env=env, check=True, timeout=60)
+        return subprocess.check_output(['git', '-C', str(repo), 'write-tree'], env=env, text=True, timeout=60).strip()
+
+
+def lane_commit(repo, parent, files, message, second=None):
+    tree = files_tree(repo, parent, files)
+    parents = ['-p', parent] + (['-p', second] if second else [])
+    commit = git(repo, *BOT, 'commit-tree', tree, *parents, '-F', '-',
+                 data=message if message.endswith('\n') else message + '\n')
+    # Read it back: exactly these files changed, each added (new) or modified (replace), at these blobs.
+    raw = git(repo, 'diff-tree', '-r', '--no-renames', '--raw', '--no-abbrev', parent, commit).splitlines()
+    expected = {item['path']: item for item in files}
+    if len(raw) != len(expected):
+        raise ValueError('lane commit changed other files')
+    for line in raw:
+        meta, path = line.split('\t', 1)
+        old_mode, new_mode, _, blob, status = meta.split()
+        item = expected.get(path)
+        if (item is None or blob != item['blob'] or new_mode != '100644'
+                or status != ('A' if item['mode'] == 'new' else 'M')):
+            raise ValueError('lane commit differs from its files')
+    return commit
+
+
+def file_problem(repo, main, item):
+    """None when one file of a lane row can land on main as it is now; else the reason (rules of inputs_match)."""
+    entry = git(repo, 'ls-tree', main, '--', item['path'])
+    if item['mode'] == 'new':
+        return 'path-on-main' if entry else None
+    match = re.fullmatch(r'100(?:644|755) blob ([0-9a-f]{40})\t(.+)', entry)
+    if not match or match[2] != item['path']:
+        return 'no-incumbent'
+    if match[1] == item['blob']:
+        return 'path-on-main'
+    with TemporaryDirectory(dir=repo.parent) as directory:
+        old, new = Path(directory) / 'old.lean', Path(directory) / 'new.lean'
+        old.write_bytes(subprocess.check_output(['git', '-C', str(repo), 'cat-file', 'blob', match[1]], timeout=20))
+        new.write_bytes(subprocess.check_output(['git', '-C', str(repo), 'cat-file', 'blob', item['blob']], timeout=20))
+        lengths = subprocess.check_output([sys.executable, '-I', 'tools/prooflen.py', old, new], cwd=repo, text=True,
+                                          timeout=20)
+    return None if lengths.split()[:1] == ['shorter'] else 'not-shorter'
+
+
+def missing_blobs(repo, blobs):
+    ordered = sorted(set(blobs))
+    records = git(repo, 'cat-file', '--batch-check=%(objectname) %(objecttype)',
+                  data='\n'.join(ordered) + '\n').splitlines()
+    return {oid for oid, record in zip(ordered, records, strict=True) if record != f'{oid} blob'}
+
+
+def fetch_lane_objects(repo, rows):
+    """Fetch every row's objects_ref (refs/pull/<n>/head, or the [site] staging tag); rows whose blobs are still missing
+    are returned by the caller (objects-missing)."""
+    need = [row for row in rows if missing_blobs(repo, (item['blob'] for item in row['files']))]
+    refs = sorted({row['landing']['objects_ref'] for row in need})
+    for start in range(0, len(refs), 50):
+        try:
+            fetch_refs(repo, refs[start:start + 50])
+        except subprocess.CalledProcessError:
+            for ref in refs[start:start + 50]:  # One missing ref (a lane deleted its tag) must not hide the rest.
+                try:
+                    fetch_refs(repo, [ref])
+                except subprocess.CalledProcessError:
+                    pass
+    return [row for row in need if missing_blobs(repo, (item['blob'] for item in row['files']))]
+
+
+def return_lane(rows, reason):
+    if not rows:
+        return
+    ids = ','.join(str(int(row['id'])) for row in rows)
+    if store(f'SET synchronous_commit = on;\nSELECT merger_handoff.return_lane(ARRAY[{ids}]::bigint[], '
+             f'{literal(reason)});') != 't':
+        raise RuntimeError('writer still owns these lane rows')
+    print(f'{datetime.now(timezone.utc):%H:%M:%S} sole publisher: returned {len(rows)} lane rows ({reason})',
+          flush=True)
 
 
 def push_transport(repo, kill):
@@ -1008,6 +1190,11 @@ class SolePublisher:
         self.rebuilds = 0         # Plans invalidated by another writer moving main.
         self.turns = 0
         self.pushes = []
+        self.lanes = []           # [batch]/[site] frontier rows of the last selection (PB4).
+        self.lane_merges = 0
+        self.lanes_seen = False
+        self.staging_seen = {}    # staging tag -> (oid, first seen): a tag never offered goes after STAGING_SWEEP.
+        self.staging_swept = 0
 
     def log(self, message):
         print(f'{datetime.now(timezone.utc):%H:%M:%S} sole publisher: {message}', flush=True)
@@ -1060,6 +1247,7 @@ class SolePublisher:
         if wait > 0:
             # Between turns: select, fetch and check in the pool. The next turn then only stages and pushes.
             self.prepare(width)
+            self.sweep_staging()
             return max(0.5, min(5, max(self.clock.due(gap), self.not_before) - time.time()))
         self.turn(width, gap, kill)
         return 1
@@ -1107,9 +1295,13 @@ class SolePublisher:
     def drain(self):
         """The control is off: close admission and give every undecided PR-lane row back to ordinary review."""
         self.heartbeat.close()
+        undecided = store('SELECT row_to_json(r) FROM merger_handoff.waiting() r;').splitlines()
+        lanes = [row for row in map(json.loads, undecided) if row.get('lane', 'pr') != 'pr']
         rows = [row for row in waiting() if row.get('lane', 'pr') == 'pr']
         return_to_review(self.root, rows)
-        self.log(f'control off: admission closed, {len(rows)} reviews returned; the ordinary path resumes')
+        return_lane(lanes, 'publisher-off')  # The lanes plan again; their next offer finds admission closed.
+        self.log(f'control off: admission closed, {len(rows)} reviews and {len(lanes)} lane rows returned; '
+                 'the ordinary path resumes')
 
     def return_rows(self, rows):
         if rows:
@@ -1118,7 +1310,10 @@ class SolePublisher:
                 self.checks.pop((self.tips[MAIN] if self.tips else None, review_inputs(row)), None)
 
     def select(self, width, refresh):
-        rows = frontier()
+        lanes = []
+        rows = frontier(lanes=lanes)
+        self.lanes = lanes
+        self.lanes_seen = self.lanes_seen or bool(lanes)
         blockers = writer_blockers(self.root, self.order_directory, rows)
         now = time.monotonic()
         self.deferred = {member: expires for member, expires in self.deferred.items() if expires > now}
@@ -1150,9 +1345,9 @@ class SolePublisher:
         self.return_rows([row for row in fetched if self.checks.get((main, review_inputs(row))) is False])
         return [row for row in fetched if self.checks.get((main, review_inputs(row))) is True]
 
-    def chain(self, tips, rows, scratch, returned):
+    def chain(self, tips, rows, scratch, returned, batch=(), site=()):
         main, repo = tips[MAIN], self.repo
-        if (git(repo, 'rev-parse', 'HEAD') != main
+        if rows and (git(repo, 'rev-parse', 'HEAD') != main
                 or git(repo, '--no-optional-locks', 'status', '--porcelain', '--', 'tools', 'data',
                        'content/proposals', 'proofs', 'statements', 'reductions', timeout=90)):
             raise ValueError('publisher requires a clean checkout of the proposed main tip')
@@ -1165,36 +1360,40 @@ class SolePublisher:
             (spool / name).write_text(f"{row['pr']}\t{row['head']}\t{row['path']}\t{row['mode']}\t1\t"
                                       f"{base64.b64encode(message).decode('ascii')}\t-\n")
             names[name] = row
-        return build_chain(repo, tips, spool, results, names, returned)
+        return build_chain(repo, tips, spool, results, names, returned, batch, site)
 
     def turn(self, width, gap, kill):
         tips = remote_tips(self.repo)  # The turn's one ls-remote of main, journal and owner.
         if tips[OWNER] != self.owner:
             raise RuntimeError('publisher lost ownership')
         if tips[MAIN] != self.tips[MAIN] or tips[JOURNAL] != self.tips[JOURNAL]:
-            # Only this publisher moves main for the PR lane; a maintainer, [batch] or [site] push did.
+            # Only this publisher moves main while every lane offers; a maintainer (or a lane still pushing) did.
             self.rebuilds += 1
             self.log(f'main moved by another writer ({self.tips[MAIN][:12]} -> {tips[MAIN][:12]}): plan rebuilt')
         self.tips = tips
         rows = self.prepare(width, refresh=True)
-        if not rows:
+        lanes = self.lanes
+        if not rows and not lanes:
             return
         main = tips[MAIN]
-        members = [Revision(row['pr'], row['head']) for row in rows]
-        # One GraphQL read per 32 members, right before the push; plus the hold list on main.
-        eligible = publication_guard.planning_subset(self.github_repo, main, members, self.read,
-                                                     publication_guard.hold_list(self.repo, main))
-        if eligible is None:
-            self.not_before = time.time() + 30  # No positive evidence: no push, and no hammering of GraphQL.
-            return
-        current = {(member.pr, member.head) for member in eligible}
-        self.return_rows([row for row in rows if (row['pr'], row['head']) not in current])
-        rows = [row for row in rows if (row['pr'], row['head']) in current]
-        if not rows:
+        if rows:
+            members = [Revision(row['pr'], row['head']) for row in rows]
+            # One GraphQL read per 32 members, right before the push; plus the hold list on main.
+            eligible = publication_guard.planning_subset(self.github_repo, main, members, self.read,
+                                                         publication_guard.hold_list(self.repo, main))
+            if eligible is None:
+                rows = []  # No positive evidence: no PR row this turn, and no hammering of GraphQL.
+                self.not_before = time.time() + 30
+            else:
+                current = {(member.pr, member.head) for member in eligible}
+                self.return_rows([row for row in rows if (row['pr'], row['head']) not in current])
+                rows = [row for row in rows if (row['pr'], row['head']) in current]
+        batch, site = self.lane_rows(main, lanes, max(0, width - len(rows)))
+        if not rows and not batch and not site:
             return
         returned = []
         with TemporaryDirectory(dir=self.repo.parent) as directory:
-            prepared = self.chain(tips, rows, Path(directory), returned)
+            prepared = self.chain(tips, rows, Path(directory), returned, batch, site)
         self.return_rows(returned)
         if not prepared:
             return
@@ -1205,16 +1404,92 @@ class SolePublisher:
             self.owner = plan['owner_after']
             self.tips = {MAIN: plan['main_after'], JOURNAL: plan['journal_after'], OWNER: plan['owner_after']}
             self.turns += 1
+            self.lane_merges += len(batch) + len(site)
             self.pushes.append((len(merged), round(time.monotonic() - started, 1)))
             self.status(len(merged))
             self.settled(plan)
         else:
             self.tips = None  # A staged attempt is reconciled or fenced by the next step.
 
+    def lane_rows(self, main, lanes, batch_width):
+        """[batch] and [site] rows that can land on main as it is now. Any other row of the frontier goes back to its lane
+        whole, with its reason; a row over this turn's width waits for the next turn."""
+        if not lanes:
+            return [], []
+        checkout_inputs(self.repo, self.tips, [])  # main's objects (another writer may have moved it), HEAD at main.
+        problems = {}
+        for row in lanes:
+            reason = lane_problem(row)
+            if reason:
+                problems.setdefault(reason, []).append(row)
+        ready = [row for row in lanes if not any(row in group for group in problems.values())]
+        held = publication_guard.hold_list(self.repo, main)
+        for row in [row for row in ready if row['lane'] == 'batch' and int(row['ref_key']) in held]:
+            problems.setdefault('held', []).append(row)
+        sites = [row for row in ready if row['lane'] == 'site']
+        if sites:
+            ids = ','.join(str(row['id']) for row in sites)
+            twice = {int(value) for value in store(
+                f'SELECT id FROM unnest(ARRAY[{ids}]::bigint[]) id WHERE merger_handoff.site_duplicate(id);').split()}
+            problems.setdefault('duplicate-receipt', []).extend(row for row in sites if row['id'] in twice)
+        ready = [row for row in ready if not any(row in group for group in problems.values())]
+        batch = [row for row in ready if row['lane'] == 'batch'][:batch_width]
+        site = [row for row in ready if row['lane'] == 'site']
+        site = site[:max(0, FRONTIER_LIMIT - CHAIN_WIDTH - len(batch))]
+        for row in fetch_lane_objects(self.repo, batch + site):
+            problems.setdefault('objects-missing', []).append(row)
+        for row in batch + site:
+            if any(row in group for group in problems.values()):
+                continue
+            for item in row['files']:
+                reason = file_problem(self.repo, main, item)
+                if reason:
+                    problems.setdefault(reason, []).append(row)
+                    break
+        for reason, group in problems.items():
+            return_lane(group, reason)
+        returned = {row['id'] for group in problems.values() for row in group}
+        return ([row for row in batch if row['id'] not in returned],
+                [row for row in site if row['id'] not in returned])
+
+    def sweep_staging(self):
+        """Delete [site] staging tags (refs/tags/oma-lane/site/<claim>/<commit12>) whose row is decided, or that no
+        row names after STAGING_SWEEP seconds (a lane that died between staging and offering). One ls-remote and at
+        most one push per sweep, only once lane rows have been seen."""
+        now = time.time()
+        if not self.lanes_seen or now - self.staging_swept < STAGING_SWEEP:
+            return
+        self.staging_swept = now
+        tags = {}
+        for line in git(self.repo, 'ls-remote', '--refs', 'origin', STAGING_TAGS + '*').splitlines():
+            oid, ref = line.split('\t')
+            if OID.fullmatch(oid) and re.fullmatch(r'refs/tags/oma-lane/site/c[0-9]{1,64}/[0-9a-f]{12}', ref):
+                tags[ref] = oid
+        self.staging_seen = {ref: seen for ref, seen in self.staging_seen.items() if ref in tags}
+        if not tags:
+            return
+        refs = sorted(tags)
+        names = ','.join(literal(ref) for ref in refs)
+        states = dict(line.split('|', 1) for line in store(
+            "SELECT landing->>'objects_ref', bool_or(disposition IS NULL) FROM merger_handoff.review "
+            f"WHERE lane = 'site' AND landing->>'objects_ref' = ANY(ARRAY[{names}]) "
+            "GROUP BY 1;").splitlines() if '|' in line)
+        stale = []
+        for ref in refs:
+            seen = self.staging_seen.setdefault(ref, (tags[ref], now))
+            if states.get(ref) == 'f' or (ref not in states and now - seen[1] >= STAGING_SWEEP):
+                stale.append(ref)
+        if stale:
+            try:
+                git(self.repo, 'push', '--quiet', 'origin', *(f':{ref}' for ref in stale[:200]), timeout=60)
+            except subprocess.SubprocessError:
+                pass  # Best effort: the next sweep tries again.
+            self.log(f'deleted {min(len(stale), 200)} stale staging tags')
+
     def status(self, merged):
         write(self.root / 'publisher-status.json', json.dumps(dict(
             at=int(time.time()), turns=self.turns, rebuilds=self.rebuilds, last_merges=merged,
-            last_push_seconds=self.pushes[-1][1], checks_cached=len(self.checks),
+            last_push_seconds=self.pushes[-1][1], checks_cached=len(self.checks), lane_merges=self.lane_merges,
             admission_beats=self.heartbeat.beats, admission_failures=self.heartbeat.failures)) + '\n')
 
     def hand_off_credit(self):
@@ -1267,10 +1542,13 @@ if __name__ == '__main__':
     root, repo = Path(root), Path(repo)
     if publisher_control(root, int(deadline)):
         workers = os.environ.get('OMA_PUBLISHER_PREPARE_WORKERS', '4')
-        SolePublisher(root, Path(order_dir), repo, github_repo, int(deadline),
-                      lambda members: publication_guard.github_state(github_repo, members, allow_missing=True),
-                      pool=PreparePool(repo, int(workers) if workers.isdigit() else 4,
-                                       id_cache=repo.parent / 'oma-lint-ids')).run()
+        # One psql session for the whole loop and the admission thread (writer_admission.persistent; a lost reply
+        # drops the session and the next call reconnects). writer_credit.py runs as its own process.
+        with writer_admission.persistent():
+            SolePublisher(root, Path(order_dir), repo, github_repo, int(deadline),
+                          lambda members: publication_guard.github_state(github_repo, members, allow_missing=True),
+                          pool=PreparePool(repo, int(workers) if workers.isdigit() else 4,
+                                           id_cache=repo.parent / 'oma-lint-ids')).run()
         sys.exit(0)
     write(root / 'writer-selection.json', json.dumps(dict(at=int(time.time()), rows=[])) + '\n')
     publisher = Publisher(root, Path(order_dir), repo, github_repo, int(deadline), Path('/tmp/oma-git-merge-main.lock'),

@@ -67,7 +67,7 @@ jobs:
           createdb writer_admission_028
           psql -Xq -v ON_ERROR_STOP=1 -d writer_admission_028 -f supabase/pending-review/028_merger_handoff.sql
           PGDATABASE=writer_admission_028 OMA_TEST_HANDOFF_DB=1 python3 -I tests/test_writer_admission.py
-          for db in writer_admission writer_shadow writer_publish publisher_shadow; do
+          for db in writer_admission writer_shadow writer_publish publisher_shadow publisher_e2e; do
             createdb "$db"
             psql -Xq -v ON_ERROR_STOP=1 -d "$db" -f supabase/pending-review/028_merger_handoff.sql
             psql -Xq -1 -v ON_ERROR_STOP=1 -d "$db" -f supabase/pending-review/034_publisher.sql
@@ -76,6 +76,8 @@ jobs:
           PGDATABASE=writer_shadow OMA_TEST_HANDOFF_DB=1 bash tests/test_writer_admission_shadow.sh
           PGDATABASE=writer_publish OMA_TEST_WRITER_LIFECYCLE_DB=1 python3 -I tests/test_writer_publish.py
           PGDATABASE=publisher_shadow OMA_TEST_HANDOFF_DB=1 bash tests/test_publisher_shadow.sh
+          # Phase B end to end: slot offer, [batch] and [site] lanes, the sole publisher, a local bare origin.
+          PGDATABASE=publisher_e2e OMA_TEST_HANDOFF_DB=1 python3 -I tests/test_publisher_e2e.py
           createdb publisher_migration
           PGDATABASE=publisher_migration bash tests/test_publisher_migration.sh
           bash tests/test_merger_spacing.sh

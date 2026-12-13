@@ -113,7 +113,7 @@ CL=$(offers '.key' | tr -d '"')
 [[ $CL =~ ^c[0-9]+$ ]] || fail "L1: ref_key is the claim: $CL"
 offers 'select(.lane == "site" and .parents == [] and (.head | test("^[0-9a-f]{40}$")) and .checked_base == "'"$main0"'"
   and ([.files[].path] | sort) == ["proofs/s2.lean", "statements/n1.lean"] and ([.receipts[].seq] | sort) == [1, 3]
-  and (.receipts[] | select(.seq == 1) | .entry) == "'"$(eh 1 alice statements/n1.lean n1-statement)"'"
+  and (.files | all(.mode == "new")) and (.receipts[] | select(.seq == 1) | .entry) == "'"$(eh 1 alice statements/n1.lean n1-statement)"'"
   and (.receipts | all(.claim == .claim)) and (.message | test("^\\[site\\] 2 files \\(claim c[0-9]+\\)")))' | grep -q . ||
   fail "L1: the request: $(cat "$PUB/offers.log")"
 # filed at the earliest receipt's time (the claim's receivedAt, an hour ago)
@@ -125,6 +125,8 @@ tip=$(git --git-dir="$fx/origin.git" rev-parse main)
 [[ $(reported 1) == "landed $tip" && $(reported 3) == "landed $tip" && $(reported 4) == "rejected no statement" ]] || fail "L1: reports: $(cat "$MOCK_SITE/reports.log")"
 jq -e "select(.receipt == 1 and .mergeSha == \"$tip\")" "$MOCK_SITE/verdicts.log" > /dev/null || fail "L1: credit on the publisher's commit: $(cat "$MOCK_SITE/verdicts.log" 2>/dev/null)"
 ! grep -q 'push gap' "$fx/err" || fail "L1: a push gap waited for"
+# (the lane reported and credited its row itself: the store's credit of the row is settled)
+[[ $(awk '{ print $1, $2 }' "$PUB/settles.log" 2>/dev/null | sort -u) == "site $CL" ]] || fail "L1: settle: $(cat "$PUB/settles.log" 2>/dev/null)"
 [[ $(awk -F'\t' '$2 == "reported" { print $5 }' "$SITE_OUTBOX" | sort -n | tr '\n' ' ') == "1 3 " ]] || fail "L1: the outbox: $(cat "$SITE_OUTBOX")"
 # the files staged for the publisher on a tag of their own (their bytes are only in this clone), deleted once decided
 st=$(offers '.objects_ref' | tr -d '"')
@@ -210,7 +212,7 @@ for mode in "off 4102444800" "use 1000"; do
   echo "1 statements/n1.lean alice n1-statement" | claim
   BATCH_PUSH_GAP=0 run || fail "L6 $mode: $(tail -5 "$fx/err")"
   tip=$(git --git-dir="$fx/origin.git" rev-parse main)
-  [[ ! -e $PUB/offers.log && ! -e $PUB/waits.log && ! -e $SITE_OUTBOX ]] || fail "L6 $mode: the store was asked"
+  [[ ! -e $PUB/offers.log && ! -e $PUB/waits.log && ! -e $PUB/settles.log && ! -e $SITE_OUTBOX ]] || fail "L6 $mode: the store was asked"
   [[ $(git --git-dir="$fx/origin.git" log -1 --format=%s "$tip") =~ ^\[site\]\ 1\ files\ \(claim\ c[0-9]+\)$ && $(reported 1) == "landed $tip" ]] || fail "L6 $mode: $(reported 1)"
 done
 

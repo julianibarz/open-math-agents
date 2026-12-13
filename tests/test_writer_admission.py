@@ -189,7 +189,31 @@ class LaneContractTest(unittest.TestCase):
                  dict(path='statements/b.lean', blob=oid(2), mode='new')]
         item = lane_request('site', 'claim-7', oid(9), '2026-12-13T10:00:00Z',
                             dict(files=files, receipts=[{'seq': 7}], checked_base=oid(3)))
-        self.assertEqual((item['lane'], item['ref_key'], item['parents']), ('site', 'claim-7', [oid(9)]))
+        # A [site] row is one single-parent commit: no parents of its own (integration: phaseb-integrated).
+        self.assertEqual((item['lane'], item['ref_key'], item['parents']), ('site', 'claim-7', []))
+        self.assertNotIn('landing', item)
+        # The lanes' landing fields (PB4): kept in `landing`, validated per lane.
+        tag = f'refs/tags/oma-lane/site/c7/{oid(5)[:12]}'
+        site = lane_request('site', 'c7', oid(9), '2026-12-13T10:00:00Z',
+                            dict(files=files, receipts=[], parents=[], checked_base=oid(3), commit=oid(5),
+                                 message='[site] 2 files (claim c7)\n\nReceipt: 1 proofs/a.lean h', claim='c7',
+                                 objects_ref=tag))
+        self.assertEqual(site['landing']['objects_ref'], tag)
+        batch = lane_request('batch', '5', oid(9), '2026-12-13T10:00:00Z',
+                             dict(files=files, parents=[oid(9)], checked_base=oid(3), commit=oid(5), pr=5,
+                                  author='someone', message='[batch] 2 files from @someone (#5)',
+                                  objects_ref='refs/pull/5/head'))
+        self.assertEqual(batch['landing']['pr'], 5)
+        for lane, key, extra in (('batch', '5', dict(objects_ref='refs/pull/6/head', message='m')),
+                                 ('batch', '5', dict(objects_ref='refs/pull/5/head')),
+                                 ('site', 'c7', dict(objects_ref='refs/tags/oma-lane/site/c8/0123456789ab', message='m')),
+                                 ('site', 'c7', dict(objects_ref=tag, message='m', pr=5)),
+                                 ('pr', '19', dict(objects_ref='refs/pull/19/head', message='m'))):
+            with self.assertRaises(ValueError, msg=(lane, extra)):
+                lane_request(lane, key, oid(9), '2026-12-13T10:00:00Z',
+                             dict(files=files[:1], checked_base=oid(3), policy_tree=oid(4),
+                                  queue_row=f'50\t{oid(9)}\t1', **extra) if lane == 'pr' else
+                             dict(files=files, checked_base=oid(3), **extra))
         self.assertEqual(item['filing_at'], '2026-12-13T10:00:00+00:00')
         self.assertNotIn('pr', item)
         bad = [

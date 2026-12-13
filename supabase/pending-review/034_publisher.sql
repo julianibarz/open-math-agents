@@ -19,6 +19,10 @@
 -- * disposition 'shadow': written by `writer_admission.py offer --shadow`. A shadow row is never pending,
 --   never staged, never credited, never blocks a same-path review and is not part of teardown.
 --   A later real offer of the same (lane, ref_key, head) turns the shadow row into a pending row.
+-- * Integration (phaseb-integrated): landing (the lane's commit, message, objects_ref) and returned_reason columns;
+--   frontier(width) and stage(plan, gap_seconds) for the sole publisher; return_lane(ids, reason); site_duplicate(id);
+--   claim_credit_lane(lane, token, n, ref_key, head) for one row; a returned batch/site row is replaced by the next
+--   offer of its key; admission is capped at 15 min (admit_window_seconds <= 900); release_fenced holds >= 310 s.
 -- * credit.merge is no longer unique: one aggregated [site] commit settles many site claims. stage()
 --   still requires a distinct merge per member for the pr and batch lanes.
 -- Fencing (attempt singleton, stage/confirm/release_fenced) and teardown (cooled_down, waiting,
@@ -33,7 +37,7 @@ create table if not exists merger_handoff.publisher_limits (
     credit_stop integer not null default 5000 check (credit_stop between 1 and 1000000),
     credit_claim_batch integer not null default 500 check (credit_claim_batch between 1 and 10000),
     cooldown_seconds integer not null default 90 check (cooldown_seconds between 0 and 3600),
-    admit_window_seconds integer not null default 900 check (admit_window_seconds between 1 and 86400)
+    admit_window_seconds integer not null default 900 check (admit_window_seconds between 1 and 900)
 );
 insert into merger_handoff.publisher_limits default values on conflict do nothing;
 
@@ -50,7 +54,12 @@ alter table merger_handoff.review
     add column if not exists files jsonb,
     add column if not exists receipts jsonb,
     add column if not exists parents text[],
-    add column if not exists offered_at timestamptz;
+    add column if not exists offered_at timestamptz,
+    -- Lane extras the publisher needs to land a row: {commit, message, objects_ref, author, claim, pr}
+    -- ([batch]: the message verbatim and refs/pull/<n>/head; [site]: Receipt:/Submitted-by: lines and the staging tag).
+    add column if not exists landing jsonb,
+    -- Why the publisher returned a batch or site row (return_lane); `wait` answers "returned <reason>".
+    add column if not exists returned_reason text;
 
 update merger_handoff.review set
     ref_key = pr::text,
@@ -78,7 +87,9 @@ alter table merger_handoff.review
     drop constraint if exists review_files_check,
     drop constraint if exists review_receipts_check,
     drop constraint if exists review_parents_check,
-    drop constraint if exists review_lane_ref_key_head_key;
+    drop constraint if exists review_lane_ref_key_head_key,
+    drop constraint if exists review_landing_check,
+    drop constraint if exists review_returned_reason_check;
 
 alter table merger_handoff.review
     add constraint review_disposition_check check (disposition in ('merged', 'retry', 'shadow')),
@@ -92,8 +103,13 @@ alter table merger_handoff.review
         jsonb_typeof(files) = 'array' and jsonb_array_length(files) between 1 and 10000),
     add constraint review_receipts_check check (
         receipts is null or jsonb_typeof(receipts) in ('array', 'object')),
+    -- A [site] row lands as one single-parent commit on main: no parents of its own.
     add constraint review_parents_check check (
-        cardinality(parents) between 1 and 64 and merger_handoff.oids_ok(parents)),
+        (lane = 'site' and cardinality(parents) = 0)
+        or (cardinality(parents) between 1 and 64 and merger_handoff.oids_ok(parents))),
+    add constraint review_landing_check check (landing is null or jsonb_typeof(landing) = 'object'),
+    add constraint review_returned_reason_check check (
+        returned_reason is null or returned_reason ~ '^[a-z][a-z0-9-]{0,39}$'),
     add constraint review_lane_ref_key_head_key unique (lane, ref_key, head);
 
 create table if not exists merger_handoff.review_file (
@@ -111,6 +127,9 @@ drop index if exists merger_handoff.review_waiting;
 create index if not exists review_file_order on merger_handoff.review_file (path, review_id);
 create index if not exists review_undecided on merger_handoff.review (filing_at, id) where disposition is null;
 create index if not exists review_pr_head on merger_handoff.review (pr, head) where lane = 'pr';
+-- Entry-hash lookups for the never-twice rule across site claims (site_duplicate).
+create index if not exists review_site_receipts on merger_handoff.review using gin (receipts jsonb_path_ops)
+    where lane = 'site';
 
 alter table merger_handoff.credit drop constraint if exists credit_merge_key;
 create index if not exists credit_merge on merger_handoff.credit (merge);
@@ -153,12 +172,15 @@ begin
         incoming.ref_key := coalesce(incoming.ref_key, incoming.pr::text);
         incoming.filing_at := coalesce(incoming.filing_at, to_timestamp(incoming.pr));
     end if;
-    incoming.parents := coalesce(incoming.parents, array[incoming.head::text]);
+    incoming.parents := coalesce(incoming.parents,
+        case when incoming.lane = 'site' then '{}'::text[] else array[incoming.head::text] end);
     perform 1 from publisher where singleton for update;
     select * into existing from review
         where lane = incoming.lane and ref_key = incoming.ref_key and head = incoming.head;
-    if found and existing.disposition is distinct from 'shadow' then
-        -- Already decided: answered whatever admission is doing.
+    if found and existing.disposition is distinct from 'shadow'
+       and not (existing.disposition is not distinct from 'retry' and existing.lane <> 'pr') then
+        -- Already decided: answered whatever admission is doing. (A returned batch or site row is not final: the
+        -- lane plans again and offers the same key with new inputs, which replace the row below.)
         if existing.disposition is not null then
             return existing.disposition;
         end if;
@@ -195,16 +217,17 @@ begin
             policy_tree = incoming.policy_tree, blob = incoming.blob, path = incoming.path, mode = incoming.mode,
             queue_row = incoming.queue_row, filing_at = incoming.filing_at, files = incoming.files,
             receipts = incoming.receipts, parents = incoming.parents, offered_at = clock_timestamp(),
+            landing = incoming.landing, returned_reason = null,
             disposition = case when shadow then 'shadow' end
         where id = target;
         delete from review_file where review_id = target;
     else
         insert into review (lane, ref_key, pr, head, checked_base, policy_tree, blob, path, mode, queue_row,
-                            filing_at, files, receipts, parents, offered_at, disposition)
+                            filing_at, files, receipts, parents, offered_at, landing, disposition)
         values (incoming.lane, incoming.ref_key, incoming.pr, incoming.head, incoming.checked_base,
                 incoming.policy_tree, incoming.blob, incoming.path, incoming.mode, incoming.queue_row,
                 incoming.filing_at, incoming.files, incoming.receipts, incoming.parents, clock_timestamp(),
-                case when shadow then 'shadow' end)
+                incoming.landing, case when shadow then 'shadow' end)
         returning id into target;
     end if;
     insert into review_file (review_id, path, blob, mode)
@@ -263,7 +286,7 @@ returns text language sql stable set search_path = merger_handoff, pg_catalog as
     select coalesce((
         select case when r.disposition = 'merged' then 'merged ' || coalesce(c.merge::text, 'unknown')
                     when r.disposition is null then 'pending'
-                    else 'returned ' || r.disposition end
+                    else 'returned ' || coalesce(r.returned_reason, r.disposition) end
         from review r left join credit c on c.review_id = r.id
         where r.lane = lane_name and r.ref_key = key and r.head = revision), 'returned missing');
 $$;
@@ -338,14 +361,136 @@ begin
 end;
 $$;
 
+-- The sole publisher's selection (PB3): the earliest-filed undecided row of each path across lanes, by (filing_at, id).
+-- A row is in the frontier only when it is first on every one of its paths, so frontier rows never share a path.
+create or replace function merger_handoff.frontier(batch_width integer)
+returns setof merger_handoff.review language sql stable set search_path = merger_handoff, pg_catalog as $$
+    with first_per_path as (
+        select distinct on (f.path) f.path, r.id
+        from review_file f join review r on r.id = f.review_id
+        where r.disposition is null
+        order by f.path, r.filing_at, r.id
+    )
+    select r.* from review r
+    where r.disposition is null
+      and exists (select from review_file f where f.review_id = r.id)
+      and not exists (select from review_file f where f.review_id = r.id
+                      and not exists (select from first_per_path p where p.path = f.path and p.id = r.id))
+    order by r.filing_at, r.id
+    limit greatest(0, least(batch_width, (select stage_members from publisher_limits where singleton)));
+$$;
+
+-- The sole publisher's stage: a start-based gap (gap_seconds after the previous attempt started, and never before it
+-- settled) instead of the cool-down; members as stage(plan). The one-argument stage stays for the dedicated writer.
+create or replace function merger_handoff.stage(plan jsonb, gap_seconds integer)
+returns boolean language plpgsql set search_path = merger_handoff, pg_catalog as $$
+declare
+    proposed attempt := jsonb_populate_record(null::attempt, plan);
+    last_start timestamptz;
+    last_settle timestamptz;
+    member_count integer;
+    limits publisher_limits;
+begin
+    if gap_seconds is null or gap_seconds not between 0 and 3600 then
+        raise exception 'invalid push gap';
+    end if;
+    select attempted_at, settled_at into last_start, last_settle from publisher where singleton for update;
+    select * into limits from publisher_limits where singleton;
+    if last_start + make_interval(secs => gap_seconds) > clock_timestamp() or last_settle > clock_timestamp()
+       or exists (select from attempt) then
+        return false;
+    end if;
+    member_count := jsonb_array_length(proposed.members);
+    if member_count is null or member_count not between 1 and limits.stage_members or
+       proposed.members -> -1 ->> 'merge' is distinct from proposed.main_after then
+        return false;
+    end if;
+    if not (select count(distinct r.id) = member_count and count(*) = member_count
+                   and count(distinct m.merge) filter (where r.lane <> 'site') = count(*) filter (where r.lane <> 'site')
+                   and not exists (select from jsonb_to_recordset(proposed.members) s(id bigint, merge oid)
+                                   join review rs on rs.id = s.id and rs.lane = 'site'
+                                   join jsonb_to_recordset(proposed.members) o(id bigint, merge oid) on o.merge = s.merge
+                                   join review ro on ro.id = o.id and ro.lane <> 'site')
+                   and bool_and(not has_older(r.id))
+              from jsonb_to_recordset(proposed.members) m(id bigint, head oid, merge oid)
+              join review r on r.id = m.id and r.head = m.head and r.disposition is null) then
+        return false;
+    end if;
+    if exists (select from jsonb_to_recordset(proposed.members) m(id bigint)
+               join review_file f on f.review_id = m.id group by f.path having count(*) > 1) then
+        return false;
+    end if;
+    insert into attempt (main_before, main_after, journal_before, journal_after, owner_before, owner_after, members)
+    values (proposed.main_before, proposed.main_after, proposed.journal_before, proposed.journal_after,
+            proposed.owner_before, proposed.owner_after, proposed.members);
+    update publisher set attempted_at = clock_timestamp() where singleton;
+    return true;
+end;
+$$;
+
+-- The publisher gives a batch or site row back to its lane, with a reason `wait` answers ("returned <reason>"). The
+-- lane plans again and offers the same key, which replaces the row (offer). Never during a push.
+create or replace function merger_handoff.return_lane(items bigint[], why text)
+returns boolean language plpgsql set search_path = merger_handoff, pg_catalog as $$
+begin
+    if why is null or why !~ '^[a-z][a-z0-9-]{0,39}$' then
+        raise exception 'invalid return reason';
+    end if;
+    perform 1 from publisher where singleton for update;
+    if exists (select from attempt) then
+        return false;
+    end if;
+    update review set disposition = 'retry', returned_reason = why
+        where id = any(items) and disposition is null and lane <> 'pr';
+    return true;
+end;
+$$;
+
+-- Never land a receipt (its entry hash) twice across site claims: true when another site row carrying one of this
+-- row's entry hashes is merged, or undecided and filed earlier.
+create or replace function merger_handoff.site_duplicate(item bigint)
+returns boolean language sql stable set search_path = merger_handoff, pg_catalog as $$
+    select exists (
+        select from review r
+        cross join lateral jsonb_array_elements(case when jsonb_typeof(r.receipts) = 'array'
+                                                     then r.receipts else '[]'::jsonb end) e
+        join review o on o.lane = 'site' and o.id <> r.id
+                     and o.receipts @> jsonb_build_array(jsonb_build_object('entry', e ->> 'entry'))
+        where r.id = item and r.lane = 'site' and coalesce(e ->> 'entry', '') <> ''
+          and (o.disposition = 'merged' or (o.disposition is null and (o.filing_at, o.id) < (r.filing_at, r.id))));
+$$;
+
+-- A lane that has credited one landed row itself settles that row's credit (claim, then acknowledge_credit), so
+-- batch and site credits never pile up to credit_stop. Unlike the batch claim, this one row is claimed whatever its
+-- retry time.
+create or replace function merger_handoff.claim_credit_lane(
+    lane_name text, token uuid, batch_size integer, key text, revision merger_handoff.oid
+) returns table (id bigint, lane text, ref_key text, head merger_handoff.oid, merge merger_handoff.oid, receipts jsonb)
+language sql set search_path = merger_handoff, pg_catalog as $$
+    with selected as (
+        select c.review_id from credit c
+        join review r on r.id = c.review_id and r.lane = lane_name and r.ref_key = key and r.head = revision
+        where c.acknowledged_at is null and batch_size >= 1
+        for update of c
+    ), claimed as (
+        update credit c set claim = token, next_attempt_at = statement_timestamp() + interval '5 minutes'
+        from selected s where c.review_id = s.review_id and token is not null
+        returning c.review_id, c.merge
+    )
+    select r.id, r.lane, r.ref_key, r.head, c.merge, r.receipts
+    from claimed c join review r on r.id = c.review_id order by r.id;
+$$;
+
 create or replace function merger_handoff.release_fenced(owner_tip merger_handoff.oid, journal_tip merger_handoff.oid)
 returns boolean language plpgsql set search_path = merger_handoff, pg_catalog as $$
 declare
     last_attempt timestamptz;
 begin
     select attempted_at into last_attempt from publisher where singleton for update;
+    -- Hold at least the sole publisher's push kill (150 s, at most 300 s) plus margin: a push may still land until then.
     if owner_tip is null or last_attempt is null or last_attempt
-           + make_interval(secs => (select cooldown_seconds from publisher_limits where singleton)) > clock_timestamp() then
+           + make_interval(secs => greatest(310, (select cooldown_seconds from publisher_limits where singleton)))
+           > clock_timestamp() then
         return false;
     end if;
     delete from attempt where singleton and owner_before <> owner_tip and owner_after <> owner_tip

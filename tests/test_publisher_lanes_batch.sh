@@ -126,13 +126,15 @@ echo publish > "$PUB/answers"
 run || fail "P1: $(tail -5 "$fx/err")"
 [[ $(wc -l < "$PUB/offers.log") == 1 ]] || fail "P1: one offer: $(cat "$PUB/offers.log" 2>/dev/null)"
 offers 'select(.lane == "batch" and .key == "7" and .head == "'"$head"'" and .parents == ["'"$head"'"] and .checked_base == "'"$main0"'"
-  and [.files[].path] == ["statements/new.lean", "proofs/new.lean", "proofs/s2.lean"] and (.files | all(.mode == "100644" and (.blob | test("^[0-9a-f]{40}$"))))
+  and [.files[].path] == ["statements/new.lean", "proofs/new.lean", "proofs/s2.lean"] and (.files | all(.mode == "new" and (.blob | test("^[0-9a-f]{40}$"))))
   and .at == "2026-12-01T00:00:00Z" and .objects_ref == "refs/pull/7/head" and (.message | startswith("[batch] 3 files from @Alice (#7)")))' | grep -q . || fail "P1: the request: $(cat "$PUB/offers.log")"
 tip=$(git --git-dir="$fx/origin.git" rev-parse main)
 [[ $(awk '{ print $3 }' "$PUB/published.log") == "$tip" && $(git --git-dir="$fx/origin.git" log -1 --format=%P "$tip") == "$main0 $head" ]] || fail "P1: main is not the publisher's two-parent commit"
 grep -qF "7 proofs/s2.lean https://github.com/o/r/pull/7#proofs/s2.lean $tip" "$fx/credits.log" || fail "P1: credit: $(cat "$fx/credits.log" 2>/dev/null)"
 grep -qF '3 merged in' <<< "$(body)" && grep -qF '`proofs/s2.lean` | merged |' <<< "$(body)" || fail "P1: comment: $(body)"
 ! grep -q 'push gap\|merger.s turn' "$fx/err" || fail "P1: a push gap or the merger's turn waited for"
+# (the lane credited the row itself: the store's credit of the row is settled, once)
+[[ $(cat "$PUB/settles.log" 2>/dev/null) == "batch 7 $head" ]] || fail "P1: settle: $(cat "$PUB/settles.log" 2>/dev/null)"
 
 # P2. Returned whole: another writer lands proofs/s2.lean first, so the publisher's re-validation fails one member and
 # returns the row; the batch is planned again on the new main without that file and offered again: the rest lands.
@@ -183,7 +185,7 @@ for mode in "off 4102444800" "use 1000"; do
   setup; lanes "$mode"
   BATCH_PUSH_GAP=0 run || fail "P6 $mode: $(tail -5 "$fx/err")"
   tip=$(git --git-dir="$fx/origin.git" rev-parse main)
-  [[ ! -e $PUB/offers.log && ! -e $PUB/waits.log ]] || fail "P6 $mode: the store was asked"
+  [[ ! -e $PUB/offers.log && ! -e $PUB/waits.log && ! -e $PUB/settles.log ]] || fail "P6 $mode: the store was asked"
   [[ $(git --git-dir="$fx/origin.git" log -1 --format=%P "$tip") == "$main0 $head" ]] || fail "P6 $mode: not pushed by the batch"
 done
 

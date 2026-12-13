@@ -24,7 +24,8 @@ publisher_offer() {
   if [[ -n $filing && -n ${OMA_ORDER_ROW:-} ]] && publisher_offer_turn &&
      python3 -I "$tool" inspect "$PWD" "$OMA_ORDER_ROW" "$PR" "$HEAD_SHA" "$FPATH" "$MODE" \
        "${RELINT:-/tmp/relint.json}" > publisher-inspect.json 2>/dev/null &&
-     jq -ce '. + {files: [{path: .path, blob: .blob, mode: .mode}], receipts: [], parents: [.head]}' \
+     jq -ce '{files: [{path: .path, blob: .blob, mode: .mode}], receipts: [], parents: [.head],
+              checked_base: .checked_base, policy_tree: .policy_tree, queue_row: .queue_row}' \
        publisher-inspect.json > publisher-request.json; then
     status=$(python3 -I "$tool" offer-lane pr "$PR" "$HEAD_SHA" "$filing" publisher-request.json 2>/dev/null) || status=error
   fi

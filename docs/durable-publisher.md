@@ -77,3 +77,26 @@ Requires migration 034 (lane columns, `review_file`, `publisher_limits`, `fronti
 
 1. Delete `.github/merger-publisher` (or let it expire). The publisher reconciles or fences any staged attempt, closes admission, returns every undecided PR-lane review to ordinary review (`return_to_review`: review row, file turn, disposition `retry`), and exits. Slots use `git_merge.sh` again as soon as they see the control gone. The ordinary leader respects the publisher's last clock stamp.
 2. Keep the database secret until `writer_credit.py` has acknowledged every credit. Then retire the owner ref with the teardown above.
+
+## Lanes through the publisher (Phase B, PB4)
+
+`.github/publisher-lanes` on `main` holds `use <expiry-unix-second>`. It needs the sole publisher (`merger-publisher use`) to be running. Absent, `off`, `shadow` or expired: the `[batch]` and `[site]` lanes push themselves, as before.
+
+- A lane offers ONE row per landing (`writer_admission.py offer-lane batch <pr> <head> <PR created_at>` or `offer-lane site <claim> <receipt-set key> <earliest receivedAt>`), then waits for its decision (`wait`, 1200 s at most). `files[].mode` is the review mode, as in the PR lane: `new`, or `replace` for a shorter proof of one already on main. The request also carries the lane's `commit`, its `message` and `objects_ref`. For `[batch]` that ref is `refs/pull/<n>/head`. For `[site]` it is the staging tag `refs/tags/oma-lane/site/<claim>/<commit12>`. These go to `review.landing`, which offer does not compare.
+- Each turn the publisher pushes these commits in this order:
+  1. The PR chain.
+  2. One 2-parent commit (main so far, the batch head) per `[batch]` row, with the lane's message verbatim.
+  3. ONE single-parent `[site]` commit by `github-actions[bot]` for every `[site]` row of the turn. Its subject is `[site] N files (claim cX)` or `(claims c1 c2 ...)`. Its body is every row's `Receipt:` lines, then the sorted unique `Submitted-by:` lines.
+- Every row in the push gets `merged <commit>`. The journal records the lane commits as a version-2 receipt, which PR credit recovery skips.
+- A row with any file that cannot land on main as it is now goes back whole (`return_lane`), and `wait` answers `returned <reason>`. The reasons are:
+  - `path-on-main`, `not-shorter` or `no-incumbent`.
+  - `objects-missing`: the blobs could not be fetched from `objects_ref`.
+  - `duplicate-receipt`: the entry hash is already in a merged or earlier undecided `[site]` row.
+  - `held`: listed in `tools/merger_hold.txt`.
+  - `invalid`.
+  - `publisher-off`: the control was removed.
+
+  The lane plans again. An offer of the same key replaces a returned row. `conflict` means only that the stored row is live and has other inputs: the lane waits on it.
+- The publisher does not report landings to `/api/queue` and does not credit the lanes' rows. The lanes do both on the returned commit. They then settle the store's credit of the row with `writer_admission.py settle <lane> <ref_key> <head>` (`claim_credit_lane`, `acknowledge_credit`). Without that, unsettled credits reach `credit_stop` and offers answer `full`.
+- Staging tags of decided rows, and tags no row names after 10 minutes, are deleted by the publisher's sweep: at most one `ls-remote` and one push every 10 minutes.
+- At cut-over set `update merger_handoff.publisher_limits set cooldown_seconds = 0`. The sole publisher's `stage(plan, gap)` is start-based and never reads it. `release_fenced` still holds at least 310 s. Set it back to 90 when you return to the dedicated writer.

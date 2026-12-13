@@ -922,6 +922,8 @@ class SolePublisherTest(PublisherTest):
         self.assertEqual((offered['files'], offered['receipts'], offered['parents']),
                          ([dict(path='proofs/p12.lean', blob='e' * 40, mode='new')], [], ['a' * 40]))
         self.assertEqual(offered['checked_base'], 'c' * 40)
+        # The request is exactly what the real offer-lane accepts (track A's lane_request rejects unknown fields).
+        writer_admission.lane_request('pr', '12', 'a' * 40, '2026-12-13T09:30:00Z', offered)
         # A missing filing time is a deferral too, never an exit 1.
         (slot / 'pr.json').write_text('{}')
         self.assertEqual(self.run_offer('acknowledged', slot).returncode, 75)

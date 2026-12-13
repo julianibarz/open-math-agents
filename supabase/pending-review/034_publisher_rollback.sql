@@ -28,6 +28,11 @@ drop function if exists merger_handoff.review_state(text, text, merger_handoff.o
 drop function if exists merger_handoff.outcome(text, text, merger_handoff.oid);
 drop function if exists merger_handoff.claim_credit_lane(text, uuid, integer);
 drop function if exists merger_handoff.prune_shadow(interval);
+drop function if exists merger_handoff.frontier(integer);
+drop function if exists merger_handoff.stage(jsonb, integer);
+drop function if exists merger_handoff.return_lane(bigint[], text);
+drop function if exists merger_handoff.site_duplicate(bigint);
+drop function if exists merger_handoff.claim_credit_lane(text, uuid, integer, text, merger_handoff.oid);
 
 -- 028 definitions, verbatim.
 create function merger_handoff.offer(item jsonb, pending_limit integer)
@@ -193,6 +198,7 @@ drop index if exists merger_handoff.review_file_order;
 drop index if exists merger_handoff.review_undecided;
 drop index if exists merger_handoff.review_pr_head;
 drop index if exists merger_handoff.credit_merge;
+drop index if exists merger_handoff.review_site_receipts;
 
 do $do$
 begin
@@ -207,8 +213,11 @@ begin
             drop constraint if exists review_receipts_check,
             drop constraint if exists review_parents_check,
             drop constraint if exists review_lane_ref_key_head_key,
+            drop constraint if exists review_landing_check,
+            drop constraint if exists review_returned_reason_check,
             drop column lane, drop column ref_key, drop column filing_at, drop column files,
             drop column receipts, drop column parents, drop column offered_at,
+            drop column if exists landing, drop column if exists returned_reason,
             alter column pr set not null,
             alter column policy_tree set not null,
             alter column blob set not null,

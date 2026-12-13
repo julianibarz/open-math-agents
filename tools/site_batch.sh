@@ -2250,9 +2250,10 @@ lane_land_site() {  # main fetched (LIVE). 0: done (stop=publisher when files ar
       lane_stopped "the files could not be staged for the publisher ($stage)"; return
     fi
     req="$BC/lane.request.json"
-    for i in "${LANDED[@]}"; do
+    for i in "${LANDED[@]}"; do   # (mode: new, or replace for a shorter version of a proof on main (STATUS M))
       jq -nc --arg p "${PATHS[$i]}" --arg b "${BLOB[$i]}" --argjson s "${SEQ[$i]}" --arg h "${HANDLE[$i]}" --arg e "${ENTRY[$i]:-}" --arg c "$CLAIM" \
-        '{file: {path: $p, blob: $b, mode: "100644"}, receipt: {seq: $s, path: $p, handle: $h, entry: $e, blob: $b, claim: $c}}'
+        --arg m "$([[ ${STATUS[$i]} == M ]] && echo replace || echo new)" \
+        '{file: {path: $p, blob: $b, mode: $m}, receipt: {seq: $s, path: $p, handle: $h, entry: $e, blob: $b, claim: $c}}'
     done | jq -sc --arg base "$LIVE" --arg c "$c" --arg m "$(message)" --arg cl "$CLAIM" --arg st "$stage" \
       '{files: map(.file), receipts: map(.receipt), parents: [], checked_base: $base, commit: $c, message: $m, claim: $cl, objects_ref: $st}' > "$req" ||
       die "cannot write the publisher's request"
@@ -2509,6 +2510,14 @@ if [[ -s $BC/credits ]]; then
   queue_api "$(jq -nc --argjson r "$(credit_json < "$BC/credits")" '{action: "credit", results: $r}')" > /dev/null ||
     log "could not record the credit states (the sweep sends the credit again)"
   log "credit: $(awk '{ print $2 }' "$BC/credits" | sort | uniq -c | tr '\n' ' ')"
+fi
+# (through the publisher: this lane reported and credited its landed rows itself, so the store's credit of each row is
+# settled (writer_admission.py settle: claim_credit_lane, acknowledge_credit), or unsettled credits would fill the
+# store's credit_stop and later offers would answer full. A failure is logged only: the outbox's replay settles again)
+if (( LANES_USED )); then
+  for key in $(printf '%s\n' "${LANE_KEY[@]}" | sort -u); do
+    lane_cli settle site "$CLAIM" "$key" > /dev/null 2>&1 || log "the store's credit of row $CLAIM/${key:0:12} could not be settled (the outbox's replay settles it)"
+  done
 fi
 landed=0; for (( i = 0; i < N; i++ )); do [[ -n ${LANDED_AT[$i]:-} ]] && landed=$(( landed + 1 )); done
 log "claim $CLAIM: $N files, $landed landed"

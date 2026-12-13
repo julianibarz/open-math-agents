@@ -6,6 +6,9 @@ Migration 034 (supabase/pending-review/034_publisher.sql) adds the publication l
       prints acknowledged|merged|conflict|full|closed|retry (or shadow with --shadow)
   wait <lane> <ref_key> <head> <timeout_s>
       prints "merged <commit>", "returned <reason>" or "timeout"
+  settle <lane> <ref_key> <head>
+      a batch or site lane credited its landed row itself: the store's credit is claimed and acknowledged
+      (claim_credit_lane, acknowledge_credit); prints settled or none
   inspect, state, snapshot, restore, preflight, verify-teardown as before.
 """
 from contextlib import contextmanager
@@ -18,6 +21,7 @@ import select
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from urllib.parse import parse_qsl, unquote, urlsplit
 import uuid
@@ -143,6 +147,7 @@ class Session:
 
 _session = None
 _persistent = 0
+_session_lock = threading.Lock()  # The publisher's admission thread shares its session with the turn loop.
 
 
 @contextmanager
@@ -165,13 +170,14 @@ def store(query):
     if _persistent:
         if not query.rstrip().endswith(';'):
             raise ValueError('a stored query must end its statement')
-        if _session is None or _session.process.poll() is not None:
-            _session = Session()
-        try:
-            return _session.run(query)
-        except RuntimeError:
-            _session = None
-            raise
+        with _session_lock:
+            if _session is None or _session.process.poll() is not None:
+                _session = Session()
+            try:
+                return _session.run(query)
+            except RuntimeError:
+                _session = None
+                raise
     result = subprocess.run(['psql', '-XAtq', '-v', 'ON_ERROR_STOP=1'],
                             input=query + '\n', env=database_environment(),
                             capture_output=True, text=True, timeout=8)
@@ -215,11 +221,12 @@ def lane_request(lane, ref_key, head, filing_at, request):
     if lane not in LANES or not REF_KEY.fullmatch(ref_key) or not OID.fullmatch(head):
         raise ValueError('invalid lane identity')
     if not isinstance(request, dict) or set(request) - {
-            'files', 'receipts', 'parents', 'checked_base', 'policy_tree', 'queue_row'}:
+            'files', 'receipts', 'parents', 'checked_base', 'policy_tree', 'queue_row'} - LANDING_FIELDS:
         raise ValueError('unknown landing request field')
-    files, parents = request.get('files'), request.get('parents', [head])
+    # A [site] row is one single-parent commit on main: no parents of its own. Others: the head (2-parent merge).
+    files, parents = request.get('files'), request.get('parents', [] if lane == 'site' else [head])
     if (not isinstance(files, list) or not 1 <= len(files) <= 10000
-            or not isinstance(parents, list) or not 1 <= len(parents) <= 64
+            or not isinstance(parents, list) or not (0 if lane == 'site' else 1) <= len(parents) <= 64
             or not all(isinstance(p, str) and OID.fullmatch(p) for p in parents)
             or not isinstance(request.get('checked_base'), str) or not OID.fullmatch(request['checked_base'])):
         raise ValueError('invalid landing request')
@@ -241,6 +248,9 @@ def lane_request(lane, ref_key, head, filing_at, request):
         raise ValueError('invalid policy tree')
     item = dict(lane=lane, ref_key=ref_key, head=head, filing_at=filing_time(filing_at), files=files,
                 receipts=receipts, parents=parents, checked_base=request['checked_base'], policy_tree=policy)
+    landing = landing_fields(lane, ref_key, request)
+    if landing:
+        item['landing'] = landing
     if lane == 'pr':
         row = request.get('queue_row')
         if (not re.fullmatch(r'[1-9][0-9]{0,8}', ref_key) or len(files) != 1 or policy is None
@@ -251,6 +261,38 @@ def lane_request(lane, ref_key, head, filing_at, request):
     elif 'queue_row' in request:
         raise ValueError('only the PR lane has a queue row')
     return item
+
+
+LANDING_FIELDS = {'commit', 'message', 'objects_ref', 'author', 'claim', 'pr'}
+
+
+def landing_fields(lane, ref_key, request):
+    """What the publisher needs to land a batch or site row (stored in review.landing, not compared by offer):
+    the lane's own commit and message (the publisher's commit carries the message verbatim, [batch]; or the Receipt:
+    and Submitted-by: lines of it, [site]), and objects_ref, the ref the files' blobs are fetched from."""
+    landing = {key: request[key] for key in LANDING_FIELDS if key in request}
+    if not landing:
+        return None
+    if lane == 'pr':
+        raise ValueError('the PR lane carries no landing fields')
+    message, commit, ref = landing.get('message'), landing.get('commit'), landing.get('objects_ref')
+    if (not isinstance(message, str) or not 1 <= len(message.encode('utf-8')) <= 65536 or '\0' in message
+            or commit is not None and not (isinstance(commit, str) and OID.fullmatch(commit))
+            or not isinstance(ref, str)):
+        raise ValueError('invalid landing message, commit or objects ref')
+    if lane == 'batch':
+        if (ref != f'refs/pull/{ref_key}/head' or not re.fullmatch(r'[1-9][0-9]{0,8}', ref_key)
+                or landing.get('pr', int(ref_key)) != int(ref_key) or 'claim' in landing
+                or not isinstance(landing.get('author', 'x'), str)
+                or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?', landing.get('author', 'x'))):
+            raise ValueError('invalid batch landing')
+    elif (not re.fullmatch(rf'refs/tags/oma-lane/site/{re.escape(ref_key)}/[0-9a-f]{{12}}', ref)
+            or landing.get('claim', ref_key) != ref_key or 'pr' in landing or 'author' in landing):
+        raise ValueError('invalid site landing')
+    return landing
+
+
+RETURNED = re.compile(r'returned [a-z][a-z0-9-]{0,39}')
 
 
 def wait(lane, ref_key, head, timeout):
@@ -265,7 +307,7 @@ def wait(lane, ref_key, head, timeout):
                 answer = store(query)
             except RuntimeError:
                 answer = ''  # Reconnect on the next poll.
-            if re.fullmatch(r'merged [0-9a-f]{40}|returned (retry|shadow|missing)', answer):
+            if re.fullmatch(r'merged [0-9a-f]{40}', answer) or RETURNED.fullmatch(answer):
                 return answer
             if answer not in ('', 'pending'):
                 raise RuntimeError('invalid durable outcome')
@@ -273,6 +315,19 @@ def wait(lane, ref_key, head, timeout):
             if remaining <= 0:
                 return 'timeout'
             time.sleep(min(2.0, remaining))
+
+
+def settle(lane, ref_key, head):
+    """A batch or site lane has credited and reported its landed row: settle the store's credit for that one row."""
+    if lane not in ('batch', 'site') or not REF_KEY.fullmatch(ref_key) or not OID.fullmatch(head):
+        raise ValueError('invalid settle')
+    token = uuid.uuid4()
+    answer = store('SET synchronous_commit = on;\n'
+                   f"SELECT count(*) FROM merger_handoff.claim_credit_lane({literal(lane)}, '{token}'::uuid, 1, "
+                   f"{literal(ref_key)}, {literal(head)}) c WHERE merger_handoff.acknowledge_credit(c.id, '{token}'::uuid);")
+    if answer not in ('0', '1'):
+        raise RuntimeError('invalid durable credit answer')
+    return 'settled' if answer == '1' else 'none'
 
 
 def review_state(pr, head, path=None):
@@ -421,6 +476,10 @@ def main(args):
         lane, ref_key, head, filing_at, request_file = arguments[:-1] if shadow else arguments
         request = json.loads(Path(request_file).read_text(encoding='utf-8'))
         print(offer(lane_request(lane, ref_key, head, filing_at, request), shadow=shadow))
+        return
+    if action == 'settle':
+        lane, ref_key, head = arguments
+        print(settle(lane, ref_key, head))
         return
     if action == 'wait':
         lane, ref_key, head, timeout = arguments

@@ -1091,7 +1091,7 @@ outbox_offered_elsewhere() {
 # site's queue by then, and its landing, if any, is on main under its Receipt: line. The file is compacted to the rows
 # still open. Safe to run any number of times, at once in several processes (flock).
 outbox_replay() {
-  local f w=${1:-1} cl key seq e p c res st now keep ans k r ok
+  local f w=${1:-1} cl key seq e p c res st now keep ans k r ok; local -a settle=()
   f=$(outbox_file) || return 0; [[ -s $f ]] || return 0
   now=$(date +%s); keep=${SITE_OUTBOX_HOURS:-72}; [[ $keep =~ ^[0-9]{1,4}$ ]] || keep=72
   # 1. offered: the store's decision, once per (claim, key)
@@ -1121,7 +1121,11 @@ outbox_replay() {
         *) continue ;;
       esac
       printf '%s %s %s\n' "$seq" "$e" "$p" | outbox_put "$st" "$cl" "$key" "$c"
+      settle+=("$key")
     done < <(outbox_latest | awk -F'\t' -v c="$cl" '$2 == "merged" && $3 == c { print $5 "\t" $4 "\t" $6 "\t" $7 "\t" $8 }')
+    # (reported: the store's credit of those rows settled, as after a landing: tools/site_batch.sh)
+    for key in $(printf '%s\n' "${settle[@]}" | sort -u); do lane_cli settle site "$cl" "$key" > /dev/null 2>&1 || :; done
+    settle=()
   done < <(outbox_latest | awk -F'\t' '$2 == "merged" && !s[$3]++ { print $3 }')
   # 3. compacted: only the rows still open (offered, merged) are kept
   {

@@ -16,7 +16,7 @@ State in the directory $PUB:
                    order              same-path order across lanes by filing time: rows (this one and others.json) filed
                                       earlier for one of its paths land first, and this row is returned; else it lands
                    anything else      printed as it is (merged <sha>, returned <reason>, timeout, garbage)
-  waits.log      every wait; published.log: "<lane> <key> <commit>" for every row the stub landed
+  waits.log      every wait; settles.log: every settle "<lane> <key> <head>"; published.log: "<lane> <key> <commit>" for every row the stub landed
 Needs WS (the lane's checkout: its objects) and PUB_ORIGIN (the bare origin)."""
 import json, os, subprocess, sys
 
@@ -60,7 +60,7 @@ def publish(row, claims=None):
     git("read-tree", base, env=env)
     for f in row["files"]:
         blob = f.get("blob") or git("hash-object", "-w", "--stdin", inp=f["content"])
-        git("update-index", "--add", "--cacheinfo", f"{f.get('mode', '100644')},{blob},{f['path']}", env=env)
+        git("update-index", "--add", "--cacheinfo", f"100644,{blob},{f['path']}", env=env)
     tree = git("write-tree", env=env)
     if row["lane"] == "site":
         cl = (claims or []) + [row["key_claim"]]
@@ -85,6 +85,17 @@ def main():
     if cmd == "offer-lane":
         lane, key, head, at, req = a
         r = json.load(open(req, encoding="utf-8"))
+        # (the real contract: the request must pass tools/writer_admission.py's lane_request, and the row the store
+        # would hold must be one tools/writer_publish.py can land (lane_problem); else the real CLI or publisher refuses)
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
+        import writer_admission, writer_publish
+        try:
+            item = writer_admission.lane_request(lane, key, head, at, json.loads(json.dumps(r)))
+        except ValueError as e:
+            sys.exit(f"publisher stub: the real offer-lane refuses this request ({e})")
+        problem = writer_publish.lane_problem(dict(item, id=1))
+        if problem:
+            sys.exit(f"publisher stub: the real publisher would return this row ({problem})")
         r.update(lane=lane, key=key, head=head, at=at, key_claim=key)
         append("offers.log", json.dumps(r))
         ans = read("offer_answer").strip() or "acknowledged"
@@ -136,6 +147,10 @@ def main():
         if not ans:   # (the real wait blocks up to its timeout: a second here)
             import time; time.sleep(min(float(_t), 1.0))
         print(ans or "timeout")
+        return
+    if cmd == "settle":   # (the lane credited a landed row itself: the store's credit settled)
+        append("settles.log", " ".join(a))
+        print("settled")
         return
     sys.exit(f"publisher stub: unknown command {cmd}")
 

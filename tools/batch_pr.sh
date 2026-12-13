@@ -742,7 +742,10 @@ batch_commit() {  # $1 parent: the commit of the landed files on it, the pull re
 lane_request() {  # $1 the main it was planned on, $2 the commit built there -> $BC/lane.request.json
   local i msg
   msg=$("${G[@]}" log -1 --format=%B "$2") || return 1
-  for i in "${LANDED[@]}"; do jq -nc --arg p "${PATHS[$i]}" --arg b "${BLOB[$i]}" '{path: $p, blob: $b, mode: "100644"}'; done |
+  # (mode: the review mode of tools/writer_admission.py, new or replace (a shorter proof of one on main), as the PR lane)
+  for i in "${LANDED[@]}"; do
+    jq -nc --arg p "${PATHS[$i]}" --arg b "${BLOB[$i]}" --arg m "$([[ ${STATUS[$i]} == M ]] && echo replace || echo new)" '{path: $p, blob: $b, mode: $m}'
+  done |
     jq -sc --arg h "$HEAD_SHA" --arg base "$1" --arg c "$2" --arg m "$msg" --argjson pr "$PR" --arg a "$AUTHOR" \
       '{files: ., receipts: [], parents: [$h], checked_base: $base, commit: $c, message: $m, pr: $pr, author: $a, objects_ref: "refs/pull/\($pr)/head"}' > "$BC/lane.request.json"
 }
@@ -959,6 +962,13 @@ if [[ -n $MERGED ]]; then
       if [[ -z $mk ]] || ! out=$(timeout 60 "${G[@]}" "${auth[@]}" push -q origin "$mk:$ref" 2>&1); then
         log "#$PR: could not write its credit marker ($mark): $(printf '%s' "$out" | tail -2 | tr '\n' ' ' | cut -c1-200); the sweep sends its credit again"
       fi
+    fi
+    # (landed through the publisher: this lane offered this head (its request is in $BC) and credited the row itself, so
+    # the store's credit of the row is settled (writer_admission.py settle), or unsettled credits would fill the store's
+    # credit_stop and offers would answer full. A failure is logged only. Lanes off: no request file, nothing asked)
+    if [[ -n $mark && -n ${MERGED:-} && -s $BC/lane.request.json ]] &&
+       jq -e --arg h "$HEAD_SHA" '.parents[0] == $h' "$BC/lane.request.json" > /dev/null 2>&1; then
+      lane_cli settle batch "$PR" "$HEAD_SHA" > /dev/null 2>&1 || log "#$PR: the store's credit of its row could not be settled"
     fi
   fi
 fi
