@@ -110,6 +110,10 @@ export const SCHEMA = [
   // The lapsed leases of each receipt (a claim that held it ran out with no report: its job died, e.g. a runner lost,
   // killed or timed out), counted by the claim that finds them (claim, sweepLapsed): n, and the latest. Not attempts.
   `CREATE TABLE IF NOT EXISTS sub_lapses (seq INTEGER PRIMARY KEY, n INTEGER NOT NULL, last_at TEXT NOT NULL)`,
+  // Submissions a claim could not read a body of (lib/submitblobs.ts: an R2 object missing, not matching its hash, R2
+  // failing), until when the claims' window passes over them (BLOB_WAIT_SECONDS): they keep their place in the filing
+  // order (still queued) but never fill a claim's window, so healthy ones behind them are served. Only with R2 reads.
+  `CREATE TABLE IF NOT EXISTS sub_blob_wait (submission TEXT PRIMARY KEY, until TEXT NOT NULL) WITHOUT ROWID`,
   // The index of main (lib/mainindex.ts; kept by the batch job, tools/main_sync.py): every statements/, reductions/ and
   // proofs/ *.lean file seen on main, its blob, its length for the shortest-proof rule (norm_len: tools/prooflen.py,
   // null when the job could not read it) and added_at, when the first-parent commit that first added it reached main
@@ -487,6 +491,8 @@ export const RESERVE_META_BYTES = 64_000 + 16_000 + 200 * (1_500 + 3 * 220);
 /** The most R2 reads a claim makes checking bodies before it claims them (lib/submitblobs.ts; a claim serves at most
  * 200 files): under the Workers subrequest limit (1000) with its D1 calls. */
 export const CLAIM_R2_READS = 400;
+/** How long the claims' window passes over a submission whose body a claim could not read (sub_blob_wait). */
+export const BLOB_WAIT_SECONDS = 15 * 60;
 export const ORDER_HOLD_SECONDS = 3600, ORDER_HOLD_SCAN = 5000, ORDER_HOLD_WEEK_MARGIN = 2 * 3600, HOLD_CHUNK = 500;
 export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   private ready: Promise<void> | null = null;
@@ -797,6 +803,16 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     // CLAIM_R2_READS R2 reads a claim (the Worker's subrequests): past them, the rest waits for the next claim.
     // (no R2 binding, D1_BODIES or SUBMIT_BLOB_MODE d1 unbound: every body is in its row, nothing to check)
     const pre = new Map<string, string>(), r2 = { r2: 0 }, unreadable = new Set<string>();
+    // A submission found unreadable is also put aside (sub_blob_wait, BLOB_WAIT_SECONDS) for the claims' window, this
+    // claim's later rounds included: never 200 unreadable ones filling the window ahead of healthy ones. Its place in
+    // the filing order is kept (it stays queued). (Not one passed over only because this claim's R2 reads ran out.)
+    const waitFor = (subs: string[]) => this.db.batch([
+      this.db.prepare(
+        `INSERT INTO sub_blob_wait (submission, until) SELECT value, ?2 FROM json_each(?1) WHERE true
+         ON CONFLICT (submission) DO UPDATE SET until = excluded.until`,
+      ).bind(JSON.stringify(subs), new Date(now.getTime() + BLOB_WAIT_SECONDS * 1000).toISOString()),
+      this.db.prepare("DELETE FROM sub_blob_wait WHERE until < ?").bind(new Date(now.getTime() - 86_400_000).toISOString()),
+    ]);
     const readable = async (g: { submission: string; seqs: string }) => {
       if (!this.bodies.readsR2) return true;
       if (r2.r2 >= CLAIM_R2_READS) return false;
@@ -807,14 +823,17 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       const bad = rows.filter((x) => x.content === null);
       if (bad.length) {
         console.error(`claim ${claim}: submission ${g.submission} not claimed: ${bad.length} file bodies unreadable (${bad.map((x) => x.sha256.slice(0, 12)).join(" ")}); it keeps its place`);
+        await waitFor([g.submission]);
         return false;
       }
       for (const x of rows) pre.set(x.sha256, x.content as string);
       return true;
     };
     // What this claim holds, with its bodies. A body unreadable now (a retried claim whose rows were claimed earlier,
-    // R2 failing since): its whole submission is given back to the queue, as never claimed by this claim (attempt given
-    // back, no lapse, its number kept), and the rest served; never a 503 that would leave the rows claimed to lapse.
+    // R2 failing since): its whole submission is given back to the queue (attempt given back, no lapse, its number kept,
+    // put aside: sub_blob_wait), and the rest served; never a 503 that would leave the rows claimed to lapse. Its claim
+    // history (sub_claim_files) is KEPT: the earlier answer may have been delivered and its job may land the files, and
+    // the batch job credits a landing ("landed earlier") only when the claim it names held the receipt.
     const serve = async () => {
       const rows = (await held()).results;
       const todo: QueueRow[] = [];
@@ -824,16 +843,11 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       if (gone.size) {
         const subs = JSON.stringify([...gone]);
         console.error(`claim ${claim}: given back, bodies unreadable: ${[...gone].join(" ")}`);
-        await this.db.batch([
-          this.db.prepare(
-            `DELETE FROM sub_claim_files WHERE claim = ?1 AND seq IN (SELECT seq FROM sub_queue WHERE claim = ?1 AND state = 'claimed'
-               AND submission IN (SELECT value FROM json_each(?2)))`,
-          ).bind(claim, subs),
-          this.db.prepare(
-            `UPDATE sub_queue SET state = 'queued', claim = NULL, claim_until = NULL, attempts = MAX(attempts - 1, 0), updated_at = ?3
-             WHERE claim = ?1 AND state = 'claimed' AND submission IN (SELECT value FROM json_each(?2))`,
-          ).bind(claim, subs, nowIso),
-        ]);
+        await this.db.prepare(
+          `UPDATE sub_queue SET state = 'queued', claim = NULL, claim_until = NULL, attempts = MAX(attempts - 1, 0), updated_at = ?3
+           WHERE claim = ?1 AND state = 'claimed' AND submission IN (SELECT value FROM json_each(?2))`,
+        ).bind(claim, subs, nowIso).run();
+        await waitFor([...gone]);
       }
       return this.withGroups(rows.filter((x) => !gone.has(x.submission)).map(toQueueFile));
     };
@@ -893,6 +907,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     await this.sweepLapsed(now);
     await this.expireLone(now);
     await this.expireKept(now);
+    // (put aside, sub_blob_wait: only where bodies are read from R2; d1 runs the query as before)
+    const blobWait = this.bodies.readsR2 ? " AND NOT EXISTS (SELECT 1 FROM sub_blob_wait bw WHERE bw.submission = q.submission AND bw.until > ?1)" : "";
     let got = 0, bytes = 0, solo = false;
     const per = new Map<string, number>(), cap = Math.max(Math.floor(n * CLAIM_SHARE), Math.min(n, CLAIM_SHARE_MIN));
     const waited = now.getTime() - CLAIM_SHARE_WAIT_HOURS * 3600_000;
@@ -921,7 +937,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
            MAX(CASE WHEN k.seq IS NOT NULL THEN 1 ELSE 0 END) AS ever, MAX(k.last_at) AS last_keep, MIN(COALESCE(k.first_at, k.since)) AS first_keep, MAX(COALESCE(l.n, 0)) AS lapses
          FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq JOIN sub_blobs b ON b.sha256 = r.sha256
          LEFT JOIN sub_keeps k ON k.seq = q.seq LEFT JOIN sub_lapses l ON l.seq = q.seq
-         WHERE ${rowClaimable(!!hd, 15)} GROUP BY q.submission HAVING ${subReady("q.submission", !!hd, 15)}) g
+         WHERE ${rowClaimable(!!hd, 15)}${blobWait} GROUP BY q.submission HAVING ${subReady("q.submission", !!hd, 15)}) g
          LEFT JOIN sub_waste w ON w.handle = lower(g.handle) AND w.until > ?1),
          o AS (SELECT EXISTS (SELECT 1 FROM c WHERE penalized = 0) AS others),
          t AS (SELECT c.*, o.others FROM c CROSS JOIN o WHERE c.penalized = 0 OR o.others = 0),
@@ -991,7 +1007,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       // binds (authorCap >= cap = n); there each author with marked work waiting takes turns: one submission a round while
       // another author can still take marked work too, na)
       const turn = new Set<string>();
-      let progressed = false;
+      let progressed = false, setAside = false;
       const taken = new Set<string>(), extraFor = new Set<string>();
       // two passes: within the shares; then, if the shares held something back and room is left, the room left in turns
       // without them, one submission a handle (it would stay empty: every handle with work under its share has taken it;
@@ -1016,7 +1032,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         if (got > 0 && (got + Number(g.files) > n || bytes + Number(g.size) > maxBytes)) continue;
         // its bodies first (above): one unreadable is not claimed (took 0: a starvation slot is given back below)
         const ok = await readable(g);
-        if (!ok) unreadable.add(g.submission);
+        if (!ok) { unreadable.add(g.submission); if (r2.r2 < CLAIM_R2_READS) setAside = true; }
         const took = !ok ? 0 : changes(await holding((hd) => this.db.prepare(
           // (an attempt is counted when a QUEUED file is claimed; one taken again after its lease ran out was held by a job
           // that died or lost it: not the author's doing, so not another attempt. attempts = fault reports + this claim)
@@ -1036,6 +1052,9 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       if (solo) break;
       // the fill round only after a round that took nothing because of the cap (a round that took something recounts
       // the shares first: those who drained no longer count)
+      // (a round that took nothing but put unreadable submissions aside, sub_blob_wait: the next round's window is read
+      // without them, so what waits behind them is reached)
+      if (!progressed && setAside && r2.r2 < CLAIM_R2_READS) continue;
       if (!progressed) { if (got > 0 || !capHeld || capOff) break; capOff = true; } else capOff = false;   // (one fill round at a time)
     }
     if (got) await record();

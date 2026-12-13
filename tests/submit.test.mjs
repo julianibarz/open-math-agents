@@ -200,6 +200,31 @@ test("the door: bodies kept outside the database (R2) are written once, before t
   assert.deepEqual([no.status, no.error, f.commits, f.receipts.length, f.reserved.size], [503, "busy", 0, 0, 0]);
 });
 
+test("the door (round 2): duplicates are found before any body is written: during an R2 outage a resend is already_received, not 503", async () => {
+  class BodyStore extends MemStore {
+    puts = []; ok = true;
+    async putBodies(blobs) { this.puts.push(blobs.map((b) => b.sha256)); return this.ok; }
+  }
+  const s = new BodyStore();
+  const r1 = await acceptSubmission(s, lookup, await body("alice", { "proofs/d1.lean": "d1", "proofs/d2.lean": "d2" }));
+  assert.equal(r1.ok, true);
+  s.ok = false;   // R2 down (r2 mode: a write refuses)
+  // the same files again (a new manifest): every one already received, answered so, no body written
+  const again = await acceptSubmission(s, lookup, await body("alice", { "proofs/d1.lean": "d1", "proofs/d2.lean": "d2" }));
+  assert.equal(again.ok, true, JSON.stringify(again));
+  assert.deepEqual(again.rejected.map((x) => [x.path, x.reason]), [["proofs/d1.lean", "already_received"], ["proofs/d2.lean", "already_received"]]);
+  assert.equal(s.puts.length, 1, "no write for duplicates");
+  // one duplicate and one new file: only the new one's body is written (and its failure refuses the request)
+  const mixed = await acceptSubmission(s, lookup, await body("alice", { "proofs/d1.lean": "d1", "proofs/d3.lean": "d3" }));
+  assert.deepEqual([mixed.status, mixed.error], [503, "busy"]);
+  assert.equal(s.puts.length, 2);
+  assert.equal(s.puts[1].length, 1, "only the new file's body");
+  s.ok = true;
+  const ok = await acceptSubmission(s, lookup, await body("alice", { "proofs/d1.lean": "d1", "proofs/d3.lean": "d3" }));
+  assert.equal(ok.ok, true);
+  assert.deepEqual([ok.receipts.map((r) => r.path), ok.rejected.map((x) => x.reason)], [["proofs/d3.lean"], ["already_received"]]);
+});
+
 test("the door: the restore guard (closed, or a checkpoint the log does not hold): nothing read, stored or counted", async () => {
   const s = new MemStore();
   const r1 = await acceptSubmission(s, lookup, await body("alice", { "proofs/f1.lean": "f1" }));

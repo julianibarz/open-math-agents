@@ -168,10 +168,13 @@ test("the store, r2 mode: bodies to R2 only, D1 keeps metadata; claims and credi
   assert.equal(count(db, "SELECT COUNT(*) AS n FROM sub_queue WHERE state = 'queued' AND claim IS NULL"), 2);
   await assert.rejects(s.receiptForCredit(receipts[0].seq), BlobUnavailableError);
   r2.objects.delete(blobKey(sha(pNew)));
-  assert.equal((await s.claim(10, 8e6, "claimr2bbbb", 3600, t0, FAR)).length, 0, "missing: not claimed");
-  // R2 back: claimed and served again
+  const t1 = new Date(t0.getTime() + 3600_000);   // (past the wait a submission found unreadable is put aside for)
+  assert.equal((await s.claim(10, 8e6, "claimr2bbbb", 3600, t1, FAR)).length, 0, "missing: not claimed");
+  // R2 back: claimed and served again (once the wait is over)
   r2.objects.set(blobKey(sha(pNew)), pNew);
-  assert.equal((await s.claim(10, 8e6, "claimr2cccc", 3600, t0, FAR)).length, 2);
+  // (and the old one again: claimr2aaaa's lease has run out by then)
+  assert.deepEqual((await s.claim(10, 8e6, "claimr2cccc", 3600, new Date(t1.getTime() + 3600_000), FAR)).map((f) => f.path).sort(),
+    ["proofs/new.lean", "proofs/old.lean", "statements/new.lean"]);
   // a store without the binding (rolled back to no R2) cannot serve R2-only rows: same error path, nothing wrong served
   const unbound = new D1SubmitStore(d1(db), { bodies: new BlobBodies(null, "r2", quiet) });
   await assert.rejects(unbound.receiptForCredit(receipts[0].seq), BlobUnavailableError);
@@ -281,7 +284,8 @@ test("blocker 1: a claim reads bodies before claiming; an unreadable body skips 
   assert.deepEqual(await s.claim(10, 8e6, "claimback1", LONG, new Date(t0.getTime() + 21 * 3600_000), FAR), []);
   assert.deepEqual(db.prepare(`SELECT state, claim, attempts FROM sub_queue WHERE seq IN (${aSeqs.join(",")})`).all().map((x) => ({ ...x })),
     aSeqs.map(() => ({ state: "queued", claim: null, attempts: 0 })));
-  assert.equal(count(db, "SELECT COUNT(*) AS n FROM sub_claim_files WHERE claim = 'claimback1'"), 0);
+  // (its claim history kept: the earlier answer may have been delivered: round 2, below)
+  assert.equal(count(db, "SELECT COUNT(*) AS n FROM sub_claim_files WHERE claim = 'claimback1'"), aSeqs.length);
   assert.equal(lapsesOf(db, aSeqs), 0);
 });
 
@@ -397,4 +401,55 @@ test("blocker 5: the first failed R2 write stops the other writers (pool)", asyn
     await new Promise((res) => setTimeout(res, 300));   // (writers left running would have started the rest by now)
     assert.ok(calls <= 8, `${mode}: ${calls} writes started after the first failure (8 workers at most)`);
   }
+});
+
+// --- round 2 review: one regression test per blocker (each fails on d59652a) -----------------------------------------
+
+test("round 2, P1: a submission given back because a body went unreadable keeps the history of the claim that was delivered", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const t0 = new Date(), r2 = new R2Stub();
+  const s = new D1SubmitStore(d1(db), { bodies: new BlobBodies(r2, "r2", quiet) });
+  const p = "theorem h1 : True := trivial\n", st = "theorem h1s : Prop := True\n";
+  const A = await send(s, { "proofs/h.lean": p, "statements/h.lean": st }, t0, "alice");
+  const seqs = A.receipts.map((r) => r.seq);
+  // the claim's answer is delivered (its job has the files and may land them) ...
+  const got = await s.claim(10, 8e6, "claimdeliv", LONG, new Date(t0.getTime() + 60_000), FAR);
+  assert.deepEqual(got.map((f) => f.path).sort(), ["proofs/h.lean", "statements/h.lean"]);
+  // ... then the same claim is retried (the answer looked lost) while R2 cannot serve a body: given back ...
+  r2.objects.delete(blobKey(sha(p)));
+  assert.deepEqual(await s.claim(10, 8e6, "claimdeliv", LONG, new Date(t0.getTime() + 120_000), FAR), []);
+  assert.deepEqual(db.prepare(`SELECT state FROM sub_queue WHERE seq IN (${seqs.join(",")})`).all().map((x) => x.state), ["queued", "queued"]);
+  // ... with the history of the delivered claim kept, so its landing is still recognised and credited
+  assert.deepEqual(db.prepare(`SELECT seq FROM sub_claim_files WHERE claim = 'claimdeliv' ORDER BY seq`).all().map((x) => Number(x.seq)), seqs);
+  // the next claim (R2 back, past the wait) names both claims for each file (tools/site_batch.sh "landed earlier")
+  r2.objects.set(blobKey(sha(p)), p);
+  const again = await s.claim(10, 8e6, "claimnext", LONG, new Date(t0.getTime() + 2 * 3600_000), FAR);
+  assert.deepEqual(again.map((f) => f.claims), [["claimdeliv", "claimnext"], ["claimdeliv", "claimnext"]]);
+});
+
+test("round 2, P2: unreadable submissions never fill a claim's window: a healthy one behind 200 of them is served", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const t0 = new Date(), r2 = new R2Stub();
+  const s = new D1SubmitStore(d1(db), { bodies: new BlobBodies(r2, "r2", quiet) });
+  const bad = [];
+  for (let i = 0; i < 200; i++) {
+    const c = `theorem u${i} : True := trivial\n`;
+    const x = await send(s, { [`proofs/u${i}.lean`]: c }, t0, `h${i}`);
+    assert.equal(x.out, "ok");
+    r2.objects.delete(blobKey(sha(c)));
+    bad.push(x.receipts[0].seq);
+  }
+  const good = "theorem ok1 : True := trivial\n";
+  assert.equal((await send(s, { "proofs/ok1.lean": good }, t0, "zed")).out, "ok");
+  const at = new Date(t0.getTime() + 60_000);
+  const got = await s.claim(10, 8e6, "claimstarve", LONG, at, FAR);
+  assert.deepEqual(got.map((f) => [f.path, f.content]), [["proofs/ok1.lean", good]]);
+  // the unreadable ones: still queued, never claimed, no attempt, their place kept; put aside for a while only
+  assert.equal(count(db, `SELECT COUNT(*) AS n FROM sub_queue WHERE seq IN (${bad.join(",")}) AND state = 'queued' AND claim IS NULL AND attempts = 0`), 200);
+  assert.equal(lapsesOf(db, bad), 0);
+  // a later claim, past the wait, with the objects back: they are served again, oldest first
+  for (let i = 0; i < 200; i++) { const c = `theorem u${i} : True := trivial\n`; r2.objects.set(blobKey(sha(c)), c); }
+  const later = await s.claim(10, 8e6, "claimlater", LONG, new Date(at.getTime() + 3600_000), FAR);
+  assert.equal(later.length, 10);
+  assert.deepEqual(later.map((f) => f.seq), bad.slice(0, 10));
 });

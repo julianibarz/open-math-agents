@@ -737,11 +737,18 @@ async function receipt(
     sinceHour: new Date(now.getTime() - 3600_000).toISOString(), sinceDay: new Date(now.getTime() - 86_400_000).toISOString(),
     perHour: L.submissionsPerHour, perDay: L.filesPerDay,
   };
-  // the bodies outside the database (R2), once for the request, never again in the attempts below (each attempt is a D1
-  // transaction; the bodies do not change between them): at most one write per file (lib/submitblobs.ts R2_PUTS_MAX)
-  if (store.putBodies && !(await store.putBodies(blobs))) return fail(503, "busy", "the receipt log is busy; send again (nothing was received)");
+  const firstsOf = () => store.firstReceipts(m.files.map((f) => ({ sha256: f.sha256, path: f.path })), { handle: m.handle, live: mode === "live" });
+  // the duplicates first (already received, identical to an earlier receipt): they are answered as such whatever R2
+  // does, and their bodies are never written. Then the bodies outside the database (R2) of the others, once for the
+  // request, never again in the attempts below (each attempt is a D1 transaction; the bodies do not change between
+  // them): at most one write per file (lib/submitblobs.ts R2_PUTS_MAX). A file that turns fresh in a later attempt (its
+  // earlier receipt rejected meanwhile) is written by commit, once.
+  let firsts0: Awaited<ReturnType<typeof firstsOf>> | null = await firstsOf();
+  const unseen = blobs.filter((_, i) => !firsts0!.has(`${m.files[i].sha256} ${m.files[i].path}`));
+  if (store.putBodies && unseen.length && !(await store.putBodies(unseen))) return fail(503, "busy", "the receipt log is busy; send again (nothing was received)");
   for (let attempt = 0; attempt < 6; attempt++) {
-    const firsts = await store.firstReceipts(m.files.map((f) => ({ sha256: f.sha256, path: f.path })), { handle: m.handle, live: mode === "live" });
+    const firsts = firsts0 ?? await firstsOf();
+    firsts0 = null;
     const rejected: SubmissionRow["rejected"] = [];
     const fresh: { f: ManifestFile; blob: Blob }[] = [];
     m.files.forEach((f, i) => {
