@@ -33,19 +33,24 @@ finish_slot_sync() { :; }
 eval "$(fn restart_procs tools/merger_loop.sh)"; eval "$(fn restart_kill tools/merger_loop.sh)"; eval "$(fn final_drain tools/merger_loop.sh)"
 declare -a SPID=() SYNC_PIDS=()
 now=$(date -u +%s)
-for k in 1 2 3 4 5 6; do sleep 300 & SPID[$k]=$!; done   # six stuck workers
+stuck=(); for k in 1 2 3 4 5 6; do sleep 300 & SPID[$k]=$!; stuck+=($!); done   # six stuck workers
 ( sleep 2 ) & SPID[7]=$!                                 # one that finishes in time
 MERGER_FINAL_KILL_GRACE=3 final_drain $(( now + 5 ))
 t=$(( $(date -u +%s) - now ))
-alive=0; for k in 1 2 3 4 5 6; do kill -0 "${SPID[$k]:-0}" 2>/dev/null && alive=1; done
+alive=0; for p in "${stuck[@]}"; do [[ -d /proc/$p ]] && alive=1; done
 (( alive == 0 )) && ok "stuck workers stopped at the deadline" || bad "a stuck worker is still running"
 [[ -z ${SPID[7]} ]] && ok "finished worker reaped" || bad "finished worker not reaped"
 (( t >= 4 && t <= 12 )) && ok "six stopped together (${t}s, not 6 x grace)" || bad "drain took ${t}s"
 (( $(grep -c 'stopped slot' "$ROOT/drain.log") == 6 )) && ok "each stop logged" || bad "stops not logged"
 tail_block=$(sed -n '/^final_drain \$(( END/,/time is up/p' tools/merger_loop.sh)
-grep -q 'MERGER_FINAL_DRAIN_AFTER_END:-1020' <<< "$tail_block" && ! grep -qE '^(wait_slots|wait *($|;|#))' <<< "$tail_block" &&
+grep -q 'MERGER_FINAL_DRAIN_AFTER_END:-1260' <<< "$tail_block" && ! grep -qE '^(wait_slots|wait *($|;|#))' <<< "$tail_block" &&
   [[ $(grep -n 'state_save' <<< "$tail_block" | head -1 | cut -d: -f1) -gt 1 ]] &&
   ok "drain capped after END, saves after it, no unbounded wait" || bad "job end: drain/saves/wait order"
+# the throttled-push line goes to stderr (git_merge.log); stdout is captured by verdict_one.sh
+grep -q 'echo "group push throttled by GitHub (HTTP 429)" >&2' tools/git_merge.sh && grep -q '\*"gitmon"\*' tools/git_merge.sh &&
+  ok "throttled push named on stderr, gitmon refusals routed" || bad "throttled push line"
+grep -q 'MERGER_SECONDS:-19500' tools/merger_loop.sh && ! grep -q 'MERGER_SECONDS:-20100' tools/merger_loop.sh &&
+  ok "END 19500 s (1,800 s left for the drain and saves)" || bad "MERGER_SECONDS default"
 grep -q 'timeout -k "${MERGER_WORKER_KILL_GRACE:-30}" 1200 bash "$B/tools/verdict_one.sh"' tools/merger_loop.sh &&
   ok "worker timeout has -k" || bad "worker timeout without -k"
 

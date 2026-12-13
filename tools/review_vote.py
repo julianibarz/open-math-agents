@@ -159,7 +159,7 @@ def get_file(path, local=False):
     try:
         r = api(f"repos/{REPO}/contents/{urllib.parse.quote(path)}?ref=main")
     except RuntimeError as e:
-        if "404" in str(e) or "Not Found" in str(e):
+        if NOT_FOUND.search(str(e)):
             return {}, None
         raise
     return json.loads(base64.b64decode(r["content"]).decode("utf-8")), r["sha"]
@@ -389,8 +389,9 @@ def process(issue, ids, reviewed):
     if LABEL not in labels and not DRY:
         try:
             write(f"repos/{REPO}/issues/{num}/labels", "POST", {"labels": [LABEL]})
-        except RuntimeError:
-            pass
+        except RuntimeError as e:
+            if THROTTLED.search(str(e)):
+                raise   # stops the pass (13 Dec)
     sec = sections(issue.get("body"))
     pid = clean(sec.get("problem or step id", ""), 200).strip("` ")
     finding = sec.get("finding", "").lower()

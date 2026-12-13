@@ -99,7 +99,7 @@ if [ -z "${MERGER_RESUME:-}" ] && [ -n "${GITHUB_RUN_ID:-}" ]; then
     TKO=$(cat base/tools/merger_takeover 2>/dev/null | tr -cd '0-9'); TKO=${TKO:-0}
     OSTART=$(printf '%s' "$OLDEST" | cut -f2)
     [[ "$OSTART" > "$MINE" ]] && break                          # the others started after this one: this one works
-    LEFT=$(( $(date -u -d "$OSTART" +%s) + ${MERGER_SECONDS:-20100} + 300 - $(date -u +%s) ))
+    LEFT=$(( $(date -u -d "$OSTART" +%s) + ${MERGER_SECONDS:-19500} + 300 - $(date -u +%s) ))
     OTHERS=$(awk -F'\t' -v me="$GITHUB_RUN_ID" -v o="$OSTART" -v m="$MINE" '$1 != me && $2 > o && $2 < m' mergers.tsv | wc -l)
     # a takeover asked on main (tools/merger_takeover, a unix time): a merger started before it stops at its next
     # pass, and a job started after it waits on standby for that instead of leaving
@@ -122,12 +122,12 @@ else
   : > "$ROOT/watch.txt"; : > "$ROOT/prev_inprog.tsv"
   # 5 h 35 min: the job limit (355 min) less one worker limit (1200 s, the verdict_one.sh timeout below), so the last
   # worker started before END still ends, and the final checkpoint is still saved, before GitHub stops the job.
-  START=$(date -u +%s); END=$(( START + ${MERGER_SECONDS:-20100} ))
+  START=$(date -u +%s); END=$(( START + ${MERGER_SECONDS:-19500} ))
   BPID=""; LAST_BACKLOG=0; LAST_SCAN=0
 fi
 # START stays the actual takeover time for the discovery window. Cap only the
 # shutdown deadline, including one inherited from an older dispatcher.
-JOB_END=$(( MERGER_JOB_START + ${MERGER_SECONDS:-20100} ))
+JOB_END=$(( MERGER_JOB_START + ${MERGER_SECONDS:-19500} ))
 if (( END > JOB_END )); then END=$JOB_END; fi
 echo "merger: job deadline $(date -u -d "@$END" +%FT%TZ)"
 touch "$ROOT/queue.tsv"
@@ -198,7 +198,20 @@ final_drain() {  # $1 deadline (epoch): wait for every slot until then, then sto
   done
   for i in "${!SYNC_PIDS[@]}"; do pids+=("${SYNC_PIDS[$i]}"); done
   MERGER_RESTART_KILL_GRACE=${MERGER_FINAL_KILL_GRACE:-10} restart_kill "${pids[@]}"
-  for i in "${!SPID[@]}"; do [[ -n ${SPID[$i]:-} ]] && ! kill -0 "${SPID[$i]}" 2>/dev/null && { wait "${SPID[$i]}" 2>/dev/null || :; SPID[$i]=""; }; done
+  # reap them (a killed child stays a zombie, which kill -0 still finds, until waited for); one that even KILL cannot end
+  # yet (uninterruptible I/O) is left to the job's end
+  local t st
+  for (( t = 0; t < 25; t++ )); do
+    n=0
+    for i in "${!SPID[@]}"; do
+      [[ -n ${SPID[$i]:-} ]] || continue
+      st=$(ps -o stat= -p "${SPID[$i]}" 2>/dev/null) || st=""
+      if [[ -z $st || $st == Z* ]]; then wait "${SPID[$i]}" 2>/dev/null || :; SPID[$i]=""; else n=$(( n + 1 )); fi
+    done
+    (( n > 0 )) || break
+    sleep 0.2
+  done
+  (( n == 0 )) || restart_log "final drain: $n stopped slot process(es) still present, not waited for"
   return 0
 }
 restart_procs() {  # $@ root pids: "pid pgid" for each live root and each of its descendants
@@ -1654,10 +1667,12 @@ request_durable_writer_stop || restart_log "merger: could not request durable wr
 wait_durable_writer || exit 1
 # 13 Dec: an unbounded wait_slots here waited 20 minutes for one worker wedged since 11:28Z (its timeout had no -k)
 # until Actions cancelled the job: no final state save, the standby took over 41 minutes after the last merge. The job
-# has 1,200 s past END (timeout-minutes 355 vs MERGER_SECONDS 20100) and a worker at most 1,230 s (timeout -k 30 1200):
-# wait for every slot until END + MERGER_FINAL_DRAIN_AFTER_END (1,020 s, leaving 180 s for the saves and the upload),
+# has 1,800 s past END (timeout-minutes 355 vs MERGER_SECONDS 19500, was 20100: 13 Dec) and a worker at most 1,230 s
+# after its timeout starts (timeout -k 30 1200, plus its preparation): wait for every slot until END +
+# MERGER_FINAL_DRAIN_AFTER_END (1,260 s; ~540 s stay for the saves, the ledger and the upload, ~380 s if the job's
+# start was read late),
 # as before, then stop what is left together; its rows stay queued (the next run's recovery sweep). Saves come after.
-final_drain $(( END + ${MERGER_FINAL_DRAIN_AFTER_END:-1020} ))
+final_drain $(( END + ${MERGER_FINAL_DRAIN_AFTER_END:-1260} ))
 printf '%s\n' "${QL[@]:$QI}" | awk 'NF' > queue.tsv; state_save
 echo stop > "$ROOT/ledger_loop.id"; kill "$LLOOP" 2>/dev/null; timeout -k 5 120 bash "$ROOT/base/tools/ledger_post.sh" once   # last lines
 wait "$LLOOP" 2>/dev/null
