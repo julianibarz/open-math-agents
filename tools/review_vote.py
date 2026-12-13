@@ -119,6 +119,7 @@ KIND_STEP = "reduction step"
 KIND_LOOPHOLE = "only exploits a loophole"
 KIND_CONFIRM = "genuinely new"
 CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f​-‏‪-‮⁦-⁩]")
+THROTTLED = re.compile(r"gitmon refuses|fail-fast|HTTP 429|\b429\b|haproxy|rate limit", re.I)
 URL = re.compile(r"https://[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[^\s<>\"'()\[\]`]*)?")
 
 
@@ -143,8 +144,17 @@ def clean(s, n):
     return s[:n].rstrip() + ("…" if len(s) > n else "")
 
 
-def get_file(path):
-    """(json, sha) of a small file on main, or ({}, None) when it does not exist."""
+def get_file(path, local=False):
+    """(json, sha) of a small file on main, or ({}, None) when it does not exist. local: read main's checkout instead
+    (sha None), for the "already recorded?" pre-checks; the commit reads the files again from main's tree (files_in).
+    13 Dec: these reads, one or two per report, drew all of the pass's 1,272 git-backend 429s."""
+    if local:
+        try:
+            with open(os.path.join(ROOT, path), encoding="utf-8") as fh:
+                data = json.load(fh)
+            return (data if isinstance(data, dict) else {}), None
+        except FileNotFoundError:
+            return {}, None
     try:
         r = api(f"repos/{REPO}/contents/{urllib.parse.quote(path)}?ref=main")
     except RuntimeError as e:
@@ -485,7 +495,7 @@ def process(issue, ids, reviewed):
     mine = lambda e: isinstance(e, dict) and str(e.get("issue", "")) in (str(num), issue_url)
     done_text = None
     if check:
-        path, (data, _) = CR_PATH, get_file(CR_PATH)
+        path, (data, _) = CR_PATH, get_file(CR_PATH, local=True)
         state = "checked"
         what = "checked by the community (statement faithful, result new), awaiting maintainer sign-off"
         if mine(data.get("checked", {}).get(pid)):
@@ -497,7 +507,7 @@ def process(issue, ids, reviewed):
             comment(num, "\n".join(lines + ["Already recorded."]))
             return
     elif KIND_SETTLED in finding and not has_proof:
-        path, (data, _) = SE_PATH, get_file(SE_PATH)
+        path, (data, _) = SE_PATH, get_file(SE_PATH, local=True)
         state = "entries"
         entry = {"reason": reason, "source": (links or [issue_url])[0], "issue": issue_url,
                  "date": entry["date"], "reporter": reporter, "confirmed_by": confirms}
@@ -509,7 +519,7 @@ def process(issue, ids, reviewed):
             return
     else:
         state = "known" if KIND_SETTLED in finding else "flagged"
-        path, (data, _) = CR_PATH, get_file(CR_PATH)
+        path, (data, _) = CR_PATH, get_file(CR_PATH, local=True)
         what = "recorded as " + ("already known" if state == "known" else "mis-stated (the proof does not solve the problem)")
         if mine(data.get(state, {}).get(pid)):
             done_text = what
@@ -691,6 +701,9 @@ def main():
                 raise
             except Exception as e:
                 print(f"#{it['number']}: error {e}")
+                if THROTTLED.search(str(e)):
+                    print("GitHub is throttling this repository: the rest waits for the next pass")
+                    break
                 continue
             if r == "pending":
                 waiting[it["number"]] = it

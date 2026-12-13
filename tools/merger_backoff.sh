@@ -30,11 +30,14 @@ github_backoff_on() {  # $1 now
   [[ $mode == use && -z $extra && $expiry =~ ^[1-9][0-9]{9}$ ]] && (( ${1:-$(date -u +%s)} < expiry ))
 }
 
-github_backoff_record() {  # $1 exit code of verdict_one.sh, $2 its log
+# 13 Dec: under git-backend throttling the failures are git ones, in the worker's git_merge.log next to its log, or a
+# worker cut by its own 1200 s timeout (exit 124): those count as failed reads too.
+GH_BACKOFF_GIT_ERRORS='durable group publication not confirmed|cannot fetch the head|live-refs-unavailable|base64: (error: )?invalid input'
+github_backoff_record() {  # $1 exit code of verdict_one.sh, $2 its log (git_merge.log beside it is read too)
   github_backoff_on || return 0
   local mark=S
   if [[ $1 != 0 ]]; then
-    grep -qE "$GH_BACKOFF_ERRORS" "$2" 2>/dev/null || return 0
+    [[ $1 == 124 ]] || grep -qE "$GH_BACKOFF_ERRORS|$GH_BACKOFF_GIT_ERRORS" "$2" "$(dirname "$2")/git_merge.log" 2>/dev/null || return 0
     mark=F
   fi
   printf '%s %s\n' "$(date -u +%s)" "$mark" >> "$ROOT/gh-health.tsv"

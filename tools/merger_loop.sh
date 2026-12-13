@@ -162,6 +162,11 @@ wait_slots() {
 # saved row of a review that never decided. Killed, the worker leaves its row (review-rows/<run>.<attempt>) and writes
 # no verdict marker (done/pr.<n>.<head>); the new version's recovery sweep (merger_turn.py recover) drops the run's
 # provisional done/ marker and queues the row again, and a checkpoint taken meanwhile saves it as queued.
+writer_receipts_recent() {  # $1 now: .github/merger-writer-receipts is "use <expiry>" with expiry > now - 86400
+  local control="$ROOT/base/.github/merger-writer-receipts" mode expiry extra
+  [[ -r $control ]] && read -r mode expiry extra < "$control" && [[ $mode == use && -z $extra && $expiry =~ ^[1-9][0-9]{9}$ ]] &&
+    (( ${1:-$(date -u +%s)} < expiry + 86400 ))
+}
 review_vote_schedule() {  # "<every s> <max s>" for tools/review_vote.py from .github/merger-review-vote; every 0 = off
   local control="$ROOT/base/.github/merger-review-vote" mode every max extra
   if [[ -r $control ]] && read -r mode every max extra < <(grep -v '^[[:space:]]*#' "$control" | grep -m1 .); then
@@ -1370,8 +1375,9 @@ slow_poll() {
     fi
     # heads listed in base/.github/merger-redo.tsv: their verdict is given again, once (tools/merger_order.sh)
     if [ -s base/.github/merger-redo.tsv ] && [ $(( NOW - LAST_REDO )) -ge 60 ]; then LAST_REDO=$NOW; release_redo_heads "$NOW"; fi
-    if (( NOW - LAST_WRITER_RECEIPTS >= 120 )) &&
-       [[ -r "$ROOT/base/.github/merger-writer-receipts" || -s "$ROOT/writer-receipt.cursor" ]]; then
+    # 13 Dec: the switch expired on 28 Nov but this recovery kept polling every 2 minutes (ls-remote timeouts under
+    # throttling): poll while the switch is live or expired less than a day ago (receipts written then are recovered)
+    if (( NOW - LAST_WRITER_RECEIPTS >= 120 )) && writer_receipts_recent "$NOW"; then
       LAST_WRITER_RECEIPTS=$NOW
       if ! timeout -k 3 45 flock -w 5 "$ROOT/writer-receipt.lock" python3 -I "$ROOT/base/tools/group_receipt.py" recover \
            "$ROOT/base" "$CREDIT_RETRY_FILE" "$ROOT/writer-receipt.cursor" >> "$ROOT/merger_out.txt"; then
