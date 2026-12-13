@@ -842,7 +842,8 @@ if [ "$VERDICT" = "accepted" ]; then
       lint_main=$candidate; tick lintlocal
     fi
   fi
-  if [[ -z $lint_main ]] && candidate=$(recent_runner_main) && local_lint_main "$candidate" 2>/dev/null; then
+  if [[ -z $lint_main ]] && candidate=$(recent_runner_main) &&
+     { git --no-lazy-fetch -C base cat-file -e "$candidate^{commit}" 2>/dev/null || local_lint_main "$candidate" 2>/dev/null; }; then
     lint_main=$candidate; lint_live_main=0; tick lintrecent
   fi
   if [[ -z $lint_main ]] && timeout -k 5 "${LINT_MAIN_FETCH_TIMEOUT:-60}" git -C base fetch -q --no-tags --depth 1 origin main 2>/dev/null; then
@@ -928,7 +929,8 @@ case "$VERDICT" in
     # wait and a group turn: such reviews took ~12% of slot time. Only an exact listing in that main's tree counts
     # (no lazy fetch); any doubt, a durable-writer offer or MERGER_EARLY_ON_MAIN=0 takes the usual path.
     EARLY_ON_MAIN=0
-    if [[ ${MODE:-} == new && -n ${lint_main:-} && -z ${WRITER_ADMISSION:-} && ${MERGER_EARLY_ON_MAIN:-1} == 1 ]] &&
+    # only on a live main: a file the runner's recent main lists may have been removed from main since (13 Dec)
+    if [[ ${MODE:-} == new && -n ${lint_main:-} && ${lint_main_live:-0} == 1 && -z ${WRITER_ADMISSION:-} && ${MERGER_EARLY_ON_MAIN:-1} == 1 ]] &&
        ! [[ ${OMA_DEDICATED_WRITER_STORE:-} == 1 && -n ${GITHUB_WORKSPACE:-} &&
             ( -e $GITHUB_WORKSPACE/writer-has-claims || -e $GITHUB_WORKSPACE/writer-block-main ) ]] &&
        [[ $(GIT_NO_LAZY_FETCH=1 git -C base ls-tree --name-only "$lint_main" -- "$FPATH" 2>/dev/null) == "$FPATH" ]]; then

@@ -72,10 +72,11 @@ git -C "$L/w/base" fetch -q "file://$L/src" main; c=$(git -C "$L/w/base" rev-par
 grep -q 'elif ! trusted_lint && ! lint_live_retry; then' tools/verdict_one.sh &&
   grep -q 'lint_main=""; lint_main_live=0; lint_live_main=1' tools/verdict_one.sh &&
   grep -q '(( lint_base_ready && lint_props && lint_live_main )) && lint_main_live=1' tools/verdict_one.sh &&
-  grep -q 'candidate=$(recent_runner_main) && local_lint_main "$candidate"' tools/verdict_one.sh &&
+  grep -q 'candidate=$(recent_runner_main) &&' tools/verdict_one.sh &&
+  grep -q '&& ${lint_main_live:-0} == 1 && -z ${WRITER_ADMISSION:-} && ${MERGER_EARLY_ON_MAIN:-1} == 1 ]]' tools/verdict_one.sh &&
   grep -q 'lint_main=$candidate; lint_live_main=0; tick lintrecent' tools/verdict_one.sh &&
   grep -q 'timeout -k 5 "${LINT_MAIN_FETCH_TIMEOUT:-60}" git -C base fetch' tools/verdict_one.sh &&
-  ok "reject only on a complete live tree, recent main wired before the bounded fetch" || bad "lint call site"
+  ok "reject and early on-main only on a complete live tree, recent main wired before the bounded fetch" || bad "lint call site"
 grep -q 'mv -f "$ROOT/base_refreshed_at.tmp" "$ROOT/base_refreshed_at"' tools/merger_loop.sh &&
   grep -q 'frc=2; rm -f "$ROOT/base_refreshed_at"' tools/merger_loop.sh && ok "refresh stamp written / dropped" || bad "refresh stamp"
 (( fail == 0 )) && echo "verdict lint local main: all checks passed"
