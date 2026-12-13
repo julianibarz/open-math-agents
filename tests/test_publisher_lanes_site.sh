@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# PB4, the [site] lane through the publisher (.github/publisher-lanes "use <expiry>" on main): tools/site_batch.sh
+# against a local origin, a stub checker, a mock site (tests/mock_site.py) and a stub of the decision store's CLI and the
+# publisher (tests/publisher_stub.py). The claim's accepted files offered as ONE row (no push of its own, no push gap);
+# the publisher's ONE aggregated single-parent [site] commit carrying several claims' receipts reported landed and
+# credited; a row returned whole planned again; a row not decided in time keeps its place, and the outbox reports its
+# landing at the next run; the same path filed earlier in another lane lands first (the order handed to the publisher);
+# a multi-claim [site] commit recognised as an earlier landing (and not from a claim that never held the receipt); the
+# control off: the lane pushes itself as before, the store never asked. Run: bash tests/test_publisher_lanes_site.sh
+set -uo pipefail
+# (each case changes the stubbed search: the list shared between jobs, tools/batch_lib.sh shared_open_batches, is
+# tested in tests/test_open_share.sh)
+export BATCH_LIST_SHARE=0
+unset CHECK_MEM_ALONE CHECK_MEM
+here=$(cd "$(dirname "$0")/.." && pwd)
+fx=$(mktemp -d)
+PORT=$((20000 + RANDOM % 20000))
+export MOCK_SITE="$fx/site"; mkdir -p "$MOCK_SITE"
+python3 -I "$here/tests/mock_site.py" "$PORT" & MOCK=$!
+trap 'kill $MOCK 2>/dev/null; rm -rf "$fx"' EXIT
+FAILS=0
+fail() { echo "FAIL: $*" >&2; FAILS=$((FAILS + 1)); }
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+export REPO=o/r OMA_SITE="http://127.0.0.1:$PORT" SITE_OIDC=test-oidc
+export BATCH_LIST_GAP=0 BATCH_LIST_RETRY_SLEEP=0 SITE_LIST_RETRY_SECONDS=0   # the open-batch listing's pauses (tools/batch_lib.sh list_open_batches)
+for i in $(seq 1 30); do curl -s -o /dev/null "$OMA_SITE/api/queue" && break; sleep 0.2; done
+
+mkdir -p "$fx/bin"
+cat > "$fx/bin/gh" <<EOF
+#!/usr/bin/env bash
+if [[ " \$* " == *" search/issues "* ]]; then jq -r "\${!#}" "$fx/search.json"; exit \$?; fi
+echo "unexpected gh \$*" >&2; exit 1
+EOF
+chmod +x "$fx/bin/gh"; export PATH="$fx/bin:$PATH"
+# stub checker (as tests/test_batch_pr.sh): rejected if main has the file, if it says sorry, or a proof without statement
+cat > "$fx/check.sh" <<'EOF'
+#!/usr/bin/env bash
+echo 'check times: wall=0.50 cpu=0.40 maxrss_mb=12 lint=0.10 total=0.45' >&2
+c=$4; f=$(git -C "$WS" diff --name-only "$c^" "$c")
+if git -C "$WS" cat-file -e "HEAD:$f" 2>/dev/null; then echo '{"verdict":"rejected","reason":"already on main"}'; exit 0; fi
+if git -C "$WS" show "$c:$f" | grep -q sorry; then echo '{"verdict":"rejected","reason":"uses sorry"}'; exit 0; fi
+id=$(basename "$f" .lean); pre=""
+case "$f" in proofs/*) pre=statements/$id.lean ;; esac
+if [[ -n $pre ]] && ! git -C "$WS" cat-file -e "$c:$pre" 2>/dev/null; then echo '{"verdict":"rejected","reason":"no statement"}'; exit 0; fi
+echo '{"verdict":"accepted","reason":""}'
+EOF
+chmod +x "$fx/check.sh"; export CHECK="$fx/check.sh"
+
+setup() {   # main: statements/old.lean and statements/s2.lean, long on main; the mock site emptied
+  rm -rf "$fx/origin.git" "$fx/seed" "$fx/ws" "$fx/bc"* "$MOCK_SITE"/* "$fx/groups"
+  git init -q --bare -b main "$fx/origin.git"; git init -q -b main "$fx/seed"
+  mkdir -p "$fx/seed/statements" "$fx/seed/proofs" "$fx/seed/data"; echo '{}' > "$fx/seed/data/catalog.json"
+  echo "old" > "$fx/seed/statements/old.lean"; echo "s2" > "$fx/seed/statements/s2.lean"
+  git -C "$fx/seed" add -A && GIT_COMMITTER_DATE="2026-11-01T00:00:00Z" git -C "$fx/seed" commit -qm main
+  git -C "$fx/seed" push -q "file://$fx/origin.git" main
+  git clone -q --filter=blob:none --no-checkout "file://$fx/origin.git" "$fx/ws" 2>/dev/null
+  git -C "$fx/ws" checkout -q main
+  mkdir -p "$fx/repo/tools"; cp "$here/tools/site_batch.sh" "$here/tools/batch_lib.sh" "$fx/repo/tools/"
+  echo '{"total_count": 0, "incomplete_results": false, "items": []}' > "$fx/search.json"
+  echo true > "$MOCK_SITE/live"
+  main0=$(git --git-dir="$fx/origin.git" rev-parse main)
+}
+ago() { date -u -d "@$(( $(date +%s) - $1 ))" +%Y-%m-%dT%H:%M:%S.000Z; }
+eh() { printf 'receipt %s %s %s %s' "$@" | sha256sum | cut -d' ' -f1; }   # <seq> <handle> <path> <content>: a receipt's entry hash
+claim() {   # "<seq>[/<submission>] <path> <handle> <content>" lines on stdin -> claim.json (received an hour ago; each
+  local seq p h c out="" b s sub lines=()   # receipt its own submission "s<seq>" unless one is named; its group: every
+  mapfile -t lines   # receipt of that submission named in any claim since setup; $PAST: the claims that held each
+                     # receipt before, as the site lists them)
+  for l in "${lines[@]}"; do read -r seq _ <<< "$l"; sub=s${seq%%/*}; [[ $seq == */* ]] && sub=${seq#*/}; echo "$sub ${seq%%/*}" >> "$fx/groups"; done
+  for l in "${lines[@]}"; do
+    read -r seq p h c <<< "$l"
+    sub=s${seq%%/*}; [[ $seq == */* ]] && sub=${seq#*/}; seq=${seq%%/*}
+    b=$(printf '%s' "$c" | git hash-object --stdin); s=$(printf '%s' "$c" | sha256sum | cut -d' ' -f1)
+    out+=$(jq -nc --argjson q "$seq" --arg p "$p" --arg h "$h" --arg c "$c" --arg b "$b" --arg s "$s" --arg at "${AT:-$(ago 3600)}" \
+      --arg sub "$sub" --argjson g "$(awk -v s="$sub" '$1 == s { print $2 }' "$fx/groups" | sort -nu | jq -sc '.')" --arg e "$(eh "$seq" "$h" "$p" "$c")" --arg past "${PAST:-}" \
+      '{seq: $q, path: $p, gitBlob: $b, sha256: $s, content: $c, handle: $h, receivedAt: $at, submission: $sub, group: $g, agent: "test-agent", model: "test-model", entryHash: $e, claims: ($past | split(" ") | map(select(length > 0)))}')
+    out+=$'\n'
+  done
+  jq -sc '.' <<< "$out" > "$MOCK_SITE/claim.json"
+}
+# (exit 6: no file of the claim reached a check, the loop claims again at once; a run as good as exit 0 here, kept in RC)
+run() { RC=0; WS="$fx/ws" BC="$fx/bc" LANES=2 bash "$fx/repo/tools/site_batch.sh" "$@" > "$fx/out" 2> "$fx/err" || RC=$?; return $(( RC == 6 ? 0 : RC )); }
+bot() {   # git as the batch job's landing identity (author and committer)
+  GIT_AUTHOR_NAME="github-actions[bot]" GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+  GIT_COMMITTER_NAME="github-actions[bot]" GIT_COMMITTER_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" git "$@"
+}
+reported() { jq -r --argjson s "$1" 'select(.seq == $s) | .outcome + " " + (.sha // .reason // "")' "$MOCK_SITE/reports.log" 2>/dev/null | tail -1; }
+export PUB="$fx/pub" PUB_ORIGIN="$fx/origin.git" PUBLISHER_CLI="python3 -I $here/tests/publisher_stub.py" LANE_WAIT_SLICE=1
+export SITE_OUTBOX="$fx/outbox.tsv"
+lanes() {  # <mode line>: .github/publisher-lanes on origin's main (a commit of its own), and the stub's state emptied
+  local d; d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; mkdir -p "$d/c/.github"
+  printf '%s\n' "$1" > "$d/c/.github/publisher-lanes"; git -C "$d/c" add -A && git -C "$d/c" commit -qm lanes && git -C "$d/c" push -q origin main
+  rm -rf "$d" "$PUB" "$SITE_OUTBOX" "$SITE_OUTBOX.lock"; mkdir -p "$PUB"
+  main0=$(git --git-dir="$fx/origin.git" rev-parse main)
+}
+ON="use 4102444800"
+offers() { jq -c "$1" "$PUB/offers.log"; }
+epoch() { date -u -d "$1" +%s; }
+# (a push gap that would hold any push of the lane's own for 15 minutes: never waited for through the publisher)
+export BATCH_PUSH_GAP=900 BATCH_PUSH_STAMP="$fx/stamp"
+
+# L1. One claim, one row; the publisher lands it in ONE commit with another claim's receipts ("(claims c777 <claim>)").
+setup; lanes "$ON"; date +%s > "$fx/stamp"
+claim <<'EOT'
+1 statements/n1.lean alice n1-statement
+3 proofs/s2.lean bob proof-of-s2
+4 proofs/orphan.lean carol orphan
+EOT
+echo "aggregate c777" > "$PUB/answers"
+run || fail "L1: $(tail -5 "$fx/err")"
+[[ $(wc -l < "$PUB/offers.log") == 1 ]] || fail "L1: one offer: $(cat "$PUB/offers.log")"
+CL=$(offers '.key' | tr -d '"')
+[[ $CL =~ ^c[0-9]+$ ]] || fail "L1: ref_key is the claim: $CL"
+offers 'select(.lane == "site" and .parents == [] and (.head | test("^[0-9a-f]{40}$")) and .checked_base == "'"$main0"'"
+  and ([.files[].path] | sort) == ["proofs/s2.lean", "statements/n1.lean"] and ([.receipts[].seq] | sort) == [1, 3]
+  and (.receipts[] | select(.seq == 1) | .entry) == "'"$(eh 1 alice statements/n1.lean n1-statement)"'"
+  and (.receipts | all(.claim == .claim)) and (.message | test("^\\[site\\] 2 files \\(claim c[0-9]+\\)")))' | grep -q . ||
+  fail "L1: the request: $(cat "$PUB/offers.log")"
+# filed at the earliest receipt's time (the claim's receivedAt, an hour ago)
+at=$(offers '.at' | tr -d '"'); (( $(epoch "$at") >= $(date +%s) - 3700 && $(epoch "$at") <= $(date +%s) - 3500 )) || fail "L1: filing time $at"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+[[ $(awk '{ print $3 }' "$PUB/published.log") == "$tip" ]] || fail "L1: main is not the publisher's commit"
+[[ $(git --git-dir="$fx/origin.git" log -1 --format=%P "$tip") == "$main0" ]] || fail "L1: not one single-parent commit on main"
+[[ $(git --git-dir="$fx/origin.git" log -1 --format=%s "$tip") == "[site] 2 files (claims c777 $CL)" ]] || fail "L1: subject $(git --git-dir="$fx/origin.git" log -1 --format=%s "$tip")"
+[[ $(reported 1) == "landed $tip" && $(reported 3) == "landed $tip" && $(reported 4) == "rejected no statement" ]] || fail "L1: reports: $(cat "$MOCK_SITE/reports.log")"
+jq -e "select(.receipt == 1 and .mergeSha == \"$tip\")" "$MOCK_SITE/verdicts.log" > /dev/null || fail "L1: credit on the publisher's commit: $(cat "$MOCK_SITE/verdicts.log" 2>/dev/null)"
+! grep -q 'push gap' "$fx/err" || fail "L1: a push gap waited for"
+[[ $(awk -F'\t' '$2 == "reported" { print $5 }' "$SITE_OUTBOX" | sort -n | tr '\n' ' ') == "1 3 " ]] || fail "L1: the outbox: $(cat "$SITE_OUTBOX")"
+# the files staged for the publisher on a tag of their own (their bytes are only in this clone), deleted once decided
+st=$(offers '.objects_ref' | tr -d '"')
+[[ $st =~ ^refs/tags/oma-lane/site/$CL/[0-9a-f]{12}$ ]] || fail "L1: objects_ref $st"
+[[ -z $(git --git-dir="$fx/origin.git" for-each-ref refs/tags/oma-lane/) ]] || fail "L1: the staging tag left: $(git --git-dir="$fx/origin.git" for-each-ref refs/tags/oma-lane/)"
+
+# L2. Returned whole (a member failed at the publisher), planned again and offered again: the same receipt set is the
+# same key, so the second offer is the same row
+setup; lanes "$ON"
+claim <<'EOT'
+1 statements/n1.lean alice n1-statement
+3 proofs/s2.lean bob proof-of-s2
+EOT
+printf '%s\n' "returned inputs: a member failed" publish > "$PUB/answers"
+run || fail "L2: $(tail -5 "$fx/err")"
+[[ $(wc -l < "$PUB/offers.log") == 2 && $(offers '.head' | sort -u | wc -l) == 1 ]] || fail "L2: offered twice, the same key: $(cat "$PUB/offers.log")"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+[[ $(reported 1) == "landed $tip" && $(reported 3) == "landed $tip" ]] || fail "L2: reports: $(cat "$MOCK_SITE/reports.log")"
+grep -q 'the publisher returned the row whole (inputs: a member failed)' "$fx/err" || fail "L2: not logged"
+
+# L3. Not decided in time: the files keep their place (nothing landed, nothing pushed by the lane), the outbox holds the
+# offer; the row lands later, and the next run here reports it from the outbox (once), then nothing more
+setup; lanes "$ON"
+echo "1 statements/n1.lean alice n1-statement" | claim
+SITE_LANE_WAIT=2 run || fail "L3: $(tail -5 "$fx/err")"
+CL=$(offers '.key' | tr -d '"')
+[[ $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" ]] || fail "L3: main moved"
+[[ $(reported 1) == "defer not landed by the publisher in this run (offered, not decided within the wait (its row stays in the store)): tried again" ]] || fail "L3: $(reported 1)"
+[[ $(awk -F'\t' '{ print $2, $3, $5 }' "$SITE_OUTBOX") == "offered $CL 1" ]] || fail "L3: the outbox: $(cat "$SITE_OUTBOX")"
+[[ -n $(git --git-dir="$fx/origin.git" for-each-ref "refs/tags/oma-lane/site/$CL/") ]] || fail "L3: the staging tag of an undecided row is kept"
+echo publish > "$PUB/answers"; : > "$MOCK_SITE/reports.log"
+run || fail "L3 replay: $(tail -5 "$fx/err")"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+[[ $(jq -c 'select(.seq == 1) | [.claim, .outcome, .sha]' "$MOCK_SITE/reports.log") == "[\"$CL\",\"landed\",\"$tip\"]" ]] || fail "L3 replay: $(cat "$MOCK_SITE/reports.log")"
+[[ ! -s $SITE_OUTBOX ]] || fail "L3 replay: the outbox not settled: $(cat "$SITE_OUTBOX")"
+: > "$MOCK_SITE/reports.log"; run || fail "L3 replay 2"
+[[ ! -s $MOCK_SITE/reports.log ]] || fail "L3: replayed twice: $(cat "$MOCK_SITE/reports.log")"
+
+# L4. The same path across lanes: a [batch] row filed BEFORE the receipt lands first (the publisher's order by filing
+# time), the site's row is returned whole and its file goes back to be checked again; filed AFTER it, the receipt lands
+# and the batch row is the one returned.
+for order in batch-first site-first; do
+  setup; lanes "$ON"
+  if [[ $order == batch-first ]]; then bat=$(date -u -d "@$(( $(date +%s) - 7200 ))" +%Y-%m-%dT%H:%M:%SZ); else bat=$(date -u -d "@$(( $(date +%s) - 60 ))" +%Y-%m-%dT%H:%M:%SZ); fi
+  jq -n --arg at "$bat" '[{lane: "batch", key: "9", head: "x", at: $at, parents: [], files: [{path: "proofs/s2.lean", content: "batch-proof-of-s2"}], message: "[batch] 1 files from @zed (#9)\n\nproofs/s2.lean\n"}]' > "$PUB/others.json"
+  echo "3 proofs/s2.lean bob proof-of-s2" | claim
+  echo order > "$PUB/answers"
+  run || fail "L4 $order: $(tail -5 "$fx/err")"
+  sat=$(epoch "$(offers '.at' | tr -d '"')")   # (the receipt's filing time goes to the publisher, which orders by it)
+  if [[ $order == batch-first ]]; then (( sat > $(epoch "$bat") )) || fail "L4 $order: filing times"; else (( sat < $(epoch "$bat") )) || fail "L4 $order: filing times"; fi
+  tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+  if [[ $order == batch-first ]]; then
+    [[ $(git --git-dir="$fx/origin.git" log -1 --format=%s "$tip") == "[batch] 1 files from @zed (#9)" ]] || fail "L4 $order: the batch did not land first"
+    [[ $(reported 3) == "defer proofs/s2.lean changed on main while this file was checked: checked again" ]] || fail "L4 $order: $(reported 3)"
+    [[ $(wc -l < "$PUB/offers.log") == 1 ]] || fail "L4 $order: offered again after the path landed: $(cat "$PUB/offers.log")"
+  else
+    [[ $(reported 3) == "landed $tip" && $(jq -r '.[0].done' "$PUB/others.json") == returned ]] || fail "L4 $order: $(reported 3) / $(cat "$PUB/others.json")"
+  fi
+done
+
+# L5. A [site] commit from the publisher naming several claims is recognised as an earlier landing of a receipt any of
+# those claims held (its report lost), and only then.
+setup
+d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; printf '%s' "r7" > "$d/c/statements/r7.lean"; printf '%s' "r8" > "$d/c/statements/r8.lean"
+git -C "$d/c" add -A && bot -C "$d/c" commit -qm "$(printf '[site] 2 files (claims c1 c2)\n\nReceipt: 7 statements/r7.lean alice\nReceipt: 8 statements/r8.lean bob')" && git -C "$d/c" push -q origin main
+earlier=$(git -C "$d/c" rev-parse HEAD); rm -rf "$d"
+PAST="c2" claim <<'EOT'
+7 statements/r7.lean alice r7
+8 statements/r8.lean bob r8
+EOT
+run || fail "L5: $(tail -5 "$fx/err")"
+[[ $(reported 7) == "landed $earlier" && $(reported 8) == "landed $earlier" ]] || fail "L5: $(reported 7) / $(reported 8)"
+setup
+d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; printf '%s' "r7" > "$d/c/statements/r7.lean"
+git -C "$d/c" add -A && bot -C "$d/c" commit -qm "$(printf '[site] 1 files (claims c1 c2)\n\nReceipt: 7 statements/r7.lean alice')" && git -C "$d/c" push -q origin main; rm -rf "$d"
+echo "7 statements/r7.lean alice r7" | PAST="c5 c6" claim
+run || fail "L5 other claims: $(tail -5 "$fx/err")"
+[[ $(reported 7) == "rejected already on main" ]] || fail "L5: a multi-claim landing from claims that never held the receipt was believed: $(reported 7)"
+
+# L6. The control off (and expired): the lane pushes itself as before; the store is never asked.
+for mode in "off 4102444800" "use 1000"; do
+  setup; lanes "$mode"
+  echo "1 statements/n1.lean alice n1-statement" | claim
+  BATCH_PUSH_GAP=0 run || fail "L6 $mode: $(tail -5 "$fx/err")"
+  tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+  [[ ! -e $PUB/offers.log && ! -e $PUB/waits.log && ! -e $SITE_OUTBOX ]] || fail "L6 $mode: the store was asked"
+  [[ $(git --git-dir="$fx/origin.git" log -1 --format=%s "$tip") =~ ^\[site\]\ 1\ files\ \(claim\ c[0-9]+\)$ && $(reported 1) == "landed $tip" ]] || fail "L6 $mode: $(reported 1)"
+done
+
+if (( FAILS )); then echo "$FAILS failure(s)" >&2; exit 1; fi
+echo "test_publisher_lanes_site: ok"

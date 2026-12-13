@@ -976,3 +976,158 @@ md_cell() {  # text safe in a table cell: no line break, pipe, backtick, mention
 alone_mem() { local m=${CHECK_MEM_ALONE:-13G}
   [[ ${CHECK_MEM:-} =~ ^([1-9][0-9]{0,14}(\.[0-9]{1,6})?[KMGT]?|[1-9][0-9]{0,2}(\.[0-9]{1,6})?%|infinity)$ ]] || { echo ""; return; }
   [[ $m =~ ^([1-9][0-9]{0,14}(\.[0-9]{1,6})?[KMGT]?|[1-9][0-9]{0,2}(\.[0-9]{1,6})?%|infinity)$ ]] || m=13G; echo "$m"; }
+
+# --- Phase B lanes (PB4): [batch] and [site] landings through the one publisher ------------------------------------------
+# .github/publisher-lanes on main: "use <expiry, epoch seconds>" turns the lanes over to the publisher until then; absent,
+# "off", "shadow", unreadable or expired: the lanes push themselves, as before (byte for byte the same path). Read from
+# the main the lane has just fetched (refs/batch/main or its sha), never from the job's own checkout: a rollback on main
+# (delete the file) reaches every running lane at its next landing.
+# publisher_lanes_on <commit of main>: 0 when the lanes go through the publisher.
+publisher_lanes_on() {
+  local line mode exp
+  [[ -n ${1:-} ]] || return 1
+  # (ls-tree first, from the trees alone: no such file costs no blob fetch in the blob-less clone)
+  [[ -n $(git -C "$WS" ls-tree "$1" -- .github/publisher-lanes 2>/dev/null) ]] || return 1
+  line=$(git -C "$WS" cat-file -p "$1:.github/publisher-lanes" 2>/dev/null | head -1) || return 1
+  read -r mode exp _ <<< "$line"
+  [[ $mode == use && $exp =~ ^[0-9]{1,12}$ ]] && (( 10#$exp > $(date +%s) ))
+}
+# The decision store's CLI (tools/writer_admission.py, track A: offer-lane and wait), or PUBLISHER_CLI (a command, for
+# tests). Its stderr goes to the lane's log.
+lane_cli() {
+  if [[ -n ${PUBLISHER_CLI:-} ]]; then $PUBLISHER_CLI "$@"
+  else python3 -I "${ROOT:-.}/tools/writer_admission.py" "$@"; fi
+}
+# lane_offer_wait <lane> <ref_key> <head> <filing_at ISO> <request.json> <seconds>: the row offered, then its decision
+# waited for, at most <seconds> (BATCH_LANE_WAIT / SITE_LANE_WAIT, 1200). Prints ONE line:
+#   merged <commit>     the publisher landed the row in <commit> (on main)
+#   returned <reason>   decided not landed (a member failed its inputs at current main, the same path filed earlier...):
+#                       the lane plans again on the new main
+#   timeout             offered, not decided in time: the row stays in the store (a later offer of the same key, or the
+#                       outbox's replay, reads its decision)
+#   refused <what>      not offered: full | closed | retry (admission closed or the store full: the lane keeps its work
+#                       and tries again later, exactly as after a refused push) | error (the CLI failed)
+# conflict (the key is in the store already with other inputs) and merged (decided already) are waited on: the row that
+# is in the store is the one that lands, and the wait reads it.
+lane_offer_wait() {
+  local lane=$1 key=$2 head=$3 at=$4 req=$5 budget=$6 d out t0 left w slice
+  [[ $budget =~ ^[0-9]{1,6}$ ]] || budget=1200; budget=$(( 10#$budget ))
+  slice=${LANE_WAIT_SLICE:-300}; [[ $slice =~ ^[1-9][0-9]{0,4}$ ]] || slice=300
+  d=$(lane_cli offer-lane "$lane" "$key" "$head" "$at" "$req" | tail -1) || d=error
+  case $d in
+    acknowledged|conflict|merged) ;;
+    full|closed|retry) echo "refused $d"; return 0 ;;
+    *) echo "refused error"; return 0 ;;
+  esac
+  t0=$(date +%s)
+  while :; do
+    left=$(( budget - ($(date +%s) - t0) ))
+    (( left > 0 )) || { echo timeout; return 0; }
+    w=$left; (( w <= slice )) || w=$slice
+    out=$(lane_cli wait "$lane" "$key" "$head" "$w" | tail -1) || out=""
+    case $out in
+      "merged "*) if [[ ${out#merged } =~ ^[0-9a-f]{40}$ ]]; then echo "$out"; return 0; fi; sleep 2 ;;
+      returned|"returned "*) echo "$out"; return 0 ;;
+      timeout) ;;
+      *) sleep 5 ;;   # (the store unreadable for a moment: asked again within the budget)
+    esac
+  done
+}
+lane_iso() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }   # epoch seconds -> the filing time the store takes
+
+# A [site] landing commit names its claim: "[site] N files (claim c...)" from a lane, "[site] N files (claims c1 c2 ...)"
+# from the publisher's ONE aggregated commit of a turn (several claims' Receipt: lines). site_subject_claims <subject>:
+# the claims it names, comma-joined, or nothing (not a landing subject).
+site_subject_claims() {
+  awk '/^\[site\] [0-9]+ files \(claims? c[0-9]+( c[0-9]+)*\)$/ { s = $0; sub(/^.*\(claims? /, "", s); sub(/\)$/, "", s); gsub(/ /, ",", s); print s }' <<< "$1"
+}
+
+# --- the site handoff's outbox (D1 <-> PG) ------------------------------------------------------------------------------
+# Every receipt a [site] lane offers to the publisher is written here BEFORE the offer, and its fate after: offered ->
+# merged <commit> | returned -> reported (the site's /api/queue acknowledged the landing) | handed (the site no longer
+# holds it under that claim: the claim that holds it now recognises the landing on main by its Receipt: line). The
+# durable, Postgres-visible copy is the offered row itself (merger_handoff.review, lane 'site', ref_key the claim, head the
+# receipt set's key, receipts with each entry hash); this file is the lane's cursor between the store and the site: a run
+# that dies, or a reply lost, between "merged" and the site's acknowledgement is replayed (outbox_replay) by the next run
+# on this runner, idempotently by (claim, entry hash): the site answers ok to the same landing sent again (same seq and
+# sha, lib/submitstore.ts report), and the store's row is one per (lane, claim, key). Never written while the lanes are
+# off. SITE_OUTBOX: the file (default <the checkout's git dir>/oma-site-outbox.tsv: kept across runs of a runner that
+# keeps its checkout); lines "<epoch>\t<state>\t<claim>\t<key>\t<seq>\t<entry>\t<path>\t<commit or ->", the last line of
+# a (claim, seq, entry) its state.
+outbox_file() {
+  local g
+  if [[ -n ${SITE_OUTBOX:-} ]]; then printf '%s\n' "$SITE_OUTBOX"; return 0; fi
+  g=$(git -C "$WS" rev-parse --absolute-git-dir 2>/dev/null) || return 1
+  printf '%s\n' "$g/oma-site-outbox.tsv"
+}
+# outbox_put <state> <claim> <key> <commit or -> ; stdin "<seq> <entry> <path>" lines. 1 when it could not be written
+# (the caller does not offer then: an offer the outbox does not hold is the one a lost reply would lose)
+outbox_put() {
+  local f st=$1 cl=$2 key=$3 c=${4:--} now seq e p
+  f=$(outbox_file) || return 1
+  now=$(date +%s)
+  {
+    flock -x 9 || return 1
+    while read -r seq e p; do
+      [[ -n $seq ]] || continue
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$now" "$st" "$cl" "$key" "$seq" "${e:--}" "${p:--}" "$c" >> "$f" || return 1
+    done
+  } 9>> "$f.lock"
+}
+outbox_latest() {  # the last line of every (claim, seq, entry), in first-seen order
+  local f; f=$(outbox_file) || return 0; [[ -s $f ]] || return 0
+  awk -F'\t' 'NF >= 8 { k = $3 "\t" $5 "\t" $6; if (!(k in last)) keys[++n] = k; last[k] = $0 } END { for (i = 1; i <= n; i++) print last[keys[i]] }' "$f"
+}
+# outbox_offered_elsewhere <claim> <entry>: the claim and key under which this receipt (its entry hash) is offered and not
+# decided yet, by another claim of this runner; nothing when none (then this claim may offer it)
+outbox_offered_elsewhere() {
+  [[ -n $2 && $2 != - ]] || return 0
+  outbox_latest | awk -F'\t' -v c="$1" -v e="$2" '$6 == e && $3 != c && $2 == "offered" { print $3, $4; exit }'
+}
+# outbox_replay [<wait seconds>]: the rows of earlier runs settled. Offered and undecided: their decision read from the
+# store (wait, a second each); merged and not acknowledged by the site: the landing reported again under its claim
+# (queue_api, the caller's: tools/site_batch.sh), acknowledged -> reported, refused for that claim -> handed. Offered rows
+# older than SITE_OUTBOX_HOURS (72) whose decision cannot be read are dropped (expired): the receipt is back in the
+# site's queue by then, and its landing, if any, is on main under its Receipt: line. The file is compacted to the rows
+# still open. Safe to run any number of times, at once in several processes (flock).
+outbox_replay() {
+  local f w=${1:-1} cl key seq e p c res st now keep ans k r ok
+  f=$(outbox_file) || return 0; [[ -s $f ]] || return 0
+  now=$(date +%s); keep=${SITE_OUTBOX_HOURS:-72}; [[ $keep =~ ^[0-9]{1,4}$ ]] || keep=72
+  # 1. offered: the store's decision, once per (claim, key)
+  while IFS=$'\t' read -r cl key; do
+    res=$(lane_cli wait site "$cl" "$key" "$w" 2>/dev/null | tail -1) || res=""
+    case $res in
+      "merged "*) c=${res#merged }; [[ $c =~ ^[0-9a-f]{40}$ ]] || continue
+        outbox_latest | awk -F'\t' -v c="$cl" -v k="$key" '$2 == "offered" && $3 == c && $4 == k { print $5, $6, $7 }' | outbox_put merged "$cl" "$key" "$c" ;;
+      returned|"returned "*)
+        outbox_latest | awk -F'\t' -v c="$cl" -v k="$key" '$2 == "offered" && $3 == c && $4 == k { print $5, $6, $7 }' | outbox_put returned "$cl" "$key" - ;;
+      *)
+        outbox_latest | awk -F'\t' -v c="$cl" -v k="$key" -v old=$(( now - 10#$keep * 3600 )) '$2 == "offered" && $3 == c && $4 == k && $1 < old { print $5, $6, $7 }' |
+          outbox_put expired "$cl" "$key" - ;;
+    esac
+  done < <(outbox_latest | awk -F'\t' '$2 == "offered" && !s[$3 "\t" $4]++ { print $3 "\t" $4 }')
+  # 2. merged: the landing reported to the site under its claim (the same report again is a no-op the site answers ok)
+  while read -r cl; do
+    r=$(outbox_latest | awk -F'\t' -v c="$cl" '$2 == "merged" && $3 == c { print $5 "\t" $8 }' |
+      jq -Rsc 'split("\n") | map(select(length > 0) | split("\t") | {seq: (.[0] | tonumber), outcome: "landed", sha: .[1]})')
+    [[ $r != "[]" ]] || continue
+    ans=$(queue_api "$(jq -nc --arg c "$cl" --argjson r "$r" '{action: "report", claim: $c, results: $r}')") || continue   # (no answer: next replay)
+    while IFS=$'\t' read -r seq key e p c; do
+      ok=$(jq -r --argjson s "$seq" '[.results[]? | select(.seq == $s) | .ok] | if length == 0 then "none" else (first | tostring) end' <<< "$ans" 2>/dev/null) || ok=none
+      case $ok in
+        true) st=reported ;;
+        false) st=handed ;;
+        *) continue ;;
+      esac
+      printf '%s %s %s\n' "$seq" "$e" "$p" | outbox_put "$st" "$cl" "$key" "$c"
+    done < <(outbox_latest | awk -F'\t' -v c="$cl" '$2 == "merged" && $3 == c { print $5 "\t" $4 "\t" $6 "\t" $7 "\t" $8 }')
+  done < <(outbox_latest | awk -F'\t' '$2 == "merged" && !s[$3]++ { print $3 }')
+  # 3. compacted: only the rows still open (offered, merged) are kept
+  {
+    flock -x 9 || return 0
+    k=$(mktemp "$f.XXXXXX") || return 0
+    awk -F'\t' 'NF >= 8 { kk = $3 "\t" $5 "\t" $6; if (!(kk in last)) keys[++n] = kk; last[kk] = $0 } END { for (i = 1; i <= n; i++) { split(last[keys[i]], a, "\t"); if (a[2] == "offered" || a[2] == "merged") print last[keys[i]] } }' "$f" > "$k" &&
+      mv -f "$k" "$f" || rm -f "$k"
+  } 9>> "$f.lock"
+}

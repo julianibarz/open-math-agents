@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""A stand-in for tools/writer_admission.py's lane commands (offer-lane, wait: track A's CLI, PHASEB-RECONCILE.md) and
+for the one publisher behind them (track B), for testing the [batch] and [site] lanes (tools/batch_pr.sh,
+tools/site_batch.sh under .github/publisher-lanes). Run as PUBLISHER_CLI="python3 -I tests/publisher_stub.py".
+
+State in the directory $PUB:
+  offer_answer   what offer-lane prints (default acknowledged); offers.log: every offer (its request, lane, key, head, at)
+  rows.json      the rows offered, by "<lane> <key> <head>"; others.json: rows of other lanes seeded by a test
+                 ([{lane, key, head, at, files: [{path, content}], message}]) for the cross-lane order
+  answers        what each wait does, one line per wait, consumed in order (no line left: timeout):
+                   publish            the publisher lands the row now (on origin's main as it is): a [batch] row as a
+                                      two-parent commit (main, the batch head), a [site] row as ONE single-parent commit
+                   aggregate c1 c2    a [site] row landed in one commit with other claims' (subject "(claims c1 c2 <its own>)")
+                   check              each file re-validated at current main: one already there returns the row whole
+                   intrude <p> <c>    another writer lands <p> (content <c>) first, then as check
+                   order              same-path order across lanes by filing time: rows (this one and others.json) filed
+                                      earlier for one of its paths land first, and this row is returned; else it lands
+                   anything else      printed as it is (merged <sha>, returned <reason>, timeout, garbage)
+  waits.log      every wait; published.log: "<lane> <key> <commit>" for every row the stub landed
+Needs WS (the lane's checkout: its objects) and PUB_ORIGIN (the bare origin)."""
+import json, os, subprocess, sys
+
+P = os.environ["PUB"]
+WS = os.environ.get("WS", "")
+ORIGIN = os.environ.get("PUB_ORIGIN", "")
+BOT = {"GIT_AUTHOR_NAME": "github-actions[bot]", "GIT_AUTHOR_EMAIL": "41898282+github-actions[bot]@users.noreply.github.com",
+       "GIT_COMMITTER_NAME": "github-actions[bot]", "GIT_COMMITTER_EMAIL": "41898282+github-actions[bot]@users.noreply.github.com"}
+
+
+def path(name): return os.path.join(P, name)
+def read(name, default=""):
+    try:
+        with open(path(name), encoding="utf-8") as f: return f.read()
+    except FileNotFoundError: return default
+def append(name, line):
+    with open(path(name), "a", encoding="utf-8") as f: f.write(line + "\n")
+def rows():
+    return json.loads(read("rows.json", "{}"))
+
+
+def git(*a, inp=None, env=None):
+    e = dict(os.environ, **(env or {}))
+    return subprocess.run(["git", "-C", WS, *a], check=True, capture_output=True, text=True, input=inp, env=e).stdout.strip()
+
+
+def main_now():
+    git("fetch", "-q", "--no-tags", "origin", "+refs/heads/main:refs/pub/main")
+    return git("rev-parse", "refs/pub/main")
+
+
+def on_main(base, p):
+    return subprocess.run(["git", "-C", WS, "cat-file", "-e", f"{base}:{p}"], capture_output=True).returncode == 0
+
+
+def publish(row, claims=None):
+    base = main_now()
+    idx = path("index")
+    env = {"GIT_INDEX_FILE": idx}
+    if os.path.exists(idx): os.remove(idx)
+    git("read-tree", base, env=env)
+    for f in row["files"]:
+        blob = f.get("blob") or git("hash-object", "-w", "--stdin", inp=f["content"])
+        git("update-index", "--add", "--cacheinfo", f"{f.get('mode', '100644')},{blob},{f['path']}", env=env)
+    tree = git("write-tree", env=env)
+    if row["lane"] == "site":
+        cl = (claims or []) + [row["key_claim"]]
+        subject = f"[site] {len(row['files'])} files (claim {cl[0]})" if len(cl) == 1 else f"[site] {len(row['files'])} files (claims {' '.join(cl)})"
+        body = [l for l in row["message"].splitlines() if l.startswith(("Receipt: ", "Submitted-by: "))]
+        msg = subject + "\n\n" + "\n".join(body) + "\n"
+        c = git("commit-tree", tree, "-p", base, "-m", msg, env=BOT)
+    else:
+        c = git("commit-tree", tree, "-p", base, *sum((["-p", p] for p in row["parents"]), []), "-m", row["message"], env=BOT)
+    git("push", "-q", "origin", f"{c}:refs/heads/main")
+    append("published.log", f"{row['lane']} {row['key']} {c}")
+    return c
+
+
+def mark_returned(lane, key, head):
+    rs = rows(); rs[f"{lane} {key} {head}"]["returned"] = True
+    with open(path("rows.json"), "w", encoding="utf-8") as f: json.dump(rs, f)
+
+
+def main():
+    cmd, a = sys.argv[1], sys.argv[2:]
+    if cmd == "offer-lane":
+        lane, key, head, at, req = a
+        r = json.load(open(req, encoding="utf-8"))
+        r.update(lane=lane, key=key, head=head, at=at, key_claim=key)
+        append("offers.log", json.dumps(r))
+        ans = read("offer_answer").strip() or "acknowledged"
+        if ans in ("acknowledged", "conflict", "merged"):
+            # (the first offer of a key stands, as the store's unique key; a row returned is replaced by a new offer)
+            rs = rows(); k = f"{lane} {key} {head}"
+            if k not in rs or rs[k].get("returned"): rs[k] = r
+            with open(path("rows.json"), "w", encoding="utf-8") as f: json.dump(rs, f)
+        print(ans)
+        return
+    if cmd == "wait":
+        lane, key, head, _t = a
+        append("waits.log", f"{lane} {key} {head}")
+        lines = read("answers").splitlines()
+        ans = lines[0] if lines else ""
+        with open(path("answers"), "w", encoding="utf-8") as f: f.write("".join(l + "\n" for l in lines[1:]))
+        row = rows().get(f"{lane} {key} {head}")
+        if ans == "publish":
+            print("merged " + publish(row)); return
+        if ans.startswith("aggregate"):
+            print("merged " + publish(row, ans.split()[1:])); return
+        if ans.startswith("intrude "):   # another writer's commit lands <path> first, then the row is checked as "check"
+            _, p, content = ans.split(" ", 2)
+            publish({"lane": "pr", "key": "intruder", "parents": [], "files": [{"path": p, "content": content}], "message": f"{p} (#99)"})
+            ans = "check"
+        if ans == "check":
+            base = main_now()
+            bad = [f["path"] for f in row["files"] if on_main(base, f["path"])]
+            if bad: mark_returned(lane, key, head); print(f"returned inputs: {bad[0]} is on main")
+            else: print("merged " + publish(row))
+            return
+        if ans == "order":
+            others = json.loads(read("others.json", "[]"))
+            mine = {f["path"] for f in row["files"]}
+            earlier = [o for o in others if o["at"] < row["at"] and mine & {f["path"] for f in o["files"]} and not o.get("done")]
+            if earlier:
+                for o in sorted(earlier, key=lambda o: o["at"]):
+                    publish(o); o["done"] = True
+                with open(path("others.json"), "w", encoding="utf-8") as f: json.dump(others, f)
+                mark_returned(lane, key, head)
+                print(f"returned filed later than {earlier[0]['lane']} {earlier[0]['key']} on {sorted(mine & {f['path'] for f in earlier[0]['files']})[0]}")
+                return
+            print("merged " + publish(row))
+            later = [o for o in others if mine & {f["path"] for f in o["files"]} and not o.get("done")]
+            for o in later: o["done"] = "returned"
+            with open(path("others.json"), "w", encoding="utf-8") as f: json.dump(others, f)
+            return
+        if ans.startswith("returned"): mark_returned(lane, key, head)
+        if not ans:   # (the real wait blocks up to its timeout: a second here)
+            import time; time.sleep(min(float(_t), 1.0))
+        print(ans or "timeout")
+        return
+    sys.exit(f"publisher stub: unknown command {cmd}")
+
+
+if __name__ == "__main__":
+    main()

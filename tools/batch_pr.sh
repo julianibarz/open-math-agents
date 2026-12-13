@@ -249,7 +249,7 @@ case "${1:-}" in
   --land-group)  # batches the loop checked (their saved state in $BC.<n>) land in ONE push: each one's commit (the head
                  # as second parent, as alone) on top of the one before; then each is credited and reported as alone
     shift; (( $# )) || exit 0
-    members=(); merged=0; attempts=0; gap_waits=0; yield_waits=0; land_yield_t0=0; nothing=0; plan_base=""; tip=""; plans=0; lost=0
+    members=(); merged=0; attempts=0; gap_waits=0; yield_waits=0; land_yield_t0=0; nothing=0; plan_base=""; tip=""; plans=0; lost=0; lanes=0
     tried=()   # (each push tried: its tip; its members and records kept in $BC.tried.<k>: a push whose answer was lost is
                # found on main later, and what it pushed is what is credited, whatever was planned since)
     chainf="$BC.group.paths"
@@ -263,6 +263,8 @@ case "${1:-}" in
       attempts=$(( attempts + 1 ))
       merger_t0=$(date +%s); git -C "$WS" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" || { sleep 5; continue; }
       live=$(git -C "$WS" rev-parse refs/batch/main)
+      # (.github/publisher-lanes on main, at the first look: every member goes to the publisher as its own row, below)
+      if (( attempts == 1 )) && publisher_lanes_on "$live"; then lanes=1; break; fi
       # a push GitHub took without answering: that attempt's chain is on main already
       late=0; group_took_late "$live" || late=$?
       (( late == 0 )) && { merged=1; break; }
@@ -319,6 +321,26 @@ case "${1:-}" in
         sleep $(( 5 + 5 * (attempts % 4) ))   # GitHub failing: a little longer
       fi
     done
+    # Through the publisher (.github/publisher-lanes): no chain, no push. Each member is planned on main and offered as
+    # its own [batch] row (BATCH_LANE_ONE, at once, in parallel), and waits for its own decision; the publisher orders
+    # members filing the same path by their filing time (the later one fails its inputs and is returned whole, then
+    # planned again on the new main without that path: the retry path). A member it merged lands as one landed in the
+    # group's push; one not merged is left open (PUSH_FAILED), or closed/moved/nothing-left as its run found.
+    if (( lanes )); then
+      echo "$(date -u +%H:%M:%S) publisher lanes: ${#@} batches offered, each as its own row" >&2
+      for n in "$@"; do
+        rm -f "$BC.$n.lane.out"
+        ( o=$(BATCH_LANE_ONE=1 BC="$BC.$n" bash "$0" "$n" 2> "$BC.$n.lane.log") || o=none; printf '%s\n' "$o" > "$BC.$n.lane.out" ) &
+      done
+      wait
+      members=(); nothing=1
+      for n in "$@"; do
+        cat "$BC.$n.lane.log" >&2 2>/dev/null
+        c=$(tail -1 "$BC.$n.lane.out" 2>/dev/null)
+        [[ $c =~ ^[0-9a-f]{40}$ ]] && members+=("$n:$c")
+      done
+      (( ${#members[@]} )) && merged=1
+    fi
     # (a last look for a push whose answer was lost, after the last attempt)
     if (( ! merged && ! lost && ${#tried[@]} )) && git -C "$WS" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main"; then
       late=0; group_took_late "$(git -C "$WS" rev-parse refs/batch/main)" || late=$?
@@ -372,8 +394,10 @@ die() { log "$1"; exit "${2:-1}"; }
 SUB_RE="^(proofs|reductions|statements)/[A-Za-z0-9_.'-]+\.lean$"
 # In the loop a batch is checked and its state saved (BATCH_DEFER: exit 10), planned onto its group's chain
 # (BATCH_LAND_ONE="<main> <parent> <paths file>": prints its commit), then credited and reported (BATCH_RESUME).
-DEFER=${BATCH_DEFER:-0}; LAND_ONE=${BATCH_LAND_ONE:-}; RESUME=${BATCH_RESUME:-0}
-SAVED=0; [[ -z $LAND_ONE && $RESUME == 0 ]] || SAVED=1
+# Under .github/publisher-lanes (tools/batch_lib.sh publisher_lanes_on) a group's member is offered to the publisher as
+# its own row instead (BATCH_LANE_ONE=1: prints the commit the publisher merged it in, or none).
+DEFER=${BATCH_DEFER:-0}; LAND_ONE=${BATCH_LAND_ONE:-}; RESUME=${BATCH_RESUME:-0}; LANE_ONE=${BATCH_LANE_ONE:-0}
+SAVED=0; [[ -z $LAND_ONE && $RESUME == 0 && $LANE_ONE == 0 ]] || SAVED=1
 # (no batch is checked without Lean here: refused before anything is read, reported or commented)
 (( ! NOLOCAL || SAVED || CREDIT_ONLY == 1 )) || die "#$PR: $nolocal_msg: nothing checked" 9
 
@@ -706,6 +730,49 @@ batch_commit() {  # $1 parent: the commit of the landed files on it, the pull re
   "${G[@]}" -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
     commit-tree "$tree" -p "$1" -p "$HEAD_SHA" -m "$msg"
 }
+# --- through the publisher (.github/publisher-lanes "use <expiry>" on main; PB4) ---------------------------------------
+# The landing commit is planned and built as below (plan_landing, batch_commit: on main as fetched, the pull request's
+# head as second parent), then offered as ONE row of the decision store (tools/writer_admission.py offer-lane: lane
+# batch, ref_key the pull request, head its checked head, filed when it was opened; request: the accepted files in phase
+# order, parents [head], checked_base, and the commit and message as built here) and its decision waited for
+# (BATCH_LANE_WAIT, 1200 s). merged <commit>: MERGED is that commit, and the comment, credit and holds below run
+# unchanged on it. returned (a member failed the publisher's inputs at current main: the row comes back whole): planned
+# again on the new main, BATCH_LANE_OFFERS (3) offers at most; then, or on a timeout or a refused offer, left open as
+# after a refused push (PUSH_FAILED), tried again later. No push gap, no merger's turn: the publisher is the only writer.
+lane_request() {  # $1 the main it was planned on, $2 the commit built there -> $BC/lane.request.json
+  local i msg
+  msg=$("${G[@]}" log -1 --format=%B "$2") || return 1
+  for i in "${LANDED[@]}"; do jq -nc --arg p "${PATHS[$i]}" --arg b "${BLOB[$i]}" '{path: $p, blob: $b, mode: "100644"}'; done |
+    jq -sc --arg h "$HEAD_SHA" --arg base "$1" --arg c "$2" --arg m "$msg" --argjson pr "$PR" --arg a "$AUTHOR" \
+      '{files: ., receipts: [], parents: [$h], checked_base: $base, commit: $c, message: $m, pr: $pr, author: $a, objects_ref: "refs/pull/\($pr)/head"}' > "$BC/lane.request.json"
+}
+lane_land() {  # sets MERGED, or HEAD_MOVED / NOTHING_LEFT (the caller sets PUSH_FAILED when none of them is set)
+  local tries=0 max=${BATCH_LANE_OFFERS:-3} res at hs live c
+  [[ $max =~ ^[1-9][0-9]?$ ]] || max=3
+  at=$(jq -r '.created_at // empty' "$BC/pr.json" 2>/dev/null)   # (filed: when the pull request was opened)
+  if [[ -n $at ]]; then at=$(date -u -d "$at" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || at=""; fi
+  [[ -n $at ]] || at=$(lane_iso "$(date +%s)")
+  while (( tries < 10#$max )); do
+    tries=$(( tries + 1 ))
+    head_still_checked; hs=$?
+    (( hs == 0 )) || return 0   # (closed or moved: HEAD_MOVED; unreadable: left open)
+    "${G[@]}" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" || { sleep 5; continue; }
+    live=$("${G[@]}" rev-parse refs/batch/main)
+    plan_landing "$live"
+    if (( FLAGS_UNKNOWN )); then FLAGS_UNKNOWN=0; log "the review flags could not be read: again"; sleep 5; continue; fi
+    (( ${#LANDED[@]} )) || { NOTHING_LEFT=1; return 0; }
+    c=$(batch_commit "$live") || die "cannot commit the batch"
+    lane_request "$live" "$c" || die "cannot write the publisher's request"
+    log "#$PR: ${#LANDED[@]} files offered to the publisher (lane batch, planned on ${live:0:12})"
+    res=$(lane_offer_wait batch "$PR" "$HEAD_SHA" "$at" "$BC/lane.request.json" "${BATCH_LANE_WAIT:-1200}")
+    case $res in
+      "merged "*) MERGED=${res#merged }; log "#$PR: merged by the publisher in $MERGED"; return 0 ;;
+      returned*) log "#$PR: returned whole by the publisher (${res#returned }): planned again on main" ;;
+      timeout) log "#$PR: offered, not merged within ${BATCH_LANE_WAIT:-1200}s: left open (its row stays in the store)"; return 0 ;;
+      *) log "#$PR: the publisher took no row (${res#refused }): left open, tried again later"; return 0 ;;
+    esac
+  done
+}
 if (( DEFER && accepted_any && ! DRY_RUN && ! CREDIT_ONLY && ! SAVED )); then
   declare -p PATHS STATUS KIND VERDICT REASON BLOB N TOO_MANY START HEAD_SHA AUTHOR TITLE MB > "$BC/state.sh" || die "cannot save the checks"
   log "#$PR checked: it lands with the loop's next group"
@@ -730,10 +797,18 @@ if [[ -n $LAND_ONE ]]; then   # one member of a group: its commit on the chain s
   echo "${C:-none}"
   exit 0
 fi
+if (( LANE_ONE )); then   # one member of a group, through the publisher: its own row (--land-group under publisher-lanes)
+  rm -f "$BC/land.try.sh"
+  lane_land
+  { declare -p VERDICT REASON LANDED NEWPRE; printf 'NOTHING_LEFT=%s\nHEAD_MOVED=%s\n' "$NOTHING_LEFT" "$HEAD_MOVED"; } > "$BC/land.try.sh"
+  echo "${MERGED:-none}"
+  exit 0
+fi
 if (( RESUME )); then source "$BC/land.sh" || die "no landing record for #$PR"; fi
 if (( accepted_any && ! DRY_RUN && ! CREDIT_ONLY && ! SAVED )); then
   head_still_checked; hs=$?
   land_yield_t0=0   # (this landing's own cap on the merger's turn: tools/batch_lib.sh land_yield_capped)
+  lanes_seen=0; LANES_USE=0
   for (( try = 1; try <= 20 && hs == 0; try++ )); do
     if (( try == 11 )); then head_still_checked || break; fi
     # The head again before every attempt, through git (fast here, unlike the API): a pull request updated meanwhile
@@ -743,6 +818,8 @@ if (( accepted_any && ! DRY_RUN && ! CREDIT_ONLY && ! SAVED )); then
     if [[ $cur != "$HEAD_SHA" ]]; then HEAD_MOVED=1; break; fi
     merger_t0=$(date +%s); "${G[@]}" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" || { sleep 5; continue; }
     LIVE=$("${G[@]}" rev-parse refs/batch/main)
+    # (.github/publisher-lanes on main: the publisher lands it, lane_land below; read once, at the first look at main)
+    if (( ! lanes_seen )); then lanes_seen=1; if publisher_lanes_on "$LIVE"; then LANES_USE=1; break; fi; fi
     # --loop: landings at least BATCH_PUSH_GAP apart, across jobs too (main's last batch commit), checked again before
     # every attempt (a waiting attempt is not counted)
     # the merger's turn (tools/batch_lib.sh merger_yield_for): waits of their own, in slices, not counted as tries
@@ -776,6 +853,7 @@ if (( accepted_any && ! DRY_RUN && ! CREDIT_ONLY && ! SAVED )); then
       sleep $(( 5 + 5 * (try % 4) ))   # GitHub failing: a little longer
     fi
   done
+  if (( LANES_USE )); then lane_land; fi
   # Not merged for a reason outside the files (GitHub unreadable, push refused): left open for a retry.
   [[ -n $MERGED || $HEAD_MOVED == 1 || $NOTHING_LEFT == 1 ]] || PUSH_FAILED=1
   [[ -z $MERGED || -z ${BATCH_PUSH_STAMP:-} ]] || date +%s > "$BATCH_PUSH_STAMP"
