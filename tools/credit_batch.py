@@ -11,7 +11,8 @@ import sys
 
 FINAL = frozenset(("unknown_problem", "unknown_step", "unknown_target", "bad_reduction",
                    "too_many_reductions", "not_a_single_new_file", "not_a_proof", "hyps_out_of_range", "bad_request"))
-MAX_ITEMS = 500
+# Keep lib/creditbatch.ts MAX_CREDIT_BATCH_ITEMS in sync (subrequest budget in CHANGES.md).
+MAX_ITEMS = 30
 
 
 def state(status, body):
@@ -40,19 +41,49 @@ def post(items):
     payload = json.dumps({"oidc": token(), "items": items}).encode()
     site = os.environ.get("OMA_SITE", "https://lefttosolve.com").rstrip("/")
     seconds = 15 if len(items) == 1 else min(420, 60 + len(items))
-    result = subprocess.run(["curl", "-fsS", "-m", str(seconds), "-X", "POST", site + "/api/verdict/batch",
-                             "-H", "Content-Type: application/json", "--data-binary", "@-"],
+    # Keep HTTP error bodies: batch_disabled is the only envelope authorizing a single-call fallback.
+    result = subprocess.run(["curl", "-sS", "-m", str(seconds), "-X", "POST", site + "/api/verdict/batch",
+                             "-H", "Content-Type: application/json", "--data-binary", "@-",
+                             "--write-out", "\n%{http_code}"],
                             input=payload, capture_output=True, check=True, timeout=seconds + 5)
-    return json.loads(result.stdout)
+    raw, status = result.stdout.rsplit(b"\n", 1)
+    response = json.loads(raw)
+    if int(status) != 200 and not (int(status) == 503 and response.get("error") == "batch_disabled"
+                                  and "results" not in response):
+        raise ValueError("unconfirmed batch HTTP response")
+    return response
 
 
-def submit(entries, send=post):
+def post_single(item):
+    payload = json.dumps({**item, "oidc": token()}).encode()
+    site = os.environ.get("OMA_SITE", "https://lefttosolve.com").rstrip("/")
+    result = subprocess.run(["curl", "-sS", "-m", "15", "-X", "POST", site + "/api/verdict",
+                             "-H", "Content-Type: application/json", "--data-binary", "@-",
+                             "--write-out", "\n%{http_code}"], input=payload, capture_output=True,
+                            check=True, timeout=20)
+    body, status = result.stdout.rsplit(b"\n", 1)
+    return int(status), json.loads(body)
+
+
+def submit(entries, send=post, single=post_single):
     answers = []
+    disabled = False
     for start in range(0, len(entries), MAX_ITEMS):
         chunk = entries[start:start + MAX_ITEMS]
         indexed = {}
         try:
-            response = send([{k: v for k, v in entry["item"].items() if k != "oidc"} for entry in chunk])
+            response = ({"error": "batch_disabled"} if disabled else
+                        send([{k: v for k, v in entry["item"].items() if k != "oidc"} for entry in chunk]))
+            if response.get("error") == "batch_disabled" and "results" not in response:
+                disabled = True
+                rows = []
+                for index, entry in enumerate(chunk):
+                    try:
+                        status, body = single(entry["item"])
+                        rows.append({"index": index, "status": status, "body": body})
+                    except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
+                        pass  # An unacknowledged single remains owed too.
+                response = {"results": rows}
             rows = response.get("results")
             if not isinstance(rows, list):
                 raise ValueError("missing results")

@@ -14,9 +14,12 @@ returns jsonb language plpgsql security definer set search_path = public, pg_tem
 declare
   item jsonb; a jsonb; fn text; k text; answer jsonb; results jsonb := '[]'::jsonb;
 begin
-  if p_secret is null or not exists (
-    select 1 from oma_private.config where key = 'api_secret' and value = p_secret and length(value) >= 32
-  ) then raise exception 'unauthorized' using errcode = '42501'; end if;
+  -- Same acceptance predicate as oma_api after 006_rotation and 008_hashed_secret.
+  if p_secret is null or not (
+    exists(select 1 from oma_private.config where key in ('api_secret', 'api_secret_next') and value = p_secret and length(value) >= 32)
+    or exists(select 1 from oma_private.config where key = 'api_secret_sha256' and length(p_secret) >= 32
+              and value = encode(sha256(convert_to(p_secret, 'UTF8')), 'hex'))
+  ) then raise exception 'forbidden' using errcode = '42501'; end if;
   if jsonb_typeof(p_items) is distinct from 'array' then raise exception 'items must be an array'; end if;
   if jsonb_array_length(p_items) not between 1 and 500 then raise exception 'expected 1-500 items'; end if;
   for item in select value from jsonb_array_elements(p_items) loop

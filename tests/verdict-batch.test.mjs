@@ -11,7 +11,7 @@ const stubs = {
   '@/lib/desk': `export const json=(b,status=200)=>Response.json(b,{status});
     export const guarded=f=>async r=>{try{return await f(r)}catch{return json({error:"desk_unavailable"},503)}};`,
   '@/lib/catalog': 'export const getProblem=id=>globalThis.fixture.problems[id];',
-  '@/lib/stepinfo': 'export const reductionFile=async()=>({ok:true});',
+  '@/lib/stepinfo': 'export const reductionFile=async()=>globalThis.fixture.reductionFile ?? ({ok:true});',
   '@/lib/db': `import {stageCredit} from '@/lib/creditbatch';
     export const deskOnline=true;
     const write=async(fn,args)=>{ if (!stageCredit(fn,args)) throw Error('unstaged write'); return {ok:true}; };
@@ -37,7 +37,8 @@ registerHooks({
   load(u,c,next) {return u.startsWith('stub:')?{format:'module',source:stubs[u.slice(5)],shortCircuit:true}:next(u,c)},
 });
 const {POST}=await import('../app/api/verdict/batch/route.ts');
-const {creditBatch,stageCredit}=await import('../lib/creditbatch.ts');
+const {POST:single}=await import('../app/api/verdict/route.ts');
+const {creditBatch,stageCredit,MAX_CREDIT_BATCH_ITEMS}=await import('../lib/creditbatch.ts');
 const {gitBlobSha}=await import('../lib/mergedsource.ts');
 const pair=await crypto.subtle.generateKey({name:'RSASSA-PKCS1-v1_5',modulusLength:2048,
   publicExponent:new Uint8Array([1,0,1]),hash:'SHA-256'},true,['sign','verify']);
@@ -57,6 +58,7 @@ async function token(overrides={}) {
 }
 const oidc=await token();
 function reset() {
+  process.env.OMA_CREDIT_BATCH='1';
   const stored=new Map(), calls=[];
   globalThis.fixture={problems:{A:{id:'A',kind:'open',difficulty:5},U:{id:'U',kind:'unformalized',difficulty:5}},steps:[],receipts:{},calls,stored,
     commit:async writes=>{calls.push(writes);return writes.map(w=>{const key=JSON.stringify(w);stored.set(key,w);return {status:200,body:{ok:true}}})}};
@@ -70,7 +72,8 @@ async function send(items,auth=oidc) {
 }
 test('batch bounds, malformed bodies and authentication reject before writes',async()=>{
   reset();
-  for (const items of [null,[],Array(501).fill(base)]) assert.equal((await send(items)).status,400);
+  assert.equal(MAX_CREDIT_BATCH_ITEMS,30);
+  for (const items of [null,[],Array(31).fill(base),Array(500).fill(base)]) assert.equal((await send(items)).status,400);
   const bad=await POST(new Request('https://example.test/api/verdict/batch',{method:'POST',body:'{'}));
   assert.equal(bad.status,400);
   for(const auth of ['', 'forged',await token({aud:'other'}),await token({ref:'refs/heads/fork'}),
@@ -78,13 +81,50 @@ test('batch bounds, malformed bodies and authentication reject before writes',as
     assert.equal((await send([base],auth)).status,401);
   assert.equal(fixture.calls.length,0);
 });
-test('500 items use one store batch, ordered results, duplicate replay keeps one credit',async()=>{
+test('30 items use one store batch, ordered results, duplicate replay keeps one credit',async()=>{
   reset();
-  const r=await send(Array(500).fill(base));
-  assert.equal(r.results.length,500);assert.equal(fixture.calls.length,1);assert.equal(fixture.calls[0].length,500);
+  const r=await send(Array(30).fill(base));
+  assert.equal(r.results.length,30);assert.equal(fixture.calls.length,1);assert.equal(fixture.calls[0].length,30);
   r.results.forEach((x,i)=>assert.deepEqual(x,{index:i,status:200,body:{ok:true}}));
   assert.equal(fixture.stored.size,1);
   await send([base]);assert.equal(fixture.stored.size,1);assert.equal(jwksReads,1);
+});
+test('batch is default off, before body parsing, authentication, reads or writes; explicit 1 enables it',async()=>{
+  reset();const before=jwksReads;
+  for (const flag of [undefined,'0','true','']) {
+    if (flag===undefined) delete process.env.OMA_CREDIT_BATCH; else process.env.OMA_CREDIT_BATCH=flag;
+    const r=await POST({json:()=>{throw Error('disabled route parsed a body')}});
+    assert.equal(r.status,503);assert.deepEqual(await r.json(),{error:'batch_disabled'});
+  }
+  assert.equal(jwksReads,before);assert.equal(fixture.calls.length,0);
+  process.env.OMA_CREDIT_BATCH='1';assert.equal((await send([base])).results[0].body.ok,true);
+});
+test('co-staged parent and child proof/reduction stay retryable even when raw main returns 404',async()=>{
+  const source='namespace OMA.R_A_R1\ndef H1 : Prop := True\ndef H2 : Prop := True\nend OMA.R_A_R1';
+  const parent={...base,files:[{filename:'reductions/A.R1.lean',status:'added'}],source,sourceBlob:await gitBlobSha(source)};
+  for (const file of ['proofs/A.R1.H1.lean','reductions/A.R1.H1.R1.lean']) {
+    for (const parentFirst of [true,false]) {
+      reset();fixture.reductionFile={ok:false,missing:true};
+      const child={...parent,files:[{filename:file,status:'added'}],pr:2,url:'https://github.com/o/r/pull/2'};
+      // The unchanged single route exhibits the terminal refusal on this database snapshot.
+      delete process.env.OMA_CREDIT_BATCH;
+      const singleResponse=await single(new Request('https://example.test/api/verdict',
+        {method:'POST',body:JSON.stringify({...child,oidc})}));
+      assert.equal((await singleResponse.json()).error,file.startsWith('proofs/')?'unknown_step':'unknown_target');
+      process.env.OMA_CREDIT_BATCH='1';
+      fixture.commit=async writes=>{fixture.calls.push(writes);fixture.steps=[{id:'A.R1.H1',points:5}];
+        return writes.map(()=>({status:200,body:{ok:true}}))};
+      const results=(await send(parentFirst?[parent,child]:[child,parent])).results;
+      assert.deepEqual(results[parentFirst?1:0].body.error,'step_not_registered_yet');
+      assert.equal(results[parentFirst?1:0].status,503);
+      assert.equal(results[parentFirst?0:1].body.ok,true);
+      assert.equal(fixture.calls[0].length,1);
+      assert.equal((await send([child])).results[0].body.ok,true);
+      // A lost/failed parent commit must not make its child terminal either.
+      fixture.steps=[];fixture.commit=async()=>{throw Error('parent commit unavailable')};
+      assert.ok((await send([parent,child])).results.every(r=>r.status===503));
+    }
+  }
 });
 test('mixed valid items and single-route refusals retain their individual results',async()=>{
   reset();

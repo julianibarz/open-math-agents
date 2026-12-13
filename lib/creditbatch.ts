@@ -1,5 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
+// Keep tools/credit_batch.py in sync. Conservative budget: 21/item + 14 shared = 644 calls;
+// includes Cache API/D1 initialization headroom. See CHANGES.md for the count.
+export const MAX_CREDIT_BATCH_ITEMS = 30;
+
 /** Request-local staging. The single route still validates every item; no staged success is sent to a caller. */
 export type CreditWrite = { fn: string; args: Record<string, unknown> };
 export type CreditResult = { status: number; body: Record<string, unknown> };
@@ -56,6 +60,12 @@ export async function creditBatch(
   }
   return prepared.map(({ result, writes }, index) => {
     if (writes.length > 1) result = { status: 503, body: { error: "invalid_credit_plan" } };
+    // Preparation only saw the pre-commit database. A missing step/target may be defined by another
+    // item (including a parent whose own preparation/commit failed). Never discard the child's credit
+    // on that snapshot, even when raw GitHub returned 404. Revalidate on a later request, without
+    // extra reads or unbounded dependency rounds in this request. The single route is unchanged.
+    if (result.body.error === "unknown_step" || result.body.error === "unknown_target")
+      result = { status: 503, body: { ...result.body, error: "step_not_registered_yet" } };
     return { index, ...result };
   });
 }

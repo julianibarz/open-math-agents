@@ -18,7 +18,7 @@ batch = module("credit_batch")
 retry = module("credit_retries")
 
 class Transport(unittest.TestCase):
-    def test_10400_rows_chunked_500_and_correlated_by_index(self):
+    def test_10400_rows_chunked_30_and_correlated_by_index(self):
         sizes = []
         def send(items):
             sizes.append(len(items))
@@ -26,7 +26,7 @@ class Transport(unittest.TestCase):
             return {"results": [{"index": i, "status": 200, "body": {"ok": True}}
                                 for i in reversed(range(len(items)))]}
         results = batch.submit([{"id": str(i), "item": {"pr": i, "oidc": "discard"}} for i in range(10400)], send)
-        self.assertEqual(sizes, [500] * 20 + [400])
+        self.assertEqual(sizes, [30] * 346 + [20])
         self.assertEqual([r["id"] for r in results], list(map(str, range(10400))))
         self.assertTrue(all(r["state"] == "ok" for r in results))
 
@@ -48,6 +48,33 @@ class Transport(unittest.TestCase):
             self.assertEqual(batch.submit(entries)[0]["state"], "owed")
         self.assertEqual(batch.submit(entries, lambda _: {"results": [{"index": 0, "status": 200, "body": {"ok": True}}]})[0]["state"], "ok")
 
+    def test_disabled_batch_falls_back_to_singles_but_ambiguous_failures_do_not(self):
+        entries = [{"id": str(i), "item": {"pr": i}} for i in range(31)]
+        send = mock.Mock(return_value={"error": "batch_disabled"})
+        single = mock.Mock(return_value=(200, {"ok": True}))
+        results = batch.submit(entries, send, single)
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual(single.call_count, 31)
+        self.assertTrue(all(r["state"] == "ok" for r in results))
+        for response in ({"error": "desk_unavailable"}, {}, {"error": "batch_disabled", "results": []}):
+            single.reset_mock()
+            results = batch.submit(entries, lambda _: response, single)
+            single.assert_not_called()
+            self.assertTrue(all(r["state"] == "owed" for r in results))
+        single.side_effect = [(200, {"ok": True}), OSError(), (409, {"error": "unknown_problem"})]
+        self.assertEqual([r["state"] for r in batch.submit(entries[:3], send, single)], ["ok", "owed", "refused"])
+
+    def test_disabled_http_body_is_kept_and_single_fallback_carries_auth_and_status(self):
+        with mock.patch.object(batch, "token", return_value="trusted"), mock.patch.object(batch.subprocess, "run") as curl:
+            curl.return_value.stdout = b'{"error":"batch_disabled"}\n503'
+            self.assertEqual(batch.post([{"pr": 1}]), {"error": "batch_disabled"})
+            self.assertNotIn("-fsS", curl.call_args.args[0])
+            curl.return_value.stdout = b'{"results":[{"index":0,"status":200,"body":{"ok":true}}]}\n500'
+            self.assertEqual(batch.submit([{"id": "1", "item": {"pr": 1}}])[0]["state"], "owed")
+            curl.return_value.stdout = b'{"error":"unknown_problem"}\n409'
+            self.assertEqual(batch.post_single({"pr": 1, "oidc": "untrusted"}), (409, {"error": "unknown_problem"}))
+            self.assertEqual(json.loads(curl.call_args.kwargs["input"]), {"pr": 1, "oidc": "trusted"})
+
     def test_retry_bulk_keeps_exact_refusals_and_journals_only_individual_answers(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); work = root / "work"; work.mkdir()
@@ -59,7 +86,8 @@ class Transport(unittest.TestCase):
                     data = [json.loads(line) for line in Path(args[3]).read_text().splitlines()]
                     self.assertEqual(len(data), 4)
                     with Path(args[4]).open("w") as out:
-                        for item, state in zip(data, ["ok", "refused", "owed", "refused"]):
+                        for item in data:
+                            state = {1: "ok", 2: "refused", 3: "owed", 4: "refused"}[item["item"]["pr"]]
                             print(json.dumps({"id": item["id"], "state": state}), file=out)
                 else:
                     env = kw["env"]
@@ -70,7 +98,7 @@ class Transport(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 0, stdout=b'{"prepared":true}')
             with mock.patch.dict(os.environ, {"OMA_CREDIT_BATCH": "1", "CREDIT_RETRY_FILE": str(inbox)}), \
                     mock.patch.object(retry.subprocess, "run", side_effect=run):
-                retry.retry_bulk(root, work, waiting)
+                retry.retry(root, waiting)
                 self.assertEqual(set(retry.pending(root)), {b"3", record})
             self.assertEqual((root / "credit_attempts.log").read_bytes().count(b"try "), 4)
 
@@ -82,9 +110,10 @@ class Transport(unittest.TestCase):
                     raise KeyboardInterrupt()
                 Path(kw["env"]["CREDIT_PREPARE"]).write_text('{"pr":1}')
                 return subprocess.CompletedProcess(args, 0, stdout=b'{"prepared":true}')
-            with mock.patch.object(retry.subprocess, "run", side_effect=run):
+            with mock.patch.dict(os.environ, OMA_CREDIT_BATCH="1"), \
+                    mock.patch.object(retry.subprocess, "run", side_effect=run):
                 with self.assertRaises(KeyboardInterrupt):
-                    retry.retry_bulk(root, work, {b"1": 0})
+                    retry.retry(root, {b"1": 0})
             self.assertEqual((root / "credit_attempts.log").read_bytes(), b"try 1\n")
 
     def test_retry_flushes_progress_before_a_later_group_is_interrupted(self):
@@ -101,11 +130,12 @@ class Transport(unittest.TestCase):
                 else:
                     Path(kw["env"]["CREDIT_PREPARE"]).write_text(json.dumps({"pr": int(args[2])}))
                 return subprocess.CompletedProcess(args, 0, stdout=b'{"prepared":true}')
-            with mock.patch.object(retry.subprocess, "run", side_effect=run):
+            with mock.patch.dict(os.environ, OMA_CREDIT_BATCH="1"), \
+                    mock.patch.object(retry.subprocess, "run", side_effect=run):
                 with self.assertRaises(KeyboardInterrupt):
-                    retry.retry_bulk(root, work, {str(i).encode(): 0 for i in range(1, 101)})
-            self.assertEqual(batches, [50, 50])
-            self.assertEqual((root / "credit_attempts.log").read_bytes().count(b"done "), 50)
+                    retry.retry(root, {str(i).encode(): 0 for i in range(1, 101)})
+            self.assertEqual(batches, [10, 10])
+            self.assertEqual((root / "credit_attempts.log").read_bytes().count(b"done "), 10)
 
 
 class ShellIntegration(unittest.TestCase):
@@ -127,8 +157,16 @@ with open(os.environ['CALLS'],'a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')
 if any(x.endswith('/api/verdict/batch') for x in sys.argv):
     body=json.load(sys.stdin)
     assert body['oidc']=='fixture-token'
-    print(json.dumps({'results':[{'index':i,'status':200,'body':{'ok':True}} for i in range(len(body['items']))]}))
-else: print('{"ok":true}')
+    if os.environ.get('BATCH_DISABLED') == '1':
+        print('{"error":"batch_disabled"}'); print('503', end='')
+    else:
+        print(json.dumps({'results':[{'index':i,'status':200,'body':{'ok':True}} for i in range(len(body['items']))]}))
+        print('200', end='')
+else:
+    if '--write-out' in sys.argv:
+        assert json.load(sys.stdin)['oidc']=='fixture-token'
+    print('{"ok":true}')
+    if '--write-out' in sys.argv: print('200', end='')
 '''); (bindir / "curl").chmod(0o755)
         self.pr = self.root / "pr.json"
         self.pr.write_text(json.dumps({"number": 7, "merged": True, "base": {"ref": "main"}, "user": {"login": "a"},
@@ -171,6 +209,13 @@ credit_flush
 '''
         self.shell(script)
         self.assertEqual(len((self.root / "calls").read_text().splitlines()), 1)
+
+    def test_opted_in_shell_uses_single_when_server_batch_switch_is_off(self):
+        self.shell(f'bash "{ROOT}/tools/credit.sh" 7', {**self.env, "BATCH_DISABLED": "1"})
+        calls = [json.loads(line) for line in (self.root / "calls").read_text().splitlines()]
+        self.assertEqual(len(calls), 2)
+        self.assertIn("https://fixture.invalid/api/verdict/batch", calls[0])
+        self.assertIn("https://fixture.invalid/api/verdict", calls[1])
 
     def test_site_loop_preserves_held_and_sends_due_receipts_together(self):
         source = (ROOT / "tools/site_batch.sh").read_text()
