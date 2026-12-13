@@ -1,0 +1,99 @@
+"""Opt-in verdict batch transport. JSONL input: {id, item}; output: {id, status, body, state}.
+
+Only a valid indexed item answer can acknowledge credit. Transport/envelope errors,
+missing indexes and malformed answers remain owed. No third-party dependencies.
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+FINAL = frozenset(("unknown_problem", "unknown_step", "unknown_target", "bad_reduction",
+                   "too_many_reductions", "not_a_single_new_file", "not_a_proof", "hyps_out_of_range", "bad_request"))
+MAX_ITEMS = 500
+
+
+def state(status, body):
+    if 200 <= status < 300 and body.get("ok") is True:
+        return "ok"
+    if status < 500 and status not in (401, 403, 408, 429) and body.get("error") in FINAL:
+        return "refused"
+    return "owed"
+
+
+def token():
+    existing = os.environ.get("CREDIT_BATCH_OIDC") or os.environ.get("SITE_OIDC")
+    if existing:
+        return existing
+    url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL")
+    if not url:
+        return ""
+    result = subprocess.run(["curl", "-fsS", "-m", "30", "-H",
+                             "Authorization: bearer " + os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", ""),
+                             url + "&audience=lefttosolve.com"], capture_output=True, check=True, timeout=35)
+    return json.loads(result.stdout).get("value", "")
+
+
+def post(items):
+    # A new token for every HTTP chunk; a long drain must not reuse an expired Actions token.
+    payload = json.dumps({"oidc": token(), "items": items}).encode()
+    site = os.environ.get("OMA_SITE", "https://lefttosolve.com").rstrip("/")
+    seconds = 15 if len(items) == 1 else min(420, 60 + len(items))
+    result = subprocess.run(["curl", "-fsS", "-m", str(seconds), "-X", "POST", site + "/api/verdict/batch",
+                             "-H", "Content-Type: application/json", "--data-binary", "@-"],
+                            input=payload, capture_output=True, check=True, timeout=seconds + 5)
+    return json.loads(result.stdout)
+
+
+def submit(entries, send=post):
+    answers = []
+    for start in range(0, len(entries), MAX_ITEMS):
+        chunk = entries[start:start + MAX_ITEMS]
+        indexed = {}
+        try:
+            response = send([{k: v for k, v in entry["item"].items() if k != "oidc"} for entry in chunk])
+            rows = response.get("results")
+            if not isinstance(rows, list):
+                raise ValueError("missing results")
+            seen = set()
+            for row in rows:
+                if not isinstance(row, dict):
+                    raise ValueError("invalid result")
+                index = row.get("index")
+                if type(index) is not int or not 0 <= index < len(chunk) or index in seen:
+                    raise ValueError("invalid or duplicate index")
+                seen.add(index)
+                status, body = row.get("status"), row.get("body")
+                if type(status) is not int or not 200 <= status <= 599 or not isinstance(body, dict):
+                    continue
+                indexed[index] = (status, body)
+        except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
+            indexed = {}
+        for index, entry in enumerate(chunk):
+            status, body = indexed.get(index, (503, {"error": "batch_unconfirmed"}))
+            answers.append({"id": entry["id"], "status": status, "body": body, "state": state(status, body)})
+    return answers
+
+
+def main():
+    if os.environ.get("OMA_CREDIT_BATCH") != "1":
+        raise SystemExit("batch credit requires OMA_CREDIT_BATCH=1")
+    mode = sys.argv[1]
+    if mode == "single":
+        answers = submit([{"id": "0", "item": json.loads(Path(sys.argv[2]).read_text())}])
+        print(json.dumps(answers[0]["body"], separators=(",", ":")))
+        return int(answers[0]["state"] == "owed")
+    if mode != "send":
+        raise SystemExit("expected send INPUT.jsonl OUTPUT.jsonl or single PAYLOAD.json")
+    entries = [json.loads(line) for line in Path(sys.argv[2]).read_text().splitlines() if line.strip()]
+    # Flush each confirmed chunk to disk. An interrupted later chunk cannot erase earlier answers.
+    with Path(sys.argv[3]).open("w") as output:
+        for start in range(0, len(entries), MAX_ITEMS):
+            for result in submit(entries[start:start + MAX_ITEMS]):
+                print(json.dumps(result, separators=(",", ":")), file=output, flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

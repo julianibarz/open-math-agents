@@ -1,0 +1,238 @@
+"""Offline batch transport, retry journal and shell integration tests (curl/gh are stubs)."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+def module(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / f"tools/{name}.py")
+    loaded = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loaded)
+    return loaded
+batch = module("credit_batch")
+retry = module("credit_retries")
+
+class Transport(unittest.TestCase):
+    def test_10400_rows_chunked_500_and_correlated_by_index(self):
+        sizes = []
+        def send(items):
+            sizes.append(len(items))
+            self.assertTrue(all("oidc" not in item for item in items))
+            return {"results": [{"index": i, "status": 200, "body": {"ok": True}}
+                                for i in reversed(range(len(items)))]}
+        results = batch.submit([{"id": str(i), "item": {"pr": i, "oidc": "discard"}} for i in range(10400)], send)
+        self.assertEqual(sizes, [500] * 20 + [400])
+        self.assertEqual([r["id"] for r in results], list(map(str, range(10400))))
+        self.assertTrue(all(r["state"] == "ok" for r in results))
+
+    def test_partial_malformed_and_envelope_answers_never_confirm(self):
+        entries = [{"id": str(i), "item": {"pr": i}} for i in range(3)]
+        rows = [{"index": 0, "status": 200, "body": {"ok": True}},
+                {"index": 2, "status": 409, "body": {"error": "unknown_problem"}}]
+        self.assertEqual([r["state"] for r in batch.submit(entries, lambda _: {"results": rows})], ["ok", "owed", "refused"])
+        for response in ({"error": "bad_request"}, {"ok": True}, {"results": rows + [rows[0]]},
+                         {"results": [{"index": -1}]}, {"results": [{"index": True}]}):
+            self.assertTrue(all(r["state"] == "owed" for r in batch.submit(entries, lambda _: response)))
+        for status, body in [(401, {"error": "bad_request"}), (503, {"ok": True}),
+                             (409, {"error": "step_not_registered_yet"}), (429, {"error": "bad_request"})]:
+            self.assertEqual(batch.state(status, body), "owed")
+
+    def test_lost_response_is_safe_to_replay(self):
+        entries = [{"id": "a", "item": {"pr": 1}}]
+        with mock.patch.object(batch, "token", return_value="test"), mock.patch.object(batch.subprocess, "run", side_effect=OSError()):
+            self.assertEqual(batch.submit(entries)[0]["state"], "owed")
+        self.assertEqual(batch.submit(entries, lambda _: {"results": [{"index": 0, "status": 200, "body": {"ok": True}}]})[0]["state"], "ok")
+
+    def test_retry_bulk_keeps_exact_refusals_and_journals_only_individual_answers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); work = root / "work"; work.mkdir()
+            record = b"4 " + b"a" * 40 + b" " + b"b" * 40
+            inbox = root / "credit_retry.txt"; inbox.write_bytes(b"1\n2\n3\n" + record + b"\n")
+            waiting = {r: 0 for r in [b"1", b"2", b"3", record]}
+            def run(args, **kw):
+                if args[2] == "--batch":
+                    data = [json.loads(line) for line in Path(args[3]).read_text().splitlines()]
+                    self.assertEqual(len(data), 4)
+                    with Path(args[4]).open("w") as out:
+                        for item, state in zip(data, ["ok", "refused", "owed", "refused"]):
+                            print(json.dumps({"id": item["id"], "state": state}), file=out)
+                else:
+                    env = kw["env"]
+                    if args[2] == b"4":
+                        self.assertEqual(env["CREDIT_EXPECT_HEAD"], "a" * 40)
+                        self.assertEqual(env["CREDIT_EXPECT_MERGE"], "b" * 40)
+                    Path(env["CREDIT_PREPARE"]).write_text(json.dumps({"pr": int(args[2])}))
+                return subprocess.CompletedProcess(args, 0, stdout=b'{"prepared":true}')
+            with mock.patch.dict(os.environ, {"OMA_CREDIT_BATCH": "1", "CREDIT_RETRY_FILE": str(inbox)}), \
+                    mock.patch.object(retry.subprocess, "run", side_effect=run):
+                retry.retry_bulk(root, work, waiting)
+                self.assertEqual(set(retry.pending(root)), {b"3", record})
+            self.assertEqual((root / "credit_attempts.log").read_bytes().count(b"try "), 4)
+
+    def test_interrupted_bulk_never_marks_preparation_done(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); work = root / "work"; work.mkdir()
+            def run(args, **kw):
+                if args[2] == "--batch":
+                    raise KeyboardInterrupt()
+                Path(kw["env"]["CREDIT_PREPARE"]).write_text('{"pr":1}')
+                return subprocess.CompletedProcess(args, 0, stdout=b'{"prepared":true}')
+            with mock.patch.object(retry.subprocess, "run", side_effect=run):
+                with self.assertRaises(KeyboardInterrupt):
+                    retry.retry_bulk(root, work, {b"1": 0})
+            self.assertEqual((root / "credit_attempts.log").read_bytes(), b"try 1\n")
+
+    def test_retry_flushes_progress_before_a_later_group_is_interrupted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); work = root / "work"; work.mkdir()
+            batches = []
+            def run(args, **kw):
+                if args[2] == "--batch":
+                    items = [json.loads(line) for line in Path(args[3]).read_text().splitlines()]
+                    batches.append(len(items))
+                    if len(batches) == 2:
+                        raise KeyboardInterrupt()
+                    Path(args[4]).write_text("".join(json.dumps({"id": item["id"], "state": "ok"}) + "\n" for item in items))
+                else:
+                    Path(kw["env"]["CREDIT_PREPARE"]).write_text(json.dumps({"pr": int(args[2])}))
+                return subprocess.CompletedProcess(args, 0, stdout=b'{"prepared":true}')
+            with mock.patch.object(retry.subprocess, "run", side_effect=run):
+                with self.assertRaises(KeyboardInterrupt):
+                    retry.retry_bulk(root, work, {str(i).encode(): 0 for i in range(1, 101)})
+            self.assertEqual(batches, [50, 50])
+            self.assertEqual((root / "credit_attempts.log").read_bytes().count(b"done "), 50)
+
+
+class ShellIntegration(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name); bindir = self.root / "bin"; bindir.mkdir()
+        self.env = {**os.environ, "PATH": str(bindir) + ":" + os.environ["PATH"],
+                    "OMA_CREDIT_BATCH": "1", "SITE_OIDC": "fixture-token", "REPO": "o/r",
+                    "OMA_SITE": "https://fixture.invalid", "CALLS": str(self.root / "calls"),
+                    "CREDIT_RETRY_FILE": os.devnull, "MERGE_SHA": "a" * 40,
+                    "ACTIONS_ID_TOKEN_REQUEST_URL": "", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "",
+                    "CREDIT_BATCH_OIDC": "fixture-token", "LEDGER_FILE": "", "CREDIT_PREPARE": "",
+                    "CREDIT_EXPECT_HEAD": "", "CREDIT_EXPECT_MERGE": ""}
+        for name in ("gh", "git"):
+            (bindir / name).write_text('#!/bin/sh\nexit 1\n'); (bindir / name).chmod(0o755)
+        (bindir / "curl").write_text('''#!/usr/bin/env python3
+import json,os,sys
+with open(os.environ['CALLS'],'a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')
+if any(x.endswith('/api/verdict/batch') for x in sys.argv):
+    body=json.load(sys.stdin)
+    assert body['oidc']=='fixture-token'
+    print(json.dumps({'results':[{'index':i,'status':200,'body':{'ok':True}} for i in range(len(body['items']))]}))
+else: print('{"ok":true}')
+'''); (bindir / "curl").chmod(0o755)
+        self.pr = self.root / "pr.json"
+        self.pr.write_text(json.dumps({"number": 7, "merged": True, "base": {"ref": "main"}, "user": {"login": "a"},
+                                      "html_url": "https://github.com/o/r/pull/7"}))
+        self.files = self.root / "files.json"
+        self.files.write_text('[{"filename":"proofs/A.lean","status":"modified"}]')
+        self.env.update(CREDIT_PR=str(self.pr), CREDIT_FILES=str(self.files))
+
+    def shell(self, script, env=None):
+        r = subprocess.run(["bash", "-c", script], cwd=self.root, env=env or self.env, text=True, capture_output=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        return r.stdout
+
+    def test_credit_shell_prepares_without_sending_and_default_stays_single(self):
+        prepare = self.root / "prepared.json"
+        env = {**self.env, "CREDIT_PREPARE": str(prepare)}
+        self.shell(f'bash "{ROOT}/tools/credit.sh" 7', env)
+        self.assertTrue(prepare.exists()); self.assertFalse((self.root / "calls").exists())
+        self.shell(f'bash "{ROOT}/tools/credit.sh" 7', {**self.env, "OMA_CREDIT_BATCH": "0"})
+        calls = [json.loads(line) for line in (self.root / "calls").read_text().splitlines()]
+        self.assertIn("https://fixture.invalid/api/verdict", calls[0])
+        self.shell(f'bash "{ROOT}/tools/credit.sh" 7')
+        self.assertIn('/api/verdict/batch', (self.root / "calls").read_text())
+
+    def test_batch_pr_loop_collects_multiple_files_before_one_send(self):
+        source = (ROOT / "tools/batch_pr.sh").read_text()
+        functions = source[source.index('declare -a CREDIT=()'):source.index('if (( CREDIT_ONLY )); then', source.index('declare -a CREDIT=()'))]
+        script = f'''set -e
+BC="{self.root}"
+WS="{ROOT}"
+PR=7
+STATUS=(M M)
+PATHS=(proofs/A.lean proofs/B.lean)
+{functions}
+credit_file 0 "$MERGE_SHA"
+credit_file 1 "$MERGE_SHA"
+[[ ! -f "$CALLS" ]]
+credit_flush
+[[ ${{CREDIT[0]}} == ok && ${{CREDIT[1]}} == ok ]]
+'''
+        self.shell(script)
+        self.assertEqual(len((self.root / "calls").read_text().splitlines()), 1)
+
+    def test_site_loop_preserves_held_and_sends_due_receipts_together(self):
+        source = (ROOT / "tools/site_batch.sh").read_text()
+        begin = source.index('[[ ${OMA_CREDIT_BATCH:-0} != 1 ]] || : > "$BC/credit-batch.jsonl"')
+        functions = source[begin:source.index('credit_json() {', begin)]
+        script = f'''set -e
+BC="{self.root}"
+ROOT="{ROOT}"
+SITE="$OMA_SITE"
+G=(git)
+held_due() {{ return 1; }}
+token() {{ echo fixture-token; }}
+{functions}
+printf '8 %s\\n' "$(credit_one 8 proofs/A.lean "$MERGE_SHA" modified)" > "$BC/credits"
+printf '9 %s\\n' "$(credit_one 9 proofs/B.lean "$MERGE_SHA" modified)" >> "$BC/credits"
+echo '10 held 9999999999' >> "$BC/credits"
+[[ ! -f "$CALLS" ]]
+credit_flush
+cat "$BC/credits"
+'''
+        # The actual site script uses set -uo (held_due intentionally returns 1).
+        output = self.shell(script.replace('set -e\n', 'set -uo pipefail\n'))
+        self.assertEqual(output, "8 ok\n9 ok\n10 held 9999999999\n")
+        self.assertEqual(len((self.root / "calls").read_text().splitlines()), 1)
+
+    def test_stale_success_cannot_acknowledge_a_new_batch_when_sender_fails(self):
+        source = (ROOT / "tools/batch_pr.sh").read_text()
+        begin = source.index('declare -a CREDIT=()')
+        functions = source[begin:source.index('if (( CREDIT_ONLY )); then', begin)]
+        script = f'''set -e
+BC="{self.root}"
+WS="{ROOT}"
+PR=7
+STATUS=(M)
+PATHS=(proofs/A.lean)
+{functions}
+credit_file 0 "$MERGE_SHA"
+echo '{{"id":"0","body":{{"ok":true}},"state":"ok"}}' > "$BC/credit-results.jsonl"
+WS="$BC/missing"
+credit_flush
+[[ ${{CREDIT[0]}} == "no answer" ]]
+'''
+        self.shell(script)
+        self.assertFalse((self.root / "calls").exists())
+        source = (ROOT / "tools/site_batch.sh").read_text()
+        begin = source.index('[[ ${OMA_CREDIT_BATCH:-0} != 1 ]]')
+        functions = source[begin:source.index('credit_json() {', begin)]
+        script = f'''set -uo pipefail
+BC="{self.root}"
+ROOT="$BC/missing"
+SITE="$OMA_SITE"
+G=(git)
+held_due() {{ return 1; }}
+token() {{ echo fixture-token; }}
+{functions}
+printf '8 %s\\n' "$(credit_one 8 proofs/A.lean "$MERGE_SHA" modified)" > "$BC/credits"
+echo '{{"id":"8","body":{{"ok":true}},"state":"ok"}}' > "$BC/credit-results.jsonl"
+credit_flush
+cat "$BC/credits"
+'''
+        self.assertEqual(self.shell(script), "8 owed\n")
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import tempfile
 
 # Failed tries carried over a hand-over: "COUNT RECORD" lines, written by `snapshot TRIES_OUT` into the merger-state
 # checkpoint and restored next to the inbox by state_load (tools/merger_loop.sh). Without them every new runner
@@ -161,6 +162,8 @@ def credit_acknowledged(result):
 def retry(root, waiting):
     work = root / "credit_retry_work"
     work.mkdir(exist_ok=True)
+    if os.environ.get("OMA_CREDIT_BATCH") == "1":
+        return retry_bulk(root, work, waiting)
     limit = batch_limit(root)
     # Reserve a small share of the ordinary budget to recover new atomic
     # receipts even when older, one-number retries have their own backlog.
@@ -247,6 +250,70 @@ def attempt(root, work, limit, exact, numbers, outcomes):
                     print(f"credit retries: {attempts} attempted, {confirmations} acknowledged, "
                           f"{len(inputs)}/{len(chunk)} batched inputs in this group", file=log)
     return attempts
+
+
+def retry_bulk(root, work, waiting):
+    """At most 500 records per pass, preserving exact receipts and the interruption-safe journal."""
+    tool = root / "base/tools/credit.sh"
+    outcomes = {}
+    with tempfile.TemporaryDirectory(prefix="batch-", dir=work) as temp, \
+            (root / "credit_attempts.log").open("ab", buffering=0) as journal:
+        directory = Path(temp)
+        entries, records_by_id = [], {}
+        last_flush = time.monotonic()
+
+        def flush():
+            nonlocal last_flush
+            if not entries:
+                return
+            source, output = directory / "items.jsonl", directory / "results.jsonl"
+            source.write_text("".join(json.dumps(entry) + "\n" for entry in entries))
+            output.write_text("")
+            subprocess.run(["bash", tool, "--batch", source, output], cwd=directory,
+                           env={**os.environ, "CREDIT_RETRY_FILE": os.devnull}, check=False)
+            for line in records(output):
+                answer = json.loads(line)
+                pair = records_by_id.pop(answer.get("id"), None)
+                if pair is None:
+                    continue
+                record, exact = pair
+                status = answer.get("state", "owed")
+                outcomes[status] = outcomes.get(status, 0) + 1
+                if status == "ok" or (status == "refused" and not exact):
+                    journal.write(b"done " + record + b"\n")
+            entries.clear()
+            records_by_id.clear()
+            last_flush = time.monotonic()
+
+        try:
+            for index, record in enumerate(list(waiting)[:500]):
+                fields = receipt(record)
+                number = fields[0] if fields else record
+                item_dir = directory / str(index)
+                item_dir.mkdir()
+                payload = item_dir / "payload.json"
+                env = {**os.environ, "CREDIT_RETRY_FILE": os.devnull, "CREDIT_PREPARE": str(payload)}
+                if fields:
+                    env.update(CREDIT_EXPECT_HEAD=fields[1].decode(), CREDIT_EXPECT_MERGE=fields[2].decode())
+                journal.write(b"try " + record + b"\n")
+                result = subprocess.run(["bash", tool, number], cwd=item_dir, env=env,
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                if result.returncode == 0 and payload.exists():
+                    entries.append({"id": str(index), "item": json.loads(payload.read_text())})
+                    records_by_id[str(index)] = (record, bool(fields))
+                else:
+                    kind = outcome(result, False, bool(fields))
+                    outcomes[kind] = outcomes.get(kind, 0) + 1
+                    if result.returncode == 0 and not fields:
+                        journal.write(b"done " + record + b"\n")
+                # merger_loop.sh gives this worker 300 seconds. Commit useful progress while preparing,
+                # instead of collecting 500 REST reads and losing the whole pass at its outer deadline.
+                if len(entries) >= 50 or time.monotonic() - last_flush >= 30:
+                    flush()
+            flush()
+        finally:
+            with (root / "merger_out.txt").open("a") as log:
+                print(f"credit retry batch: {len(waiting)} waiting: {outcomes}", file=log)
 
 
 def main():
