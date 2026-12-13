@@ -34,6 +34,10 @@ fi
 [[ "$PR" =~ ^[0-9]+$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "bad arguments"
 [[ "$MODE" = new || "$MODE" = replace ]] || fail "bad mode"
 printf '%s' "$FPATH" | grep -Eq "^(proofs|reductions|statements)/[A-Za-z0-9_.'-]+\.lean$" || fail "bad path"
+# PB3 (.github/merger-publisher use, tools/merger_spacing.sh merger_publisher_use): tools/writer_publish.py is the only
+# writer to main. Nothing here pushes, leads a group or merges alone; exit 3 lets the caller offer its decision instead.
+publisher_owns_main() { declare -F merger_publisher_use >/dev/null && merger_publisher_use; }
+publisher_owns_main && fail "publisher owns main" 3
 # the head may not have moved since the check
 # The optional narrow advertisement still reads the live remote. Only a complete
 # positive reply can replace ls-remote. Shadow mode always uses the ordinary read.
@@ -166,6 +170,7 @@ landed_in_main() {  # 0 landed, 1 not (a main past MAIN without the tip in its l
 # The one-by-one merge (v1), used when the group commit hands a request back.
 merge_alone() {
   local TRY C OUT MAIN CHANGES TREE RES PRC
+  publisher_owns_main && fail "publisher owns main" 3
   for TRY in 1 2 3 4 5 6 7 8 9 10; do
     flock -w 1200 8 || fail "main locked"
     writer_pacing_ready || fail "writer cooldown" 3
@@ -993,6 +998,11 @@ lead() {
   for (( TRY=1; TRY<=10; TRY++ )); do
     read_group prune
     [ "${#REQS[@]}" -gt 0 ] || return 0
+    # The group leader is inert while the sole publisher owns main: every waiting request goes back (DEFER, exit 3).
+    if publisher_owns_main; then
+      finish_group DEFER
+      return 0
+    fi
     if [[ ${OMA_WRITER_SPACING:-} == 1 ]]; then
       if [[ -e $GITHUB_WORKSPACE/writer-block-main ]]; then
         finish_group DEFER
