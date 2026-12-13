@@ -422,6 +422,12 @@ export interface SubmitStore extends Partial<MainIndexReader> {
    * reservation is no longer this request's.
    */
   commit(sub: SubmissionRow, nonce: string, receipts: Receipt[], limits: CommitLimits, blobs: Blob[], hold: Hold): Promise<"ok" | "conflict" | "replay" | "quota" | "lost">;
+  /**
+   * (a store that keeps bodies outside its database, lib/submitstore.ts with SUBMIT_BLOB_MODE dual or r2) writes the
+   * submission's bodies there, once, before the commit and its retries: false when they could not be written and the
+   * submission must be refused (nothing received). commit never writes a body putBodies wrote.
+   */
+  putBodies?(blobs: Blob[]): Promise<boolean>;
 }
 export type CommitLimits = { sinceHour: string; sinceDay: string; perHour: number; perDay: number };
 /** A request's reservation: its submission id, and a token of this request alone. */
@@ -731,6 +737,9 @@ async function receipt(
     sinceHour: new Date(now.getTime() - 3600_000).toISOString(), sinceDay: new Date(now.getTime() - 86_400_000).toISOString(),
     perHour: L.submissionsPerHour, perDay: L.filesPerDay,
   };
+  // the bodies outside the database (R2), once for the request, never again in the attempts below (each attempt is a D1
+  // transaction; the bodies do not change between them): at most one write per file (lib/submitblobs.ts R2_PUTS_MAX)
+  if (store.putBodies && !(await store.putBodies(blobs))) return fail(503, "busy", "the receipt log is busy; send again (nothing was received)");
   for (let attempt = 0; attempt < 6; attempt++) {
     const firsts = await store.firstReceipts(m.files.map((f) => ({ sha256: f.sha256, path: f.path })), { handle: m.handle, live: mode === "live" });
     const rejected: SubmissionRow["rejected"] = [];

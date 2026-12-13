@@ -6,7 +6,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { BlobBodies, BlobUnavailableError, EMPTY_SHA256, blobKey, parseBlobMode, inD1 } from "../lib/submitblobs.ts";
+import { BlobBodies, BlobUnavailableError, EMPTY_SHA256, R2_PUTS_MAX, blobKey, parseBlobMode, inD1 } from "../lib/submitblobs.ts";
 import { D1SubmitStore, RESERVE_META_BYTES } from "../lib/submitstore.ts";
 import { INTAKE_DEFAULTS, LIMITS, intakeLimits } from "../lib/submitcore.ts";
 import { backfill, blobKey as scriptKey, EMPTY_SHA256 as scriptEmpty } from "../scripts/backfill_sub_blobs.mjs";
@@ -161,15 +161,17 @@ test("the store, r2 mode: bodies to R2 only, D1 keeps metadata; claims and credi
   assert.deepEqual(Object.fromEntries(got.map((f) => [f.path, f.content])), { "proofs/old.lean": pOld, "proofs/new.lean": pNew, "statements/new.lean": sNew });
   // the credit's read too
   assert.equal((await s.receiptForCredit(receipts[0].seq)).content, pNew);
-  // the retried claim, after the R2 object went bad: never served, the claim answers an error (503 at the route)
+  // the retried claim, after the R2 object went bad: never served; its submission is given back to the queue (not left
+  // claimed to lapse), the rest served
   r2.objects.set(blobKey(sha(pNew)), "tampered");
-  await assert.rejects(s.claim(10, 8e6, "claimr2aaaa", 3600, t0, FAR), BlobUnavailableError);
+  assert.deepEqual((await s.claim(10, 8e6, "claimr2aaaa", 3600, t0, FAR)).map((f) => f.path), ["proofs/old.lean"]);
+  assert.equal(count(db, "SELECT COUNT(*) AS n FROM sub_queue WHERE state = 'queued' AND claim IS NULL"), 2);
   await assert.rejects(s.receiptForCredit(receipts[0].seq), BlobUnavailableError);
   r2.objects.delete(blobKey(sha(pNew)));
-  await assert.rejects(s.claim(10, 8e6, "claimr2aaaa", 3600, t0, FAR), (e) => e instanceof BlobUnavailableError && e.why === "missing");
-  // R2 back: served again
+  assert.equal((await s.claim(10, 8e6, "claimr2bbbb", 3600, t0, FAR)).length, 0, "missing: not claimed");
+  // R2 back: claimed and served again
   r2.objects.set(blobKey(sha(pNew)), pNew);
-  assert.equal((await s.claim(10, 8e6, "claimr2aaaa", 3600, t0, FAR)).length, 3);
+  assert.equal((await s.claim(10, 8e6, "claimr2cccc", 3600, t0, FAR)).length, 2);
   // a store without the binding (rolled back to no R2) cannot serve R2-only rows: same error path, nothing wrong served
   const unbound = new D1SubmitStore(d1(db), { bodies: new BlobBodies(null, "r2", quiet) });
   await assert.rejects(unbound.receiptForCredit(receipts[0].seq), BlobUnavailableError);
@@ -242,4 +244,157 @@ test("the backfill: dry run by default, idempotent, hash-checked, and the D1 cop
   assert.deepEqual(Object.fromEntries(got.map((f) => [f.path, f.content])), files);
   // and nothing left to do: rows emptied are not visited again
   assert.equal((await backfill(q, bucket, { apply: true, clear: true })).scanned, 2, "the empty file and the corrupt row only");
+});
+
+// --- round 1 review: one regression test per blocker (each fails on e039180) -----------------------------------------
+const LONG = 7 * 86_400;   // (leases that never run out within a test: a lapse here would be the claim's doing)
+const lapsesOf = (db, seqs) => count(db, `SELECT COUNT(*) AS n FROM sub_lapses WHERE seq IN (${seqs.join(",")})`);
+
+test("blocker 1: a claim reads bodies before claiming; an unreadable body skips its submission only, no lapse, its place kept", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const t0 = new Date(), r2 = new R2Stub();
+  const s = new D1SubmitStore(d1(db), { bodies: new BlobBodies(r2, "r2", quiet) });
+  const pA = "theorem pa : True := trivial\n", sA = "theorem sa : Prop := True\n", pB = "theorem pb : True := trivial\n", pC = "theorem pc : True := by trivial\n";
+  const A = await send(s, { "proofs/p.lean": pA, "statements/p.lean": sA }, t0, "alice");
+  const B = await send(s, { "proofs/q.lean": pB }, t0, "bob");
+  const C = await send(s, { "proofs/p.lean": pC }, t0, "bob");   // (a later receipt of A's path: it waits behind A)
+  assert.deepEqual([A.out, B.out, C.out], ["ok", "ok", "ok"]);
+  r2.objects.delete(blobKey(sha(pA)));   // A's proof body gone from R2
+  const aSeqs = A.receipts.map((r) => r.seq);
+  // six claims over 15 hours of the object missing: never an error, B served, A never claimed, C still behind A
+  for (let i = 0; i < 6; i++) {
+    const at = new Date(t0.getTime() + i * 3 * 3600_000);
+    const got = await s.claim(10, 8e6, `claimmiss${i}`, LONG, at, FAR);
+    assert.deepEqual(got.map((f) => f.path), i === 0 ? ["proofs/q.lean"] : [], `claim ${i}`);
+    const rows = db.prepare(`SELECT state, claim, attempts FROM sub_queue WHERE seq IN (${aSeqs.join(",")})`).all().map((x) => ({ ...x }));
+    assert.deepEqual(rows, aSeqs.map(() => ({ state: "queued", claim: null, attempts: 0 })), "A: queued, never claimed, no attempt");
+    assert.equal(lapsesOf(db, aSeqs), 0, "no lapse counted against A");
+    assert.equal(count(db, `SELECT COUNT(*) AS n FROM sub_keeps WHERE seq IN (${aSeqs.join(",")})`), 0, "no keep (no lost priority)");
+  }
+  assert.equal(db.prepare("SELECT state FROM sub_queue WHERE seq = ?").get(C.receipts[0].seq).state, "queued");
+  // the object back: A is claimed whole, with its bodies, before C (filing order kept)
+  r2.objects.set(blobKey(sha(pA)), pA);
+  const got = await s.claim(10, 8e6, "claimback1", LONG, new Date(t0.getTime() + 20 * 3600_000), FAR);
+  assert.deepEqual(Object.fromEntries(got.map((f) => [f.path, f.content])), { "proofs/p.lean": pA, "statements/p.lean": sA });
+  // a retried claim whose body went missing since: its submission given back, not answered 503 and left to lapse
+  r2.objects.delete(blobKey(sha(sA)));
+  assert.deepEqual(await s.claim(10, 8e6, "claimback1", LONG, new Date(t0.getTime() + 21 * 3600_000), FAR), []);
+  assert.deepEqual(db.prepare(`SELECT state, claim, attempts FROM sub_queue WHERE seq IN (${aSeqs.join(",")})`).all().map((x) => ({ ...x })),
+    aSeqs.map(() => ({ state: "queued", claim: null, attempts: 0 })));
+  assert.equal(count(db, "SELECT COUNT(*) AS n FROM sub_claim_files WHERE claim = 'claimback1'"), 0);
+  assert.equal(lapsesOf(db, aSeqs), 0);
+});
+
+test("blocker 2: a body is never stored empty: a switch back to d1 (bound or not) or dual fills a row whose body was in R2 only", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  for (const back of ["d1-unbound", "d1", "dual"]) {
+    const db = new sqlite.DatabaseSync(":memory:");
+    const t0 = new Date(), r2 = new R2Stub();
+    const s = new D1SubmitStore(d1(db), { bodies: new BlobBodies(r2, "r2", quiet) });
+    const p = `theorem e_${back.replace("-", "_")} : True := trivial\n`;
+    assert.equal((await send(s, { "proofs/e.lean": p }, t0, "alice")).out, "ok");
+    assert.equal(db.prepare("SELECT content FROM sub_blobs WHERE sha256 = ?").get(sha(p)).content, "");
+    // the switch back; the same bytes sent again (another path, another author)
+    const bodies = back === "d1-unbound" ? undefined : new BlobBodies(r2, back === "dual" ? "dual" : "d1", quiet);
+    const s2 = new D1SubmitStore(d1(db), { bodies });
+    assert.equal((await send(s2, { "proofs/e2.lean": p }, t0, "bob")).out, "ok");
+    assert.equal(db.prepare("SELECT content FROM sub_blobs WHERE sha256 = ?").get(sha(p)).content, p, back);
+    // a row with a body keeps it whatever is sent (an r2 store sends '')
+    assert.equal((await send(s, { "proofs/e3.lean": p }, t0, "carol")).out, "ok");
+    assert.equal(db.prepare("SELECT content FROM sub_blobs WHERE sha256 = ?").get(sha(p)).content, p);
+    // so even a store with no binding serves every receipt of it
+    const got = await new D1SubmitStore(d1(db)).claim(10, 8e6, `claimempty${back.length}`, LONG, t0, FAR);
+    assert.ok(got.length >= 2 && got.every((f) => f.content === p), back);
+  }
+});
+
+test("blocker 3: the database cap counts what each request in flight writes to D1, whatever mode its Worker runs in", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const now = new Date();
+  // (a) cut-over: a d1-mode Worker holds 5 MB of bodies in flight; an r2-mode Worker near the cap must count them
+  {
+    const db = new sqlite.DatabaseSync(":memory:");
+    const r2 = new R2Stub();
+    const old = new D1SubmitStore(d1(db), { bodies: new BlobBodies(r2, "d1", quiet) });
+    const s = new D1SubmitStore(d1(db), { bodies: new BlobBodies(r2, "r2", quiet) });
+    await s.init();
+    assert.equal(await old.reserve("alice", { key: "kd1", token: "a".repeat(32) }, 5_000_000, now, limits(now)), "ok");
+    const cap = dbSize(db) + 2 * RESERVE_META_BYTES + 200_000;
+    assert.equal(await s.reserve("bob", { key: "kr2", token: "b".repeat(32) }, 5_000_000, now, limits(now, { dbMaxBytes: cap })), "db_full");
+    // once the d1 request is done (given back), the r2 one fits: metadata only
+    await old.unreserve({ key: "kd1", token: "a".repeat(32) });
+    assert.equal(await s.reserve("bob", { key: "kr2", token: "b".repeat(32) }, 5_000_000, now, limits(now, { dbMaxBytes: cap })), "ok");
+    // and another r2 request beside it still fits (each r2 reservation counts its metadata only)
+    assert.equal(await s.reserve("carol", { key: "kr3", token: "c".repeat(32) }, 5_000_000, now, limits(now, { dbMaxBytes: cap })), "ok");
+  }
+  // (b) a reservation by a Worker from before this change (no d1_bytes): all its bytes count
+  {
+    const db = new sqlite.DatabaseSync(":memory:");
+    const s = new D1SubmitStore(d1(db), { bodies: new BlobBodies(new R2Stub(), "r2", quiet) });
+    await s.init();
+    db.prepare("INSERT INTO sub_reserve (key, token, handle, at, bytes, state) VALUES ('legacy', ?, 'dave', ?, 5000000, 'held')").run("d".repeat(32), now.toISOString());
+    const cap = dbSize(db) + 2 * RESERVE_META_BYTES + 200_000;
+    assert.equal(await s.reserve("bob", { key: "kr4", token: "e".repeat(32) }, 5_000_000, now, limits(now, { dbMaxBytes: cap })), "db_full");
+  }
+});
+
+test("blocker 4: R2 writes once per body, never again in the commit's retries, and at most R2_PUTS_MAX a request", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const t0 = new Date(), r2 = new R2Stub();
+  const s = new D1SubmitStore(d1(db), { bodies: new BlobBodies(r2, "r2", quiet) });
+  assert.equal((await send(s, { "proofs/first.lean": "theorem first : True := trivial\n" }, t0)).out, "ok");
+  const puts0 = r2.puts;
+  // a submission of 3 files whose first commit loses the chain (its receipt number taken), then commits
+  const files = { "proofs/r1.lean": "theorem r1 : True := trivial\n", "proofs/r2.lean": "theorem r2 : True := trivial\n", "proofs/r3.lean": "theorem r3 : True := trivial\n" };
+  const id = "r".repeat(24), hold = { key: id, token: "t".repeat(32) };
+  const blobs = Object.values(files).map((c) => ({ sha256: sha(c), gitBlob: "0".repeat(40), size: Buffer.byteLength(c), content: c }));
+  assert.equal(await s.reserve("alice", hold, 1000, t0, limits(t0)), "ok");
+  const mk = (head) => {
+    let prev = head;
+    return Object.entries(files).map(([path, c]) => {
+      const r = { seq: prev.seq + 1, receivedAt: t0.toISOString(), handle: "alice", path, gitBlob: "0".repeat(40), sha256: sha(c), submission: id, sigDigest: "d", prevHash: prev.hash, entryHash: sha(`${prev.hash}${path}${c}`) };
+      prev = { seq: r.seq, hash: r.entryHash };
+      return r;
+    });
+  };
+  const sub = { id, handle: "alice", receivedAt: t0.toISOString(), agent: "a", model: "m", manifest: "", signature: "", keyType: "ssh-ed25519", files: 3, accepted: 3, state: "live", rejected: [] };
+  const cl = { sinceHour: limits(t0).sinceHour, sinceDay: limits(t0).sinceDay, perHour: 60, perDay: 5000 };
+  assert.equal(await s.putBodies(blobs), true);   // (lib/submitcore.ts receipt: once, before the attempts)
+  assert.equal(r2.puts - puts0, 3);
+  assert.equal(await s.commit(sub, id, mk({ seq: 0, hash: "0".repeat(64) }), cl, blobs, hold), "conflict");
+  assert.equal(await s.commit(sub, id, mk(await s.head()), cl, blobs, hold), "ok");
+  assert.equal(r2.puts - puts0, 3, "no write repeated by the commit's attempts");
+  // a store used without putBodies (commit alone) still writes each body once across its retries
+  const r2b = new R2Stub(), sb = new D1SubmitStore(d1(new sqlite.DatabaseSync(":memory:")), { bodies: new BlobBodies(r2b, "r2", quiet) });
+  assert.equal(await sb.reserve("alice", hold, 1000, t0, limits(t0)), "ok");
+  const head0 = { seq: 0, hash: "0".repeat(64) };
+  const dup = mk(head0);
+  assert.equal(await sb.commit(sub, id, [...dup, dup[0]], cl, blobs, hold), "conflict");   // (a duplicate seq: the batch fails)
+  assert.equal(await sb.commit(sub, id, mk(head0), cl, blobs, hold), "ok");
+  assert.equal(r2b.puts, 3);
+  // the cap: more distinct bodies than R2_PUTS_MAX in one request are refused before any write
+  const many = Array.from({ length: R2_PUTS_MAX + 1 }, (_, i) => ({ sha256: sha(`m${i}`), content: `m${i}` }));
+  const r2c = new R2Stub();
+  await assert.rejects(new BlobBodies(r2c, "r2", quiet).put(many), /R2_PUTS_MAX/);
+  assert.equal(r2c.puts, 0);
+  await new BlobBodies(r2c, "r2", quiet).put(many.slice(0, R2_PUTS_MAX));
+  assert.equal(r2c.puts, R2_PUTS_MAX);
+});
+
+test("blocker 5: the first failed R2 write stops the other writers (pool)", async () => {
+  for (const mode of ["r2", "dual"]) {
+    let calls = 0;
+    const blobs = Array.from({ length: 100 }, (_, i) => ({ sha256: sha(`w${i}`), content: `w${i}` }));
+    const bucket = {
+      get: async () => null,
+      put: async (key) => {
+        calls++;
+        if (key === blobKey(blobs[0].sha256)) throw new Error("r2 down");
+        await new Promise((res) => setTimeout(res, 5));
+      },
+    };
+    const b = new BlobBodies(bucket, mode, quiet);
+    if (mode === "r2") await assert.rejects(b.put(blobs), /r2 down/);
+    else await b.put(blobs);
+    await new Promise((res) => setTimeout(res, 300));   // (writers left running would have started the rest by now)
+    assert.ok(calls <= 8, `${mode}: ${calls} writes started after the first failure (8 workers at most)`);
+  }
 });

@@ -10,7 +10,8 @@
  *   r2    bodies written to R2 only (the D1 row keeps sha256, git_blob and size, its content ''), read from R2 then D1
  *         (rows from before the switch, until the backfill has copied them).
  * A body read from R2 is checked against its SHA-256: a mismatch is never served (the D1 copy if there is one, else the
- * file is unavailable: BlobUnavailableError, which the routes answer with 503, and the caller retries).
+ * file is unavailable). A claim reads bodies before it claims a submission and leaves one it cannot read queued, in its
+ * place, with no lapse (lib/submitstore.ts claim); the credit's read throws BlobUnavailableError (a 503; retried).
  */
 
 export type BlobMode = "d1" | "dual" | "r2";
@@ -52,10 +53,15 @@ export class BlobUnavailableError extends Error {
 export interface Bodies {
   readonly mode: BlobMode;
   readonly bodiesInD1: boolean;
+  /** Whether a read may go to R2 at all (a binding): false, and readers need not check bodies before using a row. */
+  readonly readsR2: boolean;
   d1Content(b: { content: string }): string;
   put(blobs: { sha256: string; content: string }[]): Promise<void>;
-  resolve<T extends { sha256: string; content: string | null }>(rows: T[], onMissing?: "throw" | "skip"): Promise<T[]>;
+  resolve<T extends { sha256: string; content: string | null }>(rows: T[], onMissing?: "throw" | "skip", count?: { r2: number }): Promise<T[]>;
 }
+/** The most R2 writes one request makes (one per distinct body; LIMITS.files in lib/submitcore.ts is 200): well under
+ * the Workers subrequest limit (1000), with room for the request's D1 and KV calls. More is refused, never sent. */
+export const R2_PUTS_MAX = 200;
 /** The bodies' store: one place that writes and reads them, whatever the mode. */
 export class BlobBodies implements Bodies {
   readonly mode: BlobMode;
@@ -68,6 +74,7 @@ export class BlobBodies implements Bodies {
   }
   /** Bodies counted in D1's size (the door's cap): false in r2 mode only. */
   get bodiesInD1() { return this.mode !== "r2"; }
+  get readsR2() { return this.r2 !== null; }
   /** The content column a new D1 row gets: the body, or '' when it is in R2 only. */
   d1Content(b: { content: string }) { return this.mode === "r2" ? "" : b.content; }
   /**
@@ -80,6 +87,8 @@ export class BlobBodies implements Bodies {
     const seen = new Set<string>();
     const todo = blobs.filter((b) => !seen.has(b.sha256) && (seen.add(b.sha256), true));
     try {
+      // (a cap on this request's subrequests: never more than R2_PUTS_MAX writes, the door never sends more files)
+      if (todo.length > R2_PUTS_MAX) throw new Error(`submitblobs: ${todo.length} bodies in one request, over R2_PUTS_MAX (${R2_PUTS_MAX})`);
       await pool(todo, 8, async (b) => {
         await this.r2!.put(blobKey(b.sha256), b.content, { httpMetadata: { contentType: "text/plain; charset=utf-8" }, sha256: b.sha256 });
       });
@@ -111,13 +120,14 @@ export class BlobBodies implements Bodies {
    * bodies goes through here. d1, dual: the D1 copy, else R2; r2: R2, else the D1 copy. A body found nowhere (or only a
    * mismatching R2 object): `onMissing` "throw" (BlobUnavailableError; the default) or "skip" (content left null).
    */
-  async resolve<T extends { sha256: string; content: string | null }>(rows: T[], onMissing: "throw" | "skip" = "throw"): Promise<T[]> {
+  async resolve<T extends { sha256: string; content: string | null }>(rows: T[], onMissing: "throw" | "skip" = "throw", count?: { r2: number }): Promise<T[]> {
     const cache = new Map<string, Promise<string | null>>();
     const one = (sha256: string, d1: string | null) => {
       let p = cache.get(sha256);
       if (!p) {
         p = (async () => {
           if (this.mode !== "r2" && d1 !== null) return d1;
+          if (count && this.r2) count.r2++;   // (the caller's subrequest count)
           const r = await this.fromR2(sha256);
           if ("body" in r) return r.body;
           if (d1 !== null) return d1;
@@ -138,8 +148,15 @@ export class BlobBodies implements Bodies {
   }
 }
 
-async function pool<T>(items: T[], n: number, f: (x: T) => Promise<void>) {
-  let i = 0;
-  const run = async () => { while (i < items.length) await f(items[i++]); };
+/** `f` over `items`, at most `n` at once. The first failure stops the other workers too (none starts another item:
+ * no more R2 calls once one has failed) and is what pool throws, once every worker has stopped. */
+export async function pool<T>(items: T[], n: number, f: (x: T) => Promise<void>) {
+  let i = 0, failed = false, first: unknown;
+  const run = async () => {
+    while (!failed && i < items.length) {
+      try { await f(items[i++]); } catch (e) { if (!failed) { failed = true; first = e; } }
+    }
+  };
   await Promise.all(Array.from({ length: Math.min(n, items.length) }, run));
+  if (failed) throw first;
 }
