@@ -53,7 +53,14 @@ app_token() {  # mint an installation token for this repository from the App's k
 app_token
 # GitHub's job timeout includes standby. The shell keeps its PID across an exec
 # reload, including a reload from a version that did not export the job start.
+# 13 Dec: a start inherited from a version before MERGER_JOB_START_FROM may be the shell's age alone: take the
+# checkout allowance off it once, as below.
+if [[ -n ${MERGER_JOB_START:-} && -z ${MERGER_JOB_START_FROM:-} && $MERGER_JOB_START =~ ^[1-9][0-9]*$ ]]; then
+  MERGER_JOB_START=$(( MERGER_JOB_START - ${MERGER_CHECKOUT_ALLOWANCE:-420} )); MERGER_JOB_START_FROM=inherited
+  export MERGER_JOB_START MERGER_JOB_START_FROM
+fi
 if [ -z "${MERGER_JOB_START:-}" ]; then
+  MERGER_JOB_START_FROM=shell
   MERGER_JOB_START=$(date -u +%s)
   STEP_AGE=$(ps -o etimes= -p "$$" 2>/dev/null | tr -d ' ')
   if [[ "$STEP_AGE" =~ ^[0-9]+$ ]]; then MERGER_JOB_START=$(( MERGER_JOB_START - STEP_AGE )); fi
@@ -68,10 +75,10 @@ if [ -z "${MERGER_JOB_START:-}" ]; then
     if [ -n "$JOB_STARTED" ]; then
       JOB_EPOCH=$(date -u -d "$JOB_STARTED" +%s 2>/dev/null) || JOB_EPOCH=""
       # the job's real start (before the allowance above, which only covers a failed lookup)
-      if [[ "$JOB_EPOCH" =~ ^[1-9][0-9]*$ ]] && (( JOB_EPOCH <= MERGER_JOB_START + ${MERGER_CHECKOUT_ALLOWANCE:-420} )); then MERGER_JOB_START=$JOB_EPOCH; fi
+      if [[ "$JOB_EPOCH" =~ ^[1-9][0-9]*$ ]] && (( JOB_EPOCH <= MERGER_JOB_START + ${MERGER_CHECKOUT_ALLOWANCE:-420} )); then MERGER_JOB_START=$JOB_EPOCH; MERGER_JOB_START_FROM=job; fi
     fi
   fi
-  export MERGER_JOB_START
+  export MERGER_JOB_START MERGER_JOB_START_FROM
 fi
 export CREDIT_RETRY_FILE="$ROOT/credit_retry.txt"; touch "$CREDIT_RETRY_FILE"
 # Credit ledger: credit.sh appends a line per merge (tools/ledger_entry.py), tools/ledger_post.sh sends them to the site.
@@ -1591,6 +1598,9 @@ while [ "$(date -u +%s)" -lt "$END" ]; do
       rm -f -- "${SLOT_TICKET[$i]}" "${SLOT_TICKET[$i]}.path" "${SLOT_TICKET[$i]}.path.tmp" "${SLOT_TICKET[$i]}.row"
     fi
     unset "SLOT_HEADS[$i]" "SLOT_TICKET[$i]" "SLOT_ROW[$i]" "SLOT_FAST[$i]"
+    # 13 Dec: no new review in the last MERGER_ADMIT_STOP_BEFORE_END seconds (180: two 90 s GitHub reads of a worker's
+    # preparation come before its 1200 s limit starts), so every worker ends before the final drain's deadline
+    (( $(date -u +%s) < END - ${MERGER_ADMIT_STOP_BEFORE_END:-180} )) || continue
     (( QI < ${#QL[@]} && NOW >= ORDER_ADMIT_AFTER )) && can_admit_review_slot "$i" || continue
     # While GitHub fails most worker reads, admit fewer reviews and pause (tools/merger_backoff.sh)
     if declare -F github_backoff_admits >/dev/null && ! github_backoff_admits "$NOW"; then continue; fi

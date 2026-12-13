@@ -51,6 +51,13 @@ grep -q 'echo "group push throttled by GitHub (HTTP 429)" >&2' tools/git_merge.s
   ok "throttled push named on stderr, gitmon refusals routed" || bad "throttled push line"
 grep -q 'MERGER_SECONDS:-19500' tools/merger_loop.sh && ! grep -q 'MERGER_SECONDS:-20100' tools/merger_loop.sh &&
   ok "END 19500 s (1,800 s left for the drain and saves)" || bad "MERGER_SECONDS default"
+grep -q 'END - ${MERGER_ADMIT_STOP_BEFORE_END:-180} )) || continue' tools/merger_loop.sh &&
+  ok "no admission in the last 180 s before END" || bad "admission stop before END"
+# an inherited job start without its source gets the checkout allowance once
+( MERGER_JOB_START=2000000000; unset MERGER_JOB_START_FROM
+  eval "$(sed -n '/^if \[\[ -n ${MERGER_JOB_START:-} && -z ${MERGER_JOB_START_FROM/,/^fi$/p' tools/merger_loop.sh)"
+  [[ $MERGER_JOB_START == 1999999580 && $MERGER_JOB_START_FROM == inherited ]] ) &&
+  ok "inherited job start corrected once" || bad "inherited job start not corrected"
 grep -q 'timeout -k "${MERGER_WORKER_KILL_GRACE:-30}" 1200 bash "$B/tools/verdict_one.sh"' tools/merger_loop.sh &&
   ok "worker timeout has -k" || bad "worker timeout without -k"
 
