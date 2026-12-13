@@ -20,7 +20,8 @@ GH_BACKOFF_CAP=${GH_BACKOFF_CAP:-0}      # 0: no cap
 GH_BACKOFF_UNTIL=${GH_BACKOFF_UNTIL:-0}  # no new admission before this time
 GH_BACKOFF_PAUSE=${GH_BACKOFF_PAUSE:-0}
 GH_BACKOFF_LAST=${GH_BACKOFF_LAST:-0}
-GH_BACKOFF_ERRORS='HTTP (5[0-9][0-9]|422|429)|too many files changed|haproxy|Something went wrong|heavy server load|GitHub read failed or timed out'
+# 13 Dec: git-backend throttling reads 'gitmon refuses to schedule us: fail-fast:network' (no HTTP code on that line)
+GH_BACKOFF_ERRORS='HTTP (5[0-9][0-9]|422|429)|too many files changed|haproxy|Something went wrong|heavy server load|GitHub read failed or timed out|gitmon refuses|fail-fast:network'
 
 github_backoff_on() {  # $1 now
   local control="$ROOT/base/.github/merger-github-backoff" mode expiry extra

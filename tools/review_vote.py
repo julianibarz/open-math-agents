@@ -163,6 +163,10 @@ def put_file(path, data, sha, message):
 
 
 def exists_on_main(path):
+    # main's checkout first (13 Dec: one contents read per report went to GitHub's throttled git backend). A file in the
+    # checkout was on main when it was taken; a proof is not removed from main, so only an absent one is asked again.
+    if os.path.isfile(os.path.join(ROOT, path)):
+        return True
     try:
         api(f"repos/{REPO}/contents/{urllib.parse.quote(path)}?ref=main")
         return True

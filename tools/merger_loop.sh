@@ -162,6 +162,17 @@ wait_slots() {
 # saved row of a review that never decided. Killed, the worker leaves its row (review-rows/<run>.<attempt>) and writes
 # no verdict marker (done/pr.<n>.<head>); the new version's recovery sweep (merger_turn.py recover) drops the run's
 # provisional done/ marker and queues the row again, and a checkpoint taken meanwhile saves it as queued.
+review_vote_schedule() {  # "<every s> <max s>" for tools/review_vote.py from .github/merger-review-vote; every 0 = off
+  local control="$ROOT/base/.github/merger-review-vote" mode every max extra
+  if [[ -r $control ]] && read -r mode every max extra < <(grep -v '^[[:space:]]*#' "$control" | grep -m1 .); then
+    if [[ $mode == off && -z $every ]]; then echo "0 0"; return 0; fi
+    if [[ $mode == every && -z $extra && $every =~ ^[1-9][0-9]{2,4}$ && $max =~ ^[1-9][0-9]{1,3}$ ]] &&
+       (( 10#$every >= 600 && 10#$every <= 86400 && 10#$max >= 60 && 10#$max <= 1200 )); then
+      echo "$(( 10#$every )) $(( 10#$max ))"; return 0
+    fi
+  fi
+  echo "1800 1200"
+}
 restart_log() { echo "$*"; echo "$(date -u +%H:%M:%S) $*" >> "$ROOT/merger_out.txt"; }
 restart_procs() {  # $@ root pids: "pid pgid" for each live root and each of its descendants
   ps -e -o pid=,ppid=,pgid= 2>/dev/null | awk -v roots="$*" '
@@ -221,12 +232,13 @@ restart_kill() {  # Optionally give the root processes TERM before KILL too.
   done
   return 1
 }
-restart_drain() {
+restart_drain() {  # $1 (optional): an absolute deadline in place of now + MERGER_RESTART_DRAIN capped at END (the job's last drain)
   local i n=0 r=0 c=0 now deadline pr row title pids=() t
   for i in "${!SPID[@]}"; do [[ -n ${SPID[$i]:-} ]] && kill -0 "${SPID[$i]}" 2>/dev/null && r=$(( r + 1 )); done
   for i in "${!SYNC_PIDS[@]}"; do kill -0 "${SYNC_PIDS[$i]}" 2>/dev/null && c=$(( c + 1 )); done
   n=$(( r + c )); now=$(date -u +%s)
-  deadline=$(( now + ${MERGER_RESTART_DRAIN:-1200} )); (( deadline <= END )) || deadline=$END
+  if [[ ${1:-} =~ ^[1-9][0-9]{9}$ ]]; then deadline=$1
+  else deadline=$(( now + ${MERGER_RESTART_DRAIN:-1200} )); (( deadline <= END )) || deadline=$END; fi
   restart_log "restart: draining $n slots ($r reviews, $c checkout copies), at most $(( deadline > now ? deadline - now : 0 )) s"
   while :; do
     n=0
@@ -1033,7 +1045,7 @@ verdict() {  # $1 run id, $2 head sha, $3 attempt, $4 url, $5 old (1/0), $6 slot
   fi
   local VT0; VT0=$(date +%s)
   ( cd "$W" && VERDICT_MODE="$MODE" OMA_GONE_DIR="$ROOT/gone-prs" RELINT="$W/relint.json" RUN_ID="$ID" RUN_ATTEMPT="$ATT" HEAD_SHA="$SHA" RUN_URL="$URL" REMERGE="$RM" \
-      OMA_SITE_YIELD_DIR="$ROOT/siteyield" timeout 1200 bash "$B/tools/verdict_one.sh" ) > "$W/log.txt" 2>&1
+      OMA_SITE_YIELD_DIR="$ROOT/siteyield" timeout -k "${MERGER_WORKER_KILL_GRACE:-30}" 1200 bash "$B/tools/verdict_one.sh" ) > "$W/log.txt" 2>&1
   local RC=$? SUM VT; VT=$(( $(date +%s) - VT0 ))
   # GitHub health for the dispatcher's back-off (tools/merger_backoff.sh)
   if declare -F github_backoff_record >/dev/null; then github_backoff_record "$RC" "$W/log.txt" || true; fi
@@ -1281,7 +1293,7 @@ fast_poll() {
 }
 slow_poll() {
   local LAST_WRITER_RECEIPTS=0
-  local LAST_SCAN=0 LAST_BATCH=0 LAST_OLD=0 OLDJOBS=1 LAST_CREDIT=0 LAST_SUCC=0 LAST_DEPLOY=0 LAST_BCHK=0 DEP="" DCH=0 N="" P="" SUCC_N="" LAST_LAT=0 LAT="" LATS="" LATC="" REQ_SHA="" CPID="" NOW REM B LAST_PROP=0 LAST_BACKLOG_COPY=0 LAST_REDO=0 LAST_BACKFILL=0 BFPID=""
+  local LAST_SCAN=0 LAST_BATCH=0 LAST_OLD=0 OLDJOBS=1 LAST_CREDIT=0 LAST_SUCC=0 LAST_DEPLOY=0 LAST_BCHK=0 DEP="" DCH=0 N="" P="" SUCC_N="" LAST_LAT=0 LAT="" LATS="" LATC="" REQ_SHA="" CPID="" NOW REM B LAST_PROP=0 LAST_REVIEW_VOTE=0 RV_EVERY=1800 RV_MAX=1200 RV_RUN=0 LAST_BACKLOG_COPY=0 LAST_REDO=0 LAST_BACKFILL=0 BFPID=""
   while [ "$(date -u +%s)" -lt "$END" ]; do
     NOW=$(date -u +%s)
     if [ $(( NOW - LAST_SCAN )) -ge 600 ]; then LAST_SCAN=$NOW; scan 10800 | spool; fi
@@ -1390,10 +1402,16 @@ slow_poll() {
     # every pass, and its block-buffered output was lost with it). review_vote stops by itself after MAX_SECONDS and
     # reads reports that can be decided now first. `-u` because -I ignores PYTHONUNBUFFERED; `sed -u` for live lines.
     # 1260 + 300 s stays under the 30-minute interval (review_vote is time-bound: ~60 recordings per 840 s); flock -n skips a pass while the previous one still runs.
+    # 13 Dec: the review pass held GitHub's git backend for 20 minutes of every 30 (1,011 'gitmon refuses' 429s, 7,268
+    # empty answers, 0 findings recorded in 18 passes) while the merger's own fetches slowed to 150-230 s. Trusted
+    # switch on main: .github/merger-review-vote = "every <seconds 600-86400> <max seconds 60-1200>" or "off" (no
+    # review pass; proposals still run every 30 minutes). Absent or malformed: every 1800 s, 1200 s, as before.
+    read -r RV_EVERY RV_MAX < <(review_vote_schedule)
     if [ -n "${GITHUB_RUN_ID:-}" ] && [ -f "$ROOT/base/tools/proposal_vote.py" ] && [ $(( NOW - LAST_PROP )) -ge 1800 ]; then
-      LAST_PROP=$NOW
-      ( GH_TOKEN="$GH_TOKEN_BASE" REPO="$REPO" PYTHONUNBUFFERED=1 timeout 1560 flock -n "$ROOT/proposals.lock" sh -c '
-          [ -f "$0/base/tools/review_vote.py" ] && REVIEW_VOTE_STATE="$0/review_vote_state.json" MAX_SECONDS=1200 timeout 1260 python3 -I -u "$0/base/tools/review_vote.py" 2>&1 | sed -u "s/^/reviews: /"
+      LAST_PROP=$NOW; RV_RUN=0
+      if (( RV_EVERY > 0 && NOW - LAST_REVIEW_VOTE >= RV_EVERY )); then RV_RUN=1; LAST_REVIEW_VOTE=$NOW; fi
+      ( GH_TOKEN="$GH_TOKEN_BASE" REPO="$REPO" PYTHONUNBUFFERED=1 RV_RUN=$RV_RUN RV_MAX=$RV_MAX timeout 1560 flock -n "$ROOT/proposals.lock" sh -c '
+          [ "$RV_RUN" = 1 ] && [ -f "$0/base/tools/review_vote.py" ] && REVIEW_VOTE_STATE="$0/review_vote_state.json" MAX_SECONDS=$RV_MAX timeout $(( RV_MAX + 60 )) python3 -I -u "$0/base/tools/review_vote.py" 2>&1 | sed -u "s/^/reviews: /"
           timeout 300 sh -c '"'"'
             python3 -I -u "$0/base/tools/proposal_vote.py" 2>&1 | sed -u "s/^/proposals: /"'"'"' "$0"' "$ROOT" ) &
     fi
@@ -1606,6 +1624,12 @@ done
 stop_pollers
 request_durable_writer_stop || restart_log "merger: could not request durable writer stop"
 wait_durable_writer || exit 1
+# 13 Dec: an unbounded wait_slots here waited 20 minutes for one worker wedged since 11:28Z (its timeout had no -k)
+# until Actions cancelled the job: no final state save, the standby took over 41 minutes after the last merge. Drain
+# for at most MERGER_FINAL_DRAIN seconds (default 600, within the job's 20 minutes past END), then stop what is left
+# as a restart does: its rows stay for the next run's recovery sweep.
+state_save
+restart_drain "$(( $(date -u +%s) + ${MERGER_FINAL_DRAIN:-600} ))"
 wait_slots; printf '%s\n' "${QL[@]:$QI}" | awk 'NF' > queue.tsv; state_save
 echo stop > "$ROOT/ledger_loop.id"; kill "$LLOOP" 2>/dev/null; bash "$ROOT/base/tools/ledger_post.sh" once   # last lines
 wait
