@@ -75,6 +75,104 @@ class Transport(unittest.TestCase):
             self.assertEqual(batch.post_single({"pr": 1, "oidc": "untrusted"}), (409, {"error": "unknown_problem"}))
             self.assertEqual(json.loads(curl.call_args.kwargs["input"]), {"pr": 1, "oidc": "trusted"})
 
+    def test_disabled_fallback_keeps_child_first_retry_until_parent_is_registered(self):
+        for error in ("unknown_step", "unknown_target"):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                inbox = root / "credit_retry.txt"
+                inbox.write_text("1\n2\n")
+                # The parent has failed before, so attempt-count ordering sends its child first.
+                (root / "credit_tries.txt").write_text("1 1\n")
+                registered = False
+                passes, singles = [], []
+
+                def run(args, **kw):
+                    nonlocal registered
+                    if args[0] == "curl":
+                        if any(str(arg).endswith("/api/verdict/batch") for arg in args):
+                            reply = b'{"error":"batch_disabled"}\n503'
+                        else:
+                            pr = json.loads(kw["input"])["pr"]
+                            singles.append(pr)
+                            if pr == 1:
+                                registered = True
+                            reply = (b'{"ok":true}\n200' if registered else
+                                     json.dumps({"error": error}).encode() + b"\n409")
+                        return subprocess.CompletedProcess(args, 0, stdout=reply)
+                    if args[2] == "--batch":
+                        with mock.patch.object(batch.sys, "argv", ["credit_batch.py", "send", str(args[3]), str(args[4])]):
+                            self.assertEqual(batch.main(), 0)
+                        passes.append([json.loads(line) for line in Path(args[4]).read_text().splitlines()])
+                    else:
+                        Path(kw["env"]["CREDIT_PREPARE"]).write_text(json.dumps({"pr": int(args[2])}))
+                    return subprocess.CompletedProcess(args, 0, stdout=b'{"prepared":true}')
+
+                with mock.patch.dict(os.environ, {"OMA_CREDIT_BATCH": "1", "CREDIT_RETRY_FILE": str(inbox)}), \
+                        mock.patch.object(retry.subprocess, "run", side_effect=run), \
+                        mock.patch.object(batch, "token", return_value="fixture-token"):
+                    waiting = retry.pending(root)
+                    self.assertEqual(list(waiting), [b"2", b"1"])
+                    retry.retry(root, waiting)
+                    self.assertEqual([row["state"] for row in passes[0]], ["owed", "ok"])
+                    self.assertEqual((passes[0][0]["status"], passes[0][0]["body"]), (409, {"error": error}))
+                    self.assertEqual(list(retry.pending(root)), [b"2"])
+                    self.assertEqual((root / "credit_attempts.log").read_bytes(), b"try 2\ntry 1\ndone 1\n")
+                    retry.retry(root, retry.pending(root))
+                    self.assertEqual([row["state"] for row in passes[1]], ["ok"])
+                    self.assertEqual(retry.pending(root), {})
+                self.assertEqual(singles, [2, 1, 2])
+                self.assertTrue((root / "credit_attempts.log").read_bytes().endswith(b"try 2\ndone 2\n"))
+
+    def test_send_remembers_disabled_across_chunks_and_flushes_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / "items.jsonl", Path(tmp) / "results.jsonl"
+            entries = [{"id": str(i), "item": {"pr": i}} for i in range(2 * batch.MAX_ITEMS + 1)]
+            source.write_text("".join(json.dumps(entry) + "\n" for entry in entries))
+            probes, singles, tokens = [], [], []
+
+            def curl(args, **kw):
+                body = json.loads(kw["input"])
+                tokens.append(body["oidc"])
+                if any(arg.endswith("/api/verdict/batch") for arg in args):
+                    probes.append(body)
+                    reply = b'{"error":"batch_disabled"}\n503'
+                else:
+                    if len(singles) in (batch.MAX_ITEMS, 2 * batch.MAX_ITEMS):
+                        self.assertEqual(len(output.read_text().splitlines()), len(singles))
+                    singles.append(body["pr"])
+                    reply = b'{"ok":true}\n200'
+                return subprocess.CompletedProcess(args, 0, stdout=reply)
+
+            with mock.patch.dict(os.environ, OMA_CREDIT_BATCH="1"), \
+                    mock.patch.object(batch.sys, "argv", ["credit_batch.py", "send", str(source), str(output)]), \
+                    mock.patch.object(batch.subprocess, "run", side_effect=curl), \
+                    mock.patch.object(batch, "token", side_effect=(f"token-{i}" for i in range(100))) as token:
+                self.assertEqual(batch.main(), 0)
+            self.assertEqual(len(probes), 1)
+            self.assertEqual(singles, list(range(len(entries))))
+            self.assertEqual(token.call_count, 1 + len(entries))
+            self.assertEqual(len(set(tokens)), len(tokens))
+            answers = [json.loads(line) for line in output.read_text().splitlines()]
+            self.assertEqual([row["id"] for row in answers], [entry["id"] for entry in entries])
+            self.assertTrue(all(row["state"] == "ok" for row in answers))
+
+    def test_send_keeps_flushed_chunk_when_later_chunk_is_interrupted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / "items.jsonl", Path(tmp) / "results.jsonl"
+            entries = [{"id": str(i), "item": {"pr": i}} for i in range(batch.MAX_ITEMS + 1)]
+            source.write_text("".join(json.dumps(entry) + "\n" for entry in entries))
+            rows = [{"index": i, "status": 200, "body": {"ok": True}} for i in range(batch.MAX_ITEMS)]
+            first = subprocess.CompletedProcess([], 0, stdout=json.dumps({"results": rows}).encode() + b"\n200")
+            with mock.patch.dict(os.environ, OMA_CREDIT_BATCH="1"), \
+                    mock.patch.object(batch.sys, "argv", ["credit_batch.py", "send", str(source), str(output)]), \
+                    mock.patch.object(batch, "token", return_value="fixture-token"), \
+                    mock.patch.object(batch.subprocess, "run", side_effect=[first, KeyboardInterrupt()]):
+                with self.assertRaises(KeyboardInterrupt):
+                    batch.main()
+            answers = [json.loads(line) for line in output.read_text().splitlines()]
+            self.assertEqual([row["id"] for row in answers], [entry["id"] for entry in entries[:-1]])
+            self.assertTrue(all(row["state"] == "ok" for row in answers))
+
     def test_retry_bulk_keeps_exact_refusals_and_journals_only_individual_answers(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); work = root / "work"; work.mkdir()
@@ -165,8 +263,9 @@ if any(x.endswith('/api/verdict/batch') for x in sys.argv):
 else:
     if '--write-out' in sys.argv:
         assert json.load(sys.stdin)['oidc']=='fixture-token'
-    print('{"ok":true}')
-    if '--write-out' in sys.argv: print('200', end='')
+    error=os.environ.get('SINGLE_ERROR')
+    print(json.dumps({'error':error} if error else {'ok':True}, separators=(',',':')))
+    if '--write-out' in sys.argv: print('409' if error else '200', end='')
 '''); (bindir / "curl").chmod(0o755)
         self.pr = self.root / "pr.json"
         self.pr.write_text(json.dumps({"number": 7, "merged": True, "base": {"ref": "main"}, "user": {"login": "a"},
@@ -217,6 +316,20 @@ credit_flush
         self.assertIn("https://fixture.invalid/api/verdict/batch", calls[0])
         self.assertIn("https://fixture.invalid/api/verdict", calls[1])
 
+    def test_shell_keeps_missing_dependency_retryable_only_when_opted_in(self):
+        for error in ("unknown_step", "unknown_target"):
+            for enabled in ("0", "1"):
+                with self.subTest(error=error, enabled=enabled):
+                    inbox = self.root / "retry.txt"
+                    inbox.write_text("")
+                    env = {**self.env, "OMA_CREDIT_BATCH": enabled, "BATCH_DISABLED": "1", "SINGLE_ERROR": error,
+                           "CREDIT_RETRY_FILE": str(inbox)}
+                    result = subprocess.run(["bash", ROOT / "tools/credit.sh", "7"], cwd=self.root,
+                                            env=env, text=True, capture_output=True)
+                    self.assertEqual(result.returncode, int(enabled), result.stderr)
+                    self.assertEqual(json.loads(result.stdout), {"error": error})
+                    self.assertEqual(inbox.read_text(), "7\n" if enabled == "1" else "")
+
     def test_site_loop_preserves_held_and_sends_due_receipts_together(self):
         source = (ROOT / "tools/site_batch.sh").read_text()
         begin = source.index('[[ ${OMA_CREDIT_BATCH:-0} != 1 ]] || : > "$BC/credit-batch.jsonl"')
@@ -237,9 +350,13 @@ credit_flush
 cat "$BC/credits"
 '''
         # The actual site script uses set -uo (held_due intentionally returns 1).
-        output = self.shell(script.replace('set -e\n', 'set -uo pipefail\n'))
-        self.assertEqual(output, "8 ok\n9 ok\n10 held 9999999999\n")
-        self.assertEqual(len((self.root / "calls").read_text().splitlines()), 1)
+        for error, state in (("", "ok"), ("unknown_step", "owed"), ("unknown_target", "owed"), ("unknown_problem", "refused")):
+            with self.subTest(error=error):
+                (self.root / "calls").write_text("")
+                env = {**self.env, "BATCH_DISABLED": "1" if error else "0", "SINGLE_ERROR": error}
+                output = self.shell(script.replace('set -e\n', 'set -uo pipefail\n'), env)
+                self.assertEqual(output, f"8 {state}\n9 {state}\n10 held 9999999999\n")
+                self.assertEqual(len((self.root / "calls").read_text().splitlines()), 3 if error else 1)
 
     def test_stale_success_cannot_acknowledge_a_new_batch_when_sender_fails(self):
         source = (ROOT / "tools/batch_pr.sh").read_text()

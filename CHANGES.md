@@ -2,6 +2,22 @@
 
 Implemented `POST /api/verdict/batch` and opt-in client batching. Changes are left uncommitted in this worktree.
 
+## Round 3 fixes
+
+| Issue | Fix | Regression coverage |
+| --- | --- | --- |
+| A disabled batch server's single fallback could permanently refuse a child sent before its parent | Only in the opted-in client's `batch_disabled` fallback, classify `unknown_step` and `unknown_target` as `owed`, preserving the HTTP status and body. Other terminal refusals keep their existing classification. | `tests/test_credit_batch.py`: real HTTP-response parsing and CLI submission under `credit_retries.retry()`, with the parent's prior attempt forcing child-first order. For each error, the child remains in `pending()` with no `done` journal entry, the parent succeeds, and replay acknowledges the child. Shell tests check retry-file retention, unchanged default-off refusals, and site-lane persistence of `owed` (with other refusals and held states preserved). |
+| CLI chunking forgot `batch_disabled`, repeatedly probing and obtaining unnecessary OIDC tokens | Stream all CLI chunks through one `iter_submit()` invocation, retaining the disabled flag until the run ends. Keep `submit()` as a list-returning wrapper and flush each result before advancing to the next chunk. | `tests/test_credit_batch.py`: a 61-item, three-chunk CLI run makes exactly one batch probe, 61 single calls and 62 token requests. Checks ordered acknowledgements, fresh per-request tokens, progress visible between chunks, and preservation of the first chunk after a later interruption. |
+
+**Tests run (offline, no installs/downloads):**
+
+- Before the fix, the expanded batch-client suite reproduced both issues: dependency errors were `refused` instead of `owed`, and three chunks made three batch probes. After the fix, `PATH="/opt/homebrew/opt/coreutils/libexec/gnubin:$PATH" GIT_NO_LAZY_FETCH=1 python3 tests/test_credit_batch.py`: **17 passed**.
+- Same PATH and `GIT_NO_LAZY_FETCH=1`, `python3 tests/test_credit_retries.py`: **18 passed**; `python3 tests/test_writer_credit.py`: **1 passed**.
+- `GIT_NO_LAZY_FETCH=1 node --experimental-strip-types --test tests/verdict-batch.test.mjs tests/credit-batch-d1.test.mjs tests/credit-batch-store.test.mjs tests/verdictcaller.test.mjs`: **22 passed**, no failures or skips.
+- `git diff --check`: **passed**. Unchanged-file comparison against starting HEAD for `tools/credit.sh`, `tools/credit_retries.py`, `tools/site_batch.sh`, `app/api/verdict/route.ts` and `supabase/migrations/034_verdict_batch.sql`: **passed**.
+
+Default-off behavior is unchanged. Migration **034** is unchanged and has not been renumbered. No network calls, dependency installation, downloads, commit or push were performed.
+
 ## Round 2 fixes
 
 | Blocker | Fix | Regression coverage |

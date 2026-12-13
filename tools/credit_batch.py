@@ -65,8 +65,8 @@ def post_single(item):
     return int(status), json.loads(body)
 
 
-def submit(entries, send=post, single=post_single):
-    answers = []
+def iter_submit(entries, send=post, single=post_single):
+    """Yield per-item answers while retaining the server switch for this run."""
     disabled = False
     for start in range(0, len(entries), MAX_ITEMS):
         chunk = entries[start:start + MAX_ITEMS]
@@ -103,8 +103,15 @@ def submit(entries, send=post, single=post_single):
             indexed = {}
         for index, entry in enumerate(chunk):
             status, body = indexed.get(index, (503, {"error": "batch_unconfirmed"}))
-            answers.append({"id": entry["id"], "status": status, "body": body, "state": state(status, body)})
-    return answers
+            # The opt-in fallback may send a child before its parent is registered.
+            # Keep missing dependencies owed without changing the ordinary single path.
+            result_state = ("owed" if disabled and body.get("error") in ("unknown_step", "unknown_target")
+                            else state(status, body))
+            yield {"id": entry["id"], "status": status, "body": body, "state": result_state}
+
+
+def submit(entries, send=post, single=post_single):
+    return list(iter_submit(entries, send, single))
 
 
 def main():
@@ -120,9 +127,8 @@ def main():
     entries = [json.loads(line) for line in Path(sys.argv[2]).read_text().splitlines() if line.strip()]
     # Flush each confirmed chunk to disk. An interrupted later chunk cannot erase earlier answers.
     with Path(sys.argv[3]).open("w") as output:
-        for start in range(0, len(entries), MAX_ITEMS):
-            for result in submit(entries[start:start + MAX_ITEMS]):
-                print(json.dumps(result, separators=(",", ":")), file=output, flush=True)
+        for result in iter_submit(entries):
+            print(json.dumps(result, separators=(",", ":")), file=output, flush=True)
     return 0
 
 
