@@ -43,7 +43,7 @@ alive=0; for p in "${stuck[@]}"; do [[ -d /proc/$p ]] && alive=1; done
 (( t >= 4 && t <= 12 )) && ok "six stopped together (${t}s, not 6 x grace)" || bad "drain took ${t}s"
 (( $(grep -c 'stopped slot' "$ROOT/drain.log") == 6 )) && ok "each stop logged" || bad "stops not logged"
 tail_block=$(sed -n '/^final_drain \$(( END/,/time is up/p' tools/merger_loop.sh)
-grep -q 'MERGER_FINAL_DRAIN_AFTER_END:-1260' <<< "$tail_block" && ! grep -qE '^(wait_slots|wait *($|;|#))' <<< "$tail_block" &&
+grep -q 'MERGER_FINAL_DRAIN_AFTER_END:-1350' <<< "$tail_block" && ! grep -qE '^(wait_slots|wait *($|;|#))' <<< "$tail_block" &&
   [[ $(grep -n 'state_save' <<< "$tail_block" | head -1 | cut -d: -f1) -gt 1 ]] &&
   ok "drain capped after END, saves after it, no unbounded wait" || bad "job end: drain/saves/wait order"
 # the throttled-push line goes to stderr (git_merge.log); stdout is captured by verdict_one.sh

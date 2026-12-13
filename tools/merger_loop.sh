@@ -57,6 +57,9 @@ if [ -z "${MERGER_JOB_START:-}" ]; then
   MERGER_JOB_START=$(date -u +%s)
   STEP_AGE=$(ps -o etimes= -p "$$" 2>/dev/null | tr -d ' ')
   if [[ "$STEP_AGE" =~ ^[0-9]+$ ]]; then MERGER_JOB_START=$(( MERGER_JOB_START - STEP_AGE )); fi
+  # The shell's age misses the job's steps before it (checkout: 164 s seen on 13 Dec): unless the lookup below reads
+  # the job's own start, assume MERGER_CHECKOUT_ALLOWANCE (420 s) more, so the final drain and saves still fit.
+  MERGER_JOB_START=$(( MERGER_JOB_START - ${MERGER_CHECKOUT_ALLOWANCE:-420} ))
   if [[ ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ && ${GITHUB_RUN_ATTEMPT:-} =~ ^[0-9]+$ ]]; then
     # The run's creation time can precede runner assignment by hours. Use this
     # attempt's merge job, including checkout. One read for the life of the job.
@@ -64,7 +67,8 @@ if [ -z "${MERGER_JOB_START:-}" ]; then
       --jq '[.jobs[] | select(.name == "merge") | .started_at] | if length == 1 then .[0] else empty end' 2>/dev/null) || JOB_STARTED=""
     if [ -n "$JOB_STARTED" ]; then
       JOB_EPOCH=$(date -u -d "$JOB_STARTED" +%s 2>/dev/null) || JOB_EPOCH=""
-      if [[ "$JOB_EPOCH" =~ ^[1-9][0-9]*$ ]] && (( JOB_EPOCH <= MERGER_JOB_START )); then MERGER_JOB_START=$JOB_EPOCH; fi
+      # the job's real start (before the allowance above, which only covers a failed lookup)
+      if [[ "$JOB_EPOCH" =~ ^[1-9][0-9]*$ ]] && (( JOB_EPOCH <= MERGER_JOB_START + ${MERGER_CHECKOUT_ALLOWANCE:-420} )); then MERGER_JOB_START=$JOB_EPOCH; fi
     fi
   fi
   export MERGER_JOB_START
@@ -120,8 +124,9 @@ if [ -n "${MERGER_RESUME:-}" ]; then
   echo "merger: resumed on version $SELF_SHA"
 else
   : > "$ROOT/watch.txt"; : > "$ROOT/prev_inprog.tsv"
-  # 5 h 35 min: the job limit (355 min) less one worker limit (1200 s, the verdict_one.sh timeout below), so the last
-  # worker started before END still ends, and the final checkpoint is still saved, before GitHub stops the job.
+  # 5 h 25 min: the job limit (355 min) less 30 min (13 Dec, was 5 h 35 min): the last worker started before END (up
+  # to 90 s of preparation, then timeout -k 30 1200) still ends, and the final checkpoint is still saved, before
+  # GitHub stops the job (see final_drain at the end).
   START=$(date -u +%s); END=$(( START + ${MERGER_SECONDS:-19500} ))
   BPID=""; LAST_BACKLOG=0; LAST_SCAN=0
 fi
@@ -1668,11 +1673,11 @@ wait_durable_writer || exit 1
 # 13 Dec: an unbounded wait_slots here waited 20 minutes for one worker wedged since 11:28Z (its timeout had no -k)
 # until Actions cancelled the job: no final state save, the standby took over 41 minutes after the last merge. The job
 # has 1,800 s past END (timeout-minutes 355 vs MERGER_SECONDS 19500, was 20100: 13 Dec) and a worker at most 1,230 s
-# after its timeout starts (timeout -k 30 1200, plus its preparation): wait for every slot until END +
-# MERGER_FINAL_DRAIN_AFTER_END (1,260 s; ~540 s stay for the saves, the ledger and the upload, ~380 s if the job's
-# start was read late),
+# after its timeout starts (timeout -k 30 1200, after up to 90 s of preparation): wait for every slot until END +
+# MERGER_FINAL_DRAIN_AFTER_END (1,350 s; 450 s stay for the saves (<= 60 s), the ledger (<= 125 s) and the upload;
+# a job start read from the shell's age assumes 420 s of checkout before it),
 # as before, then stop what is left together; its rows stay queued (the next run's recovery sweep). Saves come after.
-final_drain $(( END + ${MERGER_FINAL_DRAIN_AFTER_END:-1260} ))
+final_drain $(( END + ${MERGER_FINAL_DRAIN_AFTER_END:-1350} ))
 printf '%s\n' "${QL[@]:$QI}" | awk 'NF' > queue.tsv; state_save
 echo stop > "$ROOT/ledger_loop.id"; kill "$LLOOP" 2>/dev/null; timeout -k 5 120 bash "$ROOT/base/tools/ledger_post.sh" once   # last lines
 wait "$LLOOP" 2>/dev/null
