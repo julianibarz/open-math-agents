@@ -233,12 +233,15 @@ split_claim_time() {
 }
 # split_site_commits: the fetched main's landings by the job's identity, "<commit> <claim it names>" a line: first-parent,
 # not a merge (the oldest fetched shows no parent: the fetch's shallow edge), authored and committed by the job's identity,
-# its subject "[site] N files (claim c...)" (as split_landed_here and "landed earlier" believe them)
+# its subject "[site] N files (claim c...)" (as split_landed_here and "landed earlier" believe them), or the publisher's
+# aggregated "[site] N files (claims c1 c2 ...)" of a turn (.github/publisher-lanes): one line for each claim it names
 split_site_commits() {
   git -C "$BC/rel.git" log --first-parent --format='%H%x09%P%x09%an%x09%ae%x09%cn%x09%ce%x09%s' refs/heads/main 2> /dev/null |
     awk -F'\t' -v n="$BOT_NAME" -v e="$BOT_EMAIL" \
-      'length($1) == 40 && $2 !~ / / && $3 == n && $4 == e && $5 == n && $6 == e && $7 ~ /^\[site\] [0-9]+ files \(claim c[0-9]+\)$/ {
-         cl = $7; sub(/^.*\(claim /, "", cl); sub(/\)$/, "", cl); print $1, cl }'
+      'length($1) == 40 && $2 !~ / / && $3 == n && $4 == e && $5 == n && $6 == e && $7 ~ /^\[site\] [0-9]+ files \(claims? c[0-9]+( c[0-9]+)*\)$/ {
+         cl = $7; sub(/^.*\(claims? /, "", cl); sub(/\)$/, "", cl)
+         if ($7 ~ /\(claim c/ && cl ~ / /) next   # ("(claim" names one claim only)
+         k = split(cl, all, " "); for (i = 1; i <= k; i++) print $1, all[i] }'
 }
 # split_claim_landings <claim> (release, an older site): the receipt numbers this claim's own landings on main name, one
 # a line, from main's history since the claim (its id is its UTC time, cYYYYMMDDHHMMSS...; an hour's margin). 1: main

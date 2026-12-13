@@ -762,8 +762,18 @@ jobs:
           LEANFAST_SECRET: ${{ secrets.LEANFAST_SECRET }}
           SITE_REMOTE_WAVES: ${{ vars.SITE_REMOTE_WAVES || '0' }}
           SITE_LAND_YIELD_CAP: ${{ vars.SITE_LAND_YIELD_CAP || '600' }}   # (a landing's wait for the merger's turn, at most; 0: no cap of its own)
+          # the decision store (tools/writer_admission.py offer-lane / wait / settle), read only while
+          # .github/publisher-lanes is "use" on main: this job's [site] landing goes to the publisher. Owner secret
+          # OMA_WRITER_PG_URL and variable OMA_WRITER_PG_CA_PEM, as the work job above (docs/durable-publisher.md)
+          OMA_WRITER_PG_URL: ${{ secrets.OMA_WRITER_PG_URL }}
+          OMA_WRITER_PG_CA_PEM: ${{ vars.OMA_WRITER_PG_CA_PEM }}
         run: |
           D=$RUNNER_TEMP/split; rc=0
+          if [[ -n $OMA_WRITER_PG_CA_PEM ]]; then   # (the store's CA, as writer-database-preflight.yml)
+            OMA_WRITER_PG_CA_FILE=$(mktemp "$RUNNER_TEMP/oma-writer-ca.XXXXXXXX"); printf '%s\n' "$OMA_WRITER_PG_CA_PEM" > "$OMA_WRITER_PG_CA_FILE"
+            export OMA_WRITER_PG_CA_FILE
+          fi
+          unset OMA_WRITER_PG_CA_PEM
           # (the deadline: this job's time limit less 10 minutes, from the job's start; the wait for the work run, then
           # SITE_SPLIT_LAND_MIN of its own)
           [[ $LAND_T0 =~ ^[0-9]{10}$ ]] || LAND_T0=$(date +%s)

@@ -1,5 +1,5 @@
 # PB3 review slot ending (sourced by tools/verdict_one.sh): under .github/merger-publisher use, an accepted and re-linted
-# pull request is offered to the durable store (tools/writer_admission.py offer-lane, migration 034) and the slot ends.
+# pull request is offered to the durable store (tools/writer_admission.py offer-lane, migration 035) and the slot ends.
 # tools/writer_publish.py (SolePublisher) is then the only writer that lands it on main.
 #   acknowledged | conflict: the store holds this head's decision (pending)      -> writer-pending.flag, exit 0
 #   merged:                  this exact head already landed through the store    -> exit 0

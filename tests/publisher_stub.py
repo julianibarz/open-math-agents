@@ -38,13 +38,16 @@ def rows():
     return json.loads(read("rows.json", "{}"))
 
 
+REPO = [WS]   # where publish() builds: the lane's checkout, or ("publish elsewhere") a mirror of its own
+
+
 def git(*a, inp=None, env=None):
     e = dict(os.environ, **(env or {}))
-    return subprocess.run(["git", "-C", WS, *a], check=True, capture_output=True, text=True, input=inp, env=e).stdout.strip()
+    return subprocess.run(["git", "-C", REPO[0], *a], check=True, capture_output=True, text=True, input=inp, env=e).stdout.strip()
 
 
 def main_now():
-    git("fetch", "-q", "--no-tags", "origin", "+refs/heads/main:refs/pub/main")
+    git("fetch", "-q", "--no-tags", "origin" if REPO[0] == WS else ORIGIN, "+refs/heads/main:refs/pub/main")
     return git("rev-parse", "refs/pub/main")
 
 
@@ -70,7 +73,7 @@ def publish(row, claims=None):
         c = git("commit-tree", tree, "-p", base, "-m", msg, env=BOT)
     else:
         c = git("commit-tree", tree, "-p", base, *sum((["-p", p] for p in row["parents"]), []), "-m", row["message"], env=BOT)
-    git("push", "-q", "origin", f"{c}:refs/heads/main")
+    git("push", "-q", "origin" if REPO[0] == WS else ORIGIN, f"{c}:refs/heads/main")
     append("published.log", f"{row['lane']} {row['key']} {c}")
     return c
 
@@ -114,6 +117,12 @@ def main():
         with open(path("answers"), "w", encoding="utf-8") as f: f.write("".join(l + "\n" for l in lines[1:]))
         row = rows().get(f"{lane} {key} {head}")
         if ans == "publish":
+            print("merged " + publish(row)); return
+        if ans == "publish elsewhere":   # (as the real publisher: built in a clone of its own, so the lane has none of it)
+            mirror = path("elsewhere.git")
+            if os.path.isdir(mirror): subprocess.run(["rm", "-rf", mirror], check=True)
+            subprocess.run(["git", "clone", "-q", "--mirror", ORIGIN, mirror], check=True, capture_output=True)
+            REPO[0] = mirror
             print("merged " + publish(row)); return
         if ans.startswith("aggregate"):
             print("merged " + publish(row, ans.split()[1:])); return

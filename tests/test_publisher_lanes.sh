@@ -111,5 +111,41 @@ printf '%s\n' "31 $E3 proofs/c.lean" | outbox_put offered c4 "$K2" -
 sed -i "s/^[0-9]*\t/1\t/" "$SITE_OUTBOX"; outbox_replay 1
 [[ ! -s $SITE_OUTBOX ]] || fail "expired: $(cat "$SITE_OUTBOX")"
 
+# tools/site_split.sh's release reads the claims a landing names on main: the publisher's aggregated
+# "[site] N files (claims c1 c2 ...)" names each of its claims, as "(claim c...)" names its one.
+rel=$(
+  BOT_NAME='github-actions[bot]' BOT_EMAIL='41898282+github-actions[bot]@users.noreply.github.com'
+  BC="$fx/rel"; mkdir -p "$BC"; git init -q --bare -b main "$BC/rel.git"
+  log() { :; }; die() { exit 9; }
+  # shellcheck source=/dev/null
+  source "$here/tools/site_split.sh"
+  t=$(git -C "$BC/rel.git" mktree < /dev/null)
+  bot() { GIT_AUTHOR_NAME=$BOT_NAME GIT_AUTHOR_EMAIL=$BOT_EMAIL GIT_COMMITTER_NAME=$BOT_NAME GIT_COMMITTER_EMAIL=$BOT_EMAIL \
+            git -C "$BC/rel.git" commit-tree "$t" "$@"; }
+  a=$(bot -m base); b=$(bot -p "$a" -m '[site] 2 files (claim c20261213100000001)')
+  c=$(bot -p "$b" -m '[site] 3 files (claims c20261213100000002 c20261213100000003)')
+  d=$(bot -p "$c" -m '[site] 1 files (claim c20261213100000004 c20261213100000005)')   # (not a landing subject)
+  git -C "$BC/rel.git" update-ref refs/heads/main "$d"
+  split_site_commits | while read -r h cl; do
+    printf '%s %s\n' "$([[ $h == "$b" ]] && echo b || { [[ $h == "$c" ]] && echo c || echo other; })" "$cl"; done
+)
+[[ $rel == $'c c20261213100000002\nc c20261213100000003\nb c20261213100000001' ]] || fail "split_site_commits: $rel"
+
+# Every step of batch-pr.yml that lands a [batch] or [site] row can reach the decision store: the owner secret
+# OMA_WRITER_PG_URL and the CA variable in its env, the CA written to a file of its own (the site_land job included).
+python3 -I - "$here/.github/workflows/batch-pr.yml" <<'PY' || fail "batch-pr.yml: a landing step without the store's URL or CA"
+import sys, yaml
+jobs = yaml.safe_load(open(sys.argv[1]))['jobs']
+bad = []
+for name, job in jobs.items():
+    for step in job.get('steps', []):
+        run, env = step.get('run', ''), step.get('env', {}) or {}
+        lands = 'tools/batch_pr.sh' in run or ('tools/site_batch.sh' in run and 'SITE_SPLIT=land' in run)
+        if lands and not ('OMA_WRITER_PG_URL' in env and 'OMA_WRITER_PG_CA_PEM' in env and 'OMA_WRITER_PG_CA_FILE' in run):
+            bad.append(f"{name}: {step.get('name')}")
+print('\n'.join(bad), file=sys.stderr)
+sys.exit(1 if bad else 0)
+PY
+
 if (( FAILS )); then echo "$FAILS failure(s)" >&2; exit 1; fi
 echo "test_publisher_lanes: ok"

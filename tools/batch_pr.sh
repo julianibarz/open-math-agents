@@ -749,6 +749,15 @@ lane_request() {  # $1 the main it was planned on, $2 the commit built there -> 
     jq -sc --arg h "$HEAD_SHA" --arg base "$1" --arg c "$2" --arg m "$msg" --argjson pr "$PR" --arg a "$AUTHOR" \
       '{files: ., receipts: [], parents: [$h], checked_base: $base, commit: $c, message: $m, pr: $pr, author: $a, objects_ref: "refs/pull/\($pr)/head"}' > "$BC/lane.request.json"
 }
+lane_fetch_merged() {  # $1 the publisher's commit: fetched into this clone with its first parent (the credit, the holds
+  local t                # and the comment below read both); 1 when it still cannot be read
+  for t in 1 2 3; do
+    if "${G[@]}" cat-file -e "$1^{commit}" 2>/dev/null && "${G[@]}" cat-file -e "$1^1^{commit}" 2>/dev/null; then return 0; fi
+    "${G[@]}" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" 2>/dev/null ||
+      "${G[@]}" fetch -q --no-tags origin "$1" 2>/dev/null || sleep $(( 3 * t ))
+  done
+  "${G[@]}" cat-file -e "$1^{commit}" 2>/dev/null && "${G[@]}" cat-file -e "$1^1^{commit}" 2>/dev/null
+}
 lane_land() {  # sets MERGED, or HEAD_MOVED / NOTHING_LEFT (the caller sets PUSH_FAILED when none of them is set)
   local tries=0 max=${BATCH_LANE_OFFERS:-3} res at hs live c
   [[ $max =~ ^[1-9][0-9]?$ ]] || max=3
@@ -769,7 +778,10 @@ lane_land() {  # sets MERGED, or HEAD_MOVED / NOTHING_LEFT (the caller sets PUSH
     log "#$PR: ${#LANDED[@]} files offered to the publisher (lane batch, planned on ${live:0:12})"
     res=$(lane_offer_wait batch "$PR" "$HEAD_SHA" "$at" "$BC/lane.request.json" "${BATCH_LANE_WAIT:-1200}")
     case $res in
-      "merged "*) MERGED=${res#merged }; log "#$PR: merged by the publisher in $MERGED"; return 0 ;;
+      "merged "*) MERGED=${res#merged }; log "#$PR: merged by the publisher in $MERGED"
+        # (the publisher built that commit on its own clone: fetched here before the credit and holds read it)
+        lane_fetch_merged "$MERGED" || die "#$PR: merged by the publisher in $MERGED, but that commit could not be fetched: the credit sweep pays it"
+        return 0 ;;
       returned*) log "#$PR: returned whole by the publisher (${res#returned }): planned again on main" ;;
       timeout) log "#$PR: offered, not merged within ${BATCH_LANE_WAIT:-1200}s: left open (its row stays in the store)"; return 0 ;;
       *) log "#$PR: the publisher took no row (${res#refused }): left open, tried again later"; return 0 ;;

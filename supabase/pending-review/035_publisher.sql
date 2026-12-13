@@ -1,20 +1,29 @@
--- 034: one durable decision store for every publication lane (Phase B, PB1).
+-- 035: one durable decision store for every publication lane (Phase B, PB1).
 -- PENDING REVIEW, NOT APPLIED. Applies on top of 028_merger_handoff.sql in one transaction
 -- (psql -1 -v ON_ERROR_STOP=1 -f). Idempotent: running it twice changes nothing.
--- Rollback: 034_publisher_rollback.sql.
+-- Rollback: 035_publisher_rollback.sql.
 --
 -- What it does:
 -- * review gains lane ('pr'|'batch'|'site'), ref_key (PR number or site claim id), filing_at, files
 --   ([{path,blob,mode}]), receipts, parents and offered_at. The unique key becomes (lane, ref_key, head).
---   Existing rows are back-filled as lane 'pr' with ref_key = pr and filing_at = to_timestamp(pr), which
---   keeps 028's PR-number order exactly (to_timestamp(pr) is also the default for a PR-lane offer that
---   gives no filing_at, so the unchanged 16-slot `offer ... 128` path orders as before).
--- * review_file(review_id, path, blob, mode): one row per landed file. Same-path order across lanes is
---   (path, filing_at, id) over undecided rows, in review_state(), pending() and stage().
--- * publisher_limits singleton replaces the constants 128/512 (pending), 64 (stage members),
---   256 (unacknowledged-credit stop) and 32 (credit claim batch). It also holds the cool-down (90 s, as
---   in 028) and the longest admission window one admission() call may grant (15 min).
--- * admission() loses the 75 s window: admission is open while publisher.admit_until > now().
+--   Existing rows are back-filled as lane 'pr' with ref_key = pr. Their filing time (the PR's createdAt) is not
+--   in 028, so they get filing_known = false and filing_at = to_timestamp(pr) (PR-number order, which is createdAt
+--   order: GitHub numbers PRs in creation order). The same holds for a PR-lane offer that gives no filing_at.
+--   An unknown filing time is never compared with a real one: offer() answers 'closed' while an undecided row of
+--   the other kind is on one of the offered paths. So on every path the undecided rows are either all unknown (PR
+--   rows, PR-number order) or all known (real filing times), and no lane row is ever ordered behind a 1970 time.
+-- * review_file(review_id, path, blob, mode, filing_at): one row per landed file, with that file's own filing time
+--   (files[].filing_at of the offer, else the row's). Same-path order across lanes is (path, file filing_at, id) over
+--   undecided rows, in review_state(), pending(), frontier() and stage(): a [site] row whose receipts were filed at
+--   different times is ordered on each path by that path's receipt, never by the row's earliest.
+-- * publisher_limits singleton holds the sole publisher's limits: pending 20000, stage members 500,
+--   unacknowledged-credit stop 5000, credit claim batch 500, cool-down 90 s, admission window up to 15 min.
+--   They apply only while in_use, which only the sole publisher sets (admission(window_end, true), PB3
+--   .github/merger-publisher use). Until then, and again after any admission(NULL) or 028-style admission(window_end)
+--   (switch off, drain, the dedicated writer), effective_limits() answers 028's constants exactly: pending 512,
+--   stage members 64, credit stop 256, claim batch 32, cool-down 90 s, admission window 75 s, release hold 90 s.
+--   Applying 035 with the switch off therefore changes no limit.
+-- * admission is open while publisher.admit_until > now().
 --   An offer of a row that already exists (pending, merged or retry) is answered even when closed.
 -- * disposition 'shadow': written by `writer_admission.py offer --shadow`. A shadow row is never pending,
 --   never staged, never credited, never blocks a same-path review and is not part of teardown.
@@ -37,9 +46,25 @@ create table if not exists merger_handoff.publisher_limits (
     credit_stop integer not null default 5000 check (credit_stop between 1 and 1000000),
     credit_claim_batch integer not null default 500 check (credit_claim_batch between 1 and 10000),
     cooldown_seconds integer not null default 90 check (cooldown_seconds between 0 and 3600),
-    admit_window_seconds integer not null default 900 check (admit_window_seconds between 1 and 900)
+    admit_window_seconds integer not null default 900 check (admit_window_seconds between 1 and 900),
+    -- Set by the sole publisher's admission only (see effective_limits).
+    in_use boolean not null default false
 );
 insert into merger_handoff.publisher_limits default values on conflict do nothing;
+
+-- The limits in force: publisher_limits while the sole publisher is in use, otherwise 028's constants.
+create or replace function merger_handoff.effective_limits()
+returns merger_handoff.publisher_limits language sql stable set search_path = merger_handoff, pg_catalog as $$
+    select row(l.singleton,
+               case when l.in_use then l.pending else 512 end,
+               case when l.in_use then l.stage_members else 64 end,
+               case when l.in_use then l.credit_stop else 256 end,
+               case when l.in_use then l.credit_claim_batch else 32 end,
+               case when l.in_use then l.cooldown_seconds else 90 end,
+               case when l.in_use then l.admit_window_seconds else 75 end,
+               l.in_use)::publisher_limits
+    from publisher_limits l where l.singleton;
+$$;
 
 -- Immutable helpers for the row checks below.
 create or replace function merger_handoff.oids_ok(items text[])
@@ -55,6 +80,8 @@ alter table merger_handoff.review
     add column if not exists receipts jsonb,
     add column if not exists parents text[],
     add column if not exists offered_at timestamptz,
+    -- false: filing_at is a stand-in (to_timestamp(pr)), never compared with a real filing time (offer).
+    add column if not exists filing_known boolean not null default true,
     -- Lane extras the publisher needs to land a row: {commit, message, objects_ref, author, claim, pr}
     -- ([batch]: the message verbatim and refs/pull/<n>/head; [site]: Receipt:/Submitted-by: lines and the staging tag).
     add column if not exists landing jsonb,
@@ -64,6 +91,7 @@ alter table merger_handoff.review
 update merger_handoff.review set
     ref_key = pr::text,
     filing_at = to_timestamp(pr),
+    filing_known = false,
     files = jsonb_build_array(jsonb_build_object('path', path, 'blob', blob, 'mode', mode)),
     parents = array[head::text]
 where ref_key is null;
@@ -117,14 +145,15 @@ create table if not exists merger_handoff.review_file (
     path text not null check (path ~ '^(proofs|statements|reductions)/[A-Za-z0-9_.''-]+[.]lean$'),
     blob merger_handoff.oid not null,
     mode text not null check (mode in ('new', 'replace') and (mode = 'new' or path like 'proofs/%')),
+    filing_at timestamptz not null,
     primary key (review_id, path)
 );
-insert into merger_handoff.review_file (review_id, path, blob, mode)
-    select id, path, blob, mode from merger_handoff.review r
+insert into merger_handoff.review_file (review_id, path, blob, mode, filing_at)
+    select id, path, blob, mode, filing_at from merger_handoff.review r
     where r.lane = 'pr' and not exists (select from merger_handoff.review_file f where f.review_id = r.id);
 
 drop index if exists merger_handoff.review_waiting;
-create index if not exists review_file_order on merger_handoff.review_file (path, review_id);
+create index if not exists review_file_order on merger_handoff.review_file (path, filing_at, review_id);
 create index if not exists review_undecided on merger_handoff.review (filing_at, id) where disposition is null;
 create index if not exists review_pr_head on merger_handoff.review (pr, head) where lane = 'pr';
 -- Entry-hash lookups for the never-twice rule across site claims (site_duplicate).
@@ -134,17 +163,24 @@ create index if not exists review_site_receipts on merger_handoff.review using g
 alter table merger_handoff.credit drop constraint if exists credit_merge_key;
 create index if not exists credit_merge on merger_handoff.credit (merge);
 
--- True when an undecided row on one of this row's paths is filed earlier (path, filing_at, id).
+-- True when an undecided row on one of this row's paths is filed earlier on that path (path, file filing_at, id).
 create or replace function merger_handoff.has_older(item bigint)
 returns boolean language sql stable set search_path = merger_handoff, pg_catalog as $$
     select exists (
-        select from review r
-        join review_file f on f.review_id = r.id
-        join review_file g on g.path = f.path and g.review_id <> r.id
+        select from review_file f
+        join review_file g on g.path = f.path and g.review_id <> f.review_id
         join review o on o.id = g.review_id and o.disposition is null
-        where r.id = item and (o.filing_at, o.id) < (r.filing_at, r.id));
+        where f.review_id = item and (g.filing_at, g.review_id) < (f.filing_at, f.review_id));
 $$;
 
+-- offer() changes signature, so it is dropped and re-created: keep the EXECUTE grants it had (other roles than its
+-- owner; PUBLIC is revoked below anyway) instead of relying on the operator to re-run the grant block.
+create temp table if not exists offer_grantees (role name primary key) on commit drop;
+insert into offer_grantees
+    select r.rolname from pg_proc p cross join lateral aclexplode(p.proacl) a join pg_roles r on r.oid = a.grantee
+    where p.pronamespace = 'merger_handoff'::regnamespace and p.proname = 'offer' and a.privilege_type = 'EXECUTE'
+      and a.grantee <> p.proowner
+    on conflict do nothing;
 drop function if exists merger_handoff.offer(jsonb, integer);
 drop function if exists merger_handoff.offer(jsonb, integer, boolean);
 -- pending_limit (optional) can only tighten publisher_limits.pending. shadow writes disposition 'shadow'
@@ -158,7 +194,7 @@ declare
     single jsonb;
     target bigint;
 begin
-    select * into limits from publisher_limits where singleton;
+    select * into limits from effective_limits();
     if pending_limit is not null and pending_limit not between 1 and limits.pending then
         raise exception 'invalid pending limit';
     end if;
@@ -170,7 +206,10 @@ begin
         end if;
         incoming.files := single;
         incoming.ref_key := coalesce(incoming.ref_key, incoming.pr::text);
+        incoming.filing_known := incoming.filing_at is not null;
         incoming.filing_at := coalesce(incoming.filing_at, to_timestamp(incoming.pr));
+    else
+        incoming.filing_known := true;
     end if;
     incoming.parents := coalesce(incoming.parents,
         case when incoming.lane = 'site' then '{}'::text[] else array[incoming.head::text] end);
@@ -200,9 +239,16 @@ begin
         -- A staged younger member on the same path would publish first.
         if exists (select from attempt a join lateral jsonb_to_recordset(a.members) m(id bigint) on true
             join review_file f on f.review_id = m.id
-            join review r on r.id = m.id
-            join jsonb_to_recordset(incoming.files) i(path text) on i.path = f.path
-            where incoming.filing_at < r.filing_at) then
+            join jsonb_to_recordset(incoming.files) i(path text, filing_at timestamptz) on i.path = f.path
+            where coalesce(i.filing_at, incoming.filing_at) < f.filing_at) then
+            return 'closed';
+        end if;
+        -- An unknown filing time (a 028-era row, or a PR offer without createdAt) and a real one never share a
+        -- path while undecided: the later offer waits until the other row is decided.
+        if exists (select from jsonb_to_recordset(incoming.files) i(path text)
+            join review_file f on f.path = i.path
+            join review r on r.id = f.review_id and r.disposition is null and r.id is distinct from existing.id
+            where r.filing_known <> incoming.filing_known) then
             return 'closed';
         end if;
         if ((select count(*) from review where disposition is null)
@@ -215,7 +261,8 @@ begin
         target := existing.id;
         update review set pr = incoming.pr, checked_base = incoming.checked_base,
             policy_tree = incoming.policy_tree, blob = incoming.blob, path = incoming.path, mode = incoming.mode,
-            queue_row = incoming.queue_row, filing_at = incoming.filing_at, files = incoming.files,
+            queue_row = incoming.queue_row, filing_at = incoming.filing_at, filing_known = incoming.filing_known,
+            files = incoming.files,
             receipts = incoming.receipts, parents = incoming.parents, offered_at = clock_timestamp(),
             landing = incoming.landing, returned_reason = null,
             disposition = case when shadow then 'shadow' end
@@ -223,30 +270,52 @@ begin
         delete from review_file where review_id = target;
     else
         insert into review (lane, ref_key, pr, head, checked_base, policy_tree, blob, path, mode, queue_row,
-                            filing_at, files, receipts, parents, offered_at, landing, disposition)
+                            filing_at, filing_known, files, receipts, parents, offered_at, landing, disposition)
         values (incoming.lane, incoming.ref_key, incoming.pr, incoming.head, incoming.checked_base,
                 incoming.policy_tree, incoming.blob, incoming.path, incoming.mode, incoming.queue_row,
-                incoming.filing_at, incoming.files, incoming.receipts, incoming.parents, clock_timestamp(),
+                incoming.filing_at, incoming.filing_known, incoming.files, incoming.receipts, incoming.parents, clock_timestamp(),
                 incoming.landing, case when shadow then 'shadow' end)
         returning id into target;
     end if;
-    insert into review_file (review_id, path, blob, mode)
-        select target, f.path, f.blob, f.mode
-        from jsonb_to_recordset(incoming.files) f(path text, blob text, mode text);
+    insert into review_file (review_id, path, blob, mode, filing_at)
+        select target, f.path, f.blob, f.mode, coalesce(f.filing_at, incoming.filing_at)
+        from jsonb_to_recordset(incoming.files) f(path text, blob text, mode text, filing_at timestamptz);
     return case when shadow then 'shadow' else 'acknowledged' end;
 end;
 $$;
+do $do$
+declare
+    grantee name;
+begin
+    for grantee in select role from offer_grantees loop
+        execute format('grant execute on function merger_handoff.offer(jsonb, integer, boolean) to %I', grantee);
+    end loop;
+end;
+$do$;
 
--- No 75 s window: the publisher refreshes at most once a minute, up to admit_window_seconds ahead.
-create or replace function merger_handoff.admission(window_end timestamptz)
+-- sole = true (the sole publisher, under .github/merger-publisher use): publisher_limits apply (in_use), and one call
+-- opens admission for up to admit_window_seconds; the publisher refreshes it at most once a minute. Any other call
+-- (a close, a drain, the dedicated writer's 028-style admission(window_end)) clears in_use: 028's limits and 75 s.
+create or replace function merger_handoff.admission(window_end timestamptz, sole boolean)
 returns boolean language sql set search_path = merger_handoff, pg_catalog as $$
-    with changed as (
+    with mode as (
+        update publisher_limits set in_use = coalesce(sole, false) and window_end is not null
+        where singleton and in_use is distinct from (coalesce(sole, false) and window_end is not null)
+        returning in_use
+    ), changed as (
         update publisher set admit_until = case when window_end is not null
-            then least(window_end, clock_timestamp()
-                       + make_interval(secs => (select admit_window_seconds from publisher_limits where singleton))) end
+            then least(window_end, clock_timestamp() + make_interval(secs => (
+                select case when coalesce(sole, false) then admit_window_seconds else 75 end
+                from publisher_limits where singleton))) end
         where singleton
         returning singleton
     ) select exists(select from changed);
+$$;
+
+-- 028 signature (the dedicated writer): 028's 75 s window and limits.
+create or replace function merger_handoff.admission(window_end timestamptz)
+returns boolean language sql set search_path = merger_handoff, pg_catalog as $$
+    select merger_handoff.admission(window_end, false);
 $$;
 
 -- 028 signature, PR lane. PR-lane rows still order by PR number; a row of another lane blocks when it was
@@ -260,7 +329,7 @@ create or replace function merger_handoff.review_state(
         when exists (select from review_file f join review r on r.id = f.review_id
                      where f.path = file_path and r.disposition is null and (
                         (r.lane = 'pr' and r.pr < number) or
-                        (r.lane <> 'pr' and r.filing_at < coalesce(
+                        (r.lane <> 'pr' and f.filing_at < coalesce(
                             (select o.filing_at from review o where o.lane = 'pr' and o.pr = number and o.head = revision),
                             'infinity'::timestamptz)))) then 'blocked'
         else 'ordinary'
@@ -275,7 +344,7 @@ create or replace function merger_handoff.review_state(
         when exists (select from review where lane = lane_name and ref_key = key and head = revision and disposition = 'merged') then 'merged'
         when exists (select from review where lane = lane_name and ref_key = key and head = revision and disposition is null) then 'pending'
         when exists (select from review_file f join review r on r.id = f.review_id
-                     where f.path = file_path and r.disposition is null and r.filing_at < filed) then 'blocked'
+                     where f.path = file_path and r.disposition is null and f.filing_at < filed) then 'blocked'
         else 'ordinary'
     end;
 $$;
@@ -314,7 +383,7 @@ returns setof merger_handoff.review language sql stable set search_path = merger
     select r.* from review r
     where r.disposition is null and not has_older(r.id)
     order by r.filing_at, r.id
-    limit greatest(0, least(batch_width, (select stage_members from publisher_limits where singleton)));
+    limit greatest(0, least(batch_width, (select stage_members from effective_limits())));
 $$;
 
 create or replace function merger_handoff.stage(plan jsonb)
@@ -326,7 +395,7 @@ declare
     limits publisher_limits;
 begin
     select greatest(attempted_at, settled_at) into last_attempt from publisher where singleton for update;
-    select * into limits from publisher_limits where singleton;
+    select * into limits from effective_limits();
     if last_attempt + make_interval(secs => limits.cooldown_seconds) > clock_timestamp()
        or exists (select from attempt) then
         return false;
@@ -369,7 +438,7 @@ returns setof merger_handoff.review language sql stable set search_path = merger
         select distinct on (f.path) f.path, r.id
         from review_file f join review r on r.id = f.review_id
         where r.disposition is null
-        order by f.path, r.filing_at, r.id
+        order by f.path, f.filing_at, r.id
     )
     select r.* from review r
     where r.disposition is null
@@ -377,7 +446,7 @@ returns setof merger_handoff.review language sql stable set search_path = merger
       and not exists (select from review_file f where f.review_id = r.id
                       and not exists (select from first_per_path p where p.path = f.path and p.id = r.id))
     order by r.filing_at, r.id
-    limit greatest(0, least(batch_width, (select stage_members from publisher_limits where singleton)));
+    limit greatest(0, least(batch_width, (select stage_members from effective_limits())));
 $$;
 
 -- The sole publisher's stage: a start-based gap (gap_seconds after the previous attempt started, and never before it
@@ -395,7 +464,7 @@ begin
         raise exception 'invalid push gap';
     end if;
     select attempted_at, settled_at into last_start, last_settle from publisher where singleton for update;
-    select * into limits from publisher_limits where singleton;
+    select * into limits from effective_limits();
     if last_start + make_interval(secs => gap_seconds) > clock_timestamp() or last_settle > clock_timestamp()
        or exists (select from attempt) then
         return false;
@@ -487,10 +556,11 @@ declare
     last_attempt timestamptz;
 begin
     select attempted_at into last_attempt from publisher where singleton for update;
-    -- Hold at least the sole publisher's push kill (150 s, at most 300 s) plus margin: a push may still land until then.
+    -- In use: hold at least the sole publisher's push kill (150 s, at most 300 s) plus margin, as a push may still land
+    -- until then. Otherwise 028's 90 s.
     if owner_tip is null or last_attempt is null or last_attempt
-           + make_interval(secs => greatest(310, (select cooldown_seconds from publisher_limits where singleton)))
-           > clock_timestamp() then
+           + make_interval(secs => (select case when in_use then greatest(310, cooldown_seconds) else 90 end
+                                    from effective_limits())) > clock_timestamp() then
         return false;
     end if;
     delete from attempt where singleton and owner_before <> owner_tip and owner_after <> owner_tip
@@ -511,7 +581,7 @@ language sql set search_path = merger_handoff, pg_catalog as $$
         select c.review_id from credit c join review r on r.id = c.review_id and r.lane = 'pr'
         where c.acknowledged_at is null and c.next_attempt_at <= statement_timestamp()
         order by c.next_attempt_at, c.review_id
-        limit greatest(0, least(batch_size, (select credit_claim_batch from publisher_limits where singleton)))
+        limit greatest(0, least(batch_size, (select credit_claim_batch from effective_limits())))
         for update of c skip locked
     ), claimed as (
         update credit c set claim = token, next_attempt_at = statement_timestamp() + interval '5 minutes'
@@ -529,7 +599,7 @@ language sql set search_path = merger_handoff, pg_catalog as $$
         select c.review_id from credit c join review r on r.id = c.review_id and r.lane = lane_name
         where c.acknowledged_at is null and c.next_attempt_at <= statement_timestamp()
         order by c.next_attempt_at, c.review_id
-        limit greatest(0, least(batch_size, (select credit_claim_batch from publisher_limits where singleton)))
+        limit greatest(0, least(batch_size, (select credit_claim_batch from effective_limits())))
         for update of c skip locked
     ), claimed as (
         update credit c set claim = token, next_attempt_at = statement_timestamp() + interval '5 minutes'
@@ -543,7 +613,7 @@ $$;
 create or replace function merger_handoff.cooled_down()
 returns boolean language sql stable set search_path = merger_handoff, pg_catalog as $$
     select coalesce(greatest(attempted_at, settled_at)
-                    + make_interval(secs => (select cooldown_seconds from publisher_limits where singleton))
+                    + make_interval(secs => (select cooldown_seconds from effective_limits()))
                     <= statement_timestamp(), true)
         and not exists (select from attempt)
     from publisher where singleton;

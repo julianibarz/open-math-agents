@@ -135,7 +135,7 @@ grep -q 'shadow offer: skipped (store slow or down in the last minute)' vlog.txt
 rm publisher-shadow.down
 echo 'Failed and slow shadow offers left the ordinary merge and credit unchanged.'
 
-# With an isolated Postgres fixture carrying migration 034: the real CLI stores one 'shadow' row, never pending.
+# With an isolated Postgres fixture carrying migration 035: the real CLI stores one 'shadow' row, never pending.
 if [[ ${OMA_TEST_HANDOFF_DB:-0} == 1 ]]; then
   echo real > stub
   export OMA_REAL_TOOLS="$repo/tools"

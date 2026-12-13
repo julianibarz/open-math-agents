@@ -23,7 +23,7 @@ def sql(query):
     return subprocess.check_output(PSQL, input=query, text=True).strip()
 
 
-def has_034():
+def has_035():
     return HANDOFF_DB and sql("select to_regclass('merger_handoff.review_file') is not null;") == 't'
 
 
@@ -182,7 +182,7 @@ class AdmissionTest(Fixture):
 
 
 class LaneContractTest(unittest.TestCase):
-    """034 request validation (no database)."""
+    """035 request validation (no database)."""
 
     def test_lane_request_validation(self):
         files = [dict(path='proofs/a.lean', blob=oid(1), mode='new'),
@@ -257,9 +257,9 @@ class LaneContractTest(unittest.TestCase):
             self.assertEqual(result.stdout, '')
 
 
-@unittest.skipUnless(has_034(), 'requires isolated Postgres fixture with migration 034')
+@unittest.skipUnless(has_035(), 'requires isolated Postgres fixture with migration 035')
 class PublisherStoreTest(Fixture):
-    """Migration 034: lanes, filing order across lanes, limits, shadow rows."""
+    """Migration 035: lanes, filing order across lanes, limits, shadow rows."""
 
     def setUp(self):
         super().setUp()
@@ -275,7 +275,8 @@ class PublisherStoreTest(Fixture):
                INSERT INTO merger_handoff.publisher_limits DEFAULT VALUES;""")
 
     def open_admission(self):
-        self.assertEqual(sql("SELECT merger_handoff.admission(now() + interval '10 minutes');"), 't')
+        # The sole publisher's admission (publisher_limits in use).
+        self.assertEqual(sql("SELECT merger_handoff.admission(now() + interval '10 minutes', true);"), 't')
 
     def close_admission(self):
         self.assertEqual(sql('SELECT merger_handoff.admission(NULL);'), 't')
@@ -353,6 +354,37 @@ class PublisherStoreTest(Fixture):
         self.assertEqual(claimed, 'site claim-7')
         self.assertEqual([r['pr'] for r in waiting()], [19])
 
+    def test_each_path_is_ordered_by_its_own_file_filing_time(self):
+        self.open_admission()
+        other = 'proofs/other.lean'
+        # A [site] row filed at 10:00 (its earliest receipt) whose receipt for `other` was filed at 10:20.
+        site = lane_request('site', 'c1', oid(0x41), '2026-12-13T10:00:00Z', dict(
+            files=[dict(path=self.path, blob=oid(0x42), mode='new', filing_at='2026-12-13T10:00:00Z'),
+                   dict(path=other, blob=oid(0x43), mode='new', filing_at='2026-12-13T10:20:00+00:00')],
+            checked_base=self.base))
+        self.assertEqual(offer(site), 'acknowledged')
+        self.assertEqual(offer(site), 'acknowledged')  # the same request again (normalised times) is the same row
+        request = self.request()
+        # A PR on `other` filed at 10:10 goes before the receipt filed at 10:20 there (the row's 10:00 does not count) ...
+        late = dict(request, pr=20, queue_row=self.queue_row.replace('50\t', '60\t', 1), path=other,
+                    filing_at=filing_time('2026-12-13T10:10:00Z'))
+        # ... and a PR on the first path filed at 10:05 waits behind that path's receipt (10:00).
+        early = dict(request, filing_at=filing_time('2026-12-13T10:05:00Z'))
+        self.assertEqual(offer(late), 'acknowledged')
+        self.assertEqual(offer(early), 'acknowledged')
+        ids = {key: self.stored(*key)['id'] for key in (('site', 'c1'), ('pr', '20'), ('pr', '19'))}
+        frontier = [int(n) for n in sql('SELECT id FROM merger_handoff.frontier(50);').split()]
+        self.assertEqual(frontier, [ids['pr', '20']])
+        self.assertEqual(sql(f"SELECT filing_at = '2026-12-13T10:20:00Z' FROM merger_handoff.review_file "
+                             f"WHERE review_id = {ids['site', 'c1']} AND path = '{other}';"), 't')
+        five = "SELECT merger_handoff.review_state('pr', '31', '{}', '{}', '{}');"
+        self.assertEqual(sql(five.format(oid(0x31), other, '2026-12-13T10:15:00Z')), 'blocked')  # PR 20 at 10:10
+        self.assertEqual(sql(five.format(oid(0x31), other, '2026-12-13T10:05:00Z')), 'ordinary')  # nothing before
+        with self.assertRaises(ValueError):  # the PR lane's one file has the row's own time only
+            lane_request('pr', '19', self.head, '2026-12-13T10:00:00Z', dict(
+                files=[dict(path=self.path, blob=oid(0x42), mode='new', filing_at='2026-12-13T10:00:00Z')],
+                checked_base=self.base, policy_tree=self.base, queue_row=self.queue_row))
+
     def test_site_members_share_one_aggregated_commit(self):
         sql('UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 0;')
         self.open_admission()
@@ -393,12 +425,48 @@ class PublisherStoreTest(Fixture):
         self.assertEqual(sql(f'SELECT merger_handoff.return_to_review(ARRAY[{row_id}]::bigint[]);'), 't')
         self.assertEqual(offer(request), 'retry')
         self.assertEqual(self.cli('wait', 'pr', '19', self.head, '0'), 'returned retry')
-        # No 75 s window: one admission call lasts until its own end (at most admit_window_seconds).
-        self.assertEqual(sql("SELECT merger_handoff.admission(now() + interval '10 minutes');"), 't')
+        # The sole publisher: one admission call lasts until its own end (at most admit_window_seconds).
+        self.assertEqual(sql("SELECT merger_handoff.admission(now() + interval '10 minutes', true);"), 't')
         self.assertEqual(sql("SELECT admit_until > now() + interval '9 minutes' FROM merger_handoff.publisher;"), 't')
-        self.assertEqual(sql("SELECT merger_handoff.admission(now() + interval '2 hours');"), 't')
+        self.assertEqual(sql("SELECT merger_handoff.admission(now() + interval '2 hours', true);"), 't')
         self.assertEqual(sql("SELECT admit_until <= now() + interval '15 minutes' FROM merger_handoff.publisher;"),
                          't')
+        # The dedicated writer's 028 call keeps 028's 75 s window.
+        self.assertEqual(sql("SELECT merger_handoff.admission(now() + interval '2 hours');"), 't')
+        self.assertEqual(sql("SELECT admit_until <= now() + interval '75 seconds' FROM merger_handoff.publisher;"),
+                         't')
+
+    def test_switch_off_keeps_028_limits(self):
+        # Applied with the switch off (no sole publisher admission yet), or switched off again (admission(NULL), the
+        # dedicated writer's admission): 028's limits whatever publisher_limits holds.
+        sql('UPDATE merger_handoff.publisher_limits SET pending = 1, credit_stop = 1;')
+        self.assertEqual(sql("SELECT merger_handoff.admission(now() + interval '10 minutes');"), 't')
+        request = self.request()
+        sibling = lambda n: dict(request, pr=n, queue_row=self.queue_row.replace('50\t', f'{n + 40}\t', 1),
+                                 path=f'proofs/p{n}.lean')
+        self.assertEqual(offer(request, 128), 'acknowledged')
+        self.assertEqual(offer(sibling(20), 128), 'acknowledged')  # pending 1 does not apply
+        with self.assertRaisesRegex(RuntimeError, 'could not be confirmed'):
+            offer(sibling(21), 513)  # 028's 512 cap
+        self.open_admission()
+        self.assertEqual(offer(sibling(21)), 'full')  # in use: pending 1
+        self.close_admission()
+        self.open_admission()
+        sql("SELECT merger_handoff.admission(now() + interval '10 minutes');")
+        self.assertEqual(offer(sibling(21), 128), 'acknowledged')
+        # A 028-era row (no createdAt) and a lane row never share a path while undecided.
+        sql('UPDATE merger_handoff.publisher_limits SET pending = 20000, credit_stop = 5000;')
+        sql('UPDATE merger_handoff.review SET filing_known = false WHERE pr = 19;')
+        self.open_admission()
+        site = lane_request('site', 'c1', oid(0x41), '2026-12-13T10:00:00Z',
+                            dict(files=[dict(path=self.path, blob=oid(0x42), mode='new')], checked_base=self.base))
+        self.assertEqual(offer(site), 'closed')
+        self.assertEqual(offer(dict(site, files=[dict(path='proofs/elsewhere.lean', blob=oid(0x42), mode='new')])),
+                         'acknowledged')
+        # ... nor does a PR offer without a filing time join a path with a known one.
+        late = dict(sibling(22), path='proofs/elsewhere.lean')
+        self.assertEqual(offer(late), 'closed')
+        self.assertEqual(offer(dict(late, filing_at=filing_time('2026-12-13T11:00:00Z'))), 'acknowledged')
 
     def test_shadow_rows_are_never_staged(self):
         self.close_admission()

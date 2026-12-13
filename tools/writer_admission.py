@@ -1,6 +1,6 @@
 """Build and acknowledge a durable request from an accepted, re-linted verdict.
 
-Migration 034 (supabase/pending-review/034_publisher.sql) adds the publication lanes. Commands:
+Migration 035 (supabase/pending-review/035_publisher.sql) adds the publication lanes. Commands:
   offer <work> <row> <pr> <head> <path> <mode> <lint> [<pending limit>] [--shadow] [--filing-at=<ISO time>]
   offer-lane <lane> <ref_key> <head> <filing_at> <request.json> [--shadow]
       prints acknowledged|merged|conflict|full|closed|retry (or shadow with --shadow)
@@ -197,7 +197,7 @@ def offer(request, limit=None, shadow=False):
     if limit is not None and (type(limit) is not int or not 1 <= limit <= 1000000):
         raise ValueError('invalid pending limit')
     wire = literal(json.dumps(request, separators=(',', ':')))
-    # Without --shadow this is exactly 028's call, so the tools also run before 034 is applied.
+    # Without --shadow this is exactly 028's call, so the tools also run before 035 is applied.
     status = store('SET synchronous_commit = on;\n'
                    f"SELECT merger_handoff.offer({wire}::jsonb, {'NULL' if limit is None else limit}"
                    f"{', true' if shadow else ''});")
@@ -217,7 +217,7 @@ def filing_time(text):
 
 
 def lane_request(lane, ref_key, head, filing_at, request):
-    """Validate a landing request of any lane (the 034 interface contract)."""
+    """Validate a landing request of any lane (the 035 interface contract)."""
     if lane not in LANES or not REF_KEY.fullmatch(ref_key) or not OID.fullmatch(head):
         raise ValueError('invalid lane identity')
     if not isinstance(request, dict) or set(request) - {
@@ -232,7 +232,8 @@ def lane_request(lane, ref_key, head, filing_at, request):
         raise ValueError('invalid landing request')
     seen = set()
     for item in files:
-        if (not isinstance(item, dict) or set(item) != {'path', 'blob', 'mode'}
+        # filing_at (optional): this file's own filing time; the store orders its path by it (else by the row's).
+        if (not isinstance(item, dict) or set(item) - {'filing_at'} != {'path', 'blob', 'mode'}
                 or not isinstance(item['path'], str) or not PATH.fullmatch(item['path'])
                 or not isinstance(item['blob'], str) or not OID.fullmatch(item['blob'])
                 or item['mode'] not in ('new', 'replace')
@@ -240,6 +241,7 @@ def lane_request(lane, ref_key, head, filing_at, request):
                 or item['path'] in seen):
             raise ValueError('invalid landed file')
         seen.add(item['path'])
+    files = [dict(item, filing_at=filing_time(item['filing_at'])) if 'filing_at' in item else item for item in files]
     receipts = request.get('receipts')
     if receipts is not None and not isinstance(receipts, (list, dict)):
         raise ValueError('invalid receipts')
@@ -253,7 +255,7 @@ def lane_request(lane, ref_key, head, filing_at, request):
         item['landing'] = landing
     if lane == 'pr':
         row = request.get('queue_row')
-        if (not re.fullmatch(r'[1-9][0-9]{0,8}', ref_key) or len(files) != 1 or policy is None
+        if (not re.fullmatch(r'[1-9][0-9]{0,8}', ref_key) or len(files) != 1 or policy is None or 'filing_at' in files[0]
                 or not isinstance(row, str) or '\n' in row or '\r' in row or not 1 <= len(row) <= 4096
                 or row.split('\t')[1:2] != [head]):
             raise ValueError('a PR-lane request needs its PR number, one file, policy tree and queue row')
@@ -346,7 +348,7 @@ def saved_requests(source='waiting'):
     if source not in ('waiting', 'replay', 'completed'):
         raise ValueError('unknown durable view')
     output = store(f'SELECT row_to_json(r) FROM merger_handoff.{source}() r;')
-    # Batch and site rows are the publisher's (034); the ordinary journal holds PR reviews only.
+    # Batch and site rows are the publisher's (035); the ordinary journal holds PR reviews only.
     reviews = [row for row in map(json.loads, output.splitlines()) if row.get('lane', 'pr') == 'pr']
     for row in reviews:
         fields = row['queue_row'].split('\t')

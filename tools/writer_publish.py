@@ -297,8 +297,8 @@ def current_plan():
     return json.loads(answer) if answer else None
 
 
-def reconcile(repo, plan, tips):
-    """Confirm only an observed receipt and first-parent main chain."""
+def landed(repo, plan, tips):
+    """The plan's main and receipt are on the observed first-parent chains of main and the journal."""
     main, journal = tips[MAIN], tips[JOURNAL]
     if not journal or journal == plan['journal_before']:
         return False
@@ -308,7 +308,12 @@ def reconcile(repo, plan, tips):
             chain = git(repo, 'log', '--first-parent', '--max-count=512', '--format=%H', observed)
             if expected not in chain.splitlines():
                 return False
-    return store(f"SET synchronous_commit = on;\nSELECT merger_handoff.confirm({literal(plan['main_after'])}, "
+    return True
+
+
+def reconcile(repo, plan, tips):
+    """Confirm only an observed receipt and first-parent main chain."""
+    return landed(repo, plan, tips) and store(f"SET synchronous_commit = on;\nSELECT merger_handoff.confirm({literal(plan['main_after'])}, "
                  f"{literal(plan['journal_after'])});") == 't'
 
 
@@ -705,7 +710,7 @@ class Publisher:
 PUBLISHER_CONTROL = '.github/merger-publisher'
 CHAIN_WIDTH = 60          # The chain format's MAXCHAIN (git_merge.sh) and the receipt journal's limit.
 ADMISSION_WINDOW = 900    # publisher.admit_until = now() + 15 min ...
-ADMISSION_INTERVAL = 60   # ... set at most once a minute (migration 034).
+ADMISSION_INTERVAL = 60   # ... set at most once a minute (migration 035).
 FRONTIER_LIMIT = 500      # publisher_limits.stage_members
 MIN_GAP = 30              # A malformed or zero push gap never means back-to-back pushes.
 PREPARE_TIMEOUT = 600
@@ -786,8 +791,9 @@ class PushClock:
 
 
 def admission_window(until):
-    stamp = 'NULL' if until is None else f'to_timestamp({int(until)})'
-    if store(f'SELECT merger_handoff.admission({stamp});') != 't':
+    # The sole publisher's admission turns publisher_limits on (in_use); a close (the drain) turns 028's limits back on.
+    call = 'admission(NULL)' if until is None else f'admission(to_timestamp({int(until)}), true)'
+    if store(f'SELECT merger_handoff.{call};') != 't':
         raise RuntimeError('could not update durable admission')
 
 
@@ -1143,7 +1149,7 @@ def publish_chain(repo, plan, root, transport, gap, kill, clock):
             or not git(repo, 'ls-tree', before[MAIN], '--', 'tools/merge_by_git')):
         return False
     wire = literal(json.dumps(plan, separators=(',', ':')))
-    # 034: stage refuses within gap seconds of the previous attempt's start (and before its settle).
+    # 035: stage refuses within gap seconds of the previous attempt's start (and before its settle).
     if store(f'SET synchronous_commit = on;\nSELECT merger_handoff.stage({wire}::jsonb, {int(gap)});') != 't':
         return False
     clock.begin(kill)
@@ -1182,6 +1188,8 @@ class SolePublisher:
         self.credit_process = None
         self.owner = None
         self.tips = None          # As observed by the last ls-remote, or as set by this publisher's own push.
+        self.inflight = None      # The plan this process staged or is recovering, until it is settled.
+        self.frontier_rows = []   # The last selection's frontier (for the ordinary-review check right before push).
         self.checks = {}          # (main, review_inputs) -> bool: the prepared plan's per-file evidence.
         self.deferred = {}
         self.path_presence = {}
@@ -1232,7 +1240,9 @@ class SolePublisher:
         plan = current_plan()
         if plan:
             self.recover(plan)
-            return 1 if config else 5
+            # Settled or released: go on at once. Still staged (a push may land until the release hold): poll the remote
+            # every 10 s, not every second.
+            return 1 if config and self.inflight is None else 10
         if config is None:
             self.drain()
             return None
@@ -1254,6 +1264,8 @@ class SolePublisher:
 
     def observe(self):
         tips = remote_tips(self.repo, require_owner=False)
+        if self.owner is not None and tips[OWNER] != self.owner:
+            self.adopt_confirmed(tips)
         if self.owner is None:
             self.owner = fence(self.repo, tips)
             tips[OWNER] = self.owner
@@ -1264,9 +1276,22 @@ class SolePublisher:
         for name in LEGACY_WRITER_FILES:
             (self.root / name).unlink(missing_ok=True)
 
+    def adopt_confirmed(self, tips):
+        """A lost confirm() reply: the push landed and confirm() committed, but this process never saw the answer. The
+        attempt is gone and the owner ref is the plan's owner_after (release_fenced never deletes an attempt whose
+        owner_after is on the remote), and main and the journal carry the plan: take the plan's owner and settle it,
+        instead of reading the publisher's own push as another writer's forever."""
+        plan = self.inflight
+        if (plan and tips[OWNER] == plan['owner_after'] and self.owner == plan['owner_before']
+                and current_plan() is None and landed(self.repo, plan, tips)):
+            self.owner = tips[OWNER]
+            self.log('confirmation reply was lost; the landing is confirmed on main and the journal')
+            self.settled(plan)
+
     def recover(self, plan):
         """A staged attempt from a lost reply or a previous process: reconcile it or fence it (028 semantics)."""
         repo, root = self.repo, self.root
+        self.inflight = plan
         self.tips = None
         tips = remote_tips(repo, require_owner=False)
         if reconcile(repo, plan, tips):
@@ -1284,10 +1309,12 @@ class SolePublisher:
             raise RuntimeError('publisher lost ownership')
         else:
             self.owner = tips[OWNER]
-        store(f"SELECT merger_handoff.release_fenced({literal(self.owner)}, "
-              f"{literal(tips[JOURNAL]) if tips[JOURNAL] else 'NULL'});")
+        if store(f"SELECT merger_handoff.release_fenced({literal(self.owner)}, "
+                 f"{literal(tips[JOURNAL]) if tips[JOURNAL] else 'NULL'});") == 't':
+            self.inflight = None
 
     def settled(self, plan):
+        self.inflight = None
         restore_completed(self.root)
         self.log(f'{len(plan["members"])} merges confirmed at {plan["main_after"]}')
         self.hand_off_credit()
@@ -1312,6 +1339,7 @@ class SolePublisher:
     def select(self, width, refresh):
         lanes = []
         rows = frontier(lanes=lanes)
+        self.frontier_rows = rows
         self.lanes = lanes
         self.lanes_seen = self.lanes_seen or bool(lanes)
         blockers = writer_blockers(self.root, self.order_directory, rows)
@@ -1363,7 +1391,10 @@ class SolePublisher:
         return build_chain(repo, tips, spool, results, names, returned, batch, site)
 
     def turn(self, width, gap, kill):
-        tips = remote_tips(self.repo)  # The turn's one ls-remote of main, journal and owner.
+        # The turn's one ls-remote of main, journal and owner. A turn that pushes nothing waits a whole gap before the
+        # next one, so an idle publisher reads the remote once per gap, not on every pass.
+        self.not_before = max(self.not_before, time.time() + gap)
+        tips = remote_tips(self.repo)
         if tips[OWNER] != self.owner:
             raise RuntimeError('publisher lost ownership')
         if tips[MAIN] != self.tips[MAIN] or tips[JOURNAL] != self.tips[JOURNAL]:
@@ -1398,8 +1429,11 @@ class SolePublisher:
         if not prepared:
             return
         plan, merged = prepared
+        if not self.ordinary_order_clear([row for row in merged if row.get('lane', 'pr') == 'pr']):
+            return  # An older ordinary review reached a planned path while the chain was built: that row waits.
         transport = self.transport or push_transport(self.repo, kill)
         started = time.monotonic()
+        self.inflight = plan
         if publish_chain(self.repo, plan, self.root, transport, gap, kill, self.clock):
             self.owner = plan['owner_after']
             self.tips = {MAIN: plan['main_after'], JOURNAL: plan['journal_after'], OWNER: plan['owner_after']}
@@ -1410,6 +1444,19 @@ class SolePublisher:
             self.settled(plan)
         else:
             self.tips = None  # A staged attempt is reconciled or fenced by the next step.
+
+    def ordinary_order_clear(self, rows):
+        """Filing order again right before the push: the ordinary reviews (live order leases and saved file turns) are
+        read once more, as the legacy writer does before it stages. The store re-checks its own order in stage() (no
+        older undecided row on a member's path) and refuses older offers on a staged path until the push settles."""
+        if not rows:
+            return True
+        blockers = writer_blockers(self.root, self.order_directory, self.frontier_rows)
+        late = [row for row in rows if not writer_turn_clear(blockers, row['pr'], row['path'], self.path_presence)]
+        if late:
+            self.log(f"filing order changed before the push ({', '.join(f'#{row['pr']}' for row in late)} now behind "
+                     'an older review): plan dropped, the rows wait')
+        return not late
 
     def lane_rows(self, main, lanes, batch_width):
         """[batch] and [site] rows that can land on main as it is now. Any other row of the frontier goes back to its lane

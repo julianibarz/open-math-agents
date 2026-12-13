@@ -4,17 +4,21 @@
 # Dedicated ownership, a pending turn or a live/unknown control keeps the
 # full post-transport interval. Other callers always use the shared clock.
 # PB3, .github/merger-publisher: "use <expiry> [width]" makes tools/writer_publish.py (SolePublisher) the only writer
-# to main for the PR lane. Absent, off, shadow, expired or malformed: today's path, unchanged. True when the
-# dispatcher's copy ($GITHUB_WORKSPACE/base) or this checkout's copy (base/) says use, with tools/merge_by_git beside it:
-# a slot that sees the switch before its dispatcher (or after) still never starts a second writer.
+# to main for the PR lane. Absent, off, shadow, expired or malformed: today's path, unchanged.
+# The dispatcher's copy ($GITHUB_WORKSPACE/base, with tools/merge_by_git) decides whenever it exists, in both
+# directions: it is the copy that starts the sole publisher and drains it (tools/writer_publish.py reads it), so a
+# slot's stale copy can neither keep use on after the switch went off nor turn it on before the publisher runs. Only
+# without a dispatcher checkout (a standalone run) does this checkout's copy (base/) decide.
 merger_publisher_use() {
   local dir mode expiry width extra now=${EPOCHSECONDS:-$(date +%s)}
   for dir in ${GITHUB_WORKSPACE:+"$GITHUB_WORKSPACE/base"} base; do
-    [[ -r $dir/.github/merger-publisher && -f $dir/tools/merge_by_git ]] || continue
+    [[ -f $dir/tools/merge_by_git ]] || continue
+    [[ -r $dir/.github/merger-publisher ]] || return 1
     mode='' expiry='' width='' extra=''
-    { read -r mode expiry width extra < "$dir/.github/merger-publisher" || [[ -n $mode ]]; } || continue
-    [[ $mode == use && -z $extra && $expiry =~ ^[1-9][0-9]{9}$ && ( -z $width || $width =~ ^[1-9][0-9]?$ ) ]] || continue
-    (( now < expiry && ${width:-60} <= 60 )) && return 0
+    { read -r mode expiry width extra < "$dir/.github/merger-publisher" || [[ -n $mode ]]; } || return 1
+    [[ $mode == use && -z $extra && $expiry =~ ^[1-9][0-9]{9}$ && ( -z $width || $width =~ ^[1-9][0-9]?$ ) ]] || return 1
+    (( now < expiry && ${width:-60} <= 60 ))
+    return
   done
   return 1
 }
@@ -160,6 +164,10 @@ push_refused_lock_race() {
 }
 
 writer_api_merge() (
+  # PB3: under .github/merger-publisher use the sole publisher is the only writer to main. The merge API is not.
+  if merger_publisher_use; then
+    echo "merge API refused: the sole publisher owns main (.github/merger-publisher use)" >&2; return 75
+  fi
   if [[ ${OMA_WRITER_SPACING:-} != 1 ]]; then gh "$@"; return; fi
   # No other transport can start while an API merge is outstanding.
   exec 8> /tmp/oma-git-merge-main.lock

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Migration 034 on top of 028 (isolated Postgres from the PG* environment, an empty database): applies twice with the
+# Migration 035 on top of 028 (isolated Postgres from the PG* environment, an empty database): applies twice with the
 # same result, back-fills a 028 row as lane 'pr', and its rollback restores 028's schema exactly (applied twice too).
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -16,14 +16,45 @@ shape() {
                     where table_schema = 'merger_handoff') s"
 }
 q -f "$repo/supabase/pending-review/028_merger_handoff.sql" >/dev/null
+# The operator's grant block (docs/durable-publisher.md), to a probe role: 035 and its rollback keep it on offer().
+q -c "do \$\$ begin if not exists (select from pg_roles where rolname = 'oma_migration_probe') then
+        create role oma_migration_probe; end if; end \$\$" >/dev/null
+q -c "grant usage on schema merger_handoff to oma_migration_probe;
+      grant execute on all functions in schema merger_handoff to oma_migration_probe" >/dev/null
+trap 'q -c "drop owned by oma_migration_probe" >/dev/null 2>&1; q -c "drop role oma_migration_probe" >/dev/null 2>&1 || :' EXIT
+can() { [[ $(q -c "select has_function_privilege('oma_migration_probe', 'merger_handoff.offer($1)', 'execute')") == t ]]; }
+can 'jsonb, integer'
 head=$(printf '%040d' 7)
 q -c "insert into merger_handoff.review (pr, head, checked_base, policy_tree, blob, path, mode, queue_row)
       values (19, '$head', '$head', '$head', '$head', 'proofs/a.lean', 'new', E'50\t$head\t1')" >/dev/null
 before=$(shape)
-apply 034_publisher.sql
+apply 035_publisher.sql
 once=$(shape)
-apply 034_publisher.sql
+apply 035_publisher.sql
 [[ $(shape) == "$once" && $once != "$before" ]]
+can 'jsonb, integer, boolean'
+# A 028 row has no createdAt: its filing time is a stand-in that never meets a real one on a path (below).
+[[ $(q -c "select filing_known from merger_handoff.review") == f ]]
+# With the switch off (no sole publisher admission yet) every limit is still 028's.
+limits() { q -c "select (l).pending || ' ' || (l).stage_members || ' ' || (l).credit_stop || ' ' || (l).credit_claim_batch
+                 || ' ' || (l).cooldown_seconds || ' ' || (l).admit_window_seconds || ' ' || (l).in_use
+                 from (select merger_handoff.effective_limits() l) s"; }
+window() { q -c "select extract(epoch from admit_until - now())::int from merger_handoff.publisher"; }
+[[ $(limits) == '512 64 256 32 90 75 false' ]]
+q -c "select merger_handoff.admission(now() + interval '1 hour')" >/dev/null
+(( $(window) <= 75 ))
+! q -c "select merger_handoff.offer(jsonb_build_object('pr', 20, 'head', '$head', 'checked_base', '$head',
+        'policy_tree', '$head', 'blob', '$head', 'path', 'proofs/x.lean', 'mode', 'new', 'queue_row', E'51\t$head\t1'), 513)" \
+  >/dev/null 2>&1
+# The sole publisher's admission switches its limits on; any other admission call (close, drain, the dedicated
+# writer) switches them off again.
+q -c "select merger_handoff.admission(now() + interval '1 hour', true)" >/dev/null
+[[ $(limits) == '20000 500 5000 500 90 900 true' ]] && (( $(window) > 800 ))
+q -c "select merger_handoff.admission(now() + interval '1 hour')" >/dev/null
+[[ $(limits) == '512 64 256 32 90 75 false' ]] && (( $(window) <= 75 ))
+q -c "select merger_handoff.admission(now() + interval '1 hour', true)" >/dev/null
+q -c "select merger_handoff.admission(null, true)" >/dev/null
+[[ $(limits) == '512 64 256 32 90 75 false' ]]
 [[ $(q -c "select lane || ' ' || ref_key || ' ' || extract(epoch from filing_at)::int || ' ' || parents[1]
            || ' ' || (files->0->>'path') from merger_handoff.review") == "pr 19 19 $head proofs/a.lean" ]]
 [[ $(q -c "select path from merger_handoff.review_file") == proofs/a.lean ]]
@@ -35,15 +66,21 @@ q -c "select merger_handoff.offer(jsonb_build_object('lane', 'site', 'ref_key', 
         'files', jsonb_build_array(jsonb_build_object('path', 'proofs/s.lean', 'blob', '$head', 'mode', 'new'))),
         null, true)" >/dev/null
 q -c "select merger_handoff.admission(now() + interval '1 minute')" >/dev/null
+# A lane row never waits behind (or passes) the 028 row's stand-in filing time on its path: closed until it is decided.
+[[ $(q -c "select merger_handoff.offer(jsonb_build_object('lane', 'batch', 'ref_key', '6', 'head', '$head',
+        'checked_base', '$head', 'filing_at', '2026-12-13T10:00:00Z',
+        'files', jsonb_build_array(jsonb_build_object('path', 'proofs/a.lean', 'blob', '$head', 'mode', 'new'))))") == closed ]]
 q -c "select merger_handoff.offer(jsonb_build_object('lane', 'batch', 'ref_key', '5', 'head', '$head',
         'checked_base', '$head', 'filing_at', '2026-12-13T10:00:00Z',
         'files', jsonb_build_array(jsonb_build_object('path', 'proofs/b.lean', 'blob', '$head', 'mode', 'new'))))" >/dev/null
-! q -1 -f "$repo/supabase/pending-review/034_publisher_rollback.sql" >/dev/null 2>&1
+! q -1 -f "$repo/supabase/pending-review/035_publisher_rollback.sql" >/dev/null 2>&1
 q -c "delete from merger_handoff.review where lane = 'batch'" >/dev/null
-apply 034_publisher_rollback.sql
-apply 034_publisher_rollback.sql
+apply 035_publisher_rollback.sql
+apply 035_publisher_rollback.sql
 [[ $(shape) == "$before" ]]
+can 'jsonb, integer'
 [[ $(q -c "select count(*) || ' ' || min(pr) from merger_handoff.review") == '1 19' ]]
-apply 034_publisher.sql
+apply 035_publisher.sql
 [[ $(shape) == "$once" ]]
-echo 'Migration 034 is idempotent, back-fills 028 rows, and its rollback restores 028 exactly.'
+can 'jsonb, integer, boolean'
+echo 'Migration 035 is idempotent, back-fills 028 rows, keeps 028 limits until use, keeps grants, and its rollback restores 028 exactly.'

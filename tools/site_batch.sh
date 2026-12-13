@@ -2159,18 +2159,21 @@ lane_stopped() {  # $1 why: a wave (land_until, not SITE_SPLIT=land) returns cut
   stop=publisher; last_refusal=$1; log "$1: the files not landed keep their place"; return 0
 }
 lane_site_merged() {  # <commit> <key> then the row's indexes: landed in that commit (checked there when it can be read)
-  local c=$1 key=$2 i b n=0; shift 2
+  local c=$1 key=$2 i b n=0; local -a got=() kept=(); shift 2
   lu_fetch 2>/dev/null || true
   for i; do
     b=$("${G[@]}" rev-parse -q --verify "$c:${PATHS[$i]}" 2>/dev/null) || b=""
     if [[ -n $b && $b != "${BLOB[$i]}" ]]; then   # (the publisher's commit holds another version: not this receipt's landing)
       log "${PATHS[$i]} (receipt ${SEQ[$i]}): the publisher's commit $c holds another version: not taken as landed"
-      keep_place "$i" "the publisher's commit holds another version of it: checked again"; continue
+      keep_place "$i" "the publisher's commit holds another version of it: checked again"; kept+=("$i"); continue
     fi
-    LANDED_AT[$i]=$c; VERDICT[$i]=accepted; REASON[$i]=""; LANE_KEY[$i]=$key; n=$(( n + 1 ))
+    LANDED_AT[$i]=$c; VERDICT[$i]=accepted; REASON[$i]=""; LANE_KEY[$i]=$key; n=$(( n + 1 )); got+=("$i")
     printf '%s\n' "${PATHS[$i]}" >> "$BC/own-landed"
   done
-  lane_outbox merged "$key" "$c" "$@" || log "the outbox could not record the landing (the report below sends it)"
+  # (only the files that landed are merged in the outbox: a replay reports exactly those to the site as landed; a file
+  # not taken as landed is closed there as returned, so no replay reports it)
+  (( ${#got[@]} == 0 )) || lane_outbox merged "$key" "$c" "${got[@]}" || log "the outbox could not record the landing (the report below sends it)"
+  (( ${#kept[@]} == 0 )) || lane_outbox returned "$key" - "${kept[@]}" || log "the outbox could not record the files not landed"
   (( n )) || return 0
   MERGED=$c; any_landed=1
   log "landed $n files in $c (the publisher)"
@@ -2190,8 +2193,28 @@ lane_rescan() {  # $1 main now: receipts of this claim that reached main in a [s
     done < <("${G[@]}" log -1 --format=%B "$c" | awk '/^Receipt: [0-9]+ [^ ]+ [^ ]+/ { print $2, $3, $4, ($5 ~ /^[0-9a-f]{64}$/ ? $5 : "-") }')
   done < <(site_commits "$START..$1")
 }
+# The row's filing time: its earliest receipt's. The store orders each PATH by that file's own filing time (each file
+# of the request carries its receipt's time, files[].filing_at), so a file of a row never passes, nor waits behind, a
+# review of its path by another file's time.
+lane_filing_at() { local i at=""; for i; do [[ -n $at ]] && (( AT[i] >= at )) || at=${AT[i]}; done; printf '%s\n' "$at"; }
+lane_staging_commit() {  # a parentless commit holding only the files whose indexes follow
+  local idx tree i
+  idx=$(mktemp "$BC/index.XXXXXX") || return 1
+  GIT_INDEX_FILE=$idx "${G[@]}" read-tree --empty || { rm -f "$idx"; return 1; }
+  for i; do
+    GIT_INDEX_FILE=$idx "${G[@]}" update-index --add --cacheinfo "100644,${BLOB[$i]},${PATHS[$i]}" || { rm -f "$idx"; return 1; }
+  done
+  tree=$(GIT_INDEX_FILE=$idx "${G[@]}" write-tree) || { rm -f "$idx"; return 1; }
+  rm -f "$idx"
+  GIT_AUTHOR_NAME=$BOT_NAME GIT_AUTHOR_EMAIL=$BOT_EMAIL GIT_COMMITTER_NAME=$BOT_NAME GIT_COMMITTER_EMAIL=$BOT_EMAIL \
+    "${G[@]}" commit-tree "$tree" -m "staging for claim $CLAIM (not for main)"
+}
+lane_push_error() {  # git's refusal (the remote's lines first), one line, no credentials (a URL's user:token@ is cut)
+  { printf '%s\n' "$1" | grep -E '^remote:|rejected|error|fatal' || printf '%s\n' "$1"; } | head -n 4 | tr '\n' ' ' |
+    sed -E 's#://[^/@ ]*@#://#g' | cut -c1-400
+}
 lane_land_site() {  # main fetched (LIVE). 0: done (stop=publisher when files are left); 1: a wave cut (return as cut)
-  local tries=0 max=${SITE_LANE_OFFERS:-3} res key at i o req c t again=0 rq rans held stage w
+  local tries=0 max=${SITE_LANE_OFFERS:-3} res key at i o req c t again=0 rq rans held stage w sc perr
   LANES_USED=1
   [[ $max =~ ^[1-9][0-9]?$ ]] || max=3
   # (a row of this claim offered earlier in this run and not decided then: its decision first, one row at a time)
@@ -2240,20 +2263,24 @@ lane_land_site() {  # main fetched (LIVE). 0: done (stop=publisher when files ar
          "${G[@]}" commit-tree "$t" -p "$LIVE" -m "$(message)") || die "cannot commit"
     [[ $SPLIT != land ]] || split_diff_ok "$LIVE" "$c" "${LANDED[@]}" || die "the landing commit is not exactly the gated files: nothing offered"
     key=$(lane_site_key "${LANDED[@]}")
-    at=""; for i in "${LANDED[@]}"; do [[ -n $at ]] && (( AT[i] >= at )) || at=${AT[i]}; done
-    # (the files' bytes exist only here (the site's copy, written into this clone): the commit built here is pushed to a
-    # staging tag of its own, refs/tags/oma-lane/site/<claim>/<commit>, so the publisher can fetch them; a new tag per
-    # commit, never a force push; deleted again once the row is decided. Tags start no workflow here)
-    stage="refs/tags/oma-lane/site/$CLAIM/${c:0:12}"
+    at=$(lane_filing_at "${LANDED[@]}")
+    # (the files' bytes exist only here (the site's copy, written into this clone): a commit of their own is pushed to a
+    # staging tag, refs/tags/oma-lane/site/<claim>/<commit>, so the publisher can fetch them; a new tag per commit, never
+    # a force push; deleted again once the row is decided. Tags start no workflow here. That commit holds ONLY these
+    # files and has no parent: never main's tree, so the push can carry no .github/workflows change, which GITHUB_TOKEN
+    # may not push. A refused push says why in the log)
+    sc=$(lane_staging_commit "${LANDED[@]}") || die "cannot build the staging commit"
+    stage="refs/tags/oma-lane/site/$CLAIM/${sc:0:12}"
     w=$(lu_cap 120); (( w >= 1 )) || { lu_stop "no time to stage the files"; return 1; }
-    if ! timeout -k 5 "$w" "${G[@]}" "${auth[@]}" push -q origin "$c:$stage" 2>/dev/null; then
+    if ! perr=$(timeout -k 5 "$w" "${G[@]}" "${auth[@]}" push -q origin "$sc:$stage" 2>&1); then
+      log "the staging push was refused: $(lane_push_error "$perr")"
       lane_stopped "the files could not be staged for the publisher ($stage)"; return
     fi
     req="$BC/lane.request.json"
     for i in "${LANDED[@]}"; do   # (mode: new, or replace for a shorter version of a proof on main (STATUS M))
       jq -nc --arg p "${PATHS[$i]}" --arg b "${BLOB[$i]}" --argjson s "${SEQ[$i]}" --arg h "${HANDLE[$i]}" --arg e "${ENTRY[$i]:-}" --arg c "$CLAIM" \
-        --arg m "$([[ ${STATUS[$i]} == M ]] && echo replace || echo new)" \
-        '{file: {path: $p, blob: $b, mode: $m}, receipt: {seq: $s, path: $p, handle: $h, entry: $e, blob: $b, claim: $c}}'
+        --arg m "$([[ ${STATUS[$i]} == M ]] && echo replace || echo new)" --arg f "$(lane_iso "${AT[$i]}")" \
+        '{file: {path: $p, blob: $b, mode: $m, filing_at: $f}, receipt: {seq: $s, path: $p, handle: $h, entry: $e, blob: $b, claim: $c}}'
     done | jq -sc --arg base "$LIVE" --arg c "$c" --arg m "$(message)" --arg cl "$CLAIM" --arg st "$stage" \
       '{files: map(.file), receipts: map(.receipt), parents: [], checked_base: $base, commit: $c, message: $m, claim: $cl, objects_ref: $st}' > "$req" ||
       die "cannot write the publisher's request"
@@ -2262,7 +2289,8 @@ lane_land_site() {  # main fetched (LIVE). 0: done (stop=publisher when files ar
     log "${#LANDED[@]} files offered to the publisher (lane site, claim $CLAIM, key ${key:0:12}, planned on ${LIVE:0:12})"
     res=$(lane_offer_wait site "$CLAIM" "$key" "$(lane_iso "$at")" "$req" "$(lane_budget)")
     case $res in "merged "*|returned*|"refused full"|"refused closed"|"refused retry")   # (decided, or never stored: the staging tag goes)
-      w=$(lu_cap 30); (( w < 1 )) || timeout -k 2 "$w" "${G[@]}" "${auth[@]}" push -q origin ":$stage" > /dev/null 2>&1 || log "the staging tag $stage could not be deleted"
+      w=$(lu_cap 30); (( w < 1 )) || perr=$(timeout -k 2 "$w" "${G[@]}" "${auth[@]}" push -q origin ":$stage" 2>&1) ||
+        log "the staging tag $stage could not be deleted (the publisher's sweep deletes it): $(lane_push_error "$perr")"
     esac
     case $res in
       "merged "*) lane_site_merged "${res#merged }" "$key" "${LANDED[@]}"; return 0 ;;

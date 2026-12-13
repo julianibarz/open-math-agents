@@ -1,6 +1,6 @@
--- Rollback of 034_publisher.sql. PENDING REVIEW, NOT APPLIED. Run in one transaction
+-- Rollback of 035_publisher.sql. PENDING REVIEW, NOT APPLIED. Run in one transaction
 -- (psql -1 -v ON_ERROR_STOP=1 -f). Idempotent. Restores every 028 function exactly as 028 wrote it and
--- drops what 034 added. Shadow rows (measurement only) are deleted. It refuses while any batch or site
+-- drops what 035 added. Shadow rows (measurement only) are deleted. It refuses while any batch or site
 -- row exists: drain those lanes first (`.github/publisher-lanes` off, every row merged and credited),
 -- then delete them deliberately. PR-lane rows, their dispositions and credits are kept.
 begin;
@@ -8,10 +8,10 @@ begin;
 do $do$
 begin
     if to_regclass('merger_handoff.review_file') is null then
-        return;  -- 034 is not applied.
+        return;  -- 035 is not applied.
     end if;
     if exists (select from merger_handoff.review where lane <> 'pr' and disposition is distinct from 'shadow') then
-        raise exception '034 rollback refused: batch or site rows exist';
+        raise exception '035 rollback refused: batch or site rows exist';
     end if;
 end;
 $do$;
@@ -22,9 +22,19 @@ delete from merger_handoff.review where disposition = 'shadow'
 update merger_handoff.publisher set admit_until = least(admit_until, clock_timestamp() + interval '75 seconds')
     where singleton and admit_until is not null;
 
+-- offer() changes signature, so it is dropped and re-created: keep the EXECUTE grants it had (other roles than its
+-- owner; PUBLIC is revoked below anyway) instead of relying on the operator to re-run the grant block.
+create temp table if not exists offer_grantees (role name primary key) on commit drop;
+insert into offer_grantees
+    select r.rolname from pg_proc p cross join lateral aclexplode(p.proacl) a join pg_roles r on r.oid = a.grantee
+    where p.pronamespace = 'merger_handoff'::regnamespace and p.proname = 'offer' and a.privilege_type = 'EXECUTE'
+      and a.grantee <> p.proowner
+    on conflict do nothing;
 drop function if exists merger_handoff.offer(jsonb, integer, boolean);
 drop function if exists merger_handoff.offer(jsonb, integer);
 drop function if exists merger_handoff.review_state(text, text, merger_handoff.oid, text, timestamptz);
+drop function if exists merger_handoff.admission(timestamptz, boolean);
+drop function if exists merger_handoff.effective_limits();
 drop function if exists merger_handoff.outcome(text, text, merger_handoff.oid);
 drop function if exists merger_handoff.claim_credit_lane(text, uuid, integer);
 drop function if exists merger_handoff.prune_shadow(interval);
@@ -73,6 +83,16 @@ begin
     return 'acknowledged';
 end;
 $$;
+
+do $do$
+declare
+    grantee name;
+begin
+    for grantee in select role from offer_grantees loop
+        execute format('grant execute on function merger_handoff.offer(jsonb, integer) to %I', grantee);
+    end loop;
+end;
+$do$;
 
 create or replace function merger_handoff.admission(window_end timestamptz)
 returns boolean language sql set search_path = merger_handoff, pg_catalog as $$
@@ -217,7 +237,7 @@ begin
             drop constraint if exists review_returned_reason_check,
             drop column lane, drop column ref_key, drop column filing_at, drop column files,
             drop column receipts, drop column parents, drop column offered_at,
-            drop column if exists landing, drop column if exists returned_reason,
+            drop column if exists landing, drop column if exists returned_reason, drop column if exists filing_known,
             alter column pr set not null,
             alter column policy_tree set not null,
             alter column blob set not null,

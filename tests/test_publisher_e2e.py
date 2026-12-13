@@ -1,5 +1,5 @@
 """Phase B end to end: the slot's offer (tools/publisher_offer.sh), the lanes' offer-lane/wait/settle (the real
-tools/writer_admission.py CLI), migration 034 on a real PostgreSQL, and the sole publisher (tools/writer_publish.py
+tools/writer_admission.py CLI), migration 035 on a real PostgreSQL, and the sole publisher (tools/writer_publish.py
 SolePublisher.step) pushing to a local bare repository as origin.
 
 One PR row, one [batch] row and four [site] claims go through three publisher turns:
@@ -11,7 +11,7 @@ One PR row, one [batch] row and four [site] claims go through three publisher tu
 Checks: main's first-parent chain, same-path order, wait answers (blocking, merged, returned, decided rows after 72 h),
 credits claimable and settled by the lanes, staging tags swept, and nothing at all without the control files.
 
-Needs PG* for an empty database with 028 and 034 applied (CI: .github/workflows/test.yml) and OMA_TEST_HANDOFF_DB=1.
+Needs PG* for an empty database with 028 and 035 applied (CI: .github/workflows/test.yml) and OMA_TEST_HANDOFF_DB=1.
 """
 import json
 import os
@@ -40,7 +40,7 @@ def sql(query):
     return writer_admission.store(query if query.rstrip().endswith(';') else query + ';')
 
 
-@unittest.skipUnless(DB, 'needs a PostgreSQL database with 028 and 034 (OMA_TEST_HANDOFF_DB=1)')
+@unittest.skipUnless(DB, 'needs a PostgreSQL database with 028 and 035 (OMA_TEST_HANDOFF_DB=1)')
 class PublisherEndToEnd(fixture.PublisherTest):
 
     def setUp(self):
@@ -48,9 +48,8 @@ class PublisherEndToEnd(fixture.PublisherTest):
         sql('TRUNCATE merger_handoff.credit, merger_handoff.review_file, merger_handoff.attempt, '
             'merger_handoff.review RESTART IDENTITY CASCADE')
         sql('UPDATE merger_handoff.publisher SET attempted_at = NULL, settled_at = NULL, admit_until = NULL')
-        # The sole publisher's path does not use the DB cool-down: run with it removed (cut-over setting).
-        sql('UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 0')
-        self.addCleanup(sql, 'UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 90')
+        # (the default limits, cool-down 90 s included: the sole publisher's path never waits for the DB cool-down)
+        sql('UPDATE merger_handoff.publisher_limits SET in_use = false')
         if fixture.GIT_VERSION < (2, 44):
             patcher = patch.object(writer, 'local_commits', fixture.compat_local_commits)
             patcher.start()
@@ -154,13 +153,19 @@ class PublisherEndToEnd(fixture.PublisherTest):
                 author='carol', objects_ref='refs/pull/50/head')
             self.assertEqual(self.cli('offer-lane', 'batch', 50, batch_head, '2026-12-13T10:01:00Z', batch_request),
                              'closed')
+            # Until the sole publisher's admission, 028's limits hold (035 applied with the switch off changes none).
+            self.assertEqual(sql('SELECT (l).in_use::text || (l).pending FROM merger_handoff.effective_limits() l'),
+                             'false512')
             publisher.heartbeat.open(deadline)
             for _ in range(100):
                 if sql('SELECT admit_until > now() FROM merger_handoff.publisher') == 't':
                     break
                 time.sleep(0.05)
             admitted = sql('SELECT extract(epoch from admit_until - now())::int FROM merger_handoff.publisher')
-            self.assertTrue(0 < int(admitted) <= 900, admitted)  # Admission is capped at 15 minutes.
+            # Admission is capped at 15 minutes, and is more than 028's 75 s: the publisher's limits are in use.
+            self.assertTrue(75 < int(admitted) <= 900, admitted)
+            self.assertEqual(sql('SELECT (l).in_use::text || (l).pending FROM merger_handoff.effective_limits() l'),
+                             'true20000')
 
             # 1. The PR slot's offer (tools/publisher_offer.sh with the real offer-lane behind it).
             self.assertEqual(self.slot_offer(pr_row, '2026-12-13T10:00:00Z'), 0)
@@ -303,6 +308,9 @@ class PublisherEndToEnd(fixture.PublisherTest):
         (shared / 'merger-publisher').unlink()
         self.assertIsNone(publisher.step())
         self.assertEqual(sql('SELECT admit_until IS NULL FROM merger_handoff.publisher'), 't')
+        # Switched off: 028's limits again.
+        self.assertEqual(sql('SELECT (l).in_use::text || (l).pending FROM merger_handoff.effective_limits() l'),
+                         'false512')
         self.assertEqual(self.site_offer('c5', '2026-12-13T10:09:00Z', {'proofs/site5.lean': self.proof(5)},
                                          [51], ['f' * 64], tag=False)[2], 'closed')
 

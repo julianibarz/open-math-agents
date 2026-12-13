@@ -739,7 +739,9 @@ assert 'SITE_SPLIT_LANDED="$LANDED"' in step["run"], step["run"]
 assert ld["steps"][0]["run"] == 'echo "LAND_T0=$(date +%s)" >> "$GITHUB_ENV"' and "SITE_DEADLINE=$(( LAND_T0 + 230 * 60 ))" in step["run"]
 assert step["id"] == "land" and "SITE_DEADLINE=" in step["run"] and "SITE_SPLIT_CORRELATION=\"$CORR\"" in step["run"]
 assert "upload-artifact" not in lt
-assert set(re.findall(r"secrets\.([A-Za-z0-9_]+)", lt)) == {"LEANFAST_KEY_ID", "LEANFAST_SECRET"}, re.findall(r"secrets\.\w+", lt)
+assert set(re.findall(r"secrets\.([A-Za-z0-9_]+)", lt)) == {"LEANFAST_KEY_ID", "LEANFAST_SECRET", "OMA_WRITER_PG_URL"}, re.findall(r"secrets\.\w+", lt)
+# (the decision store, for a [site] landing through the publisher under .github/publisher-lanes: the owner's secret)
+assert step["env"]["OMA_WRITER_PG_URL"] == "${{ secrets.OMA_WRITER_PG_URL }}" and "OMA_WRITER_PG_CA_FILE" in step["run"], step["env"]
 assert step["env"]["LEANFAST_KEY_ID"] == "${{ secrets.LEANFAST_KEY_ID }}" and step["env"]["LEANFAST_SECRET"] == "${{ secrets.LEANFAST_SECRET }}", step["env"]
 again = [s for s in ld["steps"] if s.get("name") == "Start this lane again"][0]
 assert again["if"] == "${{ !cancelled() && (needs.site_claim.outputs.work == '0' || (steps.land.outcome == 'success' && steps.land.outputs.work == 'success' && steps.land.outputs.progress == '1')) }}", again["if"]

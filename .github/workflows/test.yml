@@ -63,14 +63,14 @@ jobs:
           PGUSER: postgres
           PGPASSWORD: writer-test
         run: |
-          # 028 alone first: the tools keep working before 034 is applied.
+          # 028 alone first: the tools keep working before 035 is applied.
           createdb writer_admission_028
           psql -Xq -v ON_ERROR_STOP=1 -d writer_admission_028 -f supabase/pending-review/028_merger_handoff.sql
           PGDATABASE=writer_admission_028 OMA_TEST_HANDOFF_DB=1 python3 -I tests/test_writer_admission.py
           for db in writer_admission writer_shadow writer_publish publisher_shadow publisher_e2e; do
             createdb "$db"
             psql -Xq -v ON_ERROR_STOP=1 -d "$db" -f supabase/pending-review/028_merger_handoff.sql
-            psql -Xq -1 -v ON_ERROR_STOP=1 -d "$db" -f supabase/pending-review/034_publisher.sql
+            psql -Xq -1 -v ON_ERROR_STOP=1 -d "$db" -f supabase/pending-review/035_publisher.sql
           done
           PGDATABASE=writer_admission OMA_TEST_HANDOFF_DB=1 python3 -I tests/test_writer_admission.py
           PGDATABASE=writer_shadow OMA_TEST_HANDOFF_DB=1 bash tests/test_writer_admission_shadow.sh

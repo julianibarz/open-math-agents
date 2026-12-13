@@ -639,7 +639,7 @@ exec "$@"
 
 # --- PB3: the sole publisher (.github/merger-publisher use) --------------------------------------------------------
 # The durable store is stubbed at the Python boundary (store): FakeHandoff answers the SQL the publisher sends with the
-# semantics migration 034 must give it (PB3-CHANGES.md, "needs from 034"). Git, the remote and the checks are real.
+# semantics migration 035 must give it (PB3-CHANGES.md, "needs from 035"). Git, the remote and the checks are real.
 import re as _re
 import threading as _threading
 import writer_admission
@@ -662,7 +662,7 @@ def _literals(sql):
 
 
 class FakeHandoff:
-    """merger_handoff after migration 034, at the Python boundary."""
+    """merger_handoff after migration 035, at the Python boundary."""
 
     def __init__(self):
         self.rows, self.attempt, self.admit_until = {}, None, None
@@ -697,7 +697,7 @@ class FakeHandoff:
             if 'merger_handoff.admission(NULL)' in sql:
                 self.admit_until = None
                 return 't'
-            if match := _re.search(r'merger_handoff\.admission\(to_timestamp\((\d+)\)\)', sql):
+            if match := _re.search(r'merger_handoff\.admission\(to_timestamp\((\d+)\)(, true)?\)', sql):
                 self.admit_until = int(match[1])
                 return 't'
             if 'merger_handoff.frontier(' in sql:
@@ -1024,6 +1024,125 @@ class SolePublisherTest(PublisherTest):
         self.assertEqual(self.fake.rows[8]['disposition'], 'retry')
         self.assertEqual((self.root / 'review-rows/108.1').read_text(), late['queue_row'] + '\n')
         self.assertEqual((self.root / 'writer-turns/108.1').read_text(), f"8\t{late['path']}\n")
+
+    def test_lost_confirm_reply_does_not_wedge_the_publisher(self):
+        private, order, deadline = self.setup_handoff()
+        self.use(deadline)
+        self.fake.admission(deadline)
+        publisher = self.sole(private, order, deadline)
+        for row in self.rows[:2]:
+            self.assertEqual(self.offer(row, row['pr']), 'acknowledged')
+        publisher.observe()
+        before = publisher.owner
+        lost = []
+
+        def lossy(sql):
+            answer = self.fake(sql)
+            if 'merger_handoff.confirm(' in sql and not lost:
+                lost.append(answer)  # confirm() committed; its reply never arrives.
+                raise RuntimeError('durable acknowledgement could not be confirmed')
+            return answer
+
+        with patch.object(writer, 'store', lossy):
+            with self.assertRaises(RuntimeError):
+                publisher.turn(60, 30, 150)
+        publisher.tips = None  # As run() does after a deferral.
+        self.assertEqual(lost, ['t'])
+        self.assertIsNone(self.fake.attempt)
+        remote = writer.remote_tips(private)
+        self.assertNotEqual(remote[writer.OWNER], before)
+        self.assertEqual(len(list((self.root / 'done').glob('pr.*'))), 0)
+        # The next pass reconciles from main and the journal: no "lost ownership", the landing is settled.
+        publisher.observe()
+        self.assertEqual(publisher.owner, remote[writer.OWNER])
+        self.assertIsNone(publisher.inflight)
+        self.assertEqual(len(list((self.root / 'done').glob('pr.*'))), 2)
+        self.assertEqual(self.offer(self.rows[2], 3), 'acknowledged')
+        publisher.turn(60, 0, 150)
+        self.assertEqual(sorted(dict(self.fake.credits)), [1, 2, 3])
+        # Another writer's owner is still refused.
+        self.git('fetch', '-q', 'origin', writer.OWNER)
+        other = self.git('commit-tree', self.git('mktree', data=''), '-p', 'FETCH_HEAD', '-m', 'someone else')
+        self.git('push', '-q', '-f', 'origin', f'{other}:{writer.OWNER}')
+        with self.assertRaisesRegex(RuntimeError, 'lost ownership'):
+            publisher.observe()
+
+    def test_filing_order_is_checked_again_right_before_the_push(self):
+        private, order, deadline = self.setup_handoff()
+        self.use(deadline)
+        self.fake.admission(deadline)
+        publisher = self.sole(private, order, deadline)
+        for row in self.rows:
+            self.assertEqual(self.offer(row, row['pr']), 'acknowledged')
+        publisher.observe()
+        late = self.rows[1]
+        real = writer.publication_guard.planning_subset
+
+        def older_review_appears(*args):
+            # While the turn reads GitHub and builds the chain, an older ordinary review takes a planned path.
+            (self.root / 'writer-turns').mkdir(exist_ok=True)
+            (self.root / 'writer-turns/7.1').write_text(f"1\t{late['path']}\n")
+            return real(*args)
+
+        with patch.object(writer.publication_guard, 'planning_subset', side_effect=older_review_appears):
+            publisher.turn(60, 30, 150)
+        self.assertEqual(writer.remote_tips(private), {**self.tips, writer.OWNER: publisher.owner})
+        self.assertIsNone(self.fake.attempt)
+        self.assertEqual(self.fake.credits, [])
+        # The next turn leaves the late row behind its older review and lands the others.
+        publisher.turn(60, 0, 150)
+        self.assertEqual(sorted(dict(self.fake.credits)), [1, 3])
+        self.assertIsNone(self.fake.rows[2]['disposition'])
+
+    def test_idle_publisher_reads_the_remote_once_per_turn(self):
+        private, order, deadline = self.setup_handoff()
+        self.use(deadline)
+        publisher = self.sole(private, order, deadline)
+        with patch.object(writer, 'remote_tips', wraps=writer.remote_tips) as reads:
+            delays = [publisher.step()]  # Observes (and fences), then one empty turn: its one ls-remote.
+            first = reads.call_count
+            delays += [publisher.step() for _ in range(20)]  # No rows at all: the publisher only waits.
+            publisher.heartbeat.stop()
+        # Then it sleeps toward the next turn, a gap later: no ls-remote on the passes in between (was one a second).
+        self.assertEqual(reads.call_count, first, delays)
+        self.assertTrue(all(delay >= 0.5 for delay in delays[1:]), delays)
+        self.assertGreater(publisher.not_before, time.time() + 25)
+
+    def test_switch_off_overrides_a_stale_slot_control_and_use_gates_api_merges(self):
+        private, order, deadline = self.setup_handoff()
+        slot = self.root / 'slot'
+        (slot / 'base/.github').mkdir(parents=True)
+        (slot / 'base/tools').mkdir()
+        (slot / 'base/tools/merge_by_git').touch()
+        (slot / 'base/.github/merger-publisher').write_text(f'use {deadline}\n')  # The slot's checkout is stale.
+        self.use(deadline)
+        self.assertEqual(self.spacing('merger_publisher_use'), 0)
+        self.assertEqual(self.spacing('gh() { return 9; }; writer_api_merge pr merge 1'), 75)
+        for text in (f'off {deadline}\n', None):
+            if text:
+                self.use(deadline, text)
+            else:
+                (self.root / 'base/.github/merger-publisher').unlink()
+            self.assertEqual(self.spacing('merger_publisher_use'), 1, text)  # The dispatcher's copy decides.
+            self.assertEqual(self.spacing('gh() { return 9; }; writer_api_merge pr merge 1'), 9, text)
+        # Nor does a slot that sees use before its dispatcher start a second writer.
+        (slot / 'base/.github/merger-publisher').write_text(f'use {deadline}\n')
+        self.assertEqual(self.spacing('merger_publisher_use'), 1)
+        # Without a dispatcher checkout the slot's own copy decides.
+        self.assertEqual(self.spacing('merger_publisher_use', workspace=self.root / 'nowhere'), 0)
+        # The backlog pass merges through the API: under use it does nothing at all (not even a listing).
+        self.use(deadline)
+        shutil.copy(TOOLS / 'merger_spacing.sh', self.root / 'base/tools/merger_spacing.sh')
+        stub = self.root / 'bin'
+        stub.mkdir()
+        (stub / 'gh').write_text(f'#!/bin/sh\ntouch {self.root}/gh-called\nexit 1\n')
+        (stub / 'gh').chmod(0o755)
+        env = dict(os.environ, PATH=f"{stub}:{os.environ['PATH']}", GITHUB_WORKSPACE=str(self.root), REPO='o/r')
+        result = subprocess.run(['bash', TOOLS / 'backlog_pass.sh'], cwd=self.root, env=env,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('backlog pass skipped', result.stdout)
+        self.assertFalse((self.root / 'gh-called').exists())
 
 
 # The legacy tests run once, in PublisherTest.

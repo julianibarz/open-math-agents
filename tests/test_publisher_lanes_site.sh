@@ -133,6 +133,36 @@ st=$(offers '.objects_ref' | tr -d '"')
 [[ $st =~ ^refs/tags/oma-lane/site/$CL/[0-9a-f]{12}$ ]] || fail "L1: objects_ref $st"
 [[ -z $(git --git-dir="$fx/origin.git" for-each-ref refs/tags/oma-lane/) ]] || fail "L1: the staging tag left: $(git --git-dir="$fx/origin.git" for-each-ref refs/tags/oma-lane/)"
 
+# L1b. The staging push refused (GitHub refuses a token's push it may not make): the refusal is in the log, nothing is
+# offered, the files keep their place.
+setup; lanes "$ON"
+echo "1 statements/n1.lean alice n1-statement" | claim
+printf '#!/bin/sh\nwhile read -r o n r; do case $r in refs/tags/oma-lane/*) echo "refusing to allow a GitHub App to create or update workflow" >&2; exit 1;; esac; done\n' > "$fx/origin.git/hooks/pre-receive"
+chmod +x "$fx/origin.git/hooks/pre-receive"
+run || fail "L1b: $(tail -5 "$fx/err")"
+grep -q 'the staging push was refused: .*refusing to allow a GitHub App' "$fx/err" || fail "L1b: the refusal not logged: $(grep -i stag "$fx/err")"
+[[ ! -e $PUB/offers.log && $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" ]] || fail "L1b: offered or landed"
+rm -f "$fx/origin.git/hooks/pre-receive"
+
+# L1c. The publisher's commit holds another version of one file: only the file that landed is merged in the outbox (a
+# replay reports exactly that one); the other is closed there and keeps its place.
+setup; lanes "$ON"
+claim <<'EOT'
+1 statements/n1.lean alice n1-statement
+3 proofs/s2.lean bob proof-of-s2
+EOT
+d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; mkdir -p "$d/c/proofs"
+printf '%s' "someone else" > "$d/c/statements/n1.lean"; printf '%s' proof-of-s2 > "$d/c/proofs/s2.lean"
+git -C "$d/c" add -A && bot -C "$d/c" commit -qm "[site] 2 files (claim c1)" && git -C "$d/c" push -q origin HEAD:refs/heads/elsewhere
+other=$(git -C "$d/c" rev-parse HEAD); rm -rf "$d"
+git -C "$fx/ws" fetch -q origin refs/heads/elsewhere   # (the commit readable here; main itself unchanged for the checks)
+echo "merged $other" > "$PUB/answers"
+run || fail "L1c: $(tail -5 "$fx/err")"
+grep -q "statements/n1.lean (receipt 1): the publisher's commit $other holds another version" "$fx/err" || fail "L1c: not logged"
+[[ $(awk -F'\t' '$2 == "merged" || $2 == "reported" { print $5 }' "$SITE_OUTBOX" | sort -u | tr '\n' ' ') == "3 " ]] || fail "L1c: the outbox: $(cat "$SITE_OUTBOX")"
+[[ $(awk -F'\t' '$5 == 1 { s = $2 } END { print s }' "$SITE_OUTBOX") != merged ]] || fail "L1c: receipt 1 left merged: $(cat "$SITE_OUTBOX")"
+[[ $(reported 1) != "landed $other" ]] || fail "L1c: receipt 1 reported landed"
+
 # L2. Returned whole (a member failed at the publisher), planned again and offered again: the same receipt set is the
 # same key, so the second offer is the same row
 setup; lanes "$ON"
@@ -157,6 +187,12 @@ CL=$(offers '.key' | tr -d '"')
 [[ $(reported 1) == "defer not landed by the publisher in this run (offered, not decided within the wait (its row stays in the store)): tried again" ]] || fail "L3: $(reported 1)"
 [[ $(awk -F'\t' '{ print $2, $3, $5 }' "$SITE_OUTBOX") == "offered $CL 1" ]] || fail "L3: the outbox: $(cat "$SITE_OUTBOX")"
 [[ -n $(git --git-dir="$fx/origin.git" for-each-ref "refs/tags/oma-lane/site/$CL/") ]] || fail "L3: the staging tag of an undecided row is kept"
+# (the staged commit holds the row's files only, with no parent: never main's tree, so never a .github/workflows change;
+# each file carries its own receipt's filing time)
+sref=$(git --git-dir="$fx/origin.git" for-each-ref --format='%(refname)' "refs/tags/oma-lane/site/$CL/")
+[[ -z $(git --git-dir="$fx/origin.git" log -1 --format=%P "$sref") && $(git --git-dir="$fx/origin.git" ls-tree -r --name-only "$sref") == statements/n1.lean ]] ||
+  fail "L3: the staging commit: $(git --git-dir="$fx/origin.git" ls-tree -r --name-only "$sref" | head -5)"
+[[ $(offers '[.files[].filing_at] == [.at]') == true ]] || fail "L3: per-file filing times: $(cat "$PUB/offers.log")"
 echo publish > "$PUB/answers"; : > "$MOCK_SITE/reports.log"
 run || fail "L3 replay: $(tail -5 "$fx/err")"
 tip=$(git --git-dir="$fx/origin.git" rev-parse main)

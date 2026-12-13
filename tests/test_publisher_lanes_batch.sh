@@ -100,7 +100,9 @@ EOF
   head=$(git -C "$fx/seed" rev-parse HEAD)
   jq -n --arg h "$head" --arg t "${TITLE:-[batch] seven files}" --arg u "${AUTHOR:-Alice}" \
     '{number: 7, state: "open", title: $t, user: {login: $u}, base: {ref: "main"}, head: {sha: $h}, html_url: "https://github.com/o/r/pull/7", created_at: "2026-12-01T00:00:00Z", body: ""}' > "$fx/pr.json"
-  git clone -q --filter=blob:none --no-checkout "file://$fx/origin.git" "$fx/ws"
+  # (FULL_CLONE: no promisor, so no object is fetched lazily: what the lane reads, it must have fetched)
+  local filter=(--filter=blob:none); [[ -z ${FULL_CLONE:-} ]] || filter=()
+  git clone -q "${filter[@]}" --no-checkout "file://$fx/origin.git" "$fx/ws"
   git -C "$fx/ws" sparse-checkout set tools data reductions statements
   git -C "$fx/ws" checkout -q main
   mkdir -p "$fx/repo/.github" "$fx/repo/tools"
@@ -135,6 +137,16 @@ grep -qF '3 merged in' <<< "$(body)" && grep -qF '`proofs/s2.lean` | merged |' <
 ! grep -q 'push gap\|merger.s turn' "$fx/err" || fail "P1: a push gap or the merger's turn waited for"
 # (the lane credited the row itself: the store's credit of the row is settled, once)
 [[ $(cat "$PUB/settles.log" 2>/dev/null) == "batch 7 $head" ]] || fail "P1: settle: $(cat "$PUB/settles.log" 2>/dev/null)"
+
+# P1b. The publisher builds its commit in a clone of its own (as tools/writer_publish.py does): the lane fetches it
+# before the credit and the holds read it and its first parent (a clone that fetches nothing lazily).
+FULL_CLONE=1 setup; lanes "$ON"
+echo "publish elsewhere" > "$PUB/answers"
+run || fail "P1b: $(tail -5 "$fx/err")"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+[[ $(awk '{ print $3 }' "$PUB/published.log") == "$tip" ]] || fail "P1b: not the publisher's commit"
+grep -qF "7 proofs/s2.lean https://github.com/o/r/pull/7#proofs/s2.lean $tip" "$fx/credits.log" || fail "P1b: credit: $(cat "$fx/credits.log" 2>/dev/null) $(tail -3 "$fx/err")"
+grep -qF '3 merged in' <<< "$(body)" || fail "P1b: comment: $(body)"
 
 # P2. Returned whole: another writer lands proofs/s2.lean first, so the publisher's re-validation fails one member and
 # returns the row; the batch is planned again on the new main without that file and offered again: the rest lands.
