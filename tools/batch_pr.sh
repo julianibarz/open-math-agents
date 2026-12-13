@@ -263,12 +263,14 @@ case "${1:-}" in
       attempts=$(( attempts + 1 ))
       merger_t0=$(date +%s); git -C "$WS" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" || { sleep 5; continue; }
       live=$(git -C "$WS" rev-parse refs/batch/main)
-      # (.github/publisher-lanes on main, at the first look: every member goes to the publisher as its own row, below)
-      if (( attempts == 1 )) && publisher_lanes_on "$live"; then lanes=1; break; fi
       # a push GitHub took without answering: that attempt's chain is on main already
       late=0; group_took_late "$live" || late=$?
       (( late == 0 )) && { merged=1; break; }
       (( late == 2 )) && { members=(); lost=1; break; }   # on main, its records lost: left for a later pass (files on main then)
+      # (.github/publisher-lanes on main, read again at every attempt (after the look for a push of its own that landed):
+      # once the lanes go through the publisher, every member goes to it as its own row, below, and this group never
+      # pushes again, however long it has waited)
+      if publisher_lanes_on "$live"; then lanes=1; break; fi
       if [[ -n $plan_base && $plan_base != "$live" ]]; then
         if group_rebase "$plan_base" "$live"; then plan_base=$live
         else echo "$(date -u +%H:%M:%S) main moved since the plan, touching what it read: planned again" >&2; plan_base=""; members=(); fi
@@ -367,6 +369,17 @@ case "${1:-}" in
     git -C "$WS" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" || { echo "cannot fetch main" >&2; exit 1; }
     markers=$(timeout 60 git -C "$WS" ls-remote origin 'refs/tags/batch-credit/*') || { echo "cannot read the credit markers" >&2; exit 1; }
     now=$(date +%s)
+    # (through the publisher: a batch whose credit all went through ("paid") has every file settled in the decision
+    # store too, whatever happened to the run that credited it (a crash between the credit and its settle, a store not
+    # reachable then): one settle-items call for the window's paid batches. Only with the store configured)
+    if [[ -n ${OMA_WRITER_PG_URL:-}${PUBLISHER_CLI:-} ]]; then
+      git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%H %s' refs/batch/main |
+        while read -r c subject; do
+          n=$(sed -nE 's/^\[batch\] [0-9]+ files from @[^ ]+ \(#([0-9]+)\)$/\1/p' <<< "$subject")
+          [[ $n =~ ^[1-9][0-9]*$ ]] && grep -qE "[[:space:]]refs/tags/batch-credit/paid/$n\$" <<< "$markers" || continue
+          git -C "$WS" diff --name-only --no-renames "$c^1" "$c" | sed "s/^/$c /"
+        done | lane_cli settle-items batch - > /dev/null 2>&1 || echo "the store's credit of paid batches could not be settled (next sweep)" >&2
+    fi
     git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%ct %s' refs/batch/main |
       while read -r ct subject; do
         n=$(sed -nE 's/^\[batch\] [0-9]+ files from @[^ ]+ \(#([0-9]+)\)$/\1/p' <<< "$subject")
@@ -758,6 +771,21 @@ lane_fetch_merged() {  # $1 the publisher's commit: fetched into this clone with
   done
   "${G[@]}" cat-file -e "$1^{commit}" 2>/dev/null && "${G[@]}" cat-file -e "$1^1^{commit}" 2>/dev/null
 }
+lane_landed_from() {  # $1 the publisher's commit: LANDED becomes exactly the files it adds or replaces (as CREDIT_ONLY)
+  local st p i out
+  out=$("${G[@]}" diff --name-status --no-renames "$1^1" "$1") || return 1
+  LANDED=()
+  while IFS=$'\t' read -r st p; do
+    [[ -n $p ]] || continue
+    i=$(index_of "$p") || { PATHS+=("$p"); STATUS+=("$st"); KIND+=("${p%%/*}"); VERDICT+=(accepted); REASON+=(""); i=$(( ${#PATHS[@]} - 1 )); N=${#PATHS[@]}; }
+    VERDICT[$i]=accepted; REASON[$i]=""; LANDED+=("$i")
+  done <<< "$out"
+  for (( i = 0; i < N; i++ )); do   # (planned and accepted, but not in the stored row the publisher landed)
+    if [[ ${VERDICT[$i]} == accepted ]] && ! printf '%s\n' "${LANDED[@]}" | grep -qx "$i"; then
+      VERDICT[$i]=rejected; REASON[$i]="not in the row the publisher landed (an earlier offer of this head): send it again"
+    fi
+  done
+}
 lane_land() {  # sets MERGED, or HEAD_MOVED / NOTHING_LEFT (the caller sets PUSH_FAILED when none of them is set)
   local tries=0 max=${BATCH_LANE_OFFERS:-3} res at hs live c
   [[ $max =~ ^[1-9][0-9]?$ ]] || max=3
@@ -781,6 +809,9 @@ lane_land() {  # sets MERGED, or HEAD_MOVED / NOTHING_LEFT (the caller sets PUSH
       "merged "*) MERGED=${res#merged }; log "#$PR: merged by the publisher in $MERGED"
         # (the publisher built that commit on its own clone: fetched here before the credit and holds read it)
         lane_fetch_merged "$MERGED" || die "#$PR: merged by the publisher in $MERGED, but that commit could not be fetched: the credit sweep pays it"
+        # (what landed is what the stored row held, which an offer answered conflict may differ from this plan: the
+        # credit, the holds and the report read the commit's own files)
+        lane_landed_from "$MERGED" || die "#$PR: the files of $MERGED could not be read: the credit sweep pays it"
         return 0 ;;
       returned*) log "#$PR: returned whole by the publisher (${res#returned }): planned again on main" ;;
       timeout) log "#$PR: offered, not merged within ${BATCH_LANE_WAIT:-1200}s: left open (its row stays in the store)"; return 0 ;;
@@ -833,8 +864,10 @@ if (( accepted_any && ! DRY_RUN && ! CREDIT_ONLY && ! SAVED )); then
     if [[ $cur != "$HEAD_SHA" ]]; then HEAD_MOVED=1; break; fi
     merger_t0=$(date +%s); "${G[@]}" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" || { sleep 5; continue; }
     LIVE=$("${G[@]}" rev-parse refs/batch/main)
-    # (.github/publisher-lanes on main: the publisher lands it, lane_land below; read once, at the first look at main)
-    if (( ! lanes_seen )); then lanes_seen=1; if publisher_lanes_on "$LIVE"; then LANES_USE=1; break; fi; fi
+    # (.github/publisher-lanes on main: the publisher lands it, lane_land below; read at every attempt, so a landing that
+    # waited through the switch never pushes after it; a push of its own tried before and found on main now is landed)
+    if [[ -n ${C:-} ]] && "${G[@]}" merge-base --is-ancestor "$C" "$LIVE" 2>/dev/null; then MERGED=$C; break; fi
+    if publisher_lanes_on "$LIVE"; then LANES_USE=1; break; fi
     # --loop: landings at least BATCH_PUSH_GAP apart, across jobs too (main's last batch commit), checked again before
     # every attempt (a waiting attempt is not counted)
     # the merger's turn (tools/batch_lib.sh merger_yield_for): waits of their own, in slices, not counted as tries
@@ -975,12 +1008,21 @@ if [[ -n $MERGED ]]; then
         log "#$PR: could not write its credit marker ($mark): $(printf '%s' "$out" | tail -2 | tr '\n' ' ' | cut -c1-200); the sweep sends its credit again"
       fi
     fi
-    # (landed through the publisher: this lane offered this head (its request is in $BC) and credited the row itself, so
-    # the store's credit of the row is settled (writer_admission.py settle), or unsettled credits would fill the store's
-    # credit_stop and offers would answer full. A failure is logged only. Lanes off: no request file, nothing asked)
-    if [[ -n $mark && -n ${MERGED:-} && -s $BC/lane.request.json ]] &&
-       jq -e --arg h "$HEAD_SHA" '.parents[0] == $h' "$BC/lane.request.json" > /dev/null 2>&1; then
-      lane_cli settle batch "$PR" "$HEAD_SHA" > /dev/null 2>&1 || log "#$PR: the store's credit of its row could not be settled"
+    # (landed through the publisher: the store's credit of exactly the files credited now is settled (writer_admission.py
+    # settle-items: by the commit and the paths; the row is acknowledged once all its files are), or unsettled credits
+    # would fill the store's credit_stop and offers would answer full. Held or refused files stay unsettled until a sweep
+    # credits them (CREDIT_ONLY runs settle too). Asked only when this run offered this head (its request is in $BC) or,
+    # in a credit-only run, when the store is configured: lanes off and no store, nothing asked. A failure is logged only)
+    if [[ -n ${MERGED:-} ]] && { { [[ -s $BC/lane.request.json ]] &&
+         jq -e --arg h "$HEAD_SHA" '.parents[0] == $h' "$BC/lane.request.json" > /dev/null 2>&1; } ||
+         { (( CREDIT_ONLY )) && [[ -n ${OMA_WRITER_PG_URL:-}${PUBLISHER_CLI:-} ]]; }; }; then
+      settled=()
+      for i in "${LANDED[@]}"; do
+        case ${CREDIT[$i]:-} in ok|"credited at merge") settled+=("${PATHS[$i]}") ;; esac
+      done
+      if (( ${#settled[@]} )); then
+        lane_cli settle-items batch "$MERGED" "${settled[@]}" > /dev/null 2>&1 || log "#$PR: the store's credit of its files could not be settled (the sweep settles it)"
+      fi
     fi
   fi
 fi

@@ -67,7 +67,7 @@ jobs:
           createdb writer_admission_028
           psql -Xq -v ON_ERROR_STOP=1 -d writer_admission_028 -f supabase/pending-review/028_merger_handoff.sql
           PGDATABASE=writer_admission_028 OMA_TEST_HANDOFF_DB=1 python3 -I tests/test_writer_admission.py
-          for db in writer_admission writer_shadow writer_publish publisher_shadow publisher_e2e; do
+          for db in writer_admission writer_shadow writer_publish publisher_shadow publisher_e2e publisher_e2e_lanes publisher_recheck; do
             createdb "$db"
             psql -Xq -v ON_ERROR_STOP=1 -d "$db" -f supabase/pending-review/028_merger_handoff.sql
             psql -Xq -1 -v ON_ERROR_STOP=1 -d "$db" -f supabase/pending-review/035_publisher.sql
@@ -78,6 +78,10 @@ jobs:
           PGDATABASE=publisher_shadow OMA_TEST_HANDOFF_DB=1 bash tests/test_publisher_shadow.sh
           # Phase B end to end: slot offer, [batch] and [site] lanes, the sole publisher, a local bare origin.
           PGDATABASE=publisher_e2e OMA_TEST_HANDOFF_DB=1 python3 -I tests/test_publisher_e2e.py
+          # The same with the real producers: tools/batch_pr.sh and tools/site_batch.sh against the real store's CLI.
+          PGDATABASE=publisher_e2e_lanes OMA_TEST_HANDOFF_DB=1 python3 -I tests/test_publisher_e2e_lanes.py
+          # The publisher's recheck of [batch]/[site] rows at publication (flags, prerequisites, lint, live PR state).
+          PGDATABASE=publisher_recheck OMA_TEST_HANDOFF_DB=1 python3 -I tests/test_publisher_recheck.py
           createdb publisher_migration
           PGDATABASE=publisher_migration bash tests/test_publisher_migration.sh
           bash tests/test_merger_spacing.sh

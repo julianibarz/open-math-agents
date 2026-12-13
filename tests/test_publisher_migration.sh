@@ -60,7 +60,7 @@ q -c "select merger_handoff.admission(null, true)" >/dev/null
 [[ $(q -c "select path from merger_handoff.review_file") == proofs/a.lean ]]
 [[ $(q -c "select pending || ' ' || stage_members || ' ' || credit_stop || ' ' || credit_claim_batch
            from merger_handoff.publisher_limits") == '20000 500 5000 500' ]]
-# Batch and site rows must be drained before a rollback; shadow rows are simply dropped.
+# Batch and site rows must be decided, settled and 72 h old before a rollback; shadow rows are simply dropped.
 q -c "select merger_handoff.offer(jsonb_build_object('lane', 'site', 'ref_key', 'c1', 'head', '$head',
         'checked_base', '$head', 'filing_at', '2026-12-13T10:00:00Z',
         'files', jsonb_build_array(jsonb_build_object('path', 'proofs/s.lean', 'blob', '$head', 'mode', 'new'))),
@@ -74,7 +74,18 @@ q -c "select merger_handoff.offer(jsonb_build_object('lane', 'batch', 'ref_key',
         'checked_base', '$head', 'filing_at', '2026-12-13T10:00:00Z',
         'files', jsonb_build_array(jsonb_build_object('path', 'proofs/b.lean', 'blob', '$head', 'mode', 'new'))))" >/dev/null
 ! q -1 -f "$repo/supabase/pending-review/035_publisher_rollback.sql" >/dev/null 2>&1
-q -c "delete from merger_handoff.review where lane = 'batch'" >/dev/null
+# Decided less than 72 h ago: the lanes' wait (outcome()) still reads it, so the rollback refuses.
+q -c "update merger_handoff.review set disposition = 'merged' where lane = 'batch'" >/dev/null
+[[ $(q -c "select decided_at > now() - interval '1 minute' from merger_handoff.review where lane = 'batch'") == t ]]
+! q -1 -f "$repo/supabase/pending-review/035_publisher_rollback.sql" >/dev/null 2>&1
+q -c "update merger_handoff.review set decided_at = now() - interval '73 hours' where lane = 'batch'" >/dev/null
+# A staged attempt refuses it too.
+other=$(printf '%040d' 8)
+q -c "insert into merger_handoff.attempt (main_before, main_after, journal_after, owner_before, owner_after, members)
+      values ('$head', '$other', '$other', '$head', '$other', '[]')" >/dev/null
+! q -1 -f "$repo/supabase/pending-review/035_publisher_rollback.sql" >/dev/null 2>&1
+q -c "delete from merger_handoff.attempt" >/dev/null
+# Older than 72 h and settled: the rollback deletes the batch row itself.
 apply 035_publisher_rollback.sql
 apply 035_publisher_rollback.sql
 [[ $(shape) == "$before" ]]

@@ -530,6 +530,97 @@ class PublisherStoreTest(Fixture):
         self.assertEqual(sql(f"SELECT merger_handoff.confirm('{oid(0x73)}', '{oid(0xb)}');"), 't')
         self.assertEqual(sql(f"SELECT count(*) FROM merger_handoff.claim_credit('{uuid4()}', 32);"), '1')
 
+    def stage_gap(self, *members, gap=0):
+        plan = dict(main_before=oid(0xa), main_after=members[-1][2], journal_before=None, journal_after=oid(0xb),
+                    owner_before=oid(0xc), owner_after=oid(0xd),
+                    members=[dict(id=i, head=h, merge=m) for i, h, m in members])
+        return sql(f"SELECT merger_handoff.stage('{json.dumps(plan)}'::jsonb, {gap});")
+
+    def test_pr_row_given_back_is_offered_again_under_the_sole_publisher(self):
+        # Round 2: under use a PR row the publisher gave back to review (return_to_review) is re-offered by the
+        # re-review; the offer replaces it (pending again), or the slot would exit 75 on 'retry' for ever.
+        self.open_admission()
+        request = dict(self.request(), filing_at=filing_time('2026-12-13T10:00:00Z'))
+        self.assertEqual(offer(request), 'acknowledged')
+        row_id = self.stored('pr', '19')['id']
+        self.assertEqual(sql(f'SELECT merger_handoff.return_to_review(ARRAY[{row_id}]::bigint[]);'), 't')
+        self.assertIsNotNone(self.stored('pr', '19')['decided_at'])
+        self.assertEqual(offer(request), 'acknowledged')
+        row = self.stored('pr', '19')
+        self.assertEqual((row['id'], row['disposition'], row['decided_at']), (row_id, None, None))
+        self.assertEqual(self.pending_ids(), [row_id])
+        # With the switch off (028's semantics) a retry row stays retry.
+        self.assertEqual(sql(f'SELECT merger_handoff.return_to_review(ARRAY[{row_id}]::bigint[]);'), 't')
+        sql("SELECT merger_handoff.admission(now() + interval '10 minutes');")
+        self.assertEqual(offer(request, 128), 'retry')
+
+    def test_a_sole_publisher_attempt_keeps_its_310_s_fence_after_the_switch_goes_off(self):
+        sql('UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 0;')
+        self.open_admission()
+        self.assertEqual(offer(dict(self.request(), filing_at=filing_time('2026-12-13T10:00:00Z'))), 'acknowledged')
+        row_id = self.stored('pr', '19')['id']
+        self.assertEqual(self.stage_gap((row_id, self.head, oid(0x70))), 't')
+        self.close_admission()  # the switch goes off: in_use is cleared, the staged push may still land
+        release = f"SELECT merger_handoff.release_fenced('{oid(0xe)}', NULL);"
+        sql("UPDATE merger_handoff.publisher SET attempted_at = now() - interval '100 seconds';")
+        self.assertEqual(sql(release), 'f')
+        sql("UPDATE merger_handoff.publisher SET attempted_at = now() - interval '311 seconds';")
+        self.assertEqual(sql(release), 't')
+        # The dedicated writer's attempt (028's stage) keeps 028's 90 s.
+        sql("UPDATE merger_handoff.publisher SET attempted_at = NULL, settled_at = NULL;")
+        self.assertEqual(self.stage((row_id, self.head, oid(0x71))), 't')
+        sql("UPDATE merger_handoff.publisher SET attempted_at = now() - interval '100 seconds';")
+        self.assertEqual(sql(release), 't')
+
+    def test_stage_refuses_a_member_without_its_merge(self):
+        sql('UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 0;')
+        self.open_admission()
+        ids = []
+        for n in (1, 2):
+            request = dict(files=[dict(path=f'proofs/s{n}.lean', blob=oid(0x80 + n), mode='new')],
+                           checked_base=self.base)
+            self.assertEqual(offer(lane_request('site', f'c{n}', oid(0x90 + n), '2026-12-13T10:00:00Z', request)),
+                             'acknowledged')
+            ids.append(self.stored('site', f'c{n}')['id'])
+        plan = dict(main_before=oid(0xa), main_after=oid(0x99), journal_before=None, journal_after=oid(0xb),
+                    owner_before=oid(0xc), owner_after=oid(0xd),
+                    members=[dict(id=ids[0], head=oid(0x91)), dict(id=ids[1], head=oid(0x92), merge=oid(0x99))])
+        for call in ('stage(%s::jsonb)', 'stage(%s::jsonb, 0)'):
+            self.assertEqual(sql(f"SELECT merger_handoff.{call % repr(json.dumps(plan))};"), 'f')
+        self.assertEqual(sql('SELECT count(*) FROM merger_handoff.attempt;'), '0')
+
+    def test_lane_credit_is_settled_per_landed_file(self):
+        sql('UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 0;')
+        self.open_admission()
+        files = {'c1': ['proofs/a.lean', 'proofs/b.lean'], 'c2': ['proofs/c.lean']}
+        ids = []
+        for n, (claim, paths) in enumerate(files.items()):
+            request = dict(files=[dict(path=p, blob=oid(0x80 + n), mode='new') for p in paths], checked_base=self.base)
+            self.assertEqual(offer(lane_request('site', claim, oid(0x90 + n), '2026-12-13T10:00:00Z', request)),
+                             'acknowledged')
+            ids.append(self.stored('site', claim)['id'])
+        merge = oid(0x99)
+        self.assertEqual(self.stage_gap((ids[0], oid(0x90), merge), (ids[1], oid(0x91), merge)), 't')
+        self.assertEqual(sql(f"SELECT merger_handoff.confirm('{merge}', '{oid(0xb)}');"), 't')
+        self.assertIsNotNone(self.stored('site', 'c1')['decided_at'])
+        unsettled = 'SELECT count(*) FROM merger_handoff.credit WHERE acknowledged_at IS NULL;'
+        # One file of c1 credited: c1 stays open (its other file is not credited yet).
+        self.assertEqual(self.cli('settle-items', 'site', merge, 'proofs/a.lean'), 'partial')
+        self.assertEqual(sql(unsettled), '2')
+        self.assertEqual(self.cli('settle-items', 'site', merge, 'proofs/b.lean'), 'settled')
+        self.assertEqual(sql(unsettled), '1')
+        self.assertEqual(self.cli('settle-items', 'batch', merge, 'proofs/c.lean'), 'none')  # another lane's
+        self.assertEqual(self.cli('settle-items', 'site', oid(0x98), 'proofs/c.lean'), 'none')  # another commit
+        out = subprocess.run([sys.executable, '-I', str(ROOT / 'tools/writer_admission.py'), 'settle-items', 'site',
+                              '-'], input=f'{merge} proofs/c.lean\n', capture_output=True, text=True, check=True)
+        self.assertEqual(out.stdout.strip(), f'{merge} settled')
+        self.assertEqual(sql(unsettled), '0')
+        self.assertEqual(self.cli('settle-items', 'site', merge, 'proofs/a.lean'), 'settled')  # again: no change
+        # An unsettled lane credit older than 72 h (its runner lost with its outbox) no longer stops admission.
+        sql("UPDATE merger_handoff.credit SET acknowledged_at = NULL, created_at = now() - interval '73 hours';")
+        sql('UPDATE merger_handoff.publisher_limits SET credit_stop = 1;')
+        self.assertEqual(offer(dict(self.request(), filing_at=filing_time('2026-12-13T10:00:00Z'))), 'acknowledged')
+
     def test_persistent_session_reuses_one_connection(self):
         with persistent():
             first = store('SELECT pg_backend_pid();')

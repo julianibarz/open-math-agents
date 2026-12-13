@@ -34,6 +34,13 @@
 --   offer of its key; admission is capped at 15 min (admit_window_seconds <= 900); release_fenced holds >= 310 s.
 -- * credit.merge is no longer unique: one aggregated [site] commit settles many site claims. stage()
 --   still requires a distinct merge per member for the pr and batch lanes.
+-- * Round 2 (phaseb-integrated): review.decided_at (set by a trigger when a row is decided) lets the rollback refuse
+--   within 72 h of a decided lane row; attempt.sole marks a sole-publisher attempt, whose release_fenced hold is
+--   greatest(310, cooldown) even after the switch went off; a returned PR row is replaced by its next offer while
+--   in_use (off: 028's 'retry'); stage() refuses a member without a merge (a [site] member too); frontier_by_lane(width)
+--   gives each lane its own share; credit.settled_paths / created_at and settle_lane_items(lane, commit, paths)
+--   settle a lane row per credited file (acknowledged once every file of the row is), and credit_stop counts lane
+--   credits for 72 h only.
 -- Fencing (attempt singleton, stage/confirm/release_fenced) and teardown (cooled_down, waiting,
 -- replay, completed) keep 028's semantics; completed() and claim_credit() stay PR-lane only, so
 -- writer_credit.py and the ordinary journal restore see exactly what they saw before.
@@ -86,7 +93,20 @@ alter table merger_handoff.review
     -- ([batch]: the message verbatim and refs/pull/<n>/head; [site]: Receipt:/Submitted-by: lines and the staging tag).
     add column if not exists landing jsonb,
     -- Why the publisher returned a batch or site row (return_lane); `wait` answers "returned <reason>".
-    add column if not exists returned_reason text;
+    add column if not exists returned_reason text,
+    -- When the row was decided (merged or returned; trigger review_decided). The rollback refuses within 72 h of it:
+    -- the lanes' `wait` (and their outboxes' replay) read decided rows for that long.
+    add column if not exists decided_at timestamptz;
+
+-- A sole-publisher attempt (stage(plan, gap_seconds)) is held by release_fenced for >= 310 s whatever in_use says now: a
+-- switch-off between the stage and its push must not shorten the push kill's fence to 028's 90 s.
+alter table merger_handoff.attempt add column if not exists sole boolean not null default false;
+-- Lane credits are settled per landed file (settle_lane_items): settled_paths holds the files the lane has credited; the
+-- row is acknowledged once every file is in it. created_at: unsettled lane credits older than 72 h (a runner lost with
+-- its outbox) no longer count toward credit_stop.
+alter table merger_handoff.credit
+    add column if not exists settled_paths text[] not null default '{}',
+    add column if not exists created_at timestamptz not null default clock_timestamp();
 
 update merger_handoff.review set
     ref_key = pr::text,
@@ -139,6 +159,19 @@ alter table merger_handoff.review
     add constraint review_returned_reason_check check (
         returned_reason is null or returned_reason ~ '^[a-z][a-z0-9-]{0,39}$'),
     add constraint review_lane_ref_key_head_key unique (lane, ref_key, head);
+
+create or replace function merger_handoff.review_decided()
+returns trigger language plpgsql set search_path = merger_handoff, pg_catalog as $$
+begin
+    if new.disposition is distinct from old.disposition then
+        new.decided_at := case when new.disposition in ('merged', 'retry') then clock_timestamp() end;
+    end if;
+    return new;
+end;
+$$;
+drop trigger if exists review_decided on merger_handoff.review;
+create trigger review_decided before update of disposition on merger_handoff.review
+    for each row execute function merger_handoff.review_decided();
 
 create table if not exists merger_handoff.review_file (
     review_id bigint not null references merger_handoff.review (id) on delete cascade,
@@ -217,9 +250,11 @@ begin
     select * into existing from review
         where lane = incoming.lane and ref_key = incoming.ref_key and head = incoming.head;
     if found and existing.disposition is distinct from 'shadow'
-       and not (existing.disposition is not distinct from 'retry' and existing.lane <> 'pr') then
-        -- Already decided: answered whatever admission is doing. (A returned batch or site row is not final: the
-        -- lane plans again and offers the same key with new inputs, which replace the row below.)
+       and not (existing.disposition is not distinct from 'retry' and (existing.lane <> 'pr' or limits.in_use)) then
+        -- Already decided: answered whatever admission is doing. (A returned row is not final: a batch or site lane
+        -- plans again and offers the same key with new inputs, and under the sole publisher (in_use) a PR row it gave
+        -- back to review (return_to_review) is offered again by the re-review; either replaces the row below. With the
+        -- switch off a PR row's retry stays retry, as in 028.)
         if existing.disposition is not null then
             return existing.disposition;
         end if;
@@ -253,7 +288,9 @@ begin
         end if;
         if ((select count(*) from review where disposition is null)
                 >= coalesce(least(pending_limit, limits.pending), limits.pending) or
-            (select count(*) from credit where acknowledged_at is null) >= limits.credit_stop) then
+            (select count(*) from credit c join review r on r.id = c.review_id
+             where c.acknowledged_at is null
+               and (r.lane = 'pr' or c.created_at > clock_timestamp() - interval '72 hours')) >= limits.credit_stop) then
             return 'full';
         end if;
     end if;
@@ -406,6 +443,7 @@ begin
         return false;
     end if;
     if not (select count(distinct r.id) = member_count and count(*) = member_count
+                   and count(m.merge) = member_count
                    -- pr and batch members each have their own merge; site members may share one commit.
                    and count(distinct m.merge) filter (where r.lane <> 'site') = count(*) filter (where r.lane <> 'site')
                    and not exists (select from jsonb_to_recordset(proposed.members) s(id bigint, merge oid)
@@ -475,6 +513,8 @@ begin
         return false;
     end if;
     if not (select count(distinct r.id) = member_count and count(*) = member_count
+                   -- every member, a [site] one too, names the commit it lands in (confirm() credits that merge).
+                   and count(m.merge) = member_count
                    and count(distinct m.merge) filter (where r.lane <> 'site') = count(*) filter (where r.lane <> 'site')
                    and not exists (select from jsonb_to_recordset(proposed.members) s(id bigint, merge oid)
                                    join review rs on rs.id = s.id and rs.lane = 'site'
@@ -489,9 +529,9 @@ begin
                join review_file f on f.review_id = m.id group by f.path having count(*) > 1) then
         return false;
     end if;
-    insert into attempt (main_before, main_after, journal_before, journal_after, owner_before, owner_after, members)
+    insert into attempt (main_before, main_after, journal_before, journal_after, owner_before, owner_after, members, sole)
     values (proposed.main_before, proposed.main_after, proposed.journal_before, proposed.journal_after,
-            proposed.owner_before, proposed.owner_after, proposed.members);
+            proposed.owner_before, proposed.owner_after, proposed.members, true);
     update publisher set attempted_at = clock_timestamp() where singleton;
     return true;
 end;
@@ -550,16 +590,80 @@ language sql set search_path = merger_handoff, pg_catalog as $$
     from claimed c join review r on r.id = c.review_id order by r.id;
 $$;
 
+-- The sole publisher's selection, per lane: frontier(batch_width)'s rows (first on every one of their paths across
+-- lanes), the earliest batch_width of EACH lane. A deep backlog of one lane (thousands of PR rows during a drain) never
+-- keeps the other lanes' rows out of the publisher's view; the publisher shares its width between them.
+create or replace function merger_handoff.frontier_by_lane(batch_width integer)
+returns setof merger_handoff.review language sql stable set search_path = merger_handoff, pg_catalog as $$
+    with first_per_path as (
+        select distinct on (f.path) f.path, r.id
+        from review_file f join review r on r.id = f.review_id
+        where r.disposition is null
+        order by f.path, f.filing_at, r.id
+    ), eligible as (
+        select r.id, row_number() over (partition by r.lane order by r.filing_at, r.id) n
+        from review r
+        where r.disposition is null
+          and exists (select from review_file f where f.review_id = r.id)
+          and not exists (select from review_file f where f.review_id = r.id
+                          and not exists (select from first_per_path p where p.path = f.path and p.id = r.id))
+    )
+    select r.* from review r join eligible e on e.id = r.id
+    where e.n <= greatest(0, least(batch_width, (select stage_members from effective_limits())))
+    order by r.filing_at, r.id;
+$$;
+
+-- A batch or site lane settles the store's credit of the files it has actually credited, by the commit they landed in
+-- and their paths (it knows both after a crash, a sweep or a claim that changed hands; never the whole row at once).
+-- A row is acknowledged once every one of its files is settled. 'settled': every named file matched a landed row and
+-- each such row is now acknowledged; 'partial': some of those rows still have files to settle; 'none': nothing matched.
+create or replace function merger_handoff.settle_lane_items(lane_name text, landed_in merger_handoff.oid, items text[])
+returns text language plpgsql set search_path = merger_handoff, pg_catalog as $$
+declare
+    matched integer;
+    open_rows integer;
+begin
+    if lane_name is null or lane_name not in ('batch', 'site') or items is null then
+        raise exception 'invalid settle';
+    end if;
+    perform 1 from credit c join review r on r.id = c.review_id and r.lane = lane_name
+        where c.merge = landed_in for update of c;
+    update credit c set settled_paths = array(select distinct p from unnest(c.settled_paths || t.paths) p order by 1)
+    from (select f.review_id, array_agg(f.path) paths
+          from review_file f join review r on r.id = f.review_id and r.lane = lane_name
+          join credit k on k.review_id = r.id and k.merge = landed_in
+          where f.path = any(items) group by f.review_id) t
+    where c.review_id = t.review_id and c.acknowledged_at is null;
+    select count(distinct c.review_id) into matched
+    from credit c join review r on r.id = c.review_id and r.lane = lane_name
+    join review_file f on f.review_id = r.id and f.path = any(items)
+    where c.merge = landed_in;
+    update credit c set acknowledged_at = clock_timestamp(), claim = null
+    from review r
+    where r.id = c.review_id and r.lane = lane_name and c.merge = landed_in and c.acknowledged_at is null
+      and not exists (select from review_file f where f.review_id = c.review_id and f.path <> all(c.settled_paths));
+    select count(distinct c.review_id) into open_rows
+    from credit c join review r on r.id = c.review_id and r.lane = lane_name
+    join review_file f on f.review_id = r.id and f.path = any(items)
+    where c.merge = landed_in and c.acknowledged_at is null;
+    return case when matched = 0 then 'none' when open_rows = 0 then 'settled' else 'partial' end;
+end;
+$$;
+
 create or replace function merger_handoff.release_fenced(owner_tip merger_handoff.oid, journal_tip merger_handoff.oid)
 returns boolean language plpgsql set search_path = merger_handoff, pg_catalog as $$
 declare
     last_attempt timestamptz;
+    sole_attempt boolean;
 begin
     select attempted_at into last_attempt from publisher where singleton for update;
-    -- In use: hold at least the sole publisher's push kill (150 s, at most 300 s) plus margin, as a push may still land
-    -- until then. Otherwise 028's 90 s.
+    select sole into sole_attempt from attempt where singleton;
+    -- A sole-publisher attempt (staged by stage(plan, gap_seconds)), or any attempt while in use: hold at least the sole
+    -- publisher's push kill (150 s, at most 300 s) plus margin, as a push may still land until then, even when the
+    -- switch went off (admission(NULL) clears in_use) after the stage. Otherwise 028's 90 s.
     if owner_tip is null or last_attempt is null or last_attempt
-           + make_interval(secs => (select case when in_use then greatest(310, cooldown_seconds) else 90 end
+           + make_interval(secs => (select case when in_use or coalesce(sole_attempt, false)
+                                                then greatest(310, cooldown_seconds) else 90 end
                                     from effective_limits())) > clock_timestamp() then
         return false;
     end if;

@@ -16,7 +16,7 @@ State in the directory $PUB:
                    order              same-path order across lanes by filing time: rows (this one and others.json) filed
                                       earlier for one of its paths land first, and this row is returned; else it lands
                    anything else      printed as it is (merged <sha>, returned <reason>, timeout, garbage)
-  waits.log      every wait; settles.log: every settle "<lane> <key> <head>"; published.log: "<lane> <key> <commit>" for every row the stub landed
+  waits.log      every wait; settles.log: every settled file "<lane> <commit> <path>"; published.log: "<lane> <key> <commit>" for every row the stub landed
 Needs WS (the lane's checkout: its objects) and PUB_ORIGIN (the bare origin)."""
 import json, os, subprocess, sys
 
@@ -157,8 +157,18 @@ def main():
             import time; time.sleep(min(float(_t), 1.0))
         print(ans or "timeout")
         return
-    if cmd == "settle":   # (the lane credited a landed row itself: the store's credit settled)
+    if cmd in ("settle", "settle-items") and os.path.exists(path("settle_fail")):
+        sys.exit("publisher stub: the store cannot be reached")   # (a test's: settle fails)
+    if cmd == "settle":   # (the whole row at once: the lanes no longer ask for it)
         append("settles.log", " ".join(a))
+        print("settled")
+        return
+    if cmd == "settle-items":   # (the files the lane credited: "<lane> <commit> <path>" per file, as the real CLI takes)
+        lane, commit, *paths = a
+        pairs = [line.split() for line in sys.stdin.read().splitlines() if line.strip()] if commit == "-" and not paths \
+            else [[commit, p] for p in paths]
+        for c, p in pairs:
+            append("settles.log", f"{lane} {c} {p}")
         print("settled")
         return
     sys.exit(f"publisher stub: unknown command {cmd}")

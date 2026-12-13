@@ -23,6 +23,10 @@ class PublisherTest(unittest.TestCase):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        # The sole publisher's main lock (git_merge.sh's lock 8 on a runner): a private one per test.
+        lock = patch.object(writer, 'MAIN_LOCK', self.root / 'main.lock', create=True)
+        lock.start()
+        self.addCleanup(lock.stop)
         self.repo = self.root / 'base'
         self.remote = self.root / 'remote.git'
         writer.git(self.root, 'init', '-q', '-b', 'main', self.repo)
@@ -106,6 +110,32 @@ class PublisherTest(unittest.TestCase):
         self.assertTrue(writer.inputs_match(self.repo, main, self.rows[1]))
         self.assertFalse(path.exists())
         self.assertEqual(self.git('--no-optional-locks', 'status', '--porcelain'), '')
+
+    def test_prepare_pool_survives_the_futures_its_close_cancelled(self):
+        # Round 2: one timed-out check closes the pool (cancel_futures=True); the next future then raises
+        # CancelledError, which is an Exception the loop did not catch: the publisher crashed (reproduced).
+        from concurrent.futures import CancelledError, TimeoutError as FutureTimeout
+
+        class Finished:
+            def __init__(self, error):
+                self.error = error
+
+            def result(self, timeout=None):
+                raise self.error
+
+        futures = iter([Finished(FutureTimeout()), Finished(CancelledError())])
+
+        class Executor:
+            def submit(self, *args):
+                return next(futures)
+
+            def shutdown(self, **options):
+                pass
+
+        pool = writer.PreparePool(self.repo, 2)
+        pool.executor = Executor()
+        self.assertEqual(pool.check(self.main, self.rows[:2]), [None, None])
+        self.assertIsNone(pool.executor)
 
     def prepare(self):
         return writer.prepare(self.repo, self.github, self.tips, self.rows,
@@ -700,7 +730,7 @@ class FakeHandoff:
             if match := _re.search(r'merger_handoff\.admission\(to_timestamp\((\d+)\)(, true)?\)', sql):
                 self.admit_until = int(match[1])
                 return 't'
-            if 'merger_handoff.frontier(' in sql:
+            if 'merger_handoff.frontier_by_lane(' in sql:
                 seen, out = set(), []
                 for row in self.undecided():
                     if row['path'] not in seen:

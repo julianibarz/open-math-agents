@@ -135,8 +135,10 @@ tip=$(git --git-dir="$fx/origin.git" rev-parse main)
 grep -qF "7 proofs/s2.lean https://github.com/o/r/pull/7#proofs/s2.lean $tip" "$fx/credits.log" || fail "P1: credit: $(cat "$fx/credits.log" 2>/dev/null)"
 grep -qF '3 merged in' <<< "$(body)" && grep -qF '`proofs/s2.lean` | merged |' <<< "$(body)" || fail "P1: comment: $(body)"
 ! grep -q 'push gap\|merger.s turn' "$fx/err" || fail "P1: a push gap or the merger's turn waited for"
-# (the lane credited the row itself: the store's credit of the row is settled, once)
-[[ $(cat "$PUB/settles.log" 2>/dev/null) == "batch 7 $head" ]] || fail "P1: settle: $(cat "$PUB/settles.log" 2>/dev/null)"
+# (the lane credited the row's files itself: the store's credit of exactly those files is settled, by the commit, once;
+# proofs/new.lean's credit is held (its statement is new): not settled until the sweep credits it)
+[[ $(sort "$PUB/settles.log" 2>/dev/null | tr '\n' ' ') == "batch $tip proofs/s2.lean batch $tip statements/new.lean " ]] ||
+  fail "P1: settle: $(cat "$PUB/settles.log" 2>/dev/null)"
 
 # P1b. The publisher builds its commit in a clone of its own (as tools/writer_publish.py does): the lane fetches it
 # before the credit and the holds read it and its first parent (a clone that fetches nothing lazily).
@@ -191,6 +193,45 @@ setup; lanes "$ON"
 WS="$fx/ws" BC="$fx/bc.7" BATCH_DEFER=1 LANES=2 bash "$fx/repo/tools/batch_pr.sh" 7 > /dev/null 2>&1
 BATCH_LANE_WAIT=2 WS="$fx/ws" BC="$fx/bc" LANES=2 bash "$fx/repo/tools/batch_pr.sh" --land-group 7 > "$fx/out" 2> "$fx/err" || fail "P5b: $(tail -5 "$fx/err")"
 grep -qx 'PUSH_FAILED=1' "$fx/bc.7/land.sh" && [[ $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" && ! -e $fx/closed ]] || fail "P5b: $(cat "$fx/bc.7/land.sh")"
+
+# P7. The offer answered conflict (this head's row is in the store already, from an earlier offer with other files):
+# the stored row is the one the publisher lands, so what is credited, settled and reported is that commit's files, not
+# this run's plan.
+setup; lanes "$ON"
+d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; git -C "$d/c" fetch -q origin "refs/pull/7/head"
+git -C "$d/c" checkout -q origin/main 2>/dev/null || git -C "$d/c" checkout -q main
+git -C "$d/c" checkout -q "$head" -- proofs/s2.lean
+stored=$(git -C "$d/c" commit-tree "$(git -C "$d/c" write-tree)" -p "$main0" -p "$head" -m "[batch] 1 files from @Alice (#7)")
+git -C "$d/c" push -q origin "$stored:refs/heads/side"; rm -rf "$d"   # (fetchable; the lane fetches it by its id)
+echo conflict > "$PUB/offer_answer"; echo "merged $stored" > "$PUB/answers"
+run || fail "P7: $(tail -5 "$fx/err")"
+[[ $(awk '{ print $2 }' "$fx/credits.log" 2>/dev/null | tr '\n' ' ') == "proofs/s2.lean " ]] || fail "P7: credited: $(cat "$fx/credits.log" 2>/dev/null)"
+[[ $(cat "$PUB/settles.log" 2>/dev/null) == "batch $stored proofs/s2.lean" ]] || fail "P7: settled: $(cat "$PUB/settles.log" 2>/dev/null)"
+grep -qF '1 merged in' <<< "$(body)" && grep -qF '`statements/new.lean` | rejected | not in the row the publisher landed' <<< "$(body)" || fail "P7: comment: $(body)"
+
+# P8. The loop's group, planned while the lanes were off: its push is refused (GitHub failing) and the lanes go on
+# meanwhile. The next attempt reads the switch again and offers each member to the publisher; the group never pushes
+# after the switch.
+setup; lanes "off 4102444800"; rm -f "$fx/stamp"
+rc=0; WS="$fx/ws" BC="$fx/bc.7" BATCH_DEFER=1 LANES=2 bash "$fx/repo/tools/batch_pr.sh" 7 > "$fx/out" 2> "$fx/err" || rc=$?
+[[ $rc == 10 ]] || fail "P8: checked and saved: rc $rc"
+echo publish > "$PUB/answers"
+touch "$fx/refuse-once"
+# (the hook switches the lanes on itself, a push of its own from a clean environment, before it refuses: the switch is
+# on main before the lane's next try, whatever the timing)
+cat > "$fx/flip.sh" <<EOT
+d=\$(mktemp -d); git clone -q "file://$fx/origin.git" "\$d/c"; printf '%s\\n' "$ON" > "\$d/c/.github/publisher-lanes"
+git -C "\$d/c" -c user.name=t -c user.email=t@t commit -qam "lanes on" && git -C "\$d/c" push -q origin main; rm -rf "\$d"
+EOT
+printf '#!/bin/sh\nwhile read -r o n r; do\n  if [ "$r" = refs/heads/main ] && [ -e "%s/refuse-once" ]; then rm -f "%s/refuse-once"; env -i PATH="$PATH" HOME="$HOME" bash "%s/flip.sh" >&2; echo "simulated outage" >&2; exit 1; fi\ndone\n' "$fx" "$fx" "$fx" > "$fx/origin.git/hooks/pre-receive"
+chmod +x "$fx/origin.git/hooks/pre-receive"
+WS="$fx/ws" BC="$fx/bc" LANES=2 bash "$fx/repo/tools/batch_pr.sh" --land-group 7 > "$fx/out" 2> "$fx/err" || fail "P8: $(tail -5 "$fx/err")"
+rm -f "$fx/origin.git/hooks/pre-receive"
+grep -q 'group push 1 refused' "$fx/err" || fail "P8: the first push was not refused: $(tail -5 "$fx/err")"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+[[ $(wc -l < "$PUB/offers.log" 2>/dev/null) == 1 && $(awk '{ print $3 }' "$PUB/published.log" 2>/dev/null) == "$tip" ]] ||
+  fail "P8: not offered to the publisher after the switch: $(grep -E 'publisher|push' "$fx/err" | tail -3)"
+[[ $(git --git-dir="$fx/origin.git" log --format=%s "$main0..$tip" | grep -c '^\[batch\]') == 1 ]] || fail "P8: pushed by the group too"
 
 # P6. The control off, or expired: the batch pushes itself (one commit, the head as second parent), the store never asked.
 for mode in "off 4102444800" "use 1000"; do

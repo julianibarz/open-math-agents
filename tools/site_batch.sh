@@ -880,7 +880,7 @@ credit_json() {  # stdin: "<seq> <state> [<due epoch>]" lines -> the credit acti
 [[ $SPLIT == work || ${1:-} == --release || ${1:-} == --main-sync ]] || outbox_replay 1 || true
 if [[ ${1:-} == --sweep ]]; then
   ans=$(queue_api '{"action": "owed", "limit": 200}') || die "cannot read the credit still owed"
-  : > "$BC/credits"
+  : > "$BC/credits"; rm -f "$BC/settle"
   while IFS=$'\t' read -r seq p c; do
     [[ $seq =~ ^[0-9]+$ && $c =~ ^[0-9a-f]{40}$ ]] || continue
     # (a landing commit not on main: put back two hours as owed, else it stays first in line for every sweep)
@@ -890,8 +890,14 @@ if [[ ${1:-} == --sweep ]]; then
     on_tree "$c^1" "$p"; ot=$?
     if (( ot == 2 )); then log "receipt $seq: whether $p replaced a file could not be read"; printf '%s owed\n' "$seq" >> "$BC/credits"; continue; fi
     st=added; (( ot == 0 )) && st=modified
-    printf '%s %s\n' "$seq" "$(credit_one "$seq" "$p" "$c" "$st")" >> "$BC/credits"
+    res=$(credit_one "$seq" "$p" "$c" "$st")
+    printf '%s %s\n' "$seq" "$res" >> "$BC/credits"
+    # (a landing through the publisher: the store's credit of this file is settled once its credit is decided)
+    [[ $res == ok || $res == refused ]] && printf '%s %s\n' "$c" "$p" >> "$BC/settle"
   done < <(jq -r '.files[] | [.seq, .path, .landedSha] | @tsv' <<< "$ans")
+  if [[ -s $BC/settle && -n ${OMA_WRITER_PG_URL:-}${PUBLISHER_CLI:-} ]]; then
+    lane_cli settle-items site - < "$BC/settle" > /dev/null 2>&1 || log "the store's credit of the swept files could not be settled (next sweep)"
+  fi
   [[ -s $BC/credits ]] || { log "no credit owed"; exit 0; }
   queue_api "$(jq -nc --argjson r "$(credit_json < "$BC/credits")" '{action: "credit", results: $r}')" > /dev/null ||
     die "could not record the credit states"
@@ -2161,11 +2167,14 @@ lane_stopped() {  # $1 why: a wave (land_until, not SITE_SPLIT=land) returns cut
 lane_site_merged() {  # <commit> <key> then the row's indexes: landed in that commit (checked there when it can be read)
   local c=$1 key=$2 i b n=0; local -a got=() kept=(); shift 2
   lu_fetch 2>/dev/null || true
+  local readable=0; "${G[@]}" cat-file -e "$c^{commit}" 2>/dev/null && readable=1
   for i; do
     b=$("${G[@]}" rev-parse -q --verify "$c:${PATHS[$i]}" 2>/dev/null) || b=""
-    if [[ -n $b && $b != "${BLOB[$i]}" ]]; then   # (the publisher's commit holds another version: not this receipt's landing)
-      log "${PATHS[$i]} (receipt ${SEQ[$i]}): the publisher's commit $c holds another version: not taken as landed"
-      keep_place "$i" "the publisher's commit holds another version of it: checked again"; kept+=("$i"); continue
+    # (the publisher's commit holds another version, or, when it can be read, not this file at all (the stored row it
+    # landed was an earlier offer without it): not this receipt's landing)
+    if [[ -n $b && $b != "${BLOB[$i]}" ]] || { (( readable )) && [[ -z $b ]]; }; then
+      log "${PATHS[$i]} (receipt ${SEQ[$i]}): the publisher's commit $c holds $([[ -n $b ]] && echo "another version" || echo "no such file"): not taken as landed"
+      keep_place "$i" "the publisher's commit does not hold this version of it: checked again"; kept+=("$i"); continue
     fi
     LANDED_AT[$i]=$c; VERDICT[$i]=accepted; REASON[$i]=""; LANE_KEY[$i]=$key; n=$(( n + 1 )); got+=("$i")
     printf '%s\n' "${PATHS[$i]}" >> "$BC/own-landed"
@@ -2332,10 +2341,11 @@ if (( has_accepted )); then
     ONLY=(); for i in ${Q[0]}; do ONLY[$i]=1; done
     if ! lu_fetch; then lu_over && { lu_stop "the fetch of main cut"; return 0; }; pushes=$(( pushes + 1 )); lu_sleep 5; continue; fi
     LIVE=$("${G[@]}" rev-parse refs/batch/main)
-    # (.github/publisher-lanes on main, read at this landing's first look at main: the publisher lands it, lane_land_site;
-    # a wave it cut returns as a cut wave does, without land_finish)
-    if (( ! lanes_seen )); then lanes_seen=1; if publisher_lanes_on "$LIVE"; then lane_land_site || return 0; land_finish; return 0; fi; fi
     if (( ${#TRIED_C[@]} )) && took_late "$LIVE"; then continue; fi   # a push whose answer was lost, on main after all
+    # (.github/publisher-lanes on main, read again before every push of this landing (after the look for a push of its
+    # own that landed): once the lanes go through the publisher, it lands the rest, lane_land_site, and this landing
+    # never pushes after the switch; a wave it cut returns as a cut wave does, without land_finish)
+    if publisher_lanes_on "$LIVE"; then lanes_seen=1; lane_land_site || return 0; land_finish; return 0; fi
     # the merger's turn (tools/batch_lib.sh merger_yield_for): waits of their own, in slices
     w=$(merger_yield_for "$LIVE")
     # The merger's turn is waited for SITE_LAND_YIELD_CAP (600 s) per landing at most, then the landing pushes as
@@ -2539,12 +2549,32 @@ if [[ -s $BC/credits ]]; then
     log "could not record the credit states (the sweep sends the credit again)"
   log "credit: $(awk '{ print $2 }' "$BC/credits" | sort | uniq -c | tr '\n' ' ')"
 fi
-# (through the publisher: this lane reported and credited its landed rows itself, so the store's credit of each row is
-# settled (writer_admission.py settle: claim_credit_lane, acknowledge_credit), or unsettled credits would fill the
-# store's credit_stop and later offers would answer full. A failure is logged only: the outbox's replay settles again)
-if (( LANES_USED )); then
-  for key in $(printf '%s\n' "${LANE_KEY[@]}" | sort -u); do
-    lane_cli settle site "$CLAIM" "$key" > /dev/null 2>&1 || log "the store's credit of row $CLAIM/${key:0:12} could not be settled (the outbox's replay settles it)"
+# (through the publisher: the store's credit of exactly the files whose credit is decided now (ok, or refused for good)
+# is settled (writer_admission.py settle-items: by the commit they landed in and their paths; a row is acknowledged once
+# all its files are), or unsettled credits would fill the store's credit_stop and later offers would answer full. Owed
+# and held files stay unsettled: the credit sweep (--sweep) settles them once it credits them. Each is written to the
+# outbox as credited first, and settled after: a run that dies, or a store not reachable, between the two is settled by
+# the outbox's replay)
+if (( LANES_USED )) && [[ -s $BC/credits ]]; then
+  declare -A SETTLE_BY=()
+  while read -r seq state _; do
+    [[ $state == ok || $state == refused ]] || continue
+    for (( i = 0; i < N; i++ )); do
+      [[ ${SEQ[$i]} == "$seq" && -n ${LANDED_AT[$i]:-} ]] || continue
+      printf '%s %s %s\n' "${SEQ[$i]}" "${ENTRY[$i]:--}" "${PATHS[$i]}" | outbox_put credited "$CLAIM" "${LANE_KEY[$i]:--}" "${LANDED_AT[$i]}" || :
+      SETTLE_BY[${LANDED_AT[$i]}]+=" ${PATHS[$i]}"
+    done
+  done < "$BC/credits"
+  for c in "${!SETTLE_BY[@]}"; do
+    # shellcheck disable=SC2086
+    if lane_cli settle-items site "$c" ${SETTLE_BY[$c]} > /dev/null 2>&1; then
+      for (( i = 0; i < N; i++ )); do
+        [[ ${LANDED_AT[$i]:-} == "$c" && " ${SETTLE_BY[$c]} " == *" ${PATHS[$i]} "* ]] || continue
+        printf '%s %s %s\n' "${SEQ[$i]}" "${ENTRY[$i]:--}" "${PATHS[$i]}" | outbox_put settled "$CLAIM" "${LANE_KEY[$i]:--}" "$c" || :
+      done
+    else
+      log "the store's credit of the files landed in ${c:0:12} could not be settled (the outbox's replay settles it)"
+    fi
   done
 fi
 landed=0; for (( i = 0; i < N; i++ )); do [[ -n ${LANDED_AT[$i]:-} ]] && landed=$(( landed + 1 )); done

@@ -1,8 +1,10 @@
 -- Rollback of 035_publisher.sql. PENDING REVIEW, NOT APPLIED. Run in one transaction
 -- (psql -1 -v ON_ERROR_STOP=1 -f). Idempotent. Restores every 028 function exactly as 028 wrote it and
--- drops what 035 added. Shadow rows (measurement only) are deleted. It refuses while any batch or site
--- row exists: drain those lanes first (`.github/publisher-lanes` off, every row merged and credited),
--- then delete them deliberately. PR-lane rows, their dispositions and credits are kept.
+-- drops what 035 added. Shadow rows (measurement only) are deleted. It refuses while an attempt is staged, and while
+-- any batch or site row is undecided, was decided less than 72 h ago (the lanes' `wait` and their outboxes' replay read
+-- outcome() for that long, and 028 has no outcome()), or has a credit its lane has not settled: switch the lanes off
+-- (`.github/publisher-lanes` off) and let them drain first. Older, settled batch and site rows are deleted with their
+-- credits (028's review cannot hold them). PR-lane rows, their dispositions and credits are kept.
 begin;
 
 do $do$
@@ -10,9 +12,20 @@ begin
     if to_regclass('merger_handoff.review_file') is null then
         return;  -- 035 is not applied.
     end if;
-    if exists (select from merger_handoff.review where lane <> 'pr' and disposition is distinct from 'shadow') then
-        raise exception '035 rollback refused: batch or site rows exist';
+    if exists (select from merger_handoff.attempt) then
+        raise exception '035 rollback refused: a publication attempt is staged';
     end if;
+    if exists (select from merger_handoff.review r where r.lane <> 'pr' and r.disposition is distinct from 'shadow'
+               and (r.disposition is null
+                    or coalesce(r.decided_at, r.offered_at, '-infinity'::timestamptz)
+                       > clock_timestamp() - interval '72 hours'
+                    or exists (select from merger_handoff.credit c
+                               where c.review_id = r.id and c.acknowledged_at is null))) then
+        raise exception '035 rollback refused: batch or site rows are undecided, decided within 72 h, or unsettled';
+    end if;
+    delete from merger_handoff.credit c using merger_handoff.review r
+        where r.id = c.review_id and r.lane <> 'pr' and r.disposition is distinct from 'shadow';
+    delete from merger_handoff.review where lane <> 'pr' and disposition is distinct from 'shadow';
 end;
 $do$;
 
@@ -43,6 +56,10 @@ drop function if exists merger_handoff.stage(jsonb, integer);
 drop function if exists merger_handoff.return_lane(bigint[], text);
 drop function if exists merger_handoff.site_duplicate(bigint);
 drop function if exists merger_handoff.claim_credit_lane(text, uuid, integer, text, merger_handoff.oid);
+drop function if exists merger_handoff.frontier_by_lane(integer);
+drop function if exists merger_handoff.settle_lane_items(text, merger_handoff.oid, text[]);
+drop trigger if exists review_decided on merger_handoff.review;
+drop function if exists merger_handoff.review_decided();
 
 -- 028 definitions, verbatim.
 create function merger_handoff.offer(item jsonb, pending_limit integer)
@@ -238,6 +255,7 @@ begin
             drop column lane, drop column ref_key, drop column filing_at, drop column files,
             drop column receipts, drop column parents, drop column offered_at,
             drop column if exists landing, drop column if exists returned_reason, drop column if exists filing_known,
+            drop column if exists decided_at,
             alter column pr set not null,
             alter column policy_tree set not null,
             alter column blob set not null,
@@ -247,6 +265,8 @@ begin
             add constraint review_disposition_check check (disposition in ('merged', 'retry')),
             add constraint review_pr_head_key unique (pr, head);
     end if;
+    alter table merger_handoff.attempt drop column if exists sole;
+    alter table merger_handoff.credit drop column if exists settled_paths, drop column if exists created_at;
     if not exists (select from pg_constraint where conname = 'credit_merge_key'
                    and conrelid = 'merger_handoff.credit'::regclass) then
         alter table merger_handoff.credit add constraint credit_merge_key unique (merge);

@@ -7,8 +7,11 @@ Migration 035 (supabase/pending-review/035_publisher.sql) adds the publication l
   wait <lane> <ref_key> <head> <timeout_s>
       prints "merged <commit>", "returned <reason>" or "timeout"
   settle <lane> <ref_key> <head>
-      a batch or site lane credited its landed row itself: the store's credit is claimed and acknowledged
-      (claim_credit_lane, acknowledge_credit); prints settled or none
+      the whole row at once (claim_credit_lane, acknowledge_credit); prints settled or none. The lanes use settle-items.
+  settle-items <lane> <commit> <path>... | settle-items <lane> -
+      a batch or site lane has credited these landed files (by the commit they landed in, and their paths; with -, one
+      "<commit> <path>" per line on stdin): the store's credit of each row is acknowledged once every one of its files
+      is settled (settle_lane_items). Prints settled, partial or none (per commit with -: "<commit> <answer>")
   inspect, state, snapshot, restore, preflight, verify-teardown as before.
 """
 from contextlib import contextmanager
@@ -332,6 +335,19 @@ def settle(lane, ref_key, head):
     return 'settled' if answer == '1' else 'none'
 
 
+def settle_items(lane, commit, paths):
+    """The lane credited these files of its row(s) landed in `commit`: settle exactly those (settle_lane_items)."""
+    if (lane not in ('batch', 'site') or not OID.fullmatch(commit) or not 1 <= len(paths) <= 10000
+            or not all(isinstance(path, str) and PATH.fullmatch(path) for path in paths)):
+        raise ValueError('invalid settle')
+    items = ','.join(literal(path) for path in sorted(set(paths)))
+    answer = store('SET synchronous_commit = on;\n'
+                   f"SELECT merger_handoff.settle_lane_items({literal(lane)}, {literal(commit)}, ARRAY[{items}]::text[]);")
+    if answer not in ('settled', 'partial', 'none'):
+        raise RuntimeError('invalid durable credit answer')
+    return answer
+
+
 def review_state(pr, head, path=None):
     if type(pr) is not int or not 0 < pr < 2**31 or not OID.fullmatch(head):
         raise ValueError('invalid review identity')
@@ -482,6 +498,20 @@ def main(args):
     if action == 'settle':
         lane, ref_key, head = arguments
         print(settle(lane, ref_key, head))
+        return
+    if action == 'settle-items':
+        lane, commit, *paths = arguments
+        if commit == '-' and not paths:
+            landed = {}
+            for line in sys.stdin.read().splitlines():
+                if line.strip():
+                    merge, path = line.split()
+                    landed.setdefault(merge, []).append(path)
+            with persistent():
+                for merge, items in landed.items():
+                    print(merge, settle_items(lane, merge, items))
+            return
+        print(settle_items(lane, commit, paths))
         return
     if action == 'wait':
         lane, ref_key, head, timeout = arguments

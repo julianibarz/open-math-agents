@@ -125,9 +125,11 @@ tip=$(git --git-dir="$fx/origin.git" rev-parse main)
 [[ $(reported 1) == "landed $tip" && $(reported 3) == "landed $tip" && $(reported 4) == "rejected no statement" ]] || fail "L1: reports: $(cat "$MOCK_SITE/reports.log")"
 jq -e "select(.receipt == 1 and .mergeSha == \"$tip\")" "$MOCK_SITE/verdicts.log" > /dev/null || fail "L1: credit on the publisher's commit: $(cat "$MOCK_SITE/verdicts.log" 2>/dev/null)"
 ! grep -q 'push gap' "$fx/err" || fail "L1: a push gap waited for"
-# (the lane reported and credited its row itself: the store's credit of the row is settled)
-[[ $(awk '{ print $1, $2 }' "$PUB/settles.log" 2>/dev/null | sort -u) == "site $CL" ]] || fail "L1: settle: $(cat "$PUB/settles.log" 2>/dev/null)"
+# (the lane reported and credited its files itself: the store's credit of exactly those files is settled, by the commit)
+[[ $(sort "$PUB/settles.log" 2>/dev/null | tr '\n' ' ') == "site $tip proofs/s2.lean site $tip statements/n1.lean " ]] ||
+  fail "L1: settle: $(cat "$PUB/settles.log" 2>/dev/null)"
 [[ $(awk -F'\t' '$2 == "reported" { print $5 }' "$SITE_OUTBOX" | sort -n | tr '\n' ' ') == "1 3 " ]] || fail "L1: the outbox: $(cat "$SITE_OUTBOX")"
+[[ $(awk -F'\t' '$2 == "settled" { print $5 }' "$SITE_OUTBOX" | sort -n | tr '\n' ' ') == "1 3 " ]] || fail "L1: the outbox (settled): $(cat "$SITE_OUTBOX")"
 # the files staged for the publisher on a tag of their own (their bytes are only in this clone), deleted once decided
 st=$(offers '.objects_ref' | tr -d '"')
 [[ $st =~ ^refs/tags/oma-lane/site/$CL/[0-9a-f]{12}$ ]] || fail "L1: objects_ref $st"
@@ -162,6 +164,42 @@ grep -q "statements/n1.lean (receipt 1): the publisher's commit $other holds ano
 [[ $(awk -F'\t' '$2 == "merged" || $2 == "reported" { print $5 }' "$SITE_OUTBOX" | sort -u | tr '\n' ' ') == "3 " ]] || fail "L1c: the outbox: $(cat "$SITE_OUTBOX")"
 [[ $(awk -F'\t' '$5 == 1 { s = $2 } END { print s }' "$SITE_OUTBOX") != merged ]] || fail "L1c: receipt 1 left merged: $(cat "$SITE_OUTBOX")"
 [[ $(reported 1) != "landed $other" ]] || fail "L1c: receipt 1 reported landed"
+
+# L1d. The publisher's commit (readable here) does not hold one of the row's files at all (the stored row it landed was
+# an earlier offer without it, the offer answered conflict): that file is not taken as landed, reported or credited.
+setup; lanes "$ON"
+claim <<'EOT'
+1 statements/n1.lean alice n1-statement
+3 proofs/s2.lean bob proof-of-s2
+EOT
+d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; mkdir -p "$d/c/proofs"; printf '%s' proof-of-s2 > "$d/c/proofs/s2.lean"
+git -C "$d/c" add -A && bot -C "$d/c" commit -qm "[site] 1 files (claim c1)" && git -C "$d/c" push -q origin HEAD:refs/heads/elsewhere
+other=$(git -C "$d/c" rev-parse HEAD); rm -rf "$d"
+git -C "$fx/ws" fetch -q origin refs/heads/elsewhere
+echo conflict > "$PUB/offer_answer"; echo "merged $other" > "$PUB/answers"
+run || fail "L1d: $(tail -5 "$fx/err")"
+grep -q "statements/n1.lean (receipt 1): the publisher's commit $other holds no such file" "$fx/err" || fail "L1d: not logged: $(grep receipt "$fx/err" | tail -3)"
+[[ $(reported 1) != "landed $other" && $(reported 3) == "landed $other" ]] || fail "L1d: reports: $(cat "$MOCK_SITE/reports.log")"
+[[ $(cat "$PUB/settles.log" 2>/dev/null) == "site $other proofs/s2.lean" ]] || fail "L1d: settled: $(cat "$PUB/settles.log" 2>/dev/null)"
+
+# L1e. The store cannot be reached when the run settles its credited files: they stay "credited" in the outbox, and the
+# next run's replay settles exactly those files (by the commit they landed in), then nothing more.
+setup; lanes "$ON"
+claim <<'EOT'
+1 statements/n1.lean alice n1-statement
+3 proofs/s2.lean bob proof-of-s2
+EOT
+echo publish > "$PUB/answers"; touch "$PUB/settle_fail"
+run || fail "L1e: $(tail -5 "$fx/err")"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+[[ ! -s $PUB/settles.log ]] || fail "L1e: settled while the store failed: $(cat "$PUB/settles.log")"
+[[ $(awk -F'\t' '$2 == "credited" { print $5 }' "$SITE_OUTBOX" | sort -n | tr '\n' ' ') == "1 3 " ]] || fail "L1e: the outbox: $(cat "$SITE_OUTBOX")"
+rm -f "$PUB/settle_fail"; echo '[]' > "$MOCK_SITE/claim.json"
+run || fail "L1e replay: $(tail -5 "$fx/err")"
+[[ $(sort "$PUB/settles.log" 2>/dev/null | tr '\n' ' ') == "site $tip proofs/s2.lean site $tip statements/n1.lean " ]] || fail "L1e replay: settled: $(cat "$PUB/settles.log" 2>/dev/null)"
+[[ ! -s $SITE_OUTBOX ]] || fail "L1e replay: the outbox still open: $(cat "$SITE_OUTBOX")"
+: > "$PUB/settles.log"; run || fail "L1e replay 2"
+[[ ! -s $PUB/settles.log ]] || fail "L1e: settled twice: $(cat "$PUB/settles.log")"
 
 # L2. Returned whole (a member failed at the publisher), planned again and offered again: the same receipt set is the
 # same key, so the second offer is the same row
@@ -241,6 +279,31 @@ git -C "$d/c" add -A && bot -C "$d/c" commit -qm "$(printf '[site] 1 files (clai
 echo "7 statements/r7.lean alice r7" | PAST="c5 c6" claim
 run || fail "L5 other claims: $(tail -5 "$fx/err")"
 [[ $(reported 7) == "rejected already on main" ]] || fail "L5: a multi-claim landing from claims that never held the receipt was believed: $(reported 7)"
+
+# L7. A landing that started while the lanes were off: its push is refused (GitHub failing) and the lanes go on
+# meanwhile. The next try reads the switch again and offers the files to the publisher; the lane never pushes after the
+# switch.
+# (two files: a push refused with one file alone is kept for the next run, while a refused group splits and its halves
+# are tried again in this run)
+setup; lanes "off 4102444800"; rm -f "$fx/stamp"
+printf '%s\n' "1 statements/n1.lean alice n1-statement" "3 proofs/s2.lean bob proof-of-s2" | claim
+echo publish > "$PUB/answers"
+touch "$fx/refuse-once"
+# (the hook switches the lanes on itself, a push of its own from a clean environment, before it refuses: the switch is
+# on main before the lane's next try, whatever the timing)
+cat > "$fx/flip.sh" <<EOT
+d=\$(mktemp -d); git clone -q "file://$fx/origin.git" "\$d/c"; printf '%s\\n' "$ON" > "\$d/c/.github/publisher-lanes"
+git -C "\$d/c" -c user.name=t -c user.email=t@t commit -qam "lanes on" && git -C "\$d/c" push -q origin main; rm -rf "\$d"
+EOT
+printf '#!/bin/sh\nwhile read -r o n r; do\n  if [ "$r" = refs/heads/main ] && [ -e "%s/refuse-once" ]; then rm -f "%s/refuse-once"; env -i PATH="$PATH" HOME="$HOME" bash "%s/flip.sh" >&2; echo "simulated outage" >&2; exit 1; fi\ndone\n' "$fx" "$fx" "$fx" > "$fx/origin.git/hooks/pre-receive"
+chmod +x "$fx/origin.git/hooks/pre-receive"
+BATCH_PUSH_GAP=0 run || fail "L7: $(tail -5 "$fx/err")"
+rm -f "$fx/origin.git/hooks/pre-receive"
+[[ ! -e $fx/refuse-once ]] || fail "L7: no push was tried while the lanes were off: $(tail -5 "$fx/err")"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+[[ $(wc -l < "$PUB/offers.log" 2>/dev/null) == 1 && $(awk '{ print $3 }' "$PUB/published.log" 2>/dev/null) == "$tip" ]] ||
+  fail "L7: not offered to the publisher after the switch: $(grep -E 'publisher|push' "$fx/err" | tail -3)"
+[[ $(reported 1) == "landed $tip" && $(reported 3) == "landed $tip" ]] || fail "L7: $(reported 1) / $(reported 3)"
 
 # L6. The control off (and expired): the lane pushes itself as before; the store is never asked.
 for mode in "off 4102444800" "use 1000"; do

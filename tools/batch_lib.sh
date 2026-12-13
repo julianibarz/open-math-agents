@@ -1044,7 +1044,8 @@ site_subject_claims() {
 
 # --- the site handoff's outbox (D1 <-> PG) ------------------------------------------------------------------------------
 # Every receipt a [site] lane offers to the publisher is written here BEFORE the offer, and its fate after: offered ->
-# merged <commit> | returned -> reported (the site's /api/queue acknowledged the landing) | handed (the site no longer
+# merged <commit> | returned -> reported (the site's /api/queue acknowledged the landing) -> credited (its credit decided:
+# ok or refused) -> settled (the decision store's credit of that file settled, writer_admission.py settle-items) | handed (the site no longer
 # holds it under that claim: the claim that holds it now recognises the landing on main by its Receipt: line). The
 # durable, Postgres-visible copy is the offered row itself (merger_handoff.review, lane 'site', ref_key the claim, head the
 # receipt set's key, receipts with each entry hash); this file is the lane's cursor between the store and the site: a run
@@ -1091,7 +1092,7 @@ outbox_offered_elsewhere() {
 # site's queue by then, and its landing, if any, is on main under its Receipt: line. The file is compacted to the rows
 # still open. Safe to run any number of times, at once in several processes (flock).
 outbox_replay() {
-  local f w=${1:-1} cl key seq e p c res st now keep ans k r ok; local -a settle=()
+  local f w=${1:-1} cl key seq e p c res st now keep ans k r ok rest; local -a settle=()
   f=$(outbox_file) || return 0; [[ -s $f ]] || return 0
   now=$(date +%s); keep=${SITE_OUTBOX_HOURS:-72}; [[ $keep =~ ^[0-9]{1,4}$ ]] || keep=72
   # 1. offered: the store's decision, once per (claim, key)
@@ -1121,17 +1122,22 @@ outbox_replay() {
         *) continue ;;
       esac
       printf '%s %s %s\n' "$seq" "$e" "$p" | outbox_put "$st" "$cl" "$key" "$c"
-      settle+=("$key")
     done < <(outbox_latest | awk -F'\t' -v c="$cl" '$2 == "merged" && $3 == c { print $5 "\t" $4 "\t" $6 "\t" $7 "\t" $8 }')
-    # (reported: the store's credit of those rows settled, as after a landing: tools/site_batch.sh)
-    for key in $(printf '%s\n' "${settle[@]}" | sort -u); do lane_cli settle site "$cl" "$key" > /dev/null 2>&1 || :; done
-    settle=()
   done < <(outbox_latest | awk -F'\t' '$2 == "merged" && !s[$3]++ { print $3 }')
-  # 3. compacted: only the rows still open (offered, merged) are kept
+  # 3. credited (the run credited them, then died or could not reach the store): the store's credit of exactly those
+  # files settled (writer_admission.py settle-items, by the commit they landed in and their paths), then marked settled
+  while read -r c; do
+    mapfile -t settle < <(outbox_latest | awk -F'\t' -v c="$c" '$2 == "credited" && $8 == c { print $7 }' | sort -u)
+    (( ${#settle[@]} )) || continue
+    lane_cli settle-items site "$c" "${settle[@]}" > /dev/null 2>&1 || continue   # (not reachable: the next replay)
+    outbox_latest | awk -F'\t' -v c="$c" '$2 == "credited" && $8 == c { print $3 "\t" $4 "\t" $5 " " $6 " " $7 }' |
+      while IFS=$'\t' read -r cl key rest; do printf '%s\n' "$rest" | outbox_put settled "$cl" "$key" "$c"; done
+  done < <(outbox_latest | awk -F'\t' '$2 == "credited" && $8 ~ /^[0-9a-f]{40}$/ && !s[$8]++ { print $8 }')
+  # 4. compacted: only the rows still open (offered, merged, credited) are kept
   {
     flock -x 9 || return 0
     k=$(mktemp "$f.XXXXXX") || return 0
-    awk -F'\t' 'NF >= 8 { kk = $3 "\t" $5 "\t" $6; if (!(kk in last)) keys[++n] = kk; last[kk] = $0 } END { for (i = 1; i <= n; i++) { split(last[keys[i]], a, "\t"); if (a[2] == "offered" || a[2] == "merged") print last[keys[i]] } }' "$f" > "$k" &&
+    awk -F'\t' 'NF >= 8 { kk = $3 "\t" $5 "\t" $6; if (!(kk in last)) keys[++n] = kk; last[kk] = $0 } END { for (i = 1; i <= n; i++) { split(last[keys[i]], a, "\t"); if (a[2] == "offered" || a[2] == "merged" || a[2] == "credited") print last[keys[i]] } }' "$f" > "$k" &&
       mv -f "$k" "$f" || rm -f "$k"
   } 9>> "$f.lock"
 }

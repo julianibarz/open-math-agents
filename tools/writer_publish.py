@@ -1,8 +1,8 @@
 """Prepare and publish checked requests without retaining review checkouts."""
 import base64
-from concurrent.futures import ProcessPoolExecutor, TimeoutError as FutureTimeout
+from concurrent.futures import CancelledError, ProcessPoolExecutor, TimeoutError as FutureTimeout
 from concurrent.futures.process import BrokenProcessPool
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
@@ -33,6 +33,7 @@ JOURNAL = group_receipt.REF
 REFS = (MAIN, JOURNAL, OWNER)
 SCAN_LIMIT = 512  # The admission limit's maximum, including same-file siblings.
 SWITCH_SECONDS = 150
+MAIN_LOCK = Path('/tmp/oma-git-merge-main.lock')  # One push to main at a time on this runner (git_merge.sh's lock 8).
 
 
 @dataclass(frozen=True)
@@ -238,12 +239,12 @@ def prepare(repo, github_repo, tips, rows, read, turn_clear, titles, scratch, re
     return build_chain(repo, tips, spool, results, names, returned)
 
 
-def build_chain(repo, tips, spool, results, names, returned=None, batch=(), site=()):
+def build_chain(repo, tips, spool, results, names, returned=None, batch=(), site=(), failed=None):
     """Build and verify the 2-parent chain for spooled members, in order, on tips[MAIN]; then (PB4) one 2-parent
     commit per [batch] row and ONE single-parent commit for every [site] row, journaled after the PR receipts."""
     main = tips[MAIN]
     if not names:
-        return lane_chain(repo, tips, main, tips[JOURNAL], [], batch, site)
+        return lane_chain(repo, tips, main, tips[JOURNAL], [], batch, site, failed)
     with results.open('w') as out:
         built = subprocess.run([sys.executable, '-I', repo / 'tools/group_commits.py', main, spool, *names],
                                cwd=repo.parent, stdout=out, timeout=45)
@@ -256,40 +257,73 @@ def build_chain(repo, tips, spool, results, names, returned=None, batch=(), site
     if returned is not None:
         returned.extend(names[name] for name, status, _ in records if status == 'RULE')
     if not merged:
-        return lane_chain(repo, tips, main, tips[JOURNAL], [], batch, site)
+        return lane_chain(repo, tips, main, tips[JOURNAL], [], batch, site, failed)
     tip = merged[-1][1]
     receipt = group_receipt.prepare_chain(str(repo), spool, results, main, tip, tips[JOURNAL])
     if batch or site:
-        return lane_chain(repo, tips, tip, receipt, merged, batch, site)
-    plan = dict(main_before=main, main_after=tip, journal_before=tips[JOURNAL], journal_after=receipt,
-                owner_before=tips[OWNER], owner_after=owner_commit(repo, tips[OWNER]),
-                members=[dict(id=row['id'], head=row['head'], merge=oid) for row, oid in merged])
-    return plan, [row for row, _ in merged]
+        return lane_chain(repo, tips, tip, receipt, merged, batch, site, failed)
+    return _pr_plan(repo, tips, tip, receipt, merged)
 
 
-def lane_chain(repo, tips, tip, journal, merged, batch, site):
+def lane_chain(repo, tips, tip, journal, merged, batch, site, failed=None):
     """The lane commits on top of the PR chain (tip) and their journal entry (receipt version 2: PR credit recovery
-    reads none of it). The plan's members are PR rows, then [batch] rows, then [site] rows (one shared merge)."""
+    reads none of it). The plan's members are PR rows, then [batch] rows, then [site] rows (one shared merge). A row
+    whose commit cannot be built (or read back as exactly its files) is left out and added to `failed` (its lane gets it
+    back); it never stops the rest of the push."""
     members = [dict(id=row['id'], head=row['head'], merge=oid) for row, oid in merged]
     landed = [row for row, _ in merged]
     base, lanes = tip, []
+    unbuildable = (ValueError, subprocess.CalledProcessError)
     for row in batch:
-        tip = lane_commit(repo, tip, row['files'], row['landing']['message'], row['head'])
+        try:
+            commit = lane_commit(repo, tip, row['files'], row['landing']['message'], row['head'])
+        except unbuildable:
+            if failed is None:
+                raise
+            failed.append(row)
+            continue
+        tip = commit
         members.append(dict(id=row['id'], head=row['head'], merge=tip))
         lanes.append(['batch', row['ref_key'], row['head'], tip])
         landed.append(row)
+    site = list(site)
     if site:
-        tip = lane_commit(repo, tip, [item for row in site for item in row['files']], site_message(site))
-        for row in site:
-            members.append(dict(id=row['id'], head=row['head'], merge=tip))
-            lanes.append(['site', row['ref_key'], row['head'], tip])
-            landed.append(row)
+        try:
+            commit = lane_commit(repo, tip, [item for row in site for item in row['files']], site_message(site))
+        except unbuildable:
+            if failed is None:
+                raise
+            # Find the rows that break it, one at a time on the same tip; the others still land together.
+            good = []
+            for row in site:
+                try:
+                    lane_commit(repo, tip, [item for r in good + [row] for item in r['files']],
+                                site_message(good + [row]))
+                    good.append(row)
+                except unbuildable:
+                    failed.append(row)
+            site, commit = good, None
+            if site:
+                commit = lane_commit(repo, tip, [item for row in site for item in row['files']], site_message(site))
+        if site:
+            tip = commit
+            for row in site:
+                members.append(dict(id=row['id'], head=row['head'], merge=tip))
+                lanes.append(['site', row['ref_key'], row['head'], tip])
+                landed.append(row)
     if not lanes:
-        return None
+        return _pr_plan(repo, tips, base, journal, merged) if merged else None
     journal = group_receipt.write_lane_receipt(str(repo), base, tip, lanes, journal)
     plan = dict(main_before=tips[MAIN], main_after=tip, journal_before=tips[JOURNAL], journal_after=journal,
                 owner_before=tips[OWNER], owner_after=owner_commit(repo, tips[OWNER]), members=members)
     return plan, landed
+
+
+def _pr_plan(repo, tips, tip, receipt, merged):
+    plan = dict(main_before=tips[MAIN], main_after=tip, journal_before=tips[JOURNAL], journal_after=receipt,
+                owner_before=tips[OWNER], owner_after=owner_commit(repo, tips[OWNER]),
+                members=[dict(id=row['id'], head=row['head'], merge=oid) for row, oid in merged])
+    return plan, [row for row, _ in merged]
 
 
 def current_plan():
@@ -946,7 +980,8 @@ class PreparePool:
         for future in futures:
             try:
                 results.append(future.result(timeout=PREPARE_TIMEOUT))
-            except (BrokenProcessPool, FutureTimeout, OSError, RuntimeError):
+            except (BrokenProcessPool, FutureTimeout, CancelledError, OSError, RuntimeError):
+                # close() cancels the futures still queued: theirs is CancelledError, which is no crash either.
                 results.append(None)
                 self.close()
         return results
@@ -971,7 +1006,8 @@ def valid_pr_row(row):
 def frontier(limit=FRONTIER_LIMIT, lanes=None):
     """The earliest-filed undecided row per path across lanes, by (filing_at, id). PR-lane rows are returned; [batch]
     and [site] rows (PB4) are appended to `lanes` when it is given (else they only hold their paths)."""
-    output = store(f'SELECT row_to_json(r) FROM merger_handoff.frontier({int(limit)}) r;')
+    # Per lane (035 frontier_by_lane): a deep backlog of PR rows never keeps [batch] or [site] rows out of view.
+    output = store(f'SELECT row_to_json(r) FROM merger_handoff.frontier_by_lane({int(limit)}) r;')
     rows = []
     for line in output.splitlines():
         row = json.loads(line)
@@ -1105,10 +1141,18 @@ def missing_blobs(repo, blobs):
     return {oid for oid, record in zip(ordered, records, strict=True) if record != f'{oid} blob'}
 
 
+def lane_objects_missing(repo, row):
+    """The row's blobs, and for a [batch] row its head (the commit's second parent), are not all local."""
+    return bool(missing_blobs(repo, (item['blob'] for item in row['files']))
+                or row['lane'] == 'batch' and not local_commits(repo, {row['head']}))
+
+
 def fetch_lane_objects(repo, rows):
-    """Fetch every row's objects_ref (refs/pull/<n>/head, or the [site] staging tag); rows whose blobs are still missing
-    are returned by the caller (objects-missing)."""
-    need = [row for row in rows if missing_blobs(repo, (item['blob'] for item in row['files']))]
+    """Fetch every row's objects_ref (refs/pull/<n>/head, or the [site] staging tag) when its blobs or, for a [batch]
+    row, its head commit are missing: blobs cached from another row (the same proof offered twice, a PR row) never mean
+    the head is here, and commit-tree needs it. Rows still missing something are returned by the caller
+    (objects-missing)."""
+    need = [row for row in rows if lane_objects_missing(repo, row)]
     refs = sorted({row['landing']['objects_ref'] for row in need})
     for start in range(0, len(refs), 50):
         try:
@@ -1119,7 +1163,121 @@ def fetch_lane_objects(repo, rows):
                     fetch_refs(repo, [ref])
                 except subprocess.CalledProcessError:
                     pass
-    return [row for row in need if missing_blobs(repo, (item['blob'] for item in row['files']))]
+    return [row for row in need if lane_objects_missing(repo, row)]
+
+
+# --- publication-time checks of [batch] and [site] rows (round 2) ------------------------------------------------------
+# A lane checked its files (Lean and lint) on checked_base and planned them there (tools/batch_pr.sh plan_landing,
+# tools/site_batch.sh plan: statement flags, prerequisites). The publisher lands them on main as it is at the push, after
+# the turn's earlier members, so it checks again what may have changed since: the review flags at main, each file's
+# prerequisites on the proposed tree (unchanged since checked_base, or landing in this push before or with it), and,
+# when the lint's inputs (tools, data, content/proposals) changed since checked_base, the lint itself on the proposed
+# tree. [batch] rows also go through the turn's one GraphQL read with the PR rows (open, not draft, into main, at the
+# offered head) and the hold list.
+REVIEW_FLAGS = ('content/open_review.json', 'content/community_review.json')
+LINT_INPUTS = ('tools', 'data', 'content/proposals')
+STEP = re.compile(r'(.+\.R[0-9]+)\.H[0-9]+')
+
+
+def prerequisite_of(path):
+    """The statement or reduction a submission is checked against (tools/batch_lib.sh prerequisite_of); None for one."""
+    kind, _, name = path.partition('/')
+    ident = name[:-len('.lean')]
+    if kind == 'reductions':
+        target = ident.rsplit('.R', 1)[0] if '.R' in ident else ident
+        step = STEP.fullmatch(target)
+        return f'reductions/{step[1]}.lean' if step else f'statements/{target}.lean'
+    if kind == 'proofs':
+        step = STEP.fullmatch(ident)
+        return f'reductions/{step[1]}.lean' if step else f'statements/{ident}.lean'
+    return None
+
+
+def flagged_ids(repo, main):
+    """The statements flagged in review at main (tools/batch_lib.sh flags_of). Unreadable: an error (no lane row lands)."""
+    flagged = set()
+    for source in REVIEW_FLAGS:
+        entry = git(repo, 'ls-tree', main, '--', source)
+        if not entry:
+            continue
+        data = json.loads(git(repo, 'cat-file', 'blob', entry.split()[2], timeout=20))
+        value = data.get('flagged') if isinstance(data, dict) else None
+        if value is None:
+            continue
+        if not isinstance(value, dict):
+            raise ValueError('flagged is not an object')
+        flagged.update(value)
+    return flagged
+
+
+def relint(repo, files, chain, id_cache=None):
+    """lint.py on every file of a lane row, on the proposed tree: main (the checkout) with the row's files and the
+    statements and reductions landing before or with it in this push written in place, then restored."""
+    own = {item['path']: item['blob'] for item in files}
+    written = {path: blob for path, blob in chain.items() if not path.startswith('proofs/')}
+    written.update(own)
+    saved = {}
+    try:
+        for path, blob in written.items():
+            target = repo / path
+            if target.is_symlink() or target.parent.is_symlink():
+                return False
+            saved[path] = target.read_bytes() if target.is_file() else None
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open('wb') as out:
+                subprocess.run(['git', '-C', str(repo), 'cat-file', 'blob', blob], stdout=out, check=True, timeout=20)
+        cache = ['--id-cache', str(id_cache)] if id_cache is not None else []
+        for path in own:
+            result = subprocess.run([sys.executable, '-I', 'tools/lint.py', path, 'data/catalog.json', *cache],
+                                    cwd=repo, capture_output=True, text=True, timeout=30)
+            try:
+                lint = json.loads(result.stdout)
+            except ValueError:
+                return False
+            if result.returncode or not isinstance(lint, dict) or lint.get('ok') is not True or lint.get('file') != path:
+                return False
+        return True
+    finally:
+        for path, original in saved.items():
+            if original is None:
+                (repo / path).unlink(missing_ok=True)
+            else:
+                (repo / path).write_bytes(original)
+
+
+def lane_inputs_problem(repo, main, row, chain, flagged, id_cache=None, cache=None):
+    """None when the lane's check of this row still holds on the proposed tree; else the reason it goes back.
+    chain: {path: blob} of the files landing before or with this row in this push (the PR chain, earlier [batch]
+    rows, the other rows of the [site] commit)."""
+    own = {item['path'] for item in row['files']}
+    base = row['checked_base']
+    for item in row['files']:
+        # As the lanes (and the merger): a new proof of a statement flagged in review does not land while it stands.
+        if item['mode'] == 'new' and item['path'].startswith('proofs/') and Path(item['path']).stem in flagged:
+            return 'flagged'
+    used = set()
+    for item in row['files']:
+        path = item['path']
+        while (pre := prerequisite_of(path)) and pre not in used:
+            used.add(pre)
+            if pre in own or pre in chain:
+                break  # It lands with this row, or before it in this push.
+            at_main = git(repo, 'ls-tree', main, '--', pre)
+            if at_main != git(repo, 'ls-tree', base, '--', pre):
+                return 'prerequisite-changed'  # Changed, added or removed on main since the lane's check.
+            if not at_main:
+                break  # No file then or now: a statement of the imported catalogue, which the lint checked.
+            path = pre
+    if base == main or not git(repo, 'diff', '--name-only', base, main, '--', *LINT_INPUTS):
+        return None  # The lint's inputs are those the lane's check read.
+    key = (main, row['id'], row['head'], json.dumps(row['files'], sort_keys=True),
+           tuple(sorted((p, b) for p, b in chain.items() if not p.startswith('proofs/'))))
+    if cache is not None and key in cache:
+        return cache[key]
+    reason = None if relint(repo, row['files'], chain, id_cache) else 'lint'
+    if cache is not None:
+        cache[key] = reason
+    return reason
 
 
 def return_lane(rows, reason):
@@ -1141,8 +1299,17 @@ def push_transport(repo, kill):
     return send
 
 
-def publish_chain(repo, plan, root, transport, gap, kill, clock):
-    """stage -> push -> reconcile -> confirm. No other writer shares the clock, the lock or the push."""
+def publish_chain(repo, plan, root, transport, gap, kill, clock, gate=None, main_lock=None):
+    """stage -> push -> reconcile -> confirm, under the runner's main lock (git_merge.sh's lock 8) and only while
+    gate() (the control still says use) holds there: at a cut-over a legacy writer that took the lock first pushes
+    first, and at a rollback (the control deleted mid-turn) this push never starts once the lock is the publisher's."""
+    with exclusive(main_lock) if main_lock is not None else nullcontext(True) as locked:
+        if not locked or (gate is not None and not gate()):
+            return False
+        return _publish_chain(repo, plan, root, transport, gap, kill, clock)
+
+
+def _publish_chain(repo, plan, root, transport, gap, kill, clock):
     before = {MAIN: plan['main_before'], JOURNAL: plan['journal_before'], OWNER: plan['owner_before']}
     after = {MAIN: plan['main_after'], JOURNAL: plan['journal_after'], OWNER: plan['owner_after']}
     if ((root / 'budget_low').exists() or (root / 'writer-stop').exists()
@@ -1176,7 +1343,7 @@ LEGACY_WRITER_FILES = ('writer-block-main', 'writer-next-push', 'writer-has-clai
 
 class SolePublisher:
     def __init__(self, root, order_directory, repo, github_repo, deadline, read, *, transport=None, pool=None,
-                 heartbeat=None, clock=None, spacing=None, credit=None):
+                 heartbeat=None, clock=None, spacing=None, credit=None, main_lock=None):
         self.root, self.order_directory, self.repo = Path(root), Path(order_directory), Path(repo)
         self.github_repo, self.deadline, self.read = github_repo, int(deadline), read
         self.transport = transport
@@ -1203,6 +1370,8 @@ class SolePublisher:
         self.lanes_seen = False
         self.staging_seen = {}    # staging tag -> (oid, first seen): a tag never offered goes after STAGING_SWEEP.
         self.staging_swept = 0
+        self.main_lock = main_lock  # None: MAIN_LOCK, read at the push (tests point it at a private file).
+        self.lane_checks = {}     # The lint of lane rows on the proposed tree, by (main, row, files, chain).
 
     def log(self, message):
         print(f'{datetime.now(timezone.utc):%H:%M:%S} sole publisher: {message}', flush=True)
@@ -1373,7 +1542,7 @@ class SolePublisher:
         self.return_rows([row for row in fetched if self.checks.get((main, review_inputs(row))) is False])
         return [row for row in fetched if self.checks.get((main, review_inputs(row))) is True]
 
-    def chain(self, tips, rows, scratch, returned, batch=(), site=()):
+    def chain(self, tips, rows, scratch, returned, batch=(), site=(), failed=None):
         main, repo = tips[MAIN], self.repo
         if rows and (git(repo, 'rev-parse', 'HEAD') != main
                 or git(repo, '--no-optional-locks', 'status', '--porcelain', '--', 'tools', 'data',
@@ -1388,7 +1557,7 @@ class SolePublisher:
             (spool / name).write_text(f"{row['pr']}\t{row['head']}\t{row['path']}\t{row['mode']}\t1\t"
                                       f"{base64.b64encode(message).decode('ascii')}\t-\n")
             names[name] = row
-        return build_chain(repo, tips, spool, results, names, returned, batch, site)
+        return build_chain(repo, tips, spool, results, names, returned, batch, site, failed)
 
     def turn(self, width, gap, kill):
         # The turn's one ls-remote of main, journal and owner. A turn that pushes nothing waits a whole gap before the
@@ -1407,25 +1576,40 @@ class SolePublisher:
         if not rows and not lanes:
             return
         main = tips[MAIN]
-        if rows:
-            members = [Revision(row['pr'], row['head']) for row in rows]
-            # One GraphQL read per 32 members, right before the push; plus the hold list on main.
-            eligible = publication_guard.planning_subset(self.github_repo, main, members, self.read,
-                                                         publication_guard.hold_list(self.repo, main))
+        # The width is shared: while [batch] rows wait, a quarter of it (at least one) is theirs, so a steady supply of
+        # PR rows never starves them; PR rows take the rest, and [batch] rows whatever PR rows leave.
+        waiting_batch = sum(1 for row in lanes if row.get('lane') == 'batch')
+        share = min(waiting_batch, max(1, width // 4)) if waiting_batch else 0
+        rows = rows[:max(0, width - share)]
+        if not rows:
+            checkout_inputs(self.repo, tips, [])  # main's objects (another writer may have moved it), HEAD at main.
+        held = publication_guard.hold_list(self.repo, main)
+        batch, site = self.lane_candidates(lanes, max(0, width - len(rows)), len(rows), held)
+        numbers = {row['pr'] for row in rows}
+        batch = [row for row in batch if int(row['ref_key']) not in numbers]  # (one PR number per GraphQL read)
+        if rows or batch:
+            members = ([Revision(row['pr'], row['head']) for row in rows]
+                       + [Revision(int(row['ref_key']), row['head']) for row in batch])
+            # One GraphQL read per 32 members, right before the push, for the PR rows AND the [batch] rows (each still
+            # an open pull request into main, not a draft, at the head that was offered); plus the hold list on main.
+            eligible = self.guard(main, members, held)
             if eligible is None:
-                rows = []  # No positive evidence: no PR row this turn, and no hammering of GraphQL.
+                rows, batch = [], []  # No positive evidence: none of them this turn, and no hammering of GraphQL.
                 self.not_before = time.time() + 30
             else:
                 current = {(member.pr, member.head) for member in eligible}
                 self.return_rows([row for row in rows if (row['pr'], row['head']) not in current])
                 rows = [row for row in rows if (row['pr'], row['head']) in current]
-        batch, site = self.lane_rows(main, lanes, max(0, width - len(rows)))
+                return_lane([row for row in batch if (int(row['ref_key']), row['head']) not in current], 'pr-changed')
+                batch = [row for row in batch if (int(row['ref_key']), row['head']) in current]
+        batch, site = self.lane_rows(main, batch, site, rows)
         if not rows and not batch and not site:
             return
-        returned = []
+        returned, failed = [], []
         with TemporaryDirectory(dir=self.repo.parent) as directory:
-            prepared = self.chain(tips, rows, Path(directory), returned, batch, site)
+            prepared = self.chain(tips, rows, Path(directory), returned, batch, site, failed)
         self.return_rows(returned)
+        return_lane(failed, 'unbuildable')
         if not prepared:
             return
         plan, merged = prepared
@@ -1434,16 +1618,33 @@ class SolePublisher:
         transport = self.transport or push_transport(self.repo, kill)
         started = time.monotonic()
         self.inflight = plan
-        if publish_chain(self.repo, plan, self.root, transport, gap, kill, self.clock):
+        gate = lambda: (publisher_control(self.root, self.deadline) is not None  # noqa: E731
+                        and not (self.root / 'writer-stop').exists())
+        if publish_chain(self.repo, plan, self.root, transport, gap, kill, self.clock, gate,
+                         self.main_lock or MAIN_LOCK):
             self.owner = plan['owner_after']
             self.tips = {MAIN: plan['main_after'], JOURNAL: plan['journal_after'], OWNER: plan['owner_after']}
             self.turns += 1
-            self.lane_merges += len(batch) + len(site)
+            landed_lanes = [row for row in merged if row.get('lane', 'pr') != 'pr']
+            self.lane_merges += len(landed_lanes)
             self.pushes.append((len(merged), round(time.monotonic() - started, 1)))
             self.status(len(merged))
             self.settled(plan)
+        elif current_plan() is None:
+            self.inflight = None  # Not staged (the gate, the lock, the gap or stage refused): nothing to reconcile.
+            self.tips = None
         else:
             self.tips = None  # A staged attempt is reconciled or fenced by the next step.
+
+    def guard(self, main, members, held):
+        """planning_subset over any number of members (64 a call); None unless every read is complete."""
+        eligible = []
+        for start in range(0, len(members), 64):
+            part = publication_guard.planning_subset(self.github_repo, main, members[start:start + 64], self.read, held)
+            if part is None:
+                return None
+            eligible.extend(part)
+        return eligible
 
     def ordinary_order_clear(self, rows):
         """Filing order again right before the push: the ordinary reviews (live order leases and saved file turns) are
@@ -1458,19 +1659,18 @@ class SolePublisher:
                      'an older review): plan dropped, the rows wait')
         return not late
 
-    def lane_rows(self, main, lanes, batch_width):
-        """[batch] and [site] rows that can land on main as it is now. Any other row of the frontier goes back to its lane
-        whole, with its reason; a row over this turn's width waits for the next turn."""
+    def lane_candidates(self, lanes, batch_width, pr_count, held):
+        """The frontier's [batch] and [site] rows that are well formed, not held and not a receipt landing twice; any
+        other goes back to its lane whole, with its reason. [batch] rows over this turn's width, and [site] rows over the
+        stage's member limit, wait for the next turn."""
         if not lanes:
             return [], []
-        checkout_inputs(self.repo, self.tips, [])  # main's objects (another writer may have moved it), HEAD at main.
         problems = {}
         for row in lanes:
             reason = lane_problem(row)
             if reason:
                 problems.setdefault(reason, []).append(row)
         ready = [row for row in lanes if not any(row in group for group in problems.values())]
-        held = publication_guard.hold_list(self.repo, main)
         for row in [row for row in ready if row['lane'] == 'batch' and int(row['ref_key']) in held]:
             problems.setdefault('held', []).append(row)
         sites = [row for row in ready if row['lane'] == 'site']
@@ -1479,25 +1679,85 @@ class SolePublisher:
             twice = {int(value) for value in store(
                 f'SELECT id FROM unnest(ARRAY[{ids}]::bigint[]) id WHERE merger_handoff.site_duplicate(id);').split()}
             problems.setdefault('duplicate-receipt', []).extend(row for row in sites if row['id'] in twice)
-        ready = [row for row in ready if not any(row in group for group in problems.values())]
-        batch = [row for row in ready if row['lane'] == 'batch'][:batch_width]
-        site = [row for row in ready if row['lane'] == 'site']
-        site = site[:max(0, FRONTIER_LIMIT - CHAIN_WIDTH - len(batch))]
-        for row in fetch_lane_objects(self.repo, batch + site):
-            problems.setdefault('objects-missing', []).append(row)
-        for row in batch + site:
-            if any(row in group for group in problems.values()):
-                continue
-            for item in row['files']:
-                reason = file_problem(self.repo, main, item)
-                if reason:
-                    problems.setdefault(reason, []).append(row)
-                    break
         for reason, group in problems.items():
             return_lane(group, reason)
         returned = {row['id'] for group in problems.values() for row in group}
-        return ([row for row in batch if row['id'] not in returned],
-                [row for row in site if row['id'] not in returned])
+        batch = [row for row in ready if row['lane'] == 'batch' and row['id'] not in returned][:batch_width]
+        site = [row for row in ready if row['lane'] == 'site' and row['id'] not in returned]
+        return batch, site[:max(0, FRONTIER_LIMIT - pr_count - len(batch))]
+
+    def lane_rows(self, main, batch, site, rows):
+        """The candidates that can land on the proposed tree (main, then the PR chain `rows`, then earlier lane rows):
+        objects fetched (a [batch] head commit too), each file at main (path-on-main, no-incumbent, not-shorter), then
+        lane_inputs_problem (flags, prerequisites, the lint when its inputs changed). Any failing row goes back whole
+        with its reason; one row that cannot be checked never holds up the others."""
+        if not batch and not site:
+            return [], []
+        checkout_inputs(self.repo, self.tips, [])  # main's objects (another writer may have moved it), HEAD at main.
+        problems = {}
+        for row in fetch_lane_objects(self.repo, batch + site):
+            problems.setdefault('objects-missing', []).append(row)
+        bases = {row['checked_base'] for row in batch + site}
+        missing = sorted(bases - local_commits(self.repo, bases))
+        for base in missing:
+            try:
+                fetch_refs(self.repo, [base])
+            except subprocess.CalledProcessError:
+                pass
+        present = local_commits(self.repo, bases)
+        for row in batch + site:
+            if row['checked_base'] not in present and not any(row in group for group in problems.values()):
+                problems.setdefault('checked-base-missing', []).append(row)
+        try:
+            flagged = flagged_ids(self.repo, main)
+        except (ValueError, subprocess.CalledProcessError) as error:
+            self.log(f'review flags unreadable at main ({type(error).__name__}): no lane row this turn')
+            for reason, group in problems.items():
+                return_lane(group, reason)
+            return [], []
+        self.lane_checks = {key: value for key, value in self.lane_checks.items() if key[0] == main}
+        id_cache = getattr(self.pool, 'id_cache', None)
+
+        def problem(row, chain):
+            try:
+                for item in row['files']:
+                    reason = file_problem(self.repo, main, item)
+                    if reason:
+                        return reason
+                return lane_inputs_problem(self.repo, main, row, chain, flagged, id_cache, self.lane_checks)
+            except (ValueError, OSError, subprocess.CalledProcessError):
+                return 'check-error'
+
+        chain = {row['path']: row['blob'] for row in rows}
+        kept_batch = []
+        for row in batch:
+            if any(row in group for group in problems.values()):
+                continue
+            reason = problem(row, chain)
+            if reason:
+                problems.setdefault(reason, []).append(row)
+                continue
+            kept_batch.append(row)
+            chain.update((item['path'], item['blob']) for item in row['files'])
+        # The [site] rows land in ONE commit: each is checked with the others' files on the tree; a row that fails goes,
+        # and the rest are checked again without it (a statement it carried is then missing for the others).
+        kept_site = [row for row in site if not any(row in group for group in problems.values())]
+        while True:
+            together = dict(chain)
+            for row in kept_site:
+                together.update((item['path'], item['blob']) for item in row['files'])
+            failing = []
+            for row in kept_site:
+                reason = problem(row, together)
+                if reason:
+                    problems.setdefault(reason, []).append(row)
+                    failing.append(row)
+            if not failing:
+                break
+            kept_site = [row for row in kept_site if row not in failing]
+        for reason, group in problems.items():
+            return_lane(group, reason)
+        return kept_batch, kept_site
 
     def sweep_staging(self):
         """Delete [site] staging tags (refs/tags/oma-lane/site/<claim>/<commit12>) whose row is decided, or that no
