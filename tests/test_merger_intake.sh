@@ -5,6 +5,7 @@
 # 5-minute window it is seen in; nothing at all happens while the switch is off. Round 1 review: reads at most every
 # 60 s, doubled per limited read; only gh's error output or GraphQL's error type counts as limited (never pull request
 # content); the bucket's token is taken only when a review starts; the main pointer is not written while off.
+# Round 2: a dropped head's marker outlives the 15-minute cleanup; the read honours GitHub backoff and admissions.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 fixture=$(mktemp -d)
@@ -111,7 +112,36 @@ INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 260 ))"; wait_batch
 PR=7 HEAD_SHA=$H7 GITHUB_WORKSPACE=$ROOT
 intake_drop >/dev/null
 ! intake_record >/dev/null 2>&1 || fail "a dropped record was taken"
+# Round 2: the marker outlives the 15-minute cleanup of records (a pull ref can be missing for days): its head is
+# not read again into a record that the review's retry would take (and defer again on the missing ref)
+touch -d '20 minutes ago' "$ROOT/intake/7.$H7.off"
+n0=$(grep -c . "$ROOT/gh.log")
+INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 320 ))"; wait_batch
+[[ -e $ROOT/intake/7.$H7.off ]] || fail "the 15-minute cleanup deleted a dropped head's marker"
+! grep -q 'p7:' <(tail -n +$(( n0 + 1 )) "$ROOT/gh.log") || fail "a dropped head was read again after 15 minutes"
+[[ ! -e $ROOT/intake/7.$H7.json ]] || fail "a dropped head got a record again"
+touch -d '8 days ago' "$ROOT/intake/7.$H7.off"
+INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 400 ))"; wait_batch
+[[ ! -e $ROOT/intake/7.$H7.off ]] || fail "a week-old marker kept"
 rm -f "$ROOT/intake/7.$H7.off"
+
+# Round 2: the read honours the dispatcher's admissions: nothing while GitHub backoff pauses admissions
+# (GH_BACKOFF_UNTIL) or holds them at its cap, or the bucket is empty; never more rows than could be admitted
+source "$here/tools/merger_backoff.sh"
+rm -f "$ROOT/intake/"*.json "$ROOT/intake/"*.none "$ROOT/done/"*
+n0=$(grep -c . "$ROOT/gh.log")
+GH_BACKOFF_UNTIL=$(( NOW + 1000 )); INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 500 ))"; wait_batch
+[[ $(grep -c . "$ROOT/gh.log") == "$n0" ]] || fail "read while GitHub backoff paused admissions"
+GH_BACKOFF_UNTIL=0 GH_BACKOFF_CAP=4 RUNNING_REVIEWS=4; INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 500 ))"; wait_batch
+[[ $(grep -c . "$ROOT/gh.log") == "$n0" ]] || fail "read while admissions are held at the backoff cap"
+RUNNING_REVIEWS=0 INTAKE_TOKENS=0 INTAKE_TOKENS_AT=$(( NOW + 500 )) INTAKE_RATE_AT=$(( NOW + 500 ))
+INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 500 ))"; wait_batch
+[[ $(grep -c . "$ROOT/gh.log") == "$n0" ]] || fail "read with no admission token"
+INTAKE_TOKENS=-1 GH_BACKOFF_CAP=1; INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 500 ))"; wait_batch
+[[ $(grep -c . "$ROOT/gh.log") == $(( n0 + 2 )) ]] || fail "no read with a free admission"
+[[ $(head -n $(( n0 + 1 )) "$ROOT/gh.log" | tail -n 1 | grep -o 'pullRequest(number' | wc -l) == 1 ]] ||
+  fail "more pull requests read than the backoff cap admits"
+GH_BACKOFF_CAP=0 GH_BACKOFF_UNTIL=0 RUNNING_REVIEWS=0 INTAKE_TOKENS=-1 INTAKE_RATE_AT=0 INTAKE_RATE_NOW=0
 
 # 429: the read notes it; each 5-minute window with one halves the rate (240 -> 120 -> 60), at least 4
 INTAKE_LAST=0 INTAKE_SCAN=0; rm -f "$ROOT/intake/"*.json "$ROOT/intake/"*.none; touch "$ROOT/limited"

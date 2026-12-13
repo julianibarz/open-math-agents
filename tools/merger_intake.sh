@@ -146,8 +146,24 @@ intake_fetch() {  # $1 root, $2 rows "pr head": runs in the background
   echo "$(date -u +%H:%M:%S) intake: $(python3 -I "$tools/merger_intake.py" write "$root/intake" "$REPO" "$dir/a1" "${answer2[@]}" <<< "$rows")"
 }
 
+# Admissions bound the read: no more pull requests are read than reviews could start (min of 32, the bucket's tokens,
+# the GitHub backoff's cap or else the live slot limit), and nothing while admissions are paused (GH_BACKOFF_UNTIL,
+# tools/merger_backoff.sh), held at that cap, or out of tokens: a read for reviews that cannot start is load for nothing.
+intake_capacity() {  # $1 now: prints how many pull requests to read now (0: none)
+  local now=$1 max=32 limit
+  if declare -F github_backoff_admits >/dev/null; then
+    github_backoff_admits "$now" || { printf '0\n'; return 0; }
+  fi
+  intake_bucket_admits "$now" || { printf '0\n'; return 0; }
+  (( INTAKE_TOKENS / 1000 >= max )) || max=$(( INTAKE_TOKENS / 1000 ))
+  limit=${GH_BACKOFF_CAP:-0}
+  [[ $limit =~ ^[1-9][0-9]*$ ]] || limit=${LIVE_SLOT_LIMIT:-0}
+  if [[ $limit =~ ^[1-9][0-9]*$ ]] && (( limit < max )); then max=$limit; fi
+  printf '%s\n' "$max"
+}
+
 intake_batch() {  # $1 now. The dispatcher's queue (QL from QI on): the next pull requests with no fresh record.
-  local now=$1 i id sha att url upd conc title kind pr n=0 rows="" age f at
+  local now=$1 i id sha att url upd conc title kind pr n=0 rows="" age f at cap
   intake_mode "$ROOT" >/dev/null || return 0
   [[ ! -e $ROOT/budget_low && -n ${REPO:-} ]] || return 0
   if [[ -n $INTAKE_PID ]] && kill -0 "$INTAKE_PID" 2>/dev/null; then return 0; fi
@@ -158,7 +174,14 @@ intake_batch() {  # $1 now. The dispatcher's queue (QL from QI on): the next pul
   INTAKE_SCAN=$now
   age=$(intake_max_age)
   mkdir -p "$ROOT/intake" || return 0
-  for (( i = QI; i < ${#QL[@]} && n < 32 && i < QI + 128; i++ )); do
+  # records nobody took (and .none markers) after 15 minutes; a head given up by its review (<pr>.<head>.off,
+  # intake_drop: a pull ref missing for days, a main that could not be read) keeps its marker for a week, so it is
+  # never read again into a record that its retry would take
+  find "$ROOT/intake" -maxdepth 1 -type f -mmin +15 ! -name '*.off' -delete 2>/dev/null || :
+  find "$ROOT/intake" -maxdepth 1 -type f -name '*.off' -mmin +10080 -delete 2>/dev/null || :
+  cap=$(intake_capacity "$now")
+  (( cap > 0 )) || return 0
+  for (( i = QI; i < ${#QL[@]} && n < cap && i < QI + 128; i++ )); do
     IFS=$'\t' read -r id sha att url upd conc title kind <<< "${QL[$i]}"
     # (the title last: its match is the one BASH_REMATCH keeps)
     [[ $kind != batch && $sha =~ ^[0-9a-f]{40}$ && $title =~ ^check-proof\ \#([1-9][0-9]{0,8})$ ]] || continue
@@ -168,12 +191,10 @@ intake_batch() {  # $1 now. The dispatcher's queue (QL from QI on): the next pul
     # fresh enough to outlive the wait for a slot: not read again
     if [[ -s $f ]] && at=$(stat -c %Y "$f" 2>/dev/null) && (( now - at < age / 2 )); then continue; fi
     # read lately and not usable (several files, a missing blob, a closed pull request...), or given up by its review
-    # (<pr>.<head>.off): its review takes today's path; not read again (until the 15-minute cleanup)
+    # (<pr>.<head>.off): its review takes today's path; not read again (.none until the 15-minute cleanup, .off for a week)
     [[ ! -e $ROOT/intake/$pr.$sha.none && ! -e $ROOT/intake/$pr.$sha.off ]] || continue
     rows+="$pr $sha"$'\n'; n=$(( n + 1 ))
   done
-  # records nobody took
-  find "$ROOT/intake" -maxdepth 1 -type f -mmin +15 -delete 2>/dev/null || :
   (( n )) || return 0
   INTAKE_LAST=$now
   ( intake_fetch "$ROOT" "$rows" ) >> "$ROOT/merger_out.txt" 2>&1 &

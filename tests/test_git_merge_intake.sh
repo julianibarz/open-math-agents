@@ -20,6 +20,9 @@ mkdir -p "$fixture/bin"
 cat > "$fixture/bin/git" <<EOF
 #!/usr/bin/env bash
 for a in "\$@"; do case \$a in fetch|ls-remote|push) printf '%s\n' "\$*" >> "$fixture/transport"; break ;; esac; done
+if [[ -e $fixture/push429 && " \$* " == *" push "* ]]; then
+  echo "error: RPC failed; HTTP 429 curl 22 The requested URL returned error: 429" >&2; exit 1
+fi
 exec "$real_git" "\$@"
 EOF
 chmod +x "$fixture/bin/git"
@@ -52,6 +55,7 @@ run() {  # $1 spacing (1 or empty), $2 the pull request's head on GitHub now (""
   mkdir -p "$fixture/work_1"
   git clone -q "file://$fixture/origin.git" "$fixture/work_1/base"
   : > "$fixture/work_1/merger_out.txt"; : > "$fixture/transport"
+  [[ -z ${OMA_TEST_BLOCK:-} ]] || : > "$fixture/work_1/writer-block-main"
   # the review wrote the checked blob into its slot; the head commit is not here
   blob=$(git -C "$fixture/seed" show pr11:proofs/p11.lean | git -C "$fixture/work_1/base" hash-object -w --stdin)
   ! git -C "$fixture/work_1/base" cat-file -e "$head^{commit}" 2>/dev/null || fail "head already local"
@@ -88,6 +92,22 @@ rc=$(run 1 "")
 [[ $rc == 3 ]] || fail "missing pull ref: exit $rc"
 [[ -e $fixture/work_1/intake-head.flag ]] || fail "missing pull ref not flagged for today's path"
 ! git --git-dir="$fixture/origin.git" cat-file -e main:proofs/p11.lean 2>/dev/null || fail "merged without a confirmed head"
+
+# 2c. The leader confirmed the head live, then GitHub refused the push (429): a deferral or a failure about the push,
+# not about the head. The record stays usable (no flag): only a head the leader could not confirm is flagged.
+touch "$fixture/push429"
+rc=$(run 1 "$head")
+rm -f "$fixture/push429"
+grep -q "ls-remote --refs origin refs/heads/main refs/pull/11/head" "$fixture/transport" || fail "429 case: the leader did not confirm the head"
+! git --git-dir="$fixture/origin.git" cat-file -e main:proofs/p11.lean 2>/dev/null || fail "429 case: merged"
+[[ $rc != 0 ]] || fail "429 case: exit 0"
+[[ ! -e $fixture/work_1/intake-head.flag ]] || fail "429 after a confirmed head was flagged (exit $rc)"
+echo "case 2c: exit $rc" >&2
+
+# 2d. Writer blocked (writer-block-main): deferred before any head read, for a reason that is not the head: no flag.
+rc=$(OMA_TEST_BLOCK=1 run 1 "$head")
+[[ $rc == 3 ]] || fail "blocked writer: exit $rc"
+[[ ! -e $fixture/work_1/intake-head.flag ]] || fail "a deferral for a blocked writer was flagged"
 
 # 3. Without the paced writer: today's head check by the review.
 rc=$(run "" "$head")

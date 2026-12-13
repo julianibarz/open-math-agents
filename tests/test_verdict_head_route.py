@@ -401,16 +401,40 @@ class HeadRouteTest(unittest.TestCase):
         self.write("statements/S.lean", "-- newer prerequisite\n")
         self.commit("the statement changes on main")
         rec = self.record(head, [("proofs/New.lean", "ADDED")], SHORT)
+        turn = self.root / "turns" / "1.1"   # (outside the workspace, which each run rebuilds)
         out = self.verdict(head, "accepted", True, intake="use", record=rec, warm_main="main~1", lint=lint,
-                           extra_env={"FAIL_MAIN_FETCH": "1"}, rc=1)
+                           extra_env={"FAIL_MAIN_FETCH": "1", "OMA_WRITER_TURN": str(turn)}, rc=1)
         self.assertEqual(out["reason"], "")
         self.assertNotIn("comments", out["calls"])
         self.assertTrue(out["dropped"])
+        # round 2: the retry keeps this proof's filing-order claim, or a younger one of the same file lands first
+        self.assertEqual(turn.read_text() if turn.exists() else "", "7\tproofs/New.lean\n")
         again = self.verdict(head, "accepted", True, intake="use", record=rec, warm_main="main~1", lint=lint,
                              keep_intake=True)
         self.assertNotIn("intake=", again["out"])
         self.assertTrue(again["headref"])
         self.assertTrue(again["decision"].startswith("accepted\nproofs/New.lean\n"))
+
+    def test_intake_failed_live_read_keeps_the_file_turn(self):
+        # round 2: an accepted proof whose merge by git failed (not a rule) goes to the merge API, whose comment needs
+        # the live pull request first; that read fails: retried on today's path, and the file turn is kept meanwhile
+        head = self.pull({"proofs/New.lean": SHORT})
+        rec = self.record(head, [("proofs/New.lean", "ADDED")], SHORT)
+        turn = self.root / "turns" / "1.1"
+        gm = "#!/bin/sh\necho 'push refused' >&2\nexit 1\n"
+        out = self.verdict(head, "accepted", True, intake="use", record=rec, git_merge=gm, rc=1,
+                           extra_env={"OMA_WRITER_TURN": str(turn), "PR_JSON": str(self.root / "missing.json")})
+        self.assertIn("api repos/example/test/pulls/7\n", out["calls"])
+        self.assertNotIn("comments", out["calls"])
+        self.assertNotIn("/merge", out["calls"])
+        self.assertTrue(out["dropped"])
+        self.assertEqual(turn.read_text() if turn.exists() else "", "7\tproofs/New.lean\n")
+        # a rejection never published a path: its failed live read keeps no turn
+        turn.unlink()
+        out = self.verdict(head, "rejected", True, intake="use", record=rec, rc=1,
+                           extra_env={"OMA_WRITER_TURN": str(turn), "PR_JSON": str(self.root / "missing.json")})
+        self.assertTrue(out["dropped"])
+        self.assertFalse(turn.exists())
 
     def test_intake_relint_lints_the_checked_statement(self):
         # a statement: the dispatcher's main lacks the lint input (S) and the file; the live main has S and someone

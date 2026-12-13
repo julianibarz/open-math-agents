@@ -22,12 +22,14 @@ set -uo pipefail
 # name carries it, so a leader can tell how much of the worker's 1200 s is already gone (request_can_wait).
 GM_T0NS=$(date +%s%N)
 G="git -C base"
-HEAD_DEFERRED=0 alternate_head=0
-# Intake: a deferral (exit 3) while this request's head was never confirmed here (deferred to the leader, which found it
-# moved or its pull ref missing), or was confirmed only by the alternate read, is noted for the review
+HEAD_DEFERRED=0 HEAD_UNCONFIRMED=0 alternate_head=0
+# Intake: a deferral (exit 3) of a head nobody could confirm (deferred to the leader, whose live read found it moved or
+# its pull ref missing: HEAD_UNCONFIRMED), or that was confirmed only by the alternate read, is noted for the review
 # (OMA_INTAKE_FLAG): its retry takes today's path, whose own head check recovers a missing pull ref (alternate head).
+# Any other deferral (a 429 or a refused push after the leader confirmed the head, a blocked writer, the cooldown)
+# says nothing about the head: the record stays usable for the retry.
 fail() {
-  if [[ ${2:-1} == 3 && -n ${OMA_INTAKE_BLOB:-} && -n ${OMA_INTAKE_FLAG:-} ]] && (( HEAD_DEFERRED || alternate_head )); then
+  if [[ ${2:-1} == 3 && -n ${OMA_INTAKE_BLOB:-} && -n ${OMA_INTAKE_FLAG:-} ]] && (( HEAD_UNCONFIRMED || alternate_head )); then
     : > "$OMA_INTAKE_FLAG" 2>/dev/null || :
   fi
   echo "$1" >&2; exit "${2:-1}"
@@ -283,7 +285,10 @@ if [[ -n ${GITHUB_WORKSPACE:-} && -r "$GITHUB_WORKSPACE/base/.github/merger-writ
     begin_writer_handoff "$GITHUB_WORKSPACE" "$PWD/writer-waiting" "$LIMIT" || :
   fi
 fi
-trap 'rm -f -- "$Q/req/.$RID" "$Q/req/$RID" "$Q/req/.rq.$RID" "$Q/req/.t0.$RID" "$Q/res/.alone.$RID" "$PWD/writer-waiting"' EXIT
+trap 'rm -f -- "$Q/req/.$RID" "$Q/req/$RID" "$Q/req/.rq.$RID" "$Q/req/.t0.$RID" "$Q/res/.alone.$RID" "$PWD/writer-waiting" "$Q/req/.hd.$RID"' EXIT
+# Intake: this request's head is left to the leader's live read (HEAD_DEFERRED); the leader tells it apart (DEFER
+# "head", confirm_paced_refs) when that read does not show the head. Without the marker results are written as today.
+(( ! HEAD_DEFERRED )) || : > "$Q/req/.hd.$RID" || :
 # When this worker's whole verdict started (tools/verdict_one.sh, under merger_loop.sh's 1200 s timeout): a leader
 # keeps an unbuilt request for the next paced group only if that still fits (alone_can_wait). None: never kept so.
 [[ ! ${OMA_VERDICT_T0:-} =~ ^[1-9][0-9]{9}$ ]] || printf '%s\n' "$OMA_VERDICT_T0" > "$Q/req/.t0.$RID" || :
@@ -585,7 +590,8 @@ confirm_paced_refs() {
       moved+=("$request")
     fi
   done
-  if (( ${#moved[@]} )); then finish_group DEFER "${moved[@]}"; fi
+  # (noted "head" for an intake request, whose head this read alone confirms: the worker tells its review, fail())
+  if (( ${#moved[@]} )); then GROUP_NOTE=head finish_group DEFER "${moved[@]}"; fi
   REQS=("${eligible[@]}")
 }
 
@@ -1259,11 +1265,12 @@ lead() {
 }
 
 finish_group() {
-  local status=$1 request
+  local status=$1 request note
   shift
   (( $# )) || set -- "${REQS[@]}"
   for request in "$@"; do
-    printf '%s\t-\n' "$status" > "$Q/res/.$request" && mv "$Q/res/.$request" "$Q/res/$request"
+    note=-; [[ -z ${GROUP_NOTE:-} || ! -e $Q/req/.hd.$request ]] || note=$GROUP_NOTE
+    printf '%s\t%s\n' "$status" "$note" > "$Q/res/.$request" && mv "$Q/res/.$request" "$Q/res/$request"
     rm -f "$Q/req/$request"
   done
 }
@@ -1316,7 +1323,8 @@ for (( ROUND=1; ROUND<=12; ROUND++ )); do
       OK) echo "$X"; exit 0 ;;
       JOURNALED) : > writer-receipt.flag; echo "$X"; exit 0 ;;
       RULE) fail "$X" 2 ;;
-      DEFER) fail "durable group publication not confirmed" 3 ;;
+      DEFER) if [[ $X == head ]] && (( HEAD_DEFERRED )); then HEAD_UNCONFIRMED=1; fi
+             fail "durable group publication not confirmed" 3 ;;
       FAIL) fail "$X" ;;
       *) (( ! alternate_head )) || fail "alternate head needs a freshly confirmed group" 3; merge_alone ;;
     esac

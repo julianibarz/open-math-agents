@@ -283,13 +283,26 @@ pr_current
 # label, a close, a re-run) the pull request is read live (today's read, once) and its state and head checked again.
 # A read that fails is a retry with today's path, never a verdict. (A merge needs no read here: it is pinned to the
 # head, which git_merge.sh's group leader confirms live before its push.)
+# Intake: a review that took a record and then cannot decide (no live read) exits for a retry on today's path. Its
+# filing-order claim stays: an accepted file (its path published for the order) keeps its file turn (pull request and
+# path, as save_writer_turn below writes it) while the row waits for its retry (tools/merger_order.sh
+# finish_ordered_review drops it once the row settles), so a younger review of the same path waits for it
+# (merger_turn.py writer) instead of merging first.
+intake_retry() {
+  if [[ -n ${FPATH:-} && -n ${OMA_WRITER_TURN:-} && $PR =~ ^[1-9][0-9]{0,8}$ ]] && [[ ${VERDICT:-} == accepted ||
+       $(cat -- "${OMA_ORDER_TICKET:-/nonexistent}.path" 2>/dev/null) == "$FPATH" ]]; then
+    mkdir -p -- "${OMA_WRITER_TURN%/*}" && printf '%s\t%s\n' "$PR" "$FPATH" > "$OMA_WRITER_TURN.tmp" &&
+      mv -- "$OMA_WRITER_TURN.tmp" "$OMA_WRITER_TURN" || true
+  fi
+  intake_drop; exit 1
+}
 intake_live() {
   (( ${INTAKE_LIVE:-0} )) || return 0
   INTAKE_LIVE=0
   if ! read_pr 2> pr.err; then
     cat pr.err >&2
     echo "intake: the live pull request could not be read: retried"
-    intake_drop; exit 1
+    intake_retry
   fi
   tick intakelive
   pr_current
@@ -840,7 +853,7 @@ tick lintprep
            git -C base checkout -q "$lint_main" -- statements reductions data 2>/dev/null &&
            cp -- checked-file "base/$FPATH"; }; then
       echo "intake: lint refused on the dispatcher's main and the live main could not be read: retried"
-      intake_drop; exit 1
+      intake_retry
     fi
     git -C base checkout -q "$lint_main" -- content/proposals 2>/dev/null || :
     tick intakerelint
