@@ -250,13 +250,19 @@ pull_request_gone() {
   grep -q 'HTTP 404' gone.err || return 1
   rm -f -- "$GONE_DIR/$PR"
 }
-if ! read_pr 2> pr.err; then
+# Intake batch (tools/merger_intake.sh, .github/merger-intake "use"): a fresh record of this pull request at this head,
+# read by the dispatcher in one GraphQL query for 32 queued pull requests, stands for pulls/<n>, its files and the
+# checked file. Any doubt: today's reads.
+INTAKE=0
+if source "$(dirname "${BASH_SOURCE[0]}")/merger_intake.sh" 2>/dev/null && intake_take; then
+  tick intake; : > pr.err
+elif ! read_pr 2> pr.err; then
   cat pr.err >&2
   if pull_request_gone; then echo "skip: pull request #$PR not found (deleted), nothing to report"; exit 0; fi
   exit 1
 fi
 rm -f -- "$GONE_DIR/$PR" 2>/dev/null || true
-cat pr.err >&2
+cat pr.err >&2 2>/dev/null || true
 [ "$(jq -r .state pr.json)" = open ] || exit 0   # merged or closed meanwhile: nothing to report
 # Only pull requests into main are ever merged or credited: a pull request into another branch runs whatever copy of
 # check-proof that branch holds, which proves nothing.
@@ -465,7 +471,14 @@ head_files() {
 }
 slot_clean || :
 GITREF=0
-if head_files; then
+if (( INTAKE )); then
+  # (written after slot_clean: the blob's object, hashed again here, stays until the next review's cleanup)
+  if [[ -n $INTAKE_BLOB ]]; then
+    [[ $(git -C base hash-object -w --stdin < intake-blob) == "$INTAKE_BLOB" ]] || { echo "intake: blob lost: retried"; exit 1; }
+  fi
+  cp intake-files.json files.json
+  tick intakefiles
+elif head_files; then
   tick headref; GITREF=1
 elif [[ -n ${GITHUB_WORKSPACE:-} && -r "$GITHUB_WORKSPACE/base/.github/merger-rejected-diff" ]] &&
     PR="$PR" bash base/tools/rejected_diff.sh > files.json; then
@@ -487,6 +500,7 @@ else
     type == "array" and all(.[]; type == "object" and
     (.filename | type == "string") and (.status | type == "string"))'
 fi
+if declare -F intake_compare >/dev/null; then intake_compare; fi
 tick refs; python3 -I - <<'PY' > decision.txt
 import json, re
 files = json.load(open("files.json")); v = json.load(open("artifact/verdict.json"))
@@ -733,10 +747,25 @@ writer_admission_mode() {
 WRITER_ADMISSION=""
 if [ "$VERDICT" = "accepted" ]; then
   WRITER_ADMISSION=$(writer_admission_mode) || WRITER_ADMISSION=""
+  # Intake: the dedicated writer's admission names the blob at the head from this checkout (writer_admission.py), so
+  # those slots fetch the head as today and it must hold the checked blob.
+  if (( INTAKE )) && [[ -n $WRITER_ADMISSION ]]; then
+    timeout 30 git -C base fetch -q --no-tags --depth 1 origin "refs/pull/$PR/head" 2>/dev/null &&
+      [[ $(git -C base rev-parse --verify -q "$HEAD_SHA:$FPATH" 2>/dev/null) == "$INTAKE_BLOB" ]] ||
+      { echo "intake: the head for the dedicated writer could not be read: retried"; exit 1; }
+    tick intakehead
+  fi
   # main moves every few seconds (merges): lint against its latest statements, reductions and catalogue, so a proof of a
   # problem whose statement was merged minutes ago is not refused for a missing statement
   lint_base_ready=0; lint_main=""
-  if (( GITREF )) && read -r reviewed_main < mergebase.txt && [[ $reviewed_main =~ ^[0-9a-f]{40}$ ]] &&
+  # Intake: the main the dispatcher fetched last (at most a few minutes old), read through alternates, never fetched
+  # here. A lint that fails on it is run again on the live main below (a statement merged since then).
+  LINT_GIT=(git) INTAKE_LINT=0
+  if (( INTAKE )) && [[ -z $WRITER_ADMISSION ]] && intake_warm_main; then
+    lint_main=$INTAKE_MAIN INTAKE_LINT=1
+    LINT_GIT=(env GIT_ALTERNATE_OBJECT_DIRECTORIES="$INTAKE_ALT" git)
+    tick intakemain
+  elif (( GITREF )) && read -r reviewed_main < mergebase.txt && [[ $reviewed_main =~ ^[0-9a-f]{40}$ ]] &&
       [[ $(python3 -I base/tools/verify_writer_head.py --group refs/heads/main 2>/dev/null) == "$reviewed_main"$'\t'refs/heads/main ]]; then
     lint_main=$reviewed_main
     tick lintreuse
@@ -744,19 +773,30 @@ if [ "$VERDICT" = "accepted" ]; then
     lint_main=$(git -C base rev-parse --verify 'FETCH_HEAD^{commit}') || lint_main=""
   fi
   if [[ -n $lint_main ]]; then
-    git -C base checkout -q "$lint_main" -- statements reductions data 2>/dev/null && lint_base_ready=1
-    if git -C base checkout -q "$lint_main" -- content/proposals 2>/dev/null && [[ -n $WRITER_ADMISSION ]] && (( lint_base_ready )); then
+    "${LINT_GIT[@]}" -C base checkout -q "$lint_main" -- statements reductions data 2>/dev/null && lint_base_ready=1
+    # The dispatcher's main pruned meanwhile (its gc): today's read. (A path missing on main fails as it does today.)
+    if (( INTAKE_LINT && ! lint_base_ready )) && ! "${LINT_GIT[@]}" -C base cat-file -e "$lint_main^{tree}" 2>/dev/null; then
+      INTAKE_LINT=0 LINT_GIT=(git) lint_main=""
+      if git -C base fetch -q --depth 1 origin main 2>/dev/null; then
+        lint_main=$(git -C base rev-parse --verify 'FETCH_HEAD^{commit}') || lint_main=""
+      fi
+      [[ -z $lint_main ]] || ! git -C base checkout -q "$lint_main" -- statements reductions data 2>/dev/null || lint_base_ready=1
+    fi
+    if [[ -n $lint_main ]] && "${LINT_GIT[@]}" -C base checkout -q "$lint_main" -- content/proposals 2>/dev/null && [[ -n $WRITER_ADMISSION ]] && (( lint_base_ready )); then
       printf '%s\n' "$lint_main" > writer-lint-base
     fi
   fi
   mkdir -p "base/$(dirname "$FPATH")"
   if [ "$MODE" = replace ]; then
     # Shortest-proof rule, re-checked here with trusted code: the proof on main right now against the checked one.
-    if [ "$GITREF" = 1 ] && git -C base show "$(cat mergebase.txt):$FPATH" > old.lean 2>/dev/null; then :; else
+    if [ "$GITREF" = 1 ] && git -C base show "$(cat mergebase.txt):$FPATH" > old.lean 2>/dev/null; then :
+    elif (( INTAKE_LINT )) && "${LINT_GIT[@]}" -C base show "$lint_main:$FPATH" > old.lean 2>/dev/null; then :; else
       gh api "repos/$REPO/contents/$FPATH?ref=main" --jq .content | base64 -d > old.lean
     fi
   fi
-  if [ "$GITREF" = 1 ] && git -C base show "$HEAD_SHA:$FPATH" > checked.lean 2>/dev/null; then
+  if (( INTAKE )) && [[ -n $INTAKE_BLOB && $(jq -r '.[0].filename' files.json) == "$FPATH" ]]; then
+    cp intake-blob "base/$FPATH"   # its bytes hash to the head's blob (intake_take)
+  elif [ "$GITREF" = 1 ] && git -C base show "$HEAD_SHA:$FPATH" > checked.lean 2>/dev/null; then
     cp checked.lean "base/$FPATH"
   else
     gh api "repos/$REPO/contents/$FPATH?ref=$HEAD_SHA" --jq .content | base64 -d > "base/$FPATH"
@@ -768,8 +808,18 @@ if [ "$VERDICT" = "accepted" ]; then
     fi
   fi
 tick lintprep
+  # Intake: a lint refused on the dispatcher's main is asked again on the live main (today's read) before it rejects.
+  intake_relint() {
+    (( INTAKE_LINT )) || return 1
+    INTAKE_LINT=0 LINT_GIT=(git)
+    git -C base fetch -q --depth 1 origin main 2>/dev/null && lint_main=$(git -C base rev-parse --verify 'FETCH_HEAD^{commit}') &&
+      git -C base checkout -q "$lint_main" -- statements reductions data 2>/dev/null || return 1
+    git -C base checkout -q "$lint_main" -- content/proposals 2>/dev/null || :
+    tick intakerelint
+    trusted_lint
+  }
   if [ "$VERDICT" != accepted ]; then :
-  elif ! trusted_lint; then
+  elif ! trusted_lint && ! intake_relint; then
     VERDICT=rejected; REASON="lint (trusted re-check): $(python3 -I -c 'import json,os;print("; ".join(json.load(open(os.environ.get("RELINT","/tmp/relint.json")))["errors"]))')"
   elif [[ $MODE == new ]] && ! grandfathered && filed_before_prerequisite accepted; then
     # Opened before its statement or reduction was merged, pushed again after (#143154): checked here, at its merge turn.
@@ -825,7 +875,7 @@ case "$VERDICT" in
     if [[ ${MODE:-} == new && -n ${lint_main:-} && -z ${WRITER_ADMISSION:-} && ${MERGER_EARLY_ON_MAIN:-1} == 1 ]] &&
        ! [[ ${OMA_DEDICATED_WRITER_STORE:-} == 1 && -n ${GITHUB_WORKSPACE:-} &&
             ( -e $GITHUB_WORKSPACE/writer-has-claims || -e $GITHUB_WORKSPACE/writer-block-main ) ]] &&
-       [[ $(GIT_NO_LAZY_FETCH=1 git -C base ls-tree --name-only "$lint_main" -- "$FPATH" 2>/dev/null) == "$FPATH" ]]; then
+       [[ $(GIT_NO_LAZY_FETCH=1 "${LINT_GIT[@]:-git}" -C base ls-tree --name-only "$lint_main" -- "$FPATH" 2>/dev/null) == "$FPATH" ]]; then
       EARLY_ON_MAIN=1; tick earlyonmain
       if [[ -n ${OMA_ORDER_TICKET:-} ]]; then
         { printf 'none\n' > "$OMA_ORDER_TICKET.path.tmp" && mv -- "$OMA_ORDER_TICKET.path.tmp" "$OMA_ORDER_TICKET.path"; } || true
@@ -939,6 +989,7 @@ case "$VERDICT" in
         local ready=no
         jq -e '.draft == false' pr.json >/dev/null && ready=yes
         PR="$PR" HEAD_SHA="$HEAD_SHA" FPATH="$FPATH" MODE="$MODE" OMA_WRITER_READY="$ready" OMA_VERDICT_T0="$T0" \
+          OMA_INTAKE_BLOB="${INTAKE_BLOB:-}" \
           TITLE="$(jq -r '.title // ""' pr.json)" bash base/tools/git_merge.sh 2> git_merge.log
       }
       # Merge by git first while tools/merge_by_git is on main (delete that one file to go back to the merge API):

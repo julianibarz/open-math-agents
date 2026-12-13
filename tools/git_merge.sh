@@ -67,16 +67,38 @@ verify_current_head() {
   [[ $(python3 -I base/tools/verify_writer_head.py --alternate "$PR") == "$HEAD_SHA"$'\t'"refs/pull/$PR/head" ]] || return 1
   alternate_head=1
 }
-verify_current_head || fail "the pull request's head moved"
-if ! $G cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null; then
-  if (( alternate_head )); then
-    timeout -k 1 30 $G fetch -q --no-tags --depth 2 origin "refs/pull/$PR/merge" &&
-      [[ $($G rev-parse --verify 'FETCH_HEAD^2') == "$HEAD_SHA" ]] || fail "cannot fetch the confirmed head" 3
-  else
-    $G fetch -q --no-tags --depth 1 origin "refs/pull/$PR/head" || fail "cannot fetch the head"
+confirm_head() {  # the head is still the pull request's, and its commit and the file are here
+  verify_current_head || fail "the pull request's head moved"
+  if ! $G cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null; then
+    if (( alternate_head )); then
+      timeout -k 1 30 $G fetch -q --no-tags --depth 2 origin "refs/pull/$PR/merge" &&
+        [[ $($G rev-parse --verify 'FETCH_HEAD^2') == "$HEAD_SHA" ]] || fail "cannot fetch the confirmed head" 3
+    else
+      $G fetch -q --no-tags --depth 1 origin "refs/pull/$PR/head" || fail "cannot fetch the head"
+    fi
   fi
+  BLOB=$($G rev-parse "$HEAD_SHA:$FPATH" 2>/dev/null) || fail "the file is not in the head"
+}
+# Intake (tools/merger_intake.sh): the review checked the file as GitHub's blob at this head (its bytes hash to the
+# id, written here). Under the paced writer (OMA_WRITER_SPACING=1) every ordinary group has each head confirmed live
+# right before its push (lead: confirm_paced_refs, or the filtered builder's pinned fetch) and fetches the heads it
+# lacks in one fetch, so this request reads nothing from GitHub now. Every other way out (a merge alone, a hand-off
+# to the dedicated writer) confirms and fetches the head first, as before (ensure_head).
+HEAD_DEFERRED=0
+if [[ ${OMA_INTAKE_BLOB:-} =~ ^[0-9a-f]{40}$ && ${OMA_WRITER_SPACING:-} == 1 && -z ${OMA_MERGE_ALONE:-} ]] &&
+   [[ $($G cat-file -t "$OMA_INTAKE_BLOB" 2>/dev/null) == blob ]]; then
+  HEAD_DEFERRED=1 BLOB=$OMA_INTAKE_BLOB
+else
+  confirm_head
 fi
-BLOB=$($G rev-parse "$HEAD_SHA:$FPATH" 2>/dev/null) || fail "the file is not in the head"
+ensure_head() {
+  (( HEAD_DEFERRED )) || return 0
+  local checked=$BLOB
+  HEAD_DEFERRED=0
+  confirm_head
+  [[ $BLOB == "$checked" ]] || fail "the file at the head is not the checked one"
+  (( ! alternate_head )) || fail "alternate head needs a freshly confirmed group" 3
+}
 # The title goes into a commit on main written by github-actions[bot], the identity tools/site_batch.sh's landings carry
 # too (and the single-parent fallback below has their shape). So it is one line: CR, LF and every other control
 # character become spaces (a title cannot add a body, a "Receipt:" line or a subject of its own), and a title that
@@ -166,6 +188,7 @@ landed_in_main() {  # 0 landed, 1 not (a main past MAIN without the tip in its l
 # The one-by-one merge (v1), used when the group commit hands a request back.
 merge_alone() {
   local TRY C OUT MAIN CHANGES TREE RES PRC
+  ensure_head
   for TRY in 1 2 3 4 5 6 7 8 9 10; do
     flock -w 1200 8 || fail "main locked"
     writer_pacing_ready || fail "writer cooldown" 3
@@ -243,6 +266,7 @@ if [[ -n ${GITHUB_WORKSPACE:-} && -r "$GITHUB_WORKSPACE/base/.github/merger-writ
       ${OMA_ORDER_MODE:-} == use && -n ${OMA_WRITER_TURN:-} ]]; then
   if [[ ${OMA_WRITER_READY:-} == yes && ! -e "$GITHUB_WORKSPACE/budget_low" ]] &&
       source base/tools/merger_handoff.sh && LIMIT=$(handoff_limit "$GITHUB_WORKSPACE" "$(date +%s)" 2>/dev/null); then
+    ensure_head
     (( ! alternate_head )) || fail "alternate head needs an ordinary group" 3
     if ! { mkdir -p -- "${OMA_WRITER_TURN%/*}" && printf '%s\t%s\n' "$PR" "$FPATH" > "$OMA_WRITER_TURN.tmp" &&
            mv "$OMA_WRITER_TURN.tmp" "$OMA_WRITER_TURN"; }; then

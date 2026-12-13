@@ -139,6 +139,9 @@ source "$ROOT/base/tools/merger_order.sh" || exit 1
 source "$ROOT/base/tools/merger_pick.sh" || exit 1
 source "$ROOT/base/tools/merger_batch_dispatch.sh" || exit 1
 source "$ROOT/base/tools/merger_backoff.sh" || exit 1
+# Intake batch (switch .github/merger-intake): reviews read from one GraphQL query per 32 queued pull requests and the
+# dispatcher's own main; a token bucket slows admissions on 429/gitmon. Missing on an older main: nothing changes.
+if [[ -r "$ROOT/base/tools/merger_intake.sh" ]]; then source "$ROOT/base/tools/merger_intake.sh" || exit 1; fi
 source "$ROOT/base/tools/flagged_hold.sh" || exit 1   # flagged statements: proofs held (verdict_one.sh)
 source "$ROOT/base/tools/site_receipt.sh" || exit 1   # site submissions, step 3: yield to earlier site receipts
 ORDER_DIR=""; ORDER_ROWS="$ROOT/review-rows"
@@ -681,6 +684,7 @@ dispatcher_refresh() {
   fi
   REFRESH_SKIPPED=0 REFRESH_FAILS=0
   LAST_REFRESH=$(date -u +%s)
+  if declare -F intake_note_main >/dev/null; then intake_note_main "$ROOT" || :; fi
   return 0
 }
 declare -A SYNCED=() SYNCED_AT=() SYNC_RETRY=() SYNC_PIDS=() SYNC_REVS=() SYNC_NEED=()
@@ -1037,6 +1041,7 @@ verdict() {  # $1 run id, $2 head sha, $3 attempt, $4 url, $5 old (1/0), $6 slot
   local RC=$? SUM VT; VT=$(( $(date +%s) - VT0 ))
   # GitHub health for the dispatcher's back-off (tools/merger_backoff.sh)
   if declare -F github_backoff_record >/dev/null; then github_backoff_record "$RC" "$W/log.txt" || true; fi
+  if declare -F intake_note_log >/dev/null; then intake_note_log "$ROOT" "$W/log.txt" || true; fi
   SUM="#$PR run $ID.$ATT: ${VT}s ${STEP_NOTE}$(grep -m1 'group commit:' "$W/git_merge.log" 2>/dev/null | sed -E 's/ in one push \([0-9a-f]+\)//') $(grep -m1 -oE '^T[a-z_]+=[0-9 a-z_=]+' "$W/log.txt" 2>/dev/null)exit $RC $(grep -m1 -oiE 'merged by git|comment deferred|without a comment|skip: stale|rate limit|ACCEPTED|REJECTED|FAULT|already on main|not into main|secondary' "$W/log.txt" || true)"
   # a rejection whose comment GitHub refused (secondary rate limit on comments): the verdict is not given yet, retry
   # it later (three times at most), instead of marking it given with nobody told
@@ -1450,7 +1455,9 @@ while [ "$(date -u +%s)" -lt "$END" ]; do
       WRITER_CREDIT_PID=$!
     fi
   fi
-  if (( NOW - LAST_REFRESH >= 120 && NOW >= REFRESH_RETRY_AT )) && dispatcher_refresh; then
+  REFRESH_EVERY=120
+  if declare -F intake_refresh_every >/dev/null; then REFRESH_EVERY=$(intake_refresh_every); fi
+  if (( NOW - LAST_REFRESH >= REFRESH_EVERY && NOW >= REFRESH_RETRY_AT )) && dispatcher_refresh; then
     TKO=$(cat base/tools/merger_takeover 2>/dev/null | tr -cd '0-9')
     if [ -n "$TKO" ] && [ "$START" -lt "$TKO" ] && [ -n "${GITHUB_RUN_ID:-}" ]; then
       echo "merger: takeover asked on main: handing over to the newer job"; break
@@ -1519,6 +1526,7 @@ while [ "$(date -u +%s)" -lt "$END" ]; do
   reclaim_review_disk
   running_reviews
   if declare -F github_backoff_update >/dev/null; then github_backoff_update "$NOW" "$TARGET_SLOTS"; fi
+  if declare -F intake_batch >/dev/null; then intake_batch "$NOW" || :; fi
   NEW_CHECKOUT=0
   for (( i=1; i<=HIGH_SLOT; i++ )); do
     if [ -n "${SPID[$i]:-}" ] && kill -0 "${SPID[$i]}" 2>/dev/null; then continue; fi
@@ -1531,6 +1539,8 @@ while [ "$(date -u +%s)" -lt "$END" ]; do
     # While GitHub fails most worker reads, admit fewer reviews and pause (tools/merger_backoff.sh)
     if declare -F github_backoff_admits >/dev/null && ! github_backoff_admits "$NOW"; then continue; fi
     ready_review_slot "$i" || continue
+    # 429 or gitmon lately: fewer admissions a minute (tools/merger_intake.sh, while its switch is on)
+    if declare -F intake_bucket_admits >/dev/null && ! intake_bucket_admits "$NOW"; then continue; fi
     PICKED_HEAD=""; PICKED_SETTLED=0
     if [[ "$OMA_ORDER_MODE" = use ]] || (( COALESCE_REVIEWS || ${#HELD_BATCH_ROWS[@]} || ${#DURABLE_WRITER_HEADS[@]} )); then pick_merger_row || continue; fi
     ROW=${QL[$QI]}

@@ -4,14 +4,21 @@ Reading a merge ref, or GET pulls/<n> mergeable, makes GitHub build and write a 
 main, the merger proves the changed file from the head (tools/batch_heads.py files) and reads the merge ref only when
 the head cannot prove it. Each case runs the real verdict_one.sh twice, with the head route and with the merge ref, and
 the decision, the reason and every GitHub call must be the same. The merge API (only a fallback after a failed merge by
-git) is tried at most twice."""
+git) is tried at most twice.
+
+Intake batch (.github/merger-intake, tools/merger_intake.sh): a record written by tools/merger_intake.py from GraphQL
+answers stands for pulls/<n>, the changed files and the head fetch; the lint reads the dispatcher's main through
+alternates. The decision must be the one of today's path, with no git transport and no pulls/<n> read; a blob whose
+bytes do not hash to its id, a truncated blob, a stale record or a head that moved take today's path."""
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
@@ -50,6 +57,16 @@ class HeadRouteTest(unittest.TestCase):
         self.commit("main moves")
         (self.bin / "gh").write_text(GH)
         (self.bin / "gh").chmod(0o755)
+        # git as the reviews run it, with every transport operation logged (and --no-lazy-fetch dropped where this git
+        # predates it: 2.44)
+        real = shutil.which("git")
+        lazy = subprocess.run([real, "--no-lazy-fetch", "version"], capture_output=True).returncode == 0
+        (self.bin / "git").write_text(
+            "#!/usr/bin/env bash\n"
+            "for a in \"$@\"; do case $a in fetch|ls-remote|push) printf '%s\\n' \"$*\" >> \"${GIT_LOG:-/dev/null}\"; break ;; esac; done\n"
+            + ("" if lazy else 'a=(); for x in "$@"; do [[ $x == --no-lazy-fetch ]] || a+=("$x"); done; set -- "${a[@]}"\n')
+            + f'exec {real} "$@"\n')
+        (self.bin / "git").chmod(0o755)
         (self.bin / "sleep").write_text("#!/bin/sh\nexit 0\n")   # the merge API's pause between attempts
         (self.bin / "sleep").chmod(0o755)
 
@@ -80,7 +97,8 @@ class HeadRouteTest(unittest.TestCase):
             subprocess.run(["git", "-C", str(self.source), "update-ref", "-d", "refs/pull/7/merge"], check=True)
         return head
 
-    def verdict(self, head, verdict, routes, refused=False, keep_graph=False, advertise_at_lint=None):
+    def verdict(self, head, verdict, routes, refused=False, keep_graph=False, advertise_at_lint=None, intake=None,
+                record=None, warm_main="main", lint=None, current_head=None):
         ws = self.root / ("ws-on" if routes else "ws-off")
         kept = ("head-graph.git", "head-graph.git.lock") if keep_graph else ()
         for name in kept:   # the shared graph and its lock (same inode, so a lock held on it stays held)
@@ -106,27 +124,44 @@ class HeadRouteTest(unittest.TestCase):
                 f"subprocess.run(['git', '-C', repo, 'update-ref', 'refs/heads/main', {advertise_at_lint!r}], check=True)\n"
                 "main = subprocess.check_output(['git', '-C', repo, 'rev-parse', 'main'], text=True).strip()\n"
                 "print(main + '\\trefs/heads/main')\n")
-        (base / "tools/lint.py").write_text(
+        (base / "tools/lint.py").write_text(lint or
             'import json\nprint(json.dumps({"ok": True, "errors": [], "polarity": "proof", "type": "proof", "kind": "closed"}))\n')
-        (ws / "base/.github").mkdir(parents=True)
+        shutil.copy(REPO / "tools/merger_intake.sh", base / "tools")
+        if intake:
+            # the dispatcher's checkout of main (refresh()), its main noted for the reviews, and the switch
+            subprocess.run(["git", "clone", "-q", self.source.as_uri(), "base"], cwd=ws, check=True)
+            warm = self.git("rev-parse", warm_main)
+            (ws / "intake-main").write_text(f"{warm} {int(time.time())}\n")
+            (ws / "base/.github").mkdir(parents=True)
+            (ws / "base/.github/merger-intake").write_text(f"{intake} 4102444800\n")
+            if record is not None:
+                (ws / "intake").mkdir()
+                (ws / "intake" / f"7.{head}.json").write_text(json.dumps(record))
+        else:
+            (ws / "base/.github").mkdir(parents=True)
         if routes:
             shutil.copy(REPO / ".github/batch-head-routes", ws / "base/.github")
         (slot / "artifact/pr.txt").write_text("7\n")
         (slot / "artifact/verdict.json").write_text(json.dumps({"verdict": verdict, "reason": "the reason"}))
-        pr = {"number": 7, "state": "open", "base": {"ref": "main"}, "head": {"sha": head}, "changed_files": 1,
-              "created_at": "2026-11-29T07:00:00Z", "draft": False, "labels": [], "title": "p"}
+        pr = {"number": 7, "state": "open", "base": {"ref": "main"}, "head": {"sha": current_head or head}, "changed_files": 1,
+              "created_at": "2026-11-29T07:00:00Z", "draft": False, "labels": [], "title": "p",
+              "user": {"login": "someone"}}
         (ws / "pr.json").write_text(json.dumps(pr))
         log = ws / "gh.log"
         log.write_text("")
+        git_log = ws / "git.log"
+        git_log.write_text("")
         refused_flag = ws / "refused"
         if refused:
             refused_flag.touch()
         env = {**os.environ, "REPO": "example/test", "HEAD_SHA": head, "RUN_URL": "https://example.invalid/run",
                "RUN_ID": "1", "RUN_ATTEMPT": "1", "GH_LOG": str(log), "PR_JSON": str(ws / "pr.json"),
                "MERGE_REFUSED": str(refused_flag), "GITHUB_WORKSPACE": str(ws), "OMA_COMMENT_EVERY": "0",
+               "GIT_LOG": str(git_log),
                "OMA_FILED_EARLY_RULE_AT": "2100-01-01T00:00:00Z", "GH_GET_PAUSE": "0",
                "PATH": str(self.bin) + os.pathsep + os.environ["PATH"]}
-        for name in ("OMA_PREREQ_CACHE", "OMA_ORDER_TICKET", "OMA_ORDER_MODE", "RUNNER_TEMP", "REMERGE"):
+        for name in ("OMA_PREREQ_CACHE", "OMA_ORDER_TICKET", "OMA_ORDER_MODE", "RUNNER_TEMP", "REMERGE",
+                     "MERGER_INTAKE_MAX_AGE", "MERGER_INTAKE_MAIN_AGE"):
             env.pop(name, None)
         result = subprocess.run(["bash", REPO / "tools/verdict_one.sh"], cwd=slot, env=env, text=True,
                                 capture_output=True)
@@ -134,7 +169,9 @@ class HeadRouteTest(unittest.TestCase):
         read = lambda name: (slot / name).read_text() if (slot / name).exists() else ""
         return {"decision": read("decision.txt"), "reason": read("reason.txt"), "calls": log.read_text(),
                 "headref": "headref=" in result.stdout, "remerge": (slot / "remerge.flag").exists(),
-                "lint_reused": "lintreuse=" in result.stdout, "statement": read("base/statements/S.lean")}
+                "lint_reused": "lintreuse=" in result.stdout, "statement": read("base/statements/S.lean"),
+                "transport": git_log.read_text(), "out": result.stdout, "stale": (slot / "stale.flag").exists(),
+                "checked": {p: read("base/" + p) for p in ("proofs/New.lean", "proofs/Old.lean")}}
 
     def same_both_ways(self, head, verdict, head_route=True, refused=False):
         on, off = self.verdict(head, verdict, True, refused), self.verdict(head, verdict, False, refused)
@@ -226,6 +263,173 @@ class HeadRouteTest(unittest.TestCase):
         self.assertEqual(out["calls"].count("-X PUT repos/example/test/pulls/7/merge"), 2)
         self.assertTrue(out["remerge"])
         self.assertIn("the merge is retried automatically in a few minutes", out["calls"])
+
+    # --- intake batch ---
+
+    def record(self, head, files, text=None, rows_head=None, head_oid=None, truncated=False):
+        """the record tools/merger_intake.py writes from GraphQL answers for #7 (files: [(path, changeType)])"""
+        row = {"number": 7, "state": "OPEN", "isDraft": False, "baseRefName": "main", "headRefOid": head_oid or head,
+               "createdAt": "2026-11-29T07:00:00Z", "title": "p", "body": "",
+               "url": "https://github.com/example/test/pull/7", "changedFiles": len(files),
+               "author": {"__typename": "User", "login": "someone"},
+               "labels": {"totalCount": 0, "nodes": [], "pageInfo": {"hasNextPage": False}},
+               "files": {"totalCount": len(files), "nodes": [{"path": p, "changeType": c} for p, c in files[:2]]}}
+        answer1 = {"data": {"repository": {"nameWithOwner": "example/test",
+                                           "ref": {"name": "main", "target": {"oid": self.git("rev-parse", "main")}},
+                                           "p7": row}}}
+        out = self.root / "records"
+        shutil.rmtree(out, ignore_errors=True)
+        out.mkdir()
+        (out / "a1").write_text(json.dumps(answer1))
+        args = ["python3", "-I", str(REPO / "tools/merger_intake.py"), "write", str(out / "w"), "example/test",
+                str(out / "a1")]
+        if text is not None:
+            data = text.encode()
+            blob = {"__typename": "Blob", "oid": hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest(),
+                    "byteSize": len(data), "isBinary": False, "isTruncated": truncated, "text": text}
+            (out / "a2").write_text(json.dumps({"data": {"repository": {"nameWithOwner": "example/test", "b7": blob}}}))
+            args.append(str(out / "a2"))
+        rows = f"7 {rows_head or head}\n"
+        done = subprocess.run(args, input=rows, text=True, capture_output=True, check=True)
+        written = out / "w" / f"7.{rows_head or head}.json"
+        return json.loads(written.read_text()) if written.exists() else done.stdout
+
+    def test_intake_query_shapes(self):
+        sys_path = str(REPO / "tools")
+        code = ("import sys; sys.path.insert(0, %r); import current_revisions as c; "
+                "q = c.intake_query_for([7, 9]); b = c.blob_query_for([(7, 'a' * 40, 'proofs/X.lean')]); "
+                "print(q); print(b)\n"
+                "try:\n    c.blob_query_for([(7, 'a' * 40, 'proofs/X\\\" x.lean')])\nexcept ValueError:\n    print('refused')") % sys_path
+        out = subprocess.run(["python3", "-I", "-c", code], capture_output=True, text=True, check=True).stdout
+        self.assertIn("p7:pullRequest(number:7){number state isDraft baseRefName headRefOid createdAt", out)
+        self.assertIn("files(first:2){totalCount nodes{path changeType}}", out)
+        self.assertIn('b7:object(expression:"' + "a" * 40 + ':proofs/X.lean")', out)
+        self.assertTrue(out.rstrip().endswith("refused"))
+
+    def test_intake_accepted_new_proof_reads_nothing(self):
+        head = self.pull({"proofs/New.lean": SHORT})
+        today = self.verdict(head, "accepted", True)
+        rec = self.record(head, [("proofs/New.lean", "ADDED")], SHORT)
+        out = self.verdict(head, "accepted", True, intake="use", record=rec)
+        self.assertIn("intake=", out["out"])
+        self.assertIn("intakemain=", out["out"])
+        self.assertEqual(out["decision"], today["decision"])
+        self.assertEqual(out["checked"]["proofs/New.lean"], SHORT)
+        self.assertEqual(out["transport"], "")                       # no fetch, no ls-remote
+        self.assertNotIn("api repos/example/test/pulls/7\n", out["calls"])   # no pulls/<n> read
+        self.assertIn("-X PUT repos/example/test/pulls/7/merge", out["calls"])
+        self.assertTrue(today["transport"])                          # today's path does read GitHub
+
+    def test_intake_rejected_reads_nothing(self):
+        head = self.pull({"proofs/New.lean": SHORT})
+        rec = self.record(head, [("proofs/New.lean", "ADDED")], SHORT)
+        today, out = self.verdict(head, "rejected", True), self.verdict(head, "rejected", True, intake="use", record=rec)
+        self.assertEqual((out["decision"], out["reason"]), (today["decision"], today["reason"]))
+        self.assertEqual(out["transport"], "")
+
+    def test_intake_two_files_rejected_without_reads(self):
+        head = self.pull({"proofs/A.lean": SHORT, "proofs/B.lean": SHORT})
+        rec = self.record(head, [("proofs/A.lean", "ADDED"), ("proofs/B.lean", "ADDED")])
+        out = self.verdict(head, "accepted", True, intake="use", record=rec)
+        self.assertIn("must add exactly one file", out["reason"])
+        self.assertEqual(out["transport"], "")
+
+    def test_intake_shorter_replacement_and_not_shorter(self):
+        head = self.pull({"proofs/Old.lean": SHORT})
+        today = self.verdict(head, "accepted", True)
+        out = self.verdict(head, "accepted", True, intake="use",
+                           record=self.record(head, [("proofs/Old.lean", "MODIFIED")], SHORT))
+        self.assertEqual(out["decision"], today["decision"])
+        self.assertTrue(out["decision"].rstrip().endswith("replace"))
+        self.assertIn("ACCEPTED: shorter proof", out["calls"])
+        self.assertEqual(out["transport"], "")
+        longer = LONG.replace("trivial\n", "trivial \n", 1)
+        head = self.pull({"proofs/Old.lean": longer})
+        today = self.verdict(head, "accepted", True)
+        out = self.verdict(head, "accepted", True, intake="use",
+                           record=self.record(head, [("proofs/Old.lean", "MODIFIED")], longer))
+        self.assertIn("already proved: `proofs/Old.lean` is on main", out["reason"])
+        self.assertEqual(out["reason"], today["reason"])
+
+    def test_intake_blob_mismatch_falls_back(self):
+        # bytes that do not hash to the blob id GitHub named: never checked, never accepted from the record
+        head = self.pull({"proofs/New.lean": SHORT})
+        rec = self.record(head, [("proofs/New.lean", "ADDED")], SHORT)
+        rec["blob"]["text"] = "theorem t : False := sorry\n"
+        out = self.verdict(head, "accepted", True, intake="use", record=rec)
+        self.assertNotIn("intake=", out["out"])
+        self.assertIn("do not hash to its id", out["out"])
+        self.assertTrue(out["headref"])                              # today's path
+        self.assertEqual(out["checked"]["proofs/New.lean"], SHORT)
+        self.assertTrue(out["decision"].startswith("accepted\nproofs/New.lean\n"))
+
+    def test_intake_truncated_or_inconsistent_blob_not_written(self):
+        head = self.pull({"proofs/New.lean": SHORT})
+        self.assertEqual(self.record(head, [("proofs/New.lean", "ADDED")], SHORT, truncated=True).strip(), "written 0 of 1")
+        self.assertEqual(self.record(head, [("proofs/New.lean", "ADDED")]).strip(), "written 0 of 1")   # no blob answer
+        out = self.verdict(head, "accepted", True, intake="use", record=None)
+        self.assertNotIn("intake=", out["out"])
+        self.assertTrue(out["headref"])
+
+    def test_intake_head_moved_before_intake(self):
+        # the GraphQL read already saw another head: no record for this run's head, today's read finds it stale
+        head = self.pull({"proofs/New.lean": SHORT})
+        moved = self.pull({"proofs/New.lean": SHORT + "-- again\n"})
+        self.assertEqual(self.record(head, [("proofs/New.lean", "ADDED")], SHORT, head_oid=moved).strip(), "written 0 of 1")
+        out = self.verdict(head, "accepted", True, intake="use", record=None, current_head=moved)
+        self.assertTrue(out["stale"])
+        self.assertNotIn("PUT", out["calls"])
+
+    def test_intake_head_moved_after_intake(self):
+        # a record of this head, but the head moved since: the review is checked against this head (the record), and
+        # nothing merges another head's file: the merge is pinned to the checked head (git_merge.sh confirms it live)
+        head = self.pull({"proofs/New.lean": SHORT})
+        rec = self.record(head, [("proofs/New.lean", "ADDED")], SHORT)
+        out = self.verdict(head, "accepted", True, intake="use", record=rec)
+        self.assertIn(f"-f sha={head}", out["calls"])
+
+    def test_intake_stale_record_falls_back(self):
+        head = self.pull({"proofs/New.lean": SHORT})
+        rec = self.record(head, [("proofs/New.lean", "ADDED")], SHORT)
+        rec["at"] -= 600
+        out = self.verdict(head, "accepted", True, intake="use", record=rec)
+        self.assertNotIn("intake=", out["out"])
+        self.assertTrue(out["headref"])
+
+    def test_intake_lint_asked_again_on_live_main(self):
+        # the dispatcher's main predates the statement the proof needs: the refusal is asked again on the live main
+        lint = ("import json, os\nok = 'newer' in open('statements/S.lean').read()\n"
+                "print(json.dumps({'ok': ok, 'errors': [] if ok else ['no statement'], 'polarity': 'proof', "
+                "'type': 'proof', 'kind': 'closed'}))\nraise SystemExit(0 if ok else 1)\n")
+        self.write("data/catalog.json", '{"problems": []}')
+        self.write("reductions/R.lean", "import Mathlib\n")
+        head = self.pull({"proofs/New.lean": SHORT}, parent=self.commit("lint inputs"))
+        self.write("statements/S.lean", "-- newer prerequisite\n")
+        self.commit("the statement changes on main")
+        rec = self.record(head, [("proofs/New.lean", "ADDED")], SHORT)
+        out = self.verdict(head, "accepted", True, intake="use", record=rec, warm_main="main~1", lint=lint)
+        self.assertIn("intakerelint=", out["out"])
+        self.assertTrue(out["decision"].startswith("accepted\nproofs/New.lean\n"))
+        self.assertEqual(out["reason"], "")
+        self.assertEqual(out["transport"].count("fetch"), 1)        # only the live main, once
+
+    def test_intake_shadow_uses_today_and_compares(self):
+        head = self.pull({"proofs/New.lean": SHORT})
+        rec = self.record(head, [("proofs/New.lean", "ADDED")], SHORT)
+        today = self.verdict(head, "accepted", True)
+        out = self.verdict(head, "accepted", True, intake="shadow", record=rec)
+        self.assertIn("intakematch=", out["out"])
+        self.assertTrue(out["headref"])
+        self.assertEqual(out["calls"], today["calls"])
+        rec["files"][0]["status"] = "modified"
+        self.assertIn("intakediffer=", self.verdict(head, "accepted", True, intake="shadow", record=rec)["out"])
+
+    def test_intake_switch_off_is_today(self):
+        head = self.pull({"proofs/New.lean": SHORT})
+        rec = self.record(head, [("proofs/New.lean", "ADDED")], SHORT)
+        out = self.verdict(head, "accepted", True, intake="off", record=rec)
+        self.assertNotIn("intake", out["out"])
+        self.assertTrue(out["headref"])
 
 
 if __name__ == "__main__":
