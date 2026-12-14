@@ -611,19 +611,20 @@ test("round 3, switch-off: with SUBMIT_BLOB_MODE=d1 (or dual) and the bodies in 
 });
 
 // --- round 4 -----------------------------------------------------------------------------------------------------------
-/** main's store (lib/submitstore.ts at the merge base of HEAD and main): only type imports, so it loads alone; null when
- * git or a main ref is not there. */
+/** The commit of main this branch is compared with (pinned: a merge-base moves as main does, and the comparison with it). */
+const MAIN_BASE = "aa41c9f58c811ca5f1d6a516465edfe126aa52a1";
+/** main's store (lib/submitstore.ts at MAIN_BASE): only type imports, so it loads alone; null when git or that commit
+ * is not there. */
 async function mainStoreClass() {
   const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
   const git = (...a) => execFileSync("git", ["-C", repo, ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 64e6 });
-  let base = null;
-  for (const ref of ["main", "origin/main", "fork/main"]) { try { base = git("merge-base", "HEAD", ref).trim(); break; } catch { /* next */ } }
-  if (!base) return null;
+  let src;
+  try { src = git("show", `${MAIN_BASE}:lib/submitstore.ts`); } catch { return null; }
   const dir = mkdtempSync(join(tmpdir(), "submitstore-main-"));
   // (loaded, then the directory removed: the module stays in memory)
   try {
     writeFileSync(join(dir, "package.json"), '{"type":"module"}');
-    writeFileSync(join(dir, "submitstore.ts"), git("show", `${base}:lib/submitstore.ts`));
+    writeFileSync(join(dir, "submitstore.ts"), src);
     return (await import(pathToFileURL(join(dir, "submitstore.ts")).href)).D1SubmitStore;
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
@@ -652,7 +653,7 @@ function dueKeeps(db, seqs, kind, now) {
   }
 }
 
-test("round 4, partial: the backstops' calls are capped with a binding; behind a 1,000-call limit no claim throws", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+test("round 4, partial: the backstops' calls are bounded with a binding (round 7: one batch each); behind a 1,000-call limit no claim throws", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
   const db = new sqlite.DatabaseSync(":memory:");
   const t0 = new Date("2026-12-01T00:00:00Z"), r2 = new R2Stub();
   const { m, mdb } = metered(db, r2);
@@ -670,16 +671,14 @@ test("round 4, partial: the backstops' calls are capped with a binding; behind a
   assert.ok(m.n <= budget(), `${m.n} calls`);
   assert.deepEqual(got.map((f) => [f.path, f.content]), [["proofs/fresh.lean", ok]]);
   const rejected = () => count(db, "SELECT COUNT(*) AS n FROM sub_queue WHERE state = 'rejected'");
-  assert.ok(rejected() > 0 && rejected() <= storeMod.CLAIM_EXPIRE_CALLS, `${rejected()} rejected by the first claim`);
-  // the rest by the next claims, each within the budget; every receipt claimable by its cut-off, yet none of the due ones
-  // claimed (the fresh one is held: nothing to serve)
-  let k = 1;
-  for (; k < 10 && rejected() < 1000; k++) {
+  // (round 7: every one main's backstops would reject, by the first claim, as main: each backstop's rejections in one batch)
+  assert.equal(rejected(), 1000, "all rejected by the first claim");
+  // the next claims, each within the budget: none of the due ones claimed (the fresh one is held: nothing to serve)
+  for (let k = 1; k < 3; k++) {
     m.reset();
     assert.deepEqual(await s.claim(1, 8e6, `claimexp${k}`, LONG, new Date(at.getTime() + k * 60_000), FAR), []);
     assert.ok(m.n <= budget(), `claim ${k}: ${m.n} calls`);
   }
-  assert.equal(rejected(), 1000);
   assert.equal(count(db, "SELECT COUNT(*) AS n FROM sub_claim_files WHERE seq IN (SELECT value FROM json_each(?))", JSON.stringify(seqs)), 0, "no due receipt ever claimed");
 });
 
@@ -755,7 +754,7 @@ test("round 4, P2: with no binding (default d1) the claim is main's: the same ca
 });
 
 // --- round 5 -----------------------------------------------------------------------------------------------------------
-test("round 5, P2: with a binding, a receipt the backstops would reject is never claimed, even when the expiry cap leaves it queued", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+test("round 5, P2: with a binding, a receipt the backstops would reject is never claimed (round 7: none left queued by an expiry cap)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
   // (n: the claim's size; stale: the keeps' last one over KEEP_RECENT_HOURS old, so the due receipts are not sorted
   // after clean work, and a claim of one file takes the oldest: the due one the cap left, on b9722ba)
   const cases = [["d1", "lone", 10], ["dual", "lone", 10], ["r2", "lone", 10], ["d1", "kept", 10], ["r2", "kept", 10], ["d1", "kept", 1, true], ["r2", "kept", 1, true]];
@@ -764,7 +763,7 @@ test("round 5, P2: with a binding, a receipt the backstops would reject is never
     const t0 = new Date("2026-12-01T00:00:00Z"), r2 = new R2Stub();
     const { m, mdb } = metered(db, r2);
     const s = new D1SubmitStore(mdb, { bodies: new BlobBodies(r2, mode, quiet) });
-    // 200 due receipts (other handles), then another author's proof: the cap (CLAIM_EXPIRE_CALLS) rejects 199 of them
+    // 200 due receipts (other handles), then another author's proof (b9722ba's cap rejected 199 of them; round 7: all 200)
     const seqs = [];
     for (let i = 0; i < 200; i++) seqs.push((await send(s, { [`proofs/d${i}.lean`]: `theorem d${i} : True := trivial\n` }, t0, `ann${i % 20}`)).receipts[0].seq);
     const ok = "theorem other : True := trivial\n";
@@ -775,7 +774,7 @@ test("round 5, P2: with a binding, a receipt the backstops would reject is never
     m.reset();
     const got = await s.claim(n, 8e6, "claimdue1", LONG, at, FAR);
     assert.ok(m.n <= budget(), `${mode}/${kind}/${n}: ${m.n} calls`);
-    // as main: the other author's proof, not the due receipt the cap left queued
+    // as main: the other author's proof, no due receipt
     assert.deepEqual(got.map((f) => [f.path, f.content]), [["proofs/other.lean", ok]], `${mode}/${kind}/${n}: the other author's proof`);
     const claimedDue = () => count(db, "SELECT COUNT(*) AS n FROM sub_claim_files WHERE seq IN (SELECT value FROM json_each(?))", JSON.stringify(seqs));
     assert.equal(claimedDue(), 0, `${mode}/${kind}/${n}: no due receipt claimed`);
@@ -791,7 +790,7 @@ test("round 5, P2: with a binding, a receipt the backstops would reject is never
 });
 
 // --- round 6 -----------------------------------------------------------------------------------------------------------
-test("round 6, P2: with a binding, a lone-expired receipt the cap left stays unclaimable after its run's window closes; all are rejected, the other author's proof served", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+test("round 6, P2: with a binding, lone-expired receipts whose run's window closes a minute later are all rejected by the first claim, as main; the other author's proof served", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
   // Codex's case: 200 receipts whose lone run passed KEEP_LONE_HOURS, the latest lone keep 30 s short of KEEP_GAP_HOURS
   // old, then another author's proof; the next claim one minute later, when that window has closed (main: all 200
   // rejected by the first claim, the proof served)
@@ -818,13 +817,205 @@ test("round 6, P2: with a binding, a lone-expired receipt the cap left stays unc
       assert.ok(m.n <= budget(), `${mode}/${same}: claim ${k}: ${m.n} calls`);
       served.push(...got.map((f) => [f.path, f.content]));
       assert.equal(claimedDue(), 0, `${mode}/${same}: claim ${k}: no lone-expired receipt claimed`);
-      // (the first claim already: a due receipt the cap left does not keep a later receipt of its path waiting)
+      // (the first claim already: every due receipt rejected, as main, so none keeps a later receipt of its path waiting)
       if (k === 1) {
-        if (same) assert.equal(count(db, "SELECT COUNT(*) AS n FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq WHERE r.path = ? AND q.state = 'queued'", bobPath), 1, `${mode}: the cap left the receipt of Bob's path`);
+        assert.equal(rejected(), 200, `${mode}/${same}: all rejected by the first claim`);
         assert.deepEqual(served, [[bobPath, ok]], `${mode}/${same}: served by the first claim`);
       }
     }
     assert.deepEqual(served, [[bobPath, ok]], `${mode}/${same}: the other author's proof served, once`);
     assert.equal(rejected(), 200, `${mode}/${same}: all 200 rejected`);
   }
+});
+
+// --- round 7: main's expiry and filing order, evaluated at each claim; a differential harness against main ------------
+/** Drives one store through a schedule: sends, claims, renewals and reports at given hours. Returns what each claim
+ * served (seq and path, in order) and, at the end, every queue row, keep and path claim, for a comparison with main. */
+async function drive(Store, variant, plan, opts = {}) {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const r2 = new R2Stub();
+  let dbh = d1(db), m = null;
+  if (variant.bound) ({ m, mdb: dbh } = metered(db, r2));
+  const s = new Store(dbh, variant.bound ? { ...opts, bodies: new BlobBodies(r2, variant.mode, quiet) } : opts);
+  nsub = 700_000;   // (the same submission ids in every run)
+  const t0 = new Date("2026-12-01T00:00:00Z");
+  const at = (h) => new Date(t0.getTime() + Math.round(h * 3600_000));
+  const log = [];
+  let maxCalls = 0;
+  const api = {
+    db, at,
+    async send(h, files, handle) { const r = await send(s, files, at(h), handle); assert.equal(r.out, "ok"); return r.receipts.map((x) => x.seq); },
+    async claim(h, id, n = 10, leaseH = 1) {
+      if (m) m.reset();
+      const got = await s.claim(n, 8e6, id, leaseH * 3600, at(h), FAR);
+      if (m) { assert.ok(m.n <= budget(), `${id}: ${m.n} calls`); maxCalls = Math.max(maxCalls, m.n); m.on = false; }
+      const out = got.map((f) => [Number(f.seq), f.path]);
+      log.push(["claim", h, id, out]);
+      return out;
+    },
+    async renew(h, id, leaseH = 1) { log.push(["renew", h, id, await s.renew(id, leaseH * 3600, at(h))]); },
+    async report(h, id, results) { log.push(["report", h, id, await s.report(id, results, at(h))]); },
+  };
+  await plan(api);
+  const rows = (sql) => db.prepare(sql).all().map((x) => ({ ...x }));
+  return {
+    maxCalls, log,
+    queue: rows("SELECT seq, state, claim, claim_until, attempts, reason, retry_at, updated_at, landed_at FROM sub_queue ORDER BY seq"),
+    keeps: rows("SELECT * FROM sub_keeps ORDER BY seq"),
+    taken: rows("SELECT * FROM sub_taken ORDER BY seq"),
+  };
+}
+/** main's store and this branch's, through the same plan: no binding, and bound d1 and r2 (every call metered). */
+const VARIANTS = [{ bound: false }, { bound: true, mode: "d1" }, { bound: true, mode: "r2" }];
+function sameAsMain(have, want, what) {
+  have = { ...have, maxCalls: 0 }; want = { ...want, maxCalls: 0 };
+  const i = have.log.findIndex((e, j) => JSON.stringify(e) !== JSON.stringify(want.log[j]));
+  assert.equal(i, -1, `${what}: first event unlike main's (#${i}): ${JSON.stringify(have.log[i])} vs main ${JSON.stringify(want.log[i])}`);
+  assert.equal(have.log.length, want.log.length, `${what}: as many events as main`);
+  assert.deepEqual(have.queue, want.queue, `${what}: the queue as main leaves it`);
+  assert.deepEqual(have.keeps, want.keeps, `${what}: the keeps as main leaves them`);
+  assert.deepEqual(have.taken, want.taken, `${what}: the path claims as main leaves them`);
+}
+const lone = (seq) => ({ seq, outcome: "defer", reason: "push failed", keep: "lone" });
+
+test("round 7, P1/P2: a receipt past its lone deadline but held under a live lease keeps a later receipt of its path waiting, as on main", { skip: !sqlite && "node:sqlite unavailable" }, async (t) => {
+  const Main = await mainStoreClass();
+  if (!Main) { t.skip("main's lib/submitstore.ts not reachable (no git or pinned commit)"); return; }
+  // Codex's repro: Alice's proof fails alone from h0 (a lone keep every 5 h), Bob's competing proof of the same path is
+  // filed after it; Alice is claimed at 71h54m (her lease renewed); at 72h06m main serves nothing (Alice's live claim
+  // keeps Bob waiting), so Bob never takes Alice's place
+  const plan = async (a) => {
+    const [alice] = await a.send(0, { "proofs/race.lean": "theorem race : True := trivial\n" }, "alice");
+    await a.send(0.01, { "proofs/race.lean": "theorem race : True := by trivial\n" }, "bob");
+    let k = 0;
+    for (let h = 0.02; h < 71; h += 5) {
+      assert.deepEqual((await a.claim(h, `c${++k}`)).map((x) => x[0]), [alice], `h${h}: Alice served`);
+      await a.report(h + 0.01, `c${k}`, [lone(alice)]);
+    }
+    await a.claim(71.9, "c-alice");   // 71h54m
+    await a.renew(72, "c-alice");
+    await a.claim(72.1, "c-late");    // 72h06m: Bob waits behind Alice's live claim
+    await a.report(72.2, "c-alice", [{ seq: alice, outcome: "landed", sha: "a".repeat(40) }]);
+    await a.claim(72.3, "c-after");   // Alice landed: Bob now
+  };
+  const want = await drive(Main, { bound: false }, plan);
+  const late = want.log.find((e) => e[0] === "claim" && e[2] === "c-late");
+  assert.deepEqual(late[3], [], "main: Bob still waits at 72h06m");
+  for (const v of VARIANTS) sameAsMain(await drive(D1SubmitStore, v, plan), want, JSON.stringify(v));
+});
+
+test("round 7, P2: the lone backstop is main's own test at the claim (the run's latest keep within KEEP_GAP_HOURS of now), not the run's deadline", { skip: !sqlite && "node:sqlite unavailable" }, async (t) => {
+  const Main = await mainStoreClass();
+  if (!Main) { t.skip("main's lib/submitstore.ts not reachable (no git or pinned commit)"); return; }
+  // Codex's repro: a lone run from h0, its last keep at h71, the next claim at h80: the run is broken (9 h without a
+  // keep), so main serves Alice (and her next lone keep starts a new run); the branch at b29d40f rejected her, before
+  // the 96 h backstop and with no cap reached
+  const plan = async (a) => {
+    const [alice] = await a.send(0, { "proofs/gap.lean": "theorem gap : True := trivial\n" }, "alice");
+    let k = 0;
+    for (const h of [0.02, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 71]) {
+      await a.claim(h, `g${++k}`);
+      await a.report(h + 0.01, `g${k}`, [lone(alice)]);
+    }
+    assert.deepEqual((await a.claim(80, "g-80")).map((x) => x[0]), [alice], "h80: Alice served, as main");
+    await a.report(80.01, "g-80", [lone(alice)]);
+    await a.claim(81, "g-81");
+  };
+  const want = await drive(Main, { bound: false }, plan);
+  for (const v of VARIANTS) sameAsMain(await drive(D1SubmitStore, v, plan), want, JSON.stringify(v));
+});
+
+/** A seeded generator (mulberry32). */
+function rng(seed) {
+  let a = seed >>> 0;
+  return () => { a = (a + 0x6D2B79F5) >>> 0; let x = a; x = Math.imul(x ^ (x >>> 15), x | 1); x ^= x + Math.imul(x ^ (x >>> 7), x | 61); return ((x ^ (x >>> 14)) >>> 0) / 4294967296; };
+}
+/** A random schedule over ~100 h: a few handles sending one or two files on a small pool of paths (so receipts compete),
+ * claims every 10 min to 3 h with leases of 0.5-3 h (some renewed, some left to lapse), and reports: lone, counted and
+ * mark keeps (some files "stuck": failing alone at every claim, to reach KEEP_LONE_HOURS), landings, faults, rejections.
+ * `burst`: 300 receipts more at the start whose keeps (written as the job would have left them) come due for the lone
+ * backstop and the 96 h backstop at once, some of their runs' windows closing within the schedule. */
+function schedule(seed, burst) {
+  return async (a) => {
+    const r = rng(seed);
+    const pick = (xs) => xs[Math.floor(r() * xs.length)];
+    const handles = ["alice", "bob", "carol", "dave"], stuck = new Set();
+    let n = 0, c = 0;
+    if (burst) {
+      const seqs = [];
+      for (let i = 0; i < 300; i++) seqs.push(...await a.send(0, { [`proofs/b${i % 280}.lean`]: `theorem b${i} : True := trivial\n` }, `bh${i % 25}`));
+      const h = (x) => a.at(x).toISOString();
+      const ins = a.db.prepare("INSERT INTO sub_keeps (seq, n, since, last_at, kept, lone_since, lone_at, first_at) VALUES (?, 0, ?, ?, 1, ?, ?, ?)");
+      for (const [i, q] of seqs.entries()) {
+        if (i % 3 === 0) ins.run(q, h(-80), h(-1), h(-80), h(-1), h(-80));                    // lone: due, window closes at h5
+        else if (i % 3 === 1) ins.run(q, h(-70), h(-0.5), h(-70), h(-0.5), h(-70));           // lone: due from h2 to h5.5
+        else ins.run(q, h(-95), h(-2), null, null, h(-95));                                    // the 96 h backstop from h1
+      }
+    }
+    const live = new Map();   // claim -> its files
+    for (let t = 0.05; t < 100;) {
+      t += 1 / 6 + r() * (11 / 6);
+      const ev = r();
+      if (ev < 0.3) {
+        const paths = [...new Set([Math.floor(r() * 10), ...(r() < 0.3 ? [Math.floor(r() * 10)] : [])])];
+        const seqs = await a.send(t, Object.fromEntries(paths.map((p) => [`proofs/p${p}.lean`, `theorem s${++n} : True := trivial\n`])), pick(handles));
+        if (r() < 0.5) for (const q of seqs) stuck.add(q);
+        continue;
+      }
+      if (ev < 0.38 && live.size) {   // a renewal of a live claim
+        const id = pick([...live.keys()]);
+        await a.renew(t, id, 0.5 + r() * 2.5);
+        continue;
+      }
+      const id = `r${seed}-${++c}`;
+      const got = await a.claim(t, id, 1 + Math.floor(r() * 8), 0.5 + r() * 2.5);
+      if (!got.length) continue;
+      if (r() < 0.12) { live.set(id, got); continue; }   // no report now: reported later, or left to lapse
+      const results = got.map(([q]) => {
+        const x = r();
+        if (stuck.has(q)) return x < 0.9 ? lone(q) : { seq: q, outcome: "defer", keep: "mark", reason: "mark" };
+        if (x < 0.3) return { seq: q, outcome: "landed", sha: "b".repeat(40) };
+        if (x < 0.5) return lone(q);
+        if (x < 0.62) return { seq: q, outcome: "defer", keep: "count", reason: "refused" };
+        if (x < 0.7) return { seq: q, outcome: "defer", keep: "mark", reason: "mark" };
+        if (x < 0.8) return { seq: q, outcome: "defer", reason: "waits", retryAt: a.at(t + r() * 3).toISOString() };
+        if (x < 0.9) return { seq: q, outcome: "fault", reason: "runner" };
+        return { seq: q, outcome: "rejected", reason: "lean: error" };
+      });
+      await a.report(t + 0.01, id, results);
+      // an earlier claim held back: reported now (perhaps after its lease ran out: a landing then not taken)
+      if (live.size && r() < 0.5) {
+        const [old, files] = [...live.entries()][0];
+        live.delete(old);
+        await a.report(t + 0.02, old, files.map(([q]) => (r() < 0.5 ? { seq: q, outcome: "landed", sha: "c".repeat(40) } : lone(q))));
+      }
+    }
+  };
+}
+
+test("round 7, differential: random schedules over ~100 h serve the same files in the same order as main, and leave the same queue", { skip: !sqlite && "node:sqlite unavailable" }, async (t) => {
+  const Main = await mainStoreClass();
+  if (!Main) { t.skip("main's lib/submitstore.ts not reachable (no git or pinned commit)"); return; }
+  const seeds = Number(process.env.SUBMIT_DIFF_SEEDS ?? 12);
+  let claims = 0, served = 0, loneN = 0, keptN = 0, maxCalls = 0;
+  for (let seed = 1; seed <= seeds; seed++) {
+    // (main's hours, and short ones, the backstops then reached many times within the schedule: keepLoneHours 10,
+    // keepMaxHours 20; the run's gap, KEEP_GAP_HOURS, is 6 h in both)
+    for (const [burst, opts] of [[false, {}], [true, {}], [false, { keepLoneHours: 10, keepMaxHours: 20 }]]) {
+      const plan = schedule(seed, burst);
+      const want = await drive(Main, { bound: false }, plan, opts);
+      claims += want.log.filter((e) => e[0] === "claim").length;
+      served += want.log.filter((e) => e[0] === "claim").reduce((k, e) => k + e[3].length, 0);
+      // (rejected by a claim's backstops, expireLone and expireKept: their own reasons)
+      loneN += want.queue.filter((x) => /^the push to main failed with this file alone/.test(String(x.reason))).length;
+      keptN += want.queue.filter((x) => /^kept since /.test(String(x.reason))).length;
+      for (const v of VARIANTS) {
+        const have = await drive(D1SubmitStore, v, plan, opts);
+        maxCalls = Math.max(maxCalls, have.maxCalls);
+        sameAsMain(have, want, `seed ${seed}${burst ? " burst" : ""} ${JSON.stringify({ ...v, ...opts })}`);
+      }
+    }
+  }
+  t.diagnostic(`${seeds * 3} schedules: ${claims} claims, ${served} files served, ${loneN} + ${keptN} receipts rejected by a claim's lone and 96 h backstops, all as main; bound, at most ${maxCalls} calls a claim`);
+  assert.ok(loneN > 0 && keptN > 0 && served > 0);
 });

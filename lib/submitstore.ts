@@ -360,15 +360,6 @@ const pauseDays = (first: string, handle: string, maxHours: number) => {
  * again inside the statement that rejects it, so a penalty committed between the backstop's read and its write (a run
  * that began before the deadline) moves the deadline back instead of the receipt being ended.
  */
-/**
- * Whether the receipt `seq` (SQL) is past its "lone" deadline at `now`, as a deadline (with a binding: claim, expireLone):
- * its run of lone keeps began KEEP_LONE_HOURS ago or more and was unbroken at that deadline (its latest lone keep within
- * KEEP_GAP_HOURS of it). expireLone's own window (the latest keep within KEEP_GAP_HOURS of now) closes as time passes;
- * this does not, so a receipt it would have rejected stays due until it is rejected.
- */
-const loneDue = (seq: string, now: Date, loneHours: number) => `EXISTS (SELECT 1 FROM sub_keeps dk WHERE dk.seq = ${seq}
-  AND dk.lone_since <= '${new Date(now.getTime() - loneHours * 3600_000).toISOString()}'
-  AND julianday(dk.lone_at) + ${KEEP_GAP_HOURS} / 24.0 >= julianday(dk.lone_since) + ${Number(loneHours)} / 24.0)`;
 const pastBackstop = (seq: string, now: string, maxHours: number) => `EXISTS (SELECT 1 FROM sub_keeps bk JOIN sub_receipts br ON br.seq = bk.seq
   WHERE bk.seq = ${seq} AND julianday(${now}) >= julianday(COALESCE(bk.first_at, bk.since)) + ${Number(maxHours)} / 24.0
     + ${pauseDays("COALESCE(bk.first_at, bk.since)", "br.handle", maxHours)})`;
@@ -505,9 +496,10 @@ export const RESERVE_META_BYTES = 64_000 + 16_000 + 200 * (1_500 + 3 * 220);
 export const CLAIM_CALLS = 800;
 /** What the claim keeps back from CLAIM_CALLS to answer once it stops taking: record, held, a give-back, withGroups. */
 const CLAIM_SERVE_CALLS = 8;
-/** With a binding, the most calls a claim spends on the backstops (expireLone, expireKept: their reads and one batch a
- * receipt rejected), together; the rest are rejected by the next claims. Leaves the window and its claims room. */
-export const CLAIM_EXPIRE_CALLS = 200;
+/** With a binding, the most calls a claim's backstops make (expireLone, expireKept: each its read, main's, and ONE batch
+ * that rejects every receipt that read found, as main's one batch a receipt would): so they never defer a rejection
+ * main would write, and who is due, rejected or blocked is main's at every claim. */
+export const CLAIM_EXPIRE_CALLS = 4;
 /** lib/submitblobs.ts EMPTY_SHA256 (a type import only here): the one hash whose D1 content '' is its own body. */
 const EMPTY_FILE_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 /** When a claim rechecks a submission set aside because a body could not be read (sub_blob_wait), at the earliest. */
@@ -995,17 +987,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     // submission's are run once a submission (HAVING, per group; in the acquisition, once for the statement), not once
     // a file.
     const notHeld = (h: boolean, q: string, r: string, at: number) => h ? ` AND NOT ${prereqHeld(q, r, this.prereqDeps!.mainGenGuard, at, at + 1)}` : "";
-    // (with a binding, the backstops' calls are capped, CLAIM_EXPIRE_CALLS: a receipt past its own deadline, loneDue or
-    // pastBackstop, is not claimable whether or not they reached it; the next claims reject it (expireLone, bound, by the
-    // same deadline). Checked again in the claim's UPDATE. A deadline, not a window: once due, a receipt stays due as
-    // time passes (it is never claimed, so it gets no new keep), so one the cap left is never claimed later, and a later
-    // receipt of its path (subReady) does not wait for it. Without one, main's text: its backstops reject every due row first)
-    const notDue = budgeted ? `
-      AND NOT ${loneDue("q.seq", now, this.loneHours)}
-      AND NOT ${pastBackstop("q.seq", "?1", this.maxHours)}` : "";
-    const pathDue = budgeted ? ` AND NOT ${loneDue("q2.seq", now, this.loneHours)} AND NOT ${pastBackstop("q2.seq", "?1", this.maxHours)}` : "";
     const rowClaimable = (h: boolean, at: number) => `((q.state = 'queued' AND (q.retry_at IS NULL OR q.retry_at <= ?1)) OR (q.state = 'claimed' AND q.claim_until < ?1))
-      AND r.received_at <= ?2${notDue}${notHeld(h, "q", "r", at)}`;
+      AND r.received_at <= ?2${notHeld(h, "q", "r", at)}`;
     // (noLocal: a job without Lean; a submission with a file it must not check, needsLocal, is left to another claim.
     // needsLocalOnly: a job with Lean whose checking server is down or full (tools/site_batch.sh): only those submissions,
     // so the files no job without Lean may check still drain while the server cannot take the rest. Never both: the
@@ -1015,7 +998,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     const subReady = (sub: string, h: boolean, at: number) => `NOT EXISTS (SELECT 1 FROM sub_queue qa JOIN sub_receipts ra ON ra.seq = qa.seq WHERE qa.submission = ${sub} AND (
             (qa.state = 'queued' AND qa.retry_at > ?1) OR (qa.state = 'claimed' AND qa.claim_until >= ?1)
             OR (qa.state IN ('queued', 'claimed') AND EXISTS (SELECT 1 FROM sub_receipts r2 JOIN sub_queue q2 ON q2.seq = r2.seq
-                  WHERE r2.path = ra.path AND r2.seq < ra.seq AND q2.submission != qa.submission AND q2.state IN ('queued', 'claimed')${pathDue})))${notHeld(h, "qa", "ra", at)})${noLocal(sub)}`;
+                  WHERE r2.path = ra.path AND r2.seq < ra.seq AND q2.submission != qa.submission AND q2.state IN ('queued', 'claimed'))))${notHeld(h, "qa", "ra", at)})${noLocal(sub)}`;
     // a statement carrying the hold that fails (fail open): the hold is dropped for the rest of this claim and the
     // statement runs again without it (a failed statement wrote nothing; files already taken stay taken)
     const holding = async <T>(f: (h: { since: string; gen: number } | null) => Promise<T>): Promise<T> => {
@@ -1023,13 +1006,16 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       return f(null);
     };
     const due = await this.sweepLapsed<{ submission: string; sha256: string | null; content: string | null }>(now, recheckSql);
-    // The backstops (main's): with a binding, their calls are capped at CLAIM_EXPIRE_CALLS together (each rejection is
-    // one batch, up to 500 each a claim): the rest wait for the next claims, and the budget keeps room for the window
-    // and its claims. Without one, main's calls exactly.
-    const expStart = used();
-    const room = budgeted ? () => used() - expStart + 1 <= CLAIM_EXPIRE_CALLS && left(1) : undefined;
-    await this.expireLone(now, room);
-    await this.expireKept(now, room);
+    // The backstops (main's, the same reads at this claim's time, so the same receipts rejected): with a binding, each
+    // writes its rejections in one batch (CLAIM_EXPIRE_CALLS for both) instead of one a receipt; without one, main's
+    // calls exactly. Nothing is deferred, so the window, its claims and subReady see the queue main's would. Should the
+    // budget not hold them (never in practice: this is the claim's start), the claim takes nothing at all rather than
+    // a receipt main would have rejected first.
+    const expire = !budgeted || left(CLAIM_EXPIRE_CALLS);
+    if (expire) {
+      await this.expireLone(now, budgeted);
+      await this.expireKept(now, budgeted);
+    }
     if (due?.length) await recheck(due);
     // (set aside, sub_blob_wait, until released: only where bodies may be read from R2, a binding; the SQL text alone)
     const blobWait = this.bodies.readsR2 ? " AND NOT EXISTS (SELECT 1 FROM sub_blob_wait bw WHERE bw.submission = q.submission)" : "";
@@ -1049,7 +1035,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     // (CLAIM_SHARE, CLAIM_STARVE_HOURS, above). Each submission is claimed by one statement, so two
     // jobs never split one.
     let prevOthersWait = false, capOff = false;   // (a fill round: below)
-    for (let round = 0; round < 6 && got < n; round++) {
+    for (let round = 0; round < 6 && got < n && expire; round++) {
       // (the window's read, and the set-asides written before it: else the claim stops here)
       if (!left(2)) { spent = true; break; }
       await flushAside();
@@ -1687,9 +1673,9 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     if (!k?.first || now.getTime() < Date.parse(k.first) + this.maxHours * 3600_000 + Number(k.pause) * 86400_000) return null;
     return `${(reason ?? "").slice(0, 120)} (kept since ${k.first}, not landed within ${this.maxHours} hours: rejected, so it holds no place; send it again)`.slice(0, 300);
   }
-  /** The backstop at a claim: receipts kept since KEEP_MAX_HOURS, not held by a live claim, rejected. */
-  private async expireKept(now: Date, room?: () => boolean) {
-    if (room && !room()) return;   // (a claim's backstop calls spent: the next claims')
+  /** The backstop at a claim: receipts kept since KEEP_MAX_HOURS, not held by a live claim, rejected (`together`, with a
+   * binding: every one main's read found, in one batch, expireTogether; else main's batch a receipt). */
+  private async expireKept(now: Date, together = false) {
     const nowIso = now.toISOString(), cut = new Date(now.getTime() - this.maxHours * 3600_000).toISOString();
     // (the backstop's clock stops while the receipt's handle is deprioritized: WASTE_*, pauseDays)
     const r = await this.db.prepare(
@@ -1699,8 +1685,11 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
          AND julianday(?2) >= julianday(COALESCE(k.first_at, k.since)) + ?3 / 24.0 + ${pauseDays("COALESCE(k.first_at, k.since)", "r.handle", this.maxHours)}
        LIMIT 500`,
     ).bind(cut, nowIso, this.maxHours).all<{ seq: number; first: string }>();
+    if (together) {
+      return this.expireTogether(r.results.map((x) => [Number(x.seq), x.first]), "kept since ",
+        `, not landed within ${this.maxHours} hours: rejected, so it holds no place; send it again`, nowIso, pastBackstop("sub_queue.seq", "?3", this.maxHours));
+    }
     for (const x of r.results) {
-      if (room && !room()) { console.log(`expiry: ${r.results.length - r.results.indexOf(x)} rejections left to the next claims (CLAIM_EXPIRE_CALLS)`); break; }
       await this.db.batch([
         this.db.prepare(
           `UPDATE sub_queue SET state = 'rejected', reason = ?1, claim = NULL, claim_until = NULL, updated_at = ?2
@@ -1709,6 +1698,28 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         this.release(Number(x.seq)),
       ]);
     }
+  }
+  /**
+   * A backstop's rejections at a claim, with a binding: every receipt its read found (`rows`: seq and the time its reason
+   * names), in ONE batch, as main's batch a receipt would leave them: the same guard (queued, or its lease run out; the
+   * 96 h backstop's `recheck`, pastBackstop, again in the statement), reason (`head`, the time, `tail`), time, and its
+   * path claim given up (release). No call per receipt, so none is left for a later claim.
+   */
+  private async expireTogether(rows: [number, string][], head: string, tail: string, nowIso: string, recheck: string | null) {
+    if (!rows.length) return;
+    const list = JSON.stringify(rows.map(([seq, v]) => ({ seq, v })));
+    await this.db.batch([
+      this.db.prepare(
+        `UPDATE sub_queue SET state = 'rejected',
+           reason = (SELECT ?1 || x.v || ?2 FROM (SELECT json_extract(value, '$.v') AS v FROM json_each(?4) WHERE json_extract(value, '$.seq') = sub_queue.seq LIMIT 1) x),
+           claim = NULL, claim_until = NULL, updated_at = ?3
+         WHERE seq IN (SELECT json_extract(value, '$.seq') FROM json_each(?4)) AND (state = 'queued' OR (state = 'claimed' AND claim_until < ?3))${recheck ? ` AND ${recheck}` : ""}`,
+      ).bind(head, tail, nowIso, list),
+      this.db.prepare(
+        `DELETE FROM sub_taken WHERE seq IN (SELECT json_extract(value, '$.seq') FROM json_each(?1))
+           AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_taken.seq AND q.state = 'rejected')`,
+      ).bind(list),
+    ]);
   }
   /**
    * The starvation guard's turn, across all claims, at most once every CLAIM_STARVE_EVERY_MINUTES: taken atomically (the
@@ -1729,25 +1740,20 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    * Receipts whose first "lone" keep is KEEP_LONE_HOURS old and that are still not on main, not held by a live claim:
    * rejected (their claims given up), whether or not a job claims them again (one claimed after others may not be).
    */
-  private async expireLone(now: Date, room?: () => boolean) {
-    if (room && !room()) return;   // (a claim's backstop calls spent: the next claims')
+  private async expireLone(now: Date, together = false) {
     const nowIso = now.toISOString(), cut = new Date(now.getTime() - this.loneHours * 3600_000).toISOString();
     const gap = new Date(now.getTime() - KEEP_GAP_HOURS * 3600_000).toISOString();
     // an unbroken run: its latest "lone" keep within KEEP_GAP_HOURS (a file that failed alone once, long ago, and was
     // only deferred since, is not ended)
-    // (with a binding, room: by the receipt's own deadline, loneDue, as the claim's window leaves it out, so one the cap
-    // left for the next claims is still rejected after that window has closed; without one, main's text)
-    const r = await (room
-      ? this.db.prepare(
-        `SELECT q.seq, k.lone_since FROM sub_keeps k JOIN sub_queue q ON q.seq = k.seq WHERE ${loneDue("k.seq", now, this.loneHours)}
-           AND (q.state = 'queued' OR (q.state = 'claimed' AND q.claim_until < ?)) LIMIT 500`,
-      ).bind(nowIso)
-      : this.db.prepare(   // (main's text, its whitespace included)
-        `SELECT q.seq, k.lone_since FROM sub_keeps k JOIN sub_queue q ON q.seq = k.seq WHERE k.lone_since <= ? AND k.lone_at >= ?
+    const r = await this.db.prepare(
+      `SELECT q.seq, k.lone_since FROM sub_keeps k JOIN sub_queue q ON q.seq = k.seq WHERE k.lone_since <= ? AND k.lone_at >= ?
          AND (q.state = 'queued' OR (q.state = 'claimed' AND q.claim_until < ?)) LIMIT 500`,
-      ).bind(cut, gap, nowIso)).all<{ seq: number; lone_since: string }>();
+    ).bind(cut, gap, nowIso).all<{ seq: number; lone_since: string }>();
+    if (together) {
+      return this.expireTogether(r.results.map((x) => [Number(x.seq), x.lone_since]), "the push to main failed with this file alone, nothing else landing, since ",
+        `, over ${this.loneHours} hours: rejected, so it holds no place; send it again`, nowIso, null);
+    }
     for (const x of r.results) {
-      if (room && !room()) { console.log(`expiry: ${r.results.length - r.results.indexOf(x)} rejections left to the next claims (CLAIM_EXPIRE_CALLS)`); break; }
       await this.db.batch([
         this.db.prepare(
           `UPDATE sub_queue SET state = 'rejected', reason = ?, claim = NULL, claim_until = NULL, updated_at = ?
