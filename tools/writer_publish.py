@@ -1120,9 +1120,9 @@ def files_tree(repo, parent, files):
         return subprocess.check_output(['git', '-C', str(repo), 'write-tree'], env=env, text=True, timeout=60).strip()
 
 
-# The last line of every [batch]/[site] commit this publisher builds (tools/batch_lib.sh PUBLISHED_BY): the lanes' credit
-# sweeps read the journal (publisher_landing) only for a landing that carries it, so with no publisher history they make
-# no remote call of their own (round 5). The journal, not this line, is the record: a message could carry it.
+# The last line of every [batch]/[site] commit this publisher builds (tools/batch_lib.sh PUBLISHED_BY): a hint for people
+# reading main. Nothing decides by it (round 6): whether a landing is the publisher's is the decision store's own record
+# (035 publisher_landings: the commit a batch/site row landed in, confirmed or staged), which the lanes' sweeps ask.
 PUBLISHED_BY = 'Published-by: oma-sole-publisher'
 
 
@@ -1416,32 +1416,47 @@ def publish_chain(repo, plan, root, transport, gap, kill, clock, gate=None, main
             return False
         if final is not None and (not final() or (gate is not None and not gate())):
             return False  # (the switch read again after the final read: it may have gone off while GitHub answered)
-        return _publish_chain(repo, plan, root, transport, gap, kill, clock)
+        return _publish_chain(repo, plan, root, transport, gap, kill, clock, gate)
 
 
-def _publish_chain(repo, plan, root, transport, gap, kill, clock):
+def _publish_chain(repo, plan, root, transport, gap, kill, clock, gate=None):
     before = {MAIN: plan['main_before'], JOURNAL: plan['journal_before'], OWNER: plan['owner_before']}
     after = {MAIN: plan['main_after'], JOURNAL: plan['journal_after'], OWNER: plan['owner_after']}
     if ((root / 'budget_low').exists() or (root / 'writer-stop').exists()
             or not git(repo, 'ls-tree', before[MAIN], '--', 'tools/merge_by_git')):
         return False
     wire = literal(json.dumps(plan, separators=(',', ':')))
-    # 035: stage refuses within gap seconds of the previous attempt's start (and before its settle).
-    if store(f'SET synchronous_commit = on;\nSELECT merger_handoff.stage({wire}::jsonb, {int(gap)});') != 't':
-        return False
-    clock.begin(kill)
-    pushed = False
+    # Round 6: the ordinary writers' barrier (writer-block-main, as the dedicated writer's publication_attempt) is up
+    # from before the stage until the attempt is confirmed or released. Only this process's main lock kept them out
+    # before (7695359): a publisher killed after its push (or its stage) released that lock with the attempt staged, and
+    # with the switch off by then an ordinary writer could push before any recovery reconciled or fenced it. Lifted here
+    # only when nothing is staged and the switch is still on (gate); otherwise left up for recover() / drain().
+    barrier = root / 'writer-block-main'
+    barrier.touch()
     try:
-        transport('-c', 'push.negotiate=true', 'push', '--quiet', '--atomic',
-                  *(f'--force-with-lease={ref}:{before[ref] or ""}' for ref in REFS), 'origin',
-                  *(f'{after[ref]}:{ref}' for ref in REFS))
-        pushed = True
-    except subprocess.SubprocessError:
-        pass
+        # 035: stage refuses within gap seconds of the previous attempt's start (and before its settle).
+        if store(f'SET synchronous_commit = on;\nSELECT merger_handoff.stage({wire}::jsonb, {int(gap)});') != 't':
+            return False
+        clock.begin(kill)
+        pushed = False
+        try:
+            transport('-c', 'push.negotiate=true', 'push', '--quiet', '--atomic',
+                      *(f'--force-with-lease={ref}:{before[ref] or ""}' for ref in REFS), 'origin',
+                      *(f'{after[ref]}:{ref}' for ref in REFS))
+            pushed = True
+        except subprocess.SubprocessError:
+            pass
+        finally:
+            clock.end(pushed)
+        # A completed atomic push updated exactly these refs. Otherwise observe them (the push may have landed).
+        return reconcile(repo, plan, dict(after) if pushed else remote_tips(repo))
     finally:
-        clock.end(pushed)
-    # A completed atomic push updated exactly these refs. Otherwise observe them (the push may have landed).
-    return reconcile(repo, plan, dict(after) if pushed else remote_tips(repo))
+        try:
+            lift = current_plan() is None and (gate is None or gate())
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            lift = False  # (the store unreadable: counted as staged)
+        if lift:
+            barrier.unlink(missing_ok=True)
 
 
 def stale_checkout_lock(repo):

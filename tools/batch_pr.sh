@@ -379,27 +379,33 @@ case "${1:-}" in
     now=$(date +%s)
     # (through the publisher: a batch whose credit all went through ("paid") has every file settled in the decision
     # store too, whatever happened to the run that credited it (a crash between the credit and its settle, a store not
-    # reachable then): one settle-items call for the window's paid batches. Only for landings the publisher's journal
-    # names (publisher_landing: its durable record, not the switch, which may be off for a row it landed after the
-    # switch went off), never because the store's secret is set: no such landing, nothing asks the store. A journal
-    # that cannot be read settles nothing now (the paid marker stays, so the next sweep settles them)
-    jr=0
-    # (one copy of the journal for the sweep and every CREDIT_ONLY child it runs below; read only for a landing that
-    # says it is the publisher's: publisher_landing)
-    export PUBLISHER_JOURNAL_DIR="${PUBLISHER_JOURNAL_DIR:-$BC.journal}"
-    while read -r c subject; do
-      n=$(sed -nE 's/^\[batch\] [0-9]+ files from @[^ ]+ \(#([0-9]+)\)$/\1/p' <<< "$subject")
-      [[ $n =~ ^[1-9][0-9]*$ ]] && grep -qE "[[:space:]]refs/tags/batch-credit/paid/$n\$" <<< "$markers" || continue
-      publisher_landing "$c"; pl=$?
-      if (( pl == 2 )); then jr=1; break; fi
-      (( pl == 0 )) || continue
-      git -C "$WS" diff --name-only --no-renames "$c^1" "$c" | sed "s/^/$c /"
-    done < <(git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%H %s' refs/batch/main) > "$BC.sweep-settle"
-    if (( jr )); then echo "the publisher's journal could not be read: paid batches are settled by the next sweep" >&2; : > "$BC.sweep-settle"; fi
-    if [[ -s $BC.sweep-settle ]]; then
-      lane_cli settle-items batch - < "$BC.sweep-settle" > /dev/null 2>&1 || echo "the store's credit of paid batches could not be settled (next sweep)" >&2
+    # reachable then, a landing not confirmed yet): one settle-items call for the window's paid batches, every sweep,
+    # until the store answers settled. Which landings are the publisher's: the store's own record, asked ONCE for every
+    # [batch] commit of the window (publisher_landings_load: no GitHub read; with no secret or a 028-only store nothing
+    # is asked). The answers are kept in a file the CREDIT_ONLY children below read (PUBLISHER_LANDINGS_FILE), so they
+    # ask nothing again. A store that cannot be read settles nothing now (the paid marker stays: the next sweep)
+    export PUBLISHER_LANDINGS_FILE="$BC.landings"; : > "$PUBLISHER_LANDINGS_FILE"
+    git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%H %s' refs/batch/main |
+      sed -nE 's/^([0-9a-f]{40}) \[batch\] [0-9]+ files from @[^ ]+ \(#([1-9][0-9]*)\)$/\1 \2/p' > "$BC.sweep-batches"
+    jr=0; mapfile -t cs < <(cut -d' ' -f1 "$BC.sweep-batches")
+    (( ${#cs[@]} == 0 )) || publisher_landings_load "${cs[@]}" || jr=1
+    : > "$BC.sweep-settle"
+    if (( jr )); then echo "the decision store could not be read: paid batches are settled by the next sweep" >&2; export PUBLISHER_STORE=down
+    else
+      while read -r c n; do
+        [[ $n =~ ^[1-9][0-9]*$ ]] && grep -qE "[[:space:]]refs/tags/batch-credit/paid/$n\$" <<< "$markers" || continue
+        [[ ${PUB_LANDING[$c]:-1} == 0 ]] || continue
+        git -C "$WS" diff --name-only --no-renames "$c^1" "$c" | sed "s/^/$c /"
+      done < "$BC.sweep-batches" > "$BC.sweep-settle"
     fi
-    rm -f "$BC.sweep-settle"
+    if [[ -s $BC.sweep-settle ]]; then
+      ans=$(lane_cli settle-items batch - < "$BC.sweep-settle" 2>/dev/null) || ans=""
+      ok=$(settle_answers_ok <<< "$ans")
+      for c in $(cut -d' ' -f1 "$BC.sweep-settle" | sort -u); do
+        grep -qxF "$c" <<< "$ok" || echo "the store's credit of the paid batch landed in ${c:0:12} is not settled (not reachable, or not confirmed yet): the next sweep" >&2
+      done
+    fi
+    rm -f "$BC.sweep-settle" "$BC.sweep-batches"
     git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%ct %s' refs/batch/main |
       while read -r ct subject; do
         n=$(sed -nE 's/^\[batch\] [0-9]+ files from @[^ ]+ \(#([0-9]+)\)$/\1/p' <<< "$subject")
@@ -1067,13 +1073,14 @@ if [[ -n $MERGED ]]; then
     # settle-items: by the commit and the paths; the row is acknowledged once all its files are), or unsettled credits
     # would fill the store's credit_stop and offers would answer full. Held or refused files stay unsettled until a sweep
     # credits them (CREDIT_ONLY runs settle too). Asked only when this run offered this head (its request is in $BC) or,
-    # in a credit-only run, when the publisher's journal names the landing (publisher_landing: its durable record, not
-    # .github/publisher-lanes, which may be off for a row it landed after the switch went off): no such landing, nothing
-    # asked, whether or not the store's secret is set. A failure, or a journal that cannot be read, is logged only:
-    # the batch's paid marker makes the sweep settle it)
+    # in a credit-only run, when the store says the landing is the publisher's (publisher_landing: the store's own
+    # record, confirmed or staged; a sweep's child reads the answer its parent got for the whole window): not the
+    # publisher's, nothing asked; no secret or a 028-only store, nothing asked at all. Not settled now (the store not
+    # reachable, or "none": the landing staged and not confirmed yet): logged; the batch's paid marker makes every sweep
+    # settle it again until the store answers settled)
     pl=1
     if [[ -n ${MERGED:-} ]] && (( CREDIT_ONLY )); then publisher_landing "$MERGED"; pl=$?; fi
-    (( pl != 2 )) || log "#$PR: the publisher's journal could not be read: the sweep settles the store's credit of it"
+    (( pl != 2 )) || log "#$PR: the decision store could not be read: the sweep settles the store's credit of it"
     if [[ -n ${MERGED:-} ]] && { { [[ -s $BC/lane.request.json ]] &&
          jq -e --arg h "$HEAD_SHA" '.parents[0] == $h' "$BC/lane.request.json" > /dev/null 2>&1; } ||
          (( pl == 0 )); }; then
@@ -1082,7 +1089,9 @@ if [[ -n $MERGED ]]; then
         case ${CREDIT[$i]:-} in ok|"credited at merge") settled+=("${PATHS[$i]}") ;; esac
       done
       if (( ${#settled[@]} )); then
-        lane_cli settle-items batch "$MERGED" "${settled[@]}" > /dev/null 2>&1 || log "#$PR: the store's credit of its files could not be settled (the sweep settles it)"
+        ans=$(for sp in "${settled[@]}"; do printf '%s %s\n' "$MERGED" "$sp"; done | lane_cli settle-items batch - 2>/dev/null) || ans=""
+        [[ -n $(settle_answers_ok <<< "$ans") ]] ||
+          log "#$PR: the store's credit of its files is not settled (not reachable, or the landing not confirmed yet): the sweep settles it"
       fi
     fi
   fi

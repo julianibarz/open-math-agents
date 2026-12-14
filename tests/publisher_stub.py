@@ -18,7 +18,14 @@ State in the directory $PUB:
                                       earlier for one of its paths land first, and this row is returned; else it lands
                    anything else      printed as it is (merged <sha>, returned <reason>, timeout, garbage)
   no_journal     (a file) a landing is NOT named in the publisher's journal (refs/heads/merger-writer-receipts)
+  the store's record of landings (035 publisher_landings, round 6): every [batch]/[site] commit the stub landed
+  (published.log) or answered "merged <commit>" for is confirmed, unless listed in unconfirmed (one commit per line:
+  staged, its confirm() not run yet: publisher-landings says staged, settle-items answers none); not_in_store (a file):
+  the store names no landing at all; store_028 (a file): a store without 035 ("store 028"); store_down (a file): the
+  store not reachable (publisher-landings and settle-items fail). landings.log: one line per publisher-landings call,
+  the commits it asked about
   waits.log      every wait; settles.log: every settled file "<lane> <commit> <path>"; published.log: "<lane> <key> <commit>" for every row the stub landed
+  no_trailer     (a file) the stub's landings carry no "Published-by" line (a landing built before round 5)
 Needs WS (the lane's checkout: its objects) and PUB_ORIGIN (the bare origin)."""
 import json, os, subprocess, sys
 
@@ -41,6 +48,7 @@ def rows():
 
 
 PUBLISHED_BY = "Published-by: oma-sole-publisher"   # tools/writer_publish.py PUBLISHED_BY
+def TRAILER(): return "" if os.path.exists(path("no_trailer")) else PUBLISHED_BY + "\n"
 REPO = [WS]   # where publish() builds: the lane's checkout, or ("publish elsewhere") a mirror of its own
 
 
@@ -74,12 +82,12 @@ def publish(row, claims=None):
         cl = (claims or []) + [row["key_claim"]]
         subject = f"[site] {len(row['files'])} files (claim {cl[0]})" if len(cl) == 1 else f"[site] {len(row['files'])} files (claims {' '.join(cl)})"
         body = [l for l in row["message"].splitlines() if l.startswith(("Receipt: ", "Submitted-by: "))]
-        msg = subject + "\n\n" + "\n".join(body) + "\n" + PUBLISHED_BY + "\n"
+        msg = subject + "\n\n" + "\n".join(body) + "\n" + TRAILER()
         c = git("commit-tree", tree, "-p", base, "-m", msg, env=BOT)
     else:
         # (as tools/writer_publish.py lane_commit: the lane's message, then the publisher's own line)
         c = git("commit-tree", tree, "-p", base, *sum((["-p", p] for p in row["parents"]), []), "-m",
-                row["message"].rstrip("\n") + "\n" + PUBLISHED_BY + "\n", env=BOT)
+                row["message"].rstrip("\n") + "\n" + TRAILER(), env=BOT)
     remote = "origin" if REPO[0] == WS else ORIGIN
     refs = [f"{c}:refs/heads/main"]
     if row["lane"] in ("batch", "site") and not os.path.exists(path("no_journal")):
@@ -96,6 +104,17 @@ def publish(row, claims=None):
     git("push", "-q", "--atomic", remote, *refs)
     append("published.log", f"{row['lane']} {row['key']} {c}")
     return c
+
+
+def confirmed():
+    """The store's confirmed landings: every lane row the stub landed, every commit it answered merged for."""
+    if os.path.exists(path("not_in_store")): return set()
+    out = {l.split()[2] for l in read("published.log").splitlines() if len(l.split()) == 3 and l.split()[0] in ("batch", "site")}
+    out |= {l.strip() for l in read("answered.log").splitlines() if l.strip()}
+    return out - staged()
+def staged():
+    if os.path.exists(path("not_in_store")): return set()
+    return {l.strip() for l in read("unconfirmed").splitlines() if l.strip()}
 
 
 def mark_returned(lane, key, head):
@@ -179,10 +198,26 @@ def main():
             if ans == "publish":   # (a row still queued lands after the switch went off: the publisher's all the same)
                 print("merged " + publish(row)); return
         if ans.startswith("returned"): mark_returned(lane, key, head)
+        if ans.startswith("merged "): append("answered.log", ans.split()[1])
         if not ans:   # (the real wait blocks up to its timeout: a second here)
             import time; time.sleep(min(float(_t), 1.0))
         print(ans or "timeout")
         return
+    if cmd in ("publisher-landings", "settle", "settle-items") and os.path.exists(path("store_down")):
+        sys.exit("publisher stub: the store cannot be reached")
+    if cmd == "publisher-landings":   # (035 publisher_landings: the store's record, never a GitHub read)
+        asked = sorted({l.strip() for l in sys.stdin.read().splitlines() if l.strip()})
+        append("landings.log", " ".join(asked))
+        if os.path.exists(path("store_028")):
+            print("store 028"); return
+        print("store 035")
+        ok, st = confirmed(), staged()
+        for c in asked:
+            if c in ok: print(c, "confirmed")
+            elif c in st: print(c, "staged")
+        return
+    if cmd in ("settle", "settle-items") and os.path.exists(path("store_028")):
+        sys.exit("publisher stub: a 028 store has no settle_lane_items")
     if cmd in ("settle", "settle-items") and os.path.exists(path("settle_fail")):
         sys.exit("publisher stub: the store cannot be reached")   # (a test's: settle fails)
     if cmd == "settle":   # (the whole row at once: the lanes no longer ask for it)
@@ -193,9 +228,18 @@ def main():
         lane, commit, *paths = a
         pairs = [line.split() for line in sys.stdin.read().splitlines() if line.strip()] if commit == "-" and not paths \
             else [[commit, p] for p in paths]
+        # (as settle_lane_items: a commit the store holds no confirmed credit for answers none, and nothing is settled)
+        ok, answers = confirmed(), {}
         for c, p in pairs:
-            append("settles.log", f"{lane} {c} {p}")
-        print("settled")
+            if c in ok:
+                append("settles.log", f"{lane} {c} {p}")
+                answers[c] = "settled"
+            else:
+                answers.setdefault(c, "none")
+        if commit == "-" and not paths:
+            for c in dict.fromkeys(c for c, _ in pairs): print(c, answers[c])
+        else:
+            print(answers.get(commit, "none"))
         return
     sys.exit(f"publisher stub: unknown command {cmd}")
 

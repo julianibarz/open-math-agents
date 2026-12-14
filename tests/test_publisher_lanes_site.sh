@@ -77,7 +77,7 @@ setup() {   # main: statements/old.lean and statements/s2.lean, long on main; th
   git -C "$fx/seed" push -q "file://$fx/origin.git" main
   git clone -q --filter=blob:none --no-checkout "file://$fx/origin.git" "$fx/ws" 2>/dev/null
   git -C "$fx/ws" checkout -q main
-  mkdir -p "$fx/repo/tools"; cp "$here/tools/site_batch.sh" "$here/tools/batch_lib.sh" "$fx/repo/tools/"
+  mkdir -p "$fx/repo/tools"; cp "$here/tools/site_batch.sh" "$here/tools/batch_lib.sh" "$here/tools/writer_admission.py" "$fx/repo/tools/"
   echo '{"total_count": 0, "incomplete_results": false, "items": []}' > "$fx/search.json"
   echo true > "$MOCK_SITE/live"
   main0=$(git --git-dir="$fx/origin.git" rev-parse main)
@@ -396,33 +396,42 @@ tip=$(git --git-dir="$fx/origin.git" rev-parse main)
 jq -n --arg c "$tip" '[{seq: 1, path: "statements/n1.lean", landedSha: $c}]' > "$MOCK_SITE/owed.json"
 real_python=$(command -v python3); mkdir -p "$fx/shim"; rm -f "$fx/store-calls"
 printf '#!/bin/sh\ncase "$*" in *writer_admission.py*) echo "$*" >> "%s/store-calls";; esac\nexec "%s" "$@"\n' "$fx" "$real_python" > "$fx/shim/python3"; chmod +x "$fx/shim/python3"
-PATH="$fx/shim:$PATH" PUBLISHER_CLI="" OMA_WRITER_PG_URL="${OMA_TEST_028_URL:-postgresql://127.0.0.1:9/oma028}" run --sweep || fail "L11 off sweep: $(tail -5 "$fx/err")"
-[[ ! -e $fx/store-calls && ! -e $PUB/settles.log ]] || fail "L11: the store was asked with the switch never on: $(cat "$fx/store-calls" 2>/dev/null)"
+PATH="$fx/shim:$PATH" PUBLISHER_CLI="" OMA_WRITER_PG_URL="${OMA_TEST_028_URL:-}" run --sweep || fail "L11 off sweep: $(tail -5 "$fx/err")"
+# (round 6: a 028-only store is asked one catalog read for the run (publisher-landings answers "store 028"), nothing else;
+# no secret, nothing at all)
+if [[ -n ${OMA_TEST_028_URL:-} ]]; then
+  [[ $(grep -c . "$fx/store-calls" 2>/dev/null) -le 1 && -z $(grep -v ' publisher-landings$' "$fx/store-calls" 2>/dev/null) ]] ||
+    fail "L11: a 028-only store asked more than its catalog read: $(cat "$fx/store-calls" 2>/dev/null)"
+else
+  [[ ! -e $fx/store-calls ]] || fail "L11: the store was asked with no secret: $(cat "$fx/store-calls" 2>/dev/null)"
+fi
+[[ ! -e $PUB/settles.log ]] || fail "L11: settled with the switch never on"
 [[ $(jq -r 'select(.seq == 1) | .credit' "$MOCK_SITE/credits.log" | tail -1) == ok ]] || fail "L11 off: $(cat "$MOCK_SITE/credits.log")"
 
-# L12 (round 4). The publisher lands the row after the lanes' switch went off (a row still queued): the landing's own
-# tree says off. The run's settle fails (recorded owed); the credit sweep settles it all the same, because the
-# publisher's journal names the landing (9702379 read the switch in the landing's tree, skipped the settle and recorded
-# the site's credit ok: the store's credit stranded). A landing the journal does not name is never settled.
-for journal in yes no; do
-  setup; lanes "$ON"; [[ $journal == no ]] && touch "$PUB/no_journal"
+# L12 (round 4; round 6). The publisher lands the row after the lanes' switch went off (a row still queued: the landing's
+# own tree says off) and the run's settle fails (recorded owed): a row stranded with its store credit open. The credit
+# sweep settles it all the same, because the decision store names the landing the publisher's: its own record, with no
+# journal and no "Published-by" line on the landing (one built before round 5). 7695359 decided by the journal ref and
+# took a landing without the line as a lane's own. A landing the store does not name is credited, never settled.
+for store in yes no; do
+  setup; lanes "$ON"; touch "$PUB/no_journal" "$PUB/no_trailer"; [[ $store == no ]] && touch "$PUB/not_in_store"
   echo "1 statements/n1.lean alice n1-statement" | claim
   echo "switchoff publish" > "$PUB/answers"; touch "$PUB/settle_fail"
-  run || fail "L12 $journal: $(tail -5 "$fx/err")"
+  run || fail "L12 $store: $(tail -5 "$fx/err")"
   rm -f "$PUB/settle_fail"
   tip=$(git --git-dir="$fx/origin.git" rev-parse main)
   [[ $(tail -1 "$PUB/published.log" | awk '{ print $1, $3 }') == "site $tip" && $(reported 1) == "landed $tip" ]] ||
-    fail "L12 $journal: not landed by the publisher: $(reported 1) $(tail -3 "$fx/err")"
-  [[ $(git --git-dir="$fx/origin.git" show "$tip:.github/publisher-lanes") == "off 4102444800" ]] || fail "L12 $journal: the switch is on in the landing's tree"
+    fail "L12 $store: not landed by the publisher: $(reported 1) $(tail -3 "$fx/err")"
+  [[ $(git --git-dir="$fx/origin.git" show "$tip:.github/publisher-lanes") == "off 4102444800" ]] || fail "L12 $store: the switch is on in the landing's tree"
   jq -n --arg c "$tip" '[{seq: 1, path: "statements/n1.lean", landedSha: $c}]' > "$MOCK_SITE/owed.json"
   : > "$MOCK_SITE/credits.log"; : > "$PUB/settles.log"; rm -f "$SITE_OUTBOX" "$SITE_OUTBOX.lock"
-  run --sweep || fail "L12 $journal sweep: $(tail -5 "$fx/err")"
-  if [[ $journal == yes ]]; then
+  run --sweep || fail "L12 $store sweep: $(tail -5 "$fx/err")"
+  if [[ $store == yes ]]; then
     [[ $(cat "$PUB/settles.log") == "site $tip statements/n1.lean" && $(jq -r 'select(.seq == 1) | .credit' "$MOCK_SITE/credits.log" | tail -1) == ok ]] ||
       fail "L12: the sweep did not settle the publisher's landing: $(cat "$PUB/settles.log") / $(cat "$MOCK_SITE/credits.log")"
   else
     [[ ! -s $PUB/settles.log && $(jq -r 'select(.seq == 1) | .credit' "$MOCK_SITE/credits.log" | tail -1) == ok ]] ||
-      fail "L12: a landing the journal does not name: $(cat "$PUB/settles.log") / $(cat "$MOCK_SITE/credits.log")"
+      fail "L12: a landing the store does not name: $(cat "$PUB/settles.log") / $(cat "$MOCK_SITE/credits.log")"
   fi
 done
 
@@ -492,31 +501,32 @@ for mode in "off 4102444800" "use 1000"; do
   [[ $(git --git-dir="$fx/origin.git" log -1 --format=%s "$tip") =~ ^\[site\]\ 1\ files\ \(claim\ c[0-9]+\)$ && $(reported 1) == "landed $tip" ]] || fail "L6 $mode: $(reported 1)"
 done
 
-# L16 (round 5). A landing of the publisher's taken from main's history ("landed earlier": the run that offered it lost
-# its report, or its claim lapsed) by a run that offers nothing itself (the switch now off): its store credit is
+# L16 (round 5; round 6). A landing of the publisher's taken from main's history ("landed earlier": the run that offered
+# it lost its report, or its claim lapsed) by a run that offers nothing itself (the switch now off): its store credit is
 # settled once credited (de36253 settled only when this run used the lanes, LANES_USED, so it stayed open for good).
-# A landing the journal does not name is credited and never settled; one that cannot be read is owed.
-for journal in yes no unreadable; do
-  setup; lanes "$ON"; [[ $journal == no ]] && touch "$PUB/no_journal"
+# Whose landing it is: the decision store's record (no journal here). A landing the store does not name is credited and
+# never settled; with the store not readable it is owed.
+for store in yes no down; do
+  setup; lanes "$ON"; touch "$PUB/no_journal"; [[ $store == no ]] && touch "$PUB/not_in_store"
   echo "1 statements/n1.lean alice n1-statement" | claim
   echo publish > "$PUB/answers"; echo 1 > "$MOCK_SITE/notrecorded"
-  run || fail "L16 $journal: $(tail -5 "$fx/err")"
+  run || fail "L16 $store: $(tail -5 "$fx/err")"
   tip=$(git --git-dir="$fx/origin.git" rev-parse main); CL=$(offers '.key' | tr -d '"')
-  [[ $(tail -1 "$PUB/published.log" | awk '{ print $1, $3 }') == "site $tip" ]] || fail "L16 $journal: not landed by the publisher"
+  [[ $(tail -1 "$PUB/published.log" | awk '{ print $1, $3 }') == "site $tip" ]] || fail "L16 $store: not landed by the publisher"
   rm -f "$MOCK_SITE/notrecorded" "$SITE_OUTBOX" "$SITE_OUTBOX.lock"
-  lanes "off 4102444800"   # (the stub's record of the row gone too: only main and the journal know the landing)
+  mv "$PUB/published.log" "$fx/published.keep"; lanes "off 4102444800"; mv "$fx/published.keep" "$PUB/published.log"   # (the store's record kept)
+  touch "$PUB/no_journal"; [[ $store == no ]] && touch "$PUB/not_in_store"; [[ $store == down ]] && touch "$PUB/store_down"
   echo "1 statements/n1.lean alice n1-statement" | PAST="$CL" claim
   : > "$MOCK_SITE/credits.log"; : > "$MOCK_SITE/verdicts.log"
-  deny=""; [[ $journal == unreadable ]] && { journal_deny "$fx/deny"; deny="$fx/deny:"; }
-  PATH="$deny$PATH" run || fail "L16 $journal run: $(tail -5 "$fx/err")"
-  [[ $journal == unreadable ]] || jq -e "select(.receipt == 1 and .mergeSha == \"$tip\")" "$MOCK_SITE/verdicts.log" > /dev/null || fail "L16 $journal: not credited on the landing: $(cat "$MOCK_SITE/verdicts.log" 2>/dev/null)"
-  case $journal in
+  run || fail "L16 $store run: $(tail -5 "$fx/err")"
+  [[ $store == down ]] || jq -e "select(.receipt == 1 and .mergeSha == \"$tip\")" "$MOCK_SITE/verdicts.log" > /dev/null || fail "L16 $store: not credited on the landing: $(cat "$MOCK_SITE/verdicts.log" 2>/dev/null)"
+  case $store in
     yes) [[ $(cat "$PUB/settles.log" 2>/dev/null) == "site $tip statements/n1.lean" && $(jq -r 'select(.seq == 1) | .credit' "$MOCK_SITE/credits.log" | tail -1) == ok ]] ||
            fail "L16: the publisher's landing taken from history not settled: $(cat "$PUB/settles.log" 2>/dev/null) / $(cat "$MOCK_SITE/credits.log")" ;;
     no) [[ ! -s $PUB/settles.log && $(jq -r 'select(.seq == 1) | .credit' "$MOCK_SITE/credits.log" | tail -1) == ok ]] ||
-          fail "L16: a landing the journal does not name: $(cat "$PUB/settles.log" 2>/dev/null) / $(cat "$MOCK_SITE/credits.log")" ;;
-    unreadable) [[ ! -s $PUB/settles.log && $(jq -r 'select(.seq == 1) | .credit' "$MOCK_SITE/credits.log" | tail -1) == owed ]] ||
-          fail "L16: the journal unreadable: $(cat "$PUB/settles.log" 2>/dev/null) / $(cat "$MOCK_SITE/credits.log")" ;;
+          fail "L16: a landing the store does not name: $(cat "$PUB/settles.log" 2>/dev/null) / $(cat "$MOCK_SITE/credits.log")" ;;
+    down) [[ ! -s $PUB/settles.log && $(jq -r 'select(.seq == 1) | .credit' "$MOCK_SITE/credits.log" | tail -1) == owed ]] ||
+          fail "L16: the store not readable: $(cat "$PUB/settles.log" 2>/dev/null) / $(cat "$MOCK_SITE/credits.log")" ;;
   esac
 done
 
@@ -538,12 +548,12 @@ else
   for v in repo main; do
     rm -rf "$fx/origin.git" "$fx/ws" "$fx/bc"* "$MOCK_SITE"; cp -a "$fx/snap/origin.git" "$fx/snap/ws" "$fx/"; cp -a "$fx/snap/site" "$MOCK_SITE"
     export RC_LOG="$fx/calls.$v"; : > "$RC_LOG"
-    RC=0; PATH="$fx/rc:$PATH" PUBLISHER_CLI="" OMA_WRITER_PG_URL="${OMA_TEST_028_URL:-postgresql://127.0.0.1:9/oma028}" BATCH_PUSH_GAP=0 \
+    RC=0; PATH="$fx/rc:$PATH" PUBLISHER_CLI="" OMA_WRITER_PG_URL="${OMA_TEST_028_URL:-}" BATCH_PUSH_GAP=0 \
       WS="$fx/ws" BC="$fx/bc" LANES=2 bash "$fx/$v/tools/site_batch.sh" > "$fx/out" 2> "$fx/err.$v" || RC=$?
     (( RC == 0 || RC == 6 )) || fail "L17 $v run: $(tail -5 "$fx/err.$v")"
     tip=$(git --git-dir="$fx/origin.git" rev-parse main)
     jq -n --arg c "$tip" '[{seq: 1, path: "statements/n1.lean", landedSha: $c}]' > "$MOCK_SITE/owed.json"; : > "$MOCK_SITE/credits.log"
-    PATH="$fx/rc:$PATH" PUBLISHER_CLI="" OMA_WRITER_PG_URL="${OMA_TEST_028_URL:-postgresql://127.0.0.1:9/oma028}" \
+    PATH="$fx/rc:$PATH" PUBLISHER_CLI="" OMA_WRITER_PG_URL="${OMA_TEST_028_URL:-}" \
       WS="$fx/ws" BC="$fx/bc.sweep" LANES=2 bash "$fx/$v/tools/site_batch.sh" --sweep > "$fx/out" 2> "$fx/err.$v.sweep" || fail "L17 $v sweep: $(tail -5 "$fx/err.$v.sweep")"
     [[ $(jq -r 'select(.seq == 1) | .credit' "$MOCK_SITE/credits.log" | tail -1) == ok ]] || fail "L17 $v: the sweep's credit: $(cat "$MOCK_SITE/credits.log")"
     unset RC_LOG
@@ -551,13 +561,61 @@ else
   grep -q . "$fx/calls.main" || fail "L17: no remote call counted for main's tools (the shim)"
   [[ $(sort "$fx/calls.repo" | uniq -c) == "$(sort "$fx/calls.main" | uniq -c)" ]] ||
     fail "L17: remote calls with both switches off differ from main's: $(sort "$fx/calls.repo" | uniq -c | tr '\n' ' ')vs main $(sort "$fx/calls.main" | uniq -c | tr '\n' ' ')"
-  # (GitHub not answering for anything but main: a lane's own landing is still credited ok by the sweep)
-  jq -n --arg c "$tip" '[{seq: 1, path: "statements/n1.lean", landedSha: $c}]' > "$MOCK_SITE/owed.json"; : > "$MOCK_SITE/credits.log"
-  git --git-dir="$fx/origin.git" update-ref refs/heads/merger-writer-receipts "$tip"
-  journal_deny "$fx/deny"
-  PATH="$fx/deny:$PATH" PUBLISHER_CLI="" WS="$fx/ws" BC="$fx/bc.sweep2" LANES=2 bash "$fx/repo/tools/site_batch.sh" --sweep > "$fx/out" 2> "$fx/err" || fail "L17 deny sweep: $(tail -5 "$fx/err")"
-  [[ $(jq -r 'select(.seq == 1) | .credit' "$MOCK_SITE/credits.log" | tail -1) == ok ]] || fail "L17: a lane's own landing recorded $(cat "$MOCK_SITE/credits.log") with the journal unreadable"
 fi
+
+# L18 (round 6). Confirm lost after the push: the publisher's commit is on main and its confirm() did not run (the store's
+# attempt still staged: publisher-landings says staged, settle-items answers none). The run's settle answers none: the
+# credit is recorded owed, not ok (7695359 took "none" as settled: the site said credited, and the credit confirm()
+# creates later was never settled). The sweep, once the recovery confirmed it, settles it and records it ok.
+setup; lanes "$ON"; touch "$PUB/no_journal"
+echo "1 statements/n1.lean alice n1-statement" | claim
+real_cli=$PUBLISHER_CLI
+cat > "$fx/lost-confirm.sh" <<EOT
+#!/usr/bin/env bash
+out=\$($real_cli "\$@"); rc=\$?
+if [[ \$1 == wait && \$out == "merged "* ]]; then echo "\${out#merged }" >> "$PUB/unconfirmed"; fi
+printf '%s\n' "\$out"; exit \$rc
+EOT
+chmod +x "$fx/lost-confirm.sh"
+echo publish > "$PUB/answers"; : > "$PUB/unconfirmed"
+PUBLISHER_CLI="bash $fx/lost-confirm.sh" run || fail "L18: $(tail -5 "$fx/err")"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+[[ $(reported 1) == "landed $tip" && $(cat "$PUB/unconfirmed") == "$tip" ]] || fail "L18: setup: $(reported 1)"
+[[ ! -s $PUB/settles.log && $(jq -r 'select(.seq == 1) | .credit' "$MOCK_SITE/credits.log" | tail -1) == owed ]] ||
+  fail "L18: settle none taken as settled: $(cat "$PUB/settles.log" 2>/dev/null) / $(cat "$MOCK_SITE/credits.log")"
+[[ $(awk -F'\t' '$5 == 1 { st = $2 } END { print st }' "$SITE_OUTBOX") != settled ]] || fail "L18: the outbox says settled: $(cat "$SITE_OUTBOX")"
+jq -n --arg c "$tip" '[{seq: 1, path: "statements/n1.lean", landedSha: $c}]' > "$MOCK_SITE/owed.json"
+: > "$MOCK_SITE/credits.log"; rm -f "$SITE_OUTBOX" "$SITE_OUTBOX.lock"
+run --sweep || fail "L18 sweep: $(tail -5 "$fx/err")"
+[[ ! -s $PUB/settles.log && $(jq -r 'select(.seq == 1) | .credit' "$MOCK_SITE/credits.log" | tail -1) == owed ]] ||
+  fail "L18: the sweep before the confirm: $(cat "$PUB/settles.log" 2>/dev/null) / $(cat "$MOCK_SITE/credits.log")"
+: > "$PUB/unconfirmed"; : > "$MOCK_SITE/credits.log"   # (the recovery confirmed it)
+run --sweep || fail "L18 sweep 2: $(tail -5 "$fx/err")"
+[[ $(cat "$PUB/settles.log") == "site $tip statements/n1.lean" && $(jq -r 'select(.seq == 1) | .credit' "$MOCK_SITE/credits.log" | tail -1) == ok ]] ||
+  fail "L18: not settled once confirmed: $(cat "$PUB/settles.log") / $(cat "$MOCK_SITE/credits.log")"
+
+# L19 (round 6). A cold credit sweep over many landings of the publisher's (15 owed receipts, each landed in a [site]
+# commit of its own, none carrying the "Published-by" line, no journal): ONE question to the store for all of them, ONE
+# settle call, every one settled and credited ok, and no remote call but the ones the sweep makes for main itself
+# (7695359 fetched the journal again for every older landing, and settled none without the line).
+setup; lanes "off 4102444800"; touch "$PUB/no_journal"
+d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; mkdir -p "$d/c/statements"; : > "$PUB/answered.log"; owed='[]'
+for n in $(seq 1 15); do
+  echo "cold $n" > "$d/c/statements/cold$n.lean"; git -C "$d/c" add -A
+  bot -C "$d/c" commit -qm "[site] 1 files (claim c$n)"$'\n\n'"Receipt: $n statements/cold$n.lean alice"
+  c=$(git -C "$d/c" rev-parse HEAD); echo "$c" >> "$PUB/answered.log"
+  owed=$(jq -c --argjson n "$n" --arg c "$c" '. + [{seq: $n, path: "statements/cold\($n).lean", landedSha: $c}]' <<< "$owed")
+done
+git -C "$d/c" push -q origin main; rm -rf "$d"
+printf '%s\n' "$owed" > "$MOCK_SITE/owed.json"; : > "$MOCK_SITE/credits.log"; : > "$PUB/settles.log"; rm -f "$PUB/landings.log"
+remote_shim "$fx/rc"; export RC_LOG="$fx/calls.cold"; : > "$RC_LOG"
+PATH="$fx/rc:$PATH" run --sweep || fail "L19 sweep: $(tail -5 "$fx/err")"
+unset RC_LOG
+[[ $(grep -c . "$PUB/landings.log" 2>/dev/null) == 1 && $(wc -w < "$PUB/landings.log") == 15 ]] || fail "L19: not one question for the 15 landings: $(cat "$PUB/landings.log" 2>/dev/null)"
+[[ $(grep -c . "$PUB/settles.log") == 15 && $(jq -r '.credit' "$MOCK_SITE/credits.log" | sort | uniq -c | tr -s ' ') == " 15 ok" ]] ||
+  fail "L19: $(grep -c . "$PUB/settles.log") settled, credits $(jq -r '.credit' "$MOCK_SITE/credits.log" | sort | uniq -c | tr '\n' ' ')"
+! grep -qE 'git (ls-remote|fetch-pack|clone|push)' "$fx/calls.cold" && (( $(grep -c 'git fetch' "$fx/calls.cold") <= 1 )) ||
+  fail "L19: remote calls: $(sort "$fx/calls.cold" | uniq -c | tr '\n' ' ')"
 
 if (( FAILS )); then echo "$FAILS failure(s)" >&2; exit 1; fi
 echo "test_publisher_lanes_site: ok"

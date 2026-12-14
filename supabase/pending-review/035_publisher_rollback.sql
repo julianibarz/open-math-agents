@@ -58,6 +58,7 @@ drop function if exists merger_handoff.site_duplicate(bigint);
 drop function if exists merger_handoff.claim_credit_lane(text, uuid, integer, text, merger_handoff.oid);
 drop function if exists merger_handoff.frontier_by_lane(integer);
 drop function if exists merger_handoff.settle_lane_items(text, merger_handoff.oid, text[]);
+drop function if exists merger_handoff.publisher_landings(text[]);
 drop trigger if exists review_decided on merger_handoff.review;
 drop function if exists merger_handoff.review_decided();
 

@@ -184,47 +184,109 @@ awk '/^lane_land_site\(\) \{/ { on = 1 } on && /^      "refused error"\)/ { e = 
   fail "site_batch.sh: an offer whose answer was lost is not kept as the pending row"
 # (and the pending row's recovery takes a row the store never had, "returned missing", as returned: planned again)
 grep -q "'returned missing'" "$here/supabase/pending-review/035_publisher.sql" || fail "035 outcome: an unknown row is not 'returned missing'"
-# the publisher's own line, the same in the lanes and the publisher
+# the publisher's own line, the same in the lanes and the publisher (a hint for people reading main: nothing decides by it)
 [[ $(sed -nE "s/^PUBLISHED_BY = '(.*)'\$/\1/p" "$here/tools/writer_publish.py") == "$PUBLISHED_BY" ]] || fail "PUBLISHED_BY differs between batch_lib.sh and writer_publish.py"
 
-# Round 4: publisher_landing <commit>: the publisher's journal (refs/heads/merger-writer-receipts, its lane receipts'
-# "Landed: <commit>" lines) decides whether a landing is the publisher's, never .github/publisher-lanes: a row it lands
-# after the switch went off carries the switch off in its tree (9702379's publisher_lanes_at skipped its settle).
-# 0 named, 1 not named (or no journal at all), 2 the journal not readable.
-# Round 5: the journal is read only for a commit carrying the publisher's own line ($PUBLISHED_BY): any other commit is
-# 1 from the commit alone, with no remote call at all, even with origin unreachable (de36253 ran ls-remote and
-# fetched the whole journal on every sweep, and an unreachable GitHub turned a lane's own landing into 2); the journal
-# is fetched once per run (PUBLISHER_JOURNAL_DIR), shallow, into a repository of its own (this clone never shallow).
-ctl "off $(( $(date +%s) + 3600 ))"
-printf 'y\n' > "$WS/y"; git -C "$WS" add -A; git -C "$WS" commit -qm "[site] 1 files (claim c1)"$'\n\n'"Receipt: 1 y alice"$'\n'"$PUBLISHED_BY"
-L=$(git -C "$WS" rev-parse HEAD); O=$(git -C "$WS" rev-parse HEAD^)
-git init -q --bare "$fx/jo.git"; git -C "$WS" remote add origin "$fx/jo.git"
-jr() { rm -rf "$fx/jd"; PUBLISHER_JOURNAL=""; PUBLISHER_JOURNAL_DIR="$fx/jd"; }
-jr; publisher_landing "$L"; [[ $? == 1 ]] || fail "publisher_landing: no journal: not 1"
-e=$(git -C "$WS" hash-object -t tree -w --stdin < /dev/null)
-j1=$(git -C "$WS" commit-tree "$e" -m 'Merger writer receipt')
-j2=$(git -C "$WS" commit-tree "$e" -p "$j1" -m "Merger lane receipt"$'\n\n'"Landed: $L")
-git -C "$WS" push -q origin "$j2:refs/heads/merger-writer-receipts"
-jr; publisher_landing "$L" || fail "publisher_landing: a landing the journal names, made with the switch off: not the publisher's"
-publisher_landing "$O"; [[ $? == 1 ]] || fail "publisher_landing: a commit the journal does not name: not 1"
-[[ $(git -C "$WS" rev-parse --is-shallow-repository) == false && ! -e $WS/.git/shallow ]] || fail "publisher_landing: the clone made shallow"
-[[ -d $fx/jd/git ]] || fail "publisher_landing: the journal not read into a repository of its own"
-# (a commit that names itself the publisher's, not in the journal: 1 all the same)
-git -C "$WS" commit -q --allow-empty -m "[batch] 1 files from @x (#9)"$'\n\n'"$PUBLISHED_BY"; F=$(git -C "$WS" rev-parse HEAD)
-publisher_landing "$F"; [[ $? == 1 ]] || fail "publisher_landing: a commit carrying the line, not in the journal: not 1"
-git -C "$WS" remote set-url origin "$fx/nowhere.git"
-publisher_landing "$L" || fail "publisher_landing: the run's copy of the journal not reused"
-jr; publisher_landing "$L"; [[ $? == 2 ]] || fail "publisher_landing: the journal unreadable: not 2"
-# (no line: 1 with origin unreachable, and no git call that reaches a remote)
+# Round 6: publisher_landing / publisher_landings_load: whose landing a commit is, from the decision store's own record
+# (writer_admission.py publisher-landings, 035 publisher_landings: confirmed, or staged and not confirmed yet), asked
+# ONCE for every commit of a sweep, never from GitHub (7695359 read the publisher's journal ref: a stale per-run cache,
+# one fetch per older landing in a cold sweep, and a commit without the "Published-by" line taken as a lane's own).
+# 0 the publisher's, 1 not, 2 the store not readable. No secret, or a 028-only store (one catalog read for the run,
+# PUBLISHER_STORE): nothing more is asked and every commit is a lane's own.
+{
+  echo '#!/usr/bin/env bash'
+  echo "echo \"\$*\" >> '$fx/store-calls'"
+  echo '[[ $1 == publisher-landings ]] || exit 3'
+  echo "[[ -e '$fx/store-down' ]] && exit 1"
+  echo "if [[ -e '$fx/store-028' ]]; then echo 'store 028'; exit 0; fi"
+  echo 'echo "store 035"'
+  echo "while read -r c; do grep -m1 \"^\$c \" '$fx/store-landings' || :; done"
+} > "$fx/store.sh"
+chmod +x "$fx/store.sh"
 mkdir -p "$fx/gitlog"; real_git=$(command -v git)
 printf '#!/bin/sh\necho "$*" >> "%s/gitlog/calls"\nexec "%s" "$@"\n' "$fx" "$real_git" > "$fx/gitlog/git"; chmod +x "$fx/gitlog/git"
-jr; : > "$fx/gitlog/calls"
-PATH="$fx/gitlog:$PATH" publisher_landing "$O"; rc=$?
-[[ $rc == 1 ]] || fail "publisher_landing: a commit without the line, origin unreachable: $rc, not 1"
-! grep -qE '(^| )(fetch|ls-remote|remote|clone|push)( |$)' "$fx/gitlog/calls" || fail "publisher_landing: a remote call for a commit without the line: $(cat "$fx/gitlog/calls")"
-[[ ! -e $fx/jd ]] || fail "publisher_landing: the journal's copy made for a commit without the line"
-git -C "$WS" remote remove origin; PUBLISHER_JOURNAL=""; unset PUBLISHER_JOURNAL_DIR
+C1=$(printf '1%.0s' {1..40}); C2=$(printf '2%.0s' {1..40}); C3=$(printf '3%.0s' {1..40}); C4=$(printf '4%.0s' {1..40})
+printf '%s confirmed\n%s staged\n' "$C1" "$C2" > "$fx/store-landings"
+pl_reset() { PUB_LANDING=(); unset PUB_LANDING_FILE_READ PUBLISHER_STORE PUBLISHER_LANDINGS_FILE; rm -f "$fx/store-calls" "$fx/store-028" "$fx/store-down" "$fx/landings-file"; : > "$fx/gitlog/calls"; }
+pl() { publisher_landing "$1"; echo $?; }
+# (one call for every commit of the sweep, then answered from the run's copy: confirmed and staged are the publisher's,
+# a commit the store does not name is not, whatever its message says)
+pl_reset
+(
+  export PUBLISHER_CLI="bash $fx/store.sh"; export PATH="$fx/gitlog:$PATH"
+  publisher_landings_load "$C1" "$C2" "$C3" || echo "load failed"
+  echo "$(pl "$C1") $(pl "$C2") $(pl "$C3") $(pl "$C1")"
+) > "$fx/pl.out"
+[[ $(cat "$fx/pl.out") == "0 0 1 0" ]] || fail "publisher_landing from the store: $(cat "$fx/pl.out")"
+[[ $(grep -c . "$fx/store-calls") == 1 ]] || fail "publisher_landings_load: not one call for the sweep: $(cat "$fx/store-calls")"
+[[ ! -s $fx/gitlog/calls ]] || fail "publisher_landing: a git call: $(cat "$fx/gitlog/calls")"
+# (the store's answers kept in PUBLISHER_LANDINGS_FILE: a child of the sweep (a new process) asks nothing again)
+pl_reset
+(
+  export PUBLISHER_CLI="bash $fx/store.sh" PUBLISHER_LANDINGS_FILE="$fx/landings-file"
+  publisher_landings_load "$C1" "$C3"
+  bash -c "source '$here/tools/batch_lib.sh'; WS='$WS'; publisher_landing $C1; a=\$?; publisher_landing $C3; echo \$a \$? \$PUBLISHER_STORE"
+) > "$fx/pl.out"
+[[ $(cat "$fx/pl.out") == "0 1 035" && $(grep -c . "$fx/store-calls") == 1 ]] || fail "a child of the sweep: $(cat "$fx/pl.out") / $(cat "$fx/store-calls")"
+# (no secret: nothing asked, a lane's own; a 028-only store: one call for the run, its children included, then nothing;
+# the store down: 2, and asked again next time)
+pl_reset
+( unset PUBLISHER_CLI OMA_WRITER_PG_URL; echo "$(pl "$C1") $(pl "$C2")" ) > "$fx/pl.out"
+[[ $(cat "$fx/pl.out") == "1 1" && ! -e $fx/store-calls ]] || fail "no secret: $(cat "$fx/pl.out") / $(cat "$fx/store-calls" 2>/dev/null)"
+pl_reset; touch "$fx/store-028"
+( export PUBLISHER_CLI="bash $fx/store.sh"; publisher_landing "$C1"; a=$?; publisher_landing "$C2"; echo "$a $? $PUBLISHER_STORE"; bash -c "source '$here/tools/batch_lib.sh'; publisher_landing $C4; echo \$?" ) > "$fx/pl.out"
+[[ $(tr '\n' ' ' < "$fx/pl.out") == "1 1 028 1 " && $(grep -c . "$fx/store-calls") == 1 ]] || fail "a 028-only store: $(cat "$fx/pl.out") / $(cat "$fx/store-calls")"
+pl_reset; touch "$fx/store-down"
+( export PUBLISHER_CLI="bash $fx/store.sh"; publisher_landings_load "$C1" "$C3"; a=$?; b=$(pl "$C1"); rm -f "$fx/store-down"; echo "$a $b $(pl "$C1") $(pl "$C3")" ) > "$fx/pl.out"
+[[ $(cat "$fx/pl.out") == "2 2 0 1" ]] || fail "the store down: $(cat "$fx/pl.out")"
+pl_reset
+# settle_answers_ok: settled and partial settle the named files; none (the landing not confirmed yet) does not
+[[ $(printf '%s settled\n%s none\n%s partial\n' "$C1" "$C2" "$C3" | settle_answers_ok | tr '\n' ' ') == "$C1 $C3 " ]] || fail "settle_answers_ok"
+# (no sweep reads GitHub for it any more, nor decides by the switch)
+! grep -q 'merger-writer-receipts\|publisher_journal\|PUBLISHER_JOURNAL' "$here/tools/batch_lib.sh" "$here/tools/batch_pr.sh" "$here/tools/site_batch.sh" ||
+  fail "a sweep still reads the publisher's journal"
 ! grep -q 'publisher_lanes_at' "$here/tools/batch_pr.sh" "$here/tools/site_batch.sh" || fail "a sweep still decides by the switch"
+
+# Round 6: the outbox's replay settles a credited row only when the store answers settled (or partial): "none" (the
+# landing staged, its confirm() not run yet: no credit to settle yet) keeps it credited, so the next replay settles it.
+{
+  echo '#!/usr/bin/env bash'
+  echo '[[ $1 == settle-items ]] || exit 3'
+  echo "while read -r c p; do echo \"\$c \$(cat '$fx/settle-answer')\"; done | sort -u"
+} > "$fx/settle.sh"
+chmod +x "$fx/settle.sh"
+rm -f "$SITE_OUTBOX"; : > "$fx/site"
+printf '%s\n' "41 $E1 statements/a.lean" | outbox_put credited c41 "$K1" "$M"
+echo none > "$fx/settle-answer"
+PUBLISHER_CLI="bash $fx/settle.sh" outbox_replay 1
+[[ $(outbox_latest | awk -F'\t' '$3 == "c41" { print $2 }') == credited ]] || fail "outbox replay: settle none taken as settled: $(outbox_latest)"
+echo settled > "$fx/settle-answer"
+PUBLISHER_CLI="bash $fx/settle.sh" outbox_replay 1
+[[ -z $(outbox_latest | awk -F'\t' '$3 == "c41"') ]] || fail "outbox replay: settled not recorded: $(outbox_latest)"
+
+# Round 6: the push path's guard is any undecided offer of the receipt, this claim's too (an earlier run of the same
+# claim: a SITE_SPLIT=land rerun); and a rerun of a claim takes its earlier run's undecided row as its pending row,
+# waited for before the switch is read (7695359: neither, so the rerun pushed files the publisher could still land).
+rm -f "$SITE_OUTBOX"
+printf '%s\n' "51 $E1 statements/a.lean" "52 $E2 proofs/a.lean" | outbox_put offered c50 "$K1" -
+[[ $(declare -F outbox_offered_any > /dev/null && outbox_offered_any "$E1") == "c50 $K1" && -z $(outbox_offered_elsewhere c50 "$E1") ]] ||
+  fail "outbox_offered_any: not this claim's own offer"
+[[ -z $(declare -F outbox_offered_any > /dev/null && outbox_offered_any "$E3") ]] || fail "outbox_offered_any: a receipt never offered"
+grep -qF 'o=$(outbox_offered_any "${ENTRY[$i]:-}")' "$here/tools/site_batch.sh" || fail "site_batch.sh: the push path does not guard this claim's own offers"
+eval "$(awk '/^lane_restore_pending\(\) \{/ { on = 1 } on { print } on && /^}/ { exit }' "$here/tools/site_batch.sh")"
+if declare -F lane_restore_pending > /dev/null; then
+  r=$(
+    log() { :; }; CLAIM=c50; N=3; SEQ=(51 52 53); ENTRY=("$E1" "$E2" "$E3"); LANDED_AT=(); LANE_PEND_KEY=""; LANE_PEND_IDX=""; LANES_USED=0
+    lane_restore_pending; echo "$LANE_PEND_KEY|$LANE_PEND_IDX|$LANES_USED"
+    CLAIM=c51; LANE_PEND_KEY=""; LANE_PEND_IDX=""; lane_restore_pending; echo "$LANE_PEND_KEY|$LANE_PEND_IDX"
+  )
+  [[ $r == "$K1|0 1|1"$'\n'"|" ]] || fail "lane_restore_pending: $r"
+else
+  fail "site_batch.sh: no lane_restore_pending"
+fi
+awk '/^land_accepted\(\) \{/ { on = 1 } on && /^  lane_restore_pending$/ { r = NR } on && /lane_pending_site \|\| lpr/ { p = NR; exit } END { exit !(r && p && r < p) }' "$here/tools/site_batch.sh" ||
+  fail "site_batch.sh: land_accepted does not restore the claim's pending row before its landing"
+rm -f "$SITE_OUTBOX"
 
 # Round 3: the site claim size is decided at every claim (tools/batch_pr.sh site_pass), not latched when the workflow
 # starts: batch-pr.yml no longer reads .github/publisher-lanes itself, and hands both sizes to the loop.

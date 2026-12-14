@@ -122,7 +122,7 @@ EOF
   git -C "$fx/ws" sparse-checkout set tools data reductions statements
   git -C "$fx/ws" checkout -q main
   mkdir -p "$fx/repo/.github" "$fx/repo/tools"
-  cp "$here/tools/batch_pr.sh" "$here/tools/batch_lib.sh" "$here/tools/gh_get.sh" "$fx/repo/tools/"
+  cp "$here/tools/batch_pr.sh" "$here/tools/batch_lib.sh" "$here/tools/gh_get.sh" "$here/tools/writer_admission.py" "$fx/repo/tools/"
 }
 run() { WS="$fx/ws" BC="$fx/bc" LANES=2 bash "$fx/repo/tools/batch_pr.sh" 7 > "$fx/out" 2> "$fx/err"; }
 export PUB="$fx/pub" PUB_ORIGIN="$fx/origin.git" PUBLISHER_CLI="python3 -I $here/tests/publisher_stub.py" LANE_WAIT_SLICE=1
@@ -284,8 +284,10 @@ tip=$(git --git-dir="$fx/origin.git" rev-parse main)
    $(git --git-dir="$fx/origin.git" rev-parse "$tip^2") == "$head" && ! -s $PUB/published.log.lane ]] || fail "P10: not pushed by the batch itself: $(tail -3 "$fx/err")"
 grep -q "#7: the lanes' switch went off: not offered again" "$fx/err" || fail "P10: not logged"
 
-# P11 (round 3). The sweeps with the lanes' switch never on, the store's secret set (a 028-only store, OMA_TEST_028_URL,
-# when the test has one) and no PUBLISHER_CLI: the store is never asked (7107831 asked it because the secret was set).
+# P11 (round 3; round 6). The sweeps with the lanes' switch never on, no PUBLISHER_CLI, and the store's secret set to a
+# 028-only store (OMA_TEST_028_URL, when the test has one; else no secret at all): nothing but the one catalog read of
+# the run (writer_admission.py publisher-landings answers "store 028") is ever asked of the store, and nothing is
+# settled; with no secret, nothing at all (7107831 asked it because the secret was set).
 setup; lanes "off 4102444800"
 BATCH_PUSH_GAP=0 run || fail "P11: the batch: $(tail -5 "$fx/err")"
 real_python=$(command -v python3)
@@ -294,7 +296,7 @@ case "$*" in *writer_admission.py*) echo "$*" >> "%s/store-calls";; esac
 exec "%s" "$@"
 ' "$fx" "$real_python" > "$fx/shim/python3"
 chmod +x "$fx/shim/python3"; rm -f "$fx/store-calls"
-sweep() { PATH="$fx/shim:$PATH" PUBLISHER_CLI="" OMA_WRITER_PG_URL="${OMA_TEST_028_URL:-postgresql://127.0.0.1:9/oma028}" \
+sweep() { PATH="$fx/shim:$PATH" PUBLISHER_CLI="" OMA_WRITER_PG_URL="${OMA_TEST_028_URL:-}" \
   ROOT="$fx/repo" WS="$fx/ws" BC="$fx/bc.sweep" LANES=2 bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out" 2> "$fx/err"; }
 # (its credit all paid: the "paid" marker, as a run whose held credit later went through writes it)
 git --git-dir="$fx/origin.git" update-ref refs/tags/batch-credit/paid/7 "$(git --git-dir="$fx/origin.git" rev-parse main)"
@@ -302,41 +304,102 @@ sweep || fail "P11: sweep: $(tail -5 "$fx/err")"
 git --git-dir="$fx/origin.git" for-each-ref --format='delete %(refname)' refs/tags/batch-credit/ | git --git-dir="$fx/origin.git" update-ref --stdin
 sweep || fail "P11: credit-only sweep: $(tail -5 "$fx/err")"
 grep -q "credit sent again" "$fx/out" || fail "P11: the credit-only run did not run: $(tail -5 "$fx/err")"
-[[ ! -e $fx/store-calls ]] || fail "P11: the store was asked with the switch off: $(cat "$fx/store-calls")"
-! grep -q 'could not be settled' "$fx/err" || fail "P11: a settle was tried"
+if [[ -n ${OMA_TEST_028_URL:-} ]]; then
+  # (one catalog read per sweep, its CREDIT_ONLY child included: two sweeps, two reads, nothing else)
+  [[ $(grep -c . "$fx/store-calls" 2>/dev/null) -le 2 && -z $(grep -v ' publisher-landings$' "$fx/store-calls" 2>/dev/null) ]] ||
+    fail "P11: a 028-only store asked more than its catalog read: $(cat "$fx/store-calls" 2>/dev/null) $(tail -3 "$fx/err")"
+else
+  [[ ! -e $fx/store-calls ]] || fail "P11: the store was asked with no secret: $(cat "$fx/store-calls")"
+fi
+! grep -q 'could not be settled\|not settled' "$fx/err" || fail "P11: a settle was tried"
 
-# P12 (round 4). The publisher lands the row after the lanes' switch went off (a row still queued): the landing's own
-# tree says off. The run's settle fails; the sweeps settle it all the same, because the publisher's journal names the
-# landing (9702379 read the switch in the landing's tree, skipped the settle and stranded the store's credit). A landing
-# the journal does not name (no_journal) is never settled by a sweep.
-for journal in yes no; do
-  setup; lanes "$ON"; [[ $journal == no ]] && touch "$PUB/no_journal"
+# P12 (round 4; round 6). The publisher lands the row after the lanes' switch went off (a row still queued; the landing's
+# own tree says off) and the run's settle fails: rows stranded with their store credit open. The sweeps settle them all
+# the same, because the decision store names the landing the publisher's (its own record: no journal, no "Published-by"
+# line needed: the landing here carries neither, as one built before round 5). 7695359 decided by the journal ref (a
+# stale cache, a cold sweep's many fetches) and took a landing without the line as a lane's own. A landing the store
+# does not name (not_in_store) is never settled by a sweep.
+for store in yes no; do
+  setup; lanes "$ON"; touch "$PUB/no_journal" "$PUB/no_trailer"; [[ $store == no ]] && touch "$PUB/not_in_store"
   echo "switchoff publish" > "$PUB/answers"; touch "$PUB/settle_fail"
-  run || fail "P12 $journal: $(tail -5 "$fx/err")"
+  run || fail "P12 $store: $(tail -5 "$fx/err")"
   rm -f "$PUB/settle_fail"
   tip=$(git --git-dir="$fx/origin.git" rev-parse main)
-  [[ $(tail -1 "$PUB/published.log" | awk '{ print $1, $3 }') == "batch $tip" ]] || fail "P12 $journal: not landed by the publisher: $(tail -3 "$fx/err")"
-  [[ $(git --git-dir="$fx/origin.git" show "$tip:.github/publisher-lanes") == "off 4102444800" ]] || fail "P12 $journal: the switch is on in the landing's tree"
-  : > "$PUB/settles.log"
+  [[ $(tail -1 "$PUB/published.log" | awk '{ print $1, $3 }') == "batch $tip" ]] || fail "P12 $store: not landed by the publisher: $(tail -3 "$fx/err")"
+  [[ $(git --git-dir="$fx/origin.git" show "$tip:.github/publisher-lanes") == "off 4102444800" ]] || fail "P12 $store: the switch is on in the landing's tree"
+  ! git --git-dir="$fx/origin.git" log -1 --format=%B "$tip" | grep -q '^Published-by:' || fail "P12 $store: the landing carries the line"
+  : > "$PUB/settles.log"; rm -f "$PUB/landings.log"
   git --git-dir="$fx/origin.git" update-ref refs/tags/batch-credit/paid/7 "$tip"
-  ROOT="$fx/repo" WS="$fx/ws" BC="$fx/bc.sweep" LANES=2 bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out" 2> "$fx/err" || fail "P12 $journal: sweep: $(tail -5 "$fx/err")"
-  if [[ $journal == yes ]]; then
+  ROOT="$fx/repo" WS="$fx/ws" BC="$fx/bc.sweep" LANES=2 bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out" 2> "$fx/err" || fail "P12 $store: sweep: $(tail -5 "$fx/err")"
+  [[ $(grep -c . "$PUB/landings.log" 2>/dev/null) == 1 ]] || fail "P12 $store: not one question to the store: $(cat "$PUB/landings.log" 2>/dev/null)"
+  if [[ $store == yes ]]; then
     [[ $(sort "$PUB/settles.log" | tr '\n' '|') == "batch $tip proofs/new.lean|batch $tip proofs/s2.lean|batch $tip statements/new.lean|" ]] ||
       fail "P12: the paid batch's landing not settled by the sweep: $(cat "$PUB/settles.log") $(tail -3 "$fx/err")"
   else
-    [[ ! -s $PUB/settles.log ]] || fail "P12: a landing the journal does not name was settled: $(cat "$PUB/settles.log")"
+    [[ ! -s $PUB/settles.log ]] || fail "P12: a landing the store does not name was settled: $(cat "$PUB/settles.log")"
   fi
   git --git-dir="$fx/origin.git" for-each-ref --format='delete %(refname)' refs/tags/batch-credit/ | git --git-dir="$fx/origin.git" update-ref --stdin
-  : > "$PUB/settles.log"
-  ROOT="$fx/repo" WS="$fx/ws" BC="$fx/bc.sweep" LANES=2 bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out" 2> "$fx/err" || fail "P12 $journal: credit-only sweep: $(tail -5 "$fx/err")"
-  grep -q "credit sent again" "$fx/out" || fail "P12 $journal: the credit-only run did not run: $(tail -5 "$fx/err")"
-  if [[ $journal == yes ]]; then
+  : > "$PUB/settles.log"; rm -f "$PUB/landings.log"
+  ROOT="$fx/repo" WS="$fx/ws" BC="$fx/bc.sweep" LANES=2 bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out" 2> "$fx/err" || fail "P12 $store: credit-only sweep: $(tail -5 "$fx/err")"
+  grep -q "credit sent again" "$fx/out" || fail "P12 $store: the credit-only run did not run: $(tail -5 "$fx/err")"
+  # (the sweep asked once for the window; its CREDIT_ONLY child read that answer: no second question)
+  [[ $(grep -c . "$PUB/landings.log" 2>/dev/null) == 1 ]] || fail "P12 $store: the child asked again: $(cat "$PUB/landings.log" 2>/dev/null)"
+  if [[ $store == yes ]]; then
     # (proofs/new.lean is held: its statement is new; the files credited now are settled)
     [[ $(sort "$PUB/settles.log" | tr '\n' '|') == "batch $tip proofs/s2.lean|batch $tip statements/new.lean|" ]] || fail "P12: the credit-only run did not settle: $(cat "$PUB/settles.log") $(tail -3 "$fx/err")"
   else
-    [[ ! -s $PUB/settles.log ]] || fail "P12: the credit-only run settled a landing the journal does not name"
+    [[ ! -s $PUB/settles.log ]] || fail "P12: the credit-only run settled a landing the store does not name"
   fi
 done
+
+# P14 (round 6). Confirm lost after the push: the publisher's push landed and its confirm() did not run (the store's
+# attempt still staged: publisher-landings answers staged, settle-items none). The run's settle and the paid sweep's
+# settle answer none: not settled, logged, and the paid marker keeps the sweep coming back; once the recovery confirms,
+# the next sweep settles it. 7695359 took "none" as done.
+setup; lanes "$ON"; touch "$PUB/no_journal"
+echo "publish" > "$PUB/answers"
+: > "$PUB/unconfirmed"
+# (the stub's publish, then its confirm lost: the commit listed staged before the lane settles)
+real_cli=$PUBLISHER_CLI
+cat > "$fx/lost-confirm.sh" <<EOT
+#!/usr/bin/env bash
+out=\$($real_cli "\$@"); rc=\$?
+if [[ \$1 == wait && \$out == "merged "* ]]; then echo "\${out#merged }" >> "$PUB/unconfirmed"; fi
+printf '%s\n' "\$out"; exit \$rc
+EOT
+chmod +x "$fx/lost-confirm.sh"
+PUBLISHER_CLI="bash $fx/lost-confirm.sh" run || fail "P14: $(tail -5 "$fx/err")"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+[[ $(cat "$PUB/unconfirmed") == "$tip" && ! -s $PUB/settles.log ]] || fail "P14: setup: $(cat "$PUB/unconfirmed") / $(cat "$PUB/settles.log" 2>/dev/null)"
+grep -q "#7: the store's credit of its files is not settled" "$fx/err" || fail "P14: the run took settle none as settled: $(grep '#7' "$fx/err" | tail -3)"
+git --git-dir="$fx/origin.git" update-ref refs/tags/batch-credit/paid/7 "$tip"
+ROOT="$fx/repo" WS="$fx/ws" BC="$fx/bc.sweep" LANES=2 bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out" 2> "$fx/err" || fail "P14: sweep: $(tail -5 "$fx/err")"
+[[ ! -s $PUB/settles.log ]] && grep -q "paid batch landed in ${tip:0:12} is not settled" "$fx/err" || fail "P14: the staged landing: $(cat "$PUB/settles.log") $(tail -3 "$fx/err")"
+: > "$PUB/unconfirmed"   # (the recovery confirmed it)
+ROOT="$fx/repo" WS="$fx/ws" BC="$fx/bc.sweep" LANES=2 bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out" 2> "$fx/err" || fail "P14: sweep 2: $(tail -5 "$fx/err")"
+[[ $(sort "$PUB/settles.log" | tr '\n' '|') == "batch $tip proofs/new.lean|batch $tip proofs/s2.lean|batch $tip statements/new.lean|" ]] ||
+  fail "P14: not settled once confirmed: $(cat "$PUB/settles.log") $(tail -3 "$fx/err")"
+
+# P15 (round 6). A cold sweep over many landings of the publisher's (12 paid [batch] landings in the window, none
+# carrying the "Published-by" line, no journal): ONE question to the store for all of them, ONE settle call, every one
+# settled, and no remote call but main's own (the fetch of main and the markers' ls-remote). 7695359 fetched the journal
+# again for every older landing (and never settled one without the line).
+setup; lanes "off 4102444800"
+d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; mkdir -p "$d/c/proofs"; : > "$PUB/answered.log"
+for n in $(seq 21 32); do
+  echo "proof $n" > "$d/c/proofs/cold$n.lean"; git -C "$d/c" add -A
+  git -C "$d/c" commit -qm "[batch] 1 files from @carol (#$n)"
+  git -C "$d/c" rev-parse HEAD >> "$PUB/answered.log"   # (the store's record: these are the publisher's)
+done
+git -C "$d/c" push -q origin main; rm -rf "$d"
+for n in $(seq 21 32); do git --git-dir="$fx/origin.git" update-ref "refs/tags/batch-credit/paid/$n" "$(git --git-dir="$fx/origin.git" rev-parse main)"; done
+remote_shim "$fx/rc"; export RC_LOG="$fx/calls.cold"; : > "$RC_LOG"; : > "$PUB/settles.log"; rm -f "$PUB/landings.log"
+PATH="$fx/rc:$PATH" ROOT="$fx/repo" WS="$fx/ws" BC="$fx/bc.sweep" LANES=2 bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out" 2> "$fx/err" || fail "P15: sweep: $(tail -5 "$fx/err")"
+unset RC_LOG
+[[ $(grep -c . "$PUB/landings.log" 2>/dev/null) == 1 && $(wc -w < "$PUB/landings.log") == 12 ]] || fail "P15: not one question for the 12 landings: $(cat "$PUB/landings.log" 2>/dev/null)"
+[[ $(cut -d' ' -f3 "$PUB/settles.log" | sort | tr '\n' ' ') == "$(for n in $(seq 21 32); do echo "proofs/cold$n.lean"; done | sort | tr '\n' ' ')" ]] ||
+  fail "P15: not every landing settled: $(cat "$PUB/settles.log")"
+[[ $(sort "$fx/calls.cold" | uniq -c | tr -s ' ' | tr '\n' '|') == " 1 git fetch| 1 git ls-remote|" ]] || fail "P15: remote calls: $(sort "$fx/calls.cold" | uniq -c | tr '\n' ' ')"
 
 # P13 (round 5). Both switches off (.github/publisher-lanes off, no .github/merger-publisher) and no publisher history
 # (no journal, no landing of the publisher's): the ordinary sweeps make exactly the remote calls main's tools make, git
@@ -359,7 +422,7 @@ else
     rm -rf "$fx/origin.git" "$fx/ws" "$fx/bc.sweep"*; cp -a "$fx/snap/origin.git" "$fx/snap/ws" "$fx/"
     export RC_LOG="$fx/calls.$v"; : > "$RC_LOG"
     for pass in paid credit-only; do
-      PATH="$fx/rc:$PATH" PUBLISHER_CLI="" OMA_WRITER_PG_URL="${OMA_TEST_028_URL:-postgresql://127.0.0.1:9/oma028}" \
+      PATH="$fx/rc:$PATH" PUBLISHER_CLI="" OMA_WRITER_PG_URL="${OMA_TEST_028_URL:-}" \
         ROOT="$fx/$v" WS="$fx/ws" BC="$fx/bc.sweep" LANES=2 bash "$fx/$v/tools/batch_pr.sh" --sweep > "$fx/out.$v.$pass" 2> "$fx/err.$v.$pass" ||
         fail "P13 $v $pass: $(tail -5 "$fx/err.$v.$pass")"
       git --git-dir="$fx/origin.git" for-each-ref --format='delete %(refname)' refs/tags/batch-credit/ | git --git-dir="$fx/origin.git" update-ref --stdin

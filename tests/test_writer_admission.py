@@ -126,6 +126,14 @@ class AdmissionTest(Fixture):
             with self.assertRaisesRegex(ValueError, 'invalid dedicated writer CA file'):
                 database_environment()
 
+    @unittest.skipUnless(HANDOFF_DB, 'requires isolated Postgres fixture')
+    def test_a_store_without_035_names_no_landing_after_one_catalog_read(self):
+        # Round 6: on a 028-only store (or with 035 applied) the first question reads the catalog; on 028 the answer is
+        # "store 028" and nothing else is asked (the lanes then keep it for their run: no further call).
+        out = subprocess.run([sys.executable, '-I', str(ROOT / 'tools/writer_admission.py'), 'publisher-landings'],
+                             input=oid(0x97) + '\n', capture_output=True, text=True, check=True).stdout.split('\n')[0]
+        self.assertEqual(out, 'store 035' if has_035() else 'store 028')
+
     @unittest.skipUnless(os.environ.get('OMA_TEST_HANDOFF_DB') == '1', 'requires isolated Postgres fixture')
     def test_committed_request_survives_lost_acknowledgement(self):
         sql = "select count(*) from merger_handoff.review where pr = 19;"
@@ -636,6 +644,48 @@ class PublisherStoreTest(Fixture):
         sql("UPDATE merger_handoff.credit SET acknowledged_at = NULL, created_at = now() - interval '73 hours';")
         sql('UPDATE merger_handoff.publisher_limits SET credit_stop = 1;')
         self.assertEqual(offer(dict(self.request(), filing_at=filing_time('2026-12-13T10:00:00Z'))), 'acknowledged')
+
+    def test_the_store_names_the_publishers_landings_staged_and_confirmed(self):
+        # Round 6: the durable record that a commit on main is the sole publisher's [batch]/[site] landing is the store
+        # (publisher_landings), not a GitHub read. A landing pushed while its confirm() was lost (the attempt still
+        # staged) is the publisher's too, and its settle answers none (no credit yet: the lane keeps it owed), until
+        # confirm() runs; then settled. A lane's own commit, a PR-lane merge, any other commit: not named.
+        sql('UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 0;')
+        self.open_admission()
+        ids = []
+        for n, lane in enumerate(('batch', 'site')):
+            key = '61' if lane == 'batch' else 'c61'
+            request = dict(files=[dict(path=f'proofs/l{n}.lean', blob=oid(0x80 + n), mode='new')],
+                           checked_base=self.base, **({'parents': [oid(0x90)]} if lane == 'batch' else {}))
+            self.assertEqual(offer(lane_request(lane, key, oid(0x90 + n), '2026-12-13T10:00:00Z', request)),
+                             'acknowledged')
+            ids.append(self.stored(lane, key)['id'])
+        self.assertEqual(offer(dict(self.request(), filing_at=filing_time('2026-12-13T10:00:00Z'))), 'acknowledged')
+        pr_id = self.stored('pr', '19')['id']
+        batch_merge, site_merge, pr_merge, other = oid(0x97), oid(0x98), oid(0x96), oid(0x95)
+
+        def landings(*commits):
+            out = subprocess.run([sys.executable, '-I', str(ROOT / 'tools/writer_admission.py'), 'publisher-landings'],
+                                 input=''.join(c + '\n' for c in commits), capture_output=True, text=True, check=True)
+            return out.stdout.strip().splitlines()
+
+        self.assertEqual(landings(batch_merge, site_merge, other), ['store 035'])
+        self.assertEqual(self.stage_gap((pr_id, self.head, pr_merge), (ids[0], oid(0x90), batch_merge),
+                                        (ids[1], oid(0x91), site_merge)), 't')
+        # (pushed, confirm() lost: staged)
+        self.assertEqual(landings(batch_merge, site_merge, pr_merge, other),
+                         ['store 035', f'{batch_merge} staged', f'{site_merge} staged'])
+        self.assertEqual(self.cli('settle-items', 'site', site_merge, 'proofs/l1.lean'), 'none')
+        self.assertEqual(sql(f"SELECT merger_handoff.confirm('{site_merge}', '{oid(0xb)}');"), 't')
+        self.assertEqual(landings(other, site_merge, batch_merge, pr_merge),
+                         ['store 035', f'{batch_merge} confirmed', f'{site_merge} confirmed'])
+        self.assertEqual(self.cli('settle-items', 'site', site_merge, 'proofs/l1.lean'), 'settled')
+        self.assertEqual(self.cli('settle-items', 'batch', batch_merge, 'proofs/l0.lean'), 'settled')
+        self.assertEqual(landings(), ['store 035'])
+        # (the CLI refuses anything but commit ids, before asking the store)
+        bad = subprocess.run([sys.executable, '-I', str(ROOT / 'tools/writer_admission.py'), 'publisher-landings'],
+                             input="x'; drop table merger_handoff.review; --\n", capture_output=True, text=True)
+        self.assertNotEqual(bad.returncode, 0)
 
     def test_a_return_reason_names_a_file_of_any_accepted_length(self):
         # Round 4: the store accepts any path the lanes may offer (no length cap: 028's path check), so a returned reason

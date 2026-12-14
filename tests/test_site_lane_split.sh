@@ -1085,6 +1085,25 @@ case_rerun() {
   (( RC == 0 )) && [[ $(main_now) == "$m" && $(reported 51) == "landed $m" && $(reported 52) == "landed $m" ]] || fail "rerun: rc $RC, $(reported 51) / $(reported 52), main $(main_now) (was $m)"
   [[ $(jq -r .seq "$MOCK_SITE/credits.log" 2>/dev/null | sort | tr '\n' ' ') == "51 52 " ]] || fail "rerun: credit $(cat "$MOCK_SITE/credits.log" 2>/dev/null)"
 }
+# 16c (round 6). The rerun finds this claim's landing on main (split_landed_here: REASON "") and the decision store names
+# that commit the publisher's (here the stub's record of it): the store's credit of both files is settled before their
+# credit is recorded ok. 7695359 settled only rows taken as "landed earlier", so a split land job's own landing through
+# the publisher stayed open for good (the rollback of 035 refused, credit_stop filling).
+case_rerun_publisher() {
+  local m pub="$fx/pub"
+  forged ""; echo 20 > "$MOCK_SITE/report503"; run_land; rm -f "$MOCK_SITE/report503"
+  m=$(main_now); only_landed rerun_publisher proofs/s2.lean p-s2 statements/f1.lean f1
+  rm -rf "$pub"; mkdir -p "$pub"; echo "$m" > "$pub/answered.log"
+  rm -f "$MOCK_SITE/credits.log"
+  PUB="$pub" PUB_ORIGIN="$fx/origin.git" PUBLISHER_CLI="python3 -I $here/tests/publisher_stub.py" run_land
+  (( RC == 0 )) && [[ $(main_now) == "$m" && $(reported 51) == "landed $m" && $(reported 52) == "landed $m" ]] ||
+    fail "rerun_publisher: rc $RC, $(reported 51) / $(reported 52) $(tail -3 "$fx/err.land")"
+  [[ $(sort "$pub/settles.log" 2>/dev/null | tr '\n' '|') == "site $m proofs/s2.lean|site $m statements/f1.lean|" ]] ||
+    fail "rerun_publisher: the store's credit not settled: $(cat "$pub/settles.log" 2>/dev/null)"
+  [[ $(jq -r '"\(.seq) \(.credit)"' "$MOCK_SITE/credits.log" 2>/dev/null | sort | tr '\n' ' ') == "51 ok 52 ok " ]] ||
+    fail "rerun_publisher: credit $(cat "$MOCK_SITE/credits.log" 2>/dev/null)"
+  rm -rf "$pub"
+}
 # (the same with the site's detail: site_final checks the landing on main (path, bytes, a claim that held it) and reports
 # both landed at once, their credit owed; nothing deferred)
 case_rerun_detail() {
@@ -1294,7 +1313,13 @@ case_earlylanded() {
 }
 CASES=(case_basic case_gone_credit case_bytes case_cap45 case_dup case_alien case_shorttry case_week case_boxn case_runs case_art
   case_noremote case_worknotime case_rerun case_partial case_release case_claimlink case_presend case_refused case_heldback
-  case_sibling case_lostanswers case_rerun_detail case_verify case_earlylanded)
+  case_sibling case_lostanswers case_rerun_detail case_verify case_earlylanded case_rerun_publisher)
+# (SPLIT_CASES: only these cases, and no mutation checks: a quick run of one case)
+if [[ -n ${SPLIT_CASES:-} ]]; then
+  for c in $SPLIT_CASES; do "$c"; done
+  (( FAILS == 0 )) || { echo "$FAILS failures" >&2; exit 1; }
+  echo "site lane split: the cases asked for passed ($SPLIT_CASES)"; exit 0
+fi
 for c in "${CASES[@]}"; do "$c"; done
 
 # 18. Mutation checks: each guard below, broken in a copy of the tools (TOOLS), makes its case fail.

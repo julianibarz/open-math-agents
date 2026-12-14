@@ -34,6 +34,8 @@
 --   offer of its key; admission is capped at 15 min (admit_window_seconds <= 900); release_fenced holds >= 310 s.
 -- * credit.merge is no longer unique: one aggregated [site] commit settles many site claims. stage()
 --   still requires a distinct merge per member for the pr and batch lanes.
+-- * Round 6 (phaseb-integrated): publisher_landings(commits): which commits are the sole publisher's batch/site
+--   landings (confirmed, or staged and not yet confirmed), the lanes' sweeps' record of ownership.
 -- * Round 4 (phaseb-integrated): a returned reason may name a file of any length the store accepts (review_file's
 --   path has no cap; 9702379 capped the stem at 200 and return_lane raised for a longer one).
 -- * Round 3 (phaseb-integrated): the 3-argument review_state never compares a PR row of unknown filing time
@@ -658,6 +660,25 @@ begin
     where c.merge = landed_in and c.acknowledged_at is null;
     return case when matched = 0 then 'none' when open_rows = 0 then 'settled' else 'partial' end;
 end;
+$$;
+
+-- Round 6: the durable record that a commit on main is the sole publisher's [batch] or [site] landing is this store, not a
+-- GitHub read (7695359 read the publisher's journal ref, cached per run; a stale cache, a cold sweep and pre-trailer
+-- landings each lost settlements). publisher_landings(commits): every one of these commits that a batch or site row
+-- landed in, with its state: 'confirmed' (confirm() ran: the row's credit names it, settle_lane_items settles it) or
+-- 'staged' (the merge of a batch or site member of the staged attempt: pushed perhaps, and confirm() not run yet, so
+-- settle_lane_items answers 'none' until it has: the lanes keep that credit owed). Any other commit is not returned. The
+-- lanes ask once per sweep for every commit they are about to credit (tools/batch_lib.sh publisher_landings_load).
+create or replace function merger_handoff.publisher_landings(commits text[])
+returns table (landing text, state text) language sql stable set search_path = merger_handoff, pg_catalog as $$
+    select distinct c.merge::text, 'confirmed'
+    from credit c join review r on r.id = c.review_id and r.lane in ('batch', 'site')
+    where c.merge = any(commits)
+    union
+    select distinct m.merge, 'staged'
+    from attempt a cross join lateral jsonb_to_recordset(a.members) m(id bigint, merge text)
+    join review r on r.id = m.id and r.lane in ('batch', 'site')
+    where m.merge = any(commits);
 $$;
 
 create or replace function merger_handoff.release_fenced(owner_tip merger_handoff.oid, journal_tip merger_handoff.oid)

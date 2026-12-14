@@ -550,6 +550,78 @@ class LaneRecheck(fixture.PublisherTest):
             self.assertEqual(body[-1], writer.PUBLISHED_BY, body)
             self.assertEqual(body.count(writer.PUBLISHED_BY), 1, body)
 
+    def test_a_push_whose_confirm_is_lost_keeps_the_barrier_up_and_the_store_names_its_landings(self):
+        # Round 6. (1) _publish_chain raises the ordinary writers' barrier (writer-block-main) before its stage and lifts
+        # it only once nothing is staged: a publisher killed after its push left only its main lock, released by its
+        # death, so with the switch off an ordinary writer could push before any recovery (7695359: no barrier). (2) The
+        # store itself names the landings of that push (publisher_landings) while confirm() is lost: staged, settle
+        # answers none (the lanes keep that credit owed); after the recovery confirms, confirmed and settled.
+        publisher = self.start()
+        self.offer_batch(96, {'proofs/r96.lean': PROOF})
+        self.offer_site('c96', {'statements/r96s.lean': 'theorem s : True := trivial\n'}, seq=96)
+        block = self.root / 'writer-block-main'
+        real = publisher.transport
+        seen = []
+
+        def push_then_die(*args):
+            seen.append(block.exists())
+            real(*args)
+            raise KeyboardInterrupt  # (the process killed right after its push: confirm() never runs)
+
+        publisher.transport = push_then_die
+        with self.assertRaises(KeyboardInterrupt):
+            self.turn(publisher)
+        self.assertEqual(seen, [True])  # (up before the push)
+        plan = writer.current_plan()
+        self.assertIsNotNone(plan)
+        self.assertTrue(block.exists())  # (still staged: the barrier stays for the recovery)
+        lanes = {m['merge'] for m in plan['members']}
+        self.assertEqual(len(lanes), 2)
+        self.assertEqual(writer_admission.publisher_landings(sorted(lanes) + ['0' * 40]),
+                         ('035', {m: 'staged' for m in lanes}))
+        for merge in lanes:
+            for lane in ('batch', 'site'):
+                self.assertEqual(writer_admission.settle_items(lane, merge, ['proofs/r96.lean', 'statements/r96s.lean']),
+                                 'none')
+        # (a lane's own commit, main before the push: never named)
+        self.assertEqual(writer_admission.publisher_landings([plan['main_before']]), ('035', {}))
+        publisher.transport = real
+        publisher.step()   # (the recovery: the push is on main, confirmed)
+        self.assertIsNone(writer.current_plan())
+        self.assertEqual(writer_admission.publisher_landings(sorted(lanes)), ('035', {m: 'confirmed' for m in lanes}))
+        answers = {writer_admission.settle_items(lane, merge, ['proofs/r96.lean', 'statements/r96s.lean'])
+                   for merge in lanes for lane in ('batch', 'site')}
+        self.assertEqual(answers, {'settled', 'none'})  # (each commit settles in its own lane only)
+        self.assertEqual(sql('SELECT count(*) FROM merger_handoff.credit c JOIN merger_handoff.review r '
+                             "ON r.id = c.review_id WHERE r.lane <> 'pr' AND c.acknowledged_at IS NULL"), '0')
+        publisher.step()
+        self.assertFalse(block.exists())  # (nothing staged, the switch on: lifted)
+
+    def test_a_turn_that_lands_leaves_no_barrier_and_a_switch_off_mid_turn_keeps_it(self):
+        # Round 6: a turn that stages, pushes and confirms lifts its barrier itself; one whose switch went off while it
+        # pushed leaves it up for drain() (which lifts it once everything is given back).
+        publisher = self.start()
+        self.offer_batch(97, {'proofs/r97.lean': PROOF})
+        before, after = self.turn(publisher)
+        self.assertNotEqual(after, before)
+        self.assertFalse((self.root / 'writer-block-main').exists())
+        self.git('fetch', '-q', 'origin', writer.MAIN)
+        self.offer_batch(98, {'proofs/r98.lean': PROOF})
+        real = publisher.transport
+        control = self.root / 'base/.github/merger-publisher'
+
+        def push_then_switch_off(*args):
+            real(*args)
+            control.unlink()
+
+        publisher.transport = push_then_switch_off
+        publisher.not_before = 0
+        before, after = self.turn(publisher)
+        self.assertNotEqual(after, before)
+        self.assertTrue((self.root / 'writer-block-main').exists())
+        self.assertIsNone(publisher.step())   # (drained)
+        self.assertFalse((self.root / 'writer-block-main').exists())
+
     def test_unknown_filing_time_rows_are_given_back_not_published(self):
         # Round 4: a 028-era PR row (filing_known false) closes its path to real-time offers while undecided (035
         # offer), and 9702379 kept publishing it in its to_timestamp(pr) place. The sole publisher gives it back to

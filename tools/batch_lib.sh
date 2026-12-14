@@ -992,65 +992,65 @@ publisher_lanes_on() {
   read -r mode exp _ <<< "$line"
   [[ $mode == use && $exp =~ ^[0-9]{1,12}$ ]] && (( 10#$exp > $(date +%s) ))
 }
-# publisher_landing <commit>: whether the sole publisher landed that commit, from its own durable record, never from a
-# switch. 0: the publisher's (its credit is in the decision store: settle it); 1: not the publisher's (a lane's own push:
-# nothing to settle, and nothing asks the store: a 028-only store has no settle_lane_items); 2: that could not be read
-# (the caller does not decide: no settle, and the site's credit is not recorded credited, so a later sweep decides).
-# Two records, both written by the publisher: (1) every [batch]/[site] commit it builds carries the line
-# "$PUBLISHED_BY" (tools/writer_publish.py lane_commit); (2) its journal (refs/heads/merger-writer-receipts, pushed
-# atomically with main) names each of them ("Landed: <commit>", tools/group_receipt.py write_lane_receipt). A commit
-# without that line is never the publisher's: 1 from the commit alone (on main, so already in this clone), with no
-# remote call, so with both switches off and no publisher history the ordinary sweeps make exactly main's calls (round
-# 5: de36253 ran ls-remote, and fetched the whole journal, in every sweep and CREDIT_ONLY child, and an unreachable
-# GitHub turned a lane's own landing back to owed). A commit with the line is believed only when the journal names it
-# (the line is a prefilter: a pull request's message could carry it). .github/publisher-lanes says nothing durable: the
-# publisher lands rows still queued after the switch went off, and that landing carries the switch off in its tree.
-# The journal is read at most once per run (PUBLISHER_JOURNAL_DIR, exported: the CREDIT_ONLY children of a sweep share
-# the parent's copy; default $BC.journal), into a bare repository of its own (never this clone: a shallow fetch there
-# would make it a shallow repository), shallow: only its commits since a day before the oldest landing asked about
-# (a receipt is written when its landing is pushed, after the landing commit was made), deepened when an older one is.
+# Whose landing a commit on main is (round 6): the decision store's own record, never a GitHub read, never the switch.
+# The store holds every [batch]/[site] row the sole publisher lands with the commit it landed in (035
+# merger_handoff.publisher_landings: "confirmed" once confirm() ran, "staged" while the attempt that pushed it is not
+# confirmed yet). So a sweep asks the store, in ONE call for every commit it is about to credit (publisher_landings_load),
+# which of them are the publisher's; their store credit is settled before the site's credit state is written, and an
+# answer "none" from settle-items (staged, not confirmed yet) means not settled: the credit stays owed. 7695359 read the
+# publisher's journal ref on GitHub instead (a per-run cache that went stale, one fetch per older landing in a cold sweep,
+# and a missing "Published-by" line taken as "not the publisher's": each lost settlements).
+# The store is asked only when its secret is there (OMA_WRITER_PG_URL; PUBLISHER_CLI in tests) AND it has 035: the first
+# call of a run reads the catalog too (one cheap query) and "store 028" is kept for the run (PUBLISHER_STORE, exported:
+# a sweep's CREDIT_ONLY children share it), so with no secret, or a 028-only store, nothing more is ever asked and every
+# commit is a lane's own (main's behaviour). Answers are kept for the run too (PUB_LANDING, and PUBLISHER_LANDINGS_FILE,
+# exported by a sweep for its children): a commit on main is staged before its push, so "not the publisher's" never
+# turns into "the publisher's" later. A store that cannot be read: 2 for those commits (nothing settled, the site's
+# credit recorded owed, so a later sweep decides). The "Published-by" line the publisher still writes is a hint for
+# people reading main; nothing here decides by it.
 PUBLISHED_BY="Published-by: oma-sole-publisher"
-PUBLISHER_JOURNAL=""
-publisher_journal_read() {  # <cutoff epoch>: $PUBLISHER_JOURNAL/landed holds every landing the journal names since then
-  local d=$PUBLISHER_JOURNAL cut=$1 have url out since a=()
-  [[ -d $d/git ]] || git init -q --bare "$d/git" 2>/dev/null || return 1
-  if [[ -f $d/none ]]; then return 0; fi
-  have=$(cat "$d/since" 2>/dev/null) || have=""
-  [[ $have =~ ^[0-9]+$ ]] && (( have <= cut )) && [[ -f $d/landed ]] && return 0
-  url=$(git -C "$WS" remote get-url origin 2>/dev/null) || return 1
-  [[ -n ${GH_TOKEN:-} ]] && a=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)")
-  if [[ ! -f $d/landed ]]; then
-    out=$(timeout 60 git "${a[@]}" -C "$d/git" ls-remote --refs "$url" refs/heads/merger-writer-receipts 2>/dev/null) || return 1
-    if [[ -z $out ]]; then : > "$d/landed" && touch "$d/none"; return; fi
+declare -gA PUB_LANDING=()
+publisher_store_secret() { [[ -n ${PUBLISHER_CLI:-} || -n ${OMA_WRITER_PG_URL:-} ]]; }
+publisher_landings_load() {  # <commit>...: 0 every one's answer known (PUB_LANDING: 0 the publisher's, 1 not); 2 not readable
+  local c out first st; local -a ask=()
+  if [[ -z ${PUB_LANDING_FILE_READ:-} && -n ${PUBLISHER_LANDINGS_FILE:-} && -s $PUBLISHER_LANDINGS_FILE ]]; then
+    while read -r c st; do [[ $c =~ ^[0-9a-f]{40}$ && $st =~ ^[01]$ ]] && PUB_LANDING[$c]=$st; done < "$PUBLISHER_LANDINGS_FILE"
   fi
-  since=$(date -u -d "@$cut" +%Y-%m-%dT%H:%M:%SZ) || return 1
-  if ! out=$(timeout 300 git "${a[@]}" -C "$d/git" fetch -q --no-tags --no-write-fetch-head --shallow-since="$since" "$url" \
-       "+refs/heads/merger-writer-receipts:refs/journal" 2>&1); then
-    # (every journal commit older than the cutoff: none can name the landing; its tip alone, so the ref is read)
-    grep -q 'no commits selected' <<< "$out" || return 1
-    timeout 300 git "${a[@]}" -C "$d/git" fetch -q --no-tags --no-write-fetch-head --depth=1 "$url" \
-      "+refs/heads/merger-writer-receipts:refs/journal" 2>/dev/null || return 1
+  PUB_LANDING_FILE_READ=1
+  for c; do [[ $c =~ ^[0-9a-f]{40}$ && -z ${PUB_LANDING[$c]:-} ]] && ask+=("$c"); done
+  (( ${#ask[@]} )) || return 0
+  if [[ -z ${PUBLISHER_STORE:-} ]] && ! publisher_store_secret; then export PUBLISHER_STORE=none; fi
+  # (down: a sweep whose one question failed tells its CREDIT_ONLY children so: they ask nothing, and decide nothing)
+  [[ ${PUBLISHER_STORE:-} != down ]] || return 2
+  if [[ ${PUBLISHER_STORE:-} == none || ${PUBLISHER_STORE:-} == 028 ]]; then
+    for c in "${ask[@]}"; do PUB_LANDING[$c]=1; done
+    return 0
   fi
-  git -C "$d/git" log --first-parent --format=%B refs/journal 2>/dev/null |
-    sed -nE 's/^Landed: ([0-9a-f]{40})$/\1/p' | sort -u > "$d/landed.new" || return 1
-  (( PIPESTATUS[0] == 0 )) || return 1
-  mv -f "$d/landed.new" "$d/landed" && printf '%s\n' "$cut" > "$d/since"
+  out=$(printf '%s\n' "${ask[@]}" | sort -u | lane_cli publisher-landings 2>/dev/null) || return 2
+  first=$(head -1 <<< "$out")
+  case $first in
+    "store 028") export PUBLISHER_STORE=028; for c in "${ask[@]}"; do PUB_LANDING[$c]=1; done ;;
+    "store 035") export PUBLISHER_STORE=035
+      for c in "${ask[@]}"; do PUB_LANDING[$c]=1; done
+      while read -r c st; do [[ $c =~ ^[0-9a-f]{40}$ && $st =~ ^(confirmed|staged)$ ]] && PUB_LANDING[$c]=0; done < <(tail -n +2 <<< "$out") ;;
+    *) return 2 ;;
+  esac
+  if [[ -n ${PUBLISHER_LANDINGS_FILE:-} ]]; then
+    for c in "${ask[@]}"; do printf '%s %s\n' "$c" "${PUB_LANDING[$c]}"; done >> "$PUBLISHER_LANDINGS_FILE" 2>/dev/null || :
+  fi
+  return 0
 }
+# publisher_landing <commit>: 0 the publisher's (its store credit is settled by the lane that credits it), 1 not (a lane's
+# own push: nothing asks the store), 2 not readable now (the caller decides nothing: no settle, the credit stays owed)
 publisher_landing() {
-  local c=${1:-} t
+  local c=${1:-}
   [[ $c =~ ^[0-9a-f]{40}$ ]] || return 1
-  # (the commit itself first: on main, so in this clone; no lazy fetch of anything)
-  t=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" log -1 --format=%ct "$c" 2>/dev/null) && [[ $t =~ ^[0-9]+$ ]] || return 2
-  GIT_NO_LAZY_FETCH=1 git -C "$WS" log -1 --format=%B "$c" 2>/dev/null | grep -qxF -- "$PUBLISHED_BY" || return 1
-  if [[ -z $PUBLISHER_JOURNAL ]]; then
-    PUBLISHER_JOURNAL=${PUBLISHER_JOURNAL_DIR:-${BC:-${TMPDIR:-/tmp}/oma}.journal}
-    export PUBLISHER_JOURNAL_DIR=$PUBLISHER_JOURNAL
-  fi
-  mkdir -p "$PUBLISHER_JOURNAL" 2>/dev/null || return 2
-  publisher_journal_read "$(( t > 86400 ? t - 86400 : 0 ))" || return 2
-  grep -qxF -- "$c" "$PUBLISHER_JOURNAL/landed" && return 0
-  return 1
+  [[ -n ${PUB_LANDING[$c]:-} ]] || publisher_landings_load "$c" || return 2
+  return "${PUB_LANDING[$c]:-2}"
 }
+# settle_answers_ok: stdin, settle-items' "<commit> <answer>" lines; stdout the commits whose answer is settled or partial
+# (the named files are settled then). "none" (the row not confirmed yet: staged only) or no answer is not settled.
+settle_answers_ok() { awk '$1 ~ /^[0-9a-f]{40}$/ && ($2 == "settled" || $2 == "partial") { print $1 }'; }
 # The decision store's CLI (tools/writer_admission.py, track A: offer-lane and wait), or PUBLISHER_CLI (a command, for
 # tests). Its stderr goes to the lane's log.
 lane_cli() {
@@ -1154,6 +1154,13 @@ outbox_offered_elsewhere() {
   [[ -n $2 && $2 != - ]] || return 0
   outbox_latest | awk -F'\t' -v c="$1" -v e="$2" '$6 == e && $3 != c && $2 == "offered" { print $3, $4; exit }'
 }
+# outbox_offered_any <entry>: the claim and key under which this receipt is offered and not decided yet, by ANY claim of
+# this runner, this one included (an earlier run of the same claim: a SITE_SPLIT=land rerun); nothing when none. The
+# push path's guard: a receipt the publisher may still land is never pushed by a lane.
+outbox_offered_any() {
+  [[ -n $1 && $1 != - ]] || return 0
+  outbox_latest | awk -F'\t' -v e="$1" '$6 == e && $2 == "offered" { print $3, $4; exit }'
+}
 # outbox_replay [<wait seconds>]: the rows of earlier runs settled. Offered and undecided: their decision read from the
 # store (wait, a second each); merged and not acknowledged by the site: the landing reported again under its claim
 # (queue_api, the caller's: tools/site_batch.sh), acknowledged -> reported, refused for that claim -> handed. Offered rows
@@ -1219,7 +1226,9 @@ outbox_replay() {
   while read -r c; do
     mapfile -t settle < <(outbox_latest | awk -F'\t' -v c="$c" '$2 == "credited" && $8 == c { print $7 }' | sort -u)
     (( ${#settle[@]} )) || continue
-    lane_cli settle-items site "$c" "${settle[@]}" > /dev/null 2>&1 || continue   # (not reachable: the next replay)
+    # (not reachable, or "none": the row not confirmed yet, so there is no credit to settle yet: the next replay)
+    ans=$(for p in "${settle[@]}"; do printf '%s %s\n' "$c" "$p"; done | lane_cli settle-items site - 2>/dev/null) || continue
+    [[ -n $(settle_answers_ok <<< "$ans") ]] || continue
     outbox_latest | awk -F'\t' -v c="$c" '$2 == "credited" && $8 == c { print $3 "\t" $4 "\t" $5 " " $6 " " $7 }' |
       while IFS=$'\t' read -r cl key rest; do printf '%s\n' "$rest" | outbox_put settled "$cl" "$key" "$c"; done
   done < <(outbox_latest | awk -F'\t' '$2 == "credited" && $8 ~ /^[0-9a-f]{40}$/ && !s[$8]++ { print $8 }')

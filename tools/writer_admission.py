@@ -12,6 +12,10 @@ Migration 035 (supabase/pending-review/035_publisher.sql) adds the publication l
       a batch or site lane has credited these landed files (by the commit they landed in, and their paths; with -, one
       "<commit> <path>" per line on stdin): the store's credit of each row is acknowledged once every one of its files
       is settled (settle_lane_items). Prints settled, partial or none (per commit with -: "<commit> <answer>")
+  publisher-landings
+      commits on stdin, one per line: which are the sole publisher's batch/site landings, from the store itself
+      (035 publisher_landings). Prints "store 028" when the store has no 035 (nothing more is asked), else "store 035"
+      then "<commit> confirmed|staged" for each landing (staged: pushed perhaps, confirm() not run yet)
   inspect, state, snapshot, restore, preflight, verify-teardown as before.
 """
 from contextlib import contextmanager
@@ -349,6 +353,33 @@ def settle_items(lane, commit, paths):
     return answer
 
 
+def publisher_landings(commits):
+    """('035', {commit: state}) for the commits the store says are batch/site landings, or ('028', {}) when the store has
+    no 035 (one cheap catalog read; nothing else is asked then)."""
+    commits = sorted(set(commits))
+    if len(commits) > 100000 or not all(isinstance(c, str) and OID.fullmatch(c) for c in commits):
+        raise ValueError('invalid commits')
+    with persistent():
+        has = store("SELECT to_regprocedure('merger_handoff.publisher_landings(text[])') IS NOT NULL;")
+        if has not in ('t', 'f'):
+            raise RuntimeError('invalid durable answer')
+        if has == 'f':
+            return '028', {}
+        found = {}
+        for start in range(0, len(commits), 5000):
+            chunk = commits[start:start + 5000]
+            answer = store("SELECT landing || ' ' || state FROM merger_handoff.publisher_landings(ARRAY["
+                           + ','.join(f"'{c}'" for c in chunk) + "]::text[]);")
+            for line in answer.splitlines():
+                commit, _, state = line.partition(' ')
+                if commit not in chunk or state not in ('confirmed', 'staged'):
+                    raise RuntimeError('invalid durable answer')
+                # (confirmed wins: a commit is staged only until confirm() ran)
+                if found.get(commit) != 'confirmed':
+                    found[commit] = state
+    return '035', found
+
+
 def review_state(pr, head, path=None):
     if type(pr) is not int or not 0 < pr < 2**31 or not OID.fullmatch(head):
         raise ValueError('invalid review identity')
@@ -513,6 +544,12 @@ def main(args):
                     print(merge, settle_items(lane, merge, items))
             return
         print(settle_items(lane, commit, paths))
+        return
+    if action == 'publisher-landings' and not arguments:
+        version, found = publisher_landings([line.strip() for line in sys.stdin.read().splitlines() if line.strip()])
+        print(f'store {version}')
+        for commit in sorted(found):
+            print(commit, found[commit])
         return
     if action == 'wait':
         lane, ref_key, head, timeout = arguments
