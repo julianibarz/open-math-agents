@@ -802,14 +802,14 @@ lint_live_retry() {
     [[ -z $keep ]] || cp -- lint-file.tmp "base/$FPATH" || ok=0
   fi
   if (( ok )); then
-    lint_main_live=1; lint_base_ready=1
+    lint_main_live=1; lint_base_ready=1; lint_props=1
     trusted_lint; return
   fi
   lint_keep_turn
   if (( fetched )); then
     echo "lint: live main $lint_main fetched but its checkout or the file restore failed in this slot: no verdict, retried later" >&2
   else
-    echo "lint failed on a tree that is not live main's, and GitHub read failed or timed out for live main: no verdict, retried later" >&2
+    echo "lint ran on a tree that is not live main's, and GitHub read failed or timed out for live main: no verdict, retried later" >&2
   fi
   exit 1
 }
@@ -830,7 +830,7 @@ if [ "$VERDICT" = "accepted" ]; then
   # main moves every few seconds (merges): lint against its latest statements, reductions and catalogue, so a proof of a
   # problem whose statement was merged minutes ago is not refused for a missing statement
   # lint_main_live: the lint tree is live main's (set once its checkout is complete); only then may lint reject
-  lint_base_ready=0; lint_main=""; lint_main_live=0; lint_live_main=1
+  lint_base_ready=0; lint_props=0; lint_main=""; lint_main_live=0; lint_live_main=1
   # The files API fallback can also have the current main on disk.
   # Use only an exact, successful live advertisement and a local commit.
   # A previous merge ref's first parent alone cannot authorize reuse.
@@ -878,9 +878,9 @@ tick lintprep
   if [ "$VERDICT" != accepted ]; then :
   elif ! trusted_lint && ! lint_live_retry; then
     VERDICT=rejected; REASON="lint (trusted re-check): $(python3 -I -c 'import json,os;print("; ".join(json.load(open(os.environ.get("RELINT","/tmp/relint.json")))["errors"]))')"
-  elif [[ -z ${lint_main:-} ]] && ! lint_live_retry; then
-    # Every main read failed, so the pass above was on the slot's own tree (any age): it counts only after the same
-    # live re-check (a failure rejects; live main unreadable: no verdict, retried later with its file turn kept).
+  elif (( ! (lint_base_ready && lint_props) )) && ! lint_live_retry; then
+    # No complete main tree was checked out (every main read failed, or its checkout failed), so the pass above was on
+    # the slot's own or a partial tree: it counts only after the same live re-check (a failure rejects; live main unreadable: no verdict, retried later with its file turn kept).
     VERDICT=rejected; REASON="lint (trusted re-check): $(python3 -I -c 'import json,os;print("; ".join(json.load(open(os.environ.get("RELINT","/tmp/relint.json")))["errors"]))')"
   elif [[ $MODE == new ]] && ! grandfathered && filed_before_prerequisite accepted; then
     # Opened before its statement or reduction was merged, pushed again after (#143154): checked here, at its merge turn.
