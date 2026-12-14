@@ -23,6 +23,10 @@ for a in "\$@"; do case \$a in fetch|ls-remote|push) printf '%s\n' "\$*" >> "$fi
 if [[ -e $fixture/push429 && " \$* " == *" push "* ]]; then
   echo "error: RPC failed; HTTP 429 curl 22 The requested URL returned error: 429" >&2; exit 1
 fi
+if [[ -e $fixture/head-fetch-fails-once && " \$* " == *" fetch "*" refs/pull/11/head "* ]]; then
+  rm -f "$fixture/head-fetch-fails-once"
+  echo "fatal: unable to access: The requested URL returned error: 502" >&2; exit 128
+fi
 exec "$real_git" "\$@"
 EOF
 chmod +x "$fixture/bin/git"
@@ -56,13 +60,23 @@ run() {  # $1 spacing (1 or empty), $2 the pull request's head on GitHub now (""
   git clone -q "file://$fixture/origin.git" "$fixture/work_1/base"
   : > "$fixture/work_1/merger_out.txt"; : > "$fixture/transport"
   [[ -z ${OMA_TEST_BLOCK:-} ]] || : > "$fixture/work_1/writer-block-main"
+  local -a pool_env=()
+  if [[ -n ${OMA_TEST_POOL:-} ]]; then
+    # A group-fetch slot (main's .github/merger-group-fetch) after the writer-receipt start, with the checked file in
+    # the slot and in base/ (verdict_one.sh copies checked.lean there): pool_checked_addition would accept it.
+    printf 'use 16 %s\n' "$(( $(date +%s) + 3600 ))" > "$fixture/work_1/base/.github/merger-group-fetch"
+    printf 'use %s\n' "$(( $(date +%s) - 60 ))" > "$fixture/work_1/base/.github/merger-writer-receipts"
+    git -C "$fixture/seed" show pr11:proofs/p11.lean > "$fixture/work_1/checked.lean"
+    cp "$fixture/work_1/checked.lean" "$fixture/work_1/base/proofs/p11.lean"
+    pool_env=(OMA_ORDER_MODE=use OMA_WRITER_READY=yes)
+  fi
   # the review wrote the checked blob into its slot; the head commit is not here
   blob=$(git -C "$fixture/seed" show pr11:proofs/p11.lean | git -C "$fixture/work_1/base" hash-object -w --stdin)
   ! git -C "$fixture/work_1/base" cat-file -e "$head^{commit}" 2>/dev/null || fail "head already local"
   now=$(date +%s)
   echo "$((now - 400))" > "$fixture/clock"; echo "$((now - 400)) $((now - 390))" > "$fixture/clock.ordinary"
   local rc=0
-  ( cd "$fixture/work_1" && env PATH="$fixture/bin:$PATH" GITHUB_WORKSPACE="$fixture/work_1" ${1:+OMA_WRITER_SPACING=1} \
+  ( cd "$fixture/work_1" && env PATH="$fixture/bin:$PATH" "${pool_env[@]}" GITHUB_WORKSPACE="$fixture/work_1" ${1:+OMA_WRITER_SPACING=1} \
       MERGER_EARLY_MIN_GROUP=1 OMA_WRITER_CLOCK="$fixture/clock" OMA_INTAKE_BLOB="$blob" \
       OMA_INTAKE_FLAG="$fixture/work_1/intake-head.flag" REPO=o/r PR=11 HEAD_SHA=$head \
       FPATH=proofs/p11.lean MODE=new TITLE=p11 timeout 120 bash "$here/tools/git_merge.sh" > "$fixture/out" 2> "$fixture/gm.log" ) || rc=$?
@@ -115,5 +129,20 @@ rc=$(run "" "$head")
 grep -q "ls-remote origin refs/pull/11/head" "$fixture/transport" || fail "the review did not check its head"
 rc=$(run "" "$moved")
 [[ $rc != 0 ]] && grep -q "head moved" "$fixture/gm.log" || fail "a moved head was not refused by the review"
+
+# 4. Group-fetch slot, new proofs/ file, deferred head; the leader's fetch of the head fails once, so it hands the
+# request back alone. ensure_head must fetch the head and read its blob (merge alone), not pool it: a pooled request cannot merge
+# alone (exit 3, "checked addition needs a confirmed group"), and the retry would defer the same way until the intake
+# record expires.
+touch "$fixture/head-fetch-fails-once"
+rc=$(OMA_TEST_POOL=1 run 1 "$head")
+[[ ! -e $fixture/head-fetch-fails-once ]] || fail "pool case: the leader did not fetch the head (exit $rc)"
+! grep -q "checked addition needs" "$fixture/gm.log" || fail "deferred head was pooled in ensure_head (exit $rc)"
+(( $(grep -c "fetch -q --no-tags --depth 1 origin refs/pull/11/head" "$fixture/transport") >= 2 )) || fail "ensure_head did not fetch the head (exit $rc)"
+[[ $rc == 0 ]] || fail "pool case: not merged alone (exit $rc)"
+[[ $(git --git-dir="$fixture/origin.git" show main:proofs/p11.lean) == "theorem t11 : True := trivial" ]] || fail "pool case: wrong file merged"
+[[ $(git --git-dir="$fixture/origin.git" rev-parse main^2) == "$head" ]] || fail "pool case: head is not the second parent"
+[[ ! -e $fixture/work_1/intake-head.flag ]] || fail "pool case: a merged request was flagged"
+! ls -A "$Q/req" 2>/dev/null | grep -q . || fail "pool case: spool files left: $(ls -A "$Q/req")"
 
 echo "test_git_merge_intake: ok"
