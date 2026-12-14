@@ -98,8 +98,20 @@ intake_bucket_take() {  # a review was started: one token
   (( INTAKE_TOKENS < 1000 )) || INTAKE_TOKENS=$(( INTAKE_TOKENS - 1000 ))
 }
 
-intake_refresh_every() {  # seconds between the dispatcher's reads of main: 60 while the switch is on (else 120)
-  if intake_mode "$ROOT" >/dev/null; then printf '60\n'; else printf '120\n'; fi
+intake_refresh_every() {  # $1 now: seconds between the dispatcher's reads of main, printed and kept in INTAKE_REFRESH_EVERY
+  # 60 while the switch is on and a review could take a queued row now (intake_capacity), else 120 as with the switch
+  # off: with every slot busy, not ready or held back by backoff or the bucket, a review this pass would start from no
+  # fresher main, so a stall costs no extra fetches. Called in the dispatcher's shell (merger_loop.sh): the bucket is
+  # refilled (and a new rate noted) here, once, so intake_capacity's own look at it in its subshell changes nothing.
+  local now=${1:-} cap=0
+  [[ $now =~ ^[1-9][0-9]{9}$ ]] || now=$(date -u +%s)
+  INTAKE_REFRESH_EVERY=120
+  if intake_mode "$ROOT" >/dev/null; then
+    intake_bucket_admits "$now" || :
+    cap=$(intake_capacity "$now") || cap=0
+    [[ $cap =~ ^[1-9][0-9]*$ ]] && INTAKE_REFRESH_EVERY=60
+  fi
+  printf '%s\n' "$INTAKE_REFRESH_EVERY"
 }
 
 intake_note_main() {  # $1 root: after a refresh, the main every review may read through alternates (switch on only)

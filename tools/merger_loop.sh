@@ -1465,7 +1465,9 @@ while [ "$(date -u +%s)" -lt "$END" ]; do
     fi
   fi
   REFRESH_EVERY=120
-  if declare -F intake_refresh_every >/dev/null; then REFRESH_EVERY=$(intake_refresh_every); fi
+  if declare -F intake_refresh_every >/dev/null; then
+    INTAKE_REFRESH_EVERY=""; intake_refresh_every "$NOW" >/dev/null || :; REFRESH_EVERY=${INTAKE_REFRESH_EVERY:-120}
+  fi
   if (( NOW - LAST_REFRESH >= REFRESH_EVERY && NOW >= REFRESH_RETRY_AT )) && dispatcher_refresh; then
     TKO=$(cat base/tools/merger_takeover 2>/dev/null | tr -cd '0-9')
     if [ -n "$TKO" ] && [ "$START" -lt "$TKO" ] && [ -n "${GITHUB_RUN_ID:-}" ]; then

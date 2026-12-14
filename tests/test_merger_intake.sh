@@ -7,7 +7,8 @@
 # content); the bucket's token is taken only when a review starts; the main pointer is not written while off.
 # Round 2: a dropped head's marker outlives the 15-minute cleanup; the read honours GitHub backoff and admissions.
 # Round 3: the marker stays while a row names its head and crosses a merger hand-over (merger-state); the read is
-# bounded by the free review slots, in queue order.
+# bounded by the free review slots, in queue order. Round 5: main is read every 60 s only while a review could take a
+# queued row now (else 120 s, as with the switch off).
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 fixture=$(mktemp -d)
@@ -273,9 +274,25 @@ intake_bucket_admits "$(( NOW + 1 ))" && intake_bucket_take || fail "no token af
 intake_note_main "$ROOT"
 read -r oid at < "$ROOT/intake-main"
 [[ $oid == "$(git -C "$ROOT/base" rev-parse HEAD)" && $at =~ ^[0-9]{10}$ ]] || fail "main not noted"
-[[ $(intake_refresh_every) == 60 ]] || fail "refresh interval"
+# Round 5: 60 s only while a review could take a queued row now (intake_capacity); with no capacity, 120 s as off
+T=$(( NOW + 100 ))
+[[ $(intake_refresh_every "$T") == 60 ]] || fail "refresh interval"
+intake_refresh_every "$T" >/dev/null; [[ $INTAKE_REFRESH_EVERY == 60 ]] || fail "interval not kept in the shell"
+RUNNING_REVIEWS=8
+[[ $(intake_refresh_every "$T") == 120 ]] || fail "refresh every 60 s with every review slot taken"
+RUNNING_REVIEWS=0; SYNCED_AT=()
+[[ $(intake_refresh_every "$T") == 120 ]] || fail "refresh every 60 s with no review slot ready"
+for i in {1..8}; do SYNCED_AT[$i]=$NOW; done
+GH_BACKOFF_UNTIL=$(( T + 60 ))
+[[ $(intake_refresh_every "$T") == 120 ]] || fail "refresh every 60 s while GitHub backoff admits nothing"
+GH_BACKOFF_UNTIL=0; INTAKE_TOKENS=0 INTAKE_TOKENS_AT=$T
+[[ $(intake_refresh_every "$T") == 120 ]] || fail "refresh every 60 s with the bucket empty"
+[[ $(intake_refresh_every "$(( T + 2 ))") == 60 ]] || fail "refresh interval once the bucket refilled"
+grep -q 'intake_refresh_every "$NOW"' "$here/tools/merger_loop.sh" &&
+  grep -q 'REFRESH_EVERY=${INTAKE_REFRESH_EVERY:-120}' "$here/tools/merger_loop.sh" ||
+  fail "merger_loop.sh does not pass the time to intake_refresh_every"
 echo off > "$ROOT/base/.github/merger-intake"
-[[ $(intake_refresh_every) == 120 ]] || fail "refresh interval while off"
+[[ $(intake_refresh_every "$T") == 120 ]] || fail "refresh interval while off"
 echo "use 1000000000" > "$ROOT/base/.github/merger-intake"
 ! intake_mode "$ROOT" >/dev/null || fail "expired switch on"
 echo "test_merger_intake: ok"
