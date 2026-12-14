@@ -10,7 +10,9 @@
 # bounded by the free review slots, in queue order. Round 5: main is read every 60 s only while a review could take a
 # queued row now (else 120 s, as with the switch off). Round 6: that capacity (intake_capacity) is the one count for the
 # read and the refresh: it counts the running reviews itself and gives none under budget_low, the order wait or an
-# empty queue; the 60 s refresh also needs a queued row that would use a record.
+# empty queue; the 60 s refresh also needs a queued row that would use a record. Round 7: only rows the dispatcher would
+# select count (its own eligibility filter, merger_pick.sh): not a head the durable writer owns, nor a second row of a
+# green head already under review.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 fixture=$(mktemp -d)
@@ -20,6 +22,7 @@ ROOT=$fixture REPO=example/test
 export REPO ROOT
 mkdir -p "$ROOT/base/.github" "$ROOT/base/tools" "$ROOT/done"
 cp "$here/tools/merger_intake.py" "$here/tools/current_revisions.py" "$ROOT/base/tools/"
+source "$here/tools/merger_pick.sh"   # (merger_loop.sh sources it before merger_intake.sh)
 source "$here/tools/merger_intake.sh"
 : > "$ROOT/merger_out.txt"
 
@@ -327,6 +330,41 @@ for i in {1..8}; do kill "${SPID[$i]}" 2>/dev/null || :; wait "${SPID[$i]}" 2>/d
 SPID=()
 RUNNING_REVIEWS=8   # the last pass's count, all since finished
 [[ $(intake_refresh_every "$T") == 60 ]] || fail "refresh stuck at 120 s on a stale RUNNING_REVIEWS"
+RUNNING_REVIEWS=0
+# Round 7: capacity 1 while the dispatcher selects nothing (merger_pick.sh's filter): the only queued row's head is
+# owned by the durable writer, or is a green head already under review: capacity 0, refresh 120 s, nothing read
+OMA_ORDER_MODE=use
+QL=("11	$H9	1	u	t	success	check-proof #9	") QI=0
+DURABLE_WRITER_HEADS=(["9.$H9"]=1)
+[[ $(intake_capacity "$T") == 0 ]] || fail "capacity 1 for a head the durable writer owns (dispatcher selects nothing)"
+[[ $(intake_refresh_every "$T") == 120 ]] || fail "refresh every 60 s for a head the durable writer owns"
+[[ -z $(intake_queued 8) ]] || fail "a head the durable writer owns would be read"
+DURABLE_WRITER_HEADS=(["7.$H7"]=1) DURABLE_WRITER_RUNS=(["11.1"]=$H9)   # (load_durable_writer_hints fills both)
+[[ $(intake_capacity "$T") == 0 ]] || fail "capacity 1 for a run the durable writer owns"
+DURABLE_WRITER_HEADS=() DURABLE_WRITER_RUNS=()
+# ... a blocked row ahead of a selectable one: only the one the dispatcher would start is counted and read
+DURABLE_WRITER_HEADS=(["9.$H9"]=1)
+QL=("11	$H9	1	u	t	success	check-proof #9	" "12	$H7	1	u	t	success	check-proof #7	") QI=0
+[[ $(intake_capacity "$T") == 1 ]] || fail "capacity counts a row the durable writer owns"
+[[ $(intake_queued 1) == "7 $H7" ]] || fail "the next row the dispatcher would start is not the one read"
+[[ $QI == 0 && ${QL[0]} == "11	$H9	1	u	t	success	check-proof #9	" ]] || fail "the queue was changed"
+DURABLE_WRITER_HEADS=()
+# ... a green head under review in a running slot: its rows wait (SLOT_HEADS)
+QL=("11	$H9	1	u	t	success	check-proof #9	") QI=0
+sleep 30 & SPID[1]=$!; SLOT_HEADS[1]="9.$H9"
+[[ $(intake_capacity "$T") == 0 ]] || fail "capacity 1 for a head already under review (dispatcher selects nothing)"
+[[ $(intake_refresh_every "$T") == 120 ]] || fail "refresh every 60 s for a head already under review"
+[[ ${SLOT_HEADS[1]} == "9.$H9" ]] || fail "SLOT_HEADS changed"
+kill "${SPID[1]}" 2>/dev/null || :; wait "${SPID[1]}" 2>/dev/null || :
+# (that review finished: its slot clears the head before it picks)
+[[ $(intake_capacity "$T") == 1 ]] || fail "a finished review's head still blocks its rows"
+SPID=(); SLOT_HEADS=()
+# ... two rows of one green head: the second waits for the first's review, so one slot's worth
+QL=("11	$H9	1	u	t	success	check-proof #9	" "12	$H9	1	u	t	success	check-proof #9	") QI=0
+[[ $(intake_capacity "$T") == 1 ]] || fail "capacity counts a second row of a head the first row puts under review"
+[[ $(intake_queued 8 | wc -l) == 1 ]] || fail "a head read twice"
+[[ $(intake_refresh_every "$T") == 60 ]] || fail "refresh interval with a selectable row"
+unset OMA_ORDER_MODE
 RUNNING_REVIEWS=0 QI=$SAVED_QI QL=("${SAVED_QL[@]}")
 echo off > "$ROOT/base/.github/merger-intake"
 [[ $(intake_refresh_every "$T") == 120 ]] || fail "refresh interval while off"

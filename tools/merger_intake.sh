@@ -169,18 +169,15 @@ intake_fetch() {  # $1 root, $2 rows "pr head": runs in the background
 # paused for the budget (budget_low) or the order wait (ORDER_ADMIT_AFTER), nor beyond the rows still queued. The one
 # count of what intake may serve now: the read (intake_batch) and the 60 s refresh of main (intake_refresh_every).
 intake_capacity() {  # $1 now: prints how many queued rows reviews could take now (0: none)
-  local now=$1 max=32 limit=${TARGET_SLOTS:-} cap="" running ready i id att queued=0
+  local now=$1 max=32 limit=${TARGET_SLOTS:-} cap="" running ready queued=0
   # new reviews paused for the budget, or for the order wait (merger_loop.sh: ORDER_ADMIT_AFTER), take nothing
   [[ ! -e ${ROOT:-}/budget_low ]] && (( now >= ${ORDER_ADMIT_AFTER:-0} )) || { printf '0\n'; return 0; }
   # the reviews running now, not as the last pass counted them (this may run before the pass's running_reviews):
   # running_reviews (tools/merger_workers.sh) here, in this function's subshell or caller
   if declare -F running_reviews >/dev/null; then running_reviews; fi
   running=${RUNNING_REVIEWS:-0}
-  # rows still to start (QL from QI, not done): none queued, nothing to take
-  for (( i = ${QI:-0}; i < ${#QL[@]} && queued < max && i < ${QI:-0} + 128; i++ )); do
-    IFS=$'\t' read -r id _ att _ <<< "${QL[$i]}"
-    [[ -e $ROOT/done/$id.$att ]] || queued=$(( queued + 1 ))
-  done
+  # rows the dispatcher would start (intake_rows: its own eligibility filter, merger_pick.sh): none, nothing to take
+  queued=$(intake_rows "$max" | wc -l)
   (( queued > 0 )) || { printf '0\n'; return 0; }
   max=$queued
   if declare -F github_backoff_admits >/dev/null; then
@@ -264,18 +261,29 @@ intake_off_load() {  # $1 intake-off.tsv from a checkpoint
   done < "$1"
 }
 
-# The queued rows the next $1 reviews would start (QL from QI on, not done, each taking a slot whatever its kind),
-# printed "pr head" for those that could use a record: check-proof rows, not batch rows.
-intake_queued() {  # $1 how many rows reviews could take now (intake_capacity)
-  local i id sha att url upd conc title kind seen=0
+# The queued rows the next $1 reviews would start, in the dispatcher's order: merger_next_rows (merger_pick.sh), the
+# dispatcher's own eligibility filter (rows the durable writer owns, held batch rows, green heads already under review
+# are skipped), else (merger_pick.sh not loaded) QL from QI on, not done.
+intake_rows() {  # $1 how many
+  local i id att seen=0
+  if declare -F merger_next_rows >/dev/null; then merger_next_rows "$1"; return 0; fi
   for (( i = ${QI:-0}; i < ${#QL[@]} && seen < $1 && i < ${QI:-0} + 128; i++ )); do
-    IFS=$'\t' read -r id sha att url upd conc title kind <<< "${QL[$i]}"
+    IFS=$'\t' read -r id _ att _ <<< "${QL[$i]}"
     [[ ! -e $ROOT/done/$id.$att ]] || continue
     seen=$(( seen + 1 ))
+    printf '%s\n' "${QL[$i]}"
+  done
+}
+
+# Of the rows the next $1 reviews would start (intake_rows, each taking a slot whatever its kind), "pr head" for those
+# that could use a record: check-proof rows, not batch rows.
+intake_queued() {  # $1 how many rows reviews could take now (intake_capacity)
+  local id sha att url upd conc title kind
+  while IFS=$'\t' read -r id sha att url upd conc title kind; do
     # (the title last: its match is the one BASH_REMATCH keeps)
     [[ $kind != batch && $sha =~ ^[0-9a-f]{40}$ && $title =~ ^check-proof\ \#([1-9][0-9]{0,8})$ ]] || continue
     printf '%s %s\n' "${BASH_REMATCH[1]}" "$sha"
-  done
+  done < <(intake_rows "$1")
 }
 
 intake_batch() {  # $1 now. The dispatcher's queue (QL from QI on): the next pull requests with no fresh record.
