@@ -724,17 +724,19 @@ class PublisherStoreTest(Fixture):
             finally:
                 sql('ALTER TABLE merger_handoff.schema_version_hidden RENAME TO schema_version;')
         finally:
-            sql("INSERT INTO merger_handoff.schema_version VALUES ('035', 9) "
-                "ON CONFLICT (migration) DO UPDATE SET revision = 9;")
+            sql("INSERT INTO merger_handoff.schema_version VALUES ('035', 10) "
+                "ON CONFLICT (migration) DO UPDATE SET revision = 10;")
         self.assertEqual(first(), 'store 035')
 
     def frontier_ids(self, function='frontier'):
         return [int(n) for n in sql(f'SELECT id FROM merger_handoff.{function}(50);').split()]
 
-    def site_row(self, key, files, head):
-        # files: (path, filing time) of one [site] row; the row's own filing time is its earliest receipt's
+    def site_row(self, key, files, head, blobs=None):
+        # files: (path, filing time) of one [site] row; the row's own filing time is its earliest receipt's. blobs: each
+        # path's blob (a receipt offered again carries its own), else one per position.
         at = min(t for _, t in files)
-        request = dict(files=[dict(path=p, blob=oid(0x400 + n), mode='new', filing_at=t) for n, (p, t) in enumerate(files)],
+        request = dict(files=[dict(path=p, blob=(blobs or {}).get(p, oid(0x400 + n)), mode='new', filing_at=t)
+                              for n, (p, t) in enumerate(files)],
                        checked_base=self.base)
         self.assertEqual(offer(lane_request('site', key, head, at, request)), 'acknowledged')
         return int(sql(f"SELECT id FROM merger_handoff.review WHERE lane = 'site' AND ref_key = '{key}' AND head = '{head}';"))
@@ -834,139 +836,275 @@ class PublisherStoreTest(Fixture):
         self.assertEqual(by_lane, [backlog[0], a2])
         self.assertEqual(self.stage_gap((a2, oid(0x811), oid(0x820)), (b2, oid(0x812), oid(0x820))), 't')
 
-    def test_a_split_row_holds_its_other_paths_until_offered_again_or_expired(self):
-        # Round 9: S {x 10:00, y 10:30} and B {x, y 10:10} are split (S gives back y, B gives back x). 155b1e0 returned
-        # them outright: C {x 10:40} was then eligible at once, ahead of S's earlier x still to be offered again.
+    def batch_row(self, key, paths, at, head, blobs=None):
+        # One [batch] row: every file filed when the pull request was opened.
+        request = dict(files=[dict(path=p, blob=(blobs or {}).get(p, oid(0x500 + n)), mode='new')
+                              for n, p in enumerate(paths)], checked_base=self.base)
+        self.assertEqual(offer(lane_request('batch', key, head, at, request)), 'acknowledged')
+        return int(sql(f"SELECT id FROM merger_handoff.review WHERE lane = 'batch' AND ref_key = '{key}' "
+                       f"AND head = '{head}';"))
+
+    def held(self):
+        return sorted((int(i), p, g == 't') for i, p, g in (line.split('|') for line in sql(
+            'SELECT review_id, path, given_back FROM merger_handoff.review_file WHERE held;').splitlines()))
+
+    def test_a_split_row_holds_every_file_until_its_own_filing_is_offered_again(self):
+        # Round 10 (Codex P2): round 9's hold ended after 900 s and the split row was returned whole: S's lane restarting
+        # (or its landing budget ending) let C {x 10:40} land x before S's earlier x came back. Now a hold never ends by
+        # time: past split_until the row is only marked split-expired (its lane's sweep, or a later claim, offers its
+        # receipts again) and every file of it, the given-back one too, keeps its place until that same filing is offered
+        # again (the same claim, or the same receipt under another claim) or release_held().
         sql('UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 0;')
         self.open_admission()
         x, y = 'proofs/x.lean', 'proofs/y.lean'
-        s = self.site_row('cs', [(x, '2026-12-13T10:00:00Z'), (y, '2026-12-13T10:30:00Z')], oid(0x701))
-        b = self.site_row('cb', [(x, '2026-12-13T10:10:00Z'), (y, '2026-12-13T10:10:00Z')], oid(0x702))
+        sx, sy, bx, by = oid(0x7a1), oid(0x7a2), oid(0x7b1), oid(0x7b2)
+        s = self.site_row('cs', [(x, '2026-12-13T10:00:00Z'), (y, '2026-12-13T10:30:00Z')], oid(0x701),
+                          blobs={x: sx, y: sy})
+        b = self.site_row('cb', [(x, '2026-12-13T10:10:00Z'), (y, '2026-12-13T10:10:00Z')], oid(0x702),
+                          blobs={x: bx, y: by})
         split = sql('SELECT id, path, paths FROM merger_handoff.split_crossed(600) ORDER BY id;').splitlines()
         self.assertEqual(split, [f'{s}|{y}|{{{x},{y}}}', f'{b}|{x}|{{{x},{y}}}'])
+        self.assertEqual(self.held(), [(s, x, False), (s, y, True), (b, x, True), (b, y, False)])
         self.assertEqual(self.cli('wait', 'site', 'cs', oid(0x701), '1'), f'returned crossed {y}')
         c = self.site_row('cc', [(x, '2026-12-13T10:40:00Z')], oid(0x703))
         d = self.site_row('cd', [(y, '2026-12-13T10:50:00Z')], oid(0x704))
-        # S still holds x (B's x, given back, does not), B still holds y: C and D wait, neither is crossed.
         self.assertEqual((self.frontier_ids(), self.crossed()), ([], {}))
-        # (the review states see the holds too: S's x at 10:00 blocks a later filing of x, B's y one of y)
-        self.assertEqual(sql(f"SELECT merger_handoff.review_state('batch', '99', '{oid(0x799)}', '{x}', "
-                             "'2026-12-13T10:20:00Z')"), 'blocked')
-        self.assertEqual(sql(f"SELECT merger_handoff.review_state('batch', '99', '{oid(0x799)}', '{x}', "
-                             "'2026-12-13T09:00:00Z')"), 'ordinary')
-        self.assertEqual(sql(f"SELECT merger_handoff.review_state('batch', '99', '{oid(0x799)}', '{y}', "
-                             "'2026-12-13T10:20:00Z')"), 'blocked')
-        # S's lane offers its x again under a new head: it takes over S's hold and is first on x.
-        s2 = self.site_row('cs', [(x, '2026-12-13T10:00:00Z')], oid(0x705))
-        self.assertEqual(sql(f'SELECT split_until IS NULL FROM merger_handoff.review WHERE id = {s};'), 't')
+        # (the review states see every hold: S's x, B's given-back x, B's y, S's given-back y)
+        for path, at, state in ((x, '2026-12-13T10:20:00Z', 'blocked'), (x, '2026-12-13T09:00:00Z', 'ordinary'),
+                                (y, '2026-12-13T10:20:00Z', 'blocked')):
+            self.assertEqual(sql(f"SELECT merger_handoff.review_state('batch', '99', '{oid(0x799)}', '{path}', "
+                                 f"'{at}')"), state)
+        # Both lanes stay silent past split_until: marked split-expired, still holding every file. C and D still wait.
+        sql("UPDATE merger_handoff.review SET split_until = clock_timestamp() - interval '1 second' "
+            f"WHERE id IN ({s}, {b});")
+        self.assertEqual(sql('SELECT count(*) FROM merger_handoff.split_crossed(600);'), '0')
+        self.assertEqual(self.cli('wait', 'site', 'cb', oid(0x702), '1'), 'returned split-expired')
+        self.assertEqual(len(self.held()), 4)
+        self.assertEqual((self.frontier_ids(), self.crossed()), ([], {}))
+        # S's receipts come back under a later claim (its run ended; the site queued them again): same blobs, same
+        # filing times. Its x takes over S's hold and lands; its y takes over too, and waits behind B's y (10:10).
+        s2 = self.site_row('cs2', [(x, '2026-12-13T10:00:00Z')], oid(0x705), blobs={x: sx})
         self.assertEqual(self.frontier_ids(), [s2])
         merge = oid(0x7f0)
         self.assertEqual(self.stage_gap((s2, oid(0x705), merge)), 't')
         self.assertEqual(sql(f"SELECT merger_handoff.confirm('{merge}', '{oid(0xb)}');"), 't')
-        self.assertEqual(self.frontier_ids(), [c])   # (behind S's x on main: the publisher returns it path-on-main)
-        # B never offers again: its hold on y expires, it is returned whole, and D is free.
-        sql(f"UPDATE merger_handoff.review SET split_until = clock_timestamp() - interval '1 second' WHERE id = {b};")
-        self.assertEqual(sql('SELECT count(*) FROM merger_handoff.split_crossed(600);'), '0')
-        self.assertEqual(self.cli('wait', 'site', 'cb', oid(0x702), '1'), 'returned split-expired')
+        # (C: B's given-back x, filed at 10:10, still holds its place ahead of it)
+        self.assertEqual(self.frontier_ids(), [])
+        b2 = self.site_row('cb2', [(x, '2026-12-13T10:10:00Z')], oid(0x706), blobs={x: bx})
+        self.assertEqual(self.frontier_ids(), [b2])
+        merge = oid(0x7f1)
+        self.assertEqual(self.stage_gap((b2, oid(0x706), merge)), 't')
+        self.assertEqual(sql(f"SELECT merger_handoff.confirm('{merge}', '{oid(0xb)}');"), 't')
+        self.assertEqual(self.frontier_ids(), [c])
+        # B's claim offers its y again (the same claim, a new head): it takes over B's y; the given-back x of B was
+        # offered already. S's given-back y is still held, behind B's y.
+        b3 = self.site_row('cb', [(y, '2026-12-13T10:10:00Z')], oid(0x707), blobs={y: by})
+        self.assertEqual(self.frontier_ids(), [b3, c])
+        self.assertEqual(self.held(), [(s, y, True)])
+        # S's lane will never offer its y again (the receipt was withdrawn): release_held gives the place up, D is free
+        # once B's y has landed.
+        self.assertEqual(self.cli('release-held', 'site', 'cs'), '1')
+        self.assertEqual(self.held(), [])
+        self.assertEqual(sql(f'SELECT split_until IS NULL FROM merger_handoff.review WHERE id = {s};'), 't')
+        merge = oid(0x7f2)
+        self.assertEqual(self.stage_gap((b3, oid(0x707), merge)), 't')
+        self.assertEqual(sql(f"SELECT merger_handoff.confirm('{merge}', '{oid(0xb)}');"), 't')
         self.assertEqual(self.frontier_ids(), [c, d])
         # A hold outside 1..3600 s is refused.
         with self.assertRaises(subprocess.CalledProcessError):
             sql('SELECT * FROM merger_handoff.split_crossed(0);')
 
+    def test_a_re_offer_keeps_its_same_second_tie_break(self):
+        # Round 10 (Codex P2): equal filing times were ordered by review id and a re-offer gets a new id, so S (id 1)
+        # split and offered again (id 4) lost its tie to C (id 3), filed in the same second (whole-second producers).
+        # Each file keeps the seq of its first offer: the same claim, or the same receipt under a later claim.
+        sql('UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 0;')
+        self.open_admission()
+        x, y = 'proofs/x.lean', 'proofs/y.lean'
+        s = self.site_row('cs', [(x, '2026-12-13T10:00:00Z'), (y, '2026-12-13T10:30:00Z')], oid(0x711),
+                          blobs={x: oid(0x7c1), y: oid(0x7c2)})
+        b = self.site_row('cb', [(x, '2026-12-13T10:10:00Z'), (y, '2026-12-13T10:20:00Z')], oid(0x712),
+                          blobs={x: oid(0x7c3), y: oid(0x7c4)})
+        c = self.site_row('cc', [(x, '2026-12-13T10:00:00Z')], oid(0x713))   # (the same second as S's x)
+        self.assertEqual(sql('SELECT count(*) FROM merger_handoff.split_crossed(600);'), '2')
+        s2 = self.site_row('cs', [(x, '2026-12-13T10:00:00Z')], oid(0x714), blobs={x: oid(0x7c1)})
+        self.assertGreater(s2, c)
+        self.assertEqual(sql(f"SELECT seq FROM merger_handoff.review_file WHERE review_id = {s2};"), str(s))
+        self.assertEqual(self.frontier_ids(), [s2])
+        merge = oid(0x7f3)
+        self.assertEqual(self.stage_gap((s2, oid(0x714), merge)), 't')
+        self.assertEqual(sql(f"SELECT merger_handoff.confirm('{merge}', '{oid(0xb)}');"), 't')
+        # B's given-back x (10:10) comes under a later claim: it keeps its place behind C (10:00).
+        b2 = self.site_row('cb2', [(x, '2026-12-13T10:10:00Z')], oid(0x715), blobs={x: oid(0x7c3)})
+        self.assertEqual(self.frontier_ids(), [c])
+        self.assertEqual(sql(f"SELECT seq FROM merger_handoff.review_file WHERE review_id = {b2};"), str(b))
+        # A [batch] pull request offered again under a new head keeps its place on every path too.
+        self.reset()
+        self.open_admission()
+        early = self.batch_row('5', [x], '2026-12-13T10:00:00Z', oid(0x721))
+        late = self.batch_row('6', [x], '2026-12-13T10:00:00Z', oid(0x722))
+        self.assertEqual(self.frontier_ids(), [early])
+        sql(f"SELECT merger_handoff.return_lane(ARRAY[{early}]::bigint[], 'lint');")
+        again = self.batch_row('5', [x, y], '2026-12-13T10:00:00Z', oid(0x723))
+        self.assertGreater(again, late)
+        self.assertEqual(self.frontier_ids(), [again])
+
+    def test_a_row_waiting_behind_others_is_never_crossed(self):
+        # Round 10 (Codex P2): crossed() returned a file of any row first on one path and behind a non-ok row on another,
+        # with no cycle: P {w 09:00}, B {w 10:00, x 10:00}, A {x 10:10, y 10:10}: A.x was returned before B was even
+        # evaluated (B waits only for P), and tools/batch_pr.sh rejected that valid file. Now a row returns a file only on
+        # a real cycle; here every row lands in turn, whole.
+        sql('UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 0;')
+        self.open_admission()
+        w, x, y = 'proofs/w.lean', 'proofs/x.lean', 'proofs/y.lean'
+        p = self.site_row('cp', [(w, '2026-12-13T09:00:00Z')], oid(0x731))
+        b = self.batch_row('7', [w, x], '2026-12-13T10:00:00Z', oid(0x732))
+        a = self.batch_row('8', [x, y], '2026-12-13T10:10:00Z', oid(0x733))
+        for item, head in ((p, oid(0x731)), (b, oid(0x732)), (a, oid(0x733))):
+            self.assertEqual((self.frontier_ids(), self.crossed()), ([item], {}))
+            self.assertEqual(sql('SELECT count(*) FROM merger_handoff.split_crossed(600);'), '0')
+            merge = oid(0x7e0 + item)
+            self.assertEqual(self.stage_gap((item, head, merge)), 't')
+            self.assertEqual(sql(f"SELECT merger_handoff.confirm('{merge}', '{oid(0xb)}');"), 't')
+        # Behind a held first (a split row being offered again) a row is held too, never crossed.
+        self.reset()
+        self.open_admission()
+        self.site_row('cs', [(x, '2026-12-13T10:00:00Z'), (y, '2026-12-13T10:30:00Z')], oid(0x741))
+        self.site_row('ct', [(x, '2026-12-13T10:10:00Z'), (y, '2026-12-13T10:20:00Z')], oid(0x742))
+        self.assertEqual(sql('SELECT count(*) FROM merger_handoff.split_crossed(600);'), '2')
+        # (R waits behind Q on w and behind the held x, Q behind the held y: waits, no cycle)
+        self.site_row('cr', [(x, '2026-12-13T10:40:00Z'), (w, '2026-12-13T10:40:00Z')], oid(0x743))
+        self.site_row('cq', [(w, '2026-12-13T10:30:00Z'), (y, '2026-12-13T10:50:00Z')], oid(0x744))
+        self.assertEqual((self.frontier_ids(), self.crossed()), ([], {}))
+        # (a real cycle of [site] and [batch] rows: only the [site] row gives a file back)
+        self.reset()
+        self.open_admission()
+        g = self.site_row('cg', [(x, '2026-12-13T10:00:00Z'), (y, '2026-12-13T10:30:00Z')], oid(0x751))
+        self.batch_row('9', [x, y], '2026-12-13T10:10:00Z', oid(0x752))
+        self.assertEqual(self.crossed(), {g: y})
+
     def test_per_file_resolution_always_progresses_and_keeps_each_paths_order(self):
-        # Round 8, made asynchronous in round 9: progress, order and no first-solve theft over random multi-file [site]
-        # rows on a few paths (crossed pairs, longer cycles, rows held behind others). Each turn, as the publisher:
-        # split_crossed() splits every crossed row (one file back to its lane; the row keeps its other paths), nothing on
-        # a split row's paths is selected in that turn, and every other eligible row lands. The lanes answer LATE: the
-        # rest of a split row is offered again (same claim, a new head) 0-3 turns later, or never (its hold then expires
-        # after HOLD turns and it is returned whole); the given-back file comes back as a row of its own, with its own
-        # filing time, 0-4 turns later, or never. 155b1e0 replaced every returned row before the next selection, so it
-        # could not see a later filing land while the earlier one was being offered again.
+        # Rounds 8-10: progress, exact per-path filing order, no lost file and no first-solve theft over random [site]
+        # and [batch] rows on a few paths, filed in whole minutes from a narrow range (many ties), with crossed pairs,
+        # longer cycles and rows merely waiting behind others. Each turn, as the publisher: split_crossed() splits every
+        # row on a cycle (only [site] rows ever), nothing on a split row's paths is selected in that turn, and every other
+        # eligible row lands. The lanes answer LATE or never: a split row's rest comes again under its own claim 0-2 turns
+        # later, or after its split_until has passed (3-8 turns), or never under that claim: its receipts then come back
+        # under a later claim 6-12 turns later (a runner restart, the landing budget's end). The given-back receipt
+        # comes back under a later claim 0-8 turns later. Rarely a claim is withdrawn whole (release_held) and its
+        # receipts are dropped. Every receipt that is not withdrawn must land exactly once, and each path's landings must
+        # be exactly its filings in (time, first offer) order: no later filing ever passes a held one, by time or by a
+        # re-offer's new id. 1100477 failed it on the tie-break and on the expiry.
         import random
-        generator = random.Random(9)
+        generator = random.Random(10)
         paths = [f'proofs/p{n}.lean' for n in range(5)]
         hold = 3
-        for trial in range(10):
+        merges = [0]
+
+        def at(minute):
+            return f'2026-12-13T10:{minute:02d}:00Z'
+
+        for trial in range(20):
             self.reset()
             sql('UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 0;')
             self.open_admission()
-            minutes = generator.sample(range(600), 60)
             serial = [0]
+            rank = {}       # receipt (path, minute, blob) -> (minute, first offer order): its place on its path
+            files_of = {}   # row id -> its receipts
+            keys = {}       # row id -> (lane, key)
 
-            def offer_files(key, files):
+            def offer_row(lane, key, receipts, files_of=files_of, keys=keys, trial=trial, serial=serial):
                 serial[0] += 1
-                return self.site_row(key, files, oid(0x1000 * (trial + 1) + serial[0]))
+                head = oid(0x100000 * (trial + 1) + serial[0])
+                blobs = {p: b for p, _, b in receipts}
+                if lane == 'site':
+                    item = self.site_row(key, [(p, at(m)) for p, m, _ in receipts], head, blobs=blobs)
+                else:
+                    item = self.batch_row(key, [p for p, _, _ in receipts], at(receipts[0][1]), head, blobs=blobs)
+                files_of[item], keys[item] = list(receipts), (lane, key)
+                return item
 
-            files_of, keys = {}, {}
             for n in range(8):
+                lane = 'batch' if generator.random() < 0.35 else 'site'
                 chosen = generator.sample(paths, generator.randint(1, 3))
-                files = [(p, f'2026-12-13T{10 + m // 60:02d}:{m % 60:02d}:00Z') for p, m in
-                         ((p, minutes.pop()) for p in chosen)]
-                item = offer_files(f'c{trial}k{n}', files)
-                files_of[item], keys[item] = files, f'c{trial}k{n}'
-            # The lanes' answers still to come: [turn due (None: never), key, files, turn its hold expires, a rest?].
-            later = []
-            given_back = set()     # (path, filing time) of every file given back once (it may come back later)
+                minute = generator.randrange(12)
+                receipts = [(p, minute if lane == 'batch' else generator.randrange(12),
+                             oid(0x200000 + trial * 100 + n * 10 + k)) for k, p in enumerate(chosen)]
+                item = offer_row(lane, f'{n + 1}' if lane == 'batch' else f'c{trial}k{n}', receipts)
+                for receipt in receipts:
+                    rank[receipt] = (receipt[1], item)
+            later = []            # [turn due, lane, key, receipts]
+            notice = {}           # split row -> the turn its split_until passes
+            withdrawn = set()
             landed = {p: [] for p in paths}
-            for turn in range(200):
-                for entry in [e for e in later if e[0] is not None and e[0] <= turn]:
+            for turn in range(300):
+                for entry in sorted((e for e in later if e[0] <= turn), key=lambda e: e[2]):
                     later.remove(entry)
-                    item = offer_files(entry[1], entry[2])
-                    files_of[item], keys[item] = entry[2], entry[1]
-                for entry in [e for e in later if e[3] is not None and e[3] <= turn]:
-                    # (a rest that never came: its hold has run out)
-                    later.remove(entry)
+                    offer_row(*entry[1:])
+                due = [i for i, t in notice.items() if t <= turn]
+                if due:
                     sql("UPDATE merger_handoff.review SET split_until = clock_timestamp() - interval '1 second' "
-                        f"WHERE lane = 'site' AND ref_key = '{entry[1]}' AND split_until IS NOT NULL;")
+                        f"WHERE id IN ({','.join(map(str, due))}) AND split_until IS NOT NULL;")
+                    for i in due:
+                        del notice[i]
                 undecided = int(sql('SELECT count(*) FROM merger_handoff.review WHERE disposition IS NULL;'))
-                if not undecided and not later:
+                holding = int(sql('SELECT count(*) FROM merger_handoff.path_order() WHERE NOT live;'))
+                if not undecided and not later and not holding:
                     break
                 split = dict((int(i), p) for i, p in (line.split('|') for line in sql(
                     f'SELECT id, path FROM merger_handoff.split_crossed({hold * 60});').splitlines()))
                 split_paths = set()
                 for item, path in split.items():
-                    files = files_of.pop(item)
-                    split_paths.update(p for p, _ in files)
-                    rest = [f for f in files if f[0] != path]
-                    mine = [f for f in files if f[0] == path]
-                    given_back.update(mine)
-                    if generator.random() < 0.2:
-                        later.append([None, keys[item], rest, turn + hold, True])
+                    lane, key = keys[item]
+                    self.assertEqual(lane, 'site', f'trial {trial} turn {turn}: a [batch] row was split')
+                    receipts = files_of.pop(item)
+                    split_paths.update(p for p, _, _ in receipts)
+                    rest = [f for f in receipts if f[0] != path]
+                    mine = [f for f in receipts if f[0] == path]
+                    notice[item] = turn + hold
+                    luck = generator.random()
+                    if luck < 0.05:
+                        # (the claim is withdrawn whole: its lane gives every place up; those receipts never land)
+                        self.assertEqual(self.cli('release-held', 'site', key), str(len(receipts)))
+                        withdrawn.update(receipts)
+                        continue
+                    if luck < 0.6:
+                        later.append([turn + generator.randint(0, 2), 'site', key, rest])
+                    elif luck < 0.85:
+                        later.append([turn + generator.randint(hold, hold + 5), 'site', key, rest])
                     else:
-                        later.append([turn + generator.randint(0, 3), keys[item], rest, None, True])
-                    if generator.random() < 0.8:
-                        later.append([turn + generator.randint(0, 4), f'{keys[item]}g{turn}', mine, None, False])
-                eligible = [i for i in self.frontier_ids() if not split_paths & {p for p, _ in files_of[i]}]
+                        later.append([turn + generator.randint(6, 12), 'site', f'{key}l{turn}', rest])
+                    later.append([turn + generator.randint(0, 8), 'site', f'{key}g{turn}', mine])
+                eligible = [i for i in self.frontier_ids() if not split_paths & {p for p, _, _ in files_of[i]}]
                 self.assertTrue(split or eligible or later, f'trial {trial} turn {turn}: rows wait and nothing moves')
                 if not eligible:
                     continue
-                # No first-solve theft: a file lands first on its path only if no earlier filing of that path is still
-                # in the store (undecided, or held by a split row) or still to be offered again by its lane. (A file
-                # given back for crossing is behind an earlier filing there by definition: not counted while it is out.)
-                held = {f for i in map(int, sql(
-                    "SELECT id FROM merger_handoff.review WHERE disposition IS NULL OR split_until > clock_timestamp();"
-                ).split()) for f in files_of.get(i, ())}
-                held.update(f for e in later if e[4] for f in e[2])
-                for item in eligible:
-                    for p, t in files_of[item]:
-                        if not landed[p]:
-                            earlier = sorted(u for q, u in held if q == p and u < t)
-                            self.assertEqual(earlier, [], f'trial {trial} turn {turn}: {p} {t} lands first ahead of '
-                                                          f'{earlier}')
-                merge = oid(0x9000 + trial * 1000 + turn)
+                site = [i for i in eligible if keys[i][0] == 'site']
+                batch = [i for i in eligible if keys[i][0] == 'batch']
+                members = []
+                if site:
+                    merges[0] += 1
+                    members += [(i, oid(0x300000 + merges[0])) for i in site]
+                for i in batch:
+                    merges[0] += 1
+                    members.append((i, oid(0x300000 + merges[0])))
                 self.assertEqual(self.stage_gap(*[(i, sql(f'SELECT head FROM merger_handoff.review WHERE id = {i};'),
-                                                   merge) for i in eligible]), 't')
-                self.assertEqual(sql(f"SELECT merger_handoff.confirm('{merge}', '{oid(0xb)}');"), 't')
+                                                   m) for i, m in members]), 't')
+                self.assertEqual(sql(f"SELECT merger_handoff.confirm('{members[-1][1]}', '{oid(0xb)}');"), 't')
                 for item in eligible:
-                    for f in files_of.pop(item):
-                        landed[f[0]].append(f)
+                    for receipt in files_of.pop(item):
+                        path = receipt[0]
+                        # (no first-solve theft: every earlier filing of this path, not withdrawn, has landed already)
+                        earlier = sorted(rank[r] for r in rank if r[0] == path and r not in withdrawn
+                                         and rank[r] < rank[receipt] and r not in landed[path])
+                        self.assertEqual(earlier, [], f'trial {trial} turn {turn}: {receipt} lands ahead of {earlier}')
+                        self.assertNotIn(receipt, landed[path], f'trial {trial}: {receipt} landed twice')
+                        landed[path].append(receipt)
             else:
-                self.fail(f'trial {trial}: not done in 200 turns')
-            for p, files in landed.items():
-                # Each path's files land in their filing order (a file given back for crossing comes back as a later
-                # offer, behind the earlier filing it crossed: it is left out of this comparison).
-                kept = [t for f in files if f not in given_back for t in [f[1]]]
-                self.assertEqual(kept, sorted(kept), f'trial {trial}: {p} landed out of its filing order')
+                self.fail(f'trial {trial}: not done in 300 turns')
+            for path in paths:
+                expected = sorted((r for r in rank if r[0] == path and r not in withdrawn), key=rank.get)
+                self.assertEqual(landed[path], expected, f'trial {trial}: {path} lost a file or landed out of order')
 
     def test_a_return_reason_names_a_file_of_any_accepted_length(self):
         # Round 4: the store accepts any path the lanes may offer (no length cap: 028's path check), so a returned reason

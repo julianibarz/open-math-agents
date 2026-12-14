@@ -175,7 +175,7 @@ for f in site_batch.sh batch_pr.sh batch_lib.sh; do
 done
 # (the row this run offered and that was not decided is waited for before the switch is read: with the switch off the
 # publisher may still land it, so its files are never pushed meanwhile)
-awk '/^land_accepted\(\) \{/ { on = 1 } on && /lane_pending_site \|\| lpr/ { p = NR } on && /if publisher_lanes_on "\$LIVE"; then/ { s = NR; exit } END { exit !(p && s && p < s) }' "$here/tools/site_batch.sh" ||
+awk '/^land_accepted\(\) \{/ { on = 1 } on && /lane_pending_site \|\| lpr/ { p = NR } on && /plo=0; publisher_lanes_on "\$LIVE" \|\| plo=\$\?/ { s = NR; exit } END { exit !(p && s && p < s) }' "$here/tools/site_batch.sh" ||
   fail "site_batch.sh: the pending row is not resolved before the switch is read"
 
 # Round 5: an offer whose answer is lost ("refused error": the CLI failed, the row may be stored) is this run's pending
@@ -317,7 +317,7 @@ rm -f "$SITE_OUTBOX"
 y="$here/.github/workflows/batch-pr.yml"
 ! grep -q '< .github/publisher-lanes' "$y" || fail "batch-pr.yml reads the lanes' switch once at its start"
 grep -q 'export SITE_BATCH_MAX_LANES=200 SITE_BATCH_MAX_OFF=10' "$y" || fail "batch-pr.yml: no per-claim sizes"
-grep -q 'publisher_lanes_on "$(git -C "$WS" rev-parse -q --verify refs/batch/main 2>/dev/null)" && smax=$SITE_BATCH_MAX_LANES' "$here/tools/batch_pr.sh" ||
+grep -q 'publisher_lanes_on "$(git -C "$WS" rev-parse -q --verify refs/batch/main 2>/dev/null)"; (( $? == 1 )) || smax=$SITE_BATCH_MAX_LANES' "$here/tools/batch_pr.sh" ||
   fail "batch_pr.sh site_pass: the claim size not decided per claim"
 
 # Round 8: the switch read with no remote call in production's blob-less partial clone. A job's clone of main
@@ -354,10 +354,16 @@ git -C "$pc/ws" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main"
 : > "$pc/up.log"
 r=$(WS="$pc/ws" ROOT="$pc/root"; for i in 1 2 3; do publisher_lanes_on "$(git -C "$WS" rev-parse refs/batch/main)" && echo on || echo off; done | sort -u)
 [[ $r == off && ! -s $pc/up.log ]] || fail "switch present and off, partial clone: $r, $(grep -c . "$pc/up.log") fetches from origin (main's tools: none)"
-# (a copy in the job's checkout that is not main's blob is not believed: off, and nothing fetched)
+# (a copy in the job's checkout that is not main's blob is not believed. Round 10: that job started under use, so it
+# reads main's switch with its one lazy fetch: off, as main says; with "off" in its checkout it fetches nothing: off)
 printf 'use %s\n' "$(( $(date +%s) + 86400 ))" > "$pc/root/.github/publisher-lanes"; : > "$pc/up.log"
-r=$(WS="$pc/ws" ROOT="$pc/root"; publisher_lanes_on "$(git -C "$WS" rev-parse refs/batch/main)" && echo on || echo off)
-[[ $r == off && ! -s $pc/up.log ]] || fail "a stale copy in the job's checkout: $r, $(grep -c . "$pc/up.log") fetches (want off, none)"
+r=$(WS="$pc/ws" ROOT="$pc/root"; publisher_lanes_on "$(git -C "$WS" rev-parse refs/batch/main)"; echo $?)
+[[ $r == 1 && $(grep -c . "$pc/up.log") == 1 ]] || fail "a stale use copy in the job's checkout: $r, $(grep -c . "$pc/up.log") fetches (want off, one)"
+printf 'off 1\n' > "$pc/root/.github/publisher-lanes"; : > "$pc/up.log"
+git clone -q --filter=blob:none --no-checkout "file://$pc/origin.git" "$pc/ws0" 2> /dev/null
+git -C "$pc/ws0" config remote.origin.uploadpack "$pc/upload-pack"; git -C "$pc/ws0" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main"; : > "$pc/up.log"
+r=$(WS="$pc/ws0" ROOT="$pc/root"; publisher_lanes_on "$(git -C "$WS" rev-parse refs/batch/main)"; echo $?)
+[[ $r == 1 && ! -s $pc/up.log ]] || fail "a stale off copy in the job's checkout: $r, $(grep -c . "$pc/up.log") fetches (want off, none)"
 # (the switch turned on since the job started: its blob is in neither place, so it reads as off for this job, with no
 # fetch (round 9: 155b1e0 fetched it once); a new job, whose checkout has it, reads it on, with no fetch either)
 printf 'use %s\n' "$(( $(date +%s) + 86400 ))" > "$pc/seed/.github/publisher-lanes"; git -C "$pc/seed" commit -qam on; git -C "$pc/seed" push -q "file://$pc/origin.git" main 2> /dev/null
@@ -368,6 +374,33 @@ r=$(WS="$pc/ws" ROOT="$pc/root"; for i in 1 2; do publisher_lanes_on "$(git -C "
 cp "$pc/seed/.github/publisher-lanes" "$pc/root/.github/publisher-lanes"
 r=$(WS="$pc/ws" ROOT="$pc/root"; publisher_lanes_on "$(git -C "$WS" rev-parse refs/batch/main)" && echo on || echo off)
 [[ $r == on && ! -s $pc/up.log ]] || fail "the switch on in a new job's checkout: $r, $(grep -c . "$pc/up.log") fetches (want on, none)"
+
+# Round 10 (Neon P2): the switch renewed on main ("use T1" -> "use T2", routine while the publisher runs). 1100477 read
+# the new blob as off for the rest of every running job (no lazy fetch): every landing pushed itself under the active
+# publisher. A job that started under use reads it with one lazy fetch (on, and the next reads fetch nothing), and
+# when that fetch fails it answers 2 (land nothing now), never 1 (push itself).
+printf 'use %s\n' "$(( $(date +%s) + 90000 ))" > "$pc/seed/.github/publisher-lanes"; git -C "$pc/seed" commit -qam renew; git -C "$pc/seed" push -q "file://$pc/origin.git" main 2> /dev/null
+for ws in ws1 ws2; do
+  git clone -q --filter=blob:none --no-checkout "file://$pc/origin.git" "$pc/$ws" 2> /dev/null
+  git -C "$pc/$ws" config remote.origin.uploadpack "$pc/upload-pack"
+done
+printf 'use %s\n' "$(( $(date +%s) + 3600 ))" > "$pc/root/.github/publisher-lanes"   # (the job's T1, still active)
+: > "$pc/up.log"
+r=$(WS="$pc/ws1" ROOT="$pc/root"; for i in 1 2 3; do publisher_lanes_on "$(git -C "$WS" rev-parse origin/main)"; echo $?; done | sort -u | tr '\n' ' ')
+[[ $r == "0 " && $(grep -c . "$pc/up.log") == 1 ]] || fail "the switch renewed under a job started under use: $r, $(grep -c . "$pc/up.log") fetches (want on, one)"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$pc/down"; chmod +x "$pc/down"; git -C "$pc/ws2" config remote.origin.uploadpack "$pc/down"
+r=$(WS="$pc/ws2" ROOT="$pc/root"; publisher_lanes_on "$(git -C "$WS" rev-parse origin/main)"; echo $?)
+[[ $r == 2 ]] || fail "the renewed switch unreadable in a job started under use: $r (want 2: land nothing, never push)"
+# (T1 already expired when the job's checkout was written: not started under use; the same unreadable switch is off)
+printf 'use %s\n' "$(( $(date +%s) - 10 ))" > "$pc/root/.github/publisher-lanes"
+r=$(WS="$pc/ws2" ROOT="$pc/root"; publisher_lanes_on "$(git -C "$WS" rev-parse origin/main)"; echo $?)
+[[ $r == 1 ]] || fail "unreadable, the job not started under use: $r (want 1)"
+# The callers: 2 never falls through to a push of the lane's own.
+for f in batch_pr.sh site_batch.sh; do
+  ! grep -nE '(if|!) +publisher_lanes_on|publisher_lanes_on [^;|]*&&' "$here/tools/$f" | grep -v '^ *#' | grep -q . ||
+    fail "$f: a caller reads publisher_lanes_on as on/off only: $(grep -nE '(if|!) +publisher_lanes_on|publisher_lanes_on [^;|]*&&' "$here/tools/$f")"
+  [[ $(grep -c 'plo == 2' "$here/tools/$f") -ge 2 ]] || fail "$f: an unreadable switch is not a stop"
+done
 
 if (( FAILS )); then echo "$FAILS failure(s)" >&2; exit 1; fi
 echo "test_publisher_lanes: ok"

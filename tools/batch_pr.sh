@@ -111,7 +111,8 @@ case "${1:-}" in
         smax=${SITE_BATCH_MAX:-}
         if [[ ${SITE_BATCH_MAX_LANES:-} =~ ^[1-9][0-9]{0,3}$ ]]; then
           smax=${SITE_BATCH_MAX_OFF:-10}
-          publisher_lanes_on "$(git -C "$WS" rev-parse -q --verify refs/batch/main 2>/dev/null)" && smax=$SITE_BATCH_MAX_LANES
+          # (2, a switch this job cannot read after it started under use: sized as under use; the landing stops itself)
+          publisher_lanes_on "$(git -C "$WS" rev-parse -q --verify refs/batch/main 2>/dev/null)"; (( $? == 1 )) || smax=$SITE_BATCH_MAX_LANES
         fi
         rm -rf "$BC.site"; BC="$BC.site" SITE_BATCH_MAX=$smax SITE_DEADLINE=$(( end + ${SITE_DEADLINE_AFTER_LOOP:-4200} )) \
           BATCH_MAP_SECONDS=${SITE_PASS_MAP_SECONDS:-60} BATCH_MAP_DIFF_SECONDS=${SITE_PASS_MAP_DIFF_SECONDS:-60} \
@@ -278,7 +279,10 @@ case "${1:-}" in
       # (.github/publisher-lanes on main, read again at every attempt (after the look for a push of its own that landed):
       # once the lanes go through the publisher, every member goes to it as its own row, below, and this group never
       # pushes again, however long it has waited)
-      if publisher_lanes_on "$live"; then lanes=1; break; fi
+      plo=0; publisher_lanes_on "$live" || plo=$?
+      if (( plo == 0 )); then lanes=1; break; fi
+      # (round 10: a switch this job cannot read after it started under use: never pushed on it; left for a later pass)
+      if (( plo == 2 )); then echo "$(date -u +%H:%M:%S) the lanes' switch on main could not be read: the group is left for a later pass" >&2; break; fi
       if [[ -n $plan_base && $plan_base != "$live" ]]; then
         if group_rebase "$plan_base" "$live"; then plan_base=$live
         else echo "$(date -u +%H:%M:%S) main moved since the plan, touching what it read: planned again" >&2; plan_base=""; members=(); fi
@@ -832,7 +836,7 @@ lane_returned_file() {  # $1 the answer "returned <reason>[ <path>]": 0 when it 
 }
 lane_land() {  # sets MERGED, or HEAD_MOVED / NOTHING_LEFT (the caller sets PUSH_FAILED when none of them is set);
   # LANE_OFF=1 when .github/publisher-lanes went off between two offers (every offer so far returned): not landed here
-  local tries=0 max=${BATCH_LANE_OFFERS:-3} res at hs live c again=0
+  local tries=0 max=${BATCH_LANE_OFFERS:-3} res at hs live c again=0 plo
   [[ $max =~ ^[1-9][0-9]?$ ]] || max=3
   at=$(jq -r '.created_at // empty' "$BC/pr.json" 2>/dev/null)   # (filed: when the pull request was opened)
   if [[ -n $at ]]; then at=$(date -u -d "$at" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || at=""; fi
@@ -846,7 +850,10 @@ lane_land() {  # sets MERGED, or HEAD_MOVED / NOTHING_LEFT (the caller sets PUSH
     live=$("${G[@]}" rev-parse "$LANE_MAIN_REF")
     # (the switch again before every offer, on the main just fetched: once off, nothing more is offered; every row
     # offered before is decided (returned), so the landing pushes itself, or is left open in a group)
-    if ! publisher_lanes_on "$live"; then LANE_OFF=1; log "#$PR: the lanes' switch went off: not offered again"; return 0; fi
+    plo=0; publisher_lanes_on "$live" || plo=$?
+    # (round 10: unreadable in a job started under use: not offered, not pushed either; left open)
+    if (( plo == 2 )); then log "#$PR: the lanes' switch on main could not be read: left open, tried again later"; return 0; fi
+    if (( plo )); then LANE_OFF=1; log "#$PR: the lanes' switch went off: not offered again"; return 0; fi
     plan_landing "$live"
     if (( FLAGS_UNKNOWN )); then FLAGS_UNKNOWN=0; log "the review flags could not be read: again"; sleep 5; continue; fi
     (( ${#LANDED[@]} )) || { NOTHING_LEFT=1; return 0; }
@@ -864,6 +871,10 @@ lane_land() {  # sets MERGED, or HEAD_MOVED / NOTHING_LEFT (the caller sets PUSH
         # credit, the holds and the report read the commit's own files)
         lane_landed_from "$MERGED" || die "#$PR: the files of $MERGED could not be read: the credit sweep pays it"
         return 0 ;;
+      # (round 10: "crossed <path>" is never a verdict on the file: the store splits a [batch] row only if no [site]
+      # row is on any cycle, and the file keeps its place there. The whole batch is offered again, that file included;
+      # 1100477 rejected it, so a valid file was lost)
+      "returned crossed "*) log "#$PR: the publisher asked for it again (${res#returned }): offered again whole, no file rejected" ;;
       returned*) log "#$PR: returned whole by the publisher (${res#returned }): planned again on main"
         lane_returned_file "$res" && again=1 ;;   # (one file named: offered again at once without it; this ends)
       timeout) log "#$PR: offered, not merged within ${BATCH_LANE_WAIT:-1200}s: left open (its row stays in the store)"; return 0 ;;
@@ -922,7 +933,10 @@ if (( accepted_any && ! DRY_RUN && ! CREDIT_ONLY && ! SAVED )); then
     # (.github/publisher-lanes on main: the publisher lands it, lane_land below; read at every attempt, so a landing that
     # waited through the switch never pushes after it; a push of its own tried before and found on main now is landed)
     if [[ -n ${C:-} ]] && "${G[@]}" merge-base --is-ancestor "$C" "$LIVE" 2>/dev/null; then MERGED=$C; break; fi
-    if publisher_lanes_on "$LIVE"; then LANES_USE=1; break; fi
+    plo=0; publisher_lanes_on "$LIVE" || plo=$?
+    if (( plo == 0 )); then LANES_USE=1; break; fi
+    # (round 10: a switch this job cannot read after it started under use: never pushed on it; left open)
+    if (( plo == 2 )); then log "#$PR: the lanes' switch on main could not be read: left open, tried again later"; break; fi
     # --loop: landings at least BATCH_PUSH_GAP apart, across jobs too (main's last batch commit), checked again before
     # every attempt (a waiting attempt is not counted)
     # the merger's turn (tools/batch_lib.sh merger_yield_for): waits of their own, in slices, not counted as tries

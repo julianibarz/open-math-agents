@@ -290,6 +290,18 @@ tip=$(git --git-dir="$fx/origin.git" rev-parse main)
 [[ $(git --git-dir="$fx/origin.git" diff --name-only "$tip^1" "$tip" | sort | tr '\n' ' ') == "proofs/new.lean statements/new.lean " ]] || fail "P9: landed"
 grep -qF '`proofs/s2.lean` | rejected | the publisher could not land it on main as it is now (not-shorter)' <<< "$(body)" || fail "P9: comment: $(body)"
 
+# P9b (round 10). "returned crossed <path>" is never a verdict on the file (the store held its place): the whole batch
+# is offered again, that file included, and lands; nothing is rejected (1100477 rejected it: a valid file lost).
+setup; lanes "$ON"
+printf '%s\n' "returned crossed proofs/s2.lean" publish > "$PUB/answers"
+run || fail "P9b: $(tail -5 "$fx/err")"
+[[ $(offers '[.files[].path] | join(" ")' | tr -d '"' | tr '\n' '|') == "statements/new.lean proofs/new.lean proofs/s2.lean|statements/new.lean proofs/new.lean proofs/s2.lean|" ]] ||
+  fail "P9b: the second offer is not the whole batch: $(offers '[.files[].path]')"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+[[ $(git --git-dir="$fx/origin.git" diff --name-only "$tip^1" "$tip" | sort | tr '\n' ' ') == "proofs/new.lean proofs/s2.lean statements/new.lean " ]] || fail "P9b: landed"
+grep -qF '| `proofs/s2.lean` | merged |' <<< "$(body)" || fail "P9b: the crossed file not merged: $(body)"
+grep -q '#7: the publisher asked for it again (crossed proofs/s2.lean): offered again whole, no file rejected' "$fx/err" || fail "P9b: not logged"
+
 # P10 (round 3). The lanes' switch goes off between two offers (the publisher returned the first): nothing more is
 # offered; the landing goes back to pushing itself, on the new main, as with the switch off.
 setup; lanes "$ON"

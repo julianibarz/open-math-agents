@@ -585,6 +585,17 @@ def give_back_lane_rows():
     undecided = store("SELECT row_to_json(r) FROM merger_handoff.waiting() r "
                       "WHERE coalesce(to_jsonb(r)->>'lane', 'pr') <> 'pr';").splitlines()
     return_lane([row for row in map(json.loads, undecided) if row.get('lane', 'pr') != 'pr'], 'publisher-off')
+    # Round 10: and the places split rows still hold (a sole publisher stopped before its drain): with no sole publisher
+    # they would keep a later review of their paths 'blocked' in review_state. Once per process: only a sole publisher
+    # makes holds, and its own drain releases those it makes later. (A 035 before revision 10, or 028: none to release.)
+    global HOLDS_RELEASED
+    if not HOLDS_RELEASED:
+        if store("SELECT to_regprocedure('merger_handoff.release_held(text,text)') IS NOT NULL;") == 't':
+            store('SET synchronous_commit = on;\nSELECT merger_handoff.release_held(NULL, NULL);')
+        HOLDS_RELEASED = True
+
+
+HOLDS_RELEASED = False
 
 
 class Publisher:
@@ -1055,8 +1066,12 @@ STAGING_SWEEP = 600       # Seconds between sweeps of stale staging tags, and a 
 # often whatever its gate says (the gate alone missed it once the switch was off and no [site] row was left in the
 # store), and such a tag whose claim (c<UTC yyyymmddHHMMSS>..., tools/site_batch.sh CLAIM) started STAGING_ORPHAN
 # seconds ago goes at once, even for a publisher that has just started (no first-seen time of its own yet).
-STAGING_IDLE_SWEEP = 6 * 3600
-STAGING_ORPHAN = 24 * 3600
+# Round 10: both were longer than a publisher job lives, so a process never reached its own idle sweep, and an orphan
+# was only deleted by a process started a day after its claim. Now the first sweep of every process reads the tags
+# whatever the gate (at its start), then every STAGING_IDLE_SWEEP; STAGING_ORPHAN covers a claim's whole life (batch-pr.yml:
+# site_claim 75 min, rented-lane work 150 min, site_land 240 min, site_renew 300 min from the claim) with margin.
+STAGING_IDLE_SWEEP = 3600
+STAGING_ORPHAN = 10 * 3600
 
 
 def lanes_switch_on(root):
@@ -1540,7 +1555,7 @@ class SolePublisher:
         self.lanes_seen = False
         self.staging_seen = {}    # staging tag -> (oid, first seen): a tag never offered goes after STAGING_SWEEP.
         self.staging_swept = 0
-        self.staging_idle = time.time()  # (the last sweep that read the tags: the ungated one is due STAGING_IDLE_SWEEP later)
+        self.staging_idle = 0     # (the last sweep that read the tags: none yet, so the first one is ungated: round 10)
         self.main_lock = main_lock  # None: MAIN_LOCK, read at the push (tests point it at a private file).
         self.lane_checks = {}     # The lint of lane rows on the proposed tree, by (main, row, files, chain).
         self.batch_turn = False   # Width too small for both: whether [batch] rows had the last turn's slot.
@@ -1721,11 +1736,14 @@ class SolePublisher:
         rows = [row for row in waiting() if row.get('lane', 'pr') == 'pr']
         return_to_review(self.root, rows)
         return_lane(lanes, 'publisher-off')  # The lanes plan again; their next offer finds admission closed.
+        # Round 10: the places split rows hold end with the publisher (the lanes push themselves now, in main's order;
+        # a hold left would keep a later review of its path 'blocked' in review_state for ever).
+        released = int(store('SET synchronous_commit = on;\nSELECT merger_handoff.release_held(NULL, NULL);') or 0)
         if current_plan() is None:
             self.barrier(False)  # Nothing staged, nothing undecided of the publisher's: ordinary publication resumes.
             self.drained = True
-        self.log(f'control off: admission closed, {len(rows)} reviews and {len(lanes)} lane rows returned; '
-                 'the ordinary path resumes')
+        self.log(f'control off: admission closed, {len(rows)} reviews and {len(lanes)} lane rows returned, '
+                 f'{released} held files released; the ordinary path resumes')
 
     def return_rows(self, rows):
         if rows:

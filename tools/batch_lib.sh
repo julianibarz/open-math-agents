@@ -994,23 +994,41 @@ alone_mem() { local m=${CHECK_MEM_ALONE:-13G}
 # reads as off for the rest of that job: main's behaviour (the lane pushes itself, after the decision of any row it has
 # already offered); the next job reads the new switch from its own checkout. A switch turned off or removed is seen at
 # once (off, or no such file in main's tree).
+# Round 10 (Neon P2): renewing the switch ("use T1" -> "use T2" on main) is routine, and round 9 read the new blob as off
+# for the rest of every running job (neither in the blob-less $WS nor in the job's checkout): every batch-pr shard and
+# site_land job pushed its landings itself while the sole publisher was active. Now a job that STARTED under use (its own
+# checkout's copy reads "use <expiry>" with the expiry after that checkout was written) never falls back to pushing on a
+# switch it cannot read: it may make the one lazy fetch of the new blob (a job under use only: with the switch off,
+# still zero fetches), and when that read fails too it answers 2: stop landing (the files keep their place, the landing
+# is left for a later pass), never "off". A switch turned off or removed is still seen at once.
+# publisher_lanes_on <commit of main>: 0 the lanes go through the publisher; 1 off; 2 unreadable in a job started under
+# use: land nothing now (the callers: tools/batch_pr.sh, tools/site_batch.sh).
 publisher_lanes_on() {
-  local line mode exp oid f
+  local line mode exp oid f started=0 at
   [[ -n ${1:-} ]] || return 1
+  f=${ROOT:-}/.github/publisher-lanes
+  if [[ -n ${ROOT:-} && -f $f ]]; then
+    read -r mode exp _ < "$f" || :
+    at=$(stat -c %Y -- "$f" 2>/dev/null) || at=$(date +%s)
+    [[ $mode == use && $exp =~ ^[0-9]{1,12}$ ]] && (( 10#$exp > at )) && started=1
+  fi
   # (ls-tree first, from the trees alone: no such file costs no blob fetch in the blob-less clone)
   # (a tree not in this clone (a tree-less one): read as before, fetching it)
   line=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" ls-tree "$1" -- .github/publisher-lanes 2>/dev/null) ||
-    line=$(git -C "$WS" ls-tree "$1" -- .github/publisher-lanes 2>/dev/null) || return 1
+    line=$(git -C "$WS" ls-tree "$1" -- .github/publisher-lanes 2>/dev/null) || return $(( started ? 2 : 1 ))
   oid=$(awk '$2 == "blob" { print $3; exit }' <<< "$line")
   [[ $oid =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || return 1
-  f=${ROOT:-}/.github/publisher-lanes
   if GIT_NO_LAZY_FETCH=1 git -C "$WS" cat-file -e "$oid" 2>/dev/null; then
-    line=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" cat-file blob "$oid" 2>/dev/null | head -1) || return 1
+    line=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" cat-file blob "$oid" 2>/dev/null) || return $(( started ? 2 : 1 ))
   elif [[ -n ${ROOT:-} && -f $f && $(git -C "$WS" hash-object --no-filters -- "$f" 2>/dev/null) == "$oid" ]]; then
-    line=$(head -1 "$f") || return 1
+    line=$(cat -- "$f") || return $(( started ? 2 : 1 ))
+  elif (( started )); then
+    # (the switch changed on main since this job started under use: its one lazy fetch; unreadable: land nothing)
+    line=$(timeout -k 5 60 git -C "$WS" cat-file blob "$oid" 2>/dev/null) || return 2
   else
-    line=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" cat-file blob "$oid" 2>/dev/null | head -1) || return 1
+    line=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" cat-file blob "$oid" 2>/dev/null) || return 1
   fi
+  line=${line%%$'\n'*}
   read -r mode exp _ <<< "$line"
   [[ $mode == use && $exp =~ ^[0-9]{1,12}$ ]] && (( 10#$exp > $(date +%s) ))
 }

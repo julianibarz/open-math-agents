@@ -50,6 +50,11 @@
 --   one of its paths (review.split_until) until its lane's re-offer replaces it or the hold expires (then it is returned
 --   whole: 'split-expired'), so no later filing lands on a path while the earlier one is being offered again.
 --   schema_version ('035', 9).
+-- * Round 10 (phaseb-integrated): a hold never ends by time (review_file.held: every file of a split row, the given-back
+--   one too, until the lane's offer of that same filing takes it over, or release_held(); split_until only marks the row
+--   'split-expired'); review_file.seq keeps a re-offered file's same-second tie-break; crossed() returns files on real
+--   cycles only (waits to each path's first row; a held first is a sink), and splits [site] rows only while a cycle has
+--   one (no cycle consists of [pr]/[batch] rows alone). schema_version ('035', 10).
 -- * Round 7 (phaseb-integrated): eligible() (frontier, frontier_by_lane, pending, both stage()): deadlock-free when
 --   per-file filing orders of multi-file rows cross; schema_version ('035', 7) names this schema for the lanes.
 -- * Round 6 (phaseb-integrated): publisher_landings(commits): which commits are the sole publisher's batch/site
@@ -214,12 +219,40 @@ create table if not exists merger_handoff.review_file (
     filing_at timestamptz not null,
     primary key (review_id, path)
 );
-insert into merger_handoff.review_file (review_id, path, blob, mode, filing_at)
-    select id, path, blob, mode, filing_at from merger_handoff.review r
+-- Round 10: seq, the per-path tie-break among files filed in the same second (producers file whole seconds:
+-- tools/site_batch.sh, GitHub's createdAt). A file offered again keeps its first seq (offer: a [pr]/[batch] row the
+-- earliest seq of its (lane, ref_key); a [site] file the earliest of the same claim and path, or of the same receipt: path,
+-- blob and filing time, under any claim), so a re-offer, which gets a new id, never loses a tie it held. held: the file
+-- of a row split for crossing (split_crossed) keeps its place on its path until its lane's offer of the same filing
+-- takes it over (offer), or release_held(); given_back: the one file the split gave back (its receipt comes back under a
+-- later claim, so the re-offer of the rest under the same claim does not release it).
+alter table merger_handoff.review_file
+    add column if not exists seq bigint,
+    add column if not exists held boolean not null default false,
+    add column if not exists given_back boolean not null default false;
+insert into merger_handoff.review_file (review_id, path, blob, mode, filing_at, seq)
+    select id, path, blob, mode, filing_at, id from merger_handoff.review r
     where r.lane = 'pr' and not exists (select from merger_handoff.review_file f where f.review_id = r.id);
+update merger_handoff.review_file set seq = review_id where seq is null;
+alter table merger_handoff.review_file alter column seq set not null;
 
 drop index if exists merger_handoff.review_waiting;
-create index if not exists review_file_order on merger_handoff.review_file (path, filing_at, review_id);
+drop index if exists merger_handoff.review_file_order;
+create index review_file_order on merger_handoff.review_file (path, filing_at, seq, review_id);
+create index if not exists review_file_held on merger_handoff.review_file (review_id) where held;
+-- Upgrading a revision-9 store: its split rows (split_until set) hold every file again, the given-back one included.
+do $do$
+begin
+    if to_regclass('merger_handoff.schema_version') is null then
+        return;   -- (a store before revision 7: no split rows)
+    end if;
+    if exists (select from merger_handoff.schema_version where migration = '035' and revision < 10) then
+        update merger_handoff.review_file f set held = true, given_back = (r.returned_reason = 'crossed ' || f.path)
+            from merger_handoff.review r
+            where r.id = f.review_id and r.disposition = 'retry' and r.split_until is not null;
+    end if;
+end;
+$do$;
 create index if not exists review_undecided on merger_handoff.review (filing_at, id) where disposition is null;
 create index if not exists review_pr_head on merger_handoff.review (pr, head) where lane = 'pr';
 -- Entry-hash lookups for the never-twice rule across site claims (site_duplicate).
@@ -236,7 +269,7 @@ returns boolean language sql stable set search_path = merger_handoff, pg_catalog
         select from review_file f
         join review_file g on g.path = f.path and g.review_id <> f.review_id
         join review o on o.id = g.review_id and o.disposition is null
-        where f.review_id = item and (g.filing_at, g.review_id) < (f.filing_at, f.review_id));
+        where f.review_id = item and (g.filing_at, g.seq, g.review_id) < (f.filing_at, f.seq, f.review_id));
 $$;
 
 -- Round 8: per-file resolution. Every file of an undecided row is ordered on its own path by (path, file filing_at, id),
@@ -274,23 +307,38 @@ $$;
 -- back as an ok row, or to expire). The hold ends when its lane's next offer of the same (lane, ref_key) is taken
 -- (offer: the reservation passes to the re-offered row, with its own per-file filing times), or when it expires
 -- (split_crossed: returned whole, 'split-expired'). Progress: as below, with each hold finite.
--- True when row r holds file_path in the per-path order: undecided, or being split (its hold not expired) and file_path
--- is not the one file it gave back (that file is its lane's to offer again, or its author's to send again).
+-- Round 10 (both reviewers). (1) A hold never ends by time alone: round 9 returned a split row whole after 900 s and its
+-- paths went to later filings (S/B/C: S's lane restarted or its landing budget ended, C landed x first, S was then
+-- path-on-main). Now every file of a split row, the given-back one too, keeps its place (review_file.held) until the
+-- lane's offer of that same filing takes it over (offer: the same claim or PR, or the same receipt under a later claim:
+-- path, blob and filing time), or release_held() (the switch going off: drain; an operator). split_until is now only
+-- the time the lane is told again: past it split_crossed() marks the row 'split-expired' (its lane's sweep, or a later
+-- claim, offers its receipts again, in their own filing order: same filing times, same seq), and the files stay held.
+-- (2) crossed() names only rows on a real cycle: waits go to the first row of a path (only it can land there next), a
+-- held first is a sink (its lane offers it again), and a row returns a file only when the row first on that path leads
+-- back to it through such waits. A row that merely waits behind others is held (round 9 returned A.x in
+-- P {w 09:00}, B {w 10:00, x 10:00}, A {x 10:10, y 10:10}, and tools/batch_pr.sh rejected that valid file).
+-- (3) Only [site] rows are split while a cycle has one. Every [pr] and [batch] row has one place on all of its paths
+-- (one filing time, one seq: offer), so two of them always compare the same way on every path they share and no cycle
+-- consists of them alone: each cycle holds a row whose files are filed at different times, a [site] row. A [batch] row
+-- is split only if no [site] row is on any cycle (a batch request that gave its files different filing times);
+-- tools/batch_pr.sh then offers it whole again, never rejecting the file.
+-- True when row r holds file_path in the per-path order: undecided, or that file held for a split.
 create or replace function merger_handoff.reserves(r merger_handoff.review, file_path text)
 returns boolean language sql stable set search_path = merger_handoff, pg_catalog as $$
-    select r.disposition is null or (r.disposition = 'retry' and r.split_until > clock_timestamp()
-                                     and r.returned_reason is distinct from 'crossed ' || file_path);
+    select r.disposition is null
+        or exists (select from review_file h where h.review_id = r.id and h.path = file_path and h.held);
 $$;
 
 drop function if exists merger_handoff.path_order();
 create function merger_handoff.path_order()
-returns table (id bigint, path text, filing_at timestamptz, first bigint, live boolean)
+returns table (id bigint, path text, filing_at timestamptz, seq bigint, first bigint, live boolean)
 language sql stable set search_path = merger_handoff, pg_catalog as $$
-    select g.review_id, g.path, g.filing_at,
-           first_value(g.review_id) over (partition by g.path order by g.filing_at, g.review_id),
+    select g.review_id, g.path, g.filing_at, g.seq,
+           first_value(g.review_id) over (partition by g.path order by g.filing_at, g.seq, g.review_id),
            r.disposition is null
     from review_file g join review r on r.id = g.review_id
-    where merger_handoff.reserves(r, g.path);
+    where r.disposition is null or g.held;
 $$;
 
 create or replace function merger_handoff.eligible()
@@ -300,26 +348,38 @@ $$;
 
 create or replace function merger_handoff.crossed()
 returns table (id bigint, path text) language sql stable set search_path = merger_handoff, pg_catalog as $$
-    with o as materialized (
+    with recursive o as materialized (
         select * from merger_handoff.path_order()
     ), ok as materialized (
         select o.id from o group by o.id having bool_and(o.live and o.first = o.id)
-    ), split as (
-        select o.id, o.path, o.filing_at from o
-        join review r on r.id = o.id and r.lane <> 'pr'
-        where o.live and o.first <> o.id and not exists (select from ok where ok.id = o.first)
-          -- (first on that path a row being split: held, not crossed; it comes back, or its hold expires)
-          and exists (select from o f where f.id = o.first and f.path = o.path and f.live)
-          and exists (select from o m where m.id = o.id and m.first = m.id)
+    ), lead as materialized (
+        -- (live rows first on some path and not free to land: the only rows a wait can lead to)
+        select distinct o.id from o where o.live and o.first = o.id and o.id not in (select ok.id from ok)
+    ), w as materialized (
+        -- each wait of a live row: a path it is not first on, whose first row is one of those (an ok first lands first;
+        -- a held first is offered again by its lane: neither is part of a cycle)
+        select o.id, o.path, o.filing_at, o.seq, o.first from o
+        where o.live and o.first <> o.id and o.first in (select l.id from lead l)
+    ), reach (origin, via, node) as (
+        select w.id, w.path, w.first from w where w.id in (select l.id from lead l)
+        union
+        select r.origin, r.via, w.first from reach r join w on w.id = r.node where r.node <> r.origin
+    ), cand as (
+        select w.id, w.path, w.filing_at, w.seq, v.lane
+        from (select distinct r.origin, r.via from reach r where r.node = r.origin) c
+        join w on w.id = c.origin and w.path = c.via
+        join review v on v.id = c.origin and v.lane <> 'pr'
     )
-    -- (one file per row and turn: the latest-filed of its crossed files, the one most likely behind)
-    select distinct on (s.id) s.id, s.path from split s order by s.id, s.filing_at desc, s.path;
+    -- (one file per row and turn: the latest-filed of its files on a cycle)
+    select distinct on (c.id) c.id, c.path from cand c
+    where c.lane = 'site' or not exists (select from cand s where s.lane = 'site')
+    order by c.id, c.filing_at desc, c.seq desc, c.path;
 $$;
 
--- Round 9: the sole publisher's split, one call per turn, atomic: expired holds are returned whole ('split-expired'), then
--- every crossed() row gives back its one file ('crossed <path>', as return_lane) and keeps its reservation on all its
--- paths for hold_seconds. Answers each split row with its file and all its paths (the publisher selects none of those
--- paths again in this turn). Nothing during a push.
+-- The sole publisher's split, one call per turn, atomic: rows whose split_until has passed are marked 'split-expired'
+-- (still held), then every crossed() row gives back its one file ('crossed <path>', as return_lane) and every file of it
+-- is held (round 10). Answers each split row with its file and all its paths (the publisher selects none of those paths
+-- again in this turn). Nothing during a push.
 create or replace function merger_handoff.split_crossed(hold_seconds integer)
 returns table (id bigint, path text, paths text[]) language plpgsql set search_path = merger_handoff, pg_catalog as $$
 begin
@@ -340,9 +400,34 @@ begin
                             split_until = clock_timestamp() + make_interval(secs => hold_seconds)
         from c where r.id = c.id and r.disposition is null and r.lane <> 'pr'
         returning r.id, c.path
+    ), kept as (
+        update review_file f set held = true, given_back = (f.path = d.path)
+        from done d where f.review_id = d.id
+        returning f.review_id
     )
     select d.id, d.path, array(select f.path from review_file f where f.review_id = d.id order by f.path)
-    from done d order by d.id;
+    from done d order by d.id;   -- (kept runs whatever reads it: a data-modifying CTE always does)
+end;
+$$;
+
+-- Round 10: a lane (or the operator) gives up the held places of its split rows: lane_name and key, or every hold when
+-- lane_name is null (the sole publisher's drain: the switch is off and the lanes push themselves). Answers how many files
+-- were released.
+create or replace function merger_handoff.release_held(lane_name text, key text)
+returns integer language plpgsql set search_path = merger_handoff, pg_catalog as $$
+declare
+    released integer;
+begin
+    perform 1 from publisher where singleton for update;
+    update review_file f set held = false, given_back = false
+        from review r
+        where r.id = f.review_id and f.held
+          and (lane_name is null or (r.lane = lane_name and (key is null or r.ref_key = key)));
+    get diagnostics released = row_count;
+    update review r set split_until = null
+        where r.split_until is not null
+          and not exists (select from review_file f where f.review_id = r.id and f.held);
+    return released;
 end;
 $$;
 
@@ -366,6 +451,8 @@ declare
     limits publisher_limits;
     single jsonb;
     target bigint;
+    staged jsonb;
+    row_seq bigint;
 begin
     select * into limits from effective_limits();
     if pending_limit is not null and pending_limit not between 1 and limits.pending then
@@ -434,6 +521,24 @@ begin
             return 'full';
         end if;
     end if;
+    -- Round 10: each file's seq (the same-second tie-break), read before the row is replaced: the earliest this filing
+    -- already had. [pr]/[batch]: one for the whole row, the earliest of its (lane, ref_key) (one place on every path, as
+    -- its one filing time). [site]: per file, the earliest of the same claim on that path, or of the same receipt (path,
+    -- blob and filing time) under any claim. None: the row's own id (below).
+    if incoming.lane <> 'site' then
+        select min(g.seq) into row_seq from review_file g join review o on o.id = g.review_id
+            where o.lane = incoming.lane and o.ref_key = incoming.ref_key;
+    end if;
+    select coalesce(jsonb_agg(jsonb_build_object(
+               'path', f.path, 'blob', f.blob, 'mode', f.mode, 'filing_at', coalesce(f.filing_at, incoming.filing_at),
+               'seq', case when incoming.lane <> 'site' then row_seq else (
+                   select min(g.seq) from review_file g join review o on o.id = g.review_id
+                   where o.lane = 'site' and g.path = f.path
+                     and (o.ref_key = incoming.ref_key
+                          or (g.blob = f.blob and g.filing_at = coalesce(f.filing_at, incoming.filing_at)))) end)),
+           '[]'::jsonb)
+        into staged
+        from jsonb_to_recordset(incoming.files) f(path text, blob text, mode text, filing_at timestamptz);
     if existing.id is not null then
         target := existing.id;
         update review set pr = incoming.pr, checked_base = incoming.checked_base,
@@ -454,14 +559,24 @@ begin
                 incoming.landing, case when shadow then 'shadow' end)
         returning id into target;
     end if;
-    insert into review_file (review_id, path, blob, mode, filing_at)
-        select target, f.path, f.blob, f.mode, coalesce(f.filing_at, incoming.filing_at)
-        from jsonb_to_recordset(incoming.files) f(path text, blob text, mode text, filing_at timestamptz);
-    -- Round 9: the lane's re-offer after a split (a [site] claim offers the rest under a new head) takes over the
-    -- split row's reservation: the split row's hold ends here.
+    insert into review_file (review_id, path, blob, mode, filing_at, seq)
+        select target, f.path, f.blob, f.mode, f.filing_at, coalesce(f.seq, target)
+        from jsonb_to_recordset(staged) f(path text, blob text, mode text, filing_at timestamptz, seq bigint);
+    -- Round 10: the lane's offer takes over the places its split rows hold (round 9: the whole hold of the same
+    -- (lane, ref_key), and a hold that ended by time). Released: a held file of the same filing on a path this row holds
+    -- now (the same ref_key, or the same blob and filing time: a receipt given back and offered by a later claim); and
+    -- every other held file of the same (lane, ref_key) except the given-back one (the lane offered its rest without it
+    -- on purpose: landed meanwhile, or no longer its; the given-back file comes back under a later claim).
     if not shadow then
-        update review set split_until = null
-            where lane = incoming.lane and ref_key = incoming.ref_key and id <> target and split_until is not null;
+        update review_file h set held = false, given_back = false
+            from review o
+            where o.id = h.review_id and h.held and o.id <> target and o.lane = incoming.lane
+              and ((o.ref_key = incoming.ref_key and not h.given_back)
+                   or exists (select from review_file n where n.review_id = target and n.path = h.path
+                              and (o.ref_key = incoming.ref_key or (n.blob = h.blob and n.filing_at = h.filing_at))));
+        update review r set split_until = null
+            where r.split_until is not null and r.lane = incoming.lane
+              and not exists (select from review_file f where f.review_id = r.id and f.held);
     end if;
     return case when shadow then 'shadow' else 'acknowledged' end;
 end;
@@ -935,11 +1050,12 @@ $$;
 -- "028"). Revision 7: publisher_landings(commits) and eligible() are present. Revision 8: per-file eligible() and
 -- crossed(), credit.final_paths and finalize_lane_items() (the D1 side of a lane credit, which the rollback requires).
 -- Revision 9: review.split_until and split_crossed() (a split row keeps its reservations until it is offered again).
+-- Revision 10: review_file.seq / held / given_back, release_held(), cycle-only crossed() (holds never end by time).
 create table if not exists merger_handoff.schema_version (
     migration text primary key check (migration ~ '^[0-9]{3}$'),
     revision integer not null check (revision >= 1)
 );
-insert into merger_handoff.schema_version (migration, revision) values ('035', 9)
+insert into merger_handoff.schema_version (migration, revision) values ('035', 10)
     on conflict (migration) do update set revision = greatest(merger_handoff.schema_version.revision, excluded.revision);
 
 revoke all on all tables in schema merger_handoff from public;

@@ -2341,7 +2341,7 @@ lane_restore_pending() {
 # far decided): the caller pushes itself; 4: the staging push declined these files (LANE_REFUSED, LANE_REFUSED_OUT):
 # the caller splits them as a refused push
 lane_land_site() {
-  local tries=0 max=${SITE_LANE_OFFERS:-3} res key at i o req c t again=0 rq rans held stage w sc perr pr=0
+  local tries=0 max=${SITE_LANE_OFFERS:-3} res key at i o req c t again=0 rq rans held stage w sc perr pr=0 plo
   LANES_USED=1
   [[ $max =~ ^[1-9][0-9]?$ ]] || max=3
   # (a row of this claim offered earlier in this run and not decided then: its decision first, one row at a time)
@@ -2350,7 +2350,9 @@ lane_land_site() {
     [[ -z $stop ]] || return 0
     lu_fetch || { lane_stopped "main could not be fetched"; return; }
     LIVE=$("${G[@]}" rev-parse refs/batch/main)
-    if ! publisher_lanes_on "$LIVE"; then log "the lanes' switch went off: this landing pushes itself"; return 3; fi
+    plo=0; publisher_lanes_on "$LIVE" || plo=$?
+    if (( plo == 2 )); then lane_stopped "the lanes' switch on main could not be read"; return; fi
+    if (( plo )); then log "the lanes' switch went off: this landing pushes itself"; return 3; fi
   fi
   while (( tries < 10#$max )); do
     if (( tries > 0 || again )); then
@@ -2358,7 +2360,10 @@ lane_land_site() {
       LIVE=$("${G[@]}" rev-parse refs/batch/main)
       # (the switch again at every retry, on the main just fetched: the row offered before is decided (returned), so
       # once the lanes are off this landing goes back to pushing itself, as the push loop's own read would decide)
-      if ! publisher_lanes_on "$LIVE"; then log "the lanes' switch went off: this landing pushes itself"; return 3; fi
+      plo=0; publisher_lanes_on "$LIVE" || plo=$?
+      # (round 10: unreadable in a job started under use: nothing pushed on it; the files keep their place)
+      if (( plo == 2 )); then lane_stopped "the lanes' switch on main could not be read"; return; fi
+      if (( plo )); then log "the lanes' switch went off: this landing pushes itself"; return 3; fi
     fi
     (( again )) || tries=$(( tries + 1 )); again=0
     lane_rescan "$LIVE"
@@ -2495,7 +2500,11 @@ if (( has_accepted )); then
     # (.github/publisher-lanes on main, read again before every push of this landing (after the look for a push of its
     # own that landed): once the lanes go through the publisher, it lands the queue's head, lane_land_site, and this
     # landing never pushes after the switch; a wave it cut returns as a cut wave does, without land_finish)
-    if publisher_lanes_on "$LIVE"; then
+    plo=0; publisher_lanes_on "$LIVE" || plo=$?
+    # (round 10: a switch this job cannot read after it started under use: never pushed on it, the files keep their
+    # place; a wave returns cut)
+    if (( plo == 2 )); then lane_stopped "the lanes' switch on main could not be read" || return 0; break; fi
+    if (( plo == 0 )); then
       lanes_seen=1; lr=0; lane_land_site || lr=$?
       if (( lr == 3 )); then continue; fi   # (the switch went off between two offers: pushed here, as before the switch)
       if (( lr == 4 )); then   # (the staging push refused these files: split as a refused push of main, below)

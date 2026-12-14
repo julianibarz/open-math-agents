@@ -403,6 +403,17 @@ def publisher_landings(commits):
     return '035', found
 
 
+def release_held(lane, ref_key):
+    """Round 10: give up the places a lane's split rows of this key still hold (035 release_held): the lane will never
+    offer those files again (an operator's call too). Answers how many files were released."""
+    if lane not in ('batch', 'site') or not REF_KEY.fullmatch(ref_key):
+        raise ValueError('invalid lane identity')
+    answer = store(f'SELECT merger_handoff.release_held({literal(lane)}, {literal(ref_key)});')
+    if not re.fullmatch(r'[0-9]{1,9}', answer):
+        raise RuntimeError('invalid durable answer')
+    return int(answer)
+
+
 def review_state(pr, head, path=None):
     if type(pr) is not int or not 0 < pr < 2**31 or not OID.fullmatch(head):
         raise ValueError('invalid review identity')
@@ -574,6 +585,10 @@ def main(args):
         print(f'store {version}')
         for commit in sorted(found):
             print(commit, found[commit])
+        return
+    if action == 'release-held':
+        lane, ref_key = arguments
+        print(release_held(lane, ref_key))
         return
     if action == 'wait':
         lane, ref_key, head, timeout = arguments

@@ -741,6 +741,8 @@ class FakeHandoff:
                 return '\n'.join(out)
             if 'merger_handoff.split_crossed(' in sql:  # (PR rows only here: one file each, never crossed)
                 return ''
+            if 'merger_handoff.release_held(NULL, NULL)' in sql:  # (the drain: no split rows here)
+                return '0'
             if 'FROM merger_handoff.attempt' in sql:
                 return json.dumps(self.attempt) if self.attempt else ''
             if 'merger_handoff.stage(' in sql:

@@ -252,6 +252,7 @@ $$;
 drop function if exists merger_handoff.eligible();
 drop function if exists merger_handoff.crossed();
 drop function if exists merger_handoff.split_crossed(integer);
+drop function if exists merger_handoff.release_held(text, text);
 drop function if exists merger_handoff.reserves(merger_handoff.review, text);
 drop function if exists merger_handoff.path_order();
 drop function if exists merger_handoff.finalize_lane_items(text, merger_handoff.oid, text[]);

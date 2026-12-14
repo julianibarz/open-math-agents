@@ -40,6 +40,26 @@ once=$(shape)
 apply 035_publisher.sql
 [[ $(shape) == "$once" && $once != "$before" ]]
 can 'jsonb, integer, boolean'
+# Round 10: a revision-9 store's split rows (split_until set) hold every file after the upgrade, the given-back one
+# marked; release_held gives them up, and applying 035 again (revision 10 now) holds nothing again.
+q -c "select merger_handoff.admission(now() + interval '1 minute')" >/dev/null
+q -c "select merger_handoff.offer(jsonb_build_object('lane', 'site', 'ref_key', 'c9', 'head', '$head',
+        'checked_base', '$head', 'filing_at', '2026-12-13T10:00:00Z',
+        'files', jsonb_build_array(jsonb_build_object('path', 'proofs/u.lean', 'blob', '$head', 'mode', 'new'),
+                                   jsonb_build_object('path', 'proofs/v.lean', 'blob', '$head', 'mode', 'new'))))" >/dev/null
+q -c "update merger_handoff.review set disposition = 'retry', returned_reason = 'crossed proofs/v.lean',
+        split_until = now() + interval '1 minute' where ref_key = 'c9';
+      update merger_handoff.schema_version set revision = 9" >/dev/null
+apply 035_publisher.sql
+held9() { q -c "select coalesce(string_agg(f.path || ' ' || f.held || ' ' || f.given_back, ',' order by f.path), '-')
+                from merger_handoff.review_file f join merger_handoff.review r on r.id = f.review_id where r.ref_key = 'c9'"; }
+[[ $(held9) == "proofs/u.lean true false,proofs/v.lean true true" ]] || { echo "FAIL: a revision-9 split row after the upgrade: $(held9)" >&2; exit 1; }
+[[ $(q -c "select revision from merger_handoff.schema_version where migration = '035'") == 10 ]]
+[[ $(q -c "select merger_handoff.release_held('site', 'c9')") == 2 ]]
+apply 035_publisher.sql
+[[ $(held9) == "proofs/u.lean false false,proofs/v.lean false false" ]] || { echo "FAIL: held again by a second apply: $(held9)" >&2; exit 1; }
+q -c "delete from merger_handoff.review where ref_key = 'c9'" >/dev/null
+q -c "select merger_handoff.admission(null)" >/dev/null
 # A 028 row has no createdAt: its filing time is a stand-in that never meets a real one on a path (below).
 [[ $(q -c "select filing_known from merger_handoff.review") == f ]]
 # With the switch off (no sole publisher admission yet) every limit is still 028's.
