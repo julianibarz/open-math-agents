@@ -111,7 +111,7 @@ class LaneRecheck(fixture.PublisherTest):
     def offer_batch(self, number, files, base=None, at='2026-12-13T10:01:00Z'):
         base = base or self.remote_main()
         head = self.commit_on(base, files, f'batch {number}')
-        self.git('push', '-q', 'origin', f'{head}:refs/pull/{number}/head')
+        self.git('push', '-q', 'origin', f'+{head}:refs/pull/{number}/head')
         blobs = {path: self.git('rev-parse', f'{head}:{path}') for path in files}
         message = f'[batch] {len(files)} files from @carol (#{number})\n\n' + '\n'.join(files)
         request = dict(files=[dict(path=p, blob=b, mode='new') for p, b in blobs.items()], receipts=[],
@@ -201,14 +201,45 @@ class LaneRecheck(fixture.PublisherTest):
         base = self.advance_main({'statements/known2.lean': statement})
         key = self.offer_site('c1', {'proofs/known2.lean': PROOF}, base=base)
         self.advance_main({'statements/known2.lean': statement + '-- changed\n'})
-        # A proof whose statement lands earlier in the same push (a [batch] row filed first) lands.
-        batch = self.offer_batch(63, {'statements/known9.lean': statement}, at='2026-12-13T09:59:00Z')
+        # A proof whose statement lands in the same push from another row OF ITS CLAIM (the claim's check read that very
+        # file) lands. (Round 4: one whose statement another lane's row lands is returned: below.)
+        batch = self.offer_batch(63, {'statements/known8.lean': statement}, at='2026-12-13T09:59:00Z')
+        supplier = self.offer_site('c2', {'statements/known9.lean': statement}, seq=3)
         dependent = self.offer_site('c2', {'proofs/known9.lean': PROOF}, seq=5)
         publisher.observe()
         before, after = self.turn(publisher)
         self.assertEqual(self.outcome('site', 'c1', key), 'returned prerequisite-changed proofs/known2.lean')
         self.assertTrue(self.outcome('batch', '63', batch).startswith('merged '))
+        self.assertEqual(self.outcome('site', 'c2', supplier), f'merged {after}')
         self.assertEqual(self.outcome('site', 'c2', dependent), f'merged {after}')
+
+    def test_a_prerequisite_only_another_lanes_row_supplies_is_returned(self):
+        # Round 4: the lane checked proofs/known9.lean on checked_base, where its statement is absent; a [batch] row of
+        # another pull request lands statements/known9.lean in the same push. 9702379 took that as the prerequisite
+        # (any selected row supplying the path), though the lane never checked the proof against that file.
+        publisher = self.start()
+        statement = 'import Mathlib\nnamespace OMA.S_x\ntheorem main : True := trivial\nend OMA.S_x\n'
+        batch = self.offer_batch(64, {'statements/known9.lean': statement}, at='2026-12-13T09:59:00Z')
+        dependent = self.offer_site('c3', {'proofs/known9.lean': PROOF}, seq=5)
+        before, after = self.turn(publisher)
+        self.assertTrue(self.outcome('batch', '64', batch).startswith('merged '))
+        self.assertEqual(self.outcome('site', 'c3', dependent), 'returned prerequisite-changed proofs/known9.lean')
+        self.assertEqual(writer.git(self.private, 'ls-tree', '--name-only', after, '--', 'proofs/known9.lean'), '')
+
+    def test_a_prerequisite_of_an_undecided_row_outside_the_selection_is_not_taken_as_absent(self):
+        # Round 4: the claim's statement row is undecided but not in this turn's selection (the frontier holds a
+        # limited number of rows a lane: one here, and the proof's row was filed first); the proof is selected alone.
+        # 9702379 took "absent at checked_base and not pending" from the selection only, and landed the proof on a
+        # tree without its statement. The undecided rows are read from the store.
+        publisher = self.start()
+        statement = 'import Mathlib\nnamespace OMA.S_x\ntheorem main : True := trivial\nend OMA.S_x\n'
+        dependent = self.offer_site('c4', {'proofs/known9.lean': PROOF}, seq=5, at='2026-12-13T10:00:00Z')
+        supplier = self.offer_site('c4', {'statements/known9.lean': statement}, seq=3, at='2026-12-13T10:05:00Z')
+        with patch.object(writer.frontier, '__defaults__', (1, None)):
+            before, after = self.turn(publisher)
+        self.assertEqual(self.outcome('site', 'c4', dependent), 'returned prerequisite-dropped proofs/known9.lean')
+        self.assertEqual(writer.git(self.private, 'ls-tree', '--name-only', after, '--', 'proofs/known9.lean'), '')
+        self.assertNotEqual(self.outcome('site', 'c4', supplier), 'returned')  # (it lands later, or waits)
 
     def test_lint_runs_again_on_the_proposed_tree_when_its_inputs_changed(self):
         publisher = self.start()
@@ -356,6 +387,30 @@ class LaneRecheck(fixture.PublisherTest):
         self.assertEqual(sql("SELECT disposition FROM merger_handoff.review "
                              f"WHERE lane = 'pr' AND head = '{self.rows[0]['head']}'"), 'retry')
 
+    def test_two_heads_of_one_batch_pr_never_land_in_one_push(self):
+        # Round 4: two undecided [batch] rows of PR 80 (head H1, then H2 with other files). 9702379 read the second head
+        # in a GraphQL read of its own, so both passed (each read a snapshot of its own) and both landed in one push.
+        # One revision of a pull request per plan, and each number read once per snapshot.
+        publisher = self.start()
+        first = self.offer_batch(80, {'proofs/known2.lean': PROOF})
+        # (the first head's objects are in the publisher's clone already: its row is buildable after the PR moved on)
+        writer.git(self.private, 'fetch', '-q', 'origin', '+refs/pull/80/head:refs/keep/80')
+        second = self.offer_batch(80, {'proofs/known3.lean': PROOF + '\n'}, at='2026-12-13T10:02:00Z')
+        reads, reader = [], publisher.read
+
+        def read(members, missing=None):
+            reads.append([member.pr for member in members])
+            return reader(members, missing)
+
+        publisher.read = read
+        before, after = self.turn(publisher)
+        self.assertNotEqual(after, before)
+        landed = [head for head in (first, second) if self.outcome('batch', '80', head).startswith('merged ')]
+        self.assertEqual(len(landed), 1, landed)
+        self.assertEqual(writer.git(self.private, 'rev-list', '--first-parent', '--count', f'{before}..{after}'), '1')
+        self.assertTrue(reads and all(numbers.count(80) <= 1 for numbers in reads), reads)
+        self.assertNotIn(80, [n for numbers in reads[1:] for n in numbers])  # (never a second read of PR 80 per plan)
+
     def test_width_one_alternates_between_batch_and_pr_rows(self):
         # 7107831 gave the one slot to a waiting [batch] row on every turn: PR rows waited for every batch.
         publisher = self.start(width=1)
@@ -422,6 +477,65 @@ class LaneRecheck(fixture.PublisherTest):
         self.assertEqual(sql('SELECT admit_until IS NULL FROM merger_handoff.publisher'), 't')
         self.assertEqual(offer_closed(self), 'closed')
 
+    def test_switch_off_keeps_ordinary_writers_out_until_the_attempt_is_resolved_and_drained(self):
+        # Round 4: the cut-over barrier. With the switch off the ordinary writers no longer stand aside, so while a
+        # staged attempt is unresolved, and until drain() has given every row back, writer-block-main holds them; the
+        # recovery runs under the runner's main lock. 9702379 set no barrier and recovered without the lock.
+        publisher = self.start()
+        publisher.main_lock = self.root / 'main.lock'
+        block = self.root / 'writer-block-main'
+        plan = dict(main_before='a' * 40, main_after='b' * 40, journal_before=None, journal_after='c' * 40,
+                    owner_before='d' * 40, owner_after='e' * 40, members=[])
+        staged = [plan]
+        reconciled = []
+        real_store = writer.store
+        (self.root / 'base/.github/merger-publisher').unlink()
+        publisher.owner = None
+        with patch.object(writer, 'current_plan', lambda: staged[0]), \
+                patch.object(writer, 'reconcile', lambda *args: reconciled.append(1) or False), \
+                patch.object(writer, 'remote_tips', lambda *args, **kw: {writer.MAIN: 'f' * 40, writer.JOURNAL: None,
+                                                                         writer.OWNER: 'd' * 40}), \
+                patch.object(writer, 'fence', lambda *args: 'e' * 40), \
+                patch.object(writer, 'store', lambda query: 'f' if 'release_fenced' in query else real_store(query)):
+            with writer.exclusive(publisher.main_lock) as held:
+                self.assertTrue(held)
+                self.assertEqual(publisher.step(), 10)
+                self.assertTrue(block.exists())
+                self.assertEqual(reconciled, [])  # (another writer holds the main lock: not recovered now)
+            publisher.step()
+            self.assertEqual(reconciled, [1, 1])  # (read, fenced, read again; release_fenced holds it)
+            self.assertTrue(block.exists())  # (still staged)
+            publisher.shutdown_barrier()
+            self.assertTrue(block.exists())
+        staged[0] = None
+        self.assertIsNone(publisher.step())  # drained
+        self.assertFalse(block.exists())
+        publisher.shutdown_barrier()
+        self.assertFalse(block.exists())
+
+    def test_unknown_filing_time_rows_are_given_back_not_published(self):
+        # Round 4: a 028-era PR row (filing_known false) closes its path to real-time offers while undecided (035
+        # offer), and 9702379 kept publishing it in its to_timestamp(pr) place. The sole publisher gives it back to
+        # review (the re-review offers it again with its createdAt) and never publishes it as it is.
+        publisher = self.start()
+        row = self.rows[0]
+        request = dict(files=[dict(path=row['path'], blob=row['blob'], mode=row['mode'])], receipts=[],
+                       parents=[row['head']], checked_base=row['checked_base'], policy_tree=row['policy_tree'],
+                       queue_row=row['queue_row'])
+        item = writer_admission.lane_request('pr', str(row['pr']), row['head'], '2026-12-13T09:00:00Z', request)
+        item.pop('filing_at')
+        self.assertEqual(writer_admission.offer(item), 'acknowledged')
+        self.assertEqual(sql("SELECT filing_known FROM merger_handoff.review WHERE lane = 'pr'"), 'f')
+        before, after = self.turn(publisher)
+        self.assertEqual(after, before)
+        self.assertEqual(sql("SELECT disposition FROM merger_handoff.review WHERE lane = 'pr'"), 'retry')
+        # Offered again with its filing time (the re-review): a known time, published.
+        self.offer_pr(row)
+        self.assertEqual(sql("SELECT filing_known FROM merger_handoff.review WHERE lane = 'pr'"), 't')
+        before, after = self.turn(publisher)
+        self.assertNotEqual(after, before)
+        self.assertEqual(sql("SELECT disposition FROM merger_handoff.review WHERE lane = 'pr'"), 'merged')
+
     def test_stale_staging_tags_are_swept_after_a_restart_while_the_lanes_switch_is_on(self):
         publisher = self.start()
         tag = 'refs/tags/oma-lane/site/c9/0123456789ab'
@@ -433,6 +547,16 @@ class LaneRecheck(fixture.PublisherTest):
         publisher.staging_swept = 0
         publisher.sweep_staging()
         self.assertEqual(writer.git(self.root, 'ls-remote', self.remote.as_uri(), tag), '')
+        # Round 4: the switch off again, a restarted publisher (no lane row seen), and a [site] row the lanes offered
+        # before: the store's record, not the switch, says there are tags to sweep.
+        (self.root / 'base/.github/publisher-lanes').unlink()
+        key = self.offer_site('c8', {'proofs/known2.lean': PROOF})
+        stage = sql("SELECT landing->>'objects_ref' FROM merger_handoff.review WHERE lane = 'site' AND ref_key = 'c8'")
+        sql(f"SELECT merger_handoff.return_lane(ARRAY(SELECT id FROM merger_handoff.review WHERE lane = 'site'), 'held')")
+        self.assertEqual(self.outcome('site', 'c8', key), 'returned held')
+        publisher.lanes_seen, publisher.staging_swept = False, 0
+        publisher.sweep_staging()
+        self.assertEqual(writer.git(self.root, 'ls-remote', self.remote.as_uri(), stage), '')
 
 
 def offer_closed(test):

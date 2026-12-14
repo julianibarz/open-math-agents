@@ -637,6 +637,18 @@ class PublisherStoreTest(Fixture):
         sql('UPDATE merger_handoff.publisher_limits SET credit_stop = 1;')
         self.assertEqual(offer(dict(self.request(), filing_at=filing_time('2026-12-13T10:00:00Z'))), 'acknowledged')
 
+    def test_a_return_reason_names_a_file_of_any_accepted_length(self):
+        # Round 4: the store accepts any path the lanes may offer (no length cap: 028's path check), so a returned reason
+        # naming one file has no cap either. 9702379 capped the stem at 200: return_lane raised for a 201-char stem, and
+        # the row failed every turn.
+        self.open_admission()
+        long = 'proofs/' + 'a' * 250 + '.lean'
+        request = dict(files=[dict(path=long, blob=oid(0x81), mode='new')], checked_base=self.base)
+        self.assertEqual(offer(lane_request('site', 'c1', oid(0x90), '2026-12-13T10:00:00Z', request)), 'acknowledged')
+        row = self.stored('site', 'c1')
+        self.assertEqual(sql(f"SELECT merger_handoff.return_lane(ARRAY[{row['id']}]::bigint[], 'lint {long}');"), 't')
+        self.assertEqual(self.cli('wait', 'site', 'c1', oid(0x90), '1'), f'returned lint {long}')
+
     def test_persistent_session_reuses_one_connection(self):
         with persistent():
             first = store('SELECT pg_backend_pid();')

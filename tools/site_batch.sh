@@ -891,10 +891,16 @@ if [[ ${1:-} == --sweep ]]; then
     if (( ot == 2 )); then log "receipt $seq: whether $p replaced a file could not be read"; printf '%s owed\n' "$seq" >> "$BC/credits"; continue; fi
     st=added; (( ot == 0 )) && st=modified
     res=$(credit_one "$seq" "$p" "$c" "$st")
+    # (a landing the publisher's journal names, publisher_landing: the store's credit of this file is settled once its
+    # credit is decided; a landing it does not name (a lane's own push) never asks the store, whatever secret is set.
+    # The journal, not .github/publisher-lanes: the publisher lands rows still queued after the switch went off. A
+    # journal that cannot be read: the file is recorded owed, not credited, so the next sweep decides)
+    if [[ $res == ok || $res == refused ]]; then
+      publisher_landing "$c"; pl=$?
+      if (( pl == 0 )); then printf '%s %s %s\n' "$c" "$p" "$seq" >> "$BC/settle"
+      elif (( pl == 2 )); then log "receipt $seq: whether $c is the publisher's could not be read (its journal): recorded owed"; res=owed; fi
+    fi
     printf '%s %s\n' "$seq" "$res" >> "$BC/credits"
-    # (a landing made while .github/publisher-lanes was on, publisher_lanes_at: the store's credit of this file is
-    # settled once its credit is decided; the switch never on, the store is never asked, whatever secret is set)
-    [[ $res == ok || $res == refused ]] && publisher_lanes_at "$c" && printf '%s %s %s\n' "$c" "$p" "$seq" >> "$BC/settle"
   done < <(jq -r '.files[] | [.seq, .path, .landedSha] | @tsv' <<< "$ans")
   # The store first, the site's credit state after: a file whose store credit could not be settled is recorded owed
   # (not credited), so the next sweep settles it again; credited with its store credit open would strand that credit
@@ -2176,15 +2182,30 @@ lane_stopped() {  # $1 why: a wave (land_until, not SITE_SPLIT=land) returns cut
   if (( land_until > 0 )) && [[ $SPLIT != land ]]; then lu_stop "$1"; return 1; fi
   stop=publisher; last_refusal=$1; log "$1: the files not landed keep their place"; return 0
 }
-lane_site_merged() {  # <commit> <key> then the row's indexes: landed in that commit (checked there when it can be read)
+# lane_commit_readable <commit>: 0 once the publisher's commit is in this clone (main fetched, else the commit itself,
+# each cut at land_until); 1 when it still is not (the fetch failed or was cut: nothing about it can be read)
+lane_commit_readable() {
+  local w
+  "${G[@]}" cat-file -e "$1^{commit}" 2>/dev/null && return 0
+  lu_fetch 2>/dev/null
+  "${G[@]}" cat-file -e "$1^{commit}" 2>/dev/null && return 0
+  w=$(lu_cap 60); (( w >= 1 )) && timeout -k 2 "$w" "${G[@]}" fetch -q --no-tags --no-write-fetch-head origin "$1" 2>/dev/null
+  "${G[@]}" cat-file -e "$1^{commit}" 2>/dev/null
+}
+lane_site_merged() {  # <commit> <key> then the row's indexes: landed in that commit, each file checked there. 1 (nothing
+  # recorded) when the commit cannot be read here: the row stays offered (the outbox's replay, or this run's next
+  # landing, reads it again); a landing is never recorded on the store's word alone (9702379 recorded every file landed
+  # when its fetch failed)
   local c=$1 key=$2 i b n=0; local -a got=() kept=(); shift 2
-  lu_fetch 2>/dev/null || true
-  local readable=0; "${G[@]}" cat-file -e "$c^{commit}" 2>/dev/null && readable=1
+  if ! lane_commit_readable "$c"; then
+    log "merged by the publisher in $c, which cannot be read here (its fetch failed): not recorded landed yet"
+    return 1
+  fi
   for i; do
     b=$("${G[@]}" rev-parse -q --verify "$c:${PATHS[$i]}" 2>/dev/null) || b=""
-    # (the publisher's commit holds another version, or, when it can be read, not this file at all (the stored row it
-    # landed was an earlier offer without it): not this receipt's landing)
-    if [[ -n $b && $b != "${BLOB[$i]}" ]] || { (( readable )) && [[ -z $b ]]; }; then
+    # (the publisher's commit holds another version, or not this file at all (the stored row it landed was an earlier
+    # offer without it): not this receipt's landing)
+    if [[ $b != "${BLOB[$i]}" ]]; then
       log "${PATHS[$i]} (receipt ${SEQ[$i]}): the publisher's commit $c holds $([[ -n $b ]] && echo "another version" || echo "no such file"): not taken as landed"
       keep_place "$i" "the publisher's commit does not hold this version of it: checked again"; kept+=("$i"); continue
     fi
@@ -2248,23 +2269,41 @@ lane_site_returned() {  # $1 the answer "returned <reason>[ <path>]", then the r
   done
   return 1
 }
-# lane_land_site: main fetched (LIVE). 0: done (stop=publisher when files are left); 1: a wave cut (return as cut);
-# 3: .github/publisher-lanes went off between two offers (every row offered so far decided): the caller pushes itself
+# lane_pending_site: a row of this claim offered earlier in this run and not decided then (LANE_PEND_KEY): its decision
+# first, whatever .github/publisher-lanes says now (the publisher lands rows still queued after the switch went off, so
+# its files must not be pushed here meanwhile), waited for in slices (lane_wait: one call never past the CLI's 3600 s)
+# and believed only with a commit id. 0: decided (merged: recorded as checked in its commit; returned: planned again),
+# or none; else lane_stopped's answer (the files keep their place, or the wave returns cut): not decided yet, or merged
+# in a commit that cannot be read here.
+lane_pending_site() {
+  local res
+  [[ -n $LANE_PEND_KEY ]] || return 0
+  res=$(lane_wait site "$CLAIM" "$LANE_PEND_KEY" "$(lane_budget)")
+  case $res in
+    "merged "*)
+      # shellcheck disable=SC2086
+      lane_site_merged "${res#merged }" "$LANE_PEND_KEY" $LANE_PEND_IDX || { lane_stopped "the row offered earlier landed in a commit not readable here"; return; } ;;
+    returned*) lane_outbox returned "$LANE_PEND_KEY" - $LANE_PEND_IDX || log "the outbox could not record the row returned (its replay reads it again)"
+      log "the publisher returned the row offered earlier (${res#returned }): planned again"
+      # shellcheck disable=SC2086
+      lane_site_returned "$res" $LANE_PEND_IDX || : ;;
+    *) lane_stopped "the row offered earlier is not decided yet"; return ;;
+  esac
+  LANE_PEND_KEY=""; LANE_PEND_IDX=""
+  return 0
+}
+# lane_land_site: main fetched (LIVE); the queue's head in ONLY. 0: done with the queue's head (stop=publisher when files
+# are left); 1: a wave cut (return as cut); 3: .github/publisher-lanes went off between two offers (every row offered so
+# far decided): the caller pushes itself; 4: the staging push declined these files (LANE_REFUSED, LANE_REFUSED_OUT):
+# the caller splits them as a refused push
 lane_land_site() {
-  local tries=0 max=${SITE_LANE_OFFERS:-3} res key at i o req c t again=0 rq rans held stage w sc perr
+  local tries=0 max=${SITE_LANE_OFFERS:-3} res key at i o req c t again=0 rq rans held stage w sc perr pr=0
   LANES_USED=1
   [[ $max =~ ^[1-9][0-9]?$ ]] || max=3
   # (a row of this claim offered earlier in this run and not decided then: its decision first, one row at a time)
   if [[ -n $LANE_PEND_KEY ]]; then
-    res=$(lane_cli wait site "$CLAIM" "$LANE_PEND_KEY" "$(lane_budget)" | tail -1) || res=""
-    case $res in
-      "merged "*) lane_site_merged "${res#merged }" "$LANE_PEND_KEY" $LANE_PEND_IDX ;;
-      returned*) lane_outbox returned "$LANE_PEND_KEY" - $LANE_PEND_IDX || true; log "the publisher returned the row offered earlier (${res#returned }): planned again"
-        # shellcheck disable=SC2086
-        lane_site_returned "$res" $LANE_PEND_IDX || true ;;
-      *) lane_stopped "the row offered earlier is not decided yet"; return ;;
-    esac
-    LANE_PEND_KEY=""; LANE_PEND_IDX=""
+    lane_pending_site || return
+    [[ -z $stop ]] || return 0
     lu_fetch || { lane_stopped "main could not be fetched"; return; }
     LIVE=$("${G[@]}" rev-parse refs/batch/main)
     if ! publisher_lanes_on "$LIVE"; then log "the lanes' switch went off: this landing pushes itself"; return 3; fi
@@ -2290,7 +2329,8 @@ lane_land_site() {
       fi
     done
     if ! lu_flags "$LIVE"; then lu_stop "the review flags not read in time"; return 1; fi
-    ONLY=()
+    # (ONLY: the queue's head, as the caller set it, as for a push: files kept before go alone, and a group split
+    # after a refusal stays split; 9702379 cleared it and offered every accepted file together again)
     FLAGS_CACHE_ONLY=$(( land_until > 0 )) plan "$LIVE"
     if (( FLAGS_UNKNOWN )); then log "the review flags could not be read: again"; lu_sleep 5; continue; fi
     (( ${#LANDED[@]} )) || return 0
@@ -2315,8 +2355,16 @@ lane_land_site() {
     sc=$(lane_staging_commit "${LANDED[@]}") || die "cannot build the staging commit"
     stage="refs/tags/oma-lane/site/$CLAIM/${sc:0:12}"
     w=$(lu_cap 120); (( w >= 1 )) || { lu_stop "no time to stage the files"; return 1; }
-    if ! perr=$(timeout -k 5 "$w" "${G[@]}" "${auth[@]}" push -q origin "$sc:$stage" 2>&1); then
+    perr=$(timeout -k 5 "$w" "${G[@]}" "${auth[@]}" push -q origin "$sc:$stage" 2>&1); pr=$?
+    if (( pr )); then
       log "the staging push was refused: $(lane_push_error "$perr")"
+      # (as a refused push of main: a refusal of these files (declined: a rule, a file too large...) splits the group
+      # and keeps a file refused alone, and the others are still handed off; anything else (GitHub failing, a closed
+      # repository) stops the handoff, the files keeping their place)
+      if lu_over; then lu_stop "the staging push cut"; return 1; fi
+      if [[ $(refusal_kind "$perr" "$pr" "${LANDED[@]}") == declined ]]; then
+        LANE_REFUSED_OUT=$perr; LANE_REFUSED=("${LANDED[@]}"); return 4
+      fi
       lane_stopped "the files could not be staged for the publisher ($stage)"; return
     fi
     req="$BC/lane.request.json"
@@ -2336,14 +2384,17 @@ lane_land_site() {
         log "the staging tag $stage could not be deleted (the publisher's sweep deletes it): $(lane_push_error "$perr")"
     esac
     case $res in
-      "merged "*) lane_site_merged "${res#merged }" "$key" "${LANDED[@]}"; return 0 ;;
-      returned*) lane_outbox returned "$key" - "${LANDED[@]}" || true; log "the publisher returned the row whole (${res#returned }): planned again on main"
+      "merged "*) lane_site_merged "${res#merged }" "$key" "${LANDED[@]}" && return 0
+        LANE_PEND_KEY=$key; LANE_PEND_IDX="${LANDED[*]}"; lane_stopped "landed by the publisher in a commit not readable here (read again later)"; return ;;
+      returned*) lane_outbox returned "$key" - "${LANDED[@]}" || log "the outbox could not record the row returned (its replay reads it again)"
+        log "the publisher returned the row whole (${res#returned }): planned again on main"
         # (a reason about one file: that file keeps its place, and the rest is offered again at once, no try counted;
         # each such return takes one file out, so this ends)
         lane_site_returned "$res" "${LANDED[@]}" && again=1 ;;
       timeout) LANE_PEND_KEY=$key; LANE_PEND_IDX="${LANDED[*]}"; lane_stopped "offered, not decided within the wait (its row stays in the store)"; return ;;
       "refused error") lane_stopped "the decision store could not be reached"; return ;;   # (maybe stored: the outbox keeps it offered)
-      *) lane_outbox returned "$key" - "${LANDED[@]}" || true; lane_stopped "the publisher took no row (${res#refused })"; return ;;
+      *) lane_outbox returned "$key" - "${LANDED[@]}" || log "the outbox could not record the row not taken (its replay reads it)"
+        lane_stopped "the publisher took no row (${res#refused })"; return ;;
     esac
   done
   stop=publisher; last_refusal="returned by the publisher $max times"
@@ -2379,14 +2430,40 @@ if (( has_accepted )); then
     if ! lu_fetch; then lu_over && { lu_stop "the fetch of main cut"; return 0; }; pushes=$(( pushes + 1 )); lu_sleep 5; continue; fi
     LIVE=$("${G[@]}" rev-parse refs/batch/main)
     if (( ${#TRIED_C[@]} )) && took_late "$LIVE"; then continue; fi   # a push whose answer was lost, on main after all
+    # (a row this run offered and that was not decided then: its decision before anything else, whatever the switch
+    # says now: 9702379 read it only through the publisher, so with the switch off it was never waited for, and its
+    # files were pushed here while the publisher could still land them)
+    if [[ -n $LANE_PEND_KEY ]]; then
+      lpr=0; lane_pending_site || lpr=$?
+      (( lpr == 0 )) || return 0   # (a wave cut)
+      [[ -z $stop ]] || break      # (not decided: the files keep their place)
+      lane_rescan "$LIVE"; continue
+    fi
+    # (the receipts this run offered and that landed through the publisher meanwhile: landed, never pushed again)
+    (( ! LANES_USED )) || lane_rescan "$LIVE"
     # (.github/publisher-lanes on main, read again before every push of this landing (after the look for a push of its
-    # own that landed): once the lanes go through the publisher, it lands the rest, lane_land_site, and this landing
-    # never pushes after the switch; a wave it cut returns as a cut wave does, without land_finish)
+    # own that landed): once the lanes go through the publisher, it lands the queue's head, lane_land_site, and this
+    # landing never pushes after the switch; a wave it cut returns as a cut wave does, without land_finish)
     if publisher_lanes_on "$LIVE"; then
       lanes_seen=1; lr=0; lane_land_site || lr=$?
       if (( lr == 3 )); then continue; fi   # (the switch went off between two offers: pushed here, as before the switch)
+      if (( lr == 4 )); then   # (the staging push refused these files: split as a refused push of main, below)
+        LANDED=("${LANE_REFUSED[@]}"); out=$LANE_REFUSED_OUT
+        if (( ${#LANDED[@]} == 1 )); then
+          i=${LANDED[0]}; ALONE[$i]=$(lane_push_error "$out" | cut -c1-160); ALONE_KIND[$i]=declined
+          grep -qF -- "${PATHS[$i]}" <<< "$out" && NAMED[$i]=1
+          keep_place "$i" "the staging push for the publisher was refused with this file alone (${ALONE[$i]}): tried again"
+          drop_head; requeue_postponed; continue
+        fi
+        note_refused "${LANDED[@]}"
+        halves=$(split_group "$out" "${LANDED[@]}")
+        drop_head
+        while IFS= read -r h; do enqueue q "$h"; done <<< "$halves"
+        requeue_postponed; continue
+      fi
       (( lr == 0 )) || return 0
-      land_finish; return 0
+      # (the queue's head handed off: landed, returned for good, or kept; the rest of the queue goes next)
+      drop_head; requeue_postponed; continue
     fi
     # the merger's turn (tools/batch_lib.sh merger_yield_for): waits of their own, in slices
     w=$(merger_yield_for "$LIVE")
@@ -2425,6 +2502,18 @@ if (( has_accepted )); then
     FLAGS_CACHE_ONLY=$(( land_until > 0 )) plan "$LIVE"   # (for plan() only: tools/batch_lib.sh flags_of reads it)
     if (( FLAGS_UNKNOWN )); then log "the review flags could not be read: again"; pushes=$(( pushes + 1 )); lu_sleep $(( 5 + 5 * (pushes % 4) )); continue; fi
     if (( ! ${#LANDED[@]} )); then drop_head; requeue_postponed; continue; fi
+    # (a receipt this runner offered to the publisher under another claim, not decided yet (the outbox, its durable
+    # record): never pushed here, whatever the switch says now: the publisher may still land that row (it lands rows
+    # queued before the switch went off), and the receipt would land twice. It keeps its place; planned again without it)
+    ob=$(outbox_file 2>/dev/null) || ob=""
+    if [[ -n $ob && -s $ob ]]; then
+      lo=0
+      for i in "${LANDED[@]}"; do
+        o=$(outbox_offered_elsewhere "$CLAIM" "${ENTRY[$i]:-}")
+        [[ -z $o ]] || { keep_place "$i" "offered to the publisher under claim ${o%% *}, not decided yet: tried again"; lo=1; }
+      done
+      (( lo )) && continue
+    fi
     tree=$(with_files "$LIVE" "${LANDED[@]}") || die "cannot build the landing commit"
     C=$(GIT_AUTHOR_NAME=$BOT_NAME GIT_AUTHOR_EMAIL=$BOT_EMAIL GIT_COMMITTER_NAME=$BOT_NAME GIT_COMMITTER_EMAIL=$BOT_EMAIL \
          "${G[@]}" commit-tree "$tree" -p "$LIVE" -m "$(message)") || die "cannot commit"
@@ -2577,7 +2666,7 @@ report
 if (( LANES_USED )); then
   for k in "${!LANE_KEY[@]}"; do
     [[ -n ${REPORTED_OK[$k]:-} || -n ${REPORTED[$k]:-} ]] || continue
-    lane_outbox reported "${LANE_KEY[$k]}" "${LANDED_AT[$k]:--}" "$k" || true
+    lane_outbox reported "${LANE_KEY[$k]}" "${LANDED_AT[$k]:--}" "$k" || log "the outbox could not record receipt ${SEQ[$k]} reported (its replay reports it again: the site answers ok to the same landing)"
   done
 fi
 
@@ -2607,7 +2696,8 @@ if (( LANES_USED )) && [[ -s $BC/credits ]]; then
       # (a landing the site did not acknowledge stays merged in the outbox, so the replay reports it again; its store
       # credit is still settled here)
       if [[ -n ${REPORTED_OK[$i]:-} || -n ${REPORTED[$i]:-} || -z ${LANE_KEY[$i]:-} ]]; then
-        printf '%s %s %s\n' "${SEQ[$i]}" "${ENTRY[$i]:--}" "${PATHS[$i]}" | outbox_put credited "$CLAIM" "${LANE_KEY[$i]:--}" "${LANDED_AT[$i]}" || :
+        printf '%s %s %s\n' "${SEQ[$i]}" "${ENTRY[$i]:--}" "${PATHS[$i]}" | outbox_put credited "$CLAIM" "${LANE_KEY[$i]:--}" "${LANDED_AT[$i]}" ||
+          log "the outbox could not record receipt ${SEQ[$i]} credited (a failed settle below records it owed: the sweep settles it)"
       fi
       SETTLE_BY[${LANDED_AT[$i]}]+=" ${PATHS[$i]}"
     done
@@ -2618,7 +2708,8 @@ if (( LANES_USED )) && [[ -s $BC/credits ]]; then
       for (( i = 0; i < N; i++ )); do
         [[ ${LANDED_AT[$i]:-} == "$c" && " ${SETTLE_BY[$c]} " == *" ${PATHS[$i]} "* ]] || continue
         [[ -n ${REPORTED_OK[$i]:-} || -n ${REPORTED[$i]:-} || -z ${LANE_KEY[$i]:-} ]] || continue
-        printf '%s %s %s\n' "${SEQ[$i]}" "${ENTRY[$i]:--}" "${PATHS[$i]}" | outbox_put settled "$CLAIM" "${LANE_KEY[$i]:--}" "$c" || :
+        printf '%s %s %s\n' "${SEQ[$i]}" "${ENTRY[$i]:--}" "${PATHS[$i]}" | outbox_put settled "$CLAIM" "${LANE_KEY[$i]:--}" "$c" ||
+          log "the outbox could not record receipt ${SEQ[$i]} settled (its replay settles it again: a no-op)"
       done
     else
       log "the store's credit of the files landed in ${c:0:12} could not be settled: recorded owed (the outbox's replay and the sweep settle it)"

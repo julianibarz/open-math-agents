@@ -775,6 +775,8 @@ class FakeHandoff:
             if 'merger_handoff.release_fenced(' in sql:
                 self.attempt = None
                 return 't'
+            if "WHERE lane = 'site'" in sql:  # The staging sweep's gate: the store's record of [site] rows.
+                return 't' if any(r.get('lane') == 'site' for r in self.rows.values()) else 'f'
         raise AssertionError(f'unexpected SQL: {sql}')
 
 

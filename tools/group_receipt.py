@@ -92,7 +92,13 @@ def write_lane_receipt(repo, base, tip, lanes, previous):
     blob = git(repo, 'hash-object', '-w', '--stdin', data=body.encode('utf-8')).strip()
     tree = git(repo, 'mktree', data=b'100644 blob ' + blob + b'\tgroup.json\n').decode('ascii').strip()
     parents = ['-p', previous] if previous is not None else []
-    return git(repo, *IDENTITY, 'commit-tree', tree, *parents, '-m', 'Merger lane receipt').decode('ascii').strip()
+    # The message names every landing commit ("Landed: <commit>", one per commit): the lanes' credit sweeps read it
+    # from the commits alone (no blob, so a blob-less clone reads it without a fetch per receipt) as the durable
+    # record that a [batch]/[site] commit on main is the publisher's, whatever .github/publisher-lanes says now.
+    landed = list(dict.fromkeys(sha for _, _, _, sha in lanes))
+    message = 'Merger lane receipt\n\n' + ''.join(f'Landed: {sha}\n' for sha in landed)
+    return git(repo, *IDENTITY, 'commit-tree', tree, *parents, '-F', '-', data=message.encode('ascii')
+               ).decode('ascii').strip()
 
 
 def prepare_chain(repo, spool, results, main, tip, previous):

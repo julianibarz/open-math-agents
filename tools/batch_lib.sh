@@ -992,18 +992,35 @@ publisher_lanes_on() {
   read -r mode exp _ <<< "$line"
   [[ $mode == use && $exp =~ ^[0-9]{1,12}$ ]] && (( 10#$exp > $(date +%s) ))
 }
-# publisher_lanes_at <commit>: 0 when .github/publisher-lanes in that commit's own tree said "use <expiry>" with the
-# expiry after the commit's time: the switch was on when it was made, so a landing in it may be the publisher's and its
-# credit may be in the decision store. Gates every settle of a landing found later (the sweeps): with the switch never
-# on, no landing carries it, and nothing asks the store (a 028-only store has no settle_lane_items).
-publisher_lanes_at() {
-  local line mode exp at
-  [[ -n ${1:-} ]] || return 1
-  [[ -n $(git -C "$WS" ls-tree "$1" -- .github/publisher-lanes 2>/dev/null) ]] || return 1
-  line=$(git -C "$WS" cat-file -p "$1:.github/publisher-lanes" 2>/dev/null | head -1) || return 1
-  at=$(git -C "$WS" log -1 --format=%ct "$1" 2>/dev/null) || return 1
-  read -r mode exp _ <<< "$line"
-  [[ $mode == use && $exp =~ ^[0-9]{1,12}$ && $at =~ ^[0-9]+$ ]] && (( 10#$exp > 10#$at ))
+# publisher_landing <commit>: whether the sole publisher landed that commit, from its own durable record, never from a
+# switch: the publisher's journal (refs/heads/merger-writer-receipts, pushed atomically with main) names every [batch]
+# and [site] commit it lands ("Landed: <commit>" lines in its lane receipts, tools/group_receipt.py write_lane_receipt).
+# 0: the publisher's (its credit is in the decision store: settle it); 1: not the publisher's (a lane's own push: nothing
+# to settle, and nothing asks the store: a 028-only store has no settle_lane_items); 2: the journal could not be read
+# (the caller does not decide: no settle, and the site's credit is not recorded credited, so a later sweep decides).
+# .github/publisher-lanes said nothing durable: the publisher lands rows still queued after the switch went off or
+# expired, so a landing made then carries the switch off in its tree and is the publisher's all the same. The journal
+# is read once per process (fetched into refs/batch/journal: commits and trees only in the blob-less clone; the landings
+# it names written to $BC.publisher-landed).
+PUBLISHER_JOURNAL=""
+publisher_landing() {
+  local f out
+  [[ ${1:-} =~ ^[0-9a-f]{40}$ ]] || return 1
+  if [[ -z $PUBLISHER_JOURNAL || ! -f $PUBLISHER_JOURNAL ]]; then
+    f="${BC:-${TMPDIR:-/tmp}/oma}.publisher-landed"; : > "$f" || return 2
+    out=$(timeout 60 git -C "$WS" ls-remote --refs origin refs/heads/merger-writer-receipts 2>/dev/null) || { rm -f "$f"; return 2; }
+    if [[ -n $out ]]; then
+      timeout 300 git -C "$WS" fetch -q --no-tags --no-write-fetch-head origin \
+        "+refs/heads/merger-writer-receipts:refs/batch/journal" 2>/dev/null || { rm -f "$f"; return 2; }
+      # (fetched as it is now, at or after the ls-remote: a landing named before it is named in it)
+      git -C "$WS" log --first-parent --format=%B refs/batch/journal 2>/dev/null |
+        sed -nE 's/^Landed: ([0-9a-f]{40})$/\1/p' | sort -u > "$f" || { rm -f "$f"; return 2; }
+      (( PIPESTATUS[0] == 0 )) || { rm -f "$f"; return 2; }
+    fi
+    PUBLISHER_JOURNAL=$f
+  fi
+  grep -qxF -- "$1" "$PUBLISHER_JOURNAL" && return 0
+  return 1
 }
 # The decision store's CLI (tools/writer_admission.py, track A: offer-lane and wait), or PUBLISHER_CLI (a command, for
 # tests). Its stderr goes to the lane's log.
@@ -1023,27 +1040,35 @@ lane_cli() {
 # conflict (the key is in the store already with other inputs) and merged (decided already) are waited on: the row that
 # is in the store is the one that lands, and the wait reads it.
 lane_offer_wait() {
-  local lane=$1 key=$2 head=$3 at=$4 req=$5 budget=$6 d out t0 left w slice
-  [[ $budget =~ ^[0-9]{1,6}$ ]] || budget=1200; budget=$(( 10#$budget ))
-  # (one wait call is at most 3600 s: tools/writer_admission.py refuses a longer one, and the loop below would then
-  # ask again every 5 s for the whole budget)
-  slice=${LANE_WAIT_SLICE:-300}; [[ $slice =~ ^[1-9][0-9]{0,3}$ ]] && (( 10#$slice <= 3600 )) || slice=300; slice=$(( 10#$slice ))
+  local lane=$1 key=$2 head=$3 at=$4 req=$5 budget=$6 d
   d=$(lane_cli offer-lane "$lane" "$key" "$head" "$at" "$req" | tail -1) || d=error
   case $d in
     acknowledged|conflict|merged) ;;
     full|closed|retry) echo "refused $d"; return 0 ;;
     *) echo "refused error"; return 0 ;;
   esac
+  lane_wait "$lane" "$key" "$head" "$budget"
+}
+# lane_wait <lane> <ref_key> <head> <seconds>: the decision of a row already offered, waited for at most <seconds>, in
+# calls of at most LANE_WAIT_SLICE (300) s each: one wait call is at most 3600 s (tools/writer_admission.py refuses a
+# longer one, which a caller then read as "not decided", again every 5 s for its whole budget). Prints ONE line: merged
+# <40-hex commit> (a merged line without a commit id is not believed), returned [<reason>], or timeout. Every wait of a
+# lane goes through here (the offer's, a row offered earlier in the run, the outbox's replay).
+lane_wait() {
+  local lane=$1 key=$2 head=$3 budget=$4 out t0 t1 left w slice
+  [[ $budget =~ ^[0-9]{1,6}$ ]] || budget=1200; budget=$(( 10#$budget ))
+  slice=${LANE_WAIT_SLICE:-300}; [[ $slice =~ ^[1-9][0-9]{0,3}$ ]] && (( 10#$slice <= 3600 )) || slice=300; slice=$(( 10#$slice ))
   t0=$(date +%s)
   while :; do
     left=$(( budget - ($(date +%s) - t0) ))
     (( left > 0 )) || { echo timeout; return 0; }
     w=$left; (( w <= slice )) || w=$slice
+    t1=$(date +%s)
     out=$(lane_cli wait "$lane" "$key" "$head" "$w" | tail -1) || out=""
     case $out in
       "merged "*) if [[ ${out#merged } =~ ^[0-9a-f]{40}$ ]]; then echo "$out"; return 0; fi; sleep 2 ;;
       returned|"returned "*) echo "$out"; return 0 ;;
-      timeout) ;;
+      timeout) (( $(date +%s) - t1 >= w )) || sleep 1 ;;   # (a timeout that came back early: never a busy loop)
       *) sleep 5 ;;   # (the store unreadable for a moment: asked again within the budget)
     esac
   done
@@ -1106,16 +1131,37 @@ outbox_offered_elsewhere() {
 # older than SITE_OUTBOX_HOURS (72) whose decision cannot be read are dropped (expired): the receipt is back in the
 # site's queue by then, and its landing, if any, is on main under its Receipt: line. The file is compacted to the rows
 # still open. Safe to run any number of times, at once in several processes (flock).
+# outbox_commit_readable <commit>: 0 once the commit is in this clone (main fetched, else the commit itself), 1 if not
+outbox_commit_readable() {
+  git -C "$WS" cat-file -e "$1^{commit}" 2>/dev/null && return 0
+  timeout 300 git -C "$WS" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" 2>/dev/null
+  git -C "$WS" cat-file -e "$1^{commit}" 2>/dev/null && return 0
+  timeout 120 git -C "$WS" fetch -q --no-tags --no-write-fetch-head origin "$1" 2>/dev/null
+  git -C "$WS" cat-file -e "$1^{commit}" 2>/dev/null
+}
 outbox_replay() {
   local f w=${1:-1} cl key seq e p c res st now keep ans k r ok rest; local -a settle=()
   f=$(outbox_file) || return 0; [[ -s $f ]] || return 0
   now=$(date +%s); keep=${SITE_OUTBOX_HOURS:-72}; [[ $keep =~ ^[0-9]{1,4}$ ]] || keep=72
-  # 1. offered: the store's decision, once per (claim, key)
+  # 1. offered: the store's decision, once per (claim, key) (lane_wait: a merged answer only with a commit id). Merged:
+  # each receipt checked in the publisher's commit (its Receipt: line, by number, path and entry hash, and its file
+  # there): merged when it is there, returned when it is not; a commit that cannot be read here leaves them offered
+  # (the next replay), never merged on the store's word alone
   while IFS=$'\t' read -r cl key; do
-    res=$(lane_cli wait site "$cl" "$key" "$w" 2>/dev/null | tail -1) || res=""
+    res=$(lane_wait site "$cl" "$key" "$w" 2>/dev/null) || res=""
     case $res in
-      "merged "*) c=${res#merged }; [[ $c =~ ^[0-9a-f]{40}$ ]] || continue
-        outbox_latest | awk -F'\t' -v c="$cl" -v k="$key" '$2 == "offered" && $3 == c && $4 == k { print $5, $6, $7 }' | outbox_put merged "$cl" "$key" "$c" ;;
+      "merged "*) c=${res#merged }
+        outbox_commit_readable "$c" || continue
+        ans=$(git -C "$WS" log -1 --format=%B "$c" 2>/dev/null) || continue
+        outbox_latest | awk -F'\t' -v c="$cl" -v k="$key" '$2 == "offered" && $3 == c && $4 == k { print $5, $6, $7 }' |
+          while read -r seq e p; do
+            if awk -v s="$seq" -v p="$p" -v e="$e" '$1 == "Receipt:" && $2 == s && $3 == p && (e == "-" || $5 == e) { f = 1 } END { exit !f }' <<< "$ans" &&
+               git -C "$WS" rev-parse -q --verify "$c:$p" > /dev/null 2>&1; then
+              printf '%s %s %s\n' "$seq" "$e" "$p" | outbox_put merged "$cl" "$key" "$c"
+            else
+              printf '%s %s %s\n' "$seq" "$e" "$p" | outbox_put returned "$cl" "$key" -
+            fi
+          done ;;
       returned|"returned "*)
         outbox_latest | awk -F'\t' -v c="$cl" -v k="$key" '$2 == "offered" && $3 == c && $4 == k { print $5, $6, $7 }' | outbox_put returned "$cl" "$key" - ;;
       *)

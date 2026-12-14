@@ -17,6 +17,7 @@ State in the directory $PUB:
                    order              same-path order across lanes by filing time: rows (this one and others.json) filed
                                       earlier for one of its paths land first, and this row is returned; else it lands
                    anything else      printed as it is (merged <sha>, returned <reason>, timeout, garbage)
+  no_journal     (a file) a landing is NOT named in the publisher's journal (refs/heads/merger-writer-receipts)
   waits.log      every wait; settles.log: every settled file "<lane> <commit> <path>"; published.log: "<lane> <key> <commit>" for every row the stub landed
 Needs WS (the lane's checkout: its objects) and PUB_ORIGIN (the bare origin)."""
 import json, os, subprocess, sys
@@ -43,6 +44,8 @@ REPO = [WS]   # where publish() builds: the lane's checkout, or ("publish elsewh
 
 
 def git(*a, inp=None, env=None):
+    if not REPO[0] or not ORIGIN:   # (never the current directory's repository, nor its remote)
+        sys.exit("publisher stub: WS and PUB_ORIGIN must be set")
     e = dict(os.environ, **(env or {}))
     return subprocess.run(["git", "-C", REPO[0], *a], check=True, capture_output=True, text=True, input=inp, env=e).stdout.strip()
 
@@ -74,7 +77,20 @@ def publish(row, claims=None):
         c = git("commit-tree", tree, "-p", base, "-m", msg, env=BOT)
     else:
         c = git("commit-tree", tree, "-p", base, *sum((["-p", p] for p in row["parents"]), []), "-m", row["message"], env=BOT)
-    git("push", "-q", "origin" if REPO[0] == WS else ORIGIN, f"{c}:refs/heads/main")
+    remote = "origin" if REPO[0] == WS else ORIGIN
+    refs = [f"{c}:refs/heads/main"]
+    if row["lane"] in ("batch", "site") and not os.path.exists(path("no_journal")):
+        # (as the real publisher: its journal, refs/heads/merger-writer-receipts, names the landing commit in the same
+        # atomic push; the lanes' sweeps read it as the durable record that the commit is the publisher's)
+        prev = subprocess.run(["git", "-C", REPO[0], "ls-remote", "--refs", remote, "refs/heads/merger-writer-receipts"],
+                              capture_output=True, text=True).stdout.split()
+        if prev:
+            git("fetch", "-q", "--no-tags", remote, "+refs/heads/merger-writer-receipts:refs/pub/journal")
+        empty = git("hash-object", "-t", "tree", "-w", "--stdin", inp="")
+        j = git("commit-tree", empty, *(["-p", prev[0]] if prev else []), "-m", f"Merger lane receipt\n\nLanded: {c}\n",
+                env=BOT)
+        refs.append(f"{j}:refs/heads/merger-writer-receipts")
+    git("push", "-q", "--atomic", remote, *refs)
     append("published.log", f"{row['lane']} {row['key']} {c}")
     return c
 
@@ -157,6 +173,8 @@ def main():
             _, ans = ans.split(" ", 1)
             publish({"lane": "pr", "key": "switch", "parents": [], "message": "lanes off (#98)",
                      "files": [{"path": ".github/publisher-lanes", "content": "off 4102444800\n"}]})
+            if ans == "publish":   # (a row still queued lands after the switch went off: the publisher's all the same)
+                print("merged " + publish(row)); return
         if ans.startswith("returned"): mark_returned(lane, key, head)
         if not ans:   # (the real wait blocks up to its timeout: a second here)
             import time; time.sleep(min(float(_t), 1.0))

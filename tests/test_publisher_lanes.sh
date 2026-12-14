@@ -62,6 +62,12 @@ for d in full closed retry; do [[ $(ow "$d" "") == "refused $d" ]] || fail "offe
 export SITE_OUTBOX="$fx/outbox.tsv"
 E1=$(printf 'e1' | sha256sum | cut -d' ' -f1); E2=$(printf 'e2' | sha256sum | cut -d' ' -f1); E3=$(printf 'e3' | sha256sum | cut -d' ' -f1)
 K1=$(printf '%040d' 1); K2=$(printf '%040d' 2)
+# (the publisher's commit the store names: in this clone, with each receipt's Receipt: line and file, as the replay
+# checks them there before it believes a landing (round 4))
+mkdir -p "$WS/statements" "$WS/proofs"; echo a > "$WS/statements/a.lean"; echo pa > "$WS/proofs/a.lean"
+git -C "$WS" add statements/a.lean proofs/a.lean
+git -C "$WS" commit -qm "[site] 2 files (claims c1 c3)"$'\n\n'"Receipt: 11 statements/a.lean h $E1"$'\n'"Receipt: 12 proofs/a.lean h $E2"$'\n'"Receipt: 21 statements/a.lean h $E1"$'\n'"Receipt: 22 proofs/a.lean h $E2"
+M=$(git -C "$WS" rev-parse HEAD)
 printf '%s\n' "11 $E1 statements/a.lean" "12 $E2 proofs/a.lean" | outbox_put offered c1 "$K1" - || fail "outbox_put"
 printf '%s\n' "13 $E3 proofs/b.lean" | outbox_put offered c2 "$K2" - || fail "outbox_put c2"
 [[ $(outbox_offered_elsewhere c9 "$E1") == "c1 $K1" ]] || fail "offered elsewhere: $(outbox_offered_elsewhere c9 "$E1")"
@@ -154,12 +160,39 @@ r=$(LANE_WAIT_SLICE=99999 lane_offer_wait batch 7 "$(printf 'a%.0s' {1..40})" 20
 w=$(awk '$1 == "wait" { print $5 }' "$fx/calls" | head -1)
 [[ $r == "merged $M" && $w =~ ^[0-9]+$ ]] && (( w <= 3600 )) || fail "wait slice: one wait of ${w}s ($r)"
 
-# Round 3: publisher_lanes_at <commit>: the switch as it was when the commit was made (its own tree, its expiry after
-# the commit's time): the sweeps settle only such landings, whatever secret is set.
-ctl "use $(( $(date +%s) + 3600 ))"; publisher_lanes_at HEAD || fail "publisher_lanes_at: use at the commit: off"
-ctl none; ! publisher_lanes_at HEAD || fail "publisher_lanes_at: no file: on"
-ctl "use 1000"; ! publisher_lanes_at HEAD || fail "publisher_lanes_at: expired before the commit: on"
-ctl "off $(( $(date +%s) + 3600 ))"; ! publisher_lanes_at HEAD || fail "publisher_lanes_at: off: on"
+# Round 4: every wait of a lane goes through lane_wait (sliced, believed only with a commit id): the pending row's
+# recovery in tools/site_batch.sh asked `wait` for its whole budget at once (SITE_LANE_WAIT may exceed the CLI's 3600 s,
+# which the CLI refuses, so the row was read as undecided) and took any "merged ..." line.
+: > "$fx/calls"; printf 'merged nonsense\nmerged %s\n' "$M" > "$fx/waits"
+r=$(LANE_WAIT_SLICE=99999 lane_wait site c1 "$(printf 'a%.0s' {1..40})" 5000)
+w=$(awk '$1 == "wait" { print $5 }' "$fx/calls" | head -1)
+[[ $r == "merged $M" && $w =~ ^[0-9]+$ ]] && (( w <= 3600 )) || fail "lane_wait: one wait of ${w}s ($r)"
+for f in site_batch.sh batch_pr.sh batch_lib.sh; do
+  n=$(grep -c 'lane_cli wait' "$here/tools/$f")
+  [[ $f == batch_lib.sh && $n == 1 || $f != batch_lib.sh && $n == 0 ]] || fail "$f: a wait outside lane_wait ($n)"
+done
+# (the row this run offered and that was not decided is waited for before the switch is read: with the switch off the
+# publisher may still land it, so its files are never pushed meanwhile)
+awk '/^land_accepted\(\) \{/ { on = 1 } on && /lane_pending_site \|\| lpr/ { p = NR } on && /if publisher_lanes_on "\$LIVE"; then/ { s = NR; exit } END { exit !(p && s && p < s) }' "$here/tools/site_batch.sh" ||
+  fail "site_batch.sh: the pending row is not resolved before the switch is read"
+
+# Round 4: publisher_landing <commit>: the publisher's journal (refs/heads/merger-writer-receipts, its lane receipts'
+# "Landed: <commit>" lines) decides whether a landing is the publisher's, never .github/publisher-lanes: a row it lands
+# after the switch went off carries the switch off in its tree (9702379's publisher_lanes_at skipped its settle).
+# 0 named, 1 not named (or no journal at all), 2 the journal not readable.
+ctl "off $(( $(date +%s) + 3600 ))"; L=$(git -C "$WS" rev-parse HEAD); O=$(git -C "$WS" rev-parse HEAD^)
+git init -q --bare "$fx/jo.git"; git -C "$WS" remote add origin "$fx/jo.git"
+PUBLISHER_JOURNAL=""; publisher_landing "$L"; [[ $? == 1 ]] || fail "publisher_landing: no journal: not 1"
+e=$(git -C "$WS" hash-object -t tree -w --stdin < /dev/null)
+j1=$(git -C "$WS" commit-tree "$e" -m 'Merger writer receipt')
+j2=$(git -C "$WS" commit-tree "$e" -p "$j1" -m "Merger lane receipt"$'\n\n'"Landed: $L")
+git -C "$WS" push -q origin "$j2:refs/heads/merger-writer-receipts"
+PUBLISHER_JOURNAL=""; publisher_landing "$L" || fail "publisher_landing: a landing the journal names, made with the switch off: not the publisher's"
+publisher_landing "$O"; [[ $? == 1 ]] || fail "publisher_landing: a commit the journal does not name: not 1"
+git -C "$WS" remote set-url origin "$fx/nowhere.git"
+PUBLISHER_JOURNAL=""; publisher_landing "$L"; [[ $? == 2 ]] || fail "publisher_landing: the journal unreadable: not 2"
+git -C "$WS" remote remove origin; PUBLISHER_JOURNAL=""
+! grep -q 'publisher_lanes_at' "$here/tools/batch_pr.sh" "$here/tools/site_batch.sh" || fail "a sweep still decides by the switch"
 
 # Round 3: the site claim size is decided at every claim (tools/batch_pr.sh site_pass), not latched when the workflow
 # starts: batch-pr.yml no longer reads .github/publisher-lanes itself, and hands both sizes to the loop.

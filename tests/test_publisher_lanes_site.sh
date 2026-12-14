@@ -87,6 +87,7 @@ bot() {   # git as the batch job's landing identity (author and committer)
 reported() { jq -r --argjson s "$1" 'select(.seq == $s) | .outcome + " " + (.sha // .reason // "")' "$MOCK_SITE/reports.log" 2>/dev/null | tail -1; }
 export PUB="$fx/pub" PUB_ORIGIN="$fx/origin.git" PUBLISHER_CLI="python3 -I $here/tests/publisher_stub.py" LANE_WAIT_SLICE=1
 export SITE_OUTBOX="$fx/outbox.tsv"
+export SITE_LANE_WAIT=${SITE_LANE_WAIT:-30}   # (a wait the stub never answers ends in 30 s, not 20 minutes)
 lanes() {  # <mode line>: .github/publisher-lanes on origin's main (a commit of its own), and the stub's state emptied
   local d; d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; mkdir -p "$d/c/.github"
   printf '%s\n' "$1" > "$d/c/.github/publisher-lanes"; git -C "$d/c" add -A && git -C "$d/c" commit -qm lanes && git -C "$d/c" push -q origin main
@@ -287,7 +288,7 @@ run || fail "L5 other claims: $(tail -5 "$fx/err")"
 # are tried again in this run)
 setup; lanes "off 4102444800"; rm -f "$fx/stamp"
 printf '%s\n' "1 statements/n1.lean alice n1-statement" "3 proofs/s2.lean bob proof-of-s2" | claim
-echo publish > "$PUB/answers"
+printf '%s\n' publish publish > "$PUB/answers"
 touch "$fx/refuse-once"
 # (the hook switches the lanes on itself, a push of its own from a clean environment, before it refuses: the switch is
 # on main before the lane's next try, whatever the timing)
@@ -301,9 +302,12 @@ BATCH_PUSH_GAP=0 run || fail "L7: $(tail -5 "$fx/err")"
 rm -f "$fx/origin.git/hooks/pre-receive"
 [[ ! -e $fx/refuse-once ]] || fail "L7: no push was tried while the lanes were off: $(tail -5 "$fx/err")"
 tip=$(git --git-dir="$fx/origin.git" rev-parse main)
-[[ $(wc -l < "$PUB/offers.log" 2>/dev/null) == 1 && $(awk '{ print $3 }' "$PUB/published.log" 2>/dev/null) == "$tip" ]] ||
+# (round 4: the refused group stays split through the publisher too, one offer a half, as its pushes would be)
+[[ $(wc -l < "$PUB/offers.log" 2>/dev/null) == 2 && $(awk '{ print $3 }' "$PUB/published.log" 2>/dev/null | tail -1) == "$tip" ]] ||
   fail "L7: not offered to the publisher after the switch: $(grep -E 'publisher|push' "$fx/err" | tail -3)"
-[[ $(reported 1) == "landed $tip" && $(reported 3) == "landed $tip" ]] || fail "L7: $(reported 1) / $(reported 3)"
+[[ $(reported 1) == landed* && $(reported 3) == landed* ]] ||
+  fail "L7: $(reported 1) / $(reported 3)"
+[[ $(git --git-dir="$fx/origin.git" log --format=%s "$main0..$tip" | grep -c '^\[site\]') == 2 ]] || fail "L7: not the publisher's two commits"
 
 # L8 (round 3). Returned for ONE file ("returned <reason> <path>"): that file keeps its place, the rest is offered again
 # at once without it, and lands (7107831 offered the same row again until its tries ran out: one file starved the rest).
@@ -373,6 +377,88 @@ printf '#!/bin/sh\ncase "$*" in *writer_admission.py*) echo "$*" >> "%s/store-ca
 PATH="$fx/shim:$PATH" PUBLISHER_CLI="" OMA_WRITER_PG_URL="${OMA_TEST_028_URL:-postgresql://127.0.0.1:9/oma028}" run --sweep || fail "L11 off sweep: $(tail -5 "$fx/err")"
 [[ ! -e $fx/store-calls && ! -e $PUB/settles.log ]] || fail "L11: the store was asked with the switch never on: $(cat "$fx/store-calls" 2>/dev/null)"
 [[ $(jq -r 'select(.seq == 1) | .credit' "$MOCK_SITE/credits.log" | tail -1) == ok ]] || fail "L11 off: $(cat "$MOCK_SITE/credits.log")"
+
+# L12 (round 4). The publisher lands the row after the lanes' switch went off (a row still queued): the landing's own
+# tree says off. The run's settle fails (recorded owed); the credit sweep settles it all the same, because the
+# publisher's journal names the landing (9702379 read the switch in the landing's tree, skipped the settle and recorded
+# the site's credit ok: the store's credit stranded). A landing the journal does not name is never settled.
+for journal in yes no; do
+  setup; lanes "$ON"; [[ $journal == no ]] && touch "$PUB/no_journal"
+  echo "1 statements/n1.lean alice n1-statement" | claim
+  echo "switchoff publish" > "$PUB/answers"; touch "$PUB/settle_fail"
+  run || fail "L12 $journal: $(tail -5 "$fx/err")"
+  rm -f "$PUB/settle_fail"
+  tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+  [[ $(tail -1 "$PUB/published.log" | awk '{ print $1, $3 }') == "site $tip" && $(reported 1) == "landed $tip" ]] ||
+    fail "L12 $journal: not landed by the publisher: $(reported 1) $(tail -3 "$fx/err")"
+  [[ $(git --git-dir="$fx/origin.git" show "$tip:.github/publisher-lanes") == "off 4102444800" ]] || fail "L12 $journal: the switch is on in the landing's tree"
+  jq -n --arg c "$tip" '[{seq: 1, path: "statements/n1.lean", landedSha: $c}]' > "$MOCK_SITE/owed.json"
+  : > "$MOCK_SITE/credits.log"; : > "$PUB/settles.log"; rm -f "$SITE_OUTBOX" "$SITE_OUTBOX.lock"
+  run --sweep || fail "L12 $journal sweep: $(tail -5 "$fx/err")"
+  if [[ $journal == yes ]]; then
+    [[ $(cat "$PUB/settles.log") == "site $tip statements/n1.lean" && $(jq -r 'select(.seq == 1) | .credit' "$MOCK_SITE/credits.log" | tail -1) == ok ]] ||
+      fail "L12: the sweep did not settle the publisher's landing: $(cat "$PUB/settles.log") / $(cat "$MOCK_SITE/credits.log")"
+  else
+    [[ ! -s $PUB/settles.log && $(jq -r 'select(.seq == 1) | .credit' "$MOCK_SITE/credits.log" | tail -1) == ok ]] ||
+      fail "L12: a landing the journal does not name: $(cat "$PUB/settles.log") / $(cat "$MOCK_SITE/credits.log")"
+  fi
+done
+
+# L13 (round 4). The store answers merged in a commit this lane cannot fetch: nothing is recorded landed or reported
+# (9702379's fetch || true recorded every file landed), the row stays offered in the outbox, the files keep their
+# place. Once that commit is on main, the outbox's replay checks each receipt in it and reports it.
+setup; lanes "$ON"
+echo "1 statements/n1.lean alice n1-statement" | claim
+ghost=$(printf 'f%.0s' {1..40})
+echo "merged $ghost" > "$PUB/answers"
+run || fail "L13: $(tail -5 "$fx/err")"
+[[ $(reported 1) == defer* ]] || fail "L13: reported $(reported 1) on a commit never read"
+grep -q "which cannot be read here" "$fx/err" || fail "L13: not logged: $(tail -5 "$fx/err")"
+[[ $(awk -F'\t' '$5 == 1 { s = $2 } END { print s }' "$SITE_OUTBOX") == offered ]] || fail "L13: the outbox: $(cat "$SITE_OUTBOX")"
+key=$(awk -F'\t' '$5 == 1 { k = $4 } END { print k }' "$SITE_OUTBOX"); cl=$(awk -F'\t' '$5 == 1 { c = $3 } END { print c }' "$SITE_OUTBOX")
+# (the publisher's commit, now really on main: the stub lands the stored row)
+echo publish > "$PUB/answers"
+real=$(cd "$fx" && WS="$fx/ws" python3 -I "$here/tests/publisher_stub.py" wait site "$cl" "$key" 1)
+echo "$real" > "$PUB/answers"
+echo '[]' > "$MOCK_SITE/claim.json"; run || fail "L13 replay: $(tail -5 "$fx/err")"
+[[ $(reported 1) == "landed ${real#merged }" ]] || fail "L13: not reported by the replay once readable: $(reported 1) ($real)"
+
+# L14 (round 4). Isolation: a file refused before (the site counts its refusals) goes to the publisher alone, after
+# the others, as it would be pushed alone (9702379 cleared the queue's head, ONLY=(), and offered it with the rest).
+setup; lanes "$ON"
+claim <<'EOT'
+1 statements/n1.lean alice n1-statement
+3 proofs/s2.lean bob proof-of-s2
+EOT
+jq -c 'map(if .seq == 3 then . + {refused: 1} else . end)' "$MOCK_SITE/claim.json" > "$MOCK_SITE/claim.json.n" && mv "$MOCK_SITE/claim.json.n" "$MOCK_SITE/claim.json"
+printf '%s\n' publish publish > "$PUB/answers"
+run || fail "L14: $(tail -5 "$fx/err")"
+[[ $(offers '[.files[].path] | join(" ")' | tr -d '"' | tr '\n' '|') == "statements/n1.lean|proofs/s2.lean|" ]] ||
+  fail "L14: offers $(offers '[.files[].path]' | tr '\n' ' ')"
+[[ $(reported 1) == landed* && $(reported 3) == landed* ]] || fail "L14: $(reported 1) / $(reported 3)"
+
+# L15 (round 4). A staging push refused for one file (a rule declines it, naming it): that file keeps its place and the
+# rest is still handed to the publisher and lands (9702379 stopped the whole handoff).
+setup; lanes "$ON"
+claim <<'EOT'
+1 statements/n1.lean alice n1-statement
+3 proofs/s2.lean bob proof-of-s2
+EOT
+cat > "$fx/origin.git/hooks/pre-receive" <<'EOT'
+#!/bin/sh
+while read -r o n r; do
+  case $r in refs/tags/oma-lane/*)
+    if git ls-tree -r --name-only "$n" | grep -qx proofs/s2.lean; then echo "remote: error: GH013: Repository rule violations: proofs/s2.lean declined" >&2; exit 1; fi ;;
+  esac
+done
+EOT
+chmod +x "$fx/origin.git/hooks/pre-receive"
+printf '%s\n' publish publish > "$PUB/answers"
+run || fail "L15: $(tail -5 "$fx/err")"
+rm -f "$fx/origin.git/hooks/pre-receive"
+[[ $(offers '[.files[].path] | join(" ")' | tr -d '"' | tr '\n' '|') == "statements/n1.lean|" ]] || fail "L15: offers $(offers '[.files[].path]' 2>/dev/null | tr '\n' ' ')"
+[[ $(reported 1) == landed* ]] || fail "L15: the other file not landed: $(reported 1) $(tail -3 "$fx/err")"
+[[ $(reported 3) != landed* ]] || fail "L15: the declined file landed"
 
 # L6. The control off (and expired): the lane pushes itself as before; the store is never asked.
 for mode in "off 4102444800" "use 1000"; do

@@ -289,6 +289,39 @@ grep -q "credit sent again" "$fx/out" || fail "P11: the credit-only run did not 
 [[ ! -e $fx/store-calls ]] || fail "P11: the store was asked with the switch off: $(cat "$fx/store-calls")"
 ! grep -q 'could not be settled' "$fx/err" || fail "P11: a settle was tried"
 
+# P12 (round 4). The publisher lands the row after the lanes' switch went off (a row still queued): the landing's own
+# tree says off. The run's settle fails; the sweeps settle it all the same, because the publisher's journal names the
+# landing (9702379 read the switch in the landing's tree, skipped the settle and stranded the store's credit). A landing
+# the journal does not name (no_journal) is never settled by a sweep.
+for journal in yes no; do
+  setup; lanes "$ON"; [[ $journal == no ]] && touch "$PUB/no_journal"
+  echo "switchoff publish" > "$PUB/answers"; touch "$PUB/settle_fail"
+  run || fail "P12 $journal: $(tail -5 "$fx/err")"
+  rm -f "$PUB/settle_fail"
+  tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+  [[ $(tail -1 "$PUB/published.log" | awk '{ print $1, $3 }') == "batch $tip" ]] || fail "P12 $journal: not landed by the publisher: $(tail -3 "$fx/err")"
+  [[ $(git --git-dir="$fx/origin.git" show "$tip:.github/publisher-lanes") == "off 4102444800" ]] || fail "P12 $journal: the switch is on in the landing's tree"
+  : > "$PUB/settles.log"
+  git --git-dir="$fx/origin.git" update-ref refs/tags/batch-credit/paid/7 "$tip"
+  ROOT="$fx/repo" WS="$fx/ws" BC="$fx/bc.sweep" LANES=2 bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out" 2> "$fx/err" || fail "P12 $journal: sweep: $(tail -5 "$fx/err")"
+  if [[ $journal == yes ]]; then
+    [[ $(sort "$PUB/settles.log" | tr '\n' '|') == "batch $tip proofs/new.lean|batch $tip proofs/s2.lean|batch $tip statements/new.lean|" ]] ||
+      fail "P12: the paid batch's landing not settled by the sweep: $(cat "$PUB/settles.log") $(tail -3 "$fx/err")"
+  else
+    [[ ! -s $PUB/settles.log ]] || fail "P12: a landing the journal does not name was settled: $(cat "$PUB/settles.log")"
+  fi
+  git --git-dir="$fx/origin.git" for-each-ref --format='delete %(refname)' refs/tags/batch-credit/ | git --git-dir="$fx/origin.git" update-ref --stdin
+  : > "$PUB/settles.log"
+  ROOT="$fx/repo" WS="$fx/ws" BC="$fx/bc.sweep" LANES=2 bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out" 2> "$fx/err" || fail "P12 $journal: credit-only sweep: $(tail -5 "$fx/err")"
+  grep -q "credit sent again" "$fx/out" || fail "P12 $journal: the credit-only run did not run: $(tail -5 "$fx/err")"
+  if [[ $journal == yes ]]; then
+    # (proofs/new.lean is held: its statement is new; the files credited now are settled)
+    [[ $(sort "$PUB/settles.log" | tr '\n' '|') == "batch $tip proofs/s2.lean|batch $tip statements/new.lean|" ]] || fail "P12: the credit-only run did not settle: $(cat "$PUB/settles.log") $(tail -3 "$fx/err")"
+  else
+    [[ ! -s $PUB/settles.log ]] || fail "P12: the credit-only run settled a landing the journal does not name"
+  fi
+done
+
 # P6. The control off, or expired: the batch pushes itself (one commit, the head as second parent), the store never asked.
 for mode in "off 4102444800" "use 1000"; do
   setup; lanes "$mode"

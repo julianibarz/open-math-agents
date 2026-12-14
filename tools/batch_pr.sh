@@ -379,16 +379,20 @@ case "${1:-}" in
     now=$(date +%s)
     # (through the publisher: a batch whose credit all went through ("paid") has every file settled in the decision
     # store too, whatever happened to the run that credited it (a crash between the credit and its settle, a store not
-    # reachable then): one settle-items call for the window's paid batches. Only for landings made while
-    # .github/publisher-lanes was on (publisher_lanes_at: in the landing's own tree), never because the store's secret
-    # is set: with the switch never on, nothing asks the store)
-    git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%H %s' refs/batch/main |
-      while read -r c subject; do
-        n=$(sed -nE 's/^\[batch\] [0-9]+ files from @[^ ]+ \(#([0-9]+)\)$/\1/p' <<< "$subject")
-        [[ $n =~ ^[1-9][0-9]*$ ]] && grep -qE "[[:space:]]refs/tags/batch-credit/paid/$n\$" <<< "$markers" || continue
-        publisher_lanes_at "$c" || continue
-        git -C "$WS" diff --name-only --no-renames "$c^1" "$c" | sed "s/^/$c /"
-      done > "$BC.sweep-settle" || :
+    # reachable then): one settle-items call for the window's paid batches. Only for landings the publisher's journal
+    # names (publisher_landing: its durable record, not the switch, which may be off for a row it landed after the
+    # switch went off), never because the store's secret is set: no such landing, nothing asks the store. A journal
+    # that cannot be read settles nothing now (the paid marker stays, so the next sweep settles them)
+    jr=0
+    while read -r c subject; do
+      n=$(sed -nE 's/^\[batch\] [0-9]+ files from @[^ ]+ \(#([0-9]+)\)$/\1/p' <<< "$subject")
+      [[ $n =~ ^[1-9][0-9]*$ ]] && grep -qE "[[:space:]]refs/tags/batch-credit/paid/$n\$" <<< "$markers" || continue
+      publisher_landing "$c"; pl=$?
+      if (( pl == 2 )); then jr=1; break; fi
+      (( pl == 0 )) || continue
+      git -C "$WS" diff --name-only --no-renames "$c^1" "$c" | sed "s/^/$c /"
+    done < <(git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%H %s' refs/batch/main) > "$BC.sweep-settle"
+    if (( jr )); then echo "the publisher's journal could not be read: paid batches are settled by the next sweep" >&2; : > "$BC.sweep-settle"; fi
     if [[ -s $BC.sweep-settle ]]; then
       lane_cli settle-items batch - < "$BC.sweep-settle" > /dev/null 2>&1 || echo "the store's credit of paid batches could not be settled (next sweep)" >&2
     fi
@@ -1060,11 +1064,16 @@ if [[ -n $MERGED ]]; then
     # settle-items: by the commit and the paths; the row is acknowledged once all its files are), or unsettled credits
     # would fill the store's credit_stop and offers would answer full. Held or refused files stay unsettled until a sweep
     # credits them (CREDIT_ONLY runs settle too). Asked only when this run offered this head (its request is in $BC) or,
-    # in a credit-only run, when the landing was made while .github/publisher-lanes was on (publisher_lanes_at): the
-    # switch never on, nothing asked, whether or not the store's secret is set. A failure is logged only)
+    # in a credit-only run, when the publisher's journal names the landing (publisher_landing: its durable record, not
+    # .github/publisher-lanes, which may be off for a row it landed after the switch went off): no such landing, nothing
+    # asked, whether or not the store's secret is set. A failure, or a journal that cannot be read, is logged only:
+    # the batch's paid marker makes the sweep settle it)
+    pl=1
+    if [[ -n ${MERGED:-} ]] && (( CREDIT_ONLY )); then publisher_landing "$MERGED"; pl=$?; fi
+    (( pl != 2 )) || log "#$PR: the publisher's journal could not be read: the sweep settles the store's credit of it"
     if [[ -n ${MERGED:-} ]] && { { [[ -s $BC/lane.request.json ]] &&
          jq -e --arg h "$HEAD_SHA" '.parents[0] == $h' "$BC/lane.request.json" > /dev/null 2>&1; } ||
-         { (( CREDIT_ONLY )) && publisher_lanes_at "$MERGED"; }; }; then
+         (( pl == 0 )); }; then
       settled=()
       for i in "${LANDED[@]}"; do
         case ${CREDIT[$i]:-} in ok|"credited at merge") settled+=("${PATHS[$i]}") ;; esac
