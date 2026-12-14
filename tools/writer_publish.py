@@ -575,6 +575,18 @@ def locked_transport(repo, *args):
                    timeout=45).check_returncode()
 
 
+def give_back_lane_rows():
+    """[batch]/[site] rows (035) still undecided while no sole publisher runs: this writer (the dedicated writer, or the
+    ordinary path's) never lands them (writer_admission.waiting holds PR reviews only), so they go back to their lanes
+    ('publisher-off'), which plan again and push themselves. Without this, a restart with the sole publisher's control
+    off (a deploy, a crash after the switch) left them undecided until a sole publisher ran again: the lanes waited out
+    their whole budget, and a row offered in the admission window a previous process left open was never decided. A
+    028-only store's rows carry no lane: nothing to give back."""
+    undecided = store("SELECT row_to_json(r) FROM merger_handoff.waiting() r "
+                      "WHERE coalesce(to_jsonb(r)->>'lane', 'pr') <> 'pr';").splitlines()
+    return_lane([row for row in map(json.loads, undecided) if row.get('lane', 'pr') != 'pr'], 'publisher-off')
+
+
 class Publisher:
     def __init__(self, root, order_directory, repo, github_repo, deadline, main_lock, read, pacing, transport):
         self.root, self.order_directory, self.repo = root, order_directory, repo
@@ -603,6 +615,8 @@ class Publisher:
             next_push.unlink(missing_ok=True)
             admission(root)
             rows = waiting()  # Offers may have committed before admission closed.
+        if not plan and publisher_control(root, self.deadline) is None:
+            give_back_lane_rows()
         if not (config or rows or plan or self.owner):
             (root / 'writer-has-claims').unlink(missing_ok=True)
             if store('SELECT merger_handoff.cooled_down();') == 't':
@@ -1106,11 +1120,19 @@ def files_tree(repo, parent, files):
         return subprocess.check_output(['git', '-C', str(repo), 'write-tree'], env=env, text=True, timeout=60).strip()
 
 
+# The last line of every [batch]/[site] commit this publisher builds (tools/batch_lib.sh PUBLISHED_BY): the lanes' credit
+# sweeps read the journal (publisher_landing) only for a landing that carries it, so with no publisher history they make
+# no remote call of their own (round 5). The journal, not this line, is the record: a message could carry it.
+PUBLISHED_BY = 'Published-by: oma-sole-publisher'
+
+
 def lane_commit(repo, parent, files, message, second=None):
     tree = files_tree(repo, parent, files)
     parents = ['-p', parent] + (['-p', second] if second else [])
-    commit = git(repo, *BOT, 'commit-tree', tree, *parents, '-F', '-',
-                 data=message if message.endswith('\n') else message + '\n')
+    message = message if message.endswith('\n') else message + '\n'
+    if PUBLISHED_BY not in message.splitlines():
+        message += PUBLISHED_BY + '\n'
+    commit = git(repo, *BOT, 'commit-tree', tree, *parents, '-F', '-', data=message)
     # Read it back: exactly these files changed, each added (new) or modified (replace), at these blobs.
     raw = git(repo, 'diff-tree', '-r', '--no-renames', '--raw', '--no-abbrev', parent, commit).splitlines()
     expected = {item['path']: item for item in files}

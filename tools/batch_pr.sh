@@ -384,6 +384,9 @@ case "${1:-}" in
     # switch went off), never because the store's secret is set: no such landing, nothing asks the store. A journal
     # that cannot be read settles nothing now (the paid marker stays, so the next sweep settles them)
     jr=0
+    # (one copy of the journal for the sweep and every CREDIT_ONLY child it runs below; read only for a landing that
+    # says it is the publisher's: publisher_landing)
+    export PUBLISHER_JOURNAL_DIR="${PUBLISHER_JOURNAL_DIR:-$BC.journal}"
     while read -r c subject; do
       n=$(sed -nE 's/^\[batch\] [0-9]+ files from @[^ ]+ \(#([0-9]+)\)$/\1/p' <<< "$subject")
       [[ $n =~ ^[1-9][0-9]*$ ]] && grep -qE "[[:space:]]refs/tags/batch-credit/paid/$n\$" <<< "$markers" || continue

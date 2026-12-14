@@ -2392,7 +2392,13 @@ lane_land_site() {
         # each such return takes one file out, so this ends)
         lane_site_returned "$res" "${LANDED[@]}" && again=1 ;;
       timeout) LANE_PEND_KEY=$key; LANE_PEND_IDX="${LANDED[*]}"; lane_stopped "offered, not decided within the wait (its row stays in the store)"; return ;;
-      "refused error") lane_stopped "the decision store could not be reached"; return ;;   # (maybe stored: the outbox keeps it offered)
+      # (the offer's answer lost: the row may be in the store all the same (the outbox keeps it offered), so it is this
+      # run's pending row: the next wave, or the next landing step, waits for its decision before anything else, and
+      # before the switch is read (a store that never took it answers "returned missing": planned again). de36253
+      # kept nothing, so after a switch-off the next wave pushed these files itself while the publisher could still
+      # land the row)
+      "refused error") LANE_PEND_KEY=$key; LANE_PEND_IDX="${LANDED[*]}"
+        lane_stopped "the decision store could not be reached (the row may be stored: its decision is read first)"; return ;;
       *) lane_outbox returned "$key" - "${LANDED[@]}" || log "the outbox could not record the row not taken (its replay reads it)"
         lane_stopped "the publisher took no row (${res#refused })"; return ;;
     esac
@@ -2671,6 +2677,18 @@ if (( LANES_USED )); then
 fi
 
 # --- credit ----------------------------------------------------------------------------------------------------------
+# (a landing taken from main's history ("landed earlier": a report lost, a lapsed claim's row the publisher landed, a
+# run that died before its credit) is the publisher's when its journal says so (publisher_landing: the commit's own
+# line first, so a lane's own push asks nothing remote): its store credit is settled below like this run's own, whether
+# or not this run offered anything (de36253 settled only when LANES_USED, so such a landing's store credit stayed open
+# for good). Whether it is cannot be read: its credit is owed (STATUS U), so the sweep credits and settles it)
+declare -A RECOVERED_PUB=()
+for (( i = 0; i < N; i++ )); do
+  [[ -n ${LANDED_AT[$i]:-} && ${REASON[$i]:-} == "landed earlier" && -z ${SPLIT_GONE[$i]:-} ]] || continue
+  publisher_landing "${LANDED_AT[$i]}"; pl=$?
+  if (( pl == 0 )); then RECOVERED_PUB[$i]=1
+  elif (( pl == 2 )); then log "receipt ${SEQ[$i]}: whether ${LANDED_AT[$i]:0:12} is the publisher's could not be read (its journal): owed"; STATUS[$i]=U; fi
+done
 : > "$BC/credits"
 for (( i = 0; i < N; i++ )); do
   [[ -n ${LANDED_AT[$i]:-} ]] || continue
@@ -2687,15 +2705,18 @@ done
 # outbox as credited first, and settled after: a run that dies, or a store not reachable, between the two is settled by
 # the outbox's replay. A file whose store credit could not be settled is recorded owed at the site, not credited:
 # the site's state never says credited while the store's credit is open)
-if (( LANES_USED )) && [[ -s $BC/credits ]]; then
+if { (( LANES_USED )) || (( ${#RECOVERED_PUB[@]} )); } && [[ -s $BC/credits ]]; then
   declare -A SETTLE_BY=()
   while read -r seq state _; do
     [[ $state == ok || $state == refused ]] || continue
     for (( i = 0; i < N; i++ )); do
       [[ ${SEQ[$i]} == "$seq" && -n ${LANDED_AT[$i]:-} ]] || continue
+      # (lanes not used in this run: only the publisher's landings taken from main's history; the outbox, never
+      # written while the lanes are off, is not either)
+      (( LANES_USED )) || [[ -n ${RECOVERED_PUB[$i]:-} ]] || continue
       # (a landing the site did not acknowledge stays merged in the outbox, so the replay reports it again; its store
       # credit is still settled here)
-      if [[ -n ${REPORTED_OK[$i]:-} || -n ${REPORTED[$i]:-} || -z ${LANE_KEY[$i]:-} ]]; then
+      if (( LANES_USED )) && [[ -n ${REPORTED_OK[$i]:-} || -n ${REPORTED[$i]:-} || -z ${LANE_KEY[$i]:-} ]]; then
         printf '%s %s %s\n' "${SEQ[$i]}" "${ENTRY[$i]:--}" "${PATHS[$i]}" | outbox_put credited "$CLAIM" "${LANE_KEY[$i]:--}" "${LANDED_AT[$i]}" ||
           log "the outbox could not record receipt ${SEQ[$i]} credited (a failed settle below records it owed: the sweep settles it)"
       fi
@@ -2707,7 +2728,7 @@ if (( LANES_USED )) && [[ -s $BC/credits ]]; then
     if lane_cli settle-items site "$c" ${SETTLE_BY[$c]} > /dev/null 2>&1; then
       for (( i = 0; i < N; i++ )); do
         [[ ${LANDED_AT[$i]:-} == "$c" && " ${SETTLE_BY[$c]} " == *" ${PATHS[$i]} "* ]] || continue
-        [[ -n ${REPORTED_OK[$i]:-} || -n ${REPORTED[$i]:-} || -z ${LANE_KEY[$i]:-} ]] || continue
+        (( LANES_USED )) && [[ -n ${REPORTED_OK[$i]:-} || -n ${REPORTED[$i]:-} || -z ${LANE_KEY[$i]:-} ]] || continue
         printf '%s %s %s\n' "${SEQ[$i]}" "${ENTRY[$i]:--}" "${PATHS[$i]}" | outbox_put settled "$CLAIM" "${LANE_KEY[$i]:--}" "$c" ||
           log "the outbox could not record receipt ${SEQ[$i]} settled (its replay settles it again: a no-op)"
       done

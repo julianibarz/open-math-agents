@@ -176,22 +176,54 @@ done
 awk '/^land_accepted\(\) \{/ { on = 1 } on && /lane_pending_site \|\| lpr/ { p = NR } on && /if publisher_lanes_on "\$LIVE"; then/ { s = NR; exit } END { exit !(p && s && p < s) }' "$here/tools/site_batch.sh" ||
   fail "site_batch.sh: the pending row is not resolved before the switch is read"
 
+# Round 5: an offer whose answer is lost ("refused error": the CLI failed, the row may be stored) is this run's pending
+# row (LANE_PEND_KEY), as a timeout is: the next wave waits for its decision before it reads the switch (above), so a
+# switch-off in between never has these files pushed while the publisher may still land them (de36253 kept nothing).
+awk '/^lane_land_site\(\) \{/ { on = 1 } on && /^      "refused error"\)/ { e = 1 } e && /LANE_PEND_KEY=\$key; LANE_PEND_IDX="\$\{LANDED\[\*\]\}"/ { k = 1 }
+     e && /lane_stopped/ { s = 1; exit } END { exit !(e && k && s) }' "$here/tools/site_batch.sh" ||
+  fail "site_batch.sh: an offer whose answer was lost is not kept as the pending row"
+# (and the pending row's recovery takes a row the store never had, "returned missing", as returned: planned again)
+grep -q "'returned missing'" "$here/supabase/pending-review/035_publisher.sql" || fail "035 outcome: an unknown row is not 'returned missing'"
+# the publisher's own line, the same in the lanes and the publisher
+[[ $(sed -nE "s/^PUBLISHED_BY = '(.*)'\$/\1/p" "$here/tools/writer_publish.py") == "$PUBLISHED_BY" ]] || fail "PUBLISHED_BY differs between batch_lib.sh and writer_publish.py"
+
 # Round 4: publisher_landing <commit>: the publisher's journal (refs/heads/merger-writer-receipts, its lane receipts'
 # "Landed: <commit>" lines) decides whether a landing is the publisher's, never .github/publisher-lanes: a row it lands
 # after the switch went off carries the switch off in its tree (9702379's publisher_lanes_at skipped its settle).
 # 0 named, 1 not named (or no journal at all), 2 the journal not readable.
-ctl "off $(( $(date +%s) + 3600 ))"; L=$(git -C "$WS" rev-parse HEAD); O=$(git -C "$WS" rev-parse HEAD^)
+# Round 5: the journal is read only for a commit carrying the publisher's own line ($PUBLISHED_BY): any other commit is
+# 1 from the commit alone, with no remote call at all, even with origin unreachable (de36253 ran ls-remote and
+# fetched the whole journal on every sweep, and an unreachable GitHub turned a lane's own landing into 2); the journal
+# is fetched once per run (PUBLISHER_JOURNAL_DIR), shallow, into a repository of its own (this clone never shallow).
+ctl "off $(( $(date +%s) + 3600 ))"
+printf 'y\n' > "$WS/y"; git -C "$WS" add -A; git -C "$WS" commit -qm "[site] 1 files (claim c1)"$'\n\n'"Receipt: 1 y alice"$'\n'"$PUBLISHED_BY"
+L=$(git -C "$WS" rev-parse HEAD); O=$(git -C "$WS" rev-parse HEAD^)
 git init -q --bare "$fx/jo.git"; git -C "$WS" remote add origin "$fx/jo.git"
-PUBLISHER_JOURNAL=""; publisher_landing "$L"; [[ $? == 1 ]] || fail "publisher_landing: no journal: not 1"
+jr() { rm -rf "$fx/jd"; PUBLISHER_JOURNAL=""; PUBLISHER_JOURNAL_DIR="$fx/jd"; }
+jr; publisher_landing "$L"; [[ $? == 1 ]] || fail "publisher_landing: no journal: not 1"
 e=$(git -C "$WS" hash-object -t tree -w --stdin < /dev/null)
 j1=$(git -C "$WS" commit-tree "$e" -m 'Merger writer receipt')
 j2=$(git -C "$WS" commit-tree "$e" -p "$j1" -m "Merger lane receipt"$'\n\n'"Landed: $L")
 git -C "$WS" push -q origin "$j2:refs/heads/merger-writer-receipts"
-PUBLISHER_JOURNAL=""; publisher_landing "$L" || fail "publisher_landing: a landing the journal names, made with the switch off: not the publisher's"
+jr; publisher_landing "$L" || fail "publisher_landing: a landing the journal names, made with the switch off: not the publisher's"
 publisher_landing "$O"; [[ $? == 1 ]] || fail "publisher_landing: a commit the journal does not name: not 1"
+[[ $(git -C "$WS" rev-parse --is-shallow-repository) == false && ! -e $WS/.git/shallow ]] || fail "publisher_landing: the clone made shallow"
+[[ -d $fx/jd/git ]] || fail "publisher_landing: the journal not read into a repository of its own"
+# (a commit that names itself the publisher's, not in the journal: 1 all the same)
+git -C "$WS" commit -q --allow-empty -m "[batch] 1 files from @x (#9)"$'\n\n'"$PUBLISHED_BY"; F=$(git -C "$WS" rev-parse HEAD)
+publisher_landing "$F"; [[ $? == 1 ]] || fail "publisher_landing: a commit carrying the line, not in the journal: not 1"
 git -C "$WS" remote set-url origin "$fx/nowhere.git"
-PUBLISHER_JOURNAL=""; publisher_landing "$L"; [[ $? == 2 ]] || fail "publisher_landing: the journal unreadable: not 2"
-git -C "$WS" remote remove origin; PUBLISHER_JOURNAL=""
+publisher_landing "$L" || fail "publisher_landing: the run's copy of the journal not reused"
+jr; publisher_landing "$L"; [[ $? == 2 ]] || fail "publisher_landing: the journal unreadable: not 2"
+# (no line: 1 with origin unreachable, and no git call that reaches a remote)
+mkdir -p "$fx/gitlog"; real_git=$(command -v git)
+printf '#!/bin/sh\necho "$*" >> "%s/gitlog/calls"\nexec "%s" "$@"\n' "$fx" "$real_git" > "$fx/gitlog/git"; chmod +x "$fx/gitlog/git"
+jr; : > "$fx/gitlog/calls"
+PATH="$fx/gitlog:$PATH" publisher_landing "$O"; rc=$?
+[[ $rc == 1 ]] || fail "publisher_landing: a commit without the line, origin unreachable: $rc, not 1"
+! grep -qE '(^| )(fetch|ls-remote|remote|clone|push)( |$)' "$fx/gitlog/calls" || fail "publisher_landing: a remote call for a commit without the line: $(cat "$fx/gitlog/calls")"
+[[ ! -e $fx/jd ]] || fail "publisher_landing: the journal's copy made for a commit without the line"
+git -C "$WS" remote remove origin; PUBLISHER_JOURNAL=""; unset PUBLISHER_JOURNAL_DIR
 ! grep -q 'publisher_lanes_at' "$here/tools/batch_pr.sh" "$here/tools/site_batch.sh" || fail "a sweep still decides by the switch"
 
 # Round 3: the site claim size is decided at every claim (tools/batch_pr.sh site_pass), not latched when the workflow

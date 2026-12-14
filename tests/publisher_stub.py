@@ -40,6 +40,7 @@ def rows():
     return json.loads(read("rows.json", "{}"))
 
 
+PUBLISHED_BY = "Published-by: oma-sole-publisher"   # tools/writer_publish.py PUBLISHED_BY
 REPO = [WS]   # where publish() builds: the lane's checkout, or ("publish elsewhere") a mirror of its own
 
 
@@ -73,10 +74,12 @@ def publish(row, claims=None):
         cl = (claims or []) + [row["key_claim"]]
         subject = f"[site] {len(row['files'])} files (claim {cl[0]})" if len(cl) == 1 else f"[site] {len(row['files'])} files (claims {' '.join(cl)})"
         body = [l for l in row["message"].splitlines() if l.startswith(("Receipt: ", "Submitted-by: "))]
-        msg = subject + "\n\n" + "\n".join(body) + "\n"
+        msg = subject + "\n\n" + "\n".join(body) + "\n" + PUBLISHED_BY + "\n"
         c = git("commit-tree", tree, "-p", base, "-m", msg, env=BOT)
     else:
-        c = git("commit-tree", tree, "-p", base, *sum((["-p", p] for p in row["parents"]), []), "-m", row["message"], env=BOT)
+        # (as tools/writer_publish.py lane_commit: the lane's message, then the publisher's own line)
+        c = git("commit-tree", tree, "-p", base, *sum((["-p", p] for p in row["parents"]), []), "-m",
+                row["message"].rstrip("\n") + "\n" + PUBLISHED_BY + "\n", env=BOT)
     remote = "origin" if REPO[0] == WS else ORIGIN
     refs = [f"{c}:refs/heads/main"]
     if row["lane"] in ("batch", "site") and not os.path.exists(path("no_journal")):

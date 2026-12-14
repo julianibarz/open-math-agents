@@ -37,6 +37,22 @@ echo "unexpected gh \$*" >&2; exit 1
 EOF
 chmod +x "$fx/bin/gh"
 export PATH="$fx/bin:$PATH"
+# remote_shim <dir>: git and gh on PATH there, each call that reaches a remote logged to $RC_LOG ("git fetch", "gh api"...)
+# (git's own lazy fetches in the blob-less clone go through PATH too), then the real one run
+remote_shim() {
+  local d=$1 real_git real_gh
+  real_git=$(command -v git); real_gh=$(command -v gh)
+  mkdir -p "$d"
+  cat > "$d/git" <<EOF
+#!/usr/bin/env bash
+a=("\$@"); i=0; sub=""
+while (( i < \${#a[@]} )); do case \${a[i]} in -C|-c|--git-dir|--work-tree|--namespace) i=\$((i + 2)) ;; -*) i=\$((i + 1)) ;; *) sub=\${a[i]}; break ;; esac; done
+case \$sub in fetch|ls-remote|push|pull|clone|fetch-pack|send-pack|archive) [[ -z \${RC_LOG:-} ]] || echo "git \$sub" >> "\$RC_LOG" ;; esac
+exec "$real_git" "\$@"
+EOF
+  printf '#!/usr/bin/env bash\n[[ -z ${RC_LOG:-} ]] || echo "gh $1" >> "$RC_LOG"\nexec "%s" "$@"\n' "$real_gh" > "$d/gh"
+  chmod +x "$d/git" "$d/gh"
+}
 
 # stub checker (tools/batch_check.sh commit <dir> <pr> <commit>): the file the commit adds is rejected if main ($WS's
 # HEAD) has it, if it says sorry, or if it is a proof whose statement is not in the checked tree; else accepted. Its
@@ -321,6 +337,40 @@ for journal in yes no; do
     [[ ! -s $PUB/settles.log ]] || fail "P12: the credit-only run settled a landing the journal does not name"
   fi
 done
+
+# P13 (round 5). Both switches off (.github/publisher-lanes off, no .github/merger-publisher) and no publisher history
+# (no journal, no landing of the publisher's): the ordinary sweeps make exactly the remote calls main's tools make, git
+# (fetch, ls-remote, push...) and gh alike, counted by a PATH shim, the paid sweep and a CREDIT_ONLY run of it each
+# (de36253's publisher_landing ran ls-remote, and fetched the whole journal, in the sweep and in every CREDIT_ONLY child).
+# Main's tools: OMA_MAIN_TOOLS_REF (default main, else origin/main); not there (a shallow CI checkout): skipped, said so.
+main_ref=""
+for r in ${OMA_MAIN_TOOLS_REF:-main origin/main}; do git -C "$here" rev-parse -q --verify "$r^{commit}" > /dev/null && { main_ref=$r; break; }; done
+if [[ -z $main_ref ]]; then
+  echo "P13: skipped (no main to compare with: set OMA_MAIN_TOOLS_REF)" >&2
+else
+  setup; lanes "off 4102444800"
+  BATCH_PUSH_GAP=0 run || fail "P13: the batch: $(tail -5 "$fx/err")"
+  git --git-dir="$fx/origin.git" update-ref refs/tags/batch-credit/paid/7 "$(git --git-dir="$fx/origin.git" rev-parse main)"
+  mkdir -p "$fx/main/tools"
+  for f in batch_pr.sh batch_lib.sh gh_get.sh; do git -C "$here" show "$main_ref:tools/$f" > "$fx/main/tools/$f"; done
+  rm -rf "$fx/snap"; mkdir -p "$fx/snap"; cp -a "$fx/origin.git" "$fx/ws" "$fx/snap/"
+  remote_shim "$fx/rc"
+  for v in repo main; do
+    rm -rf "$fx/origin.git" "$fx/ws" "$fx/bc.sweep"*; cp -a "$fx/snap/origin.git" "$fx/snap/ws" "$fx/"
+    export RC_LOG="$fx/calls.$v"; : > "$RC_LOG"
+    for pass in paid credit-only; do
+      PATH="$fx/rc:$PATH" PUBLISHER_CLI="" OMA_WRITER_PG_URL="${OMA_TEST_028_URL:-postgresql://127.0.0.1:9/oma028}" \
+        ROOT="$fx/$v" WS="$fx/ws" BC="$fx/bc.sweep" LANES=2 bash "$fx/$v/tools/batch_pr.sh" --sweep > "$fx/out.$v.$pass" 2> "$fx/err.$v.$pass" ||
+        fail "P13 $v $pass: $(tail -5 "$fx/err.$v.$pass")"
+      git --git-dir="$fx/origin.git" for-each-ref --format='delete %(refname)' refs/tags/batch-credit/ | git --git-dir="$fx/origin.git" update-ref --stdin
+    done
+    grep -q "credit sent again" "$fx/out.$v.credit-only" || fail "P13 $v: the credit-only run did not run: $(tail -5 "$fx/err.$v.credit-only")"
+    unset RC_LOG
+  done
+  grep -q . "$fx/calls.main" || fail "P13: no remote call counted for main's tools (the shim)"
+  [[ $(sort "$fx/calls.repo" | uniq -c) == "$(sort "$fx/calls.main" | uniq -c)" ]] ||
+    fail "P13: remote calls with both switches off differ from main's: $(sort "$fx/calls.repo" | uniq -c | tr '\n' ' ')vs main $(sort "$fx/calls.main" | uniq -c | tr '\n' ' ')"
+fi
 
 # P6. The control off, or expired: the batch pushes itself (one commit, the head as second parent), the store never asked.
 for mode in "off 4102444800" "use 1000"; do

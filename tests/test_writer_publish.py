@@ -374,6 +374,7 @@ exec "$@"
         with (patch.object(writer, 'store', return_value='t'),
               patch.object(writer, 'current_plan', return_value=None),
               patch.object(writer, 'waiting', return_value=self.rows),
+              patch.object(writer, 'give_back_lane_rows'),  # (a store that answers 't' to everything holds no lane row)
               patch.object(writer, 'return_to_review') as returned):
             self.assertTrue(writer.replace_locked_checkout(self.root, private, deadline))
             self.assertFalse(grant.exists())
@@ -563,6 +564,7 @@ exec "$@"
         with (patch.object(writer, 'store', return_value='t'),
               patch.object(writer, 'current_plan', return_value=None),
               patch.object(writer, 'waiting', return_value=self.rows),
+              patch.object(writer, 'give_back_lane_rows'),  # (a store that answers 't' to everything holds no lane row)
               patch.object(writer, 'restore_completed')):
             publisher.tick()
             fenced = writer.remote_tips(private)

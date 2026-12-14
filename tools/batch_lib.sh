@@ -993,33 +993,62 @@ publisher_lanes_on() {
   [[ $mode == use && $exp =~ ^[0-9]{1,12}$ ]] && (( 10#$exp > $(date +%s) ))
 }
 # publisher_landing <commit>: whether the sole publisher landed that commit, from its own durable record, never from a
-# switch: the publisher's journal (refs/heads/merger-writer-receipts, pushed atomically with main) names every [batch]
-# and [site] commit it lands ("Landed: <commit>" lines in its lane receipts, tools/group_receipt.py write_lane_receipt).
-# 0: the publisher's (its credit is in the decision store: settle it); 1: not the publisher's (a lane's own push: nothing
-# to settle, and nothing asks the store: a 028-only store has no settle_lane_items); 2: the journal could not be read
+# switch. 0: the publisher's (its credit is in the decision store: settle it); 1: not the publisher's (a lane's own push:
+# nothing to settle, and nothing asks the store: a 028-only store has no settle_lane_items); 2: that could not be read
 # (the caller does not decide: no settle, and the site's credit is not recorded credited, so a later sweep decides).
-# .github/publisher-lanes said nothing durable: the publisher lands rows still queued after the switch went off or
-# expired, so a landing made then carries the switch off in its tree and is the publisher's all the same. The journal
-# is read once per process (fetched into refs/batch/journal: commits and trees only in the blob-less clone; the landings
-# it names written to $BC.publisher-landed).
+# Two records, both written by the publisher: (1) every [batch]/[site] commit it builds carries the line
+# "$PUBLISHED_BY" (tools/writer_publish.py lane_commit); (2) its journal (refs/heads/merger-writer-receipts, pushed
+# atomically with main) names each of them ("Landed: <commit>", tools/group_receipt.py write_lane_receipt). A commit
+# without that line is never the publisher's: 1 from the commit alone (on main, so already in this clone), with no
+# remote call, so with both switches off and no publisher history the ordinary sweeps make exactly main's calls (round
+# 5: de36253 ran ls-remote, and fetched the whole journal, in every sweep and CREDIT_ONLY child, and an unreachable
+# GitHub turned a lane's own landing back to owed). A commit with the line is believed only when the journal names it
+# (the line is a prefilter: a pull request's message could carry it). .github/publisher-lanes says nothing durable: the
+# publisher lands rows still queued after the switch went off, and that landing carries the switch off in its tree.
+# The journal is read at most once per run (PUBLISHER_JOURNAL_DIR, exported: the CREDIT_ONLY children of a sweep share
+# the parent's copy; default $BC.journal), into a bare repository of its own (never this clone: a shallow fetch there
+# would make it a shallow repository), shallow: only its commits since a day before the oldest landing asked about
+# (a receipt is written when its landing is pushed, after the landing commit was made), deepened when an older one is.
+PUBLISHED_BY="Published-by: oma-sole-publisher"
 PUBLISHER_JOURNAL=""
-publisher_landing() {
-  local f out
-  [[ ${1:-} =~ ^[0-9a-f]{40}$ ]] || return 1
-  if [[ -z $PUBLISHER_JOURNAL || ! -f $PUBLISHER_JOURNAL ]]; then
-    f="${BC:-${TMPDIR:-/tmp}/oma}.publisher-landed"; : > "$f" || return 2
-    out=$(timeout 60 git -C "$WS" ls-remote --refs origin refs/heads/merger-writer-receipts 2>/dev/null) || { rm -f "$f"; return 2; }
-    if [[ -n $out ]]; then
-      timeout 300 git -C "$WS" fetch -q --no-tags --no-write-fetch-head origin \
-        "+refs/heads/merger-writer-receipts:refs/batch/journal" 2>/dev/null || { rm -f "$f"; return 2; }
-      # (fetched as it is now, at or after the ls-remote: a landing named before it is named in it)
-      git -C "$WS" log --first-parent --format=%B refs/batch/journal 2>/dev/null |
-        sed -nE 's/^Landed: ([0-9a-f]{40})$/\1/p' | sort -u > "$f" || { rm -f "$f"; return 2; }
-      (( PIPESTATUS[0] == 0 )) || { rm -f "$f"; return 2; }
-    fi
-    PUBLISHER_JOURNAL=$f
+publisher_journal_read() {  # <cutoff epoch>: $PUBLISHER_JOURNAL/landed holds every landing the journal names since then
+  local d=$PUBLISHER_JOURNAL cut=$1 have url out since a=()
+  [[ -d $d/git ]] || git init -q --bare "$d/git" 2>/dev/null || return 1
+  if [[ -f $d/none ]]; then return 0; fi
+  have=$(cat "$d/since" 2>/dev/null) || have=""
+  [[ $have =~ ^[0-9]+$ ]] && (( have <= cut )) && [[ -f $d/landed ]] && return 0
+  url=$(git -C "$WS" remote get-url origin 2>/dev/null) || return 1
+  [[ -n ${GH_TOKEN:-} ]] && a=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)")
+  if [[ ! -f $d/landed ]]; then
+    out=$(timeout 60 git "${a[@]}" -C "$d/git" ls-remote --refs "$url" refs/heads/merger-writer-receipts 2>/dev/null) || return 1
+    if [[ -z $out ]]; then : > "$d/landed" && touch "$d/none"; return; fi
   fi
-  grep -qxF -- "$1" "$PUBLISHER_JOURNAL" && return 0
+  since=$(date -u -d "@$cut" +%Y-%m-%dT%H:%M:%SZ) || return 1
+  if ! out=$(timeout 300 git "${a[@]}" -C "$d/git" fetch -q --no-tags --no-write-fetch-head --shallow-since="$since" "$url" \
+       "+refs/heads/merger-writer-receipts:refs/journal" 2>&1); then
+    # (every journal commit older than the cutoff: none can name the landing; its tip alone, so the ref is read)
+    grep -q 'no commits selected' <<< "$out" || return 1
+    timeout 300 git "${a[@]}" -C "$d/git" fetch -q --no-tags --no-write-fetch-head --depth=1 "$url" \
+      "+refs/heads/merger-writer-receipts:refs/journal" 2>/dev/null || return 1
+  fi
+  git -C "$d/git" log --first-parent --format=%B refs/journal 2>/dev/null |
+    sed -nE 's/^Landed: ([0-9a-f]{40})$/\1/p' | sort -u > "$d/landed.new" || return 1
+  (( PIPESTATUS[0] == 0 )) || return 1
+  mv -f "$d/landed.new" "$d/landed" && printf '%s\n' "$cut" > "$d/since"
+}
+publisher_landing() {
+  local c=${1:-} t
+  [[ $c =~ ^[0-9a-f]{40}$ ]] || return 1
+  # (the commit itself first: on main, so in this clone; no lazy fetch of anything)
+  t=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" log -1 --format=%ct "$c" 2>/dev/null) && [[ $t =~ ^[0-9]+$ ]] || return 2
+  GIT_NO_LAZY_FETCH=1 git -C "$WS" log -1 --format=%B "$c" 2>/dev/null | grep -qxF -- "$PUBLISHED_BY" || return 1
+  if [[ -z $PUBLISHER_JOURNAL ]]; then
+    PUBLISHER_JOURNAL=${PUBLISHER_JOURNAL_DIR:-${BC:-${TMPDIR:-/tmp}/oma}.journal}
+    export PUBLISHER_JOURNAL_DIR=$PUBLISHER_JOURNAL
+  fi
+  mkdir -p "$PUBLISHER_JOURNAL" 2>/dev/null || return 2
+  publisher_journal_read "$(( t > 86400 ? t - 86400 : 0 ))" || return 2
+  grep -qxF -- "$c" "$PUBLISHER_JOURNAL/landed" && return 0
   return 1
 }
 # The decision store's CLI (tools/writer_admission.py, track A: offer-lane and wait), or PUBLISHER_CLI (a command, for

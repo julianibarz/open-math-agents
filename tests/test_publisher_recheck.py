@@ -55,7 +55,7 @@ class LaneRecheck(fixture.PublisherTest):
     # --- helpers --------------------------------------------------------------------------------------------------
     def start(self, width=None):
         private, order, deadline = self.setup_handoff()
-        self.private, self.deadline = private, deadline
+        self.private, self.order, self.deadline = private, order, deadline
         shared = self.root / 'base/.github'
         (shared / 'merger-dedicated-writer').unlink()
         (shared / 'merger-review-order').unlink()
@@ -512,6 +512,43 @@ class LaneRecheck(fixture.PublisherTest):
         self.assertFalse(block.exists())
         publisher.shutdown_barrier()
         self.assertFalse(block.exists())
+
+    def test_a_restart_with_the_control_off_gives_undecided_lane_rows_back(self):
+        # Round 5: a restart with the sole publisher's control off runs the ordinary writer (writer_publish.Publisher),
+        # whose waiting() holds PR reviews only: de36253 left [batch]/[site] rows offered before the switch (or in the
+        # admission window a previous process left open) undecided until a sole publisher ran again, and the lanes
+        # waited out their whole budget. The ordinary writer gives them back to their lanes, whatever its own control.
+        self.start()
+        head = self.offer_batch(93, {'proofs/r93.lean': PROOF})
+        key = self.offer_site('c93', {'statements/r93s.lean': 'theorem s : True := trivial\n'}, seq=93)
+        (self.root / 'base/.github/merger-publisher').unlink()
+        legacy = writer.Publisher(self.root, self.order, self.private, self.github, self.deadline,
+                                  self.root / 'main.lock', self.reader, lambda: True,
+                                  lambda *_: self.fail('the ordinary writer pushed'))
+        legacy.tick()
+        self.assertEqual(self.outcome('batch', '93', head), 'returned publisher-off')
+        self.assertEqual(self.outcome('site', 'c93', key), 'returned publisher-off')
+        # (the control on again: a writer process still running at the switch leaves them to the sole publisher)
+        self.assertEqual(sql(f'SELECT merger_handoff.admission(to_timestamp({self.deadline}), true)'), 't')
+        head = self.offer_batch(94, {'proofs/r94.lean': PROOF})
+        (self.root / 'base/.github/merger-publisher').write_text(f'use {self.deadline}\n')
+        legacy.tick()
+        self.assertEqual(self.outcome('batch', '94', head), 'pending')
+
+    def test_every_lane_landing_carries_the_publishers_line(self):
+        # Round 5: the lanes' credit sweeps read the publisher's journal only for a landing that carries this line
+        # (tools/batch_lib.sh publisher_landing), so with no publisher history they make no remote call of their own.
+        publisher = self.start()
+        self.offer_batch(95, {'proofs/r95.lean': PROOF})
+        self.offer_site('c95', {'statements/r95s.lean': 'theorem s : True := trivial\n'}, seq=95)
+        before, after = self.turn(publisher)
+        self.assertNotEqual(after, before)
+        landed = writer.git(self.private, 'log', '--first-parent', '--format=%H', f'{before}..{after}').split()
+        self.assertEqual(len(landed), 2)
+        for commit in landed:
+            body = writer.git(self.private, 'log', '-1', '--format=%B', commit).splitlines()
+            self.assertEqual(body[-1], writer.PUBLISHED_BY, body)
+            self.assertEqual(body.count(writer.PUBLISHED_BY), 1, body)
 
     def test_unknown_filing_time_rows_are_given_back_not_published(self):
         # Round 4: a 028-era PR row (filing_known false) closes its path to real-time offers while undecided (035

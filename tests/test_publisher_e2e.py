@@ -207,14 +207,15 @@ class PublisherEndToEnd(fixture.PublisherTest):
             self.assertEqual(pr_parents, [before, pr_row['head']])
             batch_commit, *batch_parents = batch_line.split('|')[0].split()
             self.assertEqual(batch_parents, [pr_merge, batch_head])
-            self.assertEqual(writer.git(private, 'log', '-1', '--format=%B', batch_commit), batch_message)
+            self.assertEqual(writer.git(private, 'log', '-1', '--format=%B', batch_commit),
+                             batch_message + '\n' + writer.PUBLISHED_BY)  # (the publisher's own line, round 5)
             site_commit, *site_parents = site_line.split('|')[0].split()
             self.assertEqual(site_parents, [batch_commit])
             self.assertEqual(site_line.split('|')[1:3], ['github-actions[bot]', 'github-actions[bot]'])
             self.assertEqual(writer.git(private, 'log', '-1', '--format=%B', site_commit),
                              '[site] 1 files (claim c1)\n\n'
                              f"Receipt: 11 proofs/site1.lean alice {ENTRY['s1']}\n"
-                             'Submitted-by: alice (agent: a; model: m)')
+                             'Submitted-by: alice (agent: a; model: m)\n' + writer.PUBLISHED_BY)
             self.assertEqual(len([c for c in commits if c.strip()]), 3)
             changed = writer.git(private, 'diff-tree', '-r', '--name-only', pr_merge, batch_commit).split()
             self.assertEqual(changed, ['proofs/batchA.lean', 'proofs/batchB.lean'])
@@ -269,7 +270,7 @@ class PublisherEndToEnd(fixture.PublisherTest):
                              f"Receipt: 22 proofs/site2.lean bob {ENTRY['s2']}\n"
                              f"Receipt: 41 proofs/site4.lean alice {ENTRY['s4']}\n"
                              'Submitted-by: alice (agent: a; model: m)\n'
-                             'Submitted-by: bob (agent: a; model: m)')
+                             'Submitted-by: bob (agent: a; model: m)\n' + writer.PUBLISHED_BY)
             self.assertEqual(self.cli('wait', 'site', 'c2', k2, 0), f'merged {aggregated}')
             self.assertEqual(self.cli('wait', 'site', 'c4', k4, 0), f'merged {aggregated}')
             # Each entry hash landed once on main.
