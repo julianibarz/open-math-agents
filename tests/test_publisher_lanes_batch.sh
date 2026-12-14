@@ -38,7 +38,8 @@ EOF
 chmod +x "$fx/bin/gh"
 export PATH="$fx/bin:$PATH"
 # remote_shim <dir>: git and gh on PATH there, each call that reaches a remote logged to $RC_LOG ("git fetch", "gh api"...)
-# (git's own lazy fetches in the blob-less clone go through PATH too), then the real one run
+# (git's own lazy fetches in a blob-less clone do NOT go through PATH: git runs its fetch from its exec path; PARTIAL=1
+# setups count them at origin, $UP_LOG), then the real one run
 remote_shim() {
   local d=$1 real_git real_gh
   real_git=$(command -v git); real_gh=$(command -v gh)
@@ -83,6 +84,14 @@ export CHECK="$fx/check.sh" PR_JSON="$fx/pr.json"
 echo '{"asOf": "2099-01-01T00:00:00Z", "earliest": {}}' > "$fx/order.json"; export BATCH_ORDER_FILE="$fx/order.json"
 echo '{"earliest": {}}' > "$fx/receipts.json"; export BATCH_RECEIPTS_FILE="$fx/receipts.json"   # the site's queue: no receipts
 
+# The blob-less partial clone of production (tools/batch_lib.sh publisher_lanes_on reads .github/publisher-lanes from main:
+# a blob not in the clone is fetched from origin, one upload-pack, which a PATH shim never sees)
+partial_origin() { git --git-dir="$1" config uploadpack.allowFilter true; git --git-dir="$1" config uploadpack.allowAnySHA1InWant true; }
+printf '#!/usr/bin/env bash\n[[ -z ${UP_LOG:-} ]] || echo upload-pack >> "$UP_LOG"\nexec git-upload-pack "$@"\n' > "$fx/upload-pack"; chmod +x "$fx/upload-pack"
+# workflow_sparse: the sparse set the batch job's "Main with history" step gives its clone (.github/workflows/batch-pr.yml)
+workflow_sparse() {
+  sed -nE 's/^ *git -C "\$WS" sparse-checkout set (.*)$/\1/p' "$here/.github/workflows/batch-pr.yml" | head -1
+}
 setup() {  # main: statements/old.lean, statements/s2.lean, a stub credit; PR 7 head: the batch
   rm -rf "$fx/origin.git" "$fx/seed" "$fx/ws" "$fx/bc" "$fx/comment.json" "$fx/closed" "$fx/credits.log" "$fx/pending"
   git init -q --bare -b main "$fx/origin.git"
@@ -118,8 +127,16 @@ EOF
     '{number: 7, state: "open", title: $t, user: {login: $u}, base: {ref: "main"}, head: {sha: $h}, html_url: "https://github.com/o/r/pull/7", created_at: "2026-12-01T00:00:00Z", body: ""}' > "$fx/pr.json"
   # (FULL_CLONE: no promisor, so no object is fetched lazily: what the lane reads, it must have fetched)
   local filter=(--filter=blob:none); [[ -z ${FULL_CLONE:-} ]] || filter=()
-  git clone -q "${filter[@]}" --no-checkout "file://$fx/origin.git" "$fx/ws"
-  git -C "$fx/ws" sparse-checkout set tools data reductions statements
+  # (PARTIAL=1: origin serves filters, so the clone is a real blob-less partial clone as in production (without
+  # uploadpack.allowFilter git ignores --filter and clones everything), and every upload-pack origin runs for this clone,
+  # its lazy fetches included (they do not go through PATH), is logged to $UP_LOG; the clone and checkout as batch-pr.yml
+  # makes them (workflow_sparse))
+  [[ -z ${PARTIAL:-} ]] || partial_origin "$fx/origin.git"
+  git clone -q "${filter[@]}" --no-checkout "file://$fx/origin.git" "$fx/ws" 2>/dev/null
+  git -C "$fx/ws" rev-list --objects --missing=print --all | grep -c '^?' > "$fx/missing-at-clone" || :
+  # shellcheck disable=SC2046
+  git -C "$fx/ws" sparse-checkout set $(workflow_sparse)
+  [[ -z ${PARTIAL:-} ]] || git -C "$fx/ws" config remote.origin.uploadpack "$fx/upload-pack"
   git -C "$fx/ws" checkout -q main
   mkdir -p "$fx/repo/.github" "$fx/repo/tools"
   cp "$here/tools/batch_pr.sh" "$here/tools/batch_lib.sh" "$here/tools/gh_get.sh" "$here/tools/writer_admission.py" "$fx/repo/tools/"
@@ -438,26 +455,35 @@ for v in nosecret unknown; do
     fail "P16 $v: not settled once the store answers: $(cat "$PUB/settles.log") $(tail -3 "$fx/err")"
 done
 
-# P13 (round 5). Both switches off (.github/publisher-lanes off, no .github/merger-publisher) and no publisher history
-# (no journal, no landing of the publisher's): the ordinary sweeps make exactly the remote calls main's tools make, git
-# (fetch, ls-remote, push...) and gh alike, counted by a PATH shim, the paid sweep and a CREDIT_ONLY run of it each
-# (de36253's publisher_landing ran ls-remote, and fetched the whole journal, in the sweep and in every CREDIT_ONLY child).
+# P13 (round 5; round 8: the run too, in a real partial clone). Both switches off (.github/publisher-lanes present and
+# "off", no .github/merger-publisher) and no publisher history (no journal, no landing of the publisher's): the batch's
+# run (its own push), the paid sweep and a CREDIT_ONLY run of it make exactly the remote calls main's tools make: git
+# (fetch, ls-remote, push...) and gh alike, counted by a PATH shim, AND every upload-pack origin runs for the clone, its
+# lazy fetches included, which the shim never sees (round 8: before, origin did not serve filters, so the test clone was
+# never partial and a lazy fetch could not show; the switch's own read is counted in tests/test_publisher_lanes.sh).
+# (de36253's publisher_landing ran ls-remote, and fetched the whole journal, in the sweep and in every CREDIT_ONLY child.)
 # Main's tools: OMA_MAIN_TOOLS_REF (default main, else origin/main); not there (a shallow CI checkout): skipped, said so.
 main_ref=""
 for r in ${OMA_MAIN_TOOLS_REF:-main origin/main}; do git -C "$here" rev-parse -q --verify "$r^{commit}" > /dev/null && { main_ref=$r; break; }; done
 if [[ -z $main_ref ]]; then
   echo "P13: skipped (no main to compare with: set OMA_MAIN_TOOLS_REF)" >&2
 else
-  setup; lanes "off 4102444800"
-  BATCH_PUSH_GAP=0 run || fail "P13: the batch: $(tail -5 "$fx/err")"
-  git --git-dir="$fx/origin.git" update-ref refs/tags/batch-credit/paid/7 "$(git --git-dir="$fx/origin.git" rev-parse main)"
+  PARTIAL=1 setup; lanes "off 4102444800"
+  git -C "$fx/ws" fetch -q origin   # (the job's main is the one with the switch: the clone came before the lanes() commit)
+  git -C "$fx/ws" checkout -q --detach origin/main
+  [[ $(cat "$fx/missing-at-clone") -gt 0 ]] || fail "P13: the clone is not a partial clone (every object fetched)"
   mkdir -p "$fx/main/tools"
   for f in batch_pr.sh batch_lib.sh gh_get.sh; do git -C "$here" show "$main_ref:tools/$f" > "$fx/main/tools/$f"; done
   rm -rf "$fx/snap"; mkdir -p "$fx/snap"; cp -a "$fx/origin.git" "$fx/ws" "$fx/snap/"
   remote_shim "$fx/rc"
   for v in repo main; do
-    rm -rf "$fx/origin.git" "$fx/ws" "$fx/bc.sweep"*; cp -a "$fx/snap/origin.git" "$fx/snap/ws" "$fx/"
-    export RC_LOG="$fx/calls.$v"; : > "$RC_LOG"
+    rm -rf "$fx/origin.git" "$fx/ws" "$fx/bc" "$fx/bc.sweep"*; cp -a "$fx/snap/origin.git" "$fx/snap/ws" "$fx/"
+    export RC_LOG="$fx/calls.$v" UP_LOG="$fx/up.$v"; : > "$RC_LOG"; : > "$UP_LOG"
+    PATH="$fx/rc:$PATH" PUBLISHER_CLI="" OMA_WRITER_PG_URL="${OMA_TEST_028_URL:-}" BATCH_PUSH_GAP=0 \
+      WS="$fx/ws" BC="$fx/bc" LANES=2 bash "$fx/$v/tools/batch_pr.sh" 7 > "$fx/out.$v.run" 2> "$fx/err.$v.run" || fail "P13 $v run: $(tail -5 "$fx/err.$v.run")"
+    tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+    [[ $tip != "$main0" ]] || fail "P13 $v: the batch did not land: $(tail -5 "$fx/err.$v.run")"
+    git --git-dir="$fx/origin.git" update-ref refs/tags/batch-credit/paid/7 "$tip"
     for pass in paid credit-only; do
       PATH="$fx/rc:$PATH" PUBLISHER_CLI="" OMA_WRITER_PG_URL="${OMA_TEST_028_URL:-}" \
         ROOT="$fx/$v" WS="$fx/ws" BC="$fx/bc.sweep" LANES=2 bash "$fx/$v/tools/batch_pr.sh" --sweep > "$fx/out.$v.$pass" 2> "$fx/err.$v.$pass" ||
@@ -465,11 +491,14 @@ else
       git --git-dir="$fx/origin.git" for-each-ref --format='delete %(refname)' refs/tags/batch-credit/ | git --git-dir="$fx/origin.git" update-ref --stdin
     done
     grep -q "credit sent again" "$fx/out.$v.credit-only" || fail "P13 $v: the credit-only run did not run: $(tail -5 "$fx/err.$v.credit-only")"
-    unset RC_LOG
+    unset RC_LOG UP_LOG
   done
   grep -q . "$fx/calls.main" || fail "P13: no remote call counted for main's tools (the shim)"
+  grep -q . "$fx/up.main" || fail "P13: no upload-pack counted for main's tools"
   [[ $(sort "$fx/calls.repo" | uniq -c) == "$(sort "$fx/calls.main" | uniq -c)" ]] ||
     fail "P13: remote calls with both switches off differ from main's: $(sort "$fx/calls.repo" | uniq -c | tr '\n' ' ')vs main $(sort "$fx/calls.main" | uniq -c | tr '\n' ' ')"
+  [[ $(grep -c . "$fx/up.repo") == "$(grep -c . "$fx/up.main")" ]] ||
+    fail "P13: upload-packs (fetches from origin, lazy ones included) with both switches off: $(grep -c . "$fx/up.repo") vs main's $(grep -c . "$fx/up.main")"
 fi
 
 # P6. The control off, or expired: the batch pushes itself (one commit, the head as second parent), the store never asked.

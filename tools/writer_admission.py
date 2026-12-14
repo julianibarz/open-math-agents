@@ -12,6 +12,9 @@ Migration 035 (supabase/pending-review/035_publisher.sql) adds the publication l
       a batch or site lane has credited these landed files (by the commit they landed in, and their paths; with -, one
       "<commit> <path>" per line on stdin): the store's credit of each row is acknowledged once every one of its files
       is settled (settle_lane_items). Prints settled, partial or none (per commit with -: "<commit> <answer>")
+  finalize-items <lane> <commit> <path>... | finalize-items <lane> -
+      as settle-items, once the lane has also recorded these files' credit at the site (D1; round 8,
+      finalize_lane_items, which the 035 rollback requires of every batch and site credit). Prints final, partial or none
   publisher-landings
       commits on stdin, one per line: which are the sole publisher's batch/site landings, from the store itself
       (035 publisher_landings). Prints "store 028" when the store has none of 035's tables, "store unknown" when it has
@@ -342,15 +345,17 @@ def settle(lane, ref_key, head):
     return 'settled' if answer == '1' else 'none'
 
 
-def settle_items(lane, commit, paths):
-    """The lane credited these files of its row(s) landed in `commit`: settle exactly those (settle_lane_items)."""
+def settle_items(lane, commit, paths, final=False):
+    """The lane credited these files of its row(s) landed in `commit`: settle exactly those (settle_lane_items). final:
+    the lane has recorded their credit at the site (D1) too (round 8, finalize_lane_items: the rollback requires it)."""
     if (lane not in ('batch', 'site') or not OID.fullmatch(commit) or not 1 <= len(paths) <= 10000
             or not all(isinstance(path, str) and PATH.fullmatch(path) for path in paths)):
         raise ValueError('invalid settle')
     items = ','.join(literal(path) for path in sorted(set(paths)))
+    function = 'finalize_lane_items' if final else 'settle_lane_items'
     answer = store('SET synchronous_commit = on;\n'
-                   f"SELECT merger_handoff.settle_lane_items({literal(lane)}, {literal(commit)}, ARRAY[{items}]::text[]);")
-    if answer not in ('settled', 'partial', 'none'):
+                   f"SELECT merger_handoff.{function}({literal(lane)}, {literal(commit)}, ARRAY[{items}]::text[]);")
+    if answer not in (('final', 'partial', 'none') if final else ('settled', 'partial', 'none')):
         raise RuntimeError('invalid durable credit answer')
     return answer
 
@@ -549,7 +554,8 @@ def main(args):
         lane, ref_key, head = arguments
         print(settle(lane, ref_key, head))
         return
-    if action == 'settle-items':
+    if action in ('settle-items', 'finalize-items'):
+        final = action == 'finalize-items'
         lane, commit, *paths = arguments
         if commit == '-' and not paths:
             landed = {}
@@ -559,9 +565,9 @@ def main(args):
                     landed.setdefault(merge, []).append(path)
             with persistent():
                 for merge, items in landed.items():
-                    print(merge, settle_items(lane, merge, items))
+                    print(merge, settle_items(lane, merge, items, final))
             return
-        print(settle_items(lane, commit, paths))
+        print(settle_items(lane, commit, paths, final))
         return
     if action == 'publisher-landings' and not arguments:
         version, found = publisher_landings([line.strip() for line in sys.stdin.read().splitlines() if line.strip()])

@@ -551,6 +551,8 @@ jobs:
           (( ok )) || { echo "::error title=batch-pr::input lane: '$LANE' is not one of: $SITE_LANES"; exit 1; }
           if [[ -n $OTHER ]]; then echo "::error title=batch-pr::input lane: a lane runs alone (no pr, dry_run, credit_only or site_release)"; exit 1; fi
           echo "the site lane $LANE (split)"
+      # (.github: the lanes' switch, .github/publisher-lanes, read from here when main's blob is the same (tools/batch_lib.sh
+      # publisher_lanes_on): the clone below is blob-less and leaves .github out, so reading it there fetched it from GitHub)
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
         with:
           ref: main
@@ -559,6 +561,7 @@ jobs:
           sparse-checkout: |
             tools
             data
+            .github
       - name: Main with history, for the rules
         run: |
           sudo mkdir -p /mnt/oma && sudo chown "$(id -u):$(id -g)" /mnt/oma
@@ -735,6 +738,8 @@ jobs:
       # (the job's start, for its deadline: the time limit counts the setup too)
       - name: The job's start
         run: echo "LAND_T0=$(date +%s)" >> "$GITHUB_ENV"
+      # (.github: the lanes' switch, .github/publisher-lanes, read from here when main's blob is the same (tools/batch_lib.sh
+      # publisher_lanes_on): the clone below is blob-less and leaves .github out, so reading it there fetched it from GitHub)
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
         with:
           ref: main
@@ -743,6 +748,7 @@ jobs:
           sparse-checkout: |
             tools
             data
+            .github
       - name: Main with history, for the landing
         if: ${{ needs.site_claim.outputs.work == '1' }}
         run: |

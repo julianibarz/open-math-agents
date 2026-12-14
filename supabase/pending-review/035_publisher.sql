@@ -2,6 +2,13 @@
 -- PENDING REVIEW, NOT APPLIED. Applies on top of 028_merger_handoff.sql in one transaction
 -- (psql -1 -v ON_ERROR_STOP=1 -f). Idempotent: running it twice changes nothing.
 -- Rollback: 035_publisher_rollback.sql.
+-- Upgrade note (round 8): landing ownership. The lanes take a [batch]/[site] commit on main as the sole publisher's only
+-- when it ends with "Published-by: oma-sole-publisher" (tools/batch_lib.sh publisher_line), and only then ask this store
+-- (publisher_landings); without the line it is a lane's own push and no store call is made. Every publisher build since
+-- round 5 writes the line, and the publisher refuses to start unless it does (tools/writer_publish.py
+-- published_by_guard). No publisher has run live, so no landing without the line exists; never point a pre-round-5 build
+-- at this store. Upgrading a store at revision 7: credits acknowledged before revision 8 have no final_paths (their D1
+-- side unknown); the rollback refuses until they are finalized (see the rollback's notes).
 --
 -- What it does:
 -- * review gains lane ('pr'|'batch'|'site'), ref_key (PR number or site claim id), filing_at, files
@@ -34,6 +41,11 @@
 --   offer of its key; admission is capped at 15 min (admit_window_seconds <= 900); release_fenced holds >= 310 s.
 -- * credit.merge is no longer unique: one aggregated [site] commit settles many site claims. stage()
 --   still requires a distinct merge per member for the pr and batch lanes.
+-- * Round 8 (phaseb-integrated): per-file resolution. eligible() is the rows first on every one of their paths (no head
+--   override: each path keeps its own filing order); crossed() names, per [batch]/[site] row whose filing orders cross
+--   another's, the one file the sole publisher returns to its lane ('crossed <path>'), which offers the rest again.
+--   credit.final_paths: the files whose credit the lane has also recorded at the site (D1); the rollback refuses while
+--   a lane credit is not both settled here and final there. schema_version ('035', 8).
 -- * Round 7 (phaseb-integrated): eligible() (frontier, frontier_by_lane, pending, both stage()): deadlock-free when
 --   per-file filing orders of multi-file rows cross; schema_version ('035', 7) names this schema for the lanes.
 -- * Round 6 (phaseb-integrated): publisher_landings(commits): which commits are the sole publisher's batch/site
@@ -114,7 +126,12 @@ alter table merger_handoff.attempt add column if not exists sole boolean not nul
 -- its outbox) no longer count toward credit_stop.
 alter table merger_handoff.credit
     add column if not exists settled_paths text[] not null default '{}',
-    add column if not exists created_at timestamptz not null default clock_timestamp();
+    add column if not exists created_at timestamptz not null default clock_timestamp(),
+    -- Round 8: the files whose credit the lane has also recorded at the site (D1: a [site] receipt's credit state, a
+    -- [batch] file's credit and paid marker). settled_paths is this store's side; the rollback refuses while a lane
+    -- credit has a file not in both (finalize_lane_items; a [batch] settle is final already: that lane settles only
+    -- files the site has credited).
+    add column if not exists final_paths text[] not null default '{}';
 
 update merger_handoff.review set
     ref_key = pr::text,
@@ -214,47 +231,58 @@ returns boolean language sql stable set search_path = merger_handoff, pg_catalog
         where f.review_id = item and (g.filing_at, g.review_id) < (f.filing_at, f.review_id));
 $$;
 
--- Round 7: the rows that may publish now, deadlock-free. The per-path rule (a row is eligible when it is first on EVERY
--- one of its paths, by (path, file filing_at, id)) alone can wait forever: two multi-file rows whose per-file filing
--- orders cross (A first on x, B first on y, each holding both), or any longer cycle (A before B on x, B before C on y,
--- C before A on z), leave every row of the cycle behind another one of it. So:
---   eligible = the rows first on every one of their paths (ok), plus the HEAD row (the earliest undecided row with
---   files, by (filing_at, id), the publisher's lane order) when its wait cannot end by itself: it is not in ok and no
---   row it transitively waits for (reach: every row ahead of it on one of its paths, then every row ahead of those,
---   ...) is in ok. Then the head lands next, before the rows ahead of it on its paths (the order that cannot be kept
---   for all of the cycle's paths is broken at the head only).
--- Progress: with any undecided row with files there is always an eligible row. If the head is in ok, it is one; if not,
--- either some row it waits for is in ok, or the head itself is eligible. Eligible rows never share a path: a row of ok
--- sharing a path with the head is either ahead of it there (then in reach, and the head is not added) or behind it (then
--- not first on that path, not in ok). The rows of a cycle that is not the head's stay until the rows before them are
--- decided; then one of them is the head. Same-path order is otherwise exactly the per-path rule's.
+-- Round 8: per-file resolution. Every file of an undecided row is ordered on its own path by (path, file filing_at, id),
+-- and only the earliest undecided filing on a path may land there (path_order: each file with the row first on its
+-- path). Round 7 let the HEAD row (earliest by its own filing_at) publish its whole file set when its wait could not end
+-- by itself: a [site] row S {x 10:00, y 10:30} and a [batch] row B {x, y 10:10} landed S.y ahead of B's earlier y (B was
+-- then returned path-on-main), a crossed pair away from the head starved while an earlier row waited, and the head's
+-- global order cut across frontier_by_lane's per-lane isolation. Now:
+--   eligible(): the rows that are first on EVERY one of their paths (ok). They land whole; no row is ever ahead of an
+--     earlier filing on any of its paths, so each path keeps exactly its own filing order.
+--   crossed(): for a [batch] or [site] row that is first on at least one of its paths and not on another, one file p
+--     where it is not first AND the row first on p is not in ok (so that row cannot land before this one gives way: their
+--     orders cross, directly or through a longer cycle). The sole publisher returns that ONE file to the row's lane
+--     (return_lane(id, 'crossed <p>'): the lanes' existing per-file return, tools/batch_pr.sh lane_returned_file and
+--     tools/site_batch.sh lane_site_returned), and the lane offers the rest again at once (a [site] file keeps its place
+--     in the site's queue and its receipt's filing time; a [batch] file is sent again by its author). Every other row
+--     not in ok is HELD: a row first on none of its paths, or one whose every earlier filing belongs to an ok row (which
+--     lands first, in the per-path order).
+-- Progress. Let (r0, p0) be the earliest undecided filing of all, by (filing_at, id). r0 is first on p0. If some row is
+-- in ok, it is eligible and lands (or is returned for a reason of its own): a decision. If none is, r0 is not in ok, so
+-- it holds a path p where it is not first, and the row first on p is not in ok (none is): r0 is crossed, and loses one
+-- file it could not land; its lane offers the rest (fewer files, r0 still first on p0). After at most |files of r0| - 1
+-- such returns r0 is first on every path it still holds: in ok, eligible. So while rows wait, every turn either lands a
+-- row, returns a crossed file, or holds only rows behind ok rows, which land; nothing waits for ever on a cycle, and no
+-- cycle needs the global head: a crossed pair is split wherever it is, whatever lane backlog is ahead of it elsewhere.
+-- Order. A file lands only when its row is first on that file's path (ok), so on every path files land in their own
+-- filing order; a returned file is decided (not on its path) until its lane offers it again with its own filing time.
+create or replace function merger_handoff.path_order()
+returns table (id bigint, path text, filing_at timestamptz, first bigint)
+language sql stable set search_path = merger_handoff, pg_catalog as $$
+    select g.review_id, g.path, g.filing_at,
+           first_value(g.review_id) over (partition by g.path order by g.filing_at, g.review_id)
+    from review_file g join review r on r.id = g.review_id and r.disposition is null;
+$$;
+
 create or replace function merger_handoff.eligible()
 returns setof bigint language sql stable set search_path = merger_handoff, pg_catalog as $$
-    with recursive f as materialized (
-        select g.review_id as id, g.path, g.filing_at from review_file g
-        join review r on r.id = g.review_id and r.disposition is null
-    ), first_per_path as materialized (
-        select distinct on (path) path, id from f order by path, filing_at, id
+    select o.id from merger_handoff.path_order() o group by o.id having bool_and(o.first = o.id);
+$$;
+
+create or replace function merger_handoff.crossed()
+returns table (id bigint, path text) language sql stable set search_path = merger_handoff, pg_catalog as $$
+    with o as materialized (
+        select * from merger_handoff.path_order()
     ), ok as materialized (
-        select distinct f.id from f
-        where not exists (select from f x where x.id = f.id
-                          and not exists (select from first_per_path p where p.path = x.path and p.id = x.id))
-    ), head as (
-        select r.id from review r
-        where r.disposition is null and exists (select from f where f.id = r.id)
-        order by r.filing_at, r.id limit 1
-    ), stuck as (
-        select h.id from head h where not exists (select from ok where ok.id = h.id)
-    ), reach(id) as (
-        select g.id from stuck h join f a on a.id = h.id
-        join f g on g.path = a.path and (g.filing_at, g.id) < (a.filing_at, a.id)
-        union
-        select g.id from reach w join f a on a.id = w.id
-        join f g on g.path = a.path and (g.filing_at, g.id) < (a.filing_at, a.id)
+        select o.id from o group by o.id having bool_and(o.first = o.id)
+    ), split as (
+        select o.id, o.path, o.filing_at from o
+        join review r on r.id = o.id and r.lane <> 'pr'
+        where o.first <> o.id and not exists (select from ok where ok.id = o.first)
+          and exists (select from o m where m.id = o.id and m.first = m.id)
     )
-    select id from ok
-    union all
-    select h.id from stuck h where not exists (select from reach w join ok on ok.id = w.id);
+    -- (one file per row and turn: the latest-filed of its crossed files, the one most likely behind)
+    select distinct on (s.id) s.id, s.path from split s order by s.id, s.filing_at desc, s.path;
 $$;
 
 -- offer() changes signature, so it is dropped and re-created: keep the EXECUTE grants it had (other roles than its
@@ -469,7 +497,7 @@ language sql stable set search_path = merger_handoff, pg_catalog as $$
     where r.lane = 'pr' order by r.id;
 $$;
 
--- The oldest undecided row of each path, all lanes, in filing order (eligible(): deadlock-free, round 7).
+-- The oldest undecided row of each path, all lanes, in filing order (eligible(): first on every one of its paths, round 8).
 create or replace function merger_handoff.pending(batch_width integer)
 returns setof merger_handoff.review language sql stable set search_path = merger_handoff, pg_catalog as $$
     select r.* from review r
@@ -524,8 +552,8 @@ end;
 $$;
 
 -- The sole publisher's selection (PB3): the earliest-filed undecided row of each path across lanes, by (filing_at, id).
--- A row is in the frontier only when it is eligible() (first on every one of its paths, or the head row whose wait
--- cannot end by itself: round 7), so frontier rows never share a path and the frontier is never empty while rows wait.
+-- A row is in the frontier only when it is eligible() (first on every one of its paths: round 8), so frontier rows never
+-- share a path; a row whose filing orders cross another's is split by the publisher (crossed()), never held for ever.
 create or replace function merger_handoff.frontier(batch_width integer)
 returns setof merger_handoff.review language sql stable set search_path = merger_handoff, pg_catalog as $$
     select r.* from review r
@@ -669,7 +697,13 @@ begin
     end if;
     perform 1 from credit c join review r on r.id = c.review_id and r.lane = lane_name
         where c.merge = landed_in for update of c;
-    update credit c set settled_paths = array(select distinct p from unnest(c.settled_paths || t.paths) p order by 1)
+    update credit c set settled_paths = array(select distinct p from unnest(c.settled_paths || t.paths) p order by 1),
+        -- ([batch]: the lane settles a file only once its credit is recorded at the site (tools/batch_pr.sh: CREDIT ok or
+        -- "credited at merge", the paid marker), so its settle is final too. [site] settles first, then records the
+        -- receipts' credit states at the site, then finalize_lane_items)
+        final_paths = case when lane_name = 'batch'
+                           then array(select distinct p from unnest(c.final_paths || t.paths) p order by 1)
+                           else c.final_paths end
     from (select f.review_id, array_agg(f.path) paths
           from review_file f join review r on r.id = f.review_id and r.lane = lane_name
           join credit k on k.review_id = r.id and k.merge = landed_in
@@ -688,6 +722,42 @@ begin
     join review_file f on f.review_id = r.id and f.path = any(items)
     where c.merge = landed_in and c.acknowledged_at is null;
     return case when matched = 0 then 'none' when open_rows = 0 then 'settled' else 'partial' end;
+end;
+$$;
+
+-- Round 8: the lane has recorded these files' credit at the site (D1) too: a [site] run or sweep calls this after the
+-- site's queue took the receipts' credit states (tools/site_batch.sh), with the commit they landed in and their paths, as
+-- settle_lane_items. 'final': every matched row has every file final; 'partial': some still have files that are not;
+-- 'none': nothing matched (unknown commit, or a row of the other lane). The 035 rollback refuses while a batch or site
+-- credit is not acknowledged here AND final there: a receipt whose site credit is still owed after a rollback would be
+-- postponed by every later sweep (a 028 store cannot name the publisher's landings), so a rollback must find none.
+create or replace function merger_handoff.finalize_lane_items(lane_name text, landed_in merger_handoff.oid, items text[])
+returns text language plpgsql set search_path = merger_handoff, pg_catalog as $$
+declare
+    matched integer;
+    open_rows integer;
+begin
+    if lane_name is null or lane_name not in ('batch', 'site') or items is null then
+        raise exception 'invalid finalize';
+    end if;
+    perform 1 from credit c join review r on r.id = c.review_id and r.lane = lane_name
+        where c.merge = landed_in for update of c;
+    update credit c set final_paths = array(select distinct p from unnest(c.final_paths || t.paths) p order by 1)
+    from (select f.review_id, array_agg(f.path) paths
+          from review_file f join review r on r.id = f.review_id and r.lane = lane_name
+          join credit k on k.review_id = r.id and k.merge = landed_in
+          where f.path = any(items) group by f.review_id) t
+    where c.review_id = t.review_id;
+    select count(distinct c.review_id) into matched
+    from credit c join review r on r.id = c.review_id and r.lane = lane_name
+    join review_file f on f.review_id = r.id and f.path = any(items)
+    where c.merge = landed_in;
+    select count(distinct c.review_id) into open_rows
+    from credit c join review r on r.id = c.review_id and r.lane = lane_name
+    join review_file f on f.review_id = r.id and f.path = any(items)
+    where c.merge = landed_in
+      and exists (select from review_file g where g.review_id = c.review_id and g.path <> all(c.final_paths));
+    return case when matched = 0 then 'none' when open_rows = 0 then 'final' else 'partial' end;
 end;
 $$;
 
@@ -795,12 +865,13 @@ $$;
 
 -- Round 7: the store's schema, named explicitly (tools/writer_admission.py publisher-landings reads it; a store with 035's
 -- tables but no row here, or an older revision, is an earlier 035 whose answers the lanes do not trust: unknown, never
--- "028"). Revision 7: publisher_landings(commits) and eligible() are present.
+-- "028"). Revision 7: publisher_landings(commits) and eligible() are present. Revision 8: per-file eligible() and
+-- crossed(), credit.final_paths and finalize_lane_items() (the D1 side of a lane credit, which the rollback requires).
 create table if not exists merger_handoff.schema_version (
     migration text primary key check (migration ~ '^[0-9]{3}$'),
     revision integer not null check (revision >= 1)
 );
-insert into merger_handoff.schema_version (migration, revision) values ('035', 7)
+insert into merger_handoff.schema_version (migration, revision) values ('035', 8)
     on conflict (migration) do update set revision = greatest(merger_handoff.schema_version.revision, excluded.revision);
 
 revoke all on all tables in schema merger_handoff from public;

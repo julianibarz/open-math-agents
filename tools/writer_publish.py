@@ -1041,7 +1041,8 @@ def frontier(limit=FRONTIER_LIMIT, lanes=None):
 # "(claims c1 c2 ...)", the body every row's Receipt: lines, then the sorted unique Submitted-by: lines. The PR chain
 # goes first, then the [batch] commits, then the [site] commit; same-path order across lanes is the store's (frontier,
 # stage). A row whose any file fails at the current main is returned whole (return_lane, "returned <reason>"); the lane
-# plans again. The lanes report to the site and credit themselves (they settle the store's credit with
+# plans again. A row lands only the files on whose paths it is the earliest undecided filing (035 eligible(), round 8);
+# where its filing order crosses another's, one file goes back to its lane ("returned crossed <path>", return_crossed). The lanes report to the site and credit themselves (they settle the store's credit with
 # `writer_admission.py settle`); the publisher never calls /api/queue.
 BOT = ('-c', 'user.name=github-actions[bot]', '-c', 'user.email=41898282+github-actions[bot]@users.noreply.github.com')
 BATCH_SUBJECT = re.compile(r'\[batch\] ([1-9][0-9]*) files? from @\S+ \(#([1-9][0-9]*)\)')
@@ -1126,12 +1127,37 @@ def files_tree(repo, parent, files):
 PUBLISHED_BY = 'Published-by: oma-sole-publisher'
 
 
+def landing_message(message):
+    """A [batch]/[site] landing's message as committed: the publisher's line last, exactly once."""
+    return ''.join(f'{line}\n' for line in message.splitlines() if line != PUBLISHED_BY) + PUBLISHED_BY + '\n'
+
+
+def published_by_guard(root=None):
+    """Round 8: the lanes decide a landing is the publisher's by its Published-by line alone (tools/batch_lib.sh
+    publisher_line: a commit without it is a lane's own, credited with no store settle), so a publisher that could land
+    a commit without it would strand that commit's store credit. The sole publisher refuses to start unless every
+    landing message it builds ends with the line and the lanes' copy of the line (tools/batch_lib.sh PUBLISHED_BY) is
+    the same. None when it holds; else why not."""
+    samples = ('[batch] 1 files from @a (#1)\n\nbody\n', '[site] 1 files (claim c1)\n\nReceipt: 1 p h\n',
+               f'x\n\n{PUBLISHED_BY}\nmore\n', 'x')
+    for sample in samples + (site_message([dict(ref_key='c1', files=[{}], landing=dict(message=samples[1]))]),):
+        built = landing_message(sample).splitlines()
+        if built[-1] != PUBLISHED_BY or built.count(PUBLISHED_BY) != 1:
+            return 'a landing message without the Published-by line last'
+    lib = Path(root or Path(__file__).resolve().parents[1]) / 'tools/batch_lib.sh'
+    try:
+        text = lib.read_text()
+    except OSError:
+        return f'{lib} not readable'
+    if f'PUBLISHED_BY="{PUBLISHED_BY}"' not in text.splitlines():
+        return "the lanes' Published-by line (tools/batch_lib.sh PUBLISHED_BY) differs from the publisher's"
+    return None
+
+
 def lane_commit(repo, parent, files, message, second=None):
     tree = files_tree(repo, parent, files)
     parents = ['-p', parent] + (['-p', second] if second else [])
-    message = message if message.endswith('\n') else message + '\n'
-    if PUBLISHED_BY not in message.splitlines():
-        message += PUBLISHED_BY + '\n'
+    message = landing_message(message)
     commit = git(repo, *BOT, 'commit-tree', tree, *parents, '-F', '-', data=message)
     # Read it back: exactly these files changed, each added (new) or modified (replace), at these blobs.
     raw = git(repo, 'diff-tree', '-r', '--no-renames', '--raw', '--no-abbrev', parent, commit).splitlines()
@@ -1506,6 +1532,13 @@ class SolePublisher:
         print(f'{datetime.now(timezone.utc):%H:%M:%S} sole publisher: {message}', flush=True)
 
     def run(self):
+        # Round 8: never start (no admission opened, nothing staged) unless every landing carries the line the lanes
+        # decide ownership by (published_by_guard).
+        problem = published_by_guard()
+        if problem:
+            self.log(f'refusing to start: {problem}')
+            self.pool.close()
+            raise RuntimeError(f'sole publisher refused to start: {problem}')
         try:
             while time.time() < self.deadline and not (self.root / 'writer-stop').exists():
                 lock = stale_checkout_lock(self.repo)
@@ -1751,6 +1784,7 @@ class SolePublisher:
             self.log(f'main moved by another writer ({self.tips[MAIN][:12]} -> {tips[MAIN][:12]}): plan rebuilt')
         self.tips = tips
         self.drain_unknown_filing()
+        self.return_crossed()
         rows = self.prepare(width, refresh=True)
         lanes = self.lanes
         if not rows and not lanes:
@@ -1864,6 +1898,20 @@ class SolePublisher:
             self.log(f"filing order changed before the push ({', '.join(f'#{row['pr']}' for row in late)} now behind "
                      'an older review): plan dropped, the rows wait')
         return not late
+
+    def return_crossed(self):
+        """Round 8, per-file resolution (035 crossed()): a [batch] or [site] row may land only the files on whose paths it
+        is the earliest undecided filing. Where its filing order crosses another row's (it is first on one path and not
+        on another, and the row first there is not free to land either), ONE such file goes back to its lane, which
+        offers the rest again at once (the lanes' per-file return, "returned crossed <path>"). Every other row that is
+        not first on all its paths is held: the earlier filings land first. One store read per turn."""
+        rows = [json.loads(line) for line in store(
+            "SELECT json_build_object('id', c.id, 'path', c.path) FROM merger_handoff.crossed() c;").splitlines()
+                if line.strip()]
+        for row in rows:
+            return_lane([row], f"crossed {row['path']}")
+        if rows:
+            self.log(f'{len(rows)} lane rows crossed another row on a path: one file each returned to its lane')
 
     def lane_candidates(self, lanes, batch_width, pr_count, held, taken=frozenset()):
         """The frontier's [batch] and [site] rows that are well formed, not held and not a receipt landing twice; any

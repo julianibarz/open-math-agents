@@ -320,5 +320,50 @@ grep -q 'export SITE_BATCH_MAX_LANES=200 SITE_BATCH_MAX_OFF=10' "$y" || fail "ba
 grep -q 'publisher_lanes_on "$(git -C "$WS" rev-parse -q --verify refs/batch/main 2>/dev/null)" && smax=$SITE_BATCH_MAX_LANES' "$here/tools/batch_pr.sh" ||
   fail "batch_pr.sh site_pass: the claim size not decided per claim"
 
+# Round 8: the switch read with no remote call in production's blob-less partial clone. A job's clone of main
+# (batch-pr.yml "Main with history": --filter=blob:none, sparse tools data reductions statements) holds no blob of
+# .github; ce646f5 read .github/publisher-lanes there with a lazy fetch from origin whenever the file was present (off,
+# shadow, expired), at the loop's every claim size decision and the lanes' landings: a fetch main's tools never make.
+# Now: from the clone when the blob is there, else from the job's own checkout of main ($ROOT, which checks out .github)
+# when its blob id is main's, else (the switch edited since the job started) fetched once. Counted at origin: every
+# upload-pack it runs, lazy fetches included (they never go through PATH).
+pc="$fx/pc"; mkdir -p "$pc"
+git init -q --bare -b main "$pc/origin.git"
+git --git-dir="$pc/origin.git" config uploadpack.allowFilter true; git --git-dir="$pc/origin.git" config uploadpack.allowAnySHA1InWant true
+git init -q -b main "$pc/seed"; mkdir -p "$pc/seed/.github" "$pc/seed/tools" "$pc/seed/statements"
+echo t > "$pc/seed/tools/t.sh"; echo s > "$pc/seed/statements/s.lean"
+printf 'off %s\n' "$(( $(date +%s) + 86400 ))" > "$pc/seed/.github/publisher-lanes"
+git -C "$pc/seed" add -A; git -C "$pc/seed" commit -qm main; git -C "$pc/seed" push -q "file://$pc/origin.git" main 2> /dev/null
+printf '#!/usr/bin/env bash\necho upload-pack >> "%s"\nexec git-upload-pack "$@"\n' "$pc/up.log" > "$pc/upload-pack"; chmod +x "$pc/upload-pack"
+# (the clone and its sparse set as the batch job's step makes them: read from the workflow)
+sparse=$(sed -nE 's/^ *git -C "\$WS" sparse-checkout set (.*)$/\1/p' "$y" | head -1)
+[[ -n $sparse && " $sparse " != *" .github "* ]] || fail "batch-pr.yml: the job's clone of main and its sparse set not found ($sparse)"
+git clone -q --filter=blob:none --no-checkout "file://$pc/origin.git" "$pc/ws" 2> /dev/null
+git -C "$pc/ws" config remote.origin.uploadpack "$pc/upload-pack"
+# shellcheck disable=SC2086
+git -C "$pc/ws" sparse-checkout set $sparse; git -C "$pc/ws" checkout -q main 2> /dev/null
+! GIT_NO_LAZY_FETCH=1 git -C "$pc/ws" cat-file -e "main:.github/publisher-lanes" 2> /dev/null || fail "partial clone: the switch's blob is in the clone"
+# (the job's own checkout of main: .github checked out, as batch-pr.yml's actions/checkout steps of the landing jobs do)
+mkdir -p "$pc/root/.github"; cp "$pc/seed/.github/publisher-lanes" "$pc/root/.github/"
+awk '/uses: actions\/checkout/ { c = 1; g = 0; next } c && /sparse-checkout: \|/ { s = 1; next } s && /^ *\.github *$/ { g = 1 }
+     s && /^ *- / { s = 0 } /name: Main with history/ { n++; if (c && g) ok++; c = 0; s = 0 } END { exit !(n == 3 && ok == 3) }' "$y" ||
+  fail "batch-pr.yml: a job that clones main for its landings does not check .github out"
+# main moves (a lane's landing, no change to .github): the loop fetches it and decides at every claim
+echo s2 > "$pc/seed/statements/s2.lean"; git -C "$pc/seed" add -A; git -C "$pc/seed" commit -qm land; git -C "$pc/seed" push -q "file://$pc/origin.git" main 2> /dev/null
+git -C "$pc/ws" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main"
+: > "$pc/up.log"
+r=$(WS="$pc/ws" ROOT="$pc/root"; for i in 1 2 3; do publisher_lanes_on "$(git -C "$WS" rev-parse refs/batch/main)" && echo on || echo off; done | sort -u)
+[[ $r == off && ! -s $pc/up.log ]] || fail "switch present and off, partial clone: $r, $(grep -c . "$pc/up.log") fetches from origin (main's tools: none)"
+# (a copy in the job's checkout that is not main's blob is not believed: read from main, one fetch)
+printf 'use %s\n' "$(( $(date +%s) + 86400 ))" > "$pc/root/.github/publisher-lanes"; : > "$pc/up.log"
+r=$(WS="$pc/ws" ROOT="$pc/root"; publisher_lanes_on "$(git -C "$WS" rev-parse refs/batch/main)" && echo on || echo off)
+[[ $r == off && $(grep -c . "$pc/up.log") == 1 ]] || fail "a stale copy in the job's checkout: $r, $(grep -c . "$pc/up.log") fetches"
+# (the switch turned on since the job started: read from main, fetched once; then from the clone)
+printf 'use %s\n' "$(( $(date +%s) + 86400 ))" > "$pc/seed/.github/publisher-lanes"; git -C "$pc/seed" commit -qam on; git -C "$pc/seed" push -q "file://$pc/origin.git" main 2> /dev/null
+git -C "$pc/ws" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main"
+printf 'off 1\n' > "$pc/root/.github/publisher-lanes"; : > "$pc/up.log"
+r=$(WS="$pc/ws" ROOT="$pc/root"; for i in 1 2; do publisher_lanes_on "$(git -C "$WS" rev-parse refs/batch/main)" && echo on || echo off; done | sort -u)
+[[ $r == on && $(grep -c . "$pc/up.log") == 1 ]] || fail "the switch turned on since the job started: $r, $(grep -c . "$pc/up.log") fetches (want on, one)"
+
 if (( FAILS )); then echo "$FAILS failure(s)" >&2; exit 1; fi
 echo "test_publisher_lanes: ok"

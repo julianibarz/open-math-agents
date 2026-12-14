@@ -983,12 +983,30 @@ alone_mem() { local m=${CHECK_MEM_ALONE:-13G}
 # the main the lane has just fetched (refs/batch/main or its sha), never from the job's own checkout: a rollback on main
 # (delete the file) reaches every running lane at its next landing.
 # publisher_lanes_on <commit of main>: 0 when the lanes go through the publisher.
+# Round 8: no remote call while the switch is off. $WS is a blob-less partial clone in production: the switch's blob is
+# not in it (its sparse checkout leaves .github out), and reading it fetched it from GitHub, a lazy fetch main's tools
+# never make, at the first claim or landing of every job whenever the file is present (off, shadow or expired). Its
+# content is read with no lazy fetch: from $WS when the blob is there, else from the job's own checkout of main
+# ($ROOT/.github/publisher-lanes: the jobs that land check .github out, batch-pr.yml), believed only when its blob id is
+# the one main's tree names (git hash-object: the same content). Only a switch edited on main since the job started
+# (its blob neither here nor in the job's checkout) is fetched: once, when it changes.
 publisher_lanes_on() {
-  local line mode exp
+  local line mode exp oid f
   [[ -n ${1:-} ]] || return 1
   # (ls-tree first, from the trees alone: no such file costs no blob fetch in the blob-less clone)
-  [[ -n $(git -C "$WS" ls-tree "$1" -- .github/publisher-lanes 2>/dev/null) ]] || return 1
-  line=$(git -C "$WS" cat-file -p "$1:.github/publisher-lanes" 2>/dev/null | head -1) || return 1
+  # (a tree not in this clone (a tree-less one): read as before, fetching it)
+  line=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" ls-tree "$1" -- .github/publisher-lanes 2>/dev/null) ||
+    line=$(git -C "$WS" ls-tree "$1" -- .github/publisher-lanes 2>/dev/null) || return 1
+  oid=$(awk '$2 == "blob" { print $3; exit }' <<< "$line")
+  [[ $oid =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || return 1
+  f=${ROOT:-}/.github/publisher-lanes
+  if GIT_NO_LAZY_FETCH=1 git -C "$WS" cat-file -e "$oid" 2>/dev/null; then
+    line=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" cat-file blob "$oid" 2>/dev/null | head -1) || return 1
+  elif [[ -n ${ROOT:-} && -f $f && $(git -C "$WS" hash-object --no-filters -- "$f" 2>/dev/null) == "$oid" ]]; then
+    line=$(head -1 "$f") || return 1
+  else
+    line=$(git -C "$WS" cat-file blob "$oid" 2>/dev/null | head -1) || return 1
+  fi
   read -r mode exp _ <<< "$line"
   [[ $mode == use && $exp =~ ^[0-9]{1,12}$ ]] && (( 10#$exp > $(date +%s) ))
 }

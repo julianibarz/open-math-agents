@@ -551,26 +551,56 @@ class LaneRecheck(fixture.PublisherTest):
             self.assertEqual(body[-1], writer.PUBLISHED_BY, body)
             self.assertEqual(body.count(writer.PUBLISHED_BY), 1, body)
 
-    def test_rows_whose_per_file_filing_orders_cross_are_published_not_held_for_ever(self):
-        # Round 7: a [site] row and a [batch] row on the same two paths, their per-file filing orders crossed (the
-        # receipt for x filed before the batch, the receipt for y after it): a9a927c's frontier held both out for good.
-        # The head row (the site claim, filed first) is published in the next turn; the batch row is then decided
-        # (its files are on main now: returned), never left waiting.
+    def test_rows_whose_per_file_filing_orders_cross_land_each_file_in_its_paths_order(self):
+        # Round 8 (replaces round 7's expectation): a [site] row S {x 10:00, y 10:30} and a [batch] row B {x, y 10:10}.
+        # On x S is first, on y B is. ce646f5 published S whole as the head row: S's y landed ahead of B's earlier y, and B
+        # was then returned path-on-main. Now each row lands only the files it is first on: the publisher returns one
+        # crossed file of each ("crossed <path>": S's y, B's x), the lanes offer the rest, and S's x and B's y land in
+        # the next turn. S's y, offered again with its own filing time, is then behind B's y, already on main.
         publisher = self.start()
         x, y = 'statements/cx.lean', 'statements/cy.lean'
         text = 'theorem c : True := trivial\n'
-        key = self.offer_site('c71', {x: text, y: text}, at='2026-12-13T10:00:00Z', seq=71,
-                              times={x: '2026-12-13T10:00:00Z', y: '2026-12-13T10:30:00Z'})
+        times = {x: '2026-12-13T10:00:00Z', y: '2026-12-13T10:30:00Z'}
+        key = self.offer_site('c71', {x: text, y: text}, at='2026-12-13T10:00:00Z', seq=71, times=times)
         head = self.offer_batch(72, {x: text + '-- b\n', y: text + '-- b\n'}, at='2026-12-13T10:10:00Z')
         before, after = self.turn(publisher)
+        self.assertEqual(after, before)   # (nothing is free to land whole)
+        self.assertEqual(self.outcome('site', 'c71', key), f'returned crossed {y}')
+        self.assertEqual(self.outcome('batch', '72', head), f'returned crossed {x}')
+        # (the lanes: the [site] claim offers x again, its y keeps its place; the batch offers y, its x goes back to
+        # its author)
+        key = self.offer_site('c71', {x: text}, at='2026-12-13T10:00:00Z', seq=71, times={x: times[x]})
+        head = self.offer_batch(72, {y: text + '-- b\n'}, at='2026-12-13T10:10:00Z')
+        publisher.not_before = 0
+        before, after = self.turn(publisher)
         self.assertNotEqual(after, before)
-        self.assertEqual(self.outcome('site', 'c71', key), f'merged {after}')
-        for _ in range(3):
-            if not self.outcome('batch', '72', head).startswith('pending'):
-                break
-            self.turn(publisher)
-        self.assertTrue(self.outcome('batch', '72', head).startswith(('returned', 'merged')),
-                        self.outcome('batch', '72', head))
+        self.assertEqual(self.outcome('site', 'c71', key)[:7], 'merged ')
+        self.assertEqual(self.outcome('batch', '72', head)[:7], 'merged ')
+        self.assertEqual(writer.git(self.private, 'show', f'{after}:{x}').strip(), text.strip())
+        self.assertEqual(writer.git(self.private, 'show', f'{after}:{y}').strip(), (text + '-- b\n').strip())
+        self.git('fetch', '-q', 'origin', writer.MAIN)
+        late = self.offer_site('c73', {y: text}, at=times[y], seq=72, times={y: times[y]})
+        publisher.not_before = 0
+        self.turn(publisher)
+        self.assertEqual(self.outcome('site', 'c73', late), f'returned path-on-main {y}')
+
+    def test_a_crossed_pair_is_split_beside_rows_that_land(self):
+        # Round 8 (Neon): a crossed pair is split whatever is ahead of it elsewhere (round 7 broke a cycle only at the
+        # global head row, so it starved while an earlier row waited): an earlier [batch] row on another path lands in
+        # the same turn as the pair's files are returned.
+        publisher = self.start()
+        x, y = 'statements/dx.lean', 'statements/dy.lean'
+        text = 'theorem d : True := trivial\n'
+        early = self.offer_batch(80, {'proofs/r80.lean': PROOF}, at='2026-12-13T09:00:00Z')
+        a = self.offer_site('c81', {x: text, y: text}, at='2026-12-13T10:00:00Z', seq=81,
+                            times={x: '2026-12-13T10:00:00Z', y: '2026-12-13T10:30:00Z'})
+        b = self.offer_site('c82', {x: text + '-- b\n', y: text + '-- b\n'}, at='2026-12-13T10:10:00Z', seq=91,
+                            times={x: '2026-12-13T10:10:00Z', y: '2026-12-13T10:20:00Z'})
+        before, after = self.turn(publisher)
+        self.assertNotEqual(after, before)
+        self.assertEqual(self.outcome('batch', '80', early)[:7], 'merged ')
+        self.assertEqual(self.outcome('site', 'c81', a), f'returned crossed {y}')
+        self.assertEqual(self.outcome('site', 'c82', b), f'returned crossed {x}')
 
     def test_a_push_whose_confirm_is_lost_keeps_the_barrier_up_and_the_store_names_its_landings(self):
         # Round 6. (1) _publish_chain raises the ordinary writers' barrier (writer-block-main) before its stage and lifts

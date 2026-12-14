@@ -739,6 +739,8 @@ class FakeHandoff:
                         seen.add(row['path'])
                         out.append(json.dumps({k: v for k, v in row.items() if k != 'disposition'}))
                 return '\n'.join(out)
+            if 'merger_handoff.crossed()' in sql:  # (PR rows only here: one file each, never crossed)
+                return ''
             if 'FROM merger_handoff.attempt' in sql:
                 return json.dumps(self.attempt) if self.attempt else ''
             if 'merger_handoff.stage(' in sql:
@@ -821,6 +823,28 @@ class SolePublisherTest(PublisherTest):
         return subprocess.run(['bash', '-c', f'source "$1" && {function}', '_', TOOLS / 'merger_spacing.sh'],
                               cwd=self.root / 'slot', env=dict(os.environ, GITHUB_WORKSPACE=str(workspace or self.root)),
                               capture_output=True, text=True).returncode
+
+    def test_the_publisher_refuses_to_start_unless_its_landings_carry_the_lanes_line(self):
+        # Round 8: the lanes decide ownership by the Published-by line alone (a commit without it is a lane's own:
+        # credited with no store settle), so the publisher refuses to start (no admission, nothing staged) unless every
+        # landing it builds ends with that line and the lanes' copy of it is the same.
+        self.assertIsNone(writer.published_by_guard())
+        for message in ('[batch] 1 files from @a (#1)\n\nbody', f'x\n{writer.PUBLISHED_BY}\nmore\n'):
+            built = writer.landing_message(message).splitlines()
+            self.assertEqual((built[-1], built.count(writer.PUBLISHED_BY)), (writer.PUBLISHED_BY, 1))
+        other = self.root / 'other'
+        (other / 'tools').mkdir(parents=True)
+        (other / 'tools/batch_lib.sh').write_text('PUBLISHED_BY="Published-by: someone-else"\n')
+        self.assertIn('differs', writer.published_by_guard(other))
+        private, order, deadline = self.setup_handoff()
+        self.use(deadline)
+        opened = []
+        publisher = self.sole(private, order, deadline, heartbeat=writer.AdmissionHeartbeat(send=lambda *a: opened.append(a)))
+        with patch.object(writer, 'landing_message', lambda message: message):
+            with self.assertRaisesRegex(RuntimeError, 'refused to start'):
+                publisher.run()
+        self.assertEqual(opened, [])
+        self.assertFalse((self.root / 'writer-block-main').exists())
 
     def test_no_ordinary_push_while_use_is_on(self):
         private, order, deadline = self.setup_handoff()  # The dedicated writer's control is on too.

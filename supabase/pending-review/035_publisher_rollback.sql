@@ -5,6 +5,18 @@
 -- outcome() for that long, and 028 has no outcome()), or has a credit its lane has not settled: switch the lanes off
 -- (`.github/publisher-lanes` off) and let them drain first. Older, settled batch and site rows are deleted with their
 -- credits (028's review cannot hold them). PR-lane rows, their dispositions and credits are kept.
+-- Round 8: a batch or site credit must also be final at the site (D1, credit.final_paths: the lane recorded every file's
+-- credit state there, finalize_lane_items): after a rollback the lanes' sweeps cannot tell the publisher's landings from
+-- their own (the store answers "store 028"), and a receipt still owed at the site would be postponed by every sweep. A
+-- credit settled here whose D1 record was lost (the lane died between the two) keeps the rollback refused: check the
+-- site's owed list for its receipts, credit them (tools/site_batch.sh --sweep with the store still 035 does), then
+-- SELECT merger_handoff.finalize_lane_items(lane, merge, paths).
+-- Upgrade and rollback notes on landing ownership (round 7-8): the lanes decide a [batch]/[site] commit is the
+-- publisher's by its last line "Published-by: oma-sole-publisher" (tools/batch_lib.sh publisher_line) and only then ask
+-- this store; a commit without it is a lane's own push. The sole publisher writes the line on every landing since round 5
+-- and refuses to start unless it does (tools/writer_publish.py published_by_guard). No publisher has run live, so no
+-- publisher landing without the line exists. Do not run a publisher build from before round 5 against this store; if
+-- one ever landed, its landings must be settled by hand before this rollback (they are rows of lane batch/site here).
 begin;
 
 do $do$
@@ -20,8 +32,15 @@ begin
                     or coalesce(r.decided_at, r.offered_at, '-infinity'::timestamptz)
                        > clock_timestamp() - interval '72 hours'
                     or exists (select from merger_handoff.credit c
-                               where c.review_id = r.id and c.acknowledged_at is null))) then
-        raise exception '035 rollback refused: batch or site rows are undecided, decided within 72 h, or unsettled';
+                               where c.review_id = r.id and c.acknowledged_at is null)
+                    -- (round 8: every file's credit recorded at the site too, D1: finalize_lane_items; a receipt still
+                    -- owed there after the rollback would be postponed by every later sweep, which a 028 store cannot
+                    -- answer for)
+                    or exists (select from merger_handoff.credit c join merger_handoff.review_file f on f.review_id = c.review_id
+                               where c.review_id = r.id
+                                 -- (read through to_jsonb: a 035 before round 8 has no final_paths, and none is final)
+                                 and not coalesce(to_jsonb(c) -> 'final_paths' ? f.path, false)))) then
+        raise exception '035 rollback refused: batch or site rows are undecided, decided within 72 h, unsettled, or not final at the site';
     end if;
     delete from merger_handoff.credit c using merger_handoff.review r
         where r.id = c.review_id and r.lane <> 'pr' and r.disposition is distinct from 'shadow';
@@ -231,6 +250,9 @@ returns boolean language sql stable set search_path = merger_handoff, pg_catalog
 $$;
 
 drop function if exists merger_handoff.eligible();
+drop function if exists merger_handoff.crossed();
+drop function if exists merger_handoff.path_order();
+drop function if exists merger_handoff.finalize_lane_items(text, merger_handoff.oid, text[]);
 drop table if exists merger_handoff.schema_version;
 drop function if exists merger_handoff.has_older(bigint);
 drop table if exists merger_handoff.review_file;
@@ -269,7 +291,8 @@ begin
             add constraint review_pr_head_key unique (pr, head);
     end if;
     alter table merger_handoff.attempt drop column if exists sole;
-    alter table merger_handoff.credit drop column if exists settled_paths, drop column if exists created_at;
+    alter table merger_handoff.credit drop column if exists settled_paths, drop column if exists created_at,
+        drop column if exists final_paths;
     if not exists (select from pg_constraint where conname = 'credit_merge_key'
                    and conrelid = 'merger_handoff.credit'::regclass) then
         alter table merger_handoff.credit add constraint credit_merge_key unique (merge);

@@ -33,7 +33,8 @@ echo "unexpected gh \$*" >&2; exit 1
 EOF
 chmod +x "$fx/bin/gh"; export PATH="$fx/bin:$PATH"
 # remote_shim <dir>: git and gh on PATH there, each call that reaches a remote logged to $RC_LOG ("git fetch", "gh api"...)
-# (git's own lazy fetches in the blob-less clone go through PATH too), then the real one run
+# (git's own lazy fetches in a blob-less clone do NOT go through PATH: git runs its fetch from its exec path; PARTIAL=1
+# setups count them at origin, $UP_LOG), then the real one run
 remote_shim() {
   local d=$1 real_git real_gh
   real_git=$(command -v git); real_gh=$(command -v gh)
@@ -68,6 +69,13 @@ echo '{"verdict":"accepted","reason":""}'
 EOF
 chmod +x "$fx/check.sh"; export CHECK="$fx/check.sh"
 
+# The blob-less partial clone of production: origin serving filters, and every upload-pack it runs logged ($UP_LOG)
+partial_origin() { git --git-dir="$1" config uploadpack.allowFilter true; git --git-dir="$1" config uploadpack.allowAnySHA1InWant true; }
+printf '#!/usr/bin/env bash\n[[ -z ${UP_LOG:-} ]] || echo upload-pack >> "$UP_LOG"\nexec git-upload-pack "$@"\n' > "$fx/upload-pack"; chmod +x "$fx/upload-pack"
+# workflow_sparse: the sparse set batch-pr.yml's site jobs give their clone ("Main with history, for the landing")
+workflow_sparse() {
+  sed -nE 's/^ *git -C "\$RUNNER_TEMP\/split\/ws" sparse-checkout set (.*)$/\1/p' "$here/.github/workflows/batch-pr.yml" | tail -1
+}
 setup() {   # main: statements/old.lean and statements/s2.lean, long on main; the mock site emptied
   rm -rf "$fx/origin.git" "$fx/seed" "$fx/ws" "$fx/bc"* "$MOCK_SITE"/* "$fx/groups"
   git init -q --bare -b main "$fx/origin.git"; git init -q -b main "$fx/seed"
@@ -75,7 +83,17 @@ setup() {   # main: statements/old.lean and statements/s2.lean, long on main; th
   echo "old" > "$fx/seed/statements/old.lean"; echo "s2" > "$fx/seed/statements/s2.lean"
   git -C "$fx/seed" add -A && GIT_COMMITTER_DATE="2026-11-01T00:00:00Z" git -C "$fx/seed" commit -qm main
   git -C "$fx/seed" push -q "file://$fx/origin.git" main
+  # (PARTIAL=1: a real blob-less partial clone, as the site jobs' "Main with history" steps make it, sparse set and all
+  # (origin serves filters: without uploadpack.allowFilter git ignores --filter and clones everything), and every
+  # upload-pack origin runs for it, lazy fetches included, logged to $UP_LOG)
+  [[ -z ${PARTIAL:-} ]] || partial_origin "$fx/origin.git"
   git clone -q --filter=blob:none --no-checkout "file://$fx/origin.git" "$fx/ws" 2>/dev/null
+  if [[ -n ${PARTIAL:-} ]]; then
+    git -C "$fx/ws" rev-list --objects --missing=print --all | grep -c '^?' > "$fx/missing-at-clone" || :
+    # shellcheck disable=SC2046
+    git -C "$fx/ws" sparse-checkout set $(workflow_sparse)
+    git -C "$fx/ws" config remote.origin.uploadpack "$fx/upload-pack"
+  fi
   git -C "$fx/ws" checkout -q main
   mkdir -p "$fx/repo/tools"; cp "$here/tools/site_batch.sh" "$here/tools/batch_lib.sh" "$here/tools/writer_admission.py" "$fx/repo/tools/"
   echo '{"total_count": 0, "incomplete_results": false, "items": []}' > "$fx/search.json"
@@ -403,6 +421,40 @@ PATH="$fx/shim:$PATH" PUBLISHER_CLI="" OMA_WRITER_PG_URL="${OMA_TEST_028_URL:-}"
 [[ ! -e $PUB/settles.log ]] || fail "L11: settled with the switch never on"
 [[ $(jq -r 'select(.seq == 1) | .credit' "$MOCK_SITE/credits.log" | tail -1) == ok ]] || fail "L11 off: $(cat "$MOCK_SITE/credits.log")"
 
+# L21 (round 8). The D1 side of a lane credit is recorded in the store (finalize-items), only once the site took the
+# receipts' credit states: the 035 rollback requires every lane credit settled AND final (ce646f5 settled the store and
+# then wrote the site's credit state; a rollback after a lost credit write left the receipt owed at the site, and every
+# later sweep postponed it for good: a 028 store names no landing). The run: settled, credited, final. A credit write the
+# site loses: settled, not final; the sweep credits it, settles again (a no-op) and records it final. A finalize the
+# store does not take: logged, the credit stays ok at the site (the rollback stays refused for it).
+setup; lanes "$ON"
+echo "1 statements/n1.lean alice n1-statement" | claim
+echo publish > "$PUB/answers"; : > "$PUB/finals.log"
+run || fail "L21: $(tail -5 "$fx/err")"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+[[ $(cat "$PUB/settles.log") == "site $tip statements/n1.lean" && $(cat "$PUB/finals.log") == "site $tip statements/n1.lean" &&
+   $(jq -r 'select(.seq == 1) | .credit' "$MOCK_SITE/credits.log" | tail -1) == ok ]] ||
+  fail "L21 run: settles $(cat "$PUB/settles.log") / finals $(cat "$PUB/finals.log") / $(cat "$MOCK_SITE/credits.log")"
+setup; lanes "$ON"
+echo "1 statements/n1.lean alice n1-statement" | claim
+echo publish > "$PUB/answers"; : > "$PUB/finals.log"; echo 3 > "$MOCK_SITE/credit503"   # (queue_api tries 3 times)
+run || fail "L21 lost: $(tail -5 "$fx/err")"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+[[ $(cat "$PUB/settles.log") == "site $tip statements/n1.lean" && ! -s $PUB/finals.log && ! -s $MOCK_SITE/credits.log ]] ||
+  fail "L21 lost credit: finalized without the site's credit state: $(cat "$PUB/finals.log") / $(cat "$MOCK_SITE/credits.log" 2>/dev/null)"
+jq -n --arg c "$tip" '[{seq: 1, path: "statements/n1.lean", landedSha: $c}]' > "$MOCK_SITE/owed.json"
+run --sweep || fail "L21 sweep: $(tail -5 "$fx/err")"
+[[ $(cat "$PUB/finals.log") == "site $tip statements/n1.lean" && $(jq -r 'select(.seq == 1) | .credit' "$MOCK_SITE/credits.log" | tail -1) == ok ]] ||
+  fail "L21 sweep: $(cat "$PUB/finals.log") / $(cat "$MOCK_SITE/credits.log")"
+: > "$PUB/finals.log"; : > "$MOCK_SITE/credits.log"; echo 3 > "$MOCK_SITE/credit503"
+! run --sweep 2> /dev/null || fail "L21: a sweep whose credit write is lost went on"
+[[ ! -s $PUB/finals.log ]] || fail "L21: the sweep finalized a credit the site lost: $(cat "$PUB/finals.log")"
+touch "$PUB/finalize_fail"
+run --sweep || fail "L21 sweep (finalize fails): $(tail -5 "$fx/err")"
+rm -f "$PUB/finalize_fail"
+grep -q "could not record 1 credits final at the site" "$fx/err" || fail "L21: a finalize not taken not said: $(tail -3 "$fx/err")"
+[[ $(jq -r 'select(.seq == 1) | .credit' "$MOCK_SITE/credits.log" | tail -1) == ok ]] || fail "L21: $(cat "$MOCK_SITE/credits.log")"
+
 # L12 (round 4; round 6; round 7). The publisher lands the row after the lanes' switch went off (a row still queued: the
 # landing's own tree says off) and the run's settle fails (recorded owed): a row stranded with its store credit open.
 # The credit sweep settles it all the same: the landing carries the publisher's "Published-by" line and the decision
@@ -525,16 +577,22 @@ for store in yes no down; do
   esac
 done
 
-# L17 (round 5). Both switches off and no publisher history: the credit sweep (and the run's own landing and credit)
-# make exactly the remote calls (git fetch, ls-remote, push..., gh) main's tools make, counted by a PATH shim; a lane's
-# own landing is credited ok whatever GitHub answers for the journal (de36253 ran ls-remote for the journal in every
-# sweep, and recorded the credit owed when it failed).
+# L17 (round 5; round 8: in a real partial clone, every fetch from origin counted). Both switches off
+# (.github/publisher-lanes present and "off") and no publisher history: the run (its own landing and credit) and the
+# credit sweep make exactly the remote calls main's tools make: git (fetch, ls-remote, push...) and gh counted by a PATH
+# shim, and every upload-pack origin runs for the clone, its lazy fetches included, which the shim never sees (round 8:
+# before, origin did not serve filters and the test clone was never partial; the switch's own read is counted in
+# tests/test_publisher_lanes.sh); a lane's own landing is credited ok whatever GitHub answers for the journal (de36253 ran
+# ls-remote for the journal in every sweep, and recorded the credit owed when it failed).
 main_ref=""
 for r in ${OMA_MAIN_TOOLS_REF:-main origin/main}; do git -C "$here" rev-parse -q --verify "$r^{commit}" > /dev/null && { main_ref=$r; break; }; done
 if [[ -z $main_ref ]]; then
   echo "L17: skipped (no main to compare with: set OMA_MAIN_TOOLS_REF)" >&2
 else
-  setup; lanes "off 4102444800"
+  PARTIAL=1 setup; lanes "off 4102444800"
+  [[ $(cat "$fx/missing-at-clone") -gt 0 ]] || fail "L17: the clone is not a partial clone (every object fetched)"
+  # (the job's clone is of main as it is now, the switch in it: fetched and checked out as the job's step does)
+  git -C "$fx/ws" fetch -q origin && git -C "$fx/ws" checkout -q -B main origin/main
   mkdir -p "$fx/main/tools"
   for f in site_batch.sh batch_lib.sh; do git -C "$here" show "$main_ref:tools/$f" > "$fx/main/tools/$f"; done
   echo "1 statements/n1.lean alice n1-statement" | claim
@@ -542,20 +600,24 @@ else
   remote_shim "$fx/rc"
   for v in repo main; do
     rm -rf "$fx/origin.git" "$fx/ws" "$fx/bc"* "$MOCK_SITE"; cp -a "$fx/snap/origin.git" "$fx/snap/ws" "$fx/"; cp -a "$fx/snap/site" "$MOCK_SITE"
-    export RC_LOG="$fx/calls.$v"; : > "$RC_LOG"
+    export RC_LOG="$fx/calls.$v" UP_LOG="$fx/up.$v"; : > "$RC_LOG"; : > "$UP_LOG"
     RC=0; PATH="$fx/rc:$PATH" PUBLISHER_CLI="" OMA_WRITER_PG_URL="${OMA_TEST_028_URL:-}" BATCH_PUSH_GAP=0 \
       WS="$fx/ws" BC="$fx/bc" LANES=2 bash "$fx/$v/tools/site_batch.sh" > "$fx/out" 2> "$fx/err.$v" || RC=$?
     (( RC == 0 || RC == 6 )) || fail "L17 $v run: $(tail -5 "$fx/err.$v")"
     tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+    [[ $(reported 1) == "landed $tip" ]] || fail "L17 $v: not landed by the lane: $(reported 1) $(tail -3 "$fx/err.$v")"
     jq -n --arg c "$tip" '[{seq: 1, path: "statements/n1.lean", landedSha: $c}]' > "$MOCK_SITE/owed.json"; : > "$MOCK_SITE/credits.log"
     PATH="$fx/rc:$PATH" PUBLISHER_CLI="" OMA_WRITER_PG_URL="${OMA_TEST_028_URL:-}" \
       WS="$fx/ws" BC="$fx/bc.sweep" LANES=2 bash "$fx/$v/tools/site_batch.sh" --sweep > "$fx/out" 2> "$fx/err.$v.sweep" || fail "L17 $v sweep: $(tail -5 "$fx/err.$v.sweep")"
     [[ $(jq -r 'select(.seq == 1) | .credit' "$MOCK_SITE/credits.log" | tail -1) == ok ]] || fail "L17 $v: the sweep's credit: $(cat "$MOCK_SITE/credits.log")"
-    unset RC_LOG
+    unset RC_LOG UP_LOG
   done
   grep -q . "$fx/calls.main" || fail "L17: no remote call counted for main's tools (the shim)"
+  grep -q . "$fx/up.main" || fail "L17: no upload-pack counted for main's tools"
   [[ $(sort "$fx/calls.repo" | uniq -c) == "$(sort "$fx/calls.main" | uniq -c)" ]] ||
     fail "L17: remote calls with both switches off differ from main's: $(sort "$fx/calls.repo" | uniq -c | tr '\n' ' ')vs main $(sort "$fx/calls.main" | uniq -c | tr '\n' ' ')"
+  [[ $(grep -c . "$fx/up.repo") == "$(grep -c . "$fx/up.main")" ]] ||
+    fail "L17: upload-packs (fetches from origin, lazy ones included) with both switches off: $(grep -c . "$fx/up.repo") vs main's $(grep -c . "$fx/up.main")"
 fi
 
 # L18 (round 6). Confirm lost after the push: the publisher's commit is on main and its confirm() did not run (the store's

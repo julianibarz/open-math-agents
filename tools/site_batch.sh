@@ -912,11 +912,12 @@ if [[ ${1:-} == --sweep ]]; then
   # or "none": its landing staged and not confirmed yet, so the store holds no credit to settle yet) is recorded owed,
   # not credited, so the next sweep settles it again; credited with its store credit open would strand that credit (the
   # store's credit_stop fills, and the rollback of 035 is refused while a credit is open).
+  : > "$BC/final"
   if [[ -s $BC/settle ]]; then
     sans=$(cut -d' ' -f1,2 "$BC/settle" | lane_cli settle-items site - 2>/dev/null) || sans=""
     sok=$(settle_answers_ok <<< "$sans")
-    while read -r c _ seq; do
-      grep -qxF -- "$c" <<< "$sok" && continue
+    while read -r c p seq; do
+      if grep -qxF -- "$c" <<< "$sok"; then printf '%s %s\n' "$c" "$p" >> "$BC/final"; continue; fi
       log "receipt $seq: the store's credit of its landing (${c:0:12}) is not settled (not reachable, or not confirmed yet): recorded owed (next sweep)"
       awk -v s="$seq" '$1 == s { print $1, "owed"; next } { print }' "$BC/credits" > "$BC/credits.new" && mv -f "$BC/credits.new" "$BC/credits"
     done < "$BC/settle"
@@ -924,6 +925,15 @@ if [[ ${1:-} == --sweep ]]; then
   [[ -s $BC/credits ]] || { log "no credit owed"; exit 0; }
   queue_api "$(jq -nc --argjson r "$(credit_json < "$BC/credits")" '{action: "credit", results: $r}')" > /dev/null ||
     die "could not record the credit states"
+  # (round 8: the site has the credit states now (D1): the store records them final, finalize-items. The 035 rollback
+  # requires every lane credit settled here AND final there: a receipt still owed at the site after a rollback would be
+  # postponed by every sweep (a 028 store names no landing). Not recorded (the store not reachable): the rollback stays
+  # refused for those files until it is (the rollback's notes))
+  if [[ -s $BC/final ]]; then
+    fans=$(lane_cli finalize-items site - < "$BC/final" 2>/dev/null) || fans=""
+    [[ -n $(awk '$2 == "final" || $2 == "partial" { print $1 }' <<< "$fans") ]] ||
+      log "the store could not record $(grep -c . "$BC/final") credits final at the site (the 035 rollback stays refused for them)"
+  fi
   log "credit sweep: $(awk '{ print $2 }' "$BC/credits" | sort | uniq -c | tr '\n' ' ')"
   exit 0
 fi
@@ -2752,6 +2762,7 @@ done
 # that dies, or a store not reachable, between the two is settled by the outbox's replay. A file whose store credit is
 # not settled (the store not reachable, or "none": its landing staged and not confirmed yet) is recorded owed at the
 # site, not credited: the site's state never says credited while the store's credit is open)
+rm -f "$BC/final"
 if (( ${#PUB_ROW[@]} )) && [[ -s $BC/credits ]]; then
   : > "$BC/settle"
   while read -r seq state _; do
@@ -2770,8 +2781,9 @@ if (( ${#PUB_ROW[@]} )) && [[ -s $BC/credits ]]; then
   if [[ -s $BC/settle ]]; then
     sans=$(cut -d' ' -f1,2 "$BC/settle" | lane_cli settle-items site - 2>/dev/null) || sans=""
     sok=$(settle_answers_ok <<< "$sans")
-    while read -r c _ i; do
+    while read -r c p i; do
       if grep -qxF -- "$c" <<< "$sok"; then
+        printf '%s %s\n' "$c" "$p" >> "$BC/final"   # (final once the site has its credit state, below)
         (( LANES_USED )) && [[ -n ${REPORTED_OK[$i]:-} || -n ${REPORTED[$i]:-} || -z ${LANE_KEY[$i]:-} ]] || continue
         printf '%s %s %s\n' "${SEQ[$i]}" "${ENTRY[$i]:--}" "${PATHS[$i]}" | outbox_put settled "$CLAIM" "${LANE_KEY[$i]:--}" "$c" ||
           log "the outbox could not record receipt ${SEQ[$i]} settled (its replay settles it again: a no-op)"
@@ -2783,8 +2795,17 @@ if (( ${#PUB_ROW[@]} )) && [[ -s $BC/credits ]]; then
   fi
 fi
 if [[ -s $BC/credits ]]; then
-  queue_api "$(jq -nc --argjson r "$(credit_json < "$BC/credits")" '{action: "credit", results: $r}')" > /dev/null ||
+  if queue_api "$(jq -nc --argjson r "$(credit_json < "$BC/credits")" '{action: "credit", results: $r}')" > /dev/null; then
+    # (round 8: the settled files' credit is at the site now (D1): recorded final in the store, which the 035 rollback
+    # requires. The states not recorded: the sweep sends them again, settles (a no-op) and finalizes then)
+    if [[ -s $BC/final ]]; then
+      fans=$(lane_cli finalize-items site - < "$BC/final" 2>/dev/null) || fans=""
+      [[ -n $(awk '$2 == "final" || $2 == "partial" { print $1 }' <<< "$fans") ]] ||
+        log "the store could not record $(grep -c . "$BC/final") credits final at the site (the 035 rollback stays refused for them)"
+    fi
+  else
     log "could not record the credit states (the sweep sends the credit again)"
+  fi
   log "credit: $(awk '{ print $2 }' "$BC/credits" | sort | uniq -c | tr '\n' ' ')"
 fi
 landed=0; for (( i = 0; i < N; i++ )); do [[ -n ${LANDED_AT[$i]:-} ]] && landed=$(( landed + 1 )); done

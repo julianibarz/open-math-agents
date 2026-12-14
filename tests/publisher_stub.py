@@ -25,7 +25,8 @@ State in the directory $PUB:
   store not reachable (publisher-landings and settle-items fail); store_unknown (a file): 035's tables without
   schema_version 035 rev >= 7 ("store unknown"). landings.log: one line per publisher-landings call answered, the
   commits it asked about; store-calls.log: every publisher-landings / settle / settle-items call, a failing one too
-  waits.log      every wait; settles.log: every settled file "<lane> <commit> <path>"; published.log: "<lane> <key> <commit>" for every row the stub landed
+  waits.log      every wait; settles.log: every settled file "<lane> <commit> <path>"; finals.log: every file finalized
+                 (finalize-items: its credit recorded at the site too); published.log: "<lane> <key> <commit>" for every row the stub landed
   no_trailer     (a file) the stub's landings carry no "Published-by" line (round 7: such a landing is a lane's own
                  for the lanes, decided locally: no publisher landing without the line exists)
 Needs WS (the lane's checkout: its objects) and PUB_ORIGIN (the bare origin)."""
@@ -205,9 +206,9 @@ def main():
             import time; time.sleep(min(float(_t), 1.0))
         print(ans or "timeout")
         return
-    if cmd in ("publisher-landings", "settle", "settle-items"):   # (every call to the store, a failing one too)
+    if cmd in ("publisher-landings", "settle", "settle-items", "finalize-items"):   # (every call to the store, a failing one too)
         append("store-calls.log", cmd)
-    if cmd in ("publisher-landings", "settle", "settle-items") and os.path.exists(path("store_down")):
+    if cmd in ("publisher-landings", "settle", "settle-items", "finalize-items") and os.path.exists(path("store_down")):
         sys.exit("publisher stub: the store cannot be reached")
     if cmd == "publisher-landings":   # (035 publisher_landings: the store's record, never a GitHub read)
         asked = sorted({l.strip() for l in sys.stdin.read().splitlines() if l.strip()})
@@ -222,7 +223,7 @@ def main():
             if c in ok: print(c, "confirmed")
             elif c in st: print(c, "staged")
         return
-    if cmd in ("settle", "settle-items") and os.path.exists(path("store_028")):
+    if cmd in ("settle", "settle-items", "finalize-items") and os.path.exists(path("store_028")):
         sys.exit("publisher stub: a 028 store has no settle_lane_items")
     if cmd in ("settle", "settle-items") and os.path.exists(path("settle_fail")):
         sys.exit("publisher stub: the store cannot be reached")   # (a test's: settle fails)
@@ -230,7 +231,11 @@ def main():
         append("settles.log", " ".join(a))
         print("settled")
         return
-    if cmd == "settle-items":   # (the files the lane credited: "<lane> <commit> <path>" per file, as the real CLI takes)
+    if cmd == "finalize-items" and os.path.exists(path("finalize_fail")):
+        sys.exit("publisher stub: the store cannot be reached")   # (a test's: finalize fails)
+    if cmd in ("settle-items", "finalize-items"):   # (the files the lane credited: "<lane> <commit> <path>" per file, as
+        # the real CLI takes; finalize-items: their credit recorded at the site too, finals.log)
+        final = cmd == "finalize-items"
         lane, commit, *paths = a
         pairs = [line.split() for line in sys.stdin.read().splitlines() if line.strip()] if commit == "-" and not paths \
             else [[commit, p] for p in paths]
@@ -238,8 +243,8 @@ def main():
         ok, answers = confirmed(), {}
         for c, p in pairs:
             if c in ok:
-                append("settles.log", f"{lane} {c} {p}")
-                answers[c] = "settled"
+                append("finals.log" if final else "settles.log", f"{lane} {c} {p}")
+                answers[c] = "final" if final else "settled"
             else:
                 answers.setdefault(c, "none")
         if commit == "-" and not paths:
