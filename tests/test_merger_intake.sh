@@ -8,7 +8,9 @@
 # Round 2: a dropped head's marker outlives the 15-minute cleanup; the read honours GitHub backoff and admissions.
 # Round 3: the marker stays while a row names its head and crosses a merger hand-over (merger-state); the read is
 # bounded by the free review slots, in queue order. Round 5: main is read every 60 s only while a review could take a
-# queued row now (else 120 s, as with the switch off).
+# queued row now (else 120 s, as with the switch off). Round 6: that capacity (intake_capacity) is the one count for the
+# read and the refresh: it counts the running reviews itself and gives none under budget_low, the order wait or an
+# empty queue; the 60 s refresh also needs a queued row that would use a record.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 fixture=$(mktemp -d)
@@ -291,6 +293,41 @@ GH_BACKOFF_UNTIL=0; INTAKE_TOKENS=0 INTAKE_TOKENS_AT=$T
 grep -q 'intake_refresh_every "$NOW"' "$here/tools/merger_loop.sh" &&
   grep -q 'REFRESH_EVERY=${INTAKE_REFRESH_EVERY:-120}' "$here/tools/merger_loop.sh" ||
   fail "merger_loop.sh does not pass the time to intake_refresh_every"
+# Round 6: one capacity (intake_capacity) for the read and the refresh: 120 s while new reviews are paused for the
+# budget or the order wait, with no row (or only batch rows) queued, and with the reviews running now (not the last
+# pass's count) filling every slot
+T=$(( T + 2 ))
+[[ $(intake_refresh_every "$T") == 60 ]] || fail "refresh interval (round 6)"
+: > "$ROOT/budget_low"
+[[ $(intake_refresh_every "$T") == 120 ]] || fail "refresh every 60 s while budget_low pauses new reviews"
+[[ $(intake_capacity "$T") == 0 ]] || fail "capacity while budget_low"
+rm -f "$ROOT/budget_low"
+ORDER_ADMIT_AFTER=$(( T + 30 ))
+[[ $(intake_refresh_every "$T") == 120 ]] || fail "refresh every 60 s during the order wait"
+ORDER_ADMIT_AFTER=0
+SAVED_QI=$QI SAVED_QL=("${QL[@]}")
+QI=${#QL[@]}
+[[ $(intake_refresh_every "$T") == 120 ]] || fail "refresh every 60 s with the queue empty"
+[[ $(intake_capacity "$T") == 0 ]] || fail "capacity with the queue empty"
+QL=("2	$H8	1	u	t	success	batch #8	batch") QI=0
+[[ $(intake_capacity "$T") == 1 ]] || fail "capacity not bounded by the queued rows"
+[[ $(intake_refresh_every "$T") == 120 ]] || fail "refresh every 60 s with only rows that use no record"
+QL=("2	$H8	1	u	t	success	batch #8	batch" "3	$H9	1	u	t	success	check-proof #9	") QI=0
+[[ $(intake_refresh_every "$T") == 60 ]] || fail "refresh interval with a check-proof row queued"
+# live running reviews: the dispatcher asks before its own running_reviews (merger_loop.sh), so the count it holds is
+# the last pass's; intake_capacity counts them itself
+source "$here/tools/merger_workers.sh"
+RUNNING_REVIEWS=0 HANDOFF_LIMIT=0
+for i in {1..8}; do sleep 30 & SPID[$i]=$!; done
+SYNCED_AT=(); for i in {1..8}; do SYNCED_AT[$i]=$T; done
+[[ $(intake_capacity "$T") == 0 ]] || fail "capacity counts a stale RUNNING_REVIEWS"
+[[ $(intake_refresh_every "$T") == 120 ]] || fail "refresh every 60 s with every slot running (stale count)"
+[[ $RUNNING_REVIEWS == 0 ]] || fail "refresh changed the dispatcher's running count"
+for i in {1..8}; do kill "${SPID[$i]}" 2>/dev/null || :; wait "${SPID[$i]}" 2>/dev/null || :; done
+SPID=()
+RUNNING_REVIEWS=8   # the last pass's count, all since finished
+[[ $(intake_refresh_every "$T") == 60 ]] || fail "refresh stuck at 120 s on a stale RUNNING_REVIEWS"
+RUNNING_REVIEWS=0 QI=$SAVED_QI QL=("${SAVED_QL[@]}")
 echo off > "$ROOT/base/.github/merger-intake"
 [[ $(intake_refresh_every "$T") == 120 ]] || fail "refresh interval while off"
 echo "use 1000000000" > "$ROOT/base/.github/merger-intake"

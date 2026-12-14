@@ -99,17 +99,20 @@ intake_bucket_take() {  # a review was started: one token
 }
 
 intake_refresh_every() {  # $1 now: seconds between the dispatcher's reads of main, printed and kept in INTAKE_REFRESH_EVERY
-  # 60 while the switch is on and a review could take a queued row now (intake_capacity), else 120 as with the switch
-  # off: with every slot busy, not ready or held back by backoff or the bucket, a review this pass would start from no
-  # fresher main, so a stall costs no extra fetches. Called in the dispatcher's shell (merger_loop.sh): the bucket is
-  # refilled (and a new rate noted) here, once, so intake_capacity's own look at it in its subshell changes nothing.
+  # 60 while the switch is on and a review could take a queued row now that would use a record (intake_capacity, then
+  # intake_queued: a check-proof row among the rows those reviews would take), else 120 as with the switch off: with
+  # new reviews paused (budget_low, the order wait, backoff, the bucket), every slot busy or not ready, or no such row
+  # queued, no review this pass would read main through its record, so a stall costs no extra fetches. Called in the
+  # dispatcher's shell (merger_loop.sh) before its own running_reviews: intake_capacity counts the running reviews
+  # itself; the bucket is refilled (and a new rate noted) here, once, so intake_capacity's own look at it in its
+  # subshell changes nothing.
   local now=${1:-} cap=0
   [[ $now =~ ^[1-9][0-9]{9}$ ]] || now=$(date -u +%s)
   INTAKE_REFRESH_EVERY=120
   if intake_mode "$ROOT" >/dev/null; then
     intake_bucket_admits "$now" || :
     cap=$(intake_capacity "$now") || cap=0
-    [[ $cap =~ ^[1-9][0-9]*$ ]] && INTAKE_REFRESH_EVERY=60
+    [[ $cap =~ ^[1-9][0-9]*$ && -n $(intake_queued "$cap") ]] && INTAKE_REFRESH_EVERY=60
   fi
   printf '%s\n' "$INTAKE_REFRESH_EVERY"
 }
@@ -162,9 +165,24 @@ intake_fetch() {  # $1 root, $2 rows "pr head": runs in the background
 # review slots (the admission limit, as can_admit_review_slot counts it: TARGET_SLOTS, slots_cap and SLOTS, and GitHub
 # backoff's cap, less the reviews running), at most 32 and the bucket's tokens; nothing while admissions are paused
 # (GH_BACKOFF_UNTIL, tools/merger_backoff.sh), held at that cap, out of tokens or with every slot taken: a read for
-# reviews that cannot start is load for nothing (its records are stale before a slot frees).
+# reviews that cannot start is load for nothing (its records are stale before a slot frees). Nor while new reviews are
+# paused for the budget (budget_low) or the order wait (ORDER_ADMIT_AFTER), nor beyond the rows still queued. The one
+# count of what intake may serve now: the read (intake_batch) and the 60 s refresh of main (intake_refresh_every).
 intake_capacity() {  # $1 now: prints how many queued rows reviews could take now (0: none)
-  local now=$1 max=32 limit=${TARGET_SLOTS:-} cap="" running=${RUNNING_REVIEWS:-0} ready
+  local now=$1 max=32 limit=${TARGET_SLOTS:-} cap="" running ready i id att queued=0
+  # new reviews paused for the budget, or for the order wait (merger_loop.sh: ORDER_ADMIT_AFTER), take nothing
+  [[ ! -e ${ROOT:-}/budget_low ]] && (( now >= ${ORDER_ADMIT_AFTER:-0} )) || { printf '0\n'; return 0; }
+  # the reviews running now, not as the last pass counted them (this may run before the pass's running_reviews):
+  # running_reviews (tools/merger_workers.sh) here, in this function's subshell or caller
+  if declare -F running_reviews >/dev/null; then running_reviews; fi
+  running=${RUNNING_REVIEWS:-0}
+  # rows still to start (QL from QI, not done): none queued, nothing to take
+  for (( i = ${QI:-0}; i < ${#QL[@]} && queued < max && i < ${QI:-0} + 128; i++ )); do
+    IFS=$'\t' read -r id _ att _ <<< "${QL[$i]}"
+    [[ -e $ROOT/done/$id.$att ]] || queued=$(( queued + 1 ))
+  done
+  (( queued > 0 )) || { printf '0\n'; return 0; }
+  max=$queued
   if declare -F github_backoff_admits >/dev/null; then
     github_backoff_admits "$now" || { printf '0\n'; return 0; }
   fi
@@ -246,8 +264,22 @@ intake_off_load() {  # $1 intake-off.tsv from a checkpoint
   done < "$1"
 }
 
+# The queued rows the next $1 reviews would start (QL from QI on, not done, each taking a slot whatever its kind),
+# printed "pr head" for those that could use a record: check-proof rows, not batch rows.
+intake_queued() {  # $1 how many rows reviews could take now (intake_capacity)
+  local i id sha att url upd conc title kind seen=0
+  for (( i = ${QI:-0}; i < ${#QL[@]} && seen < $1 && i < ${QI:-0} + 128; i++ )); do
+    IFS=$'\t' read -r id sha att url upd conc title kind <<< "${QL[$i]}"
+    [[ ! -e $ROOT/done/$id.$att ]] || continue
+    seen=$(( seen + 1 ))
+    # (the title last: its match is the one BASH_REMATCH keeps)
+    [[ $kind != batch && $sha =~ ^[0-9a-f]{40}$ && $title =~ ^check-proof\ \#([1-9][0-9]{0,8})$ ]] || continue
+    printf '%s %s\n' "${BASH_REMATCH[1]}" "$sha"
+  done
+}
+
 intake_batch() {  # $1 now. The dispatcher's queue (QL from QI on): the next pull requests with no fresh record.
-  local now=$1 i id sha att url upd conc title kind pr n=0 seen=0 rows="" age f at cap
+  local now=$1 sha pr n=0 rows="" age f at cap
   intake_mode "$ROOT" >/dev/null || return 0
   [[ ! -e $ROOT/budget_low && -n ${REPO:-} ]] || return 0
   if [[ -n $INTAKE_PID ]] && kill -0 "$INTAKE_PID" 2>/dev/null; then return 0; fi
@@ -267,13 +299,8 @@ intake_batch() {  # $1 now. The dispatcher's queue (QL from QI on): the next pul
   (( cap > 0 )) || return 0
   # the next `cap` rows the dispatcher would start (each takes a slot, whatever its kind or record): only those of
   # them that need a read are read
-  for (( i = QI; i < ${#QL[@]} && seen < cap && i < QI + 128; i++ )); do
-    IFS=$'\t' read -r id sha att url upd conc title kind <<< "${QL[$i]}"
-    [[ ! -e $ROOT/done/$id.$att ]] || continue
-    seen=$(( seen + 1 ))
-    # (the title last: its match is the one BASH_REMATCH keeps)
-    [[ $kind != batch && $sha =~ ^[0-9a-f]{40}$ && $title =~ ^check-proof\ \#([1-9][0-9]{0,8})$ ]] || continue
-    pr=${BASH_REMATCH[1]}
+  while read -r pr sha; do
+    [[ -n $pr ]] || continue
     f="$ROOT/intake/$pr.$sha.json"
     # fresh enough to outlive the wait for a slot: not read again
     if [[ -s $f ]] && at=$(stat -c %Y "$f" 2>/dev/null) && (( now - at < age / 2 )); then continue; fi
@@ -282,7 +309,7 @@ intake_batch() {  # $1 now. The dispatcher's queue (QL from QI on): the next pul
     # row names its head)
     [[ ! -e $ROOT/intake/$pr.$sha.none && ! -e $ROOT/intake/$pr.$sha.off ]] || continue
     rows+="$pr $sha"$'\n'; n=$(( n + 1 ))
-  done
+  done < <(intake_queued "$cap")
   (( n )) || return 0
   INTAKE_LAST=$now
   ( intake_fetch "$ROOT" "$rows" ) >> "$ROOT/merger_out.txt" 2>&1 &
