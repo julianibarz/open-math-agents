@@ -820,11 +820,32 @@ fi
 # per link, and batch-pr.yml may send such links, app/api/verdict). Recorded only when the site answers ok; a proof
 # whose statement came in this batch is refused until the site's catalogue has the statement (CREDIT_ONLY run later).
 declare -a CREDIT=()
+[[ ${OMA_CREDIT_BATCH:-0} != 1 ]] || : > "$BC/credit-batch.jsonl"
+credit_flush() {
+  [[ ${OMA_CREDIT_BATCH:-0} == 1 && -s $BC/credit-batch.jsonl ]] || return 0
+  : > "$BC/credit-results.jsonl" || return 0   # never accept an earlier run's answers if this invocation fails
+  bash "$WS/tools/credit.sh" --batch "$BC/credit-batch.jsonl" "$BC/credit-results.jsonl" || true
+  [[ -s $BC/credit-results.jsonl ]] || return 0
+  local i state
+  while IFS=$'\t' read -r i state; do
+    [[ $i =~ ^[0-9]+$ ]] || continue
+    CREDIT[$i]=$state
+  done < <(jq -r '[.id, (if .state == "ok" then "ok" else (.body.error // "no answer") end)] | @tsv' "$BC/credit-results.jsonl")
+}
 credit_file() {  # $1 index, $2 merge commit; sets CREDIT[$1] to ok or the site's answer
   local i=$1 c=$2 d="$BC/credit.$1" st=added out=""
   mkdir -p "$d"; [[ ${STATUS[$i]} == M ]] && st=modified
   jq -n --arg f "${PATHS[$i]}" --arg s "$st" '[{filename: $f, status: $s}]' > "$d/files.json"
   jq --arg u "https://github.com/$REPO/pull/$PR#${PATHS[$i]}" '.html_url = $u' "$BC/pr.json" > "$d/pr.json"
+  if [[ ${OMA_CREDIT_BATCH:-0} == 1 ]]; then
+    CREDIT[$i]="no answer"
+    rm -f "$d/prepared.json"
+    if (cd "$d" && CREDIT_PREPARE="$d/prepared.json" CREDIT_FILES=files.json CREDIT_PR=pr.json MERGE_SHA="$c" \
+        bash "$WS/tools/credit.sh" "$PR" > out.txt 2>&1) && [[ -s $d/prepared.json ]]; then
+      jq -c --arg id "$i" '{id: $id, item: .}' "$d/prepared.json" >> "$BC/credit-batch.jsonl"
+    fi
+    return
+  fi
   for t in 1 2 3; do
     (cd "$d" && CREDIT_FILES=files.json CREDIT_PR=pr.json MERGE_SHA="$c" bash "$WS/tools/credit.sh" "$PR" > out.txt 2>&1) || true
     out=$(tail -c 300 "$d/out.txt" | tr '\n' ' ')
@@ -885,6 +906,7 @@ if [[ -n $MERGED ]]; then
     if (( DRY_RUN )); then CREDIT[$i]="would be credited (dry run)"; continue; fi
     credit_file "$i" "$MERGED"
   done
+  credit_flush
   # Markers for the sweep (refs outside branches and tags: no workflow and no recomputation on GitHub): "paid" once every
   # file's credit went through, "ok" when only held credit is left. Without one the sweep sends the batch's credit again.
   if (( ! DRY_RUN )); then
