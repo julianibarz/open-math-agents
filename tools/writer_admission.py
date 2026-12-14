@@ -297,7 +297,8 @@ def landing_fields(lane, ref_key, request):
     return landing
 
 
-RETURNED = re.compile(r'returned [a-z][a-z0-9-]{0,39}')
+# "returned <reason>", or "returned <reason> <path>" when the reason is about one file of the row (035 return_lane).
+RETURNED = re.compile(r"returned [a-z][a-z0-9-]{0,39}(?: (?:proofs|statements|reductions)/[A-Za-z0-9_.'-]{1,200}\.lean)?")
 
 
 def wait(lane, ref_key, head, timeout):

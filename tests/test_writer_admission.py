@@ -468,6 +468,22 @@ class PublisherStoreTest(Fixture):
         self.assertEqual(offer(late), 'closed')
         self.assertEqual(offer(dict(late, filing_at=filing_time('2026-12-13T11:00:00Z'))), 'acknowledged')
 
+    def test_a_pr_row_of_unknown_filing_time_is_never_ordered_by_time(self):
+        # Round 3: review_state(pr, head, path) compared a lane row's real filing time with the PR row's own, which for a
+        # 028-era row (filing_known false) is to_timestamp(pr), 1970: every lane row looked younger, so the PR passed it.
+        self.open_admission()
+        self.assertEqual(offer(self.request()), 'acknowledged')  # no filing time: filing_known false
+        self.assertEqual(sql("SELECT filing_known FROM merger_handoff.review WHERE pr = 19;"), 'f')
+        row = self.stored('pr', '19')
+        self.assertEqual(sql(f"SELECT merger_handoff.return_to_review(ARRAY[{row['id']}]::bigint[]);"), 't')
+        site = lane_request('site', 'c1', oid(0x41), '2026-12-13T10:00:00Z',
+                            dict(files=[dict(path=self.path, blob=oid(0x42), mode='new')], checked_base=self.base))
+        self.assertEqual(offer(site), 'acknowledged')  # The PR row is decided (retry): the path is free to offer on.
+        self.assertEqual(review_state(19, self.head, self.path), 'blocked')
+        # A row with a known filing time is still compared by time.
+        sql("UPDATE merger_handoff.review SET filing_known = true, filing_at = '2026-12-13T09:00:00Z' WHERE pr = 19;")
+        self.assertEqual(review_state(19, self.head, self.path), 'ordinary')
+
     def test_shadow_rows_are_never_staged(self):
         self.close_admission()
         request = self.request()

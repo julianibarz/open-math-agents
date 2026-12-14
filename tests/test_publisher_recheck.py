@@ -191,7 +191,7 @@ class LaneRecheck(fixture.PublisherTest):
         self.advance_main({'content/open_review.json': json.dumps({'flagged': {'known2': {'by': 'reviewer'}}})})
         publisher.observe()
         before, after = self.turn(publisher)
-        self.assertEqual(self.outcome('site', 'c1', key), 'returned flagged')
+        self.assertEqual(self.outcome('site', 'c1', key), 'returned flagged proofs/known2.lean')
         self.assertEqual(self.outcome('site', 'c2', good), f'merged {after}')
         self.assertEqual(writer.git(self.private, 'diff-tree', '-r', '--name-only', before, after), 'proofs/known3.lean')
 
@@ -206,7 +206,7 @@ class LaneRecheck(fixture.PublisherTest):
         dependent = self.offer_site('c2', {'proofs/known9.lean': PROOF}, seq=5)
         publisher.observe()
         before, after = self.turn(publisher)
-        self.assertEqual(self.outcome('site', 'c1', key), 'returned prerequisite-changed')
+        self.assertEqual(self.outcome('site', 'c1', key), 'returned prerequisite-changed proofs/known2.lean')
         self.assertTrue(self.outcome('batch', '63', batch).startswith('merged '))
         self.assertEqual(self.outcome('site', 'c2', dependent), f'merged {after}')
 
@@ -220,7 +220,7 @@ class LaneRecheck(fixture.PublisherTest):
         self.advance_main({'data/catalog.json': json.dumps(catalog)})  # known2 is no longer a problem
         publisher.observe()
         before, after = self.turn(publisher)
-        self.assertEqual(self.outcome('site', 'c1', failing), 'returned lint')
+        self.assertEqual(self.outcome('site', 'c1', failing), 'returned lint proofs/known2.lean')
         self.assertEqual(self.outcome('site', 'c2', passing), f'merged {after}')
         self.assertEqual(writer.git(self.private, '--no-optional-locks', 'status', '--porcelain', '--', 'proofs',
                                     'statements', 'data', 'tools'), '')
@@ -280,6 +280,167 @@ class LaneRecheck(fixture.PublisherTest):
             self.assertEqual(after, before)
         before, after = self.turn(publisher)
         self.assertNotEqual(after, before)
+
+    # --- round 3 ----------------------------------------------------------------------------------------------------
+    def test_dependents_of_a_dropped_row_are_dropped_transitively(self):
+        # A statement row that cannot be built is left out; the reduction checked against that statement, and the proof
+        # checked against the reduction, must not land without it (7107831 published both).
+        publisher = self.start()
+        statement = 'import Mathlib\nnamespace OMA.S_x\ntheorem main : True := trivial\nend OMA.S_x\n'
+        base = self.remote_main()
+        bad = self.offer_batch(70, {'statements/known9.lean': statement}, base=base, at='2026-12-13T09:50:00Z')
+        reduction = self.offer_batch(71, {'reductions/known9.R1.lean': statement + '-- r\n'}, base=base,
+                                     at='2026-12-13T09:55:00Z')
+        proof = self.offer_site('c1', {'proofs/known9.R1.H1.lean': PROOF}, base=base, seq=5)
+        clean = self.offer_site('c2', {'proofs/known3.lean': PROOF}, base=base, seq=9)
+        real = writer.lane_commit
+
+        def lane_commit(repo, parent, files, message, second=None):
+            if second == bad:
+                raise ValueError('lane commit differs from its files')
+            return real(repo, parent, files, message, second)
+
+        with patch.object(writer, 'lane_commit', lane_commit):
+            before, after = self.turn(publisher)
+        self.assertEqual(self.outcome('batch', '70', bad), 'returned unbuildable')
+        self.assertTrue(self.outcome('batch', '71', reduction).startswith('returned prerequisite-'))
+        self.assertTrue(self.outcome('site', 'c1', proof).startswith('returned prerequisite-'))
+        self.assertEqual(self.outcome('site', 'c2', clean), f'merged {after}')
+        self.assertEqual(writer.git(self.private, 'diff-tree', '-r', '--name-only', before, after), 'proofs/known3.lean')
+
+    def test_a_dependent_of_a_pr_row_refused_by_the_chain_is_dropped(self):
+        # The [batch] row is checked with the PR row's file in the chain (its prerequisite, here); group_commits then
+        # refuses the PR row (RULE). 7107831 still landed the dependent.
+        publisher = self.start()
+        self.offer_pr(self.rows[0])
+        dependent = self.offer_batch(72, {'proofs/known1.R1.H1.lean': PROOF}, at='2026-12-13T09:59:00Z')
+        real_build, real_prerequisite = writer.build_chain, writer.prerequisite_of
+
+        def build_chain(repo, tips, spool, results, names, returned=None, batch=(), site=(), failed=None):
+            if returned is not None and names:
+                returned.extend(names.values())  # group_commits answers RULE for the PR row
+                names = {}
+            return real_build(repo, tips, spool, results, names, returned, batch, site, failed)
+
+        def prerequisite_of(path):
+            return 'proofs/known1.lean' if path == 'proofs/known1.R1.H1.lean' else real_prerequisite(path)
+
+        with patch.object(writer, 'build_chain', build_chain), patch.object(writer, 'prerequisite_of', prerequisite_of):
+            before, after = self.turn(publisher)
+        self.assertEqual(after, before)
+        self.assertTrue(self.outcome('batch', '72', dependent).startswith('returned prerequisite-'))
+
+    def test_one_pr_number_twice_does_not_stall_the_guard(self):
+        # Two undecided rows of PR 1 (an old head and a new one): 7107831 read both in one GraphQL read, which
+        # planning_subset refuses, so no PR row and no [batch] row landed any more.
+        publisher = self.start()
+        self.offer_pr(self.rows[0])
+        self.git('switch', '-q', '--detach', self.rows[0]['head'])
+        (self.repo / 'proofs/known2.lean').write_text(PROOF)
+        self.git('add', 'proofs/known2.lean')
+        self.git('commit', '-qm', 'second file')
+        head = self.git('rev-parse', 'HEAD')
+        self.git('switch', '-q', 'main')
+        self.git('push', '-q', 'origin', f'{head}:refs/pull/1/head')
+        second = dict(self.rows[1], id=None, pr=1, head=head, blob=self.git('rev-parse', f'{head}:proofs/known2.lean'),
+                      queue_row=f"201\t{head}\t1\turl\ttime\tsuccess\tcheck-proof #1")
+        self.offer_pr(second, at='2026-12-13T09:01:00Z')
+        batch = self.offer_batch(73, {'proofs/known3.lean': PROOF})
+        self.moved[1] = head  # GitHub: PR 1 is at its new head.
+        before, after = self.turn(publisher)
+        self.assertNotEqual(after, before)
+        self.assertEqual(self.outcome('batch', '73', batch), f'merged {after}')
+        self.turn(publisher)  # (one row of a pull request per chain: the other is in the next push)
+        self.assertEqual(sql(f"SELECT disposition FROM merger_handoff.review WHERE lane = 'pr' AND head = '{head}'"),
+                         'merged')
+        self.assertEqual(sql("SELECT disposition FROM merger_handoff.review "
+                             f"WHERE lane = 'pr' AND head = '{self.rows[0]['head']}'"), 'retry')
+
+    def test_width_one_alternates_between_batch_and_pr_rows(self):
+        # 7107831 gave the one slot to a waiting [batch] row on every turn: PR rows waited for every batch.
+        publisher = self.start(width=1)
+        self.offer_pr(self.rows[0])
+        first = self.offer_batch(74, {'proofs/known2.lean': PROOF})
+        second = self.offer_batch(75, {'proofs/known3.lean': PROOF + '\n'})
+        self.turn(publisher)
+        self.turn(publisher)
+        self.assertEqual(sql("SELECT disposition FROM merger_handoff.review WHERE lane = 'pr'"), 'merged')
+        self.assertEqual(sum(self.outcome('batch', key, head).startswith('merged ')
+                             for key, head in (('74', first), ('75', second))), 1)
+        self.turn(publisher)
+        self.assertTrue(self.outcome('batch', '75', second).startswith('merged '))
+
+    def test_the_eligibility_read_is_the_last_step_before_the_push(self):
+        publisher = self.start()
+        self.offer_pr(self.rows[0])
+        self.offer_batch(76, {'proofs/known2.lean': PROOF})
+        events = []
+        reader, real_commit, transport = publisher.read, writer.lane_commit, publisher.transport
+
+        def read(members, missing=None):
+            events.append('read')
+            return reader(members, missing)
+
+        def lane_commit(*args, **kwargs):
+            events.append('build')
+            return real_commit(*args, **kwargs)
+
+        def push(*args):
+            events.append('push')
+            return transport(*args)
+
+        publisher.read, publisher.transport = read, push
+        with patch.object(writer, 'lane_commit', lane_commit):
+            before, after = self.turn(publisher)
+        self.assertNotEqual(after, before)
+        self.assertEqual(events[-2:], ['read', 'push'])
+        self.assertLess(max(i for i, e in enumerate(events) if e == 'build'), events.index('read'))
+
+    def test_no_push_while_a_review_holds_the_dispatch_lock(self):
+        # tools/merger_order.sh reserves a file turn under writer-dispatch.lock (shared): the publisher's filing-order
+        # read and its push happen under that lock, exclusively, so no turn is reserved between them.
+        publisher = self.start()
+        self.offer_pr(self.rows[0])
+        with writer.exclusive(self.root / 'writer-dispatch.lock') as held:
+            self.assertTrue(held)
+            before, after = self.turn(publisher)
+            self.assertEqual(after, before)
+        before, after = self.turn(publisher)
+        self.assertNotEqual(after, before)
+
+    def test_switching_off_closes_admission_before_a_staged_attempt_is_recovered(self):
+        publisher = self.start()
+        publisher.heartbeat.open(self.deadline)
+        time.sleep(0.5)
+        self.assertNotEqual(sql('SELECT admit_until IS NULL FROM merger_handoff.publisher'), 't')
+        (self.root / 'base/.github/merger-publisher').unlink()
+        plan = dict(main_before='a' * 40, main_after='b' * 40, journal_before=None, journal_after='c' * 40,
+                    owner_before='d' * 40, owner_after='e' * 40, members=[])
+        with patch.object(writer, 'current_plan', lambda: plan), \
+                patch.object(writer.SolePublisher, 'recover', lambda this, staged: None):
+            self.assertEqual(publisher.step(), 10)
+        self.assertEqual(sql('SELECT admit_until IS NULL FROM merger_handoff.publisher'), 't')
+        self.assertEqual(offer_closed(self), 'closed')
+
+    def test_stale_staging_tags_are_swept_after_a_restart_while_the_lanes_switch_is_on(self):
+        publisher = self.start()
+        tag = 'refs/tags/oma-lane/site/c9/0123456789ab'
+        self.git('push', '-q', 'origin', f'{self.remote_main()}:{tag}')
+        publisher.staging_seen[tag] = (self.remote_main(), time.time() - 3600)
+        publisher.sweep_staging()  # lanes off, no lane row seen by this process: nothing read, nothing deleted
+        self.assertIn(tag, writer.git(self.root, 'ls-remote', self.remote.as_uri(), tag))
+        (self.root / 'base/.github/publisher-lanes').write_text(f'use {self.deadline}\n')
+        publisher.staging_swept = 0
+        publisher.sweep_staging()
+        self.assertEqual(writer.git(self.root, 'ls-remote', self.remote.as_uri(), tag), '')
+
+
+def offer_closed(test):
+    request = dict(files=[dict(path='proofs/late.lean', blob='1' * 40, mode='new')], receipts=[], parents=['2' * 40],
+                   checked_base=test.remote_main(), commit='2' * 40, message='[batch] 1 files from @x (#90)\n',
+                   pr=90, author='x', objects_ref='refs/pull/90/head')
+    return writer_admission.offer(writer_admission.lane_request('batch', '90', '2' * 40, '2026-12-13T10:00:00Z',
+                                                                request))
 
 
 def load_tests(loader, tests, pattern):

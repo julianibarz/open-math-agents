@@ -305,6 +305,75 @@ tip=$(git --git-dir="$fx/origin.git" rev-parse main)
   fail "L7: not offered to the publisher after the switch: $(grep -E 'publisher|push' "$fx/err" | tail -3)"
 [[ $(reported 1) == "landed $tip" && $(reported 3) == "landed $tip" ]] || fail "L7: $(reported 1) / $(reported 3)"
 
+# L8 (round 3). Returned for ONE file ("returned <reason> <path>"): that file keeps its place, the rest is offered again
+# at once without it, and lands (7107831 offered the same row again until its tries ran out: one file starved the rest).
+setup; lanes "$ON"
+claim <<'EOT'
+1 statements/n1.lean alice n1-statement
+3 proofs/s2.lean bob proof-of-s2
+EOT
+printf '%s\n' "returned not-shorter proofs/s2.lean" publish > "$PUB/answers"
+run || fail "L8: $(tail -5 "$fx/err")"
+[[ $(offers '[.files[].path] | sort | join(" ")' | tr -d '"' | tr '\n' '|') == "proofs/s2.lean statements/n1.lean|statements/n1.lean|" ]] ||
+  fail "L8: the second offer: $(offers '[.files[].path]')"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+[[ $(reported 1) == "landed $tip" && $(reported 3) == "defer returned by the publisher (not-shorter): tried again" ]] || fail "L8: $(reported 1) / $(reported 3)"
+# (checked_base: the main the files were checked on, the claim's START, not the main of the second plan)
+[[ $(offers '.checked_base' | sort -u | tr -d '"') == "$main0" ]] || fail "L8: checked_base: $(offers '.checked_base')"
+
+# L9 (round 3). The lanes' switch goes off between two offers (the publisher returned the first): nothing more is
+# offered, and the landing pushes itself on the new main, as with the switch off.
+setup; lanes "$ON"
+echo "1 statements/n1.lean alice n1-statement" | claim
+echo "switchoff returned publisher-off" > "$PUB/answers"
+BATCH_PUSH_GAP=0 SITE_LANE_WAIT=4 run || fail "L9: $(tail -5 "$fx/err")"
+[[ $(wc -l < "$PUB/offers.log") == 1 ]] || fail "L9: offered again after the switch went off"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+[[ $(git --git-dir="$fx/origin.git" log -1 --format=%s "$tip") =~ ^\[site\]\ 1\ files\ \(claim\ c[0-9]+\)$ && $(reported 1) == "landed $tip" ]] ||
+  fail "L9: not pushed by the lane itself: $(reported 1) $(tail -3 "$fx/err")"
+grep -q "the lanes' switch went off: this landing pushes itself" "$fx/err" || fail "L9: not logged"
+
+# L10 (round 3). The site does not acknowledge one landing in the report (ok: false): that receipt is not marked
+# reported in the outbox (7107831 marked every one), so the next run's replay reports it again.
+setup; lanes "$ON"
+claim <<'EOT'
+1 statements/n1.lean alice n1-statement
+3 proofs/s2.lean bob proof-of-s2
+EOT
+echo publish > "$PUB/answers"; echo 3 > "$MOCK_SITE/notrecorded"
+run || fail "L10: $(tail -5 "$fx/err")"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+[[ $(awk -F'\t' '$5 == 3 { s = $2 } END { print s }' "$SITE_OUTBOX") == merged ]] || fail "L10: receipt 3 not left merged: $(cat "$SITE_OUTBOX")"
+[[ -z $(reported 3) ]] || fail "L10: receipt 3 recorded: $(reported 3)"
+echo '[]' > "$MOCK_SITE/claim.json"; run || fail "L10 replay: $(tail -5 "$fx/err")"
+[[ $(reported 3) == "landed $tip" ]] || fail "L10: not reported again by the replay: $(reported 3)"
+
+# L11 (round 3). The credit sweep: the store first, the site's credit state after. The store's settle fails: the
+# files are recorded owed at the site, not credited (7107831 recorded them credited and stranded the store's credit).
+# And with the switch never on (and the store's secret set), the store is never asked.
+setup; lanes "$ON"
+echo "1 statements/n1.lean alice n1-statement" | claim
+echo publish > "$PUB/answers"; run || fail "L11 setup: $(tail -5 "$fx/err")"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+jq -n --arg c "$tip" '[{seq: 1, path: "statements/n1.lean", landedSha: $c}]' > "$MOCK_SITE/owed.json"
+: > "$MOCK_SITE/credits.log"; : > "$PUB/settles.log"; touch "$PUB/settle_fail"
+run --sweep || fail "L11 sweep: $(tail -5 "$fx/err")"
+rm -f "$PUB/settle_fail"
+[[ $(jq -r 'select(.seq == 1) | .credit' "$MOCK_SITE/credits.log" | tail -1) == owed ]] || fail "L11: recorded $(cat "$MOCK_SITE/credits.log") with the store's settle failed"
+: > "$MOCK_SITE/credits.log"; run --sweep || fail "L11 sweep 2: $(tail -5 "$fx/err")"
+[[ $(jq -r 'select(.seq == 1) | .credit' "$MOCK_SITE/credits.log" | tail -1) == ok && $(cat "$PUB/settles.log") == "site $tip statements/n1.lean" ]] ||
+  fail "L11: the next sweep: $(cat "$MOCK_SITE/credits.log") / $(cat "$PUB/settles.log")"
+setup; lanes "off 4102444800"
+echo "1 statements/n1.lean alice n1-statement" | claim
+BATCH_PUSH_GAP=0 run || fail "L11 off: $(tail -5 "$fx/err")"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+jq -n --arg c "$tip" '[{seq: 1, path: "statements/n1.lean", landedSha: $c}]' > "$MOCK_SITE/owed.json"
+real_python=$(command -v python3); mkdir -p "$fx/shim"; rm -f "$fx/store-calls"
+printf '#!/bin/sh\ncase "$*" in *writer_admission.py*) echo "$*" >> "%s/store-calls";; esac\nexec "%s" "$@"\n' "$fx" "$real_python" > "$fx/shim/python3"; chmod +x "$fx/shim/python3"
+PATH="$fx/shim:$PATH" PUBLISHER_CLI="" OMA_WRITER_PG_URL="${OMA_TEST_028_URL:-postgresql://127.0.0.1:9/oma028}" run --sweep || fail "L11 off sweep: $(tail -5 "$fx/err")"
+[[ ! -e $fx/store-calls && ! -e $PUB/settles.log ]] || fail "L11: the store was asked with the switch never on: $(cat "$fx/store-calls" 2>/dev/null)"
+[[ $(jq -r 'select(.seq == 1) | .credit' "$MOCK_SITE/credits.log" | tail -1) == ok ]] || fail "L11 off: $(cat "$MOCK_SITE/credits.log")"
+
 # L6. The control off (and expired): the lane pushes itself as before; the store is never asked.
 for mode in "off 4102444800" "use 1000"; do
   setup; lanes "$mode"

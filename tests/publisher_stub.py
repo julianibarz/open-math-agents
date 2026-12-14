@@ -13,6 +13,7 @@ State in the directory $PUB:
                    aggregate c1 c2    a [site] row landed in one commit with other claims' (subject "(claims c1 c2 <its own>)")
                    check              each file re-validated at current main: one already there returns the row whole
                    intrude <p> <c>    another writer lands <p> (content <c>) first, then as check
+                   switchoff <answer> .github/publisher-lanes turned off on main first (a commit of its own), then <answer>
                    order              same-path order across lanes by filing time: rows (this one and others.json) filed
                                       earlier for one of its paths land first, and this row is returned; else it lands
                    anything else      printed as it is (merged <sha>, returned <reason>, timeout, garbage)
@@ -152,6 +153,10 @@ def main():
             for o in later: o["done"] = "returned"
             with open(path("others.json"), "w", encoding="utf-8") as f: json.dump(others, f)
             return
+        if ans.startswith("switchoff "):   # .github/publisher-lanes turned off on main (another commit), then this answer
+            _, ans = ans.split(" ", 1)
+            publish({"lane": "pr", "key": "switch", "parents": [], "message": "lanes off (#98)",
+                     "files": [{"path": ".github/publisher-lanes", "content": "off 4102444800\n"}]})
         if ans.startswith("returned"): mark_returned(lane, key, head)
         if not ans:   # (the real wait blocks up to its timeout: a second here)
             import time; time.sleep(min(float(_t), 1.0))

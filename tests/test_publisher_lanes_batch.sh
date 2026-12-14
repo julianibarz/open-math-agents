@@ -159,6 +159,9 @@ run || fail "P2: $(tail -5 "$fx/err")"
 [[ $(offers '[.files[].path] | join(" ")' | tr -d '"' | tr '\n' '|') == "statements/new.lean proofs/new.lean proofs/s2.lean|statements/new.lean proofs/new.lean|" ]] ||
   fail "P2: the second offer without the file: $(offers '[.files[].path]')"
 grep -q '#7: returned whole by the publisher (inputs: proofs/s2.lean is on main): planned again on main' "$fx/err" || fail "P2: not logged: $(grep '#7' "$fx/err")"
+# (round 3: checked_base is the main the files were checked on, START, in both offers, not the main the second was
+# planned on after another writer moved it)
+[[ $(offers '.checked_base' | sort -u | tr -d '"') == "$main0" ]] || fail "P2: checked_base: $(offers '.checked_base')"
 tip=$(git --git-dir="$fx/origin.git" rev-parse main)
 [[ $(git --git-dir="$fx/origin.git" diff --name-only "$tip^1" "$tip" | sort | tr '\n' ' ') == "proofs/new.lean statements/new.lean " && $(git --git-dir="$fx/origin.git" rev-parse "$tip^2") == "$head" ]] || fail "P2: landed"
 grep -qF '`proofs/s2.lean` | rejected | landed on main from another pull request while this batch was checked' <<< "$(body)" || fail "P2: comment: $(body)"
@@ -183,7 +186,17 @@ setup; lanes "$ON"
 rc=0; WS="$fx/ws" BC="$fx/bc.7" BATCH_DEFER=1 LANES=2 bash "$fx/repo/tools/batch_pr.sh" 7 > "$fx/out" 2> "$fx/err" || rc=$?
 [[ $rc == 10 ]] || fail "P5: checked and saved: rc $rc $(tail -3 "$fx/err")"
 echo publish > "$PUB/answers"
-WS="$fx/ws" BC="$fx/bc" LANES=2 bash "$fx/repo/tools/batch_pr.sh" --land-group 7 > "$fx/out" 2> "$fx/err" || fail "P5: $(tail -5 "$fx/err")"
+# (round 3: members run in parallel in one clone: each fetches main into a ref of its own, never refs/batch/main, which
+# the others would race on; a git wrapper records any member's fetch into refs/batch/main)
+real_git=$(command -v git); mkdir -p "$fx/gitshim"; rm -f "$fx/member-fetches"
+printf '#!/bin/sh
+if [ -n "$BATCH_LANE_ONE" ] && [ "$BATCH_LANE_ONE" != 0 ]; then case "$*" in *fetch*refs/batch/main*) echo "$*" >> "%s/member-fetches";; esac; fi
+exec "%s" "$@"
+' "$fx" "$real_git" > "$fx/gitshim/git"
+chmod +x "$fx/gitshim/git"
+PATH="$fx/gitshim:$PATH" WS="$fx/ws" BC="$fx/bc" LANES=2 bash "$fx/repo/tools/batch_pr.sh" --land-group 7 > "$fx/out" 2> "$fx/err" || fail "P5: $(tail -5 "$fx/err")"
+[[ ! -e $fx/member-fetches ]] || fail "P5: a member fetched into refs/batch/main: $(cat "$fx/member-fetches")"
+[[ -z $(git -C "$fx/ws" for-each-ref refs/batch/lane/) ]] || fail "P5: a member's own main ref was left behind"
 tip=$(git --git-dir="$fx/origin.git" rev-parse main)
 [[ $(wc -l < "$PUB/offers.log") == 1 && $(git --git-dir="$fx/origin.git" log -1 --format=%P "$tip") == "$main0 $head" ]] || fail "P5: $(cat "$PUB/offers.log") $(tail -5 "$fx/err")"
 grep -qx "MERGED=$tip" "$fx/bc.7/land.sh" && grep -q 'publisher lanes: 1 batches offered' "$fx/err" || fail "P5: land.sh: $(cat "$fx/bc.7/land.sh" 2>/dev/null)"
@@ -232,6 +245,49 @@ tip=$(git --git-dir="$fx/origin.git" rev-parse main)
 [[ $(wc -l < "$PUB/offers.log" 2>/dev/null) == 1 && $(awk '{ print $3 }' "$PUB/published.log" 2>/dev/null) == "$tip" ]] ||
   fail "P8: not offered to the publisher after the switch: $(grep -E 'publisher|push' "$fx/err" | tail -3)"
 [[ $(git --git-dir="$fx/origin.git" log --format=%s "$main0..$tip" | grep -c '^\[batch\]') == 1 ]] || fail "P8: pushed by the group too"
+
+# P9 (round 3). Returned for ONE file ("returned <reason> <path>"): that file is not merged from this batch (its reason
+# reported) and the rest is offered again at once, without it; it lands.
+setup; lanes "$ON"
+printf '%s\n' "returned not-shorter proofs/s2.lean" publish > "$PUB/answers"
+run || fail "P9: $(tail -5 "$fx/err")"
+[[ $(offers '[.files[].path] | join(" ")' | tr -d '"' | tr '\n' '|') == "statements/new.lean proofs/new.lean proofs/s2.lean|statements/new.lean proofs/new.lean|" ]] ||
+  fail "P9: the second offer still holds the returned file: $(offers '[.files[].path]')"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+[[ $(git --git-dir="$fx/origin.git" diff --name-only "$tip^1" "$tip" | sort | tr '\n' ' ') == "proofs/new.lean statements/new.lean " ]] || fail "P9: landed"
+grep -qF '`proofs/s2.lean` | rejected | the publisher could not land it on main as it is now (not-shorter)' <<< "$(body)" || fail "P9: comment: $(body)"
+
+# P10 (round 3). The lanes' switch goes off between two offers (the publisher returned the first): nothing more is
+# offered; the landing goes back to pushing itself, on the new main, as with the switch off.
+setup; lanes "$ON"
+echo "switchoff returned publisher-off" > "$PUB/answers"
+BATCH_PUSH_GAP=0 BATCH_LANE_WAIT=5 run || fail "P10: $(tail -5 "$fx/err")"
+[[ $(wc -l < "$PUB/offers.log") == 1 ]] || fail "P10: offered again after the switch went off: $(wc -l < "$PUB/offers.log")"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+[[ $(git --git-dir="$fx/origin.git" log -1 --format=%s "$tip") == "[batch] 3 files from @Alice (#7)" &&
+   $(git --git-dir="$fx/origin.git" rev-parse "$tip^2") == "$head" && ! -s $PUB/published.log.lane ]] || fail "P10: not pushed by the batch itself: $(tail -3 "$fx/err")"
+grep -q "#7: the lanes' switch went off: not offered again" "$fx/err" || fail "P10: not logged"
+
+# P11 (round 3). The sweeps with the lanes' switch never on, the store's secret set (a 028-only store, OMA_TEST_028_URL,
+# when the test has one) and no PUBLISHER_CLI: the store is never asked (7107831 asked it because the secret was set).
+setup; lanes "off 4102444800"
+BATCH_PUSH_GAP=0 run || fail "P11: the batch: $(tail -5 "$fx/err")"
+real_python=$(command -v python3)
+mkdir -p "$fx/shim"; printf '#!/bin/sh
+case "$*" in *writer_admission.py*) echo "$*" >> "%s/store-calls";; esac
+exec "%s" "$@"
+' "$fx" "$real_python" > "$fx/shim/python3"
+chmod +x "$fx/shim/python3"; rm -f "$fx/store-calls"
+sweep() { PATH="$fx/shim:$PATH" PUBLISHER_CLI="" OMA_WRITER_PG_URL="${OMA_TEST_028_URL:-postgresql://127.0.0.1:9/oma028}" \
+  ROOT="$fx/repo" WS="$fx/ws" BC="$fx/bc.sweep" LANES=2 bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out" 2> "$fx/err"; }
+# (its credit all paid: the "paid" marker, as a run whose held credit later went through writes it)
+git --git-dir="$fx/origin.git" update-ref refs/tags/batch-credit/paid/7 "$(git --git-dir="$fx/origin.git" rev-parse main)"
+sweep || fail "P11: sweep: $(tail -5 "$fx/err")"
+git --git-dir="$fx/origin.git" for-each-ref --format='delete %(refname)' refs/tags/batch-credit/ | git --git-dir="$fx/origin.git" update-ref --stdin
+sweep || fail "P11: credit-only sweep: $(tail -5 "$fx/err")"
+grep -q "credit sent again" "$fx/out" || fail "P11: the credit-only run did not run: $(tail -5 "$fx/err")"
+[[ ! -e $fx/store-calls ]] || fail "P11: the store was asked with the switch off: $(cat "$fx/store-calls")"
+! grep -q 'could not be settled' "$fx/err" || fail "P11: a settle was tried"
 
 # P6. The control off, or expired: the batch pushes itself (one commit, the head as second parent), the store never asked.
 for mode in "off 4102444800" "use 1000"; do

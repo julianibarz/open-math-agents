@@ -1116,13 +1116,12 @@ class SolePublisherTest(PublisherTest):
 
         with patch.object(writer.publication_guard, 'planning_subset', side_effect=older_review_appears):
             publisher.turn(60, 30, 150)
-        self.assertEqual(writer.remote_tips(private), {**self.tips, writer.OWNER: publisher.owner})
-        self.assertIsNone(self.fake.attempt)
-        self.assertEqual(self.fake.credits, [])
-        # The next turn leaves the late row behind its older review and lands the others.
-        publisher.turn(60, 0, 150)
+        # The late row stays behind its older review; the turn builds the push again without it and lands the others
+        # (round 3: the filing order and the eligibility read are the last steps, inside publish_chain).
         self.assertEqual(sorted(dict(self.fake.credits)), [1, 3])
         self.assertIsNone(self.fake.rows[2]['disposition'])
+        self.assertNotIn(late['path'], writer.git(private, 'ls-tree', '-r', '--name-only',
+                                                  writer.remote_tips(private)[writer.MAIN]))
 
     def test_idle_publisher_reads_the_remote_once_per_turn(self):
         private, order, deadline = self.setup_handoff()

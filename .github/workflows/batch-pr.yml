@@ -318,11 +318,12 @@ jobs:
           fi
           unset OMA_WRITER_PG_CA_PEM
           # files per site claim in the loop's shards: the variable SHARD_SITE_BATCH_MAX, else 10, or 200 while
-          # .github/publisher-lanes on main reads "use <expiry>" (PB4: one claim is one landing request to the publisher)
+          # .github/publisher-lanes on main reads "use <expiry>" (PB4: one claim is one landing request to the publisher),
+          # decided at every claim on main as last fetched (tools/batch_pr.sh site_pass: SITE_BATCH_MAX_LANES and
+          # SITE_BATCH_MAX_OFF), not once at the start of a 200-minute loop: a switch turned off mid-run never leaves
+          # 200-file claims to be pushed by the lane itself
           if [[ -z $SHARD_SITE_MAX ]]; then
-            SHARD_SITE_MAX=10
-            if read -r lanes_mode lanes_until _ < .github/publisher-lanes 2>/dev/null && [[ $lanes_mode == use && $lanes_until =~ ^[0-9]{1,12}$ ]] &&
-               (( 10#$lanes_until > $(date +%s) )); then SHARD_SITE_MAX=200; fi
+            SHARD_SITE_MAX=10; export SITE_BATCH_MAX_LANES=200 SITE_BATCH_MAX_OFF=10
           fi
           if [[ -n $SITE_RELEASE ]]; then
             bash tools/site_batch.sh --release "$SITE_RELEASE" 2>&1 | tee batch-report.txt   # a maintainer's release, alone

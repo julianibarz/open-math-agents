@@ -992,6 +992,19 @@ publisher_lanes_on() {
   read -r mode exp _ <<< "$line"
   [[ $mode == use && $exp =~ ^[0-9]{1,12}$ ]] && (( 10#$exp > $(date +%s) ))
 }
+# publisher_lanes_at <commit>: 0 when .github/publisher-lanes in that commit's own tree said "use <expiry>" with the
+# expiry after the commit's time: the switch was on when it was made, so a landing in it may be the publisher's and its
+# credit may be in the decision store. Gates every settle of a landing found later (the sweeps): with the switch never
+# on, no landing carries it, and nothing asks the store (a 028-only store has no settle_lane_items).
+publisher_lanes_at() {
+  local line mode exp at
+  [[ -n ${1:-} ]] || return 1
+  [[ -n $(git -C "$WS" ls-tree "$1" -- .github/publisher-lanes 2>/dev/null) ]] || return 1
+  line=$(git -C "$WS" cat-file -p "$1:.github/publisher-lanes" 2>/dev/null | head -1) || return 1
+  at=$(git -C "$WS" log -1 --format=%ct "$1" 2>/dev/null) || return 1
+  read -r mode exp _ <<< "$line"
+  [[ $mode == use && $exp =~ ^[0-9]{1,12}$ && $at =~ ^[0-9]+$ ]] && (( 10#$exp > 10#$at ))
+}
 # The decision store's CLI (tools/writer_admission.py, track A: offer-lane and wait), or PUBLISHER_CLI (a command, for
 # tests). Its stderr goes to the lane's log.
 lane_cli() {
@@ -1012,7 +1025,9 @@ lane_cli() {
 lane_offer_wait() {
   local lane=$1 key=$2 head=$3 at=$4 req=$5 budget=$6 d out t0 left w slice
   [[ $budget =~ ^[0-9]{1,6}$ ]] || budget=1200; budget=$(( 10#$budget ))
-  slice=${LANE_WAIT_SLICE:-300}; [[ $slice =~ ^[1-9][0-9]{0,4}$ ]] || slice=300
+  # (one wait call is at most 3600 s: tools/writer_admission.py refuses a longer one, and the loop below would then
+  # ask again every 5 s for the whole budget)
+  slice=${LANE_WAIT_SLICE:-300}; [[ $slice =~ ^[1-9][0-9]{0,3}$ ]] && (( 10#$slice <= 3600 )) || slice=300; slice=$(( 10#$slice ))
   d=$(lane_cli offer-lane "$lane" "$key" "$head" "$at" "$req" | tail -1) || d=error
   case $d in
     acknowledged|conflict|merged) ;;

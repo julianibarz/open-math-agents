@@ -147,5 +147,27 @@ print('\n'.join(bad), file=sys.stderr)
 sys.exit(1 if bad else 0)
 PY
 
+# Round 3: one wait call is never longer than the CLI takes (3600 s, tools/writer_admission.py wait): a slice of 99999
+# and a budget of 5000 s asked for 5000 s, which the real CLI refuses, so the lane asked again every 5 s for the budget.
+: > "$fx/calls"; echo acknowledged > "$fx/offer"; printf 'merged %s\n' "$M" > "$fx/waits"
+r=$(LANE_WAIT_SLICE=99999 lane_offer_wait batch 7 "$(printf 'a%.0s' {1..40})" 2026-12-01T00:00:00Z "$fx/req.json" 5000)
+w=$(awk '$1 == "wait" { print $5 }' "$fx/calls" | head -1)
+[[ $r == "merged $M" && $w =~ ^[0-9]+$ ]] && (( w <= 3600 )) || fail "wait slice: one wait of ${w}s ($r)"
+
+# Round 3: publisher_lanes_at <commit>: the switch as it was when the commit was made (its own tree, its expiry after
+# the commit's time): the sweeps settle only such landings, whatever secret is set.
+ctl "use $(( $(date +%s) + 3600 ))"; publisher_lanes_at HEAD || fail "publisher_lanes_at: use at the commit: off"
+ctl none; ! publisher_lanes_at HEAD || fail "publisher_lanes_at: no file: on"
+ctl "use 1000"; ! publisher_lanes_at HEAD || fail "publisher_lanes_at: expired before the commit: on"
+ctl "off $(( $(date +%s) + 3600 ))"; ! publisher_lanes_at HEAD || fail "publisher_lanes_at: off: on"
+
+# Round 3: the site claim size is decided at every claim (tools/batch_pr.sh site_pass), not latched when the workflow
+# starts: batch-pr.yml no longer reads .github/publisher-lanes itself, and hands both sizes to the loop.
+y="$here/.github/workflows/batch-pr.yml"
+! grep -q '< .github/publisher-lanes' "$y" || fail "batch-pr.yml reads the lanes' switch once at its start"
+grep -q 'export SITE_BATCH_MAX_LANES=200 SITE_BATCH_MAX_OFF=10' "$y" || fail "batch-pr.yml: no per-claim sizes"
+grep -q 'publisher_lanes_on "$(git -C "$WS" rev-parse -q --verify refs/batch/main 2>/dev/null)" && smax=$SITE_BATCH_MAX_LANES' "$here/tools/batch_pr.sh" ||
+  fail "batch_pr.sh site_pass: the claim size not decided per claim"
+
 if (( FAILS )); then echo "$FAILS failure(s)" >&2; exit 1; fi
 echo "test_publisher_lanes: ok"

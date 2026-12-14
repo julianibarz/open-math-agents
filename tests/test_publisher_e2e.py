@@ -247,7 +247,7 @@ class PublisherEndToEnd(fixture.PublisherTest):
             before = self.remote_main()
             publisher.step()  # Nothing lands: c2's path is on main now (the PR, filed first), so c2 goes back whole.
             self.assertEqual(self.remote_main(), before)
-            self.assertEqual(self.cli('wait', 'site', 'c2', k2, 0), 'returned path-on-main')
+            self.assertEqual(self.cli('wait', 'site', 'c2', k2, 0), 'returned path-on-main proofs/known1.lean')
             self.assertEqual(writer.git(private, 'rev-parse', f"{before}:{pr_row['path']}"), pr_row['blob'])
             # The lane plans again without that file and offers the same key: the returned row is replaced.
             _, tag2b, answer = self.site_offer('c2', '2026-12-13T10:05:00Z', {'proofs/site2.lean': self.proof(2)},

@@ -95,7 +95,7 @@ case "${1:-}" in
       # (SITE_CLAIMS_PER_PASS=0: this run takes no site claim at all, the site paused; before, the first claim of a pass
       # was taken whatever the value, which only capped the claims taken again at once)
       (( ${SITE_CLAIMS_PER_PASS:-6} > 0 )) || return 0
-      local k=0
+      local k=0 smax
       while (( $(date +%s) < end )) && [[ -f $ROOT/tools/site_batch.sh ]]; do
         k=$(( k + 1 ))
         # (its deadline: the loop's end plus SITE_DEADLINE_AFTER_LOOP, 70 minutes, which batch-pr.yml's 280-minute step
@@ -105,7 +105,15 @@ case "${1:-}" in
         # fetched and read again for up to 240 + 600 s in every claim, up to SITE_CLAIMS_PER_PASS claims, while no batch
         # lands. A batch still unread holds the receipts it may hold, as before (tools/site_batch.sh: .missing). The
         # site's lanes, tools/site_lane.sh, keep the full budget)
-        rm -rf "$BC.site"; BC="$BC.site" SITE_DEADLINE=$(( end + ${SITE_DEADLINE_AFTER_LOOP:-4200} )) \
+        # (files per claim: SITE_BATCH_MAX, or, with SITE_BATCH_MAX_LANES set (batch-pr.yml), that many while
+        # .github/publisher-lanes on main says use and SITE_BATCH_MAX_OFF otherwise: decided at every claim, on main as
+        # this loop last fetched it)
+        smax=${SITE_BATCH_MAX:-}
+        if [[ ${SITE_BATCH_MAX_LANES:-} =~ ^[1-9][0-9]{0,3}$ ]]; then
+          smax=${SITE_BATCH_MAX_OFF:-10}
+          publisher_lanes_on "$(git -C "$WS" rev-parse -q --verify refs/batch/main 2>/dev/null)" && smax=$SITE_BATCH_MAX_LANES
+        fi
+        rm -rf "$BC.site"; BC="$BC.site" SITE_BATCH_MAX=$smax SITE_DEADLINE=$(( end + ${SITE_DEADLINE_AFTER_LOOP:-4200} )) \
           BATCH_MAP_SECONDS=${SITE_PASS_MAP_SECONDS:-60} BATCH_MAP_DIFF_SECONDS=${SITE_PASS_MAP_DIFF_SECONDS:-60} \
           bash "$ROOT/tools/site_batch.sh" 2> "$BC.site.log"; src=$?
         grep -qxE '[0-9]{2}:[0-9]{2}:[0-9]{2} claim c[0-9]+: [0-9]+ files, [1-9][0-9]* landed' "$BC.site.log" 2>/dev/null && did=1   # (its own line)
@@ -371,15 +379,20 @@ case "${1:-}" in
     now=$(date +%s)
     # (through the publisher: a batch whose credit all went through ("paid") has every file settled in the decision
     # store too, whatever happened to the run that credited it (a crash between the credit and its settle, a store not
-    # reachable then): one settle-items call for the window's paid batches. Only with the store configured)
-    if [[ -n ${OMA_WRITER_PG_URL:-}${PUBLISHER_CLI:-} ]]; then
-      git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%H %s' refs/batch/main |
-        while read -r c subject; do
-          n=$(sed -nE 's/^\[batch\] [0-9]+ files from @[^ ]+ \(#([0-9]+)\)$/\1/p' <<< "$subject")
-          [[ $n =~ ^[1-9][0-9]*$ ]] && grep -qE "[[:space:]]refs/tags/batch-credit/paid/$n\$" <<< "$markers" || continue
-          git -C "$WS" diff --name-only --no-renames "$c^1" "$c" | sed "s/^/$c /"
-        done | lane_cli settle-items batch - > /dev/null 2>&1 || echo "the store's credit of paid batches could not be settled (next sweep)" >&2
+    # reachable then): one settle-items call for the window's paid batches. Only for landings made while
+    # .github/publisher-lanes was on (publisher_lanes_at: in the landing's own tree), never because the store's secret
+    # is set: with the switch never on, nothing asks the store)
+    git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%H %s' refs/batch/main |
+      while read -r c subject; do
+        n=$(sed -nE 's/^\[batch\] [0-9]+ files from @[^ ]+ \(#([0-9]+)\)$/\1/p' <<< "$subject")
+        [[ $n =~ ^[1-9][0-9]*$ ]] && grep -qE "[[:space:]]refs/tags/batch-credit/paid/$n\$" <<< "$markers" || continue
+        publisher_lanes_at "$c" || continue
+        git -C "$WS" diff --name-only --no-renames "$c^1" "$c" | sed "s/^/$c /"
+      done > "$BC.sweep-settle" || :
+    if [[ -s $BC.sweep-settle ]]; then
+      lane_cli settle-items batch - < "$BC.sweep-settle" > /dev/null 2>&1 || echo "the store's credit of paid batches could not be settled (next sweep)" >&2
     fi
+    rm -f "$BC.sweep-settle"
     git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%ct %s' refs/batch/main |
       while read -r ct subject; do
         n=$(sed -nE 's/^\[batch\] [0-9]+ files from @[^ ]+ \(#([0-9]+)\)$/\1/p' <<< "$subject")
@@ -752,7 +765,7 @@ batch_commit() {  # $1 parent: the commit of the landed files on it, the pull re
 # unchanged on it. returned (a member failed the publisher's inputs at current main: the row comes back whole): planned
 # again on the new main, BATCH_LANE_OFFERS (3) offers at most; then, or on a timeout or a refused offer, left open as
 # after a refused push (PUSH_FAILED), tried again later. No push gap, no merger's turn: the publisher is the only writer.
-lane_request() {  # $1 the main it was planned on, $2 the commit built there -> $BC/lane.request.json
+lane_request() {  # $1 the main it was checked on (START: checked_base), $2 the commit built on main -> $BC/lane.request.json
   local i msg
   msg=$("${G[@]}" log -1 --format=%B "$2") || return 1
   # (mode: the review mode of tools/writer_admission.py, new or replace (a shorter proof of one on main), as the PR lane)
@@ -762,11 +775,15 @@ lane_request() {  # $1 the main it was planned on, $2 the commit built there -> 
     jq -sc --arg h "$HEAD_SHA" --arg base "$1" --arg c "$2" --arg m "$msg" --argjson pr "$PR" --arg a "$AUTHOR" \
       '{files: ., receipts: [], parents: [$h], checked_base: $base, commit: $c, message: $m, pr: $pr, author: $a, objects_ref: "refs/pull/\($pr)/head"}' > "$BC/lane.request.json"
 }
+# The main this landing fetches into: refs/batch/main, or, for a member of a group offered in parallel (BATCH_LANE_ONE),
+# a ref of its own (refs/batch/lane/<PR>): members fetching into one ref at once raced on its lock, and one read the
+# main another had just written (round 3)
+LANE_MAIN_REF=refs/batch/main
 lane_fetch_merged() {  # $1 the publisher's commit: fetched into this clone with its first parent (the credit, the holds
   local t                # and the comment below read both); 1 when it still cannot be read
   for t in 1 2 3; do
     if "${G[@]}" cat-file -e "$1^{commit}" 2>/dev/null && "${G[@]}" cat-file -e "$1^1^{commit}" 2>/dev/null; then return 0; fi
-    "${G[@]}" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" 2>/dev/null ||
+    "${G[@]}" fetch -q --no-tags --no-write-fetch-head origin "+refs/heads/main:$LANE_MAIN_REF" 2>/dev/null ||
       "${G[@]}" fetch -q --no-tags origin "$1" 2>/dev/null || sleep $(( 3 * t ))
   done
   "${G[@]}" cat-file -e "$1^{commit}" 2>/dev/null && "${G[@]}" cat-file -e "$1^1^{commit}" 2>/dev/null
@@ -786,23 +803,43 @@ lane_landed_from() {  # $1 the publisher's commit: LANDED becomes exactly the fi
     fi
   done
 }
-lane_land() {  # sets MERGED, or HEAD_MOVED / NOTHING_LEFT (the caller sets PUSH_FAILED when none of them is set)
-  local tries=0 max=${BATCH_LANE_OFFERS:-3} res at hs live c
+lane_returned_file() {  # $1 the answer "returned <reason>[ <path>]": 0 when it names one of the landed files, which is
+  # then not merged from this batch (its reason given), so the rest is offered again without it
+  local why=${1#returned } p i
+  [[ $why == *" "* ]] || return 1
+  p=${why#* }; why=${why%% *}
+  for i in "${LANDED[@]}"; do
+    [[ ${PATHS[$i]} == "$p" ]] || continue
+    VERDICT[$i]=rejected; REASON[$i]="the publisher could not land it on main as it is now ($why): send this file again"
+    log "#$PR: $p returned by the publisher ($why): the rest is offered again without it"
+    return 0
+  done
+  return 1
+}
+lane_land() {  # sets MERGED, or HEAD_MOVED / NOTHING_LEFT (the caller sets PUSH_FAILED when none of them is set);
+  # LANE_OFF=1 when .github/publisher-lanes went off between two offers (every offer so far returned): not landed here
+  local tries=0 max=${BATCH_LANE_OFFERS:-3} res at hs live c again=0
   [[ $max =~ ^[1-9][0-9]?$ ]] || max=3
   at=$(jq -r '.created_at // empty' "$BC/pr.json" 2>/dev/null)   # (filed: when the pull request was opened)
   if [[ -n $at ]]; then at=$(date -u -d "$at" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || at=""; fi
   [[ -n $at ]] || at=$(lane_iso "$(date +%s)")
+  LANE_OFF=0
   while (( tries < 10#$max )); do
-    tries=$(( tries + 1 ))
+    (( again )) || tries=$(( tries + 1 )); again=0
     head_still_checked; hs=$?
     (( hs == 0 )) || return 0   # (closed or moved: HEAD_MOVED; unreadable: left open)
-    "${G[@]}" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" || { sleep 5; continue; }
-    live=$("${G[@]}" rev-parse refs/batch/main)
+    "${G[@]}" fetch -q --no-tags --no-write-fetch-head origin "+refs/heads/main:$LANE_MAIN_REF" || { sleep 5; continue; }
+    live=$("${G[@]}" rev-parse "$LANE_MAIN_REF")
+    # (the switch again before every offer, on the main just fetched: once off, nothing more is offered; every row
+    # offered before is decided (returned), so the landing pushes itself, or is left open in a group)
+    if ! publisher_lanes_on "$live"; then LANE_OFF=1; log "#$PR: the lanes' switch went off: not offered again"; return 0; fi
     plan_landing "$live"
     if (( FLAGS_UNKNOWN )); then FLAGS_UNKNOWN=0; log "the review flags could not be read: again"; sleep 5; continue; fi
     (( ${#LANDED[@]} )) || { NOTHING_LEFT=1; return 0; }
     c=$(batch_commit "$live") || die "cannot commit the batch"
-    lane_request "$live" "$c" || die "cannot write the publisher's request"
+    # (checked_base: START, the main the files were checked on (the original checked environment), not the main the
+    # landing was planned on now: the publisher compares prerequisites and the lint's inputs against what the check read)
+    lane_request "$START" "$c" || die "cannot write the publisher's request"
     log "#$PR: ${#LANDED[@]} files offered to the publisher (lane batch, planned on ${live:0:12})"
     res=$(lane_offer_wait batch "$PR" "$HEAD_SHA" "$at" "$BC/lane.request.json" "${BATCH_LANE_WAIT:-1200}")
     case $res in
@@ -813,7 +850,8 @@ lane_land() {  # sets MERGED, or HEAD_MOVED / NOTHING_LEFT (the caller sets PUSH
         # credit, the holds and the report read the commit's own files)
         lane_landed_from "$MERGED" || die "#$PR: the files of $MERGED could not be read: the credit sweep pays it"
         return 0 ;;
-      returned*) log "#$PR: returned whole by the publisher (${res#returned }): planned again on main" ;;
+      returned*) log "#$PR: returned whole by the publisher (${res#returned }): planned again on main"
+        lane_returned_file "$res" && again=1 ;;   # (one file named: offered again at once without it; this ends)
       timeout) log "#$PR: offered, not merged within ${BATCH_LANE_WAIT:-1200}s: left open (its row stays in the store)"; return 0 ;;
       *) log "#$PR: the publisher took no row (${res#refused }): left open, tried again later"; return 0 ;;
     esac
@@ -845,7 +883,9 @@ if [[ -n $LAND_ONE ]]; then   # one member of a group: its commit on the chain s
 fi
 if (( LANE_ONE )); then   # one member of a group, through the publisher: its own row (--land-group under publisher-lanes)
   rm -f "$BC/land.try.sh"
+  LANE_MAIN_REF="refs/batch/lane/$PR"   # (members run in parallel in one clone: a main ref each)
   lane_land
+  "${G[@]}" update-ref -d "$LANE_MAIN_REF" 2>/dev/null || :
   { declare -p VERDICT REASON LANDED NEWPRE; printf 'NOTHING_LEFT=%s\nHEAD_MOVED=%s\n' "$NOTHING_LEFT" "$HEAD_MOVED"; } > "$BC/land.try.sh"
   echo "${MERGED:-none}"
   exit 0
@@ -854,7 +894,8 @@ if (( RESUME )); then source "$BC/land.sh" || die "no landing record for #$PR"; 
 if (( accepted_any && ! DRY_RUN && ! CREDIT_ONLY && ! SAVED )); then
   head_still_checked; hs=$?
   land_yield_t0=0   # (this landing's own cap on the merger's turn: tools/batch_lib.sh land_yield_capped)
-  lanes_seen=0; LANES_USE=0
+  lanes_seen=0; LANES_USE=0; lane_rounds=0
+  while :; do   # (twice at most: the lanes' switch going off between two offers brings the landing back here once)
   for (( try = 1; try <= 20 && hs == 0; try++ )); do
     if (( try == 11 )); then head_still_checked || break; fi
     # The head again before every attempt, through git (fast here, unlike the API): a pull request updated meanwhile
@@ -901,7 +942,14 @@ if (( accepted_any && ! DRY_RUN && ! CREDIT_ONLY && ! SAVED )); then
       sleep $(( 5 + 5 * (try % 4) ))   # GitHub failing: a little longer
     fi
   done
-  if (( LANES_USE )); then lane_land; fi
+  if (( LANES_USE )); then
+    lane_land
+    if (( LANE_OFF && lane_rounds == 0 )) && [[ -z $MERGED && $HEAD_MOVED != 1 && $NOTHING_LEFT != 1 ]]; then
+      lane_rounds=1; LANES_USE=0; C=""; continue   # (pushed here, as before the switch)
+    fi
+  fi
+  break
+  done
   # Not merged for a reason outside the files (GitHub unreadable, push refused): left open for a retry.
   [[ -n $MERGED || $HEAD_MOVED == 1 || $NOTHING_LEFT == 1 ]] || PUSH_FAILED=1
   [[ -z $MERGED || -z ${BATCH_PUSH_STAMP:-} ]] || date +%s > "$BATCH_PUSH_STAMP"
@@ -1012,10 +1060,11 @@ if [[ -n $MERGED ]]; then
     # settle-items: by the commit and the paths; the row is acknowledged once all its files are), or unsettled credits
     # would fill the store's credit_stop and offers would answer full. Held or refused files stay unsettled until a sweep
     # credits them (CREDIT_ONLY runs settle too). Asked only when this run offered this head (its request is in $BC) or,
-    # in a credit-only run, when the store is configured: lanes off and no store, nothing asked. A failure is logged only)
+    # in a credit-only run, when the landing was made while .github/publisher-lanes was on (publisher_lanes_at): the
+    # switch never on, nothing asked, whether or not the store's secret is set. A failure is logged only)
     if [[ -n ${MERGED:-} ]] && { { [[ -s $BC/lane.request.json ]] &&
          jq -e --arg h "$HEAD_SHA" '.parents[0] == $h' "$BC/lane.request.json" > /dev/null 2>&1; } ||
-         { (( CREDIT_ONLY )) && [[ -n ${OMA_WRITER_PG_URL:-}${PUBLISHER_CLI:-} ]]; }; }; then
+         { (( CREDIT_ONLY )) && publisher_lanes_at "$MERGED"; }; }; then
       settled=()
       for i in "${LANDED[@]}"; do
         case ${CREDIT[$i]:-} in ok|"credited at merge") settled+=("${PATHS[$i]}") ;; esac

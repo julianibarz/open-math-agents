@@ -751,15 +751,16 @@ publisher_shadow_offer() {
     filed=$(jq -r '.created_at // empty' pr.json 2>/dev/null) || filed=""
     [[ $filed =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$ ]] || filed=""
     started=$(date +%s%N)
-    status=$(timeout -k 1 "${OMA_PUBLISHER_SHADOW_TIMEOUT:-3}" python3 -I base/tools/writer_admission.py offer "$PWD" \
+    local cap=${OMA_PUBLISHER_SHADOW_TIMEOUT:-3}
+    [[ $cap =~ ^[1-3]$ ]] || cap=3   # (a shadow offer never costs a slot more than 3 s)
+    status=$(timeout -k 1 "$cap" python3 -I base/tools/writer_admission.py offer "$PWD" \
                "$OMA_ORDER_ROW" "$PR" "$HEAD_SHA" "$FPATH" "$MODE" "${RELINT:-/tmp/relint.json}" --shadow \
                ${filed:+"--filing-at=$filed"} 2>/dev/null) || rc=$?
     ms=$(( ($(date +%s%N) - started) / 1000000 ))
-    if (( rc )); then
-      status="error $rc"
-      # A timeout or a slow store: the next minute of offers is skipped, so no slot pays for it twice.
-      if (( rc >= 124 || ms >= 2000 )); then touch "$down" 2>/dev/null || :; fi
-    fi
+    (( rc == 0 )) || status="error $rc"
+    # A timeout, an error, or a slow store (even when the offer succeeded): the next minute of offers is skipped, so no
+    # slot pays for it twice (round 3: a store that answered every offer in 2-3 s never tripped this).
+    if (( rc >= 124 || ms >= 2000 )); then touch "$down" 2>/dev/null || :; fi
     status="${status:0:40} ${ms}ms"
   fi
   printf '%s #%s %s shadow offer: %s\n' "$(date -u +%H:%M:%S)" "$PR" "${HEAD_SHA:0:12}" "$status" \
@@ -928,10 +929,14 @@ case "$VERDICT" in
     # with its row and file turn kept on full, closed or any error (tools/publisher_offer.sh). Never exit 1 here.
     if [[ ${PUBLISHER_MODE:-} == use ]] && (( ! ${EARLY_ON_MAIN:-0} )); then
       # The publisher's eligibility read requires a ready pull request, as the merge API does.
+      # (every exit 75 keeps the review row AND saves its file turn: a younger review of the same file must not pass
+      # it while it waits for its retry)
       if jq -e '.draft == true' pr.json >/dev/null && ! gh pr ready "$PR" --repo "$REPO" >/dev/null 2>&1; then
+        save_writer_turn
         echo "publisher offer deferred (draft not marked ready): review row kept for retry"; exit 75
       fi
       source "$(dirname "${BASH_SOURCE[0]}")/publisher_offer.sh" && publisher_offer
+      save_writer_turn
       echo "publisher offer deferred (offer unavailable): review row kept for retry"; exit 75
     fi
     if [[ ${OMA_DEDICATED_WRITER_STORE:-} == 1 &&

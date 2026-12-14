@@ -133,6 +133,14 @@ review
 grep -q 'shadow offer: skipped (store slow or down in the last minute)' vlog.txt
 [[ ! -e offers.txt ]]
 rm publisher-shadow.down
+# Round 3: a store that answers, but slowly (2 s, inside the bound), trips the breaker too: the next minute is skipped.
+echo 'sleep 2' > stub
+review
+grep -Eq 'shadow offer: shadow [0-9]+ms$' vlog.txt
+[[ -e publisher-shadow.down ]]
+review
+grep -q 'shadow offer: skipped (store slow or down in the last minute)' vlog.txt
+rm publisher-shadow.down
 echo 'Failed and slow shadow offers left the ordinary merge and credit unchanged.'
 
 # With an isolated Postgres fixture carrying migration 035: the real CLI stores one 'shadow' row, never pending.

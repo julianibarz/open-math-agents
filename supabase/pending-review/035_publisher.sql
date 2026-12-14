@@ -34,6 +34,8 @@
 --   offer of its key; admission is capped at 15 min (admit_window_seconds <= 900); release_fenced holds >= 310 s.
 -- * credit.merge is no longer unique: one aggregated [site] commit settles many site claims. stage()
 --   still requires a distinct merge per member for the pr and batch lanes.
+-- * Round 3 (phaseb-integrated): the 3-argument review_state never compares a PR row of unknown filing time
+--   (filing_known false) with a real one; return_lane's reason may name the one file it is about.
 -- * Round 2 (phaseb-integrated): review.decided_at (set by a trigger when a row is decided) lets the rollback refuse
 --   within 72 h of a decided lane row; attempt.sole marks a sole-publisher attempt, whose release_fenced hold is
 --   greatest(310, cooldown) even after the switch went off; a returned PR row is replaced by its next offer while
@@ -157,7 +159,7 @@ alter table merger_handoff.review
         or (cardinality(parents) between 1 and 64 and merger_handoff.oids_ok(parents))),
     add constraint review_landing_check check (landing is null or jsonb_typeof(landing) = 'object'),
     add constraint review_returned_reason_check check (
-        returned_reason is null or returned_reason ~ '^[a-z][a-z0-9-]{0,39}$'),
+        returned_reason is null or returned_reason ~ '^[a-z][a-z0-9-]{0,39}( (proofs|statements|reductions)/[A-Za-z0-9_.''-]{1,200}[.]lean)?$'),
     add constraint review_lane_ref_key_head_key unique (lane, ref_key, head);
 
 create or replace function merger_handoff.review_decided()
@@ -356,7 +358,10 @@ returns boolean language sql set search_path = merger_handoff, pg_catalog as $$
 $$;
 
 -- 028 signature, PR lane. PR-lane rows still order by PR number; a row of another lane blocks when it was
--- filed before this PR's own durable row (or, with no such row yet, whenever it is undecided on the path).
+-- filed before this PR's own durable row (or, with no such row yet, whenever it is undecided on the path). A PR row
+-- whose filing time is not known (filing_known false: a 028-era row, or an offer without createdAt, kept at
+-- to_timestamp(pr)) is never compared by time with a real one: every undecided row of another lane blocks it, as when
+-- it has no row at all (round 3).
 create or replace function merger_handoff.review_state(
     number integer, revision merger_handoff.oid, file_path text
 ) returns text language sql stable set search_path = merger_handoff, pg_catalog as $$
@@ -367,7 +372,8 @@ create or replace function merger_handoff.review_state(
                      where f.path = file_path and r.disposition is null and (
                         (r.lane = 'pr' and r.pr < number) or
                         (r.lane <> 'pr' and f.filing_at < coalesce(
-                            (select o.filing_at from review o where o.lane = 'pr' and o.pr = number and o.head = revision),
+                            (select case when o.filing_known then o.filing_at end
+                             from review o where o.lane = 'pr' and o.pr = number and o.head = revision),
                             'infinity'::timestamptz)))) then 'blocked'
         else 'ordinary'
     end;
@@ -542,7 +548,9 @@ $$;
 create or replace function merger_handoff.return_lane(items bigint[], why text)
 returns boolean language plpgsql set search_path = merger_handoff, pg_catalog as $$
 begin
-    if why is null or why !~ '^[a-z][a-z0-9-]{0,39}$' then
+    -- A reason, and the file it is about when it is about one file ("lint proofs/x.lean"): the lane plans again
+    -- without that file (round 3), instead of offering the same row until its tries run out.
+    if why is null or why !~ '^[a-z][a-z0-9-]{0,39}( (proofs|statements|reductions)/[A-Za-z0-9_.''-]{1,200}[.]lean)?$' then
         raise exception 'invalid return reason';
     end if;
     perform 1 from publisher where singleton for update;
