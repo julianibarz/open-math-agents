@@ -350,13 +350,19 @@ writer_requested() {
   fi
   read -r until < "$cache" && [[ $until =~ ^[1-9][0-9]{9}$ ]] && (( $(date +%s) < until ))
 }
+# PB3: .github/merger-publisher "use <expiry> [width]" on the dispatcher's main (tools/merger_spacing.sh
+# merger_publisher_use). The durable store is then required, and tools/writer_publish.py runs as the sole publisher.
+publisher_requested() {
+  [[ -r "$ROOT/base/tools/merger_spacing.sh" ]] || return 1
+  GITHUB_WORKSPACE="$ROOT" bash -c 'cd "$GITHUB_WORKSPACE" && source base/tools/merger_spacing.sh && merger_publisher_use' _
+}
 # A worker that failed on its own account counts towards its row's retry back-off (tools/merger_turn.py recover):
 # "<count> <epoch>" in review-rows/.fails/<row>. Waiting for the filing order or an older writer, and a group push
 # deferred for everyone, are not the row's failures and do not count.
 note_review_failure() {  # $1 row key, $2 worker log
   local rows=${ORDER_ROWS:-$ROOT/review-rows} f n=0 at
   [[ -e $rows/$1 ]] || return 0
-  if grep -qE ' orderstop=|waiting for an older checked writer|durable group publication not confirmed|writer cooldown' "$2" 2>/dev/null; then
+  if grep -qE ' orderstop=|waiting for an older checked writer|durable group publication not confirmed|writer cooldown|publisher offer deferred|publisher owns main' "$2" 2>/dev/null; then
     return 0
   fi
   f=$rows/.fails/$1
@@ -733,7 +739,7 @@ refresh() {  # main moved on (merges): pull it; each verdict slot's copy is sync
   load_held_batch_rows
   load_manual_pr_holds
   WRITER_REQUESTED=0
-  if [[ -n ${OMA_WRITER_PG_URL:-} ]] && writer_requested; then WRITER_REQUESTED=1; fi
+  if [[ -n ${OMA_WRITER_PG_URL:-} ]] && { writer_requested || publisher_requested; }; then WRITER_REQUESTED=1; fi
   return "$rc"
 }
 # The dispatcher's refresh: skipped (retried in 5 s) while base.lock is busy, and new slot copies wait meanwhile (from
@@ -1108,7 +1114,8 @@ verdict() {  # $1 run id, $2 head sha, $3 attempt, $4 url, $5 old (1/0), $6 slot
     local durable pr_record="$ORDER_ROWS/.pr/$ID.$ATT"
     mkdir -p "$ORDER_ROWS/.pr" && printf '%s\n' "$PR" > "$pr_record.tmp" &&
       mv "$pr_record.tmp" "$pr_record" || return 1
-    if [[ -e "$ROOT/writer-has-claims" || -e "$ROOT/writer-block-main" ]]; then
+    # Under the sole publisher (PB3) there are no writer files: an offered head is always looked up.
+    if [[ -e "$ROOT/writer-has-claims" || -e "$ROOT/writer-block-main" ]] || publisher_requested; then
       durable=$(python3 -I "$B/tools/writer_admission.py" state "$PR" "$SHA") || return 1
     else
       durable=ordinary
