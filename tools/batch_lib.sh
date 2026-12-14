@@ -1116,9 +1116,26 @@ publisher_landing() {
   [[ ${PUB_LANDING[$c]:-2} != 2 ]] || publisher_landings_load "$c"
   return "${PUB_LANDING[$c]:-2}"
 }
-# settle_answers_ok: stdin, settle-items' "<commit> <answer>" lines; stdout the commits whose answer is settled or partial
-# (the named files are settled then). "none" (the row not confirmed yet: staged only) or no answer is not settled.
-settle_answers_ok() { awk '$1 ~ /^[0-9a-f]{40}$/ && ($2 == "settled" || $2 == "partial") { print $1 }'; }
+# settle_answers_ok: stdin, settle-items' "<commit> <key> <answer>" lines; stdout "<commit> <key>" of every row whose
+# answer is settled or partial (every named file of it is settled then). "none" (the row not confirmed yet: staged
+# only; or a named file not a file of that row landed there: round 12, nothing settled) or no answer is not settled.
+settle_answers_ok() { awk '$1 ~ /^[0-9a-f]{40}$/ && $2 ~ /^[0-9]+$/ && ($3 == "settled" || $3 == "partial") { print $1, $2 }'; }
+# final_answers_ok: the same for finalize-items' answers (final or partial)
+final_answers_ok() { awk '$1 ~ /^[0-9a-f]{40}$/ && $2 ~ /^[0-9]+$/ && ($3 == "final" || $3 == "partial") { print $1, $2 }'; }
+# receipt_landed_in <git dir> <commit> <seq> <path> <entry hash or -> <blob or ->: 0 when <commit> is this receipt's
+# own landing (round 12): its message carries the receipt's Receipt: line (its number and path, and its entry hash when
+# the receipt has one), its tree holds the file (that blob, when given) and the commit changed the file against its first
+# parent. Bytes at the path alone are never a landing: an earlier commit may have brought the same blob, and a commit
+# that lands other receipts still holds it (a19d591 took a returned receipt as landed so: credit to the wrong claim).
+receipt_landed_in() {
+  local g=$1 c=$2 s=$3 p=$4 e=${5:--} b=${6:--} m at pa
+  m=$(git -C "$g" log -1 --format=%B "$c" 2>/dev/null) || return 1
+  awk -v s="$s" -v p="$p" -v e="$e" '$1 == "Receipt:" && $2 == s && $3 == p && (e == "-" || $5 == e) { f = 1 } END { exit !f }' <<< "$m" || return 1
+  at=$(git -C "$g" rev-parse -q --verify "$c:$p" 2>/dev/null) || return 1
+  [[ $b == - || $at == "$b" ]] || return 1
+  pa=$(git -C "$g" rev-parse -q --verify "$c^1:$p" 2>/dev/null) || pa=""
+  [[ $pa != "$at" ]]
+}
 # The decision store's CLI (tools/writer_admission.py, track A: offer-lane and wait), or PUBLISHER_CLI (a command, for
 # tests). Its stderr goes to the lane's log.
 lane_cli() {
@@ -1149,10 +1166,11 @@ lane_offer_wait() {
 # lane_wait <lane> <ref_key> <head> <seconds>: the decision of a row already offered, waited for at most <seconds>, in
 # calls of at most LANE_WAIT_SLICE (300) s each: one wait call is at most 3600 s (tools/writer_admission.py refuses a
 # longer one, which a caller then read as "not decided", again every 5 s for its whole budget). Prints ONE line: merged
-# <40-hex commit> (a merged line without a commit id is not believed; [site]: "merged <c1> [<c2> ...]", every commit a
-# file of the receipt set landed in, round 11: each receipt file is a row of its own and may land in another turn),
-# returned [<reason>], or timeout. Every wait of a lane goes through here (the offer's, a row offered earlier in the
+# <40-hex commit> (a merged line without a commit id is not believed; [site], round 12: "merged <seq>=<commit>|<seq>=
+# returned:<reason> ...", each receipt of the set with its own row's decision: each receipt file is a row of its own,
+# may land in another turn or be returned while its siblings land), returned [<reason>], or timeout. Every wait of a lane goes through here (the offer's, a row offered earlier in the
 # run, the outbox's replay).
+SITE_MERGED_RE='^[0-9]{1,18}=([0-9a-f]{40}|returned:[a-z][a-z0-9-]{0,39})( [0-9]{1,18}=([0-9a-f]{40}|returned:[a-z][a-z0-9-]{0,39}))*$'
 lane_wait() {
   local lane=$1 key=$2 head=$3 budget=$4 out t0 t1 left w slice
   [[ $budget =~ ^[0-9]{1,6}$ ]] || budget=1200; budget=$(( 10#$budget ))
@@ -1166,7 +1184,7 @@ lane_wait() {
     out=$(lane_cli wait "$lane" "$key" "$head" "$w" | tail -1) || out=""
     case $out in
       "merged "*)
-        if [[ ${out#merged } =~ ^[0-9a-f]{40}$ || ( $lane == site && ${out#merged } =~ ^[0-9a-f]{40}( [0-9a-f]{40})*$ ) ]]; then
+        if [[ ( $lane != site && ${out#merged } =~ ^[0-9a-f]{40}$ ) || ( $lane == site && ${out#merged } =~ $SITE_MERGED_RE && ${out#merged } =~ =[0-9a-f]{40} ) ]]; then
           echo "$out"; return 0
         fi; sleep 2 ;;
       returned|"returned "*) echo "$out"; return 0 ;;
@@ -1249,27 +1267,29 @@ outbox_commit_readable() {
   git -C "$WS" cat-file -e "$1^{commit}" 2>/dev/null
 }
 outbox_replay() {
-  local f w=${1:-1} cl key seq e p c res st now keep ans k r ok rest; local -a settle=()
+  local f w=${1:-1} cl key seq e p c res st now keep ans k r ok rest tok; local -a settle=(); local -A dec=()
   f=$(outbox_file) || return 0; [[ -s $f ]] || return 0
   now=$(date +%s); keep=${SITE_OUTBOX_HOURS:-72}; [[ $keep =~ ^[0-9]{1,4}$ ]] || keep=72
   # 1. offered: the store's decision, once per (claim, key) (lane_wait: a merged answer only with commit ids). Merged:
-  # each receipt checked in the publisher's commits (round 11: the set's files may have landed in several; its Receipt:
-  # line, by number, path and entry hash, and its file there): merged in the commit that holds it, returned when none
-  # does; a commit that cannot be read here leaves them offered (the next replay), never merged on the store's word alone
+  # each receipt by its own row's decision (round 12: "<seq>=<commit>" or "<seq>=returned:<reason>"), and a landing only
+  # when that commit is its own (receipt_landed_in: its Receipt: line by number, path and entry hash, the file there,
+  # changed against the first parent); returned otherwise. A commit that cannot be read here leaves them offered (the
+  # next replay), never merged on the store's word alone
   while IFS=$'\t' read -r cl key; do
     res=$(lane_wait site "$cl" "$key" "$w" 2>/dev/null) || res=""
     case $res in
       "merged "*)
-        rest=0; for c in ${res#merged }; do outbox_commit_readable "$c" || rest=1; done
+        dec=(); rest=0
+        for tok in ${res#merged }; do
+          dec[${tok%%=*}]=${tok#*=}
+          [[ ${tok#*=} =~ ^[0-9a-f]{40}$ ]] || continue
+          outbox_commit_readable "${tok#*=}" || rest=1
+        done
         (( rest == 0 )) || continue
         outbox_latest | awk -F'\t' -v c="$cl" -v k="$key" '$2 == "offered" && $3 == c && $4 == k { print $5, $6, $7 }' |
           while read -r seq e p; do
-            r=-
-            for c in ${res#merged }; do
-              ans=$(git -C "$WS" log -1 --format=%B "$c" 2>/dev/null) || continue
-              if awk -v s="$seq" -v p="$p" -v e="$e" '$1 == "Receipt:" && $2 == s && $3 == p && (e == "-" || $5 == e) { f = 1 } END { exit !f }' <<< "$ans" &&
-                 git -C "$WS" rev-parse -q --verify "$c:$p" > /dev/null 2>&1; then r=$c; break; fi
-            done
+            r=${dec[$seq]:--}
+            [[ $r =~ ^[0-9a-f]{40}$ ]] && receipt_landed_in "$WS" "$r" "$seq" "$p" "$e" - || r=-
             if [[ $r != - ]]; then
               printf '%s %s %s\n' "$seq" "$e" "$p" | outbox_put merged "$cl" "$key" "$r"
             else
@@ -1300,15 +1320,20 @@ outbox_replay() {
     done < <(outbox_latest | awk -F'\t' -v c="$cl" '$2 == "merged" && $3 == c { print $5 "\t" $4 "\t" $6 "\t" $7 "\t" $8 }')
   done < <(outbox_latest | awk -F'\t' '$2 == "merged" && !s[$3]++ { print $3 }')
   # 3. credited (the run credited them, then died or could not reach the store): the store's credit of exactly those
-  # files settled (writer_admission.py settle-items, by the commit they landed in and their paths), then marked settled
+  # files settled (writer_admission.py settle-items, by the commit they landed in, their receipt numbers and their
+  # paths), then each one the store settled marked settled (round 12: per receipt, not per commit)
   while read -r c; do
-    mapfile -t settle < <(outbox_latest | awk -F'\t' -v c="$c" '$2 == "credited" && $8 == c { print $7 }' | sort -u)
+    mapfile -t settle < <(outbox_latest | awk -F'\t' -v c="$c" '$2 == "credited" && $8 == c { print $5 " " $7 }' | sort -u)
     (( ${#settle[@]} )) || continue
     # (not reachable, or "none": the row not confirmed yet, so there is no credit to settle yet: the next replay)
     ans=$(for p in "${settle[@]}"; do printf '%s %s\n' "$c" "$p"; done | lane_cli settle-items site - 2>/dev/null) || continue
-    [[ -n $(settle_answers_ok <<< "$ans") ]] || continue
-    outbox_latest | awk -F'\t' -v c="$c" '$2 == "credited" && $8 == c { print $3 "\t" $4 "\t" $5 " " $6 " " $7 }' |
-      while IFS=$'\t' read -r cl key rest; do printf '%s\n' "$rest" | outbox_put settled "$cl" "$key" "$c"; done
+    ok=$(settle_answers_ok <<< "$ans")
+    [[ -n $ok ]] || continue
+    outbox_latest | awk -F'\t' -v c="$c" '$2 == "credited" && $8 == c { print $5 "\t" $3 "\t" $4 "\t" $5 " " $6 " " $7 }' |
+      while IFS=$'\t' read -r seq cl key rest; do
+        grep -qxF -- "$c $seq" <<< "$ok" || continue
+        printf '%s\n' "$rest" | outbox_put settled "$cl" "$key" "$c"
+      done
   done < <(outbox_latest | awk -F'\t' '$2 == "credited" && $8 ~ /^[0-9a-f]{40}$/ && !s[$8]++ { print $8 }')
   # 4. compacted: only the rows still open (offered, merged, credited) are kept
   {

@@ -16,7 +16,8 @@ State in the directory $PUB:
                    switchoff <answer> .github/publisher-lanes turned off on main first (a commit of its own), then <answer>
                    order              same-path order across lanes by filing time: rows (this one and others.json) filed
                                       earlier for one of its paths land first, and this row is returned; else it lands
-                   anything else      printed as it is (merged <sha> [<sha> ...], returned <reason>, timeout, garbage)
+                   anything else      printed as it is (merged <sha>; [site], round 12: merged <seq>=<sha>|<seq>=
+                                      returned:<reason> ...; returned <reason>, timeout, garbage)
   no_journal     (a file) a landing is NOT named in the publisher's journal (refs/heads/merger-writer-receipts)
   the store's record of landings (035 publisher_landings, round 6): every [batch]/[site] commit the stub landed
   (published.log) or answered "merged <commit>" for is confirmed, unless listed in unconfirmed (one commit per line:
@@ -120,6 +121,13 @@ def staged():
     return {l.strip() for l in read("unconfirmed").splitlines() if l.strip()}
 
 
+def merged(row, c):
+    """The wait's answer for a row the stub landed in c: [batch] "merged <c>"; a [site] set (round 12, 035 outcome()):
+    one "<seq>=<c>" token per receipt of the set."""
+    if row["lane"] != "site": return f"merged {c}"
+    return "merged " + " ".join(f"{r['seq']}={c}" for r in sorted(row["receipts"], key=lambda r: int(r["seq"])))
+
+
 def mark_returned(lane, key, head):
     rs = rows(); rs[f"{lane} {key} {head}"]["returned"] = True
     with open(path("rows.json"), "w", encoding="utf-8") as f: json.dump(rs, f)
@@ -164,15 +172,15 @@ def main():
         with open(path("answers"), "w", encoding="utf-8") as f: f.write("".join(l + "\n" for l in lines[1:]))
         row = rows().get(f"{lane} {key} {head}")
         if ans == "publish":
-            print("merged " + publish(row)); return
+            print(merged(row, publish(row))); return
         if ans == "publish elsewhere":   # (as the real publisher: built in a clone of its own, so the lane has none of it)
             mirror = path("elsewhere.git")
             if os.path.isdir(mirror): subprocess.run(["rm", "-rf", mirror], check=True)
             subprocess.run(["git", "clone", "-q", "--mirror", ORIGIN, mirror], check=True, capture_output=True)
             REPO[0] = mirror
-            print("merged " + publish(row)); return
+            print(merged(row, publish(row))); return
         if ans.startswith("aggregate"):
-            print("merged " + publish(row, ans.split()[1:])); return
+            print(merged(row, publish(row, ans.split()[1:]))); return
         if ans.startswith("intrude "):   # another writer's commit lands <path> first, then the row is checked as "check"
             _, p, content = ans.split(" ", 2)
             publish({"lane": "pr", "key": "intruder", "parents": [], "files": [{"path": p, "content": content}], "message": f"{p} (#99)"})
@@ -181,7 +189,7 @@ def main():
             base = main_now()
             bad = [f["path"] for f in row["files"] if on_main(base, f["path"])]
             if bad: mark_returned(lane, key, head); print(f"returned inputs: {bad[0]} is on main")
-            else: print("merged " + publish(row))
+            else: print(merged(row, publish(row)))
             return
         if ans == "order":
             others = json.loads(read("others.json", "[]"))
@@ -194,7 +202,7 @@ def main():
                 mark_returned(lane, key, head)
                 print(f"returned filed later than {earlier[0]['lane']} {earlier[0]['key']} on {sorted(mine & {f['path'] for f in earlier[0]['files']})[0]}")
                 return
-            print("merged " + publish(row))
+            print(merged(row, publish(row)))
             later = [o for o in others if mine & {f["path"] for f in o["files"]} and not o.get("done")]
             for o in later: o["done"] = "returned"
             with open(path("others.json"), "w", encoding="utf-8") as f: json.dump(others, f)
@@ -204,10 +212,12 @@ def main():
             publish({"lane": "pr", "key": "switch", "parents": [], "message": "lanes off (#98)",
                      "files": [{"path": ".github/publisher-lanes", "content": "off 4102444800\n"}]})
             if ans == "publish":   # (a row still queued lands after the switch went off: the publisher's all the same)
-                print("merged " + publish(row)); return
+                print(merged(row, publish(row))); return
         if ans.startswith("returned"): mark_returned(lane, key, head)
-        if ans.startswith("merged "):   # (a [site] set: every commit that landed one of its files)
-            for c in ans.split()[1:]: append("answered.log", c)
+        if ans.startswith("merged "):   # (a [site] set: every commit that landed one of its receipts, "<seq>=<commit>")
+            for c in ans.split()[1:]:
+                c = c.split("=", 1)[-1]
+                if len(c) == 40: append("answered.log", c)
         if not ans:   # (the real wait blocks up to its timeout: a second here)
             import time; time.sleep(min(float(_t), 1.0))
         print(ans or "timeout")
@@ -239,24 +249,27 @@ def main():
         return
     if cmd == "finalize-items" and os.path.exists(path("finalize_fail")):
         sys.exit("publisher stub: the store cannot be reached")   # (a test's: finalize fails)
-    if cmd in ("settle-items", "finalize-items"):   # (the files the lane credited: "<lane> <commit> <path>" per file, as
-        # the real CLI takes; finalize-items: their credit recorded at the site too, finals.log)
+    if cmd in ("settle-items", "finalize-items"):   # (the files the lane credited: "<commit> <key> <path>" per file, as
+        # the real CLI takes (round 12: key the [batch] PR, the [site] receipt number); finalize-items: their credit
+        # recorded at the site too, finals.log). settles.log / finals.log: "<lane> <commit> <path>" per file
         final = cmd == "finalize-items"
-        lane, commit, *paths = a
-        pairs = [line.split() for line in sys.stdin.read().splitlines() if line.strip()] if commit == "-" and not paths \
-            else [[commit, p] for p in paths]
+        lane, commit, *rest = a
+        triples = [line.split() for line in sys.stdin.read().splitlines() if line.strip()] if commit == "-" and not rest \
+            else [[commit, rest[0], p] for p in rest[1:]]
+        if any(len(t) != 3 or not t[1].isdigit() for t in triples):
+            sys.exit("publisher stub: settle-items takes <commit> <key> <path> (round 12)")
         # (as settle_lane_items: a commit the store holds no confirmed credit for answers none, and nothing is settled)
         ok, answers = confirmed(), {}
-        for c, p in pairs:
+        for c, k, p in triples:
             if c in ok:
                 append("finals.log" if final else "settles.log", f"{lane} {c} {p}")
-                answers[c] = "final" if final else "settled"
+                answers[(c, k)] = "final" if final else "settled"
             else:
-                answers.setdefault(c, "none")
-        if commit == "-" and not paths:
-            for c in dict.fromkeys(c for c, _ in pairs): print(c, answers[c])
+                answers.setdefault((c, k), "none")
+        if commit == "-" and not rest:
+            for c, k in dict.fromkeys((c, k) for c, k, _ in triples): print(c, k, answers[(c, k)])
         else:
-            print(answers.get(commit, "none"))
+            print(answers.get((commit, rest[0]), "none"))
         return
     sys.exit(f"publisher stub: unknown command {cmd}")
 

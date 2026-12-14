@@ -401,13 +401,13 @@ case "${1:-}" in
     while read -r c n; do
       [[ $n =~ ^[1-9][0-9]*$ ]] && grep -qE "[[:space:]]refs/tags/batch-credit/paid/$n\$" <<< "$markers" || continue
       [[ ${PUB_LANDING[$c]:-1} == 0 ]] || continue
-      git -C "$WS" diff --name-only --no-renames "$c^1" "$c" | sed "s/^/$c /"
+      git -C "$WS" diff --name-only --no-renames "$c^1" "$c" | sed "s/^/$c $n /"   # (round 12: by the batch's row, its PR)
     done < "$BC.sweep-batches" > "$BC.sweep-settle"
     if [[ -s $BC.sweep-settle ]]; then
       ans=$(lane_cli settle-items batch - < "$BC.sweep-settle" 2>/dev/null) || ans=""
       ok=$(settle_answers_ok <<< "$ans")
-      for c in $(cut -d' ' -f1 "$BC.sweep-settle" | sort -u); do
-        grep -qxF "$c" <<< "$ok" || echo "the store's credit of the paid batch landed in ${c:0:12} is not settled (not reachable, or not confirmed yet): the next sweep" >&2
+      for c in $(cut -d' ' -f1,2 "$BC.sweep-settle" | sort -u | tr ' ' ':'); do
+        grep -qxF "${c/:/ }" <<< "$ok" || echo "the store's credit of the paid batch landed in ${c:0:12} is not settled (not reachable, or not confirmed yet): the next sweep" >&2
       done
     fi
     rm -f "$BC.sweep-settle" "$BC.sweep-batches"
@@ -1100,7 +1100,7 @@ if [[ -n $MERGED ]]; then
         case ${CREDIT[$i]:-} in ok|"credited at merge") settled+=("${PATHS[$i]}") ;; esac
       done
       if (( ${#settled[@]} )); then
-        ans=$(for sp in "${settled[@]}"; do printf '%s %s\n' "$MERGED" "$sp"; done | lane_cli settle-items batch - 2>/dev/null) || ans=""
+        ans=$(for sp in "${settled[@]}"; do printf '%s %s %s\n' "$MERGED" "$PR" "$sp"; done | lane_cli settle-items batch - 2>/dev/null) || ans=""
         [[ -n $(settle_answers_ok <<< "$ans") ]] ||
           log "#$PR: the store's credit of its files is not settled (not reachable, or the landing not confirmed yet): the sweep settles it"
       fi

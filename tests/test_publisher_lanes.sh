@@ -51,6 +51,12 @@ for d in full closed retry; do [[ $(ow "$d" "") == "refused $d" ]] || fail "offe
 [[ $(ow conflict "merged $M"$'\n') == "merged $M" ]] || fail "conflict: the stored row is waited for"
 [[ $(ow merged "merged $M"$'\n') == "merged $M" ]] || fail "decided already: its commit read by wait"
 [[ $(ow acknowledged $'merged nonsense\n'"merged $M"$'\n') == "merged $M" ]] || fail "a merged line without a commit id is not believed"
+# Round 12: a [site] set's answer is per receipt ("<seq>=<commit>" or "<seq>=returned:<reason>"), one landed at least;
+# a19d591's "merged <c1> [<c2> ...]" (no receipt named) is not believed for [site] any more
+osw() { : > "$fx/calls"; printf '%s\n' acknowledged > "$fx/offer"; printf '%s' "$1" > "$fx/waits"; lane_offer_wait site c1 "$(printf 'a%.0s' {1..40})" 2026-12-01T00:00:00Z "$fx/req.json" "${2:-30}"; }
+[[ $(osw "merged 11=$M 12=returned:path-on-main"$'\n') == "merged 11=$M 12=returned:path-on-main" ]] || fail "site: per receipt"
+[[ $(osw "merged $M"$'\n'"merged 11=$M"$'\n') == "merged 11=$M" ]] || fail "site: a bare commit list believed"
+[[ $(osw "merged 11=returned:lint"$'\n' 2) == timeout ]] || fail "site: merged with nothing landed believed"
 
 # --- the publisher's aggregated [site] subject ---------------------------------------------------------------------------
 [[ $(site_subject_claims '[site] 3 files (claim c12)') == c12 ]] || fail "one claim"
@@ -83,7 +89,7 @@ queue_api() {
 }
 : > "$fx/gone"; : > "$fx/sitelog"
 # c1's row merged in the store, c2's not decided yet; the first report's reply is lost
-printf '%s\n' "merged $M" timeout > "$fx/waits"; echo lost > "$fx/site"
+printf '%s\n' "merged 11=$M 12=$M" timeout > "$fx/waits"; echo lost > "$fx/site"
 outbox_replay 1
 [[ $(outbox_latest | awk -F'\t' '$3 == "c1" { print $2 }' | sort -u) == merged ]] || fail "replay 1: c1 merged, not yet acknowledged: $(outbox_latest)"
 [[ $(outbox_latest | awk -F'\t' '$3 == "c2" { print $2 }') == offered ]] || fail "replay 1: c2 still offered"
@@ -105,7 +111,7 @@ printf '%s\n' "21 $E1 statements/a.lean" | outbox_put offered c3 "$K1" -
 printf '%s\n' "21 $E1 statements/a.lean" | outbox_put offered c3 "$K1" -
 printf '%s\n' "22 $E2 proofs/a.lean" | outbox_put merged c3 "$K1" "$M"
 [[ $(outbox_latest | wc -l) == 2 ]] || fail "one row per (claim, seq, entry): $(outbox_latest)"
-echo 22 > "$fx/gone"; printf '%s\n' "merged $M" > "$fx/waits"; : > "$fx/site"; : > "$fx/sitelog"; : > "$fx/calls"
+echo 22 > "$fx/gone"; printf '%s\n' "merged 21=$M 22=$M" > "$fx/waits"; : > "$fx/site"; : > "$fx/sitelog"; : > "$fx/calls"
 outbox_replay 1
 [[ $(grep -c '^wait site c3 ' "$fx/calls") == 1 ]] || fail "one wait per (claim, key): $(cat "$fx/calls")"
 [[ $(outbox_latest | wc -l) == 0 && $(grep -c . "$fx/sitelog") == 1 ]] || fail "handed / reported: $(outbox_latest) / $(cat "$fx/sitelog")"
@@ -116,6 +122,20 @@ printf '%s\n' "31 $E3 proofs/c.lean" | outbox_put offered c4 "$K2" -
 [[ $(outbox_latest | awk -F'\t' '{ print $2 }') == offered ]] || fail "undecided: kept"
 sed -i "s/^[0-9]*\t/1\t/" "$SITE_OUTBOX"; outbox_replay 1
 [[ ! -s $SITE_OUTBOX ]] || fail "expired: $(cat "$SITE_OUTBOX")"
+# Round 12: the replay believes each receipt's own decision, and only in a commit that is its landing (its Receipt: line,
+# the file there, changed against the first parent). a19d591 took every offered receipt of the set as landed in any
+# commit of the answer whose message named it and whose tree held the path: a receipt returned while a sibling landed,
+# or one whose bytes an earlier commit brought, was reported landed.
+git -C "$WS" commit -q --allow-empty -m "[site] 1 files (claim c7)"$'\n\n'"Receipt: 72 proofs/a.lean h $E2"$'\n'"Receipt: 71 statements/a.lean h $E1"
+M2=$(git -C "$WS" rev-parse HEAD)   # (names 71 and 72, changes neither file: both came with $M)
+rm -f "$SITE_OUTBOX"; : > "$fx/site"; : > "$fx/sitelog"; : > "$fx/gone"
+printf '%s\n' "11 $E1 statements/a.lean" "12 $E2 proofs/a.lean" "13 $E3 proofs/b.lean" | outbox_put offered c1 "$K1" -
+printf '%s\n' "71 $E1 statements/a.lean" "72 $E2 proofs/a.lean" | outbox_put offered c7 "$K2" -
+printf '%s\n' "merged 11=$M 12=returned:path-on-main 13=$M" "merged 71=$M2 72=$M2" > "$fx/waits"
+outbox_replay 1
+[[ $(jq -c '[.claim, .results]' "$fx/sitelog") == "[\"c1\",[{\"seq\":11,\"outcome\":\"landed\",\"sha\":\"$M\"}]]" ]] ||
+  fail "replay per receipt: only 11 reported landed: $(cat "$fx/sitelog")"
+[[ ! -s $SITE_OUTBOX ]] || fail "replay per receipt: $(cat "$SITE_OUTBOX")"
 
 # tools/site_split.sh's release reads the claims a landing names on main: the publisher's aggregated
 # "[site] N files (claims c1 c2 ...)" names each of its claims, as "(claim c...)" names its one.
@@ -165,10 +185,10 @@ w=$(awk '$1 == "wait" { print $5 }' "$fx/calls" | head -1)
 # Round 4: every wait of a lane goes through lane_wait (sliced, believed only with a commit id): the pending row's
 # recovery in tools/site_batch.sh asked `wait` for its whole budget at once (SITE_LANE_WAIT may exceed the CLI's 3600 s,
 # which the CLI refuses, so the row was read as undecided) and took any "merged ..." line.
-: > "$fx/calls"; printf 'merged nonsense\nmerged %s\n' "$M" > "$fx/waits"
+: > "$fx/calls"; printf 'merged nonsense\nmerged 11=%s\n' "$M" > "$fx/waits"
 r=$(LANE_WAIT_SLICE=99999 lane_wait site c1 "$(printf 'a%.0s' {1..40})" 5000)
 w=$(awk '$1 == "wait" { print $5 }' "$fx/calls" | head -1)
-[[ $r == "merged $M" && $w =~ ^[0-9]+$ ]] && (( w <= 3600 )) || fail "lane_wait: one wait of ${w}s ($r)"
+[[ $r == "merged 11=$M" && $w =~ ^[0-9]+$ ]] && (( w <= 3600 )) || fail "lane_wait: one wait of ${w}s ($r)"
 for f in site_batch.sh batch_pr.sh batch_lib.sh; do
   n=$(grep -c 'lane_cli wait' "$here/tools/$f")
   [[ $f == batch_lib.sh && $n == 1 || $f != batch_lib.sh && $n == 0 ]] || fail "$f: a wait outside lane_wait ($n)"
@@ -264,8 +284,10 @@ pl_reset; touch "$fx/store-down"
 ( export PUBLISHER_CLI="bash $fx/store.sh"; publisher_landings_load "$C1" "$C3" "$C5"; a=$?; b=$(pl "$C1"); rm -f "$fx/store-down"; echo "$a $b $(pl "$C5") $(pl "$C1") $(pl "$C3") $(pl "$C6")" ) > "$fx/pl.out"
 [[ $(cat "$fx/pl.out") == "2 2 1 0 1 2" ]] || fail "the store down: $(cat "$fx/pl.out")"
 pl_reset
-# settle_answers_ok: settled and partial settle the named files; none (the landing not confirmed yet) does not
-[[ $(printf '%s settled\n%s none\n%s partial\n' "$C1" "$C2" "$C3" | settle_answers_ok | tr '\n' ' ') == "$C1 $C3 " ]] || fail "settle_answers_ok"
+# settle_answers_ok: settled and partial settle the named files of that row (round 12: "<commit> <key> <answer>", per
+# row); none (the landing not confirmed yet, or a file not that row's) does not
+[[ $(printf '%s 1 settled\n%s 2 none\n%s 3 partial\n%s 4 settled\n' "$C1" "$C2" "$C3" "$C1" | settle_answers_ok | tr '\n' ' ') == "$C1 1 $C3 3 $C1 4 " ]] || fail "settle_answers_ok"
+[[ $(printf '%s 1 final\n%s 2 none\n' "$C1" "$C1" | final_answers_ok | tr '\n' ' ') == "$C1 1 " ]] || fail "final_answers_ok"
 # (no sweep reads GitHub for it any more, nor decides by the switch)
 ! grep -q 'merger-writer-receipts\|publisher_journal\|PUBLISHER_JOURNAL' "$here/tools/batch_lib.sh" "$here/tools/batch_pr.sh" "$here/tools/site_batch.sh" ||
   fail "a sweep still reads the publisher's journal"
@@ -276,7 +298,7 @@ pl_reset
 {
   echo '#!/usr/bin/env bash'
   echo '[[ $1 == settle-items ]] || exit 3'
-  echo "while read -r c p; do echo \"\$c \$(cat '$fx/settle-answer')\"; done | sort -u"
+  echo "while read -r c k p; do echo \"\$c \$k \$(cat '$fx/settle-answer')\"; done | sort -u"
 } > "$fx/settle.sh"
 chmod +x "$fx/settle.sh"
 rm -f "$SITE_OUTBOX"; : > "$fx/site"

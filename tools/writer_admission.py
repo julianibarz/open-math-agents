@@ -6,15 +6,17 @@ Migration 035 (supabase/pending-review/035_publisher.sql) adds the publication l
       prints acknowledged|merged|conflict|full|closed|retry (or shadow with --shadow). A [site] request (ref_key the
       claim, head the lane's key for the receipt set) is stored as one row per receipt file (035 offer_site, round 11)
   wait <lane> <ref_key> <head> <timeout_s>
-      prints "merged <commit>" ([site]: "merged <commit> [<commit>...]", every commit a file of the set landed in),
-      "returned <reason>" or "timeout"
+      prints "merged <commit>" ([site], round 12: "merged <seq>=<commit>|<seq>=returned:<reason> ...", one token per
+      receipt of the set, when one of them landed), "returned <reason>" or "timeout"
   settle batch <ref_key> <head>
       the whole row at once (claim_credit_lane, acknowledge_credit); prints settled or none. The lanes use settle-items.
-  settle-items <lane> <commit> <path>... | settle-items <lane> -
-      a batch or site lane has credited these landed files (by the commit they landed in, and their paths; with -, one
-      "<commit> <path>" per line on stdin): the store's credit of each row is acknowledged once every one of its files
-      is settled (settle_lane_items). Prints settled, partial or none (per commit with -: "<commit> <answer>")
-  finalize-items <lane> <commit> <path>... | finalize-items <lane> -
+  settle-items <lane> <commit> <key> <path>... | settle-items <lane> -
+      a batch or site lane has credited these landed files (by the row's key: the [batch] pull request, the [site]
+      receipt number; the commit they landed in; their paths; with -, one "<commit> <key> <path>" per line on stdin):
+      the store's credit of each row is acknowledged once every one of its files is settled (settle_lane_items, round
+      12: all-or-nothing, never another row's file). Prints settled, partial or none (with -: "<commit> <key> <answer>"
+      per (commit, key))
+  finalize-items <lane> <commit> <key> <path>... | finalize-items <lane> -
       as settle-items, once the lane has also recorded these files' credit at the site (D1; round 8,
       finalize_lane_items, which the 035 rollback requires of every batch and site credit). Prints final, partial or none
   publisher-landings
@@ -388,8 +390,10 @@ def landing_fields(lane, ref_key, request):
 
 # "returned <reason>", or "returned <reason> <path>" when the reason is about one file of the row (035 return_lane).
 RETURNED = re.compile(r"returned [a-z][a-z0-9-]{0,39}(?: (?:proofs|statements|reductions)/[A-Za-z0-9_.'-]+\.lean)?")
-# A [site] set (round 11): every commit one of its rows landed in, in landing order.
-MERGED = re.compile(r'merged [0-9a-f]{40}(?: [0-9a-f]{40}){0,999}')
+# A [site] set (round 12): one token per receipt of the set, "<seq>=<commit>" (its own row landed there) or
+# "<seq>=returned:<reason>" (its row was returned); at least one landed.
+SITE_TOKEN = r'[0-9]{1,18}=(?:[0-9a-f]{40}|returned:[a-z][a-z0-9-]{0,39})'
+MERGED = re.compile(rf'merged {SITE_TOKEN}(?: {SITE_TOKEN}){{0,9999}}')
 MERGED_ONE = re.compile(r'merged [0-9a-f]{40}')
 
 
@@ -429,16 +433,23 @@ def settle(lane, ref_key, head):
     return 'settled' if answer == '1' else 'none'
 
 
-def settle_items(lane, commit, paths, final=False):
-    """The lane credited these files of its row(s) landed in `commit`: settle exactly those (settle_lane_items). final:
-    the lane has recorded their credit at the site (D1) too (round 8, finalize_lane_items: the rollback requires it)."""
-    if (lane not in ('batch', 'site') or not OID.fullmatch(commit) or not 1 <= len(paths) <= 10000
+# The row a lane settles (round 12): a [batch] row's pull request, a [site] row's receipt number.
+LANE_KEY = {'batch': re.compile(r'[1-9][0-9]{0,17}'), 'site': re.compile(r'[0-9]{1,18}')}
+
+
+def settle_items(lane, commit, key, paths, final=False):
+    """The lane credited these files of its row `key` landed in `commit`: settle exactly those (settle_lane_items).
+    final: the lane has recorded their credit at the site (D1) too (round 8, finalize_lane_items: the rollback requires
+    it). Round 12: by the row's key too, all-or-nothing (none unless every path is a file of that row there)."""
+    if (lane not in ('batch', 'site') or not OID.fullmatch(commit) or not isinstance(key, str)
+            or not LANE_KEY[lane].fullmatch(key) or not 1 <= len(paths) <= 10000
             or not all(isinstance(path, str) and PATH.fullmatch(path) for path in paths)):
         raise ValueError('invalid settle')
     items = ','.join(literal(path) for path in sorted(set(paths)))
     function = 'finalize_lane_items' if final else 'settle_lane_items'
     answer = store('SET synchronous_commit = on;\n'
-                   f"SELECT merger_handoff.{function}({literal(lane)}, {literal(commit)}, ARRAY[{items}]::text[]);")
+                   f"SELECT merger_handoff.{function}({literal(lane)}, {literal(key)}, {literal(commit)}, "
+                   f"ARRAY[{items}]::text[]);")
     if answer not in (('final', 'partial', 'none') if final else ('settled', 'partial', 'none')):
         raise RuntimeError('invalid durable credit answer')
     return answer
@@ -641,18 +652,19 @@ def main(args):
         return
     if action in ('settle-items', 'finalize-items'):
         final = action == 'finalize-items'
-        lane, commit, *paths = arguments
-        if commit == '-' and not paths:
+        lane, commit, *rest = arguments
+        if commit == '-' and not rest:
             landed = {}
             for line in sys.stdin.read().splitlines():
                 if line.strip():
-                    merge, path = line.split()
-                    landed.setdefault(merge, []).append(path)
+                    merge, key, path = line.split()
+                    landed.setdefault((merge, key), []).append(path)
             with persistent():
-                for merge, items in landed.items():
-                    print(merge, settle_items(lane, merge, items, final))
+                for (merge, key), items in landed.items():
+                    print(merge, key, settle_items(lane, merge, key, items, final))
             return
-        print(settle_items(lane, commit, paths, final))
+        key, *paths = rest
+        print(settle_items(lane, commit, key, paths, final))
         return
     if action == 'publisher-landings' and not arguments:
         version, found = publisher_landings([line.strip() for line in sys.stdin.read().splitlines() if line.strip()])

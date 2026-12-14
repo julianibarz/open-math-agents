@@ -42,16 +42,19 @@ apply 035_publisher.sql
 can 'jsonb, integer, boolean'
 # Round 11: a [site] row is one receipt file and every file of a row is filed at the row's time. A store of an earlier
 # 035 revision (its split holds: review.split_until, review_file.held / given_back, crossed(), split_crossed(),
-# release_held(), reserves()) loses them on upgrade; schema_version is ('035', 11).
+# release_held(), reserves()) loses them on upgrade. Round 12: so does revision 11's settle_lane_items /
+# finalize_lane_items(lane, commit, paths) (matched by commit and path only); schema_version is ('035', 12).
 q -c "alter table merger_handoff.review add column split_until timestamptz;
       alter table merger_handoff.review_file add column held boolean not null default false,
                                              add column given_back boolean not null default false;
       create function merger_handoff.crossed() returns table (id bigint, path text) language sql as 'select 1::bigint, null::text';
       create function merger_handoff.release_held(text, text) returns integer language sql as 'select 0';
+      create function merger_handoff.settle_lane_items(text, merger_handoff.oid, text[]) returns text language sql as 'select ''settled''';
+      create function merger_handoff.finalize_lane_items(text, merger_handoff.oid, text[]) returns text language sql as 'select ''final''';
       update merger_handoff.schema_version set revision = 10" >/dev/null
 apply 035_publisher.sql
 [[ $(shape) == "$once" ]] || { echo "FAIL: an earlier revision's split holds survive the upgrade" >&2; exit 1; }
-[[ $(q -c "select revision from merger_handoff.schema_version where migration = '035'") == 11 ]]
+[[ $(q -c "select revision from merger_handoff.schema_version where migration = '035'") == 12 ]]
 q -c "select merger_handoff.admission(now() + interval '1 minute')" >/dev/null
 two="jsonb_build_array(jsonb_build_object('path', 'proofs/u.lean', 'blob', '$head', 'mode', 'new'),
                        jsonb_build_object('path', 'proofs/v.lean', 'blob', '$head', 'mode', 'new'))"
@@ -136,11 +139,15 @@ q -c "update merger_handoff.review set disposition = 'merged' where lane = 'site
 q -c "update merger_handoff.review set decided_at = now() - interval '73 hours' where lane in ('batch', 'site')" >/dev/null
 q -c "insert into merger_handoff.credit (review_id, merge) select id, '$smerge' from merger_handoff.review where ref_key = 'c2:1';
       insert into merger_handoff.credit (review_id, merge) select id, '$bmerge' from merger_handoff.review where lane = 'batch' and ref_key = '5'" >/dev/null
-[[ $(q -c "select merger_handoff.settle_lane_items('site', '$smerge', array['proofs/c.lean'])") == settled ]]
-[[ $(q -c "select merger_handoff.settle_lane_items('batch', '$bmerge', array['proofs/b.lean'])") == settled ]]
+# (round 12: by the row's key too, the [site] receipt number, the [batch] pull request)
+[[ $(q -c "select merger_handoff.settle_lane_items('site', '2', '$smerge', array['proofs/c.lean'])") == none ]]
+[[ $(q -c "select merger_handoff.settle_lane_items('site', '1', '$smerge', array['proofs/c.lean'])") == settled ]]
+[[ $(q -c "select merger_handoff.settle_lane_items('batch', '5', '$bmerge', array['proofs/b.lean'])") == settled ]]
 refused
-[[ $(q -c "select merger_handoff.finalize_lane_items('site', '$bmerge', array['proofs/c.lean'])") == none ]]
-[[ $(q -c "select merger_handoff.finalize_lane_items('site', '$smerge', array['proofs/c.lean'])") == final ]]
+[[ $(q -c "select merger_handoff.finalize_lane_items('site', '1', '$bmerge', array['proofs/c.lean'])") == none ]]
+[[ $(q -c "select merger_handoff.finalize_lane_items('site', '3', '$smerge', array['proofs/c.lean'])") == none ]]
+refused
+[[ $(q -c "select merger_handoff.finalize_lane_items('site', '1', '$smerge', array['proofs/c.lean'])") == final ]]
 # Older than 72 h, settled and final: the rollback deletes the batch and site rows themselves.
 apply 035_publisher_rollback.sql
 apply 035_publisher_rollback.sql

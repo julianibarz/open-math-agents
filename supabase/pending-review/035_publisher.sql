@@ -52,6 +52,9 @@
 --   key to them and outcome() answers the set), and every file of a row is filed at the row's time. Waits between rows
 --   then always go to a row of lower rank: no cycle, nothing to split, no hold to release. The staged-admission guard
 --   compares the whole rank (filing_at, seq, id). schema_version ('035', 11).
+-- * Round 12: outcome() answers a [site] set per receipt ("merged <seq>=<commit>|<seq>=returned:<reason> ..."), and
+--   settle_lane_items / finalize_lane_items(lane, key, commit, paths) match the row's key (the [batch] pull request, the
+--   [site] receipt number) as well as the commit and the paths, all-or-nothing. schema_version ('035', 12).
 -- * Round 7 (phaseb-integrated): eligible() (frontier, frontier_by_lane, pending, both stage()): deadlock-free when
 --   per-file filing orders of multi-file rows cross; schema_version ('035', 7) names this schema for the lanes.
 -- * Round 6 (phaseb-integrated): publisher_landings(commits): which commits are the sole publisher's batch/site
@@ -562,9 +565,12 @@ create or replace function merger_handoff.review_state(
 $$;
 
 -- For `writer_admission.py wait`. Round 11: a [site] receipt set (offer_site) is answered from its rows: pending while
--- any is undecided; else merged with every commit one of them landed in (in landing order: "merged <c1> [<c2> ...]";
--- the lane checks each of its files in them); else returned, with the reason of the earliest-filed row (a reason of its
--- own before a prerequisite-* one, which follows from another's).
+-- any is undecided; else, when one of them landed, "merged" and one token per receipt of the set, ordered by receipt
+-- number (round 12): "<seq>=<commit>" (that receipt's own row landed in <commit>) or "<seq>=returned:<reason>" (its row
+-- was returned, the reason's first word). a19d591 answered "merged <c1> [<c2> ...]" for the whole set when ANY row had
+-- landed, so a lane took a returned sibling as landed wherever a commit held the same bytes at its path. When none
+-- landed: returned, with the reason of the earliest-filed row (a reason of its own before a prerequisite-* one, which
+-- follows from another's).
 create or replace function merger_handoff.outcome(lane_name text, key text, revision merger_handoff.oid)
 returns text language sql stable set search_path = merger_handoff, pg_catalog as $$
     select case when lane_name = 'site' and exists (
@@ -572,11 +578,13 @@ returns text language sql stable set search_path = merger_handoff, pg_catalog as
         select case
             when bool_or(r.disposition is null) then 'pending'
             when bool_or(r.disposition = 'merged') then 'merged ' || (
-                select string_agg(m.merge, ' ' order by m.at, m.merge) from (
-                    select coalesce(c.merge::text, 'unknown') merge, min(coalesce(c.created_at, v.decided_at)) at
-                    from site_offer t join review v on v.id = t.review_id and v.disposition = 'merged'
-                    left join credit c on c.review_id = v.id
-                    where t.claim = key and t.offer_key = revision group by 1) m)
+                select string_agg(split_part(v.ref_key, ':', 2) || '=' || case
+                        when v.disposition = 'merged' then coalesce(c.merge::text, 'unknown')
+                        else 'returned:' || split_part(coalesce(v.returned_reason, v.disposition), ' ', 1) end,
+                    ' ' order by split_part(v.ref_key, ':', 2)::numeric, v.id)
+                from site_offer t join review v on v.id = t.review_id
+                left join credit c on c.review_id = v.id
+                where t.claim = key and t.offer_key = revision)
             else 'returned ' || (
                 select coalesce(v.returned_reason, v.disposition)
                 from site_offer t join review v on v.id = t.review_id
@@ -793,21 +801,45 @@ returns setof merger_handoff.review language sql stable set search_path = merger
     order by r.filing_at, r.id;
 $$;
 
--- A batch or site lane settles the store's credit of the files it has actually credited, by the commit they landed in
--- and their paths (it knows both after a crash, a sweep or a claim that changed hands; never the whole row at once).
--- A row is acknowledged once every one of its files is settled. 'settled': every named file matched a landed row and
--- each such row is now acknowledged; 'partial': some of those rows still have files to settle; 'none': nothing matched.
-create or replace function merger_handoff.settle_lane_items(lane_name text, landed_in merger_handoff.oid, items text[])
+-- A batch or site lane settles the store's credit of the files it has actually credited, by the row they belong to (its
+-- key: a [batch] row's ref_key, the pull request; a [site] row's receipt number, the <seq> of its ref_key
+-- <claim>:<seq>), the commit they landed in and their paths (it knows all three after a crash, a sweep or a claim that
+-- changed hands; never the whole row at once). A row is acknowledged once every one of its files is settled.
+-- 'settled': every named file matched a landed file of that row and the row is now acknowledged; 'partial': every named
+-- file matched, the row still has files to settle; 'none': not every named file matched (nothing is settled then).
+-- Round 12: a19d591 matched (lane, commit, path) only, so a lane that took a returned receipt as landed settled (and
+-- finalized) ANOTHER claim's row landed at that path in that commit, and answered 'settled' when only some of the named
+-- files had matched.
+drop function if exists merger_handoff.settle_lane_items(text, merger_handoff.oid, text[]);
+drop function if exists merger_handoff.finalize_lane_items(text, merger_handoff.oid, text[]);
+create or replace function merger_handoff.lane_row_key(lane_name text, ref_key text)
+returns text language sql immutable set search_path = merger_handoff, pg_catalog as $$
+    select case when lane_name = 'site' then split_part(ref_key, ':', 2) else ref_key end;
+$$;
+create or replace function merger_handoff.settle_lane_items(lane_name text, key text, landed_in merger_handoff.oid,
+                                                            items text[])
 returns text language plpgsql set search_path = merger_handoff, pg_catalog as $$
 declare
-    matched integer;
+    row_ids bigint[];
     open_rows integer;
 begin
-    if lane_name is null or lane_name not in ('batch', 'site') or items is null then
+    if lane_name is null or lane_name not in ('batch', 'site') or key is null or key = '' or items is null
+       or cardinality(items) = 0 then
         raise exception 'invalid settle';
     end if;
     perform 1 from credit c join review r on r.id = c.review_id and r.lane = lane_name
-        where c.merge = landed_in for update of c;
+        where c.merge = landed_in and lane_row_key(lane_name, r.ref_key) = key for update of c;
+    -- (every named file must be a file of a row of that key landed in that commit; else nothing is settled)
+    if exists (select from unnest(items) p where not exists (
+                   select from credit c join review r on r.id = c.review_id and r.lane = lane_name
+                   join review_file f on f.review_id = r.id and f.path = p
+                   where c.merge = landed_in and lane_row_key(lane_name, r.ref_key) = key)) then
+        return 'none';
+    end if;
+    select array_agg(distinct c.review_id) into row_ids
+    from credit c join review r on r.id = c.review_id and r.lane = lane_name
+    join review_file f on f.review_id = r.id and f.path = any(items)
+    where c.merge = landed_in and lane_row_key(lane_name, r.ref_key) = key;
     update credit c set settled_paths = array(select distinct p from unnest(c.settled_paths || t.paths) p order by 1),
         -- ([batch]: the lane settles a file only once its credit is recorded at the site (tools/batch_pr.sh: CREDIT ok or
         -- "credited at merge", the paid marker), so its settle is final too. [site] settles first, then records the
@@ -816,59 +848,54 @@ begin
                            then array(select distinct p from unnest(c.final_paths || t.paths) p order by 1)
                            else c.final_paths end
     from (select f.review_id, array_agg(f.path) paths
-          from review_file f join review r on r.id = f.review_id and r.lane = lane_name
-          join credit k on k.review_id = r.id and k.merge = landed_in
-          where f.path = any(items) group by f.review_id) t
+          from review_file f where f.review_id = any(row_ids) and f.path = any(items) group by f.review_id) t
     where c.review_id = t.review_id and c.acknowledged_at is null;
-    select count(distinct c.review_id) into matched
-    from credit c join review r on r.id = c.review_id and r.lane = lane_name
-    join review_file f on f.review_id = r.id and f.path = any(items)
-    where c.merge = landed_in;
     update credit c set acknowledged_at = clock_timestamp(), claim = null
-    from review r
-    where r.id = c.review_id and r.lane = lane_name and c.merge = landed_in and c.acknowledged_at is null
+    where c.review_id = any(row_ids) and c.acknowledged_at is null
       and not exists (select from review_file f where f.review_id = c.review_id and f.path <> all(c.settled_paths));
-    select count(distinct c.review_id) into open_rows
-    from credit c join review r on r.id = c.review_id and r.lane = lane_name
-    join review_file f on f.review_id = r.id and f.path = any(items)
-    where c.merge = landed_in and c.acknowledged_at is null;
-    return case when matched = 0 then 'none' when open_rows = 0 then 'settled' else 'partial' end;
+    select count(*) into open_rows from credit c where c.review_id = any(row_ids) and c.acknowledged_at is null;
+    return case when open_rows = 0 then 'settled' else 'partial' end;
 end;
 $$;
 
 -- Round 8: the lane has recorded these files' credit at the site (D1) too: a [site] run or sweep calls this after the
--- site's queue took the receipts' credit states (tools/site_batch.sh), with the commit they landed in and their paths, as
--- settle_lane_items. 'final': every matched row has every file final; 'partial': some still have files that are not;
--- 'none': nothing matched (unknown commit, or a row of the other lane). The 035 rollback refuses while a batch or site
--- credit is not acknowledged here AND final there: a receipt whose site credit is still owed after a rollback would be
--- postponed by every later sweep (a 028 store cannot name the publisher's landings), so a rollback must find none.
-create or replace function merger_handoff.finalize_lane_items(lane_name text, landed_in merger_handoff.oid, items text[])
+-- site's queue took the receipts' credit states (tools/site_batch.sh), with the row's key, the commit they landed in and
+-- their paths, as settle_lane_items. 'final': every named file matched and its row has every file final; 'partial':
+-- every named file matched, the row still has files that are not; 'none': not every named file matched (an unknown
+-- commit, another row's file, a row of the other lane: nothing is recorded then). The 035 rollback refuses while a batch
+-- or site credit is not acknowledged here AND final there: a receipt whose site credit is still owed after a rollback
+-- would be postponed by every later sweep (a 028 store cannot name the publisher's landings), so a rollback must find
+-- none.
+create or replace function merger_handoff.finalize_lane_items(lane_name text, key text, landed_in merger_handoff.oid,
+                                                              items text[])
 returns text language plpgsql set search_path = merger_handoff, pg_catalog as $$
 declare
-    matched integer;
+    row_ids bigint[];
     open_rows integer;
 begin
-    if lane_name is null or lane_name not in ('batch', 'site') or items is null then
+    if lane_name is null or lane_name not in ('batch', 'site') or key is null or key = '' or items is null
+       or cardinality(items) = 0 then
         raise exception 'invalid finalize';
     end if;
     perform 1 from credit c join review r on r.id = c.review_id and r.lane = lane_name
-        where c.merge = landed_in for update of c;
+        where c.merge = landed_in and lane_row_key(lane_name, r.ref_key) = key for update of c;
+    if exists (select from unnest(items) p where not exists (
+                   select from credit c join review r on r.id = c.review_id and r.lane = lane_name
+                   join review_file f on f.review_id = r.id and f.path = p
+                   where c.merge = landed_in and lane_row_key(lane_name, r.ref_key) = key)) then
+        return 'none';
+    end if;
+    select array_agg(distinct c.review_id) into row_ids
+    from credit c join review r on r.id = c.review_id and r.lane = lane_name
+    join review_file f on f.review_id = r.id and f.path = any(items)
+    where c.merge = landed_in and lane_row_key(lane_name, r.ref_key) = key;
     update credit c set final_paths = array(select distinct p from unnest(c.final_paths || t.paths) p order by 1)
     from (select f.review_id, array_agg(f.path) paths
-          from review_file f join review r on r.id = f.review_id and r.lane = lane_name
-          join credit k on k.review_id = r.id and k.merge = landed_in
-          where f.path = any(items) group by f.review_id) t
+          from review_file f where f.review_id = any(row_ids) and f.path = any(items) group by f.review_id) t
     where c.review_id = t.review_id;
-    select count(distinct c.review_id) into matched
-    from credit c join review r on r.id = c.review_id and r.lane = lane_name
-    join review_file f on f.review_id = r.id and f.path = any(items)
-    where c.merge = landed_in;
-    select count(distinct c.review_id) into open_rows
-    from credit c join review r on r.id = c.review_id and r.lane = lane_name
-    join review_file f on f.review_id = r.id and f.path = any(items)
-    where c.merge = landed_in
+    select count(*) into open_rows from credit c where c.review_id = any(row_ids)
       and exists (select from review_file g where g.review_id = c.review_id and g.path <> all(c.final_paths));
-    return case when matched = 0 then 'none' when open_rows = 0 then 'final' else 'partial' end;
+    return case when open_rows = 0 then 'final' else 'partial' end;
 end;
 $$;
 
@@ -982,12 +1009,14 @@ $$;
 -- Revision 10: review_file.seq / held / given_back, release_held(), cycle-only crossed() (holds never end by time).
 -- Revision 11: a [site] row is one receipt file (offer_site, site_offer, the set's outcome), one rank per row; crossed(),
 -- split_crossed(), release_held() and the split holds are gone (no cycle can form); the staged-admission guard compares
--- the whole rank.
+-- the whole rank. Revision 12: outcome() answers a [site] set per receipt; settle_lane_items() / finalize_lane_items()
+-- take the row's key (the [batch] pull request, the [site] receipt number) and answer settled only when every named
+-- file matched.
 create table if not exists merger_handoff.schema_version (
     migration text primary key check (migration ~ '^[0-9]{3}$'),
     revision integer not null check (revision >= 1)
 );
-insert into merger_handoff.schema_version (migration, revision) values ('035', 11)
+insert into merger_handoff.schema_version (migration, revision) values ('035', 12)
     on conflict (migration) do update set revision = greatest(merger_handoff.schema_version.revision, excluded.revision);
 
 revoke all on all tables in schema merger_handoff from public;

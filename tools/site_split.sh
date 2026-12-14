@@ -289,7 +289,9 @@ split_verified_landings() {
     [[ $x == 1 ]] || continue
     while read -r s p; do
       [[ -n ${DP[$s]:-} && ${DP[$s]} == "$p" && ${DC[$s]} == *" $cl "* ]] || continue
-      [[ $(git -C "$BC/rel.git" rev-parse -q --verify "$h:$p" 2> /dev/null) == "${DB[$s]}" ]] && printf '%s %s\n' "$s" "$h"
+      # (round 12: that version there, and changed by this commit against its first parent: its landing)
+      [[ $(git -C "$BC/rel.git" rev-parse -q --verify "$h:$p" 2> /dev/null) == "${DB[$s]}" &&
+         $(git -C "$BC/rel.git" rev-parse -q --verify "$h^1:$p" 2> /dev/null) != "${DB[$s]}" ]] && printf '%s %s\n' "$s" "$h"
     done < <(git -C "$BC/rel.git" log -1 --format=%B "$h" 2> /dev/null | awk '$1 == "Receipt:" && $2 ~ /^[0-9]+$/ && length($2) <= 12 && NF >= 3 { print $2, $3 }')
   done < "$BC/rel.commits"
   return 0
@@ -672,13 +674,16 @@ split_batches() {
 # split_landed_here <index> (land, a file the claim still holds): 0 when this claim's own landing of it is on main (a
 # land job that pushed and then could not report: its rerun), LANDED_AT set to it. Only a "[site] N files (claim
 # <this claim>)" (or the publisher's "(claims ... <this claim> ...)") commit on main's first-parent line since START, with one parent, authored and committed by the job's
-# identity, whose Receipt: line names this receipt at its path, and that holds the claim's blob there
+# identity, whose Receipt: line names this receipt at its path, and that holds the claim's blob there, changed against
+# its first parent
 split_landed_here() {
   local i=$1 c
   while read -r c; do
     [[ $c =~ ^[0-9a-f]{40}$ ]] || continue
     "${G[@]}" log -1 --format=%B "$c" 2> /dev/null | awk -v s="${SEQ[$i]}" -v p="${PATHS[$i]}" '$1 == "Receipt:" && $2 == s && $3 == p { f = 1 } END { exit !f }' || continue
     [[ $("${G[@]}" rev-parse -q --verify "$c:${PATHS[$i]}" 2> /dev/null) == "${BLOB[$i]}" ]] || continue
+    # (round 12: and changed by that commit against its first parent: its landing, not a commit that still holds it)
+    [[ $("${G[@]}" rev-parse -q --verify "$c^1:${PATHS[$i]}" 2> /dev/null) != "${BLOB[$i]}" ]] || continue
     LANDED_AT[$i]=$c; VERDICT[$i]=accepted; REASON[$i]=""; SPLIT_HERE[$i]=1
     log "${PATHS[$i]} (receipt ${SEQ[$i]}): landed by this claim already ($c): reported landed"
     return 0

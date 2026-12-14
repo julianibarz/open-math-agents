@@ -381,7 +381,7 @@ class PublisherStoreTest(Fixture):
         self.assertEqual(self.stage((other_row['id'], oid(0x52), oid(0x71)), (site_row['id'], oid(0x51), oid(0x71)),
                                     (batch_row['id'], self.head, oid(0x72))), 't')
         self.assertEqual(sql(f"SELECT merger_handoff.confirm('{oid(0x72)}', '{oid(0xb)}');"), 't')
-        self.assertEqual(self.cli('wait', 'site', 'c7', oid(0x50), '5'), f'merged {oid(0x71)}')
+        self.assertEqual(self.cli('wait', 'site', 'c7', oid(0x50), '5'), f'merged 7={oid(0x71)} 8={oid(0x71)}')
         self.assertEqual(self.cli('wait', 'site', 'c8', oid(0x50), '5'), 'returned missing')
         self.assertEqual(self.pending_ids(), [pr_row['id']])
         self.assertEqual(review_state(18, oid(0x18), self.path), 'ordinary')  # the site claim has landed
@@ -648,28 +648,38 @@ class PublisherStoreTest(Fixture):
         self.assertEqual(sql(f"SELECT merger_handoff.confirm('{merge}', '{oid(0xb)}');"), 't')
         self.assertIsNotNone(self.stored('site', 'c1:1')['decided_at'])
         unsettled = 'SELECT count(*) FROM merger_handoff.credit WHERE acknowledged_at IS NULL;'
-        # Round 11: each receipt file is a row with its own credit: one file credited, that row is settled.
-        self.assertEqual(self.cli('settle-items', 'site', merge, 'proofs/a.lean'), 'settled')
+        # Round 11: each receipt file is a row with its own credit: one file credited, that row is settled. Round 12: by
+        # the row's key (the receipt number) too: c1's receipts are 1 and 2, c2's 1 (ref_key <claim>:<seq>; the
+        # fixture numbers each claim's receipts from 1), all-or-nothing.
+        self.assertEqual(self.cli('settle-items', 'site', merge, '2', 'proofs/a.lean'), 'none')  # another row's file
+        self.assertEqual(sql(unsettled), '3')
+        self.assertEqual(self.cli('settle-items', 'site', merge, '1', 'proofs/a.lean'), 'settled')
         self.assertEqual(sql(unsettled), '2')
-        self.assertEqual(self.cli('settle-items', 'site', merge, 'proofs/a.lean', 'proofs/b.lean'), 'settled')
+        # (not every named file is that row's: nothing settled, not even the one that is)
+        self.assertEqual(self.cli('settle-items', 'site', merge, '2', 'proofs/b.lean', 'proofs/z.lean'), 'none')
+        self.assertEqual(sql(unsettled), '2')
+        self.assertEqual(self.cli('settle-items', 'site', merge, '2', 'proofs/b.lean'), 'settled')
         self.assertEqual(sql(unsettled), '1')
-        self.assertEqual(self.cli('settle-items', 'batch', merge, 'proofs/c.lean'), 'none')  # another lane's
-        self.assertEqual(self.cli('settle-items', 'site', oid(0x98), 'proofs/c.lean'), 'none')  # another commit
+        self.assertEqual(self.cli('settle-items', 'batch', merge, '1', 'proofs/c.lean'), 'none')  # another lane's
+        self.assertEqual(self.cli('settle-items', 'site', oid(0x98), '1', 'proofs/c.lean'), 'none')  # another commit
         out = subprocess.run([sys.executable, '-I', str(ROOT / 'tools/writer_admission.py'), 'settle-items', 'site',
-                              '-'], input=f'{merge} proofs/c.lean\n', capture_output=True, text=True, check=True)
-        self.assertEqual(out.stdout.strip(), f'{merge} settled')
+                              '-'], input=f'{merge} 1 proofs/c.lean\n{merge} 7 proofs/c.lean\n', capture_output=True,
+                             text=True, check=True)
+        self.assertEqual(out.stdout.strip().splitlines(), [f'{merge} 1 settled', f'{merge} 7 none'])
         self.assertEqual(sql(unsettled), '0')
-        self.assertEqual(self.cli('settle-items', 'site', merge, 'proofs/a.lean'), 'settled')  # again: no change
+        self.assertEqual(self.cli('settle-items', 'site', merge, '1', 'proofs/a.lean'), 'settled')  # again: no change
         # Round 8: a [site] settle is not final at the site (D1) until the lane says so (finalize-items, after the site
         # took the receipts' credit states); the rollback requires both.
         final = "SELECT count(*) FROM merger_handoff.credit WHERE cardinality(final_paths) > 0;"
         self.assertEqual(sql(final), '0')
-        self.assertEqual(self.cli('finalize-items', 'site', merge, 'proofs/a.lean'), 'final')
+        self.assertEqual(self.cli('finalize-items', 'site', merge, '2', 'proofs/a.lean'), 'none')  # another row's file
+        self.assertEqual(sql(final), '0')
+        self.assertEqual(self.cli('finalize-items', 'site', merge, '1', 'proofs/a.lean'), 'final')
         out = subprocess.run([sys.executable, '-I', str(ROOT / 'tools/writer_admission.py'), 'finalize-items', 'site',
-                              '-'], input=f'{merge} proofs/b.lean\n{merge} proofs/c.lean\n', capture_output=True, text=True,
-                             check=True)
-        self.assertEqual(out.stdout.strip(), f'{merge} final')
-        self.assertEqual(self.cli('finalize-items', 'batch', merge, 'proofs/c.lean'), 'none')  # another lane's
+                              '-'], input=f'{merge} 2 proofs/b.lean\n{merge} 1 proofs/c.lean\n', capture_output=True,
+                             text=True, check=True)
+        self.assertEqual(out.stdout.strip().splitlines(), [f'{merge} 2 final', f'{merge} 1 final'])
+        self.assertEqual(self.cli('finalize-items', 'batch', merge, '1', 'proofs/c.lean'), 'none')  # another lane's
         # An unsettled lane credit older than 72 h (its runner lost with its outbox) no longer stops admission.
         sql("UPDATE merger_handoff.credit SET acknowledged_at = NULL, created_at = now() - interval '73 hours';")
         sql('UPDATE merger_handoff.publisher_limits SET credit_stop = 1;')
@@ -705,12 +715,12 @@ class PublisherStoreTest(Fixture):
         # (pushed, confirm() lost: staged)
         self.assertEqual(landings(batch_merge, site_merge, pr_merge, other),
                          ['store 035', f'{batch_merge} staged', f'{site_merge} staged'])
-        self.assertEqual(self.cli('settle-items', 'site', site_merge, 'proofs/l1.lean'), 'none')
+        self.assertEqual(self.cli('settle-items', 'site', site_merge, '1', 'proofs/l1.lean'), 'none')
         self.assertEqual(sql(f"SELECT merger_handoff.confirm('{site_merge}', '{oid(0xb)}');"), 't')
         self.assertEqual(landings(other, site_merge, batch_merge, pr_merge),
                          ['store 035', f'{batch_merge} confirmed', f'{site_merge} confirmed'])
-        self.assertEqual(self.cli('settle-items', 'site', site_merge, 'proofs/l1.lean'), 'settled')
-        self.assertEqual(self.cli('settle-items', 'batch', batch_merge, 'proofs/l0.lean'), 'settled')
+        self.assertEqual(self.cli('settle-items', 'site', site_merge, '1', 'proofs/l1.lean'), 'settled')
+        self.assertEqual(self.cli('settle-items', 'batch', batch_merge, '61', 'proofs/l0.lean'), 'settled')
         self.assertEqual(landings(), ['store 035'])
         # (the CLI refuses anything but commit ids, before asking the store)
         bad = subprocess.run([sys.executable, '-I', str(ROOT / 'tools/writer_admission.py'), 'publisher-landings'],
@@ -744,8 +754,8 @@ class PublisherStoreTest(Fixture):
             finally:
                 sql('ALTER TABLE merger_handoff.schema_version_hidden RENAME TO schema_version;')
         finally:
-            sql("INSERT INTO merger_handoff.schema_version VALUES ('035', 11) "
-                "ON CONFLICT (migration) DO UPDATE SET revision = 11;")
+            sql("INSERT INTO merger_handoff.schema_version VALUES ('035', 12) "
+                "ON CONFLICT (migration) DO UPDATE SET revision = 12;")
         self.assertEqual(first(), 'store 035')
 
     def frontier_ids(self, function='frontier'):
@@ -826,7 +836,7 @@ class PublisherStoreTest(Fixture):
             lane_request('batch', '9', oid(0x520), '2026-12-13T10:00:00Z', dict(
                 files=[dict(path=x, blob=oid(0x520), mode='new', filing_at='2026-12-13T10:05:00Z')],
                 checked_base=self.base))
-        self.assertEqual(sql("SELECT revision FROM merger_handoff.schema_version WHERE migration = '035';"), '11')
+        self.assertEqual(sql("SELECT revision FROM merger_handoff.schema_version WHERE migration = '035';"), '12')
 
     def test_a_returned_receipt_never_keeps_its_path(self):
         # Round 11 (both reviewers, blocker 1): a split hold never ended when the site later rejected or dropped the
@@ -850,8 +860,9 @@ class PublisherStoreTest(Fixture):
         self.assertEqual(self.frontier_ids(), [sy])
         # The publisher returns S's y (its path landed meanwhile); the site then drops the receipt: never offered again.
         self.assertEqual(sql(f"SELECT merger_handoff.return_lane(ARRAY[{sy}]::bigint[], 'path-on-main {y}');"), 't')
-        # (the set's answer: x landed; the lane takes y as not landed, tools/site_batch.sh lane_site_merged)
-        self.assertEqual(self.cli('wait', 'site', 'c1', oid(0x531), '1'), f'merged {first}')
+        # (the set's answer, round 12: per receipt, x landed in its commit, y returned; a19d591 answered "merged
+        # <first>" for the whole set, and the lane took y as landed wherever a commit held its bytes)
+        self.assertEqual(self.cli('wait', 'site', 'c1', oid(0x531), '1'), f'merged 1={first} 2=returned:path-on-main')
         self.assertEqual(self.frontier_ids(), [d])   # (D, on y and an unrelated w, is not held up)
         self.land(d)
         self.assertEqual(self.frontier_ids(), [])
@@ -920,8 +931,8 @@ class PublisherStoreTest(Fixture):
 
     def test_a_site_set_is_offered_whole_and_answered_as_a_set(self):
         # Round 11: the lane's receipt set is stored as one row per file in one transaction (offer_site), and answered
-        # as the set (outcome): pending while any file is undecided; merged with every commit one landed in; returned
-        # with a reason of its own first.
+        # as the set (outcome): pending while any file is undecided; merged with each receipt's own decision (round 12:
+        # "<seq>=<commit>" or "<seq>=returned:<reason>"); returned with a reason of its own first.
         sql('UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 0;')
         self.open_admission()
         x, y, z = 'proofs/x.lean', 'proofs/y.lean', 'statements/z.lean'
@@ -943,7 +954,7 @@ class PublisherStoreTest(Fixture):
         self.assertEqual(wait(), 'timeout')   # (y waits behind #5)
         self.land(b)
         second = self.land(ids[y])
-        self.assertEqual(wait(), f'merged {first} {second}')
+        self.assertEqual(wait(), f'merged 1={first} 2={first} 3={second}')
         # Returned: the reason of the file itself before the one that follows from it.
         self.assertEqual(self.site('c2', oid(0x772), '2026-12-13T10:00:00Z',
                                    [('statements/s.lean', oid(0x764)), ('proofs/s.lean', oid(0x765))]), 'acknowledged')
@@ -958,7 +969,38 @@ class PublisherStoreTest(Fixture):
         self.assertEqual(self.site_ids('c2'), two)
         self.assertEqual(self.cli('wait', 'site', 'c2', oid(0x772), '0'), 'timeout')
         self.assertEqual(self.site('c1', oid(0x773), '2026-12-13T10:00:00Z', files[:1]), 'merged')
-        self.assertEqual(self.cli('wait', 'site', 'c1', oid(0x773), '1'), f'merged {first}')
+        self.assertEqual(self.cli('wait', 'site', 'c1', oid(0x773), '1'), f'merged 1={first}')
+
+    def test_a_set_is_answered_per_receipt_and_settled_by_its_own_row(self):
+        # Round 12 (Neon P1, Codex P2): Bob's receipt 2 (claim c2) on p and Alice's receipt 1 (claim c1) on a land in ONE
+        # aggregated [site] commit C; Alice's receipt 3 is the same file p with the same bytes, and is returned. a19d591
+        # answered Alice's set "merged C", her lane took receipt 3 as landed (C holds that blob at p), credited it and
+        # settled / finalized Bob's credit by (site, C, p). Now the answer names each receipt's own decision, and a settle
+        # or finalize by Alice's receipt number matches nothing of Bob's row.
+        sql('UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 0;')
+        self.open_admission()
+        a, p = 'proofs/a.lean', 'proofs/p.lean'
+        self.assertEqual(self.site('c2', oid(0x7a2), '2026-12-13T09:00:00Z', [(p, oid(0x7b0))], seqs=[2]), 'acknowledged')
+        self.assertEqual(self.site('c1', oid(0x7a1), '2026-12-13T10:00:00Z', [(a, oid(0x7b1)), (p, oid(0x7b0))],
+                                   seqs=[1, 3]), 'acknowledged')
+        bob, alice_a, alice_p = (self.stored('site', k)['id'] for k in ('c2:2', 'c1:1', 'c1:3'))
+        self.assertEqual(sql(f"SELECT merger_handoff.return_lane(ARRAY[{alice_p}]::bigint[], 'path-on-main {p}');"), 't')
+        merge = self.land(bob, alice_a)
+        self.assertEqual(self.cli('wait', 'site', 'c1', oid(0x7a1), '1'), f'merged 1={merge} 3=returned:path-on-main')
+        self.assertEqual(self.cli('wait', 'site', 'c2', oid(0x7a2), '1'), f'merged 2={merge}')
+        open_credit = f'SELECT acknowledged_at IS NULL FROM merger_handoff.credit WHERE review_id = {bob};'
+        final = f'SELECT cardinality(final_paths) FROM merger_handoff.credit WHERE review_id = {bob};'
+        # (Alice's lane, had it taken receipt 3 as landed: nothing of Bob's is settled or finalized)
+        self.assertEqual(self.cli('settle-items', 'site', merge, '3', p), 'none')
+        self.assertEqual(self.cli('finalize-items', 'site', merge, '3', p), 'none')
+        self.assertEqual((sql(open_credit), sql(final)), ('t', '0'))
+        # (a settle that names a file of the row and one that is not: nothing, and not "settled")
+        self.assertEqual(self.cli('settle-items', 'site', merge, '1', a, p), 'none')
+        self.assertEqual(sql(f'SELECT acknowledged_at IS NULL FROM merger_handoff.credit WHERE review_id = {alice_a};'), 't')
+        self.assertEqual(self.cli('settle-items', 'site', merge, '1', a), 'settled')
+        self.assertEqual(self.cli('settle-items', 'site', merge, '2', p), 'settled')
+        self.assertEqual(self.cli('finalize-items', 'site', merge, '2', p), 'final')
+        self.assertEqual((sql(open_credit), sql(final)), ('f', '1'))
 
     def test_resolution_always_progresses_and_keeps_each_paths_order(self):
         # Round 11, reworked from rounds 8-10: random [site] receipts and [batch] rows on a few paths, filed in whole

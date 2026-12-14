@@ -10,7 +10,7 @@
 -- their own (the store answers "store 028"), and a receipt still owed at the site would be postponed by every sweep. A
 -- credit settled here whose D1 record was lost (the lane died between the two) keeps the rollback refused: check the
 -- site's owed list for its receipts, credit them (tools/site_batch.sh --sweep with the store still 035 does), then
--- SELECT merger_handoff.finalize_lane_items(lane, merge, paths).
+-- SELECT merger_handoff.finalize_lane_items(lane, key, merge, paths) (key: the [batch] pull request, the [site] receipt number).
 -- Upgrade and rollback notes on landing ownership (round 7-8): the lanes decide a [batch]/[site] commit is the
 -- publisher's by its last line "Published-by: oma-sole-publisher" (tools/batch_lib.sh publisher_line) and only then ask
 -- this store; a commit without it is a lane's own push. The sole publisher writes the line on every landing since round 5
@@ -77,6 +77,8 @@ drop function if exists merger_handoff.site_duplicate(bigint);
 drop function if exists merger_handoff.claim_credit_lane(text, uuid, integer, text, merger_handoff.oid);
 drop function if exists merger_handoff.frontier_by_lane(integer);
 drop function if exists merger_handoff.settle_lane_items(text, merger_handoff.oid, text[]);
+drop function if exists merger_handoff.settle_lane_items(text, text, merger_handoff.oid, text[]);
+drop function if exists merger_handoff.lane_row_key(text, text);
 drop function if exists merger_handoff.publisher_landings(text[]);
 drop trigger if exists review_decided on merger_handoff.review;
 drop function if exists merger_handoff.review_decided();
@@ -256,6 +258,7 @@ drop function if exists merger_handoff.release_held(text, text);
 drop function if exists merger_handoff.reserves(merger_handoff.review, text);
 drop function if exists merger_handoff.path_order();
 drop function if exists merger_handoff.finalize_lane_items(text, merger_handoff.oid, text[]);
+drop function if exists merger_handoff.finalize_lane_items(text, text, merger_handoff.oid, text[]);
 -- (round 11: a [site] set's rows and its link; rounds 9-10's split functions above are dropped for an older 035)
 drop function if exists merger_handoff.offer_site(text, merger_handoff.oid, jsonb, integer, boolean);
 drop table if exists merger_handoff.site_offer;

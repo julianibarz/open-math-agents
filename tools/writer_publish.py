@@ -1144,9 +1144,10 @@ def files_tree(repo, parent, files):
         return subprocess.check_output(['git', '-C', str(repo), 'write-tree'], env=env, text=True, timeout=60).strip()
 
 
-# The last line of every [batch]/[site] commit this publisher builds (tools/batch_lib.sh PUBLISHED_BY): a hint for people
-# reading main. Nothing decides by it (round 6): whether a landing is the publisher's is the decision store's own record
-# (035 publisher_landings: the commit a batch/site row landed in, confirmed or staged), which the lanes' sweeps ask.
+# The last line of every [batch]/[site] commit this publisher builds (tools/batch_lib.sh PUBLISHED_BY). Since round 8 the
+# lanes read it: a landing commit without it is a lane's own push (credited locally, no store call); for one with it
+# the lanes ask the decision store's own record (035 publisher_landings: the commit a batch/site row landed in, confirmed
+# or staged) whether it is the publisher's. So every landing must carry it (published_by_guard).
 PUBLISHED_BY = 'Published-by: oma-sole-publisher'
 
 

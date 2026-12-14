@@ -189,6 +189,8 @@ rm -f "$fx/origin.git/hooks/pre-receive"
 
 # L1c. The publisher's commit holds another version of one file: only the file that landed is merged in the outbox (a
 # replay reports exactly that one); the other is closed there and keeps its place.
+# rcpt <seq> <path> <handle> <content>: the Receipt: line a landing of that receipt carries
+rcpt() { printf 'Receipt: %s %s %s %s' "$1" "$2" "$3" "$(eh "$1" "$3" "$2" "$4")"; }
 setup; lanes "$ON"
 claim <<'EOT'
 1 statements/n1.lean alice n1-statement
@@ -196,12 +198,13 @@ claim <<'EOT'
 EOT
 d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; mkdir -p "$d/c/proofs"
 printf '%s' "someone else" > "$d/c/statements/n1.lean"; printf '%s' proof-of-s2 > "$d/c/proofs/s2.lean"
-git -C "$d/c" add -A && bot -C "$d/c" commit -qm "[site] 2 files (claim c1)" && git -C "$d/c" push -q origin HEAD:refs/heads/elsewhere
+git -C "$d/c" add -A && bot -C "$d/c" commit -qm "[site] 2 files (claim c1)" -m "$(rcpt 1 statements/n1.lean alice n1-statement)
+$(rcpt 3 proofs/s2.lean bob proof-of-s2)" && git -C "$d/c" push -q origin HEAD:refs/heads/elsewhere
 other=$(git -C "$d/c" rev-parse HEAD); rm -rf "$d"
 git -C "$fx/ws" fetch -q origin refs/heads/elsewhere   # (the commit readable here; main itself unchanged for the checks)
-echo "merged $other" > "$PUB/answers"
+echo "merged 1=$other 3=$other" > "$PUB/answers"
 run || fail "L1c: $(tail -5 "$fx/err")"
-grep -q "statements/n1.lean (receipt 1): the publisher's commit $other holds another version" "$fx/err" || fail "L1c: not logged"
+grep -q "statements/n1.lean (receipt 1): the publisher's commit $other is not its landing" "$fx/err" || fail "L1c: not logged"
 [[ $(awk -F'\t' '$2 == "merged" || $2 == "reported" { print $5 }' "$SITE_OUTBOX" | sort -u | tr '\n' ' ') == "3 " ]] || fail "L1c: the outbox: $(cat "$SITE_OUTBOX")"
 [[ $(awk -F'\t' '$5 == 1 { s = $2 } END { print s }' "$SITE_OUTBOX") != merged ]] || fail "L1c: receipt 1 left merged: $(cat "$SITE_OUTBOX")"
 [[ $(reported 1) != "landed $other" ]] || fail "L1c: receipt 1 reported landed"
@@ -214,18 +217,18 @@ claim <<'EOT'
 3 proofs/s2.lean bob proof-of-s2
 EOT
 d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; mkdir -p "$d/c/proofs"; printf '%s' proof-of-s2 > "$d/c/proofs/s2.lean"
-git -C "$d/c" add -A && bot -C "$d/c" commit -qm "[site] 1 files (claim c1)" && git -C "$d/c" push -q origin HEAD:refs/heads/elsewhere
+git -C "$d/c" add -A && bot -C "$d/c" commit -qm "[site] 1 files (claim c1)" -m "$(rcpt 3 proofs/s2.lean bob proof-of-s2)" && git -C "$d/c" push -q origin HEAD:refs/heads/elsewhere
 other=$(git -C "$d/c" rev-parse HEAD); rm -rf "$d"
 git -C "$fx/ws" fetch -q origin refs/heads/elsewhere
-echo conflict > "$PUB/offer_answer"; echo "merged $other" > "$PUB/answers"
+echo conflict > "$PUB/offer_answer"; echo "merged 3=$other" > "$PUB/answers"
 run || fail "L1d: $(tail -5 "$fx/err")"
-grep -q "statements/n1.lean (receipt 1): the publisher's commit $other holds no such file" "$fx/err" || fail "L1d: not logged: $(grep receipt "$fx/err" | tail -3)"
+grep -q "statements/n1.lean (receipt 1): returned by the publisher (not in the row the publisher decided)" "$fx/err" || fail "L1d: not logged: $(grep receipt "$fx/err" | tail -3)"
 [[ $(reported 1) != "landed $other" && $(reported 3) == "landed $other" ]] || fail "L1d: reports: $(cat "$MOCK_SITE/reports.log")"
 [[ $(cat "$PUB/settles.log" 2>/dev/null) == "site $other proofs/s2.lean" ]] || fail "L1d: settled: $(cat "$PUB/settles.log" 2>/dev/null)"
 
 # L1f (round 11). The store keeps each receipt file as a row of its own, so a set's files may land in different turns:
-# "merged <c1> <c2>". Each file is recorded landed in the commit that put it there (reported, credited and settled
-# by that commit).
+# "merged 1=<c1> 3=<c2>" (round 12: each receipt's own commit). Each file is recorded landed in the commit that put it
+# there (reported, credited and settled by that commit).
 setup; lanes "$ON"
 claim <<'EOT'
 1 statements/n1.lean alice n1-statement
@@ -233,17 +236,88 @@ claim <<'EOT'
 EOT
 d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; mkdir -p "$d/c/proofs"
 printf '%s' n1-statement > "$d/c/statements/n1.lean"
-git -C "$d/c" add -A && bot -C "$d/c" commit -qm "[site] 1 files (claim c1)"; first=$(git -C "$d/c" rev-parse HEAD)
+git -C "$d/c" add -A && bot -C "$d/c" commit -qm "[site] 1 files (claim c1)" -m "$(rcpt 1 statements/n1.lean alice n1-statement)"; first=$(git -C "$d/c" rev-parse HEAD)
 printf '%s' proof-of-s2 > "$d/c/proofs/s2.lean"
-git -C "$d/c" add -A && bot -C "$d/c" commit -qm "[site] 1 files (claim c1)"; second=$(git -C "$d/c" rev-parse HEAD)
+git -C "$d/c" add -A && bot -C "$d/c" commit -qm "[site] 1 files (claim c1)" -m "$(rcpt 3 proofs/s2.lean bob proof-of-s2)"; second=$(git -C "$d/c" rev-parse HEAD)
 git -C "$d/c" push -q origin HEAD:refs/heads/elsewhere; rm -rf "$d"
 git -C "$fx/ws" fetch -q origin refs/heads/elsewhere
-echo "merged $first $second" > "$PUB/answers"
+echo "merged 1=$first 3=$second" > "$PUB/answers"
 run || fail "L1f: $(tail -5 "$fx/err")"
 [[ $(reported 1) == "landed $first" && $(reported 3) == "landed $second" ]] || fail "L1f: reports: $(cat "$MOCK_SITE/reports.log")"
 [[ $(sort "$PUB/settles.log" 2>/dev/null | tr '\n' ' ') == "$(printf 'site %s statements/n1.lean\nsite %s proofs/s2.lean\n' "$first" "$second" | sort | tr '\n' ' ')" ]] ||
   fail "L1f: settled: $(cat "$PUB/settles.log" 2>/dev/null)"
 [[ $(awk -F'\t' '$2 == "merged" { print $5, $8 }' "$SITE_OUTBOX" | sort | tr '\n' ' ') == "1 $first 3 $second " ]] || fail "L1f: the outbox: $(cat "$SITE_OUTBOX")"
+
+# L1g (round 12, Codex P2). A claim {x, y}; an earlier pull request landed the very same y (identical bytes) after the
+# claim's checks, so the publisher returned y (path-on-main) and landed x alone in C, whose tree holds that y all the
+# same (from its parent). a19d591 answered "merged C" for the set and took y as landed (C holds its blob at its path):
+# reported landed to the site and credited (first-solve theft). Now the answer is per receipt, and y is not landed.
+# The same when the store's answer were to name C for y too: C has no Receipt: line for y and did not change it.
+for answer in "merged 1=@ 2=returned:path-on-main" "merged 1=@ 2=@"; do
+  setup; lanes "$ON"
+  printf '%s\n' "1 statements/x1.lean alice x-statement" "2 statements/y1.lean alice y-statement" | claim
+  d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"
+  printf '%s' y-statement > "$d/c/statements/y1.lean"
+  git -C "$d/c" add -A && git -C "$d/c" commit -qm "y (#7)"
+  printf '%s' x-statement > "$d/c/statements/x1.lean"
+  git -C "$d/c" add -A && bot -C "$d/c" commit -qm "[site] 1 files (claim c1)" -m "$(rcpt 1 statements/x1.lean alice x-statement)"
+  c=$(git -C "$d/c" rev-parse HEAD); git -C "$d/c" push -q origin HEAD:refs/heads/elsewhere; rm -rf "$d"
+  git -C "$fx/ws" fetch -q origin refs/heads/elsewhere
+  answer=${answer//@/$c}
+  echo "$answer" > "$PUB/answers"
+  run || fail "L1g ($answer): $(tail -5 "$fx/err")"
+  [[ $(reported 1) == "landed $c" && $(reported 2) != "landed $c" ]] || fail "L1g ($answer): reports: $(cat "$MOCK_SITE/reports.log")"
+  ! jq -e 'select(.receipt == 2 and .mergeSha != null)' "$MOCK_SITE/verdicts.log" > /dev/null 2>&1 || fail "L1g ($answer): receipt 2 credited: $(cat "$MOCK_SITE/verdicts.log")"
+  [[ $(cat "$PUB/settles.log" 2>/dev/null) == "site $c statements/x1.lean" ]] || fail "L1g ($answer): settled: $(cat "$PUB/settles.log" 2>/dev/null)"
+  [[ $(awk -F'\t' '$2 == "merged" || $2 == "reported" || $2 == "settled" { print $5 }' "$SITE_OUTBOX" | sort -u | tr '\n' ' ') == "1 " ]] ||
+    fail "L1g ($answer): the outbox: $(cat "$SITE_OUTBOX")"
+done
+
+# L1h (round 12, Neon P1 1). Bob's receipt 2 (claim c2) on P and Alice's receipt 1 on a land in ONE aggregated commit C1;
+# Alice's receipt 3 is the same file P with the same bytes, and was returned; C1^ lacks P. a19d591 answered Alice's set
+# "merged C1", her lane took receipt 3 as landed (C1 holds that blob at P), credited it to Alice, and settled and
+# finalized BOB's store credit by (site, C1, P) before Bob's lane credited it. Now: per-receipt answer, and C1's
+# Receipt: line for P is Bob's receipt 2, not Alice's 3 (even if the store named C1 for 3), so nothing of P is hers.
+for answer in "merged 1=@ 3=returned:path-on-main" "merged 1=@ 3=@"; do
+  setup; lanes "$ON"
+  printf '%s\n' "1 statements/a1.lean alice a-statement" "3 statements/p1.lean alice p-statement" | claim
+  d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"
+  printf '%s' a-statement > "$d/c/statements/a1.lean"; printf '%s' p-statement > "$d/c/statements/p1.lean"
+  git -C "$d/c" add -A && bot -C "$d/c" commit -qm "[site] 2 files (claims c2 c1)" -m "$(rcpt 2 statements/p1.lean bob p-statement)" \
+    -m "$(rcpt 1 statements/a1.lean alice a-statement)"
+  c=$(git -C "$d/c" rev-parse HEAD); git -C "$d/c" push -q origin HEAD:refs/heads/elsewhere; rm -rf "$d"
+  git -C "$fx/ws" fetch -q origin refs/heads/elsewhere
+  answer=${answer//@/$c}
+  echo "$answer" > "$PUB/answers"
+  run || fail "L1h ($answer): $(tail -5 "$fx/err")"
+  [[ $(reported 1) == "landed $c" && $(reported 3) != "landed $c" ]] || fail "L1h ($answer): reports: $(cat "$MOCK_SITE/reports.log")"
+  ! jq -e 'select(.receipt == 3 and .mergeSha != null)' "$MOCK_SITE/verdicts.log" > /dev/null 2>&1 || fail "L1h ($answer): receipt 3 credited: $(cat "$MOCK_SITE/verdicts.log")"
+  ! grep -q "statements/p1.lean" "$PUB/settles.log" "$PUB/finals.log" 2>/dev/null ||
+    fail "L1h ($answer): Bob's credit settled or finalized by Alice's lane: $(cat "$PUB/settles.log" "$PUB/finals.log" 2>/dev/null)"
+  [[ $(cat "$PUB/settles.log" 2>/dev/null) == "site $c statements/a1.lean" ]] || fail "L1h ($answer): settled: $(cat "$PUB/settles.log" 2>/dev/null)"
+done
+
+# L1i (round 12, Neon P1 2). A one-commit answer whose commit did not bring the file: an earlier commit E did (the same
+# bytes), and C, on E, lands only the other receipt, even with a Receipt: line naming both. a19d591 checked the parent
+# only for answers of several commits. Now a receipt is landed only in a commit that changed its file.
+setup; lanes "$ON"
+claim <<'EOT'
+1 statements/a1.lean alice a-statement
+3 statements/p1.lean alice p-statement
+EOT
+d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"
+printf '%s' p-statement > "$d/c/statements/p1.lean"
+git -C "$d/c" add -A && git -C "$d/c" commit -qm "p (#8)"
+printf '%s' a-statement > "$d/c/statements/a1.lean"
+git -C "$d/c" add -A && bot -C "$d/c" commit -qm "[site] 2 files (claim c1)" -m "$(rcpt 1 statements/a1.lean alice a-statement)
+$(rcpt 3 statements/p1.lean alice p-statement)"
+c=$(git -C "$d/c" rev-parse HEAD); git -C "$d/c" push -q origin HEAD:refs/heads/elsewhere; rm -rf "$d"
+git -C "$fx/ws" fetch -q origin refs/heads/elsewhere
+echo "merged 1=$c 3=$c" > "$PUB/answers"
+run || fail "L1i: $(tail -5 "$fx/err")"
+[[ $(reported 1) == "landed $c" && $(reported 3) != "landed $c" ]] || fail "L1i: reports: $(cat "$MOCK_SITE/reports.log")"
+grep -q "statements/p1.lean (receipt 3): the publisher's commit $c is not its landing" "$fx/err" || fail "L1i: not logged"
+[[ $(cat "$PUB/settles.log" 2>/dev/null) == "site $c statements/a1.lean" ]] || fail "L1i: settled: $(cat "$PUB/settles.log" 2>/dev/null)"
 
 # L1e. The store cannot be reached when the run settles its credited files: they stay "credited" in the outbox, and the
 # next run's replay settles exactly those files (by the commit they landed in), then nothing more.
@@ -510,7 +584,7 @@ done
 setup; lanes "$ON"
 echo "1 statements/n1.lean alice n1-statement" | claim
 ghost=$(printf 'f%.0s' {1..40})
-echo "merged $ghost" > "$PUB/answers"
+echo "merged 1=$ghost" > "$PUB/answers"
 run || fail "L13: $(tail -5 "$fx/err")"
 [[ $(reported 1) == defer* ]] || fail "L13: reported $(reported 1) on a commit never read"
 grep -q "which cannot be read here" "$fx/err" || fail "L13: not logged: $(tail -5 "$fx/err")"
@@ -521,7 +595,7 @@ echo publish > "$PUB/answers"
 real=$(cd "$fx" && WS="$fx/ws" python3 -I "$here/tests/publisher_stub.py" wait site "$cl" "$key" 1)
 echo "$real" > "$PUB/answers"
 echo '[]' > "$MOCK_SITE/claim.json"; run || fail "L13 replay: $(tail -5 "$fx/err")"
-[[ $(reported 1) == "landed ${real#merged }" ]] || fail "L13: not reported by the replay once readable: $(reported 1) ($real)"
+[[ $(reported 1) == "landed ${real#merged 1=}" ]] || fail "L13: not reported by the replay once readable: $(reported 1) ($real)"
 
 # L14 (round 4). Isolation: a file refused before (the site counts its refusals) goes to the publisher alone, after
 # the others, as it would be pushed alone (9702379 cleared the queue's head, ONLY=(), and offered it with the rest).
@@ -652,7 +726,7 @@ real_cli=$PUBLISHER_CLI
 cat > "$fx/lost-confirm.sh" <<EOT
 #!/usr/bin/env bash
 out=\$($real_cli "\$@"); rc=\$?
-if [[ \$1 == wait && \$out == "merged "* ]]; then echo "\${out#merged }" >> "$PUB/unconfirmed"; fi
+if [[ \$1 == wait && \$out == "merged "* ]]; then for t in \${out#merged }; do echo "\${t#*=}"; done | sort -u >> "$PUB/unconfirmed"; fi
 printf '%s\n' "\$out"; exit \$rc
 EOT
 chmod +x "$fx/lost-confirm.sh"

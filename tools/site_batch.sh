@@ -914,10 +914,11 @@ if [[ ${1:-} == --sweep ]]; then
   # store's credit_stop fills, and the rollback of 035 is refused while a credit is open).
   : > "$BC/final"
   if [[ -s $BC/settle ]]; then
-    sans=$(cut -d' ' -f1,2 "$BC/settle" | lane_cli settle-items site - 2>/dev/null) || sans=""
+    # (round 12: by the commit, the receipt's number and its path: the store settles that receipt's own row only)
+    sans=$(awk '{ print $1, $3, $2 }' "$BC/settle" | lane_cli settle-items site - 2>/dev/null) || sans=""
     sok=$(settle_answers_ok <<< "$sans")
     while read -r c p seq; do
-      if grep -qxF -- "$c" <<< "$sok"; then printf '%s %s\n' "$c" "$p" >> "$BC/final"; continue; fi
+      if grep -qxF -- "$c $seq" <<< "$sok"; then printf '%s %s %s\n' "$c" "$seq" "$p" >> "$BC/final"; continue; fi
       log "receipt $seq: the store's credit of its landing (${c:0:12}) is not settled (not reachable, or not confirmed yet): recorded owed (next sweep)"
       awk -v s="$seq" '$1 == s { print $1, "owed"; next } { print }' "$BC/credits" > "$BC/credits.new" && mv -f "$BC/credits.new" "$BC/credits"
     done < "$BC/settle"
@@ -931,7 +932,7 @@ if [[ ${1:-} == --sweep ]]; then
   # refused for those files until it is (the rollback's notes))
   if [[ -s $BC/final ]]; then
     fans=$(lane_cli finalize-items site - < "$BC/final" 2>/dev/null) || fans=""
-    [[ -n $(awk '$2 == "final" || $2 == "partial" { print $1 }' <<< "$fans") ]] ||
+    [[ $(final_answers_ok <<< "$fans" | grep -c .) == $(cut -d' ' -f1,2 "$BC/final" | sort -u | grep -c .) ]] ||
       log "the store could not record $(grep -c . "$BC/final") credits final at the site (the 035 rollback stays refused for them)"
   fi
   log "credit sweep: $(awk '{ print $2 }' "$BC/credits" | sort | uniq -c | tr '\n' ' ')"
@@ -1364,6 +1365,12 @@ site_commits() {
       '$2 ~ /^[0-9a-f]+$/ && length($2) == 40 && $3 == n && $4 == e && $5 == n && $6 == e &&
        $7 ~ /^\[site\] [0-9]+ files \(claims? c[0-9]+( c[0-9]+)*\)$/ { cl = $7; sub(/^.*\(claims? /, "", cl); sub(/\)$/, "", cl); gsub(/ /, ",", cl); print "@" $1 " " cl }'
 }
+changed_in() {  # <commit> <path>: 0 when the commit holds the file and changed it against its first parent (round 12)
+  local at pa
+  at=$("${G[@]}" rev-parse -q --verify "$1:$2" 2>/dev/null) || return 1
+  pa=$("${G[@]}" rev-parse -q --verify "$1^1:$2" 2>/dev/null) || pa=""
+  [[ $pa != "$at" ]]
+}
 claim_held() {  # <index> <claims, comma-joined>: 0 when one of them held that receipt, as the site recorded it
   local c; local -a cs=()
   IFS=, read -ra cs <<< "$2"
@@ -1409,7 +1416,8 @@ for (( i = 0; i < N; i++ )); do
   while read -r _ lp lh lx lc lcl; do
     same_receipt "$i" "$lp" "$lh" "$lx" "$lc" || continue
     named=1
-    if [[ -n $lcl ]] && claim_held "$i" "$lcl"; then c=$lc; break; fi
+    # (round 12: and the commit changed the file against its first parent: a landing, not a commit that still holds it)
+    if [[ -n $lcl ]] && claim_held "$i" "$lcl" && changed_in "$lc" "$lp"; then c=$lc; break; fi
   done < <(awk -v s="${SEQ[$i]}" '$1 == s' "$BC/landed-receipts")
   if ! [[ $c =~ ^[0-9a-f]{40}$ ]]; then
     [[ -z $named ]] || log "receipt ${SEQ[$i]}: a commit on main names it, but not from a claim that held it: not taken as landed"
@@ -2177,15 +2185,18 @@ lu_stop() {
 }
 # --- through the publisher (.github/publisher-lanes "use <expiry>" on main; PB4) ---------------------------------------
 # The accepted files are planned on main as for a push (plan, message, with_files; SITE_SPLIT=land: split_diff_ok), then
-# offered as ONE row of the decision store (tools/writer_admission.py offer-lane: lane site, ref_key the claim, head the
+# offered to the decision store as one set (tools/writer_admission.py offer-lane: lane site, ref_key the claim, head the
 # receipt set's key (lane_site_key: the same receipts give the same key, so an offer repeated after a lost answer is the
-# same row), filed at the earliest receipt's time; request: files, receipts (seq, path, handle, entry hash, blob, claim),
+# same set); request: files (each with its receipt's filing time), receipts (seq, path, handle, entry hash, blob, claim),
 # no parents (single-parent), checked_base, the commit and message as built here, and objects_ref: the staging tag the
-# files can be fetched from) and its decision waited for
-# (SITE_LANE_WAIT, 1200 s, cut at the run's deadline and land_until). The publisher puts every [site] row of its turn in
-# ONE single-parent commit ("[site] N files (claims ...)"); merged <commit>: every file of the row landed there, and the
-# report and credit_one below run on it. returned: main read again (lane_rescan: a receipt that landed meanwhile through
-# another row is taken as landed), planned again, SITE_LANE_OFFERS (3) offers at most. A timeout, or an offer refused
+# files can be fetched from). The store keeps each receipt file as a row of its own (035 offer_site, round 11: ref_key
+# <claim>:<seq>) and the set's decision is waited for (SITE_LANE_WAIT, 1200 s, cut at the run's deadline and
+# land_until). The publisher puts every [site] row of its turn in ONE single-parent commit ("[site] N files (claims
+# ...)", a Receipt: line per file it lands); a set's files may land in different turns, or some be returned while
+# others land. merged "<seq>=<commit>|<seq>=returned:<reason> ...": each receipt's own decision (round 12), and a
+# receipt is landed only in a commit that is its own landing (lane_site_merged); the report and credit_one below run on
+# it. returned: main read again (lane_rescan: a receipt that landed meanwhile through another row is taken as landed),
+# planned again, SITE_LANE_OFFERS (3) offers at most. A timeout, or an offer refused
 # (admission closed, the store full or unreadable): the files keep their place (stop=publisher), as after a refused
 # push; a wave (land_until, remote) returns as a cut wave and waits for that row first at its next landing. Each offered
 # receipt is in the outbox (tools/batch_lib.sh outbox_put) before the offer. No push, no push gap, no merger's turn.
@@ -2215,48 +2226,51 @@ lane_commit_readable() {
   w=$(lu_cap 60); (( w >= 1 )) && timeout -k 2 "$w" "${G[@]}" fetch -q --no-tags --no-write-fetch-head origin "$1" 2>/dev/null
   "${G[@]}" cat-file -e "$1^{commit}" 2>/dev/null
 }
-lane_site_merged() {  # "<commit> [<commit>...]" <key> then the row's indexes: landed in those commits (round 11: each
-  # receipt file is a row of its own in the store, so a set's files may land in several turns' commits), each file
-  # checked in the commit that holds it. 1 (nothing recorded) when a commit cannot be read here: the row stays offered
-  # (the outbox's replay, or this run's next landing, reads it again); a landing is never recorded on the store's word
-  # alone (9702379 recorded every file landed when its fetch failed)
-  local cs=$1 key=$2 c i b n=0 at; local -a got=() kept=(); shift 2
-  for c in $cs; do
+lane_site_merged() {  # "<seq>=<commit>|<seq>=returned:<reason> ..." (the store's answer for the set, round 12: each
+  # receipt with its own row's decision) <key> then the row's indexes. A receipt is landed only when the store says its
+  # OWN row landed in a commit AND that commit is its landing (receipt_landed_in: the commit's Receipt: line for it, this
+  # version of the file there, changed against the first parent): the bytes at its path alone never are (a19d591 took a
+  # returned receipt as landed wherever a commit of the set held the same blob, e.g. an earlier landing of the same
+  # file, or another claim's receipt of it in the same aggregated commit). A returned receipt, or one the answer does
+  # not name (the stored set was an earlier offer without it), keeps its place. 1 (nothing recorded) when a commit
+  # cannot be read here: the row stays offered (the outbox's replay, or this run's next landing, reads it again); a
+  # landing is never recorded on the store's word alone (9702379 recorded every file landed when its fetch failed)
+  local toks=$1 key=$2 c i n=0 tok why last=""; local -a got=() kept=() cs=(); local -A dec=(); shift 2
+  for tok in $toks; do
+    dec[${tok%%=*}]=${tok#*=}
+    [[ ${tok#*=} =~ ^[0-9a-f]{40}$ && " ${cs[*]} " != *" ${tok#*=} "* ]] && cs+=("${tok#*=}")
+  done
+  for c in "${cs[@]}"; do
     if ! lane_commit_readable "$c"; then
       log "merged by the publisher in $c, which cannot be read here (its fetch failed): not recorded landed yet"
       return 1
     fi
   done
   for i; do
-    at=""
-    for c in $cs; do
-      b=$("${G[@]}" rev-parse -q --verify "$c:${PATHS[$i]}" 2>/dev/null) || b=""
-      [[ $b == "${BLOB[$i]}" ]] || continue
-      # (of several, the commit that put it there: its own landing, not a later one that merely still holds it)
-      [[ $cs == *" "* && $("${G[@]}" rev-parse -q --verify "$c^:${PATHS[$i]}" 2>/dev/null) == "${BLOB[$i]}" ]] && continue
-      at=$c; break
-    done
-    # (the publisher's commits hold another version, or not this file at all (the stored row it landed was an earlier
-    # offer without it, or the file was returned while others of its set landed): not this receipt's landing)
-    if [[ -z $at ]]; then
-      if [[ $cs == *" "* ]]; then log "${PATHS[$i]} (receipt ${SEQ[$i]}): none of the publisher's commits ($cs) holds this version of it: not taken as landed"
-      else log "${PATHS[$i]} (receipt ${SEQ[$i]}): the publisher's commit $cs holds $([[ -n $b ]] && echo "another version" || echo "no such file"): not taken as landed"; fi
-      keep_place "$i" "the publisher's commit does not hold this version of it: checked again"; kept+=("$i"); continue
+    c=${dec[${SEQ[$i]}]:-}
+    if [[ ! $c =~ ^[0-9a-f]{40}$ ]]; then
+      why=${c#returned:}; [[ -n $c ]] || why="not in the row the publisher decided"
+      log "${PATHS[$i]} (receipt ${SEQ[$i]}): returned by the publisher ($why) while others of its set landed: not landed"
+      keep_place "$i" "returned by the publisher ($why): tried again"; kept+=("$i"); continue
     fi
-    LANDED_AT[$i]=$at; VERDICT[$i]=accepted; REASON[$i]=""; LANE_KEY[$i]=$key; n=$(( n + 1 )); got+=("$i")
+    if ! receipt_landed_in "${G[2]}" "$c" "${SEQ[$i]}" "${PATHS[$i]}" "${ENTRY[$i]:--}" "${BLOB[$i]}"; then
+      log "${PATHS[$i]} (receipt ${SEQ[$i]}): the publisher's commit $c is not its landing (no Receipt: line for it, another version, or the file unchanged there): not taken as landed"
+      keep_place "$i" "the publisher's commit is not this receipt's landing: checked again"; kept+=("$i"); continue
+    fi
+    LANDED_AT[$i]=$c; VERDICT[$i]=accepted; REASON[$i]=""; LANE_KEY[$i]=$key; n=$(( n + 1 )); got+=("$i"); last=$c
     printf '%s\n' "${PATHS[$i]}" >> "$BC/own-landed"
   done
   # (only the files that landed are merged in the outbox, each with its own commit: a replay reports exactly those to
   # the site as landed; a file not taken as landed is closed there as returned, so no replay reports it)
-  for c in $cs; do
+  for c in "${cs[@]}"; do
     local -a in_c=()
     for i in "${got[@]}"; do [[ ${LANDED_AT[$i]} == "$c" ]] && in_c+=("$i"); done
     (( ${#in_c[@]} == 0 )) || lane_outbox merged "$key" "$c" "${in_c[@]}" || log "the outbox could not record the landing (the report below sends it)"
   done
   (( ${#kept[@]} == 0 )) || lane_outbox returned "$key" - "${kept[@]}" || log "the outbox could not record the files not landed"
   (( n )) || return 0
-  MERGED=${cs##* }; any_landed=1
-  log "landed $n files in $cs (the publisher)"
+  MERGED=$last; any_landed=1
+  log "landed $n files in ${cs[*]} (the publisher)"
 }
 lane_rescan() {  # $1 main now: receipts of this claim that reached main in a [site] commit since START, landed
   local line cl c i s lp lh lx
@@ -2266,7 +2280,7 @@ lane_rescan() {  # $1 main now: receipts of this claim that reached main in a [s
     while read -r s lp lh lx; do
       for (( i = 0; i < N; i++ )); do
         [[ ${SEQ[$i]} == "$s" && -z ${LANDED_AT[$i]:-} && ${VERDICT[$i]} == accepted ]] || continue
-        same_receipt "$i" "$lp" "$lh" "$lx" "$c" && claim_held "$i" "$cl" || continue
+        same_receipt "$i" "$lp" "$lh" "$lx" "$c" && claim_held "$i" "$cl" && changed_in "$c" "$lp" || continue
         LANDED_AT[$i]=$c; REASON[$i]=""; printf '%s\n' "${PATHS[$i]}" >> "$BC/own-landed"; any_landed=1
         log "${PATHS[$i]} (receipt ${SEQ[$i]}): on main in $c (through the publisher): landed"
       done
@@ -2782,8 +2796,8 @@ for (( i = 0; i < N; i++ )); do
   printf '%s %s\n' "${SEQ[$i]}" "$(credit_one "${SEQ[$i]}" "${PATHS[$i]}" "${LANDED_AT[$i]}" "$st")" >> "$BC/credits"
 done
 # (the publisher's landings, and BEFORE the site's credit states: the store's credit of exactly the files whose credit is
-# decided now (ok, or refused for good) is settled (writer_admission.py settle-items: by the commit they landed in and
-# their paths; a row is acknowledged once all its files are), ONE call, or unsettled credits would fill the store's
+# decided now (ok, or refused for good) is settled (writer_admission.py settle-items: by the commit they landed in,
+# their receipt numbers and their paths; a row is acknowledged once all its files are), ONE call, or unsettled credits would fill the store's
 # credit_stop and later offers would answer full. Owed and held files stay unsettled: the credit sweep (--sweep) settles
 # them once it credits them. A row this run offered is written to the outbox as credited first, and settled after: a run
 # that dies, or a store not reachable, between the two is settled by the outbox's replay. A file whose store credit is
@@ -2802,15 +2816,17 @@ if (( ${#PUB_ROW[@]} )) && [[ -s $BC/credits ]]; then
         printf '%s %s %s\n' "${SEQ[$i]}" "${ENTRY[$i]:--}" "${PATHS[$i]}" | outbox_put credited "$CLAIM" "${LANE_KEY[$i]:--}" "${LANDED_AT[$i]}" ||
           log "the outbox could not record receipt ${SEQ[$i]} credited (a failed settle below records it owed: the sweep settles it)"
       fi
-      printf '%s %s %s\n' "${LANDED_AT[$i]}" "${PATHS[$i]}" "$i" >> "$BC/settle"
+      printf '%s %s %s %s\n' "${LANDED_AT[$i]}" "${SEQ[$i]}" "${PATHS[$i]}" "$i" >> "$BC/settle"
     done
   done < "$BC/credits"
   if [[ -s $BC/settle ]]; then
-    sans=$(cut -d' ' -f1,2 "$BC/settle" | lane_cli settle-items site - 2>/dev/null) || sans=""
+    # (round 12: by the commit, the receipt's number and its path: the store settles this receipt's own row only, and
+    # answers per receipt)
+    sans=$(cut -d' ' -f1-3 "$BC/settle" | lane_cli settle-items site - 2>/dev/null) || sans=""
     sok=$(settle_answers_ok <<< "$sans")
-    while read -r c p i; do
-      if grep -qxF -- "$c" <<< "$sok"; then
-        printf '%s %s\n' "$c" "$p" >> "$BC/final"   # (final once the site has its credit state, below)
+    while read -r c sq p i; do
+      if grep -qxF -- "$c $sq" <<< "$sok"; then
+        printf '%s %s %s\n' "$c" "$sq" "$p" >> "$BC/final"   # (final once the site has its credit state, below)
         (( LANES_USED )) && [[ -n ${REPORTED_OK[$i]:-} || -n ${REPORTED[$i]:-} || -z ${LANE_KEY[$i]:-} ]] || continue
         printf '%s %s %s\n' "${SEQ[$i]}" "${ENTRY[$i]:--}" "${PATHS[$i]}" | outbox_put settled "$CLAIM" "${LANE_KEY[$i]:--}" "$c" ||
           log "the outbox could not record receipt ${SEQ[$i]} settled (its replay settles it again: a no-op)"
@@ -2827,7 +2843,7 @@ if [[ -s $BC/credits ]]; then
     # requires. The states not recorded: the sweep sends them again, settles (a no-op) and finalizes then)
     if [[ -s $BC/final ]]; then
       fans=$(lane_cli finalize-items site - < "$BC/final" 2>/dev/null) || fans=""
-      [[ -n $(awk '$2 == "final" || $2 == "partial" { print $1 }' <<< "$fans") ]] ||
+      [[ $(final_answers_ok <<< "$fans" | grep -c .) == $(cut -d' ' -f1,2 "$BC/final" | sort -u | grep -c .) ]] ||
         log "the store could not record $(grep -c . "$BC/final") credits final at the site (the 035 rollback stays refused for them)"
     fi
   else

@@ -195,7 +195,7 @@ class LaneRecheck(fixture.PublisherTest):
         publisher.observe()
         before, after = self.turn(publisher)
         self.assertEqual(self.outcome('site', 'c1', key), 'returned flagged proofs/known2.lean')
-        self.assertEqual(self.outcome('site', 'c2', good), f'merged {after}')
+        self.assertEqual(self.outcome('site', 'c2', good), f'merged 5={after}')
         self.assertEqual(writer.git(self.private, 'diff-tree', '-r', '--name-only', before, after), 'proofs/known3.lean')
 
     def test_a_prerequisite_changed_since_the_check_is_returned_one_in_the_push_is_fine(self):
@@ -213,8 +213,8 @@ class LaneRecheck(fixture.PublisherTest):
         before, after = self.turn(publisher)
         self.assertEqual(self.outcome('site', 'c1', key), 'returned prerequisite-changed proofs/known2.lean')
         self.assertTrue(self.outcome('batch', '63', batch).startswith('merged '))
-        self.assertEqual(self.outcome('site', 'c2', supplier), f'merged {after}')
-        self.assertEqual(self.outcome('site', 'c2', dependent), f'merged {after}')
+        self.assertEqual(self.outcome('site', 'c2', supplier), f'merged 3={after}')
+        self.assertEqual(self.outcome('site', 'c2', dependent), f'merged 5={after}')
 
     def test_a_prerequisite_only_another_lanes_row_supplies_is_returned(self):
         # Round 4: the lane checked proofs/known9.lean on checked_base, where its statement is absent; a [batch] row of
@@ -255,7 +255,7 @@ class LaneRecheck(fixture.PublisherTest):
         publisher.observe()
         before, after = self.turn(publisher)
         self.assertEqual(self.outcome('site', 'c1', failing), 'returned lint proofs/known2.lean')
-        self.assertEqual(self.outcome('site', 'c2', passing), f'merged {after}')
+        self.assertEqual(self.outcome('site', 'c2', passing), f'merged 5={after}')
         self.assertEqual(writer.git(self.private, '--no-optional-locks', 'status', '--porcelain', '--', 'proofs',
                                     'statements', 'data', 'tools'), '')
 
@@ -285,7 +285,7 @@ class LaneRecheck(fixture.PublisherTest):
             before, after = self.turn(publisher)
         self.assertNotEqual(after, before)
         self.assertEqual(self.outcome('batch', '65', bad), 'returned unbuildable')
-        self.assertEqual(self.outcome('site', 'c1', site), f'merged {after}')
+        self.assertEqual(self.outcome('site', 'c1', site), f'merged 5={after}')
         self.assertEqual(sql("SELECT disposition FROM merger_handoff.review WHERE lane = 'pr'"), 'merged')
 
     def test_no_push_once_the_control_is_gone_or_while_another_writer_holds_the_lock(self):
@@ -339,7 +339,7 @@ class LaneRecheck(fixture.PublisherTest):
         self.assertEqual(self.outcome('batch', '70', bad), 'returned unbuildable')
         self.assertTrue(self.outcome('batch', '71', reduction).startswith('returned prerequisite-'))
         self.assertTrue(self.outcome('site', 'c1', proof).startswith('returned prerequisite-'))
-        self.assertEqual(self.outcome('site', 'c2', clean), f'merged {after}')
+        self.assertEqual(self.outcome('site', 'c2', clean), f'merged 9={after}')
         self.assertEqual(writer.git(self.private, 'diff-tree', '-r', '--name-only', before, after), 'proofs/known3.lean')
 
     def test_a_dependent_of_a_pr_row_refused_by_the_chain_is_dropped(self):
@@ -575,7 +575,7 @@ class LaneRecheck(fixture.PublisherTest):
         publisher.not_before = 0
         before, second = self.turn(publisher)
         self.assertEqual(self.outcome('batch', '72', head), f'returned path-on-main {x}')
-        self.assertEqual(self.outcome('site', 'c71', key), f'merged {first} {second}')
+        self.assertEqual(self.outcome('site', 'c71', key), f'merged 71={first} 72={second}')
         self.assertEqual(writer.git(self.private, 'show', f'{second}:{y}').strip(), text.strip())
         self.git('fetch', '-q', 'origin', writer.MAIN)
         head = self.offer_batch(72, {y: text + '-- b\n'}, at='2026-12-13T10:10:00Z')
@@ -603,8 +603,8 @@ class LaneRecheck(fixture.PublisherTest):
         self.git('fetch', '-q', 'origin', writer.MAIN)
         publisher.not_before = 0
         self.turn(publisher)
-        self.assertEqual(self.outcome('site', 'c81', a), f'merged {after}')
-        self.assertEqual(self.outcome('site', 'c82', b), f'merged {after}')
+        self.assertEqual(self.outcome('site', 'c81', a), f'merged 81={after} 82=returned:path-on-main')
+        self.assertEqual(self.outcome('site', 'c82', b), f'merged 91=returned:path-on-main 92={after}')
         self.assertEqual(sql("SELECT string_agg(ref_key || ' ' || returned_reason, ',' ORDER BY ref_key) "
                              "FROM merger_handoff.review WHERE disposition = 'retry'"),
                          f'c81:82 path-on-main {y},c82:91 path-on-main {x}')
@@ -668,7 +668,7 @@ class LaneRecheck(fixture.PublisherTest):
             before, after = self.turn(publisher)
         self.assertEqual(deferred[0], ['c89:90'])   # (the proof, while its statement waits behind B)
         self.assertEqual(self.outcome('batch', '88', early), 'returned pr-changed')
-        self.assertEqual(self.outcome('site', 'c89', key), f'merged {after}')
+        self.assertEqual(self.outcome('site', 'c89', key), f'merged 89={after} 90={after}')
         self.assertEqual(writer.git(self.private, 'diff-tree', '-r', '--name-only', f'{after}^', after).split(), [p, s])
         # The statement goes back (its path is on main now): the proof goes back with it, never alone.
         self.git('fetch', '-q', 'origin', writer.MAIN)
@@ -712,18 +712,18 @@ class LaneRecheck(fixture.PublisherTest):
         self.assertEqual(len(lanes), 2)
         self.assertEqual(writer_admission.publisher_landings(sorted(lanes) + ['0' * 40]),
                          ('035', {m: 'staged' for m in lanes}))
+        # (round 12: by the row's key too: the [batch] PR 96, the [site] receipt 96)
+        rows = (('batch', 'proofs/r96.lean'), ('site', 'statements/r96s.lean'))
         for merge in lanes:
-            for lane in ('batch', 'site'):
-                self.assertEqual(writer_admission.settle_items(lane, merge, ['proofs/r96.lean', 'statements/r96s.lean']),
-                                 'none')
+            for lane, path in rows:
+                self.assertEqual(writer_admission.settle_items(lane, merge, '96', [path]), 'none')
         # (a lane's own commit, main before the push: never named)
         self.assertEqual(writer_admission.publisher_landings([plan['main_before']]), ('035', {}))
         publisher.transport = real
         publisher.step()   # (the recovery: the push is on main, confirmed)
         self.assertIsNone(writer.current_plan())
         self.assertEqual(writer_admission.publisher_landings(sorted(lanes)), ('035', {m: 'confirmed' for m in lanes}))
-        answers = {writer_admission.settle_items(lane, merge, ['proofs/r96.lean', 'statements/r96s.lean'])
-                   for merge in lanes for lane in ('batch', 'site')}
+        answers = {writer_admission.settle_items(lane, merge, '96', [path]) for merge in lanes for lane, path in rows}
         self.assertEqual(answers, {'settled', 'none'})  # (each commit settles in its own lane only)
         self.assertEqual(sql('SELECT count(*) FROM merger_handoff.credit c JOIN merger_handoff.review r '
                              "ON r.id = c.review_id WHERE r.lane <> 'pr' AND c.acknowledged_at IS NULL"), '0')
