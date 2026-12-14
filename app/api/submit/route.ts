@@ -1,7 +1,7 @@
 import { guarded, json } from "@/lib/desk";
 import { acceptSubmission, PROTOCOL, readLimited, checkpointState, restoreGate, SUBMIT_BODY_MAX } from "@/lib/submitcore";
 import { freshMainSnapshot, isShorter, normLen } from "@/lib/mainindex";
-import { githubKeys, mainIndexMaxAgeMs, submitDbMaxBytes, submitLive, submitRestoreGuard, submitSeqMark, submitSiteBytesPerDay, submitStore } from "@/lib/submitenv";
+import { githubKeys, mainIndexMaxAgeMs, submitIntakeLimits, submitLive, submitRestoreGuard, submitSeqMark, submitStore } from "@/lib/submitenv";
 
 /**
  * Submissions through the site: signed, checked at the door, stored, receipted (lib/submitcore.ts); while the site is
@@ -10,7 +10,7 @@ import { githubKeys, mainIndexMaxAgeMs, submitDbMaxBytes, submitLive, submitRest
  */
 export async function GET() {
   const live = await submitLive(), store = submitStore();
-  return json({ ...PROTOCOL, limits: { ...PROTOCOL.limits, siteBytesPerDay: submitSiteBytesPerDay(), dbMaxBytes: submitDbMaxBytes() }, enabled: Boolean(store), mode: live ? "live" : "shadow", ...(store ? { receipts: await receiptsState(store) } : {}) });
+  return json({ ...PROTOCOL, limits: { ...PROTOCOL.limits, ...submitIntakeLimits() }, enabled: Boolean(store), mode: live ? "live" : "shadow", ...(store ? { receipts: await receiptsState(store) } : {}) });
 }
 /**
  * Whether receipts are issued now, and the restore guard as this deployment reads it (KV, docs/site-submissions.md):
@@ -47,7 +47,7 @@ async function post(req: Request) {
   if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "bad_request" }, 400);
   const now = new Date();
   const out = await acceptSubmission(store, githubKeys, body as Record<string, unknown>, now, {
-    live: await submitLive(), guard: await submitRestoreGuard(), siteBytesPerDay: submitSiteBytesPerDay(), dbMaxBytes: submitDbMaxBytes(), seqMark: submitSeqMark,
+    live: await submitLive(), guard: await submitRestoreGuard(), limits: submitIntakeLimits(), seqMark: submitSeqMark,
     // main as the batch job last synced it (lib/mainindex.ts), ONE snapshot: advisory mainHints for receipted files it
     // says cannot land (never a refusal: lib/submitcore.ts mainHints); no index, a sync in progress, or one older than
     // MAIN_INDEX_MAX_AGE_MS (the Worker variable overrides it): no hints

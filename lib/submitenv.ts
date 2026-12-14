@@ -1,7 +1,8 @@
 import "server-only";
 import { env } from "cloudflare:workers";
-import { githubKeyLookup, kvSeqMark, LIMITS, liveStrict, restoreGuardReader, restoreGuardStrict, type GuardKV, type KeyKV, type RestoreGuard, type SeqMark, type SeqMarkKV } from "@/lib/submitcore";
+import { githubKeyLookup, intakeLimits, kvSeqMark, type IntakeLimits, liveStrict, restoreGuardReader, restoreGuardStrict, type GuardKV, type KeyKV, type RestoreGuard, type SeqMark, type SeqMarkKV } from "@/lib/submitcore";
 import { D1SubmitStore, type D1Like } from "@/lib/submitstore";
+import { BlobBodies, parseBlobMode, type R2Like } from "@/lib/submitblobs";
 import { MAIN_GEN_GUARD, MAIN_INDEX_MAX_AGE_MS } from "@/lib/mainindex";
 import { prerequisiteOf } from "@/lib/prereq";
 
@@ -20,8 +21,26 @@ export function submitStore(): D1SubmitStore | null {
     keepLoneHours: hours(e.SUBMIT_KEEP_LONE_HOURS), keepMaxHours: hours(e.SUBMIT_KEEP_MAX_HOURS),   // 72, 96
     mainIndexMaxAgeMs: mainIndexMaxAgeMs(),   // (the claim's filed-early rule uses the door's freshness window)
     prereqHold: { prerequisiteOf, mainGenGuard: MAIN_GEN_GUARD },
+    bodies: submitBlobBodies(),
   }) : null;
   return store;
+}
+/**
+ * Where file bodies are written and read (lib/submitblobs.ts): the R2 binding SUBMISSION_BLOBS (optional; without it
+ * bodies stay in D1 whatever the switch says) and the switch SUBMIT_BLOB_MODE: d1 (default) | dual | r2. Both are read
+ * once per isolate; declare them in cloudflare.config.ts (a deploy replaces variables set in the dashboard).
+ */
+export function submitBlobBodies(): BlobBodies {
+  const e = env as unknown as { SUBMISSION_BLOBS?: R2Like; SUBMIT_BLOB_MODE?: unknown };
+  return new BlobBodies(e.SUBMISSION_BLOBS ?? null, parseBlobMode(e.SUBMIT_BLOB_MODE));
+}
+/**
+ * The door's intake caps (lib/submitcore.ts intakeLimits, INTAKE_ENV): SUBMIT_SUBMISSIONS_PER_HOUR, SUBMIT_FILES_PER_DAY,
+ * SUBMIT_BYTES_PER_DAY (per handle), SUBMIT_SITE_BYTES_PER_DAY and SUBMIT_DB_MAX_BYTES; each a whole number > 0, else
+ * LIMITS' value. (With SUBMIT_BLOB_MODE=r2 the database cap counts metadata only: lib/submitstore.ts reserve.)
+ */
+export function submitIntakeLimits(): IntakeLimits {
+  return intakeLimits(env as unknown as Record<string, unknown>);
 }
 
 const kv = () => (env as unknown as { DESK_KV?: KeyKV }).DESK_KV ?? null;
@@ -80,14 +99,12 @@ export const githubKeys = githubKeyLookup(kv);
  * (env, bindings.text): the deploy workflow replaces variables set in the dashboard. Anything else: the default.
  */
 export function submitSiteBytesPerDay(): number {
-  const v = Number(String((env as unknown as { SUBMIT_SITE_BYTES_PER_DAY?: unknown }).SUBMIT_SITE_BYTES_PER_DAY ?? "").trim() || NaN);
-  return Number.isSafeInteger(v) && v > 0 ? v : LIMITS.siteBytesPerDay;
+  return submitIntakeLimits().siteBytesPerDay;
 }
 /** The database size past which the door receives nothing (lib/submitcore.ts LIMITS.dbMaxBytes, 7 GB): the Worker
  * variable SUBMIT_DB_MAX_BYTES (bytes; declared in cloudflare.config.ts so a deploy keeps it). Anything else: the default. */
 export function submitDbMaxBytes(): number {
-  const v = Number(String((env as unknown as { SUBMIT_DB_MAX_BYTES?: unknown }).SUBMIT_DB_MAX_BYTES ?? "").trim() || NaN);
-  return Number.isSafeInteger(v) && v > 0 ? v : LIMITS.dbMaxBytes;
+  return submitIntakeLimits().dbMaxBytes;
 }
 /**
  * How old the site's index of main may be and still give hints at the door (mainHints: already_on_main, not_shorter):

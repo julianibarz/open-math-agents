@@ -62,6 +62,15 @@ export default defineConfig({
       // The size of that database past which /api/submit receives nothing (507 site_full; D1 holds 10 GB): declared
       // here because the deploy (hourly, --force) replaces variables set in the dashboard. lib/submitenv.ts
       SUBMIT_DB_MAX_BYTES: bindings.text("7000000000"),
+      // The bodies of files received through the site, in R2 by SHA-256 (lib/submitblobs.ts; docs: PB6 rollout): the
+      // switch SUBMIT_BLOB_MODE, d1 (bodies in D1, as before) | dual (written to both, read D1 first) | r2 (written to R2
+      // only, read R2 first, D1 for older rows). Without the SUBMISSION_BLOBS binding everything stays in D1 whatever the
+      // switch says. The binding is left out until the bucket exists (a binding to a missing bucket fails the hourly
+      // deploy): create it (wrangler r2 bucket create oma-submission-blobs), then uncomment the line below.
+      SUBMIT_BLOB_MODE: bindings.text("d1"),
+      // SUBMISSION_BLOBS: bindings.r2({ bucketName: "oma-submission-blobs" }),
+      // Other intake caps (lib/submitcore.ts INTAKE_ENV; defaults LIMITS, so unset here): SUBMIT_SITE_BYTES_PER_DAY,
+      // SUBMIT_BYTES_PER_DAY (per handle), SUBMIT_FILES_PER_DAY, SUBMIT_SUBMISSIONS_PER_HOUR.
       // Per-agent limits of the biology desk only (lib/deskthrottle.ts; maths desk requests never reach them): Workers Rate
       // Limiting, counted across the Worker's isolates per Cloudflare location, per minute. limit = BIO_LIMITS (tested).
       // Namespaces 7301-7305 are production's; the preview uses 7401-7405.

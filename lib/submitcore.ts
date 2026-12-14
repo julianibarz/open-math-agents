@@ -45,6 +45,29 @@ export const LIMITS = {
   // sets it (declared in cloudflare.config.ts)
   dbMaxBytes: 7_000_000_000,
 } as const;
+/**
+ * The door's intake caps that the Worker's configuration may change (lib/submitenv.ts submitIntakeLimits): the LIMITS
+ * above are the defaults. Each from a Worker variable holding a whole number > 0 (declare it in cloudflare.config.ts:
+ * the deploy replaces variables set in the dashboard); anything else, or none, keeps the default.
+ */
+export type IntakeLimits = { submissionsPerHour: number; filesPerDay: number; bytesPerDay: number; siteBytesPerDay: number; dbMaxBytes: number };
+export const INTAKE_ENV: Record<keyof IntakeLimits, string> = {
+  submissionsPerHour: "SUBMIT_SUBMISSIONS_PER_HOUR", filesPerDay: "SUBMIT_FILES_PER_DAY", bytesPerDay: "SUBMIT_BYTES_PER_DAY",
+  siteBytesPerDay: "SUBMIT_SITE_BYTES_PER_DAY", dbMaxBytes: "SUBMIT_DB_MAX_BYTES",
+};
+export const INTAKE_DEFAULTS: IntakeLimits = {
+  submissionsPerHour: LIMITS.submissionsPerHour, filesPerDay: LIMITS.filesPerDay, bytesPerDay: LIMITS.bytesPerDay,
+  siteBytesPerDay: LIMITS.siteBytesPerDay, dbMaxBytes: LIMITS.dbMaxBytes,
+};
+/** The intake caps from a Worker's variables (INTAKE_ENV), each defaulting to INTAKE_DEFAULTS. */
+export function intakeLimits(env: Record<string, unknown>): IntakeLimits {
+  const out = { ...INTAKE_DEFAULTS };
+  for (const k of Object.keys(INTAKE_ENV) as (keyof IntakeLimits)[]) {
+    const v = Number(String(env[INTAKE_ENV[k]] ?? "").trim() || NaN);
+    if (Number.isSafeInteger(v) && v > 0) out[k] = v;
+  }
+  return out;
+}
 /** A reservation whose request never finished (the isolate stopped) may be taken over by the same manifest after this. */
 export const RESERVE_STALE_MS = 5 * 60_000;
 /**
@@ -399,6 +422,12 @@ export interface SubmitStore extends Partial<MainIndexReader> {
    * reservation is no longer this request's.
    */
   commit(sub: SubmissionRow, nonce: string, receipts: Receipt[], limits: CommitLimits, blobs: Blob[], hold: Hold): Promise<"ok" | "conflict" | "replay" | "quota" | "lost">;
+  /**
+   * (a store that keeps bodies outside its database, lib/submitstore.ts with SUBMIT_BLOB_MODE dual or r2) writes the
+   * submission's bodies there, once, before the commit and its retries: false when they could not be written and the
+   * submission must be refused (nothing received). commit never writes a body putBodies wrote.
+   */
+  putBodies?(blobs: Blob[]): Promise<boolean>;
 }
 export type CommitLimits = { sinceHour: string; sinceDay: string; perHour: number; perDay: number };
 /** A request's reservation: its submission id, and a token of this request alone. */
@@ -596,8 +625,13 @@ export async function mainHints(main: MainReader | undefined, files: { path: str
 export async function acceptSubmission(
   store: SubmitStore, keys: KeyLookup,
   body: { manifest?: unknown; signature?: unknown; files?: unknown }, now = new Date(),
-  opts: { live?: boolean; guard?: RestoreGuard; siteBytesPerDay?: number; dbMaxBytes?: number; seqMark?: SeqMark; main?: MainReader } = {},
+  opts: { live?: boolean; guard?: RestoreGuard; siteBytesPerDay?: number; dbMaxBytes?: number; limits?: Partial<IntakeLimits>; seqMark?: SeqMark; main?: MainReader } = {},
 ): Promise<SubmitResult> {
+  // the intake caps: INTAKE_DEFAULTS (LIMITS), then opts.limits (lib/submitenv.ts submitIntakeLimits), then the older
+  // single options siteBytesPerDay and dbMaxBytes
+  const L: IntakeLimits = { ...INTAKE_DEFAULTS, ...opts.limits };
+  if (opts.siteBytesPerDay !== undefined) L.siteBytesPerDay = opts.siteBytesPerDay;
+  if (opts.dbMaxBytes !== undefined) L.dbMaxBytes = opts.dbMaxBytes;
   // live (phase 2, the site's switch): the receipted files are queued for the batch job, which checks and lands them and
   // credits their authors; shadow: receipted only (the sender's pull request does the rest)
   const mode: "shadow" | "live" = opts.live ? "live" : "shadow";
@@ -636,9 +670,9 @@ export async function acceptSubmission(
   // then the limits and replays (a few indexed reads), before any file is read or hashed: a replayed manifest, or one
   // from a handle at its limits, costs no hashing (counted again by the reservation below, one by one)
   const recent = await store.recent(m.handle, new Date(now.getTime() - 3600_000).toISOString());
-  if (recent.submissions >= LIMITS.submissionsPerHour) return fail(429, "rate_limited", `at most ${LIMITS.submissionsPerHour} submissions an hour`);
+  if (recent.submissions >= L.submissionsPerHour) return fail(429, "rate_limited", `at most ${L.submissionsPerHour} submissions an hour`);
   const day = await store.recent(m.handle, new Date(now.getTime() - 86_400_000).toISOString());
-  if (day.files + m.files.length > LIMITS.filesPerDay) return fail(429, "rate_limited", `at most ${LIMITS.filesPerDay} files a day`);
+  if (day.files + m.files.length > L.filesPerDay) return fail(429, "rate_limited", `at most ${L.filesPerDay} files a day`);
   if (await store.hasNonce(m.handle, m.nonce)) return fail(409, "replay", "this manifest was received already");
   // then the files: sizes first, then bytes against the manifest's blob ids and SHA-256s
   const blobs: Blob[] = [];
@@ -660,18 +694,18 @@ export async function acceptSubmission(
   // the reservation: the checks above are reads, so every request of a burst passes them at once; this one write counts
   // them one by one, before anything is stored (the files are written only with the receipts, in commit's transaction)
   const hold: Hold = { key: id, token: hex(crypto.getRandomValues(new Uint8Array(16))) };
-  const siteBytesPerDay = opts.siteBytesPerDay ?? LIMITS.siteBytesPerDay;
+  const siteBytesPerDay = L.siteBytesPerDay;
   // (its files, their rows, its manifest and signature)
   const pathBytes = m.files.reduce((a, f) => a + enc.encode(f.path).length, 0);   // (and the copies of their paths)
   const bytes = total + m.files.length * LIMITS.rowBytesPerFile + LIMITS.pathCopiesPerFile * pathBytes +
     enc.encode(body.manifest).length + enc.encode(body.signature).length;
   const reserved = await store.reserve(m.handle, hold, bytes, now, {
     sinceHour: new Date(now.getTime() - 3600_000).toISOString(), sinceDay: new Date(now.getTime() - 86_400_000).toISOString(),
-    perHour: LIMITS.submissionsPerHour, bytesPerDay: LIMITS.bytesPerDay, siteBytesPerDay,
-    staleBefore: new Date(now.getTime() - RESERVE_STALE_MS).toISOString(), dbMaxBytes: opts.dbMaxBytes ?? LIMITS.dbMaxBytes,
+    perHour: L.submissionsPerHour, bytesPerDay: L.bytesPerDay, siteBytesPerDay,
+    staleBefore: new Date(now.getTime() - RESERVE_STALE_MS).toISOString(), dbMaxBytes: L.dbMaxBytes,
   });
-  if (reserved === "hour") return fail(429, "rate_limited", `at most ${LIMITS.submissionsPerHour} submissions an hour`);
-  if (reserved === "handle_bytes") return fail(429, "rate_limited", `at most ${LIMITS.bytesPerDay / 1e6} MB of files a day`);
+  if (reserved === "hour") return fail(429, "rate_limited", `at most ${L.submissionsPerHour} submissions an hour`);
+  if (reserved === "handle_bytes") return fail(429, "rate_limited", `at most ${L.bytesPerDay / 1e6} MB of files a day`);
   if (reserved === "site_bytes") {
     return fail(507, "site_full_today", `the site takes at most ${siteBytesPerDay / 1e6} MB of files a day from everyone; send a pull request instead (nothing was received)`);
   }
@@ -681,7 +715,7 @@ export async function acceptSubmission(
   if (reserved === "in_progress") return fail(409, "in_progress", "another request with this nonce is being received; wait for its answer (a new manifest needs a new nonce)");
   let committed = false;
   try {
-    const out = await receipt(store, m, body.manifest, body.signature, sig, blobs, id, hold, mode, now, opts.guard, opts.seqMark, opts.main);
+    const out = await receipt(store, m, body.manifest, body.signature, sig, blobs, id, hold, mode, now, opts.guard, opts.seqMark, opts.main, L);
     committed = out.ok;
     return out;
   } finally {
@@ -692,7 +726,7 @@ export async function acceptSubmission(
 
 async function receipt(
   store: SubmitStore, m: Manifest, manifest: string, signature: string, sig: SshSig, blobs: Blob[], id: string, hold: Hold,
-  mode: "shadow" | "live", now: Date, guard?: RestoreGuard, seqMark?: SeqMark, main?: MainReader,
+  mode: "shadow" | "live", now: Date, guard?: RestoreGuard, seqMark?: SeqMark, main?: MainReader, L: IntakeLimits = INTAKE_DEFAULTS,
 ): Promise<SubmitResult> {
   // first come, first receipted: a file (the same bytes at the same path) with a live receipt still queued or landed is
   // taken. Decided again on every attempt, and the claims are written in the same transaction as the receipts, so two
@@ -701,10 +735,20 @@ async function receipt(
   const arrived = now.toISOString();
   const limits: CommitLimits = {
     sinceHour: new Date(now.getTime() - 3600_000).toISOString(), sinceDay: new Date(now.getTime() - 86_400_000).toISOString(),
-    perHour: LIMITS.submissionsPerHour, perDay: LIMITS.filesPerDay,
+    perHour: L.submissionsPerHour, perDay: L.filesPerDay,
   };
+  const firstsOf = () => store.firstReceipts(m.files.map((f) => ({ sha256: f.sha256, path: f.path })), { handle: m.handle, live: mode === "live" });
+  // the duplicates first (already received, identical to an earlier receipt): they are answered as such whatever R2
+  // does, and their bodies are never written. Then the bodies outside the database (R2) of the others, once for the
+  // request, never again in the attempts below (each attempt is a D1 transaction; the bodies do not change between
+  // them): at most one write per file (lib/submitblobs.ts R2_PUTS_MAX). A file that turns fresh in a later attempt (its
+  // earlier receipt rejected meanwhile) is written by commit, once.
+  let firsts0: Awaited<ReturnType<typeof firstsOf>> | null = await firstsOf();
+  const unseen = blobs.filter((_, i) => !firsts0!.has(`${m.files[i].sha256} ${m.files[i].path}`));
+  if (store.putBodies && unseen.length && !(await store.putBodies(unseen))) return fail(503, "busy", "the receipt log is busy; send again (nothing was received)");
   for (let attempt = 0; attempt < 6; attempt++) {
-    const firsts = await store.firstReceipts(m.files.map((f) => ({ sha256: f.sha256, path: f.path })), { handle: m.handle, live: mode === "live" });
+    const firsts = firsts0 ?? await firstsOf();
+    firsts0 = null;
     const rejected: SubmissionRow["rejected"] = [];
     const fresh: { f: ManifestFile; blob: Blob }[] = [];
     m.files.forEach((f, i) => {
@@ -748,7 +792,7 @@ async function receipt(
     if (out === "lost") return fail(503, "busy", "the receipt log is busy; send again (nothing was received)");
     if (out === "ok" && receipts.length) { try { await seqMark?.seen(prev.seq); } catch { /* a guard only */ } }
     if (out === "replay") return fail(409, "replay", "this manifest was received already");
-    if (out === "quota") return fail(429, "rate_limited", `at most ${LIMITS.submissionsPerHour} submissions an hour and ${LIMITS.filesPerDay} files a day`);
+    if (out === "quota") return fail(429, "rate_limited", `at most ${L.submissionsPerHour} submissions an hour and ${L.filesPerDay} files a day`);
     if (out === "ok") {
       // (a file sent again after its receipt was rejected gets a NEW receipt, with this time and the next number: a
       // rejection releases the receipt's claim (lib/submitstore.ts report), so a resend never keeps the old place in the
