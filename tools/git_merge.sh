@@ -22,7 +22,18 @@ set -uo pipefail
 # name carries it, so a leader can tell how much of the worker's 1200 s is already gone (request_can_wait).
 GM_T0NS=$(date +%s%N)
 G="git -C base"
-fail() { echo "$1" >&2; exit "${2:-1}"; }
+HEAD_DEFERRED=0 HEAD_UNCONFIRMED=0 alternate_head=0 current_seen=""
+# Intake: a deferral (exit 3) of a head nobody could confirm (deferred to the leader, whose live read found it moved or
+# its pull ref missing: HEAD_UNCONFIRMED), or that was confirmed only by the alternate read, is noted for the review
+# (OMA_INTAKE_FLAG): its retry takes today's path, whose own head check recovers a missing pull ref (alternate head).
+# Any other deferral (a 429 or a refused push after the leader confirmed the head, a blocked writer, the cooldown)
+# says nothing about the head: the record stays usable for the retry.
+fail() {
+  if [[ ${2:-1} == 3 && -n ${OMA_INTAKE_BLOB:-} && -n ${OMA_INTAKE_FLAG:-} ]] && (( HEAD_UNCONFIRMED || alternate_head )); then
+    : > "$OMA_INTAKE_FLAG" 2>/dev/null || :
+  fi
+  echo "$1" >&2; exit "${2:-1}"
+}
 if [[ -r base/tools/merger_spacing.sh ]]; then
   source base/tools/merger_spacing.sh
 elif [[ ${OMA_WRITER_SPACING:-} == 1 ]]; then
@@ -37,7 +48,6 @@ printf '%s' "$FPATH" | grep -Eq "^(proofs|reductions|statements)/[A-Za-z0-9_.'-]
 # the head may not have moved since the check
 # The optional narrow advertisement still reads the live remote. Only a complete
 # positive reply can replace ls-remote. Shadow mode always uses the ordinary read.
-alternate_head=0 current_seen=""
 verify_current_head() {
   local policy="${GITHUB_WORKSPACE:-}/base/.github/merger-head-reads"
   local slot="${PWD##*/work_}" mode limit expiry extra start matched=no current
@@ -70,16 +80,37 @@ verify_current_head() {
   [[ $(python3 -I base/tools/verify_writer_head.py --alternate "$PR") == "$HEAD_SHA"$'\t'"refs/pull/$PR/head" ]] || return 1
   alternate_head=1
 }
-verify_current_head || fail "the pull request's head moved (refs/pull/$PR/head: ${current_seen:-unread}, checked $HEAD_SHA)"
-if ! $G cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null; then
-  if (( alternate_head )); then
-    timeout -k 1 30 $G fetch -q --no-tags --depth 2 origin "refs/pull/$PR/merge" &&
-      [[ $($G rev-parse --verify 'FETCH_HEAD^2') == "$HEAD_SHA" ]] || fail "cannot fetch the confirmed head" 3
-  else
-    $G fetch -q --no-tags --depth 1 origin "refs/pull/$PR/head" || fail "cannot fetch the head"
+confirm_head() {  # the head is still the pull request's, and its commit and the file are here
+  verify_current_head || fail "the pull request's head moved (refs/pull/$PR/head: ${current_seen:-unread}, checked $HEAD_SHA)"
+  if ! $G cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null; then
+    if (( alternate_head )); then
+      timeout -k 1 30 $G fetch -q --no-tags --depth 2 origin "refs/pull/$PR/merge" &&
+        [[ $($G rev-parse --verify 'FETCH_HEAD^2') == "$HEAD_SHA" ]] || fail "cannot fetch the confirmed head" 3
+    else
+      $G fetch -q --no-tags --depth 1 origin "refs/pull/$PR/head" || fail "cannot fetch the head"
+    fi
   fi
+  BLOB=$($G rev-parse "$HEAD_SHA:$FPATH" 2>/dev/null) || fail "the file is not in the head"
+}
+# Intake (tools/merger_intake.sh): the review checked the file as GitHub's blob at this head (its bytes hash to the
+# id, written here). Under the paced writer (OMA_WRITER_SPACING=1) every ordinary group has each head confirmed live
+# right before its push (lead: confirm_paced_refs, or the filtered builder's pinned fetch) and fetches the heads it
+# lacks in one fetch, so this request reads nothing from GitHub now. Every other way out (a merge alone, a hand-off
+# to the dedicated writer) confirms and fetches the head first, as before (ensure_head).
+if [[ ${OMA_INTAKE_BLOB:-} =~ ^[0-9a-f]{40}$ && ${OMA_WRITER_SPACING:-} == 1 && -z ${OMA_MERGE_ALONE:-} ]] &&
+   [[ $($G cat-file -t "$OMA_INTAKE_BLOB" 2>/dev/null) == blob ]]; then
+  HEAD_DEFERRED=1 BLOB=$OMA_INTAKE_BLOB
+else
+  confirm_head
 fi
-BLOB=$($G rev-parse "$HEAD_SHA:$FPATH" 2>/dev/null) || fail "the file is not in the head"
+ensure_head() {
+  (( HEAD_DEFERRED )) || return 0
+  local checked=$BLOB
+  HEAD_DEFERRED=0
+  confirm_head
+  [[ $BLOB == "$checked" ]] || fail "the file at the head is not the checked one"
+  (( ! alternate_head )) || fail "alternate head needs a freshly confirmed group" 3
+}
 # The title goes into a commit on main written by github-actions[bot], the identity tools/site_batch.sh's landings carry
 # too (and the single-parent fallback below has their shape). So it is one line: CR, LF and every other control
 # character become spaces (a title cannot add a body, a "Receipt:" line or a subject of its own), and a title that
@@ -169,6 +200,7 @@ landed_in_main() {  # 0 landed, 1 not (a main past MAIN without the tip in its l
 # The one-by-one merge (v1), used when the group commit hands a request back.
 merge_alone() {
   local TRY C OUT MAIN CHANGES TREE RES PRC
+  ensure_head
   for TRY in 1 2 3 4 5 6 7 8 9 10; do
     flock -w 1200 8 || fail "main locked"
     writer_pacing_ready || fail "writer cooldown" 3
@@ -246,6 +278,7 @@ if [[ -n ${GITHUB_WORKSPACE:-} && -r "$GITHUB_WORKSPACE/base/.github/merger-writ
       ${OMA_ORDER_MODE:-} == use && -n ${OMA_WRITER_TURN:-} ]]; then
   if [[ ${OMA_WRITER_READY:-} == yes && ! -e "$GITHUB_WORKSPACE/budget_low" ]] &&
       source base/tools/merger_handoff.sh && LIMIT=$(handoff_limit "$GITHUB_WORKSPACE" "$(date +%s)" 2>/dev/null); then
+    ensure_head
     (( ! alternate_head )) || fail "alternate head needs an ordinary group" 3
     if ! { mkdir -p -- "${OMA_WRITER_TURN%/*}" && printf '%s\t%s\n' "$PR" "$FPATH" > "$OMA_WRITER_TURN.tmp" &&
            mv "$OMA_WRITER_TURN.tmp" "$OMA_WRITER_TURN"; }; then
@@ -255,7 +288,10 @@ if [[ -n ${GITHUB_WORKSPACE:-} && -r "$GITHUB_WORKSPACE/base/.github/merger-writ
     begin_writer_handoff "$GITHUB_WORKSPACE" "$PWD/writer-waiting" "$LIMIT" || :
   fi
 fi
-trap 'rm -f -- "$Q/req/.$RID" "$Q/req/$RID" "$Q/req/.rq.$RID" "$Q/req/.t0.$RID" "$Q/res/.alone.$RID" "$PWD/writer-waiting"' EXIT
+trap 'rm -f -- "$Q/req/.$RID" "$Q/req/$RID" "$Q/req/.rq.$RID" "$Q/req/.t0.$RID" "$Q/res/.alone.$RID" "$PWD/writer-waiting" "$Q/req/.hd.$RID"' EXIT
+# Intake: this request's head is left to the leader's live read (HEAD_DEFERRED); the leader tells it apart (DEFER
+# "head", confirm_paced_refs) when that read does not show the head. Without the marker results are written as today.
+(( ! HEAD_DEFERRED )) || : > "$Q/req/.hd.$RID" || :
 # When this worker's whole verdict started (tools/verdict_one.sh, under merger_loop.sh's 1200 s timeout): a leader
 # keeps an unbuilt request for the next paced group only if that still fits (alone_can_wait). None: never kept so.
 [[ ! ${OMA_VERDICT_T0:-} =~ ^[1-9][0-9]{9}$ ]] || printf '%s\n' "$OMA_VERDICT_T0" > "$Q/req/.t0.$RID" || :
@@ -634,7 +670,8 @@ confirm_paced_refs() {
       moved+=("$request")
     fi
   done
-  if (( ${#moved[@]} )); then finish_group DEFER "${moved[@]}"; fi
+  # (noted "head" for an intake request, whose head this read alone confirms: the worker tells its review, fail())
+  if (( ${#moved[@]} )); then GROUP_NOTE=head finish_group DEFER "${moved[@]}"; fi
   REQS=("${eligible[@]}")
 }
 
@@ -1361,11 +1398,12 @@ lead() {
 }
 
 finish_group() {
-  local status=$1 request
+  local status=$1 request note
   shift
   (( $# )) || set -- "${REQS[@]}"
   for request in "$@"; do
-    printf '%s\t-\n' "$status" > "$Q/res/.$request" && mv "$Q/res/.$request" "$Q/res/$request"
+    note=-; [[ -z ${GROUP_NOTE:-} || ! -e $Q/req/.hd.$request ]] || note=$GROUP_NOTE
+    printf '%s\t%s\n' "$status" "$note" > "$Q/res/.$request" && mv "$Q/res/.$request" "$Q/res/$request"
     rm -f "$Q/req/$request"
   done
 }
@@ -1418,7 +1456,8 @@ for (( ROUND=1; ROUND<=12; ROUND++ )); do
       OK) echo "$X"; exit 0 ;;
       JOURNALED) : > writer-receipt.flag; echo "$X"; exit 0 ;;
       RULE) fail "$X" 2 ;;
-      DEFER) fail "durable group publication not confirmed" 3 ;;
+      DEFER) if [[ $X == head ]] && (( HEAD_DEFERRED )); then HEAD_UNCONFIRMED=1; fi
+             fail "durable group publication not confirmed" 3 ;;
       FAIL) fail "$X" ;;
       *) (( ! alternate_head )) || fail "alternate head needs a freshly confirmed group" 3; merge_alone ;;
     esac
