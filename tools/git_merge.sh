@@ -23,6 +23,9 @@ set -uo pipefail
 GM_T0NS=$(date +%s%N)
 G="git -C base"
 HEAD_DEFERRED=0 HEAD_UNCONFIRMED=0 alternate_head=0 current_seen="" pooled_blob=""
+# Pooling (pool_checked_addition) is for the startup head check only. A deferred intake head confirmed later
+# (ensure_head: merge alone, hand-off) is fetched, never pooled: those callers cannot use a pooled request.
+pool_allowed=1
 # Intake: a deferral (exit 3) of a head nobody could confirm (deferred to the leader, whose live read found it moved or
 # its pull ref missing: HEAD_UNCONFIRMED), or that was confirmed only by the alternate read, is noted for the review
 # (OMA_INTAKE_FLAG): its retry takes today's path, whose own head check recovers a missing pull ref (alternate head).
@@ -97,7 +100,7 @@ verify_current_head() {
 # once. Never infer object identity from the PR number or the local path.
 pool_checked_addition() {
   local root=${GITHUB_WORKSPACE:-} slot="${PWD##*/work_}" mode limit expiry extra receipt until
-  [[ -n $root && ${OMA_WRITER_SPACING:-} == 1 && ${OMA_ORDER_MODE:-} == use &&
+  [[ $pool_allowed == 1 && -n $root && ${OMA_WRITER_SPACING:-} == 1 && ${OMA_ORDER_MODE:-} == use &&
      ${OMA_WRITER_READY:-} == yes && -z ${OMA_MERGE_ALONE:-} && $alternate_head == 0 &&
      $MODE == new && $FPATH == proofs/* && $slot =~ ^[1-9][0-9]?$ &&
      ! -e $root/base/.github/merger-filtered-groups && -r $root/base/.github/merger-group-fetch &&
@@ -128,8 +131,12 @@ unread_policy_current() {
 # The two streams stay separate so a partial answer or refusal cannot count
 # as silence. A recovered worker can only join a revalidated .pool- group.
 read_slow_group_head() {
-  local fd result probe="" api_rc=1 status=1
-  trap 'rm -f -- gm_head.out gm_head.err' EXIT
+  local fd result probe="" api_rc=1 status=1 outer_trap
+  local -a outer=()
+  # Keep an outer EXIT trap (the spool cleanup set before the request is published) while this one is in place.
+  outer_trap=$(trap -p EXIT)
+  [[ -z $outer_trap ]] || eval "outer=($outer_trap)"
+  trap "rm -f -- gm_head.out gm_head.err${outer[2]:+; ${outer[2]}}" EXIT
   exec {fd}< <(
     rc=0
     timeout -k 2 30 $G ls-remote origin "refs/pull/$PR/head" > gm_head.out 2> gm_head.err || rc=$?
@@ -168,7 +175,7 @@ read_slow_group_head() {
     fi
   fi
   rm -f -- gm_head.out gm_head.err
-  trap - EXIT
+  if [[ -n $outer_trap ]]; then eval "$outer_trap"; else trap - EXIT; fi
   (( status != 3 )) || fail "Git head unavailable for checked group" 3
   return "$status"
 }
@@ -201,9 +208,10 @@ fi
 ensure_head() {
   (( HEAD_DEFERRED )) || return 0
   local checked=$BLOB
-  HEAD_DEFERRED=0
+  HEAD_DEFERRED=0 pool_allowed=0
   confirm_head
-  [[ $BLOB == "$checked" ]] || fail "the file at the head is not the checked one"
+  # (fails closed: a pooled confirmation reads no BLOB at the head)
+  [[ -z $pooled_blob && -n $BLOB && $BLOB == "$checked" ]] || fail "the file at the head is not the checked one"
   (( ! alternate_head )) || fail "alternate head needs a freshly confirmed group" 3
 }
 # The title goes into a commit on main written by github-actions[bot], the identity tools/site_batch.sh's landings carry
