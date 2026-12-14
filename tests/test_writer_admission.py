@@ -687,6 +687,87 @@ class PublisherStoreTest(Fixture):
                              input="x'; drop table merger_handoff.review; --\n", capture_output=True, text=True)
         self.assertNotEqual(bad.returncode, 0)
 
+    def test_publisher_landings_names_the_schema_explicitly(self):
+        # Round 7: which schema answers is read explicitly (035's schema_version row, revision >= 7, and
+        # publisher_landings()), never inferred from the function alone: a store with 035's tables but without the
+        # function, the row or that revision is an earlier 035 ("store unknown"; the lanes keep such a landing's credit
+        # owed), never "store 028" (a9a927c answered 028 for an earlier 035 that lacked the function).
+        def first():
+            out = subprocess.run([sys.executable, '-I', str(ROOT / 'tools/writer_admission.py'), 'publisher-landings'],
+                                 input=oid(0x97) + '\n', capture_output=True, text=True, check=True)
+            return out.stdout.split('\n')[0]
+
+        self.assertEqual(first(), 'store 035')
+        sql('ALTER FUNCTION merger_handoff.publisher_landings(text[]) RENAME TO publisher_landings_hidden;')
+        try:
+            self.assertEqual(first(), 'store unknown')
+        finally:
+            sql('ALTER FUNCTION merger_handoff.publisher_landings_hidden(text[]) RENAME TO publisher_landings;')
+        try:
+            sql("UPDATE merger_handoff.schema_version SET revision = 6 WHERE migration = '035';")
+            self.assertEqual(first(), 'store unknown')
+            sql("DELETE FROM merger_handoff.schema_version;")
+            self.assertEqual(first(), 'store unknown')
+            sql('ALTER TABLE merger_handoff.schema_version RENAME TO schema_version_hidden;')
+            try:
+                self.assertEqual(first(), 'store unknown')
+            finally:
+                sql('ALTER TABLE merger_handoff.schema_version_hidden RENAME TO schema_version;')
+        finally:
+            sql("INSERT INTO merger_handoff.schema_version VALUES ('035', 7) "
+                "ON CONFLICT (migration) DO UPDATE SET revision = 7;")
+        self.assertEqual(first(), 'store 035')
+
+    def frontier_ids(self, function='frontier'):
+        return [int(n) for n in sql(f'SELECT id FROM merger_handoff.{function}(50);').split()]
+
+    def site_row(self, key, files, head):
+        # files: (path, filing time) of one [site] row; the row's own filing time is its earliest receipt's
+        at = min(t for _, t in files)
+        request = dict(files=[dict(path=p, blob=oid(0x400 + n), mode='new', filing_at=t) for n, (p, t) in enumerate(files)],
+                       checked_base=self.base)
+        self.assertEqual(offer(lane_request('site', key, head, at, request)), 'acknowledged')
+        return self.stored('site', key)['id']
+
+    def test_crossed_per_file_filing_orders_never_deadlock_the_frontier(self):
+        # Round 7: two multi-file rows whose per-file filing orders cross (A first on x, B first on y, each holding
+        # both): under the per-path rule alone neither was ever in the frontier, and stage() refused both, for good.
+        # The head row (earliest by (filing_at, id)) whose wait cannot end by itself is eligible; it lands, then B.
+        sql('UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 0;')
+        self.open_admission()
+        x, y = 'proofs/x.lean', 'proofs/y.lean'
+        a = self.site_row('ca', [(x, '2026-12-13T10:00:00Z'), (y, '2026-12-13T10:30:00Z')], oid(0x501))
+        b = self.site_row('cb', [(x, '2026-12-13T10:10:00Z'), (y, '2026-12-13T10:20:00Z')], oid(0x502))
+        for function in ('frontier', 'frontier_by_lane', 'pending'):
+            self.assertEqual(self.frontier_ids(function), [a], function)
+        self.assertEqual(self.stage_gap((b, oid(0x502), oid(0x512))), 'f')  # B never passes the head
+        self.assertEqual(self.stage_gap((a, oid(0x501), oid(0x511))), 't')
+        self.assertEqual(sql(f"SELECT merger_handoff.confirm('{oid(0x511)}', '{oid(0xb)}');"), 't')
+        self.assertEqual(self.frontier_ids(), [b])
+
+    def test_a_cycle_of_three_rows_and_rows_beside_it_all_progress(self):
+        # Round 7: a longer cycle (A before B on x, B before C on y, C before A on z: no pair crosses) and a row beside
+        # it: the cycle's head is eligible with the unrelated row, never a row that shares its paths; and a row waiting
+        # only behind an eligible one keeps the per-path order (no head override then).
+        sql('UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 0;')
+        self.open_admission()
+        x, y, z, w = 'proofs/x.lean', 'proofs/y.lean', 'proofs/z.lean', 'proofs/w.lean'
+        a = self.site_row('ca', [(x, '2026-12-13T10:00:00Z'), (z, '2026-12-13T10:50:00Z')], oid(0x601))
+        b = self.site_row('cb', [(x, '2026-12-13T10:10:00Z'), (y, '2026-12-13T10:20:00Z')], oid(0x602))
+        c = self.site_row('cc', [(y, '2026-12-13T10:30:00Z'), (z, '2026-12-13T10:40:00Z')], oid(0x603))
+        e = self.site_row('ce', [(w, '2026-12-13T11:00:00Z')], oid(0x604))
+        self.assertEqual(self.frontier_ids(), [a, e])
+        self.assertEqual(self.stage_gap((a, oid(0x601), oid(0x611)), (e, oid(0x604), oid(0x611))), 't')
+        self.assertEqual(sql(f"SELECT merger_handoff.confirm('{oid(0x611)}', '{oid(0xb)}');"), 't')
+        self.assertEqual(self.frontier_ids(), [b])   # (B before C on y: the per-path order again)
+        self.reset()
+        self.open_admission()
+        # R holds x (10:00) and y (10:40); S holds only y, filed at 10:20: S goes first on y, R waits (no cycle).
+        r = self.site_row('cr', [(x, '2026-12-13T10:00:00Z'), (y, '2026-12-13T10:40:00Z')], oid(0x701))
+        s = self.site_row('cs', [(y, '2026-12-13T10:20:00Z')], oid(0x702))
+        self.assertEqual(self.frontier_ids(), [s])
+        self.assertEqual(self.stage_gap((r, oid(0x701), oid(0x711))), 'f')
+
     def test_a_return_reason_names_a_file_of_any_accepted_length(self):
         # Round 4: the store accepts any path the lanes may offer (no length cap: 028's path check), so a returned reason
         # naming one file has no cap either. 9702379 capped the stem at 200: return_lane raised for a 201-char stem, and

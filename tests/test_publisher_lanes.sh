@@ -137,7 +137,7 @@ rel=$(
 )
 [[ $rel == $'c c20261213100000002\nc c20261213100000003\nb c20261213100000001' ]] || fail "split_site_commits: $rel"
 
-# Every step of batch-pr.yml that lands a [batch] or [site] row can reach the decision store: the owner secret
+# Every step of batch-pr.yml that lands or credits a [batch] or [site] row can reach the decision store: the owner secret
 # OMA_WRITER_PG_URL and the CA variable in its env, the CA written to a file of its own (the site_land job included).
 python3 -I - "$here/.github/workflows/batch-pr.yml" <<'PY' || fail "batch-pr.yml: a landing step without the store's URL or CA"
 import sys, yaml
@@ -146,7 +146,9 @@ bad = []
 for name, job in jobs.items():
     for step in job.get('steps', []):
         run, env = step.get('run', ''), step.get('env', {}) or {}
-        lands = 'tools/batch_pr.sh' in run or ('tools/site_batch.sh' in run and 'SITE_SPLIT=land' in run)
+        # (round 7: and every step that credits: the claim job credits a claim with no work, or one whose receipts all
+        # landed earlier, so a publisher landing's credit there needs the store too)
+        lands = 'tools/batch_pr.sh' in run or ('tools/site_batch.sh' in run and ('SITE_SPLIT=land' in run or 'SITE_SPLIT=claim' in run))
         if lands and not ('OMA_WRITER_PG_URL' in env and 'OMA_WRITER_PG_CA_PEM' in env and 'OMA_WRITER_PG_CA_FILE' in run):
             bad.append(f"{name}: {step.get('name')}")
 print('\n'.join(bad), file=sys.stderr)
@@ -184,42 +186,61 @@ awk '/^lane_land_site\(\) \{/ { on = 1 } on && /^      "refused error"\)/ { e = 
   fail "site_batch.sh: an offer whose answer was lost is not kept as the pending row"
 # (and the pending row's recovery takes a row the store never had, "returned missing", as returned: planned again)
 grep -q "'returned missing'" "$here/supabase/pending-review/035_publisher.sql" || fail "035 outcome: an unknown row is not 'returned missing'"
-# the publisher's own line, the same in the lanes and the publisher (a hint for people reading main: nothing decides by it)
+# the publisher's own line, the same in the lanes and the publisher (round 7: the lanes decide by it whether to ask the store)
 [[ $(sed -nE "s/^PUBLISHED_BY = '(.*)'\$/\1/p" "$here/tools/writer_publish.py") == "$PUBLISHED_BY" ]] || fail "PUBLISHED_BY differs between batch_lib.sh and writer_publish.py"
 
-# Round 6: publisher_landing / publisher_landings_load: whose landing a commit is, from the decision store's own record
-# (writer_admission.py publisher-landings, 035 publisher_landings: confirmed, or staged and not confirmed yet), asked
-# ONCE for every commit of a sweep, never from GitHub (7695359 read the publisher's journal ref: a stale per-run cache,
-# one fetch per older landing in a cold sweep, and a commit without the "Published-by" line taken as a lane's own).
-# 0 the publisher's, 1 not, 2 the store not readable. No secret, or a 028-only store (one catalog read for the run,
-# PUBLISHER_STORE): nothing more is asked and every commit is a lane's own.
+# Round 7: publisher_landing / publisher_landings_load: whose landing a commit is. Decided locally first, from the
+# commit itself: without the publisher's "Published-by" line it is a lane's own (main's behaviour: NO store call,
+# whatever the secret or the store's health); with it, only the decision store's own record says (writer_admission.py
+# publisher-landings, 035 publisher_landings: confirmed, or staged and not confirmed yet), asked ONCE for every
+# line-carrying commit of a sweep. 0 the publisher's, 1 not, 2 unknown: a line-carrying commit with no secret, a store
+# not readable, a 028-only store or one that does not name itself 035 rev >= 7 ("store unknown"). a9a927c asked the store
+# about every commit whenever the secret was set (a DB outage stopped all crediting with the switch off) and took no
+# secret or a 028 store as "a lane's own" (a recovered publisher landing credited without its settle).
 {
   echo '#!/usr/bin/env bash'
   echo "echo \"\$*\" >> '$fx/store-calls'"
+  echo "cat > '$fx/store-asked'"
   echo '[[ $1 == publisher-landings ]] || exit 3'
   echo "[[ -e '$fx/store-down' ]] && exit 1"
   echo "if [[ -e '$fx/store-028' ]]; then echo 'store 028'; exit 0; fi"
+  echo "if [[ -e '$fx/store-unknown' ]]; then echo 'store unknown'; exit 0; fi"
   echo 'echo "store 035"'
-  echo "while read -r c; do grep -m1 \"^\$c \" '$fx/store-landings' || :; done"
+  echo "while read -r c; do grep -m1 \"^\$c \" '$fx/store-landings' || :; done < '$fx/store-asked'"
 } > "$fx/store.sh"
 chmod +x "$fx/store.sh"
 mkdir -p "$fx/gitlog"; real_git=$(command -v git)
 printf '#!/bin/sh\necho "$*" >> "%s/gitlog/calls"\nexec "%s" "$@"\n' "$fx" "$real_git" > "$fx/gitlog/git"; chmod +x "$fx/gitlog/git"
-C1=$(printf '1%.0s' {1..40}); C2=$(printf '2%.0s' {1..40}); C3=$(printf '3%.0s' {1..40}); C4=$(printf '4%.0s' {1..40})
-printf '%s confirmed\n%s staged\n' "$C1" "$C2" > "$fx/store-landings"
-pl_reset() { PUB_LANDING=(); unset PUB_LANDING_FILE_READ PUBLISHER_STORE PUBLISHER_LANDINGS_FILE; rm -f "$fx/store-calls" "$fx/store-028" "$fx/store-down" "$fx/landings-file"; : > "$fx/gitlog/calls"; }
+lc() { git -C "$WS" commit -q --allow-empty -m "$1" ${2:+-m "$2"} && git -C "$WS" rev-parse HEAD; }
+C1=$(lc "[site] 1 files (claim c1)" "$PUBLISHED_BY")    # the publisher's: confirmed
+C2=$(lc "[batch] 2 files from @a (#5)" "$PUBLISHED_BY")  # the publisher's: staged
+C3=$(lc "[site] 1 files (claim c3)" "$PUBLISHED_BY")    # carries the line, the store does not name it
+C4=$(lc "[site] 1 files (claim c4)")                    # a lane's own push
+C5=$(lc "[batch] 1 files from @b (#6)")                  # a lane's own push
+C6=$(printf '6%.0s' {1..40})                            # not in this clone
+printf '%s confirmed\n%s staged\n%s confirmed\n' "$C1" "$C2" "$C4" > "$fx/store-landings"
+pl_reset() { PUB_LANDING=(); unset PUB_LANDING_FILE_READ PUBLISHER_STORE PUBLISHER_LANDINGS_FILE; rm -f "$fx/store-calls" "$fx/store-asked" "$fx/store-028" "$fx/store-unknown" "$fx/store-down" "$fx/landings-file"; : > "$fx/gitlog/calls"; }
 pl() { publisher_landing "$1"; echo $?; }
-# (one call for every commit of the sweep, then answered from the run's copy: confirmed and staged are the publisher's,
-# a commit the store does not name is not, whatever its message says)
+remote_git() { grep -E '^(-C [^ ]+ )?(fetch|ls-remote|push|pull|clone|remote|fetch-pack)( |$)' "$fx/gitlog/calls" || :; }
+# (one call for every line-carrying commit of the sweep, the lane's own never asked about, then answered from the run's
+# copy: confirmed and staged are the publisher's, a line-carrying commit the store does not name is not; a commit
+# without the line is a lane's own even if the store named it)
 pl_reset
 (
   export PUBLISHER_CLI="bash $fx/store.sh"; export PATH="$fx/gitlog:$PATH"
-  publisher_landings_load "$C1" "$C2" "$C3" || echo "load failed"
-  echo "$(pl "$C1") $(pl "$C2") $(pl "$C3") $(pl "$C1")"
+  publisher_landings_load "$C1" "$C2" "$C3" "$C4" "$C5" || echo "load failed"
+  echo "$(pl "$C1") $(pl "$C2") $(pl "$C3") $(pl "$C4") $(pl "$C5") $(pl "$C1")"
 ) > "$fx/pl.out"
-[[ $(cat "$fx/pl.out") == "0 0 1 0" ]] || fail "publisher_landing from the store: $(cat "$fx/pl.out")"
+[[ $(cat "$fx/pl.out") == "0 0 1 1 1 0" ]] || fail "publisher_landing: $(cat "$fx/pl.out")"
 [[ $(grep -c . "$fx/store-calls") == 1 ]] || fail "publisher_landings_load: not one call for the sweep: $(cat "$fx/store-calls")"
-[[ ! -s $fx/gitlog/calls ]] || fail "publisher_landing: a git call: $(cat "$fx/gitlog/calls")"
+[[ $(sort "$fx/store-asked" | tr '\n' ' ') == "$(printf '%s\n' "$C1" "$C2" "$C3" | sort | tr '\n' ' ')" ]] || fail "the store asked about a lane's own commit: $(cat "$fx/store-asked")"
+[[ -z $(remote_git) ]] || fail "publisher_landing: a remote git call: $(remote_git)"
+# (no line-carrying commit: NO store call at all, whatever the secret or the store's health: switch-off independence)
+for st in ok down 028 unknown; do
+  pl_reset; [[ $st == ok ]] || touch "$fx/store-$st"
+  ( export PUBLISHER_CLI="bash $fx/store.sh"; publisher_landings_load "$C4" "$C5"; echo "$? $(pl "$C4") $(pl "$C5")" ) > "$fx/pl.out"
+  [[ $(cat "$fx/pl.out") == "0 1 1" && ! -e $fx/store-calls ]] || fail "lane's own landings, store $st: $(cat "$fx/pl.out") / $(cat "$fx/store-calls" 2>/dev/null)"
+done
 # (the store's answers kept in PUBLISHER_LANDINGS_FILE: a child of the sweep (a new process) asks nothing again)
 pl_reset
 (
@@ -228,17 +249,20 @@ pl_reset
   bash -c "source '$here/tools/batch_lib.sh'; WS='$WS'; publisher_landing $C1; a=\$?; publisher_landing $C3; echo \$a \$? \$PUBLISHER_STORE"
 ) > "$fx/pl.out"
 [[ $(cat "$fx/pl.out") == "0 1 035" && $(grep -c . "$fx/store-calls") == 1 ]] || fail "a child of the sweep: $(cat "$fx/pl.out") / $(cat "$fx/store-calls")"
-# (no secret: nothing asked, a lane's own; a 028-only store: one call for the run, its children included, then nothing;
-# the store down: 2, and asked again next time)
+# (no secret: a line-carrying commit is unknown (2, owed), never a lane's own; nothing asked)
 pl_reset
-( unset PUBLISHER_CLI OMA_WRITER_PG_URL; echo "$(pl "$C1") $(pl "$C2")" ) > "$fx/pl.out"
-[[ $(cat "$fx/pl.out") == "1 1" && ! -e $fx/store-calls ]] || fail "no secret: $(cat "$fx/pl.out") / $(cat "$fx/store-calls" 2>/dev/null)"
-pl_reset; touch "$fx/store-028"
-( export PUBLISHER_CLI="bash $fx/store.sh"; publisher_landing "$C1"; a=$?; publisher_landing "$C2"; echo "$a $? $PUBLISHER_STORE"; bash -c "source '$here/tools/batch_lib.sh'; publisher_landing $C4; echo \$?" ) > "$fx/pl.out"
-[[ $(tr '\n' ' ' < "$fx/pl.out") == "1 1 028 1 " && $(grep -c . "$fx/store-calls") == 1 ]] || fail "a 028-only store: $(cat "$fx/pl.out") / $(cat "$fx/store-calls")"
+( unset PUBLISHER_CLI OMA_WRITER_PG_URL; publisher_landings_load "$C1" "$C4"; echo "$? $(pl "$C1") $(pl "$C2") $(pl "$C4")" ) > "$fx/pl.out"
+[[ $(cat "$fx/pl.out") == "2 2 2 1" && ! -e $fx/store-calls ]] || fail "no secret: $(cat "$fx/pl.out") / $(cat "$fx/store-calls" 2>/dev/null)"
+# (a 028-only store, or one not naming itself 035 rev >= 7: unknown, one call for the run, its children included)
+for st in 028 unknown; do
+  pl_reset; touch "$fx/store-$st"
+  ( export PUBLISHER_CLI="bash $fx/store.sh"; publisher_landing "$C1"; a=$?; publisher_landing "$C2"; echo "$a $? $PUBLISHER_STORE"; bash -c "source '$here/tools/batch_lib.sh'; WS='$WS'; publisher_landing $C3; echo \$?; publisher_landing $C5; echo \$?" ) > "$fx/pl.out"
+  [[ $(tr '\n' ' ' < "$fx/pl.out") == "2 2 $st 2 1 " && $(grep -c . "$fx/store-calls") == 1 ]] || fail "store $st: $(cat "$fx/pl.out") / $(cat "$fx/store-calls")"
+done
+# (the store down: 2, and asked again next time; the lane's own commit still 1; a commit not in this clone: unknown)
 pl_reset; touch "$fx/store-down"
-( export PUBLISHER_CLI="bash $fx/store.sh"; publisher_landings_load "$C1" "$C3"; a=$?; b=$(pl "$C1"); rm -f "$fx/store-down"; echo "$a $b $(pl "$C1") $(pl "$C3")" ) > "$fx/pl.out"
-[[ $(cat "$fx/pl.out") == "2 2 0 1" ]] || fail "the store down: $(cat "$fx/pl.out")"
+( export PUBLISHER_CLI="bash $fx/store.sh"; publisher_landings_load "$C1" "$C3" "$C5"; a=$?; b=$(pl "$C1"); rm -f "$fx/store-down"; echo "$a $b $(pl "$C5") $(pl "$C1") $(pl "$C3") $(pl "$C6")" ) > "$fx/pl.out"
+[[ $(cat "$fx/pl.out") == "2 2 1 0 1 2" ]] || fail "the store down: $(cat "$fx/pl.out")"
 pl_reset
 # settle_answers_ok: settled and partial settle the named files; none (the landing not confirmed yet) does not
 [[ $(printf '%s settled\n%s none\n%s partial\n' "$C1" "$C2" "$C3" | settle_answers_ok | tr '\n' ' ') == "$C1 $C3 " ]] || fail "settle_answers_ok"

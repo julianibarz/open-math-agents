@@ -992,60 +992,88 @@ publisher_lanes_on() {
   read -r mode exp _ <<< "$line"
   [[ $mode == use && $exp =~ ^[0-9]{1,12}$ ]] && (( 10#$exp > $(date +%s) ))
 }
-# Whose landing a commit on main is (round 6): the decision store's own record, never a GitHub read, never the switch.
-# The store holds every [batch]/[site] row the sole publisher lands with the commit it landed in (035
-# merger_handoff.publisher_landings: "confirmed" once confirm() ran, "staged" while the attempt that pushed it is not
-# confirmed yet). So a sweep asks the store, in ONE call for every commit it is about to credit (publisher_landings_load),
-# which of them are the publisher's; their store credit is settled before the site's credit state is written, and an
-# answer "none" from settle-items (staged, not confirmed yet) means not settled: the credit stays owed. 7695359 read the
-# publisher's journal ref on GitHub instead (a per-run cache that went stale, one fetch per older landing in a cold sweep,
-# and a missing "Published-by" line taken as "not the publisher's": each lost settlements).
-# The store is asked only when its secret is there (OMA_WRITER_PG_URL; PUBLISHER_CLI in tests) AND it has 035: the first
-# call of a run reads the catalog too (one cheap query) and "store 028" is kept for the run (PUBLISHER_STORE, exported:
-# a sweep's CREDIT_ONLY children share it), so with no secret, or a 028-only store, nothing more is ever asked and every
-# commit is a lane's own (main's behaviour). Answers are kept for the run too (PUB_LANDING, and PUBLISHER_LANDINGS_FILE,
-# exported by a sweep for its children): a commit on main is staged before its push, so "not the publisher's" never
-# turns into "the publisher's" later. A store that cannot be read: 2 for those commits (nothing settled, the site's
-# credit recorded owed, so a later sweep decides). The "Published-by" line the publisher still writes is a hint for
-# people reading main; nothing here decides by it.
+# Whose landing a commit on main is (round 7). Decided LOCALLY first, from the landing commit itself: every [batch]/[site]
+# commit the sole publisher builds ends with the line "Published-by: oma-sole-publisher" (tools/writer_publish.py
+# PUBLISHED_BY, lane_commit, since round 5), and no lane, nor anything else, writes that line. No publisher has ever run
+# live, so no publisher landing without it exists in production (the assumption this rests on: docs/durable-publisher.md).
+#   * A commit without the line is a lane's own push: main's behaviour, NO store call whatever the secret, the URL or the
+#     store's health (so the switch-off path never depends on Postgres: an outage, a bad CA or a missing grant changes
+#     nothing while no publisher landing is credited).
+#   * A commit with the line may be the publisher's, and only the decision store says whose it is (035
+#     merger_handoff.publisher_landings: "confirmed" once confirm() ran, "staged" while the attempt that pushed it is not
+#     confirmed; any other commit: not the publisher's). Its ownership is REQUIRED: no secret (OMA_WRITER_PG_URL;
+#     PUBLISHER_CLI in tests), a store that cannot be read, or a store that does not name itself 035 revision >= 7 with
+#     publisher_landings() ("store 028", "store unknown": tools/writer_admission.py) is UNKNOWN (2): nothing is settled,
+#     the site's credit stays owed, and the sweep asks again. Never "ordinary" for such a commit.
+# A sweep asks the store ONCE for every line-carrying commit it is about to credit (publisher_landings_load); answers are
+# kept for the run (PUB_LANDING: 0 the publisher's, 1 not, 2 unknown, asked again at the next load; and
+# PUBLISHER_LANDINGS_FILE, exported by a sweep for its CREDIT_ONLY children, which then ask nothing; a sweep whose answer
+# was unknown exports PUBLISHER_STORE=down, so its children do not ask either). An answer "none" from settle-items
+# (staged, not confirmed yet) means not settled: the credit stays owed. (Round 6 asked the store about every commit whenever the secret was set, and took
+# a missing secret or a 028-only store as "ordinary": both let a recovered publisher landing be credited unsettled, and
+# made the switch-off path depend on Postgres.)
 PUBLISHED_BY="Published-by: oma-sole-publisher"
 declare -gA PUB_LANDING=()
 publisher_store_secret() { [[ -n ${PUBLISHER_CLI:-} || -n ${OMA_WRITER_PG_URL:-} ]]; }
-publisher_landings_load() {  # <commit>...: 0 every one's answer known (PUB_LANDING: 0 the publisher's, 1 not); 2 not readable
-  local c out first st; local -a ask=()
+# publisher_line <commit>...: stdout "<commit> 0" for each commit whose message carries the PUBLISHED_BY line, "<commit>
+# 1" for one that does not, "<commit> 2" for one not readable here. Local only (GIT_NO_LAZY_FETCH: never a remote call).
+publisher_line() {
+  local c; local -A ok=()
+  while read -r c _; do ok[$c]=1; done < <(printf '%s\n' "$@" | GIT_NO_LAZY_FETCH=1 git -C "$WS" cat-file --batch-check='%(objectname) %(objecttype)' 2>/dev/null | awk '$2 == "commit"')
+  local -a have=(); for c; do [[ -n ${ok[$c]:-} ]] && have+=("$c"); done
+  local -A has=()
+  if (( ${#have[@]} )); then
+    while read -r c; do has[$c]=1; done < <(GIT_NO_LAZY_FETCH=1 git -C "$WS" log --no-walk=unsorted --format='%x01%H%n%B' "${have[@]}" 2>/dev/null |
+      awk -v line="$PUBLISHED_BY" 'substr($0, 1, 1) == "\001" && length($0) == 41 { c = substr($0, 2); next } $0 == line && c != "" { print c; c = "" }')
+  fi
+  for c; do
+    if [[ -z ${ok[$c]:-} ]]; then echo "$c 2"; elif [[ -n ${has[$c]:-} ]]; then echo "$c 0"; else echo "$c 1"; fi
+  done
+}
+publisher_landings_load() {  # <commit>...: 0 every one's answer known (PUB_LANDING 0 or 1); 2 some unknown (PUB_LANDING 2)
+  local c out first st rc=0; local -a ask=() line=(); local -A asked=()
   if [[ -z ${PUB_LANDING_FILE_READ:-} && -n ${PUBLISHER_LANDINGS_FILE:-} && -s $PUBLISHER_LANDINGS_FILE ]]; then
     while read -r c st; do [[ $c =~ ^[0-9a-f]{40}$ && $st =~ ^[01]$ ]] && PUB_LANDING[$c]=$st; done < "$PUBLISHER_LANDINGS_FILE"
   fi
   PUB_LANDING_FILE_READ=1
-  for c; do [[ $c =~ ^[0-9a-f]{40}$ && -z ${PUB_LANDING[$c]:-} ]] && ask+=("$c"); done
-  (( ${#ask[@]} )) || return 0
-  if [[ -z ${PUBLISHER_STORE:-} ]] && ! publisher_store_secret; then export PUBLISHER_STORE=none; fi
-  # (down: a sweep whose one question failed tells its CREDIT_ONLY children so: they ask nothing, and decide nothing)
-  [[ ${PUBLISHER_STORE:-} != down ]] || return 2
-  if [[ ${PUBLISHER_STORE:-} == none || ${PUBLISHER_STORE:-} == 028 ]]; then
-    for c in "${ask[@]}"; do PUB_LANDING[$c]=1; done
-    return 0
+  # (an unknown answer, 2, is asked again at the next load: the store may answer by then)
+  for c; do [[ $c =~ ^[0-9a-f]{40}$ && ${PUB_LANDING[$c]:-2} == 2 ]] && ask+=("$c"); done
+  if (( ${#ask[@]} )); then
+    # 1. locally: a commit without the line is a lane's own (main's behaviour, nothing asked)
+    while read -r c st; do
+      case $st in 0) line+=("$c") ;; 1) PUB_LANDING[$c]=1 ;; *) PUB_LANDING[$c]=2 ;; esac
+    done < <(publisher_line "${ask[@]}")
+    # 2. the line-carrying ones: the store's answer is required (no secret, a store not readable, or not 035 rev >= 7:
+    # unknown). (down: a sweep whose question failed; 028 / unknown: the store's schema, kept for the run)
+    if (( ${#line[@]} )); then
+      for c in "${line[@]}"; do PUB_LANDING[$c]=2; asked[$c]=1; done
+      if publisher_store_secret && ! [[ ${PUBLISHER_STORE:-} =~ ^(down|028|unknown)$ ]]; then
+        if out=$(printf '%s\n' "${line[@]}" | sort -u | lane_cli publisher-landings 2>/dev/null); then
+          first=$(head -1 <<< "$out")
+          case $first in
+            "store 035") export PUBLISHER_STORE=035
+              for c in "${line[@]}"; do PUB_LANDING[$c]=1; done
+              while read -r c st; do [[ $c =~ ^[0-9a-f]{40}$ && $st =~ ^(confirmed|staged)$ && -n ${asked[$c]:-} ]] && PUB_LANDING[$c]=0; done < <(tail -n +2 <<< "$out") ;;
+            "store 028") export PUBLISHER_STORE=028 ;;
+            "store unknown") export PUBLISHER_STORE=unknown ;;
+          esac
+        fi
+      fi
+    fi
+    if [[ -n ${PUBLISHER_LANDINGS_FILE:-} ]]; then   # (known answers only: a child asks about an unknown one again)
+      for c in "${ask[@]}"; do [[ ${PUB_LANDING[$c]} == 2 ]] || printf '%s %s\n' "$c" "${PUB_LANDING[$c]}"; done >> "$PUBLISHER_LANDINGS_FILE" 2>/dev/null || :
+    fi
   fi
-  out=$(printf '%s\n' "${ask[@]}" | sort -u | lane_cli publisher-landings 2>/dev/null) || return 2
-  first=$(head -1 <<< "$out")
-  case $first in
-    "store 028") export PUBLISHER_STORE=028; for c in "${ask[@]}"; do PUB_LANDING[$c]=1; done ;;
-    "store 035") export PUBLISHER_STORE=035
-      for c in "${ask[@]}"; do PUB_LANDING[$c]=1; done
-      while read -r c st; do [[ $c =~ ^[0-9a-f]{40}$ && $st =~ ^(confirmed|staged)$ ]] && PUB_LANDING[$c]=0; done < <(tail -n +2 <<< "$out") ;;
-    *) return 2 ;;
-  esac
-  if [[ -n ${PUBLISHER_LANDINGS_FILE:-} ]]; then
-    for c in "${ask[@]}"; do printf '%s %s\n' "$c" "${PUB_LANDING[$c]}"; done >> "$PUBLISHER_LANDINGS_FILE" 2>/dev/null || :
-  fi
-  return 0
+  for c; do [[ $c =~ ^[0-9a-f]{40}$ && ${PUB_LANDING[$c]:-2} == 2 ]] && rc=2; done
+  return $rc
 }
 # publisher_landing <commit>: 0 the publisher's (its store credit is settled by the lane that credits it), 1 not (a lane's
-# own push: nothing asks the store), 2 not readable now (the caller decides nothing: no settle, the credit stays owed)
+# own push: nothing asks the store), 2 unknown (a line-carrying commit whose owner the store did not answer for: the
+# caller decides nothing: no settle, the credit stays owed)
 publisher_landing() {
   local c=${1:-}
   [[ $c =~ ^[0-9a-f]{40}$ ]] || return 1
-  [[ -n ${PUB_LANDING[$c]:-} ]] || publisher_landings_load "$c" || return 2
+  [[ ${PUB_LANDING[$c]:-2} != 2 ]] || publisher_landings_load "$c"
   return "${PUB_LANDING[$c]:-2}"
 }
 # settle_answers_ok: stdin, settle-items' "<commit> <answer>" lines; stdout the commits whose answer is settled or partial

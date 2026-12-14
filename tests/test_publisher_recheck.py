@@ -121,7 +121,7 @@ class LaneRecheck(fixture.PublisherTest):
         self.assertEqual(writer_admission.offer(item), 'acknowledged')
         return head
 
-    def offer_site(self, claim, files, base=None, at='2026-12-13T10:02:00Z', seq=1):
+    def offer_site(self, claim, files, base=None, at='2026-12-13T10:02:00Z', seq=1, times=None):
         base = base or self.remote_main()
         commit = self.commit_on(base, files, f'staging {claim}')
         stage = f'refs/tags/oma-lane/site/{claim}/{commit[:12]}'
@@ -133,7 +133,8 @@ class LaneRecheck(fixture.PublisherTest):
                    + ''.join(f"Receipt: {r['seq']} {r['path']} alice {r['entry']}\n" for r in receipts)
                    + 'Submitted-by: alice (agent: a; model: m)')
         key = f'{seq:040x}'
-        request = dict(files=[dict(path=p, blob=b, mode='new') for p, b in blobs.items()], receipts=receipts,
+        request = dict(files=[dict(path=p, blob=b, mode='new', **({'filing_at': times[p]} if times else {}))
+                              for p, b in blobs.items()], receipts=receipts,
                        parents=[], checked_base=base, commit=commit, message=message, claim=claim,
                        objects_ref=stage)
         self.assertEqual(writer_admission.offer(writer_admission.lane_request('site', claim, key, at, request)),
@@ -549,6 +550,27 @@ class LaneRecheck(fixture.PublisherTest):
             body = writer.git(self.private, 'log', '-1', '--format=%B', commit).splitlines()
             self.assertEqual(body[-1], writer.PUBLISHED_BY, body)
             self.assertEqual(body.count(writer.PUBLISHED_BY), 1, body)
+
+    def test_rows_whose_per_file_filing_orders_cross_are_published_not_held_for_ever(self):
+        # Round 7: a [site] row and a [batch] row on the same two paths, their per-file filing orders crossed (the
+        # receipt for x filed before the batch, the receipt for y after it): a9a927c's frontier held both out for good.
+        # The head row (the site claim, filed first) is published in the next turn; the batch row is then decided
+        # (its files are on main now: returned), never left waiting.
+        publisher = self.start()
+        x, y = 'statements/cx.lean', 'statements/cy.lean'
+        text = 'theorem c : True := trivial\n'
+        key = self.offer_site('c71', {x: text, y: text}, at='2026-12-13T10:00:00Z', seq=71,
+                              times={x: '2026-12-13T10:00:00Z', y: '2026-12-13T10:30:00Z'})
+        head = self.offer_batch(72, {x: text + '-- b\n', y: text + '-- b\n'}, at='2026-12-13T10:10:00Z')
+        before, after = self.turn(publisher)
+        self.assertNotEqual(after, before)
+        self.assertEqual(self.outcome('site', 'c71', key), f'merged {after}')
+        for _ in range(3):
+            if not self.outcome('batch', '72', head).startswith('pending'):
+                break
+            self.turn(publisher)
+        self.assertTrue(self.outcome('batch', '72', head).startswith(('returned', 'merged')),
+                        self.outcome('batch', '72', head))
 
     def test_a_push_whose_confirm_is_lost_keeps_the_barrier_up_and_the_store_names_its_landings(self):
         # Round 6. (1) _publish_chain raises the ordinary writers' barrier (writer-block-main) before its stage and lifts

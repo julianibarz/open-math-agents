@@ -696,8 +696,11 @@ cl = J["site_claim"]; ct = json.dumps(cl)
 assert cl["permissions"] == {"contents": "read", "pull-requests": "read", "id-token": "write", "actions": "write"}, cl["permissions"]
 for k in ("claimed", "work", "claim", "sha256", "claimed_at", "receipts", "needloc", "landed", "correlation"):
     assert cl["outputs"][k] == "${{ steps.claim.outputs.%s }}" % k, k
-assert set(re.findall(r"secrets\.([A-Za-z0-9_]+)", ct)) == {"LEANFAST_KEY_ID", "LEANFAST_SECRET"}
+# (round 7: and the decision store's URL, for the credit the claim job sends itself: a publisher landing's credit needs
+# the store's word, else it stays owed; the CA variable written to a file of its own)
+assert set(re.findall(r"secrets\.([A-Za-z0-9_]+)", ct)) == {"LEANFAST_KEY_ID", "LEANFAST_SECRET", "OMA_WRITER_PG_URL"}
 st = {s.get("name"): s for s in cl["steps"]}
+assert st["Claim"]["env"]["OMA_WRITER_PG_URL"] == "${{ secrets.OMA_WRITER_PG_URL }}" and "OMA_WRITER_PG_CA_FILE" in st["Claim"]["run"], st["Claim"]["env"]
 assert "SITE_SPLIT=claim" in st["Claim"]["run"] and st["Claim"]["id"] == "claim"
 assert 'correlation=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$c' in st["Claim"]["run"]
 d = st["The work run (rented-lane.yml, on the rented runner)"]
@@ -1093,6 +1096,13 @@ case_rerun_publisher() {
   local m pub="$fx/pub"
   forged ""; echo 20 > "$MOCK_SITE/report503"; run_land; rm -f "$MOCK_SITE/report503"
   m=$(main_now); only_landed rerun_publisher proofs/s2.lean p-s2 statements/f1.lean f1
+  # (round 7: the landing made the publisher's as the real one builds it: the same tree and parent, its message ending
+  # with the Published-by line; a landing without the line is a lane's own, and the store is never asked about it)
+  m=$(GIT_AUTHOR_NAME="github-actions[bot]" GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+    GIT_COMMITTER_NAME="github-actions[bot]" GIT_COMMITTER_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+    git --git-dir="$fx/origin.git" commit-tree "$m^{tree}" -p "$m^" \
+      -m "$(git --git-dir="$fx/origin.git" log -1 --format=%B "$m")" -m "Published-by: oma-sole-publisher")
+  git --git-dir="$fx/origin.git" update-ref refs/heads/main "$m"
   rm -rf "$pub"; mkdir -p "$pub"; echo "$m" > "$pub/answered.log"
   rm -f "$MOCK_SITE/credits.log"
   PUB="$pub" PUB_ORIGIN="$fx/origin.git" PUBLISHER_CLI="python3 -I $here/tests/publisher_stub.py" run_land

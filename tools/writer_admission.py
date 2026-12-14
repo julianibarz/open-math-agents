@@ -14,8 +14,10 @@ Migration 035 (supabase/pending-review/035_publisher.sql) adds the publication l
       is settled (settle_lane_items). Prints settled, partial or none (per commit with -: "<commit> <answer>")
   publisher-landings
       commits on stdin, one per line: which are the sole publisher's batch/site landings, from the store itself
-      (035 publisher_landings). Prints "store 028" when the store has no 035 (nothing more is asked), else "store 035"
-      then "<commit> confirmed|staged" for each landing (staged: pushed perhaps, confirm() not run yet)
+      (035 publisher_landings). Prints "store 028" when the store has none of 035's tables, "store unknown" when it has
+      them but does not name itself 035 revision 7 or later (schema_version) with publisher_landings(), else "store 035"
+      then "<commit> confirmed|staged" for each landing (staged: pushed perhaps, confirm() not run yet). The lanes ask
+      only about commits that carry the publisher's Published-by line; for those, anything but "store 035" is unknown
   inspect, state, snapshot, restore, preflight, verify-teardown as before.
 """
 from contextlib import contextmanager
@@ -353,18 +355,34 @@ def settle_items(lane, commit, paths):
     return answer
 
 
+# The schema revision of 035 whose publisher_landings() the lanes trust (035_publisher.sql: schema_version ('035', 7)).
+PUBLISHER_LANDINGS_REVISION = 7
+
+
 def publisher_landings(commits):
-    """('035', {commit: state}) for the commits the store says are batch/site landings, or ('028', {}) when the store has
-    no 035 (one cheap catalog read; nothing else is asked then)."""
+    """(version, {commit: state}): version '035' and the commits the store says are batch/site landings; '028' when the
+    store has none of 035's tables (nothing else is asked then); 'unknown' when 035's tables are there but the store
+    does not name itself 035 revision >= 7 with publisher_landings() (an earlier 035: its answers are not trusted).
+    Round 7: the schema is named explicitly (schema_version), never inferred from the function alone."""
     commits = sorted(set(commits))
     if len(commits) > 100000 or not all(isinstance(c, str) and OID.fullmatch(c) for c in commits):
         raise ValueError('invalid commits')
     with persistent():
-        has = store("SELECT to_regprocedure('merger_handoff.publisher_landings(text[])') IS NOT NULL;")
-        if has not in ('t', 'f'):
+        has = store("SELECT (to_regclass('merger_handoff.review_file') IS NOT NULL)::text || ' ' || "
+                    "(to_regclass('merger_handoff.schema_version') IS NOT NULL)::text || ' ' || "
+                    "(to_regprocedure('merger_handoff.publisher_landings(text[])') IS NOT NULL)::text;")
+        if not re.fullmatch(r'(true|false) (true|false) (true|false)', has):
             raise RuntimeError('invalid durable answer')
-        if has == 'f':
+        tables, versioned, function = (part == 'true' for part in has.split())
+        if not tables:
             return '028', {}
+        if not versioned or not function:
+            return 'unknown', {}
+        revision = store("SELECT coalesce(max(revision), 0) FROM merger_handoff.schema_version WHERE migration = '035';")
+        if not re.fullmatch(r'[0-9]{1,9}', revision):
+            raise RuntimeError('invalid durable answer')
+        if int(revision) < PUBLISHER_LANDINGS_REVISION:
+            return 'unknown', {}
         found = {}
         for start in range(0, len(commits), 5000):
             chunk = commits[start:start + 5000]

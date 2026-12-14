@@ -882,21 +882,22 @@ if [[ ${1:-} == --sweep ]]; then
   ans=$(queue_api '{"action": "owed", "limit": 200}') || die "cannot read the credit still owed"
   : > "$BC/credits"; rm -f "$BC/settle"
   jq -r '.files[] | [.seq, .path, .landedSha] | @tsv' <<< "$ans" > "$BC/owed.tsv" || die "cannot read the credit still owed"
-  # (which of these landings are the publisher's: the decision store's own record, asked ONCE for every landing of the
-  # sweep (publisher_landings_load; no GitHub read, whatever the number of landings or their age); with no secret, or a
-  # 028-only store, nothing is asked and none is. The store not readable: every landing's credit stays owed, nothing is
-  # credited without its store settle, and the next sweep decides)
+  # (which of these landings are the publisher's (round 7): a landing commit without the publisher's Published-by line
+  # is a lane's own, decided locally with no store call (main's behaviour, whatever the secret or the store's health);
+  # for the line-carrying ones the decision store's own record is asked ONCE for the sweep (publisher_landings_load). A
+  # line-carrying landing whose owner is unknown (no secret, the store not readable, not 035 rev >= 7): its credit
+  # stays owed, nothing is credited without its store settle, and the next sweep decides)
   mapfile -t cs < <(awk -F'\t' '$3 ~ /^[0-9a-f]{40}$/ { print $3 }' "$BC/owed.tsv" | sort -u |
     while read -r c; do "${G[@]}" merge-base --is-ancestor "$c" refs/batch/main 2>/dev/null && echo "$c"; done)
-  pr_ok=1; (( ${#cs[@]} == 0 )) || publisher_landings_load "${cs[@]}" || pr_ok=0
-  (( pr_ok )) || log "the decision store could not be read (whose landings these are): every credit stays owed (next sweep)"
+  (( ${#cs[@]} == 0 )) || publisher_landings_load "${cs[@]}" ||
+    log "whose landings some of these are could not be read (the decision store): their credit stays owed (next sweep)"
   while IFS=$'\t' read -r seq p c; do
     [[ $seq =~ ^[0-9]+$ && $c =~ ^[0-9a-f]{40}$ ]] || continue
     # (a landing commit not on main: put back two hours as owed, else it stays first in line for every sweep)
     if ! "${G[@]}" merge-base --is-ancestor "$c" refs/batch/main 2>/dev/null; then
       log "receipt $seq: $c is not on main"; printf '%s owed\n' "$seq" >> "$BC/credits"; continue
     fi
-    if (( ! pr_ok )); then printf '%s owed\n' "$seq" >> "$BC/credits"; continue; fi
+    if [[ ${PUB_LANDING[$c]:-2} == 2 ]]; then printf '%s owed\n' "$seq" >> "$BC/credits"; continue; fi
     on_tree "$c^1" "$p"; ot=$?
     if (( ot == 2 )); then log "receipt $seq: whether $p replaced a file could not be read"; printf '%s owed\n' "$seq" >> "$BC/credits"; continue; fi
     st=added; (( ot == 0 )) && st=modified
@@ -2716,21 +2717,23 @@ fi
 # (LANE_KEY) is the publisher's; a commit this run pushed itself (OWN_PUSH) is not; every other landing (taken from
 # main's history, "landed earlier": a report lost, a lapsed claim's row the publisher landed, a run that died before its
 # credit; a SITE_SPLIT=land rerun's own earlier landing, split_landed_here; one found on main through the publisher,
-# lane_rescan; the claim job's, split_restore) is asked of the decision store's own record, ONE call for all of them
-# (publisher_landings_load; no GitHub read; with no secret or a 028-only store nothing is asked and none is). Its store
-# credit is settled below like this run's own, whether or not this run offered anything (de36253 settled only when
-# LANES_USED; 7695359 only "landed earlier" rows, so a split land job's landing, REASON "", stayed open for good). The
-# store not readable: those files' credit is owed (STATUS U), so the sweep credits and settles it)
+# lane_rescan; the claim job's, split_restore) is classified by publisher_landings_load: a commit without the publisher's
+# Published-by line is a lane's own, decided locally with no store call (main's behaviour); the line-carrying ones are
+# asked of the decision store's own record, ONE call for all of them. Its store credit is settled below like this run's
+# own, whether or not this run offered anything (de36253 settled only when LANES_USED; 7695359 only "landed earlier"
+# rows, so a split land job's landing, REASON "", stayed open for good). A line-carrying landing whose owner is unknown
+# (no secret: the job has no store URL; the store not readable; not 035 rev >= 7): its credit is owed (STATUS U), so the
+# sweep credits and settles it; never credited as a lane's own)
 declare -A PUB_ROW=()
 mapfile -t cs < <(for (( i = 0; i < N; i++ )); do
   [[ -n ${LANDED_AT[$i]:-} && -z ${SPLIT_GONE[$i]:-} && -z ${LANE_KEY[$i]:-} && -z ${OWN_PUSH[${LANDED_AT[$i]}]:-} ]] && echo "${LANDED_AT[$i]}"
 done | sort -u)
-pr_ok=1; (( ${#cs[@]} == 0 )) || publisher_landings_load "${cs[@]}" || pr_ok=0
+(( ${#cs[@]} == 0 )) || publisher_landings_load "${cs[@]}" || :
 for (( i = 0; i < N; i++ )); do
   [[ -n ${LANDED_AT[$i]:-} && -z ${SPLIT_GONE[$i]:-} ]] || continue
   if [[ -n ${LANE_KEY[$i]:-} ]]; then PUB_ROW[$i]=1
   elif [[ -n ${OWN_PUSH[${LANDED_AT[$i]}]:-} ]]; then :
-  elif (( ! pr_ok )); then log "receipt ${SEQ[$i]}: whether ${LANDED_AT[$i]:0:12} is the publisher's could not be read (the decision store): owed"; STATUS[$i]=U
+  elif [[ ${PUB_LANDING[${LANDED_AT[$i]}]:-2} == 2 ]]; then log "receipt ${SEQ[$i]}: whether ${LANDED_AT[$i]:0:12} is the publisher's could not be read (it carries the publisher's line; the decision store did not answer): owed"; STATUS[$i]=U
   elif [[ ${PUB_LANDING[${LANDED_AT[$i]}]:-1} == 0 ]]; then PUB_ROW[$i]=1; fi
 done
 : > "$BC/credits"

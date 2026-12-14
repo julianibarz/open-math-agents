@@ -34,6 +34,8 @@
 --   offer of its key; admission is capped at 15 min (admit_window_seconds <= 900); release_fenced holds >= 310 s.
 -- * credit.merge is no longer unique: one aggregated [site] commit settles many site claims. stage()
 --   still requires a distinct merge per member for the pr and batch lanes.
+-- * Round 7 (phaseb-integrated): eligible() (frontier, frontier_by_lane, pending, both stage()): deadlock-free when
+--   per-file filing orders of multi-file rows cross; schema_version ('035', 7) names this schema for the lanes.
 -- * Round 6 (phaseb-integrated): publisher_landings(commits): which commits are the sole publisher's batch/site
 --   landings (confirmed, or staged and not yet confirmed), the lanes' sweeps' record of ownership.
 -- * Round 4 (phaseb-integrated): a returned reason may name a file of any length the store accepts (review_file's
@@ -210,6 +212,49 @@ returns boolean language sql stable set search_path = merger_handoff, pg_catalog
         join review_file g on g.path = f.path and g.review_id <> f.review_id
         join review o on o.id = g.review_id and o.disposition is null
         where f.review_id = item and (g.filing_at, g.review_id) < (f.filing_at, f.review_id));
+$$;
+
+-- Round 7: the rows that may publish now, deadlock-free. The per-path rule (a row is eligible when it is first on EVERY
+-- one of its paths, by (path, file filing_at, id)) alone can wait forever: two multi-file rows whose per-file filing
+-- orders cross (A first on x, B first on y, each holding both), or any longer cycle (A before B on x, B before C on y,
+-- C before A on z), leave every row of the cycle behind another one of it. So:
+--   eligible = the rows first on every one of their paths (ok), plus the HEAD row (the earliest undecided row with
+--   files, by (filing_at, id), the publisher's lane order) when its wait cannot end by itself: it is not in ok and no
+--   row it transitively waits for (reach: every row ahead of it on one of its paths, then every row ahead of those,
+--   ...) is in ok. Then the head lands next, before the rows ahead of it on its paths (the order that cannot be kept
+--   for all of the cycle's paths is broken at the head only).
+-- Progress: with any undecided row with files there is always an eligible row. If the head is in ok, it is one; if not,
+-- either some row it waits for is in ok, or the head itself is eligible. Eligible rows never share a path: a row of ok
+-- sharing a path with the head is either ahead of it there (then in reach, and the head is not added) or behind it (then
+-- not first on that path, not in ok). The rows of a cycle that is not the head's stay until the rows before them are
+-- decided; then one of them is the head. Same-path order is otherwise exactly the per-path rule's.
+create or replace function merger_handoff.eligible()
+returns setof bigint language sql stable set search_path = merger_handoff, pg_catalog as $$
+    with recursive f as materialized (
+        select g.review_id as id, g.path, g.filing_at from review_file g
+        join review r on r.id = g.review_id and r.disposition is null
+    ), first_per_path as materialized (
+        select distinct on (path) path, id from f order by path, filing_at, id
+    ), ok as materialized (
+        select distinct f.id from f
+        where not exists (select from f x where x.id = f.id
+                          and not exists (select from first_per_path p where p.path = x.path and p.id = x.id))
+    ), head as (
+        select r.id from review r
+        where r.disposition is null and exists (select from f where f.id = r.id)
+        order by r.filing_at, r.id limit 1
+    ), stuck as (
+        select h.id from head h where not exists (select from ok where ok.id = h.id)
+    ), reach(id) as (
+        select g.id from stuck h join f a on a.id = h.id
+        join f g on g.path = a.path and (g.filing_at, g.id) < (a.filing_at, a.id)
+        union
+        select g.id from reach w join f a on a.id = w.id
+        join f g on g.path = a.path and (g.filing_at, g.id) < (a.filing_at, a.id)
+    )
+    select id from ok
+    union all
+    select h.id from stuck h where not exists (select from reach w join ok on ok.id = w.id);
 $$;
 
 -- offer() changes signature, so it is dropped and re-created: keep the EXECUTE grants it had (other roles than its
@@ -424,11 +469,11 @@ language sql stable set search_path = merger_handoff, pg_catalog as $$
     where r.lane = 'pr' order by r.id;
 $$;
 
--- The oldest undecided row of each path, all lanes, in filing order.
+-- The oldest undecided row of each path, all lanes, in filing order (eligible(): deadlock-free, round 7).
 create or replace function merger_handoff.pending(batch_width integer)
 returns setof merger_handoff.review language sql stable set search_path = merger_handoff, pg_catalog as $$
     select r.* from review r
-    where r.disposition is null and not has_older(r.id)
+    where r.disposition is null and r.id in (select merger_handoff.eligible())
     order by r.filing_at, r.id
     limit greatest(0, least(batch_width, (select stage_members from effective_limits())));
 $$;
@@ -460,7 +505,7 @@ begin
                                    join review rs on rs.id = s.id and rs.lane = 'site'
                                    join jsonb_to_recordset(proposed.members) o(id bigint, merge oid) on o.merge = s.merge
                                    join review ro on ro.id = o.id and ro.lane <> 'site')
-                   and bool_and(not has_older(r.id))
+                   and bool_and(r.id in (select merger_handoff.eligible()))
               from jsonb_to_recordset(proposed.members) m(id bigint, head oid, merge oid)
               join review r on r.id = m.id and r.head = m.head and r.disposition is null) then
         return false;
@@ -479,20 +524,12 @@ end;
 $$;
 
 -- The sole publisher's selection (PB3): the earliest-filed undecided row of each path across lanes, by (filing_at, id).
--- A row is in the frontier only when it is first on every one of its paths, so frontier rows never share a path.
+-- A row is in the frontier only when it is eligible() (first on every one of its paths, or the head row whose wait
+-- cannot end by itself: round 7), so frontier rows never share a path and the frontier is never empty while rows wait.
 create or replace function merger_handoff.frontier(batch_width integer)
 returns setof merger_handoff.review language sql stable set search_path = merger_handoff, pg_catalog as $$
-    with first_per_path as (
-        select distinct on (f.path) f.path, r.id
-        from review_file f join review r on r.id = f.review_id
-        where r.disposition is null
-        order by f.path, f.filing_at, r.id
-    )
     select r.* from review r
-    where r.disposition is null
-      and exists (select from review_file f where f.review_id = r.id)
-      and not exists (select from review_file f where f.review_id = r.id
-                      and not exists (select from first_per_path p where p.path = f.path and p.id = r.id))
+    where r.disposition is null and r.id in (select merger_handoff.eligible())
     order by r.filing_at, r.id
     limit greatest(0, least(batch_width, (select stage_members from effective_limits())));
 $$;
@@ -530,7 +567,7 @@ begin
                                    join review rs on rs.id = s.id and rs.lane = 'site'
                                    join jsonb_to_recordset(proposed.members) o(id bigint, merge oid) on o.merge = s.merge
                                    join review ro on ro.id = o.id and ro.lane <> 'site')
-                   and bool_and(not has_older(r.id))
+                   and bool_and(r.id in (select merger_handoff.eligible()))
               from jsonb_to_recordset(proposed.members) m(id bigint, head oid, merge oid)
               join review r on r.id = m.id and r.head = m.head and r.disposition is null) then
         return false;
@@ -607,18 +644,10 @@ $$;
 -- keeps the other lanes' rows out of the publisher's view; the publisher shares its width between them.
 create or replace function merger_handoff.frontier_by_lane(batch_width integer)
 returns setof merger_handoff.review language sql stable set search_path = merger_handoff, pg_catalog as $$
-    with first_per_path as (
-        select distinct on (f.path) f.path, r.id
-        from review_file f join review r on r.id = f.review_id
-        where r.disposition is null
-        order by f.path, f.filing_at, r.id
-    ), eligible as (
+    with eligible as (
         select r.id, row_number() over (partition by r.lane order by r.filing_at, r.id) n
         from review r
-        where r.disposition is null
-          and exists (select from review_file f where f.review_id = r.id)
-          and not exists (select from review_file f where f.review_id = r.id
-                          and not exists (select from first_per_path p where p.path = f.path and p.id = r.id))
+        where r.disposition is null and r.id in (select merger_handoff.eligible())
     )
     select r.* from review r join eligible e on e.id = r.id
     where e.n <= greatest(0, least(batch_width, (select stage_members from effective_limits())))
@@ -763,6 +792,16 @@ returns bigint language sql set search_path = merger_handoff, pg_catalog as $$
         returning 1
     ) select count(*) from gone;
 $$;
+
+-- Round 7: the store's schema, named explicitly (tools/writer_admission.py publisher-landings reads it; a store with 035's
+-- tables but no row here, or an older revision, is an earlier 035 whose answers the lanes do not trust: unknown, never
+-- "028"). Revision 7: publisher_landings(commits) and eligible() are present.
+create table if not exists merger_handoff.schema_version (
+    migration text primary key check (migration ~ '^[0-9]{3}$'),
+    revision integer not null check (revision >= 1)
+);
+insert into merger_handoff.schema_version (migration, revision) values ('035', 7)
+    on conflict (migration) do update set revision = greatest(merger_handoff.schema_version.revision, excluded.revision);
 
 revoke all on all tables in schema merger_handoff from public;
 revoke all on all sequences in schema merger_handoff from public;

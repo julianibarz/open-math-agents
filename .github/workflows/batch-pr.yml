@@ -301,7 +301,9 @@ jobs:
           SHARD_SITE_CLAIMS: ${{ vars.SITE_CLAIMS_PER_PASS || '1' }}   # (the loop's shards: site claims per pass, below)
           SHARD_SITE_MAX: ${{ vars.SHARD_SITE_BATCH_MAX || '' }}   # (the loop's shards: files per site claim, below; unset: 10, or 200 under .github/publisher-lanes)
           # the decision store (tools/writer_admission.py offer-lane / wait), read only while .github/publisher-lanes is
-          # "use" on main (tools/batch_lib.sh publisher_lanes_on): the [batch] and [site] landings go to the publisher
+          # "use" on main (tools/batch_lib.sh publisher_lanes_on): the [batch] and [site] landings go to the publisher;
+          # and by the credit of a landing that carries the publisher's Published-by line (publisher_landing: its owner
+          # is the store's word, else its credit stays owed). A landing without the line never asks it. Owner secret.
           OMA_WRITER_PG_URL: ${{ secrets.OMA_WRITER_PG_URL }}
           OMA_WRITER_PG_CA_PEM: ${{ vars.OMA_WRITER_PG_CA_PEM }}
           BATCH_SWEEP_ALONE: ${{ vars.BATCH_SWEEP_ALONE || '1' }}   # (shard 0 sweeps credit only; 0: it also checks its share, tools/batch_pr.sh)
@@ -582,9 +584,21 @@ jobs:
           LEANFAST_KEY_ID: ${{ secrets.LEANFAST_KEY_ID }}
           LEANFAST_SECRET: ${{ secrets.LEANFAST_SECRET }}
           SITE_REMOTE_WAVES: ${{ vars.SITE_REMOTE_WAVES || '0' }}
+          # the decision store, for the credit this job sends itself (a claim with no work for the checking server, or
+          # one whose receipts all landed earlier, is credited here): a landing that carries the sole publisher's
+          # Published-by line is the publisher's only by the store's word (tools/batch_lib.sh publisher_landing), and
+          # its credit stays owed without it. Owner secret OMA_WRITER_PG_URL and variable OMA_WRITER_PG_CA_PEM, as the
+          # batch job and site_land (docs/durable-publisher.md). A landing without the line never asks the store.
+          OMA_WRITER_PG_URL: ${{ secrets.OMA_WRITER_PG_URL }}
+          OMA_WRITER_PG_CA_PEM: ${{ vars.OMA_WRITER_PG_CA_PEM }}
         run: |
           set -o pipefail
           D=$RUNNER_TEMP/split
+          if [[ -n $OMA_WRITER_PG_CA_PEM ]]; then   # (the store's CA, as writer-database-preflight.yml)
+            OMA_WRITER_PG_CA_FILE=$(mktemp "$RUNNER_TEMP/oma-writer-ca.XXXXXXXX"); printf '%s\n' "$OMA_WRITER_PG_CA_PEM" > "$OMA_WRITER_PG_CA_FILE"
+            export OMA_WRITER_PG_CA_FILE
+          fi
+          unset OMA_WRITER_PG_CA_PEM
           export WS="$D/ws" BC="$D/bc" SITE_SPLIT=claim SITE_SPLIT_CLAIM="$D/claim.json" SITE_SPLIT_OUT="$D/out" SITE_SPLIT_ACQUIRED="$D/acquired"
           # (the lane's rule, tools/site_lane.sh: a short queue is left to the shards; the batch loop's next run starts the
           # lane again)
@@ -764,7 +778,8 @@ jobs:
           SITE_REMOTE_WAVES: ${{ vars.SITE_REMOTE_WAVES || '0' }}
           SITE_LAND_YIELD_CAP: ${{ vars.SITE_LAND_YIELD_CAP || '600' }}   # (a landing's wait for the merger's turn, at most; 0: no cap of its own)
           # the decision store (tools/writer_admission.py offer-lane / wait / settle), read only while
-          # .github/publisher-lanes is "use" on main: this job's [site] landing goes to the publisher. Owner secret
+          # .github/publisher-lanes is "use" on main: this job's [site] landing goes to the publisher; and by the credit
+          # of a landing that carries the publisher's Published-by line (else that credit stays owed). Owner secret
           # OMA_WRITER_PG_URL and variable OMA_WRITER_PG_CA_PEM, as the work job above (docs/durable-publisher.md)
           OMA_WRITER_PG_URL: ${{ secrets.OMA_WRITER_PG_URL }}
           OMA_WRITER_PG_CA_PEM: ${{ vars.OMA_WRITER_PG_CA_PEM }}

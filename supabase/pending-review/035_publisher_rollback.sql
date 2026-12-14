@@ -230,6 +230,8 @@ returns boolean language sql stable set search_path = merger_handoff, pg_catalog
     from publisher where singleton;
 $$;
 
+drop function if exists merger_handoff.eligible();
+drop table if exists merger_handoff.schema_version;
 drop function if exists merger_handoff.has_older(bigint);
 drop table if exists merger_handoff.review_file;
 drop index if exists merger_handoff.review_file_order;

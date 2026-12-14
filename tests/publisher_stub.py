@@ -22,10 +22,12 @@ State in the directory $PUB:
   (published.log) or answered "merged <commit>" for is confirmed, unless listed in unconfirmed (one commit per line:
   staged, its confirm() not run yet: publisher-landings says staged, settle-items answers none); not_in_store (a file):
   the store names no landing at all; store_028 (a file): a store without 035 ("store 028"); store_down (a file): the
-  store not reachable (publisher-landings and settle-items fail). landings.log: one line per publisher-landings call,
-  the commits it asked about
+  store not reachable (publisher-landings and settle-items fail); store_unknown (a file): 035's tables without
+  schema_version 035 rev >= 7 ("store unknown"). landings.log: one line per publisher-landings call answered, the
+  commits it asked about; store-calls.log: every publisher-landings / settle / settle-items call, a failing one too
   waits.log      every wait; settles.log: every settled file "<lane> <commit> <path>"; published.log: "<lane> <key> <commit>" for every row the stub landed
-  no_trailer     (a file) the stub's landings carry no "Published-by" line (a landing built before round 5)
+  no_trailer     (a file) the stub's landings carry no "Published-by" line (round 7: such a landing is a lane's own
+                 for the lanes, decided locally: no publisher landing without the line exists)
 Needs WS (the lane's checkout: its objects) and PUB_ORIGIN (the bare origin)."""
 import json, os, subprocess, sys
 
@@ -203,6 +205,8 @@ def main():
             import time; time.sleep(min(float(_t), 1.0))
         print(ans or "timeout")
         return
+    if cmd in ("publisher-landings", "settle", "settle-items"):   # (every call to the store, a failing one too)
+        append("store-calls.log", cmd)
     if cmd in ("publisher-landings", "settle", "settle-items") and os.path.exists(path("store_down")):
         sys.exit("publisher stub: the store cannot be reached")
     if cmd == "publisher-landings":   # (035 publisher_landings: the store's record, never a GitHub read)
@@ -210,6 +214,8 @@ def main():
         append("landings.log", " ".join(asked))
         if os.path.exists(path("store_028")):
             print("store 028"); return
+        if os.path.exists(path("store_unknown")):   # (035's tables, not named 035 rev >= 7: an earlier 035)
+            print("store unknown"); return
         print("store 035")
         ok, st = confirmed(), staged()
         for c in asked:
