@@ -180,6 +180,51 @@ test("the door: the chain moved meanwhile, so the receipts are sealed again; Git
   assert.deepEqual([down.status, down.error], [503, "keys_unavailable"]);
 });
 
+test("the door: bodies kept outside the database (R2) are written once, before the commit and its retries", async () => {
+  class BodyStore extends MemStore {
+    puts = []; commits = 0; ok = true;
+    async putBodies(blobs) { this.puts.push(blobs.map((b) => b.sha256)); return this.ok; }
+    async commit(...a) { this.commits++; return super.commit(...a); }
+  }
+  const s = new BodyStore();
+  s.conflicts = 4;   // (four attempts lose the chain: five commits)
+  const r = await acceptSubmission(s, lookup, await body("alice", { "proofs/w1.lean": "w1", "proofs/w2.lean": "w2" }));
+  assert.equal(r.ok, true);
+  assert.equal(s.commits, 5);
+  assert.equal(s.puts.length, 1, "one write of the bodies for the whole request");
+  assert.equal(s.puts[0].length, 2);
+  // the bodies could not be written (r2 mode): refused before any commit, the reservation given back
+  const f = new BodyStore();
+  f.ok = false;
+  const no = await acceptSubmission(f, lookup, await body("alice", { "proofs/w3.lean": "w3" }));
+  assert.deepEqual([no.status, no.error, f.commits, f.receipts.length, f.reserved.size], [503, "busy", 0, 0, 0]);
+});
+
+test("the door (round 2): duplicates are found before any body is written: during an R2 outage a resend is already_received, not 503", async () => {
+  class BodyStore extends MemStore {
+    puts = []; ok = true;
+    async putBodies(blobs) { this.puts.push(blobs.map((b) => b.sha256)); return this.ok; }
+  }
+  const s = new BodyStore();
+  const r1 = await acceptSubmission(s, lookup, await body("alice", { "proofs/d1.lean": "d1", "proofs/d2.lean": "d2" }));
+  assert.equal(r1.ok, true);
+  s.ok = false;   // R2 down (r2 mode: a write refuses)
+  // the same files again (a new manifest): every one already received, answered so, no body written
+  const again = await acceptSubmission(s, lookup, await body("alice", { "proofs/d1.lean": "d1", "proofs/d2.lean": "d2" }));
+  assert.equal(again.ok, true, JSON.stringify(again));
+  assert.deepEqual(again.rejected.map((x) => [x.path, x.reason]), [["proofs/d1.lean", "already_received"], ["proofs/d2.lean", "already_received"]]);
+  assert.equal(s.puts.length, 1, "no write for duplicates");
+  // one duplicate and one new file: only the new one's body is written (and its failure refuses the request)
+  const mixed = await acceptSubmission(s, lookup, await body("alice", { "proofs/d1.lean": "d1", "proofs/d3.lean": "d3" }));
+  assert.deepEqual([mixed.status, mixed.error], [503, "busy"]);
+  assert.equal(s.puts.length, 2);
+  assert.equal(s.puts[1].length, 1, "only the new file's body");
+  s.ok = true;
+  const ok = await acceptSubmission(s, lookup, await body("alice", { "proofs/d1.lean": "d1", "proofs/d3.lean": "d3" }));
+  assert.equal(ok.ok, true);
+  assert.deepEqual([ok.receipts.map((r) => r.path), ok.rejected.map((x) => x.reason)], [["proofs/d3.lean"], ["already_received"]]);
+});
+
 test("the door: the restore guard (closed, or a checkpoint the log does not hold): nothing read, stored or counted", async () => {
   const s = new MemStore();
   const r1 = await acceptSubmission(s, lookup, await body("alice", { "proofs/f1.lean": "f1" }));
@@ -2021,7 +2066,7 @@ for (const n of [4, 30]) {
     const db = new sqlite.DatabaseSync(":memory:"), s = new D1SubmitStore(d1(db));
     await s.init();
     const t0 = new Date();
-    db.prepare("INSERT INTO sub_reserve VALUES ('seed', 'x', 'Alice', ?, ?, 'done')").run(t0.toISOString(), LIMITS.bytesPerDay - 10_000);
+    db.prepare("INSERT INTO sub_reserve (key, token, handle, at, bytes, state) VALUES ('seed', 'x', 'Alice', ?, ?, 'done')").run(t0.toISOString(), LIMITS.bytesPerDay - 10_000);
     // each request: a 2 KB file, its manifest and signature (about 3 KB): three fit
     const bodies = await Promise.all(Array.from({ length: n }, (_, i) => body("alice", { [`proofs/b${i}.lean`]: `${i}`.padEnd(2000, "x") })));
     const out = await Promise.all(bodies.map((b) => acceptSubmission(s, lookup, b, t0)));
@@ -2240,7 +2285,7 @@ test("door storage: reservations still held (requests in flight) count in the ha
   await s.init();
   const t0 = new Date();
   seedHour(db, "alice", LIMITS.submissionsPerHour - 10, t0.toISOString());
-  const held = (i, at) => db.prepare("INSERT INTO sub_reserve VALUES (?, 'x', 'alice', ?, 10, 'held')").run(`held${i}`, at);
+  const held = (i, at) => db.prepare("INSERT INTO sub_reserve (key, token, handle, at, bytes, state) VALUES (?, 'x', 'alice', ?, 10, 'held')").run(`held${i}`, at);
   for (let i = 0; i < 9; i++) held(i, t0.toISOString());
   const one = await acceptSubmission(s, lookup, await body("alice", { "proofs/f1.lean": "f1" }), t0);
   assert.equal(one.ok, true, JSON.stringify(one));   // 50 + 9 held + this one: 60

@@ -9,6 +9,7 @@ import type {
   Blob, CommitLimits, CreditReceipt, CreditState, Hold, PurgeCandidate, PurgeConfirmItem, PurgeConfirmResult, PurgeOffer, QueueFile, QueueResult, QueueStore, Receipt, ReserveLimits, ReserveResult,
   SubmissionRow, SubmitStore,
 } from "@/lib/submitcore";
+import type { Bodies } from "@/lib/submitblobs";
 
 /** The part of the D1 API this store uses. */
 export interface D1Like {
@@ -46,7 +47,7 @@ export const SCHEMA = [
   // submission id (handle and nonce), held by one request (token) until it commits ('done', counted for a day) or gives
   // it back (deleted). Rows older than a day are deleted by the next reservation.
   `CREATE TABLE IF NOT EXISTS sub_reserve (key TEXT PRIMARY KEY, token TEXT NOT NULL, handle TEXT NOT NULL COLLATE NOCASE,
-     at TEXT NOT NULL, bytes INTEGER NOT NULL, state TEXT NOT NULL) WITHOUT ROWID`,
+     at TEXT NOT NULL, bytes INTEGER NOT NULL, state TEXT NOT NULL, d1_bytes INTEGER) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS sub_reserve_handle ON sub_reserve (handle, at, state, bytes)`,
   `CREATE INDEX IF NOT EXISTS sub_reserve_at ON sub_reserve (at)`,
   `CREATE INDEX IF NOT EXISTS sub_reserve_state ON sub_reserve (state, bytes)`,
@@ -111,6 +112,11 @@ export const SCHEMA = [
   // The lapsed leases of each receipt (a claim that held it ran out with no report: its job died, e.g. a runner lost,
   // killed or timed out), counted by the claim that finds them (claim, sweepLapsed): n, and the latest. Not attempts.
   `CREATE TABLE IF NOT EXISTS sub_lapses (seq INTEGER PRIMARY KEY, n INTEGER NOT NULL, last_at TEXT NOT NULL)`,
+  // Submissions a claim could not read a body of (lib/submitblobs.ts: an R2 object missing, not matching its hash, R2
+  // failing), set aside: the claims' window leaves them out (in SQL) until a claim's recheck reads every body of them
+  // again (claim; `until`: the next recheck, BLOB_WAIT_SECONDS after the last). They keep their place in the filing
+  // order (still queued) but never fill a claim's window, so healthy ones behind them are served. Only with a binding.
+  `CREATE TABLE IF NOT EXISTS sub_blob_wait (submission TEXT PRIMARY KEY, until TEXT NOT NULL) WITHOUT ROWID`,
   // The index of main (lib/mainindex.ts; kept by the batch job, tools/main_sync.py): every statements/, reductions/ and
   // proofs/ *.lean file seen on main, its blob, its length for the shortest-proof rule (norm_len: tools/prooflen.py,
   // null when the job could not read it) and added_at, when the first-parent commit that first added it reached main
@@ -385,6 +391,9 @@ export const isWaste = (reason: string | null | undefined) => {
   return !LINT_PREREQUISITE.some((re) => re.test(r.slice(6)));
 };
 /** Columns added to sub_keeps after it was first created (init adds those missing, e.g. on staging). */
+/** sub_reserve's later columns: d1_bytes, what the reservation may still add to D1 itself (its bytes when bodies go to
+ * D1, its metadata only when they go to R2; NULL, a reservation by a Worker from before the column: its bytes). */
+const RESERVE_COLUMNS: [string, string][] = [["d1_bytes", "INTEGER"]];
 const KEEP_COLUMNS: [string, string][] = [["kept", "INTEGER NOT NULL DEFAULT 0"], ["lone_since", "TEXT"], ["lone_at", "TEXT"], ["first_at", "TEXT"]];
 const COUNTS_TTL_MS = 30_000; // the public route shares a copy for another 30 s at most
 /** The purge's candidates (purgeCandidates): the newest receipts of each path named that it reads (older ones: the sweep). */
@@ -471,6 +480,51 @@ export const claimTimeBad = (col: string) =>
   `substr(${col}, 10, 2) || ':' || substr(${col}, 12, 2) || ':' || substr(${col}, 14, 2), '+0 seconds') IS NOT substr(${col}, 2, 14)`;
 /** tools/site_batch.sh defer_dependents: a file deferred only because its statement or reduction waits. */
 export const DEPENDENT_WAIT_RE = /^its ((?:statements|reductions)\/[A-Za-z0-9_.'-]+\.lean) waits$/;
+/** Bodies in D1 only (no R2 binding, or SUBMIT_BLOB_MODE d1 with nothing ever written to R2): today's behaviour. The
+ * Worker passes lib/submitblobs.ts BlobBodies (lib/submitenv.ts), which also reads rows whose body went to R2. */
+export const D1_BODIES: Bodies = {
+  mode: "d1", bodiesInD1: true, readsR2: false,
+  d1Content: (b) => b.content,
+  put: async () => {},
+  resolve: async (rows) => rows,
+};
+/** In r2 mode (lib/submitblobs.ts), what one reservation still in flight may add to D1 at most: its manifest and
+ * signature, and the rows and path copies of LIMITS.files files (lib/submitcore.ts), not their bodies. */
+export const RESERVE_META_BYTES = 64_000 + 16_000 + 200 * (1_500 + 3 * 220);
+/** The most binding calls one claim request makes, D1 and R2 together (each statement run, each batch, each R2 read: a
+ * subrequest of the Worker, limit 1000), counted from the claim's start; the rest of the limit is the route's own
+ * (token, KV, list) and a cold isolate's init. A claim that reaches it takes nothing more and answers what it holds:
+ * never a throw, so a retry of the same claim id finds what the first attempt took. */
+export const CLAIM_CALLS = 800;
+/** What the claim keeps back from CLAIM_CALLS to answer once it stops taking: record, held, a give-back, withGroups. */
+const CLAIM_SERVE_CALLS = 8;
+/** With a binding, the most calls a claim's backstops make (expireLone, expireKept: each its read, main's, and ONE batch
+ * that rejects every receipt that read found, as main's one batch a receipt would): so they never defer a rejection
+ * main would write, and who is due, rejected or blocked is main's at every claim. */
+export const CLAIM_EXPIRE_CALLS = 4;
+/** lib/submitblobs.ts EMPTY_SHA256 (a type import only here): the one hash whose D1 content '' is its own body. */
+const EMPTY_FILE_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+/** When a claim rechecks a submission set aside because a body could not be read (sub_blob_wait), at the earliest. */
+export const BLOB_WAIT_SECONDS = 15 * 60;
+/** The most R2 reads a claim spends rechecking set-aside submissions (oldest due first; the first one always, whatever
+ * its size: a submission has at most LIMITS.files = 200 files), and the most submissions it looks at (rows read: at
+ * most BLOB_RECHECK_READS, or the first one's files). */
+export const BLOB_RECHECK_READS = 200, BLOB_RECHECK_SUBS = 200;
+/** A view of `db` that counts each call it makes (a statement's first/all/run, a batch: one subrequest each). */
+function countingDb(db: D1Like, c: { d1: number }): D1Like {
+  const raw = new WeakMap<D1Stmt, D1Stmt>();
+  const wrap = (s: D1Stmt): D1Stmt => {
+    const w: D1Stmt = {
+      bind: (...a: unknown[]) => wrap(s.bind(...a)),
+      first: <T = Record<string, unknown>>() => { c.d1++; return s.first<T>(); },
+      all: <T = Record<string, unknown>>() => { c.d1++; return s.all<T>(); },
+      run: () => { c.d1++; return s.run(); },
+    };
+    raw.set(w, s);
+    return w;
+  };
+  return { prepare: (sql) => wrap(db.prepare(sql)), batch: (stmts) => { c.d1++; return db.batch(stmts.map((s) => raw.get(s) ?? s)); } };
+}
 export const ORDER_HOLD_SECONDS = 3600, ORDER_HOLD_SCAN = 5000, ORDER_HOLD_WEEK_MARGIN = 2 * 3600, HOLD_CHUNK = 500;
 export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   private ready: Promise<void> | null = null;
@@ -481,8 +535,11 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   private maxHours: number;
   private mainMaxAgeMs: number | undefined;
   private prereqDeps: PrereqHoldDeps | null;
-  constructor(db: D1Like, opts: { keepLoneHours?: number; keepMaxHours?: number; mainIndexMaxAgeMs?: number; prereqHold?: PrereqHoldDeps } = {}) {
+  /** Where file bodies are written and read (lib/submitblobs.ts: D1, R2 or both; default D1 only, as before). */
+  readonly bodies: Bodies;
+  constructor(db: D1Like, opts: { keepLoneHours?: number; keepMaxHours?: number; mainIndexMaxAgeMs?: number; prereqHold?: PrereqHoldDeps; bodies?: Bodies } = {}) {
     this.db = db;
+    this.bodies = opts.bodies ?? D1_BODIES;
     this.mainMaxAgeMs = opts.mainIndexMaxAgeMs && opts.mainIndexMaxAgeMs > 0 ? opts.mainIndexMaxAgeMs : undefined;   // (mainSnapshot's default)
     this.prereqDeps = opts.prereqHold ?? null;
     this.loneHours = opts.keepLoneHours && opts.keepLoneHours > 0 ? opts.keepLoneHours : KEEP_LONE_HOURS;
@@ -503,6 +560,12 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         catch (e) { if (!/duplicate column/i.test(String(e))) throw e; }   // another isolate added it meanwhile
       }
       await this.db.prepare("CREATE INDEX IF NOT EXISTS sub_keeps_lone ON sub_keeps (lone_since)").run();
+      const rcols = new Set(((await this.db.prepare("PRAGMA table_info(sub_reserve)").all<{ name: string }>()).results ?? []).map((c) => c.name));
+      for (const [c, def] of RESERVE_COLUMNS) {
+        if (rcols.has(c)) continue;
+        try { await this.db.prepare(`ALTER TABLE sub_reserve ADD COLUMN ${c} ${def}`).run(); }
+        catch (e) { if (!/duplicate column/i.test(String(e))) throw e; }
+      }
     })().then(() => undefined, (e) => { this.ready = null; throw e; });
     return this.ready;
   }
@@ -574,19 +637,23 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       ).bind(hold.key, l.staleBefore),
       this.db.prepare(`DELETE FROM sub_reserve WHERE ${stale}`).bind(hold.key, l.staleBefore),
       this.db.prepare(
-        `INSERT OR IGNORE INTO sub_reserve (key, token, handle, at, bytes, state) SELECT ?1, ?2, ?3, ?4, ?5, 'held'
+        `INSERT OR IGNORE INTO sub_reserve (key, token, handle, at, bytes, state, d1_bytes) SELECT ?1, ?2, ?3, ?4, ?5, 'held', ?11
          WHERE (SELECT COUNT(*) FROM sub_submissions WHERE handle = ?3 COLLATE NOCASE AND received_at >= ?6)
              + (SELECT COUNT(*) FROM sub_reserve WHERE handle = ?3 AND at >= ?6 AND state = 'held') < ?8
            AND (SELECT COALESCE(SUM(bytes), 0) FROM sub_reserve WHERE handle = ?3 AND at >= ?7) + ?5 <= ?9
            AND (SELECT COALESCE(SUM(bytes), 0) FROM sub_reserve_hours WHERE hour >= substr(?7, 1, 13)) + ?5 <= ?10`,
-      ).bind(hold.key, hold.token, handle, nowIso, bytes, l.sinceHour, l.sinceDay, l.perHour, l.bytesPerDay, l.siteBytesPerDay),
+      ).bind(hold.key, hold.token, handle, nowIso, bytes, l.sinceHour, l.sinceDay, l.perHour, l.bytesPerDay, l.siteBytesPerDay,
+        this.bodies.bodiesInD1 ? bytes : Math.min(bytes, RESERVE_META_BYTES)),
       this.db.prepare(
         `INSERT INTO sub_reserve_hours (hour, bytes) SELECT substr(?1, 1, 13), ?2
          WHERE EXISTS (SELECT 1 FROM sub_reserve WHERE key = ?3 AND token = ?4)
          ON CONFLICT (hour) DO UPDATE SET bytes = bytes + excluded.bytes`,
       ).bind(nowIso, bytes, hold.key, hold.token),
-      // what every request in flight may still write (this one included): their files are not in the database yet
-      this.db.prepare("SELECT COALESCE(SUM(bytes), 0) AS held FROM sub_reserve WHERE state = 'held'"),
+      // what every request in flight may still write to D1 (this one included): their files are not in the database yet.
+      // Each reservation as its own Worker wrote it (d1_bytes: its bytes, or its metadata only when its bodies go to R2),
+      // whatever this Worker's mode: during a cut-over, requests of both modes are in flight. A reservation without
+      // d1_bytes (a Worker from before the column) counts all its bytes.
+      this.db.prepare("SELECT COALESCE(SUM(COALESCE(d1_bytes, bytes)), 0) AS held FROM sub_reserve WHERE state = 'held'"),
     ]);
     if (changes(out[4]) > 0) {
       // the hard cap: the database's size as D1 reports it after this batch (meta.size_after), plus what the
@@ -599,6 +666,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : NaN);
       const sizes = (out as { meta?: { size_after?: unknown } }[]).map((r) => num(r?.meta?.size_after)).filter(Number.isFinite);
       const size = sizes.length ? Math.max(...sizes) : NaN;
+      // (bodies in R2 only, SUBMIT_BLOB_MODE=r2: what such a request adds to D1 is its metadata, at most
+      // RESERVE_META_BYTES, not its files' bytes; the daily budgets above still count the bytes received)
       const held = num((out[6] as { results?: { held?: unknown }[] } | null)?.results?.[0]?.held);
       const refuse = !Number.isFinite(size) || !Number.isFinite(held) ? "size_unknown" : size + held > l.dbMaxBytes ? "db_full" : null;
       if (refuse) {
@@ -633,8 +702,24 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       this.db.prepare(`DELETE FROM sub_reserve WHERE ${mine}`).bind(hold.key, hold.token),
     ]);
   }
+  /** The files whose bodies putBodies has written (or, dual, tried to): commit, retried, never writes them again. */
+  private bodiesPut = new WeakSet<Blob>();
+  /**
+   * The submission's bodies to R2 (SUBMIT_BLOB_MODE dual or r2), ONCE per request, before the commit and its retries
+   * (lib/submitcore.ts receipt; at most R2_PUTS_MAX writes): content-addressed, so a write left by a refused commit is
+   * harmless, and a receipt committed later always has its body. False: r2 mode and a write failed (the submission is
+   * refused, nothing received); dual logs a failure (D1 keeps the bodies); d1 writes nothing here.
+   */
+  async putBodies(blobs: Blob[]): Promise<boolean> {
+    try { await this.bodies.put(blobs); } catch (e) { console.error("submitstore: R2 write failed", e); return false; }
+    for (const b of blobs) this.bodiesPut.add(b);
+    return true;
+  }
   async commit(sub: SubmissionRow, nonce: string, receipts: Receipt[], limits: CommitLimits, blobs: Blob[], hold: Hold): Promise<"ok" | "conflict" | "replay" | "quota" | "lost"> {
     await this.init();
+    // (a caller that did not call putBodies first: its bodies now, the same way; one already written is never again)
+    const unput = blobs.filter((b) => !this.bodiesPut.has(b));
+    if (unput.length && !(await this.putBodies(unput))) return "lost";
     const stmts = [
       // first, this request's reservation (its token, still held): else the transaction fails and nothing is written
       this.db.prepare(
@@ -642,9 +727,13 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       ).bind(hold.key, hold.token),
       this.db.prepare("UPDATE sub_reserve SET state = 'done' WHERE key = ? AND token = ?").bind(hold.key, hold.token),
       // the new files, in the same transaction as the receipts that name them: a refused commit (the limits, a replay, a
-      // moved chain) leaves none behind. One statement per file, each value under D1's 2 MB (LIMITS.fileBytes)
-      ...blobs.map((b) => this.db.prepare("INSERT OR IGNORE INTO sub_blobs (sha256, git_blob, size, content) VALUES (?, ?, ?, ?)")
-        .bind(b.sha256, b.gitBlob, b.size, b.content)),
+      // moved chain) leaves none behind. One statement per file, each value under D1's 2 MB (LIMITS.fileBytes).
+      // A row already there keeps its body; one whose body is in R2 only (content '', written in r2 mode or emptied by
+      // the backfill) gets this one when bodies go to D1 (d1, dual), so a switch back never leaves a body in neither
+      ...blobs.map((b) => this.db.prepare(
+        `INSERT INTO sub_blobs (sha256, git_blob, size, content) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (sha256) DO UPDATE SET content = excluded.content WHERE sub_blobs.content = '' AND excluded.content <> ''`,
+      ).bind(b.sha256, b.gitBlob, b.size, this.bodies.d1Content(b))),
       this.db.prepare("INSERT INTO sub_nonces (handle, nonce) VALUES (?, ?)").bind(sub.handle, nonce),
       this.db.prepare(
         `INSERT INTO sub_submissions (id, handle, received_at, agent, model, manifest, signature, key_type, files, accepted, state, rejected)
@@ -725,6 +814,17 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   // --- the queue (phase 2) -------------------------------------------------------------------------------------------
   async claim(n: number, maxBytes: number, claim: string, leaseSeconds: number, now: Date, receivedBefore: string, opts: { main?: string; noLocal?: boolean; needsLocalOnly?: boolean; openPrs?: ReadonlySet<number>; onReplay?: () => void } = {}): Promise<QueueFile[]> {
     await this.init();
+    // Every binding call of the claim (D1 and R2), counted against CLAIM_CALLS: the claim runs on a view of this store
+    // whose database counts its calls (one claim's own count, whatever else this isolate serves meanwhile). Only where
+    // bodies may be read from R2 (a binding): without one the claim is main's, the same calls and the same answer, no
+    // budget (it never reads R2, and main's own bound holds: expireLone/expireKept at most 500 rows each).
+    const calls = { d1: 0, r2: 0 };
+    if (!this.bodies.readsR2) return this.claimCounted(calls, n, maxBytes, claim, leaseSeconds, now, receivedBefore, opts);
+    const view = Object.create(this) as D1SubmitStore;
+    (view as unknown as { db: D1Like }).db = countingDb(this.db, calls);
+    return view.claimCounted(calls, n, maxBytes, claim, leaseSeconds, now, receivedBefore, opts);
+  }
+  private async claimCounted(calls: { d1: number; r2: number }, n: number, maxBytes: number, claim: string, leaseSeconds: number, now: Date, receivedBefore: string, opts: { main?: string; noLocal?: boolean; needsLocalOnly?: boolean; openPrs?: ReadonlySet<number>; onReplay?: () => void }): Promise<QueueFile[]> {
     const nowIso = now.toISOString(), until = new Date(now.getTime() + leaseSeconds * 1000).toISOString();
     // (with every claim that has held each file, this one included: tools/site_batch.sh "landed earlier")
     const held = () => this.db.prepare(
@@ -739,13 +839,131 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     // every file this claim holds, in its history (also on a retry: an earlier attempt may have stopped before writing it)
     const record = () => this.db.prepare("INSERT OR IGNORE INTO sub_claim_files (claim, seq) SELECT claim, seq FROM sub_queue WHERE claim = ? AND state = 'claimed'")
       .bind(claim).run();
+    // The budget (CLAIM_CALLS): `left(k)`, whether k more calls fit with what answering needs kept back (CLAIM_SERVE_CALLS,
+    // and one R2 read per file taken that was not pre-read, `serveReads`: serve reads the bodies a pre-read did not;
+    // `files`, the next submission's, when it is not pre-read). Once a step does not fit, the claim takes nothing more and
+    // answers what it holds.
+    // (no binding: no budget at all, main's claim: `left` is always true)
+    const budgeted = this.bodies.readsR2;
+    const used = () => calls.d1 + calls.r2;
+    let got = 0, serveReads = 0;
+    const left = (k: number, files = 0) => !budgeted ||
+      used() + k + CLAIM_SERVE_CALLS + serveReads + files <= CLAIM_CALLS;
+    // Bodies (lib/submitblobs.ts). In r2 mode (bodies read from R2 first) a submission's bodies are read BEFORE it is
+    // claimed: one whose body cannot be read now (an R2 object missing, not matching its hash, or R2 failing) is not
+    // claimed by this claim. It stays queued, with its number (its place in the filing order; a later receipt of its
+    // paths still waits behind it), no lapse, no attempt and no claim history counted. Bodies read here are served from
+    // `pre`, not read again. In d1 and dual modes (bodies read from D1 first) only a submission with a row whose body is
+    // not in D1 (written in r2 mode, before a switch back: the window's `r2only`) is read before, the same way, so
+    // the claim never records history (sub_claim_files) for one it cannot serve; a submission whose bodies are all in
+    // D1 costs no call more than without R2.
+    const preReads = this.bodies.readsR2 && this.bodies.mode === "r2";
+    const preReadsSub = (g: { r2only?: number }) => preReads || (this.bodies.readsR2 && Number(g.r2only ?? 0) > 0);
+    const pre = new Map<string, string>(), unreadable = new Set<string>();
+    // A submission found unreadable is set aside (sub_blob_wait): the claims' window leaves it out (in SQL) until a claim's
+    // recheck (below) reads every body of it again, at most once every BLOB_WAIT_SECONDS; so however many there are,
+    // they never fill a window ahead of a healthy one. Its place in the filing order is kept (it stays queued). Set
+    // asides are written together, one statement, before the next window is read (or with the answer).
+    let aside: string[] = [];
+    const asideStmt = (subs: string[]) => this.db.prepare(
+      `INSERT INTO sub_blob_wait (submission, until) SELECT value, ?2 FROM json_each(?1) WHERE true
+       ON CONFLICT (submission) DO UPDATE SET until = excluded.until`,
+    ).bind(JSON.stringify(subs), new Date(now.getTime() + BLOB_WAIT_SECONDS * 1000).toISOString());
+    const flushAside = async () => { if (aside.length) { const s = aside; aside = []; await asideStmt(s).run(); } };
+    // (one submission's bodies not read yet, kept in `pre` when all read: those that cannot be read, else [])
+    const readBodies = async (rows: { sha256: string; content: string | null }[]) => {
+      const todo = rows.filter((x) => !pre.has(x.sha256));
+      await this.bodies.resolve(todo, "skip", calls);
+      if (todo.some((x) => x.content === null)) return todo.filter((x) => x.content === null);
+      for (const x of todo) pre.set(x.sha256, x.content as string);
+      return [];
+    };
+    const readable = async (g: { submission: string; seqs: string; r2only?: number }) => {
+      if (!preReadsSub(g)) return true;
+      const rows = (await this.db.prepare(
+        "SELECT r.sha256, b.content FROM sub_receipts r JOIN sub_blobs b ON b.sha256 = r.sha256 WHERE r.seq IN (SELECT value FROM json_each(?))",
+      ).bind(g.seqs).all<{ sha256: string; content: string | null }>()).results;
+      const bad = await readBodies(rows);
+      if (bad.length) {
+        console.error(`claim ${claim}: submission ${g.submission} not claimed: ${bad.length} file bodies unreadable (${bad.map((x) => x.sha256.slice(0, 12)).join(" ")}); set aside, it keeps its place`);
+        aside.push(g.submission);
+        return false;
+      }
+      return true;
+    };
+    // What this claim holds, with its bodies. A body unreadable now (a retried claim whose rows were claimed earlier,
+    // R2 failing since; outside r2 mode, a row whose body is in R2 only): its whole submission is given back to the queue
+    // (attempt given back, no lapse, its number kept, set aside: sub_blob_wait), and the rest served; never a 503 that
+    // would leave the rows claimed to lapse. Its claim history (sub_claim_files) is KEPT: the earlier answer may have been
+    // delivered and its job may land the files, and the batch job credits a landing ("landed earlier") only when the
+    // claim it names held the receipt. (Its R2 reads are counted; at most one a file held.)
+    const serve = async () => {
+      const rows = (await held()).results;
+      const todo: QueueRow[] = [];
+      for (const x of rows) { const c = pre.get(x.sha256); if (c !== undefined) x.content = c; else todo.push(x); }
+      await this.bodies.resolve(todo as (QueueRow & { content: string | null })[], "skip", calls);
+      const gone = new Set(todo.filter((x) => (x as { content: string | null }).content === null).map((x) => x.submission));
+      if (gone.size) {
+        const subs = JSON.stringify([...gone]);
+        console.error(`claim ${claim}: given back, bodies unreadable: ${[...gone].join(" ")}`);
+        aside.push(...gone);
+        const s = aside; aside = [];
+        await this.db.batch([
+          this.db.prepare(
+            `UPDATE sub_queue SET state = 'queued', claim = NULL, claim_until = NULL, attempts = MAX(attempts - 1, 0), updated_at = ?3
+             WHERE claim = ?1 AND state = 'claimed' AND submission IN (SELECT value FROM json_each(?2))`,
+          ).bind(claim, subs, nowIso),
+          asideStmt(s),
+        ]);
+      } else await flushAside();
+      return this.withGroups(rows.filter((x) => !gone.has(x.submission)).map(toQueueFile));
+    };
+    // The recheck of set-aside submissions due again (until <= now), oldest due first, read with the lapse sweep (one
+    // batch: no call of its own) and only where a binding is there: each one whose every body reads again is released
+    // (its bodies kept in `pre`: claimed in this claim's window without a second read); one no longer waiting (landed,
+    // rejected...) dropped; the others' next recheck BLOB_WAIT_SECONDS on. At most BLOB_RECHECK_READS R2 reads (the
+    // first one always) within the budget; one write for all. A release is the only way out of sub_blob_wait.
+    const recheckSql = this.bodies.readsR2 ? this.db.prepare(
+      `SELECT w.submission AS submission, r.sha256 AS sha256, b.content AS content
+       FROM (SELECT d.*, ROW_NUMBER() OVER (ORDER BY until, submission) AS k,
+               SUM(files) OVER (ORDER BY until, submission ROWS UNBOUNDED PRECEDING) AS upto
+             FROM (SELECT bw.submission, bw.until, (SELECT COUNT(*) FROM sub_queue qc WHERE qc.submission = bw.submission
+                     AND qc.state IN ('queued', 'claimed')) AS files
+                   FROM sub_blob_wait bw WHERE bw.until <= ?1 ORDER BY bw.until, bw.submission LIMIT ?2) d) w
+       LEFT JOIN sub_queue q ON q.submission = w.submission AND q.state IN ('queued', 'claimed')
+       LEFT JOIN sub_receipts r ON r.seq = q.seq LEFT JOIN sub_blobs b ON b.sha256 = r.sha256
+       WHERE w.k = 1 OR w.upto <= ?3 ORDER BY w.until, w.submission, q.seq`,
+    ).bind(nowIso, BLOB_RECHECK_SUBS, BLOB_RECHECK_READS) : null;
+    const recheck = async (rows: { submission: string; sha256: string | null; content: string | null }[]) => {
+      const subs = new Map<string, { sha256: string; content: string | null }[]>();
+      for (const x of rows) { const l = subs.get(x.submission) ?? []; if (x.sha256) l.push({ sha256: x.sha256, content: x.content }); subs.set(x.submission, l); }
+      const drop: string[] = [], bad: string[] = [];
+      let reads = 0;
+      for (const [sub, files] of subs) {
+        if (!files.length) { drop.push(sub); continue; }
+        if (reads > 0 && (reads + files.length > BLOB_RECHECK_READS || !left(files.length + 2))) break;
+        if (!left(files.length + 1)) break;
+        reads += files.length;
+        ((await readBodies(files)).length ? bad : drop).push(sub);
+      }
+      if (!drop.length && !bad.length) return;
+      if (drop.length) console.log(`claim ${claim}: recheck: ${drop.length} set-aside submissions released, ${bad.length} still unreadable`);
+      await this.db.batch([
+        this.db.prepare("DELETE FROM sub_blob_wait WHERE submission IN (SELECT value FROM json_each(?))").bind(JSON.stringify(drop)),
+        this.db.prepare("UPDATE sub_blob_wait SET until = ?2 WHERE submission IN (SELECT value FROM json_each(?1))")
+          .bind(JSON.stringify(bad), new Date(now.getTime() + BLOB_WAIT_SECONDS * 1000).toISOString()),
+      ]);
+    };
     // filed early (prereqHold): a claim already recorded only reads what it holds (nothing of the rule's maintenance runs
     // for it); otherwise before this claim is recorded, so a retry after any failure claims as the first try would; null
     // (nothing held) unless the index is fresh and a prerequisite waits at the site. Never throws.
+    // A claim id already registered (a retry of a claim whose first candidate scan succeeded, below): only what it holds,
+    // with its bodies (serve: one unreadable now is given back and set aside, the rest served), whatever the hold
+    // (main's replay; onReplay tells the route).
     const replay = async () => {
       opts.onReplay?.();
       await record();
-      return this.withGroups((await held()).results.map(toQueueFile));
+      return serve();
     };
     if (await this.db.prepare("SELECT 1 AS x FROM sub_claim_ids WHERE claim = ?").bind(claim).first()) return replay();
     let hold = await this.prereqHold(now, opts.main);
@@ -793,10 +1011,28 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       if (hold) { try { return await f(hold); } catch { hold = null; } }
       return f(null);
     };
-    await this.sweepLapsed(now);
-    await this.expireLone(now);
-    await this.expireKept(now);
-    let got = 0, bytes = 0, solo = false;
+    const due = await this.sweepLapsed<{ submission: string; sha256: string | null; content: string | null }>(now, recheckSql);
+    // The backstops (main's, the same reads at this claim's time, so the same receipts rejected): with a binding, each
+    // writes its rejections in one batch (CLAIM_EXPIRE_CALLS for both) instead of one a receipt; without one, main's
+    // calls exactly. Nothing is deferred, so the window, its claims and subReady see the queue main's would. Should the
+    // budget not hold them (never in practice: this is the claim's start), the claim takes nothing at all rather than
+    // a receipt main would have rejected first.
+    const expire = !budgeted || left(CLAIM_EXPIRE_CALLS);
+    if (expire) {
+      await this.expireLone(now, budgeted);
+      await this.expireKept(now, budgeted);
+    }
+    if (due?.length) await recheck(due);
+    // (set aside, sub_blob_wait, until released: only where bodies may be read from R2, a binding; the SQL text alone)
+    const blobWait = this.bodies.readsR2 ? " AND NOT EXISTS (SELECT 1 FROM sub_blob_wait bw WHERE bw.submission = q.submission)" : "";
+    // (whether a submission has a row whose body is in R2 only, content '' and not the empty file: read before it is
+    // claimed, above; only in d1 and dual modes with a binding (r2 mode pre-reads every submission), the SQL text alone,
+    // no call. Read in the outer SELECT over the picked window only, like its size: the candidate scan keeps main's
+    // covering index on sub_blobs and never reads a body across the backlog)
+    const r2only = this.bodies.readsR2 && !preReads ? `, (SELECT MAX(CASE WHEN blob.content = '' AND blob.sha256 <> '${EMPTY_FILE_SHA256}' THEN 1 ELSE 0 END)
+        FROM json_each(picked.seqs) item JOIN sub_receipts receipt ON receipt.seq = item.value
+        JOIN sub_blobs blob ON blob.sha256 = receipt.sha256) AS r2only` : "";
+    let bytes = 0, solo = false, spent = false;
     const per = new Map<string, number>(), cap = Math.max(Math.floor(n * CLAIM_SHARE), Math.min(n, CLAIM_SHARE_MIN));
     const waited = now.getTime() - CLAIM_SHARE_WAIT_HOURS * 3600_000;
     const starve = new Date(now.getTime() - CLAIM_STARVE_HOURS * 3600_000).toISOString();
@@ -809,7 +1045,12 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     // (CLAIM_SHARE, CLAIM_STARVE_HOURS, above). Each submission is claimed by one statement, so two
     // jobs never split one.
     let prevOthersWait = false, capOff = false;   // (a fill round: below)
-    for (let round = 0; round < 6 && got < n; round++) {
+    let registered = false;   // (the claim id, once round 0's window is read: below)
+    for (let round = 0; round < 6 && got < n && expire; round++) {
+      // (the window's read, and the set-asides written before it, and in round 0 the claim id's registration after it:
+      // else the claim stops here, unregistered, having taken nothing, as one whose first scan failed)
+      if (!left(round === 0 ? 3 : 2)) { spent = true; break; }
+      await flushAside();
       // The window: the 200 first in turns (penalized handles last), once the claim has taken something only of those
       // that can still be taken (that fit the room left, not claimed alone), so a later round's window is not filled
       // again with what was passed over; and, outside it, at most one more row only the
@@ -832,7 +1073,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
            MAX(CASE WHEN k.seq IS NOT NULL THEN 1 ELSE 0 END) AS ever, MAX(k.last_at) AS last_keep, MIN(COALESCE(k.first_at, k.since)) AS first_keep, MAX(COALESCE(l.n, 0)) AS lapses
          FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq JOIN sub_blobs b ON b.sha256 = r.sha256
          LEFT JOIN sub_keeps k ON k.seq = q.seq LEFT JOIN sub_lapses l ON l.seq = q.seq
-         WHERE ${rowClaimable(!!hd, 15)} GROUP BY q.submission HAVING ${subReady("q.submission", !!hd, 15)}) g
+         WHERE ${rowClaimable(!!hd, 15)}${blobWait} GROUP BY q.submission HAVING ${subReady("q.submission", !!hd, 15)}) g
          LEFT JOIN sub_waste w ON w.handle = lower(g.handle) AND w.until > ?1),
          o AS (SELECT EXISTS (SELECT 1 FROM c WHERE penalized = 0) AS others),
          t AS (SELECT c.*, o.others FROM c CROSS JOIN o WHERE c.penalized = 0 OR o.others = 0),
@@ -856,17 +1097,18 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
            AND (NOT EXISTS (SELECT 1 FROM t WHERE ever = 0) OR last_keep <= (SELECT MIN(received) FROM t WHERE ever = 0)) ORDER BY first LIMIT 1)
          UNION ALL
          SELECT * FROM (SELECT c.*, o.others, 1 AS na, 0 AS cw, 0 AS over, 1 AS guard_only, 0 AS turn FROM c CROSS JOIN o WHERE ?6 = 0 AND starved = 1 AND first_keep <= ?5 ORDER BY penalized, first LIMIT 1))
-         SELECT picked.*, ${windowSize} AS size FROM picked
+         SELECT picked.*, ${windowSize} AS size${r2only} FROM picked
          ORDER BY guard_only, penalized, over, failed, turn, first`,
       ).bind(nowIso, receivedBefore, starve, recent, new Date(overdue).toISOString(),
         got > 0 ? 1 : 0, n - got, maxBytes - bytes, LAPSES_ALONE, JSON.stringify(Object.fromEntries(per)), cap, n, refusedTaken, new Date(waited).toISOString(),
-        ...(hd ? [hd.since, hd.gen] : [])).all<{ others: number; na: number; cw: number; over: number; submission: string; first: number; files: number; size: number; seqs: string; handle: string; received: string; failed: number; ever: number; starved: number; last_keep: string; first_keep: string | null; lapses: number; penalized: number; guard_only: number; turn: number }>());
+        ...(hd ? [hd.since, hd.gen] : [])).all<{ others: number; na: number; cw: number; over: number; submission: string; first: number; files: number; size: number; seqs: string; handle: string; received: string; failed: number; ever: number; starved: number; last_keep: string; first_keep: string | null; lapses: number; penalized: number; guard_only: number; turn: number; r2only?: number }>());
       // The first candidate scan may time out. Only register after it succeeds (even for
       // an empty window), before touching any share slot or acquiring any file. Racing
       // requests must still win this single insert, and each UPDATE rechecks eligibility.
       if (round === 0) {
         const fresh = changes(await this.db.prepare("INSERT OR IGNORE INTO sub_claim_ids (claim, at) VALUES (?, ?)").bind(claim, nowIso).run());
         if (!fresh) return replay();
+        registered = true;
       }
       const win = rows.results.filter((g) => !Number(g.guard_only));
       const extra = rows.results.filter((g) => Number(g.guard_only) === 1 && !win.some((x) => x.submission === g.submission));
@@ -912,7 +1154,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       // binds (authorCap >= cap = n); there each author with marked work waiting takes turns: one submission a round while
       // another author can still take marked work too, na)
       const turn = new Set<string>();
-      let progressed = false;
+      let progressed = false, setAside = false;
       const taken = new Set<string>(), extraFor = new Set<string>();
       // two passes: within the shares; then, if the shares held something back and room is left, the room left in turns
       // without them, one submission a handle (it would stay empty: every handle with work under its share has taken it;
@@ -920,7 +1162,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       for (let pass = 0; pass < 2 && !solo; pass++) {
       if (pass === 1 && !(!progressed && capHeld && got > 0 && got < n)) break;   // (a round that took something recounts first)
       for (const g of order) {
-        if (taken.has(g.submission)) continue;
+        if (taken.has(g.submission) || unreadable.has(g.submission)) continue;
         const h = String(g.handle).toLowerCase();
         if (pass === 1 && extraFor.has(h)) continue;
         const mine = (per.get(h) ?? 0) + Number(g.files);
@@ -935,7 +1177,18 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         if (opts.needsLocalOnly && na > 1 && turn.has(h)) continue;   // one author, in turns (needsLocalOnly)
         // (one that does not fit is passed over, not the end of the claim: in turns, the next handle's may fit)
         if (got > 0 && (got + Number(g.files) > n || bytes + Number(g.size) > maxBytes)) continue;
-        const took = changes(await holding((hd) => this.db.prepare(
+        // within the budget: its pre-read (a query and one R2 read a file), its claim (run again without the hold if
+        // it fails), a starvation refund
+        // (a pre-read submission's reads counted once, in k: serve does not read them again)
+        if (!left((preReadsSub(g) ? 1 + Number(g.files) : 0) + 3, preReadsSub(g) ? 0 : Number(g.files))) {
+          spent = true;
+          if (slot !== null && starvedSub && !taken.has(starvedSub)) { await this.starveRefund(slot); starvedSub = ""; slot = null; }   // (not taken: given back)
+          break;
+        }
+        // its bodies first (above): one unreadable is not claimed (took 0: a starvation slot is given back below)
+        const ok = await readable(g);
+        if (!ok) { unreadable.add(g.submission); setAside = true; }
+        const took = !ok ? 0 : changes(await holding((hd) => this.db.prepare(
           // (an attempt is counted when a QUEUED file is claimed; one taken again after its lease ran out was held by a job
           // that died or lost it: not the author's doing, so not another attempt. attempts = fault reports + this claim)
           // (only the files counted against the claim's budgets, ?6: those the selection found, still claimable; the
@@ -946,18 +1199,25 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
              AND q.seq IN (SELECT value FROM json_each(?6)) AND ${rowClaimable(!!hd, 7)})`,
         ).bind(nowIso, receivedBefore, claim, until, g.submission, g.seqs, ...(hd ? [hd.since, hd.gen] : [])).run()));
         if (took && pass === 1) extraFor.add(h);
-        if (took) { taken.add(g.submission); got += took; bytes += Number(g.size); progressed = true; per.set(h, (per.get(h) ?? 0) + took); turn.add(h); if (failed && (!othersWait || !Number(g.penalized))) refusedTaken += took; }
+        if (took) { taken.add(g.submission); got += took; if (!preReadsSub(g)) serveReads += took; bytes += Number(g.size); progressed = true; per.set(h, (per.get(h) ?? 0) + took); turn.add(h); if (failed && (!othersWait || !Number(g.penalized))) refusedTaken += took; }
         if (starved && !took && slot !== null) { await this.starveRefund(slot); starvedSub = ""; slot = null; }   // the slot is spent only on a claim that took it
         if (alone && took) { solo = true; break; }   // nothing else in this claim
       }
+      if (spent) break;
       }
-      if (solo) break;
+      if (solo || spent) break;
       // the fill round only after a round that took nothing because of the cap (a round that took something recounts
       // the shares first: those who drained no longer count)
+      // (a round that took nothing but put unreadable submissions aside, sub_blob_wait: the next round's window is read
+      // without them, so what waits behind them is reached)
+      if (!progressed && setAside) continue;
       if (!progressed) { if (got > 0 || !capHeld || capOff) break; capOff = true; } else capOff = false;   // (one fill round at a time)
     }
+    // (stopped before round 0's window was read, the backstops or the budget short: unregistered, it holds nothing, so
+    // nothing is served, as one whose first scan failed; a retry claims afresh)
+    if (!registered) return [];
     if (got) await record();
-    return this.withGroups((await held()).results.map(toQueueFile));
+    return serve();
   }
   /**
    * Lapsed leases (claimed, the lease run out, no report), found by a claim: back to the queue with the claim's attempt
@@ -969,9 +1229,9 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    * path from anyone are receivable again). One transaction, so two claims never count one lapse twice. Only the
    * lapsed receipts change: nothing else is released or quarantined.
    */
-  private async sweepLapsed(now: Date) {
+  private async sweepLapsed<T>(now: Date, also: D1Stmt | null = null): Promise<T[] | null> {
     const nowIso = now.toISOString(), gap = new Date(now.getTime() - KEEP_GAP_HOURS * 3600_000).toISOString();
-    await this.db.batch([
+    const out = await this.db.batch([
       this.db.prepare(
         `INSERT INTO sub_keeps (seq, n, since, last_at, kept, first_at) SELECT seq, 0, ?1, ?1, 1, ?1 FROM sub_queue
            WHERE state = 'claimed' AND claim_until < ?1
@@ -994,7 +1254,9 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
          WHERE state = 'claimed' AND claim_until < ?1`,
       ).bind(nowIso, LAPSES_ALONE + LAPSES_ALONE_MAX, QUARANTINE_REASON),
       this.db.prepare("DELETE FROM sub_taken WHERE seq IN (SELECT seq FROM sub_queue WHERE state = 'quarantined')"),
+      ...(also ? [also] : []),   // (a read of the caller's, in the same call: the claim's recheck)
     ]);
+    return also ? ((out[4] as { results?: T[] } | undefined)?.results ?? []) : null;
   }
   /**
    * A maintainer's release of a quarantined receipt (POST /api/queue {action: "release", seq}): every quarantined
@@ -1445,8 +1707,9 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     if (!k?.first || now.getTime() < Date.parse(k.first) + this.maxHours * 3600_000 + Number(k.pause) * 86400_000) return null;
     return `${(reason ?? "").slice(0, 120)} (kept since ${k.first}, not landed within ${this.maxHours} hours: rejected, so it holds no place; send it again)`.slice(0, 300);
   }
-  /** The backstop at a claim: receipts kept since KEEP_MAX_HOURS, not held by a live claim, rejected. */
-  private async expireKept(now: Date) {
+  /** The backstop at a claim: receipts kept since KEEP_MAX_HOURS, not held by a live claim, rejected (`together`, with a
+   * binding: every one main's read found, in one batch, expireTogether; else main's batch a receipt). */
+  private async expireKept(now: Date, together = false) {
     const nowIso = now.toISOString(), cut = new Date(now.getTime() - this.maxHours * 3600_000).toISOString();
     // (the backstop's clock stops while the receipt's handle is deprioritized: WASTE_*, pauseDays)
     const r = await this.db.prepare(
@@ -1456,6 +1719,10 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
          AND julianday(?2) >= julianday(COALESCE(k.first_at, k.since)) + ?3 / 24.0 + ${pauseDays("COALESCE(k.first_at, k.since)", "r.handle", this.maxHours)}
        LIMIT 500`,
     ).bind(cut, nowIso, this.maxHours).all<{ seq: number; first: string }>();
+    if (together) {
+      return this.expireTogether(r.results.map((x) => [Number(x.seq), x.first]), "kept since ",
+        `, not landed within ${this.maxHours} hours: rejected, so it holds no place; send it again`, nowIso, pastBackstop("sub_queue.seq", "?3", this.maxHours));
+    }
     for (const x of r.results) {
       await this.db.batch([
         this.db.prepare(
@@ -1465,6 +1732,28 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         this.release(Number(x.seq)),
       ]);
     }
+  }
+  /**
+   * A backstop's rejections at a claim, with a binding: every receipt its read found (`rows`: seq and the time its reason
+   * names), in ONE batch, as main's batch a receipt would leave them: the same guard (queued, or its lease run out; the
+   * 96 h backstop's `recheck`, pastBackstop, again in the statement), reason (`head`, the time, `tail`), time, and its
+   * path claim given up (release). No call per receipt, so none is left for a later claim.
+   */
+  private async expireTogether(rows: [number, string][], head: string, tail: string, nowIso: string, recheck: string | null) {
+    if (!rows.length) return;
+    const list = JSON.stringify(rows.map(([seq, v]) => ({ seq, v })));
+    await this.db.batch([
+      this.db.prepare(
+        `UPDATE sub_queue SET state = 'rejected',
+           reason = (SELECT ?1 || x.v || ?2 FROM (SELECT json_extract(value, '$.v') AS v FROM json_each(?4) WHERE json_extract(value, '$.seq') = sub_queue.seq LIMIT 1) x),
+           claim = NULL, claim_until = NULL, updated_at = ?3
+         WHERE seq IN (SELECT json_extract(value, '$.seq') FROM json_each(?4)) AND (state = 'queued' OR (state = 'claimed' AND claim_until < ?3))${recheck ? ` AND ${recheck}` : ""}`,
+      ).bind(head, tail, nowIso, list),
+      this.db.prepare(
+        `DELETE FROM sub_taken WHERE seq IN (SELECT json_extract(value, '$.seq') FROM json_each(?1))
+           AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_taken.seq AND q.state = 'rejected')`,
+      ).bind(list),
+    ]);
   }
   /**
    * The starvation guard's turn, across all claims, at most once every CLAIM_STARVE_EVERY_MINUTES: taken atomically (the
@@ -1485,7 +1774,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    * Receipts whose first "lone" keep is KEEP_LONE_HOURS old and that are still not on main, not held by a live claim:
    * rejected (their claims given up), whether or not a job claims them again (one claimed after others may not be).
    */
-  private async expireLone(now: Date) {
+  private async expireLone(now: Date, together = false) {
     const nowIso = now.toISOString(), cut = new Date(now.getTime() - this.loneHours * 3600_000).toISOString();
     const gap = new Date(now.getTime() - KEEP_GAP_HOURS * 3600_000).toISOString();
     // an unbroken run: its latest "lone" keep within KEEP_GAP_HOURS (a file that failed alone once, long ago, and was
@@ -1494,6 +1783,10 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       `SELECT q.seq, k.lone_since FROM sub_keeps k JOIN sub_queue q ON q.seq = k.seq WHERE k.lone_since <= ? AND k.lone_at >= ?
          AND (q.state = 'queued' OR (q.state = 'claimed' AND q.claim_until < ?)) LIMIT 500`,
     ).bind(cut, gap, nowIso).all<{ seq: number; lone_since: string }>();
+    if (together) {
+      return this.expireTogether(r.results.map((x) => [Number(x.seq), x.lone_since]), "the push to main failed with this file alone, nothing else landing, since ",
+        `, over ${this.loneHours} hours: rejected, so it holds no place; send it again`, nowIso, null);
+    }
     for (const x of r.results) {
       await this.db.batch([
         this.db.prepare(
@@ -1768,9 +2061,10 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
           if (!take.length) { stopBefore = seq; break; }   // the byte budget: the rest next time
           bytes += sum;
           const r = await this.db.prepare(
-            "SELECT r.seq, b.content FROM sub_receipts r JOIN sub_blobs b ON b.sha256 = r.sha256 WHERE r.seq IN (SELECT value FROM json_each(?))",
-          ).bind(JSON.stringify(take)).all<{ seq: number; content: string }>();
-          for (const x of r.results) lens.set(Number(x.seq), o.normLen(x.content));
+            "SELECT r.seq, r.sha256, b.content FROM sub_receipts r JOIN sub_blobs b ON b.sha256 = r.sha256 WHERE r.seq IN (SELECT value FROM json_each(?))",
+          ).bind(JSON.stringify(take)).all<{ seq: number; sha256: string; content: string | null }>();
+          // (bodies through lib/submitblobs.ts: one found nowhere is left alone, as a body gone)
+          for (const x of await this.bodies.resolve(r.results, "skip")) if (x.content !== null) lens.set(Number(x.seq), o.normLen(x.content));
           for (const t of take) if (!lens.has(t)) lens.set(t, -1);   // (its bytes gone: left alone)
         }
         const mine = lens.get(seq)!, cur = Number(h.norm_len);
@@ -1862,6 +2156,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     await this.init();
     const x = await this.db.prepare(`${CREDIT_SELECT} WHERE q.seq = ?`).bind(seq)
       .first<QueueRow & { landed_at?: string | null }>();
+    if (x) await this.bodies.resolve([x]);   // (its body, from D1 or R2: lib/submitblobs.ts)
     return x ? { ...toQueueFile(x), state: String(x.state), landedSha: x.landed_sha ?? null, landedAt: x.landed_at ?? null } : null;
   }
   // --- the index of main (lib/mainindex.ts) ---------------------------------------------------------------------------
