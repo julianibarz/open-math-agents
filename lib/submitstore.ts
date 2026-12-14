@@ -837,14 +837,15 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     const record = () => this.db.prepare("INSERT OR IGNORE INTO sub_claim_files (claim, seq) SELECT claim, seq FROM sub_queue WHERE claim = ? AND state = 'claimed'")
       .bind(claim).run();
     // The budget (CLAIM_CALLS): `left(k)`, whether k more calls fit with what answering needs kept back (CLAIM_SERVE_CALLS,
-    // and outside r2 mode one R2 read per file taken: serve reads the bodies a pre-read did not). Once a step does not
-    // fit, the claim takes nothing more and answers what it holds.
+    // and one R2 read per file taken that was not pre-read, `serveReads`: serve reads the bodies a pre-read did not;
+    // `files`, the next submission's, when it is not pre-read). Once a step does not fit, the claim takes nothing more and
+    // answers what it holds.
     // (no binding: no budget at all, main's claim: `left` is always true)
     const budgeted = this.bodies.readsR2;
     const used = () => calls.d1 + calls.r2;
-    let got = 0;
+    let got = 0, serveReads = 0;
     const left = (k: number, files = 0) => !budgeted ||
-      used() + k + CLAIM_SERVE_CALLS + (!preReads ? got + files : 0) <= CLAIM_CALLS;
+      used() + k + CLAIM_SERVE_CALLS + serveReads + files <= CLAIM_CALLS;
     // Bodies (lib/submitblobs.ts). In r2 mode (bodies read from R2 first) a submission's bodies are read BEFORE it is
     // claimed: one whose body cannot be read now (an R2 object missing, not matching its hash, or R2 failing) is not
     // claimed by this claim. It stays queued, with its number (its place in the filing order; a later receipt of its
@@ -985,8 +986,15 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     // submission's are run once a submission (HAVING, per group; in the acquisition, once for the statement), not once
     // a file.
     const notHeld = (h: boolean, q: string, r: string, at: number) => h ? ` AND NOT ${prereqHeld(q, r, this.prereqDeps!.mainGenGuard, at, at + 1)}` : "";
+    // (with a binding, the backstops' calls are capped, CLAIM_EXPIRE_CALLS: a receipt they would reject now, expireLone's
+    // or expireKept's test, is not claimable whether or not they reached it; the next claims reject it. Checked again in
+    // the claim's UPDATE. Without one, main's text: its backstops reject every due row first)
+    const loneCut = new Date(now.getTime() - this.loneHours * 3600_000).toISOString(), loneGap = new Date(now.getTime() - KEEP_GAP_HOURS * 3600_000).toISOString();
+    const notDue = budgeted ? `
+      AND NOT EXISTS (SELECT 1 FROM sub_keeps dk WHERE dk.seq = q.seq AND dk.lone_since <= '${loneCut}' AND dk.lone_at >= '${loneGap}')
+      AND NOT ${pastBackstop("q.seq", "?1", this.maxHours)}` : "";
     const rowClaimable = (h: boolean, at: number) => `((q.state = 'queued' AND (q.retry_at IS NULL OR q.retry_at <= ?1)) OR (q.state = 'claimed' AND q.claim_until < ?1))
-      AND r.received_at <= ?2${notHeld(h, "q", "r", at)}`;
+      AND r.received_at <= ?2${notDue}${notHeld(h, "q", "r", at)}`;
     // (noLocal: a job without Lean; a submission with a file it must not check, needsLocal, is left to another claim.
     // needsLocalOnly: a job with Lean whose checking server is down or full (tools/site_batch.sh): only those submissions,
     // so the files no job without Lean may check still drain while the server cannot take the rest. Never both: the
@@ -1143,7 +1151,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         if (got > 0 && (got + Number(g.files) > n || bytes + Number(g.size) > maxBytes)) continue;
         // within the budget: its pre-read (a query and one R2 read a file), its claim (run again without the hold if
         // it fails), a starvation refund
-        if (!left((preReadsSub(g) ? 1 + Number(g.files) : 0) + 3, Number(g.files))) {
+        // (a pre-read submission's reads counted once, in k: serve does not read them again)
+        if (!left((preReadsSub(g) ? 1 + Number(g.files) : 0) + 3, preReadsSub(g) ? 0 : Number(g.files))) {
           spent = true;
           if (slot !== null && starvedSub && !taken.has(starvedSub)) { await this.starveRefund(slot); starvedSub = ""; slot = null; }   // (not taken: given back)
           break;
@@ -1162,7 +1171,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
              AND q.seq IN (SELECT value FROM json_each(?6)) AND ${rowClaimable(!!hd, 7)})`,
         ).bind(nowIso, receivedBefore, claim, until, g.submission, g.seqs, ...(hd ? [hd.since, hd.gen] : [])).run()));
         if (took && pass === 1) extraFor.add(h);
-        if (took) { taken.add(g.submission); got += took; bytes += Number(g.size); progressed = true; per.set(h, (per.get(h) ?? 0) + took); turn.add(h); if (failed && (!othersWait || !Number(g.penalized))) refusedTaken += took; }
+        if (took) { taken.add(g.submission); got += took; if (!preReadsSub(g)) serveReads += took; bytes += Number(g.size); progressed = true; per.set(h, (per.get(h) ?? 0) + took); turn.add(h); if (failed && (!othersWait || !Number(g.penalized))) refusedTaken += took; }
         if (starved && !took && slot !== null) { await this.starveRefund(slot); starvedSub = ""; slot = null; }   // the slot is spent only on a claim that took it
         if (alone && took) { solo = true; break; }   // nothing else in this claim
       }

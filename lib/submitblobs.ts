@@ -10,10 +10,12 @@
  *   r2    bodies written to R2 only (the D1 row keeps sha256, git_blob and size, its content ''), read from R2 then D1
  *         (rows from before the switch, until the backfill has copied them).
  * A body read from R2 is checked against its SHA-256: a mismatch is never served (the D1 copy if there is one, else the
- * file is unavailable). In r2 mode a claim reads bodies before it claims a submission and leaves one it cannot read
- * queued, in its place, with no lapse, set aside until a recheck reads it (lib/submitstore.ts claim); in d1 and dual
- * modes it reads R2 only for rows whose body is not in D1, after claiming, and gives back one it cannot read. The
- * credit's read throws BlobUnavailableError (a 503; retried).
+ * file is unavailable). A claim reads bodies before it claims a submission, in r2 mode every submission and in d1 and
+ * dual modes (bound) only one with a row whose body is in R2 only (written in r2 mode, before a switch back): one it
+ * cannot read is left queued, in its place, with no claim history, no lapse and no attempt, set aside until a recheck
+ * reads it (lib/submitstore.ts claim). A submission whose bodies are all in D1 is not read before; should a body still
+ * be unreadable when the claim answers, the submission is given back and set aside. The credit's read throws
+ * BlobUnavailableError (a 503; retried).
  */
 
 export type BlobMode = "d1" | "dual" | "r2";

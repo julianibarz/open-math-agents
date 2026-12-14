@@ -7,7 +7,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -620,9 +620,12 @@ async function mainStoreClass() {
   for (const ref of ["main", "origin/main", "fork/main"]) { try { base = git("merge-base", "HEAD", ref).trim(); break; } catch { /* next */ } }
   if (!base) return null;
   const dir = mkdtempSync(join(tmpdir(), "submitstore-main-"));
-  writeFileSync(join(dir, "package.json"), '{"type":"module"}');
-  writeFileSync(join(dir, "submitstore.ts"), git("show", `${base}:lib/submitstore.ts`));
-  return (await import(pathToFileURL(join(dir, "submitstore.ts")).href)).D1SubmitStore;
+  // (loaded, then the directory removed: the module stays in memory)
+  try {
+    writeFileSync(join(dir, "package.json"), '{"type":"module"}');
+    writeFileSync(join(dir, "submitstore.ts"), git("show", `${base}:lib/submitstore.ts`));
+    return (await import(pathToFileURL(join(dir, "submitstore.ts")).href)).D1SubmitStore;
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 /** d1(db), recording every call (its kind, SQL and arguments; a batch's statements) while `rec.on`. */
 function recording(db) {
@@ -668,15 +671,16 @@ test("round 4, partial: the backstops' calls are capped with a binding; behind a
   assert.deepEqual(got.map((f) => [f.path, f.content]), [["proofs/fresh.lean", ok]]);
   const rejected = () => count(db, "SELECT COUNT(*) AS n FROM sub_queue WHERE state = 'rejected'");
   assert.ok(rejected() > 0 && rejected() <= storeMod.CLAIM_EXPIRE_CALLS, `${rejected()} rejected by the first claim`);
-  // the rest by the next claims (nothing else claimable: received after the cut-off), each within the budget
+  // the rest by the next claims, each within the budget; every receipt claimable by its cut-off, yet none of the due ones
+  // claimed (the fresh one is held: nothing to serve)
   let k = 1;
   for (; k < 10 && rejected() < 1000; k++) {
     m.reset();
-    assert.deepEqual(await s.claim(1, 8e6, `claimexp${k}`, LONG, new Date(at.getTime() + k * 60_000), "2000-01-01T00:00:00.000Z"), []);
+    assert.deepEqual(await s.claim(1, 8e6, `claimexp${k}`, LONG, new Date(at.getTime() + k * 60_000), FAR), []);
     assert.ok(m.n <= budget(), `claim ${k}: ${m.n} calls`);
   }
   assert.equal(rejected(), 1000);
-  assert.equal(count(db, "SELECT COUNT(*) AS n FROM sub_queue WHERE state = 'claimed' AND seq IN (SELECT value FROM json_each(?))", JSON.stringify(seqs)), 0);
+  assert.equal(count(db, "SELECT COUNT(*) AS n FROM sub_claim_files WHERE seq IN (SELECT value FROM json_each(?))", JSON.stringify(seqs)), 0, "no due receipt ever claimed");
 });
 
 test("round 4, P1: rolled back to d1 (or dual), a submission whose body is in R2 only is read before it is claimed: unreadable, it gets no claim history", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
@@ -747,5 +751,41 @@ test("round 4, P2: with no binding (default d1) the claim is main's: the same ca
       assert.equal(have[k].calls.length, want[k].calls.length, `claim ${k + 1}: as many calls as main`);
     }
     assert.deepEqual(have, want, "the same calls, in order, and the same answers as main");
+  }
+});
+
+// --- round 5 -----------------------------------------------------------------------------------------------------------
+test("round 5, P2: with a binding, a receipt the backstops would reject is never claimed, even when the expiry cap leaves it queued", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  // (n: the claim's size; stale: the keeps' last one over KEEP_RECENT_HOURS old, so the due receipts are not sorted
+  // after clean work, and a claim of one file takes the oldest: the due one the cap left, on b9722ba)
+  const cases = [["d1", "lone", 10], ["dual", "lone", 10], ["r2", "lone", 10], ["d1", "kept", 10], ["r2", "kept", 10], ["d1", "kept", 1, true], ["r2", "kept", 1, true]];
+  for (const [mode, kind, n, stale] of cases) {
+    const db = new sqlite.DatabaseSync(":memory:");
+    const t0 = new Date("2026-12-01T00:00:00Z"), r2 = new R2Stub();
+    const { m, mdb } = metered(db, r2);
+    const s = new D1SubmitStore(mdb, { bodies: new BlobBodies(r2, mode, quiet) });
+    // 200 due receipts (other handles), then another author's proof: the cap (CLAIM_EXPIRE_CALLS) rejects 199 of them
+    const seqs = [];
+    for (let i = 0; i < 200; i++) seqs.push((await send(s, { [`proofs/d${i}.lean`]: `theorem d${i} : True := trivial\n` }, t0, `ann${i % 20}`)).receipts[0].seq);
+    const ok = "theorem other : True := trivial\n";
+    assert.equal((await send(s, { "proofs/other.lean": ok }, t0, "bob")).out, "ok");
+    const at = new Date(t0.getTime() + 60_000);
+    dueKeeps(db, seqs, kind, at);
+    if (stale) db.prepare("UPDATE sub_keeps SET last_at = ?").run(new Date(at.getTime() - (storeMod.KEEP_RECENT_HOURS + 6) * 3600_000).toISOString());
+    m.reset();
+    const got = await s.claim(n, 8e6, "claimdue1", LONG, at, FAR);
+    assert.ok(m.n <= budget(), `${mode}/${kind}/${n}: ${m.n} calls`);
+    // as main: the other author's proof, not the due receipt the cap left queued
+    assert.deepEqual(got.map((f) => [f.path, f.content]), [["proofs/other.lean", ok]], `${mode}/${kind}/${n}: the other author's proof`);
+    const claimedDue = () => count(db, "SELECT COUNT(*) AS n FROM sub_claim_files WHERE seq IN (SELECT value FROM json_each(?))", JSON.stringify(seqs));
+    assert.equal(claimedDue(), 0, `${mode}/${kind}/${n}: no due receipt claimed`);
+    // the next claims (all claimable: received before the cut-off) reject the rest, never claim one
+    for (let k = 2; k < 5; k++) {
+      m.reset();
+      assert.deepEqual(await s.claim(n, 8e6, `claimdue${k}`, LONG, new Date(at.getTime() + k * 60_000), FAR), [], `${mode}/${kind}/${n}: claim ${k}`);
+      assert.ok(m.n <= budget());
+    }
+    assert.equal(claimedDue(), 0, `${mode}/${kind}/${n}: none claimed later`);
+    assert.equal(count(db, "SELECT COUNT(*) AS n FROM sub_queue WHERE state = 'rejected'"), 200, `${mode}/${kind}/${n}: all 200 rejected`);
   }
 });
