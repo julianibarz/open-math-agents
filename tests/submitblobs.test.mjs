@@ -6,6 +6,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { BlobBodies, BlobUnavailableError, EMPTY_SHA256, R2_PUTS_MAX, blobKey, parseBlobMode, inD1 } from "../lib/submitblobs.ts";
 import { D1SubmitStore, RESERVE_META_BYTES } from "../lib/submitstore.ts";
 import * as storeMod from "../lib/submitstore.ts";
@@ -603,4 +608,144 @@ test("round 3, switch-off: with SUBMIT_BLOB_MODE=d1 (or dual) and the bodies in 
     assert.equal(r2.gets, 0, `${mode}: no R2 read`);
   }
   assert.equal(main[0].files.length, 40);
+});
+
+// --- round 4 -----------------------------------------------------------------------------------------------------------
+/** main's store (lib/submitstore.ts at the merge base of HEAD and main): only type imports, so it loads alone; null when
+ * git or a main ref is not there. */
+async function mainStoreClass() {
+  const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const git = (...a) => execFileSync("git", ["-C", repo, ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 64e6 });
+  let base = null;
+  for (const ref of ["main", "origin/main", "fork/main"]) { try { base = git("merge-base", "HEAD", ref).trim(); break; } catch { /* next */ } }
+  if (!base) return null;
+  const dir = mkdtempSync(join(tmpdir(), "submitstore-main-"));
+  writeFileSync(join(dir, "package.json"), '{"type":"module"}');
+  writeFileSync(join(dir, "submitstore.ts"), git("show", `${base}:lib/submitstore.ts`));
+  return (await import(pathToFileURL(join(dir, "submitstore.ts")).href)).D1SubmitStore;
+}
+/** d1(db), recording every call (its kind, SQL and arguments; a batch's statements) while `rec.on`. */
+function recording(db) {
+  const rec = { on: false, log: [] };
+  const inner = d1(db);
+  const wrap = (s, sql, args) => ({
+    sql, args,
+    bind: (...a) => wrap(s.bind(...a), sql, a),
+    first: async () => { if (rec.on) rec.log.push(["first", sql, args]); return s.first(); },
+    all: async () => { if (rec.on) rec.log.push(["all", sql, args]); return s.all(); },
+    run: async () => { if (rec.on) rec.log.push(["run", sql, args]); return s.run(); },
+    _run: () => s._run(),
+  });
+  return { rec, rdb: { prepare: (sql) => wrap(inner.prepare(sql), sql, []), batch: async (stmts) => { if (rec.on) rec.log.push(["batch", stmts.map((x) => [x.sql, x.args])]); return inner.batch(stmts); } } };
+}
+/** Keeps that make the backstops reject `seqs` at `now`: "lone" (expireLone: KEEP_LONE_HOURS of failing alone) or "kept"
+ * (expireKept: first kept KEEP_MAX_HOURS ago), both kept within the last hour. */
+function dueKeeps(db, seqs, kind, now) {
+  const h = (x) => new Date(now.getTime() - x * 3600_000).toISOString();
+  const ins = db.prepare("INSERT INTO sub_keeps (seq, n, since, last_at, kept, lone_since, lone_at, first_at) VALUES (?, 1, ?, ?, 1, ?, ?, ?)");
+  for (const q of seqs) {
+    if (kind === "lone") ins.run(q, h(1), h(1), h(storeMod.KEEP_LONE_HOURS + 30), h(1), h(1));
+    else ins.run(q, h(storeMod.KEEP_MAX_HOURS + 100), h(1), null, null, h(storeMod.KEEP_MAX_HOURS + 100));
+  }
+}
+
+test("round 4, partial: the backstops' calls are capped with a binding; behind a 1,000-call limit no claim throws", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const t0 = new Date("2026-12-01T00:00:00Z"), r2 = new R2Stub();
+  const { m, mdb } = metered(db, r2);
+  const s = new D1SubmitStore(mdb, { bodies: new BlobBodies(r2, "r2", quiet) });
+  const seqs = [];
+  for (let i = 0; i < 1000; i++) seqs.push((await send(s, { [`proofs/e${i}.lean`]: `theorem e${i} : True := trivial\n` }, t0, `h${i % 40}`)).receipts[0].seq);
+  const ok = "theorem fresh : True := trivial\n";
+  assert.equal((await send(s, { "proofs/fresh.lean": ok }, t0, "zed")).out, "ok");
+  const at = new Date(t0.getTime() + 60_000);
+  dueKeeps(db, seqs.slice(0, 500), "lone", at);
+  dueKeeps(db, seqs.slice(500), "kept", at);
+  // the first claim: 500 lone and 500 kept due (main's backstops alone: 1,003 calls; on abaef92 it threw at 1,001)
+  m.reset();
+  const got = await s.claim(1, 8e6, "claimexp0", LONG, at, FAR);
+  assert.ok(m.n <= budget(), `${m.n} calls`);
+  assert.deepEqual(got.map((f) => [f.path, f.content]), [["proofs/fresh.lean", ok]]);
+  const rejected = () => count(db, "SELECT COUNT(*) AS n FROM sub_queue WHERE state = 'rejected'");
+  assert.ok(rejected() > 0 && rejected() <= storeMod.CLAIM_EXPIRE_CALLS, `${rejected()} rejected by the first claim`);
+  // the rest by the next claims (nothing else claimable: received after the cut-off), each within the budget
+  let k = 1;
+  for (; k < 10 && rejected() < 1000; k++) {
+    m.reset();
+    assert.deepEqual(await s.claim(1, 8e6, `claimexp${k}`, LONG, new Date(at.getTime() + k * 60_000), "2000-01-01T00:00:00.000Z"), []);
+    assert.ok(m.n <= budget(), `claim ${k}: ${m.n} calls`);
+  }
+  assert.equal(rejected(), 1000);
+  assert.equal(count(db, "SELECT COUNT(*) AS n FROM sub_queue WHERE state = 'claimed' AND seq IN (SELECT value FROM json_each(?))", JSON.stringify(seqs)), 0);
+});
+
+test("round 4, P1: rolled back to d1 (or dual), a submission whose body is in R2 only is read before it is claimed: unreadable, it gets no claim history", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  for (const mode of ["d1", "dual"]) {
+    const db = new sqlite.DatabaseSync(":memory:");
+    const t0 = new Date("2026-12-01T00:00:00Z"), r2 = new R2Stub();
+    // written in r2 mode: two submissions, bodies in R2 only; one object then lost
+    const before = new D1SubmitStore(d1(db), { bodies: new BlobBodies(r2, "r2", quiet) });
+    const lost = "theorem lost : True := trivial\n", kept = "theorem kept : True := trivial\n", here = "theorem here : True := trivial\n";
+    const a = await send(before, { "proofs/lost.lean": lost }, t0, "ann");
+    assert.equal((await send(before, { "proofs/kept.lean": kept }, t0, "bob")).out, "ok");
+    r2.objects.delete(blobKey(sha(lost)));
+    // switched back: bound, bodies to D1 again
+    const { m, mdb } = metered(db, r2);
+    const s = new D1SubmitStore(mdb, { bodies: new BlobBodies(r2, mode, quiet) });
+    assert.equal((await send(s, { "proofs/here.lean": here }, t0, "cat")).out, "ok");
+    m.reset(); r2.gets = 0;
+    const got = await s.claim(10, 8e6, "claimback1", LONG, new Date(t0.getTime() + 60_000), FAR);
+    assert.deepEqual(Object.fromEntries(got.map((f) => [f.path, f.content])), { "proofs/kept.lean": kept, "proofs/here.lean": here }, mode);
+    const seq = a.receipts[0].seq;
+    // never claimed: no history (tools/site_batch.sh would read a first real delivery as a retry), no attempt, set aside
+    assert.equal(count(db, "SELECT COUNT(*) AS n FROM sub_claim_files WHERE seq = ?", seq), 0, `${mode}: no claim history`);
+    assert.deepEqual({ ...db.prepare("SELECT state, claim, attempts FROM sub_queue WHERE seq = ?").get(seq) }, { state: "queued", claim: null, attempts: 0 });
+    assert.equal(count(db, "SELECT COUNT(*) AS n FROM sub_blob_wait WHERE submission = ?", a.receipts[0].submission), 1);
+    assert.equal(r2.gets, 2, `${mode}: the two R2-only bodies read, the D1 one not`);
+    // the object back: its first real delivery, with one claim in its history
+    r2.objects.set(blobKey(sha(lost)), lost);
+    const again = await s.claim(10, 8e6, "claimback2", LONG, new Date(t0.getTime() + 3600_000), FAR);
+    assert.deepEqual(again.map((f) => [f.path, f.content]), [["proofs/lost.lean", lost]]);
+    assert.deepEqual(db.prepare("SELECT claim FROM sub_claim_files WHERE seq = ?").all(seq).map((x) => x.claim), ["claimback2"]);
+  }
+});
+
+test("round 4, P2: with no binding (default d1) the claim is main's: the same calls and answers, 800 receipts due to expire and 1 healthy", { skip: !sqlite && "node:sqlite unavailable" }, async (t) => {
+  const Main = await mainStoreClass();
+  if (!Main) { t.skip("main's lib/submitstore.ts not reachable (no git or main ref)"); return; }
+  const run = async (Store, bodies) => {
+    const db = new sqlite.DatabaseSync(":memory:");
+    const t0 = new Date("2026-12-01T00:00:00Z");
+    const { rec, rdb } = recording(db);
+    const s = new Store(rdb, bodies ? { bodies } : {});
+    nsub = 900_000;   // (the same submission ids in every run)
+    const seqs = [];
+    for (let i = 0; i < 800; i++) seqs.push((await send(s, { [`proofs/x${i}.lean`]: `theorem x${i} : True := trivial\n` }, t0, `h${i % 30}`)).receipts[0].seq);
+    assert.equal((await send(s, { "proofs/ok.lean": "theorem ok : True := trivial\n" }, t0, "zed")).out, "ok");
+    const at = new Date(t0.getTime() + 60_000);
+    dueKeeps(db, seqs.slice(0, 400), "lone", at);
+    dueKeeps(db, seqs.slice(400), "kept", at);
+    const out = [];
+    for (const [id, when] of [["claimdiff1", at], ["claimdiff1", new Date(at.getTime() + 1000)], ["claimdiff2", new Date(at.getTime() + 60_000)]]) {
+      rec.on = true; rec.log = [];
+      const got = await s.claim(10, 8e6, id, LONG, when, FAR);
+      rec.on = false;
+      out.push({ calls: rec.log, files: got });
+    }
+    out.push({ rejected: count(db, "SELECT COUNT(*) AS n FROM sub_queue WHERE state = 'rejected'") });
+    return out;
+  };
+  const want = await run(Main, null);
+  assert.deepEqual(want[0].files.map((f) => f.path), ["proofs/ok.lean"], "main serves the healthy one");
+  assert.equal(want[3].rejected, 800);
+  assert.ok(want[0].calls.length > storeMod.CLAIM_CALLS, `main: ${want[0].calls.length} calls`);
+  for (const bodies of [undefined, new BlobBodies(null, "d1", quiet), new BlobBodies(null, "r2", quiet)]) {
+    const have = await run(D1SubmitStore, bodies);
+    for (let k = 0; k < 3; k++) {
+      const i = have[k].calls.findIndex((c, j) => JSON.stringify(c) !== JSON.stringify(want[k].calls[j]));
+      assert.equal(i, -1, `claim ${k + 1}: first call unlike main's: ${JSON.stringify(have[k].calls[i])?.slice(0, 300)} vs ${JSON.stringify(want[k].calls[i])?.slice(0, 300)}`);
+      assert.equal(have[k].calls.length, want[k].calls.length, `claim ${k + 1}: as many calls as main`);
+    }
+    assert.deepEqual(have, want, "the same calls, in order, and the same answers as main");
+  }
 });

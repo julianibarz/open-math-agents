@@ -496,6 +496,11 @@ export const RESERVE_META_BYTES = 64_000 + 16_000 + 200 * (1_500 + 3 * 220);
 export const CLAIM_CALLS = 800;
 /** What the claim keeps back from CLAIM_CALLS to answer once it stops taking: record, held, a give-back, withGroups. */
 const CLAIM_SERVE_CALLS = 8;
+/** With a binding, the most calls a claim spends on the backstops (expireLone, expireKept: their reads and one batch a
+ * receipt rejected), together; the rest are rejected by the next claims. Leaves the window and its claims room. */
+export const CLAIM_EXPIRE_CALLS = 200;
+/** lib/submitblobs.ts EMPTY_SHA256 (a type import only here): the one hash whose D1 content '' is its own body. */
+const EMPTY_FILE_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 /** When a claim rechecks a submission set aside because a body could not be read (sub_blob_wait), at the earliest. */
 export const BLOB_WAIT_SECONDS = 15 * 60;
 /** The most R2 reads a claim spends rechecking set-aside submissions (oldest due first; the first one always, whatever
@@ -807,8 +812,11 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   async claim(n: number, maxBytes: number, claim: string, leaseSeconds: number, now: Date, receivedBefore: string, opts: { main?: string; noLocal?: boolean; needsLocalOnly?: boolean; openPrs?: ReadonlySet<number> } = {}): Promise<QueueFile[]> {
     await this.init();
     // Every binding call of the claim (D1 and R2), counted against CLAIM_CALLS: the claim runs on a view of this store
-    // whose database counts its calls (one claim's own count, whatever else this isolate serves meanwhile).
+    // whose database counts its calls (one claim's own count, whatever else this isolate serves meanwhile). Only where
+    // bodies may be read from R2 (a binding): without one the claim is main's, the same calls and the same answer, no
+    // budget (it never reads R2, and main's own bound holds: expireLone/expireKept at most 500 rows each).
     const calls = { d1: 0, r2: 0 };
+    if (!this.bodies.readsR2) return this.claimCounted(calls, n, maxBytes, claim, leaseSeconds, now, receivedBefore, opts);
     const view = Object.create(this) as D1SubmitStore;
     (view as unknown as { db: D1Like }).db = countingDb(this.db, calls);
     return view.claimCounted(calls, n, maxBytes, claim, leaseSeconds, now, receivedBefore, opts);
@@ -831,18 +839,22 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     // The budget (CLAIM_CALLS): `left(k)`, whether k more calls fit with what answering needs kept back (CLAIM_SERVE_CALLS,
     // and outside r2 mode one R2 read per file taken: serve reads the bodies a pre-read did not). Once a step does not
     // fit, the claim takes nothing more and answers what it holds.
+    // (no binding: no budget at all, main's claim: `left` is always true)
+    const budgeted = this.bodies.readsR2;
     const used = () => calls.d1 + calls.r2;
     let got = 0;
-    const left = (k: number, files = 0) =>
-      used() + k + CLAIM_SERVE_CALLS + (this.bodies.readsR2 && !preReads ? got + files : 0) <= CLAIM_CALLS;
+    const left = (k: number, files = 0) => !budgeted ||
+      used() + k + CLAIM_SERVE_CALLS + (!preReads ? got + files : 0) <= CLAIM_CALLS;
     // Bodies (lib/submitblobs.ts). In r2 mode (bodies read from R2 first) a submission's bodies are read BEFORE it is
     // claimed: one whose body cannot be read now (an R2 object missing, not matching its hash, or R2 failing) is not
     // claimed by this claim. It stays queued, with its number (its place in the filing order; a later receipt of its
-    // paths still waits behind it), no lapse and no attempt counted. Bodies read here are served from `pre`, not read
-    // again. In d1 and dual modes (bodies read from D1 first) nothing is read before: the claim makes exactly the calls
-    // it makes without R2, and serve reads from R2 only the rows whose body is not in D1 (written in r2 mode, before a
-    // switch back), giving back a submission it cannot read (below).
+    // paths still waits behind it), no lapse, no attempt and no claim history counted. Bodies read here are served from
+    // `pre`, not read again. In d1 and dual modes (bodies read from D1 first) only a submission with a row whose body is
+    // not in D1 (written in r2 mode, before a switch back: the window's `r2only`) is read before, the same way, so
+    // the claim never records history (sub_claim_files) for one it cannot serve; a submission whose bodies are all in
+    // D1 costs no call more than without R2.
     const preReads = this.bodies.readsR2 && this.bodies.mode === "r2";
+    const preReadsSub = (g: { r2only?: number }) => preReads || (this.bodies.readsR2 && Number(g.r2only ?? 0) > 0);
     const pre = new Map<string, string>(), unreadable = new Set<string>();
     // A submission found unreadable is set aside (sub_blob_wait): the claims' window leaves it out (in SQL) until a claim's
     // recheck (below) reads every body of it again, at most once every BLOB_WAIT_SECONDS; so however many there are,
@@ -862,8 +874,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       for (const x of todo) pre.set(x.sha256, x.content as string);
       return [];
     };
-    const readable = async (g: { submission: string; seqs: string }) => {
-      if (!preReads) return true;
+    const readable = async (g: { submission: string; seqs: string; r2only?: number }) => {
+      if (!preReadsSub(g)) return true;
       const rows = (await this.db.prepare(
         "SELECT r.sha256, b.content FROM sub_receipts r JOIN sub_blobs b ON b.sha256 = r.sha256 WHERE r.seq IN (SELECT value FROM json_each(?))",
       ).bind(g.seqs).all<{ sha256: string; content: string | null }>()).results;
@@ -992,11 +1004,19 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       return f(null);
     };
     const due = await this.sweepLapsed<{ submission: string; sha256: string | null; content: string | null }>(now, recheckSql);
-    await this.expireLone(now);
-    await this.expireKept(now);
+    // The backstops (main's): with a binding, their calls are capped at CLAIM_EXPIRE_CALLS together (each rejection is
+    // one batch, up to 500 each a claim): the rest wait for the next claims, and the budget keeps room for the window
+    // and its claims. Without one, main's calls exactly.
+    const expStart = used();
+    const room = budgeted ? () => used() - expStart + 1 <= CLAIM_EXPIRE_CALLS && left(1) : undefined;
+    await this.expireLone(now, room);
+    await this.expireKept(now, room);
     if (due?.length) await recheck(due);
     // (set aside, sub_blob_wait, until released: only where bodies may be read from R2, a binding; the SQL text alone)
     const blobWait = this.bodies.readsR2 ? " AND NOT EXISTS (SELECT 1 FROM sub_blob_wait bw WHERE bw.submission = q.submission)" : "";
+    // (whether a submission has a row whose body is in R2 only, content '' and not the empty file: read before it is
+    // claimed in any mode, above; a binding only, the SQL text alone, no call)
+    const r2only = this.bodies.readsR2 ? `, MAX(CASE WHEN b.content = '' AND b.sha256 <> '${EMPTY_FILE_SHA256}' THEN 1 ELSE 0 END) AS r2only` : "";
     let bytes = 0, solo = false, spent = false;
     const per = new Map<string, number>(), cap = Math.max(Math.floor(n * CLAIM_SHARE), Math.min(n, CLAIM_SHARE_MIN));
     const waited = now.getTime() - CLAIM_SHARE_WAIT_HOURS * 3600_000;
@@ -1025,7 +1045,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
            CASE WHEN w.handle IS NULL THEN 0 ELSE 1 END AS penalized
          FROM (SELECT q.submission, MIN(q.seq) AS first, COUNT(*) AS files, SUM(b.size) AS size, '[' || GROUP_CONCAT(q.seq) || ']' AS seqs, MIN(r.handle) AS handle,
            MIN(r.received_at) AS received, MAX(CASE WHEN k.last_at >= ?4 THEN 1 ELSE 0 END) AS failed,
-           MAX(CASE WHEN k.seq IS NOT NULL THEN 1 ELSE 0 END) AS ever, MAX(k.last_at) AS last_keep, MIN(COALESCE(k.first_at, k.since)) AS first_keep, MAX(COALESCE(l.n, 0)) AS lapses
+           MAX(CASE WHEN k.seq IS NOT NULL THEN 1 ELSE 0 END) AS ever, MAX(k.last_at) AS last_keep, MIN(COALESCE(k.first_at, k.since)) AS first_keep, MAX(COALESCE(l.n, 0)) AS lapses${r2only}
          FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq JOIN sub_blobs b ON b.sha256 = r.sha256
          LEFT JOIN sub_keeps k ON k.seq = q.seq LEFT JOIN sub_lapses l ON l.seq = q.seq
          WHERE ${rowClaimable(!!hd, 15)}${blobWait} GROUP BY q.submission HAVING ${subReady("q.submission", !!hd, 15)}) g
@@ -1053,7 +1073,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
          SELECT * FROM (SELECT c.*, o.others, 1 AS na, 0 AS cw, 0 AS over, 1 AS guard_only, 0 AS turn FROM c CROSS JOIN o WHERE ?6 = 0 AND starved = 1 AND first_keep <= ?5 ORDER BY penalized, first LIMIT 1)`,
       ).bind(nowIso, receivedBefore, starve, recent, new Date(overdue).toISOString(),
         got > 0 ? 1 : 0, n - got, maxBytes - bytes, LAPSES_ALONE, JSON.stringify(Object.fromEntries(per)), cap, n, refusedTaken, new Date(waited).toISOString(),
-        ...(hd ? [hd.since, hd.gen] : [])).all<{ others: number; na: number; cw: number; over: number; submission: string; first: number; files: number; size: number; seqs: string; handle: string; received: string; failed: number; ever: number; starved: number; last_keep: string; first_keep: string | null; lapses: number; penalized: number; guard_only: number; turn: number }>());
+        ...(hd ? [hd.since, hd.gen] : [])).all<{ others: number; na: number; cw: number; over: number; submission: string; first: number; files: number; size: number; seqs: string; handle: string; received: string; failed: number; ever: number; starved: number; last_keep: string; first_keep: string | null; lapses: number; penalized: number; guard_only: number; turn: number; r2only?: number }>());
       const win = rows.results.filter((g) => !Number(g.guard_only));
       const extra = rows.results.filter((g) => Number(g.guard_only) === 1 && !win.some((x) => x.submission === g.submission));
       // A penalized handle (waste rate) is at the back: while any other handle's submission is a candidate, its
@@ -1123,7 +1143,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         if (got > 0 && (got + Number(g.files) > n || bytes + Number(g.size) > maxBytes)) continue;
         // within the budget: its pre-read (a query and one R2 read a file), its claim (run again without the hold if
         // it fails), a starvation refund
-        if (!left((preReads ? 1 + Number(g.files) : 0) + 3, Number(g.files))) {
+        if (!left((preReadsSub(g) ? 1 + Number(g.files) : 0) + 3, Number(g.files))) {
           spent = true;
           if (slot !== null && starvedSub && !taken.has(starvedSub)) { await this.starveRefund(slot); starvedSub = ""; slot = null; }   // (not taken: given back)
           break;
@@ -1648,7 +1668,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     return `${(reason ?? "").slice(0, 120)} (kept since ${k.first}, not landed within ${this.maxHours} hours: rejected, so it holds no place; send it again)`.slice(0, 300);
   }
   /** The backstop at a claim: receipts kept since KEEP_MAX_HOURS, not held by a live claim, rejected. */
-  private async expireKept(now: Date) {
+  private async expireKept(now: Date, room?: () => boolean) {
+    if (room && !room()) return;   // (a claim's backstop calls spent: the next claims')
     const nowIso = now.toISOString(), cut = new Date(now.getTime() - this.maxHours * 3600_000).toISOString();
     // (the backstop's clock stops while the receipt's handle is deprioritized: WASTE_*, pauseDays)
     const r = await this.db.prepare(
@@ -1659,6 +1680,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
        LIMIT 500`,
     ).bind(cut, nowIso, this.maxHours).all<{ seq: number; first: string }>();
     for (const x of r.results) {
+      if (room && !room()) { console.log(`expiry: ${r.results.length - r.results.indexOf(x)} rejections left to the next claims (CLAIM_EXPIRE_CALLS)`); break; }
       await this.db.batch([
         this.db.prepare(
           `UPDATE sub_queue SET state = 'rejected', reason = ?1, claim = NULL, claim_until = NULL, updated_at = ?2
@@ -1687,7 +1709,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    * Receipts whose first "lone" keep is KEEP_LONE_HOURS old and that are still not on main, not held by a live claim:
    * rejected (their claims given up), whether or not a job claims them again (one claimed after others may not be).
    */
-  private async expireLone(now: Date) {
+  private async expireLone(now: Date, room?: () => boolean) {
+    if (room && !room()) return;   // (a claim's backstop calls spent: the next claims')
     const nowIso = now.toISOString(), cut = new Date(now.getTime() - this.loneHours * 3600_000).toISOString();
     const gap = new Date(now.getTime() - KEEP_GAP_HOURS * 3600_000).toISOString();
     // an unbroken run: its latest "lone" keep within KEEP_GAP_HOURS (a file that failed alone once, long ago, and was
@@ -1697,6 +1720,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
          AND (q.state = 'queued' OR (q.state = 'claimed' AND q.claim_until < ?)) LIMIT 500`,
     ).bind(cut, gap, nowIso).all<{ seq: number; lone_since: string }>();
     for (const x of r.results) {
+      if (room && !room()) { console.log(`expiry: ${r.results.length - r.results.indexOf(x)} rejections left to the next claims (CLAIM_EXPIRE_CALLS)`); break; }
       await this.db.batch([
         this.db.prepare(
           `UPDATE sub_queue SET state = 'rejected', reason = ?, claim = NULL, claim_until = NULL, updated_at = ?
