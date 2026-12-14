@@ -31,7 +31,8 @@ else
   writer_api_merge() { gh "$@"; }
 fi
 T0=$(date +%s); TL=""; tick() { TL="$TL $1=$(( $(date +%s) - T0 ))"; }
-trap 'if declare -F prepath_disarm >/dev/null; then prepath_disarm --exit; fi; tick end; echo "Tphases=${TL# }"' EXIT
+trap 'VERDICT_RC=$?; if (( VERDICT_RC )) && declare -F intake_keep_turn >/dev/null; then intake_keep_turn || :; fi
+  if declare -F prepath_disarm >/dev/null; then prepath_disarm --exit; fi; tick end; echo "Tphases=${TL# }"' EXIT
 # Comments and labels go through REST: the GraphQL budget of GITHUB_TOKEN (about 1,000 points an hour for the whole
 # repository) is kept for the merge itself.
 comment() { gh api "repos/$REPO/issues/$PR/comments" -f body="$1" >/dev/null; }
@@ -251,25 +252,67 @@ pull_request_gone() {
   rm -f -- "$GONE_DIR/$PR"
 }
 REVIEW_TREE="" REVIEW_PENDING=""
-if ! read_pr 2> pr.err; then
+# Intake batch (tools/merger_intake.sh, .github/merger-intake "use"): a fresh record of this pull request at this head,
+# read by the dispatcher in one GraphQL query for 32 queued pull requests, stands for pulls/<n>, its files and the
+# checked file. Any doubt: today's reads.
+INTAKE=0 INTAKE_LIVE=0
+rm -f -- intake-head.flag 2>/dev/null || :
+if source "$(dirname "${BASH_SOURCE[0]}")/merger_intake.sh" 2>/dev/null && intake_take; then
+  tick intake; : > pr.err
+elif ! read_pr 2> pr.err; then
   cat pr.err >&2
   if pull_request_gone; then echo "skip: pull request #$PR not found (deleted), nothing to report"; exit 0; fi
   exit 1
 fi
 rm -f -- "$GONE_DIR/$PR" 2>/dev/null || true
-cat pr.err >&2
-[ "$(jq -r .state pr.json)" = open ] || exit 0   # merged or closed meanwhile: nothing to report
-# Only pull requests into main are ever merged or credited: a pull request into another branch runs whatever copy of
-# check-proof that branch holds, which proves nothing.
-[ "$(jq -r .base.ref pr.json)" = main ] || { echo "not into main: ignored"; exit 0; }
-# A moved head has no decision. Its ordinary run can retire, but a later
-# force-push back to this head must remain eligible for trusted review.
-current_head=$(jq -er '.head.sha | select(type == "string" and test("^[0-9a-f]{40}$"))' pr.json)
-if [[ $current_head != "$HEAD_SHA" ]]; then
-  touch stale.flag
-  echo "skip: stale (head moved)"
-  exit 0
-fi
+cat pr.err >&2 2>/dev/null || true
+pr_current() {  # pr.json is open, into main and at this run's head; otherwise this run ends here
+  [ "$(jq -r .state pr.json)" = open ] || exit 0   # merged or closed meanwhile: nothing to report
+  # Only pull requests into main are ever merged or credited: a pull request into another branch runs whatever copy of
+  # check-proof that branch holds, which proves nothing.
+  [ "$(jq -r .base.ref pr.json)" = main ] || { echo "not into main: ignored"; exit 0; }
+  # A moved head has no decision. Its ordinary run can retire, but a later
+  # force-push back to this head must remain eligible for trusted review.
+  current_head=$(jq -er '.head.sha | select(type == "string" and test("^[0-9a-f]{40}$"))' pr.json)
+  if [[ $current_head != "$HEAD_SHA" ]]; then
+    touch stale.flag
+    echo "skip: stale (head moved)"
+    exit 0
+  fi
+}
+pr_current
+# Intake: the record is up to MERGER_INTAKE_MAX_AGE old, so before anything that cannot be taken back (a comment, a
+# label, a close, a re-run) the pull request is read live (today's read, once) and its state and head checked again.
+# A read that fails is a retry with today's path, never a verdict. (A merge needs no read here: it is pinned to the
+# head, which git_merge.sh's group leader confirms live before its push.)
+# Intake: a review that took a record and then leaves without a decision (any exit other than 0, from anywhere below:
+# a live read or relint that failed, git_merge.sh's deferral of a head it could not confirm, a merge API or writer
+# exit, an error) keeps its filing-order claim, from the EXIT trap above: an accepted file (its path published for the
+# order) keeps its file turn (pull request and path, as save_writer_turn below writes it) while the row waits for its
+# retry (tools/merger_order.sh finish_ordered_review drops the lease at once, and the turn only once the row
+# settles), so a younger review of the same path waits for it (merger_turn.py writer) instead of merging first.
+# Nothing here while the switch is off (INTAKE stays 0).
+intake_keep_turn() {
+  (( ${INTAKE:-0} )) || return 0
+  if [[ -n ${FPATH:-} && -n ${OMA_WRITER_TURN:-} && $PR =~ ^[1-9][0-9]{0,8}$ ]] && [[ ${VERDICT:-} == accepted ||
+       $(cat -- "${OMA_ORDER_TICKET:-/nonexistent}.path" 2>/dev/null) == "$FPATH" ]]; then
+    mkdir -p -- "${OMA_WRITER_TURN%/*}" && printf '%s\t%s\n' "$PR" "$FPATH" > "$OMA_WRITER_TURN.tmp" &&
+      mv -- "$OMA_WRITER_TURN.tmp" "$OMA_WRITER_TURN" || true
+  fi
+}
+# ... and a doubt about the record itself: the retry takes today's path (intake_drop).
+intake_retry() { intake_drop; exit 1; }
+intake_live() {
+  (( ${INTAKE_LIVE:-0} )) || return 0
+  INTAKE_LIVE=0
+  if ! read_pr 2> pr.err; then
+    cat pr.err >&2
+    echo "intake: the live pull request could not be read: retried"
+    intake_retry
+  fi
+  tick intakelive
+  pr_current
+}
 # An infrastructure proposal (title "[infra] ...", any case) is never a submission, whatever files it touches: no
 # verdict, comment, label, close or merge from here, ever. Maintainers review and merge those by hand.
 # A batch ("[batch] ...", many files) is taken by its own job (tools/batch_pr.sh), never from here either.
@@ -283,6 +326,7 @@ if jq -e '(.title // "") | test("^[\\s\\p{Cc}]*\\[(infra|batch|site)\\]"; "i")' 
     { printf 'none\n' > "$OMA_ORDER_TICKET.path.tmp" && mv -- "$OMA_ORDER_TICKET.path.tmp" "$OMA_ORDER_TICKET.path"; } || true
   fi
   if jq -e '(.title // "") | test("^[\\s\\p{Cc}]*\\[site\\]"; "i")' pr.json >/dev/null; then
+    intake_live
     if source "$(dirname "${BASH_SOURCE[0]}")/site_receipt.sh"; then
       site_receipt_comment_once "$PR" "Not checked: a title starting with \`[site]\` is kept for the site's batch job (its own commits on main), so the merger never merges this pull request. Rename it (for instance after the problem it is for) and push a new commit to have it checked. This is said once." sitetitle
       if MARKS=$(site_yield_marks) && [[ ! -e $MARKS/sitetitle.$PR ]]; then
@@ -493,7 +537,14 @@ projected_addition() {
   return 0
 }
 GITREF=0 REST_FILES=0 HEAD_FETCH_FAILED=0 PROJECTED_FILES=0
-if head_files; then
+if (( INTAKE )); then
+  # (written after slot_clean: the blob's object, hashed again here, stays until the next review's cleanup)
+  if [[ -n $INTAKE_BLOB ]]; then
+    [[ $(git -C base hash-object -w --stdin < intake-blob) == "$INTAKE_BLOB" ]] || { echo "intake: blob lost: retried"; exit 1; }
+  fi
+  cp intake-files.json files.json
+  tick intakefiles
+elif head_files; then
   tick headref; GITREF=1
 elif projected_addition; then
   tick projectedfiles; PROJECTED_FILES=1
@@ -518,6 +569,7 @@ else
     type == "array" and all(.[]; type == "object" and
     (.filename | type == "string") and (.status | type == "string"))'
 fi
+if declare -F intake_compare >/dev/null; then intake_compare; fi
 tick refs; python3 -I - <<'PY' > decision.txt
 import json, re
 files = json.load(open("files.json")); v = json.load(open("artifact/verdict.json"))
@@ -778,9 +830,17 @@ local_lint_main() (
 )
 WRITER_ADMISSION=""
 if [ "$VERDICT" = "accepted" ]; then
+  # Intake: the checked file is the record's blob (its bytes hash to the head's blob id, intake_take).
   # The files API can supply the diff even when we already fetched the head.
   # Read only this immutable blob, never a worktree copy. On a failed read
   # retry the review without first fetching a moving main or installing bytes.
+  # (the intake read stands alone and skips today's chain below, which still exits on a failed read)
+  intake_checked=0
+  if (( ${INTAKE:-0} )) && [[ -n ${INTAKE_BLOB:-} && $(jq -r '.[0].filename' files.json) == "$FPATH" ]] &&
+      cp -- intake-blob checked.lean; then
+    tick blobintake; intake_checked=1
+  fi
+  (( intake_checked )) ||
   if git --no-lazy-fetch -C base cat-file blob "$HEAD_SHA:$FPATH" > checked.lean 2>/dev/null; then
     tick bloblocal
   elif [[ ${PROJECTED_FILES:-0} == 1 && $MODE == new ]] &&
@@ -801,13 +861,30 @@ if [ "$VERDICT" = "accepted" ]; then
     tick blobready
   fi
   WRITER_ADMISSION=$(writer_admission_mode) || WRITER_ADMISSION=""
+  # Intake: the dedicated writer's admission names the blob at the head from this checkout (writer_admission.py), so
+  # those slots fetch the head as today and it must hold the checked blob. A head that cannot be fetched here (a pull
+  # ref missing, as git_merge.sh's deferral) or that lacks the checked blob is a doubt about the record: the record is
+  # dropped and the retry takes today's path (its head check and recovery), never this record again.
+  if (( INTAKE )) && [[ -n $WRITER_ADMISSION ]]; then
+    timeout 30 git -C base fetch -q --no-tags --depth 1 origin "refs/pull/$PR/head" 2>/dev/null &&
+      [[ $(git -C base rev-parse --verify -q "$HEAD_SHA:$FPATH" 2>/dev/null) == "$INTAKE_BLOB" ]] ||
+      { echo "intake: the head for the dedicated writer could not be read: retried"; intake_retry; }
+    tick intakehead
+  fi
   # main moves every few seconds (merges): lint against its latest statements, reductions and catalogue, so a proof of a
   # problem whose statement was merged minutes ago is not refused for a missing statement
   lint_base_ready=0; lint_main=""
-  # The files API fallback can also have the current main on disk.
+  # Intake: the main the dispatcher fetched last (at most a few minutes old), read through alternates, never fetched
+  # here. A lint that fails on it is run again on the live main below (a statement merged since then).
+  LINT_GIT=(git) INTAKE_LINT=0
+  if (( INTAKE )) && [[ -z $WRITER_ADMISSION && -n $INTAKE_MAIN ]]; then
+    lint_main=$INTAKE_MAIN INTAKE_LINT=1
+    LINT_GIT=(env GIT_ALTERNATE_OBJECT_DIRECTORIES="$INTAKE_ALT" git)
+    tick intakemain
+  # Otherwise: the files API fallback can also have the current main on disk.
   # Use only an exact, successful live advertisement and a local commit.
   # A previous merge ref's first parent alone cannot authorize reuse.
-  if { advertised=$(python3 -I base/tools/verify_writer_head.py --group refs/heads/main 2>/dev/null) ||
+  elif { advertised=$(python3 -I base/tools/verify_writer_head.py --group refs/heads/main 2>/dev/null) ||
        { declare -F verified_lint_main >/dev/null && advertised=$(verified_lint_main 2>/dev/null) && tick lintrefapi; }; } &&
       candidate=${advertised%%$'\t'*} && [[ $candidate =~ ^[0-9a-f]{40}$ && $advertised == "$candidate"$'\t'refs/heads/main ]]; then
     if git --no-lazy-fetch -C base cat-file -e "$candidate^{commit}" 2>/dev/null; then
@@ -821,19 +898,29 @@ if [ "$VERDICT" = "accepted" ]; then
     tick lintremote
   fi
   if [[ -n $lint_main ]]; then
-    git -C base checkout -q "$lint_main" -- statements reductions data 2>/dev/null && lint_base_ready=1
-    if git -C base checkout -q "$lint_main" -- content/proposals 2>/dev/null && [[ -n $WRITER_ADMISSION ]] && (( lint_base_ready )); then
+    "${LINT_GIT[@]}" -C base checkout -q "$lint_main" -- statements reductions data 2>/dev/null && lint_base_ready=1
+    # The dispatcher's main pruned meanwhile (its gc): today's read. (A path missing on main fails as it does today.)
+    if (( INTAKE_LINT && ! lint_base_ready )) && ! "${LINT_GIT[@]}" -C base cat-file -e "$lint_main^{tree}" 2>/dev/null; then
+      INTAKE_LINT=0 LINT_GIT=(git) lint_main=""
+      if git -C base fetch -q --no-tags --depth 1 origin main 2>/dev/null; then
+        lint_main=$(git -C base rev-parse --verify 'FETCH_HEAD^{commit}') || lint_main=""
+      fi
+      [[ -z $lint_main ]] || ! git -C base checkout -q "$lint_main" -- statements reductions data 2>/dev/null || lint_base_ready=1
+    fi
+    if [[ -n $lint_main ]] && "${LINT_GIT[@]}" -C base checkout -q "$lint_main" -- content/proposals 2>/dev/null && [[ -n $WRITER_ADMISSION ]] && (( lint_base_ready )); then
       printf '%s\n' "$lint_main" > writer-lint-base
     fi
   fi
   mkdir -p "base/$(dirname "$FPATH")"
   if [ "$MODE" = replace ]; then
     # Shortest-proof rule, re-checked here with trusted code: the proof on main right now against the checked one.
-    if [ "$GITREF" = 1 ] && git -C base show "$(cat mergebase.txt):$FPATH" > old.lean 2>/dev/null; then :; else
+    if [ "$GITREF" = 1 ] && git -C base show "$(cat mergebase.txt):$FPATH" > old.lean 2>/dev/null; then :
+    elif (( INTAKE_LINT )) && "${LINT_GIT[@]}" -C base show "$lint_main:$FPATH" > old.lean 2>/dev/null; then :; else
       gh api "repos/$REPO/contents/$FPATH?ref=main" --jq .content | base64 -d > old.lean
     fi
   fi
   cp checked.lean "base/$FPATH"
+  if (( INTAKE_LINT )); then cp -- "base/$FPATH" checked-file 2>/dev/null || :; fi   # (put back by intake_relint)
   if [ "$MODE" = replace ]; then
     read -r RES NEWLEN OLDLEN < <(python3 -I base/tools/prooflen.py old.lean "base/$FPATH")
     if [ "$RES" != shorter ]; then
@@ -841,8 +928,25 @@ if [ "$VERDICT" = "accepted" ]; then
     fi
   fi
 tick lintprep
+  # Intake: a lint refused on the dispatcher's main is asked again on the live main (today's read) before it rejects.
+  # The checkout of main's statements/ and reductions/ would replace a checked statement or reduction with main's copy
+  # (one merged since): the checked file is put back. When the live main cannot be read, nothing is decided from the
+  # older main: the review is retried, and the retry takes today's path (intake_drop).
+  intake_relint() {
+    (( INTAKE_LINT )) || return 1
+    INTAKE_LINT=0 LINT_GIT=(git)
+    if ! { git -C base fetch -q --no-tags --depth 1 origin main 2>/dev/null && lint_main=$(git -C base rev-parse --verify 'FETCH_HEAD^{commit}') &&
+           git -C base checkout -q "$lint_main" -- statements reductions data 2>/dev/null &&
+           cp -- checked-file "base/$FPATH"; }; then
+      echo "intake: lint refused on the dispatcher's main and the live main could not be read: retried"
+      intake_retry
+    fi
+    git -C base checkout -q "$lint_main" -- content/proposals 2>/dev/null || :
+    tick intakerelint
+    trusted_lint
+  }
   if [ "$VERDICT" != accepted ]; then :
-  elif ! trusted_lint; then
+  elif ! trusted_lint && ! intake_relint; then
     VERDICT=rejected; REASON="lint (trusted re-check): $(python3 -I -c 'import json,os;print("; ".join(json.load(open(os.environ.get("RELINT","/tmp/relint.json")))["errors"]))')"
   elif [[ $MODE == new ]] && ! grandfathered && filed_before_prerequisite accepted; then
     # Opened before its statement or reduction was merged, pushed again after (#143154): checked here, at its merge turn.
@@ -874,6 +978,7 @@ case "$VERDICT" in
       elif [[ $SITE_RECEIPT == earlier\ * ]]; then
         read -r _ SITE_SEQ SITE_AT <<< "$SITE_RECEIPT"
         SITE_HOLD="held: site receipt $SITE_SEQ ($SITE_AT) has $FPATH before this pull request"
+        intake_live
         site_receipt_comment_once "$PR" "Waiting: an earlier submission received by the site (receipt $SITE_SEQ, [/r/$SITE_SEQ](${OMA_SITE:-https://lefttosolve.com}/r/$SITE_SEQ)) has \`$FPATH\` too, received $SITE_AT, before this pull request was opened. It goes first: once it lands, this file is on main and this pull request cannot merge; if it is rejected, this pull request is merged in its turn. Nothing to do for now; this is said once."
       fi
       if [[ -n $SITE_HOLD ]]; then
@@ -898,7 +1003,7 @@ case "$VERDICT" in
     if [[ ${MODE:-} == new && -n ${lint_main:-} && -z ${WRITER_ADMISSION:-} && ${MERGER_EARLY_ON_MAIN:-1} == 1 ]] &&
        ! [[ ${OMA_DEDICATED_WRITER_STORE:-} == 1 && -n ${GITHUB_WORKSPACE:-} &&
             ( -e $GITHUB_WORKSPACE/writer-has-claims || -e $GITHUB_WORKSPACE/writer-block-main ) ]] &&
-       [[ $(GIT_NO_LAZY_FETCH=1 git -C base ls-tree --name-only "$lint_main" -- "$FPATH" 2>/dev/null) == "$FPATH" ]]; then
+       [[ $(GIT_NO_LAZY_FETCH=1 "${LINT_GIT[@]:-git}" -C base ls-tree --name-only "$lint_main" -- "$FPATH" 2>/dev/null) == "$FPATH" ]]; then
       EARLY_ON_MAIN=1; tick earlyonmain
       if [[ -n ${OMA_ORDER_TICKET:-} ]]; then
         { printf 'none\n' > "$OMA_ORDER_TICKET.path.tmp" && mv -- "$OMA_ORDER_TICKET.path.tmp" "$OMA_ORDER_TICKET.path"; } || true
@@ -1012,6 +1117,7 @@ case "$VERDICT" in
         local ready=no
         jq -e '.draft == false' pr.json >/dev/null && ready=yes
         PR="$PR" HEAD_SHA="$HEAD_SHA" FPATH="$FPATH" MODE="$MODE" OMA_WRITER_READY="$ready" OMA_VERDICT_T0="$T0" \
+          OMA_INTAKE_BLOB="${INTAKE_BLOB:-}" OMA_INTAKE_FLAG="$PWD/intake-head.flag" \
           TITLE="$(jq -r '.title // ""' pr.json)" bash base/tools/git_merge.sh 2> git_merge.log
       }
       # Merge by git first while tools/merge_by_git is on main (delete that one file to go back to the merge API):
@@ -1026,9 +1132,12 @@ case "$VERDICT" in
           GMRC=2; echo "already on main ($FPATH listed at $lint_main)" > git_merge.log; echo "git merge (2): already on main, seen before the group turn"
         elif GM="$(gitmerge)"; then MERGED=1; MERGE_SHA="$GM"; echo "merged by git: $GM"; else GMRC=$?; echo "git merge ($GMRC): $(tail -c 300 git_merge.log)"; fi
       fi
+      # git_merge.sh could not confirm the head it deferred (moved, or its pull ref missing: the alternate read needs
+      # today's per-review check): the retry takes today's path.
+      if [ "$GMRC" = 3 ] && [[ -e intake-head.flag ]]; then intake_drop; fi
       if [ "$GMRC" = 3 ]; then exit 1; fi  # The original review row stays available after a deferred grouped push.
       if [ "$MERGED" = 0 ] && [ "$GMRC" != 2 ]; then
-      if [[ ${OMA_WRITER_SPACING:-} != 1 && ${REMERGE:-0} == 0 ]]; then comment "$MSG"; fi
+      if [[ ${OMA_WRITER_SPACING:-} != 1 && ${REMERGE:-0} == 0 ]]; then intake_live; comment "$MSG"; fi
       # Many verdicts merge at once: GitHub refuses a merge when main moved a moment before ("Base branch
       # was modified"). That is a race, not a rejection: retry once after a random pause. Every attempt makes GitHub
       # build a merge under the repository's write lock, and a refused merge comes back later anyway (remerge.flag,
@@ -1036,6 +1145,7 @@ case "$VERDICT" in
       # failed merge by git.
       # GitHub never merges a draft: an accepted draft is marked ready first.
       if [ "$(jq -r .draft pr.json)" = "true" ]; then
+        intake_live
         gh pr ready "$PR" --repo "$REPO" || true
       fi
       MERGE_API_TRIES=2
@@ -1085,6 +1195,7 @@ case "$VERDICT" in
         if GM="$(gitmerge)"; then MERGED=1; MERGE_SHA="$GM"; echo "merged by git: $GM"; else GMRC=$?; echo "git merge ($GMRC): $(tail -c 300 git_merge.log)"; fi
       fi
       fi
+      if [ "$GMRC" = 3 ] && [[ -e intake-head.flag ]]; then intake_drop; fi
       if [ "$GMRC" = 3 ]; then exit 1; fi
       # A group push that GitHub answered with 503/429 or a transport error can still have landed, and the fallback then
       # finds the file on main and stops for a rule ("already on main", or "not shorter" for a replacement): 4,566 merged
@@ -1118,16 +1229,17 @@ case "$VERDICT" in
           echo "no landed commit of #$PR found on main (rule outcome kept)"
         fi
       fi
+      [ "$MERGED" = 1 ] || intake_live   # (every branch below but the first comments on the pull request)
       if [ "$MERGED" = 1 ]; then
         tick merged
         # A merge made with GITHUB_TOKEN triggers no other workflow, so credit it here.
         if [[ -e writer-receipt.flag && -n ${CREDIT_RETRY_FILE:-} ]]; then
-          CREDIT_FILES=files.json CREDIT_PR=pr.json MERGE_SHA="$MERGE_SHA" bash base/tools/credit.sh "$PR" > credit-result.txt || true
+          CREDIT_FILES=files.json CREDIT_PR=pr.json MERGE_SHA="$MERGE_SHA" CREDIT_SOURCE_BLOB="${INTAKE_BLOB:-}" bash base/tools/credit.sh "$PR" > credit-result.txt || true
           if jq -e '.ok == true' credit-result.txt >/dev/null 2>&1; then
             printf 'done %s %s %s\n' "$PR" "$HEAD_SHA" "$MERGE_SHA" >> "${CREDIT_RETRY_FILE%/*}/credit_attempts.log"
           fi
         else
-          CREDIT_FILES=files.json CREDIT_PR=pr.json MERGE_SHA="${MERGE_SHA:-}" bash base/tools/credit.sh "$PR" || true
+          CREDIT_FILES=files.json CREDIT_PR=pr.json MERGE_SHA="${MERGE_SHA:-}" CREDIT_SOURCE_BLOB="${INTAKE_BLOB:-}" bash base/tools/credit.sh "$PR" || true
         fi
       elif [ "$GMRC" = 2 ] && grep -q "not shorter" git_merge.log; then
         printf 'a shorter proof was merged first\n' > reason.txt
@@ -1143,7 +1255,8 @@ case "$VERDICT" in
         comment "Accepted, but GitHub kept refusing the merge (${OUT:0:200}). A maintainer will merge it; nothing for you to do."
       fi
     } ;;
-  rejected) printf '%s\n' "$REASON" > reason.txt   # for the merger: the submission status on the site
+  rejected) intake_live
+    printf '%s\n' "$REASON" > reason.txt   # for the merger: the submission status on the site
     if [[ $PREFILED == 1 ]]; then
       # Final: labelled (the decision follows the pull request, not the head), explained once, closed.
       gh api "repos/$REPO/issues/$PR/labels" -f "labels[]=$PREFILED_LABEL" >/dev/null 2>&1 || true
@@ -1167,6 +1280,7 @@ case "$VERDICT" in
       echo "REJECTED without a comment (gate): the check and the site show it"
     fi ;;
   *)
+    intake_live
     # A fault is ours (a download that failed, a runner problem): re-run the same check, up to 3 attempts.
     if [ "${RUN_ATTEMPT:-1}" -lt 3 ] && gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/rerun" >/dev/null; then
       touch rerun.flag
