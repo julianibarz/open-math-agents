@@ -871,10 +871,6 @@ lane_land() {  # sets MERGED, or HEAD_MOVED / NOTHING_LEFT (the caller sets PUSH
         # credit, the holds and the report read the commit's own files)
         lane_landed_from "$MERGED" || die "#$PR: the files of $MERGED could not be read: the credit sweep pays it"
         return 0 ;;
-      # (round 10: "crossed <path>" is never a verdict on the file: the store splits a [batch] row only if no [site]
-      # row is on any cycle, and the file keeps its place there. The whole batch is offered again, that file included;
-      # 1100477 rejected it, so a valid file was lost)
-      "returned crossed "*) log "#$PR: the publisher asked for it again (${res#returned }): offered again whole, no file rejected" ;;
       returned*) log "#$PR: returned whole by the publisher (${res#returned }): planned again on main"
         lane_returned_file "$res" && again=1 ;;   # (one file named: offered again at once without it; this ends)
       timeout) log "#$PR: offered, not merged within ${BATCH_LANE_WAIT:-1200}s: left open (its row stays in the store)"; return 0 ;;

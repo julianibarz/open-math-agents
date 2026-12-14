@@ -223,6 +223,28 @@ grep -q "statements/n1.lean (receipt 1): the publisher's commit $other holds no 
 [[ $(reported 1) != "landed $other" && $(reported 3) == "landed $other" ]] || fail "L1d: reports: $(cat "$MOCK_SITE/reports.log")"
 [[ $(cat "$PUB/settles.log" 2>/dev/null) == "site $other proofs/s2.lean" ]] || fail "L1d: settled: $(cat "$PUB/settles.log" 2>/dev/null)"
 
+# L1f (round 11). The store keeps each receipt file as a row of its own, so a set's files may land in different turns:
+# "merged <c1> <c2>". Each file is recorded landed in the commit that put it there (reported, credited and settled
+# by that commit).
+setup; lanes "$ON"
+claim <<'EOT'
+1 statements/n1.lean alice n1-statement
+3 proofs/s2.lean bob proof-of-s2
+EOT
+d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; mkdir -p "$d/c/proofs"
+printf '%s' n1-statement > "$d/c/statements/n1.lean"
+git -C "$d/c" add -A && bot -C "$d/c" commit -qm "[site] 1 files (claim c1)"; first=$(git -C "$d/c" rev-parse HEAD)
+printf '%s' proof-of-s2 > "$d/c/proofs/s2.lean"
+git -C "$d/c" add -A && bot -C "$d/c" commit -qm "[site] 1 files (claim c1)"; second=$(git -C "$d/c" rev-parse HEAD)
+git -C "$d/c" push -q origin HEAD:refs/heads/elsewhere; rm -rf "$d"
+git -C "$fx/ws" fetch -q origin refs/heads/elsewhere
+echo "merged $first $second" > "$PUB/answers"
+run || fail "L1f: $(tail -5 "$fx/err")"
+[[ $(reported 1) == "landed $first" && $(reported 3) == "landed $second" ]] || fail "L1f: reports: $(cat "$MOCK_SITE/reports.log")"
+[[ $(sort "$PUB/settles.log" 2>/dev/null | tr '\n' ' ') == "$(printf 'site %s statements/n1.lean\nsite %s proofs/s2.lean\n' "$first" "$second" | sort | tr '\n' ' ')" ]] ||
+  fail "L1f: settled: $(cat "$PUB/settles.log" 2>/dev/null)"
+[[ $(awk -F'\t' '$2 == "merged" { print $5, $8 }' "$SITE_OUTBOX" | sort | tr '\n' ' ') == "1 $first 3 $second " ]] || fail "L1f: the outbox: $(cat "$SITE_OUTBOX")"
+
 # L1e. The store cannot be reached when the run settles its credited files: they stay "credited" in the outbox, and the
 # next run's replay settles exactly those files (by the commit they landed in), then nothing more.
 setup; lanes "$ON"

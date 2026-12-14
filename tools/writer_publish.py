@@ -585,17 +585,6 @@ def give_back_lane_rows():
     undecided = store("SELECT row_to_json(r) FROM merger_handoff.waiting() r "
                       "WHERE coalesce(to_jsonb(r)->>'lane', 'pr') <> 'pr';").splitlines()
     return_lane([row for row in map(json.loads, undecided) if row.get('lane', 'pr') != 'pr'], 'publisher-off')
-    # Round 10: and the places split rows still hold (a sole publisher stopped before its drain): with no sole publisher
-    # they would keep a later review of their paths 'blocked' in review_state. Once per process: only a sole publisher
-    # makes holds, and its own drain releases those it makes later. (A 035 before revision 10, or 028: none to release.)
-    global HOLDS_RELEASED
-    if not HOLDS_RELEASED:
-        if store("SELECT to_regprocedure('merger_handoff.release_held(text,text)') IS NOT NULL;") == 't':
-            store('SET synchronous_commit = on;\nSELECT merger_handoff.release_held(NULL, NULL);')
-        HOLDS_RELEASED = True
-
-
-HOLDS_RELEASED = False
 
 
 class Publisher:
@@ -1052,15 +1041,16 @@ def frontier(limit=FRONTIER_LIMIT, lanes=None):
 # "(claims c1 c2 ...)", the body every row's Receipt: lines, then the sorted unique Submitted-by: lines. The PR chain
 # goes first, then the [batch] commits, then the [site] commit; same-path order across lanes is the store's (frontier,
 # stage). A row whose any file fails at the current main is returned whole (return_lane, "returned <reason>"); the lane
-# plans again. A row lands only the files on whose paths it is the earliest undecided filing (035 eligible(), round 8);
-# where its filing order crosses another's, one file goes back to its lane ("returned crossed <path>", return_crossed). The lanes report to the site and credit themselves (they settle the store's credit with
-# `writer_admission.py settle`); the publisher never calls /api/queue.
+# plans again. A row lands only when it is the earliest undecided filing on every one of its paths (035 eligible()).
+# Round 11: a [site] row is ONE receipt file (writer_admission.site_rows: ref_key <claim>:<seq>; the claim is
+# landing.claim), so every row has one rank on all of its paths and no two rows ever wait for each other: nothing is
+# split. The lanes report to the site and credit themselves (they settle the store's credit with `writer_admission.py
+# settle-items`); the publisher never calls /api/queue.
 BOT = ('-c', 'user.name=github-actions[bot]', '-c', 'user.email=41898282+github-actions[bot]@users.noreply.github.com')
 BATCH_SUBJECT = re.compile(r'\[batch\] ([1-9][0-9]*) files? from @\S+ \(#([1-9][0-9]*)\)')
 RECEIPT_LINE = re.compile(r'Receipt: ([0-9]+) (\S+) \S+( [0-9a-f]{64})?')
 SUBMITTED_LINE = re.compile(r'Submitted-by: [^\n]{1,300}')
 STAGING_TAGS = 'refs/tags/oma-lane/site/'
-SPLIT_HOLD = 900          # Seconds a row split for crossing keeps its paths while its lane offers the rest again.
 STAGING_SWEEP = 600       # Seconds between sweeps of stale staging tags, and a never-offered tag's grace.
 # Round 9: a tag staged by a lane that died before its offer is named by no row. The sweep reads the tags at least this
 # often whatever its gate says (the gate alone missed it once the switch was off and no [site] row was left in the
@@ -1070,6 +1060,10 @@ STAGING_SWEEP = 600       # Seconds between sweeps of stale staging tags, and a 
 # was only deleted by a process started a day after its claim. Now the first sweep of every process reads the tags
 # whatever the gate (at its start), then every STAGING_IDLE_SWEEP; STAGING_ORPHAN covers a claim's whole life (batch-pr.yml:
 # site_claim 75 min, rented-lane work 150 min, site_land 240 min, site_renew 300 min from the claim) with margin.
+# Round 11 (Codex P2): ...but only where staging was ever used: a store that has held a [site] row, the lanes' switch
+# seen on (now or by an earlier process: the marker STAGING_MARKER in the dispatcher's root), or lane rows seen by this
+# process. Otherwise (PB4 never enabled) the sweep makes no remote call at all, at start or later.
+STAGING_MARKER = 'publisher-staging-used'
 STAGING_IDLE_SWEEP = 3600
 STAGING_ORPHAN = 10 * 3600
 
@@ -1110,8 +1104,15 @@ def lane_problem(row):
             return 'invalid'
     else:
         receipts = [RECEIPT_LINE.fullmatch(line) for line in lines if line.startswith('Receipt: ')]
-        if (not re.fullmatch(r'c[0-9]{1,64}', row.get('ref_key', '')) or row.get('parents')
-                or not landing['objects_ref'].startswith(f"{STAGING_TAGS}{row['ref_key']}/")
+        claim = landing.get('claim')
+        # (round 11: one receipt file per row, ref_key <claim>:<seq>, and the set's files it was checked with: unit)
+        if (not isinstance(claim, str) or not re.fullmatch(r'c[0-9]{1,64}', claim) or len(files) != 1
+                or not re.fullmatch(rf'{claim}:[0-9]{{1,18}}', row.get('ref_key', '')) or row.get('parents')
+                or not isinstance(landing.get('unit'), dict)
+                or landing['unit'].get(files[0]['path']) != files[0]['blob']
+                or not all(isinstance(p, str) and PATH.fullmatch(p) and isinstance(b, str) and OID.fullmatch(b)
+                           for p, b in landing['unit'].items())
+                or not landing['objects_ref'].startswith(f"{STAGING_TAGS}{claim}/")
                 or not all(receipts) or sorted(m[2] for m in receipts) != sorted(paths)
                 or any(line.startswith('Submitted-by: ') and not SUBMITTED_LINE.fullmatch(line) for line in lines)):
             return 'invalid'
@@ -1120,7 +1121,7 @@ def lane_problem(row):
 
 def site_message(rows):
     """The ONE aggregated [site] commit message of a turn."""
-    claims = list(dict.fromkeys(row['ref_key'] for row in rows))
+    claims = list(dict.fromkeys(row['landing']['claim'] for row in rows))
     count = sum(len(row['files']) for row in rows)
     named = f'claim {claims[0]}' if len(claims) == 1 else 'claims ' + ' '.join(claims)
     receipts, submitted = [], set()
@@ -1162,7 +1163,7 @@ def published_by_guard(root=None):
     the same. None when it holds; else why not."""
     samples = ('[batch] 1 files from @a (#1)\n\nbody\n', '[site] 1 files (claim c1)\n\nReceipt: 1 p h\n',
                f'x\n\n{PUBLISHED_BY}\nmore\n', 'x')
-    for sample in samples + (site_message([dict(ref_key='c1', files=[{}], landing=dict(message=samples[1]))]),):
+    for sample in samples + (site_message([dict(ref_key='c1:1', files=[{}], landing=dict(message=samples[1], claim='c1'))]),):
         built = landing_message(sample).splitlines()
         if built[-1] != PUBLISHED_BY or built.count(PUBLISHED_BY) != 1:
             return 'a landing message without the Published-by line last'
@@ -1257,21 +1258,7 @@ def fetch_lane_objects(repo, rows):
 # offered head) and the hold list.
 REVIEW_FLAGS = ('content/open_review.json', 'content/community_review.json')
 LINT_INPUTS = ('tools', 'data', 'content/proposals')
-STEP = re.compile(r'(.+\.R[0-9]+)\.H[0-9]+')
-
-
-def prerequisite_of(path):
-    """The statement or reduction a submission is checked against (tools/batch_lib.sh prerequisite_of); None for one."""
-    kind, _, name = path.partition('/')
-    ident = name[:-len('.lean')]
-    if kind == 'reductions':
-        target = ident.rsplit('.R', 1)[0] if '.R' in ident else ident
-        step = STEP.fullmatch(target)
-        return f'reductions/{step[1]}.lean' if step else f'statements/{target}.lean'
-    if kind == 'proofs':
-        step = STEP.fullmatch(ident)
-        return f'reductions/{step[1]}.lean' if step else f'statements/{ident}.lean'
-    return None
+prerequisite_of = writer_admission.prerequisite_of  # (tools/batch_lib.sh prerequisite_of)
 
 
 def flagged_ids(repo, main):
@@ -1328,9 +1315,18 @@ def relint(repo, files, chain, id_cache=None):
 
 
 def lane_unit(row):
-    """The rows checked together by one lane run: a [site] claim's rows (one claim's checks saw all of its files), or the
-    row alone ([batch]: the whole pull request is one row; a PR row is one file)."""
-    return ('site', row['ref_key']) if row.get('lane') == 'site' else (row.get('lane', 'pr'), row['id'])
+    """The rows checked together by one lane run: a [site] claim's rows (one claim's checks saw all of its files; round
+    11: each receipt file is a row, landing.claim names the claim), or the row alone ([batch]: the whole pull request is
+    one row; a PR row is one file)."""
+    return ('site', row['landing']['claim']) if row.get('lane') == 'site' else (row.get('lane', 'pr'), row['id'])
+
+
+def unit_files(row):
+    """Round 11: {path: blob} of the files a [site] row was checked with (its claim's receipt set, landing.unit): a
+    prerequisite among them must land with the row or before it, in exactly that version. {} for other lanes (a [batch]
+    row carries all of its files itself)."""
+    unit = (row.get('landing') or {}).get('unit') if row.get('lane') == 'site' else None
+    return unit if isinstance(unit, dict) else {}
 
 
 def lane_inputs_problem(repo, main, row, chain, flagged, id_cache=None, cache=None, units=None):
@@ -1344,6 +1340,7 @@ def lane_inputs_problem(repo, main, row, chain, flagged, id_cache=None, cache=No
     checked_base); any other supplier (a PR row, another batch or claim) is a version the lane never checked against
     (round 4: 9702379 took any supplier)."""
     own = {item['path'] for item in row['files']}
+    unit = unit_files(row)
     base = row['checked_base']
     mine = lane_unit(row)
     for item in row['files']:
@@ -1357,6 +1354,14 @@ def lane_inputs_problem(repo, main, row, chain, flagged, id_cache=None, cache=No
             used.add(pre)
             if pre in own:
                 break  # It lands with this row.
+            if pre in unit:
+                # Round 11: a file of the same claim's set, a row of its own: it lands in this push from this claim, or
+                # has landed (that very version); else it was returned, and this file goes back too.
+                if chain.get(pre) == unit[pre] and (units or {}).get(pre) == mine:
+                    break
+                if git(repo, 'ls-tree', main, '--', pre).split()[2:3] == [unit[pre]]:
+                    break
+                return f"prerequisite-dropped {item['path']}"
             at_base = git(repo, 'ls-tree', base, '--', pre)
             if pre in chain:
                 if (units or {}).get(pre) == mine:
@@ -1394,6 +1399,7 @@ def landed_tree_problem(repo, main, row, landing, pending, supplied=None):
     of its unit (`supplied`: {path: blob} of the files of the row and of the rows of its claim in this push, with the
     very blob that lands): another member's version is one the lane never checked against. None, or "<reason> <path>"."""
     base = row['checked_base']
+    unit = unit_files(row)
     if supplied is None:
         supplied = {item['path']: item['blob'] for item in row['files']}
     for item in row['files']:
@@ -1401,6 +1407,11 @@ def landed_tree_problem(repo, main, row, landing, pending, supplied=None):
         while (pre := prerequisite_of(path)) and pre not in seen:
             seen.add(pre)
             here = git(repo, 'ls-tree', landing, '--', pre)
+            if pre in unit:
+                # Round 11: the same claim's version, landing here or landed before (a row of its own), or nothing.
+                if here.split()[2:3] == [unit[pre]]:
+                    break
+                return f"prerequisite-{'changed' if here else 'dropped'} {item['path']}"
             checked = git(repo, 'ls-tree', base, '--', pre)
             if not here:
                 if checked:
@@ -1736,14 +1747,11 @@ class SolePublisher:
         rows = [row for row in waiting() if row.get('lane', 'pr') == 'pr']
         return_to_review(self.root, rows)
         return_lane(lanes, 'publisher-off')  # The lanes plan again; their next offer finds admission closed.
-        # Round 10: the places split rows hold end with the publisher (the lanes push themselves now, in main's order;
-        # a hold left would keep a later review of its path 'blocked' in review_state for ever).
-        released = int(store('SET synchronous_commit = on;\nSELECT merger_handoff.release_held(NULL, NULL);') or 0)
         if current_plan() is None:
             self.barrier(False)  # Nothing staged, nothing undecided of the publisher's: ordinary publication resumes.
             self.drained = True
-        self.log(f'control off: admission closed, {len(rows)} reviews and {len(lanes)} lane rows returned, '
-                 f'{released} held files released; the ordinary path resumes')
+        self.log(f'control off: admission closed, {len(rows)} reviews and {len(lanes)} lane rows returned; '
+                 'the ordinary path resumes')
 
     def return_rows(self, rows):
         if rows:
@@ -1822,14 +1830,8 @@ class SolePublisher:
             self.log(f'main moved by another writer ({self.tips[MAIN][:12]} -> {tips[MAIN][:12]}): plan rebuilt')
         self.tips = tips
         self.drain_unknown_filing()
-        split = self.return_crossed()
         rows = self.prepare(width, refresh=True)
         lanes = self.lanes
-        if split:
-            # Round 9: nothing on a path of a row split in this turn is selected again in it (the store holds those
-            # paths for the split row already; this turn's selection never relies on that alone).
-            rows = [row for row in rows if row['path'] not in split]
-            lanes = [row for row in lanes if not split.intersection(f.get('path') for f in row.get('files') or [])]
         if not rows and not lanes:
             return
         main = tips[MAIN]
@@ -1942,27 +1944,6 @@ class SolePublisher:
                      'an older review): plan dropped, the rows wait')
         return not late
 
-    def return_crossed(self):
-        """Round 8, per-file resolution (035 crossed()): a [batch] or [site] row may land only the files on whose paths it
-        is the earliest undecided filing. Where its filing order crosses another row's (it is first on one path and not
-        on another, and the row first there is not free to land either), ONE such file goes back to its lane, which
-        offers the rest again (the lanes' per-file return, "returned crossed <path>"). Every other row that is not first
-        on all its paths is held: the earlier filings land first.
-        Round 9: the re-offer is asynchronous (the [batch] lane reads GitHub, the [site] lane restages), so the split row
-        keeps its reservation on every one of its paths (035 split_crossed(SPLIT_HOLD)) until its lane offers again or
-        the hold expires (then it is returned whole). Answers the paths of the rows split now: none of them is selected
-        again in this turn. One store call per turn."""
-        rows = [json.loads(line) for line in store(
-            "SET synchronous_commit = on;\nSELECT json_build_object('id', s.id, 'path', s.path, 'paths', s.paths) "
-            f"FROM merger_handoff.split_crossed({SPLIT_HOLD}) s;").splitlines() if line.strip()]
-        for row in rows:
-            print(f"{datetime.now(timezone.utc):%H:%M:%S} sole publisher: returned 1 lane rows (crossed {row['path']})",
-                  flush=True)
-        if rows:
-            self.log(f'{len(rows)} lane rows crossed another row on a path: one file each returned to its lane, the '
-                     'rest of each still holds its place until its lane offers it again')
-        return {path for row in rows for path in row['paths']}
-
     def lane_candidates(self, lanes, batch_width, pr_count, held, taken=frozenset()):
         """The frontier's [batch] and [site] rows that are well formed, not held and not a receipt landing twice; any
         other goes back to its lane whole, with its reason. [batch] rows over this turn's width, and [site] rows over the
@@ -1996,7 +1977,50 @@ class SolePublisher:
             batch.append(row)
         batch = batch[:batch_width]
         site = [row for row in ready if row['lane'] == 'site' and row['id'] not in returned]
-        return batch, site[:max(0, FRONTIER_LIMIT - pr_count - len(batch))]
+        return batch, self.same_claim_order(site, max(0, FRONTIER_LIMIT - pr_count - len(batch)))
+
+    def same_claim_order(self, site, limit):
+        """Round 11: a claim's statement (or reduction) and the proof checked against it are rows of their own. The
+        turn's [site] rows, in rank order (filing_at, seq, id) up to `limit`, without any row whose prerequisite in its
+        claim's set (unit_files) is another undecided row of that claim, filed no later, that is not landing in this
+        turn: it waits for that row (deferred, never returned; transitively), so the two land together or the
+        prerequisite first. A prerequisite row filed LATER is never waited for (no wait goes to a later rank, so rows
+        never wait for each other); its dependent lands only if that version is already on main, else it goes back
+        (prerequisite-dropped, lane_inputs_problem), as does one whose prerequisite row was returned."""
+        if not site:
+            return []
+        claims = ','.join(sorted({literal(row['landing']['claim']) for row in site}))
+        undecided = {}
+        for line in store("SELECT r.id || '|' || (r.landing->>'claim') || '|' || f.path || '|' || f.blob || '|' || "
+                          "extract(epoch FROM f.filing_at)::numeric || '|' || f.seq FROM merger_handoff.review r "
+                          "JOIN merger_handoff.review_file f ON f.review_id = r.id WHERE r.lane = 'site' AND "
+                          f"r.disposition IS NULL AND r.landing->>'claim' = ANY(ARRAY[{claims}]::text[]);").splitlines():
+            item, claim, path, blob, filed, seq = line.split('|')
+            undecided[int(item)] = (claim, path, blob, (float(filed), int(seq), int(item)))
+        site = sorted((row for row in site if row['id'] in undecided), key=lambda row: undecided[row['id']][3])[:limit]
+        landing = {row['id'] for row in site}
+        deferred = []
+        while True:
+            late = []
+            for row in site:
+                claim, path, _, rank = undecided[row['id']]
+                unit = unit_files(row)
+                seen = set()
+                while (pre := prerequisite_of(path)) and pre not in seen and pre in unit:
+                    seen.add(pre)
+                    if any(other not in landing and (c, p, b) == (claim, pre, unit[pre]) and r < rank
+                           for other, (c, p, b, r) in undecided.items()):
+                        late.append(row)
+                        break
+                    path = pre
+            if not late:
+                break
+            deferred.extend(late)
+            landing -= {row['id'] for row in late}
+            site = [row for row in site if row not in late]
+        if deferred:
+            self.log(f'{len(deferred)} [site] rows wait for a prerequisite of their claim filed no later')
+        return site
 
     def lane_rows(self, main, batch, site, rows):
         """The candidates that can land on the proposed tree (main, then the PR chain `rows`, then earlier lane rows):
@@ -2123,9 +2147,9 @@ class SolePublisher:
         landing = {row['path'] for row in merged if row.get('lane', 'pr') == 'pr'}
         landing.update(item['path'] for row in members for item in row['files'])
         # Every path an undecided row of the store holds (a row waiting behind another, not in this turn's frontier,
-        # included; a row being split still holds all of its paths: round 9), and the selection's (a row returned this turn is decided now, and still counts).
+        # included), and the selection's (a row returned this turn is decided now, and still counts).
         pending = set(store('SELECT DISTINCT f.path FROM merger_handoff.review_file f JOIN merger_handoff.review r '
-                            'ON r.id = f.review_id WHERE merger_handoff.reserves(r, f.path);').split())
+                            'ON r.id = f.review_id WHERE r.disposition IS NULL;').split())
         pending.update(row['path'] for row in self.frontier_rows)
         for row in self.lanes:
             pending.update(item['path'] for item in row.get('files') or () if isinstance(item, dict))
@@ -2209,7 +2233,7 @@ class SolePublisher:
         row names after STAGING_SWEEP seconds (a lane that died between staging and offering), or at once when its
         claim started STAGING_ORPHAN seconds ago (round 9: whatever this process has seen). One ls-remote and at most
         one push per sweep, once lane rows have been seen (or the gate below holds), and at least every
-        STAGING_IDLE_SWEEP seconds whatever the gate says."""
+        STAGING_IDLE_SWEEP seconds where staging was ever used (round 11: never otherwise, not even at the start)."""
         now = time.time()
         if now - self.staging_swept < STAGING_SWEEP:
             return
@@ -2217,10 +2241,21 @@ class SolePublisher:
         # store's own record of [site] rows (undecided, or decided in the last week): a publisher restarted after the
         # switch went off still deletes the tags of the rows the lanes offered before (round 4: the switch alone is
         # no record of what was staged).
-        if not (self.lanes_seen or lanes_switch_on(self.root) or now - self.staging_idle >= STAGING_IDLE_SWEEP or store(
+        active = self.lanes_seen or lanes_switch_on(self.root)
+        marker = self.root / STAGING_MARKER
+        if active and not marker.exists():
+            marker.touch()  # (durable: a later process sweeps the orphans of a lane that staged and died unoffered)
+        if not active and store(
                 "SELECT exists (SELECT FROM merger_handoff.review WHERE lane = 'site' AND (disposition IS NULL "
-                "OR decided_at > clock_timestamp() - interval '7 days'));") == 't'):
-            return
+                "OR decided_at > clock_timestamp() - interval '7 days'));") != 't':
+            # Round 11 (Codex P2): the idle sweep only where staging was ever used: the marker, or any [site] row the
+            # store ever held. With PB4 never enabled the sweep reads nothing remote (round 10 read the tags at every
+            # process start and hourly).
+            used = marker.exists() or store(
+                "SELECT exists (SELECT FROM merger_handoff.review WHERE lane = 'site');") == 't'
+            if not used or now - self.staging_idle < STAGING_IDLE_SWEEP:
+                self.staging_swept = now  # (the gate read again at the next STAGING_SWEEP, not on every pass)
+                return
         self.staging_swept = self.staging_idle = now
         tags = {}
         for line in git(self.repo, 'ls-remote', '--refs', 'origin', STAGING_TAGS + '*').splitlines():

@@ -40,25 +40,37 @@ once=$(shape)
 apply 035_publisher.sql
 [[ $(shape) == "$once" && $once != "$before" ]]
 can 'jsonb, integer, boolean'
-# Round 10: a revision-9 store's split rows (split_until set) hold every file after the upgrade, the given-back one
-# marked; release_held gives them up, and applying 035 again (revision 10 now) holds nothing again.
+# Round 11: a [site] row is one receipt file and every file of a row is filed at the row's time. A store of an earlier
+# 035 revision (its split holds: review.split_until, review_file.held / given_back, crossed(), split_crossed(),
+# release_held(), reserves()) loses them on upgrade; schema_version is ('035', 11).
+q -c "alter table merger_handoff.review add column split_until timestamptz;
+      alter table merger_handoff.review_file add column held boolean not null default false,
+                                             add column given_back boolean not null default false;
+      create function merger_handoff.crossed() returns table (id bigint, path text) language sql as 'select 1::bigint, null::text';
+      create function merger_handoff.release_held(text, text) returns integer language sql as 'select 0';
+      update merger_handoff.schema_version set revision = 10" >/dev/null
+apply 035_publisher.sql
+[[ $(shape) == "$once" ]] || { echo "FAIL: an earlier revision's split holds survive the upgrade" >&2; exit 1; }
+[[ $(q -c "select revision from merger_handoff.schema_version where migration = '035'") == 11 ]]
 q -c "select merger_handoff.admission(now() + interval '1 minute')" >/dev/null
-q -c "select merger_handoff.offer(jsonb_build_object('lane', 'site', 'ref_key', 'c9', 'head', '$head',
-        'checked_base', '$head', 'filing_at', '2026-12-13T10:00:00Z',
-        'files', jsonb_build_array(jsonb_build_object('path', 'proofs/u.lean', 'blob', '$head', 'mode', 'new'),
-                                   jsonb_build_object('path', 'proofs/v.lean', 'blob', '$head', 'mode', 'new'))))" >/dev/null
-q -c "update merger_handoff.review set disposition = 'retry', returned_reason = 'crossed proofs/v.lean',
-        split_until = now() + interval '1 minute' where ref_key = 'c9';
-      update merger_handoff.schema_version set revision = 9" >/dev/null
-apply 035_publisher.sql
-held9() { q -c "select coalesce(string_agg(f.path || ' ' || f.held || ' ' || f.given_back, ',' order by f.path), '-')
-                from merger_handoff.review_file f join merger_handoff.review r on r.id = f.review_id where r.ref_key = 'c9'"; }
-[[ $(held9) == "proofs/u.lean true false,proofs/v.lean true true" ]] || { echo "FAIL: a revision-9 split row after the upgrade: $(held9)" >&2; exit 1; }
-[[ $(q -c "select revision from merger_handoff.schema_version where migration = '035'") == 10 ]]
-[[ $(q -c "select merger_handoff.release_held('site', 'c9')") == 2 ]]
-apply 035_publisher.sql
-[[ $(held9) == "proofs/u.lean false false,proofs/v.lean false false" ]] || { echo "FAIL: held again by a second apply: $(held9)" >&2; exit 1; }
-q -c "delete from merger_handoff.review where ref_key = 'c9'" >/dev/null
+two="jsonb_build_array(jsonb_build_object('path', 'proofs/u.lean', 'blob', '$head', 'mode', 'new'),
+                       jsonb_build_object('path', 'proofs/v.lean', 'blob', '$head', 'mode', 'new'))"
+if q -c "select merger_handoff.offer(jsonb_build_object('lane', 'site', 'ref_key', 'c9:1', 'head', '$head',
+           'checked_base', '$head', 'filing_at', '2026-12-13T10:00:00Z', 'files', $two))" >/dev/null 2>&1; then
+  echo "FAIL: a two-file [site] row was taken" >&2; exit 1
+fi
+if q -c "select merger_handoff.offer(jsonb_build_object('lane', 'batch', 'ref_key', '9', 'head', '$head',
+           'checked_base', '$head', 'filing_at', '2026-12-13T10:00:00Z',
+           'files', jsonb_build_array(jsonb_build_object('path', 'proofs/u.lean', 'blob', '$head', 'mode', 'new',
+                                                         'filing_at', '2026-12-13T10:05:00Z'))))" >/dev/null 2>&1; then
+  echo "FAIL: a [batch] file with a filing time of its own was taken" >&2; exit 1
+fi
+[[ $(q -c "select merger_handoff.offer_site('c9', '$head', jsonb_build_array(jsonb_build_object('lane', 'site',
+           'ref_key', 'c9:1', 'head', '$head', 'checked_base', '$head', 'filing_at', '2026-12-13T10:00:00Z',
+           'landing', jsonb_build_object('claim', 'c9'),
+           'files', jsonb_build_array(jsonb_build_object('path', 'proofs/u.lean', 'blob', '$head', 'mode', 'new')))))") == acknowledged ]]
+[[ $(q -c "select merger_handoff.outcome('site', 'c9', '$head')") == pending ]]
+q -c "delete from merger_handoff.review where ref_key like 'c9:%'" >/dev/null
 q -c "select merger_handoff.admission(null)" >/dev/null
 # A 028 row has no createdAt: its filing time is a stand-in that never meets a real one on a path (below).
 [[ $(q -c "select filing_known from merger_handoff.review") == f ]]
@@ -88,7 +100,7 @@ q -c "select merger_handoff.admission(null, true)" >/dev/null
 [[ $(q -c "select pending || ' ' || stage_members || ' ' || credit_stop || ' ' || credit_claim_batch
            from merger_handoff.publisher_limits") == '20000 500 5000 500' ]]
 # Batch and site rows must be decided, settled and 72 h old before a rollback; shadow rows are simply dropped.
-q -c "select merger_handoff.offer(jsonb_build_object('lane', 'site', 'ref_key', 'c1', 'head', '$head',
+q -c "select merger_handoff.offer(jsonb_build_object('lane', 'site', 'ref_key', 'c1:1', 'head', '$head',
         'checked_base', '$head', 'filing_at', '2026-12-13T10:00:00Z',
         'files', jsonb_build_array(jsonb_build_object('path', 'proofs/s.lean', 'blob', '$head', 'mode', 'new'))),
         null, true)" >/dev/null
@@ -116,13 +128,13 @@ q -c "delete from merger_handoff.attempt" >/dev/null
 # states the site has not taken yet: refused (after a rollback every sweep would postpone them: a 028 store names no
 # landing); finalize_lane_items records it, then the rollback goes on. A [batch] settle is final at once (that lane
 # settles only files the site has credited).
-q -c "select merger_handoff.offer(jsonb_build_object('lane', 'site', 'ref_key', 'c2', 'head', '$head',
+q -c "select merger_handoff.offer(jsonb_build_object('lane', 'site', 'ref_key', 'c2:1', 'head', '$head',
         'checked_base', '$head', 'filing_at', '2026-12-13T10:00:00Z',
         'files', jsonb_build_array(jsonb_build_object('path', 'proofs/c.lean', 'blob', '$head', 'mode', 'new'))))" >/dev/null
 smerge=$(printf '%040d' 21); bmerge=$(printf '%040d' 22)
-q -c "update merger_handoff.review set disposition = 'merged' where lane = 'site' and ref_key = 'c2'" >/dev/null
+q -c "update merger_handoff.review set disposition = 'merged' where lane = 'site' and ref_key = 'c2:1'" >/dev/null
 q -c "update merger_handoff.review set decided_at = now() - interval '73 hours' where lane in ('batch', 'site')" >/dev/null
-q -c "insert into merger_handoff.credit (review_id, merge) select id, '$smerge' from merger_handoff.review where ref_key = 'c2';
+q -c "insert into merger_handoff.credit (review_id, merge) select id, '$smerge' from merger_handoff.review where ref_key = 'c2:1';
       insert into merger_handoff.credit (review_id, merge) select id, '$bmerge' from merger_handoff.review where lane = 'batch' and ref_key = '5'" >/dev/null
 [[ $(q -c "select merger_handoff.settle_lane_items('site', '$smerge', array['proofs/c.lean'])") == settled ]]
 [[ $(q -c "select merger_handoff.settle_lane_items('batch', '$bmerge', array['proofs/b.lean'])") == settled ]]

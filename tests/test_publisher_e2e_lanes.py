@@ -273,14 +273,18 @@ class LaneProducersEndToEnd(fixture.PublisherTest):
             reports = [json.loads(line) for line in (site / 'reports.log').read_text().splitlines()]
             self.assertEqual(sorted((r['seq'], r['outcome'], r.get('sha')) for r in reports),
                              [(1, 'landed', landed), (3, 'landed', landed)])
-            self.assertEqual(sql("SELECT r.disposition || ' ' || c.merge FROM merger_handoff.review r "
-                                 "JOIN merger_handoff.credit c ON c.review_id = r.id WHERE r.lane = 'site'"),
-                             f'merged {landed}')
+            # (round 11: the claim's receipt set is one store row per receipt file, landed in ONE [site] commit)
+            self.assertEqual(sql("SELECT split_part(r.ref_key, ':', 2) || ' ' || r.disposition || ' ' || c.merge "
+                                 "FROM merger_handoff.review r JOIN merger_handoff.credit c ON c.review_id = r.id "
+                                 "WHERE r.lane = 'site' AND r.ref_key = (r.landing->>'claim') || ':' || "
+                                 "split_part(r.ref_key, ':', 2) ORDER BY r.ref_key").split('\n'),
+                             [f'1 merged {landed}', f'3 merged {landed}'])
             self.assertEqual(sql("SELECT array_to_string(ARRAY(SELECT unnest(c.settled_paths) ORDER BY 1), ',') "
                                  "|| ' ' || "
                                  "(c.acknowledged_at IS NOT NULL)::text FROM merger_handoff.credit c "
-                                 "JOIN merger_handoff.review r ON r.id = c.review_id WHERE r.lane = 'site'"),
-                             'proofs/old.lean,statements/n1.lean true')
+                                 "JOIN merger_handoff.review r ON r.id = c.review_id WHERE r.lane = 'site' "
+                                 "ORDER BY 1").split('\n'),
+                             ['proofs/old.lean true', 'statements/n1.lean true'])
             states = [line.split('\t')[1] for line in (self.fx / 'outbox.tsv').read_text().splitlines()]
             self.assertEqual(states[-1], 'settled', states)
             # Neither lane pushed to main itself: every commit since the lanes went on is the publisher's.

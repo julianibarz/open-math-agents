@@ -212,10 +212,14 @@ class PublisherEndToEnd(fixture.PublisherTest):
             site_commit, *site_parents = site_line.split('|')[0].split()
             self.assertEqual(site_parents, [batch_commit])
             self.assertEqual(site_line.split('|')[1:3], ['github-actions[bot]', 'github-actions[bot]'])
+            # (round 11: c2's receipt on the PR's path is a row of its own, behind the PR there; its other receipt is
+            # free and lands with c1 in ONE [site] commit)
             self.assertEqual(writer.git(private, 'log', '-1', '--format=%B', site_commit),
-                             '[site] 1 files (claim c1)\n\n'
+                             '[site] 2 files (claims c1 c2)\n\n'
                              f"Receipt: 11 proofs/site1.lean alice {ENTRY['s1']}\n"
-                             'Submitted-by: alice (agent: a; model: m)\n' + writer.PUBLISHED_BY)
+                             f"Receipt: 22 proofs/site2.lean bob {ENTRY['s2']}\n"
+                             'Submitted-by: alice (agent: a; model: m)\n'
+                             'Submitted-by: bob (agent: a; model: m)\n' + writer.PUBLISHED_BY)
             self.assertEqual(len([c for c in commits if c.strip()]), 3)
             changed = writer.git(private, 'diff-tree', '-r', '--name-only', pr_merge, batch_commit).split()
             self.assertEqual(changed, ['proofs/batchA.lean', 'proofs/batchB.lean'])
@@ -224,7 +228,7 @@ class PublisherEndToEnd(fixture.PublisherTest):
             writer.fetch_refs(private, [writer.JOURNAL], depth=2)
             lanes = json.loads(writer.git(private, 'show', f'{journal}:group.json'))
             self.assertEqual((lanes['version'], [entry[:2] for entry in lanes['lanes']]),
-                             (2, [['batch', '50'], ['site', 'c1']]))
+                             (2, [['batch', '50'], ['site', 'c1:11'], ['site', 'c2:22']]))
             self.assertEqual(writer.group_receipt.read_receipt(str(private), journal), [])
             self.assertEqual(writer.group_receipt.read_receipt(str(private), f'{journal}^'),
                              [f"1 {pr_row['head']} {pr_merge}"])
@@ -232,7 +236,7 @@ class PublisherEndToEnd(fixture.PublisherTest):
             self.assertEqual(self.cli('wait', 'batch', 50, batch_head, 0), f'merged {batch_commit}')
             self.assertEqual(self.cli('wait', 'site', 'c1', k1, 0), f'merged {site_commit}')
             self.assertEqual(self.cli('wait', 'site', 'c3', k3, 0), 'returned duplicate-receipt')
-            self.assertEqual(self.cli('wait', 'site', 'c2', k2, 1), 'timeout')  # Behind the PR on its path.
+            self.assertEqual(self.cli('wait', 'site', 'c2', k2, 1), 'timeout')  # Its known1 is behind the PR there.
             # An offer of a decided row is answered while admission is closed too.
             publisher.heartbeat.close()
             self.assertEqual(self.cli('offer-lane', 'batch', 50, batch_head, '2026-12-13T10:01:00Z', batch_request),
@@ -246,32 +250,28 @@ class PublisherEndToEnd(fixture.PublisherTest):
 
             # --- turn 2: same-path order, then the return ------------------------------------------------------------
             before = self.remote_main()
-            publisher.step()  # Nothing lands: c2's path is on main now (the PR, filed first), so c2 goes back whole.
+            publisher.step()  # Nothing lands: c2's known1 is on main now (the PR, filed first), so it goes back.
             self.assertEqual(self.remote_main(), before)
-            self.assertEqual(self.cli('wait', 'site', 'c2', k2, 0), 'returned path-on-main proofs/known1.lean')
+            # (the set's answer: its site2 landed in turn 1; the lane takes known1 as not landed, lane_site_merged)
+            self.assertEqual(self.cli('wait', 'site', 'c2', k2, 0), f'merged {site_commit}')
+            self.assertEqual(sql("SELECT returned_reason FROM merger_handoff.review WHERE ref_key = 'c2:21'"),
+                             'path-on-main proofs/known1.lean')
             self.assertEqual(writer.git(private, 'rev-parse', f"{before}:{pr_row['path']}"), pr_row['blob'])
-            # The lane plans again without that file and offers the same key: the returned row is replaced.
-            _, tag2b, answer = self.site_offer('c2', '2026-12-13T10:05:00Z', {'proofs/site2.lean': self.proof(2)},
-                                               [22], [ENTRY['s2']], key=k2)
-            self.assertEqual(answer, 'acknowledged')
-            self.assertEqual(self.cli('wait', 'site', 'c2', k2, 0), 'timeout')
             k4, tag4, answer = self.site_offer('c4', '2026-12-13T10:07:00Z', {'proofs/site4.lean': self.proof(4)},
                                                [41], [ENTRY['s4']])
             self.assertEqual(answer, 'acknowledged')
 
-            # --- turn 3: ONE commit for both claims ------------------------------------------------------------------
+            # --- turn 3 --------------------------------------------------------------------------------------------
             self.step(publisher)
             commits = [c for c in self.first_parents(before) if c.strip()]
             self.assertEqual(len(commits), 1)
             aggregated, parent = commits[0].split('|')[0].split()
             self.assertEqual(parent, before)
             self.assertEqual(writer.git(private, 'log', '-1', '--format=%B', aggregated),
-                             '[site] 2 files (claims c2 c4)\n\n'
-                             f"Receipt: 22 proofs/site2.lean bob {ENTRY['s2']}\n"
+                             '[site] 1 files (claim c4)\n\n'
                              f"Receipt: 41 proofs/site4.lean alice {ENTRY['s4']}\n"
-                             'Submitted-by: alice (agent: a; model: m)\n'
-                             'Submitted-by: bob (agent: a; model: m)\n' + writer.PUBLISHED_BY)
-            self.assertEqual(self.cli('wait', 'site', 'c2', k2, 0), f'merged {aggregated}')
+                             'Submitted-by: alice (agent: a; model: m)\n' + writer.PUBLISHED_BY)
+            self.assertEqual(self.cli('wait', 'site', 'c2', k2, 0), f'merged {site_commit}')
             self.assertEqual(self.cli('wait', 'site', 'c4', k4, 0), f'merged {aggregated}')
             # Each entry hash landed once on main.
             log = writer.git(private, 'log', '--format=%B', self.remote_main())
@@ -284,13 +284,14 @@ class PublisherEndToEnd(fixture.PublisherTest):
             self.assertEqual(sql("SELECT count(*) FROM merger_handoff.credit WHERE acknowledged_at IS NULL"), '5')
             token = uuid.uuid4()
             claimed = sql(f"SELECT ref_key FROM merger_handoff.claim_credit_lane('site', '{token}', 10) ORDER BY 1")
-            self.assertEqual(claimed.split(), ['c1', 'c2', 'c4'])
+            self.assertEqual(claimed.split(), ['c1:11', 'c2:22', 'c4:41'])
             self.assertEqual(sql(f"SELECT pr FROM merger_handoff.claim_credit('{token}', 10)"), '1')
             self.assertEqual(self.cli('settle', 'batch', 50, batch_head), 'settled')
-            for claim, key in (('c1', k1), ('c2', k2), ('c4', k4)):
-                self.assertEqual(self.cli('settle', 'site', claim, key), 'settled')
-            self.assertEqual(self.cli('settle', 'site', 'c1', k1), 'none')  # Settled once.
-            self.assertEqual(self.cli('settle', 'site', 'c3', k3), 'none')  # Returned: no credit.
+            # (the [site] lane settles by the files it credited: settle-items, round 11)
+            self.assertEqual(self.cli('settle-items', 'site', site_commit, 'proofs/site1.lean', 'proofs/site2.lean'),
+                             'settled')
+            self.assertEqual(self.cli('settle-items', 'site', aggregated, 'proofs/site4.lean'), 'settled')
+            self.assertEqual(self.cli('settle-items', 'site', site_commit, 'proofs/site3.lean'), 'none')  # (c3: none)
             self.assertEqual(sql("SELECT string_agg(r.lane, ',' ORDER BY r.id) FROM merger_handoff.credit c "
                                  "JOIN merger_handoff.review r ON r.id = c.review_id WHERE acknowledged_at IS NULL"),
                              'pr')  # The PR lane's credit stays writer_credit.py's.

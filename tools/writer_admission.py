@@ -3,10 +3,12 @@
 Migration 035 (supabase/pending-review/035_publisher.sql) adds the publication lanes. Commands:
   offer <work> <row> <pr> <head> <path> <mode> <lint> [<pending limit>] [--shadow] [--filing-at=<ISO time>]
   offer-lane <lane> <ref_key> <head> <filing_at> <request.json> [--shadow]
-      prints acknowledged|merged|conflict|full|closed|retry (or shadow with --shadow)
+      prints acknowledged|merged|conflict|full|closed|retry (or shadow with --shadow). A [site] request (ref_key the
+      claim, head the lane's key for the receipt set) is stored as one row per receipt file (035 offer_site, round 11)
   wait <lane> <ref_key> <head> <timeout_s>
-      prints "merged <commit>", "returned <reason>" or "timeout"
-  settle <lane> <ref_key> <head>
+      prints "merged <commit>" ([site]: "merged <commit> [<commit>...]", every commit a file of the set landed in),
+      "returned <reason>" or "timeout"
+  settle batch <ref_key> <head>
       the whole row at once (claim_credit_lane, acknowledge_credit); prints settled or none. The lanes use settle-items.
   settle-items <lane> <commit> <path>... | settle-items <lane> -
       a batch or site lane has credited these landed files (by the commit they landed in, and their paths; with -, one
@@ -43,6 +45,7 @@ PATH = re.compile(r"(proofs|statements|reductions)/[A-Za-z0-9_.'-]+\.lean")
 LANES = ('pr', 'batch', 'site')
 REF_KEY = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}')
 OFFER_STATES = ('acknowledged', 'full', 'conflict', 'merged', 'retry', 'closed')
+STEP = re.compile(r'(.+\.R[0-9]+)\.H[0-9]+')
 
 
 def git(repo, *args):
@@ -208,11 +211,85 @@ def offer(request, limit=None, shadow=False):
     With shadow=True the row is stored with disposition 'shadow': never staged or credited."""
     if limit is not None and (type(limit) is not int or not 1 <= limit <= 1000000):
         raise ValueError('invalid pending limit')
+    if request.get('lane') == 'site':
+        return offer_site(request, shadow, limit)  # (round 11: one row per receipt file)
     wire = literal(json.dumps(request, separators=(',', ':')))
     # Without --shadow this is exactly 028's call, so the tools also run before 035 is applied.
     status = store('SET synchronous_commit = on;\n'
                    f"SELECT merger_handoff.offer({wire}::jsonb, {'NULL' if limit is None else limit}"
                    f"{', true' if shadow else ''});")
+    if status not in OFFER_STATES + (('shadow',) if shadow else ()):
+        raise RuntimeError('invalid durable acknowledgement')
+    return status
+
+
+def prerequisite_of(path):
+    """The statement or reduction a submission is checked against (tools/batch_lib.sh prerequisite_of); None for one."""
+    kind, _, name = path.partition('/')
+    ident = name[:-len('.lean')]
+    if kind == 'reductions':
+        target = ident.rsplit('.R', 1)[0] if '.R' in ident else ident
+        step = STEP.fullmatch(target)
+        return f'reductions/{step[1]}.lean' if step else f'statements/{target}.lean'
+    if kind == 'proofs':
+        step = STEP.fullmatch(ident)
+        return f'reductions/{step[1]}.lean' if step else f'statements/{ident}.lean'
+    return None
+
+
+def prerequisite_depth(path):
+    depth, seen = 0, set()
+    while (path := prerequisite_of(path)) and path not in seen:
+        seen.add(path)
+        depth += 1
+    return depth
+
+
+def site_rows(item):
+    """Round 11: a [site] lane request (one claim's receipt set: ref_key the claim, head the lane's set key) as the store
+    keeps it, ONE row per receipt file: ref_key <claim>:<receipt seq>, head the file's blob, filed at its receipt's time,
+    its own Receipt: line and its author's Submitted-by: line(s) (the publisher aggregates a turn's rows into one [site]
+    commit), and landing.unit, {path: blob} of the whole set (what the lane checked the file with: a prerequisite of the
+    same claim lands with it or before it, tools/writer_publish.py). In filing order, prerequisites first among files
+    filed in the same second (a new row's seq is its id: a statement then never ranks after its own proof)."""
+    claim, landing, receipts = item['ref_key'], dict(item.get('landing') or {}), item.get('receipts')
+    if not re.fullmatch(r'c[0-9]{1,64}', claim) or not landing or not isinstance(receipts, list):
+        raise ValueError('a site request needs its claim, landing and receipts')
+    lines = landing['message'].splitlines()
+    unit = {f['path']: f['blob'] for f in item['files']}
+    rows = []
+    for file in item['files']:
+        mine = [r for r in receipts if isinstance(r, dict) and r.get('path') == file['path']]
+        if (len(mine) != 1 or type(mine[0].get('seq')) is not int or not 0 <= mine[0]['seq'] < 10**18
+                or mine[0].get('blob', file['blob']) != file['blob']):
+            raise ValueError('every file of a site request needs its one receipt')
+        receipt = mine[0]
+        own = [line for line in lines if line.startswith('Receipt: ') and line.split(' ')[2:3] == [file['path']]]
+        if len(own) != 1:
+            raise ValueError('every file of a site request needs its Receipt: line')
+        author = own[0].split(' ')[3:4]
+        submitted = receipt.get('submitted')
+        if isinstance(submitted, str) and submitted.startswith('Submitted-by: ') and '\n' not in submitted:
+            by = [submitted]
+        else:
+            by = [line for line in lines if line.startswith('Submitted-by: ') and line.split(' ')[1:2] == author]
+        filed = file.get('filing_at', item['filing_at'])
+        message = f'[site] 1 files (claim {claim})\n\n' + ''.join(f'{line}\n' for line in own + by)
+        rows.append(dict(item, ref_key=f"{claim}:{receipt['seq']}", head=file['blob'], filing_at=filed,
+                         files=[dict(file, filing_at=filed)], receipts=[receipt],
+                         landing=dict(landing, message=message, claim=claim, unit=unit)))
+    rows.sort(key=lambda row: (filing_time(row['filing_at']), prerequisite_depth(row['files'][0]['path']),
+                               row['files'][0]['path']))
+    return rows
+
+
+def offer_site(item, shadow=False, limit=None):
+    """Round 11: a [site] lane request offered as its per-file rows, in one transaction (035 offer_site)."""
+    rows = site_rows(item)
+    wire = literal(json.dumps(rows, separators=(',', ':')))
+    status = store('SET synchronous_commit = on;\n'
+                   f"SELECT merger_handoff.offer_site({literal(item['ref_key'])}, {literal(item['head'])}, "
+                   f"{wire}::jsonb, {'NULL' if limit is None else limit}, {'true' if shadow else 'false'});")
     if status not in OFFER_STATES + (('shadow',) if shadow else ()):
         raise RuntimeError('invalid durable acknowledgement')
     return status
@@ -244,8 +321,11 @@ def lane_request(lane, ref_key, head, filing_at, request):
         raise ValueError('invalid landing request')
     seen = set()
     for item in files:
-        # filing_at (optional): this file's own filing time; the store orders its path by it (else by the row's).
+        # filing_at (optional, [site] only): this file's own filing time (its receipt's). Round 11: a [site] request is
+        # stored as one row per file (site_rows), and a [pr]/[batch] row has one filing time for all of its files (the
+        # store refuses another), so every row has one rank on all of its paths.
         if (not isinstance(item, dict) or set(item) - {'filing_at'} != {'path', 'blob', 'mode'}
+                or 'filing_at' in item and lane != 'site'
                 or not isinstance(item['path'], str) or not PATH.fullmatch(item['path'])
                 or not isinstance(item['blob'], str) or not OID.fullmatch(item['blob'])
                 or item['mode'] not in ('new', 'replace')
@@ -308,6 +388,9 @@ def landing_fields(lane, ref_key, request):
 
 # "returned <reason>", or "returned <reason> <path>" when the reason is about one file of the row (035 return_lane).
 RETURNED = re.compile(r"returned [a-z][a-z0-9-]{0,39}(?: (?:proofs|statements|reductions)/[A-Za-z0-9_.'-]+\.lean)?")
+# A [site] set (round 11): every commit one of its rows landed in, in landing order.
+MERGED = re.compile(r'merged [0-9a-f]{40}(?: [0-9a-f]{40}){0,999}')
+MERGED_ONE = re.compile(r'merged [0-9a-f]{40}')
 
 
 def wait(lane, ref_key, head, timeout):
@@ -322,7 +405,7 @@ def wait(lane, ref_key, head, timeout):
                 answer = store(query)
             except RuntimeError:
                 answer = ''  # Reconnect on the next poll.
-            if re.fullmatch(r'merged [0-9a-f]{40}', answer) or RETURNED.fullmatch(answer):
+            if (MERGED if lane == 'site' else MERGED_ONE).fullmatch(answer) or RETURNED.fullmatch(answer):
                 return answer
             if answer not in ('', 'pending'):
                 raise RuntimeError('invalid durable outcome')
@@ -334,7 +417,8 @@ def wait(lane, ref_key, head, timeout):
 
 def settle(lane, ref_key, head):
     """A batch or site lane has credited and reported its landed row: settle the store's credit for that one row."""
-    if lane not in ('batch', 'site') or not REF_KEY.fullmatch(ref_key) or not OID.fullmatch(head):
+    # (round 11: a [site] row is one receipt file now, and the lane settles by file: settle-items)
+    if lane != 'batch' or not REF_KEY.fullmatch(ref_key) or not OID.fullmatch(head):
         raise ValueError('invalid settle')
     token = uuid.uuid4()
     answer = store('SET synchronous_commit = on;\n'
@@ -401,17 +485,6 @@ def publisher_landings(commits):
                 if found.get(commit) != 'confirmed':
                     found[commit] = state
     return '035', found
-
-
-def release_held(lane, ref_key):
-    """Round 10: give up the places a lane's split rows of this key still hold (035 release_held): the lane will never
-    offer those files again (an operator's call too). Answers how many files were released."""
-    if lane not in ('batch', 'site') or not REF_KEY.fullmatch(ref_key):
-        raise ValueError('invalid lane identity')
-    answer = store(f'SELECT merger_handoff.release_held({literal(lane)}, {literal(ref_key)});')
-    if not re.fullmatch(r'[0-9]{1,9}', answer):
-        raise RuntimeError('invalid durable answer')
-    return int(answer)
 
 
 def review_state(pr, head, path=None):
@@ -559,7 +632,8 @@ def main(args):
         shadow = arguments[-1:] == ['--shadow']
         lane, ref_key, head, filing_at, request_file = arguments[:-1] if shadow else arguments
         request = json.loads(Path(request_file).read_text(encoding='utf-8'))
-        print(offer(lane_request(lane, ref_key, head, filing_at, request), shadow=shadow))
+        item = lane_request(lane, ref_key, head, filing_at, request)
+        print(offer(item, shadow=shadow))
         return
     if action == 'settle':
         lane, ref_key, head = arguments
@@ -585,10 +659,6 @@ def main(args):
         print(f'store {version}')
         for commit in sorted(found):
             print(commit, found[commit])
-        return
-    if action == 'release-held':
-        lane, ref_key = arguments
-        print(release_held(lane, ref_key))
         return
     if action == 'wait':
         lane, ref_key, head, timeout = arguments

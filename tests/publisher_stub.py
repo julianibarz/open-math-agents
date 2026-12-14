@@ -16,7 +16,7 @@ State in the directory $PUB:
                    switchoff <answer> .github/publisher-lanes turned off on main first (a commit of its own), then <answer>
                    order              same-path order across lanes by filing time: rows (this one and others.json) filed
                                       earlier for one of its paths land first, and this row is returned; else it lands
-                   anything else      printed as it is (merged <sha>, returned <reason>, timeout, garbage)
+                   anything else      printed as it is (merged <sha> [<sha> ...], returned <reason>, timeout, garbage)
   no_journal     (a file) a landing is NOT named in the publisher's journal (refs/heads/merger-writer-receipts)
   the store's record of landings (035 publisher_landings, round 6): every [batch]/[site] commit the stub landed
   (published.log) or answered "merged <commit>" for is confirmed, unless listed in unconfirmed (one commit per line:
@@ -138,7 +138,12 @@ def main():
             item = writer_admission.lane_request(lane, key, head, at, json.loads(json.dumps(r)))
         except ValueError as e:
             sys.exit(f"publisher stub: the real offer-lane refuses this request ({e})")
-        problem = writer_publish.lane_problem(dict(item, id=1))
+        # (round 11: a [site] request is stored as one row per receipt file, writer_admission.site_rows)
+        try:
+            stored = writer_admission.site_rows(item) if lane == "site" else [item]
+        except ValueError as e:
+            sys.exit(f"publisher stub: the real offer-lane refuses this request ({e})")
+        problem = next(filter(None, (writer_publish.lane_problem(dict(row, id=1)) for row in stored)), None)
         if problem:
             sys.exit(f"publisher stub: the real publisher would return this row ({problem})")
         r.update(lane=lane, key=key, head=head, at=at, key_claim=key)
@@ -201,7 +206,8 @@ def main():
             if ans == "publish":   # (a row still queued lands after the switch went off: the publisher's all the same)
                 print("merged " + publish(row)); return
         if ans.startswith("returned"): mark_returned(lane, key, head)
-        if ans.startswith("merged "): append("answered.log", ans.split()[1])
+        if ans.startswith("merged "):   # (a [site] set: every commit that landed one of its files)
+            for c in ans.split()[1:]: append("answered.log", c)
         if not ans:   # (the real wait blocks up to its timeout: a second here)
             import time; time.sleep(min(float(_t), 1.0))
         print(ans or "timeout")

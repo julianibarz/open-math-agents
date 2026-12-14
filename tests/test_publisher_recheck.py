@@ -480,22 +480,6 @@ class LaneRecheck(fixture.PublisherTest):
         self.assertEqual(sql('SELECT admit_until IS NULL FROM merger_handoff.publisher'), 't')
         self.assertEqual(offer_closed(self), 'closed')
 
-    def test_the_drain_releases_the_places_split_rows_hold(self):
-        # Round 10: a split row's places never end by time; with the sole publisher's control off the lanes push
-        # themselves, and a hold left would keep a later review of its path 'blocked' (review_state) for ever.
-        publisher = self.start()
-        x, y = 'statements/dx2.lean', 'statements/dy2.lean'
-        text = 'theorem d : True := trivial\n'
-        self.offer_site('c97', {x: text, y: text}, seq=97, times={x: '2026-12-13T10:00:00Z', y: '2026-12-13T10:30:00Z'})
-        self.offer_site('c98', {x: text, y: text}, seq=99, times={x: '2026-12-13T10:10:00Z', y: '2026-12-13T10:20:00Z'})
-        before, after = self.turn(publisher)
-        self.assertEqual((after, sql('SELECT count(*) FROM merger_handoff.review_file WHERE held')), (before, '4'))
-        (self.root / 'base/.github/merger-publisher').unlink()
-        publisher.step()
-        self.assertEqual(sql('SELECT count(*) FROM merger_handoff.review_file WHERE held'), '0')
-        self.assertEqual(sql(f"SELECT merger_handoff.review_state('batch', '99', '{'9' * 40}', '{x}', "
-                             "'2026-12-13T11:00:00Z')"), 'ordinary')
-
     def test_switch_off_keeps_ordinary_writers_out_until_the_attempt_is_resolved_and_drained(self):
         # Round 4: the cut-over barrier. With the switch off the ordinary writers no longer stand aside, so while a
         # staged attempt is unresolved, and until drain() has given every row back, writer-block-main holds them; the
@@ -540,14 +524,6 @@ class LaneRecheck(fixture.PublisherTest):
         self.start()
         head = self.offer_batch(93, {'proofs/r93.lean': PROOF})
         key = self.offer_site('c93', {'statements/r93s.lean': 'theorem s : True := trivial\n'}, seq=93)
-        # (round 10: a crossed pair split by a sole publisher that then stopped: its holds are released by this writer)
-        x, y = 'statements/hx.lean', 'statements/hy.lean'
-        text = 'theorem h : True := trivial\n'
-        self.offer_site('c94', {x: text, y: text}, seq=94, times={x: '2026-12-13T10:00:00Z', y: '2026-12-13T10:30:00Z'})
-        self.offer_site('c95', {x: text, y: text}, seq=96, times={x: '2026-12-13T10:10:00Z', y: '2026-12-13T10:20:00Z'})
-        self.assertEqual(sql('SELECT count(*) FROM merger_handoff.split_crossed(600)'), '2')
-        self.assertEqual(sql('SELECT count(*) FROM merger_handoff.review_file WHERE held'), '4')
-        writer.HOLDS_RELEASED = False
         (self.root / 'base/.github/merger-publisher').unlink()
         legacy = writer.Publisher(self.root, self.order, self.private, self.github, self.deadline,
                                   self.root / 'main.lock', self.reader, lambda: True,
@@ -555,7 +531,6 @@ class LaneRecheck(fixture.PublisherTest):
         legacy.tick()
         self.assertEqual(self.outcome('batch', '93', head), 'returned publisher-off')
         self.assertEqual(self.outcome('site', 'c93', key), 'returned publisher-off')
-        self.assertEqual(sql('SELECT count(*) FROM merger_handoff.review_file WHERE held'), '0')
         # (the control on again: a writer process still running at the switch leaves them to the sole publisher)
         self.assertEqual(sql(f'SELECT merger_handoff.admission(to_timestamp({self.deadline}), true)'), 't')
         head = self.offer_batch(94, {'proofs/r94.lean': PROOF})
@@ -578,50 +553,40 @@ class LaneRecheck(fixture.PublisherTest):
             self.assertEqual(body[-1], writer.PUBLISHED_BY, body)
             self.assertEqual(body.count(writer.PUBLISHED_BY), 1, body)
 
-    def test_rows_whose_per_file_filing_orders_cross_land_each_file_in_its_paths_order(self):
-        # Round 8, round 10: a [site] row S {x 10:00, y 10:30} and a [batch] row B {x, y 10:10}. On x S is first, on y B
-        # is. ce646f5 published S whole as the head row: S's y landed ahead of B's earlier y. Round 8 split both rows;
-        # round 10 splits only S (a [batch] row has one place on all its paths: every cycle holds a [site] row), so B's
-        # file is never given back: S gives back y, its x lands, B then lands whatever of it is still first (its x is
-        # behind S's on main: path-on-main x, the lane offers y), and S's y, offered again under a later claim with its
-        # own receipt and filing time, is behind B's y on main.
+    def test_rows_whose_filing_orders_crossed_land_each_file_in_its_paths_order(self):
+        # Round 11: a [site] claim S {x 10:00, y 10:30} and a [batch] row B {x, y 10:10}. Rounds 8-10 split S (its y given
+        # back and held until its lane offered it again). Now each of S's receipts is a row of its own: S's x lands
+        # first; B (one rank on both paths) is then path-on-main on x and goes back whole; S's y is then the earliest
+        # undecided filing of y and lands; B's rest, offered again, is path-on-main on y. Nothing is split or held, and
+        # no lane has to answer for anything to move. (A row that goes back for a file of its own loses its places
+        # until its lane offers it again, as any returned row always has: PB-INT-CHANGES round 11.)
         publisher = self.start()
         x, y = 'statements/cx.lean', 'statements/cy.lean'
         text = 'theorem c : True := trivial\n'
         times = {x: '2026-12-13T10:00:00Z', y: '2026-12-13T10:30:00Z'}
         key = self.offer_site('c71', {x: text, y: text}, at='2026-12-13T10:00:00Z', seq=71, times=times)
         head = self.offer_batch(72, {x: text + '-- b\n', y: text + '-- b\n'}, at='2026-12-13T10:10:00Z')
-        before, after = self.turn(publisher)
-        self.assertEqual(after, before)   # (nothing is free to land whole)
-        self.assertEqual(self.outcome('site', 'c71', key), f'returned crossed {y}')
-        self.assertEqual(self.outcome('batch', '72', head), 'pending')
-        # (the [site] claim offers x again; its y keeps its place in the site's queue, and in the store)
-        key = self.offer_site('c71', {x: text}, at='2026-12-13T10:00:00Z', seq=71, times={x: times[x]})
-        publisher.not_before = 0
-        before, after = self.turn(publisher)
-        self.assertNotEqual(after, before)
-        self.assertEqual(self.outcome('site', 'c71', key)[:7], 'merged ')
-        self.assertEqual(writer.git(self.private, 'show', f'{after}:{x}').strip(), text.strip())
+        before, first = self.turn(publisher)
+        self.assertNotEqual(first, before)
+        self.assertEqual(writer.git(self.private, 'show', f'{first}:{x}').strip(), text.strip())
+        self.assertEqual(writer.git(self.private, 'ls-tree', '--name-only', first, '--', y), '')
+        self.assertEqual((self.outcome('site', 'c71', key), self.outcome('batch', '72', head)), ('pending', 'pending'))
         self.git('fetch', '-q', 'origin', writer.MAIN)
         publisher.not_before = 0
-        self.turn(publisher)
+        before, second = self.turn(publisher)
         self.assertEqual(self.outcome('batch', '72', head), f'returned path-on-main {x}')
+        self.assertEqual(self.outcome('site', 'c71', key), f'merged {first} {second}')
+        self.assertEqual(writer.git(self.private, 'show', f'{second}:{y}').strip(), text.strip())
+        self.git('fetch', '-q', 'origin', writer.MAIN)
         head = self.offer_batch(72, {y: text + '-- b\n'}, at='2026-12-13T10:10:00Z')
         publisher.not_before = 0
-        before, after = self.turn(publisher)
-        self.assertEqual(self.outcome('batch', '72', head)[:7], 'merged ')
-        self.assertEqual(writer.git(self.private, 'show', f'{after}:{y}').strip(), (text + '-- b\n').strip())
-        self.git('fetch', '-q', 'origin', writer.MAIN)
-        late = self.offer_site('c73', {y: text}, at=times[y], seq=72, times={y: times[y]})
-        self.assertEqual(sql('SELECT count(*) FROM merger_handoff.review_file WHERE held'), '0')   # (taken over)
-        publisher.not_before = 0
         self.turn(publisher)
-        self.assertEqual(self.outcome('site', 'c73', late), f'returned path-on-main {y}')
+        self.assertEqual(self.outcome('batch', '72', head), f'returned path-on-main {y}')
+        self.assertEqual(sql("SELECT count(*) FROM merger_handoff.review WHERE disposition IS NULL"), '0')
 
-    def test_a_crossed_pair_is_split_beside_rows_that_land(self):
-        # Round 8 (Neon): a crossed pair is split whatever is ahead of it elsewhere (round 7 broke a cycle only at the
-        # global head row, so it starved while an earlier row waited): an earlier [batch] row on another path lands in
-        # the same turn as the pair's files are returned.
+    def test_a_former_crossed_pair_lands_beside_rows_that_land(self):
+        # Round 11: A {x 10:00, y 10:30} and B {x 10:10, y 10:20} (two [site] claims whose orders crossed): A's x and B's
+        # y land at once, beside an earlier unrelated row; A's y and B's x then go back, path-on-main.
         publisher = self.start()
         x, y = 'statements/dx.lean', 'statements/dy.lean'
         text = 'theorem d : True := trivial\n'
@@ -631,74 +596,92 @@ class LaneRecheck(fixture.PublisherTest):
         b = self.offer_site('c82', {x: text + '-- b\n', y: text + '-- b\n'}, at='2026-12-13T10:10:00Z', seq=91,
                             times={x: '2026-12-13T10:10:00Z', y: '2026-12-13T10:20:00Z'})
         before, after = self.turn(publisher)
-        self.assertNotEqual(after, before)
         self.assertEqual(self.outcome('batch', '80', early)[:7], 'merged ')
-        self.assertEqual(self.outcome('site', 'c81', a), f'returned crossed {y}')
-        self.assertEqual(self.outcome('site', 'c82', b), f'returned crossed {x}')
-
-    def test_a_split_row_keeps_its_paths_until_its_lane_offers_again(self):
-        # Round 9 (both reviewers): the lanes offer the rest of a split row asynchronously. 155b1e0 returned the split rows
-        # outright, so a later filing C {x 10:40} landed x before S offered its earlier x again. Round 10 (Codex P2): a
-        # hold no longer ends by time either (1100477 returned the row whole after 900 s and the later filing D took the
-        # path): past split_until S is only marked split-expired, every file of it still holds its place, and a later
-        # filing waits until S's own receipt is offered again (here under a later claim) and decided first.
-        publisher = self.start()
-        x, y = 'statements/ex.lean', 'statements/ey.lean'
-        text = 'theorem e : True := trivial\n'
-        times = {x: '2026-12-13T10:00:00Z', y: '2026-12-13T10:30:00Z'}
-        key = self.offer_site('c75', {x: text, y: text}, at=times[x], seq=75, times=times)
-        head = self.offer_batch(76, {x: text + '-- b\n', y: text + '-- b\n'}, at='2026-12-13T10:10:00Z')
-        before, after = self.turn(publisher)
-        self.assertEqual(after, before)
-        self.assertEqual(self.outcome('site', 'c75', key), f'returned crossed {y}')
-        self.assertEqual(self.outcome('batch', '76', head), 'pending')
-        # C, a later filing of x, is offered while S's lane is still planning: not selected, in this turn or later
-        late = self.offer_batch(77, {x: text + '-- c\n'}, at='2026-12-13T10:40:00Z')
-        self.assertEqual(sql('SELECT count(*) FROM merger_handoff.eligible()'), '0')
-        publisher.not_before = 0
-        before, after = self.turn(publisher)
-        self.assertEqual(after, before)
-        self.assertEqual(self.outcome('batch', '77', late), 'pending')
-        # S's lane never answers in time (its run ended): past split_until S is marked split-expired, and still holds x
-        # and y. Neither B nor C lands.
-        sql("UPDATE merger_handoff.review SET split_until = clock_timestamp() - interval '1 second' "
-            "WHERE lane = 'site' AND ref_key = 'c75'")
-        publisher.not_before = 0
-        before, after = self.turn(publisher)
-        self.assertEqual(after, before)
-        self.assertEqual(self.outcome('site', 'c75', key), 'returned split-expired')
-        self.assertEqual((self.outcome('batch', '76', head), self.outcome('batch', '77', late)), ('pending', 'pending'))
-        # A later claim offers S's receipts again (same receipts, same filing times): S's x takes over and lands first.
-        again = self.offer_site('c78', {x: text}, at=times[x], seq=75, times={x: times[x]})
-        publisher.not_before = 0
-        before, after = self.turn(publisher)
-        self.assertNotEqual(after, before)
-        self.assertEqual(self.outcome('site', 'c78', again)[:7], 'merged ')
         self.assertEqual(writer.git(self.private, 'show', f'{after}:{x}').strip(), text.strip())
+        self.assertEqual(writer.git(self.private, 'show', f'{after}:{y}').strip(), (text + '-- b\n').strip())
+        self.assertEqual(writer.git(self.private, 'log', '-1', '--format=%s', after), '[site] 2 files (claims c81 c82)')
         self.git('fetch', '-q', 'origin', writer.MAIN)
         publisher.not_before = 0
         self.turn(publisher)
-        self.assertEqual(self.outcome('batch', '77', late), f'returned path-on-main {x}')
-        self.assertEqual(self.outcome('batch', '76', head), f'returned path-on-main {x}')
-        self.assertEqual(writer.git(self.private, 'show', f'{self.remote_main()}:{x}').strip(), text.strip())
-        # B offers its y (10:10), ahead of S's held y (10:30): it lands. A later filing D {y 10:50} waits behind S's y
-        # until S's y receipt is offered again (path-on-main then, behind B's), and is decided after it.
-        head = self.offer_batch(76, {y: text + '-- b\n'}, at='2026-12-13T10:10:00Z')
-        publisher.not_before = 0
-        before, after = self.turn(publisher)
-        self.assertEqual(self.outcome('batch', '76', head)[:7], 'merged ')
+        self.assertEqual(self.outcome('site', 'c81', a), f'merged {after}')
+        self.assertEqual(self.outcome('site', 'c82', b), f'merged {after}')
+        self.assertEqual(sql("SELECT string_agg(ref_key || ' ' || returned_reason, ',' ORDER BY ref_key) "
+                             "FROM merger_handoff.review WHERE disposition = 'retry'"),
+                         f'c81:82 path-on-main {y},c82:91 path-on-main {x}')
+
+    def test_nothing_waits_for_a_file_its_lane_never_offers_again(self):
+        # Round 11 (both reviewers, blocker 1): a split row's hold ended only when its lane offered that filing again, so
+        # a given-back file the site then rejected or dropped (already on main, not shorter, a week waited, filed early,
+        # an unmerged prerequisite, a purge; a batch PR closed while split) held its path, and every row on it, for ever.
+        # Now nothing is held: S {x 10:00, y 10:30}, B {x, y 10:10} whose pull request is then closed, and C {y, w 10:40}.
+        # S's x lands; B goes back (path-on-main x) and is never offered again; S's y goes back (its statement changed
+        # on main since the check) and the site drops it; C lands y and w.
+        publisher = self.start()
+        statement = 'import Mathlib\nnamespace OMA.S_x\ntheorem main : True := trivial\nend OMA.S_x\n'
+        x, y, w = 'statements/fx.lean', 'proofs/fy.lean', 'proofs/fw.lean'
+        base = self.advance_main({'statements/fy.lean': statement})
+        text = 'theorem f : True := trivial\n'
+        key = self.offer_site('c85', {x: text, y: PROOF}, base=base, at='2026-12-13T10:00:00Z', seq=85,
+                              times={x: '2026-12-13T10:00:00Z', y: '2026-12-13T10:30:00Z'})
+        head = self.offer_batch(86, {x: text + '-- b\n', y: PROOF + '-- b\n'}, base=base, at='2026-12-13T10:10:00Z')
+        moved = self.advance_main({'statements/fy.lean': statement + '-- changed\n'})
+        late = self.offer_batch(87, {y: PROOF + '-- c\n', w: PROOF}, base=moved, at='2026-12-13T10:40:00Z')
+        publisher.observe()
+        outcomes = []
+        for _ in range(4):
+            publisher.not_before = 0
+            self.turn(publisher)
+            self.git('fetch', '-q', 'origin', writer.MAIN)
+            outcomes.append((self.outcome('site', 'c85', key)[:6], self.outcome('batch', '86', head),
+                             self.outcome('batch', '87', late)[:6]))
+            if outcomes[-1][2] == 'merged':
+                break
+        self.assertEqual(outcomes[0], ('pendin', 'pending', 'pendin'))   # (S's x landed; S's y waits behind B)
+        self.assertEqual(outcomes[-1][1:], (f'returned path-on-main {x}', 'merged'))
+        self.assertEqual(sql("SELECT returned_reason FROM merger_handoff.review WHERE ref_key = 'c85:86'"),
+                         f'prerequisite-changed {y}')
+        main = self.remote_main()
+        self.assertEqual(writer.git(self.private, 'show', f'{main}:{y}').strip(), (PROOF + '-- c\n').strip())
+        self.assertEqual(writer.git(self.private, 'show', f'{main}:{x}').strip(), text.strip())
+        self.assertEqual(sql("SELECT count(*) FROM merger_handoff.review WHERE disposition IS NULL"), '0')
+
+    def test_a_claims_statement_and_proof_land_together_or_the_statement_first(self):
+        # Round 11: a claim's statement and its proof are two rows. The proof is first on its path while the statement
+        # waits behind an earlier filing of its own path (B, filed at 09:00): the proof is deferred, never landed
+        # without its statement nor returned. B's pull request is closed before the push: both of the claim's rows land
+        # together, in one commit.
+        publisher = self.start()
+        statement = 'import Mathlib\nnamespace OMA.S_x\ntheorem main : True := trivial\nend OMA.S_x\n'
+        s, p = 'statements/g7.lean', 'proofs/g7.lean'
+        early = self.offer_batch(88, {s: statement + '-- b\n'}, at='2026-12-13T09:00:00Z')
+        key = self.offer_site('c89', {s: statement, p: PROOF}, at='2026-12-13T10:00:00Z', seq=89)
+        self.closed.add(88)
+        deferred = []
+        real = publisher.same_claim_order
+
+        def watch(site, limit):
+            kept = real(site, limit)
+            deferred.append(sorted(row['ref_key'] for row in site if row not in kept))
+            return kept
+
+        with patch.object(publisher, 'same_claim_order', watch):
+            before, after = self.turn(publisher)
+        self.assertEqual(deferred[0], ['c89:90'])   # (the proof, while its statement waits behind B)
+        self.assertEqual(self.outcome('batch', '88', early), 'returned pr-changed')
+        self.assertEqual(self.outcome('site', 'c89', key), f'merged {after}')
+        self.assertEqual(writer.git(self.private, 'diff-tree', '-r', '--name-only', f'{after}^', after).split(), [p, s])
+        # The statement goes back (its path is on main now): the proof goes back with it, never alone.
         self.git('fetch', '-q', 'origin', writer.MAIN)
-        d = self.offer_batch(79, {y: text + '-- d\n'}, at='2026-12-13T10:50:00Z')
+        main = self.advance_main({'statements/g8.lean': statement})
+        key = self.offer_site('c90', {'statements/g8.lean': statement + '-- c\n', 'proofs/g8.lean': PROOF},
+                              base=after, at='2026-12-13T10:00:00Z', seq=93)
+        publisher.observe()
         publisher.not_before = 0
         self.turn(publisher)
-        self.assertEqual(self.outcome('batch', '79', d), 'pending')
-        back = self.offer_site('c80', {y: text}, at=times[y], seq=76, times={y: times[y]})
-        publisher.not_before = 0
-        self.turn(publisher)
-        self.assertEqual(self.outcome('site', 'c80', back), f'returned path-on-main {y}')
-        publisher.not_before = 0
-        self.turn(publisher)
-        self.assertEqual(self.outcome('batch', '79', d), f'returned path-on-main {y}')
+        self.assertEqual(self.outcome('site', 'c90', key), 'returned path-on-main statements/g8.lean')
+        self.assertEqual(sql("SELECT returned_reason FROM merger_handoff.review WHERE ref_key = 'c90:94'"),
+                         'prerequisite-dropped proofs/g8.lean')
+        self.assertEqual(main, self.remote_main())
 
     def test_a_push_whose_confirm_is_lost_keeps_the_barrier_up_and_the_store_names_its_landings(self):
         # Round 6. (1) _publish_chain raises the ordinary writers' barrier (writer-block-main) before its stage and lifts
@@ -823,6 +806,8 @@ class LaneRecheck(fixture.PublisherTest):
         # Round 9: a tag staged by a lane that died before its offer is named by no row. Once the lanes' switch was off
         # and no [site] row was left in the store, 155b1e0's gate never read the tags again: it stayed for ever.
         publisher = self.start()
+        # (round 11: the idle sweep runs where staging was ever used; here an earlier process saw the lanes' switch on)
+        (self.root / writer.STAGING_MARKER).touch()
         old = 'refs/tags/oma-lane/site/c20261101000000123/0123456789ab'
         new = f"refs/tags/oma-lane/site/c{time.strftime('%Y%m%d%H%M%S', time.gmtime())}123/0123456789ab"
         for tag in (old, new):
@@ -849,6 +834,46 @@ class LaneRecheck(fixture.PublisherTest):
         publisher.staging_swept, publisher.staging_idle = 0, time.time() - writer.STAGING_IDLE_SWEEP
         publisher.sweep_staging()
         self.assertEqual(writer.git(self.root, 'ls-remote', self.remote.as_uri(), new), '')
+
+
+    def test_the_staging_sweep_makes_no_remote_call_where_the_lanes_were_never_used(self):
+        # Round 11 (Codex P2, blocker 3): staging_idle starts at 0, so round 10's first sweep of every process, and one
+        # every hour, ran a staging-tag ls-remote whatever the gate, with PB4 never enabled. Now the idle sweep needs
+        # durable evidence of staging: the marker (the lanes' switch or lane rows seen by some process) or a [site] row
+        # the store has ever held. None here: no remote call at the start, nor hours later.
+        publisher = self.start()
+        calls = []
+        real = writer.git
+
+        def counting(repo, *args, **kwargs):
+            if 'ls-remote' in args:
+                calls.append(args)
+            return real(repo, *args, **kwargs)
+
+        with patch.object(writer, 'git', counting):
+            publisher.sweep_staging()
+            publisher.staging_swept, publisher.staging_idle = 0, time.time() - 2 * writer.STAGING_IDLE_SWEEP
+            publisher.sweep_staging()
+            self.assertEqual(calls, [])
+            self.assertFalse((self.root / writer.STAGING_MARKER).exists())
+            # A [site] row decided long ago is evidence enough: the idle sweep reads the tags again (once per hour).
+            self.offer_site('c96', {'proofs/r96.lean': PROOF}, seq=96)
+            sql("UPDATE merger_handoff.review SET disposition = 'retry'")
+            sql("UPDATE merger_handoff.review SET decided_at = now() - interval '30 days'")
+            calls.clear()   # (the fixture's own ls-remote of main)
+            publisher.staging_swept = 0
+            publisher.sweep_staging()
+            self.assertEqual(len(calls), 1)
+            publisher.staging_swept = 0
+            publisher.sweep_staging()
+            self.assertEqual(len(calls), 1)
+            # The lanes' switch seen on: swept, and the marker kept for later processes.
+            sql('TRUNCATE merger_handoff.review RESTART IDENTITY CASCADE')
+            (self.root / 'base/.github/publisher-lanes').write_text(f'use {self.deadline}\n')
+            publisher.staging_swept = 0
+            publisher.sweep_staging()
+            self.assertEqual(len(calls), 2)
+            self.assertTrue((self.root / writer.STAGING_MARKER).exists())
 
 
 def offer_closed(test):

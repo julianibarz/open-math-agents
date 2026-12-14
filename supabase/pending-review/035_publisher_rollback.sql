@@ -256,6 +256,9 @@ drop function if exists merger_handoff.release_held(text, text);
 drop function if exists merger_handoff.reserves(merger_handoff.review, text);
 drop function if exists merger_handoff.path_order();
 drop function if exists merger_handoff.finalize_lane_items(text, merger_handoff.oid, text[]);
+-- (round 11: a [site] set's rows and its link; rounds 9-10's split functions above are dropped for an older 035)
+drop function if exists merger_handoff.offer_site(text, merger_handoff.oid, jsonb, integer, boolean);
+drop table if exists merger_handoff.site_offer;
 drop table if exists merger_handoff.schema_version;
 drop function if exists merger_handoff.has_older(bigint);
 drop table if exists merger_handoff.review_file;

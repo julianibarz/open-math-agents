@@ -31,6 +31,21 @@ def oid(n):
     return f'{n:040x}'
 
 
+def site_request(claim, files, base, seqs=None):
+    """A [site] lane request as tools/site_batch.sh writes it: files are (path, blob[, filing time]), one receipt each
+    (seq 1, 2, ... unless given), the claim's Receipt:/Submitted-by: lines and its staging tag."""
+    receipts, lines, items = [], [], []
+    for n, (path, blob, *filed) in enumerate(files):
+        seq = seqs[n] if seqs else n + 1
+        receipts.append(dict(seq=seq, path=path, handle='h', entry='', blob=blob, claim=claim,
+                             submitted='Submitted-by: h (agent: a; model: m)'))
+        lines.append(f'Receipt: {seq} {path} h')
+        items.append(dict(path=path, blob=blob, mode='new', **({'filing_at': filed[0]} if filed else {})))
+    message = f'[site] {len(files)} files (claim {claim})\n\n' + ''.join(f'{line}\n' for line in lines)
+    return dict(files=items, receipts=receipts, checked_base=base, commit=oid(0xfeed), message=message + 'Submitted-by: h (agent: a; model: m)\n',
+                claim=claim, objects_ref=f'refs/tags/oma-lane/site/{claim}/{"0" * 12}')
+
+
 class Fixture(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(['git', '-C', self.repo, *args], text=True).strip()
@@ -277,7 +292,7 @@ class PublisherStoreTest(Fixture):
     @staticmethod
     def reset():
         sql("""TRUNCATE merger_handoff.review_file, merger_handoff.credit, merger_handoff.attempt,
-                        merger_handoff.review RESTART IDENTITY;
+                        merger_handoff.review RESTART IDENTITY CASCADE;
                UPDATE merger_handoff.publisher SET attempted_at = NULL, settled_at = NULL, admit_until = NULL;
                DELETE FROM merger_handoff.publisher_limits;
                INSERT INTO merger_handoff.publisher_limits DEFAULT VALUES;""")
@@ -312,6 +327,16 @@ class PublisherStoreTest(Fixture):
         return json.loads(sql(f"SELECT row_to_json(r) FROM merger_handoff.review r "
                               f"WHERE lane = '{lane}' AND ref_key = '{key}';"))
 
+    def site(self, claim, key, at, files, seqs=None, shadow=False, limit=None):
+        """A [site] lane offer (writer_admission.offer: one row per receipt file, round 11)."""
+        return offer(lane_request('site', claim, key, at, site_request(claim, files, self.base, seqs)), limit, shadow)
+
+    def site_ids(self, claim):
+        """{path: row id} of a claim's [site] rows (the latest row of each path)."""
+        return {path: int(item) for path, item in (line.split('|') for line in sql(
+            "SELECT f.path, r.id FROM merger_handoff.review r JOIN merger_handoff.review_file f ON f.review_id = r.id "
+            f"WHERE r.lane = 'site' AND r.landing->>'claim' = '{claim}' ORDER BY r.id;").splitlines())}
+
     def test_lane_filing_order_across_lanes(self):
         self.open_admission()
         request = dict(self.request(), filing_at=filing_time('2026-12-13T10:05:00Z'))
@@ -320,25 +345,30 @@ class PublisherStoreTest(Fixture):
         self.assertEqual((pr_row['lane'], pr_row['parents'], pr_row['files']),
                          ('pr', [self.head], [dict(path=self.path, blob=request['blob'], mode='new')]))
         # A site claim filed earlier on the same path goes first, whatever lane.
-        site = self.lane_file('site.json', files=[dict(path=self.path, blob=oid(0x51), mode='new'),
-                                                  dict(path='statements/other.lean', blob=oid(0x52), mode='new')],
-                              receipts=[dict(seq=7, handle='h')], checked_base=self.base)
-        self.assertEqual(self.cli('offer-lane', 'site', 'claim-7', oid(0x50), '2026-12-13T10:00:00Z', site),
+        site = self.lane_file('site.json', **site_request('c7', [(self.path, oid(0x51)),
+                                                                ('statements/other.lean', oid(0x52))],
+                                                          self.base, seqs=[7, 8]))
+        self.assertEqual(self.cli('offer-lane', 'site', 'c7', oid(0x50), '2026-12-13T10:00:00Z', site),
                          'acknowledged')
-        self.assertEqual(self.cli('offer-lane', 'site', 'claim-7', oid(0x50), '2026-12-13T10:00:00Z', site),
+        self.assertEqual(self.cli('offer-lane', 'site', 'c7', oid(0x50), '2026-12-13T10:00:00Z', site),
                          'acknowledged')
         # Unique key (lane, ref_key, head): the same key in another lane is another row.
         batch = self.lane_file('batch.json', files=[dict(path='proofs/batch.lean', blob=oid(0x61), mode='new')],
                                parents=[oid(0x60)], checked_base=self.base)
         self.assertEqual(self.cli('offer-lane', 'batch', '19', self.head, '2026-12-13T10:10:00Z', batch),
                          'acknowledged')
-        site_row = self.stored('site', 'claim-7')
+        # Round 11: one row per receipt file (ref_key <claim>:<seq>, head its blob), the statement first.
+        site_row, other_row = self.stored('site', 'c7:7'), self.stored('site', 'c7:8')
         batch_row = self.stored('batch', '19')
         self.assertIsNone(site_row['pr'])
-        self.assertEqual(site_row['receipts'], [dict(seq=7, handle='h')])
+        self.assertEqual((site_row['head'], [r['seq'] for r in site_row['receipts']]), (oid(0x51), [7]))
+        self.assertEqual(site_row['landing']['message'], '[site] 1 files (claim c7)\n\nReceipt: 7 proofs/exact.lean h\n'
+                         'Submitted-by: h (agent: a; model: m)\n')
+        self.assertEqual(site_row['landing']['unit'], {self.path: oid(0x51), 'statements/other.lean': oid(0x52)})
         self.assertEqual(sql(f"SELECT string_agg(path, ',' ORDER BY path) FROM merger_handoff.review_file "
-                             f"WHERE review_id = {site_row['id']};"), f'{self.path},statements/other.lean')
-        self.assertEqual(self.pending_ids(), [site_row['id'], batch_row['id']])
+                             f"WHERE review_id = {site_row['id']};"), self.path)
+        self.assertLess(other_row['id'], site_row['id'])
+        self.assertEqual(self.pending_ids(), [other_row['id'], site_row['id'], batch_row['id']])
         self.assertEqual(review_state(19, self.head, self.path), 'pending')
         self.assertEqual(review_state(30, oid(0x30), self.path), 'blocked')
         five = "SELECT merger_handoff.review_state('pr', '31', '{}', '{}', '{}');"
@@ -347,31 +377,29 @@ class PublisherStoreTest(Fixture):
         self.assertEqual(sql(five.format(oid(0x31), 'proofs/free.lean', '2026-12-13T10:01:00Z')), 'ordinary')
         # stage() refuses a member with an older undecided same-path row in another lane.
         self.assertEqual(self.stage((pr_row['id'], self.head, oid(0x70))), 'f')
-        self.assertEqual(self.cli('wait', 'site', 'claim-7', oid(0x50), '0'), 'timeout')
-        self.assertEqual(self.stage((site_row['id'], oid(0x50), oid(0x71)),
+        self.assertEqual(self.cli('wait', 'site', 'c7', oid(0x50), '0'), 'timeout')
+        self.assertEqual(self.stage((other_row['id'], oid(0x52), oid(0x71)), (site_row['id'], oid(0x51), oid(0x71)),
                                     (batch_row['id'], self.head, oid(0x72))), 't')
         self.assertEqual(sql(f"SELECT merger_handoff.confirm('{oid(0x72)}', '{oid(0xb)}');"), 't')
-        self.assertEqual(self.cli('wait', 'site', 'claim-7', oid(0x50), '5'), f'merged {oid(0x71)}')
-        self.assertEqual(self.cli('wait', 'site', 'claim-8', oid(0x50), '5'), 'returned missing')
+        self.assertEqual(self.cli('wait', 'site', 'c7', oid(0x50), '5'), f'merged {oid(0x71)}')
+        self.assertEqual(self.cli('wait', 'site', 'c8', oid(0x50), '5'), 'returned missing')
         self.assertEqual(self.pending_ids(), [pr_row['id']])
         self.assertEqual(review_state(18, oid(0x18), self.path), 'ordinary')  # the site claim has landed
         self.assertEqual(review_state(30, oid(0x30), self.path), 'blocked')  # PR 19 is still undecided
         # PR-lane credits stay with writer_credit.py; the other lanes claim their own.
         self.assertEqual(sql(f"SELECT count(*) FROM merger_handoff.claim_credit('{uuid4()}', 32);"), '0')
         claimed = sql(f"SELECT lane || ' ' || ref_key FROM merger_handoff.claim_credit_lane('site', '{uuid4()}', 32);")
-        self.assertEqual(claimed, 'site claim-7')
+        self.assertEqual(claimed, 'site c7:8\nsite c7:7')
         self.assertEqual([r['pr'] for r in waiting()], [19])
 
     def test_each_path_is_ordered_by_its_own_file_filing_time(self):
         self.open_admission()
         other = 'proofs/other.lean'
-        # A [site] row filed at 10:00 (its earliest receipt) whose receipt for `other` was filed at 10:20.
-        site = lane_request('site', 'c1', oid(0x41), '2026-12-13T10:00:00Z', dict(
-            files=[dict(path=self.path, blob=oid(0x42), mode='new', filing_at='2026-12-13T10:00:00Z'),
-                   dict(path=other, blob=oid(0x43), mode='new', filing_at='2026-12-13T10:20:00+00:00')],
-            checked_base=self.base))
+        # A [site] claim filed at 10:00 (its earliest receipt) whose receipt for `other` was filed at 10:20.
+        site = lane_request('site', 'c1', oid(0x41), '2026-12-13T10:00:00Z', site_request('c1', [
+            (self.path, oid(0x42), '2026-12-13T10:00:00Z'), (other, oid(0x43), '2026-12-13T10:20:00+00:00')], self.base))
         self.assertEqual(offer(site), 'acknowledged')
-        self.assertEqual(offer(site), 'acknowledged')  # the same request again (normalised times) is the same row
+        self.assertEqual(offer(site), 'acknowledged')  # the same request again (normalised times) is the same rows
         request = self.request()
         # A PR on `other` filed at 10:10 goes before the receipt filed at 10:20 there (the row's 10:00 does not count) ...
         late = dict(request, pr=20, queue_row=self.queue_row.replace('50\t', '60\t', 1), path=other,
@@ -380,11 +408,12 @@ class PublisherStoreTest(Fixture):
         early = dict(request, filing_at=filing_time('2026-12-13T10:05:00Z'))
         self.assertEqual(offer(late), 'acknowledged')
         self.assertEqual(offer(early), 'acknowledged')
-        ids = {key: self.stored(*key)['id'] for key in (('site', 'c1'), ('pr', '20'), ('pr', '19'))}
+        ids = {key: self.stored(*key)['id'] for key in (('site', 'c1:1'), ('site', 'c1:2'), ('pr', '20'), ('pr', '19'))}
         frontier = [int(n) for n in sql('SELECT id FROM merger_handoff.frontier(50);').split()]
-        self.assertEqual(frontier, [ids['pr', '20']])
+        # (round 11: the receipt filed at 10:00 is a row of its own, first on its path; the 10:20 one waits behind PR 20)
+        self.assertEqual(frontier, [ids['site', 'c1:1'], ids['pr', '20']])
         self.assertEqual(sql(f"SELECT filing_at = '2026-12-13T10:20:00Z' FROM merger_handoff.review_file "
-                             f"WHERE review_id = {ids['site', 'c1']} AND path = '{other}';"), 't')
+                             f"WHERE review_id = {ids['site', 'c1:2']} AND path = '{other}';"), 't')
         five = "SELECT merger_handoff.review_state('pr', '31', '{}', '{}', '{}');"
         self.assertEqual(sql(five.format(oid(0x31), other, '2026-12-13T10:15:00Z')), 'blocked')  # PR 20 at 10:10
         self.assertEqual(sql(five.format(oid(0x31), other, '2026-12-13T10:05:00Z')), 'ordinary')  # nothing before
@@ -398,16 +427,14 @@ class PublisherStoreTest(Fixture):
         self.open_admission()
         ids = []
         for n in (1, 2):
-            request = dict(files=[dict(path=f'proofs/s{n}.lean', blob=oid(0x80 + n), mode='new')],
-                           checked_base=self.base)
-            self.assertEqual(offer(lane_request('site', f'c{n}', oid(0x90 + n), '2026-12-13T10:00:00Z', request)),
-                             'acknowledged')
-            ids.append(self.stored('site', f'c{n}')['id'])
+            self.assertEqual(self.site(f'c{n}', oid(0x90 + n), '2026-12-13T10:00:00Z',
+                                       [(f'proofs/s{n}.lean', oid(0x80 + n))]), 'acknowledged')
+            ids.append(self.stored('site', f'c{n}:1')['id'])
         self.assertEqual(offer(dict(self.request(), filing_at=filing_time('2026-12-13T10:00:00Z'))), 'acknowledged')
         pr_id = self.stored('pr', '19')['id']
         # A site commit cannot be shared with a PR member, and PR merges stay distinct.
-        self.assertEqual(self.stage((ids[0], oid(0x91), oid(0x99)), (pr_id, self.head, oid(0x99))), 'f')
-        self.assertEqual(self.stage((ids[0], oid(0x91), oid(0x99)), (ids[1], oid(0x92), oid(0x99))), 't')
+        self.assertEqual(self.stage((ids[0], oid(0x81), oid(0x99)), (pr_id, self.head, oid(0x99))), 'f')
+        self.assertEqual(self.stage((ids[0], oid(0x81), oid(0x99)), (ids[1], oid(0x82), oid(0x99))), 't')
         self.assertEqual(sql(f"SELECT merger_handoff.confirm('{oid(0x99)}', '{oid(0xb)}');"), 't')
         self.assertEqual(sql(f"SELECT count(*) FROM merger_handoff.credit WHERE merge = '{oid(0x99)}';"), '2')
 
@@ -466,10 +493,8 @@ class PublisherStoreTest(Fixture):
         sql('UPDATE merger_handoff.publisher_limits SET pending = 20000, credit_stop = 5000;')
         sql('UPDATE merger_handoff.review SET filing_known = false WHERE pr = 19;')
         self.open_admission()
-        site = lane_request('site', 'c1', oid(0x41), '2026-12-13T10:00:00Z',
-                            dict(files=[dict(path=self.path, blob=oid(0x42), mode='new')], checked_base=self.base))
-        self.assertEqual(offer(site), 'closed')
-        self.assertEqual(offer(dict(site, files=[dict(path='proofs/elsewhere.lean', blob=oid(0x42), mode='new')])),
+        self.assertEqual(self.site('c1', oid(0x41), '2026-12-13T10:00:00Z', [(self.path, oid(0x42))]), 'closed')
+        self.assertEqual(self.site('c1', oid(0x41), '2026-12-13T10:00:00Z', [('proofs/elsewhere.lean', oid(0x42))]),
                          'acknowledged')
         # ... nor does a PR offer without a filing time join a path with a known one.
         late = dict(sibling(22), path='proofs/elsewhere.lean')
@@ -484,9 +509,8 @@ class PublisherStoreTest(Fixture):
         self.assertEqual(sql("SELECT filing_known FROM merger_handoff.review WHERE pr = 19;"), 'f')
         row = self.stored('pr', '19')
         self.assertEqual(sql(f"SELECT merger_handoff.return_to_review(ARRAY[{row['id']}]::bigint[]);"), 't')
-        site = lane_request('site', 'c1', oid(0x41), '2026-12-13T10:00:00Z',
-                            dict(files=[dict(path=self.path, blob=oid(0x42), mode='new')], checked_base=self.base))
-        self.assertEqual(offer(site), 'acknowledged')  # The PR row is decided (retry): the path is free to offer on.
+        self.assertEqual(self.site('c1', oid(0x41), '2026-12-13T10:00:00Z', [(self.path, oid(0x42))]),
+                         'acknowledged')  # The PR row is decided (retry): the path is free to offer on.
         self.assertEqual(review_state(19, self.head, self.path), 'blocked')
         # A row with a known filing time is still compared by time.
         sql("UPDATE merger_handoff.review SET filing_known = true, filing_at = '2026-12-13T09:00:00Z' WHERE pr = 19;")
@@ -523,10 +547,9 @@ class PublisherStoreTest(Fixture):
         self.assertEqual(self.cli('offer', *args, '--shadow', '--filing-at=2026-12-13T10:00:00Z'), 'conflict')
         # Shadow rows do not count against the pending limit; prune removes old ones.
         sql('UPDATE merger_handoff.publisher_limits SET pending = 1;')
-        site = lane_request('site', 'c1', oid(0x41), '2026-12-13T10:00:00Z',
-                            dict(files=[dict(path='proofs/s.lean', blob=oid(0x42), mode='new')], checked_base=self.base))
-        self.assertEqual(offer(site, shadow=True), 'shadow')
-        self.assertEqual(offer(site), 'full')
+        self.assertEqual(self.site('c1', oid(0x41), '2026-12-13T10:00:00Z', [('proofs/s.lean', oid(0x42))],
+                                   shadow=True), 'shadow')
+        self.assertEqual(self.site('c1', oid(0x41), '2026-12-13T10:00:00Z', [('proofs/s.lean', oid(0x42))]), 'full')
         self.assertEqual(sql("SELECT merger_handoff.prune_shadow(interval '0 seconds');"), '1')
 
     def test_limits_come_from_publisher_limits(self):
@@ -601,14 +624,12 @@ class PublisherStoreTest(Fixture):
         self.open_admission()
         ids = []
         for n in (1, 2):
-            request = dict(files=[dict(path=f'proofs/s{n}.lean', blob=oid(0x80 + n), mode='new')],
-                           checked_base=self.base)
-            self.assertEqual(offer(lane_request('site', f'c{n}', oid(0x90 + n), '2026-12-13T10:00:00Z', request)),
-                             'acknowledged')
-            ids.append(self.stored('site', f'c{n}')['id'])
+            self.assertEqual(self.site(f'c{n}', oid(0x90 + n), '2026-12-13T10:00:00Z',
+                                       [(f'proofs/s{n}.lean', oid(0x80 + n))]), 'acknowledged')
+            ids.append(self.stored('site', f'c{n}:1')['id'])
         plan = dict(main_before=oid(0xa), main_after=oid(0x99), journal_before=None, journal_after=oid(0xb),
                     owner_before=oid(0xc), owner_after=oid(0xd),
-                    members=[dict(id=ids[0], head=oid(0x91)), dict(id=ids[1], head=oid(0x92), merge=oid(0x99))])
+                    members=[dict(id=ids[0], head=oid(0x81)), dict(id=ids[1], head=oid(0x82), merge=oid(0x99))])
         for call in ('stage(%s::jsonb)', 'stage(%s::jsonb, 0)'):
             self.assertEqual(sql(f"SELECT merger_handoff.{call % repr(json.dumps(plan))};"), 'f')
         self.assertEqual(sql('SELECT count(*) FROM merger_handoff.attempt;'), '0')
@@ -617,21 +638,20 @@ class PublisherStoreTest(Fixture):
         sql('UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 0;')
         self.open_admission()
         files = {'c1': ['proofs/a.lean', 'proofs/b.lean'], 'c2': ['proofs/c.lean']}
-        ids = []
+        members = []
         for n, (claim, paths) in enumerate(files.items()):
-            request = dict(files=[dict(path=p, blob=oid(0x80 + n), mode='new') for p in paths], checked_base=self.base)
-            self.assertEqual(offer(lane_request('site', claim, oid(0x90 + n), '2026-12-13T10:00:00Z', request)),
-                             'acknowledged')
-            ids.append(self.stored('site', claim)['id'])
+            self.assertEqual(self.site(claim, oid(0x90 + n), '2026-12-13T10:00:00Z',
+                                       [(p, oid(0x80 + 2 * n + k)) for k, p in enumerate(paths)]), 'acknowledged')
+            members += [(self.stored('site', f'{claim}:{k + 1}')['id'], oid(0x80 + 2 * n + k)) for k in range(len(paths))]
         merge = oid(0x99)
-        self.assertEqual(self.stage_gap((ids[0], oid(0x90), merge), (ids[1], oid(0x91), merge)), 't')
+        self.assertEqual(self.stage_gap(*[(i, h, merge) for i, h in members]), 't')
         self.assertEqual(sql(f"SELECT merger_handoff.confirm('{merge}', '{oid(0xb)}');"), 't')
-        self.assertIsNotNone(self.stored('site', 'c1')['decided_at'])
+        self.assertIsNotNone(self.stored('site', 'c1:1')['decided_at'])
         unsettled = 'SELECT count(*) FROM merger_handoff.credit WHERE acknowledged_at IS NULL;'
-        # One file of c1 credited: c1 stays open (its other file is not credited yet).
-        self.assertEqual(self.cli('settle-items', 'site', merge, 'proofs/a.lean'), 'partial')
+        # Round 11: each receipt file is a row with its own credit: one file credited, that row is settled.
+        self.assertEqual(self.cli('settle-items', 'site', merge, 'proofs/a.lean'), 'settled')
         self.assertEqual(sql(unsettled), '2')
-        self.assertEqual(self.cli('settle-items', 'site', merge, 'proofs/b.lean'), 'settled')
+        self.assertEqual(self.cli('settle-items', 'site', merge, 'proofs/a.lean', 'proofs/b.lean'), 'settled')
         self.assertEqual(sql(unsettled), '1')
         self.assertEqual(self.cli('settle-items', 'batch', merge, 'proofs/c.lean'), 'none')  # another lane's
         self.assertEqual(self.cli('settle-items', 'site', oid(0x98), 'proofs/c.lean'), 'none')  # another commit
@@ -644,7 +664,7 @@ class PublisherStoreTest(Fixture):
         # took the receipts' credit states); the rollback requires both.
         final = "SELECT count(*) FROM merger_handoff.credit WHERE cardinality(final_paths) > 0;"
         self.assertEqual(sql(final), '0')
-        self.assertEqual(self.cli('finalize-items', 'site', merge, 'proofs/a.lean'), 'partial')
+        self.assertEqual(self.cli('finalize-items', 'site', merge, 'proofs/a.lean'), 'final')
         out = subprocess.run([sys.executable, '-I', str(ROOT / 'tools/writer_admission.py'), 'finalize-items', 'site',
                               '-'], input=f'{merge} proofs/b.lean\n{merge} proofs/c.lean\n', capture_output=True, text=True,
                              check=True)
@@ -663,13 +683,13 @@ class PublisherStoreTest(Fixture):
         sql('UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 0;')
         self.open_admission()
         ids = []
-        for n, lane in enumerate(('batch', 'site')):
-            key = '61' if lane == 'batch' else 'c61'
-            request = dict(files=[dict(path=f'proofs/l{n}.lean', blob=oid(0x80 + n), mode='new')],
-                           checked_base=self.base, **({'parents': [oid(0x90)]} if lane == 'batch' else {}))
-            self.assertEqual(offer(lane_request(lane, key, oid(0x90 + n), '2026-12-13T10:00:00Z', request)),
-                             'acknowledged')
-            ids.append(self.stored(lane, key)['id'])
+        request = dict(files=[dict(path='proofs/l0.lean', blob=oid(0x80), mode='new')],
+                       checked_base=self.base, parents=[oid(0x90)])
+        self.assertEqual(offer(lane_request('batch', '61', oid(0x90), '2026-12-13T10:00:00Z', request)), 'acknowledged')
+        ids.append(self.stored('batch', '61')['id'])
+        self.assertEqual(self.site('c61', oid(0x91), '2026-12-13T10:00:00Z', [('proofs/l1.lean', oid(0x91))]),
+                         'acknowledged')
+        ids.append(self.stored('site', 'c61:1')['id'])
         self.assertEqual(offer(dict(self.request(), filing_at=filing_time('2026-12-13T10:00:00Z'))), 'acknowledged')
         pr_id = self.stored('pr', '19')['id']
         batch_merge, site_merge, pr_merge, other = oid(0x97), oid(0x98), oid(0x96), oid(0x95)
@@ -724,117 +744,17 @@ class PublisherStoreTest(Fixture):
             finally:
                 sql('ALTER TABLE merger_handoff.schema_version_hidden RENAME TO schema_version;')
         finally:
-            sql("INSERT INTO merger_handoff.schema_version VALUES ('035', 10) "
-                "ON CONFLICT (migration) DO UPDATE SET revision = 10;")
+            sql("INSERT INTO merger_handoff.schema_version VALUES ('035', 11) "
+                "ON CONFLICT (migration) DO UPDATE SET revision = 11;")
         self.assertEqual(first(), 'store 035')
 
     def frontier_ids(self, function='frontier'):
         return [int(n) for n in sql(f'SELECT id FROM merger_handoff.{function}(50);').split()]
 
-    def site_row(self, key, files, head, blobs=None):
-        # files: (path, filing time) of one [site] row; the row's own filing time is its earliest receipt's. blobs: each
-        # path's blob (a receipt offered again carries its own), else one per position.
-        at = min(t for _, t in files)
-        request = dict(files=[dict(path=p, blob=(blobs or {}).get(p, oid(0x400 + n)), mode='new', filing_at=t)
-                              for n, (p, t) in enumerate(files)],
-                       checked_base=self.base)
-        self.assertEqual(offer(lane_request('site', key, head, at, request)), 'acknowledged')
-        return int(sql(f"SELECT id FROM merger_handoff.review WHERE lane = 'site' AND ref_key = '{key}' AND head = '{head}';"))
-
-    def crossed(self):
-        return dict((int(i), p) for i, p in (line.split('|') for line in sql(
-            'SELECT id, path FROM merger_handoff.crossed() ORDER BY id;').splitlines()))
-
-    def give_back(self, item, path):
-        self.assertEqual(sql(f"SELECT merger_handoff.return_lane(ARRAY[{item}]::bigint[], 'crossed {path}');"), 't')
-
-    def test_crossed_filing_orders_are_resolved_per_file(self):
-        # Round 8: a [site] row A {x 10:00, y 10:30} and B {x 10:10, y 10:20}: their per-file filing orders cross. Round 7
-        # published the head row A whole (A.y landed before B's earlier y). Now a row lands only the files it is first
-        # on: neither row is eligible, crossed() names the file each must give back (A's y, B's x), the lanes offer the
-        # rest (A {x}, B {y}), both land in one turn, and the given-back files come after, each in its path's order.
-        sql('UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 0;')
-        self.open_admission()
-        x, y = 'proofs/x.lean', 'proofs/y.lean'
-        a = self.site_row('ca', [(x, '2026-12-13T10:00:00Z'), (y, '2026-12-13T10:30:00Z')], oid(0x501))
-        b = self.site_row('cb', [(x, '2026-12-13T10:10:00Z'), (y, '2026-12-13T10:20:00Z')], oid(0x502))
-        for function in ('frontier', 'frontier_by_lane', 'pending'):
-            self.assertEqual(self.frontier_ids(function), [], function)
-        self.assertEqual(self.stage_gap((a, oid(0x501), oid(0x511))), 'f')   # (never the head's whole set)
-        self.assertEqual(self.stage_gap((b, oid(0x502), oid(0x512))), 'f')
-        self.assertEqual(self.crossed(), {a: y, b: x})
-        self.give_back(a, y)
-        self.give_back(b, x)
-        self.assertEqual(self.cli('wait', 'site', 'ca', oid(0x501), '1'), f'returned crossed {y}')
-        # (the lanes offer the rest at once; the given-back receipts later, with their own filing times)
-        a2 = self.site_row('ca', [(x, '2026-12-13T10:00:00Z')], oid(0x521))
-        b2 = self.site_row('cb', [(y, '2026-12-13T10:20:00Z')], oid(0x522))
-        self.assertEqual((self.frontier_ids(), self.crossed()), ([a2, b2], {}))
-        a3 = self.site_row('ca3', [(y, '2026-12-13T10:30:00Z')], oid(0x523))
-        b3 = self.site_row('cb3', [(x, '2026-12-13T10:10:00Z')], oid(0x524))
-        self.assertEqual(self.frontier_ids(), [a2, b2])   # (each behind the earlier filing on its path: held)
-        self.assertEqual(self.crossed(), {})
-        self.assertEqual(self.stage_gap((a2, oid(0x521), oid(0x530)), (b2, oid(0x522), oid(0x530))), 't')
-        self.assertEqual(sql(f"SELECT merger_handoff.confirm('{oid(0x530)}', '{oid(0xb)}');"), 't')
-        self.assertEqual(self.frontier_ids(), [b3, a3])
-
-    def test_a_cycle_of_three_rows_and_rows_beside_it_all_progress(self):
-        # Round 8: a longer cycle (A before B on x, B before C on y, C before A on z: no pair crosses) beside an unrelated
-        # row E: E lands; each row of the cycle gives back the one file it is not first on (whose first row is not free
-        # either), and the rest land together. A row waiting only behind a row that is free to land is held (R behind S
-        # on y): the per-path order, never a split.
-        sql('UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 0;')
-        self.open_admission()
-        x, y, z, w = 'proofs/x.lean', 'proofs/y.lean', 'proofs/z.lean', 'proofs/w.lean'
-        a = self.site_row('ca', [(x, '2026-12-13T10:00:00Z'), (z, '2026-12-13T10:50:00Z')], oid(0x601))
-        b = self.site_row('cb', [(x, '2026-12-13T10:10:00Z'), (y, '2026-12-13T10:20:00Z')], oid(0x602))
-        c = self.site_row('cc', [(y, '2026-12-13T10:30:00Z'), (z, '2026-12-13T10:40:00Z')], oid(0x603))
-        e = self.site_row('ce', [(w, '2026-12-13T11:00:00Z')], oid(0x604))
-        self.assertEqual(self.frontier_ids(), [e])
-        self.assertEqual(self.crossed(), {a: z, b: x, c: y})
-        for item, path in self.crossed().items():
-            self.give_back(item, path)
-        a2 = self.site_row('ca', [(x, '2026-12-13T10:00:00Z')], oid(0x611))
-        b2 = self.site_row('cb', [(y, '2026-12-13T10:20:00Z')], oid(0x612))
-        c2 = self.site_row('cc', [(z, '2026-12-13T10:40:00Z')], oid(0x613))
-        self.assertEqual((self.frontier_ids(), self.crossed()), ([a2, b2, c2, e], {}))
-        self.reset()
-        self.open_admission()
-        # R holds x (10:00) and y (10:40); S holds only y, filed at 10:20: S goes first on y, R is held (no cycle).
-        r = self.site_row('cr', [(x, '2026-12-13T10:00:00Z'), (y, '2026-12-13T10:40:00Z')], oid(0x701))
-        s = self.site_row('cs', [(y, '2026-12-13T10:20:00Z')], oid(0x702))
-        self.assertEqual((self.frontier_ids(), self.crossed()), ([s], {}))
-        self.assertEqual(self.stage_gap((r, oid(0x701), oid(0x711))), 'f')
-        self.assertEqual(self.stage_gap((s, oid(0x702), oid(0x712))), 't')
-        self.assertEqual(sql(f"SELECT merger_handoff.confirm('{oid(0x712)}', '{oid(0xb)}');"), 't')
-        self.assertEqual(self.frontier_ids(), [r])
-
-    def test_a_crossed_pair_is_split_whatever_backlog_is_ahead_of_it(self):
-        # Round 8 (Neon): round 7 broke a cycle only at the global head row, so a crossed pair starved while any earlier
-        # undecided row waited (a backlog of PR rows during a drain, or an earlier row free to land), and the site lane
-        # saw none of its rows in frontier_by_lane. Now the pair is split at once, beside 40 earlier PR rows, and its
-        # rows are in the site lane's own share of frontier_by_lane(1).
-        sql('UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 0;')
-        self.open_admission()
-        request = self.request()
-        backlog = []
-        for n in range(40):
-            row = dict(request, pr=100 + n, queue_row=self.queue_row.replace('50\t', f'{100 + n}\t', 1),
-                       path=f'proofs/backlog{n}.lean', filing_at=filing_time(f'2026-12-13T09:{n:02d}:00Z'))
-            self.assertEqual(offer(row), 'acknowledged')
-            backlog.append(self.stored('pr', str(100 + n))['id'])
-        x, y = 'proofs/x.lean', 'proofs/y.lean'
-        a = self.site_row('ca', [(x, '2026-12-13T10:00:00Z'), (y, '2026-12-13T10:30:00Z')], oid(0x801))
-        b = self.site_row('cb', [(x, '2026-12-13T10:10:00Z'), (y, '2026-12-13T10:20:00Z')], oid(0x802))
-        self.assertEqual(self.frontier_ids(), backlog)
-        self.assertEqual(self.crossed(), {a: y, b: x})
-        self.give_back(a, y)
-        self.give_back(b, x)
-        a2 = self.site_row('ca', [(x, '2026-12-13T10:00:00Z')], oid(0x811))
-        b2 = self.site_row('cb', [(y, '2026-12-13T10:20:00Z')], oid(0x812))
-        by_lane = [int(n) for n in sql('SELECT id FROM merger_handoff.frontier_by_lane(1);').split()]
-        self.assertEqual(by_lane, [backlog[0], a2])
-        self.assertEqual(self.stage_gap((a2, oid(0x811), oid(0x820)), (b2, oid(0x812), oid(0x820))), 't')
+    def site_row(self, claim, path, at, blob, seq=1, key=None):
+        # One receipt of a [site] claim (one row, round 11): its id.
+        self.assertEqual(self.site(claim, key or oid(0x9000 + seq), at, [(path, blob, at)], seqs=[seq]), 'acknowledged')
+        return self.stored('site', f'{claim}:{seq}')['id']
 
     def batch_row(self, key, paths, at, head, blobs=None):
         # One [batch] row: every file filed when the pull request was opened.
@@ -844,100 +764,117 @@ class PublisherStoreTest(Fixture):
         return int(sql(f"SELECT id FROM merger_handoff.review WHERE lane = 'batch' AND ref_key = '{key}' "
                        f"AND head = '{head}';"))
 
-    def held(self):
-        return sorted((int(i), p, g == 't') for i, p, g in (line.split('|') for line in sql(
-            'SELECT review_id, path, given_back FROM merger_handoff.review_file WHERE held;').splitlines()))
+    def land(self, *items, merge=None):
+        # The publisher's push of these rows, confirmed: [site] rows share one commit, every other row its own.
+        rows = [json.loads(sql(f'SELECT row_to_json(r) FROM merger_handoff.review r WHERE id = {i};')) for i in items]
+        self.merges = getattr(self, 'merges', 0)
+        members, site_merge = [], None
+        for row in rows:
+            self.merges += 1
+            if row['lane'] == 'site':
+                site_merge = site_merge or merge or oid(0x600000 + self.merges)
+                members.append((row['id'], row['head'], site_merge))
+            else:
+                members.append((row['id'], row['head'], oid(0x600000 + self.merges)))
+        members.sort(key=lambda m: m[2] == site_merge)   # (the [site] commit last, as the publisher builds it)
+        self.assertEqual(self.stage_gap(*members), 't')
+        self.assertEqual(sql(f"SELECT merger_handoff.confirm('{members[-1][2]}', '{oid(0xb)}');"), 't')
+        return members[-1][2]
 
-    def test_a_split_row_holds_every_file_until_its_own_filing_is_offered_again(self):
-        # Round 10 (Codex P2): round 9's hold ended after 900 s and the split row was returned whole: S's lane restarting
-        # (or its landing budget ending) let C {x 10:40} land x before S's earlier x came back. Now a hold never ends by
-        # time: past split_until the row is only marked split-expired (its lane's sweep, or a later claim, offers its
-        # receipts again) and every file of it, the given-back one too, keeps its place until that same filing is offered
-        # again (the same claim, or the same receipt under another claim) or release_held().
+    def test_every_row_has_one_rank_so_rows_never_wait_for_each_other(self):
+        # Round 11: rounds 8-10 split [site] rows whose receipts were filed at different times (S {x 10:00, y 10:30}
+        # and B {x, y 10:10} waited for each other) and held the split row's places until its lane offered again; a
+        # hold its lane never took over stayed for ever. Now each receipt file is a row of its own: S.x lands, then B,
+        # then S.y, each path in its own filing order, and nothing is ever split or held.
         sql('UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 0;')
         self.open_admission()
-        x, y = 'proofs/x.lean', 'proofs/y.lean'
-        sx, sy, bx, by = oid(0x7a1), oid(0x7a2), oid(0x7b1), oid(0x7b2)
-        s = self.site_row('cs', [(x, '2026-12-13T10:00:00Z'), (y, '2026-12-13T10:30:00Z')], oid(0x701),
-                          blobs={x: sx, y: sy})
-        b = self.site_row('cb', [(x, '2026-12-13T10:10:00Z'), (y, '2026-12-13T10:10:00Z')], oid(0x702),
-                          blobs={x: bx, y: by})
-        split = sql('SELECT id, path, paths FROM merger_handoff.split_crossed(600) ORDER BY id;').splitlines()
-        self.assertEqual(split, [f'{s}|{y}|{{{x},{y}}}', f'{b}|{x}|{{{x},{y}}}'])
-        self.assertEqual(self.held(), [(s, x, False), (s, y, True), (b, x, True), (b, y, False)])
-        self.assertEqual(self.cli('wait', 'site', 'cs', oid(0x701), '1'), f'returned crossed {y}')
-        c = self.site_row('cc', [(x, '2026-12-13T10:40:00Z')], oid(0x703))
-        d = self.site_row('cd', [(y, '2026-12-13T10:50:00Z')], oid(0x704))
-        self.assertEqual((self.frontier_ids(), self.crossed()), ([], {}))
-        # (the review states see every hold: S's x, B's given-back x, B's y, S's given-back y)
-        for path, at, state in ((x, '2026-12-13T10:20:00Z', 'blocked'), (x, '2026-12-13T09:00:00Z', 'ordinary'),
-                                (y, '2026-12-13T10:20:00Z', 'blocked')):
-            self.assertEqual(sql(f"SELECT merger_handoff.review_state('batch', '99', '{oid(0x799)}', '{path}', "
-                                 f"'{at}')"), state)
-        # Both lanes stay silent past split_until: marked split-expired, still holding every file. C and D still wait.
-        sql("UPDATE merger_handoff.review SET split_until = clock_timestamp() - interval '1 second' "
-            f"WHERE id IN ({s}, {b});")
-        self.assertEqual(sql('SELECT count(*) FROM merger_handoff.split_crossed(600);'), '0')
-        self.assertEqual(self.cli('wait', 'site', 'cb', oid(0x702), '1'), 'returned split-expired')
-        self.assertEqual(len(self.held()), 4)
-        self.assertEqual((self.frontier_ids(), self.crossed()), ([], {}))
-        # S's receipts come back under a later claim (its run ended; the site queued them again): same blobs, same
-        # filing times. Its x takes over S's hold and lands; its y takes over too, and waits behind B's y (10:10).
-        s2 = self.site_row('cs2', [(x, '2026-12-13T10:00:00Z')], oid(0x705), blobs={x: sx})
-        self.assertEqual(self.frontier_ids(), [s2])
-        merge = oid(0x7f0)
-        self.assertEqual(self.stage_gap((s2, oid(0x705), merge)), 't')
-        self.assertEqual(sql(f"SELECT merger_handoff.confirm('{merge}', '{oid(0xb)}');"), 't')
-        # (C: B's given-back x, filed at 10:10, still holds its place ahead of it)
+        x, y, z = 'proofs/x.lean', 'proofs/y.lean', 'proofs/z.lean'
+        self.assertEqual(self.site('c1', oid(0x501), '2026-12-13T10:00:00Z',
+                                   [(x, oid(0x511), '2026-12-13T10:00:00Z'), (y, oid(0x512), '2026-12-13T10:30:00Z')]),
+                         'acknowledged')
+        sx, sy = self.stored('site', 'c1:1')['id'], self.stored('site', 'c1:2')['id']
+        b = self.batch_row('5', [x, y], '2026-12-13T10:10:00Z', oid(0x502))
+        # (a third row on a longer chain of crossings: A {y 10:05, z 10:40} and C {z 10:20})
+        self.assertEqual(self.site('c2', oid(0x503), '2026-12-13T10:05:00Z',
+                                   [(y, oid(0x513), '2026-12-13T10:05:00Z'), (z, oid(0x514), '2026-12-13T10:40:00Z')]),
+                         'acknowledged')
+        ay, az = self.stored('site', 'c2:1')['id'], self.stored('site', 'c2:2')['id']
+        c = self.site_row('c3', z, '2026-12-13T10:20:00Z', oid(0x515))
+        for crossed in ('crossed', 'split_crossed', 'release_held', 'reserves'):
+            self.assertEqual(sql(f"SELECT count(*) FROM pg_proc WHERE proname = '{crossed}' "
+                                 "AND pronamespace = 'merger_handoff'::regnamespace;"), '0')
+        order = []
+        for _ in range(10):
+            frontier = self.frontier_ids()
+            if not frontier:
+                break
+            order.append(sorted(frontier))
+            self.land(*frontier)
+        self.assertEqual(order, [sorted([sx, ay, c]), sorted([b, az]), [sy]])
+        self.assertEqual(sql('SELECT count(*) FROM merger_handoff.review WHERE disposition IS NULL;'), '0')
+        # The store keeps it so: a [site] row is one file, and no file of any row has a filing time of its own.
+        one = dict(lane='site', ref_key='c9:1', head=oid(0x520), filing_at='2026-12-13T10:00:00Z', checked_base=self.base,
+                   files=[dict(path=x, blob=oid(0x520), mode='new'), dict(path=y, blob=oid(0x521), mode='new')],
+                   parents=[])
+        with self.assertRaisesRegex(subprocess.CalledProcessError, ''):
+            sql(f"SELECT merger_handoff.offer('{json.dumps(one)}'::jsonb);")
+        two = dict(one, lane='batch', ref_key='9', parents=[oid(0x520)],
+                   files=[dict(path=x, blob=oid(0x520), mode='new', filing_at='2026-12-13T10:05:00Z')])
+        with self.assertRaisesRegex(subprocess.CalledProcessError, ''):
+            sql(f"SELECT merger_handoff.offer('{json.dumps(two)}'::jsonb);")
+        with self.assertRaises(ValueError):
+            lane_request('batch', '9', oid(0x520), '2026-12-13T10:00:00Z', dict(
+                files=[dict(path=x, blob=oid(0x520), mode='new', filing_at='2026-12-13T10:05:00Z')],
+                checked_base=self.base))
+        self.assertEqual(sql("SELECT revision FROM merger_handoff.schema_version WHERE migration = '035';"), '11')
+
+    def test_a_returned_receipt_never_keeps_its_path(self):
+        # Round 11 (both reviewers, blocker 1): a split hold never ended when the site later rejected or dropped the
+        # given-back file (already on main, not shorter, a week waited, filed early, an unmerged prerequisite, a purge, a
+        # batch PR closed while split): every later filing of its path, and every multi-file row on it, waited for ever.
+        # Now a row that goes back is decided: the next filing of its path is first there at once, whether its lane
+        # offers it again or never does.
+        sql('UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 0;')
+        self.open_admission()
+        x, y, w = 'proofs/x.lean', 'proofs/y.lean', 'proofs/w.lean'
+        self.assertEqual(self.site('c1', oid(0x531), '2026-12-13T10:00:00Z',
+                                   [(x, oid(0x541), '2026-12-13T10:00:00Z'), (y, oid(0x542), '2026-12-13T10:30:00Z')]),
+                         'acknowledged')
+        sx, sy = self.stored('site', 'c1:1')['id'], self.stored('site', 'c1:2')['id']
+        b = self.batch_row('7', [x, y], '2026-12-13T10:10:00Z', oid(0x532))
+        d = self.batch_row('8', [y, w], '2026-12-13T11:00:00Z', oid(0x533))
+        self.assertEqual(self.frontier_ids(), [sx])
+        first = self.land(sx)
+        self.assertEqual(self.frontier_ids(), [b])
+        self.land(b)
+        self.assertEqual(self.frontier_ids(), [sy])
+        # The publisher returns S's y (its path landed meanwhile); the site then drops the receipt: never offered again.
+        self.assertEqual(sql(f"SELECT merger_handoff.return_lane(ARRAY[{sy}]::bigint[], 'path-on-main {y}');"), 't')
+        # (the set's answer: x landed; the lane takes y as not landed, tools/site_batch.sh lane_site_merged)
+        self.assertEqual(self.cli('wait', 'site', 'c1', oid(0x531), '1'), f'merged {first}')
+        self.assertEqual(self.frontier_ids(), [d])   # (D, on y and an unrelated w, is not held up)
+        self.land(d)
         self.assertEqual(self.frontier_ids(), [])
-        b2 = self.site_row('cb2', [(x, '2026-12-13T10:10:00Z')], oid(0x706), blobs={x: bx})
-        self.assertEqual(self.frontier_ids(), [b2])
-        merge = oid(0x7f1)
-        self.assertEqual(self.stage_gap((b2, oid(0x706), merge)), 't')
-        self.assertEqual(sql(f"SELECT merger_handoff.confirm('{merge}', '{oid(0xb)}');"), 't')
-        self.assertEqual(self.frontier_ids(), [c])
-        # B's claim offers its y again (the same claim, a new head): it takes over B's y; the given-back x of B was
-        # offered already. S's given-back y is still held, behind B's y.
-        b3 = self.site_row('cb', [(y, '2026-12-13T10:10:00Z')], oid(0x707), blobs={y: by})
-        self.assertEqual(self.frontier_ids(), [b3, c])
-        self.assertEqual(self.held(), [(s, y, True)])
-        # S's lane will never offer its y again (the receipt was withdrawn): release_held gives the place up, D is free
-        # once B's y has landed.
-        self.assertEqual(self.cli('release-held', 'site', 'cs'), '1')
-        self.assertEqual(self.held(), [])
-        self.assertEqual(sql(f'SELECT split_until IS NULL FROM merger_handoff.review WHERE id = {s};'), 't')
-        merge = oid(0x7f2)
-        self.assertEqual(self.stage_gap((b3, oid(0x707), merge)), 't')
-        self.assertEqual(sql(f"SELECT merger_handoff.confirm('{merge}', '{oid(0xb)}');"), 't')
-        self.assertEqual(self.frontier_ids(), [c, d])
-        # A hold outside 1..3600 s is refused.
-        with self.assertRaises(subprocess.CalledProcessError):
-            sql('SELECT * FROM merger_handoff.split_crossed(0);')
+        five = "SELECT merger_handoff.review_state('pr', '31', '{}', '{}', '2026-12-13T12:00:00Z');"
+        self.assertEqual(sql(five.format(oid(0x31), y)), 'ordinary')
 
     def test_a_re_offer_keeps_its_same_second_tie_break(self):
-        # Round 10 (Codex P2): equal filing times were ordered by review id and a re-offer gets a new id, so S (id 1)
-        # split and offered again (id 4) lost its tie to C (id 3), filed in the same second (whole-second producers).
-        # Each file keeps the seq of its first offer: the same claim, or the same receipt under a later claim.
+        # Round 10 (Codex P2): equal filing times were ordered by review id and a re-offer gets a new id. Each file keeps
+        # the seq of its first offer: the same receipt row, or the same receipt under a later claim (round 11: the
+        # receipt is a row of its own, ref_key <claim>:<seq>).
         sql('UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 0;')
         self.open_admission()
         x, y = 'proofs/x.lean', 'proofs/y.lean'
-        s = self.site_row('cs', [(x, '2026-12-13T10:00:00Z'), (y, '2026-12-13T10:30:00Z')], oid(0x711),
-                          blobs={x: oid(0x7c1), y: oid(0x7c2)})
-        b = self.site_row('cb', [(x, '2026-12-13T10:10:00Z'), (y, '2026-12-13T10:20:00Z')], oid(0x712),
-                          blobs={x: oid(0x7c3), y: oid(0x7c4)})
-        c = self.site_row('cc', [(x, '2026-12-13T10:00:00Z')], oid(0x713))   # (the same second as S's x)
-        self.assertEqual(sql('SELECT count(*) FROM merger_handoff.split_crossed(600);'), '2')
-        s2 = self.site_row('cs', [(x, '2026-12-13T10:00:00Z')], oid(0x714), blobs={x: oid(0x7c1)})
+        s = self.site_row('c1', x, '2026-12-13T10:00:00Z', oid(0x7c1))
+        c = self.site_row('c3', x, '2026-12-13T10:00:00Z', oid(0x7c3))   # (the same second as S's x)
+        self.assertEqual(self.frontier_ids(), [s])
+        self.assertEqual(sql(f"SELECT merger_handoff.return_lane(ARRAY[{s}]::bigint[], 'check-error');"), 't')
+        self.assertEqual(self.frontier_ids(), [c])
+        # S's receipt comes back under a later claim: it keeps its tie against C.
+        s2 = self.site_row('c4', x, '2026-12-13T10:00:00Z', oid(0x7c1))
         self.assertGreater(s2, c)
         self.assertEqual(sql(f"SELECT seq FROM merger_handoff.review_file WHERE review_id = {s2};"), str(s))
         self.assertEqual(self.frontier_ids(), [s2])
-        merge = oid(0x7f3)
-        self.assertEqual(self.stage_gap((s2, oid(0x714), merge)), 't')
-        self.assertEqual(sql(f"SELECT merger_handoff.confirm('{merge}', '{oid(0xb)}');"), 't')
-        # B's given-back x (10:10) comes under a later claim: it keeps its place behind C (10:00).
-        b2 = self.site_row('cb2', [(x, '2026-12-13T10:10:00Z')], oid(0x715), blobs={x: oid(0x7c3)})
-        self.assertEqual(self.frontier_ids(), [c])
-        self.assertEqual(sql(f"SELECT seq FROM merger_handoff.review_file WHERE review_id = {b2};"), str(b))
         # A [batch] pull request offered again under a new head keeps its place on every path too.
         self.reset()
         self.open_admission()
@@ -949,57 +886,92 @@ class PublisherStoreTest(Fixture):
         self.assertGreater(again, late)
         self.assertEqual(self.frontier_ids(), [again])
 
-    def test_a_row_waiting_behind_others_is_never_crossed(self):
-        # Round 10 (Codex P2): crossed() returned a file of any row first on one path and behind a non-ok row on another,
-        # with no cycle: P {w 09:00}, B {w 10:00, x 10:00}, A {x 10:10, y 10:10}: A.x was returned before B was even
-        # evaluated (B waits only for P), and tools/batch_pr.sh rejected that valid file. Now a row returns a file only on
-        # a real cycle; here every row lands in turn, whole.
+    def test_a_same_second_re_offer_never_overtakes_a_staged_row(self):
+        # Round 11 (Codex P2, blocker 2): the staged-admission guard compared filing_at alone while a re-offer kept its
+        # first seq, so a same-second re-offer ranked before a staged member of its path and was admitted; the push then
+        # landed the staged one after it. Codex's repro: B (#5, x 10:00) returned, #6 (x 10:00, later id) staged, #5
+        # offered again under a new head.
         sql('UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 0;')
         self.open_admission()
-        w, x, y = 'proofs/w.lean', 'proofs/x.lean', 'proofs/y.lean'
-        p = self.site_row('cp', [(w, '2026-12-13T09:00:00Z')], oid(0x731))
-        b = self.batch_row('7', [w, x], '2026-12-13T10:00:00Z', oid(0x732))
-        a = self.batch_row('8', [x, y], '2026-12-13T10:10:00Z', oid(0x733))
-        for item, head in ((p, oid(0x731)), (b, oid(0x732)), (a, oid(0x733))):
-            self.assertEqual((self.frontier_ids(), self.crossed()), ([item], {}))
-            self.assertEqual(sql('SELECT count(*) FROM merger_handoff.split_crossed(600);'), '0')
-            merge = oid(0x7e0 + item)
-            self.assertEqual(self.stage_gap((item, head, merge)), 't')
-            self.assertEqual(sql(f"SELECT merger_handoff.confirm('{merge}', '{oid(0xb)}');"), 't')
-        # Behind a held first (a split row being offered again) a row is held too, never crossed.
+        x = 'proofs/x.lean'
+        early = self.batch_row('5', [x], '2026-12-13T10:00:00Z', oid(0x731))
+        late = self.batch_row('6', [x], '2026-12-13T10:00:00Z', oid(0x732))
+        sql(f"SELECT merger_handoff.return_lane(ARRAY[{early}]::bigint[], 'lint');")
+        self.assertEqual(self.frontier_ids(), [late])
+        merge = oid(0x7e1)
+        self.assertEqual(self.stage_gap((late, oid(0x732), merge)), 't')
+        request = dict(files=[dict(path=x, blob=oid(0x533), mode='new')], checked_base=self.base)
+        self.assertEqual(offer(lane_request('batch', '5', oid(0x733), '2026-12-13T10:00:00Z', request)), 'closed')
+        # (one second later, or on another path: no conflict with the push)
+        self.assertEqual(offer(lane_request('batch', '7', oid(0x734), '2026-12-13T10:00:01Z', request)),
+                         'acknowledged')
+        self.assertEqual(sql(f"SELECT merger_handoff.confirm('{merge}', '{oid(0xb)}');"), 't')
+        self.assertEqual(offer(lane_request('batch', '5', oid(0x733), '2026-12-13T10:00:00Z', request)),
+                         'acknowledged')
+        # The same for a [site] receipt that comes back under a later claim while a same-second row is staged.
         self.reset()
         self.open_admission()
-        self.site_row('cs', [(x, '2026-12-13T10:00:00Z'), (y, '2026-12-13T10:30:00Z')], oid(0x741))
-        self.site_row('ct', [(x, '2026-12-13T10:10:00Z'), (y, '2026-12-13T10:20:00Z')], oid(0x742))
-        self.assertEqual(sql('SELECT count(*) FROM merger_handoff.split_crossed(600);'), '2')
-        # (R waits behind Q on w and behind the held x, Q behind the held y: waits, no cycle)
-        self.site_row('cr', [(x, '2026-12-13T10:40:00Z'), (w, '2026-12-13T10:40:00Z')], oid(0x743))
-        self.site_row('cq', [(w, '2026-12-13T10:30:00Z'), (y, '2026-12-13T10:50:00Z')], oid(0x744))
-        self.assertEqual((self.frontier_ids(), self.crossed()), ([], {}))
-        # (a real cycle of [site] and [batch] rows: only the [site] row gives a file back)
-        self.reset()
-        self.open_admission()
-        g = self.site_row('cg', [(x, '2026-12-13T10:00:00Z'), (y, '2026-12-13T10:30:00Z')], oid(0x751))
-        self.batch_row('9', [x, y], '2026-12-13T10:10:00Z', oid(0x752))
-        self.assertEqual(self.crossed(), {g: y})
+        s = self.site_row('c1', x, '2026-12-13T10:00:00Z', oid(0x741))
+        c = self.site_row('c2', x, '2026-12-13T10:00:00Z', oid(0x742))
+        sql(f"SELECT merger_handoff.return_lane(ARRAY[{s}]::bigint[], 'check-error');")
+        self.assertEqual(self.stage_gap((c, oid(0x742), merge)), 't')
+        self.assertEqual(self.site('c3', oid(0x9001), '2026-12-13T10:00:00Z', [(x, oid(0x741))]), 'closed')
+        self.assertEqual(sql("SELECT count(*) FROM merger_handoff.review WHERE landing->>'claim' = 'c3';"), '0')
 
-    def test_per_file_resolution_always_progresses_and_keeps_each_paths_order(self):
-        # Rounds 8-10: progress, exact per-path filing order, no lost file and no first-solve theft over random [site]
-        # and [batch] rows on a few paths, filed in whole minutes from a narrow range (many ties), with crossed pairs,
-        # longer cycles and rows merely waiting behind others. Each turn, as the publisher: split_crossed() splits every
-        # row on a cycle (only [site] rows ever), nothing on a split row's paths is selected in that turn, and every other
-        # eligible row lands. The lanes answer LATE or never: a split row's rest comes again under its own claim 0-2 turns
-        # later, or after its split_until has passed (3-8 turns), or never under that claim: its receipts then come back
-        # under a later claim 6-12 turns later (a runner restart, the landing budget's end). The given-back receipt
-        # comes back under a later claim 0-8 turns later. Rarely a claim is withdrawn whole (release_held) and its
-        # receipts are dropped. Every receipt that is not withdrawn must land exactly once, and each path's landings must
-        # be exactly its filings in (time, first offer) order: no later filing ever passes a held one, by time or by a
-        # re-offer's new id. 1100477 failed it on the tie-break and on the expiry.
+    def test_a_site_set_is_offered_whole_and_answered_as_a_set(self):
+        # Round 11: the lane's receipt set is stored as one row per file in one transaction (offer_site), and answered
+        # as the set (outcome): pending while any file is undecided; merged with every commit one landed in; returned
+        # with a reason of its own first.
+        sql('UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 0;')
+        self.open_admission()
+        x, y, z = 'proofs/x.lean', 'proofs/y.lean', 'statements/z.lean'
+        b = self.batch_row('5', [y], '2026-12-13T09:00:00Z', oid(0x751))
+        # A PR row of unknown filing time on z: a set with a file on z is refused whole, nothing of it is stored.
+        sql('UPDATE merger_handoff.review SET filing_known = false WHERE id = %d;' % b)
+        sql(f"UPDATE merger_handoff.review_file SET path = '{z}' WHERE review_id = {b};")
+        files = [(x, oid(0x761), '2026-12-13T10:00:00Z'), (z, oid(0x762), '2026-12-13T10:00:00Z')]
+        self.assertEqual(self.site('c1', oid(0x771), '2026-12-13T10:00:00Z', files), 'closed')
+        self.assertEqual(self.site_ids('c1'), {})
+        sql(f"UPDATE merger_handoff.review_file SET path = '{y}' WHERE review_id = {b};")
+        sql('UPDATE merger_handoff.review SET filing_known = true WHERE id = %d;' % b)
+        self.assertEqual(self.site('c1', oid(0x771), '2026-12-13T10:00:00Z', files + [(y, oid(0x763), '2026-12-13T10:00:00Z')]),
+                         'acknowledged')
+        ids = self.site_ids('c1')
+        wait = lambda: self.cli('wait', 'site', 'c1', oid(0x771), '0')  # noqa: E731
+        self.assertEqual(wait(), 'timeout')
+        first = self.land(ids[x], ids[z])
+        self.assertEqual(wait(), 'timeout')   # (y waits behind #5)
+        self.land(b)
+        second = self.land(ids[y])
+        self.assertEqual(wait(), f'merged {first} {second}')
+        # Returned: the reason of the file itself before the one that follows from it.
+        self.assertEqual(self.site('c2', oid(0x772), '2026-12-13T10:00:00Z',
+                                   [('statements/s.lean', oid(0x764)), ('proofs/s.lean', oid(0x765))]), 'acknowledged')
+        two = self.site_ids('c2')
+        sql(f"SELECT merger_handoff.return_lane(ARRAY[{two['proofs/s.lean']}]::bigint[], "
+            "'prerequisite-dropped proofs/s.lean');")
+        sql(f"SELECT merger_handoff.return_lane(ARRAY[{two['statements/s.lean']}]::bigint[], 'lint statements/s.lean');")
+        self.assertEqual(self.cli('wait', 'site', 'c2', oid(0x772), '1'), 'returned lint statements/s.lean')
+        # Offered again (the same set): the same rows, undecided again; one file merged before stays merged.
+        self.assertEqual(self.site('c2', oid(0x772), '2026-12-13T10:00:00Z',
+                                   [('statements/s.lean', oid(0x764)), ('proofs/s.lean', oid(0x765))]), 'acknowledged')
+        self.assertEqual(self.site_ids('c2'), two)
+        self.assertEqual(self.cli('wait', 'site', 'c2', oid(0x772), '0'), 'timeout')
+        self.assertEqual(self.site('c1', oid(0x773), '2026-12-13T10:00:00Z', files[:1]), 'merged')
+        self.assertEqual(self.cli('wait', 'site', 'c1', oid(0x773), '1'), f'merged {first}')
+
+    def test_resolution_always_progresses_and_keeps_each_paths_order(self):
+        # Round 11, reworked from rounds 8-10: random [site] receipts and [batch] rows on a few paths, filed in whole
+        # minutes from a narrow range (many ties), offered over several turns (some arrive late). Each turn, as the
+        # publisher: every frontier row lands, except one now and then that goes back for a reason of its own
+        # ('lint'); its lane offers it again 0-8 turns later (a [site] receipt under a later claim, a [batch] PR under a
+        # new head, the same filing time), or never (withdrawn). Asserted: something moves every turn while rows wait;
+        # at each landing no live earlier filing of its path is passed (the test's own model, by first-offer rank);
+        # every path's never-returned filings land in their filing order; every filing that is not withdrawn lands
+        # exactly once; and nothing is left over.
         import random
-        generator = random.Random(10)
+        generator = random.Random(11)
         paths = [f'proofs/p{n}.lean' for n in range(5)]
-        hold = 3
-        merges = [0]
 
         def at(minute):
             return f'2026-12-13T10:{minute:02d}:00Z'
@@ -1009,102 +981,104 @@ class PublisherStoreTest(Fixture):
             sql('UPDATE merger_handoff.publisher_limits SET cooldown_seconds = 0;')
             self.open_admission()
             serial = [0]
-            rank = {}       # receipt (path, minute, blob) -> (minute, first offer order): its place on its path
-            files_of = {}   # row id -> its receipts
-            keys = {}       # row id -> (lane, key)
+            rank = {}        # receipt (path, minute, blob) -> (minute, first offer order)
+            receipts_of = {}  # row id -> its receipts
+            lane_of = {}     # row id -> ('site', claim, seq) or ('batch', pr)
+            live = set()     # receipts offered and undecided (the test's own model)
+            returned = set()
+            withdrawn = set()
+            landed = {p: [] for p in paths}
+            order = [0]
 
-            def offer_row(lane, key, receipts, files_of=files_of, keys=keys, trial=trial, serial=serial):
+            def offer_entry(lane, key, receipts, serial=serial, receipts_of=receipts_of, lane_of=lane_of, live=live,
+                            rank=rank, order=order, trial=trial):
                 serial[0] += 1
                 head = oid(0x100000 * (trial + 1) + serial[0])
-                blobs = {p: b for p, _, b in receipts}
+                for receipt in receipts:
+                    if receipt not in rank:
+                        order[0] += 1
+                        rank[receipt] = (receipt[1], order[0])
                 if lane == 'site':
-                    item = self.site_row(key, [(p, at(m)) for p, m, _ in receipts], head, blobs=blobs)
+                    seq = key[1]
+                    path, minute, blob = receipts[0]
+                    item = self.site_row(key[0], path, at(minute), blob, seq=seq, key=head)
+                    lane_of[item] = ('site', key)
                 else:
-                    item = self.batch_row(key, [p for p, _, _ in receipts], at(receipts[0][1]), head, blobs=blobs)
-                files_of[item], keys[item] = list(receipts), (lane, key)
-                return item
+                    item = self.batch_row(key, [p for p, _, _ in receipts], at(receipts[0][1]), head,
+                                          blobs={p: b for p, _, b in receipts})
+                    lane_of[item] = ('batch', key)
+                receipts_of[item] = list(receipts)
+                live.update(receipts)
 
-            for n in range(8):
+            later = []   # [turn due, lane, key, receipts]
+            claims = [0]
+            initial = set()   # (offered at the start: their order on each path is known from the start)
+            for n in range(9):
                 lane = 'batch' if generator.random() < 0.35 else 'site'
                 chosen = generator.sample(paths, generator.randint(1, 3))
                 minute = generator.randrange(12)
-                receipts = [(p, minute if lane == 'batch' else generator.randrange(12),
-                             oid(0x200000 + trial * 100 + n * 10 + k)) for k, p in enumerate(chosen)]
-                item = offer_row(lane, f'{n + 1}' if lane == 'batch' else f'c{trial}k{n}', receipts)
-                for receipt in receipts:
-                    rank[receipt] = (receipt[1], item)
-            later = []            # [turn due, lane, key, receipts]
-            notice = {}           # split row -> the turn its split_until passes
-            withdrawn = set()
-            landed = {p: [] for p in paths}
+                due = 0 if generator.random() < 0.7 else generator.randint(1, 4)   # (some arrive late)
+                if lane == 'batch':
+                    receipts = [(p, minute, oid(0x200000 + trial * 100 + n * 10 + k)) for k, p in enumerate(chosen)]
+                    later.append([due, 'batch', f'{n + 1}', receipts])
+                else:
+                    claims[0] += 1
+                    receipts = [(p, generator.randrange(12), oid(0x200000 + trial * 100 + n * 10 + k))
+                                for k, p in enumerate(chosen)]
+                    for k, receipt in enumerate(receipts):
+                        later.append([due, 'site', (f'c{trial}0{claims[0]}', k + 1), [receipt]])
+                if not due:
+                    initial.update(receipts)
             for turn in range(300):
-                for entry in sorted((e for e in later if e[0] <= turn), key=lambda e: e[2]):
+                for entry in sorted((e for e in later if e[0] <= turn), key=lambda e: str(e[2])):
                     later.remove(entry)
-                    offer_row(*entry[1:])
-                due = [i for i, t in notice.items() if t <= turn]
-                if due:
-                    sql("UPDATE merger_handoff.review SET split_until = clock_timestamp() - interval '1 second' "
-                        f"WHERE id IN ({','.join(map(str, due))}) AND split_until IS NOT NULL;")
-                    for i in due:
-                        del notice[i]
+                    offer_entry(*entry[1:])
+                frontier = self.frontier_ids()
                 undecided = int(sql('SELECT count(*) FROM merger_handoff.review WHERE disposition IS NULL;'))
-                holding = int(sql('SELECT count(*) FROM merger_handoff.path_order() WHERE NOT live;'))
-                if not undecided and not later and not holding:
+                if not undecided and not later:
                     break
-                split = dict((int(i), p) for i, p in (line.split('|') for line in sql(
-                    f'SELECT id, path FROM merger_handoff.split_crossed({hold * 60});').splitlines()))
-                split_paths = set()
-                for item, path in split.items():
-                    lane, key = keys[item]
-                    self.assertEqual(lane, 'site', f'trial {trial} turn {turn}: a [batch] row was split')
-                    receipts = files_of.pop(item)
-                    split_paths.update(p for p, _, _ in receipts)
-                    rest = [f for f in receipts if f[0] != path]
-                    mine = [f for f in receipts if f[0] == path]
-                    notice[item] = turn + hold
-                    luck = generator.random()
-                    if luck < 0.05:
-                        # (the claim is withdrawn whole: its lane gives every place up; those receipts never land)
-                        self.assertEqual(self.cli('release-held', 'site', key), str(len(receipts)))
-                        withdrawn.update(receipts)
-                        continue
-                    if luck < 0.6:
-                        later.append([turn + generator.randint(0, 2), 'site', key, rest])
-                    elif luck < 0.85:
-                        later.append([turn + generator.randint(hold, hold + 5), 'site', key, rest])
-                    else:
-                        later.append([turn + generator.randint(6, 12), 'site', f'{key}l{turn}', rest])
-                    later.append([turn + generator.randint(0, 8), 'site', f'{key}g{turn}', mine])
-                eligible = [i for i in self.frontier_ids() if not split_paths & {p for p, _, _ in files_of[i]}]
-                self.assertTrue(split or eligible or later, f'trial {trial} turn {turn}: rows wait and nothing moves')
-                if not eligible:
+                self.assertTrue(frontier or later, f'trial {trial} turn {turn}: rows wait and nothing moves')
+                self.assertEqual(sorted(frontier), sorted(set(frontier)))
+                if not frontier:
                     continue
-                site = [i for i in eligible if keys[i][0] == 'site']
-                batch = [i for i in eligible if keys[i][0] == 'batch']
-                members = []
-                if site:
-                    merges[0] += 1
-                    members += [(i, oid(0x300000 + merges[0])) for i in site]
-                for i in batch:
-                    merges[0] += 1
-                    members.append((i, oid(0x300000 + merges[0])))
-                self.assertEqual(self.stage_gap(*[(i, sql(f'SELECT head FROM merger_handoff.review WHERE id = {i};'),
-                                                   m) for i, m in members]), 't')
-                self.assertEqual(sql(f"SELECT merger_handoff.confirm('{members[-1][1]}', '{oid(0xb)}');"), 't')
-                for item in eligible:
-                    for receipt in files_of.pop(item):
+                back = [i for i in frontier if generator.random() < 0.15]
+                if back:
+                    self.assertEqual(sql(f"SELECT merger_handoff.return_lane(ARRAY[{','.join(map(str, back))}]"
+                                         "::bigint[], 'lint');"), 't')
+                for item in back:
+                    receipts = receipts_of.pop(item)
+                    live.difference_update(receipts)
+                    returned.update(receipts)
+                    lane, key = lane_of[item]
+                    if generator.random() < 0.2:
+                        withdrawn.update(receipts)   # (never offered again)
+                    elif lane == 'site':
+                        claims[0] += 1
+                        later.append([turn + generator.randint(0, 8), 'site', (f'c{trial}0{claims[0]}', key[1]),
+                                      receipts])
+                    else:
+                        later.append([turn + generator.randint(0, 8), 'batch', key, receipts])
+                landing = [i for i in frontier if i not in back]
+                if not landing:
+                    continue
+                self.land(*landing)
+                for item in landing:
+                    for receipt in receipts_of.pop(item):
                         path = receipt[0]
-                        # (no first-solve theft: every earlier filing of this path, not withdrawn, has landed already)
-                        earlier = sorted(rank[r] for r in rank if r[0] == path and r not in withdrawn
-                                         and rank[r] < rank[receipt] and r not in landed[path])
-                        self.assertEqual(earlier, [], f'trial {trial} turn {turn}: {receipt} lands ahead of {earlier}')
-                        self.assertNotIn(receipt, landed[path], f'trial {trial}: {receipt} landed twice')
+                        earlier = sorted(rank[r] for r in live if r[0] == path and rank[r] < rank[receipt])
+                        self.assertEqual(earlier, [], f'trial {trial} turn {turn}: {receipt} passes {earlier}')
+                        self.assertFalse(any(receipt in v for v in landed.values()),
+                                         f'trial {trial}: {receipt} landed twice')
                         landed[path].append(receipt)
+                live.difference_update(r for p in landed.values() for r in p)
             else:
                 self.fail(f'trial {trial}: not done in 300 turns')
+            self.assertEqual(live, set())
             for path in paths:
                 expected = sorted((r for r in rank if r[0] == path and r not in withdrawn), key=rank.get)
-                self.assertEqual(landed[path], expected, f'trial {trial}: {path} lost a file or landed out of order')
+                self.assertEqual(sorted(landed[path], key=rank.get), expected, f'trial {trial}: {path} lost a file')
+                kept = [r for r in landed[path] if r not in returned and r in initial]
+                self.assertEqual(kept, sorted(kept, key=rank.get), f'trial {trial}: {path} landed out of order')
 
     def test_a_return_reason_names_a_file_of_any_accepted_length(self):
         # Round 4: the store accepts any path the lanes may offer (no length cap: 028's path check), so a returned reason
@@ -1112,9 +1086,8 @@ class PublisherStoreTest(Fixture):
         # the row failed every turn.
         self.open_admission()
         long = 'proofs/' + 'a' * 250 + '.lean'
-        request = dict(files=[dict(path=long, blob=oid(0x81), mode='new')], checked_base=self.base)
-        self.assertEqual(offer(lane_request('site', 'c1', oid(0x90), '2026-12-13T10:00:00Z', request)), 'acknowledged')
-        row = self.stored('site', 'c1')
+        self.assertEqual(self.site('c1', oid(0x90), '2026-12-13T10:00:00Z', [(long, oid(0x81))]), 'acknowledged')
+        row = self.stored('site', 'c1:1')
         self.assertEqual(sql(f"SELECT merger_handoff.return_lane(ARRAY[{row['id']}]::bigint[], 'lint {long}');"), 't')
         self.assertEqual(self.cli('wait', 'site', 'c1', oid(0x90), '1'), f'returned lint {long}')
 

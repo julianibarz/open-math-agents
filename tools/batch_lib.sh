@@ -1149,8 +1149,10 @@ lane_offer_wait() {
 # lane_wait <lane> <ref_key> <head> <seconds>: the decision of a row already offered, waited for at most <seconds>, in
 # calls of at most LANE_WAIT_SLICE (300) s each: one wait call is at most 3600 s (tools/writer_admission.py refuses a
 # longer one, which a caller then read as "not decided", again every 5 s for its whole budget). Prints ONE line: merged
-# <40-hex commit> (a merged line without a commit id is not believed), returned [<reason>], or timeout. Every wait of a
-# lane goes through here (the offer's, a row offered earlier in the run, the outbox's replay).
+# <40-hex commit> (a merged line without a commit id is not believed; [site]: "merged <c1> [<c2> ...]", every commit a
+# file of the receipt set landed in, round 11: each receipt file is a row of its own and may land in another turn),
+# returned [<reason>], or timeout. Every wait of a lane goes through here (the offer's, a row offered earlier in the
+# run, the outbox's replay).
 lane_wait() {
   local lane=$1 key=$2 head=$3 budget=$4 out t0 t1 left w slice
   [[ $budget =~ ^[0-9]{1,6}$ ]] || budget=1200; budget=$(( 10#$budget ))
@@ -1163,7 +1165,10 @@ lane_wait() {
     t1=$(date +%s)
     out=$(lane_cli wait "$lane" "$key" "$head" "$w" | tail -1) || out=""
     case $out in
-      "merged "*) if [[ ${out#merged } =~ ^[0-9a-f]{40}$ ]]; then echo "$out"; return 0; fi; sleep 2 ;;
+      "merged "*)
+        if [[ ${out#merged } =~ ^[0-9a-f]{40}$ || ( $lane == site && ${out#merged } =~ ^[0-9a-f]{40}( [0-9a-f]{40})*$ ) ]]; then
+          echo "$out"; return 0
+        fi; sleep 2 ;;
       returned|"returned "*) echo "$out"; return 0 ;;
       timeout) (( $(date +%s) - t1 >= w )) || sleep 1 ;;   # (a timeout that came back early: never a busy loop)
       *) sleep 5 ;;   # (the store unreadable for a moment: asked again within the budget)
@@ -1247,21 +1252,26 @@ outbox_replay() {
   local f w=${1:-1} cl key seq e p c res st now keep ans k r ok rest; local -a settle=()
   f=$(outbox_file) || return 0; [[ -s $f ]] || return 0
   now=$(date +%s); keep=${SITE_OUTBOX_HOURS:-72}; [[ $keep =~ ^[0-9]{1,4}$ ]] || keep=72
-  # 1. offered: the store's decision, once per (claim, key) (lane_wait: a merged answer only with a commit id). Merged:
-  # each receipt checked in the publisher's commit (its Receipt: line, by number, path and entry hash, and its file
-  # there): merged when it is there, returned when it is not; a commit that cannot be read here leaves them offered
-  # (the next replay), never merged on the store's word alone
+  # 1. offered: the store's decision, once per (claim, key) (lane_wait: a merged answer only with commit ids). Merged:
+  # each receipt checked in the publisher's commits (round 11: the set's files may have landed in several; its Receipt:
+  # line, by number, path and entry hash, and its file there): merged in the commit that holds it, returned when none
+  # does; a commit that cannot be read here leaves them offered (the next replay), never merged on the store's word alone
   while IFS=$'\t' read -r cl key; do
     res=$(lane_wait site "$cl" "$key" "$w" 2>/dev/null) || res=""
     case $res in
-      "merged "*) c=${res#merged }
-        outbox_commit_readable "$c" || continue
-        ans=$(git -C "$WS" log -1 --format=%B "$c" 2>/dev/null) || continue
+      "merged "*)
+        rest=0; for c in ${res#merged }; do outbox_commit_readable "$c" || rest=1; done
+        (( rest == 0 )) || continue
         outbox_latest | awk -F'\t' -v c="$cl" -v k="$key" '$2 == "offered" && $3 == c && $4 == k { print $5, $6, $7 }' |
           while read -r seq e p; do
-            if awk -v s="$seq" -v p="$p" -v e="$e" '$1 == "Receipt:" && $2 == s && $3 == p && (e == "-" || $5 == e) { f = 1 } END { exit !f }' <<< "$ans" &&
-               git -C "$WS" rev-parse -q --verify "$c:$p" > /dev/null 2>&1; then
-              printf '%s %s %s\n' "$seq" "$e" "$p" | outbox_put merged "$cl" "$key" "$c"
+            r=-
+            for c in ${res#merged }; do
+              ans=$(git -C "$WS" log -1 --format=%B "$c" 2>/dev/null) || continue
+              if awk -v s="$seq" -v p="$p" -v e="$e" '$1 == "Receipt:" && $2 == s && $3 == p && (e == "-" || $5 == e) { f = 1 } END { exit !f }' <<< "$ans" &&
+                 git -C "$WS" rev-parse -q --verify "$c:$p" > /dev/null 2>&1; then r=$c; break; fi
+            done
+            if [[ $r != - ]]; then
+              printf '%s %s %s\n' "$seq" "$e" "$p" | outbox_put merged "$cl" "$key" "$r"
             else
               printf '%s %s %s\n' "$seq" "$e" "$p" | outbox_put returned "$cl" "$key" -
             fi

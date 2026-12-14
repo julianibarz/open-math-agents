@@ -2215,33 +2215,48 @@ lane_commit_readable() {
   w=$(lu_cap 60); (( w >= 1 )) && timeout -k 2 "$w" "${G[@]}" fetch -q --no-tags --no-write-fetch-head origin "$1" 2>/dev/null
   "${G[@]}" cat-file -e "$1^{commit}" 2>/dev/null
 }
-lane_site_merged() {  # <commit> <key> then the row's indexes: landed in that commit, each file checked there. 1 (nothing
-  # recorded) when the commit cannot be read here: the row stays offered (the outbox's replay, or this run's next
-  # landing, reads it again); a landing is never recorded on the store's word alone (9702379 recorded every file landed
-  # when its fetch failed)
-  local c=$1 key=$2 i b n=0; local -a got=() kept=(); shift 2
-  if ! lane_commit_readable "$c"; then
-    log "merged by the publisher in $c, which cannot be read here (its fetch failed): not recorded landed yet"
-    return 1
-  fi
+lane_site_merged() {  # "<commit> [<commit>...]" <key> then the row's indexes: landed in those commits (round 11: each
+  # receipt file is a row of its own in the store, so a set's files may land in several turns' commits), each file
+  # checked in the commit that holds it. 1 (nothing recorded) when a commit cannot be read here: the row stays offered
+  # (the outbox's replay, or this run's next landing, reads it again); a landing is never recorded on the store's word
+  # alone (9702379 recorded every file landed when its fetch failed)
+  local cs=$1 key=$2 c i b n=0 at; local -a got=() kept=(); shift 2
+  for c in $cs; do
+    if ! lane_commit_readable "$c"; then
+      log "merged by the publisher in $c, which cannot be read here (its fetch failed): not recorded landed yet"
+      return 1
+    fi
+  done
   for i; do
-    b=$("${G[@]}" rev-parse -q --verify "$c:${PATHS[$i]}" 2>/dev/null) || b=""
-    # (the publisher's commit holds another version, or not this file at all (the stored row it landed was an earlier
-    # offer without it): not this receipt's landing)
-    if [[ $b != "${BLOB[$i]}" ]]; then
-      log "${PATHS[$i]} (receipt ${SEQ[$i]}): the publisher's commit $c holds $([[ -n $b ]] && echo "another version" || echo "no such file"): not taken as landed"
+    at=""
+    for c in $cs; do
+      b=$("${G[@]}" rev-parse -q --verify "$c:${PATHS[$i]}" 2>/dev/null) || b=""
+      [[ $b == "${BLOB[$i]}" ]] || continue
+      # (of several, the commit that put it there: its own landing, not a later one that merely still holds it)
+      [[ $cs == *" "* && $("${G[@]}" rev-parse -q --verify "$c^:${PATHS[$i]}" 2>/dev/null) == "${BLOB[$i]}" ]] && continue
+      at=$c; break
+    done
+    # (the publisher's commits hold another version, or not this file at all (the stored row it landed was an earlier
+    # offer without it, or the file was returned while others of its set landed): not this receipt's landing)
+    if [[ -z $at ]]; then
+      if [[ $cs == *" "* ]]; then log "${PATHS[$i]} (receipt ${SEQ[$i]}): none of the publisher's commits ($cs) holds this version of it: not taken as landed"
+      else log "${PATHS[$i]} (receipt ${SEQ[$i]}): the publisher's commit $cs holds $([[ -n $b ]] && echo "another version" || echo "no such file"): not taken as landed"; fi
       keep_place "$i" "the publisher's commit does not hold this version of it: checked again"; kept+=("$i"); continue
     fi
-    LANDED_AT[$i]=$c; VERDICT[$i]=accepted; REASON[$i]=""; LANE_KEY[$i]=$key; n=$(( n + 1 )); got+=("$i")
+    LANDED_AT[$i]=$at; VERDICT[$i]=accepted; REASON[$i]=""; LANE_KEY[$i]=$key; n=$(( n + 1 )); got+=("$i")
     printf '%s\n' "${PATHS[$i]}" >> "$BC/own-landed"
   done
-  # (only the files that landed are merged in the outbox: a replay reports exactly those to the site as landed; a file
-  # not taken as landed is closed there as returned, so no replay reports it)
-  (( ${#got[@]} == 0 )) || lane_outbox merged "$key" "$c" "${got[@]}" || log "the outbox could not record the landing (the report below sends it)"
+  # (only the files that landed are merged in the outbox, each with its own commit: a replay reports exactly those to
+  # the site as landed; a file not taken as landed is closed there as returned, so no replay reports it)
+  for c in $cs; do
+    local -a in_c=()
+    for i in "${got[@]}"; do [[ ${LANDED_AT[$i]} == "$c" ]] && in_c+=("$i"); done
+    (( ${#in_c[@]} == 0 )) || lane_outbox merged "$key" "$c" "${in_c[@]}" || log "the outbox could not record the landing (the report below sends it)"
+  done
   (( ${#kept[@]} == 0 )) || lane_outbox returned "$key" - "${kept[@]}" || log "the outbox could not record the files not landed"
   (( n )) || return 0
-  MERGED=$c; any_landed=1
-  log "landed $n files in $c (the publisher)"
+  MERGED=${cs##* }; any_landed=1
+  log "landed $n files in $cs (the publisher)"
 }
 lane_rescan() {  # $1 main now: receipts of this claim that reached main in a [site] commit since START, landed
   local line cl c i s lp lh lx
@@ -2418,9 +2433,12 @@ lane_land_site() {
     fi
     req="$BC/lane.request.json"
     for i in "${LANDED[@]}"; do   # (mode: new, or replace for a shorter version of a proof on main (STATUS M))
+      # (submitted: this file's own Submitted-by: line; round 11: the store keeps each receipt file as a row of its
+      # own, and the publisher's commit names the authors of the files it lands)
       jq -nc --arg p "${PATHS[$i]}" --arg b "${BLOB[$i]}" --argjson s "${SEQ[$i]}" --arg h "${HANDLE[$i]}" --arg e "${ENTRY[$i]:-}" --arg c "$CLAIM" \
         --arg m "$([[ ${STATUS[$i]} == M ]] && echo replace || echo new)" --arg f "$(lane_iso "${AT[$i]}")" \
-        '{file: {path: $p, blob: $b, mode: $m, filing_at: $f}, receipt: {seq: $s, path: $p, handle: $h, entry: $e, blob: $b, claim: $c}}'
+        --arg sb "$(printf 'Submitted-by: %s (agent: %s; model: %s)' "${HANDLE[$i]}" "${AGENT[$i]:-unknown}" "${MODEL[$i]:-unknown}")" \
+        '{file: {path: $p, blob: $b, mode: $m, filing_at: $f}, receipt: {seq: $s, path: $p, handle: $h, entry: $e, blob: $b, claim: $c, submitted: $sb}}'
     done | jq -sc --arg base "$START" --arg c "$c" --arg m "$(message)" --arg cl "$CLAIM" --arg st "$stage" \
       '{files: map(.file), receipts: map(.receipt), parents: [], checked_base: $base, commit: $c, message: $m, claim: $cl, objects_ref: $st}' > "$req" ||
       die "cannot write the publisher's request"
