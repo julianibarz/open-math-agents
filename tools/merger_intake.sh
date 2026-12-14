@@ -152,7 +152,7 @@ intake_fetch() {  # $1 root, $2 rows "pr head": runs in the background
 # (GH_BACKOFF_UNTIL, tools/merger_backoff.sh), held at that cap, out of tokens or with every slot taken: a read for
 # reviews that cannot start is load for nothing (its records are stale before a slot frees).
 intake_capacity() {  # $1 now: prints how many queued rows reviews could take now (0: none)
-  local now=$1 max=32 limit=${TARGET_SLOTS:-} cap="" running=${RUNNING_REVIEWS:-0}
+  local now=$1 max=32 limit=${TARGET_SLOTS:-} cap="" running=${RUNNING_REVIEWS:-0} ready
   if declare -F github_backoff_admits >/dev/null; then
     github_backoff_admits "$now" || { printf '0\n'; return 0; }
   fi
@@ -168,7 +168,26 @@ intake_capacity() {  # $1 now: prints how many queued rows reviews could take no
   limit=$(( limit - running ))
   (( limit > 0 )) || limit=0
   (( limit >= max )) || max=$limit
+  # and only slots ready to take a review now (ready_review_slot): a slot whose copy is being made or is out of date
+  # starts nothing this pass, so a read for it would be stale before it starts
+  ready=$(intake_ready_slots "$now")
+  (( ready >= max )) || max=$ready
   printf '%s\n' "$max"
+}
+
+# Idle review slots that ready_review_slot would let start a review now, without its side effects (it starts a copy of
+# a slot that is not ready): no review running, no copy in progress, the slot's copy at the tools in use and younger
+# than SLOT_REFRESH_AGE, and new reviews not paused for disk (as the last pass found). Slots up to LIVE_SLOT_LIMIT
+# (can_admit_review_slot).
+intake_ready_slots() {  # $1 now
+  local now=$1 i n=0 top=${LIVE_SLOT_LIMIT:-${TARGET_SLOTS:-0}}
+  [[ $top =~ ^[0-9]{1,4}$ && ${REVIEW_DISK_PAUSED:-0} != 1 && -n ${TOOLS_REV:-} ]] || { printf '0\n'; return 0; }
+  for (( i = 1; i <= top; i++ )); do
+    if [[ -n ${SPID[$i]:-} ]] && kill -0 "${SPID[$i]}" 2>/dev/null; then continue; fi
+    [[ -z ${SYNC_PIDS[$i]:-} && -d $ROOT/base_$i && ${SYNCED[$i]:-} == "$TOOLS_REV" ]] &&
+      (( now - ${SYNCED_AT[$i]:-0} < ${SLOT_REFRESH_AGE:-900} )) && n=$(( n + 1 ))
+  done
+  printf '%s\n' "$n"
 }
 
 # A head given up by its review (<pr>.<head>.off, intake_drop) must never be read into a record again while its row can

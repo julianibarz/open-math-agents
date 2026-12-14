@@ -61,6 +61,9 @@ wait_batch() { [[ -z $INTAKE_PID ]] || wait "$INTAKE_PID" || :; }
 
 # off: nothing read
 NOW=$(date +%s)
+# the review slots, all copied at the tools in use and idle (merger_loop.sh: sync_slot, ready_review_slot)
+TOOLS_REV=t SLOT_REFRESH_AGE=3600; declare -A SYNCED=() SYNCED_AT=() SYNC_PIDS=(); SPID=()
+for i in {1..8}; do mkdir -p "$ROOT/base_$i"; SYNCED[$i]=t SYNCED_AT[$i]=$NOW; done
 intake_batch "$NOW"; wait_batch
 [[ ! -e $ROOT/gh.log && ! -d $ROOT/intake ]] || fail "read while the switch is off"
 intake_bucket_admits "$NOW" || fail "bucket holds while the switch is off"
@@ -205,6 +208,28 @@ RUNNING_REVIEWS=6; INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 500 ))";
 RUNNING_REVIEWS=5; INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 500 ))"; wait_batch
 grep -q 'p9:' <(tail -n +$(( n0 + 1 )) "$ROOT/gh.log") || fail "#9 not read with three free slots"
 RUNNING_REVIEWS=0
+# Round 4: only slots ready to start a review now count (the read used to run before ready_review_slot): slots being
+# copied, copied at older tools, too old or still running a review start nothing this pass, so nothing is read for them
+rm -f "$ROOT/intake/"*.json "$ROOT/intake/"*.none
+n0=$(grep -c . "$ROOT/gh.log")
+sleep 30 & SPID[1]=$!
+SYNC_PIDS[2]=1; SYNCED[3]=old; SYNCED_AT[4]=$(( NOW - 4000 )); rm -rf "$ROOT/base_5"
+unset 'SYNCED[6]' 'SYNCED[7]' 'SYNCED[8]'
+INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 500 ))"; wait_batch
+[[ $(grep -c . "$ROOT/gh.log") == "$n0" ]] || fail "read with no review slot ready"
+[[ $(intake_ready_slots "$(( NOW + 500 ))") == 0 ]] || fail "a slot not ready was counted"
+SYNCED[8]=t   # one ready slot: the next row only
+INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 500 ))"; wait_batch
+[[ $(grep -c . "$ROOT/gh.log") == $(( n0 + 2 )) ]] || fail "no read with one ready slot"
+[[ $(head -n $(( n0 + 1 )) "$ROOT/gh.log" | tail -n 1 | grep -o 'pullRequest(number' | wc -l) == 1 ]] ||
+  fail "more pull requests read than ready slots"
+REVIEW_DISK_PAUSED=1
+[[ $(intake_ready_slots "$(( NOW + 500 ))") == 0 ]] || fail "ready slots counted while reviews are paused for disk"
+REVIEW_DISK_PAUSED=0
+kill "${SPID[1]}" 2>/dev/null || :; wait "${SPID[1]}" 2>/dev/null || :
+SYNC_PIDS=(); mkdir -p "$ROOT/base_5"
+for i in {1..8}; do SYNCED[$i]=t SYNCED_AT[$i]=$NOW; done
+[[ $(intake_ready_slots "$(( NOW + 500 ))") == 8 ]] || fail "ready slots: $(intake_ready_slots "$(( NOW + 500 ))")"
 
 # 429: the read notes it; each 5-minute window with one halves the rate (240 -> 120 -> 60), at least 4
 INTAKE_LAST=0 INTAKE_SCAN=0; rm -f "$ROOT/intake/"*.json "$ROOT/intake/"*.none; touch "$ROOT/limited"

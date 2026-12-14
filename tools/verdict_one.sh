@@ -786,11 +786,13 @@ WRITER_ADMISSION=""
 if [ "$VERDICT" = "accepted" ]; then
   WRITER_ADMISSION=$(writer_admission_mode) || WRITER_ADMISSION=""
   # Intake: the dedicated writer's admission names the blob at the head from this checkout (writer_admission.py), so
-  # those slots fetch the head as today and it must hold the checked blob.
+  # those slots fetch the head as today and it must hold the checked blob. A head that cannot be fetched here (a pull
+  # ref missing, as git_merge.sh's deferral) or that lacks the checked blob is a doubt about the record: the record is
+  # dropped and the retry takes today's path (its head check and recovery), never this record again.
   if (( INTAKE )) && [[ -n $WRITER_ADMISSION ]]; then
     timeout 30 git -C base fetch -q --no-tags --depth 1 origin "refs/pull/$PR/head" 2>/dev/null &&
       [[ $(git -C base rev-parse --verify -q "$HEAD_SHA:$FPATH" 2>/dev/null) == "$INTAKE_BLOB" ]] ||
-      { echo "intake: the head for the dedicated writer could not be read: retried"; exit 1; }
+      { echo "intake: the head for the dedicated writer could not be read: retried"; intake_retry; }
     tick intakehead
   fi
   # main moves every few seconds (merges): lint against its latest statements, reductions and catalogue, so a proof of a

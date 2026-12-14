@@ -23,7 +23,7 @@ def query_for(numbers):
 # in place of its own pulls/<n>, pulls/<n>/files and head fetch. A second query reads the one changed file's blob at
 # the head (blob_query_for), once the first has named it.
 INTAKE_FIELDS = ('number state isDraft baseRefName headRefOid createdAt title body url changedFiles '
-                 'author{__typename login} labels(first:50){totalCount nodes{name} pageInfo{hasNextPage}} '
+                 'author{__typename login} labels(first:10){totalCount nodes{name} pageInfo{hasNextPage}} '
                  'files(first:2){totalCount nodes{path changeType}}')
 _PATH = re.compile(r"(?:proofs|reductions|statements)/[A-Za-z0-9_.'\-]+\.lean")
 

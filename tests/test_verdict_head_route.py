@@ -104,7 +104,7 @@ class HeadRouteTest(unittest.TestCase):
 
     def verdict(self, head, verdict, routes, refused=False, keep_graph=False, advertise_at_lint=None, intake=None,
                 record=None, warm_main="main", lint=None, current_head=None, extra_env=None, rc=0,
-                git_merge=None, keep_intake=False, merge_by_git=True):
+                git_merge=None, keep_intake=False, merge_by_git=True, ws_files=None):
         ws = self.root / ("ws-on" if routes else "ws-off")
         kept = (("head-graph.git", "head-graph.git.lock") if keep_graph else ()) + (("intake",) if keep_intake else ())
         for name in kept:   # the shared graph and its lock (same inode, so a lock held on it stays held)
@@ -151,6 +151,8 @@ class HeadRouteTest(unittest.TestCase):
             (ws / "base/.github").mkdir(parents=True)
         if routes:
             shutil.copy(REPO / ".github/batch-head-routes", ws / "base/.github")
+        for name, text in (ws_files or {}).items():   # (workspace files: a switch of the dispatcher's main)
+            (ws / name).write_text(text)
         (slot / "artifact/pr.txt").write_text("7\n")
         (slot / "artifact/verdict.json").write_text(json.dumps({"verdict": verdict, "reason": "the reason"}))
         pr = {"number": 7, "state": "open", "base": {"ref": "main"}, "head": {"sha": current_head or head}, "changed_files": 1,
@@ -173,7 +175,8 @@ class HeadRouteTest(unittest.TestCase):
         env.setdefault("MERGE_FORBIDDEN", "")
         for name in ("OMA_PREREQ_CACHE", "OMA_ORDER_TICKET", "OMA_ORDER_MODE", "RUNNER_TEMP", "REMERGE",
                      "MERGER_INTAKE_MAX_AGE", "MERGER_INTAKE_MAIN_AGE"):
-            env.pop(name, None)
+            if name not in (extra_env or {}):
+                env.pop(name, None)
         result = subprocess.run(["bash", REPO / "tools/verdict_one.sh"], cwd=slot, env=env, text=True,
                                 capture_output=True)
         self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
@@ -278,13 +281,13 @@ class HeadRouteTest(unittest.TestCase):
 
     # --- intake batch ---
 
-    def record(self, head, files, text=None, rows_head=None, head_oid=None, truncated=False):
+    def record(self, head, files, text=None, rows_head=None, head_oid=None, truncated=False, labels=None):
         """the record tools/merger_intake.py writes from GraphQL answers for #7 (files: [(path, changeType)])"""
         row = {"number": 7, "state": "OPEN", "isDraft": False, "baseRefName": "main", "headRefOid": head_oid or head,
                "createdAt": "2026-11-29T07:00:00Z", "title": "p", "body": "",
                "url": "https://github.com/example/test/pull/7", "changedFiles": len(files),
                "author": {"__typename": "User", "login": "someone"},
-               "labels": {"totalCount": 0, "nodes": [], "pageInfo": {"hasNextPage": False}},
+               "labels": labels or {"totalCount": 0, "nodes": [], "pageInfo": {"hasNextPage": False}},
                "files": {"totalCount": len(files), "nodes": [{"path": p, "changeType": c} for p, c in files[:2]]}}
         answer1 = {"data": {"repository": {"nameWithOwner": "example/test",
                                            "ref": {"name": "main", "target": {"oid": self.git("rev-parse", "main")}},
@@ -315,8 +318,20 @@ class HeadRouteTest(unittest.TestCase):
         out = subprocess.run(["python3", "-I", "-c", code], capture_output=True, text=True, check=True).stdout
         self.assertIn("p7:pullRequest(number:7){number state isDraft baseRefName headRefOid createdAt", out)
         self.assertIn("files(first:2){totalCount nodes{path changeType}}", out)
+        # round 4: GraphQL's cost counts each connection's `first` (32 pull requests x 50 labels was most of the
+        # query's points); 10 labels, and a pull request with more (hasNextPage) gets no record: today's path
+        self.assertIn("labels(first:10){totalCount nodes{name} pageInfo{hasNextPage}}", out)
+        self.assertNotIn("labels(first:50)", out)
         self.assertIn('b7:object(expression:"' + "a" * 40 + ':proofs/X.lean")', out)
         self.assertTrue(out.rstrip().endswith("refused"))
+
+    def test_intake_many_labels_write_no_record(self):
+        head = self.pull({"proofs/New.lean": SHORT})
+        ten = {"totalCount": 12, "nodes": [{"name": f"l{i}"} for i in range(10)], "pageInfo": {"hasNextPage": True}}
+        self.assertNotIsInstance(self.record(head, [("proofs/New.lean", "ADDED")], SHORT, labels=ten), dict)
+        ten = {"totalCount": 10, "nodes": ten["nodes"], "pageInfo": {"hasNextPage": False}}
+        rec = self.record(head, [("proofs/New.lean", "ADDED")], SHORT, labels=ten)
+        self.assertEqual(len(rec["pr_json"]["labels"]), 10)
 
     def test_intake_accepted_new_proof_reads_nothing(self):
         head = self.pull({"proofs/New.lean": SHORT})
@@ -503,6 +518,22 @@ class HeadRouteTest(unittest.TestCase):
         shutil.rmtree(turn.parent)
         self.verdict(head, "accepted", True, git_merge=gm, rc=1, extra_env={"OMA_WRITER_TURN": str(turn)})
         self.assertFalse(turn.exists())
+
+    def test_intake_dedicated_writer_head_unreadable_is_dropped(self):
+        # round 4: a slot of the dedicated writer fetches the head (writer_admission.py names the head's blob); when
+        # that fetch fails (here the pull ref is gone) the record is dropped, so the retry takes today's path and its
+        # recovery instead of the same failing read from a refreshed record
+        head = self.pull({"proofs/New.lean": SHORT})
+        rec = self.record(head, [("proofs/New.lean", "ADDED")], SHORT)
+        subprocess.run(["git", "-C", str(self.source), "update-ref", "-d", "refs/pull/7/head"], check=True)
+        ticket = self.root / "order" / "ticket"
+        ticket.parent.mkdir()
+        env = {"OMA_ORDER_MODE": "use", "OMA_ORDER_TICKET": str(ticket), "OMA_ORDER_ROW": str(self.root / "order/1.1"),
+               "MERGER_PREPATH_DEADLINE": "0"}
+        control = {"base/.github/merger-dedicated-writer": f"shadow 1 {int(time.time()) + 3600}\n"}
+        out = self.verdict(head, "accepted", True, intake="use", record=rec, rc=1, extra_env=env, ws_files=control)
+        self.assertIn("the head for the dedicated writer could not be read", out["out"])
+        self.assertTrue(out["dropped"])
 
     def test_intake_shorter_replacement_and_not_shorter(self):
         head = self.pull({"proofs/Old.lean": SHORT})
