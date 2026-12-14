@@ -3,6 +3,10 @@
 # It reads the pull request with the workflow's own GitHub token and sends it with an OIDC token that proves to the
 # site where the request comes from, so the site needs no GitHub API call of its own (anonymous calls are rate-limited).
 set -euo pipefail
+if [[ ${1:-} == --batch ]]; then
+  [[ ${OMA_CREDIT_BATCH:-0} == 1 ]] || { echo 'batch credit requires OMA_CREDIT_BATCH=1' >&2; exit 1; }
+  exec python3 -I "$(dirname "$0")/credit_batch.py" send "$2" "$3"
+fi
 PR="$1"
 # An API, payload or authentication error can exit early under set -e.
 # Keep the PR retryable on every nonterminal exit.
@@ -108,7 +112,7 @@ if [ -n "${LEDGER_FILE:-}" ]; then
     && timeout 40 python3 -I "$(dirname "$0")/ledger_entry.py" ledger_pr.json ledger_files.json; } >/dev/null 2>&1 || true
 fi
 oidc=""
-if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+if [[ ${OMA_CREDIT_BATCH:-0} != 1 && -n ${ACTIONS_ID_TOKEN_REQUEST_URL:-} ]]; then
   oidc=$(curl -sS -m 30 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=lefttosolve.com" | jq -r '.value // ""')
 fi
 jq -n --argjson pr "$pr" --argjson files "$files" --arg oidc "$oidc" --rawfile source merged_source --arg blob "$blob" '{
@@ -116,6 +120,16 @@ jq -n --argjson pr "$pr" --argjson files "$files" --arg oidc "$oidc" --rawfile s
   mergeSha: $pr.merge_commit_sha, url: $pr.html_url, openedAt: ($pr.created_at // null), mergedAt: ($pr.merged_at // null),
   files: [$files[] | {filename, status}]
 } + (if $blob == "" then {} else {source: $source, sourceBlob: $blob} end)' > credit.json
+# Preparation performs the same ownership/source checks, but neither authenticates nor sends credit.
+if [[ ${OMA_CREDIT_BATCH:-0} == 1 ]]; then
+  if [[ -n ${CREDIT_PREPARE:-} ]]; then
+    cp credit.json "$CREDIT_PREPARE"
+    echo '{"prepared":true}'
+    exit 0
+  fi
+  python3 -I "$(dirname "$0")/credit_batch.py" single credit.json
+  exit $?
+fi
 # The site answers {"ok":true} when the credit is recorded. A transient error (GitHub or database busy, merge not seen
 # yet) is retried here, then handed to the merger (CREDIT_RETRY_FILE), which retries it every 10 minutes; a refusal
 # for a reason that will not change (unknown problem, bad reduction) is final. not_formalized_yet is not final: the

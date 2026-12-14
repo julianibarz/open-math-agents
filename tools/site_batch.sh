@@ -851,6 +851,17 @@ held_due() {
 # answer is final (the errors tools/credit.sh treats as final: unknown problem, bad reduction...), never sent again; any
 # other failure is owed, sent again by the sweep. not_formalized_yet is owed, not refused: the Worker answers it from its
 # build-time catalogue, so a statement formalized after the last deploy is credited once a later deploy has it
+[[ ${OMA_CREDIT_BATCH:-0} != 1 ]] || : > "$BC/credit-batch.jsonl"
+credit_flush() {
+  [[ ${OMA_CREDIT_BATCH:-0} == 1 && -s $BC/credit-batch.jsonl ]] || return 0
+  : > "$BC/credit-results.jsonl" || return 0   # never accept an earlier run's answers if this invocation fails
+  CREDIT_BATCH_OIDC="$(token)" python3 -I "$ROOT/tools/credit_batch.py" send \
+    "$BC/credit-batch.jsonl" "$BC/credit-results.jsonl" || true
+  [[ -s $BC/credit-results.jsonl ]] || return 0
+  jq -r '[.id, .state] | @tsv' "$BC/credit-results.jsonl" > "$BC/credit-states"
+  awk 'FILENAME == ARGV[1] { a[$1]=$2; next } { if ($1 in a) print $1, a[$1]; else print }' \
+    "$BC/credit-states" "$BC/credits" > "$BC/credits.new" && mv "$BC/credits.new" "$BC/credits"
+}
 credit_one() {
   local seq=$1 p=$2 c=$3 st=$4 due rc fr out at
   due=$(held_due "$c" "$p"); rc=$?
@@ -865,6 +876,13 @@ credit_one() {
   # it, when the site recorded the landing)
   at=$("${G[@]}" log -1 --format=%ct "$c" 2>/dev/null) || at=""
   if [[ $at =~ ^[0-9]+$ ]]; then at=$(date -u -d "@$at" +%Y-%m-%dT%H:%M:%SZ); else at=""; fi
+  if [[ ${OMA_CREDIT_BATCH:-0} == 1 ]]; then
+    jq -nc --arg id "$seq" --argjson r "$seq" --arg c "$c" --arg s "$st" --arg at "$at" \
+      '{id: $id, item: ({receipt: $r, mergeSha: $c, status: $s} + (if $at == "" then {} else {mergedAt: $at} end))}' \
+      >> "$BC/credit-batch.jsonl"
+    echo owed   # changed only after an individual batch acknowledgement
+    return
+  fi
   out=$(curl -sS -m 30 -H 'Content-Type: application/json' --data-binary \
     "$(jq -nc --arg o "$(token)" --argjson r "$seq" --arg c "$c" --arg s "$st" --arg at "$at" \
       '{oidc: $o, receipt: $r, mergeSha: $c, status: $s} + (if $at == "" then {} else {mergedAt: $at} end)')" \
@@ -894,6 +912,7 @@ if [[ ${1:-} == --sweep ]]; then
     st=added; (( ot == 0 )) && st=modified
     printf '%s %s\n' "$seq" "$(credit_one "$seq" "$p" "$c" "$st")" >> "$BC/credits"
   done < <(jq -r '.files[] | [.seq, .path, .landedSha] | @tsv' <<< "$ans")
+  credit_flush
   [[ -s $BC/credits ]] || { log "no credit owed"; exit 0; }
   queue_api "$(jq -nc --argjson r "$(credit_json < "$BC/credits")" '{action: "credit", results: $r}')" > /dev/null ||
     die "could not record the credit states"
@@ -2434,6 +2453,7 @@ for (( i = 0; i < N; i++ )); do
   st=added; [[ ${STATUS[$i]} == M ]] && st=modified
   printf '%s %s\n' "${SEQ[$i]}" "$(credit_one "${SEQ[$i]}" "${PATHS[$i]}" "${LANDED_AT[$i]}" "$st")" >> "$BC/credits"
 done
+credit_flush
 if [[ -s $BC/credits ]]; then
   queue_api "$(jq -nc --argjson r "$(credit_json < "$BC/credits")" '{action: "credit", results: $r}')" > /dev/null ||
     log "could not record the credit states (the sweep sends the credit again)"
