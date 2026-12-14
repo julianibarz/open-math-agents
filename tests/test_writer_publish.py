@@ -23,6 +23,10 @@ class PublisherTest(unittest.TestCase):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        # The sole publisher's main lock (git_merge.sh's lock 8 on a runner): a private one per test.
+        lock = patch.object(writer, 'MAIN_LOCK', self.root / 'main.lock', create=True)
+        lock.start()
+        self.addCleanup(lock.stop)
         self.repo = self.root / 'base'
         self.remote = self.root / 'remote.git'
         writer.git(self.root, 'init', '-q', '-b', 'main', self.repo)
@@ -106,6 +110,32 @@ class PublisherTest(unittest.TestCase):
         self.assertTrue(writer.inputs_match(self.repo, main, self.rows[1]))
         self.assertFalse(path.exists())
         self.assertEqual(self.git('--no-optional-locks', 'status', '--porcelain'), '')
+
+    def test_prepare_pool_survives_the_futures_its_close_cancelled(self):
+        # Round 2: one timed-out check closes the pool (cancel_futures=True); the next future then raises
+        # CancelledError, which is an Exception the loop did not catch: the publisher crashed (reproduced).
+        from concurrent.futures import CancelledError, TimeoutError as FutureTimeout
+
+        class Finished:
+            def __init__(self, error):
+                self.error = error
+
+            def result(self, timeout=None):
+                raise self.error
+
+        futures = iter([Finished(FutureTimeout()), Finished(CancelledError())])
+
+        class Executor:
+            def submit(self, *args):
+                return next(futures)
+
+            def shutdown(self, **options):
+                pass
+
+        pool = writer.PreparePool(self.repo, 2)
+        pool.executor = Executor()
+        self.assertEqual(pool.check(self.main, self.rows[:2]), [None, None])
+        self.assertIsNone(pool.executor)
 
     def prepare(self):
         return writer.prepare(self.repo, self.github, self.tips, self.rows,
@@ -373,6 +403,45 @@ exec "$@"
             writer.fetch_refs(cold, [writer.MAIN])
             self.assertEqual(writer.git(cold, 'cat-file', '-t', self.git('rev-parse', 'HEAD')), 'commit')
 
+    def test_legacy_recovery_with_phase_b_off_asks_a_028_store_nothing_more_than_main(self):
+        # Round 13: with every Phase B control off (no .github/merger-publisher, publisher-lanes, merger-intake) and the
+        # dedicated writer's control off too, an existing ownership ref starts legacy recovery, whose loop ticks every
+        # 5 s outside persistent(): each store() is a psql process of its own. 35cae53's give_back_lane_rows() asked the
+        # store again on every idle tick (~720 extra connections an hour on a 028 store with no Phase B history). Now
+        # the lane rows come from the tick's own waiting() read: the tick asks only main's questions, counted at psql.
+        private, order, deadline = self.setup_handoff()
+        shared = self.root / 'base/.github'
+        for name in ('merger-dedicated-writer', 'merger-review-order'):
+            (shared / name).unlink()
+        for name in ('merger-publisher', 'publisher-lanes', 'merger-intake'):
+            self.assertFalse((shared / name).exists())
+        shim = self.root / 'shim'
+        shim.mkdir()
+        calls = self.root / 'psql-calls'
+        (shim / 'psql').write_text(
+            '#!/bin/bash\n'
+            'query=$(cat)\n'
+            'printf \'%s\\0\' "$query" >> "$PSQL_CALLS"\n'
+            # A 028-only store, idle: nothing waiting, no attempt, admission closed, cooled down. Its rows carry no lane.
+            'case $query in\n'
+            '  *"merger_handoff.waiting()"*|*"merger_handoff.attempt"*) ;;\n'
+            '  *"merger_handoff.admission(NULL)"*|*"merger_handoff.cooled_down()"*) echo t ;;\n'
+            '  *) echo "unexpected: $query" >&2; exit 3 ;;\n'
+            'esac\n')
+        (shim / 'psql').chmod(0o755)
+        publisher = writer.Publisher(self.root, order, private, self.github, deadline, self.root / 'main.lock',
+                                     self.read, lambda: True, lambda *_: self.fail('pushed with every control off'))
+        environment = dict(PATH=f"{shim}:{os.environ['PATH']}", PSQL_CALLS=str(calls), OMA_WRITER_PG_URL='')
+        with patch.dict(os.environ, environment):
+            for _ in range(3):
+                calls.unlink(missing_ok=True)
+                self.assertIsNone(publisher.tick())
+                queries = [q for q in calls.read_text().split('\0') if q]
+                # main's idle legacy tick: the reviews, the attempt, admission closed, the reviews again, cooled down.
+                self.assertEqual(len(queries), 5, queries)
+                self.assertEqual(sum('merger_handoff.waiting()' in q for q in queries), 2, queries)
+                self.assertFalse([q for q in queries if 'lane' in q], queries)
+
     def test_locked_checkout_stops_admission_and_returns_unstaged_reviews(self):
         private, order, deadline = self.setup_handoff()
         lock = private / '.git/shallow.lock'
@@ -386,6 +455,7 @@ exec "$@"
         with (patch.object(writer, 'store', return_value='t'),
               patch.object(writer, 'current_plan', return_value=None),
               patch.object(writer, 'waiting', return_value=self.rows),
+              patch.object(writer, 'give_back_lane_rows'),  # (a store that answers 't' to everything holds no lane row)
               patch.object(writer, 'return_to_review') as returned):
             self.assertTrue(writer.replace_locked_checkout(self.root, private, deadline))
             self.assertFalse(grant.exists())
@@ -575,6 +645,7 @@ exec "$@"
         with (patch.object(writer, 'store', return_value='t'),
               patch.object(writer, 'current_plan', return_value=None),
               patch.object(writer, 'waiting', return_value=self.rows),
+              patch.object(writer, 'give_back_lane_rows'),  # (a store that answers 't' to everything holds no lane row)
               patch.object(writer, 'restore_completed')):
             publisher.tick()
             fenced = writer.remote_tips(private)
@@ -677,6 +748,542 @@ exec "$@"
         self.assertIn('filing-order claim for PR #5', verify_teardown(saved))
         checkpoint(cold / 'review-rows', saved)
         self.assertIsNone(verify_teardown(saved))
+
+
+# --- PB3: the sole publisher (.github/merger-publisher use) --------------------------------------------------------
+# The durable store is stubbed at the Python boundary (store): FakeHandoff answers the SQL the publisher sends with the
+# semantics migration 035 must give it (PB3-CHANGES.md, "needs from 035"). Git, the remote and the checks are real.
+import re as _re
+import threading as _threading
+import writer_admission
+
+GIT_VERSION = tuple(int(part) for part in _re.findall(r'\d+', subprocess.check_output(['git', '--version'], text=True))[:2])
+
+
+def compat_local_commits(repo, oids):
+    # git < 2.44 has no --no-lazy-fetch (the runners have a newer git). Same answer for these non-partial clones.
+    ordered = sorted(oids)
+    if not ordered:
+        return set()
+    records = writer.git(repo, 'cat-file', '--batch-check=%(objectname) %(objecttype)',
+                         data='\n'.join(ordered) + '\n').splitlines()
+    return {oid for oid, record in zip(ordered, records, strict=True) if record == f'{oid} commit'}
+
+
+def _literals(sql):
+    return [bytes.fromhex(value).decode() for value in _re.findall(r"decode\('([0-9a-f]*)', 'hex'\)", sql)]
+
+
+class FakeHandoff:
+    """merger_handoff after migration 035, at the Python boundary."""
+
+    def __init__(self):
+        self.rows, self.attempt, self.admit_until = {}, None, None
+        self.attempted_at = self.settled_at = None
+        self.credits = []
+        self.lock = _threading.Lock()
+        self.sql = []
+
+    def admission(self, until):
+        with self.lock:
+            self.admit_until = until
+
+    def admitting(self, at=None):
+        return self.admit_until is not None and self.admit_until > (at or time.time())
+
+    def offer(self, row, filing_at):
+        with self.lock:
+            existing = self.rows.get(row['id'])
+            if existing is not None:
+                return existing['disposition'] or 'acknowledged'
+            if not self.admitting():
+                return 'closed'
+            self.rows[row['id']] = dict(row, lane='pr', ref_key=str(row['pr']), filing_at=filing_at, disposition=None)
+            return 'acknowledged'
+
+    def undecided(self):
+        return sorted((r for r in self.rows.values() if r['disposition'] is None), key=lambda r: (r['filing_at'], r['id']))
+
+    def __call__(self, sql):
+        with self.lock:
+            self.sql.append(sql)
+            if 'merger_handoff.admission(NULL)' in sql:
+                self.admit_until = None
+                return 't'
+            if match := _re.search(r'merger_handoff\.admission\(to_timestamp\((\d+)\)(, true)?\)', sql):
+                self.admit_until = int(match[1])
+                return 't'
+            if 'merger_handoff.frontier_by_lane(' in sql:
+                seen, out = set(), []
+                for row in self.undecided():
+                    if row['path'] not in seen:
+                        seen.add(row['path'])
+                        out.append(json.dumps({k: v for k, v in row.items() if k != 'disposition'}))
+                return '\n'.join(out)
+            if 'FROM merger_handoff.attempt' in sql:
+                return json.dumps(self.attempt) if self.attempt else ''
+            if 'merger_handoff.stage(' in sql:
+                plan = json.loads(_literals(sql)[0])
+                gap = int(_re.search(r'::jsonb, (\d+)\)', sql)[1])
+                now = time.time()
+                if self.attempt or (self.attempted_at and self.attempted_at + gap > now):
+                    return 'f'
+                if any(self.rows[m['id']]['disposition'] is not None for m in plan['members']):
+                    return 'f'
+                self.attempt, self.attempted_at = plan, now
+                return 't'
+            if 'merger_handoff.confirm(' in sql:
+                main, journal = _literals(sql)
+                if not self.attempt or (self.attempt['main_after'], self.attempt['journal_after']) != (main, journal):
+                    return 'f'
+                for member in self.attempt['members']:
+                    self.rows[member['id']]['disposition'] = 'merged'
+                    self.credits.append((member['id'], member['merge']))
+                self.attempt, self.settled_at = None, time.time()
+                return 't'
+            if 'merger_handoff.return_to_review(' in sql:
+                if self.attempt:
+                    return 'f'
+                for number in _re.search(r'ARRAY\[([0-9,]*)\]', sql)[1].split(','):
+                    if self.rows.get(int(number), {}).get('disposition', 'x') is None:
+                        self.rows[int(number)]['disposition'] = 'retry'
+                return 't'
+            if 'merger_handoff.completed()' in sql:
+                merges = dict(self.credits)
+                return '\n'.join(json.dumps(dict(pr=r['pr'], head=r['head'], merge=merges[r['id']],
+                                                 queue_row=r['queue_row']))
+                                 for r in self.rows.values() if r['id'] in merges)
+            if 'merger_handoff.waiting()' in sql:
+                return '\n'.join(json.dumps(r) for r in self.undecided())
+            if 'merger_handoff.release_fenced(' in sql:
+                self.attempt = None
+                return 't'
+            if "WHERE lane = 'site'" in sql:  # The staging sweep's gate: the store's record of [site] rows.
+                return 't' if any(r.get('lane') == 'site' for r in self.rows.values()) else 'f'
+        raise AssertionError(f'unexpected SQL: {sql}')
+
+
+class SolePublisherTest(PublisherTest):
+
+    def setUp(self):
+        super().setUp()
+        self.fake = FakeHandoff()
+        for name, target in (('store', self.fake),):
+            for module in (writer, writer_admission):
+                patcher = patch.object(module, name, target)
+                patcher.start()
+                self.addCleanup(patcher.stop)
+        if GIT_VERSION < (2, 44):
+            patcher = patch.object(writer, 'local_commits', compat_local_commits)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def use(self, deadline, text=None):
+        (self.root / 'base/.github/merger-publisher').write_text(text or f'use {deadline}\n')
+
+    def live_read(self, members, missing=None):
+        reply = self.read(members, missing)
+        main = writer.git(self.root, 'ls-remote', self.remote.as_uri(), writer.MAIN).split()[0]
+        reply['data']['repository']['ref']['target']['oid'] = main
+        return reply
+
+    def sole(self, private, order, deadline, **options):
+        return writer.SolePublisher(
+            self.root, order, private, self.github, deadline, options.pop('read', self.live_read),
+            transport=options.pop('transport', lambda *args: writer.git(private, *args, timeout=150)),
+            pool=options.pop('pool', writer.PreparePool(private, 0)),
+            heartbeat=options.pop('heartbeat', writer.AdmissionHeartbeat(send=self.fake.admission)),
+            clock=writer.PushClock(self.root / 'clock'), spacing=lambda: (30, 150), credit=lambda: None, **options)
+
+    def offer(self, row, minute=0):
+        return self.fake.offer(row, f'2026-12-13T10:{minute:02d}:00+00:00')
+
+    def spacing(self, function, workspace=None):
+        return subprocess.run(['bash', '-c', f'source "$1" && {function}', '_', TOOLS / 'merger_spacing.sh'],
+                              cwd=self.root / 'slot', env=dict(os.environ, GITHUB_WORKSPACE=str(workspace or self.root)),
+                              capture_output=True, text=True).returncode
+
+    def test_the_publisher_refuses_to_start_unless_its_landings_carry_the_lanes_line(self):
+        # Round 8: the lanes decide ownership by the Published-by line alone (a commit without it is a lane's own:
+        # credited with no store settle), so the publisher refuses to start (no admission, nothing staged) unless every
+        # landing it builds ends with that line and the lanes' copy of it is the same.
+        self.assertIsNone(writer.published_by_guard())
+        for message in ('[batch] 1 files from @a (#1)\n\nbody', f'x\n{writer.PUBLISHED_BY}\nmore\n'):
+            built = writer.landing_message(message).splitlines()
+            self.assertEqual((built[-1], built.count(writer.PUBLISHED_BY)), (writer.PUBLISHED_BY, 1))
+        other = self.root / 'other'
+        (other / 'tools').mkdir(parents=True)
+        (other / 'tools/batch_lib.sh').write_text('PUBLISHED_BY="Published-by: someone-else"\n')
+        self.assertIn('differs', writer.published_by_guard(other))
+        private, order, deadline = self.setup_handoff()
+        self.use(deadline)
+        opened = []
+        publisher = self.sole(private, order, deadline, heartbeat=writer.AdmissionHeartbeat(send=lambda *a: opened.append(a)))
+        with patch.object(writer, 'landing_message', lambda message: message):
+            with self.assertRaisesRegex(RuntimeError, 'refused to start'):
+                publisher.run()
+        self.assertEqual(opened, [])
+        self.assertFalse((self.root / 'writer-block-main').exists())
+
+    def test_no_ordinary_push_while_use_is_on(self):
+        private, order, deadline = self.setup_handoff()  # The dedicated writer's control is on too.
+        (self.root / 'slot').mkdir()
+        self.assertEqual(self.spacing('merger_publisher_use'), 1)
+        self.use(deadline)
+        self.assertEqual(writer.publisher_control(self.root, deadline), (60, deadline))
+        self.assertIsNone(writer.control(self.root, deadline))  # The dedicated writer yields.
+        self.assertEqual(self.spacing('merger_publisher_use'), 0)
+        # Writer files no longer gate the clock (merger_spacing.sh ignores them under use).
+        (self.root / 'writer-block-main').touch()
+        clock = self.root / 'ordinary-clock'
+        clock.write_text(f'{int(time.time()) - 600}\n')
+        with patch.dict(os.environ, OMA_WRITER_CLOCK=str(clock)):
+            self.assertEqual(self.spacing('OMA_WRITER_SPACING=1 writer_pacing_ready'), 0)
+        for text, expected in ((f'shadow {deadline}\n', 1), (f'off {deadline}\n', 1), ('use 1000000000\n', 1),
+                               (f'use {deadline} 61\n', 1), (f'use {deadline} 40\n', 0)):
+            self.use(deadline, text)
+            self.assertEqual(self.spacing('merger_publisher_use'), expected, text)
+            self.assertEqual(writer.publisher_control(self.root, deadline),
+                             (40, deadline) if expected == 0 else None, text)
+        self.use(deadline)
+        for row in self.rows:
+            self.fake.rows[row['id']] = dict(row, lane='pr', ref_key=str(row['pr']), disposition=None,
+                                             filing_at=f"2026-12-13T10:0{row['pr']}:00+00:00")
+        # A dedicated-writer process still running at the switch only drains: no push, rows go back to review.
+        legacy = writer.Publisher(self.root, order, private, self.github, deadline, self.root / 'main.lock',
+                                  self.read, lambda: True, lambda *_: self.fail('ordinary transport while use is on'))
+        legacy.tick()
+        self.assertEqual(writer.remote_tips(private), self.tips)
+        self.assertEqual({r['disposition'] for r in self.fake.rows.values()}, {'retry'})
+        for row in self.fake.rows.values():
+            row['disposition'] = None
+        # The sole publisher lands all three as one 2-parent chain, with no writer coordination files.
+        publisher = self.sole(private, order, deadline)
+        publisher.heartbeat.open(deadline)
+        publisher.observe()
+        publisher.turn(60, 30, 150)
+        publisher.heartbeat.stop()
+        remote = writer.remote_tips(private)
+        before = self.main
+        merges = dict(self.fake.credits)
+        self.assertEqual(sorted(merges), [1, 2, 3])
+        for row in self.rows:
+            self.assertEqual(writer.git(private, 'show', '-s', '--format=%P', merges[row['id']]),
+                             f"{before} {row['head']}")
+            before = merges[row['id']]
+        self.assertEqual(remote[writer.MAIN], before)
+        for name in writer.LEGACY_WRITER_FILES:
+            self.assertFalse((self.root / name).exists(), name)
+        start, end = publisher.clock.read()
+        self.assertTrue(start <= end <= time.time())
+        self.assertEqual(publisher.clock.due(30), start + 30)  # Start-based gap: the cool-down is gap - push time.
+        self.assertEqual(len(list((self.root / 'done').glob('pr.*'))), 3)
+
+    def test_admission_survives_a_300_second_turn(self):
+        # Time scaled 1:200. Heartbeat every 60 s for a 15-minute window; the push takes 300 s.
+        private, order, deadline = self.setup_handoff()
+        self.use(deadline)
+        scale = 1 / 200
+        heartbeat = writer.AdmissionHeartbeat(interval=60 * scale, window=900 * scale, send=self.fake.admission)
+        samples, offers = [], []
+
+        def slow_push(*args):
+            start = time.monotonic()
+            while time.monotonic() - start < 300 * scale:
+                samples.append(self.fake.admitting())
+                if not offers and time.monotonic() - start > 250 * scale:
+                    late = dict(self.rows[2], id=7)
+                    offers.append(self.fake.offer(late, '2026-12-13T11:00:00+00:00'))
+                time.sleep(0.01)
+            writer.git(private, *args, timeout=150)
+
+        for row in self.rows[:2]:
+            self.assertEqual(self.offer(row), 'closed')  # Not yet admitting.
+        publisher = self.sole(private, order, deadline, transport=slow_push, heartbeat=heartbeat)
+        heartbeat.open(deadline)
+        time.sleep(0.05)
+        for row in self.rows[:2]:
+            self.assertEqual(self.offer(row, row['pr']), 'acknowledged')
+        publisher.observe()
+        beats = heartbeat.beats
+        publisher.turn(60, 30, 150)
+        heartbeat.stop()
+        self.assertTrue(samples and all(samples), 'admission lapsed during the turn')
+        self.assertEqual(offers, ['acknowledged'])
+        self.assertGreaterEqual(heartbeat.beats - beats, 4)
+        self.assertEqual(sorted(dict(self.fake.credits)), [1, 2])
+
+    def run_offer(self, status, slot):
+        tool = slot / 'stub_admission.py'
+        tool.write_text(
+            'import json, os, shutil, sys\n'
+            'action = sys.argv[1]\n'
+            'if action == "inspect":\n'
+            '    print(json.dumps(dict(pr=int(sys.argv[4]), head=sys.argv[5], path=sys.argv[6], mode=sys.argv[7],\n'
+            '          checked_base="c"*40, policy_tree="d"*40, blob="e"*40, queue_row=open(sys.argv[3]).read().strip())))\n'
+            'elif action == "offer-lane":\n'
+            '    shutil.copy(sys.argv[6], "offered.json")\n'
+            '    open("offer-args", "w").write(" ".join(sys.argv[1:6]))\n'
+            '    status = os.environ["STUB_STATUS"]\n'
+            '    sys.exit(1) if status == "error" else print(status)\n')
+        env = dict(os.environ, PR='12', HEAD_SHA='a' * 40, FPATH='proofs/p12.lean', MODE='new', RELINT='relint.json',
+                   OMA_ORDER_ROW=str(slot / 'review-rows/101.1'), OMA_WRITER_TURN=str(slot / 'writer-turns/101.1'),
+                   PUBLISHER_ADMISSION_TOOL=str(tool), STUB_STATUS=status)
+        for name in ('writer-pending.flag', 'offered.json', 'offer-args'):
+            (slot / name).unlink(missing_ok=True)
+        shutil.rmtree(slot / 'writer-turns', ignore_errors=True)
+        return subprocess.run(['bash', '-c', 'source "$1" && publisher_offer', '_', TOOLS / 'publisher_offer.sh'],
+                              cwd=slot, env=env, capture_output=True, text=True)
+
+    def test_closed_offer_exits_75_and_keeps_the_row(self):
+        slot = self.root / 'work_1'
+        (slot / 'review-rows').mkdir(parents=True)
+        row = f"101\t{'a' * 40}\t1\turl\ttime\tsuccess\tcheck-proof #12\n"
+        (slot / 'review-rows/101.1').write_text(row)
+        (slot / 'pr.json').write_text(json.dumps(dict(created_at='2026-12-13T09:30:00Z', draft=False)))
+        for status in ('closed', 'full', 'retry', 'error', 'garbled'):
+            with self.subTest(status=status):
+                result = self.run_offer(status, slot)
+                self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+                self.assertIn('publisher offer deferred', result.stdout)
+                self.assertEqual((slot / 'review-rows/101.1').read_text(), row)  # The row is kept ...
+                self.assertEqual((slot / 'writer-turns/101.1').read_text(), '12\tproofs/p12.lean\n')  # ... with its turn.
+                self.assertFalse((slot / 'writer-pending.flag').exists())
+        for status, pending in (('acknowledged', True), ('conflict', True), ('merged', False)):
+            with self.subTest(status=status):
+                result = self.run_offer(status, slot)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((slot / 'writer-pending.flag').exists(), pending)
+        self.assertEqual((slot / 'offer-args').read_text(), f"offer-lane pr 12 {'a' * 40} 2026-12-13T09:30:00Z")
+        offered = json.loads((slot / 'offered.json').read_text())
+        self.assertEqual((offered['files'], offered['receipts'], offered['parents']),
+                         ([dict(path='proofs/p12.lean', blob='e' * 40, mode='new')], [], ['a' * 40]))
+        self.assertEqual(offered['checked_base'], 'c' * 40)
+        # The request is exactly what the real offer-lane accepts (track A's lane_request rejects unknown fields).
+        writer_admission.lane_request('pr', '12', 'a' * 40, '2026-12-13T09:30:00Z', offered)
+        # A missing filing time is a deferral too, never an exit 1.
+        (slot / 'pr.json').write_text('{}')
+        self.assertEqual(self.run_offer('acknowledged', slot).returncode, 75)
+        # The dispatcher does not count the deferral against the row's retry back-off.
+        self.assertIn('publisher offer deferred', (TOOLS / 'merger_loop.sh').read_text())
+
+    def test_plan_stays_valid_across_turns(self):
+        private, order, deadline = self.setup_handoff()
+        self.use(deadline)
+        self.fake.admission(deadline)
+        publisher = self.sole(private, order, deadline)
+        for row in self.rows[:2]:
+            self.assertEqual(self.offer(row, row['pr']), 'acknowledged')
+        with (patch.object(writer, 'inputs_match', wraps=writer.inputs_match) as checks,
+              patch.object(writer, 'remote_tips', wraps=writer.remote_tips) as reads):
+            publisher.observe()
+            self.assertEqual(len(publisher.prepare(60)), 2)  # Between turns.
+            self.assertEqual(checks.call_count, 2)
+            reads.reset_mock()
+            publisher.turn(60, 30, 150)
+            self.assertEqual((checks.call_count, reads.call_count, publisher.rebuilds), (2, 1, 0))
+            first = publisher.tips[writer.MAIN]
+            self.assertEqual(writer.remote_tips(private)[writer.MAIN], first)
+            # A new offer arrives; only it is checked, at the publisher's own new main, before the next turn.
+            self.assertEqual(self.offer(self.rows[2], 3), 'acknowledged')
+            self.assertEqual(len(publisher.prepare(60)), 1)
+            self.assertEqual(checks.call_count, 3)
+            reads.reset_mock()
+            publisher.turn(60, 0, 150)  # Called directly: the push clock has already waited out the gap.
+            self.assertEqual((checks.call_count, reads.call_count, publisher.rebuilds), (3, 1, 0))
+        self.assertEqual(sorted(dict(self.fake.credits)), [1, 2, 3])
+        second = writer.remote_tips(private)[writer.MAIN]
+        self.assertEqual(writer.git(private, 'show', '-s', '--format=%P', second), f"{first} {self.rows[2]['head']}")
+        # Only another writer moving main invalidates the plan.
+        self.git('fetch', '-q', 'origin', writer.MAIN)
+        other = self.git('commit-tree', 'FETCH_HEAD^{tree}', '-p', 'FETCH_HEAD', '-m', 'maintainer')
+        self.git('push', '-q', 'origin', f'{other}:{writer.MAIN}')
+        publisher.turn(60, 0, 150)
+        self.assertEqual(publisher.rebuilds, 1)
+        self.assertEqual(publisher.tips[writer.MAIN], other)
+
+    def test_pool_prepare_equals_serial_prepare(self):
+        private, order, deadline = self.setup_handoff()
+        main = self.main
+        wrong = dict(self.rows[0], id=9, blob='a' * 40)
+        taken = dict(self.rows[1], id=10, mode='replace')  # Not on main: a replacement of nothing.
+        rows = [*self.rows, wrong, taken]
+        serial = writer.PreparePool(private, 0).check(main, rows)
+        pool = writer.PreparePool(private, 2, id_cache=self.root / 'lint-ids')
+        try:
+            self.assertEqual(serial, [True, True, True, False, False])
+            self.assertEqual(pool.check(main, rows), serial)
+            self.assertEqual(pool.check(main, list(reversed(rows))), list(reversed(serial)))
+            # Same selection through the publisher, pool or serial.
+            self.use(deadline)
+            self.fake.admission(deadline)
+            for row in self.rows:
+                self.offer(row, row['pr'])
+            ready = {}
+            for name, prepare_pool in (('serial', writer.PreparePool(private, 0)), ('pool', pool)):
+                publisher = self.sole(private, order, deadline, pool=prepare_pool)
+                publisher.owner = self.tips[writer.OWNER]
+                publisher.tips = dict(self.tips)
+                ready[name] = [row['id'] for row in publisher.prepare(60)]
+            self.assertEqual(ready['pool'], ready['serial'])
+            self.assertEqual(ready['serial'], [1, 2, 3])
+        finally:
+            pool.close()
+        # Workers check in their own worktrees: the publisher's checkout is untouched.
+        self.assertEqual(writer.git(private, '--no-optional-locks', 'status', '--porcelain', '--', 'proofs'), '')
+
+    def test_step_keeps_its_own_clock_and_drains_when_the_control_goes(self):
+        private, order, deadline = self.setup_handoff()
+        self.use(deadline)
+        publisher = self.sole(private, order, deadline)
+        clock = publisher.clock
+        clock.path.write_text(f'{int(time.time())}\n')  # Another writer's (or a restart's) stamp: end + gap.
+        with patch.object(writer.publication_guard, 'planning_subset',
+                          side_effect=lambda *_: self.fail('turn before the gap')):
+            delay = publisher.step()  # Opens admission, observes, prepares between turns.
+        self.assertTrue(0.5 <= delay <= 5)
+        self.assertTrue(self.fake.admitting())
+        for row in self.rows:
+            self.offer(row, row['pr'])
+        clock.path.write_text(f'{int(time.time()) - 31}\n')
+        self.assertEqual(publisher.step(), 1)
+        self.assertEqual(sorted(dict(self.fake.credits)), [1, 2, 3])
+        start, end = clock.read()
+        self.assertIsNotNone(start)
+        # The next turn is due gap seconds after this push's start, whatever the push took.
+        self.assertEqual(clock.due(30), max(start + 30, end))
+        (self.root / 'base/.github/merger-publisher').unlink()
+        late = dict(self.rows[0], id=8, pr=8, queue_row=self.rows[0]['queue_row'].replace('101\t', '108\t', 1))
+        self.fake.rows[8] = dict(late, lane='pr', ref_key='8', filing_at='2026-12-13T11:00:00+00:00', disposition=None)
+        self.assertIsNone(publisher.step())  # Drained.
+        publisher.heartbeat.stop()
+        self.assertFalse(self.fake.admitting())
+        self.assertEqual(self.fake.rows[8]['disposition'], 'retry')
+        self.assertEqual((self.root / 'review-rows/108.1').read_text(), late['queue_row'] + '\n')
+        self.assertEqual((self.root / 'writer-turns/108.1').read_text(), f"8\t{late['path']}\n")
+
+    def test_lost_confirm_reply_does_not_wedge_the_publisher(self):
+        private, order, deadline = self.setup_handoff()
+        self.use(deadline)
+        self.fake.admission(deadline)
+        publisher = self.sole(private, order, deadline)
+        for row in self.rows[:2]:
+            self.assertEqual(self.offer(row, row['pr']), 'acknowledged')
+        publisher.observe()
+        before = publisher.owner
+        lost = []
+
+        def lossy(sql):
+            answer = self.fake(sql)
+            if 'merger_handoff.confirm(' in sql and not lost:
+                lost.append(answer)  # confirm() committed; its reply never arrives.
+                raise RuntimeError('durable acknowledgement could not be confirmed')
+            return answer
+
+        with patch.object(writer, 'store', lossy):
+            with self.assertRaises(RuntimeError):
+                publisher.turn(60, 30, 150)
+        publisher.tips = None  # As run() does after a deferral.
+        self.assertEqual(lost, ['t'])
+        self.assertIsNone(self.fake.attempt)
+        remote = writer.remote_tips(private)
+        self.assertNotEqual(remote[writer.OWNER], before)
+        self.assertEqual(len(list((self.root / 'done').glob('pr.*'))), 0)
+        # The next pass reconciles from main and the journal: no "lost ownership", the landing is settled.
+        publisher.observe()
+        self.assertEqual(publisher.owner, remote[writer.OWNER])
+        self.assertIsNone(publisher.inflight)
+        self.assertEqual(len(list((self.root / 'done').glob('pr.*'))), 2)
+        self.assertEqual(self.offer(self.rows[2], 3), 'acknowledged')
+        publisher.turn(60, 0, 150)
+        self.assertEqual(sorted(dict(self.fake.credits)), [1, 2, 3])
+        # Another writer's owner is still refused.
+        self.git('fetch', '-q', 'origin', writer.OWNER)
+        other = self.git('commit-tree', self.git('mktree', data=''), '-p', 'FETCH_HEAD', '-m', 'someone else')
+        self.git('push', '-q', '-f', 'origin', f'{other}:{writer.OWNER}')
+        with self.assertRaisesRegex(RuntimeError, 'lost ownership'):
+            publisher.observe()
+
+    def test_filing_order_is_checked_again_right_before_the_push(self):
+        private, order, deadline = self.setup_handoff()
+        self.use(deadline)
+        self.fake.admission(deadline)
+        publisher = self.sole(private, order, deadline)
+        for row in self.rows:
+            self.assertEqual(self.offer(row, row['pr']), 'acknowledged')
+        publisher.observe()
+        late = self.rows[1]
+        real = writer.publication_guard.planning_subset
+
+        def older_review_appears(*args):
+            # While the turn reads GitHub and builds the chain, an older ordinary review takes a planned path.
+            (self.root / 'writer-turns').mkdir(exist_ok=True)
+            (self.root / 'writer-turns/7.1').write_text(f"1\t{late['path']}\n")
+            return real(*args)
+
+        with patch.object(writer.publication_guard, 'planning_subset', side_effect=older_review_appears):
+            publisher.turn(60, 30, 150)
+        # The late row stays behind its older review; the turn builds the push again without it and lands the others
+        # (round 3: the filing order and the eligibility read are the last steps, inside publish_chain).
+        self.assertEqual(sorted(dict(self.fake.credits)), [1, 3])
+        self.assertIsNone(self.fake.rows[2]['disposition'])
+        self.assertNotIn(late['path'], writer.git(private, 'ls-tree', '-r', '--name-only',
+                                                  writer.remote_tips(private)[writer.MAIN]))
+
+    def test_idle_publisher_reads_the_remote_once_per_turn(self):
+        private, order, deadline = self.setup_handoff()
+        self.use(deadline)
+        publisher = self.sole(private, order, deadline)
+        with patch.object(writer, 'remote_tips', wraps=writer.remote_tips) as reads:
+            delays = [publisher.step()]  # Observes (and fences), then one empty turn: its one ls-remote.
+            first = reads.call_count
+            delays += [publisher.step() for _ in range(20)]  # No rows at all: the publisher only waits.
+            publisher.heartbeat.stop()
+        # Then it sleeps toward the next turn, a gap later: no ls-remote on the passes in between (was one a second).
+        self.assertEqual(reads.call_count, first, delays)
+        self.assertTrue(all(delay >= 0.5 for delay in delays[1:]), delays)
+        self.assertGreater(publisher.not_before, time.time() + 25)
+
+    def test_switch_off_overrides_a_stale_slot_control_and_use_gates_api_merges(self):
+        private, order, deadline = self.setup_handoff()
+        slot = self.root / 'slot'
+        (slot / 'base/.github').mkdir(parents=True)
+        (slot / 'base/tools').mkdir()
+        (slot / 'base/tools/merge_by_git').touch()
+        (slot / 'base/.github/merger-publisher').write_text(f'use {deadline}\n')  # The slot's checkout is stale.
+        self.use(deadline)
+        self.assertEqual(self.spacing('merger_publisher_use'), 0)
+        self.assertEqual(self.spacing('gh() { return 9; }; writer_api_merge pr merge 1'), 75)
+        for text in (f'off {deadline}\n', None):
+            if text:
+                self.use(deadline, text)
+            else:
+                (self.root / 'base/.github/merger-publisher').unlink()
+            self.assertEqual(self.spacing('merger_publisher_use'), 1, text)  # The dispatcher's copy decides.
+            self.assertEqual(self.spacing('gh() { return 9; }; writer_api_merge pr merge 1'), 9, text)
+        # Nor does a slot that sees use before its dispatcher start a second writer.
+        (slot / 'base/.github/merger-publisher').write_text(f'use {deadline}\n')
+        self.assertEqual(self.spacing('merger_publisher_use'), 1)
+        # Without a dispatcher checkout the slot's own copy decides.
+        self.assertEqual(self.spacing('merger_publisher_use', workspace=self.root / 'nowhere'), 0)
+        # The backlog pass merges through the API: under use it does nothing at all (not even a listing).
+        self.use(deadline)
+        shutil.copy(TOOLS / 'merger_spacing.sh', self.root / 'base/tools/merger_spacing.sh')
+        stub = self.root / 'bin'
+        stub.mkdir()
+        (stub / 'gh').write_text(f'#!/bin/sh\ntouch {self.root}/gh-called\nexit 1\n')
+        (stub / 'gh').chmod(0o755)
+        env = dict(os.environ, PATH=f"{stub}:{os.environ['PATH']}", GITHUB_WORKSPACE=str(self.root), REPO='o/r')
+        result = subprocess.run(['bash', TOOLS / 'backlog_pass.sh'], cwd=self.root, env=env,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('backlog pass skipped', result.stdout)
+        self.assertFalse((self.root / 'gh-called').exists())
+
+
+# The legacy tests run once, in PublisherTest.
+for _name in [name for name in vars(PublisherTest) if name.startswith('test_')]:
+    setattr(SolePublisherTest, _name, None)
 
 
 if __name__ == '__main__':
