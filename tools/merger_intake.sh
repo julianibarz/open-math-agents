@@ -161,58 +161,65 @@ intake_fetch() {  # $1 root, $2 rows "pr head": runs in the background
   echo "$(date -u +%H:%M:%S) intake: $(python3 -I "$tools/merger_intake.py" write "$root/intake" "$REPO" "$dir/a1" "${answer2[@]}" <<< "$rows")"
 }
 
-# Admissions bound the read: no more pull requests are read than reviews could start now, in queue order: the free
-# review slots (the admission limit, as can_admit_review_slot counts it: TARGET_SLOTS, slots_cap and SLOTS, and GitHub
-# backoff's cap, less the reviews running), at most 32 and the bucket's tokens; nothing while admissions are paused
-# (GH_BACKOFF_UNTIL, tools/merger_backoff.sh), held at that cap, out of tokens or with every slot taken: a read for
-# reviews that cannot start is load for nothing (its records are stale before a slot frees). Nor while new reviews are
-# paused for the budget (budget_low) or the order wait (ORDER_ADMIT_AFTER), nor beyond the rows still queued. The one
-# count of what intake may serve now: the read (intake_batch) and the 60 s refresh of main (intake_refresh_every).
+# Admissions bound the read: no more pull requests are read than reviews could start now, in queue order. Nothing while
+# new reviews are paused for the budget (budget_low) or the order wait (ORDER_ADMIT_AFTER), nor beyond the rows the
+# dispatcher would start (intake_rows), the bucket's tokens or 32. The slots are counted by the dispatcher's own
+# admission pass (intake_admits): a read for reviews that cannot start is load for nothing (its records are stale
+# before a slot frees). The one count of what intake may serve now: the read (intake_batch) and the 60 s refresh of
+# main (intake_refresh_every).
 intake_capacity() {  # $1 now: prints how many queued rows reviews could take now (0: none)
-  local now=$1 max=32 limit=${TARGET_SLOTS:-} cap="" running ready queued=0
+  local now=$1 max=32 queued=0
   # new reviews paused for the budget, or for the order wait (merger_loop.sh: ORDER_ADMIT_AFTER), take nothing
   [[ ! -e ${ROOT:-}/budget_low ]] && (( now >= ${ORDER_ADMIT_AFTER:-0} )) || { printf '0\n'; return 0; }
-  # the reviews running now, not as the last pass counted them (this may run before the pass's running_reviews):
-  # running_reviews (tools/merger_workers.sh) here, in this function's subshell or caller
-  if declare -F running_reviews >/dev/null; then running_reviews; fi
-  running=${RUNNING_REVIEWS:-0}
   # rows the dispatcher would start (intake_rows: its own eligibility filter, merger_pick.sh): none, nothing to take
   queued=$(intake_rows "$max" | wc -l)
   (( queued > 0 )) || { printf '0\n'; return 0; }
   max=$queued
-  if declare -F github_backoff_admits >/dev/null; then
-    github_backoff_admits "$now" || { printf '0\n'; return 0; }
-  fi
   intake_bucket_admits "$now" || { printf '0\n'; return 0; }
   (( INTAKE_TOKENS / 1000 >= max )) || max=$(( INTAKE_TOKENS / 1000 ))
-  [[ $limit =~ ^[1-9][0-9]{0,3}$ && $running =~ ^[0-9]+$ ]] || { printf '0\n'; return 0; }
-  # (can_admit_review_slot: fewer running than slots_cap, or else SLOTS, and than TARGET_SLOTS)
-  cap=${SLOTS:-}
-  if [[ -s ${ROOT:-}/slots_cap ]]; then read -r cap < "$ROOT/slots_cap" || cap=""; fi
-  [[ $cap =~ ^[1-9][0-9]{0,3}$ ]] || { printf '0\n'; return 0; }
-  (( cap >= limit )) || limit=$cap
-  [[ ${GH_BACKOFF_CAP:-0} =~ ^[1-9][0-9]*$ ]] && (( GH_BACKOFF_CAP < limit )) && limit=$GH_BACKOFF_CAP
-  limit=$(( limit - running ))
-  (( limit > 0 )) || limit=0
-  (( limit >= max )) || max=$limit
-  # and only slots ready to take a review now (ready_review_slot): a slot whose copy is being made or is out of date
-  # starts nothing this pass, so a read for it would be stale before it starts
-  ready=$(intake_ready_slots "$now")
-  (( ready >= max )) || max=$ready
-  printf '%s\n' "$max"
+  intake_admits "$now" "$max"
 }
 
-# Idle review slots that ready_review_slot would let start a review now, without its side effects (it starts a copy of
-# a slot that is not ready): no review running, no copy in progress, the slot's copy at the tools in use and younger
-# than SLOT_REFRESH_AGE, and new reviews not paused for disk (as the last pass found). Slots up to LIVE_SLOT_LIMIT
-# (can_admit_review_slot).
+# How many of the next $2 reviews the dispatcher's admission pass (merger_loop.sh) would start now, without its side
+# effects: each idle slot in its order, up to HIGH_SLOT, is asked can_admit_review_slot (tools/merger_workers.sh, the
+# dispatcher's own check: budget_low, LIVE_SLOT_LIMIT, slots_cap, SLOTS and TARGET_SLOTS, the ordering trial and its
+# extra_slots_until grant, TRIAL_END and ORDER_END, the writer handoff) and github_backoff_admits, then whether the
+# slot is ready (intake_slot_ready, in place of ready_review_slot, which starts copies). Each admission counts as a
+# running review for the next slot, as in the pass. The running reviews are counted now (running_reviews), not as the
+# last pass found (this may run before the pass's running_reviews); RUNNING_REVIEWS and WRITER_WAITING are local here,
+# so the dispatcher's are left alone. Without can_admit_review_slot (merger_workers.sh not loaded), nothing.
+intake_admits() {  # $1 now, $2 at most: prints the count
+  local now=$1 want=$2 i n=0 top
+  local RUNNING_REVIEWS=${RUNNING_REVIEWS:-0} WRITER_WAITING=${WRITER_WAITING:-0}
+  declare -F can_admit_review_slot >/dev/null && declare -F running_reviews >/dev/null || { printf '0\n'; return 0; }
+  running_reviews
+  top=${HIGH_SLOT:-${LIVE_SLOT_LIMIT:-${TARGET_SLOTS:-0}}}
+  [[ $top =~ ^[0-9]{1,4}$ && $want =~ ^[0-9]+$ ]] || { printf '0\n'; return 0; }
+  for (( i = 1; i <= top && n < want; i++ )); do
+    if [[ -n ${SPID[$i]:-} ]] && kill -0 "${SPID[$i]}" 2>/dev/null; then continue; fi
+    can_admit_review_slot "$i" || continue
+    if declare -F github_backoff_admits >/dev/null && ! github_backoff_admits "$now"; then continue; fi
+    intake_slot_ready "$i" "$now" || continue
+    n=$(( n + 1 )); RUNNING_REVIEWS=$(( RUNNING_REVIEWS + 1 ))
+  done
+  printf '%s\n' "$n"
+}
+
+# Whether ready_review_slot would let idle slot $1 start a review now, without its side effects (it starts a copy of a
+# slot that is not ready): no copy in progress, the slot's copy at the tools in use and younger than SLOT_REFRESH_AGE,
+# and new reviews not paused for disk (as the last pass found).
+intake_slot_ready() {  # $1 slot, $2 now
+  [[ ${REVIEW_DISK_PAUSED:-0} != 1 && -n ${TOOLS_REV:-} && -z ${SYNC_PIDS[$1]:-} && -d $ROOT/base_$1 &&
+      ${SYNCED[$1]:-} == "$TOOLS_REV" ]] && (( $2 - ${SYNCED_AT[$1]:-0} < ${SLOT_REFRESH_AGE:-900} ))
+}
+
+# Idle review slots ready to start a review now (intake_slot_ready), up to LIVE_SLOT_LIMIT.
 intake_ready_slots() {  # $1 now
   local now=$1 i n=0 top=${LIVE_SLOT_LIMIT:-${TARGET_SLOTS:-0}}
-  [[ $top =~ ^[0-9]{1,4}$ && ${REVIEW_DISK_PAUSED:-0} != 1 && -n ${TOOLS_REV:-} ]] || { printf '0\n'; return 0; }
+  [[ $top =~ ^[0-9]{1,4}$ ]] || { printf '0\n'; return 0; }
   for (( i = 1; i <= top; i++ )); do
     if [[ -n ${SPID[$i]:-} ]] && kill -0 "${SPID[$i]}" 2>/dev/null; then continue; fi
-    [[ -z ${SYNC_PIDS[$i]:-} && -d $ROOT/base_$i && ${SYNCED[$i]:-} == "$TOOLS_REV" ]] &&
-      (( now - ${SYNCED_AT[$i]:-0} < ${SLOT_REFRESH_AGE:-900} )) && n=$(( n + 1 ))
+    intake_slot_ready "$i" "$now" && n=$(( n + 1 ))
   done
   printf '%s\n' "$n"
 }

@@ -12,7 +12,8 @@
 # read and the refresh: it counts the running reviews itself and gives none under budget_low, the order wait or an
 # empty queue; the 60 s refresh also needs a queued row that would use a record. Round 7: only rows the dispatcher would
 # select count (its own eligibility filter, merger_pick.sh): not a head the durable writer owns, nor a second row of a
-# green head already under review.
+# green head already under review. Round 8: the free slots are those the dispatcher's own admission check
+# (can_admit_review_slot) would fill: past SLOTS only in ordering mode under a live extra-slots grant.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 fixture=$(mktemp -d)
@@ -22,7 +23,8 @@ ROOT=$fixture REPO=example/test
 export REPO ROOT
 mkdir -p "$ROOT/base/.github" "$ROOT/base/tools" "$ROOT/done"
 cp "$here/tools/merger_intake.py" "$here/tools/current_revisions.py" "$ROOT/base/tools/"
-source "$here/tools/merger_pick.sh"   # (merger_loop.sh sources it before merger_intake.sh)
+source "$here/tools/merger_workers.sh"   # (merger_loop.sh sources both before merger_intake.sh)
+source "$here/tools/merger_pick.sh"
 source "$here/tools/merger_intake.sh"
 : > "$ROOT/merger_out.txt"
 
@@ -64,6 +66,14 @@ QL=("1	$H7	1	u	t	success	check-proof #7	"
 QI=0
 TARGET_SLOTS=8 SLOTS=8 RUNNING_REVIEWS=0   # (merger_loop.sh: review_worker_target, running_reviews)
 wait_batch() { [[ -z $INTAKE_PID ]] || wait "$INTAKE_PID" || :; }
+# busy <n>: reviews running in slots 1..n (live processes: intake counts the running reviews itself, running_reviews)
+busy() {
+  local i
+  for i in "${!SPID[@]}"; do [[ -z ${SPID[$i]} ]] || { kill "${SPID[$i]}" 2>/dev/null || :; wait "${SPID[$i]}" 2>/dev/null || :; }; done
+  SPID=(); for (( i = 1; i <= $1; i++ )); do sleep 300 & SPID[$i]=$!; done
+  RUNNING_REVIEWS=$1
+}
+trap 'busy 0; rm -rf "$fixture"' EXIT
 
 # off: nothing read
 NOW=$(date +%s)
@@ -184,36 +194,36 @@ rm -f "$ROOT/intake/"*.json "$ROOT/intake/"*.none "$ROOT/done/"*
 n0=$(grep -c . "$ROOT/gh.log")
 GH_BACKOFF_UNTIL=$(( NOW + 1000 )); INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 500 ))"; wait_batch
 [[ $(grep -c . "$ROOT/gh.log") == "$n0" ]] || fail "read while GitHub backoff paused admissions"
-GH_BACKOFF_UNTIL=0 GH_BACKOFF_CAP=4 RUNNING_REVIEWS=4; INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 500 ))"; wait_batch
+GH_BACKOFF_UNTIL=0 GH_BACKOFF_CAP=4; busy 4; INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 500 ))"; wait_batch
 [[ $(grep -c . "$ROOT/gh.log") == "$n0" ]] || fail "read while admissions are held at the backoff cap"
-RUNNING_REVIEWS=0 INTAKE_TOKENS=0 INTAKE_TOKENS_AT=$(( NOW + 500 )) INTAKE_RATE_AT=$(( NOW + 500 ))
+busy 0; INTAKE_TOKENS=0 INTAKE_TOKENS_AT=$(( NOW + 500 )) INTAKE_RATE_AT=$(( NOW + 500 ))
 INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 500 ))"; wait_batch
 [[ $(grep -c . "$ROOT/gh.log") == "$n0" ]] || fail "read with no admission token"
 INTAKE_TOKENS=-1 GH_BACKOFF_CAP=1; INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 500 ))"; wait_batch
 [[ $(grep -c . "$ROOT/gh.log") == $(( n0 + 2 )) ]] || fail "no read with a free admission"
 [[ $(head -n $(( n0 + 1 )) "$ROOT/gh.log" | tail -n 1 | grep -o 'pullRequest(number' | wc -l) == 1 ]] ||
   fail "more pull requests read than the backoff cap admits"
-GH_BACKOFF_CAP=0 GH_BACKOFF_UNTIL=0 RUNNING_REVIEWS=0 INTAKE_TOKENS=-1 INTAKE_RATE_AT=0 INTAKE_RATE_NOW=0
+GH_BACKOFF_CAP=0 GH_BACKOFF_UNTIL=0 INTAKE_TOKENS=-1 INTAKE_RATE_AT=0 INTAKE_RATE_NOW=0
 # Round 3: the read is bounded by the free review slots, not the configured ones: every slot busy, nothing is read;
 # one free, only the next row the dispatcher would start; a row that already has its record takes its slot too
 rm -f "$ROOT/intake/"*.json "$ROOT/intake/"*.none
 n0=$(grep -c . "$ROOT/gh.log")
-RUNNING_REVIEWS=8; INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 500 ))"; wait_batch
+busy 8; INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 500 ))"; wait_batch
 [[ $(grep -c . "$ROOT/gh.log") == "$n0" ]] || fail "read with every review slot taken"
-echo 3 > "$ROOT/slots_cap"; RUNNING_REVIEWS=3
+echo 3 > "$ROOT/slots_cap"; busy 3
 INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 500 ))"; wait_batch
 [[ $(grep -c . "$ROOT/gh.log") == "$n0" ]] || fail "read with the slots_cap reached"
-rm -f "$ROOT/slots_cap"; RUNNING_REVIEWS=7
+rm -f "$ROOT/slots_cap"; busy 7
 INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 500 ))"; wait_batch
 [[ $(grep -c . "$ROOT/gh.log") == $(( n0 + 2 )) && -s $ROOT/intake/7.$H7.json ]] || fail "no read with one free slot"
 [[ $(head -n $(( n0 + 1 )) "$ROOT/gh.log" | tail -n 1 | grep -o 'pullRequest(number' | wc -l) == 1 ]] ||
   fail "more pull requests read than free slots"
 n0=$(grep -c . "$ROOT/gh.log"); touch -d "@$(( NOW + 500 ))" "$ROOT/intake/7.$H7.json"   # (fresh at that time)
-RUNNING_REVIEWS=6; INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 500 ))"; wait_batch
+busy 6; INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 500 ))"; wait_batch
 [[ $(grep -c . "$ROOT/gh.log") == "$n0" ]] || fail "read past the free slots (#7 has its record, #8 is a batch row)"
-RUNNING_REVIEWS=5; INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 500 ))"; wait_batch
+busy 5; INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$(( NOW + 500 ))"; wait_batch
 grep -q 'p9:' <(tail -n +$(( n0 + 1 )) "$ROOT/gh.log") || fail "#9 not read with three free slots"
-RUNNING_REVIEWS=0
+busy 0
 # Round 4: only slots ready to start a review now count (the read used to run before ready_review_slot): slots being
 # copied, copied at older tools, too old or still running a review start nothing this pass, so nothing is read for them
 rm -f "$ROOT/intake/"*.json "$ROOT/intake/"*.none
@@ -283,9 +293,9 @@ read -r oid at < "$ROOT/intake-main"
 T=$(( NOW + 100 ))
 [[ $(intake_refresh_every "$T") == 60 ]] || fail "refresh interval"
 intake_refresh_every "$T" >/dev/null; [[ $INTAKE_REFRESH_EVERY == 60 ]] || fail "interval not kept in the shell"
-RUNNING_REVIEWS=8
+busy 8
 [[ $(intake_refresh_every "$T") == 120 ]] || fail "refresh every 60 s with every review slot taken"
-RUNNING_REVIEWS=0; SYNCED_AT=()
+busy 0; SYNCED_AT=()
 [[ $(intake_refresh_every "$T") == 120 ]] || fail "refresh every 60 s with no review slot ready"
 for i in {1..8}; do SYNCED_AT[$i]=$NOW; done
 GH_BACKOFF_UNTIL=$(( T + 60 ))
@@ -319,7 +329,6 @@ QL=("2	$H8	1	u	t	success	batch #8	batch" "3	$H9	1	u	t	success	check-proof #9	") 
 [[ $(intake_refresh_every "$T") == 60 ]] || fail "refresh interval with a check-proof row queued"
 # live running reviews: the dispatcher asks before its own running_reviews (merger_loop.sh), so the count it holds is
 # the last pass's; intake_capacity counts them itself
-source "$here/tools/merger_workers.sh"
 RUNNING_REVIEWS=0 HANDOFF_LIMIT=0
 for i in {1..8}; do sleep 30 & SPID[$i]=$!; done
 SYNCED_AT=(); for i in {1..8}; do SYNCED_AT[$i]=$T; done
@@ -364,6 +373,39 @@ QL=("11	$H9	1	u	t	success	check-proof #9	" "12	$H9	1	u	t	success	check-proof #9	
 [[ $(intake_capacity "$T") == 1 ]] || fail "capacity counts a second row of a head the first row puts under review"
 [[ $(intake_queued 8 | wc -l) == 1 ]] || fail "a head read twice"
 [[ $(intake_refresh_every "$T") == 60 ]] || fail "refresh interval with a selectable row"
+# Round 8: slots are counted by the dispatcher's own admission check (can_admit_review_slot): past SLOTS, a slot takes
+# a review only in ordering mode (OMA_ORDER_MODE=use), under an unexpired extra_slots_until grant (45 s, written by
+# the budget poller) and before TRIAL_END and ORDER_END. Repro: grant expired, the baseline slots all busy, extra
+# slots ready: the dispatcher admits none, so intake reads nothing and refreshes every 120 s.
+QL=("11	$H9	1	u	t	success	check-proof #9	" "12	$H7	1	u	t	success	check-proof #7	") QI=0
+RT=$(date +%s)
+SLOTS=4 TARGET_SLOTS=8 LIVE_SLOT_LIMIT=8 HIGH_SLOT=8 TRIAL_END=$(( RT + 1000 )) ORDER_END=$(( RT + 1000 ))
+echo 8 > "$ROOT/slots_cap"
+busy 4
+echo "$(( RT - 10 ))" > "$ROOT/extra_slots_until"
+! can_admit_review_slot 5 || fail "fixture: the dispatcher admits past SLOTS on an expired grant"
+[[ $(intake_capacity "$T") == 0 ]] || fail "capacity $(intake_capacity "$T") on an expired extra-slots grant (dispatcher admits 0)"
+[[ $(intake_refresh_every "$T") == 120 ]] || fail "refresh every 60 s on an expired extra-slots grant"
+rm -f "$ROOT/intake/"*.json "$ROOT/intake/"*.none; n0=$(grep -c . "$ROOT/gh.log")
+INTAKE_LAST=0 INTAKE_SCAN=0; intake_batch "$T"; wait_batch
+[[ $(grep -c . "$ROOT/gh.log") == "$n0" ]] || fail "read on an expired extra-slots grant"
+rm -f "$ROOT/extra_slots_until"
+[[ $(intake_capacity "$T") == 0 ]] || fail "capacity with no extra-slots grant"
+echo "$(( RT + 40 ))" > "$ROOT/extra_slots_until"
+[[ $(intake_capacity "$T") == 2 ]] || fail "capacity $(intake_capacity "$T") under a live grant (2 rows, 4 extra slots)"
+[[ $(intake_refresh_every "$T") == 60 ]] || fail "refresh interval under a live grant"
+OMA_ORDER_MODE=observe
+[[ $(intake_capacity "$T") == 0 ]] || fail "capacity past SLOTS outside ordering mode"
+[[ $(intake_refresh_every "$T") == 120 ]] || fail "refresh every 60 s past SLOTS outside ordering mode"
+OMA_ORDER_MODE=use TRIAL_END=$(( RT - 1 ))
+[[ $(intake_capacity "$T") == 0 ]] || fail "capacity past SLOTS after the worker trial ended"
+TRIAL_END=$(( RT + 1000 )) ORDER_END=$(( RT - 1 ))
+[[ $(intake_capacity "$T") == 0 ]] || fail "capacity past SLOTS after the ordering trial ended"
+ORDER_END=$(( RT + 1000 )); echo "$(( RT - 10 ))" > "$ROOT/extra_slots_until"
+busy 3   # a baseline slot free: one review, whatever the grant
+[[ $(intake_capacity "$T") == 1 ]] || fail "capacity $(intake_capacity "$T") with one baseline slot free (expired grant)"
+busy 0; rm -f "$ROOT/extra_slots_until" "$ROOT/slots_cap"
+SLOTS=8 TARGET_SLOTS=8; unset LIVE_SLOT_LIMIT HIGH_SLOT TRIAL_END ORDER_END
 unset OMA_ORDER_MODE
 RUNNING_REVIEWS=0 QI=$SAVED_QI QL=("${SAVED_QL[@]}")
 echo off > "$ROOT/base/.github/merger-intake"
