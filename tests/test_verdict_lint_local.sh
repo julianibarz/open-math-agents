@@ -77,7 +77,12 @@ grep -q 'elif ! trusted_lint && ! lint_live_retry; then' tools/verdict_one.sh &&
   grep -q 'lint_main=$candidate; lint_live_main=0; tick lintrecent' tools/verdict_one.sh &&
   grep -q 'timeout -k 5 "${LINT_MAIN_FETCH_TIMEOUT:-60}" git -C base fetch' tools/verdict_one.sh &&
   ok "reject and early on-main only on a complete live tree, recent main wired before the bounded fetch" || bad "lint call site"
+grep -A1 'elif ! trusted_lint && ! lint_live_retry; then' tools/verdict_one.sh | grep -q 'VERDICT=rejected' &&
+  grep -q 'elif \[\[ -z ${lint_main:-} \]\] && ! lint_live_retry; then' tools/verdict_one.sh &&
+  ok "a pass with no main read at all goes through the live re-check" || bad "no-main pass not re-checked"
 grep -q 'mv -f "$ROOT/base_refreshed_at.tmp" "$ROOT/base_refreshed_at"' tools/merger_loop.sh &&
+  grep -q 'printf .%s %s\\n. "$read_at" "$BASE_REV" > "$ROOT/base_refreshed_at.tmp"' tools/merger_loop.sh &&
+  grep -q '^  read_at=$(date -u +%s)$' tools/merger_loop.sh &&
   grep -q 'frc=2; rm -f "$ROOT/base_refreshed_at"' tools/merger_loop.sh && ok "refresh stamp written / dropped" || bad "refresh stamp"
 (( fail == 0 )) && echo "verdict lint local main: all checks passed"
 exit $fail

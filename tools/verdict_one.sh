@@ -913,6 +913,10 @@ tick lintprep
   if [ "$VERDICT" != accepted ]; then :
   elif ! trusted_lint && ! lint_live_retry; then
     VERDICT=rejected; REASON="lint (trusted re-check): $(python3 -I -c 'import json,os;print("; ".join(json.load(open(os.environ.get("RELINT","/tmp/relint.json")))["errors"]))')"
+  elif [[ -z ${lint_main:-} ]] && ! lint_live_retry; then
+    # Every main read failed, so the pass above was on the slot's own tree (any age): it counts only after the same
+    # live re-check (a failure rejects; live main unreadable: no verdict, retried later with its file turn kept).
+    VERDICT=rejected; REASON="lint (trusted re-check): $(python3 -I -c 'import json,os;print("; ".join(json.load(open(os.environ.get("RELINT","/tmp/relint.json")))["errors"]))')"
   elif [[ $MODE == new ]] && ! grandfathered && filed_before_prerequisite accepted; then
     # Opened before its statement or reduction was merged, pushed again after (#143154): checked here, at its merge turn.
     PREFILED=1; VERDICT=rejected
