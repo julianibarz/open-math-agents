@@ -360,6 +360,15 @@ const pauseDays = (first: string, handle: string, maxHours: number) => {
  * again inside the statement that rejects it, so a penalty committed between the backstop's read and its write (a run
  * that began before the deadline) moves the deadline back instead of the receipt being ended.
  */
+/**
+ * Whether the receipt `seq` (SQL) is past its "lone" deadline at `now`, as a deadline (with a binding: claim, expireLone):
+ * its run of lone keeps began KEEP_LONE_HOURS ago or more and was unbroken at that deadline (its latest lone keep within
+ * KEEP_GAP_HOURS of it). expireLone's own window (the latest keep within KEEP_GAP_HOURS of now) closes as time passes;
+ * this does not, so a receipt it would have rejected stays due until it is rejected.
+ */
+const loneDue = (seq: string, now: Date, loneHours: number) => `EXISTS (SELECT 1 FROM sub_keeps dk WHERE dk.seq = ${seq}
+  AND dk.lone_since <= '${new Date(now.getTime() - loneHours * 3600_000).toISOString()}'
+  AND julianday(dk.lone_at) + ${KEEP_GAP_HOURS} / 24.0 >= julianday(dk.lone_since) + ${Number(loneHours)} / 24.0)`;
 const pastBackstop = (seq: string, now: string, maxHours: number) => `EXISTS (SELECT 1 FROM sub_keeps bk JOIN sub_receipts br ON br.seq = bk.seq
   WHERE bk.seq = ${seq} AND julianday(${now}) >= julianday(COALESCE(bk.first_at, bk.since)) + ${Number(maxHours)} / 24.0
     + ${pauseDays("COALESCE(bk.first_at, bk.since)", "br.handle", maxHours)})`;
@@ -986,13 +995,15 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     // submission's are run once a submission (HAVING, per group; in the acquisition, once for the statement), not once
     // a file.
     const notHeld = (h: boolean, q: string, r: string, at: number) => h ? ` AND NOT ${prereqHeld(q, r, this.prereqDeps!.mainGenGuard, at, at + 1)}` : "";
-    // (with a binding, the backstops' calls are capped, CLAIM_EXPIRE_CALLS: a receipt they would reject now, expireLone's
-    // or expireKept's test, is not claimable whether or not they reached it; the next claims reject it. Checked again in
-    // the claim's UPDATE. Without one, main's text: its backstops reject every due row first)
-    const loneCut = new Date(now.getTime() - this.loneHours * 3600_000).toISOString(), loneGap = new Date(now.getTime() - KEEP_GAP_HOURS * 3600_000).toISOString();
+    // (with a binding, the backstops' calls are capped, CLAIM_EXPIRE_CALLS: a receipt past its own deadline, loneDue or
+    // pastBackstop, is not claimable whether or not they reached it; the next claims reject it (expireLone, bound, by the
+    // same deadline). Checked again in the claim's UPDATE. A deadline, not a window: once due, a receipt stays due as
+    // time passes (it is never claimed, so it gets no new keep), so one the cap left is never claimed later, and a later
+    // receipt of its path (subReady) does not wait for it. Without one, main's text: its backstops reject every due row first)
     const notDue = budgeted ? `
-      AND NOT EXISTS (SELECT 1 FROM sub_keeps dk WHERE dk.seq = q.seq AND dk.lone_since <= '${loneCut}' AND dk.lone_at >= '${loneGap}')
+      AND NOT ${loneDue("q.seq", now, this.loneHours)}
       AND NOT ${pastBackstop("q.seq", "?1", this.maxHours)}` : "";
+    const pathDue = budgeted ? ` AND NOT ${loneDue("q2.seq", now, this.loneHours)} AND NOT ${pastBackstop("q2.seq", "?1", this.maxHours)}` : "";
     const rowClaimable = (h: boolean, at: number) => `((q.state = 'queued' AND (q.retry_at IS NULL OR q.retry_at <= ?1)) OR (q.state = 'claimed' AND q.claim_until < ?1))
       AND r.received_at <= ?2${notDue}${notHeld(h, "q", "r", at)}`;
     // (noLocal: a job without Lean; a submission with a file it must not check, needsLocal, is left to another claim.
@@ -1004,7 +1015,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     const subReady = (sub: string, h: boolean, at: number) => `NOT EXISTS (SELECT 1 FROM sub_queue qa JOIN sub_receipts ra ON ra.seq = qa.seq WHERE qa.submission = ${sub} AND (
             (qa.state = 'queued' AND qa.retry_at > ?1) OR (qa.state = 'claimed' AND qa.claim_until >= ?1)
             OR (qa.state IN ('queued', 'claimed') AND EXISTS (SELECT 1 FROM sub_receipts r2 JOIN sub_queue q2 ON q2.seq = r2.seq
-                  WHERE r2.path = ra.path AND r2.seq < ra.seq AND q2.submission != qa.submission AND q2.state IN ('queued', 'claimed'))))${notHeld(h, "qa", "ra", at)})${noLocal(sub)}`;
+                  WHERE r2.path = ra.path AND r2.seq < ra.seq AND q2.submission != qa.submission AND q2.state IN ('queued', 'claimed')${pathDue})))${notHeld(h, "qa", "ra", at)})${noLocal(sub)}`;
     // a statement carrying the hold that fails (fail open): the hold is dropped for the rest of this claim and the
     // statement runs again without it (a failed statement wrote nothing; files already taken stay taken)
     const holding = async <T>(f: (h: { since: string; gen: number } | null) => Promise<T>): Promise<T> => {
@@ -1724,10 +1735,17 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     const gap = new Date(now.getTime() - KEEP_GAP_HOURS * 3600_000).toISOString();
     // an unbroken run: its latest "lone" keep within KEEP_GAP_HOURS (a file that failed alone once, long ago, and was
     // only deferred since, is not ended)
-    const r = await this.db.prepare(
-      `SELECT q.seq, k.lone_since FROM sub_keeps k JOIN sub_queue q ON q.seq = k.seq WHERE k.lone_since <= ? AND k.lone_at >= ?
+    // (with a binding, room: by the receipt's own deadline, loneDue, as the claim's window leaves it out, so one the cap
+    // left for the next claims is still rejected after that window has closed; without one, main's text)
+    const r = await (room
+      ? this.db.prepare(
+        `SELECT q.seq, k.lone_since FROM sub_keeps k JOIN sub_queue q ON q.seq = k.seq WHERE ${loneDue("k.seq", now, this.loneHours)}
+           AND (q.state = 'queued' OR (q.state = 'claimed' AND q.claim_until < ?)) LIMIT 500`,
+      ).bind(nowIso)
+      : this.db.prepare(   // (main's text, its whitespace included)
+        `SELECT q.seq, k.lone_since FROM sub_keeps k JOIN sub_queue q ON q.seq = k.seq WHERE k.lone_since <= ? AND k.lone_at >= ?
          AND (q.state = 'queued' OR (q.state = 'claimed' AND q.claim_until < ?)) LIMIT 500`,
-    ).bind(cut, gap, nowIso).all<{ seq: number; lone_since: string }>();
+      ).bind(cut, gap, nowIso)).all<{ seq: number; lone_since: string }>();
     for (const x of r.results) {
       if (room && !room()) { console.log(`expiry: ${r.results.length - r.results.indexOf(x)} rejections left to the next claims (CLAIM_EXPIRE_CALLS)`); break; }
       await this.db.batch([

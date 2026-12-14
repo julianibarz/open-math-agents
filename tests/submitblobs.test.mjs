@@ -789,3 +789,42 @@ test("round 5, P2: with a binding, a receipt the backstops would reject is never
     assert.equal(count(db, "SELECT COUNT(*) AS n FROM sub_queue WHERE state = 'rejected'"), 200, `${mode}/${kind}/${n}: all 200 rejected`);
   }
 });
+
+// --- round 6 -----------------------------------------------------------------------------------------------------------
+test("round 6, P2: with a binding, a lone-expired receipt the cap left stays unclaimable after its run's window closes; all are rejected, the other author's proof served", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  // Codex's case: 200 receipts whose lone run passed KEEP_LONE_HOURS, the latest lone keep 30 s short of KEEP_GAP_HOURS
+  // old, then another author's proof; the next claim one minute later, when that window has closed (main: all 200
+  // rejected by the first claim, the proof served)
+  for (const [mode, same] of [["d1", false], ["d1", true], ["dual", false], ["r2", false], ["r2", true]]) {
+    const db = new sqlite.DatabaseSync(":memory:");
+    const t0 = new Date("2026-12-01T00:00:00Z"), r2 = new R2Stub();
+    const { m, mdb } = metered(db, r2);
+    const s = new D1SubmitStore(mdb, { bodies: new BlobBodies(r2, mode, quiet) });
+    const seqs = [];
+    for (let i = 0; i < 200; i++) seqs.push((await send(s, { [`proofs/d${i}.lean`]: `theorem d${i} : True := trivial\n` }, t0, `ann${i % 20}`)).receipts[0].seq);
+    const ok = "theorem other : True := trivial\n", bobPath = same ? "proofs/d199.lean" : "proofs/other.lean";
+    assert.equal((await send(s, { [bobPath]: ok }, t0, "bob")).out, "ok");
+    const at = new Date(t0.getTime() + 60_000);
+    const h = (x) => new Date(at.getTime() - x * 3600_000).toISOString();
+    const ins = db.prepare("INSERT INTO sub_keeps (seq, n, since, last_at, kept, lone_since, lone_at, first_at) VALUES (?, 0, ?, ?, 1, ?, ?, ?)");
+    const loneAt = new Date(at.getTime() - storeMod.KEEP_GAP_HOURS * 3600_000 + 30_000).toISOString();
+    for (const q of seqs) ins.run(q, h(storeMod.KEEP_LONE_HOURS + 1), loneAt, h(storeMod.KEEP_LONE_HOURS + 1), loneAt, h(storeMod.KEEP_LONE_HOURS + 1));
+    const claimedDue = () => count(db, "SELECT COUNT(*) AS n FROM sub_claim_files WHERE seq IN (SELECT value FROM json_each(?))", JSON.stringify(seqs));
+    const rejected = () => count(db, "SELECT COUNT(*) AS n FROM sub_queue WHERE state = 'rejected'");
+    const served = [];
+    for (let k = 1; k <= 4; k++) {
+      m.reset();
+      const got = await s.claim(10, 8e6, `claimwin${k}`, LONG, new Date(at.getTime() + (k - 1) * 60_000), FAR);
+      assert.ok(m.n <= budget(), `${mode}/${same}: claim ${k}: ${m.n} calls`);
+      served.push(...got.map((f) => [f.path, f.content]));
+      assert.equal(claimedDue(), 0, `${mode}/${same}: claim ${k}: no lone-expired receipt claimed`);
+      // (the first claim already: a due receipt the cap left does not keep a later receipt of its path waiting)
+      if (k === 1) {
+        if (same) assert.equal(count(db, "SELECT COUNT(*) AS n FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq WHERE r.path = ? AND q.state = 'queued'", bobPath), 1, `${mode}: the cap left the receipt of Bob's path`);
+        assert.deepEqual(served, [[bobPath, ok]], `${mode}/${same}: served by the first claim`);
+      }
+    }
+    assert.deepEqual(served, [[bobPath, ok]], `${mode}/${same}: the other author's proof served, once`);
+    assert.equal(rejected(), 200, `${mode}/${same}: all 200 rejected`);
+  }
+});
