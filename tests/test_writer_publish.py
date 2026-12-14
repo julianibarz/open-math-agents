@@ -739,7 +739,7 @@ class FakeHandoff:
                         seen.add(row['path'])
                         out.append(json.dumps({k: v for k, v in row.items() if k != 'disposition'}))
                 return '\n'.join(out)
-            if 'merger_handoff.crossed()' in sql:  # (PR rows only here: one file each, never crossed)
+            if 'merger_handoff.split_crossed(' in sql:  # (PR rows only here: one file each, never crossed)
                 return ''
             if 'FROM merger_handoff.attempt' in sql:
                 return json.dumps(self.attempt) if self.attempt else ''

@@ -251,6 +251,8 @@ $$;
 
 drop function if exists merger_handoff.eligible();
 drop function if exists merger_handoff.crossed();
+drop function if exists merger_handoff.split_crossed(integer);
+drop function if exists merger_handoff.reserves(merger_handoff.review, text);
 drop function if exists merger_handoff.path_order();
 drop function if exists merger_handoff.finalize_lane_items(text, merger_handoff.oid, text[]);
 drop table if exists merger_handoff.schema_version;
@@ -280,7 +282,7 @@ begin
             drop column lane, drop column ref_key, drop column filing_at, drop column files,
             drop column receipts, drop column parents, drop column offered_at,
             drop column if exists landing, drop column if exists returned_reason, drop column if exists filing_known,
-            drop column if exists decided_at,
+            drop column if exists decided_at, drop column if exists split_until,
             alter column pr set not null,
             alter column policy_tree set not null,
             alter column blob set not null,

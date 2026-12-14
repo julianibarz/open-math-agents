@@ -325,8 +325,8 @@ grep -q 'publisher_lanes_on "$(git -C "$WS" rev-parse -q --verify refs/batch/mai
 # .github; ce646f5 read .github/publisher-lanes there with a lazy fetch from origin whenever the file was present (off,
 # shadow, expired), at the loop's every claim size decision and the lanes' landings: a fetch main's tools never make.
 # Now: from the clone when the blob is there, else from the job's own checkout of main ($ROOT, which checks out .github)
-# when its blob id is main's, else (the switch edited since the job started) fetched once. Counted at origin: every
-# upload-pack it runs, lazy fetches included (they never go through PATH).
+# when its blob id is main's, else (the switch edited since the job started) off, never fetched (round 9: 155b1e0
+# fetched it once). Counted at origin: every upload-pack it runs, lazy fetches included (they never go through PATH).
 pc="$fx/pc"; mkdir -p "$pc"
 git init -q --bare -b main "$pc/origin.git"
 git --git-dir="$pc/origin.git" config uploadpack.allowFilter true; git --git-dir="$pc/origin.git" config uploadpack.allowAnySHA1InWant true
@@ -354,16 +354,20 @@ git -C "$pc/ws" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main"
 : > "$pc/up.log"
 r=$(WS="$pc/ws" ROOT="$pc/root"; for i in 1 2 3; do publisher_lanes_on "$(git -C "$WS" rev-parse refs/batch/main)" && echo on || echo off; done | sort -u)
 [[ $r == off && ! -s $pc/up.log ]] || fail "switch present and off, partial clone: $r, $(grep -c . "$pc/up.log") fetches from origin (main's tools: none)"
-# (a copy in the job's checkout that is not main's blob is not believed: read from main, one fetch)
+# (a copy in the job's checkout that is not main's blob is not believed: off, and nothing fetched)
 printf 'use %s\n' "$(( $(date +%s) + 86400 ))" > "$pc/root/.github/publisher-lanes"; : > "$pc/up.log"
 r=$(WS="$pc/ws" ROOT="$pc/root"; publisher_lanes_on "$(git -C "$WS" rev-parse refs/batch/main)" && echo on || echo off)
-[[ $r == off && $(grep -c . "$pc/up.log") == 1 ]] || fail "a stale copy in the job's checkout: $r, $(grep -c . "$pc/up.log") fetches"
-# (the switch turned on since the job started: read from main, fetched once; then from the clone)
+[[ $r == off && ! -s $pc/up.log ]] || fail "a stale copy in the job's checkout: $r, $(grep -c . "$pc/up.log") fetches (want off, none)"
+# (the switch turned on since the job started: its blob is in neither place, so it reads as off for this job, with no
+# fetch (round 9: 155b1e0 fetched it once); a new job, whose checkout has it, reads it on, with no fetch either)
 printf 'use %s\n' "$(( $(date +%s) + 86400 ))" > "$pc/seed/.github/publisher-lanes"; git -C "$pc/seed" commit -qam on; git -C "$pc/seed" push -q "file://$pc/origin.git" main 2> /dev/null
 git -C "$pc/ws" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main"
 printf 'off 1\n' > "$pc/root/.github/publisher-lanes"; : > "$pc/up.log"
 r=$(WS="$pc/ws" ROOT="$pc/root"; for i in 1 2; do publisher_lanes_on "$(git -C "$WS" rev-parse refs/batch/main)" && echo on || echo off; done | sort -u)
-[[ $r == on && $(grep -c . "$pc/up.log") == 1 ]] || fail "the switch turned on since the job started: $r, $(grep -c . "$pc/up.log") fetches (want on, one)"
+[[ $r == off && ! -s $pc/up.log ]] || fail "the switch turned on since the job started: $r, $(grep -c . "$pc/up.log") fetches (want off, none)"
+cp "$pc/seed/.github/publisher-lanes" "$pc/root/.github/publisher-lanes"
+r=$(WS="$pc/ws" ROOT="$pc/root"; publisher_lanes_on "$(git -C "$WS" rev-parse refs/batch/main)" && echo on || echo off)
+[[ $r == on && ! -s $pc/up.log ]] || fail "the switch on in a new job's checkout: $r, $(grep -c . "$pc/up.log") fetches (want on, none)"
 
 if (( FAILS )); then echo "$FAILS failure(s)" >&2; exit 1; fi
 echo "test_publisher_lanes: ok"

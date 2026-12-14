@@ -602,6 +602,53 @@ class LaneRecheck(fixture.PublisherTest):
         self.assertEqual(self.outcome('site', 'c81', a), f'returned crossed {y}')
         self.assertEqual(self.outcome('site', 'c82', b), f'returned crossed {x}')
 
+    def test_a_split_row_keeps_its_paths_until_its_lane_offers_again(self):
+        # Round 9 (both reviewers): the lanes offer the rest of a split row asynchronously (the [batch] lane reads GitHub,
+        # the [site] lane restages). 155b1e0 returned the split rows outright, so in the same turn a later filing C
+        # {x 10:40} was first on x and landed before S offered its earlier x again: S path-on-main, C the first solve.
+        # Now the split rows keep their reservations: C waits, S's x lands first and C is then behind it on main.
+        publisher = self.start()
+        x, y = 'statements/ex.lean', 'statements/ey.lean'
+        text = 'theorem e : True := trivial\n'
+        times = {x: '2026-12-13T10:00:00Z', y: '2026-12-13T10:30:00Z'}
+        key = self.offer_site('c75', {x: text, y: text}, at=times[x], seq=75, times=times)
+        head = self.offer_batch(76, {x: text + '-- b\n', y: text + '-- b\n'}, at='2026-12-13T10:10:00Z')
+        before, after = self.turn(publisher)
+        self.assertEqual(after, before)
+        self.assertEqual(self.outcome('site', 'c75', key), f'returned crossed {y}')
+        self.assertEqual(self.outcome('batch', '76', head), f'returned crossed {x}')
+        # (both lanes still planning again) C, a later filing of x, is offered: it is not selected, in this turn or later
+        late = self.offer_batch(77, {x: text + '-- c\n'}, at='2026-12-13T10:40:00Z')
+        self.assertEqual(sql('SELECT count(*) FROM merger_handoff.eligible()'), '0')
+        publisher.not_before = 0
+        before, after = self.turn(publisher)
+        self.assertEqual(after, before)
+        self.assertEqual(self.outcome('batch', '77', late), 'pending')
+        # S's lane offers its x again (a new head of claim c75): it takes over the reservation and lands first.
+        key = self.offer_site('c75', {x: text}, at=times[x], seq=75, times={x: times[x]})
+        publisher.not_before = 0
+        before, after = self.turn(publisher)
+        self.assertNotEqual(after, before)
+        self.assertEqual(self.outcome('site', 'c75', key)[:7], 'merged ')
+        self.assertEqual(writer.git(self.private, 'show', f'{after}:{x}').strip(), text.strip())
+        publisher.not_before = 0
+        self.turn(publisher)
+        self.assertEqual(self.outcome('batch', '77', late), f'returned path-on-main {x}')
+        self.assertEqual(writer.git(self.private, 'show', f'{self.remote_main()}:{x}').strip(), text.strip())
+        # B's lane never offers its y again: D {y 10:50} waits behind B's hold until it expires; B is then returned whole.
+        self.git('fetch', '-q', 'origin', writer.MAIN)
+        d = self.offer_batch(78, {y: text + '-- d\n'}, at='2026-12-13T10:50:00Z')
+        publisher.not_before = 0
+        before, after = self.turn(publisher)
+        self.assertEqual((after, self.outcome('batch', '78', d)), (before, 'pending'))
+        sql("UPDATE merger_handoff.review SET split_until = clock_timestamp() - interval '1 second' "
+            "WHERE lane = 'batch' AND ref_key = '76'")
+        publisher.not_before = 0
+        before, after = self.turn(publisher)
+        self.assertNotEqual(after, before)
+        self.assertEqual(self.outcome('batch', '76', head), 'returned split-expired')
+        self.assertEqual(self.outcome('batch', '78', d)[:7], 'merged ')
+
     def test_a_push_whose_confirm_is_lost_keeps_the_barrier_up_and_the_store_names_its_landings(self):
         # Round 6. (1) _publish_chain raises the ordinary writers' barrier (writer-block-main) before its stage and lifts
         # it only once nothing is staged: a publisher killed after its push left only its main lock, released by its
@@ -718,6 +765,27 @@ class LaneRecheck(fixture.PublisherTest):
         publisher.lanes_seen, publisher.staging_swept = False, 0
         publisher.sweep_staging()
         self.assertEqual(writer.git(self.root, 'ls-remote', self.remote.as_uri(), stage), '')
+
+
+    def test_a_staging_tag_no_row_ever_named_is_swept_whatever_the_gate(self):
+        # Round 9: a tag staged by a lane that died before its offer is named by no row. Once the lanes' switch was off
+        # and no [site] row was left in the store, 155b1e0's gate never read the tags again: it stayed for ever.
+        publisher = self.start()
+        old = 'refs/tags/oma-lane/site/c20261101000000123/0123456789ab'
+        new = f"refs/tags/oma-lane/site/c{time.strftime('%Y%m%d%H%M%S', time.gmtime())}123/0123456789ab"
+        for tag in (old, new):
+            self.git('push', '-q', 'origin', f'{self.remote_main()}:{tag}')
+        publisher.sweep_staging()   # (the gate: lanes off, no lane row seen, none in the store; not idle long enough)
+        self.assertIn(old, writer.git(self.root, 'ls-remote', self.remote.as_uri(), old))
+        publisher.staging_swept, publisher.staging_idle = 0, time.time() - writer.STAGING_IDLE_SWEEP
+        publisher.sweep_staging()
+        # (the old claim's tag at once, though this process saw it only now; a claim of today keeps its grace)
+        self.assertEqual(writer.git(self.root, 'ls-remote', self.remote.as_uri(), old), '')
+        self.assertIn(new, writer.git(self.root, 'ls-remote', self.remote.as_uri(), new))
+        publisher.staging_seen[new] = (publisher.staging_seen[new][0], time.time() - writer.STAGING_SWEEP)
+        publisher.staging_swept, publisher.staging_idle = 0, time.time() - writer.STAGING_IDLE_SWEEP
+        publisher.sweep_staging()
+        self.assertEqual(writer.git(self.root, 'ls-remote', self.remote.as_uri(), new), '')
 
 
 def offer_closed(test):

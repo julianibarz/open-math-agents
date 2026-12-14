@@ -1049,7 +1049,14 @@ BATCH_SUBJECT = re.compile(r'\[batch\] ([1-9][0-9]*) files? from @\S+ \(#([1-9][
 RECEIPT_LINE = re.compile(r'Receipt: ([0-9]+) (\S+) \S+( [0-9a-f]{64})?')
 SUBMITTED_LINE = re.compile(r'Submitted-by: [^\n]{1,300}')
 STAGING_TAGS = 'refs/tags/oma-lane/site/'
+SPLIT_HOLD = 900          # Seconds a row split for crossing keeps its paths while its lane offers the rest again.
 STAGING_SWEEP = 600       # Seconds between sweeps of stale staging tags, and a never-offered tag's grace.
+# Round 9: a tag staged by a lane that died before its offer is named by no row. The sweep reads the tags at least this
+# often whatever its gate says (the gate alone missed it once the switch was off and no [site] row was left in the
+# store), and such a tag whose claim (c<UTC yyyymmddHHMMSS>..., tools/site_batch.sh CLAIM) started STAGING_ORPHAN
+# seconds ago goes at once, even for a publisher that has just started (no first-seen time of its own yet).
+STAGING_IDLE_SWEEP = 6 * 3600
+STAGING_ORPHAN = 24 * 3600
 
 
 def lanes_switch_on(root):
@@ -1405,6 +1412,18 @@ def one_revision_per_pr(rows):
     return kept
 
 
+def claim_started(ref):
+    """When the [site] claim of a staging tag started (its name: refs/tags/oma-lane/site/c<yyyymmddHHMMSS><random>/...),
+    in epoch seconds; now when the name carries no such time (no early deletion)."""
+    match = re.fullmatch(r'refs/tags/oma-lane/site/c(\d{14})\d*/[0-9a-f]{12}', ref)
+    if match:
+        try:
+            return datetime.strptime(match[1], '%Y%m%d%H%M%S').replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            pass
+    return time.time()
+
+
 def return_lane(rows, reason):
     if not rows:
         return
@@ -1521,6 +1540,7 @@ class SolePublisher:
         self.lanes_seen = False
         self.staging_seen = {}    # staging tag -> (oid, first seen): a tag never offered goes after STAGING_SWEEP.
         self.staging_swept = 0
+        self.staging_idle = time.time()  # (the last sweep that read the tags: the ungated one is due STAGING_IDLE_SWEEP later)
         self.main_lock = main_lock  # None: MAIN_LOCK, read at the push (tests point it at a private file).
         self.lane_checks = {}     # The lint of lane rows on the proposed tree, by (main, row, files, chain).
         self.batch_turn = False   # Width too small for both: whether [batch] rows had the last turn's slot.
@@ -1784,9 +1804,14 @@ class SolePublisher:
             self.log(f'main moved by another writer ({self.tips[MAIN][:12]} -> {tips[MAIN][:12]}): plan rebuilt')
         self.tips = tips
         self.drain_unknown_filing()
-        self.return_crossed()
+        split = self.return_crossed()
         rows = self.prepare(width, refresh=True)
         lanes = self.lanes
+        if split:
+            # Round 9: nothing on a path of a row split in this turn is selected again in it (the store holds those
+            # paths for the split row already; this turn's selection never relies on that alone).
+            rows = [row for row in rows if row['path'] not in split]
+            lanes = [row for row in lanes if not split.intersection(f.get('path') for f in row.get('files') or [])]
         if not rows and not lanes:
             return
         main = tips[MAIN]
@@ -1903,15 +1928,22 @@ class SolePublisher:
         """Round 8, per-file resolution (035 crossed()): a [batch] or [site] row may land only the files on whose paths it
         is the earliest undecided filing. Where its filing order crosses another row's (it is first on one path and not
         on another, and the row first there is not free to land either), ONE such file goes back to its lane, which
-        offers the rest again at once (the lanes' per-file return, "returned crossed <path>"). Every other row that is
-        not first on all its paths is held: the earlier filings land first. One store read per turn."""
+        offers the rest again (the lanes' per-file return, "returned crossed <path>"). Every other row that is not first
+        on all its paths is held: the earlier filings land first.
+        Round 9: the re-offer is asynchronous (the [batch] lane reads GitHub, the [site] lane restages), so the split row
+        keeps its reservation on every one of its paths (035 split_crossed(SPLIT_HOLD)) until its lane offers again or
+        the hold expires (then it is returned whole). Answers the paths of the rows split now: none of them is selected
+        again in this turn. One store call per turn."""
         rows = [json.loads(line) for line in store(
-            "SELECT json_build_object('id', c.id, 'path', c.path) FROM merger_handoff.crossed() c;").splitlines()
-                if line.strip()]
+            "SET synchronous_commit = on;\nSELECT json_build_object('id', s.id, 'path', s.path, 'paths', s.paths) "
+            f"FROM merger_handoff.split_crossed({SPLIT_HOLD}) s;").splitlines() if line.strip()]
         for row in rows:
-            return_lane([row], f"crossed {row['path']}")
+            print(f"{datetime.now(timezone.utc):%H:%M:%S} sole publisher: returned 1 lane rows (crossed {row['path']})",
+                  flush=True)
         if rows:
-            self.log(f'{len(rows)} lane rows crossed another row on a path: one file each returned to its lane')
+            self.log(f'{len(rows)} lane rows crossed another row on a path: one file each returned to its lane, the '
+                     'rest of each still holds its place until its lane offers it again')
+        return {path for row in rows for path in row['paths']}
 
     def lane_candidates(self, lanes, batch_width, pr_count, held, taken=frozenset()):
         """The frontier's [batch] and [site] rows that are well formed, not held and not a receipt landing twice; any
@@ -2073,9 +2105,9 @@ class SolePublisher:
         landing = {row['path'] for row in merged if row.get('lane', 'pr') == 'pr'}
         landing.update(item['path'] for row in members for item in row['files'])
         # Every path an undecided row of the store holds (a row waiting behind another, not in this turn's frontier,
-        # included), and the selection's (a row returned this turn is decided now, and still counts).
+        # included; a row being split still holds all of its paths: round 9), and the selection's (a row returned this turn is decided now, and still counts).
         pending = set(store('SELECT DISTINCT f.path FROM merger_handoff.review_file f JOIN merger_handoff.review r '
-                            'ON r.id = f.review_id WHERE r.disposition IS NULL;').split())
+                            'ON r.id = f.review_id WHERE merger_handoff.reserves(r, f.path);').split())
         pending.update(row['path'] for row in self.frontier_rows)
         for row in self.lanes:
             pending.update(item['path'] for item in row.get('files') or () if isinstance(item, dict))
@@ -2156,8 +2188,10 @@ class SolePublisher:
 
     def sweep_staging(self):
         """Delete [site] staging tags (refs/tags/oma-lane/site/<claim>/<commit12>) whose row is decided, or that no
-        row names after STAGING_SWEEP seconds (a lane that died between staging and offering). One ls-remote and at
-        most one push per sweep, only once lane rows have been seen."""
+        row names after STAGING_SWEEP seconds (a lane that died between staging and offering), or at once when its
+        claim started STAGING_ORPHAN seconds ago (round 9: whatever this process has seen). One ls-remote and at most
+        one push per sweep, once lane rows have been seen (or the gate below holds), and at least every
+        STAGING_IDLE_SWEEP seconds whatever the gate says."""
         now = time.time()
         if now - self.staging_swept < STAGING_SWEEP:
             return
@@ -2165,11 +2199,11 @@ class SolePublisher:
         # store's own record of [site] rows (undecided, or decided in the last week): a publisher restarted after the
         # switch went off still deletes the tags of the rows the lanes offered before (round 4: the switch alone is
         # no record of what was staged).
-        if not (self.lanes_seen or lanes_switch_on(self.root) or store(
+        if not (self.lanes_seen or lanes_switch_on(self.root) or now - self.staging_idle >= STAGING_IDLE_SWEEP or store(
                 "SELECT exists (SELECT FROM merger_handoff.review WHERE lane = 'site' AND (disposition IS NULL "
                 "OR decided_at > clock_timestamp() - interval '7 days'));") == 't'):
             return
-        self.staging_swept = now
+        self.staging_swept = self.staging_idle = now
         tags = {}
         for line in git(self.repo, 'ls-remote', '--refs', 'origin', STAGING_TAGS + '*').splitlines():
             oid, ref = line.split('\t')
@@ -2187,7 +2221,8 @@ class SolePublisher:
         stale = []
         for ref in refs:
             seen = self.staging_seen.setdefault(ref, (tags[ref], now))
-            if states.get(ref) == 'f' or (ref not in states and now - seen[1] >= STAGING_SWEEP):
+            if states.get(ref) == 'f' or (ref not in states and (now - seen[1] >= STAGING_SWEEP
+                                                                  or now - claim_started(ref) >= STAGING_ORPHAN)):
                 stale.append(ref)
         if stale:
             try:

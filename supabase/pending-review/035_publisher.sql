@@ -46,6 +46,10 @@
 --   another's, the one file the sole publisher returns to its lane ('crossed <path>'), which offers the rest again.
 --   credit.final_paths: the files whose credit the lane has also recorded at the site (D1); the rollback refuses while
 --   a lane credit is not both settled here and final there. schema_version ('035', 8).
+-- * Round 9 (phaseb-integrated): a row split for crossing (split_crossed(hold_seconds)) keeps its reservation on every
+--   one of its paths (review.split_until) until its lane's re-offer replaces it or the hold expires (then it is returned
+--   whole: 'split-expired'), so no later filing lands on a path while the earlier one is being offered again.
+--   schema_version ('035', 9).
 -- * Round 7 (phaseb-integrated): eligible() (frontier, frontier_by_lane, pending, both stage()): deadlock-free when
 --   per-file filing orders of multi-file rows cross; schema_version ('035', 7) names this schema for the lanes.
 -- * Round 6 (phaseb-integrated): publisher_landings(commits): which commits are the sole publisher's batch/site
@@ -114,6 +118,10 @@ alter table merger_handoff.review
     add column if not exists landing jsonb,
     -- Why the publisher returned a batch or site row (return_lane); `wait` answers "returned <reason>".
     add column if not exists returned_reason text,
+    -- Round 9: a [batch]/[site] row returned 'crossed <path>' (split_crossed) keeps its place on every one of its paths
+    -- until then (path_order): its lane offers the rest again asynchronously, and no later filing may land on those
+    -- paths meanwhile. Cleared by the re-offer of its (lane, ref_key), or expired (returned whole: 'split-expired').
+    add column if not exists split_until timestamptz,
     -- When the row was decided (merged or returned; trigger review_decided). The rollback refuses within 72 h of it:
     -- the lanes' `wait` (and their outboxes' replay) read decided rows for that long.
     add column if not exists decided_at timestamptz;
@@ -256,17 +264,38 @@ $$;
 -- cycle needs the global head: a crossed pair is split wherever it is, whatever lane backlog is ahead of it elsewhere.
 -- Order. A file lands only when its row is first on that file's path (ok), so on every path files land in their own
 -- filing order; a returned file is decided (not on its path) until its lane offers it again with its own filing time.
-create or replace function merger_handoff.path_order()
-returns table (id bigint, path text, filing_at timestamptz, first bigint)
+-- Round 9: a row returned 'crossed <p>' is being SPLIT (split_until in the future): its lane offers the rest again, which
+-- takes a GitHub read (batch) or a restage (site), so it arrives turns later, or never. Returned outright (round 8), the
+-- row dropped out of path_order at once and the publisher selected again: with S {x 10:00, y 10:30} and B {x, y 10:10}
+-- both split, C {x 10:40} was first on x and landed before S offered its earlier x again (S then path-on-main, C the
+-- first solve). Now a splitting row keeps its reservation on every one of its paths but the file it gave back
+-- (reserves()): it is in path_order (live false),
+-- never eligible nor crossed itself, and a row behind it on a path is HELD (not crossed: the split row is about to come
+-- back as an ok row, or to expire). The hold ends when its lane's next offer of the same (lane, ref_key) is taken
+-- (offer: the reservation passes to the re-offered row, with its own per-file filing times), or when it expires
+-- (split_crossed: returned whole, 'split-expired'). Progress: as below, with each hold finite.
+-- True when row r holds file_path in the per-path order: undecided, or being split (its hold not expired) and file_path
+-- is not the one file it gave back (that file is its lane's to offer again, or its author's to send again).
+create or replace function merger_handoff.reserves(r merger_handoff.review, file_path text)
+returns boolean language sql stable set search_path = merger_handoff, pg_catalog as $$
+    select r.disposition is null or (r.disposition = 'retry' and r.split_until > clock_timestamp()
+                                     and r.returned_reason is distinct from 'crossed ' || file_path);
+$$;
+
+drop function if exists merger_handoff.path_order();
+create function merger_handoff.path_order()
+returns table (id bigint, path text, filing_at timestamptz, first bigint, live boolean)
 language sql stable set search_path = merger_handoff, pg_catalog as $$
     select g.review_id, g.path, g.filing_at,
-           first_value(g.review_id) over (partition by g.path order by g.filing_at, g.review_id)
-    from review_file g join review r on r.id = g.review_id and r.disposition is null;
+           first_value(g.review_id) over (partition by g.path order by g.filing_at, g.review_id),
+           r.disposition is null
+    from review_file g join review r on r.id = g.review_id
+    where merger_handoff.reserves(r, g.path);
 $$;
 
 create or replace function merger_handoff.eligible()
 returns setof bigint language sql stable set search_path = merger_handoff, pg_catalog as $$
-    select o.id from merger_handoff.path_order() o group by o.id having bool_and(o.first = o.id);
+    select o.id from merger_handoff.path_order() o group by o.id having bool_and(o.live and o.first = o.id);
 $$;
 
 create or replace function merger_handoff.crossed()
@@ -274,15 +303,47 @@ returns table (id bigint, path text) language sql stable set search_path = merge
     with o as materialized (
         select * from merger_handoff.path_order()
     ), ok as materialized (
-        select o.id from o group by o.id having bool_and(o.first = o.id)
+        select o.id from o group by o.id having bool_and(o.live and o.first = o.id)
     ), split as (
         select o.id, o.path, o.filing_at from o
         join review r on r.id = o.id and r.lane <> 'pr'
-        where o.first <> o.id and not exists (select from ok where ok.id = o.first)
+        where o.live and o.first <> o.id and not exists (select from ok where ok.id = o.first)
+          -- (first on that path a row being split: held, not crossed; it comes back, or its hold expires)
+          and exists (select from o f where f.id = o.first and f.path = o.path and f.live)
           and exists (select from o m where m.id = o.id and m.first = m.id)
     )
     -- (one file per row and turn: the latest-filed of its crossed files, the one most likely behind)
     select distinct on (s.id) s.id, s.path from split s order by s.id, s.filing_at desc, s.path;
+$$;
+
+-- Round 9: the sole publisher's split, one call per turn, atomic: expired holds are returned whole ('split-expired'), then
+-- every crossed() row gives back its one file ('crossed <path>', as return_lane) and keeps its reservation on all its
+-- paths for hold_seconds. Answers each split row with its file and all its paths (the publisher selects none of those
+-- paths again in this turn). Nothing during a push.
+create or replace function merger_handoff.split_crossed(hold_seconds integer)
+returns table (id bigint, path text, paths text[]) language plpgsql set search_path = merger_handoff, pg_catalog as $$
+begin
+    if hold_seconds is null or hold_seconds not between 1 and 3600 then
+        raise exception 'invalid split hold';
+    end if;
+    perform 1 from publisher where singleton for update;
+    if exists (select from attempt) then
+        return;
+    end if;
+    update review r set split_until = null, returned_reason = 'split-expired'
+        where r.split_until is not null and r.split_until <= clock_timestamp() and r.disposition = 'retry';
+    return query
+    with c as materialized (
+        select x.id, x.path from merger_handoff.crossed() x
+    ), done as (
+        update review r set disposition = 'retry', returned_reason = 'crossed ' || c.path,
+                            split_until = clock_timestamp() + make_interval(secs => hold_seconds)
+        from c where r.id = c.id and r.disposition is null and r.lane <> 'pr'
+        returning r.id, c.path
+    )
+    select d.id, d.path, array(select f.path from review_file f where f.review_id = d.id order by f.path)
+    from done d order by d.id;
+end;
 $$;
 
 -- offer() changes signature, so it is dropped and re-created: keep the EXECUTE grants it had (other roles than its
@@ -380,7 +441,7 @@ begin
             queue_row = incoming.queue_row, filing_at = incoming.filing_at, filing_known = incoming.filing_known,
             files = incoming.files,
             receipts = incoming.receipts, parents = incoming.parents, offered_at = clock_timestamp(),
-            landing = incoming.landing, returned_reason = null,
+            landing = incoming.landing, returned_reason = null, split_until = null,
             disposition = case when shadow then 'shadow' end
         where id = target;
         delete from review_file where review_id = target;
@@ -396,6 +457,12 @@ begin
     insert into review_file (review_id, path, blob, mode, filing_at)
         select target, f.path, f.blob, f.mode, coalesce(f.filing_at, incoming.filing_at)
         from jsonb_to_recordset(incoming.files) f(path text, blob text, mode text, filing_at timestamptz);
+    -- Round 9: the lane's re-offer after a split (a [site] claim offers the rest under a new head) takes over the
+    -- split row's reservation: the split row's hold ends here.
+    if not shadow then
+        update review set split_until = null
+            where lane = incoming.lane and ref_key = incoming.ref_key and id <> target and split_until is not null;
+    end if;
     return case when shadow then 'shadow' else 'acknowledged' end;
 end;
 $$;
@@ -446,7 +513,7 @@ create or replace function merger_handoff.review_state(
         when exists (select from review where lane = 'pr' and pr = number and head = revision and disposition = 'merged') then 'merged'
         when exists (select from review where lane = 'pr' and pr = number and head = revision and disposition is null) then 'pending'
         when exists (select from review_file f join review r on r.id = f.review_id
-                     where f.path = file_path and r.disposition is null and (
+                     where f.path = file_path and merger_handoff.reserves(r, f.path) and (
                         (r.lane = 'pr' and r.pr < number) or
                         (r.lane <> 'pr' and f.filing_at < coalesce(
                             (select case when o.filing_known then o.filing_at end
@@ -464,7 +531,7 @@ create or replace function merger_handoff.review_state(
         when exists (select from review where lane = lane_name and ref_key = key and head = revision and disposition = 'merged') then 'merged'
         when exists (select from review where lane = lane_name and ref_key = key and head = revision and disposition is null) then 'pending'
         when exists (select from review_file f join review r on r.id = f.review_id
-                     where f.path = file_path and r.disposition is null and f.filing_at < filed) then 'blocked'
+                     where f.path = file_path and f.filing_at < filed and merger_handoff.reserves(r, f.path)) then 'blocked'
         else 'ordinary'
     end;
 $$;
@@ -867,11 +934,12 @@ $$;
 -- tables but no row here, or an older revision, is an earlier 035 whose answers the lanes do not trust: unknown, never
 -- "028"). Revision 7: publisher_landings(commits) and eligible() are present. Revision 8: per-file eligible() and
 -- crossed(), credit.final_paths and finalize_lane_items() (the D1 side of a lane credit, which the rollback requires).
+-- Revision 9: review.split_until and split_crossed() (a split row keeps its reservations until it is offered again).
 create table if not exists merger_handoff.schema_version (
     migration text primary key check (migration ~ '^[0-9]{3}$'),
     revision integer not null check (revision >= 1)
 );
-insert into merger_handoff.schema_version (migration, revision) values ('035', 8)
+insert into merger_handoff.schema_version (migration, revision) values ('035', 9)
     on conflict (migration) do update set revision = greatest(merger_handoff.schema_version.revision, excluded.revision);
 
 revoke all on all tables in schema merger_handoff from public;

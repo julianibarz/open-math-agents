@@ -988,8 +988,12 @@ alone_mem() { local m=${CHECK_MEM_ALONE:-13G}
 # never make, at the first claim or landing of every job whenever the file is present (off, shadow or expired). Its
 # content is read with no lazy fetch: from $WS when the blob is there, else from the job's own checkout of main
 # ($ROOT/.github/publisher-lanes: the jobs that land check .github out, batch-pr.yml), believed only when its blob id is
-# the one main's tree names (git hash-object: the same content). Only a switch edited on main since the job started
-# (its blob neither here nor in the job's checkout) is fetched: once, when it changes.
+# the one main's tree names (git hash-object: the same content).
+# Round 9: never a lazy fetch at all. A switch edited on main since the job started (its blob neither here nor in the
+# job's checkout) cannot be read without one (round 8 fetched it then: one GitHub fetch main's tools never make), so it
+# reads as off for the rest of that job: main's behaviour (the lane pushes itself, after the decision of any row it has
+# already offered); the next job reads the new switch from its own checkout. A switch turned off or removed is seen at
+# once (off, or no such file in main's tree).
 publisher_lanes_on() {
   local line mode exp oid f
   [[ -n ${1:-} ]] || return 1
@@ -1005,7 +1009,7 @@ publisher_lanes_on() {
   elif [[ -n ${ROOT:-} && -f $f && $(git -C "$WS" hash-object --no-filters -- "$f" 2>/dev/null) == "$oid" ]]; then
     line=$(head -1 "$f") || return 1
   else
-    line=$(git -C "$WS" cat-file blob "$oid" 2>/dev/null | head -1) || return 1
+    line=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" cat-file blob "$oid" 2>/dev/null | head -1) || return 1
   fi
   read -r mode exp _ <<< "$line"
   [[ $mode == use && $exp =~ ^[0-9]{1,12}$ ]] && (( 10#$exp > $(date +%s) ))
