@@ -575,16 +575,16 @@ def locked_transport(repo, *args):
                    timeout=45).check_returncode()
 
 
-def give_back_lane_rows():
+def give_back_lane_rows(lanes):
     """[batch]/[site] rows (035) still undecided while no sole publisher runs: this writer (the dedicated writer, or the
     ordinary path's) never lands them (writer_admission.waiting holds PR reviews only), so they go back to their lanes
     ('publisher-off'), which plan again and push themselves. Without this, a restart with the sole publisher's control
     off (a deploy, a crash after the switch) left them undecided until a sole publisher ran again: the lanes waited out
-    their whole budget, and a row offered in the admission window a previous process left open was never decided. A
-    028-only store's rows carry no lane: nothing to give back."""
-    undecided = store("SELECT row_to_json(r) FROM merger_handoff.waiting() r "
-                      "WHERE coalesce(to_jsonb(r)->>'lane', 'pr') <> 'pr';").splitlines()
-    return_lane([row for row in map(json.loads, undecided) if row.get('lane', 'pr') != 'pr'], 'publisher-off')
+    their whole budget, and a row offered in the admission window a previous process left open was never decided.
+    Round 13: lanes are the lane rows of the tick's own waiting() snapshot (waiting(lanes)), not a query of their own,
+    so with Phase B never used (a 028-only store's rows carry no lane) the switch-off path asks the store nothing more
+    than main does; once used and switched off, every undecided lane row is still in that snapshot and goes back."""
+    return_lane([row for row in lanes if row.get('lane', 'pr') != 'pr'], 'publisher-off')
 
 
 class Publisher:
@@ -607,16 +607,18 @@ class Publisher:
         next_push = root / 'writer-next-push'
         config = control(root, self.deadline)
         paused = (root / 'budget_low').exists()
-        rows = waiting()
+        lanes = []  # The same reads' [batch]/[site] rows (035): given back below with no query of their own.
+        rows = waiting(lanes)
         plan = current_plan()
         if (root / 'writer-stop').exists() or (repo.parent / 'fetch-lock-seen').exists():
             config = None
         if config is None or paused or plan:
             next_push.unlink(missing_ok=True)
             admission(root)
-            rows = waiting()  # Offers may have committed before admission closed.
+            lanes = []
+            rows = waiting(lanes)  # Offers may have committed before admission closed.
         if not plan and publisher_control(root, self.deadline) is None:
-            give_back_lane_rows()
+            give_back_lane_rows(lanes)
         if not (config or rows or plan or self.owner):
             (root / 'writer-has-claims').unlink(missing_ok=True)
             if store('SELECT merger_handoff.cooled_down();') == 't':

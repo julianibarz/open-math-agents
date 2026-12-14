@@ -361,6 +361,45 @@ exec "$@"
             writer.fetch_refs(cold, [writer.MAIN])
             self.assertEqual(writer.git(cold, 'cat-file', '-t', self.git('rev-parse', 'HEAD')), 'commit')
 
+    def test_legacy_recovery_with_phase_b_off_asks_a_028_store_nothing_more_than_main(self):
+        # Round 13: with every Phase B control off (no .github/merger-publisher, publisher-lanes, merger-intake) and the
+        # dedicated writer's control off too, an existing ownership ref starts legacy recovery, whose loop ticks every
+        # 5 s outside persistent(): each store() is a psql process of its own. 35cae53's give_back_lane_rows() asked the
+        # store again on every idle tick (~720 extra connections an hour on a 028 store with no Phase B history). Now
+        # the lane rows come from the tick's own waiting() read: the tick asks only main's questions, counted at psql.
+        private, order, deadline = self.setup_handoff()
+        shared = self.root / 'base/.github'
+        for name in ('merger-dedicated-writer', 'merger-review-order'):
+            (shared / name).unlink()
+        for name in ('merger-publisher', 'publisher-lanes', 'merger-intake'):
+            self.assertFalse((shared / name).exists())
+        shim = self.root / 'shim'
+        shim.mkdir()
+        calls = self.root / 'psql-calls'
+        (shim / 'psql').write_text(
+            '#!/bin/bash\n'
+            'query=$(cat)\n'
+            'printf \'%s\\0\' "$query" >> "$PSQL_CALLS"\n'
+            # A 028-only store, idle: nothing waiting, no attempt, admission closed, cooled down. Its rows carry no lane.
+            'case $query in\n'
+            '  *"merger_handoff.waiting()"*|*"merger_handoff.attempt"*) ;;\n'
+            '  *"merger_handoff.admission(NULL)"*|*"merger_handoff.cooled_down()"*) echo t ;;\n'
+            '  *) echo "unexpected: $query" >&2; exit 3 ;;\n'
+            'esac\n')
+        (shim / 'psql').chmod(0o755)
+        publisher = writer.Publisher(self.root, order, private, self.github, deadline, self.root / 'main.lock',
+                                     self.read, lambda: True, lambda *_: self.fail('pushed with every control off'))
+        environment = dict(PATH=f"{shim}:{os.environ['PATH']}", PSQL_CALLS=str(calls), OMA_WRITER_PG_URL='')
+        with patch.dict(os.environ, environment):
+            for _ in range(3):
+                calls.unlink(missing_ok=True)
+                self.assertIsNone(publisher.tick())
+                queries = [q for q in calls.read_text().split('\0') if q]
+                # main's idle legacy tick: the reviews, the attempt, admission closed, the reviews again, cooled down.
+                self.assertEqual(len(queries), 5, queries)
+                self.assertEqual(sum('merger_handoff.waiting()' in q for q in queries), 2, queries)
+                self.assertFalse([q for q in queries if 'lane' in q], queries)
+
     def test_locked_checkout_stops_admission_and_returns_unstaged_reviews(self):
         private, order, deadline = self.setup_handoff()
         lock = private / '.git/shallow.lock'

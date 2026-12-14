@@ -7,7 +7,8 @@ Migration 035 (supabase/pending-review/035_publisher.sql) adds the publication l
       claim, head the lane's key for the receipt set) is stored as one row per receipt file (035 offer_site, round 11)
   wait <lane> <ref_key> <head> <timeout_s>
       prints "merged <commit>" ([site], round 12: "merged <seq>=<commit>|<seq>=returned:<reason> ...", one token per
-      receipt of the set, when one of them landed), "returned <reason>" or "timeout"
+      receipt of the set, when one of them landed; '|' means either form, e.g. "merged 3=<40-hex> 4=returned:path-on-main"),
+      "returned <reason>" or "timeout"
   settle batch <ref_key> <head>
       the whole row at once (claim_credit_lane, acknowledge_credit); prints settled or none. The lanes use settle-items.
   settle-items <lane> <commit> <key> <path>... | settle-items <lane> -
@@ -510,12 +511,17 @@ def review_state(pr, head, path=None):
     return status
 
 
-def saved_requests(source='waiting'):
+def saved_requests(source='waiting', lanes=None):
+    """The view's PR reviews. Its [batch]/[site] rows (035), read by the same query, are appended to lanes when given:
+    the ordinary writer gives them back from this snapshot without a query of its own (a 028-only store has none)."""
     if source not in ('waiting', 'replay', 'completed'):
         raise ValueError('unknown durable view')
     output = store(f'SELECT row_to_json(r) FROM merger_handoff.{source}() r;')
     # Batch and site rows are the publisher's (035); the ordinary journal holds PR reviews only.
-    reviews = [row for row in map(json.loads, output.splitlines()) if row.get('lane', 'pr') == 'pr']
+    every = list(map(json.loads, output.splitlines()))
+    reviews = [row for row in every if row.get('lane', 'pr') == 'pr']
+    if lanes is not None:
+        lanes.extend(row for row in every if row.get('lane', 'pr') != 'pr')
     for row in reviews:
         fields = row['queue_row'].split('\t')
         if (len(fields) not in (7, 8) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', fields[0])
@@ -528,8 +534,8 @@ def saved_requests(source='waiting'):
     return reviews
 
 
-def waiting():
-    return saved_requests()
+def waiting(lanes=None):
+    return saved_requests(lanes=lanes)
 
 
 def write(destination, content):
