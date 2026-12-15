@@ -3,43 +3,58 @@
 
 Two lanes land a file without the stock check:
   [site]   tools/site_batch.sh in land mode (SITE_REMOTE_ACCEPT=land, forced by the site lane split and by
-           OMA_NO_LOCAL_CHECKS=1): its landing commit names each such file on a "Land-audit: leanfast <path>" line;
-  [batch]  tools/batch_check.sh with BATCH_REMOTE=1: the checking server's accept is the verdict the merger lands; the
-           batch checker's census (the artifact bcensus of .github/workflows/batch-check.yml) keeps each such verdict of
-           the last 3 hours with "checker": "remote", and its landing is the commit on main titled "... (#<pr>)" (with
-           the pull request's head as second parent when it has two).
+           OMA_NO_LOCAL_CHECKS=1): its landing commit names each such file on a "Land-audit: leanfast <path> <env>" line
+           (env: the main the server checked it on);
+  [batch]  tools/batch_check.sh with BATCH_REMOTE=1: the checking server's accept is the verdict the merger lands. The
+           merger's own landing (tools/git_merge.sh, single or in a group) names it on the same line in the "... (#<pr>)"
+           commit. The landings that cannot carry it (the dedicated writer, tools/writer_publish.py; the merge API) are
+           found from the batch checker's census (every bcensus artifact of a trusted batch-check.yml run on main not
+           read yet, census-fetch), whose verdicts carry "checker": "remote", matched to the commit "... (#<pr>)" on main
+           (with the pull request's head as second parent when it has two).
 .github/workflows/land-audit.yml runs this in three steps, the state on the branch land-audit-state (never main):
-  plan    (no Lean) main's first-parent commits after the cursor read; the [site] files named, the [batch] landings of
-          remote accepts (from the census, and from an index of the pull request landings of the last 72 hours, so an
+  plan    (no Lean) main's first-parent commits after the cursor read; the [site] and [batch] lines, and the [batch]
+          landings of the census's remote accepts (an index of the pull request landings of the last 72 hours, so an
           accept learnt late still finds its landing) queued; the cursor moved to main; at most LAND_AUDIT_MAX items
-          (oldest first) planned, in shards.
+          (oldest first; an unresolved one only when due again) planned, in shards. A cursor off main resumes at
+          start_at; a lost state branch (its birth tag still there, BORN_TAG) is FATAL unless start_at is given.
   audit   (Lean, the CI environment of check-proof.yml; read-only token, no secret) each planned file checked by the
-          landing commit's own, unmodified tools/check.sh, at that commit (tools/check.sh <file> verdict.json, as
-          check-proof.yml runs it), one result line each.
-  record  (no Lean) every result classified: accepted (fine), rejected (MISMATCH: leanfast accepted, stock rejected),
-          a timeout, a kill, a fault or no result (tried once more; still so: reported, never a MISMATCH). The first
-          MISMATCH: mismatch.json, which the workflow turns into the stop (.github/land-audit-stop on main, one commit,
-          stop below) and an alert; every outcome in log.tsv, each MISMATCH in mismatch.tsv, on the state branch.
-Subcommands: plan, audit, record, stop (the commit of the stop), stop-text.
+          landing commit's own, unmodified tools/check.sh, at that commit, in bubblewrap (no network, the checkout
+          read-only); one result line each, written by this process outside the sandbox. The first stock rejection
+          ends the job (exit 3: the matrix stops, fail-fast, and the record job writes the stop at once).
+  record  (no Lean) every result classified (a line counts only in its own shard's file, once): accepted (fine),
+          rejected (MISMATCH: leanfast accepted, stock rejected), rejected at the landing's prerequisites when one
+          changed since the server's check (prereq-changed: reported, no MISMATCH), a timeout, a kill, a fault or no
+          result (tried once more; still so: kept on the unresolved list, checked again every UNRESOLVED_RETRY_S until
+          the stock check gives its word; a timeout alerts every time, never trips). The first MISMATCH (mode on):
+          stop-pending.json, kept in the state until the workflow has the stop (.github/land-audit-stop on main, one
+          commit, stop below) on main, the run red meanwhile; every outcome in log.tsv, each MISMATCH in mismatch.tsv.
+Subcommands: plan, audit, record, stop (the commit of the stop), stop-text, save-state, census-fetch, mode.
 """
+import io
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
+import zipfile
 
 SUB_RE = re.compile(r"(proofs|reductions|statements)/[A-Za-z0-9_.'-]+\.lean")
 SITE_SUBJECT = re.compile(r"\[site\] [0-9]+ files \(claim [A-Za-z0-9_-]{1,80}\)")
 PR_SUBJECT = re.compile(r".* \(#([1-9][0-9]{0,9})\)")
-MARK = re.compile(r"Land-audit: leanfast (\S+)")
+MARK = re.compile(r"Land-audit: leanfast (\S+)(?: ([0-9a-f]{40}))?")
 OID = re.compile(r"[0-9a-f]{40}")
 BOT_EMAIL = '41898282+github-actions[bot]@users.noreply.github.com'
 STOP_FILE = '.github/land-audit-stop'
 KEEP_S = 72 * 3600          # remote accepts and pull request landings kept this long (the census holds 3 hours)
 SCAN_MAX = 20000            # main commits read in one plan at most (the rest: the next run)
-TRIES = 2                   # a timeout, a kill, a fault: tried once more, then reported
+TRIES = 2                   # a timeout, a kill, a fault: tried once more, then reported (unresolved)
+UNRESOLVED_RETRY_S = 6 * 3600   # an unresolved file is checked again this often, until the stock check accepts it
+FAULT_UNRESOLVED_MAX = 4    # an unresolved fault (never a timeout) is dropped after this many more tries
+CARRY = ('log.tsv', 'mismatch.tsv', 'census-seen.json', 'stop-pending.json')   # kept from run to run as they are
+BORN_TAG = 'refs/tags/land-audit-state-born'   # pushed with the first state: a state branch gone while it is there is lost
 
 
 def git(repo, *args, data=None, check=True):
@@ -104,17 +119,31 @@ def commits(repo, cursor, main, limit=None):
     return out
 
 
-def census_remote(path):
-    """(pr, head) -> time of the remote accepts in a census verdicts.jsonl."""
+def census_remote(paths):
+    """(pr, head) -> (time, env commit or '') of the remote accepts in census verdicts.jsonl files."""
     found = {}
-    for row in jsonl(path):
-        try:
-            pr, head, t = int(row['pr']), str(row['head']), int(row.get('t', 0))
-        except (KeyError, TypeError, ValueError):
-            continue
-        if row.get('checker') == 'remote' and row.get('verdict') == 'accepted' and OID.fullmatch(head) and pr > 0:
-            found[(pr, head)] = max(t, found.get((pr, head), 0))
+    for path in ([paths] if isinstance(paths, (str, Path)) else paths):
+        for row in jsonl(path):
+            try:
+                pr, head, t = int(row['pr']), str(row['head']), int(row.get('t', 0))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if row.get('checker') == 'remote' and row.get('verdict') == 'accepted' and OID.fullmatch(head) and pr > 0:
+                env = row.get('env_commit') if isinstance(row.get('env_commit'), str) and OID.fullmatch(row['env_commit']) else ''
+                old_t, old_env = found.get((pr, head), (0, ''))
+                found[(pr, head)] = (max(t, old_t), old_env or env)
     return found
+
+
+def carry(state, out):
+    for name in CARRY:
+        if (state / name).is_file():
+            (out / name).write_bytes((state / name).read_bytes())
+
+
+def is_ancestor(repo, a, b):
+    return subprocess.run(['git', '-C', str(repo), 'merge-base', '--is-ancestor', a, b],
+                          capture_output=True, timeout=300).returncode == 0
 
 
 def plan(args):
@@ -124,40 +153,68 @@ def plan(args):
     main = args.main
     if not OID.fullmatch(main):
         raise SystemExit('plan: main is not a commit id')
-    cursor = read_text(state / 'cursor').strip()
-    queue = jsonl(state / 'queue.jsonl')
-    remote = jsonl(state / 'remote.jsonl')
-    prs = jsonl(state / 'prs.jsonl')
-    notes = []
-    if not OID.fullmatch(cursor):
-        cursor = args.start_at if args.start_at and OID.fullmatch(args.start_at) else main
-        notes.append(f'first run: from {cursor[:12]}')
-    elif args.start_at and OID.fullmatch(args.start_at) and args.start_at != cursor:
-        notes.append(f'start_at {args.start_at[:12]} ignored: the cursor is {cursor[:12]}')
-    if subprocess.run(['git', '-C', args.repo, 'merge-base', '--is-ancestor', cursor, main],
-                      capture_output=True, timeout=300).returncode:
-        # (main rewritten, or the cursor's commit not fetched: nothing is guessed; an operator sets start_at)
-        (out / 'FATAL').write_text(f'the cursor {cursor} is not on main {main} (rewritten, or not fetched deep enough): '
-                                   'nothing scanned; run the workflow with start_at to resume\n')
+    start_at = args.start_at if args.start_at and OID.fullmatch(args.start_at) else ''
+    carry(state, out)
+
+    def fatal(text, lost=False):
+        # (nothing guessed: the state as it was, no plan; the record job alerts and the run is red)
+        (out / 'FATAL').write_text(text + '\n')
+        if lost:
+            (out / 'LOST').write_text('1\n')
         for name in ('cursor', 'queue.jsonl', 'remote.jsonl', 'prs.jsonl'):
             if (state / name).exists():
                 (out / name).write_bytes((state / name).read_bytes())
         write_jsonl(out / 'plan.jsonl', [])
         (out / 'shards.json').write_text('[]')
+        (out / 'backlog').write_text('0\n')
+        print(text)
         return 0
+
+    notes = []
+    if args.state_lost and not start_at:
+        # (the state branch is gone while its birth tag is there: never a silent new start at main, which would skip
+        # every landing since the lost cursor)
+        return fatal(f'the state branch land-audit-state is lost (its tag {BORN_TAG} is there): nothing scanned; '
+                     'run the workflow with start_at (a main commit from before the last audited landing) to resume', True)
+    cursor = read_text(state / 'cursor').strip()
+    queue = jsonl(state / 'queue.jsonl')
+    remote = jsonl(state / 'remote.jsonl')
+    prs = jsonl(state / 'prs.jsonl')
+    if args.state_lost:
+        notes.append(f'state lost: resumed from start_at {start_at[:12]}')
+        cursor = start_at
+    elif not OID.fullmatch(cursor):
+        cursor = start_at or main
+        notes.append(f'first run: from {cursor[:12]}')
+    elif not is_ancestor(args.repo, cursor, main):
+        if start_at and is_ancestor(args.repo, start_at, main):
+            notes.append(f'the cursor {cursor[:12]} is not on main: resumed from start_at {start_at[:12]}')
+            cursor = start_at
+        else:
+            return fatal(f'the cursor {cursor} is not on main {main} (rewritten, or not fetched deep enough): nothing '
+                         'scanned; run the workflow with start_at to resume')
+    elif start_at and start_at != cursor:
+        notes.append(f'start_at {start_at[:12]} ignored: the cursor is {cursor[:12]}')
+    if not is_ancestor(args.repo, cursor, main):
+        return fatal(f'start_at {cursor} is not on main {main}: nothing scanned')
     known = {r['id'] for r in queue if 'id' in r}
 
     def enqueue(item):
-        item['id'] = item_id(item['source'], item['commit'], item.get('path'), item.get('pr'))
+        item['id'] = item_id(item['source'], item['commit'], item.get('path') if item['source'] == 'site' else None,
+                             item.get('pr'))
         if item['id'] not in known:
             known.add(item['id'])
             item.update(tries=0, queued=now)
             queue.append(item)
 
     # remote accepts: the census's, added to those kept (72 hours)
-    acc = {(r['pr'], r['head']): r['t'] for r in remote if isinstance(r.get('pr'), int) and isinstance(r.get('head'), str)}
-    for k, t in census_remote(args.census).items() if args.census else ():
-        acc[k] = max(t, acc.get(k, 0))
+    acc = {}
+    for r in remote:
+        if isinstance(r.get('pr'), int) and isinstance(r.get('head'), str):
+            acc[(r['pr'], r['head'])] = (int(r.get('t', 0)), r.get('env') or '')
+    for k, (t, env) in census_remote(args.census or []).items():
+        old_t, old_env = acc.get(k, (0, ''))
+        acc[k] = (max(t, old_t), old_env or env)
     scanned = commits(args.repo, cursor, main, args.scan_max)
     for sha, parents, email, when, body in scanned:
         subject, _, rest = body.partition('\n')
@@ -165,11 +222,22 @@ def plan(args):
             for line in rest.splitlines():
                 m = MARK.fullmatch(line.strip())
                 if m and SUB_RE.fullmatch(m.group(1)):
-                    enqueue(dict(source='site', commit=sha, path=m.group(1), landed=when))
+                    enqueue(dict(source='site', commit=sha, path=m.group(1), env=m.group(2) or '', landed=when))
             continue
         m = PR_SUBJECT.fullmatch(subject)
         if m and len(parents) in (1, 2):
-            prs.append(dict(pr=int(m.group(1)), head=parents[1] if len(parents) == 2 else '', commit=sha, t=when))
+            row = dict(pr=int(m.group(1)), head=parents[1] if len(parents) == 2 else '', commit=sha, t=when)
+            # (the merger's own landing of a checking server's accept names it: tools/git_merge.sh; the census below
+            # is for the landings that cannot, the dedicated writer's and the merge API's)
+            if email == BOT_EMAIL:
+                for line in rest.splitlines():
+                    mk = MARK.fullmatch(line.strip())
+                    if mk and SUB_RE.fullmatch(mk.group(1)):
+                        enqueue(dict(source='batch-remote', commit=sha, path=None, named=mk.group(1), pr=row['pr'],
+                                     head=row['head'], env=mk.group(2) or '', landed=when))
+                        row['queued'] = True
+                        break
+            prs.append(row)
     # every pull request landing kept matched against every remote accept kept: an accept learnt after its landing
     # was scanned still finds it (a two-parent landing: its head must be the accept's; a one-parent one: its number)
     heads = {}
@@ -182,33 +250,39 @@ def plan(args):
         if row['head'] and row['head'] not in hs:
             continue
         head = row['head'] or sorted(hs)[0]
-        enqueue(dict(source='batch-remote', commit=row['commit'], path=None, pr=row['pr'], head=head, landed=row['t']))
+        enqueue(dict(source='batch-remote', commit=row['commit'], path=None, pr=row['pr'], head=head,
+                     env=acc[(row['pr'], head)][1], landed=row['t']))
         row['queued'] = True
     cut = now - KEEP_S
     prs = [r for r in prs if r.get('t', 0) >= cut]
-    remote = [dict(pr=pr, head=head, t=t) for (pr, head), t in sorted(acc.items()) if t >= cut]
+    remote = [dict(pr=pr, head=head, t=t, env=env) for (pr, head), (t, env) in sorted(acc.items()) if t >= cut]
     new_cursor = scanned[-1][0] if scanned else main
-    # the plan: the oldest first, at most max_items, in shards of per_job
-    todo = sorted(queue, key=lambda r: (r.get('landed', 0), r['id']))[:max(0, args.max_items)]
+    # the plan: the oldest first, at most max_items, in shards of per_job; an unresolved file waits its turn (not_before)
+    due = [r for r in queue if int(r.get('not_before', 0)) <= now]
+    todo = sorted(due, key=lambda r: (r.get('landed', 0), r['id']))[:max(0, args.max_items)]
     per = max(1, args.per_job)
     shards = []
     for k, item in enumerate(todo):
         item = dict(item, shard=k // per)
         shards.append(item)
+    if (state / 'census-seen.next.json').is_file():
+        (out / 'census-seen.json').write_bytes((state / 'census-seen.next.json').read_bytes())
     write_jsonl(out / 'plan.jsonl', shards)
     (out / 'shards.json').write_text(json.dumps(sorted({r['shard'] for r in shards})))
     (out / 'cursor').write_text(new_cursor + '\n')
     write_jsonl(out / 'queue.jsonl', queue)
     write_jsonl(out / 'remote.jsonl', remote)
     write_jsonl(out / 'prs.jsonl', prs)
+    unresolved = [r for r in queue if r.get('unresolved')]
     summary = (f'land audit plan: {len(scanned)} commits of main read ({cursor[:12]}..{new_cursor[:12]}), '
-               f'{len(queue)} files queued, {len(todo)} planned in {len({r["shard"] for r in shards})} jobs, '
-               f'{len(remote)} remote accepts and {len(prs)} pull request landings kept')
+               f'{len(queue)} files queued ({len(unresolved)} unresolved), {len(todo)} planned in '
+               f'{len({r["shard"] for r in shards})} jobs, {len(remote)} remote accepts and {len(prs)} pull request '
+               'landings kept')
     for n in notes:
         print(n)
     print(summary)
     (out / 'summary.txt').write_text('\n'.join(notes + [summary]) + '\n')
-    (out / 'backlog').write_text(str(max(0, len(queue) - len(todo))) + '\n')
+    (out / 'backlog').write_text(str(max(0, len(due) - len(todo))) + '\n')
     return 0
 
 
@@ -219,13 +293,18 @@ def changed_paths(repo, commit):
 
 
 def classify(verdict, rc):
-    """accepted | rejected (the stock check's own rejection) | timeout | fault (anything else: retried, never a trip)."""
+    """accepted | rejected (the stock check's own rejection: its verdict and its exit 1) | timeout | fault (anything
+    else, an exit check.sh does not give with that verdict included: retried, never a trip)."""
     if not isinstance(verdict, dict):
         return 'timeout' if rc in (124, 137) else 'fault'
     v, reason = verdict.get('verdict'), str(verdict.get('reason') or '')
     if v == 'accepted':
-        return 'accepted'
+        return 'accepted' if rc == 0 else 'fault'
     if v == 'rejected':
+        if rc != 1:
+            # (check.sh rejects with exit 1 only: 2 is its fault, 126/127 a checker that did not run, 124/137 our
+            # own limit; a verdict file with any of those is not the stock check's word)
+            return 'timeout' if rc in (124, 137) else 'fault'
         # (check.sh's "timeout: over 30 minutes" and a kill (OOM, a signal) are the runner's as much as the file's)
         if reason.startswith('timeout:') or re.match(r'does not compile \(exit [0-9]+: killed\)', reason):
             return 'timeout'
@@ -233,20 +312,103 @@ def classify(verdict, rc):
     return 'fault'
 
 
+def sandbox_command(args, ws, outdir, fw, path):
+    """tools/check.sh of the landing commit in bubblewrap, as tools/batch_check.sh runs it: no network, a clean
+    environment, the checkout read-only, the formal-conjectures project a private copy, the results directory the
+    only writable path outside it (the auditor writes results.jsonl itself, outside the sandbox)."""
+    fc, elan = args.oma_fc, args.elan_home
+    cmd = [args.bwrap, '--unshare-all', '--die-with-parent', '--new-session', '--clearenv',
+           '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/sbin', '/sbin',
+           '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',
+           '--ro-bind', '/etc', '/etc', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp']
+    env = ['--setenv', 'PATH', (f'{elan}/bin:' if elan else '') + '/usr/bin:/bin', '--setenv', 'HOME', '/tmp',
+           '--setenv', 'LANG', 'C.UTF-8']
+    if elan:
+        cmd += ['--ro-bind', elan, elan]
+        env += ['--setenv', 'ELAN_HOME', elan]
+    if fc:
+        cmd += ['--bind', str(fw), fc]
+        if os.path.isdir(f'{fc}/.lake/packages'):
+            cmd += ['--ro-bind', f'{fc}/.lake/packages', f'{fc}/.lake/packages']
+        check_sh = read_text(Path(ws) / 'tools/check.sh')
+        if 'OMA_FC_TEMPLATE' in check_sh:
+            cmd += ['--ro-bind', fc, '/work/fc-template']
+            env += ['--setenv', 'OMA_FC_TEMPLATE', '/work/fc-template']
+            if 'OMA_FC_SHARED_SOURCES' in check_sh:
+                env += ['--setenv', 'OMA_FC_SHARED_SOURCES', '1']
+                for name in sorted(os.listdir(fc)):
+                    src = os.path.join(fc, name)
+                    if os.path.isdir(src) and not os.path.islink(src) and name not in ('.lake', 'OMAReductions', 'OMAStatements'):
+                        cmd += ['--ro-bind', src, f'{fc}/{name}']
+        env += ['--setenv', 'OMA_FC', fc]
+    cmd += ['--ro-bind', str(ws), str(ws), '--bind', str(outdir), str(outdir), '--chdir', str(ws)]
+    return cmd + env + ['bash', 'tools/check.sh', path, str(Path(outdir) / 'verdict.json')]
+
+
+def prepare_fc(args, ws, fw):
+    """The private formal-conjectures project for one check (tools/batch_check.sh sandbox()): empty when the landing
+    commit's check.sh copies the template itself (OMA_FC_TEMPLATE), else a copy of the project, its build included."""
+    shutil.rmtree(fw, ignore_errors=True)
+    os.makedirs(os.path.join(fw, '.lake', 'packages'))
+    fc = args.oma_fc
+    if not fc or 'OMA_FC_TEMPLATE' in read_text(Path(ws) / 'tools/check.sh'):
+        return
+    subprocess.run(['bash', '-c', '(cd "$1" && tar --exclude=./.lake -cf - .) | tar -xf - -C "$2" && '
+                    'cp -a "$1/.lake/build" "$2/.lake/build"', '_', fc, str(fw)], check=True, timeout=1800)
+
+
+def blobs_at(repo, commit, paths):
+    """path -> blob id at commit for the paths there (absent paths left out); raises when the tree cannot be read."""
+    if not paths:
+        return {}
+    raw = git(repo, '--literal-pathspecs', 'ls-tree', '-z', commit, '--', *paths)
+    found = {}
+    for rec in raw.split('\0'):
+        if rec:
+            meta, _, name = rec.partition('\t')
+            found[name] = meta.split()[2]
+    return found
+
+
+def prereq_changed(ws, item, commit, path, wanted):
+    """The prerequisites (statement, reductions, proposal) of path changed on main between the main the checking server
+    checked it on (item env) and its landing commit: a list of them; [] none; None unknown (no env commit, or the
+    landing commit's own; raises when it cannot be read). A prerequisite the landing commit itself brings (a [site]
+    claim's own statement, which the server checked with it) is not counted."""
+    env = item.get('env') or ''
+    if not OID.fullmatch(env) or env == commit:
+        return None
+    f = subprocess.run(['git', '-C', str(ws), 'fetch', '-q', '--no-tags', '--filter=blob:none', '--depth', '1',
+                        'origin', env], capture_output=True, timeout=600)
+    if f.returncode:
+        raise RuntimeError('the main the checking server checked it on could not be fetched')
+    own = set(changed_paths(ws, commit)) if item['source'] == 'site' else set()
+    at_env, at_landing = blobs_at(ws, env, wanted), blobs_at(ws, commit, wanted)
+    return [p for p in wanted if p != path and p not in own and at_env.get(p) != at_landing.get(p)]
+
+
 def audit(args):
-    """Each planned item of this shard: main at its commit checked out (sparse: tools data), the file and its lint
-    prerequisites written from that commit, then tools/check.sh <file> verdict.json with OMA_CHECK_GIT_SOURCE=1, as
-    check-proof.yml. One line of results.jsonl per item, written before the next item starts."""
+    """Each planned item of this shard: main at its commit checked out (sparse: tools data statements reductions), the
+    file and its lint prerequisites written from that commit, then that commit's tools/check.sh <file> in bubblewrap
+    (sandbox_command). One line of results per item, written by this process (never by the sandbox) before the next
+    item starts. The first stock rejection ends the job (the rest: not run, planned again): exit 3, so the matrix
+    stops (fail-fast) and the record job writes the stop at once."""
     ws = Path(args.ws)
     res = Path(args.results)
     pin = read_text(args.pin).strip() if args.pin else ''
     items = [r for r in jsonl(args.plan) if str(r.get('shard')) == str(args.shard)]
     deadline = time.time() + args.budget
-    for item in items:
+    tripped = False
+    work = Path(args.work)
+    work.mkdir(parents=True, exist_ok=True)
+    for n, item in enumerate(items):
         out = dict(id=item['id'], source=item['source'], commit=item['commit'], pr=item.get('pr'), path=item.get('path'))
         t0 = time.time()
-        present = []
+        written = []   # (files this check wrote outside the sparse checkout: removed after it)
         try:
+            if tripped:
+                out.update(cls='notrun', reason='not checked: a stock rejection earlier in this job ended it')
+                continue
             if time.time() + 60 > deadline:
                 out.update(cls='fault', reason='no time left in this job')
                 continue
@@ -280,92 +442,154 @@ def audit(args):
                     continue
             target = ws / path
             target.parent.mkdir(parents=True, exist_ok=True)
+            if not target.exists():
+                written.append(path)
             target.write_bytes(subprocess.run(['git', '-C', str(ws), 'cat-file', 'blob', f'{commit}:{path}'],
                                               check=True, capture_output=True, timeout=300).stdout)
             pre = subprocess.run([sys.executable, '-I', 'tools/proof_checkout.py', '--prerequisites', path], cwd=ws,
                                  capture_output=True, text=True, timeout=60)
-            wanted = [p for p in pre.stdout.split('\n') if p] if pre.returncode == 0 else []
+            if pre.returncode:
+                # (a lookup that failed is no "no prerequisites": the check would reject for a missing statement)
+                out.update(cls='fault', reason=f'the prerequisites could not be listed: {pre.stderr.strip()[-200:]}')
+                continue
+            wanted = [p for p in pre.stdout.split('\n') if p]
             if wanted:
                 listed = git(ws, '--literal-pathspecs', 'ls-tree', '-z', '--name-only', commit, '--', *wanted)
                 present = [p for p in listed.split('\0') if p]
+                written += [p for p in present if not (ws / p).exists()]
                 if present:
                     subprocess.run(['git', '--literal-pathspecs', '-C', str(ws), 'restore', '--ignore-skip-worktree-bits',
                                     f'--source={commit}', '--worktree', '--', *present], check=True,
                                    capture_output=True, timeout=300)
-            vfile = Path(args.work) / 'verdict.json'
-            vfile.unlink(missing_ok=True)
-            env = dict(os.environ, OMA_CHECK_GIT_SOURCE='1')
+            outdir = work / f'out-{n}'
+            shutil.rmtree(outdir, ignore_errors=True)
+            outdir.mkdir(parents=True)
+            fw = work / 'fw'
+            prepare_fc(args, ws, fw)
             limit = int(min(args.check_timeout, max(60, deadline - time.time())))
-            rc = subprocess.run(['timeout', '-k', '30', str(limit), 'tools/check.sh', path, str(vfile)], cwd=ws,
-                                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+            rc = subprocess.run(['timeout', '-k', '30', str(limit), *sandbox_command(args, ws, outdir, fw, path)],
+                                cwd=ws, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL).returncode
+            vfile = outdir / 'verdict.json'
             try:
-                verdict = json.loads(vfile.read_text(encoding='utf-8'))
+                # (written in the sandbox: a regular file only, read with a bound)
+                verdict = json.loads(vfile.read_bytes()[:1 << 20]) if vfile.is_file() and not vfile.is_symlink() else None
             except (OSError, ValueError):
                 verdict = None
-            out.update(cls=classify(verdict, rc), rc=rc,
-                       verdict=(verdict or {}).get('verdict') if isinstance(verdict, dict) else None,
-                       reason=str((verdict or {}).get('reason') or '')[:300] if isinstance(verdict, dict) else 'no verdict')
+            cls = classify(verdict, rc)
+            out.update(rc=rc, verdict=verdict.get('verdict') if isinstance(verdict, dict) else None,
+                       reason=str(verdict.get('reason') or '')[:300] if isinstance(verdict, dict) else 'no verdict')
+            if cls == 'rejected':
+                changed = prereq_changed(ws, item, commit, path, wanted)
+                if changed:
+                    # (checked at the landing's own prerequisites, as it is on main, and rejected there; the server
+                    # saw others: a prerequisite changed between its check and the landing, not its mistake)
+                    cls = 'prereq-changed'
+                    out['reason'] = f"prerequisite changed since the checking server's check ({', '.join(changed)[:200]}): {out['reason']}"
+            out['cls'] = cls
+            if cls == 'rejected':
+                tripped = True
         except (subprocess.SubprocessError, OSError, ValueError, KeyError, RuntimeError) as error:
             out.update(cls='fault', reason=f'the audit could not run: {str(error)[:200]}')
         finally:
             # (the file and its prerequisites written for this check: gone before the next commit is checked out)
-            for p in [out.get('path')] + present:
-                if p and (SUB_RE.fullmatch(p) or p.startswith('content/proposals/')):
+            for p in written:
+                if SUB_RE.fullmatch(p) or p.startswith('content/proposals/'):
                     (ws / p).unlink(missing_ok=True)
+            shutil.rmtree(work / 'fw', ignore_errors=True)
             out['seconds'] = round(time.time() - t0, 1)
             with res.open('a', encoding='utf-8') as f:
                 f.write(json.dumps(out, sort_keys=True) + '\n')
             print(f"{out.get('path') or item['id']}: {out.get('cls')} {out.get('reason', '')}", flush=True)
-    return 0
+    return 3 if tripped else 0
 
 
 # ---- record (no Lean) -----------------------------------------------------------------------------------------------
+RESULTS_NAME = re.compile(r'results-([0-9]{1,4})\.jsonl')
+
+
+def read_results(files, planned):
+    """id -> result, from the audit jobs' results-<shard>.jsonl files only: a line is believed only in its own shard's
+    file and for an item planned in that shard; an item with more than one line (or lines in two files) is a fault."""
+    results, seen = {}, {}
+    for f in files:
+        m = RESULTS_NAME.fullmatch(Path(f).name)
+        if not m:
+            print(f'record: {f} ignored (not results-<shard>.jsonl)', file=sys.stderr)
+            continue
+        shard = str(int(m.group(1)))
+        for r in jsonl(f):
+            rid = r.get('id')
+            if rid not in planned or str(planned[rid].get('shard')) != shard:
+                print(f'record: a line of {Path(f).name} ignored (not an item of shard {shard})', file=sys.stderr)
+                continue
+            seen[rid] = seen.get(rid, 0) + 1
+            results[rid] = r
+    for rid, n in seen.items():
+        if n > 1:
+            results[rid] = dict(cls='fault', reason=f'{n} result lines for one file (only one is written)')
+    return results
+
+
 def record(args):
     """The plan's state (args.state, as plan wrote it) updated with the results; out: the new state, mismatch.json for
-    the first MISMATCH of this run (none: no file), report.md for the run's summary."""
+    the first MISMATCH of this run (none: no file), stop-pending.json (mode on: a MISMATCH whose stop is not on main
+    yet, kept from run to run until it is), alerts.md (what must be said this run), report.md for the run's summary."""
     state, out = Path(args.state), Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     now = int(args.now or time.time())
     queue = jsonl(state / 'queue.jsonl')
     planned = {r['id']: r for r in jsonl(args.plan)}
-    results = {}
-    for f in args.results:
-        for r in jsonl(f):
-            if r.get('id') in planned:
-                results[r['id']] = r   # (the last line of an item wins)
-    log = []
-    mismatches = []
-    unresolved = []
-    keep = []
+    results = read_results(args.results, planned)
+    tripped = any(r.get('cls') == 'rejected' for r in results.values())
+    log, mismatches, unresolved, alerts, keep = [], [], [], [], []
     for item in queue:
         if item['id'] not in planned:
             keep.append(item)
             continue
-        r = results.get(item['id']) or dict(cls='fault', reason='no result (the audit job failed or was cancelled)')
+        r = results.get(item['id'])
+        if r is None:
+            # (a job cancelled because another found a MISMATCH (fail-fast) costs its files no try)
+            r = dict(cls='notrun', reason='not checked: the run stopped at a MISMATCH') if tripped else \
+                dict(cls='fault', reason='no result (the audit job failed or was cancelled)')
         cls = r.get('cls')
-        path = r.get('path') or item.get('path') or ''
+        path = r.get('path') or item.get('path') or item.get('named') or ''
         row = dict(t=now, cls=cls, source=item['source'], commit=item['commit'], path=path, pr=item.get('pr'),
                    leanfast='accepted', stock=r.get('verdict') or '', reason=r.get('reason', ''), run=args.run_url)
+        if cls == 'notrun':
+            keep.append(item)
+            continue
         if cls == 'accepted':
-            row['cls'] = 'ok'
+            row['cls'] = 'ok' if not item.get('unresolved') else 'ok-resolved'
         elif cls == 'rejected':
             row['cls'] = 'MISMATCH'
             mismatches.append(row)
-        elif cls == 'skip':
+        elif cls in ('skip', 'prereq-changed'):
             pass
         else:
             item['tries'] = item.get('tries', 0) + 1
             if item['tries'] < TRIES:
                 row['cls'] = f'retry-{cls}'
                 keep.append(item)
-            else:
-                row['cls'] = f'unresolved-{cls}'
+            elif cls == 'fault' and item['tries'] >= TRIES + FAULT_UNRESOLVED_MAX:
+                row['cls'] = 'abandoned-fault'
                 unresolved.append(row)
+            else:
+                # (kept, on the unresolved list, and checked again every UNRESOLVED_RETRY_S until the stock check
+                # gives its word: a timeout never trips, and is said every time)
+                row['cls'] = f'unresolved-{cls}'
+                item.update(unresolved=cls, not_before=now + UNRESOLVED_RETRY_S)
+                keep.append(item)
+                unresolved.append(row)
+                if cls == 'timeout':
+                    alerts.append(row)
         log.append(row)
     for name in ('cursor', 'remote.jsonl', 'prs.jsonl'):
         if (state / name).exists():
             (out / name).write_bytes((state / name).read_bytes())
+    carry(state, out)
     write_jsonl(out / 'queue.jsonl', keep)
+    write_jsonl(out / 'unresolved.jsonl', [r for r in keep if r.get('unresolved')])
     old_log = read_text(state / 'log.tsv')
     old_mm = read_text(state / 'mismatch.tsv')
 
@@ -376,16 +600,29 @@ def record(args):
     (out / 'mismatch.tsv').write_text(old_mm + ''.join(tsv(r) for r in mismatches), encoding='utf-8')
     if mismatches:
         (out / 'mismatch.json').write_text(json.dumps(mismatches[0], sort_keys=True) + '\n')
+        if args.mode == 'on' and not (out / 'stop-pending.json').exists():
+            # (the stop owed: kept in the state until it is on main, tried again every run; the run is red meanwhile)
+            (out / 'stop-pending.json').write_text(json.dumps(mismatches[0], sort_keys=True) + '\n')
+    al = []
+    for r in alerts:
+        al.append(f"- stock check.sh timed out again on `{r['path']}` at {r['commit']} ({r['source']}"
+                  f"{', #' + str(r['pr']) if r['pr'] else ''}), which leanfast accepted: {r['reason'][:200]}. "
+                  f'Not a stop; kept on the unresolved list and checked again in {UNRESOLVED_RETRY_S // 3600} h.')
+    if al:
+        (out / 'alerts.md').write_text('**Land audit: unresolved stock timeouts**\n\n' + '\n'.join(al) + '\n')
     counts = {}
     for r in log:
         counts[r['cls']] = counts.get(r['cls'], 0) + 1
     lines = ['## Land audit', '', 'Results: ' + (', '.join(f'{k} {v}' for k, v in sorted(counts.items())) or 'none'),
-             f'Queued after this run: {len(keep)}']
+             f'Queued after this run: {len(keep)} ({sum(1 for r in keep if r.get("unresolved"))} unresolved)']
     for r in mismatches:
         lines.append(f"- **MISMATCH** `{r['path']}` at {r['commit']} ({r['source']}{', #' + str(r['pr']) if r['pr'] else ''}): "
                      f"leanfast accepted, stock check.sh {r['stock'] or 'rejected'}: {r['reason'][:200]}")
     for r in unresolved:
-        lines.append(f"- unresolved ({r['cls']}) `{r['path']}` at {r['commit']}: {r['reason'][:200]}")
+        lines.append(f"- {r['cls']} `{r['path']}` at {r['commit']}: {r['reason'][:200]}")
+    for r in log:
+        if r['cls'] == 'prereq-changed':
+            lines.append(f"- prereq changed (no stop) `{r['path']}` at {r['commit']}: {r['reason'][:200]}")
     (out / 'report.md').write_text('\n'.join(lines) + '\n')
     print('\n'.join(lines))
     return 0
@@ -403,18 +640,36 @@ def stop_text(row, run_url):
             "Clearing it is a manual step (an operator removes this file on main once the cause is understood).\n")
 
 
+RACE = re.compile(r'fetch first|non-fast-forward|failed to update ref|cannot lock|incorrect old value')
+TRANSIENT = re.compile(r'\b5[0-9][0-9]\b|RPC failed|unexpected disconnect|early EOF|remote end hung up|Could not resolve|'
+                       r'timed out|Connection (?:reset|refused|timed out)|Internal Server Error|Service Unavailable|'
+                       r'Bad Gateway|try again|temporarily', re.I)
+
+
+def backoff(attempt):
+    """Seconds before try attempt+1: 10, 20, 40, 80, 120, ... (LAND_AUDIT_STOP_SLEEP scales them; 0 in tests)."""
+    scale = float(os.environ.get('LAND_AUDIT_STOP_SLEEP', '1'))
+    return min(120, 10 * 2 ** (attempt - 1)) * scale
+
+
 def stop(args):
     """One commit on main adding .github/land-audit-stop (the text from args.text), on main as fetched now, pushed
-    without force; a race (main moved) tried again, LAND_AUDIT_STOP_TRIES times. Already on main: nothing done.
-    The push's credentials come from git's configuration (the environment), never from an argument."""
+    without force. A race (main moved) is tried again at once on the new main; a failure that may pass (a fetch or a
+    push that failed or timed out, a 5xx, a dropped connection) after a growing pause; args.tries tries in all.
+    Already on main: nothing done. The push's credentials come from git's configuration (the environment), never from
+    an argument. 0: on main; 3: refused for good (a protected branch, a rule, the token: the caller may try another
+    token); 1: not written this run (the caller keeps it pending and the run is red)."""
     repo = args.repo
     blob = git(repo, 'hash-object', '-w', '--stdin', data=Path(args.text).read_bytes()).strip()
     for attempt in range(1, args.tries + 1):
-        f = subprocess.run(['git', '-C', repo, 'fetch', '-q', '--no-tags', '--filter=blob:none', '--depth', '1',
-                            'origin', '+refs/heads/main:refs/land-audit/main'], capture_output=True, timeout=300)
-        if f.returncode:
+        try:
+            f = subprocess.run(['git', '-C', repo, 'fetch', '-q', '--no-tags', '--filter=blob:none', '--depth', '1',
+                                'origin', '+refs/heads/main:refs/land-audit/main'], capture_output=True, timeout=300)
+        except subprocess.TimeoutExpired:
+            f = None
+        if f is None or f.returncode:
             print(f'stop: main could not be fetched (try {attempt})', file=sys.stderr)
-            time.sleep(min(30, 5 * attempt))
+            time.sleep(backoff(attempt))
             continue
         main = git(repo, 'rev-parse', 'refs/land-audit/main').strip()
         if git(repo, 'ls-tree', main, '--', STOP_FILE).strip():
@@ -432,23 +687,31 @@ def stop(args):
                                  'Land audit stop: leanfast accepted a file the stock check.sh rejected\n\n'
                                  'See .github/land-audit-stop.'], env=ident, check=True, capture_output=True,
                                 timeout=300).stdout.decode().strip()
-        p = subprocess.run(['git', '-C', repo, 'push', '-q', 'origin', f'{commit}:refs/heads/main'],
-                           capture_output=True, timeout=300)
-        if p.returncode == 0:
+        try:
+            p = subprocess.run(['git', '-C', repo, 'push', '-q', 'origin', f'{commit}:refs/heads/main'],
+                               capture_output=True, timeout=300)
+            rc, err = p.returncode, p.stderr.decode(errors='replace')
+        except subprocess.TimeoutExpired:
+            rc, err = 124, 'push timed out'
+        if rc == 0:
             print(f'stop: written on main ({commit})')
             Path(args.work, 'stop-commit').write_text(commit + '\n')
             return 0
-        err = p.stderr.decode(errors='replace')
         print(f'stop: push refused (try {attempt}): {err.strip()[-200:]}', file=sys.stderr)
-        if not re.search(r'fetch first|non-fast-forward|failed to update ref|cannot lock|incorrect old value', err):
-            return 3   # (not a race: the caller may try another token)
-        time.sleep(min(30, 2 * attempt))
+        if RACE.search(err):
+            time.sleep(min(5, attempt) * float(os.environ.get('LAND_AUDIT_STOP_SLEEP', '1')))
+            continue
+        if rc == 124 or TRANSIENT.search(err):
+            time.sleep(backoff(attempt))
+            continue
+        return 3   # (not a race, nothing that may pass: the caller may try another token)
     return 1
 
 
 def save_state(args):
     """The files of args.dir as the tree of a new commit on the branch args.branch (its parent: the branch's tip as
-    fetched now; none: the first), pushed without force. 0: saved; 1: not (the next run starts from the old state)."""
+    fetched now; none: the first), pushed without force; then the birth tag (BORN_TAG) when it is not there yet, so a
+    branch lost later is told from a first run. 0: saved; 1: not (the next run starts from the old state)."""
     repo = args.repo
     f = subprocess.run(['git', '-C', repo, 'fetch', '-q', '--no-tags', '--depth', '1', 'origin',
                         f'+refs/heads/{args.branch}:refs/land-audit/state'], capture_output=True, timeout=300)
@@ -462,7 +725,7 @@ def save_state(args):
     entries = []
     for name in sorted(os.listdir(args.dir)):
         path = Path(args.dir, name)
-        if path.is_file() and re.fullmatch(r'[A-Za-z0-9_.-]+', name):
+        if path.is_file() and re.fullmatch(r'[A-Za-z0-9_.-]+', name) and name not in ('FATAL', 'LOST'):
             blob = git(repo, 'hash-object', '-w', '--', str(path)).strip()
             entries.append(f'100644 blob {blob}\t{name}\n')
     tree = git(repo, 'mktree', data=''.join(entries).encode()).strip()
@@ -476,6 +739,96 @@ def save_state(args):
         print(f"state: push refused: {p.stderr.decode(errors='replace').strip()[-200:]}", file=sys.stderr)
         return 1
     print(f'state: saved ({commit[:12]})')
+    tag = subprocess.run(['git', '-C', repo, 'ls-remote', '--exit-code', 'origin', BORN_TAG], capture_output=True,
+                         timeout=120)
+    if tag.returncode == 2:
+        t = subprocess.run(['git', '-C', repo, 'push', '-q', 'origin', f'{commit}:{BORN_TAG}'], capture_output=True,
+                           timeout=300)
+        print('state: birth tag ' + ('pushed' if t.returncode == 0 else 'not pushed (tried again next run)'))
+    return 0
+
+
+# ---- the census (plan) ----------------------------------------------------------------------------------------------
+def census_fetch(args):
+    """The batch checker's census artifacts (bcensus) not read yet, oldest first, at most args.max, each one only from
+    a run of .github/workflows/batch-check.yml on main of this repository started by a schedule, a dispatch or a push
+    (as tools/batch_verdicts.sh). Their verdicts.jsonl go to args.out/census-<id>.jsonl; the ids read (and those found
+    untrusted) are kept in state/census-seen.json for 8 days. A first run reads the newest only. An artifact that
+    cannot be read stops the reading (tried again next run, in order); after 3 runs it is passed over, said."""
+    state, out = Path(args.state), Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    now = int(args.now or time.time())
+    try:
+        seen = json.loads(read_text(state / 'census-seen.json', '{}'))
+        assert isinstance(seen, dict)
+    except (ValueError, AssertionError):
+        seen = {}
+    first = not (state / 'census-seen.json').exists()
+    gh = args.gh.split()
+    jq = ('.artifacts[] | select(.expired | not) | [.id, .created_at, .workflow_run.id, .workflow_run.head_branch] | @tsv')
+    r = subprocess.run([*gh, 'api', '--paginate', f'repos/{args.repo_name}/actions/artifacts?name=bcensus&per_page=100',
+                        '--jq', jq], capture_output=True, text=True, timeout=300)
+    if r.returncode:
+        print('::warning::the census artifacts could not be listed: [batch] remote accepts learnt next run')
+        return 0
+    arts = []
+    for line in r.stdout.splitlines():
+        f = line.split('\t')
+        if len(f) == 4 and f[0].isdigit() and f[2].isdigit():
+            arts.append((f[1], int(f[0]), int(f[2]), f[3]))
+    arts.sort()
+    todo = [a for a in arts if str(a[1]) not in seen]
+    if first and todo:
+        for a in todo[:-1]:
+            seen[str(a[1])] = dict(t=now, skip='first run')
+        todo = todo[-1:]
+    trusted = {}
+    read = 0
+    for created, aid, rid, branch in todo[:max(0, args.max)]:
+        if branch != 'main':
+            seen[str(aid)] = dict(t=now, skip='not main')
+            continue
+        if rid not in trusted:
+            q = subprocess.run([*gh, 'api', f'repos/{args.repo_name}/actions/runs/{rid}', '--jq',
+                                'select(.path == ".github/workflows/batch-check.yml" and .head_branch == "main" and '
+                                '(.event == "schedule" or .event == "workflow_dispatch" or .event == "push") and '
+                                f'.repository.full_name == "{args.repo_name}" and '
+                                '.repository.full_name == .head_repository.full_name) | .id'],
+                               capture_output=True, text=True, timeout=120)
+            if q.returncode:
+                print(f'census {aid}: its run could not be read: next run')
+                break
+            trusted[rid] = q.stdout.strip() == str(rid)
+        if not trusted[rid]:
+            seen[str(aid)] = dict(t=now, skip='untrusted run')
+            print(f'census {aid}: not from a trusted batch-check run on main: ignored')
+            continue
+        z = subprocess.run([*gh, 'api', f'repos/{args.repo_name}/actions/artifacts/{aid}/zip'], capture_output=True,
+                           timeout=300)
+        try:
+            if z.returncode:
+                raise ValueError('download failed')
+            with zipfile.ZipFile(io.BytesIO(z.stdout)) as zf:
+                data = zf.read('verdicts.jsonl')
+        except (ValueError, KeyError, zipfile.BadZipFile) as error:
+            fails = int(seen.get(f'fail-{aid}', {}).get('n', 0)) + 1
+            if fails >= 3:
+                seen[str(aid)] = dict(t=now, skip=f'unreadable: {error}')
+                seen.pop(f'fail-{aid}', None)
+                print(f'::warning::census {aid} could not be read 3 times: passed over')
+                continue
+            seen[f'fail-{aid}'] = dict(t=now, n=fails)
+            print(f'census {aid}: could not be read ({error}): next run')
+            break
+        (out / f'census-{aid}.jsonl').write_bytes(data)
+        seen[str(aid)] = dict(t=now)
+        seen.pop(f'fail-{aid}', None)
+        read += 1
+    seen = {k: v for k, v in seen.items() if isinstance(v, dict) and int(v.get('t', 0)) >= now - 8 * 86400}
+    # (taken by plan into the new state only when it read these files: a FATAL plan keeps the old one)
+    (state / 'census-seen.next.json').write_text(json.dumps(seen, sort_keys=True) + '\n')
+    left = len([a for a in arts if str(a[1]) not in seen])
+    print(f'census: {read} artifacts read, {left} left for the next run')
     return 0
 
 
@@ -488,7 +841,8 @@ def main(argv):
     p.add_argument('--state', required=True)
     p.add_argument('--out', required=True)
     p.add_argument('--main', required=True)
-    p.add_argument('--census', default='')
+    p.add_argument('--census', nargs='*', default=[])
+    p.add_argument('--state-lost', action='store_true')
     p.add_argument('--start-at', default='')
     p.add_argument('--max-items', type=int, default=12)
     p.add_argument('--per-job', type=int, default=4)
@@ -503,18 +857,22 @@ def main(argv):
     a.add_argument('--pin', default='')
     a.add_argument('--check-timeout', type=int, default=3300)
     a.add_argument('--budget', type=int, default=4 * 3600)
+    a.add_argument('--bwrap', default='bwrap')
+    a.add_argument('--oma-fc', default=os.environ.get('OMA_FC', ''))
+    a.add_argument('--elan-home', default=os.environ.get('ELAN_HOME', ''))
     r = sub.add_parser('record')
     r.add_argument('--state', required=True)
     r.add_argument('--plan', required=True)
     r.add_argument('--out', required=True)
     r.add_argument('--run-url', default='')
     r.add_argument('--now', type=int, default=0)
+    r.add_argument('--mode', default='on')
     r.add_argument('results', nargs='*')
     s = sub.add_parser('stop')
     s.add_argument('--repo', required=True)
     s.add_argument('--text', required=True)
     s.add_argument('--work', required=True)
-    s.add_argument('--tries', type=int, default=int(os.environ.get('LAND_AUDIT_STOP_TRIES', '6')))
+    s.add_argument('--tries', type=int, default=int(os.environ.get('LAND_AUDIT_STOP_TRIES', '8')))
     t = sub.add_parser('stop-text')
     t.add_argument('--mismatch', required=True)
     t.add_argument('--run-url', default='')
@@ -525,6 +883,13 @@ def main(argv):
     v.add_argument('--message', default='land audit state')
     m = sub.add_parser('mode')
     m.add_argument('file')
+    c = sub.add_parser('census-fetch')
+    c.add_argument('--repo-name', required=True)
+    c.add_argument('--state', required=True)
+    c.add_argument('--out', required=True)
+    c.add_argument('--gh', default='gh')
+    c.add_argument('--max', type=int, default=48)
+    c.add_argument('--now', type=int, default=0)
     args = ap.parse_args(argv)
     if args.cmd == 'plan':
         return plan(args)
@@ -542,6 +907,8 @@ def main(argv):
     if args.cmd == 'mode':
         print(mode_of(read_text(args.file)))
         return 0
+    if args.cmd == 'census-fetch':
+        return census_fetch(args)
     return 2
 
 

@@ -1032,21 +1032,39 @@ fi
 # runner, needsLocal). A stop that reaches main while this run lands: plan() reads it on main as fetched for every push
 # (land_stop_at), and a checking server's accept not landed yet goes back (needs_hosted without Lean). main unreadable
 # (the fetch failed and no main fetched before, or its tree unreadable): as if the stop were there (the stock check).
-# Its commits: each file the checking server's accept lands is named on a "Land-audit: leanfast <path>" line of the
-# landing's message (message(), below), which the audit reads. Not in land mode: nothing read, nothing changes.
+# Its commits: each file the checking server's accept lands is named on a "Land-audit: leanfast <path> <env commit>"
+# line of the landing's message (message(), below), which the audit reads. Not in land mode: nothing read, nothing changes.
+# The auditor's switch (.github/land-audit on main, first word) off or absent: as main. No fetch of its own, and stopped
+# only by a stop file actually in main as already fetched (refs/batch/main, or the commit a push is made on): a tree that
+# cannot be read is no stop then. The switch is read from main as fetched (no lazy fetch), else from this checkout
+# ($ROOT); a switch listed in main's tree but unreadable counts as on (fail closed).
 LAND_STOP_FILE=.github/land-audit-stop; LAND_STOP=0; declare -A LAND_STOP_SEEN=()
-land_stop_at() {  # $1 a commit of main: 0 when the stop is on it (or its tree cannot be read), 1 when it is not
+land_audit_switch() {  # 0: the auditor is on (or shadow, or its switch unreadable); 1: off or absent
+  local w o
+  o=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" ls-tree refs/batch/main -- .github/land-audit 2>/dev/null) || o="?"
+  [[ -n $o ]] || return 1   # (not on main)
+  w=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" cat-file blob "refs/batch/main:.github/land-audit" 2>/dev/null | awk 'NF {print $1; exit}') || w=""
+  [[ -n $w || ! -r $ROOT/.github/land-audit ]] || w=$(awk 'NF {print $1; exit}' "$ROOT/.github/land-audit" 2>/dev/null)
+  case $w in on|shadow|'') return 0 ;; *) return 1 ;; esac   # (unreadable: on; off, or no mode (tools/land_audit.py mode_of): off)
+}
+LAND_AUDIT_ON=0; ! land_audit_switch || LAND_AUDIT_ON=1
+land_stop_at() {  # $1 a commit of main: 0 when the stop is on it (or, the auditor on, its tree cannot be read), 1 when not
   local o
   [[ -n ${LAND_STOP_SEEN[$1]:-} ]] && return "${LAND_STOP_SEEN[$1]}"
-  if o=$("${G[@]}" ls-tree "$1" -- "$LAND_STOP_FILE" 2>/dev/null) && [[ -z $o ]]; then LAND_STOP_SEEN[$1]=1; return 1; fi
+  if o=$("${G[@]}" ls-tree "$1" -- "$LAND_STOP_FILE" 2>/dev/null); then
+    if [[ -z $o ]]; then LAND_STOP_SEEN[$1]=1; return 1; fi
+  elif (( ! LAND_AUDIT_ON )); then return 1; fi   # (the auditor off: an unreadable tree is no stop, as on main)
   LAND_STOP_SEEN[$1]=0; return 0
 }
 if [[ $SPLIT != work && ${SITE_REMOTE_ACCEPT:-check} == land ]]; then
   am=""
-  timeout -k 2 60 "${G[@]}" fetch -q --no-tags origin "+refs/heads/main:refs/batch/audit-main" 2>/dev/null &&
-    am=$("${G[@]}" rev-parse -q --verify refs/batch/audit-main 2>/dev/null)
+  if (( LAND_AUDIT_ON )); then
+    timeout -k 2 60 "${G[@]}" fetch -q --no-tags origin "+refs/heads/main:refs/batch/audit-main" 2>/dev/null &&
+      am=$("${G[@]}" rev-parse -q --verify refs/batch/audit-main 2>/dev/null)
+  fi
   [[ -n $am ]] || am=$("${G[@]}" rev-parse -q --verify refs/batch/main 2>/dev/null) || am=""
-  if [[ -z $am ]] || land_stop_at "$am"; then
+  if [[ -z $am ]] && (( ! LAND_AUDIT_ON )); then :   # (the auditor off and no main: as on main, nothing read)
+  elif [[ -z $am ]] || land_stop_at "$am"; then
     LAND_STOP=1; SITE_REMOTE_ACCEPT=check
     if [[ -z $am ]]; then log "land audit: main could not be read: taken as stopped (SITE_REMOTE_ACCEPT=check)"
     else log "land audit stop ($LAND_STOP_FILE on main ${am:0:12}): SITE_REMOTE_ACCEPT=check, the checking server's accepts are checked with the stock check before they land"; fi
@@ -1941,7 +1959,7 @@ message() {  # the commit message: one Receipt line per file (its number, path, 
   printf '[site] %d files (claim %s)\n\n' "${#LANDED[@]}" "$CLAIM"
   for i in "${LANDED[@]}"; do printf 'Receipt: %s %s %s%s\n' "${SEQ[$i]}" "${PATHS[$i]}" "${HANDLE[$i]}" "${ENTRY[$i]:+ ${ENTRY[$i]}}"; done
   # (a file the checking server's accept lands, with no stock check: named for the land audit, tools/land_audit.py)
-  for i in "${LANDED[@]}"; do [[ -z ${ENVC[$i]:-} ]] || printf 'Land-audit: leanfast %s\n' "${PATHS[$i]}"; done
+  for i in "${LANDED[@]}"; do [[ -z ${ENVC[$i]:-} ]] || printf 'Land-audit: leanfast %s %s\n' "${PATHS[$i]}" "${ENVC[$i]}"; done
   for i in "${LANDED[@]}"; do printf 'Submitted-by: %s (agent: %s; model: %s)\n' "${HANDLE[$i]}" "${AGENT[$i]:-unknown}" "${MODEL[$i]:-unknown}"; done | sort -u
 }
 MERGED=""; declare -a LANDED=() POSTPONED=() Q=() S=(); declare -A ONLY=() PENDING=() ALONE=() ALONE_KIND=() NAMED=() LT=() SMALL=() ONEAUTH=() KEPT_BEFORE=(); POSTPONE_S=0
@@ -2131,6 +2149,12 @@ retip() {
   w=$(gap_wait_for "$new"); [[ $w =~ ^[0-9]+$ ]] || w=1
   if (( w > 0 && ${gap_waits:-0} < 40 )); then log "main moved since the plan, with another landing: planned again after the push gap"; return 2; fi
   ch=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" diff-tree -r --no-renames --name-only "$LIVE" "$new" 2> /dev/null) || return 2
+  # (the land audit's stop: on the new main, or reaching it since the plan, plan() decides again: a checking server's
+  # accept never lands on a main that has it)
+  watch+=$'\n'"$LAND_STOP_FILE"
+  for i in "${LANDED[@]}"; do
+    if [[ -n ${ENVC[$i]:-} ]] && land_stop_at "$new"; then log "main moved since the plan, and has the land audit stop ($LAND_STOP_FILE): planned again"; return 2; fi
+  done
   for i in "${LANDED[@]}"; do
     p=${PATHS[$i]}; watch+=$'\n'"$p"
     while pre=$(prerequisite_of "$p"); do watch+=$'\n'"$pre"; p=$pre; done

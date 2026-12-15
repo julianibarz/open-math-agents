@@ -175,9 +175,15 @@ prepare() {  # $1 work dir, $2 PR, $3 merge commit
 # The merger re-reads the diff and re-runs the lint from main before merging (tools/verdict_one.sh).
 # The land audit's stop (.github/land-audit-stop on main, .github/workflows/land-audit.yml): while it is on the main a
 # file was prepared on, or on the worker's checkout of main (refreshed as it runs), every check is made here, as with
-# BATCH_REMOTE=0 (the server's accept is never kept); a tree that cannot be read counts as the stop. Logged once.
+# BATCH_REMOTE=0 (the server's accept is never kept); a tree that cannot be read counts as the stop, and so does a
+# checkout whose last refresh of main failed (refresh_worker_main: $BC/main-refresh-failed, until one succeeds). Read
+# before the server is asked and again once it has answered (the checkout may have been refreshed meanwhile). Logged once.
 land_stopped() {  # $1 the main the file was prepared on: 0 when the stop holds
   local c o
+  if [[ -e $BC/main-refresh-failed ]]; then
+    [[ -e $BC/land-stop.logged ]] || { : > "$BC/land-stop.logged"; log "land audit stop: main could not be refreshed, taken as stopped: BATCH_REMOTE=0, every check made here"; }
+    return 0
+  fi
   for c in "$1" HEAD; do
     if ! o=$(git -C "$WS" ls-tree "$c" -- .github/land-audit-stop 2>/dev/null) || [[ -n $o ]]; then
       [[ -e $BC/land-stop.logged ]] || { : > "$BC/land-stop.logged"; log "land audit stop (.github/land-audit-stop on main, or main unreadable): BATCH_REMOTE=0, every check made here"; }
@@ -248,10 +254,15 @@ text = str(r.get("log") or "") + " " + str(r.get("reason") or "")
 if not F.startswith("statements/") and re.search("sorry", text, re.I): sys.exit(1)
 lint = json.load(open(sys.argv[2]))
 assert isinstance(lint, dict) and lint.get("ok") is True and lint.get("file") == F
-lint.update(verdict="accepted", reason="", checker="remote")
+lint.update(verdict="accepted", reason="", checker="remote", env_commit=r.get("env_commit"))
 json.dump(lint, open(sys.argv[3], "w"))
 ' "$W/submission.lean" "$W/lint.json" "$W/verdict.json.remote" 2>/dev/null; then
     log "remote: $F: $(printf '%s' "$out" | jq -r '"\(.verdict // "?") \(.reason // "" | tostring | .[0:120])"' 2>/dev/null | safe): checked here"
+    rm -f "$W/verdict.json.remote"; return 1
+  fi
+  # (the stop, again, now the server has answered: it may have reached main, or a refresh failed, while it checked)
+  if land_stopped "$C"; then
+    log "remote: $F: accepted, but the land audit stop holds now: checked here"
     rm -f "$W/verdict.json.remote"; return 1
   fi
   mv "$W/verdict.json.remote" "$W/verdict.json" || return 1
@@ -408,7 +419,7 @@ check_tail() { [[ -s $1/tail ]] && echo "check tail: $(<"$1/tail")"; }
 record() {  # $1 work dir, $2 PR, $3 merge, $4 head; sets RECORDED=1 once the verdict is kept for publishing
   local W="$1" PR="$2" M="$3" H="$4" OUT V; RECORDED=0
   OUT=$(BC="$BC" PR="$PR" M="$M" H="$H" python3 -I - "$W/verdict.json" <<'PY'
-import json, os, sys, time
+import json, os, re, sys, time
 try:
     d = json.load(open(sys.argv[1]))
     assert isinstance(d, dict)
@@ -430,6 +441,8 @@ print(json.dumps({"pr": int(os.environ["PR"]), "head": os.environ["H"], "merge":
                   "polarity": s("polarity"), **({"rechecked": True} if rechecked else {}),
                   # (the checking server's accept, remote_check: named for the land audit, which reads the census's copy)
                   **({"checker": "remote"} if v == "accepted" and d.get("checker") == "remote" else {}),
+                  **({"env_commit": d["env_commit"]} if v == "accepted" and d.get("checker") == "remote" and
+                     isinstance(d.get("env_commit"), str) and re.fullmatch(r"[0-9a-f]{40}", d["env_commit"]) else {}),
                   "t": int(time.time())}, ensure_ascii=False))
 PY
 )
@@ -1149,7 +1162,12 @@ refresh_reviewed_heads() {
 
 refresh_worker_main() {
   EXTRA_UNTIL=0
-  git -C "$WS" fetch -q --depth 1 origin main 2>/dev/null && git -C "$WS" checkout -q -f FETCH_HEAD 2>/dev/null || return 1
+  # (a failed refresh: the checkout may lack the land audit's stop, so it counts as the stop until one succeeds:
+  # land_stopped)
+  if ! { git -C "$WS" fetch -q --depth 1 origin main 2>/dev/null && git -C "$WS" checkout -q -f FETCH_HEAD 2>/dev/null; }; then
+    : > "$BC/main-refresh-failed"; return 1
+  fi
+  rm -f "$BC/main-refresh-failed"
   LAST_MAIN=$(date -u +%s)
   read_extra_lane
 }

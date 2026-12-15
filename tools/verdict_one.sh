@@ -542,6 +542,24 @@ publish_order_path() {
     tick orderunavailable
   fi
 }
+# The land audit (tools/land_audit.py): an accept of the checking server (a batch verdict with "checker": "remote",
+# tools/batch_verdicts.sh) is named in its landing's message (LAND_AUDIT_REMOTE: tools/git_merge.sh). While the stop
+# (.github/land-audit-stop on main) is there it does not land on the server's word: no merge, comment, rejection or
+# receipt; its run marker is kept as a fault (proof-fault.flag), so the census sends the head back to the batch checker
+# (recheck.tsv), which checks it with the stock check while the stop holds, in its file's turn (no receipt).
+if [[ $VERDICT == accepted ]] && jq -e '.checker == "remote"' artifact/verdict.json > /dev/null 2>&1; then
+  if [[ -e ${GITHUB_WORKSPACE:-.}/base/.github/land-audit-stop || -e base/.github/land-audit-stop ]]; then
+    prepath_disarm
+    if [[ -n ${OMA_ORDER_TICKET:-} ]]; then
+      { printf 'none\n' > "$OMA_ORDER_TICKET.path.tmp" && mv -- "$OMA_ORDER_TICKET.path.tmp" "$OMA_ORDER_TICKET.path"; } || true
+    fi
+    touch proof-fault.flag
+    echo "held: land audit stop (.github/land-audit-stop on main): the checking server's accept waits for the stock check (batch checker)"
+    exit 0
+  fi
+  LAND_AUDIT_REMOTE=$(jq -r '.env_commit // "" | strings | select(test("^[0-9a-f]{40}$"))' artifact/verdict.json 2>/dev/null) || LAND_AUDIT_REMOTE=""
+  export LAND_AUDIT_REMOTE="${LAND_AUDIT_REMOTE:--}"
+fi
 # The trusted head and one-file diff already fixed the only possible write.
 # An older review can still be held or rejected by the checks below.
 if [[ $VERDICT == accepted ]]; then publish_order_path "$FPATH"; fi

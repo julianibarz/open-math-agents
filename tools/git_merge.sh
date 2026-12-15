@@ -184,6 +184,12 @@ fi
 TITLE=$(printf '%s' "${TITLE:-}" | LC_ALL=C tr '\001-\037\177' ' ' | LC_ALL=C sed -E 's/ +/ /g; s/^ //; s/ $//')
 shopt -s nocasematch; [[ $TITLE == '[site]'* ]] && TITLE=""; shopt -u nocasematch
 MSG="${TITLE:-$FPATH} (#$PR)"
+# The land audit (tools/land_audit.py): a file landed on the checking server's accept (LAND_AUDIT_REMOTE, set by
+# tools/verdict_one.sh: the main it was checked on, or "-") is named on a line of its own, in every commit made here.
+if [[ -n ${LAND_AUDIT_REMOTE:-} ]]; then
+  [[ $LAND_AUDIT_REMOTE =~ ^[0-9a-f]{40}$ ]] && MSG+=$'\n\n'"Land-audit: leanfast $FPATH $LAND_AUDIT_REMOTE" ||
+    MSG+=$'\n\n'"Land-audit: leanfast $FPATH"
+fi
 ID=(-c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com")
 # one merge of a given file at a time on this runner (the merger works several pull requests at once, oldest first):
 # two copies of the same proof never race (nor sit in the same chain), and the one taken first (the older) goes first

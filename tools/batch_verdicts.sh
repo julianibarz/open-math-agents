@@ -136,7 +136,15 @@ for file, url, requested in sources():
         w = batch / vid
         w.mkdir(parents=True, exist_ok=True)
         verdict_data = {k: v.get(k) for k in ("verdict", "reason", "problem", "kind", "polarity")}
-        payload = json.dumps(verdict_data).encode()
+        # The land audit (tools/land_audit.py): an accept of the checking server keeps its "checker" (and the main it was
+        # checked on), so tools/verdict_one.sh holds it while .github/land-audit-stop is on main and names it in the
+        # landing's message. Any other verdict.json is byte-identical to before; order.json never carries them.
+        audit_keys = {}
+        if verdict == "accepted" and v.get("checker") == "remote":
+            audit_keys["checker"] = "remote"
+            if isinstance(v.get("env_commit"), str) and re.fullmatch(r"[0-9a-f]{40}", v["env_commit"]):
+                audit_keys["env_commit"] = v["env_commit"]
+        payload = json.dumps(dict(verdict_data, **audit_keys)).encode()
         if requested is not None and (w / "verdict.json").exists() and (w / "verdict.json").read_bytes() != payload:
             continue
         publish(w / "pr.txt", f"{pr}\n".encode())
