@@ -305,9 +305,9 @@ class Mechanics(unittest.TestCase):
         depths = []
         real = group_receipt.receipt_chain
 
-        def spy(repo, tip, depth, timeout):
+        def spy(repo, tip, depth, timeout, deadline=None):
             depths.append(depth)
-            return real(repo, tip, depth, timeout)
+            return real(repo, tip, depth, timeout, deadline)
 
         with patch.object(group_receipt, 'receipt_chain', spy):
             for deep in (False, True):
@@ -632,38 +632,117 @@ class Mechanics(unittest.TestCase):
             self.assertIsNone(writer.publisher_control(root, FUTURE + 10), junk)
 
     def test_the_merger_restarts_in_place_on_a_new_publisher_reader(self):
-        # Blocker 3: the in-place restart (merger_loop.sh) followed merger_loop.sh alone; a running publisher, the slots
-        # and the backlog pass kept an older reader of the control. Now any of the four files restarts it.
+        # Blocker 3 (round 1): the in-place restart (merger_loop.sh) followed merger_loop.sh alone; a running publisher,
+        # the slots and the backlog pass kept an older reader of the control. Round 2 (Codex P2): the three readers
+        # are watched only while Phase B is live (the publisher control shadow or use, or the lanes' switch use); with
+        # it off the rule is exactly the base's (merger_loop.sh alone). Run on the loop's own functions.
         script = (TOOLS / 'merger_loop.sh').read_text()
-        function = re.search(r'^MERGER_VERSION_FILES=.*?^}\n', script, re.M | re.S)
-        self.assertIsNotNone(function)
-        self.assertIn('if [ "$(merger_version)" != "$SELF_SHA" ]', script)
-        self.assertIn('SELF_SHA=$(merger_version)', script)
+        block = re.search(r'^MERGER_READER_FILES=.*?^SELF_SHA=.*?\n', script, re.M | re.S)
+        self.assertIsNotNone(block)
+        self.assertIn('if merger_version_changed ||', script)
         root = self.root / 'loop'
-        (root / 'base/tools').mkdir(parents=True)
-        names = ('merger_loop.sh', 'writer_publish.py', 'merger_spacing.sh', 'group_receipt.py')
-        for name in names:
-            (root / 'base/tools' / name).write_text(f'{name} v1\n')
+        tools, github = root / 'base/tools', root / 'base/.github'
+        readers = ('writer_publish.py', 'merger_spacing.sh', 'group_receipt.py')
 
-        def version():
-            return subprocess.run(['bash', '-c', function[0] + 'merger_version'], capture_output=True, text=True,
-                                  check=True, env=dict(os.environ, ROOT=str(root)), timeout=30).stdout.strip()
-        first = version()
-        self.assertRegex(first, r'^[0-9a-f]{40}$')
-        self.assertEqual(version(), first)
-        seen = {first}
-        for name in names:
-            (root / 'base/tools' / name).write_text(f'{name} v2\n')
-            now = version()
-            self.assertNotIn(now, seen, name)
-            seen.add(now)
-        (root / 'base/tools/writer_admission.py').write_text('unrelated\n')
-        self.assertIn(version(), seen)
-        (root / 'base/tools/group_receipt.py').unlink()
-        self.assertNotIn(version(), seen)
-        # (the restart also stops a backlog pass the old version started: it sourced the old merger_spacing.sh)
-        restart = script[script.index('new version on main, restarting in place'):script.index('exec bash "$SELF"')]
-        self.assertIn('restart_kill "$BPID"', restart)
+        def restarts(publisher=None, lanes=None, change=''):
+            """Does a loop started with the files at v1 and the controls given restart after `change` (shell)?"""
+            shutil.rmtree(root, ignore_errors=True)
+            tools.mkdir(parents=True)
+            github.mkdir(parents=True)
+            for name in ('merger_loop.sh', 'writer_admission.py') + readers:
+                (tools / name).write_text(f'{name} v1\n')
+            for name, line in (('merger-publisher', publisher), ('publisher-lanes', lanes)):
+                if line is not None:
+                    (github / name).write_text(line + '\n')
+            result = subprocess.run(
+                ['bash', '-c', 'set -u; SELF="$ROOT/base/tools/merger_loop.sh"; cd "$ROOT/base"\n'
+                 + block[0] + change + '\nmerger_version_changed'],
+                capture_output=True, text=True, env=dict(os.environ, ROOT=str(root)), timeout=30)
+            self.assertEqual(result.stderr, '')
+            return result.returncode == 0
+
+        def edit(name):
+            return f'echo v2 > tools/{name}'
+
+        live, past = f'use {NOW + 3600}', f'use {NOW - 3600}'
+        # Nothing changed: no restart, whatever the controls.
+        for publisher in (None, live, f'shadow {NOW + 3600}'):
+            self.assertFalse(restarts(publisher))
+        # The loop's own script: always (the base's rule), with Phase B off or on.
+        for publisher in (None, 'off', past, live):
+            self.assertTrue(restarts(publisher, change=edit('merger_loop.sh')), publisher)
+        # Phase B off (absent, off, expired, malformed, lanes' switch shadow or expired): the readers do not restart it.
+        for publisher, lanes in ((None, None), ('off', None), (past, None), (f'shadow {NOW - 10}', None),
+                                 ('use junk', None), ('used 9999999999', None), (None, f'shadow {NOW + 3600}'),
+                                 (None, f'use {NOW - 10}'), (None, 'off')):
+            for name in readers:
+                self.assertFalse(restarts(publisher, lanes, change=edit(name)), (publisher, lanes, name))
+            self.assertFalse(restarts(publisher, lanes, change='rm tools/group_receipt.py'), (publisher, lanes))
+        # Phase B live (publisher use, with or without a width, or shadow; or the lanes' switch use): each reader does.
+        for publisher, lanes in ((live, None), (f'{live} 200', None), (f'shadow {NOW + 3600}', None),
+                                 (None, f'use {NOW + 3600}')):
+            for name in readers:
+                self.assertTrue(restarts(publisher, lanes, change=edit(name)), (publisher, lanes, name))
+            self.assertTrue(restarts(publisher, lanes, change='rm tools/group_receipt.py'), (publisher, lanes))
+            self.assertFalse(restarts(publisher, lanes, change=edit('writer_admission.py')), (publisher, lanes))
+        # A reader changed while Phase B was off restarts the loop once the control is on again.
+        self.assertTrue(restarts(None, change=edit('merger_spacing.sh') + f'; echo "{live}" > .github/merger-publisher'))
+        # ... and the control turning on alone does not.
+        self.assertFalse(restarts(None, change=f'echo "{live}" > .github/merger-publisher'))
+
+    def test_recovery_keeps_to_its_budget_strictly(self):
+        # Round 2 nit: the 75 s budget had floors (max(5, ...), max(10, ...)) that let the last calls run past it, into
+        # merger_loop.sh's 90 s kill. Now one deadline: every git call gets at most what is left, and none starts after
+        # it; recovery then stops with the cursor and the inbox untouched.
+        origin, clone = self.journal(700)
+        chain = self.git(origin, 'log', '--first-parent', '--format=%H', group_receipt.REF).splitlines()
+        inbox, cursor = self.root / 'inbox', self.root / 'cursor'
+        real, calls = group_receipt.git, []
+        budget = 2.0
+
+        def slow(repo, *args, timeout=25, **options):
+            calls.append((args[0], timeout, started + budget - time.monotonic()))
+            time.sleep(0.6)
+            return real(repo, *args, timeout=timeout, **options)
+
+        cursor.write_text(chain[600] + '\n')
+        started = time.monotonic()
+        with patch.object(group_receipt, 'git', slow), patch.object(group_receipt, 'DEEP_BUDGET', budget):
+            with self.assertRaises(TimeoutError):
+                group_receipt.recover(str(clone), inbox, cursor, deep=True)
+        self.assertLess(time.monotonic() - started, budget + 0.7)
+        for name, timeout, left in calls:
+            self.assertLessEqual(timeout, left + 0.05, name)
+        self.assertEqual(cursor.read_text().strip(), chain[600])
+        self.assertFalse(inbox.exists())
+        # With the time it needs it recovers, as before.
+        calls.clear()
+        self.assertEqual(group_receipt.recover(str(clone), inbox, cursor, deep=True), 0)
+        self.assertEqual(cursor.read_text().strip(), chain[0])
+
+    def test_a_cut_off_receipt_record_refuses_the_read(self):
+        # Round 2 nit: read_receipts parsed out[end + 1:end + 1 + size] without checking that the record was whole: a
+        # final record cut off (fewer bytes than its header, no closing newline) was read as what was there.
+        commit = 'a' * 40
+        body = json.dumps(dict(version=2, base='1' * 40, tip='2' * 40, lanes=[])).encode()
+        whole = f'{"b" * 40} blob {len(body)}\n'.encode() + body + b'\n'
+        cut = {
+            'no closing newline': whole[:-1],
+            'short body': f'{"b" * 40} blob {len(body) + 4}\n'.encode() + body,
+            'short body, newline': f'{"b" * 40} blob {len(body) + 1}\n'.encode() + body + b'\n',
+            'header only': f'{"b" * 40} blob {len(body)}'.encode(),
+            'trailing junk': whole + b'x',
+        }
+        with patch.object(group_receipt, 'git', lambda *args, **options: whole):
+            self.assertEqual(group_receipt.read_receipts('.', [commit], 5), [[]])
+        for name, out in cut.items():
+            with patch.object(group_receipt, 'git', lambda *args, out=out, **options: out):
+                with self.assertRaises(ValueError, msg=name):
+                    group_receipt.read_receipts('.', [commit], 5)
+        # Two records, the second cut off: refused too (not one receipt read and the other dropped).
+        with patch.object(group_receipt, 'git', lambda *args, **options: whole + whole[:-3]):
+            with self.assertRaises(ValueError):
+                group_receipt.read_receipts('.', [commit, commit], 5)
 
     def receipts_journal(self, commits, credited):
         """A bare origin whose receipt ref has `commits` receipts: version 1 (one PR member each) at the positions in

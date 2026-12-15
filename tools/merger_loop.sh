@@ -84,19 +84,38 @@ export CREDIT_RETRY_FILE="$ROOT/credit_retry.txt"; touch "$CREDIT_RETRY_FILE"
 # Credit ledger: credit.sh appends a line per merge (tools/ledger_entry.py), tools/ledger_post.sh sends them to the site.
 export LEDGER_FILE="$ROOT/ledger.jsonl"; touch "$LEDGER_FILE"
 SELF="$ROOT/base/tools/merger_loop.sh"
-# C1e round 1: the version this loop restarts in place on is its own script AND the code that reads the publisher
-# control or publishes under it: writer_publish.py (the sole publisher, started by this loop), merger_spacing.sh (the
-# control's shell reader, sourced by the slots this loop starts) and group_receipt.py (the receipt recovery this loop
-# runs). A change to any of them drains the slots, stops the durable writer/publisher and execs the new version, so no
-# process of this job keeps an older reader of the control (one that would read a wider "use" line as off).
-MERGER_VERSION_FILES=(merger_loop.sh writer_publish.py merger_spacing.sh group_receipt.py)
-merger_version() {
+# The version this loop restarts in place on. Always its own script (the base's rule: SELF_SHA). C1e: also the code
+# that reads the publisher control or publishes under it: writer_publish.py (the sole publisher, started by this loop),
+# merger_spacing.sh (the control's shell reader, sourced by the slots this loop starts) and group_receipt.py (the
+# receipt recovery this loop runs). A change to any of them drains the slots, stops the durable writer/publisher and
+# execs the new version, so no process of this job keeps an older reader of the control (one that would read a wider
+# "use" line as off). Round 2: those three are watched only while Phase B is live (merger_phaseb_live: the publisher
+# control says shadow or use, or the lanes' switch says use); with it off the restart rule is exactly the base's (this
+# script alone). A reader that changed while it was off restarts the loop as soon as it is on again (READERS_SHA is
+# the readers this process started with).
+MERGER_READER_FILES=(writer_publish.py merger_spacing.sh group_receipt.py)
+merger_files_sha() {  # $@ file names under base/tools: one sha1 over them (a missing file counts as a change)
   local f
-  for f in "${MERGER_VERSION_FILES[@]}"; do
+  for f in "$@"; do
     printf '%s ' "$f"; { sha1sum 2>/dev/null < "$ROOT/base/tools/$f" || echo absent; } | cut -d' ' -f1
   done | sha1sum | cut -d' ' -f1
 }
-SELF_SHA=$(merger_version)
+merger_phaseb_live() {  # 0 while .github/merger-publisher says shadow or use, or .github/publisher-lanes says use
+  local f mode expiry rest now=${EPOCHSECONDS:-$(date +%s)}
+  for f in merger-publisher publisher-lanes; do
+    [[ -r $ROOT/base/.github/$f ]] || continue
+    mode='' expiry=''
+    { read -r mode expiry rest < "$ROOT/base/.github/$f" || [[ -n $mode ]]; } 2>/dev/null || continue
+    [[ ( $mode == use || ( $mode == shadow && $f == merger-publisher ) ) && $expiry =~ ^[1-9][0-9]{9}$ ]] || continue
+    (( now < expiry )) && return 0
+  done
+  return 1
+}
+merger_version_changed() {  # 0 when this loop must restart in place on a new version
+  [ "$(sha1sum "$SELF" | cut -d' ' -f1)" != "$SELF_SHA" ] && return 0
+  merger_phaseb_live && [ "$(merger_files_sha "${MERGER_READER_FILES[@]}")" != "$READERS_SHA" ]
+}
+SELF_SHA=$(sha1sum "$SELF" | cut -d' ' -f1); READERS_SHA=$(merger_files_sha "${MERGER_READER_FILES[@]}")
 # Hand-over without a gap: a job lasts at most 6 hours and a new one waits in GitHub's runner queue (behind hundreds of
 # proof checks) before it starts, so the next merger is started early (every 20 minutes, no concurrency group) and
 # waits on standby until the running merger ends. A job that finds a merger with more than 75 minutes left, or another
@@ -299,6 +318,46 @@ restart_kill() {  # Optionally give the root processes TERM before KILL too.
     sleep 0.2
   done
   return 1
+}
+# C1e round 2: the backlog pass is started by slow_poll, a background subshell, so its pid ($!) never reached the main
+# loop: the restart's kill never ran, and the new version's slow_poll (BPID empty) could start a second pass that
+# deleted the first one's checkout ($ROOT/backlog). slow_poll now records the pass in BACKLOG_PID_FILE as
+# "<pid> <start token>" (backlog_pass_record); the restart, backlog_due and the shutdown read it (backlog_pass_pid),
+# believing a pid only while a live, non-zombie process with that pid has the same start token (PID reuse guard).
+# backlog_due also refuses while any process runs $ROOT/backlog's backlog_pass.sh: a pass left by a version without the
+# record (the first rollout of this change: the old loop's restart cannot stop its own pass) keeps its checkout.
+BACKLOG_PID_FILE="$ROOT/backlog.pid"
+proc_start_token() {  # $1 pid: the process's start time (clock ticks since boot, /proc/<pid>/stat field 22); fails for
+  local stat state     # a dead or zombie process
+  if [[ -r /proc/$1/stat ]]; then
+    stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    stat=${stat##*) }; read -r state _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ stat _ <<< "$stat"
+    [[ $state != Z && $stat =~ ^[0-9]+$ ]] || return 1
+    echo "$stat"; return 0
+  fi
+  [[ -d /proc/self ]] && return 1    # /proc present: the pid is gone
+  state=$(ps -o stat= -p "$1" 2>/dev/null) && [[ -n $state && $state != Z* ]] || return 1
+  stat=$(ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ' '_') && [[ -n $stat ]] && echo "$stat"
+}
+backlog_pass_record() {  # $1 pid of a backlog pass just started
+  local token
+  token=$(proc_start_token "$1") || { rm -f "$BACKLOG_PID_FILE"; return 1; }
+  printf '%s %s\n' "$1" "$token" > "$BACKLOG_PID_FILE.new" && mv -f "$BACKLOG_PID_FILE.new" "$BACKLOG_PID_FILE"
+}
+backlog_pass_pid() {  # prints the pid of the recorded backlog pass while it runs; fails when none runs
+  local pid token now
+  read -r pid token _ 2>/dev/null < "$BACKLOG_PID_FILE" || return 1
+  [[ $pid =~ ^[1-9][0-9]*$ && -n $token ]] || return 1
+  now=$(proc_start_token "$pid") && [[ $now == "$token" ]] || return 1
+  echo "$pid"
+}
+backlog_pass_stop() {  # $1 why: kill the recorded backlog pass (and every process under it); keep the file if it lives
+  local pid
+  if ! pid=$(backlog_pass_pid); then rm -f "$BACKLOG_PID_FILE"; return 0; fi
+  restart_log "$1: stopping the backlog pass ($pid)"
+  restart_kill "$pid"
+  if backlog_pass_pid > /dev/null; then restart_log "$1: the backlog pass ($pid) is still running"; return 1; fi
+  rm -f "$BACKLOG_PID_FILE"
 }
 restart_drain() {  # $1 (optional): an absolute deadline in place of now + MERGER_RESTART_DRAIN capped at END (the job's last drain)
   local i n=0 r=0 c=0 now deadline pr row title pids=() t
@@ -1285,12 +1344,12 @@ start_durable_writer() {
 }
 request_durable_writer_stop() {
   [[ -n $WRITER_PID || -n $WRITER_CREDIT_PID ]] || return 0
-  WRITER_STOP_DEADLINE=$(( SECONDS + ${MERGER_WRITER_STOP_WAIT:-120} ))
+  WRITER_STOP_DEADLINE=$(( SECONDS + $(writer_stop_wait) ))
   touch "$ROOT/writer-stop" || return 1
   rm -f "$ROOT/writer-publisher-ready"
 }
 wait_durable_writer() {
-  local pid deadline=${WRITER_STOP_DEADLINE:-$(( SECONDS + ${MERGER_WRITER_STOP_WAIT:-120} ))}
+  local pid deadline=${WRITER_STOP_DEADLINE:-$(( SECONDS + $(writer_stop_wait) ))}
   local -a running=()
   while :; do
     running=()
@@ -1310,6 +1369,16 @@ wait_durable_writer() {
     return 1
   fi
   for pid in "${running[@]}"; do wait "$pid" 2>/dev/null || :; done
+}
+# C1e round 2: how long a stop waits for the durable writer / sole publisher before it is killed: at least its longest
+# push kill (writer_publish.turn_kill: MERGER_PUSH_KILL scaled with the turn's width, at most PUSH_KILL_MAX, 300 s; the
+# dedicated writer's merger_push_kill is at most 300 too) plus 60 s to confirm and write its receipt. 120 s (the
+# base) could kill a wide push mid-transport. MERGER_WRITER_STOP_WAIT may only make it longer.
+# (WRITER_PUSH_KILL_MAX and WRITER_STOP_MARGIN are not knobs: tests/test_merger_restart.sh lowers them to reach the kill.)
+writer_stop_wait() {
+  local wait=${MERGER_WRITER_STOP_WAIT:-120} least=$(( ${WRITER_PUSH_KILL_MAX:-300} + ${WRITER_STOP_MARGIN:-60} ))
+  [[ $wait =~ ^[0-9]{1,5}$ ]] || wait=120
+  (( 10#$wait >= least )) && echo "$(( 10#$wait ))" || echo "$least"
 }
 LLID="$$-$(date +%s%N)"; echo "$LLID" > "$ROOT/ledger_loop.id"; bash "$ROOT/base/tools/ledger_post.sh" loop "$LLID" & LLOOP=$!
 SPOOL="$ROOT/spool"; mkdir -p "$SPOOL"; touch watch.txt pending.txt
@@ -1403,7 +1472,8 @@ backlog_due() {
   [[ ! -s queue.tsv ]] || every=3600
   (( NOW - LAST_BACKLOG >= every && NOW - LAST_BACKLOG_COPY >= 60 )) &&
     [[ ! -e "$ROOT/writer-has-claims" && ! -e "$ROOT/writer-block-main" ]] &&
-    { [[ -z "$BPID" ]] || ! kill -0 "$BPID" 2>/dev/null; }
+    { [[ -z "$BPID" ]] || ! kill -0 "$BPID" 2>/dev/null; } && ! backlog_pass_pid > /dev/null &&
+    ! pgrep -f -- "$ROOT/backlog/base/tools/backlog_pass.sh" > /dev/null 2>&1
 }
 backlog_ready() {
   local rem
@@ -1548,9 +1618,14 @@ slow_poll() {
       if ( flock -w 300 7 && rm -rf "$B" && review_disk_fits "$SZ" &&
             mkdir -p "$B" && cp -a "$ROOT/base" "$B/base" ) 7> "$ROOT/base.lock"; then
         LAST_BACKLOG=$NOW
-        ( cd "$B" && LANES=1 BACKLOG_REUSE_BASE=1 BACKLOG_MIN_BUDGET=800 timeout 3000 bash "$B/base/tools/backlog_pass.sh" 2>&1 |
+        # Round 2: the pass is recorded in BACKLOG_PID_FILE for the main loop (a restart's stop_pollers TERMs this
+        # subshell: the TERM waits until the record is written, so no pass is ever started and left unrecorded).
+        BL_TERM=0; trap 'BL_TERM=1' TERM
+        ( trap - TERM; cd "$B" && LANES=1 BACKLOG_REUSE_BASE=1 BACKLOG_MIN_BUDGET=800 timeout 3000 bash "$B/base/tools/backlog_pass.sh" 2>&1 |
           grep --line-buffered -E "merged|batch|done:|budget" | sed -u 's/^/backlog: /' | tee -a "$ROOT/merger_out.txt" ) &
         BPID=$!
+        backlog_pass_record "$BPID" || echo "$(date -u +%H:%M:%S) backlog: could not record the pass ($BPID)" >> "$ROOT/merger_out.txt"
+        trap - TERM; if (( BL_TERM )); then exit 0; fi
       fi
     fi
     [ $(( NOW - LAST_STATE )) -ge 120 ] && state_save
@@ -1598,7 +1673,7 @@ while [ "$(date -u +%s)" -lt "$END" ]; do
     if [ -n "$TKO" ] && [ "$START" -lt "$TKO" ] && [ -n "${GITHUB_RUN_ID:-}" ]; then
       echo "merger: takeover asked on main: handing over to the newer job"; break
     fi
-    if [ "$(merger_version)" != "$SELF_SHA" ] ||
+    if merger_version_changed ||
        [[ ${WRITER_REQUESTED:-0} == 1 && ${OMA_DEDICATED_WRITER_STORE:-} != 1 ]]; then
       echo "merger: new version on main, restarting in place"
       # Checkpoints keep running during the drain. The dispatcher admits no new rows here.
@@ -1611,11 +1686,11 @@ while [ "$(date -u +%s)" -lt "$END" ]; do
         continue
       fi
       restart_drain; stop_pollers
-      # C1e round 1: a running backlog pass sourced the old merger_spacing.sh (it reads the publisher control before
-      # each API merge with that copy): it stops with the old version; the new one starts its own pass later.
-      if [[ -n ${BPID:-} ]] && kill -0 "$BPID" 2>/dev/null; then
-        restart_log "restart: stopping the backlog pass ($BPID), started by the old version"; restart_kill "$BPID"
-      fi
+      # C1e: a running backlog pass sourced the old merger_spacing.sh (it reads the publisher control before each API
+      # merge with that copy): it stops with the old version; the new one starts its own pass later. Round 2: read from
+      # BACKLOG_PID_FILE (slow_poll, which started it, is a subshell: its BPID never reached this loop). A pass still
+      # alive after the kill keeps its record, so the new version starts no second pass over its checkout.
+      backlog_pass_stop "restart" || :
       wait_durable_writer || exit 1
       export MERGER_RESUME=1 MERGER_START=$START MERGER_END=$END MERGER_BPID="" MERGER_LAST_BACKLOG=$NOW MERGER_INITIAL_BACK=$INITIAL_BACK
       restart_log "restart: exec new version"
@@ -1772,6 +1847,8 @@ wait_durable_writer || exit 1
 # a job start read from the shell's age assumes 420 s of checkout before it),
 # as before, then stop what is left together; its rows stay queued (the next run's recovery sweep). Saves come after.
 final_drain $(( END + ${MERGER_FINAL_DRAIN_AFTER_END:-1350} ))
+# Round 2: the backlog pass ran on through the drain; it ends here, before the saves (the job's end used to cut it).
+backlog_pass_stop "final drain" || :
 printf '%s\n' "${QL[@]:$QI}" | awk 'NF' > queue.tsv; state_save
 echo stop > "$ROOT/ledger_loop.id"; kill "$LLOOP" 2>/dev/null; timeout -k 5 120 bash "$ROOT/base/tools/ledger_post.sh" once   # last lines
 wait "$LLOOP" 2>/dev/null

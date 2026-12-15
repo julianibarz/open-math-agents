@@ -26,8 +26,8 @@ def git(repo, *args, data=None, timeout=25):
     return subprocess.check_output(['git', '-C', repo, *args], input=data, timeout=timeout)
 
 
-def remote_receipt(repo):
-    result = git(repo, 'ls-remote', '--refs', '--heads', 'origin', REF).decode('ascii').splitlines()
+def remote_receipt(repo, timeout=25):
+    result = git(repo, 'ls-remote', '--refs', '--heads', 'origin', REF, timeout=timeout).decode('ascii').splitlines()
     if not result:
         return None
     if len(result) == 1:
@@ -153,33 +153,53 @@ def read_receipts(repo, commits, timeout):
               timeout=timeout)
     receipts, at = [], 0
     for commit in commits:
-        end = out.index(b'\n', at)
-        header = out[at:end].split()
+        end = out.find(b'\n', at)
+        header = out[at:end].split() if end >= 0 else []
         if len(header) != 3 or header[1] != b'blob' or not header[2].isdigit():
             raise ValueError(f'missing writer receipt {commit}')
         size = int(header[2])
+        # Round 2: a record cut off (fewer bytes than its header names, or without the newline cat-file ends every
+        # record with) refuses the whole read: a truncated receipt must never parse as a shorter one.
+        if len(out) < end + 1 + size + 1 or out[end + 1 + size:end + 2 + size] != b'\n':
+            raise ValueError(f'truncated writer receipt {commit}')
         receipts.append(parse_receipt(out[end + 1:end + 1 + size]))
         at = end + 1 + size + 1
+    if at != len(out):
+        raise ValueError('unexpected output after the writer receipts')
     return receipts
 
 
-def receipt_chain(repo, tip, depth, timeout):
-    git(repo, 'fetch', '-q', '--no-tags', '--no-write-fetch-head', f'--depth={depth}', 'origin', REF, timeout=timeout)
+def receipt_chain(repo, tip, depth, timeout, deadline=None):
+    """deadline (time.monotonic()): each call gets at most what is left of it (round 2), and at most `timeout`."""
+    left = (lambda: timeout) if deadline is None else (lambda: time_left(deadline, timeout))
+    git(repo, 'fetch', '-q', '--no-tags', '--no-write-fetch-head', f'--depth={depth}', 'origin', REF, timeout=left())
     return git(repo, 'log', '--first-parent', f'--max-count={depth}', '--format=%H', tip,
-               timeout=timeout).decode('ascii').splitlines()
+               timeout=left()).decode('ascii').splitlines()
 
 
 # C1e round 1: merger_loop.sh bounds `recover` at RECOVER_BOUND seconds; the deep read gets what is left of DEEP_BUDGET.
+# Round 2: DEEP_BUDGET is strict: recover() has one deadline (start + DEEP_BUDGET) and every git call it makes gets at
+# most what is left of it (and at most its own base timeout, 25 s), so the whole recovery ends inside DEEP_BUDGET and
+# the 90 s kill (with flock -w 5 and the interpreter's start) never cuts it between the inbox write and the cursor.
 RECOVER_BOUND = 90
 DEEP_BUDGET = 75
+
+
+def time_left(deadline, cap):
+    """Seconds a git call may take: what is left before the deadline, never over cap. Nothing left: TimeoutError
+    (recovery stops with the cursor where it was, as a killed call did)."""
+    left = deadline - time.monotonic()
+    if left <= 0.5:
+        raise TimeoutError('writer receipt recovery ran out of its budget')
+    return min(cap, left)
 
 
 def recover(repo, credit_inbox, cursor_file, deep=False):
     """deep: allowed to read RECOVERY_DEPTH receipts when the cursor is not inside the first FIRST_DEPTH (merger_loop.sh
     passes it only while .github/merger-writer-receipts is live). Without it (the switch off, in the day after it
     expired; or an older caller) exactly the base's reads: one 512-deep fetch, and the window's end stops recovery."""
-    started = time.monotonic()
-    tip = remote_receipt(repo)
+    deadline = time.monotonic() + DEEP_BUDGET
+    tip = remote_receipt(repo, time_left(deadline, 25))
     try:
         cursor = cursor_file.read_text().strip()
     except FileNotFoundError:
@@ -195,17 +215,17 @@ def recover(repo, credit_inbox, cursor_file, deep=False):
     # C1e: 512 receipts first, as before; with `deep`, a full window without the cursor is read again RECOVERY_DEPTH
     # deep (a turn of width 200 writes up to 7 segments and a lane receipt), and only that window's end stops recovery.
     window = FIRST_DEPTH
-    chain = receipt_chain(repo, tip, FIRST_DEPTH, 25)
+    chain = receipt_chain(repo, tip, FIRST_DEPTH, 25, deadline)
     if deep and (cursor not in chain if cursor is not None else True) and len(chain) == FIRST_DEPTH:
         window = RECOVERY_DEPTH
-        chain = receipt_chain(repo, tip, RECOVERY_DEPTH, max(5, DEEP_BUDGET - (time.monotonic() - started)))
+        chain = receipt_chain(repo, tip, RECOVERY_DEPTH, DEEP_BUDGET, deadline)
     if cursor is not None:
         chain = chain[:chain.index(cursor)]
     elif len(chain) == window:
         raise ValueError('writer receipt history exceeds the recovery window')
     if not chain:
         raise ValueError('missing receipt history')
-    receipts = read_receipts(repo, list(reversed(chain)), max(10, DEEP_BUDGET - (time.monotonic() - started)))
+    receipts = read_receipts(repo, list(reversed(chain)), time_left(deadline, DEEP_BUDGET))
     pending = dict.fromkeys(record for records in receipts for record in records)
     if pending:
         with credit_inbox.open('ab', buffering=0) as stream:
