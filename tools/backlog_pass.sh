@@ -34,38 +34,11 @@ order = list(dict.fromkeys([n for n in first if n in set(nums)] + nums))
 open(sys.argv[1], "w").write("".join(n + "\n" for n in order))
 PY2
 echo "$(wc -l < all.txt) pull requests in this batch"
-# C1e round 3: the merger stops a pass gracefully (tools/merger_loop.sh backlog_pass_stop): it creates
-# BACKLOG_STOP_FILE, and the pass ends after the pull request it is on (checked before each one, and again before a
-# merge starts); only a pass still running after BACKLOG_STOP_WAIT (120 s) is killed.
+# C1e: the merger stops a pass gracefully (tools/merger_loop.sh backlog_pass_stop). It creates BACKLOG_STOP_FILE, and
+# the pass ends before its next pull request, or before the merge of the one it is on; a merge already started runs
+# on through its comment, label and credit.sh. Only a pass still running after BACKLOG_STOP_WAIT (one pull request's
+# worst case, see merger_loop.sh) is killed.
 stop_requested() { [[ -n ${BACKLOG_STOP_FILE:-} && -e $BACKLOG_STOP_FILE ]]; }
-# C1e round 3: the credit of a merge is owed from before the API merge until credit.sh has answered. The merger's own
-# retry inbox (CREDIT_RETRY_FILE: credit.sh's trap writes the same bare "<number>" line on a failed credit;
-# tools/credit_retries.py retries it every 10 minutes) holds it meanwhile, so a kill between the merge and credit.sh
-# (a restart's stop, the shutdown, `timeout 3000`) can no longer lose it.
-# Round 4: "done <number>" (credit_attempts.log next to the inbox, as the retry worker writes it) is written ONLY once
-# credit.sh exited 0 for a merge this pass made. That journal is never cleared during a job and one "done" drops every
-# record of that number, earlier or later (credit_retries.py pending), so round 3's "done" on the unmerged paths (a
-# refused merge, a 75, a pause, a merged:false read) blocked the retry of a later merge of the same pull request, and
-# also settled a merge that had landed while the API answered an error. Every unmerged or uncertain path now leaves the
-# record: it is harmless, since credit.sh's default mode (the retry's) sends nothing for a pull request not merged by
-# its own merge commit. Its cost is bounded per pass: credit_owed.txt next to the inbox ("owed <number> <epoch>") tells
-# the retry worker to read such a pull request once (at most OWED_READS per pass, in rotation) and to retry it through
-# credit.sh only once GitHub says merged (credit_retries.py check_owed); "merged <number>" marks a merge this pass made,
-# retried as any other record. Round 5: nothing ever expires, so a late merge is still credited.
-CREDIT_OWED_FILE=${CREDIT_RETRY_FILE:+${CREDIT_RETRY_FILE%/*}/credit_owed.txt}
-credit_owed() {  # $1 PR: record the credit before the merge (fails: do not merge)
-  [[ -n ${CREDIT_RETRY_FILE:-} && $CREDIT_RETRY_FILE != /dev/null ]] || return 0
-  printf '%s\n' "$1" >> "$CREDIT_RETRY_FILE" &&
-    printf 'owed %s %s\n' "$1" "$(date -u +%s)" >> "$CREDIT_OWED_FILE"
-}
-credit_merged() {  # $1 PR: this pass merged it (retried without a read first; best effort, the record is in the inbox)
-  [[ -n ${CREDIT_RETRY_FILE:-} && $CREDIT_RETRY_FILE != /dev/null ]] || return 0
-  printf 'merged %s\n' "$1" >> "$CREDIT_OWED_FILE" || :
-}
-credit_settled() {  # $1 PR: credit.sh exited 0 for the merge of $1 (and only then)
-  [[ -n ${CREDIT_RETRY_FILE:-} && $CREDIT_RETRY_FILE != /dev/null ]] || return 0
-  printf 'done %s\n' "$1" >> "${CREDIT_RETRY_FILE%/*}/credit_attempts.log"
-}
 lane() {  # $1 = lane number; works in lane_$1/ with its own base/ checkout and prs.txt
   cd "lane_$1" || return
   N=0
@@ -141,7 +114,6 @@ lane() {  # $1 = lane number; works in lane_$1/ with its own base/ checkout and 
   fi
   if stop_requested; then echo "stop requested: ending this pass (lane $1) before merging #$PR"; break; fi
   [ "$(jq -r .draft pr.json)" = true ] && gh pr ready "$PR" --repo "$REPO" >/dev/null 2>&1
-  credit_owed "$PR" || { echo "#$PR: could not record the credit as owed; not merged in this pass"; continue; }
   MERGED=0
   for TRY in 1 2 3 4 5; do
     # A paused sweep preserves its labels and can begin again on the next pass.
@@ -149,25 +121,16 @@ lane() {  # $1 = lane number; works in lane_$1/ with its own base/ checkout and 
     RC=0
     OUT="$(writer_api_merge pr merge "$PR" --repo "$REPO" --squash --match-head-commit "$SHA" 2>&1)" || RC=$?
     if [[ $RC == 0 ]]; then MERGED=1; break; fi
-    # 75: refused before any request. Not proof that nothing merged: an earlier try may have landed while it answered
-    # an error (502), and the shared clock then refuses the next one. The record stays either way.
     if [[ $RC == 75 ]]; then return; fi
     echo "#$PR merge attempt $TRY: ${OUT:0:160}"
     echo "$OUT" | grep -qiE "base branch was modified|try the merge again|is not mergeable|timeout|502|503" || break
     sleep $((3 * TRY))
   done
   if [ "$MERGED" = 1 ]; then
-    credit_merged "$PR"
     gh pr comment "$PR" --repo "$REPO" --body "$MSG" >/dev/null
     gh pr edit "$PR" --repo "$REPO" --remove-label needs-human-review >/dev/null 2>&1
-    # exit 0: credited, or refused for good (as the retry worker settles a record); otherwise credit.sh's own trap has
-    # added the number again, and the record stays owed
-    if CREDIT_FILES=files.json bash base/tools/credit.sh "$PR" >/dev/null 2>&1; then credit_settled "$PR"
-    else echo "#$PR: credit will be retried by the merger"; fi
+    CREDIT_FILES=files.json bash base/tools/credit.sh "$PR" >/dev/null 2>&1 || echo "#$PR: credit will be retried by the site"
     echo "#$PR: merged ($KIND)"
-  else
-    # (no "merged" read here: one REST read right after a merge can still say merged:false) The record stays.
-    echo "#$PR: not merged in this pass (or GitHub has not said so yet); its credit record stays on the retry list"
   fi
   done < prs.txt
   echo "done: $N looked at (lane $1)"

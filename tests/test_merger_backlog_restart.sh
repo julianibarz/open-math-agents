@@ -104,7 +104,7 @@ slow_poll & SPPID=$!
 waitfor "$ROOT/pass.pid"; waitfor "$ROOT/grandchild.pid"
 PASS=$(cat "$ROOT/pass.pid"); GRAND=$(cat "$ROOT/grandchild.pid")
 stop_pollers
-END=$(( $(date -u +%s) - 1400 ))   # (the job's end: the shutdown's stop waits at least 5 s, at most 120 s)
+END=$(( $(date -u +%s) - 1400 ))   # (the job's end: the shutdown's stop waits at least 5 s, until END + 1410 at most)
 shutdown=$(awk '/^final_drain \$\(\( END/ { on = 1; next } on && /backlog_pass_stop/ { print; exit } on && /^[a-z]/ && !/^#/ { exit }' "$loop")
 [[ -n $shutdown ]]
 eval "$shutdown" > /dev/null
@@ -154,6 +154,17 @@ BACKLOG_STOP_WAIT=2 backlog_pass_stop restart > "$ROOT/restart.out"
 grep -q "restart: asking the backlog pass" "$ROOT/restart.out" && grep -q "restart: stopping the backlog pass" "$ROOT/restart.out"
 for p in "$PASS" "$GRAND"; do gone "$p" || { echo "backlog process $p survived the timed-out stop" >&2; exit 1; }; done
 [[ ! -e $ROOT/backlog.stop && ! -e $ROOT/backlog.pid ]]
+# (round 6) The wait counts from the request (the restart asks before its drain): asked 3 s ago with a 2 s wait, the
+# stop kills at once. The wait is 1320 s by default (one pull request's worst case) and never over 1350 s.
+rm -f "$ROOT/pass.pid" "$ROOT/grandchild.pid" "$ROOT/slowpoll-bpid"
+slow_poll & SPPID=$!
+waitfor "$ROOT/pass.pid"; waitfor "$ROOT/grandchild.pid"; PASS=$(cat "$ROOT/pass.pid")
+stop_pollers
+backlog_pass_request_stop; sleep 3
+t0=$SECONDS
+BACKLOG_STOP_WAIT=2 backlog_pass_stop restart > "$ROOT/restart.out"
+(( SECONDS - t0 <= 1 )) && gone "$PASS" && grep -q "restart: stopping the backlog pass" "$ROOT/restart.out"
+grep -q 'wait=${BACKLOG_STOP_WAIT:-1320}' "$loop" && grep -q '(( 10#$wait <= 1350 )) || wait=1320' "$loop"
 
 # A new loop (start or restart in place) removes a stale stop file: its passes are not stopped by an old request.
 : > "$ROOT/backlog.stop"

@@ -377,28 +377,46 @@ backlog_pass_pid() {  # prints the pid of the recorded backlog pass while it run
   now=$(proc_start_token "$pid") && [[ $now == "$token" ]] || return 1
   echo "$pid"
 }
-# C1e round 3: a kill between the pass's API merge and its credit lost the credit for good (the pull request is closed,
-# so no later pass looks at it, and verdict.yml skips bot merges). The stop is graceful now: BACKLOG_STOP_FILE asks the
-# pass to end after the pull request it is on (tools/backlog_pass.sh checks it before each one and before a merge),
-# backlog_pass_stop waits up to BACKLOG_STOP_WAIT (120 s) for it, and kills only then. A kill can still come (that
-# wait, `timeout 3000`, a lost job): the pass records each credit as owed in the retry inbox before it merges, so
-# the retry worker (tools/credit_retries.py) credits it. While the file exists no new pass starts (backlog_due); a new
-# loop (start or restart in place) removes a stale one here. A pass from a version without the file is killed at once.
+# C1e: the graceful stop. A kill between the pass's API merge and its credit.sh loses that credit (the pull request is
+# closed, so no later pass looks at it, verdict.yml skips bot merges, and credit.sh's retry trap is not set yet).
+# backlog_pass_request_stop creates BACKLOG_STOP_FILE: tools/backlog_pass.sh checks it before each pull request and
+# before each merge, and ends there; a merge already started runs on through its comment, label and credit.sh.
+# backlog_pass_stop waits for the pass to end, at most BACKLOG_STOP_WAIT seconds from the request, and kills it only then.
+# The wait is one pull request's worst case from the check before its merge (each gh call is the loop's exported gh:
+# timeout 90; OMA_WRITER_SPACING adds flock -w 2 before a merge try, and its transport kill is never longer than gh's):
+#   gh pr ready                                                        90
+#   5 merge tries of 2 + 90 s, sleeps 3+6+9+12+15                     505
+#   gh pr comment, gh pr edit                                          180
+#   credit.sh (default mode): 3 x (gh 90 + sleep 4), the merge commit
+#     (gh 90), 4 git calls of timeout 20, ledger_entry.py timeout 40,
+#     the OIDC curl -m 30, the site's curl -m 15                       537
+#   total 1312 s; with the local jq/git/python steps, 1320 s (BACKLOG_STOP_WAIT, at most 1350 s:
+#   MERGER_FINAL_DRAIN_AFTER_END, the job's drain margin past END).
+# At the shutdown the request comes at END (after stop_pollers) and the wait ends at END + 1350 + 60 at the latest (the
+# saves keep their time), so the whole worst case fits. A kill can then land between a merge and its credit only when
+# one pull request takes longer than its own worst case above, or by the pass's own `timeout 3000` or a lost job: the
+# same exposure as the base, whose pass ran under the same `timeout 3000`. Accepted (C1e round 6: the credit records of
+# rounds 3-5 each opened a new way for a credit to wait indefinitely; the inbox and credit_retries.py are the base's).
+# While the file exists no new pass starts (backlog_due); a new loop (start or restart in place) removes a stale one.
+# A pass from a version without the file is killed at once.
 BACKLOG_STOP_FILE="$ROOT/backlog.stop"
+BACKLOG_STOP_ASKED=""
 rm -f "$BACKLOG_STOP_FILE"
 backlog_pass_request_stop() {  # ask a running pass to end after its current pull request (nothing runs: nothing to do)
   backlog_pass_pid > /dev/null || return 0
+  [[ -e $BACKLOG_STOP_FILE && $BACKLOG_STOP_ASKED =~ ^[0-9]+$ ]] || BACKLOG_STOP_ASKED=$(date -u +%s)
   : > "$BACKLOG_STOP_FILE"
 }
-backlog_pass_stop() {  # $1 why: stop the recorded backlog pass (and every process under it); keep the file if it lives
-  local pid wait=${BACKLOG_STOP_WAIT:-120} t0
-  [[ $wait =~ ^[0-9]{1,3}$ ]] && (( 10#$wait <= 600 )) || wait=120
-  if ! pid=$(backlog_pass_pid); then rm -f "$BACKLOG_PID_FILE" "$BACKLOG_STOP_FILE"; return 0; fi
+backlog_pass_stop() {  # $1 why [$2 an epoch the wait never passes (5 s at least)]: stop the recorded backlog pass (and
+  local pid wait=${BACKLOG_STOP_WAIT:-1320} now limit   # every process under it); keep the record if it lives on
+  [[ $wait =~ ^[0-9]{1,4}$ ]] && (( 10#$wait <= 1350 )) || wait=1320
+  if ! pid=$(backlog_pass_pid); then rm -f "$BACKLOG_PID_FILE" "$BACKLOG_STOP_FILE"; BACKLOG_STOP_ASKED=""; return 0; fi
   if grep -q BACKLOG_STOP_FILE "$ROOT/backlog/base/tools/backlog_pass.sh" 2>/dev/null; then
-    : > "$BACKLOG_STOP_FILE"
-    restart_log "$1: asking the backlog pass ($pid) to stop after its current pull request (at most $(( 10#$wait )) s)"
-    t0=$(date -u +%s)
-    while backlog_pass_pid > /dev/null && (( $(date -u +%s) - t0 < 10#$wait )); do sleep 0.5; done
+    backlog_pass_request_stop
+    now=$(date -u +%s); limit=$(( ${BACKLOG_STOP_ASKED:-$now} + 10#$wait ))
+    if [[ ${2:-} =~ ^[0-9]+$ ]]; then (( $2 >= limit )) || limit=$2; (( limit >= now + 5 )) || limit=$(( now + 5 )); fi
+    restart_log "$1: asking the backlog pass ($pid) to stop after its current pull request (at most $(( limit > now ? limit - now : 0 )) s more)"
+    while backlog_pass_pid > /dev/null && (( $(date -u +%s) < limit )); do sleep 0.5; done
   fi
   if pid=$(backlog_pass_pid); then
     restart_log "$1: stopping the backlog pass ($pid)"
@@ -407,7 +425,7 @@ backlog_pass_stop() {  # $1 why: stop the recorded backlog pass (and every proce
   else
     restart_log "$1: the backlog pass ended"
   fi
-  rm -f "$BACKLOG_PID_FILE" "$BACKLOG_STOP_FILE"
+  rm -f "$BACKLOG_PID_FILE" "$BACKLOG_STOP_FILE"; BACKLOG_STOP_ASKED=""
 }
 restart_drain() {  # $1 (optional): an absolute deadline in place of now + MERGER_RESTART_DRAIN capped at END (the job's last drain)
   local i n=0 r=0 c=0 now deadline pr row title pids=() t
@@ -558,11 +576,9 @@ state_save() {
     fi
     # credit_tries.txt: failed tries so far, so the next runner keeps rotating through the whole list
     # (tools/credit_retries.py TRIES). Best effort: it only orders retries, the list above is what must be whole.
-    # credit_owed.txt (C1e): which waiting records the backlog pass owed, and when each was last read (the rotation).
-    python3 -I "$ROOT/base/tools/credit_retries.py" snapshot "$D/credit_tries.txt" "$D/credit_owed.txt" > "$D/credit_retry.txt"
+    python3 -I "$ROOT/base/tools/credit_retries.py" snapshot "$D/credit_tries.txt" > "$D/credit_retry.txt"
   ) 9>> "$ROOT/writer-receipt.lock" || return 1
   [[ -e "$D/credit_tries.txt" ]] || : > "$D/credit_tries.txt" || return 1
-  [[ -e "$D/credit_owed.txt" ]] || : > "$D/credit_owed.txt" || return 1
   # The one-shot credit backfill (tools/credit_backfill.py replaces its state file atomically: a copy is whole).
   if [[ -e "$ROOT/credit_backfill.state" ]]; then cp "$ROOT/credit_backfill.state" "$D/credit_backfill.state" || return 1
   else : > "$D/credit_backfill.state" || return 1; fi
@@ -591,7 +607,7 @@ state_save() {
   INTAKE_OFF=()
   if declare -F intake_off_save >/dev/null; then intake_off_save "$D" || :; fi
   [[ ! -s "$D/intake-off.tsv" ]] || INTAKE_OFF=(intake-off.tsv)
-  T=$(for F in queue.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_owed.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv flaghold.tsv saved vlog.txt status.txt writer-decisions.log writer-selection.json "${INTAKE_OFF[@]}"; do
+  T=$(for F in queue.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv flaghold.tsv saved vlog.txt status.txt writer-decisions.log writer-selection.json "${INTAKE_OFF[@]}"; do
         printf '100644 blob %s\t%s\n' "$($G hash-object -w "$D/$F")" "$F"; done | $G mktree) || return 0
   C=$($G -c user.name=oma-merger -c user.email=oma-merger@users.noreply.github.com commit-tree "$T" -m "merger state") || return 0
   timeout 60 $G push -q --force origin "$C:refs/heads/merger-state" 2>/dev/null && echo "merger: state saved ($(wc -l < "$D/queue.tsv") queued)"
@@ -614,7 +630,7 @@ state_load() {  # a new merger (not a restart in place): what the previous one l
   [ $(( $(date -u +%s) - S )) -lt 43200 ] || { echo "merger: saved state too old, ignored"; return 0; }
   D=$(mktemp -d "$ROOT/state-load.XXXXXXXX") || return 1
   files=$($G ls-tree --name-only "$ref") || return 1
-  for F in queue.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_owed.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv writer-decisions.log flaghold.tsv; do
+  for F in queue.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv writer-decisions.log flaghold.tsv; do
     if grep -Fqx "$F" <<< "$files"; then $G show "$ref:$F" > "$D/$F" || return 1
     elif [[ $F == queue.tsv || $F == done.list ]]; then return 1
     else : > "$D/$F" || return 1; fi   # older checkpoints predate some of the retry files
@@ -655,9 +671,6 @@ state_load() {  # a new merger (not a restart in place): what the previous one l
   mv "$D/credit_backfill.state" "$ROOT/credit_backfill.state" || return 1   # empty when the checkpoint has none
   # Failed tries of the previous runners (empty from a checkpoint that predates it: lowest numbers first, as before).
   mv "$D/credit_tries.txt" "$ROOT/credit_tries.txt" || return 1
-  # The backlog pass's owed records (C1e, tools/credit_retries.py OWED; empty from an older checkpoint: retried as
-  # before). Appended: only its "owed"/"read"/"merged" lines are carried, and a newer line of this runner wins.
-  cat "$D/credit_owed.txt" >> "$ROOT/credit_owed.txt" || return 1
   # Preserve this immutable list of targets for optional, run-scoped batch recovery.
   mv "$D/queue.tsv" "$ROOT/restored-queue.tsv" || echo "merger: historical batch lookup unavailable" >&2
   rm -rf "$D"
@@ -1529,7 +1542,7 @@ backlog_due() {
     [[ ! -e "$ROOT/writer-has-claims" && ! -e "$ROOT/writer-block-main" ]] &&
     { [[ -z "$BPID" ]] || ! kill -0 "$BPID" 2>/dev/null; } && ! backlog_pass_pid > /dev/null &&
     ! pgrep -f -- "$ROOT/backlog/base/tools/backlog_pass.sh" > /dev/null 2>&1 &&
-    [[ ! -e "$ROOT/backlog.stop" ]]   # (round 3: a stop was asked for: backlog_pass_stop)
+    [[ ! -e "$ROOT/backlog.stop" ]]   # (a stop was asked for: backlog_pass_stop)
 }
 backlog_ready() {
   local rem
@@ -1741,7 +1754,7 @@ while [ "$(date -u +%s)" -lt "$END" ]; do
         restart_log "restart: could not request durable writer stop"
         continue
       fi
-      backlog_pass_request_stop   # (round 3: the pass winds down during the drain)
+      backlog_pass_request_stop   # (the pass winds down during the drain)
       restart_drain; stop_pollers
       # C1e: a running backlog pass sourced the old merger_spacing.sh (it reads the publisher control before each API
       # merge with that copy): it stops with the old version; the new one starts its own pass later. Round 2: read from
@@ -1894,7 +1907,7 @@ while [ "$(date -u +%s)" -lt "$END" ]; do
   sleep 1
 done
 stop_pollers
-backlog_pass_request_stop   # (round 3: the pass winds down during the writer's stop and the drain)
+backlog_pass_request_stop   # (the pass winds down during the writer's stop and the drain)
 request_durable_writer_stop || restart_log "merger: could not request durable writer stop"
 wait_durable_writer || exit 1
 # 13 Dec: an unbounded wait_slots here waited 20 minutes for one worker wedged since 11:28Z (its timeout had no -k)
@@ -1906,9 +1919,10 @@ wait_durable_writer || exit 1
 # as before, then stop what is left together; its rows stay queued (the next run's recovery sweep). Saves come after.
 final_drain $(( END + ${MERGER_FINAL_DRAIN_AFTER_END:-1350} ))
 # Round 2: the backlog pass ran on through the drain; it ends here, before the saves (the job's end used to cut it).
-# Round 3: asked to stop since the pollers stopped; the wait for it here ends 60 s past the drain's deadline at the
-# latest (5 s at least), so the saves keep their time; a pass still running then is killed (its credits are recorded).
-BACKLOG_STOP_WAIT=$(( END + ${MERGER_FINAL_DRAIN_AFTER_END:-1350} + 60 - $(date -u +%s) )); (( BACKLOG_STOP_WAIT > 120 )) && BACKLOG_STOP_WAIT=120; (( BACKLOG_STOP_WAIT < 5 )) && BACKLOG_STOP_WAIT=5; backlog_pass_stop "final drain" || :
+# Asked to stop since the pollers stopped (END): the wait gives it one pull request's worst case (BACKLOG_STOP_WAIT,
+# 1320 s from the request) and ends 60 s past the drain's deadline at the latest (5 s at least), so the saves keep
+# their time; a pass still running then is killed (a base-equivalent exposure, see the graceful stop above).
+backlog_pass_stop "final drain" $(( END + ${MERGER_FINAL_DRAIN_AFTER_END:-1350} + 60 )) || :
 printf '%s\n' "${QL[@]:$QI}" | awk 'NF' > queue.tsv; state_save
 echo stop > "$ROOT/ledger_loop.id"; kill "$LLOOP" 2>/dev/null; timeout -k 5 120 bash "$ROOT/base/tools/ledger_post.sh" once   # last lines
 wait "$LLOOP" 2>/dev/null

@@ -14,24 +14,6 @@ import tempfile
 # which keep failing (mostly step_not_registered_yet), took every pass of every job, and the rest of the list was
 # never retried at all (12,600 records on 1 Dec, nothing above #55,000 ever reached).
 TRIES = "credit_tries.txt"
-# C1e: the backlog pass (tools/backlog_pass.sh credit_owed) records a pull request's credit in the inbox before it
-# merges it, and leaves that record on every path where the merge did not happen or is not known to have happened (a
-# "done" there would also drop a later record of the same number: the journal is never cleared during a job). OWED
-# lists, next to the inbox, one line per event:
-#   "owed <number> <epoch>"   the pass recorded the credit before a merge (the newest one counts);
-#   "merged <number>"         the pass merged it, or GitHub's read said merged;
-#   "read <number> <epoch>"   the retry worker read the pull request and GitHub did not say merged (or could not be read).
-# A record with an "owed" line and no "merged" line may be of a pull request that was never merged. Retrying it through
-# credit.sh would cost its merged-flag wait (3 reads, 8 s of sleeps) every pass, so instead the retry worker reads it once
-# (pr_merged) and retries it only when GitHub says merged; at most OWED_READS of them per pass, never read first, then
-# the least recently read (rotation: unreadable or unmerged pull requests cannot hold the slots). Such a record is
-# never dropped (C1e round 5: no expiry): a merge that lands at any time, however late and whatever an earlier stale
-# read said, is credited once a read says merged. Every other record (credit.sh's own trap, group_receipt, a checkpoint
-# from an older merger) is retried as before. The inbox format is unchanged; OWED travels in the checkpoint
-# (snapshot's OWED_OUT, tools/merger_loop.sh state_save/state_load), absent from older ones. Old "expired" lines (round
-# 4, fork only) are ignored.
-OWED = "credit_owed.txt"
-OWED_READS = 10   # GitHub reads per retry pass for records owed and not known merged; the rest wait for a later pass
 ERROR_RE = re.compile(rb'"error":"([a-z_]{1,40})"')
 
 
@@ -53,23 +35,6 @@ def receipt(record):
             and all(re.fullmatch(rb"[0-9a-f]{40}", oid) for oid in fields[1:])):
         return fields
     return None
-
-
-def owed_state(root):
-    """{number: newest owed epoch}, the merged numbers, and {number: newest read epoch} (OWED)."""
-    owed, merged, read = {}, set(), {}
-    for line in records(root / OWED):
-        fields = line.split(b" ")
-        if (not fields[1:] or not re.fullmatch(rb"[1-9][0-9]{0,8}", fields[1])
-                or any(not re.fullmatch(rb"[0-9]{1,12}", field) for field in fields[2:])):
-            continue
-        if fields[0] == b"merged" and len(fields) == 2:
-            merged.add(fields[1])
-        elif fields[0] in (b"owed", b"read") and len(fields) == 3:
-            events = owed if fields[0] == b"owed" else read
-            events[fields[1]] = max(events.get(fields[1], 0), int(fields[2]))
-        # anything else, including round 4's "expired" lines, is ignored
-    return owed, merged, read
 
 
 def pending(root):
@@ -106,55 +71,6 @@ def pending(root):
     # step_not_registered_yet until the parent's is recorded, so one pass in this order settles a whole chain.
     order = sorted(waiting, key=lambda r: (tries.get(r, 0), int(r.split(b" ")[0])))
     return {record: tries.get(record, 0) for record in order}
-
-
-def pr_merged(number):
-    """True or False as GitHub's REST read of the pull request says, None when it cannot be read."""
-    repo = os.environ.get("REPO", "")
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
-        return None
-    try:
-        # The same exported gh wrapper and App budget as the credit reads.
-        output = subprocess.run(["bash", "-c", 'gh api "repos/$1/pulls/$2" --jq .merged', "_", repo,
-                                 number.decode("ascii")], capture_output=True, text=True, timeout=15)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    answer = output.stdout.strip() if output.returncode == 0 else ""
-    return {"true": True, "false": False}.get(answer)
-
-
-def check_owed(root, waiting, now=None):
-    """Keep in this pass only the owed records GitHub now says are merged (OWED); the others wait, never dropped."""
-    now = int(time.time() if now is None else now)
-    owed, merged, read = owed_state(root)
-    unknown = [number for number in waiting if number in owed and number not in merged]
-    if not unknown:
-        return
-    # Never read since its newest "owed" line first (oldest owed first), then the least recently read.
-    def turn(number):
-        last = read.get(number, 0)
-        return (1, last, int(number)) if last >= owed[number] else (0, owed[number], int(number))
-    unknown.sort(key=turn)
-    found = 0
-    try:
-        with (root / OWED).open("ab", buffering=0) as journal:
-            for number in unknown[:OWED_READS]:
-                if pr_merged(number) is True:
-                    journal.write(b"merged %s\n" % number)
-                    found += 1
-                    continue
-                journal.write(b"read %s %d\n" % (number, now))
-                del waiting[number]
-    except OSError:
-        pass
-    for number in unknown[OWED_READS:]:
-        waiting.pop(number, None)
-    try:
-        with (root / "merger_out.txt").open("a") as log:
-            print(f"{time.strftime('%H:%M:%S', time.gmtime())} credit retry pass: {len(unknown)} owed records not "
-                  f"known merged, {min(len(unknown), OWED_READS)} read, {found} merged", file=log)
-    except OSError:
-        pass
 
 
 def batch_limit(root):
@@ -452,28 +368,14 @@ def main():
     root = Path(os.environ["CREDIT_RETRY_FILE"]).parent
     waiting = pending(root)
     if mode == "snapshot":
-        # snapshot [TRIES_OUT [OWED_OUT]]: the records still waiting, in retry order, on stdout (the checkpoint's
-        # credit_retry.txt, unchanged format), their failed tries so far in TRIES_OUT for the next runner, and the
-        # OWED lines of the records still waiting in OWED_OUT (the newest "owed" and "read", and "merged").
+        # snapshot [TRIES_OUT]: the records still waiting, in retry order, on stdout (the checkpoint's
+        # credit_retry.txt, unchanged format), and their failed tries so far in TRIES_OUT for the next runner.
         if len(sys.argv) > 2:
             try:
                 with open(sys.argv[2], "wb") as out:
                     out.writelines(b"%d %s\n" % (count, record) for record, count in waiting.items() if count)
             except OSError:
                 pass  # the counts only order retries; the list itself below is what must be complete
-        if len(sys.argv) > 3:
-            owed, merged, read = owed_state(root)
-            try:
-                with open(sys.argv[3], "wb") as out:
-                    for record in waiting:
-                        if record in merged:
-                            out.write(b"merged %s\n" % record)
-                        elif record in owed:
-                            out.write(b"owed %s %d\n" % (record, owed[record]))
-                            if record in read:
-                                out.write(b"read %s %d\n" % (record, read[record]))
-            except OSError:
-                pass  # without it the carried records are retried through credit.sh: the base's rule
         for number in waiting:
             print(number.decode("ascii"))
         return
@@ -481,7 +383,6 @@ def main():
         raise ValueError("expected snapshot or retry")
     # Only the retry worker writes this journal. The surrounding flock also
     # covers workers still finishing across an in-place dispatcher reload.
-    check_owed(root, waiting)
     retry(root, waiting)
 
 
