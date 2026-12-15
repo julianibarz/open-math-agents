@@ -24,8 +24,9 @@ echo 101 > "$CREDIT_RETRY_FILE"; echo 103 > "$ROOT/rejected.txt"
 printf '104 %040d %040d\n' 3 4 >> "$CREDIT_RETRY_FILE"
 printf 'try 101\ntry 101\ntry 999\n' > "$ROOT/credit_attempts.log"   # 999 is not waiting: not carried
 printf "%040d\n" 2 > "$ROOT/writer-receipt.cursor"
-# C1e round 4: when the backlog pass's records were owed (credit_owed.txt) crosses with them; 998 is not waiting
-printf 'owed 101 1700000000\nowed 101 1700000100\nowed 998 1700000000\n' > "$ROOT/credit_owed.txt"
+# C1e: the backlog pass's owed records (credit_owed.txt: newest owed and read lines) cross with them; 998 is not
+# waiting, and a round 4 "expired" line is not carried (nor does it drop 101)
+printf 'owed 101 1700000000\nowed 101 1700000100\nread 101 1700000200\nread 101 1700000150\nowed 998 1700000000\nexpired 101 1700000100 1\n' > "$ROOT/credit_owed.txt"
 printf 'id test-backfill\n105 done 0 ok\n106 pending 3 github_unavailable\n' > "$ROOT/credit_backfill.state"
 state_save
 saved=$(git -C "$tmp/remote" rev-parse refs/heads/merger-state)
@@ -45,7 +46,7 @@ cmp "$tmp/first/writer-receipt.cursor" "$ROOT/writer-receipt.cursor"
 cmp "$tmp/first/credit_backfill.state" "$ROOT/credit_backfill.state"
 # Failed tries cross the hand-over (the new runner has no attempt journal): 101 now waits behind untried 104.
 test "$(cat "$ROOT/credit_tries.txt")" = "2 101"
-test "$(cat "$ROOT/credit_owed.txt")" = "owed 101 1700000100"
+test "$(cat "$ROOT/credit_owed.txt")" = "$(printf 'owed 101 1700000100\nread 101 1700000200')"
 test "$(python3 -I "$ROOT/base/tools/credit_retries.py" snapshot)" = "$(printf '104 %040d %040d\n101' 3 4)"
 unset -f timeout sleep
 
@@ -80,7 +81,7 @@ cmp "$tmp/first/queue.tsv" "$ROOT/queue.tsv"; test -f "$ROOT/done/pr.101.head"
 test ! -s "$CREDIT_RETRY_FILE"; test ! -e "$ROOT/writer-receipt.cursor"
 test -f "$ROOT/credit_backfill.state"; test ! -s "$ROOT/credit_backfill.state"   # restored as an empty file
 test -f "$ROOT/credit_tries.txt"; test ! -s "$ROOT/credit_tries.txt"   # no carried tries: lowest numbers first
-test ! -s "$ROOT/credit_owed.txt"   # an older checkpoint: nothing ages
+test ! -s "$ROOT/credit_owed.txt"   # an older checkpoint: no owed records
 echo 'Checkpoint failure, retry and legacy recovery tests passed.'
 
 # Finish exactly after the provisional receipt was listed and before the

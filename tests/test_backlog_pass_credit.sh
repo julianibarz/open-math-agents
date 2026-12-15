@@ -14,8 +14,8 @@
 #   5. (round 4) a merge that landed while the API answered 502, the next try refused before any request (75): the
 #      record stays and the retry credits it once;
 #   6. (round 4) a merge that landed while the API answered an error, then a stale merged:false read: the record stays;
-#   7. (round 4) aging: a pass's record over 72 hours old for a pull request GitHub says is unmerged is dropped (one
-#      read), a merged one is kept, a newer record or a trap record of the same number brings it back.
+#   7. (round 5) no expiry: a pass's record owed over 72 hours ago, merged late behind a stale merged:false read, is
+#      read once per retry pass (no credit.sh until merged), kept, and credited once the read says merged.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 scratch=$(mktemp -d)
@@ -183,38 +183,32 @@ pending | grep -qx 601
 rm -f "$FIX/stale"
 retry; [[ $(posts 601) == 1 ]] && [[ $(pending) == 102 ]]
 
-# 7. Aging. #102's record (case 2) is a pass's record of an unmerged pull request: give it an old "owed" line. #701 is
-#    a pass's record over 72 hours old of a merged pull request (its credit kept failing), #702 a recent one.
+# 7. (round 5) No expiry. #701 is a pass's record owed 73 hours ago of a pull request not merged yet; GitHub's read is
+#    stale (merged:false) even once it merges. Each retry pass reads it once (no credit.sh: no merged-flag wait, no
+#    sleep) and keeps it; once the read says merged, the retry credits it, once. #102 (case 2, no "owed" line: a trap
+#    record) is retried through credit.sh as before.
 old=$(( $(date +%s) - 73 * 3600 ))
-printf '701\n702\n' >> "$CREDIT_RETRY_FILE"
-printf 'owed 102 %s\nowed 701 %s\nowed 702 %s\n' "$old" "$old" "$(date +%s)" >> "$RUN/credit_owed.txt"
-touch "$FIX/701.merged"
-: > "$FIX/gh.log"
-(cd "$RUN" && python3 -I - <<'PY'
-import sys; sys.path.insert(0, "base/tools")
-import os, pathlib, credit_retries as c
-root = pathlib.Path(".")
-counts = {}
-waiting = c.pending(root, counts)
-assert set(waiting) == {b"102", b"701", b"702"}, waiting
-c.age_out(root, waiting, counts)
-assert set(waiting) == {b"701", b"702"}, waiting
-PY
-)
-[[ $(grep -c 'pulls/' "$FIX/gh.log") == 2 ]]          # one read each for #102 and #701, none for the recent #702
-grep -qx "expired 102 $old $(grep -cx 102 "$CREDIT_RETRY_FILE")" "$RUN/credit_owed.txt" && grep -qx 'merged 701' "$RUN/credit_owed.txt"
-[[ $(pending) == $'701\n702' ]] || { echo "aging: $(pending | tr '\n' ' ')" >&2; exit 1; }
-# the snapshot carries the waiting records' lines, not the expired one
+printf '701\n' >> "$CREDIT_RETRY_FILE"
+printf 'owed 701 %s\n' "$old" >> "$RUN/credit_owed.txt"
+printf 'expired 701 %s 1\n' "$old" >> "$RUN/credit_owed.txt"   # a round 4 line (fork only): ignored
+touch "$FIX/stale"
+for step in unmerged merged-stale; do
+  [[ $step == merged-stale ]] && touch "$FIX/701.merged"
+  : > "$FIX/gh.log"; retry
+  [[ $(grep -c 'pulls/701' "$FIX/gh.log") == 1 ]] || { echo "$step: $(grep -c 'pulls/701' "$FIX/gh.log") reads of #701" >&2; exit 1; }
+  grep -q 'pulls/701 --jq .merged' "$FIX/gh.log"
+  [[ $(posts 701) == 0 ]]
+  pending | grep -qx 701 || { echo "$step: the record of #701 was dropped" >&2; exit 1; }
+  [[ $(grep -c '^expired' "$RUN/credit_owed.txt") == 1 ]] || { echo "an expired line was written" >&2; exit 1; }
+done
+grep -qx "read 701 [0-9]*" "$RUN/credit_owed.txt"
+[[ $(pending | sort) == $'102\n701' ]]
+# the snapshot carries #701's lines
 (cd "$RUN" && python3 -I base/tools/credit_retries.py snapshot "$scratch/tries" "$scratch/owed" > /dev/null)
-[[ $(sort "$scratch/owed") == $(printf 'merged 701\nowed 702 %s' "$(awk '$2 == 702 {print $3}' "$RUN/credit_owed.txt")") ]]
-: > "$FIX/gh.log"; (cd "$RUN" && PATH="$scratch/fastbin:$PATH" python3 -I base/tools/credit_retries.py retry)
-! grep -q 'pulls/102' "$FIX/gh.log"                  || exit 1  # expired: neither read again nor retried
-[[ $(posts 701) == 1 && $(posts 102) == 0 ]]          # (the merged one is credited by the retry)
-# A new trap record of #102 (credit.sh after a merge by another path) brings it back; so would a newer "owed" line.
-echo 102 >> "$CREDIT_RETRY_FILE"
-pending | grep -qx 102 || { echo "a later record of an aged-out number was dropped" >&2; exit 1; }
-printf 'expired 102 %s %s\n' "$old" "$(grep -cx 102 "$CREDIT_RETRY_FILE")" >> "$RUN/credit_owed.txt"
-! pending | grep -qx 102                            || exit 1  # (expired again at the new count)
-printf 'owed 102 %s\n' "$(( old + 60 ))" >> "$RUN/credit_owed.txt"
-pending | grep -qx 102                              # a newer pre-merge record
-echo "backlog pass credit: owed before the merge, credited once after a kill, harmless unmerged, graceful stop, no done before a credit, aging: passed."
+grep -qx "owed 701 $old" "$scratch/owed" && grep -qx 'read 701 [0-9]*' "$scratch/owed"
+rm -f "$FIX/stale"
+retry; [[ $(posts 701) == 1 ]] || { echo "the late merge of #701 credited $(posts 701) times" >&2; exit 1; }
+grep -qx 'merged 701' "$RUN/credit_owed.txt" && grep -qx 'done 701' "$JOURNAL"
+[[ $(pending) == 102 ]]
+retry; [[ $(posts 701) == 1 && $(posts 102) == 0 ]]
+echo "backlog pass credit: owed before the merge, credited once after a kill, harmless unmerged, graceful stop, no done before a credit, a late merge credited: passed."

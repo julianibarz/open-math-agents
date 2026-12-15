@@ -48,17 +48,17 @@ stop_requested() { [[ -n ${BACKLOG_STOP_FILE:-} && -e $BACKLOG_STOP_FILE ]]; }
 # refused merge, a 75, a pause, a merged:false read) blocked the retry of a later merge of the same pull request, and
 # also settled a merge that had landed while the API answered an error. Every unmerged or uncertain path now leaves the
 # record: it is harmless, since credit.sh's default mode (the retry's) sends nothing for a pull request not merged by
-# its own merge commit. Its cost is bounded by age: credit_owed.txt next to the inbox ("owed <number> <epoch>") lets the
-# retry worker drop a record whose last pre-merge record is over 72 hours old once GitHub says it is not merged
-# (credit_retries.py OWED_AGE, at most OWED_READS reads per pass); "merged <number>" marks a merge this pass made, which
-# is never aged out.
+# its own merge commit. Its cost is bounded per pass: credit_owed.txt next to the inbox ("owed <number> <epoch>") tells
+# the retry worker to read such a pull request once (at most OWED_READS per pass, in rotation) and to retry it through
+# credit.sh only once GitHub says merged (credit_retries.py check_owed); "merged <number>" marks a merge this pass made,
+# retried as any other record. Round 5: nothing ever expires, so a late merge is still credited.
 CREDIT_OWED_FILE=${CREDIT_RETRY_FILE:+${CREDIT_RETRY_FILE%/*}/credit_owed.txt}
 credit_owed() {  # $1 PR: record the credit before the merge (fails: do not merge)
   [[ -n ${CREDIT_RETRY_FILE:-} && $CREDIT_RETRY_FILE != /dev/null ]] || return 0
   printf '%s\n' "$1" >> "$CREDIT_RETRY_FILE" &&
     printf 'owed %s %s\n' "$1" "$(date -u +%s)" >> "$CREDIT_OWED_FILE"
 }
-credit_merged() {  # $1 PR: this pass merged it (its record is never aged out; best effort, the record is in the inbox)
+credit_merged() {  # $1 PR: this pass merged it (retried without a read first; best effort, the record is in the inbox)
   [[ -n ${CREDIT_RETRY_FILE:-} && $CREDIT_RETRY_FILE != /dev/null ]] || return 0
   printf 'merged %s\n' "$1" >> "$CREDIT_OWED_FILE" || :
 }

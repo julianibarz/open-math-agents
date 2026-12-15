@@ -558,7 +558,7 @@ state_save() {
     fi
     # credit_tries.txt: failed tries so far, so the next runner keeps rotating through the whole list
     # (tools/credit_retries.py TRIES). Best effort: it only orders retries, the list above is what must be whole.
-    # credit_owed.txt (C1e round 4): when the backlog pass's records were owed, so they age out on the next runner too.
+    # credit_owed.txt (C1e): which waiting records the backlog pass owed, and when each was last read (the rotation).
     python3 -I "$ROOT/base/tools/credit_retries.py" snapshot "$D/credit_tries.txt" "$D/credit_owed.txt" > "$D/credit_retry.txt"
   ) 9>> "$ROOT/writer-receipt.lock" || return 1
   [[ -e "$D/credit_tries.txt" ]] || : > "$D/credit_tries.txt" || return 1
@@ -655,8 +655,8 @@ state_load() {  # a new merger (not a restart in place): what the previous one l
   mv "$D/credit_backfill.state" "$ROOT/credit_backfill.state" || return 1   # empty when the checkpoint has none
   # Failed tries of the previous runners (empty from a checkpoint that predates it: lowest numbers first, as before).
   mv "$D/credit_tries.txt" "$ROOT/credit_tries.txt" || return 1
-  # When the backlog pass's records were owed (C1e round 4, tools/credit_retries.py OWED; empty from an older checkpoint:
-  # nothing ages). Appended: only its "owed"/"merged" lines are carried, and a newer line of this runner wins.
+  # The backlog pass's owed records (C1e, tools/credit_retries.py OWED; empty from an older checkpoint: retried as
+  # before). Appended: only its "owed"/"read"/"merged" lines are carried, and a newer line of this runner wins.
   cat "$D/credit_owed.txt" >> "$ROOT/credit_owed.txt" || return 1
   # Preserve this immutable list of targets for optional, run-scoped batch recovery.
   mv "$D/queue.tsv" "$ROOT/restored-queue.tsv" || echo "merger: historical batch lookup unavailable" >&2
