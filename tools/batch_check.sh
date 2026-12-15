@@ -173,12 +173,26 @@ prepare() {  # $1 work dir, $2 PR, $3 merge commit
 #   env_commit is the main sent, or a later main on its first-parent line whose tree differs from it in proofs/ only.
 # The verdict is the batch lint's result (problem, kind, polarity: as tools/check.sh writes it) with verdict accepted.
 # The merger re-reads the diff and re-runs the lint from main before merging (tools/verdict_one.sh).
+# The land audit's stop (.github/land-audit-stop on main, .github/workflows/land-audit.yml): while it is on the main a
+# file was prepared on, or on the worker's checkout of main (refreshed as it runs), every check is made here, as with
+# BATCH_REMOTE=0 (the server's accept is never kept); a tree that cannot be read counts as the stop. Logged once.
+land_stopped() {  # $1 the main the file was prepared on: 0 when the stop holds
+  local c o
+  for c in "$1" HEAD; do
+    if ! o=$(git -C "$WS" ls-tree "$c" -- .github/land-audit-stop 2>/dev/null) || [[ -n $o ]]; then
+      [[ -e $BC/land-stop.logged ]] || { : > "$BC/land-stop.logged"; log "land audit stop (.github/land-audit-stop on main, or main unreadable): BATCH_REMOTE=0, every check made here"; }
+      return 0
+    fi
+  done
+  return 1
+}
 remote_check() {  # $1 work dir; 0: $1/verdict.json is the server's accept; 1: check here
   [[ ${CMD:-} == worker && ${BATCH_REMOTE:-0} == 1 && -n ${LEANFAST_URL:-} && -n ${LEANFAST_KEY_ID:-} && -n ${LEANFAST_SECRET:-} ]] || return 1
   local W="$1" F C D out left wait
   [[ $W == /* && -s $W/submission.lean && -s $W/lint.json && -s $W/main_commit && -f $W/root/tools/leanfast.py ]] || return 1
   F=$(<"$W/file") || return 1
   C=$(<"$W/main_commit"); [[ $C =~ ^[0-9a-f]{40}$ ]] || return 1
+  ! land_stopped "$C" || return 1
   jq -e --arg f "$F" '.ok == true and .file == $f' "$W/lint.json" > /dev/null 2>&1 || return 1
   # (never past the run's deadline by much: a check here still has its own time after it)
   wait=${BATCH_REMOTE_WAIT:-420}; [[ $wait =~ ^[0-9]{1,5}$ ]] || wait=420
@@ -413,7 +427,10 @@ if os.path.isfile(retry):
         rechecked = any(row.split()[:2] == [os.environ["PR"], os.environ["H"]] for row in rows)
 print(json.dumps({"pr": int(os.environ["PR"]), "head": os.environ["H"], "merge": os.environ["M"], "verdict": v,
                   "reason": (s("reason") or "")[:2000], "problem": s("problem"), "kind": s("kind"),
-                  "polarity": s("polarity"), **({"rechecked": True} if rechecked else {}), "t": int(time.time())}, ensure_ascii=False))
+                  "polarity": s("polarity"), **({"rechecked": True} if rechecked else {}),
+                  # (the checking server's accept, remote_check: named for the land audit, which reads the census's copy)
+                  **({"checker": "remote"} if v == "accepted" and d.get("checker") == "remote" else {}),
+                  "t": int(time.time())}, ensure_ascii=False))
 PY
 )
   [ -n "$OUT" ] || return 0
