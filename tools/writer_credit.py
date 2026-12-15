@@ -62,7 +62,8 @@ GRAPHQL_SECONDS = 15
 ACK_SECONDS = 5
 # Round 2: a row without its merged file read in bulk (merged_sources) prepares through credit.sh's REST read and
 # ledger_entry.py's raw read, 16-22 s when GitHub is slow; it gets at most this long, so one stuck read cannot hold a
-# worker for PREPARE_SECONDS. Rows whose file was read in bulk are prepared first.
+# worker for PREPARE_SECONDS. Rows whose file was read in bulk are prepared first
+# (round 5: across the whole claim, NO_SOURCE_PER_PASS).
 FALLBACK_SECONDS = 25
 # Round 3: while this pass does not know the server's batch switch, the first send may be a batch call the server
 # answers batch_disabled, and then a single (SINGLE_SECONDS): the reserve covers both (BATCH_MIN_SECONDS for the batch
@@ -75,6 +76,12 @@ MODE_SECONDS = 600
 # Round 4: what credit.sh's preparation writes in <payload>.ledger once the row's ledger step is done; a payload
 # without it (no ledger line yet, or an older credit.sh) is not sent.
 LEDGER_DONE = ('written', 'not_needed')
+# Round 5: a row whose merged file has no checked local copy (merged_sources) may need credit.sh's REST read and
+# ledger_entry.py's raw read: up to FALLBACK_SECONDS of a worker, and it may still end unsent (no time for its ledger
+# line). The pass prepares the rows with a checked local copy first, across the whole claim (not just within a chunk),
+# and at most this many of the others: 30 unreadable rows at the head of a claim no longer use up the pass while the
+# 370 rows behind them never start. The rest stays claimed and is claimed again when its lease ends.
+NO_SOURCE_PER_PASS = CHUNK
 
 
 def bulk_on():
@@ -336,7 +343,7 @@ class Pass:
 
     def __init__(self, root, rows, token, deadline):
         self.root, self.rows, self.token, self.deadline = root, rows, token, deadline
-        self.inputs, self.sources, self.read = {}, {}, set()
+        self.inputs, self.sources = {}, {}
         self.used = [0]          # REST fallbacks so far (bounded)
         self.memo = {}           # credit_batch's server switch, kept across chunks (and passes: MODE_FILE)
         self.carried = read_mode(root)
@@ -369,30 +376,54 @@ class Pass:
             send = credit_batch.BATCH_MIN_SECONDS
         return self.deadline - send - ACK_SECONDS
 
-    def read_inputs(self, start, end):
-        """GraphQL inputs and merged files of the INPUT_CHUNK-row groups rows[start:end] touches, each group read once
-        (4 + 4 reads for 400 rows). A read (15 s at most) is not started unless both could end by the reserve point:
-        those rows go to the bounded REST fallback instead."""
-        for index in range(start // INPUT_CHUNK, (end - 1) // INPUT_CHUNK + 1):
-            if index in self.read or time.monotonic() + 2 * GRAPHQL_SECONDS > self.reserve_point():
-                continue
-            self.read.add(index)
+    def read_inputs(self):
+        """GraphQL inputs and merged files of every INPUT_CHUNK-row group of the claim (4 + 4 reads for 400 rows), read
+        before the first chunk so that the whole claim can be ordered (round 5: order). The groups are read at the same
+        time, each group's two reads one after the other: at most 2 x GRAPHQL_SECONDS, as the first chunk's reads took
+        before. They are not started unless they could end by the reserve point: those rows go to the bounded REST
+        fallback instead."""
+        if not self.rows or time.monotonic() + 2 * GRAPHQL_SECONDS > self.reserve_point():
+            return
+
+        def group_read(index):
             group = self.rows[index * INPUT_CHUNK:(index + 1) * INPUT_CHUNK]
             inputs = inputs_for(group)
-            self.inputs.update(inputs)
-            self.sources.update(merged_sources(group, inputs))
+            return inputs, merged_sources(group, inputs)
+        groups = range((len(self.rows) - 1) // INPUT_CHUNK + 1)
+        with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+            for inputs, sources in pool.map(group_read, groups):
+                self.inputs.update(inputs)
+                self.sources.update(sources)
 
-    def chunk(self, start):
-        part = self.rows[start:start + CHUNK]
-        self.read_inputs(start, start + len(part))
+    def needs_read(self, row):
+        """Whether preparing the row may read GitHub (the slow path): no GraphQL inputs (credit.sh's REST reads), or one
+        source file without its checked local copy (credit.sh's commit read, ledger_entry.py's raw read)."""
+        number = str(row['pr']).encode('ascii')
+        entry = self.inputs.get(number)
+        if entry is None:
+            return True
+        files = entry[1]
+        return (number not in self.sources and len(files) == 1
+                and SOURCE_PATH.fullmatch(str(files[0].get('filename', ''))) is not None)
+
+    def order(self):
+        """Round 5: the claim in the order it is prepared: the rows that read nothing from GitHub first, across the whole
+        claim, then at most NO_SOURCE_PER_PASS of the others; each class keeps the claim's order (a stable sort). Before,
+        rows were ordered only within each 30-row chunk: 30 unreadable rows (each held up to FALLBACK_SECONDS, then left
+        unsent with no ledger line) at the head of the claim used the whole pass, and the healthy rows never started."""
+        fast = [row for row in self.rows if not self.needs_read(row)]
+        slow = [row for row in self.rows if self.needs_read(row)]
+        return fast + slow[:NO_SOURCE_PER_PASS]
+
+    def chunk(self, part):
         work = bounded(part, self.inputs, self.used)
         sources = [self.sources.get(str(row['pr']).encode('ascii')) for row, _ in work]
-        # Rows whose merged file was read in bulk (about a second each) first, the slow GitHub path after them.
-        order = sorted(range(len(work)), key=lambda i: sources[i] is None)
         cutoff = self.reserve_point()
         pool = ThreadPoolExecutor(max_workers=8)
         try:
-            futures = {i: pool.submit(prepare, self.root, *work[i], deadline=cutoff, source=sources[i]) for i in order}
+            # (in the pass's order: rows whose merged file was read in bulk, about a second each, first)
+            futures = {i: pool.submit(prepare, self.root, *work[i], deadline=cutoff, source=sources[i])
+                       for i in range(len(work))}
             # At the reserve point, what is ready goes; a row still preparing is stopped by its own timeout (the same
             # cutoff) and left claimed until its lease ends.
             ready, _ = wait(futures.values(), timeout=max(0.0, cutoff - time.monotonic()))
@@ -419,11 +450,16 @@ class Pass:
         longest = CHUNK_ESTIMATE
         credit_batch.DEADLINE = self.deadline
         try:
-            for start in range(0, len(self.rows), CHUNK):
+            began = time.monotonic()
+            if began + longest > self.deadline or began + 1 > self.reserve_point():
+                return self.settled   # not enough time for a chunk: nothing is read, everything stays claimed (lease)
+            self.read_inputs()
+            rows = self.order()
+            for start in range(0, len(rows), CHUNK):
                 began = time.monotonic()
                 if began + longest > self.deadline or began + 1 > self.reserve_point():
                     break   # not enough time to finish another chunk: the rest stays claimed (lease)
-                self.chunk(start)
+                self.chunk(rows[start:start + CHUNK])
                 longest = max(longest, time.monotonic() - began)
         finally:
             credit_batch.DEADLINE = None

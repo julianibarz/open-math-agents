@@ -123,13 +123,15 @@ fi
 # posts the lines to the site's /api/ledger), so the credit shows even if the site's database loses it. Never in the
 # way of the credit itself here (the default and single modes ignore its status): its first argument caps it
 # (seconds). In preparation (round 3), the merged file checked above (merged_source, when it hashed to its blob id)
-# spares ledger_entry.py its raw.githubusercontent.com read. Its status: 0 once the line is written or not needed.
+# spares ledger_entry.py its raw.githubusercontent.com read. Its status: 0 once the line is written or not needed;
+# 3 (round 5) when its raw read did not end by its third argument (LEDGER_READ_UNTIL_US), with no line written.
 ledger() {
   [ -n "${LEDGER_FILE:-}" ] || return 0
   local source=""
   if [[ ${2:-} == prepare && -n $blob ]]; then source="$PWD/merged_source"; fi
   { printf '%s' "$pr" > ledger_pr.json && printf '%s' "$files" > ledger_files.json \
-    && LEDGER_SOURCE="$source" timeout "$1" python3 -I "$(dirname "$0")/ledger_entry.py" ledger_pr.json ledger_files.json; } >/dev/null 2>&1
+    && LEDGER_SOURCE="$source" LEDGER_READ_UNTIL_US="${3:-}" \
+      timeout "$1" python3 -I "$(dirname "$0")/ledger_entry.py" ledger_pr.json ledger_files.json; } >/dev/null 2>&1
 }
 payload() {
   jq -n --argjson pr "$pr" --argjson files "$files" --arg oidc "$oidc" --rawfile source merged_source --arg blob "$blob" '{
@@ -147,18 +149,24 @@ oidc=""
 # runs, whatever time is left. Without it, the step may need ledger_entry.py's raw read, given only the time left
 # before the caller stops this script (CREDIT_PREPARE_UNTIL_US, epoch microseconds, less a second; at most 40 s). No
 # time, a failure, a timeout or a kill leaves no item (exit 75): the row stays claimed and a later pass prepares it.
+# Round 5: the raw read itself ends a second before that (LEDGER_READ_UNTIL_US, 2 s before the caller's cap):
+# ledger_entry.py then writes no line and exits 3 on its own, and this script exits 75 at once, before the caller's
+# cap and `timeout` would have to kill anything ("read timed out").
 if [[ ${OMA_CREDIT_BATCH:-0} == 1 && -n ${CREDIT_PREPARE:-} ]]; then
   payload
   rm -f -- "$CREDIT_PREPARE" "$CREDIT_PREPARE.ledger"
   done_ledger=not_needed
   if [ -n "${LEDGER_FILE:-}" ]; then
-    left=40
+    left=40 read_until=""
     if [[ -z $blob && ${CREDIT_PREPARE_UNTIL_US:-} =~ ^[0-9]{1,20}$ ]]; then
       us=$(( CREDIT_PREPARE_UNTIL_US - ${EPOCHREALTIME//[!0-9]/} - 1000000 ))
       if (( us >= 40000000 )); then left=40; elif (( us >= 100000 )); then left=$(printf '%d.%06d' $(( us / 1000000 )) $(( us % 1000000 ))); else left=""; fi
+      read_until=$(( CREDIT_PREPARE_UNTIL_US - 2000000 ))
     fi
     if [ -z "$left" ]; then echo '{"prepared":false,"ledger":"no time"}'; exit 75; fi
-    ledger "$left" prepare || { echo '{"prepared":false,"ledger":"failed"}'; exit 75; }
+    status=0; ledger "$left" prepare "$read_until" || status=$?
+    if (( status == 3 )); then echo '{"prepared":false,"ledger":"read timed out"}'; exit 75; fi
+    if (( status != 0 )); then echo '{"prepared":false,"ledger":"failed"}'; exit 75; fi
     done_ledger=written
   fi
   printf '%s\n' "$done_ledger" > "$CREDIT_PREPARE.ledger"

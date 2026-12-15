@@ -253,8 +253,8 @@ class DurableCreditTest(unittest.TestCase):
         acks = [detail for kind, _, detail in events if kind == 'ack']
         self.assertEqual(sends, acks)                              # every chunk sent is acknowledged, before the next
         self.assertEqual(claimed, 400)
-        # (round 2: a GraphQL read must end by the reserve point too, so the second 100-row group is not read in time
-        # and its rows get only the 4 bounded REST fallbacks: the fourth chunk sends 10 + 4)
+        # (round 2: a GraphQL read must end by the reserve point too; round 5: every 100-row group is read, at once,
+        # before the first chunk, so that the whole claim can be ordered)
         self.assertEqual(settled, sum(len(sent) for sent in sends))
         self.assertTrue(0 < settled < 400)
         prepared_ids = [detail for kind, _, detail in events if kind == 'prepare']
@@ -838,6 +838,173 @@ class DurableCreditTest(unittest.TestCase):
         self.assertEqual(second, (1, 1))
         self.assertEqual([item['pr'] for item in items], [1001])
         self.assertEqual([(entry['pr'], entry['kind'], entry['hyps']) for entry in ledger], [(1001, 'reduction', 1)])
+
+    @staticmethod
+    @contextlib.contextmanager
+    def silent_proxy():
+        """An HTTPS proxy that takes connections and never answers (a raw read that hangs): its URL."""
+        import socket
+        listener = socket.socket()
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(64)
+        url = f'http://127.0.0.1:{listener.getsockname()[1]}'
+        try:
+            with patch.dict(os.environ, HTTPS_PROXY=url, https_proxy=url, NO_PROXY='', no_proxy=''):
+                yield url
+        finally:
+            listener.close()
+
+    def test_bulk_unreadable_rows_at_the_head_of_the_claim_do_not_use_up_the_pass(self):
+        # Round 5 (P2): rows were ordered (merged file checked locally first) only within each 30-row chunk. A claim
+        # whose first 30 rows cannot be read (no checked local file, a raw read that hangs: each held to its cap, then
+        # unsent) used the whole pass on its first chunk, and the healthy rows behind them never started. The whole
+        # claim is now ordered before chunking. Real processes and a real clock, every duration a fifth of production's.
+        os.environ['OMA_CREDIT_BATCH'] = '1'
+        rows = rows_of(range(1, 121))
+        inputs = {str(row['pr']).encode(): ({}, [{'filename': f"proofs/P{row['pr']}.lean", 'status': 'added'}])
+                  for row in rows}
+        sources = {str(row['pr']).encode(): (f"proofs/P{row['pr']}.lean", '0' * 40, b'theorem t : True := trivial\n')
+                   for row in rows if row['id'] > 30}
+        sends, acks = [], []
+
+        def post(items):
+            sends.append([item['pr'] for item in items])
+            return {'results': [{'index': i, 'status': 200, 'body': {'ok': True}} for i in range(len(items))]}
+
+        def store(query):
+            if 'claim_credit' in query:
+                return '\n'.join(json.dumps(row) for row in rows)
+            ids = query.split('ARRAY[')[1].split(']')[0].split(',')
+            acks.append(ids)
+            return '\n'.join(ids)
+        with TemporaryDirectory() as temporary:
+            root, pids, started = Path(temporary), Path(temporary) / 'pids', Path(temporary) / 'started'
+            (root / 'base/tools').mkdir(parents=True)
+            # credit.sh: a row without its checked local file hangs (its reads never end) until its cap kills it
+            (root / 'base/tools/credit.sh').write_text(
+                '#!/bin/bash\necho "$1" >> "$STARTED"\n'
+                'if [[ -z ${CREDIT_SOURCE_FILE:-} ]]; then sleep 60 & echo $! >> "$PIDS"; wait; exit 75; fi\n'
+                'printf \'{"pr": %s}\' "$1" > "$CREDIT_PREPARE"\necho not_needed > "$CREDIT_PREPARE.ledger"\n')
+            try:
+                with patch.dict(os.environ, REPO='o/r', PIDS=str(pids), STARTED=str(started)), \
+                        patch.object(credit, 'SEND_SECONDS', 18), patch.object(credit, 'GRAPHQL_SECONDS', 3), \
+                        patch.object(credit, 'CHUNK_ESTIMATE', 4), patch.object(credit, 'ACK_SECONDS', 1), \
+                        patch.object(credit, 'FALLBACK_SECONDS', 5), \
+                        patch.object(credit_batch, 'BATCH_MIN_SECONDS', 2), patch.object(credit_batch, 'SINGLE_SECONDS', 4), \
+                        patch.object(credit, 'store', side_effect=store), \
+                        patch.object(credit, 'batch_inputs', side_effect=lambda numbers, exact: {n: inputs[n] for n in numbers}), \
+                        patch.object(credit, 'merged_sources', side_effect=lambda group, found: {
+                            n: sources[n] for n in (str(row['pr']).encode() for row in group) if n in sources and n in found}), \
+                        patch.object(credit_batch, 'post', side_effect=post), \
+                        patch.object(credit_batch, 'token', return_value=''):
+                    began = time.monotonic()
+                    claimed, settled = credit.process(root)
+                    ended = time.monotonic()
+                time.sleep(0.5)
+                alive = self.alive(pids)
+            finally:
+                self.kill_all(pids)
+            started_prs = [int(line) for line in started.read_text().split()]
+        self.assertEqual(claimed, 120)
+        self.assertEqual(settled, 90)                                     # 0 on 0edf78f: the first chunk used the pass
+        self.assertEqual(sorted(pr for sent in sends for pr in sent), list(range(1031, 1121)))
+        self.assertEqual(sorted(int(i) for ack in acks for i in ack), list(range(31, 121)))
+        self.assertEqual(sends[0], list(range(1031, 1061)))              # the healthy rows first, in the claim's order
+        self.assertLessEqual(len([pr for pr in started_prs if pr <= 1030]), 30)
+        self.assertLess(ended - began, 18 + 2)
+        self.assertEqual(alive, [])
+
+    def test_bulk_rows_without_a_checked_local_file_are_capped_per_pass(self):
+        # Round 5: at most NO_SOURCE_PER_PASS (one chunk) of the rows that may read GitHub are prepared in a pass, after
+        # every row that reads nothing (a checked local file, or no source file to read); the rest stays claimed.
+        os.environ['OMA_CREDIT_BATCH'] = '1'
+        rows = rows_of(range(1, 76))
+        inputs = {str(row['pr']).encode(): ({}, [] if row['id'] > 70 else
+                                                [{'filename': f"proofs/P{row['pr']}.lean", 'status': 'added'}])
+                  for row in rows}
+        sources = {str(row['pr']).encode(): (f"proofs/P{row['pr']}.lean", '0' * 40, b'x')
+                   for row in rows if 60 < row['id'] <= 70}
+        calls = []
+
+        def prepare(root, row, entry, deadline=None, source=None):
+            calls.append((row['id'], source is not None))
+            return prepared(root, row, entry)
+        post, sent = answer_all({})
+        with TemporaryDirectory() as temporary, \
+                patch.object(credit, 'store', side_effect=lambda q: '\n'.join(json.dumps(r) for r in rows) if 'claim_credit' in q
+                             else '\n'.join(q.split('ARRAY[')[1].split(']')[0].split(','))), \
+                patch.object(credit, 'batch_inputs', side_effect=lambda numbers, exact: {n: inputs[n] for n in numbers}), \
+                patch.object(credit, 'merged_sources', side_effect=lambda group, found: {
+                    n: sources[n] for n in (str(row['pr']).encode() for row in group) if n in sources}), \
+                patch.object(credit, 'prepare', side_effect=prepare), \
+                patch.object(credit_batch, 'post', side_effect=post):
+            self.assertEqual(credit.process(Path(temporary)), (75, 45))    # (75, 75) on 0edf78f
+        self.assertEqual(credit.NO_SOURCE_PER_PASS, credit.CHUNK)
+        # the rows that read nothing (61-75) first, then the first 30 of the others in the claim's order (1-30)
+        # (a chunk's rows are prepared by 8 workers at once: compare each chunk's set)
+        ids = [row for row, _ in calls]
+        self.assertEqual(len(ids), 45)
+        self.assertEqual(set(ids[:30]), set(range(61, 76)) | set(range(1, 16)))
+        self.assertEqual(set(ids[30:]), set(range(16, 31)))
+        self.assertEqual([pr - 1000 for pr in sent[0]], list(range(61, 76)) + list(range(1, 16)))
+        self.assertEqual(sorted(pr - 1000 for chunk in sent for pr in chunk), list(range(1, 31)) + list(range(61, 76)))
+
+    def test_ledger_raw_read_ends_by_its_end_and_writes_no_line(self):
+        # Round 5: the raw read had its own 20 s timeout, longer than the time a row had left (25 s cap, less the REST
+        # read): it ran into credit.sh's `timeout` and the caller's cap. With LEDGER_READ_UNTIL_US it ends by then on
+        # its own (all of it: connect, proxy, every byte), writes no line and exits 3.
+        tool = ROOT / 'tools/ledger_entry.py'
+        with TemporaryDirectory() as temporary, self.silent_proxy():
+            work = Path(temporary)
+            (work / 'pr.json').write_text(json.dumps(dict(number=1001, merge_commit_sha='a' * 40, body='',
+                                                          user={'login': 'someone'})))
+            (work / 'files.json').write_text(json.dumps([{'filename': 'reductions/A.R1.lean', 'status': 'added'}]))
+            env = dict(os.environ, REPO='o/r', LEDGER_FILE=str(work / 'ledger.jsonl'))
+            env.pop('LEDGER_SOURCE', None)
+            for budget in (1.5, 0.05):
+                env['LEDGER_READ_UNTIL_US'] = str(int((time.time() + budget) * 1_000_000))
+                began = time.monotonic()
+                result = subprocess.run([sys.executable, '-I', str(tool), 'pr.json', 'files.json'], cwd=work, env=env,
+                                        capture_output=True, timeout=10)   # (0edf78f: the 20 s read, then a line)
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertLess(time.monotonic() - began, budget + 1)
+            self.assertFalse((work / 'ledger.jsonl').exists())
+
+    def test_bulk_slow_raw_read_falls_through_before_the_cap_and_the_row_is_not_sent(self):
+        # Round 5: a row with no checked local file whose raw read hangs. credit.sh gives the read an end 2 s before the
+        # caller's cap; ledger_entry.py stops there with no line, and credit.sh exits 75 on its own ("read timed out")
+        # before the cap: nothing is killed, nothing is sent, the row stays claimed.
+        os.environ['OMA_CREDIT_BATCH'] = '1'
+        runs = []
+        real = credit.run_capped
+
+        def capped(command, seconds, **options):
+            began = time.monotonic()
+            try:
+                result = real(command, seconds, **options)
+            except subprocess.TimeoutExpired:
+                runs.append((command, seconds, time.monotonic() - began, 'killed', b''))
+                raise
+            runs.append((command, seconds, time.monotonic() - began, result.returncode, result.stdout))
+            return result
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            patches, items = self.ledger_fixture(root, 'def H1 : Prop := True\n', hashes=False)
+            with contextlib.ExitStack() as stack:
+                for item in patches:
+                    stack.enter_context(item)
+                stack.enter_context(self.silent_proxy())
+                stack.enter_context(patch.object(credit, 'FALLBACK_SECONDS', 5))
+                stack.enter_context(patch.object(credit, 'run_capped', side_effect=capped))
+                self.assertEqual(credit.process(root), (1, 0))
+            self.assertEqual(self.ledger_lines(root), [])
+        self.assertEqual(items, [])
+        prepares = [run for run in runs if 'credit.sh' in ' '.join(map(str, run[0]))]
+        self.assertEqual(len(prepares), 1)
+        _, seconds, took, status, stdout = prepares[0]
+        self.assertEqual(status, 75)
+        self.assertIn(b'"ledger":"read timed out"', stdout)            # 0edf78f: "failed" (its `timeout` killed it)
+        self.assertLess(took, seconds - 1.5)
 
     def test_merged_sources_keeps_only_blobs_that_hash(self):
         rows = rows_of(range(1, 6))
