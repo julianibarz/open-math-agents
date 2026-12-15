@@ -6,18 +6,28 @@
 -- released to cool down (60 s) is made due at once (a released row at its kept place), as a failed row is after its
 -- 5-minute lease in the per-row path; its failed tries are dropped with the column. Unacknowledged credits are kept, so
 -- nothing owed is lost. Independent of 035's and 036's rollbacks: it can run before or after them.
--- A pass still running (round 8): the rollback first takes credit in SHARE ROW EXCLUSIVE mode, which waits for any
--- defer_credit or release_credit in flight to commit and holds every later one until the rollback commits. So the
--- reset below sees every row a pass deferred before it, and no pass can defer a row after it: a later defer_credit or
--- release_credit fails once 037 is gone (its function or column), and that pass's rows keep claim_credit's 5-minute
--- lease, as on the per-row path. Without the lock, a pass deferring between the reset and the commit left its rows up to
--- 6 h ahead. Every unclaimed, unacknowledged row with a future next_attempt_at is reset: only 037's functions set one
--- (028's and 035's claims also set a claim). The lock also holds new credits (offer) back for the rollback's few ms.
+-- A pass still running (round 8, round 9): the rollback first takes credit (and schema_version, where 035 made it) in
+-- ACCESS EXCLUSIVE mode, in one LOCK statement before it reads or writes anything. That waits for any defer_credit or
+-- release_credit in flight to commit and holds every later one (and every claim, offer or read of credit) until the
+-- rollback commits. So the reset below sees every row a pass deferred before it, and no pass can defer a row after it:
+-- a later defer_credit or release_credit fails once 037 is gone (its function or column), and that pass's rows keep
+-- claim_credit's 5-minute lease, as on the per-row path. Without the lock, a pass deferring between the reset and the
+-- commit left its rows up to 6 h ahead. The lock is taken at its final strength at once: at 973cbea the rollback took
+-- SHARE ROW EXCLUSIVE, then the UPDATE, DROP INDEX and ALTER TABLE upgraded it to ACCESS EXCLUSIVE, and a session
+-- holding a weaker lock on credit (a claim's ROW EXCLUSIVE, a reader's ACCESS SHARE) that then asked for a lock the
+-- rollback's SHARE ROW EXCLUSIVE blocks could deadlock with that upgrade. Every unclaimed, unacknowledged row with a
+-- future next_attempt_at is reset: only 037's functions set one (028's and 035's claims also set a claim). The lock
+-- holds every use of credit back for the rollback's few ms.
 begin;
 do $$
+declare
+    tables text;
 begin
-    if to_regclass('merger_handoff.credit') is not null then
-        lock table merger_handoff.credit in share row exclusive mode;
+    select string_agg(name, ', ' order by name) into tables
+    from (values ('merger_handoff.credit'), ('merger_handoff.schema_version')) as t(name)
+    where to_regclass(name) is not null;
+    if tables is not null then
+        execute 'lock table ' || tables || ' in access exclusive mode';
     end if;
 end
 $$;

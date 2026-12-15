@@ -5,6 +5,7 @@
 # makes a deferred row due at once and keeps every credit; and it is independent of 035's rollback.
 # Round 8: 037 grants the queue to every role that can run claim_credit; a released row keeps its place and cools down
 # 60 s; and a rollback run while a pass is deferring a row (its transaction still open) leaves no row delayed.
+# Round 9: the rollback takes ACCESS EXCLUSIVE at once, so a session reading then writing credit beside it cannot deadlock.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 dir=$repo/supabase/pending-review
@@ -139,6 +140,24 @@ apply 035_publisher_rollback.sql
 has 'claim_credit_queue(uuid,integer)' || fail "035's rollback dropped 037's functions"
 [[ $(q -c "select string_agg(id::text, ',') from merger_handoff.claim_credit_queue('00000000-0000-0000-0000-000000000003', 32)") == 3,2,1 ]] ||
   fail "claim_credit_queue on 028's claim_credit after 035's rollback"
+# Round 9: a session that read credit in an open transaction (ACCESS SHARE), then writes it (ROW EXCLUSIVE) while the
+# rollback waits. At 973cbea the rollback held SHARE ROW EXCLUSIVE and waited to upgrade (DROP INDEX, ALTER TABLE) behind
+# the reader, whose write waited behind that SHARE ROW EXCLUSIVE: a deadlock, one of the two aborted. Now the rollback
+# asks for ACCESS EXCLUSIVE in its first statement and holds nothing while it waits: the reader's write goes first
+# (Postgres reorders the queue), the reader commits, then the rollback runs. Both succeed.
+fifo=$(mktemp -u); mkfifo "$fifo"
+log=$(mktemp)
+PGAPPNAME=reading_pass q < "$fifo" > /dev/null 2> "$log.reader" & reader=$!
+exec 3> "$fifo"
+echo "begin; select count(*) from merger_handoff.credit;" >&3
+wait_for "select count(*) = 1 from pg_stat_activity where application_name = 'reading_pass' and state = 'idle in transaction'"
+PGAPPNAME=credit_rollback q -1 -f "$dir/037_credit_queue_rollback.sql" > "$log" 2>&1 & rollback=$!
+wait_for "select count(*) = 1 from pg_stat_activity where application_name = 'credit_rollback' and wait_event_type = 'Lock'"
+echo "update merger_handoff.credit set next_attempt_at = next_attempt_at where review_id = 1; commit;" >&3
+exec 3>&-
+wait "$reader" || { cat "$log.reader" >&2; fail "the reading pass failed beside the rollback"; }
+wait "$rollback" || { cat "$log" >&2; fail "the rollback failed beside a reading pass"; }
+rm -f "$fifo" "$log" "$log.reader"
 apply 037_credit_queue_rollback.sql
 q -c "update merger_handoff.credit set claim = null, next_attempt_at = now() - review_id * interval '1 minute'" >/dev/null
 [[ $(shape) == "$shape028" ]] || fail "035's and 037's rollbacks did not restore 028's schema"

@@ -79,7 +79,8 @@
   `OMA_MERGED_SOURCE_TRUST` is declared in `cloudflare.config.ts` ("0"), since the hourly deploy replaces dashboard values.
 - Rollback: unset `OMA_CREDIT_BATCH` on the merger (writer_credit returns to per-row credit.sh at 32), then
   optionally `037_credit_queue_rollback.sql` (deferred and cooling rows due at once, every credit kept; it locks
-  `credit` first, so a pass deferring during the rollback cannot leave a row delayed), and
+  `credit` first, ACCESS EXCLUSIVE from its first statement, so a pass deferring during the rollback cannot leave a row
+  delayed and a session using `credit` beside it cannot deadlock with it), and
   `OMA_MERGED_SOURCE_TRUST` on the Worker. To re-enable trust after an audit trip, investigate, then delete the KV key
   and the D1 row (`DELETE FROM merged_source_trust`).
 

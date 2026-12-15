@@ -128,6 +128,11 @@ UNRESOLVED_LIMIT = 1000
 # (the rest read nothing more from GitHub and are started, so each further query buys progress). The rows not read are
 # released unstarted, like the rest. GraphQL queries per pass: 1 when every read fails (merged_sources asks nothing
 # without inputs), 2 when the first rows need a read; more only with fast rows to start.
+# The trade-off (round 9): rows that read nothing more (fast rows) are read, and so started, only once
+# fewer than READ_AHEAD rows that need a read are ahead of them in the claim. Rows without GraphQL inputs (REST-only:
+# every read of them failed) start at most REST_PER_PASS a pass, and the rows a pass released are claimed again only
+# after RELEASE_COOLDOWN. So fast rows behind about 380 REST-only rows wait about 81-86 minutes (some 85 passes of 4)
+# before a pass reads them; they do wait.
 READ_MARGIN = 10
 READ_AHEAD = NO_SOURCE_PER_PASS + READ_MARGIN
 # Round 8: a released row (not started) keeps its place but is claimed again only after this cooldown (release_credit,
@@ -547,13 +552,19 @@ class Pass:
         first, then INPUT_CHUNK more at a time while fewer than READ_AHEAD of the rows read need a read (the others are
         started, so each further read buys progress), one group after the other. Each group's two reads (inputs, then
         merged files) take at most 2 x GRAPHQL_SECONDS; a group is not started unless it could end by the reserve
-        point. self.read: how many rows of the claim were read (or, with no time for a first read, READ_AHEAD: they
-        go to the bounded REST fallback). The rows after them are released unstarted. Before round 8 the whole claim
-        was read every pass (400 rows: 4 + 4 queries), though at most NO_SOURCE_PER_PASS of its slow rows could start."""
+        point, and (round 9) a group after the first is not started unless a whole chunk (CHUNK_ESTIMATE, as run()
+        asks before each chunk) still fits after its reads: at 973cbea a further group could start with time for its
+        two reads and none for a chunk of the rows it read, so its queries bought nothing. self.read: how many rows of
+        the claim were read (or, with no time for a first read, READ_AHEAD: they go to the bounded REST fallback). The
+        rows after them are released unstarted. Before round 8 the whole claim was read every pass (400 rows: 4 + 4
+        queries), though at most NO_SOURCE_PER_PASS of its slow rows could start."""
         self.read = 0
         while self.read < len(self.rows):
-            if time.monotonic() + 2 * GRAPHQL_SECONDS > self.reserve_point():
+            read_end = time.monotonic() + 2 * GRAPHQL_SECONDS
+            if read_end > self.reserve_point():
                 break
+            if self.read and (read_end + CHUNK_ESTIMATE > self.deadline or read_end + 1 > self.reserve_point()):
+                break   # round 9: no whole chunk would fit after this group's reads: the rows read so far are enough
             if sum(1 for row in self.rows[:self.read] if self.needs_read(row)) >= READ_AHEAD:
                 break   # enough rows that need a read for every slot: reading more would only release them
             group = self.rows[self.read:self.read + (READ_AHEAD if self.read == 0 else INPUT_CHUNK)]

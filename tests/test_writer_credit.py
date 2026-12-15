@@ -1054,6 +1054,38 @@ class DurableCreditTest(unittest.TestCase):
             self.assertEqual(credit.process(Path(temporary)), (400, 400))
         self.assertEqual(groups, [40, 100, 100, 100, 60])
 
+    def test_no_further_read_group_without_time_for_a_whole_chunk_after_it(self):
+        # Round 9: a short pass (SEND_SECONDS 6, the server's batch switch known on: reserve point 4.5 s in), each
+        # GraphQL read 1.5 s (GRAPHQL_SECONDS 1, so a group's two reads are given 2 s), CHUNK_ESTIMATE 3. After the first
+        # group (1.5 s in) a second group's reads could end by the reserve point (3.5 s), but a chunk after them would
+        # end at 6.5 s, past the deadline: 973cbea read it anyway (2 groups, the second's rows never started). Now only
+        # the first group is read, and its rows are sent.
+        os.environ['OMA_CREDIT_BATCH'] = '1'
+        rows = rows_of(range(1, 401))
+        groups = []
+
+        def inputs(numbers, exact):
+            groups.append(len(numbers))
+            time.sleep(1.5)
+            return {n: ({}, [{'filename': f'proofs/P{n.decode()}.lean', 'status': 'added'}]) for n in numbers}
+        with TemporaryDirectory() as temporary, \
+                patch.object(credit, 'SEND_SECONDS', 6), patch.object(credit, 'GRAPHQL_SECONDS', 1), \
+                patch.object(credit, 'CHUNK_ESTIMATE', 3), patch.object(credit, 'ACK_SECONDS', 0.5), \
+                patch.object(credit_batch, 'BATCH_MIN_SECONDS', 1), patch.object(credit_batch, 'SINGLE_SECONDS', 1), \
+                patch.object(credit, 'store', side_effect=lambda q: '\n'.join(json.dumps(r) for r in rows)
+                             if 'claim_credit' in q else '\n'.join(q.split('ARRAY[')[1].split(']')[0].split(','))), \
+                patch.object(credit, 'batch_inputs', side_effect=inputs), \
+                patch.object(credit, 'merged_sources', side_effect=lambda group, found: {
+                    str(row['pr']).encode(): (f"proofs/P{row['pr']}.lean", '0' * 40, b'x') for row in group}), \
+                patch.object(credit, 'prepare', side_effect=prepared), \
+                patch.object(credit_batch, 'post', side_effect=answer_all({})[0]):
+            root = Path(temporary)
+            credit.write_mode(root, False)
+            claimed, settled = credit.process(root)
+        self.assertEqual(groups, [credit.READ_AHEAD])            # [40, 100] on 973cbea
+        self.assertEqual(claimed, 400)
+        self.assertGreater(settled, 0)
+
     def test_claim_variable_is_ignored_with_the_switch_off(self):
         # Round 7 (Codex nit): with OMA_CREDIT_BATCH off, OMA_WRITER_CREDIT_CLAIM changes nothing: base's claim of 32,
         # through claim_credit (never the queue), whatever the variable says.
@@ -1638,13 +1670,16 @@ class CreditQueueStoreTest(unittest.TestCase):
         # permission denied and the pass credited nothing, every pass. Now has_function_privilege is checked on every
         # one of them: without EXECUTE on any, the pass runs the per-row path and says so in one line.
         role = 'oma_credit_test_noexec'
+        # (round 9: with a password, as CI's Postgres service authenticates every TCP login by password)
+        password = 'writer-test'
 
         def drop():
             if sql(f"select count(*) from pg_roles where rolname = '{role}';") == '1':
                 sql(f'DROP OWNED BY {role}; DROP ROLE {role};')
         drop()
         self.addCleanup(drop)
-        sql(f'CREATE ROLE {role} LOGIN; GRANT USAGE ON SCHEMA merger_handoff TO {role}; '
+        sql(f"CREATE ROLE {role} LOGIN PASSWORD '{password}'; "
+            f'GRANT USAGE ON SCHEMA merger_handoff TO {role}; '
             f'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA merger_handoff TO {role}; '
             f'GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA merger_handoff TO {role};')
         for revoked in (credit.QUEUE_FUNCTIONS, ('release_credit(bigint,uuid,timestamptz)',)):
@@ -1653,7 +1688,7 @@ class CreditQueueStoreTest(unittest.TestCase):
             sql(f'GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA merger_handoff TO {role};'
                 + ''.join(f'REVOKE EXECUTE ON FUNCTION merger_handoff.{name} FROM {role};' for name in revoked))
             errors = io.StringIO()
-            with TemporaryDirectory() as temporary, patch.dict(os.environ, PGUSER=role), \
+            with TemporaryDirectory() as temporary, patch.dict(os.environ, PGUSER=role, PGPASSWORD=password), \
                     patch.object(credit, 'batch_inputs', side_effect=lambda numbers, exact: {n: ({}, []) for n in numbers}), \
                     patch.object(credit, 'settle', side_effect=lambda root, row, inputs: row['pr'] % 2 == 0), \
                     patch.object(credit, 'prepare', side_effect=AssertionError('no bulk preparation')), \
