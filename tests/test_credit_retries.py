@@ -623,5 +623,73 @@ class CarriedTries(unittest.TestCase):
         self.assertEqual(self.snapshot(), ["3", "4", "5"])
 
 
+class OwedAging(unittest.TestCase):
+    """C1e round 4: the backlog pass's pre-merge records (OWED) age out once GitHub says unmerged; nothing else does."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.inbox = self.root / "credit_retry.txt"
+        self.owed = self.root / module.OWED
+        self.env = mock.patch.dict(os.environ, {"CREDIT_RETRY_FILE": str(self.inbox), "REPO": "o/r"})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def age(self, answers, now):
+        counts = {}
+        waiting = module.pending(self.root, counts)
+        reads = []
+
+        def merged(number):
+            reads.append(number)
+            return answers.get(number)
+        with mock.patch.object(module, "pr_merged", merged):
+            module.age_out(self.root, waiting, counts, now=now)
+        return [r.decode() for r in waiting], [r.decode() for r in reads]
+
+    def test_only_old_unmerged_owed_records_age_and_later_records_come_back(self):
+        now = 2_000_000_000
+        old = now - module.OWED_AGE
+        self.inbox.write_text("1\n2\n3\n4\n5\n4\n")
+        # 1: old, unmerged; 2: old, merged; 3: recent; 4: old with a newer owed line; 5: no owed line (a trap record)
+        self.owed.write_text(f"owed 1 {old}\nowed 2 {old}\nowed 3 {now - 60}\nowed 4 {old - 9}\nowed 4 {now - 5}\n"
+                             "junk\nowed x 1\nowed 9 1 2\nexpired 1 1\n")
+        waiting, reads = self.age({b"1": False, b"2": True}, now)
+        self.assertEqual(waiting, ["2", "3", "4", "5"])
+        self.assertEqual(reads, ["1", "2"])
+        self.assertIn(f"expired 1 {old} 1\n", self.owed.read_text())
+        self.assertIn("merged 2\n", self.owed.read_text())
+        self.assertEqual([r.decode() for r in module.pending(self.root)], ["2", "3", "4", "5"])
+        # merged: never read again; expired: neither read nor waiting
+        waiting, reads = self.age({}, now + 10 ** 6)
+        self.assertNotIn("1", waiting)
+        self.assertEqual(sorted(reads), ["3", "4"])
+        # a done (credit.sh exited 0 after a merge) drops it as before; a later bare record brings an expired one back
+        with self.inbox.open("a") as stream:
+            stream.write("1\n")
+        self.assertIn(b"1", module.pending(self.root))
+
+    def test_reads_are_capped_per_pass_oldest_first_and_unreadable_keeps(self):
+        now = 2_000_000_000
+        numbers = range(1, module.OWED_READS + 4)
+        self.inbox.write_text("".join(f"{n}\n" for n in numbers))
+        self.owed.write_text("".join(f"owed {n} {now - module.OWED_AGE - 100 + n}\n" for n in reversed(numbers)))
+        answers = {str(n).encode(): False for n in numbers}
+        answers[b"1"] = None     # unreadable: kept, and read again next pass
+        waiting, reads = self.age(answers, now)
+        self.assertEqual(reads, [str(n) for n in range(1, module.OWED_READS + 1)])
+        self.assertEqual(waiting, ["1"] + [str(n) for n in range(module.OWED_READS + 1, module.OWED_READS + 4)])
+
+    def test_snapshot_carries_the_waiting_records_lines(self):
+        self.inbox.write_text("1\n2\n3\n")
+        self.owed.write_text("owed 1 100\nowed 1 200\nmerged 2\nowed 2 50\nowed 7 1\nowed 3 10\nexpired 3 10 1\n")
+        out = self.root / "owed.out"
+        listed = subprocess.check_output([sys.executable, "-I", str(HELPER), "snapshot", str(self.root / "t"),
+                                          str(out)], text=True)
+        self.assertEqual(listed.split(), ["1", "2"])
+        self.assertEqual(out.read_text(), "owed 1 200\nmerged 2\n")
+
+
 if __name__ == "__main__":
     unittest.main()

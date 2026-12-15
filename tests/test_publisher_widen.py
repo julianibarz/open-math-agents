@@ -237,6 +237,38 @@ class ParserAgreement(unittest.TestCase):
             self.assertEqual(got, writer.lanes_switch_on(self.root), repr(text))
         self.assertFalse(live(lanes=b'use junk\n'))
         self.assertTrue(live(lanes=f'use {FUTURE} anything\n'.encode()))
+        # Round 4: the bytes the publisher reads differently from a shell `read` (CRLF and a lone CR, NUL, Unicode line
+        # ends and spaces, invalid UTF-8): merger_phaseb_live agrees with lanes_switch_on on each.
+        F = str(FUTURE).encode()
+        for raw in (b'use ' + F + b'\r\n', b'use ' + F + b'\r', b'use\r' + F + b'\n', b'use ' + F + b'\x00\n',
+                    b'use\x00 ' + F + b'\n', b'\x00use ' + F + b'\n', b'use ' + F + b' \x00junk\n',
+                    'use\u00a0'.encode() + F + b'\n', 'use\u3000'.encode() + F + b'\n', 'use\u2003'.encode() + F + b'\n',
+                    b'use\x1f' + F + b'\n', 'use '.encode() + F + '\u2028junk'.encode(), b'use ' + F + b'\x85',
+                    'use \u0661\u0662'.encode() + b'\n', b'use ' + F + b' \xff\n', b'\xffuse ' + F + b'\n',
+                    b'use ' + F + b'\xc3\n', '\ufeffuse '.encode() + F + b'\n', b'\r\nuse ' + F + b'\n',
+                    b'use ' + F + b'\x1c', b'off\x0buse ' + F + b'\n'):
+            (github / 'merger-publisher').unlink(missing_ok=True)
+            got = live(lanes=raw)
+            self.assertEqual(got, writer.lanes_switch_on(self.root), repr(raw))
+        self.assertFalse(live(lanes=b'use ' + F + b' \xff\n'))     # invalid UTF-8: off to the publisher, off here
+        self.assertTrue(live(lanes='use\u00a0'.encode() + F + b'\n'))   # a Unicode space separates fields for it
+        self.assertFalse(live(lanes=b'use\x00 ' + F + b'\n'))       # a NUL stays in the field (bash's read drops it)
+        # Round 4: "use" is live only with tools/merge_by_git on main, as merger_publisher_use and publisher_control
+        # require; "shadow" does not need it (publisher_shadow_mode).
+        marker = self.root / 'base/tools/merge_by_git'
+        self.assertTrue(marker.is_file())
+        try:
+            marker.unlink()
+            for text in [t for t, _, _ in CORPUS] + [f'shadow {FUTURE}\n', f'shadow {PAST}\n']:
+                raw = text.encode('utf-8')
+                (github / 'merger-publisher').write_bytes(raw)
+                expected = (self.shell('merger_spacing') or bash(shadow_code[0], 'publisher_shadow_mode'))
+                self.assertEqual(live(publisher=raw), expected, repr(text))
+                self.assertIsNone(writer.publisher_control(self.root, NOW + 10 ** 6), repr(text))
+            self.assertFalse(live(publisher=f'use {FUTURE} 200\n'.encode()))
+            self.assertTrue(live(publisher=f'shadow {FUTURE}\n'.encode()))
+        finally:
+            marker.write_text('')
 
     def test_no_reader_parses_the_use_line_by_itself(self):
         # Every shell reader of the control's "use" line goes through merger_publisher_use; the only other line parser
@@ -693,11 +725,13 @@ class Mechanics(unittest.TestCase):
         tools, github = root / 'base/tools', root / 'base/.github'
         readers = ('writer_publish.py', 'merger_spacing.sh', 'group_receipt.py')
 
-        def restarts(publisher=None, lanes=None, change=''):
+        def restarts(publisher=None, lanes=None, change='', by_git=True):
             """Does a loop started with the files at v1 and the controls given restart after `change` (shell)?"""
             shutil.rmtree(root, ignore_errors=True)
             tools.mkdir(parents=True)
             github.mkdir(parents=True)
+            if by_git:
+                (tools / 'merge_by_git').touch()
             for name in ('merger_loop.sh', 'writer_admission.py') + readers:
                 (tools / name).write_text(f'{name} v1\n')
             for name, line in (('merger-publisher', publisher), ('publisher-lanes', lanes)):
@@ -736,6 +770,13 @@ class Mechanics(unittest.TestCase):
                 self.assertTrue(restarts(publisher, lanes, change=edit(name)), (publisher, lanes, name))
             self.assertTrue(restarts(publisher, lanes, change='rm tools/group_receipt.py'), (publisher, lanes))
             self.assertFalse(restarts(publisher, lanes, change=edit('writer_admission.py')), (publisher, lanes))
+        # Round 4: "use" without tools/merge_by_git is off to both of its readers, so it is not live here either;
+        # "shadow" and the lanes' switch do not depend on it.
+        for name in readers:
+            self.assertFalse(restarts(live, change=edit(name), by_git=False), name)
+            self.assertFalse(restarts(f'{live} 200', change=edit(name), by_git=False), name)
+            self.assertTrue(restarts(f'shadow {NOW + 3600}', change=edit(name), by_git=False), name)
+            self.assertTrue(restarts(None, f'use {NOW + 3600}', change=edit(name), by_git=False), name)
         # A reader changed while Phase B was off restarts the loop once the control is on again.
         self.assertTrue(restarts(None, change=edit('merger_spacing.sh') + f'; echo "{live}" > .github/merger-publisher'))
         # ... and the control turning on alone does not.

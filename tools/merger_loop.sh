@@ -108,10 +108,15 @@ merger_phaseb_live() {  # 0 while .github/merger-publisher says shadow or use, o
   #   merger-publisher shadow: tools/verdict_one.sh publisher_shadow_mode: "shadow <expiry>", nothing after it;
   #   publisher-lanes use:     tools/writer_publish.py lanes_switch_on (= batch_lib.sh publisher_lanes_on): the first
   #                            line's first two fields "use <1-12 digits>", later fields ignored.
-  local f=$ROOT/base/.github/merger-publisher mode expiry width extra line now=${EPOCHSECONDS:-$(date +%s)}
+  # Round 4: "use" counts only with tools/merge_by_git on main, as both of its real readers require (merger_publisher_use,
+  # writer_publish.py publisher_control); "shadow" (publisher_shadow_mode) does not check it. The lanes' line is read by
+  # lanes_switch_on's own Python lines (copied, not imported: writer_publish.py is a watched reader), so CRLF, NUL bytes,
+  # Unicode line ends and spaces and invalid UTF-8 (off) read exactly as the publisher reads them; a shell copy cannot
+  # (bash's read drops NUL bytes and splits on spaces and tabs only). Once every 120 s at most (the refresh).
+  local f=$ROOT/base/.github/merger-publisher mode expiry width extra now=${EPOCHSECONDS:-$(date +%s)}
   if [[ -r $f ]]; then
     mode='' expiry='' width='' extra=''
-    if { read -r mode expiry width extra < "$f" || [[ -n $mode ]]; } 2>/dev/null &&
+    if [[ -f $ROOT/base/tools/merge_by_git ]] && { read -r mode expiry width extra < "$f" || [[ -n $mode ]]; } 2>/dev/null &&
        [[ $mode == use && -z $extra && $expiry =~ ^[1-9][0-9]{9}$ && ( -z $width || $width =~ ^[1-9][0-9]*$ ) ]] &&
        (( now < expiry )); then
       return 0
@@ -123,14 +128,14 @@ merger_phaseb_live() {  # 0 while .github/merger-publisher says shadow or use, o
     fi
   fi
   f=$ROOT/base/.github/publisher-lanes
-  if [[ -r $f ]]; then
-    line='' mode='' expiry=''
-    { IFS= read -r line < "$f" || [[ -n $line ]]; } 2>/dev/null || return 1
-    line=${line%%[$'\r\v\f\x1c\x1d\x1e']*}   # (Python's splitlines ends the first line at these too)
-    read -r mode expiry _ <<< "$line"
-    [[ $mode == use && $expiry =~ ^[0-9]{1,12}$ ]] && (( 10#$expiry > now )) && return 0
-  fi
-  return 1
+  [[ -r $f ]] && python3 -I -c '
+import pathlib, re, sys, time
+try:
+    fields = (pathlib.Path(sys.argv[1]).read_text().splitlines() or [""])[0].split()
+except (OSError, UnicodeDecodeError):
+    sys.exit(1)
+sys.exit(0 if (len(fields) >= 2 and fields[0] == "use" and re.fullmatch(r"[0-9]{1,12}", fields[1]) is not None
+               and int(fields[1]) > time.time()) else 1)' "$f" 2>/dev/null
 }
 merger_version_changed() {  # 0 when this loop must restart in place on a new version
   [ "$(sha1sum "$SELF" | cut -d' ' -f1)" != "$SELF_SHA" ] && return 0
@@ -553,9 +558,11 @@ state_save() {
     fi
     # credit_tries.txt: failed tries so far, so the next runner keeps rotating through the whole list
     # (tools/credit_retries.py TRIES). Best effort: it only orders retries, the list above is what must be whole.
-    python3 -I "$ROOT/base/tools/credit_retries.py" snapshot "$D/credit_tries.txt" > "$D/credit_retry.txt"
+    # credit_owed.txt (C1e round 4): when the backlog pass's records were owed, so they age out on the next runner too.
+    python3 -I "$ROOT/base/tools/credit_retries.py" snapshot "$D/credit_tries.txt" "$D/credit_owed.txt" > "$D/credit_retry.txt"
   ) 9>> "$ROOT/writer-receipt.lock" || return 1
   [[ -e "$D/credit_tries.txt" ]] || : > "$D/credit_tries.txt" || return 1
+  [[ -e "$D/credit_owed.txt" ]] || : > "$D/credit_owed.txt" || return 1
   # The one-shot credit backfill (tools/credit_backfill.py replaces its state file atomically: a copy is whole).
   if [[ -e "$ROOT/credit_backfill.state" ]]; then cp "$ROOT/credit_backfill.state" "$D/credit_backfill.state" || return 1
   else : > "$D/credit_backfill.state" || return 1; fi
@@ -584,7 +591,7 @@ state_save() {
   INTAKE_OFF=()
   if declare -F intake_off_save >/dev/null; then intake_off_save "$D" || :; fi
   [[ ! -s "$D/intake-off.tsv" ]] || INTAKE_OFF=(intake-off.tsv)
-  T=$(for F in queue.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv flaghold.tsv saved vlog.txt status.txt writer-decisions.log writer-selection.json "${INTAKE_OFF[@]}"; do
+  T=$(for F in queue.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_owed.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv flaghold.tsv saved vlog.txt status.txt writer-decisions.log writer-selection.json "${INTAKE_OFF[@]}"; do
         printf '100644 blob %s\t%s\n' "$($G hash-object -w "$D/$F")" "$F"; done | $G mktree) || return 0
   C=$($G -c user.name=oma-merger -c user.email=oma-merger@users.noreply.github.com commit-tree "$T" -m "merger state") || return 0
   timeout 60 $G push -q --force origin "$C:refs/heads/merger-state" 2>/dev/null && echo "merger: state saved ($(wc -l < "$D/queue.tsv") queued)"
@@ -607,7 +614,7 @@ state_load() {  # a new merger (not a restart in place): what the previous one l
   [ $(( $(date -u +%s) - S )) -lt 43200 ] || { echo "merger: saved state too old, ignored"; return 0; }
   D=$(mktemp -d "$ROOT/state-load.XXXXXXXX") || return 1
   files=$($G ls-tree --name-only "$ref") || return 1
-  for F in queue.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv writer-decisions.log flaghold.tsv; do
+  for F in queue.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_owed.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv writer-decisions.log flaghold.tsv; do
     if grep -Fqx "$F" <<< "$files"; then $G show "$ref:$F" > "$D/$F" || return 1
     elif [[ $F == queue.tsv || $F == done.list ]]; then return 1
     else : > "$D/$F" || return 1; fi   # older checkpoints predate some of the retry files
@@ -648,6 +655,9 @@ state_load() {  # a new merger (not a restart in place): what the previous one l
   mv "$D/credit_backfill.state" "$ROOT/credit_backfill.state" || return 1   # empty when the checkpoint has none
   # Failed tries of the previous runners (empty from a checkpoint that predates it: lowest numbers first, as before).
   mv "$D/credit_tries.txt" "$ROOT/credit_tries.txt" || return 1
+  # When the backlog pass's records were owed (C1e round 4, tools/credit_retries.py OWED; empty from an older checkpoint:
+  # nothing ages). Appended: only its "owed"/"merged" lines are carried, and a newer line of this runner wins.
+  cat "$D/credit_owed.txt" >> "$ROOT/credit_owed.txt" || return 1
   # Preserve this immutable list of targets for optional, run-scoped batch recovery.
   mv "$D/queue.tsv" "$ROOT/restored-queue.tsv" || echo "merger: historical batch lookup unavailable" >&2
   rm -rf "$D"
