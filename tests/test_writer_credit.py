@@ -5,6 +5,7 @@ credit_batch's chunks of 30 with per-item answers) and are acknowledged in one s
 (OMA_TEST_HANDOFF_DB=1, an isolated Postgres with migration 028 or 035) run the real claim and acknowledgement."""
 import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -948,6 +949,117 @@ class DurableCreditTest(unittest.TestCase):
         self.assertEqual(set(ids[30:]), set(range(16, 31)))
         self.assertEqual([pr - 1000 for pr in sent[0]], list(range(61, 76)) + list(range(1, 16)))
         self.assertEqual(sorted(pr - 1000 for chunk in sent for pr in chunk), list(range(1, 31)) + list(range(61, 76)))
+
+    def passes(self, root, rows, inputs, good, count, step=360, start=1_700_000_000, sources=None):
+        """Round 6: `count` bulk passes over a fake store whose claim returns every row not yet acknowledged (as if each
+        lease had ended), in id order. A row is prepared only if its id is in `good` (a callable); the others fail every
+        try. The wall clock moves `step` seconds a pass. Returns (the ids prepared in each pass, the ids acknowledged in
+        each pass, what the passes wrote to stderr)."""
+        acked, tried, settled = set(), [], []
+        sources = sources or {}
+
+        def store(query):
+            if 'claim_credit' in query:
+                return '\n'.join(json.dumps(row) for row in rows if row['id'] not in acked)
+            ids = [int(i) for i in query.split('ARRAY[')[1].split(']')[0].split(',')]
+            acked.update(ids)
+            settled[-1].extend(ids)
+            return '\n'.join(map(str, ids))
+
+        def prepare(root, row, entry, deadline=None, source=None):
+            tried[-1].append(row['id'])
+            return prepared(root, row, entry) if good(row['id']) else None
+        post, _ = answer_all({})
+        errors = io.StringIO()
+        with patch.object(credit, 'store', side_effect=store), \
+                patch.object(credit, 'batch_inputs', side_effect=lambda numbers, exact: {
+                    n: inputs[n] for n in numbers if n in inputs}), \
+                patch.object(credit, 'merged_sources', side_effect=lambda group, found: {
+                    n: sources[n] for n in (str(row['pr']).encode() for row in group) if n in sources}), \
+                patch.object(credit, 'prepare', side_effect=prepare), \
+                patch.object(credit_batch, 'post', side_effect=post), \
+                contextlib.redirect_stderr(errors):
+            for index in range(count):
+                tried.append([])
+                settled.append([])
+                with patch.object(credit, 'wall', create=True, return_value=start + index * step):
+                    credit.process(root)
+        return [sorted(ids) for ids in tried], [sorted(ids) for ids in settled], errors.getvalue()
+
+    @staticmethod
+    def proof_inputs(rows):
+        return {str(row['pr']).encode(): ({}, [{'filename': f"proofs/P{row['pr']}.lean", 'status': 'added'}])
+                for row in rows}
+
+    def test_bulk_stuck_rows_at_the_head_of_the_claim_do_not_starve_the_rows_behind_them(self):
+        # Round 6: 60 needs_read rows that fail every try (1-60), then 30 healthy needs_read rows (61-90). Every claimed
+        # row gets the same lease and comes back in id order: before, each pass chose the same 30 (1-30) and 61-90 were
+        # never tried. Now the rows not tried yet go first, from the last row tried on.
+        os.environ['OMA_CREDIT_BATCH'] = '1'
+        rows = rows_of(range(1, 91))
+        with TemporaryDirectory() as temporary:
+            tried, settled, _ = self.passes(Path(temporary), rows, self.proof_inputs(rows), lambda i: i > 60, 4)
+            self.assertEqual(sorted(sum(settled[:3], [])), list(range(61, 91)))   # (0 credited in 4 passes on 3267482)
+            self.assertEqual(tried[:3], [list(range(1, 31)), list(range(31, 61)), list(range(61, 91))])
+            state = json.loads((Path(temporary) / credit.READ_STATE_FILE).read_text())
+        self.assertEqual(len(tried[3]), 30)    # pass 4: the 30 least recently tried stuck rows (1-30) again
+        self.assertEqual(tried[3], list(range(1, 31)))
+        self.assertEqual(sorted(map(int, state['rows'])), list(range(1, 61)))   # acknowledged rows are not kept
+        self.assertEqual(state['rows']['1']['tries'], 2)
+
+    def test_bulk_rest_fallback_limit_applies_before_the_per_pass_slots(self):
+        # Round 6: rows 1-10 have no GraphQL inputs (REST fallback, at most REST_PER_PASS a pass) and rows 11-50 need a
+        # raw read. Before, the 30 slots were filled first (1-30) and bounded() then dropped 5-10: 24 rows prepared.
+        # Now the limit is applied while the slots are filled: 30 rows, every one prepared.
+        os.environ['OMA_CREDIT_BATCH'] = '1'
+        rows = rows_of(range(1, 51))
+        inputs = self.proof_inputs(rows[10:])
+        with TemporaryDirectory() as temporary:
+            tried, _, _ = self.passes(Path(temporary), rows, inputs, lambda i: False, 3)
+        self.assertEqual(tried[0], list(range(1, 5)) + list(range(11, 37)))     # 24 rows on 3267482
+        self.assertEqual(credit.REST_PER_PASS, 4)
+        # the next passes go on to the REST rows not tried yet (5-8, then 9-10), still 4 at most, and fill to 30
+        self.assertEqual(len(tried[1]), 30)
+        self.assertEqual([i for i in tried[1] if i <= 10], [5, 6, 7, 8])
+        self.assertTrue(set(range(37, 51)) <= set(tried[1]))
+        self.assertEqual(len([i for i in tried[2] if i <= 10]), 4)
+        self.assertTrue({9, 10} <= set(tried[2]))
+        # 60 rows with no GraphQL data at all: 4 a pass, a different 4 each pass
+        rows = rows_of(range(1, 61))
+        with TemporaryDirectory() as temporary:
+            tried, _, _ = self.passes(Path(temporary), rows, {}, lambda i: False, 3)
+        self.assertEqual(tried, [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]])
+
+    def test_bulk_row_failing_hold_tries_alerts_is_listed_and_retried_hourly(self):
+        # Round 6: a needs_read row that fails every try, one pass every 6 minutes. After HOLD_TRIES failed tries: one
+        # ALERT line and the row in UNRESOLVED_FILE; then it is tried again once every HELD_RETRY_SECONDS, never dropped.
+        os.environ['OMA_CREDIT_BATCH'] = '1'
+        rows = rows_of([1])
+        start = 1_700_000_000
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            tried, _, errors = self.passes(root, rows, self.proof_inputs(rows), lambda i: False, 26, start=start)
+            self.assertEqual([index for index, ids in enumerate(tried) if ids], [0, 1, 2, 3, 4, 5, 15, 25])
+            self.assertEqual(errors.count('ALERT'), 1)
+            self.assertIn('ALERT writer credit 1 (PR 1001): not credited after 6 tries', errors)
+            listed = (root / credit.UNRESOLVED_FILE).read_text().split()
+            self.assertEqual(listed[:3], ['1', '1001', '8'])
+            # once the row is credited, it leaves the list and the state
+            tried, settled, _ = self.passes(root, rows, self.proof_inputs(rows), lambda i: True, 1,
+                                            start=start + 26 * 360 + 3600)
+            self.assertEqual(settled, [[1]])
+            self.assertEqual((root / credit.UNRESOLVED_FILE).read_text(), '')
+            self.assertEqual(json.loads((root / credit.READ_STATE_FILE).read_text())['rows'], {})
+        # HOLD_SECONDS: a row whose first failed try is 25 h old is held after its next failed try, whatever its count
+        rows = rows_of([3])
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / credit.READ_STATE_FILE).write_text(json.dumps({'last': 3, 'rows': {'3': {
+                'pr': 1003, 'tries': 1, 'first': start - 25 * 3600, 'last': start - 7200, 'seen': start - 7200}}}))
+            tried, _, errors = self.passes(root, rows, self.proof_inputs(rows), lambda i: False, 3, start=start)
+            self.assertEqual(tried, [[3], [], []])
+            self.assertIn('ALERT writer credit 3 (PR 1003): not credited after 2 tries over 25.0 h', errors)
+            self.assertEqual((root / credit.UNRESOLVED_FILE).read_text().split()[:3], ['3', '1003', '2'])
 
     def test_ledger_raw_read_ends_by_its_end_and_writes_no_line(self):
         # Round 5: the raw read had its own 20 s timeout, longer than the time a row had left (25 s cap, less the REST

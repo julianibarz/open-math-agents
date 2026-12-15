@@ -14,6 +14,7 @@ Claim size (OMA_WRITER_CREDIT_CLAIM, 1..500): 32 with the switch off; BULK_CLAIM
 (035 effective_limits: 32 unless the sole publisher is in use, then publisher_limits.credit_claim_batch, 500).
 """
 from concurrent.futures import ThreadPoolExecutor, wait
+import fcntl
 import hashlib
 import json
 import os
@@ -82,6 +83,31 @@ LEDGER_DONE = ('written', 'not_needed')
 # and at most this many of the others: 30 unreadable rows at the head of a claim no longer use up the pass while the
 # 370 rows behind them never start. The rest stays claimed and is claimed again when its lease ends.
 NO_SOURCE_PER_PASS = CHUNK
+# Round 6: which of the rows that read GitHub (needs_read) take those NO_SOURCE_PER_PASS slots. Every claimed row gets
+# the same 5-minute lease and the claim comes back in id order, so before, every pass picked the same first 30: if they
+# kept failing, the rows behind them were never tried (and REST_PER_PASS, applied after the 30 were chosen, could leave
+# only 4 of the 30 tried). Now the pass keeps READ_STATE_FILE in the root: the last row tried (a cursor) and, per row
+# tried and not yet acknowledged, its failed tries with their times. The rows not tried yet come first, from the cursor
+# on (wrapping round), then the least recently tried; at most REST_PER_PASS rows without GraphQL inputs are chosen, so
+# every one of the 30 slots goes to a row that is prepared in this pass. A row that failed HOLD_TRIES times, or whose
+# first failed try is HOLD_SECONDS old, is held: one ALERT line (stderr, the caller's log), listed in UNRESOLVED_FILE
+# (rewritten each pass), and tried again at most once every HELD_RETRY_SECONDS. It is never dropped: it stays in the
+# store, claimed and retried, until it is acknowledged. An entry is forgotten only when no claim has returned its row
+# for FORGET_SECONDS (acknowledged elsewhere).
+# credit_stop (035 admission 'full'): these rows are unacknowledged PR-lane credits, so they count, with no time limit,
+# as before. That is kept on purpose: they are credits still owed, the cap is 5000 (in_use) and a held row is reported
+# (ALERT, UNRESOLVED_FILE); not counting them would need a store change and would hide unpaid credits from the cap.
+REST_PER_PASS = 4
+READ_STATE_FILE = 'credit-read-state.json'
+UNRESOLVED_FILE = 'credit-unresolved'
+HOLD_TRIES = 6
+HOLD_SECONDS = 24 * 3600
+HELD_RETRY_SECONDS = 3600
+FORGET_SECONDS = 48 * 3600
+
+
+def wall():
+    return time.time()
 
 
 def bulk_on():
@@ -331,7 +357,7 @@ def bounded(rows, inputs, used=None):
     for row in rows:
         number = str(row['pr']).encode('ascii')
         if number not in inputs:
-            if used[0] >= 4:
+            if used[0] >= REST_PER_PASS:
                 continue
             used[0] += 1
         work.append((row, inputs.get(number)))
@@ -351,18 +377,25 @@ class Pass:
             self.memo['disabled'] = self.carried
         self.reconnected = False
         self.settled = 0
+        self.now = wall()
+        self.state = read_state(root)
+        self.picked = set()      # the needs_read rows order() chose (round 6)
+        self.tried = []          # those whose chunk ran, in the pass's order
+        self.acked = set()
 
     def acknowledge(self, ids):
         """acknowledge(), reopening a lost psql session once in the pass (store() opens a new one on the next call)."""
         if not ids:
             return
         try:
-            self.settled += len(acknowledge(ids, self.token))
+            done = acknowledge(ids, self.token)
         except RuntimeError:
             if self.reconnected:
                 raise
             self.reconnected = True
-            self.settled += len(acknowledge(ids, self.token))
+            done = acknowledge(ids, self.token)
+        self.settled += len(done)
+        self.acked |= done
 
     def reserve_point(self):
         """When preparation ends: the deadline less the least a send needs and its acknowledgement (ACK_SECONDS). The
@@ -408,15 +441,34 @@ class Pass:
 
     def order(self):
         """Round 5: the claim in the order it is prepared: the rows that read nothing from GitHub first, across the whole
-        claim, then at most NO_SOURCE_PER_PASS of the others; each class keeps the claim's order (a stable sort). Before,
+        claim, then at most NO_SOURCE_PER_PASS of the others (round 6: chosen in turn, see REST_PER_PASS); the first class
+        keeps the claim's order (a stable sort). Before,
         rows were ordered only within each 30-row chunk: 30 unreadable rows (each held up to FALLBACK_SECONDS, then left
         unsent with no ledger line) at the head of the claim used the whole pass, and the healthy rows never started."""
         fast = [row for row in self.rows if not self.needs_read(row)]
         slow = [row for row in self.rows if self.needs_read(row)]
-        return fast + slow[:NO_SOURCE_PER_PASS]
+        # Round 6: which of the slow rows (see REST_PER_PASS): held rows only once every HELD_RETRY_SECONDS; the rows
+        # never tried first, then the least recently tried, each from the cursor on, wrapping round; and at most
+        # REST_PER_PASS rows without inputs, counted before the slots are filled (bounded() then drops none of them).
+        tries, cursor = self.state['rows'], self.state['last']
+        slow = [row for row in slow if not held(tries.get(str(row['id'])), self.now)
+                or self.now - tries[str(row['id'])]['last'] >= HELD_RETRY_SECONDS]
+        slow.sort(key=lambda row: ((tries.get(str(row['id'])) or {}).get('last', 0), row['id'] <= cursor, row['id']))
+        picked, rest = [], REST_PER_PASS - self.used[0]
+        for row in slow:
+            if len(picked) >= NO_SOURCE_PER_PASS:
+                break
+            if str(row['pr']).encode('ascii') not in self.inputs:
+                if rest <= 0:
+                    continue
+                rest -= 1
+            picked.append(row)
+        self.picked = {row['id'] for row in picked}
+        return fast + picked
 
     def chunk(self, part):
         work = bounded(part, self.inputs, self.used)
+        self.tried += [row['id'] for row, _ in work if row['id'] in self.picked]
         sources = [self.sources.get(str(row['pr']).encode('ascii')) for row, _ in work]
         cutoff = self.reserve_point()
         pool = ThreadPoolExecutor(max_workers=8)
@@ -467,7 +519,77 @@ class Pass:
             # written again, so it ends after MODE_SECONDS and a later pass asks the server (it may be on by then).
             if 'disabled' in self.memo and not (self.carried and self.memo['disabled']):
                 write_mode(self.root, self.memo['disabled'])
+            self.record()
         return self.settled
+
+    def record(self):
+        """Round 6: keep this pass's tries for the next passes (READ_STATE_FILE), raise the ALERT of a row that became
+        held and rewrite UNRESOLVED_FILE. Merged into the file as it is now, under a lock (two callers may run passes at
+        once, on different rows: skip locked); a failure here never fails the pass."""
+        try:
+            with open(self.root / f'{READ_STATE_FILE}.lock', 'a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                state = read_state(self.root)
+                rows = state['rows']
+                for row_id in self.acked:
+                    rows.pop(str(row_id), None)
+                for row in self.rows:
+                    if str(row['id']) in rows:
+                        rows[str(row['id'])]['seen'] = self.now
+                pr = {row['id']: row['pr'] for row in self.rows}
+                for row_id in self.tried:
+                    if row_id in self.acked:
+                        continue
+                    entry = rows.setdefault(str(row_id), {'pr': pr[row_id], 'tries': 0, 'first': self.now})
+                    entry.update(tries=entry['tries'] + 1, last=self.now, seen=self.now)
+                    if held(entry, self.now) and not entry.get('alerted'):
+                        entry['alerted'] = True
+                        print(f"ALERT writer credit {row_id} (PR {entry['pr']}): not credited after {entry['tries']} "
+                              f"tries over {(self.now - entry['first']) / 3600:.1f} h; held (retried at most once an "
+                              f"hour), listed in {UNRESOLVED_FILE}", file=sys.stderr, flush=True)
+                if self.tried:
+                    state['last'] = self.tried[-1]
+                for key in [key for key, entry in rows.items() if self.now - entry.get('seen', 0) > FORGET_SECONDS]:
+                    del rows[key]
+                write_whole(self.root / READ_STATE_FILE, json.dumps(state, sort_keys=True) + '\n')
+                stamp = lambda at: time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(at))   # noqa: E731
+                # one line per held row: id, PR, failed tries, first and last failed try (UTC)
+                lines = [f"{key} {entry['pr']} {entry['tries']} {stamp(entry['first'])} {stamp(entry['last'])}\n"
+                         for key, entry in sorted(rows.items(), key=lambda item: int(item[0])) if held(entry, self.now)]
+                write_whole(self.root / UNRESOLVED_FILE, ''.join(lines))
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+
+
+def held(entry, now):
+    """Round 6: whether a row's failed tries hold it (HOLD_TRIES tries, or HOLD_SECONDS since its first)."""
+    return entry is not None and (entry['tries'] >= HOLD_TRIES or now - entry['first'] >= HOLD_SECONDS)
+
+
+def read_state(root):
+    """READ_STATE_FILE: {'last': the cursor (an id), 'rows': {id: {pr, tries, first, last, seen[, alerted]}}}; an
+    unreadable or malformed file is an empty state (every row untried)."""
+    try:
+        state = json.loads((root / READ_STATE_FILE).read_text())
+        rows = state['rows']
+        if type(state['last']) is not int or not isinstance(rows, dict) or not all(
+                key.isdigit() and type(entry.get('tries')) is int and type(entry.get('pr')) is int
+                and all(isinstance(entry.get(name), (int, float)) for name in ('first', 'last', 'seen'))
+                for key, entry in rows.items()):
+            raise ValueError
+        return state
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {'last': 0, 'rows': {}}
+
+
+def write_whole(target, text):
+    part = target.with_name(f'{target.name}.{os.getpid()}')
+    try:
+        part.write_text(text)
+        os.replace(part, target)
+    finally:
+        if part.exists():
+            part.unlink()
 
 
 def read_mode(root):
