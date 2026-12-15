@@ -5,7 +5,8 @@
 # refused for good (exit 3): again with the App's installation token (OMA_APP_ID, OMA_APP_KEY: from the environment
 # only, never on a command line: GIT_CONFIG_* clears the checkout's header and sets the App's). Run twice by
 # .github/workflows/land-audit.yml's record job: first, before anything else, for the stop pending in the state; then
-# for a MISMATCH found this run. Exit: tools/land_audit.py stop's (0: on main, or written before). work/stop-commit:
+# for a MISMATCH found this run. Exit: tools/land_audit.py stop's (0: on main, or written before; 4: the pending record
+# is damaged, nothing written; 5: the switch on main is not on, nothing written). work/stop-commit:
 # the stop's commit; work/stop-earlier: written before and removed since. The pending record gets the commit about to
 # be pushed (stop_commit) before the push.
 set -uo pipefail
@@ -13,7 +14,8 @@ P=$1 W=$2
 here=$(cd "$(dirname "$0")" && pwd)
 repo=${GITHUB_WORKSPACE:-.}
 mkdir -p "$W"
-python3 -I "$here/land_audit.py" stop-text --mismatch "$P" --run-url "${RUN_URL:-}" > "$W/stop.txt" || exit 1
+# (a damaged pending record: stop-text refuses it (exit 4): no stop is ever written from it)
+python3 -I "$here/land_audit.py" stop-text --mismatch "$P" --run-url "${RUN_URL:-}" > "$W/stop.txt" || exit
 rc=0; python3 -I "$here/land_audit.py" stop --repo "$repo" --text "$W/stop.txt" --work "$W" --pending "$P" || rc=$?
 if [ "$rc" = 3 ] && [ -n "${OMA_APP_ID:-}" ] && [ -n "${OMA_APP_KEY:-}" ] && [ -n "${REPO:-}" ]; then
   # (the job's token refused for a reason other than a race: the App's installation token)

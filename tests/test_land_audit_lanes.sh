@@ -354,4 +354,33 @@ print("\n".join(bad), file=sys.stderr)
 sys.exit(1 if bad else 0)
 PY
 
+# 18. (round 5) The dedicated writer's hold mark (tools/writer_publish.py land_hold_mark: done/landhold.<pr>.<head> in the
+# merger's root) is durable as tools/verdict_one.sh's is (tools/merger_loop.sh touches the same file): state_save carries
+# done/ on merger-state (done.list) and a new runner's state_load puts it back
+(
+  sed -n '/^state_save() {/,/^LAST_STATE=0/p' "$here/tools/merger_loop.sh" > "$fx/state18.sh"
+  source "$fx/state18.sh"
+  iso() { date -u -d "@$1" +%FT%TZ; }
+  git init -q --bare "$fx/remote18"
+  runner18() {
+    export ROOT="$fx/r18-$1" ORDER_ROWS="$fx/r18-$1/review-rows" CREDIT_RETRY_FILE="$fx/r18-$1/credit_retry.txt"
+    mkdir -p "$ROOT/base/tools" "$ROOT/remerge" "$ROOT/done" "$ORDER_ROWS"
+    git -C "$ROOT/base" init -q; git -C "$ROOT/base" remote add origin "file://$fx/remote18"
+    cp "$here/tools/credit_retries.py" "$here/tools/merger_turn.py" "$ROOT/base/tools/"
+    touch "$ROOT/queue.tsv" "$ROOT/vlog.txt" "$ROOT/merger_out.txt" "$CREDIT_RETRY_FILE"
+  }
+  END=$(( $(date +%s) + 600 ))
+  h18=$(printf 'c%.0s' {1..40})
+  runner18 first
+  PYTHONPATH="$here/tools" python3 -c 'import sys
+from pathlib import Path
+import writer_publish as w
+w.land_hold_mark(Path(sys.argv[1]), dict(pr=71, head=sys.argv[2]))' "$ROOT" "$h18" || exit 1
+  [[ -e $ROOT/done/landhold.71.$h18 ]] || { echo "the writer wrote no mark"; exit 1; }
+  state_save > /dev/null || exit 1
+  runner18 next
+  state_load > /dev/null || exit 1
+  [[ -e $ROOT/done/landhold.71.$h18 ]] || { echo "the mark did not cross the handover"; exit 1; }
+) || fail "18: the dedicated writer's hold mark is not durable across runners"
+
 if (( FAILS == 0 )); then echo "land audit lanes: all checks passed"; else echo "land audit lanes: $FAILS FAILED"; exit 1; fi

@@ -33,10 +33,12 @@ Two lanes land a file without the stock check:
           commit, stop below) on main, the run red meanwhile; every outcome in log.tsv, each MISMATCH in mismatch.tsv.
 Every row of every state file is checked against its schema (queue_row_ok, remote_row_ok, prs_row_ok, stop_pending_ok):
 one that is not is damage, FATAL as a damaged cursor is. A rejection of a file whose landing names no main for the
-server's check is "prereq-unknown" until checked at the prerequisites of the landing's parents (audit). The stop
-pending from an earlier run is written by the workflow first, from the state branch (tools/land_audit_stop.sh); one
-written before and removed since by an operator is never added again (stop). The alert: one comment a run at most, on
-one issue, an item said again only after 6 hours (alert).
+server's check (unknown provenance) is never a stop: "prereq-unknown", unresolved and alerted (audit). The stop
+pending from an earlier run is written by the workflow first, from the state branch (tools/land_audit_stop.sh), only
+from a valid record and only while the switch on main is on; one written before (the bot's own stop commit on main's
+first-parent line) and removed since by an operator is never added again (stop). The alert: one comment a run at most,
+on one issue (the bot's, or an admin's or maintainer's), an item said again only after 6 hours, kept until posted
+(alert).
 Subcommands: plan, audit, record, stop (the commit of the stop), stop-text, save-state, census-fetch, mode, fetch-main,
 alert, alert-key.
 """
@@ -60,12 +62,15 @@ BOT_EMAIL = '41898282+github-actions[bot]@users.noreply.github.com'
 WEBFLOW_EMAIL = 'noreply@github.com'   # the committer of a merge-API squash (tools/verdict_one.sh's fallback)
 ERROR_LINE = re.compile(r'(^|:)[0-9]+:[0-9]+: error', re.M)   # a compiler error in check.sh's log (its own scan)
 STOP_FILE = '.github/land-audit-stop'
+SWITCH_FILE = '.github/land-audit'
 KEEP_S = 72 * 3600          # remote accepts and pull request landings kept this long (the census holds 3 hours)
 SCAN_MAX = 20000            # main commits read in one plan at most (the rest: the next run)
 TRIES = 2                   # a timeout, a kill, a fault: tried once more, then reported (unresolved)
 UNRESOLVED_RETRY_S = 6 * 3600   # an unresolved file (never dropped) is checked again this often, until the stock check gives its word
-LEAN_LOG_MAX = 16 << 20   # the lake wrapper's copy of Lean's messages: its first 16 MB only
-CARRY = ('log.tsv', 'mismatch.tsv', 'census-seen.json', 'stop-pending.json', 'stop-done.json')   # kept from run to run as they are
+LEAN_LOG_MAX = 16 << 20   # the lake wrapper's copy of Lean's messages: its first 16 MB,
+LEAN_TAIL_MAX = 4 << 20   # and the last 4 MB of the rest (<copy>.tail)
+CARRY = ('log.tsv', 'mismatch.tsv', 'census-seen.json', 'stop-pending.json', 'stop-done.json', 'alert-unsent.md')   # kept from run to run as they are
+FETCH_OVER = "main's history could not be fetched in full within"   # (fetch-main's budget spent: plan is FATAL)
 BORN_TAG = 'refs/tags/land-audit-state-born'   # pushed with the first state: a state branch gone while it is there is lost
 
 
@@ -288,6 +293,9 @@ def plan(args):
         return 0
 
     notes = []
+    if fetch_problem.startswith(FETCH_OVER):
+        # (main read only in part: nothing scanned, the state kept, red and alerted; the next run fetches again)
+        return fatal("main's commits could not be read in full: nothing scanned")
     cursor = read_text(state / 'cursor').strip()
     # (the queue files of a state that is there (--state-present) are read strictly: a damaged line or a missing
     # queue.jsonl is red, as a damaged cursor is, never a queue silently shorter. Resumed only from a start_at, whose
@@ -299,8 +307,17 @@ def plan(args):
     prs, bad_p = state_jsonl(state / 'prs.jsonl', False, prs_row_ok)
     bad_s = None
     if (state / 'stop-pending.json').exists() and not stop_pending_ok(read_text(state / 'stop-pending.json')):
-        # (the record job tries a pending stop first, whatever it says (stop-text); the scan stops all the same)
-        bad_s = 'stop-pending.json is not a MISMATCH record'
+        # (no stop is ever written from it (stop-text, stop: refused, the run red). Repaired by a dispatch with
+        # start_at or reset_pending: the damaged record dropped (pending-dropped tells the record job), nothing else
+        # changed. The MISMATCH it was about is in mismatch.tsv: an operator writes the stop by hand if still owed)
+        if start_at or args.reset_pending:
+            (out / 'stop-pending.json').unlink(missing_ok=True)
+            (out / 'pending-dropped').write_text('1\n')
+            notes.append('stop-pending.json was damaged (not a MISMATCH record): dropped'
+                         + (' (reset_pending)' if args.reset_pending else f' (start_at {start_at[:12]})'))
+        else:
+            bad_s = ('stop-pending.json is not a MISMATCH record (no stop is written from it; dispatch with start_at '
+                     'or reset_pending)')
     damaged = '; '.join(x for x in (bad_q, bad_r, bad_p, bad_s) if x)
     # The last cursor known: the state's own; else the last good one of the state branch's recent history (the workflow
     # reads it: --last-cursor). A start_at newer than it would skip the landings between them: refused, unless forced.
@@ -565,12 +582,12 @@ def blobs_at(repo, commit, paths):
     return found
 
 
-def prereq_changed(ws, item, commit, path, wanted, env=None):
+def prereq_changed(ws, item, commit, path, wanted):
     """The prerequisites (statement, reductions, proposal) of path changed on main between the main the checking server
-    checked it on (item env, or env when given) and its landing commit: a list of them; [] none; None unknown (no env
-    commit, or the landing commit's own; raises when it cannot be read). A prerequisite the landing commit itself brings
-    (a [site] claim's own statement, which the server checked with it) is not counted."""
-    env = (item.get('env') or '') if env is None else env
+    checked it on (item env) and its landing commit: a list of them; [] none; None unknown (no env commit, or the
+    landing commit's own; raises when it cannot be read). A prerequisite the landing commit itself brings (a [site]
+    claim's own statement, which the server checked with it) is not counted."""
+    env = item.get('env') or ''
     if not OID.fullmatch(env) or env == commit:
         return None
     f = subprocess.run(['git', '-C', str(ws), 'fetch', '-q', '--no-tags', '--filter=blob:none', '--depth', '1',
@@ -596,28 +613,31 @@ for d in "${dirs[@]}"; do
 done
 [[ -n $real ]] || { echo "lake: command not found" >&2; exit 127; }
 if [[ ${1:-} == env && ${2:-} == lean && -n ${LAND_AUDIT_LEAN_LOG:-} ]]; then
-  # (the copy: its first LEAN_LOG_MAX bytes only; the rest still read through, so check.sh gets every byte)
-  exec "$real" "$@" > >(exec tee >(exec > /dev/null; head -c @MAX@ >> "$LAND_AUDIT_LEAN_LOG"; exec cat))
+  # (the copy: its first LEAN_LOG_MAX bytes, then the last LEAN_TAIL_MAX bytes of the rest in <copy>.tail (tail keeps
+  # a rolling buffer, so nothing more is held); every byte still read through, so check.sh gets them all. The copy
+  # writes nothing to its stdout but keeps it open: check.sh's $(...) ends only once the tail is written)
+  exec "$real" "$@" > >(exec tee >(head -c @MAX@ >> "$LAND_AUDIT_LEAN_LOG"; exec tail -c @TAIL@ > "$LAND_AUDIT_LEAN_LOG.tail"))
 fi
 exec "$real" "$@"
-""".replace('@MAX@', str(LEAN_LOG_MAX))
+""".replace('@MAX@', str(LEAN_LOG_MAX)).replace('@TAIL@', str(LEAN_TAIL_MAX))
 
 
-def lean_error_count(path, limit=LEAN_LOG_MAX):
+def lean_error_count(path, limit=LEAN_LOG_MAX, tail_limit=LEAN_TAIL_MAX):
     """Whether Lean gave an error message, in a copy of `lake env lean --json`'s output (one JSON object a line): 1 at
-    the first error (reading stops there), 0 none in its first `limit` bytes (no more is read: the wrapper writes no
-    more), None: no copy."""
-    try:
-        f = open(path, 'rb')
-    except OSError:
-        return None
-    seen = 0
-    with f:
+    the first error (reading stops there), 0 none, None: no copy. The copy's first `limit` bytes are read; when they
+    are all there (the wrapper's cap reached) and hold no error, the last part of the stream too (<copy>.tail, at most
+    `tail_limit` bytes, its first line cut and skipped) before "no error" is said."""
+
+    def scan(f, limit, skip_first=False):
+        seen = 0
         while seen < limit:
             raw = f.readline(limit - seen)
             if not raw:
                 break
             seen += len(raw)
+            if skip_first:
+                skip_first = False
+                continue
             if b'"error"' not in raw:
                 continue
             try:
@@ -625,8 +645,22 @@ def lean_error_count(path, limit=LEAN_LOG_MAX):
             except ValueError:
                 continue
             if isinstance(m, dict) and m.get('severity') == 'error':
-                return 1
-    return 0
+                return 1, seen
+        return 0, seen
+
+    try:
+        f = open(path, 'rb')
+    except OSError:
+        return None
+    with f:
+        found, seen = scan(f, limit)
+    if found or seen < limit:
+        return found
+    tail = Path(str(path) + '.tail')
+    if not tail.is_file() or tail.is_symlink():
+        return 0
+    with tail.open('rb') as f:
+        return scan(f, tail_limit, skip_first=True)[0]
 
 
 def run_check(args, ws, work, tag, path, deadline):
@@ -768,33 +802,13 @@ def audit(args):
                        reason=str(verdict.get('reason') or '')[:300] if isinstance(verdict, dict) else 'no verdict')
             if cls != 'accepted':
                 out['tail'] = tail   # (what the check printed: said with the alert of a fault or a timeout)
-            if cls == 'rejected' and not OID.fullmatch(item.get('env') or ''):
-                # (no main named for the server's check: the dedicated writer's row whose verdict file was not on its
-                # runner, a census accept with no env_commit. The rejection is "prereq-unknown" until it is checked at
-                # the prerequisites of the landing commit's own parents (the main it landed on; the pull request's head,
-                # the nearest record of what the server saw): rejected at every parent whose prerequisites differ from
-                # the landing's (none differ: the landing's own rejection is theirs) is a MISMATCH; accepted at one of
-                # them, "prereq-unknown" (unresolved, alerted, never a stop); a fault or a timeout there, that class)
-                parents = git(ws, 'rev-list', '--no-walk', '--parents', '-n', '1', commit).split()[1:]
-                for env in parents:
-                    changed = prereq_changed(ws, item, commit, path, wanted, env)
-                    if not changed:
-                        continue
-                    rc2, verdict2, tail2, cls2 = recheck_at(args, ws, work, f'{n}-p{parents.index(env)}', path, deadline,
-                                                            env, changed, written)
-                    what = (f"at the prerequisites of its parent {env[:12]} (no main named for the server's check; "
-                            f"changed: {', '.join(changed)[:200]})")
-                    if cls2 == 'rejected':
-                        out['reason'] = f"rejected at the landing's prerequisites and {what}: {out['reason']}"
-                        continue
-                    if cls2 == 'accepted':
-                        cls = 'prereq-unknown'
-                        out['reason'] = f"rejected at the landing's prerequisites, accepted {what}: {out['reason']}"
-                    else:
-                        cls = cls2
-                        out.update(rc=rc2, tail=tail2, reason=f"rejected at the landing's prerequisites; {cls2} {what}: "
-                                   + (str(verdict2.get('reason') or '')[:200] if isinstance(verdict2, dict) else 'no verdict'))
-                    break
+            if cls == 'rejected' and item['source'] == 'batch-remote' and not OID.fullmatch(item.get('env') or ''):
+                # (a [batch] landing that names no main for the server's check: the dedicated writer's row whose verdict
+                # file was not on its runner, a census accept with no env_commit. What the server saw is not known, so
+                # its rejection is never a stop: "prereq-unknown", unresolved and alerted, for an operator. A [site]
+                # line always names its main (tools/site_batch.sh writes none without one))
+                cls = 'prereq-unknown'
+                out['reason'] = f"rejected at the landing's prerequisites, no main named for the server's check: {out['reason']}"
             elif cls == 'rejected':
                 changed = prereq_changed(ws, item, commit, path, wanted)
                 if changed:
@@ -898,8 +912,8 @@ def record(args):
         elif cls == 'skip':
             pass
         elif cls in ('prereq-changed', 'prereq-unknown'):
-            # (rejected at the landing's prerequisites, accepted at those the checking server checked it with (or, no
-            # main named for its check, at those of a parent of the landing): kept on the unresolved list for an
+            # (rejected at the landing's prerequisites, accepted at those the checking server checked it with (or no
+            # main named for its check: what the server saw is not known): kept on the unresolved list for an
             # operator, alerted, never planned again and never a stop)
             row['cls'] = f'unresolved-{cls}'
             item.update(unresolved=cls, parked=True)
@@ -960,8 +974,8 @@ def record(args):
                 'retry-fault': 'the stock check could not give its word (a fault; tried again next run)',
                 'unresolved-prereq-changed': 'rejected at its landing\'s prerequisites, accepted at those the checking '
                                              'server checked it with (a prerequisite changed since)',
-                'unresolved-prereq-unknown': 'rejected at its landing\'s prerequisites, accepted at those of a parent '
-                                             'of the landing (no main named for the server\'s check: prereq-unknown)'}[r['cls']]
+                'unresolved-prereq-unknown': 'rejected by the stock check, but its landing names no main for the '
+                                             'server\'s check (what the server saw is not known: prereq-unknown)'}[r['cls']]
         after = ('Kept on the unresolved list for an operator; not a stop.'
                  if r['cls'] in ('unresolved-prereq-changed', 'unresolved-prereq-unknown') else
                  'Not a stop; tried again next run.' if r['cls'] == 'retry-fault' else
@@ -1002,8 +1016,7 @@ def record(args):
 
 
 def stop_text(row, run_url):
-    """The stop's text. A pending record that cannot be read whole still gives a stop (its fields as '?'): a stop
-    owed is never held back by damage."""
+    """The stop's text, for a valid MISMATCH record (stop-text refuses a damaged one: no stop from it)."""
     row = row if isinstance(row, dict) else {}
     g = lambda k: str(row.get(k) or '?').split()[0] if str(row.get(k) or '').split() else '?'
     return (f"stop {int(time.time())} {g('commit')} {g('path')} {g('source')}\n"
@@ -1039,9 +1052,14 @@ def stop_key(text):
 
 def stop_in_history(repo, key, pending):
     """A stop for this MISMATCH already written on main, whether or not it is still there (an operator may have
-    removed it since: never added again): its commit, '' none, None when main's history could not be read. Found by
-    the stop commit recorded in the pending record (stop_commit) or by its trailer (Land-audit-stop: <key>), in main's
-    commits since a week before the MISMATCH (commits only: no trees, no blobs)."""
+    removed it since: never added again): its commit, '' none, None when main's history could not be read. Only a
+    commit of main's first-parent line since a week before the MISMATCH, authored and committed by the audit's bot
+    (BOT_EMAIL), whose message has the line "Land-audit-stop: <key>" exactly, and which itself added
+    .github/land-audit-stop (its diff with its first parent) counts: a pull request's commit, a squash written by
+    someone else, a line that only starts so, or a commit that does not add the stop never makes a MISMATCH look
+    handled. No key (no MISMATCH named): none."""
+    if not key:
+        return ''
     t = pending.get('t') if isinstance(pending, dict) else None
     since = max(int(t) - 7 * 86400 if type(t) is int else 0, 1000000000)
     stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(since))
@@ -1061,13 +1079,23 @@ def stop_in_history(repo, key, pending):
             break
     else:
         return None
-    sha = pending.get('stop_commit') if isinstance(pending, dict) else None
-    if isinstance(sha, str) and OID.fullmatch(sha) and is_ancestor(repo, sha, ref):
-        return sha
-    if key:
-        found = git(repo, 'log', '--format=%H', '--fixed-strings', f'--grep=Land-audit-stop: {key}', ref).split()
-        if found:
-            return found[0]
+    trailer = f'Land-audit-stop: {key}'
+    try:
+        raw = git(repo, 'log', '--first-parent', '--format=%H%x00%ae%x00%ce%x00%B%x1e', '--fixed-strings',
+                  f'--grep={trailer}', ref)
+        for rec in raw.split('\x1e'):
+            rec = rec.lstrip('\n')
+            if not rec:
+                continue
+            sha, author, committer, body = rec.split('\x00', 3)
+            if author != BOT_EMAIL or committer != BOT_EMAIL or trailer not in body.split('\n'):
+                continue
+            added = git(repo, 'diff-tree', '--no-commit-id', '-r', '--no-renames', '--name-status', f'{sha}^1', sha, '--',
+                        STOP_FILE, check=False)
+            if added.split() == ['A', STOP_FILE]:
+                return sha
+    except (RuntimeError, ValueError, subprocess.SubprocessError):
+        return None
     return ''
 
 
@@ -1075,13 +1103,14 @@ def stop(args):
     """One commit on main adding .github/land-audit-stop (the text from args.text), on main as fetched now, pushed
     without force. A race (main moved) is tried again at once on the new main; a failure that may pass (a fetch or a
     push that failed or timed out, a 5xx, a dropped connection) after a growing pause; args.tries tries in all.
-    Already on main: nothing done. Written on main before (its commit recorded in args.pending, stop_commit, or its
-    trailer "Land-audit-stop: <commit> <path>" in main's history) and no longer there: an operator removed it; never
-    added again (work/stop-earlier). The commit about to be pushed is recorded in args.pending first (stop_commit), so a
-    stop pushed but not marked done is known by its commit too. The push's credentials come from git's configuration
-    (the environment), never from an argument. 0: on main (or written before); 3: refused for good (a protected branch,
-    a rule, the token: the caller may try another token); 1: not written this run (the caller keeps it pending and the
-    run is red)."""
+    Already on main: nothing done. The switch (.github/land-audit) read on that main right before: not "on", nothing
+    written (5). Written on main before (stop_in_history: the bot's own commit on main's first-parent line that added
+    it, with its trailer "Land-audit-stop: <commit> <path>") and no longer there: an operator removed it; never added
+    again (work/stop-earlier). The commit about to be pushed is recorded in args.pending first (stop_commit). The
+    push's credentials come from git's configuration (the environment), never from an argument. 0: on main (or written
+    before); 3: refused for good (a protected branch, a rule, the token: the caller may try another token); 5: the
+    switch is not on (kept pending, not written); 1: not written this run (the caller keeps it pending and the run is
+    red). The caller (tools/land_audit_stop.sh) never runs it for a pending record that is not valid."""
     repo = args.repo
     text = Path(args.text).read_bytes()
     blob = git(repo, 'hash-object', '-w', '--stdin', data=text).strip()
@@ -1091,6 +1120,10 @@ def stop(args):
     except ValueError:
         pending = {}
     pending = pending if isinstance(pending, dict) else {}
+    if (args.pending and not stop_pending_ok(read_text(args.pending))) or not key:
+        # (a damaged record names no MISMATCH: never a stop from it; red until an operator repairs the state)
+        print('stop: the pending record is not a valid MISMATCH record: no stop written from it', file=sys.stderr)
+        return 4
     for attempt in range(1, args.tries + 1):
         try:
             f = subprocess.run(['git', '-C', repo, 'fetch', '-q', '--no-tags', '--filter=blob:none', '--depth', '1',
@@ -1105,6 +1138,17 @@ def stop(args):
         if git(repo, 'ls-tree', main, '--', STOP_FILE).strip():
             print(f'stop: already on main ({main[:12]})')
             return 0
+        # (the switch as it is on main now, right before the stop is written: only "on" writes it)
+        try:
+            word = mode_of(git(repo, 'cat-file', 'blob', f'{main}:{SWITCH_FILE}')) \
+                if git(repo, 'ls-tree', main, '--', SWITCH_FILE).strip() else 'off'
+        except (RuntimeError, subprocess.SubprocessError):
+            print(f'stop: the switch on main could not be read (try {attempt})', file=sys.stderr)
+            time.sleep(backoff(attempt))
+            continue
+        if word != 'on':
+            print(f'stop: the switch on main ({main[:12]}) is {word}, not on: not written (kept pending)')
+            return 5
         earlier = stop_in_history(repo, key, pending)
         if earlier is None:
             print(f"stop: main's history could not be read (try {attempt})", file=sys.stderr)
@@ -1301,44 +1345,65 @@ def census_fetch(args):
 def fetch_main(args):
     """main's commits (no trees, no blobs: --filter=tree:0) into args.repo, deep enough to reach every commit of
     args.want (the cursor, the last cursor, start_at): first args.depth, then deepened (each step four times the last)
-    until they are all there or the whole history is (no depth limit: a backlog of any age is read). One still missing
-    then is not on main: said in args.problem (plan names it with its FATAL: nothing skipped). 0: fetched; 1: a fetch
-    failed (the run is red)."""
+    until they are all there or main's whole history is, within args.budget seconds in all. Completeness is main's own:
+    the wanted commits looked for in main's history only, and "whole" only when no shallow boundary is a commit of main
+    (another ref of the repository, the state branch fetched shallow, never counts). One still missing then is not on
+    main; the budget spent first: main's history could not be read in full. Either is said in args.problem (plan names
+    it with its FATAL: nothing skipped). 0: fetched (complete, or the problem said); 1: a fetch failed (the run is red)."""
     want = [c for c in args.want if OID.fullmatch(c or '')]
+    end = time.time() + args.budget
 
     def fetch(*extra):
+        left = end - time.time()
+        if left <= 0:
+            return None
         try:
             r = subprocess.run(['git', '-C', args.repo, 'fetch', '-q', '--no-tags', '--filter=tree:0', *extra, args.url,
-                                '+refs/heads/main:refs/heads/main'], capture_output=True, text=True, timeout=args.timeout)
+                                '+refs/heads/main:refs/heads/main'], capture_output=True, text=True,
+                               timeout=max(1, min(args.timeout, left)))
         except subprocess.TimeoutExpired:
             print(f"fetch-main: timed out ({' '.join(extra)})", file=sys.stderr)
-            return False
+            return None if time.time() >= end - 1 else False
         if r.returncode:
             print(f"fetch-main: {' '.join(extra)}: {r.stderr.strip()[-300:]}", file=sys.stderr)
         return r.returncode == 0
 
-    def missing():
-        # (main's history as fetched, commits only: never cat-file on a commit id, which a partial clone would fetch
-        # by itself, unconnected, and take as reached)
-        have = set(git(args.repo, 'rev-list', 'refs/heads/main').split())
-        return [c for c in want if c not in have]
+    def main_commits():
+        return set(git(args.repo, 'rev-list', 'refs/heads/main').split())
 
-    if not fetch('--depth', str(args.depth)):
+    def main_shallow(have):
+        # (main's own boundary: a shallow commit that is one of main's; the state branch's boundary is not main's)
+        shallow = Path(args.repo, git(args.repo, 'rev-parse', '--git-path', 'shallow').strip())
+        return any(c in have for c in read_text(shallow).split())
+
+    def said(text):
+        Path(args.problem).write_text(text + '\n')
+        print(f'::error title=Land audit::FATAL: {text}')
+        return 0
+
+    over = f'{FETCH_OVER} the {args.budget} s budget (nothing scanned; tried again next run)'
+    ok = fetch('--depth', str(args.depth))
+    if ok is None:
+        return said(over)
+    if not ok:
         return 1
     step = args.depth
-    while missing() and git(args.repo, 'rev-parse', '--is-shallow-repository').strip() == 'true':
+    have = main_commits()
+    while [c for c in want if c not in have] and main_shallow(have):
         step *= 4
-        if not fetch('--deepen', str(step)):
+        ok = fetch('--deepen', str(step))
+        if ok is None:
+            left = [c for c in want if c not in main_commits()]
+            return said(f"{over}: {', '.join(c[:12] for c in left)} not reached")
+        if not ok:
             return 1
-    left = missing()
-    shallow = git(args.repo, 'rev-parse', '--is-shallow-repository').strip() == 'true'
-    print(f"fetch-main: main's commits read{' (shallow)' if shallow else ' (whole history)'}; "
+        have = main_commits()
+    left = [c for c in want if c not in have]
+    print(f"fetch-main: main's commits read{' (shallow)' if main_shallow(have) else ' (whole history)'}; "
           f"{len(want) - len(left)}/{len(want)} wanted commits reached")
     if left:
-        text = (f"{', '.join(c[:12] for c in left)} not reached in main's whole history (not on main: rewritten, or "
-                'never on it)')
-        Path(args.problem).write_text(text + '\n')
-        print(f'::error title=Land audit::{text}')
+        return said(f"{', '.join(c[:12] for c in left)} not reached in main's whole history (not on main: rewritten, "
+                    'or never on it)')
     return 0
 
 
@@ -1350,7 +1415,8 @@ ALERT_KEY = re.compile(r'<!-- la-key:([0-9a-f]{16}) -->')
 def alert_gate(body, said):
     """body without what was said already: a section (from a line that starts with "**" to the next) whose first
     line carries a key (alert_key) goes whole or not at all; in a section without one, each keyed line said already
-    goes, and the section with it when every keyed line of it went. said: the keys of the recent comments."""
+    goes, and the section with it when every keyed line of it went. said: the keys of the recent comments. A key seen
+    earlier in the same body (an unsent alert carried behind this run's: alert) goes too."""
     sections, cur = [], []
     for line in body.splitlines():
         if line.startswith('**') and cur:
@@ -1359,30 +1425,48 @@ def alert_gate(body, said):
         cur.append(line)
     if cur:
         sections.append(cur)
-    kept = []
+    kept, said = [], set(said)
     for sec in sections:
         head = ALERT_KEY.search(sec[0])
         if head:
             if head.group(1) not in said:
                 kept.append(sec)
+                said.update(ALERT_KEY.findall('\n'.join(sec)))
             continue
         keyed = [ln for ln in sec if ALERT_KEY.search(ln)]
         gone = [ln for ln in keyed if ALERT_KEY.search(ln).group(1) in said]
         if keyed and len(gone) == len(keyed):
             continue
+        said.update(ALERT_KEY.findall('\n'.join(ln for ln in sec if ln not in gone)))
         kept.append([ln for ln in sec if ln not in gone])
     return '\n'.join('\n'.join(sec).strip('\n') + '\n' for sec in kept).strip('\n')
 
 
+TRUSTED_ROLES = ('admin', 'maintain')
+
+
 def alert(args):
     """The alert of a run, posted as at most one comment: on the issue LAND_AUDIT_ISSUE names (args.issue), else on the
-    open issue titled ALERT_TITLE that the workflow's bot opened (the oldest), which is opened only when there is none
-    (never an issue a run). What a comment of the bot on that issue said in the last UNRESOLVED_RETRY_S (its keys,
-    alert_key) is not said again: the same unresolved item at most once every 6 hours. A read that fails says it all
-    (fail open); an issue list that cannot be read opens nothing (a warning; the run's summary has the alert)."""
-    body = read_text(args.body).strip()
+    oldest open issue titled ALERT_TITLE opened by the workflow's bot (args.bot_login: github-actions[bot], or the
+    App's bot) or by a user whose role here is admin or maintain; an issue of that title opened by anyone else is never
+    used (a title alone is no proof). One is opened only when there is none (never an issue a run). What a comment of
+    the bot on that issue said in the last UNRESOLVED_RETRY_S (its keys, alert_key) is not said again: the same
+    unresolved item at most once every 6 hours. A read that fails says it all (fail open); an issue list that cannot be
+    read opens nothing (a warning). What could not be posted (args.unsent, kept in the state) is said again with the
+    next run's alert until it is posted."""
+    unsent = read_text(args.unsent).strip() if args.unsent else ''
+    body = '\n\n'.join(x for x in (read_text(args.body).strip(), unsent) if x)
+
+    def keep(text):
+        if args.unsent:
+            if text:
+                Path(args.unsent).write_text(text[:30000] + '\n')   # (the newest first; a comment holds 65,536)
+            else:
+                Path(args.unsent).unlink(missing_ok=True)
+
     if not body:
         print('alert: nothing to say')
+        keep('')
         return 0
     gh = args.gh.split()
     now = int(args.now or time.time())
@@ -1394,29 +1478,44 @@ def alert(args):
             return None
         return r if r.returncode == 0 else None
 
+    def failed(why):
+        # (nothing posted: kept for the next run, its keys unsaid, so the gate lets it through then)
+        print(f"::warning title=Land audit::{why}: no comment posted (kept, said with the next run's alert)")
+        keep(alert_gate(body, set()))
+        return 0
+
+    bots = set(args.bot_login or ['github-actions[bot]'])
     issue = args.issue if re.fullmatch(r'[1-9][0-9]{0,9}', args.issue or '') else ''
     if not issue:
         r = call('api', '--paginate', f'repos/{args.repo_name}/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100',
-                 '--jq', f'.[] | select(.title == "{ALERT_TITLE}" and (.pull_request | not)) | .number')
+                 '--jq', f'.[] | select(.title == "{ALERT_TITLE}" and (.pull_request | not)) | "\\(.number) \\(.user.login)"')
         if r is None:
-            print("::warning title=Land audit::the alerts issue could not be looked up: no comment posted (the run's "
-                  'summary has the alert)')
-            return 0
-        nums = sorted(int(x) for x in r.stdout.split() if x.isdigit())
+            return failed('the alerts issue could not be looked up')
+        found = [ln.split() for ln in r.stdout.splitlines()]
+        nums = sorted(int(f[0]) for f in found if len(f) == 2 and f[0].isdigit() and f[1] in bots)
         if not nums:
-            # (none by the bot's login: the search by its exact title too, whoever opened it, before one is opened)
+            # (none listed as the bot's: the search by its exact title, each one kept only when its author is the
+            # bot or an admin or maintainer of the repository; a title alone is no proof)
             r = call('api', 'search/issues', '-X', 'GET', '-f', f'q=repo:{args.repo_name} is:issue is:open in:title "{ALERT_TITLE}"',
-                     '--jq', f'.items[] | select(.title == "{ALERT_TITLE}") | .number')
+                     '--jq', f'.items[] | select(.title == "{ALERT_TITLE}") | "\\(.number) \\(.user.login)"')
             if r is None:
-                print("::warning title=Land audit::the alerts issue could not be looked up: no comment posted (the "
-                      "run's summary has the alert)")
-                return 0
-            nums = sorted(int(x) for x in r.stdout.split() if x.isdigit())
+                return failed('the alerts issue could not be looked up')
+            for f in sorted((ln.split() for ln in r.stdout.splitlines()), key=lambda f: int(f[0]) if f and f[0].isdigit() else 0):
+                if len(f) != 2 or not f[0].isdigit() or not re.fullmatch(r'[A-Za-z0-9-]{1,39}(\[bot\])?', f[1]):
+                    continue
+                if f[1] in bots:
+                    nums.append(int(f[0]))
+                    break
+                q = call('api', f'repos/{args.repo_name}/collaborators/{f[1]}/permission', '--jq', '.role_name')
+                if q is not None and q.stdout.strip() in TRUSTED_ROLES:
+                    nums.append(int(f[0]))
+                    break
+                print(f'alert: #{f[0]} has the title but was opened by {f[1]} (not the bot, an admin or a maintainer): not used')
         issue = str(nums[0]) if nums else ''
     said = set()
     if issue:
         since = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now - UNRESOLVED_RETRY_S))
-        bot = '.user.login == "github-actions[bot]"'
+        bot = '(' + ' or '.join(f'.user.login == "{b}"' for b in sorted(bots)) + ')'
         for cmd in ([f'repos/{args.repo_name}/issues/{issue}/comments?since={since}&per_page=100', '--paginate',
                      '--jq', f'.[] | select({bot} and .created_at >= "{since}") | .body'],
                     [f'repos/{args.repo_name}/issues/{issue}', '--jq', f'select({bot} and .created_at >= "{since}") | .body']):
@@ -1426,15 +1525,20 @@ def alert(args):
     text = alert_gate(body, said)
     if not text:
         print(f'alert: nothing new (all said on #{issue} in the last {UNRESOLVED_RETRY_S // 3600} h)')
+        keep('')
         return 0
-    text += f'\n\nRun: {args.run_url}\n' if args.run_url else '\n'
-    Path(args.body + '.posted').write_text(text)
+    posted = text + (f'\n\nRun: {args.run_url}\n' if args.run_url else '\n')
+    Path(args.body + '.posted').write_text(posted)
     if issue:
         ok = call('issue', 'comment', issue, '--repo', args.repo_name, '--body-file', args.body + '.posted')
-        print(f'alert: commented on #{issue}' if ok else '::warning title=Land audit::the alert comment could not be posted')
+        what = f'commented on #{issue}'
     else:
         ok = call('issue', 'create', '--repo', args.repo_name, '--title', ALERT_TITLE, '--body-file', args.body + '.posted')
-        print('alert: the alerts issue opened' if ok else '::warning title=Land audit::the alerts issue could not be opened')
+        what = 'the alerts issue opened'
+    if not ok:
+        return failed('the alert could not be posted')
+    print(f'alert: {what}')
+    keep('')
     return 0
 
 
@@ -1458,6 +1562,7 @@ def main(argv):
     p.add_argument('--now', type=int, default=0)
     p.add_argument('--scan-max', type=int, default=SCAN_MAX)
     p.add_argument('--fetch-problem', default='')
+    p.add_argument('--reset-pending', action='store_true')   # (a damaged stop-pending.json dropped: the workflow's input)
     a = sub.add_parser('audit')
     a.add_argument('--ws', required=True)
     a.add_argument('--plan', required=True)
@@ -1509,6 +1614,7 @@ def main(argv):
     f.add_argument('--problem', required=True)
     f.add_argument('--depth', type=int, default=300)
     f.add_argument('--timeout', type=int, default=600)
+    f.add_argument('--budget', type=int, default=480)   # (the whole fetch, every deepening included: 8 minutes)
     f.add_argument('--want', nargs='*', default=[])
     al = sub.add_parser('alert')
     al.add_argument('--repo-name', required=True)
@@ -1517,6 +1623,8 @@ def main(argv):
     al.add_argument('--run-url', default='')
     al.add_argument('--gh', default='gh')
     al.add_argument('--now', type=int, default=0)
+    al.add_argument('--unsent', default='')   # (kept in the state: what could not be posted, said again next run)
+    al.add_argument('--bot-login', action='append', default=[])   # (whose alerts issue and comments are believed)
     ak = sub.add_parser('alert-key')
     ak.add_argument('key')
     ak.add_argument('--loose', action='store_true')
@@ -1538,11 +1646,13 @@ def main(argv):
     if args.cmd == 'stop':
         return stop(args)
     if args.cmd == 'stop-text':
-        try:
-            row = json.loads(read_text(args.mismatch))
-        except ValueError:
-            row = {}
-        sys.stdout.write(stop_text(row, args.run_url))
+        text = read_text(args.mismatch)
+        if not stop_pending_ok(text):
+            # (a damaged pending record: no stop text, so no stop; tools/land_audit_stop.sh exits 4, the run is red)
+            print('stop-text: not a valid MISMATCH record (stop-pending.json is damaged): no stop written from it; '
+                  'dispatch the workflow with start_at or reset_pending to repair the state', file=sys.stderr)
+            return 4
+        sys.stdout.write(stop_text(json.loads(text), args.run_url))
         return 0
     if args.cmd == 'save-state':
         return save_state(args)

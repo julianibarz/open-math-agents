@@ -13,23 +13,25 @@ name: land-audit
 #   the matrix stops, fail-fast); rejected at the landing's own prerequisites when one of them changed on main since the
 #   server's check, "prereq changed" (reported, no stop); a timeout, a kill, a fault: tried once more, then kept on the
 #   unresolved list and checked again every 6 h until the stock check accepts it (a timeout alerts every time, never
-#   stops). A file whose landing names no main for the server's check (the dedicated writer's row with no verdict
-#   file): a rejection is checked again at the prerequisites of the landing's parents; accepted there, "prereq-unknown"
-#   (reported, no stop). Every outcome in log.tsv, every MISMATCH in mismatch.tsv, on the branch land-audit-state (with
+#   stops). A [batch] file whose landing names no main for the server's check (the dedicated writer's row with no
+#   verdict file: unknown provenance): a rejection is "prereq-unknown" (reported, unresolved, never a stop). Every outcome in log.tsv, every MISMATCH in mismatch.tsv, on the branch land-audit-state (with
 #   the cursor, the queue and the indexes). A stop that could not be pushed stays pending there, tried again (with
-#   pauses) every run FIRST, read from the state branch before anything else (a damaged state or a failed plan never
-#   holds it back), the run red until it is on main; a stop written on main before (its commit recorded, or its
-#   "Land-audit-stop:" trailer in main's history) and removed since by an operator is never added again. The state
+#   pauses) every run FIRST, read from the state branch before any download (a damaged state or a failed plan never
+#   holds it back), the run red until it is on main; the switch is read on main again right before it is written (not
+#   on: not written); a damaged stop-pending.json is never a stop (red until a dispatch with start_at or reset_pending
+#   drops it); a stop written on main before (the bot's own commit on main's first-parent line that added it, with its
+#   exact "Land-audit-stop:" trailer) and removed since by an operator is never added again. The state
 #   branch lost (its birth tag still there), its cursor or any row of a state file damaged or invalid, or the cursor
-#   off main (main's commits are read with no depth cap): red, alerted, nothing guessed, the state not saved over:
+#   off main (main's commits are read with no depth cap, within an 8-minute budget): red, alerted, nothing guessed, the state not saved over:
 #   dispatch with start_at. A first run starts at start_at, by default the commit that added this workflow (never at
 #   main). Nothing else is written to main.
 # Switch: .github/land-audit on main, its first word: on (audit, and stop at a MISMATCH), shadow (audit and alert, no
 # stop), off or no file (nothing runs: the rollback). The stop itself is cleared by hand only: an operator deletes
 # .github/land-audit-stop on main once the cause is understood (see its text and docs in PC-C1A-CHANGES.md).
 # Alert: one issue comment a run at most, on the issue the repository variable LAND_AUDIT_ISSUE names (none: the open
-# issue "land-audit alerts", opened by the first alert when there is none), the same unresolved item at most once every
-# 6 h (tools/land_audit.py alert); an error annotation and the run's summary every run. Variables: LAND_AUDIT_MAX (files a run, 30), LAND_AUDIT_PER_JOB (files an audit
+# issue "land-audit alerts" opened by the bot or by an admin or maintainer, opened by the first alert when there is
+# none), every line keyed and the same item at most once every 6 h, an alert that could not be posted kept in the state
+# until it is (tools/land_audit.py alert); an error annotation and the run's summary every run. Variables: LAND_AUDIT_MAX (files a run, 30), LAND_AUDIT_PER_JOB (files an audit
 # job, 5). Hosted runners only; the audit jobs have a read-only token and no secret (they run Lean on landed files).
 on:
   # (a push by the lanes' token starts nothing: the schedule is what keeps the audit going; a push by a person or the
@@ -47,6 +49,11 @@ on:
         default: ""
       force_start_at:
         description: "Accept a start_at newer than the last known cursor (the landings between them are never audited)"
+        type: boolean
+        required: false
+        default: false
+      reset_pending:
+        description: "Drop a damaged stop-pending.json (one that is not a MISMATCH record; no stop is ever written from it) from land-audit-state. A valid one is kept"
         type: boolean
         required: false
         default: false
@@ -100,7 +107,7 @@ jobs:
             # the last good cursor of its recent history bounds a start_at: --last-cursor)
             echo "--state-present" > "$T/state-lost"
             timeout -k 10 120 git -C "$T/main.git" fetch -q --no-tags --depth 50 "$url" +refs/heads/land-audit-state:refs/land-audit/state || { echo "::error::cannot fetch land-audit-state"; exit 1; }
-            for f in cursor queue.jsonl remote.jsonl prs.jsonl log.tsv mismatch.tsv census-seen.json stop-pending.json; do
+            for f in cursor queue.jsonl remote.jsonl prs.jsonl log.tsv mismatch.tsv census-seen.json stop-pending.json stop-done.json alert-unsent.md; do
               git -C "$T/main.git" cat-file -e "refs/land-audit/state:$f" 2>/dev/null && git -C "$T/main.git" show "refs/land-audit/state:$f" > "$T/state/$f"
             done
             for c in $(git -C "$T/main.git" rev-list refs/land-audit/state); do
@@ -131,6 +138,7 @@ jobs:
         env:
           START_AT: ${{ inputs.start_at }}
           FORCE: ${{ inputs.force_start_at && '--force-start-at' || '' }}
+          RESET: ${{ inputs.reset_pending && '--reset-pending' || '' }}
           MAX: ${{ vars.LAND_AUDIT_MAX || '30' }}
           PER: ${{ vars.LAND_AUDIT_PER_JOB || '5' }}
         run: |
@@ -141,7 +149,7 @@ jobs:
           # (a first run with no start_at given: the commit that added this workflow, found in the step above)
           [[ -n $lost || -n $START_AT ]] || START_AT=$(cat "$T/first-start" 2>/dev/null || true)
           python3 -I tools/land_audit.py plan --repo "$T/main.git" --state "$T/state" --out "$T/plan" \
-            --main "$(git -C "$T/main.git" rev-parse refs/heads/main)" --start-at "$START_AT" --last-cursor "$lastc" ${FORCE:+"$FORCE"} \
+            --main "$(git -C "$T/main.git" rev-parse refs/heads/main)" --start-at "$START_AT" --last-cursor "$lastc" ${FORCE:+"$FORCE"} ${RESET:+"$RESET"} \
             --max-items "$MAX" --per-job "$PER" ${lost:+"$lost"} --fetch-problem "$T/fetch-problem" --census "${census[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
           if [ -s "$T/plan/FATAL" ]; then echo "::error title=Land audit::$(cat "$T/plan/FATAL")"; fi
           echo "shards=$(cat "$T/plan/shards.json")" >> "$GITHUB_OUTPUT"
@@ -269,14 +277,12 @@ jobs:
             tools/land_audit.py
             tools/land_audit_stop.sh
           sparse-checkout-cone-mode: false
-      - uses: actions/download-artifact@v4
-        if: needs.plan.result == 'success'
-        with:
-          name: land-audit-plan
-          path: ${{ runner.temp }}/plan
-      # A stop pending from an earlier run, FIRST, before anything else reads the state: straight from the state branch
-      # (not the plan's copy), so a damaged queue, a failed plan or a record that cannot run never holds it back; a stop
-      # written on main before and removed since by an operator is not added again (tools/land_audit.py stop)
+      # A stop pending from an earlier run, FIRST, before any download and before anything else reads the state:
+      # straight from the state branch (never the plan's copy), so a damaged queue, a failed plan, a plan artifact that
+      # cannot be downloaded or a record that cannot run never holds it back. A damaged record is never a stop (exit
+      # 4: red, said, until a dispatch with start_at or reset_pending repairs it); the switch on main is read again
+      # right before the write (exit 5: not on, not written); a stop written on main before and removed since by an
+      # operator is not added again (tools/land_audit.py stop). Every line said carries its key (alert-key)
       - name: Pending stop (first)
         id: pending
         if: needs.plan.outputs.mode == 'on'
@@ -288,34 +294,48 @@ jobs:
         run: |
           set -uo pipefail
           T="$RUNNER_TEMP"; D="$T/pend"; mkdir -p "$D"; : > "$T/stop-first.md"
+          k() { python3 -I tools/land_audit.py alert-key "$@"; }
           if ! timeout -k 10 120 git fetch -q --no-tags --depth 1 origin +refs/heads/land-audit-state:refs/land-audit/pend; then
             if timeout -k 10 60 git ls-remote --exit-code --heads origin land-audit-state > /dev/null; then
               echo "::error title=Land audit::the state branch could not be read: a pending stop could not be tried"; echo 1 > "$D/failed"
+              { echo "**Land audit: pending stop not tried** $(k pending-unread)"; echo
+                echo "- The state branch could not be read: a stop pending there could not be tried (tried again next run). $(k pending-unread-line)"; echo; } >> "$T/stop-first.md"
             fi
             exit 0
           fi
           git show refs/land-audit/pend:stop-pending.json > "$D/stop-pending.json" 2>/dev/null || exit 0
           [ -s "$D/stop-pending.json" ] || exit 0
           rc=0; bash tools/land_audit_stop.sh "$D/stop-pending.json" "$D/work" || rc=$?
-          # (the record the plan carried gets the stop's commit, recorded before the push, whatever the outcome)
-          if [ -s "$T/plan/stop-pending.json" ]; then cp "$D/stop-pending.json" "$T/plan/stop-pending.json"; fi
           if [ "$rc" = 0 ]; then
             cp "$D/stop-pending.json" "$D/stop-done.json"   # (with the stop's commit: stop_commit)
-            k=$(python3 -I tools/land_audit.py alert-key "stop:$(cat "$D/work/stop-commit" 2>/dev/null)")
+            c=$(cat "$D/work/stop-commit" 2>/dev/null || echo 'already there')
+            echo "**Land audit: pending stop** $(k "stop:$c")" >> "$T/stop-first.md"; echo >> "$T/stop-first.md"
             if [ -s "$D/work/stop-earlier" ]; then
-              echo "**Land audit: pending stop** $k" >> "$T/stop-first.md"; echo >> "$T/stop-first.md"
-              echo "The stop pending from an earlier run was written on main before ($(cat "$D/work/stop-earlier")) and removed since: not added again; marked done." >> "$T/stop-first.md"
+              echo "- The stop pending from an earlier run was written on main before ($(cat "$D/work/stop-earlier")) and removed since: not added again; marked done. $(k "stop-line:$c")" >> "$T/stop-first.md"
             else
-              echo "**Land audit: pending stop** $k" >> "$T/stop-first.md"; echo >> "$T/stop-first.md"
-              echo "The stop pending from an earlier run is on main (\`.github/land-audit-stop\`, $(cat "$D/work/stop-commit" 2>/dev/null || echo 'already there')): land mode and BATCH_REMOTE are off until an operator removes it." >> "$T/stop-first.md"
+              echo "- The stop pending from an earlier run is on main (\`.github/land-audit-stop\`, $c): land mode and BATCH_REMOTE are off until an operator removes it. $(k "stop-line:$c")" >> "$T/stop-first.md"
             fi
+          elif [ "$rc" = 4 ]; then
+            echo 1 > "$D/damaged"
+            echo "::error title=Land audit::stop-pending.json on land-audit-state is damaged: no stop is written from it; dispatch with start_at or reset_pending to repair it"
+            { echo "**Land audit: damaged pending stop** $(k pending-damaged)"; echo
+              echo "- \`stop-pending.json\` on land-audit-state is not a MISMATCH record: no stop is written from it, and the run is red until a dispatch with \`start_at\` or \`reset_pending\` repairs the state (\`mismatch.tsv\` has the MISMATCH; write \`.github/land-audit-stop\` by hand if one is owed). $(k pending-damaged-line)"; } >> "$T/stop-first.md"
+          elif [ "$rc" = 5 ]; then
+            echo "::warning title=Land audit::the switch on main is no longer on: the pending stop is not written (kept pending)"
+            { echo "**Land audit: pending stop held** $(k pending-switch)"; echo
+              echo "- The switch \`.github/land-audit\` on main is no longer \`on\`: the stop pending from an earlier MISMATCH is not written (kept pending). $(k pending-switch-line)"; } >> "$T/stop-first.md"
           else
             echo 1 > "$D/failed"
             echo "::error title=Land audit::the pending stop could not be written on main (exit $rc; tried again next run)"
-            { echo "**Land audit: stop pending** $(python3 -I tools/land_audit.py alert-key stop-pending)"; echo
-              echo "**The stop pending from an earlier MISMATCH could not be written on main (exit $rc): land mode and BATCH_REMOTE are still on. It stays pending and is tried again every run (this run is red); write \`.github/land-audit-stop\` by hand to end it now.**"; } >> "$T/stop-first.md"
+            { echo "**Land audit: stop pending** $(k stop-pending)"; echo
+              echo "- The stop pending from an earlier MISMATCH could not be written on main (it could not be pushed): land mode and BATCH_REMOTE are still on. It stays pending and is tried again every run (this run is red); write \`.github/land-audit-stop\` by hand to end it now. $(k stop-unpushed)"; } >> "$T/stop-first.md"
           fi
           echo >> "$T/stop-first.md"
+      - uses: actions/download-artifact@v4
+        if: needs.plan.result == 'success'
+        with:
+          name: land-audit-plan
+          path: ${{ runner.temp }}/plan
       - uses: actions/download-artifact@v4
         if: needs.plan.result == 'success'
         continue-on-error: true
@@ -348,30 +368,33 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -uo pipefail
-          T="$RUNNER_TEMP"; M="$T/out/mismatch.json"; P="$T/out/stop-pending.json"
+          T="$RUNNER_TEMP"; M="$T/out/mismatch.json"; P="$T/out/stop-pending.json"; mkdir -p "$T/out"
           k() { python3 -I tools/land_audit.py alert-key "$@"; }
           : > "$T/alert.md"
           cat "$T/stop-first.md" >> "$T/alert.md" 2>/dev/null || true
+          # (every line said here carries its key (alert-key): the same line is said once in 6 h, never every run)
           stopped=""
-          if [ -s "$P" ] && [ "$MODE" = on ] && [ -s "$T/pend/failed" ]; then
+          if [ -s "$P" ] && [ "$MODE" = on ] && { [ -s "$T/pend/failed" ] || [ -s "$T/pend/damaged" ]; }; then
             # (the pending stop, tried first this run, could not be written: said above, not tried twice in one run)
-            [ ! -s "$M" ] || stopped="The stop pending from an earlier MISMATCH is still not on main (above): this MISMATCH waits behind it."
+            [ ! -s "$M" ] || stopped="- The stop pending from an earlier MISMATCH is still not on main (above): this MISMATCH waits behind it. $(k stop-waits)"
           elif [ -s "$P" ] && [ "$MODE" = on ]; then
             rc=0; bash tools/land_audit_stop.sh "$P" "$T/stopwork" || rc=$?
             if [ "$rc" = 0 ]; then
               # (done: out of the state; its record, with the stop's commit, kept)
               cp "$P" "$T/out/stop-done.json"; rm -f "$P"
               if [ -s "$T/stopwork/stop-earlier" ]; then
-                stopped="A stop for this MISMATCH was written on main before ($(cat "$T/stopwork/stop-earlier")) and removed since by an operator: not added again."
+                stopped="- A stop for this MISMATCH was written on main before ($(cat "$T/stopwork/stop-earlier")) and removed since by an operator: not added again. $(k "stop-earlier:$(cat "$T/stopwork/stop-earlier")")"
               else
-                stopped="The stop is on main (\`.github/land-audit-stop\`): land mode and BATCH_REMOTE are off until an operator removes it."
+                stopped="- The stop is on main (\`.github/land-audit-stop\`): land mode and BATCH_REMOTE are off until an operator removes it. $(k "stop-written:$(cat "$T/stopwork/stop-commit" 2>/dev/null)")"
               fi
+            elif [ "$rc" = 5 ]; then
+              stopped="- The switch \`.github/land-audit\` on main is no longer \`on\`: the stop is not written (kept pending). $(k stop-switch)"
             else
-              stopped="**The stop could not be written on main (exit $rc): land mode and BATCH_REMOTE are still on. It stays pending and is tried again every run (this run is red); write \`.github/land-audit-stop\` by hand to end it now.**"
+              stopped="- The stop could not be written on main (exit $rc): land mode and BATCH_REMOTE are still on. It stays pending and is tried again every run (this run is red); write \`.github/land-audit-stop\` by hand to end it now. $(k stop-unpushed)"
               echo "::error title=Land audit::the stop could not be written on main (pending, tried again next run)"
             fi
-          elif [ -s "$P" ]; then stopped="A stop is pending from an earlier MISMATCH, but the switch is \`$MODE\`: not written."
-          elif [ -s "$M" ]; then stopped="Shadow mode (\`.github/land-audit\`: shadow): no stop written."; fi
+          elif [ -s "$P" ]; then stopped="- A stop is pending from an earlier MISMATCH, but the switch is \`$MODE\`: not written. $(k "stop-held:$MODE")"
+          elif [ -s "$M" ]; then stopped="- Shadow mode (\`.github/land-audit\`: shadow): no stop written. $(k shadow-no-stop)"; fi
           if [ -s "$M" ]; then
             echo "::error title=Land audit MISMATCH::$(python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); print(r["path"], r["commit"])' "$M")"
             { echo "**Land audit MISMATCH**: leanfast accepted a file that the stock \`tools/check.sh\` rejects. $(k "mismatch:$(python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); print(r["commit"], r["path"])' "$M")")"; echo
@@ -383,11 +406,13 @@ jobs:
             { echo "**Land audit stopped scanning**: $(cat "$T/plan/FATAL") $(k --loose "fatal:$(cat "$T/plan/FATAL")")"; echo; } >> "$T/alert.md"
           fi
           [ ! -s "$T/out/alerts.md" ] || { cat "$T/out/alerts.md"; echo; } >> "$T/alert.md"
-          [ -s "$T/alert.md" ] || { echo "nothing to alert"; exit 0; }
+          [ -s "$T/alert.md" ] || [ -s "$T/out/alert-unsent.md" ] || { echo "nothing to alert"; exit 0; }
           { cat "$T/alert.md"; echo "Run: $RUN_URL"; } >> "$GITHUB_STEP_SUMMARY"
-          # (one comment a run at most; LAND_AUDIT_ISSUE unset: the open "land-audit alerts" issue, opened only when
-          # there is none; an item said in the last 6 h is not said again)
-          python3 -I tools/land_audit.py alert --repo-name "$REPO" --issue "$ISSUE" --body "$T/alert.md" --run-url "$RUN_URL"
+          # (one comment a run at most; LAND_AUDIT_ISSUE unset: the open "land-audit alerts" issue opened by the bot (or
+          # an admin or maintainer), opened only when there is none; an item said in the last 6 h is not said again;
+          # what could not be posted is kept in the state (alert-unsent.md) and said with the next run's alert)
+          python3 -I tools/land_audit.py alert --repo-name "$REPO" --issue "$ISSUE" --body "$T/alert.md" --run-url "$RUN_URL" \
+            --unsent "$T/out/alert-unsent.md"
       - name: Save the state (land-audit-state)
         if: ${{ !cancelled() && steps.record.outcome == 'success' }}
         run: |
@@ -412,6 +437,8 @@ jobs:
         run: |
           T="$RUNNER_TEMP"; bad=0
           if [ -s "$T/pend/failed" ]; then echo "::error title=Land audit::the stop pending from an earlier run is not on main yet"; bad=1; fi
+          # (a damaged stop-pending.json: red until a dispatch with start_at or reset_pending drops it (pending-dropped))
+          if [ -s "$T/pend/damaged" ] && [ ! -s "$T/plan/pending-dropped" ]; then echo "::error title=Land audit::stop-pending.json on land-audit-state is damaged: dispatch with start_at or reset_pending"; bad=1; fi
           if [ -s "$T/out/stop-pending.json" ] && [ "$MODE" = on ]; then echo "::error title=Land audit::a stop is pending (not on main yet)"; bad=1; fi
           if [ -s "$T/plan/FATAL" ]; then echo "::error title=Land audit::$(cat "$T/plan/FATAL")"; bad=1; fi
           if [ -s "$T/out/ALL-FAULT" ]; then echo "::error title=Land audit::every file checked this run faulted (the sandbox or the toolchain is broken)"; bad=1; fi
