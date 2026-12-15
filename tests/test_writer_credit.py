@@ -11,6 +11,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import threading
+import time
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -248,7 +249,9 @@ class DurableCreditTest(unittest.TestCase):
         acks = [detail for kind, _, detail in events if kind == 'ack']
         self.assertEqual(sends, acks)                              # every chunk sent is acknowledged, before the next
         self.assertEqual(claimed, 400)
-        self.assertEqual(settled, 30 * len(sends))
+        # (round 2: a GraphQL read must end by the reserve point too, so the second 100-row group is not read in time
+        # and its rows get only the 4 bounded REST fallbacks: the fourth chunk sends 10 + 4)
+        self.assertEqual(settled, sum(len(sent) for sent in sends))
         self.assertTrue(0 < settled < 400)
         prepared_ids = [detail for kind, _, detail in events if kind == 'prepare']
         self.assertEqual(len(prepared_ids), settled)               # nothing prepared and then abandoned
@@ -285,6 +288,81 @@ class DurableCreditTest(unittest.TestCase):
                 self.assertEqual(following, ('ack', [detail]))
         self.assertLess(elapsed, 130 - 10)
         self.assertIsNone(credit_batch.DEADLINE)
+
+    def test_bulk_slow_github_still_settles_rows_every_pass(self):
+        # Round 2 blocker: with the merged-file GraphQL query timing out, every row prepares through the slow path
+        # (credit.sh's REST read and ledger_entry.py's raw read, 16-22 s each) and the 30 rows of a chunk finished
+        # after the last moment a send could start: 0 of them settled, pass after pass. Real processes and a real
+        # clock, every duration a fifth of production's: 90 s pass, 15 s GraphQL timeout, 22 s per slow row, one row
+        # whose GitHub read hangs, a 20 s first-chunk estimate, 10 s least batch call, 5 s acknowledgement, 25 s cap on a slow row.
+        os.environ['OMA_CREDIT_BATCH'] = '1'
+        rows = rows_of(range(1, 31))
+        inputs = {str(row['pr']).encode(): ({}, [{'filename': f"proofs/P{row['pr']}.lean", 'status': 'added'}])
+                  for row in rows}
+        sends, acks = [], []
+
+        def post(items):
+            sends.append((time.monotonic(), [item['pr'] for item in items]))
+            return {'results': [{'index': i, 'status': 200, 'body': {'ok': True}} for i in range(len(items))]}
+
+        def store(query):
+            if 'claim_credit' in query:
+                return '\n'.join(json.dumps(row) for row in rows)
+            ids = query.split('ARRAY[')[1].split(']')[0].split(',')
+            acks.append(ids)
+            return '\n'.join(ids)
+        with TemporaryDirectory() as temporary:
+            root, bin_dir, pids = Path(temporary), Path(temporary) / 'bin', Path(temporary) / 'pids'
+            (root / 'base/tools').mkdir(parents=True)
+            bin_dir.mkdir()
+            # gh: the merged-file query never answers (GitHub slow); its sleep is recorded to check it is stopped.
+            (bin_dir / 'gh').write_text('#!/bin/bash\nsleep 60 & echo $! >> "$PIDS"; wait\n')
+            # credit.sh: no bulk copy of the merged file, so the slow path: 4.4 s a row (22 s / 5), and PR 1001 hangs.
+            (root / 'base/tools/credit.sh').write_text(
+                '#!/bin/bash\n[[ -z ${CREDIT_SOURCE_FILE:-} ]] || exit 9\n'
+                'if [[ $1 == 1001 ]]; then sleep 60 & echo $! >> "$PIDS"; wait; fi\n'
+                'sleep 4.4 & echo $! >> "$PIDS"; wait\nprintf \'{"pr": %s}\' "$1" > "$CREDIT_PREPARE"\n')
+            (bin_dir / 'gh').chmod(0o755)
+            try:
+                with patch.dict(os.environ, REPO='o/r', PIDS=str(pids), PATH=f"{bin_dir}:{os.environ['PATH']}"), \
+                        patch.object(credit, 'SEND_SECONDS', 18), patch.object(credit, 'GRAPHQL_SECONDS', 3), \
+                        patch.object(credit, 'CHUNK_ESTIMATE', 4), \
+                        patch.object(credit, 'ACK_SECONDS', 1, create=True), \
+                        patch.object(credit, 'FALLBACK_SECONDS', 5, create=True), \
+                        patch.object(credit_batch, 'BATCH_MIN_SECONDS', 2), patch.object(credit_batch, 'SINGLE_SECONDS', 4), \
+                        patch.object(credit, 'store', side_effect=store), \
+                        patch.object(credit, 'batch_inputs', side_effect=lambda numbers, exact: {n: inputs[n] for n in numbers}), \
+                        patch.object(credit_batch, 'post', side_effect=post), \
+                        patch.object(credit_batch, 'token', return_value=''):
+                    began = time.monotonic()
+                    claimed, settled = credit.process(root)
+                    ended = time.monotonic()
+                time.sleep(0.5)
+                alive = []
+                for pid in map(int, pids.read_text().split()):
+                    try:
+                        os.kill(pid, 0)
+                        if Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] != 'Z':
+                            alive.append(pid)   # (a killed orphan nobody reaped is a zombie here: dead)
+                    except (ProcessLookupError, FileNotFoundError):
+                        pass
+            finally:
+                for pid in map(int, pids.read_text().split()) if pids.exists() else []:
+                    try:
+                        os.kill(pid, 9)
+                    except ProcessLookupError:
+                        pass
+        self.assertEqual(claimed, 30)
+        self.assertGreater(settled, 0)                        # 0 on 69b07c99: everything was ready too late
+        self.assertGreaterEqual(settled, 10)                  # about 16: what was ready at the reserve point
+        self.assertLess(settled, 30)                          # the rest (still preparing) is left to the lease
+        self.assertEqual(len(sends), 1)
+        self.assertEqual(sorted(int(i) for ack in acks for i in ack), sorted(pr - 1000 for pr in sends[0][1]))
+        self.assertNotIn(1001, sends[0][1])                   # the hung row was stopped at its cap
+        # the send started with its reserved time left, and the pass ended on time
+        self.assertLessEqual(sends[0][0] + 2, began + 18)
+        self.assertLess(ended - began, 18 + 2)
+        self.assertEqual(alive, [])                           # every stopped preparation's children are gone too
 
     def test_bulk_reconnects_a_lost_psql_session_once_and_goes_on(self):
         os.environ['OMA_CREDIT_BATCH'] = '1'
@@ -435,18 +513,18 @@ class DurableCreditTest(unittest.TestCase):
                    's3': None}
         seen = []
 
-        def run(args, input, **kw):
+        def run(args, seconds, input, **kw):   # (round 2: merged_sources runs gh in its own process group)
             seen.append(json.loads(input))
             repo = {'nameWithOwner': 'o/r', **answers}
             return subprocess.CompletedProcess(args, 0, stdout=json.dumps({'data': {'rateLimit': {'remaining': 5000},
                                                                                    'repository': repo}}))
-        with patch.dict(os.environ, REPO='o/r'), patch.object(credit.subprocess, 'run', side_effect=run):
+        with patch.dict(os.environ, REPO='o/r'), patch.object(credit, 'run_capped', side_effect=run):
             found = credit.merged_sources(rows, inputs)
         self.assertEqual(found, {b'1001': ('proofs/P1001.lean', oid, good.encode())})
         self.assertEqual(len(seen), 1)
         self.assertEqual(seen[0]['variables']['e0'], f"{rows[0]['merge']}:proofs/P1001.lean")
         self.assertNotIn('e4', seen[0]['variables'])             # an unsafe path is never asked for
-        with patch.dict(os.environ, REPO='o/r'), patch.object(credit.subprocess, 'run', side_effect=OSError):
+        with patch.dict(os.environ, REPO='o/r'), patch.object(credit, 'run_capped', side_effect=OSError):
             self.assertEqual(credit.merged_sources(rows, inputs), {})
 
 

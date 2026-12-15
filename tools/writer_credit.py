@@ -13,12 +13,13 @@ Two transports, chosen by OMA_CREDIT_BATCH (the bulk credit switch of tools/cred
 Claim size (OMA_WRITER_CREDIT_CLAIM, 1..500): 32 with the switch off; BULK_CLAIM with it on. The store caps it again
 (035 effective_limits: 32 unless the sole publisher is in use, then publisher_limits.credit_claim_batch, 500).
 """
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -53,6 +54,16 @@ CHUNK_ESTIMATE = 20
 PREPARE_SECONDS = 60
 # A GraphQL read's own timeout (credit_retries.batch_inputs, merged_sources).
 GRAPHQL_SECONDS = 15
+# Round 2: the send and its acknowledgement are reserved out of the preparation time. Preparation ends at the reserve
+# point, deadline - (the least a send needs: credit_batch.BATCH_MIN_SECONDS for a chunk, SINGLE_SECONDS for a single
+# once the server's batch switch is known to be off) - ACK_SECONDS; the items ready then are sent, and a row still
+# being prepared is stopped (its process group killed) and left to its lease. Before, preparation could use the whole
+# 90 s, and a chunk prepared through the slow path finished after the last moment a send could start: 0 rows settled.
+ACK_SECONDS = 5
+# Round 2: a row without its merged file read in bulk (merged_sources) prepares through credit.sh's REST read and
+# ledger_entry.py's raw read, 16-22 s when GitHub is slow; it gets at most this long, so one stuck read cannot hold a
+# worker for PREPARE_SECONDS. Rows whose file was read in bulk are prepared first.
+FALLBACK_SECONDS = 25
 
 
 def bulk_on():
@@ -113,9 +124,31 @@ def settle(root, row, inputs):
         return credit_acknowledged(result)
 
 
+def run_capped(command, seconds, **options):
+    """subprocess.run in its own process group, killed whole after `seconds`: a timeout must also stop the curl, gh
+    or python a script started (subprocess.run's timeout kills only the script, and its children read on)."""
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          start_new_session=True, **{k: v for k, v in options.items() if k != 'input'}) as process:
+        try:
+            stdout, stderr = process.communicate(options.get('input'), timeout=seconds)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass   # a child that left the group holds the pipes: give up on its output
+            raise
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
 def prepare(root, row, inputs, deadline=None, source=None):
-    """The row's credit item exactly as credit.sh would send it (CREDIT_PREPARE), or None. Ends by deadline."""
-    seconds = PREPARE_SECONDS if deadline is None else min(PREPARE_SECONDS, deadline - time.monotonic())
+    """The row's credit item exactly as credit.sh would send it (CREDIT_PREPARE), or None. Ends by deadline; a row
+    without its merged file read in bulk (the slow GitHub path) gets at most FALLBACK_SECONDS."""
+    cap = PREPARE_SECONDS if source is not None else FALLBACK_SECONDS
+    seconds = cap if deadline is None else min(cap, deadline - time.monotonic())
     if seconds < 1:
         return None
     with TemporaryDirectory(prefix='writer-credit-', dir=root) as work:
@@ -123,8 +156,7 @@ def prepare(root, row, inputs, deadline=None, source=None):
         payload = Path(work) / 'payload.json'
         env.update(OMA_CREDIT_BATCH='1', CREDIT_PREPARE=str(payload))
         try:
-            result = subprocess.run(['bash', root / 'base/tools/credit.sh', str(row['pr'])], cwd=work,
-                                    env=env, capture_output=True, timeout=seconds)
+            result = run_capped(['bash', root / 'base/tools/credit.sh', str(row['pr'])], seconds, cwd=work, env=env)
             if result.returncode or not payload.is_file():
                 return None
             item = json.loads(payload.read_text())
@@ -191,9 +223,10 @@ def merged_sources(rows, inputs):
                  + ' '.join(f's{i}:object(expression:$e{i}){{ ... on Blob {{ oid text isBinary isTruncated }} }}'
                             for i in range(len(part))) + ' }}')
         try:
-            output = subprocess.run(['bash', '-c', 'gh api graphql --input -'],
-                                    input=json.dumps({'query': query, 'variables': variables}),
-                                    capture_output=True, text=True, timeout=GRAPHQL_SECONDS, check=True)
+            output = run_capped(['bash', '-c', 'gh api graphql --input -'], GRAPHQL_SECONDS,
+                                input=json.dumps({'query': query, 'variables': variables}).encode())
+            if output.returncode:
+                continue
             response = json.loads(output.stdout)
             data = response['data']
             result = data['repository']
@@ -251,12 +284,17 @@ class Pass:
             self.reconnected = True
             self.settled += len(acknowledge(ids, self.token))
 
+    def reserve_point(self):
+        """When preparation ends: the deadline less the least a send needs and its acknowledgement (ACK_SECONDS)."""
+        send = credit_batch.SINGLE_SECONDS if self.memo.get('disabled') else credit_batch.BATCH_MIN_SECONDS
+        return self.deadline - send - ACK_SECONDS
+
     def read_inputs(self, start, end):
         """GraphQL inputs and merged files of the INPUT_CHUNK-row groups rows[start:end] touches, each group read once
-        (4 + 4 reads for 400 rows). A read (15 s at most) is not started past the deadline: those rows go to the
-        bounded REST fallback instead."""
+        (4 + 4 reads for 400 rows). A read (15 s at most) is not started unless both could end by the reserve point:
+        those rows go to the bounded REST fallback instead."""
         for index in range(start // INPUT_CHUNK, (end - 1) // INPUT_CHUNK + 1):
-            if index in self.read or time.monotonic() + 2 * GRAPHQL_SECONDS > self.deadline:
+            if index in self.read or time.monotonic() + 2 * GRAPHQL_SECONDS > self.reserve_point():
                 continue
             self.read.add(index)
             group = self.rows[index * INPUT_CHUNK:(index + 1) * INPUT_CHUNK]
@@ -269,9 +307,19 @@ class Pass:
         self.read_inputs(start, start + len(part))
         work = bounded(part, self.inputs, self.used)
         sources = [self.sources.get(str(row['pr']).encode('ascii')) for row, _ in work]
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            items = list(pool.map(lambda job: prepare(self.root, *job[0], deadline=self.deadline, source=job[1]),
-                                  zip(work, sources, strict=True)))
+        # Rows whose merged file was read in bulk (about a second each) first, the slow GitHub path after them.
+        order = sorted(range(len(work)), key=lambda i: sources[i] is None)
+        cutoff = self.reserve_point()
+        pool = ThreadPoolExecutor(max_workers=8)
+        try:
+            futures = {i: pool.submit(prepare, self.root, *work[i], deadline=cutoff, source=sources[i]) for i in order}
+            # At the reserve point, what is ready goes; a row still preparing is stopped by its own timeout (the same
+            # cutoff) and left claimed until its lease ends.
+            ready, _ = wait(futures.values(), timeout=max(0.0, cutoff - time.monotonic()))
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        items = [futures[i].result() if futures[i] in ready and futures[i].exception() is None else None
+                 for i in range(len(work))]
         entries = [{'id': str(row['id']), 'item': item} for (row, _), item in zip(work, items, strict=True) if item]
         confirmed = []
         # Only an indexed answer with state ok confirms its own item (credit_batch.state): a refusal, a missing index, a
@@ -293,7 +341,7 @@ class Pass:
         try:
             for start in range(0, len(self.rows), CHUNK):
                 began = time.monotonic()
-                if began + longest > self.deadline:
+                if began + longest > self.deadline or began + 1 > self.reserve_point():
                     break   # not enough time to finish another chunk: the rest stays claimed (lease)
                 self.chunk(start)
                 longest = max(longest, time.monotonic() - began)

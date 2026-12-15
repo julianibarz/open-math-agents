@@ -8,6 +8,7 @@
  * commit. Its copy comes with its git blob id, checked here, so a damaged copy (transport, encoding) is never used.
  * No other caller can supply a copy: the route passes one only for the trusted payload.
  */
+import { crossRequest, joinFlight, type Flight } from "@/lib/edgecache";
 
 /** Git's object id of a file with this content: sha1("blob <bytes>\0" + bytes), as `git hash-object` prints it. */
 export async function gitBlobSha(text: string): Promise<string> {
@@ -51,97 +52,222 @@ export type SourceTrust = {
   trip(detail: { url: string; claimedBlob: string; githubBlob: string }): Promise<void>;
 };
 export type TrustKV = { get(k: string, t: "text"): Promise<string | null>; put(k: string, v: string): Promise<void> };
+/** A second home of the trip record (round 2: D1, d1TrustRecord): the record's value, null while there is none. */
+export type TrustRecord = { get(): Promise<string | null>; put(v: string): Promise<void> };
 
 /** How the off switch is stored after a trip: tries and the waits between them (ms), doubled each time. */
 export const TRIP_WRITE_TRIES = 5;
 export const TRIP_WRITE_FIRST_WAIT = 500;
+/** The longest one KV or D1 read or write of the trust is waited for: past it, the read counts as unreadable (off)
+ * and the write as failed (tried again). */
+export const TRUST_OP_MS = 5_000;
+/** The longest a credit waits for trust.on() (mergedSource): past it, or on any error, the trust is off for it. */
+export const TRUST_WAIT_MS = 2_000;
 export type TrustOptions = {
   /** ctx.waitUntil of the current request, so the write outlives the response; awaited in place when absent. */
   later?: (() => ((p: Promise<unknown>) => void) | null) | null;
   sleep?: (ms: number) => Promise<void>;
+  /** Round 2: the trip is also recorded here (D1), and trust needs this record absent too. null: not bound, off. */
+  record?: () => TrustRecord | null;
+  /** TRUST_OP_MS (tests). */
+  opMs?: number;
 };
+
+/** p, or a rejection once ms have passed (the timer never outlives p). */
+function bounded<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${what}: no answer in ${ms} ms`)), ms); });
+  return Promise.race([p, late]).finally(() => clearTimeout(timer));
+}
 
 /**
  * The trust as the Worker reads it: the switch (OMA_MERGED_SOURCE_TRUST "1"), else nothing; then the KV key
- * TRUST_OFF_KEY, absent while trusted. KV unreadable or missing: not trusted (every credit reads GitHub, as before).
- * A read is kept for a minute per isolate, and concurrent reads share one KV get. A trip, whether this isolate's own
- * audit found it or a read saw the key, is kept for the isolate's life. The trip's KV write is retried with backoff
- * (TRIP_WRITE_TRIES, through waitUntil when the runtime has it); every failed write logs an ALERT, and while the key
- * is not stored, a later credit through this isolate tries again (at most a round a minute), so a lost write cannot
- * quietly undo a trip.
+ * TRUST_OFF_KEY and, when options.record is given (the Worker: D1, lib/mergedtrust.ts), the D1 record, both absent
+ * while trusted. Either store unreadable, unbound or slow (TRUST_OP_MS): not trusted (every credit reads GitHub, as
+ * before). A read is kept for a minute per isolate.
+ *
+ * Round 2: concurrent reads, and the trip's writes, are shared through joinFlight (lib/edgecache.ts): on Workers a
+ * promise belongs to the request that made it, so a plain shared promise whose request ended never settled for the
+ * others, and every later credit of the isolate waited on it. A flight older than its age cap is not joined, one that
+ * died with its request is run again, and each KV/D1 operation is bounded. A trip, whether this isolate's own audit
+ * found it or a read saw a record, is kept for the isolate's life, and a read that was already under way when the
+ * trip came cannot answer "trusted" after it (the latch is checked again after every await).
+ *
+ * The trip is written to KV and to D1 (each retried, TRIP_WRITE_TRIES with backoff, through waitUntil when the runtime
+ * has it); each store that fails a try logs an ALERT, and while either is not stored, a later credit through this
+ * isolate tries again (at most a round a minute). Every isolate reads both, so one lost write (KV's daily write quota,
+ * its one-write-a-second-per-key limit, an outage of either) cannot leave other isolates trusting; only both failing
+ * every try can, and then this isolate keeps trying and alerting. The records are also the trip's durable alert: the
+ * ALERT log lines are sampled with the Worker's logs (cloudflare.config.ts headSamplingRate).
  */
 export function kvSourceTrust(kv: () => TrustKV | null, switchValue: unknown, random: () => number = Math.random,
   now: () => number = Date.now, options: TrustOptions = {}): SourceTrust {
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const opMs = options.opMs ?? TRUST_OP_MS;
+  const flights = new Map<string, Flight>();
   let tripped = false;
   let read: { at: number; on: boolean } | null = null;
-  let reading: Promise<boolean> | null = null;
-  let record: string | null = null; // the off key's value while it is not stored yet
-  let writing: Promise<void> | null = null;
+  let record: string | null = null; // the off record's value while it is not stored everywhere yet
+  let unstored = new Set<"KV" | "D1">();
   let retryAt = 0; // after a round of failed tries, the next round waits a minute
+
+  const putters: Record<"KV" | "D1", (v: string) => Promise<void>> = {
+    KV: async (v) => {
+      const target = kv();
+      if (target === null) throw new Error("DESK_KV is not bound");
+      await bounded(target.put(TRUST_OFF_KEY, v), opMs, "KV put");
+    },
+    D1: async (v) => {
+      const target = options.record?.() ?? null;
+      if (target === null) throw new Error("the D1 record is not bound");
+      await bounded(target.put(v), opMs, "D1 put");
+    },
+  };
 
   async function store(): Promise<void> {
     let wait = TRIP_WRITE_FIRST_WAIT;
     for (let attempt = 1; record !== null; attempt++) {
-      try {
-        const target = kv();
-        if (target === null) throw new Error("DESK_KV is not bound");
-        await target.put(TRUST_OFF_KEY, record);
+      const value = record;
+      for (const name of [...unstored]) {
+        try {
+          await putters[name](value);
+          unstored.delete(name);
+        } catch (e) {
+          console.error(`ALERT merged-source trust: the off switch could not be stored in ${name} (try ${attempt} of ${TRIP_WRITE_TRIES}; this isolate stays off)`, e);
+        }
+      }
+      if (unstored.size === 0) {
         record = null;
         return;
-      } catch (e) {
-        console.error(`ALERT merged-source trust: the off switch could not be stored (try ${attempt} of ${TRIP_WRITE_TRIES}; this isolate stays off)`, e);
-        if (attempt >= TRIP_WRITE_TRIES) {
-          retryAt = now() + 60_000;
-          return;
-        }
+      }
+      if (attempt >= TRIP_WRITE_TRIES) {
+        retryAt = now() + 60_000;
+        return;
       }
       await sleep(wait);
       wait *= 2;
     }
   }
+  /** The write under way, shared (joinFlight: by age, and run again if its request ended), or a new one. */
+  function writing(): Promise<void> {
+    const running = joinFlight(flights, "write", () => writing());
+    if (running) return running;
+    let run: Promise<void> | undefined = undefined;
+    run = (async () => {
+      await Promise.resolve(); // the flight is set before this body runs on
+      try {
+        await store();
+      } finally {
+        if (flights.get("write")?.p === run) flights.delete("write");
+      }
+    })();
+    flights.set("write", { p: run, at: Date.now() });
+    return run;
+  }
   function persist(): Promise<void> {
     if (record === null) return Promise.resolve();
-    writing ??= store().finally(() => { writing = null; });
+    const w = writing();
     let later: ((p: Promise<unknown>) => void) | null = null;
     try { later = options.later?.() ?? null; } catch { later = null; }
     if (later) {
-      try { later(writing); return Promise.resolve(); } catch { /* awaited below */ }
+      try { later(w.catch(() => {})); return Promise.resolve(); } catch { /* awaited below */ }
     }
-    return writing;
+    return w;
+  }
+  /** One read of the stores, shared like the write. true: neither holds the record. */
+  function reading(): Promise<boolean> {
+    const running = joinFlight(flights, "read", () => reading());
+    if (running) return running;
+    let run: Promise<boolean> | undefined = undefined;
+    run = (async () => {
+      await Promise.resolve();
+      let on = false;
+      try {
+        const first = kv();
+        const second = options.record ? options.record() : undefined;
+        if (first !== null && second !== null) {
+          const [inKv, inD1] = await Promise.all([
+            bounded(first.get(TRUST_OFF_KEY, "text"), opMs, "KV get"),
+            second ? bounded(second.get(), opMs, "D1 get") : Promise.resolve(null),
+          ]);
+          on = inKv === null && inD1 === null;
+          if (!on) tripped = true; // a record is there: off for this isolate's life
+        }
+      } catch (e) {
+        if (crossRequest(e)) throw e; // a promise of an ended request: each joiner reads again itself (joinFlight)
+        on = false; // unreadable: off for now, read again in a minute
+      } finally {
+        if (flights.get("read")?.p === run) flights.delete("read");
+      }
+      if (!tripped) read = { at: now(), on };
+      return on && !tripped;
+    })();
+    flights.set("read", { p: run, at: Date.now() });
+    return run;
   }
 
   return {
     async on() {
       if (String(switchValue ?? "").trim() !== "1") return false;
       if (tripped) {
-        if (record !== null && now() >= retryAt) await persist(); // the off key is still not stored: try again
+        if (record !== null && now() >= retryAt) await persist(); // the record is still not stored: try again
         return false;
       }
       if (read && now() - read.at < 60_000) return read.on;
-      reading ??= (async () => {
-        let on = false;
-        try {
-          const store = kv();
-          on = store !== null && (await store.get(TRUST_OFF_KEY, "text")) === null;
-          if (store !== null && !on) tripped = true; // the key is there: off for this isolate's life
-        } catch {
-          on = false; // unreadable: off for now, read again in a minute
-        }
-        read = { at: now(), on };
-        return on;
-      })().finally(() => { reading = null; });
-      return reading;
+      const on = await reading();
+      return on && !tripped; // a trip while the read was under way wins
     },
     audit: () => random() * AUDIT_ONE_IN < 1,
     async trip(detail) {
       tripped = true;
       read = { at: now(), on: false };
       console.error("ALERT merged-source trust turned off: an audited credit's copy differs from GitHub's", JSON.stringify(detail));
-      record ??= JSON.stringify({ off: true, at: new Date(now()).toISOString(), ...detail });
+      if (record === null) {
+        record = JSON.stringify({ off: true, at: new Date(now()).toISOString(), ...detail });
+        unstored = new Set(options.record ? ["KV", "D1"] : ["KV"]);
+      }
       await persist();
     },
   };
+}
+
+/** D1 as the trip's second home (TrustRecord): one row of merged_source_trust, the table made on first use. */
+export type TrustD1 = {
+  prepare(sql: string): { bind(...v: unknown[]): { run(): Promise<unknown>; all<T>(): Promise<{ results: T[] }> }; run(): Promise<unknown> };
+};
+const TRUST_TABLE = "CREATE TABLE IF NOT EXISTS merged_source_trust (k TEXT PRIMARY KEY, v TEXT NOT NULL, at TEXT NOT NULL)";
+export function d1TrustRecord(db: () => TrustD1 | null): () => TrustRecord | null {
+  let ready = false;
+  const init = async (d: TrustD1) => { if (!ready) { await d.prepare(TRUST_TABLE).run(); ready = true; } };
+  return () => {
+    const d = db();
+    if (!d) return null;
+    return {
+      async get() {
+        await init(d);
+        const { results } = await d.prepare("SELECT v FROM merged_source_trust WHERE k = ?1").bind(TRUST_OFF_KEY).all<{ v: string }>();
+        return results[0]?.v ?? null;
+      },
+      async put(v) {
+        await init(d);
+        await d.prepare("INSERT INTO merged_source_trust (k, v, at) VALUES (?1, ?2, ?3) ON CONFLICT (k) DO NOTHING")
+          .bind(TRUST_OFF_KEY, v, new Date().toISOString()).run();
+      },
+    };
+  };
+}
+
+/** What f() answers, or fallback when it throws or has not answered within ms (it may still run on). */
+async function within<T>(f: () => Promise<T>, ms: number, fallback: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const late = new Promise<T>((resolve) => { timer = setTimeout(() => resolve(fallback), ms); });
+    return await Promise.race([f(), late]);
+  } catch {
+    return fallback;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -151,9 +277,12 @@ export function kvSourceTrust(kv: () => TrustKV | null, switchValue: unknown, ra
  */
 export async function mergedSource(url: string, claimed: ClaimedSource, fetcher: Fetcher = fetch,
   trust: SourceTrust | null = null): Promise<MergedSource> {
-  // OMA_MERGED_SOURCE_TRUST (above): an authenticated copy stands for GitHub's, except in an audit.
-  const trusted = claimed !== null && trust !== null && (await trust.on());
-  if (trusted && !trust!.audit()) return { ok: true, src: claimed!.source, from: "trusted" };
+  // OMA_MERGED_SOURCE_TRUST (above): an authenticated copy stands for GitHub's, except in an audit. Round 2: a trust
+  // that throws or does not answer in TRUST_WAIT_MS is off for this credit (it reads GitHub, as without the switch).
+  const trusted = claimed !== null && trust !== null && (await within(() => trust.on(), TRUST_WAIT_MS, false)) === true;
+  let audited = true;
+  try { audited = !trusted || trust!.audit(); } catch { audited = true; }
+  if (trusted && !audited) return { ok: true, src: claimed!.source, from: "trusted" };
   let status = 0;
   try {
     const res = await fetcher(url, { cache: "no-store", signal: AbortSignal.timeout(claimed ? 3000 : 10000) });
@@ -162,7 +291,8 @@ export async function mergedSource(url: string, claimed: ClaimedSource, fetcher:
       const githubBlob = claimed ? await gitBlobSha(src) : "";
       if (claimed && githubBlob !== claimed.blob) {
         console.error("merged source: the credit workflow's copy differs from GitHub's", url);
-        if (trusted) await trust!.trip({ url, claimedBlob: claimed.blob, githubBlob });
+        // (round 2: the trip's own failure or wait never changes this credit's answer, GitHub's copy)
+        if (trusted) await within(() => trust!.trip({ url, claimedBlob: claimed.blob, githubBlob }), TRUST_WAIT_MS, undefined);
       }
       return { ok: true, src, from: "github" };
     }

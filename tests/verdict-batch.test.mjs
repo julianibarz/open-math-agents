@@ -6,6 +6,7 @@ import { registerHooks } from 'node:module';
 
 const stubs = {
   'server-only': 'export {};',
+  'cloudflare:workers': 'export const env = {}; export function waitUntil(p) { p.catch(() => {}); }',   // (lib/edgecache.ts)
   '@/lib/site': 'export const REPO="o/r", SITE="https://example.test";',
   '@/data/utility.json': 'export default {};',
   '@/lib/desk': `export const json=(b,status=200)=>Response.json(b,{status});

@@ -17,7 +17,9 @@ export default defineConfig({
     // sends nothing and Cloudflare keeps the setting it has (on): so it is set here.
     previewUrls: false,
     // Workers Logs for 1% of requests (enough to rank the CPU-heavy routes; console.error lines are sampled too). Kept
-    // here because a deploy resets what is set in the dashboard.
+    // here because a deploy resets what is set in the dashboard. Sampling is per request, so an ALERT line is usually
+    // not kept: what must not be lost is stored, not only logged (the merged-source trust trip: DESK_KV
+    // credit:merged-source-trust-off:v1 and the SUBMISSIONS row merged_source_trust, lib/mergedsource.ts).
     observability: { enabled: true, headSamplingRate: 0.01 },
     assets: {
       htmlHandling: "none",
