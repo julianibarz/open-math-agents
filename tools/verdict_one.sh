@@ -579,6 +579,11 @@ land_api_stopped() {  # 0: the stop is on main now; a read that fails counts as 
   fi
   return 0
 }
+land_api_recheck() {  # before each merge API attempt of a checking server's accept: the stop read again on the live main
+  [[ -n ${LAND_AUDIT_REMOTE:-} ]] || return 0
+  if (( ${LAND_API_READ:-0} )); then LAND_API_READ=0; return 0; fi   # (the read just made, before the first attempt)
+  ! land_api_stopped || land_audit_hold "on main, read before a merge API attempt"
+}
 if [[ $VERDICT == accepted && ${VERDICT_MODE:-} == batch ]] && jq -e '.checker == "remote"' artifact/verdict.json > /dev/null 2>&1; then
   if [[ -e ${GITHUB_WORKSPACE:-.}/base/.github/land-audit-stop || -e base/.github/land-audit-stop ]]; then
     land_audit_hold "on main"
@@ -1076,8 +1081,10 @@ case "$VERDICT" in
       # (the land audit: the merge API cannot pin the main it merges on; a checking server's accept goes through it only
       # while the stop is not on main as read just before, and its message names it, as tools/git_merge.sh's does)
       LAND_API_MSG=(); LAND_PR_MSG=()
+      LAND_API_READ=0
       if [[ -n ${LAND_AUDIT_REMOTE:-} ]]; then
         land_api_stopped && land_audit_hold "on main, read before the merge API"
+        LAND_API_READ=1   # (read for the first attempt: land_api_recheck reads again before every later one)
         LAND_API_LINE="Land-audit: leanfast $FPATH"; [[ ! $LAND_AUDIT_REMOTE =~ ^[0-9a-f]{40}$ ]] || LAND_API_LINE+=" $LAND_AUDIT_REMOTE"
         LAND_API_MSG=(-f "commit_message=$LAND_API_LINE"); LAND_PR_MSG=(--body "$LAND_API_LINE")
       fi
@@ -1095,7 +1102,7 @@ case "$VERDICT" in
       for (( TRY = 1; TRY <= MERGE_API_TRIES; TRY++ )); do
         if [[ ${OMA_WRITER_SPACING:-} == 1 && -n ${OMA_ORDER_ROW:-} &&
               -e ${OMA_ORDER_ROW%/*}/.graphql-merge/${OMA_ORDER_ROW##*/} ]]; then
-          HTTP_RC=0
+          HTTP_RC=0; land_api_recheck
           OUT="$(writer_api_merge pr merge "$PR" --repo "$REPO" --squash --match-head-commit "$HEAD_SHA" "${LAND_PR_MSG[@]}" 2>&1)" || HTTP_RC=$?
           if [[ $HTTP_RC == 75 ]]; then exit 1; fi
           if [[ $HTTP_RC == 0 ]]; then MERGED=1; break; fi
@@ -1104,7 +1111,7 @@ case "$VERDICT" in
         fi
                 # REST first (its answer carries the merge commit and it spares the small GraphQL budget); when it answers
         # "Resource not accessible by integration", as it does for many of these pull requests, gh pr merge (GraphQL).
-        HTTP_RC=0
+        HTTP_RC=0; land_api_recheck
         if OUT="$(writer_api_merge api -X PUT "repos/$REPO/pulls/$PR/merge" -f merge_method=squash -f sha="$HEAD_SHA" "${LAND_API_MSG[@]}" 2>&1)"; then
           MERGED=1; MERGE_SHA="$(printf '%s' "$OUT" | jq -r '.sha // empty' 2>/dev/null || true)"; break
         else HTTP_RC=$?; fi
@@ -1118,7 +1125,7 @@ case "$VERDICT" in
             fi
             exit 1
           fi
-          HTTP_RC=0
+          HTTP_RC=0; land_api_recheck
           OUT="$(writer_api_merge pr merge "$PR" --repo "$REPO" --squash --match-head-commit "$HEAD_SHA" "${LAND_PR_MSG[@]}" 2>&1)" || HTTP_RC=$?
           if [[ $HTTP_RC == 75 ]]; then exit 1; fi
           if [[ $HTTP_RC == 0 ]]; then

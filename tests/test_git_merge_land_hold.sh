@@ -90,5 +90,26 @@ wait "$a"; wait "$b"
   fail "4: exit $(cat "$fixture/rc11")/$(cat "$fixture/rc12")"
 git --git-dir="$fixture/origin.git" log --format=%B "$MAIN0..main" | grep -qx "Land-audit: leanfast proofs/p11.lean $ENV" || fail "4: no Land-audit line"
 
+# 5. (round 3) The stop read for a slot-objects group build: its stage holds only refs, and main's objects are reached
+# through push_env (GIT_ALTERNATE_OBJECT_DIRECTORIES). land_stop_on reads with them: the stop on main is seen with the
+# switch off too (no "unreadable, so not stopped"), and a main without it is read as such with the switch on
+setup 1
+src=$(awk '/^land_stop_on\(\) \{/{p=1} p{print} p && /^}$/{exit}' "$here/tools/git_merge.sh")
+stage="$fixture/stage.git"; rm -rf "$stage"; git init -q --bare "$stage"   # (no objects of its own)
+mkdir -p "$fixture/gw/base/.github"
+for sw in off on; do
+  echo "$sw" > "$fixture/gw/base/.github/land-audit"
+  rc=0; ( G=git; GITHUB_WORKSPACE="$fixture/gw"; eval "$src"
+          push_context=(--no-lazy-fetch --git-dir="$stage"); push_env=("GIT_ALTERNATE_OBJECT_DIRECTORIES=$fixture/origin.git/objects")
+          land_stop_on "$MAIN0" "${push_context[@]}" ) || rc=$?
+  [[ $rc == 0 ]] || fail "5 ($sw): the stop on a slot-objects stage's main not seen"
+done
+git -C "$fixture/seed" rm -q .github/land-audit-stop && git -C "$fixture/seed" commit -qm "no stop" && MAIN1=$(git -C "$fixture/seed" rev-parse HEAD)
+git -C "$fixture/seed" push -q "file://$fixture/origin.git" main
+rc=0; ( G=git; GITHUB_WORKSPACE="$fixture/gw"; eval "$src"
+        push_context=(--no-lazy-fetch --git-dir="$stage"); push_env=("GIT_ALTERNATE_OBJECT_DIRECTORIES=$fixture/origin.git/objects")
+        land_stop_on "$MAIN1" "${push_context[@]}" ) || rc=$?
+[[ $rc == 1 ]] || fail "5 (on): a slot-objects stage's main without the stop read as stopped (exit $rc)"
+
 if (( fails )); then echo "test_git_merge_land_hold: $fails FAILED"; exit 1; fi
 echo "test_git_merge_land_hold: ok"

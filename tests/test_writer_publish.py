@@ -238,7 +238,9 @@ class PublisherTest(unittest.TestCase):
         messages = [self.git('show', '-s', '--format=%B', member['merge']) for member in plan['members']]
         self.assertNotIn('Land-audit:', messages[0])
         self.assertIn(f'Land-audit: leanfast proofs/known2.lean {env}', messages[1])
-        self.assertNotIn('Land-audit:', messages[2])  # (not known on this runner: no line; held under the stop)
+        # (round 3: not known on this runner (no verdict file): taken as the server's accept, named with no main, so it
+        # is audited all the same; held under the stop)
+        self.assertEqual(messages[2].strip().splitlines()[-1], 'Land-audit: leanfast proofs/known3.lean')
         returned = []
         plan, rows = writer.prepare(self.repo, self.github, self.tips, self.rows, read, lambda row: True, {},
                                     self.root / 's2', returned, audit=(marks, True))

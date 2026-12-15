@@ -179,10 +179,12 @@ echo '{"verdict":"accepted","reason":"kernel accepted"}' > "$out"
     run_tool('plan', '--repo', str(mirror), '--state', str(p1s), '--out', str(p1t), '--main', main1, '--census',
              str(census), '--now', '2000')
     check((p1t / 'cursor').read_text().strip() == main1 and len(la.jsonl(p1t / 'queue.jsonl')) == 5, 'plan: the scan resumes at the cursor')
-    # (a first run with no start_at begins at main: nothing old is audited)
+    # (round 3: a first run with no start_at never begins at main, which would skip what landed since the audit's own
+    # landing: FATAL, nothing scanned, no cursor; the workflow gives the commit that added land-audit.yml)
     p1c = fx / 'p1c'
     run_tool('plan', '--repo', str(mirror), '--state', str(st0), '--out', str(p1c), '--main', main1, '--now', '2000')
-    check(la.jsonl(p1c / 'plan.jsonl') == [] and (p1c / 'cursor').read_text().strip() == main1, 'plan: first run at main')
+    check(la.jsonl(p1c / 'plan.jsonl') == [] and (p1c / 'FATAL').exists() and 'first run needs start_at' in read(p1c / 'FATAL')
+          and not (p1c / 'cursor').exists(), f"plan: a first run without start_at: {read(p1c / 'FATAL')!r}")
     # (a cursor not on main: FATAL, nothing scanned, the state kept)
     stx, pxx = fx / 'stx', fx / 'pxx'
     stx.mkdir()
@@ -724,6 +726,111 @@ elif url.endswith('/zip'):
     check("LAND_AUDIT_PER_JOB || '5'" in wf, 'workflow: 5 files a job')
     check('force_start_at' in wf and '--last-cursor' in wf and '--state-present' in wf and 'out/ALL-FAULT' in rec_job
           and 'plan/census-problem.txt' in rec_job, 'workflow: a damaged state, all-fault and the census problem red')
+
+    # ---- round 3 ----
+    # (B) a long Lean log whose error comes early: check.sh keeps only its last 6,000 characters, so the error line is
+    # cut off the verdict's log; the auditor's own copy of Lean's messages (the lake wrapper in the sandbox) still sees
+    # the error: a rejection (a MISMATCH), not a fault. A long log with no error at all stays a fault.
+    import types
+    ws3, elan3, work3 = fx / 'ws3', fx / 'elan3', fx / 'work3'
+    for d in (ws3 / 'tools', ws3 / 'proofs', elan3 / 'bin', work3):
+        d.mkdir(parents=True, exist_ok=True)
+    (ws3 / 'tools/check.sh').write_text(r"""#!/usr/bin/env bash
+f=$1; out=$2
+MSGS="$(timeout 60 lake env lean --json "$f" 2>/dev/null)"; RC=$?
+LOG="$(printf '%s\n' "$MSGS" | python3 -I -c '
+import json, sys
+for line in sys.stdin.read().split("\n"):
+    try:
+        m = json.loads(line)
+        line = m["data"] if m["severity"] == "information" else "%s:%d:%d: %s: %s" % (m["fileName"], m["pos"]["line"], m["pos"]["column"], m["severity"], m["data"])
+    except (ValueError, KeyError):
+        pass
+    print(line)')"
+L="$LOG"; [ "${#L}" -le 6000 ] || L="${L: -6000}"
+[ $RC -eq 1 ] || { echo "{\"verdict\":\"fault\",\"reason\":\"exit $RC\"}" > "$out"; exit 2; }
+python3 -I -c 'import json,sys; print(json.dumps(dict(verdict="rejected", reason="does not compile", log=sys.argv[1])))' "$L" > "$out"
+exit 1
+""")
+    (elan3 / 'bin/lake').write_text(r"""#!/usr/bin/env bash
+[[ $1 == env && $2 == lean && $3 == --json ]] || exit 3
+grep -q NOERR "$4" || printf '{"severity":"error","pos":{"line":3,"column":4},"fileName":"%s","data":"type mismatch"}\n' "$4"
+for i in $(seq 300); do printf '{"severity":"information","pos":{"line":5,"column":0},"fileName":"%s","data":"trace %s ...................."}\n' "$4" "$i"; done
+exit 1
+""")
+    os.chmod(ws3 / 'tools/check.sh', 0o755)
+    os.chmod(elan3 / 'bin/lake', 0o755)
+    (ws3 / 'proofs/long.lean').write_text('theorem x : False := by simp\n')
+    (ws3 / 'proofs/noerr.lean').write_text('NOERR\n')
+    a3 = types.SimpleNamespace(oma_fc='', elan_home=str(elan3), bwrap=str(bwrap), check_timeout=60)
+    os.environ['BWRAP_LOG'] = str(fx / 'bwrap3.log')
+    os.environ['CHECK_LOG'] = str(fx / 'check3.log')
+    try:
+        got = la.run_check(a3, ws3, work3, 'long', 'proofs/long.lean', __import__('time').time() + 300)
+        rc, verdict, tail, errors = got
+        check(rc == 1 and isinstance(verdict, dict) and verdict.get('reason') == 'does not compile'
+              and not la.ERROR_LINE.search(verdict.get('log', '')) and len(verdict.get('log', '')) <= 6000,
+              f'run_check: the long log cut, the error line gone from it (as check.sh keeps it): rc {rc} {str(verdict)[:200]}')
+        check(errors == 1, f'run_check: the error counted from Lean\'s own messages, in full: {errors}')
+        check(la.classify(verdict, rc) == 'fault' and la.classify(verdict, rc, errors) == 'rejected',
+              'classify: a Lean error cut off the log is a rejection, not a fault')
+        rc, verdict, tail, errors = la.run_check(a3, ws3, work3, 'noerr', 'proofs/noerr.lean', __import__('time').time() + 300)
+        check(rc == 1 and errors == 0 and la.classify(verdict, rc, errors) == 'fault', f'run_check: no error at all is a fault: {errors}')
+        bw3 = read(fx / 'bwrap3.log')
+        check(f'--ro-bind {work3 / "lake-shim"} {work3 / "lake-shim"}' in bw3 and 'LAND_AUDIT_LEAN_LOG' in bw3,
+              f'sandbox: the lake wrapper bound read-only, its copy in the results directory: {bw3[-300:]}')
+    except Exception as error:   # (an auditor that does not count Lean's errors)
+        check(False, f'run_check: Lean\'s errors not counted: {error!r}')
+
+    # (F) a damaged state (the branch there): a queue file with a bad line, or no queue.jsonl, is red as a damaged
+    # cursor is (FATAL, nothing scanned, the state kept), never a queue silently shorter; a start_at resumes
+    good_item = dict(id=f'site:{c1}:statements/s2.lean:', source='site', commit=c1, path='statements/s2.lean', tries=0, queued=1)
+    for k, files in enumerate(({'queue.jsonl': json.dumps(good_item) + '\n{"id": "x", "sou\n'},
+                               {},
+                               {'queue.jsonl': json.dumps(good_item) + '\n["not", "an", "object"]\n'},
+                               {'queue.jsonl': json.dumps(good_item) + '\n', 'prs.jsonl': 'garbage\n'},
+                               {'queue.jsonl': json.dumps(good_item) + '\n', 'remote.jsonl': '{"pr": 1}\n{\n'})):
+        stq, pq = fx / f'stq{k}', fx / f'pq{k}'
+        stq.mkdir()
+        (stq / 'cursor').write_text(c1 + '\n')
+        for name, text in files.items():
+            (stq / name).write_text(text)
+        r = run_tool('plan', '--repo', str(mirror), '--state', str(stq), '--out', str(pq), '--main', main1, '--state-present', '--now', '2000')
+        check(r.returncode == 0 and (pq / 'FATAL').exists() and 'damaged' in read(pq / 'FATAL') and la.jsonl(pq / 'plan.jsonl') == []
+              and read(pq / 'cursor').strip() == c1 and read(pq / 'queue.jsonl') == files.get('queue.jsonl', ''),
+              f'plan: a damaged queue file ({sorted(files) or "no queue.jsonl"}) is FATAL, the state kept: {read(pq / "FATAL")!r}')
+    pq0r = fx / 'pq0r'
+    run_tool('plan', '--repo', str(mirror), '--state', str(fx / 'stq0'), '--out', str(pq0r), '--main', main1, '--state-present',
+             '--start-at', c0, '--now', '2000')
+    q0r = la.jsonl(pq0r / 'queue.jsonl')
+    check(not (pq0r / 'FATAL').exists() and read(pq0r / 'cursor').strip() == main1 and len(q0r) == 3
+          and 'damaged' in read(pq0r / 'summary.txt'), f'plan: a damaged queue resumes at start_at: {len(q0r)} {read(pq0r / "summary.txt")!r}')
+    stok, pok = fx / 'stok', fx / 'pok'
+    stok.mkdir()
+    (stok / 'cursor').write_text(c1 + '\n')
+    (stok / 'queue.jsonl').write_text('')
+    run_tool('plan', '--repo', str(mirror), '--state', str(stok), '--out', str(pok), '--main', main1, '--state-present', '--now', '2000')
+    check(not (pok / 'FATAL').exists(), f"plan: an empty queue is no damage: {read(pok / 'FATAL')!r}")
+
+    # (H) the dedicated writer's line for a row whose verdict file was not on its runner names no main: the census's
+    # main for that head is taken (the env, for the prerequisite check)
+    hh = head_commit('hh41')
+    ch = land({'statements/h41.lean': 'h41\n'}, 'statements/h41.lean (#41)\n\nLand-audit: leanfast statements/h41.lean', second=hh)
+    sh('git', '-C', str(mirror), 'fetch', '-q', 'origin', '+main:main')
+    sth, ph = fx / 'sth', fx / 'ph'
+    sth.mkdir()
+    (sth / 'cursor').write_text(sh('git', 'rev-parse', f'{ch}^', cwd=seed).stdout.strip() + '\n')
+    czh = fx / 'census-h.jsonl'
+    czh.write_text(json.dumps(dict(pr=41, head=hh, verdict='accepted', checker='remote', t=9000, env_commit=e12)) + '\n')
+    run_tool('plan', '--repo', str(mirror), '--state', str(sth), '--out', str(ph), '--main', ch, '--now', '9100', '--census', str(czh))
+    qh = {x['commit']: x for x in la.jsonl(ph / 'queue.jsonl')}
+    check(qh.get(ch, {}).get('env') == e12, f'plan: a line with no main takes the census\'s: {qh.get(ch)}')
+
+    # (G, ship state) the workflow's first run starts at the commit that added it; the switch ships as shadow
+    check('path=.github/workflows/land-audit.yml' in wf and 'first-start' in wf, 'workflow: a first run from the commit that added it')
+    save_step = wf.split('- name: Save the state (land-audit-state)')[1].split('- name:')[0]
+    check('plan/FATAL' in save_step and 'exit 0' in save_step, 'workflow: a stopped scan (FATAL) saves nothing over the state')
+    check(la.mode_of((ROOT / '.github/land-audit').read_text()) == 'shadow', 'the switch ships as shadow')
 finally:
     shutil.rmtree(fx, ignore_errors=True)
 

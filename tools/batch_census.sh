@@ -363,8 +363,12 @@ for line in open(os.path.join(t, "verdicts.jsonl"), encoding="utf-8"):
         k, when = (str(int(d["pr"])), str(d["head"])), int(d.get("t", 0))
     except Exception:
         continue
-    if when >= newest.get(k, (-1, False))[0]:
-        newest[k] = when, d.get("checker") == "remote" and d.get("verdict") == "accepted"
+    remote = d.get("checker") == "remote" and d.get("verdict") == "accepted"
+    old = newest.get(k)
+    if old is None or when > old[0]:
+        newest[k] = when, remote
+    elif when == old[0]:
+        newest[k] = when, old[1] and remote   # (the same second: the stock verdict, the newer word, wins)
 with open(os.path.join(out, "recheck.tsv"), "w") as recovery:
     for (pr, head), (when, mark) in done.items():
         if (checkpoint and (when < time.time() - 6 * 3600 or when > time.time() + 300)
@@ -374,7 +378,7 @@ with open(os.path.join(out, "recheck.tsv"), "w") as recovery:
         elif (f"landhold.{pr}.{head}" in markers and f"pr.{pr}.{head}" not in markers
                 and newest.get((pr, head), (0, True))[1]):
             recovery.write(f"{pr}\t{head}\t{when}\n")
-seen, lines, now = set(), [], time.time()
+seen, lines, now = {}, [], time.time()
 for line in open(os.path.join(t, "verdicts.jsonl"), encoding="utf-8"):
     try:
         d = json.loads(line)
@@ -382,7 +386,18 @@ for line in open(os.path.join(t, "verdicts.jsonl"), encoding="utf-8"):
         continue
     k = (d.get("pr"), d.get("head"))
     if k not in seen and now - d.get("t", 0) <= 10800:
-        seen.add(k); lines.append(json.dumps(d, ensure_ascii=False) + "\n")
+        seen[k] = len(lines), d; lines.append(json.dumps(d, ensure_ascii=False) + "\n")
+    elif k in seen and now - d.get("t", 0) <= 10800:
+        # (the land audit: a checking server's accept kept here gives way to a newer verdict of the same head that is
+        # not one, the batch checker's stock recheck of a held accept, so the next census and the merger read that)
+        i, kept = seen[k]
+        try:
+            newer = (isinstance(kept, dict) and kept.get("checker") == "remote" and d.get("checker") != "remote"
+                     and int(d.get("t", 0)) >= int(kept.get("t", 0)))
+        except (TypeError, ValueError):
+            newer = False
+        if newer:
+            seen[k] = i, d; lines[i] = json.dumps(d, ensure_ascii=False) + "\n"
 with open(os.path.join(out, "done.tsv"), "w") as f:
     for (pr, head), (when, mark) in done.items():
         f.write(f"{pr}\t{head}\t{when}" + ("\t" + mark if mark else "") + "\n")

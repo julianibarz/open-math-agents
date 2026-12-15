@@ -195,9 +195,13 @@ fi
 # (land_hold_requests), right before the push; the slot is told so (exit 4: tools/verdict_one.sh land_audit_hold keeps
 # the review, its row and its file turn). A tree that cannot be read counts as the stop while the auditor's switch (the
 # dispatcher's base/.github/land-audit, first word) is on or shadow; off, absent or unreadable: as main.
-land_stop_on() {  # $1 a main commit, then the push's git options: 0 when the stop is on it
+# The read uses the push's own git options and environment (push_context, push_env: a slot-objects group build's stage
+# needs its GIT_ALTERNATE_OBJECT_DIRECTORIES to see main's tree), so the main pushed is the main read.
+land_stop_on() {  # $1 a main commit, then the push's git options (and push_env, the caller's): 0 when the stop is on it
   local out w
-  if out=$(GIT_NO_LAZY_FETCH=1 $G "${@:2}" ls-tree "$1" -- .github/land-audit-stop 2>/dev/null); then [[ -n $out ]]; return; fi
+  if out=$(env GIT_NO_LAZY_FETCH=1 ${push_env[@]+"${push_env[@]}"} $G "${@:2}" ls-tree "$1" -- .github/land-audit-stop 2>/dev/null); then
+    [[ -n $out ]]; return
+  fi
   w=$(awk 'NF {print $1; exit}' "${GITHUB_WORKSPACE:-.}/base/.github/land-audit" 2>/dev/null) || w=""
   [[ $w == on || $w == shadow ]]
 }

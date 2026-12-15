@@ -275,4 +275,83 @@ done
 grep -q 'merge_method=squash -f sha="$HEAD_SHA" "${LAND_API_MSG\[@\]}"' "$here/tools/verdict_one.sh" || fail "14: the REST merge does not carry the message"
 [[ $(grep -c -- '--squash --match-head-commit "$HEAD_SHA" "${LAND_PR_MSG\[@\]}"' "$here/tools/verdict_one.sh") == 2 ]] || fail "14: gh pr merge does not carry the message"
 
+# ---- round 3 ----
+# 15. The merger (tools/merger_loop.sh verdict): while the stop is on main, a held head's own recheck (the batch
+# checker's stock verdict, a new row of the same pull request and head) is not held: a stock accept and a stock rejection
+# go to their worker as any verdict does, and settle the hold (the head's verdict, the mark gone). Only the checking
+# server's accept is held again without a worker.
+(
+  ROOT="$fx/m15"; mkdir -p "$ROOT/done" "$ROOT/base/.github" "$ROOT/base_1/tools"
+  h=$(printf 'b%.0s' {1..40}); echo stop > "$ROOT/base/.github/land-audit-stop"
+  printf '#!/bin/bash\necho "$(jq -c . artifact/verdict.json)" >> "%s/calls"\nexit 0\n' "$ROOT" > "$ROOT/base_1/tools/verdict_one.sh"
+  unset OMA_DEDICATED_WRITER_STORE OMA_ORDER_TICKET; REPO=o/r
+  row() {  # $1 row id, $2 verdict.json
+    mkdir -p "$ROOT/batch/$1"; echo 62 > "$ROOT/batch/$1/pr.txt"; echo "$2" > "$ROOT/batch/$1/verdict.json"
+    ORDER_RETRY=0; verdict "$1" "$h" 3 link 0 1 success "batch #62" batch > /dev/null
+  }
+  for v in '{"verdict":"accepted","reason":""}' '{"verdict":"rejected","reason":"does not compile"}'; do
+    rm -f "$ROOT/calls" "$ROOT/done/pr.62.$h"; : > "$ROOT/done/landhold.62.$h"
+    row b62-bbbbbbbbbbbb '{"verdict":"accepted","checker":"remote"}'
+    (( ORDER_RETRY == 1 )) && [[ ! -e $ROOT/calls ]] || echo "15: the server's accept not held again without a worker"
+    row b62-bbbbbbbbbbbb-r1 "$v"
+    [[ $(cat "$ROOT/calls" 2>/dev/null) == "$(jq -c . <<< "$v")" ]] || echo "15: the stock recheck ($v) skipped under the stop: $(cat "$ROOT/calls" 2>/dev/null)"
+    (( ORDER_RETRY == 0 )) && [[ -e $ROOT/done/pr.62.$h && ! -e $ROOT/done/landhold.62.$h ]] ||
+      echo "15: the stock recheck ($v) did not settle the hold"
+  done
+) > "$fx/m15.out" 2>&1
+while IFS= read -r line; do [[ $line == 15:* ]] && fail "$line"; done < "$fx/m15.out"
+grep -q '^15:' "$fx/m15.out" || [[ ! -s $fx/m15.out ]] || fail "15: $(head -c 300 "$fx/m15.out")"
+
+# 16. The merge API fallback (tools/verdict_one.sh): the stop is read again before every attempt, not only the first.
+# A first attempt refused as a race ("Base branch was modified"), the stop on main by the second: held, never merged
+loop=$(awk '/^      MERGE_API_TRIES=2$/{p=1} p{print} p && /^      done$/{exit}' "$here/tools/verdict_one.sh")
+[[ -n $loop ]] || fail "16: the merge API loop not found"
+V="$fx/v16"; mkdir -p "$V/artifact" "$V/base/.github" "$V/bin"; cp "$v51" "$V/artifact/verdict.json"; echo on > "$V/base/.github/land-audit"
+printf '#!/bin/sh\nprintf "%%s\\trefs/heads/main\\n" "%s"\n' "$C0" > "$V/bin/git"
+cat > "$V/bin/gh" <<GH
+#!/bin/bash
+n=\$(( \$(cat "$V/reads" 2>/dev/null || echo 0) + 1 )); echo "\$n" > "$V/reads"
+(( n >= \${STOP_FROM:-99} )) && { echo file; exit 0; }
+echo "gh: Not Found (HTTP 404)"; exit 1
+GH
+chmod +x "$V/bin/git" "$V/bin/gh"
+lrun() { ( cd "$V" && prepath_disarm() { :; }; VERDICT=rejected; PR=51; FPATH=statements/n1.lean; GITHUB_WORKSPACE=$V; REPO=o/r
+           HEAD_SHA=$C0; eval "$hunk"; PATH="$V/bin:$PATH"; sleep() { :; }
+           writer_api_merge() { echo "\$*" >> "$V/merges"; echo "Base branch was modified. Review and try the merge again."; return 1; }
+           LAND_AUDIT_REMOTE=$C0; eval "$api"; MERGED=0; eval "$loop"; echo "MERGED=$MERGED" ); }
+rm -f "$V/reads" "$V/merges" "$V/land-hold.flag"
+out=$(STOP_FROM=2 lrun) && fail "16: the second merge API attempt made with the stop on main: $out"
+[[ -e $V/land-hold.flag && $out == *"held: land audit stop"* && $(wc -l < "$V/merges") == 1 ]] ||
+  fail "16: not held before the second attempt: $out (attempts $(wc -l < "$V/merges" 2>/dev/null))"
+rm -f "$V/reads" "$V/merges" "$V/land-hold.flag"
+out=$(lrun) || fail "16: held with no stop: $out"
+[[ $(wc -l < "$V/merges") == 2 && $(cat "$V/reads") == 2 && $out == *MERGED=0 ]] || fail "16: no stop: $(cat "$V/reads") reads for $(wc -l < "$V/merges") attempts: $out"
+
+# 17. The lanes that read the switch and the stop from their own checkout have .github in it: batch-check.yml's worker
+# (both checkouts that run tools/batch_check.sh), and batch-pr.yml's site lanes (the batch job's, and the split's claim
+# and land jobs: their checkouts and the main they clone)
+python3 -I - "$here/.github/workflows" <<'PY' || fail "17: a lane's checkout leaves out .github"
+import sys, yaml
+d = sys.argv[1]
+bad = []
+for name, jobs in (("batch-check.yml", None), ("batch-pr.yml", ("batch", "site_claim", "site_land"))):
+    w = yaml.safe_load(open(f"{d}/{name}"))
+    for job, spec in w["jobs"].items():
+        steps = spec.get("steps") or []
+        runs = "\n".join(str(s.get("run", "")) for s in steps)
+        if name == "batch-check.yml" and "batch_check.sh" not in runs:
+            continue
+        if jobs and job not in jobs:
+            continue
+        for s in steps:
+            sp = (s.get("with") or {}).get("sparse-checkout")
+            if str(s.get("uses", "")).startswith("actions/checkout") and sp and ".github" not in sp.split():
+                bad.append(f"{name} {job}: checkout {sp.split()}")
+        for line in runs.splitlines():
+            if "sparse-checkout set" in line and ".github" not in line.split():
+                bad.append(f"{name} {job}: {line.strip()}")
+print("\n".join(bad), file=sys.stderr)
+sys.exit(1 if bad else 0)
+PY
+
 if (( FAILS == 0 )); then echo "land audit lanes: all checks passed"; else echo "land audit lanes: $FAILS FAILED"; exit 1; fi

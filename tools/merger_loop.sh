@@ -1053,7 +1053,10 @@ verdict() {  # $1 run id, $2 head sha, $3 attempt, $4 url, $5 old (1/0), $6 slot
   # Held by the land audit's stop (tools/verdict_one.sh land_audit_hold: done/landhold.<pr>.<head>, below): while the stop
   # is still on main as this merger reads it, kept again (row and file turn) without a worker or a read; the batch
   # checker's new verdict for this head (the census lists it at once) is a new row, whose receipt retires this one above.
-  if [[ -e "$ROOT/done/landhold.$PR.$SHA" && -e "$ROOT/base/.github/land-audit-stop" ]]; then
+  # Only the checking server's accept is held so: that new row, the stock check's accept or rejection of the same head,
+  # goes to its worker as any verdict does, stop or no stop (it is what settles the hold).
+  if [[ -e "$ROOT/done/landhold.$PR.$SHA" && -e "$ROOT/base/.github/land-audit-stop" && $MODE == batch ]] &&
+     jq -e '.verdict == "accepted" and .checker == "remote"' "$W/artifact/verdict.json" > /dev/null 2>&1; then
     ORDER_RETRY=1
     echo "$(date -u +%H:%M:%S) #$PR run $ID.$ATT: held: land audit stop still on main, no verdict yet" >> "$ROOT/vlog.txt"
     return 0

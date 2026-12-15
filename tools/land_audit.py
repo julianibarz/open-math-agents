@@ -83,6 +83,32 @@ def jsonl(path):
     return rows
 
 
+def state_jsonl(path, required, need=()):
+    """A state file's rows, read strictly: (rows, problem or None). A line that is not a JSON object (or lacks a key of
+    need, a string), a file that cannot be read, or a required file that is missing is a problem: never skipped quietly
+    (jsonl() does that, for the census and the results, whose stray lines are not ours)."""
+    p = Path(path)
+    if not p.exists():
+        return [], (f'{p.name} is missing' if required else None)
+    try:
+        text = p.read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError) as error:
+        return [], f'{p.name} cannot be read ({str(error)[:100]})'
+    rows, bad = [], 0
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            row = None
+        if isinstance(row, dict) and all(isinstance(row.get(k), str) and row[k] for k in need):
+            rows.append(row)
+        else:
+            bad += 1
+    return rows, (f'{p.name} has {bad} damaged line(s)' if bad else None)
+
+
 def write_jsonl(path, rows):
     Path(path).write_text(''.join(json.dumps(r, sort_keys=True) + '\n' for r in rows), encoding='utf-8')
 
@@ -180,9 +206,13 @@ def plan(args):
 
     notes = []
     cursor = read_text(state / 'cursor').strip()
-    queue = jsonl(state / 'queue.jsonl')
-    remote = jsonl(state / 'remote.jsonl')
-    prs = jsonl(state / 'prs.jsonl')
+    # (the queue files of a state that is there (--state-present) are read strictly: a damaged line or a missing
+    # queue.jsonl is red, as a damaged cursor is, never a queue silently shorter. Resumed only from a start_at, whose
+    # scan queues the landings again)
+    queue, bad_q = state_jsonl(state / 'queue.jsonl', args.state_present, ('id', 'source', 'commit'))
+    remote, bad_r = state_jsonl(state / 'remote.jsonl', False)
+    prs, bad_p = state_jsonl(state / 'prs.jsonl', False)
+    damaged = '; '.join(x for x in (bad_q, bad_r, bad_p) if x)
     # The last cursor known: the state's own; else the last good one of the state branch's recent history (the workflow
     # reads it: --last-cursor). A start_at newer than it would skip the landings between them: refused, unless forced.
     last = cursor if OID.fullmatch(cursor) else (args.last_cursor if OID.fullmatch(args.last_cursor or '') else '')
@@ -195,7 +225,15 @@ def plan(args):
                     'would never be audited; give an older start_at (or force_start_at)')
         return None
 
-    if args.state_lost:
+    if damaged and not args.state_lost:
+        if not start_at:
+            return fatal(f'the state of land-audit-state is damaged ({damaged}): nothing scanned; run the workflow with '
+                         'start_at (a main commit from before the last audited landing) to resume')
+        if (why := bad_start(start_at)):
+            return fatal(f'the state of land-audit-state is damaged ({damaged}) and {why}: nothing scanned')
+        notes.append(f'the state was damaged ({damaged}): resumed from start_at {start_at[:12]}')
+        cursor = start_at
+    elif args.state_lost:
         # (the state branch is gone while its birth tag is there: never a silent new start at main, which would skip
         # every landing since the lost cursor)
         if not start_at:
@@ -215,8 +253,16 @@ def plan(args):
                 return fatal(f'the cursor of land-audit-state is missing or damaged and {why}: nothing scanned')
             notes.append(f'the cursor was missing or damaged: resumed from start_at {start_at[:12]}')
         else:
-            notes.append(f'first run: from {(start_at or main)[:12]}')
-        cursor = start_at or main
+            # (a first run starts at start_at, never at main: the landings between the audit's own landing on main and
+            # its first run would be skipped. The workflow gives the commit that added land-audit.yml when no start_at
+            # is given (the commits API, path history), so a first run only needs an operator when that lookup fails)
+            if not start_at:
+                return fatal('a first run needs start_at (no land-audit-state yet): nothing scanned; run the workflow with '
+                             'start_at (the main commit that added .github/workflows/land-audit.yml, or older)')
+            if (why := bad_start(start_at)):
+                return fatal(f'a first run, and {why}: nothing scanned')
+            notes.append(f'first run: from {start_at[:12]}')
+        cursor = start_at
     elif not is_ancestor(args.repo, cursor, main):
         if start_at and not (why := bad_start(start_at)):
             notes.append(f'the cursor {cursor[:12]} is not on main: resumed from start_at {start_at[:12]}')
@@ -274,6 +320,10 @@ def plan(args):
                         if email != BOT_EMAIL:
                             accepted = sorted(heads.get(row['pr'], ()))
                             env = acc[(row['pr'], accepted[0])][1] if accepted else ''
+                        elif not env:
+                            # (a line with no main: the dedicated writer's, for a row whose verdict file was not on its
+                            # runner (tools/writer_publish.py); the census's main for that head, when it has one)
+                            env = acc.get((row['pr'], row['head']), (0, ''))[1] if row['head'] else ''
                         enqueue(dict(source='batch-remote', commit=sha, path=None, named=mk.group(1), pr=row['pr'],
                                      head=row['head'], env=env, landed=when))
                         row['queued'] = True
@@ -330,9 +380,11 @@ def changed_paths(repo, commit):
     return [p for p in raw.split('\0') if p]
 
 
-def classify(verdict, rc):
+def classify(verdict, rc, lean_errors=None):
     """accepted | rejected (the stock check's own rejection: its verdict and its exit 1) | timeout | fault (anything
-    else, an exit check.sh does not give with that verdict included: retried, never a trip)."""
+    else, an exit check.sh does not give with that verdict included: retried, never a trip). lean_errors: how many
+    error messages Lean itself gave for the file in full (run_check's copy of `lake env lean --json`'s output, taken
+    before check.sh keeps only the last 6,000 characters of its log), None when not known."""
     if not isinstance(verdict, dict):
         return 'timeout' if rc in (124, 137) else 'fault'
     v, reason = verdict.get('verdict'), str(verdict.get('reason') or '')
@@ -353,13 +405,16 @@ def classify(verdict, rc):
         # one that never reached the file: the checker's too. A fault: tried again, alerted, never a trip)
         if re.match(r'does not compile \(exit [0-9]+\)', reason):
             return 'fault'
-        if reason == 'does not compile' and isinstance(verdict.get('log'), str) and not ERROR_LINE.search(verdict['log']):
+        # (the error line can be cut off a long log, the error early and thousands of other messages after it: Lean's
+        # own messages, read in full by run_check, settle it then; none there either is the checker's fault)
+        if (reason == 'does not compile' and isinstance(verdict.get('log'), str) and not ERROR_LINE.search(verdict['log'])
+                and not lean_errors):
             return 'fault'
         return 'rejected'
     return 'fault'
 
 
-def sandbox_command(args, ws, outdir, fw, path):
+def sandbox_command(args, ws, outdir, fw, path, shim=None, leanlog=None):
     """tools/check.sh of the landing commit in bubblewrap, as tools/batch_check.sh runs it: no network, a clean
     environment, the checkout read-only, the formal-conjectures project a private copy, the results directory the
     only writable path outside it (the auditor writes results.jsonl itself, outside the sandbox)."""
@@ -368,8 +423,12 @@ def sandbox_command(args, ws, outdir, fw, path):
            '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/sbin', '/sbin',
            '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',
            '--ro-bind', '/etc', '/etc', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp']
-    env = ['--setenv', 'PATH', (f'{elan}/bin:' if elan else '') + '/usr/bin:/bin', '--setenv', 'HOME', '/tmp',
-           '--setenv', 'LANG', 'C.UTF-8']
+    env = ['--setenv', 'PATH', (f'{shim}:' if shim else '') + (f'{elan}/bin:' if elan else '') + '/usr/bin:/bin',
+           '--setenv', 'HOME', '/tmp', '--setenv', 'LANG', 'C.UTF-8']
+    if shim:
+        # (run_check's lake wrapper, read-only; its copy of Lean's messages goes to the results directory)
+        cmd += ['--ro-bind', str(shim), str(shim)]
+        env += ['--setenv', 'LAND_AUDIT_LEAN_LOG', str(leanlog)]
     if elan:
         cmd += ['--ro-bind', elan, elan]
         env += ['--setenv', 'ELAN_HOME', elan]
@@ -434,18 +493,64 @@ def prereq_changed(ws, item, commit, path, wanted):
     return [p for p in wanted if p != path and p not in own and at_env.get(p) != at_landing.get(p)]
 
 
+# The full record of Lean's messages for the checked file. check.sh keeps only the last 6,000 characters of its log in
+# the verdict, so a compiler error early in a long log is cut off, and "does not compile" would then read as the
+# checker's fault (classify). check.sh is left as it is: in the sandbox, `lake` on PATH is this wrapper first, which
+# runs the real lake (the next one on PATH) unchanged, by exec, and for `lake env lean ...` only also copies what it
+# prints (Lean's JSON messages, the stream check.sh reads) into the check's own results directory. Same command, same
+# exit status, same signals (exec: the timeout still reaches lake itself), same bytes to check.sh.
+LAKE_SHIM = r"""#!/bin/bash
+self=$(cd "$(dirname "$0")" && pwd); real=""
+IFS=: read -ra dirs <<< "$PATH"
+for d in "${dirs[@]}"; do
+  [[ -n $d && $d != "$self" && -x $d/lake && ! -d $d/lake ]] && { real=$d/lake; break; }
+done
+[[ -n $real ]] || { echo "lake: command not found" >&2; exit 127; }
+if [[ ${1:-} == env && ${2:-} == lean && -n ${LAND_AUDIT_LEAN_LOG:-} ]]; then
+  exec "$real" "$@" > >(exec tee -a "$LAND_AUDIT_LEAN_LOG")
+fi
+exec "$real" "$@"
+"""
+
+
+def lean_error_count(path):
+    """Error messages in a copy of `lake env lean --json`'s output (one JSON object a line); None: no copy."""
+    try:
+        f = open(path, 'rb')
+    except OSError:
+        return None
+    n = 0
+    with f:
+        for raw in f:
+            if b'"error"' not in raw:
+                continue
+            try:
+                m = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(m, dict) and m.get('severity') == 'error':
+                n += 1
+    return n
+
+
 def run_check(args, ws, work, tag, path, deadline):
     """One stock check of path as the checkout stands: (exit status, the verdict file's object or None, the last 1,500
-    characters of its output). The output goes to a file of this process's, outside the sandbox."""
+    characters of its output, the error messages Lean gave in full or None: lean_error_count). The output goes to a
+    file of this process's, outside the sandbox."""
     outdir = work / f'out-{tag}'
     shutil.rmtree(outdir, ignore_errors=True)
     outdir.mkdir(parents=True)
     fw = work / 'fw'
     prepare_fc(args, ws, fw)
+    shim = work / 'lake-shim'
+    shim.mkdir(exist_ok=True)
+    (shim / 'lake').write_text(LAKE_SHIM)
+    os.chmod(shim / 'lake', 0o755)
+    leanlog = outdir / 'lean.jsonl'
     limit = int(min(args.check_timeout, max(60, deadline - time.time())))
     logfile = work / f'check-{tag}.log'
     with logfile.open('wb') as lf:
-        rc = subprocess.run(['timeout', '-k', '30', str(limit), *sandbox_command(args, ws, outdir, fw, path)],
+        rc = subprocess.run(['timeout', '-k', '30', str(limit), *sandbox_command(args, ws, outdir, fw, path, shim, leanlog)],
                             cwd=ws, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT).returncode
     try:
         with logfile.open('rb') as lf:
@@ -459,7 +564,8 @@ def run_check(args, ws, work, tag, path, deadline):
         verdict = json.loads(vfile.read_bytes()[:1 << 20]) if vfile.is_file() and not vfile.is_symlink() else None
     except (OSError, ValueError):
         verdict = None
-    return rc, verdict, tail
+    errors = lean_error_count(leanlog) if leanlog.is_file() and not leanlog.is_symlink() else None
+    return rc, verdict, tail, errors
 
 
 def audit(args):
@@ -536,8 +642,8 @@ def audit(args):
                     subprocess.run(['git', '--literal-pathspecs', '-C', str(ws), 'restore', '--ignore-skip-worktree-bits',
                                     f'--source={commit}', '--worktree', '--', *present], check=True,
                                    capture_output=True, timeout=300)
-            rc, verdict, tail = run_check(args, ws, work, n, path, deadline)
-            cls = classify(verdict, rc)
+            rc, verdict, tail, lean_errors = run_check(args, ws, work, n, path, deadline)
+            cls = classify(verdict, rc, lean_errors)
             out.update(rc=rc, verdict=verdict.get('verdict') if isinstance(verdict, dict) else None,
                        reason=str(verdict.get('reason') or '')[:300] if isinstance(verdict, dict) else 'no verdict')
             if cls != 'accepted':
@@ -559,8 +665,8 @@ def audit(args):
                         subprocess.run(['git', '--literal-pathspecs', '-C', str(ws), 'restore', '--ignore-skip-worktree-bits',
                                         f'--source={env}', '--worktree', '--', *back], check=True,
                                        capture_output=True, timeout=300)
-                    rc2, verdict2, tail2 = run_check(args, ws, work, f'{n}-env', path, deadline)
-                    cls2 = classify(verdict2, rc2)
+                    rc2, verdict2, tail2, lean_errors2 = run_check(args, ws, work, f'{n}-env', path, deadline)
+                    cls2 = classify(verdict2, rc2, lean_errors2)
                     what = f"at the checking server's prerequisites ({env[:12]}; changed: {', '.join(changed)[:200]})"
                     if cls2 == 'rejected':
                         out['reason'] = f"rejected at the landing's prerequisites and {what}: {out['reason']}"

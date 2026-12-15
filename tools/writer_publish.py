@@ -173,12 +173,16 @@ def inputs_match(repo, main, row):
 # not carried in it: it is read from this runner's trusted batch verdict file that the queue row names
 # (batch/<run id>/verdict.json, written by tools/batch_verdicts.sh from a trusted batch-check run only; its "checker"
 # only tools/batch_check.sh remote_check writes). A batch row whose file is not on this runner (a cold runner) is not
-# known: never landed while the stop holds, landed without the line otherwise (the census fallback finds it).
+# known, and BATCH_REMOTE (a variable of the batch checker's) may have been on: it is taken as a checking server's
+# accept. Never landed while the stop holds; landed otherwise with a "Land-audit:" line that names no main, so the audit
+# checks it all the same (a stock accept audited for nothing costs one check; a remote one missed costs the audit). The
+# trusted verdict is not fetched here: an artifact read in the publisher's path could stall every landing behind it.
 STOP_FILE = '.github/land-audit-stop'
 
 
 def land_audit_marks(root, rows):
-    """pr -> env commit ('' when the server's accept names none) for a checking server's accept, None when not known."""
+    """pr -> env commit ('' when the server's accept names none) for a checking server's accept, None when not known
+    (taken as one: held under the stop, named on a line otherwise)."""
     marks = {}
     for row in rows:
         fields = str(row.get('queue_row') or '').split('\t')
@@ -270,7 +274,7 @@ def prepare(repo, github_repo, tips, rows, read, turn_clear, titles, scratch, re
             validated_inputs.add(key)
         name = f"1.{member.pr}.1"
         message = f"{titles.get(member.pr) or row['path']} (#{member.pr})"
-        if marks.get(member.pr) is not None:
+        if member.pr in marks:   # (None, not known: the line all the same, with no main)
             message += f"\n\nLand-audit: leanfast {row['path']}" + (f" {marks[member.pr]}" if marks[member.pr] else '')
         message = message.encode()
         (spool / name).write_text(f"{member.pr}\t{member.head}\t{row['path']}\t{row['mode']}\t1\t"

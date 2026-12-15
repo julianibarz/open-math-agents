@@ -15,8 +15,10 @@ name: land-audit
 #   unresolved list and checked again every 6 h until the stock check accepts it (a timeout alerts every time, never
 #   stops). Every outcome in log.tsv, every MISMATCH in mismatch.tsv, on the branch land-audit-state (with the cursor,
 #   the queue and the indexes). A stop that could not be pushed stays pending there, tried again (with pauses) every
-#   run, the run red until it is on main. The state branch lost (its birth tag still there) or the cursor off main:
-#   red, alerted, nothing guessed: dispatch with start_at. Nothing else is written to main.
+#   run, the run red until it is on main. The state branch lost (its birth tag still there), its cursor or a queue file
+#   damaged, or the cursor off main: red, alerted, nothing guessed, the state not saved over: dispatch with start_at. A
+#   first run starts at start_at, by default the commit that added this workflow (never at main). Nothing else is
+#   written to main.
 # Switch: .github/land-audit on main, its first word: on (audit, and stop at a MISMATCH), shadow (audit and alert, no
 # stop), off or no file (nothing runs: the rollback). The stop itself is cleared by hand only: an operator deletes
 # .github/land-audit-stop on main once the cause is understood (see its text and docs in PC-C1A-CHANGES.md).
@@ -34,7 +36,7 @@ on:
   workflow_dispatch:
     inputs:
       start_at:
-        description: "Main commit (full sha) to start from: used only on a first run (no land-audit-state yet), or after the cursor is lost"
+        description: "Main commit (full sha) to start from: on a first run (no land-audit-state yet; default: the commit that added this workflow), or after the cursor or the state is lost or damaged"
         required: false
         default: ""
       force_start_at:
@@ -101,9 +103,16 @@ jobs:
             done
           elif grep -q $'\trefs/tags/land-audit-state-born$' <<< "$refs"; then
             echo "--state-lost" > "$T/state-lost"; echo "::error title=Land audit::the state branch land-audit-state is lost"
+          elif [[ -z ${START_AT:-} ]]; then
+            # a first run with no start_at: from the commit that added this workflow on main (the commits API's path
+            # history of main, oldest last), so nothing that landed since the audit's own landing is skipped. Not found:
+            # no start (tools/land_audit.py plan: a first run needs start_at; red, alerted)
+            first=$(timeout -k 10 120 gh api --paginate "repos/$REPO/commits?sha=main&path=.github/workflows/land-audit.yml&per_page=100" --jq '.[].sha' | tail -n 1) || first=""
+            if [[ $first =~ ^[0-9a-f]{40}$ ]]; then echo "$first" > "$T/first-start"; echo "first run: from $first, the commit that added land-audit.yml"
+            else echo "::error title=Land audit::first run: the commit that added land-audit.yml could not be found; dispatch with start_at"; fi
           fi
           # main's commits (no trees, no blobs), deep enough to reach the cursor (or start_at, or the last cursor)
-          cur=$(cat "$T/state/cursor" 2>/dev/null || true); lastc=$(cat "$T/last-cursor")
+          cur=$(cat "$T/state/cursor" 2>/dev/null || true); lastc=$(cat "$T/last-cursor"); START_AT=${START_AT:-$(cat "$T/first-start" 2>/dev/null || true)}
           for d in 300 3000 20000; do
             timeout -k 10 300 git -C "$T/main.git" fetch -q --no-tags --filter=tree:0 --depth "$d" "$url" +refs/heads/main:refs/heads/main || { echo "::error::cannot fetch main"; exit 1; }
             ok=1
@@ -128,6 +137,8 @@ jobs:
           T="$RUNNER_TEMP"
           [[ $MAX =~ ^[0-9]{1,3}$ ]] || MAX=30; [[ $PER =~ ^[1-9][0-9]?$ ]] || PER=5
           shopt -s nullglob; census=("$T"/census/census-*.jsonl); lost=$(cat "$T/state-lost"); lastc=$(cat "$T/last-cursor")
+          # (a first run with no start_at given: the commit that added this workflow, found in the step above)
+          [[ -n $lost || -n $START_AT ]] || START_AT=$(cat "$T/first-start" 2>/dev/null || true)
           python3 -I tools/land_audit.py plan --repo "$T/main.git" --state "$T/state" --out "$T/plan" \
             --main "$(git -C "$T/main.git" rev-parse refs/heads/main)" --start-at "$START_AT" --last-cursor "$lastc" ${FORCE:+"$FORCE"} \
             --max-items "$MAX" --per-job "$PER" ${lost:+"$lost"} --census "${census[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -344,6 +355,10 @@ jobs:
         run: |
           # (a lost state is never written over by an empty one: the operator resumes with start_at)
           if [ -e "$RUNNER_TEMP/plan/LOST" ]; then echo "state lost: not saved"; exit 0; fi
+          # (a stopped scan (FATAL: a damaged cursor or queue file, a cursor off main, a first run with no start) keeps
+          # the state exactly as it was: record would rewrite a damaged queue without its bad lines, and a first run
+          # would leave a branch with no cursor)
+          if [ -s "$RUNNER_TEMP/plan/FATAL" ]; then echo "scan stopped (FATAL): the state kept as it was, not saved"; exit 0; fi
           python3 -I tools/land_audit.py save-state --repo "$GITHUB_WORKSPACE" --dir "$RUNNER_TEMP/out" --message "land audit (run ${{ github.run_id }}.${{ github.run_attempt }})"
       - name: Next run while files are left queued
         env:

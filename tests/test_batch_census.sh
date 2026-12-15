@@ -285,19 +285,30 @@ grep -q "census: 0 shared exact routes" "$T/log" && [[ $(cat "$T/discover.deadli
 # A checking server's accept held by the land audit's stop (the merger's done/landhold.<pr>.<head>, tools/verdict_one.sh
 # land_audit_hold) is listed for the batch checker's stock check at once (not 6 hours later), queued or not, while its
 # newest verdict is still the server's accept and the merger has not given the head its verdict (round 2, item 4).
-H10=$(printf '3%.0s' {1..40}); H11=$(printf '4%.0s' {1..40}); H12=$(printf '5%.0s' {1..40})
+H10=$(printf '3%.0s' {1..40}); H11=$(printf '4%.0s' {1..40}); H12=$(printf '5%.0s' {1..40}); H13=$(printf '6%.0s' {1..40})
 mkdir -p "$T/held"; cp "$T/prev/cursor" "$T/prev/rej.tsv" "$T/held/"
-printf '31\t%s\t%s\tproofs/Held.lean\n32\t%s\t%s\tproofs/Local.lean\n33\t%s\t%s\tproofs/Given.lean\n' \
-  "$H10" $((now - 60)) "$H11" $((now - 60)) "$H12" $((now - 60)) > "$T/held/done.tsv"
+printf '31\t%s\t%s\tproofs/Held.lean\n32\t%s\t%s\tproofs/Local.lean\n33\t%s\t%s\tproofs/Given.lean\n34\t%s\t%s\tproofs/Tie.lean\n' \
+  "$H10" $((now - 60)) "$H11" $((now - 60)) "$H12" $((now - 60)) "$H13" $((now - 60)) > "$T/held/done.tsv"
 { printf '{"pr":31,"head":"%s","t":%s,"verdict":"accepted","checker":"remote"}\n' "$H10" $((now - 60))
   printf '{"pr":32,"head":"%s","t":%s,"verdict":"accepted","checker":"remote"}\n' "$H11" $((now - 120))
   printf '{"pr":32,"head":"%s","t":%s,"verdict":"accepted"}\n' "$H11" $((now - 60))
-  printf '{"pr":33,"head":"%s","t":%s,"verdict":"accepted","checker":"remote"}\n' "$H12" $((now - 60)); } > "$T/held/verdicts.jsonl"
+  printf '{"pr":33,"head":"%s","t":%s,"verdict":"accepted","checker":"remote"}\n' "$H12" $((now - 60))
+  # (round 3: the stock recheck in the same second as the server's accept, listed before it: the stock word wins)
+  printf '{"pr":34,"head":"%s","t":%s,"verdict":"rejected"}\n' "$H13" $((now - 60))
+  printf '{"pr":34,"head":"%s","t":%s,"verdict":"accepted","checker":"remote"}\n' "$H13" $((now - 60)); } > "$T/held/verdicts.jsonl"
 (cd "$T/held" && python3 -c 'import zipfile; z=zipfile.ZipFile("prev.zip","w"); [z.write(f) for f in ("cursor","done.tsv","rej.tsv","verdicts.jsonl")]')
-printf 'landhold.31.%s\nlandhold.32.%s\nlandhold.33.%s\npr.33.%s\n' "$H10" "$H11" "$H12" "$H12" > "$T/held/done.list"
+printf 'landhold.31.%s\nlandhold.32.%s\nlandhold.33.%s\npr.33.%s\nlandhold.34.%s\n' "$H10" "$H11" "$H12" "$H12" "$H13" > "$T/held/done.list"
 printf '9\t%s\t3\thttps://github.com/o/r/actions/runs/9\tw\tsuccess\tbatch #31\tbatch\n' "$H10" > "$T/held/queue.tsv"
 run env CHECKPOINT_ZIP="$T/held/prev.zip" MERGER_DONE="$T/held/done.list" MERGER_QUEUE="$T/held/queue.tsv" || { cat "$T/log"; exit 1; }
 grep -q "^31	$H10	$((now - 60))\$" "$T/out/recheck.tsv" || { echo "a held remote accept not listed for the stock check at once"; cat "$T/out/recheck.tsv"; exit 1; }
 ! grep -q "^32	" "$T/out/recheck.tsv" || { echo "a held head whose newest verdict is the stock check's listed again"; exit 1; }
 ! grep -q "^33	" "$T/out/recheck.tsv" || { echo "a held head the merger already gave its verdict listed again"; exit 1; }
+! grep -q "^34	" "$T/out/recheck.tsv" || { echo "a held head whose stock verdict came in the same second as the server's accept listed again"; exit 1; }
+# (round 3: the verdicts published again keep the newer stock verdict of a head, not the older server's accept)
+python3 -I - "$T/out/verdicts.jsonl" <<'PY' || { echo "the census published an older checking server's accept over a newer stock verdict"; cat "$T/out/verdicts.jsonl"; exit 1; }
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1])]
+by = {r["pr"]: r for r in rows if r.get("pr") in (31, 32)}
+sys.exit(0 if by.get(32, {}).get("checker") is None and by[32].get("verdict") == "accepted" and by.get(31, {}).get("checker") == "remote" else 1)
+PY
 echo "batch census: newest-first slices, retries, window splits, listing budgets, always-finish (bootstrap and all-fail) and exact-head recovery after a pagination failure passed."
