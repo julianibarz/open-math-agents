@@ -1742,14 +1742,37 @@ json.dump(st, open(os.path.join(d, 'store.json'), 'w'))
     if stop_on_main():
         op_commit('operator: removed', rm=['.github/land-audit-stop'])
 
+    # (round 9: a small main of known dates, read as main's history by plan --url and stop_in_history: A (2020-01-01),
+    # S the bot's stop (trailer h9), R an operator's removal of it)
+    T_A, T_S, T_R = 1577836800, 1591700000, 1591800000
+    o9, s9 = fx / 'r9-origin.git', fx / 'r9-seed'
+    sh('git', 'init', '-q', '--bare', '-b', 'main', str(o9))
+    for k, v in (('uploadpack.allowFilter', 'true'), ('uploadpack.allowAnySHA1InWant', 'true')):
+        sh('git', '-C', str(o9), 'config', k, v)
+    sh('git', 'init', '-q', '-b', 'main', str(s9))
+    key9 = f'{c1} proofs/h9.lean'
+    for when, who, msg, add9, rm9 in ((T_A, base_env, 'start', 'README', None),
+                                      (T_S, bot, f'Land audit stop\n\nLand-audit-stop: {key9}', '.github/land-audit-stop', None),
+                                      (T_R, base_env, 'operator: removed', None, '.github/land-audit-stop')):
+        if add9:
+            (s9 / add9).parent.mkdir(parents=True, exist_ok=True)
+            (s9 / add9).write_text(msg + '\n')
+        if rm9:
+            (s9 / rm9).unlink()
+        sh('git', 'add', '-A', cwd=s9)
+        sh('git', 'commit', '-qm', msg, cwd=s9, env=dict(who, GIT_AUTHOR_DATE=f'@{when} +0000', GIT_COMMITTER_DATE=f'@{when} +0000'))
+    sh('git', 'push', '-q', f'file://{o9}', 'main', cwd=s9)
+    url9 = f'file://{o9}'
+
     # (6b) a damaged stop-pending.json repaired (reset_pending, start_at): the stop it owed is rebuilt from mismatch.tsv
-    # (the oldest MISMATCH after the last stop done), never lost; none owed (every MISMATCH stopped): dropped
+    # (round 9: the newest MISMATCH after the last stop done and the operator's last removal), never lost; none owed
+    # (every MISMATCH stopped): dropped
     def tsv6(r_):
         return '\t'.join(str(r_.get(k) if r_.get(k) is not None else '') for k in
                          ('t', 'cls', 'source', 'commit', 'path', 'pr', 'leanfast', 'stock', 'reason', 'run')) + '\n'
-    rows6 = [dict(mm, t=1000 + 1000 * i, cls='MISMATCH', commit=c1, path=f'proofs/m{i}.lean', run=f'R{i}') for i in range(3)]
-    for k_, (extra, tsv_rows, want) in enumerate(((['--reset-pending'], rows6, 'proofs/m1.lean'),
-                                                  (['--start-at', c0], rows6, 'proofs/m1.lean'),
+    rows6 = [dict(mm, t=T_R + 1000 + 1000 * i, cls='MISMATCH', commit=c1, path=f'proofs/m{i}.lean', run=f'R{i}') for i in range(3)]
+    for k_, (extra, tsv_rows, want) in enumerate(((['--reset-pending'], rows6, 'proofs/m2.lean'),
+                                                  (['--start-at', c0], rows6, 'proofs/m2.lean'),
                                                   (['--reset-pending'], rows6[:1], None))):
         st_, po_ = fx / f'r6b-dst{k_}', fx / f'r6b-dpo{k_}'
         st_.mkdir()
@@ -1759,10 +1782,10 @@ json.dump(st, open(os.path.join(d, 'store.json'), 'w'))
         (st_ / 'mismatch.tsv').write_text(''.join(tsv6(x) for x in tsv_rows))
         (st_ / 'stop-done.json').write_text(json.dumps(dict(rows6[0], stop_commit=c1)) + '\n')
         r = run5('plan', '--repo', str(mirror), '--state', str(st_), '--out', str(po_), '--main', main1, '--state-present',
-                 '--now', '9000', *extra)
+                 '--now', '9000', '--url', url9, *extra)
         got = json.loads(read(po_ / 'stop-pending.json') or 'null')
         ok6 = (got is None) if want is None else (isinstance(got, dict) and got.get('path') == want and got.get('commit') == c1
-                                                 and got.get('t') == 2000 and la.stop_pending_ok(read(po_ / 'stop-pending.json')))
+                                                 and got.get('t') == T_R + 3000 and la.stop_pending_ok(read(po_ / 'stop-pending.json')))
         check6b(r.returncode == 0 and not (po_ / 'FATAL').exists() and (po_ / 'pending-dropped').exists() and ok6,
                 f'(6b) plan {extra[0]}: the stop owed rebuilt from mismatch.tsv ({want}): {got} {r.stdout[-300:]} {r.stderr[-300:]}')
     # (the record job's stop step then writes the rebuilt stop in the same run, though the pending step saw it damaged)
@@ -1782,6 +1805,148 @@ json.dump(st, open(os.path.join(d, 'store.json'), 'w'))
     check6b(stop_on_main() and 'proofs/m1.lean' in stop_txt6b and (rt6b / 'out/stop-done.json').exists(),
             f'(6b) workflow: the rebuilt stop written in the repairing run: {stop_txt6b[:200]!r} {before} {origin_main()}')
     print(f'round 6 on-items: {len(R6B)} failed')
+    # ==== round 9 (items 1 to 4) =====================================================================================
+    R9 = []
+
+    def check9(cond, msg):
+        check(cond, msg)
+        if not cond:
+            R9.append(msg)
+
+    # (1) a one-parent landing whose pull request has two accepted heads naming different mains (B: the statement as it
+    # is at the landing, first in the heads' order; A: as it was): rejected at B, accepted at A. Which head landed is
+    # not known: prereq-unknown, never a MISMATCH. At enqueue (a merge-API squash) and at the late census (the bot's
+    # line with no main, parked as prereq-unknown first)
+    sh('git', '-C', str(seed), 'fetch', '-q', f'file://{origin}', 'main')
+    sh('git', '-C', str(seed), 'reset', '-q', '--hard', 'FETCH_HEAD')
+    cur9 = main_now()
+    envA = land({'statements/z11.lean': 'z11\n', 'statements/z12.lean': 'z12\n'}, 'statements z11 z12 (test)', env=base_env)
+    h80, h81 = sorted([head_commit('h80x'), head_commit('h80y')]), sorted([head_commit('h81x'), head_commit('h81y')])
+    envB = land({'statements/z11.lean': 'z11 changed\n', 'statements/z12.lean': 'z12 changed\n'}, 'statements changed (test)',
+                env=base_env)
+    c11 = land({'proofs/z11.lean': 'NEEDORIG\n'}, 'proofs/z11.lean (#80)\n\nLand-audit: leanfast proofs/z11.lean', env=webflow)
+    c12 = land({'proofs/z12.lean': 'NEEDORIG\n'}, 'proofs/z12.lean (#81)\n\nLand-audit: leanfast proofs/z12.lean')
+    sh('git', '-C', str(mirror), 'fetch', '-q', 'origin', '+main:main')
+
+    def cen9(pr, hs):
+        return [dict(pr=pr, head=hs[0], t=9500, checker='remote', verdict='accepted', env_commit=envB),
+                dict(pr=pr, head=hs[1], t=9500, checker='remote', verdict='accepted', env_commit=envA)]
+    cen9a, cen9b = fx / 'r9-cen-a.jsonl', fx / 'r9-cen-b.jsonl'
+    cen9a.write_text(''.join(json.dumps(x) + '\n' for x in cen9(80, h80)))
+    cen9b.write_text(''.join(json.dumps(x) + '\n' for x in cen9(80, h80) + cen9(81, h81)))
+
+    def audit9(pdir, tag):
+        rs_ = fx / f'r9-rs{tag}'
+        rs_.mkdir()
+        res_ = {}
+        for x in la.jsonl(pdir / 'plan.jsonl'):
+            if x['commit'] in (c11, c12):
+                run_tool('audit', '--ws', str(ws), '--plan', str(pdir / 'plan.jsonl'), '--shard', str(x['shard']), '--results',
+                         str(rs_ / f"results-{x['shard']}.jsonl"), '--work', str(fx / 'work'), '--bwrap', str(bwrap), env=env)
+        files = sorted(rs_.glob('results-*.jsonl'))
+        for f_ in files:
+            res_.update((y['commit'], y) for y in la.jsonl(f_))
+        return res_, files
+    st9, p9a, o9a, p9b, o9b = (fx / f'r9-{n_}' for n_ in ('st', 'pa', 'oa', 'pb', 'ob'))
+    st9.mkdir()
+    (st9 / 'cursor').write_text(cur9 + '\n')
+    r = run5('plan', '--repo', str(mirror), '--state', str(st9), '--out', str(p9a), '--main', main_now(), '--now', '9600',
+             '--per-job', '1', '--census', str(cen9a))
+    q9 = {x['commit']: x for x in la.jsonl(p9a / 'queue.jsonl')}
+    check9(q9.get(c11, {}).get('env') == envB and q9[c11].get('envs') == [envB, envA] and q9.get(c12, {}).get('env') == '',
+           f'(1) plan: a squash of a pull request with two accepted heads: both mains kept: {q9.get(c11)} {r.stderr[-300:]}')
+    res9, files9 = audit9(p9a, 'a')
+    check9(res9.get(c11, {}).get('cls') == 'prereq-unknown' and res9.get(c12, {}).get('cls') == 'prereq-unknown',
+           f'(1) audit: rejected at one main, accepted at the other: prereq-unknown, not a MISMATCH: {res9.get(c11)}')
+    run_tool('record', '--state', str(p9a), '--plan', str(p9a / 'plan.jsonl'), '--out', str(o9a), '--now', '9700',
+             '--mode', 'on', *map(str, files9))
+    r = run5('plan', '--repo', str(mirror), '--state', str(o9a), '--out', str(p9b), '--main', main_now(), '--now', '9800',
+             '--per-job', '1', '--state-present', '--census', str(cen9b))
+    plan9 = {x['commit']: x for x in la.jsonl(p9b / 'plan.jsonl')}
+    check9(plan9.get(c12, {}).get('env') == envB and plan9[c12].get('envs') == [envB, envA] and c11 not in plan9,
+           f'(1) plan: the late census names two mains: both kept, unparked: {plan9.get(c12)} {r.stderr[-300:]}')
+    res9, files9 = audit9(p9b, 'b')
+    run_tool('record', '--state', str(p9b), '--plan', str(p9b / 'plan.jsonl'), '--out', str(o9b), '--now', '9900',
+             '--mode', 'on', *map(str, files9))
+    check9(res9.get(c12, {}).get('cls') == 'prereq-unknown' and not (o9b / 'mismatch.json').exists()
+           and not (o9b / 'stop-pending.json').exists(),
+           f'(1) audit and record: unparked, rejected at one main only: prereq-unknown, no stop: {res9.get(c12)}')
+    leftover = sh('git', '-C', str(ws), 'status', '--porcelain', '--untracked-files=all').stdout.strip()
+    check9(not leftover, f'(1) audit: the prerequisites put back: {leftover}')
+
+    # (2) one message over 16 MB (a single line of 17 MB) whose error key is at its end: seen by the scan, whether it is
+    # the last message (the copy's tail then joins it to the copy's cut line: seen before too) or 5 MB of other
+    # messages follow it (the tail is then all theirs: only the scan sees it)
+    gen9, elan9, work9 = fx / 'r9-gen.py', fx / 'r9-elan', fx / 'r9-work'
+    gen9.write_text('import sys\nw = sys.stdout.buffer.write\nw(b\'{"pos":1,"data":"\' + b"x" * (17 << 20) + b\'","severity":"error"}\\n\')\n'
+                    'for _ in range(int(sys.argv[1])): w(b\'{"severity":"information","data":"\' + b"y" * 987 + b\'"}\\n\')\n')
+    (elan9 / 'bin').mkdir(parents=True)
+    for after9 in (0, 5000):
+        (elan9 / 'bin/lake').write_text(f'#!/usr/bin/env bash\nexec python3 -I {gen9} {after9}\n')
+        os.chmod(elan9 / 'bin/lake', 0o755)
+        work9.mkdir()
+        try:
+            a9 = types.SimpleNamespace(oma_fc='', elan_home=str(elan9), bwrap=str(bwrap), check_timeout=120)
+            rc9, v9, _, e9 = la.run_check(a9, ws6, work9, 'long', 'proofs/big.lean', _t.time() + 300)
+            check9(e9 == 1, f'(2) run_check: an error key at the end of a 17 MB message ({after9} messages after it) is '
+                            f'seen: {e9} {str(v9)[:200]}')
+        except Exception as error:
+            check9(False, f'(2) run_check: {error!r}')
+        shutil.rmtree(work9, ignore_errors=True)
+    # (the scan alone, its bounds made small (MAX 1,000, pieces of 7 bytes, OVER 64): the key cut between two pieces at
+    # every offset is still seen; no key: none)
+    scan9 = fx / 'r9-scan.py'
+    scan9.write_text(la.LEAN_SCAN.replace(f'MAX = {la.LEAN_LOG_MAX}', 'MAX = 1000').replace('OVER = 1 << 16', 'OVER = 64')
+                     .replace('read1(1 << 20)', 'read1(7)'))
+    got9 = []
+    for n_ in list(range(980, 1060)) + [5000]:
+        for tail_ in (b'","severity":"error"}\n', b'","severity":"information"}\n'):
+            out_ = fx / 'r9-scan.out'
+            subprocess.run([sys.executable, '-I', str(scan9), str(out_)], input=b'{"data":"' + b'x' * n_ + tail_, check=True)
+            got9.append(read(out_).strip() == ('1' if b'error' in tail_ else '0'))
+    check9(all(got9), f'(2) the scan: a key cut between pieces, at every offset: {got9.count(False)} wrong')
+
+    # (3) stop_in_history: main's history read from a week before the MISMATCH, whose oldest commit is the bot's stop
+    # (its parent not fetched): read one commit deeper, the stop found (an operator removed it: never added again)
+    rep9 = fx / 'r9-rep'
+    sh('git', 'clone', '-q', '--filter=blob:none', '--depth', '1', '--no-checkout', url9, str(rep9))
+    s_commit = sh('git', '-C', str(s9), 'rev-parse', 'HEAD~1').stdout.strip()
+    try:
+        got3 = la.stop_in_history(rep9, key9, {'t': T_R + 3 * 86400})
+    except Exception as error:
+        got3 = repr(error)
+    shallow3 = read(rep9 / '.git/shallow')
+    check9(got3 == s_commit, f'(3) stop_in_history: the stop commit at the shallow boundary is found: {got3!r} (want {s_commit})'
+           f' shallow {shallow3.split()}')
+
+    # (4) stop-done.json missing or damaged, the damaged pending record repaired: a MISMATCH at or before the operator's
+    # last removal of the stop from main (R) is never rebuilt; the newest after it is. History unreadable: none, alerted
+    for k_, (done9, rows9, want9, src9) in enumerate((
+            ('', [(T_S - 100, 'a0'), (T_R + 1000, 'a1')], 'proofs/a1.lean', url9),           # an old handled one, a newer lost
+            ('{', [(T_S - 100, 'b0'), (T_S - 100, 'b1')], None, url9),                       # one run's two, its stop cleared
+            ('', [(T_R + 1000, 'c0')], 'unknown', f'file://{fx}/r9-nothing.git'))):           # history unreadable
+        st_, po_ = fx / f'r9-dst{k_}', fx / f'r9-dpo{k_}'
+        st_.mkdir()
+        (st_ / 'cursor').write_text(c1 + '\n')
+        (st_ / 'queue.jsonl').write_text(good_q)
+        (st_ / 'stop-pending.json').write_text('{"x": 1}\n')
+        (st_ / 'mismatch.tsv').write_text(''.join(tsv6(dict(mm, t=t_, cls='MISMATCH', commit=c1, path=f'proofs/{n_}.lean'))
+                                                  for t_, n_ in rows9))
+        if done9:
+            (st_ / 'stop-done.json').write_text(done9 + '\n')
+        r = run5('plan', '--repo', str(mirror), '--state', str(st_), '--out', str(po_), '--main', main1, '--state-present',
+                 '--now', '9000', '--reset-pending', '--url', src9)
+        got = json.loads(read(po_ / 'stop-pending.json') or 'null')
+        if want9 == 'unknown':
+            ro_ = fx / f'r9-dro{k_}'
+            run_tool('record', '--state', str(po_), '--plan', str(po_ / 'plan.jsonl'), '--out', str(ro_), '--now', '9100')
+            ok9 = got is None and (po_ / 'owed-unknown').exists() and 'stop it owed was not rebuilt' in read(ro_ / 'alerts.md')
+        else:
+            ok9 = (got is None if want9 is None else isinstance(got, dict) and got.get('path') == want9) \
+                and not (po_ / 'owed-unknown').exists()
+        check9(r.returncode == 0 and (po_ / 'pending-dropped').exists() and ok9,
+               f'(4) plan --reset-pending, stop-done {done9!r}, rows {rows9}: rebuilt {want9}: {got} {r.stdout[-300:]} {r.stderr[-300:]}')
+    print(f'round 9: {len(R9)} failed')
 finally:
     shutil.rmtree(fx, ignore_errors=True)
 

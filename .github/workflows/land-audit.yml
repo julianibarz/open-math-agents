@@ -196,6 +196,7 @@ jobs:
           RESET: ${{ inputs.reset_pending && '--reset-pending' || '' }}
           MAX: ${{ vars.LAND_AUDIT_MAX || '30' }}
           PER: ${{ vars.LAND_AUDIT_PER_JOB || '5' }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           T="$RUNNER_TEMP"
@@ -205,7 +206,7 @@ jobs:
           [[ -n $lost || -n $START_AT ]] || START_AT=$(cat "$T/first-start" 2>/dev/null || true)
           python3 -I tools/land_audit.py plan --repo "$T/main.git" --state "$T/state" --out "$T/plan" \
             --main "$(git -C "$T/main.git" rev-parse refs/heads/main)" --start-at "$START_AT" --last-cursor "$lastc" ${FORCE:+"$FORCE"} ${RESET:+"$RESET"} \
-            --max-items "$MAX" --per-job "$PER" ${lost:+"$lost"} --fetch-problem "$T/fetch-problem" --census "${census[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+            --max-items "$MAX" --per-job "$PER" ${lost:+"$lost"} --url "https://github.com/$REPO" --fetch-problem "$T/fetch-problem" --census "${census[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
           if [ -s "$T/plan/FATAL" ]; then echo "::error title=Land audit::$(cat "$T/plan/FATAL")"; fi
           echo "shards=$(cat "$T/plan/shards.json")" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
