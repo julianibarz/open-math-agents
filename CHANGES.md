@@ -29,21 +29,29 @@
   (`credit_batch.iter_submit`: one call to `/api/verdict/batch`, per-item answers; `batch_disabled` falls back to the
   single endpoint item by item), acknowledge (one statement per chunk, `unnest(ARRAY[...]) ... acknowledge_credit`, or
   one per item on the single fallback, as each answer comes), over one persistent psql session, then the next chunk.
-  A refusal, an owed item, a missing index or a transport error leaves its row claimed; it is claimed again when the
-  5-minute lease ends, as a failed `credit.sh` call is today. Every GitHub read, preparation and site call ends within
-  90 s of the start (timeouts cut to it), no chunk starts unless the longest so far still fits, and rows not reached
-  wait for their lease (callers kill the pass at 130 s). A lost psql session is reopened once per pass.
+  A refusal, an owed item, a missing index or a transport error is a failed try. Every GitHub read, preparation and
+  site call ends within 90 s of the start (timeouts cut to it), and no chunk starts unless the longest so far still fits
+  (callers kill the pass at 130 s). A lost psql session is reopened once per pass.
   Preparation ends at a reserve point that leaves the send and its acknowledgement their time (90 s less 10 + 5 s, or
   20 + 5 s once the server's batch switch is known off): the items ready then are sent, and a row still preparing is
-  stopped (its process group killed) and waits for its lease. A row without its merged file read in bulk (the slow
+  stopped (its process group killed) and counts as a failed try. A row without its merged file read in bulk (the slow
   GitHub path) gets at most 25 s, and the rows that have it are prepared first, so a slow GitHub still settles part of
   every pass instead of none.
 - The GitHub inputs come in bulk, 100 rows per GraphQL query: the pull request and its file (as before) and now the
   merged file itself (the blob at `<merge>:<path>`, kept only when it hashes to its id). `credit.sh` takes it as
   `CREDIT_SOURCE_FILE`/`CREDIT_SOURCE_BLOB` instead of the REST read of the merge commit, and `ledger_entry.py` reads it
   from the work directory instead of raw.githubusercontent.com: a prepared row reads nothing from GitHub.
-- Claim size: `OMA_WRITER_CREDIT_CLAIM` (1-500); default 32 with the bulk switch off, 400 with it on (14 chunks of 30,
-  well inside the lease and the 130 s; below the store's own cap of 500, `publisher_limits.credit_claim_batch`; 4 GraphQL
+- Retry order across passes (round 7) is the store's, `supabase/pending-review/037_credit_queue.sql`: the claim comes
+  in queue order (`claim_credit_queue`: claim_credit itself, ordered by each row's place, its next_attempt_at before
+  the claim). Rows that read nothing from GitHub go first, then at most 30 that do (at most 4 of them REST fallbacks),
+  in that order. A row the pass did not start (not prepared, or prepared and not sent) is released: due at once, in its
+  place (`release_credit`). A failed try goes behind: due after min(5 min x 2^tries, 6 h) (`defer_credit`). New rows
+  queue behind older due retries (FIFO by place). Nothing is kept in the merger's root, so the order survives a
+  handover. After 6 failed tries, or 24 h after the first, each failed try logs `ALERT writer credit <id> ...`, and
+  `credit-unresolved` in the root lists every such row (from `unresolved_credits`, every pass). Rows are never dropped.
+  Without 037 (the four functions), `OMA_CREDIT_BATCH=1` runs the per-row path, exactly as with the switch off.
+- Claim size: `OMA_WRITER_CREDIT_CLAIM` (1-500, read only with the bulk switch on); 32 with the bulk switch off, 400
+  with it on (14 chunks of 30, well inside the lease and the 130 s; below the store's own cap of 500, `publisher_limits.credit_claim_batch`; 4 GraphQL
   input reads of 100). The store still caps it at 32 unless the sole publisher is in use (035 `effective_limits`).
 - `OMA_MERGED_SOURCE_TRUST` (Worker variable, off unless `1`; `lib/mergedsource.ts`, `lib/mergedtrust.ts`): a credit
   whose merged file came with an authenticated caller (credit workflow OIDC, or a site landing's D1 receipt) and hashes
@@ -61,7 +69,8 @@
   at most a round a minute, until both are stored): 18 more shared calls at most, within the headroom below. A trip,
   seen or made, keeps the isolate off for its life.
   `OMA_MERGED_SOURCE_TRUST` is declared in `cloudflare.config.ts` ("0"), since the hourly deploy replaces dashboard values.
-- Rollback: unset `OMA_CREDIT_BATCH` on the merger (writer_credit returns to per-row credit.sh at 32) and
+- Rollback: unset `OMA_CREDIT_BATCH` on the merger (writer_credit returns to per-row credit.sh at 32), then
+  optionally `037_credit_queue_rollback.sql` (deferred rows due at once, every credit kept), and
   `OMA_MERGED_SOURCE_TRUST` on the Worker. To re-enable trust after an audit trip, investigate, then delete the KV key
   and the D1 row (`DELETE FROM merged_source_trust`).
 

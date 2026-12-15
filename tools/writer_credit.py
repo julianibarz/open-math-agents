@@ -9,12 +9,15 @@ Two transports, chosen by OMA_CREDIT_BATCH (the bulk credit switch of tools/cred
   single fallback, as each answer comes), over one persistent connection, before the next chunk starts. The GitHub
   inputs (the pull request, its file and the merged file itself) are read in bulk, 100 rows per GraphQL query, so
   credit.sh reads nothing from GitHub for them. The pass stops starting work it cannot finish before SEND_SECONDS.
+  Round 7: the claim comes in the store's queue order (037_credit_queue.sql: claim_credit_queue); the rows the pass did
+  not start are released in their place and the failed ones deferred with a growing delay, so the order across passes
+  lives in the store. Without 037, the bulk switch runs the per-row path (the switch-off behaviour).
 
-Claim size (OMA_WRITER_CREDIT_CLAIM, 1..500): 32 with the switch off; BULK_CLAIM with it on. The store caps it again
-(035 effective_limits: 32 unless the sole publisher is in use, then publisher_limits.credit_claim_batch, 500).
+Claim size (OMA_WRITER_CREDIT_CLAIM, 1..500, read only with the switch on): 32 with the switch off; BULK_CLAIM with it
+on. The store caps it again (035 effective_limits: 32 unless the sole publisher is in use, then
+publisher_limits.credit_claim_batch, 500).
 """
 from concurrent.futures import ThreadPoolExecutor, wait
-import fcntl
 import hashlib
 import json
 import os
@@ -46,8 +49,9 @@ INPUT_CHUNK = 100
 # Round 1: the pass works chunk by chunk (prepare, send, acknowledge CHUNK rows, then the next), never "prepare all 400
 # first": credit.sh can take ~3 s a row when it must read GitHub, and the callers kill the pass at 130 s. Every GitHub
 # read, preparation and site call ends by SEND_SECONDS after the start (their own timeouts are cut to it); no new chunk
-# starts unless the longest chunk so far (CHUNK_ESTIMATE before the first) still fits. What is left after that stays
-# claimed and is claimed again once its 5-minute lease ends. The acknowledgements of what was sent come after, within
+# starts unless the longest chunk so far (CHUNK_ESTIMATE before the first) still fits. What is left after that is
+# released to the store's queue in its place (round 7; before, it stayed claimed until its 5-minute lease ended). The
+# acknowledgements of what was sent come after, within
 # the 130 s (psql answers in ms; each statement is given 8 s, and a lost session is reopened once).
 CHUNK = credit_batch.MAX_ITEMS
 SEND_SECONDS = 90
@@ -81,52 +85,71 @@ LEDGER_DONE = ('written', 'not_needed')
 # ledger_entry.py's raw read: up to FALLBACK_SECONDS of a worker, and it may still end unsent (no time for its ledger
 # line). The pass prepares the rows with a checked local copy first, across the whole claim (not just within a chunk),
 # and at most this many of the others: 30 unreadable rows at the head of a claim no longer use up the pass while the
-# 370 rows behind them never start. The rest stays claimed and is claimed again when its lease ends.
+# 370 rows behind them never start. The rest is released in its place (round 7).
 NO_SOURCE_PER_PASS = CHUNK
-# Round 6: which of the rows that read GitHub (needs_read) take those NO_SOURCE_PER_PASS slots. Every claimed row gets
-# the same 5-minute lease and the claim comes back in id order, so before, every pass picked the same first 30: if they
-# kept failing, the rows behind them were never tried (and REST_PER_PASS, applied after the 30 were chosen, could leave
-# only 4 of the 30 tried). Now the pass keeps READ_STATE_FILE in the root: the last row tried (a cursor) and, per row
-# tried and not yet acknowledged, its failed tries with their times. The rows not tried yet come first, from the cursor
-# on (wrapping round), then the least recently tried; at most REST_PER_PASS rows without GraphQL inputs are chosen, so
-# every one of the 30 slots goes to a row that is prepared in this pass. A row that failed HOLD_TRIES times, or whose
-# first failed try is HOLD_SECONDS old, is held: one ALERT line (stderr, the caller's log), listed in UNRESOLVED_FILE
-# (rewritten each pass), and tried again at most once every HELD_RETRY_SECONDS. It is never dropped: it stays in the
-# store, claimed and retried, until it is acknowledged. An entry is forgotten only when no claim has returned its row
-# for FORGET_SECONDS (acknowledged elsewhere).
+# Round 6 picked those NO_SOURCE_PER_PASS rows from a state file in the root (a cursor and per-row tries); rounds 5-7
+# showed every such client-side order starves some rows (a state file lost at each handover, rows counted as tried
+# before they started, new rows always ahead of retries). Round 7: the order is the store's (037_credit_queue.sql).
+# claim_credit_queue returns the claim in queue order, (place, id), where a row's place is its next_attempt_at before
+# the claim. A claimed row this pass did not start (not prepared, or prepared and not sent) is released: due again at
+# once, in its place (release_credit). A row that was started and failed (no item, a refusal, owed, unconfirmed, a
+# transport error) goes behind: due again after min(5 min x 2^tries, 6 h) (defer_credit), so the rows behind it come
+# first next pass, and a row is never dropped. New rows (placed at their creation) queue behind older due retries, and
+# a deferred row comes back behind them: plain FIFO by place. No share is reserved for never-tried rows: a row waits at
+# most for the rows placed before it, which are each tried (or released, keeping only their place) within
+# (rows ahead / NO_SOURCE_PER_PASS) passes, and a failed one then moves behind it; a reserved share would be a second
+# order beside the store's. Of the NO_SOURCE_PER_PASS slots, at most REST_PER_PASS go to rows without GraphQL inputs
+# (chosen while the slots are filled, so every slot is prepared).
+# A row whose tries reach HOLD_TRIES, or whose first failure is HOLD_SECONDS old, raises an ALERT line (stderr, the
+# caller's log) on each failed try, and is listed in UNRESOLVED_FILE (rewritten each pass from unresolved_credits). It
+# is never dropped: deferred at most 6 h at a time, until it is acknowledged.
 # credit_stop (035 admission 'full'): these rows are unacknowledged PR-lane credits, so they count, with no time limit,
-# as before. That is kept on purpose: they are credits still owed, the cap is 5000 (in_use) and a held row is reported
-# (ALERT, UNRESOLVED_FILE); not counting them would need a store change and would hide unpaid credits from the cap.
+# as before: they are credits still owed, the cap is 5000 (in_use), and a held row is reported.
+# Without 037 (the four functions), a bulk pass runs the per-row path, exactly as with the switch off.
 REST_PER_PASS = 4
-READ_STATE_FILE = 'credit-read-state.json'
 UNRESOLVED_FILE = 'credit-unresolved'
 HOLD_TRIES = 6
 HOLD_SECONDS = 24 * 3600
-HELD_RETRY_SECONDS = 3600
-FORGET_SECONDS = 48 * 3600
-
-
-def wall():
-    return time.time()
-
+UNRESOLVED_LIMIT = 1000
+QUEUE_FUNCTIONS = ('claim_credit_queue(uuid,integer)', 'release_credit(bigint,uuid,timestamptz)',
+                   'defer_credit(bigint,uuid)', 'unresolved_credits(integer,interval)')
+STAMP = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?'
+                   r'([+-][0-9]{2}(:[0-9]{2})?)?')
 
 def bulk_on():
     return os.environ.get('OMA_CREDIT_BATCH') == '1'
 
 
 def claim_size():
+    """The bulk claim (OMA_WRITER_CREDIT_CLAIM, 1..MAX_CLAIM, else BULK_CLAIM). With the switch off the variable is
+    ignored (round 7): today's claim, SERIAL_CLAIM, exactly."""
+    if not bulk_on():
+        return SERIAL_CLAIM
     value = os.environ.get('OMA_WRITER_CREDIT_CLAIM', '')
     if re.fullmatch(r'[1-9][0-9]{0,3}', value):
         return min(int(value), MAX_CLAIM)
-    return BULK_CLAIM if bulk_on() else SERIAL_CLAIM
+    return BULK_CLAIM
 
 
-def claim(token, size=SERIAL_CLAIM):
-    output = store(f'SELECT row_to_json(c) FROM merger_handoff.claim_credit({literal(token)}::uuid, {int(size)}) c;')
+def queue_ready():
+    """Round 7: whether the store has 037's queue (QUEUE_FUNCTIONS). One statement, before the bulk pass opens its
+    session: without it the pass runs the per-row path, exactly as with the switch off."""
+    checks = ' AND '.join(f"to_regprocedure('merger_handoff.{name}') IS NOT NULL" for name in QUEUE_FUNCTIONS)
+    return store(f'SELECT {checks};') == 't'
+
+
+def claim(token, size=SERIAL_CLAIM, queue=False):
+    """claim_credit's rows (in id order); queue: claim_credit_queue's, the same claim in queue order, each row with its
+    place (next_attempt_at before the claim) and failed tries (round 7)."""
+    function = 'claim_credit_queue' if queue else 'claim_credit'
+    output = store(f'SELECT row_to_json(c) FROM merger_handoff.{function}({literal(token)}::uuid, {int(size)}) c;')
     rows = [json.loads(line) for line in output.splitlines()]
     for row in rows:
         if (type(row['id']) is not int or row['id'] < 1 or type(row['pr']) is not int or not 0 < row['pr'] < 10**9
                 or not OID.fullmatch(row['head']) or not OID.fullmatch(row['merge'])):
+            raise ValueError('invalid durable credit record')
+        if queue and (row.get('place') is not None and not STAMP.fullmatch(str(row['place']))
+                      or type(row.get('tries', 0)) is not int):
             raise ValueError('invalid durable credit record')
     return rows
 
@@ -283,6 +306,65 @@ def acknowledge(ids, token):
     return acknowledged
 
 
+def release(rows, token):
+    """Round 7: these claimed rows were not started in this pass: due again at once, each in its place (release_credit),
+    in one statement. The number released (still claimed by us)."""
+    rows = sorted({row['id']: row for row in rows}.values(), key=lambda row: row['id'])
+    if not rows:
+        return 0
+    if any(type(row['id']) is not int or row['id'] < 1 for row in rows):
+        raise ValueError('invalid durable credit id')
+    places = []
+    for row in rows:
+        place = row.get('place')
+        if place is not None and not STAMP.fullmatch(str(place)):
+            raise ValueError('invalid durable credit place')
+        places.append('NULL' if place is None else f"'{place}'")
+    output = store(f"SELECT count(*) FROM unnest(ARRAY[{','.join(str(row['id']) for row in rows)}]::bigint[], "
+                   f"ARRAY[{','.join(places)}]::timestamptz[]) AS a(i, p) "
+                   f'WHERE merger_handoff.release_credit(a.i, {literal(token)}::uuid, a.p);')
+    return int(output or 0)
+
+
+def defer(ids, token):
+    """Round 7: these claimed rows were tried and failed: each goes behind, due after min(5 min x 2^tries, 6 h)
+    (defer_credit), in one statement. {id: (tries, first failure, next try, held)} for the rows deferred; held: tries
+    reached HOLD_TRIES or the first failure is HOLD_SECONDS old (the store's clock)."""
+    ids = sorted(set(ids))
+    if not ids:
+        return {}
+    if any(type(item) is not int or item < 1 for item in ids):
+        raise ValueError('invalid durable credit id')
+    output = store(f'SELECT json_build_array(a.i, d.tries, d.first_failed_at, d.next_attempt_at, '
+                   f'd.tries >= {HOLD_TRIES} OR d.first_failed_at <= statement_timestamp() '
+                   f"- interval '{HOLD_SECONDS} seconds') "
+                   f"FROM unnest(ARRAY[{','.join(map(str, ids))}]::bigint[]) AS a(i), "
+                   f'LATERAL merger_handoff.defer_credit(a.i, {literal(token)}::uuid) AS d ORDER BY a.i;')
+    deferred = {}
+    for line in output.splitlines():
+        item, tries, first, after, held = json.loads(line)
+        if item not in ids or type(tries) is not int:
+            raise ValueError('unexpected deferral')
+        deferred[item] = (tries, first, after, held is True)
+    return deferred
+
+
+def unresolved(root):
+    """Round 7: rewrite UNRESOLVED_FILE from the store (unresolved_credits): one line per held row, oldest first failure
+    first: id, PR, failed tries, first failed try, next try (the store's times). At most UNRESOLVED_LIMIT lines."""
+    output = store(f"SELECT json_build_array(u.id, u.pr, u.tries, u.first_failed_at, u.next_attempt_at) "
+                   f"FROM merger_handoff.unresolved_credits({HOLD_TRIES}, interval '{HOLD_SECONDS} seconds') AS u "
+                   f'LIMIT {UNRESOLVED_LIMIT};')
+    lines = []
+    for line in output.splitlines():
+        item, pr, tries, first, after = json.loads(line)
+        if type(item) is not int or type(pr) is not int or type(tries) is not int:
+            raise ValueError('unexpected unresolved credit')
+        lines.append(f'{item} {pr} {tries} {first} {after}\n')
+    write_whole(root / UNRESOLVED_FILE, ''.join(lines))
+    return len(lines)
+
+
 def inputs_for(rows):
     by_number = {str(row['pr']).encode('ascii'): (row['head'], row['merge']) for row in rows}
     numbers = list(by_number)
@@ -365,7 +447,9 @@ def bounded(rows, inputs, used=None):
 
 
 class Pass:
-    """One bulk pass over the claimed rows: prepare, send and acknowledge CHUNK rows at a time, within the deadline."""
+    """One bulk pass over the claimed rows (claim_credit_queue: in queue order, each with its place): prepare, send and
+    acknowledge CHUNK rows at a time, within the deadline; then release the rows it did not start and defer the ones
+    that failed (round 7), so the next pass, in this process or another, takes them in the store's order."""
 
     def __init__(self, root, rows, token, deadline):
         self.root, self.rows, self.token, self.deadline = root, rows, token, deadline
@@ -377,23 +461,25 @@ class Pass:
             self.memo['disabled'] = self.carried
         self.reconnected = False
         self.settled = 0
-        self.now = wall()
-        self.state = read_state(root)
-        self.picked = set()      # the needs_read rows order() chose (round 6)
-        self.tried = []          # those whose chunk ran, in the pass's order
+        self.started = set()     # rows whose preparation started (round 7)
+        self.failed = set()      # started, and not credited: no item, or the site's answer was not ok (and not unsent)
         self.acked = set()
 
-    def acknowledge(self, ids):
-        """acknowledge(), reopening a lost psql session once in the pass (store() opens a new one on the next call)."""
-        if not ids:
-            return
+    def statement(self, function, *args):
+        """function(*args, token), reopening a lost psql session once in the pass (store() opens a new one on the next
+        call)."""
         try:
-            done = acknowledge(ids, self.token)
+            return function(*args, self.token)
         except RuntimeError:
             if self.reconnected:
                 raise
             self.reconnected = True
-            done = acknowledge(ids, self.token)
+            return function(*args, self.token)
+
+    def acknowledge(self, ids):
+        if not ids:
+            return
+        done = self.statement(acknowledge, ids)
         self.settled += len(done)
         self.acked |= done
 
@@ -440,57 +526,61 @@ class Pass:
                 and SOURCE_PATH.fullmatch(str(files[0].get('filename', ''))) is not None)
 
     def order(self):
-        """Round 5: the claim in the order it is prepared: the rows that read nothing from GitHub first, across the whole
-        claim, then at most NO_SOURCE_PER_PASS of the others (round 6: chosen in turn, see REST_PER_PASS); the first class
-        keeps the claim's order (a stable sort). Before,
-        rows were ordered only within each 30-row chunk: 30 unreadable rows (each held up to FALLBACK_SECONDS, then left
-        unsent with no ledger line) at the head of the claim used the whole pass, and the healthy rows never started."""
+        """Round 5: the claim in the order it is prepared: the rows that read nothing from GitHub first, across the
+        whole claim, then at most NO_SOURCE_PER_PASS of the others, each class in the claim's order (round 7: the
+        store's queue order). At most REST_PER_PASS of those slots go to rows without GraphQL inputs, counted while
+        the slots are filled, so bounded() drops none of them and every slot is prepared. The rows left out are
+        released at the end of the pass (release_credit): due again at once, in their place."""
         fast = [row for row in self.rows if not self.needs_read(row)]
-        slow = [row for row in self.rows if self.needs_read(row)]
-        # Round 6: which of the slow rows (see REST_PER_PASS): held rows only once every HELD_RETRY_SECONDS; the rows
-        # never tried first, then the least recently tried, each from the cursor on, wrapping round; and at most
-        # REST_PER_PASS rows without inputs, counted before the slots are filled (bounded() then drops none of them).
-        tries, cursor = self.state['rows'], self.state['last']
-        slow = [row for row in slow if not held(tries.get(str(row['id'])), self.now)
-                or self.now - tries[str(row['id'])]['last'] >= HELD_RETRY_SECONDS]
-        slow.sort(key=lambda row: ((tries.get(str(row['id'])) or {}).get('last', 0), row['id'] <= cursor, row['id']))
         picked, rest = [], REST_PER_PASS - self.used[0]
-        for row in slow:
+        for row in self.rows:
             if len(picked) >= NO_SOURCE_PER_PASS:
                 break
+            if not self.needs_read(row):
+                continue
             if str(row['pr']).encode('ascii') not in self.inputs:
                 if rest <= 0:
                     continue
                 rest -= 1
             picked.append(row)
-        self.picked = {row['id'] for row in picked}
         return fast + picked
 
     def chunk(self, part):
         work = bounded(part, self.inputs, self.used)
-        self.tried += [row['id'] for row, _ in work if row['id'] in self.picked]
         sources = [self.sources.get(str(row['pr']).encode('ascii')) for row, _ in work]
         cutoff = self.reserve_point()
+
+        def start(i):
+            # A row counts as started only once its preparation begins (round 7): one still queued behind 8 slow rows at
+            # the reserve point is cancelled, never started, and released.
+            if cutoff - time.monotonic() < 1:
+                return None   # (prepare() itself would start nothing)
+            self.started.add(work[i][0]['id'])
+            return prepare(self.root, *work[i], deadline=cutoff, source=sources[i])
         pool = ThreadPoolExecutor(max_workers=8)
         try:
             # (in the pass's order: rows whose merged file was read in bulk, about a second each, first)
-            futures = {i: pool.submit(prepare, self.root, *work[i], deadline=cutoff, source=sources[i])
-                       for i in range(len(work))}
+            futures = {i: pool.submit(start, i) for i in range(len(work))}
             # At the reserve point, what is ready goes; a row still preparing is stopped by its own timeout (the same
-            # cutoff) and left claimed until its lease ends.
+            # cutoff) and counts as failed; a row not started yet is cancelled and released.
             ready, _ = wait(futures.values(), timeout=max(0.0, cutoff - time.monotonic()))
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
         items = [futures[i].result() if futures[i] in ready and futures[i].exception() is None else None
                  for i in range(len(work))]
+        self.failed |= {row['id'] for (row, _), item in zip(work, items, strict=True)
+                        if not item and row['id'] in self.started}
         entries = [{'id': str(row['id']), 'item': item} for (row, _), item in zip(work, items, strict=True) if item]
         confirmed = []
         # Only an indexed answer with state ok confirms its own item (credit_batch.state): a refusal, a missing index, a
-        # transport or envelope error leaves the row claimed, retried when its lease ends, as a failed credit.sh call
-        # does. An item the server's batch switch made us send alone is acknowledged as soon as it is confirmed.
+        # transport or envelope error is a failed try (deferred, round 7), as a failed credit.sh call is; an item not
+        # sent for lack of time (batch_unsent) is released. An item the server's batch switch made us send alone is
+        # acknowledged as soon as it is confirmed.
         for answer in credit_batch.iter_submit(entries, send=credit_batch.post, single=credit_batch.post_single,
                                                memo=self.memo):
             if answer['state'] != 'ok':
+                if answer['body'].get('error') != credit_batch.UNSENT[1]['error']:
+                    self.failed.add(int(answer['id']))
                 continue
             if answer.get('single'):
                 self.acknowledge([int(answer['id'])])
@@ -504,13 +594,13 @@ class Pass:
         try:
             began = time.monotonic()
             if began + longest > self.deadline or began + 1 > self.reserve_point():
-                return self.settled   # not enough time for a chunk: nothing is read, everything stays claimed (lease)
+                return self.settled   # not enough time for a chunk: nothing is read, everything is released
             self.read_inputs()
             rows = self.order()
             for start in range(0, len(rows), CHUNK):
                 began = time.monotonic()
                 if began + longest > self.deadline or began + 1 > self.reserve_point():
-                    break   # not enough time to finish another chunk: the rest stays claimed (lease)
+                    break   # not enough time to finish another chunk: the rest is released
                 self.chunk(rows[start:start + CHUNK])
                 longest = max(longest, time.monotonic() - began)
         finally:
@@ -519,67 +609,25 @@ class Pass:
             # written again, so it ends after MODE_SECONDS and a later pass asks the server (it may be on by then).
             if 'disabled' in self.memo and not (self.carried and self.memo['disabled']):
                 write_mode(self.root, self.memo['disabled'])
-            self.record()
+            self.requeue()
         return self.settled
 
-    def record(self):
-        """Round 6: keep this pass's tries for the next passes (READ_STATE_FILE), raise the ALERT of a row that became
-        held and rewrite UNRESOLVED_FILE. Merged into the file as it is now, under a lock (two callers may run passes at
-        once, on different rows: skip locked); a failure here never fails the pass."""
+    def requeue(self):
+        """Round 7: hand the rows back to the store's queue. Failed rows are deferred (and a held one raises its ALERT);
+        every other row not acknowledged (not started, or prepared and not sent) is released in its place. A row
+        confirmed by the site whose acknowledgement found it no longer ours is not ours to release either. If the store
+        cannot be reached, the rows stay claimed until their 5-minute lease ends, as before."""
+        failed = self.failed - self.acked
         try:
-            with open(self.root / f'{READ_STATE_FILE}.lock', 'a') as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                state = read_state(self.root)
-                rows = state['rows']
-                for row_id in self.acked:
-                    rows.pop(str(row_id), None)
-                for row in self.rows:
-                    if str(row['id']) in rows:
-                        rows[str(row['id'])]['seen'] = self.now
-                pr = {row['id']: row['pr'] for row in self.rows}
-                for row_id in self.tried:
-                    if row_id in self.acked:
-                        continue
-                    entry = rows.setdefault(str(row_id), {'pr': pr[row_id], 'tries': 0, 'first': self.now})
-                    entry.update(tries=entry['tries'] + 1, last=self.now, seen=self.now)
-                    if held(entry, self.now) and not entry.get('alerted'):
-                        entry['alerted'] = True
-                        print(f"ALERT writer credit {row_id} (PR {entry['pr']}): not credited after {entry['tries']} "
-                              f"tries over {(self.now - entry['first']) / 3600:.1f} h; held (retried at most once an "
-                              f"hour), listed in {UNRESOLVED_FILE}", file=sys.stderr, flush=True)
-                if self.tried:
-                    state['last'] = self.tried[-1]
-                for key in [key for key, entry in rows.items() if self.now - entry.get('seen', 0) > FORGET_SECONDS]:
-                    del rows[key]
-                write_whole(self.root / READ_STATE_FILE, json.dumps(state, sort_keys=True) + '\n')
-                stamp = lambda at: time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(at))   # noqa: E731
-                # one line per held row: id, PR, failed tries, first and last failed try (UTC)
-                lines = [f"{key} {entry['pr']} {entry['tries']} {stamp(entry['first'])} {stamp(entry['last'])}\n"
-                         for key, entry in sorted(rows.items(), key=lambda item: int(item[0])) if held(entry, self.now)]
-                write_whole(self.root / UNRESOLVED_FILE, ''.join(lines))
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
-
-
-def held(entry, now):
-    """Round 6: whether a row's failed tries hold it (HOLD_TRIES tries, or HOLD_SECONDS since its first)."""
-    return entry is not None and (entry['tries'] >= HOLD_TRIES or now - entry['first'] >= HOLD_SECONDS)
-
-
-def read_state(root):
-    """READ_STATE_FILE: {'last': the cursor (an id), 'rows': {id: {pr, tries, first, last, seen[, alerted]}}}; an
-    unreadable or malformed file is an empty state (every row untried)."""
-    try:
-        state = json.loads((root / READ_STATE_FILE).read_text())
-        rows = state['rows']
-        if type(state['last']) is not int or not isinstance(rows, dict) or not all(
-                key.isdigit() and type(entry.get('tries')) is int and type(entry.get('pr')) is int
-                and all(isinstance(entry.get(name), (int, float)) for name in ('first', 'last', 'seen'))
-                for key, entry in rows.items()):
-            raise ValueError
-        return state
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return {'last': 0, 'rows': {}}
+            for item, (tries, first, after, held) in sorted(self.statement(defer, failed).items()):
+                if held:
+                    pr = next(row['pr'] for row in self.rows if row['id'] == item)
+                    print(f'ALERT writer credit {item} (PR {pr}): not credited after {tries} tries since {first}; '
+                          f'next try {after}; listed in {UNRESOLVED_FILE}', file=sys.stderr, flush=True)
+            self.statement(release, [row for row in self.rows if row['id'] not in failed | self.acked])
+        except (RuntimeError, ValueError, KeyError, TypeError, StopIteration):
+            print('writer credit: the pass could not hand its rows back; they stay claimed until their lease ends',
+                  file=sys.stderr, flush=True)
 
 
 def write_whole(target, text):
@@ -628,8 +676,11 @@ def process(root):
     if (root / 'budget_low').exists():
         return 0, 0
     token = str(uuid.uuid4())
-    if not bulk_on():
-        rows = claim(token, claim_size())
+    if not bulk_on() or not queue_ready():
+        if bulk_on():
+            print('writer credit: OMA_CREDIT_BATCH=1 needs migration 037 (claim_credit_queue); this pass runs the '
+                  'per-row path', file=sys.stderr, flush=True)
+        rows = claim(token, SERIAL_CLAIM)
         if not rows:
             return 0, 0
         work = bounded(rows, inputs_for(rows))
@@ -642,10 +693,13 @@ def process(root):
         return len(rows), settled
     deadline = time.monotonic() + SEND_SECONDS
     with persistent():
-        rows = claim(token, claim_size())
-        if not rows:
-            return 0, 0
-        return len(rows), send(root, rows, token, deadline)
+        rows = claim(token, claim_size(), queue=True)
+        settled = send(root, rows, token, deadline) if rows else 0
+        try:
+            unresolved(root)   # (round 7: from the store, every pass, whoever claimed the rows)
+        except (OSError, RuntimeError, ValueError, TypeError):
+            pass
+        return len(rows), settled
 
 
 if __name__ == '__main__':
