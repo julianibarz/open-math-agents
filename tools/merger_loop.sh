@@ -608,10 +608,17 @@ state_save() {
   if declare -F intake_off_save >/dev/null; then intake_off_save "$D" || :; fi
   [[ ! -s "$D/intake-off.tsv" ]] || INTAKE_OFF=(intake-off.tsv)
   T=$(for F in queue.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv flaghold.tsv saved vlog.txt status.txt writer-decisions.log writer-selection.json "${INTAKE_OFF[@]}"; do
-        printf '100644 blob %s\t%s\n' "$($G hash-object -w "$D/$F")" "$F"; done | $G mktree) || return 0
-  C=$($G -c user.name=oma-merger -c user.email=oma-merger@users.noreply.github.com commit-tree "$T" -m "merger state") || return 0
-  timeout 60 $G push -q --force origin "$C:refs/heads/merger-state" 2>/dev/null && echo "merger: state saved ($(wc -l < "$D/queue.tsv") queued)"
-  LAST_STATE=$(date -u +%s)
+        printf '100644 blob %s\t%s\n' "$($G hash-object -w "$D/$F")" "$F"; done | $G mktree) || return 1
+  C=$($G -c user.name=oma-merger -c user.email=oma-merger@users.noreply.github.com commit-tree "$T" -m "merger state") || return 1
+  # Round 8: a failed push is a failed save (it returned 0, so no caller's "could not save" line ever fired). The
+  # checkpoint clock still moves on, so slow_poll retries after 120 s, as before, not every 10 s.
+  if timeout 60 $G push -q --force origin "$C:refs/heads/merger-state" 2>/dev/null; then
+    echo "merger: state saved ($(wc -l < "$D/queue.tsv") queued)"; LAST_STATE=$(date -u +%s)
+  else
+    LAST_STATE=$(date -u +%s)
+    restart_log "merger: could not save the state (push to merger-state failed)" >&2
+    return 1
+  fi
 }
 state_load() {  # a new merger (not a restart in place): what the previous one left, if it is less than 12 hours old
   local G="git -C $ROOT/base" S
@@ -1720,7 +1727,7 @@ pending_poll & PNPID=$!
 fast_poll & FPID=$!
 slow_poll & SPPID=$!
 stop_pollers() { kill "$FPID" "$SPPID" "$PNPID" 2>/dev/null; wait "$FPID" "$SPPID" "$PNPID" 2>/dev/null; }
-mapfile -t QL < <(awk 'NF' queue.tsv); QI=0; LAST_MERGE=0; LAST_QSAVE=0
+mapfile -t QL < <(awk 'NF' queue.tsv); QI=0; LAST_MERGE=0; LAST_QSAVE=0; LATE_RESTART=0
 while [ "$(date -u +%s)" -lt "$END" ]; do
   NOW=$(date -u +%s)
   if [[ ${OMA_DEDICATED_WRITER_STORE:-} == 1 && -n ${OMA_WRITER_PG_URL:-} ]]; then
@@ -1770,6 +1777,13 @@ while [ "$(date -u +%s)" -lt "$END" ]; do
       state_save || restart_log "restart: could not save the state before the backlog pass's stop"
       backlog_pass_stop "restart" $(( END + ${MERGER_FINAL_DRAIN_AFTER_END:-1350} + 60 )) || :
       wait_durable_writer || exit 1
+      # Round 8: past END the new version would not finish its start-up and the final saves within the job's 1800 s
+      # after END (the waits above can take until END + 1410): shut down here instead. Pollers, writer and backlog pass
+      # are already stopped (LATE_RESTART skips that part of the shutdown); the final drain and the saves still run.
+      if (( $(date -u +%s) >= END )); then
+        restart_log "restart: the wait ended past END; shutting down instead of the exec"
+        LATE_RESTART=1; break
+      fi
       export MERGER_RESUME=1 MERGER_START=$START MERGER_END=$END MERGER_BPID="" MERGER_LAST_BACKLOG=$NOW MERGER_INITIAL_BACK=$INITIAL_BACK
       restart_log "restart: exec new version"
       exec bash "$SELF"
@@ -1914,10 +1928,12 @@ while [ "$(date -u +%s)" -lt "$END" ]; do
   if [ $(( NOW - LAST_QSAVE )) -ge 30 ]; then LAST_QSAVE=$NOW; printf '%s\n' "${QL[@]:$QI}" | awk 'NF' > queue.tmp && mv queue.tmp queue.tsv; fi
   sleep 1
 done
-stop_pollers
-backlog_pass_request_stop   # (the pass winds down during the writer's stop and the drain)
-request_durable_writer_stop || restart_log "merger: could not request durable writer stop"
-wait_durable_writer || exit 1
+if (( ! LATE_RESTART )); then   # (a restart that ran past END did this already: see the restart block)
+  stop_pollers
+  backlog_pass_request_stop   # (the pass winds down during the writer's stop and the drain)
+  request_durable_writer_stop || restart_log "merger: could not request durable writer stop"
+  wait_durable_writer || exit 1
+fi
 # 13 Dec: an unbounded wait_slots here waited 20 minutes for one worker wedged since 11:28Z (its timeout had no -k)
 # until Actions cancelled the job: no final state save, the standby took over 41 minutes after the last merge. The job
 # has 1,800 s past END (timeout-minutes 355 vs MERGER_SECONDS 19500, was 20100: 13 Dec) and a worker at most 1,230 s
@@ -1931,7 +1947,7 @@ final_drain $(( END + ${MERGER_FINAL_DRAIN_AFTER_END:-1350} ))
 # 1320 s from the request) and ends 60 s past the drain's deadline at the latest (5 s at least), so the saves keep
 # their time; a pass still running then is killed (a base-equivalent exposure, see the graceful stop above).
 backlog_pass_stop "final drain" $(( END + ${MERGER_FINAL_DRAIN_AFTER_END:-1350} + 60 )) || :
-printf '%s\n' "${QL[@]:$QI}" | awk 'NF' > queue.tsv; state_save
+printf '%s\n' "${QL[@]:$QI}" | awk 'NF' > queue.tsv; state_save || restart_log "merger: could not save the state at the shutdown"
 echo stop > "$ROOT/ledger_loop.id"; kill "$LLOOP" 2>/dev/null; timeout -k 5 120 bash "$ROOT/base/tools/ledger_post.sh" once   # last lines
 wait "$LLOOP" 2>/dev/null
 echo "merger: time is up; the next scheduled run takes over"

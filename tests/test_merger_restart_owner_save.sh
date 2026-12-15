@@ -46,4 +46,25 @@ saved=$(git -C "$tmp/remote" rev-parse -q --verify refs/heads/merger-state) ||
   { echo "the restarted version exited on the ownership lookup without saving the state" >&2; cat "$tmp/resume.out" >&2; exit 1; }
 git -C "$tmp/remote" show "$saved:queue.tsv" | cmp - "$ROOT/queue.tsv"
 [[ $(git -C "$tmp/remote" show "$saved:remerge.tsv") == $'301\t2' ]]
-echo "restart near the end: a failed ownership lookup after the exec still leaves the state saved, a cold start saves nothing: passed."
+
+# Round 8: a failed push is a failed save. state_save returned 0 when its push failed, so no caller's "could not save"
+# line ever fired. Now it returns non-zero and logs, and the callers' lines fire (the restart's, the shutdown's, the
+# restarted version's before its exit).
+source <(sed -n '/^restart_log() {/p' "$loop")
+git -C "$ROOT/base" remote set-url origin "file://$tmp/no-such-remote"
+: > "$ROOT/merger_out.txt"
+rc=0; state_save > "$tmp/fail.out" 2>&1 || rc=$?
+[[ $rc != 0 ]] || { echo "state_save returned 0 although its push failed" >&2; exit 1; }
+grep -q 'merger: could not save the state (push to merger-state failed)' "$tmp/fail.out"
+grep -q 'merger: could not save the state (push to merger-state failed)' "$ROOT/merger_out.txt"
+[[ $(git -C "$tmp/remote" rev-parse refs/heads/merger-state) == "$saved" ]]
+restart_save=$(grep -m1 '^ *state_save || restart_log "restart: could not save' "$loop" | sed 's/^ *//')
+shutdown_save=$(grep -m1 "queue.tsv; state_save" "$loop" | sed 's/^.*queue\.tsv; //')
+[[ -n $restart_save && $shutdown_save == "state_save || "* ]] || { echo "a state_save caller does not log a failed save" >&2; exit 1; }
+eval "$restart_save" > /dev/null 2>&1
+grep -q 'restart: could not save the state before' "$ROOT/merger_out.txt"
+eval "$shutdown_save" > /dev/null 2>&1
+grep -q 'merger: could not save the state at the shutdown' "$ROOT/merger_out.txt"
+rc=0; ( MERGER_RESUME=1; eval "$start_block" ) > "$tmp/resume2.out" 2>&1 || rc=$?
+[[ $rc == 1 ]] && grep -q 'merger: state save failed' "$tmp/resume2.out"
+echo "restart near the end: a failed ownership lookup after the exec still leaves the state saved, a cold start saves nothing, a failed push is a failed save: passed."
