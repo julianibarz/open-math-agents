@@ -1296,12 +1296,16 @@ def site_blobs_from_store(repo, rows):
     if not template.startswith('https://') or template.count('{blob}') != 1 or any(c in template for c in '\r\n '):
         return 0
     wanted = [row for row in rows if row.get('lane') == 'site']
-    blobs = sorted(missing_blobs(repo, (item['blob'] for row in wanted for item in row['files']))) if wanted else []
+    try:
+        blobs = sorted(blob for blob in missing_blobs(repo, (item['blob'] for row in wanted for item in row['files']))
+                       if isinstance(blob, str) and OID.fullmatch(blob)) if wanted else []
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return 0   # (round 1) the store is only a shortcut: any doubt leaves every row to the fetch below
     token = os.environ.get('OMA_SITE_BLOB_TOKEN', '')
     kept = 0
     deadline = time.monotonic() + 30
     for blob in blobs[:256]:
-        if not OID.fullmatch(blob) or time.monotonic() >= deadline:
+        if time.monotonic() >= deadline:
             break
         try:
             request = urllib.request.Request(template.replace('{blob}', blob),

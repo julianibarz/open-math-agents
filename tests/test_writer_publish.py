@@ -401,6 +401,66 @@ class PublisherTest(unittest.TestCase):
         self.assertEqual(sorted(ref for call in fetch.call_args_list for ref in call.args[1]),
                          ['refs/pull/9/head', 'refs/pull/9/head', 'refs/tags/oma-lane/site/c2/x', 'refs/tags/oma-lane/site/c2/x'])
 
+    def test_c1f_site_blobs_from_the_object_store_size_and_error_cases(self):
+        # Round 1: an answer over SITE_BLOB_MAX, an HTTP error, a timeout or a cut answer is skipped (the row goes to the
+        # fetch), and the next blob is still read; a malformed URL template reads nothing; a git failure while listing
+        # the missing blobs leaves every row to the fetch instead of failing it; the 30 s budget stops the reads.
+        import http.client
+        import urllib.error
+        cold = self.root / 'cold'
+        writer.git(self.root, 'clone', '-q', '--depth=1', '--single-branch', self.remote.as_uri(), cold)
+        oid = lambda data: subprocess.run(['git', 'hash-object', '--stdin'], input=data, capture_output=True,
+                                          check=True).stdout.decode().strip()
+        site = lambda key, data: dict(lane='site', id=key, files=[dict(path=f'proofs/s{key}.lean', blob=oid(data))],
+                                      landing=dict(objects_ref=f'refs/tags/oma-lane/site/c{key}/x'))
+        limit = 64
+        fits, too_big = b'a' * (limit - 1) + b'\n', b'b' * limit + b'\n'
+        datas = {'fits': fits, 'big': too_big, '404': b'c\n', 'timeout': b'd\n', 'cut': b'e\n', 'last': b'f\n'}
+        rows = [site(i, data) for i, data in enumerate(datas.values())]
+        by_oid = {oid(data): name for name, data in datas.items()}
+        asked = []
+
+        class Answer:
+            def __init__(self, data):
+                self.data = data
+            def __enter__(self):
+                return self
+            def __exit__(self, *exc):
+                return False
+            def read(self, size):
+                if self.data is None:
+                    raise http.client.IncompleteRead(b'e')
+                return self.data[:size]
+
+        def urlopen(request, timeout):
+            name = by_oid[request.full_url.rsplit('/', 1)[1]]
+            asked.append(name)
+            if name == '404':
+                raise urllib.error.HTTPError(request.full_url, 404, 'Not Found', {}, None)
+            if name == 'timeout':
+                raise TimeoutError('timed out')
+            return Answer(None if name == 'cut' else datas[name])
+        with patch('urllib.request.urlopen', side_effect=urlopen), patch.object(writer, 'SITE_BLOB_MAX', limit):
+            for template in ('https://r2.example/{blob}/{blob}', 'https://r2.example/ {blob}', 'https://r2.example/{blob}\n',
+                             'https://r2.example/', 'ftp://r2.example/{blob}'):
+                with patch.dict(os.environ, {'OMA_SITE_BLOB_URL': template}):
+                    self.assertEqual(writer.site_blobs_from_store(cold, rows), 0, template)
+            self.assertEqual(asked, [])
+            with patch.dict(os.environ, {'OMA_SITE_BLOB_URL': 'https://r2.example/{blob}'}):
+                with patch.object(writer, 'missing_blobs', side_effect=subprocess.CalledProcessError(128, 'git')):
+                    self.assertEqual(writer.site_blobs_from_store(cold, rows), 0)
+                self.assertEqual(asked, [])
+                self.assertEqual(writer.site_blobs_from_store(cold, rows), 2)   # 'fits' and 'last'
+                self.assertEqual(sorted(asked), sorted(datas))
+                self.assertEqual(writer.missing_blobs(cold, [oid(d) for d in datas.values()]),
+                                 {oid(datas[name]) for name in ('big', '404', 'timeout', 'cut')})
+                # the 30 s budget: no read starts once it is spent
+                asked.clear()
+                clock = iter([0.0] + [31.0] * 50)
+                with patch.object(writer.time, 'monotonic', side_effect=lambda: next(clock)):
+                    self.assertEqual(writer.site_blobs_from_store(cold, rows), 0)
+                self.assertEqual(asked, [])
+
     def test_one_vanished_pull_ref_does_not_split_the_remaining_fetch(self):
         self.setup_handoff()
         rows = []

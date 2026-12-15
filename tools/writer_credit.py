@@ -2,15 +2,19 @@
 
 Two transports, chosen by OMA_CREDIT_BATCH (the bulk credit switch of tools/credit_batch.py, off by default):
 - off (today): one tools/credit.sh call per claimed row, 32 rows a pass, one acknowledgement statement per credit.
-- on (Phase C1b): every claimed row is prepared by credit.sh (CREDIT_PREPARE: the same ownership and source checks,
-  nothing sent), the items go through credit_batch (chunks of 30 to /api/verdict/batch with per-item answers; the
-  server's batch_disabled answer falls back to the single endpoint), and the rows whose own item the site acknowledged
-  are acknowledged in the store with one statement per chunk, over one persistent connection.
+- on (Phase C1b): the claimed rows go chunk by chunk (CHUNK = 30): each chunk is prepared by credit.sh (CREDIT_PREPARE:
+  the same ownership and source checks, nothing sent), sent through credit_batch (one call to /api/verdict/batch with
+  per-item answers; the server's batch_disabled answer falls back to the single endpoint, item by item), and the rows
+  whose own item the site acknowledged are acknowledged in the store (one statement per chunk; one per item on the
+  single fallback, as each answer comes), over one persistent connection, before the next chunk starts. The GitHub
+  inputs (the pull request, its file and the merged file itself) are read in bulk, 100 rows per GraphQL query, so
+  credit.sh reads nothing from GitHub for them. The pass stops starting work it cannot finish before SEND_SECONDS.
 
 Claim size (OMA_WRITER_CREDIT_CLAIM, 1..500): 32 with the switch off; BULK_CLAIM with it on. The store caps it again
 (035 effective_limits: 32 unless the sole publisher is in use, then publisher_limits.credit_claim_batch, 500).
 """
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -37,8 +41,18 @@ BULK_CLAIM = 400
 MAX_CLAIM = 500
 # Pull requests per GraphQL read (credit_retries.batch_inputs: one alias per pull request).
 INPUT_CHUNK = 100
-# No new chunk is sent after this long: unsent rows stay claimed and are claimed again once their lease ends.
+# Round 1: the pass works chunk by chunk (prepare, send, acknowledge CHUNK rows, then the next), never "prepare all 400
+# first": credit.sh can take ~3 s a row when it must read GitHub, and the callers kill the pass at 130 s. Every GitHub
+# read, preparation and site call ends by SEND_SECONDS after the start (their own timeouts are cut to it); no new chunk
+# starts unless the longest chunk so far (CHUNK_ESTIMATE before the first) still fits. What is left after that stays
+# claimed and is claimed again once its 5-minute lease ends. The acknowledgements of what was sent come after, within
+# the 130 s (psql answers in ms; each statement is given 8 s, and a lost session is reopened once).
+CHUNK = credit_batch.MAX_ITEMS
 SEND_SECONDS = 90
+CHUNK_ESTIMATE = 20
+PREPARE_SECONDS = 60
+# A GraphQL read's own timeout (credit_retries.batch_inputs, merged_sources).
+GRAPHQL_SECONDS = 15
 
 
 def bulk_on():
@@ -62,9 +76,9 @@ def claim(token, size=SERIAL_CLAIM):
     return rows
 
 
-def credit_env(row, inputs, work):
+def credit_env(row, inputs, work, source=None):
     env = dict(os.environ, CREDIT_RETRY_FILE=os.devnull)
-    for name in ('CREDIT_PR', 'CREDIT_FILES', 'MERGE_SHA'):
+    for name in ('CREDIT_PR', 'CREDIT_FILES', 'MERGE_SHA', 'CREDIT_SOURCE_BLOB', 'CREDIT_SOURCE_FILE'):
         env.pop(name, None)
     if inputs is None:
         env.update(CREDIT_EXPECT_HEAD=row['head'], CREDIT_EXPECT_MERGE=row['merge'])
@@ -76,6 +90,15 @@ def credit_env(row, inputs, work):
         env.update(CREDIT_PR=str(pr_file), CREDIT_FILES=str(files_file), MERGE_SHA=row['merge'])
         env.pop('CREDIT_EXPECT_HEAD', None)
         env.pop('CREDIT_EXPECT_MERGE', None)
+        if source is not None and len(files) == 1 and files[0].get('filename') == source[0]:
+            # The merged file read in bulk (merged_sources): credit.sh sends it (CREDIT_SOURCE_FILE, checked against
+            # CREDIT_SOURCE_BLOB) instead of reading the merge commit from the REST API, and ledger_entry.py reads it
+            # from base/<path> in this work directory instead of raw.githubusercontent.com.
+            path, blob, data = source
+            copy = Path(work) / 'base' / path
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            copy.write_bytes(data)
+            env.update(CREDIT_SOURCE_BLOB=blob, CREDIT_SOURCE_FILE=str(copy))
     return env
 
 
@@ -90,15 +113,18 @@ def settle(root, row, inputs):
         return credit_acknowledged(result)
 
 
-def prepare(root, row, inputs):
-    """The row's credit item exactly as credit.sh would send it (CREDIT_PREPARE), or None."""
+def prepare(root, row, inputs, deadline=None, source=None):
+    """The row's credit item exactly as credit.sh would send it (CREDIT_PREPARE), or None. Ends by deadline."""
+    seconds = PREPARE_SECONDS if deadline is None else min(PREPARE_SECONDS, deadline - time.monotonic())
+    if seconds < 1:
+        return None
     with TemporaryDirectory(prefix='writer-credit-', dir=root) as work:
-        env = credit_env(row, inputs, work)
+        env = credit_env(row, inputs, work, source)
         payload = Path(work) / 'payload.json'
         env.update(OMA_CREDIT_BATCH='1', CREDIT_PREPARE=str(payload))
         try:
             result = subprocess.run(['bash', root / 'base/tools/credit.sh', str(row['pr'])], cwd=work,
-                                    env=env, capture_output=True, timeout=60)
+                                    env=env, capture_output=True, timeout=seconds)
             if result.returncode or not payload.is_file():
                 return None
             item = json.loads(payload.read_text())
@@ -134,39 +160,151 @@ def inputs_for(rows):
     return inputs
 
 
-def bounded(rows, inputs):
+SOURCE_PATH = re.compile(r"(proofs|statements|reductions)/[A-Za-z0-9_.'-]+\.lean")
+
+
+def merged_sources(rows, inputs):
+    """The merged file of each row with GraphQL inputs, read for up to INPUT_CHUNK rows in one GraphQL query (the blob
+    at <merge>:<path>): {number: (path, blob id, bytes)}, kept only when the bytes hash to the blob id. Everything else
+    (no answer, a binary or truncated blob, a hash that differs) is left out, and credit.sh reads GitHub for it as
+    before. This replaces credit.sh's REST read of the merge commit and ledger_entry.py's raw.githubusercontent read."""
+    repo = os.environ.get('REPO', '')
+    wanted = []
+    for row in rows:
+        number = str(row['pr']).encode('ascii')
+        entry = inputs.get(number)
+        if entry is None or len(entry[1]) != 1:
+            continue
+        path = entry[1][0].get('filename', '')
+        if SOURCE_PATH.fullmatch(path) and OID.fullmatch(row['merge']):
+            wanted.append((number, path, row['merge']))
+    if not wanted or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo):
+        return {}
+    owner, name = repo.split('/')
+    found = {}
+    for start in range(0, len(wanted), INPUT_CHUNK):
+        part = wanted[start:start + INPUT_CHUNK]
+        variables = {'owner': owner, 'name': name}
+        variables.update({f'e{i}': f'{merge}:{path}' for i, (_, path, merge) in enumerate(part)})
+        query = ('query($owner:String!,$name:String!,' + ','.join(f'$e{i}:String!' for i in range(len(part)))
+                 + '){ rateLimit{remaining} repository(owner:$owner,name:$name){ nameWithOwner '
+                 + ' '.join(f's{i}:object(expression:$e{i}){{ ... on Blob {{ oid text isBinary isTruncated }} }}'
+                            for i in range(len(part))) + ' }}')
+        try:
+            output = subprocess.run(['bash', '-c', 'gh api graphql --input -'],
+                                    input=json.dumps({'query': query, 'variables': variables}),
+                                    capture_output=True, text=True, timeout=GRAPHQL_SECONDS, check=True)
+            response = json.loads(output.stdout)
+            data = response['data']
+            result = data['repository']
+            if response.get('errors') or result['nameWithOwner'] != repo or data['rateLimit']['remaining'] < 1000:
+                continue
+            for i, (number, path, _) in enumerate(part):
+                blob = result.get(f's{i}') or {}
+                text, oid = blob.get('text'), blob.get('oid')
+                if (blob.get('isBinary') is not False or blob.get('isTruncated') is not False
+                        or not isinstance(text, str) or not isinstance(oid, str) or not OID.fullmatch(oid)):
+                    continue
+                data_bytes = text.encode('utf-8')
+                if hashlib.sha1(b'blob %d\0' % len(data_bytes) + data_bytes).hexdigest() == oid:
+                    found[number] = (path, oid, data_bytes)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+            continue
+    return found
+
+
+def bounded(rows, inputs, used=None):
     # A delayed GitHub merge event leaves the credit queued. Keep the REST
-    # fallback bounded even when the batch response is unavailable.
-    fallback = 0
+    # fallback bounded even when the batch response is unavailable (used: the pass's count so far, kept across calls).
+    used = [0] if used is None else used
     work = []
     for row in rows:
         number = str(row['pr']).encode('ascii')
         if number not in inputs:
-            if fallback >= 4:
+            if used[0] >= 4:
                 continue
-            fallback += 1
+            used[0] += 1
         work.append((row, inputs.get(number)))
     return work
 
 
-def send(root, work, token, deadline):
-    """Prepare every row, send the items in chunks and acknowledge each chunk's confirmed items together. Settled."""
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        items = list(pool.map(lambda item: prepare(root, *item), work))
-    entries = [{'id': str(row['id']), 'item': item} for (row, _), item in zip(work, items, strict=True) if item]
-    settled, confirmed, answered = 0, [], 0
-    # Only an indexed answer with state ok confirms its own item (credit_batch.state): a refusal, a missing index, a
-    # transport or envelope error leaves the row claimed, retried when its lease ends, as a failed credit.sh call does.
-    for answer in credit_batch.iter_submit(entries, send=credit_batch.post, single=credit_batch.post_single):
-        answered += 1
-        if answer['state'] == 'ok':
-            confirmed.append(int(answer['id']))
-        if answered % credit_batch.MAX_ITEMS == 0 or answered == len(entries):
-            settled += len(acknowledge(confirmed, token))
-            confirmed = []
-            if time.monotonic() >= deadline:
-                break
-    return settled
+class Pass:
+    """One bulk pass over the claimed rows: prepare, send and acknowledge CHUNK rows at a time, within the deadline."""
+
+    def __init__(self, root, rows, token, deadline):
+        self.root, self.rows, self.token, self.deadline = root, rows, token, deadline
+        self.inputs, self.sources, self.read = {}, {}, set()
+        self.used = [0]          # REST fallbacks so far (bounded)
+        self.memo = {}           # credit_batch's server switch, kept across chunks
+        self.reconnected = False
+        self.settled = 0
+
+    def acknowledge(self, ids):
+        """acknowledge(), reopening a lost psql session once in the pass (store() opens a new one on the next call)."""
+        if not ids:
+            return
+        try:
+            self.settled += len(acknowledge(ids, self.token))
+        except RuntimeError:
+            if self.reconnected:
+                raise
+            self.reconnected = True
+            self.settled += len(acknowledge(ids, self.token))
+
+    def read_inputs(self, start, end):
+        """GraphQL inputs and merged files of the INPUT_CHUNK-row groups rows[start:end] touches, each group read once
+        (4 + 4 reads for 400 rows). A read (15 s at most) is not started past the deadline: those rows go to the
+        bounded REST fallback instead."""
+        for index in range(start // INPUT_CHUNK, (end - 1) // INPUT_CHUNK + 1):
+            if index in self.read or time.monotonic() + 2 * GRAPHQL_SECONDS > self.deadline:
+                continue
+            self.read.add(index)
+            group = self.rows[index * INPUT_CHUNK:(index + 1) * INPUT_CHUNK]
+            inputs = inputs_for(group)
+            self.inputs.update(inputs)
+            self.sources.update(merged_sources(group, inputs))
+
+    def chunk(self, start):
+        part = self.rows[start:start + CHUNK]
+        self.read_inputs(start, start + len(part))
+        work = bounded(part, self.inputs, self.used)
+        sources = [self.sources.get(str(row['pr']).encode('ascii')) for row, _ in work]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            items = list(pool.map(lambda job: prepare(self.root, *job[0], deadline=self.deadline, source=job[1]),
+                                  zip(work, sources, strict=True)))
+        entries = [{'id': str(row['id']), 'item': item} for (row, _), item in zip(work, items, strict=True) if item]
+        confirmed = []
+        # Only an indexed answer with state ok confirms its own item (credit_batch.state): a refusal, a missing index, a
+        # transport or envelope error leaves the row claimed, retried when its lease ends, as a failed credit.sh call
+        # does. An item the server's batch switch made us send alone is acknowledged as soon as it is confirmed.
+        for answer in credit_batch.iter_submit(entries, send=credit_batch.post, single=credit_batch.post_single,
+                                               memo=self.memo):
+            if answer['state'] != 'ok':
+                continue
+            if answer.get('single'):
+                self.acknowledge([int(answer['id'])])
+            else:
+                confirmed.append(int(answer['id']))
+        self.acknowledge(confirmed)
+
+    def run(self):
+        longest = CHUNK_ESTIMATE
+        credit_batch.DEADLINE = self.deadline
+        try:
+            for start in range(0, len(self.rows), CHUNK):
+                began = time.monotonic()
+                if began + longest > self.deadline:
+                    break   # not enough time to finish another chunk: the rest stays claimed (lease)
+                self.chunk(start)
+                longest = max(longest, time.monotonic() - began)
+        finally:
+            credit_batch.DEADLINE = None
+        return self.settled
+
+
+def send(root, rows, token, deadline):
+    """Prepare, send and acknowledge the claimed rows chunk by chunk until the deadline. The number settled."""
+    return Pass(root, rows, token, deadline).run()
 
 
 def process(root):
@@ -190,7 +328,7 @@ def process(root):
         rows = claim(token, claim_size())
         if not rows:
             return 0, 0
-        return len(rows), send(root, bounded(rows, inputs_for(rows)), token, deadline)
+        return len(rows), send(root, rows, token, deadline)
 
 
 if __name__ == '__main__':

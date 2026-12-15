@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { gitBlobSha, claimedSource, mergedSource, kvSourceTrust, TRUST_OFF_KEY, AUDIT_ONE_IN } from "../lib/mergedsource.ts";
+import { gitBlobSha, claimedSource, mergedSource, kvSourceTrust, TRUST_OFF_KEY, AUDIT_ONE_IN, TRIP_WRITE_TRIES } from "../lib/mergedsource.ts";
 
 const hashObject = (text) => execFileSync("git", ["hash-object", "--stdin"], { input: text }).toString().trim();
 const URL = "https://raw.githubusercontent.com/o/r/" + "a".repeat(40) + "/reductions/X.R1.lean";
@@ -160,9 +160,13 @@ test("trust: an audit mismatch turns the trust off for good, alerts, and that cr
   // a KV write that fails still turns this isolate off
   const failing = memoryKV();
   failing.put = async () => { throw new Error("kv down"); };
-  const isolate = kvSourceTrust(() => failing, "1", () => 0);
+  let at = 0;
+  const isolate = kvSourceTrust(() => failing, "1", () => 0, () => at, { sleep: async () => {} });
   const [, failed] = await quiet(() => mergedSource(URL, claimed, answer(200, "x"), isolate));
-  assert.equal(await isolate.on(), false);
+  at = 61_000;
+  const [stillOff, again] = await quiet(() => isolate.on());   // a later read tries the write again (and alerts)
+  assert.equal(stillOff, false);
+  assert.ok(again.every((e) => e.startsWith("ALERT")) && again.length > 0);
   assert.ok(failed.some((e) => e.includes("could not be stored")));
 });
 
@@ -185,4 +189,104 @@ test("trust: KV unreadable or missing means not trusted; a read serves a minute"
   clock = 61_000;
   assert.equal(await cached.on(), false);
   assert.equal(kv.reads, 2);
+});
+
+// Round 1: a trip must not be lost when its KV write fails.
+test("trust: a failed off-switch write is retried with backoff, alerting on every failure", async () => {
+  const claimed = await claimedSource({ source: SRC, sourceBlob: hashObject(SRC) });
+  const kv = memoryKV();
+  let failures = 2;
+  const put = kv.put;
+  kv.put = async (k, v) => { if (failures-- > 0) throw new Error("kv busy"); return put(k, v); };
+  const waits = [];
+  const trust = kvSourceTrust(() => kv, "1", () => 0, Date.now, { sleep: async (ms) => { waits.push(ms); } });
+  const [got, errors] = await quiet(() => mergedSource(URL, claimed, answer(200, "github's copy"), trust));
+  assert.deepEqual(got, { ok: true, src: "github's copy", from: "github" });
+  assert.deepEqual(waits, [500, 1000]);
+  assert.equal(errors.filter((e) => e.startsWith("ALERT merged-source trust: the off switch could not be stored")).length, 2);
+  assert.equal(kv.puts.length, 1);
+  assert.equal(kv.puts[0][0], TRUST_OFF_KEY);
+  assert.equal(JSON.parse(kv.puts[0][1]).githubBlob, hashObject("github's copy"));
+  assert.equal(await trust.on(), false);
+  assert.equal(await kvSourceTrust(() => kv, "1").on(), false);   // every other isolate sees it
+});
+
+test("trust: when every try fails the isolate stays off and the next credit tries the write again", async () => {
+  const claimed = await claimedSource({ source: SRC, sourceBlob: hashObject(SRC) });
+  const kv = memoryKV();
+  let down = true;
+  const put = kv.put;
+  let tries = 0;
+  kv.put = async (k, v) => { tries++; if (down) throw new Error("kv down"); return put(k, v); };
+  let clock = 1_000_000;
+  const trust = kvSourceTrust(() => kv, "1", () => 0, () => clock, { sleep: async () => {} });
+  const [, errors] = await quiet(() => mergedSource(URL, claimed, answer(200, "x"), trust));
+  assert.equal(tries, TRIP_WRITE_TRIES);
+  assert.equal(errors.filter((e) => e.startsWith("ALERT merged-source trust: the off switch could not be stored")).length, TRIP_WRITE_TRIES);
+  assert.deepEqual(kv.puts, []);
+  down = false;
+  clock += 30_000;
+  assert.equal(await trust.on(), false);
+  assert.equal(tries, TRIP_WRITE_TRIES);                              // the next round waits a minute
+  clock += 31_000;
+  let reads = 0;
+  const github = async () => { reads++; return new Response(SRC, { status: 200 }); };
+  const [after] = await quiet(() => mergedSource(URL, claimed, github, trust));
+  assert.deepEqual(after, { ok: true, src: SRC, from: "github" });    // still off, and the key is stored now
+  assert.equal(reads, 1);
+  assert.equal(kv.puts.length, 1);
+  assert.equal(JSON.parse(kv.puts[0][1]).githubBlob, hashObject("x"));
+  await trust.on();
+  assert.equal(kv.puts.length, 1);                                    // stored once: no more writes
+});
+
+test("trust: the write goes to waitUntil when the runtime has it, so the response does not wait", async () => {
+  const claimed = await claimedSource({ source: SRC, sourceBlob: hashObject(SRC) });
+  const kv = memoryKV();
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const put = kv.put;
+  kv.put = async (k, v) => { await gate; return put(k, v); };
+  const handed = [];
+  const trust = kvSourceTrust(() => kv, "1", () => 0, Date.now, { later: () => (p) => handed.push(p), sleep: async () => {} });
+  const [got] = await quiet(() => mergedSource(URL, claimed, answer(200, "x"), trust));
+  assert.equal(got.from, "github");
+  assert.equal(handed.length, 1);
+  assert.deepEqual(kv.puts, []);           // not stored yet: the response did not wait for it
+  assert.equal(await trust.on(), false);
+  release();
+  await Promise.all(handed);
+  assert.equal(kv.puts.length, 1);
+  assert.equal(kv.puts[0][0], TRUST_OFF_KEY);
+});
+
+test("trust: a key seen once keeps this isolate off; concurrent reads share one KV get", async () => {
+  let clock = 0;
+  const kv = memoryKV();
+  let resolveGet;
+  const get = kv.get;
+  kv.get = (k, t) => new Promise((resolve) => { resolveGet = () => resolve(get(k, t)); });
+  const trust = kvSourceTrust(() => kv, "1", () => 0.5, () => clock);
+  const all = Promise.all([trust.on(), trust.on(), trust.on(), trust.on()]);
+  await new Promise((r) => setTimeout(r, 0));
+  resolveGet();
+  assert.deepEqual(await all, [true, true, true, true]);
+  assert.equal(kv.reads, 1);
+  kv.get = get;
+  kv.values[TRUST_OFF_KEY] = '{"off":true}';
+  clock = 61_000;
+  assert.equal(await trust.on(), false);
+  delete kv.values[TRUST_OFF_KEY];          // deleted (or lost) after this isolate saw it
+  clock = 200_000;
+  assert.equal(await trust.on(), false);    // the trip this isolate observed stays
+  assert.equal(kv.reads, 2);
+  assert.equal(await kvSourceTrust(() => kv, "1").on(), true);   // a fresh isolate reads the key again
+});
+
+test("cloudflare.config.ts declares OMA_MERGED_SOURCE_TRUST off (the hourly deploy replaces dashboard variables)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const cfg = readFileSync(new globalThis.URL("../cloudflare.config.ts", import.meta.url), "utf8");
+  assert.match(cfg, /^\s*OMA_MERGED_SOURCE_TRUST: bindings\.text\("0"\),$/m);
+  const trust = kvSourceTrust(() => memoryKV(), "0");
+  assert.equal(await trust.on(), false);
 });

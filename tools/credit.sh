@@ -103,6 +103,13 @@ if [[ $file =~ ^(proofs|reductions)/[A-Za-z0-9_.\'-]+\.lean$ && -n $merge_sha ]]
      "${git[@]}" cat-file blob "$CREDIT_SOURCE_BLOB" > merged_source 2>/dev/null; then
     blob=$CREDIT_SOURCE_BLOB
   fi
+  # tools/writer_credit.py read the merged file in bulk (one GraphQL query for 100 credits: the blob at
+  # <merge>:<path>): its bytes stand for the merge commit's REST read when they hash to the blob id GitHub gave with them.
+  if [[ -z $blob && ${CREDIT_SOURCE_BLOB:-} =~ ^[0-9a-f]{40}$ && -n ${CREDIT_SOURCE_FILE:-} && -f ${CREDIT_SOURCE_FILE:-} ]] &&
+     [[ $(git hash-object --no-filters "$CREDIT_SOURCE_FILE" 2>/dev/null) == "$CREDIT_SOURCE_BLOB" ]] &&
+     cp -- "$CREDIT_SOURCE_FILE" merged_source; then
+    blob=$CREDIT_SOURCE_BLOB
+  fi
   if [ -z "$blob" ] && merge_commit; then
     blob=$(jq -r --arg f "$file" '[(.files // [])[] | select(.filename == $f and .status == "added")][0].sha // ""' <<< "$commit" 2>/dev/null) || blob=""
     jq -j --arg f "$file" '[(.files // [])[] | select(.filename == $f and .status == "added")][0].patch // ""

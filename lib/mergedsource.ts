@@ -52,39 +52,94 @@ export type SourceTrust = {
 };
 export type TrustKV = { get(k: string, t: "text"): Promise<string | null>; put(k: string, v: string): Promise<void> };
 
+/** How the off switch is stored after a trip: tries and the waits between them (ms), doubled each time. */
+export const TRIP_WRITE_TRIES = 5;
+export const TRIP_WRITE_FIRST_WAIT = 500;
+export type TrustOptions = {
+  /** ctx.waitUntil of the current request, so the write outlives the response; awaited in place when absent. */
+  later?: (() => ((p: Promise<unknown>) => void) | null) | null;
+  sleep?: (ms: number) => Promise<void>;
+};
+
 /**
  * The trust as the Worker reads it: the switch (OMA_MERGED_SOURCE_TRUST "1"), else nothing; then the KV key
  * TRUST_OFF_KEY, absent while trusted. KV unreadable or missing: not trusted (every credit reads GitHub, as before).
- * A read is kept for a minute per isolate; a trip is kept for the isolate's life.
+ * A read is kept for a minute per isolate, and concurrent reads share one KV get. A trip, whether this isolate's own
+ * audit found it or a read saw the key, is kept for the isolate's life. The trip's KV write is retried with backoff
+ * (TRIP_WRITE_TRIES, through waitUntil when the runtime has it); every failed write logs an ALERT, and while the key
+ * is not stored, a later credit through this isolate tries again (at most a round a minute), so a lost write cannot
+ * quietly undo a trip.
  */
 export function kvSourceTrust(kv: () => TrustKV | null, switchValue: unknown, random: () => number = Math.random,
-  now: () => number = Date.now): SourceTrust {
+  now: () => number = Date.now, options: TrustOptions = {}): SourceTrust {
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   let tripped = false;
   let read: { at: number; on: boolean } | null = null;
+  let reading: Promise<boolean> | null = null;
+  let record: string | null = null; // the off key's value while it is not stored yet
+  let writing: Promise<void> | null = null;
+  let retryAt = 0; // after a round of failed tries, the next round waits a minute
+
+  async function store(): Promise<void> {
+    let wait = TRIP_WRITE_FIRST_WAIT;
+    for (let attempt = 1; record !== null; attempt++) {
+      try {
+        const target = kv();
+        if (target === null) throw new Error("DESK_KV is not bound");
+        await target.put(TRUST_OFF_KEY, record);
+        record = null;
+        return;
+      } catch (e) {
+        console.error(`ALERT merged-source trust: the off switch could not be stored (try ${attempt} of ${TRIP_WRITE_TRIES}; this isolate stays off)`, e);
+        if (attempt >= TRIP_WRITE_TRIES) {
+          retryAt = now() + 60_000;
+          return;
+        }
+      }
+      await sleep(wait);
+      wait *= 2;
+    }
+  }
+  function persist(): Promise<void> {
+    if (record === null) return Promise.resolve();
+    writing ??= store().finally(() => { writing = null; });
+    let later: ((p: Promise<unknown>) => void) | null = null;
+    try { later = options.later?.() ?? null; } catch { later = null; }
+    if (later) {
+      try { later(writing); return Promise.resolve(); } catch { /* awaited below */ }
+    }
+    return writing;
+  }
+
   return {
     async on() {
-      if (String(switchValue ?? "").trim() !== "1" || tripped) return false;
-      if (read && now() - read.at < 60_000) return read.on;
-      let on = false;
-      try {
-        const store = kv();
-        on = store !== null && (await store.get(TRUST_OFF_KEY, "text")) === null;
-      } catch {
-        on = false;
+      if (String(switchValue ?? "").trim() !== "1") return false;
+      if (tripped) {
+        if (record !== null && now() >= retryAt) await persist(); // the off key is still not stored: try again
+        return false;
       }
-      read = { at: now(), on };
-      return on;
+      if (read && now() - read.at < 60_000) return read.on;
+      reading ??= (async () => {
+        let on = false;
+        try {
+          const store = kv();
+          on = store !== null && (await store.get(TRUST_OFF_KEY, "text")) === null;
+          if (store !== null && !on) tripped = true; // the key is there: off for this isolate's life
+        } catch {
+          on = false; // unreadable: off for now, read again in a minute
+        }
+        read = { at: now(), on };
+        return on;
+      })().finally(() => { reading = null; });
+      return reading;
     },
     audit: () => random() * AUDIT_ONE_IN < 1,
     async trip(detail) {
       tripped = true;
       read = { at: now(), on: false };
       console.error("ALERT merged-source trust turned off: an audited credit's copy differs from GitHub's", JSON.stringify(detail));
-      try {
-        await kv()?.put(TRUST_OFF_KEY, JSON.stringify({ off: true, at: new Date(now()).toISOString(), ...detail }));
-      } catch (e) {
-        console.error("ALERT merged-source trust: the off switch could not be stored (this isolate stays off)", e);
-      }
+      record ??= JSON.stringify({ off: true, at: new Date(now()).toISOString(), ...detail });
+      await persist();
     },
   };
 }

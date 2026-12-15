@@ -3,12 +3,14 @@
 Phase C1b: with OMA_CREDIT_BATCH=1 the claimed rows go through the bulk credit path (credit.sh CREDIT_PREPARE, then
 credit_batch's chunks of 30 with per-item answers) and are acknowledged in one statement per chunk. The DB cases
 (OMA_TEST_HANDOFF_DB=1, an isolated Postgres with migration 028 or 035) run the real claim and acknowledgement."""
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import threading
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -54,7 +56,7 @@ def answer_all(states):
     return post, sent
 
 
-def prepared(root, row, inputs):
+def prepared(root, row, inputs, **_):
     return {'pr': row['pr'], 'oidc': '', 'merged': True, 'files': []}
 
 
@@ -117,11 +119,12 @@ class DurableCreditTest(unittest.TestCase):
         with TemporaryDirectory() as temporary, \
                 patch.object(credit, 'store', side_effect=store), \
                 patch.object(credit, 'batch_inputs', side_effect=lambda numbers, exact: {n: everything[n] for n in numbers}), \
-                patch.object(credit, 'prepare', side_effect=lambda root, row, inputs: None if row['pr'] == 1003 else prepared(root, row, inputs)), \
+                patch.object(credit, 'prepare', side_effect=lambda root, row, inputs, **_: None if row["pr"] == 1003 else prepared(root, row, inputs)), \
                 patch.object(credit_batch, 'post', side_effect=post), \
                 patch.object(credit, 'settle', side_effect=AssertionError('no per-row credit.sh send under bulk')):
             self.assertEqual(credit.process(Path(temporary)), (70, 70 - 4))
-        self.assertEqual([len(chunk) for chunk in sent], [30, 30, 9])
+        # chunks of 30 claimed rows: row 3 is not prepared, so the first chunk sends 29 items
+        self.assertEqual([len(chunk) for chunk in sent], [29, 30, 10])
         self.assertEqual(len(acked), 3)
         settled = {int(i) for query in acked for i in query.split('ARRAY[')[1].split(']')[0].split(',')}
         self.assertEqual(settled, set(range(1, 71)) - {3, 5, 40, 64})
@@ -161,8 +164,10 @@ class DurableCreditTest(unittest.TestCase):
         (claimed, settled), acked = run(lambda items: {'error': 'batch_disabled'}, single)
         self.assertEqual((claimed, settled), (3, 2))
         self.assertEqual(singles, [1001, 1002, 1003])
-        self.assertEqual(len(acked), 1)
-        self.assertIn('ARRAY[1,3]', acked[0])
+        # each single acknowledged as soon as it is confirmed (round 1), not after the whole chunk
+        self.assertEqual(len(acked), 2)
+        self.assertIn('ARRAY[1]', acked[0])
+        self.assertIn('ARRAY[3]', acked[1])
 
     def test_bulk_stops_sending_after_its_deadline(self):
         os.environ['OMA_CREDIT_BATCH'] = '1'
@@ -173,10 +178,133 @@ class DurableCreditTest(unittest.TestCase):
                 patch.object(credit, 'store', side_effect=lambda q: '\n'.join(json.dumps(r) for r in rows) if 'claim_credit' in q
                              else '\n'.join(q.split('ARRAY[')[1].split(']')[0].split(','))), \
                 patch.object(credit, 'batch_inputs', return_value=inputs), \
-                patch.object(credit, 'prepare', side_effect=prepared), \
-                patch.object(credit_batch, 'post', side_effect=post), patch.object(credit, 'SEND_SECONDS', -1):
-            self.assertEqual(credit.process(Path(temporary)), (90, 30))
-        self.assertEqual(len(sent), 1)   # the rest stays claimed until its lease ends
+                patch.object(credit, 'prepare', side_effect=prepared) as prepare, \
+                patch.object(credit_batch, 'post', side_effect=post):
+            with patch.object(credit, 'SEND_SECONDS', credit.CHUNK_ESTIMATE - 1):
+                self.assertEqual(credit.process(Path(temporary)), (90, 0))   # no time for a chunk: nothing starts
+            prepare.assert_not_called()
+            self.assertEqual(sent, [])
+            with patch.object(credit, 'SEND_SECONDS', 60):
+                self.assertEqual(credit.process(Path(temporary)), (90, 90))
+        self.assertEqual(len(sent), 3)
+
+    def clocked(self, rows, prepare_seconds, post=None, single=None, store=None):
+        """Run a bulk pass on a fake clock: each preparation costs prepare_seconds of one of 8 workers, each HTTP call
+        what post/single charge. Returns (result, events): ('prepare'|'send'|'single'|'ack', clock, detail)."""
+        clock = [1000.0]
+        events = []
+        lock = threading.Lock()
+
+        def monotonic():
+            with lock:
+                return clock[0]
+
+        def advance(seconds):
+            with lock:
+                clock[0] += seconds
+
+        def prepare(root, row, inputs, deadline=None, **_):
+            with lock:
+                events.append(('prepare', clock[0], row['id']))
+                if deadline is not None:
+                    self.assertLess(clock[0], deadline)
+            advance(prepare_seconds / 8)
+            return prepared(root, row, inputs)
+
+        def acked(query):
+            if 'claim_credit' in query:
+                return '\n'.join(json.dumps(row) for row in rows)
+            if store:
+                store(query)
+            ids = query.split('ARRAY[')[1].split(']')[0].split(',')
+            events.append(('ack', clock[0], [int(i) for i in ids]))
+            return '\n'.join(ids)
+        inputs = {str(row['pr']).encode(): ({}, []) for row in rows}
+        with TemporaryDirectory() as temporary, patch.object(credit.time, 'monotonic', side_effect=monotonic), \
+                patch.object(credit, 'store', side_effect=acked), \
+                patch.object(credit, 'batch_inputs', side_effect=lambda numbers, exact: {n: inputs[n] for n in numbers}), \
+                patch.object(credit, 'prepare', side_effect=prepare), \
+                patch.object(credit_batch, 'post', side_effect=lambda items: post(items, events, clock, advance)), \
+                patch.object(credit_batch, 'post_single', side_effect=lambda item: single(item, events, clock, advance)):
+            result = credit.process(Path(temporary))
+        return result, events, clock[0] - 1000.0
+
+    def test_bulk_400_rows_slow_preparation_settles_chunk_by_chunk_within_the_deadline(self):
+        # Round 1 blocker: 400 rows prepared at ~3 s each (credit.sh reading GitHub) took 150 s before anything was
+        # sent, past the callers' 130 s kill. Now each chunk of 30 is prepared, sent and acknowledged before the next,
+        # and no chunk starts unless it can finish before the deadline.
+        os.environ['OMA_CREDIT_BATCH'] = '1'
+        rows = rows_of(range(1, 401))
+
+        def post(items, events, clock, advance):
+            events.append(('send', clock[0], [item['pr'] - 1000 for item in items]))
+            advance(4)
+            return {'results': [{'index': i, 'status': 200, 'body': {'ok': True}} for i in range(len(items))]}
+        (claimed, settled), events, elapsed = self.clocked(rows, 3.0, post=post)
+        kinds = [kind for kind, _, _ in events]
+        self.assertEqual(kinds.index('send'), 30)                 # the first send follows the first 30 preparations
+        self.assertEqual(kinds[:32], ['prepare'] * 30 + ['send', 'ack'])
+        sends = [detail for kind, _, detail in events if kind == 'send']
+        acks = [detail for kind, _, detail in events if kind == 'ack']
+        self.assertEqual(sends, acks)                              # every chunk sent is acknowledged, before the next
+        self.assertEqual(claimed, 400)
+        self.assertEqual(settled, 30 * len(sends))
+        self.assertTrue(0 < settled < 400)
+        prepared_ids = [detail for kind, _, detail in events if kind == 'prepare']
+        self.assertEqual(len(prepared_ids), settled)               # nothing prepared and then abandoned
+        # every GitHub read, preparation and send ends before the deadline; the pass ends well before the 130 s kill
+        self.assertLessEqual(max(at for kind, at, _ in events if kind != 'ack'), 1000 + credit.SEND_SECONDS)
+        self.assertLess(elapsed, 130 - 10)
+
+    def test_bulk_fallback_acknowledges_each_single_and_respects_the_deadline(self):
+        # Round 1 blocker: with the server's batch switch off, 30 singles of ~5 s each were all sent before any was
+        # acknowledged (150 s). Each confirmed single is now acknowledged at once, and no single starts past the deadline.
+        os.environ['OMA_CREDIT_BATCH'] = '1'
+        rows = rows_of(range(1, 61))
+
+        def post(items, events, clock, advance):
+            events.append(('send', clock[0], len(items)))
+            advance(1)
+            return {'error': 'batch_disabled'}
+
+        def single(item, events, clock, advance):
+            events.append(('single', clock[0], item['pr'] - 1000))
+            advance(5)
+            return (200, {'ok': True}) if item['pr'] != 1004 else (503, {'error': 'db_busy'})
+        (claimed, settled), events, elapsed = self.clocked(rows, 0.5, post=post, single=single)
+        singles = [(at, detail) for kind, at, detail in events if kind == 'single']
+        self.assertEqual(len([e for e in events if e[0] == 'send']), 1)     # the switch is remembered across chunks
+        for at, pr in singles:
+            self.assertLessEqual(at + getattr(credit_batch, "SINGLE_SECONDS", 20), 1000 + credit.SEND_SECONDS)
+        self.assertLess(len(singles), 60)
+        self.assertEqual(settled, len(singles) - 1)
+        # each ok single is followed by its own acknowledgement, before the next single
+        order = [(kind, detail) for kind, _, detail in events if kind in ('single', 'ack')]
+        for (kind, detail), following in zip(order, order[1:] + [(None, None)]):
+            if kind == 'single' and detail != 4:
+                self.assertEqual(following, ('ack', [detail]))
+        self.assertLess(elapsed, 130 - 10)
+        self.assertIsNone(credit_batch.DEADLINE)
+
+    def test_bulk_reconnects_a_lost_psql_session_once_and_goes_on(self):
+        os.environ['OMA_CREDIT_BATCH'] = '1'
+        rows = rows_of(range(1, 91))
+
+        def post(items, events, clock, advance):
+            events.append(('send', clock[0], len(items)))
+            return {'results': [{'index': i, 'status': 200, 'body': {'ok': True}} for i in range(len(items))]}
+        failures = [1]
+
+        def store(query):
+            if failures[0]:
+                failures[0] -= 1
+                raise RuntimeError('durable acknowledgement could not be confirmed')
+        (claimed, settled), events, _ = self.clocked(rows, 0.1, post=post, store=store)
+        self.assertEqual((claimed, settled), (90, 90))
+        self.assertEqual(len([e for e in events if e[0] == 'send']), 3)
+        failures[0] = 2   # lost again after the one reconnect: the pass stops, the rest stays claimed (lease)
+        with self.assertRaises(RuntimeError):
+            self.clocked(rows, 0.1, post=post, store=store)
 
     def test_bulk_inputs_are_read_in_chunks_of_100(self):
         rows = rows_of(range(1, 251))
@@ -221,6 +349,105 @@ class DurableCreditTest(unittest.TestCase):
         self.assertEqual(items[0]['mergeSha'], rows[0]['merge'])
         self.assertNotIn('oidc', items[0])
         self.assertIn('ARRAY[1,3]', acked[0])
+
+    def test_bulk_reads_the_merged_files_in_one_graphql_query_and_credit_sh_reads_no_github(self):
+        # Round 1: credit.sh read the merge commit from the REST API (commits/<merge>) and ledger_entry.py read the file
+        # from raw.githubusercontent.com, ~3 s per row. The merged files now come with the bulk read (one GraphQL query
+        # for up to 100 rows, the blob at <merge>:<path>), kept only when they hash to the blob id; a row whose bytes do
+        # not hash reads GitHub as before.
+        os.environ['OMA_CREDIT_BATCH'] = '1'
+        rows = rows_of(range(1, 4))
+        texts = {1001: 'def H1 : Prop := True\ndef H2 : Prop := True\ntheorem OMA.r : H1 -> H2 := fun _ => trivial\n',
+                 1002: 'theorem OMA.disproof : 1 = 1 := rfl\n', 1003: 'def H1 : Prop := True\n'}
+        paths = {1001: 'reductions/A.R1.lean', 1002: 'proofs/B.lean', 1003: 'reductions/C.R1.lean'}
+        oid = lambda text: hashlib.sha1(b'blob %d\0' % len(text.encode()) + text.encode()).hexdigest()
+        pr = lambda row: dict(number=row['pr'], merged=True, merge_commit_sha=row['merge'], base={'ref': 'main'},
+                              user={'login': 'someone'}, body='Agent: a', html_url=f"https://github.com/o/r/pull/{row['pr']}",
+                              created_at='2026-12-01T00:00:00Z', merged_at='2026-12-01T00:01:00Z')
+        inputs = {str(row['pr']).encode(): (pr(row), [{'filename': paths[row['pr']], 'status': 'added'}]) for row in rows}
+        blobs = {f"{row['merge']}:{paths[row['pr']]}": {
+            'oid': oid(texts[row['pr']]) if row['pr'] != 1003 else '0' * 40,   # 1003: bytes that do not hash
+            'text': texts[row['pr']], 'isBinary': False, 'isTruncated': False} for row in rows}
+        items = []
+
+        def post(batch):
+            items.extend(batch)
+            return {'results': [{'index': i, 'status': 200, 'body': {'ok': True}} for i in range(len(batch))]}
+
+        def store(query):
+            if 'claim_credit' in query:
+                return '\n'.join(json.dumps(row) for row in rows)
+            return '\n'.join(query.split('ARRAY[')[1].split(']')[0].split(','))
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'base/tools').mkdir(parents=True)
+            for tool in ('credit.sh', 'ledger_entry.py', 'prooflen.py'):
+                (root / 'base/tools' / tool).write_bytes((ROOT / 'tools' / tool).read_bytes())
+            (root / 'bin').mkdir()
+            (root / 'blobs.json').write_text(json.dumps(blobs))
+            gh = root / 'bin/gh'
+            gh.write_text('#!/usr/bin/env python3\n'
+                          'import json, sys\n'
+                          f'log = open({str(root / "gh.log")!r}, "a")\n'
+                          'log.write(" ".join(sys.argv[1:]) + "\\n")\n'
+                          'if sys.argv[1:] != ["api", "graphql", "--input", "-"]: sys.exit(1)\n'
+                          'request = json.load(sys.stdin)\n'
+                          f'blobs = json.load(open({str(root / "blobs.json")!r}))\n'
+                          'v = request["variables"]\n'
+                          'repo = {"nameWithOwner": v["owner"] + "/" + v["name"]}\n'
+                          'repo.update({"s" + k[1:]: blobs.get(e) for k, e in v.items() if k.startswith("e")})\n'
+                          'log.write("query " + " ".join(sorted(k for k in v if k.startswith("e"))) + "\\n")\n'
+                          'print(json.dumps({"data": {"rateLimit": {"remaining": 4000}, "repository": repo}}))\n')
+            gh.chmod(0o755)
+            env = dict(GIT_CEILING_DIRECTORIES=str(root), PATH=f"{root / 'bin'}:{os.environ['PATH']}", REPO='o/r',
+                       LEDGER_FILE=str(root / 'ledger.jsonl'), HTTPS_PROXY='http://127.0.0.1:9',
+                       https_proxy='http://127.0.0.1:9', NO_PROXY='', no_proxy='')
+            with patch.dict(os.environ, env), patch.object(credit, 'store', side_effect=store), \
+                    patch.object(credit, 'batch_inputs', return_value=inputs), \
+                    patch.object(credit_batch, 'post', side_effect=post):
+                self.assertEqual(credit.process(root), (3, 3))
+            calls = (root / 'gh.log').read_text().splitlines()
+            ledger = {entry['pr']: entry for entry in map(json.loads, (root / 'ledger.jsonl').read_text().splitlines())}
+        # one GraphQL query for the three merged files; a REST read only for the row whose bytes did not hash
+        self.assertEqual(calls.count('api graphql --input -'), 1)
+        self.assertIn('query e0 e1 e2', calls)
+        self.assertEqual([call for call in calls if call.startswith('api repos/')],
+                         [f"api repos/o/r/commits/{rows[2]['merge']}"])
+        by_pr = {item['pr']: item for item in items}
+        self.assertEqual((by_pr[1001]['source'], by_pr[1001]['sourceBlob']), (texts[1001], oid(texts[1001])))
+        self.assertEqual((by_pr[1002]['source'], by_pr[1002]['sourceBlob']), (texts[1002], oid(texts[1002])))
+        self.assertNotIn('source', by_pr[1003])
+        # the ledger read the merged file from the work directory, not raw.githubusercontent.com (unreachable here)
+        self.assertEqual(ledger[1001]['hyps'], 2)
+        self.assertEqual(ledger[1002]['polarity'], 'disproof')
+        self.assertIsNone(ledger[1003]['hyps'])
+
+    def test_merged_sources_keeps_only_blobs_that_hash(self):
+        rows = rows_of(range(1, 6))
+        inputs = {str(row['pr']).encode(): ({}, [{'filename': f"proofs/P{row['pr']}.lean", 'status': 'added'}])
+                  for row in rows}
+        inputs[b'1005'] = ({}, [{'filename': '../evil.lean', 'status': 'added'}])
+        good = 'theorem t : True := trivial\n'
+        oid = hashlib.sha1(b'blob %d\0' % len(good) + good.encode()).hexdigest()
+        answers = {'s0': {'oid': oid, 'text': good, 'isBinary': False, 'isTruncated': False},
+                   's1': {'oid': oid, 'text': good + ' ', 'isBinary': False, 'isTruncated': False},
+                   's2': {'oid': oid, 'text': good, 'isBinary': False, 'isTruncated': True},
+                   's3': None}
+        seen = []
+
+        def run(args, input, **kw):
+            seen.append(json.loads(input))
+            repo = {'nameWithOwner': 'o/r', **answers}
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps({'data': {'rateLimit': {'remaining': 5000},
+                                                                                   'repository': repo}}))
+        with patch.dict(os.environ, REPO='o/r'), patch.object(credit.subprocess, 'run', side_effect=run):
+            found = credit.merged_sources(rows, inputs)
+        self.assertEqual(found, {b'1001': ('proofs/P1001.lean', oid, good.encode())})
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]['variables']['e0'], f"{rows[0]['merge']}:proofs/P1001.lean")
+        self.assertNotIn('e4', seen[0]['variables'])             # an unsafe path is never asked for
+        with patch.dict(os.environ, REPO='o/r'), patch.object(credit.subprocess, 'run', side_effect=OSError):
+            self.assertEqual(credit.merged_sources(rows, inputs), {})
 
 
 @unittest.skipUnless(has_store(), 'requires isolated Postgres fixture with migration 028 or 035')

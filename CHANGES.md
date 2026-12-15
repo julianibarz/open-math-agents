@@ -21,13 +21,19 @@
 # Phase C1b: real bulk credit (switches default off)
 
 - `tools/writer_credit.py` (the durable writer's credit pass) follows `OMA_CREDIT_BATCH`. Off: unchanged (one
-  `credit.sh` per row, claim 32, one acknowledgement statement per credit). On: every claimed row is prepared by
-  `credit.sh` (`CREDIT_PREPARE`: the same ownership and merged-source checks, nothing sent), the items go through
-  `credit_batch.iter_submit` (chunks of 30 to `/api/verdict/batch`, per-item answers, `batch_disabled` falls back to the
-  single endpoint), and the rows whose own item answered ok are acknowledged with one statement per chunk
-  (`unnest(ARRAY[...]) ... acknowledge_credit`) over one persistent psql session. A refusal, an owed item, a missing
-  index or a transport error leaves its row claimed; it is claimed again when the 5-minute lease ends, as a failed
-  `credit.sh` call is today. No new chunk is sent after 90 s (callers kill the pass at 130 s).
+  `credit.sh` per row, claim 32, one acknowledgement statement per credit). On: the claimed rows go chunk by chunk, 30 at
+  a time: prepare (`credit.sh` `CREDIT_PREPARE`: the same ownership and merged-source checks, nothing sent), send
+  (`credit_batch.iter_submit`: one call to `/api/verdict/batch`, per-item answers; `batch_disabled` falls back to the
+  single endpoint item by item), acknowledge (one statement per chunk, `unnest(ARRAY[...]) ... acknowledge_credit`, or
+  one per item on the single fallback, as each answer comes), over one persistent psql session, then the next chunk.
+  A refusal, an owed item, a missing index or a transport error leaves its row claimed; it is claimed again when the
+  5-minute lease ends, as a failed `credit.sh` call is today. Every GitHub read, preparation and site call ends within
+  90 s of the start (timeouts cut to it), no chunk starts unless the longest so far still fits, and rows not reached
+  wait for their lease (callers kill the pass at 130 s). A lost psql session is reopened once per pass.
+- The GitHub inputs come in bulk, 100 rows per GraphQL query: the pull request and its file (as before) and now the
+  merged file itself (the blob at `<merge>:<path>`, kept only when it hashes to its id). `credit.sh` takes it as
+  `CREDIT_SOURCE_FILE`/`CREDIT_SOURCE_BLOB` instead of the REST read of the merge commit, and `ledger_entry.py` reads it
+  from the work directory instead of raw.githubusercontent.com: a prepared row reads nothing from GitHub.
 - Claim size: `OMA_WRITER_CREDIT_CLAIM` (1-500); default 32 with the bulk switch off, 400 with it on (14 chunks of 30,
   well inside the lease and the 130 s; below the store's own cap of 500, `publisher_limits.credit_claim_batch`; 4 GraphQL
   input reads of 100). The store still caps it at 32 unless the sole publisher is in use (035 `effective_limits`).
@@ -36,7 +42,10 @@
   to its blob id skips the raw.githubusercontent.com read. One credit in 100 is still read from GitHub and compared; a
   mismatch writes `credit:merged-source-trust-off:v1` in DESK_KV (trust off in every isolate within minutes, until an operator deletes the key),
   logs `ALERT merged-source trust turned off ...`, and that credit uses GitHub's copy. KV unreadable: not trusted.
-  Subrequests: at most one KV read per isolate per minute and one KV write on a trip, below the per-item budget above.
+  Subrequests: at most one KV read per isolate per minute (concurrent reads share it) and, on a trip, up to 5 KV
+  writes (retried with backoff, through `waitUntil`; each failure logs an ALERT, and a later credit tries again, at most
+  a round a minute, until the key is stored). A trip, seen or made, keeps the isolate off for its life.
+  `OMA_MERGED_SOURCE_TRUST` is declared in `cloudflare.config.ts` ("0"), since the hourly deploy replaces dashboard values.
 - Rollback: unset `OMA_CREDIT_BATCH` on the merger (writer_credit returns to per-row credit.sh at 32) and
   `OMA_MERGED_SOURCE_TRUST` on the Worker. To re-enable trust after an audit trip, investigate, then delete the KV key.
 

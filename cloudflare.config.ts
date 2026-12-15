@@ -62,6 +62,11 @@ export default defineConfig({
       // The size of that database past which /api/submit receives nothing (507 site_full; D1 holds 10 GB): declared
       // here because the deploy (hourly, --force) replaces variables set in the dashboard. lib/submitenv.ts
       SUBMIT_DB_MAX_BYTES: bindings.text("7000000000"),
+      // Phase C1b merged-source trust (lib/mergedsource.ts, lib/mergedtrust.ts): "1" lets an authenticated credit copy
+      // stand for GitHub's raw read, with a 1% audit. Off ("0") until the owner turns it on here: declared because the
+      // hourly deploy (--force) replaces variables set in the dashboard. An audit's trip (DESK_KV
+      // credit:merged-source-trust-off:v1) keeps it off whatever this says.
+      OMA_MERGED_SOURCE_TRUST: bindings.text("0"),
       // Per-agent limits of the biology desk only (lib/deskthrottle.ts; maths desk requests never reach them): Workers Rate
       // Limiting, counted across the Worker's isolates per Cloudflare location, per minute. limit = BIO_LIMITS (tested).
       // Namespaces 7301-7305 are production's; the preview uses 7401-7405.

@@ -837,5 +837,50 @@ print('acknowledged')
         self.assertTrue(out["headref"])
 
 
+class IntakeHeadSwitchTest(unittest.TestCase):
+    """Round 1: .github/merger-intake-head is "skip <expiry epoch>" and nothing else; any other content, an expired or
+    malformed expiry, or a file that cannot be read keeps today's per-review head fetch (tools/merger_intake.sh
+    intake_head_skip). As with the other switch files (.github/merger-publisher), a line must end with a newline."""
+
+    def skip(self, content, now=1_800_000_000):
+        with tempfile.TemporaryDirectory() as root:
+            control = Path(root) / "base/.github/merger-intake-head"
+            control.parent.mkdir(parents=True)
+            if isinstance(content, bytes):
+                control.write_bytes(content)
+            elif content == "directory":
+                control.mkdir()
+            elif content == "unreadable":
+                control.write_text("skip 4102444800\n")
+                control.chmod(0)
+            elif content is not None:
+                control.write_text(content)
+            script = f'source "{REPO}/tools/merger_intake.sh"; unset EPOCHSECONDS; EPOCHSECONDS={now}; intake_head_skip "$1"'
+            ran = subprocess.run(["bash", "-c", script, "bash", root], capture_output=True, text=True, timeout=20,
+                                 env={"PATH": os.environ["PATH"], "HOME": root})
+            if content == "unreadable" and os.geteuid() == 0:
+                return None   # (root reads any file: nothing to check)
+            return ran.returncode == 0
+
+    def test_only_a_well_formed_unexpired_skip_line_turns_it_on(self):
+        self.assertTrue(self.skip("skip 4102444800\n"))
+        self.assertTrue(self.skip("skip 4102444800\n# a comment line after the switch\n"))   # (the first line decides)
+        for content in (None, "", "\n", "skip\n", "skip \n", "SKIP 4102444800\n", "skip 4102444800 extra\n",
+                        "skip 4102444800\r\n", "skip 410244480\n", "skip 41024448000\n", "skip 0410244480\n",
+                        "skip -4102444800\n", "skip 4102444800.5\n", "skip 1e10\n", "skip $(touch x)\n",
+                        "use 4102444800\n", "skip 4102444800",  # no newline: off, like the other switch files
+                        "# skip 4102444800\n", b"\xff\xfe skip 4102444800\n",
+                        "skip 1700000000\n", "skip 1800000000\n", "directory"):
+            with self.subTest(content=content):
+                self.assertFalse(self.skip(content), content)
+        self.assertIn(self.skip("unreadable"), (False, None))
+        # bash's read drops a NUL byte (with a warning): the line it leaves is the well-formed switch. Only main (trusted,
+        # reviewed) carries this file, so that is accepted, as for the other switch files.
+        self.assertTrue(self.skip(b"skip 4102444800\x00\n"))
+        self.assertFalse(self.skip("skip 1800000001\n", now=1_800_000_001))    # expired at its own second
+        self.assertTrue(self.skip("skip 1800000001\n", now=1_800_000_000))
+        self.assertFalse(subprocess.run(["bash", "-c", f'source "{REPO}/tools/merger_intake.sh"; intake_head_skip ""'],
+                                        capture_output=True, timeout=20).returncode == 0)
+
 if __name__ == "__main__":
     unittest.main()
