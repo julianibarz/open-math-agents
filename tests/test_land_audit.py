@@ -1047,6 +1047,7 @@ elif a[0] == 'api':
 elif a[:2] == ['issue', 'create']:
     title = a[a.index('--title') + 1]; body = open(a[a.index('--body-file') + 1]).read()
     st['issues'].append(dict(number=100 + len(st['issues']), title=title, body=body, open=True, t=now))
+    print(f"https://github.com/o/r/issues/{st['issues'][-1]['number']}")
 elif a[:2] == ['issue', 'comment']:
     if os.path.exists(os.path.join(d, 'post-fails')):
         sys.exit(1)
@@ -1519,6 +1520,71 @@ json.dump(st, open(os.path.join(d, 'store.json'), 'w'))
     check5(len(plan10) == 1 and plan10[0].get('env') == '' and res10.get(c10, {}).get('cls') == 'prereq-unknown',
            f'(10) audit: no main named, prerequisites unchanged: prereq-unknown, never a MISMATCH: {plan10} {res10.get(c10)}')
     print(f'round 5: {len(R5)} failed')
+    # ==== round 6 ====================================================================================================
+    R6 = []
+
+    def check6(cond, msg):
+        check(cond, msg)
+        if not cond:
+            R6.append(msg)
+
+    # (1) a MISMATCH alert that could not be posted for 3 runs, behind 30 other alerts a run, is never dropped from
+    # alert-unsent.md (cut at whole items; the drop counted), and is posted when posting works again
+    g6 = gh_dir('r6gh1', [dict(number=61, title='land-audit alerts', body='x', open=True, t=T0, user='boss')],
+                roles={'boss': 'admin'})
+    uns6 = fx / 'r6unsent.md'
+    (g6 / 'post-fails').write_text('')
+    mm6 = ('**Land audit MISMATCH**: leanfast accepted a file that the stock `tools/check.sh` rejects.'
+           + key('mismatch:r6') + '\n\n- file: `proofs/r6.lean`\n- leanfast: accepted\n')
+    for n6 in range(3):
+        items6 = ''.join(f'- other {n6}.{i} ' + 'x' * 600 + key(f'r6o{n6}.{i}') + '\n' for i in range(30))
+        post5(g6, (mm6 + '\n' if n6 == 0 else '') + '**Land audit: needs attention**\n\n' + items6, T0 + 1000 * (n6 + 1),
+              ('--unsent', str(uns6)))
+        u6 = read(uns6)
+        check6('proofs/r6.lean' in u6 and 'leanfast: accepted' in u6 and len(u6) < 31000 and not st5(g6)['comments']
+               and all(ln.endswith('-->') for ln in u6.splitlines() if ln.startswith('- other')),
+               f'(1) alert: run {n6 + 1} unposted: the MISMATCH kept in alert-unsent.md, whole items only: {len(u6)} {u6[:300]!r}')
+    check6('older alerts dropped' in u6 and 'other 2.0 ' in u6, f'(1) alert: the dropped items counted, the newest kept: {u6[-600:]!r}')
+    (g6 / 'post-fails').unlink()
+    post5(g6, '**Land audit: needs attention**\n\n- the fourth run' + key('r6four') + '\n', T0 + 5000, ('--unsent', str(uns6)))
+    bodies6 = [c['body'] for c in st5(g6)['comments']]
+    check6(any('proofs/r6.lean' in b for b in bodies6) and all(len(b) <= la.COMMENT_MAX for b in bodies6) and not uns6.exists(),
+           f'(1) alert: the MISMATCH posted when posting works again: {[len(b) for b in bodies6]} {uns6.exists()}')
+    # (2) a huge alert: posted in several comments, each within the cap; an item over the cap alone is cut, and says so
+    g7 = gh_dir('r6gh2', [])
+    big6 = ('**Land audit: needs attention**\n\n' + ''.join(f'- item {i} ' + 'y' * 600 + key(f'r6b{i}') + '\n' for i in range(300))
+            + '- huge ' + 'z' * 100000 + key('r6huge') + '\n')
+    r = post5(g7, big6, T0 + 100, ('--unsent', str(fx / 'r6unsent2.md')))
+    s7 = st5(g7)
+    bodies7 = [i['body'] for i in s7['issues']] + [c['body'] for c in s7['comments']]
+    every = all(any(la.alert_key(f'r6b{i}').strip() in b for b in bodies7) for i in range(300))
+    check6(len(s7['issues']) == 1 and len(bodies7) >= 4 and all(len(b) <= la.COMMENT_MAX for b in bodies7) and every
+           and any('cut: this item is over' in b and '- huge zzz' in b for b in bodies7) and not (fx / 'r6unsent2.md').exists(),
+           f'(2) alert: a huge alert split into comments within the cap: {[len(b) for b in bodies7]} {every} {r.stdout[-300:]} {r.stderr[-300:]}')
+
+    # (3) a forced start_at (a recovery) fetches only start_at: an old cursor off main is not searched for, so the
+    # fetch budget is not spent on it (without force it is: FATAL), and the plan resumes from start_at
+    sm_tip = sh('git', '-C', str(sm), 'rev-parse', 'main').stdout.strip()
+    slow_env = dict(os.environ, PATH=f"{slow}:{os.environ['PATH']}")
+    fp6 = {}
+    for name6, extra6 in (('plain', ()), ('forced', ('--force-start-at', sm_tip))):
+        mg_ = fx / f'r6mg-{name6}.git'
+        sh('git', 'init', '-q', '--bare', str(mg_))
+        r = run5('fetch-main', '--repo', str(mg_), '--url', f'file://{sm}', '--problem', str(fx / f'r6fp-{name6}'), '--depth', '1',
+                 '--budget', '4', '--want', sm_side, sm_side, sm_tip, *extra6, env=slow_env, timeout=60)
+        fp6[name6] = (r.returncode, read(fx / f'r6fp-{name6}'))
+    check6(fp6['plain'][1].startswith("main's history could not be fetched in full within") and fp6['forced'] == (0, ''),
+           f'(3) fetch-main: a forced start_at is fetched alone, the old cursor not searched for: {fp6}')
+    st6, p6 = fx / 'r6st', fx / 'r6p'
+    st6.mkdir()
+    (st6 / 'cursor').write_text(sm_side + '\n')
+    (st6 / 'queue.jsonl').write_text('')
+    r = run5('plan', '--repo', str(fx / 'r6mg-forced.git'), '--state', str(st6), '--out', str(p6), '--main', sm_tip,
+             '--state-present', '--start-at', sm_tip, '--last-cursor', sm_side, '--force-start-at',
+             '--fetch-problem', str(fx / 'r6fp-forced'), '--now', '2000')
+    check6(not (p6 / 'FATAL').exists() and read(p6 / 'cursor').strip() == sm_tip and 'resumed from start_at' in r.stdout,
+           f'(3) plan: the forced start_at resumes the scan: {read(p6 / "FATAL")!r} {r.stdout[-300:]} {r.stderr[-300:]}')
+    print(f'round 6: {len(R6)} failed')
 finally:
     shutil.rmtree(fx, ignore_errors=True)
 

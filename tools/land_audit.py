@@ -371,7 +371,9 @@ def plan(args):
         cursor = start_at
     elif not is_ancestor(args.repo, cursor, main):
         if start_at and not (why := bad_start(start_at)):
-            notes.append(f'the cursor {cursor[:12]} is not on main: resumed from start_at {start_at[:12]}')
+            notes.append(f'the cursor {cursor[:12]} is not on main'
+                         + (' (or not fetched: force_start_at looks only for start_at)' if args.force_start_at else '')
+                         + f': resumed from start_at {start_at[:12]}')
             cursor = start_at
         else:
             return fatal(f'the cursor {cursor} is not on main {main} (rewritten, or not fetched deep enough)'
@@ -1349,8 +1351,12 @@ def fetch_main(args):
     the wanted commits looked for in main's history only, and "whole" only when no shallow boundary is a commit of main
     (another ref of the repository, the state branch fetched shallow, never counts). One still missing then is not on
     main; the budget spent first: main's history could not be read in full. Either is said in args.problem (plan names
-    it with its FATAL: nothing skipped). 0: fetched (complete, or the problem said); 1: a fetch failed (the run is red)."""
+    it with its FATAL: nothing skipped). 0: fetched (complete, or the problem said); 1: a fetch failed (the run is red).
+    args.force_start_at (a forced start_at, a recovery): only it is wanted; the old cursor, maybe off main, is never
+    searched for (that search could spend the budget and make the run FATAL before start_at is read)."""
     want = [c for c in args.want if OID.fullmatch(c or '')]
+    if OID.fullmatch(args.force_start_at or ''):
+        want = [args.force_start_at]
     end = time.time() + args.budget
 
     def fetch(*extra):
@@ -1442,6 +1448,115 @@ def alert_gate(body, said):
     return '\n'.join('\n'.join(sec).strip('\n') + '\n' for sec in kept).strip('\n')
 
 
+UNSENT_MAX = 30000    # (alert-unsent.md: what could not be posted, cut at whole items, the newest first)
+COMMENT_MAX = 60000   # (one comment at most; GitHub refuses one over 65,536 characters: a longer alert is split)
+URGENT = re.compile(r'\*\*Land audit( MISMATCH|[^*]*\bstop)')   # (a MISMATCH, a FATAL (stopped scanning), a stop)
+DROPPED_HEAD = '**Land audit: older alerts dropped**'
+DROPPED = re.compile(r'- ([0-9]+) older alert items? could not be kept')
+
+
+def alert_sections(text):
+    """text's sections: from a line that starts with "**" to the next (as alert_gate cuts them)."""
+    sections, cur = [], []
+    for line in text.splitlines():
+        if line.startswith('**') and cur:
+            sections.append(cur)
+            cur = []
+        cur.append(line)
+    if cur:
+        sections.append(cur)
+    return sections
+
+
+def alert_items(sec):
+    """A section's head (its lines before the first item) and its whole items (a "- " line, with the lines after it)."""
+    head, items = [], []
+    for line in sec:
+        if line.startswith('- '):
+            items.append([line])
+        elif items:
+            items[-1].append(line)
+        else:
+            head.append(line)
+    return head, items
+
+
+def join_sections(secs):
+    return '\n'.join('\n'.join(sec).strip('\n') + '\n' for sec in secs if sec).strip('\n')
+
+
+def trim_unsent(text, budget=UNSENT_MAX):
+    """What could not be posted, cut to budget characters at whole items only, the newest (first) kept. A MISMATCH, a
+    FATAL or a stop section (URGENT) is never dropped, even past the budget; what is dropped is counted in one line
+    (DROPPED_HEAD, its count carried by the next trim), so the loss is said, never silent."""
+    size = lambda lines: sum(len(ln) + 1 for ln in lines)
+    secs, dropped = [], 0
+    for sec in alert_sections(text):
+        if sec[0].startswith(DROPPED_HEAD):
+            dropped += sum(int(m.group(1)) for ln in sec if (m := DROPPED.match(ln)))
+        else:
+            secs.append(sec)
+    used = sum(size(sec) + 1 for sec in secs if URGENT.match(sec[0]))
+    out, full = [], False
+    for sec in secs:
+        if URGENT.match(sec[0]):
+            out.append(sec)
+            continue
+        head, items = alert_items(sec)
+        if not items:
+            head, items = [], [sec]
+        kept = []
+        for it in items:
+            need = size(it) + (size(head) + 1 if not kept else 0)
+            if full or used + need > budget:
+                full = True
+                dropped += 1
+                continue
+            used += need
+            kept.append(it)
+        if kept:
+            out.append(head + [ln for it in kept for ln in it])
+    if dropped:
+        out.append([DROPPED_HEAD, '', f'- {dropped} older alert item{"s" if dropped > 1 else ""} could not be kept '
+                    f'(the alerts could not be posted for several runs; what is kept unsent is capped at {budget} '
+                    'characters, a MISMATCH, a FATAL or a stop never dropped): see the earlier runs\' summaries, and '
+                    'log.tsv and mismatch.tsv on land-audit-state'])
+    return join_sections(out)
+
+
+def alert_chunks(text, cap=COMMENT_MAX):
+    """text in parts of at most cap characters each (a comment each), cut between sections, else between whole items
+    (the section's head said again in each part); an item longer than cap alone is cut, and says so."""
+    size = lambda lines: sum(len(ln) + 1 for ln in lines)
+    note = ('\n... (cut: this item is over {} characters; the whole alert is in the summary of the run below, and '
+            'log.tsv and mismatch.tsv on land-audit-state)').format(cap)
+    units = []
+    for sec in alert_sections(text):
+        if size(sec) + 1 <= cap:
+            units.append(sec)
+            continue
+        head, items = alert_items(sec)
+        if not items:
+            head, items = [], [sec]
+        part = list(head)
+        for it in items:
+            if size(it) + size(head) + 1 > cap:
+                it = ['\n'.join(it)[:max(0, cap - size(head) - len(note) - 2)] + note]
+            if len(part) > len(head) and size(part) + size(it) + 1 > cap:
+                units.append(part)
+                part = list(head)
+            part += it
+        units.append(part)
+    chunks, cur = [], []
+    for u in units:
+        if cur and size(cur) + size(u) > cap:
+            chunks.append('\n'.join(cur).strip('\n'))
+            cur = []
+        cur += u + ['']
+    chunks.append('\n'.join(cur).strip('\n'))
+    return [c for c in chunks if c.strip()]
+
+
 TRUSTED_ROLES = ('admin', 'maintain')
 
 
@@ -1460,7 +1575,7 @@ def alert(args):
     def keep(text):
         if args.unsent:
             if text:
-                Path(args.unsent).write_text(text[:30000] + '\n')   # (the newest first; a comment holds 65,536)
+                Path(args.unsent).write_text(trim_unsent(text) + '\n')   # (whole items; urgent ones never dropped)
             else:
                 Path(args.unsent).unlink(missing_ok=True)
 
@@ -1527,17 +1642,32 @@ def alert(args):
         print(f'alert: nothing new (all said on #{issue} in the last {UNRESOLVED_RETRY_S // 3600} h)')
         keep('')
         return 0
-    posted = text + (f'\n\nRun: {args.run_url}\n' if args.run_url else '\n')
-    Path(args.body + '.posted').write_text(posted)
-    if issue:
-        ok = call('issue', 'comment', issue, '--repo', args.repo_name, '--body-file', args.body + '.posted')
-        what = f'commented on #{issue}'
-    else:
-        ok = call('issue', 'create', '--repo', args.repo_name, '--title', ALERT_TITLE, '--body-file', args.body + '.posted')
-        what = 'the alerts issue opened'
-    if not ok:
-        return failed('the alert could not be posted')
-    print(f'alert: {what}')
+    run = f'\n\nRun: {args.run_url}\n' if args.run_url else '\n'
+    # (one comment, or several when the alert is over COMMENT_MAX: none is refused for its size)
+    chunks = alert_chunks(text, COMMENT_MAX - len(run) - 1)
+    for n, chunk in enumerate(chunks):
+        Path(args.body + '.posted').write_text(chunk + run)
+        if issue:
+            ok = call('issue', 'comment', issue, '--repo', args.repo_name, '--body-file', args.body + '.posted')
+            what = f'commented on #{issue}'
+        else:
+            ok = call('issue', 'create', '--repo', args.repo_name, '--title', ALERT_TITLE, '--body-file', args.body + '.posted')
+            what = 'the alerts issue opened'
+            m = re.search(r'/issues/([0-9]+)', ok.stdout) if ok else None
+            issue = m.group(1) if m else ''
+            if ok and not issue and n + 1 < len(chunks):
+                # (opened, but its number unknown: the rest kept for the next run, which finds the issue)
+                print(f'alert: {what} (part 1 of {len(chunks)}); its number not read: the rest kept for the next run')
+                keep('\n\n'.join(chunks[n + 1:]))
+                return 0
+        if not ok:
+            if n == 0:
+                return failed('the alert could not be posted')
+            print(f"::warning title=Land audit::the alert could not be posted in full (part {n + 1} of {len(chunks)}): "
+                  "the rest kept, said with the next run's alert")
+            keep('\n\n'.join(chunks[n:]))
+            return 0
+        print(f'alert: {what}' + (f' (part {n + 1} of {len(chunks)})' if len(chunks) > 1 else ''))
     keep('')
     return 0
 
@@ -1616,6 +1746,7 @@ def main(argv):
     f.add_argument('--timeout', type=int, default=600)
     f.add_argument('--budget', type=int, default=480)   # (the whole fetch, every deepening included: 8 minutes)
     f.add_argument('--want', nargs='*', default=[])
+    f.add_argument('--force-start-at', default='')   # (a forced start_at: only it is fetched for)
     al = sub.add_parser('alert')
     al.add_argument('--repo-name', required=True)
     al.add_argument('--issue', default='')

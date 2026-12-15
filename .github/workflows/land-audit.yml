@@ -94,6 +94,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           START_AT: ${{ inputs.start_at }}
+          FORCE: ${{ inputs.force_start_at && '1' || '' }}
         run: |
           set -uo pipefail
           url="https://github.com/$REPO"; T="$RUNNER_TEMP"
@@ -126,10 +127,13 @@ jobs:
           fi
           # main's commits (no trees, no blobs), deep enough to reach the cursor (or start_at, or the last cursor):
           # deepened until they are there or the whole history is (no depth cap: a backlog of any age is read); one not
-          # reached even then is said (fetch-problem) and the plan is FATAL (red), never a skip
+          # reached even then is said (fetch-problem) and the plan is FATAL (red), never a skip. A forced start_at (a
+          # recovery): only start_at is looked for, never the old cursor, which may be off main (its search would spend
+          # the fetch budget and end the run FATAL before start_at is read)
           cur=$(cat "$T/state/cursor" 2>/dev/null || true); lastc=$(cat "$T/last-cursor"); START_AT=${START_AT:-$(cat "$T/first-start" 2>/dev/null || true)}
+          forced=(); [[ -z ${FORCE:-} || -z ${START_AT:-} ]] || forced=(--force-start-at "$START_AT")
           python3 -I tools/land_audit.py fetch-main --repo "$T/main.git" --url "$url" --problem "$T/fetch-problem" \
-            --want "$cur" "$lastc" "${START_AT:-}" || { echo "::error::cannot fetch main"; exit 1; }
+            --want "$cur" "$lastc" "${START_AT:-}" "${forced[@]}" || { echo "::error::cannot fetch main"; exit 1; }
           # the census: every bcensus artifact of a trusted batch-check run on main not read yet (tools/land_audit.py)
           python3 -I tools/land_audit.py census-fetch --repo-name "$REPO" --state "$T/state" --out "$T/census"
       - name: Plan
