@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 REF = 'refs/heads/merger-writer-receipts'
 OID = re.compile(r'[0-9a-f]{40}')
@@ -125,7 +126,11 @@ def prepare_chain(repo, spool, results, main, tip, previous):
 
 
 def read_receipt(repo, commit):
-    group = json.loads(git(repo, 'show', commit + ':group.json'))
+    return parse_receipt(git(repo, 'show', commit + ':group.json'))
+
+
+def parse_receipt(raw):
+    group = json.loads(raw)
     if group['version'] == 2 and OID.fullmatch(group['base']) and OID.fullmatch(group['tip']):
         return []  # [batch]/[site] landings of the sole publisher: their lanes credit them.
     if group['version'] != 1 or not OID.fullmatch(group['base']) or not OID.fullmatch(group['tip']):
@@ -138,13 +143,42 @@ def read_receipt(repo, commit):
     return [' '.join(member) for member in members]
 
 
+def read_receipts(repo, commits, timeout):
+    """C1e round 1: [read_receipt(commit) for commit in commits] from ONE `git cat-file --batch` (a 2048-receipt
+    recovery was one `git show` per receipt: too slow for merger_loop.sh's bound, so it was killed before it saved its
+    position, every pass). A receipt without group.json refuses the whole read, as git show did."""
+    if not commits:
+        return []
+    out = git(repo, 'cat-file', '--batch', data=''.join(f'{commit}:group.json\n' for commit in commits).encode(),
+              timeout=timeout)
+    receipts, at = [], 0
+    for commit in commits:
+        end = out.index(b'\n', at)
+        header = out[at:end].split()
+        if len(header) != 3 or header[1] != b'blob' or not header[2].isdigit():
+            raise ValueError(f'missing writer receipt {commit}')
+        size = int(header[2])
+        receipts.append(parse_receipt(out[end + 1:end + 1 + size]))
+        at = end + 1 + size + 1
+    return receipts
+
+
 def receipt_chain(repo, tip, depth, timeout):
     git(repo, 'fetch', '-q', '--no-tags', '--no-write-fetch-head', f'--depth={depth}', 'origin', REF, timeout=timeout)
     return git(repo, 'log', '--first-parent', f'--max-count={depth}', '--format=%H', tip,
                timeout=timeout).decode('ascii').splitlines()
 
 
-def recover(repo, credit_inbox, cursor_file):
+# C1e round 1: merger_loop.sh bounds `recover` at RECOVER_BOUND seconds; the deep read gets what is left of DEEP_BUDGET.
+RECOVER_BOUND = 90
+DEEP_BUDGET = 75
+
+
+def recover(repo, credit_inbox, cursor_file, deep=False):
+    """deep: allowed to read RECOVERY_DEPTH receipts when the cursor is not inside the first FIRST_DEPTH (merger_loop.sh
+    passes it only while .github/merger-writer-receipts is live). Without it (the switch off, in the day after it
+    expired; or an older caller) exactly the base's reads: one 512-deep fetch, and the window's end stops recovery."""
+    started = time.monotonic()
     tip = remote_receipt(repo)
     try:
         cursor = cursor_file.read_text().strip()
@@ -158,18 +192,21 @@ def recover(repo, credit_inbox, cursor_file):
         raise ValueError('invalid writer receipt cursor')
     # A stale checkpoint must retain its position. Stop if the entire interval
     # cannot be recovered, rather than advancing past unseen credit requests.
-    # C1e: 512 receipts first, as before; a full window without the cursor is read again RECOVERY_DEPTH deep (a turn of
-    # width 200 writes up to 7 segments and a lane receipt), and only that window's end stops recovery.
+    # C1e: 512 receipts first, as before; with `deep`, a full window without the cursor is read again RECOVERY_DEPTH
+    # deep (a turn of width 200 writes up to 7 segments and a lane receipt), and only that window's end stops recovery.
+    window = FIRST_DEPTH
     chain = receipt_chain(repo, tip, FIRST_DEPTH, 25)
-    if (cursor not in chain if cursor is not None else True) and len(chain) == FIRST_DEPTH:
-        chain = receipt_chain(repo, tip, RECOVERY_DEPTH, 40)  # (merger_loop.sh bounds the call at 45 s)
+    if deep and (cursor not in chain if cursor is not None else True) and len(chain) == FIRST_DEPTH:
+        window = RECOVERY_DEPTH
+        chain = receipt_chain(repo, tip, RECOVERY_DEPTH, max(5, DEEP_BUDGET - (time.monotonic() - started)))
     if cursor is not None:
         chain = chain[:chain.index(cursor)]
-    elif len(chain) == RECOVERY_DEPTH:
+    elif len(chain) == window:
         raise ValueError('writer receipt history exceeds the recovery window')
     if not chain:
         raise ValueError('missing receipt history')
-    pending = dict.fromkeys(record for commit in reversed(chain) for record in read_receipt(repo, commit))
+    receipts = read_receipts(repo, list(reversed(chain)), max(10, DEEP_BUDGET - (time.monotonic() - started)))
+    pending = dict.fromkeys(record for records in receipts for record in records)
     if pending:
         with credit_inbox.open('ab', buffering=0) as stream:
             stream.write(('\n'.join(pending) + '\n').encode('ascii'))
@@ -191,8 +228,11 @@ if __name__ == '__main__':
     elif action == 'confirm':
         sys.exit(remote_receipt(repo) != args[0])
     elif action == 'recover':
-        inbox, cursor = map(Path, args)
-        count = recover(repo, inbox, cursor)
+        # (recover <repo> <inbox> <cursor> [deep]: merger_loop.sh adds "deep" while the writer-receipts switch is live)
+        if len(args) not in (2, 3) or args[2:] not in ([], ['deep']):
+            raise SystemExit('recover: <repo> <inbox> <cursor> [deep]')
+        inbox, cursor = map(Path, args[:2])
+        count = recover(repo, inbox, cursor, deep=args[2:] == ['deep'])
         if count:
             print(f'writer receipts: recovered {count} credit requests')
     else:

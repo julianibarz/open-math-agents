@@ -97,6 +97,12 @@ jobs:
           PGDATABASE=publisher_e2e_lanes OMA_TEST_HANDOFF_DB=1 python3 -I tests/test_publisher_e2e_lanes.py
           # The publisher's recheck of [batch]/[site] rows at publication (flags, prerequisites, lint, live PR state).
           PGDATABASE=publisher_recheck OMA_TEST_HANDOFF_DB=1 python3 -I tests/test_publisher_recheck.py
+          # Phase C C1e: 60 -> 200 rows per turn (036 on top of 035): parsers, byte cap, recovery, wide turns.
+          createdb publisher_widen
+          psql -Xq -v ON_ERROR_STOP=1 -d publisher_widen -f supabase/pending-review/028_merger_handoff.sql
+          psql -Xq -1 -v ON_ERROR_STOP=1 -d publisher_widen -f supabase/pending-review/035_publisher.sql
+          psql -Xq -1 -v ON_ERROR_STOP=1 -d publisher_widen -f supabase/pending-review/036_publisher_widen.sql
+          PGDATABASE=publisher_widen OMA_TEST_HANDOFF_DB=1 python3 -I tests/test_publisher_widen.py
           createdb publisher_migration
           PGDATABASE=publisher_migration bash tests/test_publisher_migration.sh
           bash tests/test_merger_spacing.sh

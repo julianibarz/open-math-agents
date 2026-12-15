@@ -15,10 +15,13 @@
 -- unless 035 revision 12 or later is in place (chained after 035).
 --
 -- Effect: none while the sole publisher's switch is off. effective_limits() answers 028's constants (stage members 64,
--- credit stop 256) unless the sole publisher's admission has set in_use; then these values apply. The publisher plans
--- at most 500 members for a width of 60 or less (tools/writer_publish.py member_cap) and, for a wider control, at most
--- min(1500, effective stage_members): applying 036 changes nothing until the control names a width above 60, and a wide
--- control on a store without 036 plans what stage() accepts (500).
+-- credit stop 256) unless the sole publisher's admission has set in_use; then these values apply, AT ANY WIDTH:
+--   credit_stop: 25000 as soon as the sole publisher is in use, even at width 60 (offers answer "full" only past
+--                25000 unacknowledged credits instead of 5000; the stop is a backpressure limit, nothing is lost);
+--   stage_members: 1500, but the publisher plans at most 500 members for a width of 60 or less
+--                (tools/writer_publish.py member_cap) and, for a wider control, at most min(1500, effective
+--                stage_members), so plans stay as before until the control names a width above 60, and a wide control
+--                on a store without 036 plans what stage() accepts (500).
 begin;
 do $$
 begin

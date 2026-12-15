@@ -10,6 +10,15 @@ Without a database (always):
   * the timeouts: unchanged up to 60 members or refs, linear above, the push kill never past 300 s;
   * the tree cache answers exactly as one `git ls-tree` per path; same_claim_order's index answers as the scan did;
   * the guard's eligibility reads go out together (one round under the main lock), and any incomplete one refuses.
+  Round 1:
+  * the byte cap: PR traffic never starves [batch] or [site] (a lane whose head waited goes first next turn), a row
+    over the cap lands alone, rank is kept within a lane, and a [site] row goes with its prerequisite rows as one
+    unit (22 reductions filed before their statements land whole claims, never an empty turn; randomized);
+  * both parsers read a wider control (201, 500, ...) as use at 200 (forward compatible), never off;
+  * merger_loop.sh restarts in place when writer_publish.py, merger_spacing.sh or group_receipt.py changes, and stops
+    the old version's backlog pass;
+  * a 2048-deep receipt recovery reads every receipt with one cat-file, inside merger_loop.sh's 90 s bound, and only
+    while the writer-receipts switch is live (the base's single 512-deep read otherwise).
 On a real PostgreSQL with 028, 035 and 036 (OMA_TEST_HANDOFF_DB=1) and a local bare origin, with SolePublisher.step():
   * a width-200 turn lands 200 PR rows as one 2-parent chain in one push; the default control (no width) lands 60;
   * a force-push of main mid-turn: nothing lands on the rewritten main by lease, the attempt is fenced and released,
@@ -70,9 +79,11 @@ CORPUS = [
     (f'use {FUTURE} 99\n', None, 99),
     (f'use {FUTURE} 100\n', None, 100),
     (f'use {FUTURE} 200\n', None, 200),
-    (f'use {FUTURE} 201\n', None, None),
-    (f'use {FUTURE} 999\n', None, None),
-    (f'use {FUTURE} 1000\n', None, None),
+    # Round 1, forward compatible: a well-formed wider width is use, clamped to 200 (never off: a second writer).
+    (f'use {FUTURE} 201\n', None, 200),
+    (f'use {FUTURE} 999\n', None, 200),
+    (f'use {FUTURE} 1000\n', None, 200),
+    (f'use {FUTURE} {"9" * 5000}\n', None, 200),
     (f'use {FUTURE} 0\n', None, None),
     (f'use {FUTURE} 060\n', None, None),
     (f'use {FUTURE} 0200\n', None, None),
@@ -299,18 +310,31 @@ class Mechanics(unittest.TestCase):
             return real(repo, tip, depth, timeout)
 
         with patch.object(group_receipt, 'receipt_chain', spy):
-            cursor.write_text(chain[100] + '\n')     # inside 512: one read, as before
-            self.assertEqual(group_receipt.recover(str(clone), inbox, cursor), 0)
-            self.assertEqual(depths, [512])
+            for deep in (False, True):
+                cursor.write_text(chain[100] + '\n')     # inside 512: one read, as before
+                self.assertEqual(group_receipt.recover(str(clone), inbox, cursor, deep=deep), 0)
+                self.assertEqual(depths, [512])
+                depths.clear()
+            # Round 1: without `deep` (the writer-receipts switch off: merger_loop.sh passes it only while it is live)
+            # exactly the base: one 512-deep read, and past it the base's error, the cursor kept.
+            cursor.write_text(chain[600] + '\n')
+            with self.assertRaises(ValueError):
+                group_receipt.recover(str(clone), inbox, cursor)
+            self.assertEqual((depths, cursor.read_text().strip()), ([512], chain[600]))
             depths.clear()
-            cursor.write_text(chain[600] + '\n')     # past 512: the base raised; now read 2048 deep
-            self.assertEqual(group_receipt.recover(str(clone), inbox, cursor), 0)
+            cursor.write_text(chain[600] + '\n')     # past 512, deep: the base raised; now read 2048 deep
+            self.assertEqual(group_receipt.recover(str(clone), inbox, cursor, deep=True), 0)
             self.assertEqual(depths, [512, 2048])
             self.assertEqual(cursor.read_text().strip(), chain[0])
             depths.clear()
             cursor.unlink()                           # no cursor, 700 receipts: within the deeper window
-            group_receipt.recover(str(clone), inbox, cursor)
+            group_receipt.recover(str(clone), inbox, cursor, deep=True)
             self.assertEqual(depths, [512, 2048])
+            depths.clear()
+            cursor.unlink()
+            with self.assertRaisesRegex(ValueError, 'exceeds the recovery window'):
+                group_receipt.recover(str(clone), inbox, cursor)   # (not deep: the base's error)
+            self.assertEqual(depths, [512])
 
     def test_landed_looks_512_deep_then_deeper(self):
         origin, clone = self.journal(700)
@@ -449,12 +473,270 @@ class Mechanics(unittest.TestCase):
             self.assertEqual(cap(prs, batch, [statement]), (prs[:1], [], [], True))  # (a prefix; the rest wait)
         with patch.dict(os.environ, OMA_PUBLISHER_TURN_BYTES='50'):
             self.assertEqual(cap(prs, [], []), (prs[:1], [], [], True))  # (the first member always goes)
-        # The proof (filed first) fits but its claim's statement, which it was checked against, waits: it waits too;
-        # another claim's row after it in the order does not.
+        # Round 1: the proof (filed first) goes with its claim's statement, which it was checked against, as one unit
+        # (110 bytes): it does not fit after the PR rows and the batch, so the [site] lane waits whole, in its rank
+        # (the other claim's row after it waits too) ...
         with patch.dict(os.environ, OMA_PUBLISHER_TURN_BYTES='320'):
             rows, batch_, site, capped = cap(prs, batch, [proof, other, statement])
-        self.assertEqual((rows, batch_, [r['id'] for r in site], capped), (prs, batch, [32], True))
-        self.assertEqual(publisher.byte_waits, 3 + 1 + 2)
+        self.assertEqual((rows, batch_, [r['id'] for r in site], capped), (prs, batch, [], True))
+        self.assertEqual(publisher.byte_waits, 3 + 1 + 3)
+        # ... and goes first in the next turn: proof and statement together, then the other claim; the PR rows fill
+        # the rest, and the batch row, which no longer fits, goes first in the turn after.
+        with patch.dict(os.environ, OMA_PUBLISHER_TURN_BYTES='320'):
+            rows, batch_, site, capped = cap(prs, batch, [proof, other, statement])
+        self.assertEqual((rows, batch_, [r['id'] for r in site], capped), (prs, [], [31, 32, 30], True))
+        self.assertEqual(publisher.cap_waits, dict(pr=0, batch=1, site=0))
+
+    # --- round 1 ---------------------------------------------------------------------------------------------------
+    def cap_fixture(self):
+        """(publisher, cap, pr, batch, site) for SolePublisher.cap_bytes on a scratch repository's blobs."""
+        repo = self.root / 'cap'
+        self.git(self.root, 'init', '-q', '-b', 'main', repo)
+        publisher = writer.SolePublisher.__new__(writer.SolePublisher)
+        publisher.repo, publisher.byte_waits, publisher.log = repo, 0, lambda message: None
+        made = []
+
+        def blob(size):
+            made.append(None)
+            text = f'{len(made)}:'.ljust(size, 'x')
+            self.assertEqual(len(text), size)
+            return self.git(repo, 'hash-object', '-w', '--stdin', data=text)
+
+        def pr(n, size):
+            return dict(id=n, pr=n, blob=blob(size), path=f'proofs/p{n}.lean')
+
+        def batch(n, size):
+            return dict(id=n, lane='batch', files=[dict(path=f'proofs/b{n}.lean', blob=blob(size))])
+
+        def site(n, path, size, claim, unit=None):
+            return dict(id=n, lane='site', files=[dict(path=path, blob=blob(size))],
+                        landing=dict(claim=claim, unit=dict(unit or {})))
+
+        def cap(rows, batch_, site_):
+            return writer.SolePublisher.cap_bytes(publisher, rows, batch_, site_)
+        return publisher, cap, pr, batch, site
+
+    def test_heavy_pr_traffic_never_starves_batch_or_site_under_the_byte_cap(self):
+        # Blocker 1: PR rows alone fill the cap every turn. At f228d32 the cap took PR rows first and stopped at the
+        # first row that did not fit: the [batch] and [site] rows never landed (the batch reservation overridden).
+        publisher, cap, pr, batch, site = self.cap_fixture()
+        prs = [pr(n, 100) for n in range(1, 6)]
+        lane_batch, lane_site = batch(20, 50), site(30, 'proofs/s.lean', 50, 'c1')
+        landed = {}
+        with patch.dict(os.environ, OMA_PUBLISHER_TURN_BYTES='300'):
+            for turn in range(1, 4):
+                rows, batch_, site_, capped = cap(prs, [lane_batch], [lane_site])
+                self.assertTrue(capped)
+                self.assertEqual(rows, prs[:len(rows)])  # (PR rows keep their rank: a prefix)
+                landed.setdefault('pr', turn) if rows else None
+                landed.setdefault('batch', turn) if batch_ else None
+                landed.setdefault('site', turn) if site_ else None
+        self.assertEqual(landed, dict(pr=1, batch=2, site=2))
+        # A single row larger than the cap waits one turn behind PR traffic, then lands alone, first.
+        publisher, cap, pr, batch, site = self.cap_fixture()
+        prs, huge = [pr(n, 100) for n in range(1, 6)], batch(20, 1000)
+        with patch.dict(os.environ, OMA_PUBLISHER_TURN_BYTES='300'):
+            self.assertEqual(cap(prs, [huge], []), (prs[:3], [], [], True))
+            self.assertEqual(cap(prs, [huge], []), ([], [huge], [], True))
+            self.assertEqual(cap(prs, [huge], []), (prs[:3], [], [], True))  # (the PR rows' turn again)
+        # Rank within a lane is kept: a [batch] row that does not fit is never passed by a later smaller one.
+        publisher, cap, pr, batch, site = self.cap_fixture()
+        first, small = batch(21, 250), batch(22, 10)
+        with patch.dict(os.environ, OMA_PUBLISHER_TURN_BYTES='300'):
+            rows, batch_, _, _ = cap([pr(2, 100)], [first, small], [])
+            self.assertEqual(batch_, [])  # (the 250-byte row does not fit after the PR row; the 10-byte one waits too)
+
+    def test_a_capped_turn_lands_whole_prerequisite_chains_and_never_empties(self):
+        # Blocker 2: 22 claims, each a reduction (190 bytes) filed before its statement (10 bytes). At f228d32 the cap
+        # kept 21 reductions, then dropped every one of them because its statement waited: 0 rows, every turn.
+        publisher, cap, pr, batch, site = self.cap_fixture()
+        reductions, statements = [], []
+        for n in range(22):
+            statement = site(100 + n, f'statements/c{n}.lean', 10, f'claim{n}')
+            unit = {f'statements/c{n}.lean': statement['files'][0]['blob']}
+            reduction = site(n, f'reductions/c{n}.R1.lean', 190, f'claim{n}', unit)
+            statement['landing']['unit'] = dict(unit, **{f'reductions/c{n}.R1.lean': reduction['files'][0]['blob']})
+            reductions.append(reduction)
+            statements.append(statement)
+        turn = reductions + statements    # (rank order: every reduction was filed before its statement)
+        with patch.dict(os.environ, OMA_PUBLISHER_TURN_BYTES=str(21 * 190)):
+            rows, batch_, kept, capped = cap([], [], turn)
+        self.assertTrue(capped)
+        ids = {row['id'] for row in kept}
+        self.assertEqual(ids, set(range(19)) | set(range(100, 119)))   # 19 whole claims (200 bytes each) fit in 3990
+        self.assertEqual(kept, [row for row in turn if row['id'] in ids])   # (in the turn's order)
+        self.assertEqual(publisher.byte_waits, 44 - 38)
+        # One chain larger than the cap lands alone, whole.
+        with patch.dict(os.environ, OMA_PUBLISHER_TURN_BYTES='50'):
+            rows, batch_, kept, capped = cap([], [], turn)
+        self.assertEqual([row['id'] for row in kept], [0, 100])
+        # Two levels: a proof needs its reduction, which needs its statement; all three are one unit, whatever rank.
+        publisher, cap, pr, batch, site = self.cap_fixture()
+        statement = site(1, 'statements/d.lean', 10, 'd')
+        reduction = site(2, 'reductions/d.R1.lean', 10, 'd', {'statements/d.lean': statement['files'][0]['blob']})
+        proof_row = site(3, 'proofs/d.R1.H1.lean', 10, 'd', {'reductions/d.R1.lean': reduction['files'][0]['blob'],
+                                                             'statements/d.lean': statement['files'][0]['blob']})
+        with patch.dict(os.environ, OMA_PUBLISHER_TURN_BYTES='1'):
+            self.assertEqual([r['id'] for r in cap([], [], [proof_row, reduction, statement])[2]], [3, 2, 1])
+
+    def test_the_byte_cap_always_lands_a_unit_and_never_a_row_without_its_prerequisites(self):
+        # Randomized: any mix of lanes, sizes, caps and same-claim prerequisite chains (filed in any order).
+        import random
+        rng = random.Random(1215)
+        publisher, cap, pr, batch, site = self.cap_fixture()
+        pool = [rng.choice((10, 50, 200, 800)) for _ in range(12)]
+        for trial in range(60):
+            prs = [pr(trial * 1000 + n, rng.choice(pool)) for n in range(rng.randrange(0, 5))]
+            batches = [batch(trial * 1000 + 100 + n, rng.choice(pool)) for n in range(rng.randrange(0, 3))]
+            sites = []
+            for c in range(rng.randrange(0, 6)):
+                claim = f't{trial}c{c}'
+                statement = site(trial * 1000 + 200 + c, f'statements/{claim}.lean', rng.choice(pool), claim)
+                group = [statement]
+                if rng.random() < 0.7:
+                    group.append(site(trial * 1000 + 300 + c, f'proofs/{claim}.lean', rng.choice(pool), claim,
+                                      {f'statements/{claim}.lean': statement['files'][0]['blob']}))
+                rng.shuffle(group)
+                sites.extend(group)
+            rng.shuffle(sites)
+            if not prs and not batches and not sites:
+                continue
+            with patch.dict(os.environ, OMA_PUBLISHER_TURN_BYTES=str(rng.choice((10, 100, 500, 1200)))):
+                rows, batch_, kept, _ = cap(prs, batches, sites)
+            self.assertTrue(rows or batch_ or kept, trial)
+            kept_ids = {row['id'] for row in kept}
+            for row in kept:
+                for pre, blob_ in writer.unit_files(row).items():
+                    suppliers = [o for o in sites if o['files'][0]['path'] == pre and o['files'][0]['blob'] == blob_]
+                    self.assertTrue(all(o['id'] in kept_ids for o in suppliers), trial)
+            self.assertEqual(rows, prs[:len(rows)])
+            self.assertEqual(batch_, batches[:len(batch_)])
+
+    def test_both_parsers_read_a_wider_control_as_use_clamped(self):
+        # Forward compatibility (blocker 3): a later widening (500) read by this version is use at MAX_WIDTH, never
+        # off (the ordinary writers' path: a second writer to main). At f228d32 both readers said off.
+        root = self.root / 'dispatch'
+        (root / 'base/tools').mkdir(parents=True)
+        (root / 'base/.github').mkdir()
+        shutil.copy(TOOLS / 'merger_spacing.sh', root / 'base/tools/merger_spacing.sh')
+        (root / 'base/tools/merge_by_git').touch()
+        for width in ('201', '500', '1000', '9' * 40):
+            (root / 'base/.github/merger-publisher').write_text(f'use {FUTURE} {width}\n')
+            self.assertEqual(writer.publisher_control(root, FUTURE + 10), (writer.MAX_WIDTH, FUTURE), width)
+            shell = subprocess.run(['bash', '-c', 'cd "$GITHUB_WORKSPACE" && source base/tools/merger_spacing.sh && '
+                                    'merger_publisher_use'], env=dict(os.environ, GITHUB_WORKSPACE=str(root)),
+                                   timeout=30)
+            self.assertEqual(shell.returncode, 0, width)
+        for junk in ('0500', '0', '500x', '5 00'):
+            (root / 'base/.github/merger-publisher').write_text(f'use {FUTURE} {junk}\n')
+            self.assertIsNone(writer.publisher_control(root, FUTURE + 10), junk)
+
+    def test_the_merger_restarts_in_place_on_a_new_publisher_reader(self):
+        # Blocker 3: the in-place restart (merger_loop.sh) followed merger_loop.sh alone; a running publisher, the slots
+        # and the backlog pass kept an older reader of the control. Now any of the four files restarts it.
+        script = (TOOLS / 'merger_loop.sh').read_text()
+        function = re.search(r'^MERGER_VERSION_FILES=.*?^}\n', script, re.M | re.S)
+        self.assertIsNotNone(function)
+        self.assertIn('if [ "$(merger_version)" != "$SELF_SHA" ]', script)
+        self.assertIn('SELF_SHA=$(merger_version)', script)
+        root = self.root / 'loop'
+        (root / 'base/tools').mkdir(parents=True)
+        names = ('merger_loop.sh', 'writer_publish.py', 'merger_spacing.sh', 'group_receipt.py')
+        for name in names:
+            (root / 'base/tools' / name).write_text(f'{name} v1\n')
+
+        def version():
+            return subprocess.run(['bash', '-c', function[0] + 'merger_version'], capture_output=True, text=True,
+                                  check=True, env=dict(os.environ, ROOT=str(root)), timeout=30).stdout.strip()
+        first = version()
+        self.assertRegex(first, r'^[0-9a-f]{40}$')
+        self.assertEqual(version(), first)
+        seen = {first}
+        for name in names:
+            (root / 'base/tools' / name).write_text(f'{name} v2\n')
+            now = version()
+            self.assertNotIn(now, seen, name)
+            seen.add(now)
+        (root / 'base/tools/writer_admission.py').write_text('unrelated\n')
+        self.assertIn(version(), seen)
+        (root / 'base/tools/group_receipt.py').unlink()
+        self.assertNotIn(version(), seen)
+        # (the restart also stops a backlog pass the old version started: it sourced the old merger_spacing.sh)
+        restart = script[script.index('new version on main, restarting in place'):script.index('exec bash "$SELF"')]
+        self.assertIn('restart_kill "$BPID"', restart)
+
+    def receipts_journal(self, commits, credited):
+        """A bare origin whose receipt ref has `commits` receipts: version 1 (one PR member each) at the positions in
+        `credited` (1-based), version 2 elsewhere; and a clone. {position: record}."""
+        origin = self.root / 'origin.git'
+        self.git(self.root, 'init', '-q', '--bare', origin)
+        lane = json.dumps(dict(version=2, base='1' * 40, tip='2' * 40, lanes=[]))
+        stream, records = [f'blob\nmark :1000000\ndata {len(lane)}\n{lane}'], {}
+        for n in range(1, commits + 1):
+            blob_mark = 1000000
+            if n in credited:
+                tip, head = f'{n:040x}', f'{n + 7:040x}'
+                body = json.dumps(dict(version=1, base='1' * 40, tip=tip, members=[[str(n), head, tip]]))
+                blob_mark = 2000000 + n
+                stream.append(f'blob\nmark :{blob_mark}\ndata {len(body)}\n{body}')
+                records[n] = f'{n} {head} {tip}'
+            message = f'r{n}'
+            stream.append(f'commit {group_receipt.REF}\nmark :{n}\ncommitter t <t@t> {1700000000 + n} +0000\n'
+                          f'data {len(message)}\n{message}\nM 100644 :{blob_mark} group.json\n')
+        subprocess.run(['git', '-C', str(origin), 'fast-import', '--quiet'], input='\n'.join(stream) + '\n',
+                       text=True, check=True, timeout=120)
+        clone = self.root / 'clone'
+        self.git(self.root, 'init', '-q', clone)
+        self.git(clone, 'remote', 'add', 'origin', origin.as_uri())
+        return origin, clone, records
+
+    def test_deep_recovery_reads_every_receipt_with_one_cat_file(self):
+        # Blocker 4: the 2048-deep path ran one `git show` per receipt inside merger_loop.sh's 45 s bound, was killed
+        # before it saved its position, and started over every pass. Now: one cat-file for all of them, 90 s bound.
+        credited = {3, 400, 513, 1500, 2040}
+        origin, clone, records = self.receipts_journal(2048, credited)
+        chain = self.git(origin, 'log', '--first-parent', '--format=%H', group_receipt.REF).splitlines()
+        inbox, cursor = self.root / 'inbox', self.root / 'cursor'
+        cursor.write_text(chain[-1] + '\n')         # (the oldest receipt: 2047 to recover)
+        calls = []
+        real = group_receipt.git
+
+        def spy(repo, *args, **options):
+            calls.append(args[0])
+            return real(repo, *args, **options)
+
+        started = time.monotonic()
+        with patch.object(group_receipt, 'git', spy):
+            self.assertEqual(group_receipt.recover(str(clone), inbox, cursor, deep=True), len(credited))
+        took = time.monotonic() - started
+        self.assertEqual(calls, ['ls-remote', 'fetch', 'log', 'fetch', 'log', 'cat-file'])
+        self.assertEqual(inbox.read_text().splitlines(), [records[n] for n in sorted(credited)])  # (oldest first)
+        self.assertEqual(cursor.read_text().strip(), chain[0])
+        self.assertLess(took, group_receipt.DEEP_BUDGET)
+        # The batched read answers as read_receipt does, commit by commit.
+        some = chain[:40] + [chain[2048 - n] for n in sorted(credited)]
+        self.assertEqual(group_receipt.read_receipts(str(clone), some, 30),
+                         [group_receipt.read_receipt(str(clone), commit) for commit in some])
+        with self.assertRaises(ValueError):
+            group_receipt.read_receipts(str(clone), [chain[0], '0' * 40], 30)
+        # merger_loop.sh: bounded at 90 s (was 45), "deep" only while the writer-receipts switch is live.
+        script = (TOOLS / 'merger_loop.sh').read_text()
+        self.assertIn('timeout -k 3 90 flock -w 5 "$ROOT/writer-receipt.lock"', script)
+        self.assertEqual(group_receipt.RECOVER_BOUND, 90)
+        self.assertIn('writer_receipts_recent "$NOW" 0 && RECEIPTS_DEEP=(deep)', script)
+        recent = re.search(r'^writer_receipts_recent\(\) \{.*?^}\n', script, re.M | re.S)[0]
+        root = self.root / 'switch'
+        (root / 'base/.github').mkdir(parents=True)
+        for expiry, live, within in ((NOW + 100, True, True), (NOW - 100, False, True), (NOW - 90000, False, False)):
+            (root / 'base/.github/merger-writer-receipts').write_text(f'use {expiry}\n')
+            for grace, expected in (('0', live), ('', within)):
+                result = subprocess.run(['bash', '-c', recent + f'writer_receipts_recent {NOW} {grace}'],
+                                        env=dict(os.environ, ROOT=str(root)), timeout=30)
+                self.assertEqual(result.returncode == 0, expected, (expiry, grace))
+        # The CLI: an older caller (no "deep") gets the base's reads; anything else after the cursor is refused.
+        result = subprocess.run([sys.executable, '-I', str(TOOLS / 'group_receipt.py'), 'recover', str(clone),
+                                 str(inbox), str(cursor), 'deeper'], capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(result.returncode, 0)
 
     def test_the_guard_reads_go_out_together_and_any_incomplete_one_refuses(self):
         main = '9' * 40

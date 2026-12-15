@@ -854,11 +854,12 @@ class Publisher:
 # writer-has-claims or writer-publisher-ready), the merger's push kill (150 s) as push timeout, a start-based gap
 # instead of the 90 s DB cool-down, admission in its own thread, a prepare pool between turns with a plan cached by
 # (main, review_inputs), one GraphQL read per 32 members, and a chain of up to 60 2-parent merges per push.
-# C1e: "use <expiry> <width>" may name a width up to MAX_WIDTH (200); without a width it stays CHAIN_WIDTH (60). The
+# C1e: "use <expiry> <width>" may name a width up to MAX_WIDTH (200; a wider one is use at 200, round 1); without a
+# width it stays CHAIN_WIDTH (60). The
 # receipt journal still gets 32-member segments (group_receipt.prepare_chain), which every old reader accepts.
 PUBLISHER_CONTROL = '.github/merger-publisher'
 CHAIN_WIDTH = 60          # The default width (no width on the control line): git_merge.sh's MAXCHAIN.
-MAX_WIDTH = 200           # The widest chain a control line may name (tools/merger_spacing.sh merger_publisher_use).
+MAX_WIDTH = 200           # The widest chain this version plans; a wider control line is clamped to it (still use).
 ADMISSION_WINDOW = 900    # publisher.admit_until = now() + 15 min ...
 ADMISSION_INTERVAL = 60   # ... set at most once a minute (migration 035).
 FRONTIER_LIMIT = 1500     # publisher_limits.stage_members (036; 500 under 035 alone: the store's own value caps it)
@@ -932,14 +933,17 @@ def publisher_line(raw):
     `read -r mode expiry width extra` reads it in tools/merger_spacing.sh merger_publisher_use (C1e: one reading for
     every reader, so no line can be "use" to the publisher and "off" to a slot): up to the first newline, NUL bytes
     dropped, fields split on spaces and tabs only (a CR, a vertical tab or any other byte stays in its field, where
-    the field's pattern refuses it), no field after the width. Width 1-200 without a leading zero; none means 60."""
+    the field's pattern refuses it), no field after the width. Width without a leading zero; none means 60.
+    Round 1, forward compatible: a width over MAX_WIDTH is use at MAX_WIDTH (clamped), never off: off is the ordinary
+    writers' path, so a later widening (say 500) read by this version must not start a second writer to main. Only a
+    malformed line (a leading zero, 0, junk, an extra field) is off, for every reader alike."""
     first = raw.split(b'\n', 1)[0].replace(b'\0', b'')
     fields = [field for field in re.split(rb'[ \t]+', first) if field]
     if (not 2 <= len(fields) <= 3 or fields[0] != b'use' or not re.fullmatch(rb'[1-9][0-9]{9}', fields[1])
-            or len(fields) == 3 and not re.fullmatch(rb'[1-9][0-9]{0,2}', fields[2])):
+            or len(fields) == 3 and not re.fullmatch(rb'[1-9][0-9]*', fields[2])):
         return None
-    width = int(fields[2]) if len(fields) == 3 else CHAIN_WIDTH
-    return (width, int(fields[1])) if width <= MAX_WIDTH else None
+    width = (MAX_WIDTH if len(fields[2]) > 3 else min(int(fields[2]), MAX_WIDTH)) if len(fields) == 3 else CHAIN_WIDTH
+    return width, int(fields[1])
 
 
 def spacing_values(root):
@@ -1805,6 +1809,7 @@ class SolePublisher:
         self.drained = False      # drain() gave everything back with nothing staged (the barrier lifted).
         self.trees = TreeCache(self.repo) if tree_cache_enabled() else None  # C1d: ls-tree answers per main SHA.
         self.byte_waits = 0       # C1e: rows that waited for a later turn under the per-turn byte cap (turn_bytes).
+        self.cap_waits = {}       # C1e round 1: {lane: turns in a row a unit of it waited for the cap} (goes first).
 
     def log(self, message):
         print(f'{datetime.now(timezone.utc):%H:%M:%S} sole publisher: {message}', flush=True)
@@ -2382,33 +2387,60 @@ class SolePublisher:
             trees.load(commit, paths)
 
     def cap_bytes(self, rows, batch, site):
-        """C1e: the turn's members, in landing order (PR rows, [batch], [site]), up to OMA_PUBLISHER_TURN_BYTES of new
-        blobs (each blob counted once; the first member always goes, so no row is ever stuck). The rest wait for a later
-        turn as they are (not returned: undecided rows keep their rank in the store). A [site] row whose prerequisite in
-        its own claim's set is a row that now waits, waits too (transitively), so it is never returned for it.
+        """C1e: the turn's members up to OMA_PUBLISHER_TURN_BYTES of new blobs (each blob counted once). The rest wait
+        for a later turn as they are (not returned: undecided rows keep their rank in the store).
+        Round 1:
+        - Lanes, not one landing-order list: each lane (PR rows, [batch], [site]) is taken in its own rank order and
+          stops at its first unit that does not fit (rank is never skipped within a lane), while the other lanes go on.
+          A lane whose head unit waited for the cap (nothing of it landed) goes first in the next turn (the lane that
+          waited the most turns in a row first, then PR, [batch], [site]), so heavy PR traffic can never starve [batch]
+          (its reservation, batch_share) or [site]; of two such lanes the other one then goes first the turn after.
+        - A [site] row goes with its prerequisite chain as ONE unit: the rows of this turn of its own claim that supply
+          a prerequisite it was checked against (unit_files), transitively, whatever their rank. So no kept row is ever
+          dropped afterwards for a prerequisite that waits, and a turn with members always lands at least one unit.
+        - The first unit of the turn always goes, however large: a single row over the cap lands alone (its lane goes
+          first once it has waited), never waits forever.
         (rows, batch, site, capped)."""
         cap = turn_bytes()
-        members = [('pr', row) for row in rows] + [('batch', row) for row in batch] + [('site', row) for row in site]
-        if not cap or not members:
+        lanes = {'pr': list(rows), 'batch': list(batch), 'site': list(site)}
+        waits = getattr(self, 'cap_waits', None)
+        if waits is None:
+            waits = self.cap_waits = {}
+        if not cap or not any(lanes.values()):
+            waits.clear()
             return rows, batch, site, False
         blobs = lambda lane, row: [row['blob']] if lane == 'pr' else [item['blob'] for item in row['files']]  # noqa
-        sizes = blob_sizes(self.repo, {blob for lane, row in members for blob in blobs(lane, row)})
-        seen, total, keep = set(), 0, 0
-        for lane, row in members:
-            new = {blob for blob in blobs(lane, row) if blob not in seen}
-            added = sum(sizes.get(blob, 0) for blob in new)
-            if keep and total + added > cap:
-                break
-            seen |= new
-            total += added
-            keep += 1
-        if keep == len(members):
+        sizes = blob_sizes(self.repo, {blob for lane, group in lanes.items() for row in group
+                                       for blob in blobs(lane, row)})
+        units = self.site_units(lanes['site'])
+        seen, total, taken = set(), 0, set()
+        order = sorted(lanes, key=lambda lane: (-waits.get(lane, 0), ('pr', 'batch', 'site').index(lane)))
+        deferred, head = set(), set()
+        for lane in order:
+            for index, row in enumerate(lanes[lane]):
+                if id(row) in taken:
+                    continue  # (a prerequisite already taken with an earlier [site] unit)
+                unit = [row] if lane != 'site' else [member for member in units[id(row)] if id(member) not in taken]
+                new = {blob for member in unit for blob in blobs(lane, member)} - seen
+                added = sum(sizes.get(blob, 0) for blob in new)
+                if taken and total + added > cap:
+                    deferred.add(lane)
+                    if index == 0:
+                        head.add(lane)
+                    break
+                seen |= new
+                total += added
+                taken.update(id(member) for member in unit)
+        for lane in lanes:
+            waits[lane] = waits.get(lane, 0) + 1 if lane in head else 0
+        if not deferred:
             return rows, batch, site, False
-        kept = members[:keep]
-        waiting = [row for lane, row in members[keep:] if lane == 'site']
-        kept_site = [row for lane, row in kept if lane == 'site']
+        out_rows = [row for row in rows if id(row) in taken]
+        out_batch = [row for row in batch if id(row) in taken]
+        kept_site = [row for row in site if id(row) in taken]
+        # (a safety net, never expected to drop anything: a kept [site] row whose same-claim prerequisite row waits)
+        waiting = [row for row in site if id(row) not in taken]
         while waiting:
-            # (a prerequisite of the same claim, in its set at the version checked, that waits: its dependent waits)
             held = {(row['landing']['claim'], item['path'], item['blob']) for row in waiting for item in row['files']}
             late = [row for row in kept_site
                     if any((row['landing']['claim'], pre, blob) in held for pre, blob in unit_files(row).items()
@@ -2418,12 +2450,41 @@ class SolePublisher:
             gone = {id(row) for row in late}
             kept_site = [row for row in kept_site if id(row) not in gone]
             waiting = late
-        out_rows = [row for lane, row in kept if lane == 'pr']
-        out_batch = [row for lane, row in kept if lane == 'batch']
         waited = len(rows) + len(batch) + len(site) - len(out_rows) - len(out_batch) - len(kept_site)
         self.byte_waits += waited
-        self.log(f'turn byte cap {cap}: {waited} rows wait for the next turn (this one: {total} bytes of new blobs)')
+        self.log(f"turn byte cap {cap}: {waited} rows wait for the next turn (this one: {total} bytes of new blobs; "
+                 f"lanes first next turn: {', '.join(sorted(head)) or 'none'})")
         return out_rows, out_batch, kept_site, True
+
+    @staticmethod
+    def site_units(site):
+        """{id(row): [rows]} for each [site] row of this turn: the row and every row of this turn that supplies, in
+        its own claim, a prerequisite it was checked against (unit_files: the same path and blob), transitively; in
+        the turn's order (the landing order is the build's: all [site] rows land in one commit). Round 1 (C1e): the
+        byte cap budgets these as one unit."""
+        by_file = {}
+        for row in site:
+            for item in row['files']:
+                by_file.setdefault((row['landing']['claim'], item['path'], item['blob']), []).append(row)
+        position = {id(row): index for index, row in enumerate(site)}
+        suppliers = {}
+        for row in site:
+            claim, unit, direct = row['landing']['claim'], unit_files(row), []
+            for item in row['files']:
+                for pre in prerequisite_chain(item['path']):
+                    if pre in unit:
+                        direct.extend(other for other in by_file.get((claim, pre, unit[pre]), ()) if other is not row)
+            suppliers[id(row)] = direct
+        units = {}
+        for row in site:
+            closure, todo = {id(row): row}, [row]
+            while todo:
+                for other in suppliers[id(todo.pop())]:
+                    if id(other) not in closure:
+                        closure[id(other)] = other
+                        todo.append(other)
+            units[id(row)] = sorted(closure.values(), key=lambda member: position[id(member)])
+        return units
 
     def lane_check(self, main, row, chain, flagged, units=None):
         """None when the row can land on main with `chain` ({path: blob} landing before or with it, landed by the

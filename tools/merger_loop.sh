@@ -83,7 +83,20 @@ fi
 export CREDIT_RETRY_FILE="$ROOT/credit_retry.txt"; touch "$CREDIT_RETRY_FILE"
 # Credit ledger: credit.sh appends a line per merge (tools/ledger_entry.py), tools/ledger_post.sh sends them to the site.
 export LEDGER_FILE="$ROOT/ledger.jsonl"; touch "$LEDGER_FILE"
-SELF="$ROOT/base/tools/merger_loop.sh"; SELF_SHA=$(sha1sum "$SELF" | cut -d' ' -f1)
+SELF="$ROOT/base/tools/merger_loop.sh"
+# C1e round 1: the version this loop restarts in place on is its own script AND the code that reads the publisher
+# control or publishes under it: writer_publish.py (the sole publisher, started by this loop), merger_spacing.sh (the
+# control's shell reader, sourced by the slots this loop starts) and group_receipt.py (the receipt recovery this loop
+# runs). A change to any of them drains the slots, stops the durable writer/publisher and execs the new version, so no
+# process of this job keeps an older reader of the control (one that would read a wider "use" line as off).
+MERGER_VERSION_FILES=(merger_loop.sh writer_publish.py merger_spacing.sh group_receipt.py)
+merger_version() {
+  local f
+  for f in "${MERGER_VERSION_FILES[@]}"; do
+    printf '%s ' "$f"; { sha1sum 2>/dev/null < "$ROOT/base/tools/$f" || echo absent; } | cut -d' ' -f1
+  done | sha1sum | cut -d' ' -f1
+}
+SELF_SHA=$(merger_version)
 # Hand-over without a gap: a job lasts at most 6 hours and a new one waits in GitHub's runner queue (behind hundreds of
 # proof checks) before it starts, so the next merger is started early (every 20 minutes, no concurrency group) and
 # waits on standby until the running merger ends. A job that finds a merger with more than 75 minutes left, or another
@@ -177,10 +190,10 @@ wait_slots() {
 # saved row of a review that never decided. Killed, the worker leaves its row (review-rows/<run>.<attempt>) and writes
 # no verdict marker (done/pr.<n>.<head>); the new version's recovery sweep (merger_turn.py recover) drops the run's
 # provisional done/ marker and queues the row again, and a checkpoint taken meanwhile saves it as queued.
-writer_receipts_recent() {  # $1 now: .github/merger-writer-receipts is "use <expiry>" with expiry > now - 86400
+writer_receipts_recent() {  # $1 now [$2 grace, 86400]: .github/merger-writer-receipts is "use <expiry>" with expiry > now - grace
   local control="$ROOT/base/.github/merger-writer-receipts" mode expiry extra
   [[ -r $control ]] && read -r mode expiry extra < "$control" && [[ $mode == use && -z $extra && $expiry =~ ^[1-9][0-9]{9}$ ]] &&
-    (( ${1:-$(date -u +%s)} < expiry + 86400 ))
+    (( ${1:-$(date -u +%s)} < expiry + ${2:-86400} ))
 }
 review_vote_schedule() {  # "<every s> <max s>" for tools/review_vote.py from .github/merger-review-vote; every 0 = off
   local control="$ROOT/base/.github/merger-review-vote" mode every max extra
@@ -1482,8 +1495,11 @@ slow_poll() {
     # throttling): poll while the switch is live or expired less than a day ago (receipts written then are recovered)
     if (( NOW - LAST_WRITER_RECEIPTS >= 120 )) && writer_receipts_recent "$NOW"; then
       LAST_WRITER_RECEIPTS=$NOW
-      if ! timeout -k 3 45 flock -w 5 "$ROOT/writer-receipt.lock" python3 -I "$ROOT/base/tools/group_receipt.py" recover \
-           "$ROOT/base" "$CREDIT_RETRY_FILE" "$ROOT/writer-receipt.cursor" >> "$ROOT/merger_out.txt"; then
+      # C1e round 1: bounded at 90 s (group_receipt.RECOVER_BOUND; 45 before), with the receipts read by one cat-file;
+      # the 2048-deep read past a full 512 window only while the switch is live (in the day after it, the base's reads).
+      RECEIPTS_DEEP=(); writer_receipts_recent "$NOW" 0 && RECEIPTS_DEEP=(deep)
+      if ! timeout -k 3 90 flock -w 5 "$ROOT/writer-receipt.lock" python3 -I "$ROOT/base/tools/group_receipt.py" recover \
+           "$ROOT/base" "$CREDIT_RETRY_FILE" "$ROOT/writer-receipt.cursor" "${RECEIPTS_DEEP[@]}" >> "$ROOT/merger_out.txt"; then
         echo "$(date -u +%H:%M:%S) writer receipts: recovery delayed" >> "$ROOT/merger_out.txt"
       fi
     fi
@@ -1582,7 +1598,7 @@ while [ "$(date -u +%s)" -lt "$END" ]; do
     if [ -n "$TKO" ] && [ "$START" -lt "$TKO" ] && [ -n "${GITHUB_RUN_ID:-}" ]; then
       echo "merger: takeover asked on main: handing over to the newer job"; break
     fi
-    if [ "$(sha1sum "$SELF" | cut -d' ' -f1)" != "$SELF_SHA" ] ||
+    if [ "$(merger_version)" != "$SELF_SHA" ] ||
        [[ ${WRITER_REQUESTED:-0} == 1 && ${OMA_DEDICATED_WRITER_STORE:-} != 1 ]]; then
       echo "merger: new version on main, restarting in place"
       # Checkpoints keep running during the drain. The dispatcher admits no new rows here.
@@ -1595,6 +1611,11 @@ while [ "$(date -u +%s)" -lt "$END" ]; do
         continue
       fi
       restart_drain; stop_pollers
+      # C1e round 1: a running backlog pass sourced the old merger_spacing.sh (it reads the publisher control before
+      # each API merge with that copy): it stops with the old version; the new one starts its own pass later.
+      if [[ -n ${BPID:-} ]] && kill -0 "$BPID" 2>/dev/null; then
+        restart_log "restart: stopping the backlog pass ($BPID), started by the old version"; restart_kill "$BPID"
+      fi
       wait_durable_writer || exit 1
       export MERGER_RESUME=1 MERGER_START=$START MERGER_END=$END MERGER_BPID="" MERGER_LAST_BACKLOG=$NOW MERGER_INITIAL_BACK=$INITIAL_BACK
       restart_log "restart: exec new version"
