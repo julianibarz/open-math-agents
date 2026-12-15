@@ -1037,15 +1037,17 @@ fi
 # The auditor's switch (.github/land-audit on main, first word) off or absent: as main. No fetch of its own, and stopped
 # only by a stop file actually in main as already fetched (refs/batch/main, or the commit a push is made on): a tree that
 # cannot be read is no stop then. The switch is read from main as fetched (no lazy fetch), else from this checkout
-# ($ROOT); a switch listed in main's tree but unreadable counts as on (fail closed).
+# ($ROOT); a switch that cannot be read at all counts as off (no extra fetch, nothing more than main does: a fresh split
+# job has no main fetched yet). A stop file already in this checkout ($ROOT, main as checked out) is honoured then all
+# the same, when no main can be read: the stop is never missed for want of the switch.
 LAND_STOP_FILE=.github/land-audit-stop; LAND_STOP=0; declare -A LAND_STOP_SEEN=()
-land_audit_switch() {  # 0: the auditor is on (or shadow, or its switch unreadable); 1: off or absent
+land_audit_switch() {  # 0: the auditor is on (or shadow); 1: off, absent or unreadable
   local w o
   o=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" ls-tree refs/batch/main -- .github/land-audit 2>/dev/null) || o="?"
   [[ -n $o ]] || return 1   # (not on main)
   w=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" cat-file blob "refs/batch/main:.github/land-audit" 2>/dev/null | awk 'NF {print $1; exit}') || w=""
   [[ -n $w || ! -r $ROOT/.github/land-audit ]] || w=$(awk 'NF {print $1; exit}' "$ROOT/.github/land-audit" 2>/dev/null)
-  case $w in on|shadow|'') return 0 ;; *) return 1 ;; esac   # (unreadable: on; off, or no mode (tools/land_audit.py mode_of): off)
+  case $w in on|shadow) return 0 ;; *) return 1 ;; esac   # (unreadable, off, or no mode (tools/land_audit.py mode_of): off)
 }
 LAND_AUDIT_ON=0; ! land_audit_switch || LAND_AUDIT_ON=1
 land_stop_at() {  # $1 a commit of main: 0 when the stop is on it (or, the auditor on, its tree cannot be read), 1 when not
@@ -1063,10 +1065,12 @@ if [[ $SPLIT != work && ${SITE_REMOTE_ACCEPT:-check} == land ]]; then
       am=$("${G[@]}" rev-parse -q --verify refs/batch/audit-main 2>/dev/null)
   fi
   [[ -n $am ]] || am=$("${G[@]}" rev-parse -q --verify refs/batch/main 2>/dev/null) || am=""
-  if [[ -z $am ]] && (( ! LAND_AUDIT_ON )); then :   # (the auditor off and no main: as on main, nothing read)
+  co_stop=0; [[ -z $am && -e $ROOT/$LAND_STOP_FILE ]] && co_stop=1   # (no main read: the stop in this checkout)
+  if [[ -z $am ]] && (( ! LAND_AUDIT_ON && ! co_stop )); then :   # (the auditor off, no main, no stop: as on main)
   elif [[ -z $am ]] || land_stop_at "$am"; then
     LAND_STOP=1; SITE_REMOTE_ACCEPT=check
-    if [[ -z $am ]]; then log "land audit: main could not be read: taken as stopped (SITE_REMOTE_ACCEPT=check)"
+    if (( co_stop )); then log "land audit stop ($LAND_STOP_FILE in this checkout; main not read): SITE_REMOTE_ACCEPT=check"
+    elif [[ -z $am ]]; then log "land audit: main could not be read: taken as stopped (SITE_REMOTE_ACCEPT=check)"
     else log "land audit stop ($LAND_STOP_FILE on main ${am:0:12}): SITE_REMOTE_ACCEPT=check, the checking server's accepts are checked with the stock check before they land"; fi
     if [[ $SPLIT != land ]] && [[ ${SITE_NO_LOCAL_LEAN:-0} != 0 ]]; then
       log "no Lean on this runner ($nl_src)"

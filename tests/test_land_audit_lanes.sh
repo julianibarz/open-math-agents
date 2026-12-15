@@ -12,7 +12,7 @@ FAILS=0
 fail() { echo "FAIL: $*" >&2; FAILS=$((FAILS + 1)); }
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 # the functions under test, from the script itself (its top level needs a whole worker)
-for f in log secs land_stopped remote_check record refresh_worker_main; do
+for f in log secs land_audit_on land_stopped remote_check record refresh_worker_main; do
   src=$(awk -v f="$f" '$0 ~ "^" f "\\(\\) \\{" { p = 1 } p { print } p && /^}/ { exit }' "$here/tools/batch_check.sh")
   [[ -n $src ]] || { fail "$f not found in tools/batch_check.sh"; continue; }
   eval "$src"
@@ -21,10 +21,18 @@ declare -F land_stopped remote_check record > /dev/null || { echo "FAIL: functio
 
 git init -q -b main "$fx/origin"; mkdir -p "$fx/origin/statements"; echo s > "$fx/origin/statements/a.lean"
 git -C "$fx/origin" add -A && git -C "$fx/origin" commit -qm main
+CB=$(git -C "$fx/origin" rev-parse HEAD)   # (no switch: the auditor absent)
+mkdir -p "$fx/origin/.github"; echo on > "$fx/origin/.github/land-audit"
+git -C "$fx/origin" add -A && git -C "$fx/origin" commit -qm "land audit on"
 C0=$(git -C "$fx/origin" rev-parse HEAD)
-mkdir -p "$fx/origin/.github"; echo "stop 1 x y site" > "$fx/origin/.github/land-audit-stop"
+echo "stop 1 x y site" > "$fx/origin/.github/land-audit-stop"
 git -C "$fx/origin" add -A && git -C "$fx/origin" commit -qm "Land audit stop"
 C1=$(git -C "$fx/origin" rev-parse HEAD)
+git -C "$fx/origin" rm -q .github/land-audit-stop; echo off > "$fx/origin/.github/land-audit"
+git -C "$fx/origin" commit -qam "land audit off"; C2=$(git -C "$fx/origin" rev-parse HEAD)   # (off, no stop)
+echo "stop 1 x y site" > "$fx/origin/.github/land-audit-stop"; git -C "$fx/origin" add -A
+git -C "$fx/origin" commit -qm "stop, switch off"; C3=$(git -C "$fx/origin" rev-parse HEAD)   # (off, the stop there)
+git -C "$fx/origin" branch later "$C3"; git -C "$fx/origin" reset -q --hard "$C1"   # (main at the stop; C2, C3 kept)
 export WS="$fx/ws" BC="$fx/bc"; mkdir -p "$BC"
 git clone -q "$fx/origin" "$WS"; git -C "$WS" checkout -q "$C0"
 
@@ -139,7 +147,20 @@ v51="$R/batch/b51-${hd:0:12}/verdict.json"; v52="$R/batch/b52-${hs:0:12}/verdict
 jq -e --arg c "$C0" '.checker == "remote" and .env_commit == $c and .verdict == "accepted"' "$v51" > /dev/null 2>&1 || fail "9: the checker not carried: $(cat "$v51" 2>/dev/null)"
 [[ $(cat "$v52" 2>/dev/null) == '{"verdict": "accepted", "reason": "", "problem": "n2", "kind": "statement", "polarity": null}' ]] ||
   fail "9: a stock accept's verdict.json changed: $(cat "$v52" 2>/dev/null)"
-! jq -e 'has("checker")' "$R/batch/b51-${hd:0:12}/order.json" > /dev/null 2>&1 || fail "9: order.json carries the checker"
+# (round 2: order.json carries the same keys, so the merger's ticket (pin_batch_verdict: order.json less "batch" must
+# equal verdict.json) is a real one for a remote accept, whatever the auditor's switch; a stock accept's is as before)
+jq -e --arg c "$C0" '.checker == "remote" and .env_commit == $c' "$R/batch/b51-${hd:0:12}/order.json" > /dev/null 2>&1 ||
+  fail "9: order.json does not carry the checker: $(cat "$R/batch/b51-${hd:0:12}/order.json" 2>/dev/null)"
+! jq -e 'has("checker")' "$R/batch/b52-${hs:0:12}/order.json" > /dev/null 2>&1 || fail "9: a stock accept's order.json names a checker"
+eval "$(sed -n '/^pin_batch_verdict() {/,/^}/p' "$here/tools/merger_loop.sh")"; declare -F pin_batch_verdict > /dev/null || fail "9: pin_batch_verdict not found"
+for k in "51 $hd" "52 $hs"; do
+  read -r p h <<< "$k"; d="$R/batch/b$p-${h:0:12}"; when=$(jq -r .batch.checked_at "$d/order.json")
+  : > "$fx/ticket.$p"; exec {ORDER_FD}>"$fx/ticket.$p"
+  pin_batch_verdict "$d" "b$p-${h:0:12}" "$h" "$when" "$p"; exec {ORDER_FD}>&-
+  jq -e '.verdict == "accepted" and (.problem | length > 0)' "$fx/ticket.$p" > /dev/null 2>&1 ||
+    fail "9: #$p (BATCH_REMOTE on, the auditor off or on) gets an empty queue ticket"
+done
+jq -e '.checker == "remote"' "$fx/ticket.51" > /dev/null 2>&1 || fail "9: the remote accept's ticket lost its checker"
 
 # 10. tools/verdict_one.sh: a remote accept while the stop is on main is held (no merge, no rejection: kept as a fault
 # so the batch checker checks it again with the stock check); without the stop it is named for the landing's message
@@ -147,16 +168,111 @@ jq -e --arg c "$C0" '.checker == "remote" and .env_commit == $c and .verdict == 
 hunk=$(awk '/^# The land audit \(tools\/land_audit.py\): an accept of the checking server/{p=1} /^# The trusted head and one-file diff/{p=0} p' "$here/tools/verdict_one.sh")
 [[ -n $hunk ]] || fail "10: the hunk not found in tools/verdict_one.sh"
 V="$fx/v1"; mkdir -p "$V/artifact" "$V/base/.github"; cp "$v51" "$V/artifact/verdict.json"
-vrun() { ( cd "$V" && prepath_disarm() { :; }; VERDICT=accepted; GITHUB_WORKSPACE=$V; unset LAND_AUDIT_REMOTE; eval "$hunk"; echo "LAR=${LAND_AUDIT_REMOTE:-}" ); }
-out=$(vrun); [[ ! -e $V/proof-fault.flag && $out == "LAR=$C0" ]] || fail "10: no stop: $out"
+vrun() { ( cd "$V" && prepath_disarm() { :; }; VERDICT=accepted; VERDICT_MODE=${VM-batch}; PR=51; FPATH=statements/n1.lean
+           GITHUB_WORKSPACE=$V; OMA_WRITER_TURN="$V/turns/51.3"; unset LAND_AUDIT_REMOTE; eval "$hunk"; echo "LAR=${LAND_AUDIT_REMOTE:-}" ); }
+out=$(vrun); [[ ! -e $V/land-hold.flag && $out == "LAR=$C0" ]] || fail "10: no stop: $out"
 echo stop > "$V/base/.github/land-audit-stop"
-out=$(vrun); [[ -e $V/proof-fault.flag && $out == "held: land audit stop"* && $out != *LAR=* ]] || fail "10: under the stop: $out"
-rm -f "$V/proof-fault.flag"; cp "$v52" "$V/artifact/verdict.json"
-out=$(vrun); [[ ! -e $V/proof-fault.flag && $out == "LAR=" ]] || fail "10: a stock accept under the stop: $out"
+# (round 2: held, never as a fault: exit 1 (the row kept), land-hold.flag (the merger marks done/landhold for the census),
+# and the file's turn saved, so no younger review of the same file lands first)
+out=$(vrun) && fail "10: under the stop the review ended (exit 0): its row would be dropped"
+[[ -e $V/land-hold.flag && ! -e $V/proof-fault.flag && $out == "held: land audit stop"* && $out != *LAR=* ]] || fail "10: under the stop: $out"
+[[ $(cat "$V/turns/51.3" 2>/dev/null) == $'51\tstatements/n1.lean' ]] || fail "10: the file's turn not kept: $(cat "$V/turns/51.3" 2>/dev/null)"
+python3 -I "$here/tools/merger_turn.py" writer "$V/turns" 60 statements/n1.lean && fail "10: a younger review of the held file may land first"
+python3 -I "$here/tools/merger_turn.py" writer "$V/turns" 51 statements/n1.lean || fail "10: the held review blocks its own recheck"
+python3 -I "$here/tools/merger_turn.py" writer "$V/turns" 60 statements/n2.lean || fail "10: the hold blocks another file"
+rm -rf "$V/land-hold.flag" "$V/turns"; cp "$v52" "$V/artifact/verdict.json"
+out=$(vrun); [[ ! -e $V/land-hold.flag && $out == "LAR=" ]] || fail "10: a stock accept under the stop: $out"
+# (round 2, item 10: the checker believed only in a batch verdict, never in a check-proof run's own artifact)
+cp "$v51" "$V/artifact/verdict.json"
+out=$(VM="" vrun); [[ ! -e $V/land-hold.flag && $out == "LAR=" ]] || fail "10: a check-proof artifact's checker believed: $out"
+rm -f "$V/base/.github/land-audit-stop"
+out=$(VM=check vrun); [[ $out == "LAR=" ]] || fail "10: a non-batch verdict named for the audit: $out"
 gmsg=$(awk '/^MSG="\$\{TITLE:-\$FPATH\} \(#\$PR\)"$/{p=1} p{print} p && /^fi$/{exit}' "$here/tools/git_merge.sh")
 msg=$(TITLE="Prove n1" FPATH=statements/n1.lean PR=51 LAND_AUDIT_REMOTE=$C0; eval "$gmsg"; printf '%s' "$MSG")
 [[ $msg == "Prove n1 (#51)"$'\n\n'"Land-audit: leanfast statements/n1.lean $C0" ]] || fail "10: git_merge.sh message: $msg"
 msg=$(TITLE="Prove n1" FPATH=statements/n1.lean PR=51; unset LAND_AUDIT_REMOTE; eval "$gmsg"; printf '%s' "$MSG")
 [[ $msg == "Prove n1 (#51)" ]] || fail "10: git_merge.sh message without a remote accept: $msg"
+
+# ---- round 2 ----
+# 11. A verdict file that names the checker (as a check's sandbox could write it) is not believed: record reads the
+# checker only from remote_check's own mark (remote.accept, outside the sandbox's binds)
+mkwork "$C0"; rm -f "$W/remote.accept"
+printf '{"verdict":"accepted","reason":"","problem":"n1","kind":"statement","checker":"remote","env_commit":"%s"}\n' "$C0" > "$W/verdict.json"
+record "$W" 45 "$C0" "$(printf '1%.0s' {1..40})" > /dev/null
+jq -e 'select(.pr == 45) | (has("checker") or has("env_commit")) | not' "$BC/verdicts.jsonl" > /dev/null || fail "11: a forged checker believed"
+mkwork "$C0"; echo "$C0" > "$W/remote.accept"; BATCH_REMOTE=0 remote_check "$W" && fail "11: kept with BATCH_REMOTE=0"
+[[ ! -e $W/remote.accept ]] || fail "11: a stale remote.accept left by a check made here"
+
+# 12. The auditor's switch off or absent on the worker's main: as main. A failed refresh, or a tree that cannot be read,
+# is no stop; a stop file actually in the tree still is
+read_extra_lane() { :; }
+for c in "$C2" "$CB"; do
+  git -C "$WS" checkout -q "$c"; rm -f "$BC/land-stop.logged"; : > "$BC/main-refresh-failed"
+  land_stopped "$c" > /dev/null && fail "12 ${c:0:7}: a failed refresh taken as the stop with the switch off"
+  land_stopped 0123456789012345678901234567890123456789 > /dev/null && fail "12 ${c:0:7}: an unreadable tree taken as the stop with the switch off"
+  mkwork "$c"; : > "$fx/lfcalls"; remote_check "$W" > /dev/null || fail "12 ${c:0:7}: the server's accept not kept with the switch off"
+  rm -f "$BC/main-refresh-failed"
+done
+git -C "$WS" checkout -q "$C3"; land_stopped "$C3" > /dev/null || fail "12: a stop file on main ignored with the switch off"
+git -C "$WS" checkout -q "$C0"; : > "$BC/main-refresh-failed"
+land_stopped "$C0" > /dev/null || fail "12: a failed refresh not taken as the stop with the switch on"
+rm -f "$BC/main-refresh-failed"
+
+# 13. The merger (tools/merger_loop.sh verdict): a review held by the stop (land-hold.flag) keeps its row (ORDER_RETRY=1)
+# and marks done/landhold.<pr>.<head> for the census; while the stop is on main as the merger reads it, the row is
+# held again with no worker; once the head has its verdict the mark goes
+eval "$(sed -n '/^verdict() {/,/^}/p' "$here/tools/merger_loop.sh")"; declare -F verdict > /dev/null || fail "13: verdict() not found"
+(
+  ROOT="$fx/m13"; mkdir -p "$ROOT/done" "$ROOT/base/.github" "$ROOT/base_1/tools" "$ROOT/batch/b61-aaaaaaaaaaaa"
+  h=$(printf 'a%.0s' {1..40}); echo 61 > "$ROOT/batch/b61-aaaaaaaaaaaa/pr.txt"
+  echo '{"verdict":"accepted","checker":"remote"}' > "$ROOT/batch/b61-aaaaaaaaaaaa/verdict.json"
+  printf '#!/bin/bash\necho run >> "%s/calls"\n[[ -e "%s/hold" ]] || exit 0\ntouch land-hold.flag; exit 1\n' "$ROOT" "$ROOT" > "$ROOT/base_1/tools/verdict_one.sh"
+  unset OMA_DEDICATED_WRITER_STORE OMA_ORDER_TICKET; REPO=o/r
+  : > "$ROOT/hold"; ORDER_RETRY=0
+  verdict b61-aaaaaaaaaaaa "$h" 3 link 0 1 success "batch #61" batch > /dev/null
+  (( ORDER_RETRY == 1 )) || echo "13: a held review's row not kept"
+  [[ -e $ROOT/done/landhold.61.$h && ! -e $ROOT/done/pr.61.$h ]] || echo "13: the hold not marked for the census"
+  echo stop > "$ROOT/base/.github/land-audit-stop"; ORDER_RETRY=0
+  verdict b61-aaaaaaaaaaaa "$h" 3 link 0 1 success "batch #61" batch > /dev/null
+  (( ORDER_RETRY == 1 )) && [[ $(wc -l < "$ROOT/calls") == 1 ]] || echo "13: held again only with a worker run, or the row dropped"
+  grep -q "held: land audit stop still on main" "$ROOT/vlog.txt" || echo "13: the hold again not logged"
+  rm -f "$ROOT/base/.github/land-audit-stop" "$ROOT/hold"; ORDER_RETRY=0
+  verdict b61-aaaaaaaaaaaa "$h" 3 link 0 1 success "batch #61" batch > /dev/null
+  (( ORDER_RETRY == 0 )) && [[ -e $ROOT/done/pr.61.$h && ! -e $ROOT/done/landhold.61.$h ]] || echo "13: the verdict did not retire the hold"
+) > "$fx/m13.out" 2>&1
+while IFS= read -r line; do [[ $line == 13:* ]] && fail "$line"; done < "$fx/m13.out"
+
+# 14. The merge API fallback (tools/verdict_one.sh): a checking server's accept is merged through it only while the stop
+# is not on main as read just before the call (land_api_stopped: the contents API at the live main), and its message
+# names it (commit_message for REST, --body for gh pr merge), as tools/git_merge.sh's does
+api=$(awk '/^      LAND_API_MSG=\(\); LAND_PR_MSG=\(\)$/{p=1} p{print} p && /^      fi$/{exit}' "$here/tools/verdict_one.sh")
+[[ -n $api ]] || fail "14: the merge API hunk not found"
+V="$fx/v14"; mkdir -p "$V/artifact" "$V/base/.github" "$V/bin"; cp "$v51" "$V/artifact/verdict.json"
+printf '#!/bin/sh\nprintf "%%s\\trefs/heads/main\\n" "%s"\n' "$C0" > "$V/bin/git"
+cat > "$V/bin/gh" <<GH
+#!/bin/bash
+echo "\$*" >> "$V/gh.calls"
+case \${GHA:-404} in stop) echo file ;; 404) echo "gh: Not Found (HTTP 404)"; exit 1 ;; *) echo "HTTP 502"; exit 1 ;; esac
+GH
+chmod +x "$V/bin/git" "$V/bin/gh"
+arun() { ( cd "$V" && prepath_disarm() { :; }; VERDICT=rejected; PR=51; FPATH=statements/n1.lean; GITHUB_WORKSPACE=$V; REPO=o/r
+           eval "$hunk"; PATH="$V/bin:$PATH"
+           LAND_AUDIT_REMOTE=$C0; eval "$api"; printf '%s\n' "${LAND_API_MSG[@]}" "${LAND_PR_MSG[@]}" ); }
+echo on > "$V/base/.github/land-audit"
+out=$(GHA=404 arun) || fail "14: no stop: held"
+[[ $out == "-f"$'\n'"commit_message=Land-audit: leanfast statements/n1.lean $C0"$'\n'"--body"$'\n'"Land-audit: leanfast statements/n1.lean $C0" ]] || fail "14: the API message: $out"
+grep -q "contents/.github/land-audit-stop?ref=$C0" "$V/gh.calls" 2>/dev/null || fail "14: the stop not read at the live main"
+out=$(GHA=stop arun) && fail "14: merged through the API under the stop"
+[[ -e $V/land-hold.flag && $out == "held: land audit stop"* ]] || fail "14: not held under the stop: $out"
+rm -f "$V/land-hold.flag"
+out=$(GHA=502 arun) && fail "14: an unreadable stop (the switch on) not taken as the stop"
+# (the switch off or absent: as main, no read of its own (the stop in the dispatcher's checkout is honoured, case 10))
+for sw in off absent; do
+  rm -f "$V/land-hold.flag" "$V/gh.calls"; if [[ $sw == off ]]; then echo off > "$V/base/.github/land-audit"; else rm -f "$V/base/.github/land-audit"; fi
+  out=$(GHA=stop arun) || fail "14 $sw: the merge API held with the switch $sw"
+  [[ ! -e $V/gh.calls ]] || fail "14 $sw: the contents API read with the switch $sw"
+done
+grep -q 'merge_method=squash -f sha="$HEAD_SHA" "${LAND_API_MSG\[@\]}"' "$here/tools/verdict_one.sh" || fail "14: the REST merge does not carry the message"
+[[ $(grep -c -- '--squash --match-head-commit "$HEAD_SHA" "${LAND_PR_MSG\[@\]}"' "$here/tools/verdict_one.sh") == 2 ]] || fail "14: gh pr merge does not carry the message"
 
 if (( FAILS == 0 )); then echo "land audit lanes: all checks passed"; else echo "land audit lanes: $FAILS FAILED"; exit 1; fi

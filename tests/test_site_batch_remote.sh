@@ -42,7 +42,7 @@ CASE_SECONDS="1:3 2:15 3:4 4:5 5:22 6:6 7:3 8:2 7b:8 9:2 10:7 11:44 12:12 13:1 1
 24:10 25:2 26:77 27:7 28:10 29:10 30:2 31:2 32:4 33:3 34:2 35:2 36:11 37:43 38:3 39:11 40:12 41:111 42:3 43:4 44:2
 45:51 46:7 47:43 48:2 49:5 50:76 51:9 52:10 53:17 54:9 55:21 56:66 57:2 58:16 59:13 60:8 61:3 62:17 63:15 64:13 65:21
 66:1 67:9 68:12 69:3 71:61 72:6 73:5 74:4 75:2 76:5 77:8 78:3 79:1 80:3 71b:172 71c:71 70:5 81:11 82:6 83:31 84:3
-85:64 86:83 87:3 88:73 89:30 90:80 91:55 92:8 93:10 94:15 95:2 96:12"
+85:64 86:83 87:3 88:73 89:30 90:80 91:55 92:8 93:10 94:15 95:2 96:12 97:2"
 # The case ids, from this file's own guards (a guard that is not `if want <id>; then` at a line's start is no case)
 ALLCASES=" $(awk '/^if want [^;[:space:]]+; then/ { c = $3; sub(/;$/, "", c); printf "%s ", c }' "$0") "
 [[ $ALLCASES =~ [^[:space:]] ]] || { echo "no cases found in $0" >&2; exit 2; }
@@ -2029,6 +2029,32 @@ for sw in off on; do
   if [[ $sw == on ]]; then git --git-dir="$fx/ws/.git" rev-parse -q --verify refs/batch/audit-main > /dev/null || fail "96 on: main not fetched for the stop"
   else ! git --git-dir="$fx/ws/.git" rev-parse -q --verify refs/batch/audit-main > /dev/null || fail "96 off: main fetched for the stop"; fi
 done
+
+fi
+# 97. The switch unreadable (a fresh split job: no main fetched yet, no .github/land-audit in the checkout): off, as on
+# main (no fetch of main of its own); a stop file already in the checkout is honoured all the same (round 2, item 9).
+if want 97; then
+setup
+eval "$(sed -n '/^land_audit_switch() {/,/^}/p' "$here/tools/site_batch.sh")"; declare -F land_audit_switch > /dev/null || fail "97: land_audit_switch not found"
+eval "$(sed -n '/^land_stop_at() {/,/^}/p' "$here/tools/site_batch.sh")"
+blk=$(sed -n '/^if \[\[ \$SPLIT != work && \${SITE_REMOTE_ACCEPT:-check} == land \]\]; then$/,/^fi$/p' "$here/tools/site_batch.sh")
+[[ -n $blk ]] || fail "97: the land-mode stop block not found"
+r97=$(mktemp -d "$fx/r97.XXXX"); git init -q "$r97/ws"
+G=(git -C "$r97/ws"); ROOT="$r97/root"; mkdir -p "$ROOT/.github"
+land_audit_switch && fail "97: an unreadable switch (no main, no checkout file) taken as on"
+echo on > "$ROOT/.github/land-audit"; land_audit_switch || fail "97: the checkout's switch (on) not read"
+echo off > "$ROOT/.github/land-audit"; land_audit_switch && fail "97: the checkout's switch (off) taken as on"
+rm -f "$ROOT/.github/land-audit"
+for stop in 0 1; do
+  rm -f "$ROOT/.github/land-audit-stop"; (( stop )) && echo "stop 1 x y site" > "$ROOT/.github/land-audit-stop"
+  out=$(LAND_STOP_FILE=.github/land-audit-stop; LAND_STOP=0; declare -A LAND_STOP_SEEN=(); LAND_AUDIT_ON=0; ! land_audit_switch || LAND_AUDIT_ON=1
+        SPLIT=land; SITE_REMOTE_ACCEPT=land; nl_src=x; log() { :; }
+        eval "$blk"; echo "$LAND_STOP $SITE_REMOTE_ACCEPT $LAND_AUDIT_ON") || fail "97 stop=$stop: the block failed"
+  if (( stop )); then [[ $out == "1 check 0" ]] || fail "97: the checkout's stop not honoured with the switch unreadable: $out"
+  else [[ $out == "0 land 0" ]] || fail "97: no stop, switch unreadable: not as main: $out"; fi
+done
+! git -C "$r97/ws" rev-parse -q --verify refs/batch/audit-main > /dev/null || fail "97: main fetched for the stop with the switch unreadable"
+rm -rf "$r97"; unset -f land_audit_switch land_stop_at
 
 fi
 case_done

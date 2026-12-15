@@ -37,6 +37,11 @@ on:
         description: "Main commit (full sha) to start from: used only on a first run (no land-audit-state yet), or after the cursor is lost"
         required: false
         default: ""
+      force_start_at:
+        description: "Accept a start_at newer than the last known cursor (the landings between them are never audited)"
+        type: boolean
+        required: false
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -81,21 +86,28 @@ jobs:
           # the state: its branch and its birth tag. The branch there: read. Neither: a first run. The tag without the
           # branch: the state is lost (plan --state-lost: red, alerted; start_at resumes). Any failure stops the run.
           refs=$(timeout -k 10 60 git ls-remote "$url" refs/heads/land-audit-state refs/tags/land-audit-state-born) || { echo "::error::cannot read land-audit-state (ls-remote)"; exit 1; }
-          : > "$T/state-lost"
+          : > "$T/state-lost"; : > "$T/last-cursor"
           if grep -q $'\trefs/heads/land-audit-state$' <<< "$refs"; then
-            timeout -k 10 120 git -C "$T/main.git" fetch -q --no-tags --depth 1 "$url" +refs/heads/land-audit-state:refs/land-audit/state || { echo "::error::cannot fetch land-audit-state"; exit 1; }
+            # (the branch there: --state-present, so a missing or damaged cursor is red, never a new start at main;
+            # the last good cursor of its recent history bounds a start_at: --last-cursor)
+            echo "--state-present" > "$T/state-lost"
+            timeout -k 10 120 git -C "$T/main.git" fetch -q --no-tags --depth 50 "$url" +refs/heads/land-audit-state:refs/land-audit/state || { echo "::error::cannot fetch land-audit-state"; exit 1; }
             for f in cursor queue.jsonl remote.jsonl prs.jsonl log.tsv mismatch.tsv census-seen.json stop-pending.json; do
               git -C "$T/main.git" cat-file -e "refs/land-audit/state:$f" 2>/dev/null && git -C "$T/main.git" show "refs/land-audit/state:$f" > "$T/state/$f"
             done
+            for c in $(git -C "$T/main.git" rev-list refs/land-audit/state); do
+              v=$(git -C "$T/main.git" show "$c:cursor" 2>/dev/null | head -c 41 | tr -d '\n')
+              if [[ $v =~ ^[0-9a-f]{40}$ ]]; then echo "$v" > "$T/last-cursor"; break; fi
+            done
           elif grep -q $'\trefs/tags/land-audit-state-born$' <<< "$refs"; then
-            echo "--state-lost" > "$T/state-lost"; echo "::error title=land audit::the state branch land-audit-state is lost"
+            echo "--state-lost" > "$T/state-lost"; echo "::error title=Land audit::the state branch land-audit-state is lost"
           fi
-          # main's commits (no trees, no blobs), deep enough to reach the cursor (or start_at)
-          cur=$(cat "$T/state/cursor" 2>/dev/null || true)
+          # main's commits (no trees, no blobs), deep enough to reach the cursor (or start_at, or the last cursor)
+          cur=$(cat "$T/state/cursor" 2>/dev/null || true); lastc=$(cat "$T/last-cursor")
           for d in 300 3000 20000; do
             timeout -k 10 300 git -C "$T/main.git" fetch -q --no-tags --filter=tree:0 --depth "$d" "$url" +refs/heads/main:refs/heads/main || { echo "::error::cannot fetch main"; exit 1; }
             ok=1
-            for c in "$cur" "${START_AT:-}"; do
+            for c in "$cur" "$lastc" "${START_AT:-}"; do
               [[ $c =~ ^[0-9a-f]{40}$ ]] || continue
               git -C "$T/main.git" cat-file -e "$c^{commit}" 2>/dev/null || ok=0
             done
@@ -108,17 +120,18 @@ jobs:
         if: steps.mode.outputs.mode != 'off'
         env:
           START_AT: ${{ inputs.start_at }}
+          FORCE: ${{ inputs.force_start_at && '--force-start-at' || '' }}
           MAX: ${{ vars.LAND_AUDIT_MAX || '30' }}
           PER: ${{ vars.LAND_AUDIT_PER_JOB || '5' }}
         run: |
           set -euo pipefail
           T="$RUNNER_TEMP"
           [[ $MAX =~ ^[0-9]{1,3}$ ]] || MAX=30; [[ $PER =~ ^[1-9][0-9]?$ ]] || PER=5
-          shopt -s nullglob; census=("$T"/census/census-*.jsonl); lost=$(cat "$T/state-lost")
+          shopt -s nullglob; census=("$T"/census/census-*.jsonl); lost=$(cat "$T/state-lost"); lastc=$(cat "$T/last-cursor")
           python3 -I tools/land_audit.py plan --repo "$T/main.git" --state "$T/state" --out "$T/plan" \
-            --main "$(git -C "$T/main.git" rev-parse refs/heads/main)" --start-at "$START_AT" \
+            --main "$(git -C "$T/main.git" rev-parse refs/heads/main)" --start-at "$START_AT" --last-cursor "$lastc" ${FORCE:+"$FORCE"} \
             --max-items "$MAX" --per-job "$PER" ${lost:+"$lost"} --census "${census[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
-          if [ -s "$T/plan/FATAL" ]; then echo "::error title=land audit::$(cat "$T/plan/FATAL")"; fi
+          if [ -s "$T/plan/FATAL" ]; then echo "::error title=Land audit::$(cat "$T/plan/FATAL")"; fi
           echo "shards=$(cat "$T/plan/shards.json")" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         if: steps.mode.outputs.mode != 'off'
@@ -338,7 +351,7 @@ jobs:
         run: |
           b=$(cat "$RUNNER_TEMP/plan/backlog" 2>/dev/null || echo 0)
           if [[ $b =~ ^[1-9][0-9]*$ ]]; then timeout 60 gh workflow run land-audit.yml --repo "${{ github.repository }}" --ref main || true; echo "$b files left queued: next run requested"; fi
-      - name: Red while a stop is pending or the scan is stopped
+      - name: Red while a stop is pending, the scan is stopped, every file faulted or the census is incomplete
         if: ${{ !cancelled() }}
         env:
           MODE: ${{ needs.plan.outputs.mode }}
@@ -346,4 +359,6 @@ jobs:
           T="$RUNNER_TEMP"; bad=0
           if [ -s "$T/out/stop-pending.json" ] && [ "$MODE" = on ]; then echo "::error title=Land audit::a stop is pending (not on main yet)"; bad=1; fi
           if [ -s "$T/plan/FATAL" ]; then echo "::error title=Land audit::$(cat "$T/plan/FATAL")"; bad=1; fi
+          if [ -s "$T/out/ALL-FAULT" ]; then echo "::error title=Land audit::every file checked this run faulted (the sandbox or the toolchain is broken)"; bad=1; fi
+          if [ -s "$T/plan/census-problem.txt" ]; then echo "::error title=Land audit::the census could not be read in full: $(head -c 300 "$T/plan/census-problem.txt")"; bad=1; fi
           exit "$bad"

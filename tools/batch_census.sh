@@ -352,13 +352,28 @@ for key, updated in passed.items():
         when, mark = success, "green"
     done[key] = when, mark or "green"
 
+# Held by the land audit's stop (the merger's done/landhold.<pr>.<head>, tools/verdict_one.sh land_audit_hold): a checking
+# server's accept that waits, with its queue row and its file turn, for the stock check. Listed at once (no 6-hour wait,
+# queued or not) until the merger gives the head its verdict, and only while the newest verdict known for the head
+# (verdicts.jsonl) is still the server's accept: the batch checker's new one is a new row, which lands in the turn kept.
+newest = {}
+for line in open(os.path.join(t, "verdicts.jsonl"), encoding="utf-8"):
+    try:
+        d = json.loads(line)
+        k, when = (str(int(d["pr"])), str(d["head"])), int(d.get("t", 0))
+    except Exception:
+        continue
+    if when >= newest.get(k, (-1, False))[0]:
+        newest[k] = when, d.get("checker") == "remote" and d.get("verdict") == "accepted"
 with open(os.path.join(out, "recheck.tsv"), "w") as recovery:
-    if checkpoint:
-        for (pr, head), (when, mark) in done.items():
-            if ((when < time.time() - 6 * 3600 or when > time.time() + 300)
-                    and (pr, head) not in queued and head not in ambiguous
-                    and (mark not in ("", "failed") or f"b{pr}-{head[:12]}.3" in markers) and f"pr.{pr}.{head}" not in markers):
-                recovery.write(f"{pr}\t{head}\t{when}\n")
+    for (pr, head), (when, mark) in done.items():
+        if (checkpoint and (when < time.time() - 6 * 3600 or when > time.time() + 300)
+                and (pr, head) not in queued and head not in ambiguous
+                and (mark not in ("", "failed") or f"b{pr}-{head[:12]}.3" in markers) and f"pr.{pr}.{head}" not in markers):
+            recovery.write(f"{pr}\t{head}\t{when}\n")
+        elif (f"landhold.{pr}.{head}" in markers and f"pr.{pr}.{head}" not in markers
+                and newest.get((pr, head), (0, True))[1]):
+            recovery.write(f"{pr}\t{head}\t{when}\n")
 seen, lines, now = set(), [], time.time()
 for line in open(os.path.join(t, "verdicts.jsonl"), encoding="utf-8"):
     try:

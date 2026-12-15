@@ -16,16 +16,19 @@ Two lanes land a file without the stock check:
           landings of the census's remote accepts (an index of the pull request landings of the last 72 hours, so an
           accept learnt late still finds its landing) queued; the cursor moved to main; at most LAND_AUDIT_MAX items
           (oldest first; an unresolved one only when due again) planned, in shards. A cursor off main resumes at
-          start_at; a lost state branch (its birth tag still there, BORN_TAG) is FATAL unless start_at is given.
+          start_at; a lost state branch (its birth tag still there, BORN_TAG), or one whose cursor is missing or
+          damaged, is FATAL unless start_at is given (on main, and not newer than the last cursor known unless forced).
   audit   (Lean, the CI environment of check-proof.yml; read-only token, no secret) each planned file checked by the
           landing commit's own, unmodified tools/check.sh, at that commit, in bubblewrap (no network, the checkout
           read-only); one result line each, written by this process outside the sandbox. The first stock rejection
           ends the job (exit 3: the matrix stops, fail-fast, and the record job writes the stop at once).
   record  (no Lean) every result classified (a line counts only in its own shard's file, once): accepted (fine),
           rejected (MISMATCH: leanfast accepted, stock rejected), rejected at the landing's prerequisites when one
-          changed since the server's check (prereq-changed: reported, no MISMATCH), a timeout, a kill, a fault or no
-          result (tried once more; still so: kept on the unresolved list, checked again every UNRESOLVED_RETRY_S until
-          the stock check gives its word; a timeout alerts every time, never trips). The first MISMATCH (mode on):
+          changed since the server's check but accepted at the server's own (prereq-changed: alerted, kept unresolved
+          for an operator, no MISMATCH; rejected at both: a MISMATCH), a timeout, a kill, a fault (a tool failure, as
+          check.sh's exits tell it: classify) or no result (alerted with the check's output; tried once more; still so:
+          kept on the unresolved list, never dropped, checked again every UNRESOLVED_RETRY_S until the stock check gives
+          its word; alerted every time, never trips; every file of a run faulting: ALL-FAULT, the run red). The first MISMATCH (mode on):
           stop-pending.json, kept in the state until the workflow has the stop (.github/land-audit-stop on main, one
           commit, stop below) on main, the run red meanwhile; every outcome in log.tsv, each MISMATCH in mismatch.tsv.
 Subcommands: plan, audit, record, stop (the commit of the stop), stop-text, save-state, census-fetch, mode.
@@ -47,12 +50,13 @@ PR_SUBJECT = re.compile(r".* \(#([1-9][0-9]{0,9})\)")
 MARK = re.compile(r"Land-audit: leanfast (\S+)(?: ([0-9a-f]{40}))?")
 OID = re.compile(r"[0-9a-f]{40}")
 BOT_EMAIL = '41898282+github-actions[bot]@users.noreply.github.com'
+WEBFLOW_EMAIL = 'noreply@github.com'   # the committer of a merge-API squash (tools/verdict_one.sh's fallback)
+ERROR_LINE = re.compile(r'(^|:)[0-9]+:[0-9]+: error', re.M)   # a compiler error in check.sh's log (its own scan)
 STOP_FILE = '.github/land-audit-stop'
 KEEP_S = 72 * 3600          # remote accepts and pull request landings kept this long (the census holds 3 hours)
 SCAN_MAX = 20000            # main commits read in one plan at most (the rest: the next run)
 TRIES = 2                   # a timeout, a kill, a fault: tried once more, then reported (unresolved)
-UNRESOLVED_RETRY_S = 6 * 3600   # an unresolved file is checked again this often, until the stock check accepts it
-FAULT_UNRESOLVED_MAX = 4    # an unresolved fault (never a timeout) is dropped after this many more tries
+UNRESOLVED_RETRY_S = 6 * 3600   # an unresolved file (never dropped) is checked again this often, until the stock check gives its word
 CARRY = ('log.tsv', 'mismatch.tsv', 'census-seen.json', 'stop-pending.json')   # kept from run to run as they are
 BORN_TAG = 'refs/tags/land-audit-state-born'   # pushed with the first state: a state branch gone while it is there is lost
 
@@ -154,7 +158,11 @@ def plan(args):
     if not OID.fullmatch(main):
         raise SystemExit('plan: main is not a commit id')
     start_at = args.start_at if args.start_at and OID.fullmatch(args.start_at) else ''
+    if args.start_at and not start_at:
+        raise SystemExit('plan: start_at is not a full commit id')
     carry(state, out)
+    if (state / 'census-problem.txt').is_file():
+        (out / 'census-problem.txt').write_bytes((state / 'census-problem.txt').read_bytes())
 
     def fatal(text, lost=False):
         # (nothing guessed: the state as it was, no plan; the record job alerts and the run is red)
@@ -171,28 +179,51 @@ def plan(args):
         return 0
 
     notes = []
-    if args.state_lost and not start_at:
-        # (the state branch is gone while its birth tag is there: never a silent new start at main, which would skip
-        # every landing since the lost cursor)
-        return fatal(f'the state branch land-audit-state is lost (its tag {BORN_TAG} is there): nothing scanned; '
-                     'run the workflow with start_at (a main commit from before the last audited landing) to resume', True)
     cursor = read_text(state / 'cursor').strip()
     queue = jsonl(state / 'queue.jsonl')
     remote = jsonl(state / 'remote.jsonl')
     prs = jsonl(state / 'prs.jsonl')
+    # The last cursor known: the state's own; else the last good one of the state branch's recent history (the workflow
+    # reads it: --last-cursor). A start_at newer than it would skip the landings between them: refused, unless forced.
+    last = cursor if OID.fullmatch(cursor) else (args.last_cursor if OID.fullmatch(args.last_cursor or '') else '')
+
+    def bad_start(start):
+        if not is_ancestor(args.repo, start, main):
+            return f'start_at {start} is not on main {main}'
+        if last and not args.force_start_at and not is_ancestor(args.repo, start, last):
+            return (f'start_at {start} is not an ancestor of the last known cursor {last}: the landings between them '
+                    'would never be audited; give an older start_at (or force_start_at)')
+        return None
+
     if args.state_lost:
+        # (the state branch is gone while its birth tag is there: never a silent new start at main, which would skip
+        # every landing since the lost cursor)
+        if not start_at:
+            return fatal(f'the state branch land-audit-state is lost (its tag {BORN_TAG} is there): nothing scanned; '
+                         'run the workflow with start_at (a main commit from before the last audited landing) to resume', True)
+        if (why := bad_start(start_at)):
+            return fatal(f'the state branch land-audit-state is lost and {why}: nothing scanned', True)
         notes.append(f'state lost: resumed from start_at {start_at[:12]}')
         cursor = start_at
     elif not OID.fullmatch(cursor):
+        if args.state_present:
+            # (the branch is there, its cursor missing or damaged: nothing guessed, red until an operator gives start_at)
+            if not start_at:
+                return fatal('the state branch land-audit-state is there but its cursor is missing or not a commit: nothing '
+                             'scanned; run the workflow with start_at (a main commit from before the last audited landing)')
+            if (why := bad_start(start_at)):
+                return fatal(f'the cursor of land-audit-state is missing or damaged and {why}: nothing scanned')
+            notes.append(f'the cursor was missing or damaged: resumed from start_at {start_at[:12]}')
+        else:
+            notes.append(f'first run: from {(start_at or main)[:12]}')
         cursor = start_at or main
-        notes.append(f'first run: from {cursor[:12]}')
     elif not is_ancestor(args.repo, cursor, main):
-        if start_at and is_ancestor(args.repo, start_at, main):
+        if start_at and not (why := bad_start(start_at)):
             notes.append(f'the cursor {cursor[:12]} is not on main: resumed from start_at {start_at[:12]}')
             cursor = start_at
         else:
-            return fatal(f'the cursor {cursor} is not on main {main} (rewritten, or not fetched deep enough): nothing '
-                         'scanned; run the workflow with start_at to resume')
+            return fatal(f'the cursor {cursor} is not on main {main} (rewritten, or not fetched deep enough)'
+                         + (f', and {why}' if start_at else '') + ': nothing scanned; run the workflow with start_at to resume')
     elif start_at and start_at != cursor:
         notes.append(f'start_at {start_at[:12]} ignored: the cursor is {cursor[:12]}')
     if not is_ancestor(args.repo, cursor, main):
@@ -215,6 +246,9 @@ def plan(args):
     for k, (t, env) in census_remote(args.census or []).items():
         old_t, old_env = acc.get(k, (0, ''))
         acc[k] = (max(t, old_t), old_env or env)
+    heads = {}
+    for pr, head in acc:
+        heads.setdefault(pr, set()).add(head)
     scanned = commits(args.repo, cursor, main, args.scan_max)
     for sha, parents, email, when, body in scanned:
         subject, _, rest = body.partition('\n')
@@ -227,22 +261,26 @@ def plan(args):
         m = PR_SUBJECT.fullmatch(subject)
         if m and len(parents) in (1, 2):
             row = dict(pr=int(m.group(1)), head=parents[1] if len(parents) == 2 else '', commit=sha, t=when)
-            # (the merger's own landing of a checking server's accept names it: tools/git_merge.sh; the census below
-            # is for the landings that cannot, the dedicated writer's and the merge API's)
-            if email == BOT_EMAIL:
+            # (the merger's own landing of a checking server's accept names it: tools/git_merge.sh, and the dedicated
+            # writer, tools/writer_publish.py, both as the bot; the merge API's squash, tools/verdict_one.sh, has GitHub
+            # as its committer: its line is believed for the file, never for the main it names, which a squash message
+            # written by someone else could forge (the census's, a trusted batch-check run's, is taken instead). The
+            # census below still covers the landings whose line is missing)
+            if email == BOT_EMAIL or (email == WEBFLOW_EMAIL and len(parents) == 1):
                 for line in rest.splitlines():
                     mk = MARK.fullmatch(line.strip())
                     if mk and SUB_RE.fullmatch(mk.group(1)):
+                        env = mk.group(2) or ''
+                        if email != BOT_EMAIL:
+                            accepted = sorted(heads.get(row['pr'], ()))
+                            env = acc[(row['pr'], accepted[0])][1] if accepted else ''
                         enqueue(dict(source='batch-remote', commit=sha, path=None, named=mk.group(1), pr=row['pr'],
-                                     head=row['head'], env=mk.group(2) or '', landed=when))
+                                     head=row['head'], env=env, landed=when))
                         row['queued'] = True
                         break
             prs.append(row)
     # every pull request landing kept matched against every remote accept kept: an accept learnt after its landing
     # was scanned still finds it (a two-parent landing: its head must be the accept's; a one-parent one: its number)
-    heads = {}
-    for pr, head in acc:
-        heads.setdefault(pr, set()).add(head)
     for row in prs:
         hs = heads.get(row['pr'])
         if not hs or row.get('queued'):
@@ -258,7 +296,7 @@ def plan(args):
     remote = [dict(pr=pr, head=head, t=t, env=env) for (pr, head), (t, env) in sorted(acc.items()) if t >= cut]
     new_cursor = scanned[-1][0] if scanned else main
     # the plan: the oldest first, at most max_items, in shards of per_job; an unresolved file waits its turn (not_before)
-    due = [r for r in queue if int(r.get('not_before', 0)) <= now]
+    due = [r for r in queue if int(r.get('not_before', 0)) <= now and not r.get('parked')]
     todo = sorted(due, key=lambda r: (r.get('landed', 0), r['id']))[:max(0, args.max_items)]
     per = max(1, args.per_job)
     shards = []
@@ -308,6 +346,15 @@ def classify(verdict, rc):
         # (check.sh's "timeout: over 30 minutes" and a kill (OOM, a signal) are the runner's as much as the file's)
         if reason.startswith('timeout:') or re.match(r'does not compile \(exit [0-9]+: killed\)', reason):
             return 'timeout'
+        # (tools/check.sh: Lean's own "the file has errors" is its exit 1, "does not compile". Any other exit of
+        # `lake env lean` is named "does not compile (exit N)": 126/127 (lake or lean could not be run), 125 (timeout
+        # itself failed), 2 and the rest (lake's own failures): the checker's, never the file's word. And an exit 1 with
+        # no compiler error in its log (check.sh keeps its last 6,000 characters) is lake failing before Lean ran, or
+        # one that never reached the file: the checker's too. A fault: tried again, alerted, never a trip)
+        if re.match(r'does not compile \(exit [0-9]+\)', reason):
+            return 'fault'
+        if reason == 'does not compile' and isinstance(verdict.get('log'), str) and not ERROR_LINE.search(verdict['log']):
+            return 'fault'
         return 'rejected'
     return 'fault'
 
@@ -387,6 +434,34 @@ def prereq_changed(ws, item, commit, path, wanted):
     return [p for p in wanted if p != path and p not in own and at_env.get(p) != at_landing.get(p)]
 
 
+def run_check(args, ws, work, tag, path, deadline):
+    """One stock check of path as the checkout stands: (exit status, the verdict file's object or None, the last 1,500
+    characters of its output). The output goes to a file of this process's, outside the sandbox."""
+    outdir = work / f'out-{tag}'
+    shutil.rmtree(outdir, ignore_errors=True)
+    outdir.mkdir(parents=True)
+    fw = work / 'fw'
+    prepare_fc(args, ws, fw)
+    limit = int(min(args.check_timeout, max(60, deadline - time.time())))
+    logfile = work / f'check-{tag}.log'
+    with logfile.open('wb') as lf:
+        rc = subprocess.run(['timeout', '-k', '30', str(limit), *sandbox_command(args, ws, outdir, fw, path)],
+                            cwd=ws, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT).returncode
+    try:
+        with logfile.open('rb') as lf:
+            lf.seek(max(0, logfile.stat().st_size - 1500))
+            tail = lf.read().decode('utf-8', errors='replace')
+    except OSError:
+        tail = ''
+    vfile = outdir / 'verdict.json'
+    try:
+        # (written in the sandbox: a regular file only, read with a bound)
+        verdict = json.loads(vfile.read_bytes()[:1 << 20]) if vfile.is_file() and not vfile.is_symlink() else None
+    except (OSError, ValueError):
+        verdict = None
+    return rc, verdict, tail
+
+
 def audit(args):
     """Each planned item of this shard: main at its commit checked out (sparse: tools data statements reductions), the
     file and its lint prerequisites written from that commit, then that commit's tools/check.sh <file> in bubblewrap
@@ -461,31 +536,41 @@ def audit(args):
                     subprocess.run(['git', '--literal-pathspecs', '-C', str(ws), 'restore', '--ignore-skip-worktree-bits',
                                     f'--source={commit}', '--worktree', '--', *present], check=True,
                                    capture_output=True, timeout=300)
-            outdir = work / f'out-{n}'
-            shutil.rmtree(outdir, ignore_errors=True)
-            outdir.mkdir(parents=True)
-            fw = work / 'fw'
-            prepare_fc(args, ws, fw)
-            limit = int(min(args.check_timeout, max(60, deadline - time.time())))
-            rc = subprocess.run(['timeout', '-k', '30', str(limit), *sandbox_command(args, ws, outdir, fw, path)],
-                                cwd=ws, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL).returncode
-            vfile = outdir / 'verdict.json'
-            try:
-                # (written in the sandbox: a regular file only, read with a bound)
-                verdict = json.loads(vfile.read_bytes()[:1 << 20]) if vfile.is_file() and not vfile.is_symlink() else None
-            except (OSError, ValueError):
-                verdict = None
+            rc, verdict, tail = run_check(args, ws, work, n, path, deadline)
             cls = classify(verdict, rc)
             out.update(rc=rc, verdict=verdict.get('verdict') if isinstance(verdict, dict) else None,
                        reason=str(verdict.get('reason') or '')[:300] if isinstance(verdict, dict) else 'no verdict')
+            if cls != 'accepted':
+                out['tail'] = tail   # (what the check printed: said with the alert of a fault or a timeout)
             if cls == 'rejected':
                 changed = prereq_changed(ws, item, commit, path, wanted)
                 if changed:
-                    # (checked at the landing's own prerequisites, as it is on main, and rejected there; the server
-                    # saw others: a prerequisite changed between its check and the landing, not its mistake)
-                    cls = 'prereq-changed'
-                    out['reason'] = f"prerequisite changed since the checking server's check ({', '.join(changed)[:200]}): {out['reason']}"
+                    # (rejected at the landing's own prerequisites, as it is on main; the server saw others: checked
+                    # again at those it saw (item env). Rejected there too: a MISMATCH all the same. Accepted there: a
+                    # prerequisite changed between its check and the landing ("prereq-changed": unresolved, alerted))
+                    env = item['env']
+                    at_env = blobs_at(ws, env, changed)
+                    for p in changed:
+                        if p not in at_env:
+                            (ws / p).unlink(missing_ok=True)
+                    back = [p for p in changed if p in at_env]
+                    written += [p for p in back if not (ws / p).exists()]
+                    if back:
+                        subprocess.run(['git', '--literal-pathspecs', '-C', str(ws), 'restore', '--ignore-skip-worktree-bits',
+                                        f'--source={env}', '--worktree', '--', *back], check=True,
+                                       capture_output=True, timeout=300)
+                    rc2, verdict2, tail2 = run_check(args, ws, work, f'{n}-env', path, deadline)
+                    cls2 = classify(verdict2, rc2)
+                    what = f"at the checking server's prerequisites ({env[:12]}; changed: {', '.join(changed)[:200]})"
+                    if cls2 == 'rejected':
+                        out['reason'] = f"rejected at the landing's prerequisites and {what}: {out['reason']}"
+                    elif cls2 == 'accepted':
+                        cls = 'prereq-changed'
+                        out['reason'] = f"rejected at the landing's prerequisites, accepted {what}: {out['reason']}"
+                    else:
+                        cls = cls2
+                        out.update(rc=rc2, tail=tail2, reason=f"rejected at the landing's prerequisites; {cls2} {what}: "
+                                   + (str(verdict2.get('reason') or '')[:200] if isinstance(verdict2, dict) else 'no verdict'))
             out['cls'] = cls
             if cls == 'rejected':
                 tripped = True
@@ -542,7 +627,7 @@ def record(args):
     planned = {r['id']: r for r in jsonl(args.plan)}
     results = read_results(args.results, planned)
     tripped = any(r.get('cls') == 'rejected' for r in results.values())
-    log, mismatches, unresolved, alerts, keep = [], [], [], [], []
+    log, mismatches, unresolved, alerts, keep, checked = [], [], [], [], [], []
     for item in queue:
         if item['id'] not in planned:
             keep.append(item)
@@ -555,7 +640,8 @@ def record(args):
         cls = r.get('cls')
         path = r.get('path') or item.get('path') or item.get('named') or ''
         row = dict(t=now, cls=cls, source=item['source'], commit=item['commit'], path=path, pr=item.get('pr'),
-                   leanfast='accepted', stock=r.get('verdict') or '', reason=r.get('reason', ''), run=args.run_url)
+                   leanfast='accepted', stock=r.get('verdict') or '', reason=r.get('reason', ''), run=args.run_url,
+                   tail=str(r.get('tail') or '')[-1500:])
         if cls == 'notrun':
             keep.append(item)
             continue
@@ -564,25 +650,35 @@ def record(args):
         elif cls == 'rejected':
             row['cls'] = 'MISMATCH'
             mismatches.append(row)
-        elif cls in ('skip', 'prereq-changed'):
+        elif cls == 'skip':
             pass
+        elif cls == 'prereq-changed':
+            # (rejected at the landing's prerequisites, accepted at those the checking server checked it with: kept on
+            # the unresolved list for an operator, alerted, never planned again and never a stop)
+            row['cls'] = 'unresolved-prereq-changed'
+            item.update(unresolved=cls, parked=True)
+            keep.append(item)
+            unresolved.append(row)
+            alerts.append(row)
         else:
+            if cls == 'fault':
+                checked.append(row)
             item['tries'] = item.get('tries', 0) + 1
             if item['tries'] < TRIES:
                 row['cls'] = f'retry-{cls}'
                 keep.append(item)
-            elif cls == 'fault' and item['tries'] >= TRIES + FAULT_UNRESOLVED_MAX:
-                row['cls'] = 'abandoned-fault'
-                unresolved.append(row)
+                if cls == 'fault':
+                    alerts.append(row)
             else:
                 # (kept, on the unresolved list, and checked again every UNRESOLVED_RETRY_S until the stock check
-                # gives its word: a timeout never trips, and is said every time)
+                # gives its word: never dropped; a timeout never trips; said every time)
                 row['cls'] = f'unresolved-{cls}'
                 item.update(unresolved=cls, not_before=now + UNRESOLVED_RETRY_S)
                 keep.append(item)
                 unresolved.append(row)
-                if cls == 'timeout':
-                    alerts.append(row)
+                alerts.append(row)
+        if cls in ('accepted', 'rejected', 'timeout', 'prereq-changed'):
+            checked.append(row)
         log.append(row)
     for name in ('cursor', 'remote.jsonl', 'prs.jsonl'):
         if (state / name).exists():
@@ -605,11 +701,29 @@ def record(args):
             (out / 'stop-pending.json').write_text(json.dumps(mismatches[0], sort_keys=True) + '\n')
     al = []
     for r in alerts:
-        al.append(f"- stock check.sh timed out again on `{r['path']}` at {r['commit']} ({r['source']}"
-                  f"{', #' + str(r['pr']) if r['pr'] else ''}), which leanfast accepted: {r['reason'][:200]}. "
-                  f'Not a stop; kept on the unresolved list and checked again in {UNRESOLVED_RETRY_S // 3600} h.')
+        what = {'unresolved-timeout': 'stock check.sh timed out again',
+                'unresolved-fault': 'the stock check could not give its word again (a fault)',
+                'retry-fault': 'the stock check could not give its word (a fault; tried again next run)',
+                'unresolved-prereq-changed': 'rejected at its landing\'s prerequisites, accepted at those the checking '
+                                             'server checked it with (a prerequisite changed since)'}[r['cls']]
+        after = ('Kept on the unresolved list for an operator; not a stop.' if r['cls'] == 'unresolved-prereq-changed' else
+                 'Not a stop; tried again next run.' if r['cls'] == 'retry-fault' else
+                 f'Not a stop; kept on the unresolved list and checked again in {UNRESOLVED_RETRY_S // 3600} h.')
+        tail = ' '.join(r.get('tail', '').split())[-300:]
+        al.append(f"- {what} on `{r['path']}` at {r['commit']} ({r['source']}{', #' + str(r['pr']) if r['pr'] else ''}), "
+                  f"which leanfast accepted: {r['reason'][:200]}{' (output: ' + tail + ')' if tail else ''}. {after}")
+    # (every file this run checked faulted: the sandbox or the environment is broken, not the files: red, alerted)
+    all_fault = bool(checked) and all(r['cls'] in ('retry-fault', 'unresolved-fault') for r in checked)
+    if all_fault:
+        (out / 'ALL-FAULT').write_text(f'{len(checked)}\n')
+        al.insert(0, f'- **every file this run checked ({len(checked)}) faulted**: the audit environment (bubblewrap, '
+                     'the toolchain, the cache) is likely broken; nothing is being audited. The run is red.')
+    problem = read_text(state / 'census-problem.txt').strip()
+    if problem:
+        al.append('- **the census of the batch checker could not be read in full** ([batch] remote accepts it holds '
+                  'are not matched yet; the run is red): ' + ' '.join(problem.split())[:600])
     if al:
-        (out / 'alerts.md').write_text('**Land audit: unresolved stock timeouts**\n\n' + '\n'.join(al) + '\n')
+        (out / 'alerts.md').write_text('**Land audit: needs attention**\n\n' + '\n'.join(al) + '\n')
     counts = {}
     for r in log:
         counts[r['cls']] = counts.get(r['cls'], 0) + 1
@@ -750,38 +864,69 @@ def save_state(args):
 
 # ---- the census (plan) ----------------------------------------------------------------------------------------------
 def census_fetch(args):
-    """The batch checker's census artifacts (bcensus) not read yet, oldest first, at most args.max, each one only from
-    a run of .github/workflows/batch-check.yml on main of this repository started by a schedule, a dispatch or a push
-    (as tools/batch_verdicts.sh). Their verdicts.jsonl go to args.out/census-<id>.jsonl; the ids read (and those found
-    untrusted) are kept in state/census-seen.json for 8 days. A first run reads the newest only. An artifact that
-    cannot be read stops the reading (tried again next run, in order); after 3 runs it is passed over, said."""
+    """The batch checker's census artifacts (bcensus) not read yet, oldest first, at most args.max a run (the rest: the
+    next run), each one only from a run of .github/workflows/batch-check.yml on main of this repository started by a
+    schedule, a dispatch or a push (as tools/batch_verdicts.sh): every artifact's run is checked before it is read, a
+    first run included (which reads them all, in turns of args.max). Their verdicts.jsonl go to args.out/census-<id>.jsonl;
+    the ids read (and those found untrusted) are kept in state/census-seen.json for 8 days. A listing, a run read or a
+    download that fails is tried again (args.tries times, with pauses); still failing, the artifact stays unread (tried
+    again next run, never passed over) and state/census-problem.txt says so: the run is red and alerted (record). An
+    artifact that expires before it could be read is said the same way, once."""
     state, out = Path(args.state), Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     now = int(args.now or time.time())
+    problems = []
     try:
         seen = json.loads(read_text(state / 'census-seen.json', '{}'))
         assert isinstance(seen, dict)
     except (ValueError, AssertionError):
         seen = {}
-    first = not (state / 'census-seen.json').exists()
     gh = args.gh.split()
-    jq = ('.artifacts[] | select(.expired | not) | [.id, .created_at, .workflow_run.id, .workflow_run.head_branch] | @tsv')
-    r = subprocess.run([*gh, 'api', '--paginate', f'repos/{args.repo_name}/actions/artifacts?name=bcensus&per_page=100',
-                        '--jq', jq], capture_output=True, text=True, timeout=300)
-    if r.returncode:
-        print('::warning::the census artifacts could not be listed: [batch] remote accepts learnt next run')
+    pause = float(os.environ.get('LAND_AUDIT_CENSUS_SLEEP', '1'))
+
+    def call(cmd, timeout, text=True):
+        r = None
+        for k in range(max(1, args.tries)):
+            try:
+                r = subprocess.run([*gh, *cmd], capture_output=True, text=text, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                r = None
+            if r is not None and r.returncode == 0:
+                return r
+            if k + 1 < args.tries:
+                time.sleep(min(60, 5 * 2 ** k) * pause)
+        return r
+
+    def finish(read=0, left=0):
+        kept = {k: v for k, v in seen.items() if isinstance(v, dict) and int(v.get('t', 0)) >= now - 8 * 86400}
+        # (taken by plan into the new state only when it read these files: a FATAL plan keeps the old one)
+        (state / 'census-seen.next.json').write_text(json.dumps(kept, sort_keys=True) + '\n')
+        if problems:
+            (state / 'census-problem.txt').write_text('\n'.join(problems) + '\n')
+            for p in problems:
+                print(f'::error title=Land audit census::{p}')
+        print(f'census: {read} artifacts read, {left} left for the next run')
         return 0
+
+    jq = ('.artifacts[] | select(.expired | not) | [.id, .created_at, .workflow_run.id, .workflow_run.head_branch] | @tsv')
+    r = call(['api', '--paginate', f'repos/{args.repo_name}/actions/artifacts?name=bcensus&per_page=100', '--jq', jq], 300)
+    if r is None or r.returncode:
+        problems.append(f'the census artifacts could not be listed ({args.tries} tries): none read this run')
+        return finish()
     arts = []
     for line in r.stdout.splitlines():
         f = line.split('\t')
         if len(f) == 4 and f[0].isdigit() and f[2].isdigit():
             arts.append((f[1], int(f[0]), int(f[2]), f[3]))
     arts.sort()
+    listed = {str(a[1]) for a in arts}
+    for key in [k for k in seen if k.startswith('fail-')]:
+        if key[5:] not in listed:
+            problems.append(f'census {key[5:]} expired before it could be read ({seen[key].get("n")} runs failed): the '
+                            '[batch] remote accepts it held may never be matched to their landings')
+            seen[f'lost-{key[5:]}'] = dict(t=now)
+            seen.pop(key)
     todo = [a for a in arts if str(a[1]) not in seen]
-    if first and todo:
-        for a in todo[:-1]:
-            seen[str(a[1])] = dict(t=now, skip='first run')
-        todo = todo[-1:]
     trusted = {}
     read = 0
     for created, aid, rid, branch in todo[:max(0, args.max)]:
@@ -789,47 +934,37 @@ def census_fetch(args):
             seen[str(aid)] = dict(t=now, skip='not main')
             continue
         if rid not in trusted:
-            q = subprocess.run([*gh, 'api', f'repos/{args.repo_name}/actions/runs/{rid}', '--jq',
-                                'select(.path == ".github/workflows/batch-check.yml" and .head_branch == "main" and '
-                                '(.event == "schedule" or .event == "workflow_dispatch" or .event == "push") and '
-                                f'.repository.full_name == "{args.repo_name}" and '
-                                '.repository.full_name == .head_repository.full_name) | .id'],
-                               capture_output=True, text=True, timeout=120)
-            if q.returncode:
-                print(f'census {aid}: its run could not be read: next run')
-                break
+            q = call(['api', f'repos/{args.repo_name}/actions/runs/{rid}', '--jq',
+                      'select(.path == ".github/workflows/batch-check.yml" and .head_branch == "main" and '
+                      '(.event == "schedule" or .event == "workflow_dispatch" or .event == "push") and '
+                      f'.repository.full_name == "{args.repo_name}" and '
+                      '.repository.full_name == .head_repository.full_name) | .id'], 120)
+            if q is None or q.returncode:
+                problems.append(f'census {aid}: its run {rid} could not be read ({args.tries} tries): not read, tried again next run')
+                continue
             trusted[rid] = q.stdout.strip() == str(rid)
         if not trusted[rid]:
             seen[str(aid)] = dict(t=now, skip='untrusted run')
             print(f'census {aid}: not from a trusted batch-check run on main: ignored')
             continue
-        z = subprocess.run([*gh, 'api', f'repos/{args.repo_name}/actions/artifacts/{aid}/zip'], capture_output=True,
-                           timeout=300)
-        try:
-            if z.returncode:
-                raise ValueError('download failed')
-            with zipfile.ZipFile(io.BytesIO(z.stdout)) as zf:
-                data = zf.read('verdicts.jsonl')
-        except (ValueError, KeyError, zipfile.BadZipFile) as error:
+        data, error = None, 'download failed'
+        z = call(['api', f'repos/{args.repo_name}/actions/artifacts/{aid}/zip'], 300, text=False)
+        if z is not None and z.returncode == 0:
+            try:
+                with zipfile.ZipFile(io.BytesIO(z.stdout)) as zf:
+                    data = zf.read('verdicts.jsonl')
+            except (ValueError, KeyError, zipfile.BadZipFile) as e:
+                error = str(e)
+        if data is None:
             fails = int(seen.get(f'fail-{aid}', {}).get('n', 0)) + 1
-            if fails >= 3:
-                seen[str(aid)] = dict(t=now, skip=f'unreadable: {error}')
-                seen.pop(f'fail-{aid}', None)
-                print(f'::warning::census {aid} could not be read 3 times: passed over')
-                continue
             seen[f'fail-{aid}'] = dict(t=now, n=fails)
-            print(f'census {aid}: could not be read ({error}): next run')
-            break
+            problems.append(f'census {aid} could not be read ({error}; {args.tries} tries, {fails} runs): tried again next run')
+            continue
         (out / f'census-{aid}.jsonl').write_bytes(data)
         seen[str(aid)] = dict(t=now)
         seen.pop(f'fail-{aid}', None)
         read += 1
-    seen = {k: v for k, v in seen.items() if isinstance(v, dict) and int(v.get('t', 0)) >= now - 8 * 86400}
-    # (taken by plan into the new state only when it read these files: a FATAL plan keeps the old one)
-    (state / 'census-seen.next.json').write_text(json.dumps(seen, sort_keys=True) + '\n')
-    left = len([a for a in arts if str(a[1]) not in seen])
-    print(f'census: {read} artifacts read, {left} left for the next run')
-    return 0
+    return finish(read, len([a for a in arts if str(a[1]) not in seen]))
 
 
 def main(argv):
@@ -844,6 +979,9 @@ def main(argv):
     p.add_argument('--census', nargs='*', default=[])
     p.add_argument('--state-lost', action='store_true')
     p.add_argument('--start-at', default='')
+    p.add_argument('--state-present', action='store_true')
+    p.add_argument('--last-cursor', default='')
+    p.add_argument('--force-start-at', action='store_true')
     p.add_argument('--max-items', type=int, default=12)
     p.add_argument('--per-job', type=int, default=4)
     p.add_argument('--now', type=int, default=0)
@@ -889,6 +1027,7 @@ def main(argv):
     c.add_argument('--out', required=True)
     c.add_argument('--gh', default='gh')
     c.add_argument('--max', type=int, default=48)
+    c.add_argument('--tries', type=int, default=3)
     c.add_argument('--now', type=int, default=0)
     args = ap.parse_args(argv)
     if args.cmd == 'plan':

@@ -37,6 +37,13 @@ def sh(*args, cwd=None, env=None, data=None, ok=True):
     return r
 
 
+def read(path):
+    try:
+        return Path(path).read_text()
+    except OSError:
+        return ''
+
+
 def run_tool(*args, env=None):
     return subprocess.run([sys.executable, '-I', str(TOOL), *args], capture_output=True, text=True, timeout=600,
                           env=env or os.environ.copy())
@@ -85,7 +92,8 @@ f=$1; out=$2; echo "$f ${OMA_CHECK_GIT_SOURCE:-} $PWD" >> "$CHECK_LOG"
 [ -f "$f" ] || { echo '{"verdict":"fault","reason":"no file"}' > "$out"; exit 2; }
 case "$f" in proofs/*) s=statements/$(basename "$f"); [ -f "$s" ] || { echo '{"verdict":"rejected","reason":"lint: no statement"}' > "$out"; exit 1; } ;; esac
 if grep -q SLOW "$f"; then sleep 30; fi
-if grep -q NOVERDICT "$f"; then exit 2; fi
+if grep -q NOVERDICT "$f"; then echo "sandbox: boom" >&2; exit 2; fi
+if grep -q NEEDORIG "$f"; then s=statements/$(basename "$f"); grep -q changed "$s" && { echo '{"verdict":"rejected","reason":"does not compile"}' > "$out"; exit 1; }; fi
 if grep -q TIMEOUT "$f"; then echo '{"verdict":"rejected","reason":"timeout: over 30 minutes"}' > "$out"; exit 1; fi
 if grep -q REJECT "$f"; then echo '{"verdict":"rejected","reason":"does not compile"}' > "$out"; exit 1; fi
 echo '{"verdict":"accepted","reason":"kernel accepted"}' > "$out"
@@ -445,8 +453,9 @@ elif url.endswith('/zip'):
     stc1, cso3 = fx / 'stc1', fx / 'cso3'
     stc1.mkdir()
     run_tool('census-fetch', '--repo-name', 'o/r', '--state', str(stc1), '--out', str(cso3), '--gh', str(ghd / 'gh'), '--now', '100000')
-    check(sorted(f.name for f in cso3.iterdir()) == [] and 'census-seen.next.json' in os.listdir(stc1),
-          'census: a first run reads the newest only (here a fork\'s: none)')
+    # (round 2: a first run reads every trusted artifact too, each one's run checked before it is chosen)
+    check(sorted(f.name for f in cso3.iterdir()) == ['census-1.jsonl', 'census-4.jsonl'] and 'census-seen.next.json' in os.listdir(stc1),
+          f'census: a first run reads every trusted artifact: {sorted(f.name for f in cso3.iterdir())}')
 
     # (5) results: a line is believed only in its own shard's file; two lines for one file are a fault; any other file
     # name is ignored
@@ -493,10 +502,11 @@ elif url.endswith('/zip'):
           and la.classify({'verdict': 'rejected', 'reason': 'does not compile'}, 126) == 'fault'
           and la.classify({'verdict': 'accepted'}, 1) == 'fault'
           and la.classify({'verdict': 'rejected', 'reason': 'does not compile'}, 1) == 'rejected', 'classify: exits')
-    land({'statements/q1.lean': 'q1\n', 'statements/q2.lean': 'q2\n'}, 'statements q (test)', env=base_env)
+    land({'statements/q0.lean': 'q0\n', 'statements/q1.lean': 'q1\n', 'statements/q2.lean': 'q2\n'}, 'statements q (test)', env=base_env)
     eq = sh('git', 'rev-parse', 'HEAD', cwd=seed).stdout.strip()
-    land({'statements/q1.lean': 'q1 changed\n'}, 'statements q1 changed (test)', env=base_env)
-    hq1, hq2 = head_commit('hq1'), head_commit('hq2')
+    land({'statements/q0.lean': 'q0 changed\n', 'statements/q1.lean': 'q1 changed\n'}, 'statements q0 q1 changed (test)', env=base_env)
+    hq0, hq1, hq2 = head_commit('hq0'), head_commit('hq1'), head_commit('hq2')
+    cq0 = land({'proofs/q0.lean': 'NEEDORIG\n'}, f'proofs/q0.lean (#20)\n\nLand-audit: leanfast proofs/q0.lean {eq}', second=hq0)
     cq1 = land({'proofs/q1.lean': 'REJECT\n'}, f'proofs/q1.lean (#21)\n\nLand-audit: leanfast proofs/q1.lean {eq}', second=hq1)
     cq2 = land({'proofs/q2.lean': 'REJECT\n'}, f'proofs/q2.lean (#22)\n\nLand-audit: leanfast proofs/q2.lean {eq}', second=hq2)
     pc_src = (seed / 'tools/proof_checkout.py').read_text()
@@ -517,10 +527,31 @@ elif url.endswith('/zip'):
                  str(fx / f"r7-{x['shard']}.jsonl"), '--work', str(fx / 'work'), '--bwrap', str(bwrap), env=env)
         for y in la.jsonl(fx / f"r7-{x['shard']}.jsonl"):
             res7[y['commit']] = y
-    check(res7.get(cq1, {}).get('cls') == 'prereq-changed', f'audit: a prerequisite changed since the check: {res7.get(cq1)}')
+    # (round 2: rejected at the landing's prerequisites, then checked again at the server's (env_commit): accepted
+    # there, "prereq-changed" (alerted, unresolved); rejected there too, a real MISMATCH)
+    check(res7.get(cq0, {}).get('cls') == 'prereq-changed', f'audit: a prerequisite changed since the check: {res7.get(cq0)}')
+    check(res7.get(cq1, {}).get('cls') == 'rejected' and 'changed: statements/q1.lean' in res7.get(cq1, {}).get('reason', ''),
+          f'audit: a prerequisite changed, rejected at the server\'s too: a MISMATCH: {res7.get(cq1)}')
     check(res7.get(cq2, {}).get('cls') == 'rejected', f'audit: the same, its prerequisite unchanged: {res7.get(cq2)}')
     check(res7.get(cq3, {}).get('cls') == 'fault' and 'prerequisites could not be listed' in res7.get(cq3, {}).get('reason', ''),
           f'audit: a failed prerequisite lookup: {res7.get(cq3)}')
+
+    st7r, o7r = fx / 'st7r', fx / 'o7r'
+    st7r.mkdir()
+    i7 = next(x for x in la.jsonl(p7 / 'plan.jsonl') if x['commit'] == cq0)
+    la.write_jsonl(st7r / 'queue.jsonl', [{k: v for k, v in i7.items() if k != 'shard'}])
+    la.write_jsonl(st7r / 'plan.jsonl', [i7])
+    (fx / 'r7rd').mkdir()
+    la.write_jsonl(fx / 'r7rd' / f"results-{i7['shard']}.jsonl", [dict(res7.get(cq0, {}), id=i7['id'])])
+    run_tool('record', '--state', str(st7r), '--plan', str(st7r / 'plan.jsonl'), '--out', str(o7r), '--now', '9100',
+             str(fx / 'r7rd' / f"results-{i7['shard']}.jsonl"))
+    q7r = la.jsonl(o7r / 'queue.jsonl')
+    check(not (o7r / 'mismatch.json').exists() and [x.get('unresolved') for x in q7r] == ['prereq-changed']
+          and 'prerequisites' in read(o7r / 'alerts.md'), f'record: prereq-changed alerted and kept unresolved: {q7r}')
+    p7r = fx / 'p7r'
+    run_tool('plan', '--repo', str(mirror), '--state', str(o7r), '--out', str(p7r), '--main',
+             sh('git', 'rev-parse', 'HEAD', cwd=seed).stdout.strip(), '--now', '999999999')
+    check(not any(x['commit'] == cq0 for x in la.jsonl(p7r / 'plan.jsonl')), 'plan: a prereq-changed file is left to an operator')
 
     # (8) a MISMATCH ends its job at once (exit 3, above) and the matrix stops (fail-fast); the files of the jobs that
     # were cancelled cost no try
@@ -548,6 +579,130 @@ elif url.endswith('/zip'):
     check((o10 / 'log.tsv').read_text().count('ok-resolved') == 2 and la.jsonl(o10 / 'unresolved.jsonl') == [],
           'record: an unresolved file accepted leaves the list')
 
+    # ==== round 2 ====================================================================================================
+    # (a) check.sh's exits read closely: "does not compile (exit N)" (not a kill) is a tool failure; "does not compile"
+    # with no compiler error in its log is too; with one, the file's own rejection
+    check(la.classify({'verdict': 'rejected', 'reason': 'does not compile (exit 3)'}, 1) == 'fault'
+          and la.classify({'verdict': 'rejected', 'reason': 'does not compile (exit 127)'}, 1) == 'fault'
+          and la.classify({'verdict': 'rejected', 'reason': 'does not compile (exit 137: killed)'}, 1) == 'timeout'
+          and la.classify({'verdict': 'rejected', 'reason': 'does not compile', 'log': 'error: lake: unknown package'}, 1) == 'fault'
+          and la.classify({'verdict': 'rejected', 'reason': 'does not compile', 'log': 'S.lean:3:4: error: type mismatch'}, 1) == 'rejected'
+          and la.classify({'verdict': 'rejected', 'reason': 'compiler reported errors', 'log': 'x'}, 1) == 'rejected',
+          'classify: tool failures are faults')
+    # (b) a fault keeps the tail of the check's output, and alerts with it
+    check('sandbox: boom' in res.get((c6, 'statements/s9.lean'), {}).get('tail', ''), f"audit: the fault's output kept: {res.get((c6, 'statements/s9.lean'))}")
+    check('sandbox: boom' in read(o1 / 'alerts.md') and 'retry-fault' in (o1 / 'log.tsv').read_text(),
+          f"record: a fault alerted with its output: {read(o1 / 'alerts.md')[:400]}")
+    # (c) every file a run checked faulted: ALL-FAULT (the workflow turns the run red), alerted; one good check: not
+    st9, o9, o9b = fx / 'st9', fx / 'o9', fx / 'o9b'
+    st9.mkdir()
+    la.write_jsonl(st9 / 'queue.jsonl', [ia, ib])
+    la.write_jsonl(st9 / 'plan.jsonl', [dict(ia, shard=0), dict(ib, shard=0)])
+    (fx / 'r9').mkdir()
+    la.write_jsonl(fx / 'r9' / 'results-0.jsonl', [dict(id=ia['id'], cls='fault', reason='bwrap: x', tail='no ns'),
+                                                   dict(id=ib['id'], cls='fault', reason='bwrap: x')])
+    run_tool('record', '--state', str(st9), '--plan', str(st9 / 'plan.jsonl'), '--out', str(o9), '--now', '1', str(fx / 'r9' / 'results-0.jsonl'))
+    check((o9 / 'ALL-FAULT').exists() and 'every file this run checked (2) faulted' in read(o9 / 'alerts.md'),
+          f"record: every file faulted: red and alerted: {read(o9 / 'alerts.md')[:300]}")
+    la.write_jsonl(fx / 'r9' / 'results-0.jsonl', [dict(id=ia['id'], cls='fault', reason='x'), dict(id=ib['id'], cls='accepted')])
+    run_tool('record', '--state', str(st9), '--plan', str(st9 / 'plan.jsonl'), '--out', str(o9b), '--now', '1', str(fx / 'r9' / 'results-0.jsonl'))
+    check(not (o9b / 'ALL-FAULT').exists(), 'record: one file checked: not all-fault')
+    # (d) a fault is never dropped: past its tries it stays on the unresolved list, checked again, alerted every time
+    st10, o10b = fx / 'st10', fx / 'o10b'
+    st10.mkdir()
+    old = dict(ia, tries=10)
+    la.write_jsonl(st10 / 'queue.jsonl', [old])
+    la.write_jsonl(st10 / 'plan.jsonl', [dict(old, shard=0)])
+    la.write_jsonl(fx / 'r9' / 'results-0.jsonl', [dict(id=ia['id'], cls='fault', reason='x')])
+    run_tool('record', '--state', str(st10), '--plan', str(st10 / 'plan.jsonl'), '--out', str(o10b), '--now', '1', str(fx / 'r9' / 'results-0.jsonl'))
+    q10 = la.jsonl(o10b / 'queue.jsonl')
+    check([x.get('unresolved') for x in q10] == ['fault'] and 'could not give its word again' in read(o10b / 'alerts.md'),
+          f'record: a fault past its tries kept and alerted: {q10}')
+    # (e) a damaged state: the branch there, its cursor missing or not a commit: FATAL (not LOST), never a new start at
+    # main; start_at must be on main and not newer than the last cursor known (unless forced)
+    for k, bad in enumerate((None, 'garbage\n', hx + '\n')):
+        stb, pb = fx / f'stb{k}', fx / f'pb{k}'
+        stb.mkdir()
+        if bad is not None:
+            (stb / 'cursor').write_text(bad)
+        r = run_tool('plan', '--repo', str(mirror), '--state', str(stb), '--out', str(pb), '--main', main1, '--state-present', '--now', '2000')
+        check(r.returncode == 0 and (pb / 'FATAL').exists() and not (pb / 'LOST').exists() and la.jsonl(pb / 'plan.jsonl') == [],
+              f'plan: a damaged cursor ({bad!r}) is FATAL: {r.stdout} {r.stderr[-300:]}')
+    stg, pg1, pg2, pg3, pg4 = fx / 'stg', fx / 'pg1', fx / 'pg2', fx / 'pg3', fx / 'pg4'
+    stg.mkdir()
+    (stg / 'cursor').write_text('garbage\n')
+    run_tool('plan', '--repo', str(mirror), '--state', str(stg), '--out', str(pg1), '--main', main1, '--state-present',
+             '--last-cursor', c1, '--start-at', c0, '--now', '2000')
+    check(not (pg1 / 'FATAL').exists() and read(pg1 / 'cursor').strip() == main1, 'plan: a damaged cursor resumes at an older start_at')
+    run_tool('plan', '--repo', str(mirror), '--state', str(stg), '--out', str(pg2), '--main', main1, '--state-present',
+             '--last-cursor', c1, '--start-at', c3, '--now', '2000')
+    check((pg2 / 'FATAL').exists() and 'last known cursor' in read(pg2 / 'FATAL'), f"plan: a start_at newer than the last cursor: {read(pg2 / 'FATAL')}")
+    run_tool('plan', '--repo', str(mirror), '--state', str(stg), '--out', str(pg3), '--main', main1, '--state-present',
+             '--last-cursor', c1, '--start-at', c3, '--force-start-at', '--now', '2000')
+    check(read(pg3 / 'cursor').strip() == main1 and not (pg3 / 'FATAL').exists(), 'plan: a newer start_at, forced')
+    run_tool('plan', '--repo', str(mirror), '--state', str(stg), '--out', str(pg4), '--main', main1, '--state-present',
+             '--start-at', hx, '--force-start-at', '--now', '2000')
+    check((pg4 / 'FATAL').exists() and 'not on main' in read(pg4 / 'FATAL'), 'plan: a start_at off main, even forced')
+    pg5 = fx / 'pg5'
+    run_tool('plan', '--repo', str(mirror), '--state', str(st6), '--out', str(pg5), '--main', main1, '--state-lost',
+             '--last-cursor', c1, '--start-at', c3, '--now', '2000')
+    check((pg5 / 'FATAL').exists() and (pg5 / 'LOST').exists(), 'plan: a lost state, start_at newer than the last cursor')
+    # (f) the census: a download that fails is tried again; one that keeps failing is never passed over (not marked
+    # read; census-problem.txt, the run red and alerted); a listing that fails is a problem too
+    ghd2 = fx / 'gh2'
+    shutil.copytree(ghd, ghd2)
+    g2 = (ghd2 / 'gh').read_text()
+    g2 = g2.replace("elif url.endswith('/zip'):\n    aid = url.split('/')[-2]\n",
+        "elif url.endswith('/zip'):\n    aid = url.split('/')[-2]\n"
+        "    if aid in open(os.path.join(d, 'broken')).read().split():\n        sys.exit(1)\n"
+        "    fl = os.path.join(d, 'flaky.' + aid)\n"
+        "    if aid in open(os.path.join(d, 'flaky')).read().split() and not os.path.exists(fl):\n"
+        "        open(fl, 'w').close(); sys.exit(1)\n")
+    g2 = g2.replace("if 'artifacts?name=bcensus' in url:\n", "if 'artifacts?name=bcensus' in url:\n"
+                    "    if os.path.exists(os.path.join(d, 'nolist')):\n        sys.exit(1)\n")
+    check('flaky' in g2 and 'nolist' in g2, 'census: the test gh stub patched')
+    (ghd2 / 'gh').write_text(g2)
+    (ghd2 / 'broken').write_text('4\n')
+    (ghd2 / 'flaky').write_text('1\n')
+    stf, csf = fx / 'stf', fx / 'csf'
+    stf.mkdir()
+    cenv = dict(os.environ, LAND_AUDIT_CENSUS_SLEEP='0')
+    r = run_tool('census-fetch', '--repo-name', 'o/r', '--state', str(stf), '--out', str(csf), '--gh', str(ghd2 / 'gh'),
+                 '--tries', '2', '--now', '100000', env=cenv)
+    seen_f = json.loads(read(stf / 'census-seen.next.json') or '{}')
+    got_f = sorted(f.name for f in csf.iterdir()) if csf.is_dir() else []
+    check(r.returncode == 0 and got_f == ['census-1.jsonl'] and '4' not in seen_f
+          and 'fail-4' in seen_f and 'census 4 could not be read' in read(stf / 'census-problem.txt')
+          and seen_f.get('2', {}).get('skip') == 'untrusted run',
+          f"census: retried, a lasting failure kept unread and said: {got_f} {seen_f} {r.stdout} {r.stderr[-300:]}")
+    stn, csn = fx / 'stn', fx / 'csn'
+    stn.mkdir()
+    (ghd2 / 'nolist').write_text('')
+    run_tool('census-fetch', '--repo-name', 'o/r', '--state', str(stn), '--out', str(csn), '--gh', str(ghd2 / 'gh'),
+             '--tries', '2', '--now', '100000', env=cenv)
+    check('could not be listed' in read(stn / 'census-problem.txt'), 'census: a listing that fails is a problem')
+    pcp, ocp = fx / 'pcp', fx / 'ocp'
+    run_tool('plan', '--repo', str(mirror), '--state', str(stf), '--out', str(pcp), '--main', main1, '--state-present',
+             '--start-at', c0, '--now', '2000')
+    check((pcp / 'census-problem.txt').exists(), 'plan: the census problem carried to the record job')
+    run_tool('record', '--state', str(pcp), '--plan', str(pcp / 'plan.jsonl'), '--out', str(ocp), '--now', '2000')
+    check('census of the batch checker could not be read in full' in read(ocp / 'alerts.md'), 'record: the census problem alerted')
+    # (g) a merge-API squash (committer GitHub, one parent) names the file; the main on its line is not believed (the
+    # census's is taken); a two-parent one by GitHub is not believed at all
+    webflow = dict(base_env, GIT_COMMITTER_NAME='GitHub', GIT_COMMITTER_EMAIL=getattr(la, 'WEBFLOW_EMAIL', 'noreply@github.com'))
+    cw1 = land({'statements/w1.lean': 'w1\n'}, f'statements/w1.lean (#31)\n\nLand-audit: leanfast statements/w1.lean {"9" * 40}', env=webflow)
+    hw2 = head_commit('hw2')
+    cw2 = land({'statements/w2.lean': 'w2\n'}, 'statements/w2.lean (#32)\n\nLand-audit: leanfast statements/w2.lean', env=webflow, second=hw2)
+    sh('git', '-C', str(mirror), 'fetch', '-q', 'origin', '+main:main')
+    stw, pw = fx / 'stw', fx / 'pw'
+    stw.mkdir()
+    (stw / 'cursor').write_text(sh('git', 'rev-parse', f'{cw1}^', cwd=seed).stdout.strip() + '\n')
+    czw = fx / 'census-w.jsonl'
+    czw.write_text(json.dumps(dict(pr=31, head='a' * 40, verdict='accepted', checker='remote', t=9000, env_commit=e12)) + '\n')
+    r = run_tool('plan', '--repo', str(mirror), '--state', str(stw), '--out', str(pw), '--main', cw2, '--now', '9100', '--census', str(czw))
+    qw = {x['commit']: x for x in la.jsonl(pw / 'queue.jsonl')}
+    check(qw.get(cw1, {}).get('env') == e12 and cw2 not in qw, f'plan: a merge-API landing: its file, the census\'s main: {qw} {r.stderr[-300:]}')
+
     # ---- the switch and the workflow ----
     check(la.mode_of('on\n# x') == 'on' and la.mode_of('shadow') == 'shadow' and la.mode_of('') == 'off'
           and la.mode_of('yes') == 'off' and la.mode_of(' off\n') == 'off', 'mode_of')
@@ -567,6 +722,8 @@ elif url.endswith('/zip'):
     check('stop-pending.json' in rec_job and 'Red while a stop is pending' in rec_job and 'plan/LOST' in rec_job,
           'workflow: a pending stop retried and red; a lost state not saved over')
     check("LAND_AUDIT_PER_JOB || '5'" in wf, 'workflow: 5 files a job')
+    check('force_start_at' in wf and '--last-cursor' in wf and '--state-present' in wf and 'out/ALL-FAULT' in rec_job
+          and 'plan/census-problem.txt' in rec_job, 'workflow: a damaged state, all-fault and the census problem red')
 finally:
     shutil.rmtree(fx, ignore_errors=True)
 

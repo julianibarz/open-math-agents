@@ -1050,6 +1050,14 @@ verdict() {  # $1 run id, $2 head sha, $3 attempt, $4 url, $5 old (1/0), $6 slot
   fi
   PR=$(head -c 12 "$W/artifact/pr.txt" 2>/dev/null | tr -cd '0-9'); [ -n "$PR" ] || return 0
   [ -e "$ROOT/done/pr.$PR.$SHA" ] && return 0   # this head already has its verdict (from check-proof or the batch checker)
+  # Held by the land audit's stop (tools/verdict_one.sh land_audit_hold: done/landhold.<pr>.<head>, below): while the stop
+  # is still on main as this merger reads it, kept again (row and file turn) without a worker or a read; the batch
+  # checker's new verdict for this head (the census lists it at once) is a new row, whose receipt retires this one above.
+  if [[ -e "$ROOT/done/landhold.$PR.$SHA" && -e "$ROOT/base/.github/land-audit-stop" ]]; then
+    ORDER_RETRY=1
+    echo "$(date -u +%H:%M:%S) #$PR run $ID.$ATT: held: land audit stop still on main, no verdict yet" >> "$ROOT/vlog.txt"
+    return 0
+  fi
   # On hold (tools/merger_hold.txt on main, one pull request number per line, # comments): no verdict and no merge yet,
   # nothing posted. The run is not marked done, so the scans find it again and it gets its verdict, in its place in the
   # filing order, once its number leaves the file. For a person's review of an unexpected claim (28 Nov: three PRs that
@@ -1128,6 +1136,14 @@ verdict() {  # $1 run id, $2 head sha, $3 attempt, $4 url, $5 old (1/0), $6 slot
     git -C "$B" clean -fdq -- proofs reductions statements 2>/dev/null || true
     return 0
   fi
+  if [[ -e "$W/land-hold.flag" ]]; then
+    # (tools/verdict_one.sh land_audit_hold: the checking server's accept while the land audit's stop is on main; its row
+    # and its file turn stay; the mark lets the census list the head for the batch checker's stock check at once)
+    ORDER_RETRY=1
+    touch "$ROOT/done/landhold.$PR.$SHA" 2>/dev/null || :
+    git -C "$B" clean -fdq -- proofs reductions statements 2>/dev/null || true
+    return 0
+  fi
   [ -e "$W/stale.flag" ] && return 0
   [[ -e "$W/merged-earlier.flag" ]] || { grep -qE 'REJECTED|already on main' "$W/log.txt" && echo "$PR" >> "$ROOT/rejected.txt"; }
   # A rejection: verdict_one.sh writes its reason to reason.txt (the grep above only sees what it prints; the verdict
@@ -1165,6 +1181,7 @@ verdict() {  # $1 run id, $2 head sha, $3 attempt, $4 url, $5 old (1/0), $6 slot
   elif [[ ! -e "$W/remerge.flag" && ! -e "$W/rerun.flag" ]]; then
     touch "$ROOT/done/pr.$PR.$SHA" || { ORDER_RETRY=1; return 1; }
     if [[ -e "$ROOT/done/fault.$PR.$SHA" ]]; then rm -f "$ROOT/done/fault.$PR.$SHA"; fi
+    rm -f "$ROOT/done/landhold.$PR.$SHA"
     echo "$(date -u +%s) $PR" >> "$ROOT/verdicts.log"
   fi
   git -C "$B" clean -fdq -- proofs reductions statements 2>/dev/null || true

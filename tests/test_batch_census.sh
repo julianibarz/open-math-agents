@@ -78,6 +78,11 @@ case $url in
       *) body='{"total_count":0,"workflow_runs":[]}' ;;
     esac ;;
   search/issues*) body='{"items":[]}' ;;
+  */branches/merger-state)
+    [[ -n ${MERGER_DONE:-} ]] || exit 1
+    body="{\"commit\":{\"sha\":\"$(printf '1%.0s' {1..40})\",\"commit\":{\"committer\":{\"date\":\"$(date -u -d "@$((FIXTURE_NOW - 60))" +%FT%TZ)\"}}}}" ;;
+  */contents/done.list\?*) cat "$MERGER_DONE"; exit 0 ;;
+  */contents/queue.tsv\?*) cat "${MERGER_QUEUE:-/dev/null}"; exit 0 ;;
   *) exit 1 ;;
 esac
 jq -r "$jq" <<< "$body"
@@ -277,4 +282,22 @@ rm -f "$T/discover.deadline"
 run env GITHUB_WORKSPACE="$T/gw" CENSUS_DISCOVERY_BUDGET=60 STUB_BEFORE=60 || { cat "$T/log"; exit 1; }
 grep -q "census: 0 shared exact routes" "$T/log" && [[ $(cat "$T/discover.deadline" 2> /dev/null || echo 0) == 0 ]] ||
   { echo "no wait: discovery not stopped at once"; cat "$T/log"; exit 1; }
+# A checking server's accept held by the land audit's stop (the merger's done/landhold.<pr>.<head>, tools/verdict_one.sh
+# land_audit_hold) is listed for the batch checker's stock check at once (not 6 hours later), queued or not, while its
+# newest verdict is still the server's accept and the merger has not given the head its verdict (round 2, item 4).
+H10=$(printf '3%.0s' {1..40}); H11=$(printf '4%.0s' {1..40}); H12=$(printf '5%.0s' {1..40})
+mkdir -p "$T/held"; cp "$T/prev/cursor" "$T/prev/rej.tsv" "$T/held/"
+printf '31\t%s\t%s\tproofs/Held.lean\n32\t%s\t%s\tproofs/Local.lean\n33\t%s\t%s\tproofs/Given.lean\n' \
+  "$H10" $((now - 60)) "$H11" $((now - 60)) "$H12" $((now - 60)) > "$T/held/done.tsv"
+{ printf '{"pr":31,"head":"%s","t":%s,"verdict":"accepted","checker":"remote"}\n' "$H10" $((now - 60))
+  printf '{"pr":32,"head":"%s","t":%s,"verdict":"accepted","checker":"remote"}\n' "$H11" $((now - 120))
+  printf '{"pr":32,"head":"%s","t":%s,"verdict":"accepted"}\n' "$H11" $((now - 60))
+  printf '{"pr":33,"head":"%s","t":%s,"verdict":"accepted","checker":"remote"}\n' "$H12" $((now - 60)); } > "$T/held/verdicts.jsonl"
+(cd "$T/held" && python3 -c 'import zipfile; z=zipfile.ZipFile("prev.zip","w"); [z.write(f) for f in ("cursor","done.tsv","rej.tsv","verdicts.jsonl")]')
+printf 'landhold.31.%s\nlandhold.32.%s\nlandhold.33.%s\npr.33.%s\n' "$H10" "$H11" "$H12" "$H12" > "$T/held/done.list"
+printf '9\t%s\t3\thttps://github.com/o/r/actions/runs/9\tw\tsuccess\tbatch #31\tbatch\n' "$H10" > "$T/held/queue.tsv"
+run env CHECKPOINT_ZIP="$T/held/prev.zip" MERGER_DONE="$T/held/done.list" MERGER_QUEUE="$T/held/queue.tsv" || { cat "$T/log"; exit 1; }
+grep -q "^31	$H10	$((now - 60))\$" "$T/out/recheck.tsv" || { echo "a held remote accept not listed for the stock check at once"; cat "$T/out/recheck.tsv"; exit 1; }
+! grep -q "^32	" "$T/out/recheck.tsv" || { echo "a held head whose newest verdict is the stock check's listed again"; exit 1; }
+! grep -q "^33	" "$T/out/recheck.tsv" || { echo "a held head the merger already gave its verdict listed again"; exit 1; }
 echo "batch census: newest-first slices, retries, window splits, listing budgets, always-finish (bootstrap and all-fail) and exact-head recovery after a pagination failure passed."

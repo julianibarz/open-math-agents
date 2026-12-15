@@ -190,6 +190,17 @@ if [[ -n ${LAND_AUDIT_REMOTE:-} ]]; then
   [[ $LAND_AUDIT_REMOTE =~ ^[0-9a-f]{40}$ ]] && MSG+=$'\n\n'"Land-audit: leanfast $FPATH $LAND_AUDIT_REMOTE" ||
     MSG+=$'\n\n'"Land-audit: leanfast $FPATH"
 fi
+# A checking server's accept (its message names it, above) is never pushed on a main that has the land audit's stop
+# (.github/land-audit-stop): merge_alone reads the main it builds on, the group's leader the main its chain is built on
+# (land_hold_requests), right before the push; the slot is told so (exit 4: tools/verdict_one.sh land_audit_hold keeps
+# the review, its row and its file turn). A tree that cannot be read counts as the stop while the auditor's switch (the
+# dispatcher's base/.github/land-audit, first word) is on or shadow; off, absent or unreadable: as main.
+land_stop_on() {  # $1 a main commit, then the push's git options: 0 when the stop is on it
+  local out w
+  if out=$(GIT_NO_LAZY_FETCH=1 $G "${@:2}" ls-tree "$1" -- .github/land-audit-stop 2>/dev/null); then [[ -n $out ]]; return; fi
+  w=$(awk 'NF {print $1; exit}' "${GITHUB_WORKSPACE:-.}/base/.github/land-audit" 2>/dev/null) || w=""
+  [[ $w == on || $w == shadow ]]
+}
 ID=(-c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com")
 # one merge of a given file at a time on this runner (the merger works several pull requests at once, oldest first):
 # two copies of the same proof never race (nor sit in the same chain), and the one taken first (the older) goes first
@@ -308,6 +319,7 @@ merge_alone() {
       read -r RES _ _ < <(python3 -I base/tools/prooflen.py gm_old.lean gm_new.lean)
       [ "$RES" = shorter ] || fail "not shorter than the proof on main" 2
     fi
+    if [[ -n ${LAND_AUDIT_REMOTE:-} ]] && land_stop_on "$MAIN"; then fail "held: the land audit stop is on main ${MAIN:0:12}" 4; fi
     export GIT_INDEX_FILE="$PWD/gm_index"; rm -f "$GIT_INDEX_FILE"
     $G read-tree "$MAIN" && $G update-index --add --cacheinfo "100644,$BLOB,$FPATH" && TREE=$($G write-tree) || fail "cannot build the tree"
     unset GIT_INDEX_FILE
@@ -928,7 +940,7 @@ alone_pending() {
       name=${name#.alone.}
     else
       s=; IFS=$'\t' read -r s _ < "$f" 2>/dev/null
-      case "$s" in OK|JOURNALED|RULE|DEFER|FAIL) continue ;; esac
+      case "$s" in OK|JOURNALED|RULE|DEFER|FAIL|HOLD) continue ;; esac
     fi
     name=${name#*.*.}; name=${name%%.*}
     [[ $name =~ ^[1-9][0-9]*$ ]] && kill -0 "$name" 2>/dev/null && return 0
@@ -1458,6 +1470,8 @@ lead() {
       transfer_note+=" alt=${#alt_prs[@]}"
     fi
     T2=$(date +%s.%N)
+    # (the land audit's stop on MAIN: its checking server's accepts held, the rest of the chain built again without them)
+    if [[ $TIP != "$MAIN" ]] && land_hold_requests; then continue; fi
     reason=unbuilt-request; push_refused=0
     # An incomplete mixed group is retried as a whole. In particular a RULE
     # decision must also describe a currently eligible head against live main.
@@ -1643,6 +1657,20 @@ lead() {
   fi
 }
 
+land_hold_requests() {  # 0: a request of this chain (gm_results OK) lands a checking server's accept and MAIN has the stop
+  local R S X P H F M PID B64 SRC held=0 stop=""
+  while IFS=$'\t' read -r R S X; do
+    [[ $S == OK && -f $Q/req/$R ]] || continue
+    IFS=$'\t' read -r P H F M PID B64 SRC < "$Q/req/$R" || continue
+    printf '%s' "$B64" | base64 -d 2>/dev/null | grep -q '^Land-audit: leanfast ' || continue
+    if [[ -z $stop ]]; then stop=0; ! land_stop_on "$MAIN" "${push_context[@]}" || stop=1; fi
+    (( stop )) || return 1
+    printf 'HOLD\t-\n' > "$Q/res/.$R" && mv "$Q/res/.$R" "$Q/res/$R"; rm -f "$Q/req/$R"; held=1
+    echo "group: #$P held, the land audit stop is on main ${MAIN:0:12}" >&2
+  done < gm_results
+  (( held ))
+}
+
 finish_group() {
   local status=$1 request
   shift
@@ -1691,17 +1719,18 @@ for (( ROUND=1; ROUND<=12; ROUND++ )); do
   if [ -f "$Q/res/$RID" ]; then
     IFS=$'\t' read -r S X < "$Q/res/$RID"
     # Handed back alone: say so before the result disappears, so no leader starts a requeue gap meanwhile.
-    case "$S" in OK|JOURNALED|RULE|DEFER|FAIL) ;; *) : > "$Q/res/.alone.$RID" ;; esac
+    case "$S" in OK|JOURNALED|RULE|DEFER|FAIL|HOLD) ;; *) : > "$Q/res/.alone.$RID" ;; esac
     rm -f "$Q/res/$RID"
     (( LOCKED )) && flock -u 8
     if [[ $RID == *.handoff ]]; then
-      case "$S" in JOURNALED|RULE) ;; *) fail "handed-off review needs the ordinary retry queue" 3 ;; esac
+      case "$S" in JOURNALED|RULE|HOLD) ;; *) fail "handed-off review needs the ordinary retry queue" 3 ;; esac
     fi
     case "$S" in
       OK) echo "$X"; exit 0 ;;
       JOURNALED) : > writer-receipt.flag; echo "$X"; exit 0 ;;
       RULE) fail "$X" 2 ;;
       DEFER) fail "durable group publication not confirmed" 3 ;;
+      HOLD) fail "held: the land audit stop is on main" 4 ;;
       FAIL) fail "$X" ;;
       *) (( ! alternate_head )) || fail "alternate head needs a freshly confirmed group" 3; merge_alone ;;
     esac
