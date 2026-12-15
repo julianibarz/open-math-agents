@@ -189,6 +189,55 @@ class ParserAgreement(unittest.TestCase):
         self.assertIsNone(writer.publisher_control(self.root, FUTURE + 10))
         self.assertFalse(any(self.shell(reader) for reader in SHELL_READERS))
 
+    def test_phase_b_live_reads_each_switch_as_its_reader_does(self):
+        # C1e round 3 (Codex P2): merger_loop.sh merger_phaseb_live ignored the width, so "use <future> 060" or
+        # "use <future> junk" was live there (the publisher's readers restarted the loop) and off to the publisher. Now
+        # each switch is read by its reader's own rules: merger-publisher "use" as merger_publisher_use (= Python's
+        # publisher_control), "shadow" as verdict_one.sh publisher_shadow_mode, publisher-lanes as lanes_switch_on.
+        github = self.root / 'base/.github'
+        live_code = re.search(r'^merger_phaseb_live\(\) \{.*?^\}\n', (TOOLS / 'merger_loop.sh').read_text(), re.M | re.S)
+        shadow_code = re.search(r'^publisher_shadow_mode\(\) \{.*?^\}\n', (TOOLS / 'verdict_one.sh').read_text(),
+                                re.M | re.S)
+        self.assertIsNotNone(live_code)
+        self.assertIsNotNone(shadow_code)
+
+        def bash(code, call):
+            result = subprocess.run(['bash', '-c', 'set -u\n' + code + call], capture_output=True, text=True,
+                                    timeout=30, env=dict(os.environ, ROOT=str(self.root), GITHUB_WORKSPACE=str(self.root)))
+            self.assertEqual(result.stderr, '')
+            return result.returncode == 0
+
+        def live(publisher=None, lanes=None):
+            for name, raw in (('merger-publisher', publisher), ('publisher-lanes', lanes)):
+                (github / name).unlink(missing_ok=True)
+                if raw is not None:
+                    (github / name).write_bytes(raw)
+            return bash(live_code[0], 'merger_phaseb_live')
+
+        lines = [text for text, _, _ in CORPUS] + [
+            f'shadow {FUTURE}\n', f'shadow {FUTURE}', f'shadow {FUTURE} 200\n', f'shadow {PAST}\n', f'shadow {FUTURE}\r\n',
+            f'shadow 0{FUTURE}\n', f'use {FUTURE} junk\n', f'use {FUTURE} 060\n', f'use {FUTURE} 60 extra\n',
+            f'use {FUTURE} 0\n', f'use junk\n', f'off {FUTURE}\n', f'use {PAST} 200\n', '']
+        for text in lines:
+            raw = text.encode('utf-8')
+            # (the shell readers see the control in base/ of the dispatcher's root: write it there for them)
+            (github / 'merger-publisher').write_bytes(raw)
+            expected = self.shell('merger_spacing') or bash(shadow_code[0], 'publisher_shadow_mode')
+            self.assertEqual(live(publisher=raw), expected, repr(text))
+        for text in (f'use {FUTURE} 060\n', f'use {FUTURE} junk\n', f'use {FUTURE} 0\n', f'use {FUTURE} 200 x\n',
+                     f'shadow {FUTURE} 200\n'):
+            self.assertFalse(live(publisher=text.encode()), f'malformed switch line read as live: {text!r}')
+        self.assertTrue(live(publisher=f'use {FUTURE} 060\n'.encode(), lanes=f'use {FUTURE}\n'.encode()))
+        for text in (f'use {FUTURE}\n', f'use {FUTURE}', f'use {FUTURE} anything after\n', f'  use\t{FUTURE}\n',
+                     f'use {FUTURE}\r\n', f'use {FUTURE}\x0bjunk\n', f'use {PAST}\n', f'use {NOW - 5}\n', 'use junk\n',
+                     f'use 0{FUTURE}\n', 'use 99999999999\n', 'use 9999999999999\n', f'use -{FUTURE}\n', f'use +{FUTURE}\n',
+                     f'shadow {FUTURE}\n', f'USE {FUTURE}\n', 'use\n', '\n', '', f'off\nuse {FUTURE}\n'):
+            (github / 'merger-publisher').unlink(missing_ok=True)
+            got = live(lanes=text.encode())
+            self.assertEqual(got, writer.lanes_switch_on(self.root), repr(text))
+        self.assertFalse(live(lanes=b'use junk\n'))
+        self.assertTrue(live(lanes=f'use {FUTURE} anything\n'.encode()))
+
     def test_no_reader_parses_the_use_line_by_itself(self):
         # Every shell reader of the control's "use" line goes through merger_publisher_use; the only other line parser
         # is verdict_one.sh's "shadow" reading (which takes no width), and Python's is publisher_control.
@@ -674,6 +723,8 @@ class Mechanics(unittest.TestCase):
         # Phase B off (absent, off, expired, malformed, lanes' switch shadow or expired): the readers do not restart it.
         for publisher, lanes in ((None, None), ('off', None), (past, None), (f'shadow {NOW - 10}', None),
                                  ('use junk', None), ('used 9999999999', None), (None, f'shadow {NOW + 3600}'),
+                                 (f'{live} 060', None), (f'{live} junk', None), (f'{live} 200 x', None),
+                                 (f'shadow {NOW + 3600} 200', None), (None, 'use junk'),
                                  (None, f'use {NOW - 10}'), (None, 'off')):
             for name in readers:
                 self.assertFalse(restarts(publisher, lanes, change=edit(name)), (publisher, lanes, name))

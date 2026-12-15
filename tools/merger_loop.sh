@@ -101,14 +101,35 @@ merger_files_sha() {  # $@ file names under base/tools: one sha1 over them (a mi
   done | sha1sum | cut -d' ' -f1
 }
 merger_phaseb_live() {  # 0 while .github/merger-publisher says shadow or use, or .github/publisher-lanes says use
-  local f mode expiry rest now=${EPOCHSECONDS:-$(date +%s)}
-  for f in merger-publisher publisher-lanes; do
-    [[ -r $ROOT/base/.github/$f ]] || continue
-    mode='' expiry=''
-    { read -r mode expiry rest < "$ROOT/base/.github/$f" || [[ -n $mode ]]; } 2>/dev/null || continue
-    [[ ( $mode == use || ( $mode == shadow && $f == merger-publisher ) ) && $expiry =~ ^[1-9][0-9]{9}$ ]] || continue
-    (( now < expiry )) && return 0
-  done
+  # C1e round 3: each line is read by its reader's own rules (round 2 ignored the width: "use <future> 060" or
+  # "use <future> junk" was live here and off to the publisher):
+  #   merger-publisher use:    tools/merger_spacing.sh merger_publisher_use (= writer_publish.py publisher_line):
+  #                            "use <expiry> [width]", width without a leading zero, nothing after it;
+  #   merger-publisher shadow: tools/verdict_one.sh publisher_shadow_mode: "shadow <expiry>", nothing after it;
+  #   publisher-lanes use:     tools/writer_publish.py lanes_switch_on (= batch_lib.sh publisher_lanes_on): the first
+  #                            line's first two fields "use <1-12 digits>", later fields ignored.
+  local f=$ROOT/base/.github/merger-publisher mode expiry width extra line now=${EPOCHSECONDS:-$(date +%s)}
+  if [[ -r $f ]]; then
+    mode='' expiry='' width='' extra=''
+    if { read -r mode expiry width extra < "$f" || [[ -n $mode ]]; } 2>/dev/null &&
+       [[ $mode == use && -z $extra && $expiry =~ ^[1-9][0-9]{9}$ && ( -z $width || $width =~ ^[1-9][0-9]*$ ) ]] &&
+       (( now < expiry )); then
+      return 0
+    fi
+    mode='' expiry='' extra=''
+    if { read -r mode expiry extra < "$f"; } 2>/dev/null &&
+       [[ $mode == shadow && $expiry =~ ^[1-9][0-9]{9}$ && -z $extra ]] && (( now < expiry )); then
+      return 0
+    fi
+  fi
+  f=$ROOT/base/.github/publisher-lanes
+  if [[ -r $f ]]; then
+    line='' mode='' expiry=''
+    { IFS= read -r line < "$f" || [[ -n $line ]]; } 2>/dev/null || return 1
+    line=${line%%[$'\r\v\f\x1c\x1d\x1e']*}   # (Python's splitlines ends the first line at these too)
+    read -r mode expiry _ <<< "$line"
+    [[ $mode == use && $expiry =~ ^[0-9]{1,12}$ ]] && (( 10#$expiry > now )) && return 0
+  fi
   return 1
 }
 merger_version_changed() {  # 0 when this loop must restart in place on a new version
@@ -351,13 +372,37 @@ backlog_pass_pid() {  # prints the pid of the recorded backlog pass while it run
   now=$(proc_start_token "$pid") && [[ $now == "$token" ]] || return 1
   echo "$pid"
 }
-backlog_pass_stop() {  # $1 why: kill the recorded backlog pass (and every process under it); keep the file if it lives
-  local pid
-  if ! pid=$(backlog_pass_pid); then rm -f "$BACKLOG_PID_FILE"; return 0; fi
-  restart_log "$1: stopping the backlog pass ($pid)"
-  restart_kill "$pid"
-  if backlog_pass_pid > /dev/null; then restart_log "$1: the backlog pass ($pid) is still running"; return 1; fi
-  rm -f "$BACKLOG_PID_FILE"
+# C1e round 3: a kill between the pass's API merge and its credit lost the credit for good (the pull request is closed,
+# so no later pass looks at it, and verdict.yml skips bot merges). The stop is graceful now: BACKLOG_STOP_FILE asks the
+# pass to end after the pull request it is on (tools/backlog_pass.sh checks it before each one and before a merge),
+# backlog_pass_stop waits up to BACKLOG_STOP_WAIT (120 s) for it, and kills only then. A kill can still come (that
+# wait, `timeout 3000`, a lost job): the pass records each credit as owed in the retry inbox before it merges, so
+# the retry worker (tools/credit_retries.py) credits it. While the file exists no new pass starts (backlog_due); a new
+# loop (start or restart in place) removes a stale one here. A pass from a version without the file is killed at once.
+BACKLOG_STOP_FILE="$ROOT/backlog.stop"
+rm -f "$BACKLOG_STOP_FILE"
+backlog_pass_request_stop() {  # ask a running pass to end after its current pull request (nothing runs: nothing to do)
+  backlog_pass_pid > /dev/null || return 0
+  : > "$BACKLOG_STOP_FILE"
+}
+backlog_pass_stop() {  # $1 why: stop the recorded backlog pass (and every process under it); keep the file if it lives
+  local pid wait=${BACKLOG_STOP_WAIT:-120} t0
+  [[ $wait =~ ^[0-9]{1,3}$ ]] && (( 10#$wait <= 600 )) || wait=120
+  if ! pid=$(backlog_pass_pid); then rm -f "$BACKLOG_PID_FILE" "$BACKLOG_STOP_FILE"; return 0; fi
+  if grep -q BACKLOG_STOP_FILE "$ROOT/backlog/base/tools/backlog_pass.sh" 2>/dev/null; then
+    : > "$BACKLOG_STOP_FILE"
+    restart_log "$1: asking the backlog pass ($pid) to stop after its current pull request (at most $(( 10#$wait )) s)"
+    t0=$(date -u +%s)
+    while backlog_pass_pid > /dev/null && (( $(date -u +%s) - t0 < 10#$wait )); do sleep 0.5; done
+  fi
+  if pid=$(backlog_pass_pid); then
+    restart_log "$1: stopping the backlog pass ($pid)"
+    restart_kill "$pid"
+    if backlog_pass_pid > /dev/null; then restart_log "$1: the backlog pass ($pid) is still running"; return 1; fi
+  else
+    restart_log "$1: the backlog pass ended"
+  fi
+  rm -f "$BACKLOG_PID_FILE" "$BACKLOG_STOP_FILE"
 }
 restart_drain() {  # $1 (optional): an absolute deadline in place of now + MERGER_RESTART_DRAIN capped at END (the job's last drain)
   local i n=0 r=0 c=0 now deadline pr row title pids=() t
@@ -1473,7 +1518,8 @@ backlog_due() {
   (( NOW - LAST_BACKLOG >= every && NOW - LAST_BACKLOG_COPY >= 60 )) &&
     [[ ! -e "$ROOT/writer-has-claims" && ! -e "$ROOT/writer-block-main" ]] &&
     { [[ -z "$BPID" ]] || ! kill -0 "$BPID" 2>/dev/null; } && ! backlog_pass_pid > /dev/null &&
-    ! pgrep -f -- "$ROOT/backlog/base/tools/backlog_pass.sh" > /dev/null 2>&1
+    ! pgrep -f -- "$ROOT/backlog/base/tools/backlog_pass.sh" > /dev/null 2>&1 &&
+    [[ ! -e "$ROOT/backlog.stop" ]]   # (round 3: a stop was asked for: backlog_pass_stop)
 }
 backlog_ready() {
   local rem
@@ -1621,7 +1667,7 @@ slow_poll() {
         # Round 2: the pass is recorded in BACKLOG_PID_FILE for the main loop (a restart's stop_pollers TERMs this
         # subshell: the TERM waits until the record is written, so no pass is ever started and left unrecorded).
         BL_TERM=0; trap 'BL_TERM=1' TERM
-        ( trap - TERM; cd "$B" && LANES=1 BACKLOG_REUSE_BASE=1 BACKLOG_MIN_BUDGET=800 timeout 3000 bash "$B/base/tools/backlog_pass.sh" 2>&1 |
+        ( trap - TERM; cd "$B" && BACKLOG_STOP_FILE="$BACKLOG_STOP_FILE" LANES=1 BACKLOG_REUSE_BASE=1 BACKLOG_MIN_BUDGET=800 timeout 3000 bash "$B/base/tools/backlog_pass.sh" 2>&1 |
           grep --line-buffered -E "merged|batch|done:|budget" | sed -u 's/^/backlog: /' | tee -a "$ROOT/merger_out.txt" ) &
         BPID=$!
         backlog_pass_record "$BPID" || echo "$(date -u +%H:%M:%S) backlog: could not record the pass ($BPID)" >> "$ROOT/merger_out.txt"
@@ -1685,6 +1731,7 @@ while [ "$(date -u +%s)" -lt "$END" ]; do
         restart_log "restart: could not request durable writer stop"
         continue
       fi
+      backlog_pass_request_stop   # (round 3: the pass winds down during the drain)
       restart_drain; stop_pollers
       # C1e: a running backlog pass sourced the old merger_spacing.sh (it reads the publisher control before each API
       # merge with that copy): it stops with the old version; the new one starts its own pass later. Round 2: read from
@@ -1837,6 +1884,7 @@ while [ "$(date -u +%s)" -lt "$END" ]; do
   sleep 1
 done
 stop_pollers
+backlog_pass_request_stop   # (round 3: the pass winds down during the writer's stop and the drain)
 request_durable_writer_stop || restart_log "merger: could not request durable writer stop"
 wait_durable_writer || exit 1
 # 13 Dec: an unbounded wait_slots here waited 20 minutes for one worker wedged since 11:28Z (its timeout had no -k)
@@ -1848,7 +1896,9 @@ wait_durable_writer || exit 1
 # as before, then stop what is left together; its rows stay queued (the next run's recovery sweep). Saves come after.
 final_drain $(( END + ${MERGER_FINAL_DRAIN_AFTER_END:-1350} ))
 # Round 2: the backlog pass ran on through the drain; it ends here, before the saves (the job's end used to cut it).
-backlog_pass_stop "final drain" || :
+# Round 3: asked to stop since the pollers stopped; the wait for it here ends 60 s past the drain's deadline at the
+# latest (5 s at least), so the saves keep their time; a pass still running then is killed (its credits are recorded).
+BACKLOG_STOP_WAIT=$(( END + ${MERGER_FINAL_DRAIN_AFTER_END:-1350} + 60 - $(date -u +%s) )); (( BACKLOG_STOP_WAIT > 120 )) && BACKLOG_STOP_WAIT=120; (( BACKLOG_STOP_WAIT < 5 )) && BACKLOG_STOP_WAIT=5; backlog_pass_stop "final drain" || :
 printf '%s\n' "${QL[@]:$QI}" | awk 'NF' > queue.tsv; state_save
 echo stop > "$ROOT/ledger_loop.id"; kill "$LLOOP" 2>/dev/null; timeout -k 5 120 bash "$ROOT/base/tools/ledger_post.sh" once   # last lines
 wait "$LLOOP" 2>/dev/null

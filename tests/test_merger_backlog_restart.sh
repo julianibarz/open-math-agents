@@ -6,7 +6,9 @@
 # shell stops the pollers as the restart does and runs the restart block's own lines. Checked: the pass and everything
 # under it are gone; while a pass runs, a new slow_poll's backlog_due says no (no second pass, its checkout untouched);
 # a recorded pid whose start token does not match (a reused pid) is never believed or killed; an unrecorded pass left
-# by an older loop still blocks a second pass; the shutdown stops it.
+# by an older loop still blocks a second pass; the shutdown stops it. Round 3: the stop is graceful (BACKLOG_STOP_FILE):
+# a pass that checks the file finishes the pull request it is on and ends, unkilled; one that does not end is killed
+# after BACKLOG_STOP_WAIT; no new pass starts while a stop is asked for; a new loop removes a stale stop file.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 loop="$repo/tools/merger_loop.sh"
@@ -102,8 +104,60 @@ slow_poll & SPPID=$!
 waitfor "$ROOT/pass.pid"; waitfor "$ROOT/grandchild.pid"
 PASS=$(cat "$ROOT/pass.pid"); GRAND=$(cat "$ROOT/grandchild.pid")
 stop_pollers
+END=$(( $(date -u +%s) - 1400 ))   # (the job's end: the shutdown's stop waits at least 5 s, at most 120 s)
 shutdown=$(awk '/^final_drain \$\(\( END/ { on = 1; next } on && /backlog_pass_stop/ { print; exit } on && /^[a-z]/ && !/^#/ { exit }' "$loop")
 [[ -n $shutdown ]]
 eval "$shutdown" > /dev/null
 for p in "$PASS" "$GRAND"; do gone "$p" || { echo "backlog process $p survived the shutdown" >&2; exit 1; }; done
-echo "backlog pass: recorded by slow_poll, stopped by the restart and the shutdown, no second pass, PID reuse guarded: passed."
+
+# C1e round 3: a graceful stop. The pass (tools/backlog_pass.sh) checks BACKLOG_STOP_FILE before each pull request;
+# the restart's backlog_pass_stop asks, waits up to BACKLOG_STOP_WAIT for the pass to end, and kills only then. Here a
+# fake pass works through "pull requests" of 1.5 s each, as the real one does, checking the file before each.
+cat > "$ROOT/base/tools/backlog_pass.sh" <<'EOF2'
+echo $$ > "$ROOT/pass.pid"
+for pr in 1 2 3 4 5 6 7 8 9; do
+  if [[ -n ${BACKLOG_STOP_FILE:-} && -e $BACKLOG_STOP_FILE ]]; then echo "stopped before $pr" >> "$ROOT/prs.log"; exit 0; fi
+  echo "start $pr" >> "$ROOT/prs.log"; sleep 1.5; echo "done $pr" >> "$ROOT/prs.log"
+done
+EOF2
+rm -f "$ROOT/pass.pid" "$ROOT/prs.log" "$ROOT/slowpoll-bpid"
+slow_poll & SPPID=$!
+waitfor "$ROOT/pass.pid"; waitfor "$ROOT/prs.log"; PASS=$(cat "$ROOT/pass.pid")
+stop_pollers
+backlog_pass_request_stop
+[[ -e $ROOT/backlog.stop ]]
+NOW=$(( $(date -u +%s) + 7200 )); ! backlog_due     # no new pass while a stop is asked for
+eval "$restart_lines" > "$ROOT/restart.out"
+grep -q "restart: asking the backlog pass" "$ROOT/restart.out"
+grep -q "restart: the backlog pass ended" "$ROOT/restart.out"
+! grep -q "restart: stopping the backlog pass" "$ROOT/restart.out"   # not killed
+gone "$PASS"
+last=$(grep '^start ' "$ROOT/prs.log" | tail -1 | cut -d' ' -f2)
+grep -qx "done $last" "$ROOT/prs.log" || { echo "the current pull request ($last) did not finish" >&2; cat "$ROOT/prs.log" >&2; exit 1; }
+grep -qx "stopped before $(( last + 1 ))" "$ROOT/prs.log"
+[[ ! -e $ROOT/backlog.stop && ! -e $ROOT/backlog.pid ]]
+NOW=$(( $(date -u +%s) + 7200 )); backlog_due
+
+# A pass that does not end when asked is killed after BACKLOG_STOP_WAIT (BACKLOG_STOP_FILE named, never read).
+cat > "$ROOT/base/tools/backlog_pass.sh" <<'EOF2'
+# ignores BACKLOG_STOP_FILE
+echo $$ > "$ROOT/pass.pid"; sleep 600 & echo $! > "$ROOT/grandchild.pid"
+while :; do sleep 0.2; done
+EOF2
+rm -f "$ROOT/pass.pid" "$ROOT/grandchild.pid" "$ROOT/slowpoll-bpid"
+slow_poll & SPPID=$!
+waitfor "$ROOT/pass.pid"; waitfor "$ROOT/grandchild.pid"; PASS=$(cat "$ROOT/pass.pid"); GRAND=$(cat "$ROOT/grandchild.pid")
+stop_pollers
+t0=$(date +%s)
+BACKLOG_STOP_WAIT=2 backlog_pass_stop restart > "$ROOT/restart.out"
+(( $(date +%s) - t0 >= 2 ))
+grep -q "restart: asking the backlog pass" "$ROOT/restart.out" && grep -q "restart: stopping the backlog pass" "$ROOT/restart.out"
+for p in "$PASS" "$GRAND"; do gone "$p" || { echo "backlog process $p survived the timed-out stop" >&2; exit 1; }; done
+[[ ! -e $ROOT/backlog.stop && ! -e $ROOT/backlog.pid ]]
+
+# A new loop (start or restart in place) removes a stale stop file: its passes are not stopped by an old request.
+: > "$ROOT/backlog.stop"
+source "$ROOT/restart.sh"
+[[ ! -e $ROOT/backlog.stop ]]
+grep -q 'BACKLOG_STOP_FILE="$BACKLOG_STOP_FILE"' <<< "$start"   # the start block hands the pass the file
+echo "backlog pass: recorded by slow_poll, stopped gracefully (then by a kill) by the restart and the shutdown, no second pass, PID reuse guarded: passed."
