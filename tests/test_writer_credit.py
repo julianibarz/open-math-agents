@@ -213,8 +213,9 @@ class DurableCreditTest(unittest.TestCase):
             prepare.assert_not_called()
             self.assertEqual(sent, [])
             # (round 3: 70, not 60: with the server's batch switch not known yet, the reserve is a batch call and a single,
-            # 35 s, and the GraphQL reads, 2 x 15 s, must end before it)
-            with patch.object(credit, 'SEND_SECONDS', 70):
+            # 35 s, and the GraphQL reads, 2 x 15 s, must end before it; round 10: 80, not 70: the second read group, 50
+            # rows here, starts only if PREP_MIN_SECONDS, 10 s, of preparation are left after its reads' 30 s)
+            with patch.object(credit, 'SEND_SECONDS', 80):
                 self.assertEqual(credit.process(Path(temporary)), (90, 90))
         self.assertEqual(len(sent), 3)
 
@@ -915,6 +916,7 @@ class DurableCreditTest(unittest.TestCase):
                         patch.object(credit, 'SEND_SECONDS', 18), patch.object(credit, 'GRAPHQL_SECONDS', 3), \
                         patch.object(credit, 'CHUNK_ESTIMATE', 4), patch.object(credit, 'ACK_SECONDS', 1), \
                         patch.object(credit, 'FALLBACK_SECONDS', 5), \
+                        patch.object(credit, 'PREP_MIN_SECONDS', 2, create=True), \
                         patch.object(credit_batch, 'BATCH_MIN_SECONDS', 2), patch.object(credit_batch, 'SINGLE_SECONDS', 4), \
                         patch.object(credit, 'store', side_effect=store), \
                         patch.object(credit, 'batch_inputs', side_effect=lambda numbers, exact: {n: inputs[n] for n in numbers}), \
@@ -1084,6 +1086,63 @@ class DurableCreditTest(unittest.TestCase):
             claimed, settled = credit.process(root)
         self.assertEqual(groups, [credit.READ_AHEAD])            # [40, 100] on 973cbea
         self.assertEqual(claimed, 400)
+        self.assertGreater(settled, 0)
+
+    def read_groups(self, mode, send_seconds):
+        """Round 10: a scaled pass (each GraphQL read 1 s, GRAPHQL_SECONDS 1 so a group's reads are given 2 s,
+        CHUNK_ESTIMATE 3, PREP_MIN_SECONDS 4, BATCH_MIN_SECONDS and SINGLE_SECONDS 1, ACK_SECONDS 0.5) with the server's
+        batch switch as this pass knows it (mode: None unknown, True off, False on). Returns (the groups read, settled)."""
+        os.environ['OMA_CREDIT_BATCH'] = '1'
+        rows = rows_of(range(1, 401))
+        groups = []
+
+        def inputs(numbers, exact):
+            groups.append(len(numbers))
+            time.sleep(1)
+            return {n: ({}, [{'filename': f'proofs/P{n.decode()}.lean', 'status': 'added'}]) for n in numbers}
+        with TemporaryDirectory() as temporary, \
+                patch.object(credit, 'SEND_SECONDS', send_seconds), patch.object(credit, 'GRAPHQL_SECONDS', 1), \
+                patch.object(credit, 'CHUNK_ESTIMATE', 3), patch.object(credit, 'ACK_SECONDS', 0.5), \
+                patch.object(credit, 'PREP_MIN_SECONDS', 4, create=True), \
+                patch.object(credit_batch, 'BATCH_MIN_SECONDS', 1), patch.object(credit_batch, 'SINGLE_SECONDS', 1), \
+                patch.object(credit, 'store', side_effect=lambda q: '\n'.join(json.dumps(r) for r in rows)
+                             if 'claim_credit' in q else '\n'.join(q.split('ARRAY[')[1].split(']')[0].split(','))), \
+                patch.object(credit, 'batch_inputs', side_effect=inputs), \
+                patch.object(credit, 'merged_sources', side_effect=lambda group, found: {
+                    str(row['pr']).encode(): (f"proofs/P{row['pr']}.lean", '0' * 40, b'x') for row in group}), \
+                patch.object(credit, 'prepare', side_effect=prepared), \
+                patch.object(credit_batch, 'post', side_effect=answer_all({})[0]), \
+                patch.object(credit_batch, 'post_single', side_effect=lambda item: (200, {'ok': True})):
+            root = Path(temporary)
+            if mode is not None:
+                credit.write_mode(root, mode)
+            claimed, settled = credit.process(root)
+        self.assertEqual(claimed, 400)
+        return groups, settled
+
+    def test_no_further_read_group_without_preparation_time_while_the_switch_is_unknown(self):
+        # Round 10: SEND_SECONDS 8, switch unknown: reserve point 8 - (1 + 1) - 0.5 = 5.5 s. After the first group (~1 s
+        # in) a second group's reads could end at 3 s: a chunk fits before the deadline (6 <= 8) and b95deb9's 1 s
+        # before the reserve point (4 <= 5.5), so it read a second (and third) group and left ~0.5 s to prepare. Now the
+        # 4 s of preparation (PREP_MIN_SECONDS) no longer fit (7 > 5.5): only the first group is read.
+        groups, settled = self.read_groups(None, 8)
+        self.assertEqual(groups, [credit.READ_AHEAD])            # [40, 100, 100] on b95deb9
+        self.assertGreater(settled, 0)
+
+    def test_no_further_read_group_without_preparation_time_with_bulk_off_on_the_server(self):
+        # Round 10: the same pass with the server's batch switch known off: reserve point 8 - 1 - 0.5 = 6.5 s. A second
+        # group's reads could end at 3 s (b95deb9: 4 <= 6.5, read, and a third after it); 3 + 4 > 6.5 now: only the
+        # first group is read.
+        groups, settled = self.read_groups(True, 8)
+        self.assertEqual(groups, [credit.READ_AHEAD])            # [40, 100, 100] on b95deb9
+        self.assertGreater(settled, 0)
+
+    def test_further_read_group_with_preparation_time_left(self):
+        # Round 10: the check still lets a group start when there is time to prepare after it: switch off, SEND_SECONDS
+        # 9 (reserve point 7.5 s): the second group (reads end by 3 s, 3 + 4 <= 7.5) is read, a third (reads end by 4 s, 4 + 4 > 7.5)
+        # is not.
+        groups, settled = self.read_groups(True, 9)
+        self.assertEqual(groups, [credit.READ_AHEAD, credit.INPUT_CHUNK])   # [40, 100, 100, 100] on b95deb9
         self.assertGreater(settled, 0)
 
     def test_claim_variable_is_ignored_with_the_switch_off(self):

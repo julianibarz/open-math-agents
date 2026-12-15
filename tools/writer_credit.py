@@ -69,6 +69,13 @@ GRAPHQL_SECONDS = 15
 # being prepared is stopped (its process group killed) and left to its lease. Before, preparation could use the whole
 # 90 s, and a chunk prepared through the slow path finished after the last moment a send could start: 0 rows settled.
 ACK_SECONDS = 5
+# Round 10: a read group after the first starts only if, once its reads end (at worst), this long is still left before
+# the reserve point for preparing rows. The reserve point moves with the server's batch switch (unknown: 55 s, off:
+# 65 s, on: 75 s of SEND_SECONDS 90), so the round 9 check (a CHUNK_ESTIMATE chunk before the deadline, 1 s before the
+# reserve point) let a second group start at 24 s with the switch unknown and read until 54 s: ~1 s left to prepare, a
+# pass that credited nothing, and rows started in that second counted failed and deferred. 10 s is about one slow row's
+# preparation (credit.sh, 3-10 s) or a whole chunk of fast rows.
+PREP_MIN_SECONDS = 10
 # Round 2: a row without its merged file read in bulk (merged_sources) prepares through credit.sh's REST read and
 # ledger_entry.py's raw read, 16-22 s when GitHub is slow; it gets at most this long, so one stuck read cannot hold a
 # worker for PREPARE_SECONDS. Rows whose file was read in bulk are prepared first
@@ -554,7 +561,9 @@ class Pass:
         merged files) take at most 2 x GRAPHQL_SECONDS; a group is not started unless it could end by the reserve
         point, and (round 9) a group after the first is not started unless a whole chunk (CHUNK_ESTIMATE, as run()
         asks before each chunk) still fits after its reads: at 973cbea a further group could start with time for its
-        two reads and none for a chunk of the rows it read, so its queries bought nothing. self.read: how many rows of
+        two reads and none for a chunk of the rows it read, so its queries bought nothing; and (round 10) unless
+        PREP_MIN_SECONDS of preparation are left between its reads' worst-case end and the reserve point, which is
+        earlier while the server's batch switch is unknown or off (round 9 asked for 1 s). self.read: how many rows of
         the claim were read (or, with no time for a first read, READ_AHEAD: they go to the bounded REST fallback). The
         rows after them are released unstarted. Before round 8 the whole claim was read every pass (400 rows: 4 + 4
         queries), though at most NO_SOURCE_PER_PASS of its slow rows could start."""
@@ -563,8 +572,9 @@ class Pass:
             read_end = time.monotonic() + 2 * GRAPHQL_SECONDS
             if read_end > self.reserve_point():
                 break
-            if self.read and (read_end + CHUNK_ESTIMATE > self.deadline or read_end + 1 > self.reserve_point()):
-                break   # round 9: no whole chunk would fit after this group's reads: the rows read so far are enough
+            if self.read and (read_end + CHUNK_ESTIMATE > self.deadline
+                              or read_end + PREP_MIN_SECONDS > self.reserve_point()):
+                break   # rounds 9-10: no whole chunk, or too little preparation time, after this group's reads
             if sum(1 for row in self.rows[:self.read] if self.needs_read(row)) >= READ_AHEAD:
                 break   # enough rows that need a read for every slot: reading more would only release them
             group = self.rows[self.read:self.read + (READ_AHEAD if self.read == 0 else INPUT_CHUNK)]
