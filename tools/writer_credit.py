@@ -64,6 +64,14 @@ ACK_SECONDS = 5
 # ledger_entry.py's raw read, 16-22 s when GitHub is slow; it gets at most this long, so one stuck read cannot hold a
 # worker for PREPARE_SECONDS. Rows whose file was read in bulk are prepared first.
 FALLBACK_SECONDS = 25
+# Round 3: while this pass does not know the server's batch switch, the first send may be a batch call the server
+# answers batch_disabled, and then a single (SINGLE_SECONDS): the reserve covers both (BATCH_MIN_SECONDS for the batch
+# call, then SINGLE_SECONDS + ACK_SECONDS = 25 s). Before, an unknown switch reserved only a batch call's 10 s + 5 s:
+# with the switch off, the pass learned it with less than the 20 s a single needs left, and settled 0 rows, pass after
+# pass. The switch a pass learned is kept for the next passes (MODE_FILE in the merger's root) for MODE_SECONDS, so a
+# pass knows it from its start.
+MODE_FILE = 'credit-batch-mode'
+MODE_SECONDS = 600
 
 
 def bulk_on():
@@ -124,18 +132,62 @@ def settle(root, row, inputs):
         return credit_acknowledged(result)
 
 
+def session_members(session):
+    """The live processes of this session (/proc), and their descendants: GNU timeout (credit.sh's `timeout 20 git`,
+    `timeout 40 python3 ledger_entry.py`) moves itself and its command to a process group of its own, which a killpg of
+    the script's group misses, but it stays in the session the script was started in. Children whose parent was killed
+    keep the session too. Empty where there is no /proc."""
+    stats = {}
+    try:
+        entries = os.listdir('/proc')
+    except OSError:
+        return set()
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            fields = Path(f'/proc/{entry}/stat').read_text().rsplit(')', 1)[1].split()
+            stats[int(entry)] = (fields[0], int(fields[1]), int(fields[3]))   # state, parent, session
+        except (OSError, ValueError, IndexError):
+            continue
+    members = {pid for pid, (state, _, sid) in stats.items() if sid == session and state != 'Z'}
+    grew = True
+    while grew:   # (a descendant that started a session of its own is still found through its parent)
+        more = {pid for pid, (state, parent, _) in stats.items()
+                if parent in members and pid not in members and state != 'Z'}
+        members |= more
+        grew = bool(more)
+    return members
+
+
+def kill_session(leader):
+    """SIGKILL the process group and session `leader` heads (start_new_session) and every descendant, until none is
+    left (a process that forked while the first kills went out is found on the next round)."""
+    try:
+        os.killpg(leader, signal.SIGKILL)
+    except OSError:
+        pass
+    for _ in range(10):
+        members = session_members(leader) - {os.getpid()}
+        if not members:
+            return
+        for pid in members:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
 def run_capped(command, seconds, **options):
-    """subprocess.run in its own process group, killed whole after `seconds`: a timeout must also stop the curl, gh
-    or python a script started (subprocess.run's timeout kills only the script, and its children read on)."""
+    """subprocess.run in its own session, killed whole after `seconds`: a timeout must also stop the curl, gh, git or
+    python a script started (subprocess.run's timeout kills only the script, and its children read on), including the
+    ones GNU timeout put in a process group of their own (round 3: kill_session)."""
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           start_new_session=True, **{k: v for k, v in options.items() if k != 'input'}) as process:
         try:
             stdout, stderr = process.communicate(options.get('input'), timeout=seconds)
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except OSError:
-                pass
+            kill_session(process.pid)
             try:
                 process.communicate(timeout=5)
             except subprocess.TimeoutExpired:
@@ -146,7 +198,12 @@ def run_capped(command, seconds, **options):
 
 def prepare(root, row, inputs, deadline=None, source=None):
     """The row's credit item exactly as credit.sh would send it (CREDIT_PREPARE), or None. Ends by deadline; a row
-    without its merged file read in bulk (the slow GitHub path) gets at most FALLBACK_SECONDS."""
+    without its merged file read in bulk (the slow GitHub path) gets at most FALLBACK_SECONDS.
+
+    Round 3: credit.sh writes the payload (whole, by a rename) before its optional ledger step, which it gives only the
+    time left before this cap (CREDIT_PREPARE_UNTIL_US, epoch microseconds, less a second). A payload written counts
+    even if the cap then stopped the ledger step: the payload never depends on it. Before, a row could spend 8 s on the
+    commit API and 20 s on the ledger's raw read, and the 25 s cap killed a credit that would have succeeded."""
     cap = PREPARE_SECONDS if source is not None else FALLBACK_SECONDS
     seconds = cap if deadline is None else min(cap, deadline - time.monotonic())
     if seconds < 1:
@@ -154,10 +211,16 @@ def prepare(root, row, inputs, deadline=None, source=None):
     with TemporaryDirectory(prefix='writer-credit-', dir=root) as work:
         env = credit_env(row, inputs, work, source)
         payload = Path(work) / 'payload.json'
-        env.update(OMA_CREDIT_BATCH='1', CREDIT_PREPARE=str(payload))
+        env.update(OMA_CREDIT_BATCH='1', CREDIT_PREPARE=str(payload),
+                   CREDIT_PREPARE_UNTIL_US=str(int((time.time() + seconds) * 1_000_000)))
         try:
-            result = run_capped(['bash', root / 'base/tools/credit.sh', str(row['pr'])], seconds, cwd=work, env=env)
-            if result.returncode or not payload.is_file():
+            try:
+                result = run_capped(['bash', root / 'base/tools/credit.sh', str(row['pr'])], seconds, cwd=work, env=env)
+                if result.returncode:
+                    return None
+            except subprocess.TimeoutExpired:
+                pass   # stopped at the cap: the payload counts if it was written (before the ledger step)
+            if not payload.is_file():
                 return None
             item = json.loads(payload.read_text())
         except (OSError, ValueError, subprocess.SubprocessError):
@@ -268,7 +331,10 @@ class Pass:
         self.root, self.rows, self.token, self.deadline = root, rows, token, deadline
         self.inputs, self.sources, self.read = {}, {}, set()
         self.used = [0]          # REST fallbacks so far (bounded)
-        self.memo = {}           # credit_batch's server switch, kept across chunks
+        self.memo = {}           # credit_batch's server switch, kept across chunks (and passes: MODE_FILE)
+        self.carried = read_mode(root)
+        if self.carried is not None:
+            self.memo['disabled'] = self.carried
         self.reconnected = False
         self.settled = 0
 
@@ -285,8 +351,15 @@ class Pass:
             self.settled += len(acknowledge(ids, self.token))
 
     def reserve_point(self):
-        """When preparation ends: the deadline less the least a send needs and its acknowledgement (ACK_SECONDS)."""
-        send = credit_batch.SINGLE_SECONDS if self.memo.get('disabled') else credit_batch.BATCH_MIN_SECONDS
+        """When preparation ends: the deadline less the least a send needs and its acknowledgement (ACK_SECONDS). The
+        server's batch switch on: a batch call; off: a single; not known yet in this pass: a batch call the server may
+        answer batch_disabled, then a single (round 3)."""
+        if 'disabled' not in self.memo:
+            send = credit_batch.BATCH_MIN_SECONDS + credit_batch.SINGLE_SECONDS
+        elif self.memo['disabled']:
+            send = credit_batch.SINGLE_SECONDS
+        else:
+            send = credit_batch.BATCH_MIN_SECONDS
         return self.deadline - send - ACK_SECONDS
 
     def read_inputs(self, start, end):
@@ -347,7 +420,38 @@ class Pass:
                 longest = max(longest, time.monotonic() - began)
         finally:
             credit_batch.DEADLINE = None
+            # A switch "off" carried from an earlier pass was not asked again (no batch call was made): it is not
+            # written again, so it ends after MODE_SECONDS and a later pass asks the server (it may be on by then).
+            if 'disabled' in self.memo and not (self.carried and self.memo['disabled']):
+                write_mode(self.root, self.memo['disabled'])
         return self.settled
+
+
+def read_mode(root):
+    """The server's batch switch as a pass within MODE_SECONDS learned it: True (off: batch_disabled), False (on), or
+    None (not known: no file, too old, from the future, unreadable)."""
+    try:
+        state, at = (root / MODE_FILE).read_text().split()
+        age = time.time() - float(at)
+    except (OSError, ValueError):
+        return None
+    if state not in ('on', 'off') or not -5 < age < MODE_SECONDS:   # (a few seconds of clock step allowed)
+        return None
+    return state == 'off'
+
+
+def write_mode(root, disabled):
+    """Keep what this pass learned of the server's switch for the next passes (read_mode); written whole (rename)."""
+    target = root / MODE_FILE
+    part = target.with_name(f'{MODE_FILE}.{os.getpid()}')
+    try:
+        part.write_text(f"{'off' if disabled else 'on'} {time.time():.3f}\n")
+        os.replace(part, target)
+    except OSError:
+        try:
+            part.unlink()
+        except OSError:
+            pass
 
 
 def send(root, rows, token, deadline):

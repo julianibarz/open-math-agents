@@ -99,6 +99,17 @@ function bounded<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
  * its one-write-a-second-per-key limit, an outage of either) cannot leave other isolates trusting; only both failing
  * every try can, and then this isolate keeps trying and alerting. The records are also the trip's durable alert: the
  * ALERT log lines are sampled with the Worker's logs (cloudflare.config.ts headSamplingRate).
+ *
+ * Round 3: a read latches the isolate off on either store's record, whatever the other store answered (a failed read
+ * of one store never hides the other's record).
+ *
+ * Accepted residual risk (round 3): if both stores reject every write of a trip (KV and D1 down or over quota together)
+ * and the isolate that found the mismatch then goes away (evicted, redeployed) before a later round succeeds, no record
+ * is left anywhere and the other isolates keep trusting. The trip's credit itself used GitHub's copy; the next audit
+ * mismatch (1 credit in AUDIT_ONE_IN) trips again. What an operator watches for: the "ALERT merged-source trust turned
+ * off" and "ALERT merged-source trust: the off switch could not be stored in KV|D1" log lines (sampled), and KV/D1
+ * write errors in the account's metrics. When only one store fails, the other store's record (the KV key or the D1
+ * row merged_source_trust) is still written, and it is the durable alert.
  */
 export function kvSourceTrust(kv: () => TrustKV | null, switchValue: unknown, random: () => number = Math.random,
   now: () => number = Date.now, options: TrustOptions = {}): SourceTrust {
@@ -183,15 +194,23 @@ export function kvSourceTrust(kv: () => TrustKV | null, switchValue: unknown, ra
       await Promise.resolve();
       let on = false;
       try {
-        const first = kv();
-        const second = options.record ? options.record() : undefined;
-        if (first !== null && second !== null) {
-          const [inKv, inD1] = await Promise.all([
-            bounded(first.get(TRUST_OFF_KEY, "text"), opMs, "KV get"),
-            second ? bounded(second.get(), opMs, "D1 get") : Promise.resolve(null),
-          ]);
-          on = inKv === null && inD1 === null;
-          if (!on) tripped = true; // a record is there: off for this isolate's life
+        // Round 3: each store's answer is taken on its own (allSettled): a record in one store latches the isolate off
+        // even when the other store's read fails. Promise.all dropped the record with the other's rejection, so the
+        // isolate was off only until its next read, which could find KV's copy not yet everywhere and D1 back.
+        const reads: Promise<string | null>[] = [];
+        let first: TrustKV | null = null, second: TrustRecord | null | undefined = undefined;
+        try { first = kv(); } catch { first = null; }
+        try { second = options.record ? options.record() : undefined; } catch { second = null; }
+        if (first !== null) reads.push(bounded(first.get(TRUST_OFF_KEY, "text"), opMs, "KV get"));
+        if (second) reads.push(bounded(second.get(), opMs, "D1 get"));
+        const answers = await Promise.allSettled(reads);
+        if (answers.some((a) => a.status === "fulfilled" && a.value !== null)) {
+          tripped = true; // a record is there: off for this isolate's life
+        } else {
+          const failed = answers.find((a): a is PromiseRejectedResult => a.status === "rejected");
+          if (failed) throw failed.reason;
+          // trusted only with both stores bound (D1 when options.record is given) and both answering "no record"
+          on = first !== null && second !== null;
         }
       } catch (e) {
         if (crossRequest(e)) throw e; // a promise of an ended request: each joiner reads again itself (joinFlight)

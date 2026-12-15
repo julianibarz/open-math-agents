@@ -124,6 +124,7 @@ def iter_submit(entries, send=post, single=post_single, memo=None):
                     rows = response.get("results")
                     if not isinstance(rows, list):
                         raise ValueError("missing results")
+                    memo["disabled"] = False  # (round 3) the server answered a batch call: its switch is on
                     seen = set()
                     for row in rows:
                         if not isinstance(row, dict):

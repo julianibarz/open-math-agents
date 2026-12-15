@@ -1331,7 +1331,8 @@ def site_blob_read(url, token, deadline):
     row goes to its staging tag. And the deadline covers the whole read, enforced while it runs: before, the timeout
     applied to each socket operation only, so a store that trickled bytes could hold the publisher indefinitely. Now a
     timer shuts the connection's socket down at the deadline, whatever the read is waiting for (connection, TLS,
-    headers or body)."""
+    headers or body). Round 3: a connection made after the timer fired (slow DNS or connect) is closed at once, the
+    connect is given only the time left, and so is every socket operation after it."""
     import http.client
     import socket
     import urllib.request
@@ -1339,17 +1340,34 @@ def site_blob_read(url, token, deadline):
     if left <= 0:
         return None
     sockets = []
+    # Round 3: set by the timer (cut). The timer could fire while the connection was still being made (DNS, connect):
+    # there was no socket to shut down yet, and the late connection then ran with no deadline at all. Every step after
+    # the connection is made, and every read, checks this flag (and the clock) first.
+    expired = threading.Event()
+    lock = threading.Lock()
+
+    def over():
+        return expired.is_set() or time.monotonic() >= deadline
 
     class Connection(http.client.HTTPSConnection):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             create = self._create_connection
 
-            def watched(*a, **k):
-                sock = create(*a, **k)
-                # a second descriptor of the same socket: TLS takes the first over (detach), and shutting this one
-                # down ends every wait on the connection, the handshake's included
-                sockets.append(sock.dup())
+            def watched(address, timeout=None, source_address=None, *rest):
+                # the connect's own timeout is the time left (round 3), not the read's whole budget
+                remaining = deadline - time.monotonic()
+                if expired.is_set() or remaining <= 0:
+                    raise TimeoutError('site blob read: deadline')
+                sock = create(address, remaining, source_address, *rest)
+                with lock:
+                    if over():   # connected late: the timer has already fired, and found nothing to cut
+                        sock.close()
+                        raise TimeoutError('site blob read: deadline')
+                    sock.settimeout(max(0.001, deadline - time.monotonic()))
+                    # a second descriptor of the same socket: TLS takes the first over (detach), and shutting this
+                    # one down ends every wait on the connection, the handshake's included
+                    sockets.append(sock.dup())
                 return sock
             self._create_connection = watched
 
@@ -1362,26 +1380,28 @@ def site_blob_read(url, token, deadline):
             return None   # urllib then raises HTTPError for the 3xx itself
 
     def cut():
-        for sock in sockets:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+        with lock:
+            expired.set()
+            for sock in sockets:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
     timer = threading.Timer(left, cut)
     timer.daemon = True
     timer.start()
     request = urllib.request.Request(url, headers={'Authorization': f'Bearer {token}'} if token else {})
     try:
         with urllib.request.build_opener(Handler, NoRedirect).open(request, timeout=left) as answer:
-            if getattr(answer, 'status', None) != 200:
+            if getattr(answer, 'status', None) != 200 or over():
                 return None
             data = bytearray()
-            while time.monotonic() < deadline:
+            while not over():
                 chunk = answer.read1(65536)
                 if not chunk:   # (a body shorter than its Content-Length was cut: not kept)
                     length = answer.headers.get('Content-Length', '')
                     complete = not length.isdigit() or int(length) == len(data)
-                    return bytes(data) if complete and time.monotonic() < deadline else None
+                    return bytes(data) if complete and not over() else None
                 data += chunk
                 if len(data) > SITE_BLOB_MAX:
                     return None
@@ -1390,8 +1410,10 @@ def site_blob_read(url, token, deadline):
         return None
     finally:
         timer.cancel()
-        for sock in sockets:
-            sock.close()
+        with lock:
+            expired.set()
+            for sock in sockets:
+                sock.close()
 
 
 SITE_BLOB_MAX = 2_000_000

@@ -488,6 +488,39 @@ test("trust round 2: every KV write failing still turns every isolate off, throu
   assert.equal(await kvSourceTrust(() => kv2, "1", () => 0.5, Date.now, { record: record2 }).on(), false);
 });
 
+// Round 3: each store's answer counts on its own. A record in one store latches the isolate off even when the other
+// store's read fails (Promise.all dropped it with the rejection: off for a minute only, then trusted again once the
+// next read found the failing store back and the record not visible, as KV's copy may not be everywhere yet).
+test("trust round 3: KV's record with D1 failing, or D1's record with KV failing, latches the isolate off", async () => {
+  const claimed = await claimedSource({ source: SRC, sourceBlob: hashObject(SRC) });
+  for (const holder of ["KV", "D1"]) {
+    let t = 1_000_000;
+    const kv = memoryKV();
+    const d1 = await sqliteD1();
+    const record = d1TrustRecord(() => d1);
+    if (holder === "KV") {
+      kv.values[TRUST_OFF_KEY] = JSON.stringify({ off: true });
+      d1.broken = true;                                 // D1 rejects every read
+    } else {
+      await record().put(JSON.stringify({ off: true }));
+      kv.broken = true;                                 // KV rejects every read
+    }
+    const trust = kvSourceTrust(() => kv, "1", () => 0.5, () => t, { record });
+    assert.equal(await trust.on(), false, `${holder}: off`);
+    // a minute later the failing store is back and the record cannot be seen (KV not propagated, the row gone): the
+    // isolate stays off, as it saw a record
+    kv.broken = false;
+    d1.broken = false;
+    delete kv.values[TRUST_OFF_KEY];
+    d1.db.exec("CREATE TABLE IF NOT EXISTS merged_source_trust (k TEXT PRIMARY KEY, v TEXT NOT NULL, at TEXT NOT NULL); DELETE FROM merged_source_trust");
+    t += 61_000;
+    assert.equal(await trust.on(), false, `${holder}: latched off`);
+    assert.deepEqual(await mergedSource(URL, claimed, answer(200, SRC), trust), { ok: true, src: SRC, from: "github" });
+    // (a fresh isolate over the same, now empty, stores is trusted: the latch is this isolate's)
+    assert.equal(await kvSourceTrust(() => kv, "1", () => 0.5, () => t, { record }).on(), true);
+  }
+});
+
 test("cloudflare.config.ts declares OMA_MERGED_SOURCE_TRUST off (the hourly deploy replaces dashboard variables)", async () => {
   const { readFileSync } = await import("node:fs");
   const cfg = readFileSync(new globalThis.URL("../cloudflare.config.ts", import.meta.url), "utf8");

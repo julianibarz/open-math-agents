@@ -121,27 +121,45 @@ if [[ $file =~ ^(proofs|reductions)/[A-Za-z0-9_.\'-]+\.lean$ && -n $merge_sha ]]
 fi
 # The credit ledger (lib/ledgercore.ts): one line per merged pull request in $LEDGER_FILE (set by the merger, which
 # posts the lines to the site's /api/ledger), so the credit shows even if the site's database loses it. Never in the
-# way of the credit itself.
-if [ -n "${LEDGER_FILE:-}" ]; then
+# way of the credit itself: its first argument caps it (seconds). In preparation (round 3), the merged file checked
+# above (merged_source, when it hashed to its blob id) spares ledger_entry.py its raw.githubusercontent.com read.
+ledger() {
+  [ -n "${LEDGER_FILE:-}" ] || return 0
+  local source=""
+  if [[ ${2:-} == prepare && -n $blob ]]; then source="$PWD/merged_source"; fi
   { printf '%s' "$pr" > ledger_pr.json && printf '%s' "$files" > ledger_files.json \
-    && timeout 40 python3 -I "$(dirname "$0")/ledger_entry.py" ledger_pr.json ledger_files.json; } >/dev/null 2>&1 || true
-fi
+    && LEDGER_SOURCE="$source" timeout "$1" python3 -I "$(dirname "$0")/ledger_entry.py" ledger_pr.json ledger_files.json; } >/dev/null 2>&1 || true
+}
+payload() {
+  jq -n --argjson pr "$pr" --argjson files "$files" --arg oidc "$oidc" --rawfile source merged_source --arg blob "$blob" '{
+    pr: $pr.number, oidc: $oidc, merged: $pr.merged, base: $pr.base.ref, handle: $pr.user.login, body: ($pr.body // ""),
+    mergeSha: $pr.merge_commit_sha, url: $pr.html_url, openedAt: ($pr.created_at // null), mergedAt: ($pr.merged_at // null),
+    files: [$files[] | {filename, status}]
+  } + (if $blob == "" then {} else {source: $source, sourceBlob: $blob} end)' > credit.json
+}
 oidc=""
+# Preparation (tools/writer_credit.py) performs the same ownership/source checks, but neither authenticates nor sends
+# credit. Round 3: it writes the payload first (whole: a rename), then the ledger step, given only the time left before
+# the caller stops this script (CREDIT_PREPARE_UNTIL_US, epoch microseconds, less a second): the payload does not
+# depend on the ledger, so a slow ledger read can no longer cost the credit.
+if [[ ${OMA_CREDIT_BATCH:-0} == 1 && -n ${CREDIT_PREPARE:-} ]]; then
+  payload
+  cp credit.json "$CREDIT_PREPARE.part" && mv -f "$CREDIT_PREPARE.part" "$CREDIT_PREPARE"
+  left=40
+  if [[ ${CREDIT_PREPARE_UNTIL_US:-} =~ ^[0-9]{1,20}$ ]]; then
+    us=$(( CREDIT_PREPARE_UNTIL_US - ${EPOCHREALTIME//[!0-9]/} - 1000000 ))
+    if (( us >= 40000000 )); then left=40; elif (( us >= 100000 )); then left=$(printf '%d.%06d' $(( us / 1000000 )) $(( us % 1000000 ))); else left=""; fi
+  fi
+  [ -z "$left" ] || ledger "$left" prepare
+  echo '{"prepared":true}'
+  exit 0
+fi
+ledger 40
 if [[ ${OMA_CREDIT_BATCH:-0} != 1 && -n ${ACTIONS_ID_TOKEN_REQUEST_URL:-} ]]; then
   oidc=$(curl -sS -m 30 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=lefttosolve.com" | jq -r '.value // ""')
 fi
-jq -n --argjson pr "$pr" --argjson files "$files" --arg oidc "$oidc" --rawfile source merged_source --arg blob "$blob" '{
-  pr: $pr.number, oidc: $oidc, merged: $pr.merged, base: $pr.base.ref, handle: $pr.user.login, body: ($pr.body // ""),
-  mergeSha: $pr.merge_commit_sha, url: $pr.html_url, openedAt: ($pr.created_at // null), mergedAt: ($pr.merged_at // null),
-  files: [$files[] | {filename, status}]
-} + (if $blob == "" then {} else {source: $source, sourceBlob: $blob} end)' > credit.json
-# Preparation performs the same ownership/source checks, but neither authenticates nor sends credit.
+payload
 if [[ ${OMA_CREDIT_BATCH:-0} == 1 ]]; then
-  if [[ -n ${CREDIT_PREPARE:-} ]]; then
-    cp credit.json "$CREDIT_PREPARE"
-    echo '{"prepared":true}'
-    exit 0
-  fi
   python3 -I "$(dirname "$0")/credit_batch.py" single credit.json
   exit $?
 fi

@@ -37,6 +37,9 @@ def main():
     src = None
     if os.path.isfile(os.path.join("base", path)):
         src = open(os.path.join("base", path), encoding="utf-8", errors="replace").read()
+    # tools/credit.sh in preparation: the merged file it checked against GitHub's blob id (no raw read needed)
+    if src is None and os.environ.get("LEDGER_SOURCE") and os.path.isfile(os.environ["LEDGER_SOURCE"]):
+        src = open(os.environ["LEDGER_SOURCE"], encoding="utf-8", errors="replace").read()
     sha = str(pr.get("merge_commit_sha") or "")
     if src is None and REPO and re.fullmatch(r"[0-9a-f]{40}", sha):
         try:

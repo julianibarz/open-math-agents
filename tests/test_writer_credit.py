@@ -185,7 +185,9 @@ class DurableCreditTest(unittest.TestCase):
                 self.assertEqual(credit.process(Path(temporary)), (90, 0))   # no time for a chunk: nothing starts
             prepare.assert_not_called()
             self.assertEqual(sent, [])
-            with patch.object(credit, 'SEND_SECONDS', 60):
+            # (round 3: 70, not 60: with the server's batch switch not known yet, the reserve is a batch call and a single,
+            # 35 s, and the GraphQL reads, 2 x 15 s, must end before it)
+            with patch.object(credit, 'SEND_SECONDS', 70):
                 self.assertEqual(credit.process(Path(temporary)), (90, 90))
         self.assertEqual(len(sent), 3)
 
@@ -354,7 +356,9 @@ class DurableCreditTest(unittest.TestCase):
                         pass
         self.assertEqual(claimed, 30)
         self.assertGreater(settled, 0)                        # 0 on 69b07c99: everything was ready too late
-        self.assertGreaterEqual(settled, 10)                  # about 16: what was ready at the reserve point
+        # what was ready at the reserve point: about 16 at 19e97288; round 3, about 7, as the first pass does not know
+        # the server's batch switch yet and also reserves a single (the next passes know it: MODE_FILE)
+        self.assertGreaterEqual(settled, 5)
         self.assertLess(settled, 30)                          # the rest (still preparing) is left to the lease
         self.assertEqual(len(sends), 1)
         self.assertEqual(sorted(int(i) for ack in acks for i in ack), sorted(pr - 1000 for pr in sends[0][1]))
@@ -363,6 +367,195 @@ class DurableCreditTest(unittest.TestCase):
         self.assertLessEqual(sends[0][0] + 2, began + 18)
         self.assertLess(ended - began, 18 + 2)
         self.assertEqual(alive, [])                           # every stopped preparation's children are gone too
+
+    @staticmethod
+    def alive(pids):
+        """The pids (a file of them, one a line) still running: a killed orphan nobody reaped is a zombie here, dead."""
+        found = []
+        for pid in map(int, pids.read_text().split()) if pids.exists() else []:
+            try:
+                if Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] != 'Z':
+                    found.append(pid)
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+        return found
+
+    @staticmethod
+    def kill_all(pids):
+        for pid in map(int, pids.read_text().split()) if pids.exists() else []:
+            try:
+                os.kill(pid, 9)
+            except ProcessLookupError:
+                pass
+
+    def test_bulk_switch_off_and_slow_github_settle_rows_on_consecutive_passes(self):
+        # Round 3 (P2): with the server's batch switch off and GitHub slow, each pass forgot the switch, reserved only a
+        # batch call (15 s), learned "off" at the reserve point, and then had less than the 20 s a single needs: 0 rows
+        # settled, pass after pass. A pass that does not know the switch now reserves a batch call and a single, and the
+        # switch a pass learned is kept for the next ones (MODE_FILE, MODE_SECONDS). Real processes and a real clock,
+        # every duration a fifth of production's (90 s pass, 15 s GraphQL timeout, 22 s per slow row, 20 s single).
+        os.environ['OMA_CREDIT_BATCH'] = '1'
+        rows = rows_of(range(1, 31))
+        inputs = {str(row['pr']).encode(): ({}, [{'filename': f"proofs/P{row['pr']}.lean", 'status': 'added'}])
+                  for row in rows}
+        batches, singles, acks = [], [], []
+
+        def post(items):
+            batches.append(time.monotonic())
+            return {'error': 'batch_disabled'}
+
+        def single(item):
+            time.sleep(0.1)
+            singles.append(item['pr'])
+            return 200, {'ok': True}
+
+        def store(query):
+            if 'claim_credit' in query:
+                return '\n'.join(json.dumps(row) for row in rows)
+            ids = query.split('ARRAY[')[1].split(']')[0].split(',')
+            acks.append(ids)
+            return '\n'.join(ids)
+        with TemporaryDirectory() as temporary:
+            root, bin_dir, pids = Path(temporary), Path(temporary) / 'bin', Path(temporary) / 'pids'
+            (root / 'base/tools').mkdir(parents=True)
+            bin_dir.mkdir()
+            # gh: the merged-file query never answers (GitHub slow), so every row prepares through the slow path
+            (bin_dir / 'gh').write_text('#!/bin/bash\nsleep 60 & echo $! >> "$PIDS"; wait\n')
+            (bin_dir / 'gh').chmod(0o755)
+            (root / 'base/tools/credit.sh').write_text(
+                '#!/bin/bash\n[[ -z ${CREDIT_SOURCE_FILE:-} ]] || exit 9\n'
+                'sleep 4.4 & echo $! >> "$PIDS"; wait\nprintf \'{"pr": %s}\' "$1" > "$CREDIT_PREPARE"\n')
+            settled = []
+            try:
+                with patch.dict(os.environ, REPO='o/r', PIDS=str(pids), PATH=f"{bin_dir}:{os.environ['PATH']}"), \
+                        patch.object(credit, 'SEND_SECONDS', 18), patch.object(credit, 'GRAPHQL_SECONDS', 3), \
+                        patch.object(credit, 'CHUNK_ESTIMATE', 4), patch.object(credit, 'ACK_SECONDS', 1), \
+                        patch.object(credit, 'FALLBACK_SECONDS', 5), \
+                        patch.object(credit_batch, 'BATCH_MIN_SECONDS', 2), patch.object(credit_batch, 'SINGLE_SECONDS', 4), \
+                        patch.object(credit, 'store', side_effect=store), \
+                        patch.object(credit, 'batch_inputs', side_effect=lambda numbers, exact: {n: inputs[n] for n in numbers}), \
+                        patch.object(credit_batch, 'post', side_effect=post), \
+                        patch.object(credit_batch, 'post_single', side_effect=single), \
+                        patch.object(credit_batch, 'token', return_value=''):
+                    for _ in range(2):
+                        began = time.monotonic()
+                        claimed, done = credit.process(root)
+                        self.assertEqual(claimed, 30)
+                        self.assertLess(time.monotonic() - began, 18 + 2)
+                        settled.append(done)
+                state = root / getattr(credit, 'MODE_FILE', 'credit-batch-mode')
+                mode = state.read_text().split() if state.exists() else []
+            finally:
+                self.kill_all(pids)
+        self.assertGreater(settled[0], 0)                     # 0 and 0 on 19e97288
+        self.assertGreater(settled[1], 0)
+        self.assertEqual(len(batches), 1)                     # the second pass knew the switch was off: no batch call
+        self.assertEqual(mode[:1], ['off'])
+        self.assertEqual(sum(settled), len(singles))
+        self.assertEqual(sorted(int(i) for ack in acks for i in ack), sorted(pr - 1000 for pr in singles))
+        # the remembered switch lasts MODE_SECONDS; an "off" carried over is not refreshed without a batch call
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.assertIsNone(credit.read_mode(root))
+            credit.write_mode(root, True)
+            self.assertIs(credit.read_mode(root), True)
+            credit.write_mode(root, False)
+            self.assertIs(credit.read_mode(root), False)
+            (root / credit.MODE_FILE).write_text(f'off {time.time() - credit.MODE_SECONDS - 1}\n')
+            self.assertIsNone(credit.read_mode(root))
+            (root / credit.MODE_FILE).write_text(f'off {time.time() - 60}\n')
+            with patch.object(credit.Pass, 'chunk'):
+                credit.Pass(root, rows, 't', time.monotonic() + 100).run()
+            self.assertLess(float((root / credit.MODE_FILE).read_text().split()[1]), time.time() - 59)
+
+    def test_bulk_slow_commit_api_and_slow_ledger_still_settle(self):
+        # Round 3 (P2): credit.sh could spend 8 s on the commit API and 20 s on the optional ledger read before it wrote
+        # its payload, and the 25 s cap on a slow-path row killed a credit that would have succeeded. The payload is now
+        # written before the ledger step, which gets only the time left. The real credit.sh, a fake gh whose commit read
+        # takes 1.6 s, and a fake ledger_entry.py taking 6 s (a fifth of production's: a 5 s cap).
+        os.environ['OMA_CREDIT_BATCH'] = '1'
+        rows = rows_of(range(1, 4))
+        text = 'theorem t : True := trivial\n'
+        blob = hashlib.sha1(b'blob %d\0' % len(text) + text.encode()).hexdigest()
+        pr = lambda row: dict(number=row['pr'], merged=True, merge_commit_sha=row['merge'], base={'ref': 'main'},
+                              user={'login': 'someone'}, body='', html_url=f"https://github.com/o/r/pull/{row['pr']}",
+                              created_at='2026-12-01T00:00:00Z', merged_at='2026-12-01T00:01:00Z')
+        inputs = {str(row['pr']).encode(): (pr(row), [{'filename': f"proofs/P{row['pr']}.lean", 'status': 'added'}])
+                  for row in rows}
+        commit = {'parents': [{'sha': 'f' * 40}], 'files': [
+            {'filename': f'proofs/P{n}.lean', 'status': 'added', 'sha': blob, 'patch': '@@ -0,0 +1 @@\n+' + text[:-1]}
+            for n in (1001, 1002, 1003)]}
+        items, acks = [], []
+
+        def post(batch):
+            items.extend(batch)
+            return {'results': [{'index': i, 'status': 200, 'body': {'ok': True}} for i in range(len(batch))]}
+
+        def store(query):
+            if 'claim_credit' in query:
+                return '\n'.join(json.dumps(row) for row in rows)
+            ids = query.split('ARRAY[')[1].split(']')[0].split(',')
+            acks.append(ids)
+            return '\n'.join(ids)
+        with TemporaryDirectory() as temporary:
+            root, bin_dir, pids = Path(temporary), Path(temporary) / 'bin', Path(temporary) / 'pids'
+            (root / 'base/tools').mkdir(parents=True)
+            bin_dir.mkdir()
+            (root / 'base/tools/credit.sh').write_bytes((ROOT / 'tools/credit.sh').read_bytes())
+            (root / 'commit.json').write_text(json.dumps(commit))
+            # gh: the bulk merged-file query fails at once (no bulk copy: the slow path); the commit read takes 1.6 s
+            (bin_dir / 'gh').write_text(
+                '#!/bin/bash\n[[ $2 == graphql ]] && exit 1\n'
+                'if [[ $2 == repos/o/r/commits/* ]]; then sleep 1.6 & echo $! >> "$PIDS"; wait; cat "$COMMIT"; exit 0; fi\n'
+                'exit 1\n')
+            (bin_dir / 'gh').chmod(0o755)
+            # ledger_entry.py: a raw read that takes 6 s (and a child of its own, to see it stopped)
+            (root / 'base/tools/ledger_entry.py').write_text(
+                'import os, subprocess, sys, time\n'
+                'child = subprocess.Popen(["sleep", "60"])\n'
+                'open(os.environ["PIDS"], "a").write(f"{os.getpid()}\\n{child.pid}\\n")\n'
+                'time.sleep(6)\n'
+                'open(os.environ["LEDGER_FILE"], "a").write("late\\n")\n')
+            try:
+                with patch.dict(os.environ, REPO='o/r', PIDS=str(pids), COMMIT=str(root / 'commit.json'),
+                                LEDGER_FILE=str(root / 'ledger.jsonl'), GIT_CEILING_DIRECTORIES=str(root),
+                                PATH=f"{bin_dir}:{os.environ['PATH']}"), \
+                        patch.object(credit, 'SEND_SECONDS', 18), patch.object(credit, 'GRAPHQL_SECONDS', 3), \
+                        patch.object(credit, 'CHUNK_ESTIMATE', 4), patch.object(credit, 'ACK_SECONDS', 1), \
+                        patch.object(credit, 'FALLBACK_SECONDS', 5), \
+                        patch.object(credit_batch, 'BATCH_MIN_SECONDS', 2), patch.object(credit_batch, 'SINGLE_SECONDS', 4), \
+                        patch.object(credit, 'store', side_effect=store), \
+                        patch.object(credit, 'batch_inputs', side_effect=lambda numbers, exact: {n: inputs[n] for n in numbers}), \
+                        patch.object(credit_batch, 'post', side_effect=post), \
+                        patch.object(credit_batch, 'token', return_value=''):
+                    claimed, settled = credit.process(root)
+                time.sleep(0.5)
+                alive = self.alive(pids)
+            finally:
+                self.kill_all(pids)
+        self.assertEqual((claimed, settled), (3, 3))          # (3, 0) on 19e97288: each row killed at its 5 s cap
+        self.assertEqual(sorted(item['pr'] for item in items), [1001, 1002, 1003])
+        self.assertTrue(all(item.get('sourceBlob') == blob and item.get('source') == text for item in items))
+        self.assertEqual(sorted(int(i) for ack in acks for i in ack), [1, 2, 3])
+        self.assertEqual(alive, [])                           # the cut ledger step and its child are gone
+
+    def test_run_capped_also_stops_what_gnu_timeout_started(self):
+        # Round 3: GNU timeout (credit.sh's `timeout 20 git`, `timeout 40 python3 ledger_entry.py`) moves itself and
+        # its command to a process group of its own, so killing the script's group left them running. run_capped now
+        # kills the script's whole session and its descendants.
+        with TemporaryDirectory() as temporary:
+            pids = Path(temporary) / 'pids'
+            try:
+                began = time.monotonic()
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    credit.run_capped(['bash', '-c', 'timeout 30 bash -c \'echo $$ >> "$1"; exec sleep 60\' _ "$0"; sleep 60',
+                                       str(pids)], 1)
+                self.assertLess(time.monotonic() - began, 1 + 3)
+                time.sleep(0.3)
+                self.assertEqual(len(pids.read_text().split()), 1)
+                self.assertEqual(self.alive(pids), [])            # the sleep under timeout ran on, on 19e97288
+            finally:
+                self.kill_all(pids)
 
     def test_bulk_reconnects_a_lost_psql_session_once_and_goes_on(self):
         os.environ['OMA_CREDIT_BATCH'] = '1'

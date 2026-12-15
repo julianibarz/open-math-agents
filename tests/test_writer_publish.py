@@ -580,6 +580,54 @@ class PublisherTest(unittest.TestCase):
             self.assertEqual(writer.site_blobs_from_store(cold, rows[:2]), 0)
             self.assertLess(time.monotonic() - began, 1.5 + 1)
 
+    def test_c1f_site_blob_reader_cuts_a_connection_made_after_its_deadline(self):
+        # Round 3 (P2): the timer that ends a read at its deadline shut down the sockets it knew; one still being made
+        # (slow DNS, a slow or delayed connect) when it fired was never cut, and a store then trickling its answer held
+        # the publisher as long as it liked. A connection made after the deadline is now closed at once.
+        import socket
+        cold = self.root / 'cold'
+        writer.git(self.root, 'clone', '-q', '--depth=1', '--single-branch', self.remote.as_uri(), cold)
+        data = b'theorem late : True := trivial\n'
+        blob = subprocess.run(['git', 'hash-object', '--stdin'], input=data, capture_output=True,
+                              check=True).stdout.decode().strip()
+        rows = [dict(lane='site', id=1, files=[dict(path='proofs/late.lean', blob=blob)],
+                     landing=dict(objects_ref='refs/tags/oma-lane/site/c1/x'))]
+
+        def trickle(handler):   # the right bytes, but the headers a few bytes every 0.25 s: about 6 s in all
+            raw = (b'HTTP/1.1 200 OK\r\n' + b''.join(b'X-Pad-%d: %s\r\n' % (i, b'p' * 10) for i in range(20))
+                   + b'Content-Length: %d\r\n\r\n' % len(data) + data)
+            for i in range(0, len(raw), 16):
+                handler.wfile.write(raw[i:i + 16])
+                handler.wfile.flush()
+                time.sleep(0.25)
+            handler.close_connection = True
+        store = self.blob_store({blob: trickle})
+        real_getaddrinfo, real_connect = socket.getaddrinfo, socket.create_connection
+
+        def slow_dns(*a, **k):
+            time.sleep(1.4)
+            return real_getaddrinfo(*a, **k)
+
+        def slow_connect(*a, **k):   # a connect the store accepts only after 1.4 s
+            time.sleep(1.4)
+            return real_connect(*a, **k)
+        for delayed in (patch.object(socket, 'getaddrinfo', slow_dns), patch.object(socket, 'create_connection', slow_connect)):
+            with patch.dict(os.environ, {'OMA_SITE_BLOB_URL': store.url()}), \
+                    patch.object(writer, 'SITE_BLOB_READ_SECONDS', 1, create=True), delayed:
+                began = time.monotonic()
+                kept = writer.site_blobs_from_store(cold, rows)
+                elapsed = time.monotonic() - began
+            self.assertEqual(kept, 0)
+            self.assertGreater(elapsed, 1.3)                  # (the delay did happen)
+            self.assertLess(elapsed, 1.4 + 0.8)               # closed when connected, past the deadline (~7 s on 19e97288)
+        self.assertEqual(writer.missing_blobs(cold, [blob]), {blob})
+        # and without the delay the same store's read ends at its deadline as before
+        with patch.dict(os.environ, {'OMA_SITE_BLOB_URL': store.url()}), \
+                patch.object(writer, 'SITE_BLOB_READ_SECONDS', 1, create=True):
+            began = time.monotonic()
+            self.assertEqual(writer.site_blobs_from_store(cold, rows), 0)
+            self.assertLess(time.monotonic() - began, 1 + 0.8)
+
     def test_one_vanished_pull_ref_does_not_split_the_remaining_fetch(self):
         self.setup_handoff()
         rows = []
