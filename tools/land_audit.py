@@ -1520,7 +1520,9 @@ def trim_unsent(text, budget=UNSENT_MAX):
         out.append([DROPPED_HEAD, '', f'- {dropped} older alert item{"s" if dropped > 1 else ""} could not be kept '
                     f'(the alerts could not be posted for several runs; what is kept unsent is capped at {budget} '
                     'characters, a MISMATCH, a FATAL or a stop never dropped): see the earlier runs\' summaries, and '
-                    'log.tsv and mismatch.tsv on land-audit-state'])
+                    'log.tsv and mismatch.tsv on land-audit-state' + alert_key('older-alerts-dropped')])
+        # (one fixed key, whatever the count: the notice is said at most once every UNRESOLVED_RETRY_S, even when a
+        # FATAL run keeps posting the same saved alert-unsent.md)
     return join_sections(out)
 
 

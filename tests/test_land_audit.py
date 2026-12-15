@@ -1584,6 +1584,21 @@ json.dump(st, open(os.path.join(d, 'store.json'), 'w'))
              '--fetch-problem', str(fx / 'r6fp-forced'), '--now', '2000')
     check6(not (p6 / 'FATAL').exists() and read(p6 / 'cursor').strip() == sm_tip and 'resumed from start_at' in r.stdout,
            f'(3) plan: the forced start_at resumes the scan: {read(p6 / "FATAL")!r} {r.stdout[-300:]} {r.stderr[-300:]}')
+
+    # (4) the 'older alerts dropped' notice carries a fixed key: FATAL runs that each post the same saved
+    # alert-unsent.md (their state is not saved) say it once, not once a run
+    g8 = gh_dir('r6gh3', [dict(number=62, title='land-audit alerts', body='x', open=True, t=T0, user='boss')],
+                roles={'boss': 'admin'})
+    uns8 = fx / 'r6unsent3.md'
+    saved8 = la.trim_unsent('**Land audit: needs attention**\n\n'
+                            + ''.join(f'- old {i} ' + 'w' * 600 + key(f'r6d{i}') + '\n' for i in range(80)))
+    check6('older alerts dropped' in saved8 and la.DROPPED.search(saved8) is not None,
+           f'(4) trim_unsent: the notice made, its count still read: {saved8[-400:]!r}')
+    for n8 in range(4):
+        uns8.write_text(saved8 + '\n')   # (a FATAL run: the state, so alert-unsent.md, as before the run)
+        post5(g8, '', T0 + 9000 + 600 * n8, ('--unsent', str(uns8)))
+    notes8 = [c['body'] for c in st5(g8)['comments'] if 'older alerts dropped' in c['body']]
+    check6(len(notes8) == 1, f'(4) alert: the dropped notice said once over 4 FATAL runs, not {len(notes8)} times')
     print(f'round 6: {len(R6)} failed')
 finally:
     shutil.rmtree(fx, ignore_errors=True)
