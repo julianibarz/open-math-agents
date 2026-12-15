@@ -1,21 +1,39 @@
 -- Rollback of 037_credit_queue.sql. PENDING REVIEW, NOT APPLIED. Run in one transaction
--- (psql -1 -v ON_ERROR_STOP=1 -f). Idempotent. Drops the four functions, the index and the two columns 037 added, and
+-- (psql -1 -v ON_ERROR_STOP=1 -f). Idempotent. Drops the four functions, the index and the three columns 037 added, and
 -- removes the ('037', 1) schema_version row; nothing else is touched (028's and 035's functions were never changed).
 -- Order: first unset OMA_CREDIT_BATCH on the merger (or leave it: writer_credit.py checks for the four functions every
--- pass and, without them, runs the per-row path). A row the bulk path deferred (next_attempt_at up to 6 h ahead) is
--- made due at once, as a failed row is after its 5-minute lease in the per-row path; its failed tries are dropped with
--- the column. Unacknowledged credits are kept, so nothing owed is lost. Independent of 035's and 036's rollbacks: it
--- can run before or after them.
+-- pass and, without them, runs the per-row path). A row the bulk path deferred (next_attempt_at up to 6 h ahead) or
+-- released to cool down (60 s) is made due at once (a released row at its kept place), as a failed row is after its
+-- 5-minute lease in the per-row path; its failed tries are dropped with the column. Unacknowledged credits are kept, so
+-- nothing owed is lost. Independent of 035's and 036's rollbacks: it can run before or after them.
+-- A pass still running (round 8): the rollback first takes credit in SHARE ROW EXCLUSIVE mode, which waits for any
+-- defer_credit or release_credit in flight to commit and holds every later one until the rollback commits. So the
+-- reset below sees every row a pass deferred before it, and no pass can defer a row after it: a later defer_credit or
+-- release_credit fails once 037 is gone (its function or column), and that pass's rows keep claim_credit's 5-minute
+-- lease, as on the per-row path. Without the lock, a pass deferring between the reset and the commit left its rows up to
+-- 6 h ahead. Every unclaimed, unacknowledged row with a future next_attempt_at is reset: only 037's functions set one
+-- (028's and 035's claims also set a claim). The lock also holds new credits (offer) back for the rollback's few ms.
 begin;
+do $$
+begin
+    if to_regclass('merger_handoff.credit') is not null then
+        lock table merger_handoff.credit in share row exclusive mode;
+    end if;
+end
+$$;
+-- (a statement of its own: its snapshot is taken once the lock is held, so it sees every deferral committed before)
 do $$
 begin
     if to_regclass('merger_handoff.credit') is null then
         return;  -- 028 is not applied: nothing of 037 can be there.
     end if;
     if exists (select from information_schema.columns where table_schema = 'merger_handoff' and table_name = 'credit'
-               and column_name = 'tries') then
-        update merger_handoff.credit set next_attempt_at = least(next_attempt_at, clock_timestamp())
-        where acknowledged_at is null and claim is null and tries > 0;
+               and column_name = 'place') then
+        update merger_handoff.credit set next_attempt_at = least(coalesce(place, clock_timestamp()), clock_timestamp())
+        where acknowledged_at is null and claim is null and next_attempt_at > clock_timestamp();
+    else
+        update merger_handoff.credit set next_attempt_at = clock_timestamp()
+        where acknowledged_at is null and claim is null and next_attempt_at > clock_timestamp();
     end if;
     if to_regclass('merger_handoff.schema_version') is not null then
         delete from merger_handoff.schema_version where migration = '037';
@@ -27,5 +45,6 @@ drop function if exists merger_handoff.release_credit(bigint, uuid, timestamptz)
 drop function if exists merger_handoff.defer_credit(bigint, uuid);
 drop function if exists merger_handoff.unresolved_credits(integer, interval);
 drop index if exists merger_handoff.credit_failing;
-alter table if exists merger_handoff.credit drop column if exists tries, drop column if exists first_failed_at;
+alter table if exists merger_handoff.credit drop column if exists tries, drop column if exists first_failed_at,
+    drop column if exists place;
 commit;

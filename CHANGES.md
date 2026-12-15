@@ -50,6 +50,14 @@
   handover. After 6 failed tries, or 24 h after the first, each failed try logs `ALERT writer credit <id> ...`, and
   `credit-unresolved` in the root lists every such row (from `unresolved_credits`, every pass). Rows are never dropped.
   Without 037 (the four functions), `OMA_CREDIT_BATCH=1` runs the per-row path, exactly as with the switch off.
+- Round 8: GitHub is read only for the rows a pass can start: the first 40 rows of the claim (the 30 slots and a
+  margin), then 100 more at a time only while fewer than 40 of the rows read need a read (1 GraphQL query a pass when
+  every read fails, instead of 4). A released row keeps its place (`credit.place`) but is claimed again only after a
+  60 s cooldown (`release_credit`), so passes no longer re-read the same unstarted rows every 20 s. The 4 oldest rows
+  that need a read go ahead of the fast rows, so the oldest slow row starts under any fast load, and a claimed row
+  placed over 2 h ago logs one `ALERT writer credit: <n> claimed rows placed over 2 h ago ...` line a pass. The queue
+  is used only when this role has EXECUTE on all four functions (`has_function_privilege`); otherwise the per-row path,
+  with one stderr line. 037 grants the four functions to every role that can run `claim_credit`.
 - Claim size: `OMA_WRITER_CREDIT_CLAIM` (1-500, read only with the bulk switch on); 32 with the bulk switch off, 400
   with it on (14 chunks of 30, well inside the lease and the 130 s; below the store's own cap of 500, `publisher_limits.credit_claim_batch`; 4 GraphQL
   input reads of 100). The store still caps it at 32 unless the sole publisher is in use (035 `effective_limits`).
@@ -70,7 +78,8 @@
   seen or made, keeps the isolate off for its life.
   `OMA_MERGED_SOURCE_TRUST` is declared in `cloudflare.config.ts` ("0"), since the hourly deploy replaces dashboard values.
 - Rollback: unset `OMA_CREDIT_BATCH` on the merger (writer_credit returns to per-row credit.sh at 32), then
-  optionally `037_credit_queue_rollback.sql` (deferred rows due at once, every credit kept), and
+  optionally `037_credit_queue_rollback.sql` (deferred and cooling rows due at once, every credit kept; it locks
+  `credit` first, so a pass deferring during the rollback cannot leave a row delayed), and
   `OMA_MERGED_SOURCE_TRUST` on the Worker. To re-enable trust after an audit trip, investigate, then delete the KV key
   and the D1 row (`DELETE FROM merged_source_trust`).
 

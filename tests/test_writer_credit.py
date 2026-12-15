@@ -60,6 +60,18 @@ def answer_all(states):
     return post, sent
 
 
+def failing_github(directory):
+    """Round 8: a fake gh in PATH that answers every call with a failure (no network) and logs it, one line a call.
+    Returns (the environment to patch in, a function counting the calls so far)."""
+    directory = Path(directory)
+    (directory / 'bin').mkdir()
+    (directory / 'bin/gh').write_text('#!/bin/bash\necho "$*" >> "$GH_LOG"\ncat > /dev/null\nexit 1\n')
+    (directory / 'bin/gh').chmod(0o755)
+    log = directory / 'gh.log'
+    env = dict(REPO='o/r', GH_LOG=str(log), PATH=f"{directory / 'bin'}:{os.environ['PATH']}")
+    return env, lambda: len(log.read_text().splitlines()) if log.exists() else 0
+
+
 def prepared(root, row, inputs, **_):
     return {'pr': row['pr'], 'oidc': '', 'merged': True, 'files': []}
 
@@ -75,7 +87,7 @@ class DurableCreditTest(unittest.TestCase):
         # statements run in CreditQueueStoreTest).
         self.released, self.deferred = [], []
         for name, mock in (
-                ('queue_ready', dict(return_value=True)),
+                ('queue_ready', dict(return_value='ready')),
                 ('release', dict(side_effect=lambda rows, token: (rows and self.released.append(
                     sorted(r['id'] for r in rows))) or len(rows))),
                 ('defer', dict(side_effect=lambda ids, token: (ids and self.deferred.append(sorted(ids))) or {})),
@@ -922,21 +934,26 @@ class DurableCreditTest(unittest.TestCase):
         self.assertEqual(settled, 90)                                     # 0 on 0edf78f: the first chunk used the pass
         self.assertEqual(sorted(pr for sent in sends for pr in sent), list(range(1031, 1121)))
         self.assertEqual(sorted(int(i) for ack in acks for i in ack), list(range(31, 121)))
-        self.assertEqual(sends[0], list(range(1031, 1061)))              # the healthy rows first, in the claim's order
+        # round 8: the 4 oldest unreadable rows (1-4) go first, then the healthy rows in the claim's order; 1-4 are held
+        # to their cap and unsent
+        self.assertEqual(sends[0], list(range(1031, 1057)))
         self.assertLessEqual(len([pr for pr in started_prs if pr <= 1030]), 30)
+        self.assertLessEqual({1001, 1002, 1003, 1004}, set(started_prs[:8]))   # (round 8: the oldest slow rows first)
         self.assertLess(ended - began, 18 + 2)
         self.assertEqual(alive, [])
 
     def test_bulk_rows_without_a_checked_local_file_are_capped_per_pass(self):
         # Round 5: at most NO_SOURCE_PER_PASS (one chunk) of the rows that may read GitHub are prepared in a pass, after
         # every row that reads nothing (a checked local file, or no source file to read); the rest stays claimed.
+        # Round 8: the OLDEST_SLOW oldest of them go first, ahead of the fast rows. (The slow rows here, 1-35, are
+        # fewer than READ_AHEAD, so the whole claim is read: see the GraphQL bound tests for more.)
         os.environ['OMA_CREDIT_BATCH'] = '1'
-        rows = rows_of(range(1, 76))
-        inputs = {str(row['pr']).encode(): ({}, [] if row['id'] > 70 else
+        rows = rows_of(range(1, 51))
+        inputs = {str(row['pr']).encode(): ({}, [] if row['id'] > 45 else
                                                 [{'filename': f"proofs/P{row['pr']}.lean", 'status': 'added'}])
                   for row in rows}
         sources = {str(row['pr']).encode(): (f"proofs/P{row['pr']}.lean", '0' * 40, b'x')
-                   for row in rows if 60 < row['id'] <= 70}
+                   for row in rows if 35 < row['id'] <= 45}
         calls = []
 
         def prepare(root, row, entry, deadline=None, source=None):
@@ -951,16 +968,18 @@ class DurableCreditTest(unittest.TestCase):
                     n: sources[n] for n in (str(row['pr']).encode() for row in group) if n in sources}), \
                 patch.object(credit, 'prepare', side_effect=prepare), \
                 patch.object(credit_batch, 'post', side_effect=post):
-            self.assertEqual(credit.process(Path(temporary)), (75, 45))    # (75, 75) on 0edf78f
+            self.assertEqual(credit.process(Path(temporary)), (50, 45))
         self.assertEqual(credit.NO_SOURCE_PER_PASS, credit.CHUNK)
-        # the rows that read nothing (61-75) first, then the first 30 of the others in the claim's order (1-30)
-        # (a chunk's rows are prepared by 8 workers at once: compare each chunk's set)
+        self.assertEqual(credit.OLDEST_SLOW, 4)
+        # the 4 oldest slow rows (1-4), the rows that read nothing (36-50), then the next 26 slow rows (5-30); 31-35 are
+        # released (a chunk's rows are prepared by 8 workers at once: compare each chunk's set)
         ids = [row for row, _ in calls]
         self.assertEqual(len(ids), 45)
-        self.assertEqual(set(ids[:30]), set(range(61, 76)) | set(range(1, 16)))
+        self.assertEqual(set(ids[:30]), set(range(1, 16)) | set(range(36, 51)))
         self.assertEqual(set(ids[30:]), set(range(16, 31)))
-        self.assertEqual([pr - 1000 for pr in sent[0]], list(range(61, 76)) + list(range(1, 16)))
-        self.assertEqual(sorted(pr - 1000 for chunk in sent for pr in chunk), list(range(1, 31)) + list(range(61, 76)))
+        self.assertEqual([pr - 1000 for pr in sent[0]], list(range(1, 5)) + list(range(36, 51)) + list(range(5, 16)))
+        self.assertEqual(sorted(pr - 1000 for chunk in sent for pr in chunk), list(range(1, 31)) + list(range(36, 51)))
+        self.assertEqual(self.released, [list(range(31, 36))])
 
     @staticmethod
     def proof_inputs(rows):
@@ -991,6 +1010,50 @@ class DurableCreditTest(unittest.TestCase):
         self.assertEqual(self.deferred, [sorted(tried)])
         self.assertEqual(self.released, [list(range(5, 11)) + list(range(37, 51))])
 
+    def test_bulk_graphql_reads_per_pass_are_bounded_by_the_slots_not_the_claim(self):
+        # Round 8: every GitHub read fails (a fake gh) and each pass gets the same 400 rows back (as 998ae9d released
+        # them, due at once). 998ae9d read the whole claim every pass: 4 GraphQL queries (one per 100 rows) to start
+        # REST_PER_PASS rows. Now a pass reads READ_AHEAD rows (the 30 slots and a margin) and stops: one query (no
+        # merged-file query without inputs). With every read answered, the whole claim is still read when its rows
+        # read nothing more (they are started): READ_AHEAD, then INPUT_CHUNK rows at a time.
+        os.environ['OMA_CREDIT_BATCH'] = '1'
+        rows = rows_of(range(1, 401))
+        tried = []
+
+        def prepare(root, row, entry, deadline=None, source=None):
+            tried.append(row['id'])
+        with TemporaryDirectory() as temporary:
+            github, queries = failing_github(temporary)
+            root = Path(temporary) / 'root'
+            root.mkdir()
+            per_pass = []
+            with patch.dict(os.environ, github), \
+                    patch.object(credit, 'store', side_effect=lambda q: '\n'.join(json.dumps(r) for r in rows)), \
+                    patch.object(credit, 'prepare', side_effect=prepare):
+                for _ in range(10):
+                    before = queries()
+                    self.assertEqual(credit.process(root), (400, 0))
+                    per_pass.append(queries() - before)
+        self.assertEqual(per_pass, [1] * 10)                     # [4] * 10 on 998ae9d
+        self.assertEqual(sorted(set(tried)), [1, 2, 3, 4])        # REST_PER_PASS a pass, deferred each time
+        self.assertEqual(self.released[0], list(range(5, 401)))
+        # every read answered and every row fast (a checked merged file): read in groups of 40, then 100
+        groups = []
+
+        def inputs(numbers, exact):
+            groups.append(len(numbers))
+            return {n: ({}, [{'filename': f'proofs/P{n.decode()}.lean', 'status': 'added'}]) for n in numbers}
+        with TemporaryDirectory() as temporary, \
+                patch.object(credit, 'store', side_effect=lambda q: '\n'.join(json.dumps(r) for r in rows)
+                             if 'claim_credit' in q else '\n'.join(q.split('ARRAY[')[1].split(']')[0].split(','))), \
+                patch.object(credit, 'batch_inputs', side_effect=inputs), \
+                patch.object(credit, 'merged_sources', side_effect=lambda group, found: {
+                    str(row['pr']).encode(): (f"proofs/P{row['pr']}.lean", '0' * 40, b'x') for row in group}), \
+                patch.object(credit, 'prepare', side_effect=prepared), \
+                patch.object(credit_batch, 'post', side_effect=answer_all({})[0]):
+            self.assertEqual(credit.process(Path(temporary)), (400, 400))
+        self.assertEqual(groups, [40, 100, 100, 100, 60])
+
     def test_claim_variable_is_ignored_with_the_switch_off(self):
         # Round 7 (Codex nit): with OMA_CREDIT_BATCH off, OMA_WRITER_CREDIT_CLAIM changes nothing: base's claim of 32,
         # through claim_credit (never the queue), whatever the variable says.
@@ -1015,7 +1078,7 @@ class DurableCreditTest(unittest.TestCase):
         # credit.sh per row, one acknowledgement each), and says so; no bulk pass, no release or deferral.
         os.environ['OMA_CREDIT_BATCH'] = '1'
         os.environ['OMA_WRITER_CREDIT_CLAIM'] = '400'
-        self.queue_ready.return_value = False
+        self.queue_ready.return_value = 'missing'
         rows = rows_of(range(1, 4))
         errors = io.StringIO()
         with TemporaryDirectory() as temporary, \
@@ -1272,6 +1335,10 @@ class CreditQueueStoreTest(unittest.TestCase):
                "and table_name = 'credit' and column_name = 'first_failed_at';") == '1':
             sql(f"UPDATE merger_handoff.credit SET first_failed_at = first_failed_at - interval '{seconds} seconds' "
                 'WHERE acknowledged_at IS NULL;')
+        if sql("select count(*) from information_schema.columns where table_schema = 'merger_handoff' "
+               "and table_name = 'credit' and column_name = 'place';") == '1':   # (round 8: a released row's place)
+            sql(f"UPDATE merger_handoff.credit SET place = place - interval '{seconds} seconds' "
+                'WHERE acknowledged_at IS NULL;')
 
     @staticmethod
     def acknowledged():
@@ -1305,15 +1372,22 @@ class CreditQueueStoreTest(unittest.TestCase):
         # a pass), one pass every 20 s. At 912500f every claimed row was leased 5 minutes, so passes 2 and 3 found
         # nothing due and the healthy rows waited (and the order lived in a state file). Now the rows not started are
         # released in their place, the failed ones deferred behind: 1-30, then 31-60, then 61-90 credited.
+        # Round 8: a released row cools down for RELEASE_COOLDOWN (60 s), so the passes here are a minute apart. On
+        # 028 (a claim of 32) the claim of pass 2 skips 31-32, which are cooling down (claim_credit picks by due time),
+        # and pass 3 takes them first (their place): 31-90 are all tried by pass 3 either way.
         self.credits(1, 90)
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             results = []
             for _ in range(3):
                 results.append(self.run_pass(root, lambda pr: pr > 60))
-                self.advance(20)
-        self.assertEqual([started for _, _, started, _ in results],
-                         [list(range(1, 31)), list(range(31, 61)), list(range(61, 91))])
+                self.advance(credit.RELEASE_COOLDOWN)
+        started = [started for _, _, started, _ in results]
+        self.assertEqual(started[0], list(range(1, 31)))
+        if self.v035:
+            self.assertEqual(started[1:], [list(range(31, 61)), list(range(61, 91))])
+        else:
+            self.assertEqual(started[1:], [list(range(33, 63)), [31, 32] + list(range(63, 91))])
         self.assertEqual(self.acknowledged(), set(range(61, 91)))
         # the stuck rows: each tried once, deferred (5 minutes after the first failure), none dropped
         self.assertEqual(sql('SELECT string_agg(DISTINCT tries::text, \',\') FROM merger_handoff.credit '
@@ -1333,13 +1407,16 @@ class CreditQueueStoreTest(unittest.TestCase):
             root = Path(temporary)
             claimed, settled, started, _ = self.run_pass(root, lambda pr: True, slow=range(1, 9))
             self.assertEqual((claimed, settled, started), (30, 0, list(range(1, 9))))
+            # (round 8: released to cool down RELEASE_COOLDOWN seconds, their place kept)
             due = sql('SELECT string_agg(review_id::text, \',\' ORDER BY review_id) FROM merger_handoff.credit '
-                      'WHERE claim IS NULL AND next_attempt_at <= now();')
-            self.advance(20)
+                      "WHERE claim IS NULL AND next_attempt_at BETWEEN now() + interval '50 seconds' "
+                      "AND now() + interval '60 seconds' AND place < now() - interval '1 second';")
+            self.advance(credit.RELEASE_COOLDOWN)
             claimed, settled, started, _ = self.run_pass(root, lambda pr: True)
         self.assertEqual((claimed, settled, started), (22, 22, list(range(9, 31))))
         self.assertEqual(self.acknowledged(), set(range(9, 31)))
-        # after pass 1: 9-30 were due again at once (released), with no try counted; 1-8 had one failed try each
+        # after pass 1: 9-30 were released (due after the cooldown, in their place), with no try counted; 1-8 had one
+        # failed try each
         self.assertEqual(due, ','.join(map(str, range(9, 31))))
         self.assertEqual(sql('SELECT string_agg(review_id || \':\' || tries, \',\' ORDER BY review_id) '
                              'FROM merger_handoff.credit WHERE tries > 0 OR review_id > 8;'),
@@ -1359,7 +1436,7 @@ class CreditQueueStoreTest(unittest.TestCase):
             _, _, started, _ = self.run_pass(root, good)
             self.assertEqual(started, [1])
             failed_once['done'] = True
-            first_new, credited_at, tried_new, placed_before = 2, None, set(), set()
+            first_new, credited_at, tried_new, placed_before, released = 2, None, set(), set(), set()
             for index in range(1, 31):
                 self.advance(20)
                 self.credits(first_new, 35)
@@ -1368,6 +1445,10 @@ class CreditQueueStoreTest(unittest.TestCase):
                     '(SELECT next_attempt_at FROM merger_handoff.credit WHERE review_id = 1);').split()}
                 first_new += 35
                 _, _, started, _ = self.run_pass(root, good)
+                # (round 8: the rows this pass released, cooling down)
+                released |= {int(i) for i in sql(
+                    'SELECT review_id FROM merger_handoff.credit WHERE acknowledged_at IS NULL AND claim IS NULL '
+                    'AND tries = 0 AND next_attempt_at > now();').split()}
                 tried_new |= set(started) - {1}
                 if 1 in self.acknowledged():
                     credited_at = index
@@ -1375,10 +1456,13 @@ class CreditQueueStoreTest(unittest.TestCase):
         # due about 15 passes after its failure; the (about 15 x 35) rows placed before it are prepared 30 a pass first
         self.assertIsNotNone(credited_at, 'the once-failed row was never retried')
         self.assertLessEqual(credited_at, 20)
-        # and new work is not starved either: every row that arrived before the retry fell due was prepared first
+        # and new work is not starved either: every row that arrived before the retry fell due was prepared first,
+        # except (round 8) rows a pass released: they cool down for RELEASE_COOLDOWN, and claim_credit (by due time)
+        # then claims them behind the rows that fell due before their cooldown ended, so the retry may come first. They
+        # keep their place once claimed. (028: the 2 of a 32-row claim not started; 035: the rows after READ_AHEAD.)
         self.assertGreater(len(placed_before), 35 * 12)
-        self.assertEqual(sorted(placed_before - tried_new), [])
-        self.assertEqual(credited_at, -(-(len(placed_before) + 1) // credit.NO_SOURCE_PER_PASS))
+        self.assertLessEqual(placed_before - tried_new, released)
+        self.assertLessEqual(credited_at, -(-(len(placed_before) + 1) // credit.NO_SOURCE_PER_PASS))
 
     def test_the_order_survives_a_handover(self):
         # Each pass is a new process with a new root (a handover: nothing kept locally). Rows 1-30 fail, 31-60 are
@@ -1452,6 +1536,133 @@ class CreditQueueStoreTest(unittest.TestCase):
             self.assertEqual(self.run_pass(root, lambda pr: True)[:2], (2, 2))
             self.assertEqual((root / credit.UNRESOLVED_FILE).read_text(), '')
         self.assertEqual(self.acknowledged(), {1, 2})
+
+    def test_unstarted_rows_cool_down_and_are_not_read_from_github_every_pass(self):
+        # Round 8: 400 rows, every GitHub read fails (a fake gh: no network), a pass every 20 s for 3 minutes. At
+        # 998ae9d each pass claimed and read all of them again (4 GraphQL queries, 36 in all) and started 4 (REST).
+        # Now a pass reads READ_AHEAD rows (1 query); the rows not started are released in their place and cool down
+        # RELEASE_COOLDOWN (60 s): passes 2-3 claim nothing and read nothing, pass 4 goes on at row 5.
+        if not self.v035:
+            self.skipTest("028's claim_credit caps a claim at 32 rows, one read group; the fake-store test covers it")
+        self.credits(1, 400)
+        per_pass, started = [], []
+        with TemporaryDirectory() as temporary:
+            github, queries = failing_github(temporary)
+            for index in range(9):
+                root = Path(temporary) / f'root{index}'
+                root.mkdir()
+                tried = []
+
+                def prepare(root, row, inputs, deadline=None, source=None):
+                    tried.append(row['id'])
+                before = queries()
+                with patch.dict(os.environ, github), patch.object(credit, 'prepare', side_effect=prepare), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    credit.process(root)
+                per_pass.append(queries() - before)
+                started.append(sorted(tried))
+                if index == 0:   # released: no try, due after the cooldown, the place kept
+                    released = sql(
+                        'SELECT count(*) FROM merger_handoff.credit c WHERE review_id > 4 AND claim IS NULL AND tries = 0 '
+                        "AND next_attempt_at > now() + interval '50 seconds' "
+                        "AND (to_jsonb(c) ->> 'place')::timestamptz < now();")
+                self.advance(20)
+        self.assertEqual(per_pass, [1, 0, 0, 1, 0, 0, 1, 0, 0])           # [4] * 9 on 998ae9d
+        self.assertEqual(released, '396')
+        self.assertEqual(started, [[1, 2, 3, 4], [], [], [5, 6, 7, 8], [], [], [9, 10, 11, 12], [], []])
+
+    def run_load_pass(self, root, slow_prs, started):
+        """Round 8: one pass in which the rows of slow_prs need a GitHub read (no checked merged file) and every other row
+        reads nothing more (1.4 s of preparation each); every row is credited. A short pass (SEND_SECONDS 6, the server's
+        batch switch known to be on: the reserve point 4.5 s in): three rounds of the 8 workers (24 rows) in the first
+        chunk, and no time for a second."""
+        def prepare(root, row, inputs, deadline=None, source=None):
+            started.append(row['id'])
+            if row['pr'] not in slow_prs:
+                time.sleep(1.4)
+            return prepared(root, row, inputs)
+        credit.write_mode(root, False)
+        with patch.object(credit, 'SEND_SECONDS', 6), patch.object(credit, 'GRAPHQL_SECONDS', 0.2), \
+                patch.object(credit, 'CHUNK_ESTIMATE', 1), patch.object(credit, 'ACK_SECONDS', 0.5), \
+                patch.object(credit_batch, 'BATCH_MIN_SECONDS', 1), patch.object(credit_batch, 'SINGLE_SECONDS', 1), \
+                patch.object(credit, 'batch_inputs', side_effect=lambda numbers, exact: {
+                    n: ({}, [{'filename': f'proofs/P{n.decode()}.lean', 'status': 'added'}]) for n in numbers}), \
+                patch.object(credit, 'merged_sources', side_effect=lambda group, inputs: {
+                    str(row['pr']).encode(): (f"proofs/P{row['pr']}.lean", '0' * 40, b'x')
+                    for row in group if row['pr'] not in slow_prs}), \
+                patch.object(credit, 'prepare', side_effect=prepare), \
+                patch.object(credit_batch, 'post', side_effect=answer_all({})[0]), \
+                contextlib.redirect_stderr(io.StringIO()):
+            return credit.process(root)
+
+    def test_the_oldest_slow_row_starts_under_heavy_fast_load(self):
+        # Round 8: row 1 needs a GitHub read; 60 rows that read nothing are behind it and 40 more arrive before every
+        # pass, more than a pass prepares (24). At 998ae9d the fast rows always went first, the pass ran out of
+        # time before row 1, and row 1 was released in its place, pass after pass: never started. Now the OLDEST_SLOW
+        # oldest rows that need a read go first: row 1 starts in the first pass.
+        self.credits(1, 61)
+        first_new, started_at = 62, None
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for index in range(1, 6):
+                started = []
+                self.run_load_pass(root, {1}, started)
+                if 1 in started:
+                    started_at = index
+                    break
+                self.advance(credit.RELEASE_COOLDOWN if hasattr(credit, 'RELEASE_COOLDOWN') else 20)
+                self.credits(first_new, 40)
+                first_new += 40
+        self.assertEqual(started_at, 1, 'the oldest slow row never started')   # None on 998ae9d
+        self.assertIn(1, self.acknowledged())
+
+    def test_alert_when_a_claimed_rows_place_is_hours_old(self):
+        # Round 8: a row that has waited PLACE_ALERT_SECONDS (2 h) in its place raises one ALERT line in the pass that
+        # claims it (naming the oldest); a pass without such a row raises none.
+        self.credits(1, 3)
+        sql("UPDATE merger_handoff.credit SET next_attempt_at = now() - interval '3 hours' WHERE review_id IN (1, 2);")
+        sql("UPDATE merger_handoff.credit SET next_attempt_at = now() - interval '4 hours' WHERE review_id = 2;")
+        with TemporaryDirectory() as temporary:
+            _, _, started, errors = self.run_pass(Path(temporary), lambda pr: pr == 3)
+            self.assertEqual(started, [1, 2, 3])
+            self.assertEqual(errors.count('ALERT writer credit:'), 1)
+            self.assertIn('ALERT writer credit: 2 claimed rows placed over 2 h ago; oldest 2 (PR 2) placed ', errors)
+            self.advance(3600)   # (rows 1 and 2 deferred 5 minutes: their places are now their new due times)
+            _, _, started, errors = self.run_pass(Path(temporary), lambda pr: True)
+        self.assertEqual(started, [1, 2])
+        self.assertNotIn('ALERT', errors)
+
+    def test_role_without_execute_on_the_queue_runs_the_per_row_path(self):
+        # Round 8: the merger's role can read and write the tables and run 028/035's functions, but not all of 037's
+        # (not granted). At 998ae9d queue_ready checked only that the functions exist: claim_credit_queue failed with
+        # permission denied and the pass credited nothing, every pass. Now has_function_privilege is checked on every
+        # one of them: without EXECUTE on any, the pass runs the per-row path and says so in one line.
+        role = 'oma_credit_test_noexec'
+
+        def drop():
+            if sql(f"select count(*) from pg_roles where rolname = '{role}';") == '1':
+                sql(f'DROP OWNED BY {role}; DROP ROLE {role};')
+        drop()
+        self.addCleanup(drop)
+        sql(f'CREATE ROLE {role} LOGIN; GRANT USAGE ON SCHEMA merger_handoff TO {role}; '
+            f'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA merger_handoff TO {role}; '
+            f'GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA merger_handoff TO {role};')
+        for revoked in (credit.QUEUE_FUNCTIONS, ('release_credit(bigint,uuid,timestamptz)',)):
+            self.reset()
+            self.credits(1, 40)
+            sql(f'GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA merger_handoff TO {role};'
+                + ''.join(f'REVOKE EXECUTE ON FUNCTION merger_handoff.{name} FROM {role};' for name in revoked))
+            errors = io.StringIO()
+            with TemporaryDirectory() as temporary, patch.dict(os.environ, PGUSER=role), \
+                    patch.object(credit, 'batch_inputs', side_effect=lambda numbers, exact: {n: ({}, []) for n in numbers}), \
+                    patch.object(credit, 'settle', side_effect=lambda root, row, inputs: row['pr'] % 2 == 0), \
+                    patch.object(credit, 'prepare', side_effect=AssertionError('no bulk preparation')), \
+                    contextlib.redirect_stderr(errors):
+                self.assertEqual(credit.process(Path(temporary)), (32, 16), revoked)
+            self.assertEqual(errors.getvalue().count('\n'), 1)
+            self.assertIn("needs EXECUTE on migration 037's functions for this role; this pass runs the per-row path",
+                          errors.getvalue())
+            self.assertEqual(sql('SELECT count(*) FROM merger_handoff.credit WHERE tries > 0;'), '0')
 
     def test_switch_off_never_touches_the_queue(self):
         # With the switch off (and OMA_WRITER_CREDIT_CLAIM set), the pass is base's: claim_credit with 32, no tries,

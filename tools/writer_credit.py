@@ -12,12 +12,16 @@ Two transports, chosen by OMA_CREDIT_BATCH (the bulk credit switch of tools/cred
   Round 7: the claim comes in the store's queue order (037_credit_queue.sql: claim_credit_queue); the rows the pass did
   not start are released in their place and the failed ones deferred with a growing delay, so the order across passes
   lives in the store. Without 037, the bulk switch runs the per-row path (the switch-off behaviour).
+  Round 8: GitHub is read only for the rows the pass can start (READ_AHEAD, then more only while the rows read are
+  mostly ones that read nothing more); a released row cools down RELEASE_COOLDOWN seconds in its place; the oldest
+  OLDEST_SLOW rows that need a read go ahead of the fast ones; and the queue is used only with EXECUTE on all of it.
 
 Claim size (OMA_WRITER_CREDIT_CLAIM, 1..500, read only with the switch on): 32 with the switch off; BULK_CLAIM with it
 on. The store caps it again (035 effective_limits: 32 unless the sole publisher is in use, then
 publisher_limits.credit_claim_batch, 500).
 """
 from concurrent.futures import ThreadPoolExecutor, wait
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -91,8 +95,9 @@ NO_SOURCE_PER_PASS = CHUNK
 # showed every such client-side order starves some rows (a state file lost at each handover, rows counted as tried
 # before they started, new rows always ahead of retries). Round 7: the order is the store's (037_credit_queue.sql).
 # claim_credit_queue returns the claim in queue order, (place, id), where a row's place is its next_attempt_at before
-# the claim. A claimed row this pass did not start (not prepared, or prepared and not sent) is released: due again at
-# once, in its place (release_credit). A row that was started and failed (no item, a refusal, owed, unconfirmed, a
+# the claim (round 8: or the place a released row kept, credit.place). A claimed row this pass did not start (not
+# prepared, or prepared and not sent) is released in its place (release_credit; round 8: due again after
+# RELEASE_COOLDOWN, not at once). A row that was started and failed (no item, a refusal, owed, unconfirmed, a
 # transport error) goes behind: due again after min(5 min x 2^tries, 6 h) (defer_credit), so the rows behind it come
 # first next pass, and a row is never dropped. New rows (placed at their creation) queue behind older due retries, and
 # a deferred row comes back behind them: plain FIFO by place. No share is reserved for never-tried rows: a row waits at
@@ -105,12 +110,36 @@ NO_SOURCE_PER_PASS = CHUNK
 # is never dropped: deferred at most 6 h at a time, until it is acknowledged.
 # credit_stop (035 admission 'full'): these rows are unacknowledged PR-lane credits, so they count, with no time limit,
 # as before: they are credits still owed, the cap is 5000 (in_use), and a held row is reported.
-# Without 037 (the four functions), a bulk pass runs the per-row path, exactly as with the switch off.
+# Without 037 (the four functions), or (round 8) without EXECUTE on any of them, a bulk pass runs the per-row path,
+# exactly as with the switch off.
+# Round 8: claim_credit picks by next_attempt_at, so a released row, cooling down, is claimed again behind the rows that
+# fell due before its cooldown ended (new rows and retries of up to RELEASE_COOLDOWN later), then prepared in its place
+# (ahead of them, once in the same claim). This is the price of not reading it again every pass.
 REST_PER_PASS = 4
 UNRESOLVED_FILE = 'credit-unresolved'
 HOLD_TRIES = 6
 HOLD_SECONDS = 24 * 3600
 UNRESOLVED_LIMIT = 1000
+# Round 8: GitHub reads only for the rows this pass can start. Before, read_inputs read the whole claim (4 + 4 GraphQL
+# queries for 400 rows) every pass, the pass started at most NO_SOURCE_PER_PASS rows that need a read (REST_PER_PASS
+# when every read failed) and released the rest due at once, so the next pass read them all again: about 720 queries
+# an hour for a few rows' progress. Now the claim is read in queue order, READ_AHEAD rows first (the slots and a
+# margin, one query), then INPUT_CHUNK rows at a time only while fewer than READ_AHEAD of the rows read need a read
+# (the rest read nothing more from GitHub and are started, so each further query buys progress). The rows not read are
+# released unstarted, like the rest. GraphQL queries per pass: 1 when every read fails (merged_sources asks nothing
+# without inputs), 2 when the first rows need a read; more only with fast rows to start.
+READ_MARGIN = 10
+READ_AHEAD = NO_SOURCE_PER_PASS + READ_MARGIN
+# Round 8: a released row (not started) keeps its place but is claimed again only after this cooldown (release_credit,
+# 037: 60 s, the SQL's constant). Before, it was due at once, so a pass every 20 s claimed and read it again.
+RELEASE_COOLDOWN = 60
+# Round 8: rows that need no read went first, always: under a steady load of fast rows, the time ran out before any
+# row that needs a read and the oldest of them never started (released in its place, pass after pass). Now the
+# OLDEST_SLOW oldest (by place) rows that need a read go first, ahead of the fast ones (within NO_SOURCE_PER_PASS and
+# REST_PER_PASS), so the oldest such row starts in the first pass that claims and reads it with fewer than
+# OLDEST_SLOW such rows ahead of it. A claimed row whose place is PLACE_ALERT_SECONDS old raises one ALERT line a pass.
+OLDEST_SLOW = 4
+PLACE_ALERT_SECONDS = 2 * 3600
 QUEUE_FUNCTIONS = ('claim_credit_queue(uuid,integer)', 'release_credit(bigint,uuid,timestamptz)',
                    'defer_credit(bigint,uuid)', 'unresolved_credits(integer,interval)')
 STAMP = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?'
@@ -132,10 +161,27 @@ def claim_size():
 
 
 def queue_ready():
-    """Round 7: whether the store has 037's queue (QUEUE_FUNCTIONS). One statement, before the bulk pass opens its
-    session: without it the pass runs the per-row path, exactly as with the switch off."""
-    checks = ' AND '.join(f"to_regprocedure('merger_handoff.{name}') IS NOT NULL" for name in QUEUE_FUNCTIONS)
-    return store(f'SELECT {checks};') == 't'
+    """Round 7: whether the store has 037's queue (QUEUE_FUNCTIONS) and (round 8) this role may run all of it: 'ready',
+    'missing' (037 not applied) or 'denied' (no EXECUTE on one of them). One statement, before the bulk pass opens its
+    session; anything but 'ready' runs the per-row path, exactly as with the switch off. Before round 8 a role without
+    the grant failed every pass (claim_credit_queue: permission denied) and credited nothing."""
+    names = [f"to_regprocedure('merger_handoff.{name}')" for name in QUEUE_FUNCTIONS]
+    present = ' AND '.join(f'{name} IS NOT NULL' for name in names)
+    allowed = ' AND '.join(f"coalesce(has_function_privilege({name}, 'EXECUTE'), false)" for name in names)
+    return store(f"SELECT CASE WHEN NOT ({present}) THEN 'missing' WHEN NOT ({allowed}) THEN 'denied' "
+                 "ELSE 'ready' END;")
+
+
+def stamp_seconds(text):
+    """Epoch seconds of a store timestamp (STAMP: row_to_json's ISO form, or psql's), any fraction length."""
+    text = str(text)
+    match = STAMP.fullmatch(text)
+    if match is None:
+        raise ValueError('invalid store timestamp')
+    zone = match.group(2) or '+00:00'
+    if len(zone) == 3:
+        zone += ':00'
+    return datetime.fromisoformat(text[:10] + 'T' + text[11:19] + zone).timestamp() + float(match.group(1) or 0)
 
 
 def claim(token, size=SERIAL_CLAIM, queue=False):
@@ -307,8 +353,8 @@ def acknowledge(ids, token):
 
 
 def release(rows, token):
-    """Round 7: these claimed rows were not started in this pass: due again at once, each in its place (release_credit),
-    in one statement. The number released (still claimed by us)."""
+    """Round 7: these claimed rows were not started in this pass: each keeps its place (release_credit), in one
+    statement; round 8: due again after RELEASE_COOLDOWN. The number released (still claimed by us)."""
     rows = sorted({row['id']: row for row in rows}.values(), key=lambda row: row['id'])
     if not rows:
         return 0
@@ -454,6 +500,7 @@ class Pass:
     def __init__(self, root, rows, token, deadline):
         self.root, self.rows, self.token, self.deadline = root, rows, token, deadline
         self.inputs, self.sources = {}, {}
+        self.read = 0            # rows of the claim read from GitHub (round 8: read_inputs)
         self.used = [0]          # REST fallbacks so far (bounded)
         self.memo = {}           # credit_batch's server switch, kept across chunks (and passes: MODE_FILE)
         self.carried = read_mode(root)
@@ -496,23 +543,26 @@ class Pass:
         return self.deadline - send - ACK_SECONDS
 
     def read_inputs(self):
-        """GraphQL inputs and merged files of every INPUT_CHUNK-row group of the claim (4 + 4 reads for 400 rows), read
-        before the first chunk so that the whole claim can be ordered (round 5: order). The groups are read at the same
-        time, each group's two reads one after the other: at most 2 x GRAPHQL_SECONDS, as the first chunk's reads took
-        before. They are not started unless they could end by the reserve point: those rows go to the bounded REST
-        fallback instead."""
-        if not self.rows or time.monotonic() + 2 * GRAPHQL_SECONDS > self.reserve_point():
-            return
-
-        def group_read(index):
-            group = self.rows[index * INPUT_CHUNK:(index + 1) * INPUT_CHUNK]
+        """GraphQL inputs and merged files of the rows this pass can start, in queue order (round 8): READ_AHEAD rows
+        first, then INPUT_CHUNK more at a time while fewer than READ_AHEAD of the rows read need a read (the others are
+        started, so each further read buys progress), one group after the other. Each group's two reads (inputs, then
+        merged files) take at most 2 x GRAPHQL_SECONDS; a group is not started unless it could end by the reserve
+        point. self.read: how many rows of the claim were read (or, with no time for a first read, READ_AHEAD: they
+        go to the bounded REST fallback). The rows after them are released unstarted. Before round 8 the whole claim
+        was read every pass (400 rows: 4 + 4 queries), though at most NO_SOURCE_PER_PASS of its slow rows could start."""
+        self.read = 0
+        while self.read < len(self.rows):
+            if time.monotonic() + 2 * GRAPHQL_SECONDS > self.reserve_point():
+                break
+            if sum(1 for row in self.rows[:self.read] if self.needs_read(row)) >= READ_AHEAD:
+                break   # enough rows that need a read for every slot: reading more would only release them
+            group = self.rows[self.read:self.read + (READ_AHEAD if self.read == 0 else INPUT_CHUNK)]
             inputs = inputs_for(group)
-            return inputs, merged_sources(group, inputs)
-        groups = range((len(self.rows) - 1) // INPUT_CHUNK + 1)
-        with ThreadPoolExecutor(max_workers=len(groups)) as pool:
-            for inputs, sources in pool.map(group_read, groups):
-                self.inputs.update(inputs)
-                self.sources.update(sources)
+            self.inputs.update(inputs)
+            self.sources.update(merged_sources(group, inputs))
+            self.read += len(group)
+        if self.read == 0:
+            self.read = min(len(self.rows), READ_AHEAD)
 
     def needs_read(self, row):
         """Whether preparing the row may read GitHub (the slow path): no GraphQL inputs (credit.sh's REST reads), or one
@@ -526,14 +576,18 @@ class Pass:
                 and SOURCE_PATH.fullmatch(str(files[0].get('filename', ''))) is not None)
 
     def order(self):
-        """Round 5: the claim in the order it is prepared: the rows that read nothing from GitHub first, across the
-        whole claim, then at most NO_SOURCE_PER_PASS of the others, each class in the claim's order (round 7: the
-        store's queue order). At most REST_PER_PASS of those slots go to rows without GraphQL inputs, counted while
-        the slots are filled, so bounded() drops none of them and every slot is prepared. The rows left out are
-        released at the end of the pass (release_credit): due again at once, in their place."""
-        fast = [row for row in self.rows if not self.needs_read(row)]
+        """The rows read (read_inputs) in the order they are prepared (round 5, round 8): first the OLDEST_SLOW oldest
+        rows that need a read, then the rows that read nothing from GitHub, then the other rows that need a read, up to
+        NO_SOURCE_PER_PASS of them in all; each class in the store's queue order (place). At most REST_PER_PASS of
+        those slots go to rows without GraphQL inputs, counted while the slots are filled, so bounded() drops none of
+        them and every slot is prepared. The rows left out are released at the end of the pass (release_credit): in
+        their place, due again after RELEASE_COOLDOWN.
+
+        Round 8: the oldest slow rows go first. Before, the fast rows always did: with enough of them to fill the pass,
+        the slow rows were never reached, and the oldest of them was released in its place pass after pass."""
+        read = self.rows[:self.read]
         picked, rest = [], REST_PER_PASS - self.used[0]
-        for row in self.rows:
+        for row in read:
             if len(picked) >= NO_SOURCE_PER_PASS:
                 break
             if not self.needs_read(row):
@@ -543,7 +597,27 @@ class Pass:
                     continue
                 rest -= 1
             picked.append(row)
-        return fast + picked
+        fast = [row for row in read if not self.needs_read(row)]
+        return picked[:OLDEST_SLOW] + fast + picked[OLDEST_SLOW:]
+
+    def alert_waiting(self):
+        """Round 8: one ALERT line when a claimed row's place is PLACE_ALERT_SECONDS old (it has waited that long while
+        due, behind other rows or released pass after pass), naming the oldest."""
+        now = time.time()
+        waiting = []
+        for row in self.rows:
+            try:
+                age = now - stamp_seconds(row.get('place'))
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if age >= PLACE_ALERT_SECONDS:
+                waiting.append((age, row))
+        if waiting:
+            age, row = max(waiting, key=lambda item: (item[0], -item[1]['id']))
+            print(f"ALERT writer credit: {len(waiting)} claimed rows placed over {PLACE_ALERT_SECONDS // 3600} h ago; "
+                  f"oldest {row['id']} (PR {row['pr']}) placed {row['place']} ({int(age // 60)} min)",
+                  file=sys.stderr, flush=True)
+        return len(waiting)
 
     def chunk(self, part):
         work = bounded(part, self.inputs, self.used)
@@ -592,6 +666,7 @@ class Pass:
         longest = CHUNK_ESTIMATE
         credit_batch.DEADLINE = self.deadline
         try:
+            self.alert_waiting()
             began = time.monotonic()
             if began + longest > self.deadline or began + 1 > self.reserve_point():
                 return self.settled   # not enough time for a chunk: nothing is read, everything is released
@@ -676,8 +751,12 @@ def process(root):
     if (root / 'budget_low').exists():
         return 0, 0
     token = str(uuid.uuid4())
-    if not bulk_on() or not queue_ready():
-        if bulk_on():
+    queue = queue_ready() if bulk_on() else None
+    if queue != 'ready':
+        if queue == 'denied':
+            print('writer credit: OMA_CREDIT_BATCH=1 needs EXECUTE on migration 037\'s functions for this role; this '
+                  'pass runs the per-row path', file=sys.stderr, flush=True)
+        elif bulk_on():
             print('writer credit: OMA_CREDIT_BATCH=1 needs migration 037 (claim_credit_queue); this pass runs the '
                   'per-row path', file=sys.stderr, flush=True)
         rows = claim(token, SERIAL_CLAIM)
