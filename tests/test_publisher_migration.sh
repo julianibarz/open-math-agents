@@ -102,6 +102,38 @@ q -c "select merger_handoff.admission(null, true)" >/dev/null
 [[ $(q -c "select path from merger_handoff.review_file") == proofs/a.lean ]]
 [[ $(q -c "select pending || ' ' || stage_members || ' ' || credit_stop || ' ' || credit_claim_batch
            from merger_handoff.publisher_limits") == '20000 500 5000 500' ]]
+# C1e, 036 (data only, on 035 revision >= 12): stage members 500 -> 1500, credit stop 5000 -> 25000 where still at 035's
+# defaults; no shape change; with the switch off every limit in force is still 028's. Applied twice, rolled back twice.
+row() { q -c "select pending || ' ' || stage_members || ' ' || credit_stop || ' ' || credit_claim_batch
+              from merger_handoff.publisher_limits"; }
+shape035=$(shape)
+apply 036_publisher_widen.sql
+apply 036_publisher_widen.sql
+[[ $(row) == '20000 1500 25000 500' && $(shape) == "$shape035" ]] || { echo "FAIL: 036 limits or shape" >&2; exit 1; }
+[[ $(q -c "select revision from merger_handoff.schema_version where migration = '036'") == 1 ]]
+[[ $(q -c "select revision from merger_handoff.schema_version where migration = '035'") == 12 ]]
+[[ $(limits) == '512 64 256 32 90 75 false' ]] || { echo "FAIL: 036 changed a limit in force while off" >&2; exit 1; }
+q -c "select merger_handoff.admission(now() + interval '1 hour', true)" >/dev/null
+[[ $(limits) == '20000 1500 25000 500 90 900 true' ]]
+q -c "select merger_handoff.admission(null)" >/dev/null
+q -1 -f "$repo/supabase/pending-review/036_publisher_widen_rollback.sql" >/dev/null
+q -1 -f "$repo/supabase/pending-review/036_publisher_widen_rollback.sql" >/dev/null
+[[ $(row) == '20000 500 5000 500' && $(shape) == "$shape035" ]] || { echo "FAIL: 036 rollback" >&2; exit 1; }
+[[ $(q -c "select count(*) from merger_handoff.schema_version where migration = '036'") == 0 ]]
+# A value set by hand is kept by 036 and by its rollback.
+q -c "update merger_handoff.publisher_limits set stage_members = 700" >/dev/null
+apply 036_publisher_widen.sql
+[[ $(row) == '20000 700 25000 500' ]] || { echo "FAIL: 036 overwrote a hand-set value" >&2; exit 1; }
+q -1 -f "$repo/supabase/pending-review/036_publisher_widen_rollback.sql" >/dev/null
+[[ $(row) == '20000 700 5000 500' ]]
+q -c "update merger_handoff.publisher_limits set stage_members = 500" >/dev/null
+# 036 refuses without 035 revision 12.
+q -c "update merger_handoff.schema_version set revision = 11 where migration = '035'" >/dev/null
+if q -1 -f "$repo/supabase/pending-review/036_publisher_widen.sql" >/dev/null 2>&1; then
+  echo "FAIL: 036 ran on 035 revision 11" >&2; exit 1
+fi
+q -c "update merger_handoff.schema_version set revision = 12 where migration = '035'" >/dev/null
+[[ $(row) == '20000 500 5000 500' ]]
 # Batch and site rows must be decided, settled and 72 h old before a rollback; shadow rows are simply dropped.
 q -c "select merger_handoff.offer(jsonb_build_object('lane', 'site', 'ref_key', 'c1:1', 'head', '$head',
         'checked_base', '$head', 'filing_at', '2026-12-13T10:00:00Z',
@@ -153,8 +185,14 @@ apply 035_publisher_rollback.sql
 apply 035_publisher_rollback.sql
 [[ $(shape) == "$before" ]]
 can 'jsonb, integer'
+# On 028 alone: 036 refuses, and its rollback has nothing to do.
+if q -1 -f "$repo/supabase/pending-review/036_publisher_widen.sql" >/dev/null 2>&1; then
+  echo "FAIL: 036 ran without 035" >&2; exit 1
+fi
+q -1 -f "$repo/supabase/pending-review/036_publisher_widen_rollback.sql" >/dev/null
+[[ $(shape) == "$before" ]]
 [[ $(q -c "select count(*) || ' ' || min(pr) from merger_handoff.review") == '1 19' ]]
 apply 035_publisher.sql
 [[ $(shape) == "$once" ]]
 can 'jsonb, integer, boolean'
-echo 'Migration 035 is idempotent, back-fills 028 rows, keeps 028 limits until use, keeps grants, and its rollback restores 028 exactly.'
+echo 'Migration 035 is idempotent, back-fills 028 rows, keeps 028 limits until use, keeps grants, and its rollback restores 028 exactly; 036 widens only the limits row and rolls back.'

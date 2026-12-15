@@ -12,8 +12,17 @@ NUMBER = re.compile(r'[1-9][0-9]{0,8}')
 IDENTITY = ('-c', 'user.name=oma-merger', '-c', 'user.email=oma-merger@users.noreply.github.com')
 
 
-def git(repo, *args, data=None):
-    return subprocess.check_output(['git', '-C', repo, *args], input=data, timeout=25)
+# C1e: a sole-publisher chain may hold up to MAX_CHAIN members (the control's width, tools/writer_publish.py MAX_WIDTH);
+# it is journaled in SEGMENT-member receipts (version 1), which every reader of 60 or fewer members accepts.
+MAX_CHAIN = 200
+SEGMENT = 32
+# How far recover() looks for its cursor: FIRST_DEPTH first (as before), RECOVERY_DEPTH once that whole window lacks it.
+FIRST_DEPTH = 512
+RECOVERY_DEPTH = 2048
+
+
+def git(repo, *args, data=None, timeout=25):
+    return subprocess.check_output(['git', '-C', repo, *args], input=data, timeout=timeout)
 
 
 def remote_receipt(repo):
@@ -104,10 +113,10 @@ def write_lane_receipt(repo, base, tip, lanes, previous):
 def prepare_chain(repo, spool, results, main, tip, previous):
     """Prepare compatible receipt segments for one atomic publication."""
     members = group_members(spool, results)
-    if not 1 <= len(members) <= 64 or members[-1][2] != tip:
+    if not 1 <= len(members) <= MAX_CHAIN or members[-1][2] != tip:
         raise ValueError('publisher group is incomplete')
-    for start in range(0, len(members), 32):
-        segment = members[start:start + 32]
+    for start in range(0, len(members), SEGMENT):
+        segment = members[start:start + SEGMENT]
         tip = segment[-1][2]
         verify_members(repo, segment, main, tip)
         previous = write_receipt(repo, main, tip, segment, previous)
@@ -129,6 +138,12 @@ def read_receipt(repo, commit):
     return [' '.join(member) for member in members]
 
 
+def receipt_chain(repo, tip, depth, timeout):
+    git(repo, 'fetch', '-q', '--no-tags', '--no-write-fetch-head', f'--depth={depth}', 'origin', REF, timeout=timeout)
+    return git(repo, 'log', '--first-parent', f'--max-count={depth}', '--format=%H', tip,
+               timeout=timeout).decode('ascii').splitlines()
+
+
 def recover(repo, credit_inbox, cursor_file):
     tip = remote_receipt(repo)
     try:
@@ -143,11 +158,14 @@ def recover(repo, credit_inbox, cursor_file):
         raise ValueError('invalid writer receipt cursor')
     # A stale checkpoint must retain its position. Stop if the entire interval
     # cannot be recovered, rather than advancing past unseen credit requests.
-    git(repo, 'fetch', '-q', '--no-tags', '--no-write-fetch-head', '--depth=512', 'origin', REF)
-    chain = git(repo, 'log', '--first-parent', '--max-count=512', '--format=%H', tip).decode('ascii').splitlines()
+    # C1e: 512 receipts first, as before; a full window without the cursor is read again RECOVERY_DEPTH deep (a turn of
+    # width 200 writes up to 7 segments and a lane receipt), and only that window's end stops recovery.
+    chain = receipt_chain(repo, tip, FIRST_DEPTH, 25)
+    if (cursor not in chain if cursor is not None else True) and len(chain) == FIRST_DEPTH:
+        chain = receipt_chain(repo, tip, RECOVERY_DEPTH, 40)  # (merger_loop.sh bounds the call at 45 s)
     if cursor is not None:
         chain = chain[:chain.index(cursor)]
-    elif len(chain) == 512:
+    elif len(chain) == RECOVERY_DEPTH:
         raise ValueError('writer receipt history exceeds the recovery window')
     if not chain:
         raise ValueError('missing receipt history')

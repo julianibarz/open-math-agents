@@ -939,12 +939,16 @@ class SolePublisherTest(PublisherTest):
         clock.write_text(f'{int(time.time()) - 600}\n')
         with patch.dict(os.environ, OMA_WRITER_CLOCK=str(clock)):
             self.assertEqual(self.spacing('OMA_WRITER_SPACING=1 writer_pacing_ready'), 0)
-        for text, expected in ((f'shadow {deadline}\n', 1), (f'off {deadline}\n', 1), ('use 1000000000\n', 1),
-                               (f'use {deadline} 61\n', 1), (f'use {deadline} 40\n', 0)):
+        # C1e: a width of 1-200 is use (61 and 200 too, which were off before C1e); 201, a leading zero and 0 are off.
+        for text, expected, width in ((f'shadow {deadline}\n', 1, None), (f'off {deadline}\n', 1, None),
+                                      ('use 1000000000\n', 1, None), (f'use {deadline} 201\n', 1, None),
+                                      (f'use {deadline} 060\n', 1, None), (f'use {deadline} 0\n', 1, None),
+                                      (f'use {deadline} 61\n', 0, 61), (f'use {deadline} 200\n', 0, 200),
+                                      (f'use {deadline} 40\n', 0, 40)):
             self.use(deadline, text)
             self.assertEqual(self.spacing('merger_publisher_use'), expected, text)
             self.assertEqual(writer.publisher_control(self.root, deadline),
-                             (40, deadline) if expected == 0 else None, text)
+                             (width, deadline) if expected == 0 else None, text)
         self.use(deadline)
         for row in self.rows:
             self.fake.rows[row['id']] = dict(row, lane='pr', ref_key=str(row['pr']), disposition=None,
