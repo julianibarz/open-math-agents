@@ -85,10 +85,15 @@ def item_id(source, commit, path, pr):
     return f"{source}:{commit}:{path or ''}:{pr or ''}"
 
 
-def commits(repo, cursor, main):
-    """main's first-parent commits after cursor, oldest first: (sha, parents, committer email, time, message)."""
-    raw = git(repo, 'log', '--first-parent', '--reverse', f'--max-count={SCAN_MAX}',
-              '--format=%H%x00%P%x00%ce%x00%ct%x00%B%x1e', f'{cursor}..{main}')
+def commits(repo, cursor, main, limit=None):
+    """main's first-parent commits after cursor, oldest first, the oldest `limit` (SCAN_MAX) of them: (sha, parents,
+    committer email, time, message). (Not log --reverse --max-count: that keeps the newest and skips the oldest.)"""
+    limit = limit or SCAN_MAX
+    shas = git(repo, 'rev-list', '--first-parent', '--reverse', f'{cursor}..{main}').split()
+    if not shas:
+        return []
+    end = shas[min(limit, len(shas)) - 1]
+    raw = git(repo, 'log', '--first-parent', '--reverse', '--format=%H%x00%P%x00%ce%x00%ct%x00%B%x1e', f'{cursor}..{end}')
     out = []
     for rec in raw.split('\x1e'):
         rec = rec.lstrip('\n')
@@ -153,7 +158,7 @@ def plan(args):
     acc = {(r['pr'], r['head']): r['t'] for r in remote if isinstance(r.get('pr'), int) and isinstance(r.get('head'), str)}
     for k, t in census_remote(args.census).items() if args.census else ():
         acc[k] = max(t, acc.get(k, 0))
-    scanned = commits(args.repo, cursor, main)
+    scanned = commits(args.repo, cursor, main, args.scan_max)
     for sha, parents, email, when, body in scanned:
         subject, _, rest = body.partition('\n')
         if SITE_SUBJECT.fullmatch(subject) and email == BOT_EMAIL and len(parents) == 1:
@@ -182,7 +187,7 @@ def plan(args):
     cut = now - KEEP_S
     prs = [r for r in prs if r.get('t', 0) >= cut]
     remote = [dict(pr=pr, head=head, t=t) for (pr, head), t in sorted(acc.items()) if t >= cut]
-    new_cursor = scanned[-1][0] if len(scanned) == SCAN_MAX else main
+    new_cursor = scanned[-1][0] if scanned else main
     # the plan: the oldest first, at most max_items, in shards of per_job
     todo = sorted(queue, key=lambda r: (r.get('landed', 0), r['id']))[:max(0, args.max_items)]
     per = max(1, args.per_job)
@@ -488,6 +493,7 @@ def main(argv):
     p.add_argument('--max-items', type=int, default=12)
     p.add_argument('--per-job', type=int, default=4)
     p.add_argument('--now', type=int, default=0)
+    p.add_argument('--scan-max', type=int, default=SCAN_MAX)
     a = sub.add_parser('audit')
     a.add_argument('--ws', required=True)
     a.add_argument('--plan', required=True)

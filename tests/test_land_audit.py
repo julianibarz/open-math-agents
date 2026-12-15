@@ -144,6 +144,14 @@ echo '{"verdict":"accepted","reason":"kernel accepted"}' > "$out"
     run_tool('plan', '--repo', str(mirror), '--state', str(st0), '--out', str(p1b), '--main', main1, '--census',
              str(census), '--start-at', c0, '--max-items', '2', '--per-job', '4', '--now', '2000')
     check(len(la.jsonl(p1b / 'plan.jsonl')) == 2 and (p1b / 'backlog').read_text().strip() == '3', 'plan: the cap')
+    # (the scan cap: the OLDEST commits first, the cursor at the last one read; the next plan reads on from there)
+    p1s, p1t = fx / 'p1s', fx / 'p1t'
+    run_tool('plan', '--repo', str(mirror), '--state', str(st0), '--out', str(p1s), '--main', main1, '--census',
+             str(census), '--start-at', c0, '--scan-max', '1', '--now', '2000')
+    check((p1s / 'cursor').read_text().strip() == c1 and len(la.jsonl(p1s / 'queue.jsonl')) == 3, 'plan: the scan cap reads the oldest first')
+    run_tool('plan', '--repo', str(mirror), '--state', str(p1s), '--out', str(p1t), '--main', main1, '--census',
+             str(census), '--now', '2000')
+    check((p1t / 'cursor').read_text().strip() == main1 and len(la.jsonl(p1t / 'queue.jsonl')) == 5, 'plan: the scan resumes at the cursor')
     # (a first run with no start_at begins at main: nothing old is audited)
     p1c = fx / 'p1c'
     run_tool('plan', '--repo', str(mirror), '--state', str(st0), '--out', str(p1c), '--main', main1, '--now', '2000')
