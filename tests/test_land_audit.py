@@ -1016,8 +1016,12 @@ now = int(os.environ.get('FAKE_NOW', '0'))
 iso = lambda t: time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t))
 if os.path.exists(os.path.join(d, 'fail')):
     sys.exit(1)
-if a[0] == 'api':
-    url = next(x for x in a[1:] if x.startswith('repos/'))
+if a[:2] == ['api', 'search/issues']:
+    for i in st['issues']:
+        if i['title'] == 'land-audit alerts' and i['open'] and 'q=repo:o/r is:issue is:open in:title "land-audit alerts"' in a:
+            print(i['number'])
+elif a[0] == 'api':
+    url = next((x for x in a[1:] if x.startswith('repos/')), '')
     since = (re.search(r'since=([^&]+)', url) or [None, ''])[1]
     m = re.fullmatch(r'repos/o/r/issues/([0-9]+)/comments.*', url)
     if m:
@@ -1031,8 +1035,9 @@ if a[0] == 'api':
                 print(i['body'])
     elif url.startswith('repos/o/r/issues?') and 'creator=github-actions%5Bbot%5D' in url and 'state=open' in url:
         for i in st['issues']:
-            if i['title'] == 'land-audit alerts' and i['open']:
+            if i['title'] == 'land-audit alerts' and i['open'] and not os.path.exists(os.path.join(d, 'by-search')):
                 print(i['number'])
+
 elif a[:2] == ['issue', 'create']:
     title = a[a.index('--title') + 1]; body = open(a[a.index('--body-file') + 1]).read()
     st['issues'].append(dict(number=100 + len(st['issues']), title=title, body=body, open=True, t=now))
@@ -1071,11 +1076,18 @@ json.dump(st, open(os.path.join(d, 'store.json'), 'w'))
     r = post('**Land audit stopped scanning**: x' + key('fatal') + '\n', T0 + 7 * 3600, issue='7')
     s_ = store()
     check4(len(s_['comments']) == 3 and s_['comments'][2]['issue'] == 7, '(0) alert: LAND_AUDIT_ISSUE named: commented there')
+    # (the bot's login not matched by the issues list: found by its exact title (search), never a second issue)
+    (gha / 'by-search').write_text('')
+    r = post(body2 + '- five' + key('u5') + '\n', T0 + 7 * 3600 + 60)
+    (gha / 'by-search').unlink()
+    s_ = store()
+    check4(len(s_['issues']) == 1 and len(s_['comments']) == 4 and s_['comments'][3]['issue'] == 100 and 'five' in s_['comments'][3]['body'],
+           f'(0) alert: the issue found by its title when the login is not matched: {s_["comments"][3:]} {r.stderr[-300:]}')
     (gha / 'fail').write_text('')
     r = post(body2 + '- four' + key('u4') + '\n', T0 + 8 * 3600)
     (gha / 'fail').unlink()
     s_ = store()
-    check4(len(s_['issues']) == 1 and len(s_['comments']) == 3, '(0) alert: the lookup failing opens no issue')
+    check4(len(s_['issues']) == 1 and len(s_['comments']) == 4, '(0) alert: the lookup failing opens no issue')
     alert_step = [x for x in steps if 'alert' in str(x.get('name', '')).lower()]
     check4(bool(alert_step) and 'land_audit.py alert ' in alert_step[0]['run'] and 'gh issue create' not in wf4
            and 'gh issue comment' not in wf4, '(0) workflow: the alert goes through land_audit.py alert (no issue a run)')
@@ -1172,8 +1184,8 @@ json.dump(st, open(os.path.join(d, 'store.json'), 'w'))
                f'(2) e2e: the pending stop written first, from the damaged state branch: {r.returncode} {r.stdout[-300:]} {r.stderr[-300:]}')
         r = sh('bash', '-c', step('and alert'), cwd=ws7, env=ghpath, ok=False)
         s_ = store()
-        check4(r.returncode == 0 and len(s_['issues']) == 1 and len(s_['comments']) == 4 and 'pending stop' in s_['comments'][3]['body'],
-               f'(0) e2e: the alert step comments on the one alerts issue: {r.stdout[-300:]} {r.stderr[-300:]} {s_["comments"][3:]}')
+        check4(r.returncode == 0 and len(s_['issues']) == 1 and len(s_['comments']) == 5 and 'pending stop' in s_['comments'][4]['body'],
+               f'(0) e2e: the alert step comments on the one alerts issue: {r.stdout[-300:]} {r.stderr[-300:]} {s_["comments"][4:]}')
     except Exception as error:
         check4(False, f'(2) e2e: the record job steps: {error!r}')
     print(f'round 4: {len(R4)} failed')

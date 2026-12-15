@@ -1403,6 +1403,15 @@ def alert(args):
                   'summary has the alert)')
             return 0
         nums = sorted(int(x) for x in r.stdout.split() if x.isdigit())
+        if not nums:
+            # (none by the bot's login: the search by its exact title too, whoever opened it, before one is opened)
+            r = call('api', 'search/issues', '-X', 'GET', '-f', f'q=repo:{args.repo_name} is:issue is:open in:title "{ALERT_TITLE}"',
+                     '--jq', f'.items[] | select(.title == "{ALERT_TITLE}") | .number')
+            if r is None:
+                print("::warning title=Land audit::the alerts issue could not be looked up: no comment posted (the "
+                      "run's summary has the alert)")
+                return 0
+            nums = sorted(int(x) for x in r.stdout.split() if x.isdigit())
         issue = str(nums[0]) if nums else ''
     said = set()
     if issue:
