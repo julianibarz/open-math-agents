@@ -402,8 +402,8 @@ backlog_pass_pid() {  # prints the pid of the recorded backlog pass while it run
 BACKLOG_STOP_FILE="$ROOT/backlog.stop"
 BACKLOG_STOP_ASKED=""
 rm -f "$BACKLOG_STOP_FILE"
-backlog_pass_request_stop() {  # ask a running pass to end after its current pull request (nothing runs: nothing to do)
-  backlog_pass_pid > /dev/null || return 0
+backlog_pass_request_stop() {  # ask a running pass to end after its current pull request. Round 7: the file is
+  # created even when no pass runs, so none starts during the restart's drain (the pollers run on: backlog_due).
   [[ -e $BACKLOG_STOP_FILE && $BACKLOG_STOP_ASKED =~ ^[0-9]+$ ]] || BACKLOG_STOP_ASKED=$(date -u +%s)
   : > "$BACKLOG_STOP_FILE"
 }
@@ -1337,7 +1337,11 @@ verdict() {  # $1 run id, $2 head sha, $3 attempt, $4 url, $5 old (1/0), $6 slot
   git -C "$B" clean -fdq -- proofs reductions statements 2>/dev/null || true
 }
 refresh   # LAST_REFRESH stays 0: the first pass refreshes again and sees a new merger_loop.sh at once
-configure_durable_writer || exit 1
+if ! configure_durable_writer; then
+  # Round 7: restarted in place, the state is this job's own (saved before the exec): save it again before the exit.
+  if [[ -n ${MERGER_RESUME:-} ]]; then state_save || echo "merger: state save failed" >&2; fi
+  exit 1
+fi
 if [[ -z ${MERGER_RESUME:-} ]]; then
   state_load || { echo "merger: checkpoint restore failed, leaving saved state intact" >&2; exit 1; }
   rm -f /tmp/oma-last-group-push.ordinary || exit 1
@@ -1754,13 +1758,17 @@ while [ "$(date -u +%s)" -lt "$END" ]; do
         restart_log "restart: could not request durable writer stop"
         continue
       fi
-      backlog_pass_request_stop   # (the pass winds down during the drain)
+      backlog_pass_request_stop   # (the pass winds down during the drain; none starts in it)
       restart_drain; stop_pollers
       # C1e: a running backlog pass sourced the old merger_spacing.sh (it reads the publisher control before each API
       # merge with that copy): it stops with the old version; the new one starts its own pass later. Round 2: read from
       # BACKLOG_PID_FILE (slow_poll, which started it, is a subshell: its BPID never reached this loop). A pass still
       # alive after the kill keeps its record, so the new version starts no second pass over its checkout.
-      backlog_pass_stop "restart" || :
+      # Round 7: the checkpoints stopped with the pollers: save before the wait, so a late restart that runs out of
+      # time (or a new version that cannot read the writer ownership) keeps the state. The wait has the shutdown's
+      # end-of-job cap (END + MERGER_FINAL_DRAIN_AFTER_END + 60, 5 s at least).
+      state_save || restart_log "restart: could not save the state before the backlog pass's stop"
+      backlog_pass_stop "restart" $(( END + ${MERGER_FINAL_DRAIN_AFTER_END:-1350} + 60 )) || :
       wait_durable_writer || exit 1
       export MERGER_RESUME=1 MERGER_START=$START MERGER_END=$END MERGER_BPID="" MERGER_LAST_BACKLOG=$NOW MERGER_INITIAL_BACK=$INITIAL_BACK
       restart_log "restart: exec new version"

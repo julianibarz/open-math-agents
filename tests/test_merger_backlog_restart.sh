@@ -9,6 +9,8 @@
 # by an older loop still blocks a second pass; the shutdown stops it. Round 3: the stop is graceful (BACKLOG_STOP_FILE):
 # a pass that checks the file finishes the pull request it is on and ends, unkilled; one that does not end is killed
 # after BACKLOG_STOP_WAIT; no new pass starts while a stop is asked for; a new loop removes a stale stop file.
+# Round 7: a restart late in the job saves the state before the pass's wait and that wait ends at the shutdown's cap
+# (END + 1350 + 60); the stop file is created before the drain even when no pass runs, so none starts during it.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 loop="$repo/tools/merger_loop.sh"
@@ -40,6 +42,9 @@ echo $$ > "$ROOT/pass.pid"; sleep 600 & echo $! > "$ROOT/grandchild.pid"; touch 
 while :; do sleep 0.2; done
 EOF
 backlog_ready() { backlog_due; }
+END=$(( $(date -u +%s) + 7200 ))
+# The restart's checkpoint (state_save: tests/test_merger_checkpoint.sh): record whether the pass still ran at the save.
+state_save() { if backlog_pass_pid > /dev/null; then echo "alive $(date -u +%s)"; else echo "none $(date -u +%s)"; fi >> "$ROOT/saves.log"; }
 review_disk_fits() { return 0; }
 remaining() { echo 5000; }
 SZ=0; LAST_BACKLOG=0; LAST_BACKLOG_COPY=0; LAST_STATE=0; : > "$ROOT/queue.tsv"; cd "$ROOT"
@@ -108,6 +113,7 @@ END=$(( $(date -u +%s) - 1400 ))   # (the job's end: the shutdown's stop waits a
 shutdown=$(awk '/^final_drain \$\(\( END/ { on = 1; next } on && /backlog_pass_stop/ { print; exit } on && /^[a-z]/ && !/^#/ { exit }' "$loop")
 [[ -n $shutdown ]]
 eval "$shutdown" > /dev/null
+END=$(( $(date -u +%s) + 7200 ))
 for p in "$PASS" "$GRAND"; do gone "$p" || { echo "backlog process $p survived the shutdown" >&2; exit 1; }; done
 
 # C1e round 3: a graceful stop. The pass (tools/backlog_pass.sh) checks BACKLOG_STOP_FILE before each pull request;
@@ -165,6 +171,61 @@ t0=$SECONDS
 BACKLOG_STOP_WAIT=2 backlog_pass_stop restart > "$ROOT/restart.out"
 (( SECONDS - t0 <= 1 )) && gone "$PASS" && grep -q "restart: stopping the backlog pass" "$ROOT/restart.out"
 grep -q 'wait=${BACKLOG_STOP_WAIT:-1320}' "$loop" && grep -q '(( 10#$wait <= 1350 )) || wait=1320' "$loop"
+
+# (round 7) A restart late in the job. The checkpoints stopped with the pollers, so the state is saved before the
+# backlog pass's wait (the pass still runs at the save), and that wait ends at the shutdown's cap (END + 1350 + 60, 5 s
+# at least), not 1320 s after the request: here 3 s are left before the cap, with the default BACKLOG_STOP_WAIT.
+block=$(sed -n '/new version on main, restarting in place/,/exec bash "\$SELF"/p' "$loop")
+awk '
+  /backlog_pass_request_stop/ { req = NR }
+  /restart_drain; stop_pollers/ { drain = NR }
+  /^ *state_save/ { save = NR }
+  /backlog_pass_stop "restart"/ { stop = NR }
+  /wait_durable_writer/ { waited = NR }
+  END { exit !(req && req < drain && drain < save && save < stop && stop < waited) }
+' <<< "$block" || { echo "the restart does not ask, drain, save, then wait for the pass" >&2; exit 1; }
+cat > "$ROOT/base/tools/backlog_pass.sh" <<'EOF2'
+# ignores BACKLOG_STOP_FILE
+echo $$ > "$ROOT/pass.pid"; sleep 600 & echo $! > "$ROOT/grandchild.pid"
+while :; do sleep 0.2; done
+EOF2
+rm -f "$ROOT/pass.pid" "$ROOT/grandchild.pid" "$ROOT/slowpoll-bpid" "$ROOT/saves.log"
+slow_poll & SPPID=$!
+waitfor "$ROOT/pass.pid"; waitfor "$ROOT/grandchild.pid"; PASS=$(cat "$ROOT/pass.pid"); GRAND=$(cat "$ROOT/grandchild.pid")
+backlog_pass_request_stop; stop_pollers
+END=$(( $(date -u +%s) - 1350 - 60 + 3 ))
+t0=$SECONDS
+( unset BACKLOG_STOP_WAIT MERGER_FINAL_DRAIN_AFTER_END; eval "$restart_lines" ) > "$ROOT/restart.out" 2>&1 & LATE=$!
+for _ in $(seq 60); do gone "$LATE" && break; sleep 0.5; done
+if ! gone "$LATE"; then
+  kill -KILL "$LATE" 2>/dev/null || :; wait "$LATE" 2>/dev/null || :
+  echo "the late restart's wait for the backlog pass was not capped at END + 1410" >&2; exit 1
+fi
+wait "$LATE"
+(( SECONDS - t0 <= 12 ))
+grep -q "restart: stopping the backlog pass" "$ROOT/restart.out"
+for p in "$PASS" "$GRAND"; do gone "$p" || { echo "backlog process $p survived the late restart" >&2; exit 1; }; done
+[[ -s $ROOT/saves.log ]] || { echo "the late restart did not save the state" >&2; exit 1; }
+[[ $(wc -l < "$ROOT/saves.log") == 1 ]] && grep -q '^alive ' "$ROOT/saves.log" ||
+  { echo "the late restart did not save the state before the backlog pass's wait" >&2; cat "$ROOT/saves.log" >&2; exit 1; }
+[[ ! -e $ROOT/backlog.stop && ! -e $ROOT/backlog.pid ]]
+END=$(( $(date -u +%s) + 7200 ))
+
+# (round 7) No new pass during the restart's drain: the restart's own request creates the stop file even when no pass
+# runs, and a slow_poll running on through the drain (the pollers stop after it) starts nothing.
+rm -f "$ROOT/pass.pid" "$ROOT/grandchild.pid" "$ROOT/slowpoll-bpid" "$ROOT/saves.log" "$ROOT/backlog.stop"
+! backlog_pass_pid > /dev/null
+req=$(sed -n '/new version on main, restarting in place/,/restart_drain; stop_pollers/p' "$loop" | grep -m1 'backlog_pass_request_stop')
+eval "$req"
+[[ -e $ROOT/backlog.stop ]] || { echo "the restart's request made no stop file while no pass ran" >&2; exit 1; }
+NOW=$(( $(date -u +%s) + 7200 )); ! backlog_due
+slow_poll & SPPID=$!            # (the drain: the pollers run on)
+waitfor "$ROOT/slowpoll-bpid"; sleep 0.5
+[[ -z $(tr -d '[:space:]' < "$ROOT/slowpoll-bpid") && ! -e $ROOT/pass.pid ]] ||
+  { echo "a backlog pass started during the restart's drain" >&2; exit 1; }
+stop_pollers
+eval "$restart_lines" > "$ROOT/restart.out"
+[[ ! -e $ROOT/backlog.stop && ! -e $ROOT/backlog.pid ]] && grep -q '^none ' "$ROOT/saves.log"
 
 # A new loop (start or restart in place) removes a stale stop file: its passes are not stopped by an old request.
 : > "$ROOT/backlog.stop"
