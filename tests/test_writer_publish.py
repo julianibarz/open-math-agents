@@ -243,9 +243,16 @@ class PublisherTest(unittest.TestCase):
         self.assertEqual(messages[2].strip().splitlines()[-1], 'Land-audit: leanfast proofs/known3.lean')
         returned = []
         plan, rows = writer.prepare(self.repo, self.github, self.tips, self.rows, read, lambda row: True, {},
-                                    self.root / 's2', returned, audit=(marks, True))
+                                    self.root / 's2', returned, audit=(marks, True), hold_root=self.root)
         self.assertEqual([row['pr'] for row in rows], [1])
         self.assertEqual(sorted(row['pr'] for row in returned), [2, 3])
+        # (round 4: held under the stop, they are marked as tools/merger_loop.sh marks a review verdict_one.sh held
+        # (done/landhold.<pr>.<head>), so a handover keeps their place (tools/merger_order.sh) and the census lists
+        # their heads for the stock check at once; the row landed is not marked)
+        held = sorted(p.name for p in (self.root / 'done').glob('landhold.*'))
+        self.assertEqual(held, sorted(f"landhold.{row['pr']}.{row['head']}" for row in self.rows if row['pr'] in (2, 3)))
+        source = (TOOLS / 'writer_publish.py').read_text()
+        self.assertIn('self.validated_inputs, audit, root)', source)
         self.assertTrue(all('Land-audit:' not in self.git('show', '-s', '--format=%B', member['merge'])
                             for member in plan['members']))
         self.git('switch', '-q', '--detach', self.main)

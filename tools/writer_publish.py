@@ -216,11 +216,23 @@ def review_inputs(row):
             row['blob'], row['path'], row['mode'])
 
 
+def land_hold_mark(root, row):
+    """done/landhold.<pr>.<head>, as tools/merger_loop.sh marks a review tools/verdict_one.sh land_audit_hold held: the
+    row keeps its place at a handover whatever its age (tools/merger_order.sh), and the census lists its head for the
+    batch checker's stock check at once (tools/batch_census.sh). A mark that cannot be written: the row is returned all
+    the same (an ordinary return, as before)."""
+    try:
+        (root / 'done').mkdir(exist_ok=True)
+        (root / 'done' / f"landhold.{int(row['pr'])}.{row['head']}").touch()
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+
+
 def prepare(repo, github_repo, tips, rows, read, turn_clear, titles, scratch, returned=None, validated_inputs=None,
-            audit=None):
+            audit=None, hold_root=None):
     """Plan an independently checked chain. Keep excluded rows available. audit: (land_audit_marks, whether main has
-    the land audit's stop): a checking server's accept (or a row not known) is returned to review under the stop, and
-    named on a "Land-audit:" line of its commit otherwise."""
+    the land audit's stop): a checking server's accept (or a row not known) is returned to review under the stop (and
+    marked held, land_hold_mark, in hold_root), and named on a "Land-audit:" line of its commit otherwise."""
     main = tips[MAIN]
     marks, stopped = audit or ({}, False)
     if (not 1 <= len(rows) <= 64 or git(repo, 'rev-parse', 'HEAD') != main
@@ -259,6 +271,8 @@ def prepare(repo, github_repo, tips, rows, read, turn_clear, titles, scratch, re
     for member in selected:
         row = by_pr[member.pr]
         if stopped and member.pr in marks:
+            if hold_root is not None and OID.fullmatch(row['head']):
+                land_hold_mark(hold_root, row)
             if returned is not None:
                 returned.append(row)
             continue
@@ -717,7 +731,7 @@ class Publisher:
             audit = (marks, bool(marks) and land_stopped(root, repo, tips[MAIN]))
             with TemporaryDirectory(dir=repo.parent) as directory:
                 prepared = prepare(repo, self.github_repo, tips, fetched, self.read, lambda _: True, {},
-                                   Path(directory), returned, self.validated_inputs, audit) if fetched else None
+                                   Path(directory), returned, self.validated_inputs, audit, root) if fetched else None
             return_to_review(root, returned)
             self.prepared = (key, prepared) if prepared else None
             if prepared:

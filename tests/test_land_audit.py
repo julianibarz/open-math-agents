@@ -831,6 +831,352 @@ exit 1
     save_step = wf.split('- name: Save the state (land-audit-state)')[1].split('- name:')[0]
     check('plan/FATAL' in save_step and 'exit 0' in save_step, 'workflow: a stopped scan (FATAL) saves nothing over the state')
     check(la.mode_of((ROOT / '.github/land-audit').read_text()) == 'shadow', 'the switch ships as shadow')
+
+    # ==== round 4 ====================================================================================================
+    import re as _re
+    import time as _t
+    OID_RE = _re.compile('[0-9a-f]{40}')
+    R4 = []   # (the round-4 checks that failed: each names its item)
+
+    def check4(cond, msg):
+        check(cond, msg)
+        if not cond:
+            R4.append(msg)
+
+    main_now = lambda: sh('git', 'rev-parse', 'HEAD', cwd=seed).stdout.strip()
+    # (1) every row of every state file checked against its schema: valid JSON that is not a row of ours is damage
+    # (FATAL, the state kept, a message naming the file), a start_at resumes without a crash
+    good_q = json.dumps(good_item) + '\n'
+    cases = [('prs {}', {'queue.jsonl': good_q, 'prs.jsonl': '{}\n'}, 'prs.jsonl'),
+             ('remote with no head', {'queue.jsonl': good_q, 'remote.jsonl': json.dumps(dict(pr=5, t=1, env='')) + '\n'}, 'remote.jsonl'),
+             ('queue commit not an id', {'queue.jsonl': good_q + json.dumps(dict(id='x', source='site', commit='zz', path='proofs/a.lean')) + '\n'}, 'queue.jsonl'),
+             ('queue unknown source', {'queue.jsonl': good_q + json.dumps(dict(id='y', source='other', commit=c1)) + '\n'}, 'queue.jsonl'),
+             ('prs commit missing', {'queue.jsonl': good_q, 'prs.jsonl': json.dumps(dict(pr=3, head='', t=1)) + '\n'}, 'prs.jsonl'),
+             ('stop-pending garbage', {'queue.jsonl': good_q, 'stop-pending.json': '{"x": 1}\n'}, 'stop-pending.json')]
+    for k, (what, files, name) in enumerate(cases):
+        st, po, pr_ = fx / f'r4s{k}', fx / f'r4p{k}', fx / f'r4r{k}'
+        st.mkdir()
+        (st / 'cursor').write_text(c1 + '\n')
+        for n_, text in files.items():
+            (st / n_).write_text(text)
+        r = run_tool('plan', '--repo', str(mirror), '--state', str(st), '--out', str(po), '--main', main1, '--state-present', '--now', '2000')
+        check4(r.returncode == 0 and (po / 'FATAL').exists() and name in read(po / 'FATAL') and la.jsonl(po / 'plan.jsonl') == []
+               and read(po / 'cursor').strip() == c1 and all(read(po / n_) == t_ for n_, t_ in files.items() if n_ != 'stop-pending.json'),
+               f'(1) plan: an invalid row ({what}) is FATAL, named, the state kept: {r.returncode} {read(po / "FATAL")!r} {r.stderr[-300:]}')
+        r = run_tool('plan', '--repo', str(mirror), '--state', str(st), '--out', str(pr_), '--main', main1, '--state-present',
+                     '--start-at', c0, '--now', '2000')
+        check4(r.returncode == 0 and not (pr_ / 'FATAL').exists() and read(pr_ / 'cursor').strip() == main1,
+               f'(1) plan: an invalid row ({what}) resumes at start_at, no crash: {r.returncode} {r.stderr[-300:]}')
+
+    # (2a) record: a queue row with no id is kept, never a crash before the stop step; a stop done by the first step
+    # (--stop-done) leaves the state, its record kept
+    st2, o2a, o2b = fx / 'r4st2', fx / 'r4o2a', fx / 'r4o2b'
+    st2.mkdir()
+    (st2 / 'queue.jsonl').write_text(json.dumps(dict(source='site', commit=c1)) + '\n' + good_q)
+    (st2 / 'stop-pending.json').write_text(json.dumps(mm) + '\n')
+    la.write_jsonl(st2 / 'plan.jsonl', [])
+    r = run_tool('record', '--state', str(st2), '--plan', str(st2 / 'plan.jsonl'), '--out', str(o2a), '--now', '1')
+    check4(r.returncode == 0 and len(la.jsonl(o2a / 'queue.jsonl')) == 2 and (o2a / 'stop-pending.json').exists(),
+           f'(2) record: a queue row with no id: no crash, kept, the stop still pending: {r.returncode} {r.stderr[-300:]}')
+    (fx / 'r4done.json').write_text(json.dumps(dict(mm, stop_commit='f' * 40)) + '\n')
+    r = run_tool('record', '--state', str(st2), '--plan', str(st2 / 'plan.jsonl'), '--out', str(o2b), '--now', '1',
+                 '--stop-done', str(fx / 'r4done.json'))
+    check4(r.returncode == 0 and not (o2b / 'stop-pending.json').exists()
+           and json.loads(read(o2b / 'stop-done.json') or '{}').get('stop_commit') == 'f' * 40,
+           f'(2) record: the pending stop done first leaves the state, its commit kept: {r.returncode} {r.stderr[-300:]}')
+    # (2b) the workflow: the pending stop is the record job's first step, read from the state branch itself, and the
+    # job runs when the plan failed
+    import yaml
+    wfy = yaml.safe_load(wf if 'Pending stop' in wf else (ROOT / '.github/workflows/land-audit.yml').read_text())
+    steps = wfy['jobs']['record']['steps']
+    names = [x.get('name') or x.get('uses') for x in steps]
+    ip = next((k for k, x in enumerate(steps) if 'Pending stop' in str(x.get('name'))), None)
+    ir = next((k for k, x in enumerate(steps) if x.get('name') == 'Record'), None)
+    check4(ip is not None and ir is not None and ip < ir and 'refs/heads/land-audit-state' in steps[ip]['run']
+           and 'land_audit_stop.sh' in steps[ip]['run'] and 'needs.plan.result' not in str(steps[ip].get('if'))
+           and "needs.plan.result == 'success'" not in str(wfy['jobs']['record'].get('if')),
+           f'(2) workflow: the pending stop first, from the state branch, whatever the plan: {names}')
+    stop_sh = read(ROOT / 'tools/land_audit_stop.sh')
+    check4('--pending "$P"' in stop_sh and 'x-access-token:${' not in stop_sh and 'Bearer $J"' not in stop_sh,
+           '(2) tools/land_audit_stop.sh: the pending record passed; no token on a command line')
+
+    # (3) a row whose landing names no main (the dedicated writer's, its verdict file not on the runner): a rejection is
+    # "prereq-unknown" until checked at the prerequisites of the landing's parents: accepted at the pull request's head
+    # (a statement changed on main since): unresolved, alerted, no MISMATCH; rejected there too: a MISMATCH
+    land({'statements/z4.lean': 'z4\n', 'statements/z5.lean': 'z5\n'}, 'statements z4 z5 (test)', env=base_env)
+    cur4 = main_now()
+    hz4, hz5 = head_commit('hz4'), head_commit('hz5')
+    land({'statements/z4.lean': 'z4 changed\n', 'statements/z5.lean': 'z5 changed\n'}, 'statements z4 z5 changed (test)', env=base_env)
+    cz4 = land({'proofs/z4.lean': 'NEEDORIG\n'}, 'proofs/z4.lean (#60)\n\nLand-audit: leanfast proofs/z4.lean', second=hz4)
+    cz5 = land({'proofs/z5.lean': 'NEEDORIG REJECT\n'}, 'proofs/z5.lean (#61)\n\nLand-audit: leanfast proofs/z5.lean', second=hz5)
+    sh('git', '-C', str(mirror), 'fetch', '-q', 'origin', '+main:main')
+    st3, p3_ = fx / 'r4st3', fx / 'r4p3'
+    st3.mkdir()
+    (st3 / 'cursor').write_text(cur4 + '\n')
+    run_tool('plan', '--repo', str(mirror), '--state', str(st3), '--out', str(p3_), '--main', main_now(), '--per-job', '1', '--now', '9000')
+    plan3 = la.jsonl(p3_ / 'plan.jsonl')
+    check4(sorted((x['commit'], x.get('env')) for x in plan3) == sorted([(cz4, ''), (cz5, '')]), f'(3) plan: no main named: {plan3}')
+    res3 = {}
+    (fx / 'r4res').mkdir()
+    for x in plan3:
+        run_tool('audit', '--ws', str(ws), '--plan', str(p3_ / 'plan.jsonl'), '--shard', str(x['shard']), '--results',
+                 str(fx / 'r4res' / f"results-{x['shard']}.jsonl"), '--work', str(fx / 'work'), '--bwrap', str(bwrap), env=env)
+        for y in la.jsonl(fx / 'r4res' / f"results-{x['shard']}.jsonl"):
+            res3[y['commit']] = y
+    check4(res3.get(cz4, {}).get('cls') == 'prereq-unknown' and hz4[:12] in res3.get(cz4, {}).get('reason', ''),
+           f'(3) audit: no main named, accepted at its head\'s prerequisites: prereq-unknown, not a MISMATCH: {res3.get(cz4)}')
+    check4(res3.get(cz5, {}).get('cls') == 'rejected', f'(3) audit: rejected at its parents\' prerequisites too: a MISMATCH: {res3.get(cz5)}')
+    leftover = sh('git', '-C', str(ws), 'status', '--porcelain', '--untracked-files=all').stdout.strip()
+    check4(not leftover, f'(3) audit: the prerequisites put back: {leftover}')
+    o3_ = fx / 'r4o3'
+    run_tool('record', '--state', str(p3_), '--plan', str(p3_ / 'plan.jsonl'), '--out', str(o3_), '--now', '9100',
+             *[str(fx / 'r4res' / f"results-{x['shard']}.jsonl") for x in plan3])
+    q3 = {x['commit']: x for x in la.jsonl(o3_ / 'queue.jsonl')}
+    check4(q3.get(cz4, {}).get('unresolved') == 'prereq-unknown' and q3[cz4].get('parked') and 'prereq-unknown' in read(o3_ / 'alerts.md')
+           and json.loads(read(o3_ / 'mismatch.json') or '{}').get('commit') == cz5,
+           f'(3) record: prereq-unknown unresolved and alerted; the other a MISMATCH: {q3.get(cz4)} {read(o3_ / "mismatch.json")}')
+
+    # (6) the lake wrapper's copy is capped (LEAN_LOG_MAX) while check.sh still gets every byte; its reading stops at
+    # the first error and reads no more than the cap
+    ws6, elan6, work6 = fx / 'ws6', fx / 'elan6', fx / 'work6'
+    for d in (ws6 / 'tools', ws6 / 'proofs', elan6 / 'bin', work6):
+        d.mkdir(parents=True, exist_ok=True)
+    (ws6 / 'tools/check.sh').write_text('#!/usr/bin/env bash\nn=$(lake env lean --json "$1" | wc -c)\n'
+                                        'printf \'{"verdict":"rejected","reason":"does not compile","log":"bytes %s"}\\n\' "$n" > "$2"; exit 1\n')
+    (elan6 / 'bin/lake').write_text('#!/usr/bin/env bash\nexec python3 -I -c \'import sys\nline = b\'"\'"\'{"severity":"information","data":"\'"\'"\' + b"x" * 1000 + b\'"\'"\'"}\\n\'"\'"\'\n'
+                                    'for _ in range(18000): sys.stdout.buffer.write(line)\n\'\n')
+    os.chmod(ws6 / 'tools/check.sh', 0o755)
+    os.chmod(elan6 / 'bin/lake', 0o755)
+    (ws6 / 'proofs/big.lean').write_text('x\n')
+    a6 = types.SimpleNamespace(oma_fc='', elan_home=str(elan6), bwrap=str(bwrap), check_timeout=120)
+    try:
+        rc6, v6, _, e6 = la.run_check(a6, ws6, work6, 'big', 'proofs/big.lean', _t.time() + 300)
+        full = 18000 * len(b'{"severity":"information","data":""}\n' + b'x' * 1000)
+        size = (work6 / 'out-big' / 'lean.jsonl').stat().st_size if (work6 / 'out-big' / 'lean.jsonl').exists() else -1
+        check4(rc6 == 1 and isinstance(v6, dict) and v6.get('log') == f'bytes {full}' and 0 < size <= (16 << 20),
+               f'(6) the wrapper: its copy capped at 16 MB ({size}), check.sh got every byte: {str(v6)[:200]}')
+    except Exception as error:
+        check4(False, f'(6) the wrapper: {error!r}')
+    errs = fx / 'errs.jsonl'
+    errs.write_text(''.join(json.dumps(dict(severity='error', data=f'e{i}')) + '\n' for i in range(3)))
+    check4(la.lean_error_count(errs) == 1, f'(6) lean_error_count stops at the first error: {la.lean_error_count(errs)}')
+    late = fx / 'late.jsonl'
+    with late.open('w') as f_:
+        info = json.dumps(dict(severity='information', data='y' * 1000)) + '\n'
+        for _ in range((17 << 20) // len(info)):
+            f_.write(info)
+        f_.write(json.dumps(dict(severity='error', data='late')) + '\n')
+    check4(la.lean_error_count(late) == 0, '(6) lean_error_count reads no more than the cap')
+    late.unlink()
+
+    # (5) main's commits fetched with no depth cap: a cursor 25,000 commits back is reached (deepened until it is); one
+    # not on main is said (fetch-problem) and named by the plan's FATAL
+    big = fx / 'big.git'
+    sh('git', 'init', '-q', '--bare', '-b', 'main', str(big))
+    sh('git', '-C', str(big), 'config', 'uploadpack.allowFilter', 'true')
+    empty_tree = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
+    fi = ['reset refs/heads/main\n']
+    for i in range(1, 25002):
+        fi.append(f'commit refs/heads/main\nmark :{i}\ncommitter t <t@t> {1700000000 + i} +0000\ndata 2\nc\n'
+                  + (f'from :{i - 1}\n' if i > 1 else '') + f'M 644 inline f\ndata {len(str(i))}\n{i}\n\n')
+    fi.append('reset refs/heads/side\nfrom :5\n\ncommit refs/heads/side\nmark :99999\ncommitter t <t@t> 1700000001 +0000\ndata 2\ns\nfrom :5\n\n')
+    sh('git', '-C', str(big), 'fast-import', '--quiet', data=''.join(fi))
+    oldest = sh('git', '-C', str(big), 'rev-list', '--max-parents=0', 'main').stdout.strip()
+    side = sh('git', '-C', str(big), 'rev-parse', 'side').stdout.strip()
+    for k, want in enumerate(([oldest], [oldest, side])):
+        mg = fx / f'mg{k}.git'
+        sh('git', 'init', '-q', '--bare', str(mg))
+        r = run_tool('fetch-main', '--repo', str(mg), '--url', f'file://{big}', '--problem', str(fx / f'fp{k}'), '--want', *want)
+        reached = sh('git', '-C', str(mg), 'merge-base', '--is-ancestor', oldest, 'main', ok=False).returncode == 0
+        check4(r.returncode == 0 and reached and (bool(read(fx / f'fp{k}')) == (k == 1)) and (k == 0 or side[:12] in read(fx / 'fp1')),
+               f'(5) fetch-main: a cursor 25,000 commits back reached; one off main said: {r.returncode} {reached} {read(fx / f"fp{k}")!r} {r.stdout} {r.stderr[-300:]}')
+    stf5, pf5 = fx / 'r4st5', fx / 'r4p5'
+    stf5.mkdir()
+    (stf5 / 'cursor').write_text(hx + '\n')
+    (fx / 'fp5').write_text('abc not reached in main\'s whole history\n')
+    run_tool('plan', '--repo', str(mirror), '--state', str(stf5), '--out', str(pf5), '--main', main1, '--state-present',
+             '--fetch-problem', str(fx / 'fp5'), '--now', '2000')
+    check4((pf5 / 'FATAL').exists() and 'whole history' in read(pf5 / 'FATAL'), f"(5) plan: the fetch problem named in its FATAL: {read(pf5 / 'FATAL')!r}")
+    wf4 = (ROOT / '.github/workflows/land-audit.yml').read_text()
+    plan_job = wf4.split('\n  audit:')[0]
+    check4('20000' not in plan_job and '--depth "$d"' not in plan_job and 'land_audit.py fetch-main' in plan_job
+           and '--fetch-problem' in plan_job, '(5) workflow: main fetched with no depth cap, a commit not reached is FATAL')
+
+    # (0) the alert: LAND_AUDIT_ISSUE unset, one open "land-audit alerts" issue, opened only when there is none; one
+    # comment a run at most; an item said in the last 6 hours not said again
+    gha = fx / 'gha'
+    gha.mkdir()
+    (gha / 'store.json').write_text(json.dumps(dict(issues=[], comments=[])))
+    (gha / 'gh').write_text(r'''#!/usr/bin/env python3
+import json, os, re, sys, time
+d = os.path.dirname(os.path.abspath(sys.argv[0])); a = sys.argv[1:]
+open(os.path.join(d, 'log'), 'a').write(json.dumps(a) + '\n')
+st = json.load(open(os.path.join(d, 'store.json')))
+now = int(os.environ.get('FAKE_NOW', '0'))
+iso = lambda t: time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t))
+if os.path.exists(os.path.join(d, 'fail')):
+    sys.exit(1)
+if a[0] == 'api':
+    url = next(x for x in a[1:] if x.startswith('repos/'))
+    since = (re.search(r'since=([^&]+)', url) or [None, ''])[1]
+    m = re.fullmatch(r'repos/o/r/issues/([0-9]+)/comments.*', url)
+    if m:
+        for c in st['comments']:
+            if c['issue'] == int(m.group(1)) and iso(c['t']) >= since:
+                print(c['body'])
+    elif re.fullmatch(r'repos/o/r/issues/([0-9]+)', url):
+        n = int(url.rsplit('/', 1)[1])
+        for i in st['issues']:
+            if i['number'] == n and iso(i['t']) >= (re.search(r'"(\d{4}-[^"]+)"', ' '.join(a)) or [None, ''])[1]:
+                print(i['body'])
+    elif url.startswith('repos/o/r/issues?') and 'creator=github-actions%5Bbot%5D' in url and 'state=open' in url:
+        for i in st['issues']:
+            if i['title'] == 'land-audit alerts' and i['open']:
+                print(i['number'])
+elif a[:2] == ['issue', 'create']:
+    title = a[a.index('--title') + 1]; body = open(a[a.index('--body-file') + 1]).read()
+    st['issues'].append(dict(number=100 + len(st['issues']), title=title, body=body, open=True, t=now))
+elif a[:2] == ['issue', 'comment']:
+    st['comments'].append(dict(issue=int(a[2]), body=open(a[a.index('--body-file') + 1]).read(), t=now))
+json.dump(st, open(os.path.join(d, 'store.json'), 'w'))
+''')
+    os.chmod(gha / 'gh', 0o755)
+    key = lambda k_: la.alert_key(k_) if hasattr(la, 'alert_key') else ''
+    body1 = ('**Land audit: needs attention**\n\n- unresolved one' + key('u1') + '\n- unresolved two' + key('u2') + '\n')
+    body2 = body1 + '- unresolved three' + key('u3') + '\n'
+
+    def post(body, t, issue=''):
+        (fx / 'alert.md').write_text(body)
+        return run_tool('alert', '--repo-name', 'o/r', '--issue', issue, '--body', str(fx / 'alert.md'), '--run-url', 'RUN',
+                        '--gh', str(gha / 'gh'), '--now', str(t), env=dict(os.environ, FAKE_NOW=str(t)))
+
+    store = lambda: json.loads((gha / 'store.json').read_text())
+    T0 = 1800000000
+    r = post(body1, T0)
+    s_ = store()
+    check4(r.returncode == 0 and len(s_['issues']) == 1 and s_['issues'][0]['title'] == 'land-audit alerts' and not s_['comments'],
+           f'(0) alert: the first opens the one alerts issue: {s_} {r.stdout} {r.stderr[-300:]}')
+    r = post(body1, T0 + 600)
+    s_ = store()
+    check4(len(s_['issues']) == 1 and not s_['comments'], f'(0) alert: the same items 10 minutes later: nothing posted, no new issue: {s_}')
+    r = post(body2, T0 + 1200)
+    s_ = store()
+    check4(len(s_['issues']) == 1 and len(s_['comments']) == 1 and 'unresolved three' in s_['comments'][0]['body']
+           and 'unresolved one' not in s_['comments'][0]['body'] and s_['comments'][0]['issue'] == 100,
+           f'(0) alert: one comment, on the open issue, with the new item only: {s_["comments"]}')
+    r = post(body2, T0 + 6 * 3600 + 700)
+    s_ = store()
+    check4(len(s_['comments']) == 2 and 'unresolved one' in s_['comments'][1]['body'] and 'unresolved three' not in s_['comments'][1]['body'],
+           f'(0) alert: an item repeated after 6 hours, not before: {s_["comments"][1:]}')
+    r = post('**Land audit stopped scanning**: x' + key('fatal') + '\n', T0 + 7 * 3600, issue='7')
+    s_ = store()
+    check4(len(s_['comments']) == 3 and s_['comments'][2]['issue'] == 7, '(0) alert: LAND_AUDIT_ISSUE named: commented there')
+    (gha / 'fail').write_text('')
+    r = post(body2 + '- four' + key('u4') + '\n', T0 + 8 * 3600)
+    (gha / 'fail').unlink()
+    s_ = store()
+    check4(len(s_['issues']) == 1 and len(s_['comments']) == 3, '(0) alert: the lookup failing opens no issue')
+    alert_step = [x for x in steps if 'alert' in str(x.get('name', '')).lower()]
+    check4(bool(alert_step) and 'land_audit.py alert ' in alert_step[0]['run'] and 'gh issue create' not in wf4
+           and 'gh issue comment' not in wf4, '(0) workflow: the alert goes through land_audit.py alert (no issue a run)')
+    rec_text = (ROOT / 'tools/land_audit.py').read_text()
+    check4('la-key' in read(o3_ / 'alerts.md'), '(0) record: each alert line carries its key')
+
+    # (2c) a stop written on main and removed since by an operator is never added again: found by its trailer, or by
+    # the commit recorded in the pending record (stop_commit); a stop for another MISMATCH is written
+    sh('git', '--git-dir', str(origin), 'update-ref', 'refs/heads/main', main_now())
+    mm4 = dict(mm, commit=cz5, path='proofs/z5.lean', t=int(_t.time()))
+    (fx / 'pend4.json').write_text(json.dumps(mm4) + '\n')
+    (fx / 'stop4.txt').write_text(la.stop_text(mm4, 'R4'))
+    (fx / 'sw4').mkdir()
+    r = run_tool('stop', '--repo', str(rec), '--text', str(fx / 'stop4.txt'), '--work', str(fx / 'sw4'))
+    top4 = sh('git', '--git-dir', str(origin), 'rev-parse', 'main').stdout.strip()
+    check4(r.returncode == 0 and 'written on main' in r.stdout
+           and f'Land-audit-stop: {cz5} proofs/z5.lean' in sh('git', '--git-dir', str(origin), 'log', '-1', '--format=%B', top4).stdout,
+           f'(2) stop: written, with its trailer: {r.returncode} {r.stdout} {r.stderr[-300:]}')
+    op = fx / 'op'
+    sh('git', 'clone', '-q', f'file://{origin}', str(op))
+    sh('git', '-C', str(op), 'rm', '-q', '.github/land-audit-stop')
+    sh('git', '-C', str(op), 'commit', '-qm', 'operator: the stop understood, removed')
+    sh('git', '-C', str(op), 'push', '-q', 'origin', 'HEAD:main')
+    removed = sh('git', '--git-dir', str(origin), 'rev-parse', 'main').stdout.strip()
+    r = run_tool('stop', '--repo', str(rec), '--text', str(fx / 'stop4.txt'), '--work', str(fx / 'sw4'),
+                 env=dict(os.environ, GIT_COMMITTER_DATE='@2000000300 +0000'))
+    check4(r.returncode == 0 and sh('git', '--git-dir', str(origin), 'rev-parse', 'main').stdout.strip() == removed
+           and 'before' in r.stdout and read(fx / 'sw4' / 'stop-earlier').strip() == top4,
+           f'(2) stop: written before, removed by an operator: not added again: {r.returncode} {r.stdout} {r.stderr[-300:]}')
+    # (by its recorded commit only: a stop commit with no trailer (an older one), removed since)
+    sh('git', '-C', str(op), 'fetch', '-q', 'origin')
+    sh('git', '-C', str(op), 'reset', '-q', '--hard', 'origin/main')
+    (op / '.github').mkdir(exist_ok=True)
+    (op / '.github/land-audit-stop').write_text('stop by hand\n')
+    sh('git', '-C', str(op), 'add', '.github/land-audit-stop')
+    sh('git', '-C', str(op), 'commit', '-qm', 'Land audit stop (no trailer)')
+    old_stop = sh('git', '-C', str(op), 'rev-parse', 'HEAD').stdout.strip()
+    sh('git', '-C', str(op), 'rm', '-q', '.github/land-audit-stop')
+    sh('git', '-C', str(op), 'commit', '-qm', 'operator: removed')
+    sh('git', '-C', str(op), 'push', '-q', 'origin', 'HEAD:main')
+    removed2 = sh('git', '--git-dir', str(origin), 'rev-parse', 'main').stdout.strip()
+    mm5 = dict(mm, commit=cz4, path='proofs/z4.lean', t=int(_t.time()), stop_commit=old_stop)
+    (fx / 'pend5.json').write_text(json.dumps(mm5) + '\n')
+    (fx / 'stop5.txt').write_text(la.stop_text(mm5, 'R4'))
+    (fx / 'sw5').mkdir()
+    r = run_tool('stop', '--repo', str(rec), '--text', str(fx / 'stop5.txt'), '--work', str(fx / 'sw5'), '--pending', str(fx / 'pend5.json'))
+    check4(r.returncode == 0 and sh('git', '--git-dir', str(origin), 'rev-parse', 'main').stdout.strip() == removed2,
+           f'(2) stop: found by its recorded commit: not added again: {r.returncode} {r.stdout} {r.stderr[-300:]}')
+    mm6 = dict(mm, commit=c4, path='statements/s7.lean', t=int(_t.time()))
+    (fx / 'pend6.json').write_text(json.dumps(mm6) + '\n')
+    (fx / 'stop6.txt').write_text(la.stop_text(mm6, 'R4'))
+    (fx / 'sw6').mkdir()
+    r = run_tool('stop', '--repo', str(rec), '--text', str(fx / 'stop6.txt'), '--work', str(fx / 'sw6'), '--pending', str(fx / 'pend6.json'))
+    top6 = sh('git', '--git-dir', str(origin), 'rev-parse', 'main').stdout.strip()
+    check4(r.returncode == 0 and sh('git', '--git-dir', str(origin), 'rev-parse', 'main^').stdout.strip() == removed2
+           and json.loads(read(fx / 'pend6.json') or '{}').get('stop_commit') == top6,
+           f'(2) stop: another MISMATCH is written, its commit recorded in the pending record: {r.returncode} {r.stdout} {r.stderr[-300:]}')
+    # (a pending record that cannot be read whole still gives a stop text)
+    try:
+        ok_text = la.stop_text({}, 'R').startswith('stop ') and la.stop_text(None, 'R').startswith('stop ')
+    except Exception:
+        ok_text = False
+    check4(ok_text, '(2) stop-text: a damaged pending record still gives a stop')
+    # (2, 0: the record job's own steps, run as the workflow runs them) a stop pending in a state whose queue is
+    # damaged: the first step writes it from the state branch, before anything reads the rest; the alert step posts on
+    # the one alerts issue
+    try:
+        sh('git', '--git-dir', str(origin), 'update-ref', 'refs/heads/main', removed2)
+        stw2 = fx / 'stw2'
+        stw2.mkdir()
+        mm7 = dict(mm, commit=c6, path='statements/s9.lean', t=int(_t.time()))
+        (stw2 / 'stop-pending.json').write_text(json.dumps(mm7) + '\n')
+        (stw2 / 'queue.jsonl').write_text('{"source": "site"}\n{\n')
+        (stw2 / 'cursor').write_text(c1 + '\n')
+        r = run_tool('save-state', '--repo', str(rec), '--dir', str(stw2), '--message', 'damaged state with a stop pending')
+        check4(r.returncode == 0, f'(2) e2e: the state saved: {r.stderr}')
+        ws7 = fx / 'ws7'
+        sh('git', 'clone', '-q', '--depth', '1', f'file://{origin}', str(ws7))
+        (ws7 / 'tools').mkdir(exist_ok=True)
+        for f_ in ('land_audit.py', 'land_audit_stop.sh'):
+            if (ROOT / 'tools' / f_).exists():
+                shutil.copy(ROOT / 'tools' / f_, ws7 / 'tools' / f_)
+        rt = fx / 'rt'
+        (rt / 'plan').mkdir(parents=True)
+        step = lambda name: next((x for x in steps if name in str(x.get('name'))), {}).get('run', 'exit 9')
+        ghpath = dict(os.environ, RUNNER_TEMP=str(rt), GITHUB_WORKSPACE=str(ws7), REPO='o/r', RUN_URL='RUN7', MODE='on',
+                      ISSUE='', GITHUB_STEP_SUMMARY=str(fx / 'summary.md'), PATH=f"{gha}:{os.environ['PATH']}",
+                      FAKE_NOW=str(T0 + 30 * 3600), OMA_APP_ID='', OMA_APP_KEY='')
+        r = sh('bash', '-c', step('Pending stop'), cwd=ws7, env=ghpath, ok=False)
+        on_main = sh('git', '--git-dir', str(origin), 'ls-tree', '--name-only', 'main', '.github/land-audit-stop').stdout.strip()
+        done7 = json.loads(read(rt / 'pend' / 'stop-done.json') or '{}')
+        check4(r.returncode == 0 and on_main and done7.get('commit') == c6 and OID_RE.fullmatch(str(done7.get('stop_commit')))
+               and not (rt / 'pend' / 'failed').exists(),
+               f'(2) e2e: the pending stop written first, from the damaged state branch: {r.returncode} {r.stdout[-300:]} {r.stderr[-300:]}')
+        r = sh('bash', '-c', step('and alert'), cwd=ws7, env=ghpath, ok=False)
+        s_ = store()
+        check4(r.returncode == 0 and len(s_['issues']) == 1 and len(s_['comments']) == 4 and 'pending stop' in s_['comments'][3]['body'],
+               f'(0) e2e: the alert step comments on the one alerts issue: {r.stdout[-300:]} {r.stderr[-300:]} {s_["comments"][3:]}')
+    except Exception as error:
+        check4(False, f'(2) e2e: the record job steps: {error!r}')
+    print(f'round 4: {len(R4)} failed')
 finally:
     shutil.rmtree(fx, ignore_errors=True)
 
