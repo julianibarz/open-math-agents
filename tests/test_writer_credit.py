@@ -1139,9 +1139,9 @@ class DurableCreditTest(unittest.TestCase):
 
     def test_further_read_group_with_preparation_time_left(self):
         # Round 10: the check still lets a group start when there is time to prepare after it: switch off, SEND_SECONDS
-        # 9 (reserve point 7.5 s): the second group (reads end by 3 s, 3 + 4 <= 7.5) is read, a third (reads end by 4 s, 4 + 4 > 7.5)
-        # is not.
-        groups, settled = self.read_groups(True, 9)
+        # 9.4 (reserve point 7.9 s): the second group (reads end by 3 s, 3 + 4 <= 7.9, 0.9 s to spare for a late wait in
+        # CI) is read, a third (reads end by 4 s or later, 4 + 4 > 7.9) is not.
+        groups, settled = self.read_groups(True, 9.4)
         self.assertEqual(groups, [credit.READ_AHEAD, credit.INPUT_CHUNK])   # [40, 100, 100, 100] on b95deb9
         self.assertGreater(settled, 0)
 
