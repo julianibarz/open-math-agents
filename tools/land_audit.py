@@ -33,10 +33,13 @@ Two lanes land a file without the stock check:
           commit, stop below) on main, the run red meanwhile; every outcome in log.tsv, each MISMATCH in mismatch.tsv.
 Every row of every state file is checked against its schema (queue_row_ok, remote_row_ok, prs_row_ok, stop_pending_ok):
 one that is not is damage, FATAL as a damaged cursor is. A rejection of a file whose landing names no main for the
-server's check (unknown provenance) is never a stop: "prereq-unknown", unresolved and alerted (audit). The stop
-pending from an earlier run is written by the workflow first, from the state branch (tools/land_audit_stop.sh), only
-from a valid record and only while the switch on main is on; one written before (the bot's own stop commit on main's
-first-parent line) and removed since by an operator is never added again (stop). The alert: one comment a run at most,
+server's check (unknown provenance) is never a stop: "prereq-unknown", unresolved and alerted (audit); once a later
+census names that main, plan fills it in and the file is checked again (a rejection then: a MISMATCH). The stop
+pending from an earlier run is written by the workflow first, in its own early job, from the state branch
+(tools/land_audit_stop.sh), only from a valid record and only while the switch on main is on; one written before (the
+bot's own stop commit on main's first-parent line) and removed since by an operator is never added again, and a
+history that cannot be read is never "not written before" (stop). A damaged record dropped by a repair is rebuilt
+from mismatch.tsv (owed_stop). The alert: one comment a run at most,
 on one issue (the bot's, or an admin's or maintainer's), an item said again only after 6 hours, kept until posted
 (alert).
 Subcommands: plan, audit, record, stop (the commit of the stop), stop-text, save-state, census-fetch, mode, fetch-main,
@@ -186,6 +189,32 @@ def same_mismatch(a, b):
             and x.get('path') == y.get('path') and bool(x.get('commit')))
 
 
+TSV_KEYS = ('t', 'cls', 'source', 'commit', 'path', 'pr', 'leanfast', 'stock', 'reason', 'run')   # log.tsv, mismatch.tsv
+
+
+def owed_stop(mismatch_tsv, done_text):
+    """The stop a damaged stop-pending.json owed, rebuilt from mismatch.tsv: its oldest MISMATCH row from the last stop
+    done (stop-done.json's) on, not that one itself (record makes a run's first MISMATCH the pending stop when none is
+    pending, so the pending one is the first after the last done). A record as record writes it, or None (none owed)."""
+    try:
+        done = json.loads(done_text) if done_text.strip() else {}
+    except ValueError:
+        done = {}
+    done = done if isinstance(done, dict) else {}
+    done_t = done.get('t') if type(done.get('t')) is int else 0
+    for line in mismatch_tsv.splitlines():
+        f = line.split('\t')
+        if len(f) != len(TSV_KEYS) or not f[0].isdigit() or f[1] != 'MISMATCH' or not OID.fullmatch(f[3]) or not f[4]:
+            continue
+        r = dict(zip(TSV_KEYS, f))
+        r['t'], r['pr'] = int(f[0]), int(f[5]) if f[5].isdigit() else None
+        if r['t'] < done_t or (r['commit'] == done.get('commit') and r['path'] == done.get('path')):
+            continue
+        r['tail'] = ''
+        return r
+    return None
+
+
 def alert_key(key):
     """An alert item's key, hidden in its line (an HTML comment): the same item is said again only once its last
     comment is UNRESOLVED_RETRY_S old (alert)."""
@@ -313,8 +342,15 @@ def plan(args):
         if start_at or args.reset_pending:
             (out / 'stop-pending.json').unlink(missing_ok=True)
             (out / 'pending-dropped').write_text('1\n')
+            # (the stop it owed is not lost: rebuilt from mismatch.tsv, owed_stop; the stop path then writes it, or
+            # finds it on main or written before and removed by an operator (stop_in_history))
+            owed = owed_stop(read_text(state / 'mismatch.tsv'), read_text(state / 'stop-done.json'))
+            if owed:
+                (out / 'stop-pending.json').write_text(json.dumps(owed, sort_keys=True) + '\n')
             notes.append('stop-pending.json was damaged (not a MISMATCH record): dropped'
-                         + (' (reset_pending)' if args.reset_pending else f' (start_at {start_at[:12]})'))
+                         + (' (reset_pending)' if args.reset_pending else f' (start_at {start_at[:12]})')
+                         + (f"; the stop owed rebuilt from mismatch.tsv: {owed['commit'][:12]} {owed['path']}" if owed
+                            else '; mismatch.tsv has no MISMATCH after the last stop done'))
         else:
             bad_s = ('stop-pending.json is not a MISMATCH record (no stop is written from it; dispatch with start_at '
                      'or reset_pending)')
@@ -449,6 +485,26 @@ def plan(args):
         enqueue(dict(source='batch-remote', commit=row['commit'], path=None, pr=row['pr'], head=head,
                      env=acc[(row['pr'], head)][1], landed=row['t']))
         row['queued'] = True
+    # a [batch] file queued with no main named (its landing seen before the census that names the server's main: the
+    # merge API's squash, a cold durable writer) gets that main once the census has it, as at its enqueue above (its
+    # head's accept; no head: the pull request's accepted heads). One parked as prereq-unknown is planned again: checked
+    # with its main known, a stock rejection is then a MISMATCH (the stop) or prereq-changed (record), as any other's.
+    # Still unknown: parked as it was, never a stop
+    known_env = 0
+    for item in queue:
+        if item['source'] != 'batch-remote' or item.get('env'):
+            continue
+        hs = [item['head']] if item.get('head') else sorted(heads.get(item['pr'], ()))
+        env = next((acc[(item['pr'], h)][1] for h in hs if acc.get((item['pr'], h), (0, ''))[1]), '')
+        if env:
+            item['env'] = env
+            known_env += 1
+            if item.get('parked') and item.get('unresolved') == 'prereq-unknown':
+                item.pop('parked')
+                item.pop('not_before', None)
+    if known_env:
+        notes.append(f'{known_env} [batch] files queued with no main named: the census names it now (planned again '
+                     'if parked as prereq-unknown)')
     cut = now - KEEP_S
     prs = [r for r in prs if r.get('t', 0) >= cut]
     remote = [dict(pr=pr, head=head, t=t, env=env) for (pr, head), (t, env) in sorted(acc.items()) if t >= cut]
@@ -606,7 +662,9 @@ def prereq_changed(ws, item, commit, path, wanted):
 # checker's fault (classify). check.sh is left as it is: in the sandbox, `lake` on PATH is this wrapper first, which
 # runs the real lake (the next one on PATH) unchanged, by exec, and for `lake env lean ...` only also copies what it
 # prints (Lean's JSON messages, the stream check.sh reads) into the check's own results directory. Same command, same
-# exit status, same signals (exec: the timeout still reaches lake itself), same bytes to check.sh.
+# exit status, same signals (exec: the timeout still reaches lake itself), same bytes to check.sh. The whole stream is
+# also scanned for an error as it passes (LEAN_SCAN, line by line, bounded memory): the copy keeps only its head and
+# tail, so an error in the middle of a long stream is seen by the scan alone.
 LAKE_SHIM = r"""#!/bin/bash
 self=$(cd "$(dirname "$0")" && pwd); real=""
 IFS=: read -ra dirs <<< "$PATH"
@@ -616,53 +674,103 @@ done
 [[ -n $real ]] || { echo "lake: command not found" >&2; exit 127; }
 if [[ ${1:-} == env && ${2:-} == lean && -n ${LAND_AUDIT_LEAN_LOG:-} ]]; then
   # (the copy: its first LEAN_LOG_MAX bytes, then the last LEAN_TAIL_MAX bytes of the rest in <copy>.tail (tail keeps
-  # a rolling buffer, so nothing more is held); every byte still read through, so check.sh gets them all. The copy
-  # writes nothing to its stdout but keeps it open: check.sh's $(...) ends only once the tail is written)
-  exec "$real" "$@" > >(exec tee >(head -c @MAX@ >> "$LAND_AUDIT_LEAN_LOG"; exec tail -c @TAIL@ > "$LAND_AUDIT_LEAN_LOG.tail"))
+  # a rolling buffer, so nothing more is held); every byte still read through, so check.sh gets them all. The scan of
+  # the whole stream: <copy>.scan ("1" or "0"; it reads to the end, and a scan that fails drains the rest, so tee never
+  # meets a closed pipe). Neither writes to its stdout but each keeps it open: check.sh's $(...) ends only once the
+  # tail and the scan are written)
+  exec "$real" "$@" > >(exec tee >(head -c @MAX@ >> "$LAND_AUDIT_LEAN_LOG"; exec tail -c @TAIL@ > "$LAND_AUDIT_LEAN_LOG.tail") \
+    >(python3 -I "$self/lean-scan.py" "$LAND_AUDIT_LEAN_LOG.scan" || exec cat > /dev/null))
 fi
 exec "$real" "$@"
 """.replace('@MAX@', str(LEAN_LOG_MAX)).replace('@TAIL@', str(LEAN_TAIL_MAX))
 
+# The wrapper's scan of Lean's whole stream (lean-scan.py next to it): one line at a time, at most LEAN_LOG_MAX bytes of a
+# line held (a longer line: its first LEAN_LOG_MAX bytes, read for a "severity": "error" key outside any string), the
+# rest of the line passed over. Writes "1" at the first error (then reads on to the end, discarding), "0" at the end.
+LEAN_SCAN = r"""import json, re, sys
+MAX = @MAX@
+KEY = re.compile(rb'[{,]\s*"severity"\s*:\s*"error"')
+def error(raw, over):
+    if b'"error"' not in raw:
+        return False
+    if over:
+        return bool(KEY.search(raw))
+    try:
+        m = json.loads(raw)
+    except ValueError:
+        return False
+    return isinstance(m, dict) and m.get('severity') == 'error'
+inp, found, line, over = sys.stdin.buffer, False, bytearray(), False
+while True:
+    chunk = inp.read1(1 << 20)
+    if not chunk:
+        break
+    start = 0
+    while not found:
+        nl = chunk.find(b'\n', start)
+        piece = chunk[start:] if nl < 0 else chunk[start:nl]
+        room = MAX - len(line)
+        over = over or len(piece) > room
+        line += piece[:room]
+        if nl < 0:
+            break
+        if error(bytes(line), over):
+            found = True
+            open(sys.argv[1], 'w').write('1\n')
+        line.clear()
+        over = False
+        start = nl + 1
+if not found and line and error(bytes(line), over):
+    found = True
+open(sys.argv[1], 'w').write('1\n' if found else '0\n')
+""".replace('@MAX@', str(LEAN_LOG_MAX))
+
 
 def lean_error_count(path, limit=LEAN_LOG_MAX, tail_limit=LEAN_TAIL_MAX):
-    """Whether Lean gave an error message, in a copy of `lake env lean --json`'s output (one JSON object a line): 1 at
-    the first error (reading stops there), 0 none, None: no copy. The copy's first `limit` bytes are read; when they
-    are all there (the wrapper's cap reached) and hold no error, the last part of the stream too (<copy>.tail, at most
-    `tail_limit` bytes, its first line cut and skipped) before "no error" is said."""
+    """Whether Lean gave an error message, in `lake env lean --json`'s output (one JSON object a line): 1 at the first
+    error, 0 none, None: no copy. The wrapper's scan of the whole stream (<copy>.scan: "1") first. Then the copy's first
+    `limit` bytes; when they are all there (the wrapper's cap reached) and hold no error, the last part of the stream
+    too (<copy>.tail, at most `tail_limit` bytes; when it holds the whole rest, its first line is joined to the copy's
+    last, cut line; otherwise it is read as it is, a cut line simply not parsing) before "no error" is said."""
+    scanned = Path(str(path) + '.scan')
+    try:
+        if scanned.is_file() and not scanned.is_symlink() and scanned.read_bytes()[:8].strip() == b'1':
+            return 1
+    except OSError:
+        pass
 
-    def scan(f, limit, skip_first=False):
-        seen = 0
+    def scan(f, limit, first=b''):
+        seen, raw = 0, b''
         while seen < limit:
             raw = f.readline(limit - seen)
             if not raw:
                 break
             seen += len(raw)
-            if skip_first:
-                skip_first = False
-                continue
-            if b'"error"' not in raw:
+            line, first = first + raw, b''
+            if b'"error"' not in line:
                 continue
             try:
-                m = json.loads(raw)
+                m = json.loads(line)
             except ValueError:
                 continue
             if isinstance(m, dict) and m.get('severity') == 'error':
-                return 1, seen
-        return 0, seen
+                return 1, seen, raw
+        return 0, seen, raw
 
     try:
         f = open(path, 'rb')
     except OSError:
         return None
     with f:
-        found, seen = scan(f, limit)
+        found, seen, last = scan(f, limit)
     if found or seen < limit:
         return found
     tail = Path(str(path) + '.tail')
     if not tail.is_file() or tail.is_symlink():
         return 0
+    cut = last if not last.endswith(b'\n') and tail.stat().st_size < tail_limit else b''
     with tail.open('rb') as f:
-        return scan(f, tail_limit, skip_first=True)[0]
+        return scan(f, tail_limit, cut)[0]
 
 
 def run_check(args, ws, work, tag, path, deadline):
@@ -678,6 +786,7 @@ def run_check(args, ws, work, tag, path, deadline):
     shim.mkdir(exist_ok=True)
     (shim / 'lake').write_text(LAKE_SHIM)
     os.chmod(shim / 'lake', 0o755)
+    (shim / 'lean-scan.py').write_text(LEAN_SCAN)
     leanlog = outdir / 'lean.jsonl'
     limit = int(min(args.check_timeout, max(60, deadline - time.time())))
     logfile = work / f'check-{tag}.log'
@@ -961,7 +1070,7 @@ def record(args):
 
     def tsv(r):
         return '\t'.join(str(r.get(k) if r.get(k) is not None else '').replace('\t', ' ').replace('\n', ' ')
-                         for k in ('t', 'cls', 'source', 'commit', 'path', 'pr', 'leanfast', 'stock', 'reason', 'run')) + '\n'
+                         for k in TSV_KEYS) + '\n'
     (out / 'log.tsv').write_text(old_log + ''.join(tsv(r) for r in log), encoding='utf-8')
     (out / 'mismatch.tsv').write_text(old_mm + ''.join(tsv(r) for r in mismatches), encoding='utf-8')
     if mismatches:
@@ -1092,8 +1201,10 @@ def stop_in_history(repo, key, pending):
             sha, author, committer, body = rec.split('\x00', 3)
             if author != BOT_EMAIL or committer != BOT_EMAIL or trailer not in body.split('\n'):
                 continue
+            # (a candidate whose diff cannot be read (its trees not fetched) is unknown, never "not a stop": None, so
+            # nothing is written and the stop stays pending (an operator's removal is never undone on a failed read))
             added = git(repo, 'diff-tree', '--no-commit-id', '-r', '--no-renames', '--name-status', f'{sha}^1', sha, '--',
-                        STOP_FILE, check=False)
+                        STOP_FILE)
             if added.split() == ['A', STOP_FILE]:
                 return sha
     except (RuntimeError, ValueError, subprocess.SubprocessError):
@@ -1153,7 +1264,10 @@ def stop(args):
             return 5
         earlier = stop_in_history(repo, key, pending)
         if earlier is None:
+            # (unknown whether this stop was written and removed since: not written; still unknown at the last try,
+            # exit 1: kept pending, tried again next run, the run red and alerted (work/history-unread))
             print(f"stop: main's history could not be read (try {attempt})", file=sys.stderr)
+            Path(args.work, 'history-unread').write_text(f'{attempt}\n')
             time.sleep(backoff(attempt))
             continue
         if earlier:

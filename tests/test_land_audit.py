@@ -1600,6 +1600,188 @@ json.dump(st, open(os.path.join(d, 'store.json'), 'w'))
     notes8 = [c['body'] for c in st5(g8)['comments'] if 'older alerts dropped' in c['body']]
     check6(len(notes8) == 1, f'(4) alert: the dropped notice said once over 4 FATAL runs, not {len(notes8)} times')
     print(f'round 6: {len(R6)} failed')
+    # ==== round 6, the on-items (3, 4, 5, 6a, 6b) ======================================================================
+    R6B = []
+
+    def check6b(cond, msg):
+        check(cond, msg)
+        if not cond:
+            R6B.append(msg)
+
+    # (3) a [batch] landing audited before the census that names the server's main: parked as prereq-unknown. When
+    # the census comes (a later run), the main is filled in and the file planned again: a stock rejection is then a
+    # MISMATCH (the stop). A census with no main for it leaves it parked (never a stop)
+    o10 = fx / 'r6b-o10'
+    run_tool('record', '--state', str(p10), '--plan', str(p10 / 'plan.jsonl'), '--out', str(o10), '--now', '9100',
+             '--mode', 'on', *[str(rs10 / f"results-{x['shard']}.jsonl") for x in plan10])
+    q10 = [x for x in la.jsonl(o10 / 'queue.jsonl') if x['commit'] == c10]
+    env10 = sh('git', '-C', str(mirror), 'rev-parse', f'{c10}^1').stdout.strip()
+    cen_none, cen_env = fx / 'r6b-census0.jsonl', fx / 'r6b-census1.jsonl'
+    acc10 = dict(pr=70, head=h10, t=9500, checker='remote', verdict='accepted')
+    cen_none.write_text(json.dumps(acc10) + '\n')
+    cen_env.write_text(json.dumps(dict(acc10, env_commit=env10)) + '\n')
+    p11a, p11 = fx / 'r6b-p11a', fx / 'r6b-p11'
+    run5('plan', '--repo', str(mirror), '--state', str(o10), '--out', str(p11a), '--main', main_now(), '--now', '9600',
+         '--state-present', '--census', str(cen_none))
+    check6b(len(q10) == 1 and q10[0].get('parked') and not [x for x in la.jsonl(p11a / 'plan.jsonl') if x['commit'] == c10],
+            f'(3) plan: a census with no main for it: still parked, not planned: {q10}')
+    r = run5('plan', '--repo', str(mirror), '--state', str(o10), '--out', str(p11), '--main', main_now(), '--now', '9600',
+             '--state-present', '--census', str(cen_env))
+    plan11 = [x for x in la.jsonl(p11 / 'plan.jsonl') if x['commit'] == c10]
+    check6b(len(plan11) == 1 and plan11[0].get('env') == env10 and not plan11[0].get('parked'),
+            f'(3) plan: the census names the main later: filled in, planned again: {plan11} {r.stdout[-300:]} {r.stderr[-300:]}')
+    rs11, o11 = fx / 'r6b-rs11', fx / 'r6b-o11'
+    rs11.mkdir()
+    for x in plan11:
+        run_tool('audit', '--ws', str(ws), '--plan', str(p11 / 'plan.jsonl'), '--shard', str(x['shard']), '--results',
+                 str(rs11 / f"results-{x['shard']}.jsonl"), '--work', str(fx / 'work'), '--bwrap', str(bwrap), env=env)
+    run_tool('record', '--state', str(p11), '--plan', str(p11 / 'plan.jsonl'), '--out', str(o11), '--now', '9700',
+             '--mode', 'on', *[str(rs11 / f"results-{x['shard']}.jsonl") for x in plan11])
+    mm11 = json.loads(read(o11 / 'mismatch.json') or '{}')
+    pend11 = json.loads(read(o11 / 'stop-pending.json') or '{}')
+    check6b(mm11.get('commit') == c10 and pend11.get('commit') == c10 and la.stop_pending_ok(read(o11 / 'stop-pending.json')),
+            f'(3) record: the stock rejection, its main now known: a MISMATCH and the stop pending: {mm11} {pend11}')
+
+    # (4) Lean's stream: an error in the middle of a long stream (past the copy's 16 MB, before its last 4 MB) is seen
+    # by the wrapper's scan of the whole stream; an error on the tail's first line is read (never skipped)
+    gen = fx / 'r6b-gen.py'
+    gen.write_text('import sys\nw = sys.stdout.buffer.write\nline = b\'{"severity":"information","data":"\' + b"x" * 987 + b\'"}\\n\'\n'
+                   'err = b\'{"severity":"error","data":"here"}\\n\'\na, b = int(sys.argv[1]), int(sys.argv[2])\n'
+                   'for _ in range(a): w(line)\nw(err)\nfor _ in range(b): w(line)\n')
+    elan_b, work_b = fx / 'r6b-elan', fx / 'r6b-work'
+    (elan_b / 'bin').mkdir(parents=True)
+    for name_b, (n_a, n_b) in (('middle', (17000, 5000)), ('tailfirst', (16384, 10))):
+        work_b.mkdir(exist_ok=True)
+        (elan_b / 'bin/lake').write_text(f'#!/usr/bin/env bash\nexec python3 -I {gen} {n_a} {n_b}\n')
+        os.chmod(elan_b / 'bin/lake', 0o755)
+        ab = types.SimpleNamespace(oma_fc='', elan_home=str(elan_b), bwrap=str(bwrap), check_timeout=120)
+        try:
+            rcb, vb, _, eb = la.run_check(ab, ws6, work_b, name_b, 'proofs/big.lean', _t.time() + 300)
+            full_b = (n_a + n_b) * 1024 + len(b'{"severity":"error","data":"here"}\n')
+            check6b(eb == 1 and isinstance(vb, dict) and vb.get('log') == f'bytes {full_b}'
+                    and (work_b / f'out-{name_b}' / 'lean.jsonl').stat().st_size == la.LEAN_LOG_MAX,
+                    f'(4) run_check: an error {name_b} of a {full_b >> 20} MB stream is seen, check.sh gets every byte: {eb} {str(vb)[:200]}')
+        except Exception as error:
+            check6b(False, f'(4) run_check {name_b}: {error!r}')
+        shutil.rmtree(work_b, ignore_errors=True)
+    # (the copy alone, no scan: the tail's first line is the end of the copy's cut last line, or a whole line)
+    info_b = b'{"severity":"information","data":"' + b'y' * 987 + b'"}\n'
+    err_b = b'{"severity":"error","data":"first of the tail"}\n'
+    capped_b = fx / 'r6b-cap.jsonl'
+    for name_b, cut_b in (('cut line', 10), ('whole line', 0)):
+        # (1,024-byte lines: the copy ends on a line's end, then err_b's first cut_b bytes)
+        filler = b'{"severity":"information","data":"' + b'z' * (987 - cut_b) + b'"}\n'
+        head_b = info_b * (la.LEAN_LOG_MAX // len(info_b) - 1) + filler + err_b[:cut_b]
+        capped_b.write_bytes(head_b)
+        Path(str(capped_b) + '.tail').write_bytes(err_b[cut_b:] + info_b * 3)
+        check6b(len(head_b) == la.LEAN_LOG_MAX and la.lean_error_count(capped_b) == 1,
+                f'(4) lean_error_count: an error on the tail\'s first line ({name_b}) is read: {len(head_b)} {la.lean_error_count(capped_b)}')
+    Path(str(capped_b) + '.tail').write_bytes(info_b * 3)
+    check6b(la.lean_error_count(capped_b) == 0, '(4) lean_error_count: no error anywhere: 0')
+    capped_b.unlink()
+    Path(str(capped_b) + '.tail').unlink()
+
+    # (5) main's history that cannot be read (the old stop commit's diff) is unknown, never "no earlier stop": the
+    # stop an operator removed is not written again; it stays pending (exit 1) and is said
+    if stop_on_main():
+        op_commit('operator: removed', rm=['.github/land-audit-stop'])
+    nodiff = fx / 'r6b-nodiff'
+    nodiff.mkdir()
+    (nodiff / 'git').write_text(f'#!/usr/bin/env bash\nfor a in "$@"; do [[ $a == diff-tree ]] && {{ echo "fatal: could not '
+                                f'read the tree (test)" >&2; exit 128; }}; done\nexec {real_git} "$@"\n')
+    os.chmod(nodiff / 'git', 0o755)
+    r, before, wd, pf = try_stop('proofs/q4.lean', env=dict(os.environ, PATH=f"{nodiff}:{os.environ['PATH']}",
+                                                            LAND_AUDIT_STOP_TRIES='2'))
+    check6b(r.returncode == 1 and origin_main() == before and not stop_on_main() and (wd / 'history-unread').exists()
+            and 'stop_commit' not in read(pf),
+            f'(5) stop: the old stop\'s diff cannot be read: not written, kept pending (exit 1): {r.returncode} {r.stdout[-200:]} {r.stderr[-300:]}')
+    r, before, wd, pf = try_stop('proofs/q4.lean')
+    check6b(r.returncode == 0 and origin_main() == before and (wd / 'stop-earlier').exists(),
+            f'(5) stop: read again, the operator\'s removal is found: {r.returncode} {r.stdout[-200:]}')
+
+    # (6a) the pending stop has its own early job, needing neither the plan nor the audit matrix: it writes a pending
+    # stop at once when the switch is on, nothing when it is off, shadow or unreadable; one stop writer at a time
+    wfy6 = yaml.safe_load((ROOT / '.github/workflows/land-audit.yml').read_text())
+    jobs6 = wfy6['jobs']
+    pj = jobs6.get('pending', {})
+    prun = '\n'.join(x.get('run', '') for x in pj.get('steps', []))
+    grp = lambda j_: (j_.get('concurrency') or {}).get('group')
+    check6b(pj and 'needs' not in pj and 'land_audit_stop.sh' in prun and 'mode .github/land-audit' in prun
+            and not any('download-artifact' in str(x.get('uses')) for x in pj.get('steps', []))
+            and 'pending' in jobs6['record'].get('needs', []) and grp(pj) and grp(pj) == grp(jobs6['record'])
+            and (pj.get('permissions') or {}).get('contents') == 'write',
+            f'(6a) workflow: an early pending-stop job, independent of the audit, one writer at a time: {sorted(pj)} {jobs6["record"].get("needs")}')
+    mm6a = dict(mm, commit=c1, path='proofs/e6.lean', t=int(_t.time()))
+    st6a = fx / 'r6b-st6a'
+    st6a.mkdir()
+    (st6a / 'stop-pending.json').write_text(json.dumps(mm6a) + '\n')
+    (st6a / 'cursor').write_text(c1 + '\n')
+    run5('save-state', '--repo', str(rec), '--dir', str(st6a), '--message', 'a stop pending (round 6, 6a)')
+    sh('git', '-C', str(ws5), 'fetch', '-q', 'origin', 'main')
+    sh('git', '-C', str(ws5), 'reset', '-q', '--hard', 'FETCH_HEAD')
+    for f_ in ('land_audit.py', 'land_audit_stop.sh'):
+        shutil.copy(ROOT / 'tools' / f_, ws5 / 'tools' / f_)
+    seen6a = []
+    for k_, word in enumerate(('shadow', 'off', None, 'on')):
+        sw6 = ws5 / '.github/land-audit'
+        if word is None:
+            sw6.unlink(missing_ok=True)
+        else:
+            sw6.write_text(word + '\n')
+        rt6 = fx / f'r6b-rt{k_}'
+        rt6.mkdir()
+        before = origin_main()
+        r = sh('bash', '-c', '\n'.join(x.get('run', '') for x in pj.get('steps', []) if x.get('run')) or 'exit 9', cwd=ws5,
+               env=dict(os.environ, RUNNER_TEMP=str(rt6), GITHUB_WORKSPACE=str(ws5), REPO='o/r', RUN_URL='R6A',
+                        OMA_APP_ID='', OMA_APP_KEY=''), ok=False)
+        seen6a.append((word, r.returncode, stop_on_main(), origin_main() != before))
+    stop_txt6 = sh('git', '--git-dir', str(origin), 'show', 'main:.github/land-audit-stop', ok=False).stdout
+    check6b(seen6a == [('shadow', 0, False, False), ('off', 0, False, False), (None, 0, False, False), ('on', 0, True, True)]
+            and 'proofs/e6.lean' in stop_txt6,
+            f'(6a) the early job: no stop unless the switch is on, then the pending stop written: {seen6a}')
+    if stop_on_main():
+        op_commit('operator: removed', rm=['.github/land-audit-stop'])
+
+    # (6b) a damaged stop-pending.json repaired (reset_pending, start_at): the stop it owed is rebuilt from mismatch.tsv
+    # (the oldest MISMATCH after the last stop done), never lost; none owed (every MISMATCH stopped): dropped
+    def tsv6(r_):
+        return '\t'.join(str(r_.get(k) if r_.get(k) is not None else '') for k in
+                         ('t', 'cls', 'source', 'commit', 'path', 'pr', 'leanfast', 'stock', 'reason', 'run')) + '\n'
+    rows6 = [dict(mm, t=1000 + 1000 * i, cls='MISMATCH', commit=c1, path=f'proofs/m{i}.lean', run=f'R{i}') for i in range(3)]
+    for k_, (extra, tsv_rows, want) in enumerate(((['--reset-pending'], rows6, 'proofs/m1.lean'),
+                                                  (['--start-at', c0], rows6, 'proofs/m1.lean'),
+                                                  (['--reset-pending'], rows6[:1], None))):
+        st_, po_ = fx / f'r6b-dst{k_}', fx / f'r6b-dpo{k_}'
+        st_.mkdir()
+        (st_ / 'cursor').write_text(c1 + '\n')
+        (st_ / 'queue.jsonl').write_text(good_q)
+        (st_ / 'stop-pending.json').write_text('{"x": 1}\n')
+        (st_ / 'mismatch.tsv').write_text(''.join(tsv6(x) for x in tsv_rows))
+        (st_ / 'stop-done.json').write_text(json.dumps(dict(rows6[0], stop_commit=c1)) + '\n')
+        r = run5('plan', '--repo', str(mirror), '--state', str(st_), '--out', str(po_), '--main', main1, '--state-present',
+                 '--now', '9000', *extra)
+        got = json.loads(read(po_ / 'stop-pending.json') or 'null')
+        ok6 = (got is None) if want is None else (isinstance(got, dict) and got.get('path') == want and got.get('commit') == c1
+                                                 and got.get('t') == 2000 and la.stop_pending_ok(read(po_ / 'stop-pending.json')))
+        check6b(r.returncode == 0 and not (po_ / 'FATAL').exists() and (po_ / 'pending-dropped').exists() and ok6,
+                f'(6b) plan {extra[0]}: the stop owed rebuilt from mismatch.tsv ({want}): {got} {r.stdout[-300:]} {r.stderr[-300:]}')
+    # (the record job's stop step then writes the rebuilt stop in the same run, though the pending step saw it damaged)
+    rt6b = fx / 'r6b-rtb'
+    for d_ in ('pend', 'plan', 'out'):
+        (rt6b / d_).mkdir(parents=True)
+    (rt6b / 'pend/damaged').write_text('1\n')
+    (rt6b / 'plan/pending-dropped').write_text('1\n')
+    (rt6b / 'out/stop-pending.json').write_text(json.dumps(dict(rows6[1], tail='')) + '\n')   # (as plan rebuilds it)
+    g6b = gh_dir('r6b-gh', [])
+    before = origin_main()
+    sh('bash', '-c', step5('and alert'), cwd=ws5, ok=False,
+       env=dict(os.environ, RUNNER_TEMP=str(rt6b), GITHUB_WORKSPACE=str(ws5), REPO='o/r', RUN_URL='R6B', MODE='on', ISSUE='',
+                GITHUB_STEP_SUMMARY=str(fx / 'summary6b.md'), PATH=f"{g6b}:{os.environ['PATH']}", FAKE_NOW=str(T0 + 99000),
+                OMA_APP_ID='', OMA_APP_KEY='', LAND_AUDIT_STOP_TRIES='1'))
+    stop_txt6b = sh('git', '--git-dir', str(origin), 'show', 'main:.github/land-audit-stop', ok=False).stdout
+    check6b(stop_on_main() and 'proofs/m1.lean' in stop_txt6b and (rt6b / 'out/stop-done.json').exists(),
+            f'(6b) workflow: the rebuilt stop written in the repairing run: {stop_txt6b[:200]!r} {before} {origin_main()}')
+    print(f'round 6 on-items: {len(R6B)} failed')
 finally:
     shutil.rmtree(fx, ignore_errors=True)
 
