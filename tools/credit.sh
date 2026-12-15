@@ -121,14 +121,15 @@ if [[ $file =~ ^(proofs|reductions)/[A-Za-z0-9_.\'-]+\.lean$ && -n $merge_sha ]]
 fi
 # The credit ledger (lib/ledgercore.ts): one line per merged pull request in $LEDGER_FILE (set by the merger, which
 # posts the lines to the site's /api/ledger), so the credit shows even if the site's database loses it. Never in the
-# way of the credit itself: its first argument caps it (seconds). In preparation (round 3), the merged file checked
-# above (merged_source, when it hashed to its blob id) spares ledger_entry.py its raw.githubusercontent.com read.
+# way of the credit itself here (the default and single modes ignore its status): its first argument caps it
+# (seconds). In preparation (round 3), the merged file checked above (merged_source, when it hashed to its blob id)
+# spares ledger_entry.py its raw.githubusercontent.com read. Its status: 0 once the line is written or not needed.
 ledger() {
   [ -n "${LEDGER_FILE:-}" ] || return 0
   local source=""
   if [[ ${2:-} == prepare && -n $blob ]]; then source="$PWD/merged_source"; fi
   { printf '%s' "$pr" > ledger_pr.json && printf '%s' "$files" > ledger_files.json \
-    && LEDGER_SOURCE="$source" timeout "$1" python3 -I "$(dirname "$0")/ledger_entry.py" ledger_pr.json ledger_files.json; } >/dev/null 2>&1 || true
+    && LEDGER_SOURCE="$source" timeout "$1" python3 -I "$(dirname "$0")/ledger_entry.py" ledger_pr.json ledger_files.json; } >/dev/null 2>&1
 }
 payload() {
   jq -n --argjson pr "$pr" --argjson files "$files" --arg oidc "$oidc" --rawfile source merged_source --arg blob "$blob" '{
@@ -139,22 +140,33 @@ payload() {
 }
 oidc=""
 # Preparation (tools/writer_credit.py) performs the same ownership/source checks, but neither authenticates nor sends
-# credit. Round 3: it writes the payload first (whole: a rename), then the ledger step, given only the time left before
-# the caller stops this script (CREDIT_PREPARE_UNTIL_US, epoch microseconds, less a second): the payload does not
-# depend on the ledger, so a slow ledger read can no longer cost the credit.
+# credit. Round 4: the item is handed over ($CREDIT_PREPARE, whole: a rename) only after its ledger step is done, with
+# a marker ($CREDIT_PREPARE.ledger: written, or not_needed without LEDGER_FILE) written before it, so the caller never
+# sends a credit whose ledger line is missing (lib/ledgercore.ts holds a reduction's points back only from its line).
+# With the merged file checked above (merged_source), the step reads nothing from the network (milliseconds): it always
+# runs, whatever time is left. Without it, the step may need ledger_entry.py's raw read, given only the time left
+# before the caller stops this script (CREDIT_PREPARE_UNTIL_US, epoch microseconds, less a second; at most 40 s). No
+# time, a failure, a timeout or a kill leaves no item (exit 75): the row stays claimed and a later pass prepares it.
 if [[ ${OMA_CREDIT_BATCH:-0} == 1 && -n ${CREDIT_PREPARE:-} ]]; then
   payload
-  cp credit.json "$CREDIT_PREPARE.part" && mv -f "$CREDIT_PREPARE.part" "$CREDIT_PREPARE"
-  left=40
-  if [[ ${CREDIT_PREPARE_UNTIL_US:-} =~ ^[0-9]{1,20}$ ]]; then
-    us=$(( CREDIT_PREPARE_UNTIL_US - ${EPOCHREALTIME//[!0-9]/} - 1000000 ))
-    if (( us >= 40000000 )); then left=40; elif (( us >= 100000 )); then left=$(printf '%d.%06d' $(( us / 1000000 )) $(( us % 1000000 ))); else left=""; fi
+  rm -f -- "$CREDIT_PREPARE" "$CREDIT_PREPARE.ledger"
+  done_ledger=not_needed
+  if [ -n "${LEDGER_FILE:-}" ]; then
+    left=40
+    if [[ -z $blob && ${CREDIT_PREPARE_UNTIL_US:-} =~ ^[0-9]{1,20}$ ]]; then
+      us=$(( CREDIT_PREPARE_UNTIL_US - ${EPOCHREALTIME//[!0-9]/} - 1000000 ))
+      if (( us >= 40000000 )); then left=40; elif (( us >= 100000 )); then left=$(printf '%d.%06d' $(( us / 1000000 )) $(( us % 1000000 ))); else left=""; fi
+    fi
+    if [ -z "$left" ]; then echo '{"prepared":false,"ledger":"no time"}'; exit 75; fi
+    ledger "$left" prepare || { echo '{"prepared":false,"ledger":"failed"}'; exit 75; }
+    done_ledger=written
   fi
-  [ -z "$left" ] || ledger "$left" prepare
+  printf '%s\n' "$done_ledger" > "$CREDIT_PREPARE.ledger"
+  cp credit.json "$CREDIT_PREPARE.part" && mv -f "$CREDIT_PREPARE.part" "$CREDIT_PREPARE"
   echo '{"prepared":true}'
   exit 0
 fi
-ledger 40
+ledger 40 || true
 if [[ ${OMA_CREDIT_BATCH:-0} != 1 && -n ${ACTIONS_ID_TOKEN_REQUEST_URL:-} ]]; then
   oidc=$(curl -sS -m 30 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=lefttosolve.com" | jq -r '.value // ""')
 fi

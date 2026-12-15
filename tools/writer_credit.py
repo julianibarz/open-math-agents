@@ -72,6 +72,9 @@ FALLBACK_SECONDS = 25
 # pass knows it from its start.
 MODE_FILE = 'credit-batch-mode'
 MODE_SECONDS = 600
+# Round 4: what credit.sh's preparation writes in <payload>.ledger once the row's ledger step is done; a payload
+# without it (no ledger line yet, or an older credit.sh) is not sent.
+LEDGER_DONE = ('written', 'not_needed')
 
 
 def bulk_on():
@@ -200,10 +203,13 @@ def prepare(root, row, inputs, deadline=None, source=None):
     """The row's credit item exactly as credit.sh would send it (CREDIT_PREPARE), or None. Ends by deadline; a row
     without its merged file read in bulk (the slow GitHub path) gets at most FALLBACK_SECONDS.
 
-    Round 3: credit.sh writes the payload (whole, by a rename) before its optional ledger step, which it gives only the
-    time left before this cap (CREDIT_PREPARE_UNTIL_US, epoch microseconds, less a second). A payload written counts
-    even if the cap then stopped the ledger step: the payload never depends on it. Before, a row could spend 8 s on the
-    commit API and 20 s on the ledger's raw read, and the 25 s cap killed a credit that would have succeeded."""
+    Round 4: credit.sh hands the payload over (whole, by a rename) only after the row's ledger line is written, or is
+    not needed (no LEDGER_FILE), and says which in <payload>.ledger first. The row is sent only with both: a ledger
+    step that had no time, failed or was stopped at this cap leaves no item, and the row stays claimed for a later pass
+    (lib/ledgercore.ts holds a reduction's points back only from its line). With the merged file checked locally the
+    ledger step reads no network and always runs; without it, it gets the time left before this cap
+    (CREDIT_PREPARE_UNTIL_US, epoch microseconds, less a second). A payload handed over before a kill at the cap
+    still counts: its ledger step was done."""
     cap = PREPARE_SECONDS if source is not None else FALLBACK_SECONDS
     seconds = cap if deadline is None else min(cap, deadline - time.monotonic())
     if seconds < 1:
@@ -219,8 +225,9 @@ def prepare(root, row, inputs, deadline=None, source=None):
                 if result.returncode:
                     return None
             except subprocess.TimeoutExpired:
-                pass   # stopped at the cap: the payload counts if it was written (before the ledger step)
-            if not payload.is_file():
+                pass   # stopped at the cap: the payload counts if it was handed over (after its ledger step)
+            marker = payload.with_name(payload.name + '.ledger')
+            if not payload.is_file() or not marker.is_file() or marker.read_text().strip() not in LEDGER_DONE:
                 return None
             item = json.loads(payload.read_text())
         except (OSError, ValueError, subprocess.SubprocessError):

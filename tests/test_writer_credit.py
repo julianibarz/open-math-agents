@@ -3,6 +3,7 @@
 Phase C1b: with OMA_CREDIT_BATCH=1 the claimed rows go through the bulk credit path (credit.sh CREDIT_PREPARE, then
 credit_batch's chunks of 30 with per-item answers) and are acknowledged in one statement per chunk. The DB cases
 (OMA_TEST_HANDOFF_DB=1, an isolated Postgres with migration 028 or 035) run the real claim and acknowledgement."""
+import contextlib
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ import sys
 from tempfile import TemporaryDirectory
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -323,7 +325,8 @@ class DurableCreditTest(unittest.TestCase):
             (root / 'base/tools/credit.sh').write_text(
                 '#!/bin/bash\n[[ -z ${CREDIT_SOURCE_FILE:-} ]] || exit 9\n'
                 'if [[ $1 == 1001 ]]; then sleep 60 & echo $! >> "$PIDS"; wait; fi\n'
-                'sleep 4.4 & echo $! >> "$PIDS"; wait\nprintf \'{"pr": %s}\' "$1" > "$CREDIT_PREPARE"\n')
+                'sleep 4.4 & echo $! >> "$PIDS"; wait\nprintf \'{"pr": %s}\' "$1" > "$CREDIT_PREPARE"\n'
+                'echo not_needed > "$CREDIT_PREPARE.ledger"\n')   # (round 4: its ledger step done)
             (bin_dir / 'gh').chmod(0o755)
             try:
                 with patch.dict(os.environ, REPO='o/r', PIDS=str(pids), PATH=f"{bin_dir}:{os.environ['PATH']}"), \
@@ -424,7 +427,8 @@ class DurableCreditTest(unittest.TestCase):
             (bin_dir / 'gh').chmod(0o755)
             (root / 'base/tools/credit.sh').write_text(
                 '#!/bin/bash\n[[ -z ${CREDIT_SOURCE_FILE:-} ]] || exit 9\n'
-                'sleep 4.4 & echo $! >> "$PIDS"; wait\nprintf \'{"pr": %s}\' "$1" > "$CREDIT_PREPARE"\n')
+                'sleep 4.4 & echo $! >> "$PIDS"; wait\nprintf \'{"pr": %s}\' "$1" > "$CREDIT_PREPARE"\n'
+                'echo not_needed > "$CREDIT_PREPARE.ledger"\n')   # (round 4: its ledger step done)
             settled = []
             try:
                 with patch.dict(os.environ, REPO='o/r', PIDS=str(pids), PATH=f"{bin_dir}:{os.environ['PATH']}"), \
@@ -473,6 +477,9 @@ class DurableCreditTest(unittest.TestCase):
         # its payload, and the 25 s cap on a slow-path row killed a credit that would have succeeded. The payload is now
         # written before the ledger step, which gets only the time left. The real credit.sh, a fake gh whose commit read
         # takes 1.6 s, and a fake ledger_entry.py taking 6 s (a fifth of production's: a 5 s cap).
+        # Round 4: the 6 s is the raw read only, which a row with its merged file checked locally never needs: rows 1001
+        # and 1002 write their ledger line from it and settle. Row 1003's patch does not hash (no local file): its raw
+        # read is cut, and with no ledger line it is not sent (it stays claimed for a later pass).
         os.environ['OMA_CREDIT_BATCH'] = '1'
         rows = rows_of(range(1, 4))
         text = 'theorem t : True := trivial\n'
@@ -484,7 +491,8 @@ class DurableCreditTest(unittest.TestCase):
                   for row in rows}
         commit = {'parents': [{'sha': 'f' * 40}], 'files': [
             {'filename': f'proofs/P{n}.lean', 'status': 'added', 'sha': blob, 'patch': '@@ -0,0 +1 @@\n+' + text[:-1]}
-            for n in (1001, 1002, 1003)]}
+            for n in (1001, 1002)] + [
+            {'filename': 'proofs/P1003.lean', 'status': 'added', 'sha': blob, 'patch': '@@ -0,0 +1 @@\n+other'}]}
         items, acks = [], []
 
         def post(batch):
@@ -509,9 +517,14 @@ class DurableCreditTest(unittest.TestCase):
                 'if [[ $2 == repos/o/r/commits/* ]]; then sleep 1.6 & echo $! >> "$PIDS"; wait; cat "$COMMIT"; exit 0; fi\n'
                 'exit 1\n')
             (bin_dir / 'gh').chmod(0o755)
-            # ledger_entry.py: a raw read that takes 6 s (and a child of its own, to see it stopped)
+            # ledger_entry.py: the checked local file (LEDGER_SOURCE) at once, else a raw read that takes 6 s (and a
+            # child of its own, to see it stopped)
             (root / 'base/tools/ledger_entry.py').write_text(
-                'import os, subprocess, sys, time\n'
+                'import json, os, subprocess, sys, time\n'
+                'if os.environ.get("LEDGER_SOURCE"):\n'
+                '    pr = json.load(open(sys.argv[1]))["number"]\n'
+                '    open(os.environ["LEDGER_FILE"], "a").write(json.dumps({"pr": pr}) + "\\n")\n'
+                '    sys.exit(0)\n'
                 'child = subprocess.Popen(["sleep", "60"])\n'
                 'open(os.environ["PIDS"], "a").write(f"{os.getpid()}\\n{child.pid}\\n")\n'
                 'time.sleep(6)\n'
@@ -533,10 +546,12 @@ class DurableCreditTest(unittest.TestCase):
                 alive = self.alive(pids)
             finally:
                 self.kill_all(pids)
-        self.assertEqual((claimed, settled), (3, 3))          # (3, 0) on 19e97288: each row killed at its 5 s cap
-        self.assertEqual(sorted(item['pr'] for item in items), [1001, 1002, 1003])
+            ledger = (root / 'ledger.jsonl').read_text().splitlines()
+        self.assertEqual((claimed, settled), (3, 2))          # (3, 0) on 19e97288: each row killed at its 5 s cap
+        self.assertEqual(sorted(item['pr'] for item in items), [1001, 1002])   # 1003 too on f5f75c5, without its line
         self.assertTrue(all(item.get('sourceBlob') == blob and item.get('source') == text for item in items))
-        self.assertEqual(sorted(int(i) for ack in acks for i in ack), [1, 2, 3])
+        self.assertEqual(sorted(int(i) for ack in acks for i in ack), [1, 2])
+        self.assertEqual(sorted(json.loads(line)['pr'] for line in ledger), [1001, 1002])
         self.assertEqual(alive, [])                           # the cut ledger step and its child are gone
 
     def test_run_capped_also_stops_what_gnu_timeout_started(self):
@@ -692,6 +707,137 @@ class DurableCreditTest(unittest.TestCase):
         self.assertEqual(ledger[1001]['hyps'], 2)
         self.assertEqual(ledger[1002]['polarity'], 'disproof')
         self.assertIsNone(ledger[1003]['hyps'])
+
+    def ledger_fixture(self, root, text, hashes=True, ledger_entry=None):
+        """Round 4: one claimed reduction (PR 1001, reductions/A.R1.lean) prepared by the real credit.sh in root, its
+        merged file read in bulk by a fake gh (GraphQL only: every REST read fails) and kept when it hashes; the real
+        ledger_entry.py (or the given source in its place, with the real one at ledger_real.py), no network."""
+        rows = rows_of([1])
+        path = 'reductions/A.R1.lean'
+        oid = hashlib.sha1(b'blob %d\0' % len(text.encode()) + text.encode()).hexdigest()
+        pr = dict(number=1001, merged=True, merge_commit_sha=rows[0]['merge'], base={'ref': 'main'},
+                  user={'login': 'someone'}, body='Agent: a', html_url='https://github.com/o/r/pull/1001',
+                  created_at='2026-12-01T00:00:00Z', merged_at='2026-12-01T00:01:00Z')
+        inputs = {b'1001': (pr, [{'filename': path, 'status': 'added'}])}
+        blobs = {f"{rows[0]['merge']}:{path}": {'oid': oid if hashes else '0' * 40, 'text': text,
+                                                  'isBinary': False, 'isTruncated': False}}
+        (root / 'base/tools').mkdir(parents=True)
+        for tool in ('credit.sh', 'ledger_entry.py', 'prooflen.py'):
+            (root / 'base/tools' / tool).write_bytes((ROOT / 'tools' / tool).read_bytes())
+        if ledger_entry is not None:
+            (root / 'base/tools/ledger_real.py').write_bytes((ROOT / 'tools/ledger_entry.py').read_bytes())
+            (root / 'base/tools/ledger_entry.py').write_text(ledger_entry)
+        (root / 'bin').mkdir()
+        (root / 'blobs.json').write_text(json.dumps(blobs))
+        gh = root / 'bin/gh'
+        gh.write_text('#!/usr/bin/env python3\n'
+                      'import json, sys\n'
+                      'if sys.argv[1:] != ["api", "graphql", "--input", "-"]: sys.exit(1)\n'
+                      'v = json.load(sys.stdin)["variables"]\n'
+                      f'blobs = json.load(open({str(root / "blobs.json")!r}))\n'
+                      'repo = {"nameWithOwner": v["owner"] + "/" + v["name"]}\n'
+                      'repo.update({"s" + k[1:]: blobs.get(e) for k, e in v.items() if k.startswith("e")})\n'
+                      'print(json.dumps({"data": {"rateLimit": {"remaining": 4000}, "repository": repo}}))\n')
+        gh.chmod(0o755)
+        items = []
+
+        def post(batch):
+            items.extend(batch)
+            return {'results': [{'index': i, 'status': 200, 'body': {'ok': True}} for i in range(len(batch))]}
+
+        def store(query):
+            if 'claim_credit' in query:
+                return '\n'.join(json.dumps(row) for row in rows)
+            return '\n'.join(query.split('ARRAY[')[1].split(']')[0].split(','))
+        env = dict(GIT_CEILING_DIRECTORIES=str(root), PATH=f"{root / 'bin'}:{os.environ['PATH']}", REPO='o/r',
+                   LEDGER_FILE=str(root / 'ledger.jsonl'), HTTPS_PROXY='http://127.0.0.1:9',
+                   https_proxy='http://127.0.0.1:9', NO_PROXY='', no_proxy='')
+        patches = [patch.dict(os.environ, env), patch.object(credit, 'store', side_effect=store),
+                   patch.object(credit, 'batch_inputs', return_value=inputs),
+                   patch.object(credit_batch, 'post', side_effect=post),
+                   patch.object(credit_batch, 'token', return_value='')]
+        return patches, items
+
+    @staticmethod
+    def no_time_left():
+        """writer_credit's clock for CREDIT_PREPARE_UNTIL_US only (time.time) 100 s behind: credit.sh sees its cap long
+        past once the payload is written, while the real cap (run_capped, time.monotonic) is untouched."""
+        return patch.object(credit, 'time', SimpleNamespace(time=lambda: time.time() - 100, monotonic=time.monotonic,
+                                                            sleep=time.sleep))
+
+    def ledger_lines(self, root):
+        path = root / 'ledger.jsonl'
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_bulk_no_time_left_still_writes_the_ledger_line_from_the_local_file_and_sends(self):
+        # Round 4 (P2): with under ~1.1 s left once the payload was written, credit.sh skipped the ledger step and the
+        # credit was still sent: a reduction with no ledger line, whose steps' points the site then paid out (19 points
+        # instead of 0 held). With the merged file checked locally the ledger line takes milliseconds: always written.
+        os.environ['OMA_CREDIT_BATCH'] = '1'
+        text = 'def H1 : Prop := True\ndef H2 : Prop := True\ntheorem OMA.r : H1 -> H2 := fun _ => trivial\n'
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            patches, items = self.ledger_fixture(root, text)
+            with contextlib.ExitStack() as stack:
+                for item in patches + [self.no_time_left()]:
+                    stack.enter_context(item)
+                self.assertEqual(credit.process(root), (1, 1))
+            ledger = self.ledger_lines(root)
+        self.assertEqual([item['pr'] for item in items], [1001])
+        self.assertEqual(items[0]['sourceBlob'], hashlib.sha1(b'blob %d\0' % len(text) + text.encode()).hexdigest())
+        # f5f75c5: [] (the ledger step skipped, the credit sent anyway)
+        self.assertEqual([(entry['pr'], entry['kind'], entry['hyps']) for entry in ledger], [(1001, 'reduction', 2)])
+
+    def test_bulk_row_without_local_file_and_without_time_is_not_sent(self):
+        # Round 4: no checked local file (the bulk bytes do not hash, the REST read fails) and no time left for the
+        # ledger's raw read: no ledger line, so the credit is not sent; the row stays claimed for a later pass.
+        os.environ['OMA_CREDIT_BATCH'] = '1'
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            patches, items = self.ledger_fixture(root, 'def H1 : Prop := True\n', hashes=False)
+            with contextlib.ExitStack() as stack:
+                for item in patches + [self.no_time_left()]:
+                    stack.enter_context(item)
+                self.assertEqual(credit.process(root), (1, 0))     # (1, 1) on f5f75c5
+            self.assertEqual(self.ledger_lines(root), [])
+        self.assertEqual(items, [])
+
+    def test_bulk_kill_during_the_ledger_step_leaves_the_row_unsent_until_a_pass_writes_its_line(self):
+        # Round 4: the caller's cap kills credit.sh during the ledger step (here a ledger_entry.py that hangs on its
+        # first run). No line, so no item: nothing sent, the row stays claimed. The next pass writes the line, then sends.
+        os.environ['OMA_CREDIT_BATCH'] = '1'
+        text = 'def H1 : Prop := True\ntheorem OMA.r : H1 -> False := fun _ => sorry\n'
+        hang = '\n'.join([
+            'import os, runpy, sys, time',
+            'flag = os.environ["LEDGER_HANG"]',
+            'if not os.path.exists(flag):',
+            '    open(flag, "w").write(str(os.getpid()))',
+            '    time.sleep(60)',
+            'real = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ledger_real.py")',
+            'sys.argv[0] = real',
+            'runpy.run_path(real, run_name="__main__")', ''])
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            patches, items = self.ledger_fixture(root, text, ledger_entry=hang)
+            flag = root / 'hung'
+            with contextlib.ExitStack() as stack:
+                for item in patches + [patch.dict(os.environ, LEDGER_HANG=str(flag)),
+                                       patch.object(credit, 'PREPARE_SECONDS', 3)]:
+                    stack.enter_context(item)
+                began = time.monotonic()
+                first = credit.process(root)
+                self.assertLess(time.monotonic() - began, 3 + 8)
+                self.assertTrue(flag.exists())                     # the ledger step did start, and was killed
+                time.sleep(0.3)
+                self.assertEqual(self.alive(flag), [])
+                first_items, first_ledger = list(items), self.ledger_lines(root)
+                second = credit.process(root)
+            ledger = self.ledger_lines(root)
+        self.assertEqual(first, (1, 0))                            # (1, 1) on f5f75c5: sent without its line
+        self.assertEqual((first_items, first_ledger), ([], []))
+        self.assertEqual(second, (1, 1))
+        self.assertEqual([item['pr'] for item in items], [1001])
+        self.assertEqual([(entry['pr'], entry['kind'], entry['hyps']) for entry in ledger], [(1001, 'reduction', 1)])
 
     def test_merged_sources_keeps_only_blobs_that_hash(self):
         rows = rows_of(range(1, 6))

@@ -60,9 +60,16 @@ def main():
             r"\btheorem\s+OMA\.disproof\b", strip(src, keep_whitespace=True)) else "proof",
         "hyps": len({h for h in re.findall(r"^def\s+H([1-4])\s*:\s*Prop\s*:=", src, re.M)}) if kind == "reduction" and src is not None else None,
     }
-    with open(out, "a", encoding="utf-8") as f:  # one short write: lines from parallel verdicts never interleave
-        f.write(json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n")
+    # One write(2) of the whole line in append mode: lines from parallel verdicts never interleave, and a kill leaves
+    # either the whole line or none of it.
+    line = (json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    fd = os.open(out, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o666)
+    try:
+        if os.write(fd, line) != len(line):
+            return 4   # a short write (a full disk): not counted as written
+    finally:
+        os.close(fd)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
