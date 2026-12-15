@@ -1284,11 +1284,49 @@ def lane_objects_missing(repo, row):
                 or row['lane'] == 'batch' and not local_commits(repo, {row['head']}))
 
 
+def site_blobs_from_store(repo, rows):
+    """C1f: a [site] row's missing blobs read from the site's object store (R2) instead of its staging tag, only while
+    OMA_SITE_BLOB_URL names that store (an https URL with one {blob}; OMA_SITE_BLOB_TOKEN, if set, is sent as a bearer
+    token). Each answer is kept only when its bytes hash to the blob id the row names; anything else, and every [batch]
+    or PR row (a commit needs its head), goes through the fetch below as before. Unset: nothing. The number kept."""
+    import hashlib
+    import http.client
+    import urllib.request
+    template = os.environ.get('OMA_SITE_BLOB_URL', '')
+    if not template.startswith('https://') or template.count('{blob}') != 1 or any(c in template for c in '\r\n '):
+        return 0
+    wanted = [row for row in rows if row.get('lane') == 'site']
+    blobs = sorted(missing_blobs(repo, (item['blob'] for row in wanted for item in row['files']))) if wanted else []
+    token = os.environ.get('OMA_SITE_BLOB_TOKEN', '')
+    kept = 0
+    deadline = time.monotonic() + 30
+    for blob in blobs[:256]:
+        if not OID.fullmatch(blob) or time.monotonic() >= deadline:
+            break
+        try:
+            request = urllib.request.Request(template.replace('{blob}', blob),
+                                             headers={'Authorization': f'Bearer {token}'} if token else {})
+            with urllib.request.urlopen(request, timeout=10) as answer:
+                data = answer.read(SITE_BLOB_MAX + 1)
+            if len(data) > SITE_BLOB_MAX or hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest() != blob:
+                continue
+            written = subprocess.run(['git', '-C', str(repo), 'hash-object', '-w', '--no-filters', '--stdin'],
+                                     input=data, capture_output=True, timeout=10)
+            kept += written.returncode == 0 and written.stdout.decode().strip() == blob
+        except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError):
+            continue
+    return kept
+
+
+SITE_BLOB_MAX = 2_000_000
+
+
 def fetch_lane_objects(repo, rows):
     """Fetch every row's objects_ref (refs/pull/<n>/head, or the [site] staging tag) when its blobs or, for a [batch]
     row, its head commit are missing: blobs cached from another row (the same proof offered twice, a PR row) never mean
     the head is here, and commit-tree needs it. Rows still missing something are returned by the caller
     (objects-missing)."""
+    site_blobs_from_store(repo, rows)
     need = [row for row in rows if lane_objects_missing(repo, row)]
     refs = sorted({row['landing']['objects_ref'] for row in need})
     for start in range(0, len(refs), 50):

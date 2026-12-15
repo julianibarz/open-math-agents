@@ -1,3 +1,23 @@
+# Phase C1f: no per-review head fetch (switch default off)
+
+- Switch (trusted, on main): `.github/merger-intake-head` = `skip <expiry epoch>`. Missing, other or expired: today's
+  path. With it on, an intake review whose offer goes to the sole publisher (`.github/merger-publisher use`) skips
+  `git fetch refs/pull/<n>/head` (`tools/verdict_one.sh`) when the intake's evidence is complete in its checkout
+  (`tools/merger_intake.sh intake_head_evidence`): the record's blob object is there and the checked file hashes to it.
+  It then writes `intake-evidence` (`<head>\t<path>\t<blob>`). Otherwise it fetches as before.
+- `tools/writer_admission.py inspect` (`checked_request`) accepts that (head, path, blob) only when the head commit is
+  not in the checkout, the evidence names exactly this head and path, the blob object is there and `git hash-object` of
+  the linted file is that blob. When inspect refuses, `tools/publisher_offer.sh` fetches the head and inspects again
+  from the head's own tree (a moved head then defers the offer, exit 75).
+- Unchanged: the publisher's ONE batched head fetch per turn (`writer_publish.py checkout_inputs`: the 2-parent merge
+  needs the head commit, and GitHub's merged status needs the head as an ancestor of main), its live head/open/draft
+  guards (a force-push invalidates a row even with identical bytes), and wave 2a's live-tree lint rules.
+- `[site]` rows only: with `OMA_SITE_BLOB_URL` (https, one `{blob}`; optional `OMA_SITE_BLOB_TOKEN`), the publisher reads
+  a row's missing blobs from the site's object store (R2) and keeps each only when its bytes hash to the blob id;
+  anything else uses the staging-tag fetch as before. `[batch]` and PR rows always fetch (their commits need the head).
+- Rollback: delete `.github/merger-intake-head` (or let it expire) and unset `OMA_SITE_BLOB_URL`. Offers already stored
+  are unaffected (the publisher fetches their heads either way).
+
 # Phase C1b: real bulk credit (switches default off)
 
 - `tools/writer_credit.py` (the durable writer's credit pass) follows `OMA_CREDIT_BATCH`. Off: unchanged (one

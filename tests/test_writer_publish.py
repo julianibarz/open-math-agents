@@ -325,6 +325,82 @@ class PublisherTest(unittest.TestCase):
             self.assertEqual(writer.checkout_inputs(cold, self.tips, self.rows), self.rows[:2])
             self.assertEqual(fetch.call_count, 2)
 
+    def test_c1f_heads_no_review_fetched_come_in_one_fetch_and_a_force_push_with_the_same_bytes_never_lands(self):
+        # C1f: intake reviews no longer fetch refs/pull/<n>/head (tools/merger_intake.sh intake_head_evidence). The
+        # publisher fetches every missing PR head of the turn in ONE batched fetch (a 2-parent merge needs the head
+        # commit; GitHub marks the pull request merged only when its head is an ancestor of main). A head force-pushed
+        # after the intake, here to a new commit with the very same tree (the same bytes), never lands: its reviewed
+        # commit is not what the pull ref names, and the live guard reads another head.
+        self.setup_handoff()
+        cold = self.root / 'cold'
+        writer.git(self.root, 'clone', '-q', '--depth=1', '--single-branch', self.remote.as_uri(), cold)
+        row = self.rows[0]
+        moved = self.git('commit-tree', f"{row['head']}^{{tree}}", '-p', self.main, '-m', 'force-pushed, same bytes')
+        self.assertEqual(self.git('rev-parse', f"{moved}:{row['path']}"), row['blob'])
+        self.git('push', '-q', '--force', 'origin', f"{moved}:refs/pull/{row['pr']}/head")
+        with patch.object(writer, 'fetch_refs', wraps=writer.fetch_refs) as fetch:
+            self.assertEqual(writer.checkout_inputs(cold, self.tips, self.rows), self.rows[1:])
+        fetch.assert_called_once()
+        self.assertEqual(sorted(ref for ref in fetch.call_args.args[1] if ref.startswith('refs/pull/')),
+                         [f'refs/pull/{r["pr"]}/head' for r in self.rows])   # (with the publication tips)
+        for kept in self.rows[1:]:
+            self.assertEqual(writer.git(cold, 'rev-parse', f"{kept['head']}:{kept['path']}"), kept['blob'])
+
+        def live(members):
+            reply = self.read(members)
+            reply['data']['repository'][f"p{row['pr']}"]['headRefOid'] = moved
+            return reply
+        members = [writer.Revision(r['pr'], r['head']) for r in self.rows]
+        self.assertEqual([m.pr for m in writer.publication_guard.planning_subset(self.github, self.main, members, live, set())],
+                         [2, 3])
+        self.assertFalse(writer.publication_guard.eligible_chain(self.github, self.main, members, live, set()))
+
+    def test_c1f_site_blobs_from_the_object_store_only_when_they_hash(self):
+        # [site] rows only, and only with OMA_SITE_BLOB_URL: a blob read from the store (R2) is kept when its bytes hash
+        # to the row's blob id; a wrong answer leaves the row to the staging-tag fetch, as before.
+        cold = self.root / 'cold'
+        writer.git(self.root, 'clone', '-q', '--depth=1', '--single-branch', self.remote.as_uri(), cold)
+        good, bad = b'theorem a : True := trivial\n', b'theorem b : True := trivial\n'
+        oid = lambda data: subprocess.run(['git', 'hash-object', '--stdin'], input=data, capture_output=True,
+                                          check=True).stdout.decode().strip()
+        site = lambda key, data: dict(lane='site', id=key, files=[dict(path=f'proofs/s{key}.lean', blob=oid(data))],
+                                      landing=dict(objects_ref=f'refs/tags/oma-lane/site/c{key}/x'))
+        batch = dict(lane='batch', id=9, head='9' * 40, files=[dict(path='proofs/b.lean', blob=oid(b'batch\n'))],
+                     landing=dict(objects_ref='refs/pull/9/head'))
+        rows = [site(1, good), site(2, bad), batch]
+        served = {oid(good): good, oid(bad): b'tampered\n', oid(b'batch\n'): b'batch\n'}
+        asked = []
+
+        class Answer:
+            def __init__(self, data):
+                self.data = data
+            def __enter__(self):
+                return self
+            def __exit__(self, *exc):
+                return False
+            def read(self, limit):
+                return self.data[:limit]
+
+        def urlopen(request, timeout):
+            asked.append((request.full_url, request.get_header('Authorization')))
+            return Answer(served[request.full_url.rsplit('/', 1)[1]])
+        with patch('urllib.request.urlopen', side_effect=urlopen):
+            with patch.dict(os.environ, {'OMA_SITE_BLOB_URL': ''}):
+                self.assertEqual(writer.site_blobs_from_store(cold, rows), 0)
+            with patch.dict(os.environ, {'OMA_SITE_BLOB_URL': 'http://r2.example/{blob}'}):
+                self.assertEqual(writer.site_blobs_from_store(cold, rows), 0)   # https only
+            self.assertEqual(asked, [])
+            with patch.dict(os.environ, {'OMA_SITE_BLOB_URL': 'https://r2.example/{blob}', 'OMA_SITE_BLOB_TOKEN': 't'}), \
+                    patch.object(writer, 'fetch_refs', side_effect=subprocess.CalledProcessError(1, 'git')) as fetch:
+                left = writer.fetch_lane_objects(cold, rows)
+        self.assertEqual(sorted(url for url, _ in asked), sorted(f'https://r2.example/{oid(d)}' for d in (good, bad)))
+        self.assertEqual({auth for _, auth in asked}, {'Bearer t'})
+        self.assertEqual(writer.git(cold, 'cat-file', '-p', oid(good)) + '\n', good.decode())
+        self.assertEqual(writer.missing_blobs(cold, [oid(bad)]), {oid(bad)})
+        self.assertEqual([row['id'] for row in left], [2, 9])   # the rest still goes through the fetch
+        self.assertEqual(sorted(ref for call in fetch.call_args_list for ref in call.args[1]),
+                         ['refs/pull/9/head', 'refs/pull/9/head', 'refs/tags/oma-lane/site/c2/x', 'refs/tags/oma-lane/site/c2/x'])
+
     def test_one_vanished_pull_ref_does_not_split_the_remaining_fetch(self):
         self.setup_handoff()
         rows = []
