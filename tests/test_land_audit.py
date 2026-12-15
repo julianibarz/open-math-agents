@@ -2017,6 +2017,64 @@ json.dump(st, open(os.path.join(d, 'store.json'), 'w'))
             f'(B2) audit: rejected at every main: a MISMATCH: {res10.get(c14)}')
     leftover = sh('git', '-C', str(ws), 'status', '--porcelain', '--untracked-files=all').stdout.strip()
     check10(not leftover, f'(B) audit: the prerequisites put back: {leftover}')
+
+    # (round 11) a no-head row with an unresolved value that is not parked still gets a main learnt later:
+    #  (i)  #84, in fault/timeout retry (unresolved 'timeout', due again): h[0] on B; a later census names h[1] on A;
+    #  (ii) #85, parked prereq-unknown (h[1] with no main), released once h[1]'s main (B) is named, still waiting for its
+    #       check; a later census names h[2] on A.
+    # Both: mains [B, A], rejected at B, accepted at A: prereq-unknown, never a MISMATCH
+    cur11 = main_now()
+    envA11 = land({'statements/z15.lean': 'z15\n', 'statements/z16.lean': 'z16\n'}, 'statements z15 z16 (test)', env=base_env)
+    h84 = sorted([head_commit('h84x'), head_commit('h84y')])
+    h85 = sorted([head_commit('h85x'), head_commit('h85y'), head_commit('h85z')])
+    envB11 = land({'statements/z15.lean': 'z15 changed\n', 'statements/z16.lean': 'z16 changed\n'},
+                  'statements changed (round 11)', env=base_env)
+    c15 = land({'proofs/z15.lean': 'NEEDORIG\n'}, 'proofs/z15.lean (#84)\n\nLand-audit: leanfast proofs/z15.lean', env=webflow)
+    c16 = land({'proofs/z16.lean': 'NEEDORIG\n'}, 'proofs/z16.lean (#85)\n\nLand-audit: leanfast proofs/z16.lean', env=webflow)
+    sh('git', '-C', str(mirror), 'fetch', '-q', 'origin', '+main:main')
+    st11, p11a, p11b, p11c = (fx / f'r11-{n_}' for n_ in ('st', 'pa', 'pb', 'pc'))
+    st11.mkdir()
+    (st11 / 'cursor').write_text(cur11 + '\n')
+    r = run5('plan', '--repo', str(mirror), '--state', str(st11), '--out', str(p11a), '--main', main_now(), '--now', '9600',
+             '--per-job', '1', '--max-items', '0',
+             '--census', cen10('11a', [acc10(84, h84[0], envB11), acc10(85, h85[0], envB11), acc10(85, h85[1], '')]))
+    qa = [x for x in la.jsonl(p11a / 'queue.jsonl')]
+    for x in qa:   # (#84: timed out twice, due again; #85: audited, parked prereq-unknown)
+        if x['commit'] == c15:
+            x.update(tries=2, unresolved='timeout', not_before=0)
+        elif x['commit'] == c16:
+            x.update(unresolved='prereq-unknown', parked=True)
+    (p11a / 'queue.jsonl').write_text(''.join(json.dumps(x) + '\n' for x in qa))
+    qa = {x['commit']: x for x in qa}
+    check10(r.returncode == 0 and qa.get(c15, {}).get('env') == envB11 and qa.get(c16, {}).get('unknown_heads') == [h85[1]],
+            f'(r11) plan, run 1: #84 on B, #85 with h[1] unknown: {qa.get(c15)} {qa.get(c16)} {r.stderr[-300:]}')
+    r = run5('plan', '--repo', str(mirror), '--state', str(p11a), '--out', str(p11b), '--main', main_now(), '--now', '9700',
+             '--per-job', '1', '--max-items', '0', '--state-present', '--census', cen10('11b', [acc10(85, h85[1], envB11)]))
+    qb = {x['commit']: x for x in la.jsonl(p11b / 'queue.jsonl')}
+    check10(r.returncode == 0 and not qb.get(c16, {}).get('parked') and qb[c16].get('unresolved') == 'prereq-unknown'
+            and qb[c16].get('env') == envB11 and not qb[c16].get('unknown_heads'),
+            f'(r11 ii) plan, run 2: released, still prereq-unknown, waiting: {qb.get(c16)} {r.stderr[-300:]}')
+    r = run5('plan', '--repo', str(mirror), '--state', str(p11b), '--out', str(p11c), '--main', main_now(), '--now', '9800',
+             '--per-job', '1', '--state-present',
+             '--census', cen10('11c', [acc10(84, h84[1], envA11), acc10(85, h85[2], envA11)]))
+    pc = {x['commit']: x for x in la.jsonl(p11c / 'plan.jsonl')}
+    for c_, what in ((c15, 'i: in timeout retry'), (c16, 'ii: released prereq-unknown')):
+        check10(pc.get(c_, {}).get('envs') == [envB11, envA11],
+                f'(r11 {what}) plan: the main learnt later is merged in: {pc.get(c_)} {r.stderr[-300:]}')
+    rs11 = fx / 'r11-rs'
+    rs11.mkdir()
+    res11 = {}
+    for x in pc.values():
+        if x['commit'] in (c15, c16):
+            run_tool('audit', '--ws', str(ws), '--plan', str(p11c / 'plan.jsonl'), '--shard', str(x['shard']), '--results',
+                     str(rs11 / f"results-{x['shard']}.jsonl"), '--work', str(fx / 'work'), '--bwrap', str(bwrap), env=env)
+    for f_ in sorted(rs11.glob('results-*.jsonl')):
+        res11.update((y['commit'], y) for y in la.jsonl(f_))
+    for c_, what in ((c15, 'i: in timeout retry'), (c16, 'ii: released prereq-unknown')):
+        check10(res11.get(c_, {}).get('cls') == 'prereq-unknown',
+                f'(r11 {what}) audit: rejected at B, accepted at the main learnt later: prereq-unknown: {res11.get(c_)}')
+    leftover = sh('git', '-C', str(ws), 'status', '--porcelain', '--untracked-files=all').stdout.strip()
+    check10(not leftover, f'(r11) audit: the prerequisites put back: {leftover}')
     print(f'round 10: {len(R10)} failed')
 finally:
     shutil.rmtree(fx, ignore_errors=True)

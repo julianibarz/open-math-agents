@@ -499,9 +499,10 @@ def plan(args):
     # head's accept; no head: the pull request's accepted heads). One parked as prereq-unknown is planned again: checked
     # with its main known, a stock rejection is then a MISMATCH (the stop) or prereq-changed (record), as any other's.
     # Still unknown: parked as it was, never a stop. A row with no head (its mains from its pull request's accepted
-    # heads, from_heads) not audited yet, or parked as prereq-unknown while a head's main was unknown, has its mains
-    # read again every run from every accepted head known now (one learnt later is never ignored), and is planned
-    # again once every one is known
+    # heads, from_heads) still waiting for a check (not parked: not audited yet, in fault/timeout retry, or released
+    # from prereq-unknown), or parked as prereq-unknown while a head's main was unknown, has its mains read again every
+    # run from every accepted head known now (one learnt later is never ignored), and is planned again once every one
+    # is known (an audited row has left the queue; one parked as prereq-changed is left as it is)
     known_env = 0
     for item in queue:
         if item['source'] != 'batch-remote':
@@ -512,7 +513,7 @@ def plan(args):
             if item.get('env'):
                 continue
             with_mains(item, mains(item['pr'], [item['head']]))
-        elif ('unknown_heads' in item or not item.get('env')) and (not item.get('unresolved')
+        elif ('unknown_heads' in item or not item.get('env')) and (not item.get('parked')
                                                                      or (parked_unknown and missing)):
             from_heads(item)
         else:
