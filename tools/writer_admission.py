@@ -47,6 +47,13 @@ OID = re.compile(r'[0-9a-f]{40}')
 PATH = re.compile(r"(proofs|statements|reductions)/[A-Za-z0-9_.'-]+\.lean")
 LANES = ('pr', 'batch', 'site')
 REF_KEY = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}')
+# The land audit (tools/land_audit.py): a [site] file the checking server's accept lands, with no stock check, is named
+# on its landing's "Land-audit: leanfast <path> <env commit>" line (tools/site_batch.sh message()), and its offer says
+# which checker each file had (files[].checker: stock, or leanfast for the server's accept; site_rows keeps it as the
+# row's landing.checker). A row without it (an offer from before the field) is not taken as stock: the publisher sends
+# it back to be planned again (tools/writer_publish.py lane_problem, "checker-unknown").
+LAND_AUDIT_LINE = re.compile(r'Land-audit: leanfast (\S+)(?: ([0-9a-f]{40}))?')
+CHECKERS = ('stock', 'leanfast')
 OFFER_STATES = ('acknowledged', 'full', 'conflict', 'merged', 'retry', 'closed')
 STEP = re.compile(r'(.+\.R[0-9]+)\.H[0-9]+')
 
@@ -260,6 +267,12 @@ def site_rows(item):
         raise ValueError('a site request needs its claim, landing and receipts')
     lines = landing['message'].splitlines()
     unit = {f['path']: f['blob'] for f in item['files']}
+    # (a "Land-audit:" line that is malformed, names a file the request does not land, or names one twice: refused, as
+    # a file named on no line of its own would land with no audit)
+    audit = [LAND_AUDIT_LINE.fullmatch(line) for line in lines if line.startswith('Land-audit: ')]
+    named = [m[1] for m in audit if m]
+    if not all(audit) or not set(named) <= set(unit) or len(named) != len(set(named)):
+        raise ValueError('invalid Land-audit line in a site request')
     rows = []
     for file in item['files']:
         mine = [r for r in receipts if isinstance(r, dict) and r.get('path') == file['path']]
@@ -280,10 +293,16 @@ def site_rows(item):
         # (its "Land-audit: leanfast <path> <env>" line when the checking server's accept lands it: tools/land_audit.py
         # audits it, and the publisher holds it while main has the land audit's stop, tools/writer_publish.py)
         audited = [line for line in lines if line.startswith('Land-audit: ') and line.split(' ')[2:3] == [file['path']]]
+        # (its checker, landing.checker: leanfast exactly when its line is there; none given: none kept, never stock)
+        checker = file.get('checker')
+        if checker is not None and (checker == 'leanfast') != bool(audited):
+            raise ValueError('a site file\'s checker and its Land-audit line disagree')
         message = f'[site] 1 files (claim {claim})\n\n' + ''.join(f'{line}\n' for line in own + audited + by)
+        kept = {key: value for key, value in file.items() if key != 'checker'}
         rows.append(dict(item, ref_key=f"{claim}:{receipt['seq']}", head=file['blob'], filing_at=filed,
-                         files=[dict(file, filing_at=filed)], receipts=[receipt],
-                         landing=dict(landing, message=message, claim=claim, unit=unit)))
+                         files=[dict(kept, filing_at=filed)], receipts=[receipt],
+                         landing=dict(landing, message=message, claim=claim, unit=unit,
+                                      **({'checker': checker} if checker else {}))))
     rows.sort(key=lambda row: (filing_time(row['filing_at']), prerequisite_depth(row['files'][0]['path']),
                                row['files'][0]['path']))
     return rows
@@ -330,8 +349,9 @@ def lane_request(lane, ref_key, head, filing_at, request):
         # filing_at (optional, [site] only): this file's own filing time (its receipt's). Round 11: a [site] request is
         # stored as one row per file (site_rows), and a [pr]/[batch] row has one filing time for all of its files (the
         # store refuses another), so every row has one rank on all of its paths.
-        if (not isinstance(item, dict) or set(item) - {'filing_at'} != {'path', 'blob', 'mode'}
+        if (not isinstance(item, dict) or set(item) - {'filing_at', 'checker'} != {'path', 'blob', 'mode'}
                 or 'filing_at' in item and lane != 'site'
+                or 'checker' in item and (lane != 'site' or item['checker'] not in CHECKERS)
                 or not isinstance(item['path'], str) or not PATH.fullmatch(item['path'])
                 or not isinstance(item['blob'], str) or not OID.fullmatch(item['blob'])
                 or item['mode'] not in ('new', 'replace')

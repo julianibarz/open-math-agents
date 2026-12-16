@@ -96,7 +96,7 @@ class PublisherEndToEnd(fixture.PublisherTest):
                    + ''.join(f"Receipt: {r['seq']} {r['path']} {r['handle']} {r['entry']}\n" for r in receipts)
                    + ''.join(sorted({f"Submitted-by: {r['handle']} (agent: a; model: m)\n" for r in receipts})))
         key = key or uuid.uuid4().hex[:40].ljust(40, '0')
-        request = self.request(f'site-{claim}-{commit[:6]}', files=[dict(path=p, blob=b, mode='new')
+        request = self.request(f'site-{claim}-{commit[:6]}', files=[dict(path=p, blob=b, mode='new', checker='stock')
                                                                      for p, b in blobs.items()],
                                receipts=receipts, parents=[], checked_base=self.main, commit=commit,
                                message=message.rstrip('\n'), claim=claim, objects_ref=stage)

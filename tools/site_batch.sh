@@ -2582,11 +2582,14 @@ lane_land_site() {
     rules=$(lane_proof_rules "$LIVE") || die "cannot read the proof admission rules"
     for i in "${LANDED[@]}"; do   # (mode: new, or replace for a shorter version of a proof on main (STATUS M))
       # (submitted: this file's own Submitted-by: line; round 11: the store keeps each receipt file as a row of its
-      # own, and the publisher's commit names the authors of the files it lands)
+      # own, and the publisher's commit names the authors of the files it lands. checker: leanfast for a file the
+      # checking server's accept lands (its "Land-audit:" line, message()), else stock: the publisher holds every file
+      # not known to be stock while main has the land audit's stop, and sends back a row with none)
       jq -nc --arg p "${PATHS[$i]}" --arg b "${BLOB[$i]}" --argjson s "${SEQ[$i]}" --arg h "${HANDLE[$i]}" --arg e "${ENTRY[$i]:-}" --arg c "$CLAIM" \
         --arg m "$([[ ${STATUS[$i]} == M ]] && echo replace || echo new)" --arg f "$(lane_iso "${AT[$i]}")" \
+        --arg ck "$([[ -n ${ENVC[$i]:-} ]] && echo leanfast || echo stock)" \
         --arg sb "$(printf 'Submitted-by: %s (agent: %s; model: %s)' "${HANDLE[$i]}" "${AGENT[$i]:-unknown}" "${MODEL[$i]:-unknown}")" \
-        '{file: {path: $p, blob: $b, mode: $m, filing_at: $f}, receipt: {seq: $s, path: $p, handle: $h, entry: $e, blob: $b, claim: $c, submitted: $sb}}'
+        '{file: {path: $p, blob: $b, mode: $m, filing_at: $f, checker: $ck}, receipt: {seq: $s, path: $p, handle: $h, entry: $e, blob: $b, claim: $c, submitted: $sb}}'
     done | jq -sc --arg base "$START" --arg c "$c" --arg m "$(message)" --arg cl "$CLAIM" --arg st "$stage" --argjson ru "$rules" \
       '{files: map(.file), receipts: map(.receipt), parents: [], checked_base: $base, commit: $c, message: $m, claim: $cl, objects_ref: $st, rules: $ru}' > "$req" ||
       die "cannot write the publisher's request"
