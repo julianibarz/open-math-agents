@@ -293,6 +293,42 @@ class PublisherTest(unittest.TestCase):
         self.assertTrue(writer.land_stopped(self.root, self.repo, self.git('rev-parse', 'HEAD')))
         self.git('switch', '-q', 'main')
 
+    def test_land_audit_marks_take_a_verdict_file_that_is_no_valid_accept_as_not_known(self):
+        # (before switch-on, review of e41c1b5: only a missing file was "not known"; one that is here but is no valid
+        # accept of either checker gave no mark, so its row landed unnamed, even under the stop. Now anything but a
+        # stock accept (an accept with no "checker") or a remote one is not known: named with no main, held under the
+        # stop. The dedicated writer (prepare) and the sole publisher (land_audit_rows) read the same function)
+        row = self.rows[1]
+        vid = f"b2-{row['head'][:12]}"
+        row['queue_row'] = f"{vid}\t{row['head']}\t3\turl\ttime\tsuccess\tbatch #2\tbatch"
+        folder = self.root / 'batch' / vid
+        folder.mkdir(parents=True)
+        bad = [b'{}', b'[]', b'"fault"', b'null', b'', b'{"verdict": "accepted"', b'\xff\xfe',
+               json.dumps(dict(verdict='fault', reason='checker produced no verdict (exit 124)')).encode(),
+               json.dumps(dict(verdict='rejected', reason='does not compile')).encode(),
+               json.dumps(dict(verdict='accepted', checker='stock')).encode(),
+               json.dumps(dict(verdict='accepted', checker=None)).encode()]
+        for content in bad:
+            (folder / 'verdict.json').write_bytes(content)
+            self.assertEqual(list(writer.land_audit_marks(self.root, [row]).values()), [None], content)
+        (folder / 'verdict.json').write_text(json.dumps(dict(verdict='accepted', problem='known2')))
+        self.assertEqual(writer.land_audit_marks(self.root, [row]), {})   # (a stock accept: no mark)
+        (folder / 'verdict.json').write_text(json.dumps(dict(verdict='fault', reason='x')))
+        marks = writer.land_audit_marks(self.root, [row])
+        (self.root / 's1').mkdir()
+        returned = []
+        prepared = writer.prepare(self.repo, self.github, self.tips, [row], lambda members: self.read(members),
+                                  lambda row: True, {}, self.root / 's1', returned, audit=(marks, True),
+                                  hold_root=self.root)
+        self.assertIsNone(prepared)
+        self.assertEqual(returned, [row])
+        self.assertTrue((self.root / 'done' / f"landhold.2.{row['head']}").exists())
+        (self.root / 's2').mkdir()
+        plan, rows = writer.prepare(self.repo, self.github, self.tips, [row], lambda members: self.read(members),
+                                    lambda row: True, {}, self.root / 's2', audit=(marks, False))
+        message = self.git('show', '-s', '--format=%B', plan['members'][0]['merge'])
+        self.assertEqual(message.strip().splitlines()[-1], 'Land-audit: leanfast proofs/known2.lean')
+
     def test_site_rows_keep_their_land_audit_line_for_the_publishers_commit(self):
         # (the sole publisher: a land-mode [site] file's "Land-audit:" line (tools/site_batch.sh message()) is kept in
         # its own row (writer_admission.site_rows) and carried by the publisher's [site] commit (site_message); a line
