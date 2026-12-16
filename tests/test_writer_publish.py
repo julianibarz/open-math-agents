@@ -1253,6 +1253,52 @@ class SolePublisherTest(PublisherTest):
         with self.assertRaisesRegex(RuntimeError, 'lost ownership'):
             publisher.observe()
 
+    def test_landed_statements_are_recorded_for_filed_early_before_the_reviews_are_done(self):
+        # main's filed-early evidence (verdict_one.sh record_publication): a statement the sole publisher lands is
+        # appended to publications.tsv with its own merge commit (same lock and format), before restore_completed marks
+        # its review done; a landed proof is not recorded, and a torn tail is invalidated first.
+        self.git('switch', '-q', '--detach', self.main)
+        path = 'statements/s4.lean'
+        (self.repo / 'statements').mkdir()
+        (self.repo / path).write_text('import Mathlib\n')
+        self.git('add', path)
+        self.git('commit', '-qm', 'statement 4')
+        head = self.git('rev-parse', 'HEAD')
+        self.git('switch', '-q', 'main')
+        self.rows.append(dict(self.rows[0], id=4, pr=4, head=head, path=path,
+                              blob=self.git('rev-parse', f'{head}:{path}')))
+        private, order, deadline = self.setup_handoff()
+        torn = f'{int(time.time()) - 60}\t{"c" * 40}\tstatements/torn.lean'
+        (self.root / 'publications.tsv').write_text(torn)
+        self.use(deadline)
+        self.fake.admission(deadline)
+        publisher = self.sole(private, order, deadline)
+        self.assertEqual(self.offer(self.rows[3], 0), 'acknowledged')
+        self.assertEqual(self.offer(self.rows[0], 1), 'acknowledged')
+        seen, real = [], writer.restore_completed
+
+        def restore(root):
+            seen.append((root / 'publications.tsv').read_text())
+            return real(root)
+
+        start = int(time.time())
+        with patch.object(writer, 'restore_completed', restore), patch.object(writer, 'inputs_match', lambda *a: True):
+            publisher.observe()
+            publisher.turn(60, 30, 150)
+        merges = dict(self.fake.credits)
+        self.assertEqual(sorted(merges), [1, 4])
+        written = (self.root / 'publications.tsv').read_text()
+        self.assertTrue(written.startswith(torn + '\t\n'), written)
+        stamp, merge, recorded = written[len(torn) + 2:].rstrip('\n').split('\t')
+        self.assertEqual((merge, recorded), (merges[4], path))
+        self.assertTrue(start <= int(stamp) <= time.time())
+        self.assertEqual(written.count('\n'), 2)  # The proof's landing is not a publication.
+        self.assertEqual(seen, [written])  # Recorded before the reviews were marked done.
+        self.assertEqual(len(list((self.root / 'done').glob('pr.*'))), 2)
+        # A landing that brings no statement or reduction writes nothing.
+        self.assertEqual(writer.record_publications(self.root, private, dict(members=[dict(merge=merges[1])])), [])
+        self.assertEqual((self.root / 'publications.tsv').read_text(), written)
+
     def test_filing_order_is_checked_again_right_before_the_push(self):
         private, order, deadline = self.setup_handoff()
         self.use(deadline)

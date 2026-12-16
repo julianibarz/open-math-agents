@@ -398,6 +398,46 @@ def _pr_plan(repo, tips, tip, receipt, merged):
     return plan, [row for row, _ in merged]
 
 
+PUBLISHED = re.compile(r"(statements|reductions)/[A-Za-z0-9_.'-]+\.lean")
+
+
+def record_publications(root, repo, plan, now=None):
+    """main's filed-early evidence for the sole publisher's landings (verdict_one.sh record_publication): every
+    statement/reduction a confirmed plan put on main, with the merge commit that brought it, appended to
+    $ROOT/publications.tsv in the same format ("<unix time>\t<merge>\t<path>\n") under the same lock (flock on the
+    file, 5 s), a torn tail invalidated first. settled() calls it before the reviews are marked done, as the workers do.
+    The merges are the plan's own commits (built in this repository); a path is the one its merge changed against its
+    first parent. Returns the lines written; any failure returns None and must not stop the settle."""
+    published = []
+    for merge in dict.fromkeys(member.get('merge') for member in plan['members']):
+        if not OID.fullmatch(merge or ''):
+            return None
+        changed = git(repo, 'diff-tree', '-r', '-z', '--no-renames', '--name-only', '--diff-filter=AM',
+                      f'{merge}^1', merge)
+        published.extend((merge, path) for path in changed.split('\0') if PUBLISHED.fullmatch(path))
+    if not published:
+        return []
+    fd = os.open(Path(root) / 'publications.tsv', os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o666)
+    try:
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    return None
+                time.sleep(0.05)
+        size = os.fstat(fd).st_size
+        torn = size and os.pread(fd, 1, size - 1) != b'\n'
+        stamp = int(now if now is not None else time.time())
+        lines = [f'{stamp}\t{merge}\t{path}\n' for merge, path in published]
+        os.write(fd, (('\t\n' if torn else '') + ''.join(lines)).encode())
+        return lines
+    finally:
+        os.close(fd)
+
+
 def current_plan():
     answer = store('SELECT row_to_json(a) FROM merger_handoff.attempt a;')
     return json.loads(answer) if answer else None
@@ -1870,6 +1910,13 @@ class SolePublisher:
 
     def settled(self, plan):
         self.inflight = None
+        # Record the publications first (as verdict_one.sh does before a review is done): a proof opened after this
+        # landing is then not "filed early" when GitHub reports the prerequisite's merge late.
+        try:
+            if record_publications(self.root, self.repo, plan) is None:
+                self.log('could not record the publications of this landing')
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            self.log(f'could not record the publications of this landing: {error}')
         restore_completed(self.root)
         self.log(f'{len(plan["members"])} merges confirmed at {plan["main_after"]}')
         self.hand_off_credit()
