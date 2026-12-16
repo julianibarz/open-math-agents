@@ -151,7 +151,7 @@ def api_refs(origin, repository, refs, run=None):
     url = f"https://github.com/{repository}"
     if origin not in (url, url + ".git"):
         raise ValueError("origin does not match the public repository")
-    if not 1 <= len(refs) <= 33 or any(not re.fullmatch(r"refs/heads/main|refs/pull/[1-9][0-9]{0,8}/head", r) for r in refs):
+    if not 1 <= len(refs) <= 64 or any(not re.fullmatch(r"refs/heads/main|refs/pull/[1-9][0-9]{0,8}/head", r) for r in refs):
         raise ValueError("invalid requested ref")
     numbers = sorted({int(r.split("/")[2]) for r in refs if r.startswith("refs/pull/")})
     fields = [f"p{n}:pullRequest(number:{n})" + "{number state isDraft baseRefName headRefOid "

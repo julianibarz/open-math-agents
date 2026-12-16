@@ -788,7 +788,7 @@ confirm_paced_refs() {
   if { (( read_status == 0 )) && [[ -s gm_live_refs ]]; } ||
       { (( read_status != 75 )) && timeout -k 1 12 $G ls-remote --refs origin "${group_refs[@]}" > gm_live_refs; } ||
       { api_refs_on && python3 -I base/tools/verify_writer_head.py --api-refs "${group_refs[@]}" > gm_live_refs 2>/dev/null &&
-        grep -q $'\trefs/heads/main$' gm_live_refs && transfer_note+=" live=api"; }; then
+        grep -q $'\trefs/heads/main$' gm_live_refs && transfer_note+=" live=api" && live_api=1; }; then
     while read -r sha ref; do
       [[ $sha =~ ^[0-9a-f]{40}$ && $ref =~ ^(refs/heads/main|refs/pull/[0-9]+/head)$ ]] && live[$ref]=$sha
     done < gm_live_refs
@@ -1472,7 +1472,7 @@ lead() {
     push_context=(); push_env=(); transfer_note=""; reused=0; pooled_count=0
     if (( complete_objects || handoff_request || recheck || ${#alt_prs[@]} )) ||
         [[ ${REQS[*]} == *.pool-* ]] || ! try_filtered_group; then
-      verified_main=""
+      verified_main=""; live_api=0
       if (( (paced || ${#alt_prs[@]}) && ! handoff_request )); then
         if ! confirm_paced_refs; then
           if [[ ${OMA_WRITER_SPACING:-} == 1 ]]; then retry_shared_group live-refs-unavailable
@@ -1482,7 +1482,15 @@ lead() {
         (( ${#REQS[@]} )) || return 0
         verified_main=$MAIN
       fi
-      fetch_group "$verified_main" || { sleep 5; continue; }
+      if ! fetch_group "$verified_main"; then
+        # main confirmed only by the API: Git is refusing, so no fetch retries while this group holds the lock
+        if (( live_api )); then
+          if [[ ${OMA_WRITER_SPACING:-} == 1 ]]; then retry_shared_group live-refs-unavailable
+          else finish_group DEFER; fi
+          return 0
+        fi
+        sleep 5; continue
+      fi
       if [[ ${REQS[*]} == *.pool-* ]]; then
         verify_pooled_additions || { finish_group DEFER; return 0; }
         (( ${#REQS[@]} )) || return 0

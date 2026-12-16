@@ -41,6 +41,9 @@ for refs in (["refs/pull/7/merge"], ["refs/heads/dev"], []):
         api_refs(O, "o/r", refs, run=reply()); check("bad ref %r refused" % refs, False)
     except ValueError:
         check("bad ref %r refused" % refs, True)
+many = {f"p{n}": pr(n) for n in range(1, 61)}
+r = api_refs(O, "o/r", ["refs/heads/main"] + [f"refs/pull/{n}/head" for n in range(1, 61)], run=reply(**many))
+check("a 60-PR group and main in one query", len(r) == 61)
 try:
     api_refs("https://evil/o/r", "o/r", ["refs/heads/main"], run=reply()); check("origin mismatch refused", False)
 except ValueError:
@@ -66,14 +69,26 @@ printf '%s F\n%s F\n%s F\n' $((now-400)) $((now-390)) $((now-380)) > "$F"
 [[ $(paused) == no ]] && ok "failures older than 300 s do not count" || bad "old failures counted"
 printf '%s F\n%s F\n%s F\n' $((now-3)) $((now-2)) $((now-1)) > "$F"; touch "$F.probe"
 [[ $(paused) == yes ]] && ok "fresh failures: paused" || bad "fresh"
+printf '%s F\n%s F\n%s S\n%s F\n' $((now-9)) $((now-8)) $((now-7)) $((now-6)) > "$F"; touch "$F.probe"
+[[ $(paused) == no ]] && ok "only failures after the last success count" || bad "pre-success failures counted"
+printf 'fatal: couldn'"'"'t find remote ref refs/pull/9/merge\n' > "$T/err"
+( export OMA_GITREAD_FILE=$F; git_read_note F "$T/err"; git_read_note F "$T/err"; git_read_note F "$T/err" )
+[[ $(paused) == no && $(grep -c ' F$' "$F") == 3 ]] && ok "a missing ref is not a refused read" || bad "missing ref logged as F"
+printf '%s F\n%s F\n%s F\n' $((now-3)) $((now-2)) $((now-1)) > "$F"
+TICKS=""; ( export GITHUB_WORKSPACE=$WS OMA_GITREAD_FILE=$F PR=130; tick() { echo "$1" >> "$T/ticks"; }; git_reads_paused ) || :
+grep -qx gitreadcontrol "$T/ticks" && ok "comparison review ticked" || bad "no control tick"
 echo off > "$WS/base/.github/merger-git-reads"; [[ $(paused) == no ]] && ok "switch off: Git as before" || bad "switch off"
 rm -f "$WS/base/.github/merger-git-reads"; [[ $(paused) == no ]] && ok "switch absent: Git as before" || bad "switch absent"
 # --- wiring
-grep -q 'if (( GIT_READS_PAUSED )); then' tools/verdict_one.sh && grep -q 'elif (( ! GIT_READS_PAUSED )) &&' tools/verdict_one.sh &&
+grep -q 'if (( ${GIT_READS_PAUSED:-0} )); then' tools/verdict_one.sh && grep -q 'elif (( ! GIT_READS_PAUSED )) &&' tools/verdict_one.sh &&
   grep -q 'git_reads_paused && GIT_READS_PAUSED=1' tools/verdict_one.sh && ok "verdict_one: both fetches skipped while paused" || bad "verdict wiring"
 grep -q -- '--api-refs "refs/pull/$PR/head"' tools/git_merge.sh && grep -q -- '--api-refs "${group_refs\[@\]}" > gm_live_refs' tools/git_merge.sh &&
   grep -q 'timeout -k 5 "${GM_HEAD_FETCH_TIMEOUT:-60}" $G fetch -q --no-tags --depth 1 origin "refs/pull/$PR/head"' tools/git_merge.sh &&
-  ok "git_merge: API head check, API live refs fallback, bounded head fetch" || bad "git_merge wiring"
+  grep -q 'if (( live_api )); then' tools/git_merge.sh &&
+  ok "git_merge: API head check, API live refs fallback (group put back when Git then fails), bounded head fetch" || bad "git_merge wiring"
+grep -q 'if os.environ.get("REST_FILES") == "1" and os.environ.get("GIT_READS_PAUSED") == "1":' tools/verdict_one.sh &&
+  grep -q 'if \[\[ $VERDICT == noverdict \]\]; then' tools/verdict_one.sh &&
+  ok "REST list while paused never rejects for the file count" || bad "rest guard wiring"
 grep -q -- '--api-refs refs/heads/main' tools/merger_loop.sh && grep -q 'OMA_GITREAD_FILE="$ROOT/git-reads.tsv"' tools/merger_loop.sh &&
   ok "merger_loop: refresh asks the API whether main moved; workers get the read log" || bad "loop wiring"
 # --- git_merge verify_current_head: an API match returns before any Git read
