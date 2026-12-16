@@ -714,7 +714,7 @@ refresh() {  # main moved on (merges): pull it; each verdict slot's copy is sync
         kept_at=$(date -u +%s)
         { printf 'update refs/oma/recent-main/%s-%s %s\n' "$kept_at" "${kept:0:12}" "$kept"
           git -C "$ROOT/base" for-each-ref --points-at "$kept" --format='delete %(refname)' refs/oma/recent-main/ 2>/dev/null |
-            grep -vx "delete refs/oma/recent-main/$kept_at-${kept:0:12}"
+            { grep -vx "delete refs/oma/recent-main/$kept_at-${kept:0:12}" || :; }   # none to drop: not a failure (pipefail)
         } | git -C "$ROOT/base" update-ref --stdin 2>/dev/null ||
           echo "$(date -u +%H:%M:%S) refresh: could not keep main ${kept:0:12} as a recent-main ref (retried next refresh)" >> "$ROOT/merger_out.txt"
       fi

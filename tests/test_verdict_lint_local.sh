@@ -98,7 +98,7 @@ gcrun() {  # the refresh's prune + gc, extracted from merger_loop.sh
   ( ROOT=$R; eval "$(sed -n '/^      cutoff=\$(( \$(date -u +%s) - \${MERGER_RECENT_MAIN_KEEP/,/^      timeout 120 git -C "\$ROOT\/base" gc -q --prune=now/p' tools/merger_loop.sh)" )
 }
 keepref() {  # the refresh's own ref write after a good reset, extracted from merger_loop.sh
-  ( ROOT=$R frc=0; eval "$(sed -n '/^      if (( frc == 0 )) && kept=\$(git -C "\$ROOT\/base" rev-parse/,/^      fi$/p' tools/merger_loop.sh)" )
+  ( set -o pipefail; ROOT=$R frc=0; eval "$(sed -n '/^      if (( frc == 0 )) && kept=\$(git -C "\$ROOT\/base" rev-parse/,/^      fi$/p' tools/merger_loop.sh)" )
 }
 nrefs() { git -C "$R/base" for-each-ref refs/oma/recent-main/ | wc -l; }
 oldref() { git -C "$R/base" update-ref "refs/oma/recent-main/$(( $(date -u +%s) - $1 ))-${2:0:12}" "$2"; }
@@ -108,9 +108,11 @@ M1=$(git -C "$R/base" rev-parse HEAD); : > "$R/base.lock"
 mkdir -p "$R/slot/base"; cp -a "$R/base/.git" "$R/slot/base/.git"
 keepref; sleep 1; keepref
 [[ $(nrefs) == 1 ]] && ok "refresh on an unchanged main: one ref per distinct main" || bad "refs per main: $(nrefs)"
+[[ ! -s $R/merger_out.txt ]] && ok "good ref writes log nothing (pipefail)" || bad "false log: $(cat "$R/merger_out.txt")"
 # main moves on as an orphan (a shallow refetch keeps no parent): only the kept ref holds m1
 git -C "$R/base" checkout -q --orphan next && git -C "$R/base" commit -qm m2 && M2=$(git -C "$R/base" rev-parse HEAD)
 git -C "$R/base" branch -qD main; keepref; gcrun
+[[ ! -s $R/merger_out.txt ]] && ok "moved main: ref written, no log line" || bad "false log on move: $(cat "$R/merger_out.txt")"
 git -C "$R/base" cat-file -e "$M1^{commit}" 2>/dev/null && ok "recent main kept through gc" || bad "kept ref pruned"
 ( cd "$R/slot"; GITHUB_WORKSPACE=$R local_lint_main "$M1"; echo "rc=$?" ) > "$T/k0" 2>&1
 grep -q 'rc=6' "$T/k0" && ok "dispatcher moved past the commit: exit 6 (lintmiss_basemoved), not a failed copy" || bad "moved: $(cat "$T/k0")"
