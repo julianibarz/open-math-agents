@@ -453,12 +453,19 @@ PY
             LC_ALL=C sort | LC_ALL=C comm -23 - <(sed '$d' "$rec/list") )
   (( n == 0 && stale == 0 )) || echo "slot clean: $n files, $(( kb / 1024 )) MB, $stale leftover lock/tmp${stale_names:+ (}${stale_names# }${stale_names:+)}"
 }
+# 16 Dec: a read GitHub refused with gitmon fail-fast is noted for the dispatcher at once (tools/merger_backoff.sh
+# github_failfast_update pauses new admissions); ff_noted keeps the end-of-worker log scan from noting it again.
+note_failfast() {  # $1 the read's stderr file
+  [[ -n ${OMA_FAILFAST_FILE:-} && -s $1 ]] && grep -qE 'gitmon refuses to schedule us|fail-fast:network' "$1" 2>/dev/null || return 0
+  date -u +%s >> "$OMA_FAILFAST_FILE" 2>/dev/null && touch ff_noted 2>/dev/null || :
+}
 head_files() {
   local main
   [[ -r ${GITHUB_WORKSPACE:-}/base/.github/batch-head-routes ]] || return 1
   # Bounded, so a slow GitHub sends the review on to the merge ref instead of holding the slot.
   if ! timeout -k 5 30 git -C base fetch -q --atomic --no-tags --no-write-fetch-head --refmap= --depth 2 origin \
-      "+refs/pull/$PR/head:refs/oma/review/head" "+refs/heads/main:refs/oma/review/main" 2>/dev/null; then
+      "+refs/pull/$PR/head:refs/oma/review/head" "+refs/heads/main:refs/oma/review/main" 2> head_fetch.err; then
+    note_failfast head_fetch.err
     HEAD_FETCH_FAILED=1
     if declare -F tick >/dev/null; then tick headfetchfail; fi
     return 1
@@ -809,8 +816,8 @@ local_lint_main() (
   [[ $root == /* && $sha =~ ^[0-9a-f]{40}$ && -d $root/base/.git &&
      -f $root/base.lock && ! base -ef $root/base && ${MERGER_LOCAL_LINT:-1} == 1 ]] || return 1
   exec 7>> "$root/base.lock" || return 1
-  flock -s -n 7 &&
-    [[ $(git -C "$root/base" rev-parse --verify HEAD) == "$sha" ]] &&
+  flock -s -n 7 || exit 2   # 2: a refresh holds base.lock (lintmiss_lockbusy)
+  [[ $(git -C "$root/base" rev-parse --verify HEAD) == "$sha" ]] &&
     timeout -k 1 6 git -C base fetch -q --no-tags --no-recurse-submodules --no-write-fetch-head \
       --no-auto-maintenance --depth=1 "file://$root/base" "$sha" &&
     git --no-lazy-fetch -C base cat-file -e "$sha^{commit}"
@@ -927,10 +934,12 @@ if [ "$VERDICT" = "accepted" ]; then
   if [[ -z $lint_main ]]; then
     # Why the runner's recent main was not used is logged as a tick (lintmiss_<reason>), on good runs too
     if recent_runner_main; then
-      if git --no-lazy-fetch -C base cat-file -e "$RECENT_MAIN^{commit}" 2>/dev/null || local_lint_main "$RECENT_MAIN" 2>/dev/null; then
+      lrc=0
+      git --no-lazy-fetch -C base cat-file -e "$RECENT_MAIN^{commit}" 2>/dev/null || local_lint_main "$RECENT_MAIN" 2>/dev/null || lrc=$?
+      if (( lrc == 0 )); then
         lint_main=$RECENT_MAIN; lint_live_main=0; tick lintrecent
-      else
-        tick lintmiss_localfail
+      elif (( lrc == 2 )); then tick lintmiss_lockbusy
+      else tick lintmiss_localfail
       fi
     else
       tick "lintmiss_${RECENT_MISS:-unknown}"
