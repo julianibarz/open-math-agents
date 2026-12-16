@@ -39,6 +39,34 @@ intake_mode() {  # $1 the merger's root: prints use or shadow
   printf '%s\n' "$mode"
 }
 
+# Phase C1f: no per-review head fetch for an intake review under the sole publisher. Switch (trusted, on main):
+# .github/merger-intake-head = "skip <expiry epoch>"; missing, anything else or expired: the review fetches the head as
+# today. With it on, an intake review whose offer goes to the sole publisher (PB3 use) does not fetch refs/pull/<n>/head
+# when the intake's own evidence is complete here: the record's blob (whose bytes hashed to the blob id GitHub named at
+# this head and path, intake_take) is an object in this checkout and the checked file is exactly those bytes. The slot
+# then writes intake-evidence ("<head>\t<path>\t<blob>"), which tools/writer_admission.py inspect accepts in place of
+# the head's tree, again only when `git hash-object` of the linted file is that blob. Anything missing or not verifiable
+# fetches the head as today (here, or tools/publisher_offer.sh when inspect refuses). The publisher fetches every PR
+# head it lands in one batched fetch per turn (writer_publish.py checkout_inputs: a 2-parent merge needs the head
+# commit, and GitHub marks a pull request merged only when its head is an ancestor of main) and keeps its live head,
+# open and draft guards: a head force-pushed after the intake never lands, whatever its bytes.
+intake_head_skip() {  # $1 the merger's root: 0 while the switch is on
+  local control="${1:-}/base/.github/merger-intake-head" mode expiry extra
+  [[ -n ${1:-} && -r $control ]] && read -r mode expiry extra < "$control" || return 1
+  [[ $mode == skip && -z $extra && $expiry =~ ^[1-9][0-9]{9}$ ]] && (( ${EPOCHSECONDS:-$(date -u +%s)} < expiry ))
+}
+
+# The intake's evidence for this review's (head, path, blob), verified here; writes intake-evidence. 1: fetch as today.
+intake_head_evidence() {
+  rm -f -- intake-evidence 2>/dev/null || :
+  intake_head_skip "${GITHUB_WORKSPACE:-}" || return 1
+  [[ ${INTAKE:-0} == 1 && ${INTAKE_BLOB:-} =~ ^[0-9a-f]{40}$ && $HEAD_SHA =~ ^[0-9a-f]{40}$ && -n ${FPATH:-} ]] || return 1
+  [[ $(jq -r '.[0].filename' files.json 2>/dev/null) == "$FPATH" ]] || return 1
+  [[ $(git --no-lazy-fetch -C base cat-file -t "$INTAKE_BLOB" 2>/dev/null) == blob ]] || return 1
+  [[ -s checked.lean && $(git -C base hash-object --no-filters --stdin < checked.lean 2>/dev/null) == "$INTAKE_BLOB" ]] || return 1
+  printf '%s\t%s\t%s\n' "$HEAD_SHA" "$FPATH" "$INTAKE_BLOB" > intake-evidence
+}
+
 intake_max_age() {
   local age=${MERGER_INTAKE_MAX_AGE:-120}
   [[ $age =~ ^[1-9][0-9]{0,3}$ ]] || age=120
