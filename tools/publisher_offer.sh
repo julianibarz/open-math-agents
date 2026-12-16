@@ -13,6 +13,18 @@ publisher_offer_turn() {
   mkdir -p -- "${OMA_WRITER_TURN%/*}" && printf '%s\t%s\n' "$PR" "$FPATH" > "$OMA_WRITER_TURN.tmp" &&
     mv -- "$OMA_WRITER_TURN.tmp" "$OMA_WRITER_TURN"
 }
+publisher_inspect() {
+  python3 -I "$tool" inspect "$PWD" "$OMA_ORDER_ROW" "$PR" "$HEAD_SHA" "$FPATH" "$MODE" \
+    "${RELINT:-/tmp/relint.json}" > publisher-inspect.json 2>/dev/null
+}
+# C1f: the review skipped its head fetch on the intake's evidence (intake-evidence) and inspect could not verify it:
+# fetch the head as before and inspect again (from the head's own tree). Without that evidence: nothing to do.
+publisher_offer_head() {
+  [[ -e intake-evidence ]] || return 1
+  rm -f -- intake-evidence
+  tick intakehead
+  timeout 30 git -C base fetch -q --no-tags --depth 1 origin "refs/pull/$PR/head" 2>/dev/null
+}
 publisher_offer() {
   local status=error filing="" tool=${PUBLISHER_ADMISSION_TOOL:-base/tools/writer_admission.py}
   declare -F tick >/dev/null || tick() { :; }
@@ -22,8 +34,7 @@ publisher_offer() {
   [[ $filing =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || filing=""
   # The turn is saved before the offer: an offer whose reply is lost may have committed.
   if [[ -n $filing && -n ${OMA_ORDER_ROW:-} ]] && publisher_offer_turn &&
-     python3 -I "$tool" inspect "$PWD" "$OMA_ORDER_ROW" "$PR" "$HEAD_SHA" "$FPATH" "$MODE" \
-       "${RELINT:-/tmp/relint.json}" > publisher-inspect.json 2>/dev/null &&
+     { publisher_inspect || { publisher_offer_head && publisher_inspect; }; } &&
      jq -ce '{files: [{path: .path, blob: .blob, mode: .mode}], receipts: [], parents: [.head],
               checked_base: .checked_base, policy_tree: .policy_tree, queue_row: .queue_row}' \
        publisher-inspect.json > publisher-request.json; then
