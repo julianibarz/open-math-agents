@@ -681,6 +681,7 @@ class HeadRouteTest(unittest.TestCase):
                 self.assertTrue(out["dropped"])
                 self.assertRegex(failfast.read_text() if failfast.exists() else "", r"^[1-9][0-9]{9}\n$")
 
+    def test_intake_shorter_replacement_and_not_shorter(self):
         head = self.pull({"proofs/Old.lean": SHORT})
         today = self.verdict(head, "accepted", True)
         out = self.verdict(head, "accepted", True, intake="use",
