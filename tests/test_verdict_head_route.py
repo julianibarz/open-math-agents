@@ -528,6 +528,27 @@ class HeadRouteTest(unittest.TestCase):
         self.assertIn("intakelive=", out["out"])
         self.assertIn("**REJECTED**", out["calls"])
 
+    def test_intake_flagged_statement_comment_reads_the_live_pull_request_first(self):
+        # (before switch-on, review of e41c1b5: main's "statement is flagged" waiting comment (said once, then held)
+        # skipped the live read the intake path owes before anything that cannot be taken back, so with intake on it
+        # could comment on a pull request closed or moved on since its record. Now it reads it live first)
+        self.write("content/open_review.json", json.dumps({"flagged": {"New": {"reason": "vacuous"}}}))
+        self.commit("flag New")
+        head = self.pull({"proofs/New.lean": SHORT})
+        moved = self.pull({"proofs/New.lean": SHORT + "-- again\n"})
+        rec = self.record(head, [("proofs/New.lean", "ADDED")], SHORT)
+        out = self.verdict(head, "accepted", True, intake="use", record=rec, current_head=moved)
+        self.assertIn("intake=", out["out"])
+        self.assertTrue(out["stale"])
+        self.assertIn("api repos/example/test/pulls/7\n", out["calls"])
+        self.assertNotIn("comments", out["calls"])
+        # the head unchanged: read live, then the comment, once
+        out = self.verdict(head, "accepted", True, intake="use", record=rec)
+        self.assertIn("intakelive=", out["out"])
+        self.assertIn("is flagged in", out["calls"])
+        self.assertIn("held: statement New is flagged", out["out"])
+        self.assertFalse(out["stale"])
+
     def test_intake_relint_without_live_main_is_retried(self):
         # the lint refuses on the dispatcher's main and the live main cannot be read: no rejection from the older
         # main; the review is retried and its retry takes today's path

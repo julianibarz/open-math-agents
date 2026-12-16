@@ -747,6 +747,10 @@ if [[ $FPATH =~ ^proofs/ && $MODE == new ]] && source "$(dirname "${BASH_SOURCE[
   # Said once on the pull request (16 Dec: #285936 waited four days with no word): which flag, and why.
   FLAG_WHY=$(flagged_reason "$PID" ${GITHUB_WORKSPACE:+"$GITHUB_WORKSPACE/base"} base)
   if source "$(dirname "${BASH_SOURCE[0]}")/site_receipt.sh"; then
+    # (intake: the record may be old, so before the comment, which cannot be taken back, the pull request is read
+    # live (intake_live: closed, not into main or moved on: this run ends there, no comment); only when the comment is
+    # still owed (no flagged.<pr> mark yet), so a hold that has said it already reads nothing)
+    if MARKS=$(site_yield_marks) && [[ ! -e $MARKS/flagged.$PR ]]; then intake_live; fi
     site_receipt_comment_once "$PR" "Waiting: the statement \`$PID\` is flagged in \`content/open_review.json\` on main${FLAG_WHY:+ ($FLAG_WHY)}. A proof of a flagged statement gets no verdict while the flag stands: this pull request is neither merged nor rejected, and it gets its verdict in its place once the flag is resolved (the statement restated or the flag lifted). If you think the flag is wrong, say so in an issue or on Discord. This is said once." flagged
   fi
   touch order_hold.flag
