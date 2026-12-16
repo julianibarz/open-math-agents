@@ -9,12 +9,25 @@
 # filing-order claim and a younger review of the same file cannot pass it; the dispatcher re-reviews it.
 # Needs: PR HEAD_SHA FPATH MODE OMA_ORDER_ROW, pr.json and writer-lint-base in the slot directory, RELINT (trusted lint).
 # The offer names the head's blob from the head commit, or, when the review has no head commit (git reads paused, or
-# its head fetch failed), from api-evidence: the (head, path, blob) its API read verified (tools/verdict_one.sh). No
-# head fetch here: the publisher fetches the heads it lands in one batched fetch per turn.
+# its head fetch failed), from api-evidence: the (head, path, blob) its API read verified (tools/verdict_one.sh), or
+# from C1f's intake-evidence. No head fetch here for api-evidence (only C1f's refused intake evidence fetches it,
+# publisher_offer_head): the publisher fetches the heads it lands in one batched fetch per turn.
 publisher_offer_turn() {
   [[ -n ${OMA_WRITER_TURN:-} && $PR =~ ^[1-9][0-9]{0,8}$ && -n $FPATH ]] || return 0
   mkdir -p -- "${OMA_WRITER_TURN%/*}" && printf '%s\t%s\n' "$PR" "$FPATH" > "$OMA_WRITER_TURN.tmp" &&
     mv -- "$OMA_WRITER_TURN.tmp" "$OMA_WRITER_TURN"
+}
+publisher_inspect() {
+  python3 -I "$tool" inspect "$PWD" "$OMA_ORDER_ROW" "$PR" "$HEAD_SHA" "$FPATH" "$MODE" \
+    "${RELINT:-/tmp/relint.json}" > publisher-inspect.json 2>/dev/null
+}
+# C1f: the review skipped its head fetch on the intake's evidence (intake-evidence) and inspect could not verify it:
+# fetch the head as before and inspect again (from the head's own tree). Without that evidence: nothing to do.
+publisher_offer_head() {
+  [[ -e intake-evidence ]] || return 1
+  rm -f -- intake-evidence
+  tick intakehead
+  timeout 30 git -C base fetch -q --no-tags --depth 1 origin "refs/pull/$PR/head" 2>/dev/null
 }
 publisher_offer() {
   local status=error filing="" tool=${PUBLISHER_ADMISSION_TOOL:-base/tools/writer_admission.py}
@@ -25,8 +38,7 @@ publisher_offer() {
   [[ $filing =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || filing=""
   # The turn is saved before the offer: an offer whose reply is lost may have committed.
   if [[ -n $filing && -n ${OMA_ORDER_ROW:-} ]] && publisher_offer_turn &&
-     python3 -I "$tool" inspect "$PWD" "$OMA_ORDER_ROW" "$PR" "$HEAD_SHA" "$FPATH" "$MODE" \
-       "${RELINT:-/tmp/relint.json}" > publisher-inspect.json 2>/dev/null &&
+     { publisher_inspect || { publisher_offer_head && publisher_inspect; }; } &&
      jq -ce '{files: [{path: .path, blob: .blob, mode: .mode}], receipts: [], parents: [.head],
               checked_base: .checked_base, policy_tree: .policy_tree, queue_row: .queue_row}' \
        publisher-inspect.json > publisher-request.json; then
