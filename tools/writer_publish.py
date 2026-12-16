@@ -196,8 +196,9 @@ STOP_FILE = '.github/land-audit-stop'
 
 
 def land_audit_marks(root, rows):
-    """pr -> env commit ('' when the server's accept names none) for a checking server's accept, None when not known
-    (taken as one: held under the stop, named on a line otherwise)."""
+    """(pr, head) -> env commit ('' when the server's accept names none) for a checking server's accept, None when not
+    known (taken as one: held under the stop, named on a line otherwise). Keyed by head, not by pull request: two heads
+    of one pull request can wait at once, each with its own verdict file (one a stock accept, one the server's)."""
     marks = {}
     for row in rows:
         fields = str(row.get('queue_row') or '').split('\t')
@@ -208,12 +209,12 @@ def land_audit_marks(root, rows):
         except (OSError, ValueError):
             verdict = None
         if not isinstance(verdict, dict) or verdict.get('verdict') != 'accepted':
-            marks[row['pr']] = None   # (missing, unreadable, or no accept at all: not known, as a checking server's)
+            marks[row['pr'], row['head']] = None   # (missing, unreadable, or no accept at all: not known)
         elif verdict.get('checker') == 'remote':
             env = verdict.get('env_commit')
-            marks[row['pr']] = env if isinstance(env, str) and OID.fullmatch(env) else ''
+            marks[row['pr'], row['head']] = env if isinstance(env, str) and OID.fullmatch(env) else ''
         elif 'checker' in verdict:
-            marks[row['pr']] = None   # (a checker this file should not name: not known)
+            marks[row['pr'], row['head']] = None   # (a checker this file should not name: not known)
     return marks
 
 
@@ -288,7 +289,7 @@ def prepare(repo, github_repo, tips, rows, read, turn_clear, titles, scratch, re
         validated_inputs.clear()
     for member in selected:
         row = by_pr[member.pr]
-        if stopped and member.pr in marks:
+        if stopped and (member.pr, row['head']) in marks:
             if hold_root is not None and OID.fullmatch(row['head']):
                 land_hold_mark(hold_root, row)
             if returned is not None:
@@ -306,8 +307,9 @@ def prepare(repo, github_repo, tips, rows, read, turn_clear, titles, scratch, re
             validated_inputs.add(key)
         name = f"1.{member.pr}.1"
         message = f"{titles.get(member.pr) or row['path']} (#{member.pr})"
-        if member.pr in marks:   # (None, not known: the line all the same, with no main)
-            message += f"\n\nLand-audit: leanfast {row['path']}" + (f" {marks[member.pr]}" if marks[member.pr] else '')
+        if (member.pr, row['head']) in marks:   # (None, not known: the line all the same, with no main)
+            env = marks[member.pr, row['head']]
+            message += f"\n\nLand-audit: leanfast {row['path']}" + (f" {env}" if env else '')
         message = message.encode()
         (spool / name).write_text(f"{member.pr}\t{member.head}\t{row['path']}\t{row['mode']}\t1\t"
                                   f"{base64.b64encode(message).decode('ascii')}\t-\n")
@@ -1771,7 +1773,7 @@ class SolePublisher:
         self.inflight = None      # The plan this process staged or is recovering, until it is settled.
         self.frontier_rows = []   # The last selection's frontier (for the ordinary-review check right before push).
         self.checks = {}          # (main, review_inputs) -> bool: the prepared plan's per-file evidence.
-        self.audit_marks = {}     # The turn's PR rows that are checking server accepts (land_audit_rows): pr -> env.
+        self.audit_marks = {}     # The turn's checking server accepts (land_audit_rows): (pr, head) -> env.
         self.stop_read = (None, False)   # (main, whether it has the land audit's stop): land_stop().
         self.deferred = {}
         self.path_presence = {}
@@ -2033,9 +2035,9 @@ class SolePublisher:
         self.audit_marks = land_audit_marks(self.root, rows)
         if not self.audit_marks or not land_stopped(self.root, self.repo, main):
             return rows
-        held = [row for row in rows if row['pr'] in self.audit_marks]
+        held = [row for row in rows if (row['pr'], row['head']) in self.audit_marks]
         self.hold_audited(held)
-        return [row for row in rows if row['pr'] not in self.audit_marks]
+        return [row for row in rows if (row['pr'], row['head']) not in self.audit_marks]
 
     def land_stop(self, main):
         """land_stopped, read once per main for the lane checks (lane_check runs for every [site] row, in lane_rows and
@@ -2072,8 +2074,8 @@ class SolePublisher:
             if name in names:
                 continue  # One row per pull request in a chain (one head of it can be current): the other waits.
             message = f"{row['path']} (#{row['pr']})"
-            if row['pr'] in self.audit_marks:   # (as the dedicated writer's prepare(): None, not known: no main named)
-                env = self.audit_marks[row['pr']]
+            if (row['pr'], row['head']) in self.audit_marks:   # (as the dedicated writer's prepare(): None, not known)
+                env = self.audit_marks[row['pr'], row['head']]
                 message += f"\n\nLand-audit: leanfast {row['path']}" + (f" {env}" if env else '')
             message = message.encode()
             (spool / name).write_text(f"{row['pr']}\t{row['head']}\t{row['path']}\t{row['mode']}\t1\t"
@@ -2470,8 +2472,8 @@ class SolePublisher:
         # (the land audit's stop, read again on the main the chain is built on and pushed onto (the push is fenced on
         # it), as tools/git_merge.sh and the dedicated writer do right before their push: a checking server's accept
         # is held, never dropped: a PR row goes back to review marked held, a [site] row back to its lane)
-        stopped = [row for row in merged if (row['pr'] in self.audit_marks if row.get('lane', 'pr') == 'pr'
-                                             else bool(land_audit_lines(row)))]
+        stopped = [row for row in merged if ((row['pr'], row['head']) in self.audit_marks
+                                             if row.get('lane', 'pr') == 'pr' else bool(land_audit_lines(row)))]
         if stopped and land_stopped(self.root, self.repo, main):
             self.hold_audited(stopped)
             dropped.extend(stopped)

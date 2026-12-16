@@ -257,7 +257,7 @@ class PublisherTest(unittest.TestCase):
                 (self.root / 'batch' / vid).mkdir(parents=True)
                 (self.root / 'batch' / vid / 'verdict.json').write_text(json.dumps(verdict))
         marks = writer.land_audit_marks(self.root, self.rows)
-        self.assertEqual(marks, {2: env, 3: None})
+        self.assertEqual(marks, {(2, self.rows[1]['head']): env, (3, self.rows[2]['head']): None})
         self.assertFalse(writer.land_stopped(self.root, self.repo, self.main))
         read = lambda members: self.read(members)
         for scratch in ('s1', 's2'):
@@ -328,6 +328,72 @@ class PublisherTest(unittest.TestCase):
                                     lambda row: True, {}, self.root / 's2', audit=(marks, False))
         message = self.git('show', '-s', '--format=%B', plan['members'][0]['merge'])
         self.assertEqual(message.strip().splitlines()[-1], 'Land-audit: leanfast proofs/known2.lean')
+
+    def second_head(self, row, text):
+        """Another head of row's pull request (its proof and `text`), as a row."""
+        self.git('switch', '-q', '--detach', self.main)
+        (self.repo / row['path']).parent.mkdir(exist_ok=True)
+        (self.repo / row['path']).write_text(self.git('show', f"{row['head']}:{row['path']}") + '\n' + text)
+        self.git('add', row['path'])
+        self.git('commit', '-qm', f"proof {row['pr']} again")
+        head = self.git('rev-parse', 'HEAD')
+        self.git('switch', '-q', 'main')
+        return dict(row, id=row['id'] + 100, head=head, blob=self.git('rev-parse', f"{head}:{row['path']}"))
+
+    def batch_verdict(self, row, **verdict):
+        vid = f"b{row['pr']}-{row['head'][:12]}"
+        row['queue_row'] = f"{vid}\t{row['head']}\t3\turl\ttime\tsuccess\tbatch #{row['pr']}\tbatch"
+        (self.root / 'batch' / vid).mkdir(parents=True)
+        (self.root / 'batch' / vid / 'verdict.json').write_text(json.dumps(dict(verdict='accepted', **verdict)))
+
+    def test_land_audit_marks_are_per_head_when_two_heads_of_a_pull_request_wait(self):
+        # (before switch-on, review of e41c1b5: the marks were keyed by pull request, so with two heads of one waiting
+        # the later verdict file decided for both: the wrong main named on the head that lands, or a stock-checked head
+        # held under the stop. Keyed by (pr, head) now)
+        stock, remote = self.rows[1], self.second_head(self.rows[1], '-- 2\n')
+        self.batch_verdict(stock, problem='known2')
+        self.batch_verdict(remote, problem='known2', checker='remote', env_commit='e' * 40)
+        marks = writer.land_audit_marks(self.root, [stock, remote])
+        self.assertEqual(marks, {(2, remote['head']): 'e' * 40})
+        read = lambda members: self.read(members)
+        (self.root / 's1').mkdir()
+        # the dedicated writer: one row per pull request (the first, the stock accept): it lands unnamed, and the
+        # stop does not hold it
+        returned = []
+        plan, rows = writer.prepare(self.repo, self.github, self.tips, [stock, remote], read, lambda row: True, {},
+                                    self.root / 's1', returned, audit=(marks, True), hold_root=self.root)
+        self.assertEqual([row['head'] for row in rows], [stock['head']])
+        self.assertNotIn('Land-audit:', self.git('show', '-s', '--format=%B', plan['members'][0]['merge']))
+        self.assertFalse(list((self.root / 'done').glob('landhold.*')) if (self.root / 'done').exists() else [])
+        # two remote heads, each checked on its own main: the head that lands names its own
+        other = self.second_head(self.rows[1], '-- 3\n')
+        self.batch_verdict(other, problem='known2', checker='remote', env_commit='f' * 40)
+        marks = writer.land_audit_marks(self.root, [remote, other])
+        self.assertEqual(marks, {(2, remote['head']): 'e' * 40, (2, other['head']): 'f' * 40})
+        (self.root / 's2').mkdir()
+        plan, rows = writer.prepare(self.repo, self.github, self.tips, [remote, other], read, lambda row: True, {},
+                                    self.root / 's2', audit=(marks, False))
+        self.assertEqual([row['head'] for row in rows], [remote['head']])
+        self.assertIn(f"Land-audit: leanfast proofs/known2.lean {'e' * 40}",
+                      self.git('show', '-s', '--format=%B', plan['members'][0]['merge']))
+        # the sole publisher (land_audit_rows): under the stop only the server's head is held
+        stopped = self.commit_stop()
+        sole = writer.SolePublisher.__new__(writer.SolePublisher)
+        sole.root, sole.repo, held = self.root, self.repo, []
+        sole.hold_audited = held.extend
+        self.assertEqual(sole.land_audit_rows(stopped, [stock, remote]), [stock])
+        self.assertEqual(held, [remote])
+        self.assertEqual(sole.audit_marks, {(2, remote['head']): 'e' * 40})
+
+    def commit_stop(self):
+        self.git('switch', '-q', '--detach', self.main)
+        (self.repo / '.github').mkdir(exist_ok=True)
+        (self.repo / '.github/land-audit-stop').write_text('stop\n')
+        self.git('add', '.github/land-audit-stop')
+        self.git('commit', '-qm', 'stop')
+        stopped = self.git('rev-parse', 'HEAD')
+        self.git('switch', '-q', 'main')
+        return stopped
 
     def test_site_rows_keep_their_land_audit_line_for_the_publishers_commit(self):
         # (the sole publisher: a land-mode [site] file's "Land-audit:" line (tools/site_batch.sh message()) is kept in
