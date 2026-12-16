@@ -1287,9 +1287,27 @@ def lane_problem(row):
                 or not all(isinstance(p, str) and PATH.fullmatch(p) and isinstance(b, str) and OID.fullmatch(b)
                            for p, b in landing['unit'].items())
                 or not landing['objects_ref'].startswith(f"{STAGING_TAGS}{claim}/")
+                or 'rules' in landing and not writer_admission.proof_rules_valid(landing['rules'])
                 or not all(receipts) or sorted(m[2] for m in receipts) != sorted(paths)
                 or any(line.startswith('Submitted-by: ') and not SUBMITTED_LINE.fullmatch(line) for line in lines)):
             return 'invalid'
+    return None
+
+
+def proof_rules_problem(repo, main, row):
+    """None, or the reason a [site] row carrying a proof goes back instead of landing: main's proof admission rules
+    (tools/site_batch.sh plan(): tools/lint.py, tools/large_proofs.txt) are no longer the ones the lane checked it under
+    (landing.rules, blob ids at its check, '' absent). As plan() does, the file is then checked again under main's
+    rules (site_batch.sh keeps its place: "proof-rules-changed <path>"). A row offered without landing.rules (a lane
+    from before them) is not checked here."""
+    rules = (row.get('landing') or {}).get('rules')
+    proofs = [item['path'] for item in row['files'] if item['path'].startswith('proofs/')]
+    if row.get('lane') != 'site' or rules is None or not proofs:
+        return None
+    for path in writer_admission.PROOF_RULES:
+        entry = git(repo, 'ls-tree', main, '--', path).split()
+        if rules.get(path) != (entry[2] if len(entry) >= 3 else ''):
+            return f'proof-rules-changed {proofs[0]}'
     return None
 
 
@@ -2276,6 +2294,9 @@ class SolePublisher:
         """None when the row can land on main with `chain` ({path: blob} landing before or with it, landed by the
         units {path: lane_unit}); else its reason."""
         try:
+            reason = proof_rules_problem(self.repo, main, row)
+            if reason:
+                return reason
             for item in row['files']:
                 reason = file_problem(self.repo, main, item)
                 if reason:

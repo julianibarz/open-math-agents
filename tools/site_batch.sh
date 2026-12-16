@@ -2487,12 +2487,21 @@ lane_restore_pending() {
   LANE_PEND_KEY=$key; LANE_PEND_IDX=$idx; LANES_USED=1
   log "a row an earlier run of this claim offered (key ${key:0:12}) is not decided yet: its decision first, whatever the switch says"
 }
+# lane_proof_rules <main>: {rule file: blob id at <main>, "" when absent} for each of proof_rules (landing.rules)
+lane_proof_rules() {
+  local p b out='{}'
+  for p in "${proof_rules[@]}"; do
+    b=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" rev-parse -q --verify "$1:$p" 2>/dev/null) || b=""
+    out=$(jq -c --arg p "$p" --arg b "$b" '. + {($p): $b}' <<< "$out") || return 1
+  done
+  printf '%s\n' "$out"
+}
 # lane_land_site: main fetched (LIVE); the queue's head in ONLY. 0: done with the queue's head (stop=publisher when files
 # are left); 1: a wave cut (return as cut); 3: .github/publisher-lanes went off between two offers (every row offered so
 # far decided): the caller pushes itself; 4: the staging push declined these files (LANE_REFUSED, LANE_REFUSED_OUT):
 # the caller splits them as a refused push
 lane_land_site() {
-  local tries=0 max=${SITE_LANE_OFFERS:-3} res key at i o req c t again=0 rq rans held stage w sc perr pr=0 plo
+  local tries=0 max=${SITE_LANE_OFFERS:-3} res key at i o req c t again=0 rq rans held stage w sc perr pr=0 plo rules
   LANES_USED=1
   [[ $max =~ ^[1-9][0-9]?$ ]] || max=3
   # (a row of this claim offered earlier in this run and not decided then: its decision first, one row at a time)
@@ -2568,6 +2577,9 @@ lane_land_site() {
       lane_stopped "the files could not be staged for the publisher ($stage)"; return
     fi
     req="$BC/lane.request.json"
+    # (the proof admission rules plan() checked these files under: main's at LIVE, the same as each proof's own check's;
+    # the publisher sends the row back instead of landing it when main's have changed since)
+    rules=$(lane_proof_rules "$LIVE") || die "cannot read the proof admission rules"
     for i in "${LANDED[@]}"; do   # (mode: new, or replace for a shorter version of a proof on main (STATUS M))
       # (submitted: this file's own Submitted-by: line; round 11: the store keeps each receipt file as a row of its
       # own, and the publisher's commit names the authors of the files it lands)
@@ -2575,8 +2587,8 @@ lane_land_site() {
         --arg m "$([[ ${STATUS[$i]} == M ]] && echo replace || echo new)" --arg f "$(lane_iso "${AT[$i]}")" \
         --arg sb "$(printf 'Submitted-by: %s (agent: %s; model: %s)' "${HANDLE[$i]}" "${AGENT[$i]:-unknown}" "${MODEL[$i]:-unknown}")" \
         '{file: {path: $p, blob: $b, mode: $m, filing_at: $f}, receipt: {seq: $s, path: $p, handle: $h, entry: $e, blob: $b, claim: $c, submitted: $sb}}'
-    done | jq -sc --arg base "$START" --arg c "$c" --arg m "$(message)" --arg cl "$CLAIM" --arg st "$stage" \
-      '{files: map(.file), receipts: map(.receipt), parents: [], checked_base: $base, commit: $c, message: $m, claim: $cl, objects_ref: $st}' > "$req" ||
+    done | jq -sc --arg base "$START" --arg c "$c" --arg m "$(message)" --arg cl "$CLAIM" --arg st "$stage" --argjson ru "$rules" \
+      '{files: map(.file), receipts: map(.receipt), parents: [], checked_base: $base, commit: $c, message: $m, claim: $cl, objects_ref: $st, rules: $ru}' > "$req" ||
       die "cannot write the publisher's request"
     # (the outbox first: an offer it does not hold is never made)
     lane_outbox offered "$key" - "${LANDED[@]}" || { lane_stopped "the outbox could not be written: nothing offered"; return; }
