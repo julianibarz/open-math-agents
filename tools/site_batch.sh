@@ -1988,6 +1988,31 @@ done
 index_of() { local q=$1 j; for (( j = 0; j < N; j++ )); do [[ ${PATHS[$j]} == "$q" ]] && { echo "$j"; return 0; }; done; return 1; }
 declare -A LAND=() UNK=()
 proof_rules=(tools/lint.py tools/large_proofs.txt)
+# The header rule of the shortest-proof rule (upstream 355c8ad): a proof replacing one on main (STATUS M) keeps every
+# "-- Credit:" and "-- Source:" line of main's file. The stock check applies it (tools/batch_check.sh, the same words);
+# the checking server does not, nor the checking server's script, so plan() applies it to every replacement before it
+# lands or is offered: rejected once (the author's doing, as by the stock check), never offered to the publisher, which
+# would only return it "headers-removed" (and the place kept, every 15 minutes, for ever). Also the publisher's
+# "headers-removed" return (lane_site_merged, lane_site_returned) is this rejection.
+headers_reason() { printf 'replacement proof for %s must preserve existing -- Credit: and -- Source: header lines' "$1"; }
+# headers_kept <index> <main>: 0 when the file keeps main's header lines (or <main> has no such file: plan() decides
+# that), 1 when it drops one (tools/prooflen.py --check-headers, main's file against the submission, as the stock
+# check), 2 when main's file or the submission cannot be read here (main's blob read at most 60 s, and cut at
+# land_until: the blob-less clone fetches it). A tools tree without prooflen.py (never main's): not checked, as before
+headers_kept() {
+  local i=$1 o b w rc
+  [[ -f $ROOT/tools/prooflen.py ]] || return 0
+  o=$("${G[@]}" ls-tree "$2" -- "${PATHS[$i]}" 2>/dev/null) || return 2
+  [[ -n $o ]] || return 0
+  b=${o#* blob }; b=${b%%$'\t'*}
+  w=$(lu_cap 60); (( w >= 1 )) || return 2
+  timeout -k 2 "$w" "${G[@]}" cat-file blob "$b" > "$BC/headers.main" 2> /dev/null < /dev/null || return 2
+  GIT_NO_LAZY_FETCH=1 "${G[@]}" cat-file blob "${BLOB[$i]}" > "$BC/headers.new" 2> /dev/null < /dev/null || return 2
+  rc=0; python3 -I "$ROOT/tools/prooflen.py" --check-headers "$BC/headers.main" "$BC/headers.new" > /dev/null 2>&1 || rc=$?
+  rm -f "$BC/headers.main" "$BC/headers.new"
+  (( rc <= 1 )) || return 2
+  return "$rc"
+}
 plan() {  # $1 main as fetched: LANDED (indexes; only those in ONLY when it is set) and POSTPONED, or FLAGS_UNKNOWN=1
   local live=$1 changed kind i p pre fr checked
   local -A rules=()
@@ -2033,6 +2058,13 @@ plan() {  # $1 main as fetched: LANDED (indexes; only those in ONLY when it is s
           GIT_NO_LAZY_FETCH=1 "${G[@]}" diff-tree -r --no-renames --quiet "$checked" "$live" -- "${proof_rules[@]}" && rules[$checked]=same
         fi
         if [[ ${rules[$checked]} != same ]]; then keep_place "$i" "proof admission rules changed or could not be read: checked again"; continue; fi
+        # (a replacement: main's -- Credit: and -- Source: lines kept, against main's file now, as the stock check)
+        if [[ ${STATUS[$i]} == M ]]; then
+          headers_kept "$i" "$live"; case $? in
+            1) VERDICT[$i]=rejected; REASON[$i]=$(headers_reason "$p"); log "$p (receipt ${SEQ[$i]}): ${REASON[$i]}"; continue ;;
+            2) keep_place "$i" "the proof on main could not be read (the -- Credit: and -- Source: header rule): tried again"; continue ;;
+          esac
+        fi
       fi
       if [[ -n ${ENVC[$i]:-} ]]; then   # (remote: its prerequisites on main as the server saw them, at its env_commit)
         r_ctx_same "$i" "$live"; case $? in
@@ -2380,6 +2412,8 @@ lane_site_merged() {  # "<seq>=<commit>|<seq>=returned:<reason> ..." (the store'
       log "${PATHS[$i]} (receipt ${SEQ[$i]}): returned by the publisher ($why) while others of its set landed: not landed"
       # (held by the land audit's stop: the stock check, needs_hosted without Lean, as plan() does)
       if [[ $why == land-audit-stop && -n ${ENVC[$i]:-} ]]; then lane_audit_back "$i"
+      # (main's -- Credit: or -- Source: line dropped: the stock check's rejection, never offered again)
+      elif [[ $why == headers-removed ]]; then VERDICT[$i]=rejected; REASON[$i]=$(headers_reason "${PATHS[$i]}")
       else keep_place "$i" "returned by the publisher ($why): tried again"; fi
       kept+=("$i"); continue
     fi
@@ -2441,7 +2475,8 @@ lane_site_returned() {  # $1 the answer "returned <reason>[ <path>]", then the r
   # its files, which keeps its place (tried again by a later claim, on a main that has what it depends on), so the
   # rest is offered again without it at once; 1 when the reason is the whole row's. "land-audit-stop" (no path: the
   # publisher returns every row its stop holds in one call): each checking server's accept of the row goes to the stock
-  # check (lane_audit_back), and the rest is offered again without them at once (0); 1 when the row has none
+  # check (lane_audit_back), and the rest is offered again without them at once (0); 1 when the row has none.
+  # "headers-removed <path>": that file is rejected as the stock check rejects it (headers_reason), not kept
   local why=${1#returned } p i n=0
   if [[ $why == land-audit-stop ]]; then
     shift
@@ -2458,6 +2493,7 @@ lane_site_returned() {  # $1 the answer "returned <reason>[ <path>]", then the r
   for i; do
     [[ ${PATHS[$i]} == "$p" ]] || continue
     if [[ $why == land-audit-stop && -n ${ENVC[$i]:-} ]]; then lane_audit_back "$i"
+    elif [[ $why == headers-removed ]]; then VERDICT[$i]=rejected; REASON[$i]=$(headers_reason "$p")
     else keep_place "$i" "returned by the publisher ($why): tried again"; fi
     log "$p (receipt ${SEQ[$i]}): returned by the publisher ($why): the rest is offered again without it"
     return 0
