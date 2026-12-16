@@ -227,6 +227,22 @@ class LaneContractTest(unittest.TestCase):
                                   author='someone', message='[batch] 2 files from @someone (#5)',
                                   objects_ref='refs/pull/5/head'))
         self.assertEqual(batch['landing']['pr'], 5)
+        # The proof admission rules a [site] row was checked under (landing.rules): every rule file, a blob id or ''.
+        rules = {'tools/lint.py': oid(6), 'tools/large_proofs.txt': ''}
+        ruled = lane_request('site', 'c7', oid(9), '2026-12-13T10:00:00Z',
+                             dict(files=files, receipts=[], parents=[], checked_base=oid(3), commit=oid(5),
+                                  message='[site] 2 files (claim c7)\n\nReceipt: 1 proofs/a.lean h', claim='c7',
+                                  objects_ref=tag, rules=rules))
+        self.assertEqual(ruled['landing']['rules'], rules)
+        for wrong in ({'tools/lint.py': oid(6)}, dict(rules, **{'tools/lint.py': 'HEAD'}), [oid(6)],
+                      dict(rules, **{'tools/other.py': oid(7)})):
+            with self.assertRaises(ValueError, msg=wrong):
+                lane_request('site', 'c7', oid(9), '2026-12-13T10:00:00Z',
+                             dict(files=files, checked_base=oid(3), message='m', objects_ref=tag, rules=wrong))
+        with self.assertRaises(ValueError):  # (a [batch] row carries none)
+            lane_request('batch', '5', oid(9), '2026-12-13T10:00:00Z',
+                         dict(files=files, parents=[oid(9)], checked_base=oid(3), message='m',
+                              objects_ref='refs/pull/5/head', rules=rules))
         for lane, key, extra in (('batch', '5', dict(objects_ref='refs/pull/6/head', message='m')),
                                  ('batch', '5', dict(objects_ref='refs/pull/5/head')),
                                  ('site', 'c7', dict(objects_ref='refs/tags/oma-lane/site/c8/0123456789ab', message='m')),
