@@ -184,7 +184,10 @@ def inputs_match(repo, main, row, id_cache=None):
 # known, and BATCH_REMOTE (a variable of the batch checker's) may have been on: it is taken as a checking server's
 # accept. Never landed while the stop holds; landed otherwise with a "Land-audit:" line that names no main, so the audit
 # checks it all the same (a stock accept audited for nothing costs one check; a remote one missed costs the audit). The
-# trusted verdict is not fetched here: an artifact read in the publisher's path could stall every landing behind it.
+# same holds for a file that is here but is not a valid accept of either checker (not a JSON object, empty, a verdict
+# other than "accepted" (a fault, a rejection), a "checker" other than "remote"): only a stock accept (an accept with no
+# "checker") lands unnamed. The trusted verdict is not fetched here: an artifact read in the publisher's path could
+# stall every landing behind it.
 STOP_FILE = '.github/land-audit-stop'
 
 
@@ -199,11 +202,14 @@ def land_audit_marks(root, rows):
         try:
             verdict = json.loads((root / 'batch' / fields[0] / 'verdict.json').read_text(encoding='utf-8'))
         except (OSError, ValueError):
-            marks[row['pr']] = None
-            continue
-        if isinstance(verdict, dict) and verdict.get('verdict') == 'accepted' and verdict.get('checker') == 'remote':
+            verdict = None
+        if not isinstance(verdict, dict) or verdict.get('verdict') != 'accepted':
+            marks[row['pr']] = None   # (missing, unreadable, or no accept at all: not known, as a checking server's)
+        elif verdict.get('checker') == 'remote':
             env = verdict.get('env_commit')
             marks[row['pr']] = env if isinstance(env, str) and OID.fullmatch(env) else ''
+        elif 'checker' in verdict:
+            marks[row['pr']] = None   # (a checker this file should not name: not known)
     return marks
 
 
