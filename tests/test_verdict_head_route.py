@@ -82,6 +82,9 @@ class HeadRouteTest(unittest.TestCase):
             "for a in \"$@\"; do case $a in fetch|ls-remote|push) printf '%s\\n' \"$*\" >> \"${GIT_LOG:-/dev/null}\"; break ;; esac; done\n"
             # GitHub unreachable for a read of main (FAIL_MAIN_FETCH)
             "[[ -z ${FAIL_MAIN_FETCH:-} || \"$*\" != *'fetch -q '*'--depth 1 origin main'* ]] || exit 128\n"
+            # GitHub's git backend refusing a fetch of the pull request's head (FAILFAST_PULL_HEAD)
+            "[[ -z ${FAILFAST_PULL_HEAD:-} || \"$*\" != *'fetch -q '*'--depth 1 origin refs/pull/'*'/head' ]] ||"
+            " { echo 'remote: gitmon refuses to schedule us: fail-fast:network' >&2; exit 128; }\n"
             + ("" if lazy else 'a=(); for x in "$@"; do [[ $x == --no-lazy-fetch ]] || a+=("$x"); done; set -- "${a[@]}"\n')
             + f'exec {real} "$@"\n')
         (self.bin / "git").chmod(0o755)
@@ -118,7 +121,7 @@ class HeadRouteTest(unittest.TestCase):
     def verdict(self, head, verdict, routes, refused=False, keep_graph=False, advertise_at_lint=None, shared=None,
                 busy=False, fail_diff=False, fail_contents=False, shared_depth=1, intake=None, record=None, warm_main="main",
                 lint=None, current_head=None, extra_env=None, rc=None, git_merge=None, keep_intake=False, merge_by_git=True,
-                ws_files=None):
+                ws_files=None, tools=()):
         ws = self.root / ("ws-on" if routes else "ws-off")
         kept = (("head-graph.git", "head-graph.git.lock") if keep_graph else ()) + (("intake",) if keep_intake else ())
         for name in kept:   # the shared graph and its lock (same inode, so a lock held on it stays held)
@@ -149,6 +152,8 @@ class HeadRouteTest(unittest.TestCase):
         (base / "tools/lint.py").write_text(lint or
             'import json\nprint(json.dumps({"ok": True, "errors": [], "polarity": "proof", "type": "proof", "kind": "closed"}))\n')
         shutil.copy(REPO / "tools/merger_intake.sh", base / "tools")
+        for name in tools:   # (more of the slot's tools, e.g. merger_spacing.sh for the publisher's switch)
+            shutil.copy(REPO / "tools" / name, base / "tools")
         if git_merge is not None:   # merge by git (tools/merge_by_git), with this git_merge.sh
             if merge_by_git:   # (else git_merge.sh is only the fallback after a merge API "not accessible")
                 (base / "tools/merge_by_git").write_text("")
@@ -177,6 +182,7 @@ class HeadRouteTest(unittest.TestCase):
         if routes:
             shutil.copy(REPO / ".github/batch-head-routes", ws / "base/.github")
         for name, text in (ws_files or {}).items():   # (workspace files: a switch of the dispatcher's main)
+            (ws / name).parent.mkdir(parents=True, exist_ok=True)
             (ws / name).write_text(text)
         (slot / "artifact/pr.txt").write_text("7\n")
         (slot / "artifact/verdict.json").write_text(json.dumps({"verdict": verdict, "reason": "the reason"}))
@@ -649,7 +655,32 @@ class HeadRouteTest(unittest.TestCase):
         self.assertIn("the head for the dedicated writer could not be read", out["out"])
         self.assertTrue(out["dropped"])
 
-    def test_intake_shorter_replacement_and_not_shorter(self):
+    def test_intake_head_fetch_failfast_refusal_is_noted(self):
+        # wave 2b: a gitmon fail-fast refusal of either intake head fetch (a slot of the dedicated writer, or of the sole
+        # publisher under use) is noted for the dispatcher at once (OMA_FAILFAST_FILE, as head_files does); the record
+        # is still dropped and the retry takes today's path
+        expiry = int(time.time()) + 3600
+        for name, control, tools in (
+                ("dedicated writer", {"base/.github/merger-dedicated-writer": f"shadow 1 {expiry}\n"}, ()),
+                ("publisher", {"base/.github/merger-publisher": f"use {expiry}\n", "base/tools/merge_by_git": ""},
+                 ("merger_spacing.sh",))):
+            with self.subTest(name):
+                head = self.pull({"proofs/New.lean": SHORT})
+                rec = self.record(head, [("proofs/New.lean", "ADDED")], SHORT)
+                ticket = self.root / "order" / "ticket"
+                shutil.rmtree(ticket.parent, ignore_errors=True)
+                ticket.parent.mkdir()
+                failfast = self.root / "gh-failfast.tsv"
+                failfast.unlink(missing_ok=True)
+                env = {"OMA_ORDER_MODE": "use", "OMA_ORDER_TICKET": str(ticket),
+                       "OMA_ORDER_ROW": str(self.root / "order/1.1"), "MERGER_PREPATH_DEADLINE": "0",
+                       "OMA_FAILFAST_FILE": str(failfast), "FAILFAST_PULL_HEAD": "1"}
+                out = self.verdict(head, "accepted", True, intake="use", record=rec, rc=1, extra_env=env,
+                                   ws_files=control, tools=tools)
+                self.assertIn(f"the head for the {name} could not be read", out["out"])
+                self.assertTrue(out["dropped"])
+                self.assertRegex(failfast.read_text() if failfast.exists() else "", r"^[1-9][0-9]{9}\n$")
+
         head = self.pull({"proofs/Old.lean": SHORT})
         today = self.verdict(head, "accepted", True)
         out = self.verdict(head, "accepted", True, intake="use",
