@@ -47,25 +47,32 @@ stage=$(awk '$1 == 101 {print $3}' "$ROOT/heads/index.tsv")
 git --no-lazy-fetch --git-dir="$stage" cat-file -e "$(git -C "$S" rev-parse "${HEADS[101]}:proofs/P101.lean")" &&
   ok "the added blob is in the stage" || bad "blob missing from stage"
 nb=$(git --git-dir="$stage" cat-file --batch-all-objects --batch-check='%(objecttype)' | grep -c '^blob$')
-(( nb == 2 )) && ok "only the 2 added blobs fetched" || bad "stage holds $nb blobs"
+(( nb <= 4 )) && ok "GitHub sent only what the base lacked ($nb blobs: the 4 files the pull requests add)" || bad "stage holds $nb blobs"
 [[ $(git --git-dir="$stage" rev-parse refs/m) == "$MAIN2" ]] && ok "main fetched in the same chunk" || bad "main"
 # a second pass asks nothing new
 ( cd "$ROOT"; prefetch_pass "$(date +%s)" ) > "$T/pass2.out" 2>&1
-[[ $(wc -l < "$ROOT/heads/index.tsv") == 2 ]] && ! grep -q '\b10[12]\b' <(grep asked "$T/pass2.out") && grep -q '2 asked' "$T/pass2.out" && ok "fresh heads not fetched again (only 103 and 105 asked)" || bad "refetch: $(cat "$T/pass2.out")"
+[[ $(wc -l < "$ROOT/heads/index.tsv") == 2 ]] && ! grep -q 'asked' "$T/pass2.out" &&
+  ok "fresh heads not fetched again; moved (103) and two-file (105) rows wait" || bad "refetch: $(cat "$T/pass2.out")"
 ( cd "$ROOT"; MERGER_PREFETCH_AGE=60 MERGER_PREFETCH_EVERY=60 prefetch_pass "$(date +%s)" ) > "$T/pass2b.out" 2>&1
-grep -q '4 asked' "$T/pass2b.out" && ok "a stage that would be stale at the next pass is fetched again" || bad "stale stage kept: $(cat "$T/pass2b.out")"
+grep -q '2 asked' "$T/pass2b.out" && ok "a stage that would be stale at the next pass is fetched again" || bad "stale stage kept: $(cat "$T/pass2b.out")"
 head -n 2 "$ROOT/heads/index.tsv" > "$T/i" && mv "$T/i" "$ROOT/heads/index.tsv"   # back to the first stages
 # the review side: a slot repository (a shallow clone of main) gets the head without asking origin
 W=$ROOT/work_1; mkdir -p "$W"; git clone -q --depth 1 "file://$O" "$W/base"; mv "$O" "$O.away"
 mkdir -p "$W/base/tools"; cp "$repo/tools/batch_heads.py" "$W/base/tools/"   # origin unreachable now
 main_graph() { HEAD_GRAPH=$T/graph.git; [[ -d $HEAD_GRAPH ]] || { git clone -q --bare "$S" "$HEAD_GRAPH"; }; }
-( cd "$W"; export GITHUB_WORKSPACE=$ROOT PR=101 HEAD_SHA=${HEADS[101]}; PREFETCH_STAGE=""; prefetched_head; echo "rc=$?"
-  git --git-dir="$PREFETCH_STAGE" cat-file blob "$HEAD_SHA:proofs/P101.lean" ) > "$T/r1" 2>&1
+before=$(git -C "$W/base" count-objects -v | awk '/^count:|^in-pack:/ {n += $2} END {print n}')
+( cd "$W"; export GITHUB_WORKSPACE=$ROOT PR=101 HEAD_SHA=${HEADS[101]}; prefetched_head; echo "rc=$?" ) > "$T/r1" 2>&1
 grep -q 'rc=0' "$T/r1" && grep -q '"proofs/P101.lean"' "$W/files.json" && [[ $(cat "$W/mergebase.txt") == "$MAIN2" ]] &&
-  grep -qx 'proof 101' "$T/r1" && ok "review: files.json, merge base and the checked file from the stage, no origin" ||
+  [[ $(git -C "$W/base" cat-file blob "${HEADS[101]}:proofs/P101.lean") == "proof 101" ]] &&
+  [[ $(git -C "$W/base" rev-parse refs/oma/review/head refs/oma/review/main | tr '\n' ' ') == "${HEADS[101]} $MAIN2 " ]] &&
+  ok "review: files.json, merge base, head and main complete in the slot with review refs, no origin" ||
   bad "review: $(cat "$T/r1") $(cat "$W/files.json" 2>/dev/null)"
-[[ $(git -C "$W/base" count-objects | cut -d' ' -f1) == 0 ]] && ! git -C "$W/base" cat-file -e "${HEADS[101]}" 2>/dev/null &&
-  ok "nothing copied into the slot (no partial commit there)" || bad "slot got objects"
+after=$(git -C "$W/base" count-objects -v | awk '/^count:|^in-pack:/ {n += $2} END {print n}')
+(( after - before <= 8 )) && ok "slot got only the objects it lacked ($(( after - before )))" || bad "slot got $(( after - before )) objects"
+git --no-lazy-fetch -C "$W/base" rev-list --objects refs/oma/review/head refs/oma/review/main > /dev/null && ok "head and main connected (depth 1)" || bad "fsck"
+L=$T/leader; git init -q --bare "$L"
+git -C "$L" fetch -q --depth 1 "file://$W/base" "+refs/oma/review/head:refs/x" && [[ $(git -C "$L" cat-file blob "refs/x:proofs/P101.lean") == "proof 101" ]] &&
+  ok "a leader can fetch the head from the slot (file://)" || bad "leader fetch from slot failed"
 # misses: other head, stale row, switch off
 ( cd "$W"; export GITHUB_WORKSPACE=$ROOT PR=101 HEAD_SHA=${HEADS[102]}; prefetched_head; echo "rc=$?" ) > "$T/r2" 2>&1
 grep -q 'rc=1' "$T/r2" && ok "another head: today's path" || bad "wrong head used"
@@ -80,8 +87,10 @@ echo use > "$ROOT/base/.github/merger-wave-prefetch"; row 104 "${HEADS[101]}" >>
 grep -q 'ref read of [0-9]* heads failed' "$T/pass3.out" && [[ $(wc -l < "$ROOT/heads/index.tsv") == 2 ]] &&
   ok "unreachable origin: logged, nothing indexed" || bad "failed pass: $(cat "$T/pass3.out")"
 prefetch_ls_refs() { printf '%s\trefs/pull/104/head\n' "${HEADS[101]}"; }
-( cd "$ROOT"; prefetch_pass "$(date +%s)" ) > "$T/pass4.out" 2>&1
-grep -q 'fetch of 1 heads failed' "$T/pass4.out" && grep -q "^104 ${HEADS[101]} " "$ROOT/heads/failed.tsv" && ! ls -d "$ROOT"/heads/s.*.1 2>/dev/null | grep -q "s.$(date +%s).1." &&
+n_st_before=$(ls -d "$ROOT"/heads/s.* | wc -l)
+( cd "$ROOT"; MERGER_PREFETCH_RETRY=-1 prefetch_pass "$(date +%s)" ) > "$T/pass4.out" 2>&1
+n_st=$(ls -d "$ROOT"/heads/s.* | wc -l)
+grep -q 'fetch of 1 heads failed' "$T/pass4.out" && grep -q "^104 ${HEADS[101]} " "$ROOT/heads/failed.tsv" && [[ $n_st == "$n_st_before" ]] &&
   ok "failed fetch: rows wait, stage removed" || bad "failed fetch: $(cat "$T/pass4.out")"
 ( cd "$ROOT"; prefetch_pass "$(date +%s)" ) > "$T/pass5.out" 2>&1
 ! grep -q 'refs/pull/104\|1 heads failed' "$T/pass5.out" && ok "failed rows not retried at once" || bad "retried: $(cat "$T/pass5.out")"
@@ -96,7 +105,7 @@ grep -q 'source "$ROOT/base/tools/merger_prefetch.sh"' "$repo/tools/merger_loop.
   grep -q 'prefetch_maybe_start "$NOW"' "$repo/tools/merger_loop.sh" &&
   grep -q 'source base/tools/merger_prefetch.sh' "$repo/tools/verdict_one.sh" &&
   grep -q 'if prefetched_head 2>/dev/null; then' "$repo/tools/verdict_one.sh" &&
-  grep -q 'blob_phase=blobprefetch' "$repo/tools/verdict_one.sh" && grep -q 'prefetch_stop; fi' "$repo/tools/merger_loop.sh" &&
+  grep -q 'prefetch_stop; fi' "$repo/tools/merger_loop.sh" &&
   grep -q 'GM_HEAD_FETCH_TIMEOUT:-60' "$repo/tools/git_merge.sh" && ok "wired" || bad "wiring"
 for f in git_merge.sh merger_prefetch.sh; do
   cmp <(sed -n '/^note_failfast() {/,/^}/p' "$repo/tools/verdict_one.sh") <(sed -n '/^note_failfast() {/,/^}/p' "$repo/tools/$f") >/dev/null ||

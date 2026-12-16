@@ -181,7 +181,7 @@ if [[ -z $pooled_blob ]] && ! $G --no-lazy-fetch cat-file -e "$HEAD_SHA^{commit}
   else
     # bounded (16 Dec): with the wave prefetch on, a review can reach here without having fetched its head
     timeout -k 5 "${GM_HEAD_FETCH_TIMEOUT:-60}" $G fetch -q --no-tags --depth 1 origin "refs/pull/$PR/head" 2> gm_hf.err ||
-      { note_failfast gm_hf.err; fail "cannot fetch the head"; }
+      { note_failfast gm_hf.err; fail "cannot fetch the head" 3; }   # 3: deferred, not the merge API
   fi
 fi
 if [[ -z $pooled_blob ]]; then
