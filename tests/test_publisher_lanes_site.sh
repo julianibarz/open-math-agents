@@ -142,6 +142,10 @@ export BATCH_PUSH_GAP=900 BATCH_PUSH_STAMP="$fx/stamp"
 
 # L1. One claim, one row; the publisher lands it in ONE commit with another claim's receipts ("(claims c777 <claim>)").
 setup; lanes "$ON"; date +%s > "$fx/stamp"
+# (a proof admission rule file on main, tools/lint.py: the offer names its blob)
+d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; mkdir -p "$d/c/tools"; echo '# rules' > "$d/c/tools/lint.py"
+git -C "$d/c" add -A && git -C "$d/c" commit -qm rules && git -C "$d/c" push -q origin main; rm -rf "$d"
+main0=$(git --git-dir="$fx/origin.git" rev-parse main)
 claim <<'EOT'
 1 statements/n1.lean alice n1-statement
 3 proofs/s2.lean bob proof-of-s2
@@ -157,6 +161,13 @@ offers 'select(.lane == "site" and .parents == [] and (.head | test("^[0-9a-f]{4
   and (.files | all(.mode == "new")) and (.receipts[] | select(.seq == 1) | .entry) == "'"$(eh 1 alice statements/n1.lean n1-statement)"'"
   and (.receipts | all(.claim == .claim)) and (.message | test("^\\[site\\] 2 files \\(claim c[0-9]+\\)")))' | grep -q . ||
   fail "L1: the request: $(cat "$PUB/offers.log")"
+# the proof admission rules the plan checked the files under (main's at the offer: tools/lint.py, tools/large_proofs.txt,
+# "" when absent), so the publisher can send the row back when they change before it lands
+rules=$(jq -nc --arg l "$(git --git-dir="$fx/origin.git" rev-parse -q --verify "$main0:tools/lint.py" || :)" \
+  --arg p "$(git --git-dir="$fx/origin.git" rev-parse -q --verify "$main0:tools/large_proofs.txt" || :)" \
+  '{"tools/lint.py": $l, "tools/large_proofs.txt": $p}')
+[[ $(offers '.rules') == "$rules" && $(offers '.rules["tools/lint.py"]') =~ ^\"[0-9a-f]{40}\"$ ]] ||
+  fail "L1: the rules: $(offers '.rules') (expected $rules)"
 # filed at the earliest receipt's time (the claim's receivedAt, an hour ago)
 at=$(offers '.at' | tr -d '"'); (( $(epoch "$at") >= $(date +%s) - 3700 && $(epoch "$at") <= $(date +%s) - 3500 )) || fail "L1: filing time $at"
 tip=$(git --git-dir="$fx/origin.git" rev-parse main)

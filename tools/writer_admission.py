@@ -360,13 +360,23 @@ def lane_request(lane, ref_key, head, filing_at, request):
     return item
 
 
-LANDING_FIELDS = {'commit', 'message', 'objects_ref', 'author', 'claim', 'pr'}
+LANDING_FIELDS = {'commit', 'message', 'objects_ref', 'author', 'claim', 'pr', 'rules'}
+# The proof admission rules a [site] lane checks its proofs under (tools/site_batch.sh proof_rules; landing.rules).
+PROOF_RULES = ('tools/lint.py', 'tools/large_proofs.txt')
+
+
+def proof_rules_valid(rules):
+    """landing.rules: {rule file: its blob id when the lane checked, '' when absent there}, for every rule file."""
+    return (isinstance(rules, dict) and set(rules) == set(PROOF_RULES)
+            and all(isinstance(blob, str) and (blob == '' or OID.fullmatch(blob)) for blob in rules.values()))
 
 
 def landing_fields(lane, ref_key, request):
     """What the publisher needs to land a batch or site row (stored in review.landing, not compared by offer):
     the lane's own commit and message (the publisher's commit carries the message verbatim, [batch]; or the Receipt:
-    and Submitted-by: lines of it, [site]), and objects_ref, the ref the files' blobs are fetched from."""
+    and Submitted-by: lines of it, [site]), and objects_ref, the ref the files' blobs are fetched from; [site] only:
+    rules, the proof admission rules its plan() checked the files under (PROOF_RULES: blob ids), so the publisher sends a
+    row back instead of landing it when main's rules changed since."""
     landing = {key: request[key] for key in LANDING_FIELDS if key in request}
     if not landing:
         return None
@@ -379,12 +389,13 @@ def landing_fields(lane, ref_key, request):
         raise ValueError('invalid landing message, commit or objects ref')
     if lane == 'batch':
         if (ref != f'refs/pull/{ref_key}/head' or not re.fullmatch(r'[1-9][0-9]{0,8}', ref_key)
-                or landing.get('pr', int(ref_key)) != int(ref_key) or 'claim' in landing
+                or landing.get('pr', int(ref_key)) != int(ref_key) or 'claim' in landing or 'rules' in landing
                 or not isinstance(landing.get('author', 'x'), str)
                 or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?', landing.get('author', 'x'))):
             raise ValueError('invalid batch landing')
     elif (not re.fullmatch(rf'refs/tags/oma-lane/site/{re.escape(ref_key)}/[0-9a-f]{{12}}', ref)
-            or landing.get('claim', ref_key) != ref_key or 'pr' in landing or 'author' in landing):
+            or landing.get('claim', ref_key) != ref_key or 'pr' in landing or 'author' in landing
+            or 'rules' in landing and not proof_rules_valid(landing['rules'])):
         raise ValueError('invalid site landing')
     return landing
 

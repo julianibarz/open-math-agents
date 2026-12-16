@@ -292,9 +292,96 @@ class LaneProducersEndToEnd(fixture.PublisherTest):
             self.assertEqual([line.split(' ')[0] for line in pushed.splitlines()], ['[site]', '[batch]'])
             publisher.heartbeat.stop()
 
+    def test_site_proof_goes_back_when_the_proof_admission_rules_change_before_it_lands(self):
+        # site_batch.sh offers the rules its plan() checked the files under (landing.rules: tools/lint.py and
+        # tools/large_proofs.txt blob ids). Main's rules change after the offer, before the publisher's turn: the proof's
+        # row is sent back to be checked again ("proof-rules-changed <path>", as plan() keeps its place), never landed;
+        # the statement of the same claim lands.
+        port = free_port()
+        site = self.fx / 'site'
+        site.mkdir()
+        mock = subprocess.Popen([sys.executable, '-I', TESTS / 'mock_site.py', str(port)],
+                                env=dict(os.environ, MOCK_SITE=str(site)))
+        self.addCleanup(mock.wait)
+        self.addCleanup(mock.kill)
+        for _ in range(50):
+            try:
+                socket.create_connection(('127.0.0.1', port), 0.2).close()
+                break
+            except OSError:
+                time.sleep(0.1)
+        (site / 'live').write_text('true\n')
+        (self.fx / 'search.json').write_text('{"total_count": 0, "incomplete_results": false, "items": []}')
+        receipts = []
+        for seq, path, handle, content in ((1, 'statements/n1.lean', 'alice', 'n1-statement'),
+                                           (3, 'proofs/old.lean', 'bob', 'proof-of-old')):
+            blob = subprocess.run(['git', 'hash-object', '--stdin'], input=content, capture_output=True,
+                                  text=True, check=True).stdout.strip()
+            entry = hashlib.sha256(f'receipt {seq} {handle} {path} {content}'.encode()).hexdigest()
+            receipts.append(dict(
+                seq=seq, path=path, gitBlob=blob, sha256=hashlib.sha256(content.encode()).hexdigest(),
+                content=content, handle=handle, receivedAt=time.strftime(
+                    '%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(time.time() - 3600)), submission=f's{seq}',
+                group=[seq], agent='test-agent', model='test-model', entryHash=entry, claims=[]))
+        (site / 'claim.json').write_text(json.dumps(receipts))
+        checked = self.remote_main()
+        rules = {path: self.git('rev-parse', '-q', '--verify', f'{checked}:{path}') if path == 'tools/lint.py' else ''
+                 for path in writer_admission.PROOF_RULES}
+        changed = []
+
+        def rules_change():
+            # Once the claim's rows are in the store (offered after plan()), main's rules change: a size list appears.
+            if changed or sql("SELECT count(*) FROM merger_handoff.review WHERE lane = 'site' "
+                              "AND disposition IS NULL") == '0':
+                return
+            self.git('switch', '-q', '--detach', self.remote_main())
+            (self.repo / 'tools/large_proofs.txt').write_text('proofs/old.lean\n')
+            self.git('add', 'tools/large_proofs.txt')
+            self.git('commit', '-qm', 'proof admission rules change')
+            changed.append(self.git('rev-parse', 'HEAD'))
+            self.git('push', '-q', 'origin', f'{changed[0]}:{writer.MAIN}')
+            self.git('switch', '-q', 'main')
+
+        with writer_admission.persistent(), patch.object(writer, 'relint', lambda *args, **kwargs: True):
+            publisher = writer.SolePublisher(
+                self.root, self.order, self.private, self.github, FAR, self.read,
+                transport=lambda *args: writer.git(self.private, *args, timeout=150),
+                pool=writer.PreparePool(self.private, 0), clock=writer.PushClock(self.root / 'clock'),
+                spacing=lambda: (0, 150), credit=lambda: None)
+            publisher.step()
+            real_step = publisher.step
+
+            def step():
+                rules_change()
+                return real_step()
+
+            publisher.step = step
+            env = dict(self.env, WS=str(self.workspace('ws-site', sparse=False)), BC=str(self.fx / 'bc-site'),
+                       OMA_SITE=f'http://127.0.0.1:{port}', SITE_OIDC='test-oidc', MOCK_SITE=str(site),
+                       SITE_SEARCH='1', SITE_LANE_OFFERS='1')
+            run = self.lane([str(self.lane_root / 'tools/site_batch.sh')], env, str(self.fx / 'site.err'))
+            rc = self.publish_while(publisher, run)
+            publisher.heartbeat.stop()
+        err = (self.fx / 'site.err').read_text()
+        self.assertIn(rc, (0, 6), err[-3000:])
+        self.assertTrue(changed, err[-2000:])
+        offered = sql("SELECT DISTINCT landing->'rules' FROM merger_handoff.review WHERE lane = 'site'")
+        self.assertEqual(json.loads(offered), rules)
+        self.assertEqual(sql("SELECT split_part(ref_key, ':', 2) || ' ' || disposition || ' ' || "
+                             "coalesce(returned_reason, '-') FROM merger_handoff.review WHERE lane = 'site' "
+                             "ORDER BY ref_key").split('\n'),
+                         ['1 merged -', '3 retry proof-rules-changed proofs/old.lean'])
+        landed = self.remote_main()
+        self.assertEqual(writer.git(self.private, 'log', '-1', '--format=%P', landed).split(), changed)
+        self.assertEqual(writer.git(self.private, 'diff-tree', '-r', '--name-only', changed[0], landed).split(),
+                         ['statements/n1.lean'])
+        self.assertIn('proofs/old.lean (receipt 3): returned by the publisher (proof-rules-changed)', err)
+
 
 def load_tests(loader, tests, pattern):
-    return unittest.TestSuite([LaneProducersEndToEnd('test_batch_and_site_producers_through_the_sole_publisher')])
+    return unittest.TestSuite([LaneProducersEndToEnd('test_batch_and_site_producers_through_the_sole_publisher'),
+                               LaneProducersEndToEnd('test_site_proof_goes_back_when_the_proof_admission_rules_'
+                                                     'change_before_it_lands')])
 
 
 if __name__ == '__main__':
