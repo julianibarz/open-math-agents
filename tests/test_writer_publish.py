@@ -16,6 +16,64 @@ import writer_publish as writer
 from merger_turn import WriterTurn
 
 
+
+class BlobStore:
+    """A local HTTPS object store for the R2 reader (writer_publish.site_blob_read): GET /<name> answers routes[name],
+    bytes (200) or a function of the request handler. Every request is recorded with its Authorization header. Its
+    certificate is trusted through SSL_CERT_FILE, and 127.0.0.1 bypasses any proxy (env())."""
+
+    def __init__(self, directory, routes):
+        import http.server
+        import ssl
+        import threading
+        self.routes, self.asked = routes, []
+        self.cert, key = Path(directory) / 'cert.pem', Path(directory) / 'key.pem'
+        if not self.cert.exists():
+            subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', self.cert,
+                            '-days', '1', '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1'],
+                           check=True, capture_output=True)
+        store = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                name = self.path.rsplit('/', 1)[1]
+                store.asked.append((name, self.headers.get('Authorization')))
+                route = store.routes.get(name)
+                try:
+                    if route is None:
+                        self.send_error(404)
+                    elif callable(route):
+                        route(self)
+                    else:
+                        self.send_response(200)
+                        self.send_header('Content-Length', str(len(route)))
+                        self.end_headers()
+                        self.wfile.write(route)
+                except OSError:
+                    pass   # the reader gave up (deadline): nothing more to send
+
+        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.server.daemon_threads = True
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(self.cert, key)
+        self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def url(self, name='{blob}'):
+        return f'https://127.0.0.1:{self.port}/{name}'
+
+    def env(self):
+        return {'SSL_CERT_FILE': str(self.cert), 'no_proxy': '127.0.0.1', 'NO_PROXY': '127.0.0.1'}
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
 class PublisherTest(unittest.TestCase):
     github = 'fixture/repository'
 
@@ -568,6 +626,251 @@ class PublisherTest(unittest.TestCase):
             self.git('push', '-q', '--force', 'origin', f"{self.rows[0]['head']}:refs/pull/3/head")
             self.assertEqual(writer.checkout_inputs(cold, self.tips, self.rows), self.rows[:2])
             self.assertEqual(fetch.call_count, 2)
+
+    def test_c1f_heads_no_review_fetched_come_in_one_fetch_and_a_force_push_with_the_same_bytes_never_lands(self):
+        # C1f: intake reviews no longer fetch refs/pull/<n>/head (tools/merger_intake.sh intake_head_evidence). The
+        # publisher fetches every missing PR head of the turn in ONE batched fetch (a 2-parent merge needs the head
+        # commit; GitHub marks the pull request merged only when its head is an ancestor of main). A head force-pushed
+        # after the intake, here to a new commit with the very same tree (the same bytes), never lands: its reviewed
+        # commit is not what the pull ref names, and the live guard reads another head.
+        self.setup_handoff()
+        cold = self.root / 'cold'
+        writer.git(self.root, 'clone', '-q', '--depth=1', '--single-branch', self.remote.as_uri(), cold)
+        row = self.rows[0]
+        moved = self.git('commit-tree', f"{row['head']}^{{tree}}", '-p', self.main, '-m', 'force-pushed, same bytes')
+        self.assertEqual(self.git('rev-parse', f"{moved}:{row['path']}"), row['blob'])
+        self.git('push', '-q', '--force', 'origin', f"{moved}:refs/pull/{row['pr']}/head")
+        with patch.object(writer, 'fetch_refs', wraps=writer.fetch_refs) as fetch:
+            self.assertEqual(writer.checkout_inputs(cold, self.tips, self.rows), self.rows[1:])
+        fetch.assert_called_once()
+        self.assertEqual(sorted(ref for ref in fetch.call_args.args[1] if ref.startswith('refs/pull/')),
+                         [f'refs/pull/{r["pr"]}/head' for r in self.rows])   # (with the publication tips)
+        for kept in self.rows[1:]:
+            self.assertEqual(writer.git(cold, 'rev-parse', f"{kept['head']}:{kept['path']}"), kept['blob'])
+
+        def live(members):
+            reply = self.read(members)
+            reply['data']['repository'][f"p{row['pr']}"]['headRefOid'] = moved
+            return reply
+        members = [writer.Revision(r['pr'], r['head']) for r in self.rows]
+        self.assertEqual([m.pr for m in writer.publication_guard.planning_subset(self.github, self.main, members, live, set())],
+                         [2, 3])
+        self.assertFalse(writer.publication_guard.eligible_chain(self.github, self.main, members, live, set()))
+
+    def blob_store(self, routes):
+        store = BlobStore(self.root, routes)
+        self.addCleanup(store.close)
+        patcher = patch.dict(os.environ, store.env())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return store
+
+    def test_c1f_site_blobs_from_the_object_store_only_when_they_hash(self):
+        # [site] rows only, and only with OMA_SITE_BLOB_URL: a blob read from the store (R2) is kept when its bytes hash
+        # to the row's blob id; a wrong answer leaves the row to the staging-tag fetch, as before.
+        cold = self.root / 'cold'
+        writer.git(self.root, 'clone', '-q', '--depth=1', '--single-branch', self.remote.as_uri(), cold)
+        good, bad = b'theorem a : True := trivial\n', b'theorem b : True := trivial\n'
+        oid = lambda data: subprocess.run(['git', 'hash-object', '--stdin'], input=data, capture_output=True,
+                                          check=True).stdout.decode().strip()
+        site = lambda key, data: dict(lane='site', id=key, files=[dict(path=f'proofs/s{key}.lean', blob=oid(data))],
+                                      landing=dict(objects_ref=f'refs/tags/oma-lane/site/c{key}/x'))
+        batch = dict(lane='batch', id=9, head='9' * 40, files=[dict(path='proofs/b.lean', blob=oid(b'batch\n'))],
+                     landing=dict(objects_ref='refs/pull/9/head'))
+        rows = [site(1, good), site(2, bad), batch]
+        store = self.blob_store({oid(good): good, oid(bad): b'tampered\n', oid(b'batch\n'): b'batch\n'})
+        with patch.dict(os.environ, {'OMA_SITE_BLOB_URL': ''}):
+            self.assertEqual(writer.site_blobs_from_store(cold, rows), 0)
+        with patch.dict(os.environ, {'OMA_SITE_BLOB_URL': store.url().replace('https:', 'http:')}):
+            self.assertEqual(writer.site_blobs_from_store(cold, rows), 0)   # https only
+        self.assertEqual(store.asked, [])
+        with patch.dict(os.environ, {'OMA_SITE_BLOB_URL': store.url(), 'OMA_SITE_BLOB_TOKEN': 't'}), \
+                patch.object(writer, 'fetch_refs', side_effect=subprocess.CalledProcessError(1, 'git')) as fetch:
+            left = writer.fetch_lane_objects(cold, rows)
+        self.assertEqual(sorted(name for name, _ in store.asked), sorted(oid(d) for d in (good, bad)))
+        self.assertEqual({auth for _, auth in store.asked}, {'Bearer t'})
+        self.assertEqual(writer.git(cold, 'cat-file', '-p', oid(good)) + '\n', good.decode())
+        self.assertEqual(writer.missing_blobs(cold, [oid(bad)]), {oid(bad)})
+        self.assertEqual([row['id'] for row in left], [2, 9])   # the rest still goes through the fetch
+        self.assertEqual(sorted(ref for call in fetch.call_args_list for ref in call.args[1]),
+                         ['refs/pull/9/head', 'refs/pull/9/head', 'refs/tags/oma-lane/site/c2/x', 'refs/tags/oma-lane/site/c2/x'])
+
+    def test_c1f_site_blobs_from_the_object_store_size_and_error_cases(self):
+        # Round 1: an answer over SITE_BLOB_MAX, an HTTP error, a timeout or a cut answer is skipped (the row goes to the
+        # fetch), and the next blob is still read; a malformed URL template reads nothing; a git failure while listing
+        # the missing blobs leaves every row to the fetch instead of failing it; the 30 s budget stops the reads.
+        cold = self.root / 'cold'
+        writer.git(self.root, 'clone', '-q', '--depth=1', '--single-branch', self.remote.as_uri(), cold)
+        oid = lambda data: subprocess.run(['git', 'hash-object', '--stdin'], input=data, capture_output=True,
+                                          check=True).stdout.decode().strip()
+        site = lambda key, data: dict(lane='site', id=key, files=[dict(path=f'proofs/s{key}.lean', blob=oid(data))],
+                                      landing=dict(objects_ref=f'refs/tags/oma-lane/site/c{key}/x'))
+        limit = 64
+        fits, too_big = b'a' * (limit - 1) + b'\n', b'b' * limit + b'\n'
+        datas = {'fits': fits, 'big': too_big, '404': b'c\n', 'timeout': b'd\n', 'cut': b'e\n', 'last': b'f\n'}
+        rows = [site(i, data) for i, data in enumerate(datas.values())]
+
+        def slow(handler):
+            time.sleep(11)    # past the read's 1 s (SITE_BLOB_READ_SECONDS below; before round 2, urlopen's 10 s)
+            handler.send_response(200)
+            handler.send_header('Content-Length', '2')
+            handler.end_headers()
+            handler.wfile.write(datas['timeout'])
+
+        def cut(handler):   # the connection closes after the first of its 2 bytes
+            handler.send_response(200)
+            handler.send_header('Content-Length', '2')
+            handler.end_headers()
+            handler.wfile.write(datas['cut'][:1])
+            handler.close_connection = True
+        routes = {oid(datas['fits']): fits, oid(datas['big']): too_big, oid(datas['timeout']): slow,
+                  oid(datas['cut']): cut, oid(datas['last']): datas['last']}   # ('404': not served)
+        store = self.blob_store(routes)
+        by_oid = {oid(data): name for name, data in datas.items()}
+        with patch.object(writer, 'SITE_BLOB_MAX', limit), \
+                patch.object(writer, 'SITE_BLOB_READ_SECONDS', 1, create=True):
+            for template in (store.url('{blob}/{blob}'), store.url(' {blob}'), store.url('{blob}\n'),
+                             store.url(''), store.url().replace('https:', 'ftp:')):
+                with patch.dict(os.environ, {'OMA_SITE_BLOB_URL': template}):
+                    self.assertEqual(writer.site_blobs_from_store(cold, rows), 0, template)
+            self.assertEqual(store.asked, [])
+            with patch.dict(os.environ, {'OMA_SITE_BLOB_URL': store.url()}):
+                with patch.object(writer, 'missing_blobs', side_effect=subprocess.CalledProcessError(128, 'git')):
+                    self.assertEqual(writer.site_blobs_from_store(cold, rows), 0)
+                self.assertEqual(store.asked, [])
+                self.assertEqual(writer.site_blobs_from_store(cold, rows), 2)   # 'fits' and 'last'
+                self.assertEqual(sorted(by_oid[name] for name, _ in store.asked), sorted(datas))
+                self.assertEqual(writer.missing_blobs(cold, [oid(d) for d in datas.values()]),
+                                 {oid(datas[name]) for name in ('big', '404', 'timeout', 'cut')})
+                # the 30 s budget: no read starts once it is spent
+                store.asked.clear()
+                clock = iter([0.0] + [31.0] * 50)
+                with patch.object(writer.time, 'monotonic', side_effect=lambda: next(clock)):
+                    self.assertEqual(writer.site_blobs_from_store(cold, rows), 0)
+                self.assertEqual(store.asked, [])
+
+    def test_c1f_site_blob_reader_never_follows_a_redirect(self):
+        # Round 2 blocker: urllib followed a 3xx and sent the bearer token to wherever it pointed. Every redirect is now
+        # refused, and the row goes to its staging tag.
+        cold = self.root / 'cold'
+        writer.git(self.root, 'clone', '-q', '--depth=1', '--single-branch', self.remote.as_uri(), cold)
+        oid = lambda data: subprocess.run(['git', 'hash-object', '--stdin'], input=data, capture_output=True,
+                                          check=True).stdout.decode().strip()
+        datas = {code: f'theorem r{code} : True := trivial\n'.encode() for code in (301, 302, 303, 307, 308)}
+        rows = [dict(lane='site', id=code, files=[dict(path=f'proofs/r{code}.lean', blob=oid(data))],
+                     landing=dict(objects_ref=f'refs/tags/oma-lane/site/c{code}/x')) for code, data in datas.items()]
+        elsewhere = BlobStore(self.root, {oid(data): data for data in datas.values()})   # serves the right bytes
+        self.addCleanup(elsewhere.close)
+
+        def redirect(code, name):
+            def answer(handler):
+                handler.send_response(code)
+                handler.send_header('Location', elsewhere.url(name))
+                handler.send_header('Content-Length', '0')
+                handler.end_headers()
+            return answer
+        store = self.blob_store({oid(data): redirect(code, oid(data)) for code, data in datas.items()})
+        with patch.dict(os.environ, {'OMA_SITE_BLOB_URL': store.url(), 'OMA_SITE_BLOB_TOKEN': 'secret'}), \
+                patch.object(writer, 'fetch_refs', side_effect=subprocess.CalledProcessError(1, 'git')) as fetch:
+            left = writer.fetch_lane_objects(cold, rows)
+        self.assertEqual(len(store.asked), len(datas))
+        self.assertEqual(elsewhere.asked, [])                 # the token (and the request) never went anywhere else
+        self.assertEqual(sorted(row['id'] for row in left), sorted(datas))   # every row left to its staging tag
+        self.assertEqual(sorted({ref for call in fetch.call_args_list for ref in call.args[1]}),
+                         sorted(row['landing']['objects_ref'] for row in rows))
+
+    def test_c1f_site_blob_reader_has_one_deadline_per_read_even_when_bytes_trickle(self):
+        # Round 2 blocker: the timeout was per socket operation, so a store sending a byte every few seconds (headers or
+        # body) held the publisher for as long as it liked. Each read now ends by its own deadline
+        # (SITE_BLOB_READ_SECONDS, cut to the turn's SITE_BLOB_SECONDS), and the next blob is still read.
+        cold = self.root / 'cold'
+        writer.git(self.root, 'clone', '-q', '--depth=1', '--single-branch', self.remote.as_uri(), cold)
+        oid = lambda data: subprocess.run(['git', 'hash-object', '--stdin'], input=data, capture_output=True,
+                                          check=True).stdout.decode().strip()
+        body, head, last = b'theorem slow : True := trivial\n', b'theorem head : True := trivial\n', b'theorem z : True := trivial\n'
+        rows = [dict(lane='site', id=n, files=[dict(path=f'proofs/t{n}.lean', blob=oid(data))],
+                     landing=dict(objects_ref=f'refs/tags/oma-lane/site/c{n}/x')) for n, data in enumerate((body, head, last))]
+
+        def trickle_body(handler):
+            handler.send_response(200)
+            handler.send_header('Content-Length', str(len(body)))
+            handler.end_headers()
+            for byte in body:   # one byte every 0.25 s: ~8 s in all, each wait far below a socket timeout
+                handler.wfile.write(bytes([byte]))
+                handler.wfile.flush()
+                time.sleep(0.25)
+
+        def trickle_head(handler):
+            raw = (b'HTTP/1.1 200 OK\r\n' + b''.join(b'X-Pad-%d: %s\r\n' % (i, b'p' * 10) for i in range(30))
+                   + b'Content-Length: %d\r\n\r\n' % len(head) + head)
+            for i in range(0, len(raw), 16):
+                handler.wfile.write(raw[i:i + 16])
+                handler.wfile.flush()
+                time.sleep(0.25)
+            handler.close_connection = True
+        store = self.blob_store({oid(body): trickle_body, oid(head): trickle_head, oid(last): last})
+        with patch.dict(os.environ, {'OMA_SITE_BLOB_URL': store.url()}), \
+                patch.object(writer, 'SITE_BLOB_READ_SECONDS', 1, create=True):
+            began = time.monotonic()
+            kept = writer.site_blobs_from_store(cold, rows)
+            elapsed = time.monotonic() - began
+        self.assertEqual(kept, 1)                             # 'last' only
+        self.assertLess(elapsed, 2 * 1 + 1.5)                 # two reads cut at 1 s each (about 8 s each on 69b07c99)
+        self.assertEqual(writer.missing_blobs(cold, [oid(body), oid(head), oid(last)]), {oid(body), oid(head)})
+        # and the turn's budget: one read never outlives SITE_BLOB_SECONDS
+        with patch.dict(os.environ, {'OMA_SITE_BLOB_URL': store.url()}), \
+                patch.object(writer, 'SITE_BLOB_SECONDS', 1.5, create=True):
+            began = time.monotonic()
+            self.assertEqual(writer.site_blobs_from_store(cold, rows[:2]), 0)
+            self.assertLess(time.monotonic() - began, 1.5 + 1)
+
+    def test_c1f_site_blob_reader_cuts_a_connection_made_after_its_deadline(self):
+        # Round 3 (P2): the timer that ends a read at its deadline shut down the sockets it knew; one still being made
+        # (slow DNS, a slow or delayed connect) when it fired was never cut, and a store then trickling its answer held
+        # the publisher as long as it liked. A connection made after the deadline is now closed at once.
+        import socket
+        cold = self.root / 'cold'
+        writer.git(self.root, 'clone', '-q', '--depth=1', '--single-branch', self.remote.as_uri(), cold)
+        data = b'theorem late : True := trivial\n'
+        blob = subprocess.run(['git', 'hash-object', '--stdin'], input=data, capture_output=True,
+                              check=True).stdout.decode().strip()
+        rows = [dict(lane='site', id=1, files=[dict(path='proofs/late.lean', blob=blob)],
+                     landing=dict(objects_ref='refs/tags/oma-lane/site/c1/x'))]
+
+        def trickle(handler):   # the right bytes, but the headers a few bytes every 0.25 s: about 6 s in all
+            raw = (b'HTTP/1.1 200 OK\r\n' + b''.join(b'X-Pad-%d: %s\r\n' % (i, b'p' * 10) for i in range(20))
+                   + b'Content-Length: %d\r\n\r\n' % len(data) + data)
+            for i in range(0, len(raw), 16):
+                handler.wfile.write(raw[i:i + 16])
+                handler.wfile.flush()
+                time.sleep(0.25)
+            handler.close_connection = True
+        store = self.blob_store({blob: trickle})
+        real_getaddrinfo, real_connect = socket.getaddrinfo, socket.create_connection
+
+        def slow_dns(*a, **k):
+            time.sleep(1.4)
+            return real_getaddrinfo(*a, **k)
+
+        def slow_connect(*a, **k):   # a connect the store accepts only after 1.4 s
+            time.sleep(1.4)
+            return real_connect(*a, **k)
+        for delayed in (patch.object(socket, 'getaddrinfo', slow_dns), patch.object(socket, 'create_connection', slow_connect)):
+            with patch.dict(os.environ, {'OMA_SITE_BLOB_URL': store.url()}), \
+                    patch.object(writer, 'SITE_BLOB_READ_SECONDS', 1, create=True), delayed:
+                began = time.monotonic()
+                kept = writer.site_blobs_from_store(cold, rows)
+                elapsed = time.monotonic() - began
+            self.assertEqual(kept, 0)
+            self.assertGreater(elapsed, 1.3)                  # (the delay did happen)
+            self.assertLess(elapsed, 1.4 + 0.8)               # closed when connected, past the deadline (~7 s on 19e97288)
+        self.assertEqual(writer.missing_blobs(cold, [blob]), {blob})
+        # and without the delay the same store's read ends at its deadline as before
+        with patch.dict(os.environ, {'OMA_SITE_BLOB_URL': store.url()}), \
+                patch.object(writer, 'SITE_BLOB_READ_SECONDS', 1, create=True):
+            began = time.monotonic()
+            self.assertEqual(writer.site_blobs_from_store(cold, rows), 0)
+            self.assertLess(time.monotonic() - began, 1 + 0.8)
 
     def test_one_vanished_pull_ref_does_not_split_the_remaining_fetch(self):
         self.setup_handoff()

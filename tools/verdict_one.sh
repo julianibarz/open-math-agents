@@ -257,7 +257,7 @@ REVIEW_TREE="" REVIEW_PENDING=""
 # read by the dispatcher in one GraphQL query for 32 queued pull requests, stands for pulls/<n>, its files and the
 # checked file. Any doubt: today's reads.
 INTAKE=0 INTAKE_LIVE=0
-rm -f -- intake-head.flag 2>/dev/null || :
+rm -f -- intake-head.flag intake-evidence 2>/dev/null || :
 if source "$(dirname "${BASH_SOURCE[0]}")/merger_intake.sh" 2>/dev/null && intake_take; then
   tick intake; : > pr.err
 elif ! read_pr 2> pr.err; then
@@ -1115,13 +1115,19 @@ if [ "$VERDICT" = "accepted" ]; then
   # fetched here and the lint reads the live main, never the dispatcher's (INTAKE_MAIN cleared, as merger_intake.sh does
   # for today's path); a head that cannot be read is retried on today's path. A shadow offer is skipped instead
   # (publisher_shadow_offer). Nothing here while either switch is off.
+  # C1f (.github/merger-intake-head skip, tools/merger_intake.sh intake_head_evidence): no head fetch here when the
+  # intake's own (head, path, blob) is verified in this checkout; the publisher fetches the heads it lands, batched.
   if (( INTAKE )) && [[ $PUBLISHER_MODE == use ]]; then
     INTAKE_MAIN=""
+    if declare -F intake_head_evidence >/dev/null && intake_head_evidence; then
+      tick intakeevidence
+    else
     { timeout 30 git -C base fetch -q --no-tags --depth 1 origin "refs/pull/$PR/head" 2> intake_head.err ||
         { note_failfast intake_head.err; false; }; } &&
       [[ $(git -C base rev-parse --verify -q "$HEAD_SHA:$FPATH" 2>/dev/null) == "$INTAKE_BLOB" ]] ||
       { echo "intake: the head for the publisher could not be read: retried"; intake_retry; }
     tick intakehead
+    fi
   fi
   # main moves every few seconds (merges): lint against its latest statements, reductions and catalogue, so a proof of a
   # problem whose statement was merged minutes ago is not refused for a missing statement
