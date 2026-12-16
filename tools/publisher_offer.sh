@@ -8,6 +8,9 @@
 # (writer-turns/<run>.<attempt>, OMA_WRITER_TURN: "<pr>\t<path>", the restore_request shape), so the row keeps its
 # filing-order claim and a younger review of the same file cannot pass it; the dispatcher re-reviews it.
 # Needs: PR HEAD_SHA FPATH MODE OMA_ORDER_ROW, pr.json and writer-lint-base in the slot directory, RELINT (trusted lint).
+# The offer names the head's blob from the head commit, or, when the review has no head commit (git reads paused, or
+# its head fetch failed), from api-evidence: the (head, path, blob) its API read verified (tools/verdict_one.sh). No
+# head fetch here: the publisher fetches the heads it lands in one batched fetch per turn.
 publisher_offer_turn() {
   [[ -n ${OMA_WRITER_TURN:-} && $PR =~ ^[1-9][0-9]{0,8}$ && -n $FPATH ]] || return 0
   mkdir -p -- "${OMA_WRITER_TURN%/*}" && printf '%s\t%s\n' "$PR" "$FPATH" > "$OMA_WRITER_TURN.tmp" &&
