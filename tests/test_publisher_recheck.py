@@ -123,7 +123,8 @@ class LaneRecheck(fixture.PublisherTest):
         self.assertEqual(writer_admission.offer(item), 'acknowledged')
         return head
 
-    def offer_site(self, claim, files, base=None, at='2026-12-13T10:02:00Z', seq=1, times=None, audit=None):
+    def offer_site(self, claim, files, base=None, at='2026-12-13T10:02:00Z', seq=1, times=None, audit=None,
+                   checkers=True):
         base = base or self.remote_main()
         commit = self.commit_on(base, files, f'staging {claim}')
         stage = f'refs/tags/oma-lane/site/{claim}/{commit[:12]}'
@@ -138,7 +139,10 @@ class LaneRecheck(fixture.PublisherTest):
                    + 'Submitted-by: alice (agent: a; model: m)')
         # (the receipt set's key, as tools/site_batch.sh lane_site_key: the rest of a split row is a new head)
         key = hashlib.sha1(''.join(sorted(f"{r['seq']} {r['entry']}\n" for r in receipts)).encode()).hexdigest()
-        request = dict(files=[dict(path=p, blob=b, mode='new', **({'filing_at': times[p]} if times else {}))
+        # (each file's checker, as tools/site_batch.sh offers it: leanfast for a land-mode accept, else stock)
+        request = dict(files=[dict(path=p, blob=b, mode='new',
+                                   **({'checker': 'leanfast' if p in (audit or {}) else 'stock'} if checkers else {}),
+                                   **({'filing_at': times[p]} if times else {}))
                               for p, b in blobs.items()], receipts=receipts,
                        parents=[], checked_base=base, commit=commit, message=message, claim=claim,
                        objects_ref=stage)
@@ -657,6 +661,19 @@ class LaneRecheck(fixture.PublisherTest):
         self.assertEqual(self.outcome('site', 'c3', late), 'returned land-audit-stop proofs/known2.lean')
         self.assertEqual(sql("SELECT disposition FROM merger_handoff.review WHERE lane = 'pr' AND pr = 3"), 'retry')
         self.assertTrue((self.root / 'done' / f"landhold.3.{self.rows[2]['head']}").exists())
+
+    def test_a_site_row_offered_without_its_checker_goes_back_never_landed_as_stock(self):
+        # (before switch-on, review of e41c1b5: a [site] row that lost its "Land-audit:" line looked stock-checked. The
+        # lane's offer says each file's checker now; a row offered without one (by a lane from before the field) is
+        # sent back to be planned again ("checker-unknown"), never landed as if stock-checked; a row with it lands)
+        publisher = self.start()
+        old = self.offer_site('c1', {'proofs/known3.lean': PROOF}, seq=5, checkers=False)
+        new = self.offer_site('c2', {'proofs/known2.lean': PROOF}, seq=7)
+        before, after = self.turn(publisher)
+        self.assertEqual(self.outcome('site', 'c1', old), 'returned checker-unknown')
+        self.assertEqual(self.outcome('site', 'c2', new), f'merged 7={after}')
+        self.assertEqual(writer.git(self.private, 'diff-tree', '-r', '--name-only', before, after).split(),
+                         ['proofs/known2.lean'])
 
     def test_rows_whose_filing_orders_crossed_land_each_file_in_its_paths_order(self):
         # Round 11: a [site] claim S {x 10:00, y 10:30} and a [batch] row B {x, y 10:10}. Rounds 8-10 split S (its y given
