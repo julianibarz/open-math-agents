@@ -1226,6 +1226,22 @@ if [ "$VERDICT" = "accepted" ]; then
   elif publisher_shadow_mode 2>/dev/null; then
     PUBLISHER_SHADOW=1
   fi
+  # Under the sole publisher, a review that read its pull request through GitHub's API has no head commit here (git
+  # reads paused under .github/merger-git-reads auto: no head fetch at all; or the head fetch failed). The file it
+  # checked was read pinned to this head, and its bytes hash to the blob id GitHub named at (head, path)
+  # (gh_checked_file, tools/review_patch.py). That (head, path, blob) is the offer's evidence (api-evidence, accepted by
+  # tools/writer_admission.py inspect in place of the head's tree, again only when the linted file hashes to it and the
+  # object is here), as C1f's intake evidence: no head fetch here, so an accepted review is offered while the reads are
+  # paused instead of being reviewed again every 120 s until they recover. The publisher fetches the heads it lands in
+  # one batched fetch per turn (tools/writer_publish.py checkout_inputs) and keeps its live head guards.
+  rm -f -- api-evidence
+  if [[ $PUBLISHER_MODE == use ]] && (( ! ${INTAKE:-0} )) &&
+     [[ $blob_phase == blobready || $blob_phase == blobpatch || $blob_phase == blobprojected ]] &&
+     ! git --no-lazy-fetch -C base cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null &&
+     api_blob=$(git -C base hash-object -w --no-filters --stdin < checked.lean 2>/dev/null) && [[ $api_blob =~ ^[0-9a-f]{40}$ ]]; then
+    printf '%s\t%s\t%s\n' "$HEAD_SHA" "$FPATH" "$api_blob" > api-evidence
+    tick apievidence
+  fi
   # A gitmon fail-fast refusal of either intake head fetch below is noted for the dispatcher at once (note_failfast, as
   # head_files does); its stderr goes to intake_head.err, out of the worker log.
   # Intake: the dedicated writer's admission names the blob at the head from this checkout (writer_admission.py), so
