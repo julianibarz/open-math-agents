@@ -511,7 +511,7 @@ projected_addition() {
   if (( staged )); then tick pathverified; fi
   return 0
 }
-GITREF=0 REST_FILES=0 HEAD_FETCH_FAILED=0 PROJECTED_FILES=0
+GITREF=0 REST_FILES=0 HEAD_FETCH_FAILED=0 PROJECTED_FILES=0 PREFETCH_STAGE=""
 if head_files; then
   tick headref; GITREF=1
 elif projected_addition; then
@@ -904,6 +904,10 @@ if [ "$VERDICT" = "accepted" ]; then
   # retry the review without first fetching a moving main or installing bytes.
   if git --no-lazy-fetch -C base cat-file blob "$HEAD_SHA:$FPATH" > checked.lean.part 2>/dev/null; then
     blob_phase=bloblocal
+  # the wave prefetch's stage holds this exact head's added or changed blob (tools/merger_prefetch.sh)
+  elif [[ -n ${PREFETCH_STAGE:-} ]] &&
+      git --no-lazy-fetch --git-dir="$PREFETCH_STAGE" cat-file blob "$HEAD_SHA:$FPATH" > checked.lean.part 2>/dev/null; then
+    blob_phase=blobprefetch
   elif [[ ${PROJECTED_FILES:-0} == 1 && $MODE == new ]] &&
       python3 -I base/tools/review_patch.py --projection "$REPO" "$PR" "$HEAD_SHA" "$FPATH" \
         <<< "$REVIEW_TREE" > checked.lean.part; then

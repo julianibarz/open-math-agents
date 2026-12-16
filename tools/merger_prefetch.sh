@@ -6,20 +6,34 @@
 # decision. One connection per review, ~48 slots: the merger throttles itself.
 #
 # Here the dispatcher fetches the heads of the next queued pull requests together: every MERGER_PREFETCH_EVERY (60) s,
-# at most one pass in the background, up to MERGER_PREFETCH_ROWS (48) queued rows not yet held, in chunks of
-# MERGER_PREFETCH_CHUNK (16). Per chunk: one ls-remote of the chunk's refs (a ref that is gone or moved is dropped,
-# so one bad ref never fails the chunk), then one fetch into a NEW bare stage repository (depth 2, no blobs, main
-# included: head, parent and main as trees), then one fetch of the blobs each head adds or changes. Every stage is
-# written once and never changed after its rows are published in $ROOT/heads/index.tsv ("pr head stage epoch"), so
-# readers need no lock; stages older than MERGER_PREFETCH_KEEP (2700) s are deleted (a review lasts at most 1200 s).
+# at most one pass (a lock, so a reloaded dispatcher cannot run a second), in the background, outside GitHub back-off
+# pauses and only with MERGER_PREFETCH_MIN_FREE_MB (4096) free, over the first MERGER_PREFETCH_ROWS (48) queued rows
+# that have no fresh stage, in chunks of MERGER_PREFETCH_CHUNK (16). Per chunk:
+#   1. one filtered ls-refs (tools/verify_writer_head.py --group: the server filters; a plain ls-remote downloads every
+#      pull ref, 51 s for 16 refs on 16 Dec): a ref that is gone or moved is dropped, never fails the chunk;
+#   2. one fetch into a NEW bare stage repository: main and the heads, depth 2, no blobs (16 heads + main: 3.5 s,
+#      4.7 MB on 16 Dec);
+#   3. one promisor-style fetch (--stdin, as git's own lazy fetch) of the one blob each head adds or changes, only for
+#      heads whose single parent differs by exactly one regular proofs|reductions|statements/<id>.lean file.
+# A chunk that fails is logged, its rows wait MERGER_PREFETCH_RETRY (600) s, and refusals are noted for the back-off.
+# A stage is written once and never changed after its rows are published in $ROOT/heads/index.tsv ("pr head stage
+# epoch"), so readers need no lock; stages older than MERGER_PREFETCH_KEEP (2700) s are deleted (switch off or on).
 #
-# A review whose pull request and exact head are in the index, younger than MERGER_PREFETCH_AGE (300) s, describes
-# the head from the stage (batch_heads.py files, as head_files does) and copies into its slot only the objects the
-# head adds over its parent (commit, changed trees, blobs; unpack-objects, no refs, no alternates), so git_merge.sh
-# finds the head commit and the file locally. Anything missing or not matching: today's path (its own fetch).
+# A review whose pull request and exact head have a stage younger than MERGER_PREFETCH_AGE (300) s describes the
+# head from the stage (batch_heads.py files, as head_files does) and reads the checked file from it (verdict_one.sh
+# blobprefetch). Nothing is copied into the slot: a slot must hold complete commits (its leader fetches from it), and
+# a stage has no blobs but one. git_merge.sh fetches the head itself when it needs it, as today (now bounded).
+# Anything missing or not matching: today's path.
 #
 # Trusted switch on main: .github/merger-wave-prefetch = "use" (anything else, or no file: off, at once, no restart).
-# Off by default; turn on for a measured hour.
+
+# 16 Dec: a read GitHub refused with gitmon fail-fast is noted for the dispatcher at once (tools/merger_backoff.sh
+# github_failfast_update pauses new admissions). The read's stderr goes to its own file, not the worker log, so the
+# end-of-worker log scan does not note it again.
+note_failfast() {  # $1 the read's stderr file
+  [[ -n ${OMA_FAILFAST_FILE:-} && -s $1 ]] && grep -qE 'gitmon refuses to schedule us|fail-fast:network' "$1" 2>/dev/null || return 0
+  date -u +%s >> "$OMA_FAILFAST_FILE" 2>/dev/null || :
+}
 
 prefetch_on() {
   local mode=""
@@ -31,46 +45,91 @@ PREFETCH_PID=${PREFETCH_PID:-}
 PREFETCH_NEXT=${PREFETCH_NEXT:-0}
 prefetch_maybe_start() {  # $1 now; the dispatcher calls it every pass
   local now=$1
-  prefetch_on || return 0
   if [[ -n $PREFETCH_PID ]] && kill -0 "$PREFETCH_PID" 2>/dev/null; then return 0; fi
   [[ -z $PREFETCH_PID ]] || wait "$PREFETCH_PID" 2>/dev/null || :
   PREFETCH_PID=""
   (( now >= PREFETCH_NEXT )) || return 0
+  if ! prefetch_on; then
+    # off: still delete old stages, every 10 minutes
+    [[ -d $ROOT/heads ]] || return 0
+    PREFETCH_NEXT=$(( now + 600 ))
+    ( prefetch_clean "$now" ) &
+    PREFETCH_PID=$!
+    return 0
+  fi
   PREFETCH_NEXT=$(( now + ${MERGER_PREFETCH_EVERY:-60} ))
+  # no new GitHub reads while the back-off holds admissions (tools/merger_backoff.sh)
+  (( now >= ${GH_BACKOFF_UNTIL:-0} && now >= ${GH_FF_UNTIL:-0} )) || return 0
   ( prefetch_pass "$now" >> "$ROOT/merger_out.txt" 2>&1 ) &
   PREFETCH_PID=$!
 }
 
-# "pr head" rows to prefetch: ordinary queued rows whose title ends "#<pr>", not given yet, not already indexed
-prefetch_wanted() {  # $1 how many
-  local id sha att url upd conc title mode pr
-  local -A have=() seen=()
+prefetch_stop() {  # restart and job end: a pass must not outlive its dispatcher
+  [[ -n $PREFETCH_PID ]] || return 0
+  pkill -TERM -P "$PREFETCH_PID" 2>/dev/null; kill -TERM "$PREFETCH_PID" 2>/dev/null
+  wait "$PREFETCH_PID" 2>/dev/null; PREFETCH_PID=""
+}
+
+prefetch_clean() {  # $1 now
+  local now=$1 keep=${MERGER_PREFETCH_KEEP:-2700} d
+  [[ -d $ROOT/heads ]] || return 0
+  for d in "$ROOT"/heads/s.*; do
+    [[ -d $d && ${d##*/s.} =~ ^([1-9][0-9]{9})\.[0-9]+\.[0-9]+$ ]] || continue
+    (( now - BASH_REMATCH[1] > keep )) && rm -rf -- "$d"
+  done
   if [[ -s $ROOT/heads/index.tsv ]]; then
-    while read -r pr sha _; do have[$pr.$sha]=1; done < "$ROOT/heads/index.tsv"
+    awk -v t=$(( now - keep )) '$4 >= t' "$ROOT/heads/index.tsv" > "$ROOT/heads/index.tmp" &&
+      mv -f "$ROOT/heads/index.tmp" "$ROOT/heads/index.tsv"
+  fi
+  if [[ -s $ROOT/heads/failed.tsv ]]; then
+    awk -v t=$(( now - ${MERGER_PREFETCH_RETRY:-600} )) '$3 >= t' "$ROOT/heads/failed.tsv" > "$ROOT/heads/failed.tmp" &&
+      mv -f "$ROOT/heads/failed.tmp" "$ROOT/heads/failed.tsv"
+  fi
+  return 0
+}
+
+# "pr head" rows to prefetch: the first ordinary queued rows whose title ends "#<pr>", not given yet, with no stage
+# that would still be fresh at the next pass (a review uses one only while younger than MERGER_PREFETCH_AGE) and no
+# recently failed chunk
+prefetch_wanted() {  # $1 how many, $2 now
+  local id sha att url upd conc title mode pr at stage
+  local -A skip=()
+  if [[ -s $ROOT/heads/index.tsv ]]; then
+    while read -r pr sha stage at; do
+      [[ $at =~ ^[0-9]+$ ]] && (( $2 - at < ${MERGER_PREFETCH_AGE:-300} - ${MERGER_PREFETCH_EVERY:-60} )) && skip[$pr.$sha]=1
+    done < "$ROOT/heads/index.tsv"
+  fi
+  if [[ -s $ROOT/heads/failed.tsv ]]; then
+    while read -r pr sha at; do skip[$pr.$sha]=1; done < "$ROOT/heads/failed.tsv"
   fi
   local n=0
   while IFS=$'\t' read -r id sha att url upd conc title mode; do
     [[ $sha =~ ^[0-9a-f]{40}$ && $title =~ \#([1-9][0-9]*)$ ]] || continue
     pr=${BASH_REMATCH[1]}
-    [[ -z ${have[$pr.$sha]:-} && -z ${seen[$pr.$sha]:-} && ! -e $ROOT/done/pr.$pr.$sha ]] || continue
-    seen[$pr.$sha]=1
+    [[ -z ${skip[$pr.$sha]:-} && ! -e $ROOT/done/pr.$pr.$sha ]] || continue
+    skip[$pr.$sha]=1
     printf '%s %s\n' "$pr" "$sha"
     (( ++n < $1 )) || break
-  done < <(head -n 2000 "$ROOT/queue.tsv" 2>/dev/null)
+  done < <(head -n 400 "$ROOT/queue.tsv" 2>/dev/null)
+}
+
+# exact refs, filtered by the server: "<sha>\t<ref>" lines (tests replace it)
+prefetch_ls_refs() {
+  ( cd "$ROOT" && timeout -k 2 20 python3 -I base/tools/verify_writer_head.py --group refs/heads/main "$@" )
 }
 
 prefetch_chunk() {  # $1 chunk number; stdin "pr head" rows. Prints one log line.
-  local k=$1 cfg stage t0 pr head ref adv n=0 m=0 b=0 rc=0 oid
-  local -a pairs=() refs=() wants=() blobs=() keep=()
+  local k=$1 cfg stage t0 pr head oid st path mode1 mode2 n=0 m=0 b=0 rc=0 pair row
+  local -a pairs=() refs=() wants=() blobs=() keep=() ready=() rows=()
   while read -r pr head; do pairs+=("$pr $head"); refs+=("refs/pull/$pr/head"); done
   (( ${#pairs[@]} )) || return 0
   n=${#pairs[@]}
   cfg=$(git -C "$ROOT/base" rev-parse --path-format=absolute --git-path config) || return 1
   t0=$(date +%s)
-  timeout -k 2 20 git -C "$ROOT/base" ls-remote --refs origin "${refs[@]}" > "$ROOT/heads/ls.$k" 2> "$ROOT/heads/ls.$k.err" || rc=$?
+  prefetch_ls_refs "${refs[@]}" > "$ROOT/heads/ls.$k" 2> "$ROOT/heads/ls.$k.err" || rc=$?
   if (( rc )); then
-    declare -F note_failfast >/dev/null && OMA_FAILFAST_FILE="$ROOT/gh-failfast.tsv" note_failfast "$ROOT/heads/ls.$k.err"
-    echo "$(date -u +%H:%M:%S) prefetch: chunk $k: ls-remote of $n heads failed (exit $rc, $(( $(date +%s) - t0 )) s)"
+    OMA_FAILFAST_FILE="$ROOT/gh-failfast.tsv" note_failfast "$ROOT/heads/ls.$k.err"
+    echo "$(date -u +%H:%M:%S) prefetch: chunk $k: ref read of $n heads failed (exit $rc, $(( $(date +%s) - t0 )) s)"
     rm -f "$ROOT/heads/ls.$k" "$ROOT/heads/ls.$k.err"; return 1
   fi
   for pair in "${pairs[@]}"; do
@@ -81,7 +140,7 @@ prefetch_chunk() {  # $1 chunk number; stdin "pr head" rows. Prints one log line
   rm -f "$ROOT/heads/ls.$k" "$ROOT/heads/ls.$k.err"
   m=${#keep[@]}
   (( m )) || { echo "$(date -u +%H:%M:%S) prefetch: chunk $k: 0 of $n heads still advertised"; return 0; }
-  stage="$ROOT/heads/s.$t0.$k"
+  stage="$ROOT/heads/s.$t0.$k.$BASHPID"   # a new name per pass: published stages are never rewritten
   rm -rf -- "$stage"
   git init -q --bare "$stage" &&
     git --git-dir="$stage" config include.path "$cfg" &&
@@ -90,65 +149,57 @@ prefetch_chunk() {  # $1 chunk number; stdin "pr head" rows. Prints one log line
     git --git-dir="$stage" config remote.origin.partialclonefilter blob:none || { rm -rf -- "$stage"; return 1; }
   rc=0
   timeout -k 5 "${MERGER_PREFETCH_FETCH_TIMEOUT:-120}" git --git-dir="$stage" fetch -q --no-tags --no-write-fetch-head \
-    --depth 2 --filter=blob:none origin "+refs/heads/main:refs/m" "${wants[@]}" 2> "$stage/fetch.err" || rc=$?
-  if (( rc )); then
-    declare -F note_failfast >/dev/null && OMA_FAILFAST_FILE="$ROOT/gh-failfast.tsv" note_failfast "$stage/fetch.err"
-    echo "$(date -u +%H:%M:%S) prefetch: chunk $k: fetch of $m heads failed (exit $rc, $(( $(date +%s) - t0 )) s)"
-    rm -rf -- "$stage"; return 1
-  fi
-  # the blobs each head adds or changes over its single parent (anything else stays on today's path)
-  local -a ready=()
+    --no-recurse-submodules --depth 2 --filter=blob:none origin "+refs/heads/main:refs/m" "${wants[@]}" \
+    2> "$stage/fetch.err" || rc=$?
+  (( rc == 0 )) || { prefetch_fetch_failed "fetch of $m heads"; return 1; }
+  # one added or changed regular .lean file over a single parent, else today's path for that head
   for pair in "${keep[@]}"; do
     pr=${pair%% *}; head=${pair#* }
     [[ $(git --no-lazy-fetch --git-dir="$stage" rev-parse --verify -q "refs/h/$pr") == "$head" ]] || continue
     [[ $(git --no-lazy-fetch --git-dir="$stage" rev-list --parents -n 1 "$head" 2>/dev/null | wc -w) == 2 ]] || continue
-    local these=()
-    while read -r _ _ _ oid st _; do
-      [[ $st == A || $st == M ]] && [[ $oid =~ ^[0-9a-f]{40}$ ]] && these+=("$oid")
-    done < <(git --no-lazy-fetch --git-dir="$stage" diff-tree -r --no-renames "$head^" "$head" 2>/dev/null | sed 's/^://' | tr '\t' ' ')
-    (( ${#these[@]} >= 1 && ${#these[@]} <= 4 )) || continue
-    blobs+=("${these[@]}"); ready+=("$pair")
+    mapfile -t rows < <(git --no-lazy-fetch --git-dir="$stage" diff-tree -r --no-renames "$head^" "$head" 2>/dev/null)
+    (( ${#rows[@]} == 1 )) || continue
+    row=${rows[0]#:}
+    read -r mode1 mode2 _ oid st <<< "${row%%$'\t'*}"; path=${row#*$'\t'}
+    [[ ( $st == A || $st == M ) && $mode2 == 100644 && $oid =~ ^[0-9a-f]{40}$ &&
+       $path =~ ^(proofs|reductions|statements)/[A-Za-z0-9_.\'-]+\.lean$ ]] || continue
+    blobs+=("$oid"); ready+=("$pair")
   done
   if (( ${#blobs[@]} )); then
     rc=0
     # the way git's own lazy fetch asks for missing blobs (a bare blob id as a refspec fails the connectivity check)
     printf '%s\n' "${blobs[@]}" | timeout -k 5 60 git -c fetch.negotiationAlgorithm=noop --git-dir="$stage" fetch -q origin \
       --no-tags --no-write-fetch-head --recurse-submodules=no --filter=blob:none --stdin 2> "$stage/fetch.err" || rc=$?
-    if (( rc )); then
-      declare -F note_failfast >/dev/null && OMA_FAILFAST_FILE="$ROOT/gh-failfast.tsv" note_failfast "$stage/fetch.err"
-      echo "$(date -u +%H:%M:%S) prefetch: chunk $k: blob fetch failed (exit $rc, $(( $(date +%s) - t0 )) s): $(tail -c 300 "$stage/fetch.err" | tr '\n' ' ')"
-      rm -rf -- "$stage"; return 1
-    fi
+    (( rc == 0 )) || { prefetch_fetch_failed "blob fetch"; return 1; }
   fi
-  local now; now=$(date +%s)
-  for pair in "${ready[@]}"; do
-    pr=${pair%% *}; head=${pair#* }
-    # publish only heads whose added/changed blobs are all here
-    git --no-lazy-fetch --git-dir="$stage" diff-tree -r --no-renames "$head^" "$head" 2>/dev/null | sed 's/^://' | tr '\t' ' ' |
-      while read -r _ _ _ oid st _; do [[ $st == A || $st == M ]] || continue; git --no-lazy-fetch --git-dir="$stage" cat-file -e "$oid" || exit 1; done ||
-      continue
-    printf '%s %s %s %s\n' "$pr" "$head" "$stage" "$now" >> "$ROOT/heads/index.tsv"
+  local now i; now=$(date +%s)
+  for (( i = 0; i < ${#ready[@]}; i++ )); do
+    git --no-lazy-fetch --git-dir="$stage" cat-file -e "${blobs[i]}" 2>/dev/null || continue
+    printf '%s %s %s\n' "${ready[i]}" "$stage" "$now" >> "$ROOT/heads/index.tsv"
     b=$(( b + 1 ))
   done
   echo "$(date -u +%H:%M:%S) prefetch: chunk $k: $n asked, $m advertised, $b ready in $(( now - t0 )) s"
 }
 
+prefetch_fetch_failed() {  # $1 what; uses prefetch_chunk's k, rc, t0, stage, keep: its rows wait MERGER_PREFETCH_RETRY
+  OMA_FAILFAST_FILE="$ROOT/gh-failfast.tsv" note_failfast "$stage/fetch.err"
+  echo "$(date -u +%H:%M:%S) prefetch: chunk $k: $1 failed (exit $rc, $(( $(date +%s) - t0 )) s)"
+  local p now; now=$(date +%s)
+  for p in "${keep[@]}"; do printf '%s %s\n' "$p" "$now"; done >> "$ROOT/heads/failed.tsv"
+  rm -rf -- "$stage"
+}
+
 prefetch_pass() {  # $1 now
-  local now=$1 k=0 keep=${MERGER_PREFETCH_KEEP:-2700} chunk=${MERGER_PREFETCH_CHUNK:-16} d
+  local now=$1 k=0 chunk=${MERGER_PREFETCH_CHUNK:-16} free i
   mkdir -p "$ROOT/heads" || return 1
-  # delete old stages and their index rows first (no review reads a stage older than MERGER_PREFETCH_AGE)
-  for d in "$ROOT"/heads/s.*; do
-    [[ -d $d && ${d##*/s.} =~ ^([1-9][0-9]{9})\.[0-9]+$ ]] || continue
-    (( now - BASH_REMATCH[1] > keep )) && rm -rf -- "$d"
-  done
-  if [[ -s $ROOT/heads/index.tsv ]]; then
-    awk -v t=$(( now - keep )) '$4 >= t' "$ROOT/heads/index.tsv" > "$ROOT/heads/index.tmp" &&
-      mv -f "$ROOT/heads/index.tmp" "$ROOT/heads/index.tsv"
-  fi
+  exec 9> "$ROOT/heads/.lock" && flock -n 9 || return 0   # one pass at a time, across dispatcher reloads
+  prefetch_clean "$now"
   prefetch_on || return 0
+  free=$(df -Pm "$ROOT" | awk 'NR == 2 {print $4}')
+  [[ $free =~ ^[0-9]+$ ]] && (( free >= ${MERGER_PREFETCH_MIN_FREE_MB:-4096} )) ||
+    { echo "$(date -u +%H:%M:%S) prefetch: skipped, ${free:-?} MB free"; return 0; }
   local -a rows=()
-  mapfile -t rows < <(prefetch_wanted "${MERGER_PREFETCH_ROWS:-48}")
-  local i
+  mapfile -t rows < <(prefetch_wanted "${MERGER_PREFETCH_ROWS:-48}" "$now")
   for (( i = 0; i < ${#rows[@]}; i += chunk )); do
     k=$(( k + 1 ))
     printf '%s\n' "${rows[@]:i:chunk}" | prefetch_chunk "$k" || :
@@ -156,25 +207,19 @@ prefetch_pass() {  # $1 now
   done
 }
 
-# Review side (verdict_one.sh head_files). Returns 0 with files.json and mergebase.txt written and the head's new
-# objects in the slot; 1 for today's path. Needs PR, HEAD_SHA, HEAD_GRAPH helpers (main_graph) from verdict_one.sh.
+# Review side (verdict_one.sh head_files). Returns 0 with files.json and mergebase.txt written and PREFETCH_STAGE set
+# (the checked file is read from it); 1 for today's path. Needs PR, HEAD_SHA and main_graph from verdict_one.sh.
 prefetched_head() {
-  local root=${GITHUB_WORKSPACE:-} pr stage at row main parent
+  local root=${GITHUB_WORKSPACE:-} pr stage at row main
   [[ $root == /* ]] && prefetch_on "$root" && [[ -s $root/heads/index.tsv ]] || return 1
   row=$(awk -v p="$PR" -v h="$HEAD_SHA" '$1 == p && $2 == h { r = $0 } END { if (r) print r }' "$root/heads/index.tsv") || return 1
   read -r pr _ stage at <<< "$row"
-  [[ $pr == "$PR" && -d $stage && $at =~ ^[1-9][0-9]{9}$ ]] || return 1
+  [[ $pr == "$PR" && $stage == "$root"/heads/s.* && -d $stage && $at =~ ^[1-9][0-9]{9}$ ]] || return 1
   (( $(date +%s) - at <= ${MERGER_PREFETCH_AGE:-300} )) || return 1
   main=$(git --no-lazy-fetch --git-dir="$stage" rev-parse --verify -q refs/m) &&
-    parent=$(git --no-lazy-fetch --git-dir="$stage" rev-parse --verify -q "$HEAD_SHA^") || return 1
+    [[ $(git --no-lazy-fetch --git-dir="$stage" rev-parse --verify -q "refs/h/$PR") == "$HEAD_SHA" ]] || return 1
   main_graph "$main" || return 1
   GIT_NO_LAZY_FETCH=1 python3 -I base/tools/batch_heads.py files "$stage" "$HEAD_GRAPH" "$main" "$PR" "$HEAD_SHA" \
     > head-files.json || return 1
-  # only what the head adds over its parent: the commit, its changed trees and blobs (all fetched into the stage)
-  git --no-lazy-fetch --git-dir="$stage" rev-list --objects --no-object-names "$HEAD_SHA" "^$parent" > prefetch.objs &&
-    git --no-lazy-fetch --git-dir="$stage" pack-objects -q --stdout < prefetch.objs > prefetch.pack &&
-    git -C base unpack-objects -q < prefetch.pack &&
-    git --no-lazy-fetch -C base cat-file -e "$HEAD_SHA^{commit}" || { rm -f prefetch.objs prefetch.pack; return 1; }
-  rm -f prefetch.objs prefetch.pack
-  mv head-files.json files.json && echo "$main" > mergebase.txt
+  mv head-files.json files.json && echo "$main" > mergebase.txt && PREFETCH_STAGE=$stage
 }
