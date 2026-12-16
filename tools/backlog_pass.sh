@@ -8,6 +8,11 @@ set -uo pipefail
 # tools/merger.v2 existed must not report twice, so it does nothing here.
 if [ -e base/tools/merger.v2 ] && [ -z "${MERGER_V2:-}" ]; then exit 0; fi
 if [ -e base/tools/merger.v3 ] && [ -z "${MERGER_V3:-}" ]; then exit 0; fi   # the v3 merger has taken over
+# PB3: under .github/merger-publisher use the sole publisher (tools/writer_publish.py) is the only writer to main. This
+# pass merges through the API, so it does nothing then; the labelled pull requests wait for the switch to go off.
+if [[ -r base/tools/merger_spacing.sh ]] && ( source base/tools/merger_spacing.sh && merger_publisher_use ); then
+  echo "backlog pass skipped: the sole publisher owns main (.github/merger-publisher use)"; exit 0
+fi
 LANES=${LANES:-3}
 # flagged statements (content/open_review.json "flagged" on main, no proof on main yet): their proofs are left open
 source "$(dirname "${BASH_SOURCE[0]}")/flagged_hold.sh" || exit 1

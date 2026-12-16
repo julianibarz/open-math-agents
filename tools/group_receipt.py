@@ -78,6 +78,29 @@ def write_receipt(repo, main, tip, members, previous):
     return git(repo, *IDENTITY, 'commit-tree', tree, *parents, '-m', 'Merger writer receipt').decode('ascii').strip()
 
 
+LANES = ('batch', 'site')
+
+
+def write_lane_receipt(repo, base, tip, lanes, previous):
+    """Journal the sole publisher's [batch]/[site] commits (PB4), after any PR receipts of the same push. Version 2:
+    [[lane, ref_key, head, commit], ...]. read_receipt gives no PR credit request for it: lanes credit themselves."""
+    if (not OID.fullmatch(base) or not OID.fullmatch(tip) or base == tip or not 1 <= len(lanes) <= 10000
+            or any(lane not in LANES or not OID.fullmatch(head) or not OID.fullmatch(sha)
+                   for lane, _, head, sha in lanes) or lanes[-1][3] != tip):
+        raise ValueError('invalid lane receipt')
+    body = json.dumps(dict(version=2, base=base, tip=tip, lanes=lanes), separators=(',', ':'))
+    blob = git(repo, 'hash-object', '-w', '--stdin', data=body.encode('utf-8')).strip()
+    tree = git(repo, 'mktree', data=b'100644 blob ' + blob + b'\tgroup.json\n').decode('ascii').strip()
+    parents = ['-p', previous] if previous is not None else []
+    # The message names every landing commit ("Landed: <commit>", one per commit): the lanes' credit sweeps read it
+    # from the commits alone (no blob, so a blob-less clone reads it without a fetch per receipt) as the durable
+    # record that a [batch]/[site] commit on main is the publisher's, whatever .github/publisher-lanes says now.
+    landed = list(dict.fromkeys(sha for _, _, _, sha in lanes))
+    message = 'Merger lane receipt\n\n' + ''.join(f'Landed: {sha}\n' for sha in landed)
+    return git(repo, *IDENTITY, 'commit-tree', tree, *parents, '-F', '-', data=message.encode('ascii')
+               ).decode('ascii').strip()
+
+
 def prepare_chain(repo, spool, results, main, tip, previous):
     """Prepare compatible receipt segments for one atomic publication."""
     members = group_members(spool, results)
@@ -94,6 +117,8 @@ def prepare_chain(repo, spool, results, main, tip, previous):
 
 def read_receipt(repo, commit):
     group = json.loads(git(repo, 'show', commit + ':group.json'))
+    if group['version'] == 2 and OID.fullmatch(group['base']) and OID.fullmatch(group['tip']):
+        return []  # [batch]/[site] landings of the sole publisher: their lanes credit them.
     if group['version'] != 1 or not OID.fullmatch(group['base']) or not OID.fullmatch(group['tip']):
         raise ValueError('unknown or invalid group receipt')
     members = group['members']
