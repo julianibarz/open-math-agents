@@ -100,6 +100,39 @@ class AdmissionTest(Fixture):
         with self.assertRaisesRegex(ValueError, 'differs from the head'):
             self.request()
 
+    def test_api_evidence_stands_for_a_head_not_fetched(self):
+        # Review of ef24b96, item 2: git reads paused (or the head fetch failed), the review read its file through
+        # GitHub's API pinned to the head, verified against the blob id GitHub named (tools/verdict_one.sh api-evidence).
+        # Accepted only when the linted bytes hash to that blob, the object is here, and it names this head and path
+        unfetched = 'f' * 40
+        blob = self.git('rev-parse', f'{self.head}:{self.path}')
+        self.row.write_text(self.queue_row.replace(self.head, unfetched) + '\n')
+        evidence = self.work / 'api-evidence'
+        request = lambda: checked_request(self.work, self.row, '19', unfetched, self.path, 'new', self.lint)
+        with self.assertRaises(subprocess.CalledProcessError):   # no evidence, no head: nothing to name the blob
+            request()
+        evidence.write_text(f'{unfetched}\t{self.path}\t{blob}\n')
+        made = request()
+        self.assertEqual((made['head'], made['blob'], made['path']), (unfetched, blob, self.path))
+        for wrong in (f'{self.head}\t{self.path}\t{blob}\n', f'{unfetched}\tproofs/other.lean\t{blob}\n',
+                      f'{unfetched}\t{self.path}\t{blob}\textra\n', f'{unfetched}\t{self.path}\tnot-an-oid\n'):
+            evidence.write_text(wrong)
+            with self.assertRaisesRegex(ValueError, 'API evidence'):
+                request()
+        # bytes that do not hash to the blob, or a blob object this checkout does not have
+        evidence.write_text(f'{unfetched}\t{self.path}\t{blob}\n')
+        self.proof.write_text('-- different content\n')
+        with self.assertRaisesRegex(ValueError, 'differs from the head'):
+            request()
+        self.proof.write_text('-- original checked submission\n')
+        evidence.write_text(f'{unfetched}\t{self.path}\t{"e" * 40}\n')
+        with self.assertRaises((ValueError, subprocess.CalledProcessError)):
+            request()
+        # once the head is here its own tree decides, whatever the evidence says
+        self.row.write_text(self.queue_row + '\n')
+        evidence.write_text(f'{self.head}\t{self.path}\t{"e" * 40}\n')
+        self.assertEqual(self.request()['blob'], blob)
+
     def test_rejected_or_missing_evidence(self):
         (self.artifact / 'verdict.json').write_text('{"verdict":"rejected"}\n')
         with self.assertRaisesRegex(ValueError, 'acceptance or trusted lint'):

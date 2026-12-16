@@ -62,6 +62,26 @@ def git(repo, *args):
     return subprocess.check_output(['git', '-C', repo, *args], text=True, timeout=8).rstrip('\n')
 
 
+def api_evidence(work, repo, head, path):
+    """The (head, path, blob) a review verified through GitHub's API when it has no head commit (git reads paused, or
+    its head fetch failed): the checked file was read pinned to this head and its bytes hash to the blob id GitHub named
+    there (tools/gh_get.sh gh_checked_file, tools/review_patch.py); tools/verdict_one.sh writes api-evidence. None while
+    the head commit is here (its tree decides, as before) or there is no such evidence. The caller still requires the
+    object and the linted file's bytes to be that blob."""
+    try:
+        text = (work / 'api-evidence').read_text(encoding='utf-8')
+    except FileNotFoundError:
+        return None
+    # (never a lazy fetch of a missing head: that is the read this evidence replaces)
+    if subprocess.run(['git', '-C', repo, 'cat-file', '-e', f'{head}^{{commit}}'], capture_output=True,
+                      env=dict(os.environ, GIT_NO_LAZY_FETCH='1'), timeout=8).returncode == 0:
+        return None
+    fields = text.removesuffix('\n').split('\t')
+    if len(fields) != 3 or fields[:2] != [head, path] or not OID.fullmatch(fields[2]) or '\n' in fields[2]:
+        raise ValueError('the API evidence does not name the checked submission')
+    return fields[2]
+
+
 def checked_request(work, row_file, pr, head, path, mode, lint_file):
     repo = work / 'base'
     row = row_file.read_text(encoding='utf-8').removesuffix('\n')
@@ -85,8 +105,11 @@ def checked_request(work, row_file, pr, head, path, mode, lint_file):
             or git(repo, 'ls-files', '--others', '--exclude-standard', '--', *lint_inputs,
                    f':(exclude,literal){path}')):
         raise ValueError('the lint inputs differ from the identified base')
-    # The exact content lint read must also be the blob addressed by the reviewed head.
-    blob = git(repo, 'rev-parse', '--verify', f'{head}:{path}')
+    # The exact content lint read must also be the blob addressed by the reviewed head: read from the head when this
+    # checkout has it, else the (head, path, blob) the review verified through GitHub's API (api_evidence).
+    blob = api_evidence(work, repo, head, path)
+    if blob is None:
+        blob = git(repo, 'rev-parse', '--verify', f'{head}:{path}')
     if (not OID.fullmatch(blob) or git(repo, 'cat-file', '-t', blob) != 'blob'
             or git(repo, 'hash-object', '--no-filters', '--', path) != blob):
         raise ValueError('the linted file differs from the head blob')

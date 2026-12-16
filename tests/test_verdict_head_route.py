@@ -136,7 +136,7 @@ class HeadRouteTest(unittest.TestCase):
         base = slot / "base"
         (base / "data").mkdir(exist_ok=True)
         (base / "data/catalog.json").write_text('{"problems": []}')
-        (base / "tools").mkdir()
+        (base / "tools").mkdir(exist_ok=True)
         shutil.copy(REPO / "tools/batch_heads.py", base / "tools")
         if fail_diff:
             (base / "tools/batch_heads.py").write_text("raise SystemExit(1)\n")
@@ -821,6 +821,69 @@ class HeadRouteTest(unittest.TestCase):
         self.assertEqual(out["calls"], today["calls"])
         rec["files"][0]["status"] = "modified"
         self.assertIn("intakediffer=", self.verdict(head, "accepted", True, intake="shadow", record=rec)["out"])
+
+    # --- before switch-on (review of ef24b96), item 2: an accepted review while git reads are paused ---------------
+    # (.github/merger-git-reads auto: three failed git reads in 5 minutes and this review not the probe) reads its pull
+    # request through the API and never fetches the head. Under the sole publisher its offer named the blob from the
+    # head's tree (tools/writer_admission.py inspect), so it failed and the review came back every 120 s until the reads
+    # recovered. The (head, path, blob) the API read verified (api-evidence) now stands for the head commit.
+    ADMISSION = """import json, os, sys
+real = %r
+if sys.argv[1] == 'inspect':
+    os.execv(sys.executable, [sys.executable, '-I', real, *sys.argv[1:]])
+with open(os.environ['OFFER_LOG'], 'a') as log:
+    log.write(json.dumps({'args': sys.argv[1:], 'request': json.load(open(sys.argv[6]))}) + '\\n')
+print('acknowledged')
+"""
+    RELINT = ('import json\nprint(json.dumps({"ok": True, "errors": [], "file": "proofs/New.lean", "polarity": "proof", '
+              '"type": "proof", "kind": "closed"}))\n')
+
+    def paused_offer(self, head, paused=True, rc=0):
+        tool = self.root / "admission.py"
+        tool.write_text(self.ADMISSION % str(REPO / "tools/writer_admission.py"))
+        row = self.root / "rows" / "50.1"
+        row.parent.mkdir(exist_ok=True)
+        row.write_text(f"50\t{head}\t1\turl\ttime\tsuccess\tcheck-proof #7\n")
+        log = self.root / "offers.jsonl"
+        log.write_text("")
+        reads = self.root / "git-reads.tsv"
+        now = int(time.time())
+        reads.write_text("".join(f"{now} F\n" for _ in range(3)) if paused else "")
+        Path(str(reads) + ".probe").touch()   # (another review probed less than 90 s ago: this one is not the probe)
+        env = {"OMA_ORDER_ROW": str(row), "PUBLISHER_ADMISSION_TOOL": str(tool), "RELINT": str(self.root / "relint.json"),
+               "OFFER_LOG": str(log), "OMA_GITREAD_FILE": str(reads)}
+        control = {"base/.github/merger-publisher": f"use {now + 3600}\n", "base/tools/merge_by_git": "",
+                   "base/.github/merger-git-reads": "auto\n"}
+        out = self.verdict(head, "accepted", True, lint=self.RELINT, extra_env=env, ws_files=control,
+                           tools=("merger_spacing.sh",), rc=rc)
+        offers = [json.loads(line) for line in log.read_text().splitlines()]
+        evidence = self.root / "ws-on/work_1/api-evidence"
+        return out, offers, evidence.read_text() if evidence.exists() else None
+
+    def test_paused_git_reads_offer_on_the_api_evidence_without_the_head_commit(self):
+        for path, text in (("tools/.keep", ""), ("content/proposals/.keep", ""), ("data/catalog.json", '{"problems": []}')):
+            self.write(path, text)
+        main = self.commit("publisher inputs")
+        head = self.pull({"proofs/New.lean": SHORT}, parent=main)
+        blob = self.git("rev-parse", f"{head}:proofs/New.lean")
+        out, offers, evidence = self.paused_offer(head)
+        self.assertIn("gitreadskip=", out["out"])                    # paused: no head fetch, no merge ref
+        self.assertNotIn("refs/pull/7", out["transport"])
+        self.assertIn("blobready=", out["out"])                      # the file read through the API, pinned to the head
+        self.assertIn("apievidence=", out["out"])
+        self.assertEqual(evidence, f"{head}\tproofs/New.lean\t{blob}\n")
+        self.assertIn("publisher offer: acknowledged", out["out"])
+        self.assertEqual(len(offers), 1)
+        self.assertEqual(offers[0]["args"][:4], ["offer-lane", "pr", "7", head])
+        request = offers[0]["request"]
+        self.assertEqual(request["files"], [{"path": "proofs/New.lean", "blob": blob, "mode": "new"}])
+        self.assertEqual(request["parents"], [head])
+        # reads not paused: the head fetched as today, its own tree names the blob, no evidence written
+        out, today, evidence = self.paused_offer(head, paused=False)
+        self.assertNotIn("apievidence=", out["out"])
+        self.assertEqual(out["transport"].count("refs/pull/7/head"), 1)
+        self.assertIsNone(evidence)
+        self.assertEqual(today, offers)
 
     def test_intake_switch_off_is_today(self):
         head = self.pull({"proofs/New.lean": SHORT})
