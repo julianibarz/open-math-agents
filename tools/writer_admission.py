@@ -183,7 +183,7 @@ def persistent():
             _session = None
 
 
-def store(query):
+def store(query, timeout=8):
     global _session
     if _persistent:
         if not query.rstrip().endswith(';'):
@@ -192,13 +192,13 @@ def store(query):
             if _session is None or _session.process.poll() is not None:
                 _session = Session()
             try:
-                return _session.run(query)
+                return _session.run(query, timeout)
             except RuntimeError:
                 _session = None
                 raise
     result = subprocess.run(['psql', '-XAtq', '-v', 'ON_ERROR_STOP=1'],
                             input=query + '\n', env=database_environment(),
-                            capture_output=True, text=True, timeout=8)
+                            capture_output=True, text=True, timeout=timeout)
     if result.returncode:
         raise RuntimeError('durable acknowledgement could not be confirmed')
     return result.stdout.strip()
@@ -296,6 +296,32 @@ def offer_site(item, shadow=False, limit=None):
     if status not in OFFER_STATES + (('shadow',) if shadow else ()):
         raise RuntimeError('invalid durable acknowledgement')
     return status
+
+
+BULK_SETS = 200  # [site] sets per offer_site_bulk transaction
+
+
+def offer_site_bulk(items, shadow=False, limit=None):
+    """C1d: many [site] lane requests (claim sets) offered in ONE transaction and one round trip: one 035 offer_site()
+    call per set, in the given order, between BEGIN and COMMIT. Each set stays all-or-nothing on its own (offer_site's
+    own block: a set answered closed or full takes none of its rows, and the sets after it are still offered); the
+    answers come back in order, one per set. A lost reply, an SQL error or a timeout confirms nothing (the transaction
+    is rolled back, or committed whole: an offer is idempotent, so the caller offers the same sets again)."""
+    if limit is not None and (type(limit) is not int or not 1 <= limit <= 1000000):
+        raise ValueError('invalid pending limit')
+    if not items or len(items) > BULK_SETS or any(item.get('lane') != 'site' for item in items):
+        raise ValueError(f'a bulk offer is 1 to {BULK_SETS} [site] sets')
+    calls = []
+    for item in items:
+        wire = literal(json.dumps(site_rows(item), separators=(',', ':')))
+        calls.append(f"SELECT merger_handoff.offer_site({literal(item['ref_key'])}, {literal(item['head'])}, "
+                     f"{wire}::jsonb, {'NULL' if limit is None else limit}, {'true' if shadow else 'false'});")
+    rows = sum(len(item['files']) for item in items)
+    answers = store('SET synchronous_commit = on;\nBEGIN;\n' + '\n'.join(calls) + '\nCOMMIT;',
+                    timeout=8 + rows // 100).splitlines()
+    if len(answers) != len(items) or any(a not in OFFER_STATES + (('shadow',) if shadow else ()) for a in answers):
+        raise RuntimeError('invalid durable acknowledgement')
+    return answers
 
 
 def filing_time(text):
@@ -651,6 +677,20 @@ def main(args):
         request = json.loads(Path(request_file).read_text(encoding='utf-8'))
         item = lane_request(lane, ref_key, head, filing_at, request)
         print(offer(item, shadow=shadow))
+        return
+    if action == 'offer-site-bulk':
+        # stdin: one "<claim>\t<set key>\t<filing_at>\t<request file>" per [site] set; out: "<claim> <answer>" each.
+        shadow = arguments == ['--shadow']
+        if arguments and not shadow:
+            raise ValueError('invalid admission command')
+        items = []
+        for line in sys.stdin.read().splitlines():
+            if line.strip():
+                claim, key, filing_at, request_file = line.split('\t')
+                request = json.loads(Path(request_file).read_text(encoding='utf-8'))
+                items.append(lane_request('site', claim, key, filing_at, request))
+        for item, answer in zip(items, offer_site_bulk(items, shadow=shadow), strict=True):
+            print(item['ref_key'], answer)
         return
     if action == 'settle':
         lane, ref_key, head = arguments
