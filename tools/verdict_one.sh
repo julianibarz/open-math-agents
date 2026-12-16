@@ -467,27 +467,27 @@ note_failfast() {  # $1 the read's stderr file
 # review per 90 s still tries Git (the probe), and pull requests whose number ends in 0 always do (comparison group).
 # Switch: .github/merger-git-reads 'auto' (absent or anything else: always read through Git, as before).
 git_read_note() {  # $1 F or S, $2 the read's stderr (a missing ref is GitHub's answer, not a refused read)
-  [[ -n ${OMA_GITREAD_FILE:-} ]] || return 0
+  [[ -n ${OMA_GITREAD_FILE:-} && ${GIT_READ_ROLE:-} != control ]] || return 0   # only probes speak for a pause
   [[ $1 != F || -z ${2:-} ]] || ! grep -qiE "couldn't find remote ref|not our ref" "$2" 2>/dev/null || return 0
   printf '%s %s\n' "$(date -u +%s)" "$1" >> "$OMA_GITREAD_FILE" 2>/dev/null || :
 }
 git_reads_paused() {
-  local f=${OMA_GITREAD_FILE:-} ctl="" now t k fails=0 last_f=0 last_s=0 probe
+  local f=${OMA_GITREAD_FILE:-} ctl="" now t k fails=0 probe
   [[ -n $f && -r $f && ${PR:-} =~ ^[1-9][0-9]*$ ]] || return 1
   { read -r ctl < "${GITHUB_WORKSPACE:-}/base/.github/merger-git-reads"; } 2>/dev/null || :
   [[ ${ctl,,} == auto ]] || return 1
   now=$(date -u +%s)
   local -a rows=()
   mapfile -t rows < <(tail -n 400 "$f" 2>/dev/null)
-  for t in "${rows[@]}"; do   # the last success first: only failures after it count
-    [[ ${t#* } == S && ${t%% *} =~ ^[1-9][0-9]{9}$ ]] && (( ${t%% *} > last_s )) && last_s=${t%% *}
-  done
-  for t in "${rows[@]}"; do
+  for t in "${rows[@]}"; do   # in file order: a success clears the failures before it
     k=${t#* }; t=${t%% *}
-    [[ $k == F && $t =~ ^[1-9][0-9]{9}$ ]] && (( t > now - 300 && t > last_s )) && fails=$(( fails + 1 ))
+    [[ $t =~ ^[1-9][0-9]{9}$ ]] || continue
+    if [[ $k == S ]]; then fails=0
+    elif [[ $k == F ]] && (( t > now - 300 )); then fails=$(( fails + 1 )); fi
   done
   (( fails >= 3 )) || return 1
-  if [[ $PR == *0 ]]; then   # comparison group: always Git (its outcomes count like the others')
+  if [[ $PR == *0 ]]; then   # comparison group: always Git; while paused its outcomes are not logged
+    GIT_READ_ROLE=control
     if declare -F tick >/dev/null; then tick gitreadcontrol; fi
     return 1
   fi
@@ -563,7 +563,7 @@ elif [[ -n ${GITHUB_WORKSPACE:-} && -r "$GITHUB_WORKSPACE/base/.github/merger-re
 # failures, 9 Dec), every later review waits for this one (tools/merger_turn.py).
 elif (( ! GIT_READS_PAUSED )) &&
    { timeout -k 5 "${MERGE_REF_FETCH_TIMEOUT:-60}" git -C base fetch -q --no-tags --depth 2 origin "refs/pull/$PR/merge" 2> merge_ref.err ||
-     { git_read_note F merge_ref.err; false; }; } &&
+     { note_failfast merge_ref.err; git_read_note F merge_ref.err; false; }; } &&
    { git_read_note S; [ "$(git -C base rev-parse FETCH_HEAD^2 2>/dev/null)" = "$HEAD_SHA" ]; }; then
   git -C base diff --name-status FETCH_HEAD^1 FETCH_HEAD > names.txt
   python3 -I -c '
@@ -579,9 +579,27 @@ else
     type == "array" and all(.[]; type == "object" and
     (.filename | type == "string") and (.status | type == "string"))'
 fi
-tick refs; REST_FILES=$REST_FILES GIT_READS_PAUSED=$GIT_READS_PAUSED python3 -I - <<'PY' > decision.txt
+tick refs; REST_FILES=$REST_FILES HEAD_SHA=$HEAD_SHA python3 -I - <<'PY' > decision.txt
 import json, re
 files = json.load(open("files.json")); v = json.load(open("artifact/verdict.json"))
+import os as _os
+if _os.environ.get("REST_FILES") == "1" and not all(str(f.get("contents_url", "")).endswith("?ref=" + _os.environ.get("HEAD_SHA", "-"))
+                                                    for f in files):
+    # a REST list of another head than the one checked decides nothing
+    print("noverdict"); print(""); print(""); print("proof"); print("file list read through the REST API for another head"); print("new")
+    raise SystemExit(0)
+if _os.environ.get("REST_FILES") == "1" and len(files) > 1:
+    # files of the pull request already on main as they are here (landed by an earlier merge) are not its change
+    import subprocess as _sp
+    def _landed(f):
+        if f.get("status") not in ("added", "modified") or not isinstance(f.get("sha"), str):
+            return False
+        r = _sp.run(["git", "-C", "base", "rev-parse", "-q", "--verify", "HEAD:" + f["filename"]],
+                    capture_output=True, text=True, env=dict(_os.environ, GIT_NO_LAZY_FETCH="1"))
+        return r.returncode == 0 and r.stdout.strip() == f["sha"]
+    kept = [f for f in files if not _landed(f)]
+    if kept:
+        files = kept
 cat = {p["id"]: p for p in json.load(open("base/data/catalog.json"))["problems"]}
 verdict, reason = v.get("verdict", "fault"), v.get("reason", "")
 st = files[0]["status"] if len(files) == 1 else ""
@@ -591,10 +609,11 @@ pid = m.group(2) if m else None
 if not m or v.get("problem") not in (None, pid):
     verdict, reason = "rejected", "a pull request must add exactly one file proofs/<id>.lean, reductions/<id>.R<n>.lean or statements/<id>.lean"
     # 16 Dec: the REST list compares with the pull request's merge base, not live main (a file already landed from it
-    # still shows). Taken because Git reads were paused, it decides nothing: no verdict now, read again later.
+    # still shows), so it never rejects for the file count: no verdict now, read again later (the row's retry back-off
+    # applies, tools/merger_turn.py .restwait)
     import os
-    if os.environ.get("REST_FILES") == "1" and os.environ.get("GIT_READS_PAUSED") == "1":
-        verdict, reason = "noverdict", "file list read through the API while Git reads were paused"
+    if os.environ.get("REST_FILES") == "1":
+        verdict, reason = "noverdict", "file list read through the REST API (merge base, not main)"
 print(verdict); print(path); print(v.get("kind", "")); print(v.get("polarity", "proof")); print(reason.replace("\n", " ")[:900]); print("replace" if st == "modified" else "new")
 PY
 mapfile -t D < decision.txt

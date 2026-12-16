@@ -79,6 +79,45 @@ TICKS=""; ( export GITHUB_WORKSPACE=$WS OMA_GITREAD_FILE=$F PR=130; tick() { ech
 grep -qx gitreadcontrol "$T/ticks" && ok "comparison review ticked" || bad "no control tick"
 echo off > "$WS/base/.github/merger-git-reads"; [[ $(paused) == no ]] && ok "switch off: Git as before" || bad "switch off"
 rm -f "$WS/base/.github/merger-git-reads"; [[ $(paused) == no ]] && ok "switch absent: Git as before" || bad "switch absent"
+echo auto > "$WS/base/.github/merger-git-reads"; printf '%s S\n%s F\n%s F\n%s F\n' $now $now $now $now > "$F"; touch "$F.probe"
+[[ $(paused) == yes ]] && ok "failures after a success in the same second count (file order)" || bad "same-second order"
+( export OMA_GITREAD_FILE=$F GIT_READ_ROLE=control; git_read_note S )
+[[ $(paused) == yes ]] && ok "a comparison review's success does not end the pause" || bad "control success ended pause"
+# --- the decision: a REST file list never rejects for the file count; landed files dropped
+D=$T/dec; mkdir -p "$D/artifact" "$D/base/data" "$D/base/proofs"
+git -C "$D/base" init -q; echo old > "$D/base/proofs/B.lean"; echo '{"problems":[{"id":"A"},{"id":"B"}]}' > "$D/base/data/catalog.json"
+git -C "$D/base" add -A; git -C "$D/base" -c user.name=t -c user.email=t@t commit -qm m
+BSHA=$(git -C "$D/base" rev-parse HEAD:proofs/B.lean)
+echo '{"verdict":"accepted","problem":"A"}' > "$D/artifact/verdict.json"
+sed -n "/^tick refs; REST_FILES=/,/^PY$/p" tools/verdict_one.sh | sed '1d;$d' > "$T/decide.py"
+HS=$(printf 'f%.0s' {1..40})
+row() { printf '{"filename":"%s","status":"added","sha":"%s","contents_url":"https://api.github.com/x?ref=%s"}' "$1" "$2" "${3:-$HS}"; }
+decide() { ( cd "$D"; REST_FILES=$1 HEAD_SHA=$HS python3 -I "$T/decide.py" | head -1 ); }
+echo "[$(row proofs/A.lean 1111111111111111111111111111111111111111),$(row proofs/B.lean "$BSHA")]" > "$D/files.json"
+[[ $(decide 1) == accepted ]] && ok "REST: a file already on main is not part of the change" || bad "landed file: $(decide 1)"
+echo "[$(row proofs/A.lean 1111111111111111111111111111111111111111),$(row proofs/C.lean 2222222222222222222222222222222222222222)]" > "$D/files.json"
+[[ $(decide 1) == noverdict ]] && ok "REST: two new files -> no verdict, retried" || bad "rest two files: $(decide 1)"
+[[ $(decide 0) == rejected ]] && ok "Git list: two new files -> rejected as before" || bad "git two files: $(decide 0)"
+echo "[$(row proofs/A.lean 1111111111111111111111111111111111111111 $(printf 'e%.0s' {1..40}))]" > "$D/files.json"
+[[ $(decide 1) == noverdict ]] && ok "REST list of another head: no verdict" || bad "other head: $(decide 1)"
+# --- merger_turn: a REST no-verdict row waits, batch rows included
+python3 -I - "$T" <<'PY' || fail=1
+import os, sys, time, pathlib
+sys.path.insert(0, "tools")
+import merger_turn as mt
+d = pathlib.Path(sys.argv[1]) / "rows"; (d / ".restwait").mkdir(parents=True); (d / "r1").write_text("x")
+(d / ".restwait" / "r1").touch()
+row = b"\t".join([b"a"] * 7 + [b"batch"])
+now = time.time()
+ok1 = mt.backoff_ready(d.parent, d, "r1", row, now) is False
+ok2 = mt.backoff_ready(d.parent, d, "r1", row, now + 700) is True
+(d / ".restwait" / "gone").touch(); mt.prune_failures(d)
+ok3 = not (d / ".restwait" / "gone").exists() and (d / ".restwait" / "r1").exists()
+for n, c in [("REST no-verdict batch row waits 600 s", ok1), ("then ready", ok2), ("marker of a gone row pruned", ok3)]:
+    print(("ok: " if c else "FAIL: ") + n)
+sys.exit(0 if ok1 and ok2 and ok3 else 1)
+PY
+grep -q "if grep -q 'file list read through the REST API' \"\$2\"" tools/merger_loop.sh && ok "loop marks REST no-verdict rows" || bad "restwait wiring"
 # --- wiring
 grep -q 'if (( ${GIT_READS_PAUSED:-0} )); then' tools/verdict_one.sh && grep -q 'elif (( ! GIT_READS_PAUSED )) &&' tools/verdict_one.sh &&
   grep -q 'git_reads_paused && GIT_READS_PAUSED=1' tools/verdict_one.sh && ok "verdict_one: both fetches skipped while paused" || bad "verdict wiring"
@@ -86,7 +125,7 @@ grep -q -- '--api-refs "refs/pull/$PR/head"' tools/git_merge.sh && grep -q -- '-
   grep -q 'timeout -k 5 "${GM_HEAD_FETCH_TIMEOUT:-60}" $G fetch -q --no-tags --depth 1 origin "refs/pull/$PR/head"' tools/git_merge.sh &&
   grep -q 'if (( live_api )); then' tools/git_merge.sh &&
   ok "git_merge: API head check, API live refs fallback (group put back when Git then fails), bounded head fetch" || bad "git_merge wiring"
-grep -q 'if os.environ.get("REST_FILES") == "1" and os.environ.get("GIT_READS_PAUSED") == "1":' tools/verdict_one.sh &&
+grep -q 'if os.environ.get("REST_FILES") == "1":' tools/verdict_one.sh &&
   grep -q 'if \[\[ $VERDICT == noverdict \]\]; then' tools/verdict_one.sh &&
   ok "REST list while paused never rejects for the file count" || bad "rest guard wiring"
 grep -q -- '--api-refs refs/heads/main' tools/merger_loop.sh && grep -q 'OMA_GITREAD_FILE="$ROOT/git-reads.tsv"' tools/merger_loop.sh &&

@@ -356,6 +356,10 @@ note_review_failure() {  # $1 row key, $2 worker log
   if grep -qE ' orderstop=|waiting for an older checked writer|durable group publication not confirmed|writer cooldown' "$2" 2>/dev/null; then
     return 0
   fi
+  # a REST file list decided nothing (verdict_one.sh): the row waits MERGER_REST_WAIT, batch rows too (merger_turn.py)
+  if grep -q 'file list read through the REST API' "$2" 2>/dev/null; then
+    mkdir -p "$rows/.restwait" && : > "$rows/.restwait/$1" || :
+  fi
   f=$rows/.fails/$1
   read -r n at 2>/dev/null < "$f" || n=0
   [[ $n =~ ^[0-9]{1,6}$ ]] || n=0
