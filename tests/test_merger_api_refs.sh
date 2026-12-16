@@ -93,8 +93,16 @@ sed -n "/^tick refs; REST_FILES=/,/^PY$/p" tools/verdict_one.sh | sed '1d;$d' > 
 HS=$(printf 'f%.0s' {1..40})
 row() { printf '{"filename":"%s","status":"added","sha":"%s","contents_url":"https://api.github.com/x?ref=%s"}' "$1" "$2" "${3:-$HS}"; }
 decide() { ( cd "$D"; REST_FILES=$1 HEAD_SHA=$HS python3 -I "$T/decide.py" | head -1 ); }
+echo "[$(row proofs/A.lean 1111111111111111111111111111111111111111)]" > "$D/files.json"
+[[ $(decide 1) == accepted ]] && ok "REST: one file of this head decides as before" || bad "rest one file: $(decide 1)"
+echo "[$(row proofs/B.lean 1111111111111111111111111111111111111111)]" > "$D/files.json"
+[[ $(decide 1) == rejected ]] && ok "REST: one file of another problem is still rejected" || bad "rest wrong file: $(decide 1)"
 echo "[$(row proofs/A.lean 1111111111111111111111111111111111111111),$(row proofs/B.lean "$BSHA")]" > "$D/files.json"
-[[ $(decide 1) == accepted ]] && ok "REST: a file already on main is not part of the change" || bad "landed file: $(decide 1)"
+[[ $(decide 1) == noverdict ]] && ok "REST: a file already landed still shows -> no verdict (never accepted for the other file)" || bad "landed file: $(decide 1)"
+[[ $( cd "$D"; REST_FILES=1 HEAD_SHA=$HS GIT_READS_PAUSED=0 MERGE_REF_MISSING=1 python3 -I "$T/decide.py" | head -1 ) == rejected ]] &&
+  ok "REST: no merge ref while Git answers (conflict) -> rejected as before" || bad "conflict not rejected"
+[[ $( cd "$D"; REST_FILES=1 HEAD_SHA=$HS GIT_READS_PAUSED=1 MERGE_REF_MISSING=1 python3 -I "$T/decide.py" | head -1 ) == noverdict ]] &&
+  ok "REST while paused: no verdict" || bad "paused rest"
 echo "[$(row proofs/A.lean 1111111111111111111111111111111111111111),$(row proofs/C.lean 2222222222222222222222222222222222222222)]" > "$D/files.json"
 [[ $(decide 1) == noverdict ]] && ok "REST: two new files -> no verdict, retried" || bad "rest two files: $(decide 1)"
 [[ $(decide 0) == rejected ]] && ok "Git list: two new files -> rejected as before" || bad "git two files: $(decide 0)"
@@ -125,7 +133,7 @@ grep -q -- '--api-refs "refs/pull/$PR/head"' tools/git_merge.sh && grep -q -- '-
   grep -q 'timeout -k 5 "${GM_HEAD_FETCH_TIMEOUT:-60}" $G fetch -q --no-tags --depth 1 origin "refs/pull/$PR/head"' tools/git_merge.sh &&
   grep -q 'if (( live_api )); then' tools/git_merge.sh &&
   ok "git_merge: API head check, API live refs fallback (group put back when Git then fails), bounded head fetch" || bad "git_merge wiring"
-grep -q 'if os.environ.get("REST_FILES") == "1":' tools/verdict_one.sh &&
+grep -q 'if (os.environ.get("REST_FILES") == "1" and len(files) > 1 and' tools/verdict_one.sh &&
   grep -q 'if \[\[ $VERDICT == noverdict \]\]; then' tools/verdict_one.sh &&
   ok "REST list while paused never rejects for the file count" || bad "rest guard wiring"
 grep -q -- '--api-refs refs/heads/main' tools/merger_loop.sh && grep -q 'OMA_GITREAD_FILE="$ROOT/git-reads.tsv"' tools/merger_loop.sh &&
