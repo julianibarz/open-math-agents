@@ -818,6 +818,8 @@ local_lint_main() (
      -f $root/base.lock && ! base -ef $root/base && ${MERGER_LOCAL_LINT:-1} == 1 ]] || return 1
   exec 7>> "$root/base.lock" || return 1
   flock -s -n 7 || exit 2   # 2: a refresh holds base.lock (lintmiss_lockbusy)
+  # 6: the dispatcher's checkout is no longer this commit (a refresh moved it): not a failed copy (lintmiss_basemoved)
+  [[ $(git -C "$root/base" rev-parse --verify HEAD) == "$sha" ]] || exit 6
   # 4: the dispatcher no longer has this slot's main (it keeps recent mains as refs/oma/recent-main/*), so the copy
   # would send all of main and time out (lintmiss_oldhead): skip it at once. The commit found is the only one offered
   # (--negotiation-tip): offering every inherited ref cost 1.4 s instead of 0.35 s, and a detached HEAD timed out.
@@ -827,8 +829,6 @@ local_lint_main() (
     git --no-lazy-fetch -C "$root/base" cat-file -e "$have^{commit}" 2>/dev/null && { found=1; break; }
   done
   (( found )) || exit 4
-  # 6: the dispatcher's checkout is no longer this commit (a refresh moved it): not a failed copy (lintmiss_basemoved)
-  [[ $(git -C "$root/base" rev-parse --verify HEAD) == "$sha" ]] || exit 6
   timeout -k 1 6 git -C base fetch -q --no-tags --no-recurse-submodules --no-write-fetch-head \
       --no-auto-maintenance --depth=1 --negotiation-tip="$have" "file://$root/base" "$sha" &&
     git --no-lazy-fetch -C base cat-file -e "$sha^{commit}"
