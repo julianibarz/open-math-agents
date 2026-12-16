@@ -9,6 +9,8 @@ Without a database (always):
   * landed() and group_receipt.recover() look 512 deep exactly as before, and deeper only past a full 512 window;
   * the timeouts: unchanged up to 60 members or refs, linear above, the push kill never past 300 s;
   * the tree cache answers exactly as one `git ls-tree` per path; same_claim_order's index answers as the scan did;
+  * main's proof admission rules (proof_rules_problem, from lane_check) are read once per main through the tree cache,
+    with the answers of one `git ls-tree` per row;
   * the guard's eligibility reads go out together (one round under the main lock), and any incomplete one refuses.
   Round 1:
   * the byte cap: PR traffic never starves [batch] or [site] (a lane whose head waited goes first next turn), a row
@@ -472,6 +474,52 @@ class Mechanics(unittest.TestCase):
         trees.retain('f' * 40)
         self.assertEqual(trees.entries, {})
         self.assertEqual(writer.prerequisite_chain('proofs/x.R1.H2.lean'), ['reductions/x.R1.lean', 'statements/x.lean'])
+
+    def test_proof_rules_are_read_once_per_main_for_a_whole_turn(self):
+        # proof_rules_problem asks main's tools/lint.py and tools/large_proofs.txt for every [site] row with a proof; the
+        # answer is the same for the whole turn, so with the turn's TreeCache main's two entries are read once (two git
+        # calls for 302 rows, not 500), and every row gets the answer one ls-tree per row gives.
+        repo = self.root / 'r'
+        self.git(self.root, 'init', '-q', '-b', 'main', repo)
+        (repo / 'tools').mkdir()
+        (repo / 'tools/lint.py').write_text('print(1)\n')
+        self.git(repo, 'add', '.')
+        self.git(repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'x')
+        main = self.git(repo, 'rev-parse', 'HEAD')
+        lint = self.git(repo, 'rev-parse', 'HEAD:tools/lint.py')
+        now = {'tools/lint.py': lint, 'tools/large_proofs.txt': ''}
+        before = {'tools/lint.py': '1' * 40, 'tools/large_proofs.txt': ''}
+        rows = [dict(id=n, lane='site', files=[dict(path=f'proofs/p{n}.lean', blob='2' * 40)],
+                     landing=dict(rules=now if n % 3 else before)) for n in range(300)]
+        rows += [dict(id=300, lane='site', files=[dict(path='statements/s.lean', blob='2' * 40)],
+                      landing=dict(rules=before)),     # (no proof: not checked)
+                 dict(id=301, lane='site', files=[dict(path='proofs/q.lean', blob='2' * 40)], landing={})]  # (no rules)
+        calls = []
+        real = subprocess.check_output
+
+        def spy(args, *a, **k):
+            if 'ls-tree' in args:
+                calls.append(args)
+            return real(args, *a, **k)
+
+        with patch.object(writer.subprocess, 'check_output', spy):
+            plain = [writer.proof_rules_problem(repo, main, row) for row in rows]
+            self.assertEqual(len(calls), 100 + 2 * 200)  # (no cache: a changed lint.py ends the row's reads)
+            calls.clear()
+            trees = writer.TreeCache(repo)
+            trees.retain(main)
+            cached = [writer.proof_rules_problem(repo, main, row, trees) for row in rows]
+            self.assertEqual(len(calls), 2)
+        self.assertEqual(cached, plain)
+        self.assertEqual(cached.count(None), 200 + 2)
+        self.assertEqual(cached[0], 'proof-rules-changed proofs/p0.lean')
+        # and lane_check hands the publisher's TreeCache to it
+        publisher = writer.SolePublisher.__new__(writer.SolePublisher)
+        publisher.repo, publisher.trees = repo, trees
+        seen = []
+        with patch.object(writer, 'proof_rules_problem', lambda *args: seen.append(args) or 'stop'):
+            self.assertEqual(publisher.lane_check(main, rows[0], {}, set()), 'stop')
+        self.assertIs(seen[0][3], trees)
 
     def test_same_claim_order_by_index_answers_as_the_scan(self):
         # The round-11 rule, by a direct scan of every undecided row (the code before C1d), against the indexed one.

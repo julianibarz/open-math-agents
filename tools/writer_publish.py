@@ -1415,18 +1415,19 @@ def land_audit_lines(row):
     return [line for line in row.get('landing', {}).get('message', '').splitlines() if line.startswith('Land-audit: ')]
 
 
-def proof_rules_problem(repo, main, row):
+def proof_rules_problem(repo, main, row, trees=None):
     """None, or the reason a [site] row carrying a proof goes back instead of landing: main's proof admission rules
     (tools/site_batch.sh plan(): tools/lint.py, tools/large_proofs.txt) are no longer the ones the lane checked it under
     (landing.rules, blob ids at its check, '' absent). As plan() does, the file is then checked again under main's
     rules (site_batch.sh keeps its place: "proof-rules-changed <path>"). A row offered without landing.rules (a lane
-    from before them) is not checked here."""
+    from before them) is not checked here. Main's two entries are the same for every row of a turn: with `trees` (the
+    turn's TreeCache) they are read once per main, not twice per [site] proof."""
     rules = (row.get('landing') or {}).get('rules')
     proofs = [item['path'] for item in row['files'] if item['path'].startswith('proofs/')]
     if row.get('lane') != 'site' or rules is None or not proofs:
         return None
     for path in writer_admission.PROOF_RULES:
-        entry = git(repo, 'ls-tree', main, '--', path).split()
+        entry = ls_entry(repo, main, path, trees).split()
         if rules.get(path) != (entry[2] if len(entry) >= 3 else ''):
             return f'proof-rules-changed {proofs[0]}'
     return None
@@ -2692,7 +2693,7 @@ class SolePublisher:
         try:
             if land_audit_lines(row) and self.land_stop(main):
                 return f"land-audit-stop {row['files'][0]['path']}"
-            reason = proof_rules_problem(self.repo, main, row)
+            reason = proof_rules_problem(self.repo, main, row, trees)
             if reason:
                 return reason
             for item in row['files']:
