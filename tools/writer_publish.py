@@ -1,6 +1,6 @@
 """Prepare and publish checked requests without retaining review checkouts."""
 import base64
-from concurrent.futures import CancelledError, ProcessPoolExecutor, TimeoutError as FutureTimeout
+from concurrent.futures import CancelledError, ProcessPoolExecutor, ThreadPoolExecutor, TimeoutError as FutureTimeout
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
@@ -31,7 +31,10 @@ MAIN = 'refs/heads/main'
 OWNER = 'refs/heads/merger-writer-owner'
 JOURNAL = group_receipt.REF
 REFS = (MAIN, JOURNAL, OWNER)
-SCAN_LIMIT = 512  # The admission limit's maximum, including same-file siblings.
+# The admission limit's maximum, including same-file siblings. C1e: 512 -> 1536, the sole publisher's widest frontier
+# (stage_members 1,500, migration 036) plus margin. With Phase B off the dedicated writer's store holds at most 028's 512
+# pending rows, so rows[:SCAN_LIMIT] is the same list as before.
+SCAN_LIMIT = 1536
 SWITCH_SECONDS = 150
 MAIN_LOCK = Path('/tmp/oma-git-merge-main.lock')  # One push to main at a time on this runner (git_merge.sh's lock 8).
 
@@ -322,8 +325,9 @@ def build_chain(repo, tips, spool, results, names, returned=None, batch=(), site
     if not names:
         return lane_chain(repo, tips, main, tips[JOURNAL], [], batch, site, failed)
     with results.open('w') as out:
+        # C1e: 45 s up to 64 members (as before: the dedicated writer's and a width-60 chain), linear above.
         built = subprocess.run([sys.executable, '-I', repo / 'tools/group_commits.py', main, spool, *names],
-                               cwd=repo.parent, stdout=out, timeout=45)
+                               cwd=repo.parent, stdout=out, timeout=45 if len(names) <= 64 else scaled(45, len(names)))
     if built.returncode:
         raise RuntimeError('verified group construction failed')
     records = [line.split('\t') for line in results.read_text().splitlines()]
@@ -447,24 +451,46 @@ def current_plan():
     return json.loads(answer) if answer else None
 
 
-def landed(repo, plan, tips):
+# C1e: how far back landed() (and group_receipt.recover) look for a plan's commits. A 200-row turn writes up to 7
+# receipt segments plus a lane receipt, so 512 journal commits cover far fewer turns than at width 60. The first look is
+# 512 deep exactly as before; only for the sole publisher (deep=True), and only when that whole window is read without
+# the commit, is the window deepened to RECOVERY_DEPTH (every answer from inside 512 commits is the same, with the same
+# commands; the dedicated writer, Phase B off, never deepens).
+FIRST_DEPTH = 512
+RECOVERY_DEPTH = 2048
+
+
+def landed(repo, plan, tips, deep=False):
     """The plan's main and receipt are on the observed first-parent chains of main and the journal."""
     main, journal = tips[MAIN], tips[JOURNAL]
     if not journal or journal == plan['journal_before']:
         return False
     for ref, expected, observed in ((MAIN, plan['main_after'], main), (JOURNAL, plan['journal_after'], journal)):
         if observed != expected:
-            fetch_refs(repo, [ref], depth=512, timeout=25)
-            chain = git(repo, 'log', '--first-parent', '--max-count=512', '--format=%H', observed)
-            if expected not in chain.splitlines():
-                return False
+            depth, timeout = FIRST_DEPTH, 25
+            while True:
+                fetch_refs(repo, [ref], depth=depth, timeout=timeout)
+                chain = git(repo, 'log', '--first-parent', f'--max-count={depth}', '--format=%H', observed,
+                            timeout=timeout).splitlines()
+                if expected in chain:
+                    break
+                if not deep or len(chain) < depth or depth >= RECOVERY_DEPTH:
+                    return False
+                depth, timeout = RECOVERY_DEPTH, 60
     return True
 
 
-def reconcile(repo, plan, tips):
+def store_members(query, members):
+    """store() with its 8 s reply limit up to 64 members (as before); a wider stage or confirm (up to 1,500 members:
+    035's per-member checks) gets 8 s plus 1 s per 50 members, so a slow but complete answer is not an ambiguous one."""
+    return store(query) if members <= 64 else store(query, timeout=8 + members // 50)
+
+
+def reconcile(repo, plan, tips, deep=False):
     """Confirm only an observed receipt and first-parent main chain."""
-    return landed(repo, plan, tips) and store(f"SET synchronous_commit = on;\nSELECT merger_handoff.confirm({literal(plan['main_after'])}, "
-                 f"{literal(plan['journal_after'])});") == 't'
+    return landed(repo, plan, tips, deep) and store_members(
+        f"SET synchronous_commit = on;\nSELECT merger_handoff.confirm({literal(plan['main_after'])}, "
+        f"{literal(plan['journal_after'])});", len(plan.get('members') or ())) == 't'
 
 
 def publish(repo, github_repo, plan, rows, root, read, turn_clear, transport=None, deferred=None):
@@ -556,6 +582,19 @@ def fence(repo, tips):
     return replacement
 
 
+# C1e: the widths the timeouts below were sized for (CHAIN_WIDTH, 60 members or refs); wider turns scale them linearly.
+BASE_WIDTH = 60
+
+
+def width_scale(count):
+    """1 up to BASE_WIDTH members (or refs): every timeout is then exactly the base one; linear above."""
+    return max(1.0, count / BASE_WIDTH)
+
+
+def scaled(seconds, count):
+    return int(round(seconds * width_scale(count)))
+
+
 def fetch_refs(repo, refs, *, depth=1, timeout=35):
     # Give Git and its transport a chance to release shallow.lock on timeout.
     # SIGKILL of just the parent can strand both the lock and a descendant.
@@ -581,7 +620,7 @@ def local_commits(repo, oids):
     return {oid for oid, record in zip(ordered, records, strict=True) if record == f'{oid} commit'}
 
 
-def fetch_inputs(repo, tip_refs, refs):
+def fetch_inputs(repo, tip_refs, refs, wide=False):
     # A pull ref can disappear between review and fetch. Git names it precisely.
     # Retry all its neighbours together once before using the bounded fallback.
     for _ in range(2):
@@ -589,7 +628,11 @@ def fetch_inputs(repo, tip_refs, refs):
         if not requested:
             return
         try:
-            fetch_refs(repo, requested)
+            # C1e (wide: a control width over 60): 35 s per BASE_WIDTH refs (a 200-row turn's heads in one fetch).
+            if wide:
+                fetch_refs(repo, requested, timeout=scaled(35, len(requested)))
+            else:
+                fetch_refs(repo, requested)
             return
         except subprocess.CalledProcessError as err:
             if not refs or (repo / '.git/shallow.lock').exists():
@@ -601,7 +644,9 @@ def fetch_inputs(repo, tip_refs, refs):
             refs = refs - {missing[1]}
     if tip_refs:
         fetch_refs(repo, tip_refs)
-    for item in sorted(refs)[:4]:
+    # The bounded fallback: 4 single fetches (wide: 4 per BASE_WIDTH refs, so a 200-row turn with one vanished pull ref
+    # does not return all but 4 of its rows).
+    for item in sorted(refs)[:max(4, -(-4 * len(refs) // BASE_WIDTH)) if wide else 4]:
         try:
             fetch_refs(repo, [item])
         except subprocess.CalledProcessError:
@@ -650,7 +695,7 @@ def import_review_objects(repo, root, missing):
     return local_commits(repo, found)
 
 
-def checkout_inputs(repo, tips, candidates, root=None):
+def checkout_inputs(repo, tips, candidates, root=None, wide=False):
     required = {oid for oid in tips.values() if oid}
     for row in candidates:
         required.update((row['head'], row['checked_base']))
@@ -674,7 +719,7 @@ def checkout_inputs(repo, tips, candidates, root=None):
         if row['checked_base'] not in present:
             refs.add(row['checked_base'])
     if tip_refs or refs:
-        fetch_inputs(repo, tip_refs, refs)
+        fetch_inputs(repo, tip_refs, refs, wide)
         present.update(local_commits(repo, required - present))
     if any(oid and oid not in present for oid in tips.values()):
         raise RuntimeError('publication refs changed during fetch')
@@ -933,13 +978,62 @@ class Publisher:
 # writer-has-claims or writer-publisher-ready), the merger's push kill (150 s) as push timeout, a start-based gap
 # instead of the 90 s DB cool-down, admission in its own thread, a prepare pool between turns with a plan cached by
 # (main, review_inputs), one GraphQL read per 32 members, and a chain of up to 60 2-parent merges per push.
+# C1e: "use <expiry> <width>" may name a width up to MAX_WIDTH (200; a wider one is use at 200, round 1); without a
+# width it stays CHAIN_WIDTH (60). The
+# receipt journal still gets 32-member segments (group_receipt.prepare_chain), which every old reader accepts.
 PUBLISHER_CONTROL = '.github/merger-publisher'
-CHAIN_WIDTH = 60          # The chain format's MAXCHAIN (git_merge.sh) and the receipt journal's limit.
+CHAIN_WIDTH = 60          # The default width (no width on the control line): git_merge.sh's MAXCHAIN.
+MAX_WIDTH = 200           # The widest chain this version plans; a wider control line is clamped to it (still use).
 ADMISSION_WINDOW = 900    # publisher.admit_until = now() + 15 min ...
 ADMISSION_INTERVAL = 60   # ... set at most once a minute (migration 035).
-FRONTIER_LIMIT = 500      # publisher_limits.stage_members
+FRONTIER_LIMIT = 1500     # publisher_limits.stage_members (036; 500 under 035 alone: the store's own value caps it)
 MIN_GAP = 30              # A malformed or zero push gap never means back-to-back pushes.
 PREPARE_TIMEOUT = 600
+LEGACY_MEMBERS = 500      # The members of a plan up to CHAIN_WIDTH (035's stage_members): as before C1e.
+PUSH_KILL_MAX = 300       # MERGER_PUSH_KILL's own maximum; 035 release_fenced holds a sole attempt >= 310 s.
+TURN_BYTES = 40_000_000   # C1e default per-turn cap on new blob bytes (1,500 [site] files are about 84 MB).
+GUARD_READS = 8           # C1e: GraphQL eligibility reads sent together under the main lock (1: one after another).
+
+
+def member_cap(width):
+    """The frontier and plan size for a control width: as before up to CHAIN_WIDTH, FRONTIER_LIMIT when wider."""
+    return LEGACY_MEMBERS if width <= CHAIN_WIDTH else FRONTIER_LIMIT
+
+
+def turn_kill(kill, commits):
+    """The push kill for a plan of `commits` commits: `kill` up to BASE_WIDTH, linear above, never over PUSH_KILL_MAX
+    (nor under `kill`, should an operator's MERGER_PUSH_KILL be the maximum already)."""
+    return max(kill, min(PUSH_KILL_MAX, scaled(kill, commits)))
+
+
+def _knob(name, default):
+    value = os.environ.get(name, '')
+    return int(value) if re.fullmatch(r'[0-9]{1,12}', value) else default
+
+
+def turn_bytes():
+    """OMA_PUBLISHER_TURN_BYTES: new blob bytes per turn (default TURN_BYTES; 0: no cap)."""
+    return _knob('OMA_PUBLISHER_TURN_BYTES', TURN_BYTES)
+
+
+def guard_reads():
+    """OMA_PUBLISHER_GUARD_READS: eligibility reads in flight at once (default GUARD_READS; 0 or 1: sequential)."""
+    return _knob('OMA_PUBLISHER_GUARD_READS', GUARD_READS)
+
+
+def blob_sizes(repo, blobs):
+    """{blob: size} of the local blobs among these (one cat-file call)."""
+    ordered = sorted(blob for blob in blobs if isinstance(blob, str) and OID.fullmatch(blob))
+    if not ordered:
+        return {}
+    records = git(repo, 'cat-file', '--batch-check=%(objectname) %(objecttype) %(objectsize)',
+                  data='\n'.join(ordered) + '\n', timeout=scaled(25, len(ordered))).splitlines()
+    sizes = {}
+    for record in records:
+        fields = record.split()
+        if len(fields) == 3 and fields[1] == 'blob':
+            sizes[fields[0]] = int(fields[2])
+    return sizes
 
 
 def publisher_control(root, deadline):
@@ -947,17 +1041,33 @@ def publisher_control(root, deadline):
     if not (root / 'base/tools/merge_by_git').is_file():
         return None
     try:
-        text = (root / 'base' / PUBLISHER_CONTROL).read_text()
-    except (FileNotFoundError, NotADirectoryError, UnicodeDecodeError):
+        raw = (root / 'base' / PUBLISHER_CONTROL).read_bytes()
+    except (FileNotFoundError, NotADirectoryError, PermissionError, IsADirectoryError):
         return None
-    fields = (text.splitlines() or [''])[0].split()  # The first line, as merger_publisher_use reads it.
-    if not 2 <= len(fields) <= 3 or fields[0] != 'use' or not re.fullmatch(r'[1-9][0-9]{9}', fields[1]):
+    parsed = publisher_line(raw)
+    if parsed is None:
         return None
-    width = fields[2] if len(fields) == 3 else str(CHAIN_WIDTH)
-    if not re.fullmatch(r'[1-9][0-9]?', width) or int(width) > CHAIN_WIDTH:
+    width, expiry = parsed
+    until = min(expiry, int(deadline))
+    return (width, until) if time.time() < until else None
+
+
+def publisher_line(raw):
+    """(width, expiry) of a "use <expiry> [width]" control, or None: the first line read exactly as bash's
+    `read -r mode expiry width extra` reads it in tools/merger_spacing.sh merger_publisher_use (C1e: one reading for
+    every reader, so no line can be "use" to the publisher and "off" to a slot): up to the first newline, NUL bytes
+    dropped, fields split on spaces and tabs only (a CR, a vertical tab or any other byte stays in its field, where
+    the field's pattern refuses it), no field after the width. Width without a leading zero; none means 60.
+    Round 1, forward compatible: a width over MAX_WIDTH is use at MAX_WIDTH (clamped), never off: off is the ordinary
+    writers' path, so a later widening (say 500) read by this version must not start a second writer to main. Only a
+    malformed line (a leading zero, 0, junk, an extra field) is off, for every reader alike."""
+    first = raw.split(b'\n', 1)[0].replace(b'\0', b'')
+    fields = [field for field in re.split(rb'[ \t]+', first) if field]
+    if (not 2 <= len(fields) <= 3 or fields[0] != b'use' or not re.fullmatch(rb'[1-9][0-9]{9}', fields[1])
+            or len(fields) == 3 and not re.fullmatch(rb'[1-9][0-9]*', fields[2])):
         return None
-    until = min(int(fields[1]), int(deadline))
-    return (int(width), until) if time.time() < until else None
+    width = (MAX_WIDTH if len(fields[2]) > 3 else min(int(fields[2]), MAX_WIDTH)) if len(fields) == 3 else CHAIN_WIDTH
+    return width, int(fields[1])
 
 
 def spacing_values(root):
@@ -1195,7 +1305,7 @@ def valid_pr_row(row):
             and '\r' not in row['queue_row'])
 
 
-def frontier(limit=FRONTIER_LIMIT, lanes=None):
+def frontier(limit=LEGACY_MEMBERS, lanes=None):
     """The earliest-filed undecided row per path across lanes, by (filing_at, id). PR-lane rows are returned; [batch]
     and [site] rows (PB4) are appended to `lanes` when it is given (else they only hold their paths)."""
     # Per lane (035 frontier_by_lane): a deep backlog of PR rows never keeps [batch] or [site] rows out of view.
@@ -1411,9 +1521,11 @@ def lane_commit(repo, parent, files, message, second=None):
     tree = files_tree(repo, parent, files)
     parents = ['-p', parent] + (['-p', second] if second else [])
     message = landing_message(message)
-    commit = git(repo, *BOT, 'commit-tree', tree, *parents, '-F', '-', data=message)
+    timeout = 25 if len(files) <= BASE_WIDTH else scaled(25, len(files))  # (C1e: a [site] commit of up to 1,500 files)
+    commit = git(repo, *BOT, 'commit-tree', tree, *parents, '-F', '-', data=message, timeout=timeout)
     # Read it back: exactly these files changed, each added (new) or modified (replace), at these blobs.
-    raw = git(repo, 'diff-tree', '-r', '--no-renames', '--raw', '--no-abbrev', parent, commit).splitlines()
+    raw = git(repo, 'diff-tree', '-r', '--no-renames', '--raw', '--no-abbrev', parent, commit,
+              timeout=timeout).splitlines()
     expected = {item['path']: item for item in files}
     if len(raw) != len(expected):
         raise ValueError('lane commit changed other files')
@@ -1427,9 +1539,75 @@ def lane_commit(repo, parent, files, message, second=None):
     return commit
 
 
-def file_problem(repo, main, item):
+class TreeCache:
+    """C1d: the answers of `git ls-tree <commit> -- <path>` (the line it prints, or '' for no entry) for many paths in
+    one git call per commit, kept while main stays at one SHA (retain). A commit is immutable, so a cached answer is
+    the answer; the lane checks read their entries here instead of one git process per file and prerequisite (1,500
+    [site] rows with 2-3 prerequisite levels each was 5-10k processes a turn). OMA_PUBLISHER_TREE_CACHE=0: off."""
+    CHUNK = 400          # paths per git call (argument length)
+    MAX_ENTRIES = 400000
+    FLAT = re.compile(r'[^/]+/[^/]+\.lean')
+
+    def __init__(self, repo):
+        self.repo, self.main, self.entries, self.size = Path(repo), None, {}, 0
+        self.calls = 0
+
+    def retain(self, main):
+        if main != self.main or self.size > self.MAX_ENTRIES:
+            self.main, self.entries, self.size = main, {}, 0
+
+    def load(self, commit, paths):
+        known = self.entries.setdefault(commit, {})
+        todo = sorted({path for path in paths if path not in known})
+        # One call answers as one call per path only when no path lies inside another (a directory pathspec beside a
+        # deeper one makes ls-tree descend instead of printing the directory): lane paths are <dir>/<file> exactly.
+        for path in [path for path in todo if not self.FLAT.fullmatch(path)]:
+            self.calls += 1
+            known[path] = git(self.repo, 'ls-tree', commit, '--', path)
+            self.size += 1
+        todo = [path for path in todo if self.FLAT.fullmatch(path)]
+        for start in range(0, len(todo), self.CHUNK):
+            part = todo[start:start + self.CHUNK]
+            self.calls += 1
+            raw = subprocess.check_output(['git', '-C', str(self.repo), 'ls-tree', '-z', commit, '--', *part],
+                                          timeout=scaled(25, len(part)))
+            found = {}
+            for record in raw.split(b'\0'):
+                if record:
+                    meta, _, path = record.decode('utf-8', 'surrogateescape').partition('\t')
+                    found[path] = f'{meta}\t{path}'
+            for path in part:
+                known[path] = found.get(path, '')
+            self.size += len(part)
+
+    def entry(self, commit, path):
+        known = self.entries.get(commit)
+        if known is None or path not in known:
+            self.load(commit, [path])
+        return self.entries[commit][path]
+
+
+def tree_cache_enabled():
+    return os.environ.get('OMA_PUBLISHER_TREE_CACHE', '1') != '0'
+
+
+def ls_entry(repo, commit, path, trees=None):
+    """`git ls-tree <commit> -- <path>` as git() returns it; from `trees` (a TreeCache) when given."""
+    return trees.entry(commit, path) if trees is not None else git(repo, 'ls-tree', commit, '--', path)
+
+
+def prerequisite_chain(path):
+    """Every prerequisite a lane check may read for this file, in order (statement, then its own, ...)."""
+    chain = []
+    while (pre := prerequisite_of(path)) and pre not in chain:
+        chain.append(pre)
+        path = pre
+    return chain
+
+
+def file_problem(repo, main, item, trees=None):
     """None when one file of a lane row can land on main as it is now; else the reason (rules of inputs_match)."""
-    entry = git(repo, 'ls-tree', main, '--', item['path'])
+    entry = ls_entry(repo, main, item['path'], trees)
     if item['mode'] == 'new':
         return 'path-on-main' if entry else None
     match = re.fullmatch(r'100(?:644|755) blob ([0-9a-f]{40})\t(.+)', entry)
@@ -1559,7 +1737,7 @@ def unit_files(row):
     return unit if isinstance(unit, dict) else {}
 
 
-def lane_inputs_problem(repo, main, row, chain, flagged, id_cache=None, cache=None, units=None):
+def lane_inputs_problem(repo, main, row, chain, flagged, id_cache=None, cache=None, units=None, trees=None):
     """None when the lane's check of this row still holds on the proposed tree; else the reason it goes back, with the
     file it is about ("<reason> <path>", so the lane can plan again without that one file: round 3).
     chain: {path: blob} of the files landing before or with this row in this push (the PR chain, earlier [batch]
@@ -1589,10 +1767,10 @@ def lane_inputs_problem(repo, main, row, chain, flagged, id_cache=None, cache=No
                 # has landed (that very version); else it was returned, and this file goes back too.
                 if chain.get(pre) == unit[pre] and (units or {}).get(pre) == mine:
                     break
-                if git(repo, 'ls-tree', main, '--', pre).split()[2:3] == [unit[pre]]:
+                if ls_entry(repo, main, pre, trees).split()[2:3] == [unit[pre]]:
                     break
                 return f"prerequisite-dropped {item['path']}"
-            at_base = git(repo, 'ls-tree', base, '--', pre)
+            at_base = ls_entry(repo, base, pre, trees)
             if pre in chain:
                 if (units or {}).get(pre) == mine:
                     break  # It lands before or with this row, from a row of the same check (the same claim).
@@ -1600,7 +1778,7 @@ def lane_inputs_problem(repo, main, row, chain, flagged, id_cache=None, cache=No
                     return f"prerequisite-changed {item['path']}"  # Another row lands a version the check never read.
                 path = pre  # (another row lands the very version the check read: its own prerequisites in turn)
                 continue
-            at_main = git(repo, 'ls-tree', main, '--', pre)
+            at_main = ls_entry(repo, main, pre, trees)
             if at_main != at_base:
                 return f"prerequisite-changed {item['path']}"  # Changed, added or removed on main since the check.
             if not at_main:
@@ -1619,7 +1797,7 @@ def lane_inputs_problem(repo, main, row, chain, flagged, id_cache=None, cache=No
     return reason
 
 
-def landed_tree_problem(repo, main, row, landing, pending, supplied=None):
+def landed_tree_problem(repo, main, row, landing, pending, supplied=None, trees=None):
     """The final, independent check of a lane row on the commit it lands in (`landing`: its own merge, holding main, the
     turn's earlier members, its files and, for [site], the other rows of that commit), read from the trees themselves,
     not from what the turn planned: every prerequisite of every file is there either as the lane checked it (as at
@@ -1636,20 +1814,20 @@ def landed_tree_problem(repo, main, row, landing, pending, supplied=None):
         path, seen = item['path'], set()
         while (pre := prerequisite_of(path)) and pre not in seen:
             seen.add(pre)
-            here = git(repo, 'ls-tree', landing, '--', pre)
+            here = ls_entry(repo, landing, pre, trees)
             if pre in unit:
                 # Round 11: the same claim's version, landing here or landed before (a row of its own), or nothing.
                 if here.split()[2:3] == [unit[pre]]:
                     break
                 return f"prerequisite-{'changed' if here else 'dropped'} {item['path']}"
-            checked = git(repo, 'ls-tree', base, '--', pre)
+            checked = ls_entry(repo, base, pre, trees)
             if not here:
                 if checked:
                     return f"prerequisite-changed {item['path']}"
                 if pre in pending:
                     return f"prerequisite-dropped {item['path']}"  # Its statement was to land with a row not in the push.
                 break  # A statement of the imported catalogue, as the lane's lint read it.
-            if here != checked and here == git(repo, 'ls-tree', main, '--', pre):
+            if here != checked and here == ls_entry(repo, main, pre, trees):
                 return f"prerequisite-changed {item['path']}"  # Changed on main since the check, and not by this push.
             if here != checked and here.split()[2:3] != [supplied.get(pre)]:
                 return f"prerequisite-changed {item['path']}"  # Changed by another member of this push, not its unit.
@@ -1736,7 +1914,8 @@ def _publish_chain(repo, plan, root, transport, gap, kill, clock, gate=None):
     barrier.touch()
     try:
         # 035: stage refuses within gap seconds of the previous attempt's start (and before its settle).
-        if store(f'SET synchronous_commit = on;\nSELECT merger_handoff.stage({wire}::jsonb, {int(gap)});') != 't':
+        if store_members(f'SET synchronous_commit = on;\nSELECT merger_handoff.stage({wire}::jsonb, {int(gap)});',
+                         len(plan['members'])) != 't':
             return False
         clock.begin(kill)
         pushed = False
@@ -1750,7 +1929,7 @@ def _publish_chain(repo, plan, root, transport, gap, kill, clock, gate=None):
         finally:
             clock.end(pushed)
         # A completed atomic push updated exactly these refs. Otherwise observe them (the push may have landed).
-        return reconcile(repo, plan, dict(after) if pushed else remote_tips(repo))
+        return reconcile(repo, plan, dict(after) if pushed else remote_tips(repo), True)  # (deep)
     finally:
         try:
             lift = current_plan() is None and (gate is None or gate())
@@ -1805,6 +1984,9 @@ class SolePublisher:
         self.admission_closed = False  # Closed by this process since the control went off.
         self.order_late = []      # PR rows the last filing-order check found behind an older ordinary review.
         self.drained = False      # drain() gave everything back with nothing staged (the barrier lifted).
+        self.trees = TreeCache(self.repo) if tree_cache_enabled() else None  # C1d: ls-tree answers per main SHA.
+        self.byte_waits = 0       # C1e: rows that waited for a later turn under the per-turn byte cap (turn_bytes).
+        self.cap_waits = {}       # C1e round 1: {lane: turns in a row a unit of it waited for the cap} (goes first).
 
     def log(self, message):
         print(f'{datetime.now(timezone.utc):%H:%M:%S} sole publisher: {message}', flush=True)
@@ -1918,7 +2100,7 @@ class SolePublisher:
         instead of reading the publisher's own push as another writer's forever."""
         plan = self.inflight
         if (plan and tips[OWNER] == plan['owner_after'] and self.owner == plan['owner_before']
-                and current_plan() is None and landed(self.repo, plan, tips)):
+                and current_plan() is None and landed(self.repo, plan, tips, True)):  # (deep)
             self.owner = tips[OWNER]
             self.log('confirmation reply was lost; the landing is confirmed on main and the journal')
             self.settled(plan)
@@ -1946,7 +2128,7 @@ class SolePublisher:
         self.inflight = plan
         self.tips = None
         tips = remote_tips(repo, require_owner=False)
-        if reconcile(repo, plan, tips):
+        if reconcile(repo, plan, tips, True):  # (deep: the sole publisher's window)
             self.owner = tips[OWNER]
             self.settled(plan)
             return
@@ -1954,7 +2136,7 @@ class SolePublisher:
             if self.owner and self.owner != tips[OWNER]:
                 raise RuntimeError('publisher lost ownership')
             self.owner = fence(repo, tips)
-            if reconcile(repo, plan, remote_tips(repo)):
+            if reconcile(repo, plan, remote_tips(repo), True):
                 self.settled(plan)
                 return
         elif self.owner not in (None, tips[OWNER], plan['owner_before']):
@@ -2002,7 +2184,9 @@ class SolePublisher:
         lanes = []
         # A PR row of unknown filing time (028-era, filing_known false) is never published by the sole publisher: it is
         # given back to review (drain_unknown_filing) and offered again with its createdAt.
-        rows = [row for row in frontier(lanes=lanes) if row.get('filing_known') is not False]
+        # (up to CHAIN_WIDTH the call is the base's own; a wider control reads FRONTIER_LIMIT rows a lane)
+        read = frontier(lanes=lanes) if width <= CHAIN_WIDTH else frontier(limit=member_cap(width), lanes=lanes)
+        rows = [row for row in read if row.get('filing_known') is not False]
         self.frontier_rows = rows
         self.lanes = lanes
         self.lanes_seen = self.lanes_seen or bool(lanes)
@@ -2027,7 +2211,7 @@ class SolePublisher:
         if not eligible:
             return []
         main = self.tips[MAIN]
-        fetched = checkout_inputs(self.repo, self.tips, eligible)
+        fetched = checkout_inputs(self.repo, self.tips, eligible, wide=width > CHAIN_WIDTH)
         self.return_rows([row for row in eligible if row not in fetched])
         self.checks = {key: value for key, value in self.checks.items() if key[0] == main}
         todo = [row for row in fetched if (main, review_inputs(row)) not in self.checks]
@@ -2118,25 +2302,31 @@ class SolePublisher:
             checkout_inputs(self.repo, tips, [])  # main's objects (another writer may have moved it), HEAD at main.
         held = publication_guard.hold_list(self.repo, main)
         batch, site = self.lane_candidates(lanes, max(0, width - len(rows)), len(rows), held,
-                                           taken={int(row['pr']) for row in rows})
+                                           taken={int(row['pr']) for row in rows}, width=width)
         batch, site = self.lane_rows(main, batch, site, rows)
-        transport = self.transport or push_transport(self.repo, kill)
+        # C1e: the per-turn byte cap (OMA_PUBLISHER_TURN_BYTES). Rows past it wait, undecided, for the next turn, where
+        # the frontier offers them again first (their rank is the store's; nothing is returned or re-filed).
+        rows, batch, site, capped = self.cap_bytes(rows, batch, site)
         gate = lambda: (publisher_control(self.root, self.deadline) is not None  # noqa: E731
                         and not (self.root / 'writer-stop').exists())
         for attempt in range(4):
             if not rows and not batch and not site:
                 return
-            built = self.build(tips, rows, batch, site, recheck=attempt > 0)
+            built = self.build(tips, rows, batch, site, recheck=attempt > 0 or capped)
             if not built:
                 return
             plan, merged = built
+            # C1e: the push kill (MERGER_PUSH_KILL, 150 s) for up to BASE_WIDTH commits, linear above, at most
+            # PUSH_KILL_MAX (300 s: 035 release_fenced holds a sole attempt >= 310 s, kill + 10 s of the clock stamp).
+            push_kill = turn_kill(kill, len({member['merge'] for member in plan['members']}))
+            transport = self.transport or push_transport(self.repo, push_kill)
             started = time.monotonic()
             self.inflight = plan
             dropped = []
             # The eligibility read (GraphQL) and the ordinary filing order are the last steps before the push: they run
             # inside publish_chain, under the main lock and writer-dispatch.lock, after the chain is built and checked.
             final = lambda: self.final_check(main, merged, held, dropped)  # noqa: E731
-            if publish_chain(self.repo, plan, self.root, transport, gap, kill, self.clock, gate,
+            if publish_chain(self.repo, plan, self.root, transport, gap, push_kill, self.clock, gate,
                              self.main_lock or MAIN_LOCK, final, self.root / 'writer-dispatch.lock'):
                 self.owner = plan['owner_after']
                 self.tips = {MAIN: plan['main_after'], JOURNAL: plan['journal_after'], OWNER: plan['owner_after']}
@@ -2195,6 +2385,17 @@ class SolePublisher:
         for member in members:
             first.setdefault(member.pr, member)
         unique = list(first.values())
+        reads = guard_reads()
+        if reads > 1 and len(unique) > 32:
+            # C1e: the same reads (one per 32 members, each validated alone against this main, any incomplete one
+            # refusing the push), sent together: a 200-row turn holds the main lock for one GraphQL round, not seven.
+            parts = [unique[start:start + 32] for start in range(0, len(unique), 32)]
+            with ThreadPoolExecutor(min(reads, len(parts))) as pool:
+                answers = list(pool.map(lambda part: publication_guard.planning_subset(
+                    self.github_repo, main, part, self.read, held), parts))
+            if any(part is None for part in answers):
+                return None
+            return [member for part in answers for member in part]
         eligible = []
         for start in range(0, len(unique), 64):
             part = publication_guard.planning_subset(self.github_repo, main, unique[start:start + 64], self.read, held)
@@ -2220,7 +2421,7 @@ class SolePublisher:
                      'an older review): plan dropped, the rows wait')
         return not late
 
-    def lane_candidates(self, lanes, batch_width, pr_count, held, taken=frozenset()):
+    def lane_candidates(self, lanes, batch_width, pr_count, held, taken=frozenset(), width=CHAIN_WIDTH):
         """The frontier's [batch] and [site] rows that are well formed, not held and not a receipt landing twice; any
         other goes back to its lane whole, with its reason. [batch] rows over this turn's width, and [site] rows over the
         stage's member limit, wait for the next turn. One revision of a pull request per plan: a [batch] row of a number
@@ -2233,7 +2434,8 @@ class SolePublisher:
             reason = lane_problem(row)
             if reason:
                 problems.setdefault(reason, []).append(row)
-        ready = [row for row in lanes if not any(row in group for group in problems.values())]
+        invalid = {id(row) for group in problems.values() for row in group}
+        ready = [row for row in lanes if id(row) not in invalid]
         for row in [row for row in ready if row['lane'] == 'batch' and int(row['ref_key']) in held]:
             problems.setdefault('held', []).append(row)
         sites = [row for row in ready if row['lane'] == 'site']
@@ -2253,7 +2455,19 @@ class SolePublisher:
             batch.append(row)
         batch = batch[:batch_width]
         site = [row for row in ready if row['lane'] == 'site' and row['id'] not in returned]
-        return batch, self.same_claim_order(site, max(0, FRONTIER_LIMIT - pr_count - len(batch)))
+        return batch, self.same_claim_order(site, max(0, self.member_limit(width) - pr_count - len(batch)))
+
+    def member_limit(self, width):
+        """Members a plan may hold (035 stage() refuses more than stage_members). Up to CHAIN_WIDTH: 500, as before. A
+        wider control: FRONTIER_LIMIT, capped by the store's own stage_members (500 until 036 is applied), so a wide
+        control on an unmigrated store plans what stage() accepts."""
+        cap = member_cap(width)
+        if cap <= LEGACY_MEMBERS:
+            return cap
+        try:
+            return max(1, min(cap, int(store('SELECT stage_members FROM merger_handoff.effective_limits();'))))
+        except ValueError:
+            return LEGACY_MEMBERS
 
     def same_claim_order(self, site, limit):
         """Round 11: a claim's statement (or reduction) and the proof checked against it are rows of their own. The
@@ -2275,6 +2489,11 @@ class SolePublisher:
             undecided[int(item)] = (claim, path, blob, (float(filed), int(seq), int(item)))
         site = sorted((row for row in site if row['id'] in undecided), key=lambda row: undecided[row['id']][3])[:limit]
         landing = {row['id'] for row in site}
+        # C1d: the undecided rows by (claim, path, blob), so each prerequisite is one lookup, not a scan of every
+        # undecided row (O(N^2) for a 1,500-row turn).
+        by_file = {}
+        for other, (c, p, b, r) in undecided.items():
+            by_file.setdefault((c, p, b), []).append((r, other))
         deferred = []
         while True:
             late = []
@@ -2284,16 +2503,16 @@ class SolePublisher:
                 seen = set()
                 while (pre := prerequisite_of(path)) and pre not in seen and pre in unit:
                     seen.add(pre)
-                    if any(other not in landing and (c, p, b) == (claim, pre, unit[pre]) and r < rank
-                           for other, (c, p, b, r) in undecided.items()):
+                    if any(other not in landing and r < rank for r, other in by_file.get((claim, pre, unit[pre]), ())):
                         late.append(row)
                         break
                     path = pre
             if not late:
                 break
             deferred.extend(late)
-            landing -= {row['id'] for row in late}
-            site = [row for row in site if row not in late]
+            gone = {row['id'] for row in late}
+            landing -= gone
+            site = [row for row in site if row['id'] not in gone]
         if deferred:
             self.log(f'{len(deferred)} [site] rows wait for a prerequisite of their claim filed no later')
         return site
@@ -2309,6 +2528,7 @@ class SolePublisher:
         problems = {}
         for row in fetch_lane_objects(self.repo, batch + site):
             problems.setdefault('objects-missing', []).append(row)
+        out = lambda row: any(id(row) in {id(r) for r in group} for group in problems.values())  # noqa: E731
         bases = {row['checked_base'] for row in batch + site}
         missing = sorted(bases - local_commits(self.repo, bases))
         for base in missing:
@@ -2318,7 +2538,7 @@ class SolePublisher:
                 pass
         present = local_commits(self.repo, bases)
         for row in batch + site:
-            if row['checked_base'] not in present and not any(row in group for group in problems.values()):
+            if row['checked_base'] not in present and not out(row):
                 problems.setdefault('checked-base-missing', []).append(row)
         try:
             flagged = flagged_ids(self.repo, main)
@@ -2328,6 +2548,7 @@ class SolePublisher:
                 return_lane(group, reason)
             return [], []
         self.lane_checks = {key: value for key, value in self.lane_checks.items() if key[0] == main}
+        self.prefetch_trees(main, [row for row in batch + site if not out(row)])
 
         def problem(row, chain, units):
             return self.lane_check(main, row, chain, flagged, units)
@@ -2336,7 +2557,7 @@ class SolePublisher:
         units = {row['path']: lane_unit(row) for row in rows}
         kept_batch = []
         for row in batch:
-            if any(row in group for group in problems.values()):
+            if out(row):
                 continue
             reason = problem(row, chain, units)
             if reason:
@@ -2347,7 +2568,7 @@ class SolePublisher:
             units.update((item['path'], lane_unit(row)) for item in row['files'])
         # The [site] rows land in ONE commit: each is checked with the others' files on the tree; a row that fails goes,
         # and the rest are checked again without it (a statement it carried is then missing for the others).
-        kept_site = [row for row in site if not any(row in group for group in problems.values())]
+        kept_site = [row for row in site if not out(row)]
         while True:
             together, together_units = dict(chain), dict(units)
             for row in kept_site:
@@ -2361,14 +2582,135 @@ class SolePublisher:
                     failing.append(row)
             if not failing:
                 break
-            kept_site = [row for row in kept_site if row not in failing]
+            failed = {id(row) for row in failing}
+            kept_site = [row for row in kept_site if id(row) not in failed]
         for reason, group in problems.items():
             return_lane(group, reason)
         return kept_batch, kept_site
 
+    def prefetch_trees(self, main, rows, landings=None):
+        """C1d: one ls-tree per commit (main, each checked_base, each landing commit) for every path the lane checks of
+        these rows can read: their files and every file's prerequisite chain."""
+        trees = getattr(self, 'trees', None)
+        if trees is None or not rows:
+            return
+        trees.retain(main)
+        wanted = {}
+        for row in rows:
+            paths = set()
+            for item in row['files']:
+                paths.add(item['path'])
+                paths.update(prerequisite_chain(item['path']))
+            commits = [main, row['checked_base']] + ([landings[row['id']]] if landings and row['id'] in landings else [])
+            for commit in commits:
+                wanted.setdefault(commit, set()).update(paths)
+        for commit, paths in wanted.items():
+            trees.load(commit, paths)
+
+    def cap_bytes(self, rows, batch, site):
+        """C1e: the turn's members up to OMA_PUBLISHER_TURN_BYTES of new blobs (each blob counted once). The rest wait
+        for a later turn as they are (not returned: undecided rows keep their rank in the store).
+        Round 1:
+        - Lanes, not one landing-order list: each lane (PR rows, [batch], [site]) is taken in its own rank order and
+          stops at its first unit that does not fit (rank is never skipped within a lane), while the other lanes go on.
+          A lane whose head unit waited for the cap (nothing of it landed) goes first in the next turn (the lane that
+          waited the most turns in a row first, then PR, [batch], [site]), so heavy PR traffic can never starve [batch]
+          (its reservation, batch_share) or [site]; of two such lanes the other one then goes first the turn after.
+        - A [site] row goes with its prerequisite chain as ONE unit: the rows of this turn of its own claim that supply
+          a prerequisite it was checked against (unit_files), transitively, whatever their rank. So no kept row is ever
+          dropped afterwards for a prerequisite that waits, and a turn with members always lands at least one unit.
+        - The first unit of the turn always goes, however large: a single row over the cap lands alone (its lane goes
+          first once it has waited), never waits forever.
+        (rows, batch, site, capped)."""
+        cap = turn_bytes()
+        lanes = {'pr': list(rows), 'batch': list(batch), 'site': list(site)}
+        waits = getattr(self, 'cap_waits', None)
+        if waits is None:
+            waits = self.cap_waits = {}
+        if not cap or not any(lanes.values()):
+            waits.clear()
+            return rows, batch, site, False
+        blobs = lambda lane, row: [row['blob']] if lane == 'pr' else [item['blob'] for item in row['files']]  # noqa
+        sizes = blob_sizes(self.repo, {blob for lane, group in lanes.items() for row in group
+                                       for blob in blobs(lane, row)})
+        units = self.site_units(lanes['site'])
+        seen, total, taken = set(), 0, set()
+        order = sorted(lanes, key=lambda lane: (-waits.get(lane, 0), ('pr', 'batch', 'site').index(lane)))
+        deferred, head = set(), set()
+        for lane in order:
+            for index, row in enumerate(lanes[lane]):
+                if id(row) in taken:
+                    continue  # (a prerequisite already taken with an earlier [site] unit)
+                unit = [row] if lane != 'site' else [member for member in units[id(row)] if id(member) not in taken]
+                new = {blob for member in unit for blob in blobs(lane, member)} - seen
+                added = sum(sizes.get(blob, 0) for blob in new)
+                if taken and total + added > cap:
+                    deferred.add(lane)
+                    if index == 0:
+                        head.add(lane)
+                    break
+                seen |= new
+                total += added
+                taken.update(id(member) for member in unit)
+        for lane in lanes:
+            waits[lane] = waits.get(lane, 0) + 1 if lane in head else 0
+        if not deferred:
+            return rows, batch, site, False
+        out_rows = [row for row in rows if id(row) in taken]
+        out_batch = [row for row in batch if id(row) in taken]
+        kept_site = [row for row in site if id(row) in taken]
+        # (a safety net, never expected to drop anything: a kept [site] row whose same-claim prerequisite row waits)
+        waiting = [row for row in site if id(row) not in taken]
+        while waiting:
+            held = {(row['landing']['claim'], item['path'], item['blob']) for row in waiting for item in row['files']}
+            late = [row for row in kept_site
+                    if any((row['landing']['claim'], pre, blob) in held for pre, blob in unit_files(row).items()
+                           if any(pre in prerequisite_chain(item['path']) for item in row['files']))]
+            if not late:
+                break
+            gone = {id(row) for row in late}
+            kept_site = [row for row in kept_site if id(row) not in gone]
+            waiting = late
+        waited = len(rows) + len(batch) + len(site) - len(out_rows) - len(out_batch) - len(kept_site)
+        self.byte_waits += waited
+        self.log(f"turn byte cap {cap}: {waited} rows wait for the next turn (this one: {total} bytes of new blobs; "
+                 f"lanes first next turn: {', '.join(sorted(head)) or 'none'})")
+        return out_rows, out_batch, kept_site, True
+
+    @staticmethod
+    def site_units(site):
+        """{id(row): [rows]} for each [site] row of this turn: the row and every row of this turn that supplies, in
+        its own claim, a prerequisite it was checked against (unit_files: the same path and blob), transitively; in
+        the turn's order (the landing order is the build's: all [site] rows land in one commit). Round 1 (C1e): the
+        byte cap budgets these as one unit."""
+        by_file = {}
+        for row in site:
+            for item in row['files']:
+                by_file.setdefault((row['landing']['claim'], item['path'], item['blob']), []).append(row)
+        position = {id(row): index for index, row in enumerate(site)}
+        suppliers = {}
+        for row in site:
+            claim, unit, direct = row['landing']['claim'], unit_files(row), []
+            for item in row['files']:
+                for pre in prerequisite_chain(item['path']):
+                    if pre in unit:
+                        direct.extend(other for other in by_file.get((claim, pre, unit[pre]), ()) if other is not row)
+            suppliers[id(row)] = direct
+        units = {}
+        for row in site:
+            closure, todo = {id(row): row}, [row]
+            while todo:
+                for other in suppliers[id(todo.pop())]:
+                    if id(other) not in closure:
+                        closure[id(other)] = other
+                        todo.append(other)
+            units[id(row)] = sorted(closure.values(), key=lambda member: position[id(member)])
+        return units
+
     def lane_check(self, main, row, chain, flagged, units=None):
         """None when the row can land on main with `chain` ({path: blob} landing before or with it, landed by the
         units {path: lane_unit}); else its reason."""
+        trees = getattr(self, 'trees', None)
         try:
             if site_fast(row) and self.land_stop(main):
                 return 'land-audit-stop'   # (no path: every such row of the turn goes back in one return_lane call)
@@ -2376,11 +2718,11 @@ class SolePublisher:
             if reason:
                 return reason
             for item in row['files']:
-                reason = file_problem(self.repo, main, item)
+                reason = file_problem(self.repo, main, item, trees)
                 if reason:
                     return f"{reason} {item['path']}"
             return lane_inputs_problem(self.repo, main, row, chain, flagged, getattr(self.pool, 'id_cache', None),
-                                       self.lane_checks, units)
+                                       self.lane_checks, units, trees)
         except (ValueError, OSError, subprocess.CalledProcessError):
             return 'check-error'
 
@@ -2456,6 +2798,12 @@ class SolePublisher:
             chains.update((row['id'], (together, together_units)) for row in members if row['lane'] == 'site')
             flagged = flagged_ids(self.repo, main)
         problems = {}
+        trees = getattr(self, 'trees', None)
+        if trees is not None:
+            try:
+                self.prefetch_trees(main, members, landings=merges)
+            except (ValueError, OSError, subprocess.SubprocessError):
+                pass  # (each check then reads its own entries, and reports its own error)
         for row in members:
             reason = None
             if recheck:
@@ -2464,7 +2812,7 @@ class SolePublisher:
             if not reason:
                 try:
                     reason = landed_tree_problem(self.repo, main, row, merges[row['id']], pending,
-                                                 supplied[lane_unit(row)])
+                                                 supplied[lane_unit(row)], trees)
                 except (ValueError, OSError, subprocess.CalledProcessError):
                     reason = 'check-error'
             if reason:
