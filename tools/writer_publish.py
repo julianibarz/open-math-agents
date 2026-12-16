@@ -1232,7 +1232,9 @@ SUBMITTED_LINE = re.compile(r'Submitted-by: [^\n]{1,300}')
 # its landing's "Land-audit: leanfast <path> <env commit>" line (tools/site_batch.sh message(), kept per file by
 # writer_admission.site_rows). The publisher's [site] commit carries every such line, and never lands such a row while
 # main has the stop (land_stopped): it goes back to its lane ("land-audit-stop <path>"), which keeps its place and
-# checks it again (plan(): needs_hosted / keep_place under the stop).
+# checks it again (plan(): needs_hosted / keep_place under the stop). Which rows those are is the offer's word per file
+# (landing.checker, site_fast), not the line's: a row that lost its line is still held, and one with no checker is sent
+# back (lane_problem).
 LAND_AUDIT_LINE = re.compile(r'Land-audit: leanfast (\S+)(?: ([0-9a-f]{40}))?')
 STAGING_TAGS = 'refs/tags/oma-lane/site/'
 STAGING_SWEEP = 600       # Seconds between sweeps of stale staging tags, and a never-offered tag's grace.
@@ -1301,8 +1303,15 @@ def lane_problem(row):
                 or not all(receipts) or sorted(m[2] for m in receipts) != sorted(paths)
                 or any(line.startswith('Submitted-by: ') and not SUBMITTED_LINE.fullmatch(line) for line in lines)
                 or any(line.startswith('Land-audit: ')
-                       and not ((m := LAND_AUDIT_LINE.fullmatch(line)) and m[1] in paths) for line in lines)):
+                       and not ((m := LAND_AUDIT_LINE.fullmatch(line)) and m[1] in paths) for line in lines)
+                or landing.get('checker') in writer_admission.CHECKERS
+                and (landing['checker'] == 'leanfast') != bool(land_audit_lines(row))):
             return 'invalid'
+        if landing.get('checker') not in writer_admission.CHECKERS:
+            # (an offer from before files[].checker (tools/site_batch.sh): a file the checking server's accept lands
+            # that lost its "Land-audit:" line would look stock-checked: never taken as stock, sent back to be planned
+            # again, and offered again with its checker)
+            return 'checker-unknown'
     return None
 
 
@@ -1311,6 +1320,12 @@ def land_audit_lines(row):
     if row.get('lane') != 'site':
         return []
     return [line for line in row.get('landing', {}).get('message', '').splitlines() if line.startswith('Land-audit: ')]
+
+
+def site_fast(row):
+    """A [site] row that is not known to be stock-checked (its offer's checker, landing.checker, other than stock): held
+    while main has the land audit's stop. lane_problem sends back the rows that carry no checker."""
+    return row.get('lane') == 'site' and (row.get('landing') or {}).get('checker') != 'stock'
 
 
 def proof_rules_problem(repo, main, row):
@@ -2356,7 +2371,7 @@ class SolePublisher:
         """None when the row can land on main with `chain` ({path: blob} landing before or with it, landed by the
         units {path: lane_unit}); else its reason."""
         try:
-            if land_audit_lines(row) and self.land_stop(main):
+            if site_fast(row) and self.land_stop(main):
                 return f"land-audit-stop {row['files'][0]['path']}"
             reason = proof_rules_problem(self.repo, main, row)
             if reason:
@@ -2469,7 +2484,7 @@ class SolePublisher:
         # it), as tools/git_merge.sh and the dedicated writer do right before their push: a checking server's accept
         # is held, never dropped: a PR row goes back to review marked held, a [site] row back to its lane)
         stopped = [row for row in merged if ((row['pr'], row['head']) in self.audit_marks
-                                             if row.get('lane', 'pr') == 'pr' else bool(land_audit_lines(row)))]
+                                             if row.get('lane', 'pr') == 'pr' else site_fast(row))]
         if stopped and land_stopped(self.root, self.repo, main):
             self.hold_audited(stopped)
             dropped.extend(stopped)
