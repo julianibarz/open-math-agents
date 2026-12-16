@@ -3,7 +3,7 @@
 # Only a plain ordinary group can use another plain group's start time.
 # Dedicated ownership, a pending turn or a live/unknown control keeps the
 # full post-transport interval. Other callers always use the shared clock.
-# PB3, .github/merger-publisher: "use <expiry> [width]" makes tools/writer_publish.py (SolePublisher) the only writer
+# PB3, .github/merger-publisher: "use <expiry> [width]" (default 60; C1e: up to 200, a wider one clamped) makes tools/writer_publish.py (SolePublisher) the only writer
 # to main for the PR lane. Absent, off, shadow, expired or malformed: today's path, unchanged.
 # The dispatcher's copy ($GITHUB_WORKSPACE/base, with tools/merge_by_git) decides whenever it exists, in both
 # directions: it is the copy that starts the sole publisher and drains it (tools/writer_publish.py reads it), so a
@@ -16,8 +16,12 @@ merger_publisher_use() {
     [[ -r $dir/.github/merger-publisher ]] || return 1
     mode='' expiry='' width='' extra=''
     { read -r mode expiry width extra < "$dir/.github/merger-publisher" || [[ -n $mode ]]; } || return 1
-    [[ $mode == use && -z $extra && $expiry =~ ^[1-9][0-9]{9}$ && ( -z $width || $width =~ ^[1-9][0-9]?$ ) ]] || return 1
-    (( now < expiry && ${width:-60} <= 60 ))
+    # C1e: any width without a leading zero (none means 60), as tools/writer_publish.py publisher_control reads it.
+    # Round 1, forward compatible: a well-formed "use" line is use whatever its width; the publisher clamps a width over
+    # the widest it supports (200 here). A later widening must never read as off to this reader (off is the ordinary
+    # writers' path: two writers to main). Only a malformed line (leading zero, 0, junk, an extra field) is off.
+    [[ $mode == use && -z $extra && $expiry =~ ^[1-9][0-9]{9}$ && ( -z $width || $width =~ ^[1-9][0-9]*$ ) ]] || return 1
+    (( now < expiry ))
     return
   done
   return 1

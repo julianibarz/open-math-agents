@@ -601,6 +601,30 @@ class PublisherStoreTest(Fixture):
         self.assertEqual(self.site('c1', oid(0x41), '2026-12-13T10:00:00Z', [('proofs/s.lean', oid(0x42))]), 'full')
         self.assertEqual(sql("SELECT merger_handoff.prune_shadow(interval '0 seconds');"), '1')
 
+    def test_036_raises_only_the_sole_publishers_limits(self):
+        # C1e: 036 (data only) raises stage_members 500 -> 1500 and credit_stop 5000 -> 25000 in the limits row; with the
+        # switch off the limits in force are still 028's, in use they are 036's; its rollback puts 035's back.
+        def run(name):
+            subprocess.run(['psql', '-XAtq', '-1', '-v', 'ON_ERROR_STOP=1', '-f',
+                            str(ROOT / 'supabase/pending-review' / name)], check=True, capture_output=True, timeout=60)
+
+        def limits():
+            return sql("SELECT (l).stage_members || ' ' || (l).credit_stop || ' ' || (l).in_use "
+                       "FROM (SELECT merger_handoff.effective_limits() l) s;")
+
+        self.assertEqual(sql('SELECT stage_members || \' \' || credit_stop FROM merger_handoff.publisher_limits;'),
+                         '500 5000')
+        run('036_publisher_widen.sql')
+        self.assertEqual(limits(), '64 256 false')
+        self.open_admission()
+        self.assertEqual(limits(), '1500 25000 true')
+        self.close_admission()
+        self.assertEqual(limits(), '64 256 false')
+        run('036_publisher_widen_rollback.sql')
+        self.open_admission()
+        self.assertEqual(limits(), '500 5000 true')
+        self.assertEqual(sql("SELECT revision FROM merger_handoff.schema_version WHERE migration = '035';"), '12')
+
     def test_limits_come_from_publisher_limits(self):
         self.open_admission()
         sql('UPDATE merger_handoff.publisher_limits SET pending = 2, stage_members = 1, credit_stop = 1, '
