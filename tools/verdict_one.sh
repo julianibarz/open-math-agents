@@ -1006,7 +1006,49 @@ lint_live_retry() {
   fi
   exit 1
 }
+# Phase B shadow (PB1): .github/merger-publisher "shadow <expiry-unix-second>" on main (absent, malformed, expired or any
+# other mode: off). Every slot then also offers its accepted decision to the durable store as a 'shadow' row (never
+# staged or published), after its decision and before today's merge, which is unchanged. Any failure only logs.
+publisher_shadow_mode() {
+  local control="${GITHUB_WORKSPACE:-}/base/.github/merger-publisher" mode="" expiry="" extra=""
+  [[ -n ${GITHUB_WORKSPACE:-} && -r $control ]] || return 1
+  read -r mode expiry extra < "$control" || return 1
+  [[ $mode == shadow && $expiry =~ ^[1-9][0-9]{9}$ && -z $extra ]] && (( ${EPOCHSECONDS:-$(date -u +%s)} < expiry ))
+}
+publisher_shadow_offer() {
+  local down="$GITHUB_WORKSPACE/publisher-shadow.down" status="" rc=0 filed="" started ms=0
+  if [[ -z ${OMA_ORDER_ROW:-} || ! -r $OMA_ORDER_ROW ]]; then
+    status="skipped (no review row)"
+  elif (( ${INTAKE:-0} )) && [[ -z $WRITER_ADMISSION ]]; then
+    # (an intake read without the dedicated writer: the head and the lint base are not in this checkout)
+    status="skipped (intake read)"
+  elif [[ ! -s writer-lint-base ]]; then
+    status="skipped (no trusted lint base)"
+  elif [[ -e $down ]] && (( $(date -u +%s) - $(stat -c %Y "$down" 2>/dev/null || echo 0) < 60 )); then
+    status="skipped (store slow or down in the last minute)"
+  else
+    filed=$(jq -r '.created_at // empty' pr.json 2>/dev/null) || filed=""
+    [[ $filed =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$ ]] || filed=""
+    started=$(date +%s%N)
+    local cap=${OMA_PUBLISHER_SHADOW_TIMEOUT:-3}
+    [[ $cap =~ ^[1-3]$ ]] || cap=3   # (a shadow offer never costs a slot more than 3 s)
+    status=$(timeout -k 1 "$cap" python3 -I base/tools/writer_admission.py offer "$PWD" \
+               "$OMA_ORDER_ROW" "$PR" "$HEAD_SHA" "$FPATH" "$MODE" "${RELINT:-/tmp/relint.json}" --shadow \
+               ${filed:+"--filing-at=$filed"} 2>/dev/null) || rc=$?
+    ms=$(( ($(date +%s%N) - started) / 1000000 ))
+    (( rc == 0 )) || status="error $rc"
+    # A timeout, an error, or a slow store (even when the offer succeeded): the next minute of offers is skipped, so no
+    # slot pays for it twice (round 3: a store that answered every offer in 2-3 s never tripped this).
+    if (( rc >= 124 || ms >= 2000 )); then touch "$down" 2>/dev/null || :; fi
+    status="${status:0:40} ${ms}ms"
+  fi
+  printf '%s #%s %s shadow offer: %s\n' "$(date -u +%H:%M:%S)" "$PR" "${HEAD_SHA:0:12}" "$status" \
+    >> "$GITHUB_WORKSPACE/vlog.txt" 2>/dev/null || :
+  tick publishershadow
+}
 WRITER_ADMISSION=""
+PUBLISHER_SHADOW=""
+PUBLISHER_MODE=""
 if [ "$VERDICT" = "accepted" ]; then
   # Intake: the checked file is the record's blob (its bytes hash to the head's blob id, intake_take).
   # The files API can supply the diff even when we already fetched the head.
@@ -1043,6 +1085,14 @@ if [ "$VERDICT" = "accepted" ]; then
   fi
   tick "$blob_phase"
   WRITER_ADMISSION=$(writer_admission_mode) || WRITER_ADMISSION=""
+  # PB3 (.github/merger-publisher use): the slot offers its decision to the sole publisher (tools/publisher_offer.sh)
+  # instead of the dedicated writer's admission or git_merge.sh. Absent, off or shadow: today's path (PB1: shadow
+  # additionally writes a 'shadow' row).
+  if declare -F merger_publisher_use >/dev/null && merger_publisher_use; then
+    PUBLISHER_MODE=use WRITER_ADMISSION=""
+  elif publisher_shadow_mode 2>/dev/null; then
+    PUBLISHER_SHADOW=1
+  fi
   # Intake: the dedicated writer's admission names the blob at the head from this checkout (writer_admission.py), so
   # those slots fetch the head as today and it must hold the checked blob. A head that cannot be fetched here (a pull
   # ref missing, as git_merge.sh's deferral) or that lacks the checked blob is a doubt about the record: the record is
@@ -1051,6 +1101,18 @@ if [ "$VERDICT" = "accepted" ]; then
     timeout 30 git -C base fetch -q --no-tags --depth 1 origin "refs/pull/$PR/head" 2>/dev/null &&
       [[ $(git -C base rev-parse --verify -q "$HEAD_SHA:$FPATH" 2>/dev/null) == "$INTAKE_BLOB" ]] ||
       { echo "intake: the head for the dedicated writer could not be read: retried"; intake_retry; }
+    tick intakehead
+  fi
+  # Intake with the sole publisher (PB3) or its shadow: the offer names the blob at the head and the lint base from
+  # this checkout, as the dedicated writer's admission does (tools/writer_admission.py inspect). Under use: the head is
+  # fetched here and the lint reads the live main, never the dispatcher's (INTAKE_MAIN cleared, as merger_intake.sh does
+  # for today's path); a head that cannot be read is retried on today's path. A shadow offer is skipped instead
+  # (publisher_shadow_offer). Nothing here while either switch is off.
+  if (( INTAKE )) && [[ $PUBLISHER_MODE == use ]]; then
+    INTAKE_MAIN=""
+    timeout 30 git -C base fetch -q --no-tags --depth 1 origin "refs/pull/$PR/head" 2>/dev/null &&
+      [[ $(git -C base rev-parse --verify -q "$HEAD_SHA:$FPATH" 2>/dev/null) == "$INTAKE_BLOB" ]] ||
+      { echo "intake: the head for the publisher could not be read: retried"; intake_retry; }
     tick intakehead
   fi
   # main moves every few seconds (merges): lint against its latest statements, reductions and catalogue, so a proof of a
@@ -1110,7 +1172,8 @@ if [ "$VERDICT" = "accepted" ]; then
     if "${LINT_GIT[@]}" -C base checkout -q "$lint_main" -- content/proposals 2>/dev/null; then lint_props=1
     elif main_lacks_proposals "$lint_main"; then lint_props=2; fi
     (( lint_base_ready && lint_props && lint_live_main )) && lint_main_live=1   # only a complete live tree may reject
-    if (( lint_props == 1 )) && [[ -n $WRITER_ADMISSION ]] && (( lint_base_ready )); then
+    if (( lint_props == 1 )) && [[ -n $WRITER_ADMISSION || -n $PUBLISHER_SHADOW || $PUBLISHER_MODE == use ]] &&
+       (( lint_base_ready )); then
       printf '%s\n' "$lint_main" > writer-lint-base
     fi
   fi
@@ -1151,6 +1214,12 @@ tick lintprep
   else
     POL=$(python3 -I -c 'import json,os;print(json.load(open(os.environ.get("RELINT","/tmp/relint.json")))["polarity"])')
     KIND=$(python3 -I -c 'import json,os;d=json.load(open(os.environ.get("RELINT","/tmp/relint.json")));print(d["type"] if d["type"] in ("reduction","statement") else d["kind"])')
+  fi
+  # PB1/PB3: a pass that the live re-check (lint_live_retry) confirmed was checked on live main's complete tree, which is
+  # then the lint base the offer names (writer_admission.py inspect), not the tree read before. Nothing while both are off.
+  if [[ $VERDICT == accepted && ( -n $PUBLISHER_SHADOW || $PUBLISHER_MODE == use ) && " $TL" == *" lintlive="* ]] &&
+     (( lint_main_live && lint_base_ready && lint_props == 1 )); then
+    printf '%s\n' "$lint_main" > writer-lint-base
   fi
 fi
 tick lint
@@ -1246,11 +1315,29 @@ case "$VERDICT" in
     fi
     # A timed-out older writer may have released its live lease. Its saved
     # turn remains until the original trusted review makes a decision.
-    if (( ! ${EARLY_ON_MAIN:-0} )) && [[ -n ${OMA_WRITER_TURN:-} && -d ${OMA_WRITER_TURN%/*} ]] &&
+    # Under the sole publisher (PB3) the slot offers anyway: the publisher keeps that turn ahead of this row
+    # (writer_blockers), and the store orders same-path rows by filing time. A finished review is never discarded.
+    if (( ! ${EARLY_ON_MAIN:-0} )) && [[ ${PUBLISHER_MODE:-} != use && -n ${OMA_WRITER_TURN:-} && -d ${OMA_WRITER_TURN%/*} ]] &&
        ! python3 -I base/tools/merger_turn.py writer "${OMA_WRITER_TURN%/*}" "$PR" "$FPATH"; then
       echo "waiting for an older checked writer on $FPATH"
       save_writer_turn   # keep this review's place too, or a younger one could pass it while it waits for a retry
       exit 1
+    fi
+    # PB3: the sole publisher lands the decision. The slot offers it and ends: exit 0 once the store holds it, exit 75
+    # with its row and file turn kept on full, closed or any error (tools/publisher_offer.sh). Never exit 1 here.
+    if [[ ${PUBLISHER_MODE:-} == use ]] && (( ! ${EARLY_ON_MAIN:-0} )); then
+      # The publisher's eligibility read requires a ready pull request, as the merge API does.
+      # (every exit 75 keeps the review row AND saves its file turn: a younger review of the same file must not pass
+      # it while it waits for its retry)
+      # (intake: the pull request is read live before a draft is marked ready, as the merge API path does; else a no-op)
+      if jq -e '.draft == true' pr.json >/dev/null; then intake_live; fi
+      if jq -e '.draft == true' pr.json >/dev/null && ! gh pr ready "$PR" --repo "$REPO" >/dev/null 2>&1; then
+        save_writer_turn
+        echo "publisher offer deferred (draft not marked ready): review row kept for retry"; exit 75
+      fi
+      source "$(dirname "${BASH_SOURCE[0]}")/publisher_offer.sh" && publisher_offer
+      save_writer_turn
+      echo "publisher offer deferred (offer unavailable): review row kept for retry"; exit 75
     fi
     if [[ ${OMA_DEDICATED_WRITER_STORE:-} == 1 &&
           ( -e $GITHUB_WORKSPACE/writer-has-claims || -e $GITHUB_WORKSPACE/writer-block-main || $WRITER_ADMISSION == use ) ]]; then
@@ -1294,6 +1381,9 @@ case "$VERDICT" in
         esac
       fi
     fi
+    if [[ -n ${PUBLISHER_SHADOW:-} ]] && (( ! ${EARLY_ON_MAIN:-0} )) && jq -e '.draft == false' pr.json >/dev/null 2>&1; then
+      publisher_shadow_offer || :
+    fi
     # Everything Lean accepts is merged and credited at once (no human gate). A proof of an open problem shows
     # on the site as "proof accepted, statement being verified" until its formal statement is checked against
     # the original problem (content/open_review.json); a statement merged here is checked the same way.
@@ -1334,7 +1424,15 @@ case "$VERDICT" in
       # git_merge.sh could not confirm the head it deferred (moved, or its pull ref missing: the alternate read needs
       # today's per-review check): the retry takes today's path.
       if [ "$GMRC" = 3 ] && [[ -e intake-head.flag ]]; then intake_drop; fi
-      if [ "$GMRC" = 3 ]; then exit 1; fi  # The original review row stays available after a deferred grouped push.
+      if [ "$GMRC" = 3 ]; then  # The original review row stays available after a deferred grouped push.
+        # Cut-over: git_merge.sh is inert once the sole publisher owns main. Offer this finished review instead of
+        # discarding it (exit 0 when stored, else 75 with the row kept).
+        if declare -F merger_publisher_use >/dev/null && merger_publisher_use; then
+          source "$(dirname "${BASH_SOURCE[0]}")/publisher_offer.sh" && publisher_offer
+          exit 75
+        fi
+        exit 1
+      fi
       if [ "$GMRC" = 4 ]; then land_audit_hold "on the main it was to be pushed on"; fi
       if [ "$MERGED" = 0 ] && [ "$GMRC" != 2 ]; then
       # (the land audit: the merge API cannot pin the main it merges on; a checking server's accept goes through it only
