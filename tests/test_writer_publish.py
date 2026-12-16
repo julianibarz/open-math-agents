@@ -293,6 +293,39 @@ class PublisherTest(unittest.TestCase):
         self.assertTrue(writer.land_stopped(self.root, self.repo, self.git('rev-parse', 'HEAD')))
         self.git('switch', '-q', 'main')
 
+    def test_site_rows_keep_their_land_audit_line_for_the_publishers_commit(self):
+        # (the sole publisher: a land-mode [site] file's "Land-audit:" line (tools/site_batch.sh message()) is kept in
+        # its own row (writer_admission.site_rows) and carried by the publisher's [site] commit (site_message); a line
+        # that names a file the row does not land is refused (lane_problem))
+        import writer_admission as admission
+        env = 'e' * 40
+        files = {'proofs/known1.lean': 'b' * 40, 'statements/s1.lean': 'c' * 40}
+        receipts = [dict(seq=n, path=p, handle='alice', entry=f'{n:064x}', blob=b, claim='c1')
+                    for n, (p, b) in enumerate(files.items(), 1)]
+        message = ('[site] 2 files (claim c1)\n\n'
+                   + ''.join(f"Receipt: {r['seq']} {r['path']} alice {r['entry']}\n" for r in receipts)
+                   + f'Land-audit: leanfast proofs/known1.lean {env}\nSubmitted-by: alice (agent: a; model: m)')
+        request = dict(files=[dict(path=p, blob=b, mode='new') for p, b in files.items()], receipts=receipts,
+                       parents=[], checked_base=self.main, commit='d' * 40, message=message, claim='c1',
+                       objects_ref='refs/tags/oma-lane/site/c1/dddddddddddd')
+        rows = admission.site_rows(admission.lane_request('site', 'c1', 'a' * 40, '2026-12-13T10:00:00Z', request))
+        lines = {row['files'][0]['path']: [line for line in row['landing']['message'].splitlines()
+                                           if line.startswith('Land-audit: ')] for row in rows}
+        self.assertEqual(lines, {'proofs/known1.lean': [f'Land-audit: leanfast proofs/known1.lean {env}'],
+                                 'statements/s1.lean': []})
+        for row in rows:
+            self.assertIsNone(writer.lane_problem(dict(row, id=1)))
+        body = writer.site_message(rows).splitlines()
+        self.assertEqual(body[4:], [f'Land-audit: leanfast proofs/known1.lean {env}',
+                                    'Submitted-by: alice (agent: a; model: m)'])
+        self.assertEqual(sorted(body[2:4]), [f'Receipt: 1 proofs/known1.lean alice {1:064x}',
+                                             f'Receipt: 2 statements/s1.lean alice {2:064x}'])
+        statement = next(row for row in rows if row['files'][0]['path'] == 'statements/s1.lean')
+        for forged in (f'Land-audit: leanfast proofs/known1.lean {env}', 'Land-audit: leanfast statements/s1.lean x'):
+            row = dict(statement, landing=dict(statement['landing'],
+                                               message=statement['landing']['message'] + forged + '\n'))
+            self.assertEqual(writer.lane_problem(dict(row, id=1)), 'invalid', forged)
+
     def test_growing_group_reuses_only_positive_checks_for_identical_inputs(self):
         validated = set()
 

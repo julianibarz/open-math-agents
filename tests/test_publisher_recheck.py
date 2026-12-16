@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import time
 import unittest
@@ -122,7 +123,7 @@ class LaneRecheck(fixture.PublisherTest):
         self.assertEqual(writer_admission.offer(item), 'acknowledged')
         return head
 
-    def offer_site(self, claim, files, base=None, at='2026-12-13T10:02:00Z', seq=1, times=None):
+    def offer_site(self, claim, files, base=None, at='2026-12-13T10:02:00Z', seq=1, times=None, audit=None):
         base = base or self.remote_main()
         commit = self.commit_on(base, files, f'staging {claim}')
         stage = f'refs/tags/oma-lane/site/{claim}/{commit[:12]}'
@@ -132,6 +133,8 @@ class LaneRecheck(fixture.PublisherTest):
                     for n, (p, b) in enumerate(blobs.items())]
         message = (f'[site] {len(files)} files (claim {claim})\n\n'
                    + ''.join(f"Receipt: {r['seq']} {r['path']} alice {r['entry']}\n" for r in receipts)
+                   # (land mode: the checking server's accepts, as tools/site_batch.sh message() names them)
+                   + ''.join(f'Land-audit: leanfast {path} {env}\n' for path, env in (audit or {}).items())
                    + 'Submitted-by: alice (agent: a; model: m)')
         # (the receipt set's key, as tools/site_batch.sh lane_site_key: the rest of a split row is a new head)
         key = hashlib.sha1(''.join(sorted(f"{r['seq']} {r['entry']}\n" for r in receipts)).encode()).hexdigest()
@@ -552,6 +555,108 @@ class LaneRecheck(fixture.PublisherTest):
             body = writer.git(self.private, 'log', '-1', '--format=%B', commit).splitlines()
             self.assertEqual(body[-1], writer.PUBLISHED_BY, body)
             self.assertEqual(body.count(writer.PUBLISHED_BY), 1, body)
+
+    # --- the land audit (tools/land_audit.py) on the publisher's landings ---------------------------------------------
+    def fast_checker_offers(self, env):
+        """PR row 1 a stock accept, PR row 2 the checking server's accept (this runner's trusted batch verdict file says
+        so, as tools/batch_verdicts.sh writes it); [site] claim c1 a land-mode accept (its Land-audit: line), claim c2
+        checked here."""
+        for row in self.rows[:2]:
+            if row['pr'] == 2:
+                vid = f"b2-{row['head'][:12]}"
+                row['queue_row'] = f"{vid}\t{row['head']}\t3\turl\ttime\tsuccess\tbatch #2\tbatch"
+                (self.root / 'batch' / vid).mkdir(parents=True)
+                (self.root / 'batch' / vid / 'verdict.json').write_text(json.dumps(
+                    dict(verdict='accepted', problem='known2', checker='remote', env_commit=env)))
+            self.offer_pr(row)
+        statement = 'import Mathlib\nnamespace OMA.S_x\ntheorem main : True := trivial\nend OMA.S_x\n'
+        fast = self.offer_site('c1', {'proofs/known3.lean': PROOF}, seq=5, audit={'proofs/known3.lean': env})
+        stock = self.offer_site('c2', {'statements/known9.lean': statement}, seq=7)
+        return fast, stock
+
+    def census_plan(self, start, main):
+        """tools/land_audit.py plan over origin's main from `start`: the items the audit queues."""
+        mirror, state, out = self.root / 'audit-mirror.git', self.root / 'audit-state', self.root / 'audit-plan'
+        writer.git(self.root, 'clone', '-q', '--bare', self.remote.as_uri(), mirror)
+        state.mkdir()
+        run = subprocess.run([sys.executable, '-I', str(TOOLS / 'land_audit.py'), 'plan', '--repo', str(mirror),
+                              '--state', str(state), '--out', str(out), '--main', main, '--start-at', start,
+                              '--max-items', '20', '--now', str(int(time.time()))],
+                             capture_output=True, text=True, timeout=300)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return [json.loads(line) for line in (out / 'queue.jsonl').read_text().splitlines() if line.strip()]
+
+    def test_fast_checker_landings_carry_the_land_audit_lines_the_census_reads(self):
+        # The sole publisher lands a land-mode [site] row (the checking server's accept) and a [batch] remote accept's
+        # PR row: each landing names it on a "Land-audit:" line, as tools/site_batch.sh and tools/git_merge.sh do, and
+        # tools/land_audit.py plan queues both (the [site] commit of two claims, "(claims c1 c2)", included); the stock
+        # [site] row and the stock PR row are not named.
+        env = 'e' * 40
+        publisher = self.start()
+        fast, stock = self.fast_checker_offers(env)
+        before, after = self.turn(publisher)
+        self.assertEqual(self.outcome('site', 'c1', fast), f'merged 5={after}')
+        self.assertEqual(self.outcome('site', 'c2', stock), f'merged 7={after}')
+        self.assertEqual(sql("SELECT string_agg(disposition, ' ' ORDER BY pr) FROM merger_handoff.review "
+                             "WHERE lane = 'pr'"), 'merged merged')
+        site = writer.git(self.private, 'log', '-1', '--format=%ce|%P|%B', after)
+        email, parents, _ = site.split('|', 2)
+        self.assertEqual((email, len(parents.split())), ('41898282+github-actions[bot]@users.noreply.github.com', 1))
+        self.assertIn('[site] 2 files (claims c1 c2)', site)
+        self.assertIn(f'Land-audit: leanfast proofs/known3.lean {env}\n', site)
+        self.assertNotIn('Land-audit: leanfast statements/', site)
+        merges = {}
+        for commit in writer.git(self.private, 'log', '--first-parent', '--format=%H', f'{before}..{after}').split():
+            subject = writer.git(self.private, 'log', '-1', '--format=%s', commit)
+            merges[subject] = writer.git(self.private, 'log', '-1', '--format=%B', commit)
+        self.assertIn(f'Land-audit: leanfast proofs/known2.lean {env}', merges['proofs/known2.lean (#2)'])
+        self.assertNotIn('Land-audit:', merges['proofs/known1.lean (#1)'])
+        items = self.census_plan(before, after)
+        got = sorted((item['source'], item.get('path') or item.get('named'), item.get('env'), item.get('pr'))
+                     for item in items)
+        self.assertEqual(got, [('batch-remote', 'proofs/known2.lean', env, 2),
+                               ('site', 'proofs/known3.lean', env, None)])
+
+    def test_fast_checker_rows_are_held_not_landed_under_the_land_audit_stop(self):
+        # .github/land-audit-stop on main: the checking server's accepts wait for the stock check. The PR row goes back
+        # to review marked held (done/landhold.<pr>.<head>: the census lists its head at once), the [site] row back to
+        # its lane about its file (site_batch.sh keeps its place; plan() then sends it to the stock check); the stock
+        # rows land. Then the stop read right before the push (final_check): a turn whose build saw no stop holds them
+        # too.
+        env = 'e' * 40
+        publisher = self.start()
+        fast, stock = self.fast_checker_offers(env)
+        stopped = self.advance_main({'.github/land-audit-stop': 'MISMATCH\n'}, 'land audit: stop')
+        publisher.observe()
+        before, after = self.turn(publisher)
+        self.assertEqual(before, stopped)
+        self.assertEqual(self.outcome('site', 'c1', fast), 'returned land-audit-stop proofs/known3.lean')
+        self.assertEqual(self.outcome('site', 'c2', stock), f'merged 7={after}')
+        self.assertEqual(sql("SELECT string_agg(pr || ' ' || disposition, ',' ORDER BY pr) FROM merger_handoff.review "
+                             "WHERE lane = 'pr'"), '1 merged,2 retry')
+        self.assertEqual(sorted(p.name for p in (self.root / 'done').glob('landhold.*')),
+                         [f"landhold.2.{self.rows[1]['head']}"])
+        landed = writer.git(self.private, 'diff-tree', '-r', '--name-only', before, after).split()
+        self.assertEqual(sorted(landed), ['proofs/known1.lean', 'statements/known9.lean'])
+        # (the final read: the stop not seen while the chain was built, seen right before the push)
+        head3 = self.rows[2]['head']
+        self.rows[2]['queue_row'] = f"b3-{head3[:12]}\t{head3}\t3\turl\ttime\tsuccess\tbatch #3\tbatch"
+        self.offer_pr(self.rows[2])   # (no verdict file on this runner: taken as the server's accept)
+        late = self.offer_site('c3', {'proofs/known2.lean': PROOF}, base=stopped, seq=9,
+                               audit={'proofs/known2.lean': env})
+        reads = []
+
+        def stop_read_late(root, repo, main):
+            reads.append(main)
+            return len(reads) > 2   # (land_audit_rows, then lane_check: no stop; final_check: the stop)
+
+        with patch.object(writer, 'land_stopped', stop_read_late):
+            before, after = self.turn(publisher)
+        self.assertEqual(after, before)
+        self.assertGreaterEqual(len(reads), 3)
+        self.assertEqual(self.outcome('site', 'c3', late), 'returned land-audit-stop proofs/known2.lean')
+        self.assertEqual(sql("SELECT disposition FROM merger_handoff.review WHERE lane = 'pr' AND pr = 3"), 'retry')
+        self.assertTrue((self.root / 'done' / f"landhold.3.{self.rows[2]['head']}").exists())
 
     def test_rows_whose_filing_orders_crossed_land_each_file_in_its_paths_order(self):
         # Round 11: a [site] claim S {x 10:00, y 10:30} and a [batch] row B {x, y 10:10}. Rounds 8-10 split S (its y given
