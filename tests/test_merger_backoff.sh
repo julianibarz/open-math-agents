@@ -90,6 +90,37 @@ for _ in $(seq 1 2100); do echo "$t S"; done >> "$ROOT/gh-health.tsv"
 GH_BACKOFF_LAST=0; github_backoff_update "$t" 54
 (( $(wc -l < "$ROOT/gh-health.tsv") == 400 )) || fail "not trimmed"
 
+
+# 16 Dec: a gitmon fail-fast refusal pauses admissions at the next update (20 s, doubling while refusals continue,
+# at most 240 s; a quiet minute resets), without changing the cap; 'head: unread' counts as a failed read.
+echo "use $(( now + 86400 ))" > "$control"
+: > "$ROOT/gh-health.tsv"; GH_BACKOFF_CAP=0; GH_BACKOFF_UNTIL=0; GH_BACKOFF_PAUSE=0; GH_BACKOFF_SINCE=0; GH_FF_PAUSE=0; GH_FF_SINCE=0
+W1=$(mktemp -d); echo "fatal: remote error: gitmon refuses to schedule us: fail-fast:network" > "$W1/log.txt"
+github_backoff_record 1 "$W1/log.txt"
+grep -q ' G$' "$ROOT/gh-health.tsv" || fail "fail-fast not marked"
+t=$(( t + 1000 )); sed -i "s/^[0-9]* /$t /" "$ROOT/gh-health.tsv"; GH_BACKOFF_LAST=0
+github_backoff_update "$t" 54
+(( GH_FF_PAUSE == 20 && GH_BACKOFF_UNTIL == t + 20 && GH_BACKOFF_CAP == 0 )) || fail "fail-fast pause: $GH_FF_PAUSE $GH_BACKOFF_UNTIL $GH_BACKOFF_CAP"
+RUNNING_REVIEWS=0; ! github_backoff_admits "$t" || fail "fail-fast pause admits"
+github_backoff_admits "$(( t + 20 ))" || fail "fail-fast pause outlives 20 s"
+t2=$(( t + 60 )); echo "$t2 G" >> "$ROOT/gh-health.tsv"; GH_BACKOFF_LAST=0; github_backoff_update "$t2" 54
+(( GH_FF_PAUSE == 40 )) || fail "repeat refusal did not double: $GH_FF_PAUSE"
+GH_BACKOFF_LAST=0; github_backoff_update "$(( t2 + 61 ))" 54; (( GH_FF_PAUSE == 40 )) || fail "a refusal counted twice"
+for i in 1 2 3 4 5; do t2=$(( t2 + 70 )); echo "$t2 G" >> "$ROOT/gh-health.tsv"; GH_BACKOFF_LAST=0; github_backoff_update "$t2" 54; done
+(( GH_FF_PAUSE == 240 )) || fail "fail-fast pause not capped at 240: $GH_FF_PAUSE"
+t2=$(( t2 + 400 )); echo "$t2 G" >> "$ROOT/gh-health.tsv"; GH_BACKOFF_LAST=0; github_backoff_update "$t2" 54
+(( GH_FF_PAUSE == 20 )) || fail "quiet spell did not reset: $GH_FF_PAUSE"
+mkdir -p "$ROOT/base/.github"; echo off > "$ROOT/base/.github/merger-git-backoff"
+t2=$(( t2 + 400 )); echo "$t2 G" >> "$ROOT/gh-health.tsv"; GH_BACKOFF_LAST=0; GH_BACKOFF_UNTIL=0; github_backoff_update "$t2" 54
+(( GH_BACKOFF_UNTIL == 0 )) || fail "switch off still pauses on fail-fast"
+: > "$ROOT/gh-health.tsv"; github_backoff_record 1 "$W1/log.txt"; ! grep -q ' G$' "$ROOT/gh-health.tsv" || fail "switch off still marks"
+rm -f "$ROOT/base/.github/merger-git-backoff"
+echo "git_merge: the pull request's head moved (refs/pull/291423/head: unread, checked abc)" > "$W1/log.txt"
+: > "$ROOT/gh-health.tsv"; github_backoff_record 1 "$W1/log.txt"; grep -q ' F$' "$ROOT/gh-health.tsv" || fail "head unread not counted"
+echo "the pull request's head moved (refs/pull/12/head: 0123abc, checked abc)" > "$W1/log.txt"
+: > "$ROOT/gh-health.tsv"; github_backoff_record 1 "$W1/log.txt"; [[ ! -s $ROOT/gh-health.tsv ]] || fail "a real head move counted"
+rm -rf "$W1"
+
 # merger_loop.sh loads it, records each worker and checks it at admission.
 loop="$repo/tools/merger_loop.sh"
 grep -q 'source "$ROOT/base/tools/merger_backoff.sh"' "$loop" || fail "not sourced"

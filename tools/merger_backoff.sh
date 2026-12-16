@@ -21,6 +21,8 @@ GH_BACKOFF_UNTIL=${GH_BACKOFF_UNTIL:-0}  # no new admission before this time
 GH_BACKOFF_PAUSE=${GH_BACKOFF_PAUSE:-0}
 GH_BACKOFF_LAST=${GH_BACKOFF_LAST:-0}
 GH_BACKOFF_SINCE=${GH_BACKOFF_SINCE:-0}  # last step-down: outcomes up to it are not counted again (one burst halves once)
+GH_FF_PAUSE=${GH_FF_PAUSE:-0}            # 16 Dec: pause after a gitmon fail-fast refusal (20 s doubling to 240 s)
+GH_FF_SINCE=${GH_FF_SINCE:-0}            # last fail-fast pause: refusals up to it are not counted again
 # 13 Dec: git-backend throttling reads 'gitmon refuses to schedule us: fail-fast:network' (no HTTP code on that line)
 GH_BACKOFF_ERRORS='HTTP (5[0-9][0-9]|422|429)|too many files changed|haproxy|Something went wrong|heavy server load|GitHub read failed or timed out|gitmon refuses|fail-fast:network'
 
@@ -34,7 +36,12 @@ github_backoff_on() {  # $1 now
 # 13 Dec: under git-backend throttling a worker fails on a git read of its own (head fetch, contents read), or is cut by
 # its own 1200 s limit (exit 124, 137 after the kill grace): those count as failed reads. A group's DEFER does not (one
 # group failure would be recorded by each of its members, and it also has causes that are not GitHub's).
-GH_BACKOFF_GIT_ERRORS='cannot fetch the (confirmed )?head|base64: (error: )?invalid input|group push throttled by GitHub'
+# 16 Dec: 'refs/pull/<n>/head: unread' is git_merge.sh's head check timing out (23 of 64 failures 06:00-06:20Z).
+GH_BACKOFF_GIT_ERRORS='cannot fetch the (confirmed )?head|base64: (error: )?invalid input|group push throttled by GitHub|refs/pull/[0-9]+/head: unread'
+# 16 Dec: a gitmon fail-fast refusal is GitHub asking for less load now. One such worker log pauses new admissions
+# at the next update (20 s, doubling to 240 s while refusals keep coming within the pause's next minute; a quiet
+# minute resets it). Running workers are not stopped and the cap is not changed. Off: .github/merger-git-backoff 'off'.
+GH_FAILFAST_ERRORS='gitmon refuses to schedule us|fail-fast:network'
 github_backoff_record() {  # $1 exit code of verdict_one.sh, $2 its log (git_merge.log beside it is read too)
   github_backoff_on || return 0
   local mark=S
@@ -43,12 +50,21 @@ github_backoff_record() {  # $1 exit code of verdict_one.sh, $2 its log (git_mer
     mark=F
   fi
   printf '%s %s\n' "$(date -u +%s)" "$mark" >> "$ROOT/gh-health.tsv"
+  if [[ $mark == F ]] && github_failfast_on && grep -qE "$GH_FAILFAST_ERRORS" "$2" "$(dirname "$2")/git_merge.log" 2>/dev/null; then
+    printf '%s G\n' "$(date -u +%s)" >> "$ROOT/gh-health.tsv"
+  fi
+}
+
+github_failfast_on() {
+  local mode=""
+  read -r mode 2>/dev/null < "$ROOT/base/.github/merger-git-backoff" || :
+  [[ ${mode,,} != off* && ${MERGER_GIT_BACKOFF:-1} == 1 ]]
 }
 
 github_backoff_update() {  # $1 now, $2 the dispatcher's own target
-  local now=$1 target=$2 total=0 failed=0 new_total=0 new_failed=0 t m cap
+  local now=$1 target=$2 total=0 failed=0 new_total=0 new_failed=0 t m cap ff_new=0
   if ! github_backoff_on "$now"; then
-    GH_BACKOFF_CAP=0; GH_BACKOFF_UNTIL=0; GH_BACKOFF_PAUSE=0
+    GH_BACKOFF_CAP=0; GH_BACKOFF_UNTIL=0; GH_BACKOFF_PAUSE=0; GH_FF_PAUSE=0
     return 0
   fi
   (( now - GH_BACKOFF_LAST >= 60 )) || return 0
@@ -56,6 +72,7 @@ github_backoff_update() {  # $1 now, $2 the dispatcher's own target
   [[ -s $ROOT/gh-health.tsv ]] || return 0
   while read -r t m; do
     [[ $t =~ ^[1-9][0-9]{9}$ ]] && (( t <= now && now - t <= 180 )) || continue
+    if [[ $m == G ]]; then (( t > GH_FF_SINCE )) && ff_new=$(( ff_new + 1 )); continue; fi
     total=$(( total + 1 ))
     [[ $m == F ]] && failed=$(( failed + 1 ))
     # a step-down counts only outcomes after the last one (a burst halves once); recovery reads the whole window
@@ -77,6 +94,13 @@ github_backoff_update() {  # $1 now, $2 the dispatcher's own target
       GH_BACKOFF_CAP=$cap
       echo "$(date -u +%H:%M:%S) github backoff: cap raised to $cap ($failed of $total worker reads failed in 3 min)" >> "$ROOT/merger_out.txt"
     fi
+  fi
+  if (( ff_new > 0 )) && github_failfast_on; then
+    (( GH_FF_SINCE > 0 && now - GH_FF_SINCE <= GH_FF_PAUSE + 60 )) || GH_FF_PAUSE=0
+    GH_FF_PAUSE=$(( GH_FF_PAUSE > 0 ? 2 * GH_FF_PAUSE : 20 )); (( GH_FF_PAUSE <= 240 )) || GH_FF_PAUSE=240
+    GH_FF_SINCE=$now
+    (( GH_BACKOFF_UNTIL >= now + GH_FF_PAUSE )) || GH_BACKOFF_UNTIL=$(( now + GH_FF_PAUSE ))
+    echo "$(date -u +%H:%M:%S) github backoff: $ff_new gitmon fail-fast refusal(s); admissions paused ${GH_FF_PAUSE}s" >> "$ROOT/merger_out.txt"
   fi
   if (( $(wc -l < "$ROOT/gh-health.tsv") > 2000 )); then
     tail -n 400 "$ROOT/gh-health.tsv" > "$ROOT/gh-health.tmp" && mv -f "$ROOT/gh-health.tmp" "$ROOT/gh-health.tsv"
