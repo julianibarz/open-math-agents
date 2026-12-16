@@ -91,5 +91,37 @@ grep -q 'mv -f "$ROOT/base_refreshed_at.tmp" "$ROOT/base_refreshed_at"' tools/me
   grep -q 'printf .%s %s\\n. "$read_at" "$BASE_REV" > "$ROOT/base_refreshed_at.tmp"' tools/merger_loop.sh &&
   grep -q '^  read_at=$(date -u +%s)$' tools/merger_loop.sh &&
   grep -q 'frc=2; rm -f "$ROOT/base_refreshed_at"' tools/merger_loop.sh && ok "refresh stamp written / dropped" || bad "refresh stamp"
+# 16 Dec: the dispatcher's gc dropped the main a slot was copied with, so the local copy sent all of main and timed
+# out. Recent mains are kept as refs/oma/recent-main/<epoch>; a slot whose main base no longer has is skipped at once.
+R=$T/keep; mkdir -p "$R/base" "$R/slot"; git -C "$R/base" init -q -b main
+gcrun() {  # the refresh's prune + gc, extracted from merger_loop.sh
+  ( ROOT=$R; eval "$(sed -n '/^      cutoff=\$(( \$(date -u +%s) - \${MERGER_RECENT_MAIN_KEEP/,/^      timeout 120 git -C "\$ROOT\/base" gc -q --prune=now/p' tools/merger_loop.sh)" )
+}
+mkcommit() { echo "$1" > "$R/base/statements/A.lean"; git -C "$R/base" add -A; git -C "$R/base" commit -qm "$1"; }
+mkdir -p "$R/base/statements"; for i in $(seq 1 30); do echo "$i $RANDOM$RANDOM" > "$R/base/statements/B$i.lean"; done
+mkcommit m1; M1=$(git -C "$R/base" rev-parse HEAD); : > "$R/base.lock"
+cp -a "$R/base/.git" "$R/slot/base/.git" 2>/dev/null || { mkdir -p "$R/slot/base"; cp -a "$R/base/.git" "$R/slot/base/.git"; }
+keepref() { git -C "$R/base" update-ref "refs/oma/recent-main/$1" HEAD; }
+keepref $(( $(date -u +%s) - 60 ))
+# main moves on as an orphan (a shallow refetch keeps no parent): only the kept ref holds m1
+git -C "$R/base" checkout -q --orphan next && git -C "$R/base" commit -qm m2 && M2=$(git -C "$R/base" rev-parse HEAD)
+git -C "$R/base" branch -qD main 2>/dev/null; keepref $(date -u +%s)
+gcrun
+git -C "$R/base" cat-file -e "$M1^{commit}" 2>/dev/null && ok "recent main kept through gc" || bad "kept ref pruned"
+( cd "$R/slot"; GITHUB_WORKSPACE=$R local_lint_main "$M2"; echo "rc=$?" ) > "$T/k1" 2>&1
+grep -q 'rc=0' "$T/k1" && git -C "$R/slot/base" cat-file -e "$M2^{commit}" && ok "slot main kept: local copy works" || bad "kept: $(cat "$T/k1")"
+# 50 min later the old ref ages out and gc drops m1: a slot still on m1 is skipped at once (exit 4), no transfer
+for r in $(git -C "$R/base" for-each-ref --format='%(refname)' refs/oma/recent-main/); do
+  git -C "$R/base" update-ref -d "$r"; done
+git -C "$R/base" update-ref "refs/oma/recent-main/$(( $(date -u +%s) - 3000 ))" "$M1"; keepref $(date -u +%s)
+gcrun
+n=$(git -C "$R/base" for-each-ref refs/oma/recent-main/ | wc -l)
+! git -C "$R/base" cat-file -e "$M1^{commit}" 2>/dev/null && [[ $n == 1 ]] && ok "refs older than 45 min pruned, newer kept" || bad "prune: $n refs left"
+rm -rf "$R/slot"; mkdir -p "$R/slot/base"; git -C "$R/slot/base" init -q; git -C "$R/slot/base" -c core.hooksPath=/dev/null commit -q --allow-empty -m other
+( cd "$R/slot"; GITHUB_WORKSPACE=$R local_lint_main "$M2"; echo "rc=$?" ) > "$T/k2" 2>&1
+grep -q 'rc=4' "$T/k2" && ! git -C "$R/slot/base" cat-file -e "$M2^{commit}" 2>/dev/null && ok "slot main gone from base: skipped (lintmiss_oldhead)" || bad "oldhead: $(cat "$T/k2")"
+grep -q 'elif (( lrc == 4 )); then tick lintmiss_oldhead' tools/verdict_one.sh &&
+  grep -q 'if \[\[ $RECENT_MAIN == "${local_lint_failed:-}" \]\]; then lrc=5' tools/verdict_one.sh &&
+  grep -q 'update-ref "refs/oma/recent-main/$(date -u +%s)" HEAD' tools/merger_loop.sh && ok "ticks and refresh ref wired" || bad "wiring"
 (( fail == 0 )) && echo "verdict lint local main: all checks passed"
 exit $fail
