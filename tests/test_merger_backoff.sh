@@ -112,7 +112,7 @@ GH_BACKOFF_CAP=4; GH_BACKOFF_LAST=0; for _ in 1 2 3 4; do echo "$(( f + 31 )) S"
 github_backoff_update "$(( f + 31 ))" 54; (( GH_BACKOFF_UNTIL == 0 )) || fail "setup: no recovery"
 ! github_backoff_admits "$(( f + 31 ))" || fail "recovery cut the fail-fast pause"
 GH_BACKOFF_LAST=0; for _ in $(seq 8); do echo "$(( f + 32 )) F" >> "$ROOT/gh-health.tsv"; done
-github_backoff_update "$(( f + 32 ))" 54; ! github_backoff_admits "$(( f + 60 ))" || fail "step-down shortened the pause"
+github_backoff_update "$(( f + 32 ))" 54; (( GH_BACKOFF_UNTIL < f + 65 )) && ! github_backoff_admits "$(( f + 65 ))" || fail "step-down shortened the pause"
 GH_BACKOFF_CAP=0; GH_BACKOFF_UNTIL=0; GH_BACKOFF_PAUSE=0; : > "$ROOT/gh-health.tsv"
 # a refusal 41 s after the end doubles again; then capped at 240
 echo "$(( f + 111 ))" >> "$ROOT/gh-failfast.tsv"; github_failfast_update "$(( f + 111 ))"
