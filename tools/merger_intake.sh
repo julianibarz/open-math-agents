@@ -133,6 +133,11 @@ intake_graphql() {  # $1 root, $2 query file, $3 answer file. GraphQL answers wi
      jq -e '[.errors[]? | objects | .type] | any(. == "RATE_LIMITED")' "$3" >/dev/null 2>&1; then
     intake_note_limited "$1"
   fi
+  # A gitmon fail-fast refusal (gh's error output only) is also noted for the dispatcher at once, as the workers'
+  # note_failfast does: one epoch line in gh-failfast.tsv, so github_failfast_update pauses new admissions.
+  if grep -qE 'gitmon refuses to schedule us|fail-fast:network' "$3.err" 2>/dev/null; then
+    date -u +%s >> "$1/gh-failfast.tsv" 2>/dev/null || :
+  fi
   jq -e '.data.repository | type == "object"' "$3" >/dev/null 2>&1
 }
 
