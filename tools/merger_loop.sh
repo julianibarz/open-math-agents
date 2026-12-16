@@ -151,6 +151,9 @@ source "$ROOT/base/tools/merger_order.sh" || exit 1
 source "$ROOT/base/tools/merger_pick.sh" || exit 1
 source "$ROOT/base/tools/merger_batch_dispatch.sh" || exit 1
 source "$ROOT/base/tools/merger_backoff.sh" || exit 1
+# Intake batch (switch .github/merger-intake): reviews read from one GraphQL query per 32 queued pull requests and the
+# dispatcher's own main; a token bucket slows admissions on 429/gitmon. Missing on an older main: nothing changes.
+if [[ -r "$ROOT/base/tools/merger_intake.sh" ]]; then source "$ROOT/base/tools/merger_intake.sh" || exit 1; fi
 source "$ROOT/base/tools/flagged_hold.sh" || exit 1   # flagged statements: proofs held (verdict_one.sh)
 source "$ROOT/base/tools/site_receipt.sh" || exit 1   # site submissions, step 3: yield to earlier site receipts
 ORDER_DIR=""; ORDER_ROWS="$ROOT/review-rows"
@@ -394,7 +397,7 @@ configure_durable_writer() {
 # to the branch merger-state, as one commit that replaces the previous one, and read back by the next merger: a
 # hand-over used to drop the whole queue (2,805 items on 28 November). Git, not the API: no budget. Never main.
 state_save() {
-  local D="$ROOT/state_out" G="git -C $ROOT/base" T C F; rm -rf "$D" && mkdir -p "$D" || return 1
+  local D="$ROOT/state_out" G="git -C $ROOT/base" T C F INTAKE_OFF; rm -rf "$D" && mkdir -p "$D" || return 1
   # An unreadable queue or receipt directory must leave the previous checkpoint in place.
   : > "$D/writer-turns.tsv" || return 1
   cp "$ROOT/queue.tsv" "$D/queue.tsv" || return 1
@@ -469,7 +472,12 @@ for line in sys.stdin.buffer:
   if [[ -f "$ROOT/writer-selection.json" ]]; then
     cp "$ROOT/writer-selection.json" "$D/writer-selection.json" || return 1
   else : > "$D/writer-selection.json" || return 1; fi
-  T=$(for F in queue.tsv publications.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv flaghold.tsv saved vlog.txt status.txt writer-decisions.log writer-selection.json; do
+  # Intake (tools/merger_intake.sh): heads whose reviews gave up their record; the file exists only when there are any
+  # (so with the switch off the checkpoint is the same as without it).
+  INTAKE_OFF=()
+  if declare -F intake_off_save >/dev/null; then intake_off_save "$D" || :; fi
+  [[ ! -s "$D/intake-off.tsv" ]] || INTAKE_OFF=(intake-off.tsv)
+  T=$(for F in queue.tsv publications.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv flaghold.tsv saved vlog.txt status.txt writer-decisions.log writer-selection.json "${INTAKE_OFF[@]}"; do
         printf '100644 blob %s\t%s\n' "$($G hash-object -w "$D/$F")" "$F"; done | $G mktree) || return 0
   C=$($G -c user.name=oma-merger -c user.email=oma-merger@users.noreply.github.com commit-tree "$T" -m "merger state") || return 0
   timeout 60 $G push -q --force origin "$C:refs/heads/merger-state" 2>/dev/null && echo "merger: state saved ($(wc -l < "$D/queue.tsv") queued)"
@@ -522,6 +530,11 @@ state_load() {  # a new merger (not a restart in place): what the previous one l
   done < "$D/flaghold.tsv"
   if [[ -s "$D/writer-decisions.log" ]]; then
     mv "$D/writer-decisions.log" "$ROOT/writer-decisions.log" || return 1
+  fi
+  # intake markers of heads whose reviews gave up their record (state_save; absent from most checkpoints)
+  if grep -Fqx intake-off.tsv <<< "$files" && declare -F intake_off_load >/dev/null; then
+    $G show "$ref:intake-off.tsv" > "$D/intake-off.tsv" && intake_off_load "$D/intake-off.tsv" ||
+      echo "merger: intake markers not restored" >&2
   fi
   if [[ -s "$D/writer-receipt.cursor" ]]; then
     mv "$D/writer-receipt.cursor" "$ROOT/writer-receipt.cursor" || return 1
@@ -813,6 +826,7 @@ dispatcher_refresh() {
   fi
   REFRESH_SKIPPED=0 REFRESH_FAILS=0
   LAST_REFRESH=$(date -u +%s)
+  if declare -F intake_note_main >/dev/null; then intake_note_main "$ROOT" || :; fi
   return 0
 }
 declare -A SYNCED=() SYNCED_AT=() SYNC_RETRY=() SYNC_PIDS=() SYNC_REVS=() SYNC_NEED=()
@@ -1633,7 +1647,11 @@ while [ "$(date -u +%s)" -lt "$END" ]; do
       WRITER_CREDIT_PID=$!
     fi
   fi
-  if (( NOW - LAST_REFRESH >= 120 && NOW >= REFRESH_RETRY_AT )) && dispatcher_refresh; then
+  REFRESH_EVERY=120
+  if declare -F intake_refresh_every >/dev/null; then
+    INTAKE_REFRESH_EVERY=""; intake_refresh_every "$NOW" >/dev/null || :; REFRESH_EVERY=${INTAKE_REFRESH_EVERY:-120}
+  fi
+  if (( NOW - LAST_REFRESH >= REFRESH_EVERY && NOW >= REFRESH_RETRY_AT )) && dispatcher_refresh; then
     TKO=$(cat base/tools/merger_takeover 2>/dev/null | tr -cd '0-9')
     if [ -n "$TKO" ] && [ "$START" -lt "$TKO" ] && [ -n "${GITHUB_RUN_ID:-}" ]; then
       echo "merger: takeover asked on main: handing over to the newer job"; break
@@ -1707,6 +1725,7 @@ while [ "$(date -u +%s)" -lt "$END" ]; do
     if declare -F github_failfast_update >/dev/null; then github_failfast_update "$NOW"; fi
     trim_git_reads
   fi
+  if declare -F intake_batch >/dev/null; then intake_batch "$NOW" || :; fi
   NEW_CHECKOUT=0
   for (( i=1; i<=HIGH_SLOT; i++ )); do
     if [ -n "${SPID[$i]:-}" ] && kill -0 "${SPID[$i]}" 2>/dev/null; then continue; fi
@@ -1723,6 +1742,9 @@ while [ "$(date -u +%s)" -lt "$END" ]; do
     # preparation come before its 1200 s limit starts), so every worker ends before the final drain's deadline
     [[ -z ${END:-} ]] || (( $(date -u +%s) < END - ${MERGER_ADMIT_STOP_BEFORE_END:-180} )) || continue
     ready_review_slot "$i" || continue
+    # intake reads limited lately: fewer admissions a minute (tools/merger_intake.sh, while its switch is on); the
+    # token is taken only once the review starts (intake_bucket_take, below)
+    if declare -F intake_bucket_admits >/dev/null && ! intake_bucket_admits "$NOW"; then continue; fi
     PICKED_HEAD=""; PICKED_SETTLED=0
     if [[ "$OMA_ORDER_MODE" = use ]] || (( COALESCE_REVIEWS || ${#HELD_BATCH_ROWS[@]} || ${#DURABLE_WRITER_HEADS[@]} )); then pick_merger_row || continue; fi
     ROW=${QL[$QI]}
@@ -1783,6 +1805,7 @@ while [ "$(date -u +%s)" -lt "$END" ]; do
     if [[ -n "$PICKED_HEAD" ]]; then SLOT_HEADS[$i]=$PICKED_HEAD; fi
     REVIEW_DISPATCHED_AT=${EPOCHSECONDS:-$(date +%s)}
     ordered_verdict "$ID" "$SHA" "$ATT" "$URL" "$OLD" "$i" "$CONC" "$TITLE" "${MODE:-}" "$REVIEW_DISPATCHED_AT" & SPID[$i]=$!
+    if declare -F intake_bucket_take >/dev/null; then intake_bucket_take; fi
     exec {ORDER_FD}>&-
     RUNNING_REVIEWS=$(( RUNNING_REVIEWS + 1 ))
   done
