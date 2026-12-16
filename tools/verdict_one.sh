@@ -1222,12 +1222,15 @@ if [ "$VERDICT" = "accepted" ]; then
   elif publisher_shadow_mode 2>/dev/null; then
     PUBLISHER_SHADOW=1
   fi
+  # A gitmon fail-fast refusal of either intake head fetch below is noted for the dispatcher at once (note_failfast, as
+  # head_files does); its stderr goes to intake_head.err, out of the worker log.
   # Intake: the dedicated writer's admission names the blob at the head from this checkout (writer_admission.py), so
   # those slots fetch the head as today and it must hold the checked blob. A head that cannot be fetched here (a pull
   # ref missing, as git_merge.sh's deferral) or that lacks the checked blob is a doubt about the record: the record is
   # dropped and the retry takes today's path (its head check and recovery), never this record again.
   if (( INTAKE )) && [[ -n $WRITER_ADMISSION ]]; then
-    timeout 30 git -C base fetch -q --no-tags --depth 1 origin "refs/pull/$PR/head" 2>/dev/null &&
+    { timeout 30 git -C base fetch -q --no-tags --depth 1 origin "refs/pull/$PR/head" 2> intake_head.err ||
+        { note_failfast intake_head.err; false; }; } &&
       [[ $(git -C base rev-parse --verify -q "$HEAD_SHA:$FPATH" 2>/dev/null) == "$INTAKE_BLOB" ]] ||
       { echo "intake: the head for the dedicated writer could not be read: retried"; intake_retry; }
     tick intakehead
@@ -1239,7 +1242,8 @@ if [ "$VERDICT" = "accepted" ]; then
   # (publisher_shadow_offer). Nothing here while either switch is off.
   if (( INTAKE )) && [[ $PUBLISHER_MODE == use ]]; then
     INTAKE_MAIN=""
-    timeout 30 git -C base fetch -q --no-tags --depth 1 origin "refs/pull/$PR/head" 2>/dev/null &&
+    { timeout 30 git -C base fetch -q --no-tags --depth 1 origin "refs/pull/$PR/head" 2> intake_head.err ||
+        { note_failfast intake_head.err; false; }; } &&
       [[ $(git -C base rev-parse --verify -q "$HEAD_SHA:$FPATH" 2>/dev/null) == "$INTAKE_BLOB" ]] ||
       { echo "intake: the head for the publisher could not be read: retried"; intake_retry; }
     tick intakehead
