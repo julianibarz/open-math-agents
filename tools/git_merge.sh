@@ -45,10 +45,11 @@ printf '%s' "$FPATH" | grep -Eq "^(proofs|reductions|statements)/[A-Za-z0-9_.'-]
 # The optional narrow advertisement still reads the live remote. Only a complete
 # positive reply can replace ls-remote. Shadow mode always uses the ordinary read.
 # 16 Dec: a read GitHub refused with gitmon fail-fast is noted for the dispatcher at once (tools/merger_backoff.sh
-# github_failfast_update pauses new admissions); ff_noted keeps the end-of-worker log scan from noting it again.
+# github_failfast_update pauses new admissions). The read's stderr goes to its own file, not the worker log, so the
+# end-of-worker log scan does not note it again.
 note_failfast() {  # $1 the read's stderr file
   [[ -n ${OMA_FAILFAST_FILE:-} && -s $1 ]] && grep -qE 'gitmon refuses to schedule us|fail-fast:network' "$1" 2>/dev/null || return 0
-  date -u +%s >> "$OMA_FAILFAST_FILE" 2>/dev/null && touch ff_noted 2>/dev/null || :
+  date -u +%s >> "$OMA_FAILFAST_FILE" 2>/dev/null || :
 }
 alternate_head=0 current_seen=""
 verify_current_head() {

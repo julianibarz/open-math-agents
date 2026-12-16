@@ -41,17 +41,17 @@ github_backoff_on() {  # $1 now
 GH_BACKOFF_GIT_ERRORS='cannot fetch the (confirmed )?head|base64: (error: )?invalid input|group push throttled by GitHub|refs/pull/[0-9]+/head: unread'
 # 16 Dec: a gitmon fail-fast refusal is GitHub asking for less load now. Each refusal is one epoch line in
 # $ROOT/gh-failfast.tsv, written by the worker the moment its read is refused (verdict_one.sh / git_merge.sh
-# note_failfast) or, failing that, from its log when it ends. The dispatcher checks the file on every pass:
-# a refusal newer than the last one acted on, once no pause is running, pauses new admissions (20 s; doubled, up
-# to 240 s, when it came within GH_FF_QUIET (300) s of the previous pause's end; refusals during a pause do not
-# extend it). Running workers are not stopped and the cap is not changed. Off: .github/merger-git-backoff 'off'
+# note_failfast; that stderr stays out of the log) or, for the other reads, from its log when it ends. The dispatcher checks the file on every pass:
+# a refusal of the last 180 s made after the previous pause ended pauses new admissions (20 s; doubled, up to
+# 240 s, when it came within GH_FF_QUIET (300) s of that end; refusals during a pause neither extend it nor start
+# the next one). Running workers are not stopped and the cap is not changed. Off: .github/merger-git-backoff 'off'
 # (ends a running pause at once) or env MERGER_GIT_BACKOFF=0.
 GH_FAILFAST_ERRORS='gitmon refuses to schedule us|fail-fast:network|group push throttled by GitHub'
 github_backoff_record() {  # $1 exit code of verdict_one.sh, $2 its log (git_merge.log beside it is read too)
   github_backoff_on || return 0
   local mark=S
-  # a refusal the worker did not note itself (its read's stderr reached the log), whatever the exit code
-  if [[ ! -e $(dirname "$2")/ff_noted ]] && github_failfast_on &&
+  # a refusal whose stderr reached the log (reads noted at once keep their stderr out of it), whatever the exit code
+  if github_failfast_on &&
      grep -qE "$GH_FAILFAST_ERRORS" "$2" "$(dirname "$2")/git_merge.log" 2>/dev/null; then
     date -u +%s >> "$ROOT/gh-failfast.tsv"
   fi
@@ -109,11 +109,13 @@ github_backoff_update() {  # $1 now, $2 the dispatcher's own target
 
 github_failfast_update() {  # $1 now; every dispatcher pass (no 60 s gate)
   local now=$1 newest=0 t
-  if ! github_backoff_on "$now" || ! github_failfast_on; then GH_FF_UNTIL=0; GH_FF_PAUSE=0; return 0; fi
+  # off: no pause, and refusals noted meanwhile are never acted on later
+  if ! github_backoff_on "$now" || ! github_failfast_on; then GH_FF_UNTIL=0; GH_FF_PAUSE=0; GH_FF_SINCE=$now; return 0; fi
   (( now >= GH_FF_UNTIL )) || return 0
   [[ -s $ROOT/gh-failfast.tsv ]] || return 0
   while read -r t; do
-    [[ $t =~ ^[1-9][0-9]{9}$ ]] && (( t <= now && t > newest )) && newest=$t
+    # older than 180 s (a restart, a long-finished burst) is not a reason to pause now
+    [[ $t =~ ^[1-9][0-9]{9}$ ]] && (( t <= now && now - t <= 180 && t > newest )) && newest=$t
   done < <(tail -n 50 "$ROOT/gh-failfast.tsv")
   (( newest > GH_FF_SINCE )) || return 0
   if (( GH_FF_UNTIL > 0 && GH_FF_PAUSE > 0 && newest - GH_FF_UNTIL <= ${GH_FF_QUIET:-300} )); then
@@ -121,8 +123,9 @@ github_failfast_update() {  # $1 now; every dispatcher pass (no 60 s gate)
   else
     GH_FF_PAUSE=20
   fi
-  GH_FF_SINCE=$newest; GH_FF_UNTIL=$(( now + GH_FF_PAUSE ))
-  echo "$(date -u +%H:%M:%S) github backoff: gitmon fail-fast refusal at $(date -u -d "@$newest" +%H:%M:%S); admissions paused ${GH_FF_PAUSE}s" >> "$ROOT/merger_out.txt"
+  # refusals up to this pause's end belong to the burst it answers (from workers already running): not acted on again
+  GH_FF_UNTIL=$(( now + GH_FF_PAUSE )); GH_FF_SINCE=$GH_FF_UNTIL
+  echo "$(date -u +%H:%M:%S) github backoff: gitmon fail-fast refusal at $(date -u -d "@$newest" +%H:%M:%S 2>/dev/null || echo "$newest"); admissions paused ${GH_FF_PAUSE}s" >> "$ROOT/merger_out.txt"
   if (( $(wc -l < "$ROOT/gh-failfast.tsv") > 1000 )); then
     tail -n 50 "$ROOT/gh-failfast.tsv" > "$ROOT/gh-failfast.tmp" && mv -f "$ROOT/gh-failfast.tmp" "$ROOT/gh-failfast.tsv"
   fi

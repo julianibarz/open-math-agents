@@ -454,10 +454,11 @@ PY
   (( n == 0 && stale == 0 )) || echo "slot clean: $n files, $(( kb / 1024 )) MB, $stale leftover lock/tmp${stale_names:+ (}${stale_names# }${stale_names:+)}"
 }
 # 16 Dec: a read GitHub refused with gitmon fail-fast is noted for the dispatcher at once (tools/merger_backoff.sh
-# github_failfast_update pauses new admissions); ff_noted keeps the end-of-worker log scan from noting it again.
+# github_failfast_update pauses new admissions). The read's stderr goes to its own file, not the worker log, so the
+# end-of-worker log scan does not note it again.
 note_failfast() {  # $1 the read's stderr file
   [[ -n ${OMA_FAILFAST_FILE:-} && -s $1 ]] && grep -qE 'gitmon refuses to schedule us|fail-fast:network' "$1" 2>/dev/null || return 0
-  date -u +%s >> "$OMA_FAILFAST_FILE" 2>/dev/null && touch ff_noted 2>/dev/null || :
+  date -u +%s >> "$OMA_FAILFAST_FILE" 2>/dev/null || :
 }
 head_files() {
   local main
@@ -465,7 +466,7 @@ head_files() {
   # Bounded, so a slow GitHub sends the review on to the merge ref instead of holding the slot.
   if ! timeout -k 5 30 git -C base fetch -q --atomic --no-tags --no-write-fetch-head --refmap= --depth 2 origin \
       "+refs/pull/$PR/head:refs/oma/review/head" "+refs/heads/main:refs/oma/review/main" 2> head_fetch.err; then
-    note_failfast head_fetch.err
+    if declare -F note_failfast >/dev/null; then note_failfast head_fetch.err; fi
     HEAD_FETCH_FAILED=1
     if declare -F tick >/dev/null; then tick headfetchfail; fi
     return 1

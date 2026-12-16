@@ -30,6 +30,11 @@ run() {  # $1 stamp age (s) or '' for none, $2 sha in the stamp; prints rc and t
 [[ $(MERGER_LOCAL_MAIN=0 run 10 "$SHA") == "1 "* ]] && ok "env off" || bad "env off ignored"
 mkdir -p "$WS/base/.github"; echo off > "$WS/base/.github/merger-local-main"
 [[ $(run 10 "$SHA") == "1 "* ]] && ok "switch off" || bad "switch off ignored"; rm -f "$WS/base/.github/merger-local-main"
+# local_lint_main: a refresh holding base.lock exclusively is exit 2 (lintmiss_lockbusy), not a failed transfer
+eval "$(sed -n '/^local_lint_main() (/,/^)/p' tools/verdict_one.sh)"
+( exec 8>> "$WS/base.lock"; flock -x 8; cd "$W"; GITHUB_WORKSPACE=$WS local_lint_main "$SHA"; echo "rc=$?" ) > "$T/lb" 2>&1
+grep -q 'rc=2' "$T/lb" && grep -q 'elif (( lrc == 2 )); then tick lintmiss_lockbusy' tools/verdict_one.sh &&
+  ok "busy base.lock: lintmiss_lockbusy" || bad "lock busy: $(cat "$T/lb")"
 # lint_live_retry
 out=$(cd "$W"; lint_main_live=1; lint_base_ready=1; lint_live_retry; echo "rc=$?")
 [[ $out == *rc=1 ]] && ok "lint failure on live main: rejected, no second try" || bad "retry on live: $out"
