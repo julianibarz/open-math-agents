@@ -277,7 +277,10 @@ def site_rows(item):
         else:
             by = [line for line in lines if line.startswith('Submitted-by: ') and line.split(' ')[1:2] == author]
         filed = file.get('filing_at', item['filing_at'])
-        message = f'[site] 1 files (claim {claim})\n\n' + ''.join(f'{line}\n' for line in own + by)
+        # (its "Land-audit: leanfast <path> <env>" line when the checking server's accept lands it: tools/land_audit.py
+        # audits it, and the publisher holds it while main has the land audit's stop, tools/writer_publish.py)
+        audited = [line for line in lines if line.startswith('Land-audit: ') and line.split(' ')[2:3] == [file['path']]]
+        message = f'[site] 1 files (claim {claim})\n\n' + ''.join(f'{line}\n' for line in own + audited + by)
         rows.append(dict(item, ref_key=f"{claim}:{receipt['seq']}", head=file['blob'], filing_at=filed,
                          files=[dict(file, filing_at=filed)], receipts=[receipt],
                          landing=dict(landing, message=message, claim=claim, unit=unit)))

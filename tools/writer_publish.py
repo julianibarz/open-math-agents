@@ -1224,6 +1224,12 @@ BOT = ('-c', 'user.name=github-actions[bot]', '-c', 'user.email=41898282+github-
 BATCH_SUBJECT = re.compile(r'\[batch\] ([1-9][0-9]*) files? from @\S+ \(#([1-9][0-9]*)\)')
 RECEIPT_LINE = re.compile(r'Receipt: ([0-9]+) (\S+) \S+( [0-9a-f]{64})?')
 SUBMITTED_LINE = re.compile(r'Submitted-by: [^\n]{1,300}')
+# The land audit (tools/land_audit.py): a [site] file the checking server's accept lands with no stock check is named on
+# its landing's "Land-audit: leanfast <path> <env commit>" line (tools/site_batch.sh message(), kept per file by
+# writer_admission.site_rows). The publisher's [site] commit carries every such line, and never lands such a row while
+# main has the stop (land_stopped): it goes back to its lane ("land-audit-stop <path>"), which keeps its place and
+# checks it again (plan(): needs_hosted / keep_place under the stop).
+LAND_AUDIT_LINE = re.compile(r'Land-audit: leanfast (\S+)(?: ([0-9a-f]{40}))?')
 STAGING_TAGS = 'refs/tags/oma-lane/site/'
 STAGING_SWEEP = 600       # Seconds between sweeps of stale staging tags, and a never-offered tag's grace.
 # Round 9: a tag staged by a lane that died before its offer is named by no row. The sweep reads the tags at least this
@@ -1289,9 +1295,18 @@ def lane_problem(row):
                 or not landing['objects_ref'].startswith(f"{STAGING_TAGS}{claim}/")
                 or 'rules' in landing and not writer_admission.proof_rules_valid(landing['rules'])
                 or not all(receipts) or sorted(m[2] for m in receipts) != sorted(paths)
-                or any(line.startswith('Submitted-by: ') and not SUBMITTED_LINE.fullmatch(line) for line in lines)):
+                or any(line.startswith('Submitted-by: ') and not SUBMITTED_LINE.fullmatch(line) for line in lines)
+                or any(line.startswith('Land-audit: ')
+                       and not ((m := LAND_AUDIT_LINE.fullmatch(line)) and m[1] in paths) for line in lines)):
             return 'invalid'
     return None
+
+
+def land_audit_lines(row):
+    """A [site] row's "Land-audit:" lines (its file landed on the checking server's accept); none for other rows."""
+    if row.get('lane') != 'site':
+        return []
+    return [line for line in row.get('landing', {}).get('message', '').splitlines() if line.startswith('Land-audit: ')]
 
 
 def proof_rules_problem(repo, main, row):
@@ -1316,14 +1331,17 @@ def site_message(rows):
     claims = list(dict.fromkeys(row['landing']['claim'] for row in rows))
     count = sum(len(row['files']) for row in rows)
     named = f'claim {claims[0]}' if len(claims) == 1 else 'claims ' + ' '.join(claims)
-    receipts, submitted = [], set()
+    receipts, audited, submitted = [], [], set()
     for row in rows:
         for line in row['landing']['message'].splitlines():
             if line.startswith('Receipt: '):
                 receipts.append(line)
+            elif line.startswith('Land-audit: '):
+                audited.append(line)   # (tools/site_batch.sh message()'s order: receipts, these, then the authors)
             elif line.startswith('Submitted-by: '):
                 submitted.add(line)
-    return f'[site] {count} files ({named})\n\n' + ''.join(f'{line}\n' for line in receipts + sorted(submitted))
+    return (f'[site] {count} files ({named})\n\n'
+            + ''.join(f'{line}\n' for line in receipts + audited + sorted(submitted)))
 
 
 def files_tree(repo, parent, files):
@@ -1747,6 +1765,8 @@ class SolePublisher:
         self.inflight = None      # The plan this process staged or is recovering, until it is settled.
         self.frontier_rows = []   # The last selection's frontier (for the ordinary-review check right before push).
         self.checks = {}          # (main, review_inputs) -> bool: the prepared plan's per-file evidence.
+        self.audit_marks = {}     # The turn's PR rows that are checking server accepts (land_audit_rows): pr -> env.
+        self.stop_read = (None, False)   # (main, whether it has the land audit's stop): land_stop().
         self.deferred = {}
         self.path_presence = {}
         self.last_scan = None
@@ -1998,6 +2018,40 @@ class SolePublisher:
         self.return_rows([row for row in fetched if self.checks.get((main, review_inputs(row))) is False])
         return [row for row in fetched if self.checks.get((main, review_inputs(row))) is True]
 
+    def land_audit_rows(self, main, rows):
+        """The land audit (tools/land_audit.py) for the turn's PR rows, as the dedicated writer's prepare(): a checking
+        server's accept (land_audit_marks: this runner's trusted batch verdict file says so, or a batch row whose file
+        is not here) is named on a "Land-audit:" line of its commit (chain()), and while main has the stop it is held:
+        returned to review and marked held (land_hold_mark), so the census lists its head for the stock check at once.
+        The rows that may land this turn."""
+        self.audit_marks = land_audit_marks(self.root, rows)
+        if not self.audit_marks or not land_stopped(self.root, self.repo, main):
+            return rows
+        held = [row for row in rows if row['pr'] in self.audit_marks]
+        self.hold_audited(held)
+        return [row for row in rows if row['pr'] not in self.audit_marks]
+
+    def land_stop(self, main):
+        """land_stopped, read once per main for the lane checks (lane_check runs for every [site] row, in lane_rows and
+        again in landed_problems); land_audit_rows and final_check read it themselves."""
+        if self.stop_read[0] != main:
+            self.stop_read = (main, land_stopped(self.root, self.repo, main))
+        return self.stop_read[1]
+
+    def hold_audited(self, rows):
+        """Checking server accepts under the land audit's stop: PR rows back to review, marked held; [site] rows back
+        to their lane, about their file (the lane keeps its place and checks it again)."""
+        prs = [row for row in rows if row.get('lane', 'pr') == 'pr']
+        for row in prs:
+            if OID.fullmatch(str(row.get('head'))):
+                land_hold_mark(self.root, row)
+        self.return_rows(prs)
+        for row in rows:
+            if row.get('lane') == 'site':
+                return_lane([row], f"land-audit-stop {row['files'][0]['path']}")
+        if rows:
+            self.log(f'{len(rows)} checking server accepts held: the land audit stop ({STOP_FILE}) is on main')
+
     def chain(self, tips, rows, scratch, returned, batch=(), site=(), failed=None):
         main, repo = tips[MAIN], self.repo
         if rows and (git(repo, 'rev-parse', 'HEAD') != main
@@ -2011,7 +2065,11 @@ class SolePublisher:
             name = f"1.{row['pr']}.1"
             if name in names:
                 continue  # One row per pull request in a chain (one head of it can be current): the other waits.
-            message = f"{row['path']} (#{row['pr']})".encode()
+            message = f"{row['path']} (#{row['pr']})"
+            if row['pr'] in self.audit_marks:   # (as the dedicated writer's prepare(): None, not known: no main named)
+                env = self.audit_marks[row['pr']]
+                message += f"\n\nLand-audit: leanfast {row['path']}" + (f" {env}" if env else '')
+            message = message.encode()
             (spool / name).write_text(f"{row['pr']}\t{row['head']}\t{row['path']}\t{row['mode']}\t1\t"
                                       f"{base64.b64encode(message).decode('ascii')}\t-\n")
             names[name] = row
@@ -2030,7 +2088,7 @@ class SolePublisher:
             self.log(f'main moved by another writer ({self.tips[MAIN][:12]} -> {tips[MAIN][:12]}): plan rebuilt')
         self.tips = tips
         self.drain_unknown_filing()
-        rows = self.prepare(width, refresh=True)
+        rows = self.land_audit_rows(tips[MAIN], self.prepare(width, refresh=True))
         lanes = self.lanes
         if not rows and not lanes:
             return
@@ -2294,6 +2352,8 @@ class SolePublisher:
         """None when the row can land on main with `chain` ({path: blob} landing before or with it, landed by the
         units {path: lane_unit}); else its reason."""
         try:
+            if land_audit_lines(row) and self.land_stop(main):
+                return f"land-audit-stop {row['files'][0]['path']}"
             reason = proof_rules_problem(self.repo, main, row)
             if reason:
                 return reason
@@ -2401,6 +2461,15 @@ class SolePublisher:
         True: push. Else a member is no longer eligible (a PR row or [batch] row is returned; a PR row behind an older
         review only waits; both are added to `dropped`), or the read was incomplete (nothing is dropped: no positive
         evidence, no push this turn)."""
+        # (the land audit's stop, read again on the main the chain is built on and pushed onto (the push is fenced on
+        # it), as tools/git_merge.sh and the dedicated writer do right before their push: a checking server's accept
+        # is held, never dropped: a PR row goes back to review marked held, a [site] row back to its lane)
+        stopped = [row for row in merged if (row['pr'] in self.audit_marks if row.get('lane', 'pr') == 'pr'
+                                             else bool(land_audit_lines(row)))]
+        if stopped and land_stopped(self.root, self.repo, main):
+            self.hold_audited(stopped)
+            dropped.extend(stopped)
+            return False
         prs = [row for row in merged if row.get('lane', 'pr') == 'pr']
         batch = [row for row in merged if row.get('lane') == 'batch']
         heads = {}
