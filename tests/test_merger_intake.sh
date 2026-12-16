@@ -47,7 +47,7 @@ for n, head in re.findall(r"p([0-9]+):pullRequest\(number:([0-9]+)\)", q):
     if n == "10":   # two files: no record, a marker
         files.append({"path": "proofs/Q.lean", "changeType": "ADDED"})
     repo["p" + n] = {"number": int(n), "state": "OPEN", "isDraft": False, "baseRefName": "main", "headRefOid": head,
-        "createdAt": "2026-12-13T10:00:00Z", "title": "t", "body": "gh: (HTTP 429) gitmon RATE_LIMITED secondary rate limit",
+        "createdAt": "2026-12-13T10:00:00Z", "title": "t", "body": "gh: (HTTP 429) gitmon RATE_LIMITED secondary rate limit gitmon refuses to schedule us: fail-fast:network",
         "url": "https://github.com/example/test/pull/" + n,
         "changedFiles": len(files), "author": {"__typename": "User", "login": "u"},
         "labels": {"totalCount": 0, "nodes": [], "pageInfo": {"hasNextPage": False}},
@@ -100,6 +100,7 @@ jq -e --arg t "$TEXT" '.blob.text == $t and .files == [{"filename":"proofs/P7.le
 grep -q "intake: written 1 of 1" "$ROOT/merger_out.txt" || fail "no summary"
 # pull request content saying "HTTP 429" (the body above) is not GitHub limiting the intake read
 [[ ! -e $ROOT/intake-429 ]] || fail "a pull request body throttled the merger"
+[[ ! -e $ROOT/gh-failfast.tsv ]] || fail "a pull request body paused admissions (fail-fast)"
 
 # a fresh record is not read again; within 60 s nothing is read, even with a row to read (#9, no longer done)
 rm -f "$ROOT/done/3.1"
@@ -251,6 +252,16 @@ for i in {1..8}; do SYNCED[$i]=t SYNCED_AT[$i]=$NOW; done
 INTAKE_LAST=0 INTAKE_SCAN=0; rm -f "$ROOT/intake/"*.json "$ROOT/intake/"*.none; touch "$ROOT/limited"
 intake_batch "$NOW"; wait_batch
 [[ -s $ROOT/intake-429 ]] || fail "429 not noted"
+# a gitmon fail-fast refusal of the intake read is also noted for the dispatcher at once (gh-failfast.tsv, as the
+# workers' note_failfast): main's github_failfast_update then pauses new admissions
+[[ $(grep -cE '^[1-9][0-9]{9}$' "$ROOT/gh-failfast.tsv" 2>/dev/null) == 1 ]] || fail "fail-fast refusal not noted"
+(
+  source "$here/tools/merger_backoff.sh"
+  echo "use $(( $(date -u +%s) + 3600 ))" > "$ROOT/base/.github/merger-github-backoff"
+  t=$(date -u +%s); github_failfast_update "$t"
+  rm -f "$ROOT/base/.github/merger-github-backoff"
+  (( GH_FF_UNTIL >= t + 20 )) || fail "the intake's fail-fast refusal did not pause admissions ($GH_FF_UNTIL)"
+)
 # and the next read waits twice as long (120 s), then 240 s after a second one
 n0=$(grep -c . "$ROOT/gh.log")
 INTAKE_SCAN=0; intake_batch "$(( NOW + 60 ))"; wait_batch
@@ -266,6 +277,7 @@ rm -f "$ROOT/intake-429"
 eval "gh() { cat $(printf %q "$fixture/a"); return 1; }"; export -f gh
 echo q > "$fixture/q"; intake_graphql "$ROOT" "$fixture/q" "$fixture/a.out" || :
 [[ -s $ROOT/intake-429 ]] || fail "RATE_LIMITED not noted"
+[[ $(grep -c . "$ROOT/gh-failfast.tsv") == 2 ]] || fail "a RATE_LIMITED answer noted as a fail-fast refusal"
 unset -f gh
 printf '%s\n' "$NOW" > "$ROOT/intake-429"
 [[ $(intake_rate "$ROOT" "$NOW") == 120 ]] || fail "rate not halved: $(intake_rate "$ROOT" "$NOW")"
