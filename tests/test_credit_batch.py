@@ -64,6 +64,43 @@ class Transport(unittest.TestCase):
         single.side_effect = [(200, {"ok": True}), OSError(), (409, {"error": "unknown_problem"})]
         self.assertEqual([r["state"] for r in batch.submit(entries[:3], send, single)], ["ok", "owed", "refused"])
 
+    def test_singles_stream_one_by_one_and_nothing_starts_past_the_deadline(self):
+        # Round 1: with the server's switch off, each single's answer is yielded as soon as it comes (so the caller can
+        # settle it), and no HTTP call starts unless it can end before DEADLINE: those items are yielded owed (unsent).
+        entries = [{"id": str(i), "item": {"pr": i}} for i in range(40)]
+        clock = [0.0]
+        calls = []
+
+        def single(item):
+            calls.append(("single", item["pr"], clock[0]))
+            clock[0] += 5
+            return 200, {"ok": True}
+
+        def send(items):
+            calls.append(("batch", len(items), clock[0]))
+            return {"error": "batch_disabled"}
+        memo = {}
+        with mock.patch.object(batch.time, "monotonic", side_effect=lambda: clock[0]), mock.patch.object(batch, "DEADLINE", 60):
+            seen = []
+            for answer in batch.iter_submit(entries, send, single, memo=memo):
+                seen.append((answer["id"], answer["state"], answer.get("single"), len(calls)))
+        self.assertEqual(memo, {"disabled": True})
+        sent = [c for c in calls if c[0] == "single"]
+        self.assertEqual(len(sent), 9)                       # 0, 5, ..., 40: each ends (+20 s at most) by 60
+        self.assertTrue(all(at + batch.SINGLE_SECONDS <= 60 for _, _, at in sent))
+        self.assertEqual([s[1] for s in seen[:9]], ["ok"] * 9)
+        self.assertEqual([s[3] for s in seen[:9]], list(range(2, 11)))   # yielded right after its own call
+        self.assertTrue(all(s[1] == "owed" for s in seen[9:]))
+        self.assertTrue(all(s[2] is True for s in seen[:9]))   # sent alone: settle at once
+        self.assertEqual(seen[-1][0], "39")
+        # a batch call is not started when less than BATCH_MIN_SECONDS is left; no deadline: as before
+        calls.clear()
+        with mock.patch.object(batch.time, "monotonic", return_value=55.0), mock.patch.object(batch, "DEADLINE", 60):
+            self.assertTrue(all(r["state"] == "owed" and r["body"] == {"error": "batch_unsent"}
+                                for r in batch.submit(entries, send, single)))
+        self.assertEqual(calls, [])
+        self.assertEqual(batch.seconds_left(90), 90)
+
     def test_disabled_http_body_is_kept_and_single_fallback_carries_auth_and_status(self):
         with mock.patch.object(batch, "token", return_value="trusted"), mock.patch.object(batch.subprocess, "run") as curl:
             curl.return_value.stdout = b'{"error":"batch_disabled"}\n503'
