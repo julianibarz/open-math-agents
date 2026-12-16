@@ -6,6 +6,7 @@ import { registerHooks } from 'node:module';
 
 const stubs = {
   'server-only': 'export {};',
+  'cloudflare:workers': 'export const env = {}; export function waitUntil(p) { p.catch(() => {}); }',   // (lib/edgecache.ts)
   '@/lib/site': 'export const REPO="o/r", SITE="https://example.test";',
   '@/data/utility.json': 'export default {};',
   '@/lib/desk': `export const json=(b,status=200)=>Response.json(b,{status});
@@ -23,6 +24,9 @@ const stubs = {
     export const creditCandidates=async()=>[];
     export const verdict3=async a=>{stageCredit('verdict3',a);return {ok:true}};`,
   '@/lib/deskoffline': 'export const dbDown=()=>true;',
+  // OMA_MERGED_SOURCE_TRUST (lib/mergedsource.ts kvSourceTrust) over the fixture's switch and KV, never audited here.
+  '@/lib/mergedtrust': `import {kvSourceTrust} from '@/lib/mergedsource';
+    export const mergedSourceTrust=()=>kvSourceTrust(()=>globalThis.fixture.kv??null,globalThis.fixture.trustSwitch,()=>0.5);`,
   '@/lib/submitenv': 'export const submitStore=()=>({receiptForCredit:async n=>globalThis.fixture.receipts[n]});',
   '@/lib/submitcore': `export const receiptAsPr=(r,site,status)=>({merged:true,base:'main',handle:r.handle,
     body:'',mergeSha:r.landedSha,url:site+'/r/'+r.seq,openedAt:null,files:[{filename:r.path,status}]});`,
@@ -43,10 +47,10 @@ const {gitBlobSha}=await import('../lib/mergedsource.ts');
 const pair=await crypto.subtle.generateKey({name:'RSASSA-PKCS1-v1_5',modulusLength:2048,
   publicExponent:new Uint8Array([1,0,1]),hash:'SHA-256'},true,['sign','verify']);
 const jwk={...await crypto.subtle.exportKey('jwk',pair.publicKey),kid:'batch'};
-let jwksReads=0;
+let jwksReads=0, rawReads=0;
 globalThis.fetch=async url=>{
   if (String(url).endsWith('/.well-known/jwks')) {jwksReads++;return Response.json({keys:[jwk]})}
-  if (String(url).startsWith('https://raw.githubusercontent.com/')) return new Response('',{status:503});
+  if (String(url).startsWith('https://raw.githubusercontent.com/')) {rawReads++;return new Response('',{status:503})}
   throw Error('unexpected network request: '+url);
 };
 const b64=x=>Buffer.from(JSON.stringify(x)).toString('base64url');
@@ -177,4 +181,24 @@ test('store failures never expose staged acknowledgements; concurrent requests s
     async writes=>{seen.push(writes);return [{status:200,body:{ok:true}}]});
   await Promise.all([run(1),run(2)]);assert.deepEqual(seen.map(w=>w[0].args.pr).sort(),[1,2]);
   assert.equal(stageCredit('verdict2',{}),false);
+});
+test('merged-source trust: off reads raw GitHub per credit as before; on uses the authenticated copy without it',async()=>{
+  const kv={async get(){return null},async put(){throw Error('no audit here')}};
+  const reduction='namespace OMA.R_A_R1\ndef H1 : Prop := True\ndef H2 : Prop := True\nend OMA.R_A_R1';
+  const items=[base,{...base,files:[{filename:'reductions/A.R1.lean',status:'added'}],source:reduction,sourceBlob:await gitBlobSha(reduction)},
+    {...base,sourceBlob:'0'.repeat(40)}];
+  for (const [flag,reads] of [[undefined,3],['0',3],['1',1]]) {
+    reset();fixture.kv=kv;fixture.trustSwitch=flag;
+    const before=rawReads;
+    const r=await send(items);
+    assert.deepEqual(r.results.map(x=>x.body.error??'ok'),['ok','ok','github_unavailable']);
+    // with trust on only the credit without a matching copy reads GitHub
+    assert.equal(rawReads-before,reads,String(flag));
+  }
+  reset();fixture.kv={async get(){return '{"off":true}'}};fixture.trustSwitch='1';
+  const before=rawReads;await send([base]);assert.equal(rawReads-before,1);   // turned off by an audit: read again
+  reset();fixture.kv=kv;fixture.trustSwitch='1';fixture.receipts[9]={seq:9,state:'landed',landedSha:base.mergeSha,
+    path:'proofs/A.lean',handle:'bob',content:src,gitBlob:base.sourceBlob};
+  const at=rawReads;assert.equal((await send([{receipt:9,mergeSha:base.mergeSha}])).results[0].body.ok,true);
+  assert.equal(rawReads,at);   // a site landing's D1 receipt copy is trusted too
 });

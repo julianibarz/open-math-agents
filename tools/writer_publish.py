@@ -1436,11 +1436,147 @@ def lane_objects_missing(repo, row):
                 or row['lane'] == 'batch' and not local_commits(repo, {row['head']}))
 
 
+def site_blobs_from_store(repo, rows):
+    """C1f: a [site] row's missing blobs read from the site's object store (R2) instead of its staging tag, only while
+    OMA_SITE_BLOB_URL names that store (an https URL with one {blob}; OMA_SITE_BLOB_TOKEN, if set, is sent as a bearer
+    token). Each answer is kept only when its bytes hash to the blob id the row names; anything else, and every [batch]
+    or PR row (a commit needs its head), goes through the fetch below as before. Unset: nothing. The number kept."""
+    import hashlib
+    template = os.environ.get('OMA_SITE_BLOB_URL', '')
+    if not template.startswith('https://') or template.count('{blob}') != 1 or any(c in template for c in '\r\n '):
+        return 0
+    wanted = [row for row in rows if row.get('lane') == 'site']
+    try:
+        blobs = sorted(blob for blob in missing_blobs(repo, (item['blob'] for row in wanted for item in row['files']))
+                       if isinstance(blob, str) and OID.fullmatch(blob)) if wanted else []
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return 0   # (round 1) the store is only a shortcut: any doubt leaves every row to the fetch below
+    token = os.environ.get('OMA_SITE_BLOB_TOKEN', '')
+    kept = 0
+    deadline = time.monotonic() + SITE_BLOB_SECONDS
+    for blob in blobs[:256]:
+        if time.monotonic() >= deadline:
+            break
+        data = site_blob_read(template.replace('{blob}', blob), token,
+                              min(deadline, time.monotonic() + SITE_BLOB_READ_SECONDS))
+        if data is None or hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest() != blob:
+            continue
+        try:
+            written = subprocess.run(['git', '-C', str(repo), 'hash-object', '-w', '--no-filters', '--stdin'],
+                                     input=data, capture_output=True, timeout=10)
+            kept += written.returncode == 0 and written.stdout.decode().strip() == blob
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return kept
+
+
+# All the reads of one publisher turn, and one read (round 2: an overall deadline, enforced while it runs).
+SITE_BLOB_SECONDS = 30
+SITE_BLOB_READ_SECONDS = 10
+
+
+def site_blob_read(url, token, deadline):
+    """The body of a 200 answer to GET url, or None: an error, any redirect, an answer over SITE_BLOB_MAX, or one not
+    complete by deadline (time.monotonic()).
+
+    Round 2: no redirect is followed (a 3xx is an error), so the bearer token is never sent to another address; the
+    row goes to its staging tag. And the deadline covers the whole read, enforced while it runs: before, the timeout
+    applied to each socket operation only, so a store that trickled bytes could hold the publisher indefinitely. Now a
+    timer shuts the connection's socket down at the deadline, whatever the read is waiting for (connection, TLS,
+    headers or body). Round 3: a connection made after the timer fired (slow DNS or connect) is closed at once, the
+    connect is given only the time left, and so is every socket operation after it."""
+    import http.client
+    import socket
+    import urllib.request
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return None
+    sockets = []
+    # Round 3: set by the timer (cut). The timer could fire while the connection was still being made (DNS, connect):
+    # there was no socket to shut down yet, and the late connection then ran with no deadline at all. Every step after
+    # the connection is made, and every read, checks this flag (and the clock) first.
+    expired = threading.Event()
+    lock = threading.Lock()
+
+    def over():
+        return expired.is_set() or time.monotonic() >= deadline
+
+    class Connection(http.client.HTTPSConnection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            create = self._create_connection
+
+            def watched(address, timeout=None, source_address=None, *rest):
+                # the connect's own timeout is the time left (round 3), not the read's whole budget
+                remaining = deadline - time.monotonic()
+                if expired.is_set() or remaining <= 0:
+                    raise TimeoutError('site blob read: deadline')
+                sock = create(address, remaining, source_address, *rest)
+                with lock:
+                    if over():   # connected late: the timer has already fired, and found nothing to cut
+                        sock.close()
+                        raise TimeoutError('site blob read: deadline')
+                    sock.settimeout(max(0.001, deadline - time.monotonic()))
+                    # a second descriptor of the same socket: TLS takes the first over (detach), and shutting this
+                    # one down ends every wait on the connection, the handshake's included
+                    sockets.append(sock.dup())
+                return sock
+            self._create_connection = watched
+
+    class Handler(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(Connection, req, context=self._context)
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None   # urllib then raises HTTPError for the 3xx itself
+
+    def cut():
+        with lock:
+            expired.set()
+            for sock in sockets:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+    timer = threading.Timer(left, cut)
+    timer.daemon = True
+    timer.start()
+    request = urllib.request.Request(url, headers={'Authorization': f'Bearer {token}'} if token else {})
+    try:
+        with urllib.request.build_opener(Handler, NoRedirect).open(request, timeout=left) as answer:
+            if getattr(answer, 'status', None) != 200 or over():
+                return None
+            data = bytearray()
+            while not over():
+                chunk = answer.read1(65536)
+                if not chunk:   # (a body shorter than its Content-Length was cut: not kept)
+                    length = answer.headers.get('Content-Length', '')
+                    complete = not length.isdigit() or int(length) == len(data)
+                    return bytes(data) if complete and not over() else None
+                data += chunk
+                if len(data) > SITE_BLOB_MAX:
+                    return None
+            return None
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    finally:
+        timer.cancel()
+        with lock:
+            expired.set()
+            for sock in sockets:
+                sock.close()
+
+
+SITE_BLOB_MAX = 2_000_000
+
+
 def fetch_lane_objects(repo, rows):
     """Fetch every row's objects_ref (refs/pull/<n>/head, or the [site] staging tag) when its blobs or, for a [batch]
     row, its head commit are missing: blobs cached from another row (the same proof offered twice, a PR row) never mean
     the head is here, and commit-tree needs it. Rows still missing something are returned by the caller
     (objects-missing)."""
+    site_blobs_from_store(repo, rows)
     need = [row for row in rows if lane_objects_missing(repo, row)]
     refs = sorted({row['landing']['objects_ref'] for row in need})
     for start in range(0, len(refs), 50):
