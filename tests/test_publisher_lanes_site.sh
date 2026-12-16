@@ -828,5 +828,41 @@ for v in nosecret unknown; do
     fail "L20 $v: the sweep did not settle it: $(cat "$PUB/settles.log") / $(cat "$MOCK_SITE/credits.log")"
 done
 
+# L22 (before switch-on, review of e41c1b5). The publisher returns every [site] row its land audit stop holds in ONE
+# call, "land-audit-stop" with no path (it returned "land-audit-stop <path>" one row at a time: up to 1,500 store calls
+# under the main lock at its final check). The lane sends each such file (a checking server's accept, ENVC) to the
+# stock check as plan() does under the stop: needs_hosted on a runner with no Lean (its needsLocal mark, which a plain
+# "returned by the publisher" deferral dropped, so the stock check waited), else checked here first. Whether the answer
+# names the receipt in a set that landed in part, the whole row, or one file (the old form); a stock file is not.
+eval "$(sed -n '/^keep_place() {/,/^}/p; /^needs_hosted() {/,/^}/p; /^lane_audit_back() {/,/^}/p; /^lane_site_returned() {/,/^}/p; /^lane_site_merged() {/,/^}/p' "$here/tools/site_batch.sh")"
+declare -F lane_audit_back lane_site_returned lane_site_merged > /dev/null || fail "L22: the lane's functions not found"
+log() { :; }; lane_outbox() { :; }; LAND_STOP_FILE=.github/land-audit-stop; nolocal_retry=900
+HOSTED="needs hosted runner: land audit stop (.github/land-audit-stop): the checking server's accept needs the stock check"
+HERE="land audit stop (.github/land-audit-stop): the checking server's accept is checked with the stock check first: tried again"
+l22() {   # <NOLOCAL> <ENVC of file 0> <how>: two files, 0 proofs/a.lean (the server's accept when ENVC is set), 1 stock
+  NOLOCAL=$1; PATHS=(proofs/a.lean statements/b.lean); SEQ=(5 6); ENVC=("$2" ""); VERDICT=(accepted accepted)
+  REASON=("" ""); RETRY=(0 0); NEEDLOC=(); L22RC=0
+  case $3 in
+    set) lane_site_merged "5=returned:land-audit-stop 6=returned:prerequisite-dropped" "$(printf 'k%.0s' {1..40})" 0 1 || L22RC=$? ;;
+    whole) lane_site_returned "returned land-audit-stop" 0 1 || L22RC=$? ;;
+    one) lane_site_returned "returned land-audit-stop proofs/a.lean" 0 1 || L22RC=$? ;;
+  esac
+}
+for how in set whole one; do
+  l22 1 "$(printf 'e%.0s' {1..40})" "$how"
+  [[ $L22RC == 0 && ${REASON[0]} == "$HOSTED" && ${NEEDLOC[0]:-} == 1 && ${VERDICT[0]} == defer && -z ${NEEDLOC[1]:-} ]] ||
+    fail "L22 $how, no Lean: rc $L22RC, ${REASON[0]} / needsLocal ${NEEDLOC[0]:-none}"
+  l22 0 "$(printf 'e%.0s' {1..40})" "$how"
+  [[ $L22RC == 0 && ${REASON[0]} == "$HERE" && -z ${NEEDLOC[0]:-} ]] || fail "L22 $how, Lean here: rc $L22RC, ${REASON[0]}"
+  l22 1 "" "$how"   # (a stock file: no stock check owed, so no needsLocal)
+  [[ -z ${NEEDLOC[0]:-} && ${REASON[0]} != "$HOSTED" ]] || fail "L22 $how, a stock file: ${REASON[0]} / needsLocal ${NEEDLOC[0]:-none}"
+done
+l22 1 "$(printf 'e%.0s' {1..40})" set
+[[ ${REASON[1]} == "returned by the publisher (prerequisite-dropped): tried again" ]] || fail "L22 set: the other file: ${REASON[1]}"
+l22 1 "$(printf 'e%.0s' {1..40})" whole
+[[ ${VERDICT[1]} == accepted ]] || fail "L22 whole: the stock file not offered again: ${VERDICT[1]} ${REASON[1]}"
+l22 1 "" whole
+[[ $L22RC == 1 ]] || fail "L22 whole, no server's accept in the row: rc $L22RC (want 1: planned again as before)"
+
 if (( FAILS )); then echo "$FAILS failure(s)" >&2; exit 1; fi
 echo "test_publisher_lanes_site: ok"
