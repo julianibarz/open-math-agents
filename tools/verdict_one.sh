@@ -463,6 +463,14 @@ note_failfast() {  # $1 the read's stderr file
 head_files() {
   local main
   [[ -r ${GITHUB_WORKSPACE:-}/base/.github/batch-head-routes ]] || return 1
+  # the dispatcher's wave prefetch (tools/merger_prefetch.sh) may already hold this exact head: no GitHub read
+  if declare -F prefetched_head >/dev/null && prefetch_on "${GITHUB_WORKSPACE:-}" 2>/dev/null; then
+    if prefetched_head 2>/dev/null; then
+      if declare -F tick >/dev/null; then tick headprefetched; fi
+      return 0
+    fi
+    if declare -F tick >/dev/null; then tick prefetchmiss; fi
+  fi
   # Bounded, so a slow GitHub sends the review on to the merge ref instead of holding the slot.
   if ! timeout -k 5 30 git -C base fetch -q --atomic --no-tags --no-write-fetch-head --refmap= --depth 2 origin \
       "+refs/pull/$PR/head:refs/oma/review/head" "+refs/heads/main:refs/oma/review/main" 2> head_fetch.err; then
@@ -482,6 +490,8 @@ head_files() {
   GIT_NO_LAZY_FETCH=1 python3 -I base/tools/batch_heads.py files base "$HEAD_GRAPH" "$main" "$PR" "$HEAD_SHA" > head-files.json || return 1
   mv head-files.json files.json && echo "$main" > mergebase.txt
 }
+# wave head prefetch (16 Dec): the reader half; off unless .github/merger-wave-prefetch is "use"
+[[ ! -r base/tools/merger_prefetch.sh ]] || source base/tools/merger_prefetch.sh || :
 slot_clean || :
 # Only after transport failure. A successful fetch with a moved head, a
 # conflicting diff or an incomplete ancestry keeps the normal merge route.

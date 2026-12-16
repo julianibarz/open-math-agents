@@ -151,6 +151,7 @@ source "$ROOT/base/tools/merger_order.sh" || exit 1
 source "$ROOT/base/tools/merger_pick.sh" || exit 1
 source "$ROOT/base/tools/merger_batch_dispatch.sh" || exit 1
 source "$ROOT/base/tools/merger_backoff.sh" || exit 1
+source "$ROOT/base/tools/merger_prefetch.sh" || exit 1   # wave head prefetch (.github/merger-wave-prefetch)
 source "$ROOT/base/tools/flagged_hold.sh" || exit 1   # flagged statements: proofs held (verdict_one.sh)
 source "$ROOT/base/tools/site_receipt.sh" || exit 1   # site submissions, step 3: yield to earlier site receipts
 ORDER_DIR=""; ORDER_ROWS="$ROOT/review-rows"
@@ -1648,6 +1649,7 @@ while [ "$(date -u +%s)" -lt "$END" ]; do
     github_backoff_update "$NOW" "$TARGET_SLOTS"
     if declare -F github_failfast_update >/dev/null; then github_failfast_update "$NOW"; fi
   fi
+  if declare -F prefetch_maybe_start >/dev/null; then prefetch_maybe_start "$NOW"; fi
   NEW_CHECKOUT=0
   for (( i=1; i<=HIGH_SLOT; i++ )); do
     if [ -n "${SPID[$i]:-}" ] && kill -0 "${SPID[$i]}" 2>/dev/null; then continue; fi
