@@ -828,13 +828,46 @@ for v in nosecret unknown; do
     fail "L20 $v: the sweep did not settle it: $(cat "$PUB/settles.log") / $(cat "$MOCK_SITE/credits.log")"
 done
 
+# L23 (before switch-on, review of ef24b96). A [site] replacement that drops a "-- Credit:" or "-- Source:" line of main's
+# file: the checking server (and its script) does not apply that rule (upstream 355c8ad; the stock check does), so it
+# came accepted to plan(), was offered, came back "headers-removed" from the publisher, kept its place and was offered
+# again every 15 minutes for ever. plan() now applies tools/prooflen.py --check-headers against main's file before the
+# offer: rejected once, with the stock check's words, never offered; a replacement that keeps the lines is offered.
+setup; lanes "$ON"
+cp "$here/tools/prooflen.py" "$fx/repo/tools/"
+d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; mkdir -p "$d/c/proofs"
+printf -- '-- Credit: alice\n-- Source: https://example.org/s2\ntheorem s2 : True := by\n  trivial\n' > "$d/c/proofs/s2.lean"
+printf -- '-- Credit: carol\ntheorem old : True := by\n  trivial\n' > "$d/c/proofs/old.lean"
+git -C "$d/c" add -A && git -C "$d/c" commit -qm proofs && git -C "$d/c" push -q origin main; rm -rf "$d"
+git -C "$fx/ws" fetch -q origin && git -C "$fx/ws" checkout -q -B main origin/main
+main0=$(git --git-dir="$fx/origin.git" rev-parse main)
+# (as the checking server: every file accepted, the header rule not applied)
+printf '#!/usr/bin/env bash\necho '"'"'{"verdict":"accepted","reason":""}'"'"'\n' > "$fx/check_all.sh"; chmod +x "$fx/check_all.sh"
+claim <<'EOT'
+1 statements/n1.lean alice n1-statement
+3 proofs/s2.lean bob theorem s2 : True := trivial
+5 proofs/old.lean dave -- Credit: carol
+EOT
+# (the stub publisher lands what it is offered: it does not apply the header rule either)
+echo publish > "$PUB/answers"
+CHECK="$fx/check_all.sh" run || fail "L23: $(tail -5 "$fx/err")"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+H23="replacement proof for proofs/s2.lean must preserve existing -- Credit: and -- Source: header lines"
+[[ $(wc -l < "$PUB/offers.log") == 1 && -z $(offers 'select([.files[].path] | index("proofs/s2.lean"))') ]] || fail "L23: offered: $(offers '[.files[].path]' | tr '\n' ' ')"
+[[ $(reported 3) == "rejected $H23" ]] || fail "L23: proofs/s2.lean: $(reported 3)"
+[[ $(reported 1) == "landed $tip" && $(reported 5) == "landed $tip" ]] || fail "L23: the others: $(reported 1) / $(reported 5)"
+[[ $(offers 'select(.files[] | select(.path == "proofs/old.lean" and .mode == "replace"))' | wc -l) == 1 ]] ||
+  fail "L23: the replacement that keeps main's lines: $(offers '.files')"
+[[ $(git --git-dir="$fx/origin.git" show "$tip:proofs/s2.lean" | head -1) == "-- Credit: alice" ]] || fail "L23: main's proofs/s2.lean changed"
+rm -f "$fx/repo/tools/prooflen.py"
+
 # L22 (before switch-on, review of e41c1b5). The publisher returns every [site] row its land audit stop holds in ONE
 # call, "land-audit-stop" with no path (it returned "land-audit-stop <path>" one row at a time: up to 1,500 store calls
 # under the main lock at its final check). The lane sends each such file (a checking server's accept, ENVC) to the
 # stock check as plan() does under the stop: needs_hosted on a runner with no Lean (its needsLocal mark, which a plain
 # "returned by the publisher" deferral dropped, so the stock check waited), else checked here first. Whether the answer
 # names the receipt in a set that landed in part, the whole row, or one file (the old form); a stock file is not.
-eval "$(sed -n '/^keep_place() {/,/^}/p; /^needs_hosted() {/,/^}/p; /^lane_audit_back() {/,/^}/p; /^lane_site_returned() {/,/^}/p; /^lane_site_merged() {/,/^}/p' "$here/tools/site_batch.sh")"
+eval "$(sed -n '/^keep_place() {/,/^}/p; /^needs_hosted() {/,/^}/p; /^lane_audit_back() {/,/^}/p; /^lane_site_returned() {/,/^}/p; /^lane_site_merged() {/,/^}/p; /^headers_reason() {/p' "$here/tools/site_batch.sh")"
 declare -F lane_audit_back lane_site_returned lane_site_merged > /dev/null || fail "L22: the lane's functions not found"
 log() { :; }; lane_outbox() { :; }; LAND_STOP_FILE=.github/land-audit-stop; nolocal_retry=900
 HOSTED="needs hosted runner: land audit stop (.github/land-audit-stop): the checking server's accept needs the stock check"
@@ -863,6 +896,21 @@ l22 1 "$(printf 'e%.0s' {1..40})" whole
 [[ ${VERDICT[1]} == accepted ]] || fail "L22 whole: the stock file not offered again: ${VERDICT[1]} ${REASON[1]}"
 l22 1 "" whole
 [[ $L22RC == 1 ]] || fail "L22 whole, no server's accept in the row: rc $L22RC (want 1: planned again as before)"
+
+# L23b. The publisher's "headers-removed" (whether the answer names the receipt in a set that landed in part, or the
+# one file of a row returned whole) is that rejection too: the file rejected with the stock check's words, never kept
+# for another offer; the row's other files as before.
+declare -F headers_reason > /dev/null || fail "L23b: headers_reason not found"
+for how in set one; do
+  l22 0 "" none
+  case $how in
+    set) lane_site_merged "5=returned:headers-removed 6=returned:prerequisite-dropped" "$(printf 'k%.0s' {1..40})" 0 1 || L22RC=$? ;;
+    one) lane_site_returned "returned headers-removed proofs/a.lean" 0 1 || L22RC=$? ;;
+  esac
+  [[ $L22RC == 0 && ${VERDICT[0]} == rejected && ${REASON[0]} == "replacement proof for proofs/a.lean must preserve existing -- Credit: and -- Source: header lines" ]] ||
+    fail "L23b $how: rc $L22RC, ${VERDICT[0]} ${REASON[0]}"
+done
+[[ ${VERDICT[1]} == accepted ]] || fail "L23b one: the other file not offered again: ${VERDICT[1]} ${REASON[1]}"
 
 if (( FAILS )); then echo "$FAILS failure(s)" >&2; exit 1; fi
 echo "test_publisher_lanes_site: ok"
