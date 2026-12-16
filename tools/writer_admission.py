@@ -82,6 +82,24 @@ def api_evidence(work, repo, head, path):
     return fields[2]
 
 
+def intake_evidence(work, repo, head, path):
+    """C1f: the blob the intake verified at (head, path), when the review did not fetch the head (tools/merger_intake.sh
+    intake_head_evidence writes intake-evidence). None while the head commit is here (its tree decides, as before) or
+    there is no such evidence. The caller still requires the object and the linted file's bytes to be that blob."""
+    try:
+        text = (work / 'intake-evidence').read_text(encoding='utf-8')
+    except FileNotFoundError:
+        return None
+    # (never a lazy fetch of a missing head: that is the read this evidence replaces)
+    if subprocess.run(['git', '-C', repo, 'cat-file', '-e', f'{head}^{{commit}}'], capture_output=True,
+                      env=dict(os.environ, GIT_NO_LAZY_FETCH='1'), timeout=8).returncode == 0:
+        return None
+    fields = text.removesuffix('\n').split('\t')
+    if len(fields) != 3 or fields[:2] != [head, path] or not OID.fullmatch(fields[2]) or '\n' in fields[2]:
+        raise ValueError('the intake evidence does not name the checked submission')
+    return fields[2]
+
+
 def checked_request(work, row_file, pr, head, path, mode, lint_file):
     repo = work / 'base'
     row = row_file.read_text(encoding='utf-8').removesuffix('\n')
@@ -106,8 +124,11 @@ def checked_request(work, row_file, pr, head, path, mode, lint_file):
                    f':(exclude,literal){path}')):
         raise ValueError('the lint inputs differ from the identified base')
     # The exact content lint read must also be the blob addressed by the reviewed head: read from the head when this
-    # checkout has it, else the (head, path, blob) the review verified through GitHub's API (api_evidence).
-    blob = api_evidence(work, repo, head, path)
+    # checkout has it, else (C1f, no per-review head fetch) the (head, path, blob) the intake verified, or the one the
+    # review verified through GitHub's API (api_evidence).
+    blob = intake_evidence(work, repo, head, path)
+    if blob is None:
+        blob = api_evidence(work, repo, head, path)
     if blob is None:
         blob = git(repo, 'rev-parse', '--verify', f'{head}:{path}')
     if (not OID.fullmatch(blob) or git(repo, 'cat-file', '-t', blob) != 'blob'

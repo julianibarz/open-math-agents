@@ -121,7 +121,7 @@ class HeadRouteTest(unittest.TestCase):
     def verdict(self, head, verdict, routes, refused=False, keep_graph=False, advertise_at_lint=None, shared=None,
                 busy=False, fail_diff=False, fail_contents=False, shared_depth=1, intake=None, record=None, warm_main="main",
                 lint=None, current_head=None, extra_env=None, rc=None, git_merge=None, keep_intake=False, merge_by_git=True,
-                ws_files=None, tools=()):
+                ws_files=None, tools=(), slot_files=None):
         ws = self.root / ("ws-on" if routes else "ws-off")
         kept = (("head-graph.git", "head-graph.git.lock") if keep_graph else ()) + (("intake",) if keep_intake else ())
         for name in kept:   # the shared graph and its lock (same inode, so a lock held on it stays held)
@@ -184,6 +184,9 @@ class HeadRouteTest(unittest.TestCase):
         for name, text in (ws_files or {}).items():   # (workspace files: a switch of the dispatcher's main)
             (ws / name).parent.mkdir(parents=True, exist_ok=True)
             (ws / name).write_text(text)
+        for name, text in (slot_files or {}).items():   # (the review checkout's own files: its switches and tools)
+            (base / name).parent.mkdir(parents=True, exist_ok=True)
+            (base / name).write_text(text)
         (slot / "artifact/pr.txt").write_text("7\n")
         (slot / "artifact/verdict.json").write_text(json.dumps({"verdict": verdict, "reason": "the reason"}))
         pr = {"number": 7, "state": "open", "base": {"ref": "main"}, "head": {"sha": current_head or self.current_head or head},
@@ -822,14 +825,13 @@ class HeadRouteTest(unittest.TestCase):
         rec["files"][0]["status"] = "modified"
         self.assertIn("intakediffer=", self.verdict(head, "accepted", True, intake="shadow", record=rec)["out"])
 
-    # --- before switch-on (review of ef24b96), item 2: an accepted review while git reads are paused ---------------
-    # (.github/merger-git-reads auto: three failed git reads in 5 minutes and this review not the probe) reads its pull
-    # request through the API and never fetches the head. Under the sole publisher its offer named the blob from the
-    # head's tree (tools/writer_admission.py inspect), so it failed and the review came back every 120 s until the reads
-    # recovered. The (head, path, blob) the API read verified (api-evidence) now stands for the head commit.
+    # --- Phase C1f: no per-review head fetch for an intake review under the sole publisher ------------------------
+    # (.github/merger-intake-head "skip"; tools/merger_intake.sh intake_head_evidence, writer_admission.py inspect)
     ADMISSION = """import json, os, sys
 real = %r
 if sys.argv[1] == 'inspect':
+    if os.environ.get('REFUSE_EVIDENCE') and os.path.exists('intake-evidence'):
+        raise SystemExit(1)
     os.execv(sys.executable, [sys.executable, '-I', real, *sys.argv[1:]])
 with open(os.environ['OFFER_LOG'], 'a') as log:
     log.write(json.dumps({'args': sys.argv[1:], 'request': json.load(open(sys.argv[6]))}) + '\\n')
@@ -837,6 +839,101 @@ print('acknowledged')
 """
     RELINT = ('import json\nprint(json.dumps({"ok": True, "errors": [], "file": "proofs/New.lean", "polarity": "proof", '
               '"type": "proof", "kind": "closed"}))\n')
+
+    def publisher_fixture(self):
+        """main with what the publisher's inspect reads in the review checkout: tools/, content/proposals and the catalogue"""
+        for path, text in (("tools/.keep", ""), ("content/proposals/.keep", ""), ("data/catalog.json", '{"problems": []}')):
+            self.write(path, text)
+        return self.commit("publisher inputs")
+
+    def offer_use(self, head, rec, skip=True, rc=0, extra_env=None, current_head=None):
+        tool = self.root / "admission.py"
+        tool.write_text(self.ADMISSION % str(REPO / "tools/writer_admission.py"))
+        row = self.root / "rows" / "50.1"
+        row.parent.mkdir(exist_ok=True)
+        row.write_text(f"50\t{head}\t1\turl\ttime\tsuccess\tcheck-proof #7\n")
+        log = self.root / "offers.jsonl"
+        log.write_text("")
+        env = {"OMA_ORDER_ROW": str(row), "PUBLISHER_ADMISSION_TOOL": str(tool),
+               "RELINT": str(self.root / "relint.json"), "OFFER_LOG": str(log), **(extra_env or {})}
+        ws_files = {"base/.github/merger-intake-head": "skip 4102444800\n"} if skip else {}
+        slot_files = {"tools/merge_by_git": "", ".github/merger-publisher": "use 4102444800\n",
+                      "tools/merger_spacing.sh": (REPO / "tools/merger_spacing.sh").read_text()}
+        out = self.verdict(head, "accepted", True, intake="use", record=rec, lint=self.RELINT, extra_env=env,
+                           ws_files=ws_files, slot_files=slot_files, rc=rc, current_head=current_head)
+        offers = [json.loads(line) for line in log.read_text().splitlines()]
+        evidence = self.root / "ws-on/work_1/intake-evidence"
+        return out, offers, evidence.read_text() if evidence.exists() else None
+
+    def test_c1f_intake_use_offers_without_the_per_review_head_fetch(self):
+        main = self.publisher_fixture()
+        head = self.pull({"proofs/New.lean": SHORT}, parent=main)
+        rec = self.record(head, [("proofs/New.lean", "ADDED")], SHORT)
+        out, offers, evidence = self.offer_use(head, rec)
+        self.assertIn("intakeevidence=", out["out"])
+        self.assertNotIn("intakehead=", out["out"])
+        self.assertNotIn("refs/pull/7/head", out["transport"])      # no per-review head fetch
+        self.assertIn("publisher offer: acknowledged", out["out"])
+        self.assertEqual(evidence, f"{head}\tproofs/New.lean\t{rec['blob']['oid']}\n")
+        self.assertEqual(len(offers), 1)
+        self.assertEqual(offers[0]["args"][:3], ["offer-lane", "pr", "7"])
+        self.assertEqual(offers[0]["args"][3], head)
+        request = offers[0]["request"]
+        self.assertEqual(request["files"], [{"path": "proofs/New.lean", "blob": rec["blob"]["oid"], "mode": "new"}])
+        self.assertEqual(request["parents"], [head])
+        # switch off: the same offer, after today's head fetch
+        out, today, evidence = self.offer_use(head, rec, skip=False)
+        self.assertIn("intakehead=", out["out"])
+        self.assertNotIn("intakeevidence=", out["out"])
+        self.assertEqual(out["transport"].count("refs/pull/7/head"), 1)
+        self.assertIsNone(evidence)
+        self.assertEqual(today, offers)
+
+    def test_c1f_missing_objects_or_unverifiable_evidence_fetch_the_head(self):
+        main = self.publisher_fixture()
+        head = self.pull({"proofs/New.lean": SHORT}, parent=main)
+        rec = self.record(head, [("proofs/New.lean", "ADDED")], SHORT)
+        # the intake's blob object is not in this checkout: the head is fetched as today
+        real = (self.bin / "git").read_text()
+        (self.bin / "git").write_text(real.replace("#!/usr/bin/env bash\n", "#!/usr/bin/env bash\n"
+            '[[ -z ${HIDE_OBJECT:-} || "$*" != *"--no-lazy-fetch -C base cat-file -t $HIDE_OBJECT"* ]] || exit 128\n', 1))
+        out, offers, evidence = self.offer_use(head, rec, extra_env={"HIDE_OBJECT": rec["blob"]["oid"]})
+        self.assertIn("intakehead=", out["out"])
+        self.assertEqual(out["transport"].count("refs/pull/7/head"), 1)
+        self.assertIsNone(evidence)
+        self.assertEqual(offers[0]["request"]["files"][0]["blob"], rec["blob"]["oid"])
+        (self.bin / "git").write_text(real)
+        # inspect cannot verify the evidence: publisher_offer.sh fetches the head and inspects its own tree
+        out, offers, evidence = self.offer_use(head, rec, extra_env={"REFUSE_EVIDENCE": "1"})
+        self.assertIn("intakeevidence=", out["out"])
+        self.assertEqual(out["transport"].count("refs/pull/7/head"), 1)
+        self.assertIn("publisher offer: acknowledged", out["out"])
+        self.assertIsNone(evidence)
+        self.assertEqual(offers[0]["request"]["parents"], [head])
+
+    def test_c1f_force_push_after_intake_is_never_offered_from_the_new_head(self):
+        # The pull request is force-pushed after the intake read, to a commit with the very same file. The review offers
+        # only the intake's own head (whose bytes it checked), never the new one; the publisher's batched fetch and live
+        # guard then refuse that head (tests/test_writer_publish.py test_c1f_...). When the evidence must be confirmed
+        # by a fetch, the moved head makes the offer a retry, never a decision about the new head.
+        main = self.publisher_fixture()
+        head = self.pull({"proofs/New.lean": SHORT}, parent=main)
+        rec = self.record(head, [("proofs/New.lean", "ADDED")], SHORT)
+        moved = self.pull({"proofs/New.lean": SHORT, "README": "force-pushed\n"}, parent=main)
+        self.assertNotEqual(moved, head)
+        out, offers, _ = self.offer_use(head, rec, current_head=moved)
+        self.assertEqual([offer["args"][3] for offer in offers], [head])
+        self.assertNotIn(moved, json.dumps(offers))
+        out, offers, _ = self.offer_use(head, rec, current_head=moved, extra_env={"REFUSE_EVIDENCE": "1"}, rc=75)
+        self.assertEqual(offers, [])
+        self.assertIn("publisher offer deferred", out["out"])
+
+    # --- before switch-on (review of ef24b96), item 2: an accepted review while git reads are paused ---------------
+    # (.github/merger-git-reads auto: three failed git reads in 5 minutes and this review not the probe) reads its pull
+    # request through the API and never fetches the head. Under the sole publisher its offer named the blob from the
+    # head's tree (tools/writer_admission.py inspect), so it failed and the review came back every 120 s until the reads
+    # recovered. The (head, path, blob) the API read verified (api-evidence) now stands for the head commit.
+    # (ADMISSION and RELINT: the C1f block's, above)
 
     def paused_offer(self, head, paused=True, rc=0):
         tool = self.root / "admission.py"
@@ -892,6 +989,51 @@ print('acknowledged')
         self.assertNotIn("intake", out["out"])
         self.assertTrue(out["headref"])
 
+
+class IntakeHeadSwitchTest(unittest.TestCase):
+    """Round 1: .github/merger-intake-head is "skip <expiry epoch>" and nothing else; any other content, an expired or
+    malformed expiry, or a file that cannot be read keeps today's per-review head fetch (tools/merger_intake.sh
+    intake_head_skip). As with the other switch files (.github/merger-publisher), a line must end with a newline."""
+
+    def skip(self, content, now=1_800_000_000):
+        with tempfile.TemporaryDirectory() as root:
+            control = Path(root) / "base/.github/merger-intake-head"
+            control.parent.mkdir(parents=True)
+            if isinstance(content, bytes):
+                control.write_bytes(content)
+            elif content == "directory":
+                control.mkdir()
+            elif content == "unreadable":
+                control.write_text("skip 4102444800\n")
+                control.chmod(0)
+            elif content is not None:
+                control.write_text(content)
+            script = f'source "{REPO}/tools/merger_intake.sh"; unset EPOCHSECONDS; EPOCHSECONDS={now}; intake_head_skip "$1"'
+            ran = subprocess.run(["bash", "-c", script, "bash", root], capture_output=True, text=True, timeout=20,
+                                 env={"PATH": os.environ["PATH"], "HOME": root})
+            if content == "unreadable" and os.geteuid() == 0:
+                return None   # (root reads any file: nothing to check)
+            return ran.returncode == 0
+
+    def test_only_a_well_formed_unexpired_skip_line_turns_it_on(self):
+        self.assertTrue(self.skip("skip 4102444800\n"))
+        self.assertTrue(self.skip("skip 4102444800\n# a comment line after the switch\n"))   # (the first line decides)
+        for content in (None, "", "\n", "skip\n", "skip \n", "SKIP 4102444800\n", "skip 4102444800 extra\n",
+                        "skip 4102444800\r\n", "skip 410244480\n", "skip 41024448000\n", "skip 0410244480\n",
+                        "skip -4102444800\n", "skip 4102444800.5\n", "skip 1e10\n", "skip $(touch x)\n",
+                        "use 4102444800\n", "skip 4102444800",  # no newline: off, like the other switch files
+                        "# skip 4102444800\n", b"\xff\xfe skip 4102444800\n",
+                        "skip 1700000000\n", "skip 1800000000\n", "directory"):
+            with self.subTest(content=content):
+                self.assertFalse(self.skip(content), content)
+        self.assertIn(self.skip("unreadable"), (False, None))
+        # bash's read drops a NUL byte (with a warning): the line it leaves is the well-formed switch. Only main (trusted,
+        # reviewed) carries this file, so that is accepted, as for the other switch files.
+        self.assertTrue(self.skip(b"skip 4102444800\x00\n"))
+        self.assertFalse(self.skip("skip 1800000001\n", now=1_800_000_001))    # expired at its own second
+        self.assertTrue(self.skip("skip 1800000001\n", now=1_800_000_000))
+        self.assertFalse(subprocess.run(["bash", "-c", f'source "{REPO}/tools/merger_intake.sh"; intake_head_skip ""'],
+                                        capture_output=True, timeout=20).returncode == 0)
 
 if __name__ == "__main__":
     unittest.main()
