@@ -284,6 +284,34 @@ class RetryRecovery(unittest.TestCase):
                              ("theorem OMA.disproof : False := sorry\n", blob, "f" * 40))
             self.assertFalse((root / "calls").exists())
 
+    def test_intake_credit_reads_the_checked_blob_locally(self):
+        # Merger intake (tools/merger_intake.sh): a slot that did not lead the group commit has neither the merge
+        # commit nor the head, only the checked blob its review wrote (CREDIT_SOURCE_BLOB). No GitHub call.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "base"
+            (base / "tools").mkdir(parents=True)
+            (base / "tools/credit.sh").write_text(HELPER.with_name("credit.sh").read_text())
+            subprocess.run(["git", "-C", str(base), "init", "-q"], check=True)
+            text = "theorem OMA.h : True := trivial\n"
+            blob = subprocess.run(["git", "-C", str(base), "hash-object", "-w", "--stdin"], input=text,
+                                  capture_output=True, text=True, check=True).stdout.strip()
+            (root / "gh").write_text("#!/bin/sh\necho called >> \"$CALLS\"\nexit 1\n")
+            (root / "curl").write_text("#!/bin/sh\ncp credit.json \"$POSTED\"\necho '{\"ok\":true}'\n")
+            for name in ("gh", "curl"):
+                (root / name).chmod(0o755)
+            (root / "pr.json").write_text(json.dumps(dict(number=17, merged=True, base={"ref": "main"},
+                head={"sha": "c" * 40}, user={"login": "author"}, html_url="https://github.com/owner/repo/pull/17")))
+            (root / "files.json").write_text('[{"filename":"proofs/Demo.lean","status":"added"}]')
+            env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "REPO": "owner/repo",
+                   "CREDIT_RETRY_FILE": os.devnull, "CREDIT_PR": str(root / "pr.json"),
+                   "CREDIT_FILES": str(root / "files.json"), "MERGE_SHA": "f" * 40, "CREDIT_SOURCE_BLOB": blob,
+                   "POSTED": str(root / "posted"), "CALLS": str(root / "calls")}
+            subprocess.run(["bash", base / "tools/credit.sh", "17"], cwd=root, env=env, check=True, capture_output=True)
+            sent = json.loads((root / "posted").read_text())
+            self.assertEqual((sent["source"], sent["sourceBlob"]), (text, blob))
+            self.assertFalse((root / "calls").exists())
+
     def test_credit_carries_the_merge_time(self):
         # The site scores a credit at its merge time (lib/points.ts pointsAtMerge), as the ledger does: a proof merged
         # just before a reclassification keeps its points even when its credit arrives after it. The merger passes the
