@@ -624,7 +624,7 @@ class LaneRecheck(fixture.PublisherTest):
     def test_fast_checker_rows_are_held_not_landed_under_the_land_audit_stop(self):
         # .github/land-audit-stop on main: the checking server's accepts wait for the stock check. The PR row goes back
         # to review marked held (done/landhold.<pr>.<head>: the census lists its head at once), the [site] row back to
-        # its lane about its file (site_batch.sh keeps its place; plan() then sends it to the stock check); the stock
+        # its lane (site_batch.sh keeps its place and sends it to the stock check: lane_audit_back); the stock
         # rows land. Then the stop read right before the push (final_check): a turn whose build saw no stop holds them
         # too.
         env = 'e' * 40
@@ -634,7 +634,7 @@ class LaneRecheck(fixture.PublisherTest):
         publisher.observe()
         before, after = self.turn(publisher)
         self.assertEqual(before, stopped)
-        self.assertEqual(self.outcome('site', 'c1', fast), 'returned land-audit-stop proofs/known3.lean')
+        self.assertEqual(self.outcome('site', 'c1', fast), 'returned land-audit-stop')
         self.assertEqual(self.outcome('site', 'c2', stock), f'merged 7={after}')
         self.assertEqual(sql("SELECT string_agg(pr || ' ' || disposition, ',' ORDER BY pr) FROM merger_handoff.review "
                              "WHERE lane = 'pr'"), '1 merged,2 retry')
@@ -658,9 +658,53 @@ class LaneRecheck(fixture.PublisherTest):
             before, after = self.turn(publisher)
         self.assertEqual(after, before)
         self.assertGreaterEqual(len(reads), 3)
-        self.assertEqual(self.outcome('site', 'c3', late), 'returned land-audit-stop proofs/known2.lean')
+        self.assertEqual(self.outcome('site', 'c3', late), 'returned land-audit-stop')
         self.assertEqual(sql("SELECT disposition FROM merger_handoff.review WHERE lane = 'pr' AND pr = 3"), 'retry')
         self.assertTrue((self.root / 'done' / f"landhold.3.{self.rows[2]['head']}").exists())
+
+    def test_site_rows_held_by_the_land_audit_stop_go_back_in_one_call(self):
+        # (before switch-on, review of e41c1b5: under the stop each [site] row went back on its own, "land-audit-stop
+        # <path>": one store call per row, up to 1,500 under the main lock at the final check. Now every such row of the
+        # turn goes back in ONE return_lane call, "land-audit-stop" (each row is one file); a stock row still lands)
+        env = 'e' * 40
+        publisher = self.start()
+        fast = [self.offer_site(f'c{n}', {f'proofs/known{n}.lean': PROOF}, seq=10 * n,
+                                audit={f'proofs/known{n}.lean': env}) for n in (1, 2, 3)]
+        statement = 'import Mathlib\nnamespace OMA.S_x\ntheorem main : True := trivial\nend OMA.S_x\n'
+        stock = self.offer_site('c9', {'statements/known9.lean': statement}, seq=90)
+        calls, real = [], writer.return_lane
+
+        def counted(rows, reason):
+            calls.append((reason, len(rows)))
+            return real(rows, reason)
+
+        reads = []
+
+        def stop_at(final):
+            def read(root, repo, main):
+                reads.append(main)
+                return final is None or len(reads) > final
+            return read
+
+        # the stop seen by the lane checks (lane_rows), then only at the final check (after the build's reads)
+        for final, stage in ((None, 'lane checks'), (1, 'final check')):
+            if final is not None:
+                self.git('fetch', '-q', 'origin', writer.MAIN)   # (the stock row's landing: the next offers' base)
+                fast = [self.offer_site(f'c{n + 3}', {f'proofs/known{n}.lean': PROOF}, seq=10 * n + 1,
+                                        audit={f'proofs/known{n}.lean': env}) for n in (1, 2, 3)]
+                stock = None
+            calls.clear()
+            reads.clear()
+            with patch.object(writer, 'return_lane', counted), patch.object(writer, 'land_stopped', stop_at(final)):
+                before, after = self.turn(publisher)
+            self.assertEqual([call for call in calls if call[0].startswith('land-audit-stop')],
+                             [('land-audit-stop', 3)], stage)
+            for n, key in zip((1, 2, 3) if final is None else (4, 5, 6), fast):   # (claims c1-c3, then c4-c6)
+                self.assertEqual(self.outcome('site', f'c{n}', key), 'returned land-audit-stop', stage)
+            if stock:
+                self.assertEqual(self.outcome('site', 'c9', stock), f'merged 90={after}')
+            else:
+                self.assertEqual(after, before, stage)
 
     def test_a_site_row_offered_without_its_checker_goes_back_never_landed_as_stock(self):
         # (before switch-on, review of e41c1b5: a [site] row that lost its "Land-audit:" line looked stock-checked. The

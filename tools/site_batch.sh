@@ -1322,6 +1322,13 @@ plan_block() {
 keep_place() {  # $1 index, $2 reason, $3 seconds until it is tried again (default 15 minutes)
   VERDICT[$1]=defer; REASON[$1]=$2; RETRY[$1]=$(( $(date +%s) + ${3:-900} ))
 }
+# lane_audit_back <index>: a checking server's accept (ENVC) that the land audit's stop keeps from landing (plan(), or
+# the publisher's answer "land-audit-stop"): it keeps its place for the stock check, at once on a hosted runner when
+# this one has no Lean (needs_hosted: its needsLocal mark), else checked here first
+lane_audit_back() {
+  if (( NOLOCAL )); then needs_hosted "$1" "land audit stop ($LAND_STOP_FILE): the checking server's accept needs the stock check"
+  else keep_place "$1" "land audit stop ($LAND_STOP_FILE): the checking server's accept is checked with the stock check first: tried again"; fi
+}
 # SITE_NO_LOCAL_LEAN=1: a file that would be checked here goes back unchecked, keeping its place (no try, runnerFault or
 # week used), reported with needsLocal (the site leaves its submission to a claim without noLocal: a hosted runner)
 needs_hosted() {  # $1 index, $2 why
@@ -2015,9 +2022,7 @@ plan() {  # $1 main as fetched: LANDED (indexes; only those in ONLY when it is s
       # (checked again against main as it is now: already there, or a shorter proof to weigh)
       if grep -qxF -- "$p" <<< "$changed"; then keep_place "$i" "$p changed on main while this file was checked: checked again"; continue; fi
       if [[ -n ${ENVC[$i]:-} ]] && land_stop_at "$live"; then   # (the land audit's stop on main now: above)
-        if (( NOLOCAL )); then needs_hosted "$i" "land audit stop ($LAND_STOP_FILE): the checking server's accept needs the stock check"
-        else keep_place "$i" "land audit stop ($LAND_STOP_FILE): the checking server's accept is checked with the stock check first: tried again"; fi
-        continue
+        lane_audit_back "$i"; continue
       fi
       # The server may have checked an intervening revision, even if a rollback left main
       # identical to START. Compare trees once per distinct environment in this plan.
@@ -2373,7 +2378,10 @@ lane_site_merged() {  # "<seq>=<commit>|<seq>=returned:<reason> ..." (the store'
     if [[ ! $c =~ ^[0-9a-f]{40}$ ]]; then
       why=${c#returned:}; [[ -n $c ]] || why="not in the row the publisher decided"
       log "${PATHS[$i]} (receipt ${SEQ[$i]}): returned by the publisher ($why) while others of its set landed: not landed"
-      keep_place "$i" "returned by the publisher ($why): tried again"; kept+=("$i"); continue
+      # (held by the land audit's stop: the stock check, needs_hosted without Lean, as plan() does)
+      if [[ $why == land-audit-stop && -n ${ENVC[$i]:-} ]]; then lane_audit_back "$i"
+      else keep_place "$i" "returned by the publisher ($why): tried again"; fi
+      kept+=("$i"); continue
     fi
     if ! receipt_landed_in "${G[2]}" "$c" "${SEQ[$i]}" "${PATHS[$i]}" "${ENTRY[$i]:--}" "${BLOB[$i]}"; then
       log "${PATHS[$i]} (receipt ${SEQ[$i]}): the publisher's commit $c is not its landing (no Receipt: line for it, another version, or the file unchanged there): not taken as landed"
@@ -2431,13 +2439,26 @@ lane_push_error() {  # git's refusal (the remote's lines first), one line, no cr
 }
 lane_site_returned() {  # $1 the answer "returned <reason>[ <path>]", then the row's indexes: 0 when it names one of
   # its files, which keeps its place (tried again by a later claim, on a main that has what it depends on), so the
-  # rest is offered again without it at once; 1 when the reason is the whole row's
-  local why=${1#returned } p i
+  # rest is offered again without it at once; 1 when the reason is the whole row's. "land-audit-stop" (no path: the
+  # publisher returns every row its stop holds in one call): each checking server's accept of the row goes to the stock
+  # check (lane_audit_back), and the rest is offered again without them at once (0); 1 when the row has none
+  local why=${1#returned } p i n=0
+  if [[ $why == land-audit-stop ]]; then
+    shift
+    for i; do
+      [[ -n ${ENVC[$i]:-} ]] || continue
+      lane_audit_back "$i"; n=$(( n + 1 ))
+    done
+    (( n )) || return 1
+    log "$n files held by the land audit stop at the publisher: the stock check first; the rest is offered again without them"
+    return 0
+  fi
   [[ $why == *" "* ]] || return 1
   p=${why#* }; why=${why%% *}; shift
   for i; do
     [[ ${PATHS[$i]} == "$p" ]] || continue
-    keep_place "$i" "returned by the publisher ($why): tried again"
+    if [[ $why == land-audit-stop && -n ${ENVC[$i]:-} ]]; then lane_audit_back "$i"
+    else keep_place "$i" "returned by the publisher ($why): tried again"; fi
     log "$p (receipt ${SEQ[$i]}): returned by the publisher ($why): the rest is offered again without it"
     return 0
   done

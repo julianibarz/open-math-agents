@@ -1231,7 +1231,7 @@ SUBMITTED_LINE = re.compile(r'Submitted-by: [^\n]{1,300}')
 # The land audit (tools/land_audit.py): a [site] file the checking server's accept lands with no stock check is named on
 # its landing's "Land-audit: leanfast <path> <env commit>" line (tools/site_batch.sh message(), kept per file by
 # writer_admission.site_rows). The publisher's [site] commit carries every such line, and never lands such a row while
-# main has the stop (land_stopped): it goes back to its lane ("land-audit-stop <path>"), which keeps its place and
+# main has the stop (land_stopped): it goes back to its lane ("land-audit-stop"), which keeps its place and
 # checks it again (plan(): needs_hosted / keep_place under the stop). Which rows those are is the offer's word per file
 # (landing.checker, site_fast), not the line's: a row that lost its line is still held, and one with no checker is sent
 # back (lane_problem).
@@ -2059,15 +2059,14 @@ class SolePublisher:
 
     def hold_audited(self, rows):
         """Checking server accepts under the land audit's stop: PR rows back to review, marked held; [site] rows back
-        to their lane, about their file (the lane keeps its place and checks it again)."""
+        to their lane, all in one call ("land-audit-stop": each row is one file; the lane keeps its place and sends it
+        to the stock check, needs_hosted on a runner without Lean: tools/site_batch.sh lane_audit_back)."""
         prs = [row for row in rows if row.get('lane', 'pr') == 'pr']
         for row in prs:
             if OID.fullmatch(str(row.get('head'))):
                 land_hold_mark(self.root, row)
         self.return_rows(prs)
-        for row in rows:
-            if row.get('lane') == 'site':
-                return_lane([row], f"land-audit-stop {row['files'][0]['path']}")
+        return_lane([row for row in rows if row.get('lane') == 'site'], 'land-audit-stop')
         if rows:
             self.log(f'{len(rows)} checking server accepts held: the land audit stop ({STOP_FILE}) is on main')
 
@@ -2372,7 +2371,7 @@ class SolePublisher:
         units {path: lane_unit}); else its reason."""
         try:
             if site_fast(row) and self.land_stop(main):
-                return f"land-audit-stop {row['files'][0]['path']}"
+                return 'land-audit-stop'   # (no path: every such row of the turn goes back in one return_lane call)
             reason = proof_rules_problem(self.repo, main, row)
             if reason:
                 return reason
