@@ -429,6 +429,28 @@ class PublisherTest(unittest.TestCase):
                                                message=statement['landing']['message'] + forged + '\n'))
             self.assertEqual(writer.lane_problem(dict(row, id=1)), 'invalid', forged)
 
+    def test_lane_replacements_keep_mains_credit_and_source_lines(self):
+        # (upstream 355c8ad: a replacement proof keeps every "-- Credit:" / "-- Source:" line of the proof it replaces,
+        # in inputs_match, git_merge.sh and group_commits.py; the sole publisher's lane check (file_problem) follows)
+        head = '-- Credit: @alice\n-- Source: somewhere\n'
+        body = 'import Example\n\ntheorem OMA.solution : True := by\n'
+        path = 'proofs/known1.lean'
+        (self.repo / 'proofs').mkdir(exist_ok=True)
+        (self.repo / path).write_text(head + body + ''.join(f'  have h{i} : True := trivial\n' for i in range(6))
+                                      + '  trivial\n')
+        self.git('add', path)
+        self.git('commit', '-qm', 'incumbent')
+        main = self.git('rev-parse', 'HEAD')
+
+        def problem(text):
+            blob = self.git('hash-object', '-w', '--stdin', data=text)
+            return writer.file_problem(self.repo, main, dict(path=path, blob=blob, mode='replace'))
+        self.assertIsNone(problem(head + body + '  trivial\n'))
+        self.assertEqual(problem(body + '  trivial\n'), 'headers-removed')
+        self.assertEqual(problem('-- Credit: @alice\n' + body + '  trivial\n'), 'headers-removed')
+        self.assertEqual(problem(body + ''.join(f'  have h{i} : True := trivial\n' for i in range(6)) + '  trivial\n'),
+                         'not-shorter')
+
     def site_request(self, checkers, extra=''):
         env = 'e' * 40
         files = {'proofs/known1.lean': 'b' * 40, 'statements/s1.lean': 'c' * 40}

@@ -1447,7 +1447,13 @@ def file_problem(repo, main, item):
         new.write_bytes(subprocess.check_output(['git', '-C', str(repo), 'cat-file', 'blob', item['blob']], timeout=20))
         lengths = subprocess.check_output([sys.executable, '-I', 'tools/prooflen.py', old, new], cwd=repo, text=True,
                                           timeout=20)
-    return None if lengths.split()[:1] == ['shorter'] else 'not-shorter'
+        if lengths.split()[:1] != ['shorter']:
+            return 'not-shorter'
+        # main's rule (inputs_match, git_merge.sh, group_commits.py): a replacement keeps every "-- Credit:" and
+        # "-- Source:" header line of the proof it replaces
+        headers = subprocess.run([sys.executable, '-I', 'tools/prooflen.py', '--check-headers', old, new], cwd=repo,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+    return None if headers.returncode == 0 else 'headers-removed'
 
 
 def missing_blobs(repo, blobs):
@@ -2304,9 +2310,9 @@ class SolePublisher:
 
     def lane_rows(self, main, batch, site, rows):
         """The candidates that can land on the proposed tree (main, then the PR chain `rows`, then earlier lane rows):
-        objects fetched (a [batch] head commit too), each file at main (path-on-main, no-incumbent, not-shorter), then
-        lane_inputs_problem (flags, prerequisites, the lint when its inputs changed). Any failing row goes back whole
-        with its reason; one row that cannot be checked never holds up the others."""
+        objects fetched (a [batch] head commit too), each file at main (path-on-main, no-incumbent, not-shorter,
+        headers-removed), then lane_inputs_problem (flags, prerequisites, the lint when its inputs changed). Any failing
+        row goes back whole with its reason; one row that cannot be checked never holds up the others."""
         if not batch and not site:
             return [], []
         checkout_inputs(self.repo, self.tips, [])  # main's objects (another writer may have moved it), HEAD at main.
