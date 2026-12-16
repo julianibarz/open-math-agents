@@ -158,9 +158,11 @@ CL=$(offers '.key' | tr -d '"')
 [[ $CL =~ ^c[0-9]+$ ]] || fail "L1: ref_key is the claim: $CL"
 offers 'select(.lane == "site" and .parents == [] and (.head | test("^[0-9a-f]{40}$")) and .checked_base == "'"$main0"'"
   and ([.files[].path] | sort) == ["proofs/s2.lean", "statements/n1.lean"] and ([.receipts[].seq] | sort) == [1, 3]
-  and (.files | all(.mode == "new")) and (.receipts[] | select(.seq == 1) | .entry) == "'"$(eh 1 alice statements/n1.lean n1-statement)"'"
+  and (.files | all(.mode == "new" and .checker == "stock")) and (.receipts[] | select(.seq == 1) | .entry) == "'"$(eh 1 alice statements/n1.lean n1-statement)"'"
   and (.receipts | all(.claim == .claim)) and (.message | test("^\\[site\\] 2 files \\(claim c[0-9]+\\)")))' | grep -q . ||
   fail "L1: the request: $(cat "$PUB/offers.log")"
+# (each file's checker, files[].checker: stock here, leanfast for a file the checking server's accept lands, as its
+# "Land-audit:" line says; the publisher sends back a row with none, and holds any not stock under the land audit's stop)
 # the proof admission rules the plan checked the files under (main's at the offer: tools/lint.py, tools/large_proofs.txt,
 # "" when absent), so the publisher can send the row back when they change before it lands
 rules=$(jq -nc --arg l "$(git --git-dir="$fx/origin.git" rev-parse -q --verify "$main0:tools/lint.py" || :)" \

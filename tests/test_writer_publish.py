@@ -407,9 +407,10 @@ class PublisherTest(unittest.TestCase):
         message = ('[site] 2 files (claim c1)\n\n'
                    + ''.join(f"Receipt: {r['seq']} {r['path']} alice {r['entry']}\n" for r in receipts)
                    + f'Land-audit: leanfast proofs/known1.lean {env}\nSubmitted-by: alice (agent: a; model: m)')
-        request = dict(files=[dict(path=p, blob=b, mode='new') for p, b in files.items()], receipts=receipts,
-                       parents=[], checked_base=self.main, commit='d' * 40, message=message, claim='c1',
-                       objects_ref='refs/tags/oma-lane/site/c1/dddddddddddd')
+        checkers = {'proofs/known1.lean': 'leanfast', 'statements/s1.lean': 'stock'}
+        request = dict(files=[dict(path=p, blob=b, mode='new', checker=checkers[p]) for p, b in files.items()],
+                       receipts=receipts, parents=[], checked_base=self.main, commit='d' * 40, message=message,
+                       claim='c1', objects_ref='refs/tags/oma-lane/site/c1/dddddddddddd')
         rows = admission.site_rows(admission.lane_request('site', 'c1', 'a' * 40, '2026-12-13T10:00:00Z', request))
         lines = {row['files'][0]['path']: [line for line in row['landing']['message'].splitlines()
                                            if line.startswith('Land-audit: ')] for row in rows}
@@ -427,6 +428,65 @@ class PublisherTest(unittest.TestCase):
             row = dict(statement, landing=dict(statement['landing'],
                                                message=statement['landing']['message'] + forged + '\n'))
             self.assertEqual(writer.lane_problem(dict(row, id=1)), 'invalid', forged)
+
+    def site_request(self, checkers, extra=''):
+        env = 'e' * 40
+        files = {'proofs/known1.lean': 'b' * 40, 'statements/s1.lean': 'c' * 40}
+        receipts = [dict(seq=n, path=p, handle='alice', entry=f'{n:064x}', blob=b, claim='c1')
+                    for n, (p, b) in enumerate(files.items(), 1)]
+        message = ('[site] 2 files (claim c1)\n\n'
+                   + ''.join(f"Receipt: {r['seq']} {r['path']} alice {r['entry']}\n" for r in receipts)
+                   + f'Land-audit: leanfast proofs/known1.lean {env}\n' + extra
+                   + 'Submitted-by: alice (agent: a; model: m)')
+        return dict(files=[dict(path=p, blob=b, mode='new', **({'checker': checkers[p]} if checkers else {}))
+                           for p, b in files.items()],
+                    receipts=receipts, parents=[], checked_base=self.main, commit='d' * 40, message=message,
+                    claim='c1', objects_ref='refs/tags/oma-lane/site/c1/dddddddddddd')
+
+    def test_site_offers_say_each_files_checker_and_a_row_without_one_is_never_stock(self):
+        # (before switch-on, review of e41c1b5: a [site] row that lost its "Land-audit:" line looked stock-checked, and
+        # a malformed line, or one naming another file, was dropped in silence. Now the offer says each file's checker
+        # (tools/site_batch.sh files[].checker), admission refuses a bad line or a checker its line disagrees with, and
+        # the publisher sends back a row that has no checker (an offer from before the field) instead of landing it)
+        import writer_admission as admission
+        good = {'proofs/known1.lean': 'leanfast', 'statements/s1.lean': 'stock'}
+        site = lambda request: admission.site_rows(admission.lane_request('site', 'c1', 'a' * 40,
+                                                                          '2026-12-13T10:00:00Z', request))
+        rows = site(self.site_request(good))
+        self.assertEqual({row['files'][0]['path']: row['landing']['checker'] for row in rows}, good)
+        self.assertTrue(all('checker' not in row['files'][0] for row in rows))   # (the store's files as before)
+        self.assertEqual([writer.lane_problem(dict(row, id=1)) for row in rows], [None, None])
+        self.assertEqual([writer.site_fast(row) for row in rows], [row['files'][0]['path'] == 'proofs/known1.lean'
+                                                                    for row in rows])
+        # refused at admission: a malformed line, a line naming a file the request does not land, a file named twice,
+        # a checker its line disagrees with, a checker that is neither
+        for extra, checkers in (('Land-audit: leanfast proofs/known1.lean xyz\n', good),
+                                ('Land-audit: leanfast  proofs/known1.lean\n', good),
+                                ('Land-audit: stock statements/s1.lean\n', good),
+                                ('Land-audit: leanfast proofs/other.lean\n', good),
+                                ('Land-audit: leanfast proofs/known1.lean\n', good),
+                                ('', dict(good, **{'proofs/known1.lean': 'stock'})),
+                                ('Land-audit: leanfast statements/s1.lean\n', good),
+                                ('', dict(good, **{'statements/s1.lean': 'leanfast'})),
+                                ('', dict(good, **{'statements/s1.lean': 'remote'}))):
+            with self.assertRaises(ValueError, msg=(extra, checkers)):
+                site(self.site_request(checkers, extra))
+        with self.assertRaises(ValueError):   # (only a [site] file says its checker)
+            admission.lane_request('batch', '7', 'a' * 40, '2026-12-13T10:00:00Z', dict(
+                files=[dict(path='proofs/known1.lean', blob='b' * 40, mode='new', checker='stock')],
+                parents=['a' * 40], checked_base=self.main))
+        # an offer from before the field (no checker): stored, never stock: sent back, and held under the stop
+        old = site(self.site_request(None))
+        self.assertTrue(all('checker' not in row['landing'] for row in old))
+        self.assertEqual([writer.lane_problem(dict(row, id=1)) for row in old], ['checker-unknown'] * 2)
+        self.assertEqual([writer.site_fast(row) for row in old], [True, True])
+        # a stored row whose checker and line disagree (written by hand, or by another tool): invalid
+        stock = next(row for row in rows if row['files'][0]['path'] == 'statements/s1.lean')
+        fast = next(row for row in rows if row['files'][0]['path'] == 'proofs/known1.lean')
+        self.assertEqual(writer.lane_problem(dict(stock, id=1, landing=dict(stock['landing'], checker='leanfast'))),
+                         'invalid')
+        self.assertEqual(writer.lane_problem(dict(fast, id=1, landing=dict(fast['landing'], checker='stock'))),
+                         'invalid')
 
     def test_growing_group_reuses_only_positive_checks_for_identical_inputs(self):
         validated = set()
