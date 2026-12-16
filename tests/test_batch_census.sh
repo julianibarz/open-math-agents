@@ -83,6 +83,7 @@ case $url in
     body="{\"commit\":{\"sha\":\"$(printf '1%.0s' {1..40})\",\"commit\":{\"committer\":{\"date\":\"$(date -u -d "@$((FIXTURE_NOW - 60))" +%FT%TZ)\"}}}}" ;;
   */contents/done.list\?*) cat "$MERGER_DONE"; exit 0 ;;
   */contents/queue.tsv\?*) cat "${MERGER_QUEUE:-/dev/null}"; exit 0 ;;
+  */contents/flaghold.tsv\?*) [[ -n ${MERGER_HOLDS:-} ]] || exit 1; cat "$MERGER_HOLDS"; exit 0 ;;
   *) exit 1 ;;
 esac
 jq -r "$jq" <<< "$body"
@@ -311,4 +312,32 @@ rows = [json.loads(l) for l in open(sys.argv[1])]
 by = {r["pr"]: r for r in rows if r.get("pr") in (31, 32)}
 sys.exit(0 if by.get(32, {}).get("checker") is None and by[32].get("verdict") == "accepted" and by.get(31, {}).get("checker") == "remote" else 1)
 PY
+# A head held both for its flagged statement (the merger's flaghold.tsv, confirmed against the trusted checkout) and
+# by the land audit's stop is skipped and counted, not listed: the flag hold returns before the head gets its verdict,
+# so its landhold mark stays, and once the stock verdict aged out of verdicts.jsonl (3 h) it would be listed again every
+# 3 hours. A head with only a land hold, or whose flag was lifted, is still listed at once.
+H14=$(printf '0%.0s' {1..40}); H15=$(printf '1%.0s' {1..40}); H16=$(printf '2%.0s' {1..40}); H17=$(printf 'ab%.0s' {1..20})
+mkdir -p "$T/fw/proofs" "$T/fw/content" "$T/flagheld"; touch "$T/fw/proofs/Other.lean"
+echo '{"flagged":{"Flag":{}}}' > "$T/fw/content/open_review.json"; echo '{}' > "$T/fw/content/community_review.json"
+git -C "$T/fw" init -q && git -C "$T/fw" add . &&
+  git -C "$T/fw" -c user.name=test -c user.email=test@example.org -c commit.gpgsign=false commit -qm fixture
+cp "$T/prev/cursor" "$T/prev/rej.tsv" "$T/flagheld/"
+# 41: doubly held, its verdict 4 h old (gone from verdicts.jsonl); 42: the same, 7 h old (the ordinary recovery's age
+# too); 43: land hold only; 44: in flaghold.tsv, but its statement is no longer flagged (the flag lifted)
+printf '41\t%s\t%s\tproofs/Flag.lean\n42\t%s\t%s\tproofs/Flag.lean\n43\t%s\t%s\tproofs/Open.lean\n44\t%s\t%s\tproofs/Lifted.lean\n' \
+  "$H14" $((now - 14400)) "$H15" $((now - 25200)) "$H16" $((now - 14400)) "$H17" $((now - 14400)) > "$T/flagheld/done.tsv"
+: > "$T/flagheld/verdicts.jsonl"
+(cd "$T/flagheld" && python3 -c 'import zipfile; z=zipfile.ZipFile("prev.zip","w"); [z.write(f) for f in ("cursor","done.tsv","rej.tsv","verdicts.jsonl")]')
+printf 'landhold.41.%s\nlandhold.42.%s\nlandhold.43.%s\nlandhold.44.%s\n' "$H14" "$H15" "$H16" "$H17" > "$T/flagheld/done.list"
+E40=$(printf '9%.0s' {1..40})
+printf '41.%s\tFlag\tv1 41 %s Flag %s - - %s\n42.%s\tFlag\tv1 42 %s Flag %s - - %s\n44.%s\tLifted\tv1 44 %s Lifted %s - - %s\n' \
+  "$H14" "$H14" "$E40" $((now - 120)) "$H15" "$H15" "$E40" $((now - 120)) "$H17" "$H17" "$E40" $((now - 120)) > "$T/flagheld/holds.tsv"
+: > "$T/flagheld/queue.tsv"
+run env GITHUB_WORKSPACE="$T/fw" CHECKPOINT_ZIP="$T/flagheld/prev.zip" MERGER_DONE="$T/flagheld/done.list" \
+  MERGER_QUEUE="$T/flagheld/queue.tsv" MERGER_HOLDS="$T/flagheld/holds.tsv" || { cat "$T/log"; exit 1; }
+! grep -q "^41	" "$T/out/recheck.tsv" || { echo "a flag-held head with a land hold listed once its verdict aged out"; cat "$T/out/recheck.tsv"; exit 1; }
+! grep -q "^42	" "$T/out/recheck.tsv" || { echo "a flag-held head with a land hold listed (ordinary age)"; cat "$T/out/recheck.tsv"; exit 1; }
+grep -q "^43	$H16	" "$T/out/recheck.tsv" || { echo "a head with only a land hold not listed"; cat "$T/out/recheck.tsv"; exit 1; }
+grep -q "^44	$H17	" "$T/out/recheck.tsv" || { echo "a land-held head whose flag was lifted not listed"; cat "$T/out/recheck.tsv"; exit 1; }
+grep -q "census: skipped 2 rechecks for flagged statements" "$T/log" || { echo "the doubly held heads not counted as skipped"; cat "$T/log"; exit 1; }
 echo "batch census: newest-first slices, retries, window splits, listing budgets, always-finish (bootstrap and all-fail) and exact-head recovery after a pagination failure passed."

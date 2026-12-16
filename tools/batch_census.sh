@@ -446,9 +446,11 @@ with open(os.path.join(out, "recheck.tsv"), "w") as recovery:
                     and (mark not in ("", "failed") or f"b{pr}-{head[:12]}.3" in markers) and f"pr.{pr}.{head}" not in markers)
         landhold = (f"landhold.{pr}.{head}" in markers and f"pr.{pr}.{head}" not in markers
                     and newest.get((pr, head), (0, True))[1])
-        if ordinary and (pr, head) in held and not landhold:
-            # (a flagged statement's deliberate hold skips only the ordinary recovery; a land audit hold still
-            # owes its stock check)
+        if (ordinary or landhold) and (pr, head) in held:
+            # (a flagged statement's deliberate hold skips the land audit's listing too: the merger's flag hold
+            # (merger_loop.sh verdict(), order_hold) returns before the head gets its verdict, so the landhold mark
+            # stays, and once the stock verdict ages out of verdicts.jsonl (3 h) the head would be listed again every
+            # 3 hours until the flag lifts; once it lifts the head is no longer in held and is listed as before)
             skipped += 1
         elif ordinary or landhold:
             recovery.write(f"{pr}\t{head}\t{when}\n")
