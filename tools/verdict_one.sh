@@ -460,17 +460,53 @@ note_failfast() {  # $1 the read's stderr file
   [[ -n ${OMA_FAILFAST_FILE:-} && -s $1 ]] && grep -qE 'gitmon refuses to schedule us|fail-fast:network' "$1" 2>/dev/null || return 0
   date -u +%s >> "$OMA_FAILFAST_FILE" 2>/dev/null || :
 }
+# 16 Dec: while GitHub refuses the merger's Git reads, a review skips the PR head and merge ref fetches (15:11-15:43Z
+# the head fetch failed in 90 of 90 reviews, ~30 s each, the merge ref fetch hit its 60 s bound in 88 of 89; together 29%
+# of worker time) and reads the change through the API (projected files or the REST file list). Each such read appends
+# "<epoch> F|S" to $OMA_GITREAD_FILE. Paused: 3 or more failures in 300 s and none succeeded since the last one; one
+# review per 90 s still tries Git (the probe), and pull requests whose number ends in 0 always do (comparison group).
+# Switch: .github/merger-git-reads 'auto' (absent or anything else: always read through Git, as before).
+git_read_note() {  # $1 F or S
+  [[ -n ${OMA_GITREAD_FILE:-} ]] && printf '%s %s\n' "$(date -u +%s)" "$1" >> "$OMA_GITREAD_FILE" 2>/dev/null || :
+}
+git_reads_paused() {
+  local f=${OMA_GITREAD_FILE:-} ctl="" now t k fails=0 last_f=0 last_s=0 probe
+  [[ -n $f && -r $f && ${PR:-} =~ ^[1-9][0-9]*$ && $PR != *0 ]] || return 1
+  { read -r ctl < "${GITHUB_WORKSPACE:-}/base/.github/merger-git-reads"; } 2>/dev/null || :
+  [[ ${ctl,,} == auto ]] || return 1
+  now=$(date -u +%s)
+  while read -r t k; do
+    [[ $t =~ ^[1-9][0-9]{9}$ ]] && (( t > now - 300 )) || continue
+    if [[ $k == F ]]; then fails=$(( fails + 1 )); (( t > last_f )) && last_f=$t
+    elif [[ $k == S ]]; then (( t > last_s )) && last_s=$t; fi
+  done < <(tail -n 400 "$f" 2>/dev/null)
+  (( fails >= 3 && last_s < last_f )) || return 1
+  probe=$f.probe
+  (
+    exec 8>> "$probe.lock" && flock -n 8 || exit 1
+    [[ -n $(find "$probe" -maxdepth 0 -newermt "@$(( now - 90 ))" 2>/dev/null) ]] && exit 1
+    touch "$probe"
+  ) && return 1   # this review is the probe: it reads through Git
+  return 0
+}
 head_files() {
   local main
   [[ -r ${GITHUB_WORKSPACE:-}/base/.github/batch-head-routes ]] || return 1
+  if (( GIT_READS_PAUSED )); then
+    HEAD_FETCH_FAILED=1   # the API routes below take it as a failed transfer
+    if declare -F tick >/dev/null; then tick gitreadskip; fi
+    return 1
+  fi
   # Bounded, so a slow GitHub sends the review on to the merge ref instead of holding the slot.
   if ! timeout -k 5 30 git -C base fetch -q --atomic --no-tags --no-write-fetch-head --refmap= --depth 2 origin \
       "+refs/pull/$PR/head:refs/oma/review/head" "+refs/heads/main:refs/oma/review/main" 2> head_fetch.err; then
     if declare -F note_failfast >/dev/null; then note_failfast head_fetch.err; fi
+    git_read_note F
     HEAD_FETCH_FAILED=1
     if declare -F tick >/dev/null; then tick headfetchfail; fi
     return 1
   fi
+  git_read_note S
   if declare -F tick >/dev/null; then tick headfetched; fi
   [[ $(git -C base rev-parse --verify refs/oma/review/head) == "$HEAD_SHA" ]] &&
     main=$(git -C base rev-parse --verify refs/oma/review/main) || return 1
@@ -501,7 +537,8 @@ projected_addition() {
   if (( staged )); then tick pathverified; fi
   return 0
 }
-GITREF=0 REST_FILES=0 HEAD_FETCH_FAILED=0 PROJECTED_FILES=0
+GITREF=0 REST_FILES=0 HEAD_FETCH_FAILED=0 PROJECTED_FILES=0 GIT_READS_PAUSED=0
+git_reads_paused && GIT_READS_PAUSED=1
 if head_files; then
   tick headref; GITREF=1
 elif projected_addition; then
@@ -511,8 +548,10 @@ elif [[ -n ${GITHUB_WORKSPACE:-} && -r "$GITHUB_WORKSPACE/base/.github/merger-re
   tick filteredrefs
 # Bounded like every other read before the filing-order path is published: while this fetch hangs (GitHub read
 # failures, 9 Dec), every later review waits for this one (tools/merger_turn.py).
-elif timeout -k 5 "${MERGE_REF_FETCH_TIMEOUT:-60}" git -C base fetch -q --no-tags --depth 2 origin "refs/pull/$PR/merge" 2>/dev/null \
-   && [ "$(git -C base rev-parse FETCH_HEAD^2 2>/dev/null)" = "$HEAD_SHA" ]; then
+elif (( ! GIT_READS_PAUSED )) &&
+   { timeout -k 5 "${MERGE_REF_FETCH_TIMEOUT:-60}" git -C base fetch -q --no-tags --depth 2 origin "refs/pull/$PR/merge" 2>/dev/null ||
+     { git_read_note F; false; }; } &&
+   { git_read_note S; [ "$(git -C base rev-parse FETCH_HEAD^2 2>/dev/null)" = "$HEAD_SHA" ]; }; then
   git -C base diff --name-status FETCH_HEAD^1 FETCH_HEAD > names.txt
   python3 -I -c '
 import json
