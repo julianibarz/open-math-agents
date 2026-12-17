@@ -773,7 +773,15 @@ fetch_slot_batch() (
   # pack/unpack policies alone and retain the original fetch on uncertainty.
   local -a unpack=()
   local policy='^(fetch\.unpacklimit|transfer\.unpacklimit|pack\.(window|threads|windowmemory|depth|compression)|core\.compression)$'
-  if [[ ${OMA_SLOT_BATCH_FASTPACK:-1} == 1 ]]; then
+  # Fastpack keeps bigger packs in the leader until its next slot_clean: only with OMA_SLOT_BATCH_FASTPACK_MIN_MB
+  # (default 4096) free where the leader lives; below that (or unreadable df) the old rule applies.
+  local fast=${OMA_SLOT_BATCH_FASTPACK:-1} free_mb min_mb=${OMA_SLOT_BATCH_FASTPACK_MIN_MB:-4096}
+  [[ $min_mb =~ ^[0-9]{1,7}$ ]] || min_mb=4096
+  if [[ $fast == 1 ]]; then
+    free_mb=$(df -Pm -- "$MYREPO" 2>/dev/null | awk 'NR == 2 { print $4 }') || free_mb=""
+    [[ $free_mb =~ ^[0-9]+$ ]] && (( free_mb >= 10#$min_mb )) || fast=0
+  fi
+  if [[ $fast == 1 ]]; then
     if $G config --get-regexp "$policy" >/dev/null 2>&1; then
       : # Existing policy.
     elif [[ $? == 1 ]]; then

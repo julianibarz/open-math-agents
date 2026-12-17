@@ -59,6 +59,24 @@ git clone -q --bare up leader2.git; MYREPO=$W/leader2.git; G="git --git-dir=$MYR
 ( unset OMA_SLOT_BATCH_FASTPACK; PATH="$W/bin:$PATH" SLOT_BATCH_LIMIT=60 fetch_slot_batch "${records[@]}" )
 for r in "${records[@]}"; do IFS=$'\t' read -r _ h _ <<< "$r"; [[ $($G cat-file -t "$h") == commit ]]; done
 grep -q 'window = 0' stage-config && grep -q 'compression = 1' stage-config
+# 27 heads unset (default on): no 24-head cutoff; the leader keeps the pack (unpackLimit 1)
+for n in $(seq 11 37); do
+  git clone -q up "slot$n"
+  ( cd "slot$n" && echo "p$n" > "proofs/p$n.lean" && git add -A && git commit -qm "pr $n" )
+done
+big=(); for n in $(seq 11 37); do big+=("$n"$'\t'"$(git -C "slot$n" rev-parse HEAD)"$'\t'"$W/slot$n/.git"); done
+git clone -q --bare up leaderF6.git; MYREPO=$W/leaderF6.git; G="git --git-dir=$MYREPO"; rm -f stage-config
+packs0=$(find "$MYREPO/objects/pack" -name "*.pack" | wc -l)
+( unset OMA_SLOT_BATCH_FASTPACK; PATH="$W/bin:$PATH" SLOT_BATCH_LIMIT=60 fetch_slot_batch "${big[@]}" )
+for r in "${big[@]}"; do IFS=$'\t' read -r _ h _ <<< "$r"; [[ $($G cat-file -t "$h") == commit ]]; done
+grep -q 'window = 0' stage-config && grep -q 'depth = 0' stage-config && grep -q 'compression = 1' stage-config
+(( $(find "$MYREPO/objects/pack" -name "*.pack" | wc -l) > packs0 ))
+# too little free disk: the old rule (25+ heads: no pack section)
+git clone -q --bare up leaderF7.git; MYREPO=$W/leaderF7.git; G="git --git-dir=$MYREPO"; rm -f stage-config
+( unset OMA_SLOT_BATCH_FASTPACK; OMA_SLOT_BATCH_FASTPACK_MIN_MB=9999999 PATH="$W/bin:$PATH" SLOT_BATCH_LIMIT=60 fetch_slot_batch "${big[@]}" )
+for r in "${big[@]}"; do IFS=$'\t' read -r _ h _ <<< "$r"; [[ $($G cat-file -t "$h") == commit ]]; done
+! grep -q '\[pack\]' stage-config
+MYREPO=$W/leader2.git; G="git --git-dir=$MYREPO"
 # an explicit pack policy in the leader wins (compression too)
 git clone -q --bare up leader3.git; MYREPO=$W/leader3.git; G="git --git-dir=$MYREPO"; rm -f stage-config
 $G config pack.compression 9

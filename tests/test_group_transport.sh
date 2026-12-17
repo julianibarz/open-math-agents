@@ -4,6 +4,7 @@ set -euo pipefail
 writer=$(cd "$(dirname "$0")/.." && pwd)/tools/git_merge.sh
 fixture=$(mktemp -d)
 trap 'rm -rf -- "$fixture"' EXIT
+unset OMA_SLOT_BATCH_FASTPACK OMA_SLOT_BATCH_FASTPACK_MIN_MB
 export GIT_ALLOW_PROTOCOL=file GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=t@example.test GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=t@example.test
 cd "$fixture"
