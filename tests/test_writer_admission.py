@@ -1034,6 +1034,22 @@ class PublisherStoreTest(Fixture):
         self.assertEqual(self.site('c3', oid(0x9001), '2026-12-13T10:00:00Z', [(x, oid(0x741))]), 'closed')
         self.assertEqual(sql("SELECT count(*) FROM merger_handoff.review WHERE landing->>'claim' = 'c3';"), '0')
 
+    def test_site_offered_answers_by_receipt_not_claim(self):
+        # Review round 3 (the site gate): a receipt offered under one claim and not decided yet is named to any other
+        # claim that holds it (same seq, path and blob), never to its own claim, and no longer once decided.
+        self.open_admission()
+        x = 'statements/x.lean'
+        self.assertEqual(self.site('c1', oid(0x781), '2026-12-13T10:00:00Z', [(x, oid(0x791))], seqs=[5]), 'acknowledged')
+        ask = lambda claim, *lines: subprocess.run(  # noqa: E731
+            [sys.executable, '-I', str(ROOT / 'tools/writer_admission.py'), 'site-offered', claim],
+            input=''.join(f'{line}\n' for line in lines), text=True, capture_output=True, check=True).stdout.split()
+        self.assertEqual(ask('c2', f'5 {x} {oid(0x791)}', f'6 proofs/y.lean {oid(0x792)}'), ['5'])
+        self.assertEqual(ask('c1', f'5 {x} {oid(0x791)}'), [])
+        self.assertEqual(ask('c2', f'5 {x} {oid(0x793)}'), [])   # (another blob: another receipt)
+        self.assertEqual(ask('c2', f'7 {x} {oid(0x791)}'), [])
+        sql(f"SELECT merger_handoff.return_lane(ARRAY[{self.site_ids('c1')[x]}]::bigint[], 'check-error');")
+        self.assertEqual(ask('c2', f'5 {x} {oid(0x791)}'), [])
+
     def test_a_site_set_is_offered_whole_and_answered_as_a_set(self):
         # Round 11: the lane's receipt set is stored as one row per file in one transaction (offer_site), and answered
         # as the set (outcome): pending while any file is undecided; merged with each receipt's own decision (round 12:

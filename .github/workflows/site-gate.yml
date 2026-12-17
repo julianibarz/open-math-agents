@@ -25,6 +25,7 @@
 #   two site lanes (8), check-proof.yml (4 pull requests at once) and land-audit.yml (its plan and 6 audit jobs, 7).
 #   A worker also stops at once (it does not hold its runner) when .github/publisher-lanes is off, and within
 #   SITE_GATE_PUBLISHER_GRACE_SECONDS (600) when the publisher's admission is closed or unreadable (tools/site_lane.sh).
+#   The plan starts none while that admission is not open (or no decision store is set).
 name: site-gate
 on:
   workflow_call:
@@ -50,9 +51,13 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             .github
+            tools
       - name: Workers
         id: plan
         env:
+          # (the publisher's admission, read before any worker starts: tools/writer_admission.py admission)
+          OMA_WRITER_PG_URL: ${{ secrets.OMA_WRITER_PG_URL }}
+          OMA_WRITER_PG_CA_PEM: ${{ vars.OMA_WRITER_PG_CA_PEM }}
           WORKERS: ${{ vars.SITE_GATE_WORKERS || '0' }}
           NOLOCAL_VAR: ${{ vars.SITE_NO_LOCAL_LEAN || '' }}
           MIN_QUEUED: ${{ vars.SITE_GATE_MIN_QUEUED || '1' }}
@@ -63,6 +68,13 @@ jobs:
         run: |
           now=$(date +%s); echo "t0=$now" >> "$GITHUB_OUTPUT"
           use() { local mode exp; [[ -f $1 ]] && read -r mode exp _ < "$1"; [[ ${mode:-} == use && ${exp:-} =~ ^[0-9]{1,12}$ ]] && (( 10#$exp > now )); }
+          adm() {   # the publisher's admission: open, closed, or nothing (unreadable)
+            if [[ -n ${OMA_WRITER_PG_CA_PEM:-} ]]; then   # (the store's CA, as the workers' Claims)
+              OMA_WRITER_PG_CA_FILE=$(mktemp "${RUNNER_TEMP:-/tmp}/oma-writer-ca.XXXXXXXX"); printf '%s\n' "$OMA_WRITER_PG_CA_PEM" > "$OMA_WRITER_PG_CA_FILE"
+              export OMA_WRITER_PG_CA_FILE
+            fi
+            env -u OMA_WRITER_PG_CA_PEM python3 -I tools/writer_admission.py admission 2>/dev/null | tail -1
+          }
           n=0; [[ $WORKERS =~ ^[0-9]{1,6}$ ]] && n=$(( 10#$WORKERS ))
           # the runner cap (the header): at most SITE_GATE_MAX (20), and never more than the account's runners less the
           # reserve (21 at least) for the publisher, the loop, its lanes, check-proof and land-audit; 256 (the matrix)
@@ -73,11 +85,14 @@ jobs:
           why=""
           if (( n == 0 )); then why="the repository variable SITE_GATE_WORKERS is 0 (or not a number)"
           elif ! [[ $RUNNERS =~ ^[0-9]{1,6}$ ]]; then why="the repository variable SITE_GATE_RUNNER_LIMIT (the account's concurrent hosted jobs) is not set"
+          elif (( mx < 1 )); then why="the repository variable SITE_GATE_MAX is 0"
           elif (( cap < 1 )); then why="no runner to spare: SITE_GATE_RUNNER_LIMIT $RUNNERS less the reserve $rs (the publisher, the loop and its lanes, check-proof, land-audit) leaves $room"
           elif [[ ${NOLOCAL_VAR:-0} != 0 ]]; then why="the repository variable SITE_NO_LOCAL_LEAN is on: no Lean on any runner"
           elif [[ ${OMA_NO_LOCAL_CHECKS:-0} != 0 ]]; then why="OMA_NO_LOCAL_CHECKS is set on this runner"
           elif ! use .github/site-gate; then why=".github/site-gate on main is not \"use <expiry>\""
           elif ! use .github/publisher-lanes; then why=".github/publisher-lanes on main is not \"use <expiry>\": the gate lands only through the publisher"
+          elif [[ -z ${OMA_WRITER_PG_URL:-} ]]; then why="no decision store (the secret OMA_WRITER_PG_URL): the gate lands only through the publisher"
+          elif [[ $(adm) != open ]]; then why="the publisher's admission is not open (035 admit_until, its heartbeat; or unreadable): the gate lands only through the publisher"
           else
             q=$(curl -sS -m 20 "$SITE/api/queue" 2>/dev/null | jq -r '.counts.queued // empty | numbers' 2>/dev/null) || q=""
             [[ $MIN_QUEUED =~ ^[0-9]{1,9}$ ]] || MIN_QUEUED=1

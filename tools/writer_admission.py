@@ -14,6 +14,10 @@ Migration 035 (supabase/pending-review/035_publisher.sql) adds the publication l
   admission
       prints open while the sole publisher's admission is open (035 publisher.admit_until ahead of now: its heartbeat),
       else closed (the site gate's workers claim nothing without it)
+  site-offered <claim>
+      stdin: "<receipt seq> <path> <blob>" per line; prints the seq of each receipt the store holds in a [site] row not
+      decided yet under ANOTHER claim (the same receipt number, path and blob, whatever the claim: 035 review, lane site,
+      disposition null), one per line. The site gate's workers neither check nor offer such a receipt again
   settle batch <ref_key> <head>
       the whole row at once (claim_credit_lane, acknowledge_credit); prints settled or none. The lanes use settle-items.
   settle-items <lane> <commit> <key> <path>... | settle-items <lane> -
@@ -550,6 +554,26 @@ def admission():
     return 'open' if answer == 't' else 'closed'
 
 
+def site_offered(claim, receipts):
+    """The receipts (seq, path, blob) offered in a [site] row that is not decided yet under another claim than this one:
+    by the receipt itself, never the claim (the site gate's workers, each with an outbox of its own, re-claim a receipt
+    another worker offered once that worker's wait ran out)."""
+    if not re.fullmatch(r'c[0-9]{1,64}', claim) or not 1 <= len(receipts) <= 10000 or not all(
+            re.fullmatch(r'[0-9]{1,18}', seq) and PATH.fullmatch(path) and OID.fullmatch(blob)
+            for seq, path, blob in receipts):
+        raise ValueError('invalid site-offered request')
+    wire = literal(json.dumps([{'seq': int(seq), 'path': path, 'blob': blob} for seq, path, blob in receipts],
+                              separators=(',', ':')))
+    # (the GIN index review_site_receipts on receipts: one containment probe per receipt)
+    answer = store("SELECT coalesce(string_agg(DISTINCT (q ->> 'seq'), ' '), '') "
+                   f'FROM jsonb_array_elements({wire}::jsonb) q WHERE EXISTS (SELECT FROM merger_handoff.review r '
+                   "WHERE r.lane = 'site' AND r.disposition IS NULL AND r.receipts @> jsonb_build_array(q) "
+                   f"AND split_part(r.ref_key, ':', 1) <> {literal(claim)});")
+    if not re.fullmatch(r'([0-9]{1,18}( [0-9]{1,18})*)?', answer):
+        raise RuntimeError('invalid site-offered answer')
+    return answer.split()
+
+
 def settle(lane, ref_key, head):
     """A batch or site lane has credited and reported its landed row: settle the store's credit for that one row."""
     # (round 11: a [site] row is one receipt file now, and the lane settles by file: settle-items)
@@ -821,6 +845,14 @@ def main(args):
         print(f'store {version}')
         for commit in sorted(found):
             print(commit, found[commit])
+        return
+    if action == 'site-offered':
+        claim, = arguments
+        receipts = [tuple(line.split()) for line in sys.stdin.read().splitlines() if line.strip()]
+        if not all(len(r) == 3 for r in receipts):
+            raise ValueError('invalid site-offered request')
+        for seq in site_offered(claim, receipts):
+            print(seq)
         return
     if action == 'admission' and not arguments:
         print(admission())

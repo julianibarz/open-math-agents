@@ -46,11 +46,11 @@
 #   then, and after a claim that found nothing to claim, the worker backs off: SITE_GATE_BACKOFF_SECONDS (60) doubled
 #   at each backoff in a row, at most SITE_GATE_BACKOFF_MAX_SECONDS (1800), jittered (half to whole), reset by a claim
 #   that checked something;
-# - the open batches' files (the map, tools/batch_lib.sh build_open_paths: ~20 MB of GitHub's pull heads each time) built
-#   by one claim are handed to the next ones (BATCH_OPEN_PATHS, tools/site_batch.sh reuse_open_paths) for at most
-#   SITE_GATE_MAP_REUSE_SECONDS (600; 0: every claim builds its own), only when whole, built from the very list handed
-#   to the claim, and dropped when the list is taken again. A head pushed again within that window is not seen (a
-#   bounded window, as the loop's own SITE_MAP_REUSE_SECONDS);
+# - the open batches' files (the map): built by every claim itself, never handed from one claim to the next (review
+#   round 3: a map kept for minutes misses a file an earlier open batch added since, so a later receipt for that path
+#   would go first). Each build lists every head again (one ls-remote) and reads only the heads it has not read before
+#   (tools/batch_lib.sh build_open_paths: the file lists kept by head sha, BATCH_MAP_KEEP, restored at the job's start),
+#   so a head pushed again is always read again. BATCH_OPEN_PATHS and SITE_MAP_REUSE_SECONDS are unset here;
 # - the publisher's decision waited for at most SITE_LANE_WAIT (600 here, never more), the store polled every
 #   OMA_WAIT_POLL_SECONDS (10, jittered to 15) on a connection of its own each time (OMA_WAIT_ONE_SHOT=1), not every 2 s
 #   on one held open: a decision not read in time leaves the rows pending in the store and the files keep their place.
@@ -78,12 +78,10 @@ if [[ ${SITE_LANE_GATE:-0} == 1 ]]; then
   back_base=$(num "${SITE_GATE_BACKOFF_SECONDS:-}" 60); (( back_base >= 1 )) || back_base=1
   back_max=$(num "${SITE_GATE_BACKOFF_MAX_SECONDS:-}" 1800); (( back_max >= back_base )) || back_max=$back_base
   adm_grace=$(num "${SITE_GATE_PUBLISHER_GRACE_SECONDS:-}" 600)
-  map_reuse=$(num "${SITE_GATE_MAP_REUSE_SECONDS:-}" 600)
   lane_wait_max=$(num "${SITE_LANE_WAIT:-}" 600); (( lane_wait_max <= 600 )) || lane_wait_max=600
   export SITE_LANE_WAIT=$lane_wait_max OMA_WAIT_POLL_SECONDS="${OMA_WAIT_POLL_SECONDS:-10}" OMA_WAIT_ONE_SHOT=1
-  (( map_reuse > 0 )) && export SITE_MAP_REUSE_SECONDS=$map_reuse
+  unset BATCH_OPEN_PATHS BATCH_OPEN_PATHS_AT SITE_MAP_REUSE_SECONDS   # (every claim builds its own map: above)
 fi
-unset BATCH_OPEN_PATHS BATCH_OPEN_PATHS_AT
 # (the site gate) back off: SITE_GATE_BACKOFF_SECONDS doubled at each backoff in a row, capped, jittered (half to whole)
 backoff() {
   local b=$back_base k=0 s
@@ -133,26 +131,13 @@ while (( $(date +%s) < end )); do
   # (looked at once a minute at most: a list taken stale while another job lists keeps its old time)
   if (( $(date +%s) - list_at >= list_every * 60 && $(date +%s) - list_checked >= 60 )); then
     list_checked=$(date +%s); unset SITE_OPEN_QUEUE SITE_OPEN_QUEUE_AT; list_at=0
-    unset BATCH_OPEN_PATHS BATCH_OPEN_PATHS_AT   # (a map reused by the gate is the old list's: never with a new one)
     if shared_open_batches "$BC.queue"; then export SITE_OPEN_QUEUE="$BC.queue" SITE_OPEN_QUEUE_AT=$OPEN_LIST_AT; list_at=$OPEN_LIST_AT
       log "the open batches: $(wc -l < "$BC.queue") listed"
     else log "the open batches could not all be listed: the claim lists them itself"; fi
   fi
   claims=$(( claims + 1 ))
-  claim_t0=$(date +%s)
   rm -rf "$BC.site"; BC="$BC.site" SITE_DEADLINE=$(( end + after )) bash "$ROOT/tools/site_batch.sh" 2> "$BC.site.log"; src=$?
   cat "$BC.site.log" >&2
-  # (the site gate: the map this claim built, whole and from the list handed to it, is the next claims' for
-  # SITE_GATE_MAP_REUSE_SECONDS; its time is the claim's start, before its heads were listed. A claim that reused the
-  # map built none: the earlier one's time stays)
-  mp="$BC.site/open-paths"
-  if (( gate && map_reuse > 0 )) && [[ -n ${SITE_OPEN_QUEUE:-} && -f $mp && -f $mp.missing && -f $mp.nohead && ! -e $mp.partial ]] &&
-     cmp -s "$BC.site/open-queue" "$SITE_OPEN_QUEUE" &&
-     ! grep -qE "^[0-9]{2}:[0-9]{2}:[0-9]{2} the open batches' files: the loop's map from" "$BC.site.log"; then
-    if cp -f "$mp" "$BC.map" && cp -f "$mp.missing" "$BC.map.missing" && cp -f "$mp.nohead" "$BC.map.nohead"; then
-      rm -f "$BC.map.partial"; export BATCH_OPEN_PATHS="$BC.map" BATCH_OPEN_PATHS_AT=$claim_t0
-    else unset BATCH_OPEN_PATHS BATCH_OPEN_PATHS_AT; fi
-  fi
   # (the claim's own log lines only, whole lines: "HH:MM:SS <message>"; a file's or the checking server's text appears
   # inside other lines, never as one of these)
   n=$(grep -oxE '[0-9]{2}:[0-9]{2}:[0-9]{2} claim c[0-9]+: [0-9]+ files, [0-9]+ landed' "$BC.site.log" | tail -1 | awk '{ print $(NF-1) }')

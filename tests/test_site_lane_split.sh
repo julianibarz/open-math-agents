@@ -687,13 +687,14 @@ for inp, var, split in (({"lane": "site-0"}, on, True), ({}, on, False), ({"lane
     assert bool(ev(J["batch"]["if"], inp, var)) is (not split) and bool(ev(J["site_claim"]["if"], inp, var)) is split, (inp, var)
 assert set(J) == {"batch", "site_claim", "site_renew", "site_land", "site_final", "gate"}, set(J)
 # (lane=gate: the site gate alone, tests/test_site_gate.sh; never the batch job or the split. With pr, dry_run,
-# credit_only or site_release too: never the gate or the split; the batch job, whose input check refuses the run)
+# credit_only or site_release too: never the gate or the split; the batch job, whose input check refuses the run,
+# with the split's variables set too: review round 3, a refusal, never a run skipped without a word)
 for var in ({}, on):
     assert not ev(J["batch"]["if"], {"lane": "gate"}, var) and not ev(J["site_claim"]["if"], {"lane": "gate"}, var), var
     for k, v in (("pr", "12"), ("dry_run", True), ("credit_only", True), ("site_release", "5")):
         inp = {"lane": "gate", k: v}
         assert not ev(J["site_claim"]["if"], inp, var) and not ev(J["gate"]["if"], inp, var), (inp, var)
-        assert bool(ev(J["batch"]["if"], inp, var)) is (var != on), (inp, var)
+        assert ev(J["batch"]["if"], inp, var), (inp, var)
 # every job of batch-pr.yml GitHub-hosted, the batch job included, whatever the variables say (the gate: a call of
 # site-gate.yml, whose every job is ubuntu-latest, tests/test_site_lane.sh)
 for j in J:

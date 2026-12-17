@@ -1747,6 +1747,17 @@ done
 
 fi   # (SITE_SPLIT=work and land: the rules above are the claim job's)
 
+# store_offered_elsewhere <index>...: under SITE_PUBLISHER_ONLY=1 (the site gate's many workers), the receipt numbers among
+# these that the decision store holds offered and not decided yet under another claim: by receipt (number, path and
+# blob), never by claim (tools/writer_admission.py site-offered). Nothing otherwise, or when the store cannot be read
+# (the publisher's own never-twice rule, 035 site_duplicate, still holds then)
+store_offered_elsewhere() {
+  [[ ${SITE_PUBLISHER_ONLY:-0} == 1 ]] && (( $# )) && publisher_store_secret || return 0
+  local i
+  for i in "$@"; do printf '%s %s %s\n' "${SEQ[$i]}" "${PATHS[$i]}" "${BLOB[$i]}"; done |
+    lane_cli site-offered "$CLAIM" 2>/dev/null | grep -xE '[0-9]{1,18}'
+  return 0
+}
 # a file whose statement or reduction in this claim waits (deferred, waiting, or faulted), waits with it; whole chains,
 # until nothing changes (also before each check phase, below)
 defer_dependents() {
@@ -1765,6 +1776,14 @@ defer_dependents() {
     (( moved )) || break
   done
 }
+# (the site gate, SITE_PUBLISHER_ONLY=1: review round 3) a receipt another worker offered to the publisher and that is
+# not decided yet is neither checked again here nor offered again (lane_land_site): it keeps its place until the
+# publisher decides it. Each worker's outbox is its own runner's, so the decision store answers (store_offered_elsewhere)
+so_idx=(); for (( i = 0; i < N; i++ )); do [[ -n ${VERDICT[$i]} ]] || so_idx+=("$i"); done
+so_seqs=$(store_offered_elsewhere "${so_idx[@]}")
+for i in "${so_idx[@]}"; do
+  if grep -qx "${SEQ[$i]}" <<< "$so_seqs"; then keep_place "$i" "offered to the publisher under another claim, not decided yet: tried again"; fi
+done
 defer_dependents
 [[ $SPLIT != work && $SPLIT != land ]] || split_restore
 
@@ -2611,6 +2630,11 @@ lane_land_site() {
     for i in "${LANDED[@]}"; do
       o=$(outbox_offered_elsewhere "$CLAIM" "${ENTRY[$i]:-}")
       [[ -z $o ]] || { keep_place "$i" "offered to the publisher under claim ${o%% *}, not decided yet: tried again"; again=1; }
+    done
+    # (the site gate: the same for an offer another worker made, from the decision store, just before this offer)
+    o=$(store_offered_elsewhere "${LANDED[@]}")
+    for i in "${LANDED[@]}"; do
+      if grep -qx "${SEQ[$i]}" <<< "$o"; then keep_place "$i" "offered to the publisher under another claim, not decided yet: tried again"; again=1; fi
     done
     if (( again )); then continue; fi
     t=$(with_files "$LIVE" "${LANDED[@]}") || die "cannot build the landing commit"

@@ -14,6 +14,9 @@
 #          claims back off (3 in a row, exponential, jittered); the open batches' map handed from claim to claim for a
 #          bounded window; the decision waited for every 10-15 s on a connection of its own (tools/writer_admission.py);
 #          the "switch went off" log under SITE_PUBLISHER_ONLY says nothing is pushed.
+#   G12, G15 (review round 3): no open-batch map handed from claim to claim (a claim killed mid-build, a head pushed again
+#          since: every claim builds its own, reading only new heads); a receipt another worker offered and the
+#          publisher has not decided is neither checked nor offered again (the decision store, by receipt, not claim).
 #   G8-G9: the workflows: batch-pr.yml's gate job (only for lane=gate; the batch job and the split's claim never for it;
 #          the loop's shard 0 starts it while SITE_GATE_WORKERS > 0), site-gate.yml's plan (its switches, run with stubs)
 #          and its workers (GitHub-hosted, stock Lean: no checking server, no OMA_NO_LOCAL_CHECKS or SITE_NO_LOCAL_LEAN,
@@ -46,6 +49,7 @@ chmod +x "$fx/bin/gh"; export PATH="$fx/bin:$PATH"
 cat > "$fx/check.sh" <<'EOF'
 #!/usr/bin/env bash
 echo 'check times: wall=0.50 cpu=0.40 maxrss_mb=12 lint=0.10 total=0.45' >&2
+echo "$3" >> "${CHECK_LOG:-/dev/null}"
 c=$4; f=$(git -C "$WS" diff --name-only "$c^" "$c")
 if git -C "$WS" cat-file -e "HEAD:$f" 2>/dev/null; then echo '{"verdict":"rejected","reason":"already on main"}'; exit 0; fi
 id=$(basename "$f" .lean); pre=""
@@ -53,7 +57,7 @@ case "$f" in proofs/*) pre=statements/$id.lean ;; esac
 if [[ -n $pre ]] && ! git -C "$WS" cat-file -e "$c:$pre" 2>/dev/null; then echo '{"verdict":"rejected","reason":"no statement"}'; exit 0; fi
 echo '{"verdict":"accepted","reason":""}'
 EOF
-chmod +x "$fx/check.sh"; export CHECK="$fx/check.sh"
+chmod +x "$fx/check.sh"; export CHECK="$fx/check.sh" CHECK_LOG="$fx/checks"
 setup() {   # origin's main: statements/old.lean; a blob-less clone of it ($fx/ws); the mock site emptied
   rm -rf "$fx/origin.git" "$fx/seed" "$fx/ws" "$fx/bc"* "$MOCK_SITE"/* "$fx/repo"
   git init -q --bare -b main "$fx/origin.git"; git init -q -b main "$fx/seed"
@@ -113,11 +117,23 @@ n=\$(( \$(cat "$fx/calls" 2>/dev/null || echo 0) + 1 )); echo "\$n" > "$fx/calls
 printf '%s %s\n' "\${SITE_PUBLISHER_ONLY:-none}" "\${SITE_DEADLINE:-none}" >> "$fx/given"
 printf '%s|%s|%s|%s|%s|%s|%s\n' "\$(date +%s)" "\${BATCH_OPEN_PATHS:-}" "\${BATCH_OPEN_PATHS_AT:-}" "\${SITE_MAP_REUSE_SECONDS:-}" "\${SITE_LANE_WAIT:-}" "\${OMA_WAIT_POLL_SECONDS:-}" "\${OMA_WAIT_ONE_SHOT:-}" >> "$fx/given-env"
 [[ ! -e $fx/off-after ]] || { d=\$(mktemp -d); git clone -q "file://$fx/origin.git" "\$d/c"; git -C "\$d/c" rm -q .github/site-gate; git -C "\$d/c" commit -qm off; git -C "\$d/c" push -q origin main; rm -rf "\$d" "$fx/off-after"; }
-# (G12: the map a claim builds, from the list it was handed; "partial" in $fx/map-mode: a partial one)
+# (G12: the map a claim builds, from the list it was handed. "whole": a whole one; "killed": the empty files
+# build_open_paths creates before it lists the heads, then killed (exit 137); "real": the claim's own choice, as
+# tools/site_batch.sh makes it (reuse_open_paths, else build_open_paths on PR #7), then #7's head pushed again with a
+# new file between this claim and the next)
 if [[ -e $fx/map-mode ]]; then
   mkdir -p "\$BC"; cp -f "\${SITE_OPEN_QUEUE:-/dev/null}" "\$BC/open-queue"
-  printf 'statements/x.lean\t7\tbob\t2026-11-01T00:00:00Z\n' > "\$BC/open-paths"; : > "\$BC/open-paths.missing"; : > "\$BC/open-paths.nohead"
-  [[ \$(cat "$fx/map-mode") != partial ]] || : > "\$BC/open-paths.partial"
+  case \$(cat "$fx/map-mode") in
+    whole) printf 'statements/a.lean\t7\tbob\t2026-11-01T00:00:00Z\n' > "\$BC/open-paths"; : > "\$BC/open-paths.missing"; : > "\$BC/open-paths.nohead" ;;
+    killed) : > "\$BC/open-paths"; : > "\$BC/open-paths.missing"; : > "\$BC/open-paths.nohead"; exit 137 ;;
+    real)
+      source "$fx/repo/tools/batch_lib.sh"; log() { echo "\$(date -u +%H:%M:%S) \$*" >&2; }; OPEN_FROM_LOOP=1
+      eval "\$(sed -n '/^reuse_open_paths() {/,/^}/p' "$fx/site_batch.real")"
+      reuse_open_paths || build_open_paths "$fx/q7" "\$BC/open-paths" || exit 4
+      awk -F'\t' '\$2 == 7 { print \$1 }' "\$BC/open-paths" | sort | paste -sd' ' >> "$fx/maps"
+      d=\$(mktemp -d); git clone -q "file://$fx/origin.git" "\$d/c"; git -C "\$d/c" fetch -q origin "refs/pull/7/head"; git -C "\$d/c" checkout -q FETCH_HEAD
+      echo "x\$n" > "\$d/c/statements/x\$n.lean"; git -C "\$d/c" add -A; git -C "\$d/c" commit -qm "x\$n"; git -C "\$d/c" push -q origin HEAD:refs/pull/7/head; rm -rf "\$d" ;;
+  esac
 fi
 # (G11: scripted outcomes, one line a claim: 6 nothing reached a check; empty the queue empty; else checked)
 o=\$(sed -n "\${n}p" "$fx/script" 2>/dev/null)
@@ -209,21 +225,25 @@ for k in 0 1 2 3 4; do
   case $k in 0) lo=1 hi=2 ;; 1) lo=2 hi=4 ;; 2|3) lo=2 hi=4 ;; 4) lo=1 hi=2 ;; esac
   (( s >= lo && s <= hi && c == wc )) || fail "G11 backoff $k: ${s}s (backoff $c), want $lo-${hi}s (backoff $wc): ${bo[*]}"
 done
-# G12. The open batches' map handed from claim to claim: whole, built from the list handed to the claim, within
-# SITE_GATE_MAP_REUSE_SECONDS (600 by default; its time the claim's start); a partial one never; 0: never
-wsetup; switch site-gate "$ON"; switch publisher-lanes "$ON"; echo whole > "$fx/map-mode"
-worker env SITE_LANE_SECONDS=3
-IFS='|' read -r c1 p1 a1 r1 _ < <(sed -n 1p "$fx/given-env"); IFS='|' read -r c2 p2 a2 r2 _ < <(sed -n 2p "$fx/given-env")
-[[ -z $p1 && $p2 == "$fx/bc.map" && $a2 =~ ^[0-9]+$ && $r2 == 600 ]] && (( a2 <= c1 + 1 && a2 >= c1 - 5 )) && cmp -s "$fx/bc.map" "$fx/bc.site/open-paths" ||
-  fail "G12 whole: first [$p1] second [$p2 $a2 $r2] (claim 1 at $c1)"
-wsetup; switch site-gate "$ON"; switch publisher-lanes "$ON"; echo partial > "$fx/map-mode"
-worker env SITE_LANE_SECONDS=3
-(( $(calls) >= 2 )) && ! cut -d'|' -f2 "$fx/given-env" | grep -q . || fail "G12 partial: a partial map handed on: $(cat "$fx/given-env")"
-wsetup; switch site-gate "$ON"; switch publisher-lanes "$ON"; echo whole > "$fx/map-mode"
-worker env SITE_LANE_SECONDS=3 SITE_GATE_MAP_REUSE_SECONDS=0
-(( $(calls) >= 2 )) && ! cut -d'|' -f2,4 "$fx/given-env" | grep -q '[^|]' || fail "G12 off: $(cat "$fx/given-env")"
-# (the real claim takes it: tools/site_batch.sh reuse_open_paths with the list from the lane and the map within the window)
-grep -q 'max=${SITE_MAP_REUSE_SECONDS:-0} m=${BATCH_OPEN_PATHS:-} at=${BATCH_OPEN_PATHS_AT:-0}' "$here/tools/site_batch.sh" || fail "G12: reuse_open_paths changed"
+# G12 (review round 3). No open-batch map is handed from one claim to the next: a map kept for minutes missed a file an
+# earlier open batch added since (a later receipt for that path then went first), and a claim killed mid-build left
+# the empty files build_open_paths starts with, which the next claims trusted. Every claim builds its own (reading
+# only the heads it has not read: tools/batch_lib.sh BATCH_MAP_KEEP), whatever SITE_GATE_MAP_REUSE_SECONDS or
+# SITE_MAP_REUSE_SECONDS say; a BATCH_OPEN_PATHS from the environment is dropped too.
+for mode in whole killed; do
+  wsetup; switch site-gate "$ON"; switch publisher-lanes "$ON"; echo "$mode" > "$fx/map-mode"
+  worker env SITE_LANE_SECONDS=3 SITE_GATE_MAP_REUSE_SECONDS=600 SITE_MAP_REUSE_SECONDS=600 BATCH_OPEN_PATHS="$fx/stale" BATCH_OPEN_PATHS_AT="$(date +%s)"
+  (( $(calls) >= 2 )) && ! cut -d'|' -f2,3,4 "$fx/given-env" | grep -q '[^|]' || fail "G12 $mode: a map or its reuse handed on: $(head -3 "$fx/given-env")"
+done
+# a competing head: PR #7 (open, filed before every receipt) adds statements/x1.lean after the first claim read it;
+# the next claim's map has it (the real choice of tools/site_batch.sh: reuse_open_paths, else build_open_paths)
+wsetup; switch site-gate "$ON"; switch publisher-lanes "$ON"; echo real > "$fx/map-mode"
+cp "$here/tools/site_batch.sh" "$fx/site_batch.real"; printf '7 bob 2026-11-01T00:00:00Z\n' > "$fx/q7"; rm -f "$fx/maps"
+d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; echo a > "$d/c/statements/a.lean"; git -C "$d/c" add -A; git -C "$d/c" commit -qm a
+git -C "$d/c" push -q origin HEAD:refs/pull/7/head; rm -rf "$d"
+worker env SITE_LANE_SECONDS=4 BATCH_MAP_RETRY_SLEEP=0
+[[ $(sed -n 1p "$fx/maps" 2>/dev/null) == "statements/a.lean" && $(sed -n 2p "$fx/maps" 2>/dev/null) == "statements/a.lean statements/x1.lean" ]] ||
+  fail "G12 a head pushed again between claims: the maps $(tr '\n' '|' < "$fx/maps" 2>/dev/null): $(grep -m3 'open batch' "$fx/err")"
 # G13. The decision waited for (tools/writer_admission.py wait): the gate's workers (OMA_WAIT_POLL_SECONDS,
 # OMA_WAIT_ONE_SHOT=1, SITE_LANE_WAIT at most 600) ask every 10-15 s, each on a connection of its own; default: every 2 s
 # on one connection, as before. admission: open / closed from the store.
@@ -268,6 +288,35 @@ grep -q "the lanes' switch went off: SITE_PUBLISHER_ONLY=1 (the site gate): this
 [[ $(git --git-dir="$fx/origin.git" log -1 --format=%B main | head -1) == "lanes off (#98)" ]] && ! git --git-dir="$fx/origin.git" cat-file -e main:statements/n1.lean 2>/dev/null ||
   fail "G14: main: $(git --git-dir="$fx/origin.git" log -1 --format=%s main)"
 
+# G15 (review round 3). A receipt another worker offered to the publisher, not decided yet (that worker's wait ran out
+# and the site gave the receipt to another claim): the next worker, on another runner (an outbox of its own), neither
+# checks it again nor offers it again; it keeps its place. The decision store answers, by receipt (number, path and
+# blob), not by claim. Once the first row is decided (returned), the receipt is checked and offered again as before.
+g15() {   # <outbox>: a gate claim of receipt 1 (statements/n1.lean), its wait 2 s
+  echo "1 statements/n1.lean alice n1-statement" | claim
+  SITE_PUBLISHER_ONLY=1 SITE_OUTBOX="$fx/$1" SITE_LANE_WAIT=2 run || fail "G15 $1: $(tail -5 "$fx/err")"
+}
+offers() { wc -l < "$PUB/offers.log" 2>/dev/null || echo 0; }
+setup; switch publisher-lanes "$ON"; echo "$ON" > "$fx/repo/.github/publisher-lanes"; rm -rf "$PUB" "$fx/checks"; mkdir -p "$PUB"
+g15 outbox-a.tsv
+(( $(offers) == 1 )) && [[ $(reported 1) == defer* ]] || fail "G15 first worker: $(offers) offers, report $(reported 1)"
+rm -f "$fx/checks"; g15 outbox-b.tsv
+(( $(offers) == 1 )) && [[ ! -s $fx/checks && $(reported 1) == "defer offered to the publisher under another claim, not decided yet: tried again" ]] ||
+  fail "G15 second worker: $(offers) offers, $(wc -l < "$fx/checks" 2>/dev/null) checks, report $(reported 1)"
+grep -q ' 1$' "$PUB/site-offered.log" 2>/dev/null || fail "G15: the store not asked: $(cat "$PUB/site-offered.log" 2>/dev/null)"
+# (the same just before the offer: the store's first answer missed it, e.g. the other worker offered meanwhile)
+echo 1 > "$PUB/site_offered_blind"; rm -f "$fx/checks"; g15 outbox-c.tsv
+(( $(offers) == 1 )) && [[ -s $fx/checks && $(reported 1) == "defer offered to the publisher under another claim, not decided yet: tried again" ]] ||
+  fail "G15 at the offer: $(offers) offers, $(wc -l < "$fx/checks" 2>/dev/null) checks, report $(reported 1)"
+# (decided: returned. The receipt is checked and offered again)
+jq -c 'map_values(.returned = true)' "$PUB/rows.json" > "$PUB/rows.t" && mv "$PUB/rows.t" "$PUB/rows.json"
+rm -f "$fx/checks"; g15 outbox-d.tsv
+(( $(offers) == 2 )) && [[ -s $fx/checks ]] || fail "G15 after the return: $(offers) offers, report $(reported 1)"
+# (without SITE_PUBLISHER_ONLY, a site lane or a shard: the store is not asked, as before)
+rm -f "$PUB/site-offered.log"; echo "2 statements/n2.lean alice n2-statement" | claim
+SITE_OUTBOX="$fx/outbox-e.tsv" SITE_LANE_WAIT=2 run || fail "G15 lane: $(tail -5 "$fx/err")"
+[[ ! -e $PUB/site-offered.log ]] || fail "G15 lane: the store asked: $(cat "$PUB/site-offered.log")"
+
 # G8. The workflows, as parsed: batch-pr.yml's gate job, the batch job and the split's claim not for lane=gate, the
 # loop's shard 0 starting it; site-gate.yml's jobs and its workers' environment.
 mkdir -p "$fx/wf"
@@ -294,7 +343,8 @@ for lane in ("", "site-0", "gate"):
             assert g is (lane == "gate" and not other), (lane, var, g)
             assert not (lane == "gate" and c), ("lane=gate never runs the split's claim", var)
             if lane == "gate":
-                assert b is (bool(other) and not split), (lane, var, b)
+                # (review round 3: the site lane split on too: refused by the input check, never skipped silently)
+                assert b is bool(other), (lane, var, b)
             elif not other:
                 assert b is (not (lane and split)), (lane, var, b)
 ask = [x for x in J["batch"]["steps"] if x.get("name") == "The site lane asked for"][0]
@@ -318,6 +368,8 @@ assert wk["if"] == "${{ needs.plan.outputs.on == '1' }}" and wk["strategy"]["mat
 # (review round 2: the runner cap, as the matrix's max-parallel too)
 assert wk["strategy"]["max-parallel"] == "${{ fromJSON(needs.plan.outputs.max) }}" and S["plan"]["outputs"]["max"] == "${{ steps.plan.outputs.max }}", wk["strategy"]
 pe = S["plan"]["steps"][1]["env"]
+# (review round 3: the plan reads the publisher's admission before it starts any worker)
+assert pe["OMA_WRITER_PG_URL"] == "${{ secrets.OMA_WRITER_PG_URL }}" and "tools" in S["plan"]["steps"][0]["with"]["sparse-checkout"].split(), S["plan"]["steps"][0]
 assert pe["MAX"] == "${{ vars.SITE_GATE_MAX || '20' }}" and pe["RUNNERS"] == "${{ vars.SITE_GATE_RUNNER_LIMIT || '' }}" and pe["RESERVE"] == "${{ vars.SITE_GATE_RESERVE || '21' }}", pe
 assert wk["strategy"]["fail-fast"] is False and wk["timeout-minutes"] <= 360, wk
 env = wk["env"]; assert env["CHECK_MEM"] == "6G" and env["LANES"] == "${{ vars.SITE_GATE_LANES || '2' }}", env
@@ -356,7 +408,9 @@ PY
 plan() {   # <gate line|none> <lanes line|none> then NAME=value...: the plan's outputs in $fx/po
   local g=$1 l=$2; shift 2; rm -rf "$fx/pw"; mkdir -p "$fx/pw/.github"; : > "$fx/po"
   [[ $g == none ]] || echo "$g" > "$fx/pw/.github/site-gate"; [[ $l == none ]] || echo "$l" > "$fx/pw/.github/publisher-lanes"
-  RC=0; ( cd "$fx/pw" && env -u OMA_NO_LOCAL_CHECKS GITHUB_OUTPUT="$fx/po" SITE="$OMA_SITE" WORKERS=3 NOLOCAL_VAR= MIN_QUEUED=1 MAX=20 RUNNERS=60 RESERVE=21 "$@" bash -e "$fx/wf/plan.sh" ) > "$fx/out" 2>&1 || RC=$?
+  mkdir -p "$fx/pw/tools"; printf 'print(open("%s/adm").read().strip())\n' "$fx" > "$fx/pw/tools/writer_admission.py"
+  [[ -f $fx/adm ]] || echo open > "$fx/adm"
+  RC=0; ( cd "$fx/pw" && env -u OMA_NO_LOCAL_CHECKS GITHUB_OUTPUT="$fx/po" SITE="$OMA_SITE" WORKERS=3 NOLOCAL_VAR= MIN_QUEUED=1 MAX=20 RUNNERS=60 RESERVE=21 OMA_WRITER_PG_URL=postgres://stub "$@" bash -e "$fx/wf/plan.sh" ) > "$fx/out" 2>&1 || RC=$?
 }
 po() { sed -n "s/^$1=//p" "$fx/po"; }
 echo '{"queued": 12000}' > "$MOCK_SITE/counts.json"
@@ -371,6 +425,15 @@ done
 plan "$ON" "$ON" WORKERS=900 RUNNERS=; [[ $(po on) == 0 && $(po max | tail -1) == 1 ]] && grep -q 'SITE_GATE_RUNNER_LIMIT .* is not set' "$fx/out" || fail "G9 no runner limit: $(cat "$fx/po") $(cat "$fx/out")"
 plan "$ON" "$ON" WORKERS=900 RUNNERS=20; [[ $(po on) == 0 ]] && grep -q 'no runner to spare' "$fx/out" || fail "G9 no room: $(cat "$fx/out")"
 plan "$ON" "$ON" WORKERS=900 RUNNERS=abc; [[ $(po on) == 0 ]] || fail "G9 RUNNERS=abc"
+# (review round 3: SITE_GATE_MAX 0 says so; the publisher's admission not open, or no decision store: no worker)
+plan "$ON" "$ON" WORKERS=900 MAX=0; [[ $(po on) == 0 ]] && grep -q 'SITE_GATE_MAX is 0' "$fx/out" || fail "G9 MAX=0: $(cat "$fx/out")"
+for a in closed ""; do
+  echo "$a" > "$fx/adm"; plan "$ON" "$ON"
+  [[ $(po on) == 0 && $(po workers) == "[]" ]] && grep -q "the publisher's admission is not open" "$fx/out" || fail "G9 admission '$a': $(cat "$fx/po") $(cat "$fx/out")"
+done
+echo open > "$fx/adm"
+plan "$ON" "$ON" OMA_WRITER_PG_URL=; [[ $(po on) == 0 ]] && grep -q 'no decision store' "$fx/out" || fail "G9 no store: $(cat "$fx/out")"
+plan "$ON" "$ON"; [[ $(po on) == 1 ]] || fail "G9 admission open: $(cat "$fx/out")"
 # (the claims' end: at most 325 minutes, 10 under the Claims step's 335-minute timeout)
 for gm in 340 330 326 325 300 abc; do
   got=$(GATE_MINUTES=$gm bash "$fx/wf/clamp.sh")
