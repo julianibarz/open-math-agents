@@ -438,6 +438,12 @@ case "${1:-}" in
     export PUBLISHER_LANDINGS_FILE="$BC.landings"; : > "$PUBLISHER_LANDINGS_FILE"
     git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%H %s' refs/batch/main |
       sed -nE 's/^([0-9a-f]{40}) \[batch\] [0-9]+ files from @[^ ]+ \(#([1-9][0-9]*)\)$/\1 \2/p' > "$BC.sweep-batches"
+    # (.github/landing-batch: a [land] commit lands [batch] rows too, one "File: ... @<author> pr#<PR>" line per file;
+    # each such pull request of it, once)
+    git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%x01%H%n%B' -E \
+        --grep='^\[land\] [0-9]+ files \(' refs/batch/main |
+      awk 'substr($0, 1, 1) == "\001" { c = substr($0, 2); next } $1 == "File:" && NF == 6 && $5 ~ /^@/ && $6 ~ /^pr#[1-9][0-9]*$/ { k = c " " substr($6, 4); if (!(k in s)) { s[k] = 1; print k } }' \
+      >> "$BC.sweep-batches"
     jr=0; mapfile -t cs < <(cut -d' ' -f1 "$BC.sweep-batches")
     (( ${#cs[@]} == 0 )) || publisher_landings_load "${cs[@]}" || jr=1
     if (( jr )); then
@@ -447,7 +453,8 @@ case "${1:-}" in
     while read -r c n; do
       [[ $n =~ ^[1-9][0-9]*$ ]] && grep -qE "[[:space:]]refs/tags/batch-credit/paid/$n\$" <<< "$markers" || continue
       [[ ${PUB_LANDING[$c]:-1} == 0 ]] || continue
-      git -C "$WS" diff --name-only --no-renames "$c^1" "$c" | sed "s/^/$c $n /"   # (round 12: by the batch's row, its PR)
+      if lf=$(land_files_of "$WS" "$c" "$n"); then cut -f2 <<< "$lf"   # (a [land] commit: its File: lines for that PR)
+      else git -C "$WS" diff --name-only --no-renames "$c^1" "$c"; fi | sed "s/^/$c $n /"   # (round 12: by the batch's row, its PR)
     done < "$BC.sweep-batches" > "$BC.sweep-settle"
     if [[ -s $BC.sweep-settle ]]; then
       ans=$(lane_cli settle-items batch - < "$BC.sweep-settle" 2>/dev/null) || ans=""
@@ -457,7 +464,12 @@ case "${1:-}" in
       done
     fi
     rm -f "$BC.sweep-settle" "$BC.sweep-batches"
-    git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%ct %s' refs/batch/main |
+    { git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%ct %s' refs/batch/main
+      # (.github/landing-batch: a [batch] pull request landed in a [land] commit, by its File: lines, as a subject would)
+      git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%x01%ct%n%B' -E \
+          --grep='^\[land\] [0-9]+ files \(' refs/batch/main |
+        awk 'substr($0, 1, 1) == "\001" { t = substr($0, 2); next } $1 == "File:" && NF == 6 && $5 ~ /^@/ && $6 ~ /^pr#[1-9][0-9]*$/ { print t, "[batch] 1 files from " $5 " (#" substr($6, 4) ")" }'
+    } |
       while read -r ct subject; do
         n=$(sed -nE 's/^\[batch\] [0-9]+ files from @[^ ]+ \(#([0-9]+)\)$/\1/p' <<< "$subject")
         [[ $n =~ ^[1-9][0-9]*$ ]] || continue
@@ -884,7 +896,9 @@ lane_fetch_merged() {  # $1 the publisher's commit: fetched into this clone with
 }
 lane_landed_from() {  # $1 the publisher's commit: LANDED becomes exactly the files it adds or replaces (as CREDIT_ONLY)
   local st p i out
-  out=$("${G[@]}" diff --name-status --no-renames "$1^1" "$1") || return 1
+  # (a [land] commit (.github/landing-batch) holds every row of the turn: only this pull request's files, by its File:
+  # lines; any other commit: its change against its first parent, as before)
+  out=$(land_files_of "$WS" "$1" "$PR") || out=$("${G[@]}" diff --name-status --no-renames "$1^1" "$1") || return 1
   LANDED=()
   while IFS=$'\t' read -r st p; do
     [[ -n $p ]] || continue
@@ -1099,12 +1113,18 @@ if (( CREDIT_ONLY )); then
   # The batch's own commit on main: its subject ends with (#PR), its second parent is the head.
   MERGED=$("${G[@]}" log --first-parent --format='%H %P %s' refs/batch/main |
            awk -v h="$HEAD_SHA" -v pr="(#$PR)" '$3 == h && $4 == "[batch]" && $NF == pr {print $1; exit}')
+  # (.github/landing-batch: the sole publisher's [land] commit naming this pull request on a File: line, its head an
+  # ancestor of main (sealed); its files are the ones those lines name)
+  if [[ -z $MERGED ]] && "${G[@]}" merge-base --is-ancestor "$HEAD_SHA" refs/batch/main 2>/dev/null; then
+    MERGED=$("${G[@]}" log --first-parent --format='%H' -E --grep="^File: [0-9]+ \S+ [0-9a-f]{40} \S+ pr#$PR\$" \
+             refs/batch/main | while read -r c; do land_files_of "$WS" "$c" "$PR" > /dev/null && { echo "$c"; break; }; done)
+  fi
   [[ -n $MERGED ]] || die "no batch commit of #$PR on main" 3
   LANDED=()
   while IFS=$'\t' read -r st p; do
     i=$(index_of "$p") || { PATHS+=("$p"); STATUS+=("$st"); KIND+=("${p%%/*}"); VERDICT+=(accepted); REASON+=(""); i=$(( ${#PATHS[@]} - 1 )); N=${#PATHS[@]}; }
     VERDICT[$i]=accepted; LANDED+=("$i")
-  done < <("${G[@]}" diff --name-status --no-renames "$MERGED^1" "$MERGED")
+  done < <(land_files_of "$WS" "$MERGED" "$PR" || "${G[@]}" diff --name-status --no-renames "$MERGED^1" "$MERGED")
 fi
 flagged() { flagged_on refs/batch/main "$1"; }
 if [[ -n $MERGED ]]; then

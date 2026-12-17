@@ -1147,6 +1147,19 @@ receipt_landed_in() {
   pa=$(git -C "$g" rev-parse -q --verify "$c^1:$p" 2>/dev/null) || pa=""
   [[ $pa != "$at" ]]
 }
+# land_files_of <git dir> <commit> <pr>: the files a [land] commit (.github/landing-batch: the sole publisher's ONE
+# content commit of a turn, tools/writer_publish.py land_message) landed for pull request <pr>, one "<status>\t<path>"
+# per line (A added, M replaced, against its first parent), from its "File: <row> <path> <blob> <author> pr#<pr>" lines;
+# status 1 and nothing printed when <commit> is not a [land] commit. Its first-parent diff is every row's files: a
+# [batch] row reads only its own (a 2-parent [batch] commit's diff is the batch alone).
+land_files_of() {
+  local g=$1 c=$2 n=$3 m p b
+  m=$(git -C "$g" log -1 --format=%B "$c" 2>/dev/null) || return 1
+  [[ ${m%%$'\n'*} =~ ^\[land\]\ [0-9]+\ files\ \( ]] || return 1
+  while read -r p b; do
+    if git -C "$g" cat-file -e "$c^1:$p" 2>/dev/null; then printf 'M\t%s\n' "$p"; else printf 'A\t%s\n' "$p"; fi
+  done < <(awk -v o="pr#$n" '$1 == "File:" && NF == 6 && $6 == o { print $3, $4 }' <<< "$m")
+}
 # The decision store's CLI (tools/writer_admission.py, track A: offer-lane and wait), or PUBLISHER_CLI (a command, for
 # tests). Its stderr goes to the lane's log.
 lane_cli() {

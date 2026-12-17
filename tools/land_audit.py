@@ -63,6 +63,9 @@ SUB_RE = re.compile(r"(proofs|reductions|statements)/[A-Za-z0-9_.'-]+\.lean")
 SITE_SUBJECT = re.compile(r"\[site\] [0-9]+ files "
                           r"\((?:claim [A-Za-z0-9_-]{1,80}|claims [A-Za-z0-9_-]{1,80}(?: [A-Za-z0-9_-]{1,80})+)\)")
 PR_SUBJECT = re.compile(r".* \(#([1-9][0-9]{0,9})\)")
+# (.github/landing-batch: the sole publisher's ONE content commit of a turn, tools/writer_publish.py land_message: one
+# parent, the bot's; it carries every [site] row's line and a PR row's line for a checking server's accept, by path)
+LAND_SUBJECT = re.compile(r"\[land\] [0-9]+ files \([^\n]{1,4000}\)")
 MARK = re.compile(r"Land-audit: leanfast (\S+)(?: ([0-9a-f]{40}))?")
 OID = re.compile(r"[0-9a-f]{40}")
 BOT_EMAIL = '41898282+github-actions[bot]@users.noreply.github.com'
@@ -452,7 +455,8 @@ def plan(args):
     scanned = commits(args.repo, cursor, main, args.scan_max)
     for sha, parents, email, when, body in scanned:
         subject, _, rest = body.partition('\n')
-        if SITE_SUBJECT.fullmatch(subject) and email == BOT_EMAIL and len(parents) == 1:
+        if ((SITE_SUBJECT.fullmatch(subject) or LAND_SUBJECT.fullmatch(subject))
+                and email == BOT_EMAIL and len(parents) == 1):
             for line in rest.splitlines():
                 m = MARK.fullmatch(line.strip())
                 if m and SUB_RE.fullmatch(m.group(1)):
