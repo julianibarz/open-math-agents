@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # fetch_slot_batch (17 Dec): heads copied from the workers' slot repositories with a limit of OMA_SLOT_BATCH_TIMEOUT
 # under the leader's lock (default 60 s, clamped 5-90; the off-lock prefetch keeps 15 s) and, with
-# OMA_SLOT_BATCH_FASTPACK=1 (default 0), a sender that packs without a delta search for every batch size.
+# OMA_SLOT_BATCH_FASTPACK=1 (the default; 0 = old rule), a sender that packs without a delta search for every batch size.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
@@ -50,13 +50,13 @@ done
 exec "$real_git" "\$@"
 EOS
 chmod +x bin/git
-# default (FASTPACK off) and 3 heads: the old sender (no pack section)
-PATH="$W/bin:$PATH" SLOT_BATCH_LIMIT=60 fetch_slot_batch "${records[@]}"
+# FASTPACK=0 and 3 heads: the old sender (no pack section)
+PATH="$W/bin:$PATH" OMA_SLOT_BATCH_FASTPACK=0 SLOT_BATCH_LIMIT=60 fetch_slot_batch "${records[@]}"
 for r in "${records[@]}"; do IFS=$'\t' read -r _ h _ <<< "$r"; [[ $($G cat-file -t "$h") == commit ]]; done
 ! grep -q '\[pack\]' stage-config
-# FASTPACK=1 on a fresh leader: window 0, compression 1, and the heads arrive
+# FASTPACK unset (default on) on a fresh leader: window 0, compression 1, and the heads arrive
 git clone -q --bare up leader2.git; MYREPO=$W/leader2.git; G="git --git-dir=$MYREPO"; rm -f stage-config
-PATH="$W/bin:$PATH" OMA_SLOT_BATCH_FASTPACK=1 SLOT_BATCH_LIMIT=60 fetch_slot_batch "${records[@]}"
+( unset OMA_SLOT_BATCH_FASTPACK; PATH="$W/bin:$PATH" SLOT_BATCH_LIMIT=60 fetch_slot_batch "${records[@]}" )
 for r in "${records[@]}"; do IFS=$'\t' read -r _ h _ <<< "$r"; [[ $($G cat-file -t "$h") == commit ]]; done
 grep -q 'window = 0' stage-config && grep -q 'compression = 1' stage-config
 # an explicit pack policy in the leader wins (compression too)
