@@ -438,20 +438,20 @@ case "${1:-}" in
     export PUBLISHER_LANDINGS_FILE="$BC.landings"; : > "$PUBLISHER_LANDINGS_FILE"
     git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%H %s' refs/batch/main |
       sed -nE 's/^([0-9a-f]{40}) \[batch\] [0-9]+ files from @[^ ]+ \(#([1-9][0-9]*)\)$/\1 \2/p' > "$BC.sweep-batches"
-    # (.github/landing-batch: a [land] commit (one parent, the bot's) lands [batch] rows too, one "File: ... @<author>
-    # pr#<PR>" line per file; each such pull request of it, once)
+    # (.github/landing-batch: a [land] commit (one parent, the bot's, "[land] N files (" its subject) lands [batch] rows
+    # too, one "File: ... @<author> pr#<PR>" line per file; each such pull request of it, once, marked L: its markers are
+    # the landing's own, paid/<PR>@<S> (a pull request may land files in several S: paying one never settles another)
     git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%x01%H %P %ae%n%B' -E \
-        --grep='^\[land\] [0-9]+ files \(' refs/batch/main |
-      awk -v e="$LAND_BOT_EMAIL" 'substr($0, 1, 1) == "\001" { c = (NF == 3 && $3 == e) ? substr($1, 2) : ""; next } c != "" && $1 == "File:" && NF == 6 && $5 ~ /^@[^ ]+$/ && $6 ~ /^pr#[1-9][0-9]*$/ { k = c " " substr($6, 4); if (!(k in s)) { s[k] = 1; print k } }' \
-      >> "$BC.sweep-batches"
+        --grep='^\[land\] [0-9]+ files \(' refs/batch/main | land_sweep_awk '{ print c, n, "L" }' >> "$BC.sweep-batches"
     jr=0; mapfile -t cs < <(cut -d' ' -f1 "$BC.sweep-batches")
     (( ${#cs[@]} == 0 )) || publisher_landings_load "${cs[@]}" || jr=1
     if (( jr )); then
       echo "whose landings some of the window's batches are could not be read (the decision store): those are settled by the next sweep" >&2
       export PUBLISHER_STORE=down   # (its CREDIT_ONLY children ask nothing either: the next sweep)
     fi
-    while read -r c n; do
-      [[ $n =~ ^[1-9][0-9]*$ ]] && grep -qE "[[:space:]]refs/tags/batch-credit/paid/$n\$" <<< "$markers" || continue
+    while read -r c n l; do
+      key=$n; [[ $l == L ]] && key="$n@$c"
+      [[ $n =~ ^[1-9][0-9]*$ ]] && grep -qE "[[:space:]]refs/tags/batch-credit/paid/$key\$" <<< "$markers" || continue
       [[ ${PUB_LANDING[$c]:-1} == 0 ]] || continue
       if lf=$(land_files_of "$WS" "$c" "$n"); then cut -f2 <<< "$lf"   # (a [land] commit: its File: lines for that PR)
       else git -C "$WS" diff --name-only --no-renames "$c^1" "$c"; fi | sed "s/^/$c $n /"   # (round 12: by the batch's row, its PR)
@@ -464,25 +464,29 @@ case "${1:-}" in
       done
     fi
     rm -f "$BC.sweep-settle" "$BC.sweep-batches"
-    { git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%ct %s' refs/batch/main
-      # (.github/landing-batch: a [batch] pull request landed in a [land] commit, by its File: lines, as a subject would)
-      git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%x01%ct %P %ae%n%B' -E \
-          --grep='^\[land\] [0-9]+ files \(' refs/batch/main |
-        awk -v e="$LAND_BOT_EMAIL" 'substr($0, 1, 1) == "\001" { t = (NF == 3 && $3 == e) ? substr($1, 2) : ""; next } t != "" && $1 == "File:" && NF == 6 && $5 ~ /^@[^ ]+$/ && $6 ~ /^pr#[1-9][0-9]*$/ { print t, "[batch] 1 files from " $5 " (#" substr($6, 4) ")" }'
+    # (a [batch] commit: "<PR> -", its markers the pull request's, paid/<PR>; a [land] commit (.github/landing-batch,
+    # by its File: lines): "<PR> <S>", every landing of the pull request on its own, its markers paid/<PR>@<S> and
+    # ok/<PR>@<S>/<due>, its child told the landing (LAND_COMMIT): a pull request whose files landed in S1 and S2 (a new
+    # head) has both credited, and paying S2 never settles S1)
+    { git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%s' refs/batch/main |
+        sed -nE 's/^\[batch\] [0-9]+ files from @[^ ]+ \(#([1-9][0-9]*)\)$/\1 -/p'
+      git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%x01%H %P %ae%n%B' -E \
+          --grep='^\[land\] [0-9]+ files \(' refs/batch/main | land_sweep_awk '{ print n, c }'
     } |
-      while read -r ct subject; do
-        n=$(sed -nE 's/^\[batch\] [0-9]+ files from @[^ ]+ \(#([0-9]+)\)$/\1/p' <<< "$subject")
+      while read -r n s; do
         [[ $n =~ ^[1-9][0-9]*$ ]] || continue
-        grep -qE "[[:space:]]refs/tags/batch-credit/paid/$n\$" <<< "$markers" && continue
-        # ok/<PR>/<due>: credited at merge but for held files, the earliest due then (the latest marker counts)
-        due=$(sed -nE "s#.*[[:space:]]refs/tags/batch-credit/ok/$n/([0-9]+)\$#\1#p" <<< "$markers" | sort -n | tail -1)
+        key=$n; [[ $s == - ]] || key="$n@$s"
+        grep -qE "[[:space:]]refs/tags/batch-credit/paid/$key\$" <<< "$markers" && continue
+        # ok/<key>/<due>: credited at merge but for held files, the earliest due then (the latest marker counts)
+        due=$(sed -nE "s#.*[[:space:]]refs/tags/batch-credit/ok/$key/([0-9]+)\$#\1#p" <<< "$markers" | sort -n | tail -1)
         ok=0; [[ -n $due ]] && ok=1
         (( ok && due > now )) && continue   # nothing of it is due yet
-        printf '%s %s\n' "$n" "$ok"
-      done | sort -un -k1,1 |
-      while read -r n ok; do
+        printf '%s %s %s\n' "$n" "$s" "$ok"
+      done | sort -u -k1,1n -k2,2 |
+      while read -r n s ok; do
         (( $(date +%s) < ${SWEEP_DEADLINE:-9999999999} )) || break   # the loop's end
-        BC="$BC.$n" CREDIT_ONLY=1 SWEEP=1 SWEEP_SKIP_NONHELD=$ok bash "$0" "$n" || true
+        if [[ $s == - ]]; then BC="$BC.$n" CREDIT_ONLY=1 SWEEP=1 SWEEP_SKIP_NONHELD=$ok bash "$0" "$n" || true
+        else BC="$BC.$n.$s" LAND_COMMIT=$s CREDIT_ONLY=1 SWEEP=1 SWEEP_SKIP_NONHELD=$ok bash "$0" "$n" || true; fi
       done
     exit 0 ;;
 esac
@@ -1111,7 +1115,14 @@ credit_file() {  # $1 index, $2 merge commit; sets CREDIT[$1] to ok or the site'
 }
 if (( CREDIT_ONLY )); then
   # The batch's own commit on main: its subject ends with (#PR), its second parent is the head.
-  MERGED=$("${G[@]}" log --first-parent --format='%H %P %s' refs/batch/main |
+  # (LAND_COMMIT: the sweep's child for one [land] landing of this pull request: that landing, checked as below, and
+  # no other)
+  if [[ -n ${LAND_COMMIT:-} ]]; then
+    [[ $LAND_COMMIT =~ ^[0-9a-f]{40}$ ]] && "${G[@]}" merge-base --is-ancestor "$LAND_COMMIT" refs/batch/main 2>/dev/null &&
+      [[ -n $(land_files_of "$WS" "$LAND_COMMIT" "$PR") ]] && MERGED=$LAND_COMMIT
+    [[ -n $MERGED ]] || die "${LAND_COMMIT:0:12} is no [land] commit of #$PR on main" 3
+  fi
+  [[ -n $MERGED ]] || MERGED=$("${G[@]}" log --first-parent --format='%H %P %s' refs/batch/main |
            awk -v h="$HEAD_SHA" -v pr="(#$PR)" '$3 == h && $4 == "[batch]" && $NF == pr {print $1; exit}')
   # (.github/landing-batch: the sole publisher's [land] commit naming this pull request on a [batch] row's File: line
   # ("@<author> pr#<PR>": a PR row's "-" line is not this lane's), its head an ancestor of main (sealed in the same
@@ -1190,7 +1201,9 @@ if [[ -n $MERGED ]]; then
     if [[ -n $mark ]]; then
       auth=()
       [[ -n ${GH_TOKEN:-} ]] && auth=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)")
-      ref="refs/tags/batch-credit/$mark/$PR"; [[ $mark == ok ]] && ref="$ref/$next_due"
+      # (a [land] landing's markers are its own: <PR>@<S>; a [batch] commit's the pull request's, as before)
+      key=$PR; land_files_of "$WS" "$MERGED" "$PR" > /dev/null && key="$PR@$MERGED"
+      ref="refs/tags/batch-credit/$mark/$key"; [[ $mark == ok ]] && ref="$ref/$next_due"
       # the tag points at an empty commit of its own: GitHub refuses the workflow's token a new ref to any commit that
       # carries workflow files (every commit of main does); the sweep reads only the tags' names
       empty=$("${G[@]}" hash-object -t tree -w /dev/null) &&

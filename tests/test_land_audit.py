@@ -2096,6 +2096,82 @@ json.dump(st, open(os.path.join(d, 'store.json'), 'w'))
     leftover = sh('git', '-C', str(ws), 'status', '--porcelain', '--untracked-files=all').stdout.strip()
     check10(not leftover, f'(r11) audit: the prerequisites put back: {leftover}')
     print(f'round 10: {len(R10)} failed')
+    # ==== landing-batch r3: a [land] commit S landing several pull requests' files, and several files of one: each file
+    # is its own audit item (its pull request, head, main, path), checked at S (e374ad8: one item per pull request, path
+    # None, then skipped because S changes more than one Lean file: no PR in a shared landing was ever audited) ========
+    RL = []
+
+    def checkl(cond, msg):
+        check(cond, msg)
+        if not cond:
+            RL.append(msg)
+
+    curl = main_now()
+    envl = curl
+    h91, h92 = head_commit('h91'), head_commit('h92')
+    blob = lambda t: sh('git', 'hash-object', '--stdin', data=t, cwd=seed).stdout.strip()
+    fl = {'statements/lb1.lean': 'lb1 ACCEPT\n', 'statements/lb2.lean': 'lb2 ACCEPT\n', 'statements/lb3.lean': 'lb3 ACCEPT\n',
+          'statements/lb4.lean': 'lb4 ACCEPT\n'}
+    owner = {'statements/lb1.lean': '@carol pr#91', 'statements/lb2.lean': '@carol pr#91', 'statements/lb3.lean': '- pr#92',
+             'statements/lb4.lean': '@alice site#5'}
+    sl = land(fl, '[land] 4 files (rows 1..3)\n\n'
+              + ''.join(f'File: {k + 1} {p_} {blob(t_)} {owner[p_]}\n' for k, (p_, t_) in enumerate(fl.items()))
+              + ''.join(f'Land-audit: leanfast {p_} {envl}\n' for p_ in fl)
+              + 'Land-audit: leanfast statements/lb9.lean\n')   # (a line with no File: line: a [site] line, skipped)
+    tree_l = sh('git', 'rev-parse', f'{sl}^{{tree}}', cwd=seed).stdout.strip()
+    seal_l = sh('git', 'commit-tree', tree_l, '-p', sl, '-p', h91, '-p', h92, '-m',
+                f'[seal] 2 pull requests landed in {sl}\n\nSealed: #91 {h91}\nSealed: #92 {h92}', cwd=seed, env=bot).stdout.strip()
+    sh('git', 'reset', '-q', '--soft', seal_l, cwd=seed)
+    sh('git', 'push', '-q', f'file://{origin}', 'main', cwd=seed)
+    sh('git', '-C', str(mirror), 'fetch', '-q', 'origin', '+main:main')
+    stl, pl_ = fx / 'rl-st', fx / 'rl-p'
+    stl.mkdir()
+    (stl / 'cursor').write_text(curl + '\n')
+    accl = lambda pr, h: dict(pr=pr, head=h, verdict='accepted', checker='remote', t=9900, env_commit=envl)
+    cenl = fx / 'rl-cen.jsonl'
+    cenl.write_text(''.join(json.dumps(x) + '\n' for x in (accl(91, h91), accl(92, h92))))
+    r = run5('plan', '--repo', str(mirror), '--state', str(stl), '--out', str(pl_), '--main', main_now(), '--now', '9950',
+             '--per-job', '1', '--census', str(cenl))
+    pll = [x for x in la.jsonl(pl_ / 'plan.jsonl') if x['commit'] == sl]
+    gotl = sorted((x['source'], x.get('pr'), x.get('head'), x.get('path'), x.get('env')) for x in pll)
+    checkl(r.returncode == 0 and gotl == [('batch-remote', 91, h91, 'statements/lb1.lean', envl),
+                                          ('batch-remote', 91, h91, 'statements/lb2.lean', envl),
+                                          ('batch-remote', 92, h92, 'statements/lb3.lean', envl),
+                                          ('site', None, None, 'statements/lb4.lean', envl),
+                                          ('site', None, None, 'statements/lb9.lean', '')],
+           f'(land) plan: one item per landed file, with its pull request, head and main: {gotl} {r.stderr[-300:]}')
+    checkl(len({x['id'] for x in pll}) == len(pll), f'(land) plan: the items have distinct ids: {pll}')
+    rsl = fx / 'rl-rs'
+    rsl.mkdir()
+    for x in pll:
+        run_tool('audit', '--ws', str(ws), '--plan', str(pl_ / 'plan.jsonl'), '--shard', str(x['shard']), '--results',
+                 str(rsl / f"results-{x['shard']}.jsonl"), '--work', str(fx / 'work'), '--bwrap', str(bwrap), env=env)
+    resl = {}
+    for f_ in sorted(rsl.glob('results-*.jsonl')):
+        resl.update(((y['commit'], y.get('pr'), y.get('path')), y.get('cls')) for y in la.jsonl(f_))
+    checkl(all(resl.get((sl, pr_, p_)) == 'accepted' for pr_, p_ in ((91, 'statements/lb1.lean'), (91, 'statements/lb2.lean'),
+                                                                     (92, 'statements/lb3.lean'))),
+           f'(land) audit: every pull request file of S is stock-checked at S: {resl}')
+    checkl({p_ for _c, _pr, p_ in resl} >= {'statements/lb1.lean', 'statements/lb2.lean', 'statements/lb3.lean'},
+           f'(land) audit: each file checked by its own path: {resl}')
+    # (a plan item naming a file of S that is another pull request's, or one S does not change: skipped, not checked)
+    forged = [dict(x, id=x['id'] + 'f', pr=92) for x in pll if x.get('path') == 'statements/lb1.lean'] + \
+             [dict(x, id=x['id'] + 'g', path='statements/s1.lean', named='statements/s1.lean')
+              for x in pll if x.get('path') == 'statements/lb3.lean']
+    for x in forged:
+        x['shard'] = 0
+    (fx / 'rl-forged.jsonl').write_text(''.join(json.dumps(x) + '\n' for x in forged))
+    run_tool('audit', '--ws', str(ws), '--plan', str(fx / 'rl-forged.jsonl'), '--shard', '0', '--results',
+             str(fx / 'rl-forged-res.jsonl'), '--work', str(fx / 'work'), '--bwrap', str(bwrap), env=env)
+    rf = la.jsonl(fx / 'rl-forged-res.jsonl')
+    checkl(len(rf) == 2 and all(y.get('cls') == 'skip' for y in rf), f'(land) audit: a file not the pull request\'s, or not changed by S: skip {rf}')
+    r = run_tool('record', '--state', str(pl_), '--plan', str(pl_ / 'plan.jsonl'), '--out', str(fx / 'rl-o'), '--run-url', 'RL',
+                 '--now', '9990', *[str(f_) for f_ in sorted(rsl.glob('results-*.jsonl'))])
+    logl = read(fx / 'rl-o' / 'log.tsv')
+    checkl(r.returncode == 0 and all(f'\tok\tbatch-remote\t{sl}\t{p_}\t' in logl
+                                     for p_ in ('statements/lb1.lean', 'statements/lb2.lean', 'statements/lb3.lean')),
+           f'(land) record: each file of S logged ok: {logl[-800:]} {r.stderr[-300:]}')
+    print(f'landing-batch r3: {len(RL)} failed')
 finally:
     shutil.rmtree(fx, ignore_errors=True)
 

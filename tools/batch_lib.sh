@@ -1162,10 +1162,23 @@ land_files_of() {
   [[ ${m%%$'\n'*} =~ ^[0-9a-f]{40}$'\t'(.*)$ && ${BASH_REMATCH[1]} == "$LAND_BOT_EMAIL" ]] || return 1
   m=${m#*$'\n'}
   [[ ${m%%$'\n'*} =~ ^\[land\]\ [0-9]+\ files\ \( ]] || return 1
+  # (r3: each file looked up in the first parent's tree by ls-tree, which fails when that tree (or the commit) is not
+  # readable here: then nothing is printed and status 1, never a file called "added" because its parent was unreadable)
+  local out="" t
+  GIT_NO_LAZY_FETCH=1 git -C "$g" rev-parse -q --verify "$c^1^{commit}" > /dev/null 2>&1 || return 1
   while read -r p b; do
-    if GIT_NO_LAZY_FETCH=1 git -C "$g" rev-parse -q --verify "$c^1:$p" > /dev/null 2>&1; then printf 'M\t%s\n' "$p"
-    else printf 'A\t%s\n' "$p"; fi
+    t=$(GIT_NO_LAZY_FETCH=1 git -C "$g" --literal-pathspecs ls-tree "$c^1" -- "$p" 2> /dev/null) || return 1
+    if [[ -n $t ]]; then out+=$'M\t'"$p"$'\n'; else out+=$'A\t'"$p"$'\n'; fi
   done < <(awk -v o="pr#$n" '$1 == "File:" && NF == 6 && $5 ~ /^@[^ ]+$/ && $6 == o { print $3, $4 }' <<< "$m")
+  printf '%s' "$out"
+}
+# land_sweep_awk '<action>': over `git log --format='%x01%H %P %ae%n%B'` of [land] commits, <action> run once for each
+# (c, n): c a one-parent commit of the bot whose SUBJECT is "[land] N files (" (a body line that only looks like one
+# names nothing), n a pull request a [batch] row's "File: ... @<author> pr#<n>" line of it names.
+land_sweep_awk() {
+  awk -v e="$LAND_BOT_EMAIL" 'substr($0, 1, 1) == "\001" { c = (NF == 3 && $3 == e) ? substr($1, 2) : ""; subj = 1; next }
+    subj { subj = 0; if ($0 !~ /^\[land\] [0-9]+ files \(/) c = ""; next }
+    c != "" && $1 == "File:" && NF == 6 && $5 ~ /^@[^ ]+$/ && $6 ~ /^pr#[1-9][0-9]*$/ { n = substr($6, 4); k = c " " n; if (!(k in s)) { s[k] = 1; '"$1"' } }'
 }
 # The decision store's CLI (tools/writer_admission.py, track A: offer-lane and wait), or PUBLISHER_CLI (a command, for
 # tests). Its stderr goes to the lane's log.

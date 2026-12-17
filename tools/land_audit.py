@@ -142,6 +142,8 @@ def queue_row_ok(r):
             return False
     if 'named' in r and not (r['named'] is None or isinstance(r['named'], str)):
         return False
+    if 'land' in r and not (r['land'] is True and isinstance(r.get('path'), str) and SUB_RE.fullmatch(r['path'])):
+        return False
     if 'unresolved' in r and not isinstance(r['unresolved'], str):
         return False
     return 'parked' not in r or isinstance(r['parked'], bool)
@@ -274,8 +276,9 @@ def sealed_heads(scanned):
 def land_items(sha, body, heads):
     """A [land] commit's audit items, by each file's origin (its File: line): ('site', path, env) for a [site] file's
     Land-audit: line, as a [site] commit's; ('pr', pr, head, path, env) for a PR or [batch] row's, the first of each pull
-    request, as its own 2-parent landing's (head from its seal, heads: sealed_heads; '' when the seal was not scanned
-    with it). And [(pr, head)]: every pull request it landed, once (the census's landings)."""
+    request, one per file (a pull request's several files in one S are each audited: S changes them all, so "S changes
+    one file" cannot name the file), head from its seal (heads: sealed_heads; '' when the seal was not scanned with
+    it). And [(pr, head)]: every pull request it landed, once (the census's landings)."""
     origin, prs = {}, {}
     for line in body.splitlines():
         f = FILE_LINE.fullmatch(line.strip())
@@ -286,13 +289,13 @@ def land_items(sha, body, heads):
     items, marked = [], set()
     for line in body.splitlines():
         m = MARK.fullmatch(line.strip())
-        if not (m and SUB_RE.fullmatch(m.group(1))):
+        if not (m and SUB_RE.fullmatch(m.group(1))) or m.group(1) in marked:
             continue
+        marked.add(m.group(1))
         pr = origin.get(m.group(1))
         if pr is None:
             items.append(('site', m.group(1), m.group(2) or ''))
-        elif pr not in marked:
-            marked.add(pr)
+        else:
             items.append(('pr', pr, prs[pr], m.group(1), m.group(2) or ''))
     return items, list(prs.items())
 
@@ -453,7 +456,8 @@ def plan(args):
     known = {r['id'] for r in queue if 'id' in r}
 
     def enqueue(item):
-        item['id'] = item_id(item['source'], item['commit'], item.get('path') if item['source'] == 'site' else None,
+        item['id'] = item_id(item['source'], item['commit'],
+                             item.get('path') if item['source'] == 'site' or item.get('land') else None,
                              item.get('pr'))
         if item['id'] not in known:
             known.add(item['id'])
@@ -515,7 +519,9 @@ def plan(args):
                     enqueue(dict(source='site', commit=sha, path=item[1], env=item[2], landed=when))
                     continue
                 _, pr, head, named, env = item
-                row = dict(source='batch-remote', commit=sha, path=None, named=named, pr=pr, head=head, landed=when)
+                # (land: its path is audited as named, by audit's own check that it is pr's file of S and S changes it)
+                row = dict(source='batch-remote', commit=sha, path=named, named=named, pr=pr, head=head, landed=when,
+                           land=True)
                 if head and not env:
                     env = acc.get((pr, head), (0, ''))[1]
                 enqueue(with_mains(row, [env]) if env else from_heads(row) if not head else with_mains(row, []))
@@ -968,7 +974,18 @@ def audit(args):
                 continue
             paths = [p for p in changed_paths(ws, commit) if SUB_RE.fullmatch(p)]
             path = item.get('path')
-            if item['source'] == 'batch-remote':
+            if item['source'] == 'batch-remote' and item.get('land'):
+                # (a [land] commit's file: audited only if S changes it and S's own File: line names it as this pull
+                # request's; S changes many files, so "exactly one" is no test here)
+                origin = {}
+                for line in git(ws, 'log', '-1', '--format=%B', commit).splitlines():
+                    f = FILE_LINE.fullmatch(line.strip())
+                    if f:
+                        origin.setdefault(f.group(1), int(f.group(2)) if f.group(2) else None)
+                if path not in paths or origin.get(path) != item.get('pr'):
+                    out.update(cls='skip', reason=f'the [land] commit does not change {path} as #{item.get("pr")}\'s file')
+                    continue
+            elif item['source'] == 'batch-remote':
                 if len(paths) != 1:
                     out.update(cls='skip', reason=f'the landing changes {len(paths)} Lean files, not one')
                     continue

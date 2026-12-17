@@ -5,6 +5,10 @@
 -- unconfirmable by nobody but its publisher). Landed rows keep their credit: credit.merge was never unique (035), and a
 -- shared S is read by publisher_landings(), outcome() and settle_lane_items() as any [site] commit is. Roll back 038
 -- before 035 (035's rollback drops stage(plan, gap_seconds) and schema_version altogether).
+-- Rolling back the database never rolls back the readers: keep the readers 038 ships (tools/credit.sh, credit_retries.py,
+-- batch_pr.sh, batch_lib.sh, land_audit.py, site_batch.sh, site_split.sh) deployed for at least HOLD_HOURS + 7 days
+-- after the last [land] landing, whether or not this file is run: older ones refuse or misread an S landing (credit.sh
+-- refuses S as a merge; an older batch_pr.sh reads S's whole first-parent diff as one batch and its PR-wide paid marker).
 begin;
 do $$
 begin

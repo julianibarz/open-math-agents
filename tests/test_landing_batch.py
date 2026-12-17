@@ -634,6 +634,18 @@ class LandingReaders(Lanes):
         got = subprocess.run(['bash', '-c', 'source "$1" && land_files_of "$2" "$3" "$4"', '_', TOOLS / 'batch_lib.sh',
                               clone, replaced, '51'], capture_output=True, text=True)
         self.assertEqual((got.returncode, got.stdout), (0, 'M\tproofs/a.lean\n'), got.stderr)
+        # (r3: a [land] commit whose first parent's tree is not readable here (a tree-less clone, its fetch failing) is
+        # no landing this can read: never every file "added")
+        source = self.root / 'source2.git'
+        subprocess.run(['git', 'clone', '-q', '--bare', str(self.repo), str(source)], check=True)
+        subprocess.run(['git', '-C', str(source), 'config', 'uploadpack.allowFilter', 'true'], check=True)
+        treeless = self.root / 'treeless'
+        subprocess.run(['git', 'clone', '-q', '--no-checkout', '--filter=tree:0', '--branch', 'replaced',
+                        source.as_uri(), str(treeless)], check=True)
+        shutil.rmtree(source)
+        got = subprocess.run(['bash', '-c', 'source "$1" && land_files_of "$2" "$3" "$4"', '_', TOOLS / 'batch_lib.sh',
+                              treeless, replaced, '51'], capture_output=True, text=True)
+        self.assertEqual((got.returncode, got.stdout), (1, ''), got.stderr)
 
     def test_land_audit_reads_a_landing_by_each_file_origin(self):
         """r2 (blocker 5): a [land] subject of 200 claims (about 5,000 characters) is a landing; a PR or [batch]
@@ -656,8 +668,9 @@ class LandingReaders(Lanes):
         heads = land_audit.sealed_heads([seal])
         self.assertEqual(heads, {(landing, 7): head})   # (#9's head is not a parent of the seal)
         items, prs = land_audit.land_items(landing, body, heads)
+        # (r3: every file of a pull request is its own item: #8's two files both, each audited by its path)
         self.assertEqual(items, [('pr', 7, head, 'proofs/p.lean', env), ('pr', 8, '', 'proofs/q.lean', ''),
-                                 ('site', 'proofs/s.lean', env)])
+                                 ('pr', 8, '', 'proofs/r.lean', ''), ('site', 'proofs/s.lean', env)])
         self.assertEqual(prs, [(7, head), (8, '')])
 
     def test_credit_reads_the_landing_through_its_seal(self):
