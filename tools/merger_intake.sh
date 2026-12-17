@@ -366,25 +366,32 @@ intake_batch() {  # $1 now. The dispatcher's queue (QL from QI on): the next pul
   INTAKE_PID=$!
 }
 
-# 17 Dec 2026: the durable PR-file queue is independent of check-run discovery.
-# One ascending page per turn, resuming the database cursor. Use the same budget,
-# GitHub backoff and interval as the lightweight review intake, not its slot cap:
-# an empty check-run queue must not hide earlier PRs from the publisher watermark.
-PR_INGEST_PID="" PR_INGEST_LAST=0
+# 17 Dec 2026: PR intake ledger (tools/pr_ingest.py, migration 039), shadow only. Up to 5 ascending pages per turn,
+# resuming the store's cursor, at most one run at a time, at the review intake's interval. Only .github/pr-ingest
+# 'shadow' runs it: off (or absent, or anything else) starts nothing and reads no remote; 'use' is refused (no consumer
+# of the ledger exists yet) and logged once. Gated on budget_low and the GitHub pause timers only (worker-read backoff
+# and gitmon fail-fast), never on the review-slot cap: full slots must not stall the listing.
+PR_INGEST_PID="" PR_INGEST_LAST=0 PR_INGEST_USE_NOTED=0
 pr_ingest_batch() {
-  local now=$1 mode=off control="$ROOT/base/.github/pr-ingest"
+  local now=$1 mode="" control="$ROOT/base/.github/pr-ingest"
   [[ -z $PR_INGEST_PID ]] || ! kill -0 "$PR_INGEST_PID" 2>/dev/null || return 0
   [[ -z $PR_INGEST_PID ]] || wait "$PR_INGEST_PID" 2>/dev/null || :
   PR_INGEST_PID=""
   [[ -r "$ROOT/base/tools/pr_ingest.py" && -n ${REPO:-} ]] || return 0
-  if [[ -r $control ]]; then mode=$(cat -- "$control") || mode=off; fi
-  # Match Python's single-word grammar, including surrounding whitespace.
-  [[ $mode =~ ^[[:space:]]*(use|shadow)[[:space:]]*$ || -e "$ROOT/pr-ingest-used" ]] || return 0
+  # Python's grammar: one word, surrounding whitespace allowed. A builtin read: off costs no process.
+  [[ ! -r $control ]] || IFS=$' \t\n' read -r -d '' mode < "$control" 2>/dev/null || :
+  if [[ $mode == use ]]; then
+    (( PR_INGEST_USE_NOTED )) ||
+      echo "$(date -u +%H:%M:%S) PR intake: 'use' refused (no consumer yet); nothing runs" >> "$ROOT/merger_out.txt"
+    PR_INGEST_USE_NOTED=1
+    return 0
+  fi
+  [[ $mode == shadow ]] || return 0
   [[ ! -e $ROOT/budget_low ]] || return 0
   (( now - PR_INGEST_LAST >= $(intake_every "$ROOT" "$now") )) || return 0
-  if declare -F github_backoff_admits >/dev/null; then github_backoff_admits "$now" || return 0; fi
+  (( now >= ${GH_BACKOFF_UNTIL:-0} && now >= ${GH_FF_UNTIL:-0} )) || return 0
   PR_INGEST_LAST=$now
-  python3 -I "$ROOT/base/tools/pr_ingest.py" "$ROOT" "$REPO" >> "$ROOT/merger_out.txt" 2>&1 &
+  python3 -I "$ROOT/base/tools/pr_ingest.py" "$ROOT" "$REPO" --pages 5 >> "$ROOT/merger_out.txt" 2>&1 &
   PR_INGEST_PID=$!
 }
 

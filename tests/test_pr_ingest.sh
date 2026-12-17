@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Dispatcher integration without GitHub, Git or a database.
+# Dispatcher gate for the PR intake ledger, without GitHub, Git or a database.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 fixture=$(mktemp -d)
@@ -8,42 +8,41 @@ ROOT=$fixture REPO=fixture/repo
 export ROOT REPO
 mkdir -p "$ROOT/base/.github" "$ROOT/base/tools"
 touch "$ROOT/base/tools/pr_ingest.py"
+source "$here/tools/merger_backoff.sh"
 source "$here/tools/merger_intake.sh"
 python3() { printf '%s\n' "$*" >> "$ROOT/calls"; }
 intake_every() { echo 60; }
-github_backoff_admits() { [[ ${BACKOFF:-0} == 0 ]]; }
 finish() { [[ -z $PR_INGEST_PID ]] || wait "$PR_INGEST_PID"; }
+calls() { if [[ -e $ROOT/calls ]]; then wc -l < "$ROOT/calls"; else echo 0; fi; }
+fail() { echo "FAIL: $*" >&2; exit 1; }
+T=1700000000
 
-pr_ingest_batch 100
-[[ ! -e $ROOT/calls ]]
-echo off > "$ROOT/base/.github/pr-ingest"
-pr_ingest_batch 100
-[[ ! -e $ROOT/calls ]]
-printf '\n use \n' > "$ROOT/base/.github/pr-ingest"
+# off, absent and malformed start nothing
+pr_ingest_batch $T; [[ $(calls) == 0 ]] || fail absent
+for raw in off 'shadow extra' SHADOW 'use shadow'; do
+  printf '%s\n' "$raw" > "$ROOT/base/.github/pr-ingest"
+  pr_ingest_batch $((T += 100)); [[ $(calls) == 0 ]] || fail "$raw"
+done
+# use is refused and said once (blocker 2)
+echo use > "$ROOT/base/.github/pr-ingest"
+pr_ingest_batch $((T += 100)); pr_ingest_batch $((T += 100))
+[[ $(calls) == 0 && $(grep -c "'use' refused" "$ROOT/merger_out.txt") == 1 ]] || fail use
+# shadow runs, bounded pages
+printf '\n shadow \n' > "$ROOT/base/.github/pr-ingest"
 touch "$ROOT/budget_low"
-pr_ingest_batch 100
-[[ ! -e $ROOT/calls ]]
+pr_ingest_batch $((T += 100)); [[ $(calls) == 0 ]] || fail budget_low
 rm "$ROOT/budget_low"
-BACKOFF=1
-pr_ingest_batch 100
-[[ ! -e $ROOT/calls ]]
-BACKOFF=0
-pr_ingest_batch 100
-finish
-[[ $(wc -l < "$ROOT/calls") -eq 1 ]]
-pr_ingest_batch 159
-finish
-[[ $(wc -l < "$ROOT/calls") -eq 1 ]]
-pr_ingest_batch 160
-finish
-[[ $(wc -l < "$ROOT/calls") -eq 2 ]]
-echo shadow > "$ROOT/base/.github/pr-ingest"
-pr_ingest_batch 220
-finish
-[[ $(wc -l < "$ROOT/calls") -eq 3 ]]
-touch "$ROOT/pr-ingest-used"
+GH_FF_UNTIL=$((T + 200)); pr_ingest_batch $((T += 100)); [[ $(calls) == 0 ]] || fail fail-fast pause
+GH_FF_UNTIL=0 GH_BACKOFF_UNTIL=$((T + 200)); pr_ingest_batch $((T += 100)); [[ $(calls) == 0 ]] || fail backoff pause
+GH_BACKOFF_UNTIL=0
+# blocker 9: full review slots under a backoff cap do not stall the listing
+GH_BACKOFF_CAP=4 RUNNING_REVIEWS=40
+! github_backoff_admits $T || fail 'fixture: the cap should refuse reviews'
+pr_ingest_batch $((T += 100)); finish
+[[ $(calls) == 1 && $(cat "$ROOT/calls") == *"pr_ingest.py $ROOT fixture/repo --pages 5" ]] || fail "shadow: $(cat "$ROOT/calls")"
+pr_ingest_batch $((T + 59)); finish; [[ $(calls) == 1 ]] || fail interval
+pr_ingest_batch $((T + 60)); finish; [[ $(calls) == 2 ]] || fail 'next interval'
+# off again: nothing, and no marker keeps it running (blocker 3)
 echo off > "$ROOT/base/.github/pr-ingest"
-pr_ingest_batch 280
-finish
-[[ $(wc -l < "$ROOT/calls") -eq 4 ]]
+pr_ingest_batch $((T += 1000)); [[ $(calls) == 2 && ! -e $ROOT/pr-ingest-used ]] || fail 'off after shadow'
 echo 'PR intake dispatcher: ok'

@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
-"""Durable PR-file intake (038). Run one resumable page, from a trusted main checkout.
+"""PR intake ledger (migration 039), shadow only. Run from a trusted main checkout:
 
     python3 -I tools/pr_ingest.py ROOT OWNER/REPO [--pages N]
 
-The dispatcher supplies ROOT/base and its gh token wrapper. Only names from the
-listing are read; no PR code is executed. A reservation is not a checked offer.
+Lists open PRs into main in creation order, resuming the store's cursor, and records
+each PR's files (blob and mode, or why it is excluded) in merger_handoff.pr_ingest_*.
+The ledger holds, ranks and publishes nothing. .github/pr-ingest: 'shadow' runs it;
+off/absent/malformed does nothing; 'use' is refused until a consumer exists.
+
+PR heads are fetched into ROOT/pr-ingest.git (a bare repository borrowing base's
+objects through alternates) under refs/ingest/pr/<n>, without FETCH_HEAD. ROOT/base
+is only read (main's tree, trusted tools): no PR code runs and base is never written.
+Every invocation has a GraphQL request and git fetch budget; refusals and rate limits
+feed the dispatcher's intake-429 and gh-failfast.tsv.
 """
 import argparse
 from datetime import datetime, timezone
@@ -17,29 +25,65 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from writer_admission import OID, PATH, literal, store
-from current_revisions import query_for
 
 QUERY = '''query($owner:String!,$name:String!,$cursor:String) {
   repository(owner:$owner,name:$name) { nameWithOwner
     pullRequests(states:OPEN,baseRefName:"main",first:100,after:$cursor,
                  orderBy:{field:CREATED_AT,direction:ASC}) {
       pageInfo { hasNextPage endCursor }
-      nodes { number headRefOid baseRefName createdAt isDraft
-        files(first:100) { totalCount pageInfo { hasNextPage endCursor }
-          nodes { path changeType } }
-      }
+      edges { cursor node { number headRefOid createdAt isDraft
+        files(first:100) { totalCount pageInfo { hasNextPage endCursor } nodes { path changeType } } } }
     }
   }
 }'''
 FILE_QUERY = '''query($owner:String!,$name:String!,$number:Int!,$cursor:String) {
   repository(owner:$owner,name:$name) { nameWithOwner
-    pullRequest(number:$number) { number headRefOid baseRefName state createdAt isDraft
-      files(first:100,after:$cursor) { totalCount pageInfo { hasNextPage endCursor }
-        nodes { path changeType } }
+    pullRequest(number:$number) { number headRefOid state
+      files(first:100,after:$cursor) { totalCount pageInfo { hasNextPage endCursor } nodes { path changeType } }
     }
   }
 }'''
-MARKER = 'pr-ingest-used'
+REQUESTS = 25          # GraphQL requests per invocation (a 100-PR page costs about 1 point)
+FETCHES = 10           # git fetch transports per invocation
+MAX_FILES = 1000       # a PR with more is recorded whole as too-many-files: at most 9 overflow reads a PR
+OVERFLOW = MAX_FILES // 100 - 1
+LENIENT_AFTER = 3      # from the 3rd failed attempt at one cursor, what cannot be read is recorded as excluded
+ALERT_LAG = 3600       # seconds; pr_ingest_through()'s default max_lag
+LIMITED = r'HTTP 429|gitmon|secondary rate limit|API rate limit exceeded'   # merger_intake.sh INTAKE_LIMITED
+FAILFAST = r'gitmon refuses to schedule us|fail-fast:network'
+GONE = r"couldn't find remote ref|not our ref"
+CHANGES = ('ADDED', 'MODIFIED', 'DELETED', 'RENAMED', 'COPIED', 'CHANGED')
+STATE = 'SELECT row_to_json(s) FROM merger_handoff.pr_ingest_state s;'
+READ_ERRORS = (RuntimeError, ValueError, OSError, subprocess.SubprocessError)
+
+
+class OverBudget(Exception):
+    """This invocation's request or fetch budget is spent: stop, not a failure."""
+
+
+class Excluded(Exception):
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class Budget:
+    def __init__(self, requests=REQUESTS, fetches=FETCHES):
+        self.requests, self.fetches = requests, fetches
+
+    def request(self):
+        if self.requests <= 0:
+            raise OverBudget('request budget spent')
+        self.requests -= 1
+
+    def fetch(self):
+        if self.fetches <= 0:
+            raise OverBudget('fetch budget spent')
+        self.fetches -= 1
+
+    def page_fits(self):
+        # The listing, every overflow read of one PR, a batch fetch and one retry.
+        return self.requests >= 1 + OVERFLOW and self.fetches >= 2
 
 
 def mode(root):
@@ -60,24 +104,31 @@ def timestamp(value):
     return value.astimezone(timezone.utc)
 
 
-def graphql(repo, query, variables, root):
+def note_github(root, stderr):
+    """gh's or git's own error output only, never response data (titles are user text)."""
+    now = f'{int(datetime.now(timezone.utc).timestamp())}\n'
+    for pattern, name in ((LIMITED, 'intake-429'), (FAILFAST, 'gh-failfast.tsv')):
+        if re.search(pattern, stderr or ''):
+            with (Path(root) / name).open('a') as f:
+                f.write(now)
+
+
+def graphql(repo, query, variables, root, budget):
+    budget.request()
     owner, name = repo.split('/')
     payload = json.dumps(dict(query=query, variables=dict(owner=owner, name=name, **variables)))
-    # Like gh_get/intake_graphql: Bash preserves the dispatcher's exported gh
-    # wrapper (installation-token rotation), and only transport errors pace it.
+    # Bash keeps the dispatcher's exported gh wrapper (installation-token rotation).
     run = subprocess.run(['bash', '-c', 'gh api graphql --input -'], input=payload,
                          capture_output=True, text=True, timeout=30)
     try:
         reply = json.loads(run.stdout)
     except ValueError:
         reply = {}
+    note_github(root, run.stderr)
     if not isinstance(reply, dict) or not isinstance(reply.get('errors', []), list):
         raise ValueError('invalid GraphQL response')
-    limited = (re.search(r'HTTP 429|gitmon|secondary rate limit|API rate limit exceeded', run.stderr)
-               or any(isinstance(e, dict) and e.get('type') == 'RATE_LIMITED' for e in reply.get('errors', [])))
-    if limited:
-        with (Path(root) / 'intake-429').open('a') as f:
-            print(int(datetime.now(timezone.utc).timestamp()), file=f)
+    if any(isinstance(e, dict) and e.get('type') == 'RATE_LIMITED' for e in reply.get('errors', [])):
+        note_github(root, 'HTTP 429')
     if run.returncode or reply.get('errors'):
         raise RuntimeError('PR intake GraphQL read failed')
     envelope = reply.get('data')
@@ -87,192 +138,299 @@ def graphql(repo, query, variables, root):
     return data
 
 
-def connection(value):
-    if not isinstance(value, dict) or not isinstance(value.get('nodes'), list) or len(value['nodes']) > 100:
+def connection(value, items='nodes'):
+    if not isinstance(value, dict) or not isinstance(value.get(items), list) or len(value[items]) > 100:
         raise ValueError('incomplete connection')
     page = value.get('pageInfo')
     if (not isinstance(page, dict) or type(page.get('hasNextPage')) is not bool
             or page['hasNextPage'] and (not isinstance(page.get('endCursor'), str) or not page['endCursor'])
             or page.get('endCursor') is not None and not isinstance(page['endCursor'], str)
-            or page['hasNextPage'] and not value['nodes']):
+            or page['hasNextPage'] and not value[items]):
         raise ValueError('incomplete page info')
-    return value['nodes'], page
+    return value[items], page
 
 
-def identity(pr):
-    if (not isinstance(pr, dict) or type(pr.get('number')) is not int or not 0 < pr['number'] < 10**9
-            or not isinstance(pr.get('headRefOid'), str) or not OID.fullmatch(pr['headRefOid'])
-            or pr.get('baseRefName') != 'main' or type(pr.get('isDraft')) is not bool):
-        raise ValueError('invalid PR identity')
-    timestamp(pr.get('createdAt'))
-    return tuple(pr[k] for k in ('number', 'headRefOid', 'baseRefName', 'createdAt', 'isDraft'))
-
-
-def all_files(repo, pr, root, read=graphql):
-    """Overflow file pages are read separately; never certify a truncated PR."""
-    original = identity(pr)
-    files, cursors, value, total = [], set(), pr.get('files'), None
+def all_files(repo, node, root, budget, read):
+    """Every changed file of the listed head, or Excluded. Transport errors and OverBudget propagate."""
+    files, cursors, value, total = [], set(), node.get('files'), None
     while True:
-        nodes, page = connection(value)
+        try:
+            nodes, page = connection(value)
+        except ValueError:
+            raise Excluded('files-unreadable') from None
         count = value.get('totalCount')
-        if type(count) is not int or count < 0 or count > 10000 or total is not None and total != count:
-            raise ValueError('file count changed or unsupported')
+        if type(count) is not int or count < 0 or total is not None and total != count:
+            raise Excluded('files-unreadable')
+        if count > MAX_FILES:
+            raise Excluded('too-many-files')
         total = count
         for item in nodes:
             if (not isinstance(item, dict) or not isinstance(item.get('path'), str) or not item['path']
-                    or item.get('changeType') not in ('ADDED', 'MODIFIED', 'DELETED', 'RENAMED', 'COPIED', 'CHANGED')):
-                raise ValueError('invalid changed file')
+                    or item.get('changeType') not in CHANGES):
+                raise Excluded('files-unreadable')
         files.extend(nodes)
         if len({f['path'] for f in files}) != len(files) or len(files) > total:
-            raise ValueError('duplicate or excess changed file')
+            raise Excluded('files-unreadable')
         if not page['hasNextPage']:
-            if len(files) != total:
-                raise ValueError('truncated changed files')
+            if len(files) != total:   # the list stops short (GitHub's 3,000-file cap, a racing push)
+                raise Excluded('files-incomplete')
             return files
-        cursor = page['endCursor']
-        if cursor in cursors:
-            raise ValueError('repeated file cursor')
-        cursors.add(cursor)
-        other = read(repo, FILE_QUERY, dict(number=pr['number'], cursor=cursor), root).get('pullRequest')
-        if identity(other) != original or other.get('state') != 'OPEN':
-            raise ValueError('PR changed during file pagination')
+        if page['endCursor'] in cursors:
+            raise Excluded('files-unreadable')
+        cursors.add(page['endCursor'])
+        other = read(repo, FILE_QUERY, dict(number=node['number'], cursor=page['endCursor']), root, budget)
+        other = other.get('pullRequest')
+        if (not isinstance(other, dict) or other.get('number') != node['number']
+                or other.get('headRefOid') != node['headRefOid'] or other.get('state') != 'OPEN'):
+            raise Excluded('changed-while-read')
         value = other.get('files')
 
 
-def git(repo, *args, binary=False):
-    # A sparse/partial clone must fail closed, never implicitly fetch a file.
-    result = subprocess.check_output(['git', '-C', str(repo), *args],
-                                     env=dict(os.environ, GIT_NO_LAZY_FETCH='1'), text=not binary, timeout=30)
-    return result if binary else result.strip()
+def wants_blob(item):
+    return bool(PATH.fullmatch(item['path'])) and (
+        item['changeType'] == 'ADDED' or item['changeType'] == 'MODIFIED' and item['path'].startswith('proofs/'))
 
 
-def local_heads(repo, prs):
-    """Fetch only immutable heads missing locally, in one transport for the page."""
-    if not prs:
-        return
-    heads = list(dict.fromkeys(p['headRefOid'] for p in prs))
-    answer = subprocess.run(['git', '-C', str(repo), 'cat-file', '--batch-check=%(objectname) %(objecttype)'],
-                            input=''.join(h + '\n' for h in heads), text=True, capture_output=True, check=True,
-                            env=dict(os.environ, GIT_NO_LAZY_FETCH='1'), timeout=30)
-    held = {line.split()[0] for line in answer.stdout.splitlines() if line.endswith(' commit')}
-    missing = [p for p in prs if p['headRefOid'] not in held]
-    if missing:
-        subprocess.run(['git', '-C', str(repo), 'fetch', '--quiet', '--no-tags', '--depth=1', 'origin',
-                        *(f"refs/pull/{p['number']}/head" for p in missing)], check=True, timeout=90,
+def git(repo, *args, env=None):
+    # Fail closed: never fetch a missing object implicitly.
+    return subprocess.check_output(['git', '-C', str(repo), *args], text=True, timeout=30,
+                                   env=dict(env or os.environ, GIT_NO_LAZY_FETCH='1')).strip()
+
+
+def has_commit(repo, head):
+    return subprocess.run(['git', '-C', str(repo), 'cat-file', '-e', f'{head}^{{tree}}'],
+                          env=dict(os.environ, GIT_NO_LAZY_FETCH='1'), capture_output=True,
+                          timeout=30).returncode == 0
+
+
+def ingest_repo(root):
+    """ROOT/pr-ingest.git: PR objects live here; base's objects are borrowed, never written."""
+    bare = Path(root) / 'pr-ingest.git'
+    if not (bare / 'HEAD').is_file():
+        subprocess.run(['git', 'init', '--bare', '-q', str(bare)], check=True, timeout=30,
                        stdout=subprocess.DEVNULL)
-    # A force-push racing the fetch cannot turn another head into this listing's.
-    for head in heads:
-        if git(repo, 'cat-file', '-t', head) != 'commit':
-            raise ValueError('listed head unavailable')
+    objects = git(Path(root) / 'base', 'rev-parse', '--path-format=absolute', '--git-path', 'objects')
+    alternates = bare / 'objects/info/alternates'
+    if not alternates.is_file() or alternates.read_text() != objects + '\n':
+        alternates.write_text(objects + '\n')
+    # The previous invocation's refs are not needed: refs never accumulate, gc drops old heads.
+    refs = git(bare, 'for-each-ref', '--format=delete %(refname)', 'refs/ingest/')
+    if refs:
+        subprocess.run(['git', '-C', str(bare), 'update-ref', '--stdin'], input=refs + '\n', text=True,
+                       check=True, timeout=30)
+    return bare
 
 
-def prepare_file(repo, main, head, item):
-    path, change = item['path'], item['changeType']
-    result = dict(path=path, change=change)
-    if not PATH.fullmatch(path):
-        return dict(result, reason='unsupported-path')
-    if change != 'ADDED' and not (change == 'MODIFIED' and path.startswith('proofs/')):
-        return dict(result, reason='unsupported-change')
-    entry = git(repo, 'ls-tree', head, '--', path)
-    match = re.fullmatch(r'100(?:644|755) blob ([0-9a-f]{40})\t(.+)', entry)
-    if not match or match[2] != path:
-        raise ValueError('listed file missing from immutable head')
-    result.update(blob=match[1], mode='new' if change == 'ADDED' else 'replace')
-    # Use the publisher's exact new-file, prooflen and Credit/Source rules.
-    from writer_publish import file_problem
-    reason = file_problem(repo, main, result)
-    return dict(result, reason=reason) if reason else result
+def remote(base):
+    """base's origin URL and its own http.* / url.* settings (actions/checkout's extraheader), added to the
+    environment's config for the fetch only: never argv, never written to disk."""
+    url = git(base, 'remote', 'get-url', 'origin')
+    found = subprocess.run(['git', '-C', str(base), 'config', '--local', '--get-regexp', r'^(http|url)\.'],
+                           capture_output=True, text=True, timeout=30).stdout
+    pairs = [line.split(' ', 1) for line in found.splitlines() if ' ' in line]
+    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_ALTERNATE')}
+    count = int(env.get('GIT_CONFIG_COUNT', '0') or 0)
+    for i, (key, value) in enumerate(pairs, count):
+        env[f'GIT_CONFIG_KEY_{i}'], env[f'GIT_CONFIG_VALUE_{i}'] = key, value
+    env.update(GIT_CONFIG_COUNT=str(count + len(pairs)), GIT_NO_LAZY_FETCH='1', GIT_TERMINAL_PROMPT='0')
+    return url, env
 
 
-def sync_mode(root, db=store, force=False):
-    """Also called by the publisher before selection: use cannot race bootstrap.
+def fetch_heads(root, prs, budget, lenient):
+    """prs: [(number, head)]. Returns ({number: reason} for heads that cannot be read, {unresolved numbers}).
 
-    Off on a never-enabled installation has no DB dependency. The local marker
-    only remembers to clear a previously active durable barrier; it is not state.
+    One transport for the page; if it fails, one per PR. A ref GitHub says is gone, or (lenient) any
+    failure, is a recorded exclusion; otherwise a failure is transient and the page is not acknowledged.
     """
+    bare = ingest_repo(root)
+    missing = [(n, h) for n, h in prs if not has_commit(bare, h)]
+    if not missing:
+        return {}, set()
+    url, env = remote(Path(root) / 'base')
+
+    def run(part):
+        budget.fetch()
+        try:
+            done = subprocess.run(['git', '-C', str(bare), 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head',
+                                   '--depth=1', url, *(f'+refs/pull/{n}/head:refs/ingest/pr/{n}' for n, _ in part)],
+                                  env=env, capture_output=True, text=True, timeout=90)
+        except subprocess.TimeoutExpired:
+            return False, 'timed out'
+        note_github(root, done.stderr)
+        return done.returncode == 0, done.stderr
+
+    unreadable, unresolved = {}, set()
+
+    def settle(n, h):
+        # A force-push racing the listing cannot make another head this one.
+        if not has_commit(bare, h):
+            unreadable[n] = 'head-moved'
+
+    ok, _ = run(missing)
+    if ok:
+        for n, h in missing:
+            settle(n, h)
+        return unreadable, unresolved
+    for i, (n, h) in enumerate(missing):
+        try:
+            ok, err = run([(n, h)])
+        except OverBudget:
+            unresolved.update(m for m, _ in missing[i:])
+            break
+        if ok:
+            settle(n, h)
+        elif lenient or re.search(GONE, err):
+            unreadable[n] = 'head-unfetchable'
+        else:
+            raise RuntimeError('PR head fetch failed')
+    return unreadable, unresolved
+
+
+def prepare_file(base, main, head, item, extra):
+    """One listed file: dict(path, blob, mode) or dict(path, reason). Reads base, borrowing the PR objects
+    through `extra` (GIT_ALTERNATE_OBJECT_DIRECTORIES) for this call only."""
+    path, change = item['path'], item['changeType']
+    if not PATH.fullmatch(path):
+        return dict(path=path, reason='unsupported-path')
+    if not wants_blob(item):
+        return dict(path=path, reason='unsupported-change')
+    entry = git(base, 'ls-tree', head, '--', path, env=dict(os.environ, **extra))
+    match = re.fullmatch(r'(\d{6}) (\w+) ([0-9a-f]{40})\t(.+)', entry)
+    if not match or match[4] != path:
+        return dict(path=path, reason='missing-at-head')
+    if match[1] not in ('100644', '100755') or match[2] != 'blob':
+        return dict(path=path, reason='not-regular-file')   # symlink, gitlink, directory
+    result = dict(path=path, blob=match[3], mode='new' if change == 'ADDED' else 'replace')
+    # The publisher's own new-file, prooflen and Credit/Source rules (trusted tools from base).
+    from writer_publish import file_problem
+    saved = {k: os.environ.get(k) for k in extra}
+    os.environ.update(extra)
+    try:
+        reason = file_problem(Path(base), main, result)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    return dict(path=path, reason=reason) if reason else result
+
+
+def run_page(root, repo, budget, read=graphql, db=store, fetch=fetch_heads, prepare=prepare_file):
     root = Path(root)
-    current = mode(root)
-    marker = root / MARKER
-    if current == 'off' and not marker.exists():
-        # A new runner has no local marker. The publisher already has a store;
-        # clear a former runner's barrier too, while still supporting pre-038.
-        if not force or db("SELECT to_regprocedure('merger_handoff.pr_ingest_mode(text)') IS NOT NULL;") != 't':
-            return None
-    if current != 'off':
-        marker.touch()
-    state = json.loads(db('SET synchronous_commit = on;\n'
-                         f'SELECT merger_handoff.pr_ingest_mode({literal(current)});'))
-    if state['mode'] != current:
-        raise RuntimeError('PR intake mode transition is waiting for a staged publication')
-    return state
+    state = json.loads(db(STATE))
+    try:
+        return page(root, repo, budget, state, read, db, fetch, prepare)
+    except OverBudget:
+        raise
+    except Exception:
+        # Counted at this cursor: lenient from the 3rd, a new sweep from the 6th.
+        try:
+            db('SET synchronous_commit = on;\n'
+               f"SELECT merger_handoff.pr_ingest_fail({int(state['generation'])});")
+        except Exception:
+            pass
+        raise
 
 
-def missing_prs(root, repo, state, present, read, db):
-    """An OPEN listing can shrink between pages. Absence never proves closure."""
-    unseen = [json.loads(line) for line in db(
-        'SELECT row_to_json(p) FROM (SELECT pr, head FROM merger_handoff.pr_ingest_pr p '
-        f"WHERE sweep <> {int(state['sweep'])} AND EXISTS (SELECT FROM merger_handoff.pr_ingest_file i "
-        'JOIN merger_handoff.review r ON r.id = i.review_id WHERE i.pr = p.pr '
-        'AND r.intake_pending AND r.disposition IS NULL)) p;').splitlines()]
-    unseen = [p for p in unseen if p['pr'] not in present]
-    closed = []
-    for start in range(0, len(unseen), 32):
-        part = unseen[start:start + 32]
-        reply = read(repo, query_for(p['pr'] for p in part), {}, root)
-        for old in part:
-            node = reply.get(f"p{old['pr']}")
-            if (not isinstance(node, dict) or node.get('number') != old['pr']
-                    or node.get('state') not in ('OPEN', 'CLOSED', 'MERGED')
-                    or not isinstance(node.get('baseRefName'), str)):
-                raise ValueError('unconfirmed absent PR')
-            if node['state'] == 'OPEN' and node['baseRefName'] == 'main':
-                db('SET synchronous_commit = on;\n'
-                   f"SELECT merger_handoff.pr_ingest_restart({int(state['generation'])});")
-                raise RuntimeError('open PR omitted by changing listing; restart scan')
-            closed.append(old)
-    return closed
-
-
-def run_page(root, repo_name, read=graphql, db=store, fetch=local_heads):
-    root = Path(root)
-    state = sync_mode(root, db)
-    if state is None or state['mode'] == 'off':
-        return 'off'
-    checkout = root / 'base'
-    main = git(checkout, 'rev-parse', '--verify', 'HEAD^{commit}')
-    # The database starts the sweep BEFORE its first read; a final page can only
-    # cover that instant, never the later response time (new PRs can race it).
+def page(root, repo, budget, state, read, db, fetch, prepare):
+    lenient = state['failures'] >= LENIENT_AFTER
+    base = root / 'base'
+    main = git(base, 'rev-parse', '--verify', 'HEAD^{commit}')
+    # The sweep starts BEFORE its first read: a final page covers only that instant.
     if state.get('scan_started') is None:
-        state = json.loads(db('SET synchronous_commit = on;\n'
-                              f"SELECT merger_handoff.pr_ingest_begin({state['generation']});"))
-    response = read(repo_name, QUERY, dict(cursor=state.get('cursor')), root)
-    prs, page = connection(response.get('pullRequests'))
+        state.update(json.loads(db('SET synchronous_commit = on;\n'
+                                   f"SELECT merger_handoff.pr_ingest_begin({int(state['generation'])});")))
+    response = read(repo, QUERY, dict(cursor=state.get('cursor')), root, budget)
+    edges, info = connection(response.get('pullRequests'), 'edges')
     last = timestamp(state['last_created']) if state.get('last_created') else None
-    numbers = set()
-    snapshots = []
-    for pr in prs:
-        identity(pr)
-        created = timestamp(pr['createdAt'])
-        if pr['number'] in numbers or last is not None and created < last:
+    rows, numbers, truncated = [], set(), False
+    for edge in edges:
+        node = edge.get('node') if isinstance(edge, dict) else None
+        if (not isinstance(node, dict) or not isinstance(edge.get('cursor'), str) or not edge['cursor']
+                or type(node.get('number')) is not int or not 0 < node['number'] < 10**9):
+            raise ValueError('invalid PR listing')
+        created = timestamp(node.get('createdAt'))
+        if node['number'] in numbers or last is not None and created < last:
             raise ValueError('PR listing is not in creation order')
-        numbers.add(pr['number'])
+        numbers.add(node['number'])
         last = created
-        snapshots.append((pr, all_files(repo_name, pr, root, read)))
-    if page['hasNextPage'] and page['endCursor'] == state.get('cursor'):
-        raise ValueError('PR cursor did not advance')
-    fetch(checkout, [pr for pr, files in snapshots if any(PATH.fullmatch(f['path']) and
-                   (f['changeType'] == 'ADDED' or f['changeType'] == 'MODIFIED' and f['path'].startswith('proofs/'))
-                   for f in files)])
-    rows = [dict(pr=pr['number'], head=pr['headRefOid'], created_at=pr['createdAt'], draft=pr['isDraft'],
-                 files=[prepare_file(checkout, main, pr['headRefOid'], f) for f in files]) for pr, files in snapshots]
-    closed = [] if page['hasNextPage'] else missing_prs(root, repo_name, state, numbers, read, db)
-    # No cursor/first-seen/watermark moves on a partial read, failed dedupe,
-    # lost CAS or SQL failure. A lost successful reply replays idempotently.
-    payload = dict(generation=state['generation'], cursor=state.get('cursor'), main=main, prs=rows,
-                   next_cursor=page['endCursor'] if page['hasNextPage'] else None, complete=not page['hasNextPage'],
-                   closed=closed)
-    return db('SET synchronous_commit = on;\n'
-              f'SELECT merger_handoff.pr_ingest_page({literal(json.dumps(payload))}::jsonb);', timeout=60)
+        row = dict(pr=node['number'], created_at=node['createdAt'], draft=node.get('isDraft') is True,
+                   head=None, files=[], cursor=edge['cursor'])
+        if (not isinstance(node.get('headRefOid'), str) or not OID.fullmatch(node['headRefOid'])
+                or type(node.get('isDraft')) is not bool):
+            rows.append(dict(row, reason='invalid-pr'))
+            continue
+        row['head'] = node['headRefOid']
+        try:
+            row['listed'] = all_files(repo, node, root, budget, read)
+        except Excluded as excluded:
+            row['reason'] = excluded.reason
+        except OverBudget:
+            truncated = True
+            break
+        except READ_ERRORS:
+            if not lenient:
+                raise
+            row['reason'] = 'files-unreadable'
+        rows.append(row)
+    wanted = [(r['pr'], r['head']) for r in rows if any(map(wants_blob, r.get('listed', [])))]
+    unreadable, unresolved = fetch(root, wanted, budget, lenient) if wanted else ({}, set())
+    if unresolved:
+        truncated = True
+        rows = rows[:next(i for i, r in enumerate(rows) if r['pr'] in unresolved)]
+    if not rows and truncated:
+        raise OverBudget('no PR fits this invocation')
+    extra = dict(GIT_ALTERNATE_OBJECT_DIRECTORIES=str(root / 'pr-ingest.git/objects'), GIT_NO_LAZY_FETCH='1')
+    for row in rows:
+        for item in row.pop('listed', []):
+            if wants_blob(item) and row['pr'] in unreadable:
+                row['files'].append(dict(path=item['path'], reason=unreadable[row['pr']]))
+                continue
+            try:
+                row['files'].append(prepare(base, main, row['head'], item, extra))
+            except READ_ERRORS:
+                if not lenient:
+                    raise
+                row['files'].append(dict(path=item['path'], reason='check-error'))
+    complete = not truncated and not info['hasNextPage']
+    next_cursor = rows[-1]['cursor'] if truncated else info['endCursor'] if info['hasNextPage'] else None
+    payload = dict(generation=state['generation'], cursor=state.get('cursor'), main=main, complete=complete,
+                   next_cursor=next_cursor, prs=[{k: v for k, v in r.items() if k != 'cursor'} for r in rows])
+    answer = db('SET synchronous_commit = on;\n'
+                f'SELECT merger_handoff.pr_ingest_page({literal(json.dumps(payload))}::jsonb);', timeout=60)
+    files = [f for r in rows for f in r['files']]
+    excluded = sum(1 for r in rows if r.get('reason')) + sum(1 for f in files if f.get('reason'))
+    print(f'PR intake: {answer}: {len(rows)} PRs, {len(files)} files, {excluded} excluded', flush=True)
+    return answer
+
+
+def alert(db):
+    lag = db("SELECT coalesce(extract(epoch FROM clock_timestamp() - through_at)::bigint::text, 'unknown') "
+             'FROM merger_handoff.pr_ingest_state;')
+    if lag == 'unknown' or int(lag) > ALERT_LAG:
+        shown = lag if lag == 'unknown' else f'{int(lag) // 60} min'
+        print(f'ALERT PR intake: coverage lags {shown} (> {ALERT_LAG // 60} min); '
+              'pr_ingest_through() holds nothing until it catches up', flush=True)
+
+
+def run(root, repo, pages, read=graphql, db=store, fetch=fetch_heads, budget=None):
+    budget = budget or Budget()
+    answers = []
+    for _ in range(pages):
+        if not budget.page_fits():
+            answers.append('budget')
+            break
+        try:
+            answer = run_page(root, repo, budget, read, db, fetch)
+        except OverBudget:
+            answers.append('budget')
+            break
+        answers.append(answer)
+        if answer == 'complete':
+            break
+    alert(db)
+    return answers
 
 
 def main():
@@ -280,32 +438,19 @@ def main():
     parser.add_argument('root', type=Path)
     parser.add_argument('repository')
     parser.add_argument('--pages', type=int, default=1)
-    parser.add_argument('--reject', nargs=4, metavar=('PR', 'HEAD', 'PATH', 'REASON'),
-                        help='trusted checker: persist one exact-head rejection instead of scanning')
     args = parser.parse_args()
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', args.repository) or not 1 <= args.pages <= 100:
         parser.error('invalid repository or page bound')
+    current = mode(args.root)
+    if current == 'off':
+        print('PR intake: off')
+        return 0
+    if current == 'use':
+        print("PR intake: 'use' refused: nothing consumes the ledger yet (use shadow or off)", file=sys.stderr)
+        return 2
     try:
-        if args.reject:
-            pr, head, path, reason = args.reject
-            if (not re.fullmatch(r'[1-9][0-9]{0,8}', pr) or not OID.fullmatch(head) or not PATH.fullmatch(path)
-                    or not re.fullmatch(r'[a-z][a-z0-9-]{0,39}', reason)):
-                raise ValueError('invalid rejection')
-            state = sync_mode(args.root)
-            if state is None or state['mode'] == 'off':
-                print('PR intake: off')
-                return 0
-            answer = store('SET synchronous_commit = on;\n'
-                           f'SELECT merger_handoff.pr_ingest_reject({int(pr)}, {literal(head)}, '
-                           f'{literal(path)}, {literal(reason)});')
-            print('PR intake: rejected' if answer == 't' else 'PR intake: rejection not acknowledged')
-            return 0 if answer == 't' else 1
-        for _ in range(args.pages):
-            answer = run_page(args.root, args.repository)
-            print(f'PR intake: {answer}', flush=True)
-            if answer in ('off', 'complete'):
-                break
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        run(args.root, args.repository, args.pages)
+    except Exception as error:   # pylint: disable=broad-except
         # Neither psql connection details nor a subprocess's untrusted output.
         print(f'PR intake: page not acknowledged ({type(error).__name__})', file=sys.stderr)
         return 1

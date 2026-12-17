@@ -93,7 +93,7 @@ SELF="$ROOT/base/tools/merger_loop.sh"
 # control says shadow or use, or the lanes' switch says use); with it off the restart rule is exactly the base's (this
 # script alone). A reader that changed while it was off restarts the loop as soon as it is on again (READERS_SHA is
 # the readers this process started with).
-MERGER_READER_FILES=(writer_publish.py merger_spacing.sh group_receipt.py pr_ingest.py)
+MERGER_READER_FILES=(writer_publish.py merger_spacing.sh group_receipt.py)
 merger_files_sha() {  # $@ file names under base/tools: one sha1 over them (a missing file counts as a change)
   local f
   for f in "$@"; do

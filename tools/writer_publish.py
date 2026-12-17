@@ -25,7 +25,6 @@ from merger_turn import first_writer_blocker, writer_blockers, writer_turn_clear
 import publication_guard
 import writer_paths
 import writer_admission
-import pr_ingest
 from writer_admission import OID, PATH, literal, restore_completed, restore_request, store, waiting, write
 
 MAIN = 'refs/heads/main'
@@ -2207,9 +2206,6 @@ class SolePublisher:
             # Settled or released: go on at once. Still staged (a push may land until the release hold): poll the remote
             # every 10 s, not every second.
             return 1 if config and self.inflight is None else 10
-        # 038: initialize/clear the durable intake watermark before selecting a
-        # turn, including on a fresh runner with no local intake marker.
-        pr_ingest.sync_mode(self.root, db=store, force=True)
         if config is None:
             self.drain()
             return None

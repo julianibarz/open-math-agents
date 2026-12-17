@@ -1,9 +1,10 @@
-"""Offline PR intake regressions. Real temporary Git objects, mocked GH/store.
+"""Offline PR intake ledger regressions: mocked GitHub and store, real temporary Git repositories.
 
-No network, database, or git commit; the optional SQL suite is separate.
+No network or database; the SQL suite is tests/test_pr_ingest_store.py.
 """
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -16,8 +17,9 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 import pr_ingest as ingest
-import writer_admission
-import writer_publish
+
+GIT_ENV = dict(GIT_AUTHOR_NAME='Intake fixture', GIT_AUTHOR_EMAIL='intake@example.invalid',
+               GIT_COMMITTER_NAME='Intake fixture', GIT_COMMITTER_EMAIL='intake@example.invalid')
 
 
 def connection(nodes, more=False, cursor=None, total=None):
@@ -27,34 +29,63 @@ def connection(nodes, more=False, cursor=None, total=None):
     return value
 
 
-def pr(number=1, head='a' * 40, files=None, created='2026-12-01T00:00:00Z', **kwargs):
+def node(number=1, head='a' * 40, files=None, created='2026-12-01T00:00:00Z', **kwargs):
     files = files if files is not None else [dict(path='proofs/new.lean', changeType='ADDED')]
-    return dict(number=number, headRefOid=head, baseRefName='main', isDraft=False,
-                createdAt=created, files=connection(files, total=len(files)), **kwargs)
+    return dict(number=number, headRefOid=head, isDraft=False, createdAt=created,
+                files=connection(files, total=len(files)), **kwargs)
+
+
+def listing(nodes, more=False, cursor=None):
+    edges = [dict(cursor=f"c{n['number']}", node=n) for n in nodes]
+    return dict(pullRequests=dict(edges=edges, pageInfo=dict(hasNextPage=more, endCursor=cursor)))
+
+
+class GitHub:
+    """GraphQL stand-in that spends the budget like ingest.graphql."""
+    def __init__(self, response, files=None):
+        self.response, self.files, self.calls = response, files or {}, []
+
+    def __call__(self, repo, query, variables, root, budget):
+        budget.request()
+        self.calls.append(variables)
+        if 'number' in variables:
+            return dict(pullRequest=self.files[variables['number'], variables['cursor']])
+        return deepcopy(self.response)
 
 
 class Store:
-    """Only the client protocol is mocked. SQL transaction/rank tests use PostgreSQL."""
-    def __init__(self, mode='use', cursor=None):
-        self.state = dict(mode=mode, generation=7, sweep=3, cursor=cursor,
-                          scan_started='2026-12-17T00:00:00Z', last_created=None)
-        self.pages, self.calls = [], []
-        self.fail = False
+    """Only the client protocol is mocked; transactions and ranks are tested in PostgreSQL."""
+    def __init__(self, failures=0, cursor=None):
+        self.state = dict(generation=7, sweep=3, cursor=cursor, scan_started='2026-12-17T00:00:00Z',
+                          last_created=None, failures=failures)
+        self.pages, self.calls, self.fails = [], [], []
+        self.lose = False
 
     def __call__(self, query, **kwargs):
         self.calls.append(query)
-        if 'pr_ingest_mode' in query:
+        if 'row_to_json(s) FROM merger_handoff.pr_ingest_state' in query:
             return json.dumps(self.state)
         if 'pr_ingest_begin' in query:
             self.state.update(generation=8, scan_started='2026-12-17T00:00:00Z')
             return json.dumps(self.state)
+        if 'pr_ingest_fail' in query:
+            self.fails.append(int(re.search(r'pr_ingest_fail\((\d+)\)', query)[1]))
+            return json.dumps(self.state)
         if 'pr_ingest_page' in query:
-            if self.fail:
+            if self.lose:
                 raise RuntimeError('lost acknowledgement')
             value = json.loads(bytes.fromhex(re.search(r"decode\('([0-9a-f]+)'", query)[1]).decode())
             self.pages.append(value)
             return 'complete' if value['complete'] else 'page'
-        return ''
+        if 'through_at' in query:
+            return '10'
+        raise AssertionError(query)
+
+
+def ok_file(base, main, head, item, extra):
+    if not ingest.wants_blob(item):
+        return dict(path=item['path'], reason='unsupported-change')
+    return dict(path=item['path'], blob='b' * 40, mode='new')
 
 
 class ClientTest(unittest.TestCase):
@@ -62,173 +93,292 @@ class ClientTest(unittest.TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.base = self.root / 'base'
-        (self.base / '.github').mkdir(parents=True)
-        self.switch = self.base / '.github/pr-ingest'
-        self.switch.write_text('use\n')
+        (self.root / 'base/.github').mkdir(parents=True)
+        self.switch = self.root / 'base/.github/pr-ingest'
+        self.switch.write_text('shadow\n')
         self.store = Store()
-        self.fetch = Mock()
-        self.read = Mock(return_value=dict(pullRequests=connection([pr()])))
+        self.fetch = Mock(return_value=({}, set()))
+        self.github = GitHub(listing([node()]))
         git = patch.object(ingest, 'git', return_value='f' * 40)
         git.start()
         self.addCleanup(git.stop)
-        prepare = patch.object(ingest, 'prepare_file', side_effect=lambda repo, main, head, f:
-                               dict(path=f['path'], blob='b' * 40, mode='new', change=f['changeType']))
-        prepare.start()
-        self.addCleanup(prepare.stop)
 
-    def run_page(self):
-        return ingest.run_page(self.root, 'fixture/repo', self.read, self.store, self.fetch)
+    def page(self, budget=None, prepare=ok_file):
+        return ingest.run_page(self.root, 'fixture/repo', budget or ingest.Budget(), self.github, self.store,
+                               self.fetch, prepare)
+
+    def recorded(self):
+        return self.store.pages[-1]['prs']
 
     def test_ascending_listing_and_saved_cursor(self):
         self.store.state['cursor'] = 'saved opaque cursor'
-        self.read.return_value['pullRequests']['pageInfo'] = dict(hasNextPage=True, endCursor='next')
-        self.assertEqual(self.run_page(), 'page')
-        self.assertEqual(self.read.call_count, 1)
-        _, query, variables, _ = self.read.call_args.args
-        self.assertIn('baseRefName:"main",first:100', query)
-        self.assertIn('field:CREATED_AT,direction:ASC', query)
-        self.assertIn('files(first:100)', query)
-        self.assertEqual(variables, dict(cursor='saved opaque cursor'))
+        self.github.response['pullRequests']['pageInfo'] = dict(hasNextPage=True, endCursor='next')
+        self.assertEqual(self.page(), 'page')
+        self.assertEqual(self.github.calls, [dict(cursor='saved opaque cursor')])
+        self.assertIn('baseRefName:"main",first:100', ingest.QUERY)
+        self.assertIn('field:CREATED_AT,direction:ASC', ingest.QUERY)
         page = self.store.pages[0]
-        self.assertEqual((page['cursor'], page['next_cursor'], page['generation']), ('saved opaque cursor', 'next', 7))
-
-    def test_batch_and_single_files_share_queue_protocol(self):
-        files = [dict(path=f'proofs/p{i}.lean', changeType='ADDED') for i in range(100)]
-        self.read.return_value = dict(pullRequests=connection([pr(), pr(2, files=files)]))
-        self.assertEqual(self.run_page(), 'complete')
-        self.assertEqual([len(p['files']) for p in self.store.pages[0]['prs']], [1, 100])
-        self.fetch.assert_called_once()
-        self.assertEqual(len(self.fetch.call_args.args[1]), 2)
-
-    def test_off_absent_malformed_no_external_reads(self):
-        for raw in (b'off\n', b'use extra\n', b'\xff', b'use\nshadow', b'', b'USE'):
-            self.switch.write_bytes(raw)
-            self.assertEqual(self.run_page(), 'off')
-        self.switch.unlink()
-        self.assertEqual(self.run_page(), 'off')
-        self.assertEqual(self.store.calls, [])
-        self.read.assert_not_called()
-        self.fetch.assert_not_called()
-
-    def test_shadow_is_explicit_in_durable_mode(self):
-        self.switch.write_text('shadow\n')
-        self.store.state['mode'] = 'shadow'
-        self.assertEqual(self.run_page(), 'complete')
-        self.assertIn('736861646f77', self.store.calls[0])  # literal('shadow'), never guessed from response
-
-    def test_new_runner_off_reconciles_store(self):
-        self.switch.unlink()
-        db = Mock(side_effect=['t', json.dumps(dict(mode='off'))])
-        self.assertEqual(ingest.sync_mode(self.root, db, force=True), dict(mode='off'))
-        self.assertEqual(db.call_count, 2)
-        self.assertIn('pr_ingest_mode', db.call_args.args[0])
-
-    def test_pre_migration_off_works_without_038(self):
-        self.switch.unlink()
-        db = Mock(return_value='f')
-        self.assertIsNone(ingest.sync_mode(self.root, db, force=True))
-        self.assertEqual(db.call_count, 1)
+        self.assertEqual((page['cursor'], page['next_cursor'], page['generation'], page['complete']),
+                         ('saved opaque cursor', 'next', 7, False))
+        self.assertEqual(self.recorded()[0]['files'], [dict(path='proofs/new.lean', blob='b' * 40, mode='new')])
 
     def test_scan_start_is_saved_before_first_listing(self):
         self.store.state['scan_started'] = None
-        self.run_page()
-        self.assertIn('pr_ingest_begin', self.store.calls[1])
+        self.page()
+        self.assertIn('pr_ingest_begin(7)', self.store.calls[1])
         self.assertEqual(self.store.pages[0]['generation'], 8)
 
-    def test_unsorted_incomplete_and_repeated_pages_never_checkpoint(self):
-        cases = [connection([pr(created='2026-12-02T00:00:00Z'), pr(2)]),
-                 connection([pr(), pr()]), connection([], True, 'next'),
-                 connection([pr()], True, 'old'), dict(nodes=[pr()])]
-        self.store.state['cursor'] = 'old'
+    def test_off_absent_malformed_and_use_read_nothing(self):
+        # Blockers 2 and 3: off is a no-op; 'use' is refused until a consumer exists.
+        for raw, code in ((b'off\n', 0), (b'use extra\n', 0), (b'\xff', 0), (b'', 0), (b'USE', 0), (b'use\n', 2)):
+            self.switch.write_bytes(raw)
+            with patch.object(ingest, 'run') as run, patch.object(sys, 'argv', ['x', str(self.root), 'o/r']):
+                self.assertEqual(ingest.main(), code, raw)
+            run.assert_not_called()
+        self.switch.unlink()
+        with patch.object(ingest, 'run') as run, patch.object(sys, 'argv', ['x', str(self.root), 'o/r']):
+            self.assertEqual(ingest.main(), 0)
+        run.assert_not_called()
+
+    def test_publisher_and_admission_do_not_know_the_ledger(self):
+        # Blocker 3: no probe query, mode sync or marker in the publisher's loop; 11: drain/waiting untouched.
+        for name in ('writer_publish.py', 'writer_admission.py'):
+            self.assertNotIn('pr_ingest', (ROOT / 'tools' / name).read_text())
+        self.assertNotIn('pr_ingest.py', (ROOT / 'tools/merger_loop.sh').read_text())
+
+    def test_unordered_or_malformed_listings_never_checkpoint(self):
+        cases = [listing([node(created='2026-12-02T00:00:00Z'), node(2)]), listing([node(), node()]),
+                 dict(pullRequests=dict(edges=[], pageInfo=dict(hasNextPage=True, endCursor='next'))),
+                 dict(pullRequests=dict(nodes=[node()])), listing([node(number=None)])]
         for bad in cases:
-            self.read.return_value = dict(pullRequests=bad)
+            self.github.response = bad
             with self.assertRaises(ValueError):
-                self.run_page()
+                self.page()
         self.assertEqual(self.store.pages, [])
+        self.assertEqual(self.store.fails, [7] * len(cases))
 
-    def test_resume_order_rejects_regression_from_previous_page(self):
-        self.store.state['last_created'] = '2026-12-02T00:00:00Z'
-        with self.assertRaises(ValueError):
-            self.run_page()
-        self.assertEqual(self.store.pages, [])
+    def test_too_many_files_is_recorded_without_reading_them(self):
+        # Blocker 1: > 10,000 (here > 1,000) files froze the page; now the PR is recorded as excluded.
+        big = node(2, 'c' * 40)
+        big['files'] = connection([dict(path='proofs/p.lean', changeType='ADDED')], True, 'f1', 10001)
+        self.github.response = listing([big, node(3, 'd' * 40)])
+        self.assertEqual(self.page(), 'complete')
+        self.assertEqual(len(self.github.calls), 1)
+        self.assertEqual([(p['pr'], p.get('reason'), len(p['files'])) for p in self.recorded()],
+                         [(2, 'too-many-files', 0), (3, None, 1)])
 
-    def test_failed_fetch_or_dedupe_cannot_advance_cursor(self):
-        self.fetch.side_effect = RuntimeError('missing immutable head')
-        with self.assertRaises(RuntimeError):
-            self.run_page()
-        self.fetch.side_effect = None
-        with patch.object(ingest, 'prepare_file', side_effect=OSError('missing object')):
-            with self.assertRaises(OSError):
-                self.run_page()
-        self.assertEqual(self.store.pages, [])
+    def test_file_list_github_cuts_short_is_recorded(self):
+        # Blocker 1: GitHub stops listing at 3,000 files while totalCount says more.
+        files = [dict(path=f'proofs/p{i}.lean', changeType='ADDED') for i in range(130)]
+        first = node(2, 'c' * 40)
+        first['files'] = connection(files[:100], True, 'f100', 150)
+        rest = dict(number=2, headRefOid='c' * 40, state='OPEN', files=connection(files[100:], total=150))
+        self.github = GitHub(listing([first]), {(2, 'f100'): rest})
+        self.assertEqual(self.page(), 'complete')
+        self.assertEqual(self.recorded()[0]['reason'], 'files-incomplete')
 
-    def test_lost_store_reply_keeps_client_on_saved_cursor(self):
-        self.store.fail = True
-        with self.assertRaises(RuntimeError):
-            self.run_page()
-        self.assertIsNone(self.store.state['cursor'])
-        self.assertEqual(self.store.pages, [])
-
-    def test_missing_open_pr_restarts_scan_instead_of_releasing_path(self):
-        state = dict(sweep=3, generation=7)
-        db = Mock(side_effect=[json.dumps(dict(pr=19, head='a' * 40)), ''])
-        read = Mock(return_value={'p19': dict(number=19, state='OPEN', baseRefName='main')})
-        with self.assertRaises(RuntimeError):
-            ingest.missing_prs(self.root, 'fixture/repo', state, set(), read, db)
-        self.assertIn('pr_ingest_restart(7)', db.call_args.args[0])
-
-    def test_only_positive_closure_releases_missing_pr(self):
-        old = dict(pr=19, head='a' * 40)
-        for status in ('CLOSED', 'MERGED'):
-            db = Mock(return_value=json.dumps(old))
-            read = Mock(return_value={'p19': dict(number=19, state=status, baseRefName='main')})
-            self.assertEqual(ingest.missing_prs(self.root, 'fixture/repo', self.store.state, set(), read, db), [old])
-        with self.assertRaises(ValueError):
-            ingest.missing_prs(self.root, 'fixture/repo', self.store.state, set(), Mock(return_value={}), db)
-
-
-class FilePaginationTest(unittest.TestCase):
-    def test_more_than_100_files_is_complete_and_head_pinned(self):
+    def test_more_than_100_files_are_read_in_full_and_head_pinned(self):
         files = [dict(path=f'proofs/p{i}.lean', changeType='ADDED') for i in range(101)]
-        first = pr(files=files[:100])
+        first = node(2, 'c' * 40)
         first['files'] = connection(files[:100], True, 'f100', 101)
-        last = deepcopy(first)
-        last.update(state='OPEN', files=connection(files[100:], total=101))
-        read = Mock(return_value=dict(pullRequest=last))
-        self.assertEqual(ingest.all_files('fixture/repo', first, Path('/tmp'), read), files)
-        self.assertEqual(read.call_args.args[2], dict(number=1, cursor='f100'))
-        last['headRefOid'] = 'c' * 40
-        with self.assertRaises(ValueError):
-            ingest.all_files('fixture/repo', first, Path('/tmp'), read)
+        rest = dict(number=2, headRefOid='c' * 40, state='OPEN', files=connection(files[100:], total=101))
+        self.github = GitHub(listing([first]), {(2, 'f100'): rest})
+        self.page()
+        self.assertEqual(len(self.recorded()[0]['files']), 101)
+        rest['headRefOid'] = 'e' * 40
+        self.page()
+        self.assertEqual(self.recorded()[0]['reason'], 'changed-while-read')
 
-    def test_truncated_duplicate_and_null_file_lists_fail_closed(self):
-        first = pr()
-        invalid = [None, connection([None], total=1), connection([], total=1),
-                   connection(first['files']['nodes'] * 2, total=2)]
-        for value in invalid:
-            first['files'] = value
-            with self.assertRaises(ValueError):
-                ingest.all_files('fixture/repo', first, Path('/tmp'), Mock())
+    def test_invalid_head_and_unfetchable_head_are_recorded(self):
+        # Blocker 1: a deleted PR's ref, or one head of the page that cannot be fetched, is an exclusion.
+        self.github.response = listing([node(1, head=None), node(2, 'c' * 40), node(3, 'd' * 40)])
+        self.fetch.return_value = ({2: 'head-unfetchable'}, set())
+        self.assertEqual(self.page(), 'complete')
+        rows = self.recorded()
+        self.assertEqual((rows[0]['reason'], rows[0]['head']), ('invalid-pr', None))
+        self.assertEqual(rows[1]['files'], [dict(path='proofs/new.lean', reason='head-unfetchable')])
+        self.assertEqual(rows[2]['files'][0]['blob'], 'b' * 40)
+        self.assertEqual(self.fetch.call_args.args[1], [(2, 'c' * 40), (3, 'd' * 40)])
 
-    def test_partial_graphql_errors_are_never_coverage(self):
-        replies = [dict(data=dict(repository=dict(nameWithOwner='fixture/repo')), errors=[dict(type='OTHER')]),
-                   dict(data=dict(repository=dict(nameWithOwner='wrong/repo'))), [], None]
-        with TemporaryDirectory() as directory:
-            for reply in replies:
-                run = subprocess.CompletedProcess([], 0, json.dumps(reply), '')
-                with patch.object(ingest.subprocess, 'run', return_value=run):
-                    with self.assertRaises((ValueError, RuntimeError)):
-                        ingest.graphql('fixture/repo', ingest.QUERY, {}, Path(directory))
+    def test_transient_failures_are_strict_then_lenient(self):
+        # Blocker 1: the first attempts at a cursor fail (counted); from the 3rd, unreadable files are recorded.
+        def broken(*args):
+            raise subprocess.CalledProcessError(128, 'git')
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.page(prepare=broken)
+        self.assertEqual((self.store.pages, self.store.fails), ([], [7]))
+        self.store.state['failures'] = 3
+        self.assertEqual(self.page(prepare=broken), 'complete')
+        self.assertEqual(self.recorded()[0]['files'], [dict(path='proofs/new.lean', reason='check-error')])
+        self.assertTrue(self.fetch.call_args.args[3])   # lenient fetch too
 
-    def test_transport_rate_limits_reuse_intake_backoff(self):
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            run = subprocess.CompletedProcess([], 1, '{}', 'gh: HTTP 429')
-            with patch.object(ingest.subprocess, 'run', return_value=run):
-                with self.assertRaises(RuntimeError):
-                    ingest.graphql('fixture/repo', ingest.QUERY, {}, root)
-            self.assertRegex((root / 'intake-429').read_text(), r'^\d+\n$')
+    def test_lost_store_reply_is_counted_and_retried(self):
+        self.store.lose = True
+        with self.assertRaises(RuntimeError):
+            self.page()
+        self.assertEqual(self.store.fails, [7])
+
+    def test_request_budget_truncates_at_an_edge_cursor(self):
+        # Blocker 12: overflow reads are budgeted; the page ends at the last whole PR.
+        nodes, files = [], {}
+        for n in (1, 2, 3):
+            first = node(n, f'{n:x}' * 40)
+            first['files'] = connection([dict(path=f'proofs/p{n}_{i}.lean', changeType='ADDED') for i in range(100)],
+                                        True, 'f0', 950)
+            nodes.append(first)
+            for k in range(9):
+                more = k < 8
+                files[n, f'f{k}'] = dict(number=n, headRefOid=f'{n:x}' * 40, state='OPEN', files=connection(
+                    [dict(path=f'proofs/p{n}_{100 * (k + 1) + i}.lean', changeType='ADDED')
+                     for i in range(100 if more else 50)], more, f'f{k + 1}' if more else None, 950))
+        self.github = GitHub(listing(nodes, True, 'c3'), files)
+        budget = ingest.Budget(requests=15)
+        self.assertEqual(self.page(budget), 'page')
+        self.assertEqual(len(self.github.calls), 15)
+        page = self.store.pages[0]
+        self.assertEqual(([p['pr'] for p in page['prs']], page['next_cursor'], page['complete']), ([1], 'c1', False))
+        self.assertEqual(len(page['prs'][0]['files']), 950)
+
+    def test_fetch_budget_truncates_before_unresolved_heads(self):
+        self.github.response = listing([node(1), node(2, 'c' * 40)], True, 'c2')
+        self.fetch.return_value = ({}, {2})
+        self.assertEqual(self.page(), 'page')
+        self.assertEqual(([p['pr'] for p in self.recorded()], self.store.pages[0]['next_cursor']), ([1], 'c1'))
+
+    def test_invocation_stops_before_the_budget_runs_out(self):
+        self.github.response = listing([node()], True, 'next')
+        with patch.object(ingest, 'fetch_heads', self.fetch):
+            answers = ingest.run(self.root, 'fixture/repo', 5, self.github, self.store, self.fetch,
+                                 ingest.Budget(requests=12))
+        self.assertEqual(answers, ['page', 'page', 'page', 'budget'])
+
+    def test_rate_limits_and_refusals_feed_the_dispatcher_backoff(self):
+        # Blocker 12: GraphQL and git refusals land in intake-429 / gh-failfast.tsv.
+        run = subprocess.CompletedProcess([], 1, '{}', 'gh: gitmon refuses to schedule us')
+        with patch.object(ingest.subprocess, 'run', return_value=run):
+            with self.assertRaises(RuntimeError):
+                ingest.graphql('fixture/repo', ingest.QUERY, {}, self.root, ingest.Budget())
+        self.assertRegex((self.root / 'intake-429').read_text(), r'^\d+\n$')
+        self.assertRegex((self.root / 'gh-failfast.tsv').read_text(), r'^\d+\n$')
+        run = subprocess.CompletedProcess([], 0, json.dumps(dict(errors=[dict(type='RATE_LIMITED')])), '')
+        with patch.object(ingest.subprocess, 'run', return_value=run):
+            with self.assertRaises(RuntimeError):
+                ingest.graphql('fixture/repo', ingest.QUERY, {}, self.root, ingest.Budget())
+        self.assertEqual(len((self.root / 'intake-429').read_text().split()), 2)
+        with self.assertRaises(ingest.OverBudget):
+            ingest.graphql('fixture/repo', ingest.QUERY, {}, self.root, ingest.Budget(requests=0))
+
+
+class GitTest(unittest.TestCase):
+    """Real repositories: an origin with refs/pull/<n>/head and a base clone of its main."""
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.origin = self.root / 'origin.git'
+        self.sh('git', 'init', '-q', '--bare', '-b', 'main', str(self.origin))
+        work = self.root / 'work'
+        self.sh('git', 'init', '-q', '-b', 'main', str(work))
+        (work / 'tools').mkdir()
+        shutil.copy(ROOT / 'tools/prooflen.py', work / 'tools/prooflen.py')
+        (work / 'proofs').mkdir()
+        (work / 'proofs/existing.lean').write_text('theorem e : True := trivial\n')
+        self.sh('git', '-C', str(work), 'add', '-A')
+        self.sh('git', '-C', str(work), 'commit', '-qm', 'main')
+        self.main = self.sh('git', '-C', str(work), 'rev-parse', 'HEAD')
+        self.sh('git', '-C', str(work), 'push', '-q', str(self.origin), 'main')
+        (work / 'proofs/new.lean').write_text('theorem n : True := trivial\n')
+        os.symlink('existing.lean', work / 'proofs/link.lean')
+        self.sh('git', '-C', str(work), 'add', '-A')
+        self.sh('git', '-C', str(work), 'commit', '-qm', 'pr 1')
+        self.head = self.sh('git', '-C', str(work), 'rev-parse', 'HEAD')
+        self.sh('git', '-C', str(work), 'push', '-q', str(self.origin), 'HEAD:refs/pull/1/head')
+        self.sh('git', 'clone', '-q', '--depth=1', f'file://{self.origin}', str(self.root / 'base'))
+
+    def sh(self, *args):
+        return subprocess.check_output(args, text=True, env=dict(os.environ, **GIT_ENV)).strip()
+
+    def base_snapshot(self):
+        base = self.root / 'base'
+        objects = sorted(str(p.relative_to(base)) for p in (base / '.git/objects').rglob('*') if p.is_file())
+        return (self.sh('git', '-C', str(base), 'for-each-ref'), self.sh('git', '-C', str(base), 'rev-parse', 'HEAD'),
+                (base / '.git/FETCH_HEAD').exists(), (base / '.git/config').read_text(), objects)
+
+    def test_pr_heads_never_enter_base(self):
+        # Blocker 7: no fetch into base, no FETCH_HEAD, no ref or object of a PR there; a concurrent
+        # `reset --hard FETCH_HEAD` in base can never land on a PR head.
+        before = self.base_snapshot()
+        self.assertEqual(ingest.fetch_heads(self.root, [(1, self.head)], ingest.Budget(), False), ({}, set()))
+        self.assertEqual(self.base_snapshot(), before)
+        bare = self.root / 'pr-ingest.git'
+        self.assertEqual(self.sh('git', '-C', str(bare), 'rev-parse', 'refs/ingest/pr/1'), self.head)
+        self.assertFalse((bare / 'FETCH_HEAD').exists())
+        self.assertNotEqual(subprocess.run(['git', '-C', str(self.root / 'base'), 'cat-file', '-e', self.head],
+                                           capture_output=True).returncode, 0)
+        self.assertEqual((bare / 'objects/info/alternates').read_text().strip(),
+                         str((self.root / 'base/.git/objects').resolve()))
+        # a second invocation drops the old refs and does not fetch a head it still has
+        budget = ingest.Budget()
+        self.assertEqual(ingest.fetch_heads(self.root, [(1, self.head)], budget, False), ({}, set()))
+        self.assertEqual(budget.fetches, ingest.FETCHES)
+        self.assertEqual(self.sh('git', '-C', str(bare), 'for-each-ref', 'refs/ingest/'), '')
+
+    def test_one_missing_head_falls_back_per_pr(self):
+        # Blocker 1: one unfetchable head in the page's single fetch no longer fails the page.
+        gone = 'e' * 40
+        unreadable, unresolved = ingest.fetch_heads(self.root, [(1, self.head), (9, gone)], ingest.Budget(), False)
+        self.assertEqual((unreadable, unresolved), ({9: 'head-unfetchable'}, set()))
+        self.assertTrue(ingest.has_commit(self.root / 'pr-ingest.git', self.head))
+
+    def test_transient_fetch_failure_is_strict_then_lenient(self):
+        self.sh('git', '-C', str(self.root / 'base'), 'remote', 'set-url', 'origin', f'file://{self.root}/nowhere')
+        with self.assertRaises(RuntimeError):
+            ingest.fetch_heads(self.root, [(1, self.head)], ingest.Budget(), False)
+        self.assertEqual(ingest.fetch_heads(self.root, [(1, self.head)], ingest.Budget(), True),
+                         ({1: 'head-unfetchable'}, set()))
+
+    def test_fetch_budget_and_refusals(self):
+        refusal = subprocess.CompletedProcess([], 128, '', 'remote: gitmon refuses to schedule us')
+        real = subprocess.run
+
+        def fake(cmd, *args, **kwargs):
+            return refusal if 'fetch' in cmd else real(cmd, *args, **kwargs)
+        with patch.object(ingest.subprocess, 'run', side_effect=fake):
+            unreadable, unresolved = ingest.fetch_heads(self.root, [(1, self.head), (2, 'e' * 40)],
+                                                        ingest.Budget(fetches=2), True)
+        self.assertEqual((unreadable, unresolved), ({1: 'head-unfetchable'}, {2}))
+        self.assertEqual(len((self.root / 'gh-failfast.tsv').read_text().split()), 2)
+
+    def test_fetch_auth_comes_from_base_config_by_environment(self):
+        self.sh('git', '-C', str(self.root / 'base'), 'config', 'http.https://github.com/.extraheader',
+                'AUTHORIZATION: basic c2VjcmV0')
+        real, seen = subprocess.run, []
+
+        def spy(cmd, *args, **kwargs):
+            if 'fetch' in cmd:
+                seen.append((cmd, kwargs['env']))
+            return real(cmd, *args, **kwargs)
+        with patch.object(ingest.subprocess, 'run', side_effect=spy):
+            ingest.fetch_heads(self.root, [(1, self.head)], ingest.Budget(), False)
+        (cmd, env), = seen
+        self.assertNotIn('c2VjcmV0', ' '.join(cmd))
+        self.assertIn('--no-write-fetch-head', cmd)
+        keys = {env[f'GIT_CONFIG_KEY_{i}']: env[f'GIT_CONFIG_VALUE_{i}'] for i in range(int(env['GIT_CONFIG_COUNT']))}
+        self.assertEqual(keys.get('http.https://github.com/.extraheader'), 'AUTHORIZATION: basic c2VjcmV0')
+
+    def test_prepare_records_links_and_missing_paths(self):
+        # Blocker 1: a symlink (or gitlink) at a .lean path, or a listed path missing at the head, is recorded.
+        ingest.fetch_heads(self.root, [(1, self.head)], ingest.Budget(), False)
+        extra = dict(GIT_ALTERNATE_OBJECT_DIRECTORIES=str(self.root / 'pr-ingest.git/objects'))
+        base = self.root / 'base'
+
+        def prepare(path, change='ADDED'):
+            return ingest.prepare_file(base, self.main, self.head, dict(path=path, changeType=change), extra)
+        self.assertEqual(prepare('proofs/link.lean'), dict(path='proofs/link.lean', reason='not-regular-file'))
+        self.assertEqual(prepare('proofs/gone.lean'), dict(path='proofs/gone.lean', reason='missing-at-head'))
+        self.assertEqual(prepare('proofs/new.lean')['mode'], 'new')
+        self.assertEqual(prepare('proofs/existing.lean'), dict(path='proofs/existing.lean', reason='path-on-main'))
+        self.assertNotIn('GIT_ALTERNATE_OBJECT_DIRECTORIES', os.environ)
 
 
 class DedupeTest(unittest.TestCase):
@@ -238,8 +388,6 @@ class DedupeTest(unittest.TestCase):
         self.repo = Path(tmp.name) / 'base'
         self.repo.mkdir()
         self.git('init', '-q')
-        self.git('config', 'user.name', 'Intake fixture')
-        self.git('config', 'user.email', 'intake@example.invalid')
         (self.repo / 'tools').mkdir()
         shutil.copy(ROOT / 'tools/prooflen.py', self.repo / 'tools/prooflen.py')
         self.headers = '-- Credit: Original Author\n-- Source: Original work\n'
@@ -248,7 +396,8 @@ class DedupeTest(unittest.TestCase):
         self.main = self.commit({'proofs/existing.lean': self.old})
 
     def git(self, *args, data=None):
-        return subprocess.check_output(['git', '-C', str(self.repo), *args], input=data, text=True).strip()
+        return subprocess.check_output(['git', '-C', str(self.repo), *args], input=data, text=True,
+                                       env=dict(os.environ, **GIT_ENV)).strip()
 
     def commit(self, contents):
         tree = {}
@@ -258,20 +407,17 @@ class DedupeTest(unittest.TestCase):
             tree.setdefault(directory, []).append(f'100644 blob {blob}\t{name}\n')
         entries = [f"040000 tree {self.git('mktree', data=''.join(items))}\t{directory}\n"
                    for directory, items in tree.items()]
-        root = self.git('mktree', data=''.join(entries))
-        # Creates an isolated fixture object; never git commit or a worktree ref.
-        return self.git('commit-tree', root, data='fixture\n')
+        return self.git('commit-tree', self.git('mktree', data=''.join(entries)), data='fixture\n')
 
     def prepare(self, contents, change='MODIFIED', path='proofs/existing.lean'):
         head = self.commit(contents)
-        return ingest.prepare_file(self.repo, self.main, head, dict(path=path, changeType=change))
+        return ingest.prepare_file(self.repo, self.main, head, dict(path=path, changeType=change), {})
 
     def test_new_file_and_already_on_main(self):
         row = self.prepare({'proofs/new.lean': self.new}, 'ADDED', 'proofs/new.lean')
         self.assertEqual(row['mode'], 'new')
         self.assertNotIn('reason', row)
-        row = self.prepare({'proofs/existing.lean': self.new}, 'ADDED')
-        self.assertEqual(row['reason'], 'path-on-main')
+        self.assertEqual(self.prepare({'proofs/existing.lean': self.new}, 'ADDED')['reason'], 'path-on-main')
 
     def test_prooflen_and_credit_source_rules_match_publisher(self):
         self.assertNotIn('reason', self.prepare({'proofs/existing.lean': self.new}))
@@ -282,48 +428,13 @@ class DedupeTest(unittest.TestCase):
             row = self.prepare({'proofs/existing.lean': self.new.replace(removed, '')})
             self.assertEqual(row['reason'], 'headers-removed')
 
-    def test_unsupported_files_are_recorded_not_queued(self):
+    def test_unsupported_files_are_recorded_without_reads(self):
         for path, change, reason in [('README.md', 'MODIFIED', 'unsupported-path'),
                                      ('statements/a.lean', 'MODIFIED', 'unsupported-change'),
                                      ('proofs/a.lean', 'DELETED', 'unsupported-change'),
                                      ('proofs/a.lean', 'RENAMED', 'unsupported-change')]:
-            row = ingest.prepare_file(self.repo, self.main, 'a' * 40, dict(path=path, changeType=change))
-            self.assertEqual(row['reason'], reason)
-            self.assertNotIn('blob', row)
-
-    def test_listed_head_missing_path_is_not_a_rejection(self):
-        with self.assertRaises(ValueError):
-            self.prepare({'proofs/another.lean': self.new}, 'ADDED', 'proofs/missing.lean')
-
-    def test_existing_local_heads_do_not_fetch(self):
-        with patch.object(ingest.subprocess, 'run', wraps=subprocess.run) as run:
-            ingest.local_heads(self.repo, [pr(head=self.main)])
-        self.assertFalse(any('fetch' in call.args[0] for call in run.call_args_list))
-
-
-class LegacyReaderTest(unittest.TestCase):
-    def test_reservations_are_not_returned_as_checked_lane_offers(self):
-        rows = [dict(lane='batch', intake_pending=True, id=1), dict(lane='batch', id=2)]
-        lanes = []
-        with patch.object(writer_admission, 'store', return_value='\n'.join(map(json.dumps, rows))):
-            self.assertEqual(writer_admission.waiting(lanes), [])
-        self.assertEqual(lanes, [rows[1]])
-
-    def test_publisher_syncs_watermark_before_selection_even_when_budget_paused(self):
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / 'budget_low').touch()
-            publisher = writer_publish.SolePublisher.__new__(writer_publish.SolePublisher)
-            publisher.root, publisher.deadline = root, 1
-            publisher.heartbeat = Mock()
-            publisher.observe, publisher.turn = Mock(), Mock()
-            with patch.object(writer_publish, 'publisher_control', return_value=(100, 999)), \
-                 patch.object(writer_publish, 'current_plan', return_value=None), \
-                 patch.object(ingest, 'sync_mode') as sync:
-                self.assertEqual(publisher.step(), 10)
-                sync.assert_called_once_with(root, db=writer_publish.store, force=True)
-            publisher.observe.assert_not_called()
-            publisher.turn.assert_not_called()
+            row = ingest.prepare_file(self.repo, self.main, 'a' * 40, dict(path=path, changeType=change), {})
+            self.assertEqual(row, dict(path=path, reason=reason))
 
 
 if __name__ == '__main__':
