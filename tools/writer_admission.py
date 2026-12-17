@@ -8,7 +8,12 @@ Migration 035 (supabase/pending-review/035_publisher.sql) adds the publication l
   wait <lane> <ref_key> <head> <timeout_s>
       prints "merged <commit>" ([site], round 12: "merged <seq>=<commit>|<seq>=returned:<reason> ...", one token per
       receipt of the set, when one of them landed; '|' means either form, e.g. "merged 3=<40-hex> 4=returned:path-on-main"),
-      "returned <reason>" or "timeout"
+      "returned <reason>" or "timeout". The store is asked every 2 s on one connection held open; OMA_WAIT_POLL_SECONDS
+      (1-60) asks every that many seconds instead, jittered up to half again (the site gate's workers: 10, so 10-15 s),
+      and OMA_WAIT_ONE_SHOT=1 opens a connection for each ask and closes it (no connection held between asks)
+  admission
+      prints open while the sole publisher's admission is open (035 publisher.admit_until ahead of now: its heartbeat),
+      else closed (the site gate's workers claim nothing without it)
   settle batch <ref_key> <head>
       the whole row at once (claim_credit_lane, acknowledge_credit); prints settled or none. The lanes use settle-items.
   settle-items <lane> <commit> <key> <path>... | settle-items <lane> -
@@ -28,11 +33,12 @@ Migration 035 (supabase/pending-review/035_publisher.sql) adds the publication l
       only about commits that carry the publisher's Published-by line; for those, anything but "store 035" is unknown
   inspect, state, snapshot, restore, preflight, verify-teardown as before.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import random
 import re
 import select
 import subprocess
@@ -502,18 +508,28 @@ MERGED = re.compile(rf'merged {SITE_TOKEN}(?: {SITE_TOKEN}){{0,9999}}')
 MERGED_ONE = re.compile(r'merged [0-9a-f]{40}')
 
 
+def wait_poll():
+    """(seconds between asks, one connection per ask): 2 s on one connection by default; OMA_WAIT_POLL_SECONDS and
+    OMA_WAIT_ONE_SHOT (the site gate's many workers) ask less often, each on a connection of its own."""
+    value = os.environ.get('OMA_WAIT_POLL_SECONDS', '')
+    poll = float(int(value)) if re.fullmatch(r'[0-9]{1,2}', value) and 1 <= int(value) <= 60 else None
+    return poll, os.environ.get('OMA_WAIT_ONE_SHOT') == '1'
+
+
 def wait(lane, ref_key, head, timeout):
-    """Poll the decision on one persistent connection until it is published or returned."""
+    """Poll the decision until it is published or returned: on one persistent connection every 2 s, or (wait_poll)
+    every OMA_WAIT_POLL_SECONDS, jittered, on a short-lived connection each time. A timeout leaves the rows pending."""
     if lane not in LANES or not REF_KEY.fullmatch(ref_key) or not OID.fullmatch(head) or not 0 <= timeout <= 3600:
         raise ValueError('invalid wait')
     deadline = time.monotonic() + timeout
     query = f'SELECT merger_handoff.outcome({literal(lane)}, {literal(ref_key)}, {literal(head)});'
-    with persistent():
+    poll, one_shot = wait_poll()
+    with nullcontext() if one_shot else persistent():
         while True:
             try:
                 answer = store(query)
-            except RuntimeError:
-                answer = ''  # Reconnect on the next poll.
+            except (RuntimeError, subprocess.SubprocessError, OSError):
+                answer = ''  # Reconnect on the next poll (a one-shot ask that timed out too).
             if (MERGED if lane == 'site' else MERGED_ONE).fullmatch(answer) or RETURNED.fullmatch(answer):
                 return answer
             if answer not in ('', 'pending'):
@@ -521,7 +537,17 @@ def wait(lane, ref_key, head, timeout):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return 'timeout'
-            time.sleep(min(2.0, remaining))
+            time.sleep(min(2.0 if poll is None else poll * (1 + random.random() / 2), remaining))
+
+
+def admission():
+    """open while the sole publisher's admission window (035 publisher.admit_until, kept ahead by its heartbeat) is
+    ahead of now; closed otherwise (no publisher row, admission closed or lapsed)."""
+    answer = store('SELECT coalesce((SELECT admit_until > statement_timestamp() FROM merger_handoff.publisher '
+                   'WHERE singleton), false);')
+    if answer not in ('t', 'f'):
+        raise RuntimeError('invalid admission answer')
+    return 'open' if answer == 't' else 'closed'
 
 
 def settle(lane, ref_key, head):
@@ -795,6 +821,9 @@ def main(args):
         print(f'store {version}')
         for commit in sorted(found):
             print(commit, found[commit])
+        return
+    if action == 'admission' and not arguments:
+        print(admission())
         return
     if action == 'wait':
         lane, ref_key, head, timeout = arguments

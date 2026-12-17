@@ -2557,6 +2557,12 @@ lane_proof_rules() {
 # are left); 1: a wave cut (return as cut); 3: .github/publisher-lanes went off between two offers (every row offered so
 # far decided): the caller pushes itself; 4: the staging push declined these files (LANE_REFUSED, LANE_REFUSED_OUT):
 # the caller splits them as a refused push
+# (what the push loop does next once the lanes' switch went off: a lane pushes itself; under SITE_PUBLISHER_ONLY=1, the
+# site gate, nothing is pushed and the files keep their place, land_accepted)
+lane_off_next() {
+  if [[ ${SITE_PUBLISHER_ONLY:-0} == 1 ]]; then echo "SITE_PUBLISHER_ONLY=1 (the site gate): this landing does not push to main, the files keep their place"
+  else echo "this landing pushes itself"; fi
+}
 lane_land_site() {
   local tries=0 max=${SITE_LANE_OFFERS:-3} res key at i o req c t again=0 rq rans held stage w sc perr pr=0 plo rules
   LANES_USED=1
@@ -2569,7 +2575,7 @@ lane_land_site() {
     LIVE=$("${G[@]}" rev-parse refs/batch/main)
     plo=0; publisher_lanes_on "$LIVE" || plo=$?
     if (( plo == 2 )); then lane_stopped "the lanes' switch on main could not be read"; return; fi
-    if (( plo )); then log "the lanes' switch went off: this landing pushes itself"; return 3; fi
+    if (( plo )); then log "the lanes' switch went off: $(lane_off_next)"; return 3; fi
   fi
   while (( tries < 10#$max )); do
     if (( tries > 0 || again )); then
@@ -2580,7 +2586,7 @@ lane_land_site() {
       plo=0; publisher_lanes_on "$LIVE" || plo=$?
       # (round 10: unreadable in a job started under use: nothing pushed on it; the files keep their place)
       if (( plo == 2 )); then lane_stopped "the lanes' switch on main could not be read"; return; fi
-      if (( plo )); then log "the lanes' switch went off: this landing pushes itself"; return 3; fi
+      if (( plo )); then log "the lanes' switch went off: $(lane_off_next)"; return 3; fi
     fi
     (( again )) || tries=$(( tries + 1 )); again=0
     lane_rescan "$LIVE"

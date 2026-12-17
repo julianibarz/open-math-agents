@@ -10,6 +10,10 @@
 #          publisher's switch off: no claim, the worker idles then stops ("publisher"); both on: claims back to back,
 #          each with SITE_PUBLISHER_ONLY=1, their deadline the worker's end; the gate turned off on main between two
 #          claims stops the worker before the next.
+#   G10-G14 (review round 2): the publisher's switch off or its admission closed frees the runner (no idling); empty
+#          claims back off (3 in a row, exponential, jittered); the open batches' map handed from claim to claim for a
+#          bounded window; the decision waited for every 10-15 s on a connection of its own (tools/writer_admission.py);
+#          the "switch went off" log under SITE_PUBLISHER_ONLY says nothing is pushed.
 #   G8-G9: the workflows: batch-pr.yml's gate job (only for lane=gate; the batch job and the split's claim never for it;
 #          the loop's shard 0 starts it while SITE_GATE_WORKERS > 0), site-gate.yml's plan (its switches, run with stubs)
 #          and its workers (GitHub-hosted, stock Lean: no checking server, no OMA_NO_LOCAL_CHECKS or SITE_NO_LOCAL_LEAN,
@@ -107,12 +111,26 @@ cat > "$fx/stub.sh" <<EOF
 #!/usr/bin/env bash
 n=\$(( \$(cat "$fx/calls" 2>/dev/null || echo 0) + 1 )); echo "\$n" > "$fx/calls"
 printf '%s %s\n' "\${SITE_PUBLISHER_ONLY:-none}" "\${SITE_DEADLINE:-none}" >> "$fx/given"
+printf '%s|%s|%s|%s|%s|%s|%s\n' "\$(date +%s)" "\${BATCH_OPEN_PATHS:-}" "\${BATCH_OPEN_PATHS_AT:-}" "\${SITE_MAP_REUSE_SECONDS:-}" "\${SITE_LANE_WAIT:-}" "\${OMA_WAIT_POLL_SECONDS:-}" "\${OMA_WAIT_ONE_SHOT:-}" >> "$fx/given-env"
 [[ ! -e $fx/off-after ]] || { d=\$(mktemp -d); git clone -q "file://$fx/origin.git" "\$d/c"; git -C "\$d/c" rm -q .github/site-gate; git -C "\$d/c" commit -qm off; git -C "\$d/c" push -q origin main; rm -rf "\$d" "$fx/off-after"; }
+# (G12: the map a claim builds, from the list it was handed; "partial" in $fx/map-mode: a partial one)
+if [[ -e $fx/map-mode ]]; then
+  mkdir -p "\$BC"; cp -f "\${SITE_OPEN_QUEUE:-/dev/null}" "\$BC/open-queue"
+  printf 'statements/x.lean\t7\tbob\t2026-11-01T00:00:00Z\n' > "\$BC/open-paths"; : > "\$BC/open-paths.missing"; : > "\$BC/open-paths.nohead"
+  [[ \$(cat "$fx/map-mode") != partial ]] || : > "\$BC/open-paths.partial"
+fi
+# (G11: scripted outcomes, one line a claim: 6 nothing reached a check; empty the queue empty; else checked)
+o=\$(sed -n "\${n}p" "$fx/script" 2>/dev/null)
+case \$o in
+  6) echo "00:00:00 claim c1\$n: 0 files, 0 landed" >&2; exit 6 ;;
+  empty) echo "00:00:00 the site's queue is empty" >&2; exit 0 ;;
+esac
 echo "00:00:00 claim c1\$n: 4 files, 2 landed" >&2
 exit 0
 EOF
-wsetup() { setup; cp "$fx/stub.sh" "$fx/repo/tools/site_batch.sh"; echo '{"queued": 12000}' > "$MOCK_SITE/counts.json"; }
-worker() { rm -f "$fx/calls" "$fx/given" "$fx/why"; RC=0
+wsetup() { setup; cp "$fx/stub.sh" "$fx/repo/tools/site_batch.sh"; echo '{"queued": 12000}' > "$MOCK_SITE/counts.json"
+  rm -rf "$fx/script" "$fx/map-mode" "$PUB"; mkdir -p "$PUB"; }
+worker() { rm -f "$fx/calls" "$fx/given" "$fx/given-env" "$fx/why"; RC=0
   WS="$fx/ws" BC="$fx/bc" SITE_LANE_GATE=1 SITE_LANE_IDLE_SECONDS=1 SITE_LANE_ERROR_SECONDS=0 SITE_LANE_END_FILE="$fx/why" "$@" \
     bash "$fx/repo/tools/site_lane.sh" > "$fx/out" 2> "$fx/err" || RC=$?; }
 calls() { cat "$fx/calls" 2>/dev/null || echo 0; }
@@ -125,17 +143,30 @@ for mode in none "off 4102444800" "use 1000" "use soon"; do
   (( RC == 0 && $(calls) == 0 )) && [[ $(why) == off ]] || fail "G3 $mode: rc $RC, $(calls) claims, why $(why): $(tail -2 "$fx/err")"
   grep -q 'gate: .github/site-gate on main (.*) is not "use <expiry>": the worker stops' "$fx/err" || fail "G3 $mode: no log line: $(tail -2 "$fx/err")"
 done
-# G4. The publisher's switch off (absent, off, expired): no claim; looked at again, then the worker stops ("publisher")
+# G4 (G10). The publisher's switch off (absent, off, expired): no claim, and the worker stops AT ONCE ("publisher"): it
+# never holds its hosted runner waiting for a publisher that cannot land (review round 2: runner starvation), even with
+# SITE_LANE_IDLE_EXIT_MINUTES 30
 for mode in none "off 4102444800" "use 1000"; do
   wsetup; switch site-gate "$ON"; switch publisher-lanes "$mode"
-  worker env SITE_LANE_SECONDS=20 SITE_LANE_IDLE_EXIT_MINUTES=0
-  (( RC == 0 && $(calls) == 0 )) && [[ $(why) == publisher ]] || fail "G4 $mode: rc $RC, $(calls) claims, why $(why): $(tail -2 "$fx/err")"
-  grep -q 'has not been "use <expiry>" for 0 minutes: the worker stops (it lands only through the publisher)' "$fx/err" || fail "G4 $mode: no log line: $(tail -2 "$fx/err")"
+  t0=$(date +%s); worker env SITE_LANE_SECONDS=20 SITE_LANE_IDLE_EXIT_MINUTES=30
+  (( RC == 0 && $(calls) == 0 && $(date +%s) - t0 < 10 )) && [[ $(why) == publisher ]] || fail "G4 $mode: rc $RC, $(calls) claims, why $(why), $(( $(date +%s) - t0 ))s: $(tail -2 "$fx/err")"
+  grep -q 'is not "use <expiry>": the worker stops (it lands only through the publisher, never pushing to main itself, and frees its runner)' "$fx/err" || fail "G4 $mode: no log line: $(tail -2 "$fx/err")"
 done
-wsetup; switch site-gate "$ON"
-worker env SITE_LANE_SECONDS=3 SITE_LANE_IDLE_EXIT_MINUTES=30
-(( $(calls) == 0 )) && grep -q 'is not "use <expiry>": no claim (the gate lands only through the publisher, never pushing to main itself); looking again in 1s' "$fx/err" &&
-  [[ $(why) == time ]] || fail "G4 idle: $(calls) claims, why $(why): $(tail -2 "$fx/err")"
+# G10. The publisher's admission (its heartbeat, 035 admit_until): closed, unreadable (the store down) or no decision
+# store at all: no claim, and the worker stops after SITE_GATE_PUBLISHER_GRACE_SECONDS; open again within it: claims
+for mode in closed down nostore; do
+  wsetup; switch site-gate "$ON"; switch publisher-lanes "$ON"
+  case $mode in closed) echo closed > "$PUB/admission" ;; down) : > "$PUB/store_down" ;; esac
+  t0=$(date +%s)
+  if [[ $mode == nostore ]]; then worker env -u PUBLISHER_CLI -u OMA_WRITER_PG_URL SITE_LANE_SECONDS=30 SITE_LANE_ERROR_SECONDS=1 SITE_GATE_PUBLISHER_GRACE_SECONDS=2
+  else worker env SITE_LANE_SECONDS=30 SITE_LANE_ERROR_SECONDS=1 SITE_GATE_PUBLISHER_GRACE_SECONDS=2; fi
+  el=$(( $(date +%s) - t0 ))
+  (( RC == 0 && $(calls) == 0 && el >= 2 && el < 15 )) && [[ $(why) == publisher ]] || fail "G10 $mode: rc $RC, $(calls) claims, why $(why), ${el}s: $(tail -2 "$fx/err")"
+  grep -q "gate: the publisher's admission is .*: the worker stops (it lands only through the publisher, and frees its runner)" "$fx/err" || fail "G10 $mode: no log line: $(tail -2 "$fx/err")"
+done
+wsetup; switch site-gate "$ON"; switch publisher-lanes "$ON"; echo open > "$PUB/admission"
+worker env SITE_LANE_SECONDS=3
+(( $(calls) >= 1 )) && [[ -s $PUB/admission.log ]] || fail "G10 open: $(calls) claims, admission asked $(wc -l < "$PUB/admission.log" 2>/dev/null) times"
 # G5. Both on: claims back to back, each with SITE_PUBLISHER_ONLY=1 and the worker's end plus SITE_DEADLINE_AFTER_LOOP
 wsetup; switch site-gate "$ON"; switch publisher-lanes "$ON"
 t0=$(date +%s)
@@ -161,6 +192,82 @@ wsetup; switch publisher-lanes "use 4102444802"; switch site-gate "use 410244480
 worker env SITE_LANE_SECONDS=2
 (( $(calls) == 0 )) || fail "G7b: $(calls) claims: $(tail -3 "$fx/err")"
 
+# G11. Empty claims back off: 3 claims in a row with nothing to check (exit 6), then a jittered backoff (not 20 claims
+# back to back); a claim that found the queue empty backs off too, the backoff doubling (jittered: half to whole) up to
+# its cap, and reset by a claim that checked something
+wsetup; switch site-gate "$ON"; switch publisher-lanes "$ON"; printf '6\n6\n6\n6\n6\n6\n6\n6\n' > "$fx/script"
+worker env SITE_LANE_SECONDS=4 SITE_GATE_BACKOFF_SECONDS=30
+(( $(calls) == 3 )) && grep -q 'gate: 3 claims in a row with nothing to check: backing off [0-9]*s (backoff 1 in a row)' "$fx/err" ||
+  fail "G11 empty: $(calls) claims: $(grep -m2 'nothing to check' "$fx/err")"
+wsetup; switch site-gate "$ON"; switch publisher-lanes "$ON"; printf 'empty\nempty\nempty\nempty\nok\nempty\n' > "$fx/script"
+worker env SITE_LANE_SECONDS=22 SITE_GATE_BACKOFF_SECONDS=2 SITE_GATE_BACKOFF_MAX_SECONDS=4
+mapfile -t bo < <(grep -o 'nothing to claim now: backing off [0-9]*s (backoff [0-9]* in a row)' "$fx/err" | awk '{ sub(/s$/, "", $7); print $7, $9 }')
+want=("1 1" "2 2" "4 3" "4 4" "2 1")   # (the cap of each backoff: 2, 4, 4 (the cap), 4; then reset by the claim that checked)
+(( ${#bo[@]} >= 5 )) || fail "G11 backoff: ${#bo[@]} backoffs: ${bo[*]}"
+for k in 0 1 2 3 4; do
+  read -r s c <<< "${bo[$k]:-0 0}"; read -r _ wc <<< "${want[$k]}"
+  case $k in 0) lo=1 hi=2 ;; 1) lo=2 hi=4 ;; 2|3) lo=2 hi=4 ;; 4) lo=1 hi=2 ;; esac
+  (( s >= lo && s <= hi && c == wc )) || fail "G11 backoff $k: ${s}s (backoff $c), want $lo-${hi}s (backoff $wc): ${bo[*]}"
+done
+# G12. The open batches' map handed from claim to claim: whole, built from the list handed to the claim, within
+# SITE_GATE_MAP_REUSE_SECONDS (600 by default; its time the claim's start); a partial one never; 0: never
+wsetup; switch site-gate "$ON"; switch publisher-lanes "$ON"; echo whole > "$fx/map-mode"
+worker env SITE_LANE_SECONDS=3
+IFS='|' read -r c1 p1 a1 r1 _ < <(sed -n 1p "$fx/given-env"); IFS='|' read -r c2 p2 a2 r2 _ < <(sed -n 2p "$fx/given-env")
+[[ -z $p1 && $p2 == "$fx/bc.map" && $a2 =~ ^[0-9]+$ && $r2 == 600 ]] && (( a2 <= c1 + 1 && a2 >= c1 - 5 )) && cmp -s "$fx/bc.map" "$fx/bc.site/open-paths" ||
+  fail "G12 whole: first [$p1] second [$p2 $a2 $r2] (claim 1 at $c1)"
+wsetup; switch site-gate "$ON"; switch publisher-lanes "$ON"; echo partial > "$fx/map-mode"
+worker env SITE_LANE_SECONDS=3
+(( $(calls) >= 2 )) && ! cut -d'|' -f2 "$fx/given-env" | grep -q . || fail "G12 partial: a partial map handed on: $(cat "$fx/given-env")"
+wsetup; switch site-gate "$ON"; switch publisher-lanes "$ON"; echo whole > "$fx/map-mode"
+worker env SITE_LANE_SECONDS=3 SITE_GATE_MAP_REUSE_SECONDS=0
+(( $(calls) >= 2 )) && ! cut -d'|' -f2,4 "$fx/given-env" | grep -q '[^|]' || fail "G12 off: $(cat "$fx/given-env")"
+# (the real claim takes it: tools/site_batch.sh reuse_open_paths with the list from the lane and the map within the window)
+grep -q 'max=${SITE_MAP_REUSE_SECONDS:-0} m=${BATCH_OPEN_PATHS:-} at=${BATCH_OPEN_PATHS_AT:-0}' "$here/tools/site_batch.sh" || fail "G12: reuse_open_paths changed"
+# G13. The decision waited for (tools/writer_admission.py wait): the gate's workers (OMA_WAIT_POLL_SECONDS,
+# OMA_WAIT_ONE_SHOT=1, SITE_LANE_WAIT at most 600) ask every 10-15 s, each on a connection of its own; default: every 2 s
+# on one connection, as before. admission: open / closed from the store.
+wsetup; switch site-gate "$ON"; switch publisher-lanes "$ON"
+worker env SITE_LANE_SECONDS=2 SITE_LANE_WAIT=1200
+IFS='|' read -r _ _ _ _ lw pl os < <(sed -n 1p "$fx/given-env")
+[[ $lw == 600 && $pl == 10 && $os == 1 ]] || fail "G13 the claim's wait: SITE_LANE_WAIT $lw, poll $pl, one shot $os"
+mkdir -p "$fx/pg"
+cat > "$fx/pg/psql" <<'EOF'
+#!/usr/bin/env bash
+d=$(dirname "$0"); echo start >> "$d/log"
+while IFS= read -r l; do
+  case $l in
+    '\echo '*) printf '%s\n' "${l#'\echo '}" ;;
+    *outcome*) echo "ask $(date +%s.%N)" >> "$d/log"; echo pending ;;
+    *admit_until*) cat "$d/adm" ;;
+  esac
+done
+EOF
+chmod +x "$fx/pg/psql"
+wa() { rm -f "$fx/pg/log"; ( cd "$fx" && env -u OMA_WRITER_PG_URL PATH="$fx/pg:$PATH" "$@" python3 -I "$here/tools/writer_admission.py" wait site c1 "$(printf '%040d' 0)" 7 ); }
+out=$(wa OMA_WAIT_POLL_SECONDS=3 OMA_WAIT_ONE_SHOT=1)
+starts=$(grep -c start "$fx/pg/log"); asks=$(grep -c ask "$fx/pg/log")
+# (the smallest gap between asks, but the last: a last ask at the wait's end comes whatever the poll, as before)
+gaps=$(awk '/^ask/ { t[++n] = $2 } END { for (i = 2; i < n; i++) { g = t[i] - t[i - 1]; if (m == "" || g < m) m = g }; print m + 0 }' "$fx/pg/log")
+[[ $out == timeout ]] && (( asks >= 3 && asks <= 4 && starts == asks )) && awk -v g="$gaps" 'BEGIN { exit !(g >= 2.9) }' ||
+  fail "G13 gate wait: $out, $asks asks, $starts connections, smallest gap $gaps: $(tr '\n' ' ' < "$fx/pg/log")"
+out=$(wa)
+starts=$(grep -c start "$fx/pg/log"); asks=$(grep -c ask "$fx/pg/log")
+[[ $out == timeout ]] && (( starts == 1 && asks >= 3 )) || fail "G13 default wait: $out, $asks asks, $starts connections"
+echo t > "$fx/pg/adm"; out=$(cd "$fx" && env -u OMA_WRITER_PG_URL PATH="$fx/pg:$PATH" python3 -I "$here/tools/writer_admission.py" admission)
+echo f > "$fx/pg/adm"; out2=$(cd "$fx" && env -u OMA_WRITER_PG_URL PATH="$fx/pg:$PATH" python3 -I "$here/tools/writer_admission.py" admission)
+[[ $out == open && $out2 == closed ]] || fail "G13 admission: $out / $out2"
+# G14. The lanes' switch turned off while a gate claim's offer waits (SITE_PUBLISHER_ONLY=1): the log says nothing is
+# pushed (not "this landing pushes itself"), and nothing is
+setup; switch publisher-lanes "$ON"; echo "$ON" > "$fx/repo/.github/publisher-lanes"; rm -rf "$PUB"; mkdir -p "$PUB"
+echo "switchoff returned path-on-main" > "$PUB/answers"
+echo "1 statements/n1.lean alice n1-statement" | claim
+SITE_PUBLISHER_ONLY=1 run || fail "G14: $(tail -5 "$fx/err")"
+grep -q "the lanes' switch went off: SITE_PUBLISHER_ONLY=1 (the site gate): this landing does not push to main, the files keep their place" "$fx/err" &&
+  ! grep -q 'this landing pushes itself' "$fx/err" || fail "G14: the log: $(grep -m3 "switch went off\|pushes itself\|offer" "$fx/err")"
+[[ $(git --git-dir="$fx/origin.git" log -1 --format=%B main | head -1) == "lanes off (#98)" ]] && ! git --git-dir="$fx/origin.git" cat-file -e main:statements/n1.lean 2>/dev/null ||
+  fail "G14: main: $(git --git-dir="$fx/origin.git" log -1 --format=%s main)"
+
 # G8. The workflows, as parsed: batch-pr.yml's gate job, the batch job and the split's claim not for lane=gate, the
 # loop's shard 0 starting it; site-gate.yml's jobs and its workers' environment.
 mkdir -p "$fx/wf"
@@ -169,16 +276,33 @@ import json, re, sys, yaml
 w = yaml.safe_load(open(sys.argv[1])); J = w["jobs"]
 def ev(expr, lane, var):
     e = expr.strip(); assert e.startswith("${{") and e.endswith("}}"), e
-    py = e[3:-2].strip().replace("&&", " and ").replace("||", " or ").replace("!(", " not (")
+    py = re.sub(r"!(?!=)", " not ", e[3:-2].strip().replace("&&", " and ").replace("||", " or "))
     py = py.replace("inputs.lane", "I").replace("vars.RENTED_RUNNER_LABEL", "V").replace("vars.SITE_LANE_SPLIT", "S")
-    return eval(py, {"I": lane, "V": var.get("V", ""), "S": var.get("S", "")})
+    for k, v in (("inputs.pr", "P"), ("inputs.dry_run", "D"), ("inputs.credit_only", "C"), ("inputs.site_release", "R")):
+        py = py.replace(k, v)
+    o = var.get("other", "")
+    return eval(py, {"I": lane, "V": var.get("V", ""), "S": var.get("S", ""), "P": o == "pr" and "12", "D": o == "dry_run",
+                     "C": o == "credit_only", "R": o == "site_release" and "5"})
 on = {"S": "1", "V": "lts-rented"}
 for lane in ("", "site-0", "gate"):
-    for var in ({}, on):
-        b, c, g = bool(ev(J["batch"]["if"], lane, var)), bool(ev(J["site_claim"]["if"], lane, var)), bool(ev(J["gate"]["if"], lane, var))
-        assert g is (lane == "gate"), (lane, var)
-        assert not (lane == "gate" and (b or c)), ("lane=gate runs the gate alone", var)
-        assert b is (lane != "gate" and not (lane and var)), (lane, var, b)
+    for split in ({}, on):
+        for other in ("", "pr", "dry_run", "credit_only", "site_release"):
+            var = dict(split, other=other)
+            b, c, g = bool(ev(J["batch"]["if"], lane, var)), bool(ev(J["site_claim"]["if"], lane, var)), bool(ev(J["gate"]["if"], lane, var))
+            # (review round 2: the gate's workers never for a run with pr, dry_run, credit_only or site_release: the
+            # batch job runs then, and its input check refuses the run before anything is claimed)
+            assert g is (lane == "gate" and not other), (lane, var, g)
+            assert not (lane == "gate" and c), ("lane=gate never runs the split's claim", var)
+            if lane == "gate":
+                assert b is (bool(other) and not split), (lane, var, b)
+            elif not other:
+                assert b is (not (lane and split)), (lane, var, b)
+ask = [x for x in J["batch"]["steps"] if x.get("name") == "The site lane asked for"][0]
+assert ask["if"] == "${{ inputs.lane }}", ask
+open(f"{sys.argv[3]}/ask.sh", "w").write(ask["run"])
+names_b = [x.get("name") for x in J["batch"]["steps"]]
+# (nothing before the input check claims, offers or checks out: only the runner guards)
+assert names_b.index("The site lane asked for") <= 3 and all("uses" not in x for x in J["batch"]["steps"][:names_b.index("The site lane asked for")]), names_b[:5]
 g = J["gate"]
 assert g["uses"] == "./.github/workflows/site-gate.yml" and g["secrets"] == {"OMA_WRITER_PG_URL": "${{ secrets.OMA_WRITER_PG_URL }}"}, g
 assert g["permissions"] == {"contents": "write", "pull-requests": "read", "id-token": "write", "actions": "write"}, g["permissions"]
@@ -191,6 +315,10 @@ for j in S.values():
     assert j["runs-on"] == "ubuntu-latest", j
 wk = S["worker"]
 assert wk["if"] == "${{ needs.plan.outputs.on == '1' }}" and wk["strategy"]["matrix"]["worker"] == "${{ fromJSON(needs.plan.outputs.workers) }}", wk
+# (review round 2: the runner cap, as the matrix's max-parallel too)
+assert wk["strategy"]["max-parallel"] == "${{ fromJSON(needs.plan.outputs.max) }}" and S["plan"]["outputs"]["max"] == "${{ steps.plan.outputs.max }}", wk["strategy"]
+pe = S["plan"]["steps"][1]["env"]
+assert pe["MAX"] == "${{ vars.SITE_GATE_MAX || '20' }}" and pe["RUNNERS"] == "${{ vars.SITE_GATE_RUNNER_LIMIT || '' }}" and pe["RESERVE"] == "${{ vars.SITE_GATE_RESERVE || '21' }}", pe
 assert wk["strategy"]["fail-fast"] is False and wk["timeout-minutes"] <= 360, wk
 env = wk["env"]; assert env["CHECK_MEM"] == "6G" and env["LANES"] == "${{ vars.SITE_GATE_LANES || '2' }}", env
 steps = {x.get("name") or x.get("uses"): x for x in wk["steps"]}
@@ -202,6 +330,14 @@ assert "LEANFAST" not in txt and not re.search(r'"(OMA_NO_LOCAL_CHECKS|SITE_NO_L
 # (the decision store reachable, as every landing step of batch-pr.yml: tests/test_publisher_lanes.sh)
 assert "OMA_WRITER_PG_URL" in ce and "OMA_WRITER_PG_CA_PEM" in ce and "OMA_WRITER_PG_CA_FILE" in claims["run"], ce
 assert "SITE_LANE_GATE=1" in claims["run"] and "bash tools/site_lane.sh" in claims["run"] and "SITE_DEADLINE_AFTER_LOOP=$after" in claims["run"], claims["run"]
+# (the queue's floor from its variable, never a constant in the run)
+assert ce["SITE_LANE_MIN_QUEUED"] == "${{ vars.SITE_GATE_MIN_QUEUED || '1' }}" and "SITE_LANE_MIN_QUEUED=" not in claims["run"], claims["run"]
+assert claims["timeout-minutes"] == 335 and ce["GATE_MINUTES"] == "${{ vars.SITE_GATE_MINUTES || '320' }}", claims
+clamp = [l for l in claims["run"].splitlines() if "GATE_MINUTES =~" in l]
+assert len(clamp) == 1, clamp
+open(f"{sys.argv[3]}/clamp.sh", "w").write(clamp[0] + '\necho "$GATE_MINUTES"\n')
+open(f"{sys.argv[3]}/stagger.sh", "w").write(steps["Stagger"]["run"])
+assert steps["Stagger"]["env"]["N"] == "${{ strategy.job-total }}", steps["Stagger"]
 # setup once: the Lean tree from main's cache (fail on a miss), the clone of main, the open-batch map restored (never saved)
 uses = [x.get("uses", "") for x in wk["steps"]]
 assert not any("cache/save" in u for u in uses), uses
@@ -220,12 +356,44 @@ PY
 plan() {   # <gate line|none> <lanes line|none> then NAME=value...: the plan's outputs in $fx/po
   local g=$1 l=$2; shift 2; rm -rf "$fx/pw"; mkdir -p "$fx/pw/.github"; : > "$fx/po"
   [[ $g == none ]] || echo "$g" > "$fx/pw/.github/site-gate"; [[ $l == none ]] || echo "$l" > "$fx/pw/.github/publisher-lanes"
-  RC=0; ( cd "$fx/pw" && env -u OMA_NO_LOCAL_CHECKS GITHUB_OUTPUT="$fx/po" SITE="$OMA_SITE" WORKERS=3 NOLOCAL_VAR= MIN_QUEUED=1 "$@" bash -e "$fx/wf/plan.sh" ) > "$fx/out" 2>&1 || RC=$?
+  RC=0; ( cd "$fx/pw" && env -u OMA_NO_LOCAL_CHECKS GITHUB_OUTPUT="$fx/po" SITE="$OMA_SITE" WORKERS=3 NOLOCAL_VAR= MIN_QUEUED=1 MAX=20 RUNNERS=60 RESERVE=21 "$@" bash -e "$fx/wf/plan.sh" ) > "$fx/out" 2>&1 || RC=$?
 }
 po() { sed -n "s/^$1=//p" "$fx/po"; }
 echo '{"queued": 12000}' > "$MOCK_SITE/counts.json"
 plan "$ON" "$ON"; [[ $RC == 0 && $(po on) == 1 && $(po workers) == "[0,1,2]" && $(po t0) =~ ^[0-9]+$ ]] || fail "G9 on: rc $RC $(cat "$fx/po") $(cat "$fx/out")"
-plan "$ON" "$ON" WORKERS=900; [[ $(po workers) == "$(jq -nc '[range(256)]')" ]] || fail "G9 cap: $(po workers | cut -c1-40)"
+# (review round 2: the runner cap: min(SITE_GATE_WORKERS, SITE_GATE_MAX 20, SITE_GATE_RUNNER_LIMIT - SITE_GATE_RESERVE (21
+# at least)), 256 at most, the matrix's max-parallel too; no runner limit set, or no room left: no worker)
+for c in "900 20 60 21 20" "900 100 60 21 39" "900 100 60 5 39" "900 100 60 30 30" "7 100 60 21 7" "900 300 1000 21 256" "900 x 1000 21 20"; do
+  read -r wn mx rn rs want <<< "$c"
+  plan "$ON" "$ON" WORKERS="$wn" MAX="$mx" RUNNERS="$rn" RESERVE="$rs"
+  [[ $(po on) == 1 && $(po workers) == "$(jq -nc --argjson n "$want" '[range($n)]')" && $(po max | tail -1) == "$want" ]] || fail "G9 cap ($c): on $(po on), max $(po max | tail -1), $(po workers | cut -c1-40)"
+done
+plan "$ON" "$ON" WORKERS=900 RUNNERS=; [[ $(po on) == 0 && $(po max | tail -1) == 1 ]] && grep -q 'SITE_GATE_RUNNER_LIMIT .* is not set' "$fx/out" || fail "G9 no runner limit: $(cat "$fx/po") $(cat "$fx/out")"
+plan "$ON" "$ON" WORKERS=900 RUNNERS=20; [[ $(po on) == 0 ]] && grep -q 'no runner to spare' "$fx/out" || fail "G9 no room: $(cat "$fx/out")"
+plan "$ON" "$ON" WORKERS=900 RUNNERS=abc; [[ $(po on) == 0 ]] || fail "G9 RUNNERS=abc"
+# (the claims' end: at most 325 minutes, 10 under the Claims step's 335-minute timeout)
+for gm in 340 330 326 325 300 abc; do
+  got=$(GATE_MINUTES=$gm bash "$fx/wf/clamp.sh")
+  case $gm in 325|300) want=$gm ;; *) want=320 ;; esac
+  [[ $got == "$want" ]] || fail "G9 GATE_MINUTES=$gm: $got (want $want)"
+done
+# (the stagger spread over N: S x i while that spans 600 s at most, else i x 600 / N: never many workers at the cap)
+mkdir -p "$fx/sl"; printf '#!/usr/bin/env bash\necho "$1" >> "%s/sl/d"\n' "$fx" > "$fx/sl/sleep"; chmod +x "$fx/sl/sleep"
+st() { rm -f "$fx/sl/d"; PATH="$fx/sl:$PATH" W=$1 N=$2 S=$3 bash -e "$fx/wf/stagger.sh" > /dev/null 2>&1; cat "$fx/sl/d" 2>/dev/null; }
+for c in "3 4 15 45" "0 100 15 0" "40 100 15 240" "60 100 15 360" "99 100 15 594" "39 40 15 585" "255 256 15 597"; do
+  read -r w n sv want <<< "$c"; got=$(st "$w" "$n" "$sv")
+  [[ $got == "$want" ]] || fail "G9 stagger worker $w of $n (S $sv): ${got:-none}s, want ${want}s"
+done
+# (batch-pr.yml's input check: a lane with pr, dry_run, credit_only or site_release is refused, the gate's too)
+for c in "gate 1" "site-0 1" "gate -" "site-0 -"; do
+  read -r ln ot <<< "$c"; [[ $ot == - ]] && ot=""
+  RC=0; LANE=$ln OTHER=$ot SITE_LANES="site-0 site-1" bash -e "$fx/wf/ask.sh" > "$fx/out" 2>&1 || RC=$?
+  case "$ln $ot" in
+    "site-0 ") (( RC == 0 )) || fail "G9 input check $c: $RC" ;;
+    *" 1") (( RC == 1 )) && grep -q 'a lane runs alone' "$fx/out" || fail "G9 input check $c: rc $RC $(cat "$fx/out")" ;;
+    *) (( RC == 1 )) || fail "G9 input check $c: rc $RC" ;;
+  esac
+done
 for c in "none|$ON" "$ON|none" "off 4102444800|$ON" "use 1000|$ON" "$ON|use 1000" "$ON|off 4102444800"; do
   plan "${c%%|*}" "${c#*|}"; [[ $RC == 0 && $(po on) == 0 && $(po workers) == "[]" ]] || fail "G9 off ($c): $(cat "$fx/po")"
 done

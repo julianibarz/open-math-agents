@@ -668,13 +668,17 @@ w = yaml.safe_load(open(sys.argv[1])); J = w["jobs"]
 R = yaml.safe_load(open(sys.argv[3])); RT = open(sys.argv[3]).read()
 def ev(expr, inputs, vars, needs=None):
     e = expr.strip(); assert e.startswith("${{") and e.endswith("}}"), e
-    py = e[3:-2].strip().replace("&&", " and ").replace("||", " or ").replace("!(", " not (")
+    py = re.sub(r"!(?!=)", " not ", e[3:-2].strip().replace("&&", " and ").replace("||", " or "))
     names = set(re.findall(r"[A-Za-z_][A-Za-z_.]*", re.sub(r"'[^']*'", "", py)))
-    assert names <= {"and", "or", "not", "inputs.lane", "vars.RENTED_RUNNER_LABEL", "vars.SITE_LANE_SPLIT", "fromJSON", "format", "toJSON"}, names
+    OTHER = {"inputs.pr": "P", "inputs.dry_run": "D", "inputs.credit_only": "C", "inputs.site_release": "R"}
+    assert names <= {"and", "or", "not", "inputs.lane", "vars.RENTED_RUNNER_LABEL", "vars.SITE_LANE_SPLIT", "fromJSON", "format", "toJSON"} | set(OTHER), names
     py = py.replace("inputs.lane", "I").replace("vars.RENTED_RUNNER_LABEL", "V").replace("vars.SITE_LANE_SPLIT", "S")
+    for k, v in OTHER.items():
+        py = py.replace(k, v)
     fmt = lambda f, *a: re.sub(r"\{(\d+)\}", lambda m: str(a[int(m.group(1))]), f)
     return eval(py, {"I": inputs.get("lane", ""), "V": vars.get("RENTED_RUNNER_LABEL", ""), "S": vars.get("SITE_LANE_SPLIT", ""),
-                     "fromJSON": json.loads, "toJSON": json.dumps, "format": fmt})
+                     "fromJSON": json.loads, "toJSON": json.dumps, "format": fmt,
+                     **{v: inputs.get(k.split(".")[1], "") for k, v in OTHER.items()}})
 on = {"SITE_LANE_SPLIT": "1", "RENTED_RUNNER_LABEL": "lts-rented"}
 # the switch: the split only for a lane's run with both variables; else the batch job, as before
 for inp, var, split in (({"lane": "site-0"}, on, True), ({}, on, False), ({"lane": "site-1"}, {"RENTED_RUNNER_LABEL": "x"}, False),
@@ -682,9 +686,14 @@ for inp, var, split in (({"lane": "site-0"}, on, True), ({}, on, False), ({"lane
                         ({"lane": "site-0"}, {}, False)):
     assert bool(ev(J["batch"]["if"], inp, var)) is (not split) and bool(ev(J["site_claim"]["if"], inp, var)) is split, (inp, var)
 assert set(J) == {"batch", "site_claim", "site_renew", "site_land", "site_final", "gate"}, set(J)
-# (lane=gate: the site gate alone, tests/test_site_gate.sh; never the batch job or the split)
+# (lane=gate: the site gate alone, tests/test_site_gate.sh; never the batch job or the split. With pr, dry_run,
+# credit_only or site_release too: never the gate or the split; the batch job, whose input check refuses the run)
 for var in ({}, on):
     assert not ev(J["batch"]["if"], {"lane": "gate"}, var) and not ev(J["site_claim"]["if"], {"lane": "gate"}, var), var
+    for k, v in (("pr", "12"), ("dry_run", True), ("credit_only", True), ("site_release", "5")):
+        inp = {"lane": "gate", k: v}
+        assert not ev(J["site_claim"]["if"], inp, var) and not ev(J["gate"]["if"], inp, var), (inp, var)
+        assert bool(ev(J["batch"]["if"], inp, var)) is (var != on), (inp, var)
 # every job of batch-pr.yml GitHub-hosted, the batch job included, whatever the variables say (the gate: a call of
 # site-gate.yml, whose every job is ubuntu-latest, tests/test_site_lane.sh)
 for j in J:

@@ -28,6 +28,8 @@ State in the directory $PUB:
   commits it asked about; store-calls.log: every publisher-landings / settle / settle-items call, a failing one too
   waits.log      every wait; settles.log: every settled file "<lane> <commit> <path>"; finals.log: every file finalized
                  (finalize-items: its credit recorded at the site too); published.log: "<lane> <key> <commit>" for every row the stub landed
+  admission      what the admission command prints (default open; the site gate's workers ask before every claim);
+                 admission.log: one line per ask
   no_trailer     (a file) the stub's landings carry no "Published-by" line (round 7: such a landing is a lane's own
                  for the lanes, decided locally: no publisher landing without the line exists)
 Needs WS (the lane's checkout: its objects) and PUB_ORIGIN (the bare origin)."""
@@ -163,6 +165,12 @@ def main():
             if k not in rs or rs[k].get("returned"): rs[k] = r
             with open(path("rows.json"), "w", encoding="utf-8") as f: json.dump(rs, f)
         print(ans)
+        return
+    if cmd == "admission":   # (035 publisher.admit_until: open unless the file admission says otherwise; store_down fails)
+        os.makedirs(P, exist_ok=True); append("admission.log", "admission")
+        if os.path.exists(path("store_down")):
+            sys.exit(1)
+        print(read("admission").strip() or "open")
         return
     if cmd == "wait":
         lane, key, head, _t = a
