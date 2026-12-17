@@ -438,11 +438,11 @@ case "${1:-}" in
     export PUBLISHER_LANDINGS_FILE="$BC.landings"; : > "$PUBLISHER_LANDINGS_FILE"
     git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%H %s' refs/batch/main |
       sed -nE 's/^([0-9a-f]{40}) \[batch\] [0-9]+ files from @[^ ]+ \(#([1-9][0-9]*)\)$/\1 \2/p' > "$BC.sweep-batches"
-    # (.github/landing-batch: a [land] commit lands [batch] rows too, one "File: ... @<author> pr#<PR>" line per file;
-    # each such pull request of it, once)
-    git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%x01%H%n%B' -E \
+    # (.github/landing-batch: a [land] commit (one parent, the bot's) lands [batch] rows too, one "File: ... @<author>
+    # pr#<PR>" line per file; each such pull request of it, once)
+    git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%x01%H %P %ae%n%B' -E \
         --grep='^\[land\] [0-9]+ files \(' refs/batch/main |
-      awk 'substr($0, 1, 1) == "\001" { c = substr($0, 2); next } $1 == "File:" && NF == 6 && $5 ~ /^@/ && $6 ~ /^pr#[1-9][0-9]*$/ { k = c " " substr($6, 4); if (!(k in s)) { s[k] = 1; print k } }' \
+      awk -v e="$LAND_BOT_EMAIL" 'substr($0, 1, 1) == "\001" { c = (NF == 3 && $3 == e) ? substr($1, 2) : ""; next } c != "" && $1 == "File:" && NF == 6 && $5 ~ /^@[^ ]+$/ && $6 ~ /^pr#[1-9][0-9]*$/ { k = c " " substr($6, 4); if (!(k in s)) { s[k] = 1; print k } }' \
       >> "$BC.sweep-batches"
     jr=0; mapfile -t cs < <(cut -d' ' -f1 "$BC.sweep-batches")
     (( ${#cs[@]} == 0 )) || publisher_landings_load "${cs[@]}" || jr=1
@@ -466,9 +466,9 @@ case "${1:-}" in
     rm -f "$BC.sweep-settle" "$BC.sweep-batches"
     { git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%ct %s' refs/batch/main
       # (.github/landing-batch: a [batch] pull request landed in a [land] commit, by its File: lines, as a subject would)
-      git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%x01%ct%n%B' -E \
+      git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%x01%ct %P %ae%n%B' -E \
           --grep='^\[land\] [0-9]+ files \(' refs/batch/main |
-        awk 'substr($0, 1, 1) == "\001" { t = substr($0, 2); next } $1 == "File:" && NF == 6 && $5 ~ /^@/ && $6 ~ /^pr#[1-9][0-9]*$/ { print t, "[batch] 1 files from " $5 " (#" substr($6, 4) ")" }'
+        awk -v e="$LAND_BOT_EMAIL" 'substr($0, 1, 1) == "\001" { t = (NF == 3 && $3 == e) ? substr($1, 2) : ""; next } t != "" && $1 == "File:" && NF == 6 && $5 ~ /^@[^ ]+$/ && $6 ~ /^pr#[1-9][0-9]*$/ { print t, "[batch] 1 files from " $5 " (#" substr($6, 4) ")" }'
     } |
       while read -r ct subject; do
         n=$(sed -nE 's/^\[batch\] [0-9]+ files from @[^ ]+ \(#([0-9]+)\)$/\1/p' <<< "$subject")
@@ -1113,11 +1113,13 @@ if (( CREDIT_ONLY )); then
   # The batch's own commit on main: its subject ends with (#PR), its second parent is the head.
   MERGED=$("${G[@]}" log --first-parent --format='%H %P %s' refs/batch/main |
            awk -v h="$HEAD_SHA" -v pr="(#$PR)" '$3 == h && $4 == "[batch]" && $NF == pr {print $1; exit}')
-  # (.github/landing-batch: the sole publisher's [land] commit naming this pull request on a File: line, its head an
-  # ancestor of main (sealed); its files are the ones those lines name)
+  # (.github/landing-batch: the sole publisher's [land] commit naming this pull request on a [batch] row's File: line
+  # ("@<author> pr#<PR>": a PR row's "-" line is not this lane's), its head an ancestor of main (sealed in the same
+  # push); its files are the ones those lines name. land_files_of checks the commit itself: one parent, the bot's)
   if [[ -z $MERGED ]] && "${G[@]}" merge-base --is-ancestor "$HEAD_SHA" refs/batch/main 2>/dev/null; then
-    MERGED=$("${G[@]}" log --first-parent --format='%H' -E --grep="^File: [0-9]+ \S+ [0-9a-f]{40} \S+ pr#$PR\$" \
-             refs/batch/main | while read -r c; do land_files_of "$WS" "$c" "$PR" > /dev/null && { echo "$c"; break; }; done)
+    MERGED=$("${G[@]}" log --first-parent --format='%H' -E --grep="^File: [0-9]+ [^ ]+ [0-9a-f]{40} @[^ ]+ pr#$PR\$" \
+             refs/batch/main | while read -r c; do
+               [[ -n $(land_files_of "$WS" "$c" "$PR") ]] && { echo "$c"; break; }; done)
   fi
   [[ -n $MERGED ]] || die "no batch commit of #$PR on main" 3
   LANDED=()

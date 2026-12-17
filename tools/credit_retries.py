@@ -161,23 +161,24 @@ def batch_inputs(numbers, *, exact=None):
 
 def landed_by_seal(repo, owner, name, entries, exact):
     """.github/landing-batch (tools/writer_publish.py land_plan): the store names the turn's ONE content commit S as
-    a pull request's landing, and GitHub names the seal that made its head an ancestor of main as its merge commit.
-    Such an entry stands, with S as its merge_commit_sha (the credit reads the file at S), only when ONE GraphQL read
-    shows: S is a one-parent commit whose subject starts "[land] ", GitHub's merge commit has S's tree exactly, and the
-    head is one of that merge commit's parents. Anything else (a provisional merge commit, another landing): no entry,
-    as before. entries: {number: merged_input of a pull request whose head is the expected one but whose merge is
-    not}."""
+    a pull request's landing, and GitHub names one of the seals pushed with it (the commits after S with S's tree,
+    whose parents make the heads ancestors of main) as its merge commit. Such an entry stands, with S as its
+    merge_commit_sha (the credit reads the file at S), only when ONE GraphQL read shows: S is a one-parent commit whose
+    subject starts "[land] ", and GitHub's merge commit has S's tree exactly and the subject "[seal] <k> pull requests
+    landed in <S>" (any seal of S: GitHub may name a later seal of the same push than the one with the head as a
+    parent; the pull request is merged at the expected head either way). Anything else (a provisional merge commit,
+    another landing): no entry, as before. entries: {number: merged_input of a pull request whose head is the expected
+    one but whose merge is not}. Each commit is read once, however many pull requests name it."""
     wanted = sorted(entries)
-    variables = {"owner": owner, "name": name}
-    parts = []
-    for i, number in enumerate(wanted):
-        variables[f"m{i}"], variables[f"s{i}"] = entries[number][0]["merge_commit_sha"], exact[number][1]
-        parts.append(f"m{i}:object(oid:$m{i}){{ ... on Commit {{ tree {{ oid }} "
-                     "parents(first:100) { nodes { oid } } } } "
-                     f"s{i}:object(oid:$s{i}){{ ... on Commit {{ messageHeadline tree {{ oid }} "
-                     "parents(first:2) { totalCount } } }")
-    query = ("query($owner:String!,$name:String!," + ",".join(f"$m{i}:GitObjectID!,$s{i}:GitObjectID!"
-                                                             for i in range(len(wanted)))
+    oids = list(dict.fromkeys(oid for number in wanted
+                              for oid in (entries[number][0]["merge_commit_sha"], exact[number][1])))
+    if any(not re.fullmatch(r"[0-9a-f]{40}", oid or "") for oid in oids):
+        return {}
+    variables = {"owner": owner, "name": name, **{f"c{i}": oid for i, oid in enumerate(oids)}}
+    # (message, not messageHeadline: GitHub may cut a headline over 72 characters, and a seal's subject is longer)
+    parts = [f"c{i}:object(oid:$c{i}){{ ... on Commit {{ message tree {{ oid }} "
+             "parents(first:2) { totalCount } } }" for i in range(len(oids))]
+    query = ("query($owner:String!,$name:String!," + ",".join(f"$c{i}:GitObjectID!" for i in range(len(oids)))
              + "){ rateLimit{remaining} repository(owner:$owner,name:$name){ nameWithOwner " + " ".join(parts) + " }}")
     output = subprocess.run(["bash", "-c", "gh api graphql --input -"], input=json.dumps(
         {"query": query, "variables": variables}), capture_output=True, text=True, timeout=15, check=True)
@@ -186,16 +187,20 @@ def landed_by_seal(repo, owner, name, entries, exact):
     result = data["repository"]
     if response.get("errors") or result["nameWithOwner"] != repo or data["rateLimit"]["remaining"] < 1000:
         return {}
+    commits = {oid: result.get(f"c{i}") or {} for i, oid in enumerate(oids)}
     found = {}
-    for i, number in enumerate(wanted):
-        seal, landing = result.get(f"m{i}") or {}, result.get(f"s{i}") or {}
+    for number in wanted:
+        landing_oid = exact[number][1]
+        seal, landing = commits[entries[number][0]["merge_commit_sha"]], commits[landing_oid]
         tree = (landing.get("tree") or {}).get("oid")
-        if (isinstance(landing.get("messageHeadline"), str) and landing["messageHeadline"].startswith("[land] ")
+        headline = seal.get("message").split("\n", 1)[0] if isinstance(seal.get("message"), str) else None
+        if (isinstance(landing.get("message"), str) and landing["message"].startswith("[land] ")
                 and (landing.get("parents") or {}).get("totalCount") == 1 and isinstance(tree, str)
                 and re.fullmatch(r"[0-9a-f]{40}", tree) and (seal.get("tree") or {}).get("oid") == tree
-                and exact[number][0] in [node.get("oid") for node in (seal.get("parents") or {}).get("nodes") or ()]):
+                and isinstance(headline, str)
+                and re.fullmatch(r"\[seal\] [0-9]+ pull requests landed in " + landing_oid, headline)):
             pr, files = entries[number]
-            found[number] = (dict(pr, merge_commit_sha=exact[number][1]), files)
+            found[number] = (dict(pr, merge_commit_sha=landing_oid), files)
     return found
 
 

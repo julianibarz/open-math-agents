@@ -9,6 +9,16 @@
 --   * main_after is the last seal (S when nothing is sealed), not the last member's merge (035: equal);
 --   * at most one seal per member; every commit id well formed. Membership, heads, eligibility (first on every path),
 --     the member limit and "each file once per push" are 035's checks, unchanged.
+--   * (r2) landing.heads, the heads the seals take as parents, is exactly the set of distinct heads of the plan's PR and
+--     [batch] members (the chain's second parents: the switch off makes the same heads ancestors of main), each once;
+--     a seal when there is a head, never more seals than heads. Nothing else decides a seal (no other row, no other
+--     turn): a pull request's files and its seal are always in the same push.
+-- Rollback: .github/landing-batch off (or shadow) is the rollback of behaviour. Keep the readers this change ships
+-- (tools/credit.sh, credit_retries.py, batch_pr.sh, batch_lib.sh, land_audit.py, site_batch.sh, site_split.sh) deployed
+-- for at least HOLD_HOURS + 7 days after the last landing: older ones refuse or misread an S landing (credit.sh refuses S
+-- as a merge; an older batch_pr.sh reads S's whole first-parent diff as one batch). 038_landing_batch_rollback.sql only
+-- restores 035's stage(); a later 035 rollback keeps the PR rows' credits, which may share credit.merge = S (it then does
+-- not restore 028's unique (merge): 035_publisher_rollback.sql, r2).
 -- A plan without "landing" is checked exactly as 035 checks it (the chain path: the switch off or shadow).
 -- confirm() is 028's, unchanged: it credits each member with its merge, so the store records S as every row's landing
 -- commit (credit.merge; publisher_landings(), outcome() and settle_lane_items() answer S for the lanes).
@@ -67,11 +77,27 @@ begin
     else
         -- 038: ONE content commit S (landing.commit) for every member of every lane, then landing.seals (each S's tree,
         -- parents [previous, up to 64 pull request heads]); main_after is the last seal, or S when nothing is sealed.
-        if jsonb_typeof(plan_landing) <> 'object' or jsonb_typeof(plan_landing -> 'seals') <> 'array'
+        if jsonb_typeof(plan_landing) <> 'object' or coalesce(jsonb_typeof(plan_landing -> 'seals'), '') <> 'array'
+           or coalesce(jsonb_typeof(plan_landing -> 'heads'), '') <> 'array'
            or coalesce(plan_landing ->> 'commit', '') !~ '^[0-9a-f]{40}$'
            or exists (select from jsonb_array_elements(plan_landing -> 'seals') e
                       where jsonb_typeof(e) <> 'string' or e #>> '{}' !~ '^[0-9a-f]{40}$')
+           or exists (select from jsonb_array_elements(plan_landing -> 'heads') e
+                      where jsonb_typeof(e) <> 'string' or e #>> '{}' !~ '^[0-9a-f]{40}$')
            or jsonb_array_length(plan_landing -> 'seals') > member_count then
+            return false;
+        end if;
+        -- r2: the seals' heads (landing.heads, each once) are exactly the distinct heads of the plan's PR and [batch]
+        -- members, the heads the chain makes second parents; at least one seal when there is one head, never more seals
+        -- than heads. Checked here, under the publisher row's lock, on the rows as they are now.
+        if (select count(distinct e) <> count(*) from jsonb_array_elements_text(plan_landing -> 'heads') e)
+           or (select coalesce(array_agg(e order by e), '{}') from jsonb_array_elements_text(plan_landing -> 'heads') e)
+              is distinct from
+              (select coalesce(array_agg(distinct r.head::text order by r.head::text), '{}')
+                 from jsonb_to_recordset(proposed.members) m(id bigint) join review r on r.id = m.id
+                where r.lane in ('pr', 'batch'))
+           or (jsonb_array_length(plan_landing -> 'seals') = 0) <> (jsonb_array_length(plan_landing -> 'heads') = 0)
+           or jsonb_array_length(plan_landing -> 'seals') > jsonb_array_length(plan_landing -> 'heads') then
             return false;
         end if;
         if member_count is null or member_count not between 1 and limits.stage_members or

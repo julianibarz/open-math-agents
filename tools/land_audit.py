@@ -64,8 +64,16 @@ SITE_SUBJECT = re.compile(r"\[site\] [0-9]+ files "
                           r"\((?:claim [A-Za-z0-9_-]{1,80}|claims [A-Za-z0-9_-]{1,80}(?: [A-Za-z0-9_-]{1,80})+)\)")
 PR_SUBJECT = re.compile(r".* \(#([1-9][0-9]{0,9})\)")
 # (.github/landing-batch: the sole publisher's ONE content commit of a turn, tools/writer_publish.py land_message: one
-# parent, the bot's; it carries every [site] row's line and a PR row's line for a checking server's accept, by path)
-LAND_SUBJECT = re.compile(r"\[land\] [0-9]+ files \([^\n]{1,4000}\)")
+# parent, the bot's; it carries every row's Land-audit: line, by path, and one "File:" line per file naming its origin:
+# a PR or [batch] row's pull request (pr#N), or a [site] receipt (site#R). Its subject names its claims as a [site]
+# commit's does, any number of them, or the rows it lands (no length cap: a 200-claim subject is about 5,000 characters)
+LAND_SUBJECT = re.compile(r"\[land\] [0-9]+ files \((?:claim [A-Za-z0-9_-]{1,80}|claims [A-Za-z0-9_-]{1,80}"
+                          r"(?: [A-Za-z0-9_-]{1,80})+|rows [0-9]+\.\.[0-9]+)\)")
+FILE_LINE = re.compile(r"File: [0-9]+ (\S+) [0-9a-f]{40} (?:@\S+|-) (?:pr#([1-9][0-9]{0,9})|site#[0-9]+)")
+# (its seals, the commits pushed after it: "[seal] K pull requests landed in <S>", "Sealed: #N <head>" for each head
+# that is one of the seal's parents: the head each pull request of S landed at)
+SEAL_SUBJECT = re.compile(r"\[seal\] [0-9]+ pull requests landed in ([0-9a-f]{40})")
+SEALED_LINE = re.compile(r"Sealed: #([1-9][0-9]{0,9}) ([0-9a-f]{40})")
 MARK = re.compile(r"Land-audit: leanfast (\S+)(?: ([0-9a-f]{40}))?")
 OID = re.compile(r"[0-9a-f]{40}")
 BOT_EMAIL = '41898282+github-actions[bot]@users.noreply.github.com'
@@ -247,6 +255,46 @@ def commits(repo, cursor, main, limit=None):
         sha, parents, email, when, body = rec.split('\x00', 4)
         out.append((sha, parents.split(), email, int(when), body))
     return out
+
+
+def sealed_heads(scanned):
+    """{(S, pr): head} from the bot's seals among the scanned commits (a head only when it is the seal's parent)."""
+    found = {}
+    for sha, parents, email, when, body in scanned:
+        subject, _, rest = body.partition('\n')
+        m = SEAL_SUBJECT.fullmatch(subject)
+        if m and email == BOT_EMAIL and len(parents) >= 2:
+            for line in rest.splitlines():
+                s = SEALED_LINE.fullmatch(line.strip())
+                if s and s.group(2) in parents[1:]:
+                    found.setdefault((m.group(1), int(s.group(1))), s.group(2))
+    return found
+
+
+def land_items(sha, body, heads):
+    """A [land] commit's audit items, by each file's origin (its File: line): ('site', path, env) for a [site] file's
+    Land-audit: line, as a [site] commit's; ('pr', pr, head, path, env) for a PR or [batch] row's, the first of each pull
+    request, as its own 2-parent landing's (head from its seal, heads: sealed_heads; '' when the seal was not scanned
+    with it). And [(pr, head)]: every pull request it landed, once (the census's landings)."""
+    origin, prs = {}, {}
+    for line in body.splitlines():
+        f = FILE_LINE.fullmatch(line.strip())
+        if f:
+            origin.setdefault(f.group(1), int(f.group(2)) if f.group(2) else None)
+            if f.group(2):
+                prs.setdefault(int(f.group(2)), heads.get((sha, int(f.group(2))), ''))
+    items, marked = [], set()
+    for line in body.splitlines():
+        m = MARK.fullmatch(line.strip())
+        if not (m and SUB_RE.fullmatch(m.group(1))):
+            continue
+        pr = origin.get(m.group(1))
+        if pr is None:
+            items.append(('site', m.group(1), m.group(2) or ''))
+        elif pr not in marked:
+            marked.add(pr)
+            items.append(('pr', pr, prs[pr], m.group(1), m.group(2) or ''))
+    return items, list(prs.items())
 
 
 def census_remote(paths):
@@ -453,10 +501,28 @@ def plan(args):
         item['unknown_heads'] = [h for h in hs if not acc.get((item['pr'], h), (0, ''))[1]]
         return item
     scanned = commits(args.repo, cursor, main, args.scan_max)
+    seal_heads = sealed_heads(scanned)
     for sha, parents, email, when, body in scanned:
         subject, _, rest = body.partition('\n')
-        if ((SITE_SUBJECT.fullmatch(subject) or LAND_SUBJECT.fullmatch(subject))
-                and email == BOT_EMAIL and len(parents) == 1):
+        if LAND_SUBJECT.fullmatch(subject) and email == BOT_EMAIL and len(parents) == 1:
+            # (a [site] file's line as a [site] commit's; a PR or [batch] row's as its pull request's own landing: the
+            # head its seal names, its main from the line or that head's accept; no head known: the pull request's
+            # accepted heads, never a MISMATCH while one is unknown (from_heads))
+            items, landed_prs = land_items(sha, rest, seal_heads)
+            queued = set()
+            for item in items:
+                if item[0] == 'site':
+                    enqueue(dict(source='site', commit=sha, path=item[1], env=item[2], landed=when))
+                    continue
+                _, pr, head, named, env = item
+                row = dict(source='batch-remote', commit=sha, path=None, named=named, pr=pr, head=head, landed=when)
+                if head and not env:
+                    env = acc.get((pr, head), (0, ''))[1]
+                enqueue(with_mains(row, [env]) if env else from_heads(row) if not head else with_mains(row, []))
+                queued.add(pr)
+            prs.extend(dict(pr=pr, head=head, commit=sha, t=when, queued=pr in queued) for pr, head in landed_prs)
+            continue
+        if SITE_SUBJECT.fullmatch(subject) and email == BOT_EMAIL and len(parents) == 1:
             for line in rest.splitlines():
                 m = MARK.fullmatch(line.strip())
                 if m and SUB_RE.fullmatch(m.group(1)):

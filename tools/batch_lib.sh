@@ -1148,17 +1148,24 @@ receipt_landed_in() {
   [[ $pa != "$at" ]]
 }
 # land_files_of <git dir> <commit> <pr>: the files a [land] commit (.github/landing-batch: the sole publisher's ONE
-# content commit of a turn, tools/writer_publish.py land_message) landed for pull request <pr>, one "<status>\t<path>"
-# per line (A added, M replaced, against its first parent), from its "File: <row> <path> <blob> <author> pr#<pr>" lines;
-# status 1 and nothing printed when <commit> is not a [land] commit. Its first-parent diff is every row's files: a
-# [batch] row reads only its own (a 2-parent [batch] commit's diff is the batch alone).
+# content commit of a turn, tools/writer_publish.py land_message) landed for the [batch] rows of pull request <pr>, one
+# "<status>\t<path>" per line (A added, M replaced, against its first parent), from its "File: <row> <path> <blob>
+# @<author> pr#<pr>" lines (a PR row's line has "-" for its author: never a [batch] file, its credit is the store's);
+# status 1 and nothing printed when <commit> is not a [land] commit: one parent, authored by the bot, subject
+# "[land] N files (". Its first-parent diff is every row's files: a [batch] row reads only its own (a 2-parent [batch]
+# commit's diff is the batch alone). A replaced file is told from an added one by the first parent's tree, never by its
+# blob (r2: in the blob-less clone `cat-file -e` fetches the blob, and a failed fetch read as "added").
+LAND_BOT_EMAIL='41898282+github-actions[bot]@users.noreply.github.com'   # (the publisher's commits: tools/writer_publish.py BOT)
 land_files_of() {
   local g=$1 c=$2 n=$3 m p b
-  m=$(git -C "$g" log -1 --format=%B "$c" 2>/dev/null) || return 1
+  m=$(git -C "$g" log -1 --format='%P%x09%ae%n%B' "$c" 2>/dev/null) || return 1
+  [[ ${m%%$'\n'*} =~ ^[0-9a-f]{40}$'\t'(.*)$ && ${BASH_REMATCH[1]} == "$LAND_BOT_EMAIL" ]] || return 1
+  m=${m#*$'\n'}
   [[ ${m%%$'\n'*} =~ ^\[land\]\ [0-9]+\ files\ \( ]] || return 1
   while read -r p b; do
-    if git -C "$g" cat-file -e "$c^1:$p" 2>/dev/null; then printf 'M\t%s\n' "$p"; else printf 'A\t%s\n' "$p"; fi
-  done < <(awk -v o="pr#$n" '$1 == "File:" && NF == 6 && $6 == o { print $3, $4 }' <<< "$m")
+    if GIT_NO_LAZY_FETCH=1 git -C "$g" rev-parse -q --verify "$c^1:$p" > /dev/null 2>&1; then printf 'M\t%s\n' "$p"
+    else printf 'A\t%s\n' "$p"; fi
+  done < <(awk -v o="pr#$n" '$1 == "File:" && NF == 6 && $5 ~ /^@[^ ]+$/ && $6 == o { print $3, $4 }' <<< "$m")
 }
 # The decision store's CLI (tools/writer_admission.py, track A: offer-lane and wait), or PUBLISHER_CLI (a command, for
 # tests). Its stderr goes to the lane's log.
@@ -1220,10 +1227,11 @@ lane_wait() {
 lane_iso() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }   # epoch seconds -> the filing time the store takes
 
 # A [site] landing commit names its claim: "[site] N files (claim c...)" from a lane, "[site] N files (claims c1 c2 ...)"
-# from the publisher's ONE aggregated commit of a turn (several claims' Receipt: lines). site_subject_claims <subject>:
+# from the publisher's ONE aggregated commit of a turn (several claims' Receipt: lines; "[land] ..." under
+# .github/landing-batch). site_subject_claims <subject>:
 # the claims it names, comma-joined, or nothing (not a landing subject).
 site_subject_claims() {
-  awk '/^\[site\] [0-9]+ files \(claims? c[0-9]+( c[0-9]+)*\)$/ { s = $0; sub(/^.*\(claims? /, "", s); sub(/\)$/, "", s); gsub(/ /, ",", s); print s }' <<< "$1"
+  awk '/^\[(site|land)\] [0-9]+ files \(claims? c[0-9]+( c[0-9]+)*\)$/ { s = $0; sub(/^.*\(claims? /, "", s); sub(/\)$/, "", s); gsub(/ /, ",", s); print s }' <<< "$1"
 }
 
 # --- the site handoff's outbox (D1 <-> PG) ------------------------------------------------------------------------------

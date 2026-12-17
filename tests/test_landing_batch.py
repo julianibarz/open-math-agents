@@ -5,8 +5,12 @@ The fixture of tests/test_publisher_e2e.py (a local bare origin, the real tools/
   * use: PR rows, a [batch] row and a [site] row of one turn land as ONE single-parent commit S (every file, one File:
     line each, the [site] row's Receipt:/Submitted-by: lines, Published-by last), then ceil(P/SEAL_PARENTS) seals (S's
     tree exactly, parents [previous, heads]); the store credits every member with S; the journal names S and the seals.
-  * a pull request with another undecided row (a [batch] row of the same number waiting) is not sealed until it lands.
+  * r2: every PR and [batch] member's head is sealed in the push that lands its files (the heads the chain makes second
+    parents), whatever else of that pull request waits: no store read, no other turn; stage() (038) checks the plan's
+    heads under its lock.
   * shadow: the chain is pushed exactly as with the switch off; the landing is built beside it, compared, never pushed.
+  * use: a landing that cannot be built, a tree that differs, or a store that does not say whether 038 is applied:
+    nothing is pushed (never the chain).
   * use on a store without 038 (rolled back) is shadow; the rollback restores 035's stage() and refuses while staged.
 And without a database: the lanes' readers of a [land] commit (tools/batch_lib.sh land_files_of, tools/site_batch.sh
 site_commits, tools/land_audit.py), the credit reader of a seal (tools/credit_retries.py landed_by_seal), the journal.
@@ -265,10 +269,13 @@ class LandingBatchEndToEnd(Lanes):
         # Filed-early evidence: the statements and reductions S landed (none here), recorded without error.
         self.assertEqual(writer.record_publications(self.root, self.private, dict(members=[dict(merge=landing)])), [])
 
-    def test_a_pull_request_with_an_undecided_sibling_is_sealed_only_with_its_last_row(self):
+    def test_a_pull_request_is_sealed_in_the_push_that_lands_it_whatever_waits(self):
+        """r2 (blockers 1, 3, 9): PR #2 has a PR row (proofs/known2.lean) and, filed later, a [batch] row of the same
+        head (its other file), which waits for the next turn (one revision of a pull request per plan). The PR row's
+        push seals #2's head at once, exactly as the chain's 2-parent merge makes it an ancestor of main: the seal never
+        waits for (or reads) another row, so it is never in another push than the files (6f0d75f: not sealed, and
+        sealed only by a later turn's seal, which credit_retries/credit.sh could never match to the first landing)."""
         publisher = self.start('use')
-        # PR #2: a PR row (proofs/known2.lean) and, filed later, a [batch] row of the same pull request (its other
-        # file): one revision of a pull request per plan, so the [batch] row waits for the next turn.
         known = 'import Example\n\ntheorem OMA.solution : type_of% @Example.target := by\n  exact?\n'
         head, blobs = self.commit_files({'proofs/known2.lean': known, 'proofs/split3.lean': self.proof('s3')},
                                         'split head')
@@ -283,23 +290,98 @@ class LandingBatchEndToEnd(Lanes):
         self.assertEqual(self.cli('offer-lane', 'batch', 2, head, '2026-12-13T10:01:00Z', request), 'acknowledged')
         before = self.remote_main()
         publisher.observe()
-        self.step(publisher)
+        with patch.object(writer, 'store', wraps=writer.store) as store:
+            self.step(publisher)
+        self.assertFalse([c for c in store.call_args_list if 'review WHERE lane IN' in str(c)])  # (no sibling read)
         commits = self.first_parents(before)
-        self.assertEqual(len(commits), 1, [c[2] for c in commits])
-        first, parents, text = commits[0]
+        self.assertEqual(len(commits), 2, [c[2] for c in commits])
+        (seal, seal_parents, seal_text), (first, parents, text) = commits
         self.assertEqual((parents, text.splitlines()[0]), ([before], '[land] 1 files (rows 1..1)'))
-        self.assertFalse(self.ancestor(head, first))   # not sealed: #2 still has an undecided row (GitHub: open)
-        self.assertEqual(publisher.landing_stats['last']['seals'], 0)
-        # The next turn lands the [batch] row: #2 has nothing undecided left, so it is sealed now.
-        self.step(publisher)
-        commits = self.first_parents(first)
-        self.assertEqual(len(commits), 2)
-        (seal, seal_parents, _), (second, second_parents, text) = commits
-        self.assertEqual((second_parents, text.splitlines()[0]), ([first], '[land] 1 files (rows 2..2)'))
-        self.assertIn(f"File: 2 proofs/split3.lean {blobs['proofs/split3.lean']} @dave pr#2", text.splitlines())
-        self.assertEqual(seal_parents, [second, head])
+        self.assertEqual(seal_parents, [first, head])
+        self.assertEqual(seal_text.splitlines()[0], f'[seal] 1 pull requests landed in {first}')
         self.assertTrue(self.ancestor(head, seal))
-        self.assertEqual(self.cli('wait', 'batch', 2, head, 0), f'merged {second}')
+        self.assertEqual(publisher.landing_stats['last']['seals'], 1)
+        # (the [batch] row of #2 still waits: GitHub now shows #2 merged, so the next turn's eligibility read gives it
+        # back to its lane, exactly as after the chain's merge with the switch off)
+        self.assertEqual(sql("SELECT (disposition IS NULL)::text FROM merger_handoff.review WHERE lane = 'batch'"), 'true')
+
+    def test_stage_checks_the_seal_heads_under_its_lock(self):
+        """r2 (blocker 1): stage() (038) takes a landing plan only when landing.heads is exactly the set of distinct
+        heads of its PR and [batch] members, each once, with a seal for them (6f0d75f: any heads, or none, staged)."""
+        self.start('use')
+        row = self.rows[0]
+        self.pr_offer(row, '2026-12-13T10:00:00Z')
+        member = sql(f"SELECT id FROM merger_handoff.review WHERE head = '{row['head']}'")
+        landing, seal, other = 'a' * 40, 'b' * 40, 'c' * 40
+
+        def stage(**landing_fields):
+            plan = dict(main_before=self.main, main_after=landing_fields.get('main_after', seal),
+                        journal_before=None, journal_after='d' * 40, owner_before='e' * 40, owner_after='f' * 40,
+                        members=[dict(id=int(member), head=row['head'], merge=landing)],
+                        landing={k: v for k, v in landing_fields.items() if k != 'main_after'})
+            wire = json.dumps(plan).replace("'", "''")
+            answer = sql(f"SELECT merger_handoff.stage('{wire}'::jsonb, 0)")
+            sql('DELETE FROM merger_handoff.attempt')
+            sql('UPDATE merger_handoff.publisher SET attempted_at = NULL, settled_at = NULL')
+            return answer
+        self.assertEqual(stage(commit=landing, seals=[seal], heads=[other]), 'f')            # another head
+        self.assertEqual(stage(commit=landing, seals=[seal], heads=[]), 'f')                 # a head left unsealed
+        self.assertEqual(stage(commit=landing, seals=[seal], heads=[row['head'], row['head']]), 'f')  # twice
+        self.assertEqual(stage(commit=landing, seals=[seal]), 'f')                          # no heads at all
+        self.assertEqual(stage(commit=landing, seals=[], heads=[row['head']], main_after=landing), 'f')  # no seal
+        self.assertEqual(stage(commit=landing, seals=[seal], heads=[row['head']]), 't')
+
+    def test_use_pushes_nothing_when_the_store_does_not_say_038_is_there(self):
+        """r2 (blocker 2): under use, a store that does not answer whether 038 is applied is no push this turn, never
+        the chain (6f0d75f: read as "no 038", so shadow, so the chain was pushed)."""
+        publisher = self.start('use')
+        self.pr_offer(self.rows[0], '2026-12-13T10:00:00Z')
+        before = self.remote_main()
+        publisher.observe()
+        with patch.object(writer, 'landing_store_ready', return_value=None):
+            for _ in range(2):
+                publisher.step()
+        self.assertEqual(self.remote_main(), before)
+        self.assertEqual(sql('SELECT count(*) FROM merger_handoff.review WHERE disposition IS NULL'), '1')
+        self.step(publisher)   # (the store answers again: the landing)
+        self.assertEqual(writer.git(self.private, 'log', '-1', '--format=%s', f'{self.remote_main()}^'),
+                         '[land] 1 files (rows 1..1)')
+
+    def test_035_rollback_keeps_credits_that_share_a_landing(self):
+        """r2 (blocker 4): PR rows landed in one commit S share credit.merge = S; 038's rollback then 035's runs and
+        keeps them (6f0d75f: 035's rollback failed restoring 028's unique (merge)). With no shared merge, 035's rollback
+        restores unique (merge) as before."""
+        name = f'landing_rollback_{os.getpid()}'
+        env = dict(os.environ, PGDATABASE=name)
+
+        def psql(*args):
+            return subprocess.run(['psql', '-Xq', '-v', 'ON_ERROR_STOP=1', *args], env=env, capture_output=True,
+                                  text=True, timeout=120)
+        for shared in (True, False):
+            subprocess.run(['dropdb', '--if-exists', name], env=env, capture_output=True, timeout=60)
+            self.assertEqual(subprocess.run(['createdb', name], env=env, capture_output=True, timeout=60).returncode, 0)
+            self.addCleanup(subprocess.run, ['dropdb', '--if-exists', name], env=env, capture_output=True, timeout=60)
+            self.assertEqual(psql('-f', MIGRATIONS / '028_merger_handoff.sql').returncode, 0)
+            rows = []
+            for n in (1, 2):
+                head = f'{n}' * 40
+                rows.append(f"({n}, '{head}', '{'a' * 40}', '{'b' * 40}', '{'c' * 40}', 'proofs/x{n}.lean', 'new', "
+                            f"'1{n}' || chr(9) || '{head}', 'merged')")
+            self.assertEqual(psql('-c', 'INSERT INTO merger_handoff.review (pr, head, checked_base, policy_tree, blob, '
+                                  'path, mode, queue_row, disposition) VALUES ' + ', '.join(rows)).returncode, 0)
+            for migration in ('035_publisher.sql', '038_landing_batch.sql'):
+                result = psql('-1', '-f', MIGRATIONS / migration)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            merges = ("'" + 'd' * 40 + "'", "'" + 'd' * 40 + "'") if shared else ("'" + 'd' * 40 + "'", "'" + 'e' * 40 + "'")
+            self.assertEqual(psql('-c', 'INSERT INTO merger_handoff.credit (review_id, merge) VALUES '
+                                  f'(1, {merges[0]}), (2, {merges[1]})').returncode, 0)
+            for migration in ('038_landing_batch_rollback.sql', '035_publisher_rollback.sql'):
+                result = psql('-1', '-f', MIGRATIONS / migration)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            kept = psql('-At', '-c', 'SELECT count(*) FROM merger_handoff.credit')
+            self.assertEqual(kept.stdout.strip(), '2')
+            unique = psql('-At', '-c', "SELECT count(*) FROM pg_constraint WHERE conname = 'credit_merge_key'")
+            self.assertEqual(unique.stdout.strip(), '0' if shared else '1')
 
     def test_shadow_builds_the_landing_and_pushes_the_chain(self):
         publisher = self.start('shadow')
@@ -472,14 +554,14 @@ class LaneProducersThroughOneCommit(producers.LaneProducersEndToEnd):
 class LandingReaders(Lanes):
     """The readers of a [land] commit and its seals, without a database."""
 
-    def land_commit(self, rows_message):
+    def land_commit(self, rows_message, extra=(), identity=writer.BOT):
         tree = self.git('rev-parse', f'{self.main}^{{tree}}')
         files = {'proofs/a.lean': self.proof('a'), 'proofs/b.lean': self.proof('b'), 'proofs/c.lean': self.proof('c')}
         head, blobs = self.commit_files(files)
         landing_tree = self.git('rev-parse', f'{head}^{{tree}}')
         self.assertNotEqual(tree, landing_tree)
         message = rows_message(blobs)
-        landing = self.git('commit-tree', landing_tree, '-p', self.main, '-F', '-', data=message)
+        landing = self.git(*identity, 'commit-tree', landing_tree, '-p', self.main, *extra, '-F', '-', data=message)
         return landing, blobs
 
     def test_batch_lane_reads_only_its_own_files_of_a_landing(self):
@@ -498,6 +580,29 @@ class LandingReaders(Lanes):
         self.assertEqual((got.returncode, got.stdout), (0, 'A\tproofs/a.lean\nA\tproofs/b.lean\n'))
         self.assertEqual(files_of(landing, 51).stdout, '')
         self.assertNotEqual(files_of(self.main, 50).returncode, 0)   # (not a [land] commit: the caller's diff)
+        # r2 (blocker 7): a PR row's line ("-": its credit is the store's) is never a [batch] file of the same number;
+        # a [land] subject on a 2-parent commit, or on one not the bot's, is not a landing.
+        mixed, _ = self.land_commit(lambda b: (
+            '[land] 2 files (rows 4..5)\n\n'
+            f"File: 4 proofs/a.lean {b['proofs/a.lean']} - pr#50\n"
+            f"File: 5 proofs/b.lean {b['proofs/b.lean']} @carol pr#50\n{writer.PUBLISHED_BY}\n"))
+        self.assertEqual(files_of(mixed, 50).stdout, 'A\tproofs/b.lean\n')
+        body = lambda b: f"[land] 1 files (rows 4..4)\n\nFile: 4 proofs/b.lean {b['proofs/b.lean']} @carol pr#50\n"  # noqa: E731
+        two, _ = self.land_commit(body, extra=('-p', self.rows[0]['head']))
+        self.assertNotEqual(files_of(two, 50).returncode, 0)
+        stranger, _ = self.land_commit(body, identity=('-c', 'user.name=someone', '-c', 'user.email=s@example.com'))
+        self.assertNotEqual(files_of(stranger, 50).returncode, 0)
+        # The CREDIT_ONLY search (tools/batch_pr.sh): POSIX classes only (no \S: macOS), a [batch] row's "@" line.
+        script = (TOOLS / 'batch_pr.sh').read_text()
+        grep = re.search(r'--grep="(\^File: [^"]*)"', script)
+        self.assertIsNotNone(grep)
+        self.assertNotIn('\\S', grep[1])
+        pattern = grep[1].replace('$PR\\$', '50$')
+        found = self.git('log', '--format=%H', '-E', f'--grep={pattern}', mixed, landing).split()
+        self.assertEqual(sorted(found), sorted([mixed, landing]))
+        only_pr_row, _ = self.land_commit(lambda b: (
+            f"[land] 1 files (rows 4..4)\n\nFile: 4 proofs/a.lean {b['proofs/a.lean']} - pr#50\n"))
+        self.assertEqual(self.git('log', '--format=%H', '-E', f'--grep={pattern}', '-1', only_pr_row), '')
         # The [site] lane's sweep finds the receipt's landing by its subject (tools/site_batch.sh site_commits).
         script = (TOOLS / 'site_batch.sh').read_text()
         pattern = re.search(r"\$7 ~ /(\^\\\[\(site\|land\)\\\][^/]*)/", script)
@@ -510,6 +615,51 @@ class LandingReaders(Lanes):
         self.assertTrue(land_audit.LAND_SUBJECT.fullmatch('[land] 3 files (claim c1)'))
         self.assertTrue(land_audit.LAND_SUBJECT.fullmatch('[land] 1 files (rows 4..9)'))
 
+    def test_land_files_of_in_a_blobless_clone(self):
+        """r2 (blocker 6): a replaced file is "M" from the first parent's tree, in a blob-less clone whose blob fetch
+        fails (6f0d75f: `cat-file -e` fetched the blob, failed, and called it added)."""
+        landing, blobs = self.land_commit(lambda b: (
+            '[land] 1 files (rows 4..4)\n\n' f"File: 4 proofs/a.lean {b['proofs/a.lean']} @carol pr#50\n"))
+        other = self.git('hash-object', '-w', '--stdin', data='other proof\n')
+        replaced = writer.lane_commit(self.repo, landing, [dict(path='proofs/a.lean', blob=other, mode='replace')],
+                                      f'[land] 1 files (rows 5..5)\n\nFile: 5 proofs/a.lean {other} @carol pr#51')
+        self.git('update-ref', 'refs/heads/replaced', replaced)
+        source = self.root / 'source.git'
+        subprocess.run(['git', 'clone', '-q', '--bare', str(self.repo), str(source)], check=True)
+        subprocess.run(['git', '-C', str(source), 'config', 'uploadpack.allowFilter', 'true'], check=True)
+        clone = self.root / 'blobless'
+        subprocess.run(['git', 'clone', '-q', '--no-checkout', '--filter=blob:none', '--branch', 'replaced',
+                        source.as_uri(), str(clone)], check=True)
+        shutil.rmtree(source)   # (every lazy fetch now fails)
+        got = subprocess.run(['bash', '-c', 'source "$1" && land_files_of "$2" "$3" "$4"', '_', TOOLS / 'batch_lib.sh',
+                              clone, replaced, '51'], capture_output=True, text=True)
+        self.assertEqual((got.returncode, got.stdout), (0, 'M\tproofs/a.lean\n'), got.stderr)
+
+    def test_land_audit_reads_a_landing_by_each_file_origin(self):
+        """r2 (blocker 5): a [land] subject of 200 claims (about 5,000 characters) is a landing; a PR or [batch]
+        row's Land-audit: line is its pull request's (batch-remote, with the head its seal names, else none: the
+        unknown-head rules), a [site] row's a [site] file's (6f0d75f: the subject capped at 4,000 characters, and every
+        line taken as a [site] file's)."""
+        import land_audit
+        claims = ' '.join(f'c20261217000000{i:04d}abcdefgh' for i in range(200))
+        self.assertGreater(len(f'[land] 400 files (claims {claims})'), 5000)
+        self.assertTrue(land_audit.LAND_SUBJECT.fullmatch(f'[land] 400 files (claims {claims})'))
+        self.assertFalse(land_audit.LAND_SUBJECT.fullmatch('[land] 1 files (claims c1)'))   # ("claims": two or more)
+        self.assertFalse(land_audit.LAND_SUBJECT.fullmatch('[land] 1 files (anything at all)'))
+        landing, head, env = 'a' * 40, 'b' * 40, 'e' * 40
+        body = (f"File: 1 proofs/p.lean {'1' * 40} - pr#7\nFile: 2 proofs/q.lean {'2' * 40} @carol pr#8\n"
+                f"File: 3 proofs/r.lean {'2' * 40} @carol pr#8\nFile: 4 proofs/s.lean {'3' * 40} @alice site#11\n"
+                f"Land-audit: leanfast proofs/p.lean {env}\nLand-audit: leanfast proofs/q.lean\n"
+                f"Land-audit: leanfast proofs/r.lean\nLand-audit: leanfast proofs/s.lean {env}\n")
+        seal = ('c' * 40, [landing, head], land_audit.BOT_EMAIL, 0,
+                f'[seal] 1 pull requests landed in {landing}\n\nSealed: #7 {head}\nSealed: #9 {"d" * 40}\n')
+        heads = land_audit.sealed_heads([seal])
+        self.assertEqual(heads, {(landing, 7): head})   # (#9's head is not a parent of the seal)
+        items, prs = land_audit.land_items(landing, body, heads)
+        self.assertEqual(items, [('pr', 7, head, 'proofs/p.lean', env), ('pr', 8, '', 'proofs/q.lean', ''),
+                                 ('site', 'proofs/s.lean', env)])
+        self.assertEqual(prs, [(7, head), (8, '')])
+
     def test_credit_reads_the_landing_through_its_seal(self):
         repo, landing, seal, head, tree = 'o/r', 'a' * 40, 'b' * 40, 'c' * 40, 'd' * 40
         number = b'17'
@@ -519,24 +669,37 @@ class LandingReaders(Lanes):
                    files={'totalCount': 1, 'nodes': [{'path': 'proofs/x.lean', 'changeType': 'ADDED'}]})
         first = dict(data=dict(rateLimit=dict(remaining=4000), repository=dict(nameWithOwner=repo, p17=row)))
 
-        def second(headline='[land] 3 files (rows 1..3)', parents=1, seal_tree=tree, seal_parents=(landing, head)):
+        def second(message='[land] 3 files (rows 1..3)\n\nFile: ...', parents=1, seal_tree=tree,
+                   seal_message=f'[seal] 2 pull requests landed in {landing}\n\nSealed: #16 {"9" * 40}\n'):
+            # (r2: GitHub may name a later seal of the push than the one with the head as a parent: no head check; the
+            # seal's whole message is read, as GitHub may cut a headline over 72 characters)
             return dict(data=dict(rateLimit=dict(remaining=4000), repository=dict(
-                nameWithOwner=repo, m0=dict(tree=dict(oid=seal_tree), parents=dict(nodes=[dict(oid=p) for p in seal_parents])),
-                s0=dict(messageHeadline=headline, tree=dict(oid=tree), parents=dict(totalCount=parents)))))
+                nameWithOwner=repo, c0=dict(message=seal_message, tree=dict(oid=seal_tree),
+                                            parents=dict(totalCount=2)),
+                c1=dict(message=message, tree=dict(oid=tree), parents=dict(totalCount=parents)))))
         with mock.patch.dict(os.environ, REPO=repo), mock.patch.object(credit_retries.subprocess, 'run') as gh:
             gh.side_effect = [mock.Mock(stdout=json.dumps(first)), mock.Mock(stdout=json.dumps(second()))]
             entries = credit_retries.batch_inputs([number], exact={number: (head, landing)})
             self.assertEqual(entries[number][0]['merge_commit_sha'], landing)
             self.assertEqual(entries[number][1], [{'filename': 'proofs/x.lean', 'status': 'added'}])
             asked = json.loads(gh.call_args.kwargs['input'])
-            self.assertEqual((asked['variables']['m0'], asked['variables']['s0']), (seal, landing))
-            for bad in (second(headline='[site] 1 files (claim c1)'), second(parents=2), second(seal_tree='e' * 40),
-                        second(seal_parents=(landing,))):
+            self.assertEqual((asked['variables']['c0'], asked['variables']['c1']), (seal, landing))
+            for bad in (second(message='[site] 1 files (claim c1)'), second(parents=2), second(seal_tree='e' * 40),
+                        second(seal_message=f'[seal] 1 pull requests landed in {"f" * 40}'),
+                        second(seal_message=f'Merge {landing}')):
                 gh.side_effect = [mock.Mock(stdout=json.dumps(first)), mock.Mock(stdout=json.dumps(bad))]
                 self.assertEqual(credit_retries.batch_inputs([number], exact={number: (head, landing)}), {})
             # Another head: no second read at all.
             gh.side_effect = [mock.Mock(stdout=json.dumps(first))]
             self.assertEqual(credit_retries.batch_inputs([number], exact={number: ('f' * 40, landing)}), {})
+            # Two pull requests of one landing named by one seal: each commit read once (one alias each).
+            row2 = dict(row, number=18, url=f'https://github.com/{repo}/pull/18', headRefOid='8' * 40)
+            both = dict(data=dict(rateLimit=dict(remaining=4000), repository=dict(nameWithOwner=repo, p17=row, p18=row2)))
+            gh.side_effect = [mock.Mock(stdout=json.dumps(both)), mock.Mock(stdout=json.dumps(second()))]
+            got = credit_retries.batch_inputs([b'17', b'18'], exact={b'17': (head, landing), b'18': ('8' * 40, landing)})
+            self.assertEqual(sorted(got), [b'17', b'18'])
+            asked = json.loads(gh.call_args.kwargs['input'])
+            self.assertEqual(sorted(k for k in asked['variables'] if k[0] == 'c'), ['c0', 'c1'])
 
     def test_credit_sh_credits_the_landing_a_seal_merged(self):
         """tools/credit.sh with the store's merge (CREDIT_EXPECT_MERGE = S) when GitHub names the seal: S is credited (the
@@ -548,8 +711,10 @@ class LandingReaders(Lanes):
                   changed_files=1, user=dict(login='author'), html_url='https://github.com/o/r/pull/17', body='',
                   created_at='2026-12-13T09:00:00Z', merged_at='2026-12-13T10:00:00Z')
         (stub / 'pr.json').write_text(json.dumps(pr))
-        (stub / 'seal.json').write_text(json.dumps(dict(sha=seal, tree=dict(sha=tree), message='[seal] 1 pull requests',
-                                                        parents=[dict(sha=landing), dict(sha=head)])))
+        # (r2: a later seal of the push, the head not among its parents: its subject names S)
+        (stub / 'seal.json').write_text(json.dumps(dict(
+            sha=seal, tree=dict(sha=tree), message=f'[seal] 1 pull requests landed in {landing}\n\nSealed: #16 x\n',
+            parents=[dict(sha='9' * 40), dict(sha='8' * 40)])))
         (stub / 'files.json').write_text(json.dumps([dict(filename='proofs/x.lean', status='added')]))
         (stub / 'gh').write_text('#!/bin/bash\nd=$(dirname "$0")\ncase "$2" in\n'
                                  '  repos/o/r/pulls/17) cat "$d/pr.json" ;;\n'
@@ -576,6 +741,78 @@ class LandingReaders(Lanes):
         for bad in (dict(message='[site] 1 files (claim c1)'), dict(message='[land] 1 files (rows 1..1)', parents=2),
                     dict(message='[land] 1 files (rows 1..1)', landing_tree='9' * 40)):
             self.assertEqual(credit(**bad), (1, None), bad)
+        # A seal of another landing: refused.
+        (stub / 'seal.json').write_text(json.dumps(dict(
+            sha=seal, tree=dict(sha=tree), message=f'[seal] 1 pull requests landed in {"7" * 40}\n',
+            parents=[dict(sha=landing), dict(sha=head)])))
+        self.assertEqual(credit('[land] 1 files (rows 1..1)\n'), (1, None))
+
+    def landing_with_statements(self):
+        files = {'statements/x.lean': 'statement x\n', 'reductions/y.lean': 'reduction y\n', 'proofs/z.lean': 'z\n'}
+        head, blobs = self.commit_files(files)
+        landing = writer.lane_commit(self.repo, self.main, [dict(path=p, blob=b, mode='new') for p, b in blobs.items()],
+                                     '[land] 3 files (rows 1..3)\n')
+        return landing, head
+
+    def test_a_head_of_two_pull_requests_is_one_seal_parent(self):
+        """r2 (non-blocker): a head shared by two pull requests is one parent of one seal, both named on its Sealed:
+        lines (6f0d75f: a duplicate parent, the read-back failed, and the chain was pushed instead)."""
+        landing, head = self.landing_with_statements()
+        other = self.rows[0]['head']
+        with patch.object(writer, 'SEAL_PARENTS', 1):
+            seals = writer.seal_commits(self.repo, landing, [(1, head), (2, head), (3, other)])
+        self.assertEqual([[pr for pr, _ in named] for _, named in seals], [[1, 2], [3]])
+        self.assertEqual(self.git('log', '-1', '--format=%P', seals[0][0]).split(), [landing, head])
+        self.assertEqual(self.git('log', '-1', '--format=%P', seals[1][0]).split(), [seals[0][0], other])
+        self.assertEqual(self.git('log', '-1', '--format=%B', seals[0][0]),
+                         f'[seal] 2 pull requests landed in {landing}\n\nSealed: #1 {head}\nSealed: #2 {head}')
+
+    def test_publications_name_the_landing_and_its_seals(self):
+        """r2 (blocker 8): each statement or reduction S landed is recorded in publications.tsv under S and under every
+        seal of S (GitHub names a seal as the pull request's merge commit, verdict_one.sh reads it; 6f0d75f recorded S
+        only), also for a plan read back from the store (no "landing" key)."""
+        landing, head = self.landing_with_statements()
+        other = self.rows[0]['head']
+        with patch.object(writer, 'SEAL_PARENTS', 1):
+            seals = writer.seal_commits(self.repo, landing, [(1, head), (3, other)])
+        first, second = seals[0][0], seals[1][0]
+        plan = dict(main_before=self.main, main_after=second, members=[dict(id=1, head=head, merge=landing),
+                                                                       dict(id=3, head=other, merge=landing)])
+        lines = writer.record_publications(self.root, self.repo, plan, now=1_700_000_000)
+        self.assertEqual(sorted(line.split('\t', 1)[1] for line in lines), sorted(
+            f'{commit}\t{path}\n' for commit in (landing, first, second)
+            for path in ('reductions/y.lean', 'statements/x.lean')))
+        # A chain plan: its merges only, as before.
+        chain = dict(main_before=self.main, main_after=landing, members=[dict(id=1, head=head, merge=landing)])
+        self.assertEqual(len(writer.record_publications(self.root, self.repo, chain, now=1_700_000_000)), 2)
+
+    def test_land_is_the_chain_or_the_landing_never_a_fallback(self):
+        """r2 (blockers 2, 10): off and shadow return the chain's own plan object (shadow builds, compares and logs
+        beside it; nothing it raises reaches the turn, and it reads nothing from the store); use returns the landing,
+        or None (no push) when it cannot be built or its tree is not the chain's (6f0d75f: the chain was pushed then, and
+        a shadow error other than ValueError/OSError/RuntimeError stopped the chain's turn)."""
+        logs = []
+        fake = mock.Mock(landing_stats={}, repo=self.repo, audit_marks={}, log=logs.append)
+        plan, merged = dict(main_after=self.main), [dict(id=1, path='proofs/a.lean', blob='1' * 40, mode='new')]
+        landing = (dict(landing=dict(commit=self.main)), [dict(id=1)], [])
+        for mode in (None, 'shadow', 'use'):
+            fake.landing = mode
+            for error in (KeyError('landing'), TypeError('x'), ValueError('x'), subprocess.CalledProcessError(1, 'git')):
+                with patch.object(writer, 'land_plan', side_effect=error), \
+                        patch.object(writer, 'store', side_effect=AssertionError('no store read')):
+                    got = writer.SolePublisher.land(fake, {}, plan, merged)
+                if mode == 'use':
+                    self.assertIsNone(got)
+                else:
+                    self.assertIs(got[0], plan)
+                    self.assertIs(got[1], merged)
+            with patch.object(writer, 'land_plan', return_value=landing):
+                got = writer.SolePublisher.land(fake, {}, plan, merged)
+                self.assertIs(got[0], landing[0] if mode == 'use' else plan)
+                # (a tree that is not the chain tip's: shadow logs it, use pushes nothing)
+                got = writer.SolePublisher.land(fake, {}, dict(main_after=self.rows[0]['head']), merged)
+                self.assertIsNone(got) if mode == 'use' else self.assertIsNot(got[0], landing[0])
+        self.assertTrue(any('nothing is pushed this turn' in line for line in logs))
 
     def test_switch_journal_and_turn_bytes(self):
         root = self.root
@@ -584,7 +821,9 @@ class LandingReaders(Lanes):
         self.assertIsNone(writer.landing_batch_mode(root))
         future, past = int(time.time()) + 600, int(time.time()) - 1
         for text, mode in ((f'use {future}\n', 'use'), (f'shadow {future}', 'shadow'), (f'use {past}\n', None),
-                           ('off\n', None), (f'use {future} 5\n', None), (f'USE {future}\n', None), ('', None)):
+                           ('off\n', None), (f'use {future} 5\n', None), (f'USE {future}\n', None), ('', None),
+                           (f'use  {future}\n', None), (f'use\t{future}\n', None), (f' use {future}\n', None),
+                           (f'use {future} \n', None)):
             control.write_text(text)
             self.assertEqual(writer.landing_batch_mode(root), mode, text)
         with mock.patch.dict(os.environ, {'OMA_PUBLISHER_TURN_BYTES': ''}):
