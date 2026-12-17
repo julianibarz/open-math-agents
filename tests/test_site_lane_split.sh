@@ -681,9 +681,16 @@ for inp, var, split in (({"lane": "site-0"}, on, True), ({}, on, False), ({"lane
                         ({"lane": "site-0"}, {"SITE_LANE_SPLIT": "1"}, False), ({"lane": "site-0"}, {"SITE_LANE_SPLIT": "true", "RENTED_RUNNER_LABEL": "x"}, False),
                         ({"lane": "site-0"}, {}, False)):
     assert bool(ev(J["batch"]["if"], inp, var)) is (not split) and bool(ev(J["site_claim"]["if"], inp, var)) is split, (inp, var)
-assert set(J) == {"batch", "site_claim", "site_renew", "site_land", "site_final"}, set(J)
-# every job of batch-pr.yml GitHub-hosted, the batch job included, whatever the variables say
+assert set(J) == {"batch", "site_claim", "site_renew", "site_land", "site_final", "gate"}, set(J)
+# (lane=gate: the site gate alone, tests/test_site_gate.sh; never the batch job or the split)
+for var in ({}, on):
+    assert not ev(J["batch"]["if"], {"lane": "gate"}, var) and not ev(J["site_claim"]["if"], {"lane": "gate"}, var), var
+# every job of batch-pr.yml GitHub-hosted, the batch job included, whatever the variables say (the gate: a call of
+# site-gate.yml, whose every job is ubuntu-latest, tests/test_site_lane.sh)
 for j in J:
+    if j == "gate":
+        assert J[j]["uses"] == "./.github/workflows/site-gate.yml" and "environment" not in J[j], J[j]
+        continue
     assert J[j]["runs-on"] == "ubuntu-latest", (j, J[j]["runs-on"])
     assert "environment" not in J[j] and not re.search(r"LEANFAST_SITELANE_|rented-check", json.dumps(J[j])), j
 SHA_PIN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")

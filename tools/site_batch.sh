@@ -2730,6 +2730,11 @@ if (( has_accepted )); then
     # (round 10: a switch this job cannot read after it started under use: never pushed on it, the files keep their
     # place; a wave returns cut)
     if (( plo == 2 )); then lane_stopped "the lanes' switch on main could not be read" || return 0; break; fi
+    # (SITE_PUBLISHER_ONLY=1, the site gate's workers (tools/site_lane.sh SITE_LANE_GATE=1): many at once, so they land
+    # through the publisher only and never push to main themselves; the switch off here: the files keep their place)
+    if (( plo == 1 )) && [[ ${SITE_PUBLISHER_ONLY:-0} == 1 ]]; then
+      lane_stopped "SITE_PUBLISHER_ONLY=1 (the site gate) and .github/publisher-lanes on main is not use: nothing is pushed to main" || return 0; break
+    fi
     if (( plo == 0 )); then
       lanes_seen=1; lr=0; lane_land_site || lr=$?
       if (( lr == 3 )); then continue; fi   # (the switch went off between two offers: pushed here, as before the switch)

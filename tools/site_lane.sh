@@ -9,7 +9,8 @@
 #   site_lane.sh      for SITE_LANE_MINUTES (200), then stops (the lane's run starts the lane's next run)
 # Why it stopped, written to the file SITE_LANE_END_FILE names (if set) for the workflow: "time" (its time ran out: the
 # run starts the lane's next run), "short" (the queue stayed short: the batch loop's next run starts the lane again) or
-# "halted" (receipt numbers reused) or "config" (SITE_NO_LOCAL_LEAN=1 without the checking server in land mode: exit 9).
+# "halted" (receipt numbers reused) or "config" (SITE_NO_LOCAL_LEAN=1 without the checking server in land mode: exit 9);
+# a site gate worker also "off" (its switch) or "publisher" (the publisher's switch stayed off), SITE_LANE_GATE below.
 # Nothing else changes with it.
 # Each turn: the queue's length (GET /api/queue, counts.queued); below SITE_LANE_MIN_QUEUED (500) the lane waits
 # SITE_LANE_IDLE_SECONDS (300) and looks again, and once it has stayed below for SITE_LANE_IDLE_EXIT_MINUTES (30) it
@@ -27,6 +28,14 @@
 # SITE_LANE_ERROR_SECONDS (60). Receipt numbers reused (exit 5): an error annotation, and the lane stops (every claim
 # stops there until the site's log is put right, docs/site-submissions.md).
 # Needs what tools/site_batch.sh needs (REPO, WS, BC, GH_TOKEN, the OIDC token, OMA_FC, ELAN_HOME) and gh for the list.
+# SITE_LANE_GATE=1: a site gate worker (.github/workflows/site-gate.yml, many at once, each a lane of its own), the same
+# claims (tools/site_batch.sh, unchanged: claim, the filing order, the stock check in the sandbox, the landing) with two
+# switches read before every claim from main, fetched first into refs/batch/main (tools/batch_lib.sh):
+# - .github/site-gate (site_gate_on): not "use <expiry>" (absent, off, expired, unreadable): the worker stops ("off");
+# - .github/publisher-lanes (publisher_lanes_on): the gate lands ONLY through the sole publisher. Not "use": no claim,
+#   the worker looks again every SITE_LANE_IDLE_SECONDS and stops once it has stayed so for SITE_LANE_IDLE_EXIT_MINUTES
+#   ("publisher"). Each claim runs with SITE_PUBLISHER_ONLY=1, so a switch that goes off during a claim's landing never
+#   makes it push to main itself (tools/site_batch.sh land_accepted: the files keep their place).
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 source "$ROOT/tools/batch_lib.sh" || { echo "cannot load tools/batch_lib.sh" >&2; exit 1; }
@@ -44,8 +53,27 @@ export BATCH_PUSH_GAP="${BATCH_PUSH_GAP:-150}" BATCH_PUSH_STAMP="$BC.last-push"
 log() { echo "$(date -u +%H:%M:%S) site lane: $*" >&2; }
 mkdir -p "$BC" || exit 1
 low_since=0; list_at=0; list_checked=0; claims=0; landed=0; empty=0; why=time
+gate=0; gate_wait=0; [[ ${SITE_LANE_GATE:-0} == 1 ]] && { gate=1; export SITE_PUBLISHER_ONLY=1; }
 unset SITE_OPEN_QUEUE SITE_OPEN_QUEUE_AT
 while (( $(date +%s) < end )); do
+  # (the site gate: its switch, then the publisher's, on main as fetched now; SITE_LANE_GATE above)
+  if (( gate )); then
+    if ! timeout -k 5 120 "${G[@]}" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" 2>/dev/null; then
+      log "gate: main could not be fetched: again in ${err_wait}s"; sleep "$err_wait"; continue
+    fi
+    gm=$("${G[@]}" rev-parse -q --verify refs/batch/main) || gm=""
+    if ! site_gate_on "$gm"; then log "gate: .github/site-gate on main (${gm:0:12}) is not \"use <expiry>\": the worker stops"; why=off; break; fi
+    plo=0; publisher_lanes_on "$gm" || plo=$?
+    if (( plo )); then
+      (( gate_wait )) || gate_wait=$(date +%s)
+      if (( $(date +%s) - gate_wait >= idle_exit * 60 )); then
+        log "gate: .github/publisher-lanes on main (${gm:0:12}) has not been \"use <expiry>\" for ${idle_exit} minutes: the worker stops (it lands only through the publisher)"; why=publisher; break
+      fi
+      log "gate: .github/publisher-lanes on main (${gm:0:12}) is not \"use <expiry>\": no claim (the gate lands only through the publisher, never pushing to main itself); looking again in ${idle}s"
+      sleep "$idle"; continue
+    fi
+    gate_wait=0
+  fi
   # the queue's length (public, at most a minute old): unreadable counts as long (the claim itself then says whether
   # the site is live and has anything to give)
   queued=$(curl -sS -m 20 "$SITE/api/queue" 2>/dev/null | jq -r '.counts.queued // empty | numbers' 2>/dev/null) || queued=""
