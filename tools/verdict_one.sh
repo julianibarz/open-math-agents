@@ -32,7 +32,26 @@ else
 fi
 T0=$(date +%s); TL=""
 tick() { TL="$TL $1=$(( ${EPOCHSECONDS:-$(date +%s)} - T0 ))"; }
-trap 'if declare -F prepath_disarm >/dev/null; then prepath_disarm --exit; fi; tick end; echo "Tphases=${TL# }"' EXIT
+# 17 Dec: the merge step's own timings (tools/git_merge.sh gm_tick/gm_count) into this run's Tphases, read in this
+# shell (gitmerge runs in a command substitution): right after git_merge.sh returns, and from the EXIT trap, so a run
+# stopped by its time limit inside the merge step keeps them. Bounded and checked (names and values [a-z0-9_] only:
+# merger_loop.sh keeps a Tphases line up to its first other character; at most 128 lines). Never fails.
+gm_ticks_merge() {
+  local n v
+  if [[ -s gm_ticks ]]; then
+    while read -r n v; do
+      if [[ $n == '#'* ]]; then
+        if [[ ${n#\#} =~ ^[a-z]{1,24}$ && $v =~ ^[a-z0-9_]{1,16}$ ]]; then TL="$TL ${n#\#}=$v"; fi
+      elif [[ $n =~ ^[a-z]{1,24}$ && $v =~ ^[0-9]{10}$ ]]; then
+        TL="$TL $n=$(( 10#$v - T0 ))"
+      fi
+    done < <(head -n 128 gm_ticks 2>/dev/null)
+  fi
+  rm -f gm_ticks 2>/dev/null || :
+  return 0
+}
+trap 'if declare -F prepath_disarm >/dev/null; then prepath_disarm --exit; fi; gm_ticks_merge || :; tick end; echo "Tphases=${TL# }"' EXIT
+rm -f gm_ticks 2>/dev/null || :   # (left by a run stopped before its EXIT trap read it)
 # Comments and labels go through REST: the GraphQL budget of GITHUB_TOKEN (about 1,000 points an hour for the whole
 # repository) is kept for the merge itself.
 comment() { gh api "repos/$REPO/issues/$PR/comments" -f body="$1" >/dev/null; }
@@ -1327,22 +1346,7 @@ case "$VERDICT" in
         PR="$PR" HEAD_SHA="$HEAD_SHA" FPATH="$FPATH" MODE="$MODE" OMA_WRITER_READY="$ready" OMA_VERDICT_T0="$T0" \
           OMA_GM_TICKS="$PWD/gm_ticks" TITLE="$(jq -r '.title // ""' pr.json)" bash base/tools/git_merge.sh 2> git_merge.log
       }
-      # 17 Dec: the merge step's own timings (tools/git_merge.sh gm_tick/gm_count) into this run's Tphases, read in this
-      # shell (gitmerge runs in a command substitution). Bounded and checked: names a-z only, at most 64 lines.
-      gm_ticks_merge() {
-        local n v
-        if [[ -s gm_ticks ]]; then
-          while read -r n v; do
-            if [[ $n == '#'* ]]; then
-              [[ ${n#\#} =~ ^[a-z]{1,24}$ && $v =~ ^[A-Za-z0-9_-]{1,16}$ ]] && TL="$TL ${n#\#}=$v"
-            elif [[ $n =~ ^[a-z]{1,24}$ && $v =~ ^[0-9]{10}$ ]]; then
-              TL="$TL $n=$(( v - T0 ))"
-            fi
-          done < <(head -n 64 gm_ticks)
-        fi
-        rm -f gm_ticks
-      }
-      rm -f gm_ticks
+      rm -f gm_ticks 2>/dev/null || :
       # Merge by git first while tools/merge_by_git is on main (delete that one file to go back to the merge API):
       # tools/git_merge.sh pushes one commit on main that adds exactly the checked file of the pinned head, with the
       # head as second parent so GitHub marks the pull request merged, after the duplicate and shortest-proof rules
