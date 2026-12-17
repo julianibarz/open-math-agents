@@ -702,7 +702,10 @@ slot_pin_matches() {
 # pack/unpack policy in the leader still wins. Ticks: gmslotfetch, gmslotgot | gmslotfail + gmslotfailrc (124: limit).
 slot_batch_limit() {
   local t=${OMA_SLOT_BATCH_TIMEOUT:-60}
-  [[ $t =~ ^[0-9]{1,9}$ ]] && t=$((10#$t)) || t=60
+  if [[ $t =~ ^-[0-9]+$ ]]; then t=5
+  elif [[ $t =~ ^[0-9]{3,}$ ]]; then t=$(( ${#t} > 3 || 10#$t > 90 ? 90 : 10#$t ))
+  elif [[ $t =~ ^[0-9]{1,2}$ ]]; then t=$((10#$t))
+  else t=60; fi
   (( t < 5 )) && t=5; (( t > 90 )) && t=90
   echo "$t"
 }
@@ -742,22 +745,39 @@ fetch_slot_batch() (
       printf '%s\n' "$head" >> "$stage/shallow" || return 1
     refs+=("refs/heads/$pr"); pins+=("$head")
   done
-  local rc=0
+  local rc=0 had_lock=0
+  [[ ! -e $MYREPO/shallow.lock ]] || had_lock=1
   timeout -k 5 "$limit" $G "${unpack[@]}" fetch -q --depth=1 --no-tags --no-write-fetch-head \
     --no-recurse-submodules "file://$stage" "${refs[@]}" || rc=$?
   if (( rc )); then
-    # A copy stopped by its limit can leave its lock behind, or a complete pack whose heads were not yet recorded as
-    # shallow: such a head's commit is present without its parent. Only this worker writes its own slot repository
-    # (other slots only read it, file://), and its copy has ended: drop the stale lock, and record those heads as the
-    # shallow boundary they were fetched as, so no later walk (the fallback's checks, the push) looks for the parent.
-    rm -f -- "$MYREPO/shallow.lock"
-    for head in "${pins[@]}"; do
-      if $G --no-lazy-fetch cat-file -e "$head^{commit}" 2>/dev/null &&
-         ! $G --no-lazy-fetch cat-file -e "$head^" 2>/dev/null &&
-         ! grep -qxF "$head" "$MYREPO/shallow" 2>/dev/null; then
-        printf '%s\n' "$head" >> "$MYREPO/shallow" || :
+    # A copy stopped by its limit (124/137) can leave its shallow.lock behind, or a complete pack whose heads were not
+    # yet recorded as shallow: such a head's commit is present without (one of) its parents, and a later walk (the
+    # fallback's checks, the push) would look for it. Repaired only after a timeout and only when no shallow.lock
+    # existed before this copy (a git from an earlier review can outlive its worker: verdict_one.sh slot_clean; its
+    # lock is never touched): the copy's own stale lock goes, and the shallow file is rewritten under a lock taken
+    # exclusively (noclobber), then renamed into place, as git does.
+    if (( (rc == 124 || rc == 137) && ! had_lock )); then
+      local -a add=()
+      local line parent missing
+      for head in "${pins[@]}"; do
+        $G --no-lazy-fetch cat-file -e "$head^{commit}" 2>/dev/null || continue
+        ! grep -qxF "$head" "$MYREPO/shallow" 2>/dev/null || continue
+        missing=0
+        while IFS= read -r line; do
+          [[ -n $line ]] || break
+          [[ $line == parent\ * ]] || continue
+          parent=${line#parent }
+          $G --no-lazy-fetch cat-file -e "$parent^{commit}" 2>/dev/null || missing=1
+        done < <($G --no-lazy-fetch cat-file commit "$head" 2>/dev/null)
+        (( missing )) && add+=("$head")
+      done
+      rm -f -- "$MYREPO/shallow.lock"
+      if (( ${#add[@]} )) && ( set -o noclobber; : > "$MYREPO/shallow.lock" ) 2>/dev/null; then
+        if { cat "$MYREPO/shallow" 2>/dev/null; printf '%s\n' "${add[@]}"; } > "$MYREPO/shallow.lock" &&
+           mv -f -- "$MYREPO/shallow.lock" "$MYREPO/shallow"; then :
+        else rm -f -- "$MYREPO/shallow.lock"; fi
       fi
-    done
+    fi
     echo "$rc" > "$PWD/gm-slot-batch.rc" 2>/dev/null || :
     return 1
   fi
