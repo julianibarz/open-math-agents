@@ -59,8 +59,12 @@ remote_growth() {
   [[ $(wc -l < fetched) -eq 2 ]]
   [[ $(tail -1 fetched) == "paced-growth $(echo refs/pull/{2..9}/head)" ]]
 }
+( OMA_SLOT_BATCH_FASTPACK=0; wave 60
+  [[ $(wc -l < fetched) -eq 1 && $(cat local_fetch) == *'fetch.unpackLimit=8'* ]] )
+# 17 Dec: by default the local sender packs without a delta search and the leader keeps the pack (every size);
+# the off-lock prefetch keeps its 15 s limit
 wave 60
-[[ $(wc -l < fetched) -eq 1 && $(cat local_fetch) == *'fetch.unpackLimit=8'* ]]
+[[ $(wc -l < fetched) -eq 1 && $(cat local_fetch) == *'-k 2 15 '*'fetch.unpackLimit=1'* ]]
 for i in {2..9}; do $G --no-lazy-fetch cat-file -e "${heads[i]}^{commit}"; done
 [[ ! -e $MYREPO/objects/info/alternates && -z $($G show-ref || :) ]]
 [[ ! -e "$Q/res/2" && -e "$Q/req/2" ]]

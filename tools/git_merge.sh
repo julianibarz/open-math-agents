@@ -690,9 +690,24 @@ slot_pin_matches() {
 # Serve the matching pins together with a single pack negotiation against
 # the leader. No slot config, hooks or persistent alternates are installed.
 # Failure leaves the original full fetch intact.
+# 17 Dec: copying heads from the workers' slots is the leader's way around GitHub's refused head reads, but it was cut
+# at 15 s: 09:25-10:03Z 5 of 7 tries failed at exactly 15 s (all with an older backlog head), the GitHub fallback then
+# failed at 90 s, and those groups published 7 of 60 requests (the rest went alone -> writer cooldown -> review again).
+# A successful try took 3-7 s; a 40-head local copy of recent heads takes ~2 s. Under the leader's lock the limit is
+# OMA_SLOT_BATCH_TIMEOUT (default 60 s, 5-180; 15 = as before); the off-lock prefetch keeps 15 s (its caller's
+# SLOT_BATCH_LIMIT). OMA_SLOT_BATCH_FASTPACK (default 1; 0 = as before): the disposable local sender packs without a
+# delta search (window 0, depth 0, compression 1) for every batch size and the leader keeps the pack as is
+# (unpackLimit 1): a local copy is CPU bound, not size bound. An explicit pack/unpack policy in the leader still wins.
+slot_batch_limit() {
+  local t=${OMA_SLOT_BATCH_TIMEOUT:-60}
+  [[ $t =~ ^[1-9][0-9]{0,2}$ ]] || t=60
+  (( t < 5 )) && t=5; (( t > 180 )) && t=180
+  echo "$t"
+}
 fetch_slot_batch() (
-  local stage record pr head src actual
+  local stage record pr head src actual limit=${SLOT_BATCH_LIMIT:-15}
   local -a refs=() pins=()
+  [[ $limit =~ ^[1-9][0-9]{0,2}$ ]] || limit=15
   [[ $MYREPO == /* && $MYREPO != *$'\n'* && -d $MYREPO/objects ]] || return 1
   stage=$(mktemp -d "$PWD/gm-objects.XXXXXXXX") || return 1
   trap 'rm -rf -- "$stage"' EXIT
@@ -701,7 +716,14 @@ fetch_slot_batch() (
   # pack/unpack policies alone and retain the original fetch on uncertainty.
   local -a unpack=()
   local policy='^(fetch\.unpacklimit|transfer\.unpacklimit|pack\.(window|threads|windowmemory))$'
-  if (( $# >= 8 && $# <= 11 )); then
+  if [[ ${OMA_SLOT_BATCH_FASTPACK:-1} != 0 ]]; then
+    if $G config --get-regexp "$policy" >/dev/null 2>&1; then
+      : # Existing policy.
+    elif [[ $? == 1 ]]; then
+      printf '\n[pack]\n\twindow = 0\n\tdepth = 0\n\tcompression = 1\n' >> "$stage/config" || return 1
+      unpack=(-c fetch.unpackLimit=1)
+    fi
+  elif (( $# >= 8 && $# <= 11 )); then
     if $G config --get-regexp "$policy" >/dev/null 2>&1; then
       : # Existing policy.
     elif [[ $? == 1 ]]; then
@@ -718,7 +740,7 @@ fetch_slot_batch() (
       printf '%s\n' "$head" >> "$stage/shallow" || return 1
     refs+=("refs/heads/$pr"); pins+=("$head")
   done
-  timeout -k 2 15 $G "${unpack[@]}" fetch -q --depth=1 --no-tags --no-write-fetch-head \
+  timeout -k 2 "$limit" $G "${unpack[@]}" fetch -q --depth=1 --no-tags --no-write-fetch-head \
     --no-recurse-submodules "file://$stage" "${refs[@]}" || return 1
   actual=$(printf '%s\n' "${pins[@]}" |
     $G --no-lazy-fetch cat-file --batch-check='%(objectname) %(objecttype)') || return 1
@@ -765,7 +787,13 @@ fetch_group() {
     else transfer_note=" prefetch-delta"; fi
   fi
   gm_count gmleadlocal "$(( ${#REQS[@]} - ${#LOCAL[@]} ))"
-  if (( ${#ready[@]} >= 3 )) && gm_tick gmslotfetch && fetch_slot_batch "${ready[@]}" 2>/dev/null; then
+  local slot_ok=0
+  if (( ${#ready[@]} >= 3 )); then
+    gm_tick gmslotfetch
+    if SLOT_BATCH_LIMIT=$(slot_batch_limit) fetch_slot_batch "${ready[@]}" 2>/dev/null; then slot_ok=1
+    else gm_tick gmslotfail; gm_count gmslotfailn "${#ready[@]}"; fi
+  fi
+  if (( slot_ok )); then
     gm_tick gmslotgot; gm_count gmleadslot "${#ready[@]}"
     transfer_note+=" slot-batch=${#ready[@]}"
     # Keep LOCAL at its original size (>=3) so the small-group branch
@@ -1263,7 +1291,7 @@ prefetch_growth_slots() {
     pins+=("$pr"$'\t'"$head"$'\t'"$src")
   done
   (( ${#pins[@]} == ${#additions[@]} && deadline - $(date +%s) >= 24 )) || return 1
-  fetch_slot_batch "${pins[@]}"
+  SLOT_BATCH_LIMIT=15 fetch_slot_batch "${pins[@]}"
 }
 
 # Fetch early arrivals once. If a second wave arrives before the turn, use
