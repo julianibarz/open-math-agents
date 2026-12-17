@@ -1376,6 +1376,8 @@ class FakeHandoff:
     def __call__(self, sql):
         with self.lock:
             self.sql.append(sql)
+            if "to_regprocedure('merger_handoff.pr_ingest_mode(text)')" in sql:
+                return 'f'  # This fixture models 035; the optional 038 intake switch is off.
             if 'merger_handoff.admission(NULL)' in sql:
                 self.admit_until = None
                 return 't'

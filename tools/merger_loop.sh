@@ -93,7 +93,7 @@ SELF="$ROOT/base/tools/merger_loop.sh"
 # control says shadow or use, or the lanes' switch says use); with it off the restart rule is exactly the base's (this
 # script alone). A reader that changed while it was off restarts the loop as soon as it is on again (READERS_SHA is
 # the readers this process started with).
-MERGER_READER_FILES=(writer_publish.py merger_spacing.sh group_receipt.py)
+MERGER_READER_FILES=(writer_publish.py merger_spacing.sh group_receipt.py pr_ingest.py)
 merger_files_sha() {  # $@ file names under base/tools: one sha1 over them (a missing file counts as a change)
   local f
   for f in "$@"; do
@@ -1921,6 +1921,7 @@ while [ "$(date -u +%s)" -lt "$END" ]; do
     trim_git_reads
   fi
   if declare -F intake_batch >/dev/null; then intake_batch "$NOW" || :; fi
+  if declare -F pr_ingest_batch >/dev/null; then pr_ingest_batch "$NOW" || :; fi
   NEW_CHECKOUT=0
   for (( i=1; i<=HIGH_SLOT; i++ )); do
     if [ -n "${SPID[$i]:-}" ] && kill -0 "${SPID[$i]}" 2>/dev/null; then continue; fi

@@ -366,6 +366,28 @@ intake_batch() {  # $1 now. The dispatcher's queue (QL from QI on): the next pul
   INTAKE_PID=$!
 }
 
+# 17 Dec 2026: the durable PR-file queue is independent of check-run discovery.
+# One ascending page per turn, resuming the database cursor. Use the same budget,
+# GitHub backoff and interval as the lightweight review intake, not its slot cap:
+# an empty check-run queue must not hide earlier PRs from the publisher watermark.
+PR_INGEST_PID="" PR_INGEST_LAST=0
+pr_ingest_batch() {
+  local now=$1 mode=off control="$ROOT/base/.github/pr-ingest"
+  [[ -z $PR_INGEST_PID ]] || ! kill -0 "$PR_INGEST_PID" 2>/dev/null || return 0
+  [[ -z $PR_INGEST_PID ]] || wait "$PR_INGEST_PID" 2>/dev/null || :
+  PR_INGEST_PID=""
+  [[ -r "$ROOT/base/tools/pr_ingest.py" && -n ${REPO:-} ]] || return 0
+  if [[ -r $control ]]; then mode=$(cat -- "$control") || mode=off; fi
+  # Match Python's single-word grammar, including surrounding whitespace.
+  [[ $mode =~ ^[[:space:]]*(use|shadow)[[:space:]]*$ || -e "$ROOT/pr-ingest-used" ]] || return 0
+  [[ ! -e $ROOT/budget_low ]] || return 0
+  (( now - PR_INGEST_LAST >= $(intake_every "$ROOT" "$now") )) || return 0
+  if declare -F github_backoff_admits >/dev/null; then github_backoff_admits "$now" || return 0; fi
+  PR_INGEST_LAST=$now
+  python3 -I "$ROOT/base/tools/pr_ingest.py" "$ROOT" "$REPO" >> "$ROOT/merger_out.txt" 2>&1 &
+  PR_INGEST_PID=$!
+}
+
 # --- review (tools/verdict_one.sh, in work_<slot>; PR, HEAD_SHA, GITHUB_WORKSPACE) ---
 
 intake_record() {  # prints the record's path when it is this run's, fresh and well formed

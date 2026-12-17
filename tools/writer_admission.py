@@ -625,7 +625,8 @@ def saved_requests(source='waiting', lanes=None):
     every = list(map(json.loads, output.splitlines()))
     reviews = [row for row in every if row.get('lane', 'pr') == 'pr']
     if lanes is not None:
-        lanes.extend(row for row in every if row.get('lane', 'pr') != 'pr')
+        # 038 intake reservations are not checked offers to give back to a lane.
+        lanes.extend(row for row in every if row.get('lane', 'pr') != 'pr' and not row.get('intake_pending'))
     for row in reviews:
         fields = row['queue_row'].split('\t')
         if (len(fields) not in (7, 8) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', fields[0])
