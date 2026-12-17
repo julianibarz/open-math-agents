@@ -693,15 +693,17 @@ slot_pin_matches() {
 # 17 Dec: copying heads from the workers' slots is the leader's way around GitHub's refused head reads, but it was cut
 # at 15 s: 09:25-10:03Z 5 of 7 tries failed at exactly 15 s (all with an older backlog head), the GitHub fallback then
 # failed at 90 s, and those groups published 7 of 60 requests (the rest went alone -> writer cooldown -> review again).
-# A successful try took 3-7 s; a 40-head local copy of recent heads takes ~2 s. Under the leader's lock the limit is
-# OMA_SLOT_BATCH_TIMEOUT (default 60 s, 5-180; 15 = as before); the off-lock prefetch keeps 15 s (its caller's
-# SLOT_BATCH_LIMIT). OMA_SLOT_BATCH_FASTPACK (default 1; 0 = as before): the disposable local sender packs without a
-# delta search (window 0, depth 0, compression 1) for every batch size and the leader keeps the pack as is
-# (unpackLimit 1): a local copy is CPU bound, not size bound. An explicit pack/unpack policy in the leader still wins.
+# A successful try took 3-7 s. Locally (Mac): one head on a main 3-5 days old adds ~5 s and ~55 MB with the old pack
+# settings, 40 recent heads take ~2 s. Under the leader's lock the limit is OMA_SLOT_BATCH_TIMEOUT (default 60 s,
+# 5-90; 15 = as before), and the wait budgets (request_can_wait, alone_can_wait) count it; the off-lock prefetch keeps
+# 15 s (its caller's SLOT_BATCH_LIMIT). OMA_SLOT_BATCH_FASTPACK=1 (default 0 = as before): the disposable local sender
+# packs without a delta search (window 0, depth 0, compression 1) for every batch size and the leader keeps the pack
+# (unpackLimit 1): 2-4x faster locally, up to ~2.4x bigger (~145 MB for 40 heads, removed by slot_clean). An explicit
+# pack/unpack policy in the leader still wins. Ticks: gmslotfetch, gmslotgot | gmslotfail + gmslotfailrc (124: limit).
 slot_batch_limit() {
   local t=${OMA_SLOT_BATCH_TIMEOUT:-60}
-  [[ $t =~ ^[1-9][0-9]{0,2}$ ]] || t=60
-  (( t < 5 )) && t=5; (( t > 180 )) && t=180
+  [[ $t =~ ^[0-9]{1,9}$ ]] && t=$((10#$t)) || t=60
+  (( t < 5 )) && t=5; (( t > 90 )) && t=90
   echo "$t"
 }
 fetch_slot_batch() (
@@ -715,8 +717,8 @@ fetch_slot_batch() (
   # Limit delta search in the disposable local sender only. Leave explicit
   # pack/unpack policies alone and retain the original fetch on uncertainty.
   local -a unpack=()
-  local policy='^(fetch\.unpacklimit|transfer\.unpacklimit|pack\.(window|threads|windowmemory))$'
-  if [[ ${OMA_SLOT_BATCH_FASTPACK:-1} != 0 ]]; then
+  local policy='^(fetch\.unpacklimit|transfer\.unpacklimit|pack\.(window|threads|windowmemory|depth|compression)|core\.compression)$'
+  if [[ ${OMA_SLOT_BATCH_FASTPACK:-0} == 1 ]]; then
     if $G config --get-regexp "$policy" >/dev/null 2>&1; then
       : # Existing policy.
     elif [[ $? == 1 ]]; then
@@ -740,8 +742,25 @@ fetch_slot_batch() (
       printf '%s\n' "$head" >> "$stage/shallow" || return 1
     refs+=("refs/heads/$pr"); pins+=("$head")
   done
-  timeout -k 2 "$limit" $G "${unpack[@]}" fetch -q --depth=1 --no-tags --no-write-fetch-head \
-    --no-recurse-submodules "file://$stage" "${refs[@]}" || return 1
+  local rc=0
+  timeout -k 5 "$limit" $G "${unpack[@]}" fetch -q --depth=1 --no-tags --no-write-fetch-head \
+    --no-recurse-submodules "file://$stage" "${refs[@]}" || rc=$?
+  if (( rc )); then
+    # A copy stopped by its limit can leave its lock behind, or a complete pack whose heads were not yet recorded as
+    # shallow: such a head's commit is present without its parent. Only this worker writes its own slot repository
+    # (other slots only read it, file://), and its copy has ended: drop the stale lock, and record those heads as the
+    # shallow boundary they were fetched as, so no later walk (the fallback's checks, the push) looks for the parent.
+    rm -f -- "$MYREPO/shallow.lock"
+    for head in "${pins[@]}"; do
+      if $G --no-lazy-fetch cat-file -e "$head^{commit}" 2>/dev/null &&
+         ! $G --no-lazy-fetch cat-file -e "$head^" 2>/dev/null &&
+         ! grep -qxF "$head" "$MYREPO/shallow" 2>/dev/null; then
+        printf '%s\n' "$head" >> "$MYREPO/shallow" || :
+      fi
+    done
+    echo "$rc" > "$PWD/gm-slot-batch.rc" 2>/dev/null || :
+    return 1
+  fi
   actual=$(printf '%s\n' "${pins[@]}" |
     $G --no-lazy-fetch cat-file --batch-check='%(objectname) %(objecttype)') || return 1
   [[ $actual == "$(printf '%s commit\n' "${pins[@]}")" ]]
@@ -790,8 +809,14 @@ fetch_group() {
   local slot_ok=0
   if (( ${#ready[@]} >= 3 )); then
     gm_tick gmslotfetch
+    gm_count gmslotlimit "$(slot_batch_limit)"; gm_count gmslotfast "${OMA_SLOT_BATCH_FASTPACK:-0}"
+    rm -f gm-slot-batch.rc
     if SLOT_BATCH_LIMIT=$(slot_batch_limit) fetch_slot_batch "${ready[@]}" 2>/dev/null; then slot_ok=1
-    else gm_tick gmslotfail; gm_count gmslotfailn "${#ready[@]}"; fi
+    else
+      gm_tick gmslotfail; gm_count gmslotfailn "${#ready[@]}"
+      gm_count gmslotfailrc "$(cat gm-slot-batch.rc 2>/dev/null || echo 1)"
+    fi
+    rm -f gm-slot-batch.rc
   fi
   if (( slot_ok )); then
     gm_tick gmslotgot; gm_count gmleadslot "${#ready[@]}"
@@ -1021,7 +1046,7 @@ request_can_wait() {  # $1: request name, "<epoch ns>.<pr>.<pid>[.handoff]"
   local born=${1#.} now
   born=${born:0:10}; now=$(date +%s)
   [[ $born =~ ^[1-9][0-9]{9}$ && ${gap:-} =~ ^[0-9]+$ && ! -e "$Q/req/.rq.$1" ]] &&
-    (( now - born + 90 + 10#$gap + FETCH_TIMEOUT + PUSH_TIMEOUT + 30 + 120 < 1200 ))
+    (( now - born + 90 + 10#$gap + $(slot_batch_limit) + 5 + FETCH_TIMEOUT + PUSH_TIMEOUT + 30 + 120 < 1200 ))
 }
 # Writer spacing: can request $1 wait for the next paced turn? Timed from its worker's whole verdict (.t0, its
 # OMA_VERDICT_T0), with the gap still to run on the shared clock (and a reserved next turn, as retry_shared_group).
@@ -1034,8 +1059,9 @@ alone_can_wait() {
     read -r reserved < "$GITHUB_WORKSPACE/writer-next-push" && [[ $reserved =~ ^[0-9]{1,10}$ ]] || return 1
     (( reserved - now <= gap )) || gap=$((reserved - now))
   fi
-  # the verdict's age, the gap, one more full attempt by the next leader (fetch, push, check), 120 s spare, inside 1200
-  (( now - t0 + gap + FETCH_TIMEOUT + PUSH_TIMEOUT + 30 + 120 < 1200 ))
+  # the verdict's age, the gap, one more full attempt by the next leader (slot copy, fetch, push, check), 120 s spare,
+  # inside 1200
+  (( now - t0 + gap + $(slot_batch_limit) + 5 + FETCH_TIMEOUT + PUSH_TIMEOUT + 30 + 120 < 1200 ))
 }
 # True while a request handed back alone may still need the main lock: its result is unread, or its worker (alive,
 # the pid in its name) marked that it went to merge_alone.

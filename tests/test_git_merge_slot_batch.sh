@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # fetch_slot_batch (17 Dec): heads copied from the workers' slot repositories with a limit of OMA_SLOT_BATCH_TIMEOUT
-# under the leader's lock (default 60 s, clamped 5-180; the off-lock prefetch keeps 15 s) and, with
-# OMA_SLOT_BATCH_FASTPACK (default 1), a sender that packs without a delta search for every batch size.
+# under the leader's lock (default 60 s, clamped 5-90; the off-lock prefetch keeps 15 s) and, with
+# OMA_SLOT_BATCH_FASTPACK=1 (default 0), a sender that packs without a delta search for every batch size.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
@@ -12,13 +12,17 @@ declare -F slot_batch_limit >/dev/null && declare -F fetch_slot_batch >/dev/null
 [[ $(unset OMA_SLOT_BATCH_TIMEOUT; slot_batch_limit) == 60 ]]
 [[ $(OMA_SLOT_BATCH_TIMEOUT=15 slot_batch_limit) == 15 ]]
 [[ $(OMA_SLOT_BATCH_TIMEOUT=2 slot_batch_limit) == 5 ]]
-[[ $(OMA_SLOT_BATCH_TIMEOUT=999 slot_batch_limit) == 180 ]]
+[[ $(OMA_SLOT_BATCH_TIMEOUT=999 slot_batch_limit) == 90 ]]
+[[ $(OMA_SLOT_BATCH_TIMEOUT=1000 slot_batch_limit) == 90 ]]
+[[ $(OMA_SLOT_BATCH_TIMEOUT=075 slot_batch_limit) == 75 ]]
 [[ $(OMA_SLOT_BATCH_TIMEOUT=abc slot_batch_limit) == 60 ]]
 [[ $(OMA_SLOT_BATCH_TIMEOUT='1;x' slot_batch_limit) == 60 ]]
 # call sites: the leader uses slot_batch_limit, the off-lock prefetch 15 s
 grep -q 'SLOT_BATCH_LIMIT=$(slot_batch_limit) fetch_slot_batch "${ready\[@\]}"' "$ROOT/tools/git_merge.sh"
 grep -q 'SLOT_BATCH_LIMIT=15 fetch_slot_batch "${pins\[@\]}"' "$ROOT/tools/git_merge.sh"
-grep -q 'timeout -k 2 "$limit" $G' "$ROOT/tools/git_merge.sh"
+grep -q 'timeout -k 5 "$limit" $G' "$ROOT/tools/git_merge.sh"
+# the wait budgets count the copy
+[[ $(grep -c '$(slot_batch_limit) + 5 + FETCH_TIMEOUT + PUSH_TIMEOUT' "$ROOT/tools/git_merge.sh") == 2 ]]
 # real repositories: an upstream, a leader with main, three worker slots each holding one PR head
 cd "$W"
 git init -q -b main up && ( cd up && mkdir proofs && echo a > proofs/a.lean && git add -A && git commit -qm main )
@@ -40,18 +44,44 @@ done
 exec "$real_git" "\$@"
 EOS
 chmod +x bin/git
+# default (FASTPACK off) and 3 heads: the old sender (no pack section)
 PATH="$W/bin:$PATH" SLOT_BATCH_LIMIT=60 fetch_slot_batch "${records[@]}"
 for r in "${records[@]}"; do IFS=$'\t' read -r _ h _ <<< "$r"; [[ $($G cat-file -t "$h") == commit ]]; done
-grep -q 'window = 0' stage-config && grep -q 'compression = 1' stage-config
-# FASTPACK=0 and 3 heads: the old sender (no pack section)
-git clone -q --bare up leader2.git; MYREPO=$W/leader2.git; G="git --git-dir=$MYREPO"; rm -f stage-config
-PATH="$W/bin:$PATH" OMA_SLOT_BATCH_FASTPACK=0 SLOT_BATCH_LIMIT=60 fetch_slot_batch "${records[@]}"
 ! grep -q '\[pack\]' stage-config
-# an explicit pack policy in the leader wins
+# FASTPACK=1 on a fresh leader: window 0, compression 1, and the heads arrive
+git clone -q --bare up leader2.git; MYREPO=$W/leader2.git; G="git --git-dir=$MYREPO"; rm -f stage-config
+PATH="$W/bin:$PATH" OMA_SLOT_BATCH_FASTPACK=1 SLOT_BATCH_LIMIT=60 fetch_slot_batch "${records[@]}"
+for r in "${records[@]}"; do IFS=$'\t' read -r _ h _ <<< "$r"; [[ $($G cat-file -t "$h") == commit ]]; done
+grep -q 'window = 0' stage-config && grep -q 'compression = 1' stage-config
+# an explicit pack policy in the leader wins (compression too)
 git clone -q --bare up leader3.git; MYREPO=$W/leader3.git; G="git --git-dir=$MYREPO"; rm -f stage-config
-$G config pack.window 7
-PATH="$W/bin:$PATH" SLOT_BATCH_LIMIT=60 fetch_slot_batch "${records[@]}"
-! grep -q 'window = 0' stage-config
+$G config pack.compression 9
+PATH="$W/bin:$PATH" OMA_SLOT_BATCH_FASTPACK=1 SLOT_BATCH_LIMIT=60 fetch_slot_batch "${records[@]}"
+! grep -q '\[pack\]' stage-config
+# a copy stopped at its limit after the pack landed but before the shallow update: the stale lock goes and the heads
+# become shallow boundaries (no walk looks for their missing parents); the copy reports the timeout
+# (a shallow leader on a newer main, as on the runner: the heads' parents, an older main, are not in it)
+( cd up && echo b > proofs/b.lean && git add -A && git commit -qm main2 )
+git clone -q --bare --depth 1 "file://$W/up" leader4.git; MYREPO=$W/leader4.git; G="git --git-dir=$MYREPO"
+mkdir bin2 && cat > bin2/git <<EOS
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if [[ \$a == file://* ]]; then
+    "$real_git" "\$@" || exit 1
+    : > "$MYREPO/shallow"; : > "$MYREPO/shallow.lock"
+    exit 124
+  fi
+done
+exec "$real_git" "\$@"
+EOS
+chmod +x bin2/git
+mkdir w4 && cd w4
+! PATH="$W/bin2:$PATH" SLOT_BATCH_LIMIT=60 fetch_slot_batch "${records[@]}"
+[[ $(cat gm-slot-batch.rc) == 124 && ! -e $MYREPO/shallow.lock ]]
+for r in "${records[@]}"; do IFS=$'\t' read -r _ h _ <<< "$r"; grep -qxF "$h" "$MYREPO/shallow"; done
+for r in "${records[@]}"; do IFS=$'\t' read -r _ h _ <<< "$r"; [[ $($G rev-list "$h" | wc -l) == 1 ]]; done
+cd "$W"
+MYREPO=$W/leader.git; G="git --git-dir=$MYREPO"
 # a head no slot holds fails the batch (the caller falls back)
 MYREPO=$W/leader.git; G="git --git-dir=$MYREPO"
 bad=("9"$'\t'"0123456789012345678901234567890123456789"$'\t'"$W/slot1/.git")
