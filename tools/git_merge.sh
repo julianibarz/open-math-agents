@@ -858,8 +858,12 @@ fetch_slot_batch() (
 # OMA_LOCAL_MAIN_COPY=0 turns it off. Ticks: gmmainlocal (copied) | gmmainlocalfail (found, copy failed).
 local_main_limit() {
   local t=${OMA_LOCAL_MAIN_TIMEOUT:-20}
-  [[ $t =~ ^[0-9]{1,2}$ ]] || t=20
-  t=$((10#$t)); (( t < 5 )) && t=5; (( t > 30 )) && t=30
+  if [[ $t =~ ^-[0-9]+$ ]]; then t=5
+  elif [[ $t =~ ^[0-9]+$ ]]; then
+    while [[ $t == 0?* ]]; do t=${t#0}; done
+    if (( ${#t} > 2 )); then t=30; else t=$((10#$t)); fi
+  else t=20; fi
+  (( t < 5 )) && t=5; (( t > 30 )) && t=30
   echo "$t"
 }
 copy_local_main() {
@@ -1005,19 +1009,9 @@ confirm_paced_refs() {
   local -a eligible=() moved=()
   # Exit 75 means the second read was already spent on an exact Git v2
   # advertisement. All other failures retain the ordinary Git fallback.
-  local read_status=0 api_first=0
-  # 17 Dec: under the lock the Git reads took 21-22 s (and often failed into the API read anyway); the API read is one
-  # GraphQL call. With merger-api-refs on it goes first (OMA_PACED_API_FIRST=0: Git first, as before). A failed or
-  # incomplete API answer still falls through to the Git reads below.
-  if [[ ${OMA_PACED_API_FIRST:-1} == 1 ]] && api_refs_on &&
-     python3 -I base/tools/verify_writer_head.py --api-refs "${group_refs[@]}" > gm_live_refs 2>/dev/null &&
-     grep -q $'\trefs/heads/main$' gm_live_refs; then
-    api_first=1; gm_tick gmrefsapi
-  else
-    python3 -I base/tools/verify_writer_head.py --paced-group "${group_refs[@]}" > gm_live_refs || read_status=$?
-  fi
-  if (( api_first )) && transfer_note+=" live=api" && live_api=1 ||
-     { (( read_status == 0 )) && [[ -s gm_live_refs ]]; } ||
+  local read_status=0
+  python3 -I base/tools/verify_writer_head.py --paced-group "${group_refs[@]}" > gm_live_refs || read_status=$?
+  if { (( read_status == 0 )) && [[ -s gm_live_refs ]]; } ||
       { (( read_status != 75 )) && timeout -k 1 12 $G ls-remote --refs origin "${group_refs[@]}" > gm_live_refs; } ||
       { api_refs_on && python3 -I base/tools/verify_writer_head.py --api-refs "${group_refs[@]}" > gm_live_refs 2>/dev/null &&
         grep -q $'\trefs/heads/main$' gm_live_refs && transfer_note+=" live=api" && live_api=1; }; then
