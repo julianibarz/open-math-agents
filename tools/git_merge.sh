@@ -778,8 +778,8 @@ fetch_slot_batch() (
       if (( ${#add[@]} )) &&
          { [[ ! -e $MYREPO/shallow ]] || cat "$MYREPO/shallow"; } > "$MYREPO/shallow.lock" &&
          printf '%s\n' "${add[@]}" >> "$MYREPO/shallow.lock" &&
-         mv -f -- "$MYREPO/shallow.lock" "$MYREPO/shallow"; then
-        lock_held=0
+         { lock_held=0; mv -f -- "$MYREPO/shallow.lock" "$MYREPO/shallow"; }; then
+        :   # (cleared before the rename: a signal now leaves at worst our lock behind, for slot_clean)
       else
         rm -f -- "$MYREPO/shallow.lock"; lock_held=0
       fi
