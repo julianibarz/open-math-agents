@@ -779,6 +779,7 @@ fetch_group() {
       # its own request. Keep the pinned objects already in the leader.
       if (( ${#wants[@]} )); then
         timeout -k 5 "$FETCH_TIMEOUT" $G fetch -q --no-tags --depth 1 origin "${wants[@]}" || return 1
+        gm_tick gmghmain
       fi
       fetch_missing_from_slots
       gm_tick gmslotsdone
