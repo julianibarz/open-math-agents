@@ -779,7 +779,9 @@ fetch_slot_batch() (
   [[ $min_mb =~ ^[0-9]{1,7}$ ]] || min_mb=4096
   if [[ $fast == 1 ]]; then
     free_mb=$(df -Pm -- "$MYREPO" 2>/dev/null | awk 'NR == 2 { print $4 }') || free_mb=""
-    [[ $free_mb =~ ^[0-9]+$ ]] && (( free_mb >= 10#$min_mb )) || fast=0
+    if ! [[ $free_mb =~ ^[0-9]+$ ]] || (( free_mb < 10#$min_mb )); then
+      fast=0; ! declare -F gm_count >/dev/null || gm_count gmslotlowdisk "${free_mb:-unknown}" || :
+    fi
   fi
   if [[ $fast == 1 ]]; then
     if $G config --get-regexp "$policy" >/dev/null 2>&1; then

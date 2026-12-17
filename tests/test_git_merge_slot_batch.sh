@@ -3,6 +3,7 @@
 # under the leader's lock (default 60 s, clamped 5-90; the off-lock prefetch keeps 15 s) and, with
 # OMA_SLOT_BATCH_FASTPACK=1 (the default; 0 = old rule), a sender that packs without a delta search for every batch size.
 set -euo pipefail
+unset OMA_SLOT_BATCH_FASTPACK OMA_SLOT_BATCH_FASTPACK_MIN_MB
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
@@ -58,7 +59,8 @@ for r in "${records[@]}"; do IFS=$'\t' read -r _ h _ <<< "$r"; [[ $($G cat-file 
 git clone -q --bare up leader2.git; MYREPO=$W/leader2.git; G="git --git-dir=$MYREPO"; rm -f stage-config
 ( unset OMA_SLOT_BATCH_FASTPACK; PATH="$W/bin:$PATH" SLOT_BATCH_LIMIT=60 fetch_slot_batch "${records[@]}" )
 for r in "${records[@]}"; do IFS=$'\t' read -r _ h _ <<< "$r"; [[ $($G cat-file -t "$h") == commit ]]; done
-grep -q 'window = 0' stage-config && grep -q 'compression = 1' stage-config
+grep -q 'window = 0' stage-config
+grep -q 'compression = 1' stage-config
 # 27 heads unset (default on): no 24-head cutoff; the leader keeps the pack (unpackLimit 1)
 for n in $(seq 11 37); do
   git clone -q up "slot$n"
@@ -69,7 +71,9 @@ git clone -q --bare up leaderF6.git; MYREPO=$W/leaderF6.git; G="git --git-dir=$M
 packs0=$(find "$MYREPO/objects/pack" -name "*.pack" | wc -l)
 ( unset OMA_SLOT_BATCH_FASTPACK; PATH="$W/bin:$PATH" SLOT_BATCH_LIMIT=60 fetch_slot_batch "${big[@]}" )
 for r in "${big[@]}"; do IFS=$'\t' read -r _ h _ <<< "$r"; [[ $($G cat-file -t "$h") == commit ]]; done
-grep -q 'window = 0' stage-config && grep -q 'depth = 0' stage-config && grep -q 'compression = 1' stage-config
+grep -q 'window = 0' stage-config
+grep -q 'depth = 0' stage-config
+grep -q 'compression = 1' stage-config
 (( $(find "$MYREPO/objects/pack" -name "*.pack" | wc -l) > packs0 ))
 # too little free disk: the old rule (25+ heads: no pack section)
 git clone -q --bare up leaderF7.git; MYREPO=$W/leaderF7.git; G="git --git-dir=$MYREPO"; rm -f stage-config
