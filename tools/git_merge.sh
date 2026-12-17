@@ -703,8 +703,9 @@ slot_pin_matches() {
 slot_batch_limit() {
   local t=${OMA_SLOT_BATCH_TIMEOUT:-60}
   if [[ $t =~ ^-[0-9]+$ ]]; then t=5
-  elif [[ $t =~ ^[0-9]{3,}$ ]]; then t=$(( ${#t} > 3 || 10#$t > 90 ? 90 : 10#$t ))
-  elif [[ $t =~ ^[0-9]{1,2}$ ]]; then t=$((10#$t))
+  elif [[ $t =~ ^[0-9]+$ ]]; then
+    while [[ $t == 0?* ]]; do t=${t#0}; done
+    if (( ${#t} > 3 )); then t=90; else t=$((10#$t)); fi
   else t=60; fi
   (( t < 5 )) && t=5; (( t > 90 )) && t=90
   echo "$t"
@@ -715,7 +716,8 @@ fetch_slot_batch() (
   [[ $limit =~ ^[1-9][0-9]{0,2}$ ]] || limit=15
   [[ $MYREPO == /* && $MYREPO != *$'\n'* && -d $MYREPO/objects ]] || return 1
   stage=$(mktemp -d "$PWD/gm-objects.XXXXXXXX") || return 1
-  trap 'rm -rf -- "$stage"' EXIT
+  local lock_held=0
+  trap 'rm -rf -- "$stage"; (( ! lock_held )) || rm -f -- "$MYREPO/shallow.lock"' EXIT
   git init -q --bare --template= "$stage" || return 1
   # Limit delta search in the disposable local sender only. Leave explicit
   # pack/unpack policies alone and retain the original fetch on uncertainty.
@@ -750,13 +752,15 @@ fetch_slot_batch() (
   timeout -k 5 "$limit" $G "${unpack[@]}" fetch -q --depth=1 --no-tags --no-write-fetch-head \
     --no-recurse-submodules "file://$stage" "${refs[@]}" || rc=$?
   if (( rc )); then
-    # A copy stopped by its limit (124/137) can leave its shallow.lock behind, or a complete pack whose heads were not
-    # yet recorded as shallow: such a head's commit is present without (one of) its parents, and a later walk (the
-    # fallback's checks, the push) would look for it. Repaired only after a timeout and only when no shallow.lock
-    # existed before this copy (a git from an earlier review can outlive its worker: verdict_one.sh slot_clean; its
-    # lock is never touched): the copy's own stale lock goes, and the shallow file is rewritten under a lock taken
-    # exclusively (noclobber), then renamed into place, as git does.
-    if (( (rc == 124 || rc == 137) && ! had_lock )); then
+    # A copy stopped by its limit (124/137) can leave a complete pack whose heads were not yet recorded as shallow:
+    # such a head's commit is present without (one of) its parents, and a later walk (the fallback's checks, the push)
+    # would look for it. Repaired only after a timeout, only when no shallow.lock existed before this copy, and only
+    # under shallow.lock taken here with noclobber (a git of an earlier review can outlive its worker: verdict_one.sh
+    # slot_clean). An existing lock is never removed here (git drops its own on TERM; one left by the KILL fails the
+    # fallback fetch for this group and slot_clean removes it once the slot is idle). The shallow file is rewritten and
+    # renamed into place, as git does; the heads to add are read only while the lock is held.
+    if (( (rc == 124 || rc == 137) && ! had_lock )) && ( set -o noclobber; : > "$MYREPO/shallow.lock" ) 2>/dev/null; then
+      lock_held=1
       local -a add=()
       local line parent missing
       for head in "${pins[@]}"; do
@@ -771,11 +775,13 @@ fetch_slot_batch() (
         done < <($G --no-lazy-fetch cat-file commit "$head" 2>/dev/null)
         (( missing )) && add+=("$head")
       done
-      rm -f -- "$MYREPO/shallow.lock"
-      if (( ${#add[@]} )) && ( set -o noclobber; : > "$MYREPO/shallow.lock" ) 2>/dev/null; then
-        if { cat "$MYREPO/shallow" 2>/dev/null; printf '%s\n' "${add[@]}"; } > "$MYREPO/shallow.lock" &&
-           mv -f -- "$MYREPO/shallow.lock" "$MYREPO/shallow"; then :
-        else rm -f -- "$MYREPO/shallow.lock"; fi
+      if (( ${#add[@]} )) &&
+         { [[ ! -e $MYREPO/shallow ]] || cat "$MYREPO/shallow"; } > "$MYREPO/shallow.lock" &&
+         printf '%s\n' "${add[@]}" >> "$MYREPO/shallow.lock" &&
+         mv -f -- "$MYREPO/shallow.lock" "$MYREPO/shallow"; then
+        lock_held=0
+      else
+        rm -f -- "$MYREPO/shallow.lock"; lock_held=0
       fi
     fi
     echo "$rc" > "$PWD/gm-slot-batch.rc" 2>/dev/null || :

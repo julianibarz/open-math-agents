@@ -17,6 +17,10 @@ declare -F slot_batch_limit >/dev/null && declare -F fetch_slot_batch >/dev/null
 [[ $(OMA_SLOT_BATCH_TIMEOUT=075 slot_batch_limit) == 75 ]]
 [[ $(OMA_SLOT_BATCH_TIMEOUT=12345678901 slot_batch_limit) == 90 ]]
 [[ $(OMA_SLOT_BATCH_TIMEOUT=-3 slot_batch_limit) == 5 ]]
+[[ $(OMA_SLOT_BATCH_TIMEOUT=0075 slot_batch_limit) == 75 ]]
+[[ $(OMA_SLOT_BATCH_TIMEOUT=0005 slot_batch_limit) == 5 ]]
+[[ $(OMA_SLOT_BATCH_TIMEOUT=0000 slot_batch_limit) == 5 ]]
+[[ $(OMA_SLOT_BATCH_TIMEOUT=00091 slot_batch_limit) == 90 ]]
 [[ $(OMA_SLOT_BATCH_TIMEOUT=abc slot_batch_limit) == 60 ]]
 [[ $(OMA_SLOT_BATCH_TIMEOUT='1;x' slot_batch_limit) == 60 ]]
 # call sites: the leader uses slot_batch_limit, the off-lock prefetch 15 s
@@ -70,13 +74,14 @@ git clone -q up slot5
 ( cd slot5 && git checkout -q -b side HEAD~1 && echo s > proofs/s.lean && git add -A && git commit -qm side &&
   git checkout -q main && git merge -q --no-ff --no-edit side )
 records+=("5"$'\t'"$(git -C slot5 rev-parse HEAD)"$'\t'"$W/slot5/.git")
-# the fake copy: the real fetch, then the shallow record undone and exit $FAKE_RC (as if stopped just before the update)
+# the fake copy: the real fetch, then the shallow record undone and exit $FAKE_RC (as if stopped just before the
+# update; git removed its own lock on TERM)
 mkdir bin2 && cat > bin2/git <<EOS
 #!/usr/bin/env bash
 for a in "\$@"; do
   if [[ \$a == file://* ]]; then
-    "$real_git" "\$@" || exit 1
-    : > "\$MYREPO/shallow"; [[ \${FAKE_LOCK:-1} == 0 ]] || : > "\$MYREPO/shallow.lock"
+    "$real_git" "\$@" || exit "\${FAKE_RC:-124}"
+    : > "\$MYREPO/shallow"
     exit "\${FAKE_RC:-124}"
   fi
 done
@@ -92,12 +97,24 @@ for r in "${records[@]}"; do IFS=$'\t' read -r _ h _ <<< "$r"; [[ $($G rev-list 
 # not a timeout (another git held the lock: 128): nothing repaired, the lock left alone
 git clone -q --bare --depth 1 "file://$W/up" ../leader5.git; MYREPO=$W/leader5.git; G="git --git-dir=$MYREPO"
 ! PATH="$W/bin2:$PATH" FAKE_RC=128 SLOT_BATCH_LIMIT=60 fetch_slot_batch "${records[@]}"
-[[ $(cat gm-slot-batch.rc) == 128 && -e $MYREPO/shallow.lock && ! -s $MYREPO/shallow ]]
+[[ $(cat gm-slot-batch.rc) == 128 && ! -e $MYREPO/shallow.lock && ! -s $MYREPO/shallow ]]
+# a lock taken after the copy started (an outliving git): never removed, nothing repaired
+git clone -q --bare --depth 1 "file://$W/up" ../leader7.git; MYREPO=$W/leader7.git; G="git --git-dir=$MYREPO"
+cat > "$W/bin3-git" <<EOS
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if [[ \$a == file://* ]]; then "$real_git" "\$@"; : > "\$MYREPO/shallow"; echo theirs > "\$MYREPO/shallow.lock"; exit 124; fi
+done
+exec "$real_git" "\$@"
+EOS
+mkdir -p "$W/bin3" && mv "$W/bin3-git" "$W/bin3/git" && chmod +x "$W/bin3/git"
+! PATH="$W/bin3:$PATH" SLOT_BATCH_LIMIT=60 fetch_slot_batch "${records[@]}"
+[[ $(cat gm-slot-batch.rc) == 124 && $(cat "$MYREPO/shallow.lock") == theirs && ! -s $MYREPO/shallow ]]
 # a lock that existed before the copy (a surviving git of an earlier review): never touched
 git clone -q --bare --depth 1 "file://$W/up" ../leader6.git; MYREPO=$W/leader6.git; G="git --git-dir=$MYREPO"
 echo theirs > "$MYREPO/shallow.lock"; before=$(cat "$MYREPO/shallow")
-! PATH="$W/bin2:$PATH" FAKE_LOCK=0 SLOT_BATCH_LIMIT=60 fetch_slot_batch "${records[@]}" 2>/dev/null
-[[ $(cat "$MYREPO/shallow.lock") == theirs && $(cat "$MYREPO/shallow") == "$before" ]]
+! PATH="$W/bin2:$PATH" SLOT_BATCH_LIMIT=60 fetch_slot_batch "${records[@]}" 2>/dev/null
+[[ $(cat gm-slot-batch.rc) == 124 && $(cat "$MYREPO/shallow.lock") == theirs && $(cat "$MYREPO/shallow") == "$before" ]]
 cd "$W"
 MYREPO=$W/leader.git; G="git --git-dir=$MYREPO"
 # a head no slot holds fails the batch (the caller falls back)
