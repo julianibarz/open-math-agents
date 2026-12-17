@@ -1325,8 +1325,24 @@ case "$VERDICT" in
         local ready=no
         jq -e '.draft == false' pr.json >/dev/null && ready=yes
         PR="$PR" HEAD_SHA="$HEAD_SHA" FPATH="$FPATH" MODE="$MODE" OMA_WRITER_READY="$ready" OMA_VERDICT_T0="$T0" \
-          TITLE="$(jq -r '.title // ""' pr.json)" bash base/tools/git_merge.sh 2> git_merge.log
+          OMA_GM_TICKS="$PWD/gm_ticks" TITLE="$(jq -r '.title // ""' pr.json)" bash base/tools/git_merge.sh 2> git_merge.log
       }
+      # 17 Dec: the merge step's own timings (tools/git_merge.sh gm_tick/gm_count) into this run's Tphases, read in this
+      # shell (gitmerge runs in a command substitution). Bounded and checked: names a-z only, at most 64 lines.
+      gm_ticks_merge() {
+        local n v
+        if [[ -s gm_ticks ]]; then
+          while read -r n v; do
+            if [[ $n == '#'* ]]; then
+              [[ ${n#\#} =~ ^[a-z]{1,24}$ && $v =~ ^[A-Za-z0-9_-]{1,16}$ ]] && TL="$TL ${n#\#}=$v"
+            elif [[ $n =~ ^[a-z]{1,24}$ && $v =~ ^[0-9]{10}$ ]]; then
+              TL="$TL $n=$(( v - T0 ))"
+            fi
+          done < <(head -n 64 gm_ticks)
+        fi
+        rm -f gm_ticks
+      }
+      rm -f gm_ticks
       # Merge by git first while tools/merge_by_git is on main (delete that one file to go back to the merge API):
       # tools/git_merge.sh pushes one commit on main that adds exactly the checked file of the pinned head, with the
       # head as second parent so GitHub marks the pull request merged, after the duplicate and shortest-proof rules
@@ -1338,6 +1354,7 @@ case "$VERDICT" in
         if (( ${EARLY_ON_MAIN:-0} )); then
           GMRC=2; echo "already on main ($FPATH listed at $lint_main)" > git_merge.log; echo "git merge (2): already on main, seen before the group turn"
         elif GM="$(gitmerge)"; then MERGED=1; MERGE_SHA="$GM"; echo "merged by git: $GM"; else GMRC=$?; echo "git merge ($GMRC): $(tail -c 300 git_merge.log)"; fi
+        gm_ticks_merge
       fi
       if [ "$GMRC" = 3 ]; then exit 1; fi  # The original review row stays available after a deferred grouped push.
       if [ "$GMRC" = 4 ]; then land_audit_hold "on the main it was to be pushed on"; fi
@@ -1409,6 +1426,7 @@ case "$VERDICT" in
       # #7562, #7031 stayed open for a day): the same merge by git, if not tried above.
       if [ "$MERGED" = 0 ] && [ ! -f base/tools/merge_by_git ] && printf '%s' "$OUT" | grep -q "not accessible by integration" && [ -f base/tools/git_merge.sh ]; then
         if GM="$(gitmerge)"; then MERGED=1; MERGE_SHA="$GM"; echo "merged by git: $GM"; else GMRC=$?; echo "git merge ($GMRC): $(tail -c 300 git_merge.log)"; fi
+        gm_ticks_merge
       fi
       fi
       if [ "$GMRC" = 3 ]; then exit 1; fi

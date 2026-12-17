@@ -52,6 +52,18 @@ note_failfast() {  # $1 the read's stderr file
   date -u +%s >> "$OMA_FAILFAST_FILE" 2>/dev/null || :
 }
 alternate_head=0 current_seen=""
+# 17 Dec: merge-step timings for the worker's Tphases. tools/verdict_one.sh sets OMA_GM_TICKS and adds these lines to
+# its Tphases after this script returns (merger_loop.sh copies only the group commit line of git_merge.log to vlog.txt).
+# "<name> <epoch>" becomes name=<seconds since the verdict started>; "#<name> <value>" is copied as name=<value>.
+# Measurement only: nothing reads them back here.
+gm_tick() {
+  [[ -n ${OMA_GM_TICKS:-} ]] || return 0
+  printf '%s %s\n' "$1" "${EPOCHSECONDS:-$(date +%s)}" >> "$OMA_GM_TICKS" 2>/dev/null || :
+}
+gm_count() {
+  [[ -n ${OMA_GM_TICKS:-} ]] || return 0
+  printf '#%s %s\n' "$1" "$2" >> "$OMA_GM_TICKS" 2>/dev/null || :
+}
 # 16 Dec: .github/merger-api-refs 'on': live refs are confirmed through one GraphQL query first (verify_writer_head.py
 # --api-refs, the API budget was 97% unused) and read through Git only when the API does not confirm them: 42 of 64
 # merge-step failures 15:11-15:43Z were this head check finding GitHub's Git reads refused, after a finished review.
@@ -187,13 +199,16 @@ read_slow_group_head() {
 }
 
 verify_current_head || fail "the pull request's head moved (refs/pull/$PR/head: ${current_seen:-unread}, checked $HEAD_SHA)"
+gm_tick gmheadok
 if [[ -z $pooled_blob ]] && ! $G --no-lazy-fetch cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null && ! pool_checked_addition; then
+  gm_tick gmheadfetch
   if (( alternate_head )); then
     timeout -k 1 30 $G fetch -q --no-tags --depth 2 origin "refs/pull/$PR/merge" &&
       [[ $($G rev-parse --verify 'FETCH_HEAD^2') == "$HEAD_SHA" ]] || fail "cannot fetch the confirmed head" 3
   else
     $G fetch -q --no-tags --depth 1 origin "refs/pull/$PR/head" || fail "cannot fetch the head"
   fi
+  gm_tick gmheadgot
 fi
 if [[ -z $pooled_blob ]]; then
   BLOB=$($G rev-parse "$HEAD_SHA:$FPATH" 2>/dev/null) || fail "the file is not in the head"
@@ -437,6 +452,7 @@ if ! { printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$PR" "$HEAD_SHA" "$FPATH" "$MODE" 
        mv "$Q/req/.$RID" "$Q/req/$RID"; }; then
   fail "cannot publish the merge request" 3
 fi
+gm_tick gmqueued
 
 # Trusted, expiring rollout for group leaders in work_<slot>. A missing or
 # expired instruction uses the established builder on this very same group.
@@ -747,6 +763,7 @@ fetch_group() {
         { [ "$SRC" != - ] && [ -d "$SRC" ] && $G fetch -q --no-tags --depth 1 "file://$SRC" "refs/oma/req/$P" 2>/dev/null; } || HEADS+=("refs/pull/$P/head")
       done
     fi
+    gm_count gmleadgh "${#HEADS[@]}"
     if (( ${#wants[@]} + ${#HEADS[@]} )) &&
        ! timeout -k 5 "$FETCH_TIMEOUT" $G fetch -q --no-tags --depth 1 origin "${wants[@]}" "${HEADS[@]}" 2>/dev/null; then
       # An unreadable main blocks the group. A missing late head only blocks
@@ -1470,6 +1487,7 @@ lead() {
     fi
     # main and every head not here yet, in one fetch
     T0=$(date +%s.%N)
+    gm_tick gmlead; gm_count gmleadreqs "${#REQS[@]}"
     push_context=(); push_env=(); transfer_note=""; reused=0; pooled_count=0
     if (( complete_objects || handoff_request || recheck || ${#alt_prs[@]} )) ||
         [[ ${REQS[*]} == *.pool-* ]] || ! try_filtered_group; then
@@ -1482,6 +1500,7 @@ lead() {
         fi
         (( ${#REQS[@]} )) || return 0
         verified_main=$MAIN
+        gm_tick gmleadrefs
       fi
       if ! fetch_group "$verified_main"; then
         # main confirmed only by the API: Git is refusing, so no fetch retries while this group holds the lock
@@ -1496,6 +1515,7 @@ lead() {
         verify_pooled_additions || { finish_group DEFER; return 0; }
         (( ${#REQS[@]} )) || return 0
       fi
+      gm_tick gmleadfetch
       TIP=$MAIN; T1=$(date +%s.%N); BUILDER=index
       if (( paced && ! handoff_request && ! complete_objects )) && use_paced_prefix; then BUILDER=group
       elif try_group_build 4; then BUILDER=group
@@ -1664,6 +1684,8 @@ lead() {
       fi
     fi
     individual=0; kept=0
+    gm_tick gmleadpushed
+    gm_count gmleadbuilt "$( [[ -s gm_results ]] && awk -F '\t' '$2 == "OK" {n++} END {print n+0}' gm_results 2>/dev/null || echo 0)"
     while IFS=$'\t' read -r R S X; do
       if (( push_refused == 2 )) && [[ $S == OK ]]; then : > "$Q/req/.rq.$R"; kept=$((kept + 1)); continue; fi
       if (( push_refused )) && [[ $S == OK ]]; then S=ALONE; X=-; fi
@@ -1755,6 +1777,7 @@ for (( ROUND=1; ROUND<=12; ROUND++ )); do
   if [[ ${OMA_WRITER_SPACING:-} == 1 ]]; then flock -u 7; fi
   if [ -f "$Q/res/$RID" ]; then
     IFS=$'\t' read -r S X < "$Q/res/$RID"
+    gm_tick gmresult; gm_count gmres "${S:-none}"
     # Handed back alone: say so before the result disappears, so no leader starts a requeue gap meanwhile.
     case "$S" in OK|JOURNALED|RULE|DEFER|FAIL|HOLD) ;; *) : > "$Q/res/.alone.$RID" ;; esac
     rm -f "$Q/res/$RID"
