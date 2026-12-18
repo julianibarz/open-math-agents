@@ -17,7 +17,7 @@ Reference points:
 - Typical in mid-December: 100-300/h.
 - Target: 10,000/h.
 
-## The 10 lessons that matter most
+## The lessons that matter most
 
 1. **The bottleneck has almost never been Lean checking.** It has been GitHub (git transport throttling, search and
    REST limits, Actions behaviour) and one-writer contention on `main`. Check the GitHub signals before blaming
@@ -44,6 +44,14 @@ Reference points:
    bound or a 35 s publisher fetch limit turns throttling into a stall.
 10. **The leanfast checker is fast enough.** It gave 2-3x on shipped builds, 2.4x less CPU and 0 wrong verdicts in
     production. Keep it for batch checking, but don't expect checker work to move landings.
+
+11. **Start every 10x round from a blank slate: ask which constraint can be dropped.** For two weeks we optimized
+    GitHub landings while treating three things as fixed: stock CI as the verdict authority, `main` as the system of
+    record, and credit waiting on a landing. Our 10x plan still had the publisher land on GitHub before credit. On
+    Dec 18 the maintainer proposed dropping those constraints instead. In that design hz1's verdict is final, a ledger
+    and signed receipt credit at once, `main` becomes a bulk mirror and PRs close in bulk, so GitHub leaves the
+    critical path. Before tuning a stage, list its constraints. Ask the owner which ones are truly required, and
+    design without the rest.
 
 ## Topic files
 
