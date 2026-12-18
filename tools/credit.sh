@@ -18,17 +18,40 @@ if [[ -n ${CREDIT_EXPECT_HEAD:-}${CREDIT_EXPECT_MERGE:-} ]]; then
   # Recover only the merge that the atomic writer published. GitHub may
   # still show an open PR or a synthetic merge SHA while processing the push.
   pr=$(gh api "repos/$REPO/pulls/$PR")
-  jq -e --argjson number "$PR" --arg head "$CREDIT_EXPECT_HEAD" --arg sha "$CREDIT_EXPECT_MERGE" \
+  if ! jq -e --argjson number "$PR" --arg head "$CREDIT_EXPECT_HEAD" --arg sha "$CREDIT_EXPECT_MERGE" \
     '.number == $number and .merged == true and .base.ref == "main" and
      .head.sha == $head and .merge_commit_sha == $sha and .changed_files == 1' \
-    <<< "$pr" >/dev/null || exit 1
+    <<< "$pr" >/dev/null; then
+    # .github/landing-batch: the publisher landed it in ONE content commit (the merge it expects: S, one parent, subject
+    # "[land] ...") and GitHub names a seal of S as the merge commit (S's tree, subject "[seal] <k> pull requests landed
+    # in <S>": any seal pushed with S, as GitHub may name a later one than the one with the head as a parent). Then S
+    # is the merge commit credited (the file is read at S), never the seal; anything else is not this landing.
+    jq -e --argjson number "$PR" --arg head "$CREDIT_EXPECT_HEAD" \
+      '.number == $number and .merged == true and .base.ref == "main" and .head.sha == $head and .changed_files == 1
+       and (.merge_commit_sha // "" | test("^[0-9a-f]{40}$"))' <<< "$pr" >/dev/null || exit 1
+    seal=$(gh api "repos/$REPO/git/commits/$(jq -r .merge_commit_sha <<< "$pr")") &&
+      landing=$(gh api "repos/$REPO/git/commits/$CREDIT_EXPECT_MERGE") || exit 1
+    jq -e -n --argjson seal "$seal" --argjson landing "$landing" --arg s "$CREDIT_EXPECT_MERGE" '
+      ($s | test("^[0-9a-f]{40}$")) and ($landing.message // "" | startswith("[land] "))
+      and ($landing.parents | length) == 1 and $seal.tree.sha == $landing.tree.sha
+      and ($seal.message // "" | split("\n")[0] | test("^\\[seal\\] [0-9]+ pull requests landed in " + $s + "$"))' \
+      >/dev/null || exit 1
+    # (r4: and at S's own time, its committer date, not the pull request's merged_at)
+    pr=$(jq --arg sha "$CREDIT_EXPECT_MERGE" --argjson landing "$landing" \
+      '.merge_commit_sha = $sha | .merged_at = ($landing.committer.date // .merged_at)' <<< "$pr")
+  fi
 elif [ -n "${CREDIT_PR:-}" ] && [ -s "${CREDIT_PR}" ] && [ -n "${MERGE_SHA:-}" ]; then
   # When the merge reached main (the site scores the credit at that time, lib/points.ts pointsAtMerge, as the ledger
   # does): the pull request's merged_at when the caller has it, else the merge commit's time from this checkout, else
   # now (as tools/ledger_entry.py would). The pull request the merger read before merging has no merged_at.
-  at=$(timeout 20 git -C "$(dirname "$0")/.." log -1 --format=%ct "$MERGE_SHA" 2>/dev/null) || at=""
+  # (r4: a [land] commit, .github/landing-batch, is credited at its OWN time: a pull request may land files in several,
+  # and its merged_at is GitHub's one time for all of them, so a recovered S1 would score at S2's time)
+  info=$(timeout 20 git -C "$(dirname "$0")/.." log -1 --format='%ct%x09%P%x09%s' "$MERGE_SHA" 2>/dev/null) || info=""
+  at=${info%%$'\t'*}; own=false
+  [[ $info =~ ^[0-9]+$'\t'[0-9a-f]{40}$'\t''[land] ' ]] && own=true
   if [[ $at =~ ^[0-9]+$ ]]; then at=$(date -u -d "@$at" +%Y-%m-%dT%H:%M:%SZ); else at=$(date -u +%Y-%m-%dT%H:%M:%SZ); fi
-  pr=$(jq --arg sha "$MERGE_SHA" --arg at "$at" '.merged = true | .merge_commit_sha = $sha | .merged_at = (.merged_at // $at)' "$CREDIT_PR")
+  pr=$(jq --arg sha "$MERGE_SHA" --arg at "$at" --argjson own "$own" \
+    '.merged = true | .merge_commit_sha = $sha | .merged_at = (if $own then $at else (.merged_at // $at) end)' "$CREDIT_PR")
 else
   # right after a merge through GraphQL (gh pr merge) the REST API can still say merged=false for a few seconds, and
   # the site then refuses the credit (not_merged): wait for GitHub to agree, then send
@@ -81,8 +104,10 @@ elif ! files=$(gh api "repos/$REPO/pulls/$PR/files"); then
   # change the merge put on main is the merge commit's change against its first parent: the same file list, taken only
   # from a squash commit (one parent) or from a merge commit whose second parent is the pull request's head.
   merge_commit || exit 1
+  # (a [land] commit, .github/landing-batch: its change is every row of the turn, not this pull request's: retried)
   files=$(jq -ce --arg head "$head_sha" '
-    select((.parents | length) == 1 or ((.parents | length) == 2 and $head != "" and .parents[1].sha == $head))
+    select(.commit.message // "" | startswith("[land] ") | not)
+    | select((.parents | length) == 1 or ((.parents | length) == 2 and $head != "" and .parents[1].sha == $head))
     | [.files[] | {filename, status}]' <<< "$commit") || exit 1
 fi
 # The merged file itself, for the site when it cannot read GitHub (lib/mergedsource.ts): only a new proof or reduction

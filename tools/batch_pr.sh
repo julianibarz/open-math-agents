@@ -457,16 +457,28 @@ case "${1:-}" in
     export PUBLISHER_LANDINGS_FILE="$BC.landings"; : > "$PUBLISHER_LANDINGS_FILE"
     git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%H %s' refs/batch/main |
       sed -nE 's/^([0-9a-f]{40}) \[batch\] [0-9]+ files from @[^ ]+ \(#([1-9][0-9]*)\)$/\1 \2/p' > "$BC.sweep-batches"
+    # (.github/landing-batch: a [land] commit (one parent, the bot's, "[land] N files (" its subject) lands [batch] rows
+    # too, one "File: ... @<author> pr#<PR>" line per file; each such pull request of it, once, marked L: its markers are
+    # the landing's own, paid/<PR>@<S> (a pull request may land files in several S: paying one never settles another)
+    git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%x01%H %P %ae %ce%n%B' -E \
+        --grep='^\[land\] [0-9]+ files \(' refs/batch/main | land_sweep_awk '{ print c, n, "L" }' >> "$BC.sweep-batches"
     jr=0; mapfile -t cs < <(cut -d' ' -f1 "$BC.sweep-batches")
     (( ${#cs[@]} == 0 )) || publisher_landings_load "${cs[@]}" || jr=1
     if (( jr )); then
       echo "whose landings some of the window's batches are could not be read (the decision store): those are settled by the next sweep" >&2
       export PUBLISHER_STORE=down   # (its CREDIT_ONLY children ask nothing either: the next sweep)
     fi
-    while read -r c n; do
-      [[ $n =~ ^[1-9][0-9]*$ ]] && grep -qE "[[:space:]]refs/tags/batch-credit/paid/$n\$" <<< "$markers" || continue
+    while read -r c n l; do
+      key=$n; [[ $l == L ]] && key="$n@$c"
+      [[ $n =~ ^[1-9][0-9]*$ ]] && grep -qE "[[:space:]]refs/tags/batch-credit/paid/$key\$" <<< "$markers" || continue
       [[ ${PUB_LANDING[$c]:-1} == 0 ]] || continue
-      git -C "$WS" diff --name-only --no-renames "$c^1" "$c" | sed "s/^/$c $n /"   # (round 12: by the batch's row, its PR)
+      # (r4: a [land] commit whose first parent is not readable here (status 2) settles nothing now: never its whole diff)
+      lr=0; lf=$(land_files_of "$WS" "$c" "$n") || lr=$?
+      case $lr in
+        0) cut -f2 <<< "$lf" ;;   # (a [land] commit: its File: lines for that PR)
+        1) [[ $l == L ]] || git -C "$WS" diff --name-only --no-renames "$c^1" "$c" ;;
+        *) echo "the [land] commit ${c:0:12} cannot be read here: #$n's store credit is settled by the next sweep" >&2 ;;
+      esac | sed "s/^/$c $n /"   # (round 12: by the batch's row, its PR)
     done < "$BC.sweep-batches" > "$BC.sweep-settle"
     if [[ -s $BC.sweep-settle ]]; then
       ans=$(lane_cli settle-items batch - < "$BC.sweep-settle" 2>/dev/null) || ans=""
@@ -476,20 +488,31 @@ case "${1:-}" in
       done
     fi
     rm -f "$BC.sweep-settle" "$BC.sweep-batches"
-    git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%ct %s' refs/batch/main |
-      while read -r ct subject; do
-        n=$(sed -nE 's/^\[batch\] [0-9]+ files from @[^ ]+ \(#([0-9]+)\)$/\1/p' <<< "$subject")
+    # (a [batch] commit: "<PR> -", its markers the pull request's, paid/<PR>; a [land] commit (.github/landing-batch,
+    # by its File: lines): "<PR> <S>", every landing of the pull request on its own, its markers paid/<PR>@<S> and
+    # ok/<PR>@<S>/<due>, its child told the landing (LAND_COMMIT): a pull request whose files landed in S1 and S2 (a new
+    # head) has both credited, and paying S2 never settles S1)
+    { git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%s' refs/batch/main |
+        sed -nE 's/^\[batch\] [0-9]+ files from @[^ ]+ \(#([1-9][0-9]*)\)$/\1 -/p'
+      git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%x01%H %P %ae %ce%n%B' -E \
+          --grep='^\[land\] [0-9]+ files \(' refs/batch/main | land_sweep_awk '{ print n, c }'
+    } |
+      while read -r n s; do
         [[ $n =~ ^[1-9][0-9]*$ ]] || continue
-        grep -qE "[[:space:]]refs/tags/batch-credit/paid/$n\$" <<< "$markers" && continue
-        # ok/<PR>/<due>: credited at merge but for held files, the earliest due then (the latest marker counts)
-        due=$(sed -nE "s#.*[[:space:]]refs/tags/batch-credit/ok/$n/([0-9]+)\$#\1#p" <<< "$markers" | sort -n | tail -1)
+        key=$n; [[ $s == - ]] || key="$n@$s"
+        grep -qE "[[:space:]]refs/tags/batch-credit/paid/$key\$" <<< "$markers" && continue
+        # ok/<key>/<due>: credited at merge but for held files, the earliest due then (the latest marker counts)
+        due=$(sed -nE "s#.*[[:space:]]refs/tags/batch-credit/ok/$key/([0-9]+)\$#\1#p" <<< "$markers" | sort -n | tail -1)
         ok=0; [[ -n $due ]] && ok=1
         (( ok && due > now )) && continue   # nothing of it is due yet
-        printf '%s %s\n' "$n" "$ok"
-      done | sort -un -k1,1 |
-      while read -r n ok; do
+        printf '%s %s %s\n' "$n" "$s" "$ok"
+      done | sort -u -k1,1n -k2,2 |
+      while read -r n s ok; do
         (( $(date +%s) < ${SWEEP_DEADLINE:-9999999999} )) || break   # the loop's end
-        BC="$BC.$n" CREDIT_ONLY=1 SWEEP=1 SWEEP_SKIP_NONHELD=$ok bash "$0" "$n" || true
+        # (r4: a [batch] commit's child looks for [batch] commits only (BATCH_ONLY): an unpaid legacy [batch] of an
+        # older head is never stood in for by a [land] landing, which has its own child and markers)
+        if [[ $s == - ]]; then BC="$BC.$n" BATCH_ONLY=1 CREDIT_ONLY=1 SWEEP=1 SWEEP_SKIP_NONHELD=$ok bash "$0" "$n" || true
+        else BC="$BC.$n.$s" LAND_COMMIT=$s CREDIT_ONLY=1 SWEEP=1 SWEEP_SKIP_NONHELD=$ok bash "$0" "$n" || true; fi
       done
     exit 0 ;;
 esac
@@ -909,8 +932,13 @@ lane_fetch_merged() {  # $1 the publisher's commit: fetched into this clone with
   "${G[@]}" cat-file -e "$1^{commit}" 2>/dev/null && "${G[@]}" cat-file -e "$1^1^{commit}" 2>/dev/null
 }
 lane_landed_from() {  # $1 the publisher's commit: LANDED becomes exactly the files it adds or replaces (as CREDIT_ONLY)
-  local st p i out
-  out=$("${G[@]}" diff --name-status --no-renames "$1^1" "$1") || return 1
+  local st p i out r=0
+  # (a [land] commit (.github/landing-batch) holds every row of the turn: only this pull request's files, by its File:
+  # lines; any other commit: its change against its first parent, as before. r4: a [land] commit whose first parent
+  # cannot be read here (status 2) is not read at all: nothing credited, the sweep)
+  out=$(land_files_of "$WS" "$1" "$PR") || r=$?
+  (( r != 2 )) || return 1
+  (( r == 0 )) || out=$("${G[@]}" diff --name-status --no-renames "$1^1" "$1") || return 1
   LANDED=()
   while IFS=$'\t' read -r st p; do
     [[ -n $p ]] || continue
@@ -1123,14 +1151,42 @@ credit_file() {  # $1 index, $2 merge commit; sets CREDIT[$1] to ok or the site'
 }
 if (( CREDIT_ONLY )); then
   # The batch's own commit on main: its subject ends with (#PR), its second parent is the head.
-  MERGED=$("${G[@]}" log --first-parent --format='%H %P %s' refs/batch/main |
+  # (LAND_COMMIT: the sweep's child for one [land] landing of this pull request: that landing, checked as below, and
+  # no other)
+  if [[ -n ${LAND_COMMIT:-} ]]; then
+    lr=1; lf=""
+    [[ $LAND_COMMIT =~ ^[0-9a-f]{40}$ ]] && "${G[@]}" merge-base --is-ancestor "$LAND_COMMIT" refs/batch/main 2>/dev/null &&
+      { lf=$(land_files_of "$WS" "$LAND_COMMIT" "$PR"); lr=$?; }
+    # (r4: its first parent not readable here: nothing credited, settled or marked; the next sweep)
+    (( lr != 2 )) || die "${LAND_COMMIT:0:12} (#$PR's [land] landing) cannot be read here: nothing credited, the next sweep" 3
+    [[ $lr == 0 && -n $lf ]] && MERGED=$LAND_COMMIT
+    [[ -n $MERGED ]] || die "${LAND_COMMIT:0:12} is no [land] commit of #$PR on main" 3
+  fi
+  [[ -n $MERGED ]] || MERGED=$("${G[@]}" log --first-parent --format='%H %P %s' refs/batch/main |
            awk -v h="$HEAD_SHA" -v pr="(#$PR)" '$3 == h && $4 == "[batch]" && $NF == pr {print $1; exit}')
+  # (.github/landing-batch: the sole publisher's [land] commit naming this pull request on a [batch] row's File: line
+  # ("@<author> pr#<PR>": a PR row's "-" line is not this lane's), its head an ancestor of main (sealed in the same
+  # push); its files are the ones those lines name. land_files_of checks the commit itself: one parent, the bot's)
+  if [[ -z $MERGED && ${BATCH_ONLY:-0} != 1 ]] && "${G[@]}" merge-base --is-ancestor "$HEAD_SHA" refs/batch/main 2>/dev/null; then
+    # (r4: a [land] commit of this pull request whose first parent is not readable here stops the search: nothing
+    # credited, never an older landing in its place)
+    MERGED=$("${G[@]}" log --first-parent --format='%H' -E --grep="^File: [0-9]+ [^ ]+ [0-9a-f]{40} @[^ ]+ pr#$PR\$" \
+             refs/batch/main | while read -r c; do
+               lr=0; lf=$(land_files_of "$WS" "$c" "$PR") || lr=$?
+               (( lr == 2 )) && { echo unreadable; break; }
+               [[ $lr == 0 && -n $lf ]] && { echo "$c"; break; }; done)
+    [[ $MERGED != unreadable ]] || die "#$PR's [land] landing cannot be read here: nothing credited, the next sweep" 3
+  fi
   [[ -n $MERGED ]] || die "no batch commit of #$PR on main" 3
+  lr=0; lf=$(land_files_of "$WS" "$MERGED" "$PR") || lr=$?
+  (( lr != 2 )) || die "${MERGED:0:12} (#$PR's [land] landing) cannot be read here: nothing credited, the next sweep" 3
+  (( lr == 0 )) || lf=$("${G[@]}" diff --name-status --no-renames "$MERGED^1" "$MERGED") || die "cannot read the files of ${MERGED:0:12}" 3
   LANDED=()
   while IFS=$'\t' read -r st p; do
+    [[ -n $p ]] || continue
     i=$(index_of "$p") || { PATHS+=("$p"); STATUS+=("$st"); KIND+=("${p%%/*}"); VERDICT+=(accepted); REASON+=(""); i=$(( ${#PATHS[@]} - 1 )); N=${#PATHS[@]}; }
     VERDICT[$i]=accepted; LANDED+=("$i")
-  done < <("${G[@]}" diff --name-status --no-renames "$MERGED^1" "$MERGED")
+  done <<< "$lf"
 fi
 flagged() { flagged_on refs/batch/main "$1"; }
 if [[ -n $MERGED ]]; then
@@ -1194,7 +1250,13 @@ if [[ -n $MERGED ]]; then
     if [[ -n $mark ]]; then
       auth=()
       [[ -n ${GH_TOKEN:-} ]] && auth=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)")
-      ref="refs/tags/batch-credit/$mark/$PR"; [[ $mark == ok ]] && ref="$ref/$next_due"
+      # (a [land] landing's markers are its own: <PR>@<S>; a [batch] commit's the pull request's, as before)
+      # (r4: status 2, a [land] commit not readable here, is never the PR-wide key; such a run stopped before this. A
+      # PR-wide paid/<PR> for a [land] landing (only r2 under "use" wrote one, and it never ran so) is not read for it:
+      # that landing would be credited again, the site's credit being idempotent per file and merge)
+      lr=0; land_files_of "$WS" "$MERGED" "$PR" > /dev/null || lr=$?
+      key=$PR; (( lr == 1 )) || key="$PR@$MERGED"
+      ref="refs/tags/batch-credit/$mark/$key"; [[ $mark == ok ]] && ref="$ref/$next_due"
       # the tag points at an empty commit of its own: GitHub refuses the workflow's token a new ref to any commit that
       # carries workflow files (every commit of main does); the sweep reads only the tags' names
       empty=$("${G[@]}" hash-object -t tree -w /dev/null) &&

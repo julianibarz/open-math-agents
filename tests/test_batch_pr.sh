@@ -889,4 +889,97 @@ setup; earlier Bot Bot
 CHECK="$fx/oom-check.sh" BATCH_ALONE_SECONDS=0 run || fail "out of memory, not alone: $(tail -5 "$fx/err")"
 [[ ! -e $fx/closed ]] && ! jq -r .body "$fx/comment.json" | grep -qF 'batch-oom' || fail "out of memory, not checked alone: counted"
 
+# 15. (.github/landing-batch r3) One pull request, two [land] landings: file A in S1 at head h1, file B in S2 at a new
+# head h2. S1's worker crashed before crediting: a credit-only run finds S2 (the newest) and pays B. Paying S2 never
+# settles or skips S1: its markers are S2's own (paid/7@S2), and the sweep credits A at S1 (its own child) before S1 is
+# settled. (e374ad8: the PR-wide paid/7 settled S1 with A unpaid and the sweep never credited it.)
+setup
+bot=41898282+github-actions[bot]@users.noreply.github.com
+printf '%s\n' '#!/usr/bin/env bash' 'case $1 in' \
+  '  publisher-landings) echo "store 035"; while read -r c; do echo "$c confirmed"; done ;;' \
+  '  settle-items) while read -r c k p; do echo "$c $k $p" >> "$SETTLE_LOG"; echo "$c $k settled"; done ;;' \
+  '  *) exit 1 ;;' 'esac' > "$fx/pubcli"
+chmod +x "$fx/pubcli"; rm -f "$fx/settle.log"; export SETTLE_LOG="$fx/settle.log"
+lb_land() {  # $1 path $2 head: a [land] commit of the bot on main adding $1 for pull request 7, then its seal (head $2)
+  local d blob tree s seal
+  d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; git -C "$d/c" fetch -q origin refs/pull/7/head
+  echo "$1 text" > "$d/c/$1"; git -C "$d/c" add -A; blob=$(git -C "$d/c" rev-parse ":$1"); tree=$(git -C "$d/c" write-tree)
+  s=$(GIT_AUTHOR_EMAIL=$bot GIT_COMMITTER_EMAIL=$bot git -C "$d/c" commit-tree "$tree" -p HEAD \
+      -m "[land] 1 files (rows 1..1)" -m "File: 1 $1 $blob @Alice pr#7"$'\n'"Published-by: oma-sole-publisher")
+  seal=$(GIT_AUTHOR_EMAIL=$bot GIT_COMMITTER_EMAIL=$bot git -C "$d/c" commit-tree "$tree" -p "$s" -p "$2" \
+      -m "[seal] 1 pull requests landed in $s" -m "Sealed: #7 $2")
+  git -C "$d/c" push -q origin "$seal:refs/heads/main"; rm -rf "$d"; echo "$s"
+}
+h1=$(git -C "$fx/seed" rev-parse HEAD)
+s1=$(lb_land statements/lba.lean "$h1")
+git -C "$fx/seed" commit -q --allow-empty -m "new head"; git -C "$fx/seed" push -q "file://$fx/origin.git" "HEAD:refs/pull/7/head"
+h2=$(git -C "$fx/seed" rev-parse HEAD)
+s2=$(lb_land statements/lbb.lean "$h2")
+jq --arg h "$h2" '.head.sha = $h | .state = "closed"' "$fx/pr.json" > "$fx/pr.n" && mv "$fx/pr.n" "$fx/pr.json"
+WS="$fx/ws" BC="$fx/bc" HOLD_HOURS=0 CREDIT_ONLY=1 PUBLISHER_CLI="$fx/pubcli" bash "$fx/repo/tools/batch_pr.sh" 7 > "$fx/out" 2> "$fx/err" ||
+  fail "landing r3: credit-only run: $(tail -5 "$fx/err")"
+[[ $(cat "$fx/credits.log") == "7 statements/lbb.lean https://github.com/o/r/pull/7#statements/lbb.lean $s2" ]] ||
+  fail "landing r3: the credit-only run credits S2's file only: $(cat "$fx/credits.log")"
+WS="$fx/ws" BC="$fx/bc" HOLD_HOURS=0 PUBLISHER_CLI="$fx/pubcli" bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out" 2> "$fx/err" ||
+  fail "landing r3: sweep: $(tail -5 "$fx/err")"
+grep -qxF "7 statements/lba.lean https://github.com/o/r/pull/7#statements/lba.lean $s1" "$fx/credits.log" ||
+  fail "landing r3: the sweep never credited S1's file: $(cat "$fx/credits.log"; tail -5 "$fx/err")"
+(( $(grep -c lbb "$fx/credits.log") == 1 )) || fail "landing r3: S2 paid twice: $(cat "$fx/credits.log")"
+git --git-dir="$fx/origin.git" show-ref -q --verify "refs/tags/batch-credit/paid/7@$s1" || fail "landing r3: no paid marker for S1"
+git --git-dir="$fx/origin.git" show-ref -q --verify "refs/tags/batch-credit/paid/7@$s2" &&
+  ! git --git-dir="$fx/origin.git" show-ref -q --verify refs/tags/batch-credit/paid/7 ||
+  fail "landing r3: S2's paid marker is not its own: $(git --git-dir="$fx/origin.git" for-each-ref refs/tags)"
+# (S1 settled only by the child that credited its file, S2 by the paid sweep: never S1 before its credit)
+[[ $(head -1 "$fx/settle.log") == "$s2 7 statements/lbb.lean" ]] && grep -qxF "$s1 7 statements/lba.lean" "$fx/settle.log" &&
+  ! grep -q "^$s1 7 statements/lbb.lean" "$fx/settle.log" || fail "landing r3: settled: $(cat "$fx/settle.log")"
+n_cred=$(wc -l < "$fx/credits.log")
+WS="$fx/ws" BC="$fx/bc" HOLD_HOURS=0 PUBLISHER_CLI="$fx/pubcli" bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out" 2> "$fx/err" ||
+  fail "landing r3: sweep again: $(tail -5 "$fx/err")"
+(( $(wc -l < "$fx/credits.log") == n_cred )) || fail "landing r3: a paid landing was swept again: $(cat "$fx/credits.log")"
+# (a body line that only looks like a [land] subject names no landing to the sweep)
+d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; echo x > "$d/c/statements/lbc.lean"; git -C "$d/c" add -A
+GIT_AUTHOR_EMAIL=$bot GIT_COMMITTER_EMAIL=$bot git -C "$d/c" commit -qm "not a landing" \
+  -m "[land] 1 files (rows 1..1)"$'\n'"File: 1 statements/lbc.lean $(git -C "$d/c" rev-parse :statements/lbc.lean) @Alice pr#7"
+git -C "$d/c" push -q origin main; rm -rf "$d"
+WS="$fx/ws" BC="$fx/bc" HOLD_HOURS=0 PUBLISHER_CLI="$fx/pubcli" bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out" 2> "$fx/err" ||
+  fail "landing r3: sweep, body line: $(tail -5 "$fx/err")"
+! grep -q lbc "$fx/credits.log" "$fx/settle.log" || fail "landing r3: a [land] line in a body was taken as a landing"
+
+# 16. (.github/landing-batch r4) A [land] commit S3 whose first parent cannot be read here (mocked: ls-tree of S3^1
+# fails) lands #7's lbd and another pull request's lbe: nothing is credited, settled or marked, and no other landing
+# stands in for it; once readable, #7 is credited lbd only. (f737ea6: status 1, "not a [land] commit": the credit-only
+# run credited S2 again, and the paid sweep settled S3's whole diff, lbe too, as #7's.)
+d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; git -C "$d/c" fetch -q origin refs/pull/7/head
+git -C "$fx/seed" commit -q --allow-empty -m "head 3"; git -C "$fx/seed" push -q "file://$fx/origin.git" "HEAD:refs/pull/7/head"
+h3=$(git -C "$fx/seed" rev-parse HEAD); git -C "$d/c" fetch -q origin refs/pull/7/head
+echo lbd > "$d/c/statements/lbd.lean"; echo lbe > "$d/c/statements/lbe.lean"; git -C "$d/c" add -A; tree=$(git -C "$d/c" write-tree)
+s3=$(GIT_AUTHOR_EMAIL=$bot GIT_COMMITTER_EMAIL=$bot git -C "$d/c" commit-tree "$tree" -p HEAD -m "[land] 2 files (rows 1..2)" \
+     -m "File: 1 statements/lbd.lean $(git -C "$d/c" rev-parse :statements/lbd.lean) @Alice pr#7"$'\n'"File: 2 statements/lbe.lean $(git -C "$d/c" rev-parse :statements/lbe.lean) - pr#8"$'\n'"Published-by: oma-sole-publisher")
+seal=$(GIT_AUTHOR_EMAIL=$bot GIT_COMMITTER_EMAIL=$bot git -C "$d/c" commit-tree "$tree" -p "$s3" -p "$h3" \
+       -m "[seal] 1 pull requests landed in $s3" -m "Sealed: #7 $h3")
+git -C "$d/c" push -q origin "$seal:refs/heads/main"; rm -rf "$d"
+jq --arg h "$h3" '.head.sha = $h' "$fx/pr.json" > "$fx/pr.n" && mv "$fx/pr.n" "$fx/pr.json"
+mkdir -p "$fx/unread"; realgit=$(command -v git)
+printf '%s\n' '#!/usr/bin/env bash' "[[ \" \$* \" == *\" ls-tree $s3^1 \"* ]] && exit 128" "exec $realgit \"\$@\"" > "$fx/unread/git"
+chmod +x "$fx/unread/git"
+marks() { git --git-dir="$fx/origin.git" for-each-ref --format='%(refname)' refs/tags/batch-credit | sort; }
+m0=$(marks); n_cred=$(wc -l < "$fx/credits.log"); : > "$fx/settle.log"
+rc=0; PATH="$fx/unread:$PATH" WS="$fx/ws" BC="$fx/bc" HOLD_HOURS=0 CREDIT_ONLY=1 PUBLISHER_CLI="$fx/pubcli" bash "$fx/repo/tools/batch_pr.sh" 7 > "$fx/out" 2> "$fx/err" || rc=$?
+(( rc == 3 && $(wc -l < "$fx/credits.log") == n_cred )) && [[ $(marks) == "$m0" ]] ||
+  fail "landing r4: an unreadable S3: the credit-only run credits nothing (rc $rc): $(tail -n +$(( n_cred + 1 )) "$fx/credits.log"; marks; tail -3 "$fx/err")"
+PATH="$fx/unread:$PATH" WS="$fx/ws" BC="$fx/bc" HOLD_HOURS=0 PUBLISHER_CLI="$fx/pubcli" bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out" 2> "$fx/err" ||
+  fail "landing r4: sweep, S3 unreadable: $(tail -5 "$fx/err")"
+(( $(wc -l < "$fx/credits.log") == n_cred )) && [[ $(marks) == "$m0" ]] && ! grep -q "^$s3 " "$fx/settle.log" ||
+  fail "landing r4: an unreadable S3: the sweep credits, settles or marks nothing: $(tail -n +$(( n_cred + 1 )) "$fx/credits.log"; marks; cat "$fx/settle.log")"
+WS="$fx/ws" BC="$fx/bc" HOLD_HOURS=0 PUBLISHER_CLI="$fx/pubcli" bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out" 2> "$fx/err" ||
+  fail "landing r4: sweep, S3 readable: $(tail -5 "$fx/err")"
+[[ $(tail -n +$(( n_cred + 1 )) "$fx/credits.log") == "7 statements/lbd.lean https://github.com/o/r/pull/7#statements/lbd.lean $s3" ]] &&
+  git --git-dir="$fx/origin.git" show-ref -q --verify "refs/tags/batch-credit/paid/7@$s3" ||
+  fail "landing r4: S3 readable: #7 credited lbd only, at S3: $(tail -n +$(( n_cred + 1 )) "$fx/credits.log"; marks)"
+: > "$fx/settle.log"
+PATH="$fx/unread:$PATH" WS="$fx/ws" BC="$fx/bc" HOLD_HOURS=0 PUBLISHER_CLI="$fx/pubcli" bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out" 2> "$fx/err" ||
+  fail "landing r4: paid sweep, S3 unreadable: $(tail -5 "$fx/err")"
+! grep -q "^$s3 " "$fx/settle.log" || fail "landing r4: the paid sweep settled an unreadable S3 by its diff: $(cat "$fx/settle.log")"
+unset SETTLE_LOG
+
 echo "batch pull requests: all checks passed"
