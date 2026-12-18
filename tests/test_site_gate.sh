@@ -17,6 +17,8 @@
 #   G12, G15 (review round 3): no open-batch map handed from claim to claim (a claim killed mid-build, a head pushed again
 #          since: every claim builds its own, reading only new heads); a receipt another worker offered and the
 #          publisher has not decided is neither checked nor offered again (the decision store, by receipt, not claim).
+#   G16 (review round 4): that lookup fails closed under SITE_PUBLISHER_ONLY=1 (before the checks and before the offer,
+#          the receipt keeps its place, "offer lookup failed"); without it no lookup is made.
 #   G8-G9: the workflows: batch-pr.yml's gate job (only for lane=gate; the batch job and the split's claim never for it;
 #          the loop's shard 0 starts it while SITE_GATE_WORKERS > 0), site-gate.yml's plan (its switches, run with stubs)
 #          and its workers (GitHub-hosted, stock Lean: no checking server, no OMA_NO_LOCAL_CHECKS or SITE_NO_LOCAL_LEAN,
@@ -316,6 +318,44 @@ rm -f "$fx/checks"; g15 outbox-d.tsv
 rm -f "$PUB/site-offered.log"; echo "2 statements/n2.lean alice n2-statement" | claim
 SITE_OUTBOX="$fx/outbox-e.tsv" SITE_LANE_WAIT=2 run || fail "G15 lane: $(tail -5 "$fx/err")"
 [[ ! -e $PUB/site-offered.log ]] || fail "G15 lane: the store asked: $(cat "$PUB/site-offered.log")"
+
+# G16 (review round 4). The decision store's lookup fails closed under SITE_PUBLISHER_ONLY=1: a lookup that fails (the
+# store did not answer) is not "nothing pending". Before the checks: nothing checked, nothing offered, the receipt keeps
+# its place ("offer lookup failed"). Just before the offer (the first lookup answered): checked, not offered, kept the
+# same way. Without SITE_PUBLISHER_ONLY (a site lane, a shard): no lookup at all, the file lands as before.
+# (a PUBLISHER_CLI of its own: site-offered fails from ask number $fx/so_fail on (so_asks: one line per ask); the rest
+# is the stub's)
+cat > "$fx/so-cli" <<EOF
+#!/usr/bin/env bash
+if [[ \${1:-} == site-offered ]]; then
+  echo ask >> "$fx/so_asks"
+  if [[ -s $fx/so_fail ]] && (( \$(wc -l < "$fx/so_asks") >= \$(cat "$fx/so_fail") )); then cat > /dev/null; exit 1; fi
+fi
+exec python3 -I "$here/tests/publisher_stub.py" "\$@"
+EOF
+chmod +x "$fx/so-cli"
+g16() {   # <the failing ask, or empty> <SITE_PUBLISHER_ONLY>: receipt 1 (statements/n1.lean) claimed and run, a fresh store
+  rm -rf "$PUB" "$fx/checks" "$fx/so_asks" "$fx/outbox-g16.tsv"; mkdir -p "$PUB"; printf '%s' "$1" > "$fx/so_fail"
+  echo "1 statements/n1.lean alice n1-statement" | claim
+  PUBLISHER_CLI="$fx/so-cli" SITE_PUBLISHER_ONLY=$2 SITE_OUTBOX="$fx/outbox-g16.tsv" SITE_LANE_WAIT=2 run ||
+    fail "G16 $1 $2: $(tail -5 "$fx/err")"
+}
+asks() { if [[ -e $fx/so_asks ]]; then wc -l < "$fx/so_asks"; else echo 0; fi; }
+setup; switch publisher-lanes "$ON"; echo "$ON" > "$fx/repo/.github/publisher-lanes"
+g16 1 1
+(( $(offers) == 0 && $(asks) == 1 )) && [[ ! -s $fx/checks && $(reported 1) == "defer offer lookup failed: tried again" ]] ||
+  fail "G16 before the checks: $(asks) asks, $(offers) offers, $(wc -l < "$fx/checks" 2>/dev/null) checks, report $(reported 1)"
+g16 2 1
+(( $(offers) == 0 && $(asks) == 2 )) && [[ -s $fx/checks && $(reported 1) == "defer offer lookup failed: tried again" ]] ||
+  fail "G16 before the offer: $(asks) asks, $(offers) offers, $(wc -l < "$fx/checks" 2>/dev/null) checks, report $(reported 1)"
+# (the control: both lookups answer, the receipt is checked and offered)
+g16 "" 1
+(( $(offers) == 1 && $(asks) == 2 )) && [[ -s $fx/checks ]] ||
+  fail "G16 the store answering: $(asks) asks, $(offers) offers, report $(reported 1)"
+# (no SITE_PUBLISHER_ONLY, a store that would fail every ask: never asked, the lane checks and lands as before)
+g16 1 ""
+(( $(asks) == 0 )) && [[ -s $fx/checks && $(reported 1) != "defer offer lookup failed"* ]] ||
+  fail "G16 lane: $(asks) asks, $(wc -l < "$fx/checks" 2>/dev/null) checks, report $(reported 1)"
 
 # G8. The workflows, as parsed: batch-pr.yml's gate job, the batch job and the split's claim not for lane=gate, the
 # loop's shard 0 starting it; site-gate.yml's jobs and its workers' environment.
