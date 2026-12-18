@@ -17,8 +17,9 @@
 #   G12, G15 (review round 3): no open-batch map handed from claim to claim (a claim killed mid-build, a head pushed again
 #          since: every claim builds its own, reading only new heads); a receipt another worker offered and the
 #          publisher has not decided is neither checked nor offered again (the decision store, by receipt, not claim).
-#   G16 (review round 4): that lookup fails closed under SITE_PUBLISHER_ONLY=1 (before the checks and before the offer,
-#          the receipt keeps its place, "offer lookup failed"); without it no lookup is made.
+#   G16 (review rounds 4, 5): that lookup fails closed under SITE_PUBLISHER_ONLY=1 (before the checks and before the offer,
+#          the receipt keeps its place, "offer lookup failed"), also on an answer with any line not a receipt number;
+#          without it no lookup is made.
 #   G8-G9: the workflows: batch-pr.yml's gate job (only for lane=gate; the batch job and the split's claim never for it;
 #          the loop's shard 0 starts it while SITE_GATE_WORKERS > 0), site-gate.yml's plan (its switches, run with stubs)
 #          and its workers (GitHub-hosted, stock Lean: no checking server, no OMA_NO_LOCAL_CHECKS or SITE_NO_LOCAL_LEAN,
@@ -329,13 +330,17 @@ cat > "$fx/so-cli" <<EOF
 #!/usr/bin/env bash
 if [[ \${1:-} == site-offered ]]; then
   echo ask >> "$fx/so_asks"
-  if [[ -s $fx/so_fail ]] && (( \$(wc -l < "$fx/so_asks") >= \$(cat "$fx/so_fail") )); then cat > /dev/null; exit 1; fi
+  if [[ -s $fx/so_fail ]] && (( \$(wc -l < "$fx/so_asks") >= \$(cat "$fx/so_fail") )); then
+    cat > /dev/null; if [[ -s $fx/so_reply ]]; then cat "$fx/so_reply"; exit 0; fi; exit 1
+  fi
 fi
 exec python3 -I "$here/tests/publisher_stub.py" "\$@"
 EOF
 chmod +x "$fx/so-cli"
-g16() {   # <the failing ask, or empty> <SITE_PUBLISHER_ONLY>: receipt 1 (statements/n1.lean) claimed and run, a fresh store
+g16() {   # <the failing ask, or empty> <SITE_PUBLISHER_ONLY> [<its answer, exit 0>]: receipt 1 (statements/n1.lean)
+          # claimed and run, a fresh store. Without an answer, the failing ask exits 1
   rm -rf "$PUB" "$fx/checks" "$fx/so_asks" "$fx/outbox-g16.tsv"; mkdir -p "$PUB"; printf '%s' "$1" > "$fx/so_fail"
+  printf '%b' "${3:-}" > "$fx/so_reply"
   echo "1 statements/n1.lean alice n1-statement" | claim
   PUBLISHER_CLI="$fx/so-cli" SITE_PUBLISHER_ONLY=$2 SITE_OUTBOX="$fx/outbox-g16.tsv" SITE_LANE_WAIT=2 run ||
     fail "G16 $1 $2: $(tail -5 "$fx/err")"
@@ -348,6 +353,16 @@ g16 1 1
 g16 2 1
 (( $(offers) == 0 && $(asks) == 2 )) && [[ -s $fx/checks && $(reported 1) == "defer offer lookup failed: tried again" ]] ||
   fail "G16 before the offer: $(asks) asks, $(offers) offers, $(wc -l < "$fx/checks" 2>/dev/null) checks, report $(reported 1)"
+# (review round 5: an answer with exit 0 but any line not a receipt number is a failed lookup too, the whole answer
+# unused: malformed only ("garbage": not "nothing pending") and mixed ("1\ngarbage": not "1 pending"), both guards)
+for r in 'garbage' '1\ngarbage'; do
+  g16 1 1 "$r"
+  (( $(offers) == 0 && $(asks) == 1 )) && [[ ! -s $fx/checks && $(reported 1) == "defer offer lookup failed: tried again" ]] ||
+    fail "G16 before the checks, answer '$r': $(asks) asks, $(offers) offers, $(wc -l < "$fx/checks" 2>/dev/null) checks, report $(reported 1)"
+  g16 2 1 "$r"
+  (( $(offers) == 0 && $(asks) == 2 )) && [[ -s $fx/checks && $(reported 1) == "defer offer lookup failed: tried again" ]] ||
+    fail "G16 before the offer, answer '$r': $(asks) asks, $(offers) offers, $(wc -l < "$fx/checks" 2>/dev/null) checks, report $(reported 1)"
+done
 # (the control: both lookups answer, the receipt is checked and offered)
 g16 "" 1
 (( $(offers) == 1 && $(asks) == 2 )) && [[ -s $fx/checks ]] ||
