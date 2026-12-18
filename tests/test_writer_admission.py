@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import ssl
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -358,13 +359,12 @@ class WarmRestoreTest(unittest.TestCase):
                          (writer_admission.REFUSED_EXIT, 'writer admission deferred (ValueError): invalid admission command\n'))
         self.assertEqual(cli('snapshot', str(self.root), '--resume').returncode, 1)
         # An error that can carry connection details is still named by its type only.
+        # (round 3: a URL that does not parse is a configuration error, final for restore, and still unnamed)
         url = 'postgresql://user:s3cret@db.invalid:notaport/db'
-        answer = cli('restore', str(self.root), env=dict(os.environ, OMA_WRITER_PG_URL=url))
-        self.assertEqual(answer.returncode, 1)
-        self.assertNotIn('s3cret', answer.stderr)
-        self.assertNotIn('notaport', answer.stderr)
-        self.assertRegex(answer.stderr, r'^writer admission deferred \((?!ValueError\))[A-Za-z]+\)\n$|'
-                                        r'^writer admission deferred \(ValueError\)\n$')
+        for action, code in (('restore', writer_admission.REFUSED_EXIT), ('snapshot', 1)):
+            answer = cli(action, str(self.root), env=dict(os.environ, OMA_WRITER_PG_URL=url))
+            self.assertEqual((answer.returncode, answer.stderr),
+                             (code, 'writer admission deferred (ValueError): invalid dedicated writer database URL\n'))
 
 
     def test_a_live_return_keeps_the_dispatchers_later_form(self):
@@ -402,8 +402,78 @@ class WarmRestoreTest(unittest.TestCase):
             f'if n < {fails}:\n    sys.exit(2)\n'
             f'if "replay()" in sys.stdin.read():\n    sys.stdout.buffer.write({json.dumps(row, ensure_ascii=False).encode() + b"\n"!r})\n')
         (bin_dir / 'psql').chmod(0o755)
-        return dict({k: v for k, v in os.environ.items() if k not in ('OMA_WRITER_PG_URL', 'OMA_WRITER_PG_CA_FILE')},
+        return dict({k: v for k, v in os.environ.items()
+                     if k not in ('OMA_WRITER_PG_URL', 'OMA_WRITER_PG_CA_FILE', 'OMA_DEDICATED_WRITER_STORE')},
                     PATH=f'{bin_dir}:{os.environ["PATH"]}')
+
+    def test_restore_exits_3_on_a_configuration_or_usage_error_before_any_store_read(self):
+        # Round 3 (Codex): these were retried for the whole window as store failures. Each is final now (exit 3), and
+        # the store is never asked. Anything restore cannot tell apart (a store or network failure) stays exit 1.
+        row = dict(self.row, id=1, lane='pr', disposition='retry')
+        cli = [sys.executable, '-I', str(ROOT / 'tools/writer_admission.py'), 'restore', str(self.root)]
+        url = 'postgresql://merger:pw@store.invalid/handoff'
+        ca = self.root / 'ca.pem'
+        der = bytes.fromhex('3003020101')
+        good = ssl.DER_cert_to_PEM_cert(der)
+        cases = [
+            ('no dedicated writer database configured', dict(OMA_DEDICATED_WRITER_STORE='1'), cli),
+            ('invalid dedicated writer database URL', dict(OMA_WRITER_PG_URL=url.replace('/handoff', ':99999/handoff')), cli),
+            ('invalid dedicated writer database URL', dict(OMA_WRITER_PG_URL=url + '?sslmode'), cli),
+            ('invalid dedicated writer database URL', dict(OMA_WRITER_PG_URL=url.replace('postgresql', 'mysql')), cli),
+            ('invalid dedicated writer CA file', dict(OMA_WRITER_PG_URL=url, OMA_WRITER_PG_CA_FILE='ca.pem'), cli),
+            ('invalid dedicated writer CA file', dict(OMA_WRITER_PG_URL=url, OMA_WRITER_PG_CA_FILE=str(ca)), cli),
+            ('invalid admission command', {}, cli[:-1]),
+        ]
+        for text in ('', 'not a certificate\n', good.replace('MAMCAQE=', 'MAM*AQE='), good.replace('MAMCAQE=', 'MQ==')):
+            cases.append(('invalid dedicated writer CA file', dict(OMA_WRITER_PG_URL=url, OMA_WRITER_PG_CA_FILE=str(ca)),
+                          cli, text))
+        for why, extra, command, *text in cases:
+            with self.subTest(why=why, extra=extra, text=text):
+                if text:
+                    ca.write_text(text[0])
+                calls = self.root / 'bin' / 'calls'
+                env = dict(self.fake_store(row), **extra)
+                calls.unlink(missing_ok=True)
+                answer = subprocess.run(command, capture_output=True, text=True, env=env)
+                self.assertEqual((answer.returncode, answer.stderr),
+                                 (writer_admission.REFUSED_EXIT, f'writer admission deferred (ValueError): {why}\n'))
+                self.assertFalse(calls.exists())
+        # a well-formed CA (one or two blocks, CRLF too), and a store run with its URL: the store is asked, a failure
+        # of it stays transient (exit 1) and a later answer restores
+        for text in (good, good + good, good.replace('\n', '\r\n')):
+            ca.write_text(text, newline='')
+            env = dict(self.fake_store(row, fails=1), OMA_WRITER_PG_URL=url, OMA_WRITER_PG_CA_FILE=str(ca),
+                       OMA_DEDICATED_WRITER_STORE='1')
+            (self.root / 'bin' / 'calls').unlink(missing_ok=True)
+            answer = subprocess.run(cli, capture_output=True, text=True, env=env)
+            self.assertEqual((answer.returncode, answer.stderr), (1, 'writer admission deferred (RuntimeError)\n'))
+            self.assertEqual(subprocess.run(cli, capture_output=True, text=True, env=env).returncode, 0)
+
+    def test_teardown_takes_the_dispatchers_later_form_of_a_stored_review_as_its_claim(self):
+        # Round 3 (Neon): the checkpoint's queue.tsv can hold the dispatcher's later form of a stored review (the form
+        # restore_request keeps live); verify_teardown required the stored text exactly and blocked the teardown.
+        row = dict(self.row, id=1, lane='pr', disposition='retry')
+        checkpoint = self.root / 'checkpoint'
+        checkpoint.mkdir()
+        key = self.file.name
+        (checkpoint / 'done.list').write_text('', encoding='utf-8')
+        (checkpoint / 'writer-turns.tsv').write_text(f'{key}\t19\tproofs/x.lean\n', encoding='utf-8')
+        views = dict(completed=[], replay=[row])
+        missing = 'checkpoint is missing the retry or filing-order claim for PR #19'
+        with patch.object(writer_admission, 'store', return_value='t'), \
+                patch.object(writer_admission, 'saved_requests', side_effect=lambda source: views[source]):
+            for queued, issue in ((self.stored, None), (self.later(), None), (self.later(mode=''), None),
+                                  ('\t'.join(self.later().split('\t')[:7]), None),
+                                  (self.later(title='Lemme d’Érdős'), None),
+                                  (self.later(head=oid(8)), missing), (self.later(attempt='4'), missing),
+                                  (self.later(run='b20-' + '0' * 12), missing), ('', missing)):
+                with self.subTest(queued=queued):
+                    (checkpoint / 'queue.tsv').write_text(f'other\trow\n{queued}\n', encoding='utf-8')
+                    self.assertEqual(writer_admission.verify_teardown(checkpoint), issue)
+            # the turn must still be there
+            (checkpoint / 'queue.tsv').write_text(self.later() + '\n', encoding='utf-8')
+            (checkpoint / 'writer-turns.tsv').write_text('', encoding='utf-8')
+            self.assertEqual(writer_admission.verify_teardown(checkpoint), missing)
 
     def test_restore_exits_3_on_a_refusal_and_1_on_a_store_failure(self):
         row = dict(self.row, id=1, lane='pr', disposition='retry')

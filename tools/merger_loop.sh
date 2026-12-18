@@ -540,18 +540,27 @@ configure_durable_writer() {
 }
 
 # The start's restore of the dedicated writer's reviews (tools/writer_admission.py restore: three store reads, then the
-# journal files). A refusal (exit 3: the store and the saved files really disagree) is final. Any other failure (a
-# store, network or file error) is retried with backoff for at most MERGER_RESTORE_RETRY (300) s and never past 10
-# minutes before END: one database blip no longer ends a restart in place. The restore is idempotent, so a retry after
-# a partial run is safe.
+# journal files). A refusal (exit 3: the store and the saved files really disagree, or a configuration or usage error
+# no retry can fix) is final. Any other failure (a store, network or file error) is retried with backoff for at most
+# MERGER_RESTORE_RETRY (300) s and never past 10 minutes before END: one database blip no longer ends a restart in
+# place. The restore is idempotent, so a retry after a partial run is safe.
+# Round 3: the budget is checked before each attempt, and each attempt runs under timeout with what is left of it, so
+# a hung or slow restore cannot pass the cap and the caller still saves the state. A timeout (124, or 137 after the
+# kill) is a transient failure: retried while budget remains, final when none does. No budget, no attempt.
 restore_durable_writer() {
-  local rc delay=5 now stop
+  local rc=0 delay=5 now stop left
   now=$(date -u +%s); stop=$(( now + ${MERGER_RESTORE_RETRY:-300} ))
   (( stop <= END - 600 )) || stop=$(( END - 600 ))
   while :; do
-    rc=0; python3 -I "$ROOT/base/tools/writer_admission.py" restore "$ROOT" ${MERGER_RESUME:+--resume} || rc=$?
+    left=$(( stop - $(date -u +%s) ))
+    if (( left <= 0 )); then
+      echo 'merger: durable writer restore: no time left before the deadline, giving up' >&2
+      return 1
+    fi
+    rc=0; timeout -k 5 "$left" python3 -I "$ROOT/base/tools/writer_admission.py" restore "$ROOT" ${MERGER_RESUME:+--resume} || rc=$?
     (( rc )) || return 0
     if (( rc == 3 )); then echo 'merger: durable writer restore refused' >&2; return 1; fi
+    if (( rc == 124 || rc == 137 )); then echo "merger: durable writer restore timed out after ${left}s" >&2; fi
     if (( $(date -u +%s) + delay > stop )); then
       echo "merger: durable writer restore still failing (exit $rc), giving up" >&2
       return 1

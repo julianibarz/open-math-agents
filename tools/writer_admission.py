@@ -43,6 +43,7 @@ Migration 035 (supabase/pending-review/035_publisher.sql) adds the publication l
 """
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
+import base64
 import json
 import os
 from pathlib import Path
@@ -77,9 +78,12 @@ class Refusal(ValueError):
     prints them; any other error is still named by its type only."""
 
 
-# `restore` exits with this on a Refusal (the store and the saved files really disagree: final), and 1 on any other
-# error (a store, network or file failure: tools/merger_loop.sh restore_durable_writer retries those).
+# `restore` exits with this on a Refusal (final: the store and the saved files really disagree, or a configuration or
+# usage error no retry can fix: no store URL in a dedicated-store run, a malformed URL or CA file, a bad command), and 1
+# on any other error (a store, network or file failure: tools/merger_loop.sh restore_durable_writer retries those).
 REFUSED_EXIT = 3
+# One PEM certificate block (RFC 7468): its base64 body must decode to a DER SEQUENCE.
+PEM_CERTIFICATE = re.compile(rb'-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=\r\n]+?)-----END CERTIFICATE-----')
 
 
 def git(repo, *args):
@@ -173,8 +177,13 @@ def database_environment():
     ca_file = env.pop('OMA_WRITER_PG_CA_FILE', '')
     if not url:
         return env  # Local isolated test fixture.
-    parts = urlsplit(url)
-    parameters = parse_qsl(parts.query, strict_parsing=True, keep_blank_values=True)
+    try:
+        parts = urlsplit(url)
+        parameters = parse_qsl(parts.query, strict_parsing=True, keep_blank_values=True)
+        port = parts.port  # (a port that is not a number in range raises here)
+    except ValueError:
+        # (round 3: a URL that does not parse is a configuration error, as final as an invalid one; never its text)
+        raise Refusal('invalid dedicated writer database URL') from None
     options = dict(parameters)
     if (parts.scheme not in ('postgresql', 'postgres') or not parts.hostname or not parts.username
             or not parts.password or not parts.path.startswith('/') or not parts.path[1:]
@@ -191,10 +200,30 @@ def database_environment():
         raise Refusal('invalid dedicated writer database name')
     if ca_file and (not Path(ca_file).is_absolute() or not Path(ca_file).is_file()):
         raise Refusal('invalid dedicated writer CA file')
-    env.update(PGHOST=parts.hostname, PGPORT=str(parts.port or 5432), PGDATABASE=database,
+    env.update(PGHOST=parts.hostname, PGPORT=str(port or 5432), PGDATABASE=database,
                PGUSER=unquote(parts.username), PGPASSWORD=unquote(parts.password), PGSSLMODE='verify-full',
                PGSSLROOTCERT=ca_file or '/etc/ssl/certs/ca-certificates.crt')
     return env
+
+
+def restore_configuration():
+    """The start's restore checks what no retry can change before it reads the store (round 3: such a failure was
+    retried for the whole window, as a store failure). A dedicated-store run (tools/merger_loop.sh exports
+    OMA_DEDICATED_WRITER_STORE=1) without its store URL, a URL that does not parse or is not allowed, and a CA file that
+    holds no well-formed PEM certificate are Refusals (exit 3, final). An unreadable CA file (OSError) stays a transient
+    error. Outside a dedicated-store run no URL is the local test fixture, as before."""
+    if os.environ.get('OMA_DEDICATED_WRITER_STORE') == '1' and not os.environ.get('OMA_WRITER_PG_URL'):
+        raise Refusal('no dedicated writer database configured')
+    database_environment()  # (its Refusals: the URL)
+    ca_file = os.environ.get('OMA_WRITER_PG_CA_FILE', '')
+    if os.environ.get('OMA_WRITER_PG_URL') and ca_file:
+        blocks = PEM_CERTIFICATE.findall(Path(ca_file).read_bytes())
+        try:
+            if not blocks or not all(base64.b64decode(re.sub(rb'\s', b'', body), validate=True)[:1] == b'\x30'
+                                     for body in blocks):
+                raise ValueError
+        except ValueError:  # (binascii.Error is one)
+            raise Refusal('invalid dedicated writer CA file') from None
 
 
 class Session:
@@ -820,7 +849,10 @@ def verify_teardown(checkpoint):
         if f"pr.{row['pr']}.{row['head']}" in done:
             continue
         key = run_key(row)
-        if key in done or row['queue_row'] not in queue or f"{key}\t{row['pr']}\t{row['path']}" not in turns:
+        # (round 3: the checkpoint's queue can hold the dispatcher's later form of the stored row, the same review
+        # (same_review: run id, head and attempt); restore_request keeps that form live, so it is the review's claim)
+        queued = row['queue_row'] in queue or any(same_review(line + '\n', row['queue_row']) for line in queue)
+        if key in done or not queued or f"{key}\t{row['pr']}\t{row['path']}" not in turns:
             return f"checkpoint is missing the retry or filing-order claim for PR #{row['pr']}"
     return None
 
@@ -843,9 +875,13 @@ def main(args):
         print(review_state(int(pr), head, *path))
         return
     if action in ('snapshot', 'restore'):
+        if not arguments:
+            raise Refusal('invalid admission command')
         root, *flags = arguments
         if flags not in ([], ['--resume']) or flags and action != 'restore':
             raise Refusal('invalid admission command')
+        if action == 'restore':
+            restore_configuration()
         snapshot(Path(root), restore=action == 'restore', resume=bool(flags))
         return
     if action == 'offer-lane':
