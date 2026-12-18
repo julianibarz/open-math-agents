@@ -1751,8 +1751,9 @@ fi   # (SITE_SPLIT=work and land: the rules above are the claim job's)
 # these that the decision store holds offered and not decided yet under another claim: by receipt (number, path and
 # blob), never by claim (tools/writer_admission.py site-offered). Nothing, and success, outside SITE_PUBLISHER_ONLY=1
 # (a site lane or a shard: as before) or with no index. Under it, fails closed (review round 4): returns 1 when the store
-# cannot be asked (no store here), did not answer, or answered with any line that is not a receipt number (round 5),
-# never "nothing pending", and its callers keep the files' places.
+# cannot be asked (no store here), did not answer, answered with any line that is not a receipt number (round 5), or
+# without the closing line done (round 6: an answer lost or cut short), never "nothing pending", and its callers keep the
+# files' places.
 # (Accepted, not closed here: two workers between this lookup and offer_site at the same moment may both offer the same
 # receipt. 035 is not changed for it (already applied in production): publication is protected by the publisher's own
 # never-twice rule, 035 merger_handoff.site_duplicate (no site row lands while another carrying one of its receipts'
@@ -1764,9 +1765,17 @@ store_offered_elsewhere() {
   out=$(for i in "$@"; do printf '%s %s %s\n' "${SEQ[$i]}" "${PATHS[$i]}" "${BLOB[$i]}"; done |
     lane_cli site-offered "$CLAIM" 2>/dev/null) || return 1
   # (review round 5: the whole answer is checked before any of it is used: a line that is not a receipt number means
-  # the store did not answer as it should, and the lookup failed (as for a failed call), never a partial answer)
-  local line
-  while IFS= read -r line; do [[ -z $line || $line =~ ^[0-9]{1,18}$ ]] || return 1; done <<< "$out"
+  # the store did not answer as it should, and the lookup failed (as for a failed call), never a partial answer.
+  # Round 6: the answer ends with the line done, also when nothing is pending: without it (no answer at all, or one
+  # cut short) it is not "nothing pending" either. No blank line anywhere)
+  local line last=
+  [[ -n $out ]] || return 1
+  while IFS= read -r line; do
+    [[ -z $last ]] || return 1   # (a line after done)
+    if [[ $line == done ]]; then last=done; continue; fi
+    [[ $line =~ ^[0-9]{1,18}$ ]] || return 1
+  done <<< "$out"
+  [[ $last == done ]] || return 1
   grep -xE '[0-9]{1,18}' <<< "$out"
   return 0
 }

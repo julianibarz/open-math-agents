@@ -17,7 +17,8 @@ Migration 035 (supabase/pending-review/035_publisher.sql) adds the publication l
   site-offered <claim>
       stdin: "<receipt seq> <path> <blob>" per line; prints the seq of each receipt the store holds in a [site] row not
       decided yet under ANOTHER claim (the same receipt number, path and blob, whatever the claim: 035 review, lane site,
-      disposition null), one per line. The site gate's workers neither check nor offer such a receipt again
+      disposition null), one per line, then the line done (always: the answer is whole only with it). The site
+      gate's workers neither check nor offer such a receipt again
   settle batch <ref_key> <head>
       the whole row at once (claim_credit_lane, acknowledge_credit); prints settled or none. The lanes use settle-items.
   settle-items <lane> <commit> <key> <path>... | settle-items <lane> -
@@ -853,6 +854,9 @@ def main(args):
             raise ValueError('invalid site-offered request')
         for seq in site_offered(claim, receipts):
             print(seq)
+        # (review round 6: the answer ends with this line, also when nothing is pending, so that the caller can tell
+        # "nothing pending" from an answer lost or cut short)
+        print('done')
         return
     if action == 'admission' and not arguments:
         print(admission())

@@ -324,24 +324,26 @@ SITE_OUTBOX="$fx/outbox-e.tsv" SITE_LANE_WAIT=2 run || fail "G15 lane: $(tail -5
 # store did not answer) is not "nothing pending". Before the checks: nothing checked, nothing offered, the receipt keeps
 # its place ("offer lookup failed"). Just before the offer (the first lookup answered): checked, not offered, kept the
 # same way. Without SITE_PUBLISHER_ONLY (a site lane, a shard): no lookup at all, the file lands as before.
-# (a PUBLISHER_CLI of its own: site-offered fails from ask number $fx/so_fail on (so_asks: one line per ask); the rest
-# is the stub's)
+# (a PUBLISHER_CLI of its own: site-offered fails from ask number $fx/so_fail on (so_asks: one line per ask), or answers
+# with $fx/so_reply and exit 0 when that file exists, even empty (round 6: a zero-byte answer); the rest is the stub's)
 cat > "$fx/so-cli" <<EOF
 #!/usr/bin/env bash
 if [[ \${1:-} == site-offered ]]; then
   echo ask >> "$fx/so_asks"
   if [[ -s $fx/so_fail ]] && (( \$(wc -l < "$fx/so_asks") >= \$(cat "$fx/so_fail") )); then
-    cat > /dev/null; if [[ -s $fx/so_reply ]]; then cat "$fx/so_reply"; exit 0; fi; exit 1
+    cat > /dev/null; if [[ -e $fx/so_reply ]]; then cat "$fx/so_reply"; exit 0; fi; exit 1
   fi
 fi
 exec python3 -I "$here/tests/publisher_stub.py" "\$@"
 EOF
 chmod +x "$fx/so-cli"
-g16() {   # <the failing ask, or empty> <SITE_PUBLISHER_ONLY> [<its answer, exit 0>]: receipt 1 (statements/n1.lean)
-          # claimed and run, a fresh store. Without an answer, the failing ask exits 1
-  rm -rf "$PUB" "$fx/checks" "$fx/so_asks" "$fx/outbox-g16.tsv"; mkdir -p "$PUB"; printf '%s' "$1" > "$fx/so_fail"
-  printf '%b' "${3:-}" > "$fx/so_reply"
-  echo "1 statements/n1.lean alice n1-statement" | claim
+g16() {   # <the failing ask, or empty> <SITE_PUBLISHER_ONLY> [<its answer, exit 0, maybe empty>]: receipt 1
+          # (statements/n1.lean) claimed and run (G16_TWO=1: receipt 2, statements/n2.lean, with it), a fresh store.
+          # Without an answer, the failing ask exits 1
+  rm -rf "$PUB" "$fx/checks" "$fx/so_asks" "$fx/so_reply" "$fx/outbox-g16.tsv"; mkdir -p "$PUB"; printf '%s' "$1" > "$fx/so_fail"
+  (( $# < 3 )) || printf '%b' "$3" > "$fx/so_reply"
+  { echo "1 statements/n1.lean alice n1-statement"
+    [[ ${G16_TWO:-} != 1 ]] || echo "2 statements/n2.lean alice n2-statement"; } | claim
   PUBLISHER_CLI="$fx/so-cli" SITE_PUBLISHER_ONLY=$2 SITE_OUTBOX="$fx/outbox-g16.tsv" SITE_LANE_WAIT=2 run ||
     fail "G16 $1 $2: $(tail -5 "$fx/err")"
 }
@@ -355,7 +357,9 @@ g16 2 1
   fail "G16 before the offer: $(asks) asks, $(offers) offers, $(wc -l < "$fx/checks" 2>/dev/null) checks, report $(reported 1)"
 # (review round 5: an answer with exit 0 but any line not a receipt number is a failed lookup too, the whole answer
 # unused: malformed only ("garbage": not "nothing pending") and mixed ("1\ngarbage": not "1 pending"), both guards)
-for r in 'garbage' '1\ngarbage'; do
+# (round 6: the answer ends with the line done; without it, an answer with exit 0 that is empty (zero bytes) or cut
+# short ("1\n") failed too, never "nothing pending" or "1 pending", as does a blank line or a line after done)
+for r in 'garbage' '1\ngarbage' '' '1\n' '1' 'done\n1\n' '1\n\ndone\n' '\ndone\n'; do
   g16 1 1 "$r"
   (( $(offers) == 0 && $(asks) == 1 )) && [[ ! -s $fx/checks && $(reported 1) == "defer offer lookup failed: tried again" ]] ||
     fail "G16 before the checks, answer '$r': $(asks) asks, $(offers) offers, $(wc -l < "$fx/checks" 2>/dev/null) checks, report $(reported 1)"
@@ -367,6 +371,29 @@ done
 g16 "" 1
 (( $(offers) == 1 && $(asks) == 2 )) && [[ -s $fx/checks ]] ||
   fail "G16 the store answering: $(asks) asks, $(offers) offers, report $(reported 1)"
+# (round 6: an answer of done only, exit 0, is "nothing pending": at either ask, checked and offered)
+for a in 1 2; do
+  g16 $a 1 'done\n'
+  (( $(offers) == 1 && $(asks) == 2 )) && [[ -s $fx/checks && $(reported 1) != "defer offer lookup failed"* ]] ||
+    fail "G16 done only at ask $a: $(asks) asks, $(offers) offers, report $(reported 1)"
+done
+# (round 6, several receipts: an answer cut short ("1\n", exit 0) or empty keeps every receipt asked about in its
+# place, at either ask; "1\ndone" keeps receipt 1 only, as offered elsewhere, and receipt 2 is checked and offered)
+for r in '1\n' ''; do
+  G16_TWO=1 g16 1 1 "$r"
+  (( $(offers) == 0 && $(asks) == 1 )) && [[ ! -s $fx/checks && $(reported 1) == "defer offer lookup failed: tried again" &&
+    $(reported 2) == "defer offer lookup failed: tried again" ]] ||
+    fail "G16 two receipts before the checks, answer '$r': $(asks) asks, $(offers) offers, report $(reported 1) / $(reported 2)"
+  G16_TWO=1 g16 2 1 "$r"
+  (( $(offers) == 0 && $(asks) == 2 )) && [[ -s $fx/checks && $(reported 1) == "defer offer lookup failed: tried again" &&
+    $(reported 2) == "defer offer lookup failed: tried again" ]] ||
+    fail "G16 two receipts before the offer, answer '$r': $(asks) asks, $(offers) offers, report $(reported 1) / $(reported 2)"
+done
+G16_TWO=1 g16 1 1 '1\ndone\n'
+(( $(offers) == 1 && $(asks) == 2 )) && [[ -s $fx/checks &&
+  $(reported 1) == "defer offered to the publisher under another claim, not decided yet: tried again" &&
+  $(reported 2) != "defer offer lookup failed"* && $(reported 2) != *"under another claim"* ]] ||
+  fail "G16 two receipts, answer '1\\ndone': $(asks) asks, $(offers) offers, report $(reported 1) / $(reported 2)"
 # (no SITE_PUBLISHER_ONLY, a store that would fail every ask: never asked, the lane checks and lands as before)
 g16 1 ""
 (( $(asks) == 0 )) && [[ -s $fx/checks && $(reported 1) != "defer offer lookup failed"* ]] ||

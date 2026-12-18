@@ -29,8 +29,8 @@ State in the directory $PUB:
   waits.log      every wait; settles.log: every settled file "<lane> <commit> <path>"; finals.log: every file finalized
                  (finalize-items: its credit recorded at the site too); published.log: "<lane> <key> <commit>" for every row the stub landed
   site-offered   the receipts of [site] rows offered under another claim, neither returned nor landed by the stub
-                 (as 035's review rows not decided yet); site-offered.log: one line per ask; site_offered_blind: the
-                 next <n> asks answered with none
+                 (as 035's review rows not decided yet), then the line done; site-offered.log: one line per ask;
+                 site_offered_blind: the next <n> asks answered with none (done only)
   admission      what the admission command prints (default open; the site gate's workers ask before every claim);
                  admission.log: one line per ask
   no_trailer     (a file) the stub's landings carry no "Published-by" line (round 7: such a landing is a lane's own
@@ -179,6 +179,7 @@ def main():
         blind = read("site_offered_blind").strip()   # (a test's: the next <n> asks answered with none)
         if blind.isdigit() and int(blind) > 0:
             with open(path("site_offered_blind"), "w", encoding="utf-8") as f: f.write(f"{int(blind) - 1}\n")
+            print("done")
             return
         done = {l.split()[1] for l in read("published.log").splitlines() if len(l.split()) == 3 and l.split()[0] == "site"}
         held = {(str(r.get("seq")), r.get("path"), r.get("blob")) for row in rows().values()
@@ -186,6 +187,7 @@ def main():
                 for r in row.get("receipts", [])}
         for q in asked:
             if q in held: print(q[0])
+        print("done")   # (as writer_admission.py: the answer always ends with done, round 6)
         return
     if cmd == "admission":   # (035 publisher.admit_until: open unless the file admission says otherwise; store_down fails)
         os.makedirs(P, exist_ok=True); append("admission.log", "admission")

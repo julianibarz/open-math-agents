@@ -360,6 +360,24 @@ class LaneContractTest(unittest.TestCase):
             self.assertEqual(result.returncode, 1, options)
             self.assertEqual(result.stdout, '')
 
+    def test_site_offered_answer_ends_with_done(self):
+        # Review round 6: the site-offered answer always ends with the line done, also when nothing is pending, so
+        # that the site gate can tell "nothing pending" from an answer lost or cut short (the store itself mocked).
+        import io
+        asked = f'5 statements/x.lean {oid(1)}\n7 proofs/y.lean {oid(2)}\n'
+        for answer, lines in (('', ['done']), ('5', ['5', 'done']), ('5 7', ['5', '7', 'done'])):
+            out = io.StringIO()
+            with patch.object(writer_admission, 'store', return_value=answer), \
+                    patch('sys.stdin', io.StringIO(asked)), patch('sys.stdout', out):
+                writer_admission.main(['site-offered', 'c2'])
+            self.assertEqual(out.getvalue().splitlines(), lines, answer)
+        # (an answer the store did not give as it should: no line at all, not even done)
+        out = io.StringIO()
+        with patch.object(writer_admission, 'store', return_value='5 x'), \
+                patch('sys.stdin', io.StringIO(asked)), patch('sys.stdout', out), self.assertRaises(RuntimeError):
+            writer_admission.main(['site-offered', 'c2'])
+        self.assertEqual(out.getvalue(), '')
+
 
 @unittest.skipUnless(has_035(), 'requires isolated Postgres fixture with migration 035')
 class PublisherStoreTest(Fixture):
@@ -1040,9 +1058,12 @@ class PublisherStoreTest(Fixture):
         self.open_admission()
         x = 'statements/x.lean'
         self.assertEqual(self.site('c1', oid(0x781), '2026-12-13T10:00:00Z', [(x, oid(0x791))], seqs=[5]), 'acknowledged')
-        ask = lambda claim, *lines: subprocess.run(  # noqa: E731
-            [sys.executable, '-I', str(ROOT / 'tools/writer_admission.py'), 'site-offered', claim],
-            input=''.join(f'{line}\n' for line in lines), text=True, capture_output=True, check=True).stdout.split()
+        def ask(claim, *lines):   # (round 6: the answer always ends with the line done)
+            out = subprocess.run(
+                [sys.executable, '-I', str(ROOT / 'tools/writer_admission.py'), 'site-offered', claim],
+                input=''.join(f'{line}\n' for line in lines), text=True, capture_output=True, check=True).stdout
+            self.assertEqual(out.splitlines()[-1:], ['done'])
+            return out.splitlines()[:-1]
         self.assertEqual(ask('c2', f'5 {x} {oid(0x791)}', f'6 proofs/y.lean {oid(0x792)}'), ['5'])
         self.assertEqual(ask('c1', f'5 {x} {oid(0x791)}'), [])
         self.assertEqual(ask('c2', f'5 {x} {oid(0x793)}'), [])   # (another blob: another receipt)
