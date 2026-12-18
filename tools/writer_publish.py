@@ -1580,6 +1580,7 @@ def frontier(limit=LEGACY_MEMBERS, lanes=None):
 # settle-items`); the publisher never calls /api/queue.
 BOT = ('-c', 'user.name=github-actions[bot]', '-c', 'user.email=41898282+github-actions[bot]@users.noreply.github.com')
 BATCH_SUBJECT = re.compile(r'\[batch\] ([1-9][0-9]*) files? from @\S+ \(#([1-9][0-9]*)\)')
+BATCH_AUTHOR = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?')   # (tools/writer_admission.py landing_fields)
 RECEIPT_LINE = re.compile(r'Receipt: ([0-9]+) (\S+) \S+( [0-9a-f]{64})?')
 SUBMITTED_LINE = re.compile(r'Submitted-by: [^\n]{1,300}')
 # The land audit (tools/land_audit.py): a [site] file the checking server's accept lands with no stock check is named on
@@ -1639,8 +1640,13 @@ def lane_problem(row):
     if row['lane'] == 'batch':
         subject = BATCH_SUBJECT.fullmatch(lines[0]) if lines else None
         parents = row.get('parents') or []
+        # (r6: landing.author is the [batch] row's File: lines' "@<author>" (land_message): a GitHub login, the one its
+        # subject names; missing or malformed, the row is refused, never landed with "-" or a broken File: line)
+        author = landing.get('author')
         if (not subject or subject[2] != row.get('ref_key') or int(subject[1]) != len(files)
-                or parents[:1] != [row['head']] or landing['objects_ref'] != f"refs/pull/{row['ref_key']}/head"):
+                or parents[:1] != [row['head']] or landing['objects_ref'] != f"refs/pull/{row['ref_key']}/head"
+                or not isinstance(author, str) or not BATCH_AUTHOR.fullmatch(author)
+                or lines[0].split(' from @', 1)[1].rsplit(' (#', 1)[0] != author):
             return 'invalid'
     else:
         receipts = [RECEIPT_LINE.fullmatch(line) for line in lines if line.startswith('Receipt: ')]
@@ -1858,7 +1864,8 @@ def land_message(rows, audit=None):
                 author = f'@{receipt.group(0).split()[3]}' if receipt else '-'
                 origin = f'site#{receipt[1]}' if receipt else f"site#{row['ref_key']}"
             else:
-                author = f"@{row['landing']['author']}" if lane == 'batch' and row['landing'].get('author') else '-'
+                # (a [batch] row's author is checked by lane_problem: r6)
+                author = f"@{row['landing']['author']}" if lane == 'batch' else '-'
                 origin = f'pr#{land_number(row)}'
             trailers.append(f"File: {row['id']} {item['path']} {item['blob']} {author} {origin}")
         if lane == 'pr' and (row['pr'], row['head']) in audit:
@@ -3095,6 +3102,7 @@ class SolePublisher:
                 self.lane_merges += len(landed_lanes)
                 self.pushes.append((len(merged), round(time.monotonic() - started, 1)))
                 self.last_push_at = time.time()
+                self.count_landing(plan)
                 self.status(len(merged))
                 self.settled(plan)
                 return
@@ -3584,11 +3592,19 @@ class SolePublisher:
             stats['differ'] = stats.get('differ', 0) + 1
             self.log('landing-batch: the landing\'s tree is not the chain\'s: nothing is pushed this turn')
             return None
-        stats['landings'] = stats.get('landings', 0) + 1
-        stats['seals'] = stats.get('seals', 0) + len(seals)
+        # (r6: landings and seals are counted once the push succeeded (landed), not here: a landing built but not
+        # pushed (the gate, the final read, a refused push) counted before)
         self.log(f"landing-batch: {stats['last']['files']} files in one commit, {len(seals)} seals ({sealed} pull "
-                 'requests)')
+                 'requests) built')
         return landing, members
+
+    def count_landing(self, plan):
+        """r6: a pushed plan that was a landing (use) counts one landing and its seals."""
+        if 'landing' not in plan:
+            return
+        stats = self.landing_stats
+        stats['landings'] = stats.get('landings', 0) + 1
+        stats['seals'] = stats.get('seals', 0) + len(plan['landing'].get('seals') or [])
 
     def landed_problems(self, main, plan, merged, recheck):
         """{reason: [lane rows]} that cannot land in this plan. recheck: members were left out since lane_rows checked

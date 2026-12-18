@@ -23,19 +23,32 @@ if [[ -n ${CREDIT_EXPECT_HEAD:-}${CREDIT_EXPECT_MERGE:-} ]]; then
      .head.sha == $head and .merge_commit_sha == $sha and .changed_files == 1' \
     <<< "$pr" >/dev/null; then
     # .github/landing-batch: the publisher landed it in ONE content commit (the merge it expects: S, one parent, subject
-    # "[land] ...") and GitHub names a seal of S as the merge commit (S's tree, subject "[seal] <k> pull requests landed
-    # in <S>": any seal pushed with S, as GitHub may name a later one than the one with the head as a parent). Then S
-    # is the merge commit credited (the file is read at S), never the seal; anything else is not this landing.
+    # "[land] ...") and GitHub names a seal of S as the merge commit: any seal pushed with S, as GitHub may name a later
+    # one than the one with the head as a parent. r6: that seal and every commit down its first-parent chain to S are
+    # seals of S (authored AND committed by the bot, at least two parents, S's tree, subject "[seal] <k> pull requests
+    # landed in <S>"), 32 reads at most. Then S is the merge commit credited (the file is read at S), never
+    # the seal; anything else is not this landing.
     jq -e --argjson number "$PR" --arg head "$CREDIT_EXPECT_HEAD" \
       '.number == $number and .merged == true and .base.ref == "main" and .head.sha == $head and .changed_files == 1
        and (.merge_commit_sha // "" | test("^[0-9a-f]{40}$"))' <<< "$pr" >/dev/null || exit 1
-    seal=$(gh api "repos/$REPO/git/commits/$(jq -r .merge_commit_sha <<< "$pr")") &&
-      landing=$(gh api "repos/$REPO/git/commits/$CREDIT_EXPECT_MERGE") || exit 1
-    jq -e -n --argjson seal "$seal" --argjson landing "$landing" --arg s "$CREDIT_EXPECT_MERGE" '
+    landing=$(gh api "repos/$REPO/git/commits/$CREDIT_EXPECT_MERGE") || exit 1
+    jq -e -n --argjson landing "$landing" --arg s "$CREDIT_EXPECT_MERGE" '
       ($s | test("^[0-9a-f]{40}$")) and ($landing.message // "" | startswith("[land] "))
-      and ($landing.parents | length) == 1 and $seal.tree.sha == $landing.tree.sha
-      and ($seal.message // "" | split("\n")[0] | test("^\\[seal\\] [0-9]+ pull requests landed in " + $s + "$"))' \
-      >/dev/null || exit 1
+      and ($landing.parents | length) == 1 and ($landing.tree.sha // "" | test("^[0-9a-f]{40}$"))' >/dev/null || exit 1
+    bot='41898282+github-actions[bot]@users.noreply.github.com'   # (tools/writer_publish.py BOT)
+    link=$(jq -r .merge_commit_sha <<< "$pr"); chained=0
+    for (( k = 0; k < 32; k++ )); do
+      seal=$(gh api "repos/$REPO/git/commits/$link") || exit 1
+      jq -e -n --argjson seal "$seal" --argjson landing "$landing" --arg s "$CREDIT_EXPECT_MERGE" --arg bot "$bot" '
+        $seal.author.email == $bot and $seal.committer.email == $bot and ($seal.parents | length) >= 2
+        and $seal.tree.sha == $landing.tree.sha
+        and ($seal.message // "" | split("\n")[0] | test("^\\[seal\\] [0-9]+ pull requests landed in " + $s + "$"))' \
+        >/dev/null || exit 1
+      link=$(jq -r '.parents[0].sha // ""' <<< "$seal")
+      [[ $link == "$CREDIT_EXPECT_MERGE" ]] && { chained=1; break; }
+      [[ $link =~ ^[0-9a-f]{40}$ ]] || exit 1
+    done
+    (( chained )) || exit 1
     # (r4: and at S's own time, its committer date, not the pull request's merged_at)
     pr=$(jq --arg sha "$CREDIT_EXPECT_MERGE" --argjson landing "$landing" \
       '.merge_commit_sha = $sha | .merged_at = ($landing.committer.date // .merged_at)' <<< "$pr")

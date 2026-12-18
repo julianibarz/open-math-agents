@@ -1508,6 +1508,42 @@ land_files_of() {
   done < <(awk -v o="pr#$n" '$1 == "File:" && NF == 6 && $5 ~ /^@[^ ]+$/ && $6 == o { print $3, $4 }' <<< "$m")
   printf '%s' "$out"
 }
+# seal_landings_of <git dir> <ref> <head> (r6): the [land] commits S whose seal sealed <head>, newest first, one per
+# line: each bot seal (author and committer the bot, subject "[seal] K pull requests landed in <S>", at least two
+# parents) on <ref>'s first-parent history that has <head> as a parent other than its first, and whose first-parent
+# chain of such seals (each the bot's, S's tree, at least two parents, its subject naming the same S) reaches S within
+# SEAL_CHAIN_MAX commits. A seal whose chain cannot be read here prints "unreadable" (the caller credits nothing, never
+# an older landing in its place). S itself is checked by the caller (land_files_of).
+SEAL_CHAIN_MAX=256
+seal_landings_of() {
+  local g=$1 ref=$2 h=$3 seal s t c k m ok ct cp ca cc cs
+  local -a ps
+  while read -r seal; do
+    s=$(git -C "$g" log -1 --format=%s "$seal" 2>/dev/null) || { echo unreadable; continue; }
+    s=${s##* }
+    c=$seal; t=""; ok=0
+    for (( k = 0; k < SEAL_CHAIN_MAX; k++ )); do
+      m=$(GIT_NO_LAZY_FETCH=1 git -C "$g" log -1 --format='%T%x09%P%x09%ae%x09%ce%x09%s' "$c" 2>/dev/null) || { ok=2; break; }
+      IFS=$'\t' read -r ct cp ca cc cs <<< "$m"
+      read -ra ps <<< "$cp"; t=${t:-$ct}
+      [[ $ca == "$LAND_BOT_EMAIL" && $cc == "$LAND_BOT_EMAIL" && $ct == "$t" && ${#ps[@]} -ge 2 &&
+         $cs =~ ^\[seal\]\ [0-9]+\ pull\ requests\ landed\ in\ ([0-9a-f]{40})$ && ${BASH_REMATCH[1]} == "$s" ]] || break
+      if [[ ${ps[0]} == "$s" ]]; then
+        # (S reached: every seal of the chain has S's tree)
+        m=$(GIT_NO_LAZY_FETCH=1 git -C "$g" log -1 --format=%T "$s" 2>/dev/null) || { ok=2; break; }
+        [[ $m == "$t" ]] && ok=1
+        break
+      fi
+      c=${ps[0]}
+    done
+    if (( ok == 2 )); then echo unreadable; elif (( ok == 1 )); then echo "$s"; fi
+  done < <(git -C "$g" log --first-parent --format='%H%x09%P%x09%ae%x09%ce%x09%s' -E \
+             --grep='^\[seal\] [0-9]+ pull requests landed in [0-9a-f]{40}$' "$ref" 2>/dev/null |
+           awk -F'\t' -v h="$h" -v e="$LAND_BOT_EMAIL" '$3 == e && $4 == e &&
+             $5 ~ /^\[seal\] [0-9]+ pull requests landed in [0-9a-f]+$/ {
+               n = split($2, p, " "); for (k = 2; k <= n; k++) if (p[k] == h) { print $1; next } }')
+  return 0
+}
 # land_sweep_awk '<action>': over `git log --format='%x01%H %P %ae %ce%n%B'` of [land] commits, <action> run once for
 # each (c, n): c a one-parent commit of the bot (author and committer) whose SUBJECT is "[land] N files (" (a body
 # line that only looks like one names nothing), n a pull request a [batch] row's "File: ... @<author> pr#<n>" line of

@@ -1164,14 +1164,17 @@ if (( CREDIT_ONLY )); then
   fi
   [[ -n $MERGED ]] || MERGED=$("${G[@]}" log --first-parent --format='%H %P %s' refs/batch/main |
            awk -v h="$HEAD_SHA" -v pr="(#$PR)" '$3 == h && $4 == "[batch]" && $NF == pr {print $1; exit}')
-  # (.github/landing-batch: the sole publisher's [land] commit naming this pull request on a [batch] row's File: line
-  # ("@<author> pr#<PR>": a PR row's "-" line is not this lane's), its head an ancestor of main (sealed in the same
-  # push); its files are the ones those lines name. land_files_of checks the commit itself: one parent, the bot's)
+  # (.github/landing-batch: the sole publisher's [land] commit S naming this pull request on a [batch] row's File: line
+  # ("@<author> pr#<PR>": a PR row's "-" line is not this lane's) whose seal sealed THIS head (r6: the bot's [seal] on
+  # main's first-parent history with HEAD_SHA as a parent other than its first, followed down its first-parent chain of
+  # seals to S: seal_landings_of; before r6 the newest [land] commit naming #PR was taken once the head was anywhere in
+  # main's history, so another head's landing could be credited for this one); its files are the ones those lines
+  # name. land_files_of checks S itself: one parent, the bot's)
   if [[ -z $MERGED && ${BATCH_ONLY:-0} != 1 ]] && "${G[@]}" merge-base --is-ancestor "$HEAD_SHA" refs/batch/main 2>/dev/null; then
     # (r4: a [land] commit of this pull request whose first parent is not readable here stops the search: nothing
-    # credited, never an older landing in its place)
-    MERGED=$("${G[@]}" log --first-parent --format='%H' -E --grep="^File: [0-9]+ [^ ]+ [0-9a-f]{40} @[^ ]+ pr#$PR\$" \
-             refs/batch/main | while read -r c; do
+    # credited, never an older landing in its place; r6: so does a seal whose chain cannot be read)
+    MERGED=$(seal_landings_of "$WS" refs/batch/main "$HEAD_SHA" | while read -r c; do
+               [[ $c == unreadable ]] && { echo unreadable; break; }
                lr=0; lf=$(land_files_of "$WS" "$c" "$PR") || lr=$?
                (( lr == 2 )) && { echo unreadable; break; }
                [[ $lr == 0 && -n $lf ]] && { echo "$c"; break; }; done)
@@ -1185,7 +1188,9 @@ if (( CREDIT_ONLY )); then
   while IFS=$'\t' read -r st p; do
     [[ -n $p ]] || continue
     i=$(index_of "$p") || { PATHS+=("$p"); STATUS+=("$st"); KIND+=("${p%%/*}"); VERDICT+=(accepted); REASON+=(""); i=$(( ${#PATHS[@]} - 1 )); N=${#PATHS[@]}; }
-    VERDICT[$i]=accepted; LANDED+=("$i")
+    # (r6: the status the landing gave the file, not the pull request's current head's diff: a head that touches the
+    # file again after it landed shows it M, while the landing added it)
+    VERDICT[$i]=accepted; STATUS[$i]=$st; LANDED+=("$i")
   done <<< "$lf"
 fi
 flagged() { flagged_on refs/batch/main "$1"; }

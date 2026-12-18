@@ -2244,6 +2244,60 @@ json.dump(st, open(os.path.join(d, 'store.json'), 'w'))
     again = [x for x in la.jsonl(p5 / 'queue.jsonl') if x['commit'] in (s4, sl)]
     check4(r.returncode == 0 and again == [], f'(r4) plan: nothing queued again once audited: {again} {r.stderr[-300:]}')
     print(f'landing-batch r4: {len(R4)} failed')
+    # ==== landing-batch r6: [land], [site] and [seal] commits are believed only when the bot authored AND committed them
+    # (Codex/Neon 3: r5 read the committer email alone, %ce, so a commit someone else authored and the bot only
+    # committed was taken as the publisher's) ============================================================================
+    R6L = []
+
+    def check6l(cond, msg):
+        check(cond, msg)
+        if not cond:
+            R6L.append(msg)
+
+    cur6 = main_now()
+    h95, h96, h97 = head_commit('h95'), head_commit('h96'), head_commit('h97')
+    forged6 = dict(base_env, GIT_COMMITTER_NAME='github-actions[bot]', GIT_COMMITTER_EMAIL=BOT,
+                   GIT_AUTHOR_NAME='x', GIT_AUTHOR_EMAIL='x@example.com')
+    # (a [land] commit only committed by the bot: never a landing)
+    b6 = blob('lr8 ACCEPT\n')
+    s6 = land({'statements/lr8.lean': 'lr8 ACCEPT\n'}, '[land] 1 files (rows 1..1)\n\n'
+              f"File: 1 statements/lr8.lean {b6} @carol pr#95\n"
+              f'Land-audit: leanfast statements/lr8.lean {envl}\n', env=forged6)
+    # (a [site] commit only committed by the bot: never a landing)
+    c6 = land({'statements/lr9.lean': 'lr9 ACCEPT\n'}, '[site] 1 files (claim c96)\n\nReceipt: 1 statements/lr9.lean a\n'
+              'Land-audit: leanfast statements/lr9.lean\nSubmitted-by: a\n', env=forged6)
+    # (the bot's own [land] S7 of #96 and #97, sealed by a seal only committed by the bot (#96's head) and by the bot's
+    # own seal (#97's head): #96's head is not known from it, #97's is)
+    f7 = {'statements/lr10.lean': 'lr10 ACCEPT\n', 'statements/lr11.lean': 'lr11 ACCEPT\n'}
+    own7 = {'statements/lr10.lean': '- pr#96', 'statements/lr11.lean': '- pr#97'}
+    s7 = land(f7, '[land] 2 files (rows 1..2)\n\n'
+              + ''.join(f'File: {k + 1} {p_} {blob(t_)} {own7[p_]}\n' for k, (p_, t_) in enumerate(f7.items()))
+              + ''.join(f'Land-audit: leanfast {p_} {envl}\n' for p_ in f7))
+    tree7 = sh('git', 'rev-parse', f'{s7}^{{tree}}', cwd=seed).stdout.strip()
+    seal7a = sh('git', 'commit-tree', tree7, '-p', s7, '-p', h96, '-m',
+                f'[seal] 1 pull requests landed in {s7}\n\nSealed: #96 {h96}', cwd=seed, env=forged6).stdout.strip()
+    seal7b = sh('git', 'commit-tree', tree7, '-p', seal7a, '-p', h97, '-m',
+                f'[seal] 1 pull requests landed in {s7}\n\nSealed: #97 {h97}', cwd=seed, env=bot).stdout.strip()
+    sh('git', 'reset', '-q', '--soft', seal7b, cwd=seed)
+    sh('git', 'push', '-q', f'file://{origin}', 'main', cwd=seed)
+    sh('git', '-C', str(mirror), 'fetch', '-q', 'origin', '+main:main')
+    st6l, p6l = fx / 'r6l-st', fx / 'r6l-p'
+    st6l.mkdir()
+    (st6l / 'cursor').write_text(cur6 + '\n')
+    cen6 = fx / 'r6l-cen.jsonl'
+    cen6.write_text(''.join(json.dumps(accl(pr_, h_)) + '\n' for pr_, h_ in ((95, h95), (96, h96), (97, h97))))
+    r = run5('plan', '--repo', str(mirror), '--state', str(st6l), '--out', str(p6l), '--main', main_now(), '--now', '9950',
+             '--per-job', '1', '--census', str(cen6))
+    q6 = [x for x in la.jsonl(p6l / 'queue.jsonl') if x['commit'] in (s6, c6, s7)]
+    got6 = sorted(((x['commit'] == s7, x.get('pr'), x.get('head'), x.get('path')) for x in q6), key=repr)
+    check6l(r.returncode == 0 and got6 == [(True, 96, '', 'statements/lr10.lean'), (True, 97, h97, 'statements/lr11.lean')],
+            f'(r6) plan: only the bot\'s own [land] queued, a head only from the bot\'s own seal: {got6} {r.stderr[-300:]}')
+    check6l(not [x for x in la.jsonl(p6l / 'prs.jsonl') if x.get('commit') in (s6, c6)],
+            f'(r6) plan: a commit only committed by the bot is no landing: {la.jsonl(p6l / "prs.jsonl")}')
+    check6l(la.land_commit_files(str(mirror), s7) == {96: ['statements/lr10.lean'], 97: ['statements/lr11.lean']}
+            and la.land_commit_files(str(mirror), s6) is None,
+            f'(r6) land_commit_files: the bot\'s own only: {la.land_commit_files(str(mirror), s6)}')
+    print(f'landing-batch r6: {len(R6L)} failed')
 finally:
     shutil.rmtree(fx, ignore_errors=True)
 

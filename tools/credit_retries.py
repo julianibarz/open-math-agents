@@ -1,4 +1,5 @@
 """Checkpoint and retry merger credits, including exact grouped merge receipts."""
+import datetime
 import json
 import os
 import re
@@ -159,25 +160,35 @@ def batch_inputs(numbers, *, exact=None):
         return {}
 
 
-def landed_by_seal(repo, owner, name, entries, exact):
-    """.github/landing-batch (tools/writer_publish.py land_plan): the store names the turn's ONE content commit S as
-    a pull request's landing, and GitHub names one of the seals pushed with it (the commits after S with S's tree,
-    whose parents make the heads ancestors of main) as its merge commit. Such an entry stands, with S as its
-    merge_commit_sha (the credit reads the file at S), only when ONE GraphQL read shows: S is a one-parent commit whose
-    subject starts "[land] ", and GitHub's merge commit has S's tree exactly and the subject "[seal] <k> pull requests
-    landed in <S>" (any seal of S: GitHub may name a later seal of the same push than the one with the head as a
-    parent; the pull request is merged at the expected head either way). Anything else (a provisional merge commit,
-    another landing): no entry, as before. entries: {number: merged_input of a pull request whose head is the expected
-    one but whose merge is not}. Each commit is read once, however many pull requests name it."""
-    wanted = sorted(entries)
-    oids = list(dict.fromkeys(oid for number in wanted
-                              for oid in (entries[number][0]["merge_commit_sha"], exact[number][1])))
+# r6: the publisher's identity (tools/writer_publish.py BOT): a seal and its chain are authored AND committed by it.
+BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
+# r6: reads down a seal's first-parent chain to S (one GraphQL read per step, all pull requests of the step at once).
+SEAL_CHAIN_READS = 16
+
+
+def utc_time(value):
+    """A GraphQL commit time as GitHub's merged_at writes it ("YYYY-MM-DDTHH:MM:SSZ", UTC), or None."""
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+                                                      r"(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})", value):
+        return None
+    try:
+        when = datetime.datetime.strptime(re.sub(r"\.[0-9]+", "", value), "%Y-%m-%dT%H:%M:%S%z")
+    except ValueError:
+        return None
+    return when.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def read_commits(repo, owner, name, oids):
+    """{oid: commit} for oids in ONE GraphQL read (message, tree, committedDate, author and committer emails, first
+    parent and parent count), or None when the read fails or is not this repository's."""
+    oids = list(oids)
     if any(not re.fullmatch(r"[0-9a-f]{40}", oid or "") for oid in oids):
-        return {}
+        return None
     variables = {"owner": owner, "name": name, **{f"c{i}": oid for i, oid in enumerate(oids)}}
     # (message, not messageHeadline: GitHub may cut a headline over 72 characters, and a seal's subject is longer)
-    parts = [f"c{i}:object(oid:$c{i}){{ ... on Commit {{ message tree {{ oid }} "
-             "parents(first:2) { totalCount } } }" for i in range(len(oids))]
+    parts = [f"c{i}:object(oid:$c{i}){{ ... on Commit {{ message tree {{ oid }} committedDate "
+             "author { email } committer { email } parents(first:1) { totalCount nodes { oid } } } }"
+             for i in range(len(oids))]
     query = ("query($owner:String!,$name:String!," + ",".join(f"$c{i}:GitObjectID!" for i in range(len(oids)))
              + "){ rateLimit{remaining} repository(owner:$owner,name:$name){ nameWithOwner " + " ".join(parts) + " }}")
     output = subprocess.run(["bash", "-c", "gh api graphql --input -"], input=json.dumps(
@@ -186,21 +197,77 @@ def landed_by_seal(repo, owner, name, entries, exact):
     data = response["data"]
     result = data["repository"]
     if response.get("errors") or result["nameWithOwner"] != repo or data["rateLimit"]["remaining"] < 1000:
+        return None
+    return {oid: result.get(f"c{i}") or {} for i, oid in enumerate(oids)}
+
+
+def seal_of(seal, landing_oid, tree):
+    """seal's first parent when seal is a seal of S (landing_oid): authored and committed by the bot, at least two
+    parents, S's tree, subject "[seal] <k> pull requests landed in <S>"; else None."""
+    headline = seal.get("message").split("\n", 1)[0] if isinstance(seal.get("message"), str) else None
+    parents = seal.get("parents") or {}
+    nodes = parents.get("nodes") or []
+    first = (nodes[0] or {}).get("oid") if nodes else None
+    if ((seal.get("author") or {}).get("email") == BOT_EMAIL and (seal.get("committer") or {}).get("email") == BOT_EMAIL
+            and type(parents.get("totalCount")) is int and parents["totalCount"] >= 2
+            and isinstance(first, str) and re.fullmatch(r"[0-9a-f]{40}", first)
+            and (seal.get("tree") or {}).get("oid") == tree and isinstance(headline, str)
+            and re.fullmatch(r"\[seal\] [0-9]+ pull requests landed in " + landing_oid, headline)):
+        return first
+    return None
+
+
+def landed_by_seal(repo, owner, name, entries, exact):
+    """.github/landing-batch (tools/writer_publish.py land_plan): the store names the turn's ONE content commit S as
+    a pull request's landing, and GitHub names one of the seals pushed with it (the commits after S with S's tree,
+    whose parents make the heads ancestors of main) as its merge commit. Such an entry stands, with S as its
+    merge_commit_sha (the credit reads the file at S) and S's own committedDate as its merged_at (r6: never GitHub's
+    merged_at, which is one time for every landing of the pull request), only when GraphQL shows: S is a one-parent
+    commit whose subject starts "[land] ", and GitHub's merge commit and every commit down its first-parent chain to S
+    (r6: SEAL_CHAIN_READS reads at most) is a seal of S (seal_of: the bot's as author and committer, at least two
+    parents, S's tree exactly, the subject "[seal] <k> pull requests landed in <S>"; any seal of S: GitHub may name a
+    later seal of the same push than the one with the head as a parent; the pull request is merged at the expected
+    head either way). Anything else (a provisional merge commit, another landing, a chain that does not reach S): no
+    entry, as before. entries: {number: merged_input of a pull request whose head is the expected one but whose merge
+    is not}. Each commit is read once, however many pull requests name it."""
+    wanted = sorted(entries)
+    oids = list(dict.fromkeys(oid for number in wanted
+                              for oid in (entries[number][0]["merge_commit_sha"], exact[number][1])))
+    commits = read_commits(repo, owner, name, oids)
+    if commits is None:
         return {}
-    commits = {oid: result.get(f"c{i}") or {} for i, oid in enumerate(oids)}
-    found = {}
+    found, pending = {}, {}
     for number in wanted:
         landing_oid = exact[number][1]
-        seal, landing = commits[entries[number][0]["merge_commit_sha"]], commits[landing_oid]
+        landing = commits[landing_oid]
         tree = (landing.get("tree") or {}).get("oid")
-        headline = seal.get("message").split("\n", 1)[0] if isinstance(seal.get("message"), str) else None
+        at = utc_time(landing.get("committedDate"))
         if (isinstance(landing.get("message"), str) and landing["message"].startswith("[land] ")
                 and (landing.get("parents") or {}).get("totalCount") == 1 and isinstance(tree, str)
-                and re.fullmatch(r"[0-9a-f]{40}", tree) and (seal.get("tree") or {}).get("oid") == tree
-                and isinstance(headline, str)
-                and re.fullmatch(r"\[seal\] [0-9]+ pull requests landed in " + landing_oid, headline)):
-            pr, files = entries[number]
-            found[number] = (dict(pr, merge_commit_sha=landing_oid), files)
+                and re.fullmatch(r"[0-9a-f]{40}", tree) and at):
+            pending[number] = (entries[number][0]["merge_commit_sha"], tree, at)
+    for _ in range(SEAL_CHAIN_READS):
+        unread = set()
+        for number, (link, tree, at) in list(pending.items()):
+            landing_oid = exact[number][1]
+            first = seal_of(commits[link], landing_oid, tree)
+            if first is None:
+                del pending[number]
+            elif first == landing_oid:
+                del pending[number]
+                pr, files = entries[number]
+                found[number] = (dict(pr, merge_commit_sha=landing_oid, merged_at=at), files)
+            else:
+                pending[number] = (first, tree, at)
+                if first not in commits:
+                    unread.add(first)
+        if not pending:
+            break
+        if unread:
+            more = read_commits(repo, owner, name, sorted(unread))
+            if more is None:
+                break
+            commits.update(more)
     return found
 
 

@@ -305,6 +305,25 @@ class LandingBatchEndToEnd(Lanes):
         # back to its lane, exactly as after the chain's merge with the switch off)
         self.assertEqual(sql("SELECT (disposition IS NULL)::text FROM merger_handoff.review WHERE lane = 'batch'"), 'true')
 
+    def test_landings_are_counted_once_pushed(self):
+        """r6 (Codex/Neon 7): publisher-status.json's landing_batch landings and seals count pushed landings only: a
+        landing built but not pushed (here the push refused) counts nothing; the next turn's push counts one."""
+        publisher = self.start('use')
+        self.pr_offer(self.rows[0], '2026-12-13T10:00:00Z')
+        before = self.remote_main()
+        publisher.observe()
+        with patch.object(writer, 'publish_chain', return_value=False):
+            publisher.step()
+        self.assertEqual(self.remote_main(), before)
+        self.assertEqual(publisher.landing_stats['last']['seals'], 1)   # (built)
+        self.assertNotIn('landings', publisher.landing_stats)
+        self.assertNotIn('seals', publisher.landing_stats)
+        self.step(publisher)
+        self.assertNotEqual(self.remote_main(), before)
+        self.assertEqual((publisher.landing_stats['landings'], publisher.landing_stats['seals']), (1, 1))
+        status = json.loads((self.root / 'publisher-status.json').read_text())['landing_batch']
+        self.assertEqual((status['landings'], status['seals']), (1, 1))
+
     def test_stage_checks_the_seal_heads_under_its_lock(self):
         """r2 (blocker 1): stage() (038) takes a landing plan only when landing.heads is exactly the set of distinct
         heads of its PR and [batch] members, each once, with a seal for them (6f0d75f: any heads, or none, staged)."""
@@ -592,17 +611,10 @@ class LandingReaders(Lanes):
         self.assertNotEqual(files_of(two, 50).returncode, 0)
         stranger, _ = self.land_commit(body, identity=('-c', 'user.name=someone', '-c', 'user.email=s@example.com'))
         self.assertNotEqual(files_of(stranger, 50).returncode, 0)
-        # The CREDIT_ONLY search (tools/batch_pr.sh): POSIX classes only (no \S: macOS), a [batch] row's "@" line.
-        script = (TOOLS / 'batch_pr.sh').read_text()
-        grep = re.search(r'--grep="(\^File: [^"]*)"', script)
-        self.assertIsNotNone(grep)
-        self.assertNotIn('\\S', grep[1])
-        pattern = grep[1].replace('$PR\\$', '50$')
-        found = self.git('log', '--format=%H', '-E', f'--grep={pattern}', mixed, landing).split()
-        self.assertEqual(sorted(found), sorted([mixed, landing]))
+        # (r6: the CREDIT_ONLY search finds S through the head's own seal: test_credit_only_finds_s_through_the_heads_seal)
         only_pr_row, _ = self.land_commit(lambda b: (
             f"[land] 1 files (rows 4..4)\n\nFile: 4 proofs/a.lean {b['proofs/a.lean']} - pr#50\n"))
-        self.assertEqual(self.git('log', '--format=%H', '-E', f'--grep={pattern}', '-1', only_pr_row), '')
+        self.assertEqual(files_of(only_pr_row, 50).stdout, '')
         # The [site] lane's sweep finds the receipt's landing by its subject (tools/site_batch.sh site_commits).
         script = (TOOLS / 'site_batch.sh').read_text()
         pattern = re.search(r"\$7 ~ /(\^\\\[\(site\|land\)\\\][^/]*)/", script)
@@ -647,6 +659,64 @@ class LandingReaders(Lanes):
                               treeless, replaced, '51'], capture_output=True, text=True)
         self.assertEqual((got.returncode, got.stdout), (2, ''), got.stderr)   # (r4: 2, "a landing not readable": not 1)
 
+    def seal(self, landing, previous, heads, identity=writer.BOT, tree=None, names=None):
+        tree = tree or self.git('rev-parse', f'{landing}^{{tree}}')
+        parents = [arg for head in heads for arg in ('-p', head)]
+        message = f'[seal] {len(heads)} pull requests landed in {names or landing}\n\n' + ''.join(
+            f'Sealed: #{n} {head}\n' for n, head in enumerate(heads, 1))
+        return self.git(*identity, 'commit-tree', tree, '-p', previous, *parents, '-F', '-', data=message)
+
+    def test_credit_only_finds_s_through_the_heads_seal(self):
+        """r6 (Codex/Neon 1): tools/batch_pr.sh's CREDIT_ONLY fallback finds S only through a bot seal on main's first
+        parents that has the head as a parent other than its first, followed down its first-parent chain of seals to S
+        (batch_lib.sh seal_landings_of). r5 took the newest first-parent [land] commit naming the pull request once the
+        head was anywhere in main's history, whatever head that landing sealed."""
+        landing, _ = self.land_commit(lambda b: (
+            f"[land] 1 files (rows 4..4)\n\nFile: 4 proofs/a.lean {b['proofs/a.lean']} @carol pr#50\n"))
+        h1, h2, h3 = (row['head'] for row in self.rows)
+        seal1 = self.seal(landing, landing, [h1])
+        seal2 = self.seal(landing, seal1, [h2])
+
+        def landings(tip, head):
+            got = subprocess.run(['bash', '-c', 'source "$1" && seal_landings_of "$2" "$3" "$4"', '_',
+                                  TOOLS / 'batch_lib.sh', self.repo, tip, head], capture_output=True, text=True)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            return got.stdout.split()
+        self.assertEqual(landings(seal2, h2), [landing])   # (its own seal, one step to S)
+        self.assertEqual(landings(seal2, h1), [landing])   # (an earlier seal of the chain)
+        self.assertEqual(landings(seal1, h2), [])          # (not sealed on this main)
+        self.assertEqual(landings(seal2, h3), [])          # (another head)
+        self.assertEqual(landings(seal2, landing), [])     # (a first parent is never a sealed head)
+        stranger = ('-c', 'user.name=someone', '-c', 'user.email=s@example.com')
+        tree = self.git('rev-parse', f'{landing}^{{tree}}')
+
+        def mixed(author, committer):   # a seal of S sealing h3, its author and committer as given
+            env = dict(os.environ, GIT_AUTHOR_NAME='a', GIT_AUTHOR_EMAIL=author, GIT_COMMITTER_NAME='c',
+                       GIT_COMMITTER_EMAIL=committer)
+            return subprocess.run(['git', '-C', str(self.repo), 'commit-tree', tree, '-p', landing, '-p', h3, '-m',
+                                   f'[seal] 1 pull requests landed in {landing}'], env=env, check=True,
+                                  capture_output=True, text=True).stdout.strip()
+        bot = writer.BOT[3].split('=', 1)[1]
+        self.assertEqual(landings(mixed(bot, bot), h3), [landing])
+        bad = {
+            'author not the bot': mixed('x@example.com', bot),
+            'committer not the bot': mixed(bot, 'x@example.com'),
+            'neither the bot': self.seal(landing, landing, [h3], identity=stranger),
+            'another tree': self.seal(landing, landing, [h3], tree=self.git('rev-parse', f'{self.main}^{{tree}}')),
+            'names another S': self.seal(landing, landing, [h3], names='e' * 40),
+            # (the chain to S broken: a seal of S whose first parent is a commit that is not a seal of S)
+            'chain broken': self.seal(landing, self.git(*writer.BOT, 'commit-tree',
+                                                        self.git('rev-parse', f'{landing}^{{tree}}'), '-p', landing,
+                                                        '-m', 'not a seal'), [h3]),
+            'chain through a stranger': self.seal(landing, self.seal(landing, landing, [h2], identity=stranger), [h3]),
+        }
+        for why, tip in bad.items():
+            self.assertEqual(landings(tip, h3), [], why)
+        # The credit-only search itself: the seal's S, never another landing naming the pull request.
+        script = (TOOLS / 'batch_pr.sh').read_text()
+        self.assertIn('MERGED=$(seal_landings_of "$WS" refs/batch/main "$HEAD_SHA" |', script)
+        self.assertNotIn('--grep="^File:', script)
+
     def test_land_audit_reads_a_landing_by_each_file_origin(self):
         """r2 (blocker 5): a [land] subject of 200 claims (about 5,000 characters) is a landing; a PR or [batch]
         row's Land-audit: line is its pull request's (batch-remote, with the head its seal names, else none: the
@@ -664,43 +734,107 @@ class LandingReaders(Lanes):
                 f"Land-audit: leanfast proofs/p.lean {env}\nLand-audit: leanfast proofs/q.lean\n"
                 f"Land-audit: leanfast proofs/r.lean\nLand-audit: leanfast proofs/s.lean {env}\n")
         seal = ('c' * 40, [landing, head], land_audit.BOT_EMAIL, 0,
-                f'[seal] 1 pull requests landed in {landing}\n\nSealed: #7 {head}\nSealed: #9 {"d" * 40}\n')
+                f'[seal] 1 pull requests landed in {landing}\n\nSealed: #7 {head}\nSealed: #9 {"d" * 40}\n',
+                land_audit.BOT_EMAIL)
         heads = land_audit.sealed_heads([seal])
         self.assertEqual(heads, {(landing, 7): head})   # (#9's head is not a parent of the seal)
+        # (r6, Codex/Neon 3: the bot must be the author too, not only the committer)
+        self.assertEqual(land_audit.sealed_heads([seal[:5] + ('s@example.com',)]), {})
+        self.assertEqual(land_audit.sealed_heads([seal[:5]]), {})
         items, prs = land_audit.land_items(landing, body, heads)
         # (r3: every file of a pull request is its own item: #8's two files both, each audited by its path)
         self.assertEqual(items, [('pr', 7, head, 'proofs/p.lean', env), ('pr', 8, '', 'proofs/q.lean', ''),
                                  ('pr', 8, '', 'proofs/r.lean', ''), ('site', 'proofs/s.lean', env)])
         self.assertEqual(prs, [(7, head), (8, '')])
 
+    def test_land_audit_believes_only_the_bots_own_commits(self):
+        """r6 (Codex/Neon 3): tools/land_audit.py reads the author email (%ae) beside the committer's: a [land], [site]
+        or [seal] commit is the publisher's only when the bot authored AND committed it (r5: committer only)."""
+        import land_audit
+        body = lambda b: f"[land] 1 files (rows 4..4)\n\nFile: 4 proofs/a.lean {b['proofs/a.lean']} @carol pr#50\n"  # noqa: E731
+        own, _ = self.land_commit(body)
+        env = dict(os.environ, GIT_AUTHOR_NAME='x', GIT_AUTHOR_EMAIL='x@example.com',
+                   GIT_COMMITTER_NAME='github-actions[bot]', GIT_COMMITTER_EMAIL=land_audit.BOT_EMAIL)
+        tree = self.git('rev-parse', f'{own}^{{tree}}')
+        forged = subprocess.run(['git', '-C', str(self.repo), 'commit-tree', tree, '-p', self.main, '-F', '-'],
+                                input=self.git('log', '-1', '--format=%B', own), env=env, check=True,
+                                capture_output=True, text=True).stdout.strip()
+        self.assertEqual(land_audit.land_commit_files(str(self.repo), own), {50: ['proofs/a.lean']})
+        self.assertIsNone(land_audit.land_commit_files(str(self.repo), forged))
+        scanned = land_audit.commits(str(self.repo), self.main, forged)
+        self.assertEqual([(c[0], c[2], c[5]) for c in scanned], [(forged, land_audit.BOT_EMAIL, 'x@example.com')])
+        self.assertFalse(land_audit.bot_made(scanned[0]))
+        self.assertTrue(land_audit.bot_made(land_audit.commits(str(self.repo), self.main, own)[0]))
+        # the plan's scan: the bot's own [land] commit is read, the one only committed by the bot is not
+        script = (TOOLS / 'land_audit.py').read_text()
+        self.assertIn("if LAND_SUBJECT.fullmatch(subject) and bot_made(commit) and len(parents) == 1:", script)
+        self.assertIn("if SITE_SUBJECT.fullmatch(subject) and bot_made(commit) and len(parents) == 1:", script)
+
     def test_credit_reads_the_landing_through_its_seal(self):
         repo, landing, seal, head, tree = 'o/r', 'a' * 40, 'b' * 40, 'c' * 40, 'd' * 40
         number = b'17'
+        bot = credit_retries.BOT_EMAIL
         row = dict(number=17, merged=True, mergedAt='2026-12-13T10:00:00Z', createdAt='2026-12-13T09:00:00Z',
                    baseRefName='main', mergeCommit={'oid': seal}, url=f'https://github.com/{repo}/pull/17',
                    author={'__typename': 'User', 'login': 'author'}, body='', changedFiles=1, headRefOid=head,
                    files={'totalCount': 1, 'nodes': [{'path': 'proofs/x.lean', 'changeType': 'ADDED'}]})
         first = dict(data=dict(rateLimit=dict(remaining=4000), repository=dict(nameWithOwner=repo, p17=row)))
 
-        def second(message='[land] 3 files (rows 1..3)\n\nFile: ...', parents=1, seal_tree=tree,
-                   seal_message=f'[seal] 2 pull requests landed in {landing}\n\nSealed: #16 {"9" * 40}\n'):
+        def commit(message, tree=tree, parents=(landing, '9' * 40), author=bot, committer=bot,
+                   at='2026-12-13T08:00:00Z'):
+            return dict(message=message, tree=dict(oid=tree), committedDate=at, author=dict(email=author),
+                        committer=dict(email=committer),
+                        parents=dict(totalCount=len(parents), nodes=[dict(oid=p) for p in parents[:1]]))
+
+        def answer(**commits):
+            return mock.Mock(stdout=json.dumps(dict(data=dict(rateLimit=dict(remaining=4000), repository=dict(
+                nameWithOwner=repo, **commits)))))
+
+        def second(message='[land] 3 files (rows 1..3)\n\nFile: ...', parents=1, at='2026-12-13T08:00:00+01:00',
+                   seal_message=f'[seal] 2 pull requests landed in {landing}\n\nSealed: #16 {"9" * 40}\n',
+                   seal_parents=(landing, '9' * 40), **seal):
             # (r2: GitHub may name a later seal of the push than the one with the head as a parent: no head check; the
             # seal's whole message is read, as GitHub may cut a headline over 72 characters)
-            return dict(data=dict(rateLimit=dict(remaining=4000), repository=dict(
-                nameWithOwner=repo, c0=dict(message=seal_message, tree=dict(oid=seal_tree),
-                                            parents=dict(totalCount=2)),
-                c1=dict(message=message, tree=dict(oid=tree), parents=dict(totalCount=parents)))))
+            return answer(c0=commit(seal_message, parents=seal_parents, **seal),
+                          c1=commit(message, parents=['e' * 40] * parents, author='x@example.com', at=at))
         with mock.patch.dict(os.environ, REPO=repo), mock.patch.object(credit_retries.subprocess, 'run') as gh:
-            gh.side_effect = [mock.Mock(stdout=json.dumps(first)), mock.Mock(stdout=json.dumps(second()))]
+            gh.side_effect = [mock.Mock(stdout=json.dumps(first)), second()]
             entries = credit_retries.batch_inputs([number], exact={number: (head, landing)})
             self.assertEqual(entries[number][0]['merge_commit_sha'], landing)
+            # (r6, Codex/Neon 4: S's own committedDate, in UTC, never GitHub's merged_at for the pull request)
+            self.assertEqual(entries[number][0]['merged_at'], '2026-12-13T07:00:00Z')
             self.assertEqual(entries[number][1], [{'filename': 'proofs/x.lean', 'status': 'added'}])
             asked = json.loads(gh.call_args.kwargs['input'])
             self.assertEqual((asked['variables']['c0'], asked['variables']['c1']), (seal, landing))
-            for bad in (second(message='[site] 1 files (claim c1)'), second(parents=2), second(seal_tree='e' * 40),
+            for bad in (second(message='[site] 1 files (claim c1)'), second(parents=2), second(tree='e' * 40),
                         second(seal_message=f'[seal] 1 pull requests landed in {"f" * 40}'),
-                        second(seal_message=f'Merge {landing}')):
-                gh.side_effect = [mock.Mock(stdout=json.dumps(first)), mock.Mock(stdout=json.dumps(bad))]
+                        second(seal_message=f'Merge {landing}'),
+                        # (r6, Codex/Neon 2: the bot as author AND committer, at least two parents; S's time known)
+                        second(author='x@example.com'), second(committer='x@example.com'),
+                        second(seal_parents=(landing,)), second(at=None), second(at='yesterday')):
+                gh.side_effect = [mock.Mock(stdout=json.dumps(first)), bad]
+                self.assertEqual(credit_retries.batch_inputs([number], exact={number: (head, landing)}), {})
+            # (r6: the seal GitHub names is followed down its first-parent chain of seals to S, one read per step)
+            seal1 = '6' * 40
+            chain = second(seal_parents=(seal1, '9' * 40))
+            gh.side_effect = [mock.Mock(stdout=json.dumps(first)), chain,
+                              answer(c0=commit(f'[seal] 1 pull requests landed in {landing}\n', parents=(landing, head)))]
+            got = credit_retries.batch_inputs([number], exact={number: (head, landing)})
+            self.assertEqual(got[number][0]['merge_commit_sha'], landing)
+            self.assertEqual(json.loads(gh.call_args.kwargs['input'])['variables'], dict(owner='o', name='r', c0=seal1))
+            for link in (commit('[land] 1 files (rows 1..1)', parents=(landing,)),             # not a seal
+                         commit(f'[seal] 1 pull requests landed in {landing}', author='x@example.com',
+                                parents=(landing, head)),                                     # not the bot's
+                         commit(f'[seal] 1 pull requests landed in {"f" * 40}', parents=(landing, head)),
+                         commit(f'[seal] 1 pull requests landed in {landing}', tree='e' * 40, parents=(landing, head))):
+                gh.side_effect = [mock.Mock(stdout=json.dumps(first)), second(seal_parents=(seal1, '9' * 40)),
+                                  answer(c0=link)]
+                self.assertEqual(credit_retries.batch_inputs([number], exact={number: (head, landing)}), {}, link)
+            # (a chain that never reaches S within SEAL_CHAIN_READS reads: no entry)
+            loop = commit(f'[seal] 1 pull requests landed in {landing}', parents=(seal1, head))
+            with patch.object(credit_retries, 'SEAL_CHAIN_READS', 3):
+                gh.side_effect = [mock.Mock(stdout=json.dumps(first)), second(seal_parents=(seal1, '9' * 40))] + [
+                    answer(c0=loop) for _ in range(3)]
                 self.assertEqual(credit_retries.batch_inputs([number], exact={number: (head, landing)}), {})
             # Another head: no second read at all.
             gh.side_effect = [mock.Mock(stdout=json.dumps(first))]
@@ -708,7 +842,7 @@ class LandingReaders(Lanes):
             # Two pull requests of one landing named by one seal: each commit read once (one alias each).
             row2 = dict(row, number=18, url=f'https://github.com/{repo}/pull/18', headRefOid='8' * 40)
             both = dict(data=dict(rateLimit=dict(remaining=4000), repository=dict(nameWithOwner=repo, p17=row, p18=row2)))
-            gh.side_effect = [mock.Mock(stdout=json.dumps(both)), mock.Mock(stdout=json.dumps(second()))]
+            gh.side_effect = [mock.Mock(stdout=json.dumps(both)), second()]
             got = credit_retries.batch_inputs([b'17', b'18'], exact={b'17': (head, landing), b'18': ('8' * 40, landing)})
             self.assertEqual(sorted(got), [b'17', b'18'])
             asked = json.loads(gh.call_args.kwargs['input'])
@@ -716,28 +850,36 @@ class LandingReaders(Lanes):
 
     def test_credit_sh_credits_the_landing_a_seal_merged(self):
         """tools/credit.sh with the store's merge (CREDIT_EXPECT_MERGE = S) when GitHub names the seal: S is credited (the
-        file read at S), only for a one-parent "[land]" commit whose tree is the seal's, the head a parent of the seal."""
-        landing, seal, head, tree = 'a' * 40, 'b' * 40, 'c' * 40, 'd' * 40
+        file read at S), only for a one-parent "[land]" commit whose tree is the seal's, the head a parent of the seal.
+        r6 (Codex/Neon 2): the seal GitHub names and every commit down its first-parent chain to S are seals of S,
+        authored AND committed by the bot, with at least two parents."""
+        landing, seal, seal1, head, tree = 'a' * 40, 'b' * 40, '6' * 40, 'c' * 40, 'd' * 40
+        bot = credit_retries.BOT_EMAIL
         stub = self.root / 'stub'
         stub.mkdir()
         pr = dict(number=17, merged=True, base=dict(ref='main'), head=dict(sha=head), merge_commit_sha=seal,
                   changed_files=1, user=dict(login='author'), html_url='https://github.com/o/r/pull/17', body='',
                   created_at='2026-12-13T09:00:00Z', merged_at='2026-12-13T10:00:00Z')
         (stub / 'pr.json').write_text(json.dumps(pr))
-        # (r2: a later seal of the push, the head not among its parents: its subject names S)
-        (stub / 'seal.json').write_text(json.dumps(dict(
-            sha=seal, tree=dict(sha=tree), message=f'[seal] 1 pull requests landed in {landing}\n\nSealed: #16 x\n',
-            parents=[dict(sha='9' * 40), dict(sha='8' * 40)])))
         (stub / 'files.json').write_text(json.dumps([dict(filename='proofs/x.lean', status='added')]))
         (stub / 'gh').write_text('#!/bin/bash\nd=$(dirname "$0")\ncase "$2" in\n'
                                  '  repos/o/r/pulls/17) cat "$d/pr.json" ;;\n'
                                  '  repos/o/r/pulls/17/files) cat "$d/files.json" ;;\n'
                                  f'  repos/o/r/git/commits/{seal}) cat "$d/seal.json" ;;\n'
+                                 f'  repos/o/r/git/commits/{seal1}) cat "$d/seal1.json" ;;\n'
                                  f'  repos/o/r/git/commits/{landing}) cat "$d/landing.json" ;;\n'
                                  '  *) echo "{}" ;;\nesac\n')
         (stub / 'gh').chmod(0o755)
 
-        def credit(message, parents=1, landing_tree=tree):
+        def seal_commit(name, sha, parents, message=f'[seal] 1 pull requests landed in {landing}\n\nSealed: #16 x\n',
+                        author=bot, committer=bot, seal_tree=tree):
+            (stub / name).write_text(json.dumps(dict(
+                sha=sha, tree=dict(sha=seal_tree), message=message, author=dict(email=author, name='a'),
+                committer=dict(email=committer, name='c'), parents=[dict(sha=p) for p in parents])))
+        # (r2: a later seal of the push, the head not among its parents: its subject names S; r6: its first parent is S)
+        seal_commit('seal.json', seal, [landing, '8' * 40])
+
+        def credit(message='[land] 1 files (rows 1..1)\n', parents=1, landing_tree=tree):
             (stub / 'landing.json').write_text(json.dumps(dict(sha=landing, tree=dict(sha=landing_tree), message=message,
                                                                parents=[dict(sha='e' * 40)] * parents,
                                                                committer=dict(date='2026-12-13T08:00:00Z'))))
@@ -757,10 +899,26 @@ class LandingReaders(Lanes):
                     dict(message='[land] 1 files (rows 1..1)', landing_tree='9' * 40)):
             self.assertEqual(credit(**bad), (1, None), bad)
         # A seal of another landing: refused.
-        (stub / 'seal.json').write_text(json.dumps(dict(
-            sha=seal, tree=dict(sha=tree), message=f'[seal] 1 pull requests landed in {"7" * 40}\n',
-            parents=[dict(sha=landing), dict(sha=head)])))
-        self.assertEqual(credit('[land] 1 files (rows 1..1)\n'), (1, None))
+        seal_commit('seal.json', seal, [landing, head], message=f'[seal] 1 pull requests landed in {"7" * 40}\n')
+        self.assertEqual(credit(), (1, None))
+        # r6: not the bot's as author, or as committer; fewer than two parents: refused.
+        for bad in (dict(author='x@example.com'), dict(committer='x@example.com')):
+            seal_commit('seal.json', seal, [landing, head], **bad)
+            self.assertEqual(credit(), (1, None), bad)
+        seal_commit('seal.json', seal, [landing])
+        self.assertEqual(credit(), (1, None))
+        # r6: a later seal whose first parent is an earlier seal of S: followed to S, each link checked.
+        seal_commit('seal.json', seal, [seal1, '8' * 40])
+        seal_commit('seal1.json', seal1, [landing, head])
+        self.assertEqual(credit()[0], 0)
+        for bad in (dict(author='x@example.com'), dict(committer='x@example.com'), dict(seal_tree='9' * 40),
+                    dict(message='[land] 1 files (rows 1..1)\n'), dict(message=f'[seal] 1 pull requests landed in {"7" * 40}')):
+            seal_commit('seal1.json', seal1, [landing, head], **bad)
+            self.assertEqual(credit(), (1, None), bad)
+        seal_commit('seal1.json', seal1, [landing])                    # (one parent: not a seal)
+        self.assertEqual(credit(), (1, None))
+        seal_commit('seal1.json', seal1, ['5' * 40, head])             # (a chain that never reaches S)
+        self.assertEqual(credit(), (1, None))
 
     def test_credit_sh_scores_a_landing_at_its_own_time(self):
         """r4: tools/credit.sh given the pull request (CREDIT_PR, GitHub's one merged_at for it: here S2's) and a [land]
@@ -839,6 +997,30 @@ class LandingReaders(Lanes):
         # A chain plan: its merges only, as before.
         chain = dict(main_before=self.main, main_after=landing, members=[dict(id=1, head=head, merge=landing)])
         self.assertEqual(len(writer.record_publications(self.root, self.repo, chain, now=1_700_000_000)), 2)
+
+    def test_a_batch_row_without_a_valid_author_is_refused(self):
+        """r6 (Codex/Neon 6): a [batch] row's landing.author becomes its File: lines' "@<author>" (land_message):
+        lane_problem refuses a row whose author is missing, not a GitHub login, or not the one its subject names (r5
+        landed it with "-", read as a PR row's line by the lanes, or wrote a broken File: line)."""
+        head = self.rows[0]['head']
+        row = dict(id=4, lane='batch', ref_key='50', head=head, parents=[head],
+                   files=[dict(path='proofs/a.lean', blob='1' * 40, mode='new')],
+                   landing=dict(message='[batch] 1 files from @carol (#50)\n\nproofs/a.lean',
+                                objects_ref='refs/pull/50/head', author='carol'))
+        self.assertIsNone(writer.lane_problem(row))
+        self.assertIn(f"File: 4 proofs/a.lean {'1' * 40} @carol pr#50\n", writer.land_message([row]))
+        bot = dict(row, landing=dict(row['landing'], author='dependabot[bot]',
+                                     message='[batch] 1 file from @dependabot[bot] (#50)\n\nproofs/a.lean'))
+        self.assertIsNone(writer.lane_problem(bot))
+        landing = row['landing']
+        for why, bad in (('missing', {k: v for k, v in landing.items() if k != 'author'}),
+                         ('empty', dict(landing, author='')), ('none', dict(landing, author=None)),
+                         ('not a string', dict(landing, author=7)), ('a space', dict(landing, author='car ol')),
+                         ('a newline', dict(landing, author='carol\nFile: 9 proofs/z.lean')),
+                         ('a leading dash', dict(landing, author='-carol')),
+                         ('too long', dict(landing, author='c' * 40)),
+                         ('another author than the subject', dict(landing, author='dave'))):
+            self.assertEqual(writer.lane_problem(dict(row, landing=bad)), 'invalid', why)
 
     def test_land_is_the_chain_or_the_landing_never_a_fallback(self):
         """r2 (blockers 2, 10): off and shadow return the chain's own plan object (shadow builds, compares and logs

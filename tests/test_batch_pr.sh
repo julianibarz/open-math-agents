@@ -70,7 +70,7 @@ echo '{"earliest": {}}' > "$fx/receipts.json"; export BATCH_RECEIPTS_FILE="$fx/r
 setup() {  # main: statements/old.lean, statements/s2.lean, a stub credit; PR 7 head: the batch
   # Each setup creates an independent origin. Its last-push stamp lives beside
   # bc, so leaving it behind makes the next fixture wait for an unrelated push.
-  rm -rf "$fx/origin.git" "$fx/seed" "$fx/ws" "$fx/bc" "$fx/bc.last-push" "$fx/comment.json" "$fx/closed" "$fx/reopened" "$fx/move-on-close" "$fx/credits.log" "$fx/pending"
+  rm -rf "$fx/origin.git" "$fx/seed" "$fx/ws" "$fx/bc" "$fx/bc.last-push" "$fx/comment.json" "$fx/closed" "$fx/reopened" "$fx/move-on-close" "$fx/credits.log" "$fx/credit-status.log" "$fx/pending"
   git init -q --bare -b main "$fx/origin.git"
   git init -q -b main "$fx/seed"
   mkdir -p "$fx/seed/tools" "$fx/seed/data" "$fx/seed/statements" "$fx/seed/proofs" "$fx/seed/reductions"
@@ -78,6 +78,7 @@ setup() {  # main: statements/old.lean, statements/s2.lean, a stub credit; PR 7 
 #!/usr/bin/env bash
 f=\$(jq -r ".[0].filename" "\$CREDIT_FILES")
 echo "\$1 \$f \$(jq -r .html_url "\$CREDIT_PR") \$MERGE_SHA" >> $fx/credits.log
+echo "\$f \$(jq -r ".[0].status" "\$CREDIT_FILES")" >> $fx/credit-status.log
 if [[ -e $fx/pending && \$f == proofs/new.lean ]]; then echo '{"error":"not_formalized_yet"}'; else echo '{"ok":true}'; fi
 EOF
   echo '{}' > "$fx/seed/data/catalog.json"
@@ -980,6 +981,66 @@ WS="$fx/ws" BC="$fx/bc" HOLD_HOURS=0 PUBLISHER_CLI="$fx/pubcli" bash "$fx/repo/t
 PATH="$fx/unread:$PATH" WS="$fx/ws" BC="$fx/bc" HOLD_HOURS=0 PUBLISHER_CLI="$fx/pubcli" bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out" 2> "$fx/err" ||
   fail "landing r4: paid sweep, S3 unreadable: $(tail -5 "$fx/err")"
 ! grep -q "^$s3 " "$fx/settle.log" || fail "landing r4: the paid sweep settled an unreadable S3 by its diff: $(cat "$fx/settle.log")"
+unset SETTLE_LOG
+
+# 17. (.github/landing-batch r6, Codex/Neon 1 and 5) The credit-only fallback finds S through THIS head's own seal: a
+# bot [seal] on main's first parents with the head as a non-first parent, down its first-parent chain of seals to S
+# (r5 took the newest [land] commit naming the pull request once the head was anywhere in main's history: an earlier
+# head was credited a later landing's file, and a seal only committed by the bot was believed). And a landed file is
+# credited with the status the landing gave it (A), not the one the pull request's current head shows (M).
+setup; export SETTLE_LOG="$fx/settle.log"; : > "$SETTLE_LOG"
+bot=41898282+github-actions[bot]@users.noreply.github.com
+lb6_land() {  # $1 path, then the heads: a [land] commit of the bot on main adding $1 for #7, then one seal per head,
+  # chained (each the next one's first parent); SEAL_AE: the seals' author email (the bot's by default)
+  local d p blob tree s prev h
+  p=$1; shift
+  d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; git -C "$d/c" fetch -q origin refs/pull/7/head 'refs/heads/*:refs/remotes/origin/*'
+  echo "$p text" > "$d/c/$p"; git -C "$d/c" add -A; blob=$(git -C "$d/c" rev-parse ":$p"); tree=$(git -C "$d/c" write-tree)
+  s=$(GIT_AUTHOR_EMAIL=$bot GIT_COMMITTER_EMAIL=$bot git -C "$d/c" commit-tree "$tree" -p HEAD \
+      -m "[land] 1 files (rows 1..1)" -m "File: 1 $p $blob @Alice pr#7"$'\n'"Published-by: oma-sole-publisher")
+  prev=$s
+  for h; do
+    prev=$(GIT_AUTHOR_EMAIL=${SEAL_AE:-$bot} GIT_COMMITTER_EMAIL=$bot git -C "$d/c" commit-tree "$tree" -p "$prev" -p "$h" \
+           -m "[seal] 1 pull requests landed in $s" -m "Sealed: #7 $h")
+  done
+  git -C "$d/c" push -q origin "$prev:refs/heads/main"; rm -rf "$d"; echo "$s"
+}
+lb6_head() {  # $1 file, $2 text: a new head of #7 (main merged in, $1 written), pushed; prints it
+  git -C "$fx/seed" fetch -q "file://$fx/origin.git" main && git -C "$fx/seed" merge -q --no-edit FETCH_HEAD > /dev/null &&
+    echo "$2" > "$fx/seed/$1" && git -C "$fx/seed" add -A && git -C "$fx/seed" commit -qm "head: $2" &&
+    git -C "$fx/seed" push -q -f "file://$fx/origin.git" "HEAD:refs/pull/7/head" "HEAD:refs/heads/h-$2" && git -C "$fx/seed" rev-parse HEAD
+}
+pr_head() { git -C "$fx/seed" push -q -f "file://$fx/origin.git" "$1:refs/pull/7/head"; jq --arg h "$1" '.head.sha = $h | .state = "closed"' "$fx/pr.json" > "$fx/pr.n" && mv "$fx/pr.n" "$fx/pr.json"; }
+credit_only() { : > "$fx/credits.log"; : > "$fx/credit-status.log"; WS="$fx/ws" BC="$fx/bc" HOLD_HOURS=0 CREDIT_ONLY=1 PUBLISHER_CLI="$fx/pubcli" bash "$fx/repo/tools/batch_pr.sh" 7 > "$fx/out" 2> "$fx/err"; }
+h1=$(git -C "$fx/seed" rev-parse HEAD)
+s1=$(lb6_land statements/lbm.lean "$h1")
+h2=$(lb6_head statements/lbm.lean lbm-again) || fail "landing r6: a new head"
+hx=$(git -C "$fx/seed" commit-tree "$(git -C "$fx/seed" rev-parse 'HEAD^{tree}')" -p "$h1" -m "another pull request's head")
+git -C "$fx/seed" push -q "file://$fx/origin.git" "$hx:refs/heads/hx"
+s2=$(lb6_land statements/lbn.lean "$hx" "$h2")   # (two seals: [S2, hx], then [that seal, h2])
+# (h1: sealed with S1, though S2 is the newest landing naming #7)
+pr_head "$h1"; credit_only || fail "landing r6: credit-only at h1: $(tail -5 "$fx/err")"
+[[ $(cat "$fx/credits.log") == "7 statements/lbm.lean https://github.com/o/r/pull/7#statements/lbm.lean $s1" ]] ||
+  fail "landing r6: the credit-only run at h1 credits S1 (its own seal's), not S2: $(cat "$fx/credits.log")"
+# (h2: sealed by the second seal of S2's chain: followed to S2)
+pr_head "$h2"; credit_only || fail "landing r6: credit-only at h2: $(tail -5 "$fx/err")"
+[[ $(cat "$fx/credits.log") == "7 statements/lbn.lean https://github.com/o/r/pull/7#statements/lbn.lean $s2" ]] ||
+  fail "landing r6: the credit-only run at h2 credits S2 through its seal chain: $(cat "$fx/credits.log")"
+# (h3 changes lbm again, after S1 added it: S1's child credits lbm as added, not as the head's diff shows it, modified)
+git -C "$fx/seed" push -q -f "file://$fx/origin.git" "$h2:refs/pull/7/head"
+h3=$(lb6_head statements/lbm.lean lbm-third) || fail "landing r6: head 3"
+pr_head "$h3"; : > "$fx/credits.log"; : > "$fx/credit-status.log"
+LAND_COMMIT=$s1 WS="$fx/ws" BC="$fx/bc" HOLD_HOURS=0 CREDIT_ONLY=1 PUBLISHER_CLI="$fx/pubcli" bash "$fx/repo/tools/batch_pr.sh" 7 > "$fx/out" 2> "$fx/err" ||
+  fail "landing r6: S1's child: $(tail -5 "$fx/err")"
+[[ $(cat "$fx/credits.log") == "7 statements/lbm.lean https://github.com/o/r/pull/7#statements/lbm.lean $s1" &&
+   $(cat "$fx/credit-status.log") == "statements/lbm.lean added" ]] ||
+  fail "landing r6: S1's lbm credited as the landing added it: $(cat "$fx/credits.log" "$fx/credit-status.log")"
+# (h4: a landing whose seal the bot only committed (another author): no landing of h4, nothing credited)
+h4=$(lb6_head statements/lbo-head.lean h4) || fail "landing r6: head 4"
+s4=$(SEAL_AE=x@example.com lb6_land statements/lbo.lean "$h4")
+pr_head "$h4"; rc=0; credit_only || rc=$?
+(( rc == 3 )) && [[ ! -s $fx/credits.log ]] ||
+  fail "landing r6: a seal not authored by the bot names no landing (rc $rc): $(cat "$fx/credits.log"; tail -3 "$fx/err")"
 unset SETTLE_LOG
 
 echo "batch pull requests: all checks passed"

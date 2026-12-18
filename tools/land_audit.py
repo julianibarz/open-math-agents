@@ -245,30 +245,41 @@ def item_id(source, commit, path, pr):
 
 def commits(repo, cursor, main, limit=None):
     """main's first-parent commits after cursor, oldest first, the oldest `limit` (SCAN_MAX) of them: (sha, parents,
-    committer email, time, message). (Not log --reverse --max-count: that keeps the newest and skips the oldest.)"""
+    committer email, time, message, author email). (Not log --reverse --max-count: that keeps the newest and skips the
+    oldest.) (r6: the author email too: a [land], [site] or [seal] commit is the publisher's only when the bot both
+    authored and committed it, bot_made)"""
     limit = limit or SCAN_MAX
     shas = git(repo, 'rev-list', '--first-parent', '--reverse', f'{cursor}..{main}').split()
     if not shas:
         return []
     end = shas[min(limit, len(shas)) - 1]
-    raw = git(repo, 'log', '--first-parent', '--reverse', '--format=%H%x00%P%x00%ce%x00%ct%x00%B%x1e', f'{cursor}..{end}')
+    raw = git(repo, 'log', '--first-parent', '--reverse', '--format=%H%x00%P%x00%ce%x00%ct%x00%ae%x00%B%x1e',
+              f'{cursor}..{end}')
     out = []
     for rec in raw.split('\x1e'):
         rec = rec.lstrip('\n')
         if not rec:
             continue
-        sha, parents, email, when, body = rec.split('\x00', 4)
-        out.append((sha, parents.split(), email, int(when), body))
+        sha, parents, email, when, author, body = rec.split('\x00', 5)
+        out.append((sha, parents.split(), email, int(when), body, author))
     return out
+
+
+def bot_made(commit):
+    """r6: a scanned commit (commits()) authored AND committed by the bot (BOT_EMAIL): the publisher's [land], [site]
+    and [seal] commits are, and only those are believed (before r6 the committer alone was read, so a commit someone
+    else authored and the bot only committed passed)."""
+    return commit[2] == BOT_EMAIL and len(commit) > 5 and commit[5] == BOT_EMAIL
 
 
 def sealed_heads(scanned):
     """{(S, pr): head} from the bot's seals among the scanned commits (a head only when it is the seal's parent)."""
     found = {}
-    for sha, parents, email, when, body in scanned:
+    for commit in scanned:
+        sha, parents, email, when, body = commit[:5]
         subject, _, rest = body.partition('\n')
         m = SEAL_SUBJECT.fullmatch(subject)
-        if m and email == BOT_EMAIL and len(parents) >= 2:
+        if m and bot_made(commit) and len(parents) >= 2:
             for line in rest.splitlines():
                 s = SEALED_LINE.fullmatch(line.strip())
                 if s and s.group(2) in parents[1:]:
@@ -325,12 +336,14 @@ def land_commit_files(repo, sha):
 
 
 def _land_commit_files(repo, sha):
-    raw = git(repo, 'log', '-1', '--format=%P%x00%ce%x00%B', sha, check=False) if OID.fullmatch(sha or '') else ''
-    if raw.count('\x00') < 2:
+    raw = git(repo, 'log', '-1', '--format=%P%x00%ae%x00%ce%x00%B', sha, check=False) if OID.fullmatch(sha or '') else ''
+    if raw.count('\x00') < 3:
         return None
-    parents, email, body = raw.split('\x00', 2)
+    parents, author, email, body = raw.split('\x00', 3)
     subject, _, rest = body.partition('\n')
-    if not (LAND_SUBJECT.fullmatch(subject) and email == BOT_EMAIL and len(parents.split()) == 1):
+    # (r6: authored and committed by the bot)
+    if not (LAND_SUBJECT.fullmatch(subject) and email == BOT_EMAIL and author == BOT_EMAIL
+            and len(parents.split()) == 1):
         return None
     return land_pr_files(rest)
 
@@ -541,9 +554,11 @@ def plan(args):
         return item
     scanned = commits(args.repo, cursor, main, args.scan_max)
     seal_heads = sealed_heads(scanned)
-    for sha, parents, email, when, body in scanned:
+    for commit in scanned:
+        sha, parents, email, when, body = commit[:5]
         subject, _, rest = body.partition('\n')
-        if LAND_SUBJECT.fullmatch(subject) and email == BOT_EMAIL and len(parents) == 1:
+        # (r6: [land] and [site] commits believed only when the bot authored AND committed them: bot_made)
+        if LAND_SUBJECT.fullmatch(subject) and bot_made(commit) and len(parents) == 1:
             # (a [site] file's line as a [site] commit's; a PR or [batch] row's as its pull request's own landing: the
             # head its seal names, its main from the line or that head's accept; no head known: the pull request's
             # accepted heads, never a MISMATCH while one is unknown (from_heads))
@@ -566,7 +581,7 @@ def plan(args):
                 left = [p for p in files.get(pr, []) if (pr, p) not in queued]
                 prs.append(dict(pr=pr, head=head, commit=sha, t=when, queued=not left, paths=left))
             continue
-        if SITE_SUBJECT.fullmatch(subject) and email == BOT_EMAIL and len(parents) == 1:
+        if SITE_SUBJECT.fullmatch(subject) and bot_made(commit) and len(parents) == 1:
             for line in rest.splitlines():
                 m = MARK.fullmatch(line.strip())
                 if m and SUB_RE.fullmatch(m.group(1)):
