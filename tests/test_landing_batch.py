@@ -645,7 +645,7 @@ class LandingReaders(Lanes):
         shutil.rmtree(source)
         got = subprocess.run(['bash', '-c', 'source "$1" && land_files_of "$2" "$3" "$4"', '_', TOOLS / 'batch_lib.sh',
                               treeless, replaced, '51'], capture_output=True, text=True)
-        self.assertEqual((got.returncode, got.stdout), (1, ''), got.stderr)
+        self.assertEqual((got.returncode, got.stdout), (2, ''), got.stderr)   # (r4: 2, "a landing not readable": not 1)
 
     def test_land_audit_reads_a_landing_by_each_file_origin(self):
         """r2 (blocker 5): a [land] subject of 200 claims (about 5,000 characters) is a landing; a PR or [batch]
@@ -739,7 +739,8 @@ class LandingReaders(Lanes):
 
         def credit(message, parents=1, landing_tree=tree):
             (stub / 'landing.json').write_text(json.dumps(dict(sha=landing, tree=dict(sha=landing_tree), message=message,
-                                                               parents=[dict(sha='e' * 40)] * parents)))
+                                                               parents=[dict(sha='e' * 40)] * parents,
+                                                               committer=dict(date='2026-12-13T08:00:00Z'))))
             work = Path(tempfile.mkdtemp(dir=self.root))
             prepared = work / 'item.json'
             env = {k: v for k, v in os.environ.items() if not k.startswith(('CREDIT_', 'LEDGER_', 'ACTIONS_'))}
@@ -751,6 +752,7 @@ class LandingReaders(Lanes):
         code, item = credit('[land] 3 files (rows 1..3)\n\nFile: 1 proofs/x.lean ' + 'f' * 40 + ' - pr#17\n')
         self.assertEqual((code, item['mergeSha'], item['pr'], item['files']),
                          (0, landing, 17, [dict(filename='proofs/x.lean', status='added')]))
+        self.assertEqual(item['mergedAt'], '2026-12-13T08:00:00Z')   # (r4: S's own time, not the PR's merged_at)
         for bad in (dict(message='[site] 1 files (claim c1)'), dict(message='[land] 1 files (rows 1..1)', parents=2),
                     dict(message='[land] 1 files (rows 1..1)', landing_tree='9' * 40)):
             self.assertEqual(credit(**bad), (1, None), bad)
@@ -759,6 +761,45 @@ class LandingReaders(Lanes):
             sha=seal, tree=dict(sha=tree), message=f'[seal] 1 pull requests landed in {"7" * 40}\n',
             parents=[dict(sha=landing), dict(sha=head)])))
         self.assertEqual(credit('[land] 1 files (rows 1..1)\n'), (1, None))
+
+    def test_credit_sh_scores_a_landing_at_its_own_time(self):
+        """r4: tools/credit.sh given the pull request (CREDIT_PR, GitHub's one merged_at for it: here S2's) and a [land]
+        commit S1 (MERGE_SHA: the sweep's child for S1) credits S1 at S1's own commit time; any other merge keeps the
+        pull request's merged_at, as before (f737ea6: S1 recovered at S2's time, lib/points.ts scores by it)."""
+        checkout = self.root / 'credit-checkout'
+        (checkout / 'tools').mkdir(parents=True)
+        shutil.copy(TOOLS / 'credit.sh', checkout / 'tools' / 'credit.sh')
+        run = lambda *a, **env: subprocess.run(['git', '-C', str(checkout), *a], check=True, capture_output=True,  # noqa: E731
+                                               text=True, env={**os.environ, **env}).stdout.strip()
+        run('init', '-q')
+        (checkout / 'statements').mkdir()
+        (checkout / 'statements' / 'x.lean').write_text('x\n')
+        run('add', '-A')
+        tree = run('write-tree')
+        base = run('commit-tree', tree, '-m', 'base', GIT_COMMITTER_DATE='2026-12-13T07:00:00Z')
+        when = dict(GIT_COMMITTER_DATE='2026-12-13T08:00:00Z', GIT_AUTHOR_DATE='2026-12-13T08:00:00Z')
+        s1 = run(*writer.BOT, 'commit-tree', tree, '-p', base, '-m', '[land] 1 files (rows 1..1)', **when)
+        other = run(*writer.BOT, 'commit-tree', tree, '-p', base, '-m', '[batch] 1 files from @a (#17)', **when)
+        pr = dict(number=17, merged=True, base=dict(ref='main'), head=dict(sha='c' * 40), user=dict(login='a'),
+                  html_url='https://github.com/o/r/pull/17', body='', created_at='2026-12-13T06:00:00Z',
+                  merged_at='2026-12-13T10:00:00Z')
+        (checkout / 'pr.json').write_text(json.dumps(pr))
+        (checkout / 'files.json').write_text(json.dumps([dict(filename='statements/x.lean', status='added')]))
+
+        def merged_at(merge):
+            work = Path(tempfile.mkdtemp(dir=self.root))
+            env = {k: v for k, v in os.environ.items() if not k.startswith(('CREDIT_', 'LEDGER_', 'ACTIONS_'))}
+            env.update(REPO='o/r', OMA_CREDIT_BATCH='1', CREDIT_PREPARE=str(work / 'item.json'), MERGE_SHA=merge,
+                       CREDIT_PR=str(checkout / 'pr.json'), CREDIT_FILES=str(checkout / 'files.json'),
+                       CREDIT_RETRY_FILE=os.devnull)
+            result = subprocess.run(['bash', checkout / 'tools' / 'credit.sh', '17'], cwd=work, env=env,
+                                    capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            item = json.loads((work / 'item.json').read_text())
+            self.assertEqual(item['mergeSha'], merge)
+            return item['mergedAt']
+        self.assertEqual(merged_at(s1), '2026-12-13T08:00:00Z')
+        self.assertEqual(merged_at(other), '2026-12-13T10:00:00Z')
 
     def landing_with_statements(self):
         files = {'statements/x.lean': 'statement x\n', 'reductions/y.lean': 'reduction y\n', 'proofs/z.lean': 'z\n'}

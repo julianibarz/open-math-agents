@@ -2172,6 +2172,78 @@ json.dump(st, open(os.path.join(d, 'store.json'), 'w'))
                                      for p_ in ('statements/lb1.lean', 'statements/lb2.lean', 'statements/lb3.lean')),
            f'(land) record: each file of S logged ok: {logl[-800:]} {r.stderr[-300:]}')
     print(f'landing-batch r3: {len(RL)} failed')
+    # ==== landing-batch r4: the census recovers a [land] commit's pull request files one by one (f737ea6: a pull request
+    # with one marked file had its unmarked siblings never queued (its landing "queued" as a whole); one with none got
+    # ONE pathless item, not land, which audit skips as S changes many files), and a pathless [land] item queued before
+    # r3 is split into one land item per file ===========================================================================
+    R4 = []
+
+    def check4(cond, msg):
+        check(cond, msg)
+        if not cond:
+            R4.append(msg)
+
+    cur4 = main_now()
+    h93, h94 = head_commit('h93'), head_commit('h94')
+    f4 = {'statements/lr5.lean': 'lr5 ACCEPT\n', 'statements/lr6.lean': 'lr6 ACCEPT\n', 'statements/lr7.lean': 'lr7 ACCEPT\n'}
+    own4 = {'statements/lr5.lean': '@carol pr#93', 'statements/lr6.lean': '@carol pr#93', 'statements/lr7.lean': '- pr#94'}
+    s4 = land(f4, '[land] 3 files (rows 1..3)\n\n'
+              + ''.join(f'File: {k + 1} {p_} {blob(t_)} {own4[p_]}\n' for k, (p_, t_) in enumerate(f4.items()))
+              + f'Land-audit: leanfast statements/lr5.lean {envl}\n')   # (lr6 and lr7: no line)
+    tree4 = sh('git', 'rev-parse', f'{s4}^{{tree}}', cwd=seed).stdout.strip()
+    seal4 = sh('git', 'commit-tree', tree4, '-p', s4, '-p', h93, '-p', h94, '-m',
+               f'[seal] 2 pull requests landed in {s4}\n\nSealed: #93 {h93}\nSealed: #94 {h94}', cwd=seed, env=bot).stdout.strip()
+    sh('git', 'reset', '-q', '--soft', seal4, cwd=seed)
+    sh('git', 'push', '-q', f'file://{origin}', 'main', cwd=seed)
+    sh('git', '-C', str(mirror), 'fetch', '-q', 'origin', '+main:main')
+    st4, p4 = fx / 'r4-st', fx / 'r4-p'
+    st4.mkdir()
+    (st4 / 'cursor').write_text(cur4 + '\n')
+    # (and a pathless item of the r3 landing sl, as e374ad8 queued it: one per pull request, its first file named)
+    legacy = dict(source='batch-remote', commit=sl, path=None, named='statements/lb1.lean', pr=91, head=h91, env=envl,
+                  landed=9000, tries=1, queued=9000)
+    legacy['id'] = la.item_id('batch-remote', sl, None, 91)
+    (st4 / 'queue.jsonl').write_text(json.dumps(legacy) + '\n')
+    cen4 = fx / 'r4-cen.jsonl'
+    cen4.write_text(''.join(json.dumps(accl(pr_, h_)) + '\n' for pr_, h_ in ((93, h93), (94, h94))))
+    r = run5('plan', '--repo', str(mirror), '--state', str(st4), '--out', str(p4), '--main', main_now(), '--now', '9950',
+             '--per-job', '1', '--census', str(cen4))
+    q4 = la.jsonl(p4 / 'queue.jsonl')
+    got4 = sorted((x['commit'] == s4, x.get('pr'), x.get('head'), x.get('path'), x.get('land'), x.get('env'))
+                  for x in q4 if x['commit'] in (s4, sl))
+    check4(r.returncode == 0 and got4 == [(False, 91, h91, 'statements/lb1.lean', True, envl),
+                                          (False, 91, h91, 'statements/lb2.lean', True, envl),
+                                          (True, 93, h93, 'statements/lr5.lean', True, envl),
+                                          (True, 93, h93, 'statements/lr6.lean', True, envl),
+                                          (True, 94, h94, 'statements/lr7.lean', True, envl)],
+           f'(r4) plan: every file of a [land] pull request queued as its own land item (census recovery, a pre-r3 '
+           f'pathless item split): {got4} {r.stderr[-300:]}')
+    check4(all(x.get('tries') == 1 for x in q4 if x['commit'] == sl), f'(r4) plan: the split items keep their tries: {q4}')
+    prs4 = {x['pr']: x for x in la.jsonl(p4 / 'prs.jsonl') if x['commit'] == s4}
+    check4(all(prs4.get(n_, {}).get('queued') is True and prs4[n_].get('paths') == [] for n_ in (93, 94)),
+           f'(r4) plan: each landing\'s files all queued (paths left: none): {prs4}')
+    # audited: every one of them accepted at S (f737ea6: lr7's pathless item skipped)
+    rs4 = fx / 'r4-rs'
+    rs4.mkdir()
+    pl4 = [x for x in la.jsonl(p4 / 'plan.jsonl') if x['commit'] in (s4, sl)]
+    for x in pl4:
+        run_tool('audit', '--ws', str(ws), '--plan', str(p4 / 'plan.jsonl'), '--shard', str(x['shard']), '--results',
+                 str(rs4 / f"results-{x['shard']}.jsonl"), '--work', str(fx / 'work'), '--bwrap', str(bwrap), env=env)
+    res4 = {}
+    for f_ in sorted(rs4.glob('results-*.jsonl')):
+        res4.update(((y['commit'], y.get('path')), y.get('cls')) for y in la.jsonl(f_))
+    want4 = [(s4, 'statements/lr5.lean'), (s4, 'statements/lr6.lean'), (s4, 'statements/lr7.lean'),
+             (sl, 'statements/lb1.lean'), (sl, 'statements/lb2.lean')]
+    check4(all(res4.get(k_) == 'accepted' for k_ in want4), f'(r4) audit: each recovered file accepted at its S: {res4}')
+    # audited and gone from the queue: a second plan recovers none of them again (coverage kept per file)
+    st5, p5 = fx / 'r4-st2', fx / 'r4-p2'
+    shutil.copytree(p4, st5)
+    (st5 / 'queue.jsonl').write_text('')
+    r = run5('plan', '--repo', str(mirror), '--state', str(st5), '--out', str(p5), '--main', main_now(), '--now', '9960',
+             '--per-job', '1', '--census', str(cen4))
+    again = [x for x in la.jsonl(p5 / 'queue.jsonl') if x['commit'] in (s4, sl)]
+    check4(r.returncode == 0 and again == [], f'(r4) plan: nothing queued again once audited: {again} {r.stderr[-300:]}')
+    print(f'landing-batch r4: {len(R4)} failed')
 finally:
     shutil.rmtree(fx, ignore_errors=True)
 

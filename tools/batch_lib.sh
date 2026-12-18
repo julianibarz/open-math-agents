@@ -1151,32 +1151,37 @@ receipt_landed_in() {
 # content commit of a turn, tools/writer_publish.py land_message) landed for the [batch] rows of pull request <pr>, one
 # "<status>\t<path>" per line (A added, M replaced, against its first parent), from its "File: <row> <path> <blob>
 # @<author> pr#<pr>" lines (a PR row's line has "-" for its author: never a [batch] file, its credit is the store's);
-# status 1 and nothing printed when <commit> is not a [land] commit: one parent, authored by the bot, subject
-# "[land] N files (". Its first-parent diff is every row's files: a [batch] row reads only its own (a 2-parent [batch]
-# commit's diff is the batch alone). A replaced file is told from an added one by the first parent's tree, never by its
+# status 1 and nothing printed when <commit> is not a [land] commit: one parent, authored and committed by the bot,
+# subject "[land] N files (". Status 2 and nothing printed when it IS one but its first parent (or that tree) cannot be
+# read here (r4): the caller credits nothing, settles nothing and writes no marker (never its first-parent diff, which
+# may lazy-fetch), and a later run tries again. Its first-parent diff is every row's files: a [batch] row reads only its
+# own (a 2-parent [batch] commit's diff is the batch alone). A replaced file is told from an added one by the first parent's tree, never by its
 # blob (r2: in the blob-less clone `cat-file -e` fetches the blob, and a failed fetch read as "added").
 LAND_BOT_EMAIL='41898282+github-actions[bot]@users.noreply.github.com'   # (the publisher's commits: tools/writer_publish.py BOT)
 land_files_of() {
   local g=$1 c=$2 n=$3 m p b
-  m=$(git -C "$g" log -1 --format='%P%x09%ae%n%B' "$c" 2>/dev/null) || return 1
-  [[ ${m%%$'\n'*} =~ ^[0-9a-f]{40}$'\t'(.*)$ && ${BASH_REMATCH[1]} == "$LAND_BOT_EMAIL" ]] || return 1
+  m=$(git -C "$g" log -1 --format='%P%x09%ae%x09%ce%n%B' "$c" 2>/dev/null) || return 1
+  p=${m%%$'\n'*}
+  [[ $p == *$'\t'"$LAND_BOT_EMAIL"$'\t'"$LAND_BOT_EMAIL" && ${p%%$'\t'*} =~ ^[0-9a-f]{40}$ ]] || return 1
   m=${m#*$'\n'}
   [[ ${m%%$'\n'*} =~ ^\[land\]\ [0-9]+\ files\ \( ]] || return 1
   # (r3: each file looked up in the first parent's tree by ls-tree, which fails when that tree (or the commit) is not
-  # readable here: then nothing is printed and status 1, never a file called "added" because its parent was unreadable)
+  # readable here: then nothing is printed and status 2 (r4: not 1, which callers read as "not a [land] commit"), never
+  # a file called "added" because its parent was unreadable)
   local out="" t
-  GIT_NO_LAZY_FETCH=1 git -C "$g" rev-parse -q --verify "$c^1^{commit}" > /dev/null 2>&1 || return 1
+  GIT_NO_LAZY_FETCH=1 git -C "$g" rev-parse -q --verify "$c^1^{commit}" > /dev/null 2>&1 || return 2
   while read -r p b; do
-    t=$(GIT_NO_LAZY_FETCH=1 git -C "$g" --literal-pathspecs ls-tree "$c^1" -- "$p" 2> /dev/null) || return 1
+    t=$(GIT_NO_LAZY_FETCH=1 git -C "$g" --literal-pathspecs ls-tree "$c^1" -- "$p" 2> /dev/null) || return 2
     if [[ -n $t ]]; then out+=$'M\t'"$p"$'\n'; else out+=$'A\t'"$p"$'\n'; fi
   done < <(awk -v o="pr#$n" '$1 == "File:" && NF == 6 && $5 ~ /^@[^ ]+$/ && $6 == o { print $3, $4 }' <<< "$m")
   printf '%s' "$out"
 }
-# land_sweep_awk '<action>': over `git log --format='%x01%H %P %ae%n%B'` of [land] commits, <action> run once for each
-# (c, n): c a one-parent commit of the bot whose SUBJECT is "[land] N files (" (a body line that only looks like one
-# names nothing), n a pull request a [batch] row's "File: ... @<author> pr#<n>" line of it names.
+# land_sweep_awk '<action>': over `git log --format='%x01%H %P %ae %ce%n%B'` of [land] commits, <action> run once for
+# each (c, n): c a one-parent commit of the bot (author and committer) whose SUBJECT is "[land] N files (" (a body
+# line that only looks like one names nothing), n a pull request a [batch] row's "File: ... @<author> pr#<n>" line of
+# it names.
 land_sweep_awk() {
-  awk -v e="$LAND_BOT_EMAIL" 'substr($0, 1, 1) == "\001" { c = (NF == 3 && $3 == e) ? substr($1, 2) : ""; subj = 1; next }
+  awk -v e="$LAND_BOT_EMAIL" 'substr($0, 1, 1) == "\001" { c = (NF == 4 && $3 == e && $4 == e) ? substr($1, 2) : ""; subj = 1; next }
     subj { subj = 0; if ($0 !~ /^\[land\] [0-9]+ files \(/) c = ""; next }
     c != "" && $1 == "File:" && NF == 6 && $5 ~ /^@[^ ]+$/ && $6 ~ /^pr#[1-9][0-9]*$/ { n = substr($6, 4); k = c " " n; if (!(k in s)) { s[k] = 1; '"$1"' } }'
 }

@@ -156,9 +156,12 @@ def remote_row_ok(r):
 
 
 def prs_row_ok(r):
-    """A prs.jsonl row: a pull request landing kept (pr, its head or '' for a one-parent landing, commit, time)."""
+    """A prs.jsonl row: a pull request landing kept (pr, its head or '' for a one-parent landing, commit, time); a [land]
+    commit's row also has paths, its files of that pull request not queued yet (r4: coverage per file)."""
     return (_int(r.get('pr'), 1) and _oid_or_empty(r.get('head')) and isinstance(r.get('commit'), str)
-            and bool(OID.fullmatch(r['commit'])) and _int(r.get('t')) and isinstance(r.get('queued', False), bool))
+            and bool(OID.fullmatch(r['commit'])) and _int(r.get('t')) and isinstance(r.get('queued', False), bool)
+            and ('paths' not in r or (isinstance(r['paths'], list)
+                                      and all(isinstance(p, str) and SUB_RE.fullmatch(p) for p in r['paths']))))
 
 
 def stop_pending_ok(text):
@@ -275,10 +278,10 @@ def sealed_heads(scanned):
 
 def land_items(sha, body, heads):
     """A [land] commit's audit items, by each file's origin (its File: line): ('site', path, env) for a [site] file's
-    Land-audit: line, as a [site] commit's; ('pr', pr, head, path, env) for a PR or [batch] row's, the first of each pull
-    request, one per file (a pull request's several files in one S are each audited: S changes them all, so "S changes
-    one file" cannot name the file), head from its seal (heads: sealed_heads; '' when the seal was not scanned with
-    it). And [(pr, head)]: every pull request it landed, once (the census's landings)."""
+    Land-audit: line, as a [site] commit's; ('pr', pr, head, path, env) for each PR or [batch] row's file (a pull
+    request's several files in one S are each audited: S changes them all, so "S changes one file" cannot name the
+    file), head from its seal (heads: sealed_heads; '' when the seal was not scanned with it). And [(pr, head)]: every
+    pull request it landed, once (the census's landings)."""
     origin, prs = {}, {}
     for line in body.splitlines():
         f = FILE_LINE.fullmatch(line.strip())
@@ -298,6 +301,38 @@ def land_items(sha, body, heads):
         else:
             items.append(('pr', pr, prs[pr], m.group(1), m.group(2) or ''))
     return items, list(prs.items())
+
+
+def land_pr_files(body):
+    """{pr: [path, ...]}: the files a [land] commit's File: lines name as each pull request's (PR and [batch] rows)."""
+    found = {}
+    for line in body.splitlines():
+        f = FILE_LINE.fullmatch(line.strip())
+        if f and f.group(2) and SUB_RE.fullmatch(f.group(1)) and f.group(1) not in found.setdefault(int(f.group(2)), []):
+            found[int(f.group(2))].append(f.group(1))
+    return found
+
+
+_LAND_FILES = {}
+
+
+def land_commit_files(repo, sha):
+    """land_pr_files of sha when it is a [land] commit (one parent, the bot's, its subject), else None (also when it
+    cannot be read here). Read once per commit."""
+    if (repo, sha) not in _LAND_FILES:
+        _LAND_FILES[(repo, sha)] = _land_commit_files(repo, sha)
+    return _LAND_FILES[(repo, sha)]
+
+
+def _land_commit_files(repo, sha):
+    raw = git(repo, 'log', '-1', '--format=%P%x00%ce%x00%B', sha, check=False) if OID.fullmatch(sha or '') else ''
+    if raw.count('\x00') < 2:
+        return None
+    parents, email, body = raw.split('\x00', 2)
+    subject, _, rest = body.partition('\n')
+    if not (LAND_SUBJECT.fullmatch(subject) and email == BOT_EMAIL and len(parents.split()) == 1):
+        return None
+    return land_pr_files(rest)
 
 
 def census_remote(paths):
@@ -513,7 +548,7 @@ def plan(args):
             # head its seal names, its main from the line or that head's accept; no head known: the pull request's
             # accepted heads, never a MISMATCH while one is unknown (from_heads))
             items, landed_prs = land_items(sha, rest, seal_heads)
-            queued = set()
+            queued = set()   # (r4: by file: a pull request's file with no Land-audit: line is recovered by the census)
             for item in items:
                 if item[0] == 'site':
                     enqueue(dict(source='site', commit=sha, path=item[1], env=item[2], landed=when))
@@ -525,8 +560,11 @@ def plan(args):
                 if head and not env:
                     env = acc.get((pr, head), (0, ''))[1]
                 enqueue(with_mains(row, [env]) if env else from_heads(row) if not head else with_mains(row, []))
-                queued.add(pr)
-            prs.extend(dict(pr=pr, head=head, commit=sha, t=when, queued=pr in queued) for pr, head in landed_prs)
+                queued.add((pr, named))
+            files = land_pr_files(rest)
+            for pr, head in landed_prs:
+                left = [p for p in files.get(pr, []) if (pr, p) not in queued]
+                prs.append(dict(pr=pr, head=head, commit=sha, t=when, queued=not left, paths=left))
             continue
         if SITE_SUBJECT.fullmatch(subject) and email == BOT_EMAIL and len(parents) == 1:
             for line in rest.splitlines():
@@ -570,10 +608,42 @@ def plan(args):
         if row['head'] and row['head'] not in hs:
             continue
         # (a one-parent landing keeps no head: which accepted head landed is not known; later accepts still count)
-        item = dict(source='batch-remote', commit=row['commit'], path=None, pr=row['pr'], head=row['head'],
-                    landed=row['t'])
-        enqueue(with_mains(item, mains(row['pr'], [row['head']])) if row['head'] else from_heads(item))
+        # (r4: a [land] commit's: one item per file of the pull request not queued yet (its paths; a row kept from
+        # before r4 has none: S's File: lines), each land=True, as the scan's; never one pathless item, which audit
+        # skips since S changes many files)
+        paths = row.get('paths')
+        if paths is None:
+            files = land_commit_files(args.repo, row['commit'])
+            paths = None if files is None else files.get(row['pr'], [])
+        for p in ([None] if paths is None else paths):
+            item = dict(source='batch-remote', commit=row['commit'], path=p, pr=row['pr'], head=row['head'],
+                        landed=row['t'])
+            if p is not None:
+                item.update(named=p, land=True)
+            enqueue(with_mains(item, mains(row['pr'], [row['head']])) if row['head'] else from_heads(item))
+        if 'paths' in row:
+            row['paths'] = []
         row['queued'] = True
+    # (r4: a pathless item of a [land] commit, queued before r3 (one per pull request): one land=True item per file S's
+    # File: lines name as that pull request's, each with the item's mains, tries and state; audit skipped the pathless one)
+    expanded, split = [], 0
+    for item in queue:
+        if item['source'] == 'batch-remote' and not item.get('land') and item.get('path') is None:
+            files = land_commit_files(args.repo, item['commit'])
+            if files is not None:
+                split += 1
+                for p in files.get(item['pr'], []):
+                    new = {k: v for k, v in item.items() if k not in ('id', 'shard')}
+                    new.update(path=p, named=p, land=True)
+                    new['id'] = item_id(new['source'], new['commit'], p, new['pr'])
+                    if new['id'] not in known:
+                        known.add(new['id'])
+                        expanded.append(new)
+                continue
+        expanded.append(item)
+    if split:
+        queue[:] = expanded
+        notes.append(f'{split} queued [land] items with no file: one item per file of their pull request')
     # a [batch] file queued with no main named (its landing seen before the census that names the server's main: the
     # merge API's squash, a cold durable writer) gets that main once the census has it, as at its enqueue above (its
     # head's accept; no head: the pull request's accepted heads). One parked as prereq-unknown is planned again: checked

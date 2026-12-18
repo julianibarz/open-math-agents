@@ -929,6 +929,42 @@ git -C "$d/c" push -q origin main; rm -rf "$d"
 WS="$fx/ws" BC="$fx/bc" HOLD_HOURS=0 PUBLISHER_CLI="$fx/pubcli" bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out" 2> "$fx/err" ||
   fail "landing r3: sweep, body line: $(tail -5 "$fx/err")"
 ! grep -q lbc "$fx/credits.log" "$fx/settle.log" || fail "landing r3: a [land] line in a body was taken as a landing"
+
+# 16. (.github/landing-batch r4) A [land] commit S3 whose first parent cannot be read here (mocked: ls-tree of S3^1
+# fails) lands #7's lbd and another pull request's lbe: nothing is credited, settled or marked, and no other landing
+# stands in for it; once readable, #7 is credited lbd only. (f737ea6: status 1, "not a [land] commit": the credit-only
+# run credited S2 again, and the paid sweep settled S3's whole diff, lbe too, as #7's.)
+d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; git -C "$d/c" fetch -q origin refs/pull/7/head
+git -C "$fx/seed" commit -q --allow-empty -m "head 3"; git -C "$fx/seed" push -q "file://$fx/origin.git" "HEAD:refs/pull/7/head"
+h3=$(git -C "$fx/seed" rev-parse HEAD); git -C "$d/c" fetch -q origin refs/pull/7/head
+echo lbd > "$d/c/statements/lbd.lean"; echo lbe > "$d/c/statements/lbe.lean"; git -C "$d/c" add -A; tree=$(git -C "$d/c" write-tree)
+s3=$(GIT_AUTHOR_EMAIL=$bot GIT_COMMITTER_EMAIL=$bot git -C "$d/c" commit-tree "$tree" -p HEAD -m "[land] 2 files (rows 1..2)" \
+     -m "File: 1 statements/lbd.lean $(git -C "$d/c" rev-parse :statements/lbd.lean) @Alice pr#7"$'\n'"File: 2 statements/lbe.lean $(git -C "$d/c" rev-parse :statements/lbe.lean) - pr#8"$'\n'"Published-by: oma-sole-publisher")
+seal=$(GIT_AUTHOR_EMAIL=$bot GIT_COMMITTER_EMAIL=$bot git -C "$d/c" commit-tree "$tree" -p "$s3" -p "$h3" \
+       -m "[seal] 1 pull requests landed in $s3" -m "Sealed: #7 $h3")
+git -C "$d/c" push -q origin "$seal:refs/heads/main"; rm -rf "$d"
+jq --arg h "$h3" '.head.sha = $h' "$fx/pr.json" > "$fx/pr.n" && mv "$fx/pr.n" "$fx/pr.json"
+mkdir -p "$fx/unread"; realgit=$(command -v git)
+printf '%s\n' '#!/usr/bin/env bash' "[[ \" \$* \" == *\" ls-tree $s3^1 \"* ]] && exit 128" "exec $realgit \"\$@\"" > "$fx/unread/git"
+chmod +x "$fx/unread/git"
+marks() { git --git-dir="$fx/origin.git" for-each-ref --format='%(refname)' refs/tags/batch-credit | sort; }
+m0=$(marks); n_cred=$(wc -l < "$fx/credits.log"); : > "$fx/settle.log"
+rc=0; PATH="$fx/unread:$PATH" WS="$fx/ws" BC="$fx/bc" HOLD_HOURS=0 CREDIT_ONLY=1 PUBLISHER_CLI="$fx/pubcli" bash "$fx/repo/tools/batch_pr.sh" 7 > "$fx/out" 2> "$fx/err" || rc=$?
+(( rc == 3 && $(wc -l < "$fx/credits.log") == n_cred )) && [[ $(marks) == "$m0" ]] ||
+  fail "landing r4: an unreadable S3: the credit-only run credits nothing (rc $rc): $(tail -n +$(( n_cred + 1 )) "$fx/credits.log"; marks; tail -3 "$fx/err")"
+PATH="$fx/unread:$PATH" WS="$fx/ws" BC="$fx/bc" HOLD_HOURS=0 PUBLISHER_CLI="$fx/pubcli" bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out" 2> "$fx/err" ||
+  fail "landing r4: sweep, S3 unreadable: $(tail -5 "$fx/err")"
+(( $(wc -l < "$fx/credits.log") == n_cred )) && [[ $(marks) == "$m0" ]] && ! grep -q "^$s3 " "$fx/settle.log" ||
+  fail "landing r4: an unreadable S3: the sweep credits, settles or marks nothing: $(tail -n +$(( n_cred + 1 )) "$fx/credits.log"; marks; cat "$fx/settle.log")"
+WS="$fx/ws" BC="$fx/bc" HOLD_HOURS=0 PUBLISHER_CLI="$fx/pubcli" bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out" 2> "$fx/err" ||
+  fail "landing r4: sweep, S3 readable: $(tail -5 "$fx/err")"
+[[ $(tail -n +$(( n_cred + 1 )) "$fx/credits.log") == "7 statements/lbd.lean https://github.com/o/r/pull/7#statements/lbd.lean $s3" ]] &&
+  git --git-dir="$fx/origin.git" show-ref -q --verify "refs/tags/batch-credit/paid/7@$s3" ||
+  fail "landing r4: S3 readable: #7 credited lbd only, at S3: $(tail -n +$(( n_cred + 1 )) "$fx/credits.log"; marks)"
+: > "$fx/settle.log"
+PATH="$fx/unread:$PATH" WS="$fx/ws" BC="$fx/bc" HOLD_HOURS=0 PUBLISHER_CLI="$fx/pubcli" bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out" 2> "$fx/err" ||
+  fail "landing r4: paid sweep, S3 unreadable: $(tail -5 "$fx/err")"
+! grep -q "^$s3 " "$fx/settle.log" || fail "landing r4: the paid sweep settled an unreadable S3 by its diff: $(cat "$fx/settle.log")"
 unset SETTLE_LOG
 
 echo "batch pull requests: all checks passed"
