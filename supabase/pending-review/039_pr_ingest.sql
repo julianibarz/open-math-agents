@@ -191,21 +191,23 @@ end $$;
 -- The watermark while it is fresh; NULL (hold nothing) once it lags now by more
 -- than max_lag: coverage can never hold later filings indefinitely.
 create or replace function merger_handoff.pr_ingest_through(max_lag interval default interval '60 minutes')
-returns timestamptz language sql stable set search_path = merger_handoff, pg_catalog as $$
+returns timestamptz language sql volatile set search_path = merger_handoff, pg_catalog as $$
     select through_at from pr_ingest_state
     where singleton and through_at >= clock_timestamp() - max_lag;
 $$;
 
 -- What a per-file checker would take: admissible files of each PR's current
 -- head, for open, ready PRs. A draft, a PR the last complete sweep did not list
--- (closed, merged, retargeted, deleted) or a superseded head holds nothing.
+-- (closed, merged, retargeted, deleted), a superseded head or a file the PR's
+-- latest listing dropped (observed_at older than the PR's) holds nothing.
 create or replace view merger_handoff.pr_ingest_pending with (security_invoker = true) as
     select f.pr, f.head, f.path, f.blob, f.mode, p.filing_at
     from merger_handoff.pr_ingest_file f
     join merger_handoff.pr_ingest_pr r on r.pr = f.pr and r.head = f.head
     join merger_handoff.pr_ingest_path p on p.pr = f.pr and p.path = f.path
     cross join merger_handoff.pr_ingest_state s
-    where f.reason is null and r.reason is null and not r.draft and r.sweep >= s.complete_sweep;
+    where f.reason is null and r.reason is null and not r.draft and r.sweep >= s.complete_sweep
+      and f.observed_at = r.observed_at;
 
 do $$
 begin

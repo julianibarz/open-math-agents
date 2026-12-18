@@ -252,21 +252,75 @@ class ClientTest(unittest.TestCase):
                                  ingest.Budget(requests=12))
         self.assertEqual(answers, ['page', 'page', 'page', 'budget'])
 
-    def test_rate_limits_and_refusals_feed_the_dispatcher_backoff(self):
-        # Blocker 12: GraphQL and git refusals land in intake-429 / gh-failfast.tsv.
+    def test_rate_limits_and_refusals_stay_out_of_the_review_throttles(self):
+        # r3 blocker 2: a shadow tool's refusals never throttle live admissions: ingest-only files, and a stop.
         run = subprocess.CompletedProcess([], 1, '{}', 'gh: gitmon refuses to schedule us')
         with patch.object(ingest.subprocess, 'run', return_value=run):
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(ingest.Throttled):
                 ingest.graphql('fixture/repo', ingest.QUERY, {}, self.root, ingest.Budget())
-        self.assertRegex((self.root / 'intake-429').read_text(), r'^\d+\n$')
-        self.assertRegex((self.root / 'gh-failfast.tsv').read_text(), r'^\d+\n$')
+        self.assertRegex((self.root / 'pr-ingest-429').read_text(), r'^\d+\n$')
+        self.assertRegex((self.root / 'pr-ingest-failfast.tsv').read_text(), r'^\d+\n$')
+        self.assertFalse((self.root / 'intake-429').exists() or (self.root / 'gh-failfast.tsv').exists())
+        (self.root / 'pr-ingest-429').unlink()
+        (self.root / 'pr-ingest-failfast.tsv').unlink()
         run = subprocess.CompletedProcess([], 0, json.dumps(dict(errors=[dict(type='RATE_LIMITED')])), '')
         with patch.object(ingest.subprocess, 'run', return_value=run):
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(ingest.Throttled):
                 ingest.graphql('fixture/repo', ingest.QUERY, {}, self.root, ingest.Budget())
-        self.assertEqual(len((self.root / 'intake-429').read_text().split()), 2)
+        self.assertEqual(len((self.root / 'pr-ingest-429').read_text().split()), 1)
+        self.assertFalse((self.root / 'intake-429').exists())
+        (self.root / 'pr-ingest-429').unlink()
         with self.assertRaises(ingest.OverBudget):
             ingest.graphql('fixture/repo', ingest.QUERY, {}, self.root, ingest.Budget(requests=0))
+
+    def test_shared_pause_signals_are_read_not_written(self):
+        # r3 blocker 2: the dispatcher's recent 429 / fail-fast lines and budget_low pause the next request.
+        now = int(ingest.datetime.now(ingest.timezone.utc).timestamp())
+        for name, line in (('intake-429', now - 10), ('gh-failfast.tsv', now - 10), ('budget_low', '')):
+            (self.root / name).write_text(f'{line}\n')
+            before = (self.root / name).read_text()
+            with patch.object(ingest.subprocess, 'run') as run:
+                with self.assertRaises(ingest.Throttled):
+                    ingest.graphql('fixture/repo', ingest.QUERY, {}, self.root, ingest.Budget())
+            run.assert_not_called()
+            self.assertEqual((self.root / name).read_text(), before)
+            (self.root / name).unlink()
+        (self.root / 'intake-429').write_text(f'{now - 3600}\n')   # an old line does not pause
+        ingest.paused(self.root)
+
+    def test_throttle_stops_the_run_without_counting_a_failure(self):
+        # r3 blocker 2: the first limited answer ends the invocation; nothing is recorded or counted.
+        self.github.response = listing([node()], True, 'next')
+
+        def limited(*args):
+            raise ingest.Throttled('limited')
+        answers = ingest.run(self.root, 'fixture/repo', 5, self.github, self.store, limited)
+        self.assertEqual(answers, ['throttled'])
+        self.assertEqual((self.store.pages, self.store.fails), ([], []))
+        self.assertTrue(any('through_at' in q for q in self.store.calls))   # alert still ran
+
+    def test_budget_low_is_rechecked_between_pages(self):
+        self.github.response = listing([node()], True, 'next')
+        store = self.store
+
+        def db(query, **kwargs):
+            answer = store(query, **kwargs)
+            if 'pr_ingest_page' in query:
+                (self.root / 'budget_low').touch()
+            return answer
+        self.assertEqual(ingest.run(self.root, 'fixture/repo', 5, self.github, db, self.fetch), ['page', 'budget_low'])
+
+    def test_failed_run_still_alerts(self):
+        self.store.lose = True
+        with self.assertRaises(RuntimeError):
+            ingest.run(self.root, 'fixture/repo', 5, self.github, self.store, self.fetch)
+        self.assertIn('through_at', self.store.calls[-1])
+
+    def test_one_run_at_a_time(self):
+        with (self.root / 'pr-ingest.lock').open('a') as held:
+            ingest.fcntl.flock(held, ingest.fcntl.LOCK_EX)
+            self.assertEqual(ingest.run(self.root, 'fixture/repo', 5, self.github, self.store, self.fetch), ['busy'])
+        self.assertEqual(self.github.calls, [])
 
 
 class GitTest(unittest.TestCase):
@@ -285,6 +339,11 @@ class GitTest(unittest.TestCase):
         (work / 'proofs/existing.lean').write_text('theorem e : True := trivial\n')
         self.sh('git', '-C', str(work), 'add', '-A')
         self.sh('git', '-C', str(work), 'commit', '-qm', 'main')
+        # r3 blocker 1: main has history, so base (depth 1, as in production) is shallow.
+        for i in range(3):
+            (work / f'proofs/old{i}.lean').write_text(f'theorem o{i} : True := trivial\n')
+            self.sh('git', '-C', str(work), 'add', '-A')
+            self.sh('git', '-C', str(work), 'commit', '-qm', f'main {i}')
         self.main = self.sh('git', '-C', str(work), 'rev-parse', 'HEAD')
         self.sh('git', '-C', str(work), 'push', '-q', str(self.origin), 'main')
         (work / 'proofs/new.lean').write_text('theorem n : True := trivial\n')
@@ -294,6 +353,8 @@ class GitTest(unittest.TestCase):
         self.head = self.sh('git', '-C', str(work), 'rev-parse', 'HEAD')
         self.sh('git', '-C', str(work), 'push', '-q', str(self.origin), 'HEAD:refs/pull/1/head')
         self.sh('git', 'clone', '-q', '--depth=1', f'file://{self.origin}', str(self.root / 'base'))
+        assert (self.root / 'base/.git/shallow').is_file()
+        self.work = work
 
     def sh(self, *args):
         return subprocess.check_output(args, text=True, env=dict(os.environ, **GIT_ENV)).strip()
@@ -315,13 +376,52 @@ class GitTest(unittest.TestCase):
         self.assertFalse((bare / 'FETCH_HEAD').exists())
         self.assertNotEqual(subprocess.run(['git', '-C', str(self.root / 'base'), 'cat-file', '-e', self.head],
                                            capture_output=True).returncode, 0)
-        self.assertEqual((bare / 'objects/info/alternates').read_text().strip(),
-                         str((self.root / 'base/.git/objects').resolve()))
-        # a second invocation drops the old refs and does not fetch a head it still has
+        # a second invocation keeps the ref (negotiation) and does not fetch a head it still has
         budget = ingest.Budget()
         self.assertEqual(ingest.fetch_heads(self.root, [(1, self.head)], budget, False), ({}, set()))
         self.assertEqual(budget.fetches, ingest.FETCHES)
-        self.assertEqual(self.sh('git', '-C', str(bare), 'for-each-ref', 'refs/ingest/'), '')
+        self.assertEqual(self.sh('git', '-C', str(bare), 'rev-parse', 'refs/ingest/pr/1'), self.head)
+
+    def test_ingest_repository_is_self_contained(self):
+        # r3 blocker 1: no alternates into shallow, gc --prune=now'd base; every PR object is its own.
+        second = self.push_pr(2, 'proofs/second.lean')
+        self.assertEqual(ingest.fetch_heads(self.root, [(1, self.head)], ingest.Budget(), False), ({}, set()))
+        self.assertEqual(ingest.fetch_heads(self.root, [(2, second)], ingest.Budget(), False), ({}, set()))
+        bare = self.root / 'pr-ingest.git'
+        self.assertFalse((bare / 'objects/info/alternates').exists())
+        shutil.rmtree(self.root / 'base')   # base's gc can no longer take anything from us
+        for ref in ('refs/ingest/pr/1', 'refs/ingest/pr/2'):
+            self.sh('git', '-C', str(bare), 'rev-list', '--objects', ref)
+        self.sh('git', '-C', str(bare), 'fsck', '--connectivity-only', '--no-dangling')
+
+    def test_repository_with_alternates_is_rebuilt(self):
+        bare = self.root / 'pr-ingest.git'
+        self.sh('git', 'init', '-q', '--bare', str(bare))
+        (bare / 'objects/info/alternates').write_text(str(self.root / 'base/.git/objects') + '\n')
+        self.assertEqual(ingest.fetch_heads(self.root, [(1, self.head)], ingest.Budget(), False), ({}, set()))
+        self.assertFalse((bare / 'objects/info/alternates').exists())
+
+    def test_refs_pruned_after_a_complete_sweep_and_gc(self):
+        second = self.push_pr(2, 'proofs/second.lean')
+        ingest.fetch_heads(self.root, [(1, self.head), (2, second)], ingest.Budget(), False)
+        db = Mock(return_value=f'1:{self.head} 2:{"e" * 40} 3:{"f" * 40}')   # 2 moved on, 1 still open
+        ingest.prune_refs(self.root, db)
+        bare = self.root / 'pr-ingest.git'
+        self.assertEqual(self.sh('git', '-C', str(bare), 'for-each-ref', '--format=%(refname)', 'refs/ingest/'),
+                         'refs/ingest/pr/1')
+        ingest.collect(self.root)
+        self.assertTrue((self.root / 'pr-ingest-gc-at').exists())
+        self.assertTrue(ingest.has_commit(bare, self.head))
+        self.assertFalse(ingest.has_commit(bare, second))
+
+    def push_pr(self, number, path):
+        self.sh('git', '-C', str(self.work), 'checkout', '-q', self.main)
+        (self.work / path).write_text('theorem s : True := trivial\n')
+        self.sh('git', '-C', str(self.work), 'add', '-A')
+        self.sh('git', '-C', str(self.work), 'commit', '-qm', f'pr {number}')
+        head = self.sh('git', '-C', str(self.work), 'rev-parse', 'HEAD')
+        self.sh('git', '-C', str(self.work), 'push', '-q', str(self.origin), f'HEAD:refs/pull/{number}/head')
+        return head
 
     def test_one_missing_head_falls_back_per_pr(self):
         # Blocker 1: one unfetchable head in the page's single fetch no longer fails the page.
@@ -344,10 +444,15 @@ class GitTest(unittest.TestCase):
         def fake(cmd, *args, **kwargs):
             return refusal if 'fetch' in cmd else real(cmd, *args, **kwargs)
         with patch.object(ingest.subprocess, 'run', side_effect=fake):
-            unreadable, unresolved = ingest.fetch_heads(self.root, [(1, self.head), (2, 'e' * 40)],
-                                                        ingest.Budget(fetches=2), True)
-        self.assertEqual((unreadable, unresolved), ({1: 'head-unfetchable'}, {2}))
-        self.assertEqual(len((self.root / 'gh-failfast.tsv').read_text().split()), 2)
+            with self.assertRaises(ingest.Throttled):   # r3 blocker 2: even lenient, a refusal is no exclusion
+                ingest.fetch_heads(self.root, [(1, self.head), (2, 'e' * 40)], ingest.Budget(fetches=2), True)
+        self.assertEqual(len((self.root / 'pr-ingest-failfast.tsv').read_text().split()), 1)
+        self.assertFalse((self.root / 'gh-failfast.tsv').exists())
+        for name in ('pr-ingest-failfast.tsv', 'pr-ingest-429'):
+            (self.root / name).unlink()
+        budget = ingest.Budget(fetches=2)
+        self.assertEqual(ingest.fetch_heads(self.root, [(1, self.head)], budget, True), ({}, set()))
+        self.assertEqual(budget.fetches, 1)
 
     def test_fetch_auth_comes_from_base_config_by_environment(self):
         self.sh('git', '-C', str(self.root / 'base'), 'config', 'http.https://github.com/.extraheader',

@@ -205,6 +205,25 @@ class IngestStoreTest(unittest.TestCase):
                                = ARRAY['31:20'], 'only the open, ready PR''s current head');
         """)
 
+    def test_files_dropped_from_a_head_hold_nothing(self):
+        # r3 blocker 3: a re-listing of the same head without a file (shrinking list) leaves it not pending.
+        two = [file(), file('proofs/b.lean', 12)]
+        self.check(f"""
+        SELECT pg_temp.ingest({wire([pr(files=two)])});
+        SELECT pg_temp.require((SELECT count(*) FROM pr_ingest_pending) = 2, 'both files pending');
+        SELECT pg_temp.ingest({wire([pr(files=[file()])])});
+        SELECT pg_temp.require((SELECT array_agg(path) FROM pr_ingest_pending) = ARRAY['proofs/a.lean'],
+                               'the dropped file is not pending');
+        SELECT pg_temp.ingest({wire([pr(files=[])])});
+        SELECT pg_temp.require(NOT EXISTS (SELECT FROM pr_ingest_pending), 'an emptied list holds nothing');
+        """)
+
+    def test_watermark_function_is_volatile(self):
+        self.check("""
+        SELECT pg_temp.require(provolatile = 'v', 'pr_ingest_through reads clock_timestamp(): volatile')
+            FROM pg_proc WHERE oid = 'merger_handoff.pr_ingest_through(interval)'::regprocedure;
+        """)
+
     def test_late_paths_and_late_prs_are_filed_when_seen(self):
         self.check(f"""
         SELECT pg_temp.ingest({wire([pr()])});

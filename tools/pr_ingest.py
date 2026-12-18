@@ -8,18 +8,23 @@ each PR's files (blob and mode, or why it is excluded) in merger_handoff.pr_inge
 The ledger holds, ranks and publishes nothing. .github/pr-ingest: 'shadow' runs it;
 off/absent/malformed does nothing; 'use' is refused until a consumer exists.
 
-PR heads are fetched into ROOT/pr-ingest.git (a bare repository borrowing base's
-objects through alternates) under refs/ingest/pr/<n>, without FETCH_HEAD. ROOT/base
-is only read (main's tree, trusted tools): no PR code runs and base is never written.
-Every invocation has a GraphQL request and git fetch budget; refusals and rate limits
-feed the dispatcher's intake-429 and gh-failfast.tsv.
+PR heads are fetched into ROOT/pr-ingest.git, a self-contained bare repository (no
+alternates: base is a shallow clone gc'd with --prune=now) under refs/ingest/pr/<n>,
+depth 1, without FETCH_HEAD; one run at a time (ROOT/pr-ingest.lock), with its own gc.
+Refs stay (fetch negotiation) until a complete sweep drops those of closed or moved PRs.
+ROOT/base is only read (main's tree, trusted tools): no PR code runs, base is never written.
+Every invocation has a GraphQL request and git fetch budget. Its own rate limits and
+refusals go to pr-ingest-429 / pr-ingest-failfast.tsv (never the review intake's
+intake-429 / gh-failfast.tsv, which it only reads) and stop the run at once.
 """
 import argparse
+import fcntl
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 
@@ -52,6 +57,10 @@ ALERT_LAG = 3600       # seconds; pr_ingest_through()'s default max_lag
 LIMITED = r'HTTP 429|gitmon|secondary rate limit|API rate limit exceeded'   # merger_intake.sh INTAKE_LIMITED
 FAILFAST = r'gitmon refuses to schedule us|fail-fast:network'
 GONE = r"couldn't find remote ref|not our ref"
+OWN = ((LIMITED, 'pr-ingest-429'), (FAILFAST, 'pr-ingest-failfast.tsv'))   # written here only
+# Read between requests, never written: (file, seconds a line pauses this tool). The dispatcher's own and ours.
+PAUSES = (('intake-429', 300), ('gh-failfast.tsv', 180), ('pr-ingest-429', 300), ('pr-ingest-failfast.tsv', 180))
+GC_EVERY = 3600        # seconds between gc of pr-ingest.git
 CHANGES = ('ADDED', 'MODIFIED', 'DELETED', 'RENAMED', 'COPIED', 'CHANGED')
 STATE = 'SELECT row_to_json(s) FROM merger_handoff.pr_ingest_state s;'
 READ_ERRORS = (RuntimeError, ValueError, OSError, subprocess.SubprocessError)
@@ -59,6 +68,10 @@ READ_ERRORS = (RuntimeError, ValueError, OSError, subprocess.SubprocessError)
 
 class OverBudget(Exception):
     """This invocation's request or fetch budget is spent: stop, not a failure."""
+
+
+class Throttled(Exception):
+    """GitHub limited or refused us, or the dispatcher is paused: stop the run, record nothing about it."""
 
 
 class Excluded(Exception):
@@ -105,15 +118,36 @@ def timestamp(value):
 
 
 def note_github(root, stderr):
-    """gh's or git's own error output only, never response data (titles are user text)."""
-    now = f'{int(datetime.now(timezone.utc).timestamp())}\n'
-    for pattern, name in ((LIMITED, 'intake-429'), (FAILFAST, 'gh-failfast.tsv')):
+    """gh's or git's own error output only, never response data (titles are user text). Ingest-only files:
+    a shadow tool's refusals must not throttle live review admissions. Any hit stops the run."""
+    now = int(datetime.now(timezone.utc).timestamp())
+    hit = False
+    for pattern, name in OWN:
         if re.search(pattern, stderr or ''):
+            hit = True
             with (Path(root) / name).open('a') as f:
-                f.write(now)
+                f.write(f'{now}\n')
+    if hit:
+        raise Throttled('GitHub limited or refused PR intake')
+
+
+def paused(root):
+    """Before every request and fetch: budget_low, or a recent line in a pause file (read only)."""
+    root = Path(root)
+    if (root / 'budget_low').exists():
+        raise Throttled('budget_low')
+    now = int(datetime.now(timezone.utc).timestamp())
+    for name, window in PAUSES:
+        try:
+            lines = (root / name).read_text(errors='replace').split()[-50:]
+        except OSError:
+            continue
+        if any(t.isdigit() and len(t) == 10 and 0 <= now - int(t) < window for t in lines):
+            raise Throttled(f'paused ({name})')
 
 
 def graphql(repo, query, variables, root, budget):
+    paused(root)
     budget.request()
     owner, name = repo.split('/')
     payload = json.dumps(dict(query=query, variables=dict(owner=owner, name=name, **variables)))
@@ -204,21 +238,45 @@ def has_commit(repo, head):
 
 
 def ingest_repo(root):
-    """ROOT/pr-ingest.git: PR objects live here; base's objects are borrowed, never written."""
+    """ROOT/pr-ingest.git: self-contained, never borrowing base's (shallow, pruned) objects. A repository
+    left with alternates by an earlier version may hold refs to borrowed objects: it is rebuilt."""
     bare = Path(root) / 'pr-ingest.git'
+    if (bare / 'objects/info/alternates').exists():
+        shutil.rmtree(bare)
     if not (bare / 'HEAD').is_file():
         subprocess.run(['git', 'init', '--bare', '-q', str(bare)], check=True, timeout=30,
                        stdout=subprocess.DEVNULL)
-    objects = git(Path(root) / 'base', 'rev-parse', '--path-format=absolute', '--git-path', 'objects')
-    alternates = bare / 'objects/info/alternates'
-    if not alternates.is_file() or alternates.read_text() != objects + '\n':
-        alternates.write_text(objects + '\n')
-    # The previous invocation's refs are not needed: refs never accumulate, gc drops old heads.
-    refs = git(bare, 'for-each-ref', '--format=delete %(refname)', 'refs/ingest/')
-    if refs:
-        subprocess.run(['git', '-C', str(bare), 'update-ref', '--stdin'], input=refs + '\n', text=True,
-                       check=True, timeout=30)
     return bare
+
+
+def prune_refs(root, db):
+    """After a complete sweep: keep refs/ingest/pr/<n> only at the head the ledger lists open now."""
+    bare = Path(root) / 'pr-ingest.git'
+    if not (bare / 'HEAD').is_file():
+        return
+    keep = set(db("SELECT coalesce(string_agg(r.pr || ':' || r.head::text, ' '), '') "
+                  'FROM merger_handoff.pr_ingest_pr r, merger_handoff.pr_ingest_state s '
+                  'WHERE r.sweep >= s.complete_sweep AND r.head IS NOT NULL;').split())
+    refs = git(bare, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/ingest/pr/').splitlines()
+    drop = [f'delete {ref}' for ref, oid in (line.split() for line in refs)
+            if f"{ref.rsplit('/', 1)[1]}:{oid}" not in keep]
+    if drop:
+        subprocess.run(['git', '-C', str(bare), 'update-ref', '--stdin'], input='\n'.join(drop) + '\n',
+                       text=True, check=True, timeout=30)
+
+
+def collect(root):
+    """pr-ingest.git's own occasional gc (base's gc never touches it). Under the run's lock."""
+    bare, stamp = Path(root) / 'pr-ingest.git', Path(root) / 'pr-ingest-gc-at'
+    try:
+        last = int(stamp.read_text())
+    except (OSError, ValueError):
+        last = 0
+    now = int(datetime.now(timezone.utc).timestamp())
+    if not (bare / 'HEAD').is_file() or now - last < GC_EVERY:
+        return
+    subprocess.run(['git', '-C', str(bare), 'gc', '-q', '--prune=now'], capture_output=True, timeout=300)
+    stamp.write_text(f'{now}\n')
 
 
 def remote(base):
@@ -249,6 +307,7 @@ def fetch_heads(root, prs, budget, lenient):
     url, env = remote(Path(root) / 'base')
 
     def run(part):
+        paused(root)
         budget.fetch()
         try:
             done = subprocess.run(['git', '-C', str(bare), 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head',
@@ -321,7 +380,7 @@ def run_page(root, repo, budget, read=graphql, db=store, fetch=fetch_heads, prep
     state = json.loads(db(STATE))
     try:
         return page(root, repo, budget, state, read, db, fetch, prepare)
-    except OverBudget:
+    except (OverBudget, Throttled):
         raise
     except Exception:
         # Counted at this cursor: lenient from the 3rd, a new sweep from the 6th.
@@ -417,19 +476,38 @@ def alert(db):
 def run(root, repo, pages, read=graphql, db=store, fetch=fetch_heads, budget=None):
     budget = budget or Budget()
     answers = []
-    for _ in range(pages):
-        if not budget.page_fits():
-            answers.append('budget')
-            break
+    with (Path(root) / 'pr-ingest.lock').open('a') as lock:
         try:
-            answer = run_page(root, repo, budget, read, db, fetch)
-        except OverBudget:
-            answers.append('budget')
-            break
-        answers.append(answer)
-        if answer == 'complete':
-            break
-    alert(db)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return ['busy']
+        try:
+            for _ in range(pages):
+                if (Path(root) / 'budget_low').exists():
+                    answers.append('budget_low')
+                    break
+                if not budget.page_fits():
+                    answers.append('budget')
+                    break
+                try:
+                    answer = run_page(root, repo, budget, read, db, fetch)
+                except OverBudget:
+                    answers.append('budget')
+                    break
+                except Throttled:
+                    print('PR intake: stopped (rate limited, refused or paused)', flush=True)
+                    answers.append('throttled')
+                    break
+                answers.append(answer)
+                if answer == 'complete':
+                    prune_refs(root, db)
+                    break
+            collect(root)
+        finally:
+            try:
+                alert(db)
+            except Exception:   # pylint: disable=broad-except
+                print('ALERT PR intake: coverage lag unknown (store unreadable)', flush=True)
     return answers
 
 

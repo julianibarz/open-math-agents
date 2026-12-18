@@ -11,9 +11,10 @@ touch "$ROOT/base/tools/pr_ingest.py"
 source "$here/tools/merger_backoff.sh"
 source "$here/tools/merger_intake.sh"
 python3() { printf '%s\n' "$*" >> "$ROOT/calls"; }
+eval "real_every() $(declare -f intake_every | tail -n +2)"
 intake_every() { echo 60; }
 finish() { [[ -z $PR_INGEST_PID ]] || wait "$PR_INGEST_PID"; }
-calls() { if [[ -e $ROOT/calls ]]; then wc -l < "$ROOT/calls"; else echo 0; fi; }
+calls() { if [[ -e $ROOT/calls ]]; then echo $(( $(wc -l < "$ROOT/calls") )); else echo 0; fi; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 T=1700000000
 
@@ -45,4 +46,8 @@ pr_ingest_batch $((T + 60)); finish; [[ $(calls) == 2 ]] || fail 'next interval'
 # off again: nothing, and no marker keeps it running (blocker 3)
 echo off > "$ROOT/base/.github/pr-ingest"
 pr_ingest_batch $((T += 1000)); [[ $(calls) == 2 && ! -e $ROOT/pr-ingest-used ]] || fail 'off after shadow'
+# r3 blocker 2: PR intake's own limits space its runs (pr-ingest-429); the review intake's spacing ignores them
+echo "$T" > "$ROOT/pr-ingest-429"
+[[ $(real_every "$ROOT" "$T" pr-ingest-429) == 120 && $(real_every "$ROOT" "$T") == 60 ]] || fail 'own 429 file'
+grep -q 'intake_every "$ROOT" "$now" pr-ingest-429' "$here/tools/merger_intake.sh" || fail 'batch ignores own 429'
 echo 'PR intake dispatcher: ok'
