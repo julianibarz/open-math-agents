@@ -9,13 +9,18 @@ The ledger holds, ranks and publishes nothing. .github/pr-ingest: 'shadow' runs 
 off/absent/malformed does nothing; 'use' is refused until a consumer exists.
 
 PR heads are fetched into ROOT/pr-ingest.git, a self-contained bare repository (no
-alternates: base is a shallow clone gc'd with --prune=now) under refs/ingest/pr/<n>,
-depth 1, without FETCH_HEAD; one run at a time (ROOT/pr-ingest.lock), with its own gc.
-Refs stay (fetch negotiation) until a complete sweep drops those of closed or moved PRs.
+alternates: base is a shallow clone gc'd with --prune=now, so a new one is seeded with a
+depth-1 copy of base's main, refs/ingest/base) under refs/ingest/pr/<n>, depth 1, without
+FETCH_HEAD; one run at a time (ROOT/pr-ingest.lock), with its own gc. Every listed head it
+has is pinned by its PR's ref; refs stay (fetch negotiation) until a complete sweep drops
+those of closed or moved PRs. Git runs under timeout -k (TERM, then KILL): git removes its
+lock files on TERM, and a lock file older than 10 minutes is removed under the run's lock.
 ROOT/base is only read (main's tree, trusted tools): no PR code runs, base is never written.
 Every invocation has a GraphQL request and git fetch budget. Its own rate limits and
 refusals go to pr-ingest-429 / pr-ingest-failfast.tsv (never the review intake's
-intake-429 / gh-failfast.tsv, which it only reads) and stop the run at once.
+intake-429 / gh-failfast.tsv, which it only reads) and stop the run at once; so does a
+timed-out read whose error output shows one. It also stops while the dispatcher's worker-health
+backoff (gh-health.tsv, merger_backoff.sh) would pause review admissions.
 """
 import argparse
 import fcntl
@@ -27,6 +32,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from writer_admission import OID, PATH, literal, store
@@ -54,13 +60,19 @@ MAX_FILES = 1000       # a PR with more is recorded whole as too-many-files: at 
 OVERFLOW = MAX_FILES // 100 - 1
 LENIENT_AFTER = 3      # from the 3rd failed attempt at one cursor, what cannot be read is recorded as excluded
 ALERT_LAG = 3600       # seconds; pr_ingest_through()'s default max_lag
-LIMITED = r'HTTP 429|gitmon|secondary rate limit|API rate limit exceeded'   # merger_intake.sh INTAKE_LIMITED
+# merger_intake.sh INTAKE_LIMITED, and Git's own wording of a 429 ('The requested URL returned error: 429')
+LIMITED = r'HTTP 429|returned error: 429|gitmon|secondary rate limit|API rate limit exceeded'
 FAILFAST = r'gitmon refuses to schedule us|fail-fast:network'
 GONE = r"couldn't find remote ref|not our ref"
 OWN = ((LIMITED, 'pr-ingest-429'), (FAILFAST, 'pr-ingest-failfast.tsv'))   # written here only
 # Read between requests, never written: (file, seconds a line pauses this tool). The dispatcher's own and ours.
 PAUSES = (('intake-429', 300), ('gh-failfast.tsv', 180), ('pr-ingest-429', 300), ('pr-ingest-failfast.tsv', 180))
+# merger_backoff.sh github_backoff_update: of the worker outcomes in the last HEALTH_WINDOW seconds, at least
+# HEALTH_MIN, half or more failed ('F'): the dispatcher halves its cap and pauses admissions. Read, never written.
+HEALTH_WINDOW, HEALTH_MIN = 180, 8
 GC_EVERY = 3600        # seconds between gc of pr-ingest.git
+STALE_LOCK = 600       # seconds: a Git lock file in pr-ingest.git older than this is left by a killed git
+GRACE = ('timeout', '-k', '15')   # git gets TERM at its limit (removes its lock files), KILL 15 s later
 CHANGES = ('ADDED', 'MODIFIED', 'DELETED', 'RENAMED', 'COPIED', 'CHANGED')
 STATE = 'SELECT row_to_json(s) FROM merger_handoff.pr_ingest_state s;'
 READ_ERRORS = (RuntimeError, ValueError, OSError, subprocess.SubprocessError)
@@ -120,6 +132,8 @@ def timestamp(value):
 def note_github(root, stderr):
     """gh's or git's own error output only, never response data (titles are user text). Ingest-only files:
     a shadow tool's refusals must not throttle live review admissions. Any hit stops the run."""
+    if isinstance(stderr, bytes):   # what a timed-out subprocess had written
+        stderr = stderr.decode(errors='replace')
     now = int(datetime.now(timezone.utc).timestamp())
     hit = False
     for pattern, name in OWN:
@@ -144,6 +158,14 @@ def paused(root):
             continue
         if any(t.isdigit() and len(t) == 10 and 0 <= now - int(t) < window for t in lines):
             raise Throttled(f'paused ({name})')
+    try:
+        lines = (root / 'gh-health.tsv').read_text(errors='replace').splitlines()[-400:]
+    except OSError:
+        lines = []
+    marks = [m for t, m in (line.split()[:2] for line in lines if len(line.split()) >= 2)
+             if t.isdigit() and len(t) == 10 and 0 <= now - int(t) <= HEALTH_WINDOW]
+    if len(marks) >= HEALTH_MIN and 2 * marks.count('F') >= len(marks):
+        raise Throttled('paused (gh-health.tsv: worker reads failing)')
 
 
 def graphql(repo, query, variables, root, budget):
@@ -152,8 +174,12 @@ def graphql(repo, query, variables, root, budget):
     owner, name = repo.split('/')
     payload = json.dumps(dict(query=query, variables=dict(owner=owner, name=name, **variables)))
     # Bash keeps the dispatcher's exported gh wrapper (installation-token rotation).
-    run = subprocess.run(['bash', '-c', 'gh api graphql --input -'], input=payload,
-                         capture_output=True, text=True, timeout=30)
+    try:
+        run = subprocess.run(['bash', '-c', 'gh api graphql --input -'], input=payload,
+                             capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired as timed_out:
+        note_github(root, timed_out.stderr)   # a throttle signal before the limit stops the run
+        raise
     try:
         reply = json.loads(run.stdout)
     except ValueError:
@@ -239,14 +265,44 @@ def has_commit(repo, head):
 
 def ingest_repo(root):
     """ROOT/pr-ingest.git: self-contained, never borrowing base's (shallow, pruned) objects. A repository
-    left with alternates by an earlier version may hold refs to borrowed objects: it is rebuilt."""
-    bare = Path(root) / 'pr-ingest.git'
+    left with alternates by an earlier version may hold refs to borrowed objects: it is rebuilt.
+
+    A new one is built aside and seeded with a depth-1 copy of base's main (refs/ingest/base, kept), so the
+    first PR fetches negotiate against main's tree instead of receiving all of it; its gc stamp starts now."""
+    root = Path(root)
+    bare = root / 'pr-ingest.git'
     if (bare / 'objects/info/alternates').exists():
         shutil.rmtree(bare)
-    if not (bare / 'HEAD').is_file():
-        subprocess.run(['git', 'init', '--bare', '-q', str(bare)], check=True, timeout=30,
-                       stdout=subprocess.DEVNULL)
+    if (bare / 'HEAD').is_file():
+        return bare
+    new = root / 'pr-ingest.git.new'
+    shutil.rmtree(new, ignore_errors=True)
+    shutil.rmtree(bare, ignore_errors=True)
+    subprocess.run(['git', 'init', '--bare', '-q', str(new)], check=True, timeout=30, stdout=subprocess.DEVNULL)
+    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_ALTERNATE')}
+    subprocess.run([*GRACE, '300', 'git', '-C', str(new), 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head',
+                    '--depth=1', f"file://{(root / 'base').resolve()}", '+HEAD:refs/ingest/base'],
+                   env=dict(env, GIT_NO_LAZY_FETCH='1', GIT_TERMINAL_PROMPT='0'), check=True, capture_output=True,
+                   timeout=330)
+    os.rename(new, bare)
+    (root / 'pr-ingest-gc-at').write_text(f'{int(time.time())}\n')
     return bare
+
+
+def clear_stale_locks(root):
+    """Under the run's lock (nothing else writes pr-ingest.git): a Git lock file older than STALE_LOCK was
+    left by a killed git (shallow.lock, packed-refs.lock, a ref's .lock) and would fail every later fetch."""
+    bare = Path(root) / 'pr-ingest.git'
+    if not bare.is_dir():
+        return
+    now = time.time()
+    for path in bare.rglob('*.lock'):
+        try:
+            if path.is_file() and now - path.stat().st_mtime > STALE_LOCK:
+                path.unlink()
+                print(f'PR intake: removed a stale {path.relative_to(bare)}', flush=True)
+        except OSError:
+            pass
 
 
 def prune_refs(root, db):
@@ -275,8 +331,13 @@ def collect(root):
     now = int(datetime.now(timezone.utc).timestamp())
     if not (bare / 'HEAD').is_file() or now - last < GC_EVERY:
         return
-    subprocess.run(['git', '-C', str(bare), 'gc', '-q', '--prune=now'], capture_output=True, timeout=300)
-    stamp.write_text(f'{now}\n')
+    try:
+        done = subprocess.run([*GRACE, '300', 'git', '-C', str(bare), 'gc', '-q', '--prune=now'],
+                              capture_output=True, timeout=330)
+    except subprocess.TimeoutExpired:
+        return
+    if done.returncode == 0:   # a failed or killed gc is retried at the next run
+        stamp.write_text(f'{now}\n')
 
 
 def remote(base):
@@ -302,6 +363,10 @@ def fetch_heads(root, prs, budget, lenient):
     """
     bare = ingest_repo(root)
     missing = [(n, h) for n, h in prs if not has_commit(bare, h)]
+    held = [f'update refs/ingest/pr/{n} {h}' for n, h in prs if (n, h) not in missing]
+    if held:   # pin every cached head by its own PR's ref: the ref that brought it may be pruned
+        subprocess.run(['git', '-C', str(bare), 'update-ref', '--stdin'], input='\n'.join(held) + '\n',
+                       text=True, check=True, timeout=30, env=dict(os.environ, GIT_NO_LAZY_FETCH='1'))
     if not missing:
         return {}, set()
     url, env = remote(Path(root) / 'base')
@@ -310,10 +375,12 @@ def fetch_heads(root, prs, budget, lenient):
         paused(root)
         budget.fetch()
         try:
-            done = subprocess.run(['git', '-C', str(bare), 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head',
-                                   '--depth=1', url, *(f'+refs/pull/{n}/head:refs/ingest/pr/{n}' for n, _ in part)],
-                                  env=env, capture_output=True, text=True, timeout=90)
-        except subprocess.TimeoutExpired:
+            done = subprocess.run([*GRACE, '90', 'git', '-C', str(bare), 'fetch', '--quiet', '--no-tags',
+                                   '--no-write-fetch-head', '--depth=1', url,
+                                   *(f'+refs/pull/{n}/head:refs/ingest/pr/{n}' for n, _ in part)],
+                                  env=env, capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired as timed_out:
+            note_github(root, timed_out.stderr)   # a throttle signal before the limit stops the run
             return False, 'timed out'
         note_github(root, done.stderr)
         return done.returncode == 0, done.stderr
@@ -481,7 +548,9 @@ def run(root, repo, pages, read=graphql, db=store, fetch=fetch_heads, budget=Non
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return ['busy']
+        throttled = False
         try:
+            clear_stale_locks(root)
             for _ in range(pages):
                 if (Path(root) / 'budget_low').exists():
                     answers.append('budget_low')
@@ -490,6 +559,7 @@ def run(root, repo, pages, read=graphql, db=store, fetch=fetch_heads, budget=Non
                     answers.append('budget')
                     break
                 try:
+                    paused(root)   # before the run's first read too (and so between pages)
                     answer = run_page(root, repo, budget, read, db, fetch)
                 except OverBudget:
                     answers.append('budget')
@@ -497,12 +567,14 @@ def run(root, repo, pages, read=graphql, db=store, fetch=fetch_heads, budget=Non
                 except Throttled:
                     print('PR intake: stopped (rate limited, refused or paused)', flush=True)
                     answers.append('throttled')
+                    throttled = True
                     break
                 answers.append(answer)
                 if answer == 'complete':
                     prune_refs(root, db)
                     break
-            collect(root)
+            if not throttled:   # no gc while GitHub or the dispatcher asks for less load
+                collect(root)
         finally:
             try:
                 alert(db)

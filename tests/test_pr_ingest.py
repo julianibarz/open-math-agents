@@ -322,6 +322,49 @@ class ClientTest(unittest.TestCase):
             self.assertEqual(ingest.run(self.root, 'fixture/repo', 5, self.github, self.store, self.fetch), ['busy'])
         self.assertEqual(self.github.calls, [])
 
+    def test_graphql_timeout_with_a_refusal_stops_the_run(self):
+        # r4 item 1: a gh read cut by its timeout after GitHub's refusal is a throttle, not a counted failure.
+        timeout = subprocess.TimeoutExpired(['bash'], 30, output=b'', stderr=b'gh: gitmon refuses to schedule us')
+        with patch.object(ingest.subprocess, 'run', side_effect=timeout) as run:
+            self.assertEqual(ingest.run(self.root, 'fixture/repo', 5, ingest.graphql, self.store, self.fetch),
+                             ['throttled'])
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual((self.store.pages, self.store.fails), ([], []))
+        self.assertFalse((self.root / 'intake-429').exists() or (self.root / 'gh-failfast.tsv').exists())
+        self.assertEqual(len((self.root / 'pr-ingest-failfast.tsv').read_text().split()), 1)
+        # a timeout without a throttle signal is still a counted failure
+        with patch.object(ingest.subprocess, 'run', side_effect=subprocess.TimeoutExpired(['bash'], 30)):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                ingest.graphql('fixture/repo', ingest.QUERY, {}, self.root / 'other', ingest.Budget())
+
+    def test_worker_health_backoff_pauses_the_run(self):
+        # r4 item 6: the dispatcher's gh-health.tsv backoff (>= 8 outcomes in 3 min, half failed) pauses us,
+        # checked before the run's first read; the file is only read.
+        now = int(ingest.datetime.now(ingest.timezone.utc).timestamp())
+        health = self.root / 'gh-health.tsv'
+        health.write_text(''.join(f'{now - 5} {"F" if i % 2 else "S"}\n' for i in range(8)))
+        before = health.read_text()
+        self.assertEqual(ingest.run(self.root, 'fixture/repo', 5, self.github, self.store, self.fetch), ['throttled'])
+        self.assertEqual((self.github.calls, self.store.pages, self.store.fails), ([], [], []))
+        self.assertEqual(health.read_text(), before)
+        for lines in ([f'{now - 5} F'] * 7,                                   # too few outcomes
+                      [f'{now - 5} F'] * 3 + [f'{now - 5} S'] * 5,            # under half failed
+                      [f'{now - 600} F'] * 20):                               # older than 3 min
+            health.write_text('\n'.join(lines) + '\n')
+            ingest.paused(self.root)
+
+    def test_no_gc_after_a_throttle_stop(self):
+        # r4 item 4: GitHub asked for less load: the run stops without its gc.
+        def limited(*args):
+            raise ingest.Throttled('limited')
+        with patch.object(ingest, 'collect') as collect:
+            self.assertEqual(ingest.run(self.root, 'fixture/repo', 5, self.github, self.store, limited),
+                             ['throttled'])
+            collect.assert_not_called()
+            self.assertEqual(ingest.run(self.root, 'fixture/repo', 1, self.github, self.store, self.fetch),
+                             ['complete'])
+            collect.assert_called_once()
+
 
 class GitTest(unittest.TestCase):
     """Real repositories: an origin with refs/pull/<n>/head and a base clone of its main."""
@@ -407,12 +450,128 @@ class GitTest(unittest.TestCase):
         db = Mock(return_value=f'1:{self.head} 2:{"e" * 40} 3:{"f" * 40}')   # 2 moved on, 1 still open
         ingest.prune_refs(self.root, db)
         bare = self.root / 'pr-ingest.git'
-        self.assertEqual(self.sh('git', '-C', str(bare), 'for-each-ref', '--format=%(refname)', 'refs/ingest/'),
+        self.assertEqual(self.sh('git', '-C', str(bare), 'for-each-ref', '--format=%(refname)', 'refs/ingest/pr/'),
                          'refs/ingest/pr/1')
+        (self.root / 'pr-ingest-gc-at').write_text('0\n')   # r4 item 5: a new repository's stamp is fresh
         ingest.collect(self.root)
-        self.assertTrue((self.root / 'pr-ingest-gc-at').exists())
+        self.assertGreater(int((self.root / 'pr-ingest-gc-at').read_text()), 0)
         self.assertTrue(ingest.has_commit(bare, self.head))
         self.assertFalse(ingest.has_commit(bare, second))
+
+    def test_cache_hit_pins_its_own_ref(self):
+        # r4 item 3: PR 2's head is cached under PR 1's ref; once PR 1 moves, prune must not drop its only ref.
+        self.sh('git', '-C', str(self.work), 'push', '-q', str(self.origin), f'{self.head}:refs/pull/2/head')
+        ingest.fetch_heads(self.root, [(1, self.head)], ingest.Budget(), False)
+        budget = ingest.Budget()
+        self.assertEqual(ingest.fetch_heads(self.root, [(2, self.head)], budget, False), ({}, set()))
+        self.assertEqual(budget.fetches, ingest.FETCHES)   # still no fetch for a cache hit
+        bare = self.root / 'pr-ingest.git'
+        self.assertEqual(self.sh('git', '-C', str(bare), 'rev-parse', 'refs/ingest/pr/2'), self.head)
+        ingest.prune_refs(self.root, Mock(return_value=f'1:{"e" * 40} 2:{self.head}'))   # 1 moved, 2 listed
+        self.sh('git', '-C', str(bare), 'update-ref', '-d', 'refs/ingest/base')   # base shares nothing here
+        (self.root / 'pr-ingest-gc-at').write_text('0\n')
+        ingest.collect(self.root)
+        self.assertTrue(ingest.has_commit(bare, self.head))
+        self.assertEqual(self.sh('git', '-C', str(bare), 'for-each-ref', '--format=%(refname)', 'refs/ingest/pr/'),
+                         'refs/ingest/pr/2')
+
+    def test_new_repository_is_seeded_from_base_and_stamped(self):
+        # r4 item 5: a cold pr-ingest.git starts with main at depth 1 (no alternates) and a fresh gc stamp.
+        ingest.fetch_heads(self.root, [(1, self.head)], ingest.Budget(), False)
+        bare = self.root / 'pr-ingest.git'
+        self.assertEqual(self.sh('git', '-C', str(bare), 'rev-parse', 'refs/ingest/base'), self.main)
+        self.assertTrue((bare / 'shallow').is_file())
+        self.assertFalse((bare / 'objects/info/alternates').exists())
+        self.assertFalse((self.root / 'pr-ingest.git.new').exists())
+        stamp = int((self.root / 'pr-ingest-gc-at').read_text())
+        self.assertLess(abs(stamp - ingest.time.time()), 60)
+        with patch.object(ingest.subprocess, 'run') as run:   # not due: no gc right after creation
+            ingest.collect(self.root)
+            run.assert_not_called()
+
+    def test_failed_gc_is_not_stamped(self):
+        # r4 item 4: a failed or killed gc is retried, not recorded as done.
+        ingest.fetch_heads(self.root, [(1, self.head)], ingest.Budget(), False)
+        stamp = self.root / 'pr-ingest-gc-at'
+        stamp.write_text('0\n')
+        real = subprocess.run
+
+        def failing(cmd, *args, **kwargs):
+            return subprocess.CompletedProcess(cmd, 137, b'', b'') if 'gc' in cmd else real(cmd, *args, **kwargs)
+        with patch.object(ingest.subprocess, 'run', side_effect=failing):
+            ingest.collect(self.root)
+        self.assertEqual(stamp.read_text(), '0\n')
+        with patch.object(ingest.subprocess, 'run', side_effect=subprocess.TimeoutExpired(['gc'], 330)):
+            ingest.collect(self.root)
+        self.assertEqual(stamp.read_text(), '0\n')
+        ingest.collect(self.root)
+        self.assertGreater(int(stamp.read_text()), 0)
+
+    def test_stale_git_locks_are_removed_and_git_gets_a_grace(self):
+        # r4 item 2: a killed fetch or gc left shallow.lock / packed-refs.lock; old ones go under the run's lock.
+        ingest.fetch_heads(self.root, [(1, self.head)], ingest.Budget(), False)
+        bare = self.root / 'pr-ingest.git'
+        old = ingest.time.time() - 11 * 60
+        stale = [bare / 'shallow.lock', bare / 'packed-refs.lock', bare / 'refs/ingest/pr/1.lock']
+        for path in stale:
+            path.write_text('')
+            os.utime(path, (old, old))
+        fresh = bare / 'config.lock'
+        fresh.write_text('')
+        (self.root / 'budget_low').touch()
+        self.assertEqual(ingest.run(self.root, 'fixture/repo', 1, GitHub(listing([])), Store(), Mock()),
+                         ['budget_low'])
+        self.assertEqual([p.exists() for p in stale], [False] * 3)
+        self.assertTrue(fresh.exists())
+        fresh.unlink()
+        (self.root / 'budget_low').unlink()
+        # every fetch and gc runs as timeout -k 15 <limit> git ...: TERM first (git drops its locks), then KILL
+        real, seen = subprocess.run, []
+
+        def spy(cmd, *args, **kwargs):
+            if 'fetch' in cmd or 'gc' in cmd:
+                seen.append(cmd)
+            return real(cmd, *args, **kwargs)
+        second = self.push_pr(2, 'proofs/second.lean')
+        (self.root / 'pr-ingest-gc-at').write_text('0\n')
+        with patch.object(ingest.subprocess, 'run', side_effect=spy):
+            ingest.fetch_heads(self.root, [(2, second)], ingest.Budget(), False)
+            ingest.collect(self.root)
+        self.assertEqual(len(seen), 2)
+        for cmd in seen:
+            self.assertEqual(cmd[:3], ['timeout', '-k', '15'])
+            self.assertEqual(cmd[4], 'git')
+
+    def throttled_fetch(self, reply):
+        # One listed PR whose head must be fetched; every fetch of a PR ref answers `reply`.
+        real, fetches = subprocess.run, []
+
+        def fake(cmd, *args, **kwargs):
+            if any(str(a).startswith('+refs/pull/') for a in cmd):
+                fetches.append(cmd)
+                if isinstance(reply, Exception):
+                    raise reply
+                return reply
+            return real(cmd, *args, **kwargs)
+        store = Store(failures=ingest.LENIENT_AFTER)   # lenient: an unthrottled failure would be an exclusion
+        with patch.object(ingest.subprocess, 'run', side_effect=fake):
+            answers = ingest.run(self.root, 'fixture/repo', 5, GitHub(listing([node(1, self.head)])), store)
+        self.assertEqual(answers, ['throttled'])
+        self.assertEqual(len(fetches), 1)                      # no per-PR retry
+        self.assertEqual((store.pages, store.fails), ([], []))  # nothing recorded or counted
+        self.assertFalse((self.root / 'intake-429').exists() or (self.root / 'gh-failfast.tsv').exists())
+
+    def test_git_429_wording_stops_the_run(self):
+        # r4 item 1 (Codex P2): Git reports GitHub's 429 as 'The requested URL returned error: 429'.
+        self.throttled_fetch(subprocess.CompletedProcess([], 128, '', "fatal: unable to access "
+                             "'https://github.com/fixture/repo/': The requested URL returned error: 429\n"))
+        self.assertEqual(len((self.root / 'pr-ingest-429').read_text().split()), 1)
+
+    def test_fetch_timeout_with_a_refusal_stops_the_run(self):
+        # r4 item 1: the fetch hit its limit after GitHub refused it; that stderr is read, not dropped.
+        self.throttled_fetch(subprocess.TimeoutExpired([], 120, output=b'',
+                                                       stderr=b'remote: gitmon refuses to schedule us\n'))
+        self.assertEqual(len((self.root / 'pr-ingest-failfast.tsv').read_text().split()), 1)
 
     def push_pr(self, number, path):
         self.sh('git', '-C', str(self.work), 'checkout', '-q', self.main)
@@ -460,7 +619,7 @@ class GitTest(unittest.TestCase):
         real, seen = subprocess.run, []
 
         def spy(cmd, *args, **kwargs):
-            if 'fetch' in cmd:
+            if 'fetch' in cmd and any(a.startswith('+refs/pull/') for a in cmd):
                 seen.append((cmd, kwargs['env']))
             return real(cmd, *args, **kwargs)
         with patch.object(ingest.subprocess, 'run', side_effect=spy):
