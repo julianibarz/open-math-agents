@@ -36,7 +36,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import credit_batch
-from credit_retries import batch_inputs, credit_acknowledged
+from credit_retries import RATE_FLOOR, batch_inputs, credit_acknowledged
 from writer_admission import OID, literal, persistent, store
 
 # Today's claim, kept exactly while the bulk switch is off.
@@ -238,12 +238,20 @@ def credit_env(row, inputs, work, source=None):
     return env
 
 
-def settle(root, row, inputs):
+def settle(root, row, inputs, deadline=None):
+    """credit.sh for one row (the per-row path). r8: with deadline (time.monotonic()), the row ends by it: credit.sh is
+    cut at the time left (60 s at most) and its own GitHub reads end by it (CREDIT_DEADLINE); none starts within a
+    second of it."""
+    seconds = 60 if deadline is None else min(60, deadline - time.monotonic())
+    if seconds < 1:
+        return False
     with TemporaryDirectory(prefix='writer-credit-', dir=root) as work:
         env = credit_env(row, inputs, work)
+        if deadline is not None:
+            env['CREDIT_DEADLINE'] = str(int(time.time() + seconds))
         try:
             result = subprocess.run(['bash', root / 'base/tools/credit.sh', str(row['pr'])], cwd=work,
-                                    env=env, capture_output=True, timeout=60)
+                                    env=env, capture_output=True, timeout=seconds)
         except (OSError, subprocess.SubprocessError):
             return False
         return credit_acknowledged(result)
@@ -443,11 +451,35 @@ def inputs_for(rows, deadline=None, report=None):
 SOURCE_PATH = re.compile(r"(proofs|statements|reductions)/[A-Za-z0-9_.'-]+\.lean")
 
 
-def merged_sources(rows, inputs, deadline=None):
+# r8: GitHub's own word that it throttles (an HTTP 403 or 429, "rate limit"): the merged files' read then counts as
+# throttled. A read that timed out or failed otherwise is "no answer", as before (credit.sh reads that file itself).
+SOURCE_THROTTLED = re.compile(r'HTTP (403|429)|rate limit', re.I)
+
+
+def throttled_answer(output):
+    """r8: a GraphQL answer (a finished `gh api graphql`) GitHub throttled: HTTP 403 or 429, "rate limit", a
+    RATE_LIMITED error, or fewer than RATE_FLOOR points left."""
+    if output.returncode:
+        return bool(SOURCE_THROTTLED.search((getattr(output, 'stderr', b'') or b'').decode('utf-8', 'replace')
+                                            + ' ' + (output.stdout or b'').decode('utf-8', 'replace')))
+    try:
+        response = json.loads(output.stdout)
+        errors = response.get('errors') if isinstance(response, dict) else None
+        if isinstance(errors, list) and any(isinstance(e, dict) and e.get('type') == 'RATE_LIMITED' for e in errors):
+            return True
+        return response['data']['rateLimit']['remaining'] < RATE_FLOOR
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def merged_sources(rows, inputs, deadline=None, report=None):
     """The merged file of each row with GraphQL inputs, read for up to INPUT_CHUNK rows in one GraphQL query (the blob
     at <merge>:<path>): {number: (path, blob id, bytes)}, kept only when the bytes hash to the blob id. Everything else
     (no answer, a binary or truncated blob, a hash that differs) is left out, and credit.sh reads GitHub for it as
-    before. This replaces credit.sh's REST read of the merge commit and ledger_entry.py's raw.githubusercontent read."""
+    before. This replaces credit.sh's REST read of the merge commit and ledger_entry.py's raw.githubusercontent read.
+    r8: a read GitHub throttled (throttled_answer: HTTP 429 or 403, RATE_LIMITED, too few points) is not "no answer":
+    report["throttled"] is set and no further chunk is read (the caller then sends none of the rows to credit.sh's REST
+    reads)."""
     repo = os.environ.get('REPO', '')
     wanted = []
     for row in rows:
@@ -477,6 +509,13 @@ def merged_sources(rows, inputs, deadline=None):
         try:
             output = run_capped(['bash', '-c', 'gh api graphql --input -'], seconds,
                                 input=json.dumps({'query': query, 'variables': variables}).encode())
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+        if throttled_answer(output):
+            if isinstance(report, dict):
+                report['throttled'] = True
+            break
+        try:
             if output.returncode:
                 continue
             response = json.loads(output.stdout)
@@ -602,7 +641,13 @@ class Pass:
                 self.throttled = True
                 self.used[0] = REST_PER_PASS
                 break
-            self.sources.update(merged_sources(group, inputs, deadline=read_end))
+            self.sources.update(merged_sources(group, inputs, deadline=read_end, report=report))
+            if report.get('throttled'):
+                # (r8: the merged files' read throttled (HTTP 429 or 403 included): as a throttled inputs read, no
+                # row goes to credit.sh's REST reads this pass, and nothing more is read)
+                self.throttled = True
+                self.used[0] = REST_PER_PASS
+                break
         if self.read == 0:
             self.read = min(len(self.rows), READ_AHEAD)
 
@@ -807,10 +852,15 @@ def process(root):
         rows = claim(token, SERIAL_CLAIM)
         if not rows:
             return 0, 0
-        work = bounded(rows, inputs_for(rows))
+        # (r8: the per-row path within an absolute deadline too, SEND_SECONDS from here: its GraphQL reads by
+        # 2 x GRAPHQL_SECONDS, every credit.sh by the deadline; a throttled read sends no row to the REST fallback)
+        deadline = time.monotonic() + SEND_SECONDS
+        report = {}
+        inputs = inputs_for(rows, deadline=min(deadline, time.monotonic() + 2 * GRAPHQL_SECONDS), report=report)
+        work = bounded(rows, inputs, [REST_PER_PASS] if report.get('throttled') else None)
         settled = 0
         with ThreadPoolExecutor(max_workers=8) as pool:
-            results = pool.map(lambda item: settle(root, *item), work)
+            results = pool.map(lambda item: settle(root, *item, deadline=deadline), work)
             for (row, _), success in zip(work, results, strict=True):
                 if success and store(f"SELECT merger_handoff.acknowledge_credit({row['id']}, {literal(token)}::uuid);") == 't':
                     settled += 1

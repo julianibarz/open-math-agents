@@ -870,9 +870,11 @@ class LandingReaders(Lanes):
                                                        'proofs/b.lean A accepted'])
 
     def test_recovered_landings_are_counted(self):
-        """r7 (C): a landing pushed but only recovered as landed (a lost confirmation reply: adopt_confirmed; a staged
-        attempt reconciled by _recover, at once or after the fence) counts one landing and its seals, as a push
-        confirmed at once does (r6 counted only the latter); a chain plan (no landing) counts nothing."""
+        """r7 (C), r8: a landing pushed but only recovered as landed after a lost confirmation reply (adopt_confirmed,
+        this process's own plan, with its "landing") counts one landing and its seals, as a push confirmed at once does;
+        a chain plan (no landing) counts nothing. A staged attempt reconciled by _recover (at once or after the fence)
+        is NOT counted: its plan is the store's (current_plan: 028's attempt row), which keeps no "landing" (038 checks
+        it in stage() and stores only the 028 columns), so its landing and seals cannot be recovered there."""
         seals = [{'commit': 'b' * 40, 'heads': ['c' * 40]}, {'commit': 'd' * 40, 'heads': ['e' * 40]}]
         landing = dict(owner_before='1' * 40, owner_after='2' * 40, landing=dict(commit='a' * 40, seals=seals))
         chain = dict(owner_before='1' * 40, owner_after='2' * 40)
@@ -886,16 +888,17 @@ class LandingReaders(Lanes):
         with patch.object(writer.SolePublisher, 'settled') as settled, \
                 patch.object(writer, 'remote_tips', return_value=tips), patch.object(writer, 'store', return_value='t'):
             for plan, expected in ((landing, {'landings': 1, 'seals': 2}), (chain, {})):
+                # (_recover: never counted, even a plan that did carry a landing)
                 with patch.object(writer, 'reconcile', return_value=True):
                     p = publisher()
                     p._recover(plan)
-                    self.assertEqual(p.landing_stats, expected)
+                    self.assertEqual(p.landing_stats, {})
                 # (reconciled only after the fence)
                 with patch.object(writer, 'reconcile', side_effect=[False, True]), \
                         patch.object(writer, 'fence', return_value='2' * 40):
                     p = publisher()
                     p._recover(dict(plan, owner_after='2' * 40))
-                    self.assertEqual(p.landing_stats, expected)
+                    self.assertEqual(p.landing_stats, {})
                 # (a lost confirmation reply)
                 with patch.object(writer, 'current_plan', return_value=None), patch.object(writer, 'landed', return_value=True):
                     p = publisher()
@@ -903,6 +906,12 @@ class LandingReaders(Lanes):
                     p.adopt_confirmed(tips)
                     self.assertEqual(p.landing_stats, expected)
             self.assertEqual(settled.call_count, 6)
+        if DB:
+            # (the store's attempt row has no column for the landing: what _recover reads cannot name it)
+            columns = sql("select string_agg(column_name, ' ') from information_schema.columns "
+                          "where table_schema = 'merger_handoff' and table_name = 'attempt';").split()
+            self.assertIn('members', columns)
+            self.assertNotIn('landing', columns)
 
     def test_throttled_seal_reads_keep_what_was_verified(self):
         """r7 (Codex/Neon A): a GraphQL read GitHub throttles (HTTP 403, 429 or 5xx, a timeout, RATE_LIMITED, too few
@@ -1232,6 +1241,122 @@ class LandingReaders(Lanes):
             with self.assertRaises(ValueError):
                 group_receipt.write_lane_receipt(str(self.repo), base, seal, lanes, None, **bad)
         self.assertTrue(group_receipt.write_lane_receipt(str(self.repo), base, s, lanes, None, seals=[], landing=s))
+
+    # --- r8: the landing report, owed by the landing itself (tools/batch_lib.sh) -------------------------------------
+    def lib(self, script, *args, env=None, data=None):
+        return subprocess.run(['bash', '-c', 'source "$1"; shift; ' + script, '_', TOOLS / 'batch_lib.sh', *map(str, args)],
+                              capture_output=True, input=data, env=env)
+
+    def test_land_message_carries_the_rows_own_unlanded_line(self):
+        """r8: S carries a [batch] row's "Unlanded: #<PR> <head> <count> <sha256>" line (the report its landing owes),
+        only the one naming that row's own pull request and head; a [site] row's, or one naming another, is dropped."""
+        head = self.rows[0]['head']
+        own = f'Unlanded: #50 {head} 2 {"a" * 64}'
+        row = dict(id=4, lane='batch', ref_key='50', head=head, parents=[head],
+                   files=[dict(path='proofs/a.lean', blob='1' * 40, mode='new')],
+                   landing=dict(message=f'[batch] 1 files from @carol (#50)\n\nproofs/a.lean\n\n{own}\n'
+                                        f'Unlanded: #51 {head} 2 {"b" * 64}\nUnlanded: #50 {"9" * 40} 1 {"c" * 64}\n',
+                                objects_ref='refs/pull/50/head', author='carol'))
+        self.assertIsNone(writer.lane_problem(row))
+        message = writer.land_message([row])
+        self.assertTrue(message.endswith(f'{own}\n'), message)
+        self.assertEqual([line for line in message.splitlines() if line.startswith('Unlanded:')], [own])
+
+    def test_landing_obligations(self):
+        """r8: the reports main's landings owe, read from main's log alone: a [batch] commit (its Unlanded: line, else
+        "- -"), a bot [land] commit's Unlanded: lines, and a [batch]-lane row of a [land] commit without one through the
+        head a bot seal names; never a PR-lane row (File: ... - pr#N), a seal's other Sealed: lines, a [land] commit
+        that is not the bot's, or a [batch] subject on a one-parent commit."""
+        bot, s, s2, seal, b, x = writer.BOT[3].split('=', 1)[1], 'a' * 40, 'f' * 40, 'b' * 40, 'c' * 40, 'e' * 40
+        h7, h8, h9, h10, base = '7' * 40, '8' * 40, '9' * 40, '1' * 40, '0' * 40
+        dig = 'd' * 64
+
+        def entry(commit, parents, body, author=bot, at=1000):
+            return f'\x01{commit} {" ".join(parents)}\t{author}\t{author}\t{at}\n{body}\n'
+        log = ''.join((
+            entry(seal, [s, h9, h10], f'[seal] 2 pull requests landed in {s}\n\nSealed: #9 {h9}\nSealed: #10 {h10}', at=1003),
+            entry(s, [base], f'[land] 3 files (rows 1..3)\n\nFile: 1 proofs/a.lean {b} @carol pr#8\n'
+                             f'File: 2 proofs/b.lean {b} @dave pr#9\nFile: 3 proofs/c.lean {b} - pr#10\n'
+                             f'Unlanded: #8 {h8} 2 {dig}', at=1002),
+            entry(s2, [base], f'[land] 1 files (rows 4..4)\n\nFile: 4 proofs/d.lean {b} @eve pr#11\n'
+                              f'Unlanded: #11 {h8} 1 {dig}', author='x@example.com', at=1001),
+            entry(b, [base, h7], f'[batch] 2 files from @alice (#7)\n\nproofs/x.lean\n\nUnlanded: #7 {h7} 3 {dig}', at=1000),
+            entry(x, [base, h7], '[batch] 1 files from @alice (#12)\n\nproofs/y.lean', at=999),
+            entry('2' * 40, [base], '[batch] 1 files from @alice (#13)\n\nproofs/z.lean', at=998)))
+        out = self.lib('landing_obligations', data=log.encode())
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(sorted(out.stdout.decode().splitlines()), sorted([
+            f'1002 {s} 8 {h8} 2 {dig}', f'1002 {s} 9 {h9} - -', f'1000 {b} 7 {h7} 3 {dig}', f'999 {x} 12 {h7} - -']))
+
+    def test_report_parts_are_deterministic_and_split_long_lines(self):
+        """r8: report_py parts cuts a report into parts under the limit, at line boundaries, a line longer than a part
+        split into pieces (never cut: every character is in some part, in order); the same report always gives the same
+        parts and manifest (M binds head, landing, n and each part's hash); another split gives another manifest.
+        report_py posted counts a part only when its body hashes to its marker, and a manifest only whole."""
+        work = Path(tempfile.mkdtemp(dir=self.root))
+        long_line = ''.join(f'{i:05d}' for i in range(3000))   # (15,000 characters: more than one part)
+        rows = [f'| `proofs/P{i:03d}.lean` | not merged | reason {i} |' for i in range(200)]
+        (work / 'r.md').write_text('**Batch #7**: 200 files\n\n| File | Verdict | Reason |\n|---|---|---|\n'
+                                   + '\n'.join(rows[:100]) + '\n' + long_line + '\n' + '\n'.join(rows[100:]) + '\n')
+        head, landing = '7' * 40, 'a' * 40
+
+        def parts(directory, limit):
+            got = self.lib('report_py parts "$1" "$2" "$3" "$4" "$5"', work / 'r.md', work / directory, limit, head, landing)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            n = int(got.stdout)
+            texts = [(work / directory / f'part.{k}').read_text() for k in range(1, n + 1)]
+            manifest = (work / directory / 'manifest').read_text().split('\n')
+            return n, texts, manifest
+        n, texts, manifest = parts('a', 4000)
+        self.assertGreater(n, 4)
+        self.assertTrue(all(len(text) <= 4000 - 800 for text in texts))
+        joined = ''.join(line for text in texts for line in text.split('\n') if line not in ('(continued)', ''))
+        self.assertIn(long_line, joined.replace('| File | Verdict | Reason ||---|---|---|', ''))
+        for row in rows:
+            self.assertEqual(sum(text.split('\n').count(row) for text in texts), 1, row)
+        self.assertEqual(parts('b', 4000)[2], manifest)
+        other = parts('c', 6000)[2]
+        self.assertNotEqual(other[0], manifest[0])
+        hashes = [line.split()[1] for line in manifest[1:] if line]
+        self.assertEqual(len(hashes), n)
+
+        def comment(k, text, author='github-actions[bot]', receipt='0f'):
+            line = '' if n == 1 else f'\n_Part {k} of {n}._\n'
+            return dict(id=k, user=dict(login=author), body=text + line + f'\n<!-- batch-report {receipt} -->'
+                        + f'\n<!-- batch-landed {head} {landing} {manifest[0]} part {k}/{n} {hashes[k - 1]} -->')
+        comments = [comment(k, text) for k, text in enumerate(texts, 1)]
+
+        def posted(items):
+            (work / 'c.json').write_text(json.dumps(items))
+            got = self.lib('report_py posted "$1" "$2" "$3" "github-actions[bot]"', work / 'c.json', head, landing)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            return got.stdout.decode().splitlines()
+        self.assertIn(f'complete {manifest[0]}', posted(comments))
+        self.assertEqual(len([line for line in posted(comments) if line.startswith('part ')]), n)
+        # (a part missing, another's author, a body that is not the part its marker names, CRLF as GitHub may answer)
+        self.assertNotIn(f'complete {manifest[0]}', posted(comments[1:]))
+        self.assertNotIn(f'complete {manifest[0]}', posted([comment(1, texts[0], author='mallory')] + comments[1:]))
+        self.assertNotIn(f'complete {manifest[0]}', posted([comment(1, texts[0] + 'x')] + comments[1:]))
+        crlf = [dict(c, body=c['body'].replace('\n', '\r\n')) for c in comments]
+        self.assertIn(f'complete {manifest[0]}', posted(crlf))
+        # (the parts of another landing or head never count for this one)
+        self.assertEqual(posted([dict(c, body=c['body'].replace(landing, 'b' * 40)) for c in comments]), [])
+
+    def test_read_errors_are_never_no_landing(self):
+        """r8: a first-parent history that cannot be read is "unreadable" (seal_landings_of) and status 2 (notify_landing:
+        the landing cannot be read, deferred), never "no seal" or "landed another way" (status 3): r7 swallowed both."""
+        shim = Path(tempfile.mkdtemp(dir=self.root))
+        (shim / 'git').write_text('#!/usr/bin/env bash\n[[ " $* " == *" log --first-parent "* ]] && exit 128\n'
+                                  f'exec {shutil.which("git")} "$@"\n')
+        (shim / 'git').chmod(0o755)
+        env = dict(os.environ, PATH=f'{shim}:{os.environ["PATH"]}')
+        got = self.lib('seal_landings_of "$1" "$2" "$3"', self.repo, self.main, self.main, env=env)
+        self.assertEqual(got.stdout.decode(), 'unreadable\n')
+        got = self.lib('notify_landing "$1" "$2" 7 "$3"; echo "status $?"', self.repo, self.main, self.main, env=env)
+        self.assertEqual(got.stdout.decode().splitlines()[-1], 'status 2')
+        # (readable: the head on main by no landing of a batch is status 3, as before)
+        got = self.lib('notify_landing "$1" "$2" 7 "$3"; echo "status $?"', self.repo, self.main, self.main)
+        self.assertEqual(got.stdout.decode().splitlines()[-1], 'status 3')
 
 
 def load_tests(loader, tests, pattern):

@@ -139,7 +139,7 @@ case " $* " in
     if [[ $MODE == unreadable ]]; then exit 1; fi
     if [[ $MODE == spoof ]]; then jq -s 'map(.user.login="other")' "$FX/sent"; exit 0; fi
     if [[ $MODE == older ]]; then jq -s 'map(.body |= sub("batch-report [0-9a-f]+";"batch-report earlier"))' "$FX/sent"; exit 0; fi
-    echo '[]'; jq -s . "$FX/sent" ;;
+    jq -s . "$FX/sent" ;;   # (r8: one page, read page by page: no --paginate)
   *) exec "$FX/bin/gh" "$@" ;;
 esac
 STUB
@@ -1048,34 +1048,88 @@ pr_head "$h4"; rc=0; credit_only || rc=$?
   fail "landing r6: a seal not authored by the bot names no landing (rc $rc): $(cat "$fx/credits.log"; tail -3 "$fx/err")"
 unset SETTLE_LOG
 
-# 18. (.github/landing-batch r7, Codex/Neon B) The report of a landing is always posted. Before any push of a head its
-# durable record is written (refs/tags/batch-credit/notify/7/<head>: every file of the head with its verdict, the planned
-# subset); the report carries "batch-landed" markers, in parts under GitHub's limit; once every part is confirmed the
-# record is closed (notified/7/<head>); the sweep posts the report of any landed head whose record is still open (a run
-# that stopped before its report), and backfills landed heads without a record.
+# 18. (.github/landing-batch r7, r8; Codex/Neon B) The report of a landing is always posted. r8: the obligation is the
+# landing itself: its [batch] commit names the head's files that did not land ("Unlanded: #<PR> <head> <count>
+# <sha256>"); nothing is written or pushed before the landing (no ref at all: r7's notify/notified tags are gone). The
+# report carries its part manifest in each part (<!-- batch-landed <head> <landing> <M> part k/n <hash> -->); the sweep
+# derives the report a recent landing owes from main, and confirms it by those markers on the pull request, never by
+# an older report's words; whatever it cannot read is deferred. GitHub calls are budgeted (cap, deadline, cooldown).
 realgit=$(command -v git)
-tags() { git --git-dir="$fx/origin.git" for-each-ref --format='%(refname)' "refs/tags/batch-credit/$1/"; }
+lib() { (source "$here/tools/batch_lib.sh"; "$@"); }
+notifyrefs() { git --git-dir="$fx/origin.git" for-each-ref --format='%(refname)' refs/tags/batch-credit/notify refs/tags/batch-credit/notified; }
 sweep() { WS="$fx/ws" BC="$fx/bc.sweep" BATCH_NOTIFY_GRACE=0 bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out.sweep" 2> "$fx/err.sweep"; }
 mkdir -p "$fx/r7bin"; printf '#!/bin/sh\nexit 0\n' > "$fx/r7bin/sleep"; chmod +x "$fx/r7bin/sleep"
-# (18a) the record, written before the push, lists every file; the report's markers; the record closed
-setup; run || fail "r7 a: $(tail -5 "$fx/err")"
-tip=$(git --git-dir="$fx/origin.git" rev-parse main)
-[[ $(tags notify) == "refs/tags/batch-credit/notify/7/$head" && $(tags notified) == "refs/tags/batch-credit/notified/7/$head" ]] ||
-  fail "r7 a: record and close: $(tags notify) / $(tags notified)"
-msg=$(git --git-dir="$fx/origin.git" log -1 --format=%B "refs/tags/batch-credit/notify/7/$head")
-(( $(grep -c '^File: ' <<< "$msg") == 7 )) && grep -qxF "File: planned	A	proofs/s2.lean	" <<< "$msg" &&
-  grep -qxF "File: rejected	A	proofs/orphan.lean	no statement" <<< "$msg" && grep -qxF 'Author: Alice' <<< "$msg" ||
-  fail "r7 a: the record: $msg"
-jq -r .body "$fx/comment.json" | grep -qxF "<!-- batch-landed $head part 1/1 -->" || fail "r7 a: no landed marker: $(jq -r .body "$fx/comment.json" | tail -3)"
-# (18b) the record cannot be written (origin refuses it): nothing is pushed; left open, reported as a refused push
-setup; main0=$(git --git-dir="$fx/origin.git" rev-parse main)
-printf '#!/bin/sh\nwhile read o n r; do case $r in refs/tags/batch-credit/notify/*) exit 1;; esac; done\n' > "$fx/origin.git/hooks/pre-receive"
-chmod +x "$fx/origin.git/hooks/pre-receive"; rc=0
-PATH="$fx/r7bin:$PATH" run || rc=$?
+# (r8gh: GitHub's comments as GitHub keeps them: a POST stores the comment (the bot's, an id), a read answers the pull
+# request's stored comments (page 1; later pages empty); R8_POST_FAIL=<status> after R8_POST_OK posts, R8_COMMENTS_FAIL
+# the pull requests whose comments cannot be read; every call logged to gh.calls)
+mkdir -p "$fx/r8gh"; cat > "$fx/r8gh/gh" <<EOF
+#!/usr/bin/env bash
+a=" \$* "; echo "\$*" >> "$fx/gh.calls"
+if [[ \$a =~ " -X POST repos/o/r/issues/"([0-9]+)"/comments " ]]; then
+  n=\${BASH_REMATCH[1]}; k=\$(( \$(cat "$fx/gh.posts" 2>/dev/null || echo 0) + 1 )); echo \$k > "$fx/gh.posts"
+  if [[ -n \${R8_POST_FAIL:-} ]] && (( k > \${R8_POST_OK:-0} )); then
+    printf 'HTTP/2.0 %s Error\r\n\r\n{}' "\$R8_POST_FAIL"; echo "gh: HTTP \$R8_POST_FAIL" >&2; exit 1
+  fi
+  for (( i=1; i<=\$#; i++ )); do [[ \${!i} == --input ]] && { j=\$((i+1)); f=\${!j}; }; done
+  jq -c --argjson id "\$k" --arg n "\$n" '. + {id: \$id, pr: \$n, user: {login: "github-actions[bot]"}}' "\$f" >> "$fx/gh.comments"
+  printf 'HTTP/2.0 201 Created\r\n\r\n{}'; exit 0
+fi
+if [[ \$a =~ " repos/o/r/issues/"([0-9]+)"/comments?" ]]; then
+  n=\${BASH_REMATCH[1]}
+  [[ " \${R8_COMMENTS_FAIL:-} " != *" \$n "* ]] || { echo "gh: HTTP 502" >&2; exit 1; }
+  [[ \$a == *"page=1"* ]] || { echo '[]'; exit 0; }
+  jq -s --arg n "\$n" '[.[] | select(.pr == \$n)]' "$fx/gh.comments"; exit 0
+fi
+exec "$fx/bin/gh" "\$@"
+EOF
+chmod +x "$fx/r8gh/gh"
+sweep8() { PATH="$fx/r8gh:$fx/r7bin:$PATH" WS="$fx/ws" BC="$fx/bc.sweep" BATCH_NOTIFY_GRACE=0 bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out.sweep" 2> "$fx/err.sweep"; }
+gh8_reset() { : > "$fx/gh.calls"; : > "$fx/gh.comments"; rm -f "$fx/gh.posts"; rm -rf "$fx/ws/.git/batch-notify" "$fx/ws/.git/batch-sweep-gh"; }
+posted() { jq -s --arg n "$1" '[.[] | select(.pr == $n)]' "$fx/gh.comments" > "$fx/posted.$1.json"; lib report_py posted "$fx/posted.$1.json" "$2" "$3" 'github-actions[bot]'; }
+# mk_landing <pr> <files> <landed> [<Unlanded: line: "" ours, "-" none, else that line, @HEAD@ its head>]: a bot [batch] landing of pull
+# request <pr> on origin's main (as tools/batch_pr.sh batch_commit makes it), its head <files> new proofs (long names),
+# the first <landed> of them landed, its credit marked paid (no credit child); a minute apart each. Sets LC (the
+# landing) and LH (the head).
+mk_age=3000
+mk_landing() {
+  local pr=$1 nf=$2 nl=$3 line=${4:-} w=$fx/mk.$1 base i p un
+  local -a files=()
+  rm -rf "$w"; git clone -q "file://$fx/origin.git" "$w"; base=$(git -C "$w" rev-parse HEAD)
+  git -C "$w" checkout -q -b "h$pr"; mkdir -p "$w/proofs"
+  for (( i = 1; i <= nf; i++ )); do p=proofs/P${pr}_$(printf '%03d' "$i")_with_a_rather_long_name_for_a_report_line.lean; echo "p $pr $i" > "$w/$p"; files+=("$p"); done
+  git -C "$w" add -A && git -C "$w" commit -qm "head $pr" && LH=$(git -C "$w" rev-parse HEAD)
+  git -C "$w" push -q origin "HEAD:refs/pull/$pr/head"
+  git -C "$w" checkout -q "$base"; git -C "$w" checkout -q "$LH" -- "${files[@]:0:nl}"
+  un=$(printf '%s\0' "${files[@]:nl}" | lib report_py digest)
+  [[ -n $line ]] || line="Unlanded: #$pr $LH $un"
+  line=${line//@HEAD@/$LH}
+  [[ $line != - ]] || line=""
+  LC=$(GIT_COMMITTER_DATE="@$(( $(date +%s) - mk_age )) +0000" git -C "$w" -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+       commit-tree "$(git -C "$w" write-tree)" -p "$base" -p "$LH" -m "$(printf '[batch] %d files from @Alice (#%s)\n\n' "$nl" "$pr"; printf '%s\n' "${files[@]:0:nl}"; [[ -z $line ]] || printf '\n%s\n' "$line")")
+  git -C "$w" push -q origin "$LC:refs/heads/main"
+  git --git-dir="$fx/origin.git" update-ref "refs/tags/batch-credit/paid/$pr" "$LC"
+  mk_age=$(( mk_age - 60 ))
+}
+# (18a) the landing names the report it owes; no ref is written and nothing is pushed before the landing; the report's
+# manifest confirms it
+setup
+printf '#!/bin/sh\nwhile read o n r; do echo "$r" >> "%s/pushed.refs"; done\n' "$fx" > "$fx/origin.git/hooks/pre-receive"
+chmod +x "$fx/origin.git/hooks/pre-receive"; rm -f "$fx/pushed.refs"
+run || fail "r8 a: $(tail -5 "$fx/err")"
 rm -f "$fx/origin.git/hooks/pre-receive"
-(( rc == 1 )) && [[ $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" && -z $(tags notify) ]] &&
-  grep -q 'the record of its report could not be written: not landed now' "$fx/err" || fail "r7 b: landed without its record (rc $rc): $(tail -3 "$fx/err")"
-# (18c) a long report: in parts under the limit, each with its own receipt and its part's marker; every file once
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+want=$(printf '%s\0' README.md proofs/orphan.lean statements/bad.lean statements/old.lean | lib report_py digest)
+git --git-dir="$fx/origin.git" log -1 --format=%B "$tip" | grep -qxF "Unlanded: #7 $head $want" && [[ ${want%% *} == 4 ]] ||
+  fail "r8 a: the landing's Unlanded: line: $(git --git-dir="$fx/origin.git" log -1 --format=%B "$tip" | tail -2) / $want"
+[[ $(head -1 "$fx/pushed.refs") == refs/heads/main && -z $(notifyrefs) ]] && ! grep -q 'notify' "$fx/pushed.refs" ||
+  fail "r8 a: a push or a ref before the landing: $(cat "$fx/pushed.refs") $(notifyrefs)"
+jq -c '. + {id: 1, user: {login: "github-actions[bot]"}}' "$fx/comment.json" | jq -s . > "$fx/r8a.json"
+[[ $(lib report_py posted "$fx/r8a.json" "$head" "$tip" 'github-actions[bot]' | grep -c '^complete ') == 1 ]] ||
+  fail "r8 a: the run's report does not confirm its landing: $(jq -r .body "$fx/comment.json" | tail -3)"
+# (a body edited after it was posted no longer hashes to its marker: not counted)
+jq '.[0].body |= sub("merged"; "merged!")' "$fx/r8a.json" > "$fx/r8a2.json"
+[[ -z $(lib report_py posted "$fx/r8a2.json" "$head" "$tip" 'github-actions[bot]') ]] || fail "r8 a: an edited part counted"
+# (18c) a long report: in parts under the limit, each with its receipt and its manifest marker; every file once
 mkdir -p "$fx/r7posts"; cat > "$fx/r7posts/gh" <<EOF
 #!/usr/bin/env bash
 if [[ " \$* " == *" -X POST "*"/comments "* ]]; then
@@ -1085,51 +1139,125 @@ exec "$fx/bin/gh" "\$@"
 EOF
 chmod +x "$fx/r7posts/gh"
 setup; : > "$fx/posted.jsonl"
-PATH="$fx/r7posts:$PATH" BATCH_REPORT_PART=700 run || fail "r7 c: $(tail -5 "$fx/err")"
+PATH="$fx/r7posts:$PATH" BATCH_REPORT_PART=900 run || fail "r8 c: $(tail -5 "$fx/err")"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
 n=$(wc -l < "$fx/posted.jsonl")
-(( n > 1 )) && jq -e -s --arg h "$head" --argjson n "$n" 'all(.[]; (.body | length) < 700)
-    and ([.[] | .body | capture("batch-landed " + $h + " part (?<k>[0-9]+)/(?<n>[0-9]+)") | "\(.k)/\(.n)"] == [range(1; $n + 1) | "\(.)/\($n)"])
+(( n > 1 )) && jq -e -s --arg h "$head" --arg c "$tip" --argjson n "$n" 'all(.[]; (.body | length) < 900)
+    and ([.[] | .body | capture("batch-landed " + $h + " " + $c + " [0-9a-f]{64} part (?<k>[0-9]+)/(?<n>[0-9]+) [0-9a-f]{64} -->") | "\(.k)/\(.n)"] == [range(1; $n + 1) | "\(.)/\($n)"])
     and ([.[] | .body | capture("batch-report (?<r>[0-9a-f]+)").r] | unique | length) == $n' "$fx/posted.jsonl" > /dev/null ||
-  fail "r7 c: parts: $(cat "$fx/posted.jsonl")"
+  fail "r8 c: parts: $(cat "$fx/posted.jsonl")"
 for f in statements/new.lean proofs/new.lean proofs/s2.lean proofs/orphan.lean statements/old.lean statements/bad.lean README.md; do
-  (( $(jq -r .body "$fx/posted.jsonl" | grep -cF "| \`$f\` |") == 1 )) || fail "r7 c: $f not listed once"
+  (( $(jq -r .body "$fx/posted.jsonl" | grep -cF "| \`$f\` |") == 1 )) || fail "r8 c: $f not listed once"
 done
-[[ -n $(tags notified) ]] || fail "r7 c: not closed after every part"
-# (18d) the run stops before its report is posted (here: every POST answered 502, nothing published): the record stays
-# open; the sweep posts the report from it (merged files, the rest with its reasons, "send again"), then closes it; a
-# second sweep posts nothing
+jq -c '. + {id: 1, user: {login: "github-actions[bot]"}}' "$fx/posted.jsonl" | jq -s . > "$fx/r8c.json"
+lib report_py posted "$fx/r8c.json" "$head" "$tip" 'github-actions[bot]' | grep -q '^complete ' || fail "r8 c: not confirmed"
+# (one part missing, or a manifest of n-1 parts: never complete)
+jq '.[1:]' "$fx/r8c.json" > "$fx/r8c2.json"
+! lib report_py posted "$fx/r8c2.json" "$head" "$tip" 'github-actions[bot]' | grep -q '^complete ' || fail "r8 c: a partial report confirmed"
+# (18d) the run stops before its report is posted (every POST answered 502): nothing confirms the landing; the sweep
+# derives the report from the landing (merged files, the rest, "send again"), posts it, and confirms it; a second sweep
+# posts nothing (confirmed in this clone), nor does a sweep in a fresh clone, which finds the manifest on GitHub
 mkdir -p "$fx/r7down"; cat > "$fx/r7down/gh" <<EOF
 #!/usr/bin/env bash
 if [[ " \$* " == *" -X POST "*"/comments "* ]]; then printf 'HTTP/2.0 502 Bad Gateway\r\n\r\n{}'; exit 1; fi
 exec "$fx/bin/gh" "\$@"
 EOF
 chmod +x "$fx/r7down/gh"
-setup; PATH="$fx/r7down:$fx/r7bin:$PATH" run || fail "r7 d: $(tail -5 "$fx/err")"
+setup; PATH="$fx/r7down:$fx/r7bin:$PATH" run || fail "r8 d: $(tail -5 "$fx/err")"
 tip=$(git --git-dir="$fx/origin.git" rev-parse main)
-[[ $(git --git-dir="$fx/origin.git" rev-parse "$tip^2") == "$head" && -n $(tags notify) && -z $(tags notified) && ! -e $fx/comment.json ]] ||
-  fail "r7 d: landed, reported or closed: $(tags notified) $(tail -3 "$fx/err")"
-sweep || fail "r7 d: sweep: $(tail -5 "$fx/err.sweep")"
-body=$(jq -r .body "$fx/comment.json" 2>/dev/null) || body="(none) $(tail -5 "$fx/err.sweep")"
-for want in "3 merged in $tip" '`proofs/s2.lean` | merged |' '`proofs/orphan.lean` | not merged | no statement' \
-            '`README.md` | not merged | not a submission' 'Files not merged can be sent again' 'Reported by the sweep' \
-            "<!-- batch-landed $head part 1/1 -->"; do
-  grep -qF -- "$want" <<< "$body" || fail "r7 d: the sweep's report lacks $want: $body"
+[[ $(git --git-dir="$fx/origin.git" rev-parse "$tip^2") == "$head" && ! -e $fx/comment.json ]] || fail "r8 d: landed or reported: $(tail -3 "$fx/err")"
+grep -q 'its report was not posted whole: the sweep posts it from its landing' "$fx/err" || fail "r8 d: not said: $(tail -3 "$fx/err")"
+gh8_reset; sweep8 || fail "r8 d: sweep: $(tail -5 "$fx/err.sweep")"
+body=$(jq -r 'select(.pr == "7") | .body' "$fx/gh.comments")
+for want in "3 merged in $tip" '`proofs/s2.lean` | merged |' '`proofs/orphan.lean` | not merged | not in this landing' \
+            '`README.md` | not merged |' 'Files not merged can be sent again' 'Reported by the sweep' "<!-- batch-landed $head $tip "; do
+  grep -qF -- "$want" <<< "$body" || fail "r8 d: the sweep's report lacks $want: $body $(tail -3 "$fx/err.sweep")"
 done
-[[ $(tags notified) == "refs/tags/batch-credit/notified/7/$head" ]] || fail "r7 d: the sweep did not close the record"
-rm -f "$fx/comment.json"; sweep; [[ ! -e $fx/comment.json ]] || fail "r7 d: the second sweep posted again"
-# (18e) backfill: a landed head of the window without a record (before r7) is reported once; one whose old report is
-# there (a bot comment "**Batch #7**: ... merged in <S>") is closed with nothing posted
-git --git-dir="$fx/origin.git" update-ref -d "refs/tags/batch-credit/notify/7/$head"
-git --git-dir="$fx/origin.git" update-ref -d "refs/tags/batch-credit/notified/7/$head"
-echo '[]' > "$fx/comments.json"; rm -f "$fx/comment.json"; sweep || fail "r7 e: $(tail -5 "$fx/err.sweep")"
-body=$(jq -r .body "$fx/comment.json" 2>/dev/null) || body="(none) $(tail -5 "$fx/err.sweep")"
-grep -qF "3 merged in $tip" <<< "$body" && grep -qF '`proofs/orphan.lean` | not merged | not in the landing' <<< "$body" &&
-  [[ $(tags notified) == "refs/tags/batch-credit/notified/7/$head" ]] || fail "r7 e: backfill: $body / $(tags notified)"
-git --git-dir="$fx/origin.git" update-ref -d "refs/tags/batch-credit/notified/7/$head"
-jq -n --arg b "**Batch #7**: 7 files, 3 merged in $tip, 4 not merged." '[{id: 5, user: {login: "github-actions[bot]"}, body: $b}]' > "$fx/comments.json"
-rm -f "$fx/comment.json"; sweep
-[[ ! -e $fx/comment.json && $(tags notified) == "refs/tags/batch-credit/notified/7/$head" ]] || fail "r7 e: an old report posted again"
-rm -f "$fx/comments.json"
+posted 7 "$head" "$tip" | grep -q '^complete ' || fail "r8 d: the sweep's report does not confirm the landing"
+c0=$(wc -l < "$fx/gh.comments"); sweep8; [[ $(wc -l < "$fx/gh.comments") == "$c0" ]] || fail "r8 d: the second sweep posted again"
+rm -rf "$fx/ws/.git/batch-notify"; : > "$fx/gh.calls"; sweep8
+[[ $(wc -l < "$fx/gh.comments") == "$c0" ]] && grep -q 'issues/7/comments?' "$fx/gh.calls" || fail "r8 d: a fresh sweep did not confirm it on GitHub"
+# (18e) never confirmed by anything but a whole manifest: an older report's words ("**Batch #7**: ... merged in <S>"),
+# the placeholder a run posts when it cannot read which files landed, a part alone, a marker whose body does not match:
+# the sweep posts the whole report
+setup; mk_landing 41 5 3
+gh8_reset
+{ jq -nc --arg b "**Batch #41**: 5 files, 3 merged in $LC, 2 not merged." '{body: $b}'
+  jq -nc --arg b "**Batch #41**: 5 files, merged in $LC, but which of them landed could not be read here yet." '{body: $b}'
+  jq -nc --arg b "x
+<!-- batch-report 00 -->
+<!-- batch-landed $LH $LC $(printf '%064d' 1) part 1/1 $(printf '%064d' 2) -->" '{body: $b}'
+} | jq -c '. + {id: 900, pr: "41", user: {login: "github-actions[bot]"}}' >> "$fx/gh.comments"
+sweep8 || fail "r8 e: $(tail -5 "$fx/err.sweep")"
+grep -q "the report of its landing in ${LC:0:12} posted by the sweep" "$fx/err.sweep" && posted 41 "$LH" "$LC" | grep -q '^complete ' ||
+  fail "r8 e: an older report, the placeholder or a forged part stood in: $(tail -5 "$fx/err.sweep")"
+jq -r 'select(.pr == "41" and .id != 900) | .body' "$fx/gh.comments" | grep -qF '**Batch #41**: 5 files, 3 merged in' || fail "r8 e: the report"
+# (18e2) unknown is deferred, never done: a landing whose files cannot be read here (a git read fails), or whose
+# derived files are not the ones its Unlanded: line names: nothing posted, not confirmed, said; read again later: posted
+setup; mk_landing 42 4 2; c42=$LC; h42=$LH
+mk_landing 43 4 2 "Unlanded: #43 $(printf '%040d' 0) 2 $(printf '%064d' 0)"   # (another head: not this landing's line)
+mk_landing 44 4 2 "Unlanded: #44 @HEAD@ 2 $(printf 'f%.0s' {1..64})"          # (its own head and count, a wrong hash)
+mkdir -p "$fx/r8mb"; printf '#!/usr/bin/env bash\n[[ " $* " == *" merge-base --is-ancestor "* ]] && exit 128\nexec "%s" "$@"\n' "$realgit" > "$fx/r8mb/git"; chmod +x "$fx/r8mb/git"
+gh8_reset; PATH="$fx/r8mb:$PATH" sweep8
+[[ ! -s $fx/gh.comments ]] && grep -q "#42: the landing ${c42:0:12} of head ${h42:0:12} cannot be read or checked here" "$fx/err.sweep" &&
+  [[ ! -s $fx/ws/.git/batch-notify/confirmed ]] || fail "r8 e2: a read error: $(tail -5 "$fx/err.sweep")"
+gh8_reset; sweep8
+[[ $(jq -r .pr "$fx/gh.comments" | sort -u | tr '\n' ' ') == "42 43 " ]] && grep -q "#44: the landing ${LC:0:12}" "$fx/err.sweep" ||
+  fail "r8 e2: a mismatched Unlanded: line: $(jq -r .pr "$fx/gh.comments" | sort -u) $(tail -5 "$fx/err.sweep")"
+# (#43's own line names another head: not its line, so it is a landing from before r8, reported from its head's diff)
+# (18e3) a landing from before r8 (no Unlanded: line) is reported only from BATCH_NOTIFY_SINCE on
+setup; mk_landing 45 3 1 -
+gh8_reset; BATCH_NOTIFY_SINCE=$(( $(date +%s) + 60 )) sweep8; [[ ! -s $fx/gh.comments ]] || fail "r8 e3: before BATCH_NOTIFY_SINCE"
+gh8_reset; BATCH_NOTIFY_SINCE=1 sweep8; posted 45 "$LH" "$LC" | grep -q '^complete ' || fail "r8 e3: $(tail -3 "$fx/err.sweep")"
+# (18i) a 200-file report in parts, its posting stopped after two parts: the parts go in order and stop at the first
+# that fails; the next sweep with another split (another manifest) posts its whole report, every file in it once, the
+# two old parts never counted; with the same split, only the missing parts are posted
+setup; mk_landing 46 200 120; c46=$LC; h46=$LH
+gh8_reset; R8_POST_FAIL=502 R8_POST_OK=2 BATCH_REPORT_PART=3000 sweep8
+(( $(wc -l < "$fx/gh.comments") == 2 )) && jq -s -e '[.[] | .body | capture("part (?<k>[0-9]+)/(?<n>[0-9]+) ").k] == ["1", "2"]' "$fx/gh.comments" > /dev/null &&
+  ! posted 46 "$h46" "$c46" | grep -q '^complete ' || fail "r8 i: the first two parts: $(jq -r .body "$fx/gh.comments" | grep batch-landed)"
+rm -f "$fx/gh.posts"; BATCH_REPORT_PART=5000 sweep8
+m=$(posted 46 "$h46" "$c46" | sed -n 's/^complete //p')
+[[ -n $m ]] || fail "r8 i: no whole manifest after the replay: $(tail -5 "$fx/err.sweep")"
+jq -r --arg m "$m" 'select(.body | contains(" " + $m + " part ")) | .body' "$fx/gh.comments" > "$fx/r8i.md"
+for (( i = 1; i <= 200; i++ )); do
+  p=proofs/P46_$(printf '%03d' "$i")_with_a_rather_long_name_for_a_report_line.lean
+  v="not merged"; (( i <= 120 )) && v=merged
+  (( $(grep -cF "| \`$p\` | $v |" "$fx/r8i.md") == 1 )) || fail "r8 i: $p not listed once as $v in manifest $m"
+done
+mk_landing 47 200 120; c47=$LC; h47=$LH   # (#46 is confirmed in this clone: not read again)
+rm -f "$fx/gh.posts"; R8_POST_FAIL=502 R8_POST_OK=2 BATCH_REPORT_PART=3000 sweep8; rm -f "$fx/gh.posts"
+: > "$fx/gh.calls"; BATCH_REPORT_PART=3000 sweep8
+m=$(posted 47 "$h47" "$c47" | sed -n 's/^complete //p'); np=$(posted 47 "$h47" "$c47" | awk -v m="$m" '$1 == "part" && $2 == m' | wc -l)
+(( np > 2 )) && [[ $(grep -c -- '-X POST repos/o/r/issues/47/comments' "$fx/gh.calls") == $(( np - 2 )) ]] ||
+  fail "r8 i: same split: $np parts, $(grep -c -- '-X POST repos/o/r/issues/47/comments' "$fx/gh.calls") posted again"
+# (18j) the sweep's budget. A rotating cursor: a pull request whose comments can never be read does not hold up the
+# others (one a sweep here); an HTTP 429 starts the shared cooldown and stops the sweep at once (no next pull request,
+# no credit child, the next sweep sends nothing); the call cap and the deadline are checked before every call
+setup; mk_landing 51 2 1; mk_landing 52 2 1; mk_landing 53 2 1
+gh8_reset; mkdir -p "$fx/ws/.git/batch-notify"; echo '0 0 0' > "$fx/ws/.git/batch-notify/cursor"
+order=""
+for s in 1 2 3 4 5; do
+  : > "$fx/gh.calls"; R8_COMMENTS_FAIL=51 BATCH_NOTIFY_MAX=1 sweep8
+  order+="$(sed -nE 's#^api repos/o/r/issues/([0-9]+)/comments\?.*#\1#p' "$fx/gh.calls" | sort -u | tr '\n' ' ')/"
+done
+[[ $order == "51 /52 /53 /51 /51 /" ]] || fail "r8 j: rotation: $order"
+setup; mk_landing 61 2 1; mk_landing 62 2 1
+gh8_reset; mkdir -p "$fx/ws/.git/batch-notify"; echo '0 0 0' > "$fx/ws/.git/batch-notify/cursor"
+R8_POST_FAIL=429 sweep8
+[[ $(grep -c -- '-X POST' "$fx/gh.calls") == 1 ]] && ! grep -q 'issues/62/' "$fx/gh.calls" && [[ -s $fx/ws/.git/batch-sweep-gh/cooldown ]] &&
+  grep -q 'the report sweep stops at #61' "$fx/err.sweep" || fail "r8 j: 429: $(cat "$fx/gh.calls") $(tail -3 "$fx/err.sweep")"
+git --git-dir="$fx/origin.git" update-ref -d refs/tags/batch-credit/paid/62   # (a credit child owed now)
+: > "$fx/gh.calls"; sweep8
+[[ ! -s $fx/gh.calls ]] && grep -q 'the credit of #62 and the rest wait for the next sweep' "$fx/err.sweep" ||
+  fail "r8 j: calls sent in the cooldown: $(cat "$fx/gh.calls") $(tail -3 "$fx/err.sweep")"
+rm -f "$fx/ws/.git/batch-sweep-gh/cooldown"; git --git-dir="$fx/origin.git" update-ref refs/tags/batch-credit/paid/62 "$LC"
+: > "$fx/gh.calls"; BATCH_NOTIFY_CALLS=1 sweep8
+[[ $(wc -l < "$fx/gh.calls") == 1 ]] && grep -q 'stops at #6' "$fx/err.sweep" || fail "r8 j: the call cap: $(cat "$fx/gh.calls")"
+: > "$fx/gh.calls"; BATCH_NOTIFY_SECONDS=1 sweep8
+[[ ! -s $fx/gh.calls ]] && grep -q 'the report sweep stops at' "$fx/err.sweep" || fail "r8 j: the deadline: $(cat "$fx/gh.calls")"
+: > "$fx/gh.calls"; BATCH_SWEEP_CALLS=3 BATCH_NOTIFY_CALLS=50 sweep8
+(( $(wc -l < "$fx/gh.calls") <= 3 )) || fail "r8 j: the sweep's cap: $(wc -l < "$fx/gh.calls") calls"
 # (18f) a push whose answer is lost (B4): the 10th attempt lands but GitHub's answer and the next read of main's tip are
 # lost, and GitHub shows the pull request merged; the 11th looks for its own push before the head (r6: head_still_checked
 # first, which took the merged pull request for a closed one: "changed while it was checked"). And the 20th, the last:
@@ -1150,7 +1278,8 @@ EOF
   setup; rc=0; PATH="$fx/r7lost:$fx/r7bin:$PATH" run || rc=$?
   tip=$(git --git-dir="$fx/origin.git" rev-parse main)
   (( rc == 0 )) && [[ $(git --git-dir="$fx/origin.git" rev-parse "$tip^2") == "$head" ]] && grep -qF "3 merged in $tip" <<< "$(jq -r .body "$fx/comment.json")" &&
-    [[ ! -e $fx/closed && -n $(tags notified) ]] || fail "r7 f ($at): rc $rc: $(jq -r .body "$fx/comment.json" | head -2) $(tail -3 "$fx/err")"
+    [[ ! -e $fx/closed ]] && jq -r .body "$fx/comment.json" | grep -qF "<!-- batch-landed $head $tip " ||
+    fail "r7 f ($at): rc $rc: $(jq -r .body "$fx/comment.json" | head -2) $(tail -3 "$fx/err")"
 done
 # (18g) the head's inventory cut short (B6): nothing checked, landed, recorded or reported
 mkdir -p "$fx/r7inv"; cat > "$fx/r7inv/git" <<EOF
@@ -1160,7 +1289,7 @@ exec "$realgit" "\$@"
 EOF
 chmod +x "$fx/r7inv/git"
 setup; main0=$(git --git-dir="$fx/origin.git" rev-parse main); rc=0; PATH="$fx/r7inv:$PATH" run || rc=$?
-(( rc != 0 )) && [[ $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" && ! -e $fx/comment.json && -z $(tags notify) ]] &&
+(( rc != 0 )) && [[ $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" && ! -e $fx/comment.json && -z $(notifyrefs) ]] &&
   grep -q "list of the pull request's files could not be read whole" "$fx/err" || fail "r7 g: rc $rc $(tail -3 "$fx/err")"
 # (18h) a resume with no landing record (B7): said where the owner sees it, not swallowed
 setup; rc=0; WS="$fx/ws" BC="$fx/bc" BATCH_DEFER=1 bash "$fx/repo/tools/batch_pr.sh" 7 > "$fx/out" 2> "$fx/err" || rc=$?

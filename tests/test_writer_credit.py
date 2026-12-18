@@ -103,7 +103,7 @@ class DurableCreditTest(unittest.TestCase):
             root = Path(temporary)
             with (patch.object(credit, 'claim', return_value=rows) as claim,
                   patch.object(credit, 'batch_inputs', return_value=matched) as batch,
-                  patch.object(credit, 'settle', side_effect=lambda root, row, inputs: row['pr'] == 9) as settle,
+                  patch.object(credit, 'settle', side_effect=lambda root, row, inputs, **_: row['pr'] == 9) as settle,
                   patch.object(credit, 'store', return_value='t') as store):
                 self.assertEqual(credit.process(root), (9, 1))
                 self.assertEqual(sorted(call.args[1]['pr'] for call in settle.call_args_list), [1, 2, 3, 4, 9])
@@ -1176,7 +1176,7 @@ class DurableCreditTest(unittest.TestCase):
                 patch.object(credit, 'store', side_effect=lambda q: '\n'.join(json.dumps(r) for r in rows)
                              if 'claim_credit' in q else 't') as store, \
                 patch.object(credit, 'batch_inputs', return_value={}), \
-                patch.object(credit, 'settle', side_effect=lambda root, row, inputs: row['id'] != 2) as settle, \
+                patch.object(credit, 'settle', side_effect=lambda root, row, inputs, **_: row['id'] != 2) as settle, \
                 patch.object(credit, 'prepare', side_effect=AssertionError('no bulk preparation')), \
                 contextlib.redirect_stderr(errors):
             self.assertEqual(credit.process(Path(temporary)), (3, 2))
@@ -1335,7 +1335,7 @@ class BulkAcknowledgementStoreTest(unittest.TestCase):
         with patch.dict(os.environ, OMA_CREDIT_BATCH='1'), TemporaryDirectory() as temporary, \
                 patch.object(credit, 'batch_inputs', side_effect=lambda numbers, exact, **_: {n: ({}, []) for n in numbers}), \
                 patch.object(credit, 'prepare', side_effect=prepared), patch.object(credit_batch, 'post', side_effect=post), \
-                patch.object(credit, 'settle', side_effect=lambda root, row, inputs: queue is False
+                patch.object(credit, 'settle', side_effect=lambda root, row, inputs, **_: queue is False
                              and row['pr'] not in (2, 7, 33)), \
                 contextlib.redirect_stderr(io.StringIO()):
             os.environ.pop('OMA_WRITER_CREDIT_CLAIM', None)
@@ -1749,7 +1749,7 @@ class CreditQueueStoreTest(unittest.TestCase):
             errors = io.StringIO()
             with TemporaryDirectory() as temporary, patch.dict(os.environ, PGUSER=role, PGPASSWORD=password), \
                     patch.object(credit, 'batch_inputs', side_effect=lambda numbers, exact, **_: {n: ({}, []) for n in numbers}), \
-                    patch.object(credit, 'settle', side_effect=lambda root, row, inputs: row['pr'] % 2 == 0), \
+                    patch.object(credit, 'settle', side_effect=lambda root, row, inputs, **_: row['pr'] % 2 == 0), \
                     patch.object(credit, 'prepare', side_effect=AssertionError('no bulk preparation')), \
                     contextlib.redirect_stderr(errors):
                 self.assertEqual(credit.process(Path(temporary)), (32, 16), revoked)
@@ -1766,7 +1766,7 @@ class CreditQueueStoreTest(unittest.TestCase):
         self.credits(1, 40)
         with TemporaryDirectory() as temporary, \
                 patch.object(credit, 'batch_inputs', side_effect=lambda numbers, exact, **_: {n: ({}, []) for n in numbers}), \
-                patch.object(credit, 'settle', side_effect=lambda root, row, inputs: row['pr'] % 2 == 0), \
+                patch.object(credit, 'settle', side_effect=lambda root, row, inputs, **_: row['pr'] % 2 == 0), \
                 patch.object(credit, 'queue_ready', create=True, side_effect=AssertionError('the queue is not asked')):
             self.assertEqual(credit.process(Path(temporary)), (32, 16))
             self.assertFalse((Path(temporary) / credit.UNRESOLVED_FILE).exists())
@@ -1826,6 +1826,85 @@ class ThrottledReadsTest(unittest.TestCase):
             run.reset_mock()
             credit.merged_sources(rows, inputs, deadline=time.monotonic() + 0.5)
             run.assert_not_called()
+
+
+class ThrottlingEverywhereTest(unittest.TestCase):
+    """r8 (Codex/Neon): every credit path under GitHub's throttling. The merged files' query answered HTTP 429 (or 403,
+    RATE_LIMITED, too few points) is "throttled", not "no answer": no row of the pass goes to credit.sh's REST reads; the
+    per-row path (bulk off) runs within an absolute deadline too, and a throttled read sends it no REST fallback."""
+
+    def rows(self, numbers):
+        return [dict(pr=n, head=f'{n:040x}', merge=f'{n + 1000:040x}', id=n, place=n) for n in numbers]
+
+    def test_a_429_on_the_merged_files_query_is_throttled(self):
+        rows = self.rows([41, 42])
+        inputs = {str(n).encode(): ({'merge_commit_sha': rows[i]['merge']}, [{'filename': f'proofs/P{n}.lean', 'status': 'added'}])
+                  for i, n in enumerate((41, 42))}
+        for stderr, stdout in ((b'gh: HTTP 429: too many requests', b''), (b'HTTP 403: secondary rate limit', b''),
+                               (b'', json.dumps(dict(errors=[dict(type='RATE_LIMITED')])).encode()),
+                               (b'', json.dumps(dict(data=dict(rateLimit=dict(remaining=5), repository={}))).encode())):
+            with patch.dict(os.environ, REPO='o/r'), patch.object(credit, 'run_capped') as run:
+                run.return_value = SimpleNamespace(returncode=1 if stderr else 0, stdout=stdout, stderr=stderr)
+                report = {}
+                self.assertEqual(credit.merged_sources(rows, inputs, report=report), {})
+                self.assertEqual(report, {'throttled': True}, stderr or stdout)
+            with TemporaryDirectory() as tmp:
+                pass_ = credit.Pass(Path(tmp), rows, 'token', time.monotonic() + credit.SEND_SECONDS)
+                with patch.object(credit, 'batch_inputs', return_value=dict(inputs)), \
+                        patch.object(credit, 'merged_sources', side_effect=lambda group, found, deadline=None, report=None:
+                                     report.update(throttled=True) or {}):
+                    pass_.read_inputs()
+                self.assertTrue(pass_.throttled)
+                self.assertEqual(pass_.used[0], credit.REST_PER_PASS)
+                # (both rows would read their merged file from GitHub: none is prepared this pass)
+                self.assertEqual(pass_.order(), [])
+        # (a failure that is not GitHub's throttling, a 502 or a timeout: "no answer", as before: credit.sh reads it)
+        with patch.dict(os.environ, REPO='o/r'), patch.object(credit, 'run_capped') as run:
+            for effect in (SimpleNamespace(returncode=1, stdout=b'', stderr=b'HTTP 502: Bad Gateway'),
+                           subprocess.TimeoutExpired('gh', 15)):
+                run.side_effect = [effect]
+                report = {}
+                self.assertEqual(credit.merged_sources(rows, inputs, report=report), {})
+                self.assertEqual(report, {})
+
+    def test_the_per_row_path_has_an_absolute_deadline(self):
+        rows = self.rows([51, 52, 53])
+        seen = []
+
+        def settle(root, row, inputs, deadline=None):
+            seen.append((row['pr'], deadline))
+            return True
+        with TemporaryDirectory() as tmp, patch.object(credit, 'bulk_on', return_value=False), \
+                patch.object(credit, 'claim', return_value=rows), patch.object(credit, 'store', return_value='t'), \
+                patch.object(credit, 'settle', side_effect=settle):
+            began = time.monotonic()
+            # (inputs throttled: only the row with inputs is settled; no REST fallback for the others)
+            with patch.object(credit, 'batch_inputs', side_effect=lambda numbers, exact, deadline=None, report=None:
+                              (report.update(throttled=True), {b'51': ({}, [])})[1]) as read:
+                self.assertEqual(credit.process(Path(tmp)), (3, 1))
+            self.assertEqual([pr for pr, _ in seen], [51])
+            self.assertLessEqual(read.call_args.kwargs['deadline'], began + 2 * credit.GRAPHQL_SECONDS + 1)
+            self.assertLessEqual(seen[0][1], began + credit.SEND_SECONDS + 1)
+            # (not throttled: the bounded REST fallback as before, every row within the same deadline)
+            seen.clear()
+            with patch.object(credit, 'batch_inputs', return_value={}):
+                self.assertEqual(credit.process(Path(tmp)), (3, 3))
+            self.assertEqual(sorted(pr for pr, _ in seen), [51, 52, 53])
+            self.assertEqual(len({deadline for _, deadline in seen}), 1)
+
+    def test_settle_ends_by_the_deadline(self):
+        row = self.rows([61])[0]
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'base/tools').mkdir(parents=True)
+            (root / 'base/tools/credit.sh').write_text('echo "$CREDIT_DEADLINE" > "$OUT"; echo \'{"ok":true}\'\n')
+            with patch.object(credit.subprocess, 'run', wraps=subprocess.run) as run, \
+                    patch.dict(os.environ, OUT=str(root / 'deadline')):
+                self.assertFalse(credit.settle(root, row, None, deadline=time.monotonic() + 0.5))
+                run.assert_not_called()
+                credit.settle(root, row, None, deadline=time.monotonic() + 20)
+                self.assertLessEqual(run.call_args.kwargs['timeout'], 20)
+                self.assertLessEqual(int((root / 'deadline').read_text()), time.time() + 21)
 
 
 if __name__ == '__main__':

@@ -1516,8 +1516,11 @@ land_files_of() {
 # an older landing in its place). S itself is checked by the caller (land_files_of).
 SEAL_CHAIN_MAX=256
 seal_landings_of() {
-  local g=$1 ref=$2 h=$3 seal s t c k m ok ct cp ca cc cs
+  local g=$1 ref=$2 h=$3 seal s t c k m ok ct cp ca cc cs seals
   local -a ps
+  # (r8: a history that cannot be read is "unreadable", never "no seal": before, the log's failure was swallowed)
+  seals=$(git -C "$g" log --first-parent --format='%H%x09%P%x09%ae%x09%ce%x09%s' -E \
+            --grep='^\[seal\] [0-9]+ pull requests landed in [0-9a-f]{40}$' "$ref" 2>/dev/null) || { echo unreadable; return 0; }
   while read -r seal; do
     s=$(git -C "$g" log -1 --format=%s "$seal" 2>/dev/null) || { echo unreadable; continue; }
     s=${s##* }
@@ -1537,249 +1540,408 @@ seal_landings_of() {
       c=${ps[0]}
     done
     if (( ok == 2 )); then echo unreadable; elif (( ok == 1 )); then echo "$s"; fi
-  done < <(git -C "$g" log --first-parent --format='%H%x09%P%x09%ae%x09%ce%x09%s' -E \
-             --grep='^\[seal\] [0-9]+ pull requests landed in [0-9a-f]{40}$' "$ref" 2>/dev/null |
-           awk -F'\t' -v h="$h" -v e="$LAND_BOT_EMAIL" '$3 == e && $4 == e &&
+  done < <(awk -F'\t' -v h="$h" -v e="$LAND_BOT_EMAIL" '$3 == e && $4 == e &&
              $5 ~ /^\[seal\] [0-9]+ pull requests landed in [0-9a-f]+$/ {
-               n = split($2, p, " "); for (k = 2; k <= n; k++) if (p[k] == h) { print $1; next } }')
+               n = split($2, p, " "); for (k = 2; k <= n; k++) if (p[k] == h) { print $1; next } }' <<< "$seals")
   return 0
 }
-# --- r7: the landing report, always posted ---------------------------------------------------------------------------
+# --- r8: the landing report, owed by the landing itself ----------------------------------------------------------------
 # A [batch] pull request whose accepted subset landed is sealed as merged (its head on main), and its author must be told
 # which files landed and that the rest may be sent again (the maintainer's policy, 18 Dec). The run that lands it posts
-# that report, but the report comes last (after the credit, the markers, the store's settle): a crash, a cancel or a
-# timeout before it, a landing the publisher made after the run stopped waiting (BATCH_LANE_WAIT, or an offer whose
-# reply was lost), or a read that failed after the landing left it unsaid. So, BEFORE any push or offer of a head, its
-# durable record is written: refs/tags/batch-credit/notify/<PR>/<head> (as the credit markers: a tag on an empty commit
-# of its own; the message holds the head's full file list, each file's verdict, reason and status, and the subset
-# planned to land). The report says "landed" in its markers (<!-- batch-landed <head> part <k>/<n> -->), and once every
-# part is confirmed, refs/tags/batch-credit/notified/<PR>/<head> closes the record. The sweep (notify_sweep) replays
-# every record whose head is on main and that is not closed, BATCH_NOTIFY_GRACE (3 h) after its landing, until every
-# part of its report is confirmed; it also backfills landed heads of its window that have no record (pre-r7 landings,
-# BATCH_NOTIFY_BACKFILL a sweep). GitHub calls stay bounded: one tag push per record, BATCH_NOTIFY_MAX records a sweep,
-# each one comments read and its missing parts posted, one push closing the sweep's records.
-NOTIFY_PREFIX=refs/tags/batch-credit/notify
-NOTIFIED_PREFIX=refs/tags/batch-credit/notified
+# that report, but the report comes last: a crash, a cancel or a timeout before it, a landing the publisher made after
+# the run stopped waiting, or a read that failed after the landing can leave it unsaid.
+# r8: the record of that obligation is the landing itself, so it exists the moment the landing does, with no extra ref,
+# push or round trip (r7's notify/notified tags, pushed before every landing, are gone). The [batch] commit (batch_pr.sh
+# batch_commit) carries "Unlanded: #<PR> <head> <count> <sha256>": the head's files NOT in this landing, counted and
+# hashed (report_py digest); through the publisher, its [land] commit S copies that line from the row's message
+# (tools/writer_publish.py land_message). The sweep (notify_sweep) reads the obligations from main's recent first-parent
+# history (bot [batch] commits, bot [land] commits' Unlanded: lines; a bounded window and depth), derives each one's
+# files locally (the head's diff, the landing's files; checked against the count and hash) and confirms it by the
+# report's receipts on the pull request: every part of one manifest, each part's body hashing to its marker. Anything it
+# cannot read or check is deferred to the next sweep, never counted as reported.
+# report_py <command> ...: the report's deterministic pieces (python3 -I):
+#   digest                                   stdin NUL-terminated paths -> "<count> <sha256 of the sorted set>"
+#   parts <md> <dir> <limit> <head> <landing> the report in parts of at most <limit> characters, a long line split (never
+#                                            cut); <dir>/part.<k>, <dir>/manifest ("<M>" then "<k> <sha256 of part k>"
+#                                            lines; M binds head, landing, n and every part's hash); prints n
+#   posted <comments> <head> <landing> <bot> the bot's parts of that landing's reports: "part <M> <n> <k> <hash>" for each
+#                                            part whose body hashes to its marker; "complete <M>" for a manifest whose
+#                                            n parts are all there and hash to M
+#   report <pr> <landing> <head> <head.z> <landed.z> <count|-> <hash|->  the sweep's report (exit 3: the derived files
+#                                            are not the ones the landing's Unlanded: line names)
+report_py() { python3 -I -c "$REPORT_PY" "$@"; }
+read -r -d '' REPORT_PY <<'PY' || :
+import hashlib, json, os, re, sys
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+def manifest_of(head, landing, hashes):
+    return sha(f'{head} {landing} {len(hashes)}\n'.encode() + ''.join(f'{h}\n' for h in hashes).encode())
+
+def cell(text):
+    text = text.replace('\r', ' ').replace('\n', ' ').replace('\\', '\\\\').replace('|', '\\|').replace('`', "'")
+    return text.replace('@', '&#64;').replace('<', '&lt;').replace('>', '&gt;')
+
+command, args = sys.argv[1], sys.argv[2:]
+if command == 'digest':
+    paths = sorted({p for p in sys.stdin.buffer.read().split(b'\0') if p})
+    print(len(paths), sha(b''.join(p + b'\0' for p in paths)))
+elif command == 'parts':
+    src, out, limit, head, landing = args
+    lines = open(src, encoding='utf-8', errors='replace').read().rstrip('\n').split('\n')
+    budget = max(400, int(limit) - 800)   # (room for the part line and the markers)
+    width = budget - 200
+    parts, cur, size, header = [], [], 0, None
+    for i, line in enumerate(lines):
+        if line.startswith('|---') and i and lines[i - 1].startswith('| '):
+            header = [lines[i - 1], line]
+        # (r8: a line longer than a part is split into pieces, never cut: nothing of the report is lost)
+        for piece in [line[j:j + width] for j in range(0, len(line), width)] or ['']:
+            if cur and size + len(piece) + 1 > budget:
+                parts.append(cur)
+                cur = ['(continued)', ''] + header if header and piece.startswith('| ') else []
+                size = sum(len(x) + 1 for x in cur)
+            cur.append(piece)
+            size += len(piece) + 1
+    parts.append(cur)
+    os.makedirs(out, exist_ok=True)
+    hashes = []
+    for k, part in enumerate(parts, 1):
+        data = ('\n'.join(part) + '\n').encode('utf-8')
+        with open(os.path.join(out, f'part.{k}'), 'wb') as f:
+            f.write(data)
+        hashes.append(sha(data))
+    with open(os.path.join(out, 'manifest'), 'w') as f:
+        f.write(manifest_of(head, landing, hashes) + '\n' + ''.join(f'{k} {h}\n' for k, h in enumerate(hashes, 1)))
+    print(len(parts))
+elif command == 'posted':
+    src, head, landing, bot = args
+    comments = json.load(open(src, encoding='utf-8'))
+    marker = re.compile(r'\n<!-- batch-landed ' + re.escape(head) + ' ' + re.escape(landing)
+                        + r' ([0-9a-f]{64}) part ([1-9][0-9]{0,3})/([1-9][0-9]{0,3}) ([0-9a-f]{64}) -->\s*\Z')
+    found = {}
+    for c in comments if isinstance(comments, list) else []:
+        if not isinstance(c, dict) or (c.get('user') or {}).get('login') != bot or not isinstance(c.get('body'), str):
+            continue
+        body = c['body'].replace('\r\n', '\n')
+        m = marker.search(body)
+        if not m:
+            continue
+        mf, k, n, h = m[1], int(m[2]), int(m[3]), m[4]
+        text = body[:m.start()]
+        cut = text.rfind('\n<!-- batch-report ')
+        if cut < 0 or k > n:
+            continue
+        text = text[:cut]
+        line = f'\n_Part {k} of {n}._\n'
+        if n > 1:
+            if not text.endswith(line):
+                continue
+            text = text[:-len(line)]
+        if sha(text.encode('utf-8')) != h:
+            continue   # (a body that is not the part its marker names: never counted)
+        found.setdefault((mf, n), {})[k] = h
+    for (mf, n), got in sorted(found.items()):
+        for k, h in sorted(got.items()):
+            print('part', mf, n, k, h)
+        if sorted(got) == list(range(1, n + 1)) and manifest_of(head, landing, [got[k] for k in range(1, n + 1)]) == mf:
+            print('complete', mf)
+elif command == 'report':
+    pr, landing, head, head_z, landed_z, count, digest = args
+    files = sorted({p for p in open(head_z, 'rb').read().split(b'\0') if p})
+    landed = {p for p in open(landed_z, 'rb').read().split(b'\0') if p}
+    unlanded = [p for p in files if p not in landed]
+    if count != '-' and (str(len(unlanded)) != count or sha(b''.join(p + b'\0' for p in unlanded)) != digest):
+        sys.exit(3)
+    rows = files + sorted(landed - set(files))
+    merged = sum(1 for p in rows if p in landed)
+    out = [f'**Batch #{pr}**: {len(rows)} files, {merged} merged in {landing}, {len(rows) - merged} not merged.', '',
+           '| File | Verdict | Reason |', '|---|---|---|']
+    for p in rows:
+        name = cell(p.decode('utf-8', 'replace'))
+        if p in landed:
+            out.append(f'| `{name}` | merged |  |')
+        else:
+            out.append(f'| `{name}` | not merged | not in this landing (its reason is in the check report of the batch) |')
+    if merged < len(rows):
+        out += ['', 'Files not merged can be sent again, in a new batch or on their own.']
+    out += ['', f'_Reported by the sweep for head {head[:12]}: the run that landed it did not post this report whole._']
+    print('\n'.join(out))
+else:
+    sys.exit(2)
+PY
 # report_receipt: a fresh receipt for one posted part (hex; python, else /dev/urandom)
 report_receipt() {
   python3 -I -c 'import uuid; print(uuid.uuid4().hex)' 2>/dev/null ||
     od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n' | grep -E '^[0-9a-f]{32}$'
 }
-# report_parts <report.md> <dir>: the report cut into parts of at most BATCH_REPORT_PART (60,000) characters, under
-# GitHub's 65,536 for a comment, at line boundaries (a longer line is cut); a part that continues the file table repeats
-# its header. Writes <dir>/part.<k>, prints how many.
-report_parts() {
-  python3 -I - "$1" "$2" "${BATCH_REPORT_PART:-60000}" <<'PY'
-import os, sys
-src, out, limit = sys.argv[1], sys.argv[2], int(sys.argv[3])
-lines = open(src, encoding='utf-8', errors='replace').read().rstrip('\n').split('\n')
-budget = max(400, limit - 600)   # (room for the part line and the markers)
-parts, cur, size, header = [], [], 0, None
-for i, line in enumerate(lines):
-    if line.startswith('|---') and i and lines[i - 1].startswith('| '):
-        header = [lines[i - 1], line]
-    line = line[:budget - 200]
-    if cur and size + len(line) + 1 > budget:
-        parts.append(cur)
-        cur = ['(continued)', ''] + header if header and line.startswith('| ') else []
-        size = sum(len(x) + 1 for x in cur)
-    cur.append(line)
-    size += len(line) + 1
-parts.append(cur)
-os.makedirs(out, exist_ok=True)
-for k, part in enumerate(parts, 1):
-    with open(os.path.join(out, f'part.{k}'), 'w', encoding='utf-8') as f:
-        f.write('\n'.join(part) + '\n')
-print(len(parts))
-PY
-}
-# report_comments <repo> <pr> <out>: every comment of the pull request (one paginated read, flattened); 1 unreadable
+# report_comments <repo> <pr> <out> [<since, ISO 8601>]: the pull request's comments (updated since <since>), page by
+# page: at most BATCH_COMMENT_PAGES (5) pages of 100, never an open-ended --paginate (r8). 1 when a page cannot be read,
+# or there are more pages than that (not read whole: what is on the pull request is unknown).
 report_comments() {
-  local raw
-  raw=$(timeout 60 gh api --paginate "repos/$1/issues/$2/comments?per_page=100" 2>/dev/null) || return 1
-  jq -s 'map(if type == "array" then .[] else empty end)' <<< "$raw" > "$3" 2>/dev/null || return 1
+  local repo=$1 pr=$2 out=$3 since=${4:-} p max=${BATCH_COMMENT_PAGES:-5} page n
+  [[ $max =~ ^[1-9][0-9]?$ ]] || max=5
+  : > "$out.pages" || return 1
+  for (( p = 1; p <= max; p++ )); do
+    page=$(timeout 60 gh api "repos/$repo/issues/$pr/comments?per_page=100&page=$p${since:+&since=$since}" 2>/dev/null) || break
+    n=$(jq 'if type == "array" then length else error("not a list") end' <<< "$page" 2>/dev/null) || break
+    printf '%s\n' "$page" >> "$out.pages" || break
+    if (( n < 100 )); then
+      jq -s 'add // []' "$out.pages" > "$out" 2>/dev/null; n=$?; rm -f "$out.pages"; return "$n"
+    fi
+  done
+  rm -f "$out.pages"; return 1
 }
-# post_part <repo> <pr> <comment json> <receipt> <work dir>: 0 once GitHub holds the comment: its answer, or (a 5xx, a
-# timeout, an answer lost) the bot's comment carrying the receipt, found by reading the comments. r7: not found, it is
-# posted again (4 tries), never given up after one; unreadable, it is not (a duplicate is worse than a warning).
+# post_part <repo> <pr> <comment json> <receipt> <work dir> <since>: 0 once GitHub holds the comment: its answer, or (a
+# 5xx, a timeout, an answer lost) the bot's comment carrying the receipt, found by reading the comments updated since
+# <since>. Not found, it is posted again (4 tries); unreadable, it is not (a duplicate is worse than a warning).
 post_part() {
-  local repo=$1 pr=$2 f=$3 r=$4 d=$5 t id
+  local repo=$1 pr=$2 f=$3 r=$4 d=$5 since=$6 t id
   for t in 1 2 3 4; do
     timeout 60 gh api --include -X POST "repos/$repo/issues/$pr/comments" --input "$f" > "$d/response" 2>/dev/null && return 0
     # Only an explicit refusal is safe to retry at once. Match gh's status line, never text in the body.
     if [[ $(head -n 1 "$d/response" 2>/dev/null) =~ ^HTTP/[0-9.]+[[:space:]]+(400|401|403|404|413|422|429)([[:space:]]|$) ]]; then
       if (( t == 4 )); then echo "::warning::#$pr report refused after $t attempts" >&2; return 1; fi
+      gh_budget_blocked && return 1   # (r8: throttled: the sweep stops, no more calls)
       sleep $(( 10 * t )); continue
     fi
-    if ! report_comments "$repo" "$pr" "$d/comments.json"; then
+    if ! report_comments "$repo" "$pr" "$d/comments.json" "$since"; then
       echo "::warning::#$pr report delivery uncertain ($r). Check comments before resending." >&2; return 1
     fi
     id=$(jq -r --arg m "<!-- batch-report $r -->" --arg b "${BATCH_BOT_LOGIN:-github-actions[bot]}" \
       '[.[] | select(.user.login == $b and ((.body // "") | gsub("\r\n"; "\n") | contains($m))) | .id][0] // empty' "$d/comments.json" 2>/dev/null)
     if [[ $id =~ ^[0-9]+$ ]]; then echo "$(date -u +%H:%M:%S) #$pr: found comment $id after a failed POST" >&2; return 0; fi
+    gh_budget_blocked && return 1
     (( t < 4 )) && sleep $(( 10 * t ))
   done
-  echo "::warning::#$pr report delivery uncertain ($r): not found after $t attempts; the sweep posts it from its record" >&2
+  echo "::warning::#$pr report delivery uncertain ($r): not found after $t attempts; the sweep posts it from its landing" >&2
   return 1
 }
-# post_report <repo> <pr> <report.md> <work dir> [<landed head>]: the report, part by part (report_parts), each with its
-# own receipt; with a landed head, each part also carries <!-- batch-landed <head> part <k>/<n> --> (notify_sweep
-# reads them), and SKIP_PARTS (" 1 3 ") names parts already on the pull request. 0 when every part is confirmed.
+# post_report <repo> <pr> <report.md> <work dir> [<landed head> <landing> [<posted>]]: the report, part by part
+# (report_py parts), each with its own receipt (<!-- batch-report <receipt> -->); for a landing, each part also carries
+# <!-- batch-landed <head> <landing> <M> part <k>/<n> <hash> --> (the part manifest: notify_sweep confirms a landing's
+# report by it). <posted> (report_py posted) names the parts already on the pull request: a part is skipped only when
+# that manifest, n, k and hash are all there. r8: parts go in order and the first that fails stops the report (the
+# rest wait for the sweep, never posted out of order). 0 when every part is confirmed.
 post_report() {
-  local repo=$1 pr=$2 md=$3 d=$4 head=${5:-} n k r ok=0 line mark
-  rm -rf "$d/parts"; n=$(report_parts "$md" "$d/parts") && [[ $n =~ ^[1-9][0-9]*$ ]] ||
-    { echo "::warning::#$pr: the report could not be prepared; the sweep posts it from its record" >&2; return 1; }
+  local repo=$1 pr=$2 md=$3 d=$4 head=${5:-} landing=${6:-} posted=${7:-} n k r line mark m hk since
+  since=$(date -u -d "@$(( $(date +%s) - 600 ))" +%Y-%m-%dT%H:%M:%SZ)
+  rm -rf "$d/parts"
+  n=$(report_py parts "$md" "$d/parts" "${BATCH_REPORT_PART:-60000}" "${head:--}" "${landing:--}") && [[ $n =~ ^[1-9][0-9]*$ ]] ||
+    { echo "::warning::#$pr: the report could not be prepared; the sweep posts it from its landing" >&2; return 1; }
+  m=$(head -n 1 "$d/parts/manifest")
   for (( k = 1; k <= n; k++ )); do
-    [[ " ${SKIP_PARTS:-} " != *" $k "* ]] || continue
-    r=$(report_receipt) || { echo "::warning::#$pr: the report could not be identified" >&2; ok=1; continue; }
+    hk=$(awk -v k="$k" '$1 == k { print $2 }' "$d/parts/manifest")
+    if [[ -n $head && -n $posted ]] && grep -qxF "part $m $n $k $hk" "$posted"; then continue; fi
+    r=$(report_receipt) || { echo "::warning::#$pr: the report could not be identified" >&2; return 1; }
     line=""; (( n == 1 )) || line=$'\n'"_Part $k of $n._"$'\n'
-    mark=""; [[ -z $head ]] || mark=$'\n'"<!-- batch-landed $head part $k/$n -->"
+    mark=""; [[ -z $head ]] || mark=$'\n'"<!-- batch-landed $head $landing $m part $k/$n $hk -->"
     jq -n --rawfile b "$d/parts/part.$k" --arg p "$line" --arg id "$r" --arg m "$mark" \
       '{body: ($b + $p + "\n<!-- batch-report " + $id + " -->" + $m)}' > "$d/comment.json" ||
-      { echo "::warning::#$pr: the report could not be prepared" >&2; ok=1; continue; }
-    post_part "$repo" "$pr" "$d/comment.json" "$r" "$d" || ok=1
+      { echo "::warning::#$pr: the report could not be prepared" >&2; return 1; }
+    post_part "$repo" "$pr" "$d/comment.json" "$r" "$d" "$since" || return 1
   done
-  return "$ok"
-}
-# notify_sweep <markers> (r7, the credit sweep, --sweep; <markers> its ls-remote of refs/tags/batch-credit/*): the report
-# of every landed head whose record is not closed, posted until each part is confirmed, then the record closed. A record
-# whose head is not on main (not landed, or not yet) waits, read locally only. Backfill: a head of the window that
-# landed (a [batch] commit's second parent, or a head a bot seal names, "Sealed: #<PR> <head>") and has no record is
-# treated as one whose record lists its head's diff, BATCH_NOTIFY_BACKFILL (10) a sweep; a report from before r7 (a bot
-# comment "**Batch #<PR>**: ... merged in <landing>") closes it with nothing posted. BATCH_NOTIFY_GRACE (3 h) after the
-# landing first: the run that landed it posts the report itself. At most BATCH_NOTIFY_MAX (20) heads a sweep, each one
-# comments read and its missing parts posted; one push closes the sweep's records.
-notify_sweep() {
-  local markers=$1 max=${BATCH_NOTIFY_MAX:-20} grace=${BATCH_NOTIFY_GRACE:-10800} back=${BATCH_NOTIFY_BACKFILL:-10}
-  local now recs closed open cand pr h src out nl c t d parts n legacy took=0 backs=0 closing="" ref w
-  local -a todo=() specs=()
-  [[ $max =~ ^[0-9]{1,3}$ ]] || max=20; [[ $grace =~ ^[0-9]{1,6}$ ]] || grace=10800; [[ $back =~ ^[0-9]{1,3}$ ]] || back=10
-  now=$(date +%s)
-  recs=$(sed -nE "s#^[0-9a-f]{40}[[:space:]]+$NOTIFY_PREFIX/([1-9][0-9]*)/([0-9a-f]{40})\$#\\1 \\2#p" <<< "$markers" | sort -u)
-  closed=$(sed -nE "s#^[0-9a-f]{40}[[:space:]]+$NOTIFIED_PREFIX/([1-9][0-9]*)/([0-9a-f]{40})\$#\\1 \\2#p" <<< "$markers" | sort -u)
-  open=$(comm -23 <(printf '%s\n' "$recs" | sed '/^$/d') <(printf '%s\n' "$closed" | sed '/^$/d'))
-  # (backfill: the window's landed heads, [batch] commits and bot seals, without a record or a closed one)
-  cand=$( { git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%P %s' refs/batch/main |
-              sed -nE 's/^[0-9a-f]{40} ([0-9a-f]{40}) \[batch\] [0-9]+ files from @[^ ]+ \(#([1-9][0-9]*)\)$/\2 \1/p'
-            git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%x01%P %ae %ce%n%B' -E \
-                --grep='^\[seal\] [0-9]+ pull requests landed in [0-9a-f]{40}$' refs/batch/main |
-              awk -v e="$LAND_BOT_EMAIL" 'substr($0, 1, 1) == "\001" { delete ps; ok = 0; n = split(substr($0, 2), f, " ")
-                  if (f[n - 1] == e && f[n] == e) { ok = 1; for (k = 2; k <= n - 2; k++) ps[f[k]] = 1 }; next }
-                ok && $1 == "Sealed:" && NF == 3 && $2 ~ /^#[1-9][0-9]*$/ && ($3 in ps) { print substr($2, 2), $3 }'
-          } 2>/dev/null | sort -u | comm -23 - <(printf '%s\n%s\n' "$recs" "$closed" | sed '/^$/d' | sort -u))
-  while read -r pr h src; do
-    [[ $pr =~ ^[1-9][0-9]*$ && $h =~ ^[0-9a-f]{40}$ ]] || continue
-    (( ${#todo[@]} < max )) || break
-    if [[ $src == back ]]; then (( backs < back )) || continue; fi
-    nl=0; out=$(notify_landing "$WS" refs/batch/main "$pr" "$h") || nl=$?
-    case $nl in
-      1) continue ;;   # (not landed: waits, nothing read from GitHub)
-      2) echo "$(date -u +%H:%M:%S) #$pr: the landing of ${h:0:12} cannot be read here: its report waits for the next sweep" >&2; continue ;;
-      3) [[ $src == rec ]] && closing+="$pr $h"$'\n'; continue ;;   # (on main another way: no lane report owed)
-    esac
-    c=$(head -1 <<< "$out"); t=$(git -C "$WS" log -1 --format=%ct "$c" 2>/dev/null) || continue
-    (( t + grace <= now )) || continue
-    [[ $src == back ]] && backs=$(( backs + 1 ))
-    todo+=("$pr $h $src $c")
-  done < <(sed -n '/./s/$/ rec/p' <<< "$open"; sed -n '/./s/$/ back/p' <<< "$cand")
-  (( ${#todo[@]} )) || { [[ -z $closing ]] || notify_tags "$WS" "$NOTIFIED_PREFIX" "$closing" || true; return 0; }
-  # (the records themselves: one fetch for all of them; unreadable, theirs wait for the next sweep)
-  for d in "${todo[@]}"; do read -r pr h src c <<< "$d"; [[ $src == rec ]] && specs+=("+$NOTIFY_PREFIX/$pr/$h:refs/batch/notify/$pr/$h"); done
-  if (( ${#specs[@]} )) && ! timeout 120 git -C "$WS" fetch -q --no-tags origin "${specs[@]}" 2>/dev/null; then
-    echo "$(date -u +%H:%M:%S) the report records could not be fetched: their reports wait for the next sweep" >&2; specs=()
-  fi
-  for d in "${todo[@]}"; do
-    read -r pr h src c <<< "$d"
-    (( $(date +%s) < ${SWEEP_DEADLINE:-9999999999} )) || break
-    ref=""; [[ $src == rec ]] && { ref=refs/batch/notify/$pr/$h; git -C "$WS" rev-parse -q --verify "$ref^{commit}" > /dev/null || continue; }
-    w="$BC.notify.$pr"; rm -rf "$w"; mkdir -p "$w" || continue
-    report_comments "$REPO" "$pr" "$w/comments.json" || { echo "$(date -u +%H:%M:%S) #$pr: its comments could not be read: its report waits for the next sweep" >&2; continue; }
-    parts=$(landed_parts "$w/comments.json" "$h")
-    legacy=$(jq --arg c "$c" --arg p "**Batch #$pr**" --arg b "${BATCH_BOT_LOGIN:-github-actions[bot]}" \
-      '[.[] | select(.user.login == $b and ((.body // "") | startswith($p)) and ((.body // "") | contains("merged in " + $c)))] | length' "$w/comments.json" 2>/dev/null)
-    if landed_complete "$parts" || [[ ${legacy:-0} != 0 ]]; then closing+="$pr $h"$'\n'; continue; fi
-    notify_report "$pr" "$h" "$c" "$ref" "$(tail -n +2 <<< "$(notify_landing "$WS" refs/batch/main "$pr" "$h")")" > "$w/report.md" || continue
-    n=$(report_parts "$w/report.md" "$w/pre") || continue
-    if SKIP_PARTS=" $(awk -v n="$n" '$1 == n { print $2 }' <<< "$parts" | tr '\n' ' ')" post_report "$REPO" "$pr" "$w/report.md" "$w" "$h"; then
-      echo "$(date -u +%H:%M:%S) #$pr: the report of its landing in ${c:0:12} posted by the sweep" >&2
-      closing+="$pr $h"$'\n'; took=$(( took + 1 ))
-    fi
-  done
-  [[ -z $closing ]] || notify_tags "$WS" "$NOTIFIED_PREFIX" "$closing" || true
   return 0
 }
-# notify_report <pr> <head> <landing> <record ref or ""> <landed paths>: the report a record owes, in markdown: every file
-# of the head (the record's, else the head's diff against the landing's first parent) with "merged" or "not merged"
-# and, for one not merged, its reason from the record; then that the rest may be sent again.
-notify_report() {
-  local pr=$1 h=$2 c=$3 ref=$4 landed=$5 list mb
-  if [[ -n $ref ]]; then
-    list=$(git -C "$WS" log -1 --format=%B "$ref" | sed -n 's/^File: //p') || return 1
+# gh_budget_install <dir> (r8, the sweep): from here on every gh of this process and its children (the credit children,
+# credit.sh, python's `gh api graphql`: PATH) goes through one counter. A call is refused at once (exit 1, "rate limit"
+# in its message) when GH_BUDGET_CAP calls were made, when GH_BUDGET_UNTIL (epoch) is less than 2 s away, or while the
+# shared cooldown runs: an answer HTTP 403 or 429 (or "rate limit") starts it for GH_BUDGET_COOLDOWN (300) seconds.
+# Each call is cut at the deadline. A gh that is an exported function (a runner's token wrapper, tools/merger_loop.sh)
+# is kept behind the counter: it becomes gh_unbudgeted, and gh the counter. gh_budget_blocked: 0 when no call may go now.
+gh_budget_install() {
+  local d=$1 real
+  [[ ${GH_BUDGET_DIR:-} != "$d" ]] || { echo 0 > "$d/calls"; return; }
+  mkdir -p "$d/bin" && echo 0 > "$d/calls" || return 1
+  if declare -F gh > /dev/null; then
+    eval "gh_unbudgeted() $(declare -f gh | sed 1d)" && export -f gh_unbudgeted || return 1
+    gh() { "$GH_BUDGET_DIR/bin/gh" "$@"; }; export -f gh
+    real=gh_unbudgeted
   else
-    mb=$(git -C "$WS" merge-base "$c^1" "$h") || return 1
-    list=$(git -C "$WS" diff --name-status --no-renames "$mb" "$h" | awk -F'\t' 'NF >= 2 { print "\t" $1 "\t" $2 "\t" }') || return 1
+    real=$(type -P gh) || return 1
   fi
-  printf '%s\n' "$landed" > "$BC.notify.landed"
-  printf '%s\n' "$list" | awk -F'\t' -v pr="$pr" -v h="${h:0:12}" -v c="$c" -v lf="$BC.notify.landed" '
-    BEGIN { while ((getline l < lf) > 0) if (l != "") { landed[l] = 1; nl++ } }
-    function cell(s) { gsub(/[\r\n]/, " ", s); gsub(/\\/, "\\\\", s); gsub(/\|/, "\\|", s); gsub(/`/, "'"'"'", s); gsub(/@/, "\\&#64;", s); gsub(/</, "\\&lt;", s); gsub(/>/, "\\&gt;", s); return s }
-    NF >= 3 && $3 != "" { n++; p[n] = $3; v[n] = $1; r[n] = $4; seen[$3] = 1 }
-    END {
-      for (q in landed) if (!(q in seen)) { n++; p[n] = q; v[n] = "planned"; r[n] = "" }
-      m = 0; for (k = 1; k <= n; k++) if (p[k] in landed) m++
-      printf "**Batch #%s**: %d files, %d merged in %s, %d not merged.\n\n", pr, n, m, c, n - m
-      printf "| File | Verdict | Reason |\n|---|---|---|\n"
-      for (k = 1; k <= n; k++) {
-        if (p[k] in landed) { verdict = "merged"; why = "" }
-        else { verdict = "not merged"; why = (v[k] == "planned" || v[k] == "accepted" || r[k] == "") ? "not in the landing" : r[k] }
-        printf "| `%s` | %s | %s |\n", cell(p[k]), verdict, cell(substr(why, 1, 300))
+  cat > "$d/bin/gh" <<'SH' || return 1
+#!/usr/bin/env bash
+# the sweep's GitHub budget (tools/batch_lib.sh gh_budget_install)
+d=${GH_BUDGET_DIR:?}; real=${GH_BUDGET_REAL:?}
+exec 9>> "$d/lock" && flock -x 9 || exit 1
+now=$(date +%s); n=$(cat "$d/calls" 2>/dev/null); cool=$(cat "$d/cooldown" 2>/dev/null)
+[[ $n =~ ^[0-9]+$ ]] || n=0; [[ $cool =~ ^[0-9]+$ ]] || cool=0
+cap=${GH_BUDGET_CAP:-400}; until=${GH_BUDGET_UNTIL:-9999999999}
+# (a refusal says "rate limit": a caller that tells throttling apart (tools/credit_retries.py) sends no fallback for it)
+if (( now < cool )); then echo "gh (sweep budget): not sent: GitHub's rate limit, the cooldown runs until $cool" >&2; exit 1; fi
+if (( n >= cap )); then echo "gh (sweep budget): not sent: its $cap GitHub calls are spent (rate limit of the sweep)" >&2; exit 1; fi
+if (( now + 2 > until )); then echo "gh (sweep budget): not sent: its deadline (rate limit of the sweep)" >&2; exit 1; fi
+echo $(( n + 1 )) > "$d/calls"; exec 9>&-
+t=$(( until - now )); c=${GH_BUDGET_CALL_SECONDS:-120}; (( t <= c )) || t=$c
+o=$(mktemp) && e=$(mktemp) || exit 1
+PATH=${PATH//"$d/bin:"/}   # (the gh behind the counter never finds the counter again)
+if [[ $real == gh_unbudgeted ]]; then rc=0; timeout -k 2 "$t" bash -c 'gh_unbudgeted "$@"' _ "$@" > "$o" 2> "$e" || rc=$?
+else rc=0; timeout -k 2 "$t" "$real" "$@" > "$o" 2> "$e" || rc=$?; fi
+cat "$o"; cat "$e" >&2
+if (( rc )) && ! grep -q '^gh (sweep budget): not sent' "$e" &&
+   { grep -qiE 'HTTP (403|429)|rate limit' "$e" || head -n 1 "$o" | grep -qE '^HTTP/[0-9.]+ (403|429)'; }; then
+  echo $(( $(date +%s) + ${GH_BUDGET_COOLDOWN:-300} )) > "$d/cooldown"
+fi
+rm -f "$o" "$e"; exit "$rc"
+SH
+  chmod +x "$d/bin/gh" || return 1
+  export GH_BUDGET_DIR=$d GH_BUDGET_REAL=$real PATH="$d/bin:$PATH"
+}
+gh_budget_calls() { local n; n=$(cat "${GH_BUDGET_DIR:-/nonexistent}/calls" 2>/dev/null); [[ $n =~ ^[0-9]+$ ]] || n=0; echo "$n"; }
+gh_budget_blocked() {
+  [[ -n ${GH_BUDGET_DIR:-} ]] || return 1
+  local now cool; now=$(date +%s); cool=$(cat "$GH_BUDGET_DIR/cooldown" 2>/dev/null); [[ $cool =~ ^[0-9]+$ ]] || cool=0
+  (( $(gh_budget_calls) >= ${GH_BUDGET_CAP:-400} || now + 2 > ${GH_BUDGET_UNTIL:-9999999999} || now < cool ))
+}
+# landing_obligations (r8): stdin `git log --first-parent --format='%x01%H %P%x09%ae%x09%ce%x09%ct%n%B'` of main;
+# stdout one "<time> <landing> <pr> <head> <count|-> <sha256|->" line per report a landing owes: a two-parent [batch]
+# commit (its subject the lane's, as the credit sweep reads it; its head the second parent; its Unlanded: line for that
+# pull request and head, else "- -": landed before r8); a bot [land] commit's Unlanded: lines; and, for a [batch]-lane pull request of a [land] commit (a "File: ... @<author>
+# pr#<PR>" line) without one, the head a bot seal of the window names for it as a parent ("- -"). Nothing else: no PR
+# lane, no [site] row, no other Sealed: line.
+landing_obligations() {
+  awk -v e="$LAND_BOT_EMAIL" '
+    function flush(   n) {
+      if (kind == "batch") print ct, c, pr, head, (cnt == "" ? "-" : cnt), (dig == "" ? "-" : dig)
+      if (kind == "land") for (n in bpr) if (!(n in have) && sealed[c " " n] != "") print ct, c, n, sealed[c " " n], "-", "-"
+      kind = ""; cnt = ""; dig = ""; split("", bpr); split("", have); split("", sp)
+    }
+    function hex(s, l) { return length(s) == l && s ~ /^[0-9a-f]+$/ }
+    substr($0, 1, 1) == "\001" {
+      flush(); split(substr($0, 2), f, "\t"); np = split(f[1], ps, " "); c = ps[1]; ct = f[4]
+      bot = (f[2] == e && f[3] == e && ct ~ /^[0-9]+$/); subject = 1; next
+    }
+    subject {
+      subject = 0
+      if (np == 3 && ct ~ /^[0-9]+$/ && $0 ~ /^\[batch\] [0-9]+ files? from @[^ ]+ \(#[1-9][0-9]*\)$/) {
+        kind = "batch"; pr = $NF; gsub(/[^0-9]/, "", pr); head = ps[3]
+      } else if (!bot) {
+        next
+      } else if (np == 2 && $0 ~ /^\[land\] [0-9]+ files \(/) {
+        kind = "land"
+      } else if (np >= 3 && $0 ~ /^\[seal\] [0-9]+ pull requests landed in [0-9a-f]+$/ && hex($NF, 40)) {
+        kind = "seal"; s = $NF; for (k = 3; k <= np; k++) sp[ps[k]] = 1
       }
-      if (m < n) printf "\nFiles not merged can be sent again, in a new batch or on their own.\n"
-      printf "\n_Reported by the sweep for head %s: the run that landed it did not finish its own report._\n", h
-    }'
+      next
+    }
+    kind == "batch" && $1 == "Unlanded:" && NF == 5 && $2 == "#" pr && $3 == head && $4 ~ /^[0-9]+$/ && hex($5, 64) { cnt = $4; dig = $5 }
+    kind == "seal" && $1 == "Sealed:" && NF == 3 && $2 ~ /^#[1-9][0-9]*$/ && ($3 in sp) { sealed[s " " substr($2, 2)] = $3 }
+    kind == "land" && $1 == "Unlanded:" && NF == 5 && $2 ~ /^#[1-9][0-9]*$/ && hex($3, 40) && $4 ~ /^[0-9]+$/ && hex($5, 64) {
+      n = substr($2, 2); if (!(n in have)) print ct, c, n, $3, $4, $5; have[n] = 1
+    }
+    kind == "land" && $1 == "File:" && NF == 6 && $5 ~ /^@[^ ]+$/ && $6 ~ /^pr#[1-9][0-9]*$/ { bpr[substr($6, 4)] = 1 }
+    END { flush() }'
 }
-# landed_parts <comments json> <head>: the parts of a landed report already on the pull request, as "<n> <k>" lines
-# (the bot's comments only); complete when some <n> has every part 1..<n>
-landed_parts() {
-  jq -r --arg h "$2" --arg b "${BATCH_BOT_LOGIN:-github-actions[bot]}" '.[] | select(.user.login == $b) | (.body // "")
-    | [scan("<!-- batch-landed " + $h + " part ([0-9]+)/([0-9]+) -->")][] | "\(.[1]) \(.[0])"' "$1" 2>/dev/null | sort -u
+# notify_report <pr> <head> <landing> <count|-> <sha256|-> <out.md> (r8): the report the landing owes, derived here
+# (local reads only, GIT_NO_LAZY_FETCH): every file of the head (its diff against its merge base with the landing's
+# first parent) as merged or not, the landing's files read from the landing (a [batch] commit's diff, a [land] commit's
+# File: lines for the pull request). 0 written; 2 anything unreadable, the head not on main, or files that are not the
+# ones the Unlanded: line names (the sweep defers it, never counts it reported).
+notify_report() {
+  local pr=$1 h=$2 c=$3 cnt=$4 dig=$5 out=$6 s lf mb
+  local -x GIT_NO_LAZY_FETCH=1
+  git -C "$WS" merge-base --is-ancestor "$h" refs/batch/main 2>/dev/null || return 2
+  s=$(git -C "$WS" log -1 --format=%s "$c" 2>/dev/null) || return 2
+  if [[ $s == "[batch] "* ]]; then
+    git -C "$WS" diff --name-only --no-renames -z "$c^1" "$c" > "$out.landed" 2>/dev/null || return 2
+  else
+    lf=$(land_files_of "$WS" "$c" "$pr") && [[ -n $lf ]] || return 2
+    cut -f2 <<< "$lf" | tr '\n' '\0' > "$out.landed" || return 2
+  fi
+  mb=$(git -C "$WS" merge-base "$c^1" "$h" 2>/dev/null) || return 2
+  git -C "$WS" diff --name-only --no-renames -z "$mb" "$h" > "$out.head" 2>/dev/null || return 2
+  report_py report "$pr" "$c" "$h" "$out.head" "$out.landed" "$cnt" "$dig" > "$out" || return 2
 }
-landed_complete() {  # landed_complete <"n k" lines>: 0 when some n has all its parts
-  awk 'NF == 2 && $1 ~ /^[1-9][0-9]*$/ { if (!(($1 SUBSEP $2) in s)) { s[$1 SUBSEP $2] = 1; c[$1]++ } } END { for (n in c) if (c[n] >= n + 0) exit 0; exit 1 }' <<< "$1"
-}
-# notify_tags <git dir> <ref prefix> <"pr head [message file]" lines>: pushes one tag per line (an empty commit each, as
-# the credit markers; its message the file's, else "batch report closed") in ONE push; a tag that already exists
-# counts as written (a record is written once per head: the same head's files, and its landing read from main). 0 when
-# every one is on origin.
-notify_tags() {
-  local g=$1 pre=$2 pr h msg empty mk out
-  local -a specs=() auth=()
-  empty=$(git -C "$g" hash-object -t tree -w /dev/null) || return 1
-  while read -r pr h msg; do
-    [[ $pr =~ ^[1-9][0-9]*$ && $h =~ ^[0-9a-f]{40}$ ]] || continue
-    if [[ -n $msg ]]; then mk=$(git -C "$g" -c user.name=batch -c user.email=batch@localhost commit-tree "$empty" -F "$msg") || return 1
-    else mk=$(git -C "$g" -c user.name=batch -c user.email=batch@localhost commit-tree "$empty" -m "batch report closed: #$pr $h") || return 1; fi
-    specs+=("$mk:$pre/$pr/$h")
-  done <<< "$3"
-  (( ${#specs[@]} )) || return 0
-  [[ -n ${GH_TOKEN:-} ]] && auth=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)")
-  out=$(timeout 60 git -C "$g" "${auth[@]}" push --porcelain origin "${specs[@]}" 2>&1) && return 0
-  # (each refused only because it exists: written before)
-  ! grep -E '^!' <<< "$out" | grep -vq 'already exists' && grep -qE '^!' <<< "$out" && return 0
-  echo "$(date -u +%H:%M:%S) could not write $pre tags: $(printf '%s' "$out" | tail -2 | tr '\n' ' ' | cut -c1-200)" >&2
-  return 1
+# notify_sweep (r8, the credit sweep, --sweep): the reports main's recent landings owe (landing_obligations, in the last
+# BATCH_NOTIFY_HOURS (72) and BATCH_NOTIFY_DEPTH (2000) first-parent commits; one landed before r8 (no Unlanded: line)
+# only from BATCH_NOTIFY_SINCE (epoch) on), each BATCH_NOTIFY_GRACE (3 h) after its landing (the run that landed it
+# posts it first). Each one: its report derived locally (notify_report; unreadable: deferred), the pull request's
+# comments since the landing read (report_comments, a few pages at most), confirmed when one manifest is there whole;
+# otherwise its missing parts posted in order. Confirmed ones are kept in this clone (no GitHub call for them again in
+# this job). Bounded: at most BATCH_NOTIFY_MAX (20) a sweep, BATCH_NOTIFY_CALLS (60) gh calls and BATCH_NOTIFY_SECONDS
+# (900) within the sweep's budget (gh_budget_install); a refused or throttled call stops the sweep (no next pull
+# request). A rotating cursor (the last one handled, in this clone; a random start without it): one that always fails
+# never holds up the others.
+notify_sweep() {
+  local hours=${BATCH_NOTIFY_HOURS:-72} depth=${BATCH_NOTIFY_DEPTH:-2000} grace=${BATCH_NOTIFY_GRACE:-10800}
+  local max=${BATCH_NOTIFY_MAX:-20} since0=${BATCH_NOTIFY_SINCE:-0} calls=${BATCH_NOTIFY_CALLS:-60} secs=${BATCH_NOTIFY_SECONDS:-900}
+  local st now log obs line ct c pr h cnt dig w cursor rc took=0 i start
+  local -a list=()
+  [[ $hours =~ ^[1-9][0-9]{0,3}$ ]] || hours=72; [[ $depth =~ ^[1-9][0-9]{0,5}$ ]] || depth=2000
+  [[ $grace =~ ^[0-9]{1,6}$ ]] || grace=10800; [[ $max =~ ^[1-9][0-9]{0,2}$ ]] || max=20
+  [[ $since0 =~ ^[0-9]{1,12}$ ]] || since0=0; [[ $calls =~ ^[1-9][0-9]{0,3}$ ]] || calls=60; [[ $secs =~ ^[1-9][0-9]{0,4}$ ]] || secs=900
+  st=$(git -C "$WS" rev-parse --absolute-git-dir 2>/dev/null) && st+=/batch-notify && mkdir -p "$st" || return 0
+  now=$(date +%s)
+  log=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" log --first-parent -n "$depth" --since="$hours hours ago" \
+          --format='%x01%H %P%x09%ae%x09%ce%x09%ct%n%B' refs/batch/main 2>/dev/null) ||
+    { echo "::warning::the landings of main could not be read: the reports they owe wait for the next sweep" >&2; return 0; }
+  obs=$(landing_obligations <<< "$log" | awk -v now="$now" -v g="$grace" -v s0="$since0" '$1 + g <= now && ($5 != "-" || $1 >= s0)' |
+        sort -u -k1,1n -k2,2 -k3,3n)
+  [[ ! -s $st/confirmed ]] || obs=$(awk 'NR == FNR { ok[$0] = 1; next } !(($3 " " $4 " " $2) in ok)' "$st/confirmed" - <<< "$obs")
+  mapfile -t list < <(sed '/^$/d' <<< "$obs")
+  (( ${#list[@]} )) || return 0
+  # (the rotating cursor: the first after the last one handled, in (time, landing, pr) order; wrapping)
+  start=$(( RANDOM % ${#list[@]} ))
+  if [[ -s $st/cursor ]] && read -r ct c pr < "$st/cursor" && [[ $ct =~ ^[0-9]+$ && $pr =~ ^[0-9]+$ ]]; then
+    start=0
+    for i in "${!list[@]}"; do
+      read -r line w h _ <<< "${list[$i]}"
+      if (( line > ct )) || { (( line == ct )) && [[ $w > $c || ( $w == "$c" && $h -gt $pr ) ]]; }; then start=$i; break; fi
+    done
+  fi
+  list=("${list[@]:start}" "${list[@]:0:start}")
+  # (its share of the sweep's budget: never more than the sweep's own cap and deadline)
+  local cap0=${GH_BUDGET_CAP:-400} until0=${GH_BUDGET_UNTIL:-9999999999}
+  local -x GH_BUDGET_CAP=$(( $(gh_budget_calls) + calls )) GH_BUDGET_UNTIL=$(( now + secs ))
+  (( GH_BUDGET_CAP <= cap0 )) || GH_BUDGET_CAP=$cap0
+  (( GH_BUDGET_UNTIL <= until0 )) || GH_BUDGET_UNTIL=$until0
+  for line in "${list[@]:0:max}"; do
+    read -r ct c pr h cnt dig <<< "$line"
+    if gh_budget_blocked; then
+      echo "$(date -u +%H:%M:%S) the report sweep stops at #$pr (its GitHub budget is spent, or GitHub throttles it): the rest wait for the next sweep" >&2; break
+    fi
+    w="$BC.notify.$pr.${c:0:12}"; rm -rf "$w"; mkdir -p "$w" || break
+    rc=0; notify_report "$pr" "$h" "$c" "$cnt" "$dig" "$w/report.md" || rc=$?
+    if (( rc )); then
+      echo "::warning::#$pr: the landing ${c:0:12} of head ${h:0:12} cannot be read or checked here: the report it owes waits for the next sweep" >&2
+      echo "$ct $c $pr" > "$st/cursor"; continue
+    fi
+    if ! report_comments "$REPO" "$pr" "$w/comments.json" "$(date -u -d "@$(( ct - 600 ))" +%Y-%m-%dT%H:%M:%SZ)"; then
+      gh_budget_blocked && { echo "$(date -u +%H:%M:%S) the report sweep stops at #$pr (GitHub throttles it): the rest wait" >&2; break; }
+      echo "$(date -u +%H:%M:%S) #$pr: its comments could not be read whole: the report of ${c:0:12} waits for the next sweep" >&2
+      echo "$ct $c $pr" > "$st/cursor"; continue
+    fi
+    if ! report_py posted "$w/comments.json" "$h" "$c" "${BATCH_BOT_LOGIN:-github-actions[bot]}" > "$w/posted"; then
+      echo "$(date -u +%H:%M:%S) #$pr: its comments could not be read: the report of ${c:0:12} waits for the next sweep" >&2
+      echo "$ct $c $pr" > "$st/cursor"; continue
+    fi
+    if grep -q '^complete ' "$w/posted"; then
+      echo "$pr $h $c" >> "$st/confirmed"
+    elif post_report "$REPO" "$pr" "$w/report.md" "$w" "$h" "$c" "$w/posted"; then
+      echo "$(date -u +%H:%M:%S) #$pr: the report of its landing in ${c:0:12} posted by the sweep" >&2
+      echo "$pr $h $c" >> "$st/confirmed"; took=$(( took + 1 ))
+    else
+      gh_budget_blocked && { echo "$(date -u +%H:%M:%S) the report sweep stops at #$pr (GitHub throttles it): its report and the rest wait" >&2; break; }
+      echo "$(date -u +%H:%M:%S) #$pr: the report of ${c:0:12} was not posted whole: the next sweep posts the rest" >&2
+    fi
+    echo "$ct $c $pr" > "$st/cursor"
+  done
+  return 0
 }
 # notify_landing <git dir> <ref> <pr> <head>: the landing of <head> on <ref> and the files it landed for <pr>: prints
 # "<commit>" then "<path>" lines. Status 1: <head> did not land (not on <ref>); 2: it did, but its landing (a [batch]
-# commit with the head as second parent, or the [land] commit S its seal names, seal_landings_of) cannot be read here
-# (the next sweep); 3: it is on <ref> by another way (no lane landing: nothing owed).
+# commit with the head as second parent, or the [land] commit S its seal names, seal_landings_of) cannot be read here,
+# or a read failed (r8: never swallowed); 3: it is on <ref> by another way (no lane landing).
 notify_landing() {
-  local g=$1 ref=$2 pr=$3 h=$4 c lf lr=0
+  local g=$1 ref=$2 pr=$3 h=$4 c lf lr=0 log
   git -C "$g" rev-parse -q --verify "$h^{commit}" > /dev/null 2>&1 && git -C "$g" merge-base --is-ancestor "$h" "$ref" 2>/dev/null || return 1
-  c=$(git -C "$g" log --first-parent --format='%H %P %s' "$ref" 2>/dev/null |
-      awk -v h="$h" -v pr="(#$pr)" '$3 == h && $4 == "[batch]" && $NF == pr {print $1; exit}')
+  log=$(git -C "$g" log --first-parent --format='%H %P %s' "$ref" 2>/dev/null) || return 2
+  c=$(awk -v h="$h" -v pr="(#$pr)" '$3 == h && $4 == "[batch]" && $NF == pr {print $1; exit}' <<< "$log")
   if [[ -n $c ]]; then
-    printf '%s\n' "$c"; git -C "$g" diff --name-only --no-renames "$c^1" "$c" || return 2; return 0
+    lf=$(git -C "$g" diff --name-only --no-renames "$c^1" "$c" 2>/dev/null) || return 2
+    printf '%s\n' "$c"; [[ -z $lf ]] || printf '%s\n' "$lf"; return 0
   fi
   while read -r c; do
     [[ $c == unreadable ]] && return 2

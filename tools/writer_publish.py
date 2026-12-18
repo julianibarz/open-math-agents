@@ -1582,6 +1582,10 @@ BOT = ('-c', 'user.name=github-actions[bot]', '-c', 'user.email=41898282+github-
 BATCH_SUBJECT = re.compile(r'\[batch\] ([1-9][0-9]*) files? from @\S+ \(#([1-9][0-9]*)\)')
 BATCH_AUTHOR = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?')   # (tools/writer_admission.py landing_fields)
 RECEIPT_LINE = re.compile(r'Receipt: ([0-9]+) (\S+) \S+( [0-9a-f]{64})?')
+# r8 (tools/batch_pr.sh batch_commit): a [batch] row's "Unlanded: #<PR> <head> <count> <sha256>" line names the report its
+# landing owes (the head's files not in it); S carries it for each [batch] row whose line names that row's own pull
+# request and head (tools/batch_lib.sh notify_sweep reads it there); any other such line is dropped, never copied.
+UNLANDED_LINE = re.compile(r'Unlanded: #([1-9][0-9]*) ([0-9a-f]{40}) [0-9]{1,6} [0-9a-f]{64}')
 SUBMITTED_LINE = re.compile(r'Submitted-by: [^\n]{1,300}')
 # The land audit (tools/land_audit.py): a [site] file the checking server's accept lands with no stock check is named on
 # its landing's "Land-audit: leanfast <path> <env commit>" line (tools/site_batch.sh message(), kept per file by
@@ -1851,9 +1855,10 @@ def land_message(rows, audit=None):
     (the lanes' sweeps find their receipts' landing by it), else "(rows <first>..<last>)"; one "File: <row id> <path>
     <blob> <@author or -> <pr#N | site#<receipt>>" line per file (a [batch] row's author, "-" for a PR row: the lanes
     read only "@" lines as theirs); the rows' Receipt: lines, then Land-audit: lines (a PR row's from audit, {(pr,
-    head): env}, as the chain names it), then the sorted unique Submitted-by: lines."""
+    head): env}, as the chain names it), then the sorted unique Submitted-by: lines, then (r8) each [batch] row's own
+    Unlanded: line (UNLANDED_LINE)."""
     audit = audit or {}
-    trailers, receipts, audited, submitted = [], [], [], set()
+    trailers, receipts, audited, submitted, unlanded = [], [], [], set(), []
     for row in rows:
         lane = row.get('lane', 'pr')
         lines = (row.get('landing') or {}).get('message', '').splitlines() if lane != 'pr' else []
@@ -1878,13 +1883,16 @@ def land_message(rows, audit=None):
                 audited.append(line)
             elif line.startswith('Submitted-by: '):
                 submitted.add(line)
+            elif lane == 'batch' and (m := UNLANDED_LINE.fullmatch(line)) and m[1] == str(row['ref_key']) \
+                    and m[2] == row['head'] and line not in unlanded:
+                unlanded.append(line)
     claims = list(dict.fromkeys(row['landing']['claim'] for row in rows if row.get('lane') == 'site'))
     if claims:
         named = f'claim {claims[0]}' if len(claims) == 1 else 'claims ' + ' '.join(claims)
     else:
         named = f"rows {min(row['id'] for row in rows)}..{max(row['id'] for row in rows)}"
     return (f'[land] {len(trailers)} files ({named})\n\n'
-            + ''.join(f'{line}\n' for line in trailers + receipts + audited + sorted(submitted)))
+            + ''.join(f'{line}\n' for line in trailers + receipts + audited + sorted(submitted) + unlanded))
 
 
 def land_heads(rows):
@@ -2717,13 +2725,16 @@ class SolePublisher:
             self._recover(plan)
 
     def _recover(self, plan):
+        # (r8: a landing reconciled here is NOT counted in landing_stats: the plan comes from the store (current_plan,
+        # 028's attempt row), which keeps no "landing" (038 checks plan.landing in stage() and stores only the 028
+        # columns), so which landing and seals it pushed cannot be recovered from it. adopt_confirmed, which has this
+        # process's own plan, counts it.)
         repo, root = self.repo, self.root
         self.inflight = plan
         self.tips = None
         tips = remote_tips(repo, require_owner=False)
         if reconcile(repo, plan, tips, True):  # (deep: the sole publisher's window)
             self.owner = tips[OWNER]
-            self.count_landing(plan)   # (r7: a staged landing found pushed (a lost reply, a previous process) counts)
             self.settled(plan)
             return
         if tips[OWNER] in (plan['owner_before'], plan['owner_after']):
@@ -2731,7 +2742,6 @@ class SolePublisher:
                 raise RuntimeError('publisher lost ownership')
             self.owner = fence(repo, tips)
             if reconcile(repo, plan, remote_tips(repo), True):
-                self.count_landing(plan)
                 self.settled(plan)
                 return
         elif self.owner not in (None, tips[OWNER], plan['owner_before']):
@@ -3603,7 +3613,8 @@ class SolePublisher:
 
     def count_landing(self, plan):
         """r6: a pushed plan that was a landing (use) counts one landing and its seals. r7: also one only recovered as
-        landed (a lost confirmation reply, or a staged attempt reconciled by _recover)."""
+        landed after a lost confirmation reply (adopt_confirmed). r8: not one _recover reconciles (no landing in the
+        store's plan)."""
         if not isinstance(plan, dict) or not isinstance(plan.get('landing'), dict):
             return
         stats = self.landing_stats
