@@ -87,6 +87,7 @@ Summary:
 | Dec 18 | shadow gate only tested the store; publisher made sole writer with an untested git path | PR lane ~0-25/h for hours | head-to-head trial; git-path shadow (rule 8) |
 | Dec 18 | secret swap, password rotation, merger cancel and step 4 done in one window | no merger 07:54-08:56Z | one change per window; test the string by hand; hand over, never cancel |
 | Dec 18 | our posts depended on one laptop's browser | 6 h of silence while the other side switched things on alone | second reader/poster path; written rollback rules the other side can apply |
+| Dec 2-18 | leanfast memory leak from stopped checks diagnosed Dec 2, fix rounds dropped at the Dec 3 pause; later ship flow no longer counted memory restarts | 14 memory exits in 7 h on LtS's new checking host (Dec 18) | owner per open issue that survives a pause; long soak counting idle restarts ([postmortem](leanfast-checker/postmortem-hz1-memory-restarts.md)) |
 | Dec 18 | acted on "028 missing" from another agent's message | almost re-applied a migration (it was in a separate project) | verify against the system (rule 9) |
 
 ## Top lessons (imperative)

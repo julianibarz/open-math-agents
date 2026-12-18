@@ -63,7 +63,7 @@ Reference points:
 | [perf/merger.md](perf/merger.md) | you touch `merger_loop.sh` / `verdict_one.sh` / `git_merge.sh`: model, fixes, regressions, why it caps out |
 | [perf/lanes.md](perf/lanes.md) | you touch the batch-pr loop or the site lanes: yield caps, land mode, outages |
 | [perf/architecture-10x.md](perf/architecture-10x.md) | you work on the 10x path, as an index: [roadmap-phases](perf/architecture-10x/roadmap-phases.md), [batching](perf/architecture-10x/batching.md), [switch-on Dec 18](perf/architecture-10x/switch-on-dec18.md) |
-| [perf/leanfast-checker.md](perf/leanfast-checker.md) | you work on checking speed: index of [benchmarking](perf/leanfast-checker/benchmarking.md), [findings](perf/leanfast-checker/findings.md), [memory and reliability](perf/leanfast-checker/memory-reliability.md), [releases](perf/leanfast-checker/releases.md), [LtS integration](perf/leanfast-checker/lts-integration.md) |
+| [perf/leanfast-checker.md](perf/leanfast-checker.md) | you work on checking speed: index of [benchmarking](perf/leanfast-checker/benchmarking.md), [findings](perf/leanfast-checker/findings.md), [memory and reliability](perf/leanfast-checker/memory-reliability.md), [releases](perf/leanfast-checker/releases.md), [LtS integration](perf/leanfast-checker/lts-integration.md), [hz1 memory-restart postmortem](perf/leanfast-checker/postmortem-hz1-memory-restarts.md) |
 | [perf/history-dec05-10.md](perf/history-dec05-10.md) | you want the early timeline, Dec 5-10 |
 | [perf/history-dec08-18.md](perf/history-dec08-18.md) | you need to judge whether an hour is normal: hourly numbers, each with its cause |
 | [perf/commit-index.md](perf/commit-index.md) | you want the commit behind a behaviour, or to check whether an idea was already tried and reverted |

@@ -17,6 +17,7 @@ Read the sub-files for detail:
 | [leanfast-checker/memory-reliability.md](leanfast-checker/memory-reliability.md) | Soak / held-out gates, memory limits and runaway checks, cancellation, giant files, scheduler stack overflow, recursion-depth verdicts, correctness bugs |
 | [leanfast-checker/releases.md](leanfast-checker/releases.md) | Release candidates rc1..rc9w and variants, ship flow, rollback, production stats, lake serving, options/no-retention |
 | [leanfast-checker/lts-integration.md](leanfast-checker/lts-integration.md) | lts-check-1, shadow/parity, why it was switched off Dec 15, and the "checker was not the bottleneck" lesson |
+| [leanfast-checker/postmortem-hz1-memory-restarts.md](leanfast-checker/postmortem-hz1-memory-restarts.md) | Dec 18 postmortem: 14 memory exits on lts-check-hz1, the three old gaps behind them, why no gate caught them |
 
 ## Architecture in one paragraph
 
@@ -53,6 +54,7 @@ ladder: cooperative cancel -> give up the thread -> watchdog restart. Code: the 
 | Dec 12 | no_retention leak (crash copies) fixed; result-cache off switch |
 | Dec 15 16:02 | lts-check-1 stopped (the owner stopped paying; LtS turned off every leanfast path) |
 | Dec 16 | Parity watcher unloaded; leanfast's future home is LtS's own infra |
+| Dec 18 | lts-check-hz1 (LtS's host) on 0.2.0-rc9w-lake-noret: 14 memory exits in 7 h from memory left by stopped checks and glibc memory outside per-check counts, known since Dec 2 and unowned since the Dec 3 pause ([postmortem](leanfast-checker/postmortem-hz1-memory-restarts.md)) |
 
 ## Top lessons (details and evidence in the sub-files)
 
@@ -69,6 +71,9 @@ ladder: cooperative cancel -> give up the thread -> watchdog restart. Code: the 
    (native code, decl/kernel caches, instance cache, LAS scheduling) gave 0-25% each and several were dropped.
 6. **One giant file sets the makespan.** Report p50/p95, total CPU and "without giants" next to makespan.
 7. **Publish = deploy** once a consumer auto-installs; only publish fully gated releases and keep a one-command rollback.
+8. **Short gates from a fresh server miss slow leaks.** Soak for hours at production limits, count idle restarts as
+   memory restarts, check that memory returns to baseline once idle, and give every known open issue an owner that
+   survives a pause (Dec 18 postmortem).
 
 ## Sources
 

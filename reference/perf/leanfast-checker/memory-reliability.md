@@ -40,7 +40,7 @@ any release, judged against an *uncapped* stock reference on the same machine.
 | Cancelled `#eval` leaked its data (interrupt unwound IR frames without dec) | 400 MB stayed live | engine reclaims a done-after-cancel tag (rc9t); interpreter releases unwound frames (reclaim9) |
 | ~1.8-2 GB per heavy give-up stayed as MT residue | 18 GB after 9 heavy give-ups -> idle restart | residue accounted per tag (reclaim8); prevent parking in teardown (reclaim11) |
 | "footprint" abort at 41 GB with ~22 GB resident; kernel OOM from a stock process outside our accounting | prod Dec 2 | limits on real resident memory (RssAnon+RssShmem+swap), machine-aware via MemAvailable minus ~4 GB |
-| 13-22 GB unattributed inside the allocator (live data on abandoned pages + fragmentation) | memprobe on 1 h trace | open at pause; owner tags for engine state (warm states, index sets, caches) planned |
+| 13-22 GB unattributed inside the allocator (live data on abandoned pages + fragmentation) | memprobe on 1 h trace | open at pause; owner tags for engine state planned. **Never resumed: caused 14 memory exits on lts-check-hz1 on Dec 18, with 15-27 GB of glibc memory outside per-check counts on top** ([postmortem](postmortem-hz1-memory-restarts.md)) |
 | THP disabled by the engine (PR_SET_THP_DISABLE) | 1-2% IPC | `LF_KEEP_HUGE_PAGES=1`, default on |
 
 Measured facts worth keeping: per-check memory of leanfast is <= stock (memprobe 5/5); the "2x stock memory" seen
@@ -98,6 +98,12 @@ on a box is concurrency plus the warm base. A heavy file alone: 31.0 GB own vs s
 3. A stop that does not stop is worse than no stop: make every long-running loop (interpreter, kernel, teardown) poll cancel.
 4. Retries need their own admission budget; otherwise heavy retries either starve or block everyone.
 5. Any cache key must cover everything the result reads (proofs, initializers, file stamps, heartbeats).
+6. A leak that grows per stopped check needs a long soak: count memory exits per hour over hours, idle restarts
+   included, and require memory to return to the fresh-start baseline once idle (Dec 18 postmortem).
+7. Memory no per-check count sees (glibc, GMP limbs, abandoned pages) must be reported as its own figure, and a
+   memory exit must not blame a check that holds a small share of the footprint.
+8. An open memory issue needs an owner who outlives a pause; a release or a new host install must name the open
+   issues it accepts.
 
 ## Sources
 Memory `leanfast-heldout-h2.md`, `leanfast-h2-results.md`, `leanfast-soak-findings.md`, `leanfast-rc9-series.md`,
