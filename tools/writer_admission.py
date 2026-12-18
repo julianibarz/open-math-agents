@@ -77,6 +77,11 @@ class Refusal(ValueError):
     prints them; any other error is still named by its type only."""
 
 
+# `restore` exits with this on a Refusal (the store and the saved files really disagree: final), and 1 on any other
+# error (a store, network or file failure: tools/merger_loop.sh restore_durable_writer retries those).
+REFUSED_EXIT = 3
+
+
 def git(repo, *args):
     return subprocess.check_output(['git', '-C', repo, *args], text=True, timeout=8).rstrip('\n')
 
@@ -132,9 +137,9 @@ def checked_request(work, row_file, pr, head, path, mode, lint_file):
     evidence = json.loads((work / 'artifact/verdict.json').read_text(encoding='utf-8'))
     lint = json.loads(lint_file.read_text(encoding='utf-8'))
     if (evidence.get('verdict') != 'accepted' or lint.get('ok') is not True
-            or lint.get('file') != path or int((work / 'artifact/pr.txt').read_text()) != int(pr)):
+            or lint.get('file') != path or int((work / 'artifact/pr.txt').read_text(encoding='utf-8')) != int(pr)):
         raise Refusal('acceptance or trusted lint evidence is missing')
-    checked_base = (work / 'writer-lint-base').read_text().strip()
+    checked_base = (work / 'writer-lint-base').read_text(encoding='utf-8').strip()
     lint_inputs = ('data', 'statements', 'reductions', 'content/proposals')
     if (not OID.fullmatch(checked_base)
             or git(repo, 'diff', '--cached', '--name-only', checked_base, '--', *lint_inputs)
@@ -162,7 +167,8 @@ def checked_request(work, row_file, pr, head, path, mode, lint_file):
 
 
 def database_environment():
-    env = dict(os.environ, PGCONNECT_TIMEOUT='3')
+    # (PGCLIENTENCODING: the replies are decoded as UTF-8, whatever the server's or the locale's encoding)
+    env = dict(os.environ, PGCONNECT_TIMEOUT='3', PGCLIENTENCODING='UTF8')
     url = env.pop('OMA_WRITER_PG_URL', '')
     ca_file = env.pop('OMA_WRITER_PG_CA_FILE', '')
     if not url:
@@ -178,7 +184,7 @@ def database_environment():
     # libpq accepts native connection fields through the child's environment.
     # Keep credentials out of argv and require a verified TLS endpoint.
     for key in list(env):
-        if key.startswith('PG') and key != 'PGCONNECT_TIMEOUT':
+        if key.startswith('PG') and key not in ('PGCONNECT_TIMEOUT', 'PGCLIENTENCODING'):
             del env[key]
     database = unquote(parts.path[1:])
     if not re.fullmatch(r'[A-Za-z0-9_.-]+', database):
@@ -268,7 +274,7 @@ def store(query, timeout=8):
                 raise
     result = subprocess.run(['psql', '-XAtq', '-v', 'ON_ERROR_STOP=1'],
                             input=query + '\n', env=database_environment(),
-                            capture_output=True, text=True, timeout=timeout)
+                            capture_output=True, text=True, encoding='utf-8', timeout=timeout)
     if result.returncode:
         raise RuntimeError('durable acknowledgement could not be confirmed')
     return result.stdout.strip()
@@ -726,23 +732,31 @@ def same_review(text, queue_row):
             and (fields[0], fields[1], fields[2]) == (stored[0], stored[1], stored[2]))
 
 
-def restore_request(root, row, resume=False):
+def restore_request(root, row, resume=False, live=False):
     """Write a stored review back to the ordinary journal (review-rows/<key> and its file turn). A cold start finds no
     live row file. A restart in place (resume: MERGER_RESUME, the same runner after an exec) finds the files the
     previous version left, so a file there that is another form of the same review (same_review) is the dispatcher's
     later text, not a conflict: it is replaced by the stored row, so the warm journal is the one a cold start would
-    rebuild. Any other difference is still refused."""
+    rebuild. Any other difference is still refused.
+    live: the publisher's return_to_review, while the merger runs. The dispatcher can rewrite this very file at any
+    moment (tools/merger_order.sh save_merger_turn: no lock the publisher takes), so a same-review file is accepted as
+    it is and only logged: replacing it could undo a newer admission's write, and the store row, which stays, is the
+    authority (a later start restores from it). Any other difference is still refused."""
     key = run_key(row)
     turn = root / 'writer-turns' / key
     original = root / 'review-rows' / key
     if original.exists():
-        text = original.read_text()
+        text = original.read_text(encoding='utf-8')
         if text != row['queue_row'] + '\n':
-            if not (resume and same_review(text, row['queue_row'])):
+            if not ((resume or live) and same_review(text, row['queue_row'])):
                 raise Refusal('durable request and saved queue row disagree')
-            print(f'writer admission: review row {key} restored from the store over a later queue form of it',
-                  file=sys.stderr)
-            write(original, row['queue_row'] + '\n')
+            if live:
+                print(f'writer admission: review row {key} kept: the dispatcher holds a later queue form of it',
+                      file=sys.stderr)
+            else:
+                print(f'writer admission: review row {key} restored from the store over a later queue form of it',
+                      file=sys.stderr)
+                write(original, row['queue_row'] + '\n')
     else:
         write(original, row['queue_row'] + '\n')
     turn.parent.mkdir(exist_ok=True)
@@ -757,10 +771,10 @@ def restore_completed(root):
         # the authority if the runner dies before saving its next checkpoint.
         if not exact.exists():
             now = int(time.time())
-            with (root / 'writer-decisions.log').open('a') as log:
+            with (root / 'writer-decisions.log').open('a', encoding='utf-8') as log:
                 log.write(f"{now} {row['pr']} {row['head']} {row['merge']}\n")
             exact.touch()
-            with (root / 'verdicts.log').open('a') as log:
+            with (root / 'verdicts.log').open('a', encoding='utf-8') as log:
                 log.write(f"{now} {row['pr']}\n")
         (root / 'done' / key).touch()
         (root / 'review-rows' / key).unlink(missing_ok=True)
@@ -796,9 +810,9 @@ def verify_teardown(checkpoint):
     """)
     if ready != 't':
         return 'admission, publication, pending reviews, or credits have not settled'
-    done = set((checkpoint / 'done.list').read_text().splitlines())
-    queue = set((checkpoint / 'queue.tsv').read_text().splitlines())
-    turns = set((checkpoint / 'writer-turns.tsv').read_text().splitlines())
+    done = set((checkpoint / 'done.list').read_text(encoding='utf-8').splitlines())
+    queue = set((checkpoint / 'queue.tsv').read_text(encoding='utf-8').splitlines())
+    turns = set((checkpoint / 'writer-turns.tsv').read_text(encoding='utf-8').splitlines())
     for row in saved_requests('completed'):
         if f"pr.{row['pr']}.{row['head']}" not in done:
             return f"checkpoint is missing the publication receipt for PR #{row['pr']}"
@@ -932,4 +946,4 @@ if __name__ == '__main__':
             print(f'writer admission deferred (ValueError): {error}', file=sys.stderr)
         else:
             print(f'writer admission deferred ({type(error).__name__})', file=sys.stderr)
-        sys.exit(1)
+        sys.exit(REFUSED_EXIT if isinstance(error, Refusal) and sys.argv[1:2] == ['restore'] else 1)

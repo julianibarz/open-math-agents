@@ -284,6 +284,17 @@ class AdmissionTest(Fixture):
         snapshot(cold, restore=True, resume=True)
         self.assertEqual((cold / 'review-rows/50.1').read_text(), request['queue_row'] + '\n')
         self.assertEqual((cold / 'writer-turns/50.1').read_text(), f'19\t{self.path}\n')
+        # Round 2: the row's title is not ASCII (Reviewer’s proof). The restore reads it from the real store and writes
+        # it back as UTF-8 under a C locale with Python's UTF-8 mode off, cold and warm.
+        c_locale = self.work / 'c-locale'
+        (c_locale / 'review-rows').mkdir(parents=True)
+        (c_locale / 'done').mkdir()
+        env = dict(os.environ, LC_ALL='C', LANG='C')
+        for flags in ([], ['--resume']):
+            answer = subprocess.run([sys.executable, '-I', '-X', 'utf8=0', str(ROOT / 'tools/writer_admission.py'),
+                                     'restore', str(c_locale), *flags], capture_output=True, env=env)
+            self.assertEqual(answer.returncode, 0, answer.stderr)
+            self.assertEqual((c_locale / 'review-rows/50.1').read_bytes(), request['queue_row'].encode() + b'\n')
 
 
 class WarmRestoreTest(unittest.TestCase):
@@ -341,9 +352,10 @@ class WarmRestoreTest(unittest.TestCase):
         def cli(*args, env=None):
             return subprocess.run([sys.executable, '-I', str(ROOT / 'tools/writer_admission.py'), *args],
                                   capture_output=True, text=True, env=env)
+        # (restore: a refusal exits 3, which tools/merger_loop.sh never retries; any other error exits 1)
         answer = cli('restore', str(self.root), '--warm')
         self.assertEqual((answer.returncode, answer.stderr),
-                         (1, 'writer admission deferred (ValueError): invalid admission command\n'))
+                         (writer_admission.REFUSED_EXIT, 'writer admission deferred (ValueError): invalid admission command\n'))
         self.assertEqual(cli('snapshot', str(self.root), '--resume').returncode, 1)
         # An error that can carry connection details is still named by its type only.
         url = 'postgresql://user:s3cret@db.invalid:notaport/db'
@@ -353,6 +365,82 @@ class WarmRestoreTest(unittest.TestCase):
         self.assertNotIn('notaport', answer.stderr)
         self.assertRegex(answer.stderr, r'^writer admission deferred \((?!ValueError\))[A-Za-z]+\)\n$|'
                                         r'^writer admission deferred \(ValueError\)\n$')
+
+
+    def test_a_live_return_keeps_the_dispatchers_later_form(self):
+        # Round 2: the publisher's return_to_review runs while the merger's dispatcher can rewrite this file at any
+        # moment (save_merger_turn), so the same review in another form is kept as it is (the store row stays the
+        # authority) and the turn is written; another review is still refused, and nothing is touched.
+        from contextlib import redirect_stderr
+        from io import StringIO
+        for live in (self.later(), self.later(mode=''), '\t'.join(self.later().split('\t')[:7])):
+            self.file.write_text(live + '\n')
+            (self.root / 'writer-turns' / self.file.name).unlink(missing_ok=True)
+            with redirect_stderr(StringIO()) as err:
+                restore_request(self.root, self.row, live=True)
+            self.assertEqual(self.file.read_text(), live + '\n')
+            self.assertEqual((self.root / 'writer-turns' / self.file.name).read_text(), '19\tproofs/x.lean\n')
+            self.assertEqual(err.getvalue(), f'writer admission: review row {self.file.name} kept: the dispatcher '
+                                             'holds a later queue form of it\n')
+        for live in (self.later(head=oid(8)) + '\n', self.later(attempt='4') + '\n', 'existing row\n',
+                     self.later() + '\n' + self.stored + '\n'):
+            self.file.write_text(live)
+            (self.root / 'writer-turns' / self.file.name).unlink(missing_ok=True)
+            with self.assertRaisesRegex(writer_admission.Refusal, '^durable request and saved queue row disagree$'):
+                restore_request(self.root, self.row, live=True)
+            self.assertEqual(self.file.read_text(), live)
+            self.assertFalse((self.root / 'writer-turns' / self.file.name).exists())
+
+    def fake_store(self, row, fails=0):
+        """A stand-in psql on PATH: its first `fails` calls fail, then it answers replay() with row (raw UTF-8, as
+        row_to_json gives non-ASCII text)."""
+        bin_dir = self.root / 'bin'
+        bin_dir.mkdir(exist_ok=True)
+        (bin_dir / 'psql').write_text(
+            f'#!{sys.executable}\nimport os, sys\ncount = {str(bin_dir / "calls")!r}\n'
+            'n = int(open(count).read()) if os.path.exists(count) else 0\nopen(count, "w").write(str(n + 1))\n'
+            f'if n < {fails}:\n    sys.exit(2)\n'
+            f'if "replay()" in sys.stdin.read():\n    sys.stdout.buffer.write({json.dumps(row, ensure_ascii=False).encode() + b"\n"!r})\n')
+        (bin_dir / 'psql').chmod(0o755)
+        return dict({k: v for k, v in os.environ.items() if k not in ('OMA_WRITER_PG_URL', 'OMA_WRITER_PG_CA_FILE')},
+                    PATH=f'{bin_dir}:{os.environ["PATH"]}')
+
+    def test_restore_exits_3_on_a_refusal_and_1_on_a_store_failure(self):
+        row = dict(self.row, id=1, lane='pr', disposition='retry')
+        cli = [sys.executable, '-I', str(ROOT / 'tools/writer_admission.py'), 'restore', str(self.root)]
+        answer = subprocess.run(cli, capture_output=True, text=True, env=self.fake_store(row, fails=1))
+        self.assertEqual((answer.returncode, answer.stderr), (1, 'writer admission deferred (RuntimeError)\n'))
+        answer = subprocess.run(cli, capture_output=True, text=True, env=self.fake_store(row, fails=1))
+        self.assertEqual(answer.returncode, 0, answer.stderr)
+        self.assertEqual(self.file.read_text(), self.stored + '\n')
+        self.file.write_text(self.later(head=oid(8)) + '\n')
+        answer = subprocess.run(cli, capture_output=True, text=True, env=self.fake_store(row))
+        self.assertEqual((answer.returncode, answer.stderr),
+                         (writer_admission.REFUSED_EXIT,
+                          'writer admission deferred (ValueError): durable request and saved queue row disagree\n'))
+        # other commands keep exit 1 for a refusal
+        self.assertEqual(subprocess.run([*cli[:3], 'snapshot', str(self.root), '--resume'], capture_output=True,
+                                        env=self.fake_store(row)).returncode, 1)
+
+    def test_a_non_ascii_row_under_a_c_locale(self):
+        # A title can be any text. Under LC_ALL=C, Python's UTF-8 mode (on for a C locale) is forced off here, as on a
+        # runner whose locale is not UTF-8: the store's answer and the saved files are still read and written as UTF-8.
+        stored = self.stored.replace('batch #19', 'Lemme d’Érdős — ∀ε')
+        row = dict(self.row, id=1, lane='pr', disposition='retry', queue_row=stored)
+        env = dict(self.fake_store(row), LC_ALL='C', LANG='C')
+        env.pop('PYTHONUTF8', None)
+        cli = [sys.executable, '-I', '-X', 'utf8=0', str(ROOT / 'tools/writer_admission.py'), 'restore', str(self.root)]
+        probe = subprocess.run([*cli[:4], '-c', 'import locale; print(locale.getpreferredencoding(False))'],
+                               capture_output=True, text=True, env=env, check=True).stdout.strip()
+        self.assertNotIn(probe.lower().replace('-', ''), ('utf8',))
+        for resume, live in ((False, None), (False, stored), (True, stored), (True, stored.replace('/101#', '/202#'))):
+            if live is None:
+                self.file.unlink(missing_ok=True)
+            else:
+                self.file.write_bytes(live.encode() + b'\n')
+            answer = subprocess.run([*cli, *(['--resume'] if resume else [])], capture_output=True, env=env)
+            self.assertEqual(answer.returncode, 0, answer.stderr)
+            self.assertEqual(self.file.read_bytes(), stored.encode() + b'\n')
 
 
 class LaneContractTest(unittest.TestCase):
