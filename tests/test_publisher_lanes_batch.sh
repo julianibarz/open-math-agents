@@ -33,6 +33,8 @@ if [[ \$args == *" -X PATCH "* ]]; then echo closed >> "$fx/closed"; echo '{}'; 
 if [[ \$args == *"search/issues"* ]]; then cat "$fx/search.txt" 2>/dev/null || echo 7; exit 0; fi
 if [[ \$args == *"repos/o/r/pulls/7 "* ]]; then cat "$fx/pr.json"; exit 0; fi
 if [[ \$args == *"repos/o/r/pulls/8 "* ]]; then cat "$fx/pr8.json"; exit 0; fi
+# (r7: the comments, read by the report sweep: none)
+if [[ \$args == *"repos/o/r/issues/"*"/comments?"* ]]; then echo '[]'; exit 0; fi
 echo "unexpected gh \$*" >&2; exit 1
 EOF
 chmod +x "$fx/bin/gh"
@@ -204,8 +206,24 @@ setup; lanes "$ON"
 rc=0; BATCH_LANE_WAIT=2 run || rc=$?
 [[ $rc == 1 ]] || fail "P3: left open is exit 1, as a refused push: rc $rc"
 [[ $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" && ! -e $fx/closed ]] || fail "P3: merged or closed"
-grep -q '#7: offered, not merged within 2s: left open' "$fx/err" && grep -qF 'nothing was merged' <<< "$(body)" || fail "P3: $(grep '#7' "$fx/err") / $(body)"
+# (r7, Codex/Neon B2: the publisher may still land it: the report never says "nothing was merged")
+grep -q '#7: offered, not merged within 2s: left open' "$fx/err" && grep -qF 'offered to the publisher, which has not decided yet' <<< "$(body)" &&
+  ! grep -qF 'nothing was merged' <<< "$(body)" || fail "P3: $(grep '#7' "$fx/err") / $(body)"
 [[ ! -s $fx/credits.log ]] || fail "P3: credited"
+# P3b (r7, Codex/Neon B2). The publisher lands the row after the run stopped waiting: the head is sealed as merged, and
+# the run's report said nothing had landed. The record the run wrote before its offer is still open; the sweep posts the
+# report from it (the files merged, the others with their reasons, "send again") and closes it.
+[[ -n $(git --git-dir="$fx/origin.git" for-each-ref "refs/tags/batch-credit/notify/7/$head") &&
+   -z $(git --git-dir="$fx/origin.git" for-each-ref "refs/tags/batch-credit/notified/") ]] || fail "P3b: the record before the offer"
+echo publish > "$PUB/answers"; WS="$fx/ws" $PUBLISHER_CLI wait batch 7 "$head" 5 > /dev/null || fail "P3b: the late landing"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+[[ $(git --git-dir="$fx/origin.git" rev-parse "$tip^2") == "$head" ]] || fail "P3b: not landed by the publisher"
+rm -f "$fx/comment.json"
+WS="$fx/ws" BC="$fx/bc.sweep" BATCH_NOTIFY_GRACE=0 bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out" 2> "$fx/err" || fail "P3b: sweep: $(tail -5 "$fx/err")"
+for want in "3 merged in $tip" '`proofs/s2.lean` | merged |' '`proofs/orphan.lean` | not merged | no statement' 'Files not merged can be sent again'; do
+  grep -qF -- "$want" <<< "$(body)" || fail "P3b: the sweep's report lacks $want: $(body) $(tail -3 "$fx/err")"
+done
+[[ -n $(git --git-dir="$fx/origin.git" for-each-ref "refs/tags/batch-credit/notified/7/$head") ]] || fail "P3b: the record not closed"
 
 # P4. The offer refused (admission closed): not waited for, left open.
 setup; lanes "$ON"; echo closed > "$PUB/offer_answer"

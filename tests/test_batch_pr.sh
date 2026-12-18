@@ -151,10 +151,15 @@ STUB
     run || fail "report $MODE: $(tail -3 "$fx/err")"
     if [[ $MODE == refused ]]; then
       (( $(wc -l < "$fx/posts") == 2 )) || fail "refused report not retried"
-    else
+    elif [[ $MODE == lost || $MODE == unreadable ]]; then
       (( $(wc -l < "$fx/posts") == 1 )) || fail "$MODE: repeated POST"
       if [[ $MODE == lost ]]; then grep -q 'found comment 71' "$fx/err" || fail "missing receipt"
       else grep -q 'delivery uncertain' "$fx/err" || fail "$MODE: unverified receipt"; fi
+    else
+      # (r7, Codex/Neon B5: a 5xx or a lost answer whose receipt is NOT among the bot's comments is posted again (4
+      # tries), never given up after one; the record stays open for the sweep when none is confirmed)
+      (( $(wc -l < "$fx/posts") == 4 )) || fail "$MODE: not posted again after the receipt check: $(wc -l < "$fx/posts")"
+      grep -q 'delivery uncertain' "$fx/err" || fail "$MODE: unverified receipt"
     fi
   done
 )
@@ -1042,5 +1047,125 @@ pr_head "$h4"; rc=0; credit_only || rc=$?
 (( rc == 3 )) && [[ ! -s $fx/credits.log ]] ||
   fail "landing r6: a seal not authored by the bot names no landing (rc $rc): $(cat "$fx/credits.log"; tail -3 "$fx/err")"
 unset SETTLE_LOG
+
+# 18. (.github/landing-batch r7, Codex/Neon B) The report of a landing is always posted. Before any push of a head its
+# durable record is written (refs/tags/batch-credit/notify/7/<head>: every file of the head with its verdict, the planned
+# subset); the report carries "batch-landed" markers, in parts under GitHub's limit; once every part is confirmed the
+# record is closed (notified/7/<head>); the sweep posts the report of any landed head whose record is still open (a run
+# that stopped before its report), and backfills landed heads without a record.
+realgit=$(command -v git)
+tags() { git --git-dir="$fx/origin.git" for-each-ref --format='%(refname)' "refs/tags/batch-credit/$1/"; }
+sweep() { WS="$fx/ws" BC="$fx/bc.sweep" BATCH_NOTIFY_GRACE=0 bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out.sweep" 2> "$fx/err.sweep"; }
+mkdir -p "$fx/r7bin"; printf '#!/bin/sh\nexit 0\n' > "$fx/r7bin/sleep"; chmod +x "$fx/r7bin/sleep"
+# (18a) the record, written before the push, lists every file; the report's markers; the record closed
+setup; run || fail "r7 a: $(tail -5 "$fx/err")"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+[[ $(tags notify) == "refs/tags/batch-credit/notify/7/$head" && $(tags notified) == "refs/tags/batch-credit/notified/7/$head" ]] ||
+  fail "r7 a: record and close: $(tags notify) / $(tags notified)"
+msg=$(git --git-dir="$fx/origin.git" log -1 --format=%B "refs/tags/batch-credit/notify/7/$head")
+(( $(grep -c '^File: ' <<< "$msg") == 7 )) && grep -qxF "File: planned	A	proofs/s2.lean	" <<< "$msg" &&
+  grep -qxF "File: rejected	A	proofs/orphan.lean	no statement" <<< "$msg" && grep -qxF 'Author: Alice' <<< "$msg" ||
+  fail "r7 a: the record: $msg"
+jq -r .body "$fx/comment.json" | grep -qxF "<!-- batch-landed $head part 1/1 -->" || fail "r7 a: no landed marker: $(jq -r .body "$fx/comment.json" | tail -3)"
+# (18b) the record cannot be written (origin refuses it): nothing is pushed; left open, reported as a refused push
+setup; main0=$(git --git-dir="$fx/origin.git" rev-parse main)
+printf '#!/bin/sh\nwhile read o n r; do case $r in refs/tags/batch-credit/notify/*) exit 1;; esac; done\n' > "$fx/origin.git/hooks/pre-receive"
+chmod +x "$fx/origin.git/hooks/pre-receive"; rc=0
+PATH="$fx/r7bin:$PATH" run || rc=$?
+rm -f "$fx/origin.git/hooks/pre-receive"
+(( rc == 1 )) && [[ $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" && -z $(tags notify) ]] &&
+  grep -q 'the record of its report could not be written: not landed now' "$fx/err" || fail "r7 b: landed without its record (rc $rc): $(tail -3 "$fx/err")"
+# (18c) a long report: in parts under the limit, each with its own receipt and its part's marker; every file once
+mkdir -p "$fx/r7posts"; cat > "$fx/r7posts/gh" <<EOF
+#!/usr/bin/env bash
+if [[ " \$* " == *" -X POST "*"/comments "* ]]; then
+  for (( i=1; i<=\$#; i++ )); do [[ \${!i} == --input ]] && { j=\$((i+1)); jq -c . "\${!j}" >> "$fx/posted.jsonl"; }; done
+fi
+exec "$fx/bin/gh" "\$@"
+EOF
+chmod +x "$fx/r7posts/gh"
+setup; : > "$fx/posted.jsonl"
+PATH="$fx/r7posts:$PATH" BATCH_REPORT_PART=700 run || fail "r7 c: $(tail -5 "$fx/err")"
+n=$(wc -l < "$fx/posted.jsonl")
+(( n > 1 )) && jq -e -s --arg h "$head" --argjson n "$n" 'all(.[]; (.body | length) < 700)
+    and ([.[] | .body | capture("batch-landed " + $h + " part (?<k>[0-9]+)/(?<n>[0-9]+)") | "\(.k)/\(.n)"] == [range(1; $n + 1) | "\(.)/\($n)"])
+    and ([.[] | .body | capture("batch-report (?<r>[0-9a-f]+)").r] | unique | length) == $n' "$fx/posted.jsonl" > /dev/null ||
+  fail "r7 c: parts: $(cat "$fx/posted.jsonl")"
+for f in statements/new.lean proofs/new.lean proofs/s2.lean proofs/orphan.lean statements/old.lean statements/bad.lean README.md; do
+  (( $(jq -r .body "$fx/posted.jsonl" | grep -cF "| \`$f\` |") == 1 )) || fail "r7 c: $f not listed once"
+done
+[[ -n $(tags notified) ]] || fail "r7 c: not closed after every part"
+# (18d) the run stops before its report is posted (here: every POST answered 502, nothing published): the record stays
+# open; the sweep posts the report from it (merged files, the rest with its reasons, "send again"), then closes it; a
+# second sweep posts nothing
+mkdir -p "$fx/r7down"; cat > "$fx/r7down/gh" <<EOF
+#!/usr/bin/env bash
+if [[ " \$* " == *" -X POST "*"/comments "* ]]; then printf 'HTTP/2.0 502 Bad Gateway\r\n\r\n{}'; exit 1; fi
+exec "$fx/bin/gh" "\$@"
+EOF
+chmod +x "$fx/r7down/gh"
+setup; PATH="$fx/r7down:$fx/r7bin:$PATH" run || fail "r7 d: $(tail -5 "$fx/err")"
+tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+[[ $(git --git-dir="$fx/origin.git" rev-parse "$tip^2") == "$head" && -n $(tags notify) && -z $(tags notified) && ! -e $fx/comment.json ]] ||
+  fail "r7 d: landed, reported or closed: $(tags notified) $(tail -3 "$fx/err")"
+sweep || fail "r7 d: sweep: $(tail -5 "$fx/err.sweep")"
+body=$(jq -r .body "$fx/comment.json" 2>/dev/null) || body="(none) $(tail -5 "$fx/err.sweep")"
+for want in "3 merged in $tip" '`proofs/s2.lean` | merged |' '`proofs/orphan.lean` | not merged | no statement' \
+            '`README.md` | not merged | not a submission' 'Files not merged can be sent again' 'Reported by the sweep' \
+            "<!-- batch-landed $head part 1/1 -->"; do
+  grep -qF -- "$want" <<< "$body" || fail "r7 d: the sweep's report lacks $want: $body"
+done
+[[ $(tags notified) == "refs/tags/batch-credit/notified/7/$head" ]] || fail "r7 d: the sweep did not close the record"
+rm -f "$fx/comment.json"; sweep; [[ ! -e $fx/comment.json ]] || fail "r7 d: the second sweep posted again"
+# (18e) backfill: a landed head of the window without a record (before r7) is reported once; one whose old report is
+# there (a bot comment "**Batch #7**: ... merged in <S>") is closed with nothing posted
+git --git-dir="$fx/origin.git" update-ref -d "refs/tags/batch-credit/notify/7/$head"
+git --git-dir="$fx/origin.git" update-ref -d "refs/tags/batch-credit/notified/7/$head"
+echo '[]' > "$fx/comments.json"; rm -f "$fx/comment.json"; sweep || fail "r7 e: $(tail -5 "$fx/err.sweep")"
+body=$(jq -r .body "$fx/comment.json" 2>/dev/null) || body="(none) $(tail -5 "$fx/err.sweep")"
+grep -qF "3 merged in $tip" <<< "$body" && grep -qF '`proofs/orphan.lean` | not merged | not in the landing' <<< "$body" &&
+  [[ $(tags notified) == "refs/tags/batch-credit/notified/7/$head" ]] || fail "r7 e: backfill: $body / $(tags notified)"
+git --git-dir="$fx/origin.git" update-ref -d "refs/tags/batch-credit/notified/7/$head"
+jq -n --arg b "**Batch #7**: 7 files, 3 merged in $tip, 4 not merged." '[{id: 5, user: {login: "github-actions[bot]"}, body: $b}]' > "$fx/comments.json"
+rm -f "$fx/comment.json"; sweep
+[[ ! -e $fx/comment.json && $(tags notified) == "refs/tags/batch-credit/notified/7/$head" ]] || fail "r7 e: an old report posted again"
+rm -f "$fx/comments.json"
+# (18f) a push whose answer is lost (B4): the 10th attempt lands but GitHub's answer and the next read of main's tip are
+# lost, and GitHub shows the pull request merged; the 11th looks for its own push before the head (r6: head_still_checked
+# first, which took the merged pull request for a closed one: "changed while it was checked"). And the 20th, the last:
+# found after the loop.
+for at in 10 20; do
+  mkdir -p "$fx/r7lost"; cat > "$fx/r7lost/git" <<EOF
+#!/usr/bin/env bash
+if [[ " \$* " == *" push "*":refs/heads/main "* ]]; then
+  n=\$(( \$(cat "$fx/lost.n" 2>/dev/null || echo 0) + 1 )); echo \$n > "$fx/lost.n"
+  if (( n < $at )); then echo ' ! [rejected]        main -> main (fetch first)' >&2; exit 1; fi
+  if (( n == $at )); then "$realgit" "\$@" > /dev/null 2>&1
+    jq '.state = "closed"' "$fx/pr.json" > "$fx/pr.n" && mv "$fx/pr.n" "$fx/pr.json"; echo 'fatal: the remote end hung up unexpectedly' >&2; exit 128; fi
+fi
+[[ " \$* " == *" ls-remote --refs --heads "* ]] && exit 1
+exec "$realgit" "\$@"
+EOF
+  chmod +x "$fx/r7lost/git"; rm -f "$fx/lost.n"
+  setup; rc=0; PATH="$fx/r7lost:$fx/r7bin:$PATH" run || rc=$?
+  tip=$(git --git-dir="$fx/origin.git" rev-parse main)
+  (( rc == 0 )) && [[ $(git --git-dir="$fx/origin.git" rev-parse "$tip^2") == "$head" ]] && grep -qF "3 merged in $tip" <<< "$(jq -r .body "$fx/comment.json")" &&
+    [[ ! -e $fx/closed && -n $(tags notified) ]] || fail "r7 f ($at): rc $rc: $(jq -r .body "$fx/comment.json" | head -2) $(tail -3 "$fx/err")"
+done
+# (18g) the head's inventory cut short (B6): nothing checked, landed, recorded or reported
+mkdir -p "$fx/r7inv"; cat > "$fx/r7inv/git" <<EOF
+#!/usr/bin/env bash
+[[ " \$* " == *" diff --name-status --no-renames -z "* ]] && { "$realgit" "\$@" | head -c 20; exit 141; }
+exec "$realgit" "\$@"
+EOF
+chmod +x "$fx/r7inv/git"
+setup; main0=$(git --git-dir="$fx/origin.git" rev-parse main); rc=0; PATH="$fx/r7inv:$PATH" run || rc=$?
+(( rc != 0 )) && [[ $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" && ! -e $fx/comment.json && -z $(tags notify) ]] &&
+  grep -q "list of the pull request's files could not be read whole" "$fx/err" || fail "r7 g: rc $rc $(tail -3 "$fx/err")"
+# (18h) a resume with no landing record (B7): said where the owner sees it, not swallowed
+setup; rc=0; WS="$fx/ws" BC="$fx/bc" BATCH_DEFER=1 bash "$fx/repo/tools/batch_pr.sh" 7 > "$fx/out" 2> "$fx/err" || rc=$?
+(( rc == 10 )) || fail "r7 h: deferred: rc $rc $(tail -3 "$fx/err")"
+rc=0; WS="$fx/ws" BC="$fx/bc" BATCH_RESUME=1 bash "$fx/repo/tools/batch_pr.sh" 7 > "$fx/out" 2> "$fx/err" || rc=$?
+(( rc != 0 )) && grep -q '::warning::#7: no landing record to resume from' "$fx/err" || fail "r7 h: rc $rc $(tail -3 "$fx/err")"
 
 echo "batch pull requests: all checks passed"

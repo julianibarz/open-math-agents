@@ -117,7 +117,13 @@ def merged_input(repo, number, row):
     return pr, [{"filename": path, "status": status.lower()}]
 
 
-def batch_inputs(numbers, *, exact=None):
+def batch_inputs(numbers, *, exact=None, deadline=None, report=None):
+    """{number: merged_input} for the merged pull requests GraphQL shows, read in ONE query (and the seal reads of
+    landed_by_seal). r7: deadline (time.monotonic()) ends every GraphQL read of the call, the seal chain's included
+    (each read's own timeout is cut to it; none starts within a second of it); report (a dict) gets "throttled": True
+    when a read was throttled (HTTP 403, 429 or 5xx, a timeout, RATE_LIMITED, or rateLimit.remaining under the floor):
+    the caller then sends no REST read in its place (tools/writer_credit.py). Seal recoveries verified before a failed
+    read are kept."""
     repo = os.environ.get("REPO", "")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         return {}
@@ -135,12 +141,10 @@ def batch_inputs(numbers, *, exact=None):
     payload = {"query": query, "variables": {"owner": owner, "name": name}}
     try:
         # Use the same exported gh wrapper and App budget as direct credit reads.
-        output = subprocess.run(["bash", "-c", "gh api graphql --input -"], input=json.dumps(payload),
-                                capture_output=True, text=True, timeout=15, check=True)
-        response = json.loads(output.stdout)
+        response = graphql(payload, deadline)
         data = response["data"]
         result = data["repository"]
-        if response.get("errors") or result["nameWithOwner"] != repo or data["rateLimit"]["remaining"] < 1000:
+        if response.get("errors") or result["nameWithOwner"] != repo:
             return {}
         entries, sealed = {}, {}
         for number in numbers:
@@ -151,13 +155,66 @@ def batch_inputs(numbers, *, exact=None):
             elif entry and exact is not None and exact.get(number) and row.get("headRefOid") == exact[number][0]:
                 sealed[number] = entry
         if sealed:
-            try:
-                entries.update(landed_by_seal(repo, owner, name, sealed, exact))
-            except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
-                pass  # (those numbers only: no entry, as before)
+            # (r7: landed_by_seal never raises; a failed or throttled read keeps what it verified before it)
+            entries.update(landed_by_seal(repo, owner, name, sealed, exact, deadline=deadline, report=report))
         return entries
+    except Throttled:
+        noted(report)
+        return {}
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
         return {}
+
+
+# r7: GitHub's throttling. A GraphQL read answered HTTP 403, 429 or 5xx, one that timed out, one GraphQL answers
+# RATE_LIMITED, or one that leaves less than RATE_FLOOR points is "throttled", distinct from "missing" (no such merge):
+# no further GraphQL read in this process for THROTTLE_SECONDS (a cheap backoff: the rest of the pass), and the caller
+# sends no REST read in its place (tools/writer_credit.py: the REST walk of a seal chain is up to 32 more calls).
+GRAPHQL_SECONDS = 15
+RATE_FLOOR = 1000
+THROTTLE_SECONDS = 60
+_throttled_until = [0.0]
+THROTTLED_RE = re.compile(r"HTTP (403|429|5[0-9][0-9])|rate limit|timed out", re.I)
+
+
+class Throttled(Exception):
+    """A GraphQL read GitHub throttled (or that would start inside the backoff): no REST read in its place."""
+
+
+def noted(report):
+    if isinstance(report, dict):
+        report["throttled"] = True
+
+
+def throttle():
+    _throttled_until[0] = time.monotonic() + THROTTLE_SECONDS
+    return Throttled()
+
+
+def graphql(payload, deadline=None):
+    """One `gh api graphql` read: the parsed answer. Raises Throttled (and starts the backoff) when GitHub throttles it,
+    ValueError when the deadline leaves no time for it, and the usual errors for anything else."""
+    now = time.monotonic()
+    if now < _throttled_until[0]:
+        raise Throttled()
+    seconds = GRAPHQL_SECONDS if deadline is None else min(GRAPHQL_SECONDS, deadline - now)
+    if seconds < 1:
+        raise ValueError("no time left for a GraphQL read")
+    try:
+        output = subprocess.run(["bash", "-c", "gh api graphql --input -"], input=json.dumps(payload),
+                                capture_output=True, text=True, timeout=seconds, check=True)
+    except subprocess.TimeoutExpired:
+        raise throttle() from None
+    except subprocess.CalledProcessError as error:
+        if THROTTLED_RE.search(f"{error.stderr or ''} {error.stdout or ''}"):
+            raise throttle() from None
+        raise
+    response = json.loads(output.stdout)
+    errors = response.get("errors") if isinstance(response, dict) else None
+    if isinstance(errors, list) and any(isinstance(e, dict) and e.get("type") == "RATE_LIMITED" for e in errors):
+        raise throttle()
+    if response["data"]["rateLimit"]["remaining"] < RATE_FLOOR:
+        raise throttle()
+    return response
 
 
 # r6: the publisher's identity (tools/writer_publish.py BOT): a seal and its chain are authored AND committed by it.
@@ -178,9 +235,10 @@ def utc_time(value):
     return when.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def read_commits(repo, owner, name, oids):
+def read_commits(repo, owner, name, oids, deadline=None):
     """{oid: commit} for oids in ONE GraphQL read (message, tree, committedDate, author and committer emails, first
-    parent and parent count), or None when the read fails or is not this repository's."""
+    parent and parent count), or None when the read fails or is not this repository's. r7: raises Throttled when GitHub
+    throttles it (graphql); never anything else."""
     oids = list(oids)
     if any(not re.fullmatch(r"[0-9a-f]{40}", oid or "") for oid in oids):
         return None
@@ -191,14 +249,17 @@ def read_commits(repo, owner, name, oids):
              for i in range(len(oids))]
     query = ("query($owner:String!,$name:String!," + ",".join(f"$c{i}:GitObjectID!" for i in range(len(oids)))
              + "){ rateLimit{remaining} repository(owner:$owner,name:$name){ nameWithOwner " + " ".join(parts) + " }}")
-    output = subprocess.run(["bash", "-c", "gh api graphql --input -"], input=json.dumps(
-        {"query": query, "variables": variables}), capture_output=True, text=True, timeout=15, check=True)
-    response = json.loads(output.stdout)
-    data = response["data"]
-    result = data["repository"]
-    if response.get("errors") or result["nameWithOwner"] != repo or data["rateLimit"]["remaining"] < 1000:
+    try:
+        response = graphql({"query": query, "variables": variables}, deadline)
+        data = response["data"]
+        result = data["repository"]
+        if response.get("errors") or result["nameWithOwner"] != repo:
+            return None
+        return {oid: result.get(f"c{i}") or {} for i, oid in enumerate(oids)}
+    except Throttled:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
         return None
-    return {oid: result.get(f"c{i}") or {} for i, oid in enumerate(oids)}
 
 
 def seal_of(seal, landing_oid, tree):
@@ -217,7 +278,7 @@ def seal_of(seal, landing_oid, tree):
     return None
 
 
-def landed_by_seal(repo, owner, name, entries, exact):
+def landed_by_seal(repo, owner, name, entries, exact, deadline=None, report=None):
     """.github/landing-batch (tools/writer_publish.py land_plan): the store names the turn's ONE content commit S as
     a pull request's landing, and GitHub names one of the seals pushed with it (the commits after S with S's tree,
     whose parents make the heads ancestors of main) as its merge commit. Such an entry stands, with S as its
@@ -229,11 +290,17 @@ def landed_by_seal(repo, owner, name, entries, exact):
     later seal of the same push than the one with the head as a parent; the pull request is merged at the expected
     head either way). Anything else (a provisional merge commit, another landing, a chain that does not reach S): no
     entry, as before. entries: {number: merged_input of a pull request whose head is the expected one but whose merge
-    is not}. Each commit is read once, however many pull requests name it."""
+    is not}. Each commit is read once, however many pull requests name it. r7: never raises: a read that fails or is
+    throttled (report["throttled"]) ends the walk, and the entries verified before it stand; SEAL_CHAIN_READS reads at
+    most after the first, none of them wasted on a last step that would not look at it."""
     wanted = sorted(entries)
     oids = list(dict.fromkeys(oid for number in wanted
                               for oid in (entries[number][0]["merge_commit_sha"], exact[number][1])))
-    commits = read_commits(repo, owner, name, oids)
+    try:
+        commits = read_commits(repo, owner, name, oids, deadline)
+    except Throttled:
+        noted(report)
+        return {}
     if commits is None:
         return {}
     found, pending = {}, {}
@@ -246,7 +313,7 @@ def landed_by_seal(repo, owner, name, entries, exact):
                 and (landing.get("parents") or {}).get("totalCount") == 1 and isinstance(tree, str)
                 and re.fullmatch(r"[0-9a-f]{40}", tree) and at):
             pending[number] = (entries[number][0]["merge_commit_sha"], tree, at)
-    for _ in range(SEAL_CHAIN_READS):
+    for step in range(SEAL_CHAIN_READS + 1):
         unread = set()
         for number, (link, tree, at) in list(pending.items()):
             landing_oid = exact[number][1]
@@ -261,10 +328,15 @@ def landed_by_seal(repo, owner, name, entries, exact):
                 pending[number] = (first, tree, at)
                 if first not in commits:
                     unread.add(first)
-        if not pending:
+        # (r7: no read on the last step: nothing would look at it)
+        if not pending or step == SEAL_CHAIN_READS:
             break
         if unread:
-            more = read_commits(repo, owner, name, sorted(unread))
+            try:
+                more = read_commits(repo, owner, name, sorted(unread), deadline)
+            except Throttled:
+                noted(report)
+                break
             if more is None:
                 break
             commits.update(more)

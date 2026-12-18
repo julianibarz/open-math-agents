@@ -2695,6 +2695,7 @@ class SolePublisher:
                 and current_plan() is None and landed(self.repo, plan, tips, True)):  # (deep)
             self.owner = tips[OWNER]
             self.log('confirmation reply was lost; the landing is confirmed on main and the journal')
+            self.count_landing(plan)   # (r7: a landing pushed and only recovered here counts too)
             self.settled(plan)
 
     def barrier(self, on):
@@ -2722,6 +2723,7 @@ class SolePublisher:
         tips = remote_tips(repo, require_owner=False)
         if reconcile(repo, plan, tips, True):  # (deep: the sole publisher's window)
             self.owner = tips[OWNER]
+            self.count_landing(plan)   # (r7: a staged landing found pushed (a lost reply, a previous process) counts)
             self.settled(plan)
             return
         if tips[OWNER] in (plan['owner_before'], plan['owner_after']):
@@ -2729,6 +2731,7 @@ class SolePublisher:
                 raise RuntimeError('publisher lost ownership')
             self.owner = fence(repo, tips)
             if reconcile(repo, plan, remote_tips(repo), True):
+                self.count_landing(plan)
                 self.settled(plan)
                 return
         elif self.owner not in (None, tips[OWNER], plan['owner_before']):
@@ -3599,8 +3602,9 @@ class SolePublisher:
         return landing, members
 
     def count_landing(self, plan):
-        """r6: a pushed plan that was a landing (use) counts one landing and its seals."""
-        if 'landing' not in plan:
+        """r6: a pushed plan that was a landing (use) counts one landing and its seals. r7: also one only recovered as
+        landed (a lost confirmation reply, or a staged attempt reconciled by _recover)."""
+        if not isinstance(plan, dict) or not isinstance(plan.get('landing'), dict):
             return
         stats = self.landing_stats
         stats['landings'] = stats.get('landings', 0) + 1

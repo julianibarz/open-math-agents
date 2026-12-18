@@ -848,6 +848,151 @@ class LandingReaders(Lanes):
             asked = json.loads(gh.call_args.kwargs['input'])
             self.assertEqual(sorted(k for k in asked['variables'] if k[0] == 'c'), ['c0', 'c1'])
 
+    def test_lane_landed_from_takes_the_landings_status(self):
+        """r7 (C): lane_landed_from (tools/batch_pr.sh: the files of the publisher's commit) sets each landed file's
+        STATUS from the landing (A: added), not from the pull request's head diff (M when the head touched it again), as
+        r6 did for CREDIT_ONLY; a file of the landing the plan did not have is added with the landing's status."""
+        landing, _ = self.land_commit(lambda b: (
+            '[land] 2 files (rows 4..5)\n\n'
+            f"File: 4 proofs/a.lean {b['proofs/a.lean']} @carol pr#50\n"
+            f"File: 5 proofs/b.lean {b['proofs/b.lean']} @carol pr#50\n"))
+        script = (TOOLS / 'batch_pr.sh').read_text()
+        functions = ''.join(re.search(rf'(?ms)^{name}\(\) {{.*?^}}\n', script)[0] for name in ('lane_landed_from',))
+        functions += re.search(r'(?m)^index_of\(\) .*\n', script)[0]
+        out = subprocess.run(['bash', '-c', 'set -u; source "$1"; eval "$2"; WS=$3; PR=50; G=(git -C "$WS")\n'
+                              'PATHS=(proofs/a.lean proofs/z.lean); STATUS=(M A); KIND=(proofs proofs); VERDICT=(accepted accepted)\n'
+                              'REASON=("" ""); N=2; LANDED=()\n'
+                              'lane_landed_from "$4" || exit 9\n'
+                              'for i in "${!PATHS[@]}"; do echo "${PATHS[$i]} ${STATUS[$i]} ${VERDICT[$i]}"; done',
+                              '_', TOOLS / 'batch_lib.sh', functions, self.repo, landing], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.split('\n')[:3], ['proofs/a.lean A accepted', 'proofs/z.lean A rejected',
+                                                       'proofs/b.lean A accepted'])
+
+    def test_recovered_landings_are_counted(self):
+        """r7 (C): a landing pushed but only recovered as landed (a lost confirmation reply: adopt_confirmed; a staged
+        attempt reconciled by _recover, at once or after the fence) counts one landing and its seals, as a push
+        confirmed at once does (r6 counted only the latter); a chain plan (no landing) counts nothing."""
+        seals = [{'commit': 'b' * 40, 'heads': ['c' * 40]}, {'commit': 'd' * 40, 'heads': ['e' * 40]}]
+        landing = dict(owner_before='1' * 40, owner_after='2' * 40, landing=dict(commit='a' * 40, seals=seals))
+        chain = dict(owner_before='1' * 40, owner_after='2' * 40)
+
+        def publisher():
+            p = writer.SolePublisher.__new__(writer.SolePublisher)
+            p.repo, p.root, p.landing_stats, p.owner, p.inflight, p.tips = 'repo', self.root, {}, None, None, None
+            p.log = lambda *a: None
+            return p
+        tips = {writer.MAIN: '3' * 40, writer.JOURNAL: '4' * 40, writer.OWNER: '2' * 40}
+        with patch.object(writer.SolePublisher, 'settled') as settled, \
+                patch.object(writer, 'remote_tips', return_value=tips), patch.object(writer, 'store', return_value='t'):
+            for plan, expected in ((landing, {'landings': 1, 'seals': 2}), (chain, {})):
+                with patch.object(writer, 'reconcile', return_value=True):
+                    p = publisher()
+                    p._recover(plan)
+                    self.assertEqual(p.landing_stats, expected)
+                # (reconciled only after the fence)
+                with patch.object(writer, 'reconcile', side_effect=[False, True]), \
+                        patch.object(writer, 'fence', return_value='2' * 40):
+                    p = publisher()
+                    p._recover(dict(plan, owner_after='2' * 40))
+                    self.assertEqual(p.landing_stats, expected)
+                # (a lost confirmation reply)
+                with patch.object(writer, 'current_plan', return_value=None), patch.object(writer, 'landed', return_value=True):
+                    p = publisher()
+                    p.inflight, p.owner = plan, plan['owner_before']
+                    p.adopt_confirmed(tips)
+                    self.assertEqual(p.landing_stats, expected)
+            self.assertEqual(settled.call_count, 6)
+
+    def test_throttled_seal_reads_keep_what_was_verified(self):
+        """r7 (Codex/Neon A): a GraphQL read GitHub throttles (HTTP 403, 429 or 5xx, a timeout, RATE_LIMITED, too few
+        points left) is told apart from a missing merge (report["throttled"]), starts a backoff (no further read in the
+        process for THROTTLE_SECONDS), and never discards the seal recoveries already verified in the pass; every read
+        ends by the caller's deadline; the chain walk reads at most SEAL_CHAIN_READS times, never on its last step."""
+        repo, landing, seal, seal1, head, tree = 'o/r', 'a' * 40, 'b' * 40, '6' * 40, 'c' * 40, 'd' * 40
+        bot = credit_retries.BOT_EMAIL
+
+        def row(number, h):
+            return dict(number=number, merged=True, mergedAt='2026-12-13T10:00:00Z', createdAt='2026-12-13T09:00:00Z',
+                        baseRefName='main', mergeCommit={'oid': seal}, url=f'https://github.com/{repo}/pull/{number}',
+                        author={'__typename': 'User', 'login': 'author'}, body='', changedFiles=1, headRefOid=h,
+                        files={'totalCount': 1, 'nodes': [{'path': 'proofs/x.lean', 'changeType': 'ADDED'}]})
+
+        def commit(message, parents, author=bot):
+            return dict(message=message, tree=dict(oid=tree), committedDate='2026-12-13T08:00:00Z',
+                        author=dict(email=author), committer=dict(email=author),
+                        parents=dict(totalCount=len(parents), nodes=[dict(oid=p) for p in parents[:1]]))
+
+        def answer(remaining=4000, **objects):
+            return mock.Mock(stdout=json.dumps(dict(data=dict(rateLimit=dict(remaining=remaining), repository=dict(
+                nameWithOwner=repo, **objects)))))
+        sealed = f'[seal] 1 pull requests landed in {landing}\n'
+        land = commit('[land] 2 files (rows 1..2)\n', ['e' * 40])
+
+        def reset():
+            credit_retries._throttled_until[0] = 0.0
+        self.addCleanup(reset)
+        for error in (subprocess.CalledProcessError(1, 'gh', stderr='gh: HTTP 429: too many requests'),
+                      subprocess.CalledProcessError(1, 'gh', stderr='HTTP 502: Bad Gateway'),
+                      subprocess.CalledProcessError(1, 'gh', stderr='HTTP 403: You have exceeded a secondary rate limit'),
+                      subprocess.TimeoutExpired('gh', 15),
+                      answer(remaining=10),
+                      mock.Mock(stdout=json.dumps(dict(errors=[dict(type='RATE_LIMITED', message='slow down')])))):
+            reset()
+            with mock.patch.dict(os.environ, REPO=repo), mock.patch.object(credit_retries.subprocess, 'run') as gh:
+                # (#17's seal names S as its first parent: verified on the first commit read; #18 names a seal whose
+                # chain needs one more read, which GitHub throttles)
+                first = answer(p17=row(17, head), p18=dict(row(18, '8' * 40), mergeCommit={'oid': seal1}))
+                gh.side_effect = [first, answer(c0=commit(sealed, (landing, head)), c1=land,
+                                                c2=commit(sealed, ('5' * 40, '8' * 40))), error]
+                report = {}
+                got = credit_retries.batch_inputs([b'17', b'18'], exact={b'17': (head, landing), b'18': ('8' * 40, landing)},
+                                                  report=report)
+                self.assertEqual(sorted(got), [b'17'], error)
+                self.assertEqual(got[b'17'][0]['merge_commit_sha'], landing)
+                self.assertEqual(report, {'throttled': True}, error)
+                self.assertEqual(gh.call_count, 3)
+                # (the backoff: the next read of the process is not sent, and says throttled)
+                report = {}
+                self.assertEqual(credit_retries.batch_inputs([b'17'], exact={b'17': (head, landing)}, report=report), {})
+                self.assertEqual((report, gh.call_count), ({'throttled': True}, 3))
+        reset()
+        with mock.patch.dict(os.environ, REPO=repo), mock.patch.object(credit_retries.subprocess, 'run') as gh:
+            # (a failure that is not throttling: "missing", as before, no backoff)
+            gh.side_effect = [subprocess.CalledProcessError(1, 'gh', stderr='HTTP 404: Not Found')]
+            report = {}
+            self.assertEqual(credit_retries.batch_inputs([b'17'], exact={b'17': (head, landing)}, report=report), {})
+            self.assertEqual(report, {})
+            # (the deadline: each read's own timeout cut to it; none sent within a second of it)
+            gh.reset_mock()
+            gh.side_effect = [answer(p17=row(17, head)), answer(c0=commit(sealed, (landing, head)), c1=land)]
+            got = credit_retries.batch_inputs([b'17'], exact={b'17': (head, landing)}, deadline=time.monotonic() + 5)
+            self.assertEqual(sorted(got), [b'17'])
+            self.assertTrue(all(call.kwargs['timeout'] <= 5 for call in gh.call_args_list))
+            gh.reset_mock()
+            self.assertEqual(credit_retries.batch_inputs([b'17'], exact={b'17': (head, landing)},
+                                                         deadline=time.monotonic() + 0.5), {})
+            gh.assert_not_called()
+            # (the off-by-one: SEAL_CHAIN_READS reads after the first, all of them used: a chain that needs exactly
+            # that many is followed to S; one that needs more stops after exactly that many, never one more)
+            links = [f'{k}' * 40 for k in (1, 2, 3)]
+            with patch.object(credit_retries, 'SEAL_CHAIN_READS', 2):
+                gh.reset_mock()
+                gh.side_effect = [answer(p17=dict(row(17, head), mergeCommit={'oid': links[0]})),
+                                  answer(c0=commit(sealed, (links[1], head)), c1=land),
+                                  answer(c0=commit(sealed, (links[2], head))),
+                                  answer(c0=commit(sealed, (landing, head)))]
+                self.assertEqual(sorted(credit_retries.batch_inputs([b'17'], exact={b'17': (head, landing)})), [b'17'])
+                self.assertEqual(gh.call_count, 4)
+                gh.reset_mock()
+                gh.side_effect = [answer(p17=dict(row(17, head), mergeCommit={'oid': links[0]})),
+                                  answer(c0=commit(sealed, (links[1], head)), c1=land),
+                                  answer(c0=commit(sealed, (links[2], head))),
+                                  answer(c0=commit(sealed, ('4' * 40, head))),
+                                  AssertionError('a read on the last step')]
+                self.assertEqual(credit_retries.batch_inputs([b'17'], exact={b'17': (head, landing)}), {})
+                self.assertEqual(gh.call_count, 4)
+
     def test_credit_sh_credits_the_landing_a_seal_merged(self):
         """tools/credit.sh with the store's merge (CREDIT_EXPECT_MERGE = S) when GitHub names the seal: S is credited (the
         file read at S), only for a one-parent "[land]" commit whose tree is the seal's, the head a parent of the seal.
@@ -879,15 +1024,18 @@ class LandingReaders(Lanes):
         # (r2: a later seal of the push, the head not among its parents: its subject names S; r6: its first parent is S)
         seal_commit('seal.json', seal, [landing, '8' * 40])
 
-        def credit(message='[land] 1 files (rows 1..1)\n', parents=1, landing_tree=tree):
+        def credit(message='[land] 1 files (rows 1..1)\n', parents=1, landing_tree=tree, landing_author=bot,
+                   landing_committer=bot, **extra):
             (stub / 'landing.json').write_text(json.dumps(dict(sha=landing, tree=dict(sha=landing_tree), message=message,
                                                                parents=[dict(sha='e' * 40)] * parents,
-                                                               committer=dict(date='2026-12-13T08:00:00Z'))))
+                                                               author=dict(email=landing_author),
+                                                               committer=dict(date='2026-12-13T08:00:00Z',
+                                                                              email=landing_committer))))
             work = Path(tempfile.mkdtemp(dir=self.root))
             prepared = work / 'item.json'
             env = {k: v for k, v in os.environ.items() if not k.startswith(('CREDIT_', 'LEDGER_', 'ACTIONS_'))}
             env.update(PATH=f"{stub}:{os.environ['PATH']}", REPO='o/r', OMA_CREDIT_BATCH='1', CREDIT_PREPARE=str(prepared),
-                       CREDIT_EXPECT_HEAD=head, CREDIT_EXPECT_MERGE=landing, CREDIT_RETRY_FILE=os.devnull)
+                       CREDIT_EXPECT_HEAD=head, CREDIT_EXPECT_MERGE=landing, CREDIT_RETRY_FILE=os.devnull, **extra)
             result = subprocess.run(['bash', TOOLS / 'credit.sh', '17'], cwd=work, env=env, capture_output=True,
                                     text=True, timeout=60)
             return result.returncode, json.loads(prepared.read_text()) if prepared.exists() else None
@@ -896,8 +1044,15 @@ class LandingReaders(Lanes):
                          (0, landing, 17, [dict(filename='proofs/x.lean', status='added')]))
         self.assertEqual(item['mergedAt'], '2026-12-13T08:00:00Z')   # (r4: S's own time, not the PR's merged_at)
         for bad in (dict(message='[site] 1 files (claim c1)'), dict(message='[land] 1 files (rows 1..1)', parents=2),
-                    dict(message='[land] 1 files (rows 1..1)', landing_tree='9' * 40)):
+                    dict(message='[land] 1 files (rows 1..1)', landing_tree='9' * 40),
+                    # (r7, C: S itself is identity-checked: authored AND committed by the bot, a "[land] N files (" subject)
+                    dict(landing_author='x@example.com'), dict(landing_committer='x@example.com'),
+                    dict(message='[land] something else\n')):
             self.assertEqual(credit(**bad), (1, None), bad)
+        # (r7, A: every GitHub read ends by the caller's deadline: none left, nothing read and nothing credited)
+        self.assertEqual(credit(CREDIT_PREPARE_UNTIL_US=str(int(time.time() * 1_000_000))), (1, None))
+        self.assertEqual(credit(CREDIT_DEADLINE=str(int(time.time()) - 5)), (1, None))
+        self.assertEqual(credit(CREDIT_DEADLINE=str(int(time.time()) + 120))[0], 0)
         # A seal of another landing: refused.
         seal_commit('seal.json', seal, [landing, head], message=f'[seal] 1 pull requests landed in {"7" * 40}\n')
         self.assertEqual(credit(), (1, None))

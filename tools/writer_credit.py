@@ -423,22 +423,27 @@ def unresolved(root):
     return len(lines)
 
 
-def inputs_for(rows):
+def inputs_for(rows, deadline=None, report=None):
+    """r7: deadline (time.monotonic()) ends every GraphQL read, the seal chains' included; report["throttled"] when
+    GitHub throttled one (credit_retries.batch_inputs): then no further chunk is read."""
     by_number = {str(row['pr']).encode('ascii'): (row['head'], row['merge']) for row in rows}
     numbers = list(by_number)
     if len(numbers) <= INPUT_CHUNK:
-        return batch_inputs(numbers, exact=by_number)
+        return batch_inputs(numbers, exact=by_number, deadline=deadline, report=report)
     inputs = {}
     for start in range(0, len(numbers), INPUT_CHUNK):
+        if report is not None and report.get('throttled'):
+            break
         part = numbers[start:start + INPUT_CHUNK]
-        inputs.update(batch_inputs(part, exact={number: by_number[number] for number in part}))
+        inputs.update(batch_inputs(part, exact={number: by_number[number] for number in part}, deadline=deadline,
+                                   report=report))
     return inputs
 
 
 SOURCE_PATH = re.compile(r"(proofs|statements|reductions)/[A-Za-z0-9_.'-]+\.lean")
 
 
-def merged_sources(rows, inputs):
+def merged_sources(rows, inputs, deadline=None):
     """The merged file of each row with GraphQL inputs, read for up to INPUT_CHUNK rows in one GraphQL query (the blob
     at <merge>:<path>): {number: (path, blob id, bytes)}, kept only when the bytes hash to the blob id. Everything else
     (no answer, a binary or truncated blob, a hash that differs) is left out, and credit.sh reads GitHub for it as
@@ -465,8 +470,12 @@ def merged_sources(rows, inputs):
                  + '){ rateLimit{remaining} repository(owner:$owner,name:$name){ nameWithOwner '
                  + ' '.join(f's{i}:object(expression:$e{i}){{ ... on Blob {{ oid text isBinary isTruncated }} }}'
                             for i in range(len(part))) + ' }}')
+        # (r7: within the reads' deadline, as the inputs' reads)
+        seconds = GRAPHQL_SECONDS if deadline is None else min(GRAPHQL_SECONDS, deadline - time.monotonic())
+        if seconds < 1:
+            break
         try:
-            output = run_capped(['bash', '-c', 'gh api graphql --input -'], GRAPHQL_SECONDS,
+            output = run_capped(['bash', '-c', 'gh api graphql --input -'], seconds,
                                 input=json.dumps({'query': query, 'variables': variables}).encode())
             if output.returncode:
                 continue
@@ -514,6 +523,7 @@ class Pass:
         self.inputs, self.sources = {}, {}
         self.read = 0            # rows of the claim read from GitHub (round 8: read_inputs)
         self.used = [0]          # REST fallbacks so far (bounded)
+        self.throttled = False   # r7: a GraphQL read of this pass was throttled: no REST fallback
         self.memo = {}           # credit_batch's server switch, kept across chunks (and passes: MODE_FILE)
         self.carried = read_mode(root)
         if self.carried is not None:
@@ -578,10 +588,21 @@ class Pass:
             if sum(1 for row in self.rows[:self.read] if self.needs_read(row)) >= READ_AHEAD:
                 break   # enough rows that need a read for every slot: reading more would only release them
             group = self.rows[self.read:self.read + (READ_AHEAD if self.read == 0 else INPUT_CHUNK)]
-            inputs = inputs_for(group)
+            # (r7: the group's reads end by read_end, the budget checked above, the seal chains' reads included:
+            # before, each chain step was a fresh GRAPHQL_SECONDS call, and a 4-seal chain used 84 s of the 90)
+            report = {}
+            inputs = inputs_for(group, deadline=read_end, report=report)
             self.inputs.update(inputs)
-            self.sources.update(merged_sources(group, inputs))
             self.read += len(group)
+            if report.get('throttled'):
+                # (r7: GitHub throttled a read: the rows it did not answer are not "missing", and none of them goes
+                # to credit.sh's REST reads this pass (up to REST_PER_PASS walks of 32 calls each, all throttled too);
+                # nothing more is read, their merged files neither (credit.sh's one REST read of the merge commit
+                # for a row with inputs is bounded as before); the rows read keep what was verified)
+                self.throttled = True
+                self.used[0] = REST_PER_PASS
+                break
+            self.sources.update(merged_sources(group, inputs, deadline=read_end))
         if self.read == 0:
             self.read = min(len(self.rows), READ_AHEAD)
 
@@ -607,6 +628,9 @@ class Pass:
         Round 8: the oldest slow rows go first. Before, the fast rows always did: with enough of them to fill the pass,
         the slow rows were never reached, and the oldest of them was released in its place pass after pass."""
         read = self.rows[:self.read]
+        if self.throttled:
+            # (r7: GitHub throttled this pass's reads: only the rows that read nothing more from it are prepared)
+            return [row for row in read if not self.needs_read(row)]
         picked, rest = [], REST_PER_PASS - self.used[0]
         for row in read:
             if len(picked) >= NO_SOURCE_PER_PASS:

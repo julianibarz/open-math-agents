@@ -14,10 +14,27 @@ trap 'if (( $? != 0 )); then echo "$PR" >> "${CREDIT_RETRY_FILE:-/dev/null}"; fi
 SITE="${OMA_SITE:-https://lefttosolve.com}"
 # The caller may pass the pull request it already read (CREDIT_PR) and the merge commit it just made (MERGE_SHA):
 # then no API call is needed here (the GitHub API budget is shared by every job of the repository).
+# r7: every GitHub read of the expected-merge path (the pull request, S, the seal chain) ends by the caller's deadline:
+# CREDIT_PREPARE_UNTIL_US (epoch microseconds, tools/writer_credit.py prepare) or CREDIT_DEADLINE (epoch seconds), each
+# read GH_READ_SECONDS (15) at most, none started within a second of the deadline (exit 1: retried later, nothing
+# credited). Before, each link of a seal chain was a fresh call without a limit: a 4-seal chain took 84 s of a 90 s pass.
+deadline_us=""
+if [[ ${CREDIT_PREPARE_UNTIL_US:-} =~ ^[0-9]{1,20}$ ]]; then deadline_us=$CREDIT_PREPARE_UNTIL_US
+elif [[ ${CREDIT_DEADLINE:-} =~ ^[0-9]{1,12}$ ]]; then deadline_us=$(( CREDIT_DEADLINE * 1000000 )); fi
+gh_read() {  # gh_read <api path>: the answer, within the deadline; 1 when no time is left or the read fails
+  local t=${GH_READ_SECONDS:-15} us
+  [[ $t =~ ^[1-9][0-9]?$ ]] || t=15
+  if [[ -n $deadline_us ]]; then
+    us=$(( deadline_us - ${EPOCHREALTIME//[!0-9]/} - 1000000 ))
+    (( us >= 1000000 )) || { echo "#$PR: no time left for a GitHub read ($1)" >&2; return 1; }
+    (( us / 1000000 >= t )) || t=$(( us / 1000000 ))
+  fi
+  timeout -k 2 "$t" gh api "$1"
+}
 if [[ -n ${CREDIT_EXPECT_HEAD:-}${CREDIT_EXPECT_MERGE:-} ]]; then
   # Recover only the merge that the atomic writer published. GitHub may
   # still show an open PR or a synthetic merge SHA while processing the push.
-  pr=$(gh api "repos/$REPO/pulls/$PR")
+  pr=$(gh_read "repos/$REPO/pulls/$PR")
   if ! jq -e --argjson number "$PR" --arg head "$CREDIT_EXPECT_HEAD" --arg sha "$CREDIT_EXPECT_MERGE" \
     '.number == $number and .merged == true and .base.ref == "main" and
      .head.sha == $head and .merge_commit_sha == $sha and .changed_files == 1' \
@@ -31,14 +48,17 @@ if [[ -n ${CREDIT_EXPECT_HEAD:-}${CREDIT_EXPECT_MERGE:-} ]]; then
     jq -e --argjson number "$PR" --arg head "$CREDIT_EXPECT_HEAD" \
       '.number == $number and .merged == true and .base.ref == "main" and .head.sha == $head and .changed_files == 1
        and (.merge_commit_sha // "" | test("^[0-9a-f]{40}$"))' <<< "$pr" >/dev/null || exit 1
-    landing=$(gh api "repos/$REPO/git/commits/$CREDIT_EXPECT_MERGE") || exit 1
-    jq -e -n --argjson landing "$landing" --arg s "$CREDIT_EXPECT_MERGE" '
-      ($s | test("^[0-9a-f]{40}$")) and ($landing.message // "" | startswith("[land] "))
-      and ($landing.parents | length) == 1 and ($landing.tree.sha // "" | test("^[0-9a-f]{40}$"))' >/dev/null || exit 1
+    landing=$(gh_read "repos/$REPO/git/commits/$CREDIT_EXPECT_MERGE") || exit 1
     bot='41898282+github-actions[bot]@users.noreply.github.com'   # (tools/writer_publish.py BOT)
+    # (r7: S itself is the publisher's: authored AND committed by the bot, one parent, its subject "[land] N files (...")
+    jq -e -n --argjson landing "$landing" --arg s "$CREDIT_EXPECT_MERGE" --arg bot "$bot" '
+      ($s | test("^[0-9a-f]{40}$"))
+      and ($landing.message // "" | split("\n")[0] | test("^\\[land\\] [0-9]+ files \\("))
+      and $landing.author.email == $bot and $landing.committer.email == $bot
+      and ($landing.parents | length) == 1 and ($landing.tree.sha // "" | test("^[0-9a-f]{40}$"))' >/dev/null || exit 1
     link=$(jq -r .merge_commit_sha <<< "$pr"); chained=0
     for (( k = 0; k < 32; k++ )); do
-      seal=$(gh api "repos/$REPO/git/commits/$link") || exit 1
+      seal=$(gh_read "repos/$REPO/git/commits/$link") || exit 1
       jq -e -n --argjson seal "$seal" --argjson landing "$landing" --arg s "$CREDIT_EXPECT_MERGE" --arg bot "$bot" '
         $seal.author.email == $bot and $seal.committer.email == $bot and ($seal.parents | length) >= 2
         and $seal.tree.sha == $landing.tree.sha
