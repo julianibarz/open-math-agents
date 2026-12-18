@@ -338,7 +338,7 @@ class ClientTest(unittest.TestCase):
                 ingest.graphql('fixture/repo', ingest.QUERY, {}, self.root / 'other', ingest.Budget())
 
     def test_worker_health_backoff_pauses_the_run(self):
-        # r4 item 6: the dispatcher's gh-health.tsv backoff (>= 8 outcomes in 3 min, half failed) pauses us,
+        # r4 item 6: the dispatcher's gh-health.tsv backoff (>= 8 outcomes, half failed) pauses us,
         # checked before the run's first read; the file is only read.
         now = int(ingest.datetime.now(ingest.timezone.utc).timestamp())
         health = self.root / 'gh-health.tsv'
@@ -347,9 +347,13 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(ingest.run(self.root, 'fixture/repo', 5, self.github, self.store, self.fetch), ['throttled'])
         self.assertEqual((self.github.calls, self.store.pages, self.store.fails), ([], [], []))
         self.assertEqual(health.read_text(), before)
+        # r5: an outcome counts for 300 s, as long as the dispatcher's longest pause (merger_backoff.sh)
+        health.write_text(''.join(f'{now - 250} {"F" if i % 2 else "S"}\n' for i in range(8)))
+        with self.assertRaises(ingest.Throttled):
+            ingest.paused(self.root)
         for lines in ([f'{now - 5} F'] * 7,                                   # too few outcomes
                       [f'{now - 5} F'] * 3 + [f'{now - 5} S'] * 5,            # under half failed
-                      [f'{now - 600} F'] * 20):                               # older than 3 min
+                      [f'{now - 600} F'] * 20):                               # older than 5 min
             health.write_text('\n'.join(lines) + '\n')
             ingest.paused(self.root)
 
@@ -485,7 +489,7 @@ class GitTest(unittest.TestCase):
         self.assertFalse((self.root / 'pr-ingest.git.new').exists())
         stamp = int((self.root / 'pr-ingest-gc-at').read_text())
         self.assertLess(abs(stamp - ingest.time.time()), 60)
-        with patch.object(ingest.subprocess, 'run') as run:   # not due: no gc right after creation
+        with patch.object(ingest, 'run_git') as run:   # not due: no gc right after creation
             ingest.collect(self.root)
             run.assert_not_called()
 
@@ -494,14 +498,14 @@ class GitTest(unittest.TestCase):
         ingest.fetch_heads(self.root, [(1, self.head)], ingest.Budget(), False)
         stamp = self.root / 'pr-ingest-gc-at'
         stamp.write_text('0\n')
-        real = subprocess.run
+        real = ingest.run_git
 
         def failing(cmd, *args, **kwargs):
             return subprocess.CompletedProcess(cmd, 137, b'', b'') if 'gc' in cmd else real(cmd, *args, **kwargs)
-        with patch.object(ingest.subprocess, 'run', side_effect=failing):
+        with patch.object(ingest, 'run_git', side_effect=failing):
             ingest.collect(self.root)
         self.assertEqual(stamp.read_text(), '0\n')
-        with patch.object(ingest.subprocess, 'run', side_effect=subprocess.TimeoutExpired(['gc'], 330)):
+        with patch.object(ingest, 'run_git', side_effect=subprocess.TimeoutExpired(['gc'], 330)):
             ingest.collect(self.root)
         self.assertEqual(stamp.read_text(), '0\n')
         ingest.collect(self.root)
@@ -526,7 +530,7 @@ class GitTest(unittest.TestCase):
         fresh.unlink()
         (self.root / 'budget_low').unlink()
         # every fetch and gc runs as timeout -k 15 <limit> git ...: TERM first (git drops its locks), then KILL
-        real, seen = subprocess.run, []
+        real, seen = ingest.run_git, []
 
         def spy(cmd, *args, **kwargs):
             if 'fetch' in cmd or 'gc' in cmd:
@@ -534,17 +538,87 @@ class GitTest(unittest.TestCase):
             return real(cmd, *args, **kwargs)
         second = self.push_pr(2, 'proofs/second.lean')
         (self.root / 'pr-ingest-gc-at').write_text('0\n')
-        with patch.object(ingest.subprocess, 'run', side_effect=spy):
+        with patch.object(ingest, 'run_git', side_effect=spy):
             ingest.fetch_heads(self.root, [(2, second)], ingest.Budget(), False)
             ingest.collect(self.root)
         self.assertEqual(len(seen), 2)
         for cmd in seen:
             self.assertEqual(cmd[:3], ['timeout', '-k', '15'])
-            self.assertEqual(cmd[4], 'git')
+            self.assertEqual(cmd[4:9], list(ingest.GIT))   # r5: no auto maintenance / auto gc
+            self.assertEqual(cmd[4:9], ['git', '-c', 'maintenance.auto=false', '-c', 'gc.auto=0'])
+
+    def stale_lock(self):
+        ingest.fetch_heads(self.root, [(1, self.head)], ingest.Budget(), False)
+        lock = self.root / 'pr-ingest.git/packed-refs.lock'
+        lock.write_text('')
+        old = ingest.time.time() - 11 * 60
+        os.utime(lock, (old, old))
+        (self.root / 'budget_low').touch()   # a run that gets past the locks stops at once
+        return lock
+
+    def test_lock_with_a_live_git_owner_is_kept(self):
+        # r5 (Codex P2): an old lock is removed only while no git process works in pr-ingest.git; else the
+        # run is skipped. The owner is seen by its working directory (-C) and by --git-dir from elsewhere.
+        lock = self.stale_lock()
+        bare = self.root / 'pr-ingest.git'
+        owners = ((['-C', str(bare)], None), ([f'--git-dir={bare}'], self.root),
+                  (['--git-dir', 'pr-ingest.git'], self.root))
+        for args, cwd in owners:
+            owner = subprocess.Popen(['git', *args, 'cat-file', '--batch'], cwd=cwd, stdin=subprocess.PIPE,
+                                     stdout=subprocess.DEVNULL)
+            try:
+                github, store = GitHub(listing([])), Store()
+                self.assertIn(owner.pid, ingest.git_users(bare))
+                self.assertEqual(ingest.run(self.root, 'fixture/repo', 1, github, store, Mock()), ['git-busy'])
+                self.assertTrue(lock.exists())
+                self.assertEqual(github.calls, [])
+            finally:
+                owner.stdin.close()
+                owner.wait()
+        self.assertEqual(ingest.git_users(bare), [])
+        self.assertEqual(ingest.run(self.root, 'fixture/repo', 1, GitHub(listing([])), Store(), Mock()),
+                         ['budget_low'])
+        self.assertFalse(lock.exists())   # leftover, no owner: removed
+
+    def test_lock_is_kept_when_owners_cannot_be_told(self):
+        lock = self.stale_lock()
+        with patch.object(ingest, 'PROC', self.root / 'no-proc'):
+            self.assertIsNone(ingest.git_users(self.root / 'pr-ingest.git'))
+            with patch.object(ingest, 'collect') as collect:
+                self.assertEqual(ingest.run(self.root, 'fixture/repo', 1, GitHub(listing([])), Store(), Mock()),
+                                 ['git-busy'])
+                collect.assert_not_called()
+        self.assertTrue(lock.exists())
+
+    def test_no_git_child_outlives_its_call(self):
+        # r5: git runs in a process group of its own, killed and gone before run_git returns (and so before
+        # the run's lock is released): here a background child of a shell alias, on success and on timeout.
+        for limit, cmd in ((30, 'linger'), (2, 'linger-wait')):
+            aliases = ['-c', "alias.linger=!sleep 60 >/dev/null 2>&1 & echo $! > child",
+                       '-c', "alias.linger-wait=!sleep 60 >/dev/null 2>&1 & echo $! > child; wait"]
+            try:
+                ingest.run_git([*ingest.GIT, '-C', str(self.root), *aliases, cmd], capture_output=True,
+                               timeout=limit)
+            except subprocess.TimeoutExpired:
+                self.assertEqual(cmd, 'linger-wait')
+            pid = int((self.root / 'child').read_text())
+            try:
+                state = (Path('/proc') / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()[0]
+            except FileNotFoundError:
+                state = 'gone'
+            self.assertIn(state, ('gone', 'Z', 'X'), cmd)
+
+    def test_no_gc_while_budget_low(self):
+        ingest.fetch_heads(self.root, [(1, self.head)], ingest.Budget(), False)
+        (self.root / 'pr-ingest-gc-at').write_text('0\n')
+        (self.root / 'budget_low').touch()
+        with patch.object(ingest, 'run_git') as run_git:
+            ingest.collect(self.root)
+            run_git.assert_not_called()
 
     def throttled_fetch(self, reply):
         # One listed PR whose head must be fetched; every fetch of a PR ref answers `reply`.
-        real, fetches = subprocess.run, []
+        real, fetches = ingest.run_git, []
 
         def fake(cmd, *args, **kwargs):
             if any(str(a).startswith('+refs/pull/') for a in cmd):
@@ -554,7 +628,7 @@ class GitTest(unittest.TestCase):
                 return reply
             return real(cmd, *args, **kwargs)
         store = Store(failures=ingest.LENIENT_AFTER)   # lenient: an unthrottled failure would be an exclusion
-        with patch.object(ingest.subprocess, 'run', side_effect=fake):
+        with patch.object(ingest, 'run_git', side_effect=fake):
             answers = ingest.run(self.root, 'fixture/repo', 5, GitHub(listing([node(1, self.head)])), store)
         self.assertEqual(answers, ['throttled'])
         self.assertEqual(len(fetches), 1)                      # no per-PR retry
@@ -598,11 +672,11 @@ class GitTest(unittest.TestCase):
 
     def test_fetch_budget_and_refusals(self):
         refusal = subprocess.CompletedProcess([], 128, '', 'remote: gitmon refuses to schedule us')
-        real = subprocess.run
+        real = ingest.run_git
 
         def fake(cmd, *args, **kwargs):
             return refusal if 'fetch' in cmd else real(cmd, *args, **kwargs)
-        with patch.object(ingest.subprocess, 'run', side_effect=fake):
+        with patch.object(ingest, 'run_git', side_effect=fake):
             with self.assertRaises(ingest.Throttled):   # r3 blocker 2: even lenient, a refusal is no exclusion
                 ingest.fetch_heads(self.root, [(1, self.head), (2, 'e' * 40)], ingest.Budget(fetches=2), True)
         self.assertEqual(len((self.root / 'pr-ingest-failfast.tsv').read_text().split()), 1)
@@ -616,13 +690,13 @@ class GitTest(unittest.TestCase):
     def test_fetch_auth_comes_from_base_config_by_environment(self):
         self.sh('git', '-C', str(self.root / 'base'), 'config', 'http.https://github.com/.extraheader',
                 'AUTHORIZATION: basic c2VjcmV0')
-        real, seen = subprocess.run, []
+        real, seen = ingest.run_git, []
 
         def spy(cmd, *args, **kwargs):
             if 'fetch' in cmd and any(a.startswith('+refs/pull/') for a in cmd):
                 seen.append((cmd, kwargs['env']))
             return real(cmd, *args, **kwargs)
-        with patch.object(ingest.subprocess, 'run', side_effect=spy):
+        with patch.object(ingest, 'run_git', side_effect=spy):
             ingest.fetch_heads(self.root, [(1, self.head)], ingest.Budget(), False)
         (cmd, env), = seen
         self.assertNotIn('c2VjcmV0', ' '.join(cmd))

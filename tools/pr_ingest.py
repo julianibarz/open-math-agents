@@ -13,8 +13,11 @@ alternates: base is a shallow clone gc'd with --prune=now, so a new one is seede
 depth-1 copy of base's main, refs/ingest/base) under refs/ingest/pr/<n>, depth 1, without
 FETCH_HEAD; one run at a time (ROOT/pr-ingest.lock), with its own gc. Every listed head it
 has is pinned by its PR's ref; refs stay (fetch negotiation) until a complete sweep drops
-those of closed or moved PRs. Git runs under timeout -k (TERM, then KILL): git removes its
-lock files on TERM, and a lock file older than 10 minutes is removed under the run's lock.
+those of closed or moved PRs. Git runs with auto maintenance and auto gc off (nothing detaches), under
+timeout -k (TERM, then KILL: git removes its lock files on TERM), in a process group of its own that is
+killed and gone before the call returns, so no git outlives the run's lock. A lock file older than 10
+minutes is removed under the run's lock, and only while no git process works in pr-ingest.git (/proc);
+when that cannot be told, the lock stays and the run is skipped.
 ROOT/base is only read (main's tree, trusted tools): no PR code runs, base is never written.
 Every invocation has a GraphQL request and git fetch budget. Its own rate limits and
 refusals go to pr-ingest-429 / pr-ingest-failfast.tsv (never the review intake's
@@ -30,6 +33,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -69,10 +73,14 @@ OWN = ((LIMITED, 'pr-ingest-429'), (FAILFAST, 'pr-ingest-failfast.tsv'))   # wri
 PAUSES = (('intake-429', 300), ('gh-failfast.tsv', 180), ('pr-ingest-429', 300), ('pr-ingest-failfast.tsv', 180))
 # merger_backoff.sh github_backoff_update: of the worker outcomes in the last HEALTH_WINDOW seconds, at least
 # HEALTH_MIN, half or more failed ('F'): the dispatcher halves its cap and pauses admissions. Read, never written.
-HEALTH_WINDOW, HEALTH_MIN = 180, 8
+# Outcomes up to 300 s old still count: a step-down pauses admissions for up to 300 s (GH_BACKOFF_PAUSE cap).
+HEALTH_WINDOW, HEALTH_MIN = 300, 8
 GC_EVERY = 3600        # seconds between gc of pr-ingest.git
 STALE_LOCK = 600       # seconds: a Git lock file in pr-ingest.git older than this is left by a killed git
 GRACE = ('timeout', '-k', '15')   # git gets TERM at its limit (removes its lock files), KILL 15 s later
+# Every git this tool runs: no auto maintenance or auto gc, which can detach and outlive the run's lock.
+GIT = ('git', '-c', 'maintenance.auto=false', '-c', 'gc.auto=0')
+PROC = Path('/proc')
 CHANGES = ('ADDED', 'MODIFIED', 'DELETED', 'RENAMED', 'COPIED', 'CHANGED')
 STATE = 'SELECT row_to_json(s) FROM merger_handoff.pr_ingest_state s;'
 READ_ERRORS = (RuntimeError, ValueError, OSError, subprocess.SubprocessError)
@@ -251,16 +259,78 @@ def wants_blob(item):
         item['changeType'] == 'ADDED' or item['changeType'] == 'MODIFIED' and item['path'].startswith('proofs/'))
 
 
+def end_group(proc):
+    """SIGKILL proc's process group (its own session) and wait until no live member is left; reap proc."""
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            break
+        except PermissionError:   # the group id was reused by someone else's process: ours are gone
+            break
+        proc.poll()
+        if proc.returncode is not None and not group_alive(proc.pid):
+            break   # only zombies left for init to reap
+        if time.monotonic() > deadline:
+            print('PR intake: a git process survived SIGKILL', flush=True)
+            break
+        time.sleep(0.02)
+    proc.wait()
+
+
+def group_alive(pgid):
+    """A live (non-zombie) process in group pgid; True when /proc cannot tell."""
+    try:
+        pids = [p for p in os.listdir(PROC) if p.isdigit()]
+    except OSError:
+        return True
+    for pid in pids:
+        try:
+            stat = (PROC / pid / 'stat').read_text()
+        except OSError:
+            continue
+        fields = stat[stat.rfind(')') + 2:].split()
+        if len(fields) > 2 and fields[2] == str(pgid) and fields[0] not in 'ZX':
+            return True
+    return False
+
+
+def run_git(cmd, input=None, capture_output=False, text=False, timeout=30, env=None, check=False, stdout=None):
+    """subprocess.run for git, in a session (process group) of its own. However the call ends (done, timed
+    out, interrupted), the whole group is killed and gone before it returns: no git child, remote helper or
+    detached process stays behind holding a lock in pr-ingest.git once the run's lock is released."""
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
+                            stdout=subprocess.PIPE if capture_output else stdout,
+                            stderr=subprocess.PIPE if capture_output else None,
+                            text=text, env=env, start_new_session=True)
+    try:
+        try:
+            out, err = proc.communicate(input, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            end_group(proc)
+            try:
+                out, err = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:   # an escaped child holds the pipes
+                out = err = None
+            raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err) from None
+    finally:
+        end_group(proc)
+    if check and proc.returncode:
+        raise subprocess.CalledProcessError(proc.returncode, cmd, out, err)
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
 def git(repo, *args, env=None):
     # Fail closed: never fetch a missing object implicitly.
-    return subprocess.check_output(['git', '-C', str(repo), *args], text=True, timeout=30,
-                                   env=dict(env or os.environ, GIT_NO_LAZY_FETCH='1')).strip()
+    return run_git([*GIT, '-C', str(repo), *args], capture_output=True, text=True, timeout=30, check=True,
+                   env=dict(env or os.environ, GIT_NO_LAZY_FETCH='1')).stdout.strip()
 
 
 def has_commit(repo, head):
-    return subprocess.run(['git', '-C', str(repo), 'cat-file', '-e', f'{head}^{{tree}}'],
-                          env=dict(os.environ, GIT_NO_LAZY_FETCH='1'), capture_output=True,
-                          timeout=30).returncode == 0
+    return run_git([*GIT, '-C', str(repo), 'cat-file', '-e', f'{head}^{{tree}}'],
+                   env=dict(os.environ, GIT_NO_LAZY_FETCH='1'), capture_output=True,
+                   timeout=30).returncode == 0
 
 
 def ingest_repo(root):
@@ -278,31 +348,84 @@ def ingest_repo(root):
     new = root / 'pr-ingest.git.new'
     shutil.rmtree(new, ignore_errors=True)
     shutil.rmtree(bare, ignore_errors=True)
-    subprocess.run(['git', 'init', '--bare', '-q', str(new)], check=True, timeout=30, stdout=subprocess.DEVNULL)
+    run_git([*GIT, 'init', '--bare', '-q', str(new)], check=True, timeout=30, stdout=subprocess.DEVNULL)
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_ALTERNATE')}
-    subprocess.run([*GRACE, '300', 'git', '-C', str(new), 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head',
-                    '--depth=1', f"file://{(root / 'base').resolve()}", '+HEAD:refs/ingest/base'],
-                   env=dict(env, GIT_NO_LAZY_FETCH='1', GIT_TERMINAL_PROMPT='0'), check=True, capture_output=True,
-                   timeout=330)
+    run_git([*GRACE, '300', *GIT, '-C', str(new), 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head',
+             '--depth=1', f"file://{(root / 'base').resolve()}", '+HEAD:refs/ingest/base'],
+            env=dict(env, GIT_NO_LAZY_FETCH='1', GIT_TERMINAL_PROMPT='0'), check=True, capture_output=True,
+            timeout=330)
     os.rename(new, bare)
     (root / 'pr-ingest-gc-at').write_text(f'{int(time.time())}\n')
     return bare
 
 
+def inside(repo, place):
+    place = os.path.realpath(place)
+    return place == repo or place.startswith(repo + os.sep)
+
+
+def git_users(repo):
+    """pids of the git processes working in repo: their cwd (-C), a --git-dir / -C / path argument or GIT_DIR
+    there. None when that cannot be told (no /proc, or a git process whose details cannot be read)."""
+    repo = os.path.realpath(repo)
+    try:
+        pids = [p for p in os.listdir(PROC) if p.isdigit()]
+    except OSError:
+        return None
+    if not (PROC / 'self/cwd').exists():
+        return None
+    users = []
+    for pid in pids:
+        proc = PROC / pid
+        try:
+            argv = [a.decode(errors='replace') for a in (proc / 'cmdline').read_bytes().split(b'\0') if a]
+            comm = (proc / 'comm').read_text().strip()
+            if not argv or not (os.path.basename(argv[0]).startswith('git') or comm.startswith('git')):
+                continue   # a kernel thread, a zombie or not git
+            cwd = os.readlink(proc / 'cwd')
+            environ = (proc / 'environ').read_bytes().split(b'\0')
+        except (FileNotFoundError, ProcessLookupError):
+            continue   # exited meanwhile
+        except OSError:
+            return None
+        places = [cwd] + [os.path.join(cwd, a.split('=', 1)[1] if a.startswith('--git-dir=') else a)
+                          for a in argv[1:]]
+        places += [os.path.join(cwd, e[8:].decode(errors='replace')) for e in environ if e.startswith(b'GIT_DIR=')]
+        if any(inside(repo, place) for place in places):
+            users.append(int(pid))
+    return users
+
+
 def clear_stale_locks(root):
-    """Under the run's lock (nothing else writes pr-ingest.git): a Git lock file older than STALE_LOCK was
-    left by a killed git (shallow.lock, packed-refs.lock, a ref's .lock) and would fail every later fetch."""
+    """Under the run's lock (no other run of this tool, and every git of an earlier run is gone): a Git lock
+    file older than STALE_LOCK (shallow.lock, packed-refs.lock, a ref's .lock) was left by a killed git and
+    would fail every later fetch. It is removed only while no git process works in pr-ingest.git. False when
+    one does, or that cannot be told: the lock stays and this run is skipped."""
     bare = Path(root) / 'pr-ingest.git'
     if not bare.is_dir():
-        return
+        return True
     now = time.time()
+    stale = []
     for path in bare.rglob('*.lock'):
         try:
             if path.is_file() and now - path.stat().st_mtime > STALE_LOCK:
-                path.unlink()
-                print(f'PR intake: removed a stale {path.relative_to(bare)}', flush=True)
+                stale.append(path)
         except OSError:
             pass
+    if not stale:
+        return True
+    users = git_users(bare)
+    if users != []:
+        shown = 'cannot tell whether a git process uses it' if users is None else f'git pid {users[0]} uses it'
+        print(f'PR intake: skipped: {stale[0].relative_to(bare)} left in pr-ingest.git, {shown}', flush=True)
+        return False
+    for path in stale:
+        try:
+            path.unlink()
+            print(f'PR intake: removed a stale {path.relative_to(bare)}', flush=True)
+        except OSError:
+            pass
+    return True
 
 
 def prune_refs(root, db):
@@ -317,35 +440,39 @@ def prune_refs(root, db):
     drop = [f'delete {ref}' for ref, oid in (line.split() for line in refs)
             if f"{ref.rsplit('/', 1)[1]}:{oid}" not in keep]
     if drop:
-        subprocess.run(['git', '-C', str(bare), 'update-ref', '--stdin'], input='\n'.join(drop) + '\n',
-                       text=True, check=True, timeout=30)
+        run_git([*GIT, '-C', str(bare), 'update-ref', '--stdin'], input='\n'.join(drop) + '\n',
+                text=True, check=True, timeout=30)
 
 
 def collect(root):
-    """pr-ingest.git's own occasional gc (base's gc never touches it). Under the run's lock."""
+    """pr-ingest.git's own occasional gc (base's gc never touches it). Under the run's lock; not while
+    budget_low asks for less load."""
     bare, stamp = Path(root) / 'pr-ingest.git', Path(root) / 'pr-ingest-gc-at'
     try:
         last = int(stamp.read_text())
     except (OSError, ValueError):
         last = 0
     now = int(datetime.now(timezone.utc).timestamp())
-    if not (bare / 'HEAD').is_file() or now - last < GC_EVERY:
+    if not (bare / 'HEAD').is_file() or now - last < GC_EVERY or (Path(root) / 'budget_low').exists():
         return
     try:
-        done = subprocess.run([*GRACE, '300', 'git', '-C', str(bare), 'gc', '-q', '--prune=now'],
-                              capture_output=True, timeout=330)
+        done = run_git([*GRACE, '300', *GIT, '-C', str(bare), 'gc', '-q', '--prune=now'],
+                       capture_output=True, timeout=330)
     except subprocess.TimeoutExpired:
+        print('PR intake: gc of pr-ingest.git timed out', flush=True)
         return
     if done.returncode == 0:   # a failed or killed gc is retried at the next run
         stamp.write_text(f'{now}\n')
+    else:
+        print(f'PR intake: gc of pr-ingest.git failed (exit {done.returncode})', flush=True)
 
 
 def remote(base):
     """base's origin URL and its own http.* / url.* settings (actions/checkout's extraheader), added to the
     environment's config for the fetch only: never argv, never written to disk."""
     url = git(base, 'remote', 'get-url', 'origin')
-    found = subprocess.run(['git', '-C', str(base), 'config', '--local', '--get-regexp', r'^(http|url)\.'],
-                           capture_output=True, text=True, timeout=30).stdout
+    found = run_git([*GIT, '-C', str(base), 'config', '--local', '--get-regexp', r'^(http|url)\.'],
+                    capture_output=True, text=True, timeout=30).stdout
     pairs = [line.split(' ', 1) for line in found.splitlines() if ' ' in line]
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_ALTERNATE')}
     count = int(env.get('GIT_CONFIG_COUNT', '0') or 0)
@@ -365,8 +492,8 @@ def fetch_heads(root, prs, budget, lenient):
     missing = [(n, h) for n, h in prs if not has_commit(bare, h)]
     held = [f'update refs/ingest/pr/{n} {h}' for n, h in prs if (n, h) not in missing]
     if held:   # pin every cached head by its own PR's ref: the ref that brought it may be pruned
-        subprocess.run(['git', '-C', str(bare), 'update-ref', '--stdin'], input='\n'.join(held) + '\n',
-                       text=True, check=True, timeout=30, env=dict(os.environ, GIT_NO_LAZY_FETCH='1'))
+        run_git([*GIT, '-C', str(bare), 'update-ref', '--stdin'], input='\n'.join(held) + '\n',
+                text=True, check=True, timeout=30, env=dict(os.environ, GIT_NO_LAZY_FETCH='1'))
     if not missing:
         return {}, set()
     url, env = remote(Path(root) / 'base')
@@ -375,10 +502,10 @@ def fetch_heads(root, prs, budget, lenient):
         paused(root)
         budget.fetch()
         try:
-            done = subprocess.run([*GRACE, '90', 'git', '-C', str(bare), 'fetch', '--quiet', '--no-tags',
-                                   '--no-write-fetch-head', '--depth=1', url,
-                                   *(f'+refs/pull/{n}/head:refs/ingest/pr/{n}' for n, _ in part)],
-                                  env=env, capture_output=True, text=True, timeout=120)
+            done = run_git([*GRACE, '90', *GIT, '-C', str(bare), 'fetch', '--quiet', '--no-tags',
+                            '--no-write-fetch-head', '--depth=1', url,
+                            *(f'+refs/pull/{n}/head:refs/ingest/pr/{n}' for n, _ in part)],
+                           env=env, capture_output=True, text=True, timeout=120)
         except subprocess.TimeoutExpired as timed_out:
             note_github(root, timed_out.stderr)   # a throttle signal before the limit stops the run
             return False, 'timed out'
@@ -550,7 +677,9 @@ def run(root, repo, pages, read=graphql, db=store, fetch=fetch_heads, budget=Non
             return ['busy']
         throttled = False
         try:
-            clear_stale_locks(root)
+            if not clear_stale_locks(root):   # a git process works in pr-ingest.git (or /proc cannot tell)
+                answers.append('git-busy')
+                throttled, pages = True, 0
             for _ in range(pages):
                 if (Path(root) / 'budget_low').exists():
                     answers.append('budget_low')
@@ -573,7 +702,7 @@ def run(root, repo, pages, read=graphql, db=store, fetch=fetch_heads, budget=Non
                 if answer == 'complete':
                     prune_refs(root, db)
                     break
-            if not throttled:   # no gc while GitHub or the dispatcher asks for less load
+            if not throttled:   # no gc while GitHub or the dispatcher asks for less load, or a git is busy
                 collect(root)
         finally:
             try:
