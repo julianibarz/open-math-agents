@@ -531,7 +531,8 @@ class RetryRecovery(unittest.TestCase):
                 self.assertIsNone(module.merged_input(repo, number, {**row, **change}))
         reply = {"data": {"rateLimit": {"remaining": 4000},
                           "repository": {"nameWithOwner": repo, "p17": row}}}
-        with mock.patch.dict(os.environ, REPO=repo), mock.patch.object(module.subprocess, "run") as gh:
+        # (r11: the read goes through run_capped, a session of its own killed whole at its time)
+        with mock.patch.dict(os.environ, REPO=repo), mock.patch.object(module, "run_capped") as gh:
             gh.return_value.stdout = json.dumps(reply)
             self.assertEqual(module.batch_inputs([number]), {number: (pr, files)})
             exact = {number: ("b" * 40, "a" * 40)}
@@ -861,6 +862,89 @@ class ChildDeadline(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertLess(time.monotonic() - began, 12, result.stderr)
 
+
+
+class Round11(unittest.TestCase):
+    """r11 (landing-batch r10 review): the bulk flush with nothing mocked (P1), the GraphQL read killed whole at its
+    time, and credit.sh's ledger read ending by CREDIT_DEADLINE."""
+
+    def test_a_bulk_pass_flushes_through_the_real_run_capped(self):
+        """P1 (Codex/Neon, reproduced): retry_bulk's flush called child_run(..., check=False), and run_capped handed
+        check to Popen: a TypeError on every flush, so no bulk credit was ever sent. Nothing mocked here: the real
+        child_run and run_capped run a real (stub) credit.sh, once per number and once with --batch."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "base/tools").mkdir(parents=True)
+            (root / "base/tools/credit.sh").write_text(
+                '#!/usr/bin/env bash\n'
+                'echo "$*" >> "$CALLS"\n'
+                'if [[ $1 == --batch ]]; then jq -c \'{id, state: "ok"}\' "$2" > "$3"; exit 0; fi\n'
+                'printf \'{"pr": %s}\\n\' "$1" > "$CREDIT_PREPARE"; echo \'{"prepared":true}\'\n')
+            inbox = root / "credit_retry.txt"
+            inbox.write_text("1\n2\n3\n")
+            calls = root / "calls"
+            with mock.patch.dict(os.environ, {"OMA_CREDIT_BATCH": "1", "CREDIT_RETRY_FILE": str(inbox),
+                                              "CALLS": str(calls), "CREDIT_RETRY_SECONDS": "60"}):
+                module.retry(root, module.pending(root))
+                left = set(module.pending(root))
+            lines = calls.read_text().splitlines()
+            self.assertEqual(lines[:3], ["1", "2", "3"])
+            self.assertEqual(len(lines), 4)
+            self.assertTrue(lines[3].startswith("--batch "), lines)
+            self.assertEqual(left, set())   # (all three confirmed by the flush; r10: TypeError, none sent)
+
+    def test_the_graphql_read_is_killed_whole_at_its_time(self):
+        """Partly closed in r10 (Codex): graphql() still used subprocess.run(timeout=), which killed the gh only;
+        what it had started read on (and held the pipe, so the read itself ran past its time)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pids = root / "pids"
+            (root / "gh").write_text('#!/usr/bin/env bash\nsleep 60 & echo $! >> "$PIDS"\nwait\n')
+            (root / "gh").chmod(0o755)
+            module._throttled_until[0] = 0   # (an earlier case's backoff: this read must be sent)
+            began = time.monotonic()
+            try:
+                with mock.patch.dict(os.environ, {"PATH": f"{root}:{os.environ['PATH']}", "PIDS": str(pids)}):
+                    with self.assertRaises(module.Throttled):
+                        module.graphql({"query": "{}"}, deadline=time.monotonic() + 2)
+                self.assertLess(time.monotonic() - began, 12)
+                time.sleep(0.3)
+                self.assertEqual(len(pids.read_text().split()), 1)
+                self.assertEqual(live(pids), [])
+            finally:
+                module._throttled_until[0] = 0
+                for pid in (pids.read_text().split() if pids.exists() else ()):
+                    try:
+                        os.kill(int(pid), signal.SIGKILL)
+                    except OSError:
+                        pass
+
+    def test_the_ledger_read_ends_by_credit_deadline(self):
+        """Partly closed in r10 (Codex): credit.sh's preparation gave ledger_entry.py's raw read the time left before
+        CREDIT_PREPARE_UNTIL_US only; a child of the retry pass or of the sweep (CREDIT_DEADLINE) gave it 40 s."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tools").mkdir()
+            (root / "tools/credit.sh").write_bytes(HELPER.with_name("credit.sh").read_bytes())
+            (root / "tools/ledger_entry.py").write_text("import time\ntime.sleep(30)\n")
+            (root / "gh").write_text("#!/bin/sh\nexit 1\n")
+            (root / "gh").chmod(0o755)
+            pr = dict(number=17, merged=True, base={"ref": "main"}, head={"sha": "a" * 40}, merge_commit_sha="b" * 40,
+                      user={"login": "author"}, html_url="https://github.com/owner/repo/pull/17", body="")
+            (root / "pr.json").write_text(json.dumps(pr))
+            (root / "files.json").write_text(json.dumps([{"filename": "proofs/x.lean", "status": "added"}]))
+            env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "REPO": "owner/repo",
+                   "OMA_CREDIT_BATCH": "1", "CREDIT_PREPARE": str(root / "item.json"), "CREDIT_PR": str(root / "pr.json"),
+                   "CREDIT_FILES": str(root / "files.json"), "MERGE_SHA": "b" * 40, "LEDGER_FILE": str(root / "ledger"),
+                   "CREDIT_RETRY_FILE": os.devnull, "GIT_CEILING_DIRECTORIES": str(root),
+                   "CREDIT_DEADLINE": str(int(time.time()) + 5)}
+            env.pop("CREDIT_PREPARE_UNTIL_US", None)
+            began = time.monotonic()
+            result = subprocess.run(["bash", root / "tools/credit.sh", "17"], cwd=root, env=env, capture_output=True,
+                                    text=True, timeout=60)
+            self.assertLess(time.monotonic() - began, 12, result.stderr)   # (r10: the whole 30 s read)
+            self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+            self.assertFalse((root / "item.json").exists())
 
 if __name__ == "__main__":
     unittest.main()

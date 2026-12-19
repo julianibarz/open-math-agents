@@ -798,7 +798,7 @@ class LandingReaders(Lanes):
             return answer(c0=commit(seal_message, parents=seal_parents, **seal),
                           c1=commit(message, parents=['e' * 40] * parents, author=land_author, committer=land_committer,
                                     at=at))
-        with mock.patch.dict(os.environ, REPO=repo), mock.patch.object(credit_retries.subprocess, 'run') as gh:
+        with mock.patch.dict(os.environ, REPO=repo), mock.patch.object(credit_retries, 'run_capped') as gh:
             gh.side_effect = [mock.Mock(stdout=json.dumps(first)), second()]
             entries = credit_retries.batch_inputs([number], exact={number: (head, landing)})
             self.assertEqual(entries[number][0]['merge_commit_sha'], landing)
@@ -979,7 +979,7 @@ class LandingReaders(Lanes):
                       answer(remaining=10),
                       mock.Mock(stdout=json.dumps(dict(errors=[dict(type='RATE_LIMITED', message='slow down')])))):
             reset()
-            with mock.patch.dict(os.environ, REPO=repo), mock.patch.object(credit_retries.subprocess, 'run') as gh:
+            with mock.patch.dict(os.environ, REPO=repo), mock.patch.object(credit_retries, 'run_capped') as gh:
                 # (#17's seal names S as its first parent: verified on the first commit read; #18 names a seal whose
                 # chain needs one more read, which GitHub throttles)
                 first = answer(p17=row(17, head), p18=dict(row(18, '8' * 40), mergeCommit={'oid': seal1}))
@@ -997,7 +997,7 @@ class LandingReaders(Lanes):
                 self.assertEqual(credit_retries.batch_inputs([b'17'], exact={b'17': (head, landing)}, report=report), {})
                 self.assertEqual((report, gh.call_count), ({'throttled': True}, 3))
         reset()
-        with mock.patch.dict(os.environ, REPO=repo), mock.patch.object(credit_retries.subprocess, 'run') as gh:
+        with mock.patch.dict(os.environ, REPO=repo), mock.patch.object(credit_retries, 'run_capped') as gh:
             # (a failure that is not throttling: "missing", as before, no backoff)
             gh.side_effect = [subprocess.CalledProcessError(1, 'gh', stderr='HTTP 404: Not Found')]
             report = {}
@@ -1008,7 +1008,7 @@ class LandingReaders(Lanes):
             gh.side_effect = [answer(p17=row(17, head)), answer(c0=commit(sealed, (landing, head)), c1=land)]
             got = credit_retries.batch_inputs([b'17'], exact={b'17': (head, landing)}, deadline=time.monotonic() + 5)
             self.assertEqual(sorted(got), [b'17'])
-            self.assertTrue(all(call.kwargs['timeout'] <= 5 for call in gh.call_args_list))
+            self.assertTrue(all(call.args[1] <= 5 for call in gh.call_args_list))   # (r11: run_capped(command, seconds))
             gh.reset_mock()
             self.assertEqual(credit_retries.batch_inputs([b'17'], exact={b'17': (head, landing)},
                                                          deadline=time.monotonic() + 0.5), {})
@@ -1323,33 +1323,29 @@ class LandingReaders(Lanes):
             f'1002 {s} 8 {h8} 2 {dig} -', f'1002 {s} 9 {h9} - - -', f'1000 {b} 7 {h7} 3 {dig} {base}',
             f'999 {x} 12 {h7} - - -']))
 
-    def test_a_legacy_land_and_its_seal_in_two_chunks(self):
-        """r10 (Codex 5, reproduced): a [land] commit without an Unlanded: line (before r8) owes its [batch]-lane pull
-        request's report through the head its seal names. Discovery reads main in chunks: when one ends between the
-        [land] commit and its seal, the [land] commit's pull request is carried (<pending out>) and joined with the seal
-        in the next chunk (<pending in>). r9: 1 obligation on the combined log, 0 + 0 on the split."""
-        bot, s, seal, b, h9, base = writer.BOT[3].split('=', 1)[1], 'a' * 40, 'b' * 40, 'c' * 40, '9' * 40, '0' * 40
+    def test_a_chunk_never_ends_between_a_land_and_its_seals(self):
+        """r11 (Codex 5, r10 review b): a [land] commit without an Unlanded: line (before r8) owes its [batch]-lane pull
+        request's report through the head its seal names, so the two must be read in one log. The seals follow S on
+        main's first-parent line (pushed with it), and a discovery chunk is never cut between them (notify_chunk_end:
+        read oldest first, the chunk goes on over the seals after its end; the catch-up, read newest first, goes on
+        past its oldest seals to S: tests/test_batch_pr.sh 18s). r10 carried S in <pending> and dropped it after 7
+        days."""
+        bot, s, seal, seal2, b, h9, base = (writer.BOT[3].split('=', 1)[1], 'a' * 40, 'b' * 40, 'd' * 40, 'c' * 40,
+                                            '9' * 40, '0' * 40)
+        sealed = f'[seal] 1 pull requests landed in {s}'
+        lines = [f'{"1" * 40}\t{base}\t[batch] 1 files from @alice (#7)', f'{s}\t{base}\t[land] 1 files (rows 1..1)',
+                 f'{seal}\t{s} {h9}\t{sealed}', f'{seal2}\t{seal} {h9}\t{sealed}', f'{"2" * 40}\t{seal2}\tother']
+        ends = [int(self.lib('notify_chunk_end "$@"', k, *lines).stdout) for k in range(1, 6)]
+        self.assertEqual(ends, [1, 4, 4, 4, 5])   # (a chunk of 2 or 3 would hold S without both its seals)
 
         def entry(commit, parents, body, at):
             return f'\x01{commit} {" ".join(parents)}\t{bot}\t{bot}\t{at}\n{body}\n'
         older = entry(s, [base], f'[land] 1 files (rows 1..1)\n\nFile: 1 proofs/b.lean {b} @dave pr#9', at=1002)
-        newer = entry(seal, [s, h9], f'[seal] 1 pull requests landed in {s}\n\nSealed: #9 {h9}', at=1003)
-        want = [f'1002 {s} 9 {h9} - - -']
+        newer = entry(seal, [s, h9], f'{sealed}\n\nSealed: #9 {h9}', at=1003)
         whole = self.lib('landing_obligations', data=(newer + older).encode())
-        self.assertEqual(whole.stdout.decode().splitlines(), want)
-        work = Path(tempfile.mkdtemp(dir=self.root))
-        for name in ('none', 'carried', 'carried2', 'carried3'):   # (as notify_sweep makes <pending out> first)
-            (work / name).write_text('')
-        first = self.lib('landing_obligations "$1" "$2"', work / 'none', work / 'carried', data=older.encode())
-        self.assertEqual(first.stdout.decode().splitlines(), [])
-        self.assertEqual((work / 'carried').read_text().splitlines(), [f'1002 {s} 9'])
-        second = self.lib('landing_obligations "$1" "$2"', work / 'carried', work / 'carried2', data=newer.encode())
-        self.assertEqual(second.stdout.decode().splitlines(), want)
-        self.assertEqual((work / 'carried2').read_text(), '')
-        # (not sealed in this chunk either: carried on)
-        third = self.lib('landing_obligations "$1" "$2"', work / 'carried', work / 'carried3', data=b'')
-        self.assertEqual(third.stdout.decode(), '')
-        self.assertEqual((work / 'carried3').read_text().splitlines(), [f'1002 {s} 9'])
+        self.assertEqual(whole.stdout.decode().splitlines(), [f'1002 {s} 9 {h9} - - -'])
+        # (a log that holds S without its seal owes nothing from it: never the case for a chunk, as above)
+        self.assertEqual(self.lib('landing_obligations', data=older.encode()).stdout, b'')
 
     def test_report_parts_are_deterministic_and_split_long_lines(self):
         """r8: report_py parts cuts a report into parts under the limit, at line boundaries, a line longer than a part

@@ -80,6 +80,10 @@ jobs:
       BATCH_MAP_KEEP: /mnt/oma/open-map
       # the landing reports still owed (tools/batch_lib.sh notify_sweep; restored and saved around the work below)
       BATCH_NOTIFY_STATE: /mnt/oma/batch-notify
+      # r11 (Codex/Neon c): a FIXED floor for the reports landings from before r8 (no Unlanded: line) owe, the same on
+      # every job and every catch-up (r10: unset, "now - 72 h", so a catch-up dropped older ones): 2026-12-18 00:00 UTC,
+      # the maintainer's report policy; the repository variable BATCH_NOTIFY_SINCE (epoch seconds) overrides it
+      BATCH_NOTIFY_SINCE: ${{ vars.BATCH_NOTIFY_SINCE || '1797552000' }}
       LANES: "3"
       # a site file behind an earlier open pull request or batch from another author is asked about again after 6 hours,
       # not 2 (tools/site_batch.sh; the same rule: that one still goes first, and the week's bound is unchanged). The
@@ -303,7 +307,8 @@ jobs:
       # landing read, the rotating cursor), kept across jobs in a cache of their own: restored and saved by the jobs that
       # sweep (the loop's shard 0, a maintainer's credit_only run; one at a time: the concurrency group batch-pr), on main
       # only. r10: a missed restore (a first run, an evicted cache) catches up from main's history, resumably (never r9's
-      # 72-hour window); a failed one is not saved over (below).
+      # 72-hour window); a failed one is not saved over (below). r11: the catch-up reads back from main's tip, a chunk a
+      # sweep, while new landings are read and reported first (tools/batch_lib.sh notify_sweep).
       - uses: actions/cache/restore@v4
         id: notify_restore
         if: ${{ github.ref == 'refs/heads/main' && format('{0}', matrix.shard) == '0' && !inputs.lane && !inputs.pr && !inputs.dry_run && !inputs.site_release }}

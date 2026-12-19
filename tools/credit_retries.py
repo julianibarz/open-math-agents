@@ -201,8 +201,10 @@ def graphql(payload, deadline=None):
     if seconds < 1:
         raise ValueError("no time left for a GraphQL read")
     try:
-        output = subprocess.run(["bash", "-c", "gh api graphql --input -"], input=json.dumps(payload),
-                                capture_output=True, text=True, timeout=seconds, check=True)
+        # (r11: in a session of its own, killed whole at its time (run_capped): subprocess.run's timeout killed the gh
+        # only, and what it had started read on past the deadline)
+        output = run_capped(["bash", "-c", "gh api graphql --input -"], seconds, input=json.dumps(payload),
+                            text=True, check=True)
     except subprocess.TimeoutExpired:
         raise throttle() from None
     except subprocess.CalledProcessError as error:
@@ -421,17 +423,18 @@ def kill_session(leader, known=()):
         members = session_members(leader) - {os.getpid()}
 
 
-def run_capped(command, seconds, **options):
+def run_capped(command, seconds, *, input=None, check=False, capture_output=None, **options):
     """subprocess.run in its own session, killed whole after `seconds`: a timeout must also stop the curl, gh, git or
     python a script started (subprocess.run's timeout kills only the script, and its children read on), including the
     ones GNU timeout put in a process group of their own (round 3: kill_session). r10: stdout/stderr may be given (the
-    default is a pipe for each)."""
+    default is a pipe for each). r11 (Codex/Neon P1): subprocess.run's own keywords are taken as subprocess.run takes
+    them (check raises CalledProcessError; capture_output is the default pipes), never handed to Popen: r10 passed
+    check=False through, and every bulk flush died of a TypeError."""
     streams = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    streams.update((k, v) for k, v in options.items() if k in ('stdout', 'stderr'))
-    with subprocess.Popen(command, start_new_session=True, **streams,
-                          **{k: v for k, v in options.items() if k not in ('input', 'stdout', 'stderr')}) as process:
+    streams.update((k, options.pop(k)) for k in ('stdout', 'stderr') if k in options)
+    with subprocess.Popen(command, start_new_session=True, **streams, **options) as process:
         try:
-            stdout, stderr = process.communicate(options.get('input'), timeout=seconds)
+            stdout, stderr = process.communicate(input, timeout=seconds)
         except subprocess.TimeoutExpired:
             kill_session(process.pid)
             try:
@@ -439,6 +442,8 @@ def run_capped(command, seconds, **options):
             except subprocess.TimeoutExpired:
                 pass   # a child that left the group holds the pipes: give up on its output
             raise
+    if check and process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, command, stdout, stderr)
     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
@@ -622,7 +627,7 @@ def retry_bulk(root, work, limit, exact, numbers, outcomes, deadline=None):
             source.write_text("".join(json.dumps(entry) + "\n" for entry in entries))
             output.write_text("")
             if child_run(["bash", tool, "--batch", source, output], deadline, BULK_SECONDS, cwd=directory,
-                         env={**os.environ, "CREDIT_RETRY_FILE": os.devnull}, check=False) is None:
+                         env={**os.environ, "CREDIT_RETRY_FILE": os.devnull}) is None:
                 # (r9: no time left to send them: none is done, the next pass prepares them again)
                 outcomes["no_time"] = outcomes.get("no_time", 0) + len(entries)
                 entries.clear()

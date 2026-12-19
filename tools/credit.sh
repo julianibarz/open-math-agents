@@ -231,10 +231,12 @@ if [[ ${OMA_CREDIT_BATCH:-0} == 1 && -n ${CREDIT_PREPARE:-} ]]; then
   done_ledger=not_needed
   if [ -n "${LEDGER_FILE:-}" ]; then
     left=40 read_until=""
-    if [[ -z $blob && ${CREDIT_PREPARE_UNTIL_US:-} =~ ^[0-9]{1,20}$ ]]; then
-      us=$(( CREDIT_PREPARE_UNTIL_US - ${EPOCHREALTIME//[!0-9]/} - 1000000 ))
+    # (r11: the caller's deadline, either form (deadline_us above: CREDIT_PREPARE_UNTIL_US, else CREDIT_DEADLINE); r10
+    # read CREDIT_PREPARE_UNTIL_US only, so a retry pass's or the sweep's child gave the raw read its whole 40 s)
+    if [[ -z $blob && -n $deadline_us ]]; then
+      us=$(( deadline_us - ${EPOCHREALTIME//[!0-9]/} - 1000000 ))
       if (( us >= 40000000 )); then left=40; elif (( us >= 100000 )); then left=$(printf '%d.%06d' $(( us / 1000000 )) $(( us % 1000000 ))); else left=""; fi
-      read_until=$(( CREDIT_PREPARE_UNTIL_US - 2000000 ))
+      read_until=$(( deadline_us - 2000000 ))
     fi
     if [ -z "$left" ]; then echo '{"prepared":false,"ledger":"no time"}'; exit 75; fi
     status=0; ledger "$left" prepare "$read_until" || status=$?

@@ -449,16 +449,20 @@ case "${1:-}" in
             # workflow runs on them) written once all its credit went through. A batch marked
             # refs/tags/batch-credit/ok/<PR>/<due> (credited at merge but for held files) is visited once that time has come,
             # for the held files only.
-    git -C "$WS" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" || { echo "cannot fetch main" >&2; exit 1; }
     now=$(date +%s)
+    sweep_calls=${BATCH_SWEEP_CALLS:-400}; [[ $sweep_calls =~ ^[1-9][0-9]{0,4}$ ]] || sweep_calls=400
+    sweep_secs=${BATCH_SWEEP_SECONDS:-3600}; [[ $sweep_secs =~ ^[1-9][0-9]{0,5}$ ]] || sweep_secs=3600
+    child_secs=${BATCH_SWEEP_CHILD_SECONDS:-300}; [[ $child_secs =~ ^[1-9][0-9]{0,4}$ ]] || child_secs=300
+    sweep_until=${SWEEP_DEADLINE:-$(( now + sweep_secs ))}; [[ $sweep_until =~ ^[0-9]{1,12}$ ]] || sweep_until=$(( now + sweep_secs ))
+    # (r11: the fetch of main ends by the sweep's deadline too, 300 s at most: r10's had no limit)
+    fetch_secs=$(( sweep_until - now - 5 )); (( fetch_secs <= 300 )) || fetch_secs=300
+    (( fetch_secs >= 5 )) && timeout -k 10 "$fetch_secs" git -C "$WS" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" ||
+      { echo "cannot fetch main (by the sweep's deadline)" >&2; exit 1; }
     # (r8: ONE GitHub budget for the whole sweep, the credit children included (tools/batch_lib.sh gh_budget_install):
     # BATCH_SWEEP_CALLS (400) gh calls, the deadline (SWEEP_DEADLINE, else BATCH_SWEEP_SECONDS (3600) from now), checked
     # before every call, and a shared cooldown after an HTTP 403 or 429)
     gh_budget_install "$(git -C "$WS" rev-parse --absolute-git-dir)/batch-sweep-gh" || { echo "cannot set the sweep's GitHub budget" >&2; exit 1; }
-    sweep_calls=${BATCH_SWEEP_CALLS:-400}; [[ $sweep_calls =~ ^[1-9][0-9]{0,4}$ ]] || sweep_calls=400
-    sweep_secs=${BATCH_SWEEP_SECONDS:-3600}; [[ $sweep_secs =~ ^[1-9][0-9]{0,5}$ ]] || sweep_secs=3600
-    child_secs=${BATCH_SWEEP_CHILD_SECONDS:-300}; [[ $child_secs =~ ^[1-9][0-9]{0,4}$ ]] || child_secs=300
-    export GH_BUDGET_CAP=$sweep_calls GH_BUDGET_UNTIL=${SWEEP_DEADLINE:-$(( now + sweep_secs ))}
+    export GH_BUDGET_CAP=$sweep_calls GH_BUDGET_UNTIL=$sweep_until
     # (r8: the landing reports still owed (tools/batch_lib.sh notify_sweep) go first, within their own share of the
     # budget: the credit below can take every call that is left, never theirs)
     (( DRY_RUN )) || notify_sweep
