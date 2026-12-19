@@ -1741,13 +1741,26 @@ post_wait() {
 gh_rate_limited() {
   cat -- "$@" 2>/dev/null | tr -d '\r' | grep -qiE '^HTTP/[0-9.]+ 429|HTTP 429|rate limit|abuse detection|^x-ratelimit-remaining: 0$'
 }
+# GH_HEADER_BLOCKS (r12, Codex 5): awk over gh --include output: hdr is 1 on the lines of a header block (a status line
+# "HTTP/<v> <code>", its headers, to the blank line), 0 after; a block is followed by another only when its status was
+# 1xx or 3xx (a 100 Continue, a redirect) and the next line is a status line: anything else is the body (never cut).
+# A new block resets v (the caller's value); off is the byte offset of the body (C locale: length in bytes).
+GH_HEADER_BLOCKS='
+  !hdr && (NR == 1 || more) && /^HTTP\/[0-9.]+[ \t]+[1-5][0-9][0-9]([ \t\r]|$)/ { hdr = 1; more = 0; st = $2; v = ""; n += length($0) + 1; next }
+  !hdr { exit }
+  { n += length($0) + 1 }
+  /^\r?$/ { hdr = 0; off = n; more = (st ~ /^[13]/); next }'
 # gh_retry_after <gh --include output> (r9): the answer's Retry-After in seconds, or nothing. r10: at most a day (r9
 # cut it to 3600: a longer wait GitHub asked for was not kept, and the calls went on while it still refused them).
 # r11: seconds or an HTTP-date (r10 read seconds only); 0, a date already past, or anything unreadable is nothing (the
 # caller's fallback: r10 took "Retry-After: 0" for a cooldown of 0 s). Also the sweep's counter's (gh_budget_install).
+# r12 (Codex 5): the LAST header block's (a 1xx or 3xx block before it, as a 100 Continue or a redirect, is skipped:
+# r11 read the first block only), its value trimmed of white space at both ends.
 gh_retry_after() {
   local v s
-  v=$(tr -d '\r' < "$1" 2>/dev/null | awk 'tolower($1) == "retry-after:" { sub(/^[^:]*:[ \t]*/, ""); print; exit } /^$/ { exit }')
+  v=$(tr -d '\r' < "$1" 2>/dev/null | awk "$GH_HEADER_BLOCKS"'
+    hdr && tolower($1) == "retry-after:" { x = $0; sub(/^[^:]*:[ \t]*/, "", x); sub(/[ \t]+$/, "", x); v = x }
+    END { print v }')
   if [[ $v =~ ^[0-9]{1,9}$ ]]; then s=$(( 10#$v ))
   elif [[ $v =~ ^[A-Za-z]{3},\ [0-9]{2}\ [A-Za-z]{3}\ [0-9]{4}\ [0-9]{2}:[0-9]{2}:[0-9]{2}\ GMT$ ]] && s=$(date -u -d "$v" +%s 2> /dev/null); then
     s=$(( s - $(date +%s) ))
@@ -1800,7 +1813,7 @@ gh_budget_install() {
   else
     real=$(type -P gh) || return 1
   fi
-  { echo '#!/usr/bin/env bash'; declare -f gh_retry_after; cat <<'SH'; } > "$d/bin/gh" || return 1
+  { echo '#!/usr/bin/env bash'; declare -p GH_HEADER_BLOCKS; declare -f gh_retry_after; cat <<'SH'; } > "$d/bin/gh" || return 1
 # the sweep's GitHub budget (tools/batch_lib.sh gh_budget_install)
 d=${GH_BUDGET_DIR:?}; real=${GH_BUDGET_REAL:?}
 exec 9>> "$d/lock" && flock -x 9 || exit 1
@@ -1817,12 +1830,14 @@ o=$(mktemp) && e=$(mktemp) || exit 1
 PATH=${PATH//"$d/bin:"/}   # (the gh behind the counter never finds the counter again)
 # (r11: every REST read shows its headers to the counter (--include, cut off again below), so that a rate limit's
 # Retry-After is the cooldown for any GET (tools/gh_get.sh, credit.sh's reads), not only the comment reads; r10 fell
-# back to GH_BUDGET_COOLDOWN for them. Not with --paginate: a header block per page)
+# back to GH_BUDGET_COOLDOWN for them. Not with --paginate: a header block per page. r12 (Codex 5): right after `api`,
+# never after the caller's last argument)
 inc=0
-if [[ ${1:-} == api ]] && ! printf '%s\n' "$@" | grep -qxE -- '--include|-i|--paginate'; then set -- "$@" --include; inc=1; fi
+if [[ ${1:-} == api ]] && ! printf '%s\n' "$@" | grep -qxE -- '--include|-i|--paginate'; then set -- api --include "${@:2}"; inc=1; fi
 if [[ $real == gh_unbudgeted ]]; then rc=0; timeout -k 2 "$t" bash -c 'gh_unbudgeted "$@"' _ "$@" > "$o" 2> "$e" || rc=$?
 else rc=0; timeout -k 2 "$t" "$real" "$@" > "$o" 2> "$e" || rc=$?; fi
-if (( inc )) && [[ $(head -c 5 "$o") == HTTP/ ]] && off=$(LC_ALL=C awk '{ n += length($0) + 1 } /^\r?$/ { print n; f = 1; exit } END { exit !f }' "$o"); then
+# (r12, Codex 5: every leading header block is cut, a 100 Continue's or a redirect's before the answer's: GH_HEADER_BLOCKS)
+if (( inc )) && [[ $(head -c 5 "$o") == HTTP/ ]] && off=$(LC_ALL=C awk "$GH_HEADER_BLOCKS"' END { if (off) print off; exit !off }' "$o"); then
   tail -c +"$(( off + 1 ))" "$o"
 else cat "$o"; fi
 cat "$e" >&2
@@ -1832,8 +1847,14 @@ cat "$e" >&2
 # GH_BUDGET_COOLDOWN)
 if (( rc )) && ! grep -q '^gh (sweep budget): not sent' "$e" &&
    cat "$o" "$e" | tr -d '\r' | grep -qiE '^HTTP/[0-9.]+ 429|HTTP 429|rate limit|abuse detection|^x-ratelimit-remaining: 0$'; then
-  ra=$(gh_retry_after "$o")
-  echo $(( $(date +%s) + ${ra:-${GH_BUDGET_COOLDOWN:-300}} )) > "$d/cooldown"
+  ra=$(gh_retry_after "$o"); ra=$(( $(date +%s) + ${ra:-${GH_BUDGET_COOLDOWN:-300}} ))
+  # (r12, Codex 5: under the lock, and never shortened: a call answered later with a shorter wait (or none: the
+  # fallback) kept the cooldown another call had just set to a longer Retry-After; r11 wrote it unlocked, last one wins)
+  if exec 9>> "$d/lock" && flock -x 9; then
+    cool=$(cat "$d/cooldown" 2>/dev/null); [[ $cool =~ ^[0-9]+$ ]] || cool=0
+    (( ra <= cool )) || { echo "$ra" > "$d/cooldown.tmp" && mv -f "$d/cooldown.tmp" "$d/cooldown"; }
+    exec 9>&-
+  fi
 fi
 rm -f "$o" "$e"; exit "$rc"
 SH
@@ -1868,9 +1889,9 @@ gh_budget_blocked() {
 # pull request and head, else "- -": landed before r8); a bot [land] commit's Unlanded: lines; and, for a [batch]-lane pull request of a [land] commit (a "File: ... @<author>
 # pr#<PR>" line) without one, the head a bot seal of the window names for it as a parent ("- -"). Nothing else: no PR
 # lane, no [site] row, no other Sealed: line.
-# r11 (Codex 5, again): the seals of a [land] commit follow it on main's first-parent line (pushed with it: 038), and
-# notify_sweep never ends a chunk between them (notify_chunk_end), so a [land] commit and its seals are always in the
-# same log: r10's carried joins (<pending in> <pending out>, and their 7-day drop) are gone.
+# r11 (Codex 5, again): a [land] commit and its seals are always in the same log, so r10's carried joins (<pending in>
+# <pending out>, and their 7-day drop) are gone. r12: notify_found reads the [land] commit each seal names into the
+# seal's log (r11 kept the chunk from ending between them, which held only for seals right after S).
 landing_obligations() {
   awk -v e="$LAND_BOT_EMAIL" '
     function flush(   n) {
@@ -1913,24 +1934,26 @@ landing_obligations() {
 # the landing (a [batch] commit's diff, a [land] commit's File: lines for the pull request). 0 written; 2 anything
 # unreadable, the head not on main, or files that are not the ones the Unlanded: line names (the sweep defers it, never
 # counts it reported).
+# r12 (Codex 4): every step of it (its git reads, land_files_of, report_py) ends by the report sweep's deadline
+# (notify_cap), and none starts with under 5 s left (r11: none had a limit).
 notify_report() {
   local pr=$1 h=$2 c=$3 cnt=$4 dig=$5 mb=$6 out=$7 s lf
   local -x GIT_NO_LAZY_FETCH=1
-  git -C "$WS" merge-base --is-ancestor "$h" refs/batch/main 2>/dev/null || return 2
-  s=$(git -C "$WS" log -1 --format=%s "$c" 2>/dev/null) || return 2
+  notify_git merge-base --is-ancestor "$h" refs/batch/main 2>/dev/null || return 2
+  s=$(notify_git log -1 --format=%s "$c" 2>/dev/null) || return 2
   if [[ $s == "[batch] "* ]]; then
-    git -C "$WS" diff --name-only --no-renames -z "$c^1" "$c" > "$out.landed" 2>/dev/null || return 2
+    notify_git diff --name-only --no-renames -z "$c^1" "$c" > "$out.landed" 2>/dev/null || return 2
   else
-    lf=$(land_files_of "$WS" "$c" "$pr") && [[ -n $lf ]] || return 2
+    lf=$(notify_cap land_files_of "$WS" "$c" "$pr") && [[ -n $lf ]] || return 2
     cut -f2 <<< "$lf" | tr '\n' '\0' > "$out.landed" || return 2
   fi
   if [[ $mb =~ ^[0-9a-f]{40}$ ]]; then
-    git -C "$WS" merge-base --is-ancestor "$mb" "$h" 2>/dev/null || return 2
+    notify_git merge-base --is-ancestor "$mb" "$h" 2>/dev/null || return 2
   else
-    mb=$(git -C "$WS" merge-base "$c^1" "$h" 2>/dev/null) || return 2
+    mb=$(notify_git merge-base "$c^1" "$h" 2>/dev/null) || return 2
   fi
-  git -C "$WS" diff --name-only --no-renames -z "$mb" "$h" > "$out.head" 2>/dev/null || return 2
-  report_py report "$pr" "$c" "$h" "$out.head" "$out.landed" "$cnt" "$dig" > "$out" || return 2
+  notify_git diff --name-only --no-renames -z "$mb" "$h" > "$out.head" 2>/dev/null || return 2
+  notify_cap report_py report "$pr" "$c" "$h" "$out.head" "$out.landed" "$cnt" "$dig" > "$out" || return 2
 }
 # notify_sweep (r8, r9; the credit sweep, --sweep): the reports main's landings owe. r9: the set of reports still owed
 # (<state>/unresolved) is the record, kept across jobs: BATCH_NOTIFY_STATE (batch-pr.yml keeps it in a cache of its
@@ -1939,19 +1962,23 @@ notify_report() {
 # kept and said as an ::error:: every sweep. Nothing is ever dropped for its age (r11: r10's 7-day drop of carried
 # [land] commits is gone with them).
 # Discovery (r11, Codex/Neon a-e): two cursors over main's first-parent line, each read in chunks of BATCH_NOTIFY_DEPTH
-# (2000) commits, never ending a chunk between a [land] commit and its seals (notify_chunk_end):
-#   * live: the commits after <state>/checkpoint, oldest first;
+# (2000) commits (r12: a seal's [land] commit read with it: notify_found):
+#   * live: the commits after <state>/checkpoint (r12: listed newest first, DEPTH + 1 at most; a gap over DEPTH is read
+#     as a catch-up from the tip that stops at the old checkpoint, "<next> <stop>" in <state>/backfill);
 #   * catch-up: with no checkpoint (a first sweep, a lost or evicted cache), or one not on main, the checkpoint becomes
 #     main's tip and <state>/backfill the commit the catch-up reads next, BACKWARDS from that tip (newest first), a chunk
 #     a sweep (`git log -n`: its cost is the chunk's, never the whole history's, as r10's rev-list of the range was),
-#     until it passes BATCH_NOTIFY_SINCE (a day's margin) or main's first commit; then <state>/backfill is removed.
+#     until it passes the floor (a day's margin) or main's first commit; then <state>/backfill is removed. r12: the floor
+#     is the earlier of BATCH_NOTIFY_SINCE and NOTIFY_SINCE_DEFAULT (an Unlanded: line is never left unread because the
+#     variable was set later).
 #     New landings are read by the live cursor meanwhile, and their reports go first (below).
 # A landing before r8 (no Unlanded: line) is owed only from BATCH_NOTIFY_SINCE on: r11, a fixed date (batch-pr.yml; else
 # NOTIFY_SINCE_DEFAULT), never r10's "now - 72 h", which moved with every catch-up. The state's files are written set
 # first, then the catch-up cursor, then the checkpoint, each only after its chunk was read and parsed whole (r11: a
 # failed parse (landing_obligations) moves no cursor): a sweep cut between them reads a chunk again, never skips one.
-# Every git read ends by the report sweep's own deadline (notify_git). One sweep at a time per state: a lock (flock) on
-# <state>/lock from the load to the last save; a sweep that finds it held leaves the reports to the one that holds it.
+# Every git read ends by the report sweep's own deadline (notify_git; r12: notify_report's steps too). One sweep at a
+# time per state: a lock (flock) on <state>/lock from the load to the last save; a sweep that finds it held leaves the
+# reports to the one that holds it.
 # Delivery: each one BATCH_NOTIFY_GRACE (3 h) after its landing (the run that landed it posts it first): its report
 # derived locally (notify_report; unreadable: deferred), the pull request's comments since the landing read
 # (report_comments, a few pages at most), confirmed when one manifest is there whole; otherwise its missing parts posted
@@ -1966,31 +1993,43 @@ notify_report() {
 # the others.
 # <state>/unresolved lines: "<time> <landing> <pr> <head> <count|-> <sha256|-> <merge base|-> <not before> <tries>".
 NOTIFY_SINCE_DEFAULT=1797552000   # (2026-12-18 00:00 UTC: the maintainer's report policy; batch-pr.yml sets the same)
-NOTIFY_SEAL_RE='^\[seal\] [0-9]+ pull requests landed in [0-9a-f]{40}$'
-# notify_git <git args>: git in $WS by the report sweep's deadline (NOTIFY_UNTIL), 120 s at most; 124 at once when under
-# 5 s are left (r11: r10's discovery had no limit, and ran on after the deadline)
-notify_git() {
-  local t=$(( ${NOTIFY_UNTIL:-9999999999} - $(date +%s) - 2 )); (( t <= 120 )) || t=120
+# capped <until (epoch)> <most (s)> <command...> (r12, Codex 4): the command ended by <until>, <most> s at most (TERM,
+# then KILL 5 s later); 124 at once, nothing started, when under 5 s are left. A function of this file runs in a bash of
+# its own (its definition and the variables it reads: LAND_BOT_EMAIL, REPORT_PY, WS).
+capped() {
+  local u=$1 m=$2 t; shift 2
+  [[ $u =~ ^[0-9]+$ ]] || u=9999999999
+  t=$(( u - $(date +%s) - 2 )); (( t <= m )) || t=$m
   (( t >= 5 )) || return 124
-  GIT_NO_LAZY_FETCH=1 timeout -k 5 "$t" git -C "$WS" "$@"
+  if declare -F "$1" > /dev/null; then
+    timeout -k 5 "$t" bash -c "$(declare -f "$1"; declare -p LAND_BOT_EMAIL REPORT_PY WS 2> /dev/null)"$'\n''"$@"' _ "$@"
+  else
+    timeout -k 5 "$t" "$@"
+  fi
 }
-# notify_chunk_end <k> <line>...: the end of a chunk of the given first-parent lines ("<commit>\t<parents>\t<subject>",
-# oldest first) that holds the first <k>: past every seal that follows (a [land] commit's seals come right after it on
-# main). (The catch-up, which reads newest first, goes on past the seals its chunk ends with instead: notify_sweep.)
-notify_chunk_end() {
-  local k=$1; shift
-  local -a a=("$@")
-  while (( k < ${#a[@]} )) && [[ ${a[k]##*$'\t'} =~ $NOTIFY_SEAL_RE ]]; do k=$(( k + 1 )); done
-  echo "$k"
-}
+# notify_cap <command...>: by the report sweep's deadline (NOTIFY_UNTIL), 120 s at most. notify_git <git args>: git in
+# $WS so (r11: r10's discovery had no limit, and ran on after the deadline)
+notify_cap() { capped "${NOTIFY_UNTIL:-9999999999}" 120 "$@"; }
+notify_git() { GIT_NO_LAZY_FETCH=1 notify_cap git -C "$WS" "$@"; }
 # notify_found <out> <commit>...: the obligations of these commits (given newest first) to <out>; 1 when the log or the
-# parser failed (r11, Codex d: r10 read the parser through a process substitution, its status never seen)
+# parser failed (r11, Codex d: r10 read the parser through a process substitution, its status never seen).
+# r12 (Codex 6): each bot seal among them brings the [land] commit S it names into the same log (read by its id when it
+# is not among them), so a [land] commit without an Unlanded: line is joined with every seal of it wherever a chunk
+# ends. r11 kept them in one chunk by going on over the seals next to S, and lost S's report when a commit came between
+# S and a seal, or (catch-up) its seals were more than SEAL_CHAIN_MAX. Such an S brought in owes only what its seals
+# here name (its own Unlanded: lines are read in its own chunk).
 notify_found() {
-  local out=$1; shift
+  local out=$1 f='%x01%H %P%x09%ae%x09%ce%x09%ct%n%B'; shift
   : > "$out" || return 1
   (( $# )) || return 0
-  printf '%s\n' "$@" | notify_git log --no-walk=unsorted --stdin --format='%x01%H %P%x09%ae%x09%ce%x09%ct%n%B' > "$out.log" &&
-    landing_obligations < "$out.log" > "$out"
+  printf '%s\n' "$@" > "$out.ids" && notify_git log --no-walk=unsorted --stdin --format="$f" < "$out.ids" > "$out.log" || return 1
+  awk -v e="$LAND_BOT_EMAIL" 'FILENAME == ARGV[1] { id[$1] = 1; next }
+    substr($0, 1, 1) == "\001" { split(substr($0, 2), x, "\t"); np = split(x[1], ps, " "); bot = (x[2] == e && x[3] == e && np >= 3); subj = 1; next }
+    subj { subj = 0; if (bot && $0 ~ /^\[seal\] [0-9]+ pull requests landed in [0-9a-f]+$/ && length($NF) == 40) s[$NF] = 1 }
+    END { for (k in s) if (!(k in id)) print k }' "$out.ids" "$out.log" > "$out.more" || return 1
+  if [[ -s $out.more ]]; then notify_git log --no-walk=unsorted --stdin --format="$f" < "$out.more" >> "$out.log" || return 1; fi
+  landing_obligations < "$out.log" > "$out.all" || return 1
+  awk 'FILENAME == ARGV[1] { x[$1] = 1; next } !($2 in x) || $5 == "-"' "$out.more" "$out.all" > "$out"
 }
 # notify_rotate <cursor file> <line>...: the lines from the first after the cursor's (time, landing, pr), wrapping
 notify_rotate() {
@@ -2025,13 +2064,17 @@ notify_sweep_locked() {
   local st=$1 hours=${BATCH_NOTIFY_HOURS:-72} depth=${BATCH_NOTIFY_DEPTH:-2000} grace=${BATCH_NOTIFY_GRACE:-10800}
   local max=${BATCH_NOTIFY_MAX:-20} since=${BATCH_NOTIFY_SINCE:-$NOTIFY_SINCE_DEFAULT} calls=${BATCH_NOTIFY_CALLS:-60}
   local secs=${BATCH_NOTIFY_SECONDS:-900} keep=${BATCH_NOTIFY_KEEP_DAYS:-30} back=${BATCH_NOTIFY_BACKOFF:-3600}
-  local now line ct c pr h cnt dig mb nb tries w rc took=0 i k cp tip bf next_bf="" live_ok=0 back_ok=0 x cursor
+  local now line ct c pr h cnt dig mb nb tries w rc took=0 i k cp tip bf stop floor next_bf="" live_ok=0 back_ok=0 x cursor
   local -a list=() recent=() older=() live=() past=() ids=()
   local -A owed=()
   [[ $hours =~ ^[1-9][0-9]{0,3}$ ]] || hours=72; [[ $depth =~ ^[1-9][0-9]{0,5}$ ]] || depth=2000
   [[ $grace =~ ^[0-9]{1,6}$ ]] || grace=10800; [[ $max =~ ^[1-9][0-9]{0,2}$ ]] || max=20
   [[ $since =~ ^[0-9]{1,12}$ ]] || since=$NOTIFY_SINCE_DEFAULT; [[ $calls =~ ^[1-9][0-9]{0,3}$ ]] || calls=60; [[ $secs =~ ^[1-9][0-9]{0,4}$ ]] || secs=900
   [[ $keep =~ ^[1-9][0-9]{0,3}$ ]] || keep=30; [[ $back =~ ^[1-9][0-9]{0,5}$ ]] || back=3600
+  # (r12, Codex 2: the catch-up reads back to NOTIFY_SINCE_DEFAULT at least, whatever BATCH_NOTIFY_SINCE says: the
+  # variable bounds only the reports owed by landings before r8 (no Unlanded: line), never how far back an Unlanded:
+  # line is read; nothing before that date owes a report: landing-batch was never live before it)
+  floor=$since; (( floor <= NOTIFY_SINCE_DEFAULT )) || floor=$NOTIFY_SINCE_DEFAULT
   now=$(date +%s)
   local -x NOTIFY_UNTIL=$(( now + secs ))
   (( NOTIFY_UNTIL <= ${GH_BUDGET_UNTIL:-9999999999} )) || NOTIFY_UNTIL=$GH_BUDGET_UNTIL
@@ -2052,45 +2095,54 @@ notify_sweep_locked() {
   }
   # discovery: the live cursor, then the catch-up
   cp=$(head -c 41 "$st/checkpoint" 2>/dev/null | tr -d '\n')
-  bf=$(head -c 41 "$st/backfill" 2>/dev/null | tr -d '\n'); [[ $bf =~ ^[0-9a-f]{40}$ ]] || bf=""
+  # (<state>/backfill: "<next> [<stop>]"; r12: the catch-up of a live gap ends at its <stop>, the old checkpoint)
+  bf=""; stop=""; [[ ! -s $st/backfill ]] || read -r bf stop _ < "$st/backfill" || true
+  [[ $bf =~ ^[0-9a-f]{40}$ ]] || bf=""; [[ -n $bf && $stop =~ ^[0-9a-f]{40}$ ]] || stop=""
   rc=0; tip=$(notify_git rev-parse -q --verify 'refs/batch/main^{commit}' 2>/dev/null) || rc=1
   if (( ! rc )) && [[ $cp =~ ^[0-9a-f]{40}$ ]]; then
     notify_git merge-base --is-ancestor "$cp" "$tip" 2>/dev/null || rc=$?
     (( rc == 0 || rc == 124 || rc == 137 )) || rc=1   # (a checkpoint this clone does not have is not on main either)
   else (( rc )) || rc=1; fi
   if (( rc == 0 )); then
-    mapfile -t live < <(notify_git log --first-parent --reverse --format='%H%x09%P%x09%s' "$cp..$tip" 2>/dev/null; echo "rc=$?")
+    # (r12, Codex 3: newest first, DEPTH + 1 commits at most. r11 listed the whole cp..tip range oldest first (--reverse)
+    # and read it DEPTH a sweep from its old end: a stale checkpoint's gap was listed whole every sweep, and the
+    # landings at main's tip waited behind it)
+    mapfile -t live < <(notify_git log --first-parent -n "$(( depth + 1 ))" --format=%H "$cp..$tip" 2>/dev/null; echo "rc=$?")
     if [[ ${live[-1]} == rc=0 ]]; then
       unset 'live[-1]'
-      k=$(notify_chunk_end "$depth" "${live[@]}"); live=("${live[@]:0:k}")
-      ids=(); for (( i = ${#live[@]} - 1; i >= 0; i-- )); do ids+=("${live[i]%%$'\t'*}"); done
-      notify_found "$BC.notify.live" "${ids[@]}" && live_ok=1
-      (( ! ${#ids[@]} )) || cp=${ids[0]}
+      if (( ${#live[@]} <= depth )); then
+        notify_found "$BC.notify.live" "${live[@]}" && live_ok=1
+        (( ! ${#live[@]} )) || cp=${live[0]}
+      else
+        # (a gap larger than a chunk: a catch-up back from the tip, the tip's chunk this sweep, that ends at the old
+        # checkpoint; one already under way is folded into it: then the whole catch-up again, to the floor, so that no
+        # range is ever left out)
+        echo "$(date -u +%H:%M:%S) the report sweep's checkpoint ${cp:0:12} is over $depth commits behind main: read back from ${tip:0:12}" >&2
+        if [[ -n $bf ]]; then stop=""; else stop=$cp; fi
+        cp=$tip; bf=$tip; live_ok=1; : > "$BC.notify.live" || live_ok=0
+      fi
     fi
   elif (( rc == 1 )) && [[ -n $tip ]]; then
     # (no checkpoint, or one not on main: the catch-up, from main's tip backwards)
     [[ ! -s $st/checkpoint ]] || echo "::warning::the report sweep's checkpoint ${cp:0:12} is not on main: main's landings are read again, back from its tip (a catch-up)" >&2
-    echo "$(date -u +%H:%M:%S) the report sweep catches up from ${tip:0:12} back to $(date -u -d "@$since" +%Y-%m-%dT%H:%MZ)" >&2
-    cp=$tip; bf=$tip; live_ok=1; : > "$BC.notify.live" || live_ok=0
+    echo "$(date -u +%H:%M:%S) the report sweep catches up from ${tip:0:12} back to $(date -u -d "@$floor" +%Y-%m-%dT%H:%MZ)" >&2
+    cp=$tip; bf=$tip; stop=""; live_ok=1; : > "$BC.notify.live" || live_ok=0
   fi
   if (( live_ok )) && [[ -n $bf ]]; then
-    # ("<commit> <time> <parents> <subject>", a separator that is not white space: main's first commit has no parent)
-    mapfile -t past < <(notify_git log --first-parent -n "$depth" --format='%H%x1f%ct%x1f%P%x1f%s' "$bf" 2>/dev/null; echo "rc=$?")
-    if [[ ${past[-1]} == rc=0 ]] && (( ${#past[@]} > 1 )); then
-      unset 'past[-1]'
-      # (never between a [land] commit and its seals: read backwards, the chunk goes on past its oldest seals)
-      for (( k = 0; k < SEAL_CHAIN_MAX; k++ )); do
-        [[ ${past[-1]##*$'\x1f'} =~ $NOTIFY_SEAL_RE ]] || break
-        IFS=$'\x1f' read -r x x x _ <<< "${past[-1]}"; x=${x%% *}
-        line=$(notify_git log -1 --format='%H%x1f%ct%x1f%P%x1f%s' "$x" 2>/dev/null) && [[ -n $line ]] || { past=(); break; }
-        past+=("$line")
-      done
+    # ("<commit> <time> <parents>", a separator that is not white space: main's first commit has no parent). r12
+    # (Codex 6): a chunk may end anywhere, between a [land] commit and its seals too: notify_found reads the [land]
+    # commit each seal names with it (r11 went on past the oldest seals, SEAL_CHAIN_MAX at most)
+    mapfile -t past < <(notify_git log --first-parent -n "$depth" --format='%H%x1f%ct%x1f%P' "$bf" ${stop:+"^$stop"} 2>/dev/null; echo "rc=$?")
+    if [[ ${past[-1]} == rc=0 ]]; then
+      unset 'past[-1]'; next_bf=""
       if (( ${#past[@]} )); then
         ids=("${past[@]%%$'\x1f'*}")
-        IFS=$'\x1f' read -r x ct next_bf _ <<< "${past[-1]}"; next_bf=${next_bf%% *}
-        # (done: main's first commit, or past BATCH_NOTIFY_SINCE with a day's margin for clocks)
-        (( ct >= since - 86400 )) || next_bf=""
+        IFS=$'\x1f' read -r x ct next_bf <<< "${past[-1]}"; next_bf=${next_bf%% *}
+        # (done: main's first commit, the stop, or past the floor with a day's margin for clocks)
+        (( ct >= floor - 86400 )) && [[ $next_bf != "$stop" ]] || next_bf=""
         notify_found "$BC.notify.past" "${ids[@]}" && back_ok=1
+      else
+        : > "$BC.notify.past" && back_ok=1   # (nothing left above the stop)
       fi
     fi
   fi
@@ -2103,7 +2155,7 @@ notify_sweep_locked() {
   notify_save || { echo "::warning::the reports still owed could not be saved ($st)" >&2; return 0; }
   if [[ -n $bf ]]; then
     (( back_ok )) && bf=$next_bf
-    if [[ -n $bf ]]; then echo "$bf" > "$st/backfill.tmp" && mv -f "$st/backfill.tmp" "$st/backfill" || return 0
+    if [[ -n $bf ]]; then echo "$bf${stop:+ $stop}" > "$st/backfill.tmp" && mv -f "$st/backfill.tmp" "$st/backfill" || return 0
     else rm -f "$st/backfill" || return 0; echo "$(date -u +%H:%M:%S) the report sweep's catch-up is done" >&2; fi
   fi
   (( ! live_ok )) || { echo "$cp" > "$st/checkpoint.tmp" && mv -f "$st/checkpoint.tmp" "$st/checkpoint"; } || return 0

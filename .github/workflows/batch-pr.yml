@@ -82,7 +82,11 @@ jobs:
       BATCH_NOTIFY_STATE: /mnt/oma/batch-notify
       # r11 (Codex/Neon c): a FIXED floor for the reports landings from before r8 (no Unlanded: line) owe, the same on
       # every job and every catch-up (r10: unset, "now - 72 h", so a catch-up dropped older ones): 2026-12-18 00:00 UTC,
-      # the maintainer's report policy; the repository variable BATCH_NOTIFY_SINCE (epoch seconds) overrides it
+      # the maintainer's report policy; the repository variable BATCH_NOTIFY_SINCE (epoch seconds) overrides it.
+      # r12 (Codex 2): INTENDED, not a gap. No landing before this date owes a report (landing-batch was never live
+      # before it), so nothing older is read. The variable bounds only landings from before r8; a catch-up still reads
+      # back to this date when it is set later, so it never leaves an Unlanded: line unread (tools/batch_lib.sh
+      # notify_sweep's floor).
       BATCH_NOTIFY_SINCE: ${{ vars.BATCH_NOTIFY_SINCE || '1797552000' }}
       LANES: "3"
       # a site file behind an earlier open pull request or batch from another author is asked about again after 6 hours,
@@ -308,7 +312,9 @@ jobs:
       # sweep (the loop's shard 0, a maintainer's credit_only run; one at a time: the concurrency group batch-pr), on main
       # only. r10: a missed restore (a first run, an evicted cache) catches up from main's history, resumably (never r9's
       # 72-hour window); a failed one is not saved over (below). r11: the catch-up reads back from main's tip, a chunk a
-      # sweep, while new landings are read and reported first (tools/batch_lib.sh notify_sweep).
+      # sweep, while new landings are read and reported first (tools/batch_lib.sh notify_sweep). r12 (Codex 1): the key
+      # is v2, so no v1 cache is ever restored: r10's state held joins in <state>/pending that r11 on no longer reads
+      # (r10 was never deployed). The first v2 job catches up from main's history.
       - uses: actions/cache/restore@v4
         id: notify_restore
         if: ${{ github.ref == 'refs/heads/main' && format('{0}', matrix.shard) == '0' && !inputs.lane && !inputs.pr && !inputs.dry_run && !inputs.site_release }}
@@ -316,8 +322,8 @@ jobs:
         timeout-minutes: 5
         with:
           path: /mnt/oma/batch-notify
-          key: oma-batch-notify-v1-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: oma-batch-notify-v1-
+          key: oma-batch-notify-v2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: oma-batch-notify-v2-
       - name: Check and land the batch
         id: work
         timeout-minutes: 280   # the loop starts no batch after 200 minutes; a big one may still take a while
@@ -422,7 +428,7 @@ jobs:
         timeout-minutes: 5
         with:
           path: /mnt/oma/batch-notify
-          key: oma-batch-notify-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          key: oma-batch-notify-v2-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Start the next loop
         # After work that really ran (not after a failed setup or a cancellation): unless a loop ended within 30
         # minutes (something is wrong: the schedule starts the next), or another run of this workflow is queued or

@@ -1323,20 +1323,14 @@ class LandingReaders(Lanes):
             f'1002 {s} 8 {h8} 2 {dig} -', f'1002 {s} 9 {h9} - - -', f'1000 {b} 7 {h7} 3 {dig} {base}',
             f'999 {x} 12 {h7} - - -']))
 
-    def test_a_chunk_never_ends_between_a_land_and_its_seals(self):
+    def test_a_land_and_its_seal_are_joined_in_one_log(self):
         """r11 (Codex 5, r10 review b): a [land] commit without an Unlanded: line (before r8) owes its [batch]-lane pull
-        request's report through the head its seal names, so the two must be read in one log. The seals follow S on
-        main's first-parent line (pushed with it), and a discovery chunk is never cut between them (notify_chunk_end:
-        read oldest first, the chunk goes on over the seals after its end; the catch-up, read newest first, goes on
-        past its oldest seals to S: tests/test_batch_pr.sh 18s). r10 carried S in <pending> and dropped it after 7
-        days."""
-        bot, s, seal, seal2, b, h9, base = (writer.BOT[3].split('=', 1)[1], 'a' * 40, 'b' * 40, 'd' * 40, 'c' * 40,
-                                            '9' * 40, '0' * 40)
-        sealed = f'[seal] 1 pull requests landed in {s}'
-        lines = [f'{"1" * 40}\t{base}\t[batch] 1 files from @alice (#7)', f'{s}\t{base}\t[land] 1 files (rows 1..1)',
-                 f'{seal}\t{s} {h9}\t{sealed}', f'{seal2}\t{seal} {h9}\t{sealed}', f'{"2" * 40}\t{seal2}\tother']
-        ends = [int(self.lib('notify_chunk_end "$@"', k, *lines).stdout) for k in range(1, 6)]
-        self.assertEqual(ends, [1, 4, 4, 4, 5])   # (a chunk of 2 or 3 would hold S without both its seals)
+        request's report through the head its seal names, so the two must be read in one log. r12 (Codex 6): the
+        sweep reads the [land] commit each seal names into the seal's log (notify_found), wherever a chunk ends:
+        r11's notify_chunk_end kept them in one chunk only when the seals came right after S (tests/test_batch_pr.sh
+        18s, 18af). r10 carried S in <pending> and dropped it after 7 days."""
+        bot, s, b, h9, base = writer.BOT[3].split('=', 1)[1], 'a' * 40, 'c' * 40, '9' * 40, '0' * 40
+        seal, sealed = 'b' * 40, f'[seal] 1 pull requests landed in {s}'
 
         def entry(commit, parents, body, at):
             return f'\x01{commit} {" ".join(parents)}\t{bot}\t{bot}\t{at}\n{body}\n'
@@ -1344,7 +1338,7 @@ class LandingReaders(Lanes):
         newer = entry(seal, [s, h9], f'{sealed}\n\nSealed: #9 {h9}', at=1003)
         whole = self.lib('landing_obligations', data=(newer + older).encode())
         self.assertEqual(whole.stdout.decode().splitlines(), [f'1002 {s} 9 {h9} - - -'])
-        # (a log that holds S without its seal owes nothing from it: never the case for a chunk, as above)
+        # (a log that holds S without its seal owes nothing from it: the seal's log, which reads S too, does)
         self.assertEqual(self.lib('landing_obligations', data=older.encode()).stdout, b'')
 
     def test_report_parts_are_deterministic_and_split_long_lines(self):

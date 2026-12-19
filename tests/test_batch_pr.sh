@@ -1299,13 +1299,15 @@ posted 71 "$h71" "$c71" | grep -q '^complete ' || fail "r10 k: #71 not sent with
 : > "$fx/gh.comments"
 # (#71's comments could not be read: r11, Neon f, it is backed off; its backoff over)
 sed -i -E "s/^([0-9]+ $c71 71 .*) [0-9]+ [0-9]+\$/\1 0 0/" "$ns/unresolved"
+# (r12, Codex 3: a gap over BATCH_NOTIFY_DEPTH after the checkpoint is read back from main's tip, to the checkpoint:
+# #73 first, then #72, and the catch-up stops at c71; r11 read it oldest first, #72 then #73)
 fresh_ws; : > "$fx/gh.calls"; BATCH_NOTIFY_DEPTH=1 BATCH_NOTIFY_STATE=$ns sweep8
-posted 71 "$h71" "$c71" | grep -q '^complete ' && posted 72 "$h72" "$c72" | grep -q '^complete ' &&
-  [[ $(cat "$ns/checkpoint") == "$c72" ]] && ! grep -qE " ($c71|$c72) " "$ns/unresolved" ||
-  fail "r9 k: the kept report not sent, or not the next landing: $(cat "$ns/checkpoint") $(cat "$ns/unresolved") $(tail -3 "$fx/err.sweep")"
+posted 71 "$h71" "$c71" | grep -q '^complete ' && posted 73 "$h73" "$c73" | grep -q '^complete ' && ! grep -q 'issues/72/' "$fx/gh.calls" &&
+  [[ $(cat "$ns/checkpoint") == "$c73" && $(cat "$ns/backfill") == "$c72 $c71" ]] && ! grep -qE " ($c71|$c73) " "$ns/unresolved" ||
+  fail "r9 k: the kept report not sent, or not the tip's landing: $(cat "$ns/checkpoint" "$ns/backfill") $(cat "$ns/unresolved") $(tail -3 "$fx/err.sweep")"
 fresh_ws; BATCH_NOTIFY_DEPTH=1 BATCH_NOTIFY_STATE=$ns sweep8
-[[ $(cat "$ns/checkpoint") == "$c73" && ! -s $ns/unresolved ]] && posted 73 "$h73" "$c73" | grep -q '^complete ' ||
-  fail "r9 k: #73: $(cat "$ns/checkpoint") $(cat "$ns/unresolved")"
+[[ $(cat "$ns/checkpoint") == "$c73" && ! -s $ns/unresolved && ! -e $ns/backfill ]] && posted 72 "$h72" "$c72" | grep -q '^complete ' ||
+  fail "r9 k: #72: $(cat "$ns/checkpoint") $(cat "$ns/unresolved") $(cat "$ns/backfill" 2>/dev/null)"
 # (r10, Codex/Neon 2: an entry owed past BATCH_NOTIFY_KEEP_DAYS stays in the set, said as an error every sweep, and is
 # still sent once it can be; r9 dropped it: its report was never sent)
 : > "$fx/gh.comments"
@@ -1457,7 +1459,9 @@ body=$(jq -r 'select(.pr == "95") | .body' "$fx/gh.comments")
   grep -qF '`proofs/Y95.lean` | not merged |' <<< "$body" ||
   fail "r10 s: the split [land]/[seal] pair: $(cat "$ns/checkpoint") $(tail -3 "$fx/err.sweep")"
 rm -rf "$ns"; : > "$fx/gh.comments"; BATCH_NOTIFY_SINCE=1 BATCH_NOTIFY_DEPTH=1 BATCH_NOTIFY_STATE=$ns sweep8
-posted 95 "$h95" "$s95" | grep -q '^complete ' && [[ $(cat "$ns/backfill") == "$base" ]] ||
+# (r12, Codex 6: the chunk is the seal alone, and the [land] commit it names is read with it by its id: r11 went on over
+# the seals to S instead, at most SEAL_CHAIN_MAX)
+posted 95 "$h95" "$s95" | grep -q '^complete ' && [[ $(cat "$ns/backfill") == "$s95" ]] ||
   fail "r11 s: the catch-up's chunk ended at the seal: $(cat "$ns/backfill" 2>/dev/null) $(tail -3 "$fx/err.sweep")"
 # (18t) r10 (Codex/Neon 4): each credit child of the sweep has BATCH_SWEEP_CHILD_SECONDS at most (r9: the whole budget,
 # so one hung child held up the rest), and is stopped WHOLE at its time: here its fetch hangs under a nested GNU timeout
@@ -1568,6 +1572,122 @@ c=$(r11cool 0 --include); (( c >= 295 && c <= 300 )) || fail "r11 z: Retry-After
 c=$(r11cool "$(LC_ALL=C date -u -d "@$(( $(date +%s) + 4000 ))" '+%a, %d %b %Y %H:%M:%S GMT')"); (( c >= 3990 && c <= 4000 )) || fail "r11 z: an HTTP-date: $c s"
 out=$(source "$here/tools/batch_lib.sh"; PATH="$fx/r11gh:$PATH"; rm -rf "$fx/r11budget"; gh_budget_install "$fx/r11budget" && gh api repos/o/r/pulls/6)
 [[ $out == '{"n":6}' ]] || fail "r11 z: the headers the counter asked for reached the caller: $out"
+# (18aa) r12 (Codex 1): the kept state's cache key is v2, restored and saved alike: no r10 (v1) state is ever restored
+# (r10 kept joins in <state>/pending that r11 no longer reads; r11 restored v1)
+yml=$here/.github/workflows/batch-pr.yml
+[[ $(grep -c 'oma-batch-notify-v2-' "$yml") == 3 ]] && ! grep -q 'oma-batch-notify-v1' "$yml" ||
+  fail "r12 aa: the notify cache key: $(grep -n 'oma-batch-notify-' "$yml")"
+# (18ab) r12 (Codex 2): BATCH_NOTIFY_SINCE bounds the reports owed by landings from before r8 only: set later than
+# NOTIFY_SINCE_DEFAULT, a catch-up still reads back to that date and finds a landing with an Unlanded: line below the
+# tip (r11 ended the catch-up at the variable's date: #130 was never read)
+setup; mk_landing 130 2 1; c130=$LC; h130=$LH; mk_landing 131 2 1
+ns=$fx/notify-ab; rm -rf "$ns"; gh8_reset
+for s in 1 2 3; do BATCH_NOTIFY_SINCE=$(( $(date +%s) + 3 * 86400 )) BATCH_NOTIFY_DEPTH=1 BATCH_NOTIFY_STATE=$ns sweep8; done
+posted 130 "$h130" "$c130" | grep -q '^complete ' || fail "r12 ab: the floor capped an Unlanded: line: $(cat "$ns/backfill" 2>/dev/null) $(tail -3 "$fx/err.sweep")"
+# (18ac) r12 (Codex 3): a checkpoint far behind main (a stale cache) lists at most BATCH_NOTIFY_DEPTH + 1 commits, and
+# the landing at main's tip is reported first; the gap is read back to the old checkpoint, never past it (#134, before
+# it and confirmed, is not read again). r11 listed the whole gap (log --reverse cp..tip) every sweep, and read it
+# oldest first: #132 first, #133 after the gap.
+setup; mk_landing 134 2 1; ns=$fx/notify-ac; rm -rf "$ns"; gh8_reset; BATCH_NOTIFY_STATE=$ns sweep8
+posted 134 "$LH" "$LC" | grep -q '^complete ' || fail "r12 ac: setup"
+cp0=$(cat "$ns/checkpoint"); mk_landing 132 2 1; c132=$LC; h132=$LH
+w=$fx/mk.ac; rm -rf "$w"; git clone -q "file://$fx/origin.git" "$w"; x=$(git -C "$w" rev-parse HEAD); t=$(git -C "$w" rev-parse "HEAD^{tree}")
+for (( i = 0; i < 120; i++ )); do x=$(git -C "$w" commit-tree "$t" -p "$x" -m "another pull request $i"); done
+git -C "$w" push -q origin "$x:refs/heads/main"; mk_landing 133 2 1; c133=$LC; h133=$LH
+mkdir -p "$fx/r12count"; cat > "$fx/r12count/git" <<EOF2
+#!/usr/bin/env bash
+case " \$* " in
+  *" --since="*) ;;
+  *" rev-list "*"--first-parent"*|*" log "*"--first-parent"*)
+    o=\$("$realgit" "\$@"); rc=\$?; [[ -z \$o ]] || printf '%s\n' "\$o"; echo "\$(grep -c . <<< "\$o") \$*" >> "$fx/r12lines"; exit \$rc ;;
+esac
+exec "$realgit" "\$@"
+EOF2
+chmod +x "$fx/r12count/git"; rm -f "$fx/r12lines"; : > "$fx/gh.calls"; : > "$fx/gh.comments"
+PATH="$fx/r12count:$PATH" BATCH_NOTIFY_DEPTH=50 BATCH_NOTIFY_MAX=1 BATCH_NOTIFY_STATE=$ns sweep8
+most=$(sort -n "$fx/r12lines" 2>/dev/null | tail -1 | cut -d' ' -f1)
+posted 133 "$h133" "$c133" | grep -q '^complete ' && ! grep -q 'issues/132/' "$fx/gh.calls" && (( ${most:-999} <= 51 )) &&
+  [[ $(cat "$ns/checkpoint") == "$c133" && $(cut -d' ' -f2 "$ns/backfill") == "$cp0" ]] ||
+  fail "r12 ac: the tip first, DEPTH + 1 listed: posted $(jq -r .pr "$fx/gh.comments" | sort -u | tr '\n' ' '), most $most lines, $(cat "$ns/checkpoint" "$ns/backfill" 2>/dev/null) $(tail -3 "$fx/err.sweep")"
+for s in 1 2 3 4; do PATH="$fx/r12count:$PATH" BATCH_NOTIFY_DEPTH=50 BATCH_NOTIFY_MAX=1 BATCH_NOTIFY_STATE=$ns sweep8; done
+most=$(sort -n "$fx/r12lines" | tail -1 | cut -d' ' -f1)
+posted 132 "$h132" "$c132" | grep -q '^complete ' && [[ ! -e $ns/backfill && ! -s $ns/unresolved ]] && ! grep -q 'issues/134/' "$fx/gh.calls" && (( most <= 51 )) ||
+  fail "r12 ac: the gap's catch-up: $(cat "$ns/backfill" 2>/dev/null) $(cat "$ns/unresolved") most $most $(grep -c 'issues/134/' "$fx/gh.calls")"
+# (18ad) r12 (Codex 4): the sweep ends by its deadline. A report's reconstruction (notify_report) ends by the report
+# sweep's (here its head's diff hangs: r11 waited for it, 120 s); with the deadline spent after the fetch, no git read of
+# the credit part is started (r11 started its listings of main's week anyway)
+setup; mk_landing 135 2 1; mkdir -p "$fx/r12hang"
+printf '#!/usr/bin/env bash\n[[ " $* " == *" diff --name-only --no-renames -z "* ]] && exec /bin/sleep 120\nexec "%s" "$@"\n' "$realgit" > "$fx/r12hang/git"
+chmod +x "$fx/r12hang/git"; gh8_reset; t0=$(date +%s)
+PATH="$fx/r12hang:$PATH" BATCH_NOTIFY_SECONDS=12 sweep8 || true
+(( $(date +%s) - t0 < 60 )) || fail "r12 ad: notify_report outlived the report sweep's deadline: $(( $(date +%s) - t0 )) s"
+printf '#!/usr/bin/env bash\necho "$*" >> "%s/r12git"\n[[ " $* " == *" fetch "*"refs/heads/main:refs/batch/main"* ]] && /bin/sleep 9\nexec "%s" "$@"\n' "$fx" "$realgit" > "$fx/r12hang/git"
+rm -f "$fx/r12git"; gh8_reset; t0=$(date +%s)
+PATH="$fx/r12hang:$PATH" SWEEP_DEADLINE=$(( t0 + 18 )) sweep8 || true
+! grep -qE -- '--since=| ls-remote ' "$fx/r12git" || fail "r12 ad: git started past the sweep's deadline: $(grep -E -- '--since=| ls-remote ' "$fx/r12git" | cut -c1-80)"
+rc=0; lib capped $(( $(date +%s) + 4 )) 60 touch "$fx/r12ran" || rc=$?
+[[ $rc == 124 && ! -e $fx/r12ran ]] || fail "r12 ad: capped started a command with under 5 s left: rc $rc"
+# (18ae) r12 (Codex 5): the counter cuts EVERY leading header block (a 100 Continue's, a redirect's) and reads the
+# Retry-After of the last one, trimmed; it adds --include right after `api`; and a cooldown is never shortened by a
+# call answered later (r11: the first block only, untrimmed, --include last, and the last write won)
+mkdir -p "$fx/r12gh"; cat > "$fx/r12gh/gh" <<'EOF2'
+#!/usr/bin/env bash
+echo "$2" > "${R12_ARGS:-/dev/null}"
+[[ -z ${R12_SLEEP:-} ]] || /bin/sleep "$R12_SLEEP"
+inc=0; for a in "$@"; do [[ $a == --include ]] && inc=1; done
+(( inc )) && [[ -n ${R12_PRE:-} ]] && printf "$R12_PRE"
+if [[ " $* " == *" repos/o/r/pulls/5 "* ]]; then
+  (( inc )) && printf 'HTTP/2.0 429 Too Many Requests\r\n%s\r\n' "$R12_RA"
+  printf '{"message":"rate limit"}'; echo "gh: rate limit (HTTP 429)" >&2; exit 1
+fi
+(( inc )) && printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n'
+printf '%s\n' "${R12_BODY:-{\"n\":6\}}"
+EOF2
+chmod +x "$fx/r12gh/gh"
+r12gh() { (source "$here/tools/batch_lib.sh"; PATH="$fx/r12gh:$PATH"; rm -rf "$fx/r12budget"; gh_budget_install "$fx/r12budget" && gh api "$@"); }
+r12cool() { echo $(( $(cat "$fx/r12budget/cooldown" 2>/dev/null || echo 0) - $(date +%s) )); }
+cont='HTTP/1.1 100 Continue\r\n\r\n'
+out=$(R12_PRE=$cont r12gh repos/o/r/pulls/6); [[ $out == '{"n":6}' ]] || fail "r12 ae: a 100 Continue block reached the caller: $out"
+out=$(R12_PRE='HTTP/1.1 301 Moved Permanently\r\nLocation: x\r\n\r\n' r12gh repos/o/r/pulls/6); [[ $out == '{"n":6}' ]] || fail "r12 ae: a redirect's block reached the caller: $out"
+out=$(R12_BODY='HTTP/1.1 is a body here' r12gh repos/o/r/pulls/6); [[ $out == 'HTTP/1.1 is a body here' ]] || fail "r12 ae: a body cut: $out"
+R12_PRE=$cont R12_RA=$'Retry-After: 5000\r\n' r12gh repos/o/r/pulls/5 > /dev/null 2>&1 || true
+c=$(r12cool); (( c >= 4995 && c <= 5000 )) || fail "r12 ae: the last block's Retry-After: cooldown $c s"
+R12_RA=$'Retry-After: 5000 \t\r\n' r12gh repos/o/r/pulls/5 > /dev/null 2>&1 || true
+c=$(r12cool); (( c >= 4995 && c <= 5000 )) || fail "r12 ae: Retry-After with trailing white space: cooldown $c s"
+R12_ARGS=$fx/r12args r12gh repos/o/r/pulls/6 -f x=1 > /dev/null; [[ $(cat "$fx/r12args") == --include ]] || fail "r12 ae: --include not right after api: $(cat "$fx/r12args")"
+( source "$here/tools/batch_lib.sh"; PATH="$fx/r12gh:$PATH"; rm -rf "$fx/r12budget"; gh_budget_install "$fx/r12budget"
+  R12_SLEEP=3 R12_RA="" gh api repos/o/r/pulls/5 > /dev/null 2>&1 & /bin/sleep 1
+  R12_RA=$'Retry-After: 5000\r\n' gh api repos/o/r/pulls/5 > /dev/null 2>&1; wait ) || true
+c=$(r12cool); (( c >= 4990 && c <= 5000 )) || fail "r12 ae: a later answer shortened the cooldown: $c s"
+# (18af) r12 (Codex 6): a [land] commit without an Unlanded: line is joined with its seal wherever a chunk ends: here a
+# commit lands between S and its seal (live, BATCH_NOTIFY_DEPTH=1, a sweep after each push); and a catch-up whose
+# chunk ends in a chain of more than SEAL_CHAIN_MAX seals (the seal that names #96's head is the newest). r11 lost both.
+bot=(env GIT_AUTHOR_NAME="github-actions[bot]" GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
+     GIT_COMMITTER_NAME="github-actions[bot]" GIT_COMMITTER_EMAIL="41898282+github-actions[bot]@users.noreply.github.com")
+r12_land() {  # <pr>: a head of <pr> (two files) and a bot [land] commit S on main's tip landing its first; sets RH, RS
+  local pr=$1 w=$fx/mk.$1 base bx
+  rm -rf "$w"; git clone -q "file://$fx/origin.git" "$w"; base=$(git -C "$w" rev-parse HEAD)
+  git -C "$w" checkout -q -b "h$pr"; mkdir -p "$w/proofs"; echo x > "$w/proofs/X$pr.lean"; echo y > "$w/proofs/Y$pr.lean"
+  git -C "$w" add -A; git -C "$w" commit -qm "head $pr"; RH=$(git -C "$w" rev-parse HEAD); git -C "$w" push -q origin "HEAD:refs/pull/$pr/head"
+  git -C "$w" checkout -q "$base"; git -C "$w" checkout -q "$RH" -- "proofs/X$pr.lean"; bx=$(git -C "$w" rev-parse "$RH:proofs/X$pr.lean")
+  RS=$("${bot[@]}" git -C "$w" commit-tree "$(git -C "$w" write-tree)" -p "$base" -m "$(printf '[land] 1 files (rows 1..1)\n\nFile: 1 proofs/X%s.lean %s @Alice pr#%s\n' "$pr" "$bx" "$pr")")
+  git -C "$w" push -q origin "$RS:refs/heads/main"; git --git-dir="$fx/origin.git" update-ref "refs/tags/batch-credit/paid/$pr@$RS" "$RS"
+}
+setup; ns=$fx/notify-af; rm -rf "$ns"; gh8_reset; BATCH_NOTIFY_STATE=$ns sweep8
+r12_land 97; h97=$RH; s97=$RS; BATCH_NOTIFY_SINCE=1 BATCH_NOTIFY_DEPTH=1 BATCH_NOTIFY_STATE=$ns sweep8
+w=$fx/mk.97; x=$(git -C "$w" commit-tree "$s97^{tree}" -p "$s97" -m "another pull request"); git -C "$w" push -q origin "$x:refs/heads/main"
+BATCH_NOTIFY_SINCE=1 BATCH_NOTIFY_DEPTH=1 BATCH_NOTIFY_STATE=$ns sweep8
+x=$("${bot[@]}" git -C "$w" commit-tree "$s97^{tree}" -p "$x" -p "$h97" -m "$(printf '[seal] 1 pull requests landed in %s\n\nSealed: #97 %s\n' "$s97" "$h97")")
+git -C "$w" push -q origin "$x:refs/heads/main"; BATCH_NOTIFY_SINCE=1 BATCH_NOTIFY_DEPTH=1 BATCH_NOTIFY_STATE=$ns sweep8
+[[ $(cat "$ns/checkpoint") == "$x" ]] && posted 97 "$h97" "$s97" | grep -q '^complete ' ||
+  fail "r12 af: a commit between S and its seal: $(cat "$ns/checkpoint") $(cat "$ns/unresolved") $(tail -3 "$fx/err.sweep")"
+setup; r12_land 96; h96=$RH; s96=$RS; w=$fx/mk.96; x=$s96
+for (( i = 0; i < 300; i++ )); do x=$("${bot[@]}" git -C "$w" commit-tree "$s96^{tree}" -p "$x" -p "$h96" -m "[seal] 1 pull requests landed in $s96"); done
+x=$("${bot[@]}" git -C "$w" commit-tree "$s96^{tree}" -p "$x" -p "$h96" -m "$(printf '[seal] 1 pull requests landed in %s\n\nSealed: #96 %s\n' "$s96" "$h96")")
+git -C "$w" push -q origin "$x:refs/heads/main"
+ns=$fx/notify-af2; rm -rf "$ns"; gh8_reset
+for s in 1 2 3; do BATCH_NOTIFY_SINCE=1 BATCH_NOTIFY_DEPTH=1 BATCH_NOTIFY_STATE=$ns sweep8; done
+posted 96 "$h96" "$s96" | grep -q '^complete ' || fail "r12 af: over SEAL_CHAIN_MAX seals in a catch-up: $(cat "$ns/backfill" "$ns/unresolved" 2>/dev/null) $(tail -3 "$fx/err.sweep")"
 # (18f) a push whose answer is lost (B4): the 10th attempt lands but GitHub's answer and the next read of main's tip are
 # lost, and GitHub shows the pull request merged; the 11th looks for its own push before the head (r6: head_still_checked
 # first, which took the merged pull request for a closed one: "changed while it was checked"). And the 20th, the last:

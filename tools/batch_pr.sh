@@ -466,8 +466,13 @@ case "${1:-}" in
     # (r8: the landing reports still owed (tools/batch_lib.sh notify_sweep) go first, within their own share of the
     # budget: the credit below can take every call that is left, never theirs)
     (( DRY_RUN )) || notify_sweep
+    # (r12, Codex 4: every git read of the sweep from here on ends by its deadline, and none starts with under 5 s left
+    # (tools/batch_lib.sh capped): r11's listings of main's last week and its [land] files had no limit, and started
+    # after the deadline too. A read cut short settles or credits less now; the next sweep reads it again)
+    sweep_git() { capped "$sweep_until" 300 git -C "$WS" "$@"; }
     # (r9: the credit markers are listed after the reports: a slow or failed listing holds up the credit only)
-    markers=$(timeout 60 git -C "$WS" ls-remote origin 'refs/tags/batch-credit/*') || { echo "cannot read the credit markers" >&2; exit 1; }
+    if (( $(date +%s) + 10 > sweep_until )); then echo "the sweep's deadline: the credit waits for the next sweep" >&2; exit 0; fi
+    markers=$(capped "$sweep_until" 60 git -C "$WS" ls-remote origin 'refs/tags/batch-credit/*') || { echo "cannot read the credit markers" >&2; exit 1; }
     # (through the publisher: a batch whose credit all went through ("paid") has every file settled in the decision
     # store too, whatever happened to the run that credited it (a crash between the credit and its settle, a store not
     # reachable then, a landing not confirmed yet): one settle-items call for the window's paid batches, every sweep,
@@ -477,12 +482,12 @@ case "${1:-}" in
     # CREDIT_ONLY children below read (PUBLISHER_LANDINGS_FILE), so they ask nothing again. A line-carrying commit whose
     # owner is unknown (no secret, the store not readable, not 035 rev >= 7) settles nothing now (the next sweep)
     export PUBLISHER_LANDINGS_FILE="$BC.landings"; : > "$PUBLISHER_LANDINGS_FILE"
-    git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%H %s' refs/batch/main |
+    sweep_git log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%H %s' refs/batch/main |
       sed -nE 's/^([0-9a-f]{40}) \[batch\] [0-9]+ files from @[^ ]+ \(#([1-9][0-9]*)\)$/\1 \2/p' > "$BC.sweep-batches"
     # (.github/landing-batch: a [land] commit (one parent, the bot's, "[land] N files (" its subject) lands [batch] rows
     # too, one "File: ... @<author> pr#<PR>" line per file; each such pull request of it, once, marked L: its markers are
     # the landing's own, paid/<PR>@<S> (a pull request may land files in several S: paying one never settles another)
-    git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%x01%H %P %ae %ce%n%B' -E \
+    sweep_git log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%x01%H %P %ae %ce%n%B' -E \
         --grep='^\[land\] [0-9]+ files \(' refs/batch/main | land_sweep_awk '{ print c, n, "L" }' >> "$BC.sweep-batches"
     jr=0; mapfile -t cs < <(cut -d' ' -f1 "$BC.sweep-batches")
     (( ${#cs[@]} == 0 )) || publisher_landings_load "${cs[@]}" || jr=1
@@ -495,10 +500,10 @@ case "${1:-}" in
       [[ $n =~ ^[1-9][0-9]*$ ]] && grep -qE "[[:space:]]refs/tags/batch-credit/paid/$key\$" <<< "$markers" || continue
       [[ ${PUB_LANDING[$c]:-1} == 0 ]] || continue
       # (r4: a [land] commit whose first parent is not readable here (status 2) settles nothing now: never its whole diff)
-      lr=0; lf=$(land_files_of "$WS" "$c" "$n") || lr=$?
+      lr=0; lf=$(capped "$sweep_until" 120 land_files_of "$WS" "$c" "$n") || lr=$?
       case $lr in
         0) cut -f2 <<< "$lf" ;;   # (a [land] commit: its File: lines for that PR)
-        1) [[ $l == L ]] || git -C "$WS" diff --name-only --no-renames "$c^1" "$c" ;;
+        1) [[ $l == L ]] || sweep_git diff --name-only --no-renames "$c^1" "$c" ;;
         *) echo "the [land] commit ${c:0:12} cannot be read here: #$n's store credit is settled by the next sweep" >&2 ;;
       esac | sed "s/^/$c $n /"   # (round 12: by the batch's row, its PR)
     done < "$BC.sweep-batches" > "$BC.sweep-settle"
@@ -514,9 +519,9 @@ case "${1:-}" in
     # by its File: lines): "<PR> <S>", every landing of the pull request on its own, its markers paid/<PR>@<S> and
     # ok/<PR>@<S>/<due>, its child told the landing (LAND_COMMIT): a pull request whose files landed in S1 and S2 (a new
     # head) has both credited, and paying S2 never settles S1)
-    { git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%s' refs/batch/main |
+    { sweep_git log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%s' refs/batch/main |
         sed -nE 's/^\[batch\] [0-9]+ files from @[^ ]+ \(#([1-9][0-9]*)\)$/\1 -/p'
-      git -C "$WS" log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%x01%H %P %ae %ce%n%B' -E \
+      sweep_git log --first-parent --since="$(( HOLD_HOURS + 168 )) hours ago" --format='%x01%H %P %ae %ce%n%B' -E \
           --grep='^\[land\] [0-9]+ files \(' refs/batch/main | land_sweep_awk '{ print n, c }'
     } |
       while read -r n s; do
