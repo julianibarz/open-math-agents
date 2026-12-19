@@ -873,44 +873,72 @@ class LandingReaders(Lanes):
                                                        'proofs/b.lean A accepted'])
 
     def test_recovered_landings_are_counted(self):
-        """r7 (C), r8: a landing pushed but only recovered as landed after a lost confirmation reply (adopt_confirmed,
+        """r7 (C), r8, r10: a landing pushed but only recovered as landed after a lost confirmation reply (adopt_confirmed,
         this process's own plan, with its "landing") counts one landing and its seals, as a push confirmed at once does;
-        a chain plan (no landing) counts nothing. A staged attempt reconciled by _recover (at once or after the fence)
-        is NOT counted: its plan is the store's (current_plan: 028's attempt row), which keeps no "landing" (038 checks
-        it in stage() and stores only the 028 columns), so its landing and seals cannot be recovered there."""
+        a chain plan (no landing) counts nothing. r10 (Codex/Neon, r8's item 7 still open): a staged attempt reconciled
+        by _recover (at once or after the fence) counts too: its plan is the store's (current_plan: 028's attempt row,
+        no "landing"), so its landing and seals are read back from main (recovered_landing): the one [land] commit by
+        the publisher between main_before and main_after, and its seals. r8/r9 counted none of them."""
+        bot = '41898282+github-actions[bot]@users.noreply.github.com'
+        repo = self.root / 'recovered'
+        run = lambda *a, **env: subprocess.run(['git', '-C', str(repo), *a], check=True, capture_output=True, text=True,
+                                                env={**os.environ, **env}).stdout.strip()
+        subprocess.run(['git', 'init', '-q', '-b', 'main', str(repo)], check=True)
+        as_bot = dict(GIT_AUTHOR_NAME='github-actions[bot]', GIT_AUTHOR_EMAIL=bot, GIT_COMMITTER_NAME='github-actions[bot]',
+                      GIT_COMMITTER_EMAIL=bot)
+        someone = dict(GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@t')
+        run('commit', '-q', '--allow-empty', '-m', 'base', **someone)
+        before = run('rev-parse', 'HEAD')
+        run('commit', '-q', '--allow-empty', '-m', '[land] 3 files (pull requests #1, #2)', **as_bot)
+        landing_oid = run('rev-parse', 'HEAD')
+        for k in (1, 2):
+            run('commit', '-q', '--allow-empty', '-m', f'[seal] {k} pull requests landed in {landing_oid}', **as_bot)
+        after = run('rev-parse', 'HEAD')
+        run('commit', '-q', '--allow-empty', '-m', 'merge pull request #3', **someone)
+        chain_after = run('rev-parse', 'HEAD')
         seals = [{'commit': 'b' * 40, 'heads': ['c' * 40]}, {'commit': 'd' * 40, 'heads': ['e' * 40]}]
         landing = dict(owner_before='1' * 40, owner_after='2' * 40, landing=dict(commit='a' * 40, seals=seals))
         chain = dict(owner_before='1' * 40, owner_after='2' * 40)
+        # (the store's plans: no "landing"; main_before and main_after only)
+        stored = dict(owner_before='1' * 40, owner_after='2' * 40, main_before=before, main_after=after)
+        stored_chain = dict(owner_before='1' * 40, owner_after='2' * 40, main_before=after, main_after=chain_after)
 
         def publisher():
             p = writer.SolePublisher.__new__(writer.SolePublisher)
-            p.repo, p.root, p.landing_stats, p.owner, p.inflight, p.tips = 'repo', self.root, {}, None, None, None
+            p.repo, p.root, p.landing_stats, p.owner, p.inflight, p.tips = repo, self.root, {}, None, None, None
             p.log = lambda *a: None
             return p
         tips = {writer.MAIN: '3' * 40, writer.JOURNAL: '4' * 40, writer.OWNER: '2' * 40}
         with patch.object(writer.SolePublisher, 'settled') as settled, \
                 patch.object(writer, 'remote_tips', return_value=tips), patch.object(writer, 'store', return_value='t'):
-            for plan, expected in ((landing, {'landings': 1, 'seals': 2}), (chain, {})):
-                # (_recover: never counted, even a plan that did carry a landing)
+            for plan, expected in ((stored, {'landings': 1, 'seals': 2}), (stored_chain, {})):
+                # (_recover: reconciled at once; r8/r9: never counted)
                 with patch.object(writer, 'reconcile', return_value=True):
                     p = publisher()
                     p._recover(plan)
-                    self.assertEqual(p.landing_stats, {})
+                    self.assertEqual(p.landing_stats, expected)
                 # (reconciled only after the fence)
                 with patch.object(writer, 'reconcile', side_effect=[False, True]), \
                         patch.object(writer, 'fence', return_value='2' * 40):
                     p = publisher()
                     p._recover(dict(plan, owner_after='2' * 40))
-                    self.assertEqual(p.landing_stats, {})
+                    self.assertEqual(p.landing_stats, expected)
+            for plan, expected in ((landing, {'landings': 1, 'seals': 2}), (chain, {})):
                 # (a lost confirmation reply)
                 with patch.object(writer, 'current_plan', return_value=None), patch.object(writer, 'landed', return_value=True):
                     p = publisher()
                     p.inflight, p.owner = plan, plan['owner_before']
                     p.adopt_confirmed(tips)
                     self.assertEqual(p.landing_stats, expected)
-            self.assertEqual(settled.call_count, 6)
+            # (a range that cannot be read here, even after a fetch: not counted, and said)
+            with patch.object(writer, 'reconcile', return_value=True), patch.object(writer, 'fetch_refs'):
+                p = publisher()
+                p._recover(dict(stored, main_after='9' * 40))
+                self.assertEqual(p.landing_stats, {'recovered_unread': 1})
+            self.assertEqual(settled.call_count, 7)
         if DB:
-            # (the store's attempt row has no column for the landing: what _recover reads cannot name it)
+            # (the store's attempt row has no column for the landing: what _recover reads cannot name it, so it is read
+            # from main)
             columns = sql("select string_agg(column_name, ' ') from information_schema.columns "
                           "where table_schema = 'merger_handoff' and table_name = 'attempt';").split()
             self.assertIn('members', columns)
@@ -1294,6 +1322,34 @@ class LandingReaders(Lanes):
         self.assertEqual(sorted(out.stdout.decode().splitlines()), sorted([
             f'1002 {s} 8 {h8} 2 {dig} -', f'1002 {s} 9 {h9} - - -', f'1000 {b} 7 {h7} 3 {dig} {base}',
             f'999 {x} 12 {h7} - - -']))
+
+    def test_a_legacy_land_and_its_seal_in_two_chunks(self):
+        """r10 (Codex 5, reproduced): a [land] commit without an Unlanded: line (before r8) owes its [batch]-lane pull
+        request's report through the head its seal names. Discovery reads main in chunks: when one ends between the
+        [land] commit and its seal, the [land] commit's pull request is carried (<pending out>) and joined with the seal
+        in the next chunk (<pending in>). r9: 1 obligation on the combined log, 0 + 0 on the split."""
+        bot, s, seal, b, h9, base = writer.BOT[3].split('=', 1)[1], 'a' * 40, 'b' * 40, 'c' * 40, '9' * 40, '0' * 40
+
+        def entry(commit, parents, body, at):
+            return f'\x01{commit} {" ".join(parents)}\t{bot}\t{bot}\t{at}\n{body}\n'
+        older = entry(s, [base], f'[land] 1 files (rows 1..1)\n\nFile: 1 proofs/b.lean {b} @dave pr#9', at=1002)
+        newer = entry(seal, [s, h9], f'[seal] 1 pull requests landed in {s}\n\nSealed: #9 {h9}', at=1003)
+        want = [f'1002 {s} 9 {h9} - - -']
+        whole = self.lib('landing_obligations', data=(newer + older).encode())
+        self.assertEqual(whole.stdout.decode().splitlines(), want)
+        work = Path(tempfile.mkdtemp(dir=self.root))
+        for name in ('none', 'carried', 'carried2', 'carried3'):   # (as notify_sweep makes <pending out> first)
+            (work / name).write_text('')
+        first = self.lib('landing_obligations "$1" "$2"', work / 'none', work / 'carried', data=older.encode())
+        self.assertEqual(first.stdout.decode().splitlines(), [])
+        self.assertEqual((work / 'carried').read_text().splitlines(), [f'1002 {s} 9'])
+        second = self.lib('landing_obligations "$1" "$2"', work / 'carried', work / 'carried2', data=newer.encode())
+        self.assertEqual(second.stdout.decode().splitlines(), want)
+        self.assertEqual((work / 'carried2').read_text(), '')
+        # (not sealed in this chunk either: carried on)
+        third = self.lib('landing_obligations "$1" "$2"', work / 'carried', work / 'carried3', data=b'')
+        self.assertEqual(third.stdout.decode(), '')
+        self.assertEqual((work / 'carried3').read_text().splitlines(), [f'1002 {s} 9'])
 
     def test_report_parts_are_deterministic_and_split_long_lines(self):
         """r8: report_py parts cuts a report into parts under the limit, at line boundaries, a line longer than a part

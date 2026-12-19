@@ -141,7 +141,7 @@ EOF
   [[ -z ${PARTIAL:-} ]] || git -C "$fx/ws" config remote.origin.uploadpack "$fx/upload-pack"
   git -C "$fx/ws" checkout -q main
   mkdir -p "$fx/repo/.github" "$fx/repo/tools"
-  cp "$here/tools/batch_pr.sh" "$here/tools/batch_lib.sh" "$here/tools/gh_get.sh" "$here/tools/writer_admission.py" "$fx/repo/tools/"
+  cp "$here/tools/batch_pr.sh" "$here/tools/batch_lib.sh" "$here/tools/gh_get.sh" "$here/tools/credit_retries.py" "$here/tools/writer_admission.py" "$fx/repo/tools/"
 }
 run() { WS="$fx/ws" BC="$fx/bc" LANES=2 bash "$fx/repo/tools/batch_pr.sh" 7 > "$fx/out" 2> "$fx/err"; }
 export PUB="$fx/pub" PUB_ORIGIN="$fx/origin.git" PUBLISHER_CLI="python3 -I $here/tests/publisher_stub.py" LANE_WAIT_SLICE=1

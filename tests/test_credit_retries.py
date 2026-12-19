@@ -19,6 +19,25 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
 
+def live(pids):
+    """The pids (one per line in the file) still running (a zombie is not)."""
+    alive = []
+    for pid in (int(p) for p in pids.read_text().split()):
+        try:
+            os.kill(pid, 0)
+            if Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z":
+                alive.append(pid)
+        except (OSError, IndexError):
+            pass
+    return alive
+
+
+def capped(run):
+    """r10: child_run goes through run_capped(command, seconds, **options) (a session of its own, killed whole): the
+    mocks written for subprocess.run(command, timeout=seconds, **options) see the same call."""
+    return lambda command, seconds, **options: run(command, timeout=seconds, **options)
+
+
 class RetryRecovery(unittest.TestCase):
     def test_interrupted_batch_and_handoff(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -628,7 +647,7 @@ class BulkPolicy(unittest.TestCase):
 
             with mock.patch.dict(os.environ, {"OMA_CREDIT_BATCH": "1", "CREDIT_RETRY_FILE": str(inbox)}), \
                     mock.patch.object(module, "batch_inputs", side_effect=inputs), \
-                    mock.patch.object(module.subprocess, "run", side_effect=run), mock.patch.object(module.time, "sleep"):
+                    mock.patch.object(module, "run_capped", side_effect=capped(run)), mock.patch.object(module.time, "sleep"):
                 module.retry(root, waiting)
                 pending = set(module.pending(root))
             return prepared, sizes, lookups, pending
@@ -764,7 +783,7 @@ class ChildDeadline(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 0, stdout=b'{"ok":true}')
 
             with mock.patch.dict(os.environ, {"CREDIT_RETRY_FILE": str(inbox), "CREDIT_RETRY_SECONDS": str(seconds)}), \
-                    mock.patch.object(module.subprocess, "run", side_effect=run), mock.patch.object(module.time, "sleep"):
+                    mock.patch.object(module, "run_capped", side_effect=capped(run)), mock.patch.object(module.time, "sleep"):
                 started = time.time()
                 module.retry(root, module.pending(root))
                 return calls, started, set(module.pending(root))
@@ -781,6 +800,47 @@ class ChildDeadline(unittest.TestCase):
         self.assertEqual(pending, {b"1", b"2", b"3"})
         calls, _, _ = self.run_pass(30)
         self.assertTrue(all(timeout <= 30 for _, timeout, _ in calls))
+
+    def test_a_child_cut_at_its_time_takes_its_descendants_with_it(self):
+        """r10 (Codex/Neon 4): a child that outlives its time is stopped WHOLE: the git or gh it started under GNU
+        timeout (a process group of its own) and a descendant in a session of its own included. r9's
+        subprocess.run(timeout=) killed the bash only, and they read on past the pass's deadline."""
+        with tempfile.TemporaryDirectory() as tmp:
+            pids = Path(tmp) / "pids"
+            script = ('timeout 60 bash -c \'echo $$ >> "$1"; exec sleep 60\' _ "$0" & '
+                      'setsid bash -c \'echo $$ >> "$1"; exec sleep 60\' _ "$0" & sleep 60')
+            began = time.monotonic()
+            try:
+                result = module.child_run(["bash", "-c", script, str(pids)], time.monotonic() + 7, cap=2,
+                                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                self.assertEqual(result.returncode, 124)
+                self.assertLess(time.monotonic() - began, 2 + 8)
+                time.sleep(0.3)
+                self.assertEqual(len(pids.read_text().split()), 2)
+                self.assertEqual(live(pids), [])   # (both ran on under r9's child_run)
+            finally:
+                for pid in (pids.read_text().split() if pids.exists() else ()):
+                    try:
+                        os.kill(int(pid), signal.SIGKILL)
+                    except OSError:
+                        pass
+
+    def test_the_sweep_session_runner(self):
+        """r10: `credit_retries.py session <seconds> <command...>` (tools/batch_lib.sh sweep_child): the command's own
+        status when it ends in time; 124 when cut, its whole session gone (a nested GNU timeout's group included)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            pids = Path(tmp) / "pids"
+            ok = subprocess.run([sys.executable, "-I", HELPER, "session", "5", "bash", "-c", "exit 3"], timeout=20)
+            self.assertEqual(ok.returncode, 3)
+            began = time.monotonic()
+            cut = subprocess.run([sys.executable, "-I", HELPER, "session", "1", "bash", "-c",
+                                  'timeout 60 bash -c \'echo $$ >> "$1"; trap "" TERM; exec sleep 60\' _ "$0"; sleep 60',
+                                  str(pids)], timeout=40)
+            self.assertEqual(cut.returncode, 124)
+            self.assertLess(time.monotonic() - began, 1 + 10 + 8)
+            time.sleep(0.3)
+            self.assertEqual(len(pids.read_text().split()), 1)
+            self.assertEqual(live(pids), [])
 
     def test_credit_sh_reads_end_by_the_deadline(self):
         with tempfile.TemporaryDirectory() as tmp:

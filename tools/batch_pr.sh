@@ -457,6 +457,7 @@ case "${1:-}" in
     gh_budget_install "$(git -C "$WS" rev-parse --absolute-git-dir)/batch-sweep-gh" || { echo "cannot set the sweep's GitHub budget" >&2; exit 1; }
     sweep_calls=${BATCH_SWEEP_CALLS:-400}; [[ $sweep_calls =~ ^[1-9][0-9]{0,4}$ ]] || sweep_calls=400
     sweep_secs=${BATCH_SWEEP_SECONDS:-3600}; [[ $sweep_secs =~ ^[1-9][0-9]{0,5}$ ]] || sweep_secs=3600
+    child_secs=${BATCH_SWEEP_CHILD_SECONDS:-300}; [[ $child_secs =~ ^[1-9][0-9]{0,4}$ ]] || child_secs=300
     export GH_BUDGET_CAP=$sweep_calls GH_BUDGET_UNTIL=${SWEEP_DEADLINE:-$(( now + sweep_secs ))}
     # (r8: the landing reports still owed (tools/batch_lib.sh notify_sweep) go first, within their own share of the
     # budget: the credit below can take every call that is left, never theirs)
@@ -530,14 +531,20 @@ case "${1:-}" in
         if gh_budget_blocked; then echo "the sweep's GitHub budget is spent, or GitHub throttles it: the credit of #$n and the rest wait for the next sweep" >&2; break; fi
         # (r4: a [batch] commit's child looks for [batch] commits only (BATCH_ONLY): an unpaid legacy [batch] of an
         # older head is never stood in for by a [land] landing, which has its own child and markers)
-        # (r9: each child ends by the sweep's deadline, its git and raw reads included: cut at the time left (timeout's
-        # process group), and its credit.sh reads end by it (CREDIT_DEADLINE); none started with under 30 s left)
+        # (r9: each child ends by the sweep's deadline, its git and raw reads included, and its credit.sh reads end by it
+        # (CREDIT_DEADLINE); none started with under 30 s left. r10 (Codex/Neon 4): each child has BATCH_SWEEP_CHILD_SECONDS
+        # (300) at most, not the whole budget (its fetch of the head included), its gh calls and credit.sh reads end by
+        # its own deadline (GH_BUDGET_UNTIL, CREDIT_DEADLINE), and it runs in a session of its own that is stopped WHOLE
+        # at that time (sweep_child: tools/credit_retries.py run_session; GNU timeout's own process groups, and a
+        # descendant that started a session of its own, included: timeout's process group missed them))
         left=$(( GH_BUDGET_UNTIL - $(date +%s) ))
         if (( left < 30 )); then echo "the sweep's deadline: the credit of #$n and the rest wait for the next sweep" >&2; break; fi
-        if [[ $s == - ]]; then BC="$BC.$n" BATCH_ONLY=1 CREDIT_ONLY=1 SWEEP=1 SWEEP_SKIP_NONHELD=$ok CREDIT_DEADLINE=$GH_BUDGET_UNTIL \
-            timeout -k 10 "$left" bash "$0" "$n" || true
-        else BC="$BC.$n.$s" LAND_COMMIT=$s CREDIT_ONLY=1 SWEEP=1 SWEEP_SKIP_NONHELD=$ok CREDIT_DEADLINE=$GH_BUDGET_UNTIL \
-            timeout -k 10 "$left" bash "$0" "$n" || true; fi
+        (( left <= child_secs )) || left=$child_secs
+        cu=$(( $(date +%s) + left ))
+        if [[ $s == - ]]; then BC="$BC.$n" BATCH_ONLY=1 CREDIT_ONLY=1 SWEEP=1 SWEEP_SKIP_NONHELD=$ok CREDIT_DEADLINE=$cu GH_BUDGET_UNTIL=$cu \
+            sweep_child "$left" bash "$0" "$n" || true
+        else BC="$BC.$n.$s" LAND_COMMIT=$s CREDIT_ONLY=1 SWEEP=1 SWEEP_SKIP_NONHELD=$ok CREDIT_DEADLINE=$cu GH_BUDGET_UNTIL=$cu \
+            sweep_child "$left" bash "$0" "$n" || true; fi
       done
     exit 0 ;;
 esac

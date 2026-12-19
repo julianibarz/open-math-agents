@@ -302,7 +302,8 @@ jobs:
       # The landing reports still owed (r9, tools/batch_lib.sh notify_sweep: the set of unresolved reports, the newest
       # landing read, the rotating cursor), kept across jobs in a cache of their own: restored and saved by the jobs that
       # sweep (the loop's shard 0, a maintainer's credit_only run; one at a time: the concurrency group batch-pr), on main
-      # only. A missed restore (a first run, an evicted cache) reads main's last 72 hours again, as r8 did.
+      # only. r10: a missed restore (a first run, an evicted cache) catches up from main's history, resumably (never r9's
+      # 72-hour window); a failed one is not saved over (below).
       - uses: actions/cache/restore@v4
         id: notify_restore
         if: ${{ github.ref == 'refs/heads/main' && format('{0}', matrix.shard) == '0' && !inputs.lane && !inputs.pr && !inputs.dry_run && !inputs.site_release }}
@@ -405,9 +406,13 @@ jobs:
             BATCH_LOOP_MINUTES=$(( 200 - ${LOOP_START_DELAY:-0} / 60 )) BATCH_SHARDS=6 BATCH_SHARD=${{ matrix.shard }} SITE_CLAIMS_PER_PASS="$SHARD_SITE_CLAIMS" SITE_BATCH_MAX="$SHARD_SITE_MAX" \
               bash tools/batch_pr.sh --loop 2>&1 | tee batch-report.txt   # shard 0 also sweeps
           fi
-      # (the reports still owed, for the next job that sweeps: saved after the work, also after a failure or a cancel)
+      # (the reports still owed, for the next job that sweeps: saved after the work, also after a failure or a cancel.
+      # r10 (Codex/Neon 1): only when the restore step succeeded: a restore that failed or timed out (continue-on-error)
+      # left no state, and its save would replace the durable one. A restore that matched nothing (a first run, an
+      # evicted cache) does succeed: the sweep then catches up from main's history (tools/batch_lib.sh notify_sweep), so
+      # what it saves loses no report either.)
       - uses: actions/cache/save@v4
-        if: ${{ always() && steps.notify_restore.outcome != 'skipped' && steps.work.outcome != 'skipped' }}
+        if: ${{ always() && steps.notify_restore.outcome == 'success' && steps.work.outcome != 'skipped' }}
         continue-on-error: true
         timeout-minutes: 5
         with:

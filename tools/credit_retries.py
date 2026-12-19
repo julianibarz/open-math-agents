@@ -4,6 +4,7 @@ import json
 import os
 import re
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -362,16 +363,123 @@ def pass_deadline():
     return time.monotonic() + seconds
 
 
+def session_members(session):
+    """The live processes of this session (/proc), and their descendants: GNU timeout (credit.sh's `timeout 20 git`,
+    `timeout 40 python3 ledger_entry.py`) moves itself and its command to a process group of its own, which a killpg of
+    the script's group misses, but it stays in the session the script was started in. Children whose parent was killed
+    keep the session too. Empty where there is no /proc. (r10: moved here from tools/writer_credit.py, which imports it,
+    so that the retry pass's children and the sweep's (run_session) are stopped the same way.)"""
+    stats = {}
+    try:
+        entries = os.listdir('/proc')
+    except OSError:
+        return set()
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            fields = Path(f'/proc/{entry}/stat').read_text().rsplit(')', 1)[1].split()
+            stats[int(entry)] = (fields[0], int(fields[1]), int(fields[3]))   # state, parent, session
+        except (OSError, ValueError, IndexError):
+            continue
+    members = {pid for pid, (state, _, sid) in stats.items() if sid == session and state != 'Z'}
+    grew = True
+    while grew:   # (a descendant that started a session of its own is still found through its parent)
+        more = {pid for pid, (state, parent, _) in stats.items()
+                if parent in members and pid not in members and state != 'Z'}
+        members |= more
+        grew = bool(more)
+    return members
+
+
+def alive(pid):
+    """Whether pid runs (a zombie does not)."""
+    try:
+        return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] != 'Z'
+    except (OSError, IndexError):
+        return False
+
+
+def kill_session(leader, known=()):
+    """SIGKILL the process group and session `leader` heads (start_new_session) and every descendant, until none is
+    left (a process that forked while the first kills went out is found on the next round). r10: the descendants are
+    listed BEFORE the first kill (and `known`, listed by the caller earlier, are killed too): a descendant in a session
+    of its own is found only through its parent, and once that parent is killed it is reparented and lost."""
+    members = (set(known) | session_members(leader)) - {os.getpid()}
+    try:
+        os.killpg(leader, signal.SIGKILL)
+    except OSError:
+        pass
+    for _ in range(10):
+        if not members:
+            return
+        for pid in members:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        members = session_members(leader) - {os.getpid()}
+
+
+def run_capped(command, seconds, **options):
+    """subprocess.run in its own session, killed whole after `seconds`: a timeout must also stop the curl, gh, git or
+    python a script started (subprocess.run's timeout kills only the script, and its children read on), including the
+    ones GNU timeout put in a process group of their own (round 3: kill_session). r10: stdout/stderr may be given (the
+    default is a pipe for each)."""
+    streams = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    streams.update((k, v) for k, v in options.items() if k in ('stdout', 'stderr'))
+    with subprocess.Popen(command, start_new_session=True, **streams,
+                          **{k: v for k, v in options.items() if k not in ('input', 'stdout', 'stderr')}) as process:
+        try:
+            stdout, stderr = process.communicate(options.get('input'), timeout=seconds)
+        except subprocess.TimeoutExpired:
+            kill_session(process.pid)
+            try:
+                process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass   # a child that left the group holds the pipes: give up on its output
+            raise
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
+def run_session(seconds, command, grace=10):
+    """r10 (Codex/Neon 4, the credit sweep's children, tools/batch_pr.sh --sweep through `credit_retries.py session`):
+    the command in a session of its own, its output the caller's, stopped whole at `seconds`: SIGTERM to every process
+    of the session and their descendants, then, `grace` seconds later, kill_session. 124 when it was cut (as GNU
+    timeout says), else its status."""
+    with subprocess.Popen(command, start_new_session=True) as process:
+        try:
+            return process.wait(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            members = session_members(process.pid) - {os.getpid()}
+            for pid in members:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+            deadline = time.monotonic() + grace
+            while time.monotonic() < deadline and any(alive(pid) for pid in members):
+                time.sleep(0.2)
+            kill_session(process.pid, members)
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            return 124
+
+
 def child_run(cmd, deadline, cap=CHILD_SECONDS, **kw):
-    """subprocess.run of a credit.sh by the pass's deadline: None (not started) with under MIN_SECONDS left; a run that
-    outlives its time is "no answer" (status 124), as GNU timeout would say."""
+    """A credit.sh by the pass's deadline: None (not started) with under MIN_SECONDS left; a run that outlives its time
+    is "no answer" (status 124), as GNU timeout would say. r10 (Codex/Neon 4): in a session of its own (run_capped),
+    killed whole at its time: subprocess.run's timeout killed credit.sh only, and the git, gh, curl or python it had
+    started (GNU timeout's own process groups included) read on past the pass's deadline."""
     left = deadline - time.monotonic()
     if left < MIN_SECONDS:
         return None
     seconds = min(cap, left)
     kw["env"] = {**kw.get("env", os.environ), "CREDIT_DEADLINE": str(int(time.time() + seconds))}
     try:
-        return subprocess.run(cmd, timeout=seconds, **kw)
+        return run_capped(cmd, seconds, **kw)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(cmd, 124, stdout=b"")
 
@@ -610,6 +718,9 @@ def retry_bulk(root, work, limit, exact, numbers, outcomes, deadline=None):
 
 def main():
     mode = sys.argv[1]
+    if mode == "session":
+        # session <seconds> <command...> (r10, tools/batch_pr.sh --sweep): run_session; its status
+        sys.exit(run_session(float(sys.argv[2]), sys.argv[3:]))
     root = Path(os.environ["CREDIT_RETRY_FILE"]).parent
     waiting = pending(root)
     if mode == "snapshot":

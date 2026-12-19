@@ -412,6 +412,45 @@ def _pr_plan(repo, tips, tip, receipt, merged):
 
 PUBLISHED = re.compile(r"(statements|reductions)/[A-Za-z0-9_.'-]+\.lean")
 SEAL_SUBJECT = re.compile(r'\[seal\] [0-9]+ pull requests landed in [0-9a-f]{40}')
+# r10: a [land] commit's subject (landing_message), to read a reconciled plan's landing back from main (_recover)
+LAND_SUBJECT = re.compile(r'\[land\] [0-9]+ files \(.*')
+PUBLISHER_EMAIL = '41898282+github-actions[bot]@users.noreply.github.com'
+
+
+def recovered_landing(repo, plan):
+    """r10 (Codex/Neon, r8's item 7 still open): the landing a plan reconciled by _recover pushed, read back from main:
+    the store's plan (028's attempt row) keeps no "landing", but main does. Between main_before and main_after (first
+    parent) exactly one [land] commit S by the publisher, then its seals ("[seal] N pull requests landed in <S>", by
+    the publisher): {"commit": S, "seals": [...]}. None for a chain plan (no [land] commit), or when the range cannot
+    be read here even after one fetch of main (then it is not counted, as r8, and said so)."""
+    if isinstance(plan.get('landing'), dict):
+        return plan['landing']
+    before, after = plan.get('main_before'), plan.get('main_after')
+    if not (OID.fullmatch(before or '') and OID.fullmatch(after or '')) or before == after:
+        return None
+    for fetch in (False, True):
+        try:
+            if fetch:
+                fetch_refs(repo, [MAIN], depth=FIRST_DEPTH, timeout=25)
+            git(repo, 'merge-base', '--is-ancestor', before, after)
+            lines = git(repo, 'log', '--first-parent', '--format=%H %P%x09%ae%x09%ce%x09%s', f'{before}..{after}').splitlines()
+            break
+        except (OSError, subprocess.SubprocessError):
+            if fetch:
+                return False
+    commits = []
+    for line in lines:
+        head, _, rest = line.partition('\t')
+        oids, (author, committer, subject) = head.split(), (rest.split('\t', 2) + ['', '', ''])[:3]
+        commits.append((oids[0], oids[1:], author == committer == PUBLISHER_EMAIL, subject))
+    if not commits or commits[-1][1][:1] != [before]:
+        return False
+    lands = [oid for oid, _, bot, subject in commits if bot and LAND_SUBJECT.fullmatch(subject)]
+    if len(lands) != 1:
+        return None
+    seals = [oid for oid, _, bot, subject in commits
+             if bot and SEAL_SUBJECT.fullmatch(subject) and subject.endswith(f' landed in {lands[0]}')]
+    return {'commit': lands[0], 'seals': seals}
 
 
 def record_publications(root, repo, plan, now=None):
@@ -2726,16 +2765,16 @@ class SolePublisher:
             self._recover(plan)
 
     def _recover(self, plan):
-        # (r8: a landing reconciled here is NOT counted in landing_stats: the plan comes from the store (current_plan,
-        # 028's attempt row), which keeps no "landing" (038 checks plan.landing in stage() and stores only the 028
-        # columns), so which landing and seals it pushed cannot be recovered from it. adopt_confirmed, which has this
-        # process's own plan, counts it.)
+        # (r8: the plan comes from the store (current_plan, 028's attempt row), which keeps no "landing" (038 checks
+        # plan.landing in stage() and stores only the 028 columns). r10: a landing reconciled here is counted in
+        # landing_stats all the same, its landing and seals read back from main (recovered_landing, count_recovered).)
         repo, root = self.repo, self.root
         self.inflight = plan
         self.tips = None
         tips = remote_tips(repo, require_owner=False)
         if reconcile(repo, plan, tips, True):  # (deep: the sole publisher's window)
             self.owner = tips[OWNER]
+            self.count_recovered(plan)
             self.settled(plan)
             return
         if tips[OWNER] in (plan['owner_before'], plan['owner_after']):
@@ -2743,6 +2782,7 @@ class SolePublisher:
                 raise RuntimeError('publisher lost ownership')
             self.owner = fence(repo, tips)
             if reconcile(repo, plan, remote_tips(repo), True):
+                self.count_recovered(plan)
                 self.settled(plan)
                 return
         elif self.owner not in (None, tips[OWNER], plan['owner_before']):
@@ -3614,13 +3654,27 @@ class SolePublisher:
 
     def count_landing(self, plan):
         """r6: a pushed plan that was a landing (use) counts one landing and its seals. r7: also one only recovered as
-        landed after a lost confirmation reply (adopt_confirmed). r8: not one _recover reconciles (no landing in the
-        store's plan)."""
+        landed after a lost confirmation reply (adopt_confirmed). r10: and one _recover reconciles (count_recovered:
+        its landing read back from main, the store's plan having none)."""
         if not isinstance(plan, dict) or not isinstance(plan.get('landing'), dict):
             return
         stats = self.landing_stats
         stats['landings'] = stats.get('landings', 0) + 1
         stats['seals'] = stats.get('seals', 0) + len(plan['landing'].get('seals') or [])
+
+    def count_recovered(self, plan):
+        """r10: a plan _recover reconciled counts as the landing it pushed (recovered_landing, from main); one whose
+        landing cannot be read here is not counted, and said (landing_stats['recovered_unread'])."""
+        try:
+            landing = recovered_landing(self.repo, plan)
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+            landing = False
+        if landing is False:
+            stats = self.landing_stats
+            stats['recovered_unread'] = stats.get('recovered_unread', 0) + 1
+            self.log('a reconciled plan\'s landing could not be read from main: not counted in the landing stats')
+        elif landing:
+            self.count_landing(dict(plan, landing=landing))
 
     def landed_problems(self, main, plan, merged, recheck):
         """{reason: [lane rows]} that cannot land in this plan. recheck: members were left out since lane_rows checked

@@ -27,7 +27,6 @@ import json
 import os
 from pathlib import Path
 import re
-import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -36,7 +35,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import credit_batch
-from credit_retries import RATE_FLOOR, batch_inputs, credit_acknowledged
+from credit_retries import RATE_FLOOR, batch_inputs, credit_acknowledged, kill_session, run_capped, session_members  # noqa: F401
 from writer_admission import OID, literal, persistent, store
 
 # Today's claim, kept exactly while the bulk switch is off.
@@ -250,75 +249,12 @@ def settle(root, row, inputs, deadline=None):
         if deadline is not None:
             env['CREDIT_DEADLINE'] = str(int(time.time() + seconds))
         try:
-            result = subprocess.run(['bash', root / 'base/tools/credit.sh', str(row['pr'])], cwd=work,
-                                    env=env, capture_output=True, timeout=seconds)
+            # (r10: in a session of its own, killed whole at its time (run_capped): subprocess.run's timeout killed
+            # credit.sh only, and its git, gh, curl or python read on)
+            result = run_capped(['bash', root / 'base/tools/credit.sh', str(row['pr'])], seconds, cwd=work, env=env)
         except (OSError, subprocess.SubprocessError):
             return False
         return credit_acknowledged(result)
-
-
-def session_members(session):
-    """The live processes of this session (/proc), and their descendants: GNU timeout (credit.sh's `timeout 20 git`,
-    `timeout 40 python3 ledger_entry.py`) moves itself and its command to a process group of its own, which a killpg of
-    the script's group misses, but it stays in the session the script was started in. Children whose parent was killed
-    keep the session too. Empty where there is no /proc."""
-    stats = {}
-    try:
-        entries = os.listdir('/proc')
-    except OSError:
-        return set()
-    for entry in entries:
-        if not entry.isdigit():
-            continue
-        try:
-            fields = Path(f'/proc/{entry}/stat').read_text().rsplit(')', 1)[1].split()
-            stats[int(entry)] = (fields[0], int(fields[1]), int(fields[3]))   # state, parent, session
-        except (OSError, ValueError, IndexError):
-            continue
-    members = {pid for pid, (state, _, sid) in stats.items() if sid == session and state != 'Z'}
-    grew = True
-    while grew:   # (a descendant that started a session of its own is still found through its parent)
-        more = {pid for pid, (state, parent, _) in stats.items()
-                if parent in members and pid not in members and state != 'Z'}
-        members |= more
-        grew = bool(more)
-    return members
-
-
-def kill_session(leader):
-    """SIGKILL the process group and session `leader` heads (start_new_session) and every descendant, until none is
-    left (a process that forked while the first kills went out is found on the next round)."""
-    try:
-        os.killpg(leader, signal.SIGKILL)
-    except OSError:
-        pass
-    for _ in range(10):
-        members = session_members(leader) - {os.getpid()}
-        if not members:
-            return
-        for pid in members:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
-
-
-def run_capped(command, seconds, **options):
-    """subprocess.run in its own session, killed whole after `seconds`: a timeout must also stop the curl, gh, git or
-    python a script started (subprocess.run's timeout kills only the script, and its children read on), including the
-    ones GNU timeout put in a process group of their own (round 3: kill_session)."""
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          start_new_session=True, **{k: v for k, v in options.items() if k != 'input'}) as process:
-        try:
-            stdout, stderr = process.communicate(options.get('input'), timeout=seconds)
-        except subprocess.TimeoutExpired:
-            kill_session(process.pid)
-            try:
-                process.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass   # a child that left the group holds the pipes: give up on its output
-            raise
-    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
 def prepare(root, row, inputs, deadline=None, source=None):
@@ -857,7 +793,13 @@ def process(root):
         deadline = time.monotonic() + SEND_SECONDS
         report = {}
         inputs = inputs_for(rows, deadline=min(deadline, time.monotonic() + 2 * GRAPHQL_SECONDS), report=report)
-        work = bounded(rows, inputs, [REST_PER_PASS] if report.get('throttled') else None)
+        if report.get('throttled'):
+            # (r10, Codex/Neon: GitHub throttled the inputs' read: no row is settled this pass. r9 still settled the
+            # rows it had inputs for, and each credit.sh then read its sources from GitHub (the merge commit by REST,
+            # ledger_entry.py's raw read) while GitHub throttled. The rows stay claimed for a later pass.)
+            print('writer credit: GitHub throttled the inputs read; this pass settles no row', file=sys.stderr, flush=True)
+            return len(rows), 0
+        work = bounded(rows, inputs)
         settled = 0
         with ThreadPoolExecutor(max_workers=8) as pool:
             results = pool.map(lambda item: settle(root, *item, deadline=deadline), work)

@@ -1878,19 +1878,20 @@ class ThrottlingEverywhereTest(unittest.TestCase):
                 patch.object(credit, 'claim', return_value=rows), patch.object(credit, 'store', return_value='t'), \
                 patch.object(credit, 'settle', side_effect=settle):
             began = time.monotonic()
-            # (inputs throttled: only the row with inputs is settled; no REST fallback for the others)
+            # (inputs throttled: r10 (Codex/Neon), no row is settled, not even the one with inputs, whose credit.sh
+            # would read its sources from GitHub (r9: (3, 1), #51 settled); no REST fallback for the others)
             with patch.object(credit, 'batch_inputs', side_effect=lambda numbers, exact, deadline=None, report=None:
                               (report.update(throttled=True), {b'51': ({}, [])})[1]) as read:
-                self.assertEqual(credit.process(Path(tmp)), (3, 1))
-            self.assertEqual([pr for pr, _ in seen], [51])
+                self.assertEqual(credit.process(Path(tmp)), (3, 0))
+            self.assertEqual(seen, [])
             self.assertLessEqual(read.call_args.kwargs['deadline'], began + 2 * credit.GRAPHQL_SECONDS + 1)
-            self.assertLessEqual(seen[0][1], began + credit.SEND_SECONDS + 1)
             # (not throttled: the bounded REST fallback as before, every row within the same deadline)
             seen.clear()
             with patch.object(credit, 'batch_inputs', return_value={}):
                 self.assertEqual(credit.process(Path(tmp)), (3, 3))
             self.assertEqual(sorted(pr for pr, _ in seen), [51, 52, 53])
             self.assertEqual(len({deadline for _, deadline in seen}), 1)
+            self.assertLessEqual(seen[0][1], began + credit.SEND_SECONDS + 1)
 
     def test_settle_ends_by_the_deadline(self):
         row = self.rows([61])[0]
@@ -1898,12 +1899,12 @@ class ThrottlingEverywhereTest(unittest.TestCase):
             root = Path(tmp)
             (root / 'base/tools').mkdir(parents=True)
             (root / 'base/tools/credit.sh').write_text('echo "$CREDIT_DEADLINE" > "$OUT"; echo \'{"ok":true}\'\n')
-            with patch.object(credit.subprocess, 'run', wraps=subprocess.run) as run, \
+            with patch.object(credit, 'run_capped', wraps=credit.run_capped) as run, \
                     patch.dict(os.environ, OUT=str(root / 'deadline')):
                 self.assertFalse(credit.settle(root, row, None, deadline=time.monotonic() + 0.5))
                 run.assert_not_called()
                 credit.settle(root, row, None, deadline=time.monotonic() + 20)
-                self.assertLessEqual(run.call_args.kwargs['timeout'], 20)
+                self.assertLessEqual(run.call_args.args[1], 20)   # (r10: run_capped, killed whole at its time)
                 self.assertLessEqual(int((root / 'deadline').read_text()), time.time() + 21)
 
 
