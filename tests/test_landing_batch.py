@@ -792,11 +792,12 @@ class LandingReaders(Lanes):
 
         def second(message='[land] 3 files (rows 1..3)\n\nFile: ...', parents=1, at='2026-12-13T08:00:00+01:00',
                    seal_message=f'[seal] 2 pull requests landed in {landing}\n\nSealed: #16 {"9" * 40}\n',
-                   seal_parents=(landing, '9' * 40), **seal):
+                   seal_parents=(landing, '9' * 40), land_author=bot, land_committer=bot, **seal):
             # (r2: GitHub may name a later seal of the push than the one with the head as a parent: no head check; the
             # seal's whole message is read, as GitHub may cut a headline over 72 characters)
             return answer(c0=commit(seal_message, parents=seal_parents, **seal),
-                          c1=commit(message, parents=['e' * 40] * parents, author='x@example.com', at=at))
+                          c1=commit(message, parents=['e' * 40] * parents, author=land_author, committer=land_committer,
+                                    at=at))
         with mock.patch.dict(os.environ, REPO=repo), mock.patch.object(credit_retries.subprocess, 'run') as gh:
             gh.side_effect = [mock.Mock(stdout=json.dumps(first)), second()]
             entries = credit_retries.batch_inputs([number], exact={number: (head, landing)})
@@ -811,7 +812,9 @@ class LandingReaders(Lanes):
                         second(seal_message=f'Merge {landing}'),
                         # (r6, Codex/Neon 2: the bot as author AND committer, at least two parents; S's time known)
                         second(author='x@example.com'), second(committer='x@example.com'),
-                        second(seal_parents=(landing,)), second(at=None), second(at='yesterday')):
+                        second(seal_parents=(landing,)), second(at=None), second(at='yesterday'),
+                        # (r9, Codex/Neon 7: S itself the bot's as author AND committer, as credit.sh's REST check)
+                        second(land_author='x@example.com'), second(land_committer='x@example.com')):
                 gh.side_effect = [mock.Mock(stdout=json.dumps(first)), bad]
                 self.assertEqual(credit_retries.batch_inputs([number], exact={number: (head, landing)}), {})
             # (r6: the seal GitHub names is followed down its first-parent chain of seals to S, one read per step)
@@ -1251,16 +1254,18 @@ class LandingReaders(Lanes):
         """r8: S carries a [batch] row's "Unlanded: #<PR> <head> <count> <sha256>" line (the report its landing owes),
         only the one naming that row's own pull request and head; a [site] row's, or one naming another, is dropped."""
         head = self.rows[0]['head']
-        own = f'Unlanded: #50 {head} 2 {"a" * 64}'
-        row = dict(id=4, lane='batch', ref_key='50', head=head, parents=[head],
-                   files=[dict(path='proofs/a.lean', blob='1' * 40, mode='new')],
-                   landing=dict(message=f'[batch] 1 files from @carol (#50)\n\nproofs/a.lean\n\n{own}\n'
-                                        f'Unlanded: #51 {head} 2 {"b" * 64}\nUnlanded: #50 {"9" * 40} 1 {"c" * 64}\n',
-                                objects_ref='refs/pull/50/head', author='carol'))
-        self.assertIsNone(writer.lane_problem(row))
-        message = writer.land_message([row])
-        self.assertTrue(message.endswith(f'{own}\n'), message)
-        self.assertEqual([line for line in message.splitlines() if line.startswith('Unlanded:')], [own])
+        # (r9: the 5-field line, with the merge base of the check, is copied as the 4-field r8 line is)
+        for own in (f'Unlanded: #50 {head} 2 {"a" * 64}', f'Unlanded: #50 {head} 2 {"a" * 64} {"e" * 40}'):
+            row = dict(id=4, lane='batch', ref_key='50', head=head, parents=[head],
+                       files=[dict(path='proofs/a.lean', blob='1' * 40, mode='new')],
+                       landing=dict(message=f'[batch] 1 files from @carol (#50)\n\nproofs/a.lean\n\n{own}\n'
+                                            f'Unlanded: #51 {head} 2 {"b" * 64}\nUnlanded: #50 {"9" * 40} 1 {"c" * 64}\n'
+                                            f'Unlanded: #50 {head} 2 {"a" * 64} zz\n',
+                                    objects_ref='refs/pull/50/head', author='carol'))
+            self.assertIsNone(writer.lane_problem(row))
+            message = writer.land_message([row])
+            self.assertTrue(message.endswith(f'{own}\n'), message)
+            self.assertEqual([line for line in message.splitlines() if line.startswith('Unlanded:')], [own])
 
     def test_landing_obligations(self):
         """r8: the reports main's landings owe, read from main's log alone: a [batch] commit (its Unlanded: line, else
@@ -1280,13 +1285,15 @@ class LandingReaders(Lanes):
                              f'Unlanded: #8 {h8} 2 {dig}', at=1002),
             entry(s2, [base], f'[land] 1 files (rows 4..4)\n\nFile: 4 proofs/d.lean {b} @eve pr#11\n'
                               f'Unlanded: #11 {h8} 1 {dig}', author='x@example.com', at=1001),
-            entry(b, [base, h7], f'[batch] 2 files from @alice (#7)\n\nproofs/x.lean\n\nUnlanded: #7 {h7} 3 {dig}', at=1000),
-            entry(x, [base, h7], '[batch] 1 files from @alice (#12)\n\nproofs/y.lean', at=999),
+            # (r9: the 5th field, the merge base of the check; a 4-field line (r8) is still read, a bad 5th field is no line)
+            entry(b, [base, h7], f'[batch] 2 files from @alice (#7)\n\nproofs/x.lean\n\nUnlanded: #7 {h7} 3 {dig} {base}', at=1000),
+            entry(x, [base, h7], f'[batch] 1 files from @alice (#12)\n\nproofs/y.lean\n\nUnlanded: #12 {h7} 1 {dig} zz', at=999),
             entry('2' * 40, [base], '[batch] 1 files from @alice (#13)\n\nproofs/z.lean', at=998)))
         out = self.lib('landing_obligations', data=log.encode())
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(sorted(out.stdout.decode().splitlines()), sorted([
-            f'1002 {s} 8 {h8} 2 {dig}', f'1002 {s} 9 {h9} - -', f'1000 {b} 7 {h7} 3 {dig}', f'999 {x} 12 {h7} - -']))
+            f'1002 {s} 8 {h8} 2 {dig} -', f'1002 {s} 9 {h9} - - -', f'1000 {b} 7 {h7} 3 {dig} {base}',
+            f'999 {x} 12 {h7} - - -']))
 
     def test_report_parts_are_deterministic_and_split_long_lines(self):
         """r8: report_py parts cuts a report into parts under the limit, at line boundaries, a line longer than a part

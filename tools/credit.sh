@@ -21,16 +21,28 @@ SITE="${OMA_SITE:-https://lefttosolve.com}"
 deadline_us=""
 if [[ ${CREDIT_PREPARE_UNTIL_US:-} =~ ^[0-9]{1,20}$ ]]; then deadline_us=$CREDIT_PREPARE_UNTIL_US
 elif [[ ${CREDIT_DEADLINE:-} =~ ^[0-9]{1,12}$ ]]; then deadline_us=$(( CREDIT_DEADLINE * 1000000 )); fi
-gh_read() {  # gh_read <api path>: the answer, within the deadline; 1 when no time is left or the read fails
-  local t=${GH_READ_SECONDS:-15} us
+gh_read() {  # gh_read <api path> [<seconds> [<gh args>...]]: the answer, within the deadline; 1 when no time is left or the read fails
+  local t=${2:-${GH_READ_SECONDS:-15}} us
   [[ $t =~ ^[1-9][0-9]?$ ]] || t=15
   if [[ -n $deadline_us ]]; then
     us=$(( deadline_us - ${EPOCHREALTIME//[!0-9]/} - 1000000 ))
     (( us >= 1000000 )) || { echo "#$PR: no time left for a GitHub read ($1)" >&2; return 1; }
     (( us / 1000000 >= t )) || t=$(( us / 1000000 ))
   fi
-  timeout -k 2 "$t" gh api "$1"
+  # (r9: through bash, so that an exported gh function (the merger's token wrapper, the sweep's budget) is the gh used)
+  timeout -k 2 "$t" bash -c 'gh api "$@"' _ "$1" "${@:3}"
 }
+# r9: every other GitHub read here goes through gh_read too (the pull request, the merge commit, its files, the
+# compare): each ends by the caller's deadline, GH_LONG_READ_SECONDS (60) at most; before, they had no limit at all, so
+# a credit child of the sweep could outlive the sweep. left_seconds <cap>: the cap, or the time left before the
+# deadline less a second (0: none left).
+left_seconds() {
+  local us
+  [[ -n $deadline_us ]] || { echo "$1"; return; }
+  us=$(( deadline_us - ${EPOCHREALTIME//[!0-9]/} - 1000000 )); (( us > 0 )) || us=0
+  (( us / 1000000 < $1 )) && echo $(( us / 1000000 )) || echo "$1"
+}
+long=${GH_LONG_READ_SECONDS:-60}; [[ $long =~ ^[1-9][0-9]?$ ]] || long=60
 if [[ -n ${CREDIT_EXPECT_HEAD:-}${CREDIT_EXPECT_MERGE:-} ]]; then
   # Recover only the merge that the atomic writer published. GitHub may
   # still show an open PR or a synthetic merge SHA while processing the push.
@@ -89,7 +101,7 @@ else
   # right after a merge through GraphQL (gh pr merge) the REST API can still say merged=false for a few seconds, and
   # the site then refuses the credit (not_merged): wait for GitHub to agree, then send
   for TRY in 1 2 3; do
-    pr=$(gh api "repos/$REPO/pulls/$PR") || pr=""
+    pr=$(gh_read "repos/$REPO/pulls/$PR" "$long") || pr=""
     if jq -e '.merged == true' <<< "$pr" >/dev/null 2>&1; then break; fi
     if [[ $TRY == 3 ]]; then
       echo "#$PR: GitHub has not confirmed the merge" >&2
@@ -103,7 +115,7 @@ merge_sha=$(jq -r '.merge_commit_sha // ""' <<< "$pr"); head_sha=$(jq -r '.head.
 [[ $merge_sha =~ ^[0-9a-f]{40}$ ]] || merge_sha=""; [[ $head_sha =~ ^[0-9a-f]{40}$ ]] || head_sha=""
 commit=""
 # The merge commit as GitHub describes it (parents, and each changed file with its blob id and patch): read once.
-merge_commit() { [ -n "$commit" ] || { [ -n "$merge_sha" ] && commit=$(gh api "repos/$REPO/commits/$merge_sha"); } || commit=""; [ -n "$commit" ]; }
+merge_commit() { [ -n "$commit" ] || { [ -n "$merge_sha" ] && commit=$(gh_read "repos/$REPO/commits/$merge_sha" "$long"); } || commit=""; [ -n "$commit" ]; }
 
 # --- Default mode only (no CREDIT_PR/MERGE_SHA, no CREDIT_EXPECT_*): the pull request needs a merge commit of its own.
 # GitHub's merged flag follows the head commit: it is also true for a pull request that only reuses the head of another
@@ -121,7 +133,7 @@ if [[ ${own_merge_check:-} == 1 ]]; then
       | ($count == 1 and $merge != $head and $numbered)
         or ($count == 2 and $head != "" and $parents[1].sha == $head
             and ($numbered or ($subject | startswith("Merge pull request #\($n) from "))))' <<< "$commit" >/dev/null; then
-    on_main=$(gh api "repos/$REPO/compare/main...$merge_sha" --jq .status 2>/dev/null) || on_main=""
+    on_main=$(gh_read "repos/$REPO/compare/main...$merge_sha" "$long" --jq .status 2>/dev/null) || on_main=""
     if [[ $on_main == behind || $on_main == identical ]]; then
       echo "#$PR: not credited: merge commit $merge_sha is not this pull request's own merge (its head was merged by another pull request)"
       exit 0
@@ -132,7 +144,7 @@ fi
 # --- end of the default-mode check
 # the caller may pass the file list it already fetched for this same pull request (saves an API call)
 if [ -n "${CREDIT_FILES:-}" ] && [ -s "${CREDIT_FILES}" ]; then files=$(cat "$CREDIT_FILES")
-elif ! files=$(gh api "repos/$REPO/pulls/$PR/files"); then
+elif ! files=$(gh_read "repos/$REPO/pulls/$PR/files" "$long"); then
   # Since 30 Nov GitHub answers most /pulls/N/files calls with 500/502, and every retried credit stopped here. The
   # change the merge put on main is the merge commit's change against its first parent: the same file list, taken only
   # from a squash commit (one parent) or from a merge commit whose second parent is the pull request's head.
@@ -235,7 +247,8 @@ if [[ ${OMA_CREDIT_BATCH:-0} == 1 && -n ${CREDIT_PREPARE:-} ]]; then
   echo '{"prepared":true}'
   exit 0
 fi
-ledger 40 || true
+# (r9: its raw read ends by the deadline too; no time left, no line: the ledger never holds up the credit)
+lt=$(left_seconds 40); (( lt < 2 )) || ledger "$lt" || true
 if [[ ${OMA_CREDIT_BATCH:-0} != 1 && -n ${ACTIONS_ID_TOKEN_REQUEST_URL:-} ]]; then
   oidc=$(curl -sS -m 30 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=lefttosolve.com" | jq -r '.value // ""')
 fi

@@ -220,7 +220,9 @@ echo publish > "$PUB/answers"; WS="$fx/ws" $PUBLISHER_CLI wait batch 7 "$head" 5
 tip=$(git --git-dir="$fx/origin.git" rev-parse main)
 [[ $(git --git-dir="$fx/origin.git" rev-parse "$tip^2") == "$head" ]] || fail "P3b: not landed by the publisher"
 want=$(printf '%s\0' README.md proofs/orphan.lean statements/bad.lean statements/old.lean | (source "$here/tools/batch_lib.sh"; report_py digest))
-git --git-dir="$fx/origin.git" log -1 --format=%B "$tip" | grep -qxF "Unlanded: #7 $head $want" ||
+# (r9: with the merge base the check listed the head's files from)
+mb=$(git --git-dir="$fx/origin.git" merge-base "$tip^1" "$head")
+git --git-dir="$fx/origin.git" log -1 --format=%B "$tip" | grep -qxF "Unlanded: #7 $head $want $mb" ||
   fail "P3b: the landing names the report it owes: $(git --git-dir="$fx/origin.git" log -1 --format=%B "$tip" | tail -3) / $want"
 rm -f "$fx/comment.json"
 WS="$fx/ws" BC="$fx/bc.sweep" BATCH_NOTIFY_GRACE=0 bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out" 2> "$fx/err" || fail "P3b: sweep: $(tail -5 "$fx/err")"

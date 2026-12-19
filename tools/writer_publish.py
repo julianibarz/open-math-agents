@@ -1585,7 +1585,8 @@ RECEIPT_LINE = re.compile(r'Receipt: ([0-9]+) (\S+) \S+( [0-9a-f]{64})?')
 # r8 (tools/batch_pr.sh batch_commit): a [batch] row's "Unlanded: #<PR> <head> <count> <sha256>" line names the report its
 # landing owes (the head's files not in it); S carries it for each [batch] row whose line names that row's own pull
 # request and head (tools/batch_lib.sh notify_sweep reads it there); any other such line is dropped, never copied.
-UNLANDED_LINE = re.compile(r'Unlanded: #([1-9][0-9]*) ([0-9a-f]{40}) [0-9]{1,6} [0-9a-f]{64}')
+# r9: an optional 5th field, the merge base the check listed the head's files from (the 4-field r8 line is still copied).
+UNLANDED_LINE = re.compile(r'Unlanded: #([1-9][0-9]*) ([0-9a-f]{40}) [0-9]{1,6} [0-9a-f]{64}( [0-9a-f]{40})?')
 SUBMITTED_LINE = re.compile(r'Submitted-by: [^\n]{1,300}')
 # The land audit (tools/land_audit.py): a [site] file the checking server's accept lands with no stock check is named on
 # its landing's "Land-audit: leanfast <path> <env commit>" line (tools/site_batch.sh message(), kept per file by

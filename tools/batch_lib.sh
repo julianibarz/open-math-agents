@@ -1696,15 +1696,24 @@ report_comments() {
 # post_part <repo> <pr> <comment json> <receipt> <work dir> <since>: 0 once GitHub holds the comment: its answer, or (a
 # 5xx, a timeout, an answer lost) the bot's comment carrying the receipt, found by reading the comments updated since
 # <since>. Not found, it is posted again (4 tries); unreadable, it is not (a duplicate is worse than a warning).
+# r9: a rate limit (429, or a 403 that says so: gh_rate_limited) is retried only after its Retry-After (else 10 s per
+# try), and never while the sweep's cooldown runs; any other 4xx (a locked conversation, a pull request gone, a body
+# refused) is permanent for this pull request: status 4 at once, never retried (the sweep backs that one off and goes
+# on). Every sleep ends by the deadline (GH_BUDGET_UNTIL, the sweep's): no time left, status 1 (the next sweep).
 post_part() {
-  local repo=$1 pr=$2 f=$3 r=$4 d=$5 since=$6 t id
+  local repo=$1 pr=$2 f=$3 r=$4 d=$5 since=$6 t id code wait
   for t in 1 2 3 4; do
     timeout 60 gh api --include -X POST "repos/$repo/issues/$pr/comments" --input "$f" > "$d/response" 2>/dev/null && return 0
-    # Only an explicit refusal is safe to retry at once. Match gh's status line, never text in the body.
-    if [[ $(head -n 1 "$d/response" 2>/dev/null) =~ ^HTTP/[0-9.]+[[:space:]]+(400|401|403|404|413|422|429)([[:space:]]|$) ]]; then
-      if (( t == 4 )); then echo "::warning::#$pr report refused after $t attempts" >&2; return 1; fi
-      gh_budget_blocked && return 1   # (r8: throttled: the sweep stops, no more calls)
-      sleep $(( 10 * t )); continue
+    # (only gh's status line, never text in the body, says which answer it was)
+    code=$(head -n 1 "$d/response" 2>/dev/null | sed -nE 's#^HTTP/[0-9.]+[[:space:]]+([1-5][0-9][0-9])([[:space:]].*)?$#\1#p' | tr -d '\r')
+    if [[ $code == 429 || $code == 403 ]] && gh_rate_limited "$d/response"; then
+      gh_budget_blocked && return 1   # (the sweep's cooldown: no more calls)
+      wait=$(gh_retry_after "$d/response"); [[ -n $wait ]] || wait=$(( 10 * t ))
+      if (( t == 4 )) || ! post_wait "$wait"; then echo "::warning::#$pr report refused (rate limit) after $t attempts" >&2; return 1; fi
+      continue
+    fi
+    if [[ $code =~ ^4[0-9][0-9]$ ]]; then
+      echo "::warning::#$pr report refused (HTTP $code): permanent for this pull request, not retried" >&2; return 4
     fi
     if ! report_comments "$repo" "$pr" "$d/comments.json" "$since"; then
       echo "::warning::#$pr report delivery uncertain ($r). Check comments before resending." >&2; return 1
@@ -1713,17 +1722,34 @@ post_part() {
       '[.[] | select(.user.login == $b and ((.body // "") | gsub("\r\n"; "\n") | contains($m))) | .id][0] // empty' "$d/comments.json" 2>/dev/null)
     if [[ $id =~ ^[0-9]+$ ]]; then echo "$(date -u +%H:%M:%S) #$pr: found comment $id after a failed POST" >&2; return 0; fi
     gh_budget_blocked && return 1
-    (( t < 4 )) && sleep $(( 10 * t ))
+    if (( t < 4 )) && ! post_wait $(( 10 * t )); then break; fi
   done
   echo "::warning::#$pr report delivery uncertain ($r): not found after $t attempts; the sweep posts it from its landing" >&2
   return 1
+}
+# post_wait <seconds> (r9): sleeps, unless that would end within 2 s of the deadline (GH_BUDGET_UNTIL): 1, no sleep
+post_wait() {
+  [[ $1 =~ ^[0-9]+$ ]] || return 1
+  (( $(date +%s) + $1 + 2 <= ${GH_BUDGET_UNTIL:-9999999999} )) || return 1
+  sleep "$1"
+}
+# gh_rate_limited <gh output file(s)> (r9): 0 when the answer is GitHub's rate limit: a 429, or a refusal that says
+# "rate limit" (primary or secondary), "abuse", or x-ratelimit-remaining: 0. A plain 403 (a locked conversation, no
+# permission) is not: it concerns one pull request, never the whole sweep.
+gh_rate_limited() {
+  cat -- "$@" 2>/dev/null | tr -d '\r' | grep -qiE '^HTTP/[0-9.]+ 429|HTTP 429|rate limit|abuse detection|^x-ratelimit-remaining: 0$'
+}
+# gh_retry_after <gh --include output> (r9): the answer's Retry-After in seconds (at most 3600), or nothing
+gh_retry_after() {
+  tr -d '\r' < "$1" 2>/dev/null | awk 'tolower($1) == "retry-after:" && $2 ~ /^[0-9]+$/ && length($2) <= 6 { v = $2 + 0; print (v > 3600 ? 3600 : v); exit } /^$/ { exit }'
 }
 # post_report <repo> <pr> <report.md> <work dir> [<landed head> <landing> [<posted>]]: the report, part by part
 # (report_py parts), each with its own receipt (<!-- batch-report <receipt> -->); for a landing, each part also carries
 # <!-- batch-landed <head> <landing> <M> part <k>/<n> <hash> --> (the part manifest: notify_sweep confirms a landing's
 # report by it). <posted> (report_py posted) names the parts already on the pull request: a part is skipped only when
 # that manifest, n, k and hash are all there. r8: parts go in order and the first that fails stops the report (the
-# rest wait for the sweep, never posted out of order). 0 when every part is confirmed.
+# rest wait for the sweep, never posted out of order). 0 when every part is confirmed; r9: 4 when GitHub refused a part
+# for good (post_part), else 1.
 post_report() {
   local repo=$1 pr=$2 md=$3 d=$4 head=${5:-} landing=${6:-} posted=${7:-} n k r line mark m hk since
   since=$(date -u -d "@$(( $(date +%s) - 600 ))" +%Y-%m-%dT%H:%M:%SZ)
@@ -1740,14 +1766,15 @@ post_report() {
     jq -n --rawfile b "$d/parts/part.$k" --arg p "$line" --arg id "$r" --arg m "$mark" \
       '{body: ($b + $p + "\n<!-- batch-report " + $id + " -->" + $m)}' > "$d/comment.json" ||
       { echo "::warning::#$pr: the report could not be prepared" >&2; return 1; }
-    post_part "$repo" "$pr" "$d/comment.json" "$r" "$d" "$since" || return 1
+    post_part "$repo" "$pr" "$d/comment.json" "$r" "$d" "$since" || return $?   # (r9: 4, refused for good, kept)
   done
   return 0
 }
 # gh_budget_install <dir> (r8, the sweep): from here on every gh of this process and its children (the credit children,
 # credit.sh, python's `gh api graphql`: PATH) goes through one counter. A call is refused at once (exit 1, "rate limit"
 # in its message) when GH_BUDGET_CAP calls were made, when GH_BUDGET_UNTIL (epoch) is less than 2 s away, or while the
-# shared cooldown runs: an answer HTTP 403 or 429 (or "rate limit") starts it for GH_BUDGET_COOLDOWN (300) seconds.
+# shared cooldown runs: GitHub's rate limit (r9: a 429, or a 403 that says so; never a plain 403) starts it for the
+# answer's Retry-After when gh shows it, else GH_BUDGET_COOLDOWN (300) seconds.
 # Each call is cut at the deadline. A gh that is an exported function (a runner's token wrapper, tools/merger_loop.sh)
 # is kept behind the counter: it becomes gh_unbudgeted, and gh the counter. gh_budget_blocked: 0 when no call may go now.
 gh_budget_install() {
@@ -1780,9 +1807,14 @@ PATH=${PATH//"$d/bin:"/}   # (the gh behind the counter never finds the counter 
 if [[ $real == gh_unbudgeted ]]; then rc=0; timeout -k 2 "$t" bash -c 'gh_unbudgeted "$@"' _ "$@" > "$o" 2> "$e" || rc=$?
 else rc=0; timeout -k 2 "$t" "$real" "$@" > "$o" 2> "$e" || rc=$?; fi
 cat "$o"; cat "$e" >&2
+# (r9: only GitHub's rate limit starts the cooldown: a 429, or a refusal that says "rate limit", "abuse" or
+# x-ratelimit-remaining: 0 (tools/batch_lib.sh gh_rate_limited); a plain 403 (a locked conversation) concerns one pull
+# request, never every call. Its Retry-After, when gh shows the headers (--include), is the cooldown; else
+# GH_BUDGET_COOLDOWN)
 if (( rc )) && ! grep -q '^gh (sweep budget): not sent' "$e" &&
-   { grep -qiE 'HTTP (403|429)|rate limit' "$e" || head -n 1 "$o" | grep -qE '^HTTP/[0-9.]+ (403|429)'; }; then
-  echo $(( $(date +%s) + ${GH_BUDGET_COOLDOWN:-300} )) > "$d/cooldown"
+   cat "$o" "$e" | tr -d '\r' | grep -qiE '^HTTP/[0-9.]+ 429|HTTP 429|rate limit|abuse detection|^x-ratelimit-remaining: 0$'; then
+  ra=$(tr -d '\r' < "$o" | awk 'tolower($1) == "retry-after:" && $2 ~ /^[0-9]+$/ && length($2) <= 6 { v = $2 + 0; print (v > 3600 ? 3600 : v); exit } /^$/ { exit }')
+  echo $(( $(date +%s) + ${ra:-${GH_BUDGET_COOLDOWN:-300}} )) > "$d/cooldown"
 fi
 rm -f "$o" "$e"; exit "$rc"
 SH
@@ -1796,7 +1828,9 @@ gh_budget_blocked() {
   (( $(gh_budget_calls) >= ${GH_BUDGET_CAP:-400} || now + 2 > ${GH_BUDGET_UNTIL:-9999999999} || now < cool ))
 }
 # landing_obligations (r8): stdin `git log --first-parent --format='%x01%H %P%x09%ae%x09%ce%x09%ct%n%B'` of main;
-# stdout one "<time> <landing> <pr> <head> <count|-> <sha256|->" line per report a landing owes: a two-parent [batch]
+# stdout one "<time> <landing> <pr> <head> <count|-> <sha256|-> <merge base|->" line per report a landing owes (r9: the
+# merge base the head's files were listed from at the check, the Unlanded: line's 5th field; "-" for a 4-field line,
+# which r8 wrote, and for a landing without one): a two-parent [batch]
 # commit (its subject the lane's, as the credit sweep reads it; its head the second parent; its Unlanded: line for that
 # pull request and head, else "- -": landed before r8); a bot [land] commit's Unlanded: lines; and, for a [batch]-lane pull request of a [land] commit (a "File: ... @<author>
 # pr#<PR>" line) without one, the head a bot seal of the window names for it as a parent ("- -"). Nothing else: no PR
@@ -1804,9 +1838,9 @@ gh_budget_blocked() {
 landing_obligations() {
   awk -v e="$LAND_BOT_EMAIL" '
     function flush(   n) {
-      if (kind == "batch") print ct, c, pr, head, (cnt == "" ? "-" : cnt), (dig == "" ? "-" : dig)
-      if (kind == "land") for (n in bpr) if (!(n in have) && sealed[c " " n] != "") print ct, c, n, sealed[c " " n], "-", "-"
-      kind = ""; cnt = ""; dig = ""; split("", bpr); split("", have); split("", sp)
+      if (kind == "batch") print ct, c, pr, head, (cnt == "" ? "-" : cnt), (dig == "" ? "-" : dig), (mb == "" ? "-" : mb)
+      if (kind == "land") for (n in bpr) if (!(n in have) && sealed[c " " n] != "") print ct, c, n, sealed[c " " n], "-", "-", "-"
+      kind = ""; cnt = ""; dig = ""; mb = ""; split("", bpr); split("", have); split("", sp)
     }
     function hex(s, l) { return length(s) == l && s ~ /^[0-9a-f]+$/ }
     substr($0, 1, 1) == "\001" {
@@ -1826,21 +1860,25 @@ landing_obligations() {
       }
       next
     }
-    kind == "batch" && $1 == "Unlanded:" && NF == 5 && $2 == "#" pr && $3 == head && $4 ~ /^[0-9]+$/ && hex($5, 64) { cnt = $4; dig = $5 }
+    kind == "batch" && $1 == "Unlanded:" && (NF == 5 || (NF == 6 && hex($6, 40))) && $2 == "#" pr && $3 == head && $4 ~ /^[0-9]+$/ && hex($5, 64) {
+      cnt = $4; dig = $5; mb = (NF == 6 ? $6 : "")
+    }
     kind == "seal" && $1 == "Sealed:" && NF == 3 && $2 ~ /^#[1-9][0-9]*$/ && ($3 in sp) { sealed[s " " substr($2, 2)] = $3 }
-    kind == "land" && $1 == "Unlanded:" && NF == 5 && $2 ~ /^#[1-9][0-9]*$/ && hex($3, 40) && $4 ~ /^[0-9]+$/ && hex($5, 64) {
-      n = substr($2, 2); if (!(n in have)) print ct, c, n, $3, $4, $5; have[n] = 1
+    kind == "land" && $1 == "Unlanded:" && (NF == 5 || (NF == 6 && hex($6, 40))) && $2 ~ /^#[1-9][0-9]*$/ && hex($3, 40) && $4 ~ /^[0-9]+$/ && hex($5, 64) {
+      n = substr($2, 2); if (!(n in have)) print ct, c, n, $3, $4, $5, (NF == 6 ? $6 : "-"); have[n] = 1
     }
     kind == "land" && $1 == "File:" && NF == 6 && $5 ~ /^@[^ ]+$/ && $6 ~ /^pr#[1-9][0-9]*$/ { bpr[substr($6, 4)] = 1 }
     END { flush() }'
 }
-# notify_report <pr> <head> <landing> <count|-> <sha256|-> <out.md> (r8): the report the landing owes, derived here
-# (local reads only, GIT_NO_LAZY_FETCH): every file of the head (its diff against its merge base with the landing's
-# first parent) as merged or not, the landing's files read from the landing (a [batch] commit's diff, a [land] commit's
-# File: lines for the pull request). 0 written; 2 anything unreadable, the head not on main, or files that are not the
-# ones the Unlanded: line names (the sweep defers it, never counts it reported).
+# notify_report <pr> <head> <landing> <count|-> <sha256|-> <merge base|-> <out.md> (r8): the report the landing owes,
+# derived here (local reads only, GIT_NO_LAZY_FETCH): every file of the head (its diff against the merge base the check
+# listed it from: r9, the Unlanded: line's own, so a commit of the head that landed on main in between changes nothing;
+# without one, its merge base with the landing's first parent, as r8) as merged or not, the landing's files read from
+# the landing (a [batch] commit's diff, a [land] commit's File: lines for the pull request). 0 written; 2 anything
+# unreadable, the head not on main, or files that are not the ones the Unlanded: line names (the sweep defers it, never
+# counts it reported).
 notify_report() {
-  local pr=$1 h=$2 c=$3 cnt=$4 dig=$5 out=$6 s lf mb
+  local pr=$1 h=$2 c=$3 cnt=$4 dig=$5 mb=$6 out=$7 s lf
   local -x GIT_NO_LAZY_FETCH=1
   git -C "$WS" merge-base --is-ancestor "$h" refs/batch/main 2>/dev/null || return 2
   s=$(git -C "$WS" log -1 --format=%s "$c" 2>/dev/null) || return 2
@@ -1850,37 +1888,98 @@ notify_report() {
     lf=$(land_files_of "$WS" "$c" "$pr") && [[ -n $lf ]] || return 2
     cut -f2 <<< "$lf" | tr '\n' '\0' > "$out.landed" || return 2
   fi
-  mb=$(git -C "$WS" merge-base "$c^1" "$h" 2>/dev/null) || return 2
+  if [[ $mb =~ ^[0-9a-f]{40}$ ]]; then
+    git -C "$WS" merge-base --is-ancestor "$mb" "$h" 2>/dev/null || return 2
+  else
+    mb=$(git -C "$WS" merge-base "$c^1" "$h" 2>/dev/null) || return 2
+  fi
   git -C "$WS" diff --name-only --no-renames -z "$mb" "$h" > "$out.head" 2>/dev/null || return 2
   report_py report "$pr" "$c" "$h" "$out.head" "$out.landed" "$cnt" "$dig" > "$out" || return 2
 }
-# notify_sweep (r8, the credit sweep, --sweep): the reports main's recent landings owe (landing_obligations, in the last
-# BATCH_NOTIFY_HOURS (72) and BATCH_NOTIFY_DEPTH (2000) first-parent commits; one landed before r8 (no Unlanded: line)
-# only from BATCH_NOTIFY_SINCE (epoch) on), each BATCH_NOTIFY_GRACE (3 h) after its landing (the run that landed it
-# posts it first). Each one: its report derived locally (notify_report; unreadable: deferred), the pull request's
+# notify_sweep (r8, r9; the credit sweep, --sweep): the reports main's landings owe. r9: the set of reports still owed
+# (<state>/unresolved) is the record, kept across jobs: BATCH_NOTIFY_STATE (batch-pr.yml keeps it in a cache of its
+# own, restored and saved by the jobs that sweep), else this clone's .git/batch-notify. Discovery adds to it every
+# obligation (landing_obligations) of main's first-parent history after <state>/checkpoint (the newest landing already
+# read), BATCH_NOTIFY_DEPTH (2000) commits at most a sweep, oldest first; with no checkpoint (a first sweep, a lost
+# cache), or one that is not on main, the last BATCH_NOTIFY_HOURS (72) and BATCH_NOTIFY_DEPTH commits as r8. So the
+# window bounds discovery only: an obligation once read stays owed, whatever its age, until its report is confirmed (it
+# leaves the set) or BATCH_NOTIFY_KEEP_DAYS (30) passed (said as an ::error::). One landed before r8 (no Unlanded: line)
+# only from BATCH_NOTIFY_SINCE (epoch) on. Delivery: each one BATCH_NOTIFY_GRACE (3 h) after its landing (the run that
+# landed it posts it first): its report derived locally (notify_report; unreadable: deferred), the pull request's
 # comments since the landing read (report_comments, a few pages at most), confirmed when one manifest is there whole;
-# otherwise its missing parts posted in order. Confirmed ones are kept in this clone (no GitHub call for them again in
-# this job). Bounded: at most BATCH_NOTIFY_MAX (20) a sweep, BATCH_NOTIFY_CALLS (60) gh calls and BATCH_NOTIFY_SECONDS
-# (900) within the sweep's budget (gh_budget_install); a refused or throttled call stops the sweep (no next pull
-# request). A rotating cursor (the last one handled, in this clone; a random start without it): one that always fails
-# never holds up the others.
+# otherwise its missing parts posted in order. GitHub refusing a part for good (a 4xx other than a rate limit:
+# post_report 4) backs that one off (BATCH_NOTIFY_BACKOFF (3600 s), doubled each time, a day at most) and the sweep goes
+# on. Bounded: at most BATCH_NOTIFY_MAX (20) a sweep, BATCH_NOTIFY_CALLS (60) gh calls and BATCH_NOTIFY_SECONDS (900)
+# within the sweep's budget (gh_budget_install); a rate limit stops the sweep (no next pull request). A rotating cursor
+# (the last one handled, in the state; a random start without it): one that always fails never holds up the others.
+# <state>/unresolved lines: "<time> <landing> <pr> <head> <count|-> <sha256|-> <merge base|-> <not before> <tries>".
 notify_sweep() {
   local hours=${BATCH_NOTIFY_HOURS:-72} depth=${BATCH_NOTIFY_DEPTH:-2000} grace=${BATCH_NOTIFY_GRACE:-10800}
   local max=${BATCH_NOTIFY_MAX:-20} since0=${BATCH_NOTIFY_SINCE:-0} calls=${BATCH_NOTIFY_CALLS:-60} secs=${BATCH_NOTIFY_SECONDS:-900}
-  local st now log obs line ct c pr h cnt dig w cursor rc took=0 i start
-  local -a list=()
+  local keep=${BATCH_NOTIFY_KEEP_DAYS:-30} back=${BATCH_NOTIFY_BACKOFF:-3600}
+  local st now log line ct c pr h cnt dig mb nb tries w cursor rc took=0 i start cp tip k
+  local -a list=() revs=()
+  local -A owed=()
   [[ $hours =~ ^[1-9][0-9]{0,3}$ ]] || hours=72; [[ $depth =~ ^[1-9][0-9]{0,5}$ ]] || depth=2000
   [[ $grace =~ ^[0-9]{1,6}$ ]] || grace=10800; [[ $max =~ ^[1-9][0-9]{0,2}$ ]] || max=20
   [[ $since0 =~ ^[0-9]{1,12}$ ]] || since0=0; [[ $calls =~ ^[1-9][0-9]{0,3}$ ]] || calls=60; [[ $secs =~ ^[1-9][0-9]{0,4}$ ]] || secs=900
-  st=$(git -C "$WS" rev-parse --absolute-git-dir 2>/dev/null) && st+=/batch-notify && mkdir -p "$st" || return 0
+  [[ $keep =~ ^[1-9][0-9]{0,3}$ ]] || keep=30; [[ $back =~ ^[1-9][0-9]{0,5}$ ]] || back=3600
+  st=${BATCH_NOTIFY_STATE:-}
+  [[ -n $st ]] || { st=$(git -C "$WS" rev-parse --absolute-git-dir 2>/dev/null) && st+=/batch-notify; } || return 0
+  mkdir -p "$st" || return 0
   now=$(date +%s)
-  log=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" log --first-parent -n "$depth" --since="$hours hours ago" \
-          --format='%x01%H %P%x09%ae%x09%ce%x09%ct%n%B' refs/batch/main 2>/dev/null) ||
-    { echo "::warning::the landings of main could not be read: the reports they owe wait for the next sweep" >&2; return 0; }
-  obs=$(landing_obligations <<< "$log" | awk -v now="$now" -v g="$grace" -v s0="$since0" '$1 + g <= now && ($5 != "-" || $1 >= s0)' |
-        sort -u -k1,1n -k2,2 -k3,3n)
-  [[ ! -s $st/confirmed ]] || obs=$(awk 'NR == FNR { ok[$0] = 1; next } !(($3 " " $4 " " $2) in ok)' "$st/confirmed" - <<< "$obs")
-  mapfile -t list < <(sed '/^$/d' <<< "$obs")
+  # (the set as kept: one line per landing, pull request and head; a malformed line is dropped)
+  if [[ -s $st/unresolved ]]; then
+    while read -r ct c pr h cnt dig mb nb tries; do
+      [[ $ct =~ ^[0-9]+$ && $c =~ ^[0-9a-f]{40}$ && $pr =~ ^[1-9][0-9]*$ && $h =~ ^[0-9a-f]{40}$ && $nb =~ ^[0-9]+$ && $tries =~ ^[0-9]+$ ]] || continue
+      owed["$c $pr $h"]="$ct $c $pr $h $cnt $dig $mb $nb $tries"
+    done < "$st/unresolved"
+  fi
+  # discovery: after the checkpoint, oldest first, BATCH_NOTIFY_DEPTH commits at most; else the window (as r8)
+  local -x GIT_NO_LAZY_FETCH=1
+  cp=$(head -c 41 "$st/checkpoint" 2>/dev/null | tr -d '\n')
+  tip=$(git -C "$WS" rev-parse -q --verify 'refs/batch/main^{commit}' 2>/dev/null) || tip=""
+  log=""; rc=0
+  if [[ -z $tip ]]; then rc=1
+  elif [[ $cp =~ ^[0-9a-f]{40}$ ]] && git -C "$WS" merge-base --is-ancestor "$cp" "$tip" 2>/dev/null; then
+    mapfile -t revs < <(git -C "$WS" rev-list --first-parent --reverse "$cp..$tip" 2>/dev/null; echo "rc=$?")
+    if [[ ${revs[-1]} == rc=0 ]]; then
+      unset 'revs[-1]'; revs=("${revs[@]:0:depth}")
+      if (( ${#revs[@]} )); then
+        tip=${revs[-1]}
+        # (newest first, as landing_obligations reads main's log: a seal before the [land] commit it names)
+        log=$(printf '%s\n' "${revs[@]}" | tac | GIT_NO_LAZY_FETCH=1 git -C "$WS" log --no-walk=unsorted --stdin \
+                --format='%x01%H %P%x09%ae%x09%ce%x09%ct%n%B' 2>/dev/null) || rc=1
+      fi
+    else rc=1; fi
+  else
+    [[ ! -s $st/checkpoint ]] || echo "::warning::the report sweep's checkpoint ${cp:0:12} is not on main: the landings of the last $hours hours are read again" >&2
+    log=$(git -C "$WS" log --first-parent -n "$depth" --since="$hours hours ago" \
+            --format='%x01%H %P%x09%ae%x09%ce%x09%ct%n%B' "$tip" 2>/dev/null) || rc=1
+  fi
+  if (( rc )); then
+    echo "::warning::the landings of main could not be read: the reports they owe are found by the next sweep (those already owed are sent now)" >&2
+  else
+    while read -r ct c pr h cnt dig mb; do
+      [[ -n $c && -z ${owed["$c $pr $h"]:-} ]] || continue
+      [[ $cnt != - ]] || (( ct >= since0 )) || continue
+      owed["$c $pr $h"]="$ct $c $pr $h $cnt $dig $mb 0 0"
+    done < <(landing_obligations <<< "$log")
+  fi
+  # (the set first, then the checkpoint: a sweep cut between them reads those landings again, never loses one)
+  notify_save() { printf '%s\n' "${owed[@]}" | sed '/^$/d' | sort -k1,1n -k2,2 -k3,3n > "$st/unresolved.tmp" && mv -f "$st/unresolved.tmp" "$st/unresolved"; }
+  notify_save || { echo "::warning::the reports still owed could not be saved ($st)" >&2; return 0; }
+  (( rc )) || [[ -z $tip ]] || { echo "$tip" > "$st/checkpoint.tmp" && mv -f "$st/checkpoint.tmp" "$st/checkpoint"; }
+  # (one owed longer than BATCH_NOTIFY_KEEP_DAYS leaves the set, said where the owner sees it)
+  for k in "${!owed[@]}"; do
+    read -r ct c pr h _ <<< "${owed[$k]}"
+    if (( ct + keep * 86400 < now )); then
+      echo "::error title=Batch report not sent::#$pr: the report of its landing ${c:0:12} (head ${h:0:12}) was still not confirmed after $keep days: given up" >&2
+      unset "owed[$k]"
+    fi
+  done
+  notify_save || return 0
+  mapfile -t list < <(printf '%s\n' "${owed[@]}" | awk -v now="$now" -v g="$grace" 'NF == 9 && $1 + g <= now && $8 <= now' | sort -k1,1n -k2,2 -k3,3n)
   (( ${#list[@]} )) || return 0
   # (the rotating cursor: the first after the last one handled, in (time, landing, pr) order; wrapping)
   start=$(( RANDOM % ${#list[@]} ))
@@ -1898,12 +1997,12 @@ notify_sweep() {
   (( GH_BUDGET_CAP <= cap0 )) || GH_BUDGET_CAP=$cap0
   (( GH_BUDGET_UNTIL <= until0 )) || GH_BUDGET_UNTIL=$until0
   for line in "${list[@]:0:max}"; do
-    read -r ct c pr h cnt dig <<< "$line"
+    read -r ct c pr h cnt dig mb nb tries <<< "$line"
     if gh_budget_blocked; then
       echo "$(date -u +%H:%M:%S) the report sweep stops at #$pr (its GitHub budget is spent, or GitHub throttles it): the rest wait for the next sweep" >&2; break
     fi
     w="$BC.notify.$pr.${c:0:12}"; rm -rf "$w"; mkdir -p "$w" || break
-    rc=0; notify_report "$pr" "$h" "$c" "$cnt" "$dig" "$w/report.md" || rc=$?
+    rc=0; notify_report "$pr" "$h" "$c" "$cnt" "$dig" "$mb" "$w/report.md" || rc=$?
     if (( rc )); then
       echo "::warning::#$pr: the landing ${c:0:12} of head ${h:0:12} cannot be read or checked here: the report it owes waits for the next sweep" >&2
       echo "$ct $c $pr" > "$st/cursor"; continue
@@ -1917,15 +2016,24 @@ notify_sweep() {
       echo "$(date -u +%H:%M:%S) #$pr: its comments could not be read: the report of ${c:0:12} waits for the next sweep" >&2
       echo "$ct $c $pr" > "$st/cursor"; continue
     fi
+    rc=0
     if grep -q '^complete ' "$w/posted"; then
-      echo "$pr $h $c" >> "$st/confirmed"
+      unset "owed[$c $pr $h]"
     elif post_report "$REPO" "$pr" "$w/report.md" "$w" "$h" "$c" "$w/posted"; then
       echo "$(date -u +%H:%M:%S) #$pr: the report of its landing in ${c:0:12} posted by the sweep" >&2
-      echo "$pr $h $c" >> "$st/confirmed"; took=$(( took + 1 ))
+      unset "owed[$c $pr $h]"; took=$(( took + 1 ))
     else
-      gh_budget_blocked && { echo "$(date -u +%H:%M:%S) the report sweep stops at #$pr (GitHub throttles it): its report and the rest wait" >&2; break; }
-      echo "$(date -u +%H:%M:%S) #$pr: the report of ${c:0:12} was not posted whole: the next sweep posts the rest" >&2
+      rc=$?
+      if (( rc == 4 )); then   # (r9: refused for good on this pull request: backed off, the next one goes on)
+        tries=$(( tries + 1 )); k=$(( back << (tries < 6 ? tries - 1 : 5) )); (( k <= 86400 )) || k=86400
+        owed["$c $pr $h"]="$ct $c $pr $h $cnt $dig $mb $(( $(date +%s) + k )) $tries"
+        echo "::warning::#$pr: GitHub refused the report of ${c:0:12} for good (try $tries): tried again in ${k}s" >&2
+      else
+        gh_budget_blocked && { notify_save; echo "$(date -u +%H:%M:%S) the report sweep stops at #$pr (GitHub throttles it): its report and the rest wait" >&2; break; }
+        echo "$(date -u +%H:%M:%S) #$pr: the report of ${c:0:12} was not posted whole: the next sweep posts the rest" >&2
+      fi
     fi
+    notify_save || echo "::warning::the reports still owed could not be saved ($st)" >&2
     echo "$ct $c $pr" > "$st/cursor"
   done
   return 0

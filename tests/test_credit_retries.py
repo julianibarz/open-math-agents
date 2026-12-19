@@ -549,7 +549,7 @@ class RetryRecovery(unittest.TestCase):
             inbox = root / "credit_retry.txt"
             numbers = [str(i).encode() for i in range(1, 51)]
             inbox.write_bytes(b"\n".join(numbers) + b"\n")
-            def inputs(chunk):
+            def inputs(chunk, **_):
                 return {n: ({"merge_commit_sha": "a" * 40}, []) for n in chunk if n != b"8"}
             env = {"ROOT": tmp, "CREDIT_RETRY_FILE": str(inbox)}
             with mock.patch.dict(os.environ, env), mock.patch.object(module.time, "sleep"), \
@@ -593,7 +593,7 @@ class BulkPolicy(unittest.TestCase):
             inbox.write_bytes(b"\n".join(waiting) + b"\n")
             prepared, sizes, lookups = [], [], []
 
-            def inputs(chunk):
+            def inputs(chunk, **_):
                 lookups.append(chunk)
                 return {n: ({"number": int(n), "merge_commit_sha": "b" * 40},
                             [{"filename": f"proofs/{int(n)}.lean", "status": "added"}])
@@ -741,6 +741,65 @@ class CarriedTries(unittest.TestCase):
         line = (self.root / "merger_out.txt").read_text().splitlines()[-1]
         self.assertIn("credit retry pass: 5 waiting, 5 attempted: step_not_registered_yet=2 final=1 no_answer=1 ok=1", line)
         self.assertEqual(self.snapshot(), ["3", "4", "5"])
+
+
+class ChildDeadline(unittest.TestCase):
+    """r9 (Codex/Neon 5): a retry pass and every credit.sh it starts end by the pass's deadline (CREDIT_RETRY_SECONDS):
+    each child is cut at the time left (60 s at most) and told it (CREDIT_DEADLINE), none starts with under 5 s left, a
+    child that outlives its time is "no answer" and stays owed; and credit.sh's own GitHub reads end by CREDIT_DEADLINE
+    (they had no limit: the merge commit and the file list)."""
+
+    def run_pass(self, seconds, hang=()):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "base/tools").mkdir(parents=True)
+            inbox = root / "credit_retry.txt"
+            inbox.write_text("1\n2\n3\n")
+            calls = []
+
+            def run(args, **kw):
+                calls.append((int(args[2]), kw.get("timeout"), int(kw["env"]["CREDIT_DEADLINE"])))
+                if int(args[2]) in hang:
+                    raise subprocess.TimeoutExpired(args, kw["timeout"])
+                return subprocess.CompletedProcess(args, 0, stdout=b'{"ok":true}')
+
+            with mock.patch.dict(os.environ, {"CREDIT_RETRY_FILE": str(inbox), "CREDIT_RETRY_SECONDS": str(seconds)}), \
+                    mock.patch.object(module.subprocess, "run", side_effect=run), mock.patch.object(module.time, "sleep"):
+                started = time.time()
+                module.retry(root, module.pending(root))
+                return calls, started, set(module.pending(root))
+
+    def test_children_end_by_the_pass_deadline(self):
+        calls, started, pending = self.run_pass(270, hang={2})
+        self.assertEqual([n for n, _, _ in calls], [1, 2, 3])
+        for _, timeout, deadline in calls:
+            self.assertTrue(0 < timeout <= 60)
+            self.assertTrue(started < deadline <= time.time() + 61)
+        self.assertEqual(pending, {b"2"})   # (cut at its time: no answer, still owed)
+        calls, _, pending = self.run_pass(4)
+        self.assertEqual(calls, [])         # (under 5 s left: nothing started)
+        self.assertEqual(pending, {b"1", b"2", b"3"})
+        calls, _, _ = self.run_pass(30)
+        self.assertTrue(all(timeout <= 30 for _, timeout, _ in calls))
+
+    def test_credit_sh_reads_end_by_the_deadline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pr = dict(number=17, merged=True, base={"ref": "main"}, head={"sha": "a" * 40}, merge_commit_sha="b" * 40,
+                      user={"login": "author"}, html_url="https://github.com/owner/repo/pull/17")
+            (root / "pull").write_text(json.dumps(pr))
+            # (the merge commit's read and the file list's never answer)
+            (root / "gh").write_text('#!/bin/sh\ncase "$2" in */pulls/17) cat "$PULL";; *) exec /bin/sleep 60;; esac\n')
+            (root / "gh").chmod(0o755)
+            env = {"PATH": f"{root}:{os.environ['PATH']}", "REPO": "owner/repo", "OMA_SITE": "https://desk.invalid",
+                   "CREDIT_RETRY_FILE": os.devnull, "PULL": str(root / "pull")}
+            for extra in ({"CREDIT_DEADLINE": str(int(time.time()) + 4)}, {"GH_LONG_READ_SECONDS": "2"}):
+                with self.subTest(extra=extra):
+                    began = time.monotonic()
+                    result = subprocess.run(["bash", HELPER.with_name("credit.sh"), "17"], cwd=root,
+                                            env={**env, **extra}, capture_output=True, text=True, timeout=50)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertLess(time.monotonic() - began, 12, result.stderr)
 
 
 if __name__ == "__main__":

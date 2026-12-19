@@ -450,7 +450,6 @@ case "${1:-}" in
             # refs/tags/batch-credit/ok/<PR>/<due> (credited at merge but for held files) is visited once that time has come,
             # for the held files only.
     git -C "$WS" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" || { echo "cannot fetch main" >&2; exit 1; }
-    markers=$(timeout 60 git -C "$WS" ls-remote origin 'refs/tags/batch-credit/*') || { echo "cannot read the credit markers" >&2; exit 1; }
     now=$(date +%s)
     # (r8: ONE GitHub budget for the whole sweep, the credit children included (tools/batch_lib.sh gh_budget_install):
     # BATCH_SWEEP_CALLS (400) gh calls, the deadline (SWEEP_DEADLINE, else BATCH_SWEEP_SECONDS (3600) from now), checked
@@ -462,6 +461,8 @@ case "${1:-}" in
     # (r8: the landing reports still owed (tools/batch_lib.sh notify_sweep) go first, within their own share of the
     # budget: the credit below can take every call that is left, never theirs)
     (( DRY_RUN )) || notify_sweep
+    # (r9: the credit markers are listed after the reports: a slow or failed listing holds up the credit only)
+    markers=$(timeout 60 git -C "$WS" ls-remote origin 'refs/tags/batch-credit/*') || { echo "cannot read the credit markers" >&2; exit 1; }
     # (through the publisher: a batch whose credit all went through ("paid") has every file settled in the decision
     # store too, whatever happened to the run that credited it (a crash between the credit and its settle, a store not
     # reachable then, a landing not confirmed yet): one settle-items call for the window's paid batches, every sweep,
@@ -529,8 +530,14 @@ case "${1:-}" in
         if gh_budget_blocked; then echo "the sweep's GitHub budget is spent, or GitHub throttles it: the credit of #$n and the rest wait for the next sweep" >&2; break; fi
         # (r4: a [batch] commit's child looks for [batch] commits only (BATCH_ONLY): an unpaid legacy [batch] of an
         # older head is never stood in for by a [land] landing, which has its own child and markers)
-        if [[ $s == - ]]; then BC="$BC.$n" BATCH_ONLY=1 CREDIT_ONLY=1 SWEEP=1 SWEEP_SKIP_NONHELD=$ok bash "$0" "$n" || true
-        else BC="$BC.$n.$s" LAND_COMMIT=$s CREDIT_ONLY=1 SWEEP=1 SWEEP_SKIP_NONHELD=$ok bash "$0" "$n" || true; fi
+        # (r9: each child ends by the sweep's deadline, its git and raw reads included: cut at the time left (timeout's
+        # process group), and its credit.sh reads end by it (CREDIT_DEADLINE); none started with under 30 s left)
+        left=$(( GH_BUDGET_UNTIL - $(date +%s) ))
+        if (( left < 30 )); then echo "the sweep's deadline: the credit of #$n and the rest wait for the next sweep" >&2; break; fi
+        if [[ $s == - ]]; then BC="$BC.$n" BATCH_ONLY=1 CREDIT_ONLY=1 SWEEP=1 SWEEP_SKIP_NONHELD=$ok CREDIT_DEADLINE=$GH_BUDGET_UNTIL \
+            timeout -k 10 "$left" bash "$0" "$n" || true
+        else BC="$BC.$n.$s" LAND_COMMIT=$s CREDIT_ONLY=1 SWEEP=1 SWEEP_SKIP_NONHELD=$ok CREDIT_DEADLINE=$GH_BUDGET_UNTIL \
+            timeout -k 10 "$left" bash "$0" "$n" || true; fi
       done
     exit 0 ;;
 esac
@@ -929,11 +936,13 @@ batch_commit() {  # $1 parent: the commit of the landed files on it, the pull re
   # (r8: the report this landing owes is named by the landing itself, so it exists the moment the landing does: its
   # "Unlanded: #<PR> <head> <count> <sha256>" line, the head's files NOT in it (tools/batch_lib.sh report_py digest);
   # the report sweep derives the files from the head and the landing and checks them against it. Through the
-  # publisher this message is the row's, and its [land] commit copies the line (tools/writer_publish.py land_message).)
+  # publisher this message is the row's, and its [land] commit copies the line (tools/writer_publish.py land_message).
+  # r9: "Unlanded: #<PR> <head> <count> <sha256> <merge base>": the merge base the head's files were listed from (MB),
+  # so the sweep lists the same files even after a commit of the head landed on main in between.)
   un=$(for (( i = 0; i < N; i++ )); do [[ -n ${landed_now[$i]:-} ]] || printf '%s\0' "${PATHS[$i]}"; done |
        report_py digest) && [[ $un =~ ^[0-9]+\ [0-9a-f]{64}$ ]] || return 1
   msg=$(printf '[batch] %d files from @%s (#%s)\n\n' "${#LANDED[@]}" "$AUTHOR" "$PR"; for i in "${LANDED[@]}"; do printf '%s\n' "${PATHS[$i]}"; done
-        printf '\nUnlanded: #%s %s %s\n' "$PR" "$HEAD_SHA" "$un")
+        printf '\nUnlanded: #%s %s %s%s\n' "$PR" "$HEAD_SHA" "$un" "$( [[ ${MB:-} =~ ^[0-9a-f]{40}$ ]] && printf ' %s' "$MB")")
   "${G[@]}" -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
     commit-tree "$tree" -p "$1" -p "$HEAD_SHA" -m "$msg"
 }

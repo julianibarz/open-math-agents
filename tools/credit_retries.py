@@ -309,7 +309,10 @@ def landed_by_seal(repo, owner, name, entries, exact, deadline=None, report=None
         landing = commits[landing_oid]
         tree = (landing.get("tree") or {}).get("oid")
         at = utc_time(landing.get("committedDate"))
+        # (r9: S is the publisher's, as credit.sh's REST check requires: authored AND committed by the bot)
         if (isinstance(landing.get("message"), str) and landing["message"].startswith("[land] ")
+                and (landing.get("author") or {}).get("email") == BOT_EMAIL
+                and (landing.get("committer") or {}).get("email") == BOT_EMAIL
                 and (landing.get("parents") or {}).get("totalCount") == 1 and isinstance(tree, str)
                 and re.fullmatch(r"[0-9a-f]{40}", tree) and at):
             pending[number] = (entries[number][0]["merge_commit_sha"], tree, at)
@@ -343,6 +346,36 @@ def landed_by_seal(repo, owner, name, entries, exact, deadline=None, report=None
     return found
 
 
+# r9: a retry pass ends by its own deadline (CREDIT_RETRY_SECONDS, 270: the merger stops it at 300), and so does every
+# credit.sh it starts: cut at the time left (CHILD_SECONDS, 60, at most; the bulk send BULK_SECONDS, 120) and told the
+# deadline (CREDIT_DEADLINE: its GitHub reads, and its ledger's raw read, end by it); none started with under
+# MIN_SECONDS left. The GraphQL inputs read ends by it too.
+RETRY_SECONDS = 270
+CHILD_SECONDS = 60
+BULK_SECONDS = 120
+MIN_SECONDS = 5
+
+
+def pass_deadline():
+    value = os.environ.get("CREDIT_RETRY_SECONDS", "")
+    seconds = int(value) if re.fullmatch(r"[1-9][0-9]{0,4}", value) else RETRY_SECONDS
+    return time.monotonic() + seconds
+
+
+def child_run(cmd, deadline, cap=CHILD_SECONDS, **kw):
+    """subprocess.run of a credit.sh by the pass's deadline: None (not started) with under MIN_SECONDS left; a run that
+    outlives its time is "no answer" (status 124), as GNU timeout would say."""
+    left = deadline - time.monotonic()
+    if left < MIN_SECONDS:
+        return None
+    seconds = min(cap, left)
+    kw["env"] = {**kw.get("env", os.environ), "CREDIT_DEADLINE": str(int(time.time() + seconds))}
+    try:
+        return subprocess.run(cmd, timeout=seconds, **kw)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, stdout=b"")
+
+
 def credit_acknowledged(result):
     try:
         return result.returncode == 0 and json.loads(result.stdout).get("ok") is True
@@ -371,11 +404,12 @@ def retry(root, waiting):
     work.mkdir(exist_ok=True)
     limit, exact, numbers = retry_plan(root, waiting)
     outcomes = {}
+    deadline = pass_deadline()
     try:
         if os.environ.get("OMA_CREDIT_BATCH") == "1":
-            retry_bulk(root, work, limit, exact, numbers, outcomes)
+            retry_bulk(root, work, limit, exact, numbers, outcomes, deadline)
         else:
-            attempt(root, work, limit, exact, numbers, outcomes)
+            attempt(root, work, limit, exact, numbers, outcomes, deadline)
     finally:
         # One line per pass, whatever ended it: what the retries cost and why they failed (the site's error code,
         # "no_answer" when credit.sh stopped before the site answered, e.g. a GitHub read).
@@ -398,7 +432,8 @@ def outcome(result, confirmed, exact):
     return found.group(1).decode("ascii") if found else "no_answer"
 
 
-def attempt(root, work, limit, exact, numbers, outcomes):
+def attempt(root, work, limit, exact, numbers, outcomes, deadline=None):
+    deadline = pass_deadline() if deadline is None else deadline
     confirmations = 0
     attempts = 0
     env = {**os.environ, "CREDIT_RETRY_FILE": os.devnull}
@@ -408,10 +443,14 @@ def attempt(root, work, limit, exact, numbers, outcomes):
             active_limit = batch_limit(root) if limit else 0
             if offset >= 30 and (offset >= active_limit or confirmations < 24):
                 break
-            inputs = batch_inputs([number for number in chunk if number not in exact]) if active_limit else {}
+            inputs = batch_inputs([number for number in chunk if number not in exact],
+                                  deadline=deadline) if active_limit else {}
             for number in chunk:
                 extra = attempts >= 30
                 if extra and (number not in inputs or batch_limit(root) <= attempts):
+                    return attempts
+                if deadline - time.monotonic() < MIN_SECONDS:
+                    outcomes["no_time"] = outcomes.get("no_time", 0) + 1
                     return attempts
                 call_env = env
                 record = number
@@ -427,8 +466,10 @@ def attempt(root, work, limit, exact, numbers, outcomes):
                                 "CREDIT_FILES": str(work / "retry-files.json")}
                 started = time.monotonic()
                 journal.write(b"try " + record + b"\n")
-                result = subprocess.run(["bash", root / "base/tools/credit.sh", number], cwd=work,
-                                        env=call_env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                result = child_run(["bash", root / "base/tools/credit.sh", number], deadline, cwd=work,
+                                   env=call_env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                if result is None:
+                    result = subprocess.CompletedProcess([], 124, stdout=b"")
                 attempts += 1
                 confirmed = credit_acknowledged(result)
                 kind = outcome(result, confirmed, number in exact)
@@ -450,13 +491,14 @@ def attempt(root, work, limit, exact, numbers, outcomes):
     return attempts
 
 
-def retry_bulk(root, work, limit, exact, numbers, outcomes):
+def retry_bulk(root, work, limit, exact, numbers, outcomes, deadline=None):
     """Batch transport under the serial path's 30 / guarded-60 GitHub policy.
 
     Flush each baseline group before measuring success. Beyond 30, send one at a
     time so the first unconfirmed credit stops the pass, just like attempt().
     """
     tool = root / "base/tools/credit.sh"
+    deadline = pass_deadline() if deadline is None else deadline
     confirmations = attempts = 0
     with tempfile.TemporaryDirectory(prefix="batch-", dir=work) as temp, \
             (root / "credit_attempts.log").open("ab", buffering=0) as journal:
@@ -471,8 +513,13 @@ def retry_bulk(root, work, limit, exact, numbers, outcomes):
             source, output = directory / "items.jsonl", directory / "results.jsonl"
             source.write_text("".join(json.dumps(entry) + "\n" for entry in entries))
             output.write_text("")
-            subprocess.run(["bash", tool, "--batch", source, output], cwd=directory,
-                           env={**os.environ, "CREDIT_RETRY_FILE": os.devnull}, check=False)
+            if child_run(["bash", tool, "--batch", source, output], deadline, BULK_SECONDS, cwd=directory,
+                         env={**os.environ, "CREDIT_RETRY_FILE": os.devnull}, check=False) is None:
+                # (r9: no time left to send them: none is done, the next pass prepares them again)
+                outcomes["no_time"] = outcomes.get("no_time", 0) + len(entries)
+                entries.clear()
+                records_by_id.clear()
+                return False
             answers = {}
             for line in records(output):
                 try:
@@ -509,10 +556,15 @@ def retry_bulk(root, work, limit, exact, numbers, outcomes):
             active_limit = batch_limit(root) if limit else 0
             if offset >= 30 and (offset >= active_limit or confirmations < 24):
                 break
-            inputs = batch_inputs([number for number in chunk if number not in exact]) if active_limit else {}
+            inputs = batch_inputs([number for number in chunk if number not in exact],
+                                  deadline=deadline) if active_limit else {}
             for number in chunk:
                 extra = attempts >= 30
                 if extra and (number not in inputs or batch_limit(root) <= attempts):
+                    return attempts
+                if deadline - time.monotonic() < MIN_SECONDS:
+                    outcomes["no_time"] = outcomes.get("no_time", 0) + 1
+                    flush()
                     return attempts
                 record = number
                 item_dir = directory / str(attempts)
@@ -530,8 +582,10 @@ def retry_bulk(root, work, limit, exact, numbers, outcomes):
                                CREDIT_FILES=str(item_dir / "files.json"))
                 started = time.monotonic()
                 journal.write(b"try " + record + b"\n")
-                result = subprocess.run(["bash", tool, number], cwd=item_dir, env=env,
-                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                result = child_run(["bash", tool, number], deadline, cwd=item_dir, env=env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                if result is None:
+                    result = subprocess.CompletedProcess([], 124, stdout=b"")
                 attempts += 1
                 if result.returncode == 0 and payload.exists():
                     ident = str(attempts)

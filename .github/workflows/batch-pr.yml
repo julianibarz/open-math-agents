@@ -78,6 +78,8 @@ jobs:
       # the shared open-batch map: each batch head's file list, kept across jobs and runs (tools/batch_lib.sh
       # build_open_paths; restored below, saved after the job's work)
       BATCH_MAP_KEEP: /mnt/oma/open-map
+      # the landing reports still owed (tools/batch_lib.sh notify_sweep; restored and saved around the work below)
+      BATCH_NOTIFY_STATE: /mnt/oma/batch-notify
       LANES: "3"
       # a site file behind an earlier open pull request or batch from another author is asked about again after 6 hours,
       # not 2 (tools/site_batch.sh; the same rule: that one still goes first, and the week's bound is unchanged). The
@@ -297,6 +299,19 @@ jobs:
           find "$BATCH_MAP_KEEP" -maxdepth 1 -type f -regextype posix-extended -regex '.*/[0-9a-f]{40}' -printf '%f\n' \
             | sort -u > "$RUNNER_TEMP/open-map-restored"
           echo "open-batch map restored: $(wc -l < "$RUNNER_TEMP/open-map-restored") entries (${MATCHED:-no save matched})"
+      # The landing reports still owed (r9, tools/batch_lib.sh notify_sweep: the set of unresolved reports, the newest
+      # landing read, the rotating cursor), kept across jobs in a cache of their own: restored and saved by the jobs that
+      # sweep (the loop's shard 0, a maintainer's credit_only run; one at a time: the concurrency group batch-pr), on main
+      # only. A missed restore (a first run, an evicted cache) reads main's last 72 hours again, as r8 did.
+      - uses: actions/cache/restore@v4
+        id: notify_restore
+        if: ${{ github.ref == 'refs/heads/main' && format('{0}', matrix.shard) == '0' && !inputs.lane && !inputs.pr && !inputs.dry_run && !inputs.site_release }}
+        continue-on-error: true
+        timeout-minutes: 5
+        with:
+          path: /mnt/oma/batch-notify
+          key: oma-batch-notify-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: oma-batch-notify-v1-
       - name: Check and land the batch
         id: work
         timeout-minutes: 280   # the loop starts no batch after 200 minutes; a big one may still take a while
@@ -390,6 +405,14 @@ jobs:
             BATCH_LOOP_MINUTES=$(( 200 - ${LOOP_START_DELAY:-0} / 60 )) BATCH_SHARDS=6 BATCH_SHARD=${{ matrix.shard }} SITE_CLAIMS_PER_PASS="$SHARD_SITE_CLAIMS" SITE_BATCH_MAX="$SHARD_SITE_MAX" \
               bash tools/batch_pr.sh --loop 2>&1 | tee batch-report.txt   # shard 0 also sweeps
           fi
+      # (the reports still owed, for the next job that sweeps: saved after the work, also after a failure or a cancel)
+      - uses: actions/cache/save@v4
+        if: ${{ always() && steps.notify_restore.outcome != 'skipped' && steps.work.outcome != 'skipped' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        with:
+          path: /mnt/oma/batch-notify
+          key: oma-batch-notify-v1-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Start the next loop
         # After work that really ran (not after a failed setup or a cancellation): unless a loop ended within 30
         # minutes (something is wrong: the schedule starts the next), or another run of this workflow is queued or
