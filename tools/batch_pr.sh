@@ -470,6 +470,9 @@ case "${1:-}" in
     # (tools/batch_lib.sh capped): r11's listings of main's last week and its [land] files had no limit, and started
     # after the deadline too. A read cut short settles or credits less now; the next sweep reads it again)
     sweep_git() { capped "$sweep_until" 300 git -C "$WS" "$@"; }
+    # (r13, Codex r12 P2-2: the publisher-history reads of the window's commits (publisher_landings_load: their messages
+    # and the store's question) end by the same deadline; one cut short is unknown: settled by the next sweep)
+    PUB_READ_UNTIL=$sweep_until
     # (r9: the credit markers are listed after the reports: a slow or failed listing holds up the credit only)
     if (( $(date +%s) + 10 > sweep_until )); then echo "the sweep's deadline: the credit waits for the next sweep" >&2; exit 0; fi
     markers=$(capped "$sweep_until" 60 git -C "$WS" ls-remote origin 'refs/tags/batch-credit/*') || { echo "cannot read the credit markers" >&2; exit 1; }

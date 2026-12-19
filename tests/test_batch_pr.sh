@@ -1636,6 +1636,7 @@ echo "$2" > "${R12_ARGS:-/dev/null}"
 [[ -z ${R12_SLEEP:-} ]] || /bin/sleep "$R12_SLEEP"
 inc=0; for a in "$@"; do [[ $a == --include ]] && inc=1; done
 (( inc )) && [[ -n ${R12_PRE:-} ]] && printf "$R12_PRE"
+(( inc )) && [[ -n ${R13_TRUNC:-} ]] && { printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n'; exit 0; }
 if [[ " $* " == *" repos/o/r/pulls/5 "* ]]; then
   (( inc )) && printf 'HTTP/2.0 429 Too Many Requests\r\n%s\r\n' "$R12_RA"
   printf '{"message":"rate limit"}'; echo "gh: rate limit (HTTP 429)" >&2; exit 1
@@ -1688,6 +1689,33 @@ git -C "$w" push -q origin "$x:refs/heads/main"
 ns=$fx/notify-af2; rm -rf "$ns"; gh8_reset
 for s in 1 2 3; do BATCH_NOTIFY_SINCE=1 BATCH_NOTIFY_DEPTH=1 BATCH_NOTIFY_STATE=$ns sweep8; done
 posted 96 "$h96" "$s96" | grep -q '^complete ' || fail "r12 af: over SEAL_CHAIN_MAX seals in a catch-up: $(cat "$ns/backfill" "$ns/unresolved" 2>/dev/null) $(tail -3 "$fx/err.sweep")"
+# (18ag) r13 (Codex r12 P2-1): the catch-up of a live gap (a checkpoint over DEPTH commits behind main) ends at its
+# stop, the old checkpoint, never at the floor: here the first chunk's last commit is backdated (2023), and #141, a
+# landing with an Unlanded: line below it (now: newer than the floor), is still read and reported. r12 ended the
+# catch-up at that commit (0 found, the checkpoint at the tip, the backfill dropped): #141 was never read.
+setup; mk_landing 140 2 1; ns=$fx/notify-ag; rm -rf "$ns"; gh8_reset; BATCH_NOTIFY_STATE=$ns sweep8
+posted 140 "$LH" "$LC" | grep -q '^complete ' || fail "r13 ag: setup"
+mk_landing 141 2 1; c141=$LC; h141=$LH
+w=$fx/mk.ag; rm -rf "$w"; git clone -q "file://$fx/origin.git" "$w"; x=$(git -C "$w" rev-parse HEAD); t=$(git -C "$w" rev-parse "HEAD^{tree}")
+x=$(git -C "$w" commit-tree "$t" -p "$x" -m "another pull request 1")
+x=$(GIT_COMMITTER_DATE="@1700000000 +0000" git -C "$w" commit-tree "$t" -p "$x" -m "a backdated commit")
+for i in 2 3; do x=$(git -C "$w" commit-tree "$t" -p "$x" -m "another pull request $i"); done
+git -C "$w" push -q origin "$x:refs/heads/main"
+for s in 1 2 3; do BATCH_NOTIFY_DEPTH=3 BATCH_NOTIFY_STATE=$ns sweep8; done
+posted 141 "$h141" "$c141" | grep -q '^complete ' && [[ $(cat "$ns/checkpoint") == "$x" && ! -e $ns/backfill && ! -s $ns/unresolved ]] ||
+  fail "r13 ag: a backdated commit ended a live gap's catch-up before its stop: $(cat "$ns/checkpoint" "$ns/backfill" "$ns/unresolved" 2>/dev/null) $(tail -3 "$fx/err.sweep")"
+# (18ah) r13 (Codex r12 P2-2): the parent's publisher-history reads (publisher_landings_load: the window's commit
+# messages) end by the sweep's deadline too; one cut short is unknown (settled by the next sweep), never "a lane's
+# own". Here that read hangs for 120 s: r12 waited for it.
+setup; mk_landing 142 2 1; mkdir -p "$fx/r13hang"
+printf '#!/usr/bin/env bash\n[[ " $* " == *" log --no-walk=unsorted --format=%%x01%%H%%n%%B "* ]] && exec /bin/sleep 120\nexec "%s" "$@"\n' "$realgit" > "$fx/r13hang/git"
+chmod +x "$fx/r13hang/git"; gh8_reset; t0=$(date +%s)
+PATH="$fx/r13hang:$PATH" SWEEP_DEADLINE=$(( t0 + 30 )) sweep8 || true
+took=$(( $(date +%s) - t0 ))
+(( took < 60 )) && grep -q "whose landings some of the window's batches are could not be read" "$fx/err.sweep" ||
+  fail "r13 ah: the publisher-history reads outlived the sweep's deadline: $took s $(tail -3 "$fx/err.sweep")"
+# (r13, r12 review P3: a header block cut short, no blank line and no body, never reaches the caller)
+out=$(R13_TRUNC=1 r12gh repos/o/r/pulls/6); [[ -z $out ]] || fail "r13: a truncated header block reached the caller: $out"
 # (18f) a push whose answer is lost (B4): the 10th attempt lands but GitHub's answer and the next read of main's tip are
 # lost, and GitHub shows the pull request merged; the 11th looks for its own push before the head (r6: head_still_checked
 # first, which took the merged pull request for a closed one: "changed while it was checked"). And the 20th, the last:

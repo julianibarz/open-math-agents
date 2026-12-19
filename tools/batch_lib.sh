@@ -1400,14 +1400,22 @@ declare -gA PUB_LANDING=()
 publisher_store_secret() { [[ -n ${PUBLISHER_CLI:-} || -n ${OMA_WRITER_PG_URL:-} ]]; }
 # publisher_line <commit>...: stdout "<commit> 0" for each commit whose message carries the PUBLISHED_BY line, "<commit>
 # 1" for one that does not, "<commit> 2" for one not readable here. Local only (GIT_NO_LAZY_FETCH: never a remote call).
+# r13 (Codex r12 P2-2): with PUB_READ_UNTIL set (the credit sweep's deadline), these reads and the store's question
+# (publisher_landings_load) end by it (capped, 120 s at most; none started with under 5 s left); a read cut short or
+# failed answers 2 (unknown: nothing settled, asked again by the next sweep), never 1.
+pub_capped() { if [[ -n ${PUB_READ_UNTIL:-} ]]; then capped "$PUB_READ_UNTIL" 120 "$@"; else "$@"; fi; }
 publisher_line() {
-  local c; local -A ok=()
-  while read -r c _; do ok[$c]=1; done < <(printf '%s\n' "$@" | GIT_NO_LAZY_FETCH=1 git -C "$WS" cat-file --batch-check='%(objectname) %(objecttype)' 2>/dev/null | awk '$2 == "commit"')
+  local c out; local -A ok=()
+  while read -r c _; do ok[$c]=1; done < <(printf '%s\n' "$@" | GIT_NO_LAZY_FETCH=1 pub_capped git -C "$WS" cat-file --batch-check='%(objectname) %(objecttype)' 2>/dev/null | awk '$2 == "commit"')
   local -a have=(); for c; do [[ -n ${ok[$c]:-} ]] && have+=("$c"); done
   local -A has=()
   if (( ${#have[@]} )); then
-    while read -r c; do has[$c]=1; done < <(GIT_NO_LAZY_FETCH=1 git -C "$WS" log --no-walk=unsorted --format='%x01%H%n%B' "${have[@]}" 2>/dev/null |
-      awk -v line="$PUBLISHED_BY" 'substr($0, 1, 1) == "\001" && length($0) == 41 { c = substr($0, 2); next } $0 == line && c != "" { print c; c = "" }')
+    if out=$(GIT_NO_LAZY_FETCH=1 pub_capped git -C "$WS" log --no-walk=unsorted --format='%x01%H%n%B' "${have[@]}" 2>/dev/null); then
+      while read -r c; do has[$c]=1; done < <(printf '%s\n' "$out" |
+        awk -v line="$PUBLISHED_BY" 'substr($0, 1, 1) == "\001" && length($0) == 41 { c = substr($0, 2); next } $0 == line && c != "" { print c; c = "" }')
+    else
+      ok=()   # (their messages not read whole: unknown)
+    fi
   fi
   for c; do
     if [[ -z ${ok[$c]:-} ]]; then echo "$c 2"; elif [[ -n ${has[$c]:-} ]]; then echo "$c 0"; else echo "$c 1"; fi
@@ -1431,7 +1439,7 @@ publisher_landings_load() {  # <commit>...: 0 every one's answer known (PUB_LAND
     if (( ${#line[@]} )); then
       for c in "${line[@]}"; do PUB_LANDING[$c]=2; asked[$c]=1; done
       if publisher_store_secret && ! [[ ${PUBLISHER_STORE:-} =~ ^(down|028|unknown)$ ]]; then
-        if out=$(printf '%s\n' "${line[@]}" | sort -u | lane_cli publisher-landings 2>/dev/null); then
+        if out=$(printf '%s\n' "${line[@]}" | sort -u | pub_capped lane_cli publisher-landings 2>/dev/null); then
           first=$(head -1 <<< "$out")
           case $first in
             "store 035") export PUBLISHER_STORE=035
@@ -1836,9 +1844,10 @@ inc=0
 if [[ ${1:-} == api ]] && ! printf '%s\n' "$@" | grep -qxE -- '--include|-i|--paginate'; then set -- api --include "${@:2}"; inc=1; fi
 if [[ $real == gh_unbudgeted ]]; then rc=0; timeout -k 2 "$t" bash -c 'gh_unbudgeted "$@"' _ "$@" > "$o" 2> "$e" || rc=$?
 else rc=0; timeout -k 2 "$t" "$real" "$@" > "$o" 2> "$e" || rc=$?; fi
-# (r12, Codex 5: every leading header block is cut, a 100 Continue's or a redirect's before the answer's: GH_HEADER_BLOCKS)
-if (( inc )) && [[ $(head -c 5 "$o") == HTTP/ ]] && off=$(LC_ALL=C awk "$GH_HEADER_BLOCKS"' END { if (off) print off; exit !off }' "$o"); then
-  tail -c +"$(( off + 1 ))" "$o"
+# (r12, Codex 5: every leading header block is cut, a 100 Continue's or a redirect's before the answer's: GH_HEADER_BLOCKS.
+# r13 (r12 review P3): a header block cut short (no blank line: no body) is cut whole too, never passed to the caller)
+if (( inc )) && [[ $(head -c 5 "$o") == HTTP/ ]] && off=$(LC_ALL=C awk "$GH_HEADER_BLOCKS"' END { if (hdr) print -1; else if (off) print off; exit !(hdr || off) }' "$o"); then
+  (( off < 0 )) || tail -c +"$(( off + 1 ))" "$o"
 else cat "$o"; fi
 cat "$e" >&2
 # (r9: only GitHub's rate limit starts the cooldown: a 429, or a refusal that says "rate limit", "abuse" or
@@ -1964,7 +1973,8 @@ notify_report() {
 # Discovery (r11, Codex/Neon a-e): two cursors over main's first-parent line, each read in chunks of BATCH_NOTIFY_DEPTH
 # (2000) commits (r12: a seal's [land] commit read with it: notify_found):
 #   * live: the commits after <state>/checkpoint (r12: listed newest first, DEPTH + 1 at most; a gap over DEPTH is read
-#     as a catch-up from the tip that stops at the old checkpoint, "<next> <stop>" in <state>/backfill);
+#     as a catch-up from the tip that stops at the old checkpoint, "<next> <stop>" in <state>/backfill; r13: it ends at
+#     that stop only, whatever the commits' dates, never at the floor);
 #   * catch-up: with no checkpoint (a first sweep, a lost or evicted cache), or one not on main, the checkpoint becomes
 #     main's tip and <state>/backfill the commit the catch-up reads next, BACKWARDS from that tip (newest first), a chunk
 #     a sweep (`git log -n`: its cost is the chunk's, never the whole history's, as r10's rev-list of the range was),
@@ -1995,14 +2005,14 @@ notify_report() {
 NOTIFY_SINCE_DEFAULT=1797552000   # (2026-12-18 00:00 UTC: the maintainer's report policy; batch-pr.yml sets the same)
 # capped <until (epoch)> <most (s)> <command...> (r12, Codex 4): the command ended by <until>, <most> s at most (TERM,
 # then KILL 5 s later); 124 at once, nothing started, when under 5 s are left. A function of this file runs in a bash of
-# its own (its definition and the variables it reads: LAND_BOT_EMAIL, REPORT_PY, WS).
+# its own (its definition and the variables it reads: LAND_BOT_EMAIL, REPORT_PY, WS; r13: lane_cli's PUBLISHER_CLI, ROOT).
 capped() {
   local u=$1 m=$2 t; shift 2
   [[ $u =~ ^[0-9]+$ ]] || u=9999999999
   t=$(( u - $(date +%s) - 2 )); (( t <= m )) || t=$m
   (( t >= 5 )) || return 124
   if declare -F "$1" > /dev/null; then
-    timeout -k 5 "$t" bash -c "$(declare -f "$1"; declare -p LAND_BOT_EMAIL REPORT_PY WS 2> /dev/null)"$'\n''"$@"' _ "$@"
+    timeout -k 5 "$t" bash -c "$(declare -f "$1"; declare -p LAND_BOT_EMAIL REPORT_PY WS PUBLISHER_CLI ROOT 2> /dev/null)"$'\n''"$@"' _ "$@"
   else
     timeout -k 5 "$t" "$@"
   fi
@@ -2138,8 +2148,11 @@ notify_sweep_locked() {
       if (( ${#past[@]} )); then
         ids=("${past[@]%%$'\x1f'*}")
         IFS=$'\x1f' read -r x ct next_bf <<< "${past[-1]}"; next_bf=${next_bf%% *}
-        # (done: main's first commit, the stop, or past the floor with a day's margin for clocks)
-        (( ct >= floor - 86400 )) && [[ $next_bf != "$stop" ]] || next_bf=""
+        # (done: main's first commit, the stop, or past the floor with a day's margin for clocks. r13 (Codex r12 P2-1): a
+        # catch-up with a stop (a live gap) ends at the stop only, never at the floor: a commit dated before the floor
+        # (a backdated one) at a chunk's end left the rest of the gap, and its landings, unread, the checkpoint at the tip)
+        if [[ -n $stop ]]; then [[ $next_bf != "$stop" ]] || next_bf=""
+        else (( ct >= floor - 86400 )) || next_bf=""; fi
         notify_found "$BC.notify.past" "${ids[@]}" && back_ok=1
       else
         : > "$BC.notify.past" && back_ok=1   # (nothing left above the stop)
