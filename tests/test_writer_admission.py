@@ -28,6 +28,34 @@ def has_035():
     return HANDOFF_DB and sql("select to_regclass('merger_handoff.review_file') is not null;") == 't'
 
 
+# A real CA certificate (self-signed, CN oma-test-ca, P-256): made by openssl when there is one, else this one.
+EMBEDDED_CA = '''-----BEGIN CERTIFICATE-----
+MIIBgTCCASegAwIBAgIUGwKaI7nF/Hv+LzK4GfcMzp+oSV8wCgYIKoZIzj0EAwIw
+FjEUMBIGA1UEAwwLb21hLXRlc3QtY2EwHhcNMjYxMjE5MDA0MTA3WhcNMzYxMjE2
+MDA0MTA3WjAWMRQwEgYDVQQDDAtvbWEtdGVzdC1jYTBZMBMGByqGSM49AgEGCCqG
+SM49AwEHA0IABKuP1IcNeHymXuC2aOa66mqK9WtUpPCXMBwOYa8o3WecpmgDGuCk
+GZkIM4WUFg4VyJ9SBdVsDullBTEJ0y++BZujUzBRMB0GA1UdDgQWBBQ6HvBaWekN
+HqUaJJY6qck36ll8fzAfBgNVHSMEGDAWgBQ6HvBaWekNHqUaJJY6qck36ll8fzAP
+BgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIQD6p1L0cbIur8ZdyrAG
+C3fFb1fBxezsgdrSChKQ5+zcPQIgdH4W18glOHO/lRPwiB6jfPmR4HR938izc7gf
+OGPRNHE=
+-----END CERTIFICATE-----
+'''
+
+
+def real_ca(directory):
+    out = Path(directory) / 'made.pem'
+    try:
+        subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes',
+                        '-keyout', os.devnull, '-subj', '/CN=oma-test-ca', '-days', '2', '-out', str(out)],
+                       capture_output=True, timeout=60, check=True)
+        text = out.read_text()
+        ssl.PEM_cert_to_DER_cert(text)
+        return text
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return EMBEDDED_CA
+
+
 def oid(n):
     return f'{n:040x}'
 
@@ -373,7 +401,9 @@ class WarmRestoreTest(unittest.TestCase):
         # authority) and the turn is written; another review is still refused, and nothing is touched.
         from contextlib import redirect_stderr
         from io import StringIO
-        for live in (self.later(), self.later(mode=''), '\t'.join(self.later().split('\t')[:7])):
+        # (round 4: only a form the merger would dispatch as this review: a [batch] row stays one, and its conclusion
+        # is one the merger dispatches)
+        for live in (self.later(), self.later(conclusion='failure'), self.later(conclusion='timed_out')):
             self.file.write_text(live + '\n')
             (self.root / 'writer-turns' / self.file.name).unlink(missing_ok=True)
             with redirect_stderr(StringIO()) as err:
@@ -383,13 +413,48 @@ class WarmRestoreTest(unittest.TestCase):
             self.assertEqual(err.getvalue(), f'writer admission: review row {self.file.name} kept: the dispatcher '
                                              'holds a later queue form of it\n')
         for live in (self.later(head=oid(8)) + '\n', self.later(attempt='4') + '\n', 'existing row\n',
-                     self.later() + '\n' + self.stored + '\n'):
+                     self.later() + '\n' + self.stored + '\n',
+                     # round 4: another lane (a [batch] review as an ordinary check-proof row), or a conclusion the
+                     # merger never dispatches
+                     self.later(mode='') + '\n', '\t'.join(self.later().split('\t')[:7]) + '\n',
+                     self.later(mode='site') + '\n', self.later(conclusion='') + '\n',
+                     self.later(conclusion='skipped') + '\n', self.later(conclusion='action_required') + '\n',
+                     self.later(conclusion='cancelled') + '\n'):
             self.file.write_text(live)
             (self.root / 'writer-turns' / self.file.name).unlink(missing_ok=True)
             with self.assertRaisesRegex(writer_admission.Refusal, '^durable request and saved queue row disagree$'):
                 restore_request(self.root, self.row, live=True)
             self.assertEqual(self.file.read_text(), live)
             self.assertFalse((self.root / 'writer-turns' / self.file.name).exists())
+
+    def test_a_live_return_of_a_check_proof_review_keeps_its_lane_too(self):
+        # Round 4 (Codex, Neon): parity the other way. A check-proof review (7 fields, or 8 with an empty mode) is kept
+        # in either of those forms, and refused as a [batch] row or with a conclusion the merger never dispatches.
+        from contextlib import redirect_stderr
+        from io import StringIO
+        stored = f'101\t{self.head}\t1\thttps://x/runs/101\t2026-12-18T14:00:00Z\tsuccess\tcheck-proof #19'
+        row = dict(self.row, queue_row=stored)
+        path = self.root / 'review-rows' / '101.1'
+        fields = stored.split('\t')
+        later = '\t'.join(fields[:4] + ['2026-12-18T14:40:00Z'] + fields[5:])
+        for live, kept in ((later, True), (later + '\t', True), ('\t'.join(fields[:5] + ['failure'] + fields[6:]), True),
+                           (later + '\tbatch', False), ('\t'.join(fields[:5] + ['skipped'] + fields[6:]), False),
+                           ('\t'.join(fields[:5] + ['action_required'] + fields[6:]), False),
+                           ('\t'.join(fields[:5] + [''] + fields[6:]), False)):
+            with self.subTest(live=live):
+                path.write_text(live + '\n')
+                (self.root / 'writer-turns' / path.name).unlink(missing_ok=True)
+                with redirect_stderr(StringIO()):
+                    if kept:
+                        restore_request(self.root, row, live=True)
+                    else:
+                        with self.assertRaisesRegex(writer_admission.Refusal, 'saved queue row disagree'):
+                            restore_request(self.root, row, live=True)
+                self.assertEqual(path.read_text(), live + '\n')
+                self.assertEqual((self.root / 'writer-turns' / path.name).exists(), kept)
+                # a restart in place replaces any same-review form by the stored row, so it does not ask this
+                restore_request(self.root, row, resume=True)
+                self.assertEqual(path.read_text(), stored + '\n')
 
     def fake_store(self, row, fails=0):
         """A stand-in psql on PATH: its first `fails` calls fail, then it answers replay() with row (raw UTF-8, as
@@ -413,8 +478,11 @@ class WarmRestoreTest(unittest.TestCase):
         cli = [sys.executable, '-I', str(ROOT / 'tools/writer_admission.py'), 'restore', str(self.root)]
         url = 'postgresql://merger:pw@store.invalid/handoff'
         ca = self.root / 'ca.pem'
-        der = bytes.fromhex('3003020101')
-        good = ssl.DER_cert_to_PEM_cert(der)
+        # (round 4: a real certificate, parsed by OpenSSL; the round 3 "good" one, a bare DER SEQUENCE, is refused now)
+        good = real_ca(self.root)
+        der = ssl.PEM_cert_to_DER_cert(good)
+        spaced = ''.join(line if line.startswith('-----') else line.replace('\n', '   \n')
+                         for line in good.splitlines(keepends=True))
         cases = [
             ('no dedicated writer database configured', dict(OMA_DEDICATED_WRITER_STORE='1'), cli),
             ('invalid dedicated writer database URL', dict(OMA_WRITER_PG_URL=url.replace('/handoff', ':99999/handoff')), cli),
@@ -424,7 +492,10 @@ class WarmRestoreTest(unittest.TestCase):
             ('invalid dedicated writer CA file', dict(OMA_WRITER_PG_URL=url, OMA_WRITER_PG_CA_FILE=str(ca)), cli),
             ('invalid admission command', {}, cli[:-1]),
         ]
-        for text in ('', 'not a certificate\n', good.replace('MAMCAQE=', 'MAM*AQE='), good.replace('MAMCAQE=', 'MQ==')):
+        for text in ('', 'not a certificate\n', good.replace(good.splitlines()[1], good.splitlines()[1][:-1] + '*'),
+                     ssl.DER_cert_to_PEM_cert(bytes.fromhex('3003020101')), ssl.DER_cert_to_PEM_cert(der[:-3]),
+                     ssl.DER_cert_to_PEM_cert(der[:len(der) // 2]), good + ssl.DER_cert_to_PEM_cert(der[:-3]),
+                     '-----BEGIN CERTIFICATE-----\nnot*base64\n-----END CERTIFICATE-----\n'):
             cases.append(('invalid dedicated writer CA file', dict(OMA_WRITER_PG_URL=url, OMA_WRITER_PG_CA_FILE=str(ca)),
                           cli, text))
         for why, extra, command, *text in cases:
@@ -440,7 +511,7 @@ class WarmRestoreTest(unittest.TestCase):
                 self.assertFalse(calls.exists())
         # a well-formed CA (one or two blocks, CRLF too), and a store run with its URL: the store is asked, a failure
         # of it stays transient (exit 1) and a later answer restores
-        for text in (good, good + good, good.replace('\n', '\r\n')):
+        for text in (good, good + good, good.replace('\n', '\r\n'), spaced, EMBEDDED_CA):
             ca.write_text(text, newline='')
             env = dict(self.fake_store(row, fails=1), OMA_WRITER_PG_URL=url, OMA_WRITER_PG_CA_FILE=str(ca),
                        OMA_DEDICATED_WRITER_STORE='1')
@@ -448,6 +519,21 @@ class WarmRestoreTest(unittest.TestCase):
             answer = subprocess.run(cli, capture_output=True, text=True, env=env)
             self.assertEqual((answer.returncode, answer.stderr), (1, 'writer admission deferred (RuntimeError)\n'))
             self.assertEqual(subprocess.run(cli, capture_output=True, text=True, env=env).returncode, 0)
+
+    def test_an_unreadable_ca_file_is_transient_and_an_unparsable_one_final(self):
+        # Round 4 (Codex): a read error (OSError) is told apart from a parse error (ssl.SSLError, itself an OSError).
+        ca = self.root / 'ca.pem'
+        ca.write_text(real_ca(self.root))
+        env = dict(OMA_WRITER_PG_URL='postgresql://merger:pw@store.invalid/handoff', OMA_WRITER_PG_CA_FILE=str(ca))
+        with patch.dict(os.environ, env):
+            writer_admission.restore_configuration()
+            with patch.object(Path, 'read_bytes', side_effect=PermissionError(13, 'denied')):
+                with self.assertRaises(PermissionError) as raised:
+                    writer_admission.restore_configuration()
+                self.assertNotIsInstance(raised.exception, writer_admission.Refusal)
+            with patch.object(ssl.SSLContext, 'load_verify_locations', side_effect=ssl.SSLError(1, 'PEM lib')):
+                with self.assertRaisesRegex(writer_admission.Refusal, '^invalid dedicated writer CA file$'):
+                    writer_admission.restore_configuration()
 
     def test_teardown_takes_the_dispatchers_later_form_of_a_stored_review_as_its_claim(self):
         # Round 3 (Neon): the checkpoint's queue.tsv can hold the dispatcher's later form of a stored review (the form
@@ -462,8 +548,13 @@ class WarmRestoreTest(unittest.TestCase):
         missing = 'checkpoint is missing the retry or filing-order claim for PR #19'
         with patch.object(writer_admission, 'store', return_value='t'), \
                 patch.object(writer_admission, 'saved_requests', side_effect=lambda source: views[source]):
-            for queued, issue in ((self.stored, None), (self.later(), None), (self.later(mode=''), None),
-                                  ('\t'.join(self.later().split('\t')[:7]), None),
+            # (round 4: the later form must be one the merger would dispatch as this review: a [batch] row stays one,
+            # and its conclusion is one the merger dispatches)
+            for queued, issue in ((self.stored, None), (self.later(), None), (self.later(conclusion='failure'), None),
+                                  (self.later(mode=''), missing), ('\t'.join(self.later().split('\t')[:7]), missing),
+                                  (self.later(conclusion='skipped'), missing),
+                                  (self.later(conclusion='action_required'), missing),
+                                  (self.later(conclusion=''), missing),
                                   (self.later(title='Lemme d’Érdős'), None),
                                   (self.later(head=oid(8)), missing), (self.later(attempt='4'), missing),
                                   (self.later(run='b20-' + '0' * 12), missing), ('', missing)):

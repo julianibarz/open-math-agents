@@ -43,13 +43,13 @@ Migration 035 (supabase/pending-review/035_publisher.sql) adds the publication l
 """
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
-import base64
 import json
 import os
 from pathlib import Path
 import random
 import re
 import select
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -82,8 +82,10 @@ class Refusal(ValueError):
 # usage error no retry can fix: no store URL in a dedicated-store run, a malformed URL or CA file, a bad command), and 1
 # on any other error (a store, network or file failure: tools/merger_loop.sh restore_durable_writer retries those).
 REFUSED_EXIT = 3
-# One PEM certificate block (RFC 7468): its base64 body must decode to a DER SEQUENCE.
-PEM_CERTIFICATE = re.compile(rb'-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=\r\n]+?)-----END CERTIFICATE-----')
+# The conclusions of a queue row the merger never dispatches (tools/merger_pick.sh rank_merger_queue: no conclusion yet
+# is watched, skipped and action_required are dropped; the run reads never list a cancelled run). A dispatcher's form
+# of a stored review with one of these is not a form of the review the merger would run (round 4, see same_review).
+UNDISPATCHED = frozenset({'', 'skipped', 'action_required', 'cancelled'})
 
 
 def git(repo, *args):
@@ -210,19 +212,21 @@ def restore_configuration():
     """The start's restore checks what no retry can change before it reads the store (round 3: such a failure was
     retried for the whole window, as a store failure). A dedicated-store run (tools/merger_loop.sh exports
     OMA_DEDICATED_WRITER_STORE=1) without its store URL, a URL that does not parse or is not allowed, and a CA file that
-    holds no well-formed PEM certificate are Refusals (exit 3, final). An unreadable CA file (OSError) stays a transient
-    error. Outside a dedicated-store run no URL is the local test fixture, as before."""
+    OpenSSL cannot load as trust anchors are Refusals (exit 3, final). An unreadable CA file (OSError) stays a transient
+    error. Outside a dedicated-store run no URL is the local test fixture, as before.
+    Round 4 (Codex): the CA file is parsed by OpenSSL itself (ssl.SSLContext.load_verify_locations, the call libpq's
+    sslrootcert makes), not matched by a pattern: the pattern refused a valid certificate whose base64 lines end in
+    spaces and passed a truncated DER or a SEQUENCE that is no X.509 certificate. The file is read first, so a read
+    error (OSError: transient) is told apart from a parse error (ssl.SSLError: final). Only the error type is shown."""
     if os.environ.get('OMA_DEDICATED_WRITER_STORE') == '1' and not os.environ.get('OMA_WRITER_PG_URL'):
         raise Refusal('no dedicated writer database configured')
     database_environment()  # (its Refusals: the URL)
     ca_file = os.environ.get('OMA_WRITER_PG_CA_FILE', '')
     if os.environ.get('OMA_WRITER_PG_URL') and ca_file:
-        blocks = PEM_CERTIFICATE.findall(Path(ca_file).read_bytes())
+        Path(ca_file).read_bytes()  # (an OSError here, unreadable: transient, retried)
         try:
-            if not blocks or not all(base64.b64decode(re.sub(rb'\s', b'', body), validate=True)[:1] == b'\x30'
-                                     for body in blocks):
-                raise ValueError
-        except ValueError:  # (binascii.Error is one)
+            ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cafile=ca_file)
+        except ssl.SSLError:  # (before OSError, its base class: no certificate, or one OpenSSL cannot parse)
             raise Refusal('invalid dedicated writer CA file') from None
 
 
@@ -748,17 +752,27 @@ def run_key(row):
     return f'{run}.{attempt}'
 
 
-def same_review(text, queue_row):
+def same_review(text, queue_row, dispatched=False):
     """Whether a saved review-rows/<run>.<attempt> file is another queue row of the very review the store holds: one
     line of 7 or 8 tab fields with the store row's run id, head and attempt. The live dispatcher rewrites that file each
     time it admits the run again (tools/merger_order.sh save_merger_turn) with the queue's current text for it, whose
     other fields can differ from the text stored at the offer: a [batch] row re-emitted by tools/batch_verdicts.sh from
     a newer cumulative artifact (url, updated, conclusion), a check-proof row read again from the API (updated), the
-    queue ranking's 8th (mode) field (tools/merger_pick.sh)."""
+    queue ranking's 8th (mode) field (tools/merger_pick.sh).
+    dispatched (round 4, Codex and Neon): the form is taken as it is, in place of the stored text (the publisher's live
+    return_to_review keeps it, verify_teardown takes it as the review's claim), so it must also be a form the merger
+    would dispatch as this review: the same lane (a [batch] row, mode "batch", on both sides or on neither) and a
+    conclusion the merger dispatches (not UNDISPATCHED). A restart in place (resume) replaces the file by the stored
+    row, so it does not ask this."""
     line = text.removesuffix('\n')
     fields, stored = line.split('\t'), queue_row.split('\t')
-    return (text.endswith('\n') and '\n' not in line and '\r' not in line and len(fields) in (7, 8)
-            and (fields[0], fields[1], fields[2]) == (stored[0], stored[1], stored[2]))
+    if not (text.endswith('\n') and '\n' not in line and '\r' not in line and len(fields) in (7, 8)
+            and (fields[0], fields[1], fields[2]) == (stored[0], stored[1], stored[2])):
+        return False
+    if dispatched:
+        batch = lambda row: len(row) == 8 and row[7] == 'batch'
+        return batch(fields) == batch(stored) and fields[5] not in UNDISPATCHED
+    return True
 
 
 def restore_request(root, row, resume=False, live=False):
@@ -770,14 +784,16 @@ def restore_request(root, row, resume=False, live=False):
     live: the publisher's return_to_review, while the merger runs. The dispatcher can rewrite this very file at any
     moment (tools/merger_order.sh save_merger_turn: no lock the publisher takes), so a same-review file is accepted as
     it is and only logged: replacing it could undo a newer admission's write, and the store row, which stays, is the
-    authority (a later start restores from it). Any other difference is still refused."""
+    authority (a later start restores from it). Any other difference is still refused, and so (round 4) is a same-review
+    file the merger would not dispatch as this review: another lane, or a conclusion it never dispatches."""
     key = run_key(row)
     turn = root / 'writer-turns' / key
     original = root / 'review-rows' / key
     if original.exists():
         text = original.read_text(encoding='utf-8')
         if text != row['queue_row'] + '\n':
-            if not ((resume or live) and same_review(text, row['queue_row'])):
+            if not (live and same_review(text, row['queue_row'], dispatched=True)
+                    or resume and not live and same_review(text, row['queue_row'])):
                 raise Refusal('durable request and saved queue row disagree')
             if live:
                 print(f'writer admission: review row {key} kept: the dispatcher holds a later queue form of it',
@@ -851,7 +867,9 @@ def verify_teardown(checkpoint):
         key = run_key(row)
         # (round 3: the checkpoint's queue can hold the dispatcher's later form of the stored row, the same review
         # (same_review: run id, head and attempt); restore_request keeps that form live, so it is the review's claim)
-        queued = row['queue_row'] in queue or any(same_review(line + '\n', row['queue_row']) for line in queue)
+        # (round 4: and one the merger would dispatch as this review: same lane, a dispatched conclusion)
+        queued = row['queue_row'] in queue or any(same_review(line + '\n', row['queue_row'], dispatched=True)
+                                                  for line in queue)
         if key in done or not queued or f"{key}\t{row['pr']}\t{row['path']}" not in turns:
             return f"checkpoint is missing the retry or filing-order claim for PR #{row['pr']}"
     return None
