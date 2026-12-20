@@ -509,7 +509,7 @@ with tempfile.TemporaryDirectory() as root:
     held_before = set()
     for rnd in range(6):
         g = Budgeted([dict(q, labels=q["labels"] + ([pm.HOLD] if q["number"] in held_before else []),
-                           hold={"head": q["head"], "key": "", "t": ""} if q["number"] in held_before else None) for q in prs],
+                           hold={"head": q["head"], "key": "", "t": "", "problem": PID} if q["number"] in held_before else None) for q in prs],
                      {c["head"]: [c["run"]] for c in many}, {c["n"]: c for c in many}, {"results": []}, left=400)
         pm.run_pass(g, "apply", 10, root, [], problems=cload, checks_var="1", per_problem=10 ** 6)
         new = {int(w[1].split("/")[-2]) for w in g.writes if w[0] == "POST" and w[1].endswith("/labels") and w[2] == {"labels": [pm.HOLD]}}
@@ -525,7 +525,7 @@ with tempfile.TemporaryDirectory() as root:
     # (3c) hold marker: a held pull request is skipped only at the head its hold comment names; a new push is re-read
     # and re-commented (no second label); a marker written by anyone but the bot is ignored
     c50 = contribution(50, "alice", h(50), RUNPY, '{"interval": ["0.3", "0.55"]}', OUT, when="2026-12-01T01:00:00Z")
-    g = fake([c50], prs=[dict(pr(50, "alice", h(50), labels=[pm.HOLD]), hold={"head": h(51), "key": "", "t": ""})])
+    g = fake([c50], prs=[dict(pr(50, "alice", h(50), labels=[pm.HOLD]), hold={"head": h(51), "key": "", "t": "", "problem": PID})])
     out = []
     pm.run_pass(g, "apply", 10, root, out, problems=cload, checks_var="1")
     cm = [w for w in g.writes if w[1].endswith("/50/comments")]
@@ -535,15 +535,27 @@ with tempfile.TemporaryDirectory() as root:
     key50 = pm.parse_hold([{"author": {"login": "github-actions"}, "body": cm[0][2]["body"]}])["key"]
     ok(key50 == pm.code_key(RUNPY), "hold marker: the comment keeps the program key")
     c51 = contribution(51, "bob", h(51), RUNPY, '{"interval": ["0.3", "0.55"]}', OUT, when="2026-12-01T02:00:00Z")
-    g = fake([c50, c51], prs=[dict(pr(50, "alice", h(50), labels=[pm.HOLD]), hold={"head": h(50), "key": key50, "t": "2026-12-01T01:00:00Z"}),
+    g = fake([c50, c51], prs=[dict(pr(50, "alice", h(50), labels=[pm.HOLD]), hold={"head": h(50), "key": key50, "t": "2026-12-01T01:00:00Z", "problem": PID}),
                               pr(51, "bob", h(51))])
     out = []
     pm.run_pass(g, "apply", 10, root, out, problems=cload, checks_var="1")
     ok(("compare", h(50)) not in g.reads and not any("/50/" in w[1] for w in g.writes), "hold marker: held at this head: not read, nothing written")
-    ok(any(l.startswith("#51 ") and "#50 has the same program" in l for l in out),
-       "hold marker: a skipped held pull request still counts for copies (its key from the marker)")
-    forged = [{"author": {"login": "mallory"}, "body": pm.hold_marker(h(50), "k", "t")}]
-    ok(pm.parse_hold(forged) is None and pm.parse_hold([{"user": {"login": pm.BOT}, "body": pm.hold_marker(h(50), "k", "t")}])["head"] == h(50),
+    ok(any(l.startswith("#51 ") and ": hold:" in l and "#50, which passed first and is held" in l for l in out)
+       and any(w[1].endswith("/51/labels") for w in g.writes),
+       "hold marker: a skipped held pull request still counts for copies, and its copy is held (not left waiting)")
+    # the held original's run is past runs_by_head's window: still skipped, still counts for copies, no lookup
+    g = fake([c50, c51], prs=[dict(pr(50, "alice", h(50), labels=[pm.HOLD]), hold={"head": h(50), "key": key50, "t": "2026-12-01T01:00:00Z", "problem": PID}),
+                              pr(51, "bob", h(51))], runs={h(51): [c51["run"]]})
+    out = []
+    pm.run_pass(g, "apply", 10, root, out, problems=cload, checks_var="1")
+    ok(("runs", h(50)) not in g.reads and any(l.startswith("#51 ") and "#50, which passed first and is held" in l for l in out),
+       "hold marker: an aged-out run of a held original changes nothing")
+    # a new title (another problem) at the same head is not covered by the marker
+    g = fake([c50], prs=[dict(pr(50, "alice", h(50), labels=[pm.HOLD]), hold={"head": h(50), "key": key50, "t": "", "problem": "other-problem"})])
+    pm.run_pass(g, "apply", 10, root, [], problems=cload, checks_var="1")
+    ok(("compare", h(50)) in g.reads, "hold marker: bound to the problem: a retitled pull request is re-read")
+    forged = [{"author": {"login": "mallory"}, "body": pm.hold_marker(h(50), "k", "t", PID)}]
+    ok(pm.parse_hold(forged) is None and pm.parse_hold([{"user": {"login": pm.BOT}, "body": pm.hold_marker(h(50), "k", "t", PID)}])["head"] == h(50),
        "hold marker: only the bot's comments count")
 
     # (3d) budget sizing: a small budget still reads one pull request a pass; dry runs keep no write reserve
@@ -565,6 +577,22 @@ with tempfile.TemporaryDirectory() as root:
     pm.run_pass(g, "apply", 10, root, out, problems=cload, checks_var="1")
     ok(("runs", h(50)) in g.reads and any(l.startswith("#50 ") and ": hold:" in l for l in out),
        "old run: found by its head and decided")
+    # 250 dead heads (no run anywhere) filed before 30 passing ones: lookups are capped per pass and rotate, and the
+    # passing ones are still read and held in the same pass
+    dead = [pr(1000 + i, f"dead{i}", h(1000 + i)) for i in range(250)]
+    live = many[:30]
+    g = Budgeted(dead + [pr(c["n"], c["author"], c["head"]) for c in live], {c["head"]: [c["run"]] for c in live},
+                 {c["n"]: c for c in live}, {"results": []}, left=400)
+    pm.run_pass(g, "apply", 10, root, [], problems=cload, checks_var="1", per_problem=10 ** 6)
+    looked = [r[1] for r in g.reads if r[0] == "runs"]
+    ok(len(looked) == pm.LOOKUPS and any(w[1].endswith("/labels") and w[2] == {"labels": [pm.HOLD]} for w in g.writes),
+       "dead heads: at most LOOKUPS head lookups a pass, and the passing pull requests are still held")
+    real_time = pm.time.time
+    pm.time.time = lambda: real_time() + 1800
+    g2 = Budgeted(dead, {}, {}, {"results": []}, left=400)
+    pm.run_pass(g2, "apply", 10, root, [], problems=cload, checks_var="1")
+    pm.time.time = real_time
+    ok(set(r[1] for r in g2.reads if r[0] == "runs") != set(looked), "dead heads: the next half hour looks up other heads")
     json.dump(REPRO, open(os.path.join(root, PID + ".json"), "w"))
 
     # (3f) automatic merge waits while a copy that passed EARLIER was not read this pass (budget)
@@ -622,7 +650,10 @@ with tempfile.TemporaryDirectory() as root:
     g = Flaky([pr(61, "alice", h(61)), pr(62, "bob", h(62))], {h(61): [c61["run"]], h(62): [c62["run"]]}, {61: c61, 62: c62}, {"results": []})
     out = []
     status = pm.run_pass(g, "apply", 10, root, out, problems=rload)
-    ok(status == 0 and merges(g) == [62] and any(l.startswith("#61 ") and "error" in l for l in out), "robust: one failing pull request does not stop the pass")
+    ok(status == 0 and any(l.startswith("#61 ") and "error" in l for l in out) and any(l.startswith("#62 ") for l in out),
+       "robust: one failing pull request does not stop the pass")
+    ok(merges(g) == [] and any(l.startswith("#62 ") and "passed earlier was not read" in l for l in out),
+       "robust: an unread (failed) earlier pull request of the problem defers the automatic merge (its program is unknown)")
     many = [contribution(70 + i, f"user{i}", h(70 + i), f"print({i})\n", CLAIM_R, REPRO_OUT) for i in range(5)]
     g = fake(many)
     out = []

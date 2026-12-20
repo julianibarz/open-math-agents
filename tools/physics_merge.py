@@ -95,6 +95,7 @@ WRITE_RESERVE = 150  # at most this many API calls the read phase leaves for the
                      # and at most half of what is left after discovery. Without it a pass spent its whole budget
                      # reading (~12 calls per pull request) and then wrote nothing, pass after pass (Dec 12-20).
 SEARCH_CAP = 1000    # GitHub search returns at most 1,000 results per query
+LOOKUPS = 20         # head lookups (runs older than runs_by_head's window) per pass
 BOT = "github-actions[bot]"
 
 
@@ -262,7 +263,7 @@ def progress(bound, claimed):
 
 
 def decide(pr, problem, run, artifact, files, texts, results, main_keys, main_dirs, passing, accepted_keys,
-           files_error=None):
+           files_error=None, held=()):
     """The decision for one pull request: (action, reason, record).
 
     action: 'merge' | 'hold' (label physics-hold and one comment, nothing else) | 'wait' (nothing to do yet) |
@@ -339,6 +340,8 @@ def decide(pr, problem, run, artifact, files, texts, results, main_keys, main_di
     mine = next((t for t, num, k in passing if num == n), None)
     for t, other, okey in passing:
         if other != n and okey == key and (mine is None or (t, other) < (mine, n)):
+            if other in held:
+                return "hold", f"run.py is (up to comments, names and no-op lines) the program of #{other}, which passed first and is held for a reviewer", None
             return "wait", f"#{other} has the same program and passed its check first: it is decided first", None
     me = pr["author"].lower()
     if problem["verify"] == "reproducible" and any(
@@ -402,8 +405,8 @@ def parse_marker(body):
     return rec if isinstance(rec, dict) and isinstance(rec.get("pr"), int) else None
 
 
-def hold_marker(head, key, t):
-    return HOLD_MARK + json.dumps({"head": head, "key": key or "", "t": t or ""}, separators=(",", ":")) + " -->"
+def hold_marker(head, key, t, problem):
+    return HOLD_MARK + json.dumps({"head": head, "key": key or "", "t": t or "", "problem": problem or ""}, separators=(",", ":")) + " -->"
 
 
 def parse_hold(comments):
@@ -421,7 +424,7 @@ def parse_hold(comments):
         except Exception:
             continue
         if isinstance(h, dict) and SHA_RE.fullmatch(str(h.get("head", ""))):
-            got = {"head": h["head"], "key": str(h.get("key") or ""), "t": str(h.get("t") or "")}
+            got = {"head": h["head"], "key": str(h.get("key") or ""), "t": str(h.get("t") or ""), "problem": str(h.get("problem") or "")}
     return got
 
 
@@ -763,58 +766,85 @@ def run_pass(gh, mode, limit, root, out, retrigger_token=None, retrigger_max=20,
         return next((r for r in runs.get(p["head"], []) if r.get("display_title") == f"physics-check #{n}"), None)
 
     # 2. read every candidate (per-problem cap), then decide in filing order with the whole list of passing runs
-    seen, ctxs, passing, unread = {}, [], {}, {}
+    seen, ctxs, passing, unread, held, lookups = {}, [], {}, {}, set(), []
     for p in prs:
         n = p["number"]
         m = TITLE_RE.fullmatch(p["title"])
         pid = m.group(1) if m else None
         c = {"p": p, "pid": pid, "problem": None, "run": None, "files": [], "texts": {}, "artifact": None, "err": None, "skip": None}
         ctxs.append(c)
-        try:
-            problem = c["problem"] = load(pid) if pid else None
-            c["run"] = run = find_run(p, n)
-            checked = problem and problem.get("verify") in CHECKED and not p.get("draft")
-            if checked and run is None and (p.get("hold") or {}).get("head") != p["head"] and not read_low():
-                # older than runs_by_head's window (its last 1,000 runs): one call for this head
-                reads[0] += 1
-                runs[p["head"]] = gh.runs_for_head(p["head"])
-                c["run"] = run = find_run(p, n)
-            if not (run and run.get("conclusion") == "success" and checked):
-                continue
-            t = run.get("updated_at") or run.get("created_at") or ""
-            hold = p.get("hold")
-            if HOLD in p["labels"] and hold and hold["head"] == p["head"] and problem.get("verify") not in AUTOMATIC:
-                # held for a reviewer at THIS head, and its contract is never merged here: a re-read cannot change the
-                # decision. Its program key (from the hold marker) still counts for copies. A new push is re-read.
-                c["skip"] = "held (label physics-hold) at this head: a maintainer or reviewer agent decides"
-                if hold["key"]:
-                    passing.setdefault(pid, []).append((hold["t"] or t, n, hold["key"]))
-                continue
-            seen[pid] = seen.get(pid, 0) + 1
-            if seen[pid] > per_problem:
-                c["skip"] = f"more than {per_problem} pull requests of {pid} this pass: examined at a later run"
-                unread.setdefault(pid, []).append((t, n))
-                continue
+        problem = c["problem"] = load(pid) if pid else None
+        c["checked"] = bool(problem and problem.get("verify") in CHECKED and not p.get("draft") and p.get("state") == "open"
+                            and p.get("base") == "main")
+        hold = p.get("hold")
+        if (c["checked"] and HOLD in p["labels"] and hold and hold["head"] == p["head"] and hold.get("problem") == pid
+                and problem.get("verify") not in AUTOMATIC):
+            # held for a reviewer at THIS head for this problem, and its contract is never merged here: neither its run
+            # (which may be past runs_by_head's window) nor its files can change the decision. Its program key (from
+            # the marker) still counts for copies. A new push or a new title is re-read.
+            c["skip"] = "held (label physics-hold) at this head: a maintainer or reviewer agent decides"
+            held.add(n)
+            if hold["key"]:
+                passing.setdefault(pid, []).append((hold["t"], n, hold["key"]))
+            continue
+        c["run"] = find_run(p, n)
+        if c["checked"] and c["run"] is None:
+            lookups.append(c)
+
+    # 2a. heads whose run is older than runs_by_head's window (its last 1,000 runs): one call each, at most LOOKUPS a
+    # pass, starting at a place that moves every half hour, so the same dead heads cannot take every pass
+    if lookups:
+        k = int(time.time() // 1800) * LOOKUPS % len(lookups)
+        for c in (lookups[k:] + lookups[:k])[:LOOKUPS]:
             if read_low():
-                c["skip"] = "API call budget kept for this pass's holds and merges: examined at the next run"
-                unread.setdefault(pid, []).append((t, n))
-                continue
+                break
+            try:
+                reads[0] += 1
+                runs[c["p"]["head"]] = gh.runs_for_head(c["p"]["head"])
+                c["run"] = find_run(c["p"], c["p"]["number"])
+            except Budget:
+                break
+            except (RuntimeError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+                pass
+
+    # 2b. read the passing candidates, in filing order, per-problem cap
+    for c in ctxs:
+        p, pid, n, run = c["p"], c["pid"], c["p"]["number"], c["run"]
+        if c["skip"] or not (c["checked"] and run and run.get("conclusion") == "success"):
+            continue
+        t = c["t"] = run.get("updated_at") or run.get("created_at") or ""
+        if mode == "retrigger":
+            c["skip"] = "passing: decided by an apply run"
+            continue
+        seen[pid] = seen.get(pid, 0) + 1
+        if seen[pid] > per_problem:
+            c["skip"] = f"more than {per_problem} pull requests of {pid} this pass: examined at a later run"
+            unread.setdefault(pid, []).append((t, n))
+            continue
+        if read_low():
+            c["skip"] = "API call budget kept for this pass's holds and merges: examined at the next run"
+            unread.setdefault(pid, []).append((t, n))
+            continue
+        try:
             reads[0] += 1
-            c["t"] = t
+            try:
+                c["artifact"] = gh.artifact(run["id"])  # first: an expired artifact makes the file reads useless
+            except (RuntimeError, KeyError, zipfile.BadZipFile, ValueError):
+                c["artifact"] = None
+            if c["artifact"] is None:
+                continue  # decide(): wait, no matching artifact
             c["files"], c["texts"], c["err"] = read_pr_files(gh, p["head"])
             if c["texts"] and not c["err"]:
-                try:
-                    c["artifact"] = gh.artifact(run["id"])
-                except (RuntimeError, KeyError, zipfile.BadZipFile, ValueError):
-                    c["artifact"] = None
                 rp = [x for path, x in c["texts"].items() if path.endswith("/run.py")]
                 if rp:
                     c["key"] = code_key(rp[0])
                     passing.setdefault(pid, []).append((t, n, c["key"]))
         except Budget:
             c["skip"] = "API call budget used up: examined at the next run"
+            unread.setdefault(pid, []).append((t, n))
         except (RuntimeError, ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as e:
             c["skip"] = f"error while reading ({type(e).__name__}: {str(e)[:200]}): examined at the next run"
+            unread.setdefault(pid, []).append((t, n))
 
     accepted, merged, retrig = {}, [], []
     for c in ctxs:
@@ -824,7 +854,7 @@ def run_pass(gh, mode, limit, root, out, retrigger_token=None, retrigger_max=20,
             continue
         try:
             action, why, rec = decide(p, c["problem"], c["run"], c["artifact"], c["files"], c["texts"],
-                                      results + merged, main_keys, main_dirs, passing.get(pid, []), accepted, c["err"])
+                                      results + merged, main_keys, main_dirs, passing.get(pid, []), accepted, c["err"], held)
             if action == "merge" and any((t, o) < (c.get("t", ""), n) for t, o in unread.get(pid, [])):
                 # a copy that passed earlier was not read this pass: the earliest passing run must win, so wait
                 action, why = "wait", "accepted, but a pull request of this problem that passed earlier was not read this pass"
@@ -840,10 +870,10 @@ def run_pass(gh, mode, limit, root, out, retrigger_token=None, retrigger_max=20,
                 if writes and retrigger_token and retrigger_max > 0 and RETRIGGERED not in p["labels"]:
                     retrig.append(c)
             elif mode == "apply" and action == "hold" and (HOLD not in p["labels"] or (
-                    (c["problem"] or {}).get("verify") in CHECKED and (p.get("hold") or {}).get("head") != p["head"])):
+                    c.get("checked") and ((p.get("hold") or {}).get("head"), (p.get("hold") or {}).get("problem")) != (p["head"], pid))):
                 # one comment per held head commit (a new push is re-checked and re-commented); the marker lets later
                 # passes skip it at this head and keep its program key for copies
-                gh.write("POST", f"repos/{gh.repo}/issues/{n}/comments", {"body": f"**Physics check: held** ({why}). It is not merged automatically; a maintainer or a reviewer agent decides. Push a fix to re-run the checks.\n\n{hold_marker(p['head'], c.get('key'), c.get('t'))}"})
+                gh.write("POST", f"repos/{gh.repo}/issues/{n}/comments", {"body": f"**Physics check: held** ({why}). It is not merged automatically; a maintainer or a reviewer agent decides. Push a fix to re-run the checks.\n\n{hold_marker(p['head'], c.get('key'), c.get('t'), pid)}"})
                 if HOLD not in p["labels"]:
                     gh.write("POST", f"repos/{gh.repo}/issues/{n}/labels", {"labels": [HOLD]})
                 time.sleep(2)
