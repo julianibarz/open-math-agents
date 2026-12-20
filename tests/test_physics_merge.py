@@ -596,6 +596,12 @@ with tempfile.TemporaryDirectory() as root:
     pm.run_pass(g, "apply", 10, root, [], problems=cload, checks_var="1")
     ok(("compare", h(50)) in g.reads, "dead heads: a small budget keeps room for one passing read")
 
+    # a small budget with no passing pull request known: the old-head lookups still run
+    g = Budgeted([pr(50, "alice", h(50))], {}, {50: c50}, {"results": []}, left=42)
+    g.old_runs = {h(50): [c50["run"]]}
+    pm.run_pass(g, "apply", 10, root, [], problems=cload, checks_var="1")
+    ok(("runs", h(50)) in g.reads, "dead heads: with no passing read waiting, a small budget still looks heads up")
+
     # 250 dead heads (no run anywhere) filed before 30 passing ones: lookups are capped per pass and rotate, and the
     # passing ones are still read and held in the same pass
     dead = [pr(1000 + i, f"dead{i}", h(1000 + i)) for i in range(250)]

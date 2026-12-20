@@ -797,9 +797,12 @@ def run_pass(gh, mode, limit, root, out, retrigger_token=None, retrigger_max=20,
     # pass, starting at a place that moves every half hour, so the same dead heads cannot take every pass
     if lookups:
         k = int(time.time() // 1800) * LOOKUPS % len(lookups)
+        # room for one read is kept only when a passing pull request is waiting to be read (never in retrigger mode)
+        keep = READ_COST if mode != "retrigger" and any(
+            x["checked"] and not x["skip"] and x["run"] and x["run"].get("conclusion") == "success" for x in ctxs) else 0
         for c in (lookups[k:] + lookups[:k])[:LOOKUPS]:
-            if getattr(gh, "left", 10 ** 9) < floor + READ_COST:
-                break  # room for at least one passing pull request's read is kept
+            if getattr(gh, "left", 10 ** 9) < floor + keep:
+                break
             try:
                 runs[c["p"]["head"]] = gh.runs_for_head(c["p"]["head"])
                 c["run"] = find_run(c["p"], c["p"]["number"])
