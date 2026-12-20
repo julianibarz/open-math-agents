@@ -1,4 +1,4 @@
-# pr_ledger_put: the PR ledger's probe, invalidate and put contract (contract 12; sender r18c)
+# pr_ledger_put: the PR ledger's probe, invalidate and put contract (contract 12; sender r18d)
 
 The sender is `tools/pr_ledger.py` (workflow `.github/workflows/pr-ingest.yml`). The site's receiver is the queue
 Worker's `pr_ledger_put` action and its accept-time reader. `tests/test_pr_ledger.py` `FakeSite` implements the
@@ -90,6 +90,27 @@ hourly pace, spacing and deadline). If the live main is the tip or descends from
 7); no hold. Only a live main that is neither the tip nor a descendant of it (truly rewound) sets the hold (exit 6). A
 live read that fails (an error, a rate limit, the budget, the deadline, an answer that is not a commit id) sets the hold
 as r18 did (fail safe), logged with why. The unused `PERSISTENT` set is removed (it was `BOOTSTRAP | LASTING`).
+
+The sender side of r18d (no change on the wire; Codex's r18c review with the real receiver): **a publication that
+was not acknowledged owes an invalidate.** r18c owed nothing when an ordinary put failed: against a shadow-off
+receiver (probe 200, invalidate 200, every chunk 404) holding an old seed known/free, the replacement seed's 404 (or a
+503 to the probe or a chunk) became `busy`, the next cycles backed off, and the run exited 0 with the old seed still
+readable (once shadow is back on) while the store had moved on; only the shutdown made a debt. From r18d, when a put
+cycle's probe or any of its chunks is not acknowledged (busy, any 404, a 409, a partial answer, the hourly cap) and
+the sender cannot vouch for what the site holds, the doubt `publish-failed` is owed and its invalidate is posted at
+once (urgent: the invalidates' own back-off and cap, section 2.2); not acknowledged by the run's end, exit 7. The
+sender vouches only when its last site exchange was an acknowledged invalidate (the site reads unknown) or an
+acknowledged put with nothing dirty since and the store at the generation that put (and its own writes since) left,
+and no chunk went out after it; an earlier run's seed is never vouched for. So a pure back-off of a cycle with
+nothing new since the last acknowledgement stays quiet, and one failed publication costs at most one invalidate (an
+acknowledged invalidate no longer ends the puts' back-off: a shadow-off receiver answers invalidates and 404s every
+chunk). A 409 after a mid-run restore (the probe answered, the site restored, the chunk refused) is a failed
+publication too: invalidated at once (an epoch not above every one seen leaves it owed, exit 7). **`reseed-failed`
+is paid only by an acknowledged seed:** a 409 `seed_required` whose immediate reseed fails is owed and invalidated
+as above, and the run exits 7 until a seed is acknowledged; an acknowledged invalidate alone (which leaves the site
+unseeded) does not pay it. An answer's **contract is checked before its epoch** (an answer off contract 12 is a
+refusal whatever its epoch; r18b/r18c read its epoch first and called a contract-11 answer `epoch-rewound`). The sweep
+page slot is claimed on **the database's clock** only (section 9).
 
 **Contract 11 vs 10 (r12).** Three changes, all checked by the receiver (section 10 lists them):
 - **Every chunk carries `from_at`** (section 2.3): the coverage start of a seed, on its final chunk; `null` on every
@@ -299,6 +320,12 @@ delayed seed landed and read known/free). They post a fresh invalidate every cyc
 each such cycle (`LASTING`, about 2 site requests per 15-30 s). A 409 `seed_required` whose immediate reseed does not
 go through (no answer, another 409, a partial answer, the cap) is owed (`reseed-failed`, exit 7). New reasons:
 `reseed-failed`, `deadline` (section 9).
+
+Sender r18d (r18c review): a put cycle whose probe or chunk is not acknowledged posts the invalidate
+`publish-failed` at once unless the sender can vouch for the site's state (its last exchange an acknowledged
+invalidate, or an acknowledged put on an unmoved store with nothing dirty, no chunk since); owed (exit 7) until
+acknowledged. `reseed-failed` is invalidated the same way and, on top, keeps the run at exit 7 until a seed is
+acknowledged (an acknowledged invalidate does not pay it). New reason: `publish-failed`.
 
 ### 2.3 Chunk
 
@@ -703,9 +730,13 @@ Until step 4 completes the site reads UNKNOWN, which is the safe answer.
   acknowledged state ages out), as at the run's time limit.
   Each cap is checked only for what a reservation asks for (r17: an invalidate counted past
   3,000 site exchanges refused every GitHub reservation of the hour). The sweep page slot is **claimed**: `PAGE_SQL`
-  updates `pace_page_at` only when the slot is free at the claimer's certified now (or more than 12 s ahead: a clock
-  far ahead elsewhere), so of two runners that waited for the same slot one pages and the other waits (r17 wrote
-  it unconditionally: both paged). The site main doubts and `claim-before-coverage` post every cycle and pause 15-30 s
+  updates `pace_page_at` only when the slot is free, so of two runners that waited for the same slot one pages and
+  the other waits (r17 wrote it unconditionally: both paged). r18d: free is read on the database's clock only
+  (`clock_timestamp()` under the row lock: no slot, one at or before it, or a value more than 12 s ahead of it, which
+  only an older sender's fast clock wrote), and the new slot is the database's now + 6 s (r18 compared with the
+  claimer's clock and kept greatest(slot, its now + 6 s): two runners ~15 s slow both saw the slot far ahead, left it
+  unchanged and both paged). A runner's own clock only sizes its wait before the claim.
+  The site main doubts and `claim-before-coverage` post every cycle and pause 15-30 s
   between cycles (`LASTING`): about 2 site exchanges per 15-30 s while they last (r16/r17: quiet; r15: no pause).
   The reservation takes the ledger row's lock before it reads the hour, and its hour never moves
   back (the hour returned is the one the request counts in). A cap never delays an invalidate: a cycle whose store
@@ -822,8 +853,9 @@ the wire; these are for the site (the sender's repository does not change receiv
 23. **Refuse a seed whose `from_at` is after its `through_at`** (400, as c12 does; vector 77). The r15 sender never
     sends one (it invalidates with `claim-before-coverage` instead).
 24. **Accept any positive integer `pr`** in a row: the incident procedure of section 8 imports synthetic holds with
-    numbers above 999,999,999 (never a GitHub PR). And **run vectors 1-77** (r18b: 1-78) against the receiver's own
-    route.
+    numbers above 999,999,999 (never a GitHub PR). And **run vectors 1-78** against the receiver's own route
+    (r18d: vector 78, the `epoch + 1` branch of item 25 with the receiver's clock an hour behind, is part of the
+    block the receiver copies; its own copy of the vectors file must include it).
 
 **Receiver must (r16, from the review of r15 + receiver c12 `9c9cae7`)**, on top of items 1-24 (receiver P2; the
 sender does not change the wire):

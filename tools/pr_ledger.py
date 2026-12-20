@@ -116,6 +116,13 @@ shadow off once that receiver is deployed; a chunk or a malformed body is still 
 The sender only ever compares epochs (greater than any seen; no +1, no width). An answer whose epoch is BELOW one
 this run has seen (a site restored from a backup) is no answer (busy): 'epoch-rewound' is owed (exit 7) until a
 fresh invalidate is acknowledged with an epoch above every one seen.
+r18d (Codex's r18c review, real receiver): (P1) a publication that was not acknowledged (a put cycle's probe or chunk
+busy, any 404, a 409, a partial answer, the cap) owes the invalidate 'publish-failed', posted at once (exit 7 unless
+acknowledged), unless the sender vouches for the site's state (Sender.vouches: its last exchange an acknowledged
+invalidate, or an acknowledged put on an unmoved store with nothing dirty; no chunk since): r18c exited 0 with an
+older seed readable. (P2) The sweep page slot is claimed on the database's clock only (PAGE_SQL); 'reseed-failed' is
+paid only by an acknowledged seed (reseed_owed); an answer's contract is checked before its epoch; a 409 after a
+mid-run restore is a failed publication (invalidated at once).
 
 Record (039 tables, no git, no blob content). Per PR: number, createdAt, head, base, draft and its changed paths of
 the proofs|statements|reductions shape (every change type), from the GraphQL API alone; for a merged PR also the
@@ -270,6 +277,8 @@ BOOTSTRAP = frozenset({'no-complete-sweep', 'not-caught-up'})   # r16: unpublish
 # read from the post-probe snapshot (its store_gen). The other LASTING doubts are not caused by the store: they post
 # every cycle, and LASTING pauses 15-30 s between such cycles (the rate of r14, not one per page)
 QUIET = BOOTSTRAP | {'hidden'}
+# r18d (r18c review P1): the answers of a publication (probe, chunks) that was not acknowledged: send()'s fence
+PUBLISH_FAILED = frozenset({'busy', 'conflict', 'partial', 'site-cap'})
 LASTING = frozenset({'hidden', 'claim-before-coverage', 'no-usable-main', 'main-behind', 'main-unverified'})
 assert MERGE_LOOKBACK >= MAIN_USABLE + 2 * MARGIN
 # r9 (P2): 040 present AND usable by this role (a missing grant is exit 6, not a loop of read errors). r10 (P2): one
@@ -346,19 +355,24 @@ SELECT json_build_object('ok', EXISTS (SELECT FROM u), 'hour', (SELECT hour FROM
 COMMIT;'''
 # r15 review (P2, d): the earliest start of the next sweep page, written (certified time + PAGE_EVERY) BEFORE each page:
 # a restarted run (or another runner) keeps the spacing. A pace column: not a store write (no store_gen bump).
-# r18 (review P2): the slot is CLAIMED, atomically: the row is updated (and 't' returned) only when the slot is free at
-# `now` (the claimer's certified time, after its page_rest wait): no slot, or one at or before now, or (a clock far
-# ahead elsewhere: never a stall longer than that) one more than 2 x PAGE_EVERY after it. Two runners that both waited
-# for the same slot: one gets it, the other's page waits (r17 wrote greatest(...) unconditionally: both paged).
-PAGE_SQL = ("UPDATE merger_handoff.pr_ingest_ledger SET pace_page_at = greatest(pace_page_at, %(next)s::timestamptz) "
-            "WHERE singleton AND (pace_page_at IS NULL OR pace_page_at <= %(now)s::timestamptz "
-            "OR pace_page_at > %(far)s::timestamptz) RETURNING 't';")
+# r18 (review P2): the slot is CLAIMED, atomically: the row is updated (and 't' returned) only when the slot is free.
+# r18d (r18c review P2, Codex): r18 compared the slot with the CLAIMER's clock and wrote greatest(slot, its now + 6 s):
+# two runners ~15 s slow both saw the slot "far ahead" (more than 2 x PAGE_EVERY after their now), both left it
+# unchanged and both paged. The claim now reads ONE clock, the database's (clock_timestamp(), under the row lock the
+# UPDATE takes; its WHERE is re-checked on the row a concurrent claim left): free = no slot, one at or before the
+# database's now, or (a value an older sender wrote from a clock far ahead: never a stall longer than that) one more
+# than 2 x PAGE_EVERY after it; the new slot is the database's now + PAGE_EVERY, which a later claim never sees as
+# free before it passes, whatever any runner's clock says. The runner's clock only sizes its wait (page_rest).
+PAGE_SQL = ("UPDATE merger_handoff.pr_ingest_ledger "
+            "SET pace_page_at = clock_timestamp() + interval '%(every)d seconds' "
+            "WHERE singleton AND (pace_page_at IS NULL OR pace_page_at <= clock_timestamp() "
+            "OR pace_page_at > clock_timestamp() + interval '%(far)d seconds') RETURNING 't';"
+            % dict(every=PAGE_EVERY, far=2 * PAGE_EVERY))
 
 
-def page_sql(now):
-    """PAGE_SQL for a claim at `now` (certified, after the wait): the next slot is now + PAGE_EVERY."""
-    return PAGE_SQL % dict(now=f"'{iso_ms(now)}'", next=f"'{iso_ms(now + timedelta(seconds=PAGE_EVERY))}'",
-                           far=f"'{iso_ms(now + timedelta(seconds=2 * PAGE_EVERY))}'")
+def page_sql():
+    """PAGE_SQL: claim the next sweep page's slot on the database's clock (r18d: no runner clock in the claim)."""
+    return PAGE_SQL
 
 
 LEDGER_STATE = ("SELECT row_to_json(x) FROM (SELECT s.*, l.from_sweep, l.caught_up_sweep, l.caught_up_through, "
@@ -1480,6 +1494,8 @@ class Sender:
                 self.reserve(urgent=urgent)
             if 'probe' not in body:   # r18c: a site write (a chunk or an invalidate) is about to go out
                 self.writes += 1
+            if 'gen' in body:   # r18d: a chunk: until its generation is acknowledged, nothing is vouched for
+                self.vouched = None
             try:
                 got = post(body)
                 self.check_epoch(got)   # r18b: an epoch below one already seen (a restored site) is no answer
@@ -1496,8 +1512,11 @@ class Sender:
                 raise
             if urgent:   # an answered invalidate or probe ends the invalidates' back-off
                 self.urgent_backoff, self.urgent_until = 0.0, None
-            if 'probe' not in body:   # a probe answered says nothing of the put after it: only a chunk (or an
-                self.backoff, self.backoff_until = 0.0, None   # invalidate) that went through ends the back-off
+            # a probe answered says nothing of the put after it: only a chunk that went through ends the back-off.
+            # r18d: nor does an invalidate (urgent): a shadow-off receiver answers invalidates and 404s every chunk,
+            # and the publish-failed fence (send) must not turn that into a seed + invalidate every cycle
+            if 'probe' not in body and not urgent:
+                self.backoff, self.backoff_until = 0.0, None
             return got
         self.post = reserved
         self.site = None           # None: not probed yet this run (or re-probe after a conflict or a lost answer)
@@ -1515,6 +1534,13 @@ class Sender:
                                    # r16: and store_gen / phase, the store it was posted for (read before posting)
         self.conflict = None       # r16: the last 409's error code (guard)
         self.writes = 0            # r18c: site writes attempted (chunks, invalidates: every post but a probe)
+        self.vouched = None        # r18d: what the site's current state is, as far as this sender can vouch for it:
+                                   # 'put' (its last exchange: an acknowledged put, no chunk since), 'invalidated'
+                                   # (an acknowledged invalidate, no chunk since), None (a chunk not acknowledged,
+                                   # or nothing yet this run: an earlier run's seed is not vouched for)
+        self.reseed_owed = False   # r18d (r18c review P2): a 409 seed_required whose immediate reseed failed: owed
+                                   # (exit 7) until a SEED is acknowledged (an acknowledged invalidate does not pay it)
+        self.sent_view = None      # r18d: the store view send() read before its probe (the fence's store check)
         self.cycle_from = 0        # r18c: self.writes when the current cycle began (begin_cycle)
 
     def begin_cycle(self):
@@ -1567,8 +1593,12 @@ class Sender:
         whose epoch is below the greatest this sender has seen comes from a site restored from a backup (or a stale
         replica): nothing it says counts (no put on it, no acknowledgement), and the site must be invalidated afresh
         (docs section 10, item 20). The doubt 'epoch-rewound' is owed (exit 7 unless a later invalidate is
-        acknowledged with an epoch above every one seen), and this answer is busy (the urgent back-off applies)."""
-        epoch = got.get('epoch') if isinstance(got, dict) else None
+        acknowledged with an epoch above every one seen), and this answer is busy (the urgent back-off applies).
+        r18d (r18c review P2): the contract is checked FIRST (an answer off contract 12 is a refusal, SiteRefused,
+        whatever its epoch): r18b/r18c read the epoch of an answer whose contract it then refused."""
+        if not isinstance(got, dict) or got.get('contract') != CONTRACT:
+            answer_state(got)   # r18d (r18c review P2): the contract first (SiteRefused), then the epoch
+        epoch = got.get('epoch')
         if type(epoch) is int and self.epoch_seen is not None and epoch < self.epoch_seen:
             self.owed = self.owed or 'epoch-rewound'
             print(f'ALERT PR ledger: the site answered epoch {epoch}, below {self.epoch_seen} already seen (restored '
@@ -1690,7 +1720,7 @@ class Sender:
             self.owed = why
             print(f'ALERT PR ledger: {why}: the invalidate was not acknowledged ({failed})', flush=True)
             return failed
-        self.full_sent, self.owed = False, None
+        self.full_sent, self.owed, self.vouched = False, None, 'invalidated'
         if why in QUIET:   # r15 (P2): the pause before the same doubt posts again (r18: QUIET only)
             self.quiet = dict(why=why, epoch=self.site['epoch'], gen=self.site['gen'], done_gen=self.site['done_gen'],
                               store_gen=(view or {}).get('store_gen'), phase=(view or {}).get('phase'))
@@ -1773,22 +1803,55 @@ class Sender:
         self.dirty.update(retired)
         return None
 
+    def vouches(self, view):
+        """r18d (r18c review P1): True when this sender can vouch that the site's current state is still right
+        without a new publication: its last site exchange was an acknowledged invalidate (the site reads unknown) and
+        no chunk went out since, or an acknowledged put with no chunk since, nothing dirty and the store (view, read
+        this send before its probe) at the generation that put (and this sender's own writes since) left. Anything
+        else (a chunk unacknowledged, a store moved by anyone, an earlier run's seed, no view): False."""
+        if self.owed or self.vouched is None:
+            return False
+        if self.vouched == 'invalidated':
+            return True
+        return (not self.dirty and isinstance(view, dict) and view.get('store_gen') is not None
+                and self.own is not None and view['store_gen'] == self.own)
+
     def send(self, db, full=False, doubt=None):
         """One put (one generation, possibly chunked), or an invalidate when the store cannot be published or a step of
         this cycle failed (doubt). Returns what happened, for the log and the tests. r16 (r15 review P2): a 409
         seed_required (the site unseeded at the epoch the put read: it reads unknown) is answered at once by a fresh
         probe and a seed of the store as it is now (still checked publishable), once; r15 left it to a later cycle,
-        and a run ending there exited 0 with the site unseeded."""
+        and a run ending there exited 0 with the site unseeded.
+        r18d (r18c review P1, Codex): the publish-failed fence. A publication that was not acknowledged (its probe or
+        a chunk busy, a 404, a 409, a partial answer, the cap) left the site as it was: an older seed of this or an
+        earlier run, still readable known/free, while the store has moved on (r18c: owed nothing, exit 0, the old
+        seed readable; only the shutdown made a debt). Unless the sender can vouch for the site's current state
+        (vouches(): no chunk since an acknowledged put on an unmoved store, or since an acknowledged invalidate), the
+        doubt 'publish-failed' is owed and its invalidate is posted at once (urgent: its own back-off and cap, as every
+        invalidate); not acknowledged by the run's end: exit 7. A pure back-off of a cycle with nothing new since the
+        last acknowledgement stays quiet. A failed immediate reseed is 'reseed-failed' (owed the same way) and, on top,
+        reseed_owed: exit 7 until a seed is acknowledged."""
+        self.sent_view = None
         got = self.send_once(db, full, doubt)
+        why = 'publish-failed'
         if got == 'conflict' and self.conflict == 'seed_required' and not self.stopped:
             print('PR ledger: the site needs a seed (409 seed_required): a fresh probe and a seed now', flush=True)
             got = self.send_once(db, True)
             # r18 (review P2): a reseed that did not go through (no answer, another 409, a partial answer, the cap)
-            # is owed (exit 7, and the next cycle invalidates first): r17 exited 0 with the site unseeded
-            if got in ('busy', 'conflict', 'partial', 'site-cap', 'refused'):
-                self.owed = self.owed or 'reseed-failed'
+            # is owed (exit 7, and the next cycle invalidates first): r17 exited 0 with the site unseeded. r18d: and
+            # stays owed (reseed_owed) until a seed is acknowledged: an acknowledged invalidate leaves the site
+            # unseeded, which is what the debt reports
+            if got in PUBLISH_FAILED or got == 'refused':
+                self.reseed_owed, why = True, 'reseed-failed'
+                self.owed = self.owed or why
                 print(f'ALERT PR ledger: the seed the site asked for did not go through ({got}): owed', flush=True)
-        return got
+        if got in PUBLISH_FAILED and (self.owed == why or not self.owed and not self.vouches(self.sent_view)):
+            self.owed = self.owed or why
+            print(f'ALERT PR ledger: a publication was not acknowledged ({got}) and the site may still read an older '
+                  f'seed: {why} is owed, invalidating now', flush=True)
+            if not self.stopped or self.stopped == 'site-cap':   # refused: owed (exit 7), nothing posted
+                self.invalidate(why)   # acknowledged: the debt is paid (owed None); else owed (exit 7)
+        return got   # the publication's own outcome (the invalidate's is in owed and the log)
 
     def send_once(self, db, full=False, doubt=None):
         """send()'s one attempt."""
@@ -1803,7 +1866,7 @@ class Sender:
             # no catch-up after it: nothing is bound or retired before the bootstrap catch-up, bind_main) needs no
             # probe: it posts its own invalidate (r14: every doubt does; invalidate() probes only when this sender has
             # seen no epoch yet), owed (exit 7) when not acknowledged
-            first = store_view(db)
+            first = self.sent_view = store_view(db)
             early = unpublishable(first)
             if early in BOOTSTRAP:
                 return self.invalidate(early, view=first)
@@ -1915,6 +1978,10 @@ class Sender:
         if state['result'] != 'put':
             return state['result']
         self.full_sent, self.owed, self.mine, self.own, self.quiet = True, None, state['mine'], store_gen, None
+        self.vouched = 'put'
+        if state['seed'] and self.reseed_owed:   # r18d: only an acknowledged seed pays a failed reseed
+            self.reseed_owed = False
+            print('PR ledger: the seed the site asked for is acknowledged: the reseed debt is paid', flush=True)
         self.dirty -= state['dirty']
         lag = (self.clock() - claim).total_seconds()
         print(f'PR ledger: put {len(state["rows"])} rows ({"seed" if state["seed"] else "delta"}) in '
@@ -2118,6 +2185,10 @@ def unacked(sender):
         print(f'ALERT PR ledger: the invalidate ({sender.owed}) was not acknowledged: the site may read the last seed '
               'until it ages out', flush=True)
         return ['unacked']
+    if sender and sender.reseed_owed:   # r18d: a failed reseed is paid only by an acknowledged seed
+        print('ALERT PR ledger: the seed the site asked for (409 seed_required) was never acknowledged: the site reads '
+              'unknown', flush=True)
+        return ['unacked']
     return []
 
 
@@ -2240,7 +2311,7 @@ def run_cycles(root, repo, main, read, db, sender, clock, monotonic, sleep, budg
                                 sleep(rest)
                                 now = now + timedelta(seconds=rest)
                             # r18 (review P2): the slot is claimed atomically; another runner holding it: no page
-                            if db(page_sql(now)).strip() != 't':
+                            if db(page_sql()).strip() != 't':
                                 answers.append('page-slot-taken')
                                 next_page = monotonic() + PAGE_EVERY
                             else:
