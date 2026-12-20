@@ -110,6 +110,12 @@ reseed (after 409 seed_required) is owed (exit 7); an urgent exchange counted pa
 GitHub reservations; the sweep page slot (pace_page_at) is claimed atomically (one runner a slot); no GitHub request
 starts at or after the run's deadline (Deadline: the listing stops, the cut step invalidates, no exit 3; the last
 cycle's put or invalidate still goes out).
+r18b (receiver claude/c12-epoch-r2): the receiver moves every epoch to max(epoch + 1, now_ms) (docs item 25), applies
+a valid invalidate and answers a probe while its shadow is off (200, 9 keys), so the off-mode shutdown is green with
+shadow off once that receiver is deployed; a chunk or a malformed body is still 404 there, never an acknowledgement.
+The sender only ever compares epochs (greater than any seen; no +1, no width). An answer whose epoch is BELOW one
+this run has seen (a site restored from a backup) is no answer (busy): 'epoch-rewound' is owed (exit 7) until a
+fresh invalidate is acknowledged with an epoch above every one seen.
 
 Record (039 tables, no git, no blob content). Per PR: number, createdAt, head, base, draft and its changed paths of
 the proofs|statements|reductions shape (every change type), from the GraphQL API alone; for a merged PR also the
@@ -1460,6 +1466,7 @@ class Sender:
                 self.reserve(urgent=urgent)
             try:
                 got = post(body)
+                self.check_epoch(got)   # r18b: an epoch below one already seen (a restored site) is no answer
             except SiteCapped:
                 raise
             except SiteBusy:
@@ -1515,7 +1522,21 @@ class Sender:
         next put a seed."""
         self.own = after if before is not None and after is not None and before == self.own else None
 
+    def check_epoch(self, got):
+        """r18b: the site's epoch only rises (receiver item 25: every move is max(epoch + 1, now_ms)), so an answer
+        whose epoch is below the greatest this sender has seen comes from a site restored from a backup (or a stale
+        replica): nothing it says counts (no put on it, no acknowledgement), and the site must be invalidated afresh
+        (docs section 10, item 20). The doubt 'epoch-rewound' is owed (exit 7 unless a later invalidate is
+        acknowledged with an epoch above every one seen), and this answer is busy (the urgent back-off applies)."""
+        epoch = got.get('epoch') if isinstance(got, dict) else None
+        if type(epoch) is int and self.epoch_seen is not None and epoch < self.epoch_seen:
+            self.owed = self.owed or 'epoch-rewound'
+            print(f'ALERT PR ledger: the site answered epoch {epoch}, below {self.epoch_seen} already seen (restored '
+                  'from a backup?): not an answer; owed until a fresh invalidate is acknowledged', flush=True)
+            raise SiteBusy(f'epoch went back ({epoch} < {self.epoch_seen})')
+
     def absorb(self, got):
+        self.check_epoch(got)   # (also checked in post(); a post replaced in a test still gets it)
         self.site = answer_state(got)
         if self.epoch_seen is None or self.site['epoch'] > self.epoch_seen:
             self.epoch_seen = self.site['epoch']
