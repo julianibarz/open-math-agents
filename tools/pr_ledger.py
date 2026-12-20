@@ -1610,6 +1610,9 @@ class Sender:
         self.site = answer_state(got)
         if self.epoch_seen is None or self.site['epoch'] > self.epoch_seen:
             self.epoch_seen = self.site['epoch']
+            # r18e: every new site epoch is logged, so a D1 restore can be checked against the highest epoch any
+            # run saw (docs/pr-ledger-put.md section 8)
+            print(f'PR ledger: site epoch {self.epoch_seen}', flush=True)
         return self.site
 
     def probe(self):
@@ -1725,8 +1728,8 @@ class Sender:
             self.quiet = dict(why=why, epoch=self.site['epoch'], gen=self.site['gen'], done_gen=self.site['done_gen'],
                               store_gen=(view or {}).get('store_gen'), phase=(view or {}).get('phase'))
         # r12 (P1-7): said only once the site acknowledged it
-        print(f'ALERT PR ledger: {why}: the site is invalidated (reads unknown until the next complete seed)',
-              flush=True)
+        print(f'ALERT PR ledger: {why}: the site is invalidated at epoch {self.site["epoch"]} (reads unknown until '
+              'the next complete seed)', flush=True)
         return why
 
     def shutdown(self, why):
@@ -1985,7 +1988,7 @@ class Sender:
         self.dirty -= state['dirty']
         lag = (self.clock() - claim).total_seconds()
         print(f'PR ledger: put {len(state["rows"])} rows ({"seed" if state["seed"] else "delta"}) in '
-              f'{len(state["parts"])} request(s), through {iso_ms(claim)}'
+              f'{len(state["parts"])} request(s), through {iso_ms(claim)}, epoch {self.site["epoch"]}'
               f'{" (ALERT: older than 60 min, the site reads unknown)" if lag > MAX_LAG else ""}', flush=True)
         return 'put'
 

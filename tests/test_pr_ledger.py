@@ -2052,6 +2052,9 @@ class R11ReviewTest(unittest.TestCase):
         with redirect_stdout(out):
             self.assertEqual(self.sender().send(None, doubt='step-failed'), 'step-failed')
         self.assertIn('the site is invalidated', out.getvalue())
+        # r18e: the acknowledged epoch is printed (the D1 restore check, docs section 8)
+        self.assertRegex(out.getvalue(), r'invalidated at epoch \d+')
+        self.assertRegex(out.getvalue(), r'PR ledger: site epoch \d+')
 
     def test_p1_8_the_shutdown_voids_a_first_seed_half_done(self):
         # a first seed's part 0 of 2 has landed (the site is unseeded, a generation in flight); its final chunk is

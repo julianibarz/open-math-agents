@@ -520,6 +520,11 @@ items 20 and 25; with `claude/c12-epoch-r2` the off-mode shutdown does it, shado
 **before anything reads the ledger** (no shadow or credit read, no accept); only then switch shadow, then credit, then
 `.github/pr-ingest` back on. A sender that meets a restored site mid-run (an epoch below one it has seen) treats it
 as unacknowledged (`epoch-rewound`, owed, exit 7) and does not put on it.
+r18e (Codex, r18b review P1 1): `max(epoch + 1, now_ms)` beats the restored epoch, but not an epoch issued after the
+backup if the Worker clock is at or behind it. So after the fresh invalidate, compare its epoch (the off-mode
+shutdown prints `site epoch N` and `invalidated at epoch N`) with the highest `site epoch` line in every
+pr-ingest.yml run log since the backup was taken: it must be above all of them; if not, wait until the clock passes
+that epoch and invalidate again, before any read. Every put and invalidate line prints its epoch from r18e on.
 
 **Re-anchor after a main rewind.** When the site's usable main stops containing the last main the sender verified
 (`pr_ingest_ledger.verified_main`), the sender invalidates the site (`main-not-descendant`); r15: and the run stops
