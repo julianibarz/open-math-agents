@@ -90,6 +90,8 @@ AMBIENT = "gh-login"
 MAX_FILES, MAX_FILE, MAX_TOTAL = 10, 200_000, 1_000_000
 PER_PROBLEM = 8      # pull requests of one problem examined per pass (spam cannot use up the call budget)
 RESERVE = 25         # API calls kept for recording what was merged
+WRITE_RESERVE = 150  # API calls the read phase leaves for the decisions' writes (a hold is 2): without it a pass spent
+                     # its whole budget reading (~12 calls per pull request) and then wrote nothing, pass after pass
 BOT = "github-actions[bot]"
 
 
@@ -679,6 +681,7 @@ def run_pass(gh, mode, limit, root, out, retrigger_token=None, retrigger_max=20,
     status = 0
     writes = mode in ("apply", "retrigger")
     low = lambda: getattr(gh, "left", 10 ** 9) < RESERVE  # noqa: E731
+    read_low = lambda: getattr(gh, "left", 10 ** 9) < RESERVE + WRITE_RESERVE  # noqa: E731
     data, sha = gh.results()
     results = data.get("results", [])
 
@@ -718,12 +721,17 @@ def run_pass(gh, mode, limit, root, out, retrigger_token=None, retrigger_max=20,
             c["run"] = run = next((r for r in runs.get(p["head"], []) if r.get("display_title") == f"physics-check #{n}"), None)
             if not (run and run.get("conclusion") == "success" and problem and problem.get("verify") in CHECKED and not p.get("draft")):
                 continue
+            if HOLD in p["labels"] and problem.get("verify") not in AUTOMATIC:
+                # already held for a reviewer, and its contract is never merged here: reading it again cannot change
+                # anything (a held pull request is not commented or labelled twice), it would only use the budget
+                c["skip"] = "held (label physics-hold): a maintainer or reviewer agent decides"
+                continue
             seen[pid] = seen.get(pid, 0) + 1
             if seen[pid] > per_problem:
                 c["skip"] = f"more than {per_problem} pull requests of {pid} this pass: examined at a later run"
                 continue
-            if low():
-                c["skip"] = "API call budget kept for recording: examined at the next run"
+            if read_low():
+                c["skip"] = "API call budget kept for this pass's holds and merges: examined at the next run"
                 continue
             c["files"], c["texts"], c["err"] = read_pr_files(gh, p["head"])
             if c["texts"] and not c["err"]:

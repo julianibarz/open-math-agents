@@ -465,6 +465,57 @@ with tempfile.TemporaryDirectory() as root:
     ok(merges(g) == [] and closed(g) == [] and g.data["results"] == [], "certified: nothing merged, closed or recorded automatically")
     ok(any(l.startswith("#31 ") and "lo < hi" in l for l in out) and any(l.startswith("#32 ") and ": hold:" in l for l in out),
        "certified: the fake point bound and the valid bound are both held for a person")
+
+    # (3b) budget: many passing certified contributions. A pass used to spend its whole call budget reading them and
+    # then write nothing (every hold became "wait: budget"), pass after pass. Reads now leave WRITE_RESERVE for the
+    # writes, and an already-held pull request is not read again, so each pass holds some and the next goes further.
+    class Budgeted(FakeGH):
+        def __init__(self, *a, left=400, **kw):
+            super().__init__(*a, **kw)
+            self.left = left
+
+        def _spend(self, k=1):
+            if self.left <= 0:
+                raise pm.Budget()
+            self.left -= k
+
+        def changed_files(self, head):
+            self._spend(2)  # compare + head commit
+            return super().changed_files(head)
+
+        def tree_at(self, head, folder):
+            self._spend(5)  # the trees of evidence/physics/<id>/<author>-<n>
+            return super().tree_at(head, folder)
+
+        def blob(self, sha):
+            self._spend()
+            return super().blob(sha)
+
+        def artifact(self, run_id):
+            self._spend(2)
+            return super().artifact(run_id)
+
+        def write(self, method, path, data=None, token=None):
+            self._spend()
+            super().write(method, path, data, token)
+
+    many = [contribution(100 + i, f"user{i}", h(100 + i), RUNPY.replace("1, 6", f"1, {7 + i}"), '{"interval": ["0.3", "0.55"]}', OUT,
+                         folder=f"evidence/physics/{PID}/user{i}-1") for i in range(60)]
+    prs = [pr(c["n"], c["author"], c["head"]) for c in many]
+    held_before = set()
+    for rnd in range(6):
+        g = Budgeted([dict(q, labels=q["labels"] + ([pm.HOLD] if q["number"] in held_before else [])) for q in prs],
+                     {c["head"]: [c["run"]] for c in many}, {c["n"]: c for c in many}, {"results": []}, left=400)
+        pm.run_pass(g, "apply", 10, root, [], problems=cload, checks_var="1", per_problem=10 ** 6)
+        new = {int(w[1].split("/")[-2]) for w in g.writes if w[0] == "POST" and w[1].endswith("/labels") and w[2] == {"labels": [pm.HOLD]}}
+        ok(not (new & held_before), f"budget round {rnd}: a held pull request is not held twice")
+        ok(not any(r[1] == c["head"] for r in g.reads for c in many if c["n"] in held_before),
+           f"budget round {rnd}: held pull requests are not read again")
+        held_before |= new
+        if len(held_before) == len(many):
+            break
+        ok(new, f"budget round {rnd}: the pass holds something although its reads alone would use the whole budget")
+    ok(len(held_before) == len(many), "budget: every passing contribution is held within a few passes")
     json.dump(REPRO, open(os.path.join(root, PID + ".json"), "w"))
 
     # (4) pinned reads: a symlink, an oversized file, a tree that differs from the compare
