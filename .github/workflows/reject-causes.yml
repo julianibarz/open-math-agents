@@ -2,14 +2,15 @@ name: reject-causes
 # Daily count of the site queue's decisions by cause (duplicate / bad statement / ordering / real failure / other) and
 # the candidate bad statements (flag only), tools/reject_causes.py. READ ONLY: SELECT statements on D1 oma-submissions
 # through the D1 HTTP API, nothing written anywhere but this job's summary and artifact. Secret: CLOUDFLARE_API_TOKEN
-# (as credit-check.yml).
+# (as credit-check.yml; it can write D1: a read-only D1 token in its place would be safer, and the script only ever
+# sends one SELECT statement per call, tools/reject_causes.py _select_only).
 on:
   schedule:
     - cron: "20 0 * * *"
   workflow_dispatch:
     inputs:
       days:
-        description: "days shown (1..60)"
+        description: "days shown (1..30)"
         required: false
         default: "14"
 permissions:
@@ -40,8 +41,8 @@ jobs:
           DAYS: ${{ inputs.days || '14' }}
         run: |
           set -euo pipefail
-          [[ "$DAYS" =~ ^[0-9]{1,2}$ ]] || DAYS=14
-          python3 -I tools/reject_causes.py --days "$DAYS" --json "$RUNNER_TEMP/reject-causes.json"
+          [[ "$DAYS" =~ ^[0-9]{1,2}$ ]] && (( 10#$DAYS >= 1 && 10#$DAYS <= 30 )) || DAYS=14
+          python3 -I -B tools/reject_causes.py --days "$DAYS" --json "$RUNNER_TEMP/reject-causes.json"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
