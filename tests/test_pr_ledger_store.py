@@ -1664,5 +1664,23 @@ class LedgerStoreTest(unittest.TestCase):
         self.assertIsNone(ledger.main_tip(store, 'c' * 40, lambda a, d: True))
         self.assertEqual(store('SELECT main_tip FROM merger_handoff.pr_ingest_ledger;'), 'c' * 40)
 
+    def test_r17_the_off_mode_shutdown_is_reserved_and_the_urgent_cap_is_finite_on_the_real_store(self):
+        # r16 review (P2): shutdown_off's probe and invalidate are reserved in 040's hourly site count (the workflow's
+        # shutdown step now has the store), and an invalidate is counted past HOURLY_SITE only up to URGENT_SITE_CAP:
+        # past it, refused (no request) and owed
+        sender = ledger.Sender(self.site, clock=ledger.utc_now)
+        self.assertTrue(ledger.shutdown_off(store, sender))
+        self.assertEqual(store('SELECT pace_site FROM merger_handoff.pr_ingest_ledger;').strip(), '2')
+        store('UPDATE merger_handoff.pr_ingest_ledger SET pace_site = %d;' % ledger.HOURLY_SITE)
+        ledger.Pace(store).site(urgent=True)                               # past the puts' cap: counted
+        store('UPDATE merger_handoff.pr_ingest_ledger SET pace_site = %d;' % ledger.URGENT_SITE_CAP)
+        posts = len(self.site.posts)
+        sender = ledger.Sender(self.site, clock=ledger.utc_now)
+        self.assertFalse(ledger.shutdown_off(store, sender))                # refused: owed (exit 7)
+        self.assertEqual(len(self.site.posts), posts)
+        self.assertEqual(sender.owed, 'ledger-off')
+        self.assertEqual(store('SELECT pace_site FROM merger_handoff.pr_ingest_ledger;').strip(),
+                         str(ledger.URGENT_SITE_CAP))
+
 if __name__ == '__main__':
     unittest.main()

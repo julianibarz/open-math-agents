@@ -88,6 +88,13 @@ GitHub read after it, the invalidate owed, exit 7. A 409 seed_required reseeds i
 (pr_ingest_ledger.rewind_hold, 040 revision 10): set when this run's main has diverged from the main tip (a rewind;
 a checkout merely behind the tip stops only its own run), kept by 040's reset and cleared only by the import of docs
 section 8: while it is set every run invalidates and exits 6 before anything is read.
+r17 (r16 review): a 404 means "the site takes no puts" ONLY when its body is strict JSON exactly
+{"error": "accept_shadow_disabled"} (SITE_OFF_404); any other 404 (a wrong route, a proxy, a deploy gap) is no
+answer (busy): the invalidate stays owed (exit 7), the off-mode shutdown included. An invalidate (and its probe)
+backs off after an unanswered one (URGENT_BACKOFF, 30 s doubling to 15 min; the debt stays owed, the run ends at its
+deadline) and is reserved against a finite URGENT_SITE_CAP (2 x HOURLY_SITE; refused past it: owed). The off mode's
+shutdown runs with the writer store (pr-ingest.yml), so it is reserved like every other exchange. A GitHub back-off
+that would start the next request after the run's deadline stops the run instead (Throttled, exit 3).
 
 Record (039 tables, no git, no blob content). Per PR: number, createdAt, head, base, draft and its changed paths of
 the proofs|statements|reductions shape (every change type), from the GraphQL API alone; for a merged PR also the
@@ -146,6 +153,7 @@ import urllib.request
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pr_ingest as ingest   # noqa: E402
 from writer_admission import OID, PATH, literal, persistent, release, store   # noqa: E402
+from review_patch import bounded_json   # noqa: E402  (strict JSON: no duplicate keys, bounded size)
 
 LIST_QUERY = '''query($owner:String!,$name:String!,$cursor:String,$n:Int!,$field:IssueOrderField!,$dir:OrderDirection!) {
   rateLimit { remaining resetAt cost }
@@ -221,8 +229,13 @@ GITHUB_BURST = 3        # at most 3600 / 5 + 3 = 723 requests an hour, whatever 
 GITHUB_BACKOFF = 300    # the spacing doubles after each failed GitHub read (a 429, a timeout), up to this; halves back
 SITE_BACKOFF = (30, 900)   # seconds a non-urgent site exchange waits after a busy one (429, 5xx, no answer): doubles
                            # up to the second; an invalidate (and its probe) never waits
-URGENT_SITE_CAP = 10 ** 9  # an invalidate (and its probe) is reserved against this, not HOURLY_SITE: always counted,
-                           # never refused (safety first: the site must be able to read unknown)
+URGENT_SITE_CAP = 2 * HOURLY_SITE   # an invalidate (and its probe) is reserved against this, not HOURLY_SITE: counted,
+                           # past the puts' cap (safety first: the site must be able to read unknown); r17 (review
+                           # P2): a ceiling all the same (r16: 10**9): refused past it, owed (exit 7)
+URGENT_BACKOFF = (30, 900)   # r17 (review P2): seconds an invalidate (or its probe) waits after an UNANSWERED one
+                             # (429, 5xx, no answer, a 404 that is not the shadow-off answer): doubles up to the
+                             # second, the debt owed meanwhile; the first one after a busy chunk never waits
+SITE_OFF_404 = {'error': 'accept_shadow_disabled'}   # r17 (review P1): the ONLY 404 that means "the site takes no puts"
 EXIT = {'throttled': 3, 'budget': 4, 'read-errors': 5, 'no-040': 6,   # pr-ingest.yml waits before the next run
         'main-rewound': 6,   # r15: a main that does not descend from the last one verified (docs section 8)
         'rewind-hold': 6,    # r16: the rewind's holds are not imported yet (pr_ingest_ledger.rewind_hold, section 8)
@@ -362,7 +375,8 @@ class Pace:
     by every runner, kept across crashes and restarts), and refused once the hour's cap is reached. A refused GitHub
     request stops the listing (OverBudget, exit 4; reset_at: the next hour, the workflow's wait); a refused site
     exchange stops the run's puts (SiteCapped). r15 review (P2, a): an invalidate (and the probe it needs) is
-    safety-critical: it is reserved too (counted, so later puts see it), against URGENT_SITE_CAP, never refused, and
+    safety-critical: it is reserved too (counted, so later puts see it), against URGENT_SITE_CAP (r17: finite, 2 x
+    HOURLY_SITE; refused past it: SiteCapped, owed), and
     a store that cannot be read does not stop it. Nothing waits on the pace: it is a hard ceiling, never a target (the
     cadence is SWEEP_EVERY / CATCHUP_EVERY / PAGE_EVERY / GITHUB_EVERY)."""
     def __init__(self, db, budget=None, github_cap=HOURLY_GITHUB, site_cap=HOURLY_SITE):
@@ -386,7 +400,7 @@ class Pace:
 
     def site(self, urgent=False):
         """Reserve one site exchange. urgent (an invalidate, or the probe it needs): counted past the cap (r15 review
-        P2: fail safe, never refused), and a store that cannot be read does not stop it (the store failing is itself a
+        P2: fail safe; r17: up to URGENT_SITE_CAP), and a store that cannot be read does not stop it (the store failing is itself a
         reason to invalidate)."""
         try:
             reserved = self.reserve(site=1, site_cap=URGENT_SITE_CAP if urgent else None)
@@ -405,17 +419,23 @@ class Spacing:
     refilled one per `every` seconds; a request that comes early sleeps the remainder. However fast or slow the
     answers (a 10 s response does not make the next one come sooner, nor a fast one later), at most 3600 / every +
     burst requests start in any hour. Each failed read (a 429, a timeout, an error) doubles `every` (up to
-    GITHUB_BACKOFF) and holds the next start that long; each success halves it back towards GITHUB_EVERY."""
-    def __init__(self, monotonic, sleep, every=GITHUB_EVERY, burst=GITHUB_BURST):
+    GITHUB_BACKOFF) and holds the next start that long; each success halves it back towards GITHUB_EVERY.
+    r17 (review P2): end (monotonic, the run's deadline): a backed-off start (the spacing above `every`) that would come
+    after it raises Throttled at once, no sleep and no request (r16 slept up to GITHUB_BACKOFF past the deadline, into
+    the job's timeout); the run stops as on a 429 (exit 3, the site invalidated)."""
+    def __init__(self, monotonic, sleep, every=GITHUB_EVERY, burst=GITHUB_BURST, end=None):
         self.monotonic, self.sleep, self.base, self.every, self.burst = monotonic, sleep, every, every, burst
         self.due = None     # the bucket's theoretical start time of the next request (GCRA)
         self.hold = None    # after a failure: no start before this
+        self.end = end      # r17: the run's deadline (monotonic); None: unbounded
 
     def wait(self):
         now = self.monotonic()
         if self.due is None:
             self.due = now
         start = max(self.due - (self.burst - 1) * self.every, self.hold or now)
+        if start > now and self.end is not None and start > self.end and self.every > self.base:
+            raise ingest.Throttled(f'GitHub back-off ({self.every:.0f} s) outlasts the run: no more requests')
         if start > now:
             self.sleep(start - now)
             now = start
@@ -1280,7 +1300,11 @@ def site_post(body, site=None, token=oidc_token):
             got = json.load(answer)
     except urllib.error.HTTPError as error:
         if error.code == 404:
-            raise SiteOff('the site takes no ledger puts now (404)') from None
+            # r17 (review P1): only the receiver's own answer (body exactly SITE_OFF_404, strict JSON) means the site
+            # takes no puts; any other 404 (a wrong route, a proxy, a deploy gap) is no answer: busy, the debt owed
+            if site_off_body(error):
+                raise SiteOff('the site takes no ledger puts now (404 accept_shadow_disabled)') from None
+            raise SiteBusy('HTTP 404 (not the receiver\'s accept_shadow_disabled answer)') from None
         if error.code == 409:
             try:
                 code = json.load(error).get('error')
@@ -1295,6 +1319,16 @@ def site_post(body, site=None, token=oidc_token):
     if not isinstance(got, dict) or got.get('ok') is not True:
         raise SiteBusy('unexpected answer')
     return got
+
+
+def site_off_body(error):
+    """r17 (review P1): True only when an HTTP error's body is strict JSON (review_patch.bounded_json: no duplicate
+    key, at most 1 MiB) equal to SITE_OFF_404, nothing more; anything else (no body, another key, a proxy's page) is
+    False: fail toward owed."""
+    try:
+        return bounded_json(error) == SITE_OFF_404
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False
 
 
 ANSWER = ('ok', 'contract', 'applied', 'throughAt', 'seeded', 'gen', 'doneGen', 'mainSha', 'epoch')
@@ -1357,12 +1391,16 @@ class Sender:
         self.monotonic = monotonic
         self.urgent = False        # an invalidate (and the probe it needs) is in progress: see Pace.site
         self.backoff, self.backoff_until = 0.0, None   # the busy back-off (seconds, monotonic end)
+        self.urgent_backoff, self.urgent_until = 0.0, None   # r17: the invalidates' own back-off (URGENT_BACKOFF)
 
         def reserved(body):
             urgent = self.urgent
-            if (not urgent and self.backoff_until is not None and self.monotonic is not None
-                    and self.monotonic() < self.backoff_until):
-                raise SiteBackoff(f'the site was busy: no put for {self.backoff:.0f} s')
+            # r17 (review P2): an invalidate (and its probe) waits out its OWN back-off, set only by an unanswered
+            # invalidate or probe: under a persistent 5xx / 429 they back off too (r16: every cycle, 15-30 s apart,
+            # for the whole run), and the debt stays owed (exit 7); a busy chunk never delays one
+            until, wait = (self.urgent_until, self.urgent_backoff) if urgent else (self.backoff_until, self.backoff)
+            if until is not None and self.monotonic is not None and self.monotonic() < until:
+                raise SiteBackoff(f'the site was busy: no {"invalidate" if urgent else "put"} for {wait:.0f} s')
             if self.reserve is not None:
                 self.reserve(urgent=urgent)
             try:
@@ -1371,9 +1409,15 @@ class Sender:
                 raise
             except SiteBusy:
                 self.backoff = min(SITE_BACKOFF[1], max(SITE_BACKOFF[0], self.backoff * 2))
+                if urgent:
+                    self.urgent_backoff = min(URGENT_BACKOFF[1], max(URGENT_BACKOFF[0], self.urgent_backoff * 2))
                 if self.monotonic is not None:
                     self.backoff_until = self.monotonic() + self.backoff
+                    if urgent:
+                        self.urgent_until = self.monotonic() + self.urgent_backoff
                 raise
+            if urgent:   # an answered invalidate or probe ends the invalidates' back-off
+                self.urgent_backoff, self.urgent_until = 0.0, None
             if 'probe' not in body:   # a probe answered says nothing of the put after it: only a chunk (or an
                 self.backoff, self.backoff_until = 0.0, None   # invalidate) that went through ends the back-off
             return got
@@ -1525,7 +1569,8 @@ class Sender:
             self.urgent = False
         if failed == 'site-off':   # r15 (P2): a 404 is no failure: the site takes no puts and reads unknown
             self.owed = None
-            print(f'PR ledger: {why}: the site takes no ledger puts (404): nothing to invalidate', flush=True)
+            print(f'PR ledger: {why}: the site takes no ledger puts (404 accept_shadow_disabled): nothing to '
+                  'invalidate', flush=True)
             return failed
         if failed:
             self.owed = why
@@ -1542,7 +1587,8 @@ class Sender:
 
     def shutdown(self, why):
         """r11 (P1-E): before the ledger stops (a mode other than shadow, the step before a 040 reset): True once the
-        site reads unknown, acknowledged, or takes no puts (404). r12 (P1-8): always an invalidate (an epoch bump the
+        site reads unknown, acknowledged, or takes no puts (r17: a 404 with the receiver's exact accept_shadow_disabled
+        body, SITE_OFF_404; any other 404 is unanswered: False, exit 7). r12 (P1-8): always an invalidate (an epoch bump the
         site acknowledged), never a probe alone: an unseeded site may still have a seed in flight (a generation part
         way, or a chunk still on the wire) whose final chunk would make it readable; the new epoch refuses it.
         r13/r14 (P1-3): never an earlier acknowledgement either; invalidate() always posts. A fresh sender (the
@@ -1757,7 +1803,8 @@ def run(root, repo, minutes, main, read=github, db=store, sender=None, clock=utc
     sleep = paused_sleep(sleep)   # sweep speed: no psql session is held open through a wait
     pager, light, answers = Pager(sleep=sleep), Pager(LIGHT_START, sleep, LIGHT_MIN, LIGHT_MAX), []
     end = monotonic() + minutes * 60
-    read = spaced(read, Spacing(monotonic, sleep))   # r15 review (P2, c): every GitHub request start, by wall clock
+    # r15 review (P2, c): every GitHub request start, by wall clock; r17: no back-off sleep past the run's end
+    read = spaced(read, Spacing(monotonic, sleep, end=end))
     if sender and sender.monotonic is None:
         sender.monotonic = monotonic
     if sender and sender.contains is None:   # r10: the sender's ancestry reads share this run's budget and pauses
@@ -2073,7 +2120,8 @@ def run_cycles(root, repo, main, read, db, sender, clock, monotonic, sleep, budg
 
 def shutdown_off(db=store, sender=None):
     """The workflow's off mode (r11, P1-E): the site invalidated, acknowledged. r15 review (P2, a): its probe and
-    invalidate are reserved in the store's hourly site count too (urgent: never refused; a store without 040 or
+    invalidate are reserved in the store's hourly site count too (urgent: up to URGENT_SITE_CAP, r17; pr-ingest.yml
+    r17 gives this step the writer store, r16's had none and so never reserved; a store without 040 or
     unreadable does not stop them)."""
     sender = sender or Sender()
     if sender.reserve is None:

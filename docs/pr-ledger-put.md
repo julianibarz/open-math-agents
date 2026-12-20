@@ -1,4 +1,4 @@
-# pr_ledger_put: the PR ledger's probe, invalidate and put contract (contract 12; sender r16)
+# pr_ledger_put: the PR ledger's probe, invalidate and put contract (contract 12; sender r17)
 
 The sender is `tools/pr_ledger.py` (workflow `.github/workflows/pr-ingest.yml`). The site's receiver is the queue
 Worker's `pr_ledger_put` action and its accept-time reader. `tests/test_pr_ledger.py` `FakeSite` implements the
@@ -38,6 +38,13 @@ keeps the run from reading anything more (exit 7); a 409 `seed_required` is answ
 import of section 8 is a precondition the sender checks (`pr_ingest_ledger.rewind_hold`, 040 revision 10). The
 rollout below is corrected (step 1 is required; contract 12's migration invalidates nothing; the rollout ends on a
 readable c12 seed), and section 10 item 25 is new (the receiver's invalidate epoch, and a restore).
+
+The sender side of r17 (no change on the wire; the r16 review): **a 404 means "the site takes no puts" only when
+its body is strict JSON exactly `{"error":"accept_shadow_disabled"}`** (the receiver's answer when shadow is off;
+section 5). Any other 404 (a wrong route, a proxy, a deploy gap) is no answer: the invalidate stays owed and the run
+exits 7, the off-mode shutdown included. Invalidates (and their probes) back off after an unanswered one
+(`URGENT_BACKOFF`) and are capped (`URGENT_SITE_CAP`), the debt kept owed; the off-mode shutdown is reserved like any
+other exchange; no GitHub back-off sleeps past the run's deadline (section 9).
 
 **Contract 11 vs 10 (r12).** Three changes, all checked by the receiver (section 10 lists them):
 - **Every chunk carries `from_at`** (section 2.3): the coverage start of a seed, on its final chunk; `null` on every
@@ -90,7 +97,8 @@ sender both move to contract 12 together, with the ledger stopped in between. Do
 
 1. **Stop the ledger (REQUIRED before step 2).** Switch `.github/pr-ingest` to `off` on main, and wait until no
    pr-ingest.yml run is in flight and the workflow's own off-mode run has ended **green** (its shutdown got an
-   acknowledged invalidate from the current receiver, or a 404; exit 7 means it did not, and the old seed may stay
+   acknowledged invalidate from the current receiver, or (r17) a 404 whose body is exactly
+   `{"error":"accept_shadow_disabled"}`; any other 404 is exit 7; exit 7 means it did not, and the old seed may stay
    readable until it ages out, 60 min: then do not go on). Cancel nothing by hand while a run is putting. Step 2 must
    not start before this step's green off-mode run: the c12 Worker's deploy invalidates nothing itself (below).
 2. **Deploy the contract-12 Worker** (section 10, items 13-17; r15: and items 19-24; r16: and item 25), then
@@ -167,7 +175,8 @@ trusts an earlier acknowledgement only while its latest answer still shows `seed
 or invalidate by another sender clears it; a doubt then probes before deciding). A run that ends owing an
 acknowledged invalidate exits 7. When `.github/pr-ingest` is anything but `shadow` (a stop, and the step before a
 040 reset) the workflow runs the sender's shutdown: a probe, then (if the site is still seeded) an invalidate with
-reason `ledger-off`; the job fails unless the site acknowledged it (or answered 404).
+reason `ledger-off`; the job fails unless the site acknowledged it (or answered 404; r17: only the receiver's
+`{"error":"accept_shadow_disabled"}` 404, section 5).
 
 Sender r12: the shutdown **always** invalidates after its probe (an unseeded site may still have a seed in flight,
 part way or on the wire, whose final chunk would make it readable; the new epoch makes it a 409). A doubt that comes
@@ -216,6 +225,16 @@ it, the invalidate stays owed, exit 7 (r15 read GitHub for the rest of the run).
 unseeded at the epoch the put read: it reads unknown) is answered at once by a fresh probe and a seed of the store as
 it is then (r15 waited for a later cycle; a run that ended there exited 0 with the site unseeded). New reason:
 `rewind-hold` (section 8).
+
+Sender r17 (r16 review): the "404 is no failure" rule of r15 applies **only** to the receiver's own answer, a 404
+whose body is strict JSON exactly `{"error":"accept_shadow_disabled"}` (no other key, no duplicate key). Any other
+404 (no body, an HTML page, another error code, extra keys) is no answer (`busy`): the invalidate stays owed, the
+gate stays held (nothing read), and the run exits 7; the off-mode shutdown reports green (exit 0) only on an
+acknowledged invalidate or that exact 404. An unanswered invalidate or probe (429, 5xx, no answer, any other 404)
+starts the invalidates' own back-off, `URGENT_BACKOFF`: no invalidate or probe for 30 s, doubling to 15 min, ended by
+the next answer; the debt stays owed meanwhile (`busy`), and the run still ends at its deadline (exit 7). A busy
+chunk does not delay an invalidate (the puts' back-off is separate). Invalidates are reserved against
+`URGENT_SITE_CAP` = 2 x 3,000 site exchanges an hour (r16: 10^9): past it one is refused, owed (exit 7).
 
 ### 2.3 Chunk
 
@@ -318,6 +337,14 @@ chunk (the previous `doneGen` before it) and `seeded` after the final chunk; oth
 large), 429/5xx (transient). The sender: 400/401/403/413 stop its puts for the run (ALERT); 409 re-probes and
 seeds; 429/5xx/no answer re-probe and seed next cycle (a chunk may have landed unanswered; the next doubt
 invalidates again).
+
+**404 (r17).** The receiver answers a `pr_ledger_put` while shadow is off with 404 and the body
+`{"error":"accept_shadow_disabled"}`. Only that answer means "off" to the sender: the body must parse as strict JSON
+(no duplicate key) and equal that object exactly (whitespace aside). Then it is no failure: nothing is owed (the site
+takes no puts and reads unknown), recording goes on, and the off-mode shutdown is green. **Any other 404** (no body,
+another body, extra keys: a wrong route, a proxy, a deploy gap) is treated like a 5xx: no answer, the invalidate stays
+owed, the gate holds, and the run (or the off-mode shutdown) exits 7. A receiver that changes this body must change
+the sender first.
 
 ## 6. How the site reads the ledger (accept transaction, after signature verification)
 
@@ -574,12 +601,16 @@ Until step 4 completes the site reads UNKNOWN, which is the safe answer.
   `pace_site`: one atomic UPDATE shared by every runner, kept across crashes); past 1,500 GitHub requests or 3,000
   site exchanges in the hour the reservation is refused: no more GitHub requests (exit 4, retried the next hour) or
   no more puts. An invalidate (and the probe it needs) is safety-critical: it is reserved too (also on the no-040 path
-  and in the off mode's shutdown) but counted past the cap, never refused, and a store that cannot be read does not
-  stop it (fail safe). The reservation takes the ledger row's lock before it reads the hour, and its hour never moves
+  and in the off mode's shutdown: r17, the workflow's shutdown step has the writer store; r16's had none, so it was
+  never reserved) and counted past the cap, up to `URGENT_SITE_CAP` (r17: 2 x 3,000 an hour, r16: 10^9; past it,
+  refused and owed, exit 7), and a store that cannot be read does not stop it (fail safe). r17: after an unanswered
+  invalidate or probe the next one waits `URGENT_BACKOFF` (30 s doubling to 15 min, the debt owed meanwhile), and a
+  GitHub back-off that would start the next request after the run's deadline stops the run instead (exit 3). The reservation takes the ledger row's lock before it reads the hour, and its hour never moves
   back (the hour returned is the one the request counts in). A cap never delays an invalidate: a cycle whose store
   cannot be published (no complete sweep, or none caught up) first posts its own invalidate, an owed one is retried
-  first, and until the site acknowledges it the cycle reads nothing (it pauses 15-30 s and retries); a 404 to it (the
-  site takes no puts) goes on at once, a refusal stops the listing (owed, exit 7). A complete sweep starts one hour
+  first, and until the site acknowledges it the cycle reads nothing (it pauses 15-30 s and retries); a 404 to it with
+  the receiver's `{"error":"accept_shadow_disabled"}` body (the site takes no puts; r17: any other 404 is no answer)
+  goes on at once, a refusal stops the listing (owed, exit 7). A complete sweep starts one hour
   after the previous one started (`sweep_listed_at`), whatever its length; EVERY sweep page (steady state too) starts
   at least 6 s after the previous one, also across runs (`pace_page_at`); GitHub request starts are paced by the wall
   clock (a bucket of 3, one per 5 s: at most 723 an hour) and back off after a failed read (429, timeout); after a

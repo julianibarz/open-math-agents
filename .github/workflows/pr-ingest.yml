@@ -16,6 +16,8 @@ name: pr-ingest
 # fails otherwise. The site must accept this workflow's OIDC token (pr-ingest.yml@refs/heads/main) for pr_ledger_put
 # only: the Worker change of PR-INGEST-R6.md section 4 (shadow-accept-r2 C3). Until then every put is refused (401,
 # ALERT; r13: exit 7, the job fails). r14: contract 12; roll out by docs/pr-ledger-put.md "Rollout of contract 12". r15: exit 6 also on a rewound main.
+# r17: only the receiver's 404 {"error":"accept_shadow_disabled"} counts as off (any other 404: exit 7); the shutdown
+# step has the writer store (its site exchanges are reserved).
 on:
   schedule:
     - cron: "7,37 * * * *"
@@ -70,14 +72,27 @@ jobs:
           permission-pull-requests: read
       # r11 (P1-E): a stopped ledger leaves the site reading unknown, acknowledged (r12: a probe, then always an
       # invalidate: a seed in flight is voided too); the job fails (exit 7) otherwise, before anyone resets 040
+      # r17 (review P2): with the writer store, so its probe and invalidate are reserved in the hourly site count like
+      # every other site exchange (r16 had no store here: never reserved); a store that cannot be read still does not
+      # stop them (fail safe)
       - name: Shut down (not shadow)
         if: steps.switch.outputs.mode != 'shadow'
         timeout-minutes: 5
         env:
+          OMA_WRITER_PG_URL: ${{ secrets.OMA_WRITER_PG_URL }}
+          OMA_WRITER_PG_CA_PEM: ${{ vars.OMA_WRITER_PG_CA_PEM }}
           OMA_SITE: ${{ vars.OMA_SITE }}
           ROOT: ${{ steps.switch.outputs.root }}
         run: |
           set -euo pipefail
+          command -v psql > /dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client > /dev/null; } || true
+          if [[ -n "$OMA_WRITER_PG_CA_PEM" ]]; then
+            OMA_WRITER_PG_CA_FILE=$(mktemp "$RUNNER_TEMP/oma-writer-ca.XXXXXXXX")
+            trap 'rm -f -- "$OMA_WRITER_PG_CA_FILE"' EXIT
+            printf '%s\n' "$OMA_WRITER_PG_CA_PEM" > "$OMA_WRITER_PG_CA_FILE"
+            export OMA_WRITER_PG_CA_FILE
+          fi
+          unset OMA_WRITER_PG_CA_PEM
           rc=0; python3 -I tools/pr_ledger.py "$ROOT" "$GITHUB_REPOSITORY" || rc=$?
           case $rc in
             0|2) ;;

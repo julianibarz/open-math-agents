@@ -1066,7 +1066,8 @@ class SenderTest(unittest.TestCase):
         self.assertEqual(sent['url'], 'https://site.test/api/queue')
         self.assertEqual(sent['method'], 'POST')
         self.assertEqual(sent['body'], dict(body, action='pr_ledger_put', oidc='jwt'))
-        for code, error in ((404, ledger.SiteOff), (401, ledger.SiteRefused), (400, ledger.SiteRefused),
+        # r17 (review P1): a 404 without the receiver's exact accept_shadow_disabled body is no answer (busy)
+        for code, error in ((404, ledger.SiteBusy), (401, ledger.SiteRefused), (400, ledger.SiteRefused),
                             (409, ledger.SiteConflict), (429, ledger.SiteBusy), (503, ledger.SiteBusy)):
             boom = ledger.urllib.error.HTTPError('u', code, 'x', {}, None)
             with patch.object(ledger.urllib.request, 'urlopen', side_effect=boom), self.assertRaises(error):
@@ -2615,7 +2616,11 @@ class SweepSpeedR14ReviewTest(SweepSpeedBase):
         self.gh.fail = lambda v: calls.append(self.site.read(['proofs/p0.lean']) is not None
                                               and 'seed' not in self.events[mark:])
         answers = self.run_ledger(sender=ledger.Sender(flaky, clock=lambda: T0 + timedelta(minutes=5)))
-        self.assertEqual(answers[:2], ['busy', 'no-complete-sweep'], answers)
+        # r17 (review P2): the retry waits out the invalidates' back-off (URGENT_BACKOFF: 'busy', no request), then
+        # posts before anything else
+        first = next(i for i, a in enumerate(answers) if a != 'busy')
+        self.assertGreaterEqual(first, 1)
+        self.assertEqual(answers[first], 'no-complete-sweep', answers)
         self.assertTrue(calls)
         self.assertFalse(any(calls), 'a GitHub request while the old seed was readable')
         self.assertNotIn('unacked', answers)
@@ -2647,9 +2652,13 @@ class SweepSpeedR14ReviewTest(SweepSpeedBase):
         readable, slept, mark = [], [], len(self.events)
         self.gh.fail = lambda v: readable.append(self.site.read(['proofs/p0.lean']) is not None
                                                  and 'seed' not in self.events[mark:])
-        answers = self.run_ledger(sleep=slept.append,
+        answers = self.run_ledger(sleep=slept.append, minutes=10,
                                   sender=ledger.Sender(flaky, clock=lambda: T0 + timedelta(minutes=5)))
-        self.assertEqual(answers[:4], ['busy', 'busy', 'busy', 'no-complete-sweep'], answers)
+        # r17 (review P2): 3 unanswered invalidates, each followed by its back-off (more 'busy' cycles, no request)
+        first = next(i for i, a in enumerate(answers) if a != 'busy')
+        self.assertGreaterEqual(first, 3)
+        self.assertEqual(answers[first], 'no-complete-sweep', answers)
+        self.assertEqual(down, [0])
         self.assertTrue(len(slept) >= 3 and all(15 <= s <= 30 for s in slept[:3]), slept)
         self.assertTrue(readable)
         self.assertFalse(any(readable), 'a sweep page while the old seed was readable')
@@ -3228,6 +3237,182 @@ class R15ReviewTest(SweepSpeedBase):
         for text in ('max(epoch + 1, now_ms)', 'invalidates first'):
             self.assertIn(text, receiver)
 
+
+def http_404(body):
+    """The HTTPError urlopen raises for a 404 with this body (bytes, or None: no body)."""
+    return ledger.urllib.error.HTTPError('u', 404, 'Not Found', {}, None if body is None else io.BytesIO(body))
+
+
+def posting_404(body):
+    """A Sender post: tools/pr_ledger.site_post itself, every request answered 404 with this body."""
+    def post(payload):
+        with patch.object(ledger.urllib.request, 'urlopen', side_effect=http_404(body)):
+            return ledger.site_post(payload, site='https://site.test', token=lambda: 'jwt')
+    return post
+
+
+class R16ReviewTest(SweepSpeedBase):
+    """pr-ingest r16 review (on sweep-speed r15 0326a57, carried into r16), fixed in r17: a 404 counts as "site off"
+    only with the receiver's exact body; invalidates back off under a persistent 5xx / 429 and stop at the deadline,
+    owed; the off-mode shutdown is reserved (the workflow gives it the store); no GitHub back-off sleeps past the
+    run's deadline."""
+    OFF = b'{"error": "accept_shadow_disabled"}'
+
+    def test_p1_only_the_receivers_exact_404_body_means_site_off(self):
+        for body in (self.OFF, b'{"error":"accept_shadow_disabled"}', b' {"error" : "accept_shadow_disabled"}\n'):
+            with patch.object(ledger.urllib.request, 'urlopen', side_effect=http_404(body)), \
+                    self.assertRaises(ledger.SiteOff, msg=body):
+                ledger.site_post(dict(probe=True), site='https://s', token=lambda: 'jwt')
+        for body in (None, b'', b'Not Found', b'<html>404</html>', b'{"error": "not_found"}', b'{}', b'null',
+                     b'{"error": "ACCEPT_SHADOW_DISABLED"}', b'["accept_shadow_disabled"]',
+                     b'{"error": "accept_shadow_disabled", "ok": false}',
+                     b'{"error": "accept_shadow_disabled", "error": "accept_shadow_disabled"}',   # duplicate key
+                     b'{"error": "accept_shadow_disabled"', b'\xff\xfe'):
+            with patch.object(ledger.urllib.request, 'urlopen', side_effect=http_404(body)), \
+                    self.assertRaises(ledger.SiteBusy, msg=body):
+                ledger.site_post(dict(probe=True), site='https://s', token=lambda: 'jwt')
+
+    def test_p1_another_404_keeps_the_invalidate_owed(self):
+        # Codex: any 404 counted as acknowledged (site off): a wrong route, a proxy or a deploy gap made the run exit 0
+        # with nothing owed while the old seed stayed readable
+        self.seed_site()
+        sender = ledger.Sender(posting_404(b'Not Found'), clock=lambda: T0 + timedelta(minutes=5))
+        self.assertEqual(sender.invalidate('step-failed'), 'busy')
+        self.assertEqual(sender.owed, 'step-failed')
+        self.assertIsNone(sender.stopped)
+        self.assertIsNotNone(self.site.read(['proofs/p0.lean']))   # (it may still be readable: owed)
+        answers = self.run_ledger(sender=ledger.Sender(posting_404(b'{"error": "not_found"}'),
+                                                       clock=lambda: T0 + timedelta(minutes=5)))
+        self.assertEqual(ledger.exit_code(answers), 7)
+        self.assertNotIn('site-off', answers)
+        self.assertEqual(self.gh.calls, [])            # the gate stays held: nothing read
+        # the receiver's own answer is still "off": recording goes on, nothing owed
+        answers = self.run_ledger(sender=ledger.Sender(posting_404(self.OFF), clock=lambda: T0 + timedelta(minutes=5)))
+        self.assertIn('site-off', answers)
+        self.assertNotEqual(ledger.exit_code(answers), 7)
+
+    def test_p1_the_off_mode_shutdown_is_green_only_on_the_receivers_404(self):
+        for body, ok in ((self.OFF, True), (b'Not Found', False), (None, False), (b'{"error": "nope"}', False)):
+            sender = ledger.Sender(posting_404(body), clock=lambda: T0, reserve=lambda urgent=False: None)
+            self.assertEqual(ledger.shutdown_off(self.store, sender), ok, body)
+        real = ledger.Sender
+        for body, code in ((self.OFF, 0), (b'Not Found', 7), (b'{"error": "accept_shadow_disabled", "x": 1}', 7)):
+            (self.root / 'base/.github/pr-ingest').write_bytes(b'off\n')
+            with patch.object(ledger, 'Sender', lambda: real(posting_404(body), clock=lambda: T0,
+                                                              reserve=lambda urgent=False: None)), \
+                    patch.object(ledger, 'run') as run, patch.object(sys, 'argv', ['x', str(self.root), 'o/r']), \
+                    redirect_stdout(io.StringIO()):
+                self.assertEqual(ledger.main(), code, body)
+            run.assert_not_called()
+
+    def busy_site(self, status):
+        """A site that answers every request (probe, invalidate, chunk) with `status`."""
+        def post(body):
+            raise ledger.SiteBusy(f'HTTP {status}')
+        return post
+
+    def test_p2_invalidates_back_off_under_a_persistent_5xx_or_429_and_stop_at_the_deadline(self):
+        # Codex: an invalidate skipped the busy back-off and was reserved against 10**9: under a persistent 503 a run
+        # posted one every 15-30 s for 45 min (~120), every run. r17: its own back-off (30 s doubling to 15 min)
+        for status in (503, 429):
+            self.setUp()
+            self.seed_site()
+            answers, calls, posts = self.simulate(60, 45, post=self.busy_site(status))
+            self.assertLessEqual(len(posts), 10, (status, posts))
+            self.assertGreaterEqual(len(posts), 3, (status, posts))
+            gaps = [b - a for a, b in zip(posts, posts[1:])]
+            self.assertGreaterEqual(min(gaps), ledger.URGENT_BACKOFF[0], gaps)
+            self.assertLessEqual(posts[-1], 45 * 60)                     # none after the deadline
+            self.assertLessEqual(self.time.t, 45 * 60 + 60)              # the run ends at its deadline
+            self.assertEqual(ledger.exit_code(answers), 7)               # owed, not dropped
+            self.assertEqual(calls, [])                                  # and nothing read meanwhile
+            self.assertIsNotNone(self.site.read(['proofs/p0.lean']))
+
+    def test_p2_an_answered_invalidate_ends_the_back_off_and_a_busy_chunk_never_delays_one(self):
+        t = [0.0]
+        down = [2]
+        site = self.site
+
+        def flaky(body):
+            if down[0] and ('invalidate' in body or 'probe' in body):
+                down[0] -= 1
+                raise ledger.SiteBusy('HTTP 503')
+            return site(body)
+        sender = ledger.Sender(flaky, clock=lambda: T0 + timedelta(minutes=5), monotonic=lambda: t[0])
+        self.assertEqual(sender.invalidate('step-failed'), 'busy')     # the probe: 503
+        self.assertEqual(sender.invalidate('step-failed'), 'busy')     # within 30 s: no request
+        self.assertEqual(down, [1])
+        t[0] = 31.0
+        self.assertEqual(sender.invalidate('step-failed'), 'busy')     # 503 again: 60 s now
+        t[0] = 31.0 + 59
+        self.assertEqual(sender.invalidate('step-failed'), 'busy')
+        self.assertEqual(down, [0])
+        t[0] = 31.0 + 61
+        self.assertEqual(sender.invalidate('step-failed'), 'step-failed')
+        self.assertEqual((sender.urgent_backoff, sender.urgent_until), (0.0, None))
+        # a busy chunk sets the puts' back-off only: the next invalidate goes out at once
+        down[0] = 0
+        sender.backoff, sender.backoff_until = 30.0, t[0] + 30
+        self.assertEqual(sender.invalidate('catch-up-unproven'), 'catch-up-unproven')
+
+    def test_p2_the_urgent_cap_is_finite_and_a_refusal_stays_owed(self):
+        self.assertLess(ledger.URGENT_SITE_CAP, 10 ** 6)
+        self.assertGreater(ledger.URGENT_SITE_CAP, ledger.HOURLY_SITE)
+        self.seed_site()
+        self.store.pace['site'] = ledger.URGENT_SITE_CAP
+        sender = ledger.Sender(self.site, clock=lambda: T0 + timedelta(minutes=5), reserve=ledger.Pace(self.store).site)
+        posts = len(self.site.posts)
+        self.assertEqual(sender.invalidate('step-failed'), 'site-cap')
+        self.assertEqual(len(self.site.posts), posts)
+        self.assertEqual(sender.owed, 'step-failed')
+        self.assertEqual(ledger.unacked(sender), ['unacked'])
+
+    def test_p3_the_off_mode_shutdown_step_has_the_store(self):
+        # Codex: shutdown_off reserved through Pace(store), but the workflow's step had no store: never reserved
+        text = (ROOT / '.github/workflows/pr-ingest.yml').read_text()
+        step = text.split('- name: Shut down (not shadow)', 1)[1].split('\n      - name:', 1)[0]
+        for name in ('OMA_WRITER_PG_URL: ${{ secrets.OMA_WRITER_PG_URL }}', 'OMA_WRITER_PG_CA_FILE', 'psql',
+                     'unset OMA_WRITER_PG_CA_PEM'):
+            self.assertIn(name, step)
+        sender = ledger.Sender(self.site, clock=lambda: T0 + timedelta(minutes=5))
+        self.assertTrue(ledger.shutdown_off(self.store, sender))
+        self.assertEqual(self.store.pace['site'], len(self.site.posts))
+
+    def test_p4_a_github_back_off_never_sleeps_past_the_deadline(self):
+        time_ = FakeTime(latency=0.0)
+        spacing = ledger.Spacing(time_.monotonic, time_.sleep, end=100.0)
+        spacing.wait()
+        for _ in range(5):
+            spacing.failed()          # 10, 20, 40, 80, 160 s
+        with self.assertRaises(ingest.Throttled):
+            spacing.wait()
+        self.assertEqual(time_.slept, [])
+        unbounded = ledger.Spacing(time_.monotonic, time_.sleep)   # (no deadline: as before)
+        unbounded.failed()
+        unbounded.wait()
+        self.assertEqual(time_.slept, [ledger.GITHUB_EVERY * 2])
+
+    def test_p4_a_run_whose_github_reads_fail_ends_at_its_deadline(self):
+        # Codex: Spacing slept up to GITHUB_BACKOFF (300 s) whatever the run's deadline (into the job's timeout)
+        time_ = FakeTime()
+
+        def limited(variables):
+            return RuntimeError('HTTP 502')
+        self.gh.fail = limited
+        with patch.object(ledger, 'retry_delay', return_value=15.0):
+            answers = ledger.run(self.root, 'o/r', 10, 'f' * 40, read=self.gh, db=self.store, clock=time_.clock,
+                                 monotonic=time_.monotonic, sleep=time_.sleep)
+        self.assertLessEqual(time_.t, 10 * 60 + 30, (time_.t, time_.slept[-5:]))
+        self.assertIn('throttled', answers)
+        self.assertEqual(ledger.exit_code(answers), 3)
+
+    def test_r17_the_404_meaning_is_documented(self):
+        doc = ' '.join((ROOT / 'docs/pr-ledger-put.md').read_text().split())
+        for text in ('{"error":"accept_shadow_disabled"}', 'any other 404', 'URGENT_BACKOFF', 'URGENT_SITE_CAP'):
+            self.assertIn(text, doc)
+        status = doc.split('## 5. Other status codes', 1)[1].split('## 6.', 1)[0]
+        self.assertIn('accept_shadow_disabled', status)
+        self.assertIn('owed', status)
 
 class SwitchTest(unittest.TestCase):
     def test_only_shadow_runs(self):
