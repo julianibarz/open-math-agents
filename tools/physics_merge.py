@@ -65,6 +65,7 @@ import sys
 import time
 import urllib.parse
 import zipfile
+import zlib
 from fractions import Fraction
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -96,6 +97,7 @@ WRITE_RESERVE = 150  # at most this many API calls the read phase leaves for the
                      # reading (~12 calls per pull request) and then wrote nothing, pass after pass (Dec 12-20).
 SEARCH_CAP = 1000    # GitHub search returns at most 1,000 results per query
 LOOKUPS = 20         # head lookups (runs older than runs_by_head's window) per pass
+READ_COST = 15       # about what reading one passing pull request costs (compare, commit, trees, blobs, artifact)
 BOT = "github-actions[bot]"
 
 
@@ -796,10 +798,9 @@ def run_pass(gh, mode, limit, root, out, retrigger_token=None, retrigger_max=20,
     if lookups:
         k = int(time.time() // 1800) * LOOKUPS % len(lookups)
         for c in (lookups[k:] + lookups[:k])[:LOOKUPS]:
-            if read_low():
-                break
+            if getattr(gh, "left", 10 ** 9) < floor + READ_COST:
+                break  # room for at least one passing pull request's read is kept
             try:
-                reads[0] += 1
                 runs[c["p"]["head"]] = gh.runs_for_head(c["p"]["head"])
                 c["run"] = find_run(c["p"], c["p"]["number"])
             except Budget:
@@ -827,14 +828,13 @@ def run_pass(gh, mode, limit, root, out, retrigger_token=None, retrigger_max=20,
             continue
         try:
             reads[0] += 1
-            try:
-                c["artifact"] = gh.artifact(run["id"])  # first: an expired artifact makes the file reads useless
-            except (RuntimeError, KeyError, zipfile.BadZipFile, ValueError):
-                c["artifact"] = None
-            if c["artifact"] is None:
-                continue  # decide(): wait, no matching artifact
+            # the files first: the run's artifact is only parsed once they show the run used main's workflow
             c["files"], c["texts"], c["err"] = read_pr_files(gh, p["head"])
             if c["texts"] and not c["err"]:
+                try:
+                    c["artifact"] = gh.artifact(run["id"])
+                except (RuntimeError, KeyError, zipfile.BadZipFile, ValueError, zlib.error, EOFError, UnicodeDecodeError):
+                    c["artifact"] = None  # decide(): wait, no matching artifact (no hold, no marker)
                 rp = [x for path, x in c["texts"].items() if path.endswith("/run.py")]
                 if rp:
                     c["key"] = code_key(rp[0])

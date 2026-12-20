@@ -577,6 +577,25 @@ with tempfile.TemporaryDirectory() as root:
     pm.run_pass(g, "apply", 10, root, out, problems=cload, checks_var="1")
     ok(("runs", h(50)) in g.reads and any(l.startswith("#50 ") and ": hold:" in l for l in out),
        "old run: found by its head and decided")
+    # a broken artifact (contributor-controlled run) or an API error on it: the pull request waits, no hold, no
+    # marker, and the pass goes on
+    class BadArt(FakeGH):
+        def artifact(self, run_id):
+            if run_id == 50:
+                raise pm.zlib.error("invalid stored block lengths")
+            raise RuntimeError("HTTP 502")
+    c52 = contribution(52, "carol", h(52), RUNPY.replace("1, 6", "1, 9"), '{"interval": ["0.3", "0.55"]}', OUT)
+    g = BadArt([pr(50, "alice", h(50)), pr(52, "carol", h(52))], {h(50): [c50["run"]], h(52): [c52["run"]]}, {50: c50, 52: c52}, {"results": []})
+    out = []
+    pm.run_pass(g, "apply", 10, root, out, problems=cload, checks_var="1")
+    ok(g.writes == [] and all(any(l.startswith(f"#{n} ") and ": wait:" in l and "artifact" in l for l in out) for n in (50, 52)),
+       "artifact: a malformed zip or an API error means wait (no hold, no marker), and the pass goes on")
+    # a small budget with dead heads still reads a passing pull request
+    g = Budgeted([pr(1000 + i, f"dead{i}", h(1000 + i)) for i in range(30)] + [pr(50, "alice", h(50))], {h(50): [c50["run"]]},
+                 {50: c50}, {"results": []}, left=60)
+    pm.run_pass(g, "apply", 10, root, [], problems=cload, checks_var="1")
+    ok(("compare", h(50)) in g.reads, "dead heads: a small budget keeps room for one passing read")
+
     # 250 dead heads (no run anywhere) filed before 30 passing ones: lookups are capped per pass and rotate, and the
     # passing ones are still read and held in the same pass
     dead = [pr(1000 + i, f"dead{i}", h(1000 + i)) for i in range(250)]
