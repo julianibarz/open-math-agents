@@ -1974,13 +1974,15 @@ notify_report() {
 # (2000) commits (r12: a seal's [land] commit read with it: notify_found):
 #   * live: the commits after <state>/checkpoint (r12: listed newest first, DEPTH + 1 at most; a gap over DEPTH is read
 #     as a catch-up from the tip that stops at the old checkpoint, "<next> <stop>" in <state>/backfill; r13: it ends at
-#     that stop only, whatever the commits' dates, never at the floor);
+#     that stop only, whatever the commits' dates, never at the floor; r14: a gap folded into a catch-up already under
+#     way keeps that catch-up's stop, the older one);
 #   * catch-up: with no checkpoint (a first sweep, a lost or evicted cache), or one not on main, the checkpoint becomes
 #     main's tip and <state>/backfill the commit the catch-up reads next, BACKWARDS from that tip (newest first), a chunk
 #     a sweep (`git log -n`: its cost is the chunk's, never the whole history's, as r10's rev-list of the range was),
-#     until it passes the floor (a day's margin) or main's first commit; then <state>/backfill is removed. r12: the floor
-#     is the earlier of BATCH_NOTIFY_SINCE and NOTIFY_SINCE_DEFAULT (an Unlanded: line is never left unread because the
-#     variable was set later).
+#     until main's first commit; then <state>/backfill is removed. r14 (Codex/Neon r13 P2-1): never at a date (r11-r13
+#     ended it at a floor, BATCH_NOTIFY_SINCE / NOTIFY_SINCE_DEFAULT with a day's margin, read from the date of a
+#     chunk's last commit: a backdated commit there ended it, and the landings below it were never read). Every catch-up
+#     ends at a commit: its stop, or main's first commit.
 #     New landings are read by the live cursor meanwhile, and their reports go first (below).
 # A landing before r8 (no Unlanded: line) is owed only from BATCH_NOTIFY_SINCE on: r11, a fixed date (batch-pr.yml; else
 # NOTIFY_SINCE_DEFAULT), never r10's "now - 72 h", which moved with every catch-up. The state's files are written set
@@ -2074,17 +2076,16 @@ notify_sweep_locked() {
   local st=$1 hours=${BATCH_NOTIFY_HOURS:-72} depth=${BATCH_NOTIFY_DEPTH:-2000} grace=${BATCH_NOTIFY_GRACE:-10800}
   local max=${BATCH_NOTIFY_MAX:-20} since=${BATCH_NOTIFY_SINCE:-$NOTIFY_SINCE_DEFAULT} calls=${BATCH_NOTIFY_CALLS:-60}
   local secs=${BATCH_NOTIFY_SECONDS:-900} keep=${BATCH_NOTIFY_KEEP_DAYS:-30} back=${BATCH_NOTIFY_BACKOFF:-3600}
-  local now line ct c pr h cnt dig mb nb tries w rc took=0 i k cp tip bf stop floor next_bf="" live_ok=0 back_ok=0 x cursor
+  local now line ct c pr h cnt dig mb nb tries w rc took=0 i k cp tip bf stop next_bf="" live_ok=0 back_ok=0 x cursor
   local -a list=() recent=() older=() live=() past=() ids=()
   local -A owed=()
   [[ $hours =~ ^[1-9][0-9]{0,3}$ ]] || hours=72; [[ $depth =~ ^[1-9][0-9]{0,5}$ ]] || depth=2000
   [[ $grace =~ ^[0-9]{1,6}$ ]] || grace=10800; [[ $max =~ ^[1-9][0-9]{0,2}$ ]] || max=20
   [[ $since =~ ^[0-9]{1,12}$ ]] || since=$NOTIFY_SINCE_DEFAULT; [[ $calls =~ ^[1-9][0-9]{0,3}$ ]] || calls=60; [[ $secs =~ ^[1-9][0-9]{0,4}$ ]] || secs=900
   [[ $keep =~ ^[1-9][0-9]{0,3}$ ]] || keep=30; [[ $back =~ ^[1-9][0-9]{0,5}$ ]] || back=3600
-  # (r12, Codex 2: the catch-up reads back to NOTIFY_SINCE_DEFAULT at least, whatever BATCH_NOTIFY_SINCE says: the
-  # variable bounds only the reports owed by landings before r8 (no Unlanded: line), never how far back an Unlanded:
-  # line is read; nothing before that date owes a report: landing-batch was never live before it)
-  floor=$since; (( floor <= NOTIFY_SINCE_DEFAULT )) || floor=$NOTIFY_SINCE_DEFAULT
+  # (r12, Codex 2: BATCH_NOTIFY_SINCE bounds only the reports owed by landings before r8 (no Unlanded: line), never how
+  # far back an Unlanded: line is read. r14: no date bounds the read at all: a catch-up ends at its stop or main's
+  # first commit)
   now=$(date +%s)
   local -x NOTIFY_UNTIL=$(( now + secs ))
   (( NOTIFY_UNTIL <= ${GH_BUDGET_UNTIL:-9999999999} )) || NOTIFY_UNTIL=$GH_BUDGET_UNTIL
@@ -2125,17 +2126,19 @@ notify_sweep_locked() {
         (( ! ${#live[@]} )) || cp=${live[0]}
       else
         # (a gap larger than a chunk: a catch-up back from the tip, the tip's chunk this sweep, that ends at the old
-        # checkpoint; one already under way is folded into it: then the whole catch-up again, to the floor, so that no
-        # range is ever left out)
+        # checkpoint; one already under way is folded into it: then the whole catch-up again, from the tip to THAT
+        # catch-up's stop (the older one: below the old checkpoint), or to main's first commit when it has none, so that
+        # no range is ever left out. r14 (Codex/Neon r13 P2-1): r12-r13 dropped the stop here, and the catch-up ended at
+        # the floor: a backdated commit at a chunk's end left the landings below it unread)
         echo "$(date -u +%H:%M:%S) the report sweep's checkpoint ${cp:0:12} is over $depth commits behind main: read back from ${tip:0:12}" >&2
-        if [[ -n $bf ]]; then stop=""; else stop=$cp; fi
+        [[ -n $bf ]] || stop=$cp
         cp=$tip; bf=$tip; live_ok=1; : > "$BC.notify.live" || live_ok=0
       fi
     fi
   elif (( rc == 1 )) && [[ -n $tip ]]; then
     # (no checkpoint, or one not on main: the catch-up, from main's tip backwards)
     [[ ! -s $st/checkpoint ]] || echo "::warning::the report sweep's checkpoint ${cp:0:12} is not on main: main's landings are read again, back from its tip (a catch-up)" >&2
-    echo "$(date -u +%H:%M:%S) the report sweep catches up from ${tip:0:12} back to $(date -u -d "@$floor" +%Y-%m-%dT%H:%MZ)" >&2
+    echo "$(date -u +%H:%M:%S) the report sweep catches up from ${tip:0:12} back to main's first commit" >&2
     cp=$tip; bf=$tip; stop=""; live_ok=1; : > "$BC.notify.live" || live_ok=0
   fi
   if (( live_ok )) && [[ -n $bf ]]; then
@@ -2148,11 +2151,10 @@ notify_sweep_locked() {
       if (( ${#past[@]} )); then
         ids=("${past[@]%%$'\x1f'*}")
         IFS=$'\x1f' read -r x ct next_bf <<< "${past[-1]}"; next_bf=${next_bf%% *}
-        # (done: main's first commit, the stop, or past the floor with a day's margin for clocks. r13 (Codex r12 P2-1): a
-        # catch-up with a stop (a live gap) ends at the stop only, never at the floor: a commit dated before the floor
-        # (a backdated one) at a chunk's end left the rest of the gap, and its landings, unread, the checkpoint at the tip)
-        if [[ -n $stop ]]; then [[ $next_bf != "$stop" ]] || next_bf=""
-        else (( ct >= floor - 86400 )) || next_bf=""; fi
+        # (done: main's first commit (no parent), or the stop. r13 (Codex r12 P2-1): never at the floor with a stop; r14
+        # (Codex/Neon r13 P2-1): never at the floor without one either (an empty-cache recovery): a commit dated before
+        # it (a backdated one) at a chunk's end left the rest of main, and its landings, unread)
+        [[ -z $stop || $next_bf != "$stop" ]] || next_bf=""
         notify_found "$BC.notify.past" "${ids[@]}" && back_ok=1
       else
         : > "$BC.notify.past" && back_ok=1   # (nothing left above the stop)

@@ -84,9 +84,8 @@ jobs:
       # every job and every catch-up (r10: unset, "now - 72 h", so a catch-up dropped older ones): 2026-12-18 00:00 UTC,
       # the maintainer's report policy; the repository variable BATCH_NOTIFY_SINCE (epoch seconds) overrides it.
       # r12 (Codex 2): INTENDED, not a gap. No landing before this date owes a report (landing-batch was never live
-      # before it), so nothing older is read. The variable bounds only landings from before r8; a catch-up still reads
-      # back to this date when it is set later, so it never leaves an Unlanded: line unread (tools/batch_lib.sh
-      # notify_sweep's floor).
+      # before it). The variable bounds only landings from before r8, never how far back main is read: r14, a catch-up
+      # ends at its stop or main's first commit, never at a date (tools/batch_lib.sh notify_sweep).
       BATCH_NOTIFY_SINCE: ${{ vars.BATCH_NOTIFY_SINCE || '1797552000' }}
       LANES: "3"
       # a site file behind an earlier open pull request or batch from another author is asked about again after 6 hours,

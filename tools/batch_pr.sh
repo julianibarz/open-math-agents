@@ -511,7 +511,10 @@ case "${1:-}" in
       esac | sed "s/^/$c $n /"   # (round 12: by the batch's row, its PR)
     done < "$BC.sweep-batches" > "$BC.sweep-settle"
     if [[ -s $BC.sweep-settle ]]; then
-      ans=$(lane_cli settle-items batch - < "$BC.sweep-settle" 2>/dev/null) || ans=""
+      # (r14, Codex/Neon r13 P2-2: the settle ends by the sweep's deadline too (pub_capped: PUB_READ_UNTIL, 120 s at
+      # most, none started with under 5 s left): r13's had only the CLI's own limits and ran on past it. One cut short
+      # or not started is unknown: nothing counted settled, the next sweep settles again)
+      ans=$(pub_capped lane_cli settle-items batch - < "$BC.sweep-settle" 2>/dev/null) || ans=""
       ok=$(settle_answers_ok <<< "$ans")
       for c in $(cut -d' ' -f1,2 "$BC.sweep-settle" | sort -u | tr ' ' ':'); do
         grep -qxF "${c/:/ }" <<< "$ok" || echo "the store's credit of the paid batch landed in ${c:0:12} is not settled (not reachable, or not confirmed yet): the next sweep" >&2

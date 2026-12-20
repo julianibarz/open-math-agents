@@ -942,6 +942,16 @@ n_cred=$(wc -l < "$fx/credits.log")
 WS="$fx/ws" BC="$fx/bc" HOLD_HOURS=0 PUBLISHER_CLI="$fx/pubcli" bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out" 2> "$fx/err" ||
   fail "landing r3: sweep again: $(tail -5 "$fx/err")"
 (( $(wc -l < "$fx/credits.log") == n_cred )) || fail "landing r3: a paid landing was swept again: $(cat "$fx/credits.log")"
+# (r14, Codex/Neon r13 P2-2: the paid sweep's settle-items call ends by the sweep's deadline (pub_capped), and one cut
+# short settles nothing: here it hangs for 120 s, with SWEEP_DEADLINE = t0 + 30. r13 waited for it: 120 s)
+printf '%s\n' '#!/usr/bin/env bash' 'case $1 in' \
+  '  publisher-landings) echo "store 035"; while read -r c; do echo "$c confirmed"; done ;;' \
+  '  settle-items) exec /bin/sleep 120 ;;' '  *) exit 1 ;;' 'esac' > "$fx/pubcli.hang"
+chmod +x "$fx/pubcli.hang"; : > "$fx/settle.log"; t0=$(date +%s)
+SWEEP_DEADLINE=$(( t0 + 30 )) WS="$fx/ws" BC="$fx/bc" HOLD_HOURS=0 PUBLISHER_CLI="$fx/pubcli.hang" bash "$fx/repo/tools/batch_pr.sh" --sweep > "$fx/out" 2> "$fx/err" || true
+took=$(( $(date +%s) - t0 ))
+(( took < 60 )) && grep -q "^the store's credit of the paid batch landed in .* is not settled" "$fx/err" && [[ ! -s $fx/settle.log ]] ||
+  fail "landing r14: the paid sweep's settle-items outlived the sweep's deadline: $took s $(tail -3 "$fx/err")"
 # (a body line that only looks like a [land] subject names no landing to the sweep)
 d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; echo x > "$d/c/statements/lbc.lean"; git -C "$d/c" add -A
 GIT_AUTHOR_EMAIL=$bot GIT_COMMITTER_EMAIL=$bot git -C "$d/c" commit -qm "not a landing" \
@@ -1716,6 +1726,38 @@ took=$(( $(date +%s) - t0 ))
   fail "r13 ah: the publisher-history reads outlived the sweep's deadline: $took s $(tail -3 "$fx/err.sweep")"
 # (r13, r12 review P3: a header block cut short, no blank line and no body, never reaches the caller)
 out=$(R13_TRUNC=1 r12gh repos/o/r/pulls/6); [[ -z $out ]] || fail "r13: a truncated header block reached the caller: $out"
+# (18ai) r14 (Codex/Neon r13 P2-1): a second large live gap, folded into the catch-up of the first, keeps that
+# catch-up's stop (the older one), never the floor. Sweep 1 (DEPTH=3) leaves 2 commits of the first gap behind its
+# stop, #144 (an Unlanded: line, dated now) among them; 4 more commits arrive, the first chunk's last one backdated
+# (2023). r13 folded the gap with no stop and ended it at that commit (the floor): #144 was never read.
+ag_commits() {  # <n> <backdated index or 0>: n commits on origin's main, the <index>th (from 1, oldest first) backdated
+  local w=$fx/mk.ai i
+  rm -rf "$w"; git clone -q "file://$fx/origin.git" "$w"; x=$(git -C "$w" rev-parse HEAD); t=$(git -C "$w" rev-parse "HEAD^{tree}")
+  for (( i = 1; i <= $1; i++ )); do
+    if (( i == $2 )); then x=$(GIT_COMMITTER_DATE="@1700000000 +0000" git -C "$w" commit-tree "$t" -p "$x" -m "a backdated commit")
+    else x=$(git -C "$w" commit-tree "$t" -p "$x" -m "another pull request $i"); fi
+  done
+  git -C "$w" push -q origin "$x:refs/heads/main"; rm -rf "$w"
+}
+setup; mk_landing 143 2 1; ns=$fx/notify-ai; rm -rf "$ns"; gh8_reset; BATCH_NOTIFY_STATE=$ns sweep8
+posted 143 "$LH" "$LC" | grep -q '^complete ' || fail "r14 ai: setup"
+cp0=$(cat "$ns/checkpoint"); mk_landing 144 2 1; c144=$LC; h144=$LH; ag_commits 4 0
+BATCH_NOTIFY_DEPTH=3 BATCH_NOTIFY_STATE=$ns sweep8
+[[ $(cut -d' ' -f2 "$ns/backfill" 2>/dev/null) == "$cp0" ]] && ! grep -q 'issues/144/' "$fx/gh.calls" ||
+  fail "r14 ai: the first gap's first sweep: $(cat "$ns/checkpoint" "$ns/backfill" 2>/dev/null) $(tail -3 "$fx/err.sweep")"
+ag_commits 4 2
+for s in 1 2 3 4 5; do BATCH_NOTIFY_DEPTH=3 BATCH_NOTIFY_STATE=$ns sweep8; done
+posted 144 "$h144" "$c144" | grep -q '^complete ' && [[ $(cat "$ns/checkpoint") == "$x" && ! -e $ns/backfill && ! -s $ns/unresolved ]] ||
+  fail "r14 ai: a gap folded into a running catch-up dropped its stop: $(cat "$ns/checkpoint" "$ns/backfill" "$ns/unresolved" 2>/dev/null) $(tail -3 "$fx/err.sweep")"
+# (18aj) r14 (Codex/Neon r13 P2-1): an empty-cache recovery (no checkpoint) ends at main's first commit, never at the
+# floor: #145 (an Unlanded: line, dated now) is below a commit backdated to 2023 that ends the first chunk (DEPTH=3).
+# r13 ended the catch-up there: #145 was never read.
+setup; mk_landing 145 2 1; c145=$LC; h145=$LH; ag_commits 3 1
+ns=$fx/notify-aj; rm -rf "$ns"; gh8_reset; : > "$fx/err.aj"
+for s in 1 2 3 4 5 6; do BATCH_NOTIFY_DEPTH=3 BATCH_NOTIFY_STATE=$ns sweep8; cat "$fx/err.sweep" >> "$fx/err.aj"; done
+posted 145 "$h145" "$c145" | grep -q '^complete ' && [[ $(cat "$ns/checkpoint") == "$x" && ! -e $ns/backfill && ! -s $ns/unresolved ]] &&
+  grep -q "back to main's first commit" "$fx/err.aj" && grep -q "the report sweep's catch-up is done" "$fx/err.aj" ||
+  fail "r14 aj: an empty-cache recovery ended at a backdated commit: $(cat "$ns/checkpoint" "$ns/backfill" "$ns/unresolved" 2>/dev/null) $(tail -3 "$fx/err.sweep")"
 # (18f) a push whose answer is lost (B4): the 10th attempt lands but GitHub's answer and the next read of main's tip are
 # lost, and GitHub shows the pull request merged; the 11th looks for its own push before the head (r6: head_still_checked
 # first, which took the merged pull request for a closed one: "changed while it was checked"). And the 20th, the last:
