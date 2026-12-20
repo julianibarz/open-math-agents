@@ -229,6 +229,7 @@ COMPARES = 30           # r10: ancestry reads (REST compare) of merged PRs again
 REST_FILES = 'REST pulls/{number}/files'      # r10 (P1-6): previous_filename of renames (GraphQL has only the new path)
 REST_HEAD = 'REST pulls/{number}'             # r11/r12 (P2): the head and base those REST pages belong to (GraphQL's)
 REST_COMPARE = 'REST compare/{base}...{head}'  # r10 (P1-8, P1-9): ancestry against the site's usable main
+REST_MAIN = 'REST git/ref/heads/main'         # r18c: GitHub's live main head (main_tip: a re-run's stale GITHUB_SHA)
 EPOCH = datetime(2000, 1, 1, tzinfo=timezone.utc)
 SITE = 'https://lefttosolve.com'
 AUDIENCE = 'lefttosolve.com'         # lib/ghoidc.ts OIDC_AUDIENCE
@@ -262,13 +263,11 @@ EXIT = {'throttled': 3, 'budget': 4, 'read-errors': 5, 'no-040': 6,   # pr-inges
         'main-rewound': 6,   # r15: a main that does not descend from the last one verified (docs section 8)
         'rewind-hold': 6,    # r16: the rewind's holds are not imported yet (pr_ingest_ledger.rewind_hold, section 8)
         'unacked': 7}   # r11 (P1-E): an invalidate the site did not acknowledge (it may still read the last seed)
-# r15 (review P2): store reasons that last (the same doubt cycle after cycle): one acknowledged invalidate, then a pause
-# r16 (r15 review P2): and the site main doubts. Quiet only while the store has not moved (Sender.invalidate)
-PERSISTENT = frozenset({'no-complete-sweep', 'not-caught-up', 'hidden', 'claim-before-coverage', 'no-usable-main',
-                        'main-behind', 'main-unverified'})
+# r15 (review P2): store reasons that last (the same doubt cycle after cycle): BOOTSTRAP | LASTING (r18c: r15-r18b's
+# PERSISTENT, that same set, is gone: nothing read it)
 BOOTSTRAP = frozenset({'no-complete-sweep', 'not-caught-up'})   # r16: unpublishable whatever the rows: the phase rule
 # r18 (review P1-2): the ONLY doubts that may stay quiet (no new invalidate): the bootstrap (its phase) and 'hidden'
-# read from the post-probe snapshot (its store_gen). The others in PERSISTENT are not caused by the store: they post
+# read from the post-probe snapshot (its store_gen). The other LASTING doubts are not caused by the store: they post
 # every cycle, and LASTING pauses 15-30 s between such cycles (the rate of r14, not one per page)
 QUIET = BOOTSTRAP | {'hidden'}
 LASTING = frozenset({'hidden', 'claim-before-coverage', 'no-usable-main', 'main-behind', 'main-unverified'})
@@ -385,7 +384,10 @@ class SiteOff(SiteBusy):
 
 class Deadline(ingest.Throttled):
     """r18 (review P2): the run's deadline has passed: no new GitHub request starts (Spacing). run_cycles stops the
-    listing; the cycle's doubt ('deadline') still invalidates, but the exit code is not throttled's."""
+    listing; the exit code is not throttled's. r18c (site owner's r18b review, P2, availability): the doubt
+    ('deadline') invalidates only when this cycle already posted a site write (a chunk or an invalidate: Sender.writes)
+    or an invalidate is owed; a deadline before any site write ends the run as its time limit does: no invalidate,
+    nothing owed, the last acknowledged site state stays (the site's 60 min freshness ages it out)."""
 
 
 class SiteConflict(Exception):
@@ -591,7 +593,7 @@ class Pager:
 
 def github(repo, query, variables, root, budget):
     """Every GitHub read of the ledger: GraphQL (pr_ingest.graphql), or one of the REST reads (REST_FILES, REST_HEAD,
-    REST_COMPARE), through the same budget, pauses and throttle marks."""
+    REST_COMPARE, r18c: REST_MAIN), through the same budget, pauses and throttle marks."""
     if query == REST_FILES:
         return rest(root, budget, f"repos/{repo}/pulls/{int(variables['number'])}/files"
                                   f"?per_page=100&page={int(variables['page'])}")
@@ -603,6 +605,8 @@ def github(repo, query, variables, root, budget):
         if not (isinstance(base, str) and OID.fullmatch(base) and isinstance(head, str) and OID.fullmatch(head)):
             raise ValueError('compare: not commit ids')
         return rest(root, budget, f'repos/{repo}/compare/{base}...{head}?per_page=1', jq='{status: .status}')
+    if query == REST_MAIN:
+        return rest(root, budget, f'repos/{repo}/git/ref/heads/main', jq='{sha: .object.sha}')
     return ingest.graphql(repo, query, variables, root, budget)
 
 
@@ -633,6 +637,16 @@ def contains(read, repo, root, budget, ancestor, descendant):
     if status not in ('ahead', 'identical', 'behind', 'diverged'):
         raise RuntimeError('compare: no status')
     return status in ('ahead', 'identical')
+
+
+def live_main(read, repo, root, budget):
+    """r18c: GitHub's main head now (REST git ref), one request through the run's read (its budget, pace, spacing
+    and deadline). Anything but a commit id raises: never guessed."""
+    got = read(repo, REST_MAIN, dict(ref='heads/main'), root, budget)
+    sha = got.get('sha') if isinstance(got, dict) else None
+    if not (isinstance(sha, str) and OID.fullmatch(sha)):
+        raise RuntimeError('main ref: no commit id')
+    return sha
 
 
 def previous_paths(repo, number, head, total, renamed, root, budget, read, base=None):
@@ -1464,6 +1478,8 @@ class Sender:
                 raise SiteBackoff(f'the site was busy: no {"invalidate" if urgent else "put"} for {wait:.0f} s')
             if self.reserve is not None:
                 self.reserve(urgent=urgent)
+            if 'probe' not in body:   # r18c: a site write (a chunk or an invalidate) is about to go out
+                self.writes += 1
             try:
                 got = post(body)
                 self.check_epoch(got)   # r18b: an epoch below one already seen (a restored site) is no answer
@@ -1493,11 +1509,35 @@ class Sender:
         self.mine = None           # r13 (P1-2): (gen, epoch) of this sender's last complete put, as the site answered
         self.own = None            # r14 (P1-2): the store generation this sender's own last put or write left
         self.epoch_seen = None     # r14 (P1-3): the greatest epoch any answer showed this sender
-        self.quiet = None          # r15 (P2): the last acknowledged invalidate of a PERSISTENT doubt: dict(why, epoch,
+        self.quiet = None          # r15 (P2): the last acknowledged invalidate of a lasting doubt: dict(why, epoch,
                                    # gen, done_gen); the same doubt again posts only when a probe shows the site
                                    # could have been seeded since (run_cycles pauses 15-30 s between such cycles);
                                    # r16: and store_gen / phase, the store it was posted for (read before posting)
         self.conflict = None       # r16: the last 409's error code (guard)
+        self.writes = 0            # r18c: site writes attempted (chunks, invalidates: every post but a probe)
+        self.cycle_from = 0        # r18c: self.writes when the current cycle began (begin_cycle)
+
+    def begin_cycle(self):
+        """r18c: a new cycle (run_cycles) or the run's start (run): the site writes counted from here on are this
+        cycle's (wrote_this_cycle)."""
+        self.cycle_from = self.writes
+
+    def wrote_this_cycle(self):
+        """r18c: True when a site write (a chunk, an invalidate; answered or not) was attempted since begin_cycle."""
+        return self.writes != self.cycle_from
+
+    def quiet_deadline(self):
+        """r18c (site owner's r18b review, P2, availability): a Deadline stop needs no invalidate when nothing was
+        written to the site in this cycle and nothing is owed: the site then holds exactly what it held at the last
+        acknowledged exchange, as when a run ends at its time limit, and freshness (60 min) ages it out. A seed is
+        never left half readable: its chunks are site posts with no GitHub request between them (no Deadline inside
+        one), and a generation in flight (gen != done_gen, an abandoned seed included) reads UNKNOWN on the site
+        until a later seed completes (docs section 6). Any write this cycle (or a debt) keeps r18's doubt."""
+        if self.owed or self.wrote_this_cycle():
+            return False
+        print('PR ledger: the run\'s deadline came before any site write this cycle: no invalidate (the last '
+              'acknowledged site state stays; freshness ages it out)', flush=True)
+        return True
 
     @property
     def site_main(self):
@@ -1583,7 +1623,7 @@ class Sender:
         seen none); otherwise it is owed (run() exits 7). r14 (P1-3): EVERY doubt posts its own invalidate; no earlier
         acknowledgement is ever reused (another sender may have staged part of a seed at that epoch since, and its
         final chunk would make the site readable: only a new epoch voids it).
-        r15 (review P2): a PERSISTENT doubt (the same store reason as the last acknowledged invalidate, nothing owed)
+        r15 (review P2): a lasting doubt (the same store reason as the last acknowledged invalidate, nothing owed)
         probes (unless probed: send() did, this cycle) and posts again only when the site could have been seeded
         since that acknowledgement: seeded, another epoch, or its gen or doneGen moved (another sender's chunk, part
         0 of a seed included). Nothing is cached: every such doubt reads the site's state first. Any other doubt
@@ -1777,6 +1817,8 @@ class Sender:
                     self.owed = self.owed or early         # ('hidden') owes its invalidate when the probe fails
                 return failed
             why = self.bind_main(db, self.site['main'])
+            if why == 'deadline' and self.quiet_deadline():   # r18c: nothing written to the site this cycle
+                return why
             if why:
                 # r18 (review P1-2): a site main doubt is not caused by the store: an unmoved store_gen says nothing
                 # of it (r16/r17 kept it quiet on the PRE-probe view: another sender's delayed seed then landed). It
@@ -1934,8 +1976,15 @@ def run(root, repo, minutes, main, read=github, db=store, sender=None, clock=utc
             sender.reserve = pace.site
             # r15: the main-tip descent fence (fail closed): this run's main must descend from the last one a run
             # verified (pr_ingest_ledger.main_tip), else main was rewound (docs section 8): invalidate, exit 6
+            # r18c: a main behind (or off) the tip is checked against GitHub's live main first (a re-run's stale
+            # GITHUB_SHA); the run then goes on from the live main (its anchor too)
+            followed = []
+            sender.begin_cycle()
             try:
-                why = main_tip(db, main, sender.contains)
+                why = main_tip(db, main, sender.contains, live=lambda: live_main(read, repo, root, budget),
+                               follow=followed.append)
+            except Deadline:   # r18c: before any site write: the run ends, nothing invalidated (quiet_deadline)
+                why = 'deadline'
             except ingest.Throttled:
                 why = 'throttled'
             except ingest.OverBudget:
@@ -1943,6 +1992,12 @@ def run(root, repo, minutes, main, read=github, db=store, sender=None, clock=utc
             except READ_ERRORS as error:
                 print(f'PR ledger: main tip not verified ({type(error).__name__})', flush=True)
                 why = 'main-unverified'
+            if followed:
+                if sender.anchor == main:
+                    sender.anchor = followed[-1]
+                main = followed[-1]
+            if why == 'deadline' and sender.quiet_deadline():
+                return answers + ['deadline'] + unacked(sender)
             if why:
                 if why == 'main-rewound':
                     print(f'ALERT PR ledger: this run\'s main {main} does not descend from the last main tip a run '
@@ -1965,7 +2020,7 @@ def run(root, repo, minutes, main, read=github, db=store, sender=None, clock=utc
             raise
 
 
-def main_tip(db, main, contains):
+def main_tip(db, main, contains, live=None, follow=None):
     """r15: None when `main` (this run's own main) is the store's last verified main tip or descends from it (GitHub
     ancestry, contains), and is then recorded as the tip; 'main-rewound' when it does not (the tip is kept). A read
     error raises (the run invalidates and stops).
@@ -1973,7 +2028,14 @@ def main_tip(db, main, contains):
     set (no GitHub read). A main that does not descend from the tip and that the tip does not descend from either
     (diverged: a rewind) sets the hold, which 040's reset keeps and only the import of docs section 8 clears; a main
     the tip descends from (an old job's checkout, behind) stops only this run. r18 (Neon P2): behind sets the hold
-    too (a force-push to an ancestor looks the same); only the operator clears it."""
+    too (a force-push to an ancestor looks the same); only the operator clears it.
+    r18c (site owner's r18b review, P2): a "Re-run failed jobs" keeps the old run's GITHUB_SHA, so r18 set a hold
+    only an operator clears on a main that was never rewound. Before the hold, GitHub's LIVE main (live(): one REST
+    read through the run's budget, pace and deadline) is read: equal to the tip or descending from it, the run's main
+    was a stale GITHUB_SHA (logged), and the run goes on from the live main (follow(live main); recorded as the tip
+    when it moved). Only a live main that is not the tip and does not descend from it (truly rewound) sets the hold.
+    A live read that fails (no reader, an error, a rate limit, the budget, the deadline, an answer that is not a
+    commit id), or an ancestry read about it that fails, sets the hold as r18 did (fail safe), logged with why."""
     got = json.loads(db(MAIN_TIP_SQL))
     tip = got.get('tip')
     if got.get('hold'):
@@ -1982,11 +2044,32 @@ def main_tip(db, main, contains):
         return None
     if tip is not None and not contains(tip, main):
         # r18 (Neon P2): a main BEHIND the tip sets the hold too (a pure force-push to an ancestor is a rewind that
-        # ancestry cannot tell from an old checkout, e.g. a re-run of an old workflow run: fail toward unknown; the
-        # operator clears the hold, docs section 8)
-        if db(SET_HOLD_SQL).strip() != 't':
-            raise RuntimeError('rewind hold not set')
-        return 'main-rewound'
+        # ancestry cannot tell from an old checkout: fail toward unknown; the operator clears the hold, docs section
+        # 8). r18c: unless GitHub's live main still is the tip or descends from it (a re-run's stale GITHUB_SHA)
+        try:
+            if live is None:
+                raise RuntimeError('no live main reader')
+            now = live()
+            stale = now == tip or now != main and contains(tip, now)   # (main itself: already read, no)
+        except Exception as error:   # pylint: disable=broad-except  (fail safe: the hold, as r18)
+            print(f'ALERT PR ledger: this run\'s main {main} does not descend from the main tip {tip}, and GitHub\'s '
+                  f'live main could not be read ({type(error).__name__}: {error}): the rewind hold is set (fail safe)',
+                  flush=True)
+            stale, now = False, None
+        if not stale:
+            if now is not None:
+                print(f'ALERT PR ledger: GitHub\'s live main {now} does not descend from the main tip {tip} either: '
+                      'main was rewound, the rewind hold is set', flush=True)
+            if db(SET_HOLD_SQL).strip() != 't':
+                raise RuntimeError('rewind hold not set')
+            return 'main-rewound'
+        print(f'PR ledger: stale GITHUB_SHA (re-run?): this run\'s main {main} does not descend from the main tip '
+              f'{tip}, GitHub\'s live main {now} does: the run goes on from the live main, no hold', flush=True)
+        if follow is not None:
+            follow(now)
+        main = now
+        if main == tip:
+            return None
     if db(SET_TIP_SQL.format(main=literal(main), tip='NULL' if tip is None else literal(tip))).strip() != 't':
         raise RuntimeError('main tip moved')
     return None
@@ -2104,6 +2187,9 @@ def run_cycles(root, repo, main, read, db, sender, clock, monotonic, sleep, budg
     try:
         while monotonic() < end:
             full, doubt, wait, held, gated, changed, stepped = False, None, False, False, None, False, False
+            quiet_end = False   # r18c: a deadline before any site write this cycle: the run ends, no invalidate
+            if sender:
+                sender.begin_cycle()
             # one psql session a cycle (writer_admission.persistent, for the default store): a cycle made ~5 psql
             # connections (TLS and authentication each); the session is closed before any wait (paused_sleep) and
             # not reused after SESSION_IDLE unused
@@ -2184,7 +2270,13 @@ def run_cycles(root, repo, main, read, db, sender, clock, monotonic, sleep, budg
                     except Deadline as error:   # r18 (review P2): no GitHub request past the deadline
                         print(f'PR ledger: listing stops ({error})', flush=True)
                         answers.append('deadline')
-                        listing, doubt = False, 'deadline'
+                        listing = False
+                        # r18c (site owner's r18b review, P2): the doubt only when this cycle wrote to the site (or
+                        # owes an invalidate); otherwise the run ends as at its time limit (Sender.quiet_deadline)
+                        if sender and sender.quiet_deadline():
+                            quiet_end = True
+                        else:
+                            doubt = 'deadline'
                     except ingest.Throttled:
                         print('PR ledger: stopped (rate limited, refused or paused)', flush=True)
                         answers.append('throttled')
@@ -2201,7 +2293,7 @@ def run_cycles(root, repo, main, read, db, sender, clock, monotonic, sleep, budg
                 # r9 (P1-4): a failed step, or a store that cannot be published, invalidates the site's copy. A
                 # cycle whose gate() just posted the invalidate (acknowledged or not) and changed nothing the store
                 # can publish (no complete sweep, no catch-up proven, no failed step) sends nothing more
-                if sender and (doubt or not (held or gated and not changed)):
+                if sender and not quiet_end and (doubt or not (held or gated and not changed)):
                     answers.append(sender.send(db, full, doubt))
                     if answers[-1] in ('throttled', 'budget', 'deadline', 'main-rewound', 'rewind-hold'):
                         break   # r11 (P2): GitHub limited the main binding: stop; r15: a rewound site main stops the

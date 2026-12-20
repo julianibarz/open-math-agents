@@ -1,4 +1,4 @@
-# pr_ledger_put: the PR ledger's probe, invalidate and put contract (contract 12; sender r18)
+# pr_ledger_put: the PR ledger's probe, invalidate and put contract (contract 12; sender r18c)
 
 The sender is `tools/pr_ledger.py` (workflow `.github/workflows/pr-ingest.yml`). The site's receiver is the queue
 Worker's `pr_ledger_put` action and its accept-time reader. `tests/test_pr_ledger.py` `FakeSite` implements the
@@ -70,6 +70,26 @@ body) is still never an acknowledgement. So the off-mode shutdown is green with 
 deployed (rollout step 1). New: an answer whose epoch is **below** one this run has already seen (a site restored
 from a backup, item 20) is no answer (busy): the doubt `epoch-rewound` is owed (exit 7) until a fresh invalidate is
 acknowledged with an epoch above every one seen (section 8, the D1 restore incident).
+
+The sender side of r18c (no change on the wire; the site owner's r18b review, P2s, availability only, read safety
+kept): **a deadline stop before any site write in its cycle posts no invalidate.** r18 turned every `Deadline` (no
+GitHub request at or after the run's deadline) into the doubt `deadline` and invalidated, so a run that simply ran out
+of time left the site reading UNKNOWN until the next run's seed. From r18c, when nothing was written to the site in
+the cycle the deadline cut (no chunk, no invalidate; a probe is not a write) and no invalidate is owed, the run ends as
+it does at its time limit: no invalidate, no debt, exit code as before (0 unless something else set one); the last
+acknowledged site state stays and its 60 min freshness ages it out (section 6). Any site write in that cycle, or a debt,
+keeps r18's `deadline` invalidate. A seed is never left half readable: its chunks are site posts with no GitHub request
+between them (no deadline can fall inside one), and a generation in flight (`gen != done_gen`, an abandoned seed
+included) reads UNKNOWN until a later seed completes (section 6). The same holds for a deadline met at the run's start
+(the main tip check; r18: exit 3 and an invalidate) and in the main binding after the cycle's probe. **A re-run's stale
+GITHUB_SHA sets no rewind hold.** "Re-run failed jobs" keeps the old run's `GITHUB_SHA`, which can be behind the stored
+main tip: r18 set `rewind_hold` on it, a hold only an operator clears. From r18c a main that does not descend from the
+tip first reads GitHub's **live** `refs/heads/main` (one REST read, `git/ref/heads/main`, through the run's budget,
+hourly pace, spacing and deadline). If the live main is the tip or descends from it, the run logs `stale GITHUB_SHA
+(re-run?)`, records the live main as the tip when it moved, and goes on from the live main (also its anchor, section
+7); no hold. Only a live main that is neither the tip nor a descendant of it (truly rewound) sets the hold (exit 6). A
+live read that fails (an error, a rate limit, the budget, the deadline, an answer that is not a commit id) sets the hold
+as r18 did (fail safe), logged with why. The unused `PERSISTENT` set is removed (it was `BOOTSTRAP | LASTING`).
 
 **Contract 11 vs 10 (r12).** Three changes, all checked by the receiver (section 10 lists them):
 - **Every chunk carries `from_at`** (section 2.3): the coverage start of a seed, on its final chunk; `null` on every
@@ -482,7 +502,10 @@ invalidates (`main-rewound`) and exits 6 before it reads anything. Both stay so 
 incident procedure below re-anchors: 040's reset clears `verified_main` and `main_tip`; clearing either by hand
 alone would trust merges the store never recorded. (A re-run of an old workflow job whose checkout is behind the tip
 also exits 6; the tip is not moved back. r18, Neon: such a run sets the hold too, below: a pure force-push to an
-ancestor of the tip looks the same, so the operator clears the hold after checking that main was not rewound.) r16:
+ancestor of the tip looks the same, so the operator clears the hold after checking that main was not rewound. r18c:
+before the hold, the run reads GitHub's live main: if it is the tip or descends from it, the run's main was a stale
+`GITHUB_SHA`, "Re-run failed jobs", logged, and the run goes on from the live main with no hold; a live read that
+fails sets the hold, fail safe.) r16:
 a run whose main has **diverged** from the tip (neither contains the other: a rewind) also sets
 `pr_ingest_ledger.rewind_hold` (r18: as does a main behind the tip, and a site main that does not descend from the
 verified one, `main-not-descendant`); while it is set, every run
@@ -675,7 +698,10 @@ Until step 4 completes the site reads UNKNOWN, which is the safe answer.
   GitHub back-off that would start the next request after the run's deadline stops the run instead (exit 3). r18
   (review P2): **no GitHub request starts at or after the run's deadline** (`Deadline`: the listing stops, the cut
   step is a doubt, `deadline`, invalidated; not exit 3); the site exchanges of that last cycle (its put or
-  invalidate) still go out. Each cap is checked only for what a reservation asks for (r17: an invalidate counted past
+  invalidate) still go out. r18c: the `deadline` doubt only when the cycle the deadline cut already wrote to the
+  site (a chunk or an invalidate) or an invalidate is owed; otherwise no invalidate, nothing owed (the last
+  acknowledged state ages out), as at the run's time limit.
+  Each cap is checked only for what a reservation asks for (r17: an invalidate counted past
   3,000 site exchanges refused every GitHub reservation of the hour). The sweep page slot is **claimed**: `PAGE_SQL`
   updates `pace_page_at` only when the slot is free at the claimer's certified now (or more than 12 s ahead: a clock
   far ahead elsewhere), so of two runners that waited for the same slot one pages and the other waits (r17 wrote

@@ -78,6 +78,7 @@ class FakeGitHub:
         self.on_file_read = None
         self.invisible, self.unreadable = set(), set()
         self.ancestors = {}     # commit -> set of commits it contains (besides itself)
+        self.main = None        # r18c: GitHub's live main head (ledger.REST_MAIN); None: the read fails
 
     def contains(self, ancestor, descendant):
         return ancestor == descendant or ancestor in self.ancestors.get(descendant, set())
@@ -125,6 +126,10 @@ class FakeGitHub:
         failure = self.fail(variables)
         if failure:
             raise failure
+        if query == getattr(ledger, 'REST_MAIN', None):   # r18c: the live main head
+            if self.main is None:
+                raise RuntimeError('GitHub REST read failed')
+            return dict(sha=self.main)
         if query == getattr(ledger, 'REST_COMPARE', None):
             return dict(status='ahead' if self.contains(variables['base'], variables['head']) else 'diverged')
         if query == getattr(ledger, 'REST_HEAD', None):   # r11: the head (r12: and base) the REST pages belong to
@@ -3087,6 +3092,7 @@ class R14ReviewTest(SweepSpeedBase):
             self.assertEqual(self.store.state.get('main_tip'), 'b' * 40)
             self.seed_site()
             pages, calls = self.events.count('page'), len(self.gh.calls)
+            self.gh.main = 'c' * 40                                  # r18c: GitHub's live main is c too: rewound
             answers = run('c' * 40)                                                    # c does not contain b
             self.assertIn('main-rewound', answers)
             self.assertEqual(ledger.exit_code(answers), 6)                             # the base: 0
@@ -3094,8 +3100,8 @@ class R14ReviewTest(SweepSpeedBase):
             self.assertIsNone(self.site.read(['proofs/p0.lean']))
             self.assertEqual(self.events.count('page'), pages)                         # nothing listed
             # r16: two compares (does c contain b? does b contain c? neither: diverged, the rewind hold is set); r18
-            # (Neon P2): one (a main behind the tip sets the hold too)
-            self.assertEqual(len(self.gh.calls), calls + 1)
+            # (Neon P2): one (a main behind the tip sets the hold too); r18c: and the live main read (it is c)
+            self.assertEqual(len(self.gh.calls), calls + 2)
             self.assertTrue(self.store.state.get('rewind_hold'))
             self.assertEqual(self.store.state.get('main_tip'), 'b' * 40)               # kept
         self.assertEqual(ledger.EXIT['main-rewound'], 6)
@@ -3161,7 +3167,7 @@ class R15ReviewTest(SweepSpeedBase):
                 self.assertEqual(a.send(None), 'no-usable-main')
             self.assertEqual(sum('invalidate' in p for p in self.site.posts), 4)
         for why in ('no-usable-main', 'main-behind', 'main-unverified', 'claim-before-coverage'):
-            self.assertIn(why, ledger.PERSISTENT)
+            self.assertIn(why, ledger.BOOTSTRAP | ledger.LASTING)   # r18c: r15-r18b's PERSISTENT (unused)
             self.assertIn(why, ledger.LASTING)
             self.assertNotIn(why, ledger.QUIET)
 
@@ -3886,6 +3892,207 @@ class R18bTest(SweepSpeedBase):
         status = doc.split('## 5. Other status codes', 1)[1].split('## 6.', 1)[0]
         self.assertIn('9 keys', status)
         self.assertIn('never an acknowledgement', status)
+
+
+class R18cTest(SweepSpeedBase):
+    """r18c (the site owner's r18b review, P2s, availability; read safety kept): a Deadline stop before any site write
+    in its cycle ends the run without the 'deadline' invalidate (the last acknowledged site state stays: freshness ages
+    it out), a write in the cycle keeps r18's invalidate; a main behind the stored tip (a "Re-run failed jobs" keeps
+    the old GITHUB_SHA) is checked against GitHub's live main before the rewind hold is set. Each fails on r18b
+    (f06c913) except the guards marked."""
+    HELD = [row('proofs/a.lean', T0 - timedelta(hours=3), 1)]
+
+    def sender(self, contains=None):
+        return ledger.Sender(self.site, clock=lambda: T0 + timedelta(minutes=5), contains=contains)
+
+    def invalidates(self):
+        return [p for p in self.site.posts if 'invalidate' in p]
+
+    # --- (a) the deadline -------------------------------------------------------------------------------------------
+    def test_a_deadline_before_any_site_write_in_the_run_posts_no_invalidate(self):
+        # a store that can publish, the site seeded by an earlier run; this run puts in its first cycle, and its next
+        # cycle's sweep page meets the run's deadline (Spacing raises Deadline before the request). r18: that cycle
+        # invalidated ('deadline'): the site read unknown at once. r18c: nothing was written to the site in that
+        # cycle, so the run ends as at its time limit: the seed stays, nothing owed, exit 0
+        self.seed_site()
+        self.store.state.update(complete_sweep=1, caught_up_sweep=1, through_at=z(T0 - timedelta(minutes=10)))
+        real, pages = ledger.sweep_page, []
+
+        def page(*args, **kwargs):
+            pages.append(len(self.site.posts))
+            if len(pages) == 2:
+                raise ledger.Deadline('the run\'s deadline has passed: no new GitHub request')
+            return real(*args, **kwargs)
+        sender = ledger.Sender(self.site, clock=lambda: T0 + timedelta(minutes=5))
+        with patch.object(ledger, 'sweep_page', page):
+            answers = self.run_ledger(minutes=5, sender=sender)
+        self.assertEqual(answers[-1], 'deadline', answers)
+        self.assertIn('put', answers)                               # the first cycle put
+        posts = len(self.site.posts)
+        self.assertEqual(pages[-1], posts)                          # nothing posted after the deadline (r18: one)
+        self.assertNotIn(invalidated('deadline'), self.site.posts)
+        self.assertIsNotNone(self.site.read(['proofs/p0.lean']))   # the last acknowledged state stays
+        self.assertIsNone(sender.owed)                              # no debt
+        self.assertEqual(ledger.exit_code(answers), 0)
+
+    def test_a_deadline_before_the_first_cycle_posts_no_invalidate(self):
+        # the main tip's ancestry read meets the deadline (r18: Throttled's branch: an invalidate and exit 3)
+        self.seed_site()
+        self.store.state['main_tip'] = 'b' * 40
+        posts = len(self.site.posts)
+
+        def late(*args, **kwargs):
+            raise ledger.Deadline('late')
+        with patch.object(ledger, 'contains', late):
+            answers = self.run_ledger()
+        self.assertEqual(answers, ['deadline'])
+        self.assertEqual(len(self.site.posts), posts)
+        self.assertIsNotNone(self.site.read(['proofs/p0.lean']))
+        self.assertEqual(ledger.exit_code(answers), 0)
+
+    def test_a_deadline_in_the_main_binding_before_any_write_this_cycle_posts_no_invalidate(self):
+        # the cycle's probe found a site main to verify, and the ancestry read hit the deadline: a probe writes
+        # nothing, so no invalidate (r18: 'deadline' invalidated)
+        def late(a, d):
+            raise ledger.Deadline('the run\'s deadline has passed: no new GitHub request')
+        a = self.sender(contains=late)
+        with patch.object(ledger, 'store_view', return_value=view(T0 - timedelta(minutes=2))), \
+                patch.object(ledger, 'ledger_rows', return_value=list(self.HELD)):
+            self.assertEqual(a.send(None), 'put')                   # (no verified main yet: no ancestry read)
+            a.begin_cycle()                                         # the next cycle
+            with patch.object(ledger, 'main_state', return_value=dict(verified='a' * 40, merged=[], history=True)):
+                self.assertEqual(a.send(None), 'deadline')
+        self.assertEqual(self.invalidates(), [])
+        self.assertIsNotNone(self.site.read(['proofs/a.lean']))
+        self.assertIsNone(a.owed)
+        self.assertEqual(ledger.exit_code(['put', 'deadline'] + ledger.unacked(a)), 0)
+
+    def test_a_deadline_after_a_site_write_in_the_same_cycle_still_invalidates(self):
+        # (a guard: r18's behaviour, passes on r18b too) a chunk went out in this cycle (a put, then the cycle's next
+        # exchange: a 409 seed_required's reseed reaches the main binding the same way), then the deadline: doubt
+        def late(a, d):
+            raise ledger.Deadline('the run\'s deadline has passed: no new GitHub request')
+        a = self.sender(contains=late)
+        with patch.object(ledger, 'store_view', return_value=view(T0 - timedelta(minutes=2))), \
+                patch.object(ledger, 'ledger_rows', return_value=list(self.HELD)):
+            self.assertEqual(a.send(None), 'put')
+            with patch.object(ledger, 'main_state', return_value=dict(verified='a' * 40, merged=[], history=True)):
+                self.assertEqual(a.send(None), 'deadline')         # same cycle: no begin_cycle in between
+        self.assertEqual(self.site.posts[-1], invalidated('deadline'))
+        self.assertIsNone(self.site.read(['proofs/a.lean']))
+
+    def test_a_deadline_with_an_invalidate_owed_still_invalidates(self):
+        # (a guard) a debt from an earlier cycle: the deadline's invalidate is still tried (it may pay it)
+        def late(a, d):
+            raise ledger.Deadline('the run\'s deadline has passed: no new GitHub request')
+        a = self.sender(contains=late)
+        with patch.object(ledger, 'store_view', return_value=view(T0 - timedelta(minutes=2))), \
+                patch.object(ledger, 'ledger_rows', return_value=list(self.HELD)):
+            self.assertEqual(a.send(None), 'put')
+            a.begin_cycle()
+            a.owed = 'step-failed'
+            with patch.object(ledger, 'main_state', return_value=dict(verified='a' * 40, merged=[], history=True)):
+                self.assertEqual(a.send(None), 'deadline')
+        self.assertEqual(self.site.posts[-1], invalidated('deadline'))
+
+    def test_a_a_seed_is_never_half_readable(self):
+        # (a guard) a generation in flight (a seed's first chunk landed, not its last) reads unknown: a run that ends
+        # there (no later chunk, no invalidate) leaves nothing half published
+        rows = [row(f'proofs/s{i}.lean', T0 - timedelta(hours=3), i + 1) for i in range(ledger.ROWS_MAX + 1)]
+        state = dict(chunks=0)
+
+        def cut(body):
+            if 'gen' in body:
+                state['chunks'] += 1
+                if state['chunks'] == 2:
+                    raise ledger.SiteBusy('no answer')
+            return self.site(body)
+        a = ledger.Sender(cut, clock=lambda: T0 + timedelta(minutes=5))
+        with patch.object(ledger, 'store_view', return_value=view(T0 - timedelta(minutes=2))), \
+                patch.object(ledger, 'ledger_rows', return_value=rows):
+            self.assertEqual(a.send(None), 'busy')
+        self.assertEqual(state['chunks'], 2)
+        self.assertIsNone(self.site.read(['proofs/s0.lean']))
+
+    # --- (b) a re-run's stale GITHUB_SHA ----------------------------------------------------------------------------
+    def tip(self, live):
+        """Store tip b; this run's GITHUB_SHA a, which b contains (a re-run of an older run); live: GitHub's main."""
+        self.store.state['main_tip'] = 'b' * 40
+        self.gh.push_main('b' * 40, 'a' * 40)
+        self.gh.push_main('c' * 40, 'b' * 40)   # c descends from b
+        self.gh.push_main('d' * 40, 'a' * 40)   # d does not (a rewind to a, then new work)
+        followed = []
+        got = ledger.main_tip(self.store, 'a' * 40, self.gh.contains, live=live, follow=followed.append)
+        return got, followed
+
+    def test_b_stale_github_sha_with_a_live_main_descending_from_the_tip_sets_no_hold(self):
+        got, followed = self.tip(lambda: 'c' * 40)
+        self.assertIsNone(got)                                          # r18: 'main-rewound'
+        self.assertFalse(self.store.state.get('rewind_hold'))           # r18: a hold only an operator clears
+        self.assertEqual(followed, ['c' * 40])                          # the run goes on from the live main
+        self.assertEqual(self.store.state.get('main_tip'), 'c' * 40)    # recorded as the tip
+
+    def test_b_stale_github_sha_with_the_live_main_at_the_tip_sets_no_hold(self):
+        got, followed = self.tip(lambda: 'b' * 40)
+        self.assertIsNone(got)
+        self.assertFalse(self.store.state.get('rewind_hold'))
+        self.assertEqual((followed, self.store.state.get('main_tip')), (['b' * 40], 'b' * 40))
+
+    def test_b_a_live_main_truly_rewound_sets_the_hold(self):
+        # (a guard: r18's hold) the live main is the run's main itself, or one off the tip: rewound
+        for live in ('a' * 40, 'd' * 40):
+            self.store.state['rewind_hold'] = False
+            got, followed = self.tip(lambda: live)
+            self.assertEqual(got, 'main-rewound', live)
+            self.assertTrue(self.store.state.get('rewind_hold'), live)
+            self.assertEqual((followed, self.store.state.get('main_tip')), ([], 'b' * 40))
+
+    def test_b_a_live_main_that_cannot_be_read_sets_the_hold(self):
+        # fail safe: no reader, a read error, a rate limit, the deadline, an answer that is not a commit id
+        def fails(error):
+            def live():
+                raise error
+            return live
+        for live in (None, fails(RuntimeError('GitHub REST read failed')), fails(ingest.Throttled('429')),
+                     fails(ledger.Deadline('late')), fails(ingest.OverBudget('cap')),
+                     lambda: ledger.live_main(lambda *a: dict(sha='not a commit'), 'o/r', None, None)):
+            self.store.state['rewind_hold'] = False
+            got, followed = self.tip(live)
+            self.assertEqual(got, 'main-rewound')
+            self.assertTrue(self.store.state.get('rewind_hold'))
+            self.assertEqual(followed, [])
+
+    def test_b_a_rerun_through_run_goes_on_from_the_live_main(self):
+        # the whole run: tip b, GITHUB_SHA a (a re-run), GitHub's main c: no hold, exit 0, the anchor is c; and with
+        # the live read failing: the hold, exit 6
+        self.store.state['main_tip'] = 'b' * 40
+        self.gh.push_main('b' * 40, 'a' * 40)
+        self.gh.push_main('c' * 40, 'b' * 40)
+        self.gh.main = 'c' * 40
+        sender = self.sender()
+        with patch.object(ledger, 'store_view', side_effect=self.current), \
+                patch.object(ledger, 'ledger_rows', return_value=list(self.HELD)):
+            answers = ledger.run(self.root, 'o/r', 1, 'a' * 40, read=self.gh, db=self.store, sender=sender,
+                                 clock=lambda: T0 + timedelta(minutes=5), monotonic=iter(range(0, 10**6)).__next__,
+                                 sleep=no_sleep)
+            self.assertNotIn('main-rewound', answers)
+            self.assertEqual(ledger.exit_code(answers), 0, answers)
+            self.assertFalse(self.store.state.get('rewind_hold'))
+            self.assertEqual((sender.anchor, self.store.state.get('main_tip')), ('c' * 40, 'c' * 40))
+            self.gh.main = None
+            self.store.state['main_tip'] = 'b' * 40
+            answers = ledger.run(self.root, 'o/r', 1, 'a' * 40, read=self.gh, db=self.store, sender=self.sender(),
+                                 clock=lambda: T0 + timedelta(minutes=5), monotonic=iter(range(0, 10**6)).__next__,
+                                 sleep=no_sleep)
+        self.assertEqual(ledger.exit_code(answers), 6)
+        self.assertTrue(self.store.state.get('rewind_hold'))
+
+    # --- (c) and the docs -------------------------------------------------------------------------------------------
+    def test_c_persistent_is_gone_and_r18c_is_documented(self):
+        self.assertFalse(hasattr(ledger, 'PERSISTENT'))
+        doc = ' '.join((ROOT / 'docs/pr-ledger-put.md').read_text().split())
+        for text in ('The sender side of r18c', 'stale GITHUB_SHA', 'before any site write'):
+            self.assertIn(text, doc)
 
 
 class SwitchTest(unittest.TestCase):
