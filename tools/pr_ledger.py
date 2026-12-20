@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""PR ledger, listing only, and its sender to the site's pr_ledger_put (r15). Run from a trusted main checkout:
+"""PR ledger, listing only, and its sender to the site's pr_ledger_put (r16). Run from a trusted main checkout:
 
     python3 -I tools/pr_ledger.py ROOT OWNER/REPO [--minutes N] [--main SHA] [--no-put]
 
 ROOT/base is main's checkout (only .github/pr-ingest and tools/ are read). .github/pr-ingest 'shadow' records and
 puts; anything else does nothing here ('blobs' is tools/pr_ingest.py's blob mode on the merger, 'use' is refused).
-Needs migrations 039 and r15's 040 (revision 9). The put/probe/invalidate contract the site must implement is
+Needs migrations 039 and r16's 040 (revision 10). The put/probe/invalidate contract the site must implement is
 docs/pr-ledger-put.md (contract 12: every chunk carries the site's invalidation epoch, a seed the doneGen it replaces
 and its final chunk the coverage start, from_at; r14: every chunk and invalidate also carries contract: 12).
 
@@ -77,6 +77,17 @@ waits and is never refused: it is reserved too (the no-040 path and the off mode
 the cap (fail safe). RESERVE_SQL takes the row lock before it reads the hour (the reservation's hour is
 authoritative and never moves back). gate(): a 404 to the bootstrap invalidate goes on at once (the site takes no
 puts); a refusal stops the listing (owed, exit 7). A catch-up over budget stops the run (exit 4).
+r16 (r15 review): the quiet path ("still invalidated, no new post") of a persistent doubt also needs the store not to
+have moved: the store generation of the cycle's snapshot must be the one recorded with the acknowledged invalidate
+(read BEFORE it was posted), and the probe unchanged; otherwise a fresh invalidate, so a seed another sender prepared
+at that epoch from a later (publishable) snapshot gets 409 stale_epoch. A bootstrap doubt (no complete sweep, not
+caught up) may instead keep the same ledger phase (from_sweep, caught_up_sweep, caught_up_through, coverage_from):
+the store was unpublishable for everyone throughout, so its pages do not each post. The site main doubts
+(no-usable-main, main-behind, main-unverified) are persistent too. A refusal (400/401/403/413) closes the gate: no
+GitHub read after it, the invalidate owed, exit 7. A 409 seed_required reseeds in the same send. The rewind hold
+(pr_ingest_ledger.rewind_hold, 040 revision 10): set when this run's main has diverged from the main tip (a rewind;
+a checkout merely behind the tip stops only its own run), kept by 040's reset and cleared only by the import of docs
+section 8: while it is set every run invalidates and exits 6 before anything is read.
 
 Record (039 tables, no git, no blob content). Per PR: number, createdAt, head, base, draft and its changed paths of
 the proofs|statements|reductions shape (every change type), from the GraphQL API alone; for a merged PR also the
@@ -214,9 +225,13 @@ URGENT_SITE_CAP = 10 ** 9  # an invalidate (and its probe) is reserved against t
                            # never refused (safety first: the site must be able to read unknown)
 EXIT = {'throttled': 3, 'budget': 4, 'read-errors': 5, 'no-040': 6,   # pr-ingest.yml waits before the next run
         'main-rewound': 6,   # r15: a main that does not descend from the last one verified (docs section 8)
+        'rewind-hold': 6,    # r16: the rewind's holds are not imported yet (pr_ingest_ledger.rewind_hold, section 8)
         'unacked': 7}   # r11 (P1-E): an invalidate the site did not acknowledge (it may still read the last seed)
 # r15 (review P2): store reasons that last (the same doubt cycle after cycle): one acknowledged invalidate, then a pause
-PERSISTENT = frozenset({'no-complete-sweep', 'not-caught-up', 'hidden', 'claim-before-coverage'})
+# r16 (r15 review P2): and the site main doubts. Quiet only while the store has not moved (Sender.invalidate)
+PERSISTENT = frozenset({'no-complete-sweep', 'not-caught-up', 'hidden', 'claim-before-coverage', 'no-usable-main',
+                        'main-behind', 'main-unverified'})
+BOOTSTRAP = frozenset({'no-complete-sweep', 'not-caught-up'})   # r16: unpublishable whatever the rows: the phase rule
 assert MERGE_LOOKBACK >= MAIN_USABLE + 2 * MARGIN
 # r9 (P2): 040 present AND usable by this role (a missing grant is exit 6, not a loop of read errors). r10 (P2): one
 # has_table_privilege per privilege (a list is true when ANY of them is held)
@@ -233,15 +248,20 @@ NEEDS_040 = """SELECT CASE
         OR NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('merger_handoff.pr_ingest_ledger')
                        AND attname = 'pace_site' AND NOT attisdropped)
         OR NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('merger_handoff.pr_ingest_ledger')
-                       AND attname = 'pace_page_at' AND NOT attisdropped) THEN false
+                       AND attname = 'pace_page_at' AND NOT attisdropped)
+        OR NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('merger_handoff.pr_ingest_ledger')
+                       AND attname = 'rewind_hold' AND NOT attisdropped) THEN false
     WHEN """ + '\n        AND '.join(f"has_table_privilege('merger_handoff.{t}', '{p}')"
                                      for t, ps in _PRIVS for p in ps.split()) + """
         AND has_function_privilege('merger_handoff.pr_ingest_page(jsonb)', 'EXECUTE')
         AND has_function_privilege('merger_handoff.pr_ingest_begin(bigint)', 'EXECUTE')
     THEN true ELSE false END;"""
-REVISION_040 = ("SELECT coalesce((SELECT revision >= 9 FROM merger_handoff.pr_ingest_ledger WHERE singleton), false);")
+REVISION_040 = ("SELECT coalesce((SELECT revision >= 10 FROM merger_handoff.pr_ingest_ledger WHERE singleton), false);")
 # r15: the last main tip a run verified (its own checkout's main): every later run's main must descend from it
-MAIN_TIP_SQL = "SELECT json_build_object('tip', main_tip) FROM merger_handoff.pr_ingest_ledger WHERE singleton;"
+# r16: and the rewind hold (set on a diverged main, cleared only by the import of docs section 8)
+MAIN_TIP_SQL = ("SELECT json_build_object('tip', main_tip, 'hold', rewind_hold) FROM merger_handoff.pr_ingest_ledger "
+                "WHERE singleton;")
+SET_HOLD_SQL = "UPDATE merger_handoff.pr_ingest_ledger SET rewind_hold = true WHERE singleton RETURNING 't';"
 SET_TIP_SQL = ('UPDATE merger_handoff.pr_ingest_ledger SET main_tip = {main}::merger_handoff.oid '
                "WHERE singleton AND main_tip IS NOT DISTINCT FROM {tip}::merger_handoff.oid RETURNING 't';")
 PG_NOW = 'SELECT to_json(clock_timestamp());'   # r10 (P1-3): the database's clock, for certified_now
@@ -305,7 +325,11 @@ class SiteBusy(Exception):
 
 
 class SiteConflict(Exception):
-    """409: a stale generation, out of order, a delta before the seed or on another base gen. Re-probe, then a seed."""
+    """409: a stale generation, out of order, a delta before the seed or on another base gen. Re-probe, then a seed.
+    r16: code, the answer's error (seed_required: the site is unseeded at this epoch; the seed is sent at once)."""
+    def __init__(self, message='', code=None):
+        super().__init__(message)
+        self.code = code
 
 
 class LedgerBudget(ingest.Budget):
@@ -1074,7 +1098,9 @@ def view_of(got):
                 complete_sweep=complete,
                 caught_up=complete > 0 and int(got.get('caught_up_sweep') or 0) >= complete,
                 since=ingest.timestamp(got['coverage_from']) if got.get('coverage_from') else None,
-                hidden=got['hidden'], store_gen=got.get('store_gen'))
+                hidden=got['hidden'], store_gen=got.get('store_gen'),
+                # r16: what decides a bootstrap doubt (Sender.invalidate's phase rule)
+                phase=[got.get(k) for k in ('from_sweep', 'caught_up_sweep', 'through_at', 'coverage_from')])
 
 
 def unpublishable(view):
@@ -1256,7 +1282,11 @@ def site_post(body, site=None, token=oidc_token):
         if error.code == 404:
             raise SiteOff('the site takes no ledger puts now (404)') from None
         if error.code == 409:
-            raise SiteConflict('the site refused the chunk order, generation or base (409)') from None
+            try:
+                code = json.load(error).get('error')
+            except (OSError, ValueError, AttributeError):
+                code = None
+            raise SiteConflict(f'the site refused the chunk order, generation or base (409 {code})', code) from None
         if error.code in (400, 401, 403, 413):
             raise SiteRefused(f'the site refused the put (HTTP {error.code})') from None
         raise SiteBusy(f'HTTP {error.code}') from None
@@ -1359,7 +1389,9 @@ class Sender:
         self.epoch_seen = None     # r14 (P1-3): the greatest epoch any answer showed this sender
         self.quiet = None          # r15 (P2): the last acknowledged invalidate of a PERSISTENT doubt: dict(why, epoch,
                                    # gen, done_gen); the same doubt again posts only when a probe shows the site
-                                   # could have been seeded since (run_cycles pauses 15-30 s between such cycles)
+                                   # could have been seeded since (run_cycles pauses 15-30 s between such cycles);
+                                   # r16: and store_gen / phase, the store it was posted for (read before posting)
+        self.conflict = None       # r16: the last 409's error code (guard)
 
     @property
     def site_main(self):
@@ -1396,6 +1428,7 @@ class Sender:
 
     def guard(self, action):
         """Run one exchange with the site; the outcome name, or None when it went through."""
+        self.conflict = None
         try:
             action()
         except SiteOff as error:
@@ -1411,6 +1444,7 @@ class Sender:
             return self.stopped
         except SiteConflict as error:
             self.forget()
+            self.conflict = getattr(error, 'code', None)
             print(f'PR ledger: {error}: a new seed after a fresh probe', flush=True)
             return 'conflict'
         except SiteCapped as error:
@@ -1426,7 +1460,7 @@ class Sender:
             return 'busy'
         return None
 
-    def invalidate(self, why, probed=False):
+    def invalidate(self, why, probed=False, view=None):
         """r9 (P1-4): make the site read unknown now. Kept until a later seed completes (docs section 3.3); the site's
         epoch moves, so no chunk prepared before it can land after it (contract 10). Acknowledged only by an answer
         with seeded: false and an epoch greater than any this sender has seen (r11, P1-E: a probe first when it has
@@ -1438,7 +1472,15 @@ class Sender:
         since that acknowledgement: seeded, another epoch, or its gen or doneGen moved (another sender's chunk, part
         0 of a seed included). Nothing is cached: every such doubt reads the site's state first. Any other doubt
         posts as r14. run_cycles pauses 15-30 s after a cycle that ended on a persistent store doubt (no post per
-        sweep page)."""
+        sweep page).
+        r16 (r15 review P1): the probe alone cannot see a seed still in flight: another sender may have probed this
+        very epoch and snapshotted a publishable store since (the store moved: hidden, then not, then hidden again),
+        and its chunks land after a quiet cycle. So the same doubt stays quiet only when the store has not moved
+        either: view (the snapshot this doubt was read from, BEFORE any post) has the store_gen recorded with the
+        acknowledged invalidate (also read before it was posted). A bootstrap doubt (BOOTSTRAP: no complete sweep, not
+        caught up) may instead keep the same phase (from_sweep, caught_up_sweep, caught_up_through, coverage_from):
+        caught_up_sweep only rises within one from_sweep, so the store stayed unpublishable for every sender
+        throughout (its sweep pages move store_gen, and must not each post). No view: never quiet."""
         # r12 (P1-7): puts stopped (refused) does not pay a doubt: it stays owed (exit 7). r15 review (P2, a): the
         # hour's site cap (site-cap) stops puts only: an invalidate is still posted (counted past the cap, Pace.site)
         if self.stopped and self.stopped != 'site-cap':
@@ -1446,7 +1488,9 @@ class Sender:
                 self.owed = self.owed or why
             return self.stopped
         quiet = self.quiet if why in PERSISTENT and not self.owed else None
-        if quiet is not None and quiet['why'] == why:
+        if quiet is not None and quiet['why'] == why and view is not None and (
+                view.get('store_gen') is not None and view['store_gen'] == quiet['store_gen']
+                or why in BOOTSTRAP and view.get('phase') is not None and view['phase'] == quiet['phase']):
             if not (probed and self.site):
                 self.urgent = True
                 try:
@@ -1460,7 +1504,7 @@ class Sender:
             if (not site['seeded'] and site['epoch'] == quiet['epoch'] and site['gen'] == quiet['gen']
                     and site['done_gen'] == quiet['done_gen']):
                 print(f'PR ledger: {why}: still invalidated (unseeded at epoch {site["epoch"]}, nothing staged '
-                      'since): no new post', flush=True)
+                      'since, the store unmoved): no new post', flush=True)
                 return why   # nothing could have been seeded since the acknowledgement: no new post
         self.quiet = None
         self.urgent = True
@@ -1489,7 +1533,8 @@ class Sender:
             return failed
         self.full_sent, self.owed = False, None
         if why in PERSISTENT:   # r15 (P2): the pause before the same doubt posts again
-            self.quiet = dict(why=why, epoch=self.site['epoch'], gen=self.site['gen'], done_gen=self.site['done_gen'])
+            self.quiet = dict(why=why, epoch=self.site['epoch'], gen=self.site['gen'], done_gen=self.site['done_gen'],
+                              store_gen=(view or {}).get('store_gen'), phase=(view or {}).get('phase'))
         # r12 (P1-7): said only once the site acknowledged it
         print(f'ALERT PR ledger: {why}: the site is invalidated (reads unknown until the next complete seed)',
               flush=True)
@@ -1565,7 +1610,18 @@ class Sender:
 
     def send(self, db, full=False, doubt=None):
         """One put (one generation, possibly chunked), or an invalidate when the store cannot be published or a step of
-        this cycle failed (doubt). Returns what happened, for the log and the tests."""
+        this cycle failed (doubt). Returns what happened, for the log and the tests. r16 (r15 review P2): a 409
+        seed_required (the site unseeded at the epoch the put read: it reads unknown) is answered at once by a fresh
+        probe and a seed of the store as it is now (still checked publishable), once; r15 left it to a later cycle,
+        and a run ending there exited 0 with the site unseeded."""
+        got = self.send_once(db, full, doubt)
+        if got == 'conflict' and self.conflict == 'seed_required' and not self.stopped:
+            print('PR ledger: the site needs a seed (409 seed_required): a fresh probe and a seed now', flush=True)
+            got = self.send_once(db, True)
+        return got
+
+    def send_once(self, db, full=False, doubt=None):
+        """send()'s one attempt."""
         if self.stopped:
             return self.invalidate(doubt) if doubt else self.stopped   # r12 (P1-7): an unpaid doubt stays owed
         if full:
@@ -1577,9 +1633,10 @@ class Sender:
             # no catch-up after it: nothing is bound or retired before the bootstrap catch-up, bind_main) needs no
             # probe: it posts its own invalidate (r14: every doubt does; invalidate() probes only when this sender has
             # seen no epoch yet), owed (exit 7) when not acknowledged
-            early = unpublishable(store_view(db))
+            first = store_view(db)
+            early = unpublishable(first)
             if early in ('no-complete-sweep', 'not-caught-up'):
-                return self.invalidate(early)
+                return self.invalidate(early, view=first)
             # every cycle that may publish: a fresh epoch and main (r10); the main binding and retirements come
             # first, so a retired merged PR (one over the file cap included) no longer hides the store
             failed = self.guard(self.probe)
@@ -1589,7 +1646,9 @@ class Sender:
                 return failed
             why = self.bind_main(db, self.site['main'])
             if why:
-                got = self.invalidate(why)
+                # r16: the site main doubts are persistent too: the store view read before the probe (and this
+                # cycle's probe) decide whether the same doubt may stay quiet
+                got = self.invalidate(why, probed=True, view=first)
                 # r12 (P2): GitHub's limits stop the run (run_cycles) whether or not the invalidate went through
                 if why in ('throttled', 'budget'):
                     return why
@@ -1613,7 +1672,7 @@ class Sender:
                     print(f"PR ledger: {len(view['hidden'])} live PR(s) whose paths are not all known: {shown}",
                           flush=True)
                 if why:
-                    return self.invalidate(why, probed=True)
+                    return self.invalidate(why, probed=True, view=view)
                 # never past now - MARGIN, whatever either clock says (r10, P1-3: certified)
                 claim = floor_ms(min(view['through'], certified_now(db, self.clock) - timedelta(seconds=MARGIN)))
                 if claim < view['since']:
@@ -1621,7 +1680,7 @@ class Sender:
                     # 400 a seed whose from_at is after its through_at (exit 7). Unknown until the clock passes it
                     print(f'PR ledger: claim {iso_ms(claim)} before the coverage start {iso_ms(view["since"])}: '
                           'nothing to put yet', flush=True)
-                    return self.invalidate('claim-before-coverage', probed=True)
+                    return self.invalidate('claim-before-coverage', probed=True, view=view)
                 if seed or view.get('store_gen') is not None and view['store_gen'] == self.own and (
                         claim >= site['through']):
                     break
@@ -1715,7 +1774,7 @@ def run(root, repo, minutes, main, read=github, db=store, sender=None, clock=utc
         except READ_ERRORS:
             usable = None
         if not usable:
-            print('ALERT PR ledger: migration 040 (r15, revision 9) is not applied or not granted, or the store is '
+            print('ALERT PR ledger: migration 040 (r16, revision 10) is not applied or not granted, or the store is '
                   'unreadable: nothing runs', flush=True)
             if sender:   # r10 (P1-2): the site must not stay readable on a store this run cannot vouch for
                 # r15 review (P2, a): reserved too when the pace columns exist (never refused; without them, or the
@@ -1747,6 +1806,9 @@ def run(root, repo, minutes, main, read=github, db=store, sender=None, clock=utc
                     print(f'ALERT PR ledger: this run\'s main {main} does not descend from the last main tip a run '
                           'verified (rewound?): the ledger stops until the incident procedure (docs section 8)',
                           flush=True)
+                if why == 'rewind-hold':
+                    print('ALERT PR ledger: a rewind of main is not resolved (pr_ingest_ledger.rewind_hold): nothing '
+                          'runs until the rewind\'s holds are imported (docs section 8, step 3)', flush=True)
                 answers.append(sender.send(db, doubt=why))
                 return answers + [{'main-unverified': 'read-errors'}.get(why, why)] + unacked(sender)
         try:
@@ -1764,11 +1826,20 @@ def run(root, repo, minutes, main, read=github, db=store, sender=None, clock=utc
 def main_tip(db, main, contains):
     """r15: None when `main` (this run's own main) is the store's last verified main tip or descends from it (GitHub
     ancestry, contains), and is then recorded as the tip; 'main-rewound' when it does not (the tip is kept). A read
-    error raises (the run invalidates and stops)."""
-    tip = json.loads(db(MAIN_TIP_SQL)).get('tip')
+    error raises (the run invalidates and stops).
+    r16 (the rewind import as a precondition the sender checks): 'rewind-hold' while pr_ingest_ledger.rewind_hold is
+    set (no GitHub read). A main that does not descend from the tip and that the tip does not descend from either
+    (diverged: a rewind) sets the hold, which 040's reset keeps and only the import of docs section 8 clears; a main
+    the tip descends from (an old job's checkout, behind) stops only this run."""
+    got = json.loads(db(MAIN_TIP_SQL))
+    tip = got.get('tip')
+    if got.get('hold'):
+        return 'rewind-hold'
     if tip == main:
         return None
     if tip is not None and not contains(tip, main):
+        if not contains(main, tip) and db(SET_HOLD_SQL).strip() != 't':
+            raise RuntimeError('rewind hold not set')
         return 'main-rewound'
     if db(SET_TIP_SQL.format(main=literal(main), tip='NULL' if tip is None else literal(tip))).strip() != 't':
         raise RuntimeError('main tip moved')
@@ -1854,15 +1925,20 @@ def run_cycles(root, repo, main, read, db, sender, clock, monotonic, sleep, budg
         r15 review (P2, e): the outcome is 'acked' (go on), 'held' (no answer, busy: pause and retry) or 'stop'. A 404
         (site-off: the site takes no ledger puts and reads unknown) is no failure: recording goes on at once, no pause.
         A refusal (the receiver answered 400/401/403/413 or off the contract: SiteRefused) can never be acknowledged
-        in this run: the invalidate stays owed (ALERT), nothing more is read, the run ends (exit 7)."""
+        in this run: the invalidate stays owed (ALERT), nothing more is read, the run ends (exit 7).
+        r16 (r15 review P2): also a refusal anywhere else (a probe or a chunk answered 401, say): r15's gate opened
+        on a stopped sender and the next cycles read GitHub while the old seed could still be readable."""
+        if sender and sender.stopped == 'refused':
+            return None, 'stop'
         if not sender or sender.stopped:
             return None, 'acked'
-        why = unpublishable(store_view(db))
+        view = store_view(db)
+        why = unpublishable(view)
         why = why if why in ('no-complete-sweep', 'not-caught-up') else None
         if not (why or sender.owed):
             return None, 'acked'
         reason = why or sender.owed
-        got = sender.invalidate(reason)
+        got = sender.invalidate(reason, view=view if reason == why else None)
         answers.append(got)
         if got == reason or got == 'site-off':
             return why, 'acked'
@@ -1884,7 +1960,7 @@ def run_cycles(root, repo, main, read, db, sender, clock, monotonic, sleep, budg
                         gated, status = gate()
                         held = status != 'acked'
                         if status == 'stop':   # r15 review (P2, e): a refused invalidate: owed (exit 7), nothing read
-                            print('ALERT PR ledger: the site refused the invalidate: the listing stops (exit 7)',
+                            print('ALERT PR ledger: the site refused the sender: the listing stops (exit 7)',
                                   flush=True)
                             listing = False
                         elif held:
@@ -2007,7 +2083,7 @@ def shutdown_off(db=store, sender=None):
 
 def exit_code(answers):
     # r12 (P1-7): an unacknowledged invalidate first: the site may still read the last seed, whatever else happened
-    for name in ('unacked', 'throttled', 'budget', 'read-errors', 'no-040', 'main-rewound'):
+    for name in ('unacked', 'throttled', 'budget', 'read-errors', 'no-040', 'main-rewound', 'rewind-hold'):
         if name in answers:
             return EXIT[name]
     return 0

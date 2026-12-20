@@ -9,7 +9,7 @@ name: pr-ingest
 # budget (tools/pr_ledger.py REQUESTS, POINTS_RESERVE). One run at a time, ~45 min each, re-dispatched by the `next`
 # job (the half-hourly schedule is the backstop): at once after a clean run; after a 429 / secondary limit / gitmon
 # refusal (exit 3) or the budget or points reserve (exit 4) it first waits until the GraphQL rateLimit.resetAt (at
-# least 5 min, at most 30); after read errors (exit 5) or a failure, 5 min; without migration 040 rev 9 or its grants, or on a rewound main (r15) (exit 6, after
+# least 5 min, at most 30); after read errors (exit 5) or a failure, 5 min; without migration 040 rev 10 or its grants, or on a rewound main (r15) or an unimported rewind (r16) (exit 6, after
 # invalidating the site) it does not dispatch (the schedule retries). Exit 7 (r11): an invalidate the site did not
 # acknowledge (r12: it wins over 3 to 6, so the job fails). Any mode but shadow (r11, P1-E: a stop, the step before a
 # 040 reset) runs the ledger's shutdown (r12: always an acknowledged invalidate; r13/r14: every run posts its own): the job

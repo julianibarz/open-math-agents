@@ -71,6 +71,10 @@ DO $r$ BEGIN
                    AND attname = 'main_tip') THEN   -- r15: the main-tip fence
             EXECUTE 'UPDATE merger_handoff.pr_ingest_ledger SET main_tip = NULL';
         END IF;
+        IF EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'merger_handoff.pr_ingest_ledger'::regclass
+                   AND attname = 'rewind_hold') THEN   -- r16: the rewind hold
+            EXECUTE 'UPDATE merger_handoff.pr_ingest_ledger SET rewind_hold = false';
+        END IF;
     END IF;
     IF to_regclass('merger_handoff.pr_ingest_path_040_backup') IS NOT NULL THEN
         TRUNCATE merger_handoff.pr_ingest_path_040_backup;
@@ -1609,6 +1613,56 @@ class LedgerStoreTest(unittest.TestCase):
         self.assertEqual(ledger.main_tip(store, 'c' * 40, lambda a, d: False), 'main-rewound')
         self.assertEqual(store('SELECT main_tip FROM merger_handoff.pr_ingest_ledger;'), 'b' * 40)
         self.assertIn('main_tip = null', MIGRATION.read_text())
+
+    def test_r16_the_bootstrap_stays_quiet_on_the_real_store_while_pages_move_its_generation(self):
+        # (a guard: passes on the base too) r16's quiet rule needs an unmoved store; every bootstrap page moves
+        # store_gen, so a bootstrap doubt is quiet on its phase instead (from_sweep, caught_up_sweep, claim, coverage
+        # start: STORE_VIEW's own columns), which no page moves: one invalidate per doubt, not one per page
+        now = self.now()
+        for i in range(120):
+            self.gh.add(i + 1, now - 3 * H + i * M, [(f'proofs/p{i}.lean', 'ADDED')])
+        gens = []
+        while True:
+            answer, prs = ledger.sweep_page(self.root, 'o/r', ledger.LedgerBudget(), self.gh, store, self.pager, MAIN,
+                                            **self.owner(r14=True))
+            gens.append(self.gen())
+            if answer == 'complete':
+                break
+            self.assertEqual(self.send(), 'no-complete-sweep')
+        self.assertGreater(len(set(gens)), 2)
+        self.assertEqual(sum('invalidate' in p for p in self.site.posts), 1, len(gens))
+        if hasattr(ledger, 'BOOTSTRAP'):
+            phase = ledger.store_view(store)['phase']
+            self.assertEqual(phase[:2], [int(store('SELECT from_sweep FROM merger_handoff.pr_ingest_ledger;')), 0])
+
+    def test_r16_the_rewind_hold_is_set_on_a_diverged_main_kept_by_the_reset_and_cleared_by_the_import(self):
+        # r15 review (docs): the rewind import is a precondition the SENDER checks. A main behind the tip (an old
+        # job's checkout) stops its run only; a diverged one (a rewind) sets pr_ingest_ledger.rewind_hold, a store
+        # write; 040's reset (the incident's step 2) keeps it; only the import's final statement clears it
+        hold = 'SELECT rewind_hold FROM merger_handoff.pr_ingest_ledger;'
+        self.assertIsNone(ledger.main_tip(store, 'a' * 40, lambda a, d: False))
+        self.assertEqual(ledger.main_tip(store, 'z' * 40, lambda a, d: (a, d) == ('z' * 40, 'a' * 40)),
+                         'main-rewound')                                         # behind: no hold
+        self.assertEqual(store(hold), 'f')
+        before = self.gen()
+        self.assertEqual(ledger.main_tip(store, 'c' * 40, lambda a, d: False), 'main-rewound')   # diverged
+        self.assertEqual(store(hold), 't')
+        self.assertEqual(self.gen(), before + 1)
+        self.assertEqual(ledger.main_tip(store, 'a' * 40, lambda a, d: True), 'rewind-hold')
+        store('UPDATE merger_handoff.pr_ingest_ledger SET revision = 3;')
+        apply(MIGRATION)                                                         # the incident's reset
+        self.assertEqual(store('SELECT main_tip IS NULL AND revision = 10 FROM merger_handoff.pr_ingest_ledger;'),
+                         't')
+        self.assertEqual(store(hold), 't')                                       # kept
+        calls = []
+        self.assertEqual(ledger.main_tip(store, 'c' * 40, lambda a, d: calls.append((a, d)) or True), 'rewind-hold')
+        self.assertEqual(calls, [])                                              # no GitHub read
+        doc = (ROOT / 'docs/pr-ledger-put.md').read_text()
+        clear = 'UPDATE merger_handoff.pr_ingest_ledger SET rewind_hold = false WHERE singleton;'
+        self.assertIn(clear, doc)
+        store(clear)                                                             # the import's final statement
+        self.assertIsNone(ledger.main_tip(store, 'c' * 40, lambda a, d: True))
+        self.assertEqual(store('SELECT main_tip FROM merger_handoff.pr_ingest_ledger;'), 'c' * 40)
 
 if __name__ == '__main__':
     unittest.main()

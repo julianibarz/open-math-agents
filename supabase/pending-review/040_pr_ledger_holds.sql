@@ -1,6 +1,11 @@
--- 040: PR ledger holds, sweep margin, filing times and the r15 rescan (pr-ingest r15). 20 Dec 2026. PENDING REVIEW,
--- NOT APPLIED. Revision 9. Needs 039 (applied live; 039 itself is not edited). Idempotent; also upgrades a database
--- that has r7's to r14's 040 (revision 1 to 8), which then gets the same reset as 039 alone.
+-- 040: PR ledger holds, sweep margin, filing times and the r16 rescan (pr-ingest r16). 20 Dec 2026. PENDING REVIEW,
+-- NOT APPLIED. Revision 10. Needs 039 (applied live; 039 itself is not edited). Idempotent; also upgrades a database
+-- that has r7's to r15's 040 (revision 1 to 9), which then gets the same reset as 039 alone.
+-- r16: pr_ingest_ledger.rewind_hold (the r15 review: the rewind import of docs section 8 is a precondition the sender
+--    checks). tools/pr_ledger.py sets it when a run's main has diverged from main_tip (a rewind); while it is set every
+--    run invalidates the site and exits 6 before reading anything. The reset below KEEPS it (the incident procedure
+--    resets the store, then imports the holds, and only the import's final statement clears it). A store write (the
+--    ledger row trigger bumps store_gen). The reset below (first application of revision 10) restarts the coverage.
 -- r15: store_gen moves once per TRANSACTION (review P2: r14's statement triggers updated the one ledger row once per
 --    statement, thousands of times per chunk inside PL/pgSQL loops) and on every write that changes what a put
 --    publishes (review P1-2: r14 had no bump for the ledger's and the state's own columns: coverage_from moved by
@@ -82,7 +87,7 @@
 -- 3. pr_ingest_ledger (one row): from_sweep, the first sweep the ledger may build on; caught_up_sweep, the last
 --    complete sweep a catch-up begun after it has certified (r9, P1-2: nothing is put after a complete sweep until
 --    then); caught_up_through (r11), the filing floor and (r12) the claim; coverage_from (r12); store_gen (r14);
---    revision (9); main_tip (r15). Applying this file to a database whose row is missing or older (039 alone, r7-r14's 040)
+--    revision (10); main_tip (r15); rewind_hold (r16). Applying this file to a database whose row is missing or older (039 alone, r7-r15's 040)
 --    invalidates everything
 --    recorded before: the sweep in flight is abandoned (cursor, scan_started and
 --    last_created cleared: a pre-migration sweep cannot complete into the watermark), from_sweep = the next sweep,
@@ -153,6 +158,7 @@ alter table merger_handoff.pr_ingest_ledger add column if not exists pace_github
 alter table merger_handoff.pr_ingest_ledger add column if not exists pace_site integer not null default 0;
 alter table merger_handoff.pr_ingest_ledger add column if not exists pace_page_at timestamptz;   -- sweep speed r15
 alter table merger_handoff.pr_ingest_ledger add column if not exists main_tip merger_handoff.oid;     -- r15
+alter table merger_handoff.pr_ingest_ledger add column if not exists rewind_hold boolean not null default false;  -- r16
 create table if not exists merger_handoff.pr_ingest_path_040_backup (
     pr integer not null,
     path text not null,
@@ -161,16 +167,17 @@ create table if not exists merger_handoff.pr_ingest_path_040_backup (
 );
 do $$
 begin
-    if not exists (select from merger_handoff.pr_ingest_ledger where revision >= 9) then
-        -- first application of revision 9 (039 alone, r7-r14's 040): nothing recorded before may be built on
+    if not exists (select from merger_handoff.pr_ingest_ledger where revision >= 10) then
+        -- first application of revision 10 (039 alone, r7-r15's 040): nothing recorded before may be built on
+        -- (r16: rewind_hold is kept: only the import of docs section 8 clears it)
         insert into merger_handoff.pr_ingest_path_040_backup (pr, path, filing_at)
             select pr, path, filing_at from merger_handoff.pr_ingest_path on conflict do nothing;
         update merger_handoff.pr_ingest_state set cursor = null, scan_started = null, last_created = null,
             through_at = null, generation = generation + 1 where singleton;
         insert into merger_handoff.pr_ingest_ledger (singleton, from_sweep, applied_at, caught_up_sweep, revision)
-            select true, s.sweep + 1, clock_timestamp(), 0, 9 from merger_handoff.pr_ingest_state s where s.singleton
+            select true, s.sweep + 1, clock_timestamp(), 0, 10 from merger_handoff.pr_ingest_state s where s.singleton
             on conflict (singleton) do update set from_sweep = excluded.from_sweep, applied_at = excluded.applied_at,
-                caught_up_sweep = 0, revision = 9, verified_main = null, sweep_of = null, sweep_listed_at = null,
+                caught_up_sweep = 0, revision = 10, verified_main = null, sweep_of = null, sweep_listed_at = null,
                 caught_up_through = null, coverage_from = null, main_tip = null,
                 store_gen = merger_handoff.pr_ingest_ledger.store_gen + 1;
         update merger_handoff.pr_ingest_path a set filing_at = r.created_at, absent_at = null
@@ -388,7 +395,7 @@ create trigger pr_ingest_ledger_gen before update on merger_handoff.pr_ingest_le
 do $$
 begin
     if to_regclass('merger_handoff.schema_version') is not null then
-        insert into merger_handoff.schema_version (migration, revision) values ('040', 9)
+        insert into merger_handoff.schema_version (migration, revision) values ('040', 10)
             on conflict (migration) do update
             set revision = greatest(merger_handoff.schema_version.revision, excluded.revision);
     end if;

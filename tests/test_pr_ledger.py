@@ -235,7 +235,10 @@ class FakeStore:
         if query == getattr(ledger, 'PG_NOW', None):   # r10: the database's clock (far ahead: the runner's wins)
             return json.dumps('2100-01-01T00:00:00Z')
         if query == getattr(ledger, 'MAIN_TIP_SQL', None):   # r15: the last main tip a run verified
-            return json.dumps(dict(tip=self.state.get('main_tip')))
+            return json.dumps(dict(tip=self.state.get('main_tip'), hold=self.state.get('rewind_hold', False)))
+        if 'SET rewind_hold = true' in query:   # r16: the rewind hold (a diverged main)
+            self.state['rewind_hold'] = True
+            return 't'
         if 'SET main_tip' in query:
             self.state['main_tip'] = bytes.fromhex(re.search(r"decode\('([0-9a-f]+)'", query)[1]).decode()
             return 't'
@@ -353,7 +356,7 @@ class FakeSite:
 
     def conflict(self, code):
         self.refused.append(code)
-        raise ledger.SiteConflict(f'409 {code}')
+        raise ledger.SiteConflict(f'409 {code}', code)   # r16: the code, as site_post reads it from the answer
 
     def raw(self, text):
         """r15 (receiver item 21): a request body as sent (JSON text): a duplicate key anywhere is a 400 (a decoder
@@ -1539,7 +1542,8 @@ class R8ReviewTest(unittest.TestCase):
     def test_p2_needs_040_checks_the_revision_and_the_grants(self):
         for needed in ("has_table_privilege('merger_handoff.pr_ingest_gone'", "'caught_up_sweep'", "'absent_at'"):
             self.assertIn(needed, ledger.NEEDS_040)
-        self.assertIn('revision >= 9', ledger.REVISION_040)   # r15
+        self.assertIn('revision >= 10', ledger.REVISION_040)   # r16 (r15: 9)
+        self.assertIn("'rewind_hold'", ledger.NEEDS_040)
         self.assertEqual(ledger.exit_code(['no-040']), 6)
 
 
@@ -2295,7 +2299,7 @@ class R13ReviewTest(unittest.TestCase):
     def test_p1_4_and_p1_5_the_rollout_and_the_main_rewind_are_documented(self):
         doc = (ROOT / 'docs/pr-ledger-put.md').read_text()
         rollout = ' '.join(doc.split('## Rollout of contract 12', 1)[1].split('\n## ', 1)[0].split())
-        for step in ('`.github/pr-ingest` to `off`', 'answer `contract: 12` for 10 min', 'revision 9',
+        for step in ('`.github/pr-ingest` to `off`', 'answer `contract: 12` for 10 min', 'revision 10',
                      'dispatch'):
             self.assertIn(step, rollout)
         self.assertIn('Incident: a rewind of main', doc)
@@ -2574,9 +2578,10 @@ class SweepSpeedR14ReviewTest(SweepSpeedBase):
 
     def test_p1_2_no_hidden_invalidate_in_the_catch_up_step(self):
         # the r13 fix merged an invalidate into catch_up_and_read (idle: trusted); r14: gate() posts the cycle's
-        # invalidate first, and nothing in the catch-up step posts one
+        # invalidate first, and nothing in the catch-up step posts one. r16: the store view it was read from goes
+        # with it (the quiet rule), nothing else
         with patch.object(ledger.Sender, 'invalidate', autospec=True,
-                          side_effect=lambda s, why, **kw: self.assertEqual(kw, {}) or why):
+                          side_effect=lambda s, why, **kw: self.assertLessEqual(set(kw), {'view'}) or why):
             self.run_ledger()
 
     def test_p1_3_an_ahead_pace_never_skips_the_bootstrap_invalidate(self):
@@ -3044,10 +3049,184 @@ class R14ReviewTest(SweepSpeedBase):
             self.assertEqual(self.site.posts[-1], invalidated('main-rewound'))
             self.assertIsNone(self.site.read(['proofs/p0.lean']))
             self.assertEqual(self.events.count('page'), pages)                         # nothing listed
-            self.assertEqual(len(self.gh.calls), calls + 1)                            # the one compare
+            # r16: two compares (does c contain b? does b contain c? neither: diverged, the rewind hold is set)
+            self.assertEqual(len(self.gh.calls), calls + 2)
             self.assertEqual(self.store.state.get('main_tip'), 'b' * 40)               # kept
         self.assertEqual(ledger.EXIT['main-rewound'], 6)
         self.assertEqual(ledger.exit_code(['put', 'main-rewound']), 6)
+
+
+class R15ReviewTest(SweepSpeedBase):
+    """pr-ingest r15 review (Codex + Neon, against r15 + receiver c12 9c9cae7; on the sweep-speed base 0326a57), fixed
+    in r16: the sender-side items. Each fails on the base and passes on r16, except the bootstrap-rate guard
+    (marked)."""
+    def sender(self, post=None, clock=None):
+        return ledger.Sender(post or self.site, clock=clock or (lambda: T0 + timedelta(minutes=5)))
+
+    def test_p1_a_quiet_doubt_never_lets_a_seed_in_flight_land(self):
+        # Codex: A invalidates on hidden (epoch 1); B probes epoch 1 and prepares a seed of a later, publishable store
+        # (delayed on the wire); A sees hidden again with an unchanged probe and posted nothing (r15); B's seed then
+        # landed and the path it omits read free. r16: the store moved since A's acknowledged invalidate (store_gen),
+        # so A posts a fresh one, and B's chunk gets 409 stale_epoch
+        held = [row('proofs/a.lean', T0 - timedelta(hours=3), 1), row('proofs/x.lean', T0 - timedelta(hours=2), 7)]
+        current, rows = [view(T0, store_gen=1)], [list(held)]
+        a = self.sender()
+        with patch.object(ledger, 'store_view', side_effect=lambda db: current[0]), \
+                patch.object(ledger, 'ledger_rows', side_effect=lambda db, prs=None: list(rows[0])):
+            self.assertEqual(a.send(None), 'put')
+            self.assertEqual(self.site.read(['proofs/x.lean'])['proofs/x.lean'], ledger.iso_ms(T0 - timedelta(hours=2)))
+            current[0] = view(T0, hidden=[dict(pr=9, reason='too-many-files')], store_gen=2)
+            self.assertEqual(a.send(None), 'hidden')                       # epoch 1, acknowledged
+            epoch = self.site.epoch
+            # B: probes epoch 1, then snapshots a publishable store (gen 3) whose seed omits x.lean; delayed
+            late = []
+
+            def delayed(body):
+                if 'gen' in body:
+                    late.append(body)
+                    raise ledger.SiteBusy('timeout')                     # on the wire, not answered yet
+                return self.site(body)
+            b = self.sender(delayed)
+            current[0], rows[0] = view(T0, store_gen=3), held[:1]
+            self.assertEqual(b.send(None), 'busy')
+            self.assertEqual(late[0]['epoch'], epoch)
+            current[0], rows[0] = view(T0, hidden=[dict(pr=9, reason='too-many-files')], store_gen=4), list(held)
+            self.assertEqual(a.send(None), 'hidden')                       # the probe alone shows nothing new
+            self.assertGreater(self.site.epoch, epoch)                     # r15: no post, epoch 1 kept
+            with self.assertRaises(ledger.SiteConflict):                   # r15: 200, and the seed completed
+                self.site(late[0])
+            self.assertEqual(self.site.refused[-1], 'stale_epoch')
+            self.assertIsNone(self.site.read(['proofs/x.lean']))           # r15: x.lean read free
+            # the store unmoved: the same doubt stays quiet (one probe, no post)
+            posts = len(self.site.posts)
+            self.assertEqual(a.send(None), 'hidden')
+            self.assertEqual([p for p in self.site.posts[posts:] if 'invalidate' in p], [])
+
+    def test_p2_the_site_main_doubts_are_persistent_while_the_store_is_unmoved(self):
+        # r15 review P2: no-usable-main (and main-behind, main-unverified) posted an invalidate every cycle. r16: one,
+        # then probes, as the store's persistent doubts; a store that moved posts again
+        current = [view(T0, store_gen=5)]
+        a = self.sender()
+        self.site.main_sha = None
+        with patch.object(ledger, 'store_view', side_effect=lambda db: current[0]), \
+                patch.object(ledger, 'ledger_rows', return_value=[row('proofs/p0.lean', T0 - timedelta(hours=3), 1)]):
+            for _ in range(4):
+                self.assertEqual(a.send(None), 'no-usable-main')
+            self.assertEqual(sum('invalidate' in p for p in self.site.posts), 1)   # r15: 4
+            current[0] = view(T0, store_gen=6)
+            self.assertEqual(a.send(None), 'no-usable-main')
+            self.assertEqual(sum('invalidate' in p for p in self.site.posts), 2)
+        for why in ('no-usable-main', 'main-behind', 'main-unverified'):
+            self.assertIn(why, ledger.PERSISTENT)
+
+    def test_p1_the_bootstrap_stays_quiet_while_its_pages_move_the_store(self):
+        # (a guard, passes on the base too: there the quiet rule ignored the store) r16's store rule must not turn the
+        # bootstrap back into one invalidate a page: every page moves store_gen, but the phase (from_sweep,
+        # caught_up_sweep, the claim, the coverage start) stays, and nothing can be published by anyone meanwhile
+        for i in range(60, 400):
+            self.gh.add(i + 1, T0 - timedelta(hours=2, minutes=-i % 50), [(f'proofs/p{i}.lean', 'ADDED')])
+        gens, plain = [], self.current
+
+        def current(db):
+            s = self.store.state
+            v = plain(db)
+            gens.append(s['store_gen'])
+            return dict(v, store_gen=s['store_gen'], phase=[1, s['caught_up_sweep'], None, None])
+        with patch.object(self, 'current', side_effect=current):
+            self.run_ledger(minutes=3)
+        before = self.events[:self.events.index('complete')]
+        self.assertGreater(before.count('page'), 8)
+        self.assertGreater(len(set(gens)), 8)
+        self.assertEqual(before.count('invalidate'), 1, before)
+
+    def test_p2_a_refusal_keeps_the_gate_closed(self):
+        # Codex: a 401 to a chunk stopped the puts, but gate() then opened on the stopped sender and the run went on
+        # reading GitHub (7 reads) while the old seed could still be read; r16: nothing read after it, owed, exit 7
+        self.seed_site()
+        self.store.state.update(complete_sweep=1, caught_up_sweep=1, through_at=z(T0 - timedelta(minutes=10)))
+        at = []
+
+        def refusing(body):
+            if 'gen' in body:
+                at.append(len(self.gh.calls))
+                raise ledger.SiteRefused('the site refused the put (HTTP 401)')
+            return self.site(body)
+        answers = self.run_ledger(minutes=5, sender=self.sender(refusing))
+        self.assertEqual(len(at), 1, answers)
+        self.assertEqual(len(self.gh.calls), at[0], answers)        # r15: GitHub reads after the refusal
+        self.assertEqual(ledger.exit_code(answers), 7)
+
+    def test_p2_seed_required_reseeds_in_the_same_send(self):
+        # r15 review P2: a 409 seed_required (the site unseeded at the epoch the put read) ended the send with
+        # 'conflict', nothing owed: a run ending there exited 0 and the site stayed unseeded. r16: probe, seed now
+        rows = [row('proofs/a.lean', T0 - timedelta(hours=1), 5)]
+        a = self.sender()
+        with patch.object(ledger, 'store_view', return_value=view(T0 - timedelta(minutes=2))), \
+                patch.object(ledger, 'ledger_rows', return_value=rows):
+            self.assertEqual(a.send(None), 'put')
+            raced = []
+
+            def racing(body):
+                got = self.site(body)
+                if 'probe' in body and not raced:
+                    raced.append(1)
+                    self.site.seeded = False                     # unseeded at this epoch after the probe
+                return got
+            a.post = racing
+            a.dirty.add(5)
+            self.assertEqual(a.send(None), 'put')                # r15: 'conflict'
+        self.assertIn('seed_required', self.site.refused)
+        self.assertTrue(self.site.posts[-1]['seed'] and self.site.seeded)
+        self.assertIsNotNone(self.site.read(['proofs/a.lean']))
+        # the code comes from the receiver's 409 body (section 5: {"error": "seed_required"})
+        boom = ledger.urllib.error.HTTPError('u', 409, 'x', {}, io.BytesIO(b'{"ok": false, "error": "seed_required"}'))
+        with patch.object(ledger.urllib.request, 'urlopen', side_effect=boom), \
+                self.assertRaises(ledger.SiteConflict) as raised:
+            ledger.site_post(dict(through_at='x', rows=[]), site='https://s', token=lambda: 'jwt')
+        self.assertEqual(getattr(raised.exception, 'code', None), 'seed_required')
+
+    def test_the_rewind_import_is_a_precondition_the_sender_checks(self):
+        # r15 review (docs): coverage must stay off until the rewind's holds are imported; r15 only said so. r16: a
+        # diverged main sets pr_ingest_ledger.rewind_hold (kept by 040's reset, cleared only by the import's final
+        # SQL); while it is set every run invalidates and exits 6 before any GitHub read
+        def run(main):
+            return ledger.run(self.root, 'o/r', 1, main, read=self.gh, db=self.store, sender=self.sender(),
+                              clock=lambda: T0 + timedelta(minutes=5), monotonic=iter(range(0, 10**6)).__next__,
+                              sleep=no_sleep)
+        with patch.object(ledger, 'store_view', side_effect=self.current), \
+                patch.object(ledger, 'ledger_rows', return_value=[row('proofs/p0.lean', T0 - timedelta(hours=3), 1)]):
+            self.assertEqual(ledger.exit_code(run('a' * 40)), 0)
+            self.gh.push_main('b' * 40, 'a' * 40)
+            self.assertEqual(ledger.exit_code(run('b' * 40)), 0)
+            self.assertEqual(ledger.exit_code(run('a' * 40)), 6)            # behind the tip: this run only
+            self.assertFalse(self.store.state.get('rewind_hold'))
+            self.assertEqual(ledger.exit_code(run('c' * 40)), 6)            # diverged: a rewind, the hold is set
+            self.assertTrue(self.store.state.get('rewind_hold'))
+            self.store.state['main_tip'] = None                              # the incident's 040 reset (keeps it)
+            self.seed_site()
+            calls, pages = len(self.gh.calls), self.events.count('page')
+            answers = run('c' * 40)
+            self.assertIn('rewind-hold', answers)                            # r15: exit 0, a seed after a sweep
+            self.assertEqual(ledger.exit_code(answers), 6)
+            self.assertEqual(self.site.posts[-1], invalidated('rewind-hold'))
+            self.assertIsNone(self.site.read(['proofs/p0.lean']))
+            self.assertEqual((len(self.gh.calls), self.events.count('page')), (calls, pages))
+            self.store.state['rewind_hold'] = False                          # the import's final SQL
+            self.assertEqual(ledger.exit_code(run('c' * 40)), 0)
+
+    def test_the_rollout_and_the_receiver_items_of_r16_are_documented(self):
+        doc = (ROOT / 'docs/pr-ledger-put.md').read_text()
+        rollout = ' '.join(doc.split('## Rollout of contract 12', 1)[1].split('\n## ', 1)[0].split())
+        for text in ('REQUIRED before step 2', 'a c12 seed is readable', 'not `seeded: true` alone',
+                     'The c12 migration itself is a no-op'):
+            self.assertIn(text, rollout)
+        self.assertNotIn('Its migration invalidates', rollout)
+        incident = ' '.join(doc.split('**Incident: a rewind of main', 1)[1].split('\n## ', 1)[0].split())
+        for text in ('SET rewind_hold = true', 'SET rewind_hold = false', 'exit 6'):
+            self.assertIn(text, incident)
+        receiver = ' '.join(doc.split('**Receiver must (r16', 1)[1].split('\n## ', 1)[0].split())
+        for text in ('max(epoch + 1, now_ms)', 'invalidates first'):
+            self.assertIn(text, receiver)
 
 
 class SwitchTest(unittest.TestCase):

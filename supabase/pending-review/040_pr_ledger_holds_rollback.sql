@@ -1,4 +1,4 @@
--- Rollback of 040_pr_ledger_holds.sql (revision 9; also undoes revisions 1-8). PENDING REVIEW, NOT APPLIED. Idempotent.
+-- Rollback of 040_pr_ledger_holds.sql (revision 10; also undoes revisions 1-9). PENDING REVIEW, NOT APPLIED. Idempotent.
 -- r14: drops the store-generation triggers and their function first (they write pr_ingest_ledger, dropped below).
 -- r15: also the one on pr_ingest_state (039's table, which stays) and the ledger row's own trigger function.
 -- Restores the filing times 040 first reset (pr_ingest_path_040_backup: 039's own, or r7's / r8's 040's when 040 was

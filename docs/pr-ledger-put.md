@@ -1,4 +1,4 @@
-# pr_ledger_put: the PR ledger's probe, invalidate and put contract (contract 12; sender r15)
+# pr_ledger_put: the PR ledger's probe, invalidate and put contract (contract 12; sender r16)
 
 The sender is `tools/pr_ledger.py` (workflow `.github/workflows/pr-ingest.yml`). The site's receiver is the queue
 Worker's `pr_ledger_put` action and its accept-time reader. `tests/test_pr_ledger.py` `FakeSite` implements the
@@ -31,6 +31,13 @@ one acknowledged invalidate and then posts again only when a probe shows the sit
 receiver 400s; a main that does not descend from the last one verified stops the ledger (exit 6, section 8). The
 receiver asks of the r14 review (`c12_gen`, duplicate keys, a backup restore, the rollback SQL) are section 10,
 items 19-24, with vectors 67-77.
+
+The sender side of r16 (no change on the wire; the r15 review): a persistent doubt stays quiet (no new invalidate)
+only while the store has not moved since its acknowledged invalidate, as well as the probe (section 2.2); a refusal
+keeps the run from reading anything more (exit 7); a 409 `seed_required` is answered by a seed at once; the rewind
+import of section 8 is a precondition the sender checks (`pr_ingest_ledger.rewind_hold`, 040 revision 10). The
+rollout below is corrected (step 1 is required; contract 12's migration invalidates nothing; the rollout ends on a
+readable c12 seed), and section 10 item 25 is new (the receiver's invalidate epoch, and a restore).
 
 **Contract 11 vs 10 (r12).** Three changes, all checked by the receiver (section 10 lists them):
 - **Every chunk carries `from_at`** (section 2.3): the coverage start of a seed, on its final chunk; `null` on every
@@ -81,19 +88,27 @@ changes (a push, a re-add, r13: a close).
 An r12 or r13 sender also speaks contract 11, so nothing on the wire fences old code out unless the receiver and the
 sender both move to contract 12 together, with the ledger stopped in between. Do every step, in order:
 
-1. **Stop the ledger.** Switch `.github/pr-ingest` to `off` on main, and wait until no pr-ingest.yml run is in flight
-   (the workflow's own off-mode run ends green: its shutdown got an acknowledged invalidate from the current
-   receiver, or a 404; exit 7 means it did not, and the old seed may stay readable until it ages out, 60 min). Cancel
-   nothing by hand while a run is putting.
-2. **Deploy the contract-12 Worker** (section 10, items 13-17; r15: and items 19-24), then **confirm that probes answer `contract: 12` for
-   10 min** (a probe every minute or so; every answer must be 12, so old isolates have drained). Its migration
-   invalidates (`epoch + 1`, `seeded = false`, `next_part = null`, `from = null`, staged rows deleted).
-3. **Apply 040 revision 9** (`supabase/pending-review/040_pr_ledger_holds.sql`; r15: revision 9, whose first
-   application resets the store, as revisions 7 and 8 did: the next run seeds after a full sweep and a catch-up), then re-run the grant block
-   (the ledger's role also needs UPDATE on `pr_ingest_ledger`, as before; the store-generation triggers run as the
-   writer's role).
-4. **Land r15** (tools/pr_ledger.py, contract 12) **and dispatch**: switch `.github/pr-ingest` back to `shadow` and
+1. **Stop the ledger (REQUIRED before step 2).** Switch `.github/pr-ingest` to `off` on main, and wait until no
+   pr-ingest.yml run is in flight and the workflow's own off-mode run has ended **green** (its shutdown got an
+   acknowledged invalidate from the current receiver, or a 404; exit 7 means it did not, and the old seed may stay
+   readable until it ages out, 60 min: then do not go on). Cancel nothing by hand while a run is putting. Step 2 must
+   not start before this step's green off-mode run: the c12 Worker's deploy invalidates nothing itself (below).
+2. **Deploy the contract-12 Worker** (section 10, items 13-17; r15: and items 19-24; r16: and item 25), then
+   **confirm that probes answer `contract: 12` for 10 min** (a probe every minute or so; every answer must be 12, so
+   old isolates have drained). The c12 migration itself is a no-op for the coverage: there is no rollout
+   invalidation any more (r15, item 19); coverage written by older code reads UNKNOWN because its `done_gen` was
+   never a contract-12 generation (`c12_gen` != `done_gen`), until the first contract-12 seed completes.
+3. **Apply 040 revision 10** (`supabase/pending-review/040_pr_ledger_holds.sql`; r16: revision 10, whose first
+   application resets the store, as revisions 7 to 9 did, and keeps `rewind_hold`: the next run seeds after a full
+   sweep and a catch-up), then re-run the grant block (the ledger's role also needs UPDATE on `pr_ingest_ledger`, as
+   before; the store-generation triggers run as the writer's role).
+4. **Land r16** (tools/pr_ledger.py, contract 12) **and dispatch**: switch `.github/pr-ingest` back to `shadow` and
    dispatch pr-ingest.yml once. Its first cycles invalidate (no complete sweep yet), then it seeds.
+5. **The rollout is complete only when a c12 seed is readable**: the receiver's own read answers known for a held
+   path (`ledgerKnown`, or a `prLedgerRead` of a path a live PR holds, giving its filing; that needs `seeded`,
+   `c12_gen = done_gen`, a `from` and a fresh `through`), not `seeded: true` alone in a probe (a probe's raw `seeded`
+   says nothing of `c12_gen`). Until then the site reads UNKNOWN, which is safe but is not coverage (about 2.1-2.5 h
+   for the first sweep at 59k PRs).
 
 Rollback reverses it: `off` and a green off-mode run first, then the receiver (its rollback invalidates and clears
 `from`, section 10 item 12), then 040's rollback. A sender left running against a receiver of another contract
@@ -184,6 +199,23 @@ followed by a 15-30 s pause (r14 posted a probe and an invalidate on every sweep
 invalidate is not an ALERT (the site takes no puts and reads unknown). New reasons: `claim-before-coverage` (the
 claim, certified now - 120 s on this runner, is earlier than the coverage start another runner's clock set: the
 seed would carry `from_at` after `through_at`, a 400) and `main-rewound` (section 8).
+
+Sender r16 (r15 review P1): a probe cannot see a seed still on the wire. Another sender may have probed the very
+epoch of the acknowledged invalidate and then read a **publishable** store (the store moved: hidden, then not, then
+hidden again); its chunks land after a quiet cycle, and the path its seed omits reads free. So the same doubt stays
+quiet only when **both** hold: the probe is unchanged (`seeded: false`, the same epoch, `gen` and `doneGen`), **and
+the store generation (`store_gen`) of the snapshot this cycle's doubt was read from equals the one recorded with the
+acknowledged invalidate** (also read before that invalidate was posted). Otherwise it posts a fresh invalidate, and a
+delayed chunk gets 409 `stale_epoch`. A bootstrap doubt (`no-complete-sweep`, `not-caught-up`) may instead keep the
+same ledger phase (`from_sweep`, `caught_up_sweep`, the claim, the coverage start): its sweep pages move `store_gen`,
+but while the phase stays the store is unpublishable for every sender, so the bootstrap still posts one invalidate
+per doubt (about 1-2 an hour), not one per page. The site main doubts `no-usable-main`, `main-behind` and
+`main-unverified` follow the same rule (r15 posted one per cycle). A refusal (400/401/403/413, or an answer off the
+contract) anywhere in a cycle (a chunk or a probe too, not only the invalidate) closes the gate: no GitHub read after
+it, the invalidate stays owed, exit 7 (r15 read GitHub for the rest of the run). A 409 `seed_required` (the site
+unseeded at the epoch the put read: it reads unknown) is answered at once by a fresh probe and a seed of the store as
+it is then (r15 waited for a later cycle; a run that ended there exited 0 with the site unseeded). New reason:
+`rewind-hold` (section 8).
 
 ### 2.3 Chunk
 
@@ -363,7 +395,10 @@ tip a run verified (`pr_ingest_ledger.main_tip`, the run's own checkout); a run 
 invalidates (`main-rewound`) and exits 6 before it reads anything. Both stay so (every run exits 6) until the
 incident procedure below re-anchors: 040's reset clears `verified_main` and `main_tip`; clearing either by hand
 alone would trust merges the store never recorded. (A re-run of an old workflow job whose checkout is behind the tip
-also exits 6, for that run only: the tip is not moved back.)
+also exits 6, for that run only: the tip is not moved back.) r16: a run whose main has **diverged** from the tip
+(neither contains the other: a rewind) also sets `pr_ingest_ledger.rewind_hold`; while it is set, every run
+invalidates (`rewind-hold`) and exits 6 before any GitHub read, whatever `main_tip` says. 040's reset keeps it; only
+the import of the incident procedure (step 3) clears it.
 
 **Rewinds of GitHub's main and older history (r13).** A rewind after the ledger's first verified main is the
 receiver's `main_invalidate` (the receiver resets on a rewound main) and the sender's `main-not-descendant`. A rewind
@@ -379,9 +414,12 @@ paths again, but a merge older than the bootstrap catch-up's lookback (60 min be
 by the reset store, has no store row, and its paths read free (r14 review P1-3: a PR merged at 10:00 and dropped by
 the rewind reads free after a noon reset). r15 detects a rewind (exit 6, above); the procedure, in this order:
 
-1. switch `.github/pr-ingest` to `off` and wait for a green off-mode run (the site reads UNKNOWN, acknowledged);
+1. switch `.github/pr-ingest` to `off` and wait for a green off-mode run (the site reads UNKNOWN, acknowledged), and
+   set the hold if no run has (r16; a rewind found by a person first):
+   `UPDATE merger_handoff.pr_ingest_ledger SET rewind_hold = true WHERE singleton;`
 2. reset the store: `UPDATE merger_handoff.pr_ingest_ledger SET revision = 3;`, then re-apply 040 (its first
-   application of revision 9 resets everything, `verified_main` and `main_tip` included, as above);
+   application of revision 10 resets everything, `verified_main` and `main_tip` included, as above; it keeps
+   `rewind_hold`);
 3. **import the rewind's holds (a precondition for step 4)**: every proof path that differs between the pre-rewind
    main `PRE` (the last tip before the force-push: `pr_ingest_ledger.main_tip` before step 2, or the push's own
    "forced update" line) and the post-rewind main `POST` is held, by a synthetic hold that the ledger never reads
@@ -413,8 +451,13 @@ the rewind reads free after a noon reset). r15 detects a rewind (exit 6, above);
    INSERT INTO merger_handoff.pr_ingest_gone (pr, observed_at, state, checked_at)
        SELECT pr, observed_at, 'OPEN', now() FROM merger_handoff.pr_ingest_pr WHERE pr = N;
    SELECT count(*) FROM merger_handoff.pr_ingest_path WHERE pr = N;   -- = wc -l < rewind-paths.txt
+   UPDATE merger_handoff.pr_ingest_ledger SET rewind_hold = false WHERE singleton;   -- r16: the import is done
    COMMIT;
    ```
+
+   The last statement (r16) is what lets the ledger run again: until it commits, every run invalidates and exits 6
+   (`rewind-hold`), in any mode the workflow runs it, so coverage cannot start before the holds are in. Run it only
+   in this transaction, after the count matches;
 
    The row is an open hold (state `OPEN`: open elsewhere) on every listed path, filed in 2000: every receipt on
    those paths reads held (never free) for as long as it stays. It has a gone row at its observation, so it is
@@ -425,11 +468,11 @@ the rewind reads free after a noon reset). r15 detects a rewind (exit 6, above);
    `pr_ingest_path` and `pr_ingest_pr`, in that order) and import it again after the reset, or the ledger tries to read PR N from GitHub and fails every cycle (unknown, never free);
 4. switch back to `shadow`: the next run records the post-rewind main as its tip and reseeds after a full sweep and
    its catch-up (whose merge lookback starts from the rewound main's history). **Coverage stays off until step 3 is
-   done**: do not switch to `shadow` before the holds are imported.
+   done**: do not switch to `shadow` before the holds are imported (r16: the sender checks it, `rewind_hold`, exit 6).
 
 Until step 4 completes the site reads UNKNOWN, which is the safe answer.
 
-## 9. What the sender guarantees (r15)
+## 9. What the sender guarantees (r16)
 
 - **One sender**: the `pr-ingest` concurrency group and a file lock. r13 (review P1-2), for a second sender anyway: a
   delta only on the site generation and epoch of this sender's own last complete put (`doneGen`, `epoch`). r14
@@ -456,6 +499,13 @@ Until step 4 completes the site reads UNKNOWN, which is the safe answer.
 - **The main tip (r15)**: the store keeps the last main tip a run verified (`pr_ingest_ledger.main_tip`): a run whose
   main does not descend from it (GitHub compare), or a site main that does not descend from the verified one,
   invalidates and stops (exit 6) until the incident procedure of section 8 re-anchors (040's reset clears both).
+  r16: a main that has diverged from the tip also sets `pr_ingest_ledger.rewind_hold`, which the reset keeps: every
+  run then invalidates (`rewind-hold`) and exits 6 before reading anything, until the rewind's holds are imported
+  (section 8, step 3, whose last statement clears it).
+- **Quiet doubts (r16, review P1)**: a persistent doubt posts no new invalidate only when the probe is unchanged
+  and the store has not moved since the acknowledged one (the same `store_gen`; a bootstrap doubt: the same phase).
+  Any store write in between may have let another sender snapshot a publishable store at that epoch: a fresh
+  invalidate then fences its chunks (409 `stale_epoch`).
 - **The claim and the coverage start (r15, review P2)**: a claim earlier than the coverage start (a runner whose clock
   is behind the one that set it, by as little as 1 s) is not sent: the site would 400 a seed whose `from_at` is after
   its `through_at` (and the run exit 7). The sender invalidates (`claim-before-coverage`) and tries again later.
@@ -622,9 +672,10 @@ the wire; these are for the site (the sender's repository does not change receiv
     `done_gen` without touching `c12_gen`, so it reads UNKNOWN by construction, until the next contract-12 seed.
     Rollback and restore then need no memory. Vectors 74-76.
 20. **After a backup restore** of the receiver's database (D1 time travel or an export): stop every publisher
-    (`.github/pr-ingest` `off`, and no pr-ingest.yml run in flight), then invalidate (`epoch + 1`, `seeded = false`,
-    `next_part = null`, `from = null`, staged rows deleted) before anything reads it, and only then switch the
-    ledger back on. A restored head may hold an older epoch that a chunk prepared since would match.
+    (`.github/pr-ingest` `off`, and no pr-ingest.yml run in flight), then invalidate (r16, item 25: `epoch =
+    max(epoch + 1, now_ms)`, `seeded = false`, `next_part = null`, `from = null`, staged rows deleted) before anything
+    reads it, and only then switch the ledger back on. A restored head may hold an older epoch that a chunk prepared
+    since would match.
 21. **Reject duplicate JSON keys after decoding**: a body with any key twice (`"contract": 12, "contract": 1.2e1`,
     `"contract": 11, "contract": 12`, a duplicated `gen` or `reason`) is a 400. Tokenize the body (or decode with a
     duplicate check) and require exactly one `contract`, one `gen` and one `reason` where they belong; a decoder that
@@ -637,6 +688,16 @@ the wire; these are for the site (the sender's repository does not change receiv
     sends one (it invalidates with `claim-before-coverage` instead).
 24. **Accept any positive integer `pr`** in a row: the incident procedure of section 8 imports synthetic holds with
     numbers above 999,999,999 (never a GitHub PR). And **run vectors 1-77** against the receiver's own route.
+
+**Receiver must (r16, from the review of r15 + receiver c12 `9c9cae7`)**, on top of items 1-24 (receiver P2; the
+sender does not change the wire):
+
+25. **An invalidate sets `epoch = max(epoch + 1, now_ms)`** (the receiver's clock in milliseconds since 1970), not
+    `epoch + 1` alone, and the restore procedure (item 20) invalidates first, before the ledger is switched back on.
+    A restored backup brings back an old epoch; with `epoch + 1` a chunk prepared (and fenced) at an epoch after the
+    backup could match the restored head's next epoch and be accepted again. With `now_ms` every invalidate after a
+    restore lands above any epoch issued before it (epochs stay integers, increasing, below 2^53). The sender only
+    needs each acknowledged epoch to be greater than any it has seen, which holds.
 
 What the wire shows of the r12 review (vectors 35-41): every invalidate moves the epoch, also on an unseeded site
 (a second shutdown voids a seed staged since the first, review P1-3), and a delta on a `base_gen` that is not the
