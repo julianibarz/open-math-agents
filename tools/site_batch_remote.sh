@@ -502,12 +502,15 @@ r_submit() {
     fi
     # (the wait for verdicts or room is over, or the server went silent: no more parts; the main loop ends the wait)
     if (( r_until > 0 && $(date +%s) >= r_until )) || (( r_silent > r_lost )); then return 3; fi
+    (( r_mhold )) && return 3   # (held for the send margin: no capacity call either)
     if ! r_cap; then r_room=$r_limit; fi   # (no capacity answer: the POST's own 429 bounds it)
     # (the send margin: a part that cannot be checked before the wait's end is not sent; its files keep their place,
     # no try used, and nothing more is sent in this wait: r_mhold)
-    if (( r_mhold )) || { local sm; sm=$(r_send_margin); (( sm > 0 && r_until > 0 && r_until - $(date +%s) < sm )); }; then
-      (( r_mhold )) || log "checking server: ${#left[@]} files not sent: $(( r_until - $(date +%s) ))s left of the wait, under the send margin (${sm}s: queue ${r_qall:-unread}): they keep their place"
-      r_mhold=1; return 3
+    if { local sm; sm=$(r_send_margin); (( sm > 0 && r_until > 0 && r_until - $(date +%s) < sm )); }; then
+      log "checking server: ${#left[@]} files not sent: $(( r_until - $(date +%s) ))s left of the wait, under the send margin (${sm}s: queue ${r_qall:-unread}): they keep their place"
+      # (r_backoff: a claim held back so ends with exit 7 when nothing of it was checked, as the deadline's own
+      # refusals: the lane does not claim again at once into the same margin)
+      r_mhold=1; r_backoff=1; return 3
     fi
     # (a part waits for SITE_REMOTE_MIN_PART files' room, never for more than can ever fit: the server's limit less
     # this claim's own files in flight, which hold their room until they end)
@@ -1284,6 +1287,9 @@ remote_checks() {
       if (( resv )); then land_until=$r_until; fi
       r_wave; land_until=0; r_drain; continue
     fi
+    # (held back for the send margin with nothing in flight: no verdict to wait for, the wait ends now, before the pauses
+    # below: a file waiting for a prerequisite would not be sent after them either)
+    if (( n == 0 && r_mhold )); then why=margin; log "the send margin: nothing in flight, the wait ends ($(r_unlanded) accepted files land)"; break; fi
     # (the lane's overlap: nothing in flight, but files of this claim wait to be sent for a prerequisite accepted here,
     # which a wave did not land while the lane's previous claim landed: the loop waits for that landing, a pause at a
     # time, within its own limits above, instead of ending and giving those files back; the wave above then lands it)
@@ -1297,8 +1303,6 @@ remote_checks() {
       ovw=$(r_budget $(( r_last_wave + r_dep_min - now ))); if (( ovw >= 1 )); then sleep "$ovw"; continue; fi
     fi
     (( n == 0 && rs != 3 )) && break
-    # (held back for the send margin with nothing in flight: no verdict to wait for, the wait ends now)
-    if (( n == 0 && r_mhold )); then why=margin; log "the send margin: nothing in flight, the wait ends ($(r_unlanded) accepted files land)"; break; fi
     (( $(date +%s) >= r_until )) && continue   # (the wait is over: never a poll or a nap past it; the top ends it)
     if (( n > 0 )); then r_poll; else r_nap; fi
   done
@@ -1319,7 +1323,7 @@ remote_checks() {
       if [[ $r_acc == check && $why != deadline && $why != stop ]]; then r_local "$ri" "no verdict from the checking server within ${r_wait}s"
       elif [[ $why == lost || $why == wait ]]; then infra+=("$ri")
       else keep_place "$ri" "no verdict from the checking server in this run: tried again"; fi
-    elif (( r_mhold )) && [[ $why == margin || $why == wait || $why == reserve ]] && r_ready "$ri"; then
+    elif (( r_mhold )) && [[ $why == margin || $why == wait || $why == reserve || $why == lost ]] && r_ready "$ri"; then
       keep_place "$ri" "not sent: too near the end of the wait for the checking server to check it in time (send margin): tried again"
     elif [[ $why == reserve ]] && r_ready "$ri"; then
       if [[ $r_acc == check ]]; then r_local "$ri" "the run's time left was kept for the checks here"

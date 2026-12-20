@@ -2837,12 +2837,14 @@ fi
 # keep their place (no try used, no infra deferral) and the claim ends at once, not at the wait's end. (b) auto: the
 # server's queue (queued_all = limit 120 less room 3 = 117) times 13 s plus 180 s (1701 s) is more than a 600 s wait:
 # nothing sent; with 1 s a queued file (297 s, raised to 300) under it: sent, landed. (c) check mode: no margin.
+# (a) also: exit 7 (backs off, SM1 review P2).
 if want 106; then
 setup
 printf '%s\n' "1061 proofs/s2.lean alice p-s2" "1062 proofs/s3.lean bob p-s3" | claim
 t0=$(date +%s); SITE_REMOTE_SEND_MARGIN=30 SITE_REMOTE_WAIT_MAX=10 SITE_REMOTE_ACCEPT=land run
 (( $(date +%s) - t0 < 8 )) || fail "106a: the claim ran $(( $(date +%s) - t0 )) s (want: ends at once, not at the wait's end)"
 (( $(posts) == 0 && $(local_checks) == 0 )) || fail "106a: posts $(posts), local $(local_checks)"
+(( RC == 7 )) || fail "106a: exit $RC (want 7: the lane backs off instead of claiming again at once into the margin)"
 smsg="defer not sent: too near the end of the wait for the checking server to check it in time (send margin): tried again"
 [[ $(reported 1061) == "$smsg" && $(reported 1062) == "$smsg" ]] || fail "106a: $(reported 1061) / $(reported 1062)"
 grep -q "files not sent: .*under the send margin (30s" "$fx/err" || fail "106a: no log line: $(grep -i margin "$fx/err")"
