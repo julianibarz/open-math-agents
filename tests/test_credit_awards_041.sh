@@ -6,12 +6,20 @@
 # 041: applied twice (the same state, the backfill once); every award call is logged once per (source, problem, link),
 # the second registration of a reduction that oma_reductions skips (on conflict (id) do nothing) included; an award
 # later set to 'rejected' stays in the log; a '#closed' parent credit is source 'closed'; the log refuses update,
-# delete and truncate (the owner too); its functions pin search_path; its sequence is not anon's or authenticated's.
+# delete and truncate (the owner too, also a no-row "where false"); its functions pin search_path and nobody but the
+# owner can execute them; they refuse to run as the trigger of any other table (no forged log row, no caller code run
+# as the owner through a pg_temp type); its lock modes are measured with pg_locks (readers run on, writers wait).
 # 042: applied twice; oma_credit_check can SELECT the log (every row) and nothing else, cannot write it, and
-# tools/credit_check.py's AWARD_LOG_FULL_VIEW is true for it; the cron's awards export read as it is complete.
-# Rollbacks: 041's refuses without -v confirm_exported=1 (drops nothing); 042's then 041's (twice each) drop the role,
-# the log and its triggers, and keep every award.
+# tools/credit_check.py's AWARD_LOG_FULL_VIEW is true for it; the cron's awards export read as it is complete; a role
+# made beforehand with anything extra (a grant, an owned object, CREATE, a default privilege) is refused.
+# Every file refuses to run outside one transaction (no -1). Rollbacks: 041's refuses unless confirm_exported is
+# exactly 1 and export_file is set; it exports the log itself under locks that stop every writer (a writer that holds
+# a lock makes it time out and keep the log; a writer arriving during it waits and lands after); 042's then 041's
+# (twice each) drop the role, the log and its triggers, and keep every award.
 # Run: PGHOST=... PGPORT=... PGUSER=<superuser> bash tests/test_credit_awards_041.sh
+#  With OMA_TEST_OWNER=<name>, the migrations, 041, 042 and the rollbacks run as a new NON-superuser role of that name
+#  (LOGIN CREATEROLE, owner of the test database, Supabase-like default privileges to anon, authenticated and
+#  service_role), as Supabase's postgres; the role is created here (refused if it exists) and dropped at the end.
 set -euo pipefail
 export PGOPTIONS="${PGOPTIONS:-} -c client_min_messages=warning"
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -19,28 +27,84 @@ db=credit_awards_test_$$
 dir=$repo/supabase/pending-review
 fail() { echo "FAIL: $* (line ${BASH_LINENO[0]})" >&2; exit 1; }
 tmp=$(mktemp -d)
-[[ $(psql -XAtq -d postgres -c "select count(*) from pg_roles where rolname = 'oma_credit_check'") == 0 ]] \
+own=${OMA_TEST_OWNER:-}
+su() { psql -XAtq -v ON_ERROR_STOP=1 "$@"; }   # (as PGUSER, the superuser)
+[[ $(su -d postgres -c "select count(*) from pg_roles where rolname = 'oma_credit_check'") == 0 ]] \
   || { echo "FAIL: the role oma_credit_check exists in this cluster (use a throwaway cluster)" >&2; exit 1; }
+if [[ -n $own ]]; then
+  [[ $(su -d postgres -c "select count(*) from pg_roles where rolname = '$own'") == 0 ]] \
+    || { echo "FAIL: the role $own exists in this cluster" >&2; exit 1; }
+fi
 cleanup() { dropdb --if-exists "$db" >/dev/null 2>&1 || true
-            psql -XAtq -d postgres -c "drop role if exists oma_credit_check" >/dev/null 2>&1 || true; rm -rf "$tmp"; }
+            psql -XAtq -d postgres -c "drop role if exists oma_credit_check" >/dev/null 2>&1 || true
+            psql -XAtq -d postgres -c "drop role if exists oma_test_cc_atk" >/dev/null 2>&1 || true
+            psql -XAtq -d postgres -c "drop role if exists oma_test_cc_writer" >/dev/null 2>&1 || true
+            [[ -z $own ]] || psql -XAtq -d postgres -c "drop role if exists $own" >/dev/null 2>&1 || true
+            rm -rf "$tmp"; }
 trap cleanup EXIT
-createdb "$db"
-q() { psql -XAtq -v ON_ERROR_STOP=1 -d "$db" "$@"; }
+if [[ -n $own ]]; then
+  su -d postgres -c "create role $own login createrole nosuperuser nobypassrls" >/dev/null
+  createdb -O "$own" "$db"
+  ownu=(-U "$own")
+else
+  createdb "$db"; ownu=()
+fi
+q() { psql -XAtq -v ON_ERROR_STOP=1 "${ownu[@]}" -d "$db" "$@"; }   # (as the owner)
+qs() { su -d "$db" "$@"; }                                           # (as the superuser)
+[[ -z $own || $(q -c "select rolsuper from pg_roles where rolname = current_user") == f ]] || fail "the owner is a superuser"
 # (Supabase's roles, which the migrations grant to and revoke from: created when missing, as on Supabase)
-psql -XAtq -v ON_ERROR_STOP=1 -d "$db" -c "do \$\$ begin
+qs -c "do \$\$ begin
   if not exists (select 1 from pg_roles where rolname = 'anon') then create role anon nologin; end if;
   if not exists (select 1 from pg_roles where rolname = 'authenticated') then create role authenticated nologin; end if;
   if not exists (select 1 from pg_roles where rolname = 'service_role') then create role service_role nologin; end if;
 end \$\$" >/dev/null
+# (Supabase's default privileges: everything the owner creates in public is granted to anon, authenticated, service_role)
+q -c "alter default privileges in schema public grant all on tables to anon, authenticated, service_role;
+      alter default privileges in schema public grant all on sequences to anon, authenticated, service_role;
+      alter default privileges in schema public grant all on functions to anon, authenticated, service_role;" >/dev/null
 for m in 001_init.sql 004_pnp_parity.sql 035_events_once.sql; do q -1 -f "$repo/supabase/migrations/$m" >/dev/null; done
+# probe <app> <file> [psql args]: runs <file> in one transaction (-1) with a 4 s pg_sleep before COMMIT, in the
+# background (its pid in probe_pid); once it sleeps, sets locks to the locks it holds on the award tables and the log
+# (table:mode)
+probe() { local app=$1 f=$2; shift 2
+  PGAPPNAME=$app psql -XAtq -v ON_ERROR_STOP=1 "${ownu[@]}" -1 -d "$db" "$@" -f "$f" -c "select pg_sleep(4)" \
+    > "$tmp/$app.out" 2>&1 & probe_pid=$!
+  for _ in $(seq 1 100); do
+    [[ $(qs -c "select count(*) from pg_stat_activity where application_name = '$app' and query like '%pg_sleep%'") == 1 ]] && break
+    sleep 0.1
+  done
+  locks=$(qs -c "select string_agg(c.relname || ':' || l.mode, ' ' order by c.relname, l.mode) from pg_locks l
+           join pg_class c on c.oid = l.relation join pg_stat_activity a on a.pid = l.pid
+          where a.application_name = '$app' and l.granted
+            and c.relname in ('oma_solutions', 'oma_reductions', 'oma_events', 'oma_credit_awards')"); }
 SITE=https://lefttosolve.com REPO=https://github.com/example/open-math-agents
 
 # awards recorded before the log: a first solve and a reduction (backfilled)
 q -c "insert into oma_solutions (problem_id, handle, pr_url, verdict) values ('old', 'h1', '$REPO/pull/1', 'accepted');
       insert into oma_solutions (problem_id, handle, pr_url, verdict) values ('gone', 'h1', '$REPO/pull/2', 'rejected');
       select oma_register_reduction('old.R1', 'old', 'h1', '$REPO/pull/3', 'M', '[\"a\", \"b\"]'::json, 2);" >/dev/null
-q -1 -f "$dir/041_credit_awards.sql" >/dev/null
-q -1 -f "$dir/041_credit_awards.sql" >/dev/null
+# outside one transaction (no -1): refused, exit 3, nothing applied
+rc=0; q -f "$dir/041_credit_awards.sql" > "$tmp/out" 2>&1 || rc=$?
+[[ $rc == 3 && $(q -c "select to_regclass('public.oma_credit_awards') is null") == t ]] || fail "041 without -1: rc $rc"
+grep -q "041 must run as one transaction" "$tmp/out" || fail "041 without -1: $(cat "$tmp/out")"
+rc=0; psql -XAtq "${ownu[@]}" -d "$db" -f "$dir/041_credit_awards.sql" > "$tmp/out" 2>&1 || rc=$?   # (no ON_ERROR_STOP given)
+[[ $rc == 3 && $(q -c "select to_regclass('public.oma_credit_awards') is null") == t ]] || fail "041 without -1 or ON_ERROR_STOP: rc $rc"
+echo "ok: 041 refuses outside one transaction (no -1; also without ON_ERROR_STOP): exit 3, nothing applied"
+
+# the first apply, measured: the locks it holds until COMMIT; a reader runs, a writer waits (lock_timeout 1 s here)
+probe oma041probe "$dir/041_credit_awards.sql"
+[[ $(q -c "set lock_timeout = '1s'; select count(*) from oma_solutions; select count(*) from oma_reductions; select count(*) from oma_events" | wc -l) == 3 ]] \
+  || fail "a reader was blocked by 041"
+if q -c "set lock_timeout = '1s'; insert into oma_events (kind, problem_id, handle) values ('probe', 'probe', 'probe')" >/dev/null 2>&1; then
+  fail "a writer was not blocked by 041"; fi
+wait $probe_pid || fail "041's first apply: $(cat "$tmp/oma041probe.out")"
+[[ $locks == "oma_events:AccessShareLock oma_events:ShareRowExclusiveLock oma_reductions:AccessShareLock oma_reductions:ShareRowExclusiveLock oma_solutions:AccessShareLock oma_solutions:ShareRowExclusiveLock" ]] \
+  || fail "041's locks: $locks"
+echo "ok: 041's locks until COMMIT (pg_locks; the log is new, invisible to others): $locks; a reader of the award tables ran, a writer waited"
+probe oma041probe2 "$dir/041_credit_awards.sql"
+wait $probe_pid || fail "041's second apply: $(cat "$tmp/oma041probe2.out")"
+[[ $locks != *AccessExclusive* && $locks == *oma_credit_awards:ShareRowExclusiveLock* ]] || fail "041's locks on a re-run: $locks"
+echo "ok: 041's locks on a re-run (no ACCESS EXCLUSIVE, so the log's readers run on): $locks"
 [[ $(q -c "select string_agg(source || ':' || problem_id || ':' || backfilled, ' ' order by source, problem_id) from oma_credit_awards") \
    == "reduction:old.R1:true solution:old:true" ]] || fail "backfill: $(q -c 'table oma_credit_awards')"
 echo "ok: 041 applies twice; the awards already recorded are backfilled once (a rejected row is not an award)"
@@ -75,21 +139,96 @@ for op in "update oma_credit_awards set link = 'x'" "delete from oma_credit_awar
 done
 echo "ok: the log refuses update, delete and truncate"
 
-for op in "update oma_credit_awards set kept = kept" "delete from oma_credit_awards where false or true"; do
+for op in "update oma_credit_awards set kept = kept" "delete from oma_credit_awards where false or true" \
+          "delete from oma_credit_awards where false" "update oma_credit_awards set kept = kept where false"; do
   if q -c "$op" >/dev/null 2>&1; then fail "the owner could: $op"; fi
 done
 [[ $(q -c "select count(*) from pg_proc where proname in ('oma_credit_awards_frozen', 'oma_credit_award_solution',
         'oma_credit_award_reduction', 'oma_credit_award_event')
-        and proconfig @> array['search_path=pg_catalog, public, pg_temp']") == 4 ]] || fail "search_path not pinned"
-for r in anon authenticated public; do
+        and proconfig = array['search_path=pg_catalog, pg_temp']") == 4 ]] || fail "search_path not pinned"
+for r in anon authenticated service_role public; do
   [[ $(q -c "select has_sequence_privilege('$r', 'public.oma_credit_awards_id_seq', 'USAGE,SELECT,UPDATE')
-             or has_table_privilege('$r', 'public.oma_credit_awards', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE')") == f ]] \
-    || fail "$r has a privilege on the log or its sequence"
+             or has_table_privilege('$r', 'public.oma_credit_awards', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+             or has_any_column_privilege('$r', 'public.oma_credit_awards', 'SELECT,INSERT,UPDATE,REFERENCES')
+             or has_function_privilege('$r', 'public.oma_credit_awards_frozen()', 'EXECUTE')
+             or has_function_privilege('$r', 'public.oma_credit_award_solution()', 'EXECUTE')
+             or has_function_privilege('$r', 'public.oma_credit_award_reduction()', 'EXECUTE')
+             or has_function_privilege('$r', 'public.oma_credit_award_event()', 'EXECUTE')") == f ]] \
+    || fail "$r has a privilege on the log, its sequence or its functions"
 done
-echo "ok: 041 hygiene: the owner cannot update or delete either; the 4 functions pin search_path; anon, authenticated and PUBLIC have nothing on the log or its sequence"
+echo "ok: 041 hygiene: the owner cannot update or delete either (also a no-row 'where false'); the 4 functions pin search_path = pg_catalog, pg_temp; anon, authenticated, service_role and PUBLIC have nothing on the log, its sequence or the 4 functions"
 
-# 042: the cron's read-only login
-q -1 -f "$dir/042_credit_check_role.sql" >/dev/null
+# a writer without EXECUTE on the award functions (like service_role: BYPASSRLS, a table grant) still fires them
+qs -c "create role oma_test_cc_writer nologin bypassrls; grant usage on schema public to oma_test_cc_writer;
+       grant insert, select on public.oma_solutions to oma_test_cc_writer" >/dev/null
+[[ $(qs -c "select has_function_privilege('oma_test_cc_writer', 'public.oma_credit_award_solution()', 'EXECUTE')") == f ]] || fail "writer has EXECUTE"
+qs -c "set role oma_test_cc_writer" -c "insert into public.oma_solutions (problem_id, handle, pr_url, verdict) values ('SR', 'h6', '$REPO/pull/66', 'accepted')" >/dev/null
+qs -c "revoke all on public.oma_solutions from oma_test_cc_writer; revoke all on schema public from oma_test_cc_writer; drop role oma_test_cc_writer" >/dev/null
+[[ $(q -c "select count(*) from oma_credit_awards where problem_id = 'SR' and source = 'solution'") == 1 ]] || fail "the writer's award not logged"
+echo "ok: a direct insert by a writer without EXECUTE on the award functions is still logged (firing a trigger needs no EXECUTE)"
+
+# forging: a caller with EXECUTE (granted here on purpose, as if the revoke were missing) attaches each award function
+# to its own temp table; also through a pg_temp enum whose implicit cast to text runs caller code (as the owner, on
+# b599234). Each must refuse before reading NEW: no log row, no caller code run.
+qs -c "create role oma_test_cc_atk nologin; grant usage on schema public to oma_test_cc_atk;
+       grant execute on function public.oma_credit_award_solution(), public.oma_credit_award_reduction(),
+         public.oma_credit_award_event() to oma_test_cc_atk" >/dev/null
+n_log=$(q -c "select count(*) from oma_credit_awards")
+forge() {  # forge <role> <temp table columns> <award function> <values>
+  qs -c "set role $1" -c "begin read write" -c "create temp table forge ($2)" \
+     -c "create trigger forge before insert on forge for each row execute function public.$3()" \
+     -c "insert into forge values ($4)" -c "commit" > "$tmp/forge.out" 2>&1 && return 0 || return 1; }
+for r in oma_test_cc_atk; do
+  forge $r "verdict text, pr_url text, problem_id text, handle text" oma_credit_award_solution "'accepted', 'FORGED', 'f', 'evil'" \
+    && fail "forged through oma_credit_award_solution"; grep -q "not the trigger of public.oma_solutions" "$tmp/forge.out" || fail "$(cat "$tmp/forge.out")"
+  forge $r "id text, pr_url text, handle text" oma_credit_award_reduction "'f.R1', 'FORGED', 'evil'" \
+    && fail "forged through oma_credit_award_reduction"; grep -q "not the trigger of public.oma_reductions" "$tmp/forge.out" || fail "$(cat "$tmp/forge.out")"
+  forge $r "kind text, problem_id text, detail text, handle text" oma_credit_award_event "'formalized', 'f', 'FORGED', 'evil'" \
+    && fail "forged through oma_credit_award_event"; grep -q "not the trigger of public.oma_events" "$tmp/forge.out" || fail "$(cat "$tmp/forge.out")"
+done
+qs -c "set role oma_test_cc_atk" -c "begin read write" -c "create type pg_temp.forge_e as enum ('x')" \
+   -c "create function pg_temp.forge_cast(pg_temp.forge_e) returns text language plpgsql as \$f\$ begin
+         raise warning 'ESCALATION current_user=%', current_user; return 'FORGED'; end \$f\$" \
+   -c "create cast (pg_temp.forge_e as text) with function pg_temp.forge_cast(pg_temp.forge_e) as implicit" \
+   -c "create temp table forge (verdict text, pr_url pg_temp.forge_e, problem_id text, handle text)" \
+   -c "create trigger forge before insert on forge for each row execute function public.oma_credit_award_solution()" \
+   -c "insert into forge values ('accepted', 'x', 'f', 'evil')" -c "commit" > "$tmp/forge.out" 2>&1 && fail "the cast escalation ran"
+grep -q ESCALATION "$tmp/forge.out" && fail "caller code ran inside the award function: $(cat "$tmp/forge.out")"
+grep -q "not the trigger of public.oma_solutions" "$tmp/forge.out" || fail "cast escalation: $(cat "$tmp/forge.out")"
+qs -c "revoke all on function public.oma_credit_award_solution(), public.oma_credit_award_reduction(),
+         public.oma_credit_award_event() from oma_test_cc_atk; revoke all on schema public from oma_test_cc_atk;
+       drop role oma_test_cc_atk" >/dev/null
+[[ $(q -c "select count(*) from oma_credit_awards") == "$n_log" ]] || fail "a forged row landed"
+echo "ok: with EXECUTE granted on purpose, each award function refuses as the trigger of a caller's temp table (no forged row) and a pg_temp type's implicit cast is never reached (no caller code as the owner)"
+
+# 042: the cron's read-only login. Outside one transaction: refused, nothing applied.
+rc=0; q -f "$dir/042_credit_check_role.sql" > "$tmp/out" 2>&1 || rc=$?
+[[ $rc == 3 && $(q -c "select count(*) from pg_roles where rolname = 'oma_credit_check'") == 0 ]] || fail "042 without -1: rc $rc"
+# a role made beforehand with anything beyond what 042 grants: refused (exit 3), nothing applied
+for extra in "grant truncate on public.oma_events to oma_credit_check" \
+             "grant update on public.oma_credit_awards to oma_credit_check" \
+             "grant update (handle) on public.oma_credit_awards to oma_credit_check" \
+             "grant select on public.oma_credit_awards to oma_credit_check with grant option" \
+             "grant usage on sequence public.oma_credit_awards_id_seq to oma_credit_check" \
+             "grant create on schema public to oma_credit_check" \
+             "grant create on database $db to oma_credit_check" \
+             "grant execute on function public.oma_stats() to oma_credit_check" \
+             "create table public.cc_owned (x int); alter table public.cc_owned owner to oma_credit_check" \
+             "alter default privileges for role oma_credit_check grant select on tables to public" \
+             "alter default privileges in schema public grant select on tables to oma_credit_check" \
+             "grant anon to oma_credit_check" \
+             "alter role oma_credit_check createdb"; do
+  q -c "create role oma_credit_check nologin noinherit" >/dev/null; qs -c "$extra" >/dev/null
+  rc=0; q -1 -f "$dir/042_credit_check_role.sql" > "$tmp/out" 2>&1 || rc=$?
+  [[ $rc == 3 && $(q -c "select count(*) from pg_policies where tablename = 'oma_credit_awards'") == 0 ]] \
+    || fail "042 accepted a role with: $extra (rc $rc)"
+  grep -q "re-run 042" "$tmp/out" || fail "042 with [$extra] failed otherwise: $(cat "$tmp/out")"
+  qs -c "drop table if exists public.cc_owned" -c "drop owned by oma_credit_check" -c "drop role oma_credit_check" >/dev/null
+done
+echo "ok: 042 refuses outside one transaction, and refuses (exit 3, nothing applied) a pre-made oma_credit_check with any extra: a table grant (TRUNCATE on oma_events, UPDATE or a column UPDATE or GRANT OPTION on the log), a sequence grant, CREATE on public or the database, EXECUTE on a revoked function, an owned table, default privileges (its own or for it), a membership, CREATEDB"
+probe oma042probe "$dir/042_credit_check_role.sql"
+wait $probe_pid || fail "042's first apply: $(cat "$tmp/oma042probe.out")"
+echo "ok: 042's locks until COMMIT (pg_locks): $locks"
 snap042() { q -c "select (select row(rolsuper, rolcreatedb, rolcreaterole, rolinherit, rolbypassrls, rolreplication, rolcanlogin)::text
                   from pg_roles where rolname = 'oma_credit_check') || ' ' || coalesce((select array_agg(policyname || ':' || permissive
                   || ':' || cmd || ':' || roles::text || ':' || qual order by policyname)::text from pg_policies
@@ -130,12 +269,27 @@ extra=$(q -c "select coalesce(string_agg(p.oid::regprocedure::text, ' '), '') fr
               where n.nspname not in ('pg_catalog', 'information_schema') and p.prorettype <> 'trigger'::regtype
                 and has_function_privilege('oma_credit_check', p.oid, 'EXECUTE') and not has_function_privilege('anon', p.oid, 'EXECUTE')")
 [[ -z $extra ]] || fail "oma_credit_check can execute what anon cannot: $extra"
+# every non-system function it can execute (all through PUBLIC): the extension's (pgcrypto, here in public) and the
+# public API that anon has anyway; none of the award functions, no trigger function
+ext=$(q -c "select coalesce(string_agg(p.oid::regprocedure::text, ' ' order by p.oid::regprocedure::text), '')
+              from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+             where n.nspname not in ('pg_catalog', 'information_schema') and has_function_privilege('oma_credit_check', p.oid, 'EXECUTE')
+               and not exists (select 1 from pg_depend d where d.classid = 'pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e')")
+[[ $ext == "oma_api(text,text,json) oma_profile(text)" ]] || fail "oma_credit_check can execute: $ext"
+[[ $(q -c "select has_schema_privilege('oma_credit_check', 'public', 'CREATE') or has_database_privilege('oma_credit_check', current_database(), 'CREATE')") == f ]] \
+  || fail "oma_credit_check can CREATE in public or in the database"
+# oma_credit_check itself (TEMP through PUBLIC, BEGIN READ WRITE) cannot even attach an award function: no EXECUTE
+n_log=$(q -c "select count(*) from oma_credit_awards")
+forge oma_credit_check "verdict text, pr_url text, problem_id text, handle text" oma_credit_award_solution "'accepted', 'FORGED', 'f', 'evil'" \
+  && fail "oma_credit_check forged a log row"
+grep -q "permission denied for function public.oma_credit_award_solution" "$tmp/forge.out" || fail "oma_credit_check forge: $(cat "$tmp/forge.out")"
+[[ $(q -c "select count(*) from oma_credit_awards") == "$n_log" ]] || fail "a forged row landed"
 [[ $(as_cc -c "show default_transaction_read_only") == off ]]   # (SET ROLE keeps the session's setting; a login gets 'on')
-echo "ok: oma_credit_check reads every row of the log; nothing else (no other table, view, column or sequence; no function anon lacks); it cannot insert, update, delete, truncate or take ids"
+echo "ok: oma_credit_check reads every row of the log; nothing else (no other table, view, column or sequence; no CREATE on public or the database; executes only PUBLIC's: $ext and pgcrypto's); it cannot insert, update, delete, truncate or take ids, nor attach an award function to a temp table (BEGIN READ WRITE; permission denied)"
 
 full_view=$(python3 -I -c "import sys; sys.path.insert(0, sys.argv[1]); import credit_check as cc; print(cc.AWARD_LOG_FULL_VIEW)" "$repo/tools")
 [[ $(as_cc -c "select $full_view") == t ]] || fail "AWARD_LOG_FULL_VIEW is not true for oma_credit_check"
-[[ $(q -c "set role anon; select $full_view") == f ]] || fail "AWARD_LOG_FULL_VIEW true for anon (no policy for it)"
+[[ $(qs -c "set role anon; select $full_view") == f ]] || fail "AWARD_LOG_FULL_VIEW true for anon (no policy for it)"
 q -c "create policy oma_credit_check_narrow on oma_credit_awards as restrictive for select to oma_credit_check using (backfilled)" >/dev/null
 [[ $(as_cc -c "select $full_view") == f ]] || fail "AWARD_LOG_FULL_VIEW true under a restrictive policy"
 q -c "drop policy oma_credit_check_narrow on oma_credit_awards" >/dev/null
@@ -163,23 +317,68 @@ rc=0; python3 -I "$repo/tools/credit_check.py" check --since 2026-12-19T14:43:00
 echo "ok: credit_check: the reduction's double is bad from the log; from the award tables (one row) it is not clean (exit $rc); the log export read as oma_credit_check, marker full_view true"
 
 n_sol=$(q -c "select count(*) from oma_solutions") n_red=$(q -c "select count(*) from oma_reductions") n_ev=$(q -c "select count(*) from oma_events")
-rc=0; q -1 -f "$dir/041_credit_awards_rollback.sql" > "$tmp/out" 2>&1 || rc=$?
-[[ $rc != 0 && $(q -c "select to_regclass('public.oma_credit_awards') is not null") == t ]] || fail "041 rollback ran without confirm_exported (rc $rc)"
-rc=0; q -1 -v confirm_exported=0 -f "$dir/041_credit_awards_rollback.sql" > "$tmp/out" 2>&1 || rc=$?
-[[ $rc != 0 && $(q -c "select to_regclass('public.oma_credit_awards') is not null") == t ]] || fail "041 rollback ran with confirm_exported=0"
-rc=0; psql -XAtq -1 -d "$db" -f "$dir/041_credit_awards_rollback.sql" > "$tmp/out" 2>&1 || rc=$?   # (no ON_ERROR_STOP given)
-[[ $rc != 0 && $(q -c "select to_regclass('public.oma_credit_awards') is not null") == t ]] || fail "041 rollback ran without ON_ERROR_STOP"
-echo "ok: 041's rollback refuses without -v confirm_exported=1 (also =0, also without ON_ERROR_STOP): exit $rc, the log kept"
+rb41() { q -1 "$@" -f "$dir/041_credit_awards_rollback.sql"; }
+log_kept() { [[ $(q -c "select to_regclass('public.oma_credit_awards') is not null") == t ]]; }
+x=$tmp/export.csv
+for args in "" "-v confirm_exported=1" "-v export_file=$x" "-v confirm_exported=0 -v export_file=$x" \
+            "-v confirm_exported= -v export_file=$x" "-v confirm_exported=foo -v export_file=$x" \
+            "-v confirm_exported=true -v export_file=$x" "-v confirm_exported=on -v export_file=$x" \
+            "-v confirm_exported=1 -v export_file="; do
+  rc=0; rb41 $args > "$tmp/out" 2>&1 || rc=$?
+  [[ $rc == 3 ]] && log_kept && [[ ! -e $x ]] || fail "041 rollback ran with [$args] (rc $rc)"
+done
+rc=0; psql -XAtq -1 "${ownu[@]}" -d "$db" -f "$dir/041_credit_awards_rollback.sql" > "$tmp/out" 2>&1 || rc=$?   # (no ON_ERROR_STOP given)
+[[ $rc == 3 ]] && log_kept || fail "041 rollback ran without ON_ERROR_STOP (rc $rc)"
+rc=0; q -v confirm_exported=1 -v export_file="$x" -f "$dir/041_credit_awards_rollback.sql" > "$tmp/out" 2>&1 || rc=$?   # (no -1)
+[[ $rc == 3 ]] && log_kept && [[ ! -e $x ]] || fail "041 rollback ran without -1 (rc $rc)"
+echo "ok: 041's rollback refuses (exit 3, the log kept, no export) unless confirm_exported is exactly 1 and export_file is set (unset, 0, empty, foo, true, on; no export_file; also without ON_ERROR_STOP) and outside one transaction"
+rc=0; q -f "$dir/042_credit_check_role_rollback.sql" > "$tmp/out" 2>&1 || rc=$?
+[[ $rc == 3 && $(q -c "select count(*) from pg_roles where rolname = 'oma_credit_check'") == 1 ]] || fail "042 rollback without -1: rc $rc"
 q -1 -f "$dir/042_credit_check_role_rollback.sql" >/dev/null
 q -1 -f "$dir/042_credit_check_role_rollback.sql" >/dev/null
 [[ $(q -c "select count(*) from pg_roles where rolname = 'oma_credit_check'") == 0 ]] || fail "042 rollback left the role"
 [[ $(q -c "select count(*) from pg_policies where tablename = 'oma_credit_awards'") == 0 ]] || fail "042 rollback left the policy"
-echo "ok: 042's rollback (twice) drops the policy and the role; the log is kept"
-q -1 -v confirm_exported=1 -f "$dir/041_credit_awards_rollback.sql" >/dev/null
-q -1 -v confirm_exported=1 -f "$dir/041_credit_awards_rollback.sql" >/dev/null
+echo "ok: 042's rollback refuses outside one transaction; run twice it drops the policy and the role; the log is kept"
+
+# a writer in an open transaction: the rollback cannot lock it out within lock_timeout (5 s): it fails, drops nothing
+PGAPPNAME=oma041writer psql -XAtq "${ownu[@]}" -d "$db" -c "begin" \
+  -c "insert into oma_events (kind, problem_id, handle, detail) values ('formalized', 'W', 'hw', 'W-open')" \
+  -c "select pg_sleep(8)" -c "commit" >/dev/null 2>&1 & wpid=$!
+for _ in $(seq 1 100); do
+  [[ $(qs -c "select count(*) from pg_stat_activity where application_name = 'oma041writer' and query like '%pg_sleep%'") == 1 ]] && break; sleep 0.1
+done
+rc=0; rb41 -v confirm_exported=1 -v export_file="$x" > "$tmp/out" 2>&1 || rc=$?
+[[ $rc == 3 ]] && log_kept && grep -q "lock timeout" "$tmp/out" || fail "041 rollback with an open writer: rc $rc $(cat "$tmp/out")"
+wait $wpid
+[[ $(q -c "select count(*) from oma_credit_awards where link = 'W-open'") == 1 ]] || fail "the open writer's award is not in the log"
+n_ev=$(q -c "select count(*) from oma_events")
+echo "ok: 041's rollback with a writer's transaction open: lock timeout, exit 3, nothing dropped; the writer's award lands in the log"
+
+# the rollback, measured: it exports and drops under locks; a writer arriving meanwhile waits and lands after COMMIT
+n_log=$(q -c "select count(*) from oma_credit_awards")
+probe oma041rollback "$dir/041_credit_awards_rollback.sql" -v confirm_exported=1 -v export_file="$x"
+PGAPPNAME=oma041late q -c "insert into oma_events (kind, problem_id, handle, detail) values ('formalized', 'W', 'hw', 'W-late')" >/dev/null & wpid=$!
+sleep 1
+[[ $(qs -c "select count(*) from pg_stat_activity where application_name = 'oma041late' and wait_event_type = 'Lock'") == 1 ]] \
+  || fail "the late writer did not wait for the rollback"
+wait $probe_pid || fail "041 rollback: $(cat "$tmp/oma041rollback.out")"
+wait $wpid || fail "the late writer failed"
+[[ $locks == "oma_credit_awards:AccessExclusiveLock oma_credit_awards:AccessShareLock oma_events:AccessExclusiveLock oma_events:AccessShareLock oma_events:ShareRowExclusiveLock oma_reductions:AccessExclusiveLock oma_reductions:AccessShareLock oma_reductions:ShareRowExclusiveLock oma_solutions:AccessExclusiveLock oma_solutions:AccessShareLock oma_solutions:ShareRowExclusiveLock" ]] \
+  || fail "041 rollback's locks: $locks"
+grep -q "exported $n_log award log rows to $x" "$tmp/oma041rollback.out" || fail "rollback output: $(cat "$tmp/oma041rollback.out")"
+[[ $(($(wc -l < "$x") - 1)) == "$n_log" && $(head -1 "$x") == "id,source,problem_id,link,handle,kept,backfilled,created_at" ]] \
+  || fail "the export: $(wc -l < "$x") lines"
+grep -q ",W-open," "$x" || fail "the export lacks the last award"
+[[ $(q -c "select count(*) from oma_events where detail = 'W-late'") == 1 ]] || fail "the late writer's award is lost"
+n_ev=$((n_ev + 1))
+echo "ok: 041's rollback exported all $n_log log rows to the file and dropped the log, holding (pg_locks) $locks; a writer arriving meanwhile waited and landed after COMMIT"
+rm -f "$x"
+q -1 -v confirm_exported=1 -v export_file="$x" -f "$dir/041_credit_awards_rollback.sql" >/dev/null
+[[ ! -e $x ]] || fail "a second rollback exported something"
 [[ $(q -c "select to_regclass('public.oma_credit_awards') is null") == t ]] || fail "rollback left the log"
+[[ $(q -c "select count(*) from pg_proc where proname like 'oma_credit_award%'") == 0 ]] || fail "rollback left a function"
 [[ "$(q -c "select count(*) from oma_solutions") $(q -c "select count(*) from oma_reductions") $(q -c "select count(*) from oma_events")" \
    == "$n_sol $n_red $n_ev" ]] || fail "rollback changed an award table"
 q -c "select oma_verdict2('P2', 'h4', '$REPO/pull/9', 'accepted', 'proof', 'a', 'm', 1)" >/dev/null
-echo "ok: the rollback (twice) drops the log and its triggers, keeps every award, and credits still work"
+echo "ok: the rollback (twice) drops the log, its triggers and functions, keeps every award, and credits still work"
 echo "credit awards 041 + 042: all cases passed"

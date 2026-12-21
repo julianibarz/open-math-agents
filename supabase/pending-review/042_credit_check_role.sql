@@ -21,13 +21,34 @@
 -- then   alter role oma_credit_check login;
 -- and stores the connection URL as the repository secret OMA_CREDIT_PG_URL (see docs/credit-check-cron.md).
 --
--- Apply as one transaction (after 041): psql -X -1 -v ON_ERROR_STOP=1 -f supabase/pending-review/042_credit_check_role.sql
+-- Apply as ONE transaction (after 041; psql only, it refuses otherwise, exit 3, nothing changed):
+--   psql -X -1 -v ON_ERROR_STOP=1 -f supabase/pending-review/042_credit_check_role.sql
+-- lock_timeout 5 s (set first): create policy takes a lock on the log that blocks its readers (the credit-check cron)
+-- until COMMIT; the file fails and rolls back rather than queue behind a long reader. Just re-run it.
+-- A role made earlier (by hand, or by a first run) is accepted only if it holds nothing but what this file grants: the
+-- file raises (and changes nothing) if oma_credit_check has a privileged attribute, is a member of any role, owns any
+-- object or has a default privilege (in any database of the cluster), holds a grant on anything else (any database,
+-- schema, table, column, sequence, function, type, large object...), a privilege beyond CONNECT / USAGE / SELECT on its
+-- three objects, CREATE on this database or on any schema, a table or sequence privilege anywhere beyond SELECT on the
+-- log (also through PUBLIC), or EXECUTE on a non-system function other than through PUBLIC.
+-- Not handled: a role pre-created by another admin (e.g. supabase_admin) on which the owner lacks ADMIN: the
+-- alter role below then fails (nothing applied); drop it or have that admin run this file.
 -- Rollback: 042_credit_check_role_rollback.sql (drops the policy, the grants and the role; the log is untouched).
 -- Tested on a local PostgreSQL 16 (tests/test_credit_awards_041.sh).
 
+\set ON_ERROR_STOP on
+set local lock_timeout = '5s';   -- (inside the -1 transaction: ends with it)
+set local oma.single_transaction = 'on';
 do $$
 begin
-  if to_regclass('public.oma_credit_awards') is null then
+  if coalesce(pg_catalog.current_setting('oma.single_transaction', true), '') operator(pg_catalog.<>) 'on' then
+    raise exception '042 must run as one transaction: psql -X -1 -v ON_ERROR_STOP=1 -f supabase/pending-review/042_credit_check_role.sql';
+  end if;
+end $$;
+
+do $$
+begin
+  if pg_catalog.to_regclass('public.oma_credit_awards') is null then
     raise exception '042 needs 041 (public.oma_credit_awards) applied first';
   end if;
   if not exists (select 1 from pg_catalog.pg_roles where rolname = 'oma_credit_check') then
@@ -43,7 +64,7 @@ begin
               where r.rolname = 'oma_credit_check') then
     raise exception 'oma_credit_check is a member of another role: revoke that by hand, then re-run 042';
   end if;
-  execute format('grant connect on database %I to oma_credit_check', current_database());
+  execute pg_catalog.format('grant connect on database %I to oma_credit_check', pg_catalog.current_database());
 end $$;
 alter role oma_credit_check set default_transaction_read_only = on;
 
@@ -55,5 +76,81 @@ begin
   if not exists (select 1 from pg_catalog.pg_policies
                   where schemaname = 'public' and tablename = 'oma_credit_awards' and policyname = 'oma_credit_check_read') then
     create policy oma_credit_check_read on public.oma_credit_awards as permissive for select to oma_credit_check using (true);
+  end if;
+end $$;
+
+-- The role holds nothing but the above (a role that existed before this file included); else raise, roll back all.
+do $$
+declare
+  v_r    oid := (select oid from pg_catalog.pg_roles where rolname = 'oma_credit_check');
+  v_db   oid := (select oid from pg_catalog.pg_database where datname = pg_catalog.current_database());
+  v_log  oid := 'public.oma_credit_awards'::pg_catalog.regclass;
+  v_pub  oid := 'public'::pg_catalog.regnamespace;
+  v_pol  oid := (select oid from pg_catalog.pg_policy where polrelid = 'public.oma_credit_awards'::pg_catalog.regclass
+                   and polname = 'oma_credit_check_read');
+  bad    text;
+begin
+  -- every catalog reference to the role, cluster-wide: ownership ('o'), grants ('a'), policies ('r'), initial ACLs
+  select pg_catalog.string_agg(pg_catalog.format('%s %s/%s/%s db %s', d.deptype, d.classid::pg_catalog.regclass,
+                                 d.objid, d.objsubid, d.dbid), '; ')
+    into bad
+    from pg_catalog.pg_shdepend d
+   where d.refclassid = 'pg_catalog.pg_authid'::pg_catalog.regclass and d.refobjid = v_r
+     and not ((d.deptype = 'a' and d.classid = 'pg_catalog.pg_database'::pg_catalog.regclass and d.objid = v_db
+               and d.objsubid = 0)
+           or (d.deptype = 'a' and d.dbid = v_db and d.classid = 'pg_catalog.pg_namespace'::pg_catalog.regclass
+               and d.objid = v_pub and d.objsubid = 0)
+           or (d.deptype = 'a' and d.dbid = v_db and d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
+               and d.objid = v_log and d.objsubid = 0)
+           or (d.deptype = 'r' and d.dbid = v_db and d.classid = 'pg_catalog.pg_policy'::pg_catalog.regclass
+               and d.objid = v_pol));
+  if bad is not null then
+    raise exception 'oma_credit_check owns or is granted something beyond 042 (pg_shdepend: %): revoke it by hand, then re-run 042', bad;
+  end if;
+  -- the privileges on its three objects: exactly CONNECT (+ TEMPORARY), USAGE, SELECT
+  select pg_catalog.string_agg(x.what, ', ') into bad from (
+      select 'database ' || a.privilege_type as what
+        from pg_catalog.pg_database db, pg_catalog.aclexplode(db.datacl) a
+       where db.oid = v_db and a.grantee = v_r and a.privilege_type not in ('CONNECT', 'TEMPORARY')
+      union all
+      select 'schema public ' || a.privilege_type from pg_catalog.pg_namespace n, pg_catalog.aclexplode(n.nspacl) a
+       where n.oid = v_pub and a.grantee = v_r and a.privilege_type operator(pg_catalog.<>) 'USAGE'
+      union all
+      select 'log ' || a.privilege_type from pg_catalog.pg_class c, pg_catalog.aclexplode(c.relacl) a
+       where c.oid = v_log and a.grantee = v_r and a.privilege_type operator(pg_catalog.<>) 'SELECT'
+      union all
+      select 'grant option on ' || a.privilege_type from pg_catalog.pg_class c, pg_catalog.aclexplode(c.relacl) a
+       where c.oid = v_log and a.grantee = v_r and a.is_grantable) x;
+  if bad is not null then
+    raise exception 'oma_credit_check has % beyond 042: revoke it by hand, then re-run 042', bad;
+  end if;
+  -- effective privileges (also through PUBLIC): no CREATE on the database or on any schema; on tables, views and
+  -- sequences only SELECT on the log; EXECUTE only on what PUBLIC itself may execute
+  if pg_catalog.has_database_privilege(v_r, v_db, 'CREATE') then
+    raise exception 'oma_credit_check can CREATE in this database: revoke it (from PUBLIC too), then re-run 042';
+  end if;
+  select pg_catalog.string_agg(n.nspname::text, ', ') into bad from pg_catalog.pg_namespace n
+   where pg_catalog.has_schema_privilege(v_r, n.oid, 'CREATE');
+  if bad is not null then
+    raise exception 'oma_credit_check can CREATE in schema(s) %: revoke it (from PUBLIC too), then re-run 042', bad;
+  end if;
+  select pg_catalog.string_agg(c.oid::pg_catalog.regclass::text, ', ') into bad
+    from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+   where n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\_toast%'
+     and c.relkind in ('r', 'p', 'v', 'm', 'f', 'S')
+     and case when c.relkind = 'S' then pg_catalog.has_sequence_privilege(v_r, c.oid, 'USAGE,SELECT,UPDATE')
+              when c.oid = v_log then pg_catalog.has_table_privilege(v_r, c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+                or pg_catalog.has_any_column_privilege(v_r, c.oid, 'INSERT,UPDATE,REFERENCES')
+              else pg_catalog.has_table_privilege(v_r, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+                or pg_catalog.has_any_column_privilege(v_r, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES') end;
+  if bad is not null then
+    raise exception 'oma_credit_check has a table or sequence privilege beyond SELECT on the log (%): revoke it, then re-run 042', bad;
+  end if;
+  select pg_catalog.string_agg(p.oid::pg_catalog.regprocedure::text, ', ') into bad
+    from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+   where n.nspname not in ('pg_catalog', 'information_schema')
+     and pg_catalog.has_function_privilege(v_r, p.oid, 'EXECUTE') and not pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE');
+  if bad is not null then
+    raise exception 'oma_credit_check can execute % (not through PUBLIC): revoke it, then re-run 042', bad;
   end if;
 end $$;
