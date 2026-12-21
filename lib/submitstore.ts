@@ -159,7 +159,7 @@ export const SCHEMA = [
   // and by an invalidation (mainSync, mainInvalidate: main may have been rewritten or rolled back; review r7 P2), so its
   // rows are always the published commit's own line (deltas only: each from the commit published before it).
   `CREATE TABLE IF NOT EXISTS main_sync_hist (commit_sha TEXT PRIMARY KEY, first_at TEXT NOT NULL, last_at TEXT NOT NULL,
-     land_stop INTEGER, rules TEXT, flagged TEXT) WITHOUT ROWID`,
+     land_stop INTEGER, rules TEXT, flagged TEXT, catalogue TEXT) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS main_sync_hist_first ON main_sync_hist (first_at)`,
   // filed early (prereqHold, below): each live proof receipt's prerequisite (the statement, or for a step the reduction:
   // lib/prereq.ts prerequisiteOf), written by the claims as they reach new receipts (sub_meta prereq_seq: the last
@@ -420,6 +420,8 @@ export const isWaste = (reason: string | null | undefined) => {
 const KEEP_COLUMNS: [string, string][] = [["kept", "INTEGER NOT NULL DEFAULT 0"], ["lone_since", "TEXT"], ["lone_at", "TEXT"], ["first_at", "TEXT"]];
 /** sub_blobs' later columns (init: ALTER TABLE ... ADD COLUMN, a constant default, so SQLite rewrites no row). */
 const BLOB_COLUMNS: [string, string][] = [["store", "TEXT NOT NULL DEFAULT 'd1'"]];
+/** main_sync_hist's later columns (migration 0022; init adds those missing, e.g. on staging). */
+const HIST_COLUMNS: [string, string][] = [["catalogue", "TEXT"]];
 /**
  * What init() makes, by name, and one query that says whether all of it is there (tables, indexes, later columns, and a
  * row in every table BACKFILLS fills): init() then ends after ONE round trip. As a statement each, the checks were 8 round
@@ -770,6 +772,13 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       for (const [c, def] of BLOB_COLUMNS) {
         if (bcols.has(c)) continue;
         try { await this.db.prepare(`ALTER TABLE sub_blobs ADD COLUMN ${c} ${def}`).run(); }
+        catch (e) { if (!/duplicate column/i.test(String(e))) throw e; }
+      }
+      // the same for main_sync_hist (catalogue: unknown, null, for every row from before: the admission defers on it)
+      const hcols = new Set(((await this.db.prepare("PRAGMA table_info(main_sync_hist)").all<{ name: string }>()).results ?? []).map((c) => c.name));
+      for (const [c, def] of HIST_COLUMNS) {
+        if (hcols.has(c)) continue;
+        try { await this.db.prepare(`ALTER TABLE main_sync_hist ADD COLUMN ${c} ${def}`).run(); }
         catch (e) { if (!/duplicate column/i.test(String(e))) throw e; }
       }
     })().then(() => undefined, (e) => { this.ready = null; throw e; });
@@ -2916,10 +2925,11 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       // the oldest rows past MAIN_HIST_KEEP dropped: in the same transaction as the publish
       const f = r.facts ?? null;
       stmts.push(this.db.prepare(
-        `INSERT INTO main_sync_hist (commit_sha, first_at, last_at, land_stop, rules, flagged) VALUES (?1, ?2, ?2, ?3, ?4, ?5)
+        `INSERT INTO main_sync_hist (commit_sha, first_at, last_at, land_stop, rules, flagged, catalogue) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT (commit_sha) DO UPDATE SET last_at = excluded.last_at, land_stop = COALESCE(excluded.land_stop, main_sync_hist.land_stop),
-           rules = COALESCE(excluded.rules, main_sync_hist.rules), flagged = COALESCE(excluded.flagged, main_sync_hist.flagged)`,
-      ).bind(r.commit, at, f?.landStop === null || f?.landStop === undefined ? null : f.landStop ? 1 : 0, f?.rules ?? null, f?.flagged ? JSON.stringify(f.flagged) : null));
+           rules = COALESCE(excluded.rules, main_sync_hist.rules), flagged = COALESCE(excluded.flagged, main_sync_hist.flagged),
+           catalogue = COALESCE(excluded.catalogue, main_sync_hist.catalogue)`,
+      ).bind(r.commit, at, f?.landStop === null || f?.landStop === undefined ? null : f.landStop ? 1 : 0, f?.rules ?? null, f?.flagged ? JSON.stringify(f.flagged) : null, f?.catalogue ?? null));
       stmts.push(this.db.prepare(
         `DELETE FROM main_sync_hist WHERE commit_sha IN (SELECT commit_sha FROM main_sync_hist ORDER BY first_at DESC, commit_sha LIMIT -1 OFFSET ${MAIN_HIST_KEEP})`,
       ));
