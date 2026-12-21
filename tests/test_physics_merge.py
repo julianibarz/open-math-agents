@@ -945,18 +945,38 @@ with tempfile.TemporaryDirectory() as root:
     # (3d) held before markers existed (label + unmarked hold comment, no marker): the marker is ADDED by editing that
     # comment (no notification e-mail), never by posting the same comment again
     LEG = "**Physics check: held** (the certified contract has no automatic check yet). It is not merged automatically."
-    g = fake([c50], prs=[dict(pr(50, "alice", h(50), labels=[pm.HOLD]), hold=None, hold_legacy={"id": 777, "body": LEG})])
+    LEGC = {"id": 777, "body": LEG, "created": "2026-12-01T03:00:00Z"}   # (written after this head's passing run, 01:00Z)
+    g = fake([c50], prs=[dict(pr(50, "alice", h(50), labels=[pm.HOLD]), hold=None, hold_legacy=LEGC)])
     out = []
     pm.run_pass(g, "apply", 10, root, out, problems=cload, checks_var="1")
     ed = [w for w in g.writes if w[0] == "PATCH" and w[1].endswith("/issues/comments/777")]
     ok(len(ed) == 1 and ed[0][2]["body"].startswith(LEG) and pm.parse_hold([{"author": {"login": "github-actions"}, "body": ed[0][2]["body"]}])["head"] == h(50)
        and not any(w[0] == "POST" and "/50/" in w[1] for w in g.writes),
        "legacy hold: marker added by editing the earlier hold comment; no new comment, no label")
-    nodes = [{"databaseId": 5, "author": {"login": "github-actions"}, "body": LEG}]
-    ok(pm.legacy_hold(nodes) == {"id": 5, "body": LEG}
+    nodes = [{"fullDatabaseId": "5", "author": {"login": "github-actions"}, "body": LEG, "createdAt": "2026-12-01T03:00:00Z"}]
+    ok(pm.legacy_hold(nodes) == {"id": 5, "body": LEG, "created": "2026-12-01T03:00:00Z"}
        and pm.legacy_hold(nodes + [{"databaseId": 6, "author": {"login": "github-actions"}, "body": LEG + "\n\n" + pm.hold_marker(h(50), "", "", PID)}]) is None
        and pm.legacy_hold([{"databaseId": 7, "author": {"login": "mallory"}, "body": LEG}]) is None,
        "legacy hold: only the bot's unmarked hold comment, and only when no marked one follows")
+    # a push (or a re-run) since the legacy hold: this head's passing run is newer than the comment: a NEW comment
+    g = fake([c50], prs=[dict(pr(50, "alice", h(50), labels=[pm.HOLD]), hold=None, hold_legacy=dict(LEGC, created="2026-11-30T23:00:00Z"))])
+    pm.run_pass(g, "apply", 10, root, [], problems=cload, checks_var="1")
+    ok(sum(1 for w in g.writes if w[0] == "POST" and w[1].endswith("/50/comments")) == 1 and not any(w[0] == "PATCH" for w in g.writes),
+       "legacy hold: a head checked after the legacy comment (a push) gets its own new comment, never an edit")
+    # the edit refused (403) or unclear (5xx): the run fails (status 1), no new comment; gone or too long (404/422): a new comment
+    for err, posts, st in (("gh: Forbidden (HTTP 403)", 0, 1), ("gh api: GitHub keeps failing (HTTP 502)", 0, 1), ("gh: Not Found (HTTP 404)", 1, 0), ("gh: body too long (HTTP 422)", 1, 0)):
+        g = fake([c50], prs=[dict(pr(50, "alice", h(50), labels=[pm.HOLD]), hold=None, hold_legacy=LEGC)])
+        real = g.write
+        def w(method, path, data=None, token=None, force=False, once=False, _real=real, _err=err):
+            if method == "PATCH":
+                g.writes.append((method, path, data, token)); raise RuntimeError(_err)
+            return _real(method, path, data, token, force, once)
+        g.write = w
+        out = []
+        got = pm.run_pass(g, "apply", 10, root, out, problems=cload, checks_var="1")
+        ok(got == st and sum(1 for x in g.writes if x[0] == "POST" and x[1].endswith("/50/comments")) == posts
+           and not any("hold marker added" in l for l in out),
+           f"legacy hold: a PATCH failing with {err!r}: status {st}, {posts} new comment(s), never logged as added")
     # without a legacy comment (label set by hand): one new comment, as before
     g = fake([c50], prs=[dict(pr(50, "alice", h(50), labels=[pm.HOLD]), hold=None, hold_legacy=None)])
     pm.run_pass(g, "apply", 10, root, [], problems=cload, checks_var="1")

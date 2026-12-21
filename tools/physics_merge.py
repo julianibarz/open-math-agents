@@ -457,13 +457,14 @@ def legacy_hold(comments):
     for c in comments or ():
         login = ((c or {}).get("author") or {}).get("login") or ((c or {}).get("user") or {}).get("login") or ""
         body = (c or {}).get("body") or ""
-        cid = (c or {}).get("databaseId") or (c or {}).get("id")
+        cid = (c or {}).get("fullDatabaseId") or (c or {}).get("databaseId") or (c or {}).get("id")
+        cid = int(cid) if isinstance(cid, str) and cid.isdigit() else cid
         if login not in (BOT, BOT.replace("[bot]", "")):
             continue
         if HOLD_MARK in body:
             got = None  # a later marked hold comment supersedes an older unmarked one
-        elif body.startswith("**Physics check: held**") and isinstance(cid, int) and cid > 0:
-            got = {"id": cid, "body": body}
+        elif body.startswith("**Physics check: held**") and isinstance(cid, int) and not isinstance(cid, bool) and cid > 0:
+            got = {"id": cid, "body": body, "created": str((c or {}).get("createdAt") or (c or {}).get("created_at") or "")}
     return got
 
 
@@ -582,7 +583,7 @@ class GitHub:
           nodes{... on PullRequest{number title state isDraft baseRefName headRefOid headRefName headRepository{nameWithOwner}
           createdAt author{login}
           labels(first:20){nodes{name}}
-          comments(last:10){nodes{databaseId author{login} body}}}}}}"""
+          comments(last:10){nodes{fullDatabaseId author{login} body createdAt}}}}}}"""
         out, since, pages = {}, None, 0
         while pages < max_pages:
             cur, got, last = None, 0, None
@@ -1229,12 +1230,24 @@ def run_pass(gh, mode, limit, root, out, retrigger_token=None, retrigger_max=20,
                 # existed (label, unmarked hold comment, no marker) gets the marker by an EDIT of that comment: same
                 # decision, nothing new for the contributor, and an edit sends no notification e-mail
                 mark = hold_marker(p["head"], c.get("key"), c.get("t"), pid)
+                post = {"body": f"**Physics check: held** ({why}). It is not merged automatically; a maintainer or a reviewer agent decides. Push a fix to re-run the checks.\n\n{mark}"}
                 old = p.get("hold_legacy")
-                if HOLD in p["labels"] and not p.get("hold") and old:
-                    say(f"#{n} {pid}: hold marker added to the earlier hold comment {old['id']} (edit, no new comment)")
-                    gh.write("PATCH", f"repos/{gh.repo}/issues/comments/{old['id']}", {"body": f"{old['body'].rstrip()}\n\n{mark}"})
+                # (edited only when that comment is known to be about THIS head: written after this head's passing run.
+                # A push or a re-run since gets its own new comment, with its own reason)
+                if (HOLD in p["labels"] and not p.get("hold") and old and c.get("t") and old.get("created")
+                        and epoch(old["created"]) is not None and epoch(c["t"]) is not None and epoch(old["created"]) >= epoch(c["t"])):
+                    try:
+                        gh.write("PATCH", f"repos/{gh.repo}/issues/comments/{old['id']}", {"body": f"{old['body'].rstrip()}\n\n{mark}"})
+                        say(f"#{n} {pid}: hold marker added to the earlier hold comment {old['id']} (edit, no new comment)")
+                    except RuntimeError as e:
+                        if not re.search(r"HTTP (404|422)\b", str(e)):
+                            status = 1   # (refused otherwise, or unclear: the run fails; tried again next pass)
+                            raise
+                        # (GitHub says that comment is gone or cannot take the marker: a new comment instead)
+                        say(f"#{n} {pid}: the earlier hold comment {old['id']} could not be edited ({str(e)[:120]}): a new comment")
+                        gh.write("POST", f"repos/{gh.repo}/issues/{n}/comments", post)
                 else:
-                    gh.write("POST", f"repos/{gh.repo}/issues/{n}/comments", {"body": f"**Physics check: held** ({why}). It is not merged automatically; a maintainer or a reviewer agent decides. Push a fix to re-run the checks.\n\n{mark}"})
+                    gh.write("POST", f"repos/{gh.repo}/issues/{n}/comments", post)
                 if HOLD not in p["labels"]:
                     gh.write("POST", f"repos/{gh.repo}/issues/{n}/labels", {"labels": [HOLD]})
                 time.sleep(2)
