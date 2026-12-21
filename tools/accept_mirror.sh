@@ -256,11 +256,11 @@ read_rows() {
 }
 
 # one round: rows read, checked, mirrored
-declare -a SEQ=() PATHS=() BLOB=() SHA=() ENV=() ACC=() ADD=() ALREADY=() CONFLICT=()
+declare -a SEQ=() PATHS=() BLOB=() SHA=() ENV=() SENV=() ACC=() ADD=() ALREADY=() CONFLICT=() HELD=()
 round() {
   local rc
   # (nothing of the previous round's is used again: a lost push of the previous round is found on main as "already")
-  SEQ=(); PATHS=(); BLOB=(); SHA=(); ENV=(); ACC=(); ADD=(); ALREADY=(); CONFLICT=(); C=""; PUSHED=""; MORE=0; GOT=0; DEFERRED=0
+  SEQ=(); PATHS=(); BLOB=(); SHA=(); ENV=(); SENV=(); ACC=(); ADD=(); ALREADY=(); CONFLICT=(); HELD=(); C=""; PUSHED=""; MORE=0; GOT=0; DEFERRED=0
   # (the switches on main first: while one is on, nothing of the queue is read, checked or planned (a 5-minute pass was
   # its page reads, signature checks, plan and lookups for no push); exit 3 at once, the cursor kept. A fetch that fails
   # here: the rows read as before, and mirror()'s fetches (their tries) and its switch check decide before any push)
@@ -276,21 +276,21 @@ round_rows() {
   (( GOT )) || { (( MORE )) || log "nothing pending"; return 0; }
   # each row against its receipt, from the bytes served (one jq for every row's fields, \x1f between them and a last
   # field END: an empty or missing field never shifts the others; the bytes, row by row)
-  local skipped=0 why j row cf="$BC/mirror.content" b s r rseq rpath ctype rcs rcp rcv rcsha rcblob renv rsha rblob racc rend
+  local skipped=0 why j row cf="$BC/mirror.content" b s r rseq rpath ctype rcs rcp rcv rcsha rcblob renv rsenv rsha rblob racc rend
   declare -A BYPATH=()
   jq -r 'def s: if . == null then "" else tostring end;
     try (
       ((.receipt.record | strings | fromjson? | objects) // null) as $r
       | [ ((.seq | numbers | floor | tostring) // ""), ((.path | strings) // ""), (.content | type),
           (if $r == null then "-" else ($r.seq | s) end), ($r.path | s), ($r.verdict | s), ($r.sha256 | s),
-          ($r.git_blob | s), (($r.snapshot_commit // $r.env_commit // .envCommit // .env_commit) | s),
+          ($r.git_blob | s), (($r.snapshot_commit // $r.env_commit // .envCommit // .env_commit) | s), ($r.env_commit | s),
           (.sha256 | s), ((.gitBlob // .git_blob) | s),
           (((.acceptedAt // .accepted_at) | strings | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601? | floor | tostring) // ""),
           "END" ]
       | map(gsub("[\u001f\n\r]"; " ")) | join("\u001f")
     ) catch "-"' "$BC/mirror.rows" > "$BC/mirror.fields" || { log "the rows could not be read: nothing mirrored"; return 1; }
   # (mirror.rows and mirror.fields line by line together: one row each, jq -c output holds no newline)
-  while IFS=$'\x1f' read -r rseq rpath ctype rcs rcp rcv rcsha rcblob renv rsha rblob racc rend <&3 && IFS= read -r row <&4; do
+  while IFS=$'\x1f' read -r rseq rpath ctype rcs rcp rcv rcsha rcblob renv rsenv rsha rblob racc rend <&3 && IFS= read -r row <&4; do
     [[ $rend == END ]] || { log "a row that could not be parsed: skipped"; skipped=$(( skipped + 1 )); continue; }
     [[ $rseq =~ ^[1-9][0-9]{0,11}$ && $rpath =~ $SUB_RE ]] || { log "a row with no usable seq or path: skipped"; skipped=$(( skipped + 1 )); continue; }
     [[ $rcs != - ]] || { log "receipt $rseq ($rpath): no readable receipt record: skipped, left pending"; skipped=$(( skipped + 1 )); continue; }
@@ -316,7 +316,7 @@ round_rows() {
       j=${BYPATH[$rpath]}
       if [[ ${BLOB[$j]} != "$b" ]]; then log "receipt $rseq ($rpath): another pending receipt (${SEQ[$j]}) of this path has other bytes: left pending"; skipped=$(( skipped + 1 )); continue; fi
     else BYPATH[$rpath]=${#SEQ[@]}; fi
-    SEQ+=("$rseq"); PATHS+=("$rpath"); BLOB+=("$b"); SHA+=("$s"); ENV+=("$renv"); ACC+=("$racc")
+    SEQ+=("$rseq"); PATHS+=("$rpath"); BLOB+=("$b"); SHA+=("$s"); ENV+=("$renv"); SENV+=("$rsenv"); ACC+=("$racc")
   done 3< "$BC/mirror.fields" 4< "$BC/mirror.rows"
   rm -f "$cf"
   log "${#SEQ[@]} of $GOT pending files match their receipts ($skipped skipped)"
@@ -329,7 +329,7 @@ round_rows() {
 # the index from main's trees, main's blob ids from it, write-tree --missing-ok, every step with GIT_NO_LAZY_FETCH=1.
 plan_on_live() {
   local i idx onmain
-  ADD=(); ALREADY=(); CONFLICT=()
+  ADD=(); ALREADY=(); CONFLICT=(); HELD=()
   idx="$BC/mirror.index"; rm -f "$idx"
   GIT_NO_LAZY_FETCH=1 GIT_INDEX_FILE=$idx "${G[@]}" read-tree "$LIVE" || { rm -f "$idx"; return 1; }
   # main's blob at each path, from the index (one pass over it; no blob read)
@@ -339,7 +339,10 @@ plan_on_live() {
     awk -F'\t' 'FNR == NR { W[$0] = 1; next } ($2 in W) { split($1, m, " "); print $2 "\t" m[2] }' "$BC/mirror.want" -) || { rm -f "$idx"; return 1; }
   declare -A MB=()
   while IFS=$'\t' read -r p b; do [[ -n $p ]] && MB[$p]=$b; done <<< "$onmain"
+  basis_on_live || { rm -f "$idx"; return 1; }
+  declare -A HD=(); for i in "${HELD[@]}"; do HD[$i]=1; done
   for (( i = 0; i < ${#SEQ[@]}; i++ )); do
+    [[ -z ${HD[$i]:-} ]] || continue
     if [[ -z ${MB[${PATHS[$i]}]:-} ]]; then ADD+=("$i")
     elif [[ ${MB[${PATHS[$i]}]} == "${BLOB[$i]}" ]]; then ALREADY+=("$i")
     else CONFLICT+=("$i"); fi
@@ -355,6 +358,55 @@ plan_on_live() {
          "${G[@]}" commit-tree "$tree" -p "$LIVE" -F "$BC/mirror.msg") || { rm -f "$idx"; return 1; }
   fi
   rm -f "$idx"
+}
+# The basis each file was accepted on, against main as LIVE (run for every LIVE a plan is made on, so again after a
+# refused push): the receipt's SIGNED env_commit (the record's env_commit, never snapshot_commit or the row's envCommit)
+# must be a commit of the clone and an ancestor of LIVE, and nothing the check read may differ between it and LIVE:
+# the root problem's catalogue files (content/proposals/<id>.json, content/physics/problems/<id>.json: the lint's extra
+# problems, tools/batch_lib.sh catalogue_files), the statement or reduction it was checked against (prerequisite_of),
+# and for proofs/ tools/lint.py and tools/large_proofs.txt. Trees only (diff-tree, no blob read, GIT_NO_LAZY_FETCH=1);
+# one diff per distinct env_commit. A file whose basis changed, or cannot be read (an env_commit past the clone's 500
+# commits, not on main, a git error): HELD, never mirrored, never reported: left pending, noted in mirror.skip (not
+# looked at again in this job), and a warning annotation (the site's accept audit flags it accepted_no_landing after its
+# grace; the site decides). Not checked here: main's review flags (flagged_on needs a blob of main's).
+declare -F catalogue_files > /dev/null || catalogue_files() {  # (tools/batch_lib.sh's, when this one predates it)
+  local id; id=$(root_of "$(basename "$1" .lean)")
+  printf 'content/proposals/%s.json\ncontent/physics/problems/%s.json\n' "$id" "$id"
+}
+BASIS_DIRS=(content/proposals content/physics/problems statements reductions tools/lint.py tools/large_proofs.txt)
+basis_on_live() {
+  local i e why f chg pre
+  declare -A CH=() ERR=()
+  for (( i = 0; i < ${#SEQ[@]}; i++ )); do
+    e=${SENV[$i]:-}; why=""
+    if [[ ! $e =~ ^[0-9a-f]{40}$ ]]; then why="the receipt has no signed env_commit of 40 hex"
+    else
+      if [[ -z ${CH[$e]+x} && -z ${ERR[$e]+x} ]]; then
+        if ! GIT_NO_LAZY_FETCH=1 "${G[@]}" cat-file -e "$e^{commit}" 2>/dev/null; then
+          ERR[$e]="env_commit ${e:0:12} is not in main's last 500 commits (or not on main): cannot be checked"
+        elif ! GIT_NO_LAZY_FETCH=1 "${G[@]}" merge-base --is-ancestor "$e" "$LIVE" 2>/dev/null; then
+          ERR[$e]="env_commit ${e:0:12} is not an ancestor of main ${LIVE:0:12}"
+        elif ! chg=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" diff-tree -r --no-renames --no-commit-id --name-only "$e" "$LIVE" -- "${BASIS_DIRS[@]}" 2>/dev/null); then
+          ERR[$e]="main's changes since env_commit ${e:0:12} could not be read"
+        else CH[$e]=$chg; fi
+      fi
+      if [[ -n ${ERR[$e]+x} ]]; then why=${ERR[$e]}
+      elif [[ -n ${CH[$e]} ]]; then
+        f=$(catalogue_files "${PATHS[$i]}")
+        pre=$(prerequisite_of "${PATHS[$i]}" 2>/dev/null) && f+=$'\n'$pre
+        [[ ${PATHS[$i]} == proofs/* ]] && f+=$'\ntools/lint.py\ntools/large_proofs.txt'
+        chg=$(grep -xF -f <(printf '%s\n' "$f") <<< "${CH[$e]}" | head -3 | tr '\n' ' ')
+        [[ -z $chg ]] || why="changed on main since its check (env_commit ${e:0:12}): ${chg% }"
+      fi
+    fi
+    if [[ -n $why ]]; then
+      HELD+=("$i")
+      log "receipt ${SEQ[$i]} (${PATHS[$i]}): basis_changed, $why: never mirrored, left pending, not retried in this job"
+      echo "::warning title=Accept mirror held (basis changed)::receipt ${SEQ[$i]} (${PATHS[$i]}): $why (main ${LIVE:0:12})"
+      skip_note "${SEQ[$i]}" "${BLOB[$i]}" "basis_changed"
+    fi
+  done
+  return 0
 }
 message() {
   local i
@@ -467,7 +519,8 @@ mirror() {
       done
       log "${#CONFLICT[@]} mirror_conflict(s) left pending; ${#ADD[@]} files to add, ${#ALREADY[@]} already on main"
     fi
-    # (reported once; the conflicts noted once: drop_done takes both out before the next attempt)
+    (( ${#HELD[@]} == 0 )) || log "${#HELD[@]} file(s) held (basis changed or unreadable), left pending; ${#ADD[@]} files to add"
+    # (reported once; the conflicts and the held noted once: drop_done takes them out before the next attempt)
     if (( ${#ALREADY[@]} )); then report_mirrored "$LIVE" true "${ALREADY[@]}"; fi
     drop_done
     (( ! KILL_STOP )) || return 4
@@ -515,15 +568,15 @@ mirror() {
   done
 }
 drop_done() {  # the files reported already on main, and the conflicts, are not planned again (ADD renumbered)
-  local -a s=() p=() b=() h=() e=() a=() t=(); local i; local -A al=() to=()
-  for i in "${ALREADY[@]}" "${CONFLICT[@]}"; do al[$i]=1; done
+  local -a s=() p=() b=() h=() e=() se=() a=() t=(); local i; local -A al=() to=()
+  for i in "${ALREADY[@]}" "${CONFLICT[@]}" "${HELD[@]}"; do al[$i]=1; done
   (( ${#al[@]} )) || return 0
   for (( i = 0; i < ${#SEQ[@]}; i++ )); do
     [[ -n ${al[$i]:-} ]] && continue
-    to[$i]=${#s[@]}; s+=("${SEQ[$i]}"); p+=("${PATHS[$i]}"); b+=("${BLOB[$i]}"); h+=("${SHA[$i]}"); e+=("${ENV[$i]}"); t+=("${ACC[$i]}")
+    to[$i]=${#s[@]}; s+=("${SEQ[$i]}"); p+=("${PATHS[$i]}"); b+=("${BLOB[$i]}"); h+=("${SHA[$i]}"); e+=("${ENV[$i]}"); se+=("${SENV[$i]}"); t+=("${ACC[$i]}")
   done
   for i in "${ADD[@]}"; do [[ -n ${to[$i]:-} ]] && a+=("${to[$i]}"); done
-  SEQ=("${s[@]}"); PATHS=("${p[@]}"); BLOB=("${b[@]}"); SHA=("${h[@]}"); ENV=("${e[@]}"); ACC=("${t[@]}"); ADD=("${a[@]}"); ALREADY=(); CONFLICT=()
+  SEQ=("${s[@]}"); PATHS=("${p[@]}"); BLOB=("${b[@]}"); SHA=("${h[@]}"); ENV=("${e[@]}"); SENV=("${se[@]}"); ACC=("${t[@]}"); ADD=("${a[@]}"); ALREADY=(); CONFLICT=(); HELD=()
 }
 landed() {  # $1 the mirror commit, on main
   [[ -z ${BATCH_PUSH_STAMP:-} ]] || date +%s > "$BATCH_PUSH_STAMP"

@@ -54,6 +54,7 @@ setup() {   # main: statements/a.lean, proofs/old.lean, then proofs/pr.lean by a
   git clone -q --depth 500 --single-branch --branch main --no-tags --filter=blob:none --no-checkout "file://$fx/origin.git" "$fx/ws" 2>/dev/null
   mkdir -p "$fx/repo/tools"; cp "$here/tools/accept_mirror.sh" "$here/tools/batch_lib.sh" "$fx/repo/tools/"
   main0=$(git --git-dir="$fx/origin.git" rev-parse main)
+  ENV0=$main0   # (the receipts' signed env_commit: a commit of main's, so the basis check can read it)
   : > "$fx/rows"
 }
 # row <seq> <path> <content> [jq filter on the receipt record] [jq filter on the row]: one accepted row, its receipt
@@ -155,10 +156,10 @@ printf '%s\n' '"not an object"' >> "$fx/rows"                                   
 publish; run
 [[ $RC == 0 ]] || fail "fields: exit $RC: $(tail -5 "$fx/err")"
 m=$(omain)
-[[ $(landed_files "$main0" "$m") == "proofs/r4.lean proofs/r5.lean proofs/r9.lean " ]] || fail "fields: landed $(landed_files "$main0" "$m"): $(cat "$fx/err")"
+[[ $(landed_files "$main0" "$m") == "proofs/r4.lean proofs/r9.lean " ]] || fail "fields: landed $(landed_files "$main0" "$m"): $(cat "$fx/err")"
 msg=$(git --git-dir="$fx/origin.git" log -1 --format=%B "$m")
 grep -qx 'Land-audit: leanfast proofs/r4.lean 2222222222222222222222222222222222222222' <<< "$msg" || fail "fields: snapshot_commit not used: $msg"
-grep -qx 'Land-audit: leanfast proofs/r5.lean 3333333333333333333333333333333333333333' <<< "$msg" || fail "fields: the row's envCommit not used: $msg"
+grep -q 'receipt 5 (proofs/r5.lean): basis_changed, the receipt has no signed env_commit' "$fx/err" || fail "fields: the row's envCommit (unsigned) taken as the basis: $(grep 'receipt 5' "$fx/err")"
 grep -qx "Land-audit: leanfast proofs/r9.lean $ENV0" <<< "$msg" || fail "fields: env_commit not used: $msg"
 ! grep -qE '^Land-audit: leanfast \S+$' <<< "$msg" || fail "fields: a commitless Land-audit line"
 grep -q 'receipt 1 (proofs/r1.lean): no readable receipt record' "$fx/err" || fail "fields: record null not logged"
@@ -166,6 +167,69 @@ for k in 2 3 8; do grep -q "receipt $k (.*no snapshot_commit / env_commit of 40 
 grep -q "receipt 6 (proofs/r6.lean): MISMATCH, never mirrored, left pending: receipt path differs\$" "$fx/err" || fail "fields: receipt 6: $(grep 'receipt 6' "$fx/err")"
 grep -q "receipt 7 (proofs/r7.lean): MISMATCH, never mirrored, left pending: the row's sha256 differs\$" "$fx/err" || fail "fields: receipt 7: $(grep 'receipt 7' "$fx/err")"
 grep -q 'a row with no usable seq or path\|a row that could not be parsed' "$fx/err" || fail "fields: the non-object row not skipped"
+
+# --- 4b. the basis: the catalogue, the prerequisite and the proof rules between the SIGNED env_commit and main --------
+onmain() {  # $1 message, then path=content pairs: one commit on main (origin), from the seed
+  local m=$1 kv; shift
+  for kv; do mkdir -p "$fx/seed/$(dirname "${kv%%=*}")"; printf '%s\n' "${kv#*=}" > "$fx/seed/${kv%%=*}"; done
+  git -C "$fx/seed" add -A && git -C "$fx/seed" commit -qm "$m" && git -C "$fx/seed" push -q "file://$fx/origin.git" main 2>/dev/null
+}
+setup
+onmain "proposals" "content/proposals/X.json={\"verify\": \"lean\"}" "content/physics/problems/P.json={}" "statements/Z.lean=z"
+env1=$(omain)
+row 1 proofs/X.lean "x proof" ".env_commit = \"$env1\""
+row 2 reductions/X.R1.lean "x reduction" ".env_commit = \"$env1\""
+row 3 proofs/P.R2.H1.lean "p step" ".env_commit = \"$env1\""
+row 4 proofs/Z.lean "z proof" ".env_commit = \"$env1\""
+row 5 proofs/Y.lean "y proof" ".env_commit = \"$env1\""
+row 6 statements/Q.lean "q statement" ".env_commit = \"$env1\""
+row 7 proofs/F.lean "far env" '.env_commit = "4444444444444444444444444444444444444444"'
+row 8 proofs/S.lean "s proof" '.env_commit = "5555555555555555555555555555555555555555" | .snapshot_commit = null' '.envCommit = null'
+publish
+# main moves after the checks: X's contract edited, P's physics problem removed, Z's statement changed, Y's untouched
+onmain "contract change" "content/proposals/X.json={\"verify\": \"certified\"}" "statements/Z.lean=z2" "content/proposals/Y2.json={}"
+git -C "$fx/seed" rm -q content/physics/problems/P.json && git -C "$fx/seed" commit -qm "remove P" && git -C "$fx/seed" push -q "file://$fx/origin.git" main 2>/dev/null
+base=$(omain)
+run
+[[ $RC == 0 ]] || fail "basis: exit $RC: $(tail -5 "$fx/err")"
+m=$(omain)
+[[ $(landed_files "$base" "$m") == "proofs/Y.lean statements/Q.lean " ]] || fail "basis: landed $(landed_files "$base" "$m"): $(grep basis "$fx/err")"
+[[ $(jq -c '.seqs' "$MOCK_SITE/mirrored.log") == "[5,6]" ]] || fail "basis: report: $(cat "$MOCK_SITE/mirrored.log")"
+grep -q 'receipt 1 (proofs/X.lean): basis_changed, changed on main since its check .*content/proposals/X.json' "$fx/err" || fail "basis: X's contract change not held"
+grep -q 'receipt 2 (reductions/X.R1.lean): basis_changed, .*content/proposals/X.json' "$fx/err" || fail "basis: a reduction of X not held"
+grep -q 'receipt 3 (proofs/P.R2.H1.lean): basis_changed, .*content/physics/problems/P.json' "$fx/err" || fail "basis: a step of a removed physics problem not held"
+grep -q 'receipt 4 (proofs/Z.lean): basis_changed, .*statements/Z.lean' "$fx/err" || fail "basis: a changed prerequisite not held"
+grep -q 'receipt 7 (proofs/F.lean): basis_changed, env_commit 444444444444 is not in main' "$fx/err" || fail "basis: an env_commit outside the clone not held"
+grep -q 'receipt 8 (proofs/S.lean): basis_changed, env_commit 555555555555 is not in main' "$fx/err" || fail "basis: receipt 8: $(grep 'receipt 8' "$fx/err")"
+[[ $(grep -c '^::warning title=Accept mirror held (basis changed)::' "$fx/out") == 6 ]] || fail "basis: warnings: $(grep -c 'held (basis' "$fx/out")"
+[[ $(cut -f3 "$fx/bc/mirror.skip" | grep -c '^basis_changed$') == 6 ]] || fail "basis: not noted in mirror.skip: $(cat "$fx/bc/mirror.skip")"
+# the proof rules: tools/lint.py changed since env holds every proof, not a statement
+setup
+row 1 proofs/A.lean "a proof"; row 2 statements/B.lean "b statement"; publish
+onmain "lint" "tools/lint.py=# new rule"
+base=$(omain); run
+[[ $(landed_files "$base" "$(omain)") == "statements/B.lean " ]] || fail "rules: landed $(landed_files "$base" "$(omain)")"
+grep -q 'receipt 1 (proofs/A.lean): basis_changed, .*tools/lint.py' "$fx/err" || fail "rules: a proof not held after a lint change"
+# the check runs on every main a plan is made on: a contract change pushed while the mirror waits for its push
+setup
+row 1 proofs/X.lean "x proof"; row 2 proofs/K.lean "k proof"; publish
+mkdir -p "$fx/bin"; rm -f "$fx/moved"
+cat > "$fx/bin/git" <<EOF
+#!/usr/bin/env bash
+# (main moves once, right before the mirror's first push: X's contract appears on main)
+if [[ " \$* " == *" push "* && " \$* " == *":refs/heads/main "* && ! -e "$fx/moved" ]]; then
+  : > "$fx/moved"
+  mkdir -p "$fx/seed/content/proposals"; echo '{}' > "$fx/seed/content/proposals/X.json"
+  "$REALGIT" -C "$fx/seed" add -A; "$REALGIT" -C "$fx/seed" commit -qm late; "$REALGIT" -C "$fx/seed" push -q "file://$fx/origin.git" main 2>/dev/null
+fi
+exec "$REALGIT" "\$@"
+EOF
+chmod +x "$fx/bin/git"
+PATH="$fx/bin:$PATH" run; rm -rf "${fx:?}/bin" "${fx:?}/moved"
+m=$(omain)
+[[ $(git --git-dir="$fx/origin.git" log --format=%s -3 "$m" | head -2 | tr '\n' '|') == "[site] 1 files"* ]] &&
+  [[ $(landed_files "$m^" "$m") == "proofs/K.lean " ]] || fail "race: $(git --git-dir="$fx/origin.git" log --format=%s -3 "$m" | tr '\n' '|') landed $(landed_files "$m^" "$m"): $(tail -8 "$fx/err")"
+grep -q 'receipt 1 (proofs/X.lean): basis_changed, .*content/proposals/X.json' "$fx/err" || fail "race: X not held on the new main"
 
 # --- 5. already on main: reported, no commit; other bytes on main: a conflict, left pending, not retried in the job ---
 setup
@@ -373,7 +437,7 @@ rm -rf "$fx/ws"; git clone -q --depth 500 --single-branch --branch main --no-tag
 ncommits() { git -C "$fx/ws" cat-file --batch-all-objects --batch-check='%(objecttype)' 2>/dev/null | grep -c '^commit$'; }
 n0=$(ncommits)
 mg=$(git --git-dir="$fx/origin.git" commit-tree "$(git --git-dir="$fx/origin.git" rev-parse 'main^{tree}')" -p main -p prb -m "Merge an old pull request (#77)")
-git --git-dir="$fx/origin.git" update-ref refs/heads/main "$mg"; main0=$mg
+git --git-dir="$fx/origin.git" update-ref refs/heads/main "$mg"; main0=$mg; ENV0=$mg
 row 1 proofs/deep.lean "deep"; publish; run
 n1=$(ncommits)
 [[ $RC == 0 && $(landed_files "$main0" "$(omain)") == "proofs/deep.lean " ]] || fail "deep: ($RC) not landed: $(tail -3 "$fx/err")"
