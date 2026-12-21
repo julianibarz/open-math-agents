@@ -1108,6 +1108,26 @@ writer_admission_mode() {
 # has it, transfer the delta locally. Do not follow a moved HEAD, share refs
 # or leave a dependency on objects a future base gc could drop. A busy
 # refresh, a stale dispatcher or a failed local transfer keeps the origin path.
+# catalogue_pin: the root problem of $FPATH's catalogue files as the lint read them (the slot's tree, checked out at
+# the lint's main after catalogue_reset), "path=blob" ("-": absent), for tools/git_merge.sh (OMA_CATALOGUE_PIN)
+catalogue_pin() {
+  local id f o out=""
+  id=$(basename "$FPATH" .lean)
+  while [[ $id =~ ^(.+)\.R[0-9]+(\.H[0-9]+)?$ ]]; do id=${BASH_REMATCH[1]}; done
+  for f in "content/proposals/$id.json" "content/physics/problems/$id.json"; do
+    if [[ -e base/$f ]]; then o=$(git hash-object -- "base/$f" 2>/dev/null) && [[ $o =~ ^[0-9a-f]{40}$ ]] || return 1
+    else o=-; fi
+    out+="$f=$o "
+  done
+  printf '%s' "${out% }"
+}
+# catalogue_reset <git command...>: the slot's catalogue folders (content/proposals, content/physics/problems) emptied,
+# from its index and its disk, before they are checked out at the lint's main: `git checkout <c> -- <dir>` only adds
+# and updates (overlay), so a catalogue file main deleted would stay in a reused slot and keep its problem a Lean extra
+catalogue_reset() {
+  "$@" -C base rm -r -q --cached --ignore-unmatch -- content/proposals content/physics/problems > /dev/null 2>&1
+  rm -rf base/content/proposals base/content/physics/problems
+}
 local_lint_main() (
   local sha=$1 root=${GITHUB_WORKSPACE:-}
   [[ $root == /* && $sha =~ ^[0-9a-f]{40}$ && -d $root/base/.git &&
@@ -1187,6 +1207,7 @@ lint_live_retry() {
     fetched=1
     if git -C base checkout -q "$lint_main" -- statements reductions data 2>/dev/null; then
       ok=1
+      catalogue_reset git
       if ! git -C base checkout -q "$lint_main" -- content/proposals 2>/dev/null && ! main_lacks_proposals "$lint_main"; then ok=0; fi
       # physics problems with the Lean contract are extra problems too (tools/lint.py)
       if ! git -C base checkout -q "$lint_main" -- content/physics/problems 2>/dev/null && ! main_lacks_physics "$lint_main"; then ok=0; fi
@@ -1394,6 +1415,7 @@ if [ "$VERDICT" = "accepted" ]; then
   if [[ -n $lint_main ]]; then
     "${LINT_GIT[@]}" -C base checkout -q "$lint_main" -- statements reductions data 2>/dev/null && lint_base_ready=1
     lint_props=0   # 1: content/proposals checked out, 2: main has none
+    catalogue_reset "${LINT_GIT[@]}"
     if "${LINT_GIT[@]}" -C base checkout -q "$lint_main" -- content/proposals 2>/dev/null; then lint_props=1
     elif main_lacks_proposals "$lint_main"; then lint_props=2; fi
     # physics problems with the Lean contract are extra problems too (tools/lint.py): without them the tree is not
@@ -1666,10 +1688,13 @@ case "$VERDICT" in
     {
       MERGED=0; GMRC=1; OUT=""; MERGE_SHA=""; publication_ok=1  # only this attempt can confirm a publication
       (( ! ${EARLY_ON_MAIN:-0} )) || GMRC=2
+      # (the root problem's catalogue files as the lint read them: tools/git_merge.sh lands only on a main that has them)
+      OMA_CATALOGUE_PIN=$(catalogue_pin) || OMA_CATALOGUE_PIN=unknown
       gitmerge() {
         local ready=no
         jq -e '.draft == false' pr.json >/dev/null && ready=yes
         PR="$PR" HEAD_SHA="$HEAD_SHA" FPATH="$FPATH" MODE="$MODE" OMA_WRITER_READY="$ready" OMA_VERDICT_T0="$T0" \
+          OMA_CATALOGUE_PIN="$OMA_CATALOGUE_PIN" \
           OMA_CREDIT_INTENT="$credit_intent" \
           OMA_INTAKE_BLOB="${INTAKE_BLOB:-}" OMA_INTAKE_FLAG="$PWD/intake-head.flag" \
           OMA_GM_TICKS="$PWD/gm_ticks" TITLE="$(jq -r '.title // ""' pr.json)" bash base/tools/git_merge.sh 2> git_merge.log
@@ -1701,6 +1726,13 @@ case "$VERDICT" in
         exit 1
       fi
       if [ "$GMRC" = 4 ]; then land_audit_hold "on the main it was to be pushed on"; fi
+      # (the merge API cannot pin the main it merges on: a physics problem's file, whose catalogue entry must be the
+      # one the lint read, never goes through it; it is reviewed again)
+      if [ "$MERGED" = 0 ] && [ "$GMRC" != 2 ] &&
+         [[ $OMA_CATALOGUE_PIN == unknown || " $OMA_CATALOGUE_PIN " =~ \ content/physics/problems/[^=\ ]+=[0-9a-f]{40}\  ]]; then
+        echo "not merged by git: a physics problem's file never goes through the merge API (it cannot pin main): reviewed again"
+        exit 1
+      fi
       if [ "$MERGED" = 0 ] && [ "$GMRC" != 2 ]; then
       # (the land audit: the merge API cannot pin the main it merges on; a checking server's accept goes through it only
       # while the stop is not on main as read just before, and its message names it, as tools/git_merge.sh's does)

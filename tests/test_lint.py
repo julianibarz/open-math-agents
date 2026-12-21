@@ -280,6 +280,12 @@ NNS = f"OMA.R_{SAN(NESTED)}"
 nested = lint(f"reductions/{NESTED}.lean", f"import OMAReductions.R_{SAN(RED)}\n\nnamespace {NNS}\n\ndef H1 : Prop := ∀ m : ℕ, 2 ≤ m → 1 < m\n\ndef H2 : Prop := ∀ m : ℕ, m * 1 = m\n\n"
      f"theorem main : H1 → H2 → {RNS}.H1 := by\n  intro a b k hk\n  trivial\n\nend {NNS}\n", True, name="reduction of a step (nested)")
 assert nested["prerequisite"] == RF
+# a step whose root is no longer a problem (a catalogue entry removed, a physics contract no longer Lean): refused
+GONE = "zz-gone-root"
+open(os.path.join(tmp, f"reductions/{GONE}.R1.lean"), "w").write(GOOD_RED.replace(SAN(P["id"]), SAN(GONE)).replace(P["id"], GONE)
+                                                               .replace(SAN(RED), SAN(f"{GONE}.R1")))
+lint(f"proofs/{GONE}.R1.H2.lean", GOOD_STEP.replace(SAN(RED), SAN(f"{GONE}.R1")), False, name="step: its root is no longer a problem (fail closed)")
+os.remove(os.path.join(tmp, f"reductions/{GONE}.R1.lean"))
 
 # a proof of a problem first stated here, once the statement is merged
 open(os.path.join(tmp, SF), "w").write(GOOD_ST)

@@ -2530,7 +2530,8 @@ if want 103g; then
   echo a > "$r/tools/lint.py"; echo s > "$r/statements/s2.lean"; echo d > "$r/reductions/r2.lean"; echo p > "$r/proofs/s2.lean"
   git -C "$r" add -A; git -C "$r" -c user.name=t -c user.email=t@t commit -qm a; c1=$(git -C "$r" rev-parse HEAD)
   eval "$(sed -n '/^accept_admit() {/,/^}/p; /^recheck_post() {/,/^}/p; /^recheck_outbox_file() {/,/^}/p; /^recheck_outbox_add() {/,/^}/p; /^recheck_outbox_list() {/,/^}/p; /^recheck_outbox_take() {/,/^}/p; /^recheck_outbox_pull() {/,/^}/p; /^recheck_outbox_pending() {/,/^}/p; /^recheck_outbox_send() {/,/^}/p; /^index_of() {/p; /^on_tree() {/p' "$here/tools/site_batch.sh")"
-  for f in accept_admit recheck_post recheck_outbox_file recheck_outbox_add recheck_outbox_list recheck_outbox_take recheck_outbox_pull recheck_outbox_pending recheck_outbox_send index_of on_tree; do
+  eval "$(sed -n '/^catalogue_files() {/,/^}/p; /^root_of() {/p' "$here/tools/batch_lib.sh")"
+  for f in catalogue_files root_of accept_admit recheck_post recheck_outbox_file recheck_outbox_add recheck_outbox_list recheck_outbox_take recheck_outbox_pull recheck_outbox_pending recheck_outbox_send index_of on_tree; do
     declare -F "$f" > /dev/null || { echo "$f not found"; FAILS=1; }
   done
   (( FAILS == 0 )) || exit 1

@@ -721,7 +721,11 @@ def describe_target(tid):
         if k not in hs:
             return None
         root = describe_target(m.group(1))
-        return {"kind": root["kind"] if root else "step", "import": module_of(rid), "statement": f"{ns_of(rid)}.H{k}", "decl": None,
+        if root is None:
+            # (its root is no longer a problem a step may serve: a catalogue entry removed, or a physics problem whose
+            # contract is no longer Lean: fail closed)
+            return None
+        return {"kind": root["kind"], "import": module_of(rid), "statement": f"{ns_of(rid)}.H{k}", "decl": None,
                 "reduction": rid, "prerequisite": rfile}
     return None
 

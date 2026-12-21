@@ -43,6 +43,36 @@ ENVC[0]=$c1; r_ctx_same 0 "$c1"; [[ $? == 3 ]] && ok "r_ctx_same: server saw a c
 ENVC[0]=$c1; START=$c1; r_ctx_same 0 "$c2"; [[ $? == 1 ]] && ok "r_ctx_same: catalogue file renamed away: 1" || bad "r_ctx_same rename"
 [[ $(accept_admit 0 "$c0" "$c0") == ok ]] && ok "accept_admit: same catalogue: ok" || bad "admit ok: $(accept_admit 0 "$c0" "$c0")"
 [[ $(accept_admit 0 "$c0" "$c1") == catalogue_changed && $(accept_admit 0 "$c1" "$c2") == catalogue_changed ]] && ok "accept_admit: changed or removed contract: catalogue_changed" || bad "admit changed"
+# verdict_one.sh catalogue_reset: a reused slot drops a catalogue file main deleted (checkout <c> -- <dir> is overlay)
+w=$(mktemp -d); mkdir -p "$w/base/content/physics/problems" "$w/base/content/proposals"
+git init -q -b main "$w/base"; echo '{}' > "$w/base/content/physics/problems/foo.json"; echo '{}' > "$w/base/content/proposals/bar.json"
+git -C "$w/base" add -A; git -C "$w/base" -c user.name=t -c user.email=t@t commit -qm a
+git -C "$w/base" rm -q content/physics/problems/foo.json; mkdir -p "$w/base/content/physics/problems"; echo '{}' > "$w/base/content/physics/problems/baz.json"; git -C "$w/base" add -A
+git -C "$w/base" -c user.name=t -c user.email=t@t commit -qm b; m2=$(git -C "$w/base" rev-parse HEAD)
+git -C "$w/base" checkout -q HEAD~1 -- content/physics/problems   # (the slot as an earlier lint left it: foo.json back)
+eval "$(sed -n '/^catalogue_reset() {/,/^}/p' "$ROOT/tools/verdict_one.sh")"
+( cd "$w" && catalogue_reset git && git -C base checkout -q "$m2" -- content/proposals content/physics/problems )
+[[ ! -e $w/base/content/physics/problems/foo.json && -e $w/base/content/physics/problems/baz.json && -e $w/base/content/proposals/bar.json ]] &&
+  [[ -z $(git -C "$w/base" ls-files content/physics/problems/foo.json) ]] && ok "catalogue_reset: a file main deleted is gone from the slot (disk and index)" || bad "catalogue_reset"
+rm -rf "$w"
+# the single-PR merger: verdict_one.sh catalogue_pin (from the slot's tree), git_merge.sh catalogue_pin_ok on the main
+# it builds on, catalogue_pin_physics (lands alone, never through the merge API)
+eval "$(sed -n '/^catalogue_pin() {/,/^}/p' "$ROOT/tools/verdict_one.sh")"
+eval "$(sed -n '/^catalogue_pin_ok() {/,/^}/p; /^catalogue_pin_physics() {/,/^}/p' "$ROOT/tools/git_merge.sh")"
+w=$(mktemp -d); mkdir -p "$w/base/content/physics/problems"; echo '{"verify":"lean"}' > "$w/base/content/physics/problems/foo.json"
+pin=$(cd "$w" && FPATH=reductions/foo.R1.H2.R1.lean catalogue_pin)
+fb=$(git hash-object "$w/base/content/physics/problems/foo.json")
+[[ $pin == "content/proposals/foo.json=- content/physics/problems/foo.json=$fb" ]] && ok "catalogue_pin: both files of the root, from the slot" || bad "catalogue_pin: $pin"
+G="git -C $t"
+OMA_CATALOGUE_PIN="content/proposals/foo.json=- content/physics/problems/foo.json=$(git -C "$t" rev-parse "$c0:content/physics/problems/foo.json")"
+catalogue_pin_ok "$c0" && ! catalogue_pin_ok "$c1" && ! catalogue_pin_ok "$c2" && ok "catalogue_pin_ok: same main lands; a changed or removed contract does not" || bad "catalogue_pin_ok"
+catalogue_pin_physics && ok "catalogue_pin_physics: a physics problem's file lands alone" || bad "pin physics"
+OMA_CATALOGUE_PIN=unknown; ! catalogue_pin_ok "$c0" && catalogue_pin_physics && ok "catalogue_pin unknown: never lands" || bad "pin unknown"
+OMA_CATALOGUE_PIN="content/proposals/x.json=- content/physics/problems/x.json=-"; ! catalogue_pin_physics && catalogue_pin_ok "$c1" && ok "a maths file: grouped as before" || bad "pin maths"
+unset OMA_CATALOGUE_PIN; catalogue_pin_ok "$c1" && ok "no pin (an older caller): no change" || bad "no pin"
+grep -q 'catalogue_pin_ok "$MAIN" || fail' "$ROOT/tools/git_merge.sh" && grep -q 'OMA_CATALOGUE_PIN="$OMA_CATALOGUE_PIN"' "$ROOT/tools/verdict_one.sh" &&
+  grep -q 'never goes through the merge API' "$ROOT/tools/verdict_one.sh" && ok "merger: wired (merge_alone, the call, no merge API)" || bad "merger wiring"
+rm -rf "$w"
 grep -q 'catalogue_changed "$p" "$changed"; then' "$ROOT/tools/site_batch.sh" && ok "site lanes: wired in plan" || bad "site_batch.sh wiring"
 grep -q 'catalogue_changed "$p" "$changed"; then' "$ROOT/tools/batch_pr.sh" && ok "batch lane: wired" || bad "batch_pr.sh wiring"
 (( fail == 0 )) && echo "catalogue_changed: all checks passed"
