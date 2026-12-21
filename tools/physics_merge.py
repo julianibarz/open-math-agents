@@ -108,9 +108,9 @@ LOOKUPS = 20         # head lookups (runs older than runs_by_head's window) per 
 READ_COST = 15       # about what reading one passing pull request costs (compare, commit, trees, blobs, artifact)
 BOT = "github-actions[bot]"
 RATE_RE = re.compile(r"HTTP 429|secondary rate limit|rate limit exceeded|abuse detection|RATE_LIMITED", re.I)
-RETRIGGER_SECONDS = 10 * 60  # the last time (after the job's first step) a re-trigger may start; with TX_SECONDS
-                             # after it, the job's calls end 17 min after its first step: 3 min are left of its 20 for
-                             # the runner's setup and teardown
+RETRIGGER_SECONDS = 10 * 60  # the last time (after the job's start, PHYSICS_JOB_START) a re-trigger may start; with
+                             # TX_SECONDS after it, the job's calls end 17 min after its start: 3 min of its 20 are
+                             # left for the teardown
 
 
 class RateLimited(Exception):
@@ -1315,8 +1315,8 @@ def main(argv):
     priority = parse_priority(open(prio_path, encoding="utf-8").read() if os.path.isfile(prio_path) else "")
     gh = GitHub(repo, wt, rt, a.max_calls)
     out = []
-    # the job's own start (PHYSICS_JOB_START: its started_at, read by the workflow's first step; 0 when unreadable, so the
-    # deadline is long past and nothing is started), else now (a maintainer's run)
+    # the job's own start (PHYSICS_JOB_START: its started_at, read by the workflow's first step; unreadable there: that
+    # step's time less 300 s), else now (a maintainer's run)
     try:
         start = float(os.environ.get("PHYSICS_JOB_START") or time.time())
     except ValueError:

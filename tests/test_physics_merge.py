@@ -1199,6 +1199,8 @@ ok(all(re.match(r"^\s*([A-Z_]+|if|group):", l) for l in rw.splitlines() if "${{"
 for wf_name, ignore in (("test.yml", "evidence/physics/**"), ("codeql-python.yml", "!evidence/physics/**")):
     text = open(os.path.join(HERE, "..", ".github", "workflows", wf_name), encoding="utf-8").read()
     ok(ignore in text and yaml_parses(text), f"{wf_name}: parses, and a physics contribution (re-triggered by reopening) does not start it")
+ok("t=$(( now - 300 ))" in rw and 'if [[ $s =~ ^[0-9]{4}-' in rw and "timeout 30 gh api" in rw
+   and re.search(r"\n  retrigger:\n    runs-on:", rw) is not None, "physics-retrigger: the clock step: ISO only (an empty time is never midnight), else 300 s back; the job keeps its key as name")
 ok('echo "PHYSICS_JOB_START=$t"' in rw.split("actions/checkout@", 1)[0] and ".started_at" in rw.split("actions/checkout@", 1)[0] and 'PHYSICS_RETRIGGER_SECONDS: "600"' in rw
    and '".github/physics-priority"' in r_on and "push:" in r_on, "physics-retrigger: the clock starts with the job; a switch or list push starts a pass")
 pf = os.path.join(HERE, "..", ".github", "physics-priority")
