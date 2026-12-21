@@ -106,6 +106,7 @@ case "${1:-}" in
     maybe_main_sync() {
       local m=${SITE_MAIN_SYNC_MINUTES:-${BATCH_SWEEP_MINUTES:-120}}
       [[ $m =~ ^[0-9]{1,4}$ ]] && (( 10#$m >= 5 && 10#$m <= 1440 )) || m=${BATCH_SWEEP_MINUTES:-120}
+      [[ $m =~ ^[0-9]{1,4}$ ]] && (( 10#$m >= 5 && 10#$m <= 1440 )) || m=120
       (( shard == 0 && $(date +%s) < end && $(date +%s) - last_main_sync >= 10#$m * 60 )) || return 0
       last_main_sync=$(date +%s)
       if [[ -f $ROOT/tools/site_batch.sh ]]; then
