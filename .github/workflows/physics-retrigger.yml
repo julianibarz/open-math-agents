@@ -40,8 +40,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Start clock (no close is started 10 minutes after it)
-        run: echo "PHYSICS_JOB_START=$(date -u +%s)" >> "$GITHUB_ENV"
+      # The job's own start as GitHub counts it for timeout-minutes (its started_at, before "Set up job"), not this
+      # step's: a slow setup must not move the deadline past the timeout. Unreadable: 0, so no close is started
+      # (tools/physics_merge.py: the deadline is long past; nothing is written).
+      - name: Start clock (no close is started 10 minutes after the job's start)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          s=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
+                --jq '[.jobs[] | select(.name == "retrigger") | .started_at][0] // empty' 2>/dev/null) || s=""
+          t=$(date -u -d "$s" +%s 2>/dev/null) || t=0
+          now=$(date -u +%s)
+          if [ "$t" -le 0 ] || [ "$t" -gt "$now" ] || [ $(( now - t )) -gt 1200 ]; then
+            echo "::warning::the job's start could not be read: no re-trigger is started by this run"; t=0
+          fi
+          echo "PHYSICS_JOB_START=$t" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           ref: main

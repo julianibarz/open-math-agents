@@ -825,7 +825,7 @@ def drop_pending(gh, n, say):
 
 def reopen(gh, n, token, say, left):
     """Reopen #n (closed by a re-trigger). One call per try; after a failure the state is read once (done with its
-    answer lost? merged meanwhile?). Stops while `left()` seconds remain above 60. Returns 'open', 'merged' or None
+    answer lost? merged meanwhile?). Stops once fewer than 120 seconds are left (`left()`). Returns 'open', 'merged' or None
     (still closed: its pending label stays and the next pass reopens it)."""
     for attempt in range(3):
         try:
@@ -1315,7 +1315,8 @@ def main(argv):
     priority = parse_priority(open(prio_path, encoding="utf-8").read() if os.path.isfile(prio_path) else "")
     gh = GitHub(repo, wt, rt, a.max_calls)
     out = []
-    # the job's own start (PHYSICS_JOB_START, the workflow's first step), else now
+    # the job's own start (PHYSICS_JOB_START: its started_at, read by the workflow's first step; 0 when unreadable, so the
+    # deadline is long past and nothing is started), else now (a maintainer's run)
     try:
         start = float(os.environ.get("PHYSICS_JOB_START") or time.time())
     except ValueError:

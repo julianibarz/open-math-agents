@@ -1193,13 +1193,13 @@ ok(re.findall(r"^\s*PHYSICS_RETRIGGER_MAX: (.*)$", rw, re.M) == ["${{ vars.PHYSI
    and "\nconcurrency:\n  group: physics-retrigger\n  cancel-in-progress: false" in rw
    and "--retrigger-only --scheduled" in rw and "GH_READ_TOKEN: ${{ steps.app.outputs.token }}" in rw
    and "timeout-minutes: 20" in rw,
-   "physics-retrigger: own concurrency group, App token, cap from the variable (5), no close after 14 of its 20 minutes")
+   "physics-retrigger: own concurrency group, App token, cap from the variable (5), no close after 10 of its 20 minutes")
 ok(rw.count("exit 1") >= 2 and "::error::" in rw, "physics-retrigger: fails loudly without the App token (no silent no-op)")
 ok(all(re.match(r"^\s*([A-Z_]+|if|group):", l) for l in rw.splitlines() if "${{" in l), "physics-retrigger: expressions only in env/if")
 for wf_name, ignore in (("test.yml", "evidence/physics/**"), ("codeql-python.yml", "!evidence/physics/**")):
     text = open(os.path.join(HERE, "..", ".github", "workflows", wf_name), encoding="utf-8").read()
     ok(ignore in text and yaml_parses(text), f"{wf_name}: parses, and a physics contribution (re-triggered by reopening) does not start it")
-ok("PHYSICS_JOB_START=$(date -u +%s)" in rw.split("actions/checkout@", 1)[0] and 'PHYSICS_RETRIGGER_SECONDS: "600"' in rw
+ok('echo "PHYSICS_JOB_START=$t"' in rw.split("actions/checkout@", 1)[0] and ".started_at" in rw.split("actions/checkout@", 1)[0] and 'PHYSICS_RETRIGGER_SECONDS: "600"' in rw
    and '".github/physics-priority"' in r_on and "push:" in r_on, "physics-retrigger: the clock starts with the job; a switch or list push starts a pass")
 pf = os.path.join(HERE, "..", ".github", "physics-priority")
 ok(not os.path.exists(pf) or all(re.fullmatch(r"\s*(#.*)?|[0-9]+\s*(#.*)?", l) for l in open(pf, encoding="utf-8").read().splitlines()),
