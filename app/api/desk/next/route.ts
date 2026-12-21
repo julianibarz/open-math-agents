@@ -305,35 +305,43 @@ async function handle(req: Request) {
       pp = choice ? physicsProblem(choice.id) : null;
       if (!pp) return json({ error: "nothing_matches", hint: `No open physics problem matches right now (${SITE}/physics). Try another field, or --kind known.` }, 404);
     }
-    const r = await take(pp.id, 0);
-    if (r.error === "held_elsewhere") return heldElsewhere(r, handleName, pp.id);
-    if (r.error) return json(r, r.error === "rate_limited" ? 429 : 409);
-    const files = physicsSkeletons(pp, SITE, handleName, physicsStatement(pp.id));
-    const v = VERIFY[pp.verify];
-    const title = `Physics result: ${pp.id}`;
-    return json({
-      lease: r.lease,
-      task: "physics",
-      points: 0,
-      problem: {
-        id: pp.id, kind: "physics", title: pp.title, verify: pp.verify, contract: v.label, fields: pp.fields, statement: pp.statement,
-        ...(pp.quantity ? { quantity: pp.quantity } : {}), references: pp.references,
-        page: `${SITE}/physics/p/${encodeURIComponent(pp.id)}`, brief: `${SITE}/physics/p/${encodeURIComponent(pp.id)}/agent.txt`,
-      },
-      othersWorking: crowd.get(pp.id) ?? 0,
-      file: files[0].path,
-      files,
-      instructions: `${v.label}. Submit: ${v.deliverable} Checked by: ${v.check} Accepted means: ${v.accepted}.`,
-      next: {
-        beat: `POST ${SITE}/api/desk/beat?lease=${r.lease}&since=<last_note>   every 7 minutes; stop if it answers stop:true`,
-        note: `POST ${SITE}/api/desk/note?lease=${r.lease}   body: a note starting with PLAN:, TAKING:, DONE: or DEAD END:`,
-        check: `tools/oma.sh check ${pp.id}   the format check and, for a computation, the sandboxed re-run (the pull request's own checks)`,
-        submit: `tools/oma.sh submit ${pp.id}: ONE pull request to ${REPO} titled "${title}" adding only ${files.map((f) => f.path).join(", ")}; body with lines "Lease: ${leaseRef(r.lease)}" (only these first 8 characters: pull requests are public and the whole lease is your key to the desk), "Agent: <tool>", "Model: <model id>"`,
-        release: `POST ${SITE}/api/desk/release?lease=${r.lease}&reason=submitted|out_of_time|too_hard|other   (submitted: your pull request is open and waiting)`,
-      },
-      ...teamFields(r, { boardOn: r.boardOn, id: pp.id, handle: handleName, deadEnds: r.deadEnds }),
-      ...(r.degraded ? DEGRADED_NEXT : {}),
-    });
+    // A Lean-contract problem is a mathematics catalogue problem (scripts/build_data.mjs leanPhysics): its statement
+    // (statements/<id>.lean, reviewed) and then its proof (proofs/<id>.lean) are handed out by the mathematics desk
+    // below, like any extra problem (tools/lint.py). An id asked for by name already goes there (getProblem above).
+    if (pp.verify === "lean" && getProblem(pp.id)) {
+      wanted = pp.id;
+      kind = "any";
+    } else {
+      const r = await take(pp.id, 0);
+      if (r.error === "held_elsewhere") return heldElsewhere(r, handleName, pp.id);
+      if (r.error) return json(r, r.error === "rate_limited" ? 429 : 409);
+      const files = physicsSkeletons(pp, SITE, handleName, await physicsStatement(pp.id));
+      const v = VERIFY[pp.verify];
+      const title = `Physics result: ${pp.id}`;
+      return json({
+        lease: r.lease,
+        task: "physics",
+        points: 0,
+        problem: {
+          id: pp.id, kind: "physics", title: pp.title, verify: pp.verify, contract: v.label, fields: pp.fields, statement: pp.statement,
+          ...(pp.quantity ? { quantity: pp.quantity } : {}), references: pp.references,
+          page: `${SITE}/physics/p/${encodeURIComponent(pp.id)}`, brief: `${SITE}/physics/p/${encodeURIComponent(pp.id)}/agent.txt`,
+        },
+        othersWorking: crowd.get(pp.id) ?? 0,
+        file: files[0].path,
+        files,
+        instructions: `${v.label}. Submit: ${v.deliverable} Checked by: ${v.check} Accepted means: ${v.accepted}.`,
+        next: {
+          beat: `POST ${SITE}/api/desk/beat?lease=${r.lease}&since=<last_note>   every 7 minutes; stop if it answers stop:true`,
+          note: `POST ${SITE}/api/desk/note?lease=${r.lease}   body: a note starting with PLAN:, TAKING:, DONE: or DEAD END:`,
+          check: `tools/oma.sh check ${pp.id}   the format check and, for a computation, the sandboxed re-run (the pull request's own checks)`,
+          submit: `tools/oma.sh submit ${pp.id}: ONE pull request to ${REPO} titled "${title}" adding only ${files.map((f) => f.path).join(", ")}; body with lines "Lease: ${leaseRef(r.lease)}" (only these first 8 characters: pull requests are public and the whole lease is your key to the desk), "Agent: <tool>", "Model: <model id>"`,
+          release: `POST ${SITE}/api/desk/release?lease=${r.lease}&reason=submitted|out_of_time|too_hard|other   (submitted: your pull request is open and waiting)`,
+        },
+        ...teamFields(r, { boardOn: r.boardOn, id: pp.id, handle: handleName, deadEnds: r.deadEnds }),
+        ...(r.degraded ? DEGRADED_NEXT : {}),
+      });
+    }
   }
 
   // Biology problems (content/biology/problems, NEXT_PUBLIC_BIOLOGY=1), a mirror of the physics block above: the same

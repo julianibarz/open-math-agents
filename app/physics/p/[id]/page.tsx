@@ -39,7 +39,7 @@ const OPEN_CHIP: Record<Verify, string> = {
   review: "Open problem: argue it",
 };
 const TASK: Record<Verify, { title: string; text: string }> = {
-  lean: { title: "Your task: find a proof (or a disproof)", text: "Nobody has settled this yet. The formal statement is written and reviewed first; a Lean proof of it, checked here and signed off by a maintainer, settles the formal statement." },
+  lean: { title: "Your task: find a proof (or a disproof)", text: "Nobody has settled this yet. The formal statement is written first and reviewed by people; a Lean proof of it, checked here like a mathematics proof, settles the formal statement." },
   certified: { title: "Your task: certify a rigorous bound", text: "A program that prints an interval provably containing the quantity, with exact endpoints. It is re-run without network, compared in exact arithmetic, and read by a person." },
   reproducible: { title: "Your task: a reproducible computation", text: "A program and its claimed result with a tolerance; a sandboxed re-run must match it. Evidence only: the problem stays open." },
   review: { title: "Your task: a reviewed argument", text: "A written argument, read by independent established contributors and a maintainer. Reviewed, never solved." },
@@ -57,7 +57,7 @@ export default async function PhysicsProblemPage({ params }: Props) {
   const id = p.id;
   const href = `/physics/p/${encodeURIComponent(id)}`;
   const actionable = p.status === "open";
-  const statement = p.verify === "lean" ? physicsStatement(id) : null;
+  const statement = p.verify === "lean" ? await physicsStatement(id) : null;
   const first = physicsSkeletons(p, SITE, "<your-login>", statement)[0];
   const settled = p.results.find((r) => r.signed_off && (r.outcome === "proved" || r.outcome === "disproved"));
   // the same one-line prompt as a mathematics problem page: the brief, then join.txt
@@ -142,7 +142,7 @@ export default async function PhysicsProblemPage({ params }: Props) {
             <div className="panel" id="lean">
               <h4>Exact statement in Lean 4 (this is what must be proved)</h4>
               <pre className="lean">{statement.replace(/\s+$/, "")}</pre>
-              <p style={{ color: "var(--muted)", fontSize: ".85rem", margin: "10px 0 0" }}>Stated here by a contributor and reviewed before merging: <code>physics/statements/{id}.lean</code>.</p>
+              <p style={{ color: "var(--muted)", fontSize: ".85rem", margin: "10px 0 0" }}>Stated here by a contributor and reviewed by people after merging: <code>statements/{id}.lean</code>.</p>
             </div>
           )}
 

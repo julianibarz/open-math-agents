@@ -559,7 +559,7 @@ PY
   done < <(
     find "$gd" -maxdepth 4 -type f \( -name '*.lock' -o -name 'tmp_pack_*' -o -name 'tmp_idx_*' -o -name 'tmp_rev_*' \
       -o -name 'tmp_obj_*' -o -name 'tmp_bitmap_*' -o -name 'tmp_mtimes_*' \) ! -path "$rec/*" -print0 2>/dev/null)
-  git -C base reset -q -- statements reductions data content/proposals 2>/dev/null || return 0
+  git -C base reset -q -- statements reductions data content/proposals content/physics/problems 2>/dev/null || return 0
   # refs: every ref that is not on the record goes, every recorded one gets its recorded value (symbolic refs are left)
   awk 'NF == 2 {print $2}' "$rec/refs" > "$rec/refnames" &&
     git -C base for-each-ref --format='%(objectname) %(refname) %(symref)' > "$rec/refs.now" || return 0
@@ -1156,6 +1156,16 @@ main_lacks_proposals() {
   sub=$(GIT_NO_LAZY_FETCH=1 git -C base ls-tree --name-only "$1:content" 2>/dev/null) || return 1
   ! grep -qx proposals <<< "$sub"
 }
+# main ($1) provably has no content/physics/problems (same rule)
+main_lacks_physics() {
+  local top sub
+  top=$(GIT_NO_LAZY_FETCH=1 git -C base ls-tree --name-only "$1" 2>/dev/null) || return 1
+  grep -qx content <<< "$top" || return 0
+  sub=$(GIT_NO_LAZY_FETCH=1 git -C base ls-tree --name-only "$1:content" 2>/dev/null) || return 1
+  grep -qx physics <<< "$sub" || return 0
+  sub=$(GIT_NO_LAZY_FETCH=1 git -C base ls-tree --name-only "$1:content/physics" 2>/dev/null) || return 1
+  ! grep -qx problems <<< "$sub"
+}
 lint_keep_turn() {  # like save_writer_turn below: a retried review keeps its place in the file's filing order
   [[ -n ${OMA_WRITER_TURN:-} && $PR =~ ^[1-9][0-9]{0,8}$ && -n $FPATH ]] || return 0
   mkdir -p -- "${OMA_WRITER_TURN%/*}" && printf '%s\t%s\n' "$PR" "$FPATH" > "$OMA_WRITER_TURN.tmp" &&
@@ -1178,6 +1188,8 @@ lint_live_retry() {
     if git -C base checkout -q "$lint_main" -- statements reductions data 2>/dev/null; then
       ok=1
       if ! git -C base checkout -q "$lint_main" -- content/proposals 2>/dev/null && ! main_lacks_proposals "$lint_main"; then ok=0; fi
+      # physics problems with the Lean contract are extra problems too (tools/lint.py)
+      if ! git -C base checkout -q "$lint_main" -- content/physics/problems 2>/dev/null && ! main_lacks_physics "$lint_main"; then ok=0; fi
     fi
     [[ -z $keep ]] || cp -- lint-file.tmp "base/$FPATH" || ok=0
   fi
@@ -1384,6 +1396,10 @@ if [ "$VERDICT" = "accepted" ]; then
     lint_props=0   # 1: content/proposals checked out, 2: main has none
     if "${LINT_GIT[@]}" -C base checkout -q "$lint_main" -- content/proposals 2>/dev/null; then lint_props=1
     elif main_lacks_proposals "$lint_main"; then lint_props=2; fi
+    # physics problems with the Lean contract are extra problems too (tools/lint.py): without them the tree is not
+    # complete, and an incomplete tree may not reject
+    if ! "${LINT_GIT[@]}" -C base checkout -q "$lint_main" -- content/physics/problems 2>/dev/null &&
+       ! main_lacks_physics "$lint_main"; then lint_props=0; fi
     (( lint_base_ready && lint_props && lint_live_main )) && lint_main_live=1   # only a complete live tree may reject
     if (( lint_props == 1 )) && [[ -n $WRITER_ADMISSION || -n $PUBLISHER_SHADOW || $PUBLISHER_MODE == use ]] &&
        (( lint_base_ready )); then

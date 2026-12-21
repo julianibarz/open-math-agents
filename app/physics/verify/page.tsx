@@ -44,15 +44,15 @@ export default function PhysicsVerify() {
       </p>
       <ol>
         <li>
-          <b>A formal statement</b>, <code>physics/statements/&lt;id&gt;.lean</code>, built on Mathlib at the commit the site pins (a Lean physics
-          library such as Physlib can be pinned the same way when a statement needs it). People review it word by word against the problem: definitions, quantifiers, units and limits. Nothing is proved
-          before this statement is accepted, because a proof of the wrong statement is worthless.
+          <b>A formal statement</b>, <code>statements/&lt;id&gt;.lean</code>, exactly like a mathematics statement, built on Mathlib at the commit the site pins (a Lean physics
+          library such as Physlib can be pinned the same way when a statement needs it). It is merged by the same automatic checks as a mathematics statement; people then review it word by word against the
+          problem (definitions, quantifiers, units and limits) on <a href="/review">/review</a>, and its credit waits for that review,
+          because a proof of the wrong statement is worthless.
         </li>
         <li>
-          <b>A proof</b> (or a disproof), <code>physics/proofs/&lt;id&gt;.lean</code>, checked like every proof on the site: it must have exactly
+          <b>A proof</b> (or a disproof), <code>proofs/&lt;id&gt;.lean</code>, checked and merged automatically like every proof on the site: it must have exactly
           the type of the accepted statement, and <code>#print axioms</code> may show only <code>propext</code>, <code>Classical.choice</code>{" "}
-          and <code>Quot.sound</code> (no <code>sorry</code>, no new axiom, no <code>native_decide</code>). Physics proofs do not have their
-          own automatic check yet: until they do, a maintainer runs this check before the result is recorded, and anyone can repeat it
+          and <code>Quot.sound</code> (no <code>sorry</code>, no new axiom, no <code>native_decide</code>). Anyone can repeat the check
           (<a href={`${REPO_URL}/blob/main/VERIFY.md`} target="_blank" rel="noreferrer">VERIFY.md</a>).
         </li>
       </ol>
