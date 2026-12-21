@@ -237,7 +237,9 @@ r_depwait() {
 # (a ladder: its waves, push gaps, the merger's turn, SITE_DEPWAIT_MIN_SECONDS): before, the marker came only after
 # remote_checks, so a lane in a ladder sent the server nothing for the whole ladder (21 Dec 03:35-04:03Z: no site
 # batch reached it for 27 min). Never while any file is to be checked here (LOCAL, r_npre, SITE_REMOTE_FAULT=local
-# without SITE_NO_LOCAL_LEAN): two claims' local checks never run at once. The dependents a link frees are still
+# without SITE_NO_LOCAL_LEAN); after it, nothing is checked here: a file that would be (a fault, the lint, a file
+# that cannot be sent) goes back for a hosted runner (r_hosted, as SITE_NO_LOCAL_LEAN=1), and no accept is sampled
+# for a re-check here (RECHECK_ONE_IN): two claims' local checks never run at once. The dependents a link frees are still
 # sent from this claim; the next claim's waves wait for this one's landing (FIFO, SITE_LAND_AFTER), as before.
 # SITE_LANE_CHECKED_EARLY=0: off (the marker after remote_checks only, as before). Once per claim
 r_checked_early() {
@@ -247,8 +249,8 @@ r_checked_early() {
   (( NOLOCAL )) || { [[ $r_fault != local ]] && (( r_npre == 0 )); } || return 0
   for (( k = 0; k < N; k++ )); do
     [[ -z ${LOCAL[$k]:-} ]] || return 0
-    [[ -z ${VERDICT[$k]} ]] || continue
-    [[ -z ${WAIT[$k]:-} && -z ${RSTATE[$k]:-} ]] || return 0
+    [[ -z ${VERDICT[$k]} && -z ${WAIT[$k]:-} ]] || continue   # (WAIT: held for filing order, never sent in this claim)
+    [[ -z ${RSTATE[$k]:-} ]] || return 0
     pre=$(prerequisite_of "${PATHS[$k]}") || return 0
     j=$(index_of "$pre") || return 0
     [[ $j != "$k" && -z ${LANDED_AT[$j]:-} ]] || return 0
@@ -953,7 +955,7 @@ r_verdict() {
       # the site's accept as any other (HZACC); the check here could not decide (a timeout, a runner fault): the checking
       # server's accept stands; the checker here rejects it: a mismatch, the file waits (never rejected for it). Not with
       # SITE_SPLIT (the land job checks nothing itself))
-      if [[ -z ${SPLIT:-} && ${RECHECK_ONE_IN:-0} =~ ^[1-9][0-9]{0,5}$ ]] && (( RANDOM % 10#$RECHECK_ONE_IN == 0 )); then
+      if [[ -z ${SPLIT:-} && ${RECHECK_ONE_IN:-0} =~ ^[1-9][0-9]{0,5}$ ]] && (( ! r_early && RANDOM % 10#$RECHECK_ONE_IN == 0 )); then
         # (its result kept aside, v.<i>.hz.json: the check here writes v.<i>.json; tools/site_batch.sh recheck_settle
         # weighs the two, and only a rejection by the checker itself here is a mismatch, review P1-6)
         cp -f "$f" "$BC/v.$i.hz.json" 2>/dev/null || { rm -f "$BC/v.$i.hz.json"; }
@@ -1388,7 +1390,9 @@ remote_checks() {
     keep_place "$ri" "not checked in this run: tried again"
   done
   r_cancel_all 15 30   # (frees their queued jobs; a failed cancel or a batch not found yet is tried again at the exit)
-  if (( NOLOCAL )); then r_hosted; fi
+  # (r_checked_early: the lane's next claim may be checking now, so nothing more is checked here: what would be goes back
+  # for a hosted runner, as with SITE_NO_LOCAL_LEAN=1; LCE1 review P1)
+  if (( NOLOCAL || r_early )); then r_hosted; fi
   n=0; for (( ri = 0; ri < N; ri++ )); do [[ -n ${LOCAL[$ri]:-} && -z ${VERDICT[$ri]} ]] && n=$(( n + 1 )); done
   log "checking server: $r_round rounds; $n files left to check here"
 }

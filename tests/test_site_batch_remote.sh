@@ -397,6 +397,18 @@ grep -q "the lane's overlap: nothing on the checking server, 2 files wait only f
 el=$(grep -n "its checks are over for the lane" "$fx/err" | head -1 | cut -d: -f1); wl=$(grep -n "wave: landing" "$fx/err" | sed -n 2p | cut -d: -f1)
 [[ $el =~ ^[0-9]+$ && $wl =~ ^[0-9]+$ ]] && (( el < wl )) || fail "6f: the marker came after the ladder's second wave (lines $el / $wl)"
 [[ -e $fx/ck ]] || fail "6f: no marker"
+mapfile -t ct < <(git --git-dir="$fx/origin.git" log --reverse --format=%ct "$main0..main")
+(( ${#ct[@]} >= 3 && $(stat -c %Y "$fx/ck") <= ct[1] )) || fail "6f: the marker ($(stat -c %Y "$fx/ck")) not before the ladder's second landing (${ct[1]:-none}): the end's mark rewrote it?"
+# (after the mark nothing is checked here (LCE1 P1): the ladder's last link fails the server's lint, which would be checked
+# here: it goes back for a hosted runner (needsLocal) instead, unchecked; the first two links land)
+setup
+printf '%s\n' "167/sH statements/c9.lean alice s-c9" "168/sH reductions/c9.R1.lean alice r-c9" "169/sH proofs/c9.R1.H1.lean alice lintbad-c9" | claim
+rm -f "$fx/ck"; SITE_CHECKED_FILE="$fx/ck" SITE_REMOTE_ACCEPT=land BATCH_WAVE_SECONDS=3600 SITE_WAVE_MIN_SECONDS=3600 SITE_DEPWAIT_MIN_SECONDS=5 run || fail "6f lint: $(tail -5 "$fx/err")"
+grep -q "its checks are over for the lane" "$fx/err" || fail "6f lint: not marked early"
+[[ $(reported 167) == landed* && $(reported 168) == landed* ]] || fail "6f lint: $(reported 167) / $(reported 168)"
+[[ $(reported 169) == "defer needs hosted runner: the checking server's lint failed"* && $(nl 169) == 1 && $(local_checks) == 0 ]] ||
+  fail "6f lint: after the mark: $(reported 169) needsLocal $(nl 169), local $(local_checks)"
+grep -q "this claim said its checks were over (r_checked_early): the checks here do not start" "$fx/err" || fail "6f lint: run_phases not stopped"
 for v in "SITE_LANE_CHECKED_EARLY=0" "SITE_REMOTE_FAULT=local"; do
   setup
   printf '%s\n' "167/sH statements/c9.lean alice s-c9" "168/sH reductions/c9.R1.lean alice r-c9" "169/sH proofs/c9.R1.H1.lean alice p-c9" | claim
