@@ -5,6 +5,7 @@ parses them). Problems are the clearly marked examples of tests/physics_fixtures
 Run: python3 -I tests/test_physics_merge.py"""
 import io
 import json
+import types
 import os
 import re
 import subprocess
@@ -196,6 +197,7 @@ class FakeGH:
         self.pending, self.comm, self.msgs = list(merged_pending), comments or {}, messages or {}
         self.active, self.left, self.wrote = True, 10 ** 6, 0
         # the pull requests as GitHub has them now (state, head, labels): writes change them
+        self.ev = {}
         self.state = {p["number"]: {"state": p.get("state", "open"), "merged": False, "draft": bool(p.get("draft")),
                                     "head": p["head"], "labels": list(p.get("labels", ()))} for p in prs}
 
@@ -209,14 +211,26 @@ class FakeGH:
                 break
         if st is None:
             return
+        ev = self.ev.setdefault(int(n[i + 1]), [])
         if method == "PATCH" and not rest and data and "state" in data:
+            if st["state"] != data["state"]:
+                ev.append(("closed" if data["state"] == "closed" else "reopened", None))
             st["state"] = data["state"]
         elif method == "POST" and rest == ["labels"]:
-            st["labels"] += [l for l in data["labels"] if l not in st["labels"]]
+            for l in data["labels"]:
+                if l not in st["labels"]:
+                    st["labels"].append(l)
+                    ev.append(("labeled", l))
         elif method == "DELETE" and rest[:1] == ["labels"]:
+            if rest[1] in st["labels"]:
+                ev.append(("unlabeled", rest[1]))
             st["labels"] = [l for l in st["labels"] if l != rest[1]]
 
-    def pr_state(self, n, force=False):
+    def events(self, n):
+        self.reads.append(("events", n))
+        return list(self.ev.get(n, []))
+
+    def pr_state(self, n, force=False, once=False):
         self.reads.append(("pr", n))
         return json.loads(json.dumps(self.state[n]))
 
@@ -365,12 +379,12 @@ with tempfile.TemporaryDirectory() as root:
     re_ = [w for w in g.writes if w[0] == "PATCH" and w[3] == "app-token"]
     ok([w[2]["state"] for w in re_] == ["closed", "open"] and all(w[1].endswith("/23") for w in re_),
        "apply: only the skipped #23 is re-triggered with the App token (#25 has no run: left alone)")
-    ok(any(w[0] == "POST" and w[1].endswith("/23/labels") and w[2] == {"labels": [pm.RETRIGGERED, pm.RT_PENDING]} for w in g.writes),
+    ok(any(w[0] == "POST" and w[1].endswith("/23/labels") and w[2] == {"labels": [pm.RETRIGGERED]} for w in g.writes),
        "apply: a re-triggered pull request is labelled, so it is re-triggered once")
     seq = [(w[0], w[2]) for w in g.writes if "/23" in w[1]]
-    ok(seq == [("POST", {"labels": [pm.RETRIGGERED, pm.RT_PENDING]}), ("PATCH", {"state": "closed"}), ("PATCH", {"state": "open"}),
-               ("DELETE", None)] and g.state[23]["labels"] == [pm.RETRIGGERED] and g.state[23]["state"] == "open",
-       "re-trigger: labelled BEFORE the close, reopened, then only the pending label goes")
+    ok(seq == [("POST", {"labels": [pm.RT_PENDING]}), ("PATCH", {"state": "closed"}), ("PATCH", {"state": "open"}),
+               ("POST", {"labels": [pm.RETRIGGERED]}), ("DELETE", None)] and g.state[23]["labels"] == [pm.RETRIGGERED] and g.state[23]["state"] == "open",
+       "re-trigger: pending label BEFORE the close, reopened, then physics-retriggered, then the pending label goes")
     order = [(w[0], w[1].split("/")[-1]) for w in g.writes if "/21" in w[1]]
     ok(order[:3] == [("POST", "labels"), ("PUT", "merge"), ("POST", "comments")], "apply: label, merge, THEN the accepted comment")
     rs = g.data["results"]
@@ -427,7 +441,7 @@ with tempfile.TemporaryDirectory() as root:
     out = []
     status = pm.run_pass(g, "apply", 10, root, out, retrigger_token="app-token", problems=rload, checks_var="1")
     ok(status == 1 and any("COULD NOT BE REOPENED" in l for l in out), "re-trigger: a failed reopen is retried and reported loudly")
-    ok(sum(1 for w in g.writes if w[2] == {"state": "open"}) == 4 and merges(g) == [21], "re-trigger: retried, and the pass goes on")
+    ok(sum(1 for w in g.writes if w[2] == {"state": "open"}) == 3 and merges(g) == [21], "re-trigger: retried, and the pass goes on")
     ok(g.state[23]["state"] == "closed" and pm.RT_PENDING in g.state[23]["labels"], "re-trigger: a failed reopen keeps the pending label")
     # the next pass (reopen works again) reopens it first, before any new re-trigger
     g2 = FakeGH([pr(23, "carol", h(23)), pr(21, "alice", h(21))], runs, {23: c23, 21: c21}, {"results": []})
@@ -473,7 +487,7 @@ with tempfile.TemporaryDirectory() as root:
             if data == {"state": "closed"}:
                 raise RuntimeError("gh api: GitHub keeps failing (timed out)")
 
-        def pr_state(self, n, force=False):
+        def pr_state(self, n, force=False, once=False):
             if force:
                 raise RuntimeError("HTTP 502")
             return FakeGH.pr_state(self, n)
@@ -526,11 +540,12 @@ with tempfile.TemporaryDirectory() as root:
 
     # labels written, then the pass stopped before its close: it is not excluded for good
     g = fake([c23], prs=[pr(23, "carol", h(23))])
-    g.state[23]["labels"] = [pm.RETRIGGERED, pm.RT_PENDING]
+    g.state[23]["labels"] = [pm.RT_PENDING]
+    g.ev[23] = [("labeled", pm.RT_PENDING)]
     out = []
     status = pm.run_pass(g, "retrigger", 0, root, out, retrigger_token="app-token", problems=rload, checks_var="1")
     ok(status == 0 and len(closed(g)) == 1 and g.state[23]["state"] == "open" and g.state[23]["labels"] == [pm.RETRIGGERED]
-       and any("left it open" in l for l in out), "re-trigger: labelled but never closed: settled, then re-triggered (once)")
+       and any("never closed it" in l for l in out), "re-trigger: labelled but never closed: settled, then re-triggered (once)")
 
     # a label that cannot be removed fails the run, and no new close is started
     class StuckLabel(FakeGH):
@@ -541,7 +556,8 @@ with tempfile.TemporaryDirectory() as root:
             self.apply(method, path, data)
 
     g = StuckLabel([pr(23, "carol", h(23))], runs, {23: c23}, {"results": []})
-    g.state[23]["labels"] = [pm.RETRIGGERED, pm.RT_PENDING]
+    g.state[23]["labels"] = [pm.RT_PENDING]
+    g.ev[23] = [("labeled", pm.RT_PENDING)]
     out = []
     status = pm.run_pass(g, "retrigger", 0, root, out, retrigger_token="app-token", problems=rload, checks_var="1")
     ok(status == 1 and closed(g) == [] and any("could not be removed" in l for l in out),
@@ -573,10 +589,59 @@ with tempfile.TemporaryDirectory() as root:
             self.apply(method, path, data)
 
     g = NoReopen([pr(c["n"], c["author"], c["head"]) for c in sk3], {c["head"]: [c["run"]] for c in sk3}, {c["n"]: c for c in sk3}, {"results": []})
-    g.state[301].update(state="closed", labels=[pm.RETRIGGERED, pm.RT_PENDING])
+    g.state[301].update(state="closed", labels=[pm.RT_PENDING])
     status = pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", problems=rload, checks_var="1")
     ok(status == 1 and closed(g) == [] and g.state[302]["state"] == "open",
        "re-trigger: while an earlier one stays closed, no new pull request is closed")
+
+    # open + pending, and the events show it was closed and reopened after the pending label: finished, never closed again
+    g = fake([c23], prs=[pr(23, "carol", h(23))])
+    g.state[23]["labels"] = [pm.RT_PENDING]
+    g.ev[23] = [("labeled", pm.RT_PENDING), ("closed", None), ("reopened", None)]
+    out = []
+    status = pm.run_pass(g, "retrigger", 0, root, out, retrigger_token="app-token", problems=rload, checks_var="1")
+    ok(status == 0 and closed(g) == [] and g.state[23]["labels"] == [pm.RETRIGGERED] and g.state[23]["state"] == "open",
+       "re-trigger: open + pending, already closed and reopened (events): finished, no second close")
+    # open + pending, closed after the label and never reopened per the events (but open now): left for a maintainer
+    g = fake([c23], prs=[pr(23, "carol", h(23))])
+    g.state[23]["labels"] = [pm.RT_PENDING]
+    g.ev[23] = [("labeled", pm.RT_PENDING), ("closed", None)]
+    status = pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", problems=rload, checks_var="1")
+    ok(status == 1 and closed(g) == [] and g.state[23]["labels"] == [pm.RT_PENDING],
+       "re-trigger: open + pending with unclear events: fails the run, closes nothing")
+
+    # a label write whose answer is lost (applied, then an error): the run fails and the pass stops, nothing closed
+    class LabelLost(FakeGH):
+        def write(self, method, path, data=None, token=None, force=False, once=False):
+            self.writes.append((method, path, data, token))
+            self.apply(method, path, data)
+            if method == "POST" and data == {"labels": [pm.RT_PENDING]}:
+                raise RuntimeError("HTTP 502")
+
+    sk4 = [contribution(n, f"user{n}", h(n), "print(2)\n", CLAIM_R, REPRO_OUT, conclusion="skipped") for n in (311, 312)]
+    g = LabelLost([pr(c["n"], c["author"], c["head"]) for c in sk4], {c["head"]: [c["run"]] for c in sk4}, {c["n"]: c for c in sk4}, {"results": []})
+    status = pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", problems=rload, checks_var="1")
+    ok(status == 1 and closed(g) == [] and not any("/312/" in w[1] for w in g.writes),
+       "re-trigger: an unclear label write fails the run and stops the pass")
+    # the next pass settles it from the events (never closed: pending goes) and re-triggers it
+    g.__class__ = FakeGH
+    status = pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", problems=rload, checks_var="1")
+    ok(status == 0 and g.state[311]["labels"] == [pm.RETRIGGERED] and g.state[312]["labels"] == [pm.RETRIGGERED],
+       "re-trigger: the next pass settles the unclear one, then re-triggers both")
+
+    # retrigger mode settles pending ones even with budget 0
+    g = fake([c23], prs=[pr(23, "carol", h(23))])
+    g.state[23].update(state="closed", labels=[pm.RT_PENDING])
+    status = pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", retrigger_max=0, problems=rload, checks_var="1")
+    ok(status == 0 and g.state[23]["state"] == "open" and g.state[23]["labels"] == [pm.RETRIGGERED],
+       "retrigger mode (max 0): still settles an interrupted re-trigger")
+
+    # a pull request with both evidence/physics and other files is never re-triggered
+    c27 = contribution(27, "gina", h(27), "print(2)\n", CLAIM_R, REPRO_OUT, conclusion="skipped")
+    c27["changed"] = c27["changed"] + [{"filename": "tools/x.py", "status": "added", "sha": "1" * 40}]
+    g = fake([c27])
+    pm.run_pass(g, "apply", 10, root, [], retrigger_token="app-token", problems=rload, checks_var="1")
+    ok(closed(g) == [], "re-trigger: not for a pull request that also changes files outside evidence/physics/")
 
     # priority lookups never starve the others: listed ones already re-triggered are skipped, the rest at most half
     many = [contribution(n, f"user{n}", h(n), "print(2)\n", CLAIM_R, REPRO_OUT) for n in range(401, 431)]
@@ -593,9 +658,22 @@ with tempfile.TemporaryDirectory() as root:
     looked = [r[1] for r in g.reads if r[0] == "runs"]
     half = pm.LOOKUPS // 2
     rest = [h(n) for n in range(401, 431) if n not in plist[:half]]
-    kk = k % len(rest)
+    kk = int(pm.time.time() // 1800) * (pm.LOOKUPS - half) % len(rest)
     ok(looked[:half] == [h(n) for n in plist[:half]] and looked[half:] == (rest[kk:] + rest[:kk])[:pm.LOOKUPS - half],
        "priority: listed heads first, at most half of the lookups; the other half rotates over the rest")
+    # 40 heads, 10 listed: over 3 periods of 30 min, every one of the other 30 heads is looked up
+    many40 = [contribution(n, f"user{n}", h(n), "print(2)\n", CLAIM_R, REPRO_OUT, conclusion="skipped") for n in range(501, 541)]
+    real_time, seen = pm.time, set()
+    try:
+        for period in range(3):
+            pm.time = types.SimpleNamespace(time=lambda p=period: (1000 + p) * 1800.0, sleep=real_time.sleep, monotonic=real_time.monotonic)
+            g = fake(many40, runs={})
+            pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", retrigger_max=0, problems=rload, checks_var="1",
+                        priority=list(range(501, 511)))
+            seen |= {r[1] for r in g.reads if r[0] == "runs"}
+    finally:
+        pm.time = real_time
+    ok(seen == {h(n) for n in range(501, 541)}, "priority: with 40 heads and 10 listed, every head is looked up within 3 periods")
 
     # (2b) the re-trigger priority list (.github/physics-priority): re-trigger order only, never the filing order
     ok(pm.parse_priority("# reviewer sign-offs\n107\n\n104  # note\n107\nabc\n#105\n0\n103\n") == [107, 104, 103]
@@ -616,7 +694,7 @@ with tempfile.TemporaryDirectory() as root:
     ok(status == 0 and [int(w[1].split("/")[-1]) for w in closed(g)] == [107, 105, 103, 101, 102] and reopened(g) == [107, 105, 103, 101, 102],
        "priority: budget 5 goes to the listed pull requests first (in list order), the leftover to the others in filing order")
     ok(all(w[3] == "app-token" for w in g.writes if w[0] == "PATCH"), "priority: re-triggers use the App token only")
-    ok([int(w[1].split("/")[-2]) for w in g.writes if w[0] == "POST" and w[2] == {"labels": [pm.RETRIGGERED, pm.RT_PENDING]}] == [107, 105, 103, 101, 102],
+    ok([int(w[1].split("/")[-2]) for w in g.writes if w[0] == "POST" and w[2] == {"labels": [pm.RETRIGGERED]}] == [107, 105, 103, 101, 102],
        "priority: each re-triggered pull request is labelled (once each); the labelled #104 is skipped without using the budget")
     g = fake(sk, prs=sk_prs)
     pm.run_pass(g, "apply", 10, root, [], retrigger_token="app-token", retrigger_max=2, problems=rload, checks_var="1", priority=PRIO)
@@ -960,7 +1038,7 @@ def yaml_parses(text):
     except ImportError:
         pass
     try:
-        r = subprocess.run(["ruby", "-ryaml", "-e", "exit(Hash === YAML.safe_load(STDIN.read) ? 0 : 1)"], input=text.encode(),
+        r = subprocess.run(["ruby", "-ryaml", "-e", "exit(Hash === YAML.safe_load(STDIN.read, aliases: true) ? 0 : 1)"], input=text.encode(),
                            capture_output=True, timeout=60)
         return r.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
