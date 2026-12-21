@@ -5,24 +5,28 @@
 --
 -- !!! Dropping the log destroys the award history (which award events happened, the skipped doubles included); the
 -- !!! award tables cannot rebuild it. This file writes it to the CSV file you name (client side, like \copy) and drops
--- !!! the log only if the file holds every row. Use a NEW file name without spaces (an existing file is overwritten).
+-- !!! the log only if the file holds every row. export_file must be a NEW file name (it refuses one that exists),
+-- !!! non-empty, with no whitespace and not starting with '|' (psql's \g would pipe to a command).
 -- !!! Run it with psql:
 -- !!!   psql -X -1 -v ON_ERROR_STOP=1 -v confirm_exported=1 -v export_file=awards_log_YYYYMMDD.csv \
 -- !!!        -f supabase/pending-review/041_credit_awards_rollback.sql
 -- !!! then keep the file (check: its line count is the row count printed, plus the header).
--- It refuses (exit 3, drops nothing) unless confirm_exported is exactly 1 and export_file is set, and unless it runs as
--- one transaction (-1; checked like 041). psql only: any other client fails on the backslash lines and drops nothing.
+-- It refuses (exit 3, drops nothing) unless confirm_exported is exactly 1 and export_file is as above, and unless it
+-- runs as one transaction (-1; checked like 041) in READ COMMITTED (forced and checked like 041: the COPY and the
+-- count then take their snapshot after the locks, so an award committed while the lock waited is exported, not
+-- dropped unseen). psql only: any other client fails on the backslash lines and drops nothing.
 --
 -- Order and locks (lock_timeout 5 s, set first: it fails and rolls back rather than queue):
---   1. SHARE ROW EXCLUSIVE on oma_solutions, oma_reductions, oma_events: every award write (ROW EXCLUSIVE) waits from
---      here until COMMIT; readers (ACCESS SHARE) run on. Then ACCESS EXCLUSIVE on the log (its readers wait too).
+--   1. ACCESS EXCLUSIVE on oma_solutions, oma_reductions, oma_events, then on the log, taken up front (the drops need
+--      it anyway; no later lock upgrade, so no deadlock with a session that read an award table meanwhile, e.g.
+--      oma_claim): every award write AND read waits from here until COMMIT (the export is short).
 --   2. COPY of the whole log to export_file; the copied row count must equal count(*) (the log cannot change: locked).
---   3. drop trigger (ACCESS EXCLUSIVE on the three award tables, so readers also wait for the last, short, part),
---      drop function, drop table. COMMIT releases everything.
+--   3. drop trigger, drop function, drop table. COMMIT releases everything.
 -- (A run after the log is gone skips the lock and the export and drops what is left: idempotent.)
 -- Run 042_credit_check_role_rollback.sql first (the policy of oma_credit_check lives on the log).
 
 \set ON_ERROR_STOP on
+set transaction isolation level read committed;   -- (first, before any query takes a snapshot)
 set local lock_timeout = '5s';   -- (inside the -1 transaction: ends with it)
 set local oma.single_transaction = 'on';
 do $$
@@ -30,24 +34,30 @@ begin
   if coalesce(pg_catalog.current_setting('oma.single_transaction', true), '') operator(pg_catalog.<>) 'on' then
     raise exception '041 rollback must run as one transaction: psql -X -1 -v ON_ERROR_STOP=1 -v confirm_exported=1 -v export_file=<new file> -f supabase/pending-review/041_credit_awards_rollback.sql';
   end if;
+  if pg_catalog.current_setting('transaction_isolation') operator(pg_catalog.<>) 'read committed' then
+    raise exception '041 rollback must run in READ COMMITTED (each statement then sees every write committed before its locks): run the file alone, nothing before it in the transaction';
+  end if;
 end $$;
 
 \set rollback_confirmed false
 \if :{?confirm_exported}
 \if :{?export_file}
-select :'confirm_exported' operator(pg_catalog.=) '1' and :'export_file' operator(pg_catalog.<>) '' as rollback_confirmed \gset
+\set export_file_exists `test -e :'export_file' && echo true || echo false`
+select :'confirm_exported' operator(pg_catalog.=) '1' and :'export_file' operator(pg_catalog.<>) ''
+       and :'export_file' operator(pg_catalog.!~) '[[:space:]]' and pg_catalog.left(:'export_file', 1) operator(pg_catalog.<>) '|'
+       and not :export_file_exists as rollback_confirmed \gset
 \endif
 \endif
 \if :rollback_confirmed
 \else
-\echo '041 rollback refused: run it with -v confirm_exported=1 -v export_file=<new file> (it exports the log there first; see the header)'
+\echo '041 rollback refused: run it with -v confirm_exported=1 -v export_file=<new file: no whitespace, no leading |, must not exist> (it exports the log there first; see the header)'
 select 1/0 as refused_export_the_award_log_first;
 \quit
 \endif
 
 select pg_catalog.to_regclass('public.oma_credit_awards') is not null as award_log_exists \gset
 \if :award_log_exists
-lock table public.oma_solutions, public.oma_reductions, public.oma_events in share row exclusive mode;
+lock table public.oma_solutions, public.oma_reductions, public.oma_events in access exclusive mode;
 lock table public.oma_credit_awards in access exclusive mode;
 copy (select * from public.oma_credit_awards order by id) to stdout with (format csv, header) \g :export_file
 select :ROW_COUNT::bigint operator(pg_catalog.=) (select pg_catalog.count(*) from public.oma_credit_awards) as award_log_exported,

@@ -8,12 +8,16 @@
 -- back rather than queue behind a long reader. Just re-run it.
 
 \set ON_ERROR_STOP on
+set transaction isolation level read committed;   -- (first, before any query takes a snapshot)
 set local lock_timeout = '5s';   -- (inside the -1 transaction: ends with it)
 set local oma.single_transaction = 'on';
 do $$
 begin
   if coalesce(pg_catalog.current_setting('oma.single_transaction', true), '') operator(pg_catalog.<>) 'on' then
     raise exception '042 rollback must run as one transaction: psql -X -1 -v ON_ERROR_STOP=1 -f supabase/pending-review/042_credit_check_role_rollback.sql';
+  end if;
+  if pg_catalog.current_setting('transaction_isolation') operator(pg_catalog.<>) 'read committed' then
+    raise exception '042 rollback must run in READ COMMITTED (each statement then sees every write committed before its locks): run the file alone, nothing before it in the transaction';
   end if;
 end $$;
 

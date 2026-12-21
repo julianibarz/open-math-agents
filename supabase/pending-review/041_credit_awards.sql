@@ -33,8 +33,14 @@
 -- statements through the backfill until COMMIT. SHARE ROW EXCLUSIVE does not block SELECT (ACCESS SHARE): readers run
 -- on; every award WRITE (ROW EXCLUSIVE: oma_verdict2, oma_verdict_batch, oma_register_reduction, oma_log, any insert or
 -- update) waits until COMMIT. No statement here takes ACCESS EXCLUSIVE on an award table (there is no drop trigger).
--- On the log itself (new, or on a re-run) it takes ACCESS EXCLUSIVE (create table / alter table), so a re-run blocks
--- the log's readers (the credit-check cron) until COMMIT.
+-- On a first apply the log is new (invisible to other sessions until COMMIT). On a re-run the log is only
+-- SHARE ROW EXCLUSIVE / SHARE / ROW EXCLUSIVE (create or replace trigger, create index if not exists, the backfill):
+-- alter table runs only when RLS is off, so no ACCESS EXCLUSIVE anywhere and the log's readers (the cron) run on.
+-- READ COMMITTED, forced (set transaction ..., the first statement, before any snapshot) and checked: each statement
+-- takes a fresh snapshot, so the backfill (after every trigger statement, i.e. after the three locks) sees every award
+-- a writer committed while 041 waited for its lock; under REPEATABLE READ / SERIALIZABLE (a session default) the
+-- snapshot would predate the locks and such an award would be neither triggered nor backfilled. If anything ran
+-- before the file in the same transaction, set transaction fails (or the check raises): exit 3, nothing applied.
 -- lock_timeout (5 s, set first) makes the file fail and roll back instead of queueing behind a long transaction (and
 -- stalling every writer queued behind it); just re-run it.
 -- Fail closed outside one transaction: the file turns ON_ERROR_STOP on itself, and its first check raises unless a
@@ -51,12 +57,16 @@
 -- Tested on a local PostgreSQL 16 (tests/test_credit_awards_041.sh): applied twice, the four cases, with 042.
 
 \set ON_ERROR_STOP on
+set transaction isolation level read committed;   -- (first, before any query takes a snapshot)
 set local lock_timeout = '5s';   -- (inside the -1 transaction: ends with it)
 set local oma.single_transaction = 'on';
 do $$
 begin
   if coalesce(pg_catalog.current_setting('oma.single_transaction', true), '') operator(pg_catalog.<>) 'on' then
     raise exception '041 must run as one transaction: psql -X -1 -v ON_ERROR_STOP=1 -f supabase/pending-review/041_credit_awards.sql';
+  end if;
+  if pg_catalog.current_setting('transaction_isolation') operator(pg_catalog.<>) 'read committed' then
+    raise exception '041 must run in READ COMMITTED (each statement then sees every write committed before its locks): run the file alone, nothing before it in the transaction';
   end if;
 end $$;
 
