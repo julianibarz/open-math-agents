@@ -221,7 +221,7 @@ class FakeGH:
         return json.loads(json.dumps(self.state[n]))
 
     def retrigger_pending(self):
-        return [n for n, st in sorted(self.state.items()) if st["state"] == "closed" and pm.RT_PENDING in st["labels"]]
+        return [n for n, st in sorted(self.state.items()) if pm.RT_PENDING in st["labels"]]
 
     def results(self):
         return json.loads(json.dumps(self.data)), self.sha
@@ -231,13 +231,15 @@ class FakeGH:
         self.data, self.sha = data, self.sha + "x"
         self.writes.append(("PUT", "results", message, None))
 
-    def write(self, method, path, data=None, token=None, force=False):
+    def write(self, method, path, data=None, token=None, force=False, once=False):
         self.wrote += 1
         self.writes.append((method, path, data, token))
         self.apply(method, path, data)
 
     def open_prs(self):
-        return self.prs
+        # as GitHub lists them now: open ones only, with their current labels
+        return [dict(p, labels=list(self.state[p["number"]]["labels"])) for p in self.prs
+                if self.state[p["number"]]["state"] == "open"]
 
     def runs_by_head(self):
         return self.runs
@@ -415,7 +417,7 @@ with tempfile.TemporaryDirectory() as root:
     ok(g.writes == [], "re-trigger: not for a pull request with no evidence/physics file")
 
     class ReopenFails(FakeGH):
-        def write(self, method, path, data=None, token=None, force=False):
+        def write(self, method, path, data=None, token=None, force=False, once=False):
             self.writes.append((method, path, data, token))
             if data == {"state": "open"} and path.endswith("/23"):
                 raise RuntimeError("HTTP 422 cannot reopen")
@@ -452,7 +454,7 @@ with tempfile.TemporaryDirectory() as root:
 
     # the close's answer lost: the state decides
     class CloseLost(FakeGH):
-        def write(self, method, path, data=None, token=None, force=False):
+        def write(self, method, path, data=None, token=None, force=False, once=False):
             self.writes.append((method, path, data, token))
             self.apply(method, path, data)
             if data == {"state": "closed"}:
@@ -465,7 +467,7 @@ with tempfile.TemporaryDirectory() as root:
        and any("answer was lost" in l for l in out), "re-trigger: a close done with its answer lost is reopened at once")
 
     class CloseUnclear(FakeGH):
-        def write(self, method, path, data=None, token=None, force=False):
+        def write(self, method, path, data=None, token=None, force=False, once=False):
             self.writes.append((method, path, data, token))
             self.apply(method, path, data)
             if data == {"state": "closed"}:
@@ -516,6 +518,85 @@ with tempfile.TemporaryDirectory() as root:
        and not any(w[2] == {"labels": [pm.HOLD]} for w in g.writes) and [int(w[1].split("/")[-1]) for w in closed(g)] == [23]
        and g.data["results"] == [], "retrigger mode: only the skipped #23 is re-triggered; no merge, hold, comment or record")
 
+    # a merge pass (physics-merge.yml: PHYSICS_RETRIGGER_MAX 0) never settles or reopens anything: only physics-retrigger
+    g = fake([c23], prs=[pr(23, "carol", h(23))])
+    g.state[23].update(state="closed", labels=[pm.RETRIGGERED, pm.RT_PENDING])
+    pm.run_pass(g, "apply", 10, root, [], retrigger_token="app-token", retrigger_max=0, problems=rload, checks_var="1")
+    ok(g.writes == [] and g.state[23]["state"] == "closed", "merge pass (max 0): never reopens, even a pending re-trigger")
+
+    # labels written, then the pass stopped before its close: it is not excluded for good
+    g = fake([c23], prs=[pr(23, "carol", h(23))])
+    g.state[23]["labels"] = [pm.RETRIGGERED, pm.RT_PENDING]
+    out = []
+    status = pm.run_pass(g, "retrigger", 0, root, out, retrigger_token="app-token", problems=rload, checks_var="1")
+    ok(status == 0 and len(closed(g)) == 1 and g.state[23]["state"] == "open" and g.state[23]["labels"] == [pm.RETRIGGERED]
+       and any("left it open" in l for l in out), "re-trigger: labelled but never closed: settled, then re-triggered (once)")
+
+    # a label that cannot be removed fails the run, and no new close is started
+    class StuckLabel(FakeGH):
+        def write(self, method, path, data=None, token=None, force=False, once=False):
+            self.writes.append((method, path, data, token))
+            if method == "DELETE":
+                raise RuntimeError("HTTP 500")
+            self.apply(method, path, data)
+
+    g = StuckLabel([pr(23, "carol", h(23))], runs, {23: c23}, {"results": []})
+    g.state[23]["labels"] = [pm.RETRIGGERED, pm.RT_PENDING]
+    out = []
+    status = pm.run_pass(g, "retrigger", 0, root, out, retrigger_token="app-token", problems=rload, checks_var="1")
+    ok(status == 1 and closed(g) == [] and any("could not be removed" in l for l in out),
+       "re-trigger: an unsettled pending label fails the run, and stops new closes")
+
+    # merged while its close was in flight: not reopened, not a failure
+    class MergedMidClose(FakeGH):
+        def write(self, method, path, data=None, token=None, force=False, once=False):
+            self.writes.append((method, path, data, token))
+            if data == {"state": "closed"}:
+                self.state[23].update(state="closed", merged=True)
+                raise RuntimeError("HTTP 422 pull request is merged")
+            self.apply(method, path, data)
+
+    g = MergedMidClose([pr(23, "carol", h(23))], runs, {23: c23}, {"results": []})
+    out = []
+    status = pm.run_pass(g, "retrigger", 0, root, out, retrigger_token="app-token", problems=rload, checks_var="1")
+    ok(status == 0 and not any(w[2] == {"state": "open"} for w in g.writes) and pm.RT_PENDING not in g.state[23]["labels"],
+       "re-trigger: merged while being closed: never reopened, its pending label goes")
+
+    # a reopen that keeps failing: settled first by the next pass, which starts no new close until it is
+    sk3 = [contribution(n, f"user{n}", h(n), "print(2)\n", CLAIM_R, REPRO_OUT, conclusion="skipped") for n in (301, 302)]
+
+    class NoReopen(FakeGH):
+        def write(self, method, path, data=None, token=None, force=False, once=False):
+            self.writes.append((method, path, data, token))
+            if data == {"state": "open"}:
+                raise RuntimeError("HTTP 422 cannot reopen")
+            self.apply(method, path, data)
+
+    g = NoReopen([pr(c["n"], c["author"], c["head"]) for c in sk3], {c["head"]: [c["run"]] for c in sk3}, {c["n"]: c for c in sk3}, {"results": []})
+    g.state[301].update(state="closed", labels=[pm.RETRIGGERED, pm.RT_PENDING])
+    status = pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", problems=rload, checks_var="1")
+    ok(status == 1 and closed(g) == [] and g.state[302]["state"] == "open",
+       "re-trigger: while an earlier one stays closed, no new pull request is closed")
+
+    # priority lookups never starve the others: listed ones already re-triggered are skipped, the rest at most half
+    many = [contribution(n, f"user{n}", h(n), "print(2)\n", CLAIM_R, REPRO_OUT) for n in range(401, 431)]
+    plist = list(range(401, 421))
+    g = fake(many, runs={}, prs=[pr(c["n"], c["author"], c["head"], labels=[pm.RETRIGGERED] if c["n"] in plist else ()) for c in many])
+    pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", problems=rload, checks_var="1", priority=plist)
+    looked = [r[1] for r in g.reads if r[0] == "runs"]
+    k = int(pm.time.time() // 1800) * pm.LOOKUPS % 30
+    allh = [h(n) for n in range(401, 431)]
+    ok(looked == (allh[k:] + allh[:k])[:pm.LOOKUPS],
+       "priority: listed heads already re-triggered get no head start (the usual rotation), so they cannot starve the others")
+    g = fake(many, runs={})
+    pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", problems=rload, checks_var="1", priority=plist)
+    looked = [r[1] for r in g.reads if r[0] == "runs"]
+    half = pm.LOOKUPS // 2
+    rest = [h(n) for n in range(401, 431) if n not in plist[:half]]
+    kk = k % len(rest)
+    ok(looked[:half] == [h(n) for n in plist[:half]] and looked[half:] == (rest[kk:] + rest[:kk])[:pm.LOOKUPS - half],
+       "priority: listed heads first, at most half of the lookups; the other half rotates over the rest")
+
     # (2b) the re-trigger priority list (.github/physics-priority): re-trigger order only, never the filing order
     ok(pm.parse_priority("# reviewer sign-offs\n107\n\n104  # note\n107\nabc\n#105\n0\n103\n") == [107, 104, 103]
        and pm.parse_priority("") == [] and pm.parse_priority(None) == [], "priority: one number per line, comments and junk ignored, first kept")
@@ -552,7 +633,7 @@ with tempfile.TemporaryDirectory() as root:
     ok(g.writes == [], "priority: dry still makes no write")
 
     class CloseFails(FakeGH):
-        def write(self, method, path, data=None, token=None, force=False):
+        def write(self, method, path, data=None, token=None, force=False, once=False):
             if data == {"state": "closed"} and path.endswith("/105"):
                 raise pm.RateLimited("HTTP 429 secondary rate limit")
             self.writes.append((method, path, data, token))
@@ -841,7 +922,7 @@ with tempfile.TemporaryDirectory() as root:
 
     # (7) merge refused: no accepted comment, label removed; record failure keeps the label; unchanged: no PUT
     class MergeFails(FakeGH):
-        def write(self, method, path, data=None, token=None, force=False):
+        def write(self, method, path, data=None, token=None, force=False, once=False):
             self.writes.append((method, path, data, token))
             if path.endswith("/merge"):
                 raise RuntimeError("HTTP 405 required status check")
@@ -871,6 +952,22 @@ with tempfile.TemporaryDirectory() as root:
     got = {r["pr"]: r["by"] for r in g.data["results"]}
     ok(got == {88: ["alice"], 89: ["alice"]}, "recovery: the latest bot record comment wins; else the merge commit message")
 
+def yaml_parses(text):
+    """A real YAML parse: PyYAML, else Ruby's Psych (both on GitHub's runners); neither: a failure, not a skip."""
+    try:
+        import yaml
+        return isinstance(yaml.safe_load(text), dict)
+    except ImportError:
+        pass
+    try:
+        r = subprocess.run(["ruby", "-ryaml", "-e", "exit(Hash === YAML.safe_load(STDIN.read) ? 0 : 1)"], input=text.encode(),
+                           capture_output=True, timeout=60)
+        return r.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        print("no YAML parser here (PyYAML or ruby): the workflow parse test cannot run")
+        return False
+
+
 # --- the workflows --------------------------------------------------------------------------------------------------
 wf = open(os.path.join(HERE, "..", ".github", "workflows", "physics-check.yml"), encoding="utf-8").read()
 job_if = [l for l in wf.splitlines() if l.strip().startswith("if:")]
@@ -888,12 +985,7 @@ for name, text in (("physics-merge", mw), ("physics-retrigger", rw)):
     ok(text.count("actions/checkout@") == 1 and text.count("ref: main") == 1 and text.count("persist-credentials: false") == 1,
        f"{name}: checks out main only")
     # every workflow must parse: GitHub rejects a whole file over one bad line (an unquoted ': ' in a step name)
-    try:
-        import yaml
-        doc = yaml.safe_load(text)
-        ok(isinstance(doc, dict) and "jobs" in doc, f"{name}: the workflow parses as YAML")
-    except ImportError:
-        ok(not [l for l in text.splitlines() if re.match(r"^\s*- name: [^\"'].*: ", l)], f"{name}: no unquoted ': ' in a step name")
+    ok(yaml_parses(text), f"{name}: the workflow parses as YAML (PyYAML, else Ruby's Psych)")
     ok(not re.search(r"(?m)^\s*- name: [^\"'\n]*: ", text), f"{name}: no unquoted ': ' in a step name")
 sparse = mw.split("sparse-checkout: |\n", 1)[1].split("\n      - ", 1)[0].split()
 ok(all("." not in os.path.basename(s) or s.startswith(".github") and os.path.isdir(os.path.join(HERE, "..", s)) for s in sparse)
@@ -909,18 +1001,21 @@ ok("GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}" in mw and "GH_READ_TOKEN: ${{ steps.a
 ok(re.findall(r"^\s*PHYSICS_RETRIGGER_MAX: (.*)$", mw, re.M) == ['"0"'] and "--retrigger-only" not in mw.split("\njobs:", 1)[1]
    and "group: physics-merge" in mw, "physics-merge: never re-triggers (physics-retrigger.yml does)")
 r_on = rw.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
-ok("pull_request" not in r_on and "workflow_run" not in r_on and "schedule:" in r_on and "workflow_dispatch:" in r_on,
+ok("pull_request" not in r_on and "workflow_run" not in r_on and "schedule:" in r_on and "workflow_dispatch:" in r_on
+   and re.findall(r"paths: (.*)", r_on) == ['[".github/physics-merge", ".github/physics-priority"]'],
    "physics-retrigger: schedule and manual runs only (a re-triggered check's completion never re-triggers more)")
 ok(re.findall(r"^\s*PHYSICS_RETRIGGER_MAX: (.*)$", rw, re.M) == ["${{ vars.PHYSICS_RETRIGGER_MAX || '5' }}"]
    and "\nconcurrency:\n  group: physics-retrigger\n  cancel-in-progress: false" in rw
    and "--retrigger-only --scheduled" in rw and "GH_READ_TOKEN: ${{ steps.app.outputs.token }}" in rw
-   and 'PHYSICS_RETRIGGER_SECONDS: "840"' in rw and "timeout-minutes: 20" in rw,
+   and "timeout-minutes: 20" in rw,
    "physics-retrigger: own concurrency group, App token, cap from the variable (5), no close after 14 of its 20 minutes")
 ok(rw.count("exit 1") >= 2 and "::error::" in rw, "physics-retrigger: fails loudly without the App token (no silent no-op)")
 ok(all(re.match(r"^\s*([A-Z_]+|if|group):", l) for l in rw.splitlines() if "${{" in l), "physics-retrigger: expressions only in env/if")
 for wf_name, ignore in (("test.yml", "evidence/physics/**"), ("codeql-python.yml", "!evidence/physics/**")):
     text = open(os.path.join(HERE, "..", ".github", "workflows", wf_name), encoding="utf-8").read()
-    ok(ignore in text, f"{wf_name}: a physics contribution (re-triggered by reopening) does not start it")
+    ok(ignore in text and yaml_parses(text), f"{wf_name}: parses, and a physics contribution (re-triggered by reopening) does not start it")
+ok("PHYSICS_JOB_START=$(date -u +%s)" in rw.split("actions/checkout@", 1)[0] and 'PHYSICS_RETRIGGER_SECONDS: "780"' in rw
+   and '".github/physics-priority"' in r_on and "push:" in r_on, "physics-retrigger: the clock starts with the job; a switch or list push starts a pass")
 pf = os.path.join(HERE, "..", ".github", "physics-priority")
 ok(not os.path.exists(pf) or all(re.fullmatch(r"\s*(#.*)?|[0-9]+\s*(#.*)?", l) for l in open(pf, encoding="utf-8").read().splitlines()),
    "the re-trigger priority file holds only numbers and comments")
@@ -986,6 +1081,13 @@ try:
     ok(False, "rate limit: a write is never repeated")
 except pm.RateLimited:
     ok(len(_tries) == 1, "rate limit: a write is never repeated (it raises at once)")
+_tries.clear()
+pm.subprocess.run = lambda *a, **k: _tries.append(1) or _P(1, err=b"HTTP 502: Bad Gateway")
+try:
+    pm.GitHub("o/r", "t").write("PATCH", "repos/o/r/pulls/1", {"state": "closed"}, once=True)
+    ok(False, "a close is sent once")
+except RuntimeError:
+    ok(len(_tries) == 1, "a close (once) is sent once, even on a 502: the state is read instead")
 _gb = pm.GitHub("o/r", "t", max_calls=0)
 pm.subprocess.run = lambda *a, **k: _P(0, b"{}")
 try:
@@ -1009,6 +1111,16 @@ with tempfile.TemporaryDirectory() as d:
         raise pm.RateLimited("rate limited")
     pm.run_pass = _after_write
     ok(pm.main([]) == 1, "rate limit: after a write, the run fails (a merge may wait for its record)")
+    _seen = {}
+
+    def _capture(gh, mode, limit, root, out, **k):
+        _seen.update(k, mode=mode, read=gh.rt, write=gh.wt)
+        return 0
+    pm.run_pass = _capture
+    os.environ.update(GH_READ_TOKEN="app", PHYSICS_RETRIGGER_MAX="5", PHYSICS_JOB_START="1000", PHYSICS_RETRIGGER_SECONDS="780")
+    ok(pm.main(["--retrigger-only", "--scheduled"]) == 0 and _seen["mode"] == "retrigger" and _seen["retrigger_token"] == "app"
+       and _seen["retrigger_max"] == 5 and _seen["deadline"] == 1780 and _seen["write"] == "t",
+       "scheduled re-trigger job under apply: retrigger mode, App token, the cap, a deadline from the job's start")
     pm.run_pass = _real_pass
     pm.subprocess.run = lambda *a, **k: _P(1, err=b"HTTP 404: Not Found")
     ok(pm.main([]) == 1, "a failed first read that is not a rate limit still fails the run")

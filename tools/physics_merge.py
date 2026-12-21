@@ -106,11 +106,14 @@ LOOKUPS = 20         # head lookups (runs older than runs_by_head's window) per 
 READ_COST = 15       # about what reading one passing pull request costs (compare, commit, trees, blobs, artifact)
 BOT = "github-actions[bot]"
 RATE_RE = re.compile(r"HTTP 429|secondary rate limit|rate limit exceeded|abuse detection|RATE_LIMITED", re.I)
-RETRIGGER_SECONDS = 14 * 60  # no close is started this long after the start (the job's timeout is 20 minutes)
+RETRIGGER_SECONDS = 13 * 60  # no close is started this long after the job's start (its timeout is 20 minutes; a reopen
+                             # with all its tries takes at most ~6.5 minutes)
 
 
-class RateLimited(RuntimeError):
-    """GitHub's rate limit (HTTP 429, a 403 secondary rate limit, GraphQL RATE_LIMITED), after the retries."""
+class RateLimited(Exception):
+    """GitHub's rate limit (HTTP 429, a 403 secondary rate limit, GraphQL RATE_LIMITED), after the retries. Not a
+    RuntimeError: no per-item handler swallows it (every later call would wait for the limit again); each loop stops
+    on it."""
 
 
 # --- pure rules (tests/test_physics_merge.py) ---------------------------------------------------------------------
@@ -457,9 +460,10 @@ class GitHub:
         self.repo, self.wt, self.rt, self.left = repo, write_token, read_token or write_token, max_calls
         self.wrote = 0  # writes attempted (a write whose answer was lost may have happened)
 
-    def _gh(self, args, token, data=None, binary=False, rate_retry=True, force=False):
+    def _gh(self, args, token, data=None, binary=False, rate_retry=True, force=False, once=False, timeout=90):
         """rate_retry: wait and retry a rate limit (reads); a write is never repeated on one (it raises RateLimited).
-        force: past the call budget (a reopen after a close, and its label)."""
+        once: one try only, whatever the error (a close or a reopen: a lost answer is settled by reading the state).
+        force: past the call budget (a reopen after a close, its state reads and its labels)."""
         if self.left <= 0 and not force:
             raise Budget()
         self.left -= 1
@@ -468,13 +472,15 @@ class GitHub:
         if token and token != AMBIENT:
             env["GH_TOKEN"] = token  # else gh's own login (--retrigger-only run by a maintainer)
         err = ""
-        for i in range(3):
+        for i in range(1 if once else 3):
             try:
                 p = subprocess.run(["gh", "api", *args] + (["--input", "-"] if data is not None else []), env=env,
-                                   input=json.dumps(data).encode() if data is not None else None, capture_output=True, timeout=90)
+                                   input=json.dumps(data).encode() if data is not None else None, capture_output=True,
+                                   timeout=timeout)
             except subprocess.TimeoutExpired:
                 err = "timed out"
-                time.sleep(4 * (i + 1))
+                if i < 2 and not once:
+                    time.sleep(4 * (i + 1))
                 continue
             if p.returncode == 0:
                 return p.stdout if binary else (json.loads(p.stdout) if p.stdout.strip() else None)
@@ -482,7 +488,7 @@ class GitHub:
             if RATE_RE.search(err):
                 # GitHub's rate limits (HTTP 429, a 403 "secondary rate limit", GraphQL RATE_LIMITED): a read waits
                 # longer and retries; a write stops here (the caller decides)
-                if not rate_retry or i == 2:
+                if not rate_retry or once or i == 2:
                     raise RateLimited(f"gh api {args[0]}: rate limited ({err.strip()[:300]})")
                 time.sleep(30 * (i + 1))
                 continue
@@ -495,22 +501,22 @@ class GitHub:
     def read(self, path, **kw):
         return self._gh([path], self.rt, **kw)
 
-    def write(self, method, path, data=None, token=None, force=False):
+    def write(self, method, path, data=None, token=None, force=False, once=False):
         self.wrote += 1
-        return self._gh(["-X", method, path], token or self.wt, data=data, rate_retry=False, force=force)
+        return self._gh(["-X", method, path], token or self.wt, data=data, rate_retry=False, force=force, once=once,
+                        timeout=30 if once else 90)
 
     def pr_state(self, n, force=False):
         """The pull request as it is now: {state, merged, draft, head, labels}."""
-        r = self._gh([f"repos/{self.repo}/pulls/{n}"], self.rt, force=force)
+        r = self._gh([f"repos/{self.repo}/pulls/{n}"], self.rt, force=force, timeout=30)
         return {"state": r.get("state"), "merged": bool(r.get("merged")), "draft": bool(r.get("draft")),
                 "head": (r.get("head") or {}).get("sha"), "labels": [l.get("name") for l in r.get("labels") or []]}
 
     def retrigger_pending(self):
-        """Closed pull requests still labelled physics-retrigger-pending (a re-trigger stopped between close and
-        reopen), oldest first."""
-        q = f'repo:{self.repo} is:pr is:closed label:{RT_PENDING}'
-        r = self.read(f"search/issues?q={urllib.parse.quote(q)}&sort=created&order=asc&per_page=100")
-        return [x["number"] for x in (r or {}).get("items", [])]
+        """Pull requests still labelled physics-retrigger-pending, open or closed (a re-trigger stopped somewhere
+        between its labels and its reopen), oldest first. The issues list, not the search (no index lag)."""
+        r = self.read(f"repos/{self.repo}/issues?labels={RT_PENDING}&state=all&sort=created&direction=asc&per_page=100")
+        return [x["number"] for x in r or [] if x.get("pull_request")]
 
     def open_prs(self, max_pages=40):
         """Every open physics pull request, oldest first. A search returns at most 1,000 results, so the list is read
@@ -569,9 +575,7 @@ class GitHub:
             return False
         try:
             b = self.read(f"repos/{head_repo}/branches/{urllib.parse.quote(head_ref, safe='')}")
-        except RateLimited:
-            raise  # unknown, not gone
-        except RuntimeError:
+        except RuntimeError:  # (a rate limit is not one: it propagates, unknown rather than gone)
             return False
         return isinstance(b, dict) and bool((b.get("commit") or {}).get("sha"))
 
@@ -705,64 +709,91 @@ def read_pr_files(gh, head):
     return files, texts, None
 
 
+GH_ERR = (RuntimeError, subprocess.TimeoutExpired, RateLimited)
+
+
 def drop_labels(gh, n, names, say):
+    """True when every label is gone (or was not there)."""
+    good = True
     for name in names:
         try:
             gh.write("DELETE", f"repos/{gh.repo}/issues/{n}/labels/{name}", force=True)
-        except (RuntimeError, subprocess.TimeoutExpired) as e:
-            say(f"#{n}: label {name} could not be removed ({str(e)[:120]})")
+        except GH_ERR as e:
+            if "HTTP 404" not in str(e):  # not there: fine
+                say(f"ERROR #{n}: label {name} could not be removed ({str(e)[:120]})")
+                good = False
+    return good
 
 
-def reopen(gh, n, token, say):
-    """Reopen #n (closed by a re-trigger), then drop its physics-retrigger-pending label. False if it stays closed: the
-    label stays, and the next pass reopens it."""
+def reopen(gh, n, token, say, deadline=None):
+    """Reopen #n (closed by a re-trigger), then drop its physics-retrigger-pending label. One call per try, never
+    repeated blindly: after a failure the state is read (done with its answer lost? merged meanwhile?). At most 4 tries
+    in at most ~3 minutes. False if it stays closed: the label stays, and the next pass reopens it."""
     for attempt in range(4):
         try:
-            gh.write("PATCH", f"repos/{gh.repo}/pulls/{n}", {"state": "open"}, token=token, force=True)
+            gh.write("PATCH", f"repos/{gh.repo}/pulls/{n}", {"state": "open"}, token=token, force=True, once=True)
             break
-        except (RuntimeError, subprocess.TimeoutExpired) as e:
+        except GH_ERR as e:
             say(f"#{n}: REOPEN FAILED (attempt {attempt + 1}): {str(e)[:200]}")
-            try:  # the reopen may have been done with its answer lost
-                if gh.pr_state(n, force=True)["state"] == "open":
+            try:
+                st = gh.pr_state(n, force=True)
+                if st["state"] == "open":
                     break
-            except (RuntimeError, subprocess.TimeoutExpired, KeyError, TypeError, AttributeError):
+                if st["merged"]:
+                    say(f"#{n}: merged meanwhile: nothing to reopen")
+                    break
+            except (GH_ERR + (KeyError, TypeError, AttributeError)):
                 pass
-            time.sleep((30 if isinstance(e, RateLimited) else 5) * (attempt + 1))
-    else:
+            if attempt == 3 or (deadline is not None and time.time() > deadline + 240):
+                break
+            time.sleep((20 if isinstance(e, RateLimited) else 5) * (attempt + 1))
+    try:
+        st = gh.pr_state(n, force=True)
+        done = st["state"] == "open" or st["merged"]
+    except (GH_ERR + (KeyError, TypeError, AttributeError)):
+        done = False
+    if not done:
         say(f"ERROR #{n} WAS CLOSED AND COULD NOT BE REOPENED (label {RT_PENDING} kept: the next pass reopens it; "
             "else a maintainer must)")
         return False
-    drop_labels(gh, n, [RT_PENDING], say)
-    return True
+    return drop_labels(gh, n, [RT_PENDING], say)
 
 
 def reconcile_retriggers(gh, token, say):
-    """Reopen the pull requests a stopped pass left closed (label physics-retrigger-pending). False if one stays closed."""
+    """Settle the re-triggers an earlier pass left unfinished (label physics-retrigger-pending): closed and not merged:
+    reopened; merged: label dropped; open: either never closed (labels written, then the pass stopped) or reopened
+    with the label drop lost; both labels go, so if its check is still skipped it is re-triggered again (a reopen
+    starts a check within seconds, so a reopened one is no longer 'skipped' by the next pass). False if one is left
+    unsettled."""
     good = True
     for n in gh.retrigger_pending():
-        st = gh.pr_state(n)
-        if st["merged"] or st["state"] == "open":
-            drop_labels(gh, n, [RT_PENDING], say)
-            continue
-        say(f"#{n}: left closed by an interrupted re-trigger: reopening")
-        good = reopen(gh, n, token, say) and good
+        st = gh.pr_state(n, force=True)
+        if st["merged"]:
+            good = drop_labels(gh, n, [RT_PENDING], say) and good
+        elif st["state"] == "open":
+            say(f"#{n}: an interrupted re-trigger left it open: its labels go (re-triggered again if still skipped)")
+            good = drop_labels(gh, n, [RT_PENDING, RETRIGGERED], say) and good
+        else:
+            say(f"#{n}: left closed by an interrupted re-trigger: reopening")
+            good = reopen(gh, n, token, say) and good
     return good
 
 
 def retrigger_pass(gh, cands, token, budget, priority, root, checks_var, low, say, deadline=None):
     """Close and reopen with the App token at most `budget` of the candidate contexts (decided 'retrigger', not yet
     labelled physics-retriggered): those in `priority` first, in its order, then the rest in filing order. Returns True
-    when a pull request was left closed (its physics-retrigger-pending label stays for the next pass).
+    when a re-trigger was left unsettled (its physics-retrigger-pending label stays for the next pass).
     Order of writes, so that no stop leaves a pull request closed for good or re-triggers it twice: the current state is
-    read again; labels physics-retriggered + physics-retrigger-pending; close (never repeated on a rate limit: a lost
-    answer is settled by reading the state); reopen (retried, past the call budget); the pending label goes."""
+    read again; labels physics-retriggered + physics-retrigger-pending; close (one call: a lost answer is settled by
+    reading the state); reopen (past the call budget); the pending label goes."""
     by = {c["p"]["number"]: c for c in cands}
     prio = set(priority or ())
+    late = lambda: deadline is not None and time.time() > deadline  # noqa: E731
     done, active, failed = 0, None, False
     for n in retrigger_order(list(by), priority):
         if done >= budget:
             break
-        if deadline is not None and time.time() > deadline:
+        if late():
             say(f"#{n}: not re-triggered: no close is started this late in the job (next run)")
             break
         p = by[n]["p"]
@@ -770,8 +801,10 @@ def retrigger_pass(gh, cands, token, budget, priority, root, checks_var, low, sa
             if low():
                 say(f"#{n}: not re-triggered: API call budget kept for recording (next run)")
                 break
-            if not any(f["filename"].startswith("evidence/physics/") for f in gh.changed_files(p["head"])):
-                say(f"#{n}: not re-triggered: it adds no file under evidence/physics/")
+            files = gh.changed_files(p["head"])
+            if not files or not all(f["filename"].startswith("evidence/physics/") for f in files):
+                # a reopen of a pull request with other files would start other workflows too (test.yml, CodeQL)
+                say(f"#{n}: not re-triggered: it changes files outside evidence/physics/")
                 continue
             if not gh.head_reachable(p.get("head_repo"), p.get("head_ref")):
                 say(f"#{n}: not re-triggered: its head repository or branch is gone, so it could not be reopened")
@@ -785,28 +818,33 @@ def retrigger_pass(gh, cands, token, budget, priority, root, checks_var, low, sa
             if st["state"] != "open" or st["merged"] or st["draft"] or st["head"] != p["head"] or RETRIGGERED in st["labels"]:
                 say(f"#{n}: not re-triggered: it changed since it was read (state, head or labels)")
                 continue
-            # labelled BEFORE the close: whatever happens next, it is never re-triggered twice, and a stop before the
-            # reopen is repaired by the next pass (reconcile_retriggers)
-            gh.write("POST", f"repos/{gh.repo}/issues/{n}/labels", {"labels": [RETRIGGERED, RT_PENDING]})
+            if late():
+                say(f"#{n}: not re-triggered: no close is started this late in the job (next run)")
+                break
+            # labelled BEFORE the close: whatever happens next, it is never re-triggered twice, and a stop anywhere
+            # after this point is settled by the next pass (reconcile_retriggers)
+            gh.write("POST", f"repos/{gh.repo}/issues/{n}/labels", {"labels": [RETRIGGERED, RT_PENDING]}, once=True)
             try:
-                gh.write("PATCH", f"repos/{gh.repo}/pulls/{n}", {"state": "closed"}, token=token)
-            except (RuntimeError, subprocess.TimeoutExpired) as e:
+                gh.write("PATCH", f"repos/{gh.repo}/pulls/{n}", {"state": "closed"}, token=token, once=True)
+            except GH_ERR as e:
                 try:  # refused, or done with its answer lost?
-                    now = gh.pr_state(n, force=True)["state"]
-                except (RuntimeError, subprocess.TimeoutExpired, KeyError, TypeError):
+                    now = gh.pr_state(n, force=True)
+                except (GH_ERR + (KeyError, TypeError)):
                     now = None
-                if now == "open":
-                    say(f"#{n}: not re-triggered: close refused ({str(e)[:200]}); no more re-triggers this pass")
-                    drop_labels(gh, n, [RT_PENDING, RETRIGGERED], say)
+                if now is not None and (now["state"] == "open" or now["merged"]):
+                    say(f"#{n}: not re-triggered: close {'refused' if now['state'] == 'open' else 'moot (merged meanwhile)'} "
+                        f"({str(e)[:200]}); no more re-triggers this pass")
+                    if not drop_labels(gh, n, [RT_PENDING] + ([RETRIGGERED] if now["state"] == "open" else []), say):
+                        failed = True
                     break
                 if now is None:
                     say(f"ERROR #{n}: close unclear ({str(e)[:200]}) and its state unreadable: label {RT_PENDING} kept, "
-                        "the next pass reopens it if it is closed")
+                        "the next pass settles it")
                     failed = True
                     break
                 say(f"#{n}: the close went through (its answer was lost): reopening")
             time.sleep(3)
-            if not reopen(gh, n, token, say):
+            if not reopen(gh, n, token, say, deadline):
                 failed = True
                 break
             done += 1
@@ -832,6 +870,20 @@ def run_pass(gh, mode, limit, root, out, retrigger_token=None, retrigger_max=20,
     status = 0
     writes = mode in ("apply", "retrigger")
     low = lambda: getattr(gh, "left", 10 ** 9) < RESERVE  # noqa: E731
+    # 0. re-triggers an earlier pass left unfinished are settled first; while one is not, no new close is started.
+    # Only a re-triggering pass does it (the scheduled physics-retrigger.yml: retrigger_max > 0), never a merge pass,
+    # so the two workflows never act on the same pull request.
+    retriggers_ok = True
+    if writes and retrigger_token and retrigger_max > 0:
+        try:
+            if not reconcile_retriggers(gh, retrigger_token, say):
+                retriggers_ok, status = False, 1
+        except (Budget, RateLimited) as e:
+            say(f"interrupted re-triggers not settled ({type(e).__name__}): no new re-trigger this pass")
+            retriggers_ok = False
+        except (RuntimeError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
+            say(f"ERROR: interrupted re-triggers could not be settled ({type(e).__name__}: {str(e)[:200]})")
+            retriggers_ok, status = False, 1
     data, sha = gh.results()
     results = data.get("results", [])
 
@@ -899,12 +951,15 @@ def run_pass(gh, mode, limit, root, out, retrigger_token=None, retrigger_max=20,
     # pass, starting at a place that moves every half hour, so the same dead heads cannot take every pass
     if lookups:
         k = int(time.time() // 1800) * LOOKUPS % len(lookups)
-        # a re-trigger pass looks up the priority list's pull requests first
-        first = [c for c in lookups if mode == "retrigger" and c["p"]["number"] in set(priority or ())]
+        # a re-trigger pass looks up the priority list's pull requests first (those not re-triggered yet), at most
+        # half of the lookups, so that dead listed heads never starve the others
+        pset = set(priority or ())
+        first = [c for c in lookups if mode == "retrigger" and c["p"]["number"] in pset and RETRIGGERED not in c["p"]["labels"]]
         if first:
-            first = sorted(first, key=lambda c: list(priority).index(c["p"]["number"]))
+            first = sorted(first, key=lambda c: list(priority).index(c["p"]["number"]))[:LOOKUPS // 2]
             rest = [c for c in lookups if c not in first]
-            lookups, k = first + (rest[k % len(rest):] + rest[:k % len(rest)] if rest else []), 0
+            kk = k % len(rest) if rest else 0
+            lookups, k = first + rest[kk:] + rest[:kk], 0
         # room for one read is kept only when a passing pull request is waiting to be read (never in retrigger mode)
         keep = READ_COST if mode != "retrigger" and any(
             x["checked"] and not x["skip"] and x["run"] and x["run"].get("conclusion") == "success" for x in ctxs) else 0
@@ -1000,7 +1055,7 @@ def run_pass(gh, mode, limit, root, out, retrigger_token=None, retrigger_max=20,
                     gh.write("PUT", f"repos/{gh.repo}/pulls/{n}/merge", {
                         "merge_method": "squash", "sha": p["head"], "commit_title": f"Physics result: {rec['problem']} (#{n})",
                         "commit_message": f"Checked and merged automatically (tools/physics_merge.py).\n\n{marker(rec)}"})
-                except (RuntimeError, subprocess.TimeoutExpired) as e:
+                except (RuntimeError, subprocess.TimeoutExpired, RateLimited) as e:
                     say(f"#{n}: merge failed: {e}")
                     gh.write("DELETE", f"repos/{gh.repo}/issues/{n}/labels/{PENDING}")
                     continue
@@ -1023,18 +1078,8 @@ def run_pass(gh, mode, limit, root, out, retrigger_token=None, retrigger_max=20,
         except (RuntimeError, ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as e:
             say(f"#{n}: error ({type(e).__name__}: {str(e)[:200]}); retried at the next run")
 
-    # pull requests an earlier pass left closed between its close and reopen: reopened first
-    if writes and retrigger_token:
-        try:
-            if not reconcile_retriggers(gh, retrigger_token, say):
-                status = 1
-        except (Budget, RateLimited) as e:
-            say(f"interrupted re-triggers not checked this pass ({type(e).__name__}); the next run checks them")
-        except (RuntimeError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
-            say(f"ERROR: interrupted re-triggers could not be checked ({type(e).__name__}: {str(e)[:200]})")
-            status = 1
     # re-triggers: the priority list first (in its order), then filing order; at most retrigger_max, once each
-    if retrig and status == 0:
+    if retrig and retriggers_ok:
         if retrigger_pass(gh, retrig, retrigger_token, retrigger_max, priority, root, checks_var, low, say, deadline):
             status = 1
 
@@ -1059,7 +1104,7 @@ def run_pass(gh, mode, limit, root, out, retrigger_token=None, retrigger_max=20,
             say("recorded: " + ", ".join(f"#{r['pr']}" for r in todo if r["pr"] not in failed))
             data = new
             break
-        except (RuntimeError, subprocess.TimeoutExpired, Budget) as e:
+        except (RuntimeError, subprocess.TimeoutExpired, Budget, RateLimited) as e:
             say(f"results.json write failed ({e}); retrying on the new main")
             time.sleep(5)
             failed.clear()
@@ -1074,7 +1119,7 @@ def run_pass(gh, mode, limit, root, out, retrigger_token=None, retrigger_max=20,
             continue
         try:
             gh.write("DELETE", f"repos/{gh.repo}/issues/{r['pr']}/labels/{PENDING}")
-        except (RuntimeError, Budget, subprocess.TimeoutExpired):
+        except (RuntimeError, Budget, subprocess.TimeoutExpired, RateLimited):
             pass
     return status
 
@@ -1108,14 +1153,19 @@ def main(argv):
     priority = parse_priority(open(prio_path, encoding="utf-8").read() if os.path.isfile(prio_path) else "")
     gh = GitHub(repo, wt, rt, a.max_calls)
     out = []
-    deadline = time.time() + int(os.environ.get("PHYSICS_RETRIGGER_SECONDS", RETRIGGER_SECONDS))
+    # the job's own start (PHYSICS_JOB_START, the workflow's first step), else now
+    try:
+        start = float(os.environ.get("PHYSICS_JOB_START") or time.time())
+    except ValueError:
+        start = time.time()
+    deadline = min(start, time.time()) + int(os.environ.get("PHYSICS_RETRIGGER_SECONDS", RETRIGGER_SECONDS))
     try:
         status = run_pass(gh, mode, limit, ROOT, out, retrigger_token=rt if (rt and rt != wt) or a.retrigger_only else None,
                           retrigger_max=a.retrigger_max, checks_var=os.environ.get("PHYSICS_CHECKS"), priority=priority,
                           deadline=deadline)
     except Budget:
-        out.append(f"stopped: {a.max_calls} API calls used; the next run continues")
-        status = 0
+        status = 0 if gh.wrote == 0 else 1
+        out.append(f"stopped: {a.max_calls} API calls used{'; the next run continues' if status == 0 else ' after a write'}")
     except RateLimited as e:
         # GitHub's rate limit passes by itself. Before any write (discovery: results.json, the open pull requests, the
         # runs) nothing was decided and the next run continues: not a failure. After a write it is one (a merge may

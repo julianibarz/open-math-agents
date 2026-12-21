@@ -3,12 +3,15 @@
 # the merger's GitHub App token (GITHUB_TOKEN's reopen starts no workflow), once each (label physics-retriggered), at
 # most vars.PHYSICS_RETRIGGER_MAX per run (default 5), those listed in .github/physics-priority first, in apply mode only
 # (.github/physics-merge). It merges, holds and records nothing: physics-merge.yml does, when each new check completes.
-# A pass stopped between a close and its reopen leaves the label physics-retrigger-pending: the next pass reopens it.
+# A pass stopped anywhere between its labels and its reopen leaves the label physics-retrigger-pending: the next pass
+# settles it first (reopens it if closed) and starts no new close until it has. physics-merge.yml never re-triggers.
 # Never checks out, imports or runs pull request code: main only (sparse). Not pull_request_target.
 #
 # Its own workflow and concurrency group (Dec 21): as a job of physics-merge.yml it queued behind the merge passes, and
 # of the ~8 scheduled physics-merge runs a 4-hour window should have had, GitHub created 1. The schedule here is every
-# 10 minutes, off the hour and off physics-merge's :11/:41, so a dropped scheduled run costs 10 minutes, not 30.
+# 10 minutes, off the hour and off physics-merge's :11/:41, so a dropped scheduled run costs 10 minutes, not 30; a push
+# of the switch or the priority list starts one too. GitHub may still drop scheduled runs: a clock outside GitHub
+# calling workflow_dispatch (never dropped, cannot chain) is the reliable option if they stay rare.
 # Load: each reopen starts one physics-check run (evidence/physics changes start no other workflow: test.yml and
 # codeql-python.yml ignore them). 5 per run, at most 6 runs an hour: at most 30 checks an hour. Raise the variable once
 # the runner queue shows room.
@@ -18,6 +21,10 @@ name: physics-retrigger
 on:
   schedule:
     - cron: "6,16,26,36,46,56 * * * *"
+  # a change of the switch or of the priority list on main starts a pass at once (re-triggers never push: no chain)
+  push:
+    branches: [main]
+    paths: [".github/physics-merge", ".github/physics-priority"]
   workflow_dispatch:
 permissions:
   contents: read         # main (sparse)
@@ -32,6 +39,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Start clock (no close is started 13 minutes after it)
+        run: echo "PHYSICS_JOB_START=$(date -u +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           ref: main
@@ -74,6 +83,6 @@ jobs:
           PHYSICS_CHECKS: ${{ vars.PHYSICS_CHECKS }}
           # per run (every 10 minutes): the repository variable, else 5 (at most 30 new physics-check runs an hour)
           PHYSICS_RETRIGGER_MAX: ${{ vars.PHYSICS_RETRIGGER_MAX || '5' }}
-          # no close is started after this many seconds (the job's timeout is 20 minutes)
-          PHYSICS_RETRIGGER_SECONDS: "840"
+          # no close is started this many seconds after the job's start (its timeout is 20 minutes)
+          PHYSICS_RETRIGGER_SECONDS: "780"
         run: python3 -I base/tools/physics_merge.py --retrigger-only --scheduled
