@@ -33,7 +33,7 @@ import { settleLead } from "@/lib/biology-lead";
 import { leaseRef } from "@/lib/leaseref";
 import { deskFailOpen, submitStore } from "@/lib/submitenv";
 import type { DeskHold } from "@/lib/submitcore";
-import { knownHold, queueBudget, readDeskHolds, startBudget, type Budget } from "@/lib/deskholds";
+import { knownHold, queueBudget, QUEUE_BUDGET_MS, readDeskHolds, type Budget } from "@/lib/deskholds";
 import { freshMainSnapshot } from "@/lib/mainindex";
 import { DeskUnknown, ON_MAIN_MAX_AGE_MS, pickOffMain, rememberOnMain, type OnMain } from "@/lib/deskonmain";
 
@@ -130,7 +130,9 @@ const siteHeldIds = (me: string, b: Budget): OnMain => async (ids) => {
 /** The end of the extra reads of the index after site holds used up the draws (lib/deskonmain.ts pickOffMain
  * `until`, review r3 P1-2): the request's queue budget, and at least EXTRA_MS more from now. */
 const EXTRA_MS = 1000;
-const heldUntil = (b: Budget) => Math.max(startBudget(b), Date.now() + EXTRA_MS);
+// (r2 review: evaluated as pickOffMain's argument, before round 1's index read: it must not start the queue budget's
+// clock, so it is the budget's deadline once started, else what a budget started now would allow, plus an index read)
+const heldUntil = (b: Budget) => Math.max(b.deadline || Date.now() + QUEUE_BUDGET_MS + ON_MAIN_READ_MS, Date.now() + EXTRA_MS);
 /** Known held from memory, no read (lib/deskonmain.ts pickOffMain skips these before drawing). */
 const siteKnownHeld = (me: string) => {
   const capped = pendingCapped(), now = Date.now();
