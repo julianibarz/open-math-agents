@@ -3351,28 +3351,33 @@ test("the D1 store's index snapshot at the door: one batch, null while a sync is
   assert.equal("mainHints" in r2, false);
 });
 
-test("desk-fail-closed r1 P1-B: a DELTA sync under way is read as it stands by the fail-closed readers (inProgress); a full load never is", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+test("Jannes's two-chunk delta (r2 hold, 21 Dec): while a sync is in progress the door makes no terminal decision: a new client gets 503 (nothing received), an old one a receipt; once published, the refusal names the commit that has the file", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
   const db = new sqlite.DatabaseSync(":memory:");
   const s = new D1SubmitStore(d1(db));
-  const t0 = new Date("2026-12-04T00:00:00Z"), t1 = new Date(t0.getTime() + 1000), C1 = "1".repeat(40), C2 = "2".repeat(40), C3 = "3".repeat(40);
-  const chunk = (o) => ({ base: null, expect: null, syncId: "sync-ip-1", seq: 1, reset: false, more: false, observedAt: t0.toISOString(), added: [], removed: [], expectSync: null, ...o });
-  const row = (path) => ({ path, blob: "b".repeat(40), normLen: 10, addedAt: t0.toISOString() });
-  assert.equal(await s.mainSync(chunk({ commit: C1, reset: true, added: [row("proofs/a.lean"), row("statements/gone.lean")] }), t0), "ok");
-  // chunk 1 of C1 -> C2 (more: true): adds proofs/b.lean, removes statements/gone.lean
-  assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: "sync-ip-2", more: true, observedAt: t1.toISOString(), added: [row("proofs/b.lean")], removed: ["statements/gone.lean"] }), t1), "ok");
-  const paths = ["proofs/a.lean", "proofs/b.lean", "statements/gone.lean"];
-  assert.equal(await s.mainSnapshot(paths, t1), null, "every other reader: no snapshot while a sync is in progress");
-  const ip = await s.mainSnapshot(paths, t1, undefined, true);
-  assert.ok(ip, "the fail-closed readers: the index as it stands");
-  assert.equal(ip.commit, C1);
-  assert.deepEqual([...ip.files.keys()].sort(), ["proofs/a.lean", "proofs/b.lean"]);
-  // its last chunk publishes C2
-  assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: "sync-ip-2", seq: 2, observedAt: t1.toISOString() }), t1), "ok");
-  assert.equal((await s.mainSnapshot(paths, t1)).commit, C2);
-  // a full load (reset: no published commit until its last chunk): no index even for inProgress
-  const t2 = new Date(t0.getTime() + 2000);
-  assert.equal(await s.mainSync(chunk({ commit: C3, expect: C2, reset: true, syncId: "sync-ip-3", more: true, observedAt: t2.toISOString(), added: [row("proofs/a.lean")] }), t2), "ok");
-  assert.equal(await s.mainSnapshot(paths, t2, undefined, true), null);
+  const t0 = new Date("2026-12-04T00:00:00Z"), t1 = new Date(t0.getTime() + 1000), C1 = "1".repeat(40), C2 = "2".repeat(40);
+  const chunk = (o) => ({ base: null, expect: null, syncId: "sync-j-1", seq: 1, reset: false, more: false, observedAt: t0.toISOString(), added: [], removed: [], expectSync: null, ...o });
+  const newProof = "theorem jn : True := trivial\n";
+  const row = async (path, src) => ({ path, blob: await gitBlobId(enc.encode(src)), normLen: 10, addedAt: t0.toISOString() });
+  assert.equal(await s.mainSync(chunk({ commit: C1, reset: true, added: [await row("proofs/old.lean", "theorem old : True := trivial\n")] }), t0), "ok");
+  // chunk 1 of C1 -> C2 (more: true) adds proofs/jn.lean; observed_at already moves to C2's observation
+  assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: "sync-j-2", more: true, observedAt: t1.toISOString(), added: [await row("proofs/jn.lean", newProof)] }), t1), "ok");
+  // the route's reader (app/api/submit/route.ts): a snapshot at most 1 h old, none while a sync is in progress
+  const reader = async (paths) => { const x = await s.mainSnapshot(paths, t1, 3600_000); return x ? { commit: x.commit, files: x.files, normLen, isShorter, fresh: true, refusable: true } : null; };
+  const f = { "proofs/jn.lean": newProof };
+  const time = t1.toISOString().replace(/\.\d+Z$/, "Z");
+  const mid = await acceptSubmission(s, lookup, await body("alice", f, ED.key, { time }), t1, { live: true, main: reader, mainRequired: true });
+  assert.equal(mid.status, 503, "no refusal from partial rows: " + JSON.stringify(mid));
+  assert.equal(mid.error, "main_index_unavailable");
+  // (an old client, its receipts in a store of their own: the same copy of main)
+  const old = await acceptSubmission(new MemStore(), lookup, await body("alice", f, ED.key, { time, oldClient: true }), t1, { live: true, main: reader, mainRequired: true });
+  assert.equal(old.ok, true, JSON.stringify(old));
+  assert.deepEqual(old.rejected, [], "an old client: receipted as before");
+  assert.equal(old.receipts.length, 1);
+  // the sync publishes C2: now the exact copy is refused, against C2
+  assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: "sync-j-2", seq: 2, observedAt: t1.toISOString() }), t1), "ok");
+  const after = await acceptSubmission(s, lookup, await body("alice", f, ED.key, { time }), t1, { live: true, main: reader, mainRequired: true });
+  assert.equal(after.ok, true, JSON.stringify(after));
+  assert.deepEqual(after.rejected, [{ path: "proofs/jn.lean", reason: "already_on_main", mainCommit: C2 }]);
 });
 
 // --- the purge, round 2: never a receipt ever claimed or lapsed; the index generation; budgets; the cursor; the gate ---

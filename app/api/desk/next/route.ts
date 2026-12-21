@@ -89,11 +89,12 @@ const stepUnderReview = (s: { id: string; parent: string }) => underReview(s.id)
 /** Which of these catalogue problems already have their proof (proofs/<id>.lean) on main, by the site's index of main
  * (lib/deskonmain.ts); null when the index cannot tell: the desk then hands out as before. */
 /** (desk-fail-closed r1 P1-C: each read of the index ends by ON_MAIN_READ_MS: past it, "cannot tell" (null), which the
- * strict desk answers with a 503 rather than wait on D1; a delta sync under way is read as it stands, r1 P1-B) */
+ * strict desk answers with a 503 rather than wait on D1. A sync in progress is no index (owner's call, 21 Dec, Jannes's
+ * two-chunk case: its rows are partly the next commit's while observed_at already names it): 503 until it publishes) */
 const ON_MAIN_READ_MS = 2000;
 const proofsOnMain: OnMain = async (ids) => {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const read = freshMainSnapshot(submitStore(), ids.map((id) => `proofs/${id}.lean`), new Date(), ON_MAIN_MAX_AGE_MS, true);
+  const read = freshMainSnapshot(submitStore(), ids.map((id) => `proofs/${id}.lean`), new Date(), ON_MAIN_MAX_AGE_MS);
   const snap = await Promise.race([read, new Promise<null>((res) => { timer = setTimeout(() => res(null), ON_MAIN_READ_MS); })]).finally(() => clearTimeout(timer));
   if (!snap) return null;
   return new Set(ids.filter((id) => snap.files.has(`proofs/${id}.lean`)));

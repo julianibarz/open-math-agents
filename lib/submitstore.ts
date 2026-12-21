@@ -179,9 +179,8 @@ export const SCHEMA = [
 // lib/mainindex.ts MAIN_INDEX_MAX_AGE_MS, MAIN_SYNC_STALE_MS and mainIndexUsable, restated: this module imports no values,
 // so the tests load it alone (tests/mainindex.test.mjs checks that the two agree)
 const MAIN_MAX_AGE_MS = 30 * 60_000, MAIN_STALE_MS = 15 * 60_000;
-function mainUsable(m: { commit_sha: string; observed_at: string | null; pending: string | null }, now: Date, maxAgeMs: number, inProgress = false): boolean {
-  // (inProgress: a delta sync under way is read as it stands, below; a full load, commit_sha '', never is)
-  if ((m.pending && !inProgress) || !m.commit_sha || typeof m.observed_at !== "string") return false;
+function mainUsable(m: { commit_sha: string; observed_at: string | null; pending: string | null }, now: Date, maxAgeMs: number): boolean {
+  if (m.pending || !m.commit_sha || typeof m.observed_at !== "string") return false;
   const at = Date.parse(m.observed_at), t = now instanceof Date ? now.getTime() : NaN;
   if (!Number.isFinite(at) || !Number.isFinite(t) || !(maxAgeMs > 0)) return false;
   return t - at <= maxAgeMs && at - t <= 60_000;
@@ -2717,15 +2716,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    * parameters a statement never bind it. Null when the index cannot be used now (mainUsable, above) or
    * on any error.
    */
-  /**
-   * inProgress (the fail-closed desk and door, 21 Dec 2026): a DELTA sync under way (pending, its chunks applied in place
-   * on the published generation: commit_sha kept, load_gen unchanged) is read as it stands rather than as "no index":
-   * each row then holds what main had at the published commit or at the pending one (added rows are on main at the
-   * pending commit; a removal not applied yet was on main at the published one), never a path main never had. A full
-   * load (commit_sha '' until its last chunk) is still no index. Every other reader (the purge, the hints' generation
-   * checks) keeps the strict rule: no snapshot while a sync is in progress.
-   */
-  async mainSnapshot(paths: string[], now: Date, maxAgeMs: number = MAIN_MAX_AGE_MS, inProgress = false): Promise<MainSnapshot | null> {
+  async mainSnapshot(paths: string[], now: Date, maxAgeMs: number = MAIN_MAX_AGE_MS): Promise<MainSnapshot | null> {
     try {
       await this.init();
       const uniq = [...new Set(paths)];
@@ -2739,7 +2730,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       const res = (await this.db.batch(stmts)) as { results?: Record<string, unknown>[] }[];
       if (!Array.isArray(res) || res.length !== stmts.length) return null;
       const m = res[0]?.results?.[0] as { commit_sha: string; observed_at: string | null; gen: number; pending: string | null } | undefined;
-      if (!m || !mainUsable(m, now, maxAgeMs, inProgress)) return null;
+      if (!m || !mainUsable(m, now, maxAgeMs)) return null;
       const gen = Number(m.gen);
       if (!Number.isSafeInteger(gen)) return null;
       const files = new Map<string, MainFile>();

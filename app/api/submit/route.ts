@@ -69,12 +69,12 @@ async function post(req: Request) {
     // and the advisory mainHints only from one within MAIN_INDEX_MAX_AGE_MS (the Worker variable overrides it). No usable
     // index (none, a full load in progress, older than 1 h, an error): 503 main_index_unavailable, nothing received (fail
     // closed, 21 Dec; SUBMIT_FAIL_OPEN="1" restores receipting unchecked files)
-    // (desk-fail-closed r1: refusals only from a copy at most ON_MAIN_MAX_AGE_MS old, 1 h, P1-E; a delta sync under way
-    // read as it stands, P1-B; refusals and the 503 only for a client that says it understands them, P1-A, lib/submitcore.ts
+    // (desk-fail-closed r1: refusals only from a copy at most ON_MAIN_MAX_AGE_MS old, 1 h, P1-E; never from a sync in
+    // progress, whose rows are partly the next commit's (Jannes's two-chunk case, r2): no snapshot then; refusals and the 503 only for a client that says it understands them, P1-A, lib/submitcore.ts
     // doorAccepts; SUBMIT_FAIL_OPEN = "1", the door's own switch, receipts what it could not check, F)
     main: async (paths: string[]) => {
       const hintAge = mainIndexMaxAgeMs();
-      const snap = await freshMainSnapshot(store, paths, now, Math.max(hintAge, ON_MAIN_MAX_AGE_MS), true);
+      const snap = await freshMainSnapshot(store, paths, now, Math.max(hintAge, ON_MAIN_MAX_AGE_MS));
       if (!snap) return null;
       const at = Date.parse(snap.observedAt), age = Number.isFinite(at) ? now.getTime() - at : Infinity;
       return { commit: snap.commit, files: snap.files, normLen, isShorter, fresh: age <= hintAge, refusable: age <= ON_MAIN_MAX_AGE_MS };
