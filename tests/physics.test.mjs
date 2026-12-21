@@ -142,5 +142,8 @@ test("desk skeletons: one per file of the contract, the Lean statement first, th
   assert.ok(/\ntheorem main : True := by\n  sorry\n/.test(st[0].content));
   const pr = physicsSkeletons({ id: base.id, title: "EXAMPLE ONLY", verify: "lean" }, "https://site.example", "alice", "theorem main : True := by\n  sorry\n");
   assert.equal(pr[0].path, `proofs/${base.id}.lean`);
-  assert.ok(pr[0].content.includes("theorem main : True"));
+  // the mathematics proof file: the merged statement imported, OMA.solution of its exact type (tools/lint.py proofs)
+  assert.ok(pr[0].content.startsWith(`import OMAStatements.${ns.slice(4)}\n`));
+  assert.ok(pr[0].content.includes(`\ntheorem OMA.solution : type_of% @${ns}.main := by\n  sorry\n`));
+  assert.ok(!pr[0].content.includes("theorem main"));
 });

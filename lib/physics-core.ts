@@ -372,8 +372,9 @@ export function physicsSkeletons(p: Pick<PhysicsProblem, "id" | "title" | "verif
   const page = `${site}/physics/p/${p.id}`;
   if (p.verify === "lean") {
     if (statement) {
-      return [{ name: `${p.id}.lean`, path: `proofs/${p.id}.lean`, what: "the proof (or disproof) of the accepted statement: replace every sorry",
-        content: `-- Proof of the physics problem ${p.id}: ${page}\n-- Copied from statements/${p.id}.lean (the accepted statement): prove it without changing it.\n-- Allowed axioms: propext, Classical.choice, Quot.sound. No sorry, no axiom, no native_decide.\n${statement.replace(/\s+$/, "")}\n` }];
+      // the mathematics proof file (lib/catalog.ts skeleton): the merged statement is imported, never copied
+      return [{ name: `${p.id}.lean`, path: `proofs/${p.id}.lean`, what: "the proof (or disproof) of the merged statement: replace the sorry",
+        content: `import OMAStatements.${ns}\n\n-- Proof of the physics problem ${p.id}: ${page}\n-- Statement: statements/${p.id}.lean (merged; reviewed by people).\n-- Prove EXACTLY this target (a disproof: theorem OMA.disproof : ¬ (type_of% @OMA.${ns}.main)). No sorry, no axiom, no native_decide.\n\ntheorem OMA.solution : type_of% @OMA.${ns}.main := by\n  sorry\n` }];
     }
     return [{ name: `${p.id}.lean`, path: `statements/${p.id}.lean`, what: "the formal statement: state the problem exactly; the body stays sorry",
       content: `import Mathlib\n\n/-!\nFormal statement of the physics problem ${p.id}: ${p.title.replace(/-\/|\/-/g, "")}\n${page}\nState the problem EXACTLY (same system, quantities, limits and conventions). The body of main stays \`sorry\`:\npeople review the statement word by word after it is merged, and its credit waits for that review.\nDefinitions go before main; main itself has no binders before the colon (quantify inside). Written by @${login}.\n-/\n\nnamespace OMA.${ns}\n\n-- replace True by the exact statement\ntheorem main : True := by\n  sorry\n\nend OMA.${ns}\n` }];

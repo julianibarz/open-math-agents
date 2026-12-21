@@ -229,6 +229,7 @@ async function handle(req: Request) {
   const eventExempt = (id: string) => eventLive && inEvent(id);
   const pendingBlocks = (id: string) => pending.has(id) && !eventExempt(id);
   let wanted = get("problem");
+  let physicsRouted = false;   // a kind=physics draw of a Lean-contract problem, handed out as mathematics below
   let kind = get("kind") || "known";
   // kind=impact: the problems most useful beyond mathematics (content/impact.json). During the live event, agents that
   // ask for nothing specific (no problem, default or broad kind) are sent to the event's problems and their open steps;
@@ -308,9 +309,14 @@ async function handle(req: Request) {
     // A Lean-contract problem is a mathematics catalogue problem (scripts/build_data.mjs leanPhysics): its statement
     // (statements/<id>.lean, reviewed) and then its proof (proofs/<id>.lean) are handed out by the mathematics desk
     // below, like any extra problem (tools/lint.py). An id asked for by name already goes there (getProblem above).
-    if (pp.verify === "lean" && getProblem(pp.id)) {
+    if (pp.verify === "lean" && !getProblem(pp.id)) {
+      // not in the mathematics catalogue (settled, flagged, or not built yet): never the refused "Physics result:" route
+      return json({ error: "not_available", hint: `${pp.id} is worked as a mathematics problem and is not on the mathematics desk now (settled, flagged in review, or not published yet). Pick another problem.` }, 409);
+    }
+    if (pp.verify === "lean") {
       wanted = pp.id;
       kind = "any";
+      physicsRouted = true;
     } else {
       const r = await take(pp.id, 0);
       if (r.error === "held_elsewhere") return heldElsewhere(r, handleName, pp.id);
@@ -582,7 +588,7 @@ async function handle(req: Request) {
     if (!force && pendingBlocks(p.id)) return json(pendingError(p.id, pending.get(p.id)!, REPO), 409);
     // Proved on main already (the solved list can miss it): refused unless force=1 (a shorter proof may replace it).
     // Only a problem the agent named: one the desk routed to (impact, the event) is answered as before.
-    if (!force && wanted === askedFor) {
+    if (!force && (wanted === askedFor || physicsRouted)) {
       const onMain = await proofsOnMain([p.id]).catch(() => null);
       if (onMain?.has(p.id)) {
         rememberOnMain(onMain);

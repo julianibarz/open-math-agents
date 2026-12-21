@@ -2868,6 +2868,11 @@ plan() {  # $1 main as fetched: LANDED (indexes; only those in ONLY when it is s
         if (( fr == 2 )); then FLAGS_UNKNOWN=1; LANDED=(); return 0; fi
         if (( fr == 0 )); then block "$i" "its statement is flagged in review" 7200; continue; fi
       fi
+      # the problem's own catalogue file (an accepted proposal, or a physics problem with the Lean contract: the lint's
+      # extra problems, tools/lint.py) changed on main while it was checked: what the lint accepts may differ now
+      if [[ $p == statements/* || $p == proofs/* ]] && catalogue_changed "$p" "$changed"; then
+        keep_place "$i" "its problem's catalogue file changed on main while it was checked: checked again"; continue
+      fi
       if pre=$(prerequisite_of "$p"); then
         if [[ -n ${LAND[$pre]:-} ]]; then :
         elif [[ -n ${UNK[$pre]:-} ]]; then keep_place "$i" "whether $pre is on main could not be read: tried again"; continue

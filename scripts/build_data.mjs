@@ -124,11 +124,15 @@ function communityProposals() {
 function leanPhysics() {
   const dir = path.join(ROOT, "content", "physics", "problems");
   if (!fs.existsSync(dir)) return [];
+  const rv = path.join(ROOT, "content", "physics", "reviews.json");
+  const flagged = new Set((fs.existsSync(rv) ? JSON.parse(fs.readFileSync(rv, "utf8")).reviews ?? [] : []).map((r) => r && r.problem));
   return fs.readdirSync(dir).filter((f) => f.endsWith(".json")).sort().flatMap((f) => {
     let p;
     try { p = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")); } catch { console.warn(`physics ${f}: invalid JSON, skipped`); return []; }
-    if (!p || p.verify !== "lean" || typeof p.id !== "string" || `${p.id}.json` !== f || !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(p.id) ||
-        typeof p.title !== "string" || typeof p.statement !== "string") return [];
+    // the physics id rule (tools/physics_check.py, lib/physics-core.ts), and no confirmed review finding
+    // (content/physics/reviews.json: settled elsewhere, mis-stated, not checkable): such a problem is not handed out
+    if (!p || p.verify !== "lean" || typeof p.id !== "string" || `${p.id}.json` !== f || !/^[a-z0-9][a-z0-9-]{4,70}$/.test(p.id) ||
+        typeof p.title !== "string" || typeof p.statement !== "string" || flagged.has(p.id)) return [];
     const refs = (p.references ?? []).filter((u) => typeof u === "string" && u.startsWith("https://"));
     const statement = `${p.statement.trim()}\n\n**Why it is open**: ${String(p.why_open ?? "").trim()}` +
       (refs.length > 1 ? `\n\nReferences: ${refs.map((u, i) => `[${i + 1}](${u})`).join(" · ")}` : "");

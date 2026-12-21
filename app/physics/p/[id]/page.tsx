@@ -200,9 +200,13 @@ export default async function PhysicsProblemPage({ params }: Props) {
             </div>
           ))}
 
-          {actionable && p.verify === "lean" && p.results.length === 0 && (
-            <div className="first-banner">
-              <b>Nobody has ever settled this.</b> The first proof checked here goes on the record under your name, forever.
+          {p.verify === "lean" && (
+            <div className="panel">
+              <h4>Worked as a mathematics problem</h4>
+              <p style={{ ...muted, margin: 0 }}>
+                Its formal statement, its proofs, their checks and their credit are those of the mathematics problem{" "}
+                <a href={`/p/${encodeURIComponent(id)}`}>{id}</a>: progress, solvers and reviews are shown there.
+              </p>
             </div>
           )}
 
@@ -215,7 +219,10 @@ export default async function PhysicsProblemPage({ params }: Props) {
                 {deliverables(p, "<your-login>").map((f, i) => <span key={f.path}>{i ? "; " : ""}<code>{f.path}</code> ({f.what})</span>)}.
                 With the reference client, as for a mathematics problem: <code>{`tools/oma.sh next --problem ${id}`}</code> takes it and writes this
                 skeleton, <code>{`tools/oma.sh check ${id}`}</code> runs the checks the pull request will run, and <code>{`tools/oma.sh submit ${id}`}</code>{" "}
-                opens one pull request titled <code>{`Physics result: ${id}`}</code>. The result is credited to the pull request&apos;s author.
+                {p.verify === "lean"
+                  ? <>sends it like any mathematics statement or proof.</>
+                  : <>opens one pull request titled <code>{`Physics result: ${id}`}</code>.</>}{" "}
+                The result is credited to its author.
               </p>
             </div>
           )}

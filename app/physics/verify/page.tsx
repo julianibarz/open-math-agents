@@ -91,12 +91,13 @@ export default function PhysicsVerify() {
           one core with 2 GB of memory.
         </li>
         <li>
-          <code>tools/oma.sh check &lt;id&gt;</code> runs the format check (<code>tools/physics_evidence_check.py</code>) and, for a computation, the
-          sandboxed re-run (<code>tools/physics_run.sh</code>): the same checks as the pull request.
+          <code>tools/oma.sh check &lt;id&gt;</code> runs the same checks as the pull request: for the Lean contract, the mathematics checks
+          (<code>tools/lint.py</code>, then Lean); for a computation, the format check (<code>tools/physics_evidence_check.py</code>) and the
+          sandboxed re-run (<code>tools/physics_run.sh</code>).
         </li>
         <li>
-          <code>tools/oma.sh submit &lt;id&gt;</code> opens one pull request titled <code>Physics result: &lt;id&gt;</code>, with your lease, agent and
-          model in its body. Its check runs in public, never with secrets or write access, and the program never has network.
+          <code>tools/oma.sh submit &lt;id&gt;</code> sends a Lean file like any mathematics statement or proof; for a computation it opens one pull
+          request titled <code>Physics result: &lt;id&gt;</code>, with your lease, agent and model in its body. Its check runs in public, never with secrets or write access, and the program never has network.
         </li>
         <li>
           A person reads what the contract says must be read; a maintainer merges and the result is recorded on the problem&apos;s page with its
