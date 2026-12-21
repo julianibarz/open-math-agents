@@ -751,7 +751,7 @@ ok("secrets." not in wf and "pull_request_target" not in wf.replace("never pull_
 mw = open(os.path.join(HERE, "..", ".github", "workflows", "physics-merge.yml"), encoding="utf-8").read()
 on_block = mw.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
 ok("pull_request" not in on_block and "workflow_run:" in on_block, "physics-merge: never triggered by a pull request event")
-ok(mw.count("actions/checkout@") == 1 and "ref: main" in mw and "persist-credentials: false" in mw, "physics-merge: checks out main only")
+ok(mw.count("actions/checkout@") == 2 and mw.count("ref: main") == 2 and mw.count("persist-credentials: false") == 2 and "ref: main" in mw and "persist-credentials: false" in mw, "physics-merge: checks out main only")
 sparse = mw.split("sparse-checkout: |\n", 1)[1].split("\n      - ", 1)[0].split()
 ok(all("." not in os.path.basename(s) or s.startswith(".github") and os.path.isdir(os.path.join(HERE, "..", s)) for s in sparse)
    and ".github/workflows" in sparse, "physics-merge: the sparse checkout lists directories (cone mode), and brings the switch and the gate")
@@ -764,8 +764,11 @@ ok("GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}" in mw and "GH_READ_TOKEN: ${{ steps.a
    and "secrets.GITHUB_TOKEN" not in mw.split("GH_READ_TOKEN:", 1)[1].split("\n", 1)[0],
    "physics-merge: re-triggers use the App token (GH_READ_TOKEN), never GITHUB_TOKEN")
 rmax = re.findall(r"^\s*PHYSICS_RETRIGGER_MAX: (.*)$", mw, re.M)
-ok(rmax == ["${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '5' || '0' }}"],
-   "physics-merge: re-triggers (5) only on scheduled and manual runs, 0 on workflow_run (no chaining) and push")
+ok(rmax == ['"0"', "${{ vars.PHYSICS_RETRIGGER_MAX || '20' }}"]
+   and "if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'" in mw.split("\n  retrigger:", 1)[1]
+   and "group: physics-retrigger" in mw and "group: physics-merge" in mw and "--retrigger-only --scheduled" in mw
+   and "\nconcurrency:" not in mw,
+   "physics-merge: re-triggers in their own job (own concurrency group), schedule and manual runs only, cap from the variable (20)")
 ok("workflow_dispatch:" in on_block and "schedule:" in on_block, "physics-merge: the re-triggering events exist")
 pf = os.path.join(HERE, "..", ".github", "physics-priority")
 ok(not os.path.exists(pf) or all(re.fullmatch(r"\s*(#.*)?|[0-9]+\s*(#.*)?", l) for l in open(pf, encoding="utf-8").read().splitlines()),
@@ -801,6 +804,43 @@ gw._gh = fake_gh
 got = gw.open_prs()
 ok([p["number"] for p in got] == ALL and "sort:created-asc" in calls[0] and any("created:>=" in c for c in calls),
    "open_prs: all 1,073 open pull requests, past the 1,000-result search cap")
+
+# --- GitHub rate limits: retried with a longer wait; a pass whose first reads fail ends cleanly --------------------------
+class _P:
+    def __init__(self, rc, out=b"", err=b""):
+        self.returncode, self.stdout, self.stderr = rc, out, err
+
+
+_answers = [_P(1, err=b"gh: You have exceeded a secondary rate limit (HTTP 403)"), _P(1, err=b"HTTP 429: too many"), _P(0, b'{"x": 1}')]
+_slept = []
+_real_run, _real_sleep = pm.subprocess.run, pm.time.sleep
+pm.subprocess.run = lambda *a, **k: _answers.pop(0)
+pm.time.sleep = lambda s: _slept.append(s)
+ok(pm.GitHub("o/r", "t").read("x") == {"x": 1} and _slept == [30, 60], "rate limit: 403 secondary / 429 retried after 30 s then 60 s")
+pm.subprocess.run = lambda *a, **k: _P(1, err=b"HTTP 429")
+_slept.clear()
+try:
+    pm.GitHub("o/r", "t").read("x")
+    ok(False, "rate limit: gives up after 3 tries")
+except RuntimeError as e:
+    ok("HTTP 429" in str(e) and len(_slept) == 3, "rate limit: gives up after 3 tries")
+with tempfile.TemporaryDirectory() as d:
+    sw = os.path.join(d, "switch")
+    open(sw, "w").write("apply 20\n")
+    env0 = dict(os.environ)
+    os.environ.update(REPO="o/r", GH_TOKEN="t", SWITCH=sw, GITHUB_STEP_SUMMARY=os.path.join(d, "summary"))
+    rc = pm.main([])
+    ok(rc == 0 and "stopped: GitHub read failed" in open(os.path.join(d, "summary")).read(),
+       "rate limit: a pass whose first read is rate-limited stops cleanly (exit 0, next run continues)")
+    pm.subprocess.run = lambda *a, **k: _P(1, err=b"HTTP 404: Not Found")
+    ok(pm.main([]) == 1, "a failed first read that is not a rate limit still fails the run")
+    open(sw, "w").write("dry 20\n")
+    calls = []
+    pm.subprocess.run = lambda *a, **k: calls.append(a) or _P(1, err=b"HTTP 404")
+    ok(pm.main(["--retrigger-only", "--scheduled"]) == 0 and calls == [], "scheduled re-trigger job: nothing unless the switch is apply")
+    os.environ.clear()
+    os.environ.update(env0)
+pm.subprocess.run, pm.time.sleep = _real_run, _real_sleep
 
 print(f"\n{'FAILED' if FAIL else 'all passed'} ({FAIL} failures)")
 sys.exit(1 if FAIL else 0)

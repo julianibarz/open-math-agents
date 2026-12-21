@@ -99,6 +99,7 @@ SEARCH_CAP = 1000    # GitHub search returns at most 1,000 results per query
 LOOKUPS = 20         # head lookups (runs older than runs_by_head's window) per pass
 READ_COST = 15       # about what reading one passing pull request costs (compare, commit, trees, blobs, artifact)
 BOT = "github-actions[bot]"
+RATE_RE = re.compile(r"HTTP 429|secondary rate limit|rate limit exceeded|abuse detection", re.I)
 
 
 # --- pure rules (tests/test_physics_merge.py) ---------------------------------------------------------------------
@@ -464,6 +465,10 @@ class GitHub:
             if p.returncode == 0:
                 return p.stdout if binary else (json.loads(p.stdout) if p.stdout.strip() else None)
             err = p.stderr.decode(errors="replace")
+            if RATE_RE.search(err):
+                # GitHub's rate limits (HTTP 429, or 403 "secondary rate limit"): wait longer, then retry
+                time.sleep(30 * (i + 1))
+                continue
             if not re.search(r"HTTP 5\d\d|timed out|connection", err):
                 raise RuntimeError(f"gh api {args[0]}: {err.strip()[:300]}")
             time.sleep(4 * (i + 1))
@@ -954,6 +959,8 @@ def run_pass(gh, mode, limit, root, out, retrigger_token=None, retrigger_max=20,
 def main(argv):
     ap = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
     ap.add_argument("--retrigger-only", action="store_true", help="only close/reopen, once each, pull requests whose check was skipped (with your own gh login)")
+    ap.add_argument("--scheduled", action="store_true",
+                    help="with --retrigger-only: the scheduled job; re-triggers only while the switch is apply")
     ap.add_argument("--max-calls", type=int, default=int(os.environ.get("PHYSICS_MERGE_MAX_CALLS", "400")))
     ap.add_argument("--retrigger-max", type=int, default=int(os.environ.get("PHYSICS_RETRIGGER_MAX", "20")))
     a = ap.parse_args(argv)
@@ -965,6 +972,9 @@ def main(argv):
     rt = os.environ.get("GH_READ_TOKEN") or None
     switch = os.environ.get("SWITCH", os.path.join(ROOT, ".github", "physics-merge"))
     mode, limit = parse_switch(open(switch, encoding="utf-8").read() if os.path.isfile(switch) else "")
+    if a.retrigger_only and a.scheduled and mode != "apply":
+        print(f"physics-merge: {mode} (.github/physics-merge): the scheduled re-trigger job runs in apply mode only")
+        return 0
     if a.retrigger_only:
         mode, limit, rt = "retrigger", 0, rt or wt or AMBIENT
         wt = wt or AMBIENT
@@ -981,6 +991,11 @@ def main(argv):
     except Budget:
         out.append(f"stopped: {a.max_calls} API calls used; the next run continues")
         status = 0
+    except (RuntimeError, subprocess.TimeoutExpired) as e:
+        # a read the whole pass needs (results.json, the open pull requests, the runs) failed: nothing was decided.
+        # GitHub's rate limits pass by themselves: the next run continues, and this one is not marked failed.
+        out.append(f"stopped: GitHub read failed ({str(e)[:300]}); the next run continues")
+        status = 0 if RATE_RE.search(str(e)) else 1
     print(f"physics-merge: {mode} {limit}\n" + "\n".join(out))
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
