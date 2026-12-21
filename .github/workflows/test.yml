@@ -2,9 +2,11 @@ name: test
 on:
   push:
     branches: [main, "feat/**"]
-    paths-ignore: ["proofs/**", "reductions/**", "statements/**"]
+    paths-ignore: ["proofs/**", "reductions/**", "statements/**", "evidence/physics/**"]
+  # evidence/physics/**: physics contributions (data, checked by physics-check.yml), re-triggered by reopening
+  # (physics-retrigger.yml): each reopen ran this whole suite too
   pull_request:
-    paths-ignore: ["proofs/**", "reductions/**", "statements/**"]
+    paths-ignore: ["proofs/**", "reductions/**", "statements/**", "evidence/physics/**"]
 permissions:
   contents: read
 # 1 Dec: every push to a PR ran the full suite, competing with proof checks for the 20 runners.

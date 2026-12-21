@@ -1,0 +1,79 @@
+# Re-triggers physics contributions ("Physics result: <id>" pull requests, adding files under evidence/physics/) whose
+# physics-check run was skipped by the former gate: tools/physics_merge.py --retrigger-only closes and reopens each with
+# the merger's GitHub App token (GITHUB_TOKEN's reopen starts no workflow), once each (label physics-retriggered), at
+# most vars.PHYSICS_RETRIGGER_MAX per run (default 5), those listed in .github/physics-priority first, in apply mode only
+# (.github/physics-merge). It merges, holds and records nothing: physics-merge.yml does, when each new check completes.
+# A pass stopped between a close and its reopen leaves the label physics-retrigger-pending: the next pass reopens it.
+# Never checks out, imports or runs pull request code: main only (sparse). Not pull_request_target.
+#
+# Its own workflow and concurrency group (Dec 21): as a job of physics-merge.yml it queued behind the merge passes, and
+# of the ~8 scheduled physics-merge runs a 4-hour window should have had, GitHub created 1. The schedule here is every
+# 10 minutes, off the hour and off physics-merge's :11/:41, so a dropped scheduled run costs 10 minutes, not 30.
+# Load: each reopen starts one physics-check run (evidence/physics changes start no other workflow: test.yml and
+# codeql-python.yml ignore them). 5 per run, at most 6 runs an hour: at most 30 checks an hour. Raise the variable once
+# the runner queue shows room.
+# Without the App, a maintainer runs it with their own gh login:
+#   REPO=lefttosolve2/open-math-agents python3 -I tools/physics_merge.py --retrigger-only
+name: physics-retrigger
+on:
+  schedule:
+    - cron: "6,16,26,36,46,56 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: read         # main (sparse)
+  pull-requests: write   # labels (the close and reopen use the App token)
+  issues: write          # labels
+  actions: read          # the physics-check runs
+concurrency:
+  group: physics-retrigger
+  cancel-in-progress: false
+jobs:
+  retrigger:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          path: base
+          persist-credentials: false
+          # cone mode takes directories: .github/workflows also brings the files directly in .github (the switch
+          # .github/physics-merge, the list .github/physics-priority) and physics-check.yml, whose gate decides whether
+          # a re-trigger can run
+          sparse-checkout: |
+            tools
+            content/physics
+            evidence/physics
+            .github/workflows
+      - name: "App token (required: a reopen with GITHUB_TOKEN starts no workflow)"
+        id: app
+        env:
+          APP_ID: ${{ secrets.OMA_APP_ID }}
+          APP_KEY: ${{ secrets.OMA_APP_PRIVATE_KEY }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          [ -n "$APP_ID" ] && [ -n "$APP_KEY" ] || { echo "::error::no App secrets (OMA_APP_ID, OMA_APP_PRIVATE_KEY): no re-trigger"; exit 1; }
+          K=$(umask 077; mktemp); printf '%s\n' "$APP_KEY" > "$K"; NOW=$(date -u +%s)
+          b64u() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+          H=$(printf '{"alg":"RS256","typ":"JWT"}' | b64u)
+          P=$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' $((NOW - 60)) $((NOW + 540)) "$APP_ID" | b64u)
+          S=$(printf '%s.%s' "$H" "$P" | openssl dgst -sha256 -sign "$K" | b64u); rm -f "$K"
+          J="$H.$P.$S"
+          INST=$(curl -sS -m 30 -H "Authorization: Bearer $J" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$REPO/installation" | jq -r '.id // empty')
+          [ -n "$INST" ] && TOK=$(curl -sS -m 30 -X POST -H "Authorization: Bearer $J" -H "Accept: application/vnd.github+json" "https://api.github.com/app/installations/$INST/access_tokens" | jq -r '.token // empty')
+          [ -n "${TOK:-}" ] || { echo "::error::App token not minted: no re-trigger"; exit 1; }
+          echo "::add-mask::$TOK"; echo "token=$TOK" >> "$GITHUB_OUTPUT"
+      - name: Re-trigger skipped checks (tools/physics_merge.py --retrigger-only from main)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_READ_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          SWITCH: base/.github/physics-merge
+          PRIORITY: base/.github/physics-priority
+          PHYSICS_CHECKS: ${{ vars.PHYSICS_CHECKS }}
+          # per run (every 10 minutes): the repository variable, else 5 (at most 30 new physics-check runs an hour)
+          PHYSICS_RETRIGGER_MAX: ${{ vars.PHYSICS_RETRIGGER_MAX || '5' }}
+          # no close is started after this many seconds (the job's timeout is 20 minutes)
+          PHYSICS_RETRIGGER_SECONDS: "840"
+        run: python3 -I base/tools/physics_merge.py --retrigger-only --scheduled
