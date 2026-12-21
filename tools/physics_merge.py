@@ -7,7 +7,7 @@ so credits the author (the site's ledger reads results.json: lib/ledgercore.ts p
     env: GH_TOKEN (writes: merges, comments, labels, results.json), GH_READ_TOKEN (optional, reads and re-triggers;
          an App installation token, whose close/reopen starts a new physics-check run), REPO, SWITCH (file path),
          PHYSICS_CHECKS (the repository variable, read by the workflow on main: "off" stops re-triggers),
-         PHYSICS_RETRIGGER_MAX (re-triggers per pass, default 20; 0: none), PRIORITY (file path, default
+         PHYSICS_RETRIGGER_MAX (re-triggers per pass, default 5; 0: none), PRIORITY (file path, default
          .github/physics-priority)
 
 Run by .github/workflows/physics-merge.yml from main. It never checks out, imports or runs pull request code: the
@@ -49,10 +49,12 @@ too. Exit status 0 unless the tool failed or a pull request could not be reopene
 Re-trigger order: at most PHYSICS_RETRIGGER_MAX per pass (0: none). The pull requests listed in .github/physics-priority
 on main (one number per line, '#' starts a comment; no file or an empty one: no priority) go first, in the file's
 order, then the others in filing order. It orders re-triggers only: decisions, holds and merges (who filed first) keep
-the filing order. A refused close stops the re-triggers of the pass (e.g. GitHub's rate limit). Each re-trigger is
-labelled physics-retriggered and physics-retrigger-pending before its close, so it is never re-triggered twice; the
-pending label goes after the reopen, and a pass reopens every closed pull request that still carries it (a stopped
-job). The scheduled re-triggers are .github/workflows/physics-retrigger.yml's.
+the filing order. A refused close stops the re-triggers of the pass (e.g. GitHub's rate limit). A re-trigger is one
+transaction, every write sent once: label physics-retrigger-pending, close, reopen, label physics-retriggered (never
+again), remove the pending label. A re-triggering pass first settles every pull request still labelled pending (a
+stopped job) from GitHub's issue events, and starts no new close while one is unsettled. Only pull requests that only
+ADD files under evidence/physics/ into main are re-triggered. The scheduled re-triggers are
+.github/workflows/physics-retrigger.yml's; no call or wait of that job starts past its time (GitHub.stop_at).
 """
 import argparse
 import ast
@@ -455,10 +457,30 @@ class Budget(Exception):
     pass
 
 
+class OutOfTime(Budget):
+    """The job's time is up (GitHub.stop_at): no further call or wait is started. A Budget: every pass stops cleanly
+    on it, and a pending label left by a transaction is settled by the next run."""
+
+
 class GitHub:
     def __init__(self, repo, write_token, read_token=None, max_calls=400):
         self.repo, self.wt, self.rt, self.left = repo, write_token, read_token or write_token, max_calls
         self.wrote = 0  # writes attempted (a write whose answer was lost may have happened)
+        self.stop_at = None  # epoch seconds: no call or wait starts that could end after it (the job's timeout)
+
+    def _room(self, need):
+        """Seconds that may be spent now (a call's timeout or a wait), at most `need`; OutOfTime when fewer than 5."""
+        if self.stop_at is None:
+            return need
+        r = self.stop_at - time.time()
+        if r < 5:
+            raise OutOfTime(f"the job's time is up ({int(r)} s left)")
+        return min(need, r)
+
+    def _sleep(self, s):
+        if self.stop_at is not None and self.stop_at - time.time() < s + 5:
+            raise OutOfTime("the job's time is up (no wait started)")
+        time.sleep(s)
 
     def _gh(self, args, token, data=None, binary=False, rate_retry=True, force=False, once=False, timeout=90):
         """rate_retry: wait and retry a rate limit (reads); a write is never repeated on one (it raises RateLimited).
@@ -476,11 +498,11 @@ class GitHub:
             try:
                 p = subprocess.run(["gh", "api", *args] + (["--input", "-"] if data is not None else []), env=env,
                                    input=json.dumps(data).encode() if data is not None else None, capture_output=True,
-                                   timeout=timeout)
+                                   timeout=self._room(timeout))
             except subprocess.TimeoutExpired:
                 err = "timed out"
                 if i < 2 and not once:
-                    time.sleep(4 * (i + 1))
+                    self._sleep(4 * (i + 1))
                 continue
             if p.returncode == 0:
                 return p.stdout if binary else (json.loads(p.stdout) if p.stdout.strip() else None)
@@ -490,12 +512,12 @@ class GitHub:
                 # longer and retries; a write stops here (the caller decides)
                 if not rate_retry or once or i == 2:
                     raise RateLimited(f"gh api {args[0]}: rate limited ({err.strip()[:300]})")
-                time.sleep(30 * (i + 1))
+                self._sleep(30 * (i + 1))
                 continue
-            if not re.search(r"HTTP 5\d\d|timed out|connection", err):
+            if not re.search(r"HTTP 5\d\d|timed out|connection", err, re.I):
                 raise RuntimeError(f"gh api {args[0]}: {err.strip()[:300]}")
-            if i < 2:
-                time.sleep(4 * (i + 1))
+            if i < 2 and not once:
+                self._sleep(4 * (i + 1))
         raise RuntimeError(f"gh api {args[0]}: GitHub keeps failing ({err.strip()[:100]})")
 
     def read(self, path, **kw):
@@ -510,15 +532,18 @@ class GitHub:
         """The pull request as it is now: {state, merged, draft, head, labels}."""
         r = self._gh([f"repos/{self.repo}/pulls/{n}"], self.rt, force=force, once=once, timeout=30)
         return {"state": r.get("state"), "merged": bool(r.get("merged")), "draft": bool(r.get("draft")),
-                "head": (r.get("head") or {}).get("sha"), "labels": [l.get("name") for l in r.get("labels") or []]}
+                "head": (r.get("head") or {}).get("sha"), "base": (r.get("base") or {}).get("ref"),
+                "labels": [l.get("name") for l in r.get("labels") or []]}
 
     def events(self, n):
-        """The pull request's issue events, oldest first, as (event, label name or None): GitHub's own durable record of
-        what a re-trigger did (labeled physics-retrigger-pending, closed, reopened)."""
+        """The pull request's issue events, oldest first, as (event, label name or None, created_at epoch or None):
+        GitHub's own durable record of what a re-trigger did (labeled physics-retrigger-pending, closed, reopened).
+        One try per page (an error leaves the re-trigger unsettled: the next run reads again)."""
         out = []
         for page in range(1, 4):
-            r = self._gh([f"repos/{self.repo}/issues/{n}/events?per_page=100&page={page}"], self.rt, force=True, timeout=30) or []
-            out += [(e.get("event"), (e.get("label") or {}).get("name")) for e in r]
+            r = self._gh([f"repos/{self.repo}/issues/{n}/events?per_page=100&page={page}"], self.rt, force=True, once=True,
+                         timeout=30) or []
+            out += [(e.get("event"), (e.get("label") or {}).get("name"), epoch(e.get("created_at"))) for e in r]
             if len(r) < 100:
                 return out
         raise RuntimeError(f"#{n}: more than 300 events")
@@ -596,8 +621,8 @@ class GitHub:
     def changed_files(self, head):
         """[{filename, status, sha}] of main...head (the pull request's own changes at exactly this commit)."""
         r = self.read(f"repos/{self.repo}/compare/main...{head}?per_page=100")
-        return [{"filename": f.get("filename", ""), "status": f.get("status", ""), "sha": f.get("sha") or ""}
-                for f in r.get("files", [])] + ([{"filename": "(more files)", "status": "many", "sha": ""}]
+        return [{"filename": f.get("filename", ""), "status": f.get("status", ""), "sha": f.get("sha") or "",
+                 "previous_filename": f.get("previous_filename")} for f in r.get("files", [])] + ([{"filename": "(more files)", "status": "many", "sha": ""}]
                                                 if len(r.get("files", [])) >= 100 else [])
 
     def tree_at(self, head, folder):
@@ -728,23 +753,47 @@ TX_SECONDS = 420
 JOB_MARGIN = 7 * 60   # the job's timeout (20 min) minus the last time a transaction may start (13 min)
 
 
-def attempt_outcome(events):
-    """From the issue events (oldest first): what the LAST re-trigger attempt (the last 'labeled
-    physics-retrigger-pending') did: 'reopened' (closed then reopened after it), 'closed' (closed, not reopened),
-    'none' (never closed after it), or None (no attempt found)."""
+def epoch(t):
+    """An API timestamp ('2026-12-21T10:00:00Z') as epoch seconds, None when absent or unreadable."""
+    try:
+        return dt.datetime.strptime(t, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+SETTLE_AGE = 600   # seconds: the events of an attempt older than this are taken as complete (GitHub's lag is seconds)
+
+
+def attempt_outcome(events, now=None):
+    """From the issue events (oldest first; (event, label, created_at)): what the LAST re-trigger attempt (the last
+    'labeled physics-retrigger-pending', which must also be the last event of that label: the label is on the pull
+    request) did: 'reopened' (a reopen after it, with or without a close before it: someone else may have closed it
+    first), 'closed' (closed, not reopened), 'none' (neither, and the attempt is older than SETTLE_AGE, so the history
+    is complete), or None (unclear: no attempt found, the history lags (its last pending event is a removal), or too
+    recent to tell)."""
+    now = time.time() if now is None else now
     last = None
-    for i, (ev, label) in enumerate(events):
-        if ev == "labeled" and label == RT_PENDING:
-            last = i
+    for i, e in enumerate(events):
+        if e[1] == RT_PENDING and e[0] in ("labeled", "unlabeled"):
+            last = i if e[0] == "labeled" else None
     if last is None:
         return None
     seen = "none"
-    for ev, _ in events[last + 1:]:
-        if ev == "closed":
+    for e in events[last + 1:]:
+        if e[0] == "closed":
             seen = "closed"
-        elif ev == "reopened" and seen == "closed":
+        elif e[0] == "reopened":
             seen = "reopened"
+    if seen == "none":
+        at = events[last][2] if len(events[last]) > 2 else None
+        if at is None or now - at < SETTLE_AGE:
+            return None
     return seen
+
+
+def gh_sleep(gh, s):
+    """A wait inside a re-trigger: bounded by the job's time like every call (fakes in the tests have no _sleep)."""
+    (getattr(gh, "_sleep", None) or time.sleep)(s)
 
 
 def finish(gh, n, say):
@@ -752,11 +801,10 @@ def finish(gh, n, say):
     write failed (the pending label stays: the next pass finishes it from the events)."""
     try:
         gh.write("POST", f"repos/{gh.repo}/issues/{n}/labels", {"labels": [RETRIGGERED]}, force=True, once=True)
-        gh.write("DELETE", f"repos/{gh.repo}/issues/{n}/labels/{RT_PENDING}", force=True, once=True)
-        return True
     except GH_ERR as e:
-        say(f"ERROR #{n}: re-triggered, but its labels could not be updated ({str(e)[:150]}): the next pass finishes it")
+        say(f"ERROR #{n}: re-triggered, but label {RETRIGGERED} could not be added ({str(e)[:150]}): the next pass finishes it")
         return False
+    return drop_pending(gh, n, say)
 
 
 def drop_pending(gh, n, say):
@@ -790,7 +838,7 @@ def reopen(gh, n, token, say, left):
                 pass
             if attempt == 2 or left() < 120:
                 break
-            time.sleep(5 * (attempt + 1))
+            gh_sleep(gh, 5 * (attempt + 1))
     say(f"ERROR #{n} WAS CLOSED AND COULD NOT BE REOPENED (label {RT_PENDING} kept: the next pass reopens it; "
         "else a maintainer must)")
     return None
@@ -808,7 +856,9 @@ def reconcile_retriggers(gh, token, say, left):
             return False
         try:
             st = gh.pr_state(n, force=True, once=True)
-            if st["merged"]:
+            if st["merged"] or (RETRIGGERED in st["labels"] and st["state"] == "open"):
+                # (merged: nothing to reopen; physics-retriggered already there: an earlier pass finished all but the
+                # removal of the pending label)
                 good = drop_pending(gh, n, say) and good
                 continue
             if st["state"] != "open":
@@ -828,10 +878,17 @@ def reconcile_retriggers(gh, token, say, left):
             elif out == "none":
                 say(f"#{n}: an interrupted re-trigger never closed it: its pending label goes")
                 good = drop_pending(gh, n, say) and good
+            elif out is None:
+                say(f"#{n}: an interrupted re-trigger is too recent, or its history incomplete, to tell what it did: "
+                    "left for the next run (no new re-trigger until then)")
+                good = False
             else:
                 say(f"ERROR #{n}: open, labelled {RT_PENDING}, events say {out!r}: left for a maintainer")
                 good = False
-        except (GH_ERR + (KeyError, TypeError, ValueError)) as e:
+        except RateLimited as e:
+            say(f"#{n}: stopped: GitHub's rate limit while settling interrupted re-triggers ({str(e)[:150]})")
+            return False
+        except (GH_ERR + (KeyError, TypeError, ValueError, AttributeError)) as e:
             say(f"ERROR #{n}: interrupted re-trigger not settled ({type(e).__name__}: {str(e)[:150]})")
             good = False
     return good
@@ -858,9 +915,10 @@ def retrigger_pass(gh, cands, token, budget, priority, root, checks_var, low, sa
                 say(f"#{n}: not re-triggered: API call budget kept for recording (next run)")
                 break
             files = gh.changed_files(p["head"])
-            if not files or not all(f["filename"].startswith("evidence/physics/") for f in files):
+            if not files or not all(f["status"] == "added" and f["filename"].startswith("evidence/physics/")
+                                    and not f.get("previous_filename") for f in files):
                 # a reopen of a pull request with other files would start other workflows too (test.yml, CodeQL)
-                say(f"#{n}: not re-triggered: it changes files outside evidence/physics/")
+                say(f"#{n}: not re-triggered: it does more than add files under evidence/physics/ (other files, changes or renames)")
                 continue
             if not gh.head_reachable(p.get("head_repo"), p.get("head_ref")):
                 say(f"#{n}: not re-triggered: its head repository or branch is gone, so it could not be reopened")
@@ -872,8 +930,8 @@ def retrigger_pass(gh, cands, token, budget, priority, root, checks_var, low, sa
                 break
             st = gh.pr_state(n)
             if (st["state"] != "open" or st["merged"] or st["draft"] or st["head"] != p["head"]
-                    or {RETRIGGERED, RT_PENDING} & set(st["labels"])):
-                say(f"#{n}: not re-triggered: it changed since it was read (state, head or labels)")
+                    or st.get("base") != "main" or {RETRIGGERED, RT_PENDING} & set(st["labels"])):
+                say(f"#{n}: not re-triggered: it changed since it was read (state, head, base or labels)")
                 continue
             if left() < TX_SECONDS:
                 say(f"#{n}: not re-triggered: no re-trigger is started this late in the job (next run)")
@@ -900,20 +958,34 @@ def retrigger_pass(gh, cands, token, budget, priority, root, checks_var, low, sa
         except GH_ERR as e:
             try:  # refused, or done with its answer lost?
                 now = gh.pr_state(n, force=True, once=True)
-            except (GH_ERR + (KeyError, TypeError)):
+            except (GH_ERR + (KeyError, TypeError, AttributeError)):
                 now = None
-            if now is not None and (now["state"] == "open" or now["merged"]):
-                say(f"#{n}: not re-triggered: close {'refused' if now['state'] == 'open' else 'moot (merged meanwhile)'} "
-                    f"({str(e)[:200]}); no more re-triggers this pass")
+            # a refusal GitHub stated (a rate limit, an HTTP 4xx) is final; a 5xx, a timeout or a lost connection is not:
+            # the close may still land after this read, so the pending label stays for the next run to settle
+            stated = isinstance(e, RateLimited) or (isinstance(e, RuntimeError) and bool(re.search(r"HTTP 4\d\d", str(e)))
+                                                     and not re.search(r"HTTP 5\d\d|timed out|connection", str(e), re.I))
+            if now is not None and now["merged"]:
+                say(f"#{n}: not re-triggered: merged meanwhile ({str(e)[:200]}); no more re-triggers this pass")
                 if not drop_pending(gh, n, say):
                     failed = True
+                break
+            if now is not None and now["state"] == "open" and stated:
+                say(f"{'' if isinstance(e, RateLimited) else 'ERROR '}#{n}: not re-triggered: close refused ({str(e)[:200]}); "
+                    "no more re-triggers this pass")
+                if not drop_pending(gh, n, say) or not isinstance(e, RateLimited):
+                    failed = True   # (a refusal other than the rate limit is a failure: the token, the permissions)
+                break
+            if now is not None and now["state"] == "open":
+                say(f"ERROR #{n}: close unclear ({str(e)[:200]}), still open for now: label {RT_PENDING} kept, the next "
+                    "run settles it")
+                failed = True
                 break
             if now is None:
                 say(f"ERROR #{n}: close unclear ({str(e)[:200]}): label {RT_PENDING} kept, the next pass settles it")
                 failed = True
                 break
             say(f"#{n}: the close went through (its answer was lost): reopening")
-        time.sleep(3)
+        gh_sleep(gh, 3)
         got = reopen(gh, n, token, say, left)
         if got is None:
             failed = True
@@ -928,7 +1000,7 @@ def retrigger_pass(gh, cands, token, budget, priority, root, checks_var, low, sa
             break
         done += 1
         say(f"#{n}: re-triggered ({done}/{budget}{', priority list' if n in prio else ''})")
-        time.sleep(5)
+        gh_sleep(gh, 5)
     return failed
 
 
@@ -946,6 +1018,9 @@ def run_pass(gh, mode, limit, root, out, retrigger_token=None, retrigger_max=20,
     # so the two workflows never act on the same pull request.
     # seconds left before the job's end (no deadline: a maintainer's own run, unbounded)
     left = (lambda: deadline + JOB_MARGIN - time.time()) if deadline is not None else (lambda: 10 ** 9)  # noqa: E731
+    if deadline is not None and mode == "retrigger" and hasattr(gh, "stop_at"):
+        # the scheduled job (20 min timeout): no call or wait may end after its last minute
+        gh.stop_at = deadline + JOB_MARGIN - 60
     retriggers_ok = True
     if writes and retrigger_token and (mode == "retrigger" or retrigger_max > 0):
         try:
@@ -954,7 +1029,7 @@ def run_pass(gh, mode, limit, root, out, retrigger_token=None, retrigger_max=20,
         except (Budget, RateLimited, RuntimeError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
             say(f"ERROR: interrupted re-triggers could not be listed ({type(e).__name__}: {str(e)[:200]}): no new re-trigger")
             retriggers_ok, status = False, 1
-        if not retriggers_ok and mode == "retrigger":
+        if mode == "retrigger" and (not retriggers_ok or retrigger_max <= 0):
             return status   # nothing else to do this pass
     data, sha = gh.results()
     results = data.get("results", [])

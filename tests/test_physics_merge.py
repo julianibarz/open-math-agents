@@ -199,7 +199,7 @@ class FakeGH:
         # the pull requests as GitHub has them now (state, head, labels): writes change them
         self.ev = {}
         self.state = {p["number"]: {"state": p.get("state", "open"), "merged": False, "draft": bool(p.get("draft")),
-                                    "head": p["head"], "labels": list(p.get("labels", ()))} for p in prs}
+                                    "head": p["head"], "base": "main", "labels": list(p.get("labels", ()))} for p in prs}
 
     def apply(self, method, path, data):
         n = path.rstrip("/").split("/")
@@ -214,16 +214,16 @@ class FakeGH:
         ev = self.ev.setdefault(int(n[i + 1]), [])
         if method == "PATCH" and not rest and data and "state" in data:
             if st["state"] != data["state"]:
-                ev.append(("closed" if data["state"] == "closed" else "reopened", None))
+                ev.append(("closed" if data["state"] == "closed" else "reopened", None, pm.time.time()))
             st["state"] = data["state"]
         elif method == "POST" and rest == ["labels"]:
             for l in data["labels"]:
                 if l not in st["labels"]:
                     st["labels"].append(l)
-                    ev.append(("labeled", l))
+                    ev.append(("labeled", l, pm.time.time()))
         elif method == "DELETE" and rest[:1] == ["labels"]:
             if rest[1] in st["labels"]:
-                ev.append(("unlabeled", rest[1]))
+                ev.append(("unlabeled", rest[1], pm.time.time()))
             st["labels"] = [l for l in st["labels"] if l != rest[1]]
 
     def events(self, n):
@@ -318,6 +318,9 @@ def contribution(n, author, head, runpy, claim, out, conclusion="success", when=
            "status": "completed", "conclusion": conclusion, "updated_at": when}
     art = {"pr": n, "head_sha": head, "problem": PID, "author": author, "dir": d, "output": out}
     return {"n": n, "author": author, "head": head, "blobs": blobs, "changed": changed, "tree": tree, "run": run, "art": art}
+
+
+OLD = pm.time.time() - 3600   # an event an hour old (an attempt whose history is complete)
 
 
 def fake(cs, results=None, prs=None, runs=None, **kw):
@@ -541,7 +544,7 @@ with tempfile.TemporaryDirectory() as root:
     # labels written, then the pass stopped before its close: it is not excluded for good
     g = fake([c23], prs=[pr(23, "carol", h(23))])
     g.state[23]["labels"] = [pm.RT_PENDING]
-    g.ev[23] = [("labeled", pm.RT_PENDING)]
+    g.ev[23] = [("labeled", pm.RT_PENDING, OLD)]
     out = []
     status = pm.run_pass(g, "retrigger", 0, root, out, retrigger_token="app-token", problems=rload, checks_var="1")
     ok(status == 0 and len(closed(g)) == 1 and g.state[23]["state"] == "open" and g.state[23]["labels"] == [pm.RETRIGGERED]
@@ -557,7 +560,7 @@ with tempfile.TemporaryDirectory() as root:
 
     g = StuckLabel([pr(23, "carol", h(23))], runs, {23: c23}, {"results": []})
     g.state[23]["labels"] = [pm.RT_PENDING]
-    g.ev[23] = [("labeled", pm.RT_PENDING)]
+    g.ev[23] = [("labeled", pm.RT_PENDING, OLD)]
     out = []
     status = pm.run_pass(g, "retrigger", 0, root, out, retrigger_token="app-token", problems=rload, checks_var="1")
     ok(status == 1 and closed(g) == [] and any("could not be removed" in l for l in out),
@@ -625,6 +628,8 @@ with tempfile.TemporaryDirectory() as root:
        "re-trigger: an unclear label write fails the run and stops the pass")
     # the next pass settles it from the events (never closed: pending goes) and re-triggers it
     g.__class__ = FakeGH
+    for n_ in g.ev:   # (the next run, ten minutes later: the history is complete)
+        g.ev[n_] = [(e[0], e[1], e[2] - pm.SETTLE_AGE - 60) for e in g.ev[n_]]
     status = pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", problems=rload, checks_var="1")
     ok(status == 0 and g.state[311]["labels"] == [pm.RETRIGGERED] and g.state[312]["labels"] == [pm.RETRIGGERED],
        "re-trigger: the next pass settles the unclear one, then re-triggers both")
@@ -668,7 +673,7 @@ with tempfile.TemporaryDirectory() as root:
         for period in range(3):
             pm.time = types.SimpleNamespace(time=lambda p=period: (1000 + p) * 1800.0, sleep=real_time.sleep, monotonic=real_time.monotonic)
             g = fake(many40, runs={})
-            pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", retrigger_max=0, problems=rload, checks_var="1",
+            pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", retrigger_max=5, problems=rload, checks_var="1",
                         priority=list(range(501, 511)))
             seen |= {r[1] for r in g.reads if r[0] == "runs"}
     finally:
@@ -724,6 +729,90 @@ with tempfile.TemporaryDirectory() as root:
        "priority: a refused close (rate limit) stops the re-triggers of the pass, nothing left closed")
     ok(g.state[105]["state"] == "open" and not {pm.RT_PENDING, pm.RETRIGGERED} & set(g.state[105]["labels"]),
        "priority: a refused close takes its labels back, so it is re-triggered later")
+
+    # (r4 P1-1) a recent attempt with only its label in the history: unclear (GitHub's events may lag), never "none"
+    g = fake([c23], prs=[pr(23, "carol", h(23))])
+    g.state[23]["labels"] = [pm.RT_PENDING]
+    g.ev[23] = [("labeled", pm.RT_PENDING, pm.time.time() - 30)]
+    out = []
+    status = pm.run_pass(g, "retrigger", 0, root, out, retrigger_token="app-token", problems=rload, checks_var="1")
+    ok(status == 1 and g.writes == [] and g.state[23]["labels"] == [pm.RT_PENDING] and any("too recent" in l for l in out),
+       "re-trigger: a recent attempt with no close in its events is left for the next run (no drop, no close)")
+    # the history's last pending event is a removal (an earlier attempt), while the label is on: lagging, unclear
+    g = fake([c23], prs=[pr(23, "carol", h(23))])
+    g.state[23]["labels"] = [pm.RT_PENDING]
+    g.ev[23] = [("labeled", pm.RT_PENDING, OLD), ("unlabeled", pm.RT_PENDING, OLD + 5)]
+    status = pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", problems=rload, checks_var="1")
+    ok(status == 1 and g.writes == [], "re-trigger: a history that lags behind the label is unclear: nothing written")
+    # a reopen after the label with no close before it (someone closed it first; our close did nothing): finished
+    g = fake([c23], prs=[pr(23, "carol", h(23))])
+    g.state[23]["labels"] = [pm.RT_PENDING]
+    g.ev[23] = [("closed", None, OLD - 10), ("labeled", pm.RT_PENDING, OLD), ("reopened", None, OLD + 5)]
+    status = pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", problems=rload, checks_var="1")
+    ok(status == 0 and closed(g) == [] and g.state[23]["labels"] == [pm.RETRIGGERED],
+       "re-trigger: a reopen after the label counts, with or without a close after it: finished, never closed again")
+    # physics-retriggered already on (only the removal of pending failed earlier): pending goes, nothing else
+    g = fake([c23], prs=[pr(23, "carol", h(23))])
+    g.state[23]["labels"] = [pm.RETRIGGERED, pm.RT_PENDING]
+    status = pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", problems=rload, checks_var="1")
+    ok(status == 0 and closed(g) == [] and g.state[23]["labels"] == [pm.RETRIGGERED],
+       "re-trigger: physics-retriggered already on: only the pending label goes")
+
+    # (r4 P1-3) a close answered by a 5xx, still open when read: maybe landing later: pending kept, the run fails
+    class Close5xx(FakeGH):
+        def write(self, method, path, data=None, token=None, force=False, once=False):
+            if data == {"state": "closed"}:
+                self.writes.append((method, path, data, token))
+                raise RuntimeError("gh api -X: HTTP 502: Bad Gateway")
+            FakeGH.write(self, method, path, data, token, force, once)
+
+    g = Close5xx([pr(23, "carol", h(23))], runs, {23: c23}, {"results": []})
+    out = []
+    status = pm.run_pass(g, "retrigger", 0, root, out, retrigger_token="app-token", problems=rload, checks_var="1")
+    ok(status == 1 and g.state[23]["labels"] == [pm.RT_PENDING] and any("close unclear" in l for l in out),
+       "re-trigger: a close answered 5xx (still open when read) keeps its pending label and fails the run")
+
+    class Close422(FakeGH):
+        def write(self, method, path, data=None, token=None, force=False, once=False):
+            if data == {"state": "closed"}:
+                self.writes.append((method, path, data, token))
+                raise RuntimeError("gh api -X: HTTP 422: Unprocessable Entity")
+            FakeGH.write(self, method, path, data, token, force, once)
+
+    g = Close422([pr(23, "carol", h(23))], runs, {23: c23}, {"results": []})
+    status = pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", problems=rload, checks_var="1")
+    ok(status == 1 and g.state[23]["labels"] == [] and g.state[23]["state"] == "open",
+       "re-trigger: a close refused with a 4xx: pending goes, but the run fails (not green on every run)")
+
+    # (r4 P1-4) renamed or modified files are never re-triggered (only added files under evidence/physics/)
+    for st_, prev in (("renamed", "tools/foo.py"), ("modified", None)):
+        c28 = contribution(28, "hal", h(28), "print(2)\n", CLAIM_R, REPRO_OUT, conclusion="skipped")
+        c28["changed"] = [dict(f, status=st_, previous_filename=prev) for f in c28["changed"]]
+        g = fake([c28])
+        pm.run_pass(g, "apply", 10, root, [], retrigger_token="app-token", problems=rload, checks_var="1")
+        ok(closed(g) == [], f"re-trigger: not for a pull request whose evidence file is {st_}")
+    # a base other than main: never closed
+    g = fake([c23], prs=[pr(23, "carol", h(23))], runs=runs)
+    g.state[23]["base"] = "dev"
+    pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", problems=rload, checks_var="1")
+    ok(closed(g) == [], "re-trigger: not for a pull request into another branch")
+
+    # (r4 P1-2) the job's time: no call and no wait starts once it is up
+    real = pm.GitHub("o/r", "t")
+    real.stop_at = pm.time.time() + 2
+    try:
+        real._gh(["repos/o/r"], "t")
+        ok(False, "time: a call after the job's time raises OutOfTime")
+    except pm.OutOfTime:
+        ok(True, "time: a call after the job's time raises OutOfTime")
+    real.stop_at = pm.time.time() + 100
+    ok(real._room(90) <= 100 and real._room(30) == 30, "time: a call's timeout is cut to the time left")
+    try:
+        real._sleep(120)
+        ok(False, "time: no wait past the job's time")
+    except pm.OutOfTime:
+        ok(True, "time: no wait past the job's time")
+    ok(issubclass(pm.OutOfTime, pm.Budget), "time: running out stops every pass like the call budget")
 
     # filing order of decisions (who filed first) is the same with or without the list, even when it names a later copy
     mix = [c21, c22, c23, c24] + sk[:3]
