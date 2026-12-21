@@ -351,6 +351,28 @@ extra2.write_text(json.dumps({"rows": [[secondary]]}))
 lint(f"statements/{secondary}.lean", GOOD_ST.replace(SNS, "OMA.S_" + SAN(secondary)),
      True, name="statement from the secondary catalog")
 
+# Physics problems with the Lean contract wait for a statement like extra problems; other physics contracts do not.
+phys = Path(tmp, "content/physics/problems")
+phys.mkdir(parents=True)
+(phys / "toy-physics-lean-problem.json").write_text(json.dumps({"id": "toy-physics-lean-problem", "verify": "lean"}))
+(phys / "toy-physics-certified-problem.json").write_text(json.dumps({"id": "toy-physics-certified-problem", "verify": "certified"}))
+(phys / "toy-physics-broken.json").write_text("{not json")
+for pid_, want in (("toy-physics-lean-problem", True), ("toy-physics-certified-problem", False)):
+    lint(f"statements/{pid_}.lean", GOOD_ST.replace(SNS, "OMA.S_" + SAN(pid_)), want, None if want else "not a problem waiting for a statement",
+         name=f"physics statement ({'lean' if want else 'certified'} contract)")
+lint("proofs/toy-physics-lean-problem.lean", "import Mathlib\n\ntheorem OMA.solution : True := trivial\n", False, "has no Lean statement yet",
+     name="physics proof before its statement")
+# on main: no physics Lean id collides with a catalogue problem or a data/extra.json problem
+_main_phys = Path(ROOT, "content/physics/problems")
+if _main_phys.is_dir():
+    _ids = {json.load(open(f, encoding="utf-8")).get("id") for f in _main_phys.glob("*.json")}
+    _cat = {p["id"] for p in CAT["problems"]}
+    _ex = Path(ROOT, "data/extra.json")
+    _extra = {p["id"] for p in json.load(open(_ex, encoding="utf-8"))["problems"]} if _ex.exists() else set()
+    _clash = sorted(_ids & (_cat | _extra))
+    print(("PASS" if not _clash else "FAIL"), "physics ids do not collide with mathematics ids", _clash or "")
+    failures += bool(_clash)
+
 # ---- --merged / --code: what a check compiles beside the submission on a contributor's machine ------------------------
 def lint_mode(args, expect_ok, must_mention=None, name="", checked=None):
     global failures
