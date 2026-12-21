@@ -2725,7 +2725,7 @@ if want 103e; then
   echo p > "$r/proofs/s2.lean"; git -C "$r" add -A; git -C "$r" -c user.name=t -c user.email=t@t commit -qm c; c2=$(git -C "$r" rev-parse HEAD)
   pblob=$(git -C "$r" rev-parse "$c2:proofs/s2.lean")
   eval "$(sed -n '/^plan() {/,/^}/p; /^accept_admit() {/,/^}/p; /^accept_pre_state() {/,/^}/p; /^recheck_report() {/,/^}/p; /^recheck_post() {/,/^}/p; /^recheck_outbox_file() {/,/^}/p; /^recheck_outbox_add() {/,/^}/p; /^recheck_outbox_pending() {/,/^}/p; /^recheck_outbox_send() {/,/^}/p; /^index_of() {/p; /^on_tree() {/p' "$here/tools/site_batch.sh")"
-  eval "$(sed -n '/^prerequisite_of() {/,/^}/p' "$here/tools/batch_lib.sh")"
+  eval "$(sed -n '/^prerequisite_of() {/,/^}/p; /^catalogue_files() {/,/^}/p; /^root_of() {/p; /^catalogue_changed() {/,/^}/p' "$here/tools/batch_lib.sh")"
   for f in plan accept_admit accept_pre_state recheck_report recheck_post recheck_outbox_file recheck_outbox_add recheck_outbox_pending recheck_outbox_send index_of on_tree prerequisite_of; do
     declare -F "$f" > /dev/null || { echo "$f not found"; exit 1; }
   done

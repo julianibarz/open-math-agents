@@ -1459,7 +1459,7 @@ group_rebase() {
   ch=$(git -C "$WS" diff --name-only --no-renames "$from" "$to" 2>/dev/null) || return 1
   watch=$'content/open_review.json\ncontent/community_review.json'
   while read -r p; do
-    [[ -n $p ]] || continue; watch+=$'\n'"$p"
+    [[ -n $p ]] || continue; watch+=$'\n'"$p"$'\n'"$(catalogue_files "$p")"
     while pre=$(prerequisite_of "$p"); do watch+=$'\n'"$pre"; p=$pre; done
   done < "$chainf"
   if [[ -n $ch ]]; then
@@ -1557,12 +1557,16 @@ group_took_late() {
   done
   return 1
 }
-catalogue_changed() {  # $1 a statement or proof path, $2 the paths changed on main (one per line): 0 when its problem's
-  # catalogue file is among them (content/proposals/<id>.json, content/physics/problems/<id>.json: the lint's extra
-  # problems, tools/lint.py), so the lint that accepted it may not accept it now
+catalogue_files() {  # $1 a statement, reduction or proof path: its root problem's catalogue files (content/proposals/<id>.json,
+  # content/physics/problems/<id>.json: the lint's extra problems, tools/lint.py), one per line; a reduction or a step
+  # (<id>.R1, <id>.R1.H2, nested) maps to its root problem, as the lint reads it
   local id
-  id=$(basename "$1" .lean)
-  grep -qxF -e "content/proposals/$id.json" -e "content/physics/problems/$id.json" <<< "$2"
+  id=$(root_of "$(basename "$1" .lean)")
+  printf 'content/proposals/%s.json\ncontent/physics/problems/%s.json\n' "$id" "$id"
+}
+catalogue_changed() {  # $1 a statement, reduction or proof path, $2 the paths changed on main (one per line): 0 when its
+  # root problem's catalogue file is among them, so the lint that accepted it may not accept it now
+  grep -qxF -f <(catalogue_files "$1") <<< "$2"
 }
 prerequisite_of() {  # the statement or reduction a submission is checked against (none for a statement)
   local p=$1 id target
