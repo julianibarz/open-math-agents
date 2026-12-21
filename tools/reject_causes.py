@@ -37,7 +37,7 @@ the index's current load_gen, only while the index is fresh: otherwise "unknown"
 top statement shows as many failing steps, each failed by few accounts.
 
 Cost on D1 (once a day, SELECT statements only): the window's rejections and landings by the partial indexes
-sub_queue_rejected_at / sub_queue_landed_at (lib/submitstore.ts SCHEMA; a read fails until the site has them), the
+sub_queue_rejected_at / sub_queue_landed_at (migrations/submissions/0021; a read fails until they are applied), the
 window's real failures joined to sub_receipts by primary key, then for the few paths either list could show only: their
 receipts (sub_receipts_path) and main_files rows. Nothing reads all history except per candidate path.
 Reads D1 (oma-submissions) through tools/status_snapshot.py d1_query (CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID,
@@ -85,9 +85,9 @@ CAUSE_CASE = """CASE
     OR rr LIKE 'lint (trusted re-check):%' OR rr LIKE 'lint:%' OR rr LIKE 'replacement proof for %' THEN 'real_failure'
   ELSE 'other' END"""
 
-# The window's rows only, by the partial indexes sub_queue_rejected_at / sub_queue_landed_at (lib/submitstore.ts SCHEMA),
-# named with INDEXED BY: without statistics SQLite prefers sub_queue_state (state=?), which reads every rejection ever.
-# The conditions are written exactly as the indexes state them. Until the site has created them, the read fails (exit 2).
+# The window's rows only, by the partial indexes sub_queue_rejected_at / sub_queue_landed_at (migrations/submissions/0021_sub_queue_report_at.sql,
+# applied by the owner), named with INDEXED BY: without statistics SQLite prefers sub_queue_state (state=?), which reads every rejection ever.
+# The conditions are written exactly as the indexes state them. Until they are applied, the read fails (exit 2).
 REJECTED_SINCE = (f"SELECT q.seq AS seq, q.updated_at AS at, {RR} AS rr FROM sub_queue q INDEXED BY sub_queue_rejected_at"
                   " WHERE q.state = 'rejected' AND q.updated_at >= ?1")
 DAILY_SQL = f"""SELECT day, cause, CASE WHEN cause = 'other' THEN substr(COALESCE(rr, ''), 1, 40) ELSE '' END AS prefix, count(*) AS n
@@ -106,9 +106,10 @@ PATHS_SQL = f"""SELECT path, group_concat(DISTINCT h) AS handles, count(*) AS re
 FROM ({FAILS}) GROUP BY path HAVING count(DISTINCT h) >= ?2 ORDER BY count(DISTINCT h) DESC, count(*) DESC LIMIT {PATH_ROWS_MAX}"""
 # problem list: every (path, account) of the window
 FAIL_ROWS_SQL = f"""SELECT path, h, count(*) AS rejects FROM ({FAILS}) GROUP BY path, h ORDER BY path LIMIT {FAIL_ROWS_MAX}"""
-# of these paths, those any receipt ever landed or was accepted for (all history, by sub_receipts_path)
-EVER_OK_SQL = """SELECT DISTINCT r.path AS path FROM sub_receipts r JOIN sub_queue q ON q.seq = r.seq
-WHERE r.path IN (SELECT value FROM json_each(?1)) AND q.state IN ('landed', 'accepted')"""
+# of these paths, those any receipt ever landed or was accepted for (all history): path first from json_each, each path's
+# receipts by sub_receipts_path until the first success (EXISTS), never a scan of past successes
+EVER_OK_SQL = """SELECT p.value AS path FROM json_each(?1) p WHERE EXISTS (SELECT 1 FROM sub_receipts r INDEXED BY sub_receipts_path
+  CROSS JOIN sub_queue q ON q.seq = r.seq WHERE r.path = p.value AND q.state IN ('landed', 'accepted'))"""
 # the index's record and the files of these paths it holds, in ONE statement (one snapshot: a reload between two reads
 # cannot make a file look absent)
 MAIN_SQL = """SELECT s.commit_sha AS commit_sha, s.observed_at AS observed_at, s.load_gen AS load_gen, s.pending AS pending,

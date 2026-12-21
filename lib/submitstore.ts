@@ -99,10 +99,6 @@ export const SCHEMA = [
   `CREATE INDEX IF NOT EXISTS sub_queue_waiting_reason ON sub_queue (reason, seq) WHERE state IN ('queued', 'claimed')`,
   // the filing-order deferrals a claim may hold, by when they are due (holdBlocked: reads only those due, never a scan)
   `CREATE INDEX IF NOT EXISTS sub_queue_hold ON sub_queue (retry_at, seq) WHERE state = 'queued' AND ${HOLD_RANGES}`,
-  // the daily report of decisions by cause (tools/reject_causes.py): the rejections and the landings of its last days,
-  // read by these ranges instead of every receipt (partial: rows still queued or claimed, the busy ones, never touch them)
-  `CREATE INDEX IF NOT EXISTS sub_queue_rejected_at ON sub_queue (updated_at) WHERE state = 'rejected'`,
-  `CREATE INDEX IF NOT EXISTS sub_queue_landed_at ON sub_queue (landed_at) WHERE state IN ('landed', 'accepted')`,
   // A file whose push to main failed keeps its place only so long (report, keep): n refusals with this file alone, since
   // the first of the current run of such deferrals (a gap of KEEP_GAP_HOURS starts a new run), last_at the latest, kept
   // every keep (counted, by time, "lone" or "mark") in that run; lone_since the first of the current unbroken run of

@@ -28,6 +28,7 @@ SCHEMA = [
     "CREATE TABLE sub_receipts (seq INTEGER PRIMARY KEY, received_at TEXT NOT NULL, handle TEXT NOT NULL, path TEXT NOT NULL)",
     "CREATE TABLE sub_queue (seq INTEGER PRIMARY KEY, state TEXT NOT NULL, reason TEXT, landed_at TEXT, updated_at TEXT NOT NULL)",
     "CREATE INDEX sub_queue_state ON sub_queue (state, seq)",   # the site's: the planner must not prefer it
+    "CREATE INDEX sub_receipts_path ON sub_receipts (path, seq)",
     "CREATE TABLE main_files (path TEXT PRIMARY KEY, blob TEXT NOT NULL, norm_len INTEGER, added_at TEXT, load_gen INTEGER) WITHOUT ROWID",
     "CREATE TABLE main_sync (k INTEGER PRIMARY KEY, commit_sha TEXT NOT NULL, synced_at TEXT NOT NULL, observed_at TEXT, obs_commit TEXT,"
     " gen INTEGER NOT NULL DEFAULT 0, load_gen INTEGER NOT NULL DEFAULT 0, pending TEXT, pending_at TEXT, sync_id TEXT, seq INTEGER NOT NULL DEFAULT 0)",
@@ -115,9 +116,9 @@ for k in range(6):
         ROWS.append((100 + 2 * k + j, f"c{k}{j}", f"proofs/Cluster.R1.H{k + 1}.lean", "rejected", "does not compile", None, D2))
 
 
-# the report's partial indexes, as the site creates them (lib/submitstore.ts SCHEMA)
-SITE = open(os.path.join(os.path.dirname(HERE), "lib", "submitstore.ts")).read()
-INDEXES = re.findall(r"`(CREATE INDEX IF NOT EXISTS sub_queue_(?:rejected|landed)_at [^`]*)`", SITE)
+# the report's partial indexes, as the owner applies them (migrations/submissions/0021_sub_queue_report_at.sql)
+MIG = open(os.path.join(os.path.dirname(HERE), "migrations", "submissions", "0021_sub_queue_report_at.sql")).read()
+INDEXES = re.findall(r"^(CREATE INDEX IF NOT EXISTS sub_queue_(?:rejected|landed)_at [^;]*);", MIG, re.M)
 
 
 def build(path, observed="2026-12-20T11:50:00.000Z", rows=None, files=()):
@@ -189,6 +190,9 @@ with tempfile.TemporaryDirectory() as td:
         ok("sub_queue_rejected_at" in plan and "SCAN q" not in plan, f"{name} plan: {plan}")
         if name == "daily":
             ok("sub_queue_landed_at" in plan, f"daily plan (landings): {plan}")
+    plan = " | ".join(r[3] for r in db.execute("EXPLAIN QUERY PLAN " + rc.EVER_OK_SQL, ["[]"]))
+    ok(plan.startswith("SCAN p") and "sub_receipts_path (path=?)" in plan and "SCAN q" not in plan and "SCAN r" not in plan,
+       f"ever-ok plan (path first): {plan}")
     db.close()
 
     # thresholds

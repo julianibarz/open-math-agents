@@ -1,7 +1,7 @@
 name: reject-causes
 # Daily count of the site queue's decisions by cause (duplicate / bad statement / ordering / real failure / timeout /
 # infra / other) and the repeated-failure candidates for review (flag only), tools/reject_causes.py. Needs the site's
-# indexes sub_queue_rejected_at / sub_queue_landed_at (lib/submitstore.ts SCHEMA): the job fails until they exist. READ ONLY: SELECT statements on D1 oma-submissions
+# indexes sub_queue_rejected_at / sub_queue_landed_at (migrations/submissions/0021, applied by the owner): the job fails until they exist. READ ONLY: SELECT statements on D1 oma-submissions
 # through the D1 HTTP API, nothing written anywhere but this job's summary and artifact. Secret: CLOUDFLARE_API_TOKEN
 # (as credit-check.yml; it can write D1: a read-only D1 token in its place would be safer, and the script only ever
 # sends one SELECT statement per call, tools/reject_causes.py _select_only).
