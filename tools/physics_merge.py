@@ -448,6 +448,25 @@ def parse_hold(comments):
     return got
 
 
+def legacy_hold(comments):
+    """The LAST hold comment this workflow's bot wrote before hold comments carried a marker (tools/physics_merge.py
+    before the per-head marker: "**Physics check: held**" and no marker), as {id, body}, or None. A pull request held
+    then has the label and that comment but no marker: a pass gives it its marker by editing that comment (an edit sends
+    no notification e-mail) instead of posting the same comment again."""
+    got = None
+    for c in comments or ():
+        login = ((c or {}).get("author") or {}).get("login") or ((c or {}).get("user") or {}).get("login") or ""
+        body = (c or {}).get("body") or ""
+        cid = (c or {}).get("databaseId") or (c or {}).get("id")
+        if login not in (BOT, BOT.replace("[bot]", "")):
+            continue
+        if HOLD_MARK in body:
+            got = None  # a later marked hold comment supersedes an older unmarked one
+        elif body.startswith("**Physics check: held**") and isinstance(cid, int) and cid > 0:
+            got = {"id": cid, "body": body}
+    return got
+
+
 def same_record(x, r):
     return x.get("pr") == r.get("pr") and x.get("problem") == r.get("problem")
 
@@ -563,7 +582,7 @@ class GitHub:
           nodes{... on PullRequest{number title state isDraft baseRefName headRefOid headRefName headRepository{nameWithOwner}
           createdAt author{login}
           labels(first:20){nodes{name}}
-          comments(last:10){nodes{author{login} body}}}}}}"""
+          comments(last:10){nodes{databaseId author{login} body}}}}}}"""
         out, since, pages = {}, None, 0
         while pages < max_pages:
             cur, got, last = None, 0, None
@@ -581,7 +600,8 @@ class GitHub:
                                         "base": x["baseRefName"], "head": x["headRefOid"], "created": x["createdAt"],
                                         "head_repo": (x.get("headRepository") or {}).get("nameWithOwner"), "head_ref": x.get("headRefName"), "author": (x.get("author") or {}).get("login", ""),
                                         "labels": [l["name"] for l in x["labels"]["nodes"]],
-                                        "hold": parse_hold((x.get("comments") or {}).get("nodes"))}
+                                        "hold": parse_hold((x.get("comments") or {}).get("nodes")),
+                                        "hold_legacy": legacy_hold((x.get("comments") or {}).get("nodes"))}
                 if not r["pageInfo"]["hasNextPage"]:
                     break
                 cur = r["pageInfo"]["endCursor"]
@@ -1205,8 +1225,16 @@ def run_pass(gh, mode, limit, root, out, retrigger_token=None, retrigger_max=20,
             elif mode == "apply" and action == "hold" and (HOLD not in p["labels"] or (
                     c.get("checked") and ((p.get("hold") or {}).get("head"), (p.get("hold") or {}).get("problem")) != (p["head"], pid))):
                 # one comment per held head commit (a new push is re-checked and re-commented); the marker lets later
-                # passes skip it at this head and keep its program key for copies
-                gh.write("POST", f"repos/{gh.repo}/issues/{n}/comments", {"body": f"**Physics check: held** ({why}). It is not merged automatically; a maintainer or a reviewer agent decides. Push a fix to re-run the checks.\n\n{hold_marker(p['head'], c.get('key'), c.get('t'), pid)}"})
+                # passes skip it at this head and keep its program key for copies. A pull request held before markers
+                # existed (label, unmarked hold comment, no marker) gets the marker by an EDIT of that comment: same
+                # decision, nothing new for the contributor, and an edit sends no notification e-mail
+                mark = hold_marker(p["head"], c.get("key"), c.get("t"), pid)
+                old = p.get("hold_legacy")
+                if HOLD in p["labels"] and not p.get("hold") and old:
+                    say(f"#{n} {pid}: hold marker added to the earlier hold comment {old['id']} (edit, no new comment)")
+                    gh.write("PATCH", f"repos/{gh.repo}/issues/comments/{old['id']}", {"body": f"{old['body'].rstrip()}\n\n{mark}"})
+                else:
+                    gh.write("POST", f"repos/{gh.repo}/issues/{n}/comments", {"body": f"**Physics check: held** ({why}). It is not merged automatically; a maintainer or a reviewer agent decides. Push a fix to re-run the checks.\n\n{mark}"})
                 if HOLD not in p["labels"]:
                     gh.write("POST", f"repos/{gh.repo}/issues/{n}/labels", {"labels": [HOLD]})
                 time.sleep(2)
