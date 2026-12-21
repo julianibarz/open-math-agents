@@ -256,8 +256,29 @@ test("live: a creditable accept becomes 'accepted' (final, credit owed, mirror p
   assert.equal((await t.store.firstReceipts([{ sha256: sha(60), path: "proofs/a.lean" }], { handle: "bob", live: true })).get(`${sha(60)} proofs/a.lean`)?.landed, true);
   t.db.prepare("INSERT INTO sub_submissions VALUES ('sub1', 'alice', ?, 'ag', 'mo', '', '', 'k', 3, 3, 'live', '[]')").run(ISO(-86_400_000));
   assert.deepEqual(await t.store.owed(new Date(NOW.getTime() + 2000), 10), [], "the switch off: today's owed (landed only)");
+  // (not final until main, observed after the acceptance, still has the env_commit's catalogue: ACCEPT_CATALOGUE_CONFIRMED)
+  const CAT = "content/proposals=" + "1".repeat(40) + ";content/physics/problems=-";
+  assert.deepEqual(await t.store.owed(new Date(NOW.getTime() + 2000), 10, true), [], "no catalogue recorded: not offered");
+  t.db.prepare("INSERT INTO main_sync_hist (commit_sha, first_at, last_at, catalogue) VALUES (?, ?, ?, ?)").run(ENV, ISO(-60_000), ISO(-60_000), CAT);
+  assert.deepEqual(await t.store.owed(new Date(NOW.getTime() + 2000), 10, true), [], "main observed before the acceptance: not offered");
+  assert.equal((await t.store.acceptedReceipt(60)).catalogueConfirmed, false);
+  t.db.prepare("UPDATE main_sync SET observed_at = ?").run(new Date(NOW.getTime() + 60_000).toISOString());
+  assert.deepEqual(await t.store.owed(new Date(NOW.getTime() + 2000), 10, true), [], "observed within the clock margin: not yet");
+  // main moved since (observed after the acceptance) with another catalogue: never offered
+  const M2 = "d".repeat(40);
+  t.db.prepare("INSERT INTO main_sync_hist (commit_sha, first_at, last_at, catalogue) VALUES (?, ?, ?, ?)").run(M2, ISO(1000), ISO(1000), "content/proposals=" + "2".repeat(40) + ";content/physics/problems=-");
+  t.db.prepare("UPDATE main_sync SET commit_sha = ?, obs_commit = ?, observed_at = ?").run(M2, M2, new Date(NOW.getTime() + 600_000).toISOString());
+  assert.deepEqual(await t.store.owed(new Date(NOW.getTime() + 2000), 10, true), [], "a catalogue change on main: never offered");
+  assert.deepEqual(acceptedCreditGate("accepted", true, await t.store.acceptedReceipt(60), ENV), { ok: false, error: "catalogue_unconfirmed" });
+  // a sync in progress, or an observed commit not yet published: not confirmed either
+  t.db.prepare("UPDATE main_sync_hist SET catalogue = ? WHERE commit_sha = ?").run(CAT, M2);
+  t.db.prepare("UPDATE main_sync SET pending = 'x'").run();
+  assert.deepEqual(await t.store.owed(new Date(NOW.getTime() + 2000), 10, true), [], "a sync in progress");
+  t.db.prepare("UPDATE main_sync SET pending = NULL, obs_commit = ?").run("c".repeat(40));
+  assert.deepEqual(await t.store.owed(new Date(NOW.getTime() + 2000), 10, true), [], "an observed commit the index does not hold");
+  t.db.prepare("UPDATE main_sync SET obs_commit = ?").run(M2);
   const owed = await t.store.owed(new Date(NOW.getTime() + 2000), 10, true);
-  assert.deepEqual(owed.map((x) => [x.seq, x.state, x.landedSha]), [[60, "accepted", ENV]]);
+  assert.deepEqual(owed.map((x) => [x.seq, x.state, x.landedSha]), [[60, "accepted", ENV]], "same catalogue on main observed after: offered");
   assert.equal(await t.store.credit([{ seq: 60, credit: "ok" }], NOW), 1);
   assert.equal(t.db.prepare("SELECT credit FROM sub_queue WHERE seq = 60").get().credit, "ok");
   const acc = await t.store.acceptedReceipt(60);
@@ -303,8 +324,9 @@ test("live: never a test key, unknown prerequisites, an unsigned, unheld or expi
   assert.equal(t.db.prepare("SELECT COUNT(*) AS n FROM sub_accept WHERE mirror_state IS NOT NULL").get().n, 0);
 });
 
-test("the verdict gate: only state accepted, the switch on, a creditable row and its env_commit", () => {
-  const acc = { envCommit: ENV, creditable: true };
+test("the verdict gate: only state accepted, the switch on, a creditable row, its catalogue confirmed and its env_commit", () => {
+  const acc = { envCommit: ENV, creditable: true, catalogueConfirmed: true };
+  assert.deepEqual(acceptedCreditGate("accepted", true, { ...acc, catalogueConfirmed: false }, ENV), { ok: false, error: "catalogue_unconfirmed" });
   assert.deepEqual(acceptedCreditGate("accepted", true, acc, ENV), { ok: true });
   assert.deepEqual(acceptedCreditGate("accepted", false, acc, ENV), { ok: false, error: "not_landed" }, "switch off: as today");
   assert.deepEqual(acceptedCreditGate("landed", true, acc, ENV), { ok: false, error: "not_landed" });

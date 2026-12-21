@@ -647,13 +647,16 @@ export async function acceptShadow(db: D1Like, claim: string, files: AcceptFile[
 /**
  * /api/verdict's rule for a receipt (lib/submitcore.ts CreditReceipt) in state 'accepted' (credited at the checking
  * server's acceptance): only while OMA_ACCEPT_CREDIT is on, only with its sub_accept row creditable (would_credit, a
- * verified production receipt) and the commit sent being the receipt's env_commit (the sweep sends it as owed() gives it,
+ * verified production receipt), its catalogue confirmed on main observed after the acceptance, and the commit sent being the receipt's env_commit (the sweep sends it as owed() gives it,
  * in a landing's mergeSha's place). Anything else answers as before: a receipt not landed is refused.
  */
-export function acceptedCreditGate(state: string, creditOn: boolean, acc: { envCommit: string | null; creditable: boolean } | null, mergeSha: string):
+export function acceptedCreditGate(state: string, creditOn: boolean, acc: { envCommit: string | null; creditable: boolean; catalogueConfirmed: boolean } | null, mergeSha: string):
   { ok: true } | { ok: false; error: string } {
   if (state !== "accepted" || !creditOn) return { ok: false, error: "not_landed" };
   if (!acc || !acc.creditable) return { ok: false, error: "not_creditable" };
+  // (not final until main, observed after the acceptance, still has the env_commit's catalogue: lib/submitstore.ts
+  // ACCEPT_CATALOGUE_CONFIRMED; the sweep's owed() does not offer it before, this refuses a caller that sends it anyway)
+  if (acc.catalogueConfirmed !== true) return { ok: false, error: "catalogue_unconfirmed" };
   if (!acc.envCommit || acc.envCommit !== mergeSha) return { ok: false, error: "not_landed" };
   return { ok: true };
 }

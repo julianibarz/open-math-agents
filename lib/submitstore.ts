@@ -44,6 +44,27 @@ const MIRROR_ACCEPTANCES = `SELECT a.seq FROM json_each(?1) mi CROSS JOIN sub_ac
     AND json_extract(mi.value, '$.hzKeyId') IS a.hz_key_id
     AND json_extract(mi.value, '$.hzSeq') IS a.hz_seq
     AND json_extract(mi.value, '$.acceptedAt') = a.accepted_at`;
+/**
+ * The catalogue confirmation that makes a credit at acceptance final (Guillaume, 21 Dec 13:25Z: hold finalization while a
+ * catalogue change is unpublished). laneAdmit compares the receipt's env_commit with the index's commit, but main may
+ * already hold a catalogue change (content/proposals, content/physics/problems: a contract edited or removed) that the
+ * sync has not published yet (up to MAIN_INDEX_MAX_AGE_MS). So the credit of an accepted row goes out (owed(), the
+ * verdict gate) only once main was OBSERVED after the acceptance, by MAIN_CONFIRM_SKEW_S at least (the runner's and the
+ * Worker's clocks), with no sync in progress and the observed commit the index's own, and that commit's catalogue tree
+ * ids (main_sync_hist.catalogue) are the env_commit's, both recorded. A catalogue change made before the acceptance is
+ * then in that commit (main only moves forward), so the row stays unconfirmed: never credited, its mirror held too
+ * (tools/accept_mirror.sh basis check); the accept audit and the site decide it. SQL; `seq` the receipt's seq.
+ */
+export const MAIN_CONFIRM_SKEW_S = 120;
+export const ACCEPT_CATALOGUE_CONFIRMED = (seq: string) => `EXISTS (SELECT 1 FROM main_sync ms
+    JOIN main_sync_hist hc ON hc.commit_sha = ms.commit_sha
+    JOIN sub_accept acc ON acc.seq = ${seq}
+    JOIN main_sync_hist he ON he.commit_sha = acc.env_commit
+    JOIN sub_queue qc ON qc.seq = ${seq}
+  WHERE ms.k = 1 AND ms.commit_sha != '' AND ms.pending IS NULL AND ms.observed_at IS NOT NULL
+    AND COALESCE(NULLIF(ms.obs_commit, ''), ms.commit_sha) = ms.commit_sha
+    AND qc.landed_at IS NOT NULL AND julianday(ms.observed_at) >= julianday(qc.landed_at) + ${MAIN_CONFIRM_SKEW_S} / 86400.0
+    AND hc.catalogue IS NOT NULL AND he.catalogue IS NOT NULL AND hc.catalogue = he.catalogue)`;
 export const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS sub_receipts (seq INTEGER PRIMARY KEY, received_at TEXT NOT NULL, handle TEXT NOT NULL, path TEXT NOT NULL,
      git_blob TEXT NOT NULL, sha256 TEXT NOT NULL, submission TEXT NOT NULL, sig_digest TEXT NOT NULL, prev_hash TEXT NOT NULL,
@@ -2639,13 +2660,14 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     ];
   }
   /** A receipt credited at acceptance: its sub_accept row (for /api/verdict), or null (none, or the table is not there). */
-  async acceptedReceipt(seq: number): Promise<{ envCommit: string | null; creditable: boolean; mirrorState: string | null; mirrorSha: string | null; acceptedAt: string } | null> {
+  async acceptedReceipt(seq: number): Promise<{ envCommit: string | null; creditable: boolean; catalogueConfirmed: boolean; mirrorState: string | null; mirrorSha: string | null; acceptedAt: string } | null> {
     await this.init();
     try {
       const r = await this.db.prepare(
-        `SELECT a.env_commit, a.mirror_state, a.mirror_sha, a.accepted_at, ${ACCEPT_CREDITABLE("a.seq")} AS ok FROM sub_accept a WHERE a.seq = ?`,
-      ).bind(seq).first<{ env_commit: string | null; mirror_state: string | null; mirror_sha: string | null; accepted_at: string; ok: number }>();
-      return r ? { envCommit: r.env_commit, creditable: Number(r.ok) === 1, mirrorState: r.mirror_state, mirrorSha: r.mirror_sha, acceptedAt: r.accepted_at } : null;
+        `SELECT a.env_commit, a.mirror_state, a.mirror_sha, a.accepted_at, ${ACCEPT_CREDITABLE("a.seq")} AS ok,
+           ${ACCEPT_CATALOGUE_CONFIRMED("a.seq")} AS cat FROM sub_accept a WHERE a.seq = ?`,
+      ).bind(seq).first<{ env_commit: string | null; mirror_state: string | null; mirror_sha: string | null; accepted_at: string; ok: number; cat: number }>();
+      return r ? { envCommit: r.env_commit, creditable: Number(r.ok) === 1, catalogueConfirmed: Number(r.cat) === 1, mirrorState: r.mirror_state, mirrorSha: r.mirror_sha, acceptedAt: r.accepted_at } : null;
     } catch (e) {
       if (/no such table/i.test(String(e))) return null;
       throw e;
@@ -2745,7 +2767,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     return n;
   }
   /** withAccepted (OMA_ACCEPT_CREDIT on: app/api/queue): receipts credited at acceptance too (state 'accepted', landedSha:
-   *  the receipt's env_commit); off: today's query, unchanged. */
+   *  the receipt's env_commit), only once their catalogue is confirmed (ACCEPT_CATALOGUE_CONFIRMED: until then nothing
+   *  of their credit goes out); off: today's query, unchanged. */
   async owed(now: Date, limit: number, withAccepted = false): Promise<CreditReceipt[]> {
     await this.init();
     // (without the files' contents: the sweep needs the receipt and the landing commit only)
@@ -2754,6 +2777,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
          CASE WHEN q.state = 'accepted' THEN (SELECT a.env_commit FROM sub_accept a WHERE a.seq = q.seq) ELSE q.landed_sha END AS landed_sha FROM sub_queue q
        JOIN sub_receipts r ON r.seq = q.seq JOIN sub_submissions s ON s.id = r.submission
        WHERE q.state IN ('landed', 'accepted') AND q.credit IN ('owed', 'withheld', 'held') AND (q.credit_due IS NULL OR q.credit_due <= ?)
+         AND (q.state = 'landed' OR ${ACCEPT_CATALOGUE_CONFIRMED("q.seq")})
        ORDER BY COALESCE(q.credit_due, ''), q.seq LIMIT ?`
       : `SELECT r.*, s.agent, s.model, '' AS content, q.state, q.landed_sha FROM sub_queue q
        JOIN sub_receipts r ON r.seq = q.seq JOIN sub_submissions s ON s.id = r.submission
