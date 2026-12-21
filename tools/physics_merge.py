@@ -107,6 +107,7 @@ SEARCH_CAP = 1000    # GitHub search returns at most 1,000 results per query
 LOOKUPS = 20         # head lookups (runs older than runs_by_head's window) per pass
 READ_COST = 15       # about what reading one passing pull request costs (compare, commit, trees, blobs, artifact)
 BOT = "github-actions[bot]"
+MERGER_BOT = "lefttosolve-merger[bot]"  # the App that closes and reopens, distinct from the label writer
 RATE_RE = re.compile(r"HTTP 429|secondary rate limit|rate limit exceeded|abuse detection|RATE_LIMITED", re.I)
 RETRIGGER_SECONDS = 13 * 60  # the job's start + this + JOB_MARGIN = its timeout (20 minutes); no re-trigger starts
                              # with less than TX_SECONDS left before then
@@ -529,9 +530,10 @@ class GitHub:
                         timeout=30 if once else 90)
 
     def pr_state(self, n, force=False, once=False):
-        """The pull request as it is now: {state, merged, draft, head, labels}."""
+        """The pull request as it is now: {state, closed_at (epoch), merged, draft, head, base, labels}."""
         r = self._gh([f"repos/{self.repo}/pulls/{n}"], self.rt, force=force, once=once, timeout=30)
-        return {"state": r.get("state"), "merged": bool(r.get("merged")), "draft": bool(r.get("draft")),
+        return {"state": r.get("state"), "closed_at": epoch(r["closed_at"]) if r.get("closed_at") else None,
+                "merged": bool(r.get("merged")), "draft": bool(r.get("draft")),
                 "head": (r.get("head") or {}).get("sha"), "base": (r.get("base") or {}).get("ref"),
                 "labels": [l.get("name") for l in r.get("labels") or []]}
 
@@ -543,7 +545,12 @@ class GitHub:
         for page in range(1, 4):
             r = self._gh([f"repos/{self.repo}/issues/{n}/events?per_page=100&page={page}"], self.rt, force=True, once=True,
                          timeout=30) or []
-            out += [(e.get("event"), (e.get("label") or {}).get("name"), epoch(e.get("created_at"))) for e in r]
+            for e in r:
+                event = e.get("event")
+                # A stale pending label can outlive our reopen and a later deliberate closure.
+                if event == "closed" and (e.get("actor") or {}).get("login") != MERGER_BOT:
+                    event = "other-close"
+                out.append((event, (e.get("label") or {}).get("name"), epoch(e.get("created_at"))))
             if len(r) < 100:
                 return out
         raise RuntimeError(f"#{n}: more than 300 events")
@@ -747,8 +754,8 @@ def read_pr_files(gh, head):
 
 GH_ERR = (RuntimeError, subprocess.TimeoutExpired, RateLimited)
 # A re-trigger is a short transaction (label physics-retrigger-pending, close, reopen, label physics-retriggered, drop
-# pending): every call in it is sent once, with a 30 s timeout. Its worst case is under TX_SECONDS; none starts with
-# less than that left before the job's end (deadline + JOB_MARGIN).
+# pending): each call is sent once, with a 30 s timeout. Start with at least TX_SECONDS left before the job's end
+# (deadline + JOB_MARGIN). GitHub.stop_at also bounds any extra event reads during recovery.
 TX_SECONDS = 420
 JOB_MARGIN = 7 * 60   # the job's timeout (20 min) minus the last time a transaction may start (13 min)
 
@@ -764,13 +771,12 @@ def epoch(t):
 SETTLE_AGE = 600   # seconds: the events of an attempt older than this are taken as complete (GitHub's lag is seconds)
 
 
-def attempt_outcome(events, now=None):
+def attempt_outcome(events, now=None, *, closed_at=None):
     """From the issue events (oldest first; (event, label, created_at)): what the LAST re-trigger attempt (the last
     'labeled physics-retrigger-pending', which must also be the last event of that label: the label is on the pull
     request) did: 'reopened' (a reopen after it, with or without a close before it: someone else may have closed it
-    first), 'closed' (closed, not reopened), 'none' (neither, and the attempt is older than SETTLE_AGE, so the history
-    is complete), or None (unclear: no attempt found, the history lags (its last pending event is a removal), or too
-    recent to tell)."""
+    first), 'closed' (merger close matching closed_at when supplied), 'other-close' (different or unknown actor
+    or stale close), 'none' (neither, and the attempt is older than SETTLE_AGE), or None (unclear)."""
     now = time.time() if now is None else now
     last = None
     for i, e in enumerate(events):
@@ -780,10 +786,10 @@ def attempt_outcome(events, now=None):
         return None
     seen = "none"
     for e in events[last + 1:]:
-        if e[0] == "closed":
-            seen = "closed"
-        elif e[0] == "reopened":
-            seen = "reopened"
+        if e[0] in ("closed", "other-close", "reopened"):
+            seen = e[0]
+            if seen == "closed" and closed_at is not None and (len(e) < 3 or e[2] != closed_at):
+                seen = "other-close"
     if seen == "none":
         at = events[last][2] if len(events[last]) > 2 else None
         if at is None or now - at < SETTLE_AGE:
@@ -818,36 +824,41 @@ def drop_pending(gh, n, say):
         return False
 
 
-def reopen(gh, n, token, say, left):
+def reopen(gh, n, token, say, left, *, state):
     """Reopen #n (closed by a re-trigger). One call per try; after a failure the state is read once (done with its
-    answer lost? merged meanwhile?). Stops while `left()` seconds remain above 60. Returns 'open', 'merged' or None
-    (still closed: its pending label stays and the next pass reopens it)."""
+    answer lost? merged meanwhile?). Returns 'open', 'merged' or None
+    (unsettled: keep the pending label). Only a freshly acknowledged close can skip the initial history check."""
     for attempt in range(3):
+        if state is not None:
+            # Events may still end at an older App close after a later manual close.
+            at = state.get("closed_at")
+            if state.get("state") != "closed" or at is None or attempt_outcome(gh.events(n), closed_at=at) != "closed":
+                say(f"ERROR #{n}: no outstanding merger close confirmed; kept {RT_PENDING} for review")
+                return None
         try:
             gh.write("PATCH", f"repos/{gh.repo}/pulls/{n}", {"state": "open"}, token=token, force=True, once=True)
             return "open"
         except GH_ERR as e:
             say(f"#{n}: REOPEN FAILED (attempt {attempt + 1}): {str(e)[:200]}")
             try:
-                st = gh.pr_state(n, force=True, once=True)
-                if st["merged"]:
+                state = gh.pr_state(n, force=True, once=True)
+                if state["merged"]:
                     return "merged"
-                if st["state"] == "open":
+                if state["state"] == "open":
                     return "open"
             except (GH_ERR + (KeyError, TypeError, AttributeError)):
-                pass
+                break
             if attempt == 2 or left() < 120:
                 break
             gh_sleep(gh, 5 * (attempt + 1))
-    say(f"ERROR #{n} WAS CLOSED AND COULD NOT BE REOPENED (label {RT_PENDING} kept: the next pass reopens it; "
-        "else a maintainer must)")
+    say(f"ERROR #{n} WAS CLOSED AND COULD NOT BE REOPENED (label {RT_PENDING} kept for the next pass to verify)")
     return None
 
 
 def reconcile_retriggers(gh, token, say, left):
     """Settle the re-triggers an earlier pass left unfinished (label physics-retrigger-pending), from GitHub's issue
-    events, never by guessing: merged: pending goes; closed: reopened, then finished; open and reopened after the
-    attempt: finished (physics-retriggered, never again); open and never closed after it: pending goes (it may be
+    events: merged: pending goes; closed by the merger: reopened, then finished; open and reopened after the attempt:
+    finished (physics-retriggered, never again); open and never closed after it: pending goes (it may be
     re-triggered later). False if one is left unsettled (the caller then starts no new close)."""
     good = True
     for n in gh.retrigger_pending():
@@ -862,8 +873,8 @@ def reconcile_retriggers(gh, token, say, left):
                 good = drop_pending(gh, n, say) and good
                 continue
             if st["state"] != "open":
-                say(f"#{n}: left closed by an interrupted re-trigger: reopening")
-                got = reopen(gh, n, token, say, left)
+                say(f"#{n}: checking closure after an interrupted re-trigger")
+                got = reopen(gh, n, token, say, left, state=st)
                 if got == "merged":
                     good = drop_pending(gh, n, say) and good
                 elif got == "open":
@@ -953,6 +964,7 @@ def retrigger_pass(gh, cands, token, budget, priority, root, checks_var, low, sa
             say(f"ERROR #{n}: label {RT_PENDING} unclear ({str(e)[:150]}): no more re-triggers; the next pass settles it")
             failed = True
             break
+        now = None
         try:
             gh.write("PATCH", f"repos/{gh.repo}/pulls/{n}", {"state": "closed"}, token=token, force=True, once=True)
         except GH_ERR as e:
@@ -980,13 +992,17 @@ def retrigger_pass(gh, cands, token, budget, priority, root, checks_var, low, sa
                     "run settles it")
                 failed = True
                 break
-            if now is None:
+            if now is None or now.get("state") != "closed":
                 say(f"ERROR #{n}: close unclear ({str(e)[:200]}): label {RT_PENDING} kept, the next pass settles it")
                 failed = True
                 break
-            say(f"#{n}: the close went through (its answer was lost): reopening")
+            say(f"#{n}: closed, checking who closed it (the answer was lost)")
         gh_sleep(gh, 3)
-        got = reopen(gh, n, token, say, left)
+        try:
+            got = reopen(gh, n, token, say, left, state=now)
+        except (GH_ERR + (KeyError, TypeError, ValueError, AttributeError)) as e:
+            say(f"ERROR #{n}: cannot confirm merger close ({str(e)[:150]}); kept {RT_PENDING}")
+            return True
         if got is None:
             failed = True
             break
