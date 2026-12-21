@@ -7,7 +7,7 @@ the accept lane's "checking server: " ones, the site's LINT_PREREQUISITE ones) l
 for few accounts shows at problem level; a read failure exits 2, never "0".
 Run: python3 -I -B tests/test_reject_causes.py
 """
-import contextlib, io, json, os, sqlite3, subprocess, sys, tempfile
+import contextlib, io, json, os, re, sqlite3, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = os.path.join(os.path.dirname(HERE), "tools", "reject_causes.py")
@@ -27,6 +27,7 @@ def ok(cond, msg):
 SCHEMA = [
     "CREATE TABLE sub_receipts (seq INTEGER PRIMARY KEY, received_at TEXT NOT NULL, handle TEXT NOT NULL, path TEXT NOT NULL)",
     "CREATE TABLE sub_queue (seq INTEGER PRIMARY KEY, state TEXT NOT NULL, reason TEXT, landed_at TEXT, updated_at TEXT NOT NULL)",
+    "CREATE INDEX sub_queue_state ON sub_queue (state, seq)",   # the site's: the planner must not prefer it
     "CREATE TABLE main_files (path TEXT PRIMARY KEY, blob TEXT NOT NULL, norm_len INTEGER, added_at TEXT, load_gen INTEGER) WITHOUT ROWID",
     "CREATE TABLE main_sync (k INTEGER PRIMARY KEY, commit_sha TEXT NOT NULL, synced_at TEXT NOT NULL, observed_at TEXT, obs_commit TEXT,"
     " gen INTEGER NOT NULL DEFAULT 0, load_gen INTEGER NOT NULL DEFAULT 0, pending TEXT, pending_at TEXT, sync_id TEXT, seq INTEGER NOT NULL DEFAULT 0)",
@@ -92,6 +93,21 @@ ROWS = [
     (70, "z", "proofs/queued.lean", "queued", None, None, D2),
     (71, "z2", "proofs/held.lean", "queued", "its statement is flagged in review", None, D2),
     (72, "z3", "proofs/q.lean", "quarantined", "quarantined", None, D2),
+    # deferrals rejected after a week (tools/site_batch.sh block/plan_block), and the queue's own backstops
+    (200, "u1", "proofs/w1.R1.H1.lean", "rejected", "its reductions/w1.R1.lean waits (waited a week)", None, D2),
+    (201, "u2", "proofs/w2.lean", "rejected",
+     "a prerequisite of it on main is not the one the checking server checked it against: checked again (waited a week)", None, D2),
+    (202, "u3", "proofs/w3.R1.H1.lean", "rejected",
+     "its reductions/w3.R1.lean was credited at the checking server's accept and is not on main yet (waited a week)", None, D2),
+    (203, "u4", "proofs/w4.lean", "rejected",
+     "kept since 2026-12-15T10:00:00Z, not landed within 96 hours: rejected, so it holds no place; send it again", None, D2),
+    (204, "u5", "proofs/w5.lean", "rejected", "the push to main failed with this file alone, nothing else landing, since "
+     "2026-12-19T10:00:00Z, over 24 hours: rejected, so it holds no place; send it again", None, D2),
+    (205, "u6", "proofs/w6.lean", "rejected", "the content does not match its receipt", None, D2),
+    # a prerequisite lint text wrapped by the trusted re-check (verdict_one.sh): ordering, and so never a candidate
+    (206, "v1", "proofs/zz.lean", "rejected", "lint (trusted re-check): statements/zz.lean has no Lean statement yet", None, D2),
+    (207, "v2", "proofs/zz.lean", "rejected", "lint (trusted re-check): statements/zz.lean has no Lean statement yet", None, D2),
+    (208, "v3", "proofs/zz.lean", "rejected", CS + "lint (trusted re-check): statements/zz.lean has no Lean statement yet", None, D2),
 ]
 # an Erdos1052-style cluster: 6 steps of one problem, two accounts each, 12 accounts in all
 for k in range(6):
@@ -99,11 +115,18 @@ for k in range(6):
         ROWS.append((100 + 2 * k + j, f"c{k}{j}", f"proofs/Cluster.R1.H{k + 1}.lean", "rejected", "does not compile", None, D2))
 
 
-def build(path, observed="2026-12-20T11:50:00.000Z"):
+# the report's partial indexes, as the site creates them (lib/submitstore.ts SCHEMA)
+SITE = open(os.path.join(os.path.dirname(HERE), "lib", "submitstore.ts")).read()
+INDEXES = re.findall(r"`(CREATE INDEX IF NOT EXISTS sub_queue_(?:rejected|landed)_at [^`]*)`", SITE)
+
+
+def build(path, observed="2026-12-20T11:50:00.000Z", rows=None, files=()):
     db = sqlite3.connect(path)
-    for s in SCHEMA:
+    for s in SCHEMA + INDEXES:
         db.execute(s)
-    for seq, h, p, st, reason, landed, upd in ROWS:
+    for f in files:
+        db.execute("INSERT INTO main_files VALUES (?, 'bx', 10, NULL, 7)", (f,))
+    for seq, h, p, st, reason, landed, upd in (ROWS if rows is None else rows):
         db.execute("INSERT INTO sub_receipts VALUES (?, ?, ?, ?)", (seq, upd, h, p))
         db.execute("INSERT INTO sub_queue VALUES (?, ?, ?, ?, ?)", (seq, st, reason, landed, upd))
     db.execute("INSERT INTO main_files VALUES ('proofs/onmain.lean', 'b0', 10, NULL, 7)")
@@ -131,8 +154,8 @@ with tempfile.TemporaryDirectory() as td:
     ok(d1.get("duplicate") == 2, f"Dec 19 duplicate {d1.get('duplicate')}")
     ok(d2.get("duplicate") == 4, f"Dec 20 duplicate {d2.get('duplicate')} (not_shorter, already_on_main, earlier receipt, checking-server already proved)")
     ok(d2.get("bad_statement") == 1, f"bad_statement {d2.get('bad_statement')} (and not the 'flagged' identifier)")
-    ok(d2.get("ordering") == 4, f"ordering {d2.get('ordering')}")
-    ok(d2.get("infra") == 3, f"infra {d2.get('infra')}")
+    ok(d2.get("ordering") == 4 + 3 + 3, f"ordering {d2.get('ordering')} (lint texts, three week-waits, three trusted re-checks)")
+    ok(d2.get("infra") == 3 + 3, f"infra {d2.get('infra')} (+ backstop, lone push, content mismatch)")
     ok(d2.get("timeout") == 4, f"timeout {d2.get('timeout')}")
     ok(d2.get("other") == 2, f"other {d2.get('other')} (the new text, and a Lean message naming 'flagged')")
     # real failures: 14 (replacement), 90, bad x3, solo x3, fine x3, onmain x3, oldgen x3, cluster x12
@@ -157,6 +180,17 @@ with tempfile.TemporaryDirectory() as td:
     ok(rep["main_index"] == "stale_or_absent" and all(c["on_main"] == "unknown" for c in rep["candidates"]), f"stale {rep['candidates']}")
     ok("proofs/onmain.lean" in [c["path"] for c in rep["candidates"]] and "unknown" in md, "stale index lists onmain as unknown")
 
+    # the window is read by the partial indexes, not by a scan of sub_queue
+    ok(len(INDEXES) == 2, f"site indexes {INDEXES}")
+    db = sqlite3.connect(path)
+    for name, sql, args in (("daily", rc.DAILY_SQL, ["2026-12-07"]), ("paths", rc.PATHS_SQL, ["2026-12-18T12:00:00", 3]),
+                            ("rows", rc.FAIL_ROWS_SQL, ["2026-12-18T12:00:00"])):
+        plan = " | ".join(r[3] for r in db.execute("EXPLAIN QUERY PLAN " + sql, args))
+        ok("sub_queue_rejected_at" in plan and "SCAN q" not in plan, f"{name} plan: {plan}")
+        if name == "daily":
+            ok("sub_queue_landed_at" in plan, f"daily plan (landings): {plan}")
+    db.close()
+
     # thresholds
     code, rep, _ = run(path, "--min-handles", "4", "--problem-handles", "13")
     ok(rep["candidates"] == [] and rep["candidate_problems"] == [], "higher thresholds leave none")
@@ -175,6 +209,59 @@ with tempfile.TemporaryDirectory() as td:
             ok(False, f"went through: {bad}")
         except ValueError:
             pass
+
+def fail(seq, h, p):
+    return (seq, h, p, "rejected", "does not compile", None, D2)
+
+
+with tempfile.TemporaryDirectory() as td:
+    # main first, then the per-problem cap: H1-H5 on main, H6-H8 not -> H6-H8 listed; a problem whose failing steps are
+    # all on main is no problem candidate; a problem keeps only its steps off main
+    rows, seq = [], 1000
+    for k in range(1, 9):
+        for j in range(3):
+            rows.append(fail(seq, f"cap{k}{j}", f"proofs/Capped.R1.H{k}.lean")); seq += 1
+    for k in range(1, 4):
+        for j in range(3):
+            rows.append(fail(seq, f"sol{k}{j}", f"proofs/Solved.R1.H{k}.lean")); seq += 1
+    path = os.path.join(td, "cap.sqlite")
+    build(path, rows=rows, files=[f"proofs/Capped.R1.H{k}.lean" for k in range(1, 6)] + [f"proofs/Solved.R1.H{k}.lean" for k in range(1, 4)])
+    code, rep, _ = run(path)
+    got = sorted(c["path"] for c in rep["candidates"])
+    ok(got == [f"proofs/Capped.R1.H{k}.lean" for k in (6, 7, 8)], f"cap after main: {got}")
+    probs = {p["problem"]: p for p in rep["candidate_problems"]}
+    ok(set(probs) == {"Capped"} and probs["Capped"]["failing_paths"] == 3 and probs["Capped"]["accounts"] == 9,
+       f"problems after main: {rep['candidate_problems']}")
+
+    # many one-account paths cannot starve the path list (the threshold is applied before the limit)
+    rows = [fail(20000 + i, f"one{i}", f"proofs/Big.R1.H{i}.lean") for i in range(20000)]
+    rows += [fail(1, "a1", "proofs/real.lean"), fail(2, "a2", "proofs/real.lean"), fail(3, "a3", "proofs/real.lean")]
+    path = os.path.join(td, "big.sqlite")
+    build(path, rows=rows)
+    code, rep, _ = run(path)
+    ok([c["path"] for c in rep["candidates"]] == ["proofs/real.lean"], f"big: {rep['candidates'][:3]}")
+
+    # an index observed a little after our clock (skew) is fresh
+    path = os.path.join(td, "skew.sqlite")
+    build(path, observed="2026-12-20T12:00:30.000Z")
+    code, rep, _ = run(path)
+    ok(rep["main_index"] == "fresh", f"skew: {rep['main_index']}")
+
+    # the index reloaded between two of our reads (more than one batch of paths): unknown, never "not on main"
+    q = rc.make_query(path)
+    w = sqlite3.connect(path)
+    calls = []
+
+    def q2(sql, params):
+        r = q(sql, params)
+        if sql is rc.MAIN_SQL and not calls:
+            calls.append(1)
+            w.execute("UPDATE main_sync SET load_gen = 8 WHERE k = 1")
+            w.commit()
+        return r
+    many = [f"proofs/m{i}.lean" for i in range(rc.BATCH + 10)]
+    ok(rc.on_main(q2, many, rc.parse_ts(NOW)) is None, "reload between reads -> unknown")
+    w.close()
 
 ok(rc.problem_of("proofs/Erdos1.erdos_1.R2.H1.R1.H3.lean") == "Erdos1.erdos_1", "problem_of step")
 ok(rc.problem_of("proofs/mo-12.lean") == "mo-12", "problem_of plain")

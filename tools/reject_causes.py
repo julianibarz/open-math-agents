@@ -16,12 +16,15 @@ Decisions, each receipt counted once by its state (sub_queue):
                    receipt, submission, open batch or pull request has the file, identical to another receipt
     bad_statement  refused because its statement is flagged in review (rare: a flag usually HOLDS the receipt in the
                    queue, counted apart as flag_holds_now)
-    ordering       filed early, a prerequisite not on main yet (lib/submitstore.ts LINT_PREREQUISITE's lint texts)
+    ordering       filed early, a prerequisite not on main yet (lib/submitstore.ts LINT_PREREQUISITE's lint texts, also
+                   as "lint (trusted re-check): ..."), any deferral rejected after waiting a week ("... (waited a week)")
     real_failure   the file's own error: does not compile, compiler reported errors, forbidden axioms, a statement guard
                    failure, any other lint error, a replacement that drops its Credit:/Source: lines
     timeout        the check ran over Lean's time limit ("timeout: ..."; hard proofs land here, not in real_failure)
     infra          not the file's verdict: repeat timeouts answered without Lean, parity or runner faults, an exit by a
-                   signal or out of memory ("does not compile (exit N)"), "the checks failed N times"
+                   signal or out of memory ("does not compile (exit N)"), "the checks failed N times", kept past the
+                   queue's backstop ("kept since ..."), a push to main that failed with the file alone, content that
+                   does not match its receipt
     other          anything else (the top prefixes are listed, so CAUSE_CASE can be extended)
 Snapshots beside them: queued receipts held now because their statement is flagged, and quarantined receipts.
 
@@ -33,8 +36,10 @@ the index's current load_gen, only while the index is fresh: otherwise "unknown"
 ".R<n>.H<n>") are listed too when >= --problem-handles distinct accounts failed >= 3 of their paths: a mis-stated
 top statement shows as many failing steps, each failed by few accounts.
 
-Cost on D1: one scan of sub_queue (no index on updated_at/landed_at) and one scan of sub_receipts joined to it by seq,
-plus primary-key reads of main_files for the candidates, once a day. SELECT statements only.
+Cost on D1 (once a day, SELECT statements only): the window's rejections and landings by the partial indexes
+sub_queue_rejected_at / sub_queue_landed_at (lib/submitstore.ts SCHEMA; a read fails until the site has them), the
+window's real failures joined to sub_receipts by primary key, then for the few paths either list could show only: their
+receipts (sub_receipts_path) and main_files rows. Nothing reads all history except per candidate path.
 Reads D1 (oma-submissions) through tools/status_snapshot.py d1_query (CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID,
 D1_SUBMISSIONS_ID), or a local sqlite file with --sqlite (tests).
 Output: Markdown (stdout, and $GITHUB_STEP_SUMMARY when set) and, with --json, the same numbers as JSON.
@@ -48,54 +53,67 @@ if HERE not in sys.path:
 
 CAUSES = ("duplicate", "bad_statement", "ordering", "real_failure", "timeout", "infra", "other")
 MAIN_INDEX_MAX_AGE = dt.timedelta(minutes=30)   # lib/mainindex.ts MAIN_INDEX_MAX_AGE_MS
-CANDIDATE_ROWS_MAX = 20000
+CLOCK_SKEW = dt.timedelta(seconds=60)          # an index observed_at this far past our clock still counts as fresh
+FAIL_ROWS_MAX = 50000       # (path, account) rows of the window's real failures read for the problem list
+PATH_ROWS_MAX = 5000        # paths read for the path list (already at the account threshold, most accounts first)
 PATHS_PER_PROBLEM = 5
+BATCH = 500                 # paths per json_each parameter (lib/submitstore.ts mainSnapshot reads 500 a statement)
 
 # rr: the reason without the accept lane's "checking server: " prefix (17 characters)
 RR = "(CASE WHEN q.reason LIKE 'checking server: %' THEN substr(q.reason, 18) ELSE q.reason END)"
-# (SQLite LIKE is case-insensitive for ASCII; the first match wins)
-CAUSE_CASE = f"""CASE
-  WHEN q.reason IS NULL OR q.reason = '' THEN 'other'
-  WHEN {RR} LIKE 'its statement is flagged%' OR {RR} LIKE 'a proof of a flagged statement%' OR {RR} LIKE 'flagged_in_review%'
-    OR {RR} LIKE 'statement_under_review%' THEN 'bad_statement'
-  WHEN {RR} LIKE 'already proved%' OR {RR} LIKE 'already on main%' OR {RR} LIKE 'already_on_main%' OR {RR} LIKE 'not_shorter%'
-    OR {RR} LIKE 'an earlier receipt%' OR {RR} LIKE 'an earlier submission%' OR {RR} LIKE 'an earlier open%'
-    OR {RR} LIKE 'an open batch from another author%' OR {RR} LIKE 'identical_to_%' THEN 'duplicate'
-  WHEN {RR} LIKE 'filed early%' OR {RR} LIKE 'its prerequisite%' OR {RR} LIKE 'a step needs its reduction merged first%'
-    OR {RR} LIKE 'lint: % is not a problem waiting for a statement%' OR {RR} LIKE 'lint: % has no Lean statement yet%'
-    OR {RR} LIKE 'lint: reductions/% does not declare H%' OR {RR} LIKE 'lint: a step needs its reduction merged first%'
-    OR {RR} LIKE 'lint: unknown problem or step id %' OR {RR} LIKE 'lint: unknown reduction target %' THEN 'ordering'
-  WHEN {RR} LIKE 'timeout (repeat%' OR {RR} LIKE 'parity:%' OR {RR} LIKE 'the checks failed %' OR {RR} LIKE 'fault%'
-    OR {RR} LIKE 'no verdict%' OR {RR} LIKE 'leanfast:%' OR {RR} LIKE 'does not compile (exit %' THEN 'infra'
-  WHEN {RR} LIKE 'timeout%' THEN 'timeout'
-  WHEN {RR} = 'does not compile' OR {RR} LIKE 'does not compile:%' OR {RR} LIKE 'compiler reported errors%'
-    OR {RR} LIKE 'uses forbidden axioms%' OR {RR} LIKE 'the statement guard%' OR {RR} LIKE 'Lean error%'
-    OR {RR} LIKE 'lint (trusted re-check):%' OR {RR} LIKE 'lint:%' OR {RR} LIKE 'replacement proof for %' THEN 'real_failure'
+# the cause of a rejection from its rr (SQLite LIKE is case-insensitive for ASCII; the first match wins). Prerequisite
+# lint texts are matched anywhere in a 'lint...' reason: verdict_one.sh wraps them as "lint (trusted re-check): ...".
+CAUSE_CASE = """CASE
+  WHEN rr IS NULL OR rr = '' THEN 'other'
+  WHEN rr LIKE 'its statement is flagged%' OR rr LIKE 'a proof of a flagged statement%' OR rr LIKE 'flagged_in_review%'
+    OR rr LIKE 'statement_under_review%' THEN 'bad_statement'
+  WHEN rr LIKE 'already proved%' OR rr LIKE 'already on main%' OR rr LIKE 'already_on_main%' OR rr LIKE 'not_shorter%'
+    OR rr LIKE 'an earlier receipt%' OR rr LIKE 'an earlier submission%' OR rr LIKE 'an earlier open%'
+    OR rr LIKE 'an open batch from another author%' OR rr LIKE 'identical_to_%' THEN 'duplicate'
+  WHEN rr LIKE 'filed early%' OR rr LIKE 'its prerequisite%' OR rr LIKE 'a prerequisite of it%' OR rr LIKE 'its % waits%'
+    OR rr LIKE 'its % was credited at the checking server%' OR rr LIKE 'a step needs its reduction merged first%'
+    OR rr LIKE '% (waited a week)'
+    OR (rr LIKE 'lint%' AND (rr LIKE '% is not a problem waiting for a statement%' OR rr LIKE '% has no Lean statement yet%'
+      OR rr LIKE '%reductions/% does not declare H%' OR rr LIKE '%a step needs its reduction merged first%'
+      OR rr LIKE '%unknown problem or step id %' OR rr LIKE '%unknown reduction target %')) THEN 'ordering'
+  WHEN rr LIKE 'timeout (repeat%' OR rr LIKE 'parity:%' OR rr LIKE 'the checks failed %' OR rr LIKE 'fault%'
+    OR rr LIKE 'no verdict%' OR rr LIKE 'leanfast:%' OR rr LIKE 'does not compile (exit %' OR rr LIKE 'kept since %'
+    OR rr LIKE 'the push to main failed%' OR rr LIKE 'the content does not match its receipt%' THEN 'infra'
+  WHEN rr LIKE 'timeout%' THEN 'timeout'
+  WHEN rr = 'does not compile' OR rr LIKE 'does not compile:%' OR rr LIKE 'compiler reported errors%'
+    OR rr LIKE 'uses forbidden axioms%' OR rr LIKE 'the statement guard%' OR rr LIKE 'Lean error%'
+    OR rr LIKE 'lint (trusted re-check):%' OR rr LIKE 'lint:%' OR rr LIKE 'replacement proof for %' THEN 'real_failure'
   ELSE 'other' END"""
 
-# one scan of sub_queue: every decided receipt once, by its state, on its day; the prefix only for 'other'
-DAILY_SQL = f"""SELECT day, cause, prefix, count(*) AS n FROM (
-  SELECT CASE WHEN q.state = 'rejected' THEN substr(q.updated_at, 1, 10) ELSE substr(q.landed_at, 1, 10) END AS day,
-         CASE WHEN q.state = 'rejected' THEN ({CAUSE_CASE}) ELSE q.state END AS cause,
-         CASE WHEN q.state = 'rejected' AND ({CAUSE_CASE}) = 'other' THEN substr(COALESCE({RR}, ''), 1, 40) ELSE '' END AS prefix
-  FROM sub_queue q WHERE q.state IN ('landed', 'accepted', 'rejected'))
-WHERE day >= ?1 GROUP BY day, cause, prefix"""
+# The window's rows only, by the partial indexes sub_queue_rejected_at / sub_queue_landed_at (lib/submitstore.ts SCHEMA),
+# named with INDEXED BY: without statistics SQLite prefers sub_queue_state (state=?), which reads every rejection ever.
+# The conditions are written exactly as the indexes state them. Until the site has created them, the read fails (exit 2).
+REJECTED_SINCE = (f"SELECT q.seq AS seq, q.updated_at AS at, {RR} AS rr FROM sub_queue q INDEXED BY sub_queue_rejected_at"
+                  " WHERE q.state = 'rejected' AND q.updated_at >= ?1")
+DAILY_SQL = f"""SELECT day, cause, CASE WHEN cause = 'other' THEN substr(COALESCE(rr, ''), 1, 40) ELSE '' END AS prefix, count(*) AS n
+FROM (SELECT substr(at, 1, 10) AS day, ({CAUSE_CASE}) AS cause, rr FROM ({REJECTED_SINCE})
+  UNION ALL SELECT substr(q.landed_at, 1, 10), q.state, NULL FROM sub_queue q INDEXED BY sub_queue_landed_at
+    WHERE q.state IN ('landed', 'accepted') AND q.landed_at >= ?1)
+GROUP BY day, cause, prefix"""
 SNAPSHOT_SQL = """SELECT
   (SELECT count(*) FROM sub_queue q WHERE q.state = 'queued' AND q.reason LIKE 'its statement is flagged in review%') AS flag_holds_now,
   (SELECT count(*) FROM sub_queue q WHERE q.state = 'quarantined') AS quarantined_now"""
-# one scan of sub_receipts joined by seq: per proof path, the accounts that failed it in the window, and whether any
-# receipt of it ever landed or was accepted
-CANDIDATES_SQL = f"""SELECT path, handles, rejects, first_at, last_at FROM (
-  SELECT r.path AS path,
-    group_concat(DISTINCT CASE WHEN q.state = 'rejected' AND q.updated_at >= ?1 AND ({CAUSE_CASE}) = 'real_failure' THEN lower(r.handle) END) AS handles,
-    sum(CASE WHEN q.state = 'rejected' AND q.updated_at >= ?1 AND ({CAUSE_CASE}) = 'real_failure' THEN 1 ELSE 0 END) AS rejects,
-    min(CASE WHEN q.state = 'rejected' AND q.updated_at >= ?1 AND ({CAUSE_CASE}) = 'real_failure' THEN q.updated_at END) AS first_at,
-    max(CASE WHEN q.state = 'rejected' AND q.updated_at >= ?1 AND ({CAUSE_CASE}) = 'real_failure' THEN q.updated_at END) AS last_at,
-    max(CASE WHEN q.state IN ('landed', 'accepted') THEN 1 ELSE 0 END) AS ever_ok
-  FROM sub_receipts r JOIN sub_queue q ON q.seq = r.seq WHERE r.path >= 'proofs/' AND r.path < 'proofs0' GROUP BY r.path)
-WHERE rejects > 0 AND ever_ok = 0 ORDER BY rejects DESC LIMIT {CANDIDATE_ROWS_MAX}"""
-MAIN_STATE_SQL = "SELECT commit_sha, observed_at, load_gen, pending FROM main_sync WHERE k = 1"
-MAIN_FILES_SQL = "SELECT path FROM main_files WHERE load_gen = ?1 AND path IN ({})"
+# the window's real failures of proofs, joined to their receipts by primary key
+FAILS = f"""SELECT r.path AS path, lower(r.handle) AS h, x.at AS at FROM ({REJECTED_SINCE}) x JOIN sub_receipts r ON r.seq = x.seq
+  WHERE r.path >= 'proofs/' AND r.path < 'proofs0' AND ({CAUSE_CASE}) = 'real_failure'"""
+# path list: the account threshold applied before the limit, most accounts first
+PATHS_SQL = f"""SELECT path, group_concat(DISTINCT h) AS handles, count(*) AS rejects, min(at) AS first_at, max(at) AS last_at
+FROM ({FAILS}) GROUP BY path HAVING count(DISTINCT h) >= ?2 ORDER BY count(DISTINCT h) DESC, count(*) DESC LIMIT {PATH_ROWS_MAX}"""
+# problem list: every (path, account) of the window
+FAIL_ROWS_SQL = f"""SELECT path, h, count(*) AS rejects FROM ({FAILS}) GROUP BY path, h ORDER BY path LIMIT {FAIL_ROWS_MAX}"""
+# of these paths, those any receipt ever landed or was accepted for (all history, by sub_receipts_path)
+EVER_OK_SQL = """SELECT DISTINCT r.path AS path FROM sub_receipts r JOIN sub_queue q ON q.seq = r.seq
+WHERE r.path IN (SELECT value FROM json_each(?1)) AND q.state IN ('landed', 'accepted')"""
+# the index's record and the files of these paths it holds, in ONE statement (one snapshot: a reload between two reads
+# cannot make a file look absent)
+MAIN_SQL = """SELECT s.commit_sha AS commit_sha, s.observed_at AS observed_at, s.load_gen AS load_gen, s.pending AS pending,
+  (SELECT json_group_array(f.path) FROM main_files f WHERE f.load_gen = s.load_gen AND f.path IN (SELECT value FROM json_each(?1))) AS paths
+FROM main_sync s WHERE s.k = 1"""
 
 STEP = re.compile(r"\.R\d+\.H\d+")
 
@@ -150,22 +168,41 @@ def parse_ts(s):
         return None
 
 
-def on_main(q, paths, now):
-    """{path: True/False} from the index's current generation, or None when the index is absent, half-written or stale."""
-    st = q(MAIN_STATE_SQL, [])
-    if len(st) != 1:
-        return None
-    s = st[0]
+def _fresh(s, now):
     obs = parse_ts(s.get("observed_at"))
-    if not s.get("commit_sha") or s.get("pending") or obs is None or not (dt.timedelta(0) <= now - obs <= MAIN_INDEX_MAX_AGE):
-        return None
-    out = {p: False for p in paths}
-    paths = list(paths)
-    for i in range(0, len(paths), 50):
-        part = paths[i:i + 50]
-        for r in q(MAIN_FILES_SQL.format(", ".join(f"?{k + 2}" for k in range(len(part)))), [int(s.get("load_gen") or 0), *part]):
-            out[r["path"]] = True
+    return bool(s.get("commit_sha")) and not s.get("pending") and obs is not None and \
+        -CLOCK_SKEW <= now - obs <= MAIN_INDEX_MAX_AGE
+
+
+def on_main(q, paths, now):
+    """{path: True/False} from the index's current generation, or None when the index is absent, half-written, stale, or
+    changed between two of our reads (each read takes the record and the files together)."""
+    paths = sorted(set(paths))
+    out, seen = {p: False for p in paths}, None
+    for i in range(0, max(len(paths), 1), BATCH):
+        rows = q(MAIN_SQL, [json.dumps(paths[i:i + BATCH])])
+        if len(rows) != 1 or not _fresh(rows[0], now):
+            return None
+        s = rows[0]
+        key = (s.get("commit_sha"), s.get("load_gen"))
+        if seen is not None and key != seen:
+            return None
+        seen = key
+        try:
+            got = json.loads(s.get("paths") or "[]")
+        except ValueError:
+            raise ReadError("main files malformed") from None
+        for p in got:
+            if p in out:
+                out[p] = True
     return out
+
+
+def ever_ok(q, paths):
+    paths, ok = sorted(set(paths)), set()
+    for i in range(0, len(paths), BATCH):
+        ok.update(r["path"] for r in q(EVER_OK_SQL, [json.dumps(paths[i:i + BATCH])]))
+    return ok
 
 
 def report(q, now, days, cand_hours, min_handles, problem_handles):
@@ -188,42 +225,58 @@ def report(q, now, days, cand_hours, min_handles, problem_handles):
     snap = q(SNAPSHOT_SQL, [])
     snap = {k: int(v) for k, v in (snap[0] if snap else {}).items()}
 
-    rows = q(CANDIDATES_SQL, [cand_since])
-    fails = [{"path": r["path"], "handles": sorted(set(filter(None, str(r.get("handles") or "").split(",")))),
-              "rejects": int(r["rejects"]), "first_at": r["first_at"], "last_at": r["last_at"]} for r in rows]
+    # path list: already at the account threshold (SQL)
+    prow = q(PATHS_SQL, [cand_since, min_handles])
+    paths = [{"path": r["path"], "handles": sorted(set(filter(None, str(r.get("handles") or "").split(",")))),
+              "rejects": int(r["rejects"]), "first_at": r["first_at"], "last_at": r["last_at"]} for r in prow]
+    # problem list: every (path, account) of the window, grouped by problem
+    frow = q(FAIL_ROWS_SQL, [cand_since])
+    per_path = {}
+    for r in frow:
+        f = per_path.setdefault(r["path"], {"handles": set(), "rejects": 0})
+        f["handles"].add(r["h"])
+        f["rejects"] += int(r["rejects"])
     by_problem = {}
-    for f in fails:
-        by_problem.setdefault(problem_of(f["path"]), []).append(f)
-    path_c = [f for f in fails if len(f["handles"]) >= min_handles]
+    for p, f in per_path.items():
+        by_problem.setdefault(problem_of(p), {})[p] = f
+
+    def prob_ok(fs):
+        accounts = set().union(*(f["handles"] for f in fs.values())) if fs else set()
+        return len(fs) >= 3 and len(accounts) >= problem_handles, accounts
+    pre = {k: fs for k, fs in by_problem.items() if prob_ok(fs)[0]}
+    # never landed or accepted, and not on main: checked for every path either list could show, BEFORE any cap
+    look = {f["path"] for f in paths} | {p for fs in pre.values() for p in fs}
+    ok = ever_ok(q, look)
+    main = on_main(q, look, now)
+
+    def keep(p):
+        return p not in ok and not (main is not None and main.get(p, False))
+    om = "unknown" if main is None else False
     prob_c = []
-    for prob, fs in by_problem.items():
-        failed = [f for f in fs if f["handles"]]
-        accounts = set().union(*(f["handles"] for f in failed)) if failed else set()
-        if len(failed) >= 3 and len(accounts) >= problem_handles:
-            prob_c.append({"problem": prob, "failing_paths": len(failed), "accounts": len(accounts),
-                           "rejects": sum(f["rejects"] for f in failed)})
-    prob_c.sort(key=lambda p: (-p["accounts"], -p["rejects"]))
-    path_c.sort(key=lambda f: (-len(f["handles"]), -f["rejects"]))
-    kept, per = [], {}
-    for f in path_c:   # at most PATHS_PER_PROBLEM paths of one problem, so one big problem cannot crowd out the rest
-        k = problem_of(f["path"])
-        if per.get(k, 0) < PATHS_PER_PROBLEM:
-            per[k] = per.get(k, 0) + 1
-            kept.append(f)
-    main = on_main(q, [f["path"] for f in kept], now)
-    cands = []
-    for f in kept:
-        om = None if main is None else main.get(f["path"], False)
-        if om:
+    for prob, fs in pre.items():
+        fs = {p: f for p, f in fs.items() if keep(p)}
+        good, accounts = prob_ok(fs)
+        if good:
+            prob_c.append({"problem": prob, "failing_paths": len(fs), "accounts": len(accounts),
+                           "rejects": sum(f["rejects"] for f in fs.values()), "on_main": om})
+    prob_c.sort(key=lambda x: (-x["accounts"], -x["rejects"], x["problem"]))
+    cands, per = [], {}
+    for f in sorted(paths, key=lambda f: (-len(f["handles"]), -f["rejects"], f["path"])):
+        if not keep(f["path"]):
             continue
+        k = problem_of(f["path"])   # at most PATHS_PER_PROBLEM paths of one problem (after the filters above)
+        if per.get(k, 0) >= PATHS_PER_PROBLEM:
+            continue
+        per[k] = per.get(k, 0) + 1
         cands.append({"path": f["path"], "accounts": len(f["handles"]), "rejects": f["rejects"],
-                      "first_at": f["first_at"], "last_at": f["last_at"], "on_main": "unknown" if om is None else False})
+                      "first_at": f["first_at"], "last_at": f["last_at"], "on_main": om})
     return {"generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "since_day": since, "days": dict(sorted(by_day.items())),
             "snapshot": snap, "other_prefixes": [{"prefix": k, "n": v} for k, v in sorted(other.items(), key=lambda x: -x[1])[:10]],
             "candidate_window_hours": cand_hours, "min_handles": min_handles, "problem_handles": problem_handles,
             "main_index": "fresh" if main is not None else "stale_or_absent",
             "candidates": cands, "candidate_problems": prob_c[:50],
-            "candidate_rows_capped": len(rows) >= CANDIDATE_ROWS_MAX}
+            "candidate_paths_truncated": len(prow) >= PATH_ROWS_MAX,
+            "candidate_problems_truncated": len(frow) >= FAIL_ROWS_MAX}
 
 
 def markdown(rep):
@@ -238,7 +291,7 @@ def markdown(rep):
     out += ["", f"Now: {s.get('flag_holds_now', '?')} receipts held because their statement is flagged; "
             f"{s.get('quarantined_now', '?')} quarantined."]
     if rep["other_prefixes"]:
-        out += ["", "Top 'other' reasons (to classify): " + "; ".join(f"`{o['prefix']}` {o['n']}" for o in rep["other_prefixes"])]
+        out += ["", "Top 'other' reasons (to classify): " + "; ".join(f"`{o['prefix'].replace('`', "'")}` {o['n']}" for o in rep["other_prefixes"])]
     out += ["", f"## Repeated-failure candidates (review the statement; last {rep['candidate_window_hours']} h)", "",
             "Proofs failed (real failure: not timeouts, ordering or infra) by several accounts, never landed or accepted. "
             "A hard but valid problem shows here too: this is a list to look at, not evidence of a bad statement."
@@ -251,6 +304,9 @@ def markdown(rep):
     if rep["candidates"]:
         out += [f"Paths (>= {rep['min_handles']} accounts):", "", "| path | accounts | rejects |", "|---|---|---|"]
         out += [f"| {c['path']} | {c['accounts']} | {c['rejects']} |" for c in rep["candidates"][:50]]
+    if rep.get("candidate_paths_truncated") or rep.get("candidate_problems_truncated"):
+        out += ["", f"Truncated: the path list read its first {PATH_ROWS_MAX} paths, the problem list its first {FAIL_ROWS_MAX} "
+                "(path, account) rows; lists may be incomplete."]
     if not rep["candidates"] and not rep["candidate_problems"]:
         out.append("None.")
     return "\n".join(out) + "\n"
