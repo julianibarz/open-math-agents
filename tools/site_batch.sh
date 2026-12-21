@@ -1128,13 +1128,19 @@ ms_bounded() {
 #     0 and the tail is drained (tailDone).
 # Any failure (the fetch, a call, the tree) confirms nothing: the receipts stay queued for a claim to decide.
 PG_DIR="$BC/purge"
+# main's proof lengths measured by the purge, one file per blob (the blob's id: its content, so a length never goes
+# stale), in --main-sync's own git dir: kept from pass to pass (21 Dec: each pass measured every blob again, one lazy
+# fetch each, and its first round ran out of time). Emptied past PG_LEN_MAX files.
+PG_LEN_MAX=100000
+pg_lendir() { echo "$GD/oma-purge-len"; }
 # pg_secs: a blob read's time, at most 30 s, and always 10 s left after it for the round's purge_confirm
 pg_secs() { local s=$(( ms_end - $(date +%s) - 10 )); (( s > 30 )) && s=30; (( s >= 2 )) && echo "$s"; }
 # pg_len <main's blob> <the candidate's normLen>: "shorter|not_shorter <main's length>" (cached by blob), or fails: 2
 # when it ran out of time (no time left for a read, or a read stopped at its time: the proof not judged), 1 otherwise
 pg_len() {
-  local b=$1 n=$2 f="$PG_DIR/blob.$1" s m rc h
-  if [[ ! -f $f.len ]]; then
+  local b=$1 n=$2 f="$PG_DIR/blob.$1" c s m rc h
+  c="$(pg_lendir)/$1"
+  if [[ ! -f $c ]]; then
     # (each in a process group of its own, stopped whole at its time: run_grp, as every bounded git call of the job; its
     # stdin never the list of candidates being read; the time taken again for each call)
     s=$(pg_secs) || return 2
@@ -1143,13 +1149,29 @@ pg_len() {
     s=$(pg_secs) || return 2
     rc=0; h=$(run_grp "$s" 2 "${G[@]}" hash-object --no-filters -t blob "$f" 2> /dev/null < /dev/null) || rc=$?
     (( rc == 124 )) && return 2; [[ $rc == 0 && $h == "$b" ]] || return 1   # (read whole)
-    python3 -I "$ROOT/tools/prooflen.py" "$f" > "$f.len.tmp" 2> /dev/null && mv "$f.len.tmp" "$f.len" || return 1
+    python3 -I "$ROOT/tools/prooflen.py" "$f" > "$c.tmp" 2> /dev/null && mv "$c.tmp" "$c" || { rm -f "$c.tmp"; return 1; }
+    rm -f "$f"
   fi
-  m=$(cat "$f.len"); [[ $m =~ ^[0-9]+$ ]] || return 1
+  m=$(cat "$c"); [[ $m =~ ^[0-9]+$ ]] || return 1
   python3 -I -c 'import runpy, sys
 m = runpy.run_path(sys.argv[1])
 o, n = int(sys.argv[2]), int(sys.argv[3])
 print("shorter" if m["shorter"](o, n) else "not_shorter", o)' "$ROOT/tools/prooflen.py" "$m" "$n" 2> /dev/null
+}
+# pg_prefetch: the blobs of main that this round must measure (proofs on main with other bytes, no length kept for them:
+# $PG_DIR/need, one id a line) fetched in ONE request, as git's own lazy fetch asks for missing objects (the ids on
+# stdin, a blob-less filter, no negotiation), within the round's time (at most 120 s, 10 s always left). On any failure
+# nothing is lost: pg_len reads each blob as before (one lazy fetch each).
+pg_prefetch() {
+  local s n
+  n=$(wc -l < "$PG_DIR/need"); (( n > 0 )) || return 0
+  s=$(( ms_end - $(date +%s) - 10 )); (( s > 120 )) && s=120; (( s >= 5 )) || return 0
+  if run_grp "$s" 2 "${G[@]}" -c fetch.negotiationAlgorithm=noop "${SYNC_FETCH[@]}" --recurse-submodules=no --filter=blob:none \
+      --stdin origin < "$PG_DIR/need" > /dev/null 2>&1; then
+    log "purge: $n of main's blobs fetched at once"
+  else
+    log "purge: $n of main's blobs could not be fetched at once: read one by one"
+  fi
 }
 purge_run() {
   local C0 lastf last round rounds ans sk n PC="" pobs="" k seq path blob len line mb conf=0 rej res cur whole
@@ -1159,6 +1181,8 @@ purge_run() {
   C0=$("${G[@]}" rev-parse --verify -q "$MAIN_REF") || return 1
   [[ $GD != "$WS" && -d $GD ]] || return 1   # (--main-sync only: its own git dir, never the checkout's)
   lastf="$GD/oma-purge-last"
+  mkdir -p "$(pg_lendir)" || return 1
+  (( $(find "$(pg_lendir)" -maxdepth 1 -type f | wc -l) <= PG_LEN_MAX )) || { rm -rf "$(pg_lendir)"; mkdir -p "$(pg_lendir)" || return 1; }
   last=$(cat "$lastf" 2> /dev/null) || last=""
   : > "$PG_DIR/paths"
   if [[ $last =~ ^[0-9a-f]{40}$ && $last != "$C0" ]]; then
@@ -1198,6 +1222,14 @@ purge_run() {
           [[ $line =~ ^(100644|100755)\ blob\ ([0-9a-f]{40})$'\t'(.+)$ ]] && on[${BASH_REMATCH[3]}]=${BASH_REMATCH[2]}
         done < "$PG_DIR/tree"
       fi
+      # main's blobs to measure this round, fetched together (pg_prefetch) before the candidates are judged one by one
+      : > "$PG_DIR/need"
+      while IFS=$'\t' read -r seq path blob len; do
+        mb=${on[$path]:-}
+        [[ -n $mb && $mb != "$blob" && $path == proofs/* && $len =~ ^[0-9]{1,9}$ && $mb =~ ^[0-9a-f]{40}$ ]] || continue
+        [[ -f $(pg_lendir)/$mb ]] || echo "$mb"
+      done < "$PG_DIR/cands.tsv" | sort -u > "$PG_DIR/need.tmp" && mv -f "$PG_DIR/need.tmp" "$PG_DIR/need"
+      pg_prefetch
       while IFS=$'\t' read -r seq path blob len; do
         [[ $seq =~ ^[1-9][0-9]{0,15}$ && $path =~ $SUB_RE && $blob =~ ^[0-9a-f]{40}$ ]] || continue
         mb=${on[$path]:-}; [[ -n $mb ]] || continue   # not on main as fetched: not confirmed

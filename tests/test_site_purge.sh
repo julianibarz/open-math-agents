@@ -12,7 +12,8 @@
 # carries the offer's cursors (cursor, tail) once every candidate was judged, even with no confirmation, and nothing
 # moves them otherwise (the site stores them with the confirmations: a lost round is offered again); oma-purge-last
 # moves only once the first round was confirmed whole; rounds go on while the cursor has not come back to 0, each only
-# with 20 s left (a candidate judged only with 15 s left), and also while the tail is not drained (tailDone false); a
+# with 20 s left (a candidate judged only with 15 s left), and also while the tail is not drained (tailDone false); main's
+# blobs a round must measure are fetched in one request, their lengths kept by blob from pass to pass; a
 # slow site is stopped at SITE_PURGE_SECONDS; a stalled fetch whose helper ignores TERM leaves nothing running and the
 # --main-sync lock free, at its own time and at the purge's deadline; SITE_PURGE=0 runs none; a claim run never runs it.
 # Run: bash tests/test_site_purge.sh
@@ -95,6 +96,10 @@ o=$(jq -r .observedAt "$MOCK_SITE/confirm.log"); [[ $o =~ ^20[0-9-]+T[0-9:]+Z$ ]
   ! ls "$fx/ws/.git" | grep -q '\.lock$' && ok "nothing of the purge's in the checkout's git dir (no ref, no state, no lock)" || fail "the purge wrote in the checkout's git dir"
 [[ $(jq -c .paths "$MOCK_SITE/candidates.log") == "[]" ]] && ok "first purge: no paths (no earlier purge in this checkout)" || fail "paths: $(cat "$MOCK_SITE/candidates.log")"
 grep -q "purge: 4 queued receipt(s) rejected" "$fx/err" && ok "logged" || fail "log: $(grep purge "$fx/err")"
+# main's blobs to measure fetched in one request before the round is judged; their lengths kept, by blob, in --main-sync's
+# own git dir for the next passes (proofs/ns, sh and len share one blob on main: one id asked for)
+grep -q "purge: 1 of main's blobs fetched at once" "$fx/err" && [[ $(cat "$MSG/oma-purge-len/$(blob "$long")" 2> /dev/null) == "$L" ]] &&
+  ok "main's blobs fetched at once; their lengths kept by blob" || fail "prefetch or length cache: $(grep purge "$fx/err"); $(ls "$MSG/oma-purge-len" 2>&1)"
 
 # 2. the next purge names the paths main added or changed since this checkout's last one
 rm -f "$MOCK_SITE"/cands.*.json
@@ -135,7 +140,7 @@ rm -f "$MOCK_SITE"/cands.*.json
 offer 1 0 "$(cand 41 statements/st.lean "$(blob a)")" "$(cand 42 proofs/ns.lean "$(blob "$long -- v")" "$L" not_shorter)"
 mkdir -p "$fx/shim"; real=$(command -v python3)
 printf '#!/bin/sh\nfor a in "$@"; do case "$a" in *prooflen.py) [ "$1" = -I ] && [ "$2" = "$a" ] && exit 1;; esac; done\nexec %s "$@"\n' "$real" > "$fx/shim/python3"; chmod +x "$fx/shim/python3"
-rm -rf "$fx/bc"; PATH="$fx/shim:$PATH" run --main-sync
+rm -rf "$fx/bc" "$MSG/oma-purge-len"; PATH="$fx/shim:$PATH" run --main-sync
 [[ $(confirmed | jq -c 'map(.seq)') == "[41]" ]] && ok "a proof that cannot be measured: not confirmed" || fail "prooflen failing: $(confirmed)"
 
 # 7. the confirmations not answered: logged, nothing more
@@ -235,10 +240,19 @@ EOF2
 chmod +x "$fx/slowbin/git"
 rm -f "$MOCK_SITE"/cands.*.json
 offer 1 5 "$(cand 91 statements/st.lean "$(blob a)")" "$(cand 92 proofs/ns.lean "$(blob "$long -- z")" "$L" not_shorter)"
+rm -rf "$MSG/oma-purge-len"   # (no length kept: the blob must be read)
 t=$(date +%s); PATH="$fx/slowbin:$PATH" SITE_PURGE_SECONDS=31 run --main-sync; t=$(( $(date +%s) - t )); sleep 0.3
 [[ $(confirmed | jq -c 'map(.seq)') == "[91]" && $(jq -c 'has("cursor") or has("tail")' "$MOCK_SITE/confirm.log") == false ]] && ! pgrep -f "oma-purge-slowblob-$PORT" > /dev/null &&
   ok "the last proof's blob read out of time ($t s): not judged, the cursors not sent" ||
   { fail "last proof out of time ($t s): $(cat "$MOCK_SITE/confirm.log"; grep purge "$fx/err")"; pkill -KILL -f "oma-purge-slowblob-$PORT"; }
+
+# 8b. a length kept from an earlier pass: the proof judged without reading its blob (the same blob read would stall)
+rm -f "$MOCK_SITE"/cands.*.json
+offer 1 5 "$(cand 95 proofs/ns.lean "$(blob "$long -- k")" "$L" not_shorter)"
+mkdir -p "$MSG/oma-purge-len"; echo "$L" > "$MSG/oma-purge-len/$(blob "$long")"
+PATH="$fx/slowbin:$PATH" SITE_PURGE_SECONDS=31 run --main-sync; sleep 0.3
+[[ $(confirmed | jq -c 'map(.seq)') == "[95]" ]] && ! grep -q "fetched at once" "$fx/err" && ! pgrep -f "oma-purge-slowblob-$PORT" > /dev/null &&
+  ok "a kept length: judged with no blob read or fetch" || { fail "kept length: $(confirmed); $(grep purge "$fx/err")"; pkill -KILL -f "oma-purge-slowblob-$PORT"; }
 
 # 9. a claim run never purges
 run
