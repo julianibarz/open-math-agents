@@ -649,29 +649,66 @@ with tempfile.TemporaryDirectory() as root:
     ok(status == 0 and g.state[23]["state"] == "open" and g.state[23]["labels"] == [pm.RETRIGGERED],
        "retrigger mode (max 0): still settles an interrupted re-trigger")
 
-    # Feed the real event reader the history of a pending attempt followed by another close.
+    # Use the real parsers for a pending attempt followed by another close.
     merger = {"login": "lefttosolve-merger[bot]", "type": "Bot"}
 
-    def history(actor):
+    def pending_state():
+        raw = {"state": "closed", "labels": [{"name": pm.RT_PENDING}], "closed_at": stamp}
+        api = types.SimpleNamespace(repo="o/r", rt="token", _gh=lambda *a, **k: raw)
+        return pm.GitHub.pr_state(api, 23)
+
+    def history(actor, *, missing_page=False):
         log = [{"event": "labeled", "label": {"name": pm.RT_PENDING}},
                {"event": "closed", "actor": merger}, {"event": "reopened"},
                {"event": "closed", "actor": actor, "created_at": stamp}]
-        api = types.SimpleNamespace(repo="o/r", rt="token", _gh=lambda *a, **k: log)
+        log.extend([{"event": "commented"}] * (100 - len(log)))
+        pages = iter([log, None if missing_page else []])
+        api = types.SimpleNamespace(repo="o/r", rt="token", _gh=lambda *a, **k: next(pages))
         return pm.GitHub.events(api, 23)
 
     def settle(g):
         return pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", retrigger_max=0,
                            problems=rload, checks_var="1")
 
+    g = fake([c23])
+    unreadable = types.SimpleNamespace(repo="o/r", read=lambda *a, **k: None)
+    g.retrigger_pending = lambda: pm.GitHub.retrigger_pending(unreadable)
+    status = pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", problems=rload, checks_var="1")
+    ok(status == 1 and not g.writes, "recovery: a missing pending list blocks new closes")
+
     for who in ({"login": "carol", "type": "User"}, None, {"login": "other[bot]", "type": "Bot"}):
         g = fake([c23])
-        g.state[23].update(state="closed", closed_at=at, labels=[pm.RT_PENDING])
+        g.state[23] = pending_state()
         g.ev[23] = history(who)
         ok(settle(g) == 1 and not g.writes, f"recovery: leave a later closure alone ({who})")
     g = fake([c23])
-    g.state[23].update(state="closed", closed_at=at, labels=[pm.RT_PENDING])
+    g.state[23] = pending_state()
     g.ev[23] = history(merger)
     ok(settle(g) == 0 and g.state[23]["state"] == "open", "recovery: last close belongs to merger")
+
+    g = fake([c23])
+    g.state[23] = dict(pending_state(), labels=[])
+    g.retrigger_pending = lambda: [23]
+    g.ev[23] = history(merger)
+    ok(settle(g) == 1 and not g.writes, "recovery: live removal of pending overrides a stale list and events")
+
+    g = fake([c23])
+    g.state[23] = pending_state()
+    g.events = lambda n: history(merger, missing_page=True)
+    ok(settle(g) == 1 and not g.writes, "recovery: a missing page is not the end of the history")
+
+    class ReopenLimited(FakeGH):
+        def write(self, method, path, data=None, **kw):
+            if data == {"state": "open"}:
+                self.writes.append((method, path, data, None))
+                raise pm.RateLimited("HTTP 429")
+            super().write(method, path, data, **kw)
+
+    g = ReopenLimited([pr(23, "carol", h(23))], runs, {23: c23}, {"results": []})
+    status = pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", problems=rload, checks_var="1")
+    ok(status == 1 and sum(w[2] == {"state": "open"} for w in g.writes) == 1
+       and ("events", 23) not in g.reads and pm.RT_PENDING in g.state[23]["labels"],
+       "recovery: a rate-limited reopen stops without retrying or reading more events")
 
     # The latest close may not yet be in the event stream.
     g = fake([c23])
@@ -681,7 +718,8 @@ with tempfile.TemporaryDirectory() as root:
 
     for cls, attempts in ((CloseLost, 0), (ReopenFails, 1)):
         g = cls([pr(23, "carol", h(23))], runs, {23: c23}, {"results": []})
-        g.events = lambda n: history({"login": "carol"})
+        # Match the timestamp so only the actor distinguishes this from a recoverable close.
+        g.events = lambda n: [("labeled", pm.RT_PENDING), ("other-close", None, g.state[n]["closed_at"])]
         status = pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", problems=rload, checks_var="1")
         ok(status == 1 and pm.RT_PENDING in g.state[23]["labels"]
            and sum(w[2] == {"state": "open"} for w in g.writes) == attempts,
