@@ -30,9 +30,10 @@
 -- file raises (and changes nothing) if oma_credit_check has a privileged attribute, is a member of any role, owns any
 -- object or has a default privilege (in any database of the cluster), holds a grant on anything else (any database,
 -- schema, table, column, sequence, function, type, large object...), a privilege beyond CONNECT / USAGE / SELECT on its
--- three objects, CREATE on this database or on any schema, a table or sequence privilege beyond SELECT on the log in
--- any schema it has USAGE on (also through PUBLIC; a schema without USAGE, e.g. Supabase's extensions with its
--- PUBLIC-readable pg_stat_statements, is unreachable), EXECUTE on a non-system function other than through PUBLIC,
+-- three objects, CREATE on this database or on any schema, a table privilege beyond SELECT on the log in any schema
+-- it has USAGE on (also through PUBLIC; a schema without USAGE, e.g. Supabase's extensions with its PUBLIC-readable
+-- pg_stat_statements, is unreachable), any privilege on a sequence in ANY schema (also through PUBLIC: setval and
+-- nextval take an OID and skip the schema USAGE check), EXECUTE on a non-system function other than through PUBLIC,
 -- EXECUTE (also through PUBLIC) on any SECURITY DEFINER function in a schema it can use except the allow-listed
 -- oma_api (secret-gated) and oma_profile (read-only), any large-object grant to it or PUBLIC (or lo_compat_privileges
 -- on), USAGE on a foreign-data wrapper or server, or a default privilege on tables or sequences to it or PUBLIC.
@@ -105,7 +106,7 @@ begin
            or (d.deptype = 'a' and d.dbid = v_db and d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
                and d.objid = v_log and d.objsubid = 0)
            or (d.deptype = 'r' and d.dbid = v_db and d.classid = 'pg_catalog.pg_policy'::pg_catalog.regclass
-               and d.objid = v_pol));
+               and d.objid is not distinct from v_pol));   -- (v_pol is NULL on a first apply: then false, not NULL)
   if bad is not null then
     raise exception 'oma_credit_check owns or is granted something beyond 042 (pg_shdepend: %): revoke it by hand, then re-run 042', bad;
   end if;
@@ -126,8 +127,8 @@ begin
   if bad is not null then
     raise exception 'oma_credit_check has % beyond 042: revoke it by hand, then re-run 042', bad;
   end if;
-  -- effective privileges (also through PUBLIC): no CREATE on the database or on any schema; on tables, views and
-  -- sequences only SELECT on the log; EXECUTE only on what PUBLIC itself may execute
+  -- effective privileges (also through PUBLIC): no CREATE on the database or on any schema; on tables and views only
+  -- SELECT on the log (in schemas it can use); none on any sequence (any schema); EXECUTE only on what PUBLIC may
   if pg_catalog.has_database_privilege(v_r, v_db, 'CREATE') then
     raise exception 'oma_credit_check can CREATE in this database: revoke it (from PUBLIC too), then re-run 042';
   end if;
@@ -139,7 +140,8 @@ begin
   select pg_catalog.string_agg(c.oid::pg_catalog.regclass::text, ', ') into bad
     from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
    where n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\_toast%'
-     and pg_catalog.has_schema_privilege(v_r, n.oid, 'USAGE')   -- (unreachable otherwise; a direct grant: pg_shdepend)
+     and (c.relkind = 'S'   -- (setval/nextval/currval take an OID: no schema USAGE needed, so every sequence)
+          or pg_catalog.has_schema_privilege(v_r, n.oid, 'USAGE'))   -- (a table: unreachable otherwise; direct: pg_shdepend)
      and c.relkind in ('r', 'p', 'v', 'm', 'f', 'S')
      and case when c.relkind = 'S' then pg_catalog.has_sequence_privilege(v_r, c.oid, 'USAGE,SELECT,UPDATE')
               when c.oid = v_log then pg_catalog.has_table_privilege(v_r, c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
@@ -171,8 +173,8 @@ begin
   if bad is not null then
     raise exception 'oma_credit_check can execute SECURITY DEFINER function(s) % (also through PUBLIC): revoke EXECUTE (from PUBLIC too), then re-run 042', bad;
   end if;
-  -- large objects, foreign-data wrappers and servers (also through PUBLIC), default privileges to PUBLIC on tables or
-  -- sequences in a schema it can use (every future table there would be readable or writable by it)
+  -- large objects, foreign-data wrappers and servers (also through PUBLIC), default privileges to PUBLIC or it on
+  -- tables in a schema it can use, or on sequences in any schema (every future one would be readable or writable by it)
   select pg_catalog.string_agg(x.what, ', ') into bad from (
       select 'large object ' || m.oid::text as what from pg_catalog.pg_largeobject_metadata m, pg_catalog.aclexplode(m.lomacl) a
        where a.grantee operator(pg_catalog.=) any (array[0, v_r]::pg_catalog.oid[])
@@ -190,7 +192,8 @@ begin
         from pg_catalog.pg_default_acl d left join pg_catalog.pg_namespace n on n.oid operator(pg_catalog.=) d.defaclnamespace,
              pg_catalog.aclexplode(d.defaclacl) a
        where a.grantee operator(pg_catalog.=) any (array[0, v_r]::pg_catalog.oid[]) and d.defaclobjtype in ('r', 'S')
-         and (d.defaclnamespace operator(pg_catalog.=) 0 or pg_catalog.has_schema_privilege(v_r, d.defaclnamespace, 'USAGE'))) x;
+         and (d.defaclobjtype = 'S' or d.defaclnamespace operator(pg_catalog.=) 0
+              or pg_catalog.has_schema_privilege(v_r, d.defaclnamespace, 'USAGE'))) x;
   if bad is not null then
     raise exception 'oma_credit_check can reach % (also through PUBLIC): revoke it, then re-run 042', bad;
   end if;

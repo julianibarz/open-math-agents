@@ -237,14 +237,16 @@ for c in "grant execute on function public.oma_log(text, text, text, text) to pu
          "select lo_create(4242); grant update on large object 4242 to public|select lo_unlink(4242)" \
          "create foreign data wrapper cc_fdw; grant usage on foreign data wrapper cc_fdw to public|drop foreign data wrapper cc_fdw" \
          "create foreign data wrapper cc_fdw; create server cc_srv foreign data wrapper cc_fdw; grant usage on foreign server cc_srv to public|drop server cc_srv; drop foreign data wrapper cc_fdw" \
-         "alter default privileges in schema public grant select on tables to public|alter default privileges in schema public revoke select on tables from public"; do
+         "alter default privileges in schema public grant select on tables to public|alter default privileges in schema public revoke select on tables from public" \
+         "create schema cc_hidden; revoke all on schema cc_hidden from public; create sequence cc_hidden.s; grant update on sequence cc_hidden.s to public|drop schema cc_hidden cascade" \
+         "create schema cc_hidden; revoke all on schema cc_hidden from public; alter default privileges in schema cc_hidden grant usage on sequences to public|alter default privileges in schema cc_hidden revoke usage on sequences from public; drop schema cc_hidden"; do
   qs -c "${c%%|*}" >/dev/null
   rc=0; q -1 -f "$dir/042_credit_check_role.sql" > "$tmp/out" 2>&1 || rc=$?
   [[ $rc == 3 && $(q -c "select count(*) from pg_roles where rolname = 'oma_credit_check'") == 0 ]] || fail "042 accepted: ${c%%|*} (rc $rc)"
   grep -q "re-run 042" "$tmp/out" || fail "042 with [${c%%|*}] failed otherwise: $(cat "$tmp/out")"
   qs -c "${c#*|}" >/dev/null
 done
-echo "ok: 042 refuses (exit 3, nothing applied) after a query in its transaction under REPEATABLE READ, and when the role could reach through PUBLIC: EXECUTE on a writing SECURITY DEFINER function (oma_log), a large-object grant, USAGE on a foreign-data wrapper or server, a default privilege on tables"
+echo "ok: 042 refuses (exit 3, nothing applied) after a query in its transaction under REPEATABLE READ, and when the role could reach through PUBLIC: EXECUTE on a writing SECURITY DEFINER function (oma_log), a large-object grant, USAGE on a foreign-data wrapper or server, a default privilege on tables, UPDATE on a sequence or a default privilege on sequences in a schema it has no USAGE on (setval/nextval take an OID)"
 # a role made beforehand with anything beyond what 042 grants: refused (exit 3), nothing applied
 for extra in "grant truncate on public.oma_events to oma_credit_check" \
              "grant update on public.oma_credit_awards to oma_credit_check" \
@@ -258,7 +260,8 @@ for extra in "grant truncate on public.oma_events to oma_credit_check" \
              "alter default privileges for role oma_credit_check grant select on tables to public" \
              "alter default privileges in schema public grant select on tables to oma_credit_check" \
              "grant anon to oma_credit_check" \
-             "alter role oma_credit_check createdb"; do
+             "alter role oma_credit_check createdb" \
+             "create policy cc_other on public.oma_events for select to oma_credit_check using (true)"; do
   q -c "create role oma_credit_check nologin noinherit" >/dev/null; qs -c "$extra" >/dev/null
   rc=0; q -1 -f "$dir/042_credit_check_role.sql" > "$tmp/out" 2>&1 || rc=$?
   [[ $rc == 3 && $(q -c "select count(*) from pg_policies where tablename = 'oma_credit_awards'") == 0 ]] \
@@ -266,7 +269,7 @@ for extra in "grant truncate on public.oma_events to oma_credit_check" \
   grep -q "re-run 042" "$tmp/out" || fail "042 with [$extra] failed otherwise: $(cat "$tmp/out")"
   qs -c "drop table if exists public.cc_owned" -c "drop owned by oma_credit_check" -c "drop role oma_credit_check" >/dev/null
 done
-echo "ok: 042 refuses outside one transaction, and refuses (exit 3, nothing applied) a pre-made oma_credit_check with any extra: a table grant (TRUNCATE on oma_events, UPDATE or a column UPDATE or GRANT OPTION on the log), a sequence grant, CREATE on public or the database, EXECUTE on a revoked function, an owned table, default privileges (its own or for it), a membership, CREATEDB"
+echo "ok: 042 refuses outside one transaction, and refuses (exit 3, nothing applied) a pre-made oma_credit_check with any extra: a table grant (TRUNCATE on oma_events, UPDATE or a column UPDATE or GRANT OPTION on the log), a sequence grant, CREATE on public or the database, EXECUTE on a revoked function, an owned table, default privileges (its own or for it), a membership, CREATEDB, a policy for it on another table (first apply: no 042 policy yet)"
 # Supabase-like: a schema the role cannot use (no USAGE), holding a view PUBLIC can SELECT (pg_stat_statements): ignored
 qs -c "create schema extensions; create view extensions.cc_stats as select 1 as x; grant select on extensions.cc_stats to public" >/dev/null
 probe oma042probe "$dir/042_credit_check_role.sql"
@@ -371,9 +374,10 @@ for args in "" "-v confirm_exported=1" "-v export_file=$x" "-v confirm_exported=
   rc=0; rb41 $args > "$tmp/out" 2>&1 || rc=$?
   [[ $rc == 3 ]] && log_kept && [[ ! -e $x ]] || fail "041 rollback ran with [$args] (rc $rc)"
 done
-for f in " " "$tmp/a b" "|touch $tmp/piped" ""; do
-  rc=0; rb41 -v confirm_exported=1 -v export_file="$f" > "$tmp/out" 2>&1 || rc=$?
-  [[ $rc == 3 ]] && log_kept && [[ ! -e $tmp/a && ! -e $tmp/piped ]] || fail "041 rollback ran with export_file [$f] (rc $rc)"
+mkdir "$tmp/ef"   # (run from here: nothing may appear in it)
+for f in " " "$tmp/ef/a b" "|touch $tmp/ef/piped" "" "(x" "a\\b" "$tmp/ef/a\\b" "-x" "x'y"; do
+  rc=0; (cd "$tmp/ef" && rb41 -v confirm_exported=1 -v export_file="$f") > "$tmp/out" 2>&1 || rc=$?
+  [[ $rc == 3 ]] && log_kept && [[ -z $(ls -A "$tmp/ef") ]] || fail "041 rollback ran with export_file [$f] (rc $rc): $(ls -A "$tmp/ef")"
 done
 : > "$x"; rc=0; rb41 -v confirm_exported=1 -v export_file="$x" > "$tmp/out" 2>&1 || rc=$?
 [[ $rc == 3 && ! -s $x ]] && log_kept || fail "041 rollback ran with an existing export_file (rc $rc)"; rm -f "$x"
@@ -383,7 +387,7 @@ rc=0; psql -XAtq -1 "${ownu[@]}" -d "$db" -f "$dir/041_credit_awards_rollback.sq
 [[ $rc == 3 ]] && log_kept || fail "041 rollback ran without ON_ERROR_STOP (rc $rc)"
 rc=0; q -v confirm_exported=1 -v export_file="$x" -f "$dir/041_credit_awards_rollback.sql" > "$tmp/out" 2>&1 || rc=$?   # (no -1)
 [[ $rc == 3 ]] && log_kept && [[ ! -e $x ]] || fail "041 rollback ran without -1 (rc $rc)"
-echo "ok: 041's rollback refuses (exit 3, the log kept, no export) unless confirm_exported is exactly 1 and export_file is set (unset, 0, empty, foo, true, on; no export_file; also without ON_ERROR_STOP), unless export_file is a new name with no whitespace and no leading | (' ', 'a b', '|cmd', empty, an existing file), outside one transaction, and after a query under REPEATABLE READ"
+echo "ok: 041's rollback refuses (exit 3, the log kept, no export) unless confirm_exported is exactly 1 and export_file is set (unset, 0, empty, foo, true, on; no export_file; also without ON_ERROR_STOP), unless export_file is a new name of only A-Za-z0-9._/- not starting with - (' ', 'a b', '|cmd', empty, '(x', 'a\\b', '-x', a quote, an existing file), outside one transaction, and after a query under REPEATABLE READ"
 rc=0; q -f "$dir/042_credit_check_role_rollback.sql" > "$tmp/out" 2>&1 || rc=$?
 [[ $rc == 3 && $(q -c "select count(*) from pg_roles where rolname = 'oma_credit_check'") == 1 ]] || fail "042 rollback without -1: rc $rc"
 q -1 -f "$dir/042_credit_check_role_rollback.sql" >/dev/null

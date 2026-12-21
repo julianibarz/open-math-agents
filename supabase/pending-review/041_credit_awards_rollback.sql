@@ -6,7 +6,8 @@
 -- !!! Dropping the log destroys the award history (which award events happened, the skipped doubles included); the
 -- !!! award tables cannot rebuild it. This file writes it to the CSV file you name (client side, like \copy) and drops
 -- !!! the log only if the file holds every row. export_file must be a NEW file name (it refuses one that exists),
--- !!! non-empty, with no whitespace and not starting with '|' (psql's \g would pipe to a command).
+-- !!! made only of A-Z a-z 0-9 . _ / - and not starting with '-' (so no whitespace, no '|' that psql's \g would pipe to
+-- !!! a command, no '(' it would read as \g options, no backslash or quote).
 -- !!! Run it with psql:
 -- !!!   psql -X -1 -v ON_ERROR_STOP=1 -v confirm_exported=1 -v export_file=awards_log_YYYYMMDD.csv \
 -- !!!        -f supabase/pending-review/041_credit_awards_rollback.sql
@@ -42,15 +43,16 @@ end $$;
 \set rollback_confirmed false
 \if :{?confirm_exported}
 \if :{?export_file}
+select :'export_file' operator(pg_catalog.~) '^[A-Za-z0-9._/][A-Za-z0-9._/-]*$' as export_file_ok \gset
+\if :export_file_ok
 \set export_file_exists `test -e :'export_file' && echo true || echo false`
-select :'confirm_exported' operator(pg_catalog.=) '1' and :'export_file' operator(pg_catalog.<>) ''
-       and :'export_file' operator(pg_catalog.!~) '[[:space:]]' and pg_catalog.left(:'export_file', 1) operator(pg_catalog.<>) '|'
-       and not :export_file_exists as rollback_confirmed \gset
+select :'confirm_exported' operator(pg_catalog.=) '1' and not :export_file_exists as rollback_confirmed \gset
+\endif
 \endif
 \endif
 \if :rollback_confirmed
 \else
-\echo '041 rollback refused: run it with -v confirm_exported=1 -v export_file=<new file: no whitespace, no leading |, must not exist> (it exports the log there first; see the header)'
+\echo '041 rollback refused: run it with -v confirm_exported=1 -v export_file=<new file: only A-Za-z0-9._/- , no leading -, must not exist> (it exports the log there first; see the header)'
 select 1/0 as refused_export_the_award_log_first;
 \quit
 \endif
