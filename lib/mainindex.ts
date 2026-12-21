@@ -94,7 +94,8 @@ export interface MainIndexReader {
    * The index metadata and these paths' files in ONE read (one D1 batch): null when there is no index usable now (none,
    * a sync in progress, observed longer than maxAgeMs ago or in the future) or on ANY error. Never throws.
    */
-  mainSnapshot(paths: string[], now: Date, maxAgeMs?: number): Promise<MainSnapshot | null>;
+  /** inProgress: a delta sync under way is read as it stands (lib/submitstore.ts mainSnapshot); a full load never is */
+  mainSnapshot(paths: string[], now: Date, maxAgeMs?: number, inProgress?: boolean): Promise<MainSnapshot | null>;
 }
 /** One chunk of a sync (POST /api/queue main_sync, validated by parseMainSync). */
 export type MainSyncRequest = {
@@ -214,9 +215,9 @@ export async function freshMainIndex(store: Partial<MainIndexReader> | null | un
 }
 
 /** store.mainSnapshot, failing open: null for a store without the index, or on any error. */
-export async function freshMainSnapshot(store: Partial<MainIndexReader> | null | undefined, paths: string[], now: Date, maxAgeMs = MAIN_INDEX_MAX_AGE_MS): Promise<MainSnapshot | null> {
+export async function freshMainSnapshot(store: Partial<MainIndexReader> | null | undefined, paths: string[], now: Date, maxAgeMs = MAIN_INDEX_MAX_AGE_MS, inProgress = false): Promise<MainSnapshot | null> {
   if (!store || typeof store.mainSnapshot !== "function") return null;
-  try { return await store.mainSnapshot(paths, now, maxAgeMs); } catch { return null; }
+  try { return await (inProgress ? store.mainSnapshot(paths, now, maxAgeMs, true) : store.mainSnapshot(paths, now, maxAgeMs)); } catch { return null; }
 }
 
 // --- the shortest-proof length ---------------------------------------------------------------------------------------

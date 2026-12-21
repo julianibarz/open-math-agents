@@ -7,6 +7,7 @@
  * The site's index of main (lib/mainindex.ts, D1 main_files, kept by the batch job) holds every proofs/*.lean on main:
  * the desk asks it about the problems it is about to hand out, in ONE read for a whole batch of candidates.
  *
+ * Since 21 Dec the desk FAILS CLOSED (DeskUnknown below; 503). With DESK_FAIL_OPEN = "1" only, as before:
  * FAIL OPEN: no index, an index older than ON_MAIN_MAX_AGE_MS, or any read error, and the desk hands out exactly what it
  * did before. A proof on main is never removed in practice, so an index a few hours old is still right about what it
  * holds; it can only miss the newest proofs, which the solved list usually has.
@@ -15,7 +16,7 @@
  */
 
 /** How old (from when the batch job observed main) the index may be for this check: presence on main is durable. */
-export const ON_MAIN_MAX_AGE_MS = 6 * 3600_000;
+export const ON_MAIN_MAX_AGE_MS = 3600_000;   // (1 h, 21 Dec, owner's call: syncs lagged up to 35 min over a day; was 6 h)
 /** Candidates checked in one read of the index. */
 export const ON_MAIN_BATCH = 24;
 /** Reads of the index at most per handout: then the desk answers nothing_matches rather than hand out a solved one. */

@@ -815,7 +815,10 @@ PY
   python3 -I -c 'import json, sys
 d = sys.argv[1]
 json.dump({"manifest": open(d + "/manifest", encoding="utf-8", newline="").read(), "signature": open(d + "/manifest.sig").read(),
-           "files": json.load(open(d + "/files.json", encoding="utf-8"))}, open(d + "/body.json", "w", encoding="utf-8"), ensure_ascii=False)' "$d" || exit 1
+           "files": json.load(open(d + "/files.json", encoding="utf-8")),
+           # (the site refuses an exact copy of main, already_on_main, and answers 503 main_index_unavailable when it cannot
+           # check against main, only to a client that says it handles both: below; lib/submitcore.ts doorAccepts)
+           "accepts": ["already_on_main", "main_index_unavailable"]}, open(d + "/body.json", "w", encoding="utf-8"), ensure_ascii=False)' "$d" || exit 1
   # the site reads at most SUBMIT_BODY_MAX bytes (lib/submitcore.ts: 8 MB of files, the manifest and 2 MB): a body that
   # JSON's escaping made larger (a file of mostly newlines or backslashes) goes by pull request, as a 413 would
   if (( $(wc -c < "$d/body.json") > ${OMA_SITE_BODY_MAX:-10064000} )); then

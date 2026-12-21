@@ -212,6 +212,10 @@ export function mainIndexMaxAgeMs(): number {
 export function deskFailOpen(): boolean {
   return String((env as unknown as { DESK_FAIL_OPEN?: unknown }).DESK_FAIL_OPEN ?? "").trim() === "1";
 }
+/** The door's own switch (cloudflare.config.ts): SUBMIT_FAIL_OPEN = "1" receipts what it could not check, as before 21 Dec. */
+export function submitFailOpen(): boolean {
+  return String((env as unknown as { SUBMIT_FAIL_OPEN?: unknown }).SUBMIT_FAIL_OPEN ?? "").trim() === "1";
+}
 /**
  * The receipt log's high-water mark in DESK_KV (lib/submitcore.ts kvSeqMark): written after each submission that
  * receipted files (SUBMIT_SEQ_MARK_EVERY, 1: or at most once per that many receipts; a variable kept, like the ones

@@ -2,7 +2,7 @@ import { guarded, json } from "@/lib/desk";
 import { acceptSubmission, PROTOCOL, readLimited, checkpointState, restoreGate, SUBMIT_BODY_MAX } from "@/lib/submitcore";
 import { freshMainSnapshot, isShorter, normLen } from "@/lib/mainindex";
 import { ON_MAIN_MAX_AGE_MS } from "@/lib/deskonmain";
-import { blobMirrorBound, deskFailOpen, githubKeys, mainIndexMaxAgeMs, submitBlobBackfill, submitBlobMirror, submitBlobMode, submitDbMaxBytes, submitLive, submitRestoreGuard, submitSeqMark, submitSiteBytesPerDay, submitStore } from "@/lib/submitenv";
+import { blobMirrorBound, githubKeys, mainIndexMaxAgeMs, submitBlobBackfill, submitBlobMirror, submitBlobMode, submitDbMaxBytes, submitLive, submitRestoreGuard, submitSeqMark, submitSiteBytesPerDay, submitStore, submitFailOpen } from "@/lib/submitenv";
 
 /**
  * Submissions through the site: signed, checked at the door, stored, receipted (lib/submitcore.ts); while the site is
@@ -65,18 +65,21 @@ async function post(req: Request) {
     live: await submitLive(), guard: await submitRestoreGuard(), siteBytesPerDay: submitSiteBytesPerDay(), dbMaxBytes: submitDbMaxBytes(), seqMark: submitSeqMark,
     // main as the batch job last synced it (lib/mainindex.ts), ONE snapshot: the door's refusals (lib/submitcore.ts
     // deadOnMain: an exact copy of a proof, a statement or reduction already there) from an index up to the desk's
-    // ON_MAIN_MAX_AGE_MS old (6 h: a file on main then is still one the queue must not take; syncs lag up to ~35 min),
+    // ON_MAIN_MAX_AGE_MS old (1 h; syncs lagged up to 35 min over a day),
     // and the advisory mainHints only from one within MAIN_INDEX_MAX_AGE_MS (the Worker variable overrides it). No usable
-    // index (none, a sync in progress, older than 6 h, an error): 503 main_index_unavailable, nothing received (fail
-    // closed, 21 Dec; DESK_FAIL_OPEN="1" restores receipting unchecked files)
+    // index (none, a full load in progress, older than 1 h, an error): 503 main_index_unavailable, nothing received (fail
+    // closed, 21 Dec; SUBMIT_FAIL_OPEN="1" restores receipting unchecked files)
+    // (desk-fail-closed r1: refusals only from a copy at most ON_MAIN_MAX_AGE_MS old, 1 h, P1-E; a delta sync under way
+    // read as it stands, P1-B; refusals and the 503 only for a client that says it understands them, P1-A, lib/submitcore.ts
+    // doorAccepts; SUBMIT_FAIL_OPEN = "1", the door's own switch, receipts what it could not check, F)
     main: async (paths: string[]) => {
       const hintAge = mainIndexMaxAgeMs();
-      const snap = await freshMainSnapshot(store, paths, now, Math.max(hintAge, ON_MAIN_MAX_AGE_MS));
+      const snap = await freshMainSnapshot(store, paths, now, Math.max(hintAge, ON_MAIN_MAX_AGE_MS), true);
       if (!snap) return null;
-      const at = Date.parse(snap.observedAt);
-      return { commit: snap.commit, files: snap.files, normLen, isShorter, fresh: Number.isFinite(at) && now.getTime() - at <= hintAge };
+      const at = Date.parse(snap.observedAt), age = Number.isFinite(at) ? now.getTime() - at : Infinity;
+      return { commit: snap.commit, files: snap.files, normLen, isShorter, fresh: age <= hintAge, refusable: age <= ON_MAIN_MAX_AGE_MS };
     },
-    mainRequired: !deskFailOpen(),
+    mainRequired: !submitFailOpen(),
   });
   const { status, ...rest } = out;
   const res = json(rest, status);

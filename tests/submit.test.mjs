@@ -46,7 +46,8 @@ async function manifest(handle, files, { time = new Date().toISOString().replace
 }
 async function body(handle, files, key = ED.key, opts = {}) {
   const m = opts.manifest ?? await manifest(handle, files, opts);
-  return { manifest: m, signature: sign(key, m, opts.ns), files };
+  // (as tools/oma.sh since 21 Dec: it understands the door's fail-closed answers; opts.oldClient: a client from before)
+  return { manifest: m, signature: sign(key, m, opts.ns), files, ...(opts.oldClient ? {} : { accepts: ["already_on_main", "main_index_unavailable"] }) };
 }
 
 class MemStore {
@@ -256,6 +257,31 @@ test("the door refuses an exact copy of a proof and any statement or reduction a
   const rs = await acceptSubmission(sh, lookup, await body("alice", files), new Date(), { live: false, main: main.view });
   assert.deepEqual(rs.rejected, []);
   assert.equal(rs.receipts.length, 6);
+});
+
+test("desk-fail-closed r1 P1-A/E: an old client (no accepts) gets what it got before: receipted with hints, never refused, never a 503; a copy older than 1 h refuses nothing and is a 503 for a new client", async () => {
+  const f = { "proofs/x.lean": "theorem x : True := trivial\n", "statements/s.lean": "theorem s : Prop := True\n" };
+  const main = await mainOf({ "proofs/x.lean": f["proofs/x.lean"], "statements/s.lean": "theorem s : Prop := False\n" });
+  const old = await acceptSubmission(new MemStore(), lookup, await body("alice", f, ED.key, { oldClient: true }), new Date(), { live: true, main: main.view, mainRequired: true });
+  assert.equal(old.ok, true, JSON.stringify(old));
+  assert.deepEqual(old.rejected, []);
+  assert.equal(old.receipts.length, 2);
+  assert.deepEqual(hintsOf(old), [["proofs/x.lean", "already_on_main"], ["statements/s.lean", "already_on_main"]]);
+  const none = await acceptSubmission(new MemStore(), lookup, await body("alice", f, ED.key, { oldClient: true }), new Date(), { live: true, main: async () => null, mainRequired: true });
+  assert.equal(none.ok, true, "no index: an old client is receipted as before, never a 503");
+  // a client naming only one of the two answers gets only that one
+  const b1 = await body("alice", f); b1.accepts = ["already_on_main"];
+  const half = await acceptSubmission(new MemStore(), lookup, b1, new Date(), { live: true, main: async () => null, mainRequired: true });
+  assert.equal(half.ok, true, "no 503 for a client that did not name main_index_unavailable");
+  // refusable: false (a copy older than ON_MAIN_MAX_AGE_MS): no refusal; a new client gets the 503 (nothing received)
+  const oldCopy = async (paths) => ({ ...(await main.view(paths)), refusable: false, fresh: false });
+  const r = await acceptSubmission(new MemStore(), lookup, await body("alice", f), new Date(), { live: true, main: oldCopy, mainRequired: true });
+  assert.equal(r.status, 503);
+  assert.equal(r.error, "main_index_unavailable");
+  const r2 = await acceptSubmission(new MemStore(), lookup, await body("alice", f), new Date(), { live: true, main: oldCopy });
+  assert.equal(r2.ok, true);
+  assert.deepEqual(r2.rejected, [], "SUBMIT_FAIL_OPEN=1 and an old copy: nothing refused on it");
+  assert.equal(r2.receipts.length, 2);
 });
 
 test("the door fails closed (21 Dec): live, mainRequired and no usable copy of main = 503 main_index_unavailable, nothing received; an old copy refuses but hints nothing", async () => {
@@ -3325,6 +3351,30 @@ test("the D1 store's index snapshot at the door: one batch, null while a sync is
   assert.equal("mainHints" in r2, false);
 });
 
+test("desk-fail-closed r1 P1-B: a DELTA sync under way is read as it stands by the fail-closed readers (inProgress); a full load never is", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const s = new D1SubmitStore(d1(db));
+  const t0 = new Date("2026-12-04T00:00:00Z"), t1 = new Date(t0.getTime() + 1000), C1 = "1".repeat(40), C2 = "2".repeat(40), C3 = "3".repeat(40);
+  const chunk = (o) => ({ base: null, expect: null, syncId: "sync-ip-1", seq: 1, reset: false, more: false, observedAt: t0.toISOString(), added: [], removed: [], expectSync: null, ...o });
+  const row = (path) => ({ path, blob: "b".repeat(40), normLen: 10, addedAt: t0.toISOString() });
+  assert.equal(await s.mainSync(chunk({ commit: C1, reset: true, added: [row("proofs/a.lean"), row("statements/gone.lean")] }), t0), "ok");
+  // chunk 1 of C1 -> C2 (more: true): adds proofs/b.lean, removes statements/gone.lean
+  assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: "sync-ip-2", more: true, observedAt: t1.toISOString(), added: [row("proofs/b.lean")], removed: ["statements/gone.lean"] }), t1), "ok");
+  const paths = ["proofs/a.lean", "proofs/b.lean", "statements/gone.lean"];
+  assert.equal(await s.mainSnapshot(paths, t1), null, "every other reader: no snapshot while a sync is in progress");
+  const ip = await s.mainSnapshot(paths, t1, undefined, true);
+  assert.ok(ip, "the fail-closed readers: the index as it stands");
+  assert.equal(ip.commit, C1);
+  assert.deepEqual([...ip.files.keys()].sort(), ["proofs/a.lean", "proofs/b.lean"]);
+  // its last chunk publishes C2
+  assert.equal(await s.mainSync(chunk({ commit: C2, base: C1, syncId: "sync-ip-2", seq: 2, observedAt: t1.toISOString() }), t1), "ok");
+  assert.equal((await s.mainSnapshot(paths, t1)).commit, C2);
+  // a full load (reset: no published commit until its last chunk): no index even for inProgress
+  const t2 = new Date(t0.getTime() + 2000);
+  assert.equal(await s.mainSync(chunk({ commit: C3, expect: C2, reset: true, syncId: "sync-ip-3", more: true, observedAt: t2.toISOString(), added: [row("proofs/a.lean")] }), t2), "ok");
+  assert.equal(await s.mainSnapshot(paths, t2, undefined, true), null);
+});
+
 // --- the purge, round 2: never a receipt ever claimed or lapsed; the index generation; budgets; the cursor; the gate ---
 // a d1() whose batch runs `before` first (what another request does between the purge's reads and its writes)
 function d1Hooked(db, hook) {
@@ -3597,7 +3647,8 @@ test("the queue route: the purge's two actions behind the strict gate with the f
   const env = readFileSync(new URL("../lib/submitenv.ts", import.meta.url), "utf8");
   assert.match(env, /strictFloor: \(\) => theMark\(\)\.strictFloor!\(\)/);
   const submit = readFileSync(new URL("../app/api/submit/route.ts", import.meta.url), "utf8");
-  assert.match(submit, /return snap \? \{ commit: snap\.commit, files: snap\.files, normLen, isShorter \} : null;/, "the door's view: hints only");
+  // (since 21 Dec the door's view carries refusals too, from a copy at most ON_MAIN_MAX_AGE_MS old: desk-fail-closed)
+  assert.match(submit, /return \{ commit: snap\.commit, files: snap\.files, normLen, isShorter, fresh: age <= hintAge, refusable: age <= ON_MAIN_MAX_AGE_MS \};/, "the door's view");
   assert.doesNotMatch(submit, /MAIN_GEN_GUARD/, "no generation-guarded commit at the door");
   const store = readFileSync(new URL("../lib/submitstore.ts", import.meta.url), "utf8");
   assert.doesNotMatch(store, /purgeDead/, "no purge on the site's copy alone");

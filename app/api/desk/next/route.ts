@@ -33,7 +33,7 @@ import { settleLead } from "@/lib/biology-lead";
 import { leaseRef } from "@/lib/leaseref";
 import { deskFailOpen, submitStore } from "@/lib/submitenv";
 import type { DeskHold } from "@/lib/submitcore";
-import { knownHold, queueBudget, readDeskHolds, type Budget } from "@/lib/deskholds";
+import { knownHold, queueBudget, readDeskHolds, startBudget, type Budget } from "@/lib/deskholds";
 import { freshMainSnapshot } from "@/lib/mainindex";
 import { DeskUnknown, ON_MAIN_MAX_AGE_MS, pickOffMain, rememberOnMain, type OnMain } from "@/lib/deskonmain";
 
@@ -88,8 +88,13 @@ const stepUnderReview = (s: { id: string; parent: string }) => underReview(s.id)
 
 /** Which of these catalogue problems already have their proof (proofs/<id>.lean) on main, by the site's index of main
  * (lib/deskonmain.ts); null when the index cannot tell: the desk then hands out as before. */
+/** (desk-fail-closed r1 P1-C: each read of the index ends by ON_MAIN_READ_MS: past it, "cannot tell" (null), which the
+ * strict desk answers with a 503 rather than wait on D1; a delta sync under way is read as it stands, r1 P1-B) */
+const ON_MAIN_READ_MS = 2000;
 const proofsOnMain: OnMain = async (ids) => {
-  const snap = await freshMainSnapshot(submitStore(), ids.map((id) => `proofs/${id}.lean`), new Date(), ON_MAIN_MAX_AGE_MS);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const read = freshMainSnapshot(submitStore(), ids.map((id) => `proofs/${id}.lean`), new Date(), ON_MAIN_MAX_AGE_MS, true);
+  const snap = await Promise.race([read, new Promise<null>((res) => { timer = setTimeout(() => res(null), ON_MAIN_READ_MS); })]).finally(() => clearTimeout(timer));
   if (!snap) return null;
   return new Set(ids.filter((id) => snap.files.has(`proofs/${id}.lean`)));
 };
@@ -104,7 +109,7 @@ async function siteHeld(ids: string[], me: string, b: Budget): Promise<Map<strin
   if (!ids.length || b.spent) return null;
   const capped = pendingCapped();
   const all = [...new Set(ids.flatMap((id) => { const t = twinOf(id); return t ? [id, t] : [id]; }))];
-  const holds = await readDeskHolds(all.slice(0, 200).map(proofPathOf), me, capped, b);
+  const holds = await readDeskHolds(all.slice(0, 200).map(proofPathOf), me, capped, b, Date.now(), !deskFailOpen());
   if (!holds) return null;
   const out = new Map<string, SiteHold>();
   for (const id of ids) {
@@ -125,7 +130,7 @@ const siteHeldIds = (me: string, b: Budget): OnMain => async (ids) => {
 /** The end of the extra reads of the index after site holds used up the draws (lib/deskonmain.ts pickOffMain
  * `until`, review r3 P1-2): the request's queue budget, and at least EXTRA_MS more from now. */
 const EXTRA_MS = 1000;
-const heldUntil = (b: Budget) => Math.max(b.deadline, Date.now() + EXTRA_MS);
+const heldUntil = (b: Budget) => Math.max(startBudget(b), Date.now() + EXTRA_MS);
 /** Known held from memory, no read (lib/deskonmain.ts pickOffMain skips these before drawing). */
 const siteKnownHeld = (me: string) => {
   const capped = pendingCapped(), now = Date.now();
@@ -329,13 +334,17 @@ async function handle(req: Request) {
     }
     // Among equally crowded steps, send a new agent to one without a waiting submission when available.
     // never a step whose proof is already on main (lib/deskonmain.ts, fail open): none left, the problems as when no step is open
+    // (and, as every other pick since 21 Dec, never one a proof waiting in the site's queue keeps from this asker:
+    // desk-fail-closed r1 P2, the event's steps had no hold reader)
     const stepChoice = eventSteps.length ? await pickOffMain((skip) => pick(eventSteps.filter((s) => !skip.has(s.id)), crowd, pending), proofsOnMain,
-      undefined, undefined, undefined, undefined, undefined, !deskFailOpen()) : null;
+      undefined, undefined, siteHeldIds(handleName, qb), siteKnownHeld(handleName), heldUntil(qb), !deskFailOpen()) : null;
     // kind=impact: never one on main, nor one a proof waiting in the site's queue keeps from this asker (B(2), r2 P2)
     const choice = stepChoice ?? (kind === "impact"
       ? await pickOffMain((skip) => pick(cands.filter((id) => !skip.has(id)).map((id) => ({ id })), crowd), proofsOnMain,
         undefined, undefined, siteHeldIds(handleName, qb), siteKnownHeld(handleName), heldUntil(qb), !deskFailOpen())
-      : pick(cands.map((id) => ({ id })), crowd));
+      // the event's own problems: never one on main nor held either (desk-fail-closed r1 P2: a plain pick checked neither)
+      : await pickOffMain((skip) => pick(cands.filter((id) => !skip.has(id)).map((id) => ({ id })), crowd), proofsOnMain,
+        undefined, undefined, siteHeldIds(handleName, qb), siteKnownHeld(handleName), heldUntil(qb), !deskFailOpen()));
     if (choice) wanted = choice.id;
     else if (routeEvent) return json({ error: "event_nothing_open", hint: `Every problem of the event is solved or taken; the event runs until ${EVENT.end}.`, event: { title: EVENT.title, end: EVENT.end, ...(redirected ? { redirected: `${redirected} is not handed out during the event.` } : {}) } }, 404);
     else if (kind === "impact") return json({ error: "nothing_matches", hint: "Every problem of the impact list is solved or taken; try --kind open." }, 404);
