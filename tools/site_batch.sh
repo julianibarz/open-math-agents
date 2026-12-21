@@ -700,7 +700,7 @@ ms_gitdir() {
   if [[ ! -f $d/HEAD ]]; then
     rm -rf "$d.new" && ms_t git init -q --bare "$d.new" && mv "$d.new" "$d" || return 1
     if [[ -d $d.old ]]; then
-      for k in "$d.old"/oma-added "$d.old"/oma-normlen.*.tsv "$d.old"/oma-purge-last "$d.old"/oma-purge-len.*; do [[ -e $k ]] && mv "$k" "$d/"; done
+      for k in "$d.old"/oma-added "$d.old"/oma-normlen.*.tsv "$d.old"/oma-purge-last "$d.old"/oma-purge-skip "$d.old"/oma-purge-len.*; do [[ -e $k ]] && mv "$k" "$d/"; done
     fi
   fi
   rm -rf "$d.old"
@@ -1133,6 +1133,8 @@ PG_DIR="$BC/purge"
 # deleted, as main_sync.py's oma-normlen.<hash>.tsv): kept from pass to pass (21 Dec: each pass measured every blob
 # again, one lazy fetch each, and its first round ran out of time). Emptied past PG_LEN_MAX files. Set by purge_run.
 PG_LEN_MAX=100000
+# failed prefetches a purge pass tries at most (review r1 P1-1: one a round made 61 fetches a pass at 60 rounds)
+PG_PREFETCH_TRIES=2
 PG_LEN=""
 pg_lendir() { echo "$PG_LEN"; }
 # pg_secs: a blob read's time, at most 30 s, and always 10 s left after it for the round's purge_confirm
@@ -1165,8 +1167,8 @@ print("shorter" if m["shorter"](o, n) else "not_shorter", o)' "$ROOT/tools/proof
 # pg_prefetch: the blobs of main that this round must measure (proofs on main with other bytes, no length kept for them:
 # $PG_DIR/need, one id a line) fetched in ONE request, as git's own lazy fetch asks for missing objects (the ids on
 # stdin, a blob-less filter, no negotiation, protocol v2: wants only, no ref listed), within the round's time (at most
-# 120 s, 10 s always left). Fails (1) when it could not: the round's proofs to measure are then not judged (whole=0: the
-# cursors stay, the pass ends; never one fetch per blob, pg_len never fetches).
+# 120 s, 10 s always left). Fails (1) when it could not: the round's proofs to measure are then skipped this pass (never
+# one fetch per blob, pg_len never fetches); the offer stays whole and the cursors move on (21 Dec: they once stayed).
 pg_prefetch() {
   local s n
   n=$(wc -l < "$PG_DIR/need"); (( n > 0 )) || return 0
@@ -1180,7 +1182,7 @@ pg_prefetch() {
   fi
 }
 purge_run() {
-  local C0 lastf last round rounds ans sk n PC="" pobs="" k seq path blob len line mb conf=0 rej res cur whole pf h
+  local C0 lastf last round rounds ans sk n PC="" pobs="" k seq path blob len line mb conf=0 rej res cur whole pf h rc skip=0 skipf pftries=0
   local -a P=()
   local -A on=()
   rm -rf "${PG_DIR:?}"; mkdir -p "$PG_DIR" "$MS_DIR" || return 1
@@ -1200,6 +1202,16 @@ purge_run() {
       { grep -E "$SUB_RE" "$PG_DIR/diff" || true; } | awk 'NR <= 500' > "$PG_DIR/paths" || : > "$PG_DIR/paths"
     fi
   fi
+  # (the paths of proofs skipped by an earlier pass for want of main's blob, oma-purge-skip in --main-sync's own git dir:
+  # offered again first, as the paths main changed, so a skipped receipt never waits for the window to come round,
+  # which under steady arrivals it may never do: review r1 P1-2. At most 500 paths in all; the file is rewritten below
+  # with this pass's own skips)
+  skipf="$GD/oma-purge-skip"
+  if [[ -s $skipf ]]; then
+    { cat "$PG_DIR/paths"; grep -E "$SUB_RE" "$skipf" 2> /dev/null || true; } | awk 'NF && !seen[$0]++ && n++ < 500' > "$PG_DIR/paths.tmp" &&
+      mv -f "$PG_DIR/paths.tmp" "$PG_DIR/paths"
+  fi
+  : > "$PG_DIR/skipped"
   rounds=${SITE_PURGE_ROUNDS:-5}; [[ $rounds =~ ^[1-9][0-9]?$ ]] || rounds=5
   for (( round = 1; round <= rounds; round++ )); do
     (( ms_end - $(date +%s) >= 20 )) || { log "purge: no time for round $round"; break; }
@@ -1238,7 +1250,12 @@ purge_run() {
         [[ -n $mb && $mb != "$blob" && $path == proofs/* && $len =~ ^[0-9]{1,9}$ && $mb =~ ^[0-9a-f]{40}$ ]] || continue
         [[ -f $(pg_lendir)/$mb ]] || echo "$mb"
       done < "$PG_DIR/cands.tsv" | sort -u > "$PG_DIR/need.tmp" && mv -f "$PG_DIR/need.tmp" "$PG_DIR/need"
-      pf=1; pg_prefetch || pf=0
+      # (at most PG_PREFETCH_TRIES failed fetches a pass, review r1 P1-1: then no more fetches, the rounds go on with what
+      # needs no blob, the same bytes, statements, lengths kept)
+      pf=0
+      if (( pftries < PG_PREFETCH_TRIES )); then
+        if pg_prefetch; then pf=1; else pftries=$(( pftries + 1 )); fi
+      elif [[ -s $PG_DIR/need ]]; then log "purge: main's blobs not fetched again this pass ($pftries failed)"; fi
       while IFS=$'\t' read -r seq path blob len; do
         [[ $seq =~ ^[1-9][0-9]{0,15}$ && $path =~ $SUB_RE && $blob =~ ^[0-9a-f]{40}$ ]] || continue
         mb=${on[$path]:-}; [[ -n $mb ]] || continue   # not on main as fetched: not confirmed
@@ -1247,10 +1264,19 @@ purge_run() {
         elif [[ $len =~ ^[0-9]{1,9}$ ]]; then
           # (out of time: what is confirmed so far is sent, without the cursors: the rest is offered again)
           (( ms_end - $(date +%s) >= 15 )) || { whole=0; break; }
-          # (main's blobs not fetched: not judged, the offer not whole; the statements and same blobs still confirmed)
-          (( pf )) || [[ -f $PG_LEN/$mb ]] || { whole=0; continue; }
-          # (a proof not judged for want of time: as above, the offer not whole, its cursors not moved past it)
-          res=$(pg_len "$mb" "$len") || { (( $? == 2 )) && { whole=0; break; }; continue; }
+          # (main's blob not here (its prefetch failed): this proof skipped THIS pass, the offer still whole, so the
+          # cursors move on and the rest of the queue is reached; it is offered again when the window comes round. 21
+          # Dec: a stretch whose proofs could not be measured kept the cursors in place pass after pass, every pass
+          # re-offered it, and no receipt behind it (7,217 with main's own bytes) was ever offered)
+          (( pf )) || [[ -f $PG_LEN/$mb ]] || { skip=$(( skip + 1 )); echo "$path" >> "$PG_DIR/skipped"; continue; }
+          # (a read that failed with time left: the blob not here, skipped as above; one cut by the round's time: the
+          # offer not whole, its cursors not moved past it, the pass ends)
+          res=$(pg_len "$mb" "$len") || {
+            rc=$?
+            (( rc == 2 )) || continue
+            (( ms_end - $(date +%s) >= 15 )) && { skip=$(( skip + 1 )); echo "$path" >> "$PG_DIR/skipped"; continue; }
+            whole=0; break
+          }
           [[ $res =~ ^not_shorter\ ([0-9]+)$ ]] || continue
           jq -nc --argjson s "$seq" --arg p "$path" --argjson l "$len" --argjson m "${BASH_REMATCH[1]}" \
             '{seq: $s, path: $p, reason: "not_shorter", len: $l, mainLen: $m}' >> "$PG_DIR/confirmed"
@@ -1276,14 +1302,16 @@ purge_run() {
       # (this checkout's paths are offered again until a round that named them was confirmed whole)
       (( round == 1 && whole )) && { echo "$C0" > "$lastf.tmp" && mv "$lastf.tmp" "$lastf"; } 2> /dev/null
     else rej=0; fi
-    (( n == 0 )) || log "purge: round $round: $n offered, $k confirmed on main ${PC:0:12}, $rej rejected"
+    (( n == 0 )) || log "purge: round $round: $n offered, $k confirmed on main ${PC:0:12}, $rej rejected$( (( whole )) || echo ", cut by time: cursors kept")"
     (( whole )) || break
     cur=$(jq -r '.cursor // 0' <<< "$ans")
     # (the sweep reached the end of the queue, and the tail was drained: a tail cut by its share of the scan is asked
     # for again, whatever the sweep's place)
     [[ $cur == 0 && $(jq -r 'if .tailDone == false then "no" else "yes" end' <<< "$ans") == yes ]] && break
   done
-  log "purge: $conf queued receipt(s) rejected as on main"
+  # (this pass's skips, offered first by the next pass; none: the file removed)
+  if [[ -s $PG_DIR/skipped ]]; then sort -u "$PG_DIR/skipped" | awk 'NR <= 500' > "$skipf.tmp" && mv -f "$skipf.tmp" "$skipf"; else rm -f "$skipf"; fi
+  log "purge: $conf queued receipt(s) rejected as on main$( (( skip )) && echo ", $skip proof(s) not measured (main's blob not fetched): skipped until the window comes round")"
   return 0
 }
 # purge_bounded <seconds>: purge_run in a process of its own, never holding --main-sync's lock (fd 9), stopped at the

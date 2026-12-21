@@ -269,8 +269,9 @@ cp "$fx/rule/tools/prooflen.py" "$fx/repo/tools/prooflen.py"
 [[ $(confirmed | jq -c 'map(.seq)') == "[]" && ! -e $LD ]] && ok "prooflen.py changed: old lengths not used, deleted" ||
   fail "rule change: $(confirmed); $(grep purge "$fx/err"); $(ls "$MSG")"
 
-# 8f. main's blobs cannot be fetched at once: their proofs not judged (no blob read one by one, no cursors sent: the
-# pass ends), a statement in the same round still confirmed
+# 8f. main's blobs cannot be fetched at once: their proofs skipped this pass (no blob read one by one), a statement in
+# the same round still confirmed, and the offer still whole: the cursors sent, so the queue behind it is reached (21 Dec:
+# kept cursors re-offered the same stretch pass after pass and 7,217 same-blob receipts behind it were never offered)
 rm -f "$MOCK_SITE"/cands.*.json; rm -rf "$MSG"/oma-purge-len*
 offer 1 5 "$(cand 97 statements/st.lean "$(blob a)")" "$(cand 98 proofs/ns.lean "$(blob "$long -- i")" "$L" not_shorter)"
 mkdir -p "$fx/nofetch"
@@ -282,9 +283,37 @@ exec "$realgit" "\$@"
 EOF2
 chmod +x "$fx/nofetch/git"; rm -f "$fx/nofetch/reads"
 PATH="$fx/nofetch:$PATH" run --main-sync
-[[ $(confirmed | jq -c 'map(.seq)') == "[97]" && $(jq -c 'has("cursor") or has("tail")' "$MOCK_SITE/confirm.log") == false && ! -e $fx/nofetch/reads ]] &&
-  grep -q "could not be fetched: their proofs not judged" "$fx/err" && ok "blobs not fetched: proofs not judged, no reads one by one, no cursors" ||
+[[ $(confirmed | jq -c 'map(.seq)') == "[97]" && $(head -n 1 "$MOCK_SITE/confirm.log" | jq -c 'has("cursor") and has("tail")') == true && ! -e $fx/nofetch/reads ]] &&
+  grep -q "could not be fetched: their proofs not judged" "$fx/err" && grep -q "1 proof(s) not measured" "$fx/err" &&
+  ok "blobs not fetched: proofs skipped this pass, no reads one by one, the cursors sent" ||
   fail "prefetch failing: $(cat "$MOCK_SITE/confirm.log"); $(grep purge "$fx/err"); reads $(cat "$fx/nofetch/reads" 2>/dev/null)"
+
+# 8g. review r1: prefetch failing in every round: at most PG_PREFETCH_TRIES (2) fetches a pass, the rounds go on
+# (cursors sent each round) and same blobs still confirmed; the skipped proofs' paths kept (oma-purge-skip) and offered
+# first by the next pass, so they never wait for the window to come round
+rm -f "$MOCK_SITE"/cands.*.json; rm -rf "$MSG"/oma-purge-len* "$MSG/oma-purge-skip"
+offer 1 5 "$(cand 101 proofs/ns.lean "$(blob "$long -- r1")" "$L" not_shorter)"
+offer 2 6 "$(cand 102 proofs/nolen.lean "$(blob "$long -- r2")" "$L" not_shorter)"
+offer 3 7 "$(cand 103 proofs/sh.lean "$(blob "$long -- r3")" "$L" not_shorter)" "$(cand 104 statements/st.lean "$(blob a)")"
+offer 4 0
+cat > "$fx/nofetch/git" <<EOF2
+#!/bin/bash
+[[ " \$* " == *" --stdin origin "* ]] && { echo f >> "$fx/nofetch/fetches"; exit 128; }
+exec "$realgit" "\$@"
+EOF2
+chmod +x "$fx/nofetch/git"; rm -f "$fx/nofetch/fetches"
+PATH="$fx/nofetch:$PATH" SITE_PURGE_ROUNDS=5 run --main-sync
+nf=$(wc -l < "$fx/nofetch/fetches" 2>/dev/null || echo 0)
+[[ $nf == 2 && $(confirmed | jq -c 'map(.seq)') == "[104]" && $(grep -c '"cursor"' "$MOCK_SITE/confirm.log") -ge 3 ]] &&
+  grep -q "not fetched again this pass (2 failed)" "$fx/err" &&
+  [[ $(sort "$MSG/oma-purge-skip" | tr '\n' ' ') == "proofs/nolen.lean proofs/ns.lean proofs/sh.lean " ]] &&
+  ok "prefetch failing every round: 2 fetches, rounds go on, a statement confirmed, skipped paths kept" ||
+  fail "prefetch tries: $nf fetches; $(confirmed); $(cat "$MSG/oma-purge-skip" 2>/dev/null); $(grep purge "$fx/err")"
+rm -f "$MOCK_SITE"/cands.*.json
+PATH="$fx/nofetch:$PATH" SITE_PURGE_ROUNDS=1 run --main-sync
+[[ $(head -n 1 "$MOCK_SITE/candidates.log" | jq -c '.paths | sort') == '["proofs/nolen.lean","proofs/ns.lean","proofs/sh.lean"]' && ! -e $MSG/oma-purge-skip ]] &&
+  ok "the next pass offers the skipped paths first (and, none skipped now, forgets them)" ||
+  fail "skipped paths not offered: $(head -n 1 "$MOCK_SITE/candidates.log"); $(cat "$MSG/oma-purge-skip" 2>/dev/null)"
 
 # 9. a claim run never purges
 run
