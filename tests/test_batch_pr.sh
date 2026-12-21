@@ -827,7 +827,7 @@ d=$(cat "$fx/site-main-deadline" 2>/dev/null)
 [[ $(cat "$fx/site-map-budget" 2>/dev/null) == "60 60" ]] || fail "site_batch.sh's map budget in the loop: $(cat "$fx/site-map-budget" 2>/dev/null)"
 # (SITE_DEADLINE_AFTER_LOOP, batch-pr.yml's variable SHARD_SITE_DEADLINE_AFTER_LOOP for the loop's shards: that many
 # seconds after the loop's end; not a number: 4200, as before)
-for case in "600 600" "x9 4200"; do
+for case in "600 600" "0800 800" "x9 4200"; do
   set -- $case; rm -f "$fx/site-deadline"; : > "$fx/search.txt"; t0=$(date +%s)
   WS="$fx/ws" BC="$fx/bc" BATCH_LOOP_SECONDS=3 BATCH_IDLE_SLEEP=1 SITE_DEADLINE_AFTER_LOOP=$1 bash "$fx/repo/tools/batch_pr.sh" --loop > "$fx/out" 2> "$fx/err" || fail "loop, SITE_DEADLINE_AFTER_LOOP=$1: $(tail -5 "$fx/err")"
   rm -f "$fx/search.txt"
