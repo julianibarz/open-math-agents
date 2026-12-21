@@ -39,7 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Start clock (no close is started 13 minutes after it)
+      - name: Start clock (no close is started 10 minutes after it)
         run: echo "PHYSICS_JOB_START=$(date -u +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
@@ -84,5 +84,5 @@ jobs:
           # per run (every 10 minutes): the repository variable, else 5 (at most 30 new physics-check runs an hour)
           PHYSICS_RETRIGGER_MAX: ${{ vars.PHYSICS_RETRIGGER_MAX || '5' }}
           # no close is started this many seconds after the job's start (its timeout is 20 minutes)
-          PHYSICS_RETRIGGER_SECONDS: "780"
+          PHYSICS_RETRIGGER_SECONDS: "600"
         run: python3 -I base/tools/physics_merge.py --retrigger-only --scheduled

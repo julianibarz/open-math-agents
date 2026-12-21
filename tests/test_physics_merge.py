@@ -199,7 +199,7 @@ class FakeGH:
         # the pull requests as GitHub has them now (state, head, labels): writes change them
         self.ev = {}
         self.state = {p["number"]: {"state": p.get("state", "open"), "merged": False, "draft": bool(p.get("draft")),
-                                    "head": p["head"], "base": "main", "labels": list(p.get("labels", ()))} for p in prs}
+                                    "head": p["head"], "base": "main", "updated": OLD, "labels": list(p.get("labels", ()))} for p in prs}
 
     def apply(self, method, path, data):
         n = path.rstrip("/").split("/")
@@ -212,6 +212,8 @@ class FakeGH:
         if st is None:
             return
         ev = self.ev.setdefault(int(n[i + 1]), [])
+        if method in ("PATCH", "POST", "DELETE"):
+            st["updated"] = pm.time.time()
         if method == "PATCH" and not rest and data and "state" in data:
             if st["state"] != data["state"]:
                 ev.append(("closed" if data["state"] == "closed" else "reopened", None, pm.time.time()))
@@ -547,8 +549,18 @@ with tempfile.TemporaryDirectory() as root:
     g.ev[23] = [("labeled", pm.RT_PENDING, OLD)]
     out = []
     status = pm.run_pass(g, "retrigger", 0, root, out, retrigger_token="app-token", problems=rload, checks_var="1")
-    ok(status == 0 and len(closed(g)) == 1 and g.state[23]["state"] == "open" and g.state[23]["labels"] == [pm.RETRIGGERED]
-       and any("never closed it" in l for l in out), "re-trigger: labelled but never closed: settled, then re-triggered (once)")
+    ok(status == 0 and closed(g) == [] and g.state[23]["labels"] == [] and any("never closed it" in l for l in out),
+       "re-trigger: labelled but never closed: settled (pending goes), not re-triggered by the same pass")
+    status = pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", problems=rload, checks_var="1")
+    ok(status == 0 and len(closed(g)) == 1 and g.state[23]["state"] == "open" and g.state[23]["labels"] == [pm.RETRIGGERED],
+       "re-trigger: ... and re-triggered (once) by the next pass")
+    # (r5 P1-1) an old label but a recent change of the pull request (updated_at): the history may lag: unclear, kept
+    g = fake([c23], prs=[pr(23, "carol", h(23))])
+    g.state[23].update(labels=[pm.RT_PENDING], updated=pm.time.time() - 15)
+    g.ev[23] = [("labeled", pm.RT_PENDING, OLD)]
+    status = pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", problems=rload, checks_var="1")
+    ok(status == 1 and g.writes == [] and g.state[23]["labels"] == [pm.RT_PENDING],
+       "re-trigger: an old label on a pull request changed seconds ago (events may lag): kept, nothing closed")
 
     # a label that cannot be removed fails the run, and no new close is started
     class StuckLabel(FakeGH):
@@ -561,6 +573,8 @@ with tempfile.TemporaryDirectory() as root:
     g = StuckLabel([pr(23, "carol", h(23))], runs, {23: c23}, {"results": []})
     g.state[23]["labels"] = [pm.RT_PENDING]
     g.ev[23] = [("labeled", pm.RT_PENDING, OLD)]
+    g.prs.append(pr(24, "dave", h(24))); g.state[24] = dict(g.state[23], labels=[]); g.c[24] = c24
+    g.runs = dict(runs)
     out = []
     status = pm.run_pass(g, "retrigger", 0, root, out, retrigger_token="app-token", problems=rload, checks_var="1")
     ok(status == 1 and closed(g) == [] and any("could not be removed" in l for l in out),
@@ -630,9 +644,13 @@ with tempfile.TemporaryDirectory() as root:
     g.__class__ = FakeGH
     for n_ in g.ev:   # (the next run, ten minutes later: the history is complete)
         g.ev[n_] = [(e[0], e[1], e[2] - pm.SETTLE_AGE - 60) for e in g.ev[n_]]
+    for st_ in g.state.values():
+        st_["updated"] -= pm.SETTLE_AGE + 60
     status = pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", problems=rload, checks_var="1")
-    ok(status == 0 and g.state[311]["labels"] == [pm.RETRIGGERED] and g.state[312]["labels"] == [pm.RETRIGGERED],
-       "re-trigger: the next pass settles the unclear one, then re-triggers both")
+    ok(status == 0 and g.state[311]["labels"] == [] and g.state[312]["labels"] == [pm.RETRIGGERED],
+       "re-trigger: the next pass settles the unclear one (pending goes) and re-triggers the other")
+    status = pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", problems=rload, checks_var="1")
+    ok(status == 0 and g.state[311]["labels"] == [pm.RETRIGGERED], "re-trigger: the settled one is re-triggered by the run after")
 
     # retrigger mode settles pending ones even with budget 0
     g = fake([c23], prs=[pr(23, "carol", h(23))])
@@ -1181,7 +1199,7 @@ ok(all(re.match(r"^\s*([A-Z_]+|if|group):", l) for l in rw.splitlines() if "${{"
 for wf_name, ignore in (("test.yml", "evidence/physics/**"), ("codeql-python.yml", "!evidence/physics/**")):
     text = open(os.path.join(HERE, "..", ".github", "workflows", wf_name), encoding="utf-8").read()
     ok(ignore in text and yaml_parses(text), f"{wf_name}: parses, and a physics contribution (re-triggered by reopening) does not start it")
-ok("PHYSICS_JOB_START=$(date -u +%s)" in rw.split("actions/checkout@", 1)[0] and 'PHYSICS_RETRIGGER_SECONDS: "780"' in rw
+ok("PHYSICS_JOB_START=$(date -u +%s)" in rw.split("actions/checkout@", 1)[0] and 'PHYSICS_RETRIGGER_SECONDS: "600"' in rw
    and '".github/physics-priority"' in r_on and "push:" in r_on, "physics-retrigger: the clock starts with the job; a switch or list push starts a pass")
 pf = os.path.join(HERE, "..", ".github", "physics-priority")
 ok(not os.path.exists(pf) or all(re.fullmatch(r"\s*(#.*)?|[0-9]+\s*(#.*)?", l) for l in open(pf, encoding="utf-8").read().splitlines()),
@@ -1284,9 +1302,9 @@ with tempfile.TemporaryDirectory() as d:
         _seen.update(k, mode=mode, read=gh.rt, write=gh.wt)
         return 0
     pm.run_pass = _capture
-    os.environ.update(GH_READ_TOKEN="app", PHYSICS_RETRIGGER_MAX="5", PHYSICS_JOB_START="1000", PHYSICS_RETRIGGER_SECONDS="780")
+    os.environ.update(GH_READ_TOKEN="app", PHYSICS_RETRIGGER_MAX="5", PHYSICS_JOB_START="1000", PHYSICS_RETRIGGER_SECONDS="600")
     ok(pm.main(["--retrigger-only", "--scheduled"]) == 0 and _seen["mode"] == "retrigger" and _seen["retrigger_token"] == "app"
-       and _seen["retrigger_max"] == 5 and _seen["deadline"] == 1780 and _seen["write"] == "t",
+       and _seen["retrigger_max"] == 5 and _seen["deadline"] == 1600 and _seen["write"] == "t",
        "scheduled re-trigger job under apply: retrigger mode, App token, the cap, a deadline from the job's start")
     pm.run_pass = _real_pass
     pm.subprocess.run = lambda *a, **k: _P(1, err=b"HTTP 404: Not Found")
