@@ -321,13 +321,120 @@ class HandoffTest(unittest.TestCase):
         self.assertFalse(path.exists())
         self.assertEqual(self.git(self.consumer, 'cat-file', 'blob', blob), 'pending loose object')
 
+    def test_leftover_git_temp_objects_do_not_stall_capacity_compaction(self):
+        objects = self.consumer / '.git/objects'
+        blobs = [self.git(self.consumer, 'hash-object', '-w', '--stdin', data=f'pending {n}'.encode())
+                 for n in range(4)]
+        for blob in blobs:
+            os.utime(objects / blob[:2] / blob[2:], (1, 1))
+        (objects / '3b').mkdir(exist_ok=True)
+        # On-disk residue from the reviewer's killed hash-object -w --stdin.
+        stale = objects / '3b/tmp_obj_uVXxoh'
+        stale.write_bytes(b'partial loose object')
+        os.utime(stale, (1, 1))
+        recent = objects / '3b/tmp_obj_ABC123'
+        recent.write_bytes(b'recent partial object')
+        unknown = objects / '3b/not-an-object'
+        unknown.write_bytes(b'leave untouched')
+        with patch.object(handoff, 'MAX_REPO_FILES', 10):
+            handoff.check_repo_capacity(self.consumer)
+            handoff.check_repo_capacity(self.consumer)
+        self.assertFalse(stale.exists())
+        self.assertEqual(recent.read_bytes(), b'recent partial object')
+        self.assertEqual(unknown.read_bytes(), b'leave untouched')
+        self.assertFalse((self.consumer / '.git/oma-compaction-retry').exists())
+        self.assertEqual(len(list((objects / 'pack').glob('pack-*.pack'))), 1)
+        for n, blob in enumerate(blobs):
+            self.assertEqual(self.git(self.consumer, 'cat-file', 'blob', blob), f'pending {n}')
+            self.assertFalse((objects / blob[:2] / blob[2:]).exists())
+
+    def test_stale_git_temps_reclaimed_before_caps_even_during_retry_backoff(self):
+        objects = self.consumer / '.git/objects'
+        (objects / '3b').mkdir()
+        now = time.time()
+        retained = [objects / name for name in ('3b/tmp_obj_new123', 'pack/tmp_pack_new123',
+                                                '3b/tmp_obj_bound1', 'pack/tmp_obj_other1')]
+        for path in retained:
+            path.write_bytes(b'x')
+            os.utime(path, (now, now))
+        boundary = now - handoff.GIT_TEMP_GRACE
+        os.utime(retained[2], (boundary, boundary))
+        os.utime(retained[3], (boundary - 1, boundary - 1))
+        stale = [objects / (f'3b/tmp_obj_{n:06d}' if n % 2 else f'pack/tmp_pack_{n:06d}')
+                 for n in range(12)]
+        for path in stale:
+            path.write_bytes(b'x' * 128)
+            os.utime(path, (boundary - 1, boundary - 1))
+        retry = self.consumer / '.git/oma-compaction-retry'
+        retry.touch()
+        os.utime(retry, (now, now))
+        with patch.object(handoff.time, 'time', return_value=now), \
+                patch.object(handoff, 'MAX_REPO_BYTES', 4), patch.object(handoff, 'MAX_REPO_FILES', 4), \
+                patch.object(handoff, 'compact_packs', side_effect=AssertionError('retry backoff')):
+            handoff.check_repo_capacity(self.consumer)
+            for extra in ({'extra_files': 1}, {'extra_bytes': 1}):
+                with self.assertRaisesRegex(handoff.Hold, 'capacity'):
+                    handoff.check_repo_capacity(self.consumer, **extra)
+        self.assertTrue(all(not path.exists() for path in stale))
+        self.assertTrue(all(path.read_bytes() == b'x' for path in retained))
+        self.assertTrue(retry.exists())
+
+    def test_direct_compaction_reclaims_stale_git_temps_without_objects(self):
+        objects = self.consumer / '.git/objects'
+        (objects / '3b').mkdir()
+        stale = [objects / name for name in ('3b/tmp_obj_uVXxoh', 'pack/tmp_pack_aBC123')]
+        for path in stale:
+            path.write_bytes(b'partial')
+            os.utime(path, (1, 1))
+        handoff.compact_packs(self.consumer)
+        self.assertTrue(all(not path.exists() for path in stale))
+        self.assertFalse((self.consumer / '.git/oma-compaction').exists())
+
+    def test_git_temp_cleanup_does_not_follow_symlinks(self):
+        outside = self.root / 'outside'
+        outside.mkdir()
+        target = outside / 'tmp_obj_uVXxoh'
+        target.write_bytes(b'untouched')
+        os.utime(target, (1, 1))
+        directory = self.consumer / '.git/objects/3b'
+        directory.symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(handoff.Hold, 'unsafe'):
+            handoff.check_repo_capacity(self.consumer)
+        self.assertEqual(target.read_bytes(), b'untouched')
+        directory.unlink()
+        directory.mkdir()
+        link = directory / target.name
+        link.symlink_to(target)
+        with self.assertRaisesRegex(handoff.Hold, 'unsafe'):
+            handoff.check_repo_capacity(self.consumer)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(target.read_bytes(), b'untouched')
+
     def test_disabled_compaction_does_not_touch_loose_objects(self):
         blob = self.git(self.consumer, 'hash-object', '-w', '--stdin', data=b'loose')
-        with patch.dict(os.environ, {'OMA_PUBLISHER_MIRROR': '0'}), \
-                patch.object(handoff, '_stream', side_effect=AssertionError('maintenance')):
-            handoff.compact_packs(self.consumer)
-            handoff.check_repo_capacity(self.consumer)
-        self.assertTrue((self.consumer / '.git/objects' / blob[:2] / blob[2:]).exists())
+        gitdir = self.consumer / '.git'
+        for name in (f'objects/{blob[:2]}/tmp_obj_uVXxoh', 'objects/pack/tmp_pack_aBC123'):
+            path = gitdir / name
+            path.write_bytes(b'partial')
+            os.utime(path, (1, 1))
+
+        def snapshot():
+            return {str(path.relative_to(gitdir)): (path.read_bytes(), path.stat().st_mtime_ns)
+                    for path in gitdir.rglob('*') if path.is_file()}
+
+        original = snapshot()
+        for value in (None, '0'):
+            with self.subTest(switch=value), patch.dict(os.environ), \
+                    patch.object(handoff, '_stream', side_effect=AssertionError('maintenance')):
+                os.environ.pop('OMA_PUBLISHER_MIRROR', None)
+                if value is not None:
+                    os.environ['OMA_PUBLISHER_MIRROR'] = value
+                handoff.compact_packs(self.consumer)
+                handoff.check_repo_capacity(self.consumer)
+                with patch.object(handoff, 'MAX_REPO_BYTES', 1):
+                    with self.assertRaisesRegex(handoff.Hold, 'capacity'):
+                        handoff.check_repo_capacity(self.consumer)
+            self.assertEqual(snapshot(), original)
 
     def test_incremental_compaction_leaves_large_base_bytes_and_index_untouched(self):
         base = random.Random(7).randbytes(256 * 1024)

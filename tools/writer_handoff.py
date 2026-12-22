@@ -36,6 +36,7 @@ SPOOL_GRACE = 3600
 # pack-objects writes its own index, avoiding that second inflation pass.
 COMPACT_SECONDS = 900
 COMPACT_RETRY_SECONDS = 3600
+GIT_TEMP_GRACE = 3600
 
 
 class ObjectTimeout(Hold):
@@ -148,8 +149,34 @@ def _clean_orphans(directory, pattern='oma-handoff-*-tmp*'):
             path.unlink()
 
 
+def _clean_git_temps(objects):
+    """Reclaim stale Git scratch files under private checkout ownership."""
+    if objects.is_symlink():
+        raise Hold('unsafe object storage entry')
+    if not objects.exists():
+        return
+    cutoff = time.time() - GIT_TEMP_GRACE
+    with os.scandir(objects) as directories:
+        for directory in directories:
+            if not directory.is_dir(follow_symlinks=False):
+                continue
+            if re.fullmatch(r'[0-9a-f]{2}', directory.name):
+                prefix = 'tmp_obj_'
+            elif directory.name == 'pack':
+                prefix = 'tmp_pack_'
+            else:
+                continue
+            with os.scandir(directory.path) as entries:
+                for entry in entries:
+                    if (entry.name.startswith(prefix) and entry.is_file(follow_symlinks=False)
+                            and entry.stat(follow_symlinks=False).st_mtime < cutoff):
+                        Path(entry.path).unlink(missing_ok=True)
+
+
 def check_repo_capacity(repo, extra_bytes=0, extra_files=0, extra_packs=0):
     """No deletion of reachable, pending, or recovery objects on capacity pressure."""
+    if enabled():
+        _clean_git_temps(Path(repo) / '.git/objects')
     if enabled() and (Path(repo) / '.git/oma-compaction').exists():
         # A killed pack-objects leaves its scratch pack in the object store,
         # even when its output prefix is elsewhere. Ownership excludes Git children.
@@ -191,6 +218,7 @@ def compact_packs(repo):
     if not enabled():
         return
     gitdir = Path(repo) / '.git'
+    _clean_git_temps(gitdir / 'objects')
     packdir = gitdir / 'objects/pack'
     # Capacity checks can run inside hydrate_packs with a live download here.
     _clean_orphans(gitdir, 'oma-handoff-compact-tmp*')
@@ -221,7 +249,9 @@ def compact_packs(repo):
                         raise Hold('publisher compaction exceeds its object bound')
                     oids.write((oid + '\n').encode())
                 for path in (gitdir / 'objects').glob('[0-9a-f][0-9a-f]/*'):
-                    record(path.parent.name + path.name)
+                    oid = path.parent.name + path.name
+                    if OID.fullmatch(oid) and not path.is_symlink() and path.is_file():
+                        record(oid)
                 for path in old:
                     with path.with_suffix('.idx').open('rb') as index:
                         _lines(repo, ['show-index'], lambda line: record(line.split()[1]),
