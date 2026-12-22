@@ -1,0 +1,2232 @@
+diff --git a/.github/batch-check-round b/.github/batch-check-round
+index 5df56fd..a3d5919 100644
+--- a/.github/batch-check-round
++++ b/.github/batch-check-round
+@@ -1,4 +1,4 @@
+-20
++0
+ 
+ Pull requests the batch checker checks per hour (.github/batch_round.py reads the first number; 0 stops it).
+-22 Dec: 20 for the first round, then 60, then 120 while GitHub's 429s stay rare. A change here starts a run.
++Enable in a separate commit after review. A change here starts a run.
+diff --git a/.github/batch_round.py b/.github/batch_round.py
+index 8f358c4..426af48 100644
+--- a/.github/batch_round.py
++++ b/.github/batch_round.py
+@@ -12,10 +12,12 @@ the merged files their checks need reach them as the artifact bsource.
+   .github/batch-check-first.tsv  pull requests to check first: number and head
+ 
+ Order: the listed ones as listed, then data/verification_priority.txt, then every open one with no verdict, oldest
+-first (what tools/batch_census.sh lists in recheck.tsv counts as without one). One the merger has already answered is
++first, resuming at round-next after a bounded scan (what tools/batch_census.sh lists in recheck.tsv counts as without one).
++One the merger has already answered is
+ never taken. One that a round took without giving its verdict (a job died, a fault) is taken again: three times, then
+ once a day, and the run's summary names those waiting for that. One pull request never stops a round: one that cannot
+-be prepared, whose file is larger than the site accepts (FILE_BYTES; its size is asked first, one API call each) or
++be prepared, whose file is larger than the checker's per-problem limit (tools/large_proofs.txt; its size is asked first,
++one API call each) or
+ whose checks would read too many merged files (OWN) is left out of it, and that counts as a try.
+ A read that GitHub refuses is asked again, for 12 minutes in all; refused to the end, the census job fails, no other job
+ starts, and no pull request gets a verdict, a fault or a try counted.
+@@ -37,14 +39,18 @@ from urllib.parse import quote
+ 
+ SHARDS = 16         # jobs at most (tools/batch_check_yml.py SHARDS)
+ MOST = 240          # pull requests in one round at most, whatever the control file says
++BACKFILL = 3        # merge-commit fetches per round at most, including listing retries
++PENDING = 6 * 3600  # an unreported answer reserves its path for at most the census recovery window
+ TIMES = 3           # rounds that may take a pull request without a verdict before it is taken once a day only
+ DAY = 86400
+ OWN = 500           # merged files the checks of one pull request may read
+ ALL = 3000          # and those of one round: above it, the pull request that asks for the most is left out
+-FILE_BYTES = 1_900_000     # a pull request's file, at most: the site's own limit (lib/submitcore.ts LIMITS.fileBytes)
+ ROUND_BYTES = 40_000_000   # and those of one round together: above it, the largest is left out
+ PATIENCE = 720      # seconds this script may spend in pauses and in reads that timed out, in all
+ CATALOGUE = "data/catalog.json"
++CHECK_TOOLS = {"tools/lint.py", "tools/prooflen.py", "tools/proof_checkout.py", "tools/check.sh",
++               "tools/large_proofs.txt"}
++LEAN_CHECK_TOOLS = {"oma_stage.lean", "oma_guard.lean", "oma_audit.lean"}
+ FILE = re.compile(r"(proofs|reductions|statements)/[A-Za-z0-9_.'-]+\.lean")
+ REFUSED = re.compile(r"returned error: (429|5\d\d)|HTTP (429|5\d\d)|Too Many Requests|rate limit|unable to access|"
+                      r"RPC failed|\bEOF\b|hung up|unexpected disconnect|connecti(on|ng)|dial tcp|handshake|timed out", re.I)
+@@ -110,6 +116,34 @@ def heads(path):
+             if len(r) > 1 and re.fullmatch(r"[1-9]\d*", r[0]) and re.fullmatch(r"[0-9a-f]{40}", r[1])}
+ 
+ 
++def complete_census(out):
++    """Only explicit successful reads can authorize a round or a replacement bcensus."""
++    for name in ("prev-ok", "artifacts-ok", "checkpoint-ok", "rejections-ok"):
++        if not (out / name).is_file() or (out / name).read_text().strip() != "ok":
++            raise Failed(f"incomplete census: missing {name}")
++    if (out / "rejection-gaps.tsv").exists() or (out / "rej-partial.tsv").exists():
++        raise Failed("incomplete census: rejection history has gaps")
++    # Empty tables are legitimate, but a missing, truncated or malformed table is not.
++    for name, pattern in {
++        "reviewed.tsv": r"[1-9]\d*\t[0-9a-f]{40}\n",
++        "done.tsv": r"[1-9]\d*\t[0-9a-f]{40}\t\d+(?:\t[^\t\n]*)?\n",
++        "tried.tsv": r"[1-9]\d*\t[0-9a-f]{40}\t\d+\t\d+\n",
++        "recheck.tsv": r"[1-9]\d*\t[0-9a-f]{40}\t\d+\n",
++        "green-queue.tsv": r"(?:\d+|[1-9]\d*\t[0-9a-f]{40})\n",
++        "rej.tsv": r"[1-9]\d*\t[0-9a-f]{40}\t[^\t\n]*(?:\tgreen)?\n",
++        "round-at": r"\d+\n",
++        "round-next": r"[1-9]\d*\n",
++    }.items():
++        if name == "round-next" and not (out / name).exists():
++            continue  # optional until a bounded scan leaves candidates for the next round
++        try:
++            rows = (out / name).read_text().splitlines(keepends=True)
++        except OSError as error:
++            raise Failed(f"incomplete census: {name}") from error
++        if any(not re.fullmatch(pattern, row) for row in rows) or (name in ("round-at", "round-next") and len(rows) != 1):
++            raise Failed(f"incomplete census: malformed {name}")
++
++
+ def size(per_hour, last, now):
+     """The round's share of the hour since the last one, so that the rate holds however often the workflow starts."""
+     return min(MOST, int(per_hour * min(3600, max(0, now - last)) / 3600))
+@@ -119,7 +153,7 @@ def choose(out, open_heads, first, hints, hold, now):
+     """Every pull request a round may take, in order: [(number, head)]."""
+     done, reviewed, queued, recheck, tried = (heads(out / name) for name in (
+         "done.tsv", "reviewed.tsv", "green-queue.tsv", "recheck.tsv", "tried.tsv"))
+-    rejected = {**heads(out / "rej.tsv"), **heads(out / "rej-partial.tsv")}
++    rejected = heads(out / "rej.tsv")
+     found, given_up = [], []
+     for key in open_heads:
+         if key in reviewed or key in queued or f"|{key[0]}@{key[1]}|" in hold:
+@@ -172,7 +206,45 @@ def size_of(name, merge, blob):
+     return int(size)
+ 
+ 
+-def files(taken, merges):
++def file_limit(name):
++    """The same proof-only exceptions and bounds as tools/lint.py."""
++    cap = 512
++    if name.startswith("proofs/"):
++        problem = name[len("proofs/"):-len(".lean")]
++        for row in table(Path(__file__).resolve().parents[1] / "tools/large_proofs.txt"):
++            row = " ".join(row).split("#", 1)[0].split()
++            if len(row) == 2 and row[0] == problem and row[1].isdigit():
++                cap = max(cap, min(int(row[1]), 4096))
++    return cap * 1024
++
++
++def main_changes(current_main):
++    """Changed blobs between the census checkout and the current main read with the PR refs, once per observed main.
++
++    Raw, recursive, rename-free output includes additions, removals and same-name replacements; comparing
++    inventories of path names would miss a shorter proof replacing the old blob. No blobs are fetched here.
++    """
++    rows = local("diff-tree", "-r", "--raw", "--no-renames", "--no-abbrev", "-z",
++                 f"HEAD..{current_main}").split("\0")[:-1]
++    changed = set()
++    for header, name in zip(rows[::2], rows[1::2]):
++        before_mode, after_mode, before_blob, after_blob, _ = header.split()
++        if before_blob != after_blob or before_mode[1:] != after_mode:
++            changed.add(name)
++    return changed
++
++
++def module_paths(names):
++    # tools/check.sh copy_library: two old names can give the same module; both are read then.
++    modules = {}
++    for name in names:
++        if name.startswith(("statements/", "reductions/")) and name.endswith(".lean"):
++            plain = re.sub(r"[^A-Za-z0-9]", "_", name.split("/", 1)[1][:-5])
++            modules.setdefault(("S_" if name[0] == "s" else "R_") + plain, []).append(name)
++    return modules
++
++
++def files(taken, merges, seen, unreported, module, changed, used_before=(), bytes_before=0):
+     """({key: its file, or "-" when the merge changes something else}, the merged files their checks read, {key: why it
+     is left out of this round}), all fetched.
+ 
+@@ -180,25 +252,20 @@ def files(taken, merges):
+     seven times in a row), and a check reads a few: those the linter wants (tools/proof_checkout.py) and every module
+     of theirs that a file names, directly or not. A module main does not have stays missing, as in a full checkout."""
+     from proof_checkout import lint_prerequisites
+-    module = {}   # (tools/check.sh copy_library: two old names can give the same module; both are read then)
+-    for name in local("ls-tree", "-z", "--name-only", "HEAD", "statements/", "reductions/").split("\0"):
+-        if name.endswith(".lean"):
+-            plain = re.sub(r"[^A-Za-z0-9]", "_", name.split("/", 1)[1][:-5])
+-            module.setdefault(("S_" if name[0] == "s" else "R_") + plain, []).append(name)
+-    path, needs, used, sizes, parents, left = {}, {}, {}, {}, {}, {}
++    path, needs, used, sizes, parents, left, dependencies = {}, {}, {}, {}, {}, {}, {}
++    changed_modules = module_paths(changed)
++    budget_full = False
++    stale = "checker inputs differ between the census snapshot and current main"
+ 
+     def leave(key, why):
+         left[key] = why
+-        for part in (path, needs, used, sizes):
++        for part in (path, needs, used, sizes, dependencies):
+             part.pop(key, None)
+         log(f"#{key[0]}: {why}, left out of this round")
+ 
+     for row in local("log", "--no-walk=unsorted", "--format=%H %P", *(merges[key] for key in taken)).splitlines():
+         commit, *parents[commit] = row.split()
+-    # when main's commits were made: the one read, and those GitHub merged with
+-    made = {commit: int(at) for commit, at in (row.split() for row in local(
+-        "log", "--no-walk=unsorted", "--format=%H %ct", "HEAD", *(p[0] for p in parents.values() if p)).splitlines())}
+-    read_at = made[local("rev-parse", "HEAD").strip()]
++    seen = set(seen)
+     for key in taken:
+         merge = merges[key]
+         if len(parents[merge]) != 2 or parents[merge][1] != key[1]:
+@@ -207,35 +274,57 @@ def files(taken, merges):
+         try:
+             change = local("diff-tree", "-r", "--no-renames", "--name-status", "-z", parents[merge][0], merge)
+             change = change.split("\0")[:-1]
++            if not any(name.startswith(("proofs/", "statements/", "reductions/")) for name in change[1::2]):
++                continue
++            if any(name.startswith("data/") or name in CHECK_TOOLS or name.rsplit("/", 1)[-1] in LEAN_CHECK_TOOLS
++                   for name in changed):
++                leave(key, stale)
++                continue
++            dependencies[key] = set(change[1::2])  # includes statements, even though --base-paths emits none for them
++            for name in change[1::2]:
++                if FILE.fullmatch(name):
++                    dependencies[key].update(lint_prerequisites(name))
++                    asked = subprocess.run([sys.executable, "-IB", "tools/lint.py", "--base-paths", name],
++                                           stdout=subprocess.PIPE, text=True, check=True).stdout
++                    dependencies[key].update(asked.splitlines())
++            if changed & dependencies[key]:
++                leave(key, stale)
++                continue
+             path[key], needs[key], used[key] = "-", set(), {}
+             if len(change) == 2 and change[0] in "AM" and FILE.fullmatch(change[1]):
+                 name = path[key] = change[1]
++                if name in seen or unreported.get(name, int(key[0])) < int(key[0]):
++                    for part in (path, needs, used, dependencies):
++                        part.pop(key, None)
++                    log(f"#{key[0]}: {name} has an earlier pending filing or is already in this round")
++                    continue
++                seen.add(name)
+                 root = name.split("/", 1)[1].split(".", 1)[0]
+                 wanted = [*lint_prerequisites(name), CATALOGUE]   # what the linter knows a problem by
+-                known, base = tree("HEAD", wanted), parents[merge][0]
+-                newer = tree(base, wanted) if made[base] >= read_at else {}
+-                if newer.keys() - known.keys() or newer and newer.get(CATALOGUE) != known.get(CATALOGUE):
+-                    # never "send the statement first" or "unknown problem" for what main holds by now
+-                    leave(key, "main received its problem, statement or reduction, or another catalogue, after this run read it")
+-                    continue
++                known = tree("HEAD", wanted)
+                 used[key] = {name: blob for name, blob in known.items() if name.startswith(("statements/", "reductions/"))}
+                 on_main = tree("HEAD", [name, f"content/proposals/{root}.json", f"content/physics/problems/{root}.json"])
+                 own = tree(merge, [name])
+-                needs[key] = {*own.values(), *on_main.values()}
+-                if own:
+-                    sizes[key] = size_of(name, merge, own[name])
+-                    if sizes[key] > FILE_BYTES:
+-                        leave(key, f"its file has {sizes[key]:,} bytes, more than the {FILE_BYTES:,} the site accepts")
++                if not own:
++                    raise ValueError("the submitted path is not a blob")
++                needs[key] = {*own.values(), *on_main.values(),
++                              *(blob for name, blob in known.items() if name != CATALOGUE)}
++                sizes[key] = size_of(name, merge, own[name])
++                limit = file_limit(name)
++                if sizes[key] > limit:
++                    leave(key, f"its file has {sizes[key]:,} bytes, more than the checker limit of {limit:,}")
+         except Refused:
+             raise
+         except Exception as error:   # whatever one pull request holds, the others are checked
+             leave(key, f"not prepared ({type(error).__name__}: {str(error)[:200]!a})")
+-    while sum(sizes.values()) > ROUND_BYTES:
++    while sizes and bytes_before + sum(sizes.values()) > ROUND_BYTES:
++        budget_full = True
+         most = max(sizes, key=sizes.get)
+         leave(most, f"the round's files have more than {ROUND_BYTES:,} bytes together, {sizes[most]:,} of them in its own")
+     read = {}
+     while True:
+-        while len(set().union(*used.values())) > ALL:
++        while used and len(set(used_before).union(*used.values())) > ALL:
++            budget_full = True
+             most = max(used, key=lambda key: len(used[key]))
+             leave(most, f"the round's checks would read more than {ALL} merged files, {len(used[most])} of them for it")
+         want = {i for key in path for i in (*needs[key], *used[key].values())}
+@@ -250,10 +339,15 @@ def files(taken, merges):
+                 more = set()
+                 for blob in {*needs[key], *used[key].values()}:
+                     if blob not in read:
+-                        words = set(re.findall(r"\b[SR]_[A-Za-z0-9_]+", local("cat-file", "blob", blob)))
+-                        read[blob] = {name for word in words for name in module.get(word, ())}
+-                    more |= read[blob] - {*used[key]} - {path[key]}
+-                if len(used[key]) + len(more) > OWN:
++                        read[blob] = set(re.findall(r"\b[SR]_[A-Za-z0-9_]+", local("cat-file", "blob", blob)))
++                    more |= {name for word in read[blob]
++                             for name in (*module.get(word, ()), *changed_modules.get(word, ()))}
++                dependencies[key].update(more)
++                dependencies[key].update(used[key])
++                more -= {*used[key], path[key]}
++                if changed & dependencies[key]:
++                    leave(key, stale)
++                elif len(used[key]) + len(more) > OWN:
+                     leave(key, f"its checks would read more than {OWN} merged files")
+                 elif more:
+                     used[key].update(tree("HEAD", sorted(more)))
+@@ -261,39 +355,86 @@ def files(taken, merges):
+             except Exception as error:
+                 leave(key, f"not prepared ({type(error).__name__}: {str(error)[:200]!a})")
+         if not found:
+-            return path, sorted(set().union(*used.values())), left
++            return path, sorted(set().union(*used.values())), left, sum(sizes.values()), budget_full
+ 
+ 
+ def read_round(out, count, first, hints, hold, now):
+     """([(number, head, merge commit, file)] of this round, the merged files their checks read, {key: why left out})."""
++    compared_main = None
++    remaining = BACKFILL
++    resume = table(out / "round-next")
++    module = module_paths(local("ls-tree", "-z", "--name-only", "HEAD", "statements/", "reductions/").split("\0"))
+     for attempt in range(3):
+         refs = {"head": {}, "merge": {}}
+-        for row in remote("ls-remote", "origin", "refs/pull/*/head", "refs/pull/*/merge").splitlines():
++        current_main = None
++        for row in remote("ls-remote", "origin", "refs/heads/main", "refs/pull/*/head", "refs/pull/*/merge").splitlines():
++            if found := re.fullmatch(r"([0-9a-f]{40})\trefs/heads/main", row):
++                current_main = found[1]
+             if found := re.fullmatch(r"([0-9a-f]{40})\trefs/pull/([1-9]\d*)/(head|merge)", row):
+                 refs[found[3]][found[2]] = found[1]
++        if current_main is None:
++            raise Failed("current main missing from the ref listing")
++        if current_main != compared_main:
++            if current_main != local("rev-parse", "HEAD").strip():
++                remote("fetch", "-q", "--no-tags", "--no-write-fetch-head", "--depth", "1", "--filter=blob:none",
++                       "origin", current_main)
++            changed = main_changes(current_main)
++            compared_main = current_main
++        global_change = any(name.startswith("data/") or name in CHECK_TOOLS or name.rsplit("/", 1)[-1] in LEAN_CHECK_TOOLS
++                            for name in changed)
+         # GitHub keeps refs/pull/<n>/merge only while the pull request is open and can be merged.
+         merges = {(number, refs["head"][number]): merge for number, merge in refs["merge"].items()
+                   if number in refs["head"]}
+-        taken = choose(out, merges, first, hints, hold, now)[:count]
+-        if not taken:
+-            return [], [], {}
++        candidates = choose(out, merges, first, hints, hold, now)
++        if candidates and resume:
++            number = resume[0][0]
++            start = next((i for i, key in enumerate(candidates) if key[0] == number), None)
++            if start is None:  # the saved PR closed or received a verdict: continue with its numeric successor
++                start = min(range(len(candidates)), key=lambda i: (int(candidates[i][0]) < int(number),
++                                                                   int(candidates[i][0])))
++            candidates = candidates[start:] + candidates[:start]
++        # Head refs can outlive a closed PR. Record their absence of a merge ref without claiming they are open,
++        # issuing a verdict, or consuming retries. In particular an open head-only PR must never disappear silently.
++        left = {(number, head): "no merge ref; deferred (open state not verified)"
++                for number, head in refs["head"].items() if number not in refs["merge"]}
++        reviewed = heads(out / "reviewed.tsv")
++        unreported = {}
++        for key, value in heads(out / "done.tsv").items():
++            if (key not in reviewed and key in merges and len(value) > 1 and value[1].startswith("proofs/")
++                    and 0 <= now - int(value[0]) < PENDING):
++                name = value[1]
++                unreported[name] = min(int(key[0]), unreported.get(name, int(key[0])))
++        rows, used, seen, total_bytes = [], set(), set(), 0
+         try:
+-            remote("fetch", "-q", "--no-tags", "--no-write-fetch-head", "--depth", "2", "--filter=blob:none", "--stdin",
+-                   "origin", lines=[f"+{merges[key]}:refs/oma/m/{key[0]}" for key in taken])
++            while candidates and len(rows) < count and remaining:
++                # Backfill within a fixed fetch budget. Unexamined PRs keep their turns and retry counts.
++                remaining -= 1
++                width = count - len(rows)
++                taken, candidates = candidates[:width], candidates[width:]
++                remote("fetch", "-q", "--no-tags", "--no-write-fetch-head", "--depth", "2", "--filter=blob:none", "--stdin",
++                       "origin", lines=[f"+{merges[key]}:refs/oma/m/{key[0]}" for key in taken])
++                path, more, deferred, byte_count, budget_full = files(taken, merges, seen, unreported, module, changed,
++                                                                    used, total_bytes)
++                left.update(deferred)
++                used.update(more)
++                total_bytes += byte_count
++                for key, name in path.items():
++                    if name != "-":
++                        seen.add(name)
++                    rows.append((*key, merges[key], name))
++                if global_change or budget_full:
++                    break
+         except Failed as error:
+-            if attempt == 2 or waited > PATIENCE / 2:
++            if attempt == 2 or not remaining or waited > PATIENCE / 2:
+                 raise
+             log(f"merge commits changed since the listing ({error}): listed again")
+             continue
+-        rows, seen = [], set()
+-        path, used, left = files(taken, merges)
+-        for key, name in path.items():
+-            if name in seen:
+-                log(f"#{key[0]}: {name} is already in this round, left for the next one")
+-                continue
+-            seen.add(name if name != "-" else key)
+-            rows.append((*key, merges[key], name))
+-        return rows, used, left
++        # Persist progress even if every examined PR was unrelated or a duplicate. Failed attempts never advance it.
++        if candidates:
++            (out / "round-next").write_text(f"{candidates[0][0]}\n")
++        else:
++            (out / "round-next").unlink(missing_ok=True)
++        return rows, sorted(used), left
+ 
+ 
+ def pack(source, used):
+@@ -312,6 +453,8 @@ def main():
+     sys.path.insert(0, str(here.parent / "tools"))
+     from batch_routes import hints
+     number = re.search(r"^\s*(\d+)", (here / "batch-check-round").read_text(), re.M)
++    if number and int(number[1]):
++        complete_census(out)
+     last = table(out / "round-at")
+     count = size(int(number[1]) if number else 0, int(last[0][0]) if last else 0, now)
+     first = {key: place for place, key in enumerate(heads(here / "batch-check-first.tsv"))}
+@@ -330,11 +473,12 @@ def main():
+                     print(*key, (done.get(key) or [0])[0], sep="\t", file=again)
+         result.update(commit=local("rev-parse", "HEAD").strip(), sha256=pack(Path(os.environ["SOURCE"]), used))
+     if rows or left:
+-        for key in (*(row[:2] for row in rows), *left):
++        for key in (*(row[:2] for row in rows), *(key for key in left if not left[key].startswith("no merge ref;"))):
+             tried[key] = [str(int((tried.get(key) or [0])[0]) + 1), str(now)]
+         (out / "tried.tsv").write_text("".join("\t".join([*key, *value]) + "\n" for key, value in tried.items()))
+         (out / "round-at").write_text(f"{now}\n")
+     if left:
++        (out / "deferred.tsv").write_text("".join(f"{key[0]}\t{key[1]}\t{why}\n" for key, why in left.items()))
+         summary.append(f"{len(left)} pull requests left out of this round:")
+         summary.extend(f"#{key[0]}: {why}" for key, why in left.items())
+     with open(os.environ.get("GITHUB_STEP_SUMMARY", os.devnull), "a", encoding="utf-8") as page:
+diff --git a/.github/workflows/batch-check.yml b/.github/workflows/batch-check.yml
+index 4fbaf72..d6f1bc8 100644
+--- a/.github/workflows/batch-check.yml
++++ b/.github/workflows/batch-check.yml
+@@ -59,16 +59,22 @@ jobs:
+             sleep $((pause + RANDOM % 15))
+           done
+           exit 1
++      - name: Round switch
++        id: enabled
++        run: |
++          awk 'NR == 1 {print "enabled=" ($1 + 0 > 0 ? "1" : "0"); exit}' .github/batch-check-round >> "$GITHUB_OUTPUT"
+       - name: Census
+         id: census
++        if: steps.enabled.outputs.enabled == '1'
+         env:
+           GH_TOKEN: ${{ github.token }}
+           REPO: ${{ github.repository }}
+           OUT: ${{ runner.temp }}/bcensus
+           MAX_SHARDS: "96"
++          BATCH_CENSUS_STRICT: "1"
+         run: bash tools/batch_census.sh
+       - name: Stage the authenticated HF routing index once
+-        if: vars.BATCH_HF_INDEX_SHA256 != ''
++        if: steps.enabled.outputs.enabled == '1' && vars.BATCH_HF_INDEX_SHA256 != ''
+         env:
+           OUT: ${{ runner.temp }}/bcensus
+           BATCH_HF_HOLD: ${{ vars.BATCH_HF_HOLD || '' }}
+@@ -81,6 +87,7 @@ jobs:
+           timeout -k 1 5 python3 -IB tools/hf_gate.py --stage-index || echo "HF index unavailable"
+       - name: Choose the round and read its pull requests, once for every job
+         id: round
++        if: steps.enabled.outputs.enabled == '1'
+         env:
+           GH_TOKEN: ${{ github.token }}
+           OUT: ${{ runner.temp }}/bcensus
+@@ -91,13 +98,13 @@ jobs:
+           GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+           python3 -IB .github/batch_round.py
+       - uses: actions/upload-artifact@v4
+-        if: ${{ !cancelled() && steps.census.outcome == 'success' }}   # the next census goes on from it, round or not
++        if: ${{ !cancelled() && steps.census.outcome == 'success' && steps.round.outcome == 'success' }}
+         with:
+           name: bcensus
+           path: ${{ runner.temp }}/bcensus/
+           retention-days: 7
+       - uses: actions/upload-artifact@v4
+-        if: steps.round.outputs.count != '0'
++        if: steps.round.outcome == 'success' && steps.round.outputs.count != '0'
+         with:
+           name: bsource
+           path: ${{ runner.temp }}/bsource/
+@@ -105,7 +112,7 @@ jobs:
+           retention-days: 1
+   check:
+     needs: census
+-    if: github.repository == 'lefttosolve2/open-math-agents' && needs.census.outputs.count != '0'
++    if: github.repository == 'lefttosolve2/open-math-agents' && needs.census.outputs.count != '' && needs.census.outputs.count != '0'
+     runs-on: ubuntu-latest
+     timeout-minutes: 90
+     strategy:
+diff --git a/tests/test_336451_findings.py b/tests/test_336451_findings.py
+new file mode 100644
+index 0000000..a54caa0
+--- /dev/null
++++ b/tests/test_336451_findings.py
+@@ -0,0 +1,249 @@
++#!/usr/bin/env python3
++"""One test per finding of the review of #336451 (7c4224a), numbered as in that review.
++Run: OMA_TREE=<a full checkout of the branch> python3 -B test_336451_findings.py -v
++It uses the fixtures of that tree's own tests/test_batch_round.py: real Git repositories, no network."""
++import importlib.util
++import json
++import os
++from pathlib import Path
++import re
++import runpy
++import shutil
++import subprocess
++import sys
++import tempfile
++import time
++import unittest
++
++TREE = Path(os.environ["OMA_TREE"]).resolve()
++spec = importlib.util.spec_from_file_location("fixtures", TREE / "tests/test_batch_round.py")
++fixtures = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(fixtures)
++git = fixtures.git
++
++
++class Base(fixtures.Round):
++    """Main holds the check's real tools, and can move between the read of main and the choice of the round."""
++
++    def setUp(self):
++        super().setUp()
++        for source in sorted((TREE / "tools").rglob("*")):
++            name = str(source.relative_to(TREE))
++            if source.is_file() and source.suffix in (".py", ".sh", ".lean", ".txt") and not (self.hub / name).exists():
++                self.put(name, source.read_text(errors="replace"))
++        self.put("data/twins.json", json.dumps({"pairs": [["TwinA.t", "TwinB.t"]]}))
++        for name in ("statements/P1.lean", "statements/TwinA.t.lean"):
++            self.put(name, "-- the text the census read\n")
++        self.put("proofs/P1.lean", "theorem OMA.solution : P := by\n" + "  have h : True := trivial\n" * 30 + "  exact p\n")
++        git(self.hub, "add", "-A")
++        git(self.hub, "commit", "-qm", "tools")
++        self.moves = None
++
++    def step(self, name):
++        text = super().step(name)
++        if name.startswith("Read main") and self.moves:
++            return f"trap 'bash {self.moves}' EXIT\n{text}"   # main moves once the census has read it
++        return text
++
++    def meanwhile(self, path, text, rebuilt):
++        """After the census read main, `path` lands there. rebuilt: GitHub made refs/pull/*/merge again on the new main."""
++        new = self.t / "landed"
++        new.write_text(text)
++        self.moves = self.t / "moves.sh"
++        again = "".join(
++            f"git checkout -q --detach main && git merge -q --no-ff --no-edit {head} && "
++            f"git update-ref refs/pull/{number}/merge HEAD\n" for number, head in self.heads.items()) if rebuilt else ""
++        env = "".join(f"export {key}='{value}'\n" for key, value in fixtures.ENV.items() if key != "PATH")
++        self.moves.write_text(f"set -e\n{env}git() {{ {fixtures.GIT} -C {self.hub} \"$@\"; }}\ngit checkout -q main\n"
++                              f"mkdir -p $(dirname {self.hub}/{path})\ncp {new} {self.hub}/{path}\ngit add -A\n"
++                              f"export GIT_COMMITTER_DATE='{int(time.time()) + 60} +0000'\ngit commit -qm landed\n"
++                              f"{again}git checkout -q main\n")
++
++    def taken(self):
++        code, output, log = self.run_round()
++        self.assertEqual(code, 0, log)
++        return self.numbers() if output["count"] != "0" else []
++
++
++def moved(name, pull, path, text, deferred, rebuilt):
++    # The current main is read with the refs, whether GitHub rebuilt the merge ref or not.
++    def test(self):
++        self.pull(1, pull, "import OMAStatements.S_Deep_a\ntheorem OMA.solution : Q := trivial\n" if "Imports" in pull else
++                  "theorem OMA.solution : Q := trivial\n")
++        self.meanwhile(path, text, rebuilt)
++        self.census()
++        self.assertEqual(self.taken(), [] if deferred else [1])
++        self.assertEqual(self.main_reads, 1)
++        self.assertEqual(sum("ls-remote" in read and "refs/heads/main" in read for read in self.reads), 1)
++        self.assertEqual(sum("--depth 1" in read for read in self.reads), 1)
++        self.assertEqual(len(self.diffs), 1)
++    test.__name__ = f"test_1_{name}_{'merge_ref_rebuilt' if rebuilt else 'merge_ref_as_before'}"
++    test.__doc__ = f"(1) {pull}; {path} lands after the census read main: {'deferred' if deferred else 'still checked'}"
++    return test
++
++
++class Finding1(Base):
++    """Defer when current main and the census snapshot disagree on checker inputs."""
++
++
++STEP, REDUCTION = "proofs/Deep.a.R1.H1.lean", "reductions/Deep.a.R1.lean"
++for case in (
++        ("own_statement_changed", "proofs/Q1.lean", "statements/Q1.lean", "-- new text\n", True),
++        ("statement_changed_in_place", "proofs/TwinA.t.lean", "statements/TwinA.t.lean", "-- new text\n", True),
++        ("reduction_above_a_step_changed", STEP, REDUCTION, "import OMAStatements.S_Deep_a\ndef H1 : Prop := False\n", True),
++        ("statement_above_a_step_changed", STEP, "statements/Deep.a.lean", "import OMAStatements.S_Base_b\n-- new\n", True),
++        ("imported_module_changed", "proofs/Imports.lean", "statements/Base.b.lean", "-- new\n", True),
++        ("twin_proved", "proofs/TwinA.t.lean", "proofs/TwinB.t.lean", "theorem OMA.solution : P := p\n", True),
++        ("ancestor_proved", STEP, "proofs/Deep.a.lean", "theorem OMA.solution : P := p\n", True),
++        ("same_path_shorter_proof", "proofs/P1.lean", "proofs/P1.lean", "theorem OMA.solution : P := p\n", True),
++        ("lint_changed", "proofs/Q1.lean", "tools/lint.py", "# new\n", True),
++        ("check_changed", "proofs/Q1.lean", "tools/check.sh", "# new\n", True),
++        ("guard_changed", "proofs/Q1.lean", "tools/oma_guard.lean", "-- new\n", True),
++        ("audit_changed", "proofs/Q1.lean", "tools/oma_audit.lean", "-- new\n", True),
++        ("large_proofs_changed", "proofs/Q1.lean", "tools/large_proofs.txt", "# new\n", True),
++        ("data_changed", "proofs/Q1.lean", "data/extra.json", '{"problems": []}\n', True),
++        # main receives some 35 proofs every four minutes: these must not stop anyone
++        ("unrelated_proof", "proofs/Q1.lean", "proofs/Elsewhere.lean", "theorem OMA.solution : P := p\n", False),
++        ("unrelated_statement", "proofs/Q1.lean", "statements/Elsewhere.lean", "-- s\n", False),
++        ("unrelated_reduction", STEP, "reductions/Elsewhere.R1.lean", "-- r\n", False)):
++    for rebuilt in (False, True):
++        if case[0] == "same_path_shorter_proof" and rebuilt:
++            continue   # (both change the one file: GitHub has no merge commit then)
++        one = moved(*case, rebuilt)
++        setattr(Finding1, one.__name__, one)
++
++
++class Finding2(unittest.TestCase):
++    def test_2_merging_starts_no_round(self):
++        """(2) .github/batch-check-round is committed as 0"""
++        number = re.search(r"^\s*(\d+)", (TREE / ".github/batch-check-round").read_text(), re.M)
++        self.assertEqual(int(number[1]) if number else 0, 0)
++
++
++class Finding3(unittest.TestCase):
++    """Legacy census may recover, but incomplete state never authorizes a round or publication."""
++    A, B, C = "a" * 40, "b" * 40, "c" * 40
++
++    def setUp(self):
++        self.dir = tempfile.TemporaryDirectory()
++        self.addCleanup(self.dir.cleanup)
++        self.t = Path(self.dir.name)
++        (self.t / "bin").mkdir()
++        prior = self.t / "prior"
++        prior.mkdir()
++        now = int(time.time())
++        stamp = time.strftime("%FT%TZ", time.gmtime(now))
++        for name, text in {"done.tsv": f"1\t{self.A}\t{now - 9000}\tproofs/A.lean\n", "tried.tsv": f"2\t{self.B}\t2\t{now - 9000}\n",
++                           "round-at": f"{now - 1800}\n", "rej.tsv": "", "verdicts.jsonl": "", "cursor": f"{stamp}\n"}.items():
++            (prior / name).write_text(text)
++        shutil.make_archive(str(self.t / "prior"), "zip", prior)
++        (self.t / "markers").write_text(f"pr.3.{self.C}\n")
++        gh = self.t / "bin/gh"
++        gh.write_text(f"""#!/bin/bash
++case "$*" in
++  *'artifacts?name=bcensus'*) [[ $FAIL != *list* ]] || {{ echo 'HTTP 502' >&2; exit 1; }}; printf '1\\t42\\n' ;;
++  *'actions/runs/42 '*) echo 42 ;;
++  *'artifacts/1/zip'*) [[ $FAIL != *zip* ]] || {{ echo 'HTTP 502' >&2; exit 1; }}; cat {self.t}/prior.zip ;;
++  *'branches/merger-state '*) [[ $FAIL != *state* ]] || {{ echo 'HTTP 429' >&2; exit 1; }}; printf '{"1" * 40}\\t{stamp}\\n' ;;
++  *'contents/done.list?'*) cat {self.t}/markers ;;
++  *'contents/flaghold.tsv?'*|*'contents/queue.tsv?'*) : ;;
++  *'check-proof.yml/runs?'*|*'search/issues?'*|*'artifacts?name=bv-'*) : ;;
++  *) echo "unexpected: $*" >&2; exit 1 ;;
++esac
++""")
++        gh.chmod(0o755)
++
++    def census(self, fail=""):
++        out = self.t / "out"
++        shutil.rmtree(out, ignore_errors=True)
++        env = {**fixtures.ENV, "PATH": f"{self.t}/bin:{os.environ['PATH']}", "GH_TOKEN": "x", "REPO": "o/r", "OUT": str(out),
++               "MAX_SHARDS": "1", "CENSUS_RETRY_PAUSE": "0", "GITHUB_SERVER_URL": f"file://{self.t}/nowhere", "FAIL": fail}
++        done = subprocess.run(["bash", str(TREE / "tools/batch_census.sh")], env=env, capture_output=True, text=True, timeout=300)
++        read = lambda name: (out / name).read_text() if (out / name).exists() else ""
++        return done.returncode, read, done.stdout + done.stderr
++
++    def assert_incomplete(self, fail, marker):
++        code, read, log = self.census(fail)
++        self.assertEqual(code, 0, log)  # BATCH_CENSUS_STRICT defaults to 0 for legacy callers
++        self.assertEqual(read(marker), "", log)
++        round_script = runpy.run_path(str(TREE / ".github/batch_round.py"))
++        with self.assertRaisesRegex(round_script["Failed"], marker):
++            round_script["complete_census"](self.t / "out")
++
++    def test_3_control_everything_readable(self):
++        """(3) control: everything readable, nothing is lost"""
++        code, read, log = self.census()
++        self.assertEqual(code, 0, log)
++        self.assertIn(self.C, read("reviewed.tsv"))
++        self.assertIn(self.A, read("done.tsv"))
++        self.assertIn(self.B, read("tried.tsv"))
++        self.assertTrue(read("round-at"))
++        runpy.run_path(str(TREE / ".github/batch_round.py"))["complete_census"](self.t / "out")
++
++    def test_3_merger_state_unreadable(self):
++        """(3) the merger's receipts cannot be read: no round, rather than an empty reviewed.tsv"""
++        self.assert_incomplete("state", "checkpoint-ok")
++
++    def test_3_previous_census_not_listed(self):
++        """(3) the list of earlier censuses cannot be read: done.tsv, tried.tsv and round-at are not silently emptied"""
++        self.assert_incomplete("list", "prev-ok")
++
++    def test_3_previous_census_not_downloaded(self):
++        """(3) the same when the earlier census is listed and its download fails"""
++        self.assert_incomplete("zip", "prev-ok")
++
++
++class Finding4(Base):
++    def test_4_a_large_proof_the_rules_allow(self):
++        """(4) a proof over 1.9 MB that tools/large_proofs.txt allows gets its check"""
++        self.put("tools/large_proofs.txt", "Big.b 2560   # allowed\n")
++        git(self.hub, "commit", "-qam", "allowed")
++        self.pull(1, "proofs/Big.b.lean", "-- a long line of a proof\n" * 77_000)   # 2.0 MB
++        self.census()
++        self.assertEqual(self.taken(), [1])
++
++    def test_4_a_fault_after_prepare_is_a_fault(self):
++        """(4) a check that ended in a fault, its file known, is taken again by a later round"""
++        head, state, work = self.pull(1, "proofs/P9.lean"), self.t / "state", self.t / "result"
++        state.mkdir(), work.mkdir()
++        (state / "done.tsv").write_text("")
++        (work / "file").write_text("proofs/P9.lean")
++        (work / "verdict.json").write_text('{"verdict": "fault", "reason": "checker produced no verdict: out of memory"}')
++        script = (TREE / "tools/batch_check.sh").read_text().split('\ncase "$CMD" in', 1)[0]
++        (self.t / "shard.sh").write_text(script)
++        env = {**fixtures.ENV, "BC": str(state), "WS": str(self.hub), "SHARD": "0", "SHARDS": "1", "REPO": "o/r",
++               "OUT": str(state), "BATCH_ROUND": str(state / "round.tsv")}
++        done = subprocess.run(["bash", "-c", f"source {self.t}/shard.sh; for t in 1 2 3; do record {work} 1 {'1' * 40} {head}; done"],
++                              env=env, capture_output=True, text=True)
++        row = (state / "done.tsv").read_text().split()
++        self.assertEqual(done.returncode, 0, done.stderr)
++        self.assertEqual(row[:2], ["1", head], done.stderr)
++        self.assertEqual(row[3:], ["fault"], done.stderr)
++        self.census(done=[row])
++        (self.out / "tried.tsv").write_text(f"1\t{head}\t1\t{int(time.time()) - 9000}\n")
++        self.assertEqual(self.taken(), [1], f"recorded as {row[3:]}, which reads as an answer")
++
++
++class Finding5(Base):
++    def test_5_only_submissions(self):
++        """(5) a pull request that touches none of proofs/, statements/, reductions/ is not taken, so never rejected"""
++        self.pull(1, "README.md")
++        self.pull(2, ["docs/a.md", "tools/new.py"])
++        self.pull(3, "proofs/Q3.lean")
++        self.census()
++        self.assertEqual(self.taken(), [3])
++
++    def test_5_two_files_still_get_their_answer(self):
++        """(5) as check-proof: one that touches proofs/ and something else is taken (and told to send one file)"""
++        self.pull(1, ["proofs/Q1.lean", "docs/a.md"])
++        self.census()
++        self.assertEqual(self.taken(), [1])
++
++
++for name in [n for n in dir(fixtures.Round) if n.startswith("test_")]:   # that tree's own tests run from its own file
++    for group in (Base, Finding1, Finding4, Finding5):
++        setattr(group, name, None)
++del group
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_batch_check_yml.sh b/tests/test_batch_check_yml.sh
+old mode 100644
+new mode 100755
+index 1560c26..970587d
+--- a/tests/test_batch_check_yml.sh
++++ b/tests/test_batch_check_yml.sh
+@@ -11,6 +11,22 @@ python3 -I "$repo/tools/batch_check_yml.py" > "$out"
+ diff -u "$repo/.github/workflows/batch-check.yml" "$out" ||
+   { echo "batch-check.yml differs from tools/batch_check_yml.py's output: edit the generator and regenerate" >&2; exit 1; }
+ echo "batch-check.yml: matches its generator."
++# Disabled rollout and publication gates must survive regeneration. A successful legacy/degraded census alone
++# cannot authorize replacing bcensus, and skipped rounds must never start a worker or upload bsource.
++python3 -I - "$repo" <<'PY'
++from pathlib import Path
++import sys
++root = Path(sys.argv[1])
++assert (root / '.github/batch-check-round').read_text().split()[0] == '0'
++workflow = (root / '.github/workflows/batch-check.yml').read_text()
++assert 'BATCH_CENSUS_STRICT: "1"' in workflow
++assert workflow.count("if: steps.enabled.outputs.enabled == '1'") == 3
++upload = workflow.split('name: bcensus', 1)[0].rsplit('- uses: actions/upload-artifact@v4', 1)[1]
++assert "steps.census.outcome == 'success' && steps.round.outcome == 'success'" in upload
++assert "needs.census.outputs.count != '' && needs.census.outputs.count != '0'" in workflow
++assert "if: steps.round.outcome == 'success' && steps.round.outputs.count != '0'" in workflow
++print('batch-check.yml: off by default; failed or skipped rounds cannot publish or start workers.')
++PY
+ # The worker hook is off by default. Check both fallback and explicitly reviewed fixtures.
+ python3 -IB "$repo/tests/test_hf_gate.py"
+ bash "$repo/tests/test_batch_hf_gate.sh"
+diff --git a/tests/test_batch_round.py b/tests/test_batch_round.py
+index 5d8ea83..f9ac9d4 100644
+--- a/tests/test_batch_round.py
++++ b/tests/test_batch_round.py
+@@ -7,21 +7,24 @@ import json
+ import os
+ from pathlib import Path
+ import re
++import runpy
+ import shutil
+ import subprocess
+ import sys
+ import tempfile
+ import time
+ import unittest
++import zipfile
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+ GIT = shutil.which("git")
+ STUB = f"""#!/bin/bash
+ # counts the reads of the remote, and refuses the ones listed in $REFUSE (1 2 ...)
++if [[ " $* " == *" diff-tree "* && " $* " == *" --raw "* ]]; then echo "$*" >> "$DIFFS"; fi
+ for word in "$@"; do case $word in fetch|ls-remote) read=1; break ;; esac; done
+ if [[ -n ${{read:-}} ]]; then
+   echo "$*" >> "$READS"
+-  n=$(wc -l < "$READS")
++  n=$(( $(wc -l < "$READS") ))
+   if [[ " $REFUSE " == *" $n "* || $REFUSE == all ]]; then
+     echo "fatal: unable to access 'https://github.com/o/r/': The requested URL returned error: 429" >&2; exit 128
+   fi
+@@ -36,6 +39,7 @@ file=$(python3 -c 'import sys, urllib.parse as u; print(u.unquote(sys.argv[1]))'
+ echo "$file" >> "$ASKED"
+ printf '%s\\t%s\\n' "$({GIT} -C "$HUB" cat-file -s "$commit:$file")" "$({GIT} -C "$HUB" rev-parse "$commit:$file")"
+ """
++
+ ENV = {"PATH": os.environ["PATH"], "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+        # the fixtures are read from this disk, as a partial clone
+@@ -58,8 +62,8 @@ class Round(unittest.TestCase):
+         git("/", "init", "-q", "-b", "main", self.hub)
+         git(self.hub, "config", "uploadpack.allowFilter", "true")
+         git(self.hub, "config", "uploadpack.allowAnySHA1InWant", "true")
+-        for name in ("tools/batch_routes.py", "tools/batch_check.sh", "tools/prooflen.py", "tools/proof_checkout.py",
+-                     ".github/batch_round.py"):
++        for name in ("tools/batch_routes.py", "tools/batch_check.sh", "tools/lint.py", "tools/prooflen.py", "tools/proof_checkout.py",
++                     "tools/large_proofs.txt", ".github/batch_round.py"):
+             self.put(name, (ROOT / name).read_text())
+         for name, text in {"data/catalog.json": "{}", "statements/Other.lean": "x", "reductions/Other.R1.lean": "x",
+                            # a step's reduction, the statement it reduces, and a statement that one imports
+@@ -88,23 +92,32 @@ class Round(unittest.TestCase):
+             self.put({"first": ".github/batch-check-first.tsv", "pace": ".github/batch-check-round"}[name], text)
+         git(self.hub, "commit", "-qam", "control")
+ 
+-    def pull(self, number, name, text="theorem OMA.solution : Q := trivial\n", merge=True):
++    def pull(self, number, name, text="theorem OMA.solution : Q := trivial\n", merge=True, mode="100644"):
+         """Opens (or updates) a pull request as GitHub keeps it: refs/pull/<n>/head and refs/pull/<n>/merge."""
+-        git(self.hub, "checkout", "-q", "--detach", "main")
++        # Build refs with plumbing: arbitrary Git path bytes also work on filesystems that cannot create them.
++        index = {"GIT_INDEX_FILE": str(self.t / "pull.index")}
++        git(self.hub, "read-tree", "main", **index)
+         for one in [name] if isinstance(name, str) else name:
+-            self.put(one, f"-- {number}\n{text}")
+-        git(self.hub, "add", "-A")
+-        git(self.hub, "commit", "-qm", f"pr {number}")
+-        head = self.heads[number] = git(self.hub, "rev-parse", "HEAD")
++            blob = subprocess.run([GIT, "-C", self.hub, "hash-object", "-w", "--stdin"],
++                                  input=f"-- {number}\n{text}", env=ENV, text=True,
++                                  capture_output=True, check=True).stdout.strip()
++            if mode == "160000":
++                blob = git(self.hub, "rev-parse", "main")
++            git(self.hub, "update-index", "--add", "--cacheinfo", mode, blob, one, **index)
++        tree = git(self.hub, "write-tree", **index)
++        head = self.heads[number] = git(self.hub, "commit-tree", tree, "-p", "main", "-m", f"pr {number}")
+         git(self.hub, "update-ref", f"refs/pull/{number}/head", head)
+-        git(self.hub, "checkout", "-q", "--detach", "main")
+         if merge:
+-            git(self.hub, "merge", "-q", "--no-ff", "--no-edit", head)
+-            git(self.hub, "update-ref", f"refs/pull/{number}/merge", "HEAD")
+-        git(self.hub, "checkout", "-q", "main")
++            merged = git(self.hub, "commit-tree", tree, "-p", "main", "-p", head, "-m", f"merge {number}")
++            git(self.hub, "update-ref", f"refs/pull/{number}/merge", merged)
+         return head
+ 
+     def census(self, **files):
++        for name in ("prev-ok", "artifacts-ok", "checkpoint-ok", "rejections-ok"):
++            (self.out / name).write_text("ok\n")
++        for name, value in (("tried.tsv", ""), ("round-at", "0\n")):
++            if not (self.out / name).exists():
++                (self.out / name).write_text(value)
+         for name in ("done", "rej", "reviewed", "recheck", "green-queue"):
+             rows = files.get(name.replace("-", "_"), ())
+             (self.out / f"{name}.tsv").write_text("".join("\t".join(map(str, row)) + "\n" for row in rows))
+@@ -115,18 +128,18 @@ class Round(unittest.TestCase):
+         block = re.search(r"      - name: " + re.escape(name) + r"\n(.*?)(?=\n      - |\n  \w+:\n)", text, re.S)[1]
+         return "\n".join(line[10:] for line in block.split("        run: |\n", 1)[1].split("\n"))
+ 
+-    def run_round(self, refuse="", checkout_refuse="", hold="", no_api=""):
++    def run_round(self, refuse="", checkout_refuse="", hold="", no_api="", main_after=None):
+         """The census job's two steps that read Git. Returns (exit status, outputs, log)."""
+         shutil.rmtree(self.work, ignore_errors=True)
+         self.work.mkdir()
+         fast = self.t / "bin/sleep"
+         fast.write_text(f"#!/bin/bash\necho \"$1\" >> {self.t}/slept\n")
+         fast.chmod(0o755)
+-        reads, output = self.t / "reads", self.t / "output"
++        reads, output, diffs = self.t / "reads", self.t / "output", self.t / "diffs"
+         page = self.t / "summary"
+-        for file in (reads, output, page, self.t / "slept"):
++        for file in (reads, output, page, diffs, self.t / "slept"):
+             file.write_text("")
+-        env = {**ENV, "PATH": f"{self.t}/bin:{ENV['PATH']}", "GH_TOKEN": "secret-token", "READS": str(reads),
++        env = {**ENV, "PATH": f"{self.t}/bin:{ENV['PATH']}", "GH_TOKEN": "secret-token", "READS": str(reads), "DIFFS": str(diffs),
+                "REFUSE": checkout_refuse, "GITHUB_SERVER_URL": f"file://{self.t}", "GITHUB_REPOSITORY": "hub"}
+         # (the step's own GIT_CONFIG_* replaces the fixtures' settings)
+         main = self.step("Read main, once for every job of the run")
+@@ -134,6 +147,8 @@ class Round(unittest.TestCase):
+         self.main_reads = len(reads.read_text().splitlines())
+         if done.returncode:
+             return done.returncode, {}, done.stdout + done.stderr
++        if main_after:
++            git(self.hub, "update-ref", "refs/heads/main", main_after)
+         reads.write_text("")
+         # No waiting in the test: the pauses are recorded instead.
+         starter = ("import sys, runpy, time\nslept, real = sys.argv[1], time.sleep\n"
+@@ -144,6 +159,7 @@ class Round(unittest.TestCase):
+         done = subprocess.run([sys.executable, "-IBc", starter, str(self.t / "slept"), ".github/batch_round.py"],
+                               cwd=self.work, env=env, capture_output=True, text=True)
+         self.reads = reads.read_text().splitlines()
++        self.diffs = diffs.read_text().splitlines()
+         self.summary = page.read_text()
+         self.slept = [float(row) for row in (self.t / "slept").read_text().split()]
+         return done.returncode, dict(row.split("=", 1) for row in output.read_text().splitlines()), done.stdout + done.stderr
+@@ -221,13 +237,45 @@ class Round(unittest.TestCase):
+         first, second, third = self.slept[-3:]
+         self.assertTrue(15 <= first <= 22.5 and 30 <= second <= 45 and 15 <= third <= 22.5, self.slept)
+ 
++    def test_relisting_refreshes_the_main_diff(self):
++        read = git(self.hub, "rev-parse", "main")
++        head = self.pull(1, "proofs/Other.lean")
++        merge = git(self.hub, "rev-parse", "refs/pull/1/merge")
++        self.put("statements/Other.lean", "corrected statement\n")
++        git(self.hub, "commit", "-qam", "correct statement")
++        current = git(self.hub, "rev-parse", "main")
++        new_head = self.pull(1, "proofs/Other.lean")
++        new_merge = git(self.hub, "rev-parse", "refs/pull/1/merge")
++        for ref, value in (("heads/main", read), ("pull/1/head", head), ("pull/1/merge", merge)):
++            git(self.hub, "update-ref", f"refs/{ref}", value)
++        # The first merge fetch fails after main and the PR's refs move. The next listing sees both changes.
++        retry = f'''if [[ " $* " == *" --depth 2 "* && ! -e "$HUB/relisted" ]]; then
++  touch "$HUB/relisted"
++  {GIT} -C "$HUB" update-ref refs/heads/main {current}
++  {GIT} -C "$HUB" update-ref refs/pull/1/head {new_head}
++  {GIT} -C "$HUB" update-ref refs/pull/1/merge {new_merge}
++  echo 'merge no longer available' >&2; exit 128
++fi
++'''
++        (self.t / "bin/git").write_text(STUB.replace(f'exec {GIT} "$@"', retry + f'exec {GIT} "$@"'))
++        self.census()
++        code, output, log = self.run_round()
++        self.assertEqual((code, output.get("count")), (0, "0"), log)
++        self.assertIn("checker inputs differ", (self.out / "deferred.tsv").read_text())
++        self.assertEqual(self.main_reads, 1)
++        self.assertEqual(sum("ls-remote" in row for row in self.reads), 2)
++        self.assertEqual(sum("--depth 2" in row for row in self.reads), 2)
++        self.assertEqual(sum("--depth 1" in row for row in self.reads), 1)
++        self.assertEqual([row.split()[-1] for row in self.diffs], [f"HEAD..{read}", f"HEAD..{current}"])
++
+     def test_no_round_when_github_goes_on_refusing(self):
+         self.pull(1, "proofs/P1.lean")
+         self.census()
+         code, output, log = self.run_round(refuse="all")
+         self.assertEqual((code, output), (1, {}), log)         # the job fails: no other job starts, so no verdict at all
+         self.assertLessEqual(sum(self.slept), 720)
+-        self.assertFalse((self.out / "round.tsv").exists() or (self.out / "tried.tsv").exists())
++        self.assertFalse((self.out / "round.tsv").exists())
++        self.assertEqual((self.out / "tried.tsv").read_text(), "")
+         self.assertNotIn("secret-token", log)
+ 
+     def test_few_reads_whatever_the_size(self):
+@@ -244,9 +292,323 @@ class Round(unittest.TestCase):
+         self.pull(3, ["proofs/A.lean", "tools/evil.sh"])
+         self.pull(4, "README.md")
+         self.census()
+-        self.assertEqual(self.run_round()[1]["count"], "3")
+-        self.assertEqual([(int(r[1]), r[4]) for r in self.rows()], [(1, "proofs/Same.lean"), (3, "-"), (4, "-")])
+-        self.assertEqual({row.split()[0] for row in (self.out / "tried.tsv").read_text().splitlines()}, {"1", "3", "4"})
++        self.assertEqual(self.run_round()[1]["count"], "2")
++        self.assertEqual([(int(r[1]), r[4]) for r in self.rows()], [(1, "proofs/Same.lean"), (3, "-")])
++        self.assertEqual({row.split()[0] for row in (self.out / "tried.tsv").read_text().splitlines()}, {"1", "3"})
++        # Item 5: the malformed submission is handed to prepare(), which gives an
++        # explicit answer. Only the unrelated README PR is silently filtered out.
++        script = self.t / "prepare.sh"
++        script.write_text((ROOT / "tools/batch_check.sh").read_text().split('\ncase "$CMD" in', 1)[0])
++        result = self.t / "prepared"
++        result.mkdir()
++        merge = next(row[3] for row in self.rows() if row[1] == "3")
++        done = subprocess.run(["bash", "-c", 'source "$1"; prepare "$2" 3 "$3"', "test", str(script), str(result), merge],
++                              env={**ENV, "WS": str(self.work), "BC": str(self.t / "worker"),
++                                   "BATCH_ROUND": str(self.out / "round.tsv")}, capture_output=True, text=True)
++        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
++        verdict = json.loads((result / "verdict.json").read_text())
++        self.assertEqual(verdict["verdict"], "rejected")
++        self.assertIn("exactly one file", verdict["reason"])
++
++    def test_unrelated_pull_requests_do_not_spend_the_round(self):
++        for number, name in enumerate(("README.md", "app/page.tsx", "content/proposals/example.json",
++                                       "content/physics/problems/example.json", "tools/example.sh"), 1):
++            self.pull(number, name)
++        self.pull(6, "statements/New.lean")
++        self.pull(7, ["reductions/New.R1.lean", "README.md"])
++        self.change_main(pace="3\n")
++        self.census()
++        code, _, log = self.run_round()
++        self.assertEqual((code, self.numbers()), (0, [6, 7]), log)
++
++    def test_duplicate_filter_backfills_before_spending_allowance(self):
++        for number in range(1, 6):
++            self.pull(number, "proofs/Same.lean")
++        self.pull(6, "proofs/Other.lean")
++        self.change_main(pace="3\n")
++        self.census()
++        code, _, log = self.run_round()
++        self.assertEqual((code, self.numbers()), (0, [1, 6]), log)
++        self.assertEqual(self.tries(), {1: 1, 6: 1})
++        have = git(self.work, "cat-file", "--batch-check", "--batch-all-objects")
++        for number in range(2, 6):
++            self.assertNotIn(git(self.hub, "rev-parse", f"refs/pull/{number}/head:proofs/Same.lean"), have)
++
++    def test_pending_earlier_answer_keeps_its_file_turn(self):
++        head = self.pull(1, "proofs/Same.lean")
++        self.pull(2, "proofs/Same.lean")
++        self.pull(3, "proofs/Other.lean")
++        when = int(time.time())
++        self.census(done=[(1, head, when, "proofs/Same.lean")])
++        code, _, log = self.run_round()
++        self.assertEqual((code, self.numbers()), (0, [3]), log)
++        self.census(done=[(1, head, when, "proofs/Same.lean")], reviewed=[(1, head)])
++        (self.out / "round-at").write_text("0\n")
++        self.assertEqual(self.run_round()[1]["count"], "2")
++        self.assertIn(2, self.numbers())
++
++    def test_closed_or_expired_unreported_answer_cannot_reserve_a_path(self):
++        head = self.pull(1, "proofs/Same.lean")
++        self.pull(2, "proofs/Same.lean")
++        for closed in (False, True):
++            with self.subTest(closed=closed):
++                if closed:
++                    git(self.hub, "update-ref", "-d", "refs/pull/1/merge")
++                when = int(time.time()) - (0 if closed else 6 * 3600)
++                self.census(done=[(1, head, when, "proofs/Same.lean")])
++                (self.out / "round-at").write_text("0\n")
++                code, _, log = self.run_round()
++                self.assertEqual((code, self.numbers()), (0, [2]), log)
++
++    def test_backfill_fetches_are_bounded_and_unexamined_heads_keep_their_turns(self):
++        for number in range(1, 13):
++            self.pull(number, "proofs/Same.lean")
++        self.change_main(pace="2\n")
++        self.census()
++        code, _, log = self.run_round()
++        self.assertEqual((code, self.numbers()), (0, [1]), log)
++        self.assertEqual(sum("--depth 2" in read for read in self.reads), 3)
++        self.assertEqual(self.tries(), {1: 1})
++        self.assertEqual((self.t / "asked").read_text().splitlines(), ["proofs/Same.lean"])
++
++    def test_bounded_backfill_reaches_later_prs_across_rounds(self):
++        for number in range(1, 15):
++            self.pull(number, f"proofs/P{number}.lean" if number in (7, 14) else "README.md")
++        self.change_main(pace="2\n")
++        done = []
++        for turn, expected in enumerate(([], [7], [14], [], [1])):
++            if turn == 3:
++                # A skipped PR becomes eligible behind the cursor; the saved next PR closes. Still wrap fairly.
++                self.pull(1, "proofs/P1.lean")
++                for kind in ("head", "merge"):
++                    git(self.hub, "update-ref", "-d", f"refs/pull/2/{kind}")
++            self.census(done=done)
++            (self.out / "round-at").write_text("0\n")
++            code, output, log = self.run_round()
++            self.assertEqual((code, output.get("count")), (0, str(len(expected))), log)
++            if expected:
++                self.assertEqual(self.numbers(), expected)
++            elif turn == 0:
++                self.assertEqual((self.out / "round-next").read_text(), "7\n")
++                self.assertEqual(self.tries(), {})
++            self.assertLessEqual(sum("--depth 2" in read for read in self.reads), 3)
++            done.extend((n, self.heads[n], int(time.time()), f"proofs/P{n}.lean") for n in expected)
++        self.assertEqual(self.tries(), {1: 1, 7: 1, 14: 1})
++
++    def test_backfill_stops_after_aggregate_budget_eviction(self):
++        self.change_main(pace="2\n")
++        for limit in ("ROUND_BYTES", "ALL"):
++            with self.subTest(limit=limit):
++                self.limits(ROUND_BYTES=80 if limit == "ROUND_BYTES" else 40_000_000, ALL=2)
++                text = "x" * 45 if limit == "ROUND_BYTES" else "S_M0 S_M1"
++                self.pull(1, "proofs/P1.lean", text)
++                self.pull(2, "proofs/P2.lean", text if limit == "ROUND_BYTES" else "S_M2 S_M3")
++                self.pull(3, "proofs/P3.lean")
++                self.census()
++                (self.out / "round-at").write_text("0\n")
++                (self.out / "tried.tsv").write_text("")
++                (self.out / "round-next").unlink(missing_ok=True)  # independent budget scenarios
++                code, output, log = self.run_round()
++                self.assertEqual((code, output["count"]), (0, "1"), log)
++                self.assertEqual(sum("--depth 2" in read for read in self.reads), 1)
++                self.assertEqual(self.tries(), {1: 1, 2: 1})
++
++    def test_head_without_merge_ref_gets_a_deferred_record(self):
++        head = self.pull(1, "proofs/P1.lean", merge=False)
++        self.census()
++        code, output, log = self.run_round()
++        self.assertEqual((code, output["count"]), (0, "0"), log)
++        self.assertIn(f"1\t{head}\tno merge ref;", (self.out / "deferred.tsv").read_text())
++        self.assertEqual(self.tries(), {})
++
++    def test_incomplete_census_never_makes_a_round_or_changes_history(self):
++        self.pull(1, "proofs/P1.lean")
++        for name, value in (("prev-ok", None), ("artifacts-ok", None), ("checkpoint-ok", None),
++                            ("rejections-ok", None), ("reviewed.tsv", None), ("reviewed.tsv", "1\tbad\n"),
++                            ("reviewed.tsv", "1\t" + "a" * 40), ("rejection-gaps.tsv", ""),
++                            ("rej-partial.tsv", ""), ("tried.tsv", "partial"), ("round-at", "")):
++            with self.subTest(name=name, value=value):
++                shutil.rmtree(self.out)
++                self.out.mkdir()
++                self.census()
++                if value is None:
++                    (self.out / name).unlink()
++                else:
++                    (self.out / name).write_text(value)
++                before = {p.name: p.read_bytes() for p in self.out.iterdir()}
++                code, output, log = self.run_round()
++                self.assertEqual((code, output), (1, {}), log)
++                self.assertEqual(self.reads, [])
++                self.assertEqual(before, {p.name: p.read_bytes() for p in self.out.iterdir()})
++
++    def test_changed_existing_and_already_proved_inputs_defer_despite_clock_skew(self):
++        for name in ("statements/Base.b.lean", "reductions/Deep.a.R1.lean",
++                     "proofs/Deep.a.lean", "data/twins.json", "tools/lint.py",
++                     "content/physics/problems/Deep.a.json", "data/catalog.json"):
++            with self.subTest(name=name):
++                read = git(self.hub, "rev-parse", "main")
++                self.put(name, "changed\n")
++                git(self.hub, "add", "-A")
++                git(self.hub, "commit", "-qm", "changed input", GIT_COMMITTER_DATE="2000-01-01T00:00:00Z")
++                current = git(self.hub, "rev-parse", "main")
++                self.pull(1, "proofs/Deep.a.R1.H1.lean")
++                git(self.hub, "update-ref", "refs/heads/main", read)
++                shutil.rmtree(self.out)
++                self.out.mkdir()
++                self.census()
++                code, output, log = self.run_round(main_after=current)
++                self.assertEqual((code, output["count"]), (0, "0"), log)
++                self.assertIn("checker inputs differ", (self.out / "deferred.tsv").read_text())
++                git(self.hub, "update-ref", "refs/heads/main", read)
++                git(self.hub, "reset", "-q", "--hard", "main")
++
++    def test_unrelated_base_change_does_not_defer(self):
++        read = git(self.hub, "rev-parse", "main")
++        for name in ("README.md", "proofs/Unrelated.lean", "proofs/Done.p.lean", "statements/Unrelated.lean",
++                     "reductions/Unrelated.R1.lean", "tools/unrelated.py", "content/proposals/Unrelated.json",
++                     "content/physics/problems/Unrelated.json"):
++            self.put(name, "unrelated change\n")
++        git(self.hub, "add", "-A")
++        git(self.hub, "commit", "-qm", "docs")
++        current = git(self.hub, "rev-parse", "main")
++        self.pull(1, "proofs/P1.lean")
++        git(self.hub, "update-ref", "refs/heads/main", read)
++        self.census()
++        code, output, log = self.run_round(main_after=current)
++        self.assertEqual((code, output["count"]), (0, "1"), log)
++
++    def changed_main_round(self, changes, submissions):
++        """Advance main after checkout and before the ref listing, without network or timestamp comparisons."""
++        read = git(self.hub, "rev-parse", "main")
++        for name, text in changes.items():
++            if text is None:
++                (self.hub / name).unlink()
++            else:
++                self.put(name, text)
++        git(self.hub, "add", "-A")
++        git(self.hub, "commit", "-qm", "main advanced")
++        current = git(self.hub, "rev-parse", "main")
++        for number, submission in enumerate(submissions, 1):
++            self.pull(number, *submission)
++        git(self.hub, "update-ref", "refs/heads/main", read)
++        git(self.hub, "reset", "-q", "--hard", "main")
++        shutil.rmtree(self.out)
++        self.out.mkdir()
++        self.census()
++        try:
++            return self.run_round(main_after=current)
++        finally:
++            git(self.hub, "update-ref", "refs/heads/main", read)
++            git(self.hub, "reset", "-q", "--hard", "main")
++
++    def test_old_merge_refs_are_checked_against_newer_census_inputs(self):
++        self.pull(1, "proofs/P1.lean")
++        self.put("data/extra.json", '{}\n')
++        tool = self.hub / "tools/proof_checkout.py"
++        tool.write_text(tool.read_text() + "\n# a checker change already read by the census\n")
++        git(self.hub, "add", "-A")
++        git(self.hub, "commit", "-qm", "inputs landed before census")
++        self.census()
++        code, _, log = self.run_round()
++        self.assertEqual((code, self.numbers()), (0, [1]), log)
++        self.assertEqual(len(self.diffs), 1)
++        self.assertFalse(any("--depth 1" in read for read in self.reads))
++
++    def test_global_input_change_stops_backfill(self):
++        self.change_main(pace="2\n")
++        code, output, log = self.changed_main_round({"data/extra.json": '{}\n'},
++                                                  [(f"proofs/P{n}.lean",) for n in range(1, 9)])
++        self.assertEqual((code, output["count"]), (0, "0"), log)
++        self.assertEqual(sum("--depth 2" in read for read in self.reads), 1)
++        self.assertEqual(self.tries(), {1: 1, 2: 1})
++
++    def test_same_name_proof_blob_change_defers(self):
++        code, output, log = self.changed_main_round(
++            {"proofs/Done.p.lean": "theorem OMA.solution : P := trivial\n"}, [("proofs/Done.p.lean",)])
++        self.assertEqual((code, output["count"]), (0, "0"), log)
++        self.assertIn("checker inputs differ", (self.out / "deferred.tsv").read_text())
++
++    def test_statement_submission_own_blob_change_defers(self):
++        code, output, log = self.changed_main_round(
++            {"statements/Other.lean": "changed statement\n"}, [("statements/Other.lean",)])
++        self.assertEqual((code, output["count"]), (0, "0"), log)
++        self.assertIn("checker inputs differ", (self.out / "deferred.tsv").read_text())
++
++    def test_prerequisite_removal_defers(self):
++        code, output, log = self.changed_main_round(
++            {"reductions/Deep.a.R1.lean": None}, [("proofs/Deep.a.R1.H1.lean",)])
++        self.assertEqual((code, output["count"]), (0, "0"), log)
++        self.assertIn("checker inputs differ", (self.out / "deferred.tsv").read_text())
++
++    def test_added_or_removed_import_defers(self):
++        for name, text, submission in (
++            ("statements/New.module.lean", "new module\n",
++             "import OMAStatements.S_New_module\n"),
++            ("statements/Base.b.lean", None, "import OMAStatements.S_Deep_a\n"),
++        ):
++            with self.subTest(name=name):
++                code, output, log = self.changed_main_round({name: text}, [("statements/Import.lean", submission)])
++                self.assertEqual((code, output["count"]), (0, "0"), log)
++                self.assertIn("checker inputs differ", (self.out / "deferred.tsv").read_text())
++
++    def test_twin_and_ancestor_twin_proofs_defer_only_their_dependents(self):
++        self.put("data/twins.json", json.dumps({"pairs": [["Deep.a", "Twin.a"]]}))
++        git(self.hub, "add", "-A")
++        git(self.hub, "commit", "-qm", "twins")
++        code, _, log = self.changed_main_round({"proofs/Twin.a.lean": "proof\n"}, [
++            ("proofs/Deep.a.lean",), ("proofs/Deep.a.R1.H1.lean",),
++            ("reductions/Deep.a.R1.H1.R2.lean",), ("proofs/Unrelated.lean",),
++        ])
++        self.assertEqual((code, self.numbers()), (0, [4]), log)
++        deferred = (self.out / "deferred.tsv").read_text().splitlines()
++        self.assertEqual([row.split("\t")[0] for row in deferred], ["1", "2", "3"])
++        self.assertEqual(len(self.diffs), 1, self.diffs)
++
++    def test_one_blob_diff_shared_across_backfill_chunks(self):
++        self.change_main(pace="2\n")
++        code, _, log = self.changed_main_round({"statements/Other.lean": "changed\n"}, [
++            ("proofs/Other.lean",), ("proofs/P2.lean",), ("proofs/P3.lean",),
++        ])
++        self.assertEqual((code, self.numbers()), (0, [2, 3]), log)
++        self.assertEqual(len(self.diffs), 1, self.diffs)
++        self.assertIn(" --raw ", self.diffs[0])
++        self.assertNotIn("--name-only", self.diffs[0])
++        self.assertEqual(self.tries(), {1: 1, 2: 1, 3: 1})
++
++    def test_all_checker_inputs_defer(self):
++        for name in ("tools/lint.py", "tools/prooflen.py", "tools/proof_checkout.py", "tools/check.sh",
++                     "tools/large_proofs.txt", "oma_stage.lean", "tools/oma_guard.lean", "nested/oma_audit.lean",
++                     "data/new-input.json"):
++            with self.subTest(name=name):
++                code, output, log = self.changed_main_round({name: "changed\n"}, [("proofs/P1.lean",)])
++                self.assertEqual((code, output["count"]), (0, "0"), log)
++                self.assertIn("checker inputs differ", (self.out / "deferred.tsv").read_text())
++
++    def test_fault_after_prepare_records_fault_for_every_submission_kind(self):
++        names = ("proofs/P1.lean", "statements/P1.lean", "reductions/P1.R1.lean")
++        for number, name in enumerate(names, 1):
++            self.pull(number, name)
++        self.census()
++        code, output, log = self.run_round()
++        self.assertEqual((code, output["count"]), (0, "3"), log)
++        job = self.unpack(output)
++        prefix = (ROOT / "tools/batch_check.sh").read_text().split('\ncase "$CMD" in')[0]
++        script = prefix + '''
++prepare "$BC/prepared" "$PR" "$MERGE"
++[[ -s "$BC/prepared/file" && $(<"$BC/prepared/file") == "$FILE" ]] || exit 1
++echo '{"verdict":"fault","reason":"out of memory after prepare"}' > "$BC/prepared/verdict.json"
++for attempt in 1 2 3; do record "$BC/prepared" "$PR" "$MERGE" "$HEAD"; done
++'''
++        for _, number, head, merge, name in self.rows():
++            with self.subTest(name=name):
++                bc = self.t / "faults" / number
++                result = subprocess.run(["bash", "-c", script], env={**ENV, "BC": str(bc), "WS": str(job),
++                    "GIT_NO_LAZY_FETCH": "1", "BATCH_ROUND": "enabled", "FILE": name,
++                    "PR": number, "MERGE": merge, "HEAD": head},
++                    capture_output=True, text=True, timeout=20)
++                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++                self.assertEqual((bc / "done.tsv").read_text().split()[3], "fault")
++                self.assertEqual(len((bc / "verdicts.jsonl").read_text().splitlines()), 1)
+ 
+     def test_only_the_merged_files_a_check_reads(self):
+         self.pull(1, "proofs/Deep.a.R1.H1.lean", "import OMAReductions.R_Deep_a_R1\nimport OMAStatements.S_Not_there\n")
+@@ -287,11 +649,11 @@ class Round(unittest.TestCase):
+     def test_a_pull_request_that_cannot_be_prepared_stops_nobody(self):
+         for number in (1, 2, 3):
+             self.pull(number, f"proofs/P{number}.lean")
+-        git(self.hub, "update-ref", "refs/pull/3/merge", "refs/pull/2/merge")   # GitHub has not made its new one yet
+         tool = self.hub / "tools/proof_checkout.py"
+         tool.write_text(tool.read_text() + "\nreal = lint_prerequisites\ndef lint_prerequisites(name):\n"
+                         "    if 'P1' in name: raise ValueError('caf\\udce9')\n    return real(name)\n")
+         git(self.hub, "commit", "-qam", "a fault for one name")
++        git(self.hub, "update-ref", "refs/pull/3/merge", "refs/pull/2/merge")   # GitHub has not made its new one yet
+         self.census()
+         code, output, log = self.run_round()
+         self.assertEqual((code, output["count"], self.numbers()), (0, "1", [2]), log)
+@@ -300,10 +662,18 @@ class Round(unittest.TestCase):
+         self.assertRegex(self.summary, r"#1: not prepared[^\n]*\n- #3: its merge commit is of another head|"
+                                        r"#3: its merge commit is of another head\n- #1: not prepared")
+ 
++    def test_non_blob_submission_is_deferred_before_sizing(self):
++        self.pull(1, "proofs/Link.lean", mode="160000")
++        self.pull(2, "proofs/P2.lean")
++        self.census()
++        code, _, log = self.run_round()
++        self.assertEqual((code, self.numbers()), (0, [2]), log)
++        self.assertIn("not a blob", (self.out / "deferred.tsv").read_text())
++
+     def test_what_reached_main_after_it_was_read(self):
+         """main is read before the refs: without this, the linter would ask for a statement that is merged, or not know
+         the problem."""
+-        why = "main received its problem, statement or reduction, or another catalogue, after this run read it"
++        why = "checker inputs differ between the census snapshot and current main"
+         for landed, names in (("statements/Fresh.x.lean", ["proofs/Fresh.x.lean", "reductions/Fresh.x.R1.lean"]),
+                               ("reductions/Base.b.R7.lean", ["proofs/Base.b.R7.H1.lean"]),
+                               ("content/proposals/Fresh.x.json", ["statements/Fresh.x.lean"]),
+@@ -317,16 +687,19 @@ class Round(unittest.TestCase):
+                 git(self.hub, "add", "-A")
+                 read = git(self.hub, "rev-parse", "main")
+                 git(self.hub, "commit", "-qm", "landed")
++                current = git(self.hub, "rev-parse", "main")
+                 for number, name in enumerate(names, 1):
+                     self.pull(number, name)
+                 git(self.hub, "update-ref", "refs/heads/main", read)
+                 self.census()
+-                code, _, log = self.run_round()
+-                self.assertEqual((code, self.numbers()), (0, [9]), log)
++                code, output, log = self.run_round(main_after=current)
++                self.assertEqual((code, self.numbers() if output["count"] != "0" else []),
++                                 (0, [] if landed.startswith("data/") else [9]), log)
+                 for number in range(1, len(names) + 1):
+                     self.assertIn(f"#{number}: {why}", self.summary)
+                     git(self.hub, "update-ref", "-d", f"refs/pull/{number}/head")
+                     git(self.hub, "update-ref", "-d", f"refs/pull/{number}/merge")
++                git(self.hub, "update-ref", "refs/heads/main", read)
+                 git(self.hub, "reset", "-q", "--hard", "main")
+ 
+     def test_a_round_with_nothing_left_counts_its_tries(self):
+@@ -338,29 +711,38 @@ class Round(unittest.TestCase):
+         code, output, log = self.run_round()
+         self.assertEqual((code, output["count"], output["shards"], self.tries()), (0, "0", "[]", {1: 1}), log)
+ 
+-    def test_a_file_too_large_is_never_downloaded(self):
++    def test_sizes_use_metadata_and_checker_limits(self):
++        self.put("tools/large_proofs.txt", "P2 2048\nP3 2048\n")
+         self.limits(ROUND_BYTES=2_500_000)
+         for number, size in ((1, 1_900_001), (2, 1_500_000), (3, 1_200_000), (4, 10)):
+-            self.pull(number, f"proofs/P{number}.lean", "-" * (size - 5))   # ("-- 1\n" comes first)
+-        self.pull(5, ["proofs/A.lean", "proofs/B.lean"], "-" * 2_000_000)   # refused for its two files, neither read
++            self.pull(number, f"proofs/P{number}.lean", "-" * (size - 5))
++        self.pull(5, ["proofs/A.lean", "proofs/B.lean"], "-" * 2_000_000)
+         self.census()
+         code, output, log = self.run_round()
+         self.assertEqual((code, self.numbers()), (0, [3, 4, 5]), log)
+-        self.assertIn("#1: its file has 1,900,001 bytes, more than the 1,900,000 the site accepts", self.summary)
+-        self.assertIn("#2: the round's files have more than 2,500,000 bytes together, 1,500,000 of them in its own",
+-                      self.summary)
++        self.assertIn("#1: its file has 1,900,001 bytes, more than the checker limit of 524,288", self.summary)
++        self.assertIn("#2: the round's files have more than 2,500,000 bytes together", self.summary)
+         self.assertEqual(self.tries(), {n: 1 for n in (1, 2, 3, 4, 5)})
++        self.assertIn("1\t", (self.out / "deferred.tsv").read_text())
++        self.assertEqual((self.t / "asked").read_text().splitlines(), [f"proofs/P{n}.lean" for n in range(1, 5)])
+         have = git(self.work, "cat-file", "--batch-check", "--batch-all-objects")
+         for number, name, there in ((1, "P1", False), (2, "P2", False), (3, "P3", True), (5, "A", False)):
+             blob = git(self.hub, "rev-parse", f"refs/pull/{number}/head:proofs/{name}.lean")
+             (self.assertIn if there else self.assertNotIn)(blob, have)
+-        # the size of none is known: no round, no try
+-        shutil.rmtree(self.out)
+-        self.out.mkdir()
+-        self.census()
++        (self.out / "round-at").write_text("0\n")
++        (self.out / "tried.tsv").write_text("")
+         code, output, log = self.run_round(no_api="1")
+         self.assertEqual((code, output), (1, {}), log)
+-        self.assertFalse((self.out / "tried.tsv").exists())
++        self.assertEqual(self.tries(), {})
++
++    def test_explicitly_permitted_large_proof_is_checked(self):
++        name = "Erdos743.erdos_743.variants.almost_linear_degree"
++        self.pull(1, f"proofs/{name}.lean", "-" * (2550 * 1024))
++        self.pull(2, f"statements/{name}.lean", "-" * (2550 * 1024))
++        self.census()
++        code, output, log = self.run_round()
++        self.assertEqual((code, self.numbers()), (0, [1]), log)
++        self.assertIn("2\t", (self.out / "deferred.tsv").read_text())
+ 
+     def test_one_file_cannot_ask_for_all_of_main(self):
+         self.limits(OWN=10, ALL=15)
+@@ -406,7 +788,7 @@ class Round(unittest.TestCase):
+         # accepts, except that it faults the first time (a round takes such a pull request again itself).
+         script = (ROOT / "tools/batch_check.sh").read_text().split('\ncase "$CMD" in')[0] + """
+ sandbox() { echo "$(<"$1/file")" >> "$BC/sandboxed"
+-  if [[ $(wc -l < "$BC/sandboxed") == 1 ]]; then echo '{"verdict":"fault","reason":"checker produced no verdict"}' > "$1/verdict.json"
++  if (( $(wc -l < "$BC/sandboxed") == 1 )); then echo '{"verdict":"fault","reason":"checker produced no verdict"}' > "$1/verdict.json"
+   else echo '{"verdict":"accepted","reason":"","problem":"New.q"}' > "$1/verdict.json"; fi; }
+ sleep() { command sleep 0.1; }
+ worker
+@@ -452,5 +834,371 @@ worker
+         self.assertNotIn("actions/checkout", workflow)
+ 
+ 
++class Census(unittest.TestCase):
++    """Run the actual census with every external read stubbed, including the Git checkpoint fallback."""
++    def setUp(self):
++        self.temp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.temp.cleanup)
++        self.t = Path(self.temp.name)
++        self.bin = self.t / "bin"
++        self.bin.mkdir()
++        self.out = self.t / "out"
++        self.previous = {"done.tsv": "1\t" + "a" * 40 + "\t100\tproofs/P1.lean\n",
++                         "verdicts.jsonl": "", "rej.tsv": "", "cursor": "2026-12-21T23:00:00Z\n"}
++        self.env = {**ENV, "PATH": f"{self.bin}:{ENV['PATH']}", "FIXTURE": str(self.t), "REPO": "fixture/repo",
++                    "OUT": str(self.out), "MAX_SHARDS": "1", "BATCH_CENSUS_STRICT": "1",
++                    "CENSUS_RETRY_PAUSE": "0", "CENSUS_SPLIT_BUDGET": "-1", "GITHUB_WORKSPACE": str(self.t)}
++        scripts = {
++            "git": "#!/bin/bash\nexit 1\n",  # no real remote can be reached, even on checkpoint fallback
++            "sleep": "#!/bin/bash\nexit 0\n",
++            "date": '#!/bin/bash\nif [[ $* == "-u +%s" ]]; then echo 1797897600; else exec "'
++                    + (shutil.which("gdate") or shutil.which("date")) + '" "$@"; fi\n',
++            "gh": '''#!/usr/bin/env python3
++import os, sys
++from pathlib import Path
++args = sys.argv[1:]
++url = next(a for a in args if a.startswith(('repos/', 'search/')))
++with (Path(os.environ['FIXTURE']) / 'api-reads').open('a') as log:
++    print(url, file=log)
++mode = os.environ.get('FAIL_READ', '')
++if 'artifacts?name=bcensus' in url:
++    if mode == 'prev-list': sys.exit(1)
++    print('1\\t7')
++elif 'artifacts?name=bv-' in url:
++    if mode == 'shard': sys.exit(1)
++    if mode in ('expired', 'expired-after-page', 'page-limit'):
++        expired = mode == 'expired' or (mode == 'expired-after-page' and not url.endswith('page=1'))
++        for i in range(10): print(f'{100 + i}\\t8\\t{str(expired).lower()}')
++elif url.endswith('/actions/runs/8'):
++    pass  # an untrusted artifact cannot replace a trusted shard's history
++elif url.endswith('/actions/runs/7'):
++    if mode == 'trust': sys.exit(1)
++    print('7')
++elif url.endswith('/artifacts/1/zip'):
++    if mode == 'prev-zip': sys.exit(1)
++    sys.stdout.buffer.write((Path(os.environ['FIXTURE']) / 'prev.zip').read_bytes())
++elif url.endswith('/branches/merger-state'):
++    if mode == 'checkpoint': sys.exit(1)
++    print('b' * 40 + '\\t2026-12-21T23:59:00Z')
++elif '/contents/done.list?' in url:
++    if mode == 'partial-done':
++        print('pr.2.' + 'c' * 40, end=''); sys.exit(0)
++    print('fault.1.' + 'a' * 40)
++    print('pr.2.' + 'c' * 40)
++elif '/contents/queue.tsv?' in url:
++    if mode == 'queue': sys.exit(1)
++    if mode == 'partial-queue': print('truncated')
++    sys.stdout.write(os.environ.get('BATCH_QUEUE', ''))
++elif '/contents/flaghold.tsv?' in url:
++    if mode == 'holds': sys.exit(1)
++elif 'check-proof.yml/runs?' in url:
++    if mode == 'rejections':
++        print('check-proof #3\\t' + 'd' * 40 + '\\t2026-12-21T23:30:00Z\\tfailure')
++        sys.exit(1)  # first page arrived, second page failed
++    if 'status=failure' in url and 'created=2026-12-21T16:00:00Z..' in url:
++        print('check-proof #4\\t' + 'e' * 40 + '\\t2026-12-21T16:05:00Z\\tfailure')
++elif not url.startswith('search/'):
++    raise AssertionError(url)
++''',
++        }
++        for name, text in scripts.items():
++            path = self.bin / name
++            path.write_text(text)
++            path.chmod(0o755)
++
++    def run_census(self, fail=""):
++        shutil.rmtree(self.out, ignore_errors=True)
++        (self.t / "api-reads").write_text("")
++        with zipfile.ZipFile(self.t / "prev.zip", "w") as archive:
++            for name, value in self.previous.items():
++                archive.writestr(name, value)
++        return subprocess.run(["bash", str(ROOT / "tools/batch_census.sh")], env={**self.env, "FAIL_READ": fail},
++                              capture_output=True, text=True, timeout=40)
++
++    def test_complete_reads_emit_markers_and_recover_old_fault_marks(self):
++        self.previous["verdicts.jsonl"] = json.dumps(
++            {"pr": 1, "head": "a" * 40, "t": 100, "verdict": "fault"}) + "\n"
++        result = self.run_census()
++        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++        for name in ("prev-ok", "artifacts-ok", "checkpoint-ok", "rejections-ok"):
++            self.assertEqual((self.out / name).read_text(), "ok\n")
++        self.assertIn("1\t" + "a" * 40 + "\t100\tfault\n", (self.out / "done.tsv").read_text())
++        self.assertEqual((self.out / "reviewed.tsv").read_text(), "2\t" + "c" * 40 + "\n")
++
++    def check_fault_receipt(self, mark, age, *, queued=False, other_head=False, strict="1"):
++        head, when = "a" * 40, int(time.time())
++        fault_head = "d" * 40 if other_head else head
++        answer = {"pr": 1, "head": head, "t": when,
++                  "verdict": "rejected" if mark == "failed" else "accepted"}
++        self.previous["done.tsv"] = f"1\t{head}\t{when}\t{mark}\n"
++        self.previous["tried.tsv"] = f"1\t{head}\t1\t{when - 10}\n"
++        self.previous["round-at"] = f"{when - 10}\n"
++        self.previous["verdicts.jsonl"] = json.dumps(answer) + "\n"
++        if age is not None:
++            self.previous["verdicts.jsonl"] += json.dumps(
++                {"pr": 1, "head": fault_head, "t": when + age, "verdict": "fault"}) + "\n"
++        self.env["BATCH_CENSUS_STRICT"] = strict
++        self.env["BATCH_QUEUE"] = (f"b1-{head[:12]}\t{head}\t3\t"
++            f"https://github.com/fixture/repo/actions/runs/7\t2026-12-21T23:59:00Z\t"
++            f"{'failure' if mark == 'failed' else 'success'}\tbatch #1\tbatch\n") if queued else ""
++        result = self.run_census()
++        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++        retry = strict == "1" and age is not None and age >= 0 and not other_head
++        row = next(row for row in (self.out / "done.tsv").read_text().splitlines()
++                   if row.startswith(f"1\t{head}\t"))
++        self.assertEqual(row, f"1\t{head}\t{when}\t{'fault' if retry else mark}")
++        self.assertNotIn(f"1\t{head}\t", (self.out / "recheck.tsv").read_text())
++        choose = runpy.run_path(str(ROOT / ".github/batch_round.py"))["choose"]
++        self.assertEqual(choose(self.out, {("1", head)}, {}, {}, "", when),
++                         [("1", head)] if retry else [])
++        if not retry:
++            verdicts = [json.loads(row) for row in (self.out / "verdicts.jsonl").read_text().splitlines()]
++            self.assertEqual([v for v in verdicts if v["head"] == head], [answer])
++
++    def test_historical_fault_receipts_preserve_newer_completed_answers(self):
++        for mark in ("proofs/P1.lean", "failed"):
++            for queued in (False, True):
++                with self.subTest(mark=mark, queued=queued):
++                    self.check_fault_receipt(mark, -1, queued=queued)
++            for age, other_head in ((None, False), (1, True)):
++                with self.subTest(mark=mark, age=age, other_head=other_head):
++                    self.check_fault_receipt(mark, age, other_head=other_head)
++
++    def test_latest_fault_receipts_retry_only_in_strict_mode(self):
++        for mark in ("proofs/P1.lean", "failed"):
++            for age, strict in ((0, "1"), (1, "1"), (1, "0")):
++                with self.subTest(mark=mark, age=age, strict=strict):
++                    self.check_fault_receipt(mark, age, strict=strict)
++
++    def test_failed_or_partial_reads_cannot_authorize_a_round(self):
++        for fail, marker in (("prev-list", "prev-ok"), ("prev-zip", "prev-ok"), ("trust", "prev-ok"),
++                             ("shard", "artifacts-ok"), ("checkpoint", "checkpoint-ok"),
++                             ("queue", "checkpoint-ok"), ("partial-done", "checkpoint-ok"),
++                             ("partial-queue", "checkpoint-ok"), ("holds", "checkpoint-ok"),
++                             ("rejections", "rejections-ok")):
++            with self.subTest(fail=fail):
++                result = self.run_census(fail)
++                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
++                self.assertFalse((self.out / marker).exists())
++
++    def test_legacy_rejection_gap_recovers_before_strict_publication(self):
++        self.previous["rej-partial.tsv"] = "3\t" + "d" * 40 + "\t2026-12-21T15:00:00Z\n"
++        del self.previous["rej.tsv"]
++        self.previous["rejection-gaps.tsv"] = "failure\t1797868800\t1797869700\n"
++        for fail in ("rejections", ""):
++            with self.subTest(fail=fail):
++                result = self.run_census(fail)
++                if fail:
++                    self.assertNotEqual(result.returncode, 0)
++                    self.assertFalse((self.out / "rejections-ok").exists())
++                    self.assertTrue((self.out / "rejection-gaps.tsv").exists())
++                else:
++                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++                    self.assertEqual((self.out / "prev-ok").read_text(), "ok\n")
++                    self.assertEqual((self.out / "rejections-ok").read_text(), "ok\n")
++                    self.assertFalse((self.out / "rejection-gaps.tsv").exists())
++                    self.assertIn("3\t" + "d" * 40, (self.out / "rej.tsv").read_text())
++                    self.assertIn("4\t" + "e" * 40, (self.out / "rej.tsv").read_text())
++
++    def test_hold_read_requires_successful_git_fallback_in_strict_mode(self):
++        for available in (False, True):
++            with self.subTest(available=available):
++                (self.bin / "git").write_text(f'''#!/bin/bash
++case "$*" in
++  'init '*|*' fetch '*) exit 0 ;;
++  *' rev-parse '*) echo {'b' * 40} ;;
++  *' cat-file blob '*':done.list') echo pr.2.{'c' * 40} ;;
++  *' cat-file blob '*':queue.tsv') exit 0 ;;
++  *' cat-file blob '*':flaghold.tsv') exit {0 if available else 1} ;;
++  *' show '*) echo 1797897540 ;;
++  *) exit 1 ;;
++esac
++''')
++                result = self.run_census("holds")
++                self.assertEqual(result.returncode == 0, available, result.stdout + result.stderr)
++                self.assertEqual((self.out / "checkpoint-ok").exists(), available)
++
++    def hold_fixture(self):
++        head = "d" * 40
++        self.previous["done.tsv"] += f"3\t{head}\t1797870000\tproofs/P3.lean\n"
++        hold = f"3.{head}\tP3\tv1 3 {head} P3 {'e' * 40} - - 1797897000\n"
++        gh = self.bin / "gh"
++        gh.write_text(gh.read_text().replace("if mode == 'holds': sys.exit(1)",
++            "if mode == 'holds': sys.exit(1)\n    "
++            "sys.stdout.write((Path(os.environ['FIXTURE']) / 'holds').read_text())"))
++        # All checkpoint downloads succeed; failure is in validating those holds against trusted main.
++        (self.bin / "git").write_text('''#!/usr/bin/env python3
++import os, sys
++mode = os.environ.get('HOLD_FAILURE', '')
++if 'rev-parse' in sys.argv: print('f' * 40)
++elif 'ls-tree' in sys.argv: pass
++elif 'show' in sys.argv:
++    if mode == 'read': sys.exit(1)
++    print('{"flagged": []}' if mode == 'flags' else '{"flagged": {"P3": {}}}')
++else: sys.exit(1)
++''')
++        return head, hold
++
++    def test_fault_receipts_respect_newer_flagged_holds(self):
++        head, hold = self.hold_fixture()
++        when, stamp = 1797870000, 1797897000
++        self.assertLess(when, time.time() - 6 * 3600)
++        (self.t / "holds").write_text(hold)
++        gh = self.bin / "gh"
++        gh.write_text(gh.read_text().replace("print('fault.1.' + 'a' * 40)",
++                                            "print('fault.3.' + 'd' * 40)"))
++        selector = runpy.run_path(str(ROOT / ".github/batch_round.py"))
++        for strict in ("1", "0"):
++            self.env["BATCH_CENSUS_STRICT"] = strict
++            for fault in (None, when - 1, stamp - 1, stamp, stamp + 1):
++                with self.subTest(strict=strict, fault=fault):
++                    self.previous = {
++                        "done.tsv": f"3\t{head}\t{when}\tproofs/P3.lean\n",
++                        "verdicts.jsonl": (json.dumps({"pr": 3, "head": head, "t": fault,
++                                                     "verdict": "fault"}) + "\n") if fault is not None else "",
++                        "rej.tsv": "", "cursor": "2026-12-21T23:00:00Z\n",
++                        "tried.tsv": f"3\t{head}\t1\t{when - 10}\n", "round-at": f"{when - 10}\n",
++                    }
++                    result = self.run_census()
++                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++                    selector["complete_census"](self.out)
++                    current = fault is not None and fault >= stamp
++                    retry = strict == "0" or current
++                    mark = "fault" if strict == "1" and current else "proofs/P3.lean"
++                    self.assertEqual((self.out / "done.tsv").read_text(), f"3\t{head}\t{when}\t{mark}\n")
++                    self.assertEqual((self.out / "recheck.tsv").read_text(),
++                                     f"3\t{head}\t{when}\n" if retry else "")
++                    self.assertEqual(selector["choose"](self.out, {("3", head)}, {}, {}, "", int(time.time())),
++                                     [("3", head)] if retry else [])
++                    if not retry:
++                        # Fault evidence ages out; its undated marker must stay harmless next time too.
++                        self.previous = {path.name: path.read_text() for path in self.out.iterdir() if path.is_file()}
++                        again = self.run_census()
++                        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
++                        selector["complete_census"](self.out)
++                        self.assertEqual((self.out / "done.tsv").read_text(), f"3\t{head}\t{when}\t{mark}\n")
++                        self.assertEqual((self.out / "recheck.tsv").read_text(), "")
++                        self.assertEqual(selector["choose"](self.out, {("3", head)}, {}, {}, "", int(time.time())), [])
++
++    def test_fault_receipts_respect_newer_queued_revisions(self):
++        head, when = "a" * 40, 1797897000
++        choose = runpy.run_path(str(ROOT / ".github/batch_round.py"))["choose"]
++        for mark in ("proofs/P1.lean", "failed"):
++            for updated, queue_head in (("2026-12-21T23:59:00Z", head),
++                                       ("2026-12-21T23:50:00Z", head),
++                                       ("2026-12-21T23:59:00Z", "d" * 40)):
++                with self.subTest(mark=mark, updated=updated, queue_head=queue_head):
++                    self.previous["done.tsv"] = f"1\t{head}\t{when}\t{mark}\n"
++                    self.previous["verdicts.jsonl"] = json.dumps(
++                        {"pr": 1, "head": head, "t": when + 1, "verdict": "fault"}) + "\n"
++                    self.previous["tried.tsv"] = f"1\t{head}\t1\t{when - 10}\n"
++                    self.previous["round-at"] = f"{when - 10}\n"
++                    self.env["BATCH_QUEUE"] = (f"b1-{queue_head[:12]}\t{queue_head}\t3\t"
++                        f"https://github.com/fixture/repo/actions/runs/7\t{updated}\tsuccess\tbatch #1\tbatch\n")
++                    result = self.run_census()
++                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++                    retry = updated.endswith("23:50:00Z") or queue_head != head
++                    self.assertEqual((self.out / "done.tsv").read_text(),
++                                     f"1\t{head}\t{when}\t{'fault' if retry else mark}\n")
++                    self.assertEqual(choose(self.out, {("1", head)}, {}, {}, "", int(time.time())),
++                                     [("1", head)] if retry else [])
++
++    def check_successive_hold_censuses(self, head):
++        saved = None
++        for _ in range(2):
++            result = self.run_census()
++            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++            for marker in ("prev-ok", "artifacts-ok", "checkpoint-ok", "rejections-ok"):
++                self.assertEqual((self.out / marker).read_text(), "ok\n")
++            row = next(row.split("\t") for row in (self.out / "done.tsv").read_text().splitlines()
++                       if row.startswith(f"3\t{head}\t"))
++            self.assertGreater(int(row[2]), 1797897540)  # observation follows the merger checkpoint
++            self.assertNotIn(f"3\t{head}\t", (self.out / "recheck.tsv").read_text())
++            if saved is not None:
++                self.assertEqual(row, saved)  # observing the hold again never resets its wait
++            saved = row
++            self.previous = {path.name: path.read_text() for path in self.out.iterdir() if path.is_file()}
++        return saved
++
++    def test_first_observed_green_hold_survives_two_strict_censuses(self):
++        head, hold = self.hold_fixture()
++        self.previous["done.tsv"] = ""
++        (self.t / "holds").write_text(hold)
++        gh = self.bin / "gh"
++        gh.write_text(gh.read_text().replace("elif 'check-proof.yml/runs?' in url:",
++            "elif 'check-proof.yml/runs?' in url:\n"
++            "    if 'status=success' in url:\n"
++            f"        print('check-proof #3\\t{head}\\t2026-12-21T23:30:00Z\\tsuccess')"))
++        self.assertEqual(self.check_successive_hold_censuses(head)[3], "green")
++
++    def test_fresh_batch_hold_survives_two_strict_censuses(self):
++        head, hold = self.hold_fixture()
++        self.previous["done.tsv"] = f"3\t{head}\t{int(time.time())}\tproofs/P3.lean\n"
++        (self.t / "holds").write_text(hold)
++        self.assertEqual(self.check_successive_hold_censuses(head)[3], "proofs/P3.lean")
++
++    def test_context_free_hold_survives_two_strict_censuses(self):
++        head, _ = self.hold_fixture()
++        self.previous["done.tsv"] = f"3\t{head}\t{int(time.time())}\tproofs/P3.lean\n"
++        (self.t / "holds").write_text(f"3.{head}\tP3\t\n")
++        self.assertEqual(self.check_successive_hold_censuses(head)[3], "proofs/P3.lean")
++
++    def test_hold_verification_fails_closed_only_in_strict_mode(self):
++        head, hold = self.hold_fixture()
++        done = self.previous["done.tsv"]
++        for strict in ("0", "1"):
++            self.env["BATCH_CENSUS_STRICT"] = strict
++            for failure in ("", "read", "flags", "row", "context-free-truncated", "context-free-duplicate",
++                            "duplicate", "time", "zero-stamp", "zero-observation", "success"):
++                with self.subTest(strict=strict, failure=failure):
++                    self.env["HOLD_FAILURE"] = failure
++                    self.previous["done.tsv"] = done.replace("proofs/P3.lean", "green") if failure == "success" else done
++                    if failure == "zero-observation":
++                        self.previous["done.tsv"] = done.replace("1797870000", "0")
++                    self.previous["rej.tsv"] = f"3\t{head}\tnot-a-date\tgreen\n" if failure == "success" else ""
++                    (self.t / "holds").write_text("truncated\n" if failure == "row" else
++                                                 f"3.{head}\tP3\t" if failure == "context-free-truncated" else
++                                                 f"3.{head}\tP3\t\n" * 2 if failure == "context-free-duplicate" else
++                                                 hold.replace("1797897000", "9999999999") if failure == "time" else
++                                                 hold.replace("1797897000", "0000000000") if failure == "zero-stamp" else
++                                                 hold * (2 if failure == "duplicate" else 1))
++                    result = self.run_census()
++                    failed = strict == "1" and bool(failure)
++                    self.assertEqual(result.returncode != 0, failed, result.stdout + result.stderr)
++                    self.assertEqual((self.out / "checkpoint-ok").exists(), not failed)
++                    if not failed:
++                        self.assertEqual(f"3\t{head}\t" in (self.out / "recheck.tsv").read_text(), bool(failure))
++
++    def test_round_scan_progress_survives_the_next_census(self):
++        self.previous.update({"tried.tsv": "", "round-at": "0\n", "round-next": "7\n"})
++        result = self.run_census()
++        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++        self.assertEqual((self.out / "round-next").read_text(), "7\n")
++
++    def test_retired_shards_stop_at_expired_pages(self):
++        for mode, pages in (("expired", 1), ("expired-after-page", 2)):
++            with self.subTest(mode=mode):
++                result = self.run_census(mode)
++                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++                self.assertEqual((self.out / "artifacts-ok").read_text(), "ok\n")
++                reads = (self.t / "api-reads").read_text().splitlines()
++                self.assertEqual(sum('artifacts?name=bv-' in url for url in reads), pages)
++                self.assertFalse(any('/artifacts/10' in url for url in reads))
++
++    def test_artifact_page_limit_fails_closed_when_live_history_is_unresolved(self):
++        result = self.run_census("page-limit")
++        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
++        self.assertFalse((self.out / "artifacts-ok").exists())
++        reads = (self.t / "api-reads").read_text().splitlines()
++        self.assertEqual(sum('artifacts?name=bv-' in url for url in reads), 3)
++
++    def test_partial_previous_artifact_is_not_replaced_with_empty_history(self):
++        self.previous["tried.tsv"] = "1\t" + "a" * 40 + "\t3\t100\n"
++        # round-at is missing: this is not a pre-round census.
++        result = self.run_census()
++        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
++        self.assertFalse((self.out / "prev-ok").exists())
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/tools/batch_census.sh b/tools/batch_census.sh
+old mode 100644
+new mode 100755
+index 627e5ea..43d4854
+--- a/tools/batch_census.sh
++++ b/tools/batch_census.sh
+@@ -13,8 +13,8 @@
+ #                   Newly seen runs count only if their verdict can still reach the pull request (see REJ_FROM).
+ #   verdicts.jsonl  the batch verdicts of the last 3 hours, which the shards publish again (so a merger that was away
+ #                   finds them even though this run's artifacts replace the previous run's)
+-#   tried.tsv, round-at  what earlier rounds took, and when the last one was made (.github/batch_round.py, which runs
+-#                   next and adds this run's round.tsv; carried from the previous census)
++#   tried.tsv, round-at, round-next  what earlier rounds took, when, and where the next scan resumes (carried from
++#                   the previous census; .github/batch_round.py runs next and adds this run's round.tsv)
+ #   cursor          the last covered scan boundary
+ #   rejection-gaps.tsv  unreadable intervals (status, start, end). When present, the positive history is stored
+ #                   in rej-partial.tsv so workers that require a complete rej.tsv cannot use it.
+@@ -26,37 +26,58 @@
+ set -uo pipefail
+ OUT="${OUT:?}"; MAX_SHARDS="${MAX_SHARDS:-16}"; mkdir -p "$OUT" "$OUT/tmp"
+ T="$OUT/tmp"; : > "$T/done.tsv"; : > "$T/rej.tsv"; : > "$T/verdicts.jsonl"
++STRICT=${BATCH_CENSUS_STRICT:-0}   # opt-in round workflow only; legacy census callers retain their recovery path
++ARTIFACTS_OK=1
++rm -f "$T/checkpoint-ok" "$OUT/prev-ok" "$OUT/artifacts-ok" "$OUT/checkpoint-ok" "$OUT/rejections-ok"
+ : > "$T/runs.tsv"; : > "$T/rejection-gaps.tsv"
+ rm -f "$OUT/batch-defer.tsv" "$OUT/cursor" "$OUT/rej.tsv" "$OUT/rej-partial.tsv" "$OUT/rejection-gaps.tsv"
+ declare -A TRUSTED=()
+ trusted() {  # $1 run id: a run of batch-check.yml on main, not from a pull request
+   if [ -z "${TRUSTED[$1]:-}" ]; then
+-    local OK; OK=$(timeout 30 gh api "repos/$REPO/actions/runs/$1" --jq 'select(.path == ".github/workflows/batch-check.yml" and .head_branch == "main" and (.event == "schedule" or .event == "workflow_dispatch" or .event == "push") and .repository.full_name == .head_repository.full_name) | .id' 2>/dev/null || true)
++    local OK; OK=$(timeout 30 gh api "repos/$REPO/actions/runs/$1" --jq 'select(.path == ".github/workflows/batch-check.yml" and .head_branch == "main" and (.event == "schedule" or .event == "workflow_dispatch" or .event == "push") and .repository.full_name == .head_repository.full_name) | .id' 2>/dev/null) || return 2
+     if [ "$OK" = "$1" ]; then TRUSTED[$1]=1; else TRUSTED[$1]=0; fi
+   fi
+   [ "${TRUSTED[$1]}" = 1 ]
+ }
+ # Artifact reads share one time budget (GitHub answered 502 to most calls on 30 Nov): a listing that keeps failing,
+ # or one asked for after the budget, is skipped with a warning instead of failing the census, which would stop every
+-# shard. A skipped shard artifact only means some heads it answered may be checked again.
++# shard in legacy mode. Strict rounds require every artifact read to complete before publication.
+ ARTIFACT_DEADLINE=$(( $(date -u +%s) + ${CENSUS_ARTIFACT_BUDGET:-300} ))
+-newest() {  # $1 artifact name, $2 directory: unpack its newest trusted copy there; fails when there is none
+-  local A AID RID TRY
+-  for TRY in 1 2 3; do
+-    if (( $(date -u +%s) >= ARTIFACT_DEADLINE )); then
+-      echo "census: warning: artifact budget spent, $1 not read" >&2; return 1
++newest() {  # $1 artifact name, $2 directory: 0 read, 1 failed, 2 no trusted artifact in a successful listing
++  local A AID RID EXPIRED TRY status live page=1
++  while true; do
++    for TRY in 1 2 3; do
++      if (( $(date -u +%s) >= ARTIFACT_DEADLINE )); then
++        echo "census: warning: artifact budget spent, $1 not read" >&2; return 1
++      fi
++      A=$(timeout 30 gh api "repos/$REPO/actions/artifacts?name=$1&per_page=10&page=$page" --jq '.artifacts[] | [.id, .workflow_run.id, .expired] | @tsv') && break
++      if (( TRY == 3 )); then echo "census: warning: cannot list artifacts named $1, skipped" >&2; return 1; fi
++      sleep $(( ${CENSUS_RETRY_PAUSE:-10} * TRY ))
++    done
++    live=0
++    while IFS=$'\t' read -r AID RID EXPIRED; do
++      [[ $EXPIRED != true ]] || continue
++      [ -n "$AID" ] || continue
++      live=1
++      if [[ ${EARLY_SEED:-0} == 1 && $RID == "${GITHUB_RUN_ID:-}" ]]; then continue; fi
++      status=0; trusted "$RID" || status=$?
++      if (( status )); then
++        [[ $STRICT != 1 || $status != 2 ]] || return 1
++        continue
++      fi
++      rm -rf "$2"; mkdir -p "$2"
++      timeout 120 gh api "repos/$REPO/actions/artifacts/$AID/zip" > "$2/a.zip" && (cd "$2" && unzip -o -q a.zip) && { echo "$1: run $RID"; return 0; }
++      [[ $STRICT != 1 ]] || return 1   # never substitute an older artifact for an unreadable newest one
++    done <<< "$A"
++    # Newest-first listings of retired shards can contain hundreds of expired pages.
++    (( live )) || return 2
++    # Only page further if no trusted copy was found: a full first page is not proof of absence.
++    [[ $STRICT == 1 && -n $A && $(printf '%s\n' "$A" | wc -l) -ge 10 ]] || return 2
++    if (( page >= 3 )); then
++      echo "census: warning: artifact page limit reached, $1 not read" >&2; return 1
+     fi
+-    A=$(timeout 30 gh api "repos/$REPO/actions/artifacts?name=$1&per_page=10" --jq '.artifacts[] | select(.expired | not) | [.id, .workflow_run.id] | @tsv') && break
+-    if (( TRY == 3 )); then echo "census: warning: cannot list artifacts named $1, skipped" >&2; return 1; fi
+-    sleep $(( ${CENSUS_RETRY_PAUSE:-10} * TRY ))
++    page=$((page + 1))
+   done
+-  while IFS=$'\t' read -r AID RID; do
+-    if [[ ${EARLY_SEED:-0} == 1 && $RID == "${GITHUB_RUN_ID:-}" ]]; then continue; fi
+-    [ -n "$AID" ] && trusted "$RID" || continue
+-    rm -rf "$2"; mkdir -p "$2"
+-    timeout 120 gh api "repos/$REPO/actions/artifacts/$AID/zip" > "$2/a.zip" && (cd "$2" && unzip -o -q a.zip) && { echo "$1: run $RID"; return 0; }
+-  done <<< "$A"
+-  return 1
+ }
+ if [[ ${1:-} == --early-seed ]]; then
+   EARLY_SEED=1
+@@ -66,6 +87,25 @@ if [[ ${1:-} == --early-seed ]]; then
+   exit $?
+ fi
+ CURSOR=0
++valid_history() {
++  python3 -I - "$1" <<'PY'
++import json, pathlib, re, sys
++root = pathlib.Path(sys.argv[1])
++try:
++    rows = (root / 'done.tsv').read_text().splitlines(keepends=True)
++    assert all(re.fullmatch(r'[1-9]\d*\t[0-9a-f]{40}\t\d+(?:\t[^\t\n]*)?\n', row) for row in rows)
++    for row in (root / 'verdicts.jsonl').read_text().splitlines(keepends=True):
++        d = json.loads(row)
++        assert row.endswith('\n') and isinstance(d, dict) and isinstance(d.get('pr'), int)
++        assert re.fullmatch(r'[0-9a-f]{40}', d.get('head', ''))
++    for name in ('rej.tsv', 'rej-partial.tsv'):
++        if (root / name).exists():
++            assert all(re.fullmatch(r'[1-9]\d*\t[0-9a-f]{40}\t[^\t\n]*(?:\tgreen)?\n', row)
++                       for row in (root / name).read_text().splitlines(keepends=True))
++except (OSError, ValueError, AssertionError, TypeError):
++    sys.exit(1)
++PY
++}
+ declare -A PREVIOUS_GAP=()
+ iso() { date -u -d "@$1" +%FT%TZ; }
+ read_rejection_checkpoint() {
+@@ -86,22 +126,45 @@ read_rejection_checkpoint() {
+   CURSOR=$epoch
+ }
+ if newest bcensus "$T/prev"; then
+-  cat "$T/prev/done.tsv" >> "$T/done.tsv" 2>/dev/null
+-  cat "$T/prev/verdicts.jsonl" >> "$T/verdicts.jsonl" 2>/dev/null
+-  for F in tried.tsv round-at; do [[ ! -f "$T/prev/$F" ]] || cp "$T/prev/$F" "$OUT/$F"; done
++  prev_ok=1
++  valid_history "$T/prev" || prev_ok=0
++  cat "$T/prev/done.tsv" >> "$T/done.tsv" 2>/dev/null || prev_ok=0
++  cat "$T/prev/verdicts.jsonl" >> "$T/verdicts.jsonl" 2>/dev/null || prev_ok=0
++  for F in tried.tsv round-at; do [[ ! -f "$T/prev/$F" ]] || cp "$T/prev/$F" "$OUT/$F" || prev_ok=0; done
++  if [[ $STRICT == 1 ]]; then
++    rm -f "$OUT/round-next"
++    [[ ! -e "$T/prev/round-next" ]] || cp "$T/prev/round-next" "$OUT/round-next" || prev_ok=0
++  fi
+   if ! read_rejection_checkpoint; then
++    prev_ok=0
+     echo "census: unusable rejection checkpoint; scanning from the start" >&2
+     PREVIOUS_GAP=()
+     : > "$T/rej.tsv"
+   fi
++  # Both round files are mandatory after migration. A pre-round census has neither.
++  if [[ -e "$T/prev/prev-ok" || -e "$T/prev/tried.tsv" || -e "$T/prev/round-at" ]]; then
++    [[ -f "$T/prev/tried.tsv" && -s "$T/prev/round-at" ]] || prev_ok=0
++  else
++    : > "$OUT/tried.tsv"; echo 0 > "$OUT/round-at"
++  fi
++  # Strict rounds may replay a valid legacy gap; rejections-ok still requires full recovery below.
++  [[ $STRICT == 1 && -s "$T/prev/rejection-gaps.tsv" ||
++     ( ! -e "$T/prev/rejection-gaps.tsv" && ! -e "$T/prev/rej-partial.tsv" ) ]] || prev_ok=0
++  if (( prev_ok )); then echo ok > "$OUT/prev-ok"; fi
+ fi
+ : > "$OUT/routes.tsv"
+ for K in $(seq 0 $(( MAX_SHARDS - 1 ))); do
+   if newest "bv-$K" "$T/s$K"; then
+-    cat "$T/s$K/done.tsv" >> "$T/done.tsv" 2>/dev/null; cat "$T/s$K/verdicts.jsonl" >> "$T/verdicts.jsonl" 2>/dev/null
++    valid_history "$T/s$K" || ARTIFACTS_OK=0
++    cat "$T/s$K/done.tsv" >> "$T/done.tsv" 2>/dev/null || ARTIFACTS_OK=0
++    cat "$T/s$K/verdicts.jsonl" >> "$T/verdicts.jsonl" 2>/dev/null || ARTIFACTS_OK=0
+     if [[ -s "$T/s$K/routes.tsv" ]]; then cat "$T/s$K/routes.tsv" >> "$OUT/routes.tsv"; fi
++  else
++    status=$?
++    (( status == 2 )) || ARTIFACTS_OK=0
+   fi
+ done
++if (( ARTIFACTS_OK )); then echo ok > "$OUT/artifacts-ok"; fi
+ DISCOVERY_PID=""; DISCOVERY_T0=$EPOCHSECONDS   # (the clock itself: the wait below counts real seconds)
+ if (( ${CENSUS_DISCOVERY_BUDGET:-0} > 0 )); then
+   OLD_DISCOVERY="$T/prev/discovery.tsv"
+@@ -239,7 +302,7 @@ read_api_checkpoint() {
+     timeout 60 gh api -H 'Accept: application/vnd.github.raw+json' "repos/$REPO/contents/queue.tsv?ref=$STATE_SHA" > "$T/queue.tmp" &&
+       mv "$T/queue.tmp" "$T/merger-queue" || return 1
+     timeout 3 gh api -H 'Accept: application/vnd.github.raw+json' "repos/$REPO/contents/flaghold.tsv?ref=$STATE_SHA" > "$T/holds.tmp" 2>/dev/null &&
+-      mv "$T/holds.tmp" "$T/merger-holds" || true
++      mv "$T/holds.tmp" "$T/merger-holds" || { [[ $STRICT != 1 ]] || return 1; }
+   fi
+ }
+ read_git_checkpoint() {
+@@ -258,14 +321,35 @@ read_git_checkpoint() {
+     git -C "$store" cat-file blob "$revision:queue.tsv" > "$T/queue.tmp" &&
+       mv "$T/queue.tmp" "$T/merger-queue" || return 1
+     git -C "$store" cat-file blob "$revision:flaghold.tsv" > "$T/holds.tmp" 2>/dev/null &&
+-      mv "$T/holds.tmp" "$T/merger-holds" || true
++      mv "$T/holds.tmp" "$T/merger-holds" || { [[ $STRICT != 1 ]] || return 1; }
+   fi
+   echo "census: read merger checkpoint $revision through git"
+ }
+ rm -f "$T/merger-done" "$T/merger-queue" "$T/merger-holds"
+-read_api_checkpoint || read_git_checkpoint || true
++if read_api_checkpoint || read_git_checkpoint; then
++  # A stale or partial checkpoint cannot establish what is still waiting for the merger.
++  if recent_checkpoint && [[ -f "$T/merger-done" && -f "$T/merger-queue" ]] &&
++      [[ $STRICT != 1 || -f "$T/merger-holds" ]]; then
++    if python3 -I - "$T" <<'PY'
++import pathlib, re, sys
++root = pathlib.Path(sys.argv[1])
++try:
++    for name in ('merger-done', 'merger-queue'):
++        for row in (root / name).read_text().splitlines(keepends=True):
++            assert row.endswith('\n') and '\0' not in row
++            if name == 'merger-done' and row.startswith(('pr.', 'fault.')):
++                assert re.fullmatch(r'(?:pr|fault)\.[1-9]\d*\.[0-9a-f]{40}\n', row)
++            if name == 'merger-queue':
++                fields = row.rstrip('\n').split('\t')
++                assert len(fields) >= 7 and re.fullmatch(r'[0-9a-f]{40}', fields[1])
++except (OSError, ValueError, AssertionError):
++    sys.exit(1)
++PY
++    then echo ok > "$T/checkpoint-ok"; fi
++  fi
++fi
+ if [[ -f "$T/merger-done" ]]; then
+-  LC_ALL=C sed -nE 's/^pr\.([0-9]+)\.([0-9a-f]{40})$/\1\t\2/p' "$T/merger-done" > "$OUT/reviewed.tsv"
++  LC_ALL=C sed -nE 's/^pr\.([0-9]+)\.([0-9a-f]{40})$/\1\t\2/p' "$T/merger-done" > "$OUT/reviewed.tsv" || exit 1
+ else
+   : > "$OUT/reviewed.tsv"
+ fi
+@@ -303,16 +387,43 @@ if os.path.exists(os.path.join(t, "runs.tsv")):
+ # first seen, so repeatedly observing the same run never extends its wait.
+ receipts = os.path.join(t, "merger-done")
+ markers = set(open(receipts, errors="replace").read().splitlines()) if os.path.isfile(receipts) else set()
+-# An exhausted check-proof run appears as a failure in the API. Only a
+-# merger fault marker distinguishes it from a rejection. Retry it through
+-# the normal exact-head path. A later receipt always wins over a fault.
+-for marker in markers:
+-    if marker.startswith("fault.") and (m := re.fullmatch(r"fault\.([1-9][0-9]*)\.([0-9a-f]{40})", marker)):
+-        key = m.groups()
+-        if f"pr.{key[0]}.{key[1]}" not in markers:
+-            when, mark = done.get(key, (0, ""))
+-            done[key] = when, mark or "fault"
+-            rej.pop(key, None)
++strict = os.environ.get("BATCH_CENSUS_STRICT") == "1"
++faults, queued_at = {}, {}
++if strict:
++    # Undated checkpoint markers can outlive a completed batch retry. Only
++    # a matching, timestamped fault verdict can supersede a known answer.
++    for line in open(os.path.join(t, "verdicts.jsonl"), encoding="utf-8"):
++        try:
++            d = json.loads(line)
++            key, stamp = (str(int(d["pr"])), str(d["head"])), int(d["t"])
++        except (ValueError, TypeError, KeyError):
++            continue
++        if d.get("verdict") == "fault":
++            faults[key] = max(faults.get(key, -1), stamp)
++def current_fault_receipt(key, held_at=-1):
++    """An undated marker cannot override evidence from a newer attempt."""
++    pr, head = key
++    if f"fault.{pr}.{head}" not in markers:
++        return False
++    if not strict:
++        return True
++    return (f"pr.{pr}.{head}" not in markers and
++            faults.get(key, -1) >= max(done.get(key, (-1, ""))[0], queued_at.get(key, -1), held_at))
++
++def recover_fault_receipts(held):
++    # An exhausted check-proof run looks like a rejection in the API. Its
++    # current fault receipt restores recovery through the exact-head path.
++    for marker in markers:
++        m = re.fullmatch(r"fault\.([1-9][0-9]*)\.([0-9a-f]{40})", marker)
++        if m:
++            key = m.groups()
++            if f"pr.{key[0]}.{key[1]}" not in markers and current_fault_receipt(key, held.get(key, -1)):
++                when, mark = done.get(key, (0, ""))
++                done[key] = when, "fault" if strict else mark or "fault"
++                rej.pop(key, None)
++
++if not strict:
++    recover_fault_receipts({})  # preserve legacy ordering; strict mode first verifies queue and holds
+ checkpoint = os.path.isfile(os.path.join(t, "merger-queue"))
+ if checkpoint:
+     # An ambiguous queue title is enough reason to leave this head alone.
+@@ -325,7 +436,15 @@ if checkpoint:
+         run, head, attempt, url, updated, conclusion, title = fields[:7]
+         number = re.fullmatch(r"(?:batch|check-proof) #([1-9][0-9]*)", title)
+         if number:
+-            queued.add((number[1], head))
++            key = number[1], head
++            queued.add(key)
++            if strict:
++                try:
++                    stamp = datetime.datetime.fromisoformat(updated.replace("Z", "+00:00"))
++                    if stamp.tzinfo is not None and stamp.timestamp() > 0:
++                        queued_at[key] = max(queued_at.get(key, -1), int(stamp.timestamp()))
++                except (ValueError, OverflowError, OSError):
++                    pass
+         else:
+             ambiguous.add(head)
+         pr = re.fullmatch(r"check-proof #([1-9][0-9]*)", title)
+@@ -369,7 +488,7 @@ def active_holds():
+         return subprocess.check_output(["git", "-C", os.environ["GITHUB_WORKSPACE"], *args], timeout=15)
+     try:
+         if not os.path.getsize(path):
+-            return set()
++            return {}
+         rev = git("rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+         proofs = set(git("ls-tree", "-z", "--name-only", rev + ":proofs").split(b"\0"))
+         flagged = set()
+@@ -380,30 +499,41 @@ def active_holds():
+                 raise ValueError("invalid review flags")
+             flagged.update(flags)
+         checkpoint_time = int(os.environ["CHECKPOINT_TIME"])
+-        held, seen = set(), set()
++        held, seen = {}, set()
+         with open(path) as rows:
+             for row in rows:
+                 # The checkpoint has one row per revision. Conflicting rows
+                 # cannot establish which statement or timestamp is current.
+                 identity = row.partition("\t")[0]
+                 if identity in seen:
+-                    held.discard(tuple(identity.split(".", 1)))
++                    if strict:
++                        raise ValueError("duplicate hold identity")
++                    held.pop(tuple(identity.split(".", 1)), None)
+                     continue
+                 seen.add(identity)
+                 m = re.fullmatch(r"([1-9][0-9]{0,8})\.([0-9a-f]{40})\t([A-Za-z0-9_.'-]+)\t"
+                                  r"v1 \1 \2 \3 [0-9a-f]{40} (?:-|[0-9a-f]{40}) - ([0-9]{10})\n", row)
+                 if not m:
++                    # The merger emits an empty context when no stable .ctx was saved.
++                    if re.fullmatch(r"([1-9][0-9]{0,8})\.([0-9a-f]{40})\t([A-Za-z0-9_.'-]+)\t\n", row):
++                        continue
++                    if strict:
++                        raise ValueError("invalid hold row")
+                     continue
+                 pr, head, problem, stamp = m.groups()
+                 key = pr, head
+-                if f"fault.{pr}.{head}" in markers:
++                if not strict and current_fault_receipt(key):
+                     continue  # explicit technical recovery takes precedence
+                 when, mark = done.get(key, (0, ""))
+                 if mark not in ("green", f"proofs/{problem}.lean"):
+                     continue
+                 stamp = int(stamp)
+-                if not (0 < when <= checkpoint_time and stamp <= checkpoint_time):
++                if when <= 0 or not (0 < stamp <= checkpoint_time):
++                    if strict:
++                        raise ValueError("invalid hold timestamps")
+                     continue
++                if when > checkpoint_time:
++                    continue  # a census observation or batch answer can postdate the checkpoint
+                 # For green, when is first observation, which can lag the hold.
+                 # A path can be a later batch answer, so keep its time bound.
+                 if mark != "green" and when > stamp:
+@@ -413,16 +543,23 @@ def active_holds():
+                 if mark == "green" or key in passed:
+                     try:
+                         success = datetime.datetime.fromisoformat(passed[key].replace("Z", "+00:00"))
++                        if strict and (success.tzinfo is None or success.timestamp() <= 0):
++                            raise ValueError("invalid success timestamp")
+                         if success.tzinfo is None or not 0 < success.timestamp() <= stamp:
+                             continue
+                     except (KeyError, ValueError, OverflowError, OSError):
++                        if strict:
++                            raise
+                         continue
+-                if problem in flagged and f"{problem}.lean".encode() not in proofs:
+-                    held.add(key)
++                if (problem in flagged and f"{problem}.lean".encode() not in proofs
++                        and not current_fault_receipt(key, stamp)):
++                    held[key] = stamp
+         return held
+     except (OSError, subprocess.SubprocessError, ValueError, KeyError, AttributeError):
++        if strict:
++            sys.exit("census: could not confirm flagged holds; no round")
+         print("census: could not confirm flagged holds, using ordinary recovery", file=sys.stderr)
+-        return set()
++        return {}
+ 
+ # Held by the land audit's stop (the merger's done/landhold.<pr>.<head>, tools/verdict_one.sh land_audit_hold): a checking
+ # server's accept that waits, with its queue row and its file turn, for the stock check. Listed at once (no 6-hour wait,
+@@ -442,7 +579,9 @@ for line in open(os.path.join(t, "verdicts.jsonl"), encoding="utf-8"):
+     elif when == old[0]:
+         newest[k] = when, old[1] and remote   # (the same second: the stock verdict, the newer word, wins)
+ with open(os.path.join(out, "recheck.tsv"), "w") as recovery:
+-    held = active_holds() if checkpoint else set()
++    held = active_holds() if checkpoint else {}
++    if strict:
++        recover_fault_receipts(held)
+     skipped = 0
+     for (pr, head), (when, mark) in done.items():
+         ordinary = (checkpoint and (when < time.time() - 6 * 3600 or when > time.time() + 300)
+@@ -489,6 +628,8 @@ with open(os.path.join(out, sys.argv[3]), "w") as f:
+ open(os.path.join(out, "verdicts.jsonl"), "w", encoding="utf-8").writelines(lines)
+ print("census: %d heads answered by the batch checker, %d rejected by check-proof, %d recent verdicts" % (len(done), len(rej), len(lines)))
+ PY
++# Publish the checkpoint marker only after both the read and its derived tables completed.
++if [[ -f "$T/checkpoint-ok" ]]; then cp "$T/checkpoint-ok" "$OUT/checkpoint-ok" || exit 1; fi
+ # A gap in the overlap does not erase previous progress, but it must survive
+ # independently of that watermark until the missing interval can be read.
+ # An incomplete first census saves no cursor: the next one starts from the beginning instead of replaying days.
+@@ -497,6 +638,8 @@ if (( CURSOR > 0 )) || [[ ! -s "$T/rejection-gaps.tsv" ]]; then
+ fi
+ if [[ "$REJECTION_FILE" == rej-partial.tsv ]]; then
+   mv "$T/rejection-gaps.tsv" "$OUT/rejection-gaps.tsv" || exit 1
++else
++  echo ok > "$OUT/rejections-ok"
+ fi
+ if [[ -n "$DISCOVERY_PID" ]]; then
+   # The discovery gets until CENSUS_DISCOVERY_WAIT after its start to end by itself (its own deadline above), then is
+@@ -524,3 +667,11 @@ if [[ -n "$DISCOVERY_PID" ]]; then
+   echo "census: $(wc -l < "$OUT/head-routes.tsv") pull requests with no merge ref described from their heads"
+ fi
+ rm -rf "$T"
++if [[ $STRICT == 1 ]]; then
++  # Validate the derived tables too. The workflow must not upload bcensus on any failure here or in round creation.
++  python3 -IB - "$OUT" "$(dirname "$0")/../.github/batch_round.py" <<'PY' || exit 1
++import runpy, sys
++from pathlib import Path
++runpy.run_path(sys.argv[2])['complete_census'](Path(sys.argv[1]))
++PY
++fi
+diff --git a/tools/batch_check.sh b/tools/batch_check.sh
+old mode 100644
+new mode 100755
+index 8c3ce0a..f679aaf
+--- a/tools/batch_check.sh
++++ b/tools/batch_check.sh
+@@ -129,7 +129,7 @@ prepare() {  # $1 work dir, $2 PR, $3 merge commit
+   M=$(judged_commit "$M")
+   # Exactly one new file under proofs/, reductions/ or statements/ (check-proof.yml, same texts).
+   git -C "$WS" diff --name-status "$M^1" "$M" > "$W/diff.txt" 2>/dev/null || { echo '{"verdict":"fault","reason":"could not read the pull request diff"}' > "$W/verdict.json"; return 0; }
+-  if [ "$(wc -l < "$W/diff.txt")" != "1" ]; then
++  if [ "$(wc -l < "$W/diff.txt")" -ne 1 ]; then
+     echo '{"verdict":"rejected","reason":"a pull request must add exactly one file under proofs/, reductions/ or statements/ and change nothing else"}' > "$W/verdict.json"; return 0
+   fi
+   read -r ST F < "$W/diff.txt"
+@@ -563,10 +563,13 @@ PY
+   printf '%s\n' "$OUT" >> "$BC/verdicts.jsonl"
+   # One row survives publication, a restart and shard reassignment. The path
+   # comes from the checked diff, never the PR title or the verdict's problem.
+-  # A fault is never a rejection. Keep the prior verified path if this
+-  # attempt could not read the file. Only verdicts.jsonl conveys a verdict.
++  # Round selection needs an explicit fault mark even after prepare() found the
++  # file. The legacy census eventually rechecks that path too, but later. Keep
++  # its existing path retention outside round mode; verdicts.jsonl carries the verdict.
+   local mark=""
+-  if [[ -s "$W/file" && $(<"$W/file") == proofs/* ]]; then
++  if [[ -n ${BATCH_ROUND:-} && $V == fault ]]; then
++    mark=fault   # a prepared file must not turn a round's exhausted fault into a conclusive answer
++  elif [[ -s "$W/file" && $(<"$W/file") == proofs/* ]]; then
+     if [[ $V == rejected ]]; then mark=failed; else mark=$(<"$W/file"); fi
+   elif [[ $V == fault && ! -s "$W/file" ]]; then
+     mark=$(awk -F '\t' -v p="$PR" -v h="$H" '$1 == p && ("h" $2) == ("h" h) && $4 ~ /^proofs\// {path=$4}
+diff --git a/tools/batch_check_yml.py b/tools/batch_check_yml.py
+index 62dbcad..86a7f15 100644
+--- a/tools/batch_check_yml.py
++++ b/tools/batch_check_yml.py
+@@ -76,16 +76,22 @@ jobs:
+             sleep $((pause + RANDOM % 15))
+           done
+           exit 1
++      - name: Round switch
++        id: enabled
++        run: |
++          awk 'NR == 1 {{print "enabled=" ($1 + 0 > 0 ? "1" : "0"); exit}}' .github/batch-check-round >> "$GITHUB_OUTPUT"
+       - name: Census
+         id: census
++        if: steps.enabled.outputs.enabled == '1'
+         env:
+           GH_TOKEN: ${{{{ github.token }}}}
+           REPO: ${{{{ github.repository }}}}
+           OUT: ${{{{ runner.temp }}}}/bcensus
+           MAX_SHARDS: "{MAX_SHARDS}"
++          BATCH_CENSUS_STRICT: "1"
+         run: bash tools/batch_census.sh
+       - name: Stage the authenticated HF routing index once
+-        if: vars.BATCH_HF_INDEX_SHA256 != ''
++        if: steps.enabled.outputs.enabled == '1' && vars.BATCH_HF_INDEX_SHA256 != ''
+         env:
+           OUT: ${{{{ runner.temp }}}}/bcensus
+           BATCH_HF_HOLD: ${{{{ vars.BATCH_HF_HOLD || '' }}}}
+@@ -98,6 +104,7 @@ jobs:
+           timeout -k 1 5 python3 -IB tools/hf_gate.py --stage-index || echo "HF index unavailable"
+       - name: Choose the round and read its pull requests, once for every job
+         id: round
++        if: steps.enabled.outputs.enabled == '1'
+         env:
+           GH_TOKEN: ${{{{ github.token }}}}
+           OUT: ${{{{ runner.temp }}}}/bcensus
+@@ -108,13 +115,13 @@ jobs:
+           GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+           python3 -IB .github/batch_round.py
+       - uses: actions/upload-artifact@v4
+-        if: ${{{{ !cancelled() && steps.census.outcome == 'success' }}}}   # the next census goes on from it, round or not
++        if: ${{{{ !cancelled() && steps.census.outcome == 'success' && steps.round.outcome == 'success' }}}}
+         with:
+           name: bcensus
+           path: ${{{{ runner.temp }}}}/bcensus/
+           retention-days: 7
+       - uses: actions/upload-artifact@v4
+-        if: steps.round.outputs.count != '0'
++        if: steps.round.outcome == 'success' && steps.round.outputs.count != '0'
+         with:
+           name: bsource
+           path: ${{{{ runner.temp }}}}/bsource/
+@@ -122,7 +129,7 @@ jobs:
+           retention-days: 1
+   check:
+     needs: census
+-    if: github.repository == 'lefttosolve2/open-math-agents' && needs.census.outputs.count != '0'
++    if: github.repository == 'lefttosolve2/open-math-agents' && needs.census.outputs.count != '' && needs.census.outputs.count != '0'
+     runs-on: ubuntu-latest
+     timeout-minutes: {JOB_MINUTES + 45}
+     strategy:
