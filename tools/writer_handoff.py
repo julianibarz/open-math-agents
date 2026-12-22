@@ -193,10 +193,10 @@ def compact_packs(repo):
                     handle.write(chunk)
                 # Git's normal window/depth delta-compress successive large
                 # trees; bound the single worker's search window and cache.
-                # Reconsider R4's already-packed, undelta'd trees as well.
+                # Reuse the base bundle's deltas: recomputing the entire
+                # history on every routine compaction exceeds the time bound.
                 _stream(repo, ['-c', 'pack.deltaCacheSize=64m', 'pack-objects', '--stdout',
-                               '--threads=1', '--window=10', '--depth=50', '--window-memory=64m',
-                               '--no-reuse-delta'], save,
+                               '--threads=1', '--window=10', '--depth=50', '--window-memory=64m'], save,
                         stdin=oids, timeout=300)
                 handle.flush()
                 os.fsync(handle.fileno())

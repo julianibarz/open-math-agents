@@ -3155,9 +3155,19 @@ class SolePublisher:
         """A staged attempt from a lost reply or a previous process: reconcile it or fence it (028 semantics), under the
         runner's main lock (as the dedicated writer's recovery): no ordinary push runs between the read of the remote
         and the fence, and none starts once the switch is off while the attempt is unresolved (the barrier)."""
+        if self.mirror is not None:
+            self.inflight, self.tips = plan, None
+            # Bundle downloads/maintenance must not hold the shared main lock.
+            # A warm checkout can still confirm an exact landing during outage.
+            try:
+                self.mirror.refresh()
+            except writer_mirror.Hold:
+                self.log('recovery mirror refresh deferred; trying live confirmation')
         with exclusive(self.main_lock or MAIN_LOCK) as locked:
             if not locked:
                 self.inflight, self.tips = plan, None
+                if self.mirror is not None:
+                    self.log('recovery waiting for publication lock; retry in 10s')
                 return  # Another writer's push is running: reconciled at the next pass.
             try:
                 self.recovering = self.mirror is not None
@@ -3181,15 +3191,8 @@ class SolePublisher:
         repo, root = self.repo, self.root
         self.inflight = plan
         self.tips = None
-        if self.mirror is not None:
-            # Recovery can import the distributor's history, but polling never
-            # fetches main from GitHub. A warm repo survives mirror downtime.
-            try:
-                self.mirror.refresh()
-            except writer_mirror.Hold:
-                pass
-            # Cached/bootstrap refs cannot supply exact push evidence. Observe
-            # and durably record live main before retiring the staged attempt.
+        # Cached/bootstrap refs cannot supply exact push evidence. Observe
+        # and durably record live main before retiring the staged attempt.
         tips = (self.mirror.sync({}, read_all=True, fetch=False) if self.mirror is not None
                 else remote_tips(repo, require_owner=False))
         if reconcile(repo, plan, tips, True):  # (deep: the sole publisher's window)
@@ -3211,6 +3214,8 @@ class SolePublisher:
         if store(f"SELECT merger_handoff.release_fenced({literal(self.owner)}, "
                  f"{literal(tips[JOURNAL]) if tips[JOURNAL] else 'NULL'});") == 't':
             self.inflight = None
+        elif self.mirror is not None:
+            self.log('recovery fence not yet settled; attempt retained, retry in 10s')
 
     def finalize_confirmed(self, tips, *, observed_at=None):
         """The sole Build C producer; only fresh, confirmed publisher refs.
@@ -4986,7 +4991,9 @@ def replace_locked_checkout(root, repo, deadline):
 if __name__ == '__main__':
     root, order_dir, repo, github_repo, deadline = sys.argv[1:]
     root, repo = Path(root), Path(repo)
-    if publisher_control(root, int(deadline)):
+    # Mirror recovery owns the same checkout and confirmation DB even when
+    # publication control expired. step() closes admission and drains it.
+    if writer_mirror.enabled() or publisher_control(root, int(deadline)):
         workers = os.environ.get('OMA_PUBLISHER_PREPARE_WORKERS', '4')
         # One psql session for the whole loop and the admission thread (writer_admission.persistent; a lost reply
         # drops the session and the next call reconnects). writer_credit.py runs as its own process.

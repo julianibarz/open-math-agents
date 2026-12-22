@@ -1718,9 +1718,10 @@ start_durable_writer() {
   [[ ${OMA_DEDICATED_WRITER_STORE:-} == 1 && -n ${OMA_WRITER_PG_URL:-} ]] || return 0
   # One replacement per runner. If disk is tight or the replacement also
   # gets stuck, the marked checkout reconciles and returns unstaged reviews.
-  if [[ ${OMA_PUBLISHER_MIRROR:-} == 1 ]] && publisher_requested; then
+  if [[ ${OMA_PUBLISHER_MIRROR:-} == 1 ]]; then
     # Dedicated persistent clone: never replace it with a review checkout or
-    # rewind it from a lagging bundle. Python bootstraps it atomically.
+    # rewind it from a lagging bundle. Keep its confirmation DB on control-off
+    # recovery too. Python bootstraps it atomically.
     dir="$ROOT/publisher-mirror"
     mkdir -p "$dir" || return 1
   elif [[ -e $dir/fetch-lock-seen ]] && prepare_writer_checkout "$replacement"; then

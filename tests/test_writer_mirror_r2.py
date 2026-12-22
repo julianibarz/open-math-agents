@@ -1,9 +1,11 @@
 """Round-two safety regressions; mocked remotes/database and local Git plumbing only."""
-from contextlib import contextmanager
+import ast
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -649,6 +651,146 @@ class MirrorR2Test(unittest.TestCase):
             return {row[0] for row in db.execute('SELECT push_confirmed_main FROM push_confirmations')}
         finally:
             db.close()
+
+    def test_startup_keeps_mirror_checkout_and_publisher_when_control_expires(self):
+        source = (ROOT / 'tools/merger_loop.sh').read_text()
+        start = source[source.index('start_durable_writer() {'):source.index('request_durable_writer_stop() {')]
+        script = '''
+prepare_writer_checkout() { mkdir -p "$1/base"; }
+publisher_requested() { return 1; }
+python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
+''' + start + '\nstart_durable_writer\nwait "$WRITER_PID"\ncat "$ROOT/selected"\n'
+        entry = ast.parse((ROOT / 'tools/writer_publish.py').read_text()).body[-1]
+        entry = compile(ast.Module(body=[entry], type_ignores=[]), str(ROOT / 'tools/writer_publish.py'), 'exec')
+        control = self.root / 'base' / writer.PUBLISHER_CONTROL
+        control.parent.mkdir(parents=True)
+        (self.root / 'base/tools').mkdir()
+        (self.root / 'base/tools/merge_by_git').touch()
+        for switch in (None, '0', '1'):
+            for line in ('off\n', f'use {NOW - 1}\n', f'use {NOW + 3600}\n'):
+                with self.subTest(switch=switch, control=line), patch.dict(os.environ):
+                    os.environ.pop('OMA_PUBLISHER_MIRROR', None)
+                    if switch is not None:
+                        os.environ['OMA_PUBLISHER_MIRROR'] = switch
+                    control.write_text(line)
+                    result = subprocess.run(['bash', '-eu', '-c', script], capture_output=True, text=True,
+                                            env={**os.environ, 'ROOT': str(self.root), 'ORDER_DIR': 'orders',
+                                                 'REPO': 'fixture/repo', 'END': str(NOW + 3600),
+                                                 'OMA_DEDICATED_WRITER_STORE': '1', 'OMA_WRITER_PG_URL': 'fixture'})
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    repo = self.root / ('publisher-mirror' if switch == '1' else 'writer-sparse') / 'base'
+                    self.assertEqual(result.stdout.strip(), str(repo))
+                    sole, legacy = Mock(), Mock()
+                    legacy.return_value.deadline = NOW - 1
+                    namespace = dict(vars(writer), __name__='__main__', SolePublisher=sole, Publisher=legacy,
+                                     PreparePool=Mock())
+                    with patch.object(writer.writer_admission, 'persistent', side_effect=nullcontext), \
+                            patch.object(sys, 'argv', ['writer_publish.py', str(self.root), 'orders', str(repo),
+                                                     'fixture/repo', str(NOW + 3600)]):
+                        if switch == '1' or writer.publisher_control(self.root, NOW + 3600):
+                            with self.assertRaises(SystemExit) as exited:
+                                exec(entry, namespace)
+                            self.assertEqual(exited.exception.code, 0)
+                            sole.assert_called_once()
+                            self.assertEqual(sole.call_args.args[2], repo)
+                            sole.return_value.run.assert_called_once()
+                            legacy.assert_not_called()
+                        else:
+                            exec(entry, namespace)
+                            legacy.assert_called_once()
+                            sole.assert_not_called()
+
+    def test_control_off_recovery_retries_storage_and_history_without_holding_main_lock(self):
+        for failure in ('sqlite', 'missing-history'):
+            with self.subTest(failure=failure):
+                self.clock.return_value = NOW
+                self.confirmations(clear=True)
+                publisher = self.publisher()
+                publisher.main_lock = self.root / 'main.lock'
+                publisher.auth_ready = True
+                publisher.hand_off_credit = Mock()
+                instance, remote, local, commands, remote_git = self.sync_fixture()
+                publisher.mirror = instance
+                if failure == 'missing-history':
+                    remote[writer.MAIN] = OTHER
+                staged, attempts, sleeps = [self.plan()], [], []
+                database = writer.writer_finalize.database
+
+                def refresh():
+                    # Even a slow refresh/compaction cannot monopolize main.
+                    with writer.exclusive(publisher.main_lock) as locked:
+                        self.assertTrue(locked)
+                    attempts.append(1)
+                    if len(attempts) == 1:
+                        raise mirror.Hold('distributor unavailable')
+                    local.add(OTHER)
+
+                def open_database(path):
+                    if failure == 'sqlite' and len(attempts) == 1:
+                        raise sqlite3.OperationalError('fixture storage failure')
+                    return database(path)
+
+                def confirm(query, members):
+                    self.assertEqual(self.confirmations(), {remote[writer.MAIN]})
+                    staged[0] = None
+                    return 't'
+
+                def sleep(delay):
+                    self.assertTrue(publisher.log.called)
+                    self.assertGreater(delay, 0)
+                    self.assertLessEqual(delay, 30)
+                    with writer.exclusive(publisher.main_lock) as locked:
+                        self.assertTrue(locked)
+                    if staged[0] is not None:
+                        self.assertEqual(staged[0], self.plan())
+                        sleeps.append(delay)
+                        self.assertEqual(len(sleeps), 1, 'recovery failed to progress on its retry')
+                    self.clock.return_value += delay
+
+                with patch.object(writer, 'publisher_control', return_value=None), \
+                        patch.object(writer, 'current_plan', side_effect=lambda: staged[0]), \
+                        patch.object(instance, 'refresh', side_effect=refresh), patch.object(instance, 'remember'), \
+                        patch.object(mirror, 'git', side_effect=remote_git), \
+                        patch.object(mirror, 'present', side_effect=lambda repo, ids: set(ids) <= local), \
+                        patch.object(writer, 'local_commits', side_effect=lambda repo, ids: ids & local), \
+                        patch.object(writer, 'git', return_value=OTHER + '\n' + MAIN), \
+                        patch.object(writer.writer_finalize, 'database', side_effect=open_database), \
+                        patch.object(writer, 'store_members', side_effect=confirm), \
+                        patch.object(writer, 'store', return_value=''), patch.object(writer, 'waiting', return_value=[]), \
+                        patch.object(writer, 'return_to_review') as returned, patch.object(writer, 'return_lane'), \
+                        patch.object(writer, 'record_publications', return_value=True), \
+                        patch.object(writer, 'restore_completed'), patch.object(writer.time, 'sleep', side_effect=sleep):
+                    publisher._run()
+                self.assertEqual(len(sleeps), 1)
+                self.assertIsNone(staged[0])
+                self.assertIsNone(publisher.inflight)
+                self.assertTrue(publisher.drained)
+                returned.assert_called_once_with(self.root, [], 'publisher-off')
+                self.assertFalse((self.root / 'writer-block-main').exists())
+                self.assertTrue(all(command[0] == 'ls-remote' for command in commands))
+
+    def test_recovery_lock_contention_and_fence_hold_log_bounded_retry(self):
+        publisher = self.publisher()
+        publisher.main_lock = self.root / 'main.lock'
+        publisher.auth_ready = True
+        before = {writer.MAIN: OTHER, writer.JOURNAL: OTHER, writer.OWNER: OTHER}
+        with patch.object(writer, 'publisher_control', return_value=None), \
+                patch.object(writer, 'current_plan', return_value=self.plan()), \
+                patch.object(publisher.mirror, 'refresh'), \
+                patch.object(publisher.mirror, 'sync', return_value=before) as sync, \
+                patch.object(writer, 'fence', return_value=OWNER), \
+                patch.object(writer, 'remote_tips', return_value=before), \
+                patch.object(writer, 'store', return_value='f'):
+            with writer.exclusive(publisher.main_lock):
+                self.assertEqual(publisher.step(), 10)
+                sync.assert_not_called()
+            self.assertEqual(publisher.inflight, self.plan())
+            self.assertIn('retry in 10s', publisher.log.call_args.args[0])
+            self.assertEqual(publisher.step(), 10)
+            self.assertEqual(publisher.inflight, self.plan())
+            self.assertIn('retry in 10s', publisher.log.call_args.args[0])
+        with writer.exclusive(publisher.main_lock) as locked:
+            self.assertTrue(locked)
 
     def test_recovery_saves_exact_live_evidence_before_store_settlement(self):
         (self.root / 'base/tools').mkdir(parents=True)

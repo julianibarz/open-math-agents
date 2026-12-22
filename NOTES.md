@@ -1,30 +1,31 @@
-Build F round 5 fixes both distinct P1s from the Neon and Codex round-four reviews. Branch remains `claude/tenx-publisher-mirror`; HEAD remains `fd3ce61ed17`. P2s are unchanged.
+Build F round 6 fixes both P1s from the round-5 reviews. Branch remains `claude/tenx-publisher-mirror`; HEAD remains `9702225fbeb`. P2s are unchanged.
 
 Files changed:
 
-- `tools/writer_mirror.py`, `tools/writer_publish.py`: live main-tip observations durably save exact push confirmation before caching refs or settling attempts. Recovery requires a live observation before retiring a cached attempt. Capture works during soak, expired control, missing local objects, post-fence recovery, and lost confirmation replies. Build C reporting remains outside the publication lock.
-- `tools/writer_handoff.py`: compaction uses normal delta compression (window 10, depth 50), one thread, and 64 MiB limits for the search window and delta cache. Delta recomputation also repairs packs created without deltas. Byte pressure now triggers compaction before capacity rejection; durable replacement still precedes deletion.
-- `tests/test_writer_mirror_r2.py`, `tests/test_writer_handoff.py`: regressions cover both P1s, confirmation-write failures, adoption/rejection recovery, disabled behavior, and real-tree compression from loose and previously packed objects.
+- `tools/merger_loop.sh`, `tools/writer_publish.py`: mirror mode keeps the persistent checkout, confirmation database, and `SolePublisher` when publication control expires or turns off. Recovery refresh/maintenance runs outside the shared publication lock. Unsettled fences and lock contention retain the attempt and log a bounded retry.
+- `tools/writer_finalize.py`: SQLite confirmation failures become retryable holds before attempt retirement, including open, insert, and commit failures.
+- `tools/writer_handoff.py`: routine compaction reuses existing deltas instead of recomputing the entire history; existing compression, durability, and resource bounds remain.
+- `tests/test_writer_mirror_r2.py`, `tests/test_writer_finalize.py`, `tests/test_writer_handoff.py`: regressions cover startup routing, recovery retries and lock release, durable confirmation through later Build C finalization, and compaction with a delta-packed base plus new objects.
 - `NOTES.md`: this summary.
 
-Switches: `OMA_PUBLISHER_MIRROR` and `OMA_MIRROR_FINAL_CREDIT` remain OFF unless exactly `1`; no new switches. Confirmation capture requires mirror mode but does not require final credit. Six PR/batch/site admission outputs matched upstream `dc3e425` byte-for-byte with the switch unset and `0`; all five changed functions' disabled AST paths match round four.
+Switches: all behavior changes require `OMA_PUBLISHER_MIRROR=1`; it remains OFF by default. `OMA_MIRROR_FINAL_CREDIT` also remains OFF by default. No new switches. With mirror mode unset or `0`, six admission outputs and four startup outputs/invocations matched upstream `dc3e425` byte-for-byte. All three changed Python modules have identical disabled AST paths to round 5.
 
-Real-tree measurement: eight variants of the actual 5,021,019-byte `HEAD:proofs` tree occupied **16,891,040 bytes** without deltas, versus **2,112,538 bytes** after compaction from loose objects and **2,112,570 bytes** from previously packed objects. Seven deltas occupied 1,130 bytes total; every tree remained byte-identical and readable.
-
-Offline validation: **312 passed, 74 skipped; five HTTP fixtures excluded.** Python commands used `-B -I` and Git transport was restricted to local files.
+Offline validation: **317 passed, 74 skipped; five HTTP fixtures excluded.** Python commands used `python3 -B -I`; Git transport was restricted to local files.
 
 | Check | Result |
 | --- | --- |
-| `python3 -B -I tests/test_writer_mirror_r2.py` | 52 passed |
-| `python3 -B -I tests/test_writer_handoff.py` | 26 passed |
-| `python3 -B -I tests/test_writer_finalize.py` | 28 passed, including sibling Build C interoperability |
-| `python3 -B -I tests/test_writer_mirror.py` | 18 passed |
-| `python3 -B -I tests/run_publisher_offline.py` | 169 passed, 74 skipped; five HTTP fixtures excluded |
+| `tests/test_writer_mirror_r2.py` | 55 passed |
+| `tests/test_writer_handoff.py` | 27 passed |
+| `tests/test_writer_finalize.py` | 29 passed, including control-off recovery followed by sibling Build C finalization after main advances |
+| `tests/test_writer_mirror.py` | 18 passed |
+| `tests/run_publisher_offline.py` | 169 passed, 74 skipped; five HTTP fixtures excluded |
 | `node --experimental-strip-types --no-warnings --test tests/mainindex.test.mjs` | 19 passed |
-| Switch-off comparisons; five changed Python files parsed; shell syntax for `merger_loop.sh`, `batch_lib.sh`, `site_batch.sh`; `git diff --check` | Passed |
+| Six changed Python files parsed; `bash -n tools/merger_loop.sh tools/batch_lib.sh tools/site_batch.sh`; `git diff --check`; switch-off comparisons | Passed |
 
-Not run: live GitHub/R2/D1 and HTTP integrations; PostgreSQL-dependent checks; full lane shell harness (`psql`, `flock`, PyYAML unavailable); npm/TypeScript build (`node_modules` absent, installations prohibited).
+Real-tree fixtures compressed from 16,891,040 bytes to 2,112,538 bytes from loose objects and 2,112,570 bytes from separate packs, preserving every tree byte-for-byte.
 
-Open questions/limits: full-repository compaction duration and peak temporary disk usage remain unmeasured. Previously lost exact confirmation evidence cannot be reconstructed from ancestry after main advances; preserve `.git/publisher-finalization.sqlite3` with the private repository.
+Not run: live GitHub/R2/D1 or HTTP integrations; PostgreSQL-dependent checks; the full lane shell harness (`psql`, `flock`, and PyYAML unavailable); npm/TypeScript checks (`node_modules` absent and installations prohibited).
+
+Open questions/limits: full-repository compaction runtime and peak temporary disk usage remain unmeasured. Following Neon's statement that R4 never shipped, routine compaction does not repair an already-undelta-packed single base pack; regressions now model separate incoming packs and a delta-packed base. Previously lost exact confirmation evidence cannot be reconstructed from ancestry after main advances.
 
 No network, installations, worktree commit or push, or PR creation. Tests used disposable local Git fixtures. An eventual `[infra]` PR requires maintainer/manual merge.

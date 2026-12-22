@@ -150,12 +150,17 @@ def record_push(repo, main):
         return
     if not OID.fullmatch(str(main)):
         raise Hold("invalid main push confirmation")
-    db = database(Path(repo) / ".git/publisher-finalization.sqlite3")
     try:
-        with db:
-            db.execute("INSERT OR IGNORE INTO push_confirmations VALUES(?)", (main,))
-    finally:
-        db.close()
+        db = database(Path(repo) / ".git/publisher-finalization.sqlite3")
+        try:
+            with db:
+                db.execute("INSERT OR IGNORE INTO push_confirmations VALUES(?)", (main,))
+        finally:
+            db.close()
+    except sqlite3.Error:
+        # The publisher retries RuntimeError with a fixed diagnostic. SQLite
+        # failures must not terminate recovery or retire its staged attempt.
+        raise Hold("publisher confirmation storage unavailable") from None
 
 
 def add_confirmation(db, row):

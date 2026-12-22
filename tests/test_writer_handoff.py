@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import struct
 import subprocess
 import sys
@@ -256,6 +257,39 @@ class HandoffTest(unittest.TestCase):
         self.assertFalse(first_marker.exists())
         self.assertTrue((self.consumer / '.git' / ('oma-pack-' + second)).exists())
 
+    def test_routine_compaction_reuses_base_deltas_and_compresses_new_objects(self):
+        base = random.Random(0).randbytes(128 * 1024)
+        values = [number.to_bytes(4, 'big') + base[4:] for number in range(22)]
+        oids = [self.git(self.consumer, 'hash-object', '-w', '--stdin', data=value) for value in values[:20]]
+
+        def pack(objects):
+            packed = subprocess.run(handoff._command(self.consumer, 'pack-objects', '--stdout'),
+                                    input=('\n'.join(objects) + '\n').encode(),
+                                    capture_output=True, check=True).stdout
+            self.git(self.consumer, 'index-pack', '--stdin', data=packed)
+            return len(packed)
+
+        baseline = pack(oids)
+        self.assertLess(baseline, len(base) * 2)
+        self.git(self.consumer, 'prune-packed')
+        for value in values[20:]:
+            oids.append(self.git(self.consumer, 'hash-object', '-w', '--stdin', data=value))
+        pack(oids[-1:])  # Both a small separate pack and a loose object join the base.
+        stream = handoff._stream
+        with patch.object(handoff, '_stream', wraps=stream) as commands, \
+                patch.object(handoff, 'MAX_REPO_PACKS', 2):
+            handoff.check_repo_capacity(self.consumer)
+        compact = next(call for call in commands.call_args_list if 'pack-objects' in call.args[1])
+        self.assertNotIn('--no-reuse-delta', compact.args[1])
+        self.assertEqual(compact.kwargs['timeout'], 300)
+        packs = list((self.consumer / '.git/objects/pack').glob('*.pack'))
+        self.assertEqual(len(packs), 1)
+        self.assertLess(packs[0].stat().st_size, baseline + 4096)
+        for oid, value in zip(oids, values):
+            actual = subprocess.run(handoff._command(self.consumer, 'cat-file', 'blob', oid),
+                                    capture_output=True, check=True).stdout
+            self.assertEqual(actual, value)
+
     def test_loose_only_repository_compacts_before_cap_and_after_bounded_overshoot(self):
         objects = self.consumer / '.git/objects'
         blobs = []
@@ -306,9 +340,13 @@ class HandoffTest(unittest.TestCase):
                                                  '--threads=1', '--window=0'),
                                 input=('\n'.join(oids) + '\n').encode(), capture_output=True, check=True).stdout
         baseline = len(packed)
-        # Also exercise recovery of trees already packed without deltas by R4.
-        self.git(self.producer, 'index-pack', '--stdin', data=packed)
-        for repo, state in ((self.consumer, 'loose'), (self.producer, 'previously undelta-packed')):
+        # Lane imports bring small separate packs alongside the delta-packed
+        # base bundle; routine compaction must delta-compress those new trees.
+        for oid in oids:
+            single = subprocess.run(handoff._command(self.consumer, 'pack-objects', '--stdout', '--window=0'),
+                                    input=(oid + '\n').encode(), capture_output=True, check=True).stdout
+            self.git(self.producer, 'index-pack', '--stdin', data=single)
+        for repo, state in ((self.consumer, 'loose'), (self.producer, 'separate tree packs')):
             with self.subTest(state=state):
                 objects = repo / '.git/objects'
                 total, count, packs = handoff._inventory(objects, recursive=True)

@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -129,6 +129,23 @@ class FinalizationTests(unittest.TestCase):
                     os.environ["OMA_PUBLISHER_MIRROR"] = value
                 with patch.object(final, "database", side_effect=AssertionError("I/O")):
                     final.record_push("/missing", self.landing)
+
+    def test_confirmation_insert_and_commit_failures_are_retryable(self):
+        for operation in ('execute', '__exit__'):
+            with self.subTest(operation=operation):
+                db = MagicMock()
+                getattr(db, operation).side_effect = sqlite3.OperationalError('fixture write failure')
+                with patch.object(final, 'database', return_value=db):
+                    with self.assertRaisesRegex(final.Hold, 'confirmation storage unavailable'):
+                        final.record_push(self.repo, self.base)
+                db.close.assert_called_once()
+        final.record_push(self.repo, self.base)
+        db = final.database(self.repo / '.git/publisher-finalization.sqlite3')
+        try:
+            self.assertEqual(db.execute('SELECT push_confirmed_main FROM push_confirmations WHERE '
+                                        'push_confirmed_main=?', (self.base,)).fetchone(), (self.base,))
+        finally:
+            db.close()
 
     def test_successful_rows_are_not_replayed_after_restart(self):
         self.run_reconcile()
@@ -366,6 +383,49 @@ class FinalizationTests(unittest.TestCase):
             interface = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(interface)
         landing = self.landing
+        # Simulate a push followed by a crash before confirmation, then restart
+        # with publication control off. Recovery must use the future adapter DB.
+        import writer_publish as writer
+        db = final.database(self.repo / '.git/publisher-finalization.sqlite3')
+        with db:
+            db.execute('DELETE FROM push_confirmations')
+        db.close()
+        root = self.repo / 'runner'
+        root.mkdir()
+        publisher = writer.SolePublisher(root, root / 'orders', self.repo, 'fixture/repo', int(time.time()) + 3600,
+                                         None, pool=Mock(), heartbeat=Mock(), credit=Mock(),
+                                         main_lock=root / 'main.lock')
+        publisher.auth_ready = True
+        plan = dict(main_before=self.base, main_after=landing, journal_before=self.base, journal_after=self.journal,
+                    owner_before=self.base, owner_after=self.base, members=[])
+        staged = [plan]
+        observed = {writer.MAIN: landing, writer.JOURNAL: self.journal, writer.OWNER: self.base}
+        local_git = writer.writer_mirror.git
+
+        def git(repo, *args, **kwargs):
+            if args[0] == 'ls-remote':
+                return '\n'.join(f'{oid}\t{ref}' for ref, oid in observed.items())
+            return local_git(repo, *args, **kwargs)
+
+        def confirm(*args):
+            db = final.database(self.repo / '.git/publisher-finalization.sqlite3')
+            self.assertEqual(db.execute('SELECT push_confirmed_main FROM push_confirmations').fetchall(), [(landing,)])
+            db.close()
+            staged[0] = None
+            return 't'
+
+        with patch.dict(os.environ, {'OMA_MIRROR_FINAL_CREDIT': '0'}), \
+                patch.object(writer, 'publisher_control', return_value=None), \
+                patch.object(writer, 'current_plan', side_effect=lambda: staged[0]), \
+                patch.object(publisher.mirror, 'refresh'), patch.object(writer.writer_mirror, 'git', side_effect=git), \
+                patch.object(writer, 'store_members', side_effect=confirm), \
+                patch.object(writer, 'record_publications', return_value=True), patch.object(writer, 'restore_completed'), \
+                patch.object(writer, 'store', return_value=''), patch.object(writer, 'waiting', return_value=[]), \
+                patch.object(writer, 'return_to_review'), patch.object(writer, 'return_lane'):
+            self.assertEqual(publisher.step(), 10)
+            self.assertIsNone(publisher.step())
+        self.assertTrue(publisher.drained)
+        self.assertFalse((root / 'writer-block-main').exists())
         # U may move independently after the journal's first landing L.
         self.landing = self.git("commit-tree", landing + "^{tree}", "-p", landing, "-m", "unrelated main change")
         self.git("update-ref", final.MAIN_REF, self.landing)
