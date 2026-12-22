@@ -387,6 +387,18 @@ if os.path.exists(os.path.join(t, "runs.tsv")):
 # first seen, so repeatedly observing the same run never extends its wait.
 receipts = os.path.join(t, "merger-done")
 markers = set(open(receipts, errors="replace").read().splitlines()) if os.path.isfile(receipts) else set()
+faults = {}
+if os.environ.get("BATCH_CENSUS_STRICT") == "1":
+    # Undated checkpoint markers can outlive a completed batch retry. Only
+    # a matching, timestamped fault verdict can supersede a known answer.
+    for line in open(os.path.join(t, "verdicts.jsonl"), encoding="utf-8"):
+        try:
+            d = json.loads(line)
+            key, stamp = (str(int(d["pr"])), str(d["head"])), int(d["t"])
+        except (ValueError, TypeError, KeyError):
+            continue
+        if d.get("verdict") == "fault":
+            faults[key] = max(faults.get(key, -1), stamp)
 # An exhausted check-proof run appears as a failure in the API. Only a
 # merger fault marker distinguishes it from a rejection. Retry it through
 # the normal exact-head path. A later receipt always wins over a fault.
@@ -395,7 +407,11 @@ for marker in markers:
         key = m.groups()
         if f"pr.{key[0]}.{key[1]}" not in markers:
             when, mark = done.get(key, (0, ""))
-            done[key] = when, "fault" if os.environ.get("BATCH_CENSUS_STRICT") == "1" else mark or "fault"
+            if os.environ.get("BATCH_CENSUS_STRICT") == "1":
+                if key in done and faults.get(key, -1) < when:
+                    continue
+                mark = "fault"
+            done[key] = when, mark or "fault"
             rej.pop(key, None)
 checkpoint = os.path.isfile(os.path.join(t, "merger-queue"))
 if checkpoint:

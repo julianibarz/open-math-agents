@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -887,6 +888,7 @@ elif '/contents/done.list?' in url:
 elif '/contents/queue.tsv?' in url:
     if mode == 'queue': sys.exit(1)
     if mode == 'partial-queue': print('truncated')
+    sys.stdout.write(os.environ.get('BATCH_QUEUE', ''))
 elif '/contents/flaghold.tsv?' in url:
     if mode == 'holds': sys.exit(1)
 elif 'check-proof.yml/runs?' in url:
@@ -914,12 +916,59 @@ elif not url.startswith('search/'):
                               capture_output=True, text=True, timeout=40)
 
     def test_complete_reads_emit_markers_and_recover_old_fault_marks(self):
+        self.previous["verdicts.jsonl"] = json.dumps(
+            {"pr": 1, "head": "a" * 40, "t": 100, "verdict": "fault"}) + "\n"
         result = self.run_census()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for name in ("prev-ok", "artifacts-ok", "checkpoint-ok", "rejections-ok"):
             self.assertEqual((self.out / name).read_text(), "ok\n")
         self.assertIn("1\t" + "a" * 40 + "\t100\tfault\n", (self.out / "done.tsv").read_text())
         self.assertEqual((self.out / "reviewed.tsv").read_text(), "2\t" + "c" * 40 + "\n")
+
+    def check_fault_receipt(self, mark, age, *, queued=False, other_head=False, strict="1"):
+        head, when = "a" * 40, int(time.time())
+        fault_head = "d" * 40 if other_head else head
+        answer = {"pr": 1, "head": head, "t": when,
+                  "verdict": "rejected" if mark == "failed" else "accepted"}
+        self.previous["done.tsv"] = f"1\t{head}\t{when}\t{mark}\n"
+        self.previous["tried.tsv"] = f"1\t{head}\t1\t{when - 10}\n"
+        self.previous["round-at"] = f"{when - 10}\n"
+        self.previous["verdicts.jsonl"] = json.dumps(answer) + "\n"
+        if age is not None:
+            self.previous["verdicts.jsonl"] += json.dumps(
+                {"pr": 1, "head": fault_head, "t": when + age, "verdict": "fault"}) + "\n"
+        self.env["BATCH_CENSUS_STRICT"] = strict
+        self.env["BATCH_QUEUE"] = (f"b1-{head[:12]}\t{head}\t3\t"
+            f"https://github.com/fixture/repo/actions/runs/7\t2026-12-21T23:59:00Z\t"
+            f"{'failure' if mark == 'failed' else 'success'}\tbatch #1\tbatch\n") if queued else ""
+        result = self.run_census()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        retry = strict == "1" and age is not None and age >= 0 and not other_head
+        row = next(row for row in (self.out / "done.tsv").read_text().splitlines()
+                   if row.startswith(f"1\t{head}\t"))
+        self.assertEqual(row, f"1\t{head}\t{when}\t{'fault' if retry else mark}")
+        self.assertNotIn(f"1\t{head}\t", (self.out / "recheck.tsv").read_text())
+        choose = runpy.run_path(str(ROOT / ".github/batch_round.py"))["choose"]
+        self.assertEqual(choose(self.out, {("1", head)}, {}, {}, "", when),
+                         [("1", head)] if retry else [])
+        if not retry:
+            verdicts = [json.loads(row) for row in (self.out / "verdicts.jsonl").read_text().splitlines()]
+            self.assertEqual([v for v in verdicts if v["head"] == head], [answer])
+
+    def test_historical_fault_receipts_preserve_newer_completed_answers(self):
+        for mark in ("proofs/P1.lean", "failed"):
+            for queued in (False, True):
+                with self.subTest(mark=mark, queued=queued):
+                    self.check_fault_receipt(mark, -1, queued=queued)
+            for age, other_head in ((None, False), (1, True)):
+                with self.subTest(mark=mark, age=age, other_head=other_head):
+                    self.check_fault_receipt(mark, age, other_head=other_head)
+
+    def test_latest_fault_receipts_retry_only_in_strict_mode(self):
+        for mark in ("proofs/P1.lean", "failed"):
+            for age, strict in ((0, "1"), (1, "1"), (1, "0")):
+                with self.subTest(mark=mark, age=age, strict=strict):
+                    self.check_fault_receipt(mark, age, strict=strict)
 
     def test_failed_or_partial_reads_cannot_authorize_a_round(self):
         for fail, marker in (("prev-list", "prev-ok"), ("prev-zip", "prev-ok"), ("trust", "prev-ok"),
