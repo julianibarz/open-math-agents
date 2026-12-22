@@ -21,7 +21,6 @@ HEX64 = re.compile(r"[0-9a-f]{64}")
 BOT = "github-actions[bot]"
 BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
 PUBLISHED_BY = "Published-by: oma-sole-publisher"
-FIRST_PARENT_LIMIT = 4096
 
 
 class Refused(Exception):
@@ -60,24 +59,29 @@ def tree_blob(sha, path, repo):
 
 def verify_landing(row, sha, repo, ancestry):
     commit, path, blob = (row[k] for k in ("commit", "path", "blob"))
+    # F persists the exact remote main tip observed just after its push. Local
+    # ancestry alone cannot distinguish a main landing from a merged side branch.
+    confirmed = row.get("push_confirmed_main")
+    if confirmed is None:
+        raise Refused("journal lacks main push confirmation")
+    if confirmed != commit:
+        raise AttributionConflict("main push confirmation does not name the landing")
     # F already journaled L. Inspect only L and its parent, never search for L
     # from the root. A later attribution-only commit cannot claim existing bytes.
     if tree_blob(commit, path, repo) != blob or tree_blob(commit + "^1", path, repo) == blob:
         raise AttributionConflict("journal commit did not land these bytes")
-    if sha not in ancestry:
+    key = (commit, sha)
+    if key not in ancestry:
         try:
-            # Any-ancestor reachability also admits discarded side branches.
-            # Bound the first-parent walk and share it (or its failure) per U.
-            ancestry[sha] = set(git("rev-list", "--first-parent", f"--max-count={FIRST_PARENT_LIMIT}",
-                                    sha, repo=repo).decode().splitlines())
+            # A confirmed main landing remains eligible at any depth. Share
+            # reachability (or its failure) across receipts in the same push.
+            ancestry[key] = git("merge-base", "--is-ancestor", commit, sha, repo=repo, exit_code=True)
         except (Refused, subprocess.TimeoutExpired):
-            ancestry[sha] = None
-    if ancestry[sha] is None:
+            ancestry[key] = None
+    if ancestry[key] is None:
         raise Refused("landing ancestry unavailable")
-    if commit not in ancestry[sha]:
-        if len(ancestry[sha]) == FIRST_PARENT_LIMIT:
-            raise Refused("landing not confirmed within main first-parent window")
-        raise AttributionConflict("journal landing is not on main first-parent history")
+    if ancestry[key] != 0:
+        raise AttributionConflict("confirmed journal landing is no longer on main")
 
 
 def enabled():
@@ -179,7 +183,9 @@ def post(body):
 def finalize_landed(landed, index_sha, *, repo=".", main_ref="refs/remotes/origin/main", send=None):
     """Finalize F's confirmed journal rows independently; retry unresolved rows.
 
-    Each row: seq, path, blob, commit (L), sha256, handle, entryHash, claim.
+    Each row: seq, path, blob, commit (L), push_confirmed_main (L), sha256,
+    handle, entryHash, claim. F records push_confirmed_main only from a push
+    result or immediate remote-main observation confirming that main became L.
     index_sha (U) is the fetched/indexed main tip, possibly after replacement.
     Returns {ok, matched, updated, results}; each result has seq and status
     final/conflict/retry. Global envelope/history errors raise Refused. Nothing

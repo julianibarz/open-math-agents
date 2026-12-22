@@ -173,6 +173,7 @@ class MirrorHook(unittest.TestCase):
 
     def landed(self):
         return [{'seq':1,'path':'proofs/A.lean','blob':self.blob,'commit':self.landing,
+                 'push_confirmed_main':self.landing,
                  'sha256':hashlib.sha256(b'example').hexdigest(),
                  'handle':'alice','entryHash':'e'*64,'claim':'c1'}]
 
@@ -183,46 +184,45 @@ class MirrorHook(unittest.TestCase):
         message = self.message().replace('1 files', '2 files').replace(mirror.PUBLISHED_BY,
             'Receipt: 2 proofs/B.lean alice ' + 'e'*64 + '\n' + mirror.PUBLISHED_BY)
         landing = self.commit(tree, parent, message)
-        first = {**self.landed()[0], 'commit':landing}
+        first = {**self.landed()[0], 'commit':landing, 'push_confirmed_main':landing}
         return [first, {**first, 'seq':2, 'path':'proofs/B.lean'}]
 
     def finalize(self, rows=None, tip=None, send=None):
         return mirror.finalize_landed(self.landed() if rows is None else rows, tip or self.tip,
             repo=self.repo, send=send or (lambda b: {'ok':True,'updated':1,'finalized':b['seqs']}))
 
-    def test_deep_history_uses_direct_objects_and_one_bounded_walk_per_tip(self):
-        # Real 10,000-commit history, built in one local object import. No timings
-        # or commit-graph acceleration are needed to enforce the regression.
-        stream = f'reset refs/heads/deep\nfrom {self.base}\n\n'
+    def test_confirmed_landing_10000_commits_back_finalizes_and_replays(self):
+        # The landing precedes 10,000 later commits, including removal of its
+        # files. Build real objects in one local import, without commit/push.
+        rows = self.batch_landing(self.base)
+        landing = rows[0]['commit']
+        stream = f'reset refs/heads/deep\nfrom {landing}\n\n'
         for n in range(10000):
             message = f'history {n}'
             stream += (f'commit refs/heads/deep\ncommitter Fixture <fixture@example.test> {n+2} +0000\n'
-                       f'data {len(message)}\n{message}\n\n')
+                       f'data {len(message)}\n{message}\ndeleteall\n\n')
         self.git('fast-import', '--quiet', data=stream.encode())
-        parent = self.git('rev-parse', 'refs/heads/deep').decode().strip()
-        rows = self.batch_landing(parent)
-        landing = rows[0]['commit']
-        # Recovery still succeeds after both files have been removed at U.
-        tip = self.commit(self.tree('removed'), landing)
+        tip = self.git('rev-parse', 'refs/heads/deep').decode().strip()
+        self.assertEqual(self.git('rev-list', '--count', f'{landing}..{tip}').strip(), b'10000')
+        self.assertEqual(self.git('ls-tree', tip, '--', 'proofs'), b'')
         self.git('update-ref', 'refs/remotes/origin/main', tip)
         original, commands, sent = mirror.git, [], []
         def record(*args, **opts):
             commands.append(args)
-            if args[0] in ('rev-list', 'log') and args != (
-                    'rev-list', '--first-parent', f'--max-count={mirror.FIRST_PARENT_LIMIT}', tip):
-                raise subprocess.TimeoutExpired(args, 30)
             return original(*args, **opts)
         def send(body):
             sent.append(body)
-            return {'ok':True, 'updated':0, 'finalized':body['seqs']}
+            return {'ok':True, 'updated':int(len(sent) <= 2), 'finalized':body['seqs']}
         with patch.object(mirror, 'git', side_effect=record):
-            for _ in range(2):
-                self.assertTrue(self.finalize(rows, tip, send)['ok'])
+            for updated in (2, 0):
+                result = self.finalize(rows, tip, send)
+                self.assertTrue(result['ok'])
+                self.assertEqual(result['updated'], updated)
         self.assertEqual([body['seqs'] for body in sent], [[1], [2], [1], [2]])
-        self.assertEqual([c for c in commands if c[0] == 'rev-list'],
-                         [('rev-list', '--first-parent', f'--max-count={mirror.FIRST_PARENT_LIMIT}', tip)] * 2)
+        self.assertEqual([c for c in commands if c[0] == 'merge-base'],
+                         [('merge-base', '--is-ancestor', landing, tip)] * 2)
         self.assertEqual({c[1] for c in commands if c[0] == 'ls-tree'}, {landing, landing+'^1'})
-        self.assertFalse(any(c[0] in ('merge-base', 'log') for c in commands))
+        self.assertFalse(any(c[0] in ('rev-list', 'log') for c in commands))
 
     def test_direct_landing_rejects_wrong_tree_unreachable_and_attribution_only_commits(self):
         wrong_tree = self.commit(self.tree('missing proof'), self.base, self.message())
@@ -231,18 +231,18 @@ class MirrorHook(unittest.TestCase):
         for landing, tip in ((wrong_tree, wrong_tree), (later, later), (detached, self.tip)):
             with self.subTest(landing=landing):
                 self.git('update-ref', 'refs/remotes/origin/main', tip)
-                rows = self.landed(); rows[0]['commit'] = landing
+                rows = self.landed(); rows[0].update(commit=landing, push_confirmed_main=landing)
                 send = unittest.mock.Mock()
                 self.assertEqual(self.finalize(rows, tip, send)['results'], [{'seq':1, 'status':'conflict'}])
                 send.assert_not_called()
 
-    def test_merge_ancestry_requires_landing_on_first_parent(self):
+    def test_side_branch_ancestry_does_not_supply_push_confirmation(self):
         main = self.commit(self.tree('main advance'), self.base)
         identity = f'{mirror.BOT} <{mirror.BOT_EMAIL}>'
         # U reaches L through its second parent, but keeps A's tree. The proof
         # never landed on main. Keeping its bytes at U also cannot attribute L.
-        for first, second, proof, status in ((main, self.landing, False, 'conflict'),
-                (main, self.landing, True, 'conflict'), (self.landing, main, False, 'final')):
+        for first, second, proof, status in ((main, self.landing, False, 'retry'),
+                (main, self.landing, True, 'retry'), (self.landing, main, False, 'final')):
             with self.subTest(first_parent=first, proof_at_merge=proof):
                 body = (f'tree {self.tree("main advance", proof=proof)}\nparent {first}\nparent {second}\n'
                         f'author {identity} 2 +0000\ncommitter {identity} 2 +0000\n\nmerge\n')
@@ -250,20 +250,26 @@ class MirrorHook(unittest.TestCase):
                 self.git('update-ref', 'refs/remotes/origin/main', tip)
                 self.git('merge-base', '--is-ancestor', self.landing, tip)
                 send = unittest.mock.Mock(return_value={'ok':True, 'updated':1, 'finalized':[1]})
-                result = self.finalize(tip=tip, send=send)
+                rows = self.landed()
+                if first != self.landing:
+                    # F never observed remote main == L after pushing this side branch.
+                    rows[0].pop('push_confirmed_main')
+                result = self.finalize(rows, tip, send)
                 self.assertEqual(result['results'][0]['status'], status)
                 self.assertEqual(send.call_count, int(status == 'final'))
 
-    def test_landing_outside_first_parent_window_retries_without_sending(self):
-        with patch.object(mirror, 'FIRST_PARENT_LIMIT', 2):
-            # L at the window boundary is still accepted.
-            self.assertTrue(self.finalize()['ok'])
-            tip = self.commit(self.tree('beyond window'), self.tip)
-            self.git('update-ref', 'refs/remotes/origin/main', tip)
+    def test_push_confirmation_must_name_the_exact_landing(self):
+        for confirmation, status in ((None, 'retry'), (self.tip, 'conflict'),
+                (True, 'conflict'), ({'main':self.landing}, 'conflict')):
+            rows = self.landed()
+            if confirmation is None:
+                rows[0].pop('push_confirmed_main')
+            else:
+                rows[0]['push_confirmed_main'] = confirmation
             send = unittest.mock.Mock()
-            self.assertEqual(self.finalize(tip=tip, send=send)['results'], [{'seq':1, 'status':'retry'}])
+            self.assertEqual(self.finalize(rows, send=send)['results'], [{'seq':1, 'status':status}])
             send.assert_not_called()
-        self.assertTrue(self.finalize(tip=tip)['ok'])
+        self.assertTrue(self.finalize()['ok'])
 
     def test_ancestry_failures_are_cached_per_batch_and_retried_on_replay(self):
         rows = self.batch_landing(self.base)
@@ -273,7 +279,7 @@ class MirrorHook(unittest.TestCase):
         for failure in (subprocess.TimeoutExpired('git', 30), mirror.Refused('missing commit object')):
             checks, send = [], unittest.mock.Mock()
             def unavailable(*args, **opts):
-                if args[0] == 'rev-list':
+                if args[0] == 'merge-base':
                     checks.append(args)
                     raise failure
                 return original(*args, **opts)
@@ -320,7 +326,7 @@ class MirrorHook(unittest.TestCase):
             foreign = self.commit(self.tree('foreign',proof=True),self.base,msg,bot=bot)
             tip = self.commit(self.tree('later',proof=True),foreign,self.message())
             self.git('update-ref','refs/remotes/origin/main',tip)
-            rows = self.landed(); rows[0]['commit'] = foreign
+            rows = self.landed(); rows[0].update(commit=foreign, push_confirmed_main=foreign)
             send = unittest.mock.Mock()
             self.assertEqual(self.finalize(rows,tip,send)['results'][0]['status'],'conflict')
             send.assert_not_called()
@@ -331,7 +337,7 @@ class MirrorHook(unittest.TestCase):
                 f'author {identity} 2 +0000\ncommitter {identity} 2 +0000\n\n{self.message()}\n')
         merged = self.git('hash-object','-t','commit','-w','--stdin',data=body.encode()).decode().strip()
         self.git('update-ref','refs/remotes/origin/main',merged)
-        rows = self.landed(); rows[0]['commit'] = merged
+        rows = self.landed(); rows[0].update(commit=merged, push_confirmed_main=merged)
         self.assertEqual(self.finalize(rows,merged)['results'][0]['status'],'conflict')
 
     def test_conflict_missing_blob_and_transport_failure_are_per_receipt(self):
@@ -343,6 +349,7 @@ class MirrorHook(unittest.TestCase):
         tip = self.commit(tree,self.tip,msg)
         self.git('update-ref','refs/remotes/origin/main',tip)
         good = {'seq':2,'path':'proofs/B.lean','blob':b_blob,'commit':tip,
+                'push_confirmed_main':tip,
                 'sha256':hashlib.sha256(b'other').hexdigest(),'handle':'bob','entryHash':'f'*64,'claim':'c2'}
         bad = {**self.landed()[0],'handle':'other'}
         calls = []
@@ -350,6 +357,11 @@ class MirrorHook(unittest.TestCase):
         self.assertFalse(result['ok'])
         self.assertEqual([r['status'] for r in result['results']],['conflict','final'])
         self.assertEqual([c['seqs'] for c in calls],[[2]])
+        # Failed reachability for one L must not poison a different landing at U.
+        detached = self.commit(self.tree('detached', proof=True), self.base, self.message())
+        bad = {**self.landed()[0], 'commit':detached, 'push_confirmed_main':detached}
+        result = self.finalize([bad, good], tip)
+        self.assertEqual([r['status'] for r in result['results']], ['conflict', 'final'])
         # Missing loose object, still named by the complete tree; no lazy network or working-tree fallback.
         obj = self.repo/'objects'/self.blob[:2]/self.blob[2:]
         content = obj.read_bytes(); obj.unlink()

@@ -1,32 +1,32 @@
-# Build C round 6 — require a first-parent landing
+# Build C round 7 — remove the landing recovery window
 
-Based on HEAD `366e3ec`. Changes are uncommitted. No network, installs, repository
+Based on HEAD `fb1682b`. Changes are uncommitted. No network, installs, repository
 commits or pushes were performed. An eventual `[infra]` PR requires maintainer/manual merge.
 
 ## What changed
 
-- Fixed Codex's round-5 P1: a publisher commit L reachable only through a merged
-  side branch no longer qualifies as a main-line landing, even if U retains its
-  bytes. L must appear in U's first-parent history.
-- One `git rev-list --first-parent --max-count=4096 U` walk is shared across all
-  receipts in a call, including cached failures. The window includes U; no full
-  history scan or per-history-commit tree reads occur. Absence at the window cap
-  returns `retry` without sending; absence in an exhausted history is `conflict`.
-  Existing direct L/L^1 tree checks, attribution and immutable blob checks remain.
-- Added a real side-branch merge regression, reproduced false finalization before
-  the fix, and verified rejection afterward. Also cover a valid first-parent
-  landing removed by a later merge and the window boundary. The 10,000-commit
-  regression now requires a single bounded first-parent walk per U per call;
-  replay and transient-failure caching remain covered.
+- Fixed Codex's round-6 P1: removed the 4,096-commit cutoff. C now requires F's
+  durable `push_confirmed_main: L` observation, then checks
+  `git merge-base --is-ancestor L U`. Confirmed landings remain eligible regardless
+  of age or depth, including after their files are replaced or removed.
+- Reachability results and failures are cached per (L, U) for each call, shared
+  across receipts from the same push. Direct L/L^1 tree checks, attribution,
+  immutable blob checks and exact API acknowledgements remain required.
+- No first-parent fallback is retained. Missing confirmation returns `retry`;
+  a confirmation naming another commit or an unreachable L returns `conflict`.
+  Side-branch ancestry alone never supplies push confirmation.
+- Reproduced the P1 with a real landing followed by 10,000 commits. It now
+  finalizes and replays with zero updates; unconfirmed side-branch landings still
+  cannot finalize, whether the merge retains or discards their files.
 - Switch-off behavior and response bytes are preserved. `tools/site_batch.sh`,
   `.github/workflows/credit-check.yml` and `.github/workflows/batch-pr.yml` remain
-  byte-identical to `dc3e425`. Neon r5 has no additional P1; P2s are unchanged.
+  byte-identical to `dc3e425`. Neon r6 has no additional P1; P2s are unchanged.
 
 Files changed in this round:
 
 - Runtime: `tools/accept_mirror.py`.
-- Tests: `tests/test_mirror_final_credit.py`.
-- Documentation: `NOTES.md`.
+- Tests: `tests/test_mirror_final_credit.py`, `tests/verdict-batch.test.mjs`.
+- Documentation: `docs/accept-mirror.md`, `NOTES.md`.
 
 ## Switches and defaults
 
@@ -59,8 +59,12 @@ writer. C does not change branch permissions, discover live writers or wire F.
 receipt identity **before provisional acceptance can release its claim**. F owns
 publishing any journaled work that has not landed. Journal the attempted L and
 retain recoverable blob objects before pushing. After an ambiguous push, F must
-reconcile that attempt with main before classifying it as confirmed. Acceptance,
-local commit creation and a successful process exit are not push confirmation.
+reconcile that attempt with main before classifying it as confirmed. F pushes L
+as `refs/heads/main`'s new tip and durably records `push_confirmed_main: L` only
+when the push result confirms that exact ref update, or an immediate
+`git ls-remote origin refs/heads/main` observes exactly L. Persist confirmation
+before publishing the next commit. Acceptance, local commit creation, a later
+merge containing L, and a successful process exit alone are not confirmation.
 
 After **each confirmed push**, F restores the required Git objects, obtains the
 confirmed main tip U, completes `main_sync` at U, then calls:
@@ -86,6 +90,7 @@ OMA_MIRROR_FINAL_CREDIT=1 OMA_PUBLISHER_MIRROR=1 OMA_MAIN_WRITER=sole-publisher 
   "path": "proofs/A.lean",
   "blob": "<40 lowercase hex Git blob ID>",
   "commit": "<40 lowercase hex landing L>",
+  "push_confirmed_main": "<the same L, confirmed as remote main after push>",
   "sha256": "<64 lowercase hex receipt body digest>",
   "handle": "alice",
   "entryHash": "<64 lowercase hex receipt entry hash>",
@@ -96,15 +101,20 @@ OMA_MIRROR_FINAL_CREDIT=1 OMA_PUBLISHER_MIRROR=1 OMA_MAIN_WRITER=sole-publisher 
 Use immutable identities from F's journal, not a new pending-page scan. `seq` is
 unique per call; two receipts for the same path may be processed independently.
 Paths are regular `.lean` files under `proofs/`, `statements/` or `reductions/`.
-L must contain that blob at that path, differ there from its single parent, and
-appear among the first 4,096 commits on U's first-parent history (including U).
-C verifies the publisher's journaled L directly, without rediscovering the blob's
-first-ever appearance. `git rev-list --first-parent --max-count=4096 U` supplies
-one cached set per U per call, shared across receipts. Failures are cached only
-for that call so recovery can retry restored evidence. An absent L is `conflict`
-if the history ends before the cap, otherwise `retry`; neither sends a request.
-Older legitimate landings remain unresolved rather than triggering a full scan.
-L is mandatory even if U is later. Bytes need not remain at U.
+L must contain that blob at that path, differ there from its single parent, have
+`push_confirmed_main` equal to L, and remain an ancestor of U. C verifies L
+directly without rediscovering the blob's first-ever appearance or enumerating
+first-parent history. `git merge-base --is-ancestor L U` has no age/depth cutoff;
+its result or failure is cached per (L, U) within a call. Failures are retried on
+the next call after evidence is restored. An unreachable L or mismatched
+confirmation is `conflict`; missing confirmation is `retry`. Neither sends a
+request. L is mandatory even if U is later. Bytes need not remain at U.
+
+The confirmation is a trusted publisher-journal assertion, not evidence supplied
+by a receipt author. C does not contact the remote to reconstruct it. Older
+journal entries may acquire the field only from retained exact main-push evidence
+or an exact remote-tip observation; never synthesize it from reachability at U.
+There is no fallback history walk for unconfirmed entries.
 
 L must be a single-parent commit authored and committed by
 `github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>`, with
@@ -163,7 +173,7 @@ An enabled call returns:
 transitions. `final` requires the API's explicit `finalized:[seq]` acknowledgement;
 `final` with `updated:0` confirms an idempotent replay. `ok` is true only
 when every row is final. `conflict` means invalid/duplicate/mismatched journal or
-commit attribution; `retry` includes missing objects, transport errors and API
+commit attribution; `retry` includes missing push confirmation or objects, transport errors and API
 refusals. Malformed identities without an integer seq return `seq:null`. No result
 auto-revokes a receipt. Global envelope/main-history validation can raise before
 any request; retain the input journal on that failure.
@@ -193,17 +203,18 @@ removed. There is no legacy-runner fallback or independent recovery sweep.
 ## Offline checks
 
 - **27/27 Python tests passed:** `python3 -B -I tests/test_mirror_final_credit.py`.
-  The real side-branch regression failed against the unchanged HEAD helper in
-  both discarded/retained-tree cases before the fix. The 10,000-commit fixture
-  rejects unbounded history commands, checks one bounded walk per tip per call
-  across both receipts/replays, and permits tree reads only at L/L^1.
+  The real 10,000-descendant regression failed against the unchanged HEAD helper
+  before the fix. It now finalizes and replays both receipts, checks one ancestry
+  query per (L, U) per call, no history enumeration, and tree reads only at L/L^1.
+  Side branches, mismatched/missing confirmation, unreachable landings, per-landing
+  cache isolation and retry after transient ancestry failures are covered.
 - **92/92 Node tests passed:**
   `node --experimental-strip-types --no-warnings --test tests/acceptshadow.test.mjs tests/acceptroute.test.mjs tests/acceptenv.test.mjs tests/verdict-batch.test.mjs`.
 - `python3 -B -I tests/test_credit_check.py` and `python3 -B -I tests/test_status_snapshot.py`:
-  **all cases passed**.
+  **all cases passed** (run via `runpy` with temporary files confined to this worktree).
 - Shell syntax (`bash -n tools/accept_mirror.sh tools/site_batch.sh tools/oma.sh`),
   Python AST parsing, and `git diff --check`: **passed**.
-- Switch-off wrapper with the flag unset and `0`: **status 0, empty stdout/stderr**,
+- Switch-off shell and Python CLI with the flag unset and `0`: **status 0, empty stdout/stderr**,
   with no Python/Git available on PATH. The Python suite also verifies the legacy
   runner and two workflows are byte-identical to `dc3e425`; Node tests cover
   switch-off responses/no-DDL and L→U→D1→actual credit sweep classification.
@@ -214,11 +225,12 @@ removed. There is no legacy-runner fallback or independent recovery sweep.
 
 ## Open questions / deployment requirements
 
-- The fixed 4,096-commit recovery window is deliberately conservative. Older
-  legitimate landings remain `retry`; F must retain those journal entries. Whether
-  this window covers production recovery delays remains an operational question.
-  Production-scale timing was not measured; the offline regression checks command
-  shape and caching over synthetic deep history.
+- Build F must persist the new exact-main push confirmation before advancing main
+  again and pass it on every replay. Unconfirmed legacy entries require genuine
+  retained push evidence; C cannot infer publication from side-branch ancestry.
+  F is outside this worktree, so its producer integration remains unverified.
+  Production-scale timing was not measured; the regression uses real local Git
+  objects with 10,000 descendants and checks shared reachability queries.
 - Build F must implement and validate the documented durable pre-accept handoff,
   post-push calls and journal replay, including object restoration. C supplies the
   interface only; this change does not claim to deliver F's recovery producer.

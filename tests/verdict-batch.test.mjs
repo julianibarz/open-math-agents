@@ -242,7 +242,7 @@ test('Build C: L then unrelated U finalizes at L, and the real sweep awards a so
     git(['update-ref','refs/remotes/origin/main',U]);
     const {createHash}=await import('node:crypto');
     const sha=createHash('sha256').update(src).digest('hex');
-    writeFileSync(dir+'/landed.json',JSON.stringify([{seq:9,path:'proofs/A.lean',blob,commit:L,sha256:sha,
+    writeFileSync(dir+'/landed.json',JSON.stringify([{seq:9,path:'proofs/A.lean',blob,commit:L,push_confirmed_main:L,sha256:sha,
       handle:'bob',entryHash:'e'.repeat(64),claim:'c1'}]));
     const code = `import importlib.util,json,sys
 spec=importlib.util.spec_from_file_location('mirror',sys.argv[1]);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)

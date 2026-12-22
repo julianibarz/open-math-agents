@@ -18,6 +18,12 @@ own journal. C supplies `tools/accept_mirror.py::finalize_landed` and
 read by Git blob ID, and correctly attributed historical landings remain eligible
 after replacement on main. C never reads working-tree receipt bytes or publishes.
 
+F must persist `push_confirmed_main: L` after its push result or immediate
+`ls-remote` confirms that remote `refs/heads/main` became exactly L. C requires
+that confirmation and checks that L remains an ancestor of the indexed tip U,
+without a commit-count or age cutoff. Unconfirmed entries remain retryable;
+side-branch reachability alone cannot establish a landing.
+
 The full function/CLI schema, commit attribution format, acknowledgement/retry
 rules, authorization and deployment requirements are in
 [NOTES.md — Finalization interface (for the publisher, build F)](../NOTES.md#finalization-interface-for-the-publisher-build-f).
