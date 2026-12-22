@@ -16,7 +16,22 @@ The append-only receipt chain stays unchanged. Both switches remain off by defau
 
 ## Known issues
 
-none known at this commit
+All of these are liveness only: a valid row can be held longer than it should (and, in the worst case, until it
+passes the 7-day cap), but no wrong content lands and no valid row is skip-listed or requeued. Rows held over 24 h
+show up in the `held_over_24h=<count> oldest_held_h=<hours>` line each run prints; alert on it.
+
+- Widening back-off clears too eagerly. A `basis_on_live` call that needs no widening (a push-gap or race retry
+  after `drop_done`, or a later round of a multi-round run) clears `$BC/mirror.basis-widen-cap`, so the next pass
+  retries the oldest, failing window again.
+- Widening back-off dead zone. After a failed full widening of age A the cap is `1 day + (A - 1 day)/2`; a row whose
+  need lies between that cap and the timeout threshold never fits, the cap is cleared and the failing oldest window is
+  retried. With a 4-day row whose fetch times out, a 3-day (or 62 h) valid row is never tried and can age out.
+- An unproved env younger than about 23 h counts as "fitting" the cap without moving the window, which can stop
+  widening for the rest of the job.
+- `BASIS_TREE` marks a tree successful before the failure-state file is written (minor ordering).
+
+Fix direction (not done): widen per distinct pending request, smallest outstanding window first after a failure,
+tracking attempted cutoffs per job, and touch the cap only when some env actually needed widening.
 
 ## Go-live preconditions
 
