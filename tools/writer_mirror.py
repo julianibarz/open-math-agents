@@ -457,6 +457,11 @@ class Mirror:
             observed[ref] = oid
         if not observed[REFS[0]]:
             raise Hold('main is missing')
+        # Save live evidence before caching refs or returning to any settlement
+        # path, even during soak or when the observed objects are not local yet.
+        if enabled():
+            from writer_finalize import record_push
+            record_push(self.repo, observed[REFS[0]])
         missing = [oid for oid in observed.values() if oid and not present(self.repo, [oid])]
         if missing:
             if not fetch:

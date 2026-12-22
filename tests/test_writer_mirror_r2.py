@@ -640,6 +640,144 @@ class MirrorR2Test(unittest.TestCase):
         return dict(main_before=OTHER, main_after=MAIN, journal_before=OTHER, journal_after=JOURNAL,
                     owner_before=OTHER, owner_after=OWNER, members=[dict(lane='site', id=3)])
 
+    def confirmations(self, clear=False):
+        db = writer.writer_finalize.database(self.repo / '.git/publisher-finalization.sqlite3')
+        try:
+            if clear:
+                with db:
+                    db.execute('DELETE FROM push_confirmations')
+            return {row[0] for row in db.execute('SELECT push_confirmed_main FROM push_confirmations')}
+        finally:
+            db.close()
+
+    def test_recovery_saves_exact_live_evidence_before_store_settlement(self):
+        (self.root / 'base/tools').mkdir(parents=True)
+        (self.root / 'base/tools/merge_by_git').touch()
+        control = self.root / 'base' / writer.PUBLISHER_CONTROL
+        control.parent.mkdir(parents=True)
+        for condition in ('soak', 'expired', 'control-off', 'missing-objects', 'lost-store-reply'):
+            with self.subTest(condition=condition):
+                self.confirmations(clear=True)
+                publisher = self.publisher()
+                publisher.main_lock = self.root / 'main.lock'
+                publisher.hand_off_credit = Mock()
+                if condition == 'expired':
+                    publisher.deadline = NOW - 1
+                control.write_text('off\n' if condition == 'control-off' else f'use {NOW + 3600}\n')
+                instance, remote, local, commands, git = self.sync_fixture()
+                publisher.mirror = instance
+
+                def confirm(query, members):
+                    self.assertIn('merger_handoff.confirm(', query)
+                    self.assertEqual(self.confirmations(), {MAIN})
+                    # The store has committed before its reply is lost.
+                    if condition == 'lost-store-reply':
+                        raise RuntimeError('confirmation reply lost')
+                    return 't'
+
+                with patch.dict(os.environ, {'OMA_MIRROR_FINAL_CREDIT': '0' if condition == 'soak' else '1'}), \
+                        patch.object(instance, 'refresh'), patch.object(mirror.Mirror, 'remember'), \
+                        patch.object(mirror, 'git', side_effect=git), \
+                        patch.object(mirror, 'present', return_value=condition != 'missing-objects'), \
+                        patch.object(writer, 'store_members', side_effect=confirm) as confirmed, \
+                        patch.object(writer, 'record_publications', return_value=True), \
+                        patch.object(writer, 'restore_completed'), \
+                        patch.object(writer.writer_finalize, 'reconcile') as adapter:
+                    if condition == 'lost-store-reply':
+                        with self.assertRaisesRegex(RuntimeError, 'reply lost'):
+                            publisher.recover(self.plan())
+                    else:
+                        publisher.recover(self.plan())
+                        self.assertIsNone(publisher.inflight)
+                    confirmed.assert_called_once()
+                    adapter.assert_not_called()
+                    # A restart/later main observation cannot erase L's evidence.
+                    remote[writer.MAIN] = OTHER
+                    mirror.Mirror(self.repo).sync({}, fetch=False)
+                    self.assertEqual(self.confirmations(), {MAIN, OTHER})
+
+    def test_post_fence_recovery_saves_live_evidence_before_settlement(self):
+        publisher = self.publisher()
+        publisher.hand_off_credit = Mock()
+        instance, remote, local, commands, git = self.sync_fixture()
+        publisher.mirror = instance
+        before = {writer.MAIN: OTHER, writer.JOURNAL: OTHER, writer.OWNER: OTHER}
+        initial = '\n'.join(f'{oid}\t{ref}' for ref, oid in before.items())
+
+        def confirm(query, members):
+            self.assertEqual(self.confirmations(), {OTHER, MAIN})
+            return 't'
+
+        with patch.dict(os.environ, {'OMA_MIRROR_FINAL_CREDIT': '0'}), \
+                patch.object(instance, 'refresh'), patch.object(instance, 'remember'), \
+                patch.object(mirror, 'git', return_value=initial), \
+                patch.object(mirror, 'present', return_value=False), \
+                patch.object(writer, 'fence', return_value=OWNER), \
+                patch.object(writer, 'git', side_effect=git), \
+                patch.object(writer, 'store_members', side_effect=confirm) as confirmed, \
+                patch.object(writer, 'record_publications', return_value=True), \
+                patch.object(writer, 'restore_completed'):
+            publisher._recover(self.plan())
+        confirmed.assert_called_once()
+        self.assertIsNone(publisher.inflight)
+
+    def test_adoption_and_rejection_recovery_save_live_evidence_during_soak(self):
+        for route in ('adopt', 'rejected'):
+            with self.subTest(route=route):
+                self.confirmations(clear=True)
+                publisher = self.publisher()
+                publisher.inflight, publisher.owner = self.plan(), OTHER
+                publisher.hand_off_credit = Mock()
+                instance, remote, local, commands, git = self.sync_fixture()
+                publisher.mirror = instance
+
+                def check_evidence(*args):
+                    self.assertEqual(self.confirmations(), {MAIN})
+                    return 't'
+
+                with patch.dict(os.environ, {'OMA_MIRROR_FINAL_CREDIT': '0'}), \
+                        patch.object(instance, 'refresh'), patch.object(mirror.Mirror, 'remember'), \
+                        patch.object(instance, 'tips', return_value=dict.fromkeys(writer.REFS)), \
+                        patch.object(mirror, 'git', side_effect=git), \
+                        patch.object(mirror, 'present', return_value=False), \
+                        patch.object(writer, 'current_plan', return_value=None), \
+                        patch.object(writer, 'store_members', side_effect=check_evidence), \
+                        patch.object(writer, 'record_publications', side_effect=check_evidence), \
+                        patch.object(writer, 'restore_completed'):
+                    if route == 'adopt':
+                        publisher.observe()
+                        self.assertIsNone(publisher.inflight)
+                    else:
+                        self.assertTrue(writer.release_rejected(self.repo, self.plan()))
+
+    def test_confirmation_write_failure_keeps_attempt_staged(self):
+        publisher = self.publisher()
+        instance, remote, local, commands, git = self.sync_fixture()
+        publisher.mirror = instance
+        with patch.object(instance, 'refresh'), patch.object(instance, 'remember') as remember, \
+                patch.object(mirror, 'git', side_effect=git), \
+                patch.object(writer.writer_finalize, 'record_push', side_effect=OSError('disk full')), \
+                patch.object(writer, 'store_members') as confirm:
+            with self.assertRaisesRegex(OSError, 'disk full'):
+                publisher._recover(self.plan())
+        confirm.assert_not_called()
+        remember.assert_not_called()
+        self.assertEqual(publisher.inflight, self.plan())
+
+    def test_switch_off_live_observation_has_no_confirmation_io(self):
+        instance, remote, local, commands, git = self.sync_fixture()
+        for value in (None, '0'):
+            with self.subTest(switch=value), patch.dict(os.environ), \
+                    patch.object(mirror, 'git', side_effect=git), \
+                    patch.object(writer, 'git', side_effect=git), \
+                    patch.object(mirror, 'present', return_value=False), \
+                    patch.object(writer.writer_finalize, 'database', side_effect=AssertionError('confirmation IO')):
+                os.environ.pop('OMA_PUBLISHER_MIRROR', None)
+                if value is not None:
+                    os.environ['OMA_PUBLISHER_MIRROR'] = value
+                self.assertEqual(writer.remote_tips(self.repo), remote)
+                self.assertEqual(instance.sync({}, fetch=False), remote)
+
     def test_push_result_and_exact_ls_remote_are_journaled_before_store_confirmation(self):
         plan = self.plan()
         after = {writer.MAIN: MAIN, writer.JOURNAL: JOURNAL, writer.OWNER: OWNER}
@@ -738,22 +876,24 @@ class MirrorR2Test(unittest.TestCase):
             self.assertNotIn('OMA_MAIN_WRITER', os.environ)
 
 
-    def test_cached_recovery_does_not_finalize_without_fresh_observation(self):
+    def test_cached_recovery_cannot_retire_attempt_before_live_observation(self):
         publisher = self.publisher()
         publisher.hand_off_credit = Mock()
         with patch.object(publisher.mirror, 'refresh'), \
                 patch.object(publisher.mirror, 'tips', return_value=dict(publisher.tips)), \
-                patch.object(publisher.mirror, 'sync') as probe, \
-                patch.object(writer, 'reconcile', return_value=True), \
+                patch.object(publisher.mirror, 'sync', side_effect=mirror.Hold('remote unavailable')) as probe, \
+                patch.object(writer, 'reconcile') as confirm, \
                 patch.object(publisher, 'finalize_confirmed') as finalize, \
                 patch.object(writer, 'record_publications', return_value=True), \
                 patch.object(writer, 'restore_completed'), \
                 patch.object(writer.writer_finalize, 'record_push') as record:
-            publisher._recover(self.plan())
+            with self.assertRaisesRegex(mirror.Hold, 'remote unavailable'):
+                publisher._recover(self.plan())
         finalize.assert_not_called()
         record.assert_not_called()
-        probe.assert_not_called()
-        self.assertIsNone(publisher.inflight)
+        probe.assert_called_once_with({}, read_all=True, fetch=False)
+        confirm.assert_not_called()
+        self.assertEqual(publisher.inflight, self.plan())
 
     def test_live_recovery_keeps_observed_u_and_finalizes_outside_publication_lock(self):
         publisher = self.publisher()

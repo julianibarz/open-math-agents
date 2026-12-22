@@ -79,6 +79,8 @@ def remote_tips(repo, *, require_owner=True):
         tips[ref] = oid
     if not tips[MAIN] or (require_owner and not tips[OWNER]):
         raise ValueError('main or publisher ownership ref is missing')
+    if writer_mirror.enabled():
+        writer_finalize.record_push(repo, tips[MAIN])
     return tips
 
 
@@ -3186,11 +3188,8 @@ class SolePublisher:
                 self.mirror.refresh()
             except writer_mirror.Hold:
                 pass
-            local = self.mirror.tips()
-            if local[MAIN] and local[JOURNAL] and reconcile(repo, plan, local, True):
-                self.owner = local[OWNER]
-                self.settled(plan, finalize=False)  # Cached refs are not a fresh U observation.
-                return
+            # Cached/bootstrap refs cannot supply exact push evidence. Observe
+            # and durably record live main before retiring the staged attempt.
         tips = (self.mirror.sync({}, read_all=True, fetch=False) if self.mirror is not None
                 else remote_tips(repo, require_owner=False))
         if reconcile(repo, plan, tips, True):  # (deep: the sole publisher's window)

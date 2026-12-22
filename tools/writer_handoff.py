@@ -146,7 +146,8 @@ def check_repo_capacity(repo, extra_bytes=0, extra_files=0, extra_packs=0):
     total, count, packs = _inventory(Path(repo) / '.git' / 'objects', recursive=True,
                                    file_limit=MAX_REPO_FILES * (2 if enabled() else 1))
     if enabled() and ((packs > 1 and packs + extra_packs >= min(128, MAX_REPO_PACKS))
-                      or count + extra_files >= min(10000, MAX_REPO_FILES // 2)):
+                      or count + extra_files >= min(10000, MAX_REPO_FILES // 2)
+                      or (total > 0 and total + extra_bytes > MAX_REPO_BYTES)):
         compact_packs(repo)
         total, count, packs = _inventory(Path(repo) / '.git' / 'objects', recursive=True)
     if (total + extra_bytes > MAX_REPO_BYTES or count + extra_files > MAX_REPO_FILES
@@ -190,7 +191,12 @@ def compact_packs(repo):
                     if size > MAX_REPO_BYTES:
                         raise Hold('publisher compaction exceeds its byte bound')
                     handle.write(chunk)
-                _stream(repo, ['pack-objects', '--stdout', '--threads=1', '--window=0'], save,
+                # Git's normal window/depth delta-compress successive large
+                # trees; bound the single worker's search window and cache.
+                # Reconsider R4's already-packed, undelta'd trees as well.
+                _stream(repo, ['-c', 'pack.deltaCacheSize=64m', 'pack-objects', '--stdout',
+                               '--threads=1', '--window=10', '--depth=50', '--window-memory=64m',
+                               '--no-reuse-delta'], save,
                         stdin=oids, timeout=300)
                 handle.flush()
                 os.fsync(handle.fileno())

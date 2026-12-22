@@ -291,6 +291,47 @@ class HandoffTest(unittest.TestCase):
             handoff.check_repo_capacity(self.consumer)
         self.assertTrue((self.consumer / '.git/objects' / blob[:2] / blob[2:]).exists())
 
+    def test_real_proofs_trees_delta_compress_on_byte_pressure(self):
+        # Read only the opaque tree object, never enumerate proof paths/blobs.
+        result = subprocess.run(['git', '--no-lazy-fetch', '-C', str(ROOT), 'cat-file', 'tree', 'HEAD:proofs'],
+                                capture_output=True)
+        if result.returncode:
+            self.skipTest('real HEAD:proofs tree is not available locally')
+        tree = result.stdout
+        self.assertGreater(len(tree), 100000)
+        variants = [tree[:-20] + bytes.fromhex(f'{number:040x}') for number in range(1, 9)]
+        oids = [self.git(self.consumer, 'hash-object', '-t', 'tree', '-w', '--stdin', data=data)
+                for data in variants]
+        packed = subprocess.run(handoff._command(self.consumer, 'pack-objects', '--stdout',
+                                                 '--threads=1', '--window=0'),
+                                input=('\n'.join(oids) + '\n').encode(), capture_output=True, check=True).stdout
+        baseline = len(packed)
+        # Also exercise recovery of trees already packed without deltas by R4.
+        self.git(self.producer, 'index-pack', '--stdin', data=packed)
+        for repo, state in ((self.consumer, 'loose'), (self.producer, 'previously undelta-packed')):
+            with self.subTest(state=state):
+                objects = repo / '.git/objects'
+                total, count, packs = handoff._inventory(objects, recursive=True)
+                self.assertLess(count, 10000)
+                self.assertLess(packs, 128)
+                # Only byte pressure can trigger this maintenance; both current
+                # size and a pending import must fit after delta compression.
+                with patch.object(handoff, 'MAX_REPO_BYTES', baseline // 2):
+                    handoff.check_repo_capacity(repo, extra_bytes=1024)
+                compacted = next((objects / 'pack').glob('pack-*.pack'))
+                self.assertLess(compacted.stat().st_size, baseline // 4)
+                records = self.git(repo, 'verify-pack', '-v', compacted.with_suffix('.idx')).splitlines()
+                deltas = [line.split() for line in records if len(line.split()) == 7]
+                self.assertGreaterEqual(len(deltas), len(variants) - 1)
+                for oid, expected in zip(oids, variants):
+                    actual = subprocess.run(handoff._command(repo, 'cat-file', 'tree', oid),
+                                            capture_output=True, check=True).stdout
+                    self.assertEqual(actual, expected)
+                    self.assertFalse((objects / oid[:2] / oid[2:]).exists())
+                print(f'Real proofs tree ({state}): raw={len(tree)} bytes, trees={len(variants)}, '
+                      f'window=0 pack={baseline} bytes, compacted={compacted.stat().st_size} bytes, '
+                      f'deltas={len(deltas)}, delta bytes={sum(int(row[3]) for row in deltas)}', flush=True)
+
     def test_multicommit_partial_clone_handoff_requires_only_checked_blobs(self):
         tree = self.git(self.producer, 'mktree', data=b'')
         base = self.git(self.producer, 'commit-tree', tree, '-m', 'base')
