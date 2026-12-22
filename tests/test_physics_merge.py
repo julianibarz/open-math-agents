@@ -217,6 +217,7 @@ class FakeGH:
         if method == "PATCH" and not rest and data and "state" in data:
             if st["state"] != data["state"]:
                 ev.append(("closed" if data["state"] == "closed" else "reopened", None, pm.time.time()))
+                st["closed_at"] = ev[-1][2] if data["state"] == "closed" else None
             st["state"] = data["state"]
         elif method == "POST" and rest == ["labels"]:
             for l in data["labels"]:
@@ -387,6 +388,7 @@ with tempfile.TemporaryDirectory() as root:
     ok(any(w[0] == "POST" and w[1].endswith("/23/labels") and w[2] == {"labels": [pm.RETRIGGERED]} for w in g.writes),
        "apply: a re-triggered pull request is labelled, so it is re-triggered once")
     seq = [(w[0], w[2]) for w in g.writes if "/23" in w[1]]
+    ok(("events", 23) not in g.reads, "re-trigger: no event read on a successful close and reopen")
     ok(seq == [("POST", {"labels": [pm.RT_PENDING]}), ("PATCH", {"state": "closed"}), ("PATCH", {"state": "open"}),
                ("POST", {"labels": [pm.RETRIGGERED]}), ("DELETE", None)] and g.state[23]["labels"] == [pm.RETRIGGERED] and g.state[23]["state"] == "open",
        "re-trigger: pending label BEFORE the close, reopened, then physics-retriggered, then the pending label goes")
@@ -451,15 +453,19 @@ with tempfile.TemporaryDirectory() as root:
     # the next pass (reopen works again) reopens it first, before any new re-trigger
     g2 = FakeGH([pr(23, "carol", h(23)), pr(21, "alice", h(21))], runs, {23: c23, 21: c21}, {"results": []})
     g2.state = g.state
+    g2.ev = g.ev
     out = []
     status = pm.run_pass(g2, "apply", 10, root, out, retrigger_token="app-token", problems=rload, checks_var="1")
     ok(status == 0 and g2.state[23]["state"] == "open" and pm.RT_PENDING not in g2.state[23]["labels"]
        and any("interrupted re-trigger" in l for l in out) and len(closed(g2)) == 0,
        "re-trigger: the next pass reopens a pull request a stopped pass left closed, and closes nothing more for it")
 
+    stamp = "2026-12-21T09:30:00Z"
+    at = pm.epoch(stamp)
     # a stop between close and reopen (job killed): the pending label is what the next pass finds
     g = fake([c23], prs=[pr(23, "carol", h(23))])
-    g.state[23].update(state="closed", labels=[pm.RETRIGGERED, pm.RT_PENDING])
+    g.state[23].update(state="closed", closed_at=at, labels=[pm.RETRIGGERED, pm.RT_PENDING])
+    g.ev[23] = [("labeled", pm.RT_PENDING), ("closed", None, at)]
     out = []
     status = pm.run_pass(g, "retrigger", 0, root, out, retrigger_token="app-token", problems=rload, checks_var="1")
     ok(status == 0 and g.state[23]["state"] == "open" and g.state[23]["labels"] == [pm.RETRIGGERED] and len(closed(g)) == 0,
@@ -606,7 +612,8 @@ with tempfile.TemporaryDirectory() as root:
             self.apply(method, path, data)
 
     g = NoReopen([pr(c["n"], c["author"], c["head"]) for c in sk3], {c["head"]: [c["run"]] for c in sk3}, {c["n"]: c for c in sk3}, {"results": []})
-    g.state[301].update(state="closed", labels=[pm.RT_PENDING])
+    g.state[301].update(state="closed", closed_at=at, labels=[pm.RT_PENDING])
+    g.ev[301] = [("labeled", pm.RT_PENDING), ("closed", None, at)]
     status = pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", problems=rload, checks_var="1")
     ok(status == 1 and closed(g) == [] and g.state[302]["state"] == "open",
        "re-trigger: while an earlier one stays closed, no new pull request is closed")
@@ -654,10 +661,115 @@ with tempfile.TemporaryDirectory() as root:
 
     # retrigger mode settles pending ones even with budget 0
     g = fake([c23], prs=[pr(23, "carol", h(23))])
-    g.state[23].update(state="closed", labels=[pm.RT_PENDING])
+    g.state[23].update(state="closed", closed_at=at, labels=[pm.RT_PENDING])
+    g.ev[23] = [("labeled", pm.RT_PENDING), ("closed", None, at)]
     status = pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", retrigger_max=0, problems=rload, checks_var="1")
     ok(status == 0 and g.state[23]["state"] == "open" and g.state[23]["labels"] == [pm.RETRIGGERED],
        "retrigger mode (max 0): still settles an interrupted re-trigger")
+
+    # Use the real parsers for a pending attempt followed by another close.
+    merger = {"login": "lefttosolve-merger[bot]", "type": "Bot"}
+
+    def pending_state():
+        raw = {"state": "closed", "labels": [{"name": pm.RT_PENDING}], "closed_at": stamp}
+        api = types.SimpleNamespace(repo="o/r", rt="token", _gh=lambda *a, **k: raw)
+        return pm.GitHub.pr_state(api, 23)
+
+    def history(actor, *, missing_page=False):
+        log = [{"event": "labeled", "label": {"name": pm.RT_PENDING}},
+               {"event": "closed", "actor": merger}, {"event": "reopened"},
+               {"event": "closed", "actor": actor, "created_at": stamp}]
+        log.extend([{"event": "commented"}] * (100 - len(log)))
+        pages = iter([log, None if missing_page else []])
+        api = types.SimpleNamespace(repo="o/r", rt="token", _gh=lambda *a, **k: next(pages))
+        return pm.GitHub.events(api, 23)
+
+    def settle(g):
+        return pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", retrigger_max=0,
+                           problems=rload, checks_var="1")
+
+    g = fake([c23])
+    unreadable = types.SimpleNamespace(repo="o/r", read=lambda *a, **k: None)
+    g.retrigger_pending = lambda: pm.GitHub.retrigger_pending(unreadable)
+    status = pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", problems=rload, checks_var="1")
+    ok(status == 1 and not g.writes, "recovery: a missing pending list blocks new closes")
+
+    for who in ({"login": "carol", "type": "User"}, None, {"login": "other[bot]", "type": "Bot"}):
+        g = fake([c23])
+        g.state[23] = pending_state()
+        g.ev[23] = history(who)
+        ok(settle(g) == 1 and not g.writes, f"recovery: leave a later closure alone ({who})")
+    g = fake([c23])
+    g.state[23] = pending_state()
+    g.ev[23] = history(merger)
+    ok(settle(g) == 0 and g.state[23]["state"] == "open", "recovery: last close belongs to merger")
+
+    g = fake([c23])
+    g.state[23] = dict(pending_state(), labels=[])
+    g.retrigger_pending = lambda: [23]
+    g.ev[23] = history(merger)
+    ok(settle(g) == 1 and not g.writes, "recovery: live removal of pending overrides a stale list and events")
+
+    g = fake([c23])
+    g.state[23] = pending_state()
+    g.events = lambda n: history(merger, missing_page=True)
+    ok(settle(g) == 1 and not g.writes, "recovery: a missing page is not the end of the history")
+
+    class ReopenLimited(FakeGH):
+        def write(self, method, path, data=None, **kw):
+            if data == {"state": "open"}:
+                self.writes.append((method, path, data, None))
+                raise pm.RateLimited("HTTP 429")
+            super().write(method, path, data, **kw)
+
+    g = ReopenLimited([pr(23, "carol", h(23))], runs, {23: c23}, {"results": []})
+    status = pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", problems=rload, checks_var="1")
+    ok(status == 1 and sum(w[2] == {"state": "open"} for w in g.writes) == 1
+       and ("events", 23) not in g.reads and pm.RT_PENDING in g.state[23]["labels"],
+       "recovery: a rate-limited reopen stops without retrying or reading more events")
+
+    # The latest close may not yet be in the event stream.
+    g = fake([c23])
+    g.state[23].update(state="closed", closed_at=at + 1, labels=[pm.RT_PENDING])
+    g.ev[23] = history(merger)
+    ok(settle(g) == 1 and not g.writes, "recovery: a stale merger close does not authorize reopening")
+
+    for cls, attempts in ((CloseLost, 0), (ReopenFails, 1)):
+        g = cls([pr(23, "carol", h(23))], runs, {23: c23}, {"results": []})
+        # Match the timestamp so only the actor distinguishes this from a recoverable close.
+        g.events = lambda n: [("labeled", pm.RT_PENDING), ("other-close", None, g.state[n]["closed_at"])]
+        status = pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", problems=rload, checks_var="1")
+        ok(status == 1 and pm.RT_PENDING in g.state[23]["labels"]
+           and sum(w[2] == {"state": "open"} for w in g.writes) == attempts,
+           f"recovery: respect a later human close after {cls.__name__}")
+
+    def no_events(n):
+        raise RuntimeError("HTTP 502")
+
+    g = fake([c23])
+    g.state[23].update(state="closed", closed_at=at, labels=[pm.RT_PENDING])
+    g.events = no_events
+    ok(settle(g) == 1 and not g.writes, "recovery: unreadable events keep pending without reopening")
+
+    class DelayedClose(FakeGH):
+        def write(self, method, path, data=None, **kw):
+            if data == {"state": "closed"}:
+                raise RuntimeError("GitHub keeps failing (timed out)")
+            super().write(method, path, data, **kw)
+
+    g = DelayedClose([pr(23, "carol", h(23))], runs, {23: c23}, {"results": []})
+    status = pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", problems=rload, checks_var="1")
+    ok(status == 1 and pm.RT_PENDING in g.state[23]["labels"], "timeout: open read does not prove refusal")
+    g.apply("PATCH", "repos/o/r/pulls/23", {"state": "closed"})
+    ok(settle(g) == 0 and g.state[23]["state"] == "open" and g.state[23]["labels"] == [pm.RETRIGGERED],
+       "timeout: next pass recovers a delayed close")
+
+    # The retrigger-only path must skip these before even writing the pending label.
+    for change in ("modified", "removed", "renamed"):
+        c = dict(c23, changed=[dict(c23["changed"][0], status=change)])
+        g = fake([c])
+        pm.run_pass(g, "retrigger", 0, root, [], retrigger_token="app-token", problems=rload, checks_var="1")
+        ok(not g.writes, f"re-trigger: skip {change} evidence")
 
     # a pull request with both evidence/physics and other files is never re-triggered
     c27 = contribution(27, "gina", h(27), "print(2)\n", CLAIM_R, REPRO_OUT, conclusion="skipped")
