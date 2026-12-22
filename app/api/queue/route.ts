@@ -4,7 +4,7 @@ import { getPrList } from "@/lib/submissions";
 import { cachedJSON } from "@/lib/edgecache";
 import { BLOCKERS_MAX, BLOCKERS_TTL, EARLIEST_TTL, PATH_SHAPE_RE, HANDLE_RE, QUEUE_BODY_MAX, deadBatchSet, earliestCacheKey, earliestView, openPrSet, parseCredits, parseResults, readLimited, restoreGate } from "@/lib/submitcore";
 import { mainIndexMaxAgeMs, submitLive, submitLiveStrict, submitRestoreGuard, submitRestoreGuardStrict, submitSeqMark, submitStore } from "@/lib/submitenv";
-import { PR_LEDGER_MAX_ROWS, acceptRedAlertDrill, acceptCreditArmed, acceptKillRecord, acceptRecheck, acceptShadow, acceptSummary, acceptUnmirroredExist, ensureAcceptSchema, parseAcceptFiles, parsePathReserve, parsePrLedgerPut, pathReserve, prLedgerPut } from "@/lib/acceptshadow";
+import { MIRROR_CREDIT_TTL_MS, revokeProvisional, PR_LEDGER_MAX_ROWS, acceptRedAlertDrill, acceptCreditArmed, acceptKillRecord, acceptRecheck, acceptShadow, acceptSummary, acceptUnmirroredExist, ensureAcceptSchema, parseAcceptFiles, parsePathReserve, parsePrLedgerPut, pathReserve, prLedgerPut } from "@/lib/acceptshadow";
 import { acceptHolds } from "@/lib/acceptholds";
 import { laneGate, laneKeyName, laneMode, laneRejections, laneSkipMarks, takeLaneRate, type LaneMode } from "@/lib/acceptlane";
 import { laneAdmit } from "@/lib/acceptadmit";
@@ -95,7 +95,9 @@ async function get(req: Request) {
  *          state, a credit or the claims' order: {ok, shadow: true, results: [{seq, wouldCredit, wouldCreditSansLedger, refuse (all reasons),
  *          sigOk, credited}]}.
  *          With OMA_ACCEPT_CREDIT "1" (LIVE, off by default): a file whose row says would_credit with a production receipt,
- *          still held by this claim, becomes 'accepted' (final, credit owed, mirror pending) in the same batch;
+ *          still held by this claim, becomes 'accepted' (legacy: credit owed, mirror pending) in the same batch;
+ *          OMA_MIRROR_FINAL_CREDIT "1": creditStage 'provisional', no award until mirrored. credited remains the
+ *          lane acknowledgement; it does not promise final points. mirror_expire/revoke withdraw only pending credit.
  *          credited: true for each such file (shadow: false); the first ~75 s after the switch is first seen on (the D1
  *          row sub_meta 'accept_credit_on') still a shadow (shadow: true). With a lane key (the accept lane): admit,
  *          envOnMain, admitAt and replacesBlob are the site's own (lib/acceptadmit.ts laneAdmit), the lane's ignored;
@@ -182,7 +184,8 @@ async function post(req: Request) {
   } else {
     // (the lanes' batch-pr.yml on main for every action; the PR ingester's pr-ingest.yml on main for pr_ledger_put ONLY)
     const ledgerPut = b.action === "pr_ledger_put";
-    const files = ledgerPut ? QUEUE_LEDGER_FILES : b.action === "path_reserve" ? QUEUE_RESERVE_FILES : QUEUE_FILES;
+    const files = ledgerPut ? QUEUE_LEDGER_FILES : b.action === "path_reserve" ? QUEUE_RESERVE_FILES :
+      b.action === "mirror_expire" ? [...QUEUE_FILES, "credit-check.yml"] : QUEUE_FILES;
     const claims = await verifyWorkflowToken(b.oidc, files);
     if (!claims || !files.some((w) => claims.workflow_ref === `${claims.repository}/.github/workflows/${w}@refs/heads/main`)) {
       return json({ error: "unauthorized" }, 401);
@@ -327,7 +330,8 @@ async function post(req: Request) {
       // (lib/submitstore.ts acceptCreditStmts), once the switch has been armed longer than the holds' cache of "none"
       // (lib/acceptshadow.ts acceptCreditArmed: until then a shadow); off: shadow only
       const armed = sh.credit && (await acceptCreditArmed(sh.db, now));
-      const live = armed ? (seq: number, claim: string, at: Date) => store.acceptCreditStmts(seq, claim, at) : undefined;
+      const live = armed ? (seq: number, claim: string, at: Date) => store.acceptCreditStmts(seq, claim, at,
+        sh.mirrorFinal ? new Date(at.getTime() + MIRROR_CREDIT_TTL_MS).toISOString() : undefined) : undefined;
       return json({ ok: true, shadow: !armed, results: await acceptShadow(sh.db, b.claim, files, now, { verify: sh.verify, maxAgeMs: sh.maxAgeMs, live }) });
     }
     case "mirrored":
@@ -349,15 +353,38 @@ async function post(req: Request) {
         return json({ ok: true, more: r.more, files: r.files });
       }
       // {seqs, mirror_sha, already?, lagSeconds?}: those receipts' bytes are on main in mirror_sha (mirror_state 'done');
-      // idempotent, never a credit, a state or points: {ok, updated}
+      // idempotent; Build C makes verified provisional rows final/landed/owed in the same transaction.
       const seqs = Array.isArray(b.seqs) && b.seqs.length >= 1 && b.seqs.length <= 2000 && b.seqs.every((x: unknown) => Number.isSafeInteger(x) && (x as number) > 0)
         ? (b.seqs as number[]) : null;
       if (!seqs || typeof b.mirror_sha !== "string" || !/^[0-9a-f]{40}$/.test(b.mirror_sha)) return json({ error: "bad_request", hint: "seqs: 1-2000 receipt numbers; mirror_sha: 40 hex" }, 400);
       const updated = await store.mirrored(seqs, b.mirror_sha, now);
+      const reports = (await sh.db.prepare(`SELECT seq, credit_stage, mirror_state FROM sub_accept
+        WHERE seq IN (SELECT value FROM json_each(?))`)
+        .bind(JSON.stringify(seqs)).all<{ seq: number; credit_stage: string | null; mirror_state: string | null }>()).results;
+      const bySeq = new Map(reports.map(r => [Number(r.seq), r]));
+      const unsettled = seqs.filter(seq => {
+        const row = bySeq.get(seq);
+        return row?.credit_stage === "provisional" || row?.credit_stage === "revoked" ||
+          (sh.mirrorFinal && row?.mirror_state !== "done");
+      });
+      if (unsettled.length) return json({ error: "mirror_not_confirmed", updated, seqs: unsettled }, 409);
       const lag = b.lagSeconds && typeof b.lagSeconds === "object" ? b.lagSeconds as Record<string, unknown> : null;
       console.log({ event: "accept_mirrored", files: seqs.length, updated, sha: b.mirror_sha, already: b.already === true,
         lag: lag ? { min: Number(lag.min), median: Number(lag.median), max: Number(lag.max), n: Number(lag.n) } : null });
       return json({ ok: true, updated });
+    }
+    case "mirror_expire":
+    case "mirror_revoke": {
+      const a = await acceptEnv(), sh = a?.acceptShadowEnv();
+      const db = sh?.db ?? a?.acceptHoldsEnv()?.db;
+      if (!(sh?.mirrorFinal ?? a?.mirrorFinalCreditOn?.()) || !db) return json({ error: "mirror_final_credit_off" }, 409);
+      await store.init();
+      // Cleanup stays available while accept_kill is set; it cannot award anything.
+      if (b.action === "mirror_expire") return json({ ok: true, revoked: await revokeProvisional(db, now) });
+      const seqs = Array.isArray(b.seqs) && b.seqs.length > 0 && b.seqs.length <= 2000 &&
+        b.seqs.every(x => Number.isSafeInteger(x) && Number(x) > 0) ? b.seqs as number[] : null;
+      if (!seqs || !["mirror_abandoned", "mirror_conflict"].includes(String(b.reason))) return json({ error: "bad_request" }, 400);
+      return json({ ok: true, revoked: await revokeProvisional(db, now, seqs, String(b.reason)) });
     }
     case "pr_ledger_put": {
       // the PR ledger bridge (lib/acceptshadow.ts prLedgerPut): per path the earliest pull request that may still land it, pushed from where
@@ -444,7 +471,7 @@ async function post(req: Request) {
       return json({ ok: true, ...(await acceptRedAlertDrill(sh.db, b.seq as number, now)) });
     }
     default:
-      return json({ error: "bad_request", hint: "action: claim | renew | report | credit | owed | release | blockers | main_state | main_sync | main_invalidate | purge_candidates | purge_confirm | accept | mirrored | mirror_pending | pr_ledger_put | recheck | accept_summary | accept_red_alert_drill | path_reserve" }, 400);
+      return json({ error: "bad_request", hint: "action: claim | renew | report | credit | owed | release | blockers | main_state | main_sync | main_invalidate | purge_candidates | purge_confirm | accept | mirrored | mirror_pending | mirror_expire | mirror_revoke | pr_ledger_put | recheck | accept_summary | accept_red_alert_drill | path_reserve" }, 400);
   }
 }
 export const GET = guarded(get);

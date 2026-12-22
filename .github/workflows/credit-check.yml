@@ -53,6 +53,8 @@ jobs:
           OMA_CREDIT_PG_URL: ${{ secrets.OMA_CREDIT_PG_URL }}
           OMA_CREDIT_PG_CA_PEM: ${{ vars.OMA_CREDIT_PG_CA_PEM }}
           SINCE: ${{ inputs.since || vars.CREDIT_CHECK_SINCE }}
+          # Must match the Worker switch after Guillaume approves rollout. Unset is OFF.
+          OMA_MIRROR_FINAL_CREDIT: ${{ vars.OMA_MIRROR_FINAL_CREDIT || '0' }}
         run: |
           set -uo pipefail
           if [[ -n "$OMA_CREDIT_PG_CA_PEM" ]]; then
@@ -99,3 +101,24 @@ jobs:
             echo "::error title=Sender status::RED (exit '${SENDER_RC}'): see the job summary"; exit 1
           fi
           echo "Credit check and sender status: green"
+  expire-provisional:
+    # A separate, explicitly switched maintenance job. The audit above remains read-only
+    # apart from its two status snapshots; 042 receives no write privilege.
+    if: github.repository == 'lefttosolve2/open-math-agents' && github.ref == 'refs/heads/main' && vars.OMA_MIRROR_FINAL_CREDIT == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: |
+            /tools/
+          sparse-checkout-cone-mode: false
+      - name: Expire unmirrored provisional credit
+        env:
+          OMA_MIRROR_FINAL_CREDIT: '1'
+        run: bash tools/accept_mirror.sh expire

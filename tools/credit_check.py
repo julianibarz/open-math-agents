@@ -2,6 +2,10 @@
 """Credited exactly once: the independent credits-vs-accepted check (Julian, 19 Dec 2026 21:09Z, from Codex's live-prep
 review). READ ONLY everywhere: two SELECTs (one on D1, one on Supabase) and an in-memory SQLite.
 
+Build C (OMA_MIRROR_FINAL_CREDIT=1, default OFF): pending and revoked receipts must have zero award-log
+events; final receipts use the existing exactly-once rule. Pending rows remain in the window until settled,
+and a late finalization/withdrawal is selected by updated_at. Provisional credit is never a synthetic award.
+
 Why: the shadow scorecard (tools/shadow_scorecard.sql) reads D1 only. D1 knows what the accept decided (sub_accept,
 sub_accept_double) and a receipt's credit STATE (sub_queue.credit = 'ok'), but not the awards themselves: a receipt
 credited twice, a pull request and a receipt both credited for one path, or a landed receipt whose award never got
@@ -152,6 +156,51 @@ ORDER BY 1, 2, 3
 """
 
 
+# Build C uses the same immutable 041 log and the same 042 read-only role. Provisional
+# and revoked receipts must have ZERO award events; even one is an early/leaked award.
+MIRROR_CHECK_SQL = """
+WITH expected AS (
+  SELECT a.seq, a.path, a.credit_stage, x.state, x.credit, x.seq IS NULL AS unknown,
+    COALESCE(x.state IN ('queued', 'claimed') OR (x.state IN ('landed', 'accepted')
+      AND COALESCE(x.credit, '') NOT IN ('ok', 'refused', 'revoked')), 0) AS pending
+  FROM exp_accept a LEFT JOIN exp_double d ON d.seq = a.seq LEFT JOIN exp_queue x ON x.seq = a.seq
+  WHERE """ + MS.format(x=CREDIT_AT.format(d="d", a="a")) + """ >= :since_ms OR a.credit_stage IS NOT NULL
+), credits AS (
+  SELECT award_id, receipt_seq, path FROM real_credits WHERE kind = 'new'
+), receipts AS (
+  SELECT e.*, COUNT(c.award_id) AS n,
+    CASE WHEN e.credit_stage IN ('provisional', 'revoked') THEN 0 ELSE 1 END AS wanted,
+    CASE WHEN e.unknown THEN 'unknown'
+      WHEN e.credit_stage IN ('provisional', 'revoked') AND COUNT(c.award_id) > 0 THEN 'bad'
+      WHEN e.credit_stage = 'revoked' THEN 'revoked'
+      WHEN e.credit_stage = 'provisional' THEN 'pending'
+      WHEN COUNT(c.award_id) = 1 THEN 'ok'
+      WHEN COUNT(c.award_id) > 1 THEN 'bad'
+      WHEN e.pending THEN 'pending' ELSE 'bad' END AS status
+  FROM expected e LEFT JOIN credits c ON c.receipt_seq = e.seq AND c.path = e.path GROUP BY e.seq
+), paths AS (
+  SELECT r.path, SUM(COALESCE(r.credit_stage, '') != 'revoked') AS active,
+    SUM(r.wanted) AS wanted, SUM(r.status IN ('bad', 'unknown')) AS bad_receipts,
+    SUM(r.status = 'pending') AS n_pending, SUM(r.status = 'ok') AS n_ok,
+    (SELECT COUNT(*) FROM credits c WHERE c.path = r.path) AS awards
+  FROM receipts r GROUP BY r.path
+)
+SELECT 'receipt' AS scope, path, seq, wanted AS expected, n AS actual, status = 'pending' AS pending,
+  status, status IN ('bad', 'unknown') AS bad FROM receipts
+UNION ALL
+SELECT 'path', path, NULL, wanted, awards, status = 'pending', status, status = 'bad'
+FROM (SELECT p.*, CASE WHEN bad_receipts > 0 OR active > 1 OR awards > 1 THEN 'bad'
+  WHEN active = 0 THEN 'revoked'
+  WHEN n_pending > 0 AND awards = 0 THEN 'pending'
+  WHEN n_ok = active AND awards = wanted THEN 'ok' ELSE 'bad' END AS status FROM paths p)
+ORDER BY 1, 2, 3
+"""
+
+
+def mirror_final_on():
+    return os.environ.get("OMA_MIRROR_FINAL_CREDIT", "0") == "1"
+
+
 def die(msg):
     print(f"credit_check: {msg}", file=sys.stderr)
     sys.exit(2)
@@ -182,7 +231,12 @@ def since_ms(s):
 
 def d1_sql(since):
     """D1_SQL for this --since (ISO text or ms)."""
-    return D1_SQL.format(since_ms=since_ms(since))
+    sql = D1_SQL
+    if mirror_final_on():
+        sql = sql.replace("q.credit, COUNT(*)", "q.credit, a.credit_stage, a.credit_expires_at, a.mirror_state, a.mirror_sha, q.landed_sha, COUNT(*)")
+        sql = sql.replace("ORDER BY a.seq", "OR a.credit_stage = 'provisional' OR (a.credit_stage IS NOT NULL AND " +
+                          MS.format(x="a.updated_at") + " >= {since_ms})\nORDER BY a.seq")
+    return sql.format(since_ms=since_ms(since))
 
 
 def since_arg(s):
@@ -226,6 +280,23 @@ def check_d1_rows(rows):
             raise CheckInputError("d1_rows_partial", f"D1 export: {', '.join(D1_SOURCES)} are not all base tables (a view could hide rows)")
         if seq in seen:
             raise CheckInputError("d1_rows_partial", f"D1 row seq {seq}: twice")
+        if mirror_final_on():
+            cols = ("credit_stage", "credit_expires_at", "mirror_state", "mirror_sha", "landed_sha")
+            if any(k not in r or not _opt_str(r[k]) for k in cols):
+                raise CheckInputError("d1_rows_partial", "missing mirror credit state")
+            stage = r["credit_stage"]
+            valid = (stage is None and r["credit"] not in ("provisional", "revoked")) or (
+                stage == "provisional" and r["state"] == "accepted" and r["credit"] == "provisional"
+                and r["mirror_state"] == "pending" and ms_of(r["credit_expires_at"]) is not None
+                and r["mirror_sha"] is None and r["landed_sha"] is None) or (
+                stage == "revoked" and r["state"] == "rejected" and r["credit"] == "revoked"
+                and r["mirror_state"] == "revoked") or (
+                stage == "final" and r["state"] == "landed" and r["mirror_state"] == "done"
+                and r["credit"] in ("owed", "withheld", "held", "ok", "refused")
+                and bool(re.fullmatch(r"[0-9a-f]{40}", r["mirror_sha"] or ""))
+                and r["mirror_sha"] == r["landed_sha"])
+            if not valid:
+                raise CheckInputError("d1_rows_partial", "inconsistent mirror credit state")
         seen.add(seq)
     return rows
 
@@ -464,26 +535,29 @@ def run_check(d1, awards, since):
         if at is not None and ms_of(at) is None:
             raise CheckInputError("d1_rows_partial", f"D1 row seq {str(r.get('seq'))[:20]}: its credit time is not an ISO UTC time")
     con = sqlite3.connect(":memory:")
-    con.executescript("""
-      CREATE TABLE exp_accept (seq INTEGER PRIMARY KEY, path TEXT NOT NULL, would_credit INTEGER, accepted_at TEXT);
-      CREATE TABLE exp_double (seq INTEGER PRIMARY KEY, credit_at TEXT);
-      CREATE TABLE exp_queue (seq INTEGER PRIMARY KEY, state TEXT, credit TEXT);
-      CREATE TABLE real_credits (award_id TEXT PRIMARY KEY, receipt_seq INTEGER, path TEXT NOT NULL, kind TEXT NOT NULL, link TEXT);
-    """)
-    for r in d1:
-        con.execute("INSERT INTO exp_accept VALUES (?, ?, ?, ?)", (int(r["seq"]), r["path"], r.get("would_credit"), r.get("accepted_at")))
-        if r.get("credit_at") is not None:
-            con.execute("INSERT INTO exp_double VALUES (?, ?)", (int(r["seq"]), r["credit_at"]))
-        # (a receipt with no sub_queue row has no exp_queue row: its status is 'unknown', never pending or clean)
-        if r.get("state") is not None:
-            con.execute("INSERT INTO exp_queue VALUES (?, ?, ?)", (int(r["seq"]), r["state"], r.get("credit")))
-    # (award_id is unique: a duplicate id in the export is an input error, never silently one award)
     try:
-        con.executemany("INSERT INTO real_credits VALUES (?, ?, ?, ?, ?)", awards)
-    except sqlite3.IntegrityError:
-        raise CheckInputError("input_off_shape", "the awards export repeats an award_id") from None
-    con.row_factory = sqlite3.Row
-    return [dict(x) for x in con.execute(CHECK_SQL, {"since_ms": since})]
+        con.executescript("""
+          CREATE TABLE exp_accept (seq INTEGER PRIMARY KEY, path TEXT NOT NULL, would_credit INTEGER, accepted_at TEXT, credit_stage TEXT);
+          CREATE TABLE exp_double (seq INTEGER PRIMARY KEY, credit_at TEXT);
+          CREATE TABLE exp_queue (seq INTEGER PRIMARY KEY, state TEXT, credit TEXT);
+          CREATE TABLE real_credits (award_id TEXT PRIMARY KEY, receipt_seq INTEGER, path TEXT NOT NULL, kind TEXT NOT NULL, link TEXT);
+        """)
+        for r in d1:
+            con.execute("INSERT INTO exp_accept VALUES (?, ?, ?, ?, ?)", (int(r["seq"]), r["path"], r.get("would_credit"), r.get("accepted_at"), r.get("credit_stage")))
+            if r.get("credit_at") is not None:
+                con.execute("INSERT INTO exp_double VALUES (?, ?)", (int(r["seq"]), r["credit_at"]))
+            # (a receipt with no sub_queue row has no exp_queue row: its status is 'unknown', never pending or clean)
+            if r.get("state") is not None:
+                con.execute("INSERT INTO exp_queue VALUES (?, ?, ?)", (int(r["seq"]), r["state"], r.get("credit")))
+        # (award_id is unique: a duplicate id in the export is an input error, never silently one award)
+        try:
+            con.executemany("INSERT INTO real_credits VALUES (?, ?, ?, ?, ?)", awards)
+        except sqlite3.IntegrityError:
+            raise CheckInputError("input_off_shape", "the awards export repeats an award_id") from None
+        con.row_factory = sqlite3.Row
+        return [dict(x) for x in con.execute(MIRROR_CHECK_SQL if mirror_final_on() else CHECK_SQL, {"since_ms": since})]
+    finally:
+        con.close()
 
 
 def main(argv=None):

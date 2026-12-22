@@ -202,3 +202,18 @@ test('merged-source trust: off reads raw GitHub per credit as before; on uses th
   const at=rawReads;assert.equal((await send([{receipt:9,mergeSha:base.mergeSha}])).results[0].body.ok,true);
   assert.equal(rawReads,at);   // a site landing's D1 receipt copy is trusted too
 });
+
+test('Build C: direct and batch verdicts cannot award provisional or revoked receipts, even with switches off', async () => {
+  for (const credit of ['provisional','revoked']) {
+    reset();
+    fixture.receipts[9] = {seq:9,state:credit==='provisional'?'accepted':'rejected',credit,
+      landedSha:null,path:'proofs/A.lean',handle:'bob',content:src,gitBlob:base.sourceBlob};
+    const body = {receipt:9, mergeSha:base.mergeSha};
+    const batch = await send([body]);
+    assert.equal(batch.results[0].body.error, 'credit_'+credit);
+    const one = await single(new Request('https://example.test/api/verdict', {method:'POST',body:JSON.stringify({...body,oidc})}));
+    assert.equal(one.status, 409);
+    assert.equal((await one.json()).error, 'credit_'+credit);
+    assert.equal(fixture.calls.length, 0);
+  }
+});

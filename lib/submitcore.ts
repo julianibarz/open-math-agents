@@ -917,6 +917,7 @@ export type QueueResult = {
 export type CreditState = { seq: number; credit: "ok" | "held" | "withheld" | "owed" | "refused"; due?: string };
 /** A landed receipt as the ledger credits it; landedAt: when the site recorded the landing (ISO). */
 export type CreditReceipt = QueueFile & { state: string; landedSha: string | null; landedAt?: string | null;
+  credit?: "provisional" | "revoked";
   /** its body is in the files' bucket (lib/hfbucket.ts) and could not be read now: content is empty, not the file */
   bodyUnavailable?: true };
 export interface QueueStore {

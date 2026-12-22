@@ -81,6 +81,8 @@ async function result(q: string) {
     <ol>{sub.receipts.filter(x => !r || r.seq === x.seq).map(x => <li key={x.seq}>
       <a href={`/r/${x.seq}`}>Receipt {x.seq}</a> · {x.path} by @{x.handle}
       <p>Received {utc(x.receivedAt)} · {x.state ?? "received"} {x.reason}</p>
+      {x.credit === "provisional" && <p>Provisional credit: pending the mirror landing on main. This credit may be withdrawn.</p>}
+      {x.credit === "revoked" && <p>Pending credit withdrawn. No points were deducted.</p>}
       {x.landed && <a href={`${REPO_URL}/commit/${x.landed}`}>View landing commit</a>}
       {x.state === "queued" && <p>Filed {pendingFor(x.receivedAt, Date.now())} ago. Wait for processing. No verdict time is available.</p>}
     </li>)}</ol>

@@ -39,10 +39,10 @@ test("recent site receipts use case-insensitive owner, sequence and a bounded li
   db.exec(`
     CREATE TABLE sub_submissions(id TEXT, handle TEXT, received_at TEXT);
     CREATE TABLE sub_receipts(seq INTEGER, submission TEXT, path TEXT);
-    CREATE TABLE sub_queue(seq INTEGER, state TEXT);
+    CREATE TABLE sub_queue(seq INTEGER, state TEXT, credit TEXT);
     INSERT INTO sub_submissions VALUES ('a','Alice','2026-12-12'), ('b','Bob','2026-12-12');
     INSERT INTO sub_receipts VALUES (99,'b','proofs/x.lean');
-    INSERT INTO sub_queue VALUES (21,'claimed'), (20,'landed');
+    INSERT INTO sub_queue VALUES (21,'claimed',NULL), (20,'landed','ok'), (19,'accepted','provisional'), (18,'rejected','revoked');
   `);
   for (let n = 1; n <= 21; n++) db.prepare("INSERT INTO sub_receipts VALUES (?, 'a', 'proofs/x.lean')").run(n);
   const store = new D1SubmitStore({
@@ -52,6 +52,7 @@ test("recent site receipts use case-insensitive owner, sequence and a bounded li
   const rows = await store.recentReceipts("alice");
   assert.equal(rows.length, 20);
   assert.deepEqual(rows.slice(0, 2).map(r => [r.seq, r.state]), [[21, "claimed"], [20, "landed"]]);
+  assert.deepEqual(rows.slice(2, 4).map(r => [r.seq, r.credit]), [[19, "provisional"], [18, "revoked"]]);
   assert.deepEqual(await store.recentReceipts("nobody"), []);
   db.close();
 });

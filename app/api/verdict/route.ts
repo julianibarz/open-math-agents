@@ -111,6 +111,11 @@ async function post(req: Request) {
     if (!Number.isSafeInteger(seq) || seq <= 0 || typeof b.mergeSha !== "string" || !/^[0-9a-f]{40}$/.test(b.mergeSha)) return json({ error: "bad_request" }, 400);
     const rec = await store.receiptForCredit(seq);
     if (!rec) return json({ error: "no_such_receipt" }, 404);
+    // Persisted Build C state wins even after the switch is turned off. No award-store call before finalization.
+    if (rec.credit === "provisional" || rec.credit === "revoked") return json({
+      error: `credit_${rec.credit}`, credit: rec.credit,
+      hint: rec.credit === "provisional" ? "credit pending the mirror landing on main" : "pending credit withdrawn; no points deducted",
+    }, 409);
     if (rec.state === "accepted") {
       // (OMA_ACCEPT_CREDIT only: its receipt verified and creditable, mergeSha its env_commit, as owed() gave it; else as
       // any receipt not landed)

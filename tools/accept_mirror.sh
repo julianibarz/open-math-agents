@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Build C's post-landing/expiry hook, not the bulk publisher. Default OFF, including prepare.
+set +x
+set -euo pipefail
+[[ ${OMA_MIRROR_FINAL_CREDIT:-0} == 1 ]] || exit 0
+exec python3 -I "$(dirname "$0")/accept_mirror.py" "$@"

@@ -32,3 +32,13 @@ test("r3 review P2: MAIN_INDEX_MAX_AGE_MS is clamped to 30 min; a smaller one is
   assert.equal(age("600000"), 600_000, "10 min: kept");
   for (const v of [undefined, "", "0", "-5", "abc", "1.5"]) assert.equal(age(v), 30 * 60_000, String(v));
 });
+
+test('Build C switch is OFF unless exactly 1; shadow alone never enables live credit', () => {
+  for (const v of [undefined, '', '0', 'true']) {
+    globalThis.__env = { SUBMISSIONS: {}, OMA_ACCEPT_SHADOW: '1', OMA_MIRROR_FINAL_CREDIT: v };
+    assert.equal(acceptShadowEnv().mirrorFinal, false);
+  }
+  globalThis.__env = { SUBMISSIONS: {}, OMA_ACCEPT_SHADOW: '1', OMA_MIRROR_FINAL_CREDIT: '1' };
+  assert.equal(acceptShadowEnv().mirrorFinal, true);
+  assert.equal(acceptShadowEnv().credit, false);
+});
