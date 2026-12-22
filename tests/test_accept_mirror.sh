@@ -1480,7 +1480,8 @@ PATH="$fx/bin:$PATH" basis_probe widen_deadline_probe || fail "slow widening: de
 [[ $(sed -n '2p' "$fx/combined-allocations") == 'graph 20 '* && $(wc -l < "$fx/combined-allocations") == 2 ]] || fail "slow widening: reserve bypassed deadline"
 rm -rf "$fx/bin"
 
-# The cap's final hour is usable. A later round with a narrower base must retain this wider same-LIVE graph.
+# The history cap's final hour is usable; a successful widening at the back-off cap clears
+# that cap. A later round with a narrower base must retain this wider same-LIVE graph.
 GIT_COMMITTER_DATE="$(date -u -d "@$(( $(date +%s) - 7*86400 + 1800 ))" +%Y-%m-%dT%H:%M:%SZ)" SEED_OLD=1 setup
 edgeenv=$ENV0; advance_main 610; base=$(omain); reclone
 git -C "$fx/ws" fetch -q --depth=1 --filter=tree:0 origin "$edgeenv" 2>/dev/null
@@ -1488,8 +1489,11 @@ edge_probe() {
   LIVE=$base; local now saved_repo saved_since; now=$(date +%s)
   SEQ=(1); PATHS=(proofs/window_edge.lean); SENV=("$edgeenv"); ACC=("$((now-7*86400+1800))")
   BLOB=(1111111111111111111111111111111111111111)
+  BASIS_WIDEN_MAX_AGE=$((BASIS_MAX_DAYS*86400))
+  printf '%s\n' "$BASIS_WIDEN_MAX_AGE" > "$BC/mirror.basis-widen-cap"
   basis_on_live > "$fx/edge-out" || return 1
   [[ ${#HELD[@]} == 0 && $BASIS_FETCHED_SINCE == "$BASIS_FLOOR" ]] || return 1
+  [[ $BASIS_WIDEN_MAX_AGE == 0 && ! -e $BC/mirror.basis-widen-cap ]] || return 1
   saved_repo=$BASIS_REPO; saved_since=$BASIS_FETCHED_SINCE
   # Exercise the base graph request directly as well as the next round's combined plan.
   BASIS_SINCE=$((now-86400)); BASIS_ATTEMPT=""
@@ -1499,7 +1503,7 @@ edge_probe() {
   basis_on_live >> "$fx/edge-out" || return 1
   [[ ${#HELD[@]} == 0 && $BASIS_REPO == "$saved_repo" && $BASIS_FETCHED_SINCE == "$saved_since" ]]
 }
-basis_probe edge_probe || fail "window edge: final hour held or wider graph replaced"
+basis_probe edge_probe || fail "window edge: final hour held, widening cap not cleared or wider graph replaced"
 
 # Two full 60s failures leave only 30s for a healthy 40s env. Only the full failures move
 # to tier 1: the healthy env gets a full attempt next pass in the SAME job, with all rows retained.
@@ -1599,6 +1603,49 @@ attempt_probe() {
 reclone
 basis_probe attempt_probe || fail "attempt tiers: truncated/full failure classification or success clearing"
 
+# Widening uses the same full/truncated distinction, with its own allowance and a
+# job-local age cap. No fetch (budget exhausted) must not reuse an earlier failure.
+widen_attempt_probe() {
+  local fetch_rc limit rc now=1800000000 expected
+  date() { if [[ $* == +%s ]]; then echo 1800000000; else command date "$@"; fi; }
+  timeout() { return "$fetch_rc"; }
+  LIVE=$base; BASIS_SINCE=$((now-4*86400)); expected=$((86400+(4*86400-86400)/2))
+  for limit in budget deadline; do
+    for fetch_rc in 124 137 1; do
+      basis_clear_widen_cap || return 1
+      BASIS_ATTEMPT=""; BASIS_WIDEN_ATTEMPT=0; BASIS_WIDEN_LEFT=$((BASIS_WIDEN_S+5)); deadline=0
+      if [[ $limit == budget ]]; then BASIS_WIDEN_LEFT=30; else deadline=$((now+65+30)); fi
+      rc=0; basis_widen_graph || rc=$?
+      [[ $rc == 2 && $BASIS_CAP == 30 ]] || return 1
+      if (( fetch_rc == 1 )); then
+        [[ $BASIS_WIDEN_MAX_AGE == "$expected" && $(cat "$BC/mirror.basis-widen-cap") == "$expected" ]] || return 1
+      else
+        [[ $BASIS_WIDEN_MAX_AGE == 0 && ! -e $BC/mirror.basis-widen-cap ]] || return 1
+      fi
+    done
+  done
+  deadline=0
+  for fetch_rc in 124 137 1; do
+    basis_clear_widen_cap || return 1
+    BASIS_SINCE=$((now-4*86400)); BASIS_ATTEMPT=""; BASIS_WIDEN_ATTEMPT=0; BASIS_WIDEN_LEFT=$((BASIS_WIDEN_S+5))
+    basis_widen_graph && return 1
+    [[ $BASIS_CAP == "$BASIS_WIDEN_S" && $BASIS_WIDEN_MAX_AGE == "$expected" ]] || return 1
+    # A later, older failure cannot loosen the existing cap.
+    BASIS_SINCE=$((now-6*86400)); BASIS_ATTEMPT=""; BASIS_WIDEN_ATTEMPT=0; BASIS_WIDEN_LEFT=$((BASIS_WIDEN_S+5))
+    basis_widen_graph && return 1
+    [[ $BASIS_WIDEN_MAX_AGE == "$expected" && $(cat "$BC/mirror.basis-widen-cap") == "$expected" ]] || return 1
+    BASIS_SINCE=$((now-2*86400)); BASIS_ATTEMPT=""; BASIS_WIDEN_ATTEMPT=0; BASIS_WIDEN_LEFT=$((BASIS_WIDEN_S+5))
+    basis_widen_graph && return 1
+    [[ $BASIS_WIDEN_MAX_AGE == $((86400+86400/2)) ]] || return 1
+  done
+  basis_clear_widen_cap || return 1
+  BASIS_ATTEMPT=""; BASIS_WIDEN_ATTEMPT=0; BASIS_WIDEN_LEFT=0
+  basis_widen_graph && return 1
+  [[ $BASIS_WIDEN_MAX_AGE == 0 && ! -e $BC/mirror.basis-widen-cap && ! -s $BC/mirror.skip ]]
+}
+basis_probe widen_attempt_probe || fail "widen back-off: truncated/full failure classification, minimum cap or no attempt"
+ACCEPT_MIRROR_WIDEN_S=120 basis_probe widen_attempt_probe || fail "widen back-off: configured allowance"
+
 # Unknown envs cannot enlarge a useful three-day widening to the full cap. A base-graph
 # positive near the cutoff must not request widening at all, even with a known timestamp.
 for window_case in missing_with_known base_found; do
@@ -1628,15 +1675,19 @@ EOF_GIT
   rm -rf "$fx/bin"
 done
 
-# A held four-day row cannot enlarge the base fetch. A timed-out wide candidate must leave
-# the recent aged env provable through that base; missing and malformed envs cannot widen at all.
-for old_case in known missing invalid; do
+# A held four-day row cannot enlarge the base fetch or starve a valid 36-hour env's
+# narrower widening on the next pass. Missing and malformed envs cannot widen at all.
+for old_case in known missing invalid widening; do
   GIT_COMMITTER_DATE="$(date -u -d '4 days ago' +%Y-%m-%dT%H:%M:%SZ)" SEED_OLD=1 setup
   oldenv=$ENV0
-  GIT_COMMITTER_DATE="$(date -u -d '2 hours ago' +%Y-%m-%dT%H:%M:%SZ)" onmain "recent env" "unwatched=recent"
+  good_age='2 hours ago'; [[ $old_case != widening ]] || good_age='36 hours ago'
+  GIT_COMMITTER_DATE="$(date -u -d "$good_age" +%Y-%m-%dT%H:%M:%SZ)" onmain "recent env" "unwatched=recent"
   goodenv=$(omain); advance_main 610; base=$(omain); reclone
   if [[ $old_case == missing ]]; then oldenv=4444444444444444444444444444444444444444
   else git -C "$fx/ws" fetch -q --depth=1 --filter=tree:0 origin "$oldenv" 2>/dev/null; fi
+  if [[ $old_case == widening ]]; then
+    git -C "$fx/ws" fetch -q --depth=1 --filter=blob:none origin "$oldenv" "$goodenv" 2>/dev/null
+  fi
   prereqs='[]'; [[ $old_case != invalid ]] || prereqs='null'
   AGO=$((4*86400)) row 1 proofs/held_old.lean "old" ".env_commit = \"$oldenv\" | .prereqs = $prereqs"
   AGO=1800 row 2 proofs/base_good.lean "good" ".env_commit = \"$goodenv\""
@@ -1655,17 +1706,40 @@ exec "$REALGIT" "\$@"
 EOF_GIT
   chmod +x "$fx/bin/git"
   before=$(date +%s); PATH="$fx/bin:$PATH" run; after=$(date +%s)
+  if [[ $old_case == widening ]]; then
+    [[ $RC == 0 && $(omain) == "$base" && ! -s $MOCK_SITE/mirrored.log && ! -s $fx/bc/mirror.skip ]] || fail "held old: first widening unexpectedly landed/skipped"
+    [[ $(wc -l < "$fx/held-windows") == 2 ]] || fail "held old: first full widening missing"
+    since=$(tail -1 "$fx/held-windows"); widen_cap=$(cat "$fx/bc/mirror.basis-widen-cap")
+    (( before-since >= 4*86400 && widen_cap >= 86400+(before-since-86400)/2 &&
+       widen_cap <= 86400+(after-since-86400)/2 )) || fail "held old: full failure did not halve the excess age"
+    for i in 1 2; do
+      grep -q "receipt $i (.*): basis_unchecked" "$fx/err" || fail "held old: receipt $i not held on first pass"
+    done
+    : > "$fx/held-windows"
+    before=$(date +%s); PATH="$fx/bin:$PATH" run; after=$(date +%s)
+    since=$(tail -1 "$fx/held-windows")
+    (( before-since >= 37*3600 && after-since <= widen_cap )) || fail "held old: narrower widening not selected"
+    [[ $(cat "$fx/bc/mirror.basis-widen-cap") == "$widen_cap" ]] || fail "held old: success below cap cleared it"
+  fi
   [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/base_good.lean ' && ! -s $fx/bc/mirror.skip ]] || fail "held old ($old_case): base graph lost"
   [[ $(jq -c '.seqs' "$MOCK_SITE/mirrored.log") == '[2]' ]] || fail "held old ($old_case): wrong report"
   grep -q 'receipt 1 (proofs/held_old.lean): basis_unchecked' "$fx/err" || fail "held old ($old_case): not retryable"
   since=$(head -1 "$fx/held-windows")
   (( since >= before-86400 && since <= after-86400 )) || fail "held old ($old_case): base was not one day"
-  count=1; [[ $old_case != known ]] || count=2
+  count=1; [[ $old_case != known && $old_case != widening ]] || count=2
   [[ $(wc -l < "$fx/held-windows") == "$count" ]] || fail "held old ($old_case): wrong widening count"
   if [[ $old_case == known ]]; then
     (( before-$(tail -1 "$fx/held-windows") >= 4*86400 )) || fail "held old: wide timeout not exercised"
   elif [[ $old_case == invalid ]]; then
     [[ $(cat "$fx/held-trees") == "$goodenv" ]] || fail "held old: malformed row spent tree budget"
+  elif [[ $old_case == widening ]]; then
+    # Only the old row remains pending: no request fits, so clear the cap and retry it.
+    : > "$fx/held-windows"; PATH="$fx/bin:$PATH" run
+    [[ $RC == 0 && ! -s $fx/bc/mirror.skip && $(jq -s 'length' "$fx/rows") == 2 &&
+       $(jq -c '.seqs' "$MOCK_SITE/mirrored.log") == '[2]' ]] || fail "held old: old row removed/skipped or reported"
+    [[ $(wc -l < "$fx/held-windows") == 2 ]] &&
+      (( $(date +%s)-$(tail -1 "$fx/held-windows") >= 4*86400 )) || fail "held old: capped row never retried"
+    grep -q 'receipt 1 (proofs/held_old.lean): basis_unchecked' "$fx/err" || fail "held old: retry lost hold"
   fi
   rm -rf "$fx/bin"
 done
@@ -1679,17 +1753,25 @@ invalid_window_probe() {
 }
 basis_probe invalid_window_probe || fail "invalid-only batch: initialized a window or consumed budget"
 
-# Summary deduplicates rows across rounds/retries and excludes unknown dates from age metrics.
+# Summary deduplicates holds, excludes unknown/future dates and the exact 24-hour boundary
+# from its count, then clears every hold after a successful basis check (including zero holds).
 summary_probe() {
   local now=1800000000
   date() { if [[ $* == +%s ]]; then echo 1800000000; else command date "$@"; fi; }
-  SEQ=(1 2 3 4); BLOB=(a b c d); ACC=("$((now-49*3600))" "$((now-25*3600))" '' "$((now+3600))")
-  basis_hold 0; basis_hold 0; basis_hold 1; basis_hold 2; basis_hold 3
+  SEQ=(1 2 3 4 5); BLOB=(a b c d e); ACC=("$((now-49*3600))" "$((now-25*3600))" '' "$((now+3600))" "$((now-86400))")
+  basis_hold 0; basis_hold 0; basis_hold 1; basis_hold 2; basis_hold 3; basis_hold 4
   log() { printf '%s\n' "$*" > "$fx/summary"; }
   basis_summary
-  [[ $(cat "$fx/summary") == 'held_over_24h=2 oldest_held_h=49' ]]
+  [[ $(cat "$fx/summary") == 'held_over_24h=2 oldest_held_h=49' ]] || return 1
+  LIVE=$base
+  PATHS=(proofs/summary1.lean proofs/summary2.lean proofs/summary3.lean proofs/summary4.lean proofs/summary5.lean)
+  SENV=("$LIVE" "$LIVE" "$LIVE" "$LIVE" "$LIVE")
+  basis_on_live > "$fx/summary-out" || return 1
+  [[ ${#HELD[@]} == 0 && ${#BASIS_HELD_AT[@]} == 0 ]] || return 1
+  basis_summary
+  [[ $(cat "$fx/summary") == 'held_over_24h=0 oldest_held_h=0' ]]
 }
-basis_probe summary_probe || fail "hold summary: count/age/deduplication"
+basis_probe summary_probe || fail "hold summary: count/age/boundary/deduplication/success clearing/zero holds"
 
 # A small number of distinct envs must mean a small number of Git calls, even across 2,000 rows and a LIVE retry.
 SEED_OLD=1 setup; advance_main 6; base=$(omain)

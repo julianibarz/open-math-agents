@@ -14,6 +14,10 @@ catalogue gate is unchanged. Definitively skipped rows return to the normal queu
 `mirror_requeue`; inconclusive holds stay pending for later passes until resolved and never expire into skips.
 The append-only receipt chain stays unchanged. Both switches remain off by default.
 
+## Known issues
+
+none known at this commit
+
 ## Go-live preconditions
 
 Keep the receipt/row sequence check (`rcs == rseq`, enforced by this script) and the `flagged_on LIVE` gate in the
@@ -240,9 +244,20 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   shallow boundaries or timestamp doubts, including minor clock skew bridged by widening.
   Widening uses a separate candidate repo: failure/timeout discards the candidate and its locks, retaining the
   working base graph. A wider graph already fetched for the same LIVE is reused for narrower requests. Each round
-  recomputes the base cutoff; a failed widening never sticks for later rounds or passes. Ancestry checks accept
+  recomputes the base cutoff; a failed widening never replaces the working graph. Ancestry checks accept
   only positive proofs. A negative, missing commit, shallow boundary, skewed clock
   or Git error stays inconclusive even when the graph appears complete. No isolated env commit is copied into it.
+
+  A failed full widening backs off within the job, using `$BC/mirror.basis-widen-cap` as a temporary maximum
+  requested age. For the failed window's age `A = now - BASIS_SINCE`, set it to `1 day + (A - 1 day) / 2`,
+  keeping any smaller existing cap. A timeout (exit 124 or 137) counts only if its time cap was at least the
+  configured `ACCEPT_MIRROR_WIDEN_S`; non-timeout fetch failures count even on a shorter cap. Budget/deadline-
+  truncated timeouts and attempts that never start do not tighten it. Later passes select the oldest unproved,
+  in-cap env whose requested age (including the one-hour margin, clamped at the history limit) fits this cap.
+  If none fits, clear the cap and retry the full request. Also clear it when a successful widening proves an
+  env whose requested age is at or beyond the cap. This lets smaller windows progress without making older
+  rows ineligible: they remain retryable holds, never skip-listed by back-off. The cap is job-local only,
+  carried across passes under `$BC` and never restored or saved across jobs.
 
   Env trees already present in the workspace are reused with lazy fetch disabled; otherwise fetch only that env:
   `git -c fetch.negotiationAlgorithm=noop fetch --depth=1 --filter=blob:none --no-write-fetch-head origin <env>`.
