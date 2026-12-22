@@ -40,7 +40,7 @@ class FinalizationTests(unittest.TestCase):
         return subprocess.check_output(["git", "--no-lazy-fetch", "-C", str(self.repo), *args],
                                        input=data, stderr=subprocess.DEVNULL).decode().strip()
 
-    def make_site(self, entries, previous=None, parent=None, broken=()):
+    def make_site(self, entries, previous=None, parent=None, broken=(), confirmed=True):
         files, receipts, lanes = [], [], []
         for seq, name, claim in entries:
             blob = self.git("hash-object", "-w", "--stdin", data=f"example {seq}\n".encode())
@@ -57,6 +57,8 @@ class FinalizationTests(unittest.TestCase):
         for lane in lanes:
             lane[3] = landed
         journal = self.make_journal(dict(version=2, base=parent or self.base, tip=landed, lanes=lanes), previous)
+        if confirmed:
+            final.record_push(self.repo, landed)  # Fixture's successful push result.
         return landed, journal
 
     def make_journal(self, body, previous=None):
@@ -87,7 +89,46 @@ class FinalizationTests(unittest.TestCase):
         self.assertEqual([(r["seq"], r["claim"], r["commit"]) for r in rows],
                          [(1, "c1", self.landing), (2, "c2", self.landing)])
         self.assertTrue(all(len(r["sha256"]) == 64 and r["entryHash"] == "a" * 64 for r in rows))
+        self.assertTrue(all(r["push_confirmed_main"] == self.landing for r in rows))
         self.assertTrue(all(call[2]["main_ref"] == final.MAIN_REF for call in self.calls))
+
+    def test_unconfirmed_landing_never_infers_confirmation_from_ancestry(self):
+        confirmed = self.landing
+        self.landing, self.journal = self.make_site([(3, "C", "c3")], parent=confirmed,
+                                                  previous=self.journal, confirmed=False)
+        self.git("update-ref", final.MAIN_REF, self.landing)
+        self.assertEqual(self.run_reconcile(), {"finalized": 2, "pending": 1, "held": True})
+        # Observing a descendant does not prove that the unconfirmed L was main.
+        unconfirmed = self.landing
+        self.landing = self.git("commit-tree", unconfirmed + "^{tree}", "-p", unconfirmed, "-m", "later")
+        self.git("update-ref", final.MAIN_REF, self.landing)
+        final.record_push(self.repo, self.landing)
+        self.assertEqual(self.run_reconcile(), {"finalized": 0, "pending": 1, "held": True})
+        final.record_push(self.repo, unconfirmed)  # A recovered exact push acknowledgement.
+        self.assertEqual(self.run_reconcile(), {"finalized": 1, "pending": 0, "held": False})
+        self.assertEqual(self.calls[-1][0][0]["push_confirmed_main"], unconfirmed)
+
+    def test_push_confirmation_is_durable_before_credit_is_enabled(self):
+        with patch.dict(os.environ, {"OMA_MIRROR_FINAL_CREDIT": "0"}):
+            landed, journal = self.make_site([(3, "C", "c3")])
+        db = final.database(self.repo / ".git/publisher-finalization.sqlite3")
+        try:
+            row = final.site_receipts(self.repo, journal, db=db)[0][1]
+            self.assertEqual(row["push_confirmed_main"], landed)
+            final.queue_journal(db, self.repo, journal, time.monotonic() + 5)
+            payload = json.loads(db.execute("SELECT payload FROM pending").fetchone()[0])
+            self.assertEqual(payload["push_confirmed_main"], landed)
+        finally:
+            db.close()
+
+    def test_push_confirmation_switch_off_does_no_io(self):
+        for value in (None, "0"):
+            with patch.dict(os.environ):
+                os.environ.pop("OMA_PUBLISHER_MIRROR", None)
+                if value is not None:
+                    os.environ["OMA_PUBLISHER_MIRROR"] = value
+                with patch.object(final, "database", side_effect=AssertionError("I/O")):
+                    final.record_push("/missing", self.landing)
 
     def test_successful_rows_are_not_replayed_after_restart(self):
         self.run_reconcile()
@@ -240,6 +281,34 @@ class FinalizationTests(unittest.TestCase):
         self.assertEqual(calls[1], calls[2])
         self.assertEqual(len({body['syncId'] for body in calls}), 1)
         self.assertEqual({row[0][0]['seq'] for row in self.calls}, {1, 2})
+
+    def test_rejected_first_chunk_replans_fresh_observation_and_identity_after_restart(self):
+        now = int(time.time())
+        old_observation = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))
+        state = dict(commit=self.base, pending=None, seq=1, syncId='previous', observedAt=old_observation)
+        calls = []
+
+        def send(body):
+            if body['action'] == 'main_state':
+                return dict(ok=True, state=dict(state))
+            calls.append(dict(body))
+            if body['observedAt'] <= state['observedAt'] and body['commit'] != state['commit']:
+                return dict(ok=True, result='base_mismatch')
+            state.update(commit=body['commit'], syncId=body['syncId'], seq=body['seq'],
+                         observedAt=body['observedAt'])
+            return dict(ok=True, result='ok')
+
+        with patch.object(final.time, 'time', return_value=now):
+            self.assertEqual(self.run_reconcile(sync=None, send=send),
+                             {'finalized': 0, 'pending': 2, 'held': True})
+        # A new call opens the persisted SQLite delta just as a process restart does.
+        with patch.object(final.time, 'time', return_value=now + 60):
+            self.assertEqual(self.run_reconcile(sync=None, send=send),
+                             {'finalized': 2, 'pending': 0, 'held': False})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]['base'], calls[1]['base'])
+        self.assertNotEqual(calls[0]['syncId'], calls[1]['syncId'])
+        self.assertGreater(calls[1]['observedAt'], calls[0]['observedAt'])
 
     def test_lost_chunk_ack_uses_server_sequence_including_completed_sync(self):
         for seq in (1, 2):

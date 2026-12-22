@@ -1,38 +1,31 @@
-# Build F round 3
+Build F round 4 addresses all four distinct P1s from the Codex and Neon round-three reviews, including the Build C round-seven contract. Branch remains `claude/tenx-publisher-mirror`; HEAD remains `232e6b61dc5`.
 
-Implemented all seven distinct P1 findings across CODEX-REVIEW.md and NEON-REVIEW.md. Branch: `claude/tenx-publisher-mirror`; HEAD remains `6ac2e0b38007b00fec7506e09d4b301d60ccbfb6`. No network, installations, worktree commits, or external pushes. Tests used disposable local Git fixtures.
+Files changed:
 
-Changed files:
+- `tools/writer_finalize.py`: a rejected, unstarted index delta is replanned from complete server state with a fresh observation and sync ID. Accepted partial syncs retain their identity. Durable SQLite confirmation records supply `push_confirmed_main == L` to each receipt passed to `finalize_landed`; missing confirmation holds only that receipt.
+- `tools/writer_handoff.py`: bounded compaction now triggers at 10,000 object-storage files, including loose-only repositories. Inventory permits bounded recovery up to twice the file cap; admission still enforces the original cap afterward. Verified, durable packs precede `prune-packed`, preserving pending and unreferenced objects.
+- `tools/writer_publish.py`: held PR/batch rows return independently so ready siblings can proceed. Successful push results and exact remote observations persist confirmation before store settlement; planned/cached tips cannot create confirmation.
+- `tests/test_writer_finalize.py`, `tests/test_writer_handoff.py`, `tests/test_writer_mirror_r2.py`: regressions cover rejection/restart, loose-object capacity and interrupted compaction, held-row isolation, durable push evidence, and missing-confirmation isolation.
+- `NOTES.md`: this summary. The pre-existing `NOTES-INBOX.md` edit was preserved.
 
-- `tools/writer_publish.py`: live eligibility checks now release closed, retargeted, draft, moved, or explicitly missing PR/batch offers even when the index omits them. Shared GraphQL handling accepts structured NOT_FOUND responses and preserves RATE_LIMITED backoff. Periodic spool retirement uses a complete pending-digest query, never a frontier subset.
-- `tools/writer_mirror.py`: main-tip lag no longer invalidates a fresh head hint; live main/head checks and publication leases remain required. One owned-checkout lock scanner covers Git root, ref, reflog, and object metadata locks. Startup cleanup and between-turn restart detection share it; advisory lock inodes remain intact.
-- `tools/writer_handoff.py`: completed spool packs and hydration markers retire automatically after the existing one-hour grace, with bounded deletions per pass. Repository packs compact before the pack-count ceiling, preserving all objects, including pending/unreferenced objects; the replacement is verified and fsynced before old packs and derived indexes retire. Handoff locks are nonblocking. Git auto-maintenance is disabled in mirror/handoff commands so it cannot race this maintenance. Partial-clone batches hand over checked blobs when history is incomplete, leaving complete history to the existing single bounded publisher fetch; no lane fetch paths changed.
-- `tools/writer_finalize.py`: SQLite saves the exact bounded index delta before sending. Restart and lost-ack retries retain the sync ID/chunks and resume from the server sequence. An older target finishes before a newer target is indexed; foreign pending syncs are never reset. Receipt finalization remains independent and idempotent.
-- `tests/test_writer_mirror.py`, `tests/test_writer_mirror_r2.py`, `tests/test_writer_handoff.py`, `tests/test_writer_finalize.py`: added failure/restart, live-state, partial-clone, capacity/compaction, retirement, and sync-resume coverage; updated superseded assertions and the Build C mock acknowledgement.
-- `NOTES.md`: this summary.
+Switches and defaults: `OMA_PUBLISHER_MIRROR` and `OMA_MIRROR_FINAL_CREDIT` remain OFF unless exactly `1`. Finalization also requires sole-publisher ownership/context. Confirmation capture runs in mirror mode even while final credit is disabled. No new switch or enabled default.
 
-Switches and defaults:
-
-- `OMA_PUBLISHER_MIRROR` remains OFF unless exactly `1`; all new publisher/handoff behavior is behind this gate.
-- `OMA_MIRROR_FINAL_CREDIT` remains OFF unless exactly `1`; finalization also requires mirror mode and active sole-publisher ownership.
-- No new switch and no switch enabled. Legacy branch bodies and lane fetch files are unchanged. The existing switch-off request-byte check and legacy offline regressions pass.
-
-Offline checks:
+Offline validation: **306 passed, 74 skipped; five HTTP fixtures excluded.**
 
 | Check | Result |
 | --- | --- |
-| `python3 -I tests/test_writer_mirror.py` | 18 passed |
-| `python3 -I tests/test_writer_mirror_r2.py` | 44 passed |
-| `python3 -I tests/test_writer_handoff.py` | 22 passed |
-| `python3 -I tests/test_writer_finalize.py` | 24 passed |
-| `python3 -I tests/run_publisher_offline.py` | 243 run: 169 passed, 74 skipped; 5 HTTP fixtures excluded |
+| `python3 -B -I tests/test_writer_finalize.py` | 28 passed, including current sibling Build C interoperability |
+| `python3 -B -I tests/test_writer_handoff.py` | 25 passed |
+| `python3 -B -I tests/test_writer_mirror_r2.py` | 47 passed |
+| `python3 -B -I tests/test_writer_mirror.py` | 18 passed |
+| `python3 -B -I tests/run_publisher_offline.py` | 169 passed, 74 skipped; five HTTP fixtures excluded |
 | `node --experimental-strip-types --no-warnings --test tests/mainindex.test.mjs` | 19 passed |
-| Python AST parsing | All 8 changed Python files passed |
-| `bash -n tools/merger_loop.sh tools/batch_lib.sh tools/site_batch.sh` | Passed |
-| `git diff --check`; comparison of lane fetch/support files against HEAD | Passed; those files unchanged |
+| Switch-off comparison against `dc3e425` | Six PR/batch/site admission JSON comparisons byte-identical, with switch unset and `0` |
+| Changed publication paths with mirror branches disabled | AST unchanged from HEAD |
+| Six changed Python files parsed; `bash -n tools/merger_loop.sh tools/batch_lib.sh tools/site_batch.sh`; `git diff --check` | Passed |
 
-Not run: PostgreSQL/service integration, live GitHub/R2/D1 and HTTP-server fixtures (offline restriction); full lane shell harness (`psql`, `flock`, PyYAML unavailable); npm/TypeScript build (`node_modules` absent, installs prohibited).
+Not run: live GitHub/R2/D1 or HTTP-server integration; PostgreSQL-dependent tests; full lane shell harness (`psql`, `flock`, PyYAML unavailable); npm/TypeScript build (`node_modules` absent and installs prohibited).
 
-Open questions/limits: production-scale compaction cost and live service interoperability remain unmeasured. Compaction needs temporary disk space and retains the existing byte/object bounds; it does not prune history or pending objects. Deployment still needs durable finalization state and the matching Build C interface. Existing P2 findings remain outside this round, including cold mirror dependence, historical finalization backlog/conflicts, and the index metadata blob budget. A foreign pending sync still belongs to its producer/recovery process.
+Open questions/limits: production-scale compaction time and temporary disk requirements remain unmeasured. Preserve `.git/publisher-finalization.sqlite3`: pre-upgrade receipts or lost confirmation records cannot be reconstructed from ancestry after main advances beyond L. Those receipts remain independently pending until exact confirmation evidence is available. P2 findings remain outside this round.
 
-No PR opened. An eventual `[infra]` PR requires maintainer/manual merge.
+No network, installations, worktree commit, external push, or PR creation. Tests used disposable local Git fixtures. An eventual `[infra]` PR requires maintainer/manual merge.

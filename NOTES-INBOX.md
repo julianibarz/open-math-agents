@@ -84,3 +84,6 @@ Build C no longer wires finalization into site_batch.sh or workflows. F must:
 - on restart, reconcile from its own journal (pushed-but-not-finalized receipts) — this is the recovery producer;
 - isolate per receipt: one failed/conflicting receipt must not block others;
 - C refuses OMA_MIRROR_FINAL_CREDIT=1 unless F (OMA_PUBLISHER_MIRROR=1) is the sole writer to main, so F should expose that fact (e.g. a sole-writer marker C can check).
+
+## 4. C round 7 contract change (18:00Z)
+finalize_landed now requires a journaled `push_confirmed_main == L` (remote main pointed at L right after the publisher's push, from the push result/ls-remote) and that L is still an ancestor of the current tip. No history walk. F's journal must write push_confirmed_main per landing; without it receipts retry. See build/mirror-final-credit-r2/NOTES.md.

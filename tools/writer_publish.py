@@ -2706,10 +2706,15 @@ def _publish_chain(repo, plan, root, transport, gap, kill, clock, gate=None):
             if rejected:
                 return release_rejected(repo, plan)
             if pushed:
+                writer_finalize.record_push(repo, after[MAIN])
                 writer_mirror.Mirror(repo).remember(after)
         # A completed atomic push updated exactly these refs. Otherwise observe them (the push may have landed).
         observed = dict(after) if pushed else remote_tips(repo)
         if writer_mirror.enabled():
+            if not pushed and observed[MAIN] == after[MAIN] and observed[JOURNAL] == after[JOURNAL]:
+                # Persist the remote push evidence before store confirmation can
+                # retire the attempt. Site rows share this final main commit.
+                writer_finalize.record_push(repo, observed[MAIN])
             clock.observed_tips, clock.observed_at = dict(observed), time.time()
         confirmed = reconcile(repo, plan, observed, True)
         if writer_mirror.enabled() and confirmed:
@@ -3223,6 +3228,7 @@ class SolePublisher:
             return
         if not all(writer_mirror.present(self.repo, [oid]) for oid in tips.values() if oid):
             return
+        writer_finalize.record_push(self.repo, tips[MAIN])
         self.mirror.remember(tips)
         previous = os.environ.get('OMA_MAIN_WRITER')
         os.environ['OMA_MAIN_WRITER'] = 'sole-publisher'
@@ -3238,9 +3244,9 @@ class SolePublisher:
 
     def settled(self, plan, observed=None, *, finalize=True, observed_at=None):
         self.inflight = None
-        if self.mirror is not None and finalize:
-            tips = observed or {MAIN: plan['main_after'], JOURNAL: plan['journal_after'], OWNER: plan['owner_after']}
-            self.finalize_confirmed(tips, observed_at=observed_at)
+        if self.mirror is not None and finalize and observed is not None:
+            # Planned/cached tips are insufficient evidence for Build C's journal.
+            self.finalize_confirmed(observed, observed_at=observed_at)
         # Record the publications first (as verdict_one.sh does before a review is done): a proof opened after this
         # landing is then not "filed early" when GitHub reports the prerequisite's merge late.
         try:
@@ -4788,6 +4794,13 @@ class SolePublisher:
             # Applies to site-only turns too. Re-read the index after a long
             # build, and fail closed before dropping rows or staging anything.
             self.mirror.check_fresh()
+            held_rows = [row for row in merged if row.get('lane', 'pr') != 'site'
+                         and int(row['pr'] if row.get('lane', 'pr') == 'pr' else row['ref_key']) in held]
+            if held_rows:
+                self.return_rows([row for row in held_rows if row.get('lane', 'pr') == 'pr'], 'held')
+                self.return_lanes([row for row in held_rows if row.get('lane') == 'batch'], 'held')
+                dropped.extend(held_rows)
+                merged = [row for row in merged if row not in held_rows]
             self.head_index = None
             try:
                 self.head_index = writer_mirror.HeadIndex.load()

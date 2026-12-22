@@ -212,6 +212,32 @@ class MirrorR2Test(unittest.TestCase):
             self.assertEqual(publisher.guard(MAIN, members, set()), members[1:])
         self.assertEqual(publisher.fetch_not_before, 0)
 
+    def test_held_pr_or_batch_returns_without_blocking_ready_siblings(self):
+        for lane in ('pr', 'batch'):
+            with self.subTest(lane=lane):
+                publisher = self.publisher()
+                held_row = dict(self.row(), lane=lane, ref_key='7')
+                ready = dict(self.row(), id=2, pr=8, head=OTHER)
+                batch = dict(ready, id=3, lane='batch', ref_key='8')
+                site = dict(id=4, lane='site', landing=dict(checker='stock'))
+                siblings = [ready, batch, site]
+                publisher.return_rows, publisher.return_lanes = Mock(), Mock()
+                publisher.ordinary_order_clear = Mock(return_value=True)
+                publisher.read = Mock(side_effect=self.response)
+                with patch.object(mirror.HeadIndex, 'load', return_value=publisher.head_index), \
+                        patch.object(publisher.mirror, 'check_fresh'), \
+                        patch.object(mirror, 'advertised_heads', return_value={8: OTHER}), \
+                        patch.object(writer, 'return_lane'), patch.object(writer, 'path_reserve_on', return_value=False):
+                    dropped = []
+                    self.assertFalse(publisher.final_check(MAIN, [held_row] + siblings, {7}, dropped))
+                    self.assertEqual(dropped, [held_row])
+                    # The next build/push check succeeds with PR, batch and site peers.
+                    self.assertTrue(publisher.final_check(MAIN, siblings, {7}, []))
+                returned = publisher.return_rows if lane == 'pr' else publisher.return_lanes
+                returned.assert_any_call([held_row], 'held')
+                for call in publisher.read.call_args_list:
+                    self.assertEqual(call.args[0], [writer.Revision(8, OTHER)])
+
     def test_graphql_rate_limited_exit_one_preserves_rate_backoff(self):
         publisher = self.publisher()
         publisher.read = None
@@ -614,6 +640,38 @@ class MirrorR2Test(unittest.TestCase):
         return dict(main_before=OTHER, main_after=MAIN, journal_before=OTHER, journal_after=JOURNAL,
                     owner_before=OTHER, owner_after=OWNER, members=[dict(lane='site', id=3)])
 
+    def test_push_result_and_exact_ls_remote_are_journaled_before_store_confirmation(self):
+        plan = self.plan()
+        after = {writer.MAIN: MAIN, writer.JOURNAL: JOURNAL, writer.OWNER: OWNER}
+        for outcome in ('success', 'lost-ack', 'descendant'):
+            with self.subTest(outcome=outcome):
+                db = writer.writer_finalize.database(self.repo / '.git/publisher-finalization.sqlite3')
+                with db:
+                    db.execute('DELETE FROM push_confirmations')
+                db.close()
+                observed = dict(after, **{writer.MAIN: OTHER}) if outcome == 'descendant' else after
+                transport = Mock(side_effect=None if outcome == 'success' else
+                                 subprocess.TimeoutExpired(['git', 'push'], 10))
+
+                def confirm(*args):
+                    db = writer.writer_finalize.database(self.repo / '.git/publisher-finalization.sqlite3')
+                    try:
+                        evidence = db.execute('SELECT push_confirmed_main FROM push_confirmations').fetchall()
+                    finally:
+                        db.close()
+                    self.assertEqual(evidence, [] if outcome == 'descendant' else [(MAIN,)])
+                    raise RuntimeError('store confirmation reply lost')
+
+                with patch.dict(os.environ, {'OMA_MIRROR_FINAL_CREDIT': '0'}), \
+                        patch.object(writer, 'git', return_value='enabled'), \
+                        patch.object(writer, 'store_members', return_value='t'), \
+                        patch.object(writer, 'current_plan', return_value=plan), \
+                        patch.object(mirror.Mirror, 'remember'), \
+                        patch.object(writer, 'remote_tips', return_value=observed), \
+                        patch.object(writer, 'reconcile', side_effect=confirm):
+                    with self.assertRaisesRegex(RuntimeError, 'reply lost'):
+                        writer._publish_chain(self.repo, plan, self.root, transport, 300, 150, Mock())
+
     def test_settled_finalizes_at_live_u_and_restores_sole_writer_context(self):
         publisher = self.publisher()
         publisher.owner, publisher.hand_off_credit = OWNER, Mock()
@@ -636,6 +694,15 @@ class MirrorR2Test(unittest.TestCase):
         adapter.assert_called_once()
         remembered.assert_called_once_with(observed)
         self.assertIsNone(publisher.inflight)
+
+    def test_settled_without_remote_observation_cannot_confirm_planned_tip(self):
+        publisher = self.publisher()
+        publisher.hand_off_credit = Mock()
+        with patch.object(writer, 'record_publications', return_value=True), \
+                patch.object(writer, 'restore_completed'), \
+                patch.object(publisher, 'finalize_confirmed') as finalize:
+            publisher.settled(self.plan())
+        finalize.assert_not_called()
 
     def test_finalization_requires_both_switches_owner_and_sole_publisher_control(self):
         for condition in ('mirror-off', 'credit-off', 'control-off', 'wrong-owner', 'no-journal'):
@@ -680,9 +747,11 @@ class MirrorR2Test(unittest.TestCase):
                 patch.object(writer, 'reconcile', return_value=True), \
                 patch.object(publisher, 'finalize_confirmed') as finalize, \
                 patch.object(writer, 'record_publications', return_value=True), \
-                patch.object(writer, 'restore_completed'):
+                patch.object(writer, 'restore_completed'), \
+                patch.object(writer.writer_finalize, 'record_push') as record:
             publisher._recover(self.plan())
         finalize.assert_not_called()
+        record.assert_not_called()
         probe.assert_not_called()
         self.assertIsNone(publisher.inflight)
 

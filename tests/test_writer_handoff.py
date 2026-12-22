@@ -256,6 +256,41 @@ class HandoffTest(unittest.TestCase):
         self.assertFalse(first_marker.exists())
         self.assertTrue((self.consumer / '.git' / ('oma-pack-' + second)).exists())
 
+    def test_loose_only_repository_compacts_before_cap_and_after_bounded_overshoot(self):
+        objects = self.consumer / '.git/objects'
+        blobs = []
+        with patch.object(handoff, 'MAX_REPO_FILES', 20):
+            for count in (10, 24):
+                for n in range(count):
+                    data = f'unreferenced object {len(blobs)}'
+                    blobs.append((self.git(self.consumer, 'hash-object', '-w', '--stdin', data=data.encode()), data))
+                before = handoff._inventory(objects, recursive=True)[1]
+                self.assertGreaterEqual(before, count)
+                handoff.check_repo_capacity(self.consumer)
+                self.assertEqual(handoff._inventory(objects, recursive=True)[1:], (2, 1))
+        for oid, data in blobs:
+            self.assertEqual(self.git(self.consumer, 'cat-file', 'blob', oid), data)
+            self.assertFalse((objects / oid[:2] / oid[2:]).exists())
+
+    def test_interrupted_compaction_preserves_loose_objects_until_pack_is_durable(self):
+        blob = self.git(self.consumer, 'hash-object', '-w', '--stdin', data=b'pending loose object')
+        path = self.consumer / '.git/objects' / blob[:2] / blob[2:]
+        with patch.object(handoff.os, 'replace', side_effect=OSError('interrupted install')):
+            with self.assertRaises(OSError):
+                handoff.compact_packs(self.consumer)
+        self.assertTrue(path.exists())
+        handoff.compact_packs(self.consumer)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.git(self.consumer, 'cat-file', 'blob', blob), 'pending loose object')
+
+    def test_disabled_compaction_does_not_touch_loose_objects(self):
+        blob = self.git(self.consumer, 'hash-object', '-w', '--stdin', data=b'loose')
+        with patch.dict(os.environ, {'OMA_PUBLISHER_MIRROR': '0'}), \
+                patch.object(handoff, '_stream', side_effect=AssertionError('maintenance')):
+            handoff.compact_packs(self.consumer)
+            handoff.check_repo_capacity(self.consumer)
+        self.assertTrue((self.consumer / '.git/objects' / blob[:2] / blob[2:]).exists())
+
     def test_multicommit_partial_clone_handoff_requires_only_checked_blobs(self):
         tree = self.git(self.producer, 'mktree', data=b'')
         base = self.git(self.producer, 'commit-tree', tree, '-m', 'base')

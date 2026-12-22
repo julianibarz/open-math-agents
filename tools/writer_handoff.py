@@ -141,8 +141,12 @@ def _clean_orphans(directory):
 
 def check_repo_capacity(repo, extra_bytes=0, extra_files=0, extra_packs=0):
     """No deletion of reachable, pending, or recovery objects on capacity pressure."""
-    total, count, packs = _inventory(Path(repo) / '.git' / 'objects', recursive=True)
-    if enabled() and packs > 1 and packs + extra_packs >= min(128, MAX_REPO_PACKS):
+    # Leave bounded room to recover a checkout that crossed the file cap before
+    # maintenance ran. Admission still enforces the original cap after packing.
+    total, count, packs = _inventory(Path(repo) / '.git' / 'objects', recursive=True,
+                                   file_limit=MAX_REPO_FILES * (2 if enabled() else 1))
+    if enabled() and ((packs > 1 and packs + extra_packs >= min(128, MAX_REPO_PACKS))
+                      or count + extra_files >= min(10000, MAX_REPO_FILES // 2)):
         compact_packs(repo)
         total, count, packs = _inventory(Path(repo) / '.git' / 'objects', recursive=True)
     if (total + extra_bytes > MAX_REPO_BYTES or count + extra_files > MAX_REPO_FILES
@@ -158,6 +162,8 @@ def compact_packs(repo):
     Install and verify the replacement before deleting any of the old packs.
     A crash at any boundary is safe to retry under checkout ownership.
     """
+    if not enabled():
+        return
     gitdir = Path(repo) / '.git'
     packdir = gitdir / 'objects/pack'
     _clean_orphans(gitdir)
@@ -207,6 +213,9 @@ def compact_packs(repo):
             os.fsync(directory_fd)
         finally:
             os.close(directory_fd)
+        # The durable replacement includes unreferenced objects too. Remove
+        # only loose copies now present in a pack, never reachability-prune.
+        _stream(repo, ['prune-packed'], lambda chunk: None)
         # Markers whose source pack existed are now covered by the replacement.
         # An interrupted marker rewrite merely causes an idempotent re-import.
         covered = {path.stem.removeprefix('pack-') for path in old}

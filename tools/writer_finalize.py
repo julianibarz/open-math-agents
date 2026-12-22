@@ -65,7 +65,7 @@ def object_bytes(repo, kind, oid, limit=MAX_OBJECT):
     return data
 
 
-def site_receipts(repo, journal):
+def site_receipts(repo, journal, *, db=None):
     """One pending item per site lane row, including malformed rows held locally.
 
     The journal's claim:seq binds each Receipt trailer to its own claim, even
@@ -116,6 +116,8 @@ def site_receipts(repo, journal):
             sha256 = hashlib.sha256(object_bytes(repo, "blob", blob)).hexdigest()
             row = dict(seq=seq, path=path, blob=blob, commit=commit, sha256=sha256,
                        handle=handle, entryHash=entry, claim=claim)
+            if db is not None:
+                add_confirmation(db, row)
         except Exception:
             # Keep this one receipt held while the other entries can progress.
             pass
@@ -133,8 +135,34 @@ def database(path):
         CREATE TABLE IF NOT EXISTS scans(id INTEGER PRIMARY KEY, next TEXT NOT NULL, stop TEXT);
         CREATE TABLE IF NOT EXISTS pending(key TEXT PRIMARY KEY, payload TEXT NOT NULL,
                                            tried REAL NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS push_confirmations(push_confirmed_main TEXT PRIMARY KEY);
     """)
     return db
+
+
+def record_push(repo, main):
+    """Journal an exact main tip from a successful push or live ls-remote.
+
+    Capture even while credit is off. Cached refs, planned tips and ancestry
+    alone are never evidence; callers must supply a remote confirmation.
+    """
+    if os.environ.get("OMA_PUBLISHER_MIRROR") != "1":
+        return
+    if not OID.fullmatch(str(main)):
+        raise Hold("invalid main push confirmation")
+    db = database(Path(repo) / ".git/publisher-finalization.sqlite3")
+    try:
+        with db:
+            db.execute("INSERT OR IGNORE INTO push_confirmations VALUES(?)", (main,))
+    finally:
+        db.close()
+
+
+def add_confirmation(db, row):
+    confirmed = db.execute("SELECT push_confirmed_main FROM push_confirmations WHERE push_confirmed_main=?",
+                           (row.get("commit"),)).fetchone()
+    if confirmed:
+        row["push_confirmed_main"] = confirmed[0]
 
 
 def queue_journal(db, repo, journal, deadline):
@@ -157,7 +185,7 @@ def queue_journal(db, repo, journal, deadline):
                 parents = git(repo, "show", "-s", "--format=%P", current).decode().split()
                 if len(parents) > 1 or not all(OID.fullmatch(parent) for parent in parents):
                     raise Hold("invalid publisher journal parent")
-                rows = site_receipts(repo, current)
+                rows = site_receipts(repo, current, db=db)
                 count = db.execute("SELECT count(*) FROM pending").fetchone()[0]
                 if count + len(rows) > MAX_PENDING:
                     raise Hold("finalization pending queue is full")
@@ -179,7 +207,7 @@ def queue_journal(db, repo, journal, deadline):
 
 
 def sync_index(repo, main, observed_at, send, *, db=None):
-    """Persist the exact delta before its first send; retries keep its identity."""
+    """Persist before sending; accepted partial deltas retain their identity."""
     if db is None:
         db = database(Path(repo) / '.git/publisher-finalization.sqlite3')
         try:
@@ -200,15 +228,17 @@ def sync_index(repo, main, observed_at, send, *, db=None):
         if state.get('pending'):
             if not own or state['pending'] != first['commit']:
                 raise Hold('another main index sync is pending')
-        elif own or state.get('commit') != first['base']:
-            # Lost final acknowledgement, or another producer superseded us.
-            # Rebase on its COMPLETE state; never reset somebody else's sync.
+        else:
+            # Complete state means our delta finished, was superseded, or never
+            # started. Replan even when base is unchanged: a rejected first
+            # chunk may carry an observation too old to ever be accepted.
+            # An accepted partial sync above keeps its exact identity/payload.
             with db:
                 db.execute("DELETE FROM meta WHERE key='index_delta'")
             bodies = None
         if bodies:
             # An accepted chunk can have lost its response. The server sequence
-            # is authoritative; an unsent chunk is retried with identical bytes.
+            # is authoritative; remaining chunks are retried with identical bytes.
             seq = state.get('seq', 0) if own else 0
             if type(seq) is not int or not 0 <= seq < len(bodies):
                 raise Hold('invalid main index sync position')
@@ -311,7 +341,7 @@ def reconcile(repo, main, journal, *, observed_at, state_dir=None, send=None, fi
                     source = row.get("_journal")
                     try:
                         if source not in refreshed:
-                            refreshed[source] = dict(site_receipts(repo, source))
+                            refreshed[source] = dict(site_receipts(repo, source, db=db))
                         row = refreshed[source].get(key, row)
                         if row.get("_hold"):
                             continue
@@ -319,6 +349,14 @@ def reconcile(repo, main, journal, *, observed_at, state_dir=None, send=None, fi
                             db.execute("UPDATE pending SET payload=? WHERE key=?", (json.dumps(row), key))
                     except Exception:
                         continue
+                if row.get("push_confirmed_main") != row.get("commit"):
+                    # Also upgrade pending rows queued before confirmation (or
+                    # before this journal field existed), without replaying scans.
+                    add_confirmation(db, row)
+                    if row.get("push_confirmed_main") != row.get("commit"):
+                        continue
+                    with db:
+                        db.execute("UPDATE pending SET payload=? WHERE key=?", (json.dumps(row), key))
                 try:
                     result = finalize([row], main, repo=str(repo), main_ref=MAIN_REF, send=send)
                     results = result.get("results") if isinstance(result, dict) else None
