@@ -423,7 +423,7 @@ class FinalizationTests(unittest.TestCase):
                 patch.object(writer, 'store', return_value=''), patch.object(writer, 'waiting', return_value=[]), \
                 patch.object(writer, 'return_to_review'), patch.object(writer, 'return_lane'):
             self.assertEqual(publisher.step(), 10)
-            self.assertIsNone(publisher.step())
+            self.assertEqual(publisher.step(), 5)
         self.assertTrue(publisher.drained)
         self.assertFalse((root / 'writer-block-main').exists())
         # U may move independently after the journal's first landing L.

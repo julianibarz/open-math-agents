@@ -746,6 +746,8 @@ python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
                         sleeps.append(delay)
                         self.assertEqual(len(sleeps), 1, 'recovery failed to progress on its retry')
                     self.clock.return_value += delay
+                    if publisher.drained:
+                        (self.root / 'writer-stop').touch()
 
                 with patch.object(writer, 'publisher_control', return_value=None), \
                         patch.object(writer, 'current_plan', side_effect=lambda: staged[0]), \
@@ -761,6 +763,7 @@ python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
                         patch.object(writer, 'record_publications', return_value=True), \
                         patch.object(writer, 'restore_completed'), patch.object(writer.time, 'sleep', side_effect=sleep):
                     publisher._run()
+                (self.root / 'writer-stop').unlink(missing_ok=True)
                 self.assertEqual(len(sleeps), 1)
                 self.assertIsNone(staged[0])
                 self.assertIsNone(publisher.inflight)
@@ -768,6 +771,73 @@ python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
                 returned.assert_called_once_with(self.root, [], 'publisher-off')
                 self.assertFalse((self.root / 'writer-block-main').exists())
                 self.assertTrue(all(command[0] == 'ls-remote' for command in commands))
+
+    def test_control_off_idle_mirror_never_pulses_barrier_or_initializes_auth(self):
+        publisher = self.publisher()
+        barrier = self.root / 'writer-block-main'
+        with patch.object(writer, 'publisher_control', return_value=None), \
+                patch.object(writer, 'current_plan', return_value=None), \
+                patch.object(mirror, 'inherit_auth', side_effect=mirror.Hold('auth unavailable')) as auth, \
+                patch.object(publisher.mirror, 'refresh') as refresh, \
+                patch.object(writer, 'store', return_value=''), patch.object(writer, 'waiting', return_value=[]), \
+                patch.object(writer, 'return_to_review'), patch.object(writer, 'return_lane'), \
+                patch.object(publisher, 'drain', wraps=publisher.drain) as drain, \
+                patch.object(publisher, 'barrier', wraps=publisher.barrier) as events:
+            for _ in range(40):  # Past two ordinary 91s spacing windows; no process exit.
+                self.assertEqual(publisher.step(), 5)
+                self.assertFalse(barrier.exists())
+            publisher.shutdown_barrier()
+            drain.assert_called_once()
+            self.assertEqual([call.args[0] for call in events.call_args_list], [False])
+            auth.assert_not_called()
+            refresh.assert_not_called()
+            self.assertFalse(publisher.auth_ready)
+
+    def test_idle_mirror_resumes_recovery_and_drains_again_after_reenable(self):
+        publisher = self.publisher()
+        publisher.drained = publisher.admission_closed = True
+        publisher.auth_ready = True
+        config, staged = [None], [self.plan()]
+        with patch.object(writer, 'publisher_control', side_effect=lambda *args: config[0]), \
+                patch.object(writer, 'current_plan', side_effect=lambda: staged[0]), \
+                patch.object(publisher, 'recover') as recover, \
+                patch.object(writer, 'store', return_value=''), patch.object(writer, 'waiting', return_value=[]), \
+                patch.object(writer, 'return_to_review'), patch.object(writer, 'return_lane'), \
+                patch.object(publisher, 'hold_offline'), patch.object(publisher, 'retire_packs'), \
+                patch.object(publisher, 'observe') as observe, patch.object(publisher, 'turn'), \
+                patch.object(publisher, 'spacing', return_value=(0, 1)), \
+                patch.object(publisher, 'drain', wraps=publisher.drain) as drain:
+            self.assertEqual(publisher.step(), 10)
+            recover.assert_called_once_with(staged[0])
+            self.assertTrue((self.root / 'writer-block-main').exists())
+            staged[0] = None
+            self.assertEqual(publisher.step(), 5)
+            self.assertTrue(publisher.drained)
+            config[0] = (1, NOW + 3600)
+            self.assertEqual(publisher.step(), 1)
+            observe.assert_called_once()
+            self.assertFalse(publisher.drained)
+            config[0] = None
+            self.assertEqual(publisher.step(), 5)
+            self.assertEqual(drain.call_count, 2)
+            self.assertFalse((self.root / 'writer-block-main').exists())
+
+    def test_control_off_store_failure_blocks_only_until_recovery_is_known_empty(self):
+        for operation in ('close', 'current_plan'):
+            with self.subTest(operation=operation):
+                publisher = self.publisher()
+                with patch.object(writer, 'publisher_control', return_value=None), \
+                        patch.object(writer, 'current_plan', return_value=None) as plan, \
+                        patch.object(writer, 'store', return_value=''), patch.object(writer, 'waiting', return_value=[]), \
+                        patch.object(writer, 'return_to_review'), patch.object(writer, 'return_lane'):
+                    failing = publisher.heartbeat.close if operation == 'close' else plan
+                    failing.side_effect = RuntimeError('store unavailable')
+                    with self.assertRaisesRegex(RuntimeError, 'store unavailable'):
+                        publisher.step()
+                    self.assertTrue((self.root / 'writer-block-main').exists())
+                    failing.side_effect = None
+                    self.assertEqual(publisher.step(), 5)
+                    self.assertFalse((self.root / 'writer-block-main').exists())
 
     def test_recovery_lock_contention_and_fence_hold_log_bounded_retry(self):
         publisher = self.publisher()

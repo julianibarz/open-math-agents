@@ -281,7 +281,10 @@ class HandoffTest(unittest.TestCase):
             handoff.check_repo_capacity(self.consumer)
         compact = next(call for call in commands.call_args_list if 'pack-objects' in call.args[1])
         self.assertNotIn('--no-reuse-delta', compact.args[1])
-        self.assertEqual(compact.kwargs['timeout'], 300)
+        self.assertGreater(compact.kwargs['timeout'], 180)
+        self.assertLessEqual(compact.kwargs['timeout'], handoff.COMPACT_SECONDS)
+        self.assertNotIn('--stdout', compact.args[1])
+        self.assertFalse(any('index-pack' in call.args[1] for call in commands.call_args_list))
         packs = list((self.consumer / '.git/objects/pack').glob('*.pack'))
         self.assertEqual(len(packs), 1)
         self.assertLess(packs[0].stat().st_size, baseline + 4096)
@@ -294,14 +297,15 @@ class HandoffTest(unittest.TestCase):
         objects = self.consumer / '.git/objects'
         blobs = []
         with patch.object(handoff, 'MAX_REPO_FILES', 20):
-            for count in (10, 24):
+            for expected_packs, count in enumerate((10, 24), 1):
                 for n in range(count):
                     data = f'unreferenced object {len(blobs)}'
                     blobs.append((self.git(self.consumer, 'hash-object', '-w', '--stdin', data=data.encode()), data))
                 before = handoff._inventory(objects, recursive=True)[1]
                 self.assertGreaterEqual(before, count)
                 handoff.check_repo_capacity(self.consumer)
-                self.assertEqual(handoff._inventory(objects, recursive=True)[1:], (2, 1))
+                self.assertEqual(handoff._inventory(objects, recursive=True)[1:],
+                                 (2 * expected_packs, expected_packs))
         for oid, data in blobs:
             self.assertEqual(self.git(self.consumer, 'cat-file', 'blob', oid), data)
             self.assertFalse((objects / oid[:2] / oid[2:]).exists())
@@ -324,6 +328,115 @@ class HandoffTest(unittest.TestCase):
             handoff.compact_packs(self.consumer)
             handoff.check_repo_capacity(self.consumer)
         self.assertTrue((self.consumer / '.git/objects' / blob[:2] / blob[2:]).exists())
+
+    def test_incremental_compaction_leaves_large_base_bytes_and_index_untouched(self):
+        base = random.Random(7).randbytes(256 * 1024)
+        oid = self.git(self.consumer, 'hash-object', '-w', '--stdin', data=base)
+        handoff.compact_packs(self.consumer)
+        base_pack = next((self.consumer / '.git/objects/pack').glob('*.pack'))
+        original = [(path, path.read_bytes(), path.stat().st_mtime_ns)
+                    for path in (base_pack, base_pack.with_suffix('.idx'))]
+        for number in range(3):
+            self.request.write_text(json.dumps({'files': [{'blob': self.git(
+                self.producer, 'hash-object', '-w', '--stdin', data=f'small {number}'.encode())}]}))
+            self.hydrate(self.offer())
+        loose = self.git(self.consumer, 'hash-object', '-w', '--stdin', data=b'new loose')
+        stream = handoff._stream
+        packed_inputs = []
+
+        def track(repo, args, consume, **kwargs):
+            if 'pack-objects' in args:
+                handle = kwargs['stdin']
+                packed_inputs.extend(handle.read().decode().splitlines())
+                handle.seek(0)
+            return stream(repo, args, consume, **kwargs)
+
+        with patch.object(handoff, '_stream', side_effect=track):
+            handoff.compact_packs(self.consumer)
+        self.assertNotIn(oid, packed_inputs)
+        self.assertIn(loose, packed_inputs)
+        self.assertEqual(len(packed_inputs), 4)
+        self.assertEqual(len(list(base_pack.parent.glob('*.pack'))), 2)
+        for path, data, mtime in original:
+            self.assertEqual(path.read_bytes(), data)
+            self.assertEqual(path.stat().st_mtime_ns, mtime)
+
+    def test_compaction_timeout_allows_publication_and_backs_off_across_restarts(self):
+        blob = self.git(self.consumer, 'hash-object', '-w', '--stdin', data=b'pending')
+        stream = handoff._stream
+
+        def timeout(repo, args, consume, **kwargs):
+            if 'pack-objects' in args:
+                (self.consumer / '.git/objects/pack/tmp_pack_fixture').write_bytes(b'partial')
+                raise handoff.ObjectTimeout('fixture compaction timeout')
+            return stream(repo, args, consume, **kwargs)
+
+        with patch.object(handoff, 'MAX_REPO_FILES', 2), \
+                patch.object(handoff, '_stream', side_effect=timeout) as commands:
+            handoff.check_repo_capacity(self.consumer)
+            calls = commands.call_count
+            self.assertFalse((self.consumer / '.git/objects/pack/tmp_pack_fixture').exists())
+            # Retry state lives on disk, not on a publisher instance.
+            (self.consumer / '.git/objects/pack/tmp_pack_restart').write_bytes(b'orphan')
+            handoff.check_repo_capacity(self.consumer)
+            self.assertFalse((self.consumer / '.git/objects/pack/tmp_pack_restart').exists())
+            self.assertEqual(commands.call_count, calls)
+            self.assertTrue((self.consumer / '.git/oma-compaction-retry').exists())
+            with self.assertRaisesRegex(handoff.Hold, 'capacity'):
+                handoff.check_repo_capacity(self.consumer, extra_files=2)
+        retry = self.consumer / '.git/oma-compaction-retry'
+        os.utime(retry, (0, 0))
+        with patch.object(handoff, 'MAX_REPO_FILES', 4):
+            handoff.check_repo_capacity(self.consumer, extra_files=1)
+        self.assertFalse(retry.exists())
+        self.assertEqual(self.git(self.consumer, 'cat-file', 'blob', blob), 'pending')
+
+    def test_completed_geometric_repack_resumes_install_without_repacking(self):
+        blobs = []
+        for number in range(3):
+            blob = self.git(self.producer, 'hash-object', '-w', '--stdin', data=f'object {number}'.encode())
+            blobs.append(blob)
+            self.request.write_text(json.dumps({'files': [{'blob': blob}]}))
+            self.hydrate(self.offer())
+        replace = handoff.os.replace
+
+        def interrupt(source, destination):
+            if Path(source).name == 'oma-handoff-install-tmp.idx':
+                raise OSError('interrupted index install')
+            return replace(source, destination)
+
+        with patch.object(handoff.os, 'replace', side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, 'interrupted'):
+                handoff.compact_packs(self.consumer)
+        for blob in blobs:
+            self.assertTrue(self.git(self.consumer, 'cat-file', 'blob', blob))
+        stream = handoff._stream
+        with patch.object(handoff, '_stream', wraps=stream) as commands:
+            handoff.compact_packs(self.consumer)
+        self.assertFalse(any('pack-objects' in call.args[1] for call in commands.call_args_list))
+        self.assertFalse((self.consumer / '.git/oma-compaction').exists())
+        self.assertEqual(len(list((self.consumer / '.git/objects/pack').glob('*.pack'))), 1)
+        for blob in blobs:
+            self.assertTrue(self.git(self.consumer, 'cat-file', 'blob', blob))
+
+    def test_real_compaction_timeout_kills_child_and_keeps_local_objects_usable(self):
+        blob = self.git(self.consumer, 'hash-object', '-w', '--stdin', data=b'pending loose')
+        children = []
+        popen = subprocess.Popen
+
+        def spawn(*args, **kwargs):
+            child = popen(*args, **kwargs)
+            children.append(child)
+            return child
+
+        with patch.object(handoff, 'MAX_REPO_FILES', 2), patch.object(handoff, 'COMPACT_SECONDS', .1), \
+                patch.object(handoff, '_command', return_value=[sys.executable, '-I', '-c',
+                                                               'import time; time.sleep(10)']), \
+                patch.object(handoff.subprocess, 'Popen', side_effect=spawn):
+            handoff.check_repo_capacity(self.consumer)
+        self.assertEqual(len(children), 1)
+        self.assertLess(children[0].returncode, 0)
+        self.assertEqual(self.git(self.consumer, 'cat-file', 'blob', blob), 'pending loose')
 
     def test_real_proofs_trees_delta_compress_on_byte_pressure(self):
         # Read only the opaque tree object, never enumerate proof paths/blobs.

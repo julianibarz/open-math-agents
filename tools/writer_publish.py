@@ -3021,21 +3021,34 @@ class SolePublisher:
             self.log('exiting with an attempt staged or the drain unfinished: ordinary publication waits')
 
     def step(self):
-        """One loop pass. Seconds until the next pass, or None once drained."""
+        """One loop pass. A drained mirror idles; the legacy publisher exits."""
         self.clamp_backoff()
         config = publisher_control(self.root, self.deadline)
-        if config is None:
+        if config is None and (self.mirror is None or self.inflight is not None):
             # The ordinary-writer barrier (writer-block-main, as the dedicated writer's): with the switch off the
             # ordinary writers no longer stand aside (merger_publisher_use is false), so they wait until a staged
             # attempt is reconciled or fenced and every undecided row is given back (drain); drain lifts it.
             self.barrier(True)
-        if config is None and not self.admission_closed:
-            # Switched off: admission closes first, before a staged attempt is recovered (which can take minutes of
-            # 10 s polls), so no new offer is taken while the drain waits for it; also when this process never opened
-            # it (a restart after the switch: a previous process's window may still be open).
-            self.heartbeat.close()
-            self.admission_closed = True
-        plan = current_plan()
+        try:
+            if config is None and not self.admission_closed:
+                # Close admission before recovery, including a previous process's window.
+                self.heartbeat.close()
+                self.admission_closed = True
+            plan = current_plan()
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            if self.mirror is not None and config is None:
+                # An unreadable store is not evidence that recovery is empty.
+                self.drained = False
+                self.barrier(True)
+            raise
+        if self.mirror is not None:
+            if plan and config is None:
+                self.drained = False
+                self.barrier(True)
+            elif config:
+                if self.drained:
+                    self.tips = None  # Re-enabled after ordinary writers advanced main.
+                self.drained = False
         if (self.mirror is not None and config and not plan
                 and time.time() - self.mirror_waits_at >= 30):
             # Independent of distributor availability and cadence: object waits
@@ -3046,7 +3059,7 @@ class SolePublisher:
         if self.mirror is not None and (plan or config) and not (self.repo / '.git').exists():
             origin = writer_mirror.git(self.root / 'base', 'config', '--get', 'remote.origin.url')
             self.mirror.refresh(origin)
-        if self.mirror is not None and not self.auth_ready and (self.repo / '.git').exists():
+        if self.mirror is not None and (plan or config) and not self.auth_ready and (self.repo / '.git').exists():
             writer_mirror.inherit_auth(self.root / 'base', self.repo)
             self.auth_ready = True
         if plan:
@@ -3061,6 +3074,12 @@ class SolePublisher:
             # every 10 s, not every second.
             return 1 if config and self.inflight is None else 10
         if config is None:
+            if self.mirror is not None:
+                if not self.drained:
+                    self.drain()
+                # Stay alive after draining: restarting every 30s used to pulse
+                # writer-block-main inside ordinary writers' spacing windows.
+                return 5
             self.drain()
             return None
         width, until = config

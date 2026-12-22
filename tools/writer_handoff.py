@@ -31,6 +31,15 @@ MAX_REPO_BYTES = 40_000_000_000
 MAX_REPO_FILES = 200_000
 MAX_REPO_PACKS = 2048
 SPOOL_GRACE = 3600
+# Review's real-repo index-pack measurement: 160s on 18 cores, 370-405s
+# projected on four cores. Allow >2x that budget for an occasional large merge;
+# pack-objects writes its own index, avoiding that second inflation pass.
+COMPACT_SECONDS = 900
+COMPACT_RETRY_SECONDS = 3600
+
+
+class ObjectTimeout(Hold):
+    pass
 
 
 @contextmanager
@@ -61,7 +70,7 @@ def _stream(repo, args, consume, *, stdin=None, timeout=180):
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise Hold('lane object operation timed out')
+                    raise ObjectTimeout('lane object operation timed out')
                 if not selector.select(min(remaining, 1)):
                     continue
                 chunk = os.read(process.stdout.fileno(), 65536)
@@ -84,7 +93,7 @@ def _stream(repo, args, consume, *, stdin=None, timeout=180):
         process.stdout.close()
 
 
-def _lines(repo, args, consume, *, stdin=None):
+def _lines(repo, args, consume, *, stdin=None, timeout=180):
     remainder = b''
 
     def chunk(data):
@@ -98,7 +107,7 @@ def _lines(repo, args, consume, *, stdin=None):
         if len(remainder) > 4096:
             raise Hold('invalid lane object record')
 
-    _stream(repo, args, chunk, stdin=stdin)
+    _stream(repo, args, chunk, stdin=stdin, timeout=timeout)
     if remainder:
         consume(remainder.decode('ascii'))
 
@@ -130,9 +139,9 @@ def _inventory(directory, *, recursive=False, file_limit=MAX_REPO_FILES):
     return total, count, packs
 
 
-def _clean_orphans(directory):
+def _clean_orphans(directory, pattern='oma-handoff-*-tmp*'):
     # Only our private temporary names; caller holds the directory handoff lock.
-    for path in Path(directory).glob('oma-handoff-*-tmp*'):
+    for path in Path(directory).glob(pattern):
         if path.is_dir() and not path.is_symlink():
             shutil.rmtree(path)
         else:
@@ -141,14 +150,29 @@ def _clean_orphans(directory):
 
 def check_repo_capacity(repo, extra_bytes=0, extra_files=0, extra_packs=0):
     """No deletion of reachable, pending, or recovery objects on capacity pressure."""
+    if enabled() and (Path(repo) / '.git/oma-compaction').exists():
+        # A killed pack-objects leaves its scratch pack in the object store,
+        # even when its output prefix is elsewhere. Ownership excludes Git children.
+        _clean_orphans(Path(repo) / '.git/objects/pack', 'tmp_pack_*')
     # Leave bounded room to recover a checkout that crossed the file cap before
     # maintenance ran. Admission still enforces the original cap after packing.
     total, count, packs = _inventory(Path(repo) / '.git' / 'objects', recursive=True,
                                    file_limit=MAX_REPO_FILES * (2 if enabled() else 1))
-    if enabled() and ((packs > 1 and packs + extra_packs >= min(128, MAX_REPO_PACKS))
+    if enabled() and ((Path(repo) / '.git/oma-compaction').exists()
+                      or (packs > 1 and packs + extra_packs >= min(128, MAX_REPO_PACKS))
                       or count + extra_files >= min(10000, MAX_REPO_FILES // 2)
                       or (total > 0 and total + extra_bytes > MAX_REPO_BYTES)):
-        compact_packs(repo)
+        retry = Path(repo) / '.git/oma-compaction-retry'
+        if not retry.exists() or time.time() - retry.stat().st_mtime >= COMPACT_RETRY_SECONDS:
+            # Persist before starting: even a killed publisher must not retry a
+            # costly maintenance job on every publication pass/restart.
+            retry.touch()
+            try:
+                compact_packs(repo)
+            except (ObjectTimeout, subprocess.TimeoutExpired):
+                pass  # Maintenance is optional; actual capacity limits still apply.
+            else:
+                retry.unlink(missing_ok=True)
         total, count, packs = _inventory(Path(repo) / '.git' / 'objects', recursive=True)
     if (total + extra_bytes > MAX_REPO_BYTES or count + extra_files > MAX_REPO_FILES
             or packs + extra_packs > MAX_REPO_PACKS):
@@ -160,80 +184,109 @@ def compact_packs(repo):
 
     Called only in the private publisher checkout. No reachability pruning or
     graph traversal: a batch's unchecked historical blobs may be absent locally.
-    Install and verify the replacement before deleting any of the old packs.
-    A crash at any boundary is safe to retry under checkout ownership.
+    Pack loose objects and a geometric group of small packs. A large base joins
+    only when accumulated smaller packs reach half its size. Completed packing
+    and partial installation survive a restart under checkout ownership.
     """
     if not enabled():
         return
     gitdir = Path(repo) / '.git'
     packdir = gitdir / 'objects/pack'
-    _clean_orphans(gitdir)
-    old = list(packdir.glob('pack-*.pack'))
-    with TemporaryDirectory(dir=gitdir, prefix='oma-handoff-compact-tmp') as directory:
-        packed, index = Path(directory) / 'pack.pack', Path(directory) / 'pack.idx'
-        with (Path(directory) / 'objects').open('w+b') as oids:
+    # Capacity checks can run inside hydrate_packs with a live download here.
+    _clean_orphans(gitdir, 'oma-handoff-compact-tmp*')
+    deadline = time.monotonic() + COMPACT_SECONDS
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise ObjectTimeout('publisher compaction timed out')
+        return seconds
+
+    directory = gitdir / 'oma-compaction'
+    if not directory.exists():
+        old = sorted(packdir.glob('pack-*.pack'), key=lambda p: p.stat().st_size)
+        size = sum(path.stat().st_size for path in old)
+        while len(old) > 1 and old[-1].stat().st_size > (size - old[-1].stat().st_size) * 2:
+            size -= old.pop().stat().st_size
+        if len(old) < 2:
+            old = []  # Never rewrite the base just to add a few loose objects.
+        with TemporaryDirectory(dir=gitdir, prefix='oma-handoff-compact-tmp') as temporary:
+            work = Path(temporary)
             count = 0
-
-            def record(line):
-                nonlocal count
-                count += 1
-                if not OID.fullmatch(line) or count > 10_000_000:
-                    raise Hold('publisher compaction exceeds its object bound')
-                oids.write((line + '\n').encode())
-
-            _lines(repo, ['cat-file', '--batch-all-objects', '--batch-check=%(objectname)'], record)
-            oids.seek(0)
-            size = 0
-            with packed.open('wb') as handle:
-                def save(chunk):
-                    nonlocal size
-                    size += len(chunk)
-                    if size > MAX_REPO_BYTES:
-                        raise Hold('publisher compaction exceeds its byte bound')
-                    handle.write(chunk)
-                # Git's normal window/depth delta-compress successive large
-                # trees; bound the single worker's search window and cache.
-                # Reuse the base bundle's deltas: recomputing the entire
-                # history on every routine compaction exceeds the time bound.
-                _stream(repo, ['-c', 'pack.deltaCacheSize=64m', 'pack-objects', '--stdout',
-                               '--threads=1', '--window=10', '--depth=50', '--window-memory=64m'], save,
-                        stdin=oids, timeout=300)
-                handle.flush()
+            with (work / 'objects').open('wb') as oids:
+                def record(oid):
+                    nonlocal count
+                    count += 1
+                    if not OID.fullmatch(oid) or count > 10_000_000:
+                        raise Hold('publisher compaction exceeds its object bound')
+                    oids.write((oid + '\n').encode())
+                for path in (gitdir / 'objects').glob('[0-9a-f][0-9a-f]/*'):
+                    record(path.parent.name + path.name)
+                for path in old:
+                    with path.with_suffix('.idx').open('rb') as index:
+                        _lines(repo, ['show-index'], lambda line: record(line.split()[1]),
+                               stdin=index, timeout=remaining())
+                oids.flush()
+                os.fsync(oids.fileno())
+            if not count:
+                return
+            (work / 'old.json').write_text(json.dumps([path.name for path in old]))
+            with (work / 'old.json').open('rb') as handle:
                 os.fsync(handle.fileno())
-        answer = []
-        _lines(repo, ['index-pack', '-o', index, packed], answer.append)
-        if len(answer) != 1 or not OID.fullmatch(answer[0]):
-            raise Hold('publisher compaction index unavailable')
-        pack_id = answer[0]
-        with index.open('rb') as handle:
-            os.fsync(handle.fileno())
-        for suffix, path in (('.pack', packed), ('.idx', index)):
-            os.replace(path, packdir / ('pack-' + pack_id + suffix))
-        # Derived indexes must not keep pointing at the retired pack names.
-        (packdir / 'multi-pack-index').unlink(missing_ok=True)
-        chain = packdir / 'multi-pack-index.d'
-        if chain.exists():
-            shutil.rmtree(chain)
-        directory_fd = os.open(packdir, os.O_RDONLY)
+            os.replace(work, directory)
+    old = [packdir / name for name in json.loads((directory / 'old.json').read_text())]
+    indexes = list(directory.glob('pack-*.idx'))
+    if not indexes:
+        # Git may have been killed mid-pack; no final index means no checkpoint.
+        for path in directory.glob('tmp_pack_*'):
+            path.unlink()
         try:
-            os.fsync(directory_fd)
+            with (directory / 'objects').open('rb') as oids:
+                _lines(repo, ['-c', 'pack.deltaCacheSize=64m', 'pack-objects',
+                              '--threads=1', '--window=10', '--depth=50', '--window-memory=64m',
+                              directory / 'pack'], lambda line: None, stdin=oids, timeout=remaining())
         finally:
-            os.close(directory_fd)
-        # The durable replacement includes unreferenced objects too. Remove
-        # only loose copies now present in a pack, never reachability-prune.
-        _stream(repo, ['prune-packed'], lambda chunk: None)
-        # Markers whose source pack existed are now covered by the replacement.
-        # An interrupted marker rewrite merely causes an idempotent re-import.
-        covered = {path.stem.removeprefix('pack-') for path in old}
-        for marker in gitdir.glob('oma-pack-*'):
-            if marker.read_text().strip() in covered:
-                previous = marker.stat()
-                marker.write_text(pack_id + '\n')
-                os.utime(marker, ns=(previous.st_atime_ns, previous.st_mtime_ns))
-        for path in old:
-            if path.stem != 'pack-' + pack_id:
-                for suffix in ('.pack', '.idx', '.rev', '.bitmap', '.mtimes', '.keep', '.promisor'):
-                    path.with_suffix(suffix).unlink(missing_ok=True)
+            _clean_orphans(packdir, 'tmp_pack_*')
+        indexes = list(directory.glob('pack-*.idx'))
+    if len(indexes) != 1 or not OID.fullmatch(indexes[0].stem.removeprefix('pack-')):
+        raise Hold('publisher compaction index unavailable')
+    index = indexes[0]
+    packed = index.with_suffix('.pack')
+    if packed.stat().st_size > MAX_REPO_BYTES:
+        raise Hold('publisher compaction exceeds its byte bound')
+    pack_id = index.stem.removeprefix('pack-')
+    for path in (packed, index):
+        with path.open('rb') as handle:
+            os.fsync(handle.fileno())
+        # Keep the checkpoint until installation, marker rewrites and deletion
+        # finish. Hardlinks add no second pack-sized copy and survive a crash.
+        temporary = packdir / ('oma-handoff-install-tmp' + path.suffix)
+        temporary.unlink(missing_ok=True)
+        os.link(path, temporary)
+        os.replace(temporary, packdir / path.name)
+        temporary.unlink(missing_ok=True)  # rename of two links to one inode is a no-op.
+    # Derived indexes must not keep pointing at the retired pack names.
+    (packdir / 'multi-pack-index').unlink(missing_ok=True)
+    chain = packdir / 'multi-pack-index.d'
+    if chain.exists():
+        shutil.rmtree(chain)
+    directory_fd = os.open(packdir, os.O_RDONLY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
+    _stream(repo, ['prune-packed'], lambda chunk: None, timeout=remaining())
+    covered = {path.stem.removeprefix('pack-') for path in old}
+    for marker in gitdir.glob('oma-pack-*'):
+        if marker.read_text().strip() in covered:
+            previous = marker.stat()
+            marker.write_text(pack_id + '\n')
+            os.utime(marker, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+    for path in old:
+        if path.stem != 'pack-' + pack_id:
+            for suffix in ('.pack', '.idx', '.rev', '.bitmap', '.mtimes', '.keep', '.promisor'):
+                path.with_suffix(suffix).unlink(missing_ok=True)
+    shutil.rmtree(directory)
 
 
 def validate_pack(repo, path):
