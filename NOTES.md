@@ -1,25 +1,26 @@
-# Build C round 5 — verify the journaled landing directly
+# Build C round 6 — require a first-parent landing
 
-Based on HEAD `a1b0c58`. Changes are uncommitted. No network, installs, repository
+Based on HEAD `366e3ec`. Changes are uncommitted. No network, installs, repository
 commits or pushes were performed. An eventual `[infra]` PR requires maintainer/manual merge.
 
 ## What changed
 
-- Fixed the shared Codex/Neon round-4 P1: finalization no longer searches all
-  history for each receipt. It verifies the journaled commit L directly: the
-  expected blob at the path, a change from L's parent, and receipt attribution
-  in L. Receipt bytes still come from the immutable blob and match SHA-256.
-- Reachability from indexed main tip U uses `merge-base --is-ancestor L U`,
-  cached per (L,U) for the call, including negative results and transient failures.
-  The existing Git timeout remains; no root-to-tip path/tree scan remains.
-  A later call retries failed evidence checks. Replacement/removal at U still
-  preserves a correctly attributed landing at L.
-- Added a real 10,000-commit regression, shared-check/replay coverage, and checks
-  for unreachable, wrong-tree and attribution-only commits. The deep-history
-  regression fails against the original HEAD helper and passes with this fix.
+- Fixed Codex's round-5 P1: a publisher commit L reachable only through a merged
+  side branch no longer qualifies as a main-line landing, even if U retains its
+  bytes. L must appear in U's first-parent history.
+- One `git rev-list --first-parent --max-count=4096 U` walk is shared across all
+  receipts in a call, including cached failures. The window includes U; no full
+  history scan or per-history-commit tree reads occur. Absence at the window cap
+  returns `retry` without sending; absence in an exhausted history is `conflict`.
+  Existing direct L/L^1 tree checks, attribution and immutable blob checks remain.
+- Added a real side-branch merge regression, reproduced false finalization before
+  the fix, and verified rejection afterward. Also cover a valid first-parent
+  landing removed by a later merge and the window boundary. The 10,000-commit
+  regression now requires a single bounded first-parent walk per U per call;
+  replay and transient-failure caching remain covered.
 - Switch-off behavior and response bytes are preserved. `tools/site_batch.sh`,
   `.github/workflows/credit-check.yml` and `.github/workflows/batch-pr.yml` remain
-  byte-identical to `dc3e425`. Neon r4 has no additional P1; P2s are unchanged.
+  byte-identical to `dc3e425`. Neon r5 has no additional P1; P2s are unchanged.
 
 Files changed in this round:
 
@@ -96,10 +97,13 @@ Use immutable identities from F's journal, not a new pending-page scan. `seq` is
 unique per call; two receipts for the same path may be processed independently.
 Paths are regular `.lean` files under `proofs/`, `statements/` or `reductions/`.
 L must contain that blob at that path, differ there from its single parent, and
-be reachable from U. C verifies the publisher's journaled L directly, without
-rediscovering the blob's first-ever appearance. The commit-only ancestry check
-uses `merge-base --is-ancestor L U`, with one cached result per (L,U) per call;
-failures are cached only for that call so recovery can retry restored evidence.
+appear among the first 4,096 commits on U's first-parent history (including U).
+C verifies the publisher's journaled L directly, without rediscovering the blob's
+first-ever appearance. `git rev-list --first-parent --max-count=4096 U` supplies
+one cached set per U per call, shared across receipts. Failures are cached only
+for that call so recovery can retry restored evidence. An absent L is `conflict`
+if the history ends before the cap, otherwise `retry`; neither sends a request.
+Older legitimate landings remain unresolved rather than triggering a full scan.
 L is mandatory even if U is later. Bytes need not remain at U.
 
 L must be a single-parent commit authored and committed by
@@ -188,11 +192,11 @@ removed. There is no legacy-runner fallback or independent recovery sweep.
 
 ## Offline checks
 
-- **25/25 Python tests passed:** `python3 -B -I tests/test_mirror_final_credit.py`.
-  The new regression uses a real 10,000-commit fixture and injects a timeout if
-  any `rev-list`/`log` scan occurs; both receipts finalize on both replays. It
-  checks one ancestry command per shared landing per call and tree reads only
-  at L/L^1. Running it against the unchanged HEAD helper reproduces the failure.
+- **27/27 Python tests passed:** `python3 -B -I tests/test_mirror_final_credit.py`.
+  The real side-branch regression failed against the unchanged HEAD helper in
+  both discarded/retained-tree cases before the fix. The 10,000-commit fixture
+  rejects unbounded history commands, checks one bounded walk per tip per call
+  across both receipts/replays, and permits tree reads only at L/L^1.
 - **92/92 Node tests passed:**
   `node --experimental-strip-types --no-warnings --test tests/acceptshadow.test.mjs tests/acceptroute.test.mjs tests/acceptenv.test.mjs tests/verdict-batch.test.mjs`.
 - `python3 -B -I tests/test_credit_check.py` and `python3 -B -I tests/test_status_snapshot.py`:
@@ -210,8 +214,11 @@ removed. There is no legacy-runner fallback or independent recovery sweep.
 
 ## Open questions / deployment requirements
 
-- No new P1 questions. Production-scale timing was not measured; the offline
-  regression checks command shape and caching over synthetic deep history.
+- The fixed 4,096-commit recovery window is deliberately conservative. Older
+  legitimate landings remain `retry`; F must retain those journal entries. Whether
+  this window covers production recovery delays remains an operational question.
+  Production-scale timing was not measured; the offline regression checks command
+  shape and caching over synthetic deep history.
 - Build F must implement and validate the documented durable pre-accept handoff,
   post-push calls and journal replay, including object restoration. C supplies the
   interface only; this change does not claim to deliver F's recovery producer.

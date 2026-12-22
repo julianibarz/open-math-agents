@@ -21,6 +21,7 @@ HEX64 = re.compile(r"[0-9a-f]{64}")
 BOT = "github-actions[bot]"
 BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
 PUBLISHED_BY = "Published-by: oma-sole-publisher"
+FIRST_PARENT_LIMIT = 4096
 
 
 class Refused(Exception):
@@ -63,18 +64,20 @@ def verify_landing(row, sha, repo, ancestry):
     # from the root. A later attribution-only commit cannot claim existing bytes.
     if tree_blob(commit, path, repo) != blob or tree_blob(commit + "^1", path, repo) == blob:
         raise AttributionConflict("journal commit did not land these bytes")
-    key = (commit, sha)
-    if key not in ancestry:
+    if sha not in ancestry:
         try:
-            # Commit-only reachability, bounded by L/U and the Git timeout.
-            # Share both results and failures across receipts in this batch.
-            ancestry[key] = git("merge-base", "--is-ancestor", commit, sha, repo=repo, exit_code=True)
+            # Any-ancestor reachability also admits discarded side branches.
+            # Bound the first-parent walk and share it (or its failure) per U.
+            ancestry[sha] = set(git("rev-list", "--first-parent", f"--max-count={FIRST_PARENT_LIMIT}",
+                                    sha, repo=repo).decode().splitlines())
         except (Refused, subprocess.TimeoutExpired):
-            ancestry[key] = None
-    if ancestry[key] is None:
+            ancestry[sha] = None
+    if ancestry[sha] is None:
         raise Refused("landing ancestry unavailable")
-    if ancestry[key] != 0:
-        raise AttributionConflict("journal landing is not reachable from main")
+    if commit not in ancestry[sha]:
+        if len(ancestry[sha]) == FIRST_PARENT_LIMIT:
+            raise Refused("landing not confirmed within main first-parent window")
+        raise AttributionConflict("journal landing is not on main first-parent history")
 
 
 def enabled():

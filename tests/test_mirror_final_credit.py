@@ -190,7 +190,7 @@ class MirrorHook(unittest.TestCase):
         return mirror.finalize_landed(self.landed() if rows is None else rows, tip or self.tip,
             repo=self.repo, send=send or (lambda b: {'ok':True,'updated':1,'finalized':b['seqs']}))
 
-    def test_deep_history_uses_direct_objects_and_one_ancestry_check_per_landing(self):
+    def test_deep_history_uses_direct_objects_and_one_bounded_walk_per_tip(self):
         # Real 10,000-commit history, built in one local object import. No timings
         # or commit-graph acceleration are needed to enforce the regression.
         stream = f'reset refs/heads/deep\nfrom {self.base}\n\n'
@@ -208,7 +208,8 @@ class MirrorHook(unittest.TestCase):
         original, commands, sent = mirror.git, [], []
         def record(*args, **opts):
             commands.append(args)
-            if args[0] in ('rev-list', 'log'):
+            if args[0] in ('rev-list', 'log') and args != (
+                    'rev-list', '--first-parent', f'--max-count={mirror.FIRST_PARENT_LIMIT}', tip):
                 raise subprocess.TimeoutExpired(args, 30)
             return original(*args, **opts)
         def send(body):
@@ -218,10 +219,10 @@ class MirrorHook(unittest.TestCase):
             for _ in range(2):
                 self.assertTrue(self.finalize(rows, tip, send)['ok'])
         self.assertEqual([body['seqs'] for body in sent], [[1], [2], [1], [2]])
-        self.assertEqual([c for c in commands if c[0] == 'merge-base'],
-                         [('merge-base', '--is-ancestor', landing, tip)] * 2)
+        self.assertEqual([c for c in commands if c[0] == 'rev-list'],
+                         [('rev-list', '--first-parent', f'--max-count={mirror.FIRST_PARENT_LIMIT}', tip)] * 2)
         self.assertEqual({c[1] for c in commands if c[0] == 'ls-tree'}, {landing, landing+'^1'})
-        self.assertFalse(any(c[0] in ('rev-list', 'log') for c in commands))
+        self.assertFalse(any(c[0] in ('merge-base', 'log') for c in commands))
 
     def test_direct_landing_rejects_wrong_tree_unreachable_and_attribution_only_commits(self):
         wrong_tree = self.commit(self.tree('missing proof'), self.base, self.message())
@@ -235,6 +236,35 @@ class MirrorHook(unittest.TestCase):
                 self.assertEqual(self.finalize(rows, tip, send)['results'], [{'seq':1, 'status':'conflict'}])
                 send.assert_not_called()
 
+    def test_merge_ancestry_requires_landing_on_first_parent(self):
+        main = self.commit(self.tree('main advance'), self.base)
+        identity = f'{mirror.BOT} <{mirror.BOT_EMAIL}>'
+        # U reaches L through its second parent, but keeps A's tree. The proof
+        # never landed on main. Keeping its bytes at U also cannot attribute L.
+        for first, second, proof, status in ((main, self.landing, False, 'conflict'),
+                (main, self.landing, True, 'conflict'), (self.landing, main, False, 'final')):
+            with self.subTest(first_parent=first, proof_at_merge=proof):
+                body = (f'tree {self.tree("main advance", proof=proof)}\nparent {first}\nparent {second}\n'
+                        f'author {identity} 2 +0000\ncommitter {identity} 2 +0000\n\nmerge\n')
+                tip = self.git('hash-object', '-t', 'commit', '-w', '--stdin', data=body.encode()).decode().strip()
+                self.git('update-ref', 'refs/remotes/origin/main', tip)
+                self.git('merge-base', '--is-ancestor', self.landing, tip)
+                send = unittest.mock.Mock(return_value={'ok':True, 'updated':1, 'finalized':[1]})
+                result = self.finalize(tip=tip, send=send)
+                self.assertEqual(result['results'][0]['status'], status)
+                self.assertEqual(send.call_count, int(status == 'final'))
+
+    def test_landing_outside_first_parent_window_retries_without_sending(self):
+        with patch.object(mirror, 'FIRST_PARENT_LIMIT', 2):
+            # L at the window boundary is still accepted.
+            self.assertTrue(self.finalize()['ok'])
+            tip = self.commit(self.tree('beyond window'), self.tip)
+            self.git('update-ref', 'refs/remotes/origin/main', tip)
+            send = unittest.mock.Mock()
+            self.assertEqual(self.finalize(tip=tip, send=send)['results'], [{'seq':1, 'status':'retry'}])
+            send.assert_not_called()
+        self.assertTrue(self.finalize(tip=tip)['ok'])
+
     def test_ancestry_failures_are_cached_per_batch_and_retried_on_replay(self):
         rows = self.batch_landing(self.base)
         tip = rows[0]['commit']
@@ -243,7 +273,7 @@ class MirrorHook(unittest.TestCase):
         for failure in (subprocess.TimeoutExpired('git', 30), mirror.Refused('missing commit object')):
             checks, send = [], unittest.mock.Mock()
             def unavailable(*args, **opts):
-                if args[0] == 'merge-base':
+                if args[0] == 'rev-list':
                     checks.append(args)
                     raise failure
                 return original(*args, **opts)
