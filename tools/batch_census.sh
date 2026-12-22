@@ -387,8 +387,9 @@ if os.path.exists(os.path.join(t, "runs.tsv")):
 # first seen, so repeatedly observing the same run never extends its wait.
 receipts = os.path.join(t, "merger-done")
 markers = set(open(receipts, errors="replace").read().splitlines()) if os.path.isfile(receipts) else set()
-faults = {}
-if os.environ.get("BATCH_CENSUS_STRICT") == "1":
+strict = os.environ.get("BATCH_CENSUS_STRICT") == "1"
+faults, queued_at = {}, {}
+if strict:
     # Undated checkpoint markers can outlive a completed batch retry. Only
     # a matching, timestamped fault verdict can supersede a known answer.
     for line in open(os.path.join(t, "verdicts.jsonl"), encoding="utf-8"):
@@ -399,20 +400,30 @@ if os.environ.get("BATCH_CENSUS_STRICT") == "1":
             continue
         if d.get("verdict") == "fault":
             faults[key] = max(faults.get(key, -1), stamp)
-# An exhausted check-proof run appears as a failure in the API. Only a
-# merger fault marker distinguishes it from a rejection. Retry it through
-# the normal exact-head path. A later receipt always wins over a fault.
-for marker in markers:
-    if marker.startswith("fault.") and (m := re.fullmatch(r"fault\.([1-9][0-9]*)\.([0-9a-f]{40})", marker)):
-        key = m.groups()
-        if f"pr.{key[0]}.{key[1]}" not in markers:
-            when, mark = done.get(key, (0, ""))
-            if os.environ.get("BATCH_CENSUS_STRICT") == "1":
-                if key in done and faults.get(key, -1) < when:
-                    continue
-                mark = "fault"
-            done[key] = when, mark or "fault"
-            rej.pop(key, None)
+def current_fault_receipt(key, held_at=-1):
+    """An undated marker cannot override evidence from a newer attempt."""
+    pr, head = key
+    if f"fault.{pr}.{head}" not in markers:
+        return False
+    if not strict:
+        return True
+    return (f"pr.{pr}.{head}" not in markers and
+            faults.get(key, -1) >= max(done.get(key, (-1, ""))[0], queued_at.get(key, -1), held_at))
+
+def recover_fault_receipts(held):
+    # An exhausted check-proof run looks like a rejection in the API. Its
+    # current fault receipt restores recovery through the exact-head path.
+    for marker in markers:
+        m = re.fullmatch(r"fault\.([1-9][0-9]*)\.([0-9a-f]{40})", marker)
+        if m:
+            key = m.groups()
+            if f"pr.{key[0]}.{key[1]}" not in markers and current_fault_receipt(key, held.get(key, -1)):
+                when, mark = done.get(key, (0, ""))
+                done[key] = when, "fault" if strict else mark or "fault"
+                rej.pop(key, None)
+
+if not strict:
+    recover_fault_receipts({})  # preserve legacy ordering; strict mode first verifies queue and holds
 checkpoint = os.path.isfile(os.path.join(t, "merger-queue"))
 if checkpoint:
     # An ambiguous queue title is enough reason to leave this head alone.
@@ -425,7 +436,15 @@ if checkpoint:
         run, head, attempt, url, updated, conclusion, title = fields[:7]
         number = re.fullmatch(r"(?:batch|check-proof) #([1-9][0-9]*)", title)
         if number:
-            queued.add((number[1], head))
+            key = number[1], head
+            queued.add(key)
+            if strict:
+                try:
+                    stamp = datetime.datetime.fromisoformat(updated.replace("Z", "+00:00"))
+                    if stamp.tzinfo is not None and stamp.timestamp() > 0:
+                        queued_at[key] = max(queued_at.get(key, -1), int(stamp.timestamp()))
+                except (ValueError, OverflowError, OSError):
+                    pass
         else:
             ambiguous.add(head)
         pr = re.fullmatch(r"check-proof #([1-9][0-9]*)", title)
@@ -465,12 +484,11 @@ for key, updated in passed.items():
 # Keep the answer and its timestamp so lifting the flag restores recovery.
 def active_holds():
     path = os.path.join(t, "merger-holds")
-    strict = os.environ.get("BATCH_CENSUS_STRICT") == "1"
     def git(*args):
         return subprocess.check_output(["git", "-C", os.environ["GITHUB_WORKSPACE"], *args], timeout=15)
     try:
         if not os.path.getsize(path):
-            return set()
+            return {}
         rev = git("rev-parse", "--verify", "HEAD^{commit}").decode().strip()
         proofs = set(git("ls-tree", "-z", "--name-only", rev + ":proofs").split(b"\0"))
         flagged = set()
@@ -481,7 +499,7 @@ def active_holds():
                 raise ValueError("invalid review flags")
             flagged.update(flags)
         checkpoint_time = int(os.environ["CHECKPOINT_TIME"])
-        held, seen = set(), set()
+        held, seen = {}, set()
         with open(path) as rows:
             for row in rows:
                 # The checkpoint has one row per revision. Conflicting rows
@@ -490,7 +508,7 @@ def active_holds():
                 if identity in seen:
                     if strict:
                         raise ValueError("duplicate hold identity")
-                    held.discard(tuple(identity.split(".", 1)))
+                    held.pop(tuple(identity.split(".", 1)), None)
                     continue
                 seen.add(identity)
                 m = re.fullmatch(r"([1-9][0-9]{0,8})\.([0-9a-f]{40})\t([A-Za-z0-9_.'-]+)\t"
@@ -504,7 +522,7 @@ def active_holds():
                     continue
                 pr, head, problem, stamp = m.groups()
                 key = pr, head
-                if f"fault.{pr}.{head}" in markers:
+                if not strict and current_fault_receipt(key):
                     continue  # explicit technical recovery takes precedence
                 when, mark = done.get(key, (0, ""))
                 if mark not in ("green", f"proofs/{problem}.lean"):
@@ -533,14 +551,15 @@ def active_holds():
                         if strict:
                             raise
                         continue
-                if problem in flagged and f"{problem}.lean".encode() not in proofs:
-                    held.add(key)
+                if (problem in flagged and f"{problem}.lean".encode() not in proofs
+                        and not current_fault_receipt(key, stamp)):
+                    held[key] = stamp
         return held
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, AttributeError):
         if strict:
             sys.exit("census: could not confirm flagged holds; no round")
         print("census: could not confirm flagged holds, using ordinary recovery", file=sys.stderr)
-        return set()
+        return {}
 
 # Held by the land audit's stop (the merger's done/landhold.<pr>.<head>, tools/verdict_one.sh land_audit_hold): a checking
 # server's accept that waits, with its queue row and its file turn, for the stock check. Listed at once (no 6-hour wait,
@@ -560,7 +579,9 @@ for line in open(os.path.join(t, "verdicts.jsonl"), encoding="utf-8"):
     elif when == old[0]:
         newest[k] = when, old[1] and remote   # (the same second: the stock verdict, the newer word, wins)
 with open(os.path.join(out, "recheck.tsv"), "w") as recovery:
-    held = active_holds() if checkpoint else set()
+    held = active_holds() if checkpoint else {}
+    if strict:
+        recover_fault_receipts(held)
     skipped = 0
     for (pr, head), (when, mark) in done.items():
         ordinary = (checkpoint and (when < time.time() - 6 * 3600 or when > time.time() + 300)

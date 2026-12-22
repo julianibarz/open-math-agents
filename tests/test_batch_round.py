@@ -1039,6 +1039,70 @@ else: sys.exit(1)
 ''')
         return head, hold
 
+    def test_fault_receipts_respect_newer_flagged_holds(self):
+        head, hold = self.hold_fixture()
+        when, stamp = 1797870000, 1797897000
+        self.assertLess(when, time.time() - 6 * 3600)
+        (self.t / "holds").write_text(hold)
+        gh = self.bin / "gh"
+        gh.write_text(gh.read_text().replace("print('fault.1.' + 'a' * 40)",
+                                            "print('fault.3.' + 'd' * 40)"))
+        selector = runpy.run_path(str(ROOT / ".github/batch_round.py"))
+        for strict in ("1", "0"):
+            self.env["BATCH_CENSUS_STRICT"] = strict
+            for fault in (None, when - 1, stamp - 1, stamp, stamp + 1):
+                with self.subTest(strict=strict, fault=fault):
+                    self.previous = {
+                        "done.tsv": f"3\t{head}\t{when}\tproofs/P3.lean\n",
+                        "verdicts.jsonl": (json.dumps({"pr": 3, "head": head, "t": fault,
+                                                     "verdict": "fault"}) + "\n") if fault is not None else "",
+                        "rej.tsv": "", "cursor": "2026-12-21T23:00:00Z\n",
+                        "tried.tsv": f"3\t{head}\t1\t{when - 10}\n", "round-at": f"{when - 10}\n",
+                    }
+                    result = self.run_census()
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    selector["complete_census"](self.out)
+                    current = fault is not None and fault >= stamp
+                    retry = strict == "0" or current
+                    mark = "fault" if strict == "1" and current else "proofs/P3.lean"
+                    self.assertEqual((self.out / "done.tsv").read_text(), f"3\t{head}\t{when}\t{mark}\n")
+                    self.assertEqual((self.out / "recheck.tsv").read_text(),
+                                     f"3\t{head}\t{when}\n" if retry else "")
+                    self.assertEqual(selector["choose"](self.out, {("3", head)}, {}, {}, "", int(time.time())),
+                                     [("3", head)] if retry else [])
+                    if not retry:
+                        # Fault evidence ages out; its undated marker must stay harmless next time too.
+                        self.previous = {path.name: path.read_text() for path in self.out.iterdir() if path.is_file()}
+                        again = self.run_census()
+                        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+                        selector["complete_census"](self.out)
+                        self.assertEqual((self.out / "done.tsv").read_text(), f"3\t{head}\t{when}\t{mark}\n")
+                        self.assertEqual((self.out / "recheck.tsv").read_text(), "")
+                        self.assertEqual(selector["choose"](self.out, {("3", head)}, {}, {}, "", int(time.time())), [])
+
+    def test_fault_receipts_respect_newer_queued_revisions(self):
+        head, when = "a" * 40, 1797897000
+        choose = runpy.run_path(str(ROOT / ".github/batch_round.py"))["choose"]
+        for mark in ("proofs/P1.lean", "failed"):
+            for updated, queue_head in (("2026-12-21T23:59:00Z", head),
+                                       ("2026-12-21T23:50:00Z", head),
+                                       ("2026-12-21T23:59:00Z", "d" * 40)):
+                with self.subTest(mark=mark, updated=updated, queue_head=queue_head):
+                    self.previous["done.tsv"] = f"1\t{head}\t{when}\t{mark}\n"
+                    self.previous["verdicts.jsonl"] = json.dumps(
+                        {"pr": 1, "head": head, "t": when + 1, "verdict": "fault"}) + "\n"
+                    self.previous["tried.tsv"] = f"1\t{head}\t1\t{when - 10}\n"
+                    self.previous["round-at"] = f"{when - 10}\n"
+                    self.env["BATCH_QUEUE"] = (f"b1-{queue_head[:12]}\t{queue_head}\t3\t"
+                        f"https://github.com/fixture/repo/actions/runs/7\t{updated}\tsuccess\tbatch #1\tbatch\n")
+                    result = self.run_census()
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    retry = updated.endswith("23:50:00Z") or queue_head != head
+                    self.assertEqual((self.out / "done.tsv").read_text(),
+                                     f"1\t{head}\t{when}\t{'fault' if retry else mark}\n")
+                    self.assertEqual(choose(self.out, {("1", head)}, {}, {}, "", int(time.time())),
+                                     [("1", head)] if retry else [])
+
     def check_successive_hold_censuses(self, head):
         saved = None
         for _ in range(2):
