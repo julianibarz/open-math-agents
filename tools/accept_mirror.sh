@@ -472,6 +472,19 @@ BASIS_NETWORK_S=$((90 + 5 + BASIS_ENV_S))
 (( BASIS_NETWORK_S >= 120 )) || BASIS_NETWORK_S=120
 declare -A BASIS_CHECK=() BASIS_TREE=() BASIS_STAMP=() BASIS_WATCHED=() BASIS_WATCH_ERROR=() BASIS_REASON=()
 declare -A BASIS_MODULES=() BASIS_HELD_AT=()
+# Scheduling only: $BC lasts for this job, never restored/saved across jobs. No row is skipped by this set.
+declare -A BASIS_FAILED=()
+if [[ -f $BC/mirror.basis-failed ]]; then
+  while IFS= read -r e; do
+    [[ ! $e =~ ^[0-9a-f]{40}$ ]] || BASIS_FAILED[$e]=1
+  done < "$BC/mirror.basis-failed"
+fi
+basis_clear_failure() {
+  [[ -n ${BASIS_FAILED[$1]:-} ]] || return 0
+  unset 'BASIS_FAILED[$1]'
+  { if (( ${#BASIS_FAILED[@]} )); then printf '%s\n' "${!BASIS_FAILED[@]}"; fi; } > "$BC/mirror.basis-failed.tmp" &&
+    mv "$BC/mirror.basis-failed.tmp" "$BC/mirror.basis-failed"
+}
 basis_hold() {
   BASIS_HELD_AT[${SEQ[$1]}:${BLOB[$1]}]=${ACC[$1]:-}
 }
@@ -514,9 +527,11 @@ basis_charge() {
   (( BASIS_LEFT > 0 )) || BASIS_LEFT=0
 }
 basis_tree() {
-  [[ -n ${BASIS_TREE[$1]:-} ]] && return 0
-  GIT_NO_LAZY_FETCH=1 "${G[@]}" cat-file -e "$1^{tree}" 2>/dev/null || return 1
+  if [[ -z ${BASIS_TREE[$1]:-} ]]; then
+    GIT_NO_LAZY_FETCH=1 "${G[@]}" cat-file -e "$1^{tree}" 2>/dev/null || return 1
+  fi
   BASIS_TREE[$1]=1
+  basis_clear_failure "$1"
 }
 basis_stamp() {
   [[ -n ${BASIS_STAMP[$1]:-} ]] && return 0
@@ -604,8 +619,15 @@ basis_recover() {
   GIT_NO_LAZY_FETCH=1 timeout -k 5 "$BASIS_CAP" "${G[@]}" -c fetch.negotiationAlgorithm=noop \
     fetch -q --no-tags --depth=1 --filter=blob:none --no-write-fetch-head origin "$e" 2>/dev/null || rc=$?
   basis_charge "$t0"
-  if (( rc )); then rm -f -- "$lock"; return 2; fi
-  basis_tree "$e" || return 2
+  if (( rc == 0 )) && basis_tree "$e"; then return 0; fi
+  rm -f -- "$lock"
+  # A timeout on a shortened budget/deadline is no evidence of an unhealthy env.
+  # Full timeouts and non-timeout failures move it behind untried in-cap envs.
+  if (( BASIS_CAP >= BASIS_ENV_S || (rc != 124 && rc != 137) )) && [[ -z ${BASIS_FAILED[$e]:-} ]]; then
+    BASIS_FAILED[$e]=1
+    printf '%s\n' "$e" >> "$BC/mirror.basis-failed"
+  fi
+  return 2
 }
 basis_module() {
   local name=${1#*/} prefix LC_ALL=C
@@ -627,31 +649,36 @@ basis_module() {
   BASIS_MODULE=$prefix$name; BASIS_MODULES[$1]=$BASIS_MODULE
 }
 basis_on_live() {
-  local i e why f chg pre p depth rc label key oldest at order now reason changed base_since env_reserve
+  local i e why f chg pre p depth rc label key at tier order now reason changed base_since env_reserve
   local -a watched=() recovery=()
   local -A OLDEST=() ANCESTOR=() CHANGED=() CHANGED_MODULE=() DIFF_ERROR=()
   if [[ $BASIS_BUDGET_LIVE != "$LIVE" ]]; then
     BASIS_LEFT=$BASIS_NETWORK_S; BASIS_BUDGET_LIVE=$LIVE; BASIS_ATTEMPT=""
     BASIS_WIDEN_LEFT=$((BASIS_WIDEN_S + 5)); BASIS_WIDEN_ATTEMPT=0
   fi
-  now=$(date +%s); oldest=$now; BASIS_FLOOR=$((now - BASIS_MAX_DAYS * 86400))
+  now=$(date +%s); BASIS_FLOOR=$((now - BASIS_MAX_DAYS * 86400))
   for (( i = 0; i < ${#SEQ[@]}; i++ )); do
+    [[ ${PREREQS[$i]:-} != '!invalid' ]] || continue
     e=${SENV[$i]:-}; [[ $e =~ ^[0-9a-f]{40}$ ]] || continue
     at=${ACC[$i]:-}
     if [[ ! $at =~ ^[0-9]{1,12}$ ]] || (( 10#$at < 946684800 || 10#$at > now + 86400 )); then
       at=$now
     else at=$(( 10#$at )); fi
-    # An acceptance outside the cap cannot enlarge even the base fetch; its env may still prove local.
-    if (( at - 86400 >= BASIS_FLOOR && at < oldest )); then oldest=$at; fi
     if [[ -z ${OLDEST[$e]+x} ]] || (( at < OLDEST[$e] )); then OLDEST[$e]=$at; fi
   done
+  BASIS_SINCE=""
   if (( ${#OLDEST[@]} )); then
-    BASIS_SINCE=$((oldest - 86400))
+    BASIS_SINCE=$((now - 86400))
     (( BASIS_SINCE >= BASIS_FLOOR )) || BASIS_SINCE=$BASIS_FLOOR
   fi
   base_since=$BASIS_SINCE
-  order=$(for e in "${!OLDEST[@]}"; do printf '%s %s\n' "${OLDEST[$e]}" "$e"; done | sort -k1,1n -k2,2) || return 1
-  while read -r at e; do
+  order=$(for e in "${!OLDEST[@]}"; do
+    tier=0
+    if (( OLDEST[$e] < BASIS_FLOOR )); then tier=2
+    elif [[ -n ${BASIS_FAILED[$e]:-} ]]; then tier=1; fi
+    printf '%s %s %s\n' "$tier" "${OLDEST[$e]}" "$e"
+  done | sort -k1,1n -k2,2n -k3,3) || return 1
+  while read -r tier at e; do
     [[ -n $e ]] || continue
     key=$e:$LIVE
     if [[ ${BASIS_CHECK[$key]:-2} == 0 ]]; then continue; fi
