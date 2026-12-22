@@ -156,8 +156,8 @@ fetch_main() {  # main into refs/batch/main, 500 commits deep from its tip; LIVE
   # (--depth=500 on every fetch, as the clone: without it, a merge of a pull request whose branch forked before the
   # clone's shallow boundary brings that branch's whole history, down to main's root (Neon's repro: a depth-10 clone of
   # a 101-commit repo held 73 commits after one fetch). 500 from main's tip along every parent holds main's last 200
-  # first-parent commits (the merger's turn) and its last hour (the push gap), so nothing is ever deepened; nothing
-  # here reads older history)
+  # first-parent commits (the merger's turn) and its last hour (the push gap). Older basis ancestry is read separately,
+  # never by deepening this workspace)
   timeout -k 5 "$w" "${G[@]}" fetch -q --no-tags --depth=500 origin "+refs/heads/main:refs/batch/main" 2>/dev/null || return 1
   LIVE=$("${G[@]}" rev-parse -q --verify refs/batch/main) || return 1
   return 0
@@ -179,7 +179,7 @@ mirror_publisher_lanes() {
     line=$(cat -- "$f") || return 2
   else
     log ".github/publisher-lanes on main changed since the job started: its blob fetched"
-    line=$(timeout -k 5 60 "${G[@]}" cat-file blob "$oid" 2>/dev/null) || return 2
+    line=$(GIT_NO_LAZY_FETCH=0 timeout -k 5 60 "${G[@]}" cat-file blob "$oid" 2>/dev/null) || return 2
   fi
   line=${line%%$'\n'*}
   read -r mode exp _ <<< "$line"
@@ -361,42 +361,102 @@ plan_on_live() {
 }
 # The basis each file was accepted on, against main as LIVE (run for every LIVE a plan is made on, so again after a
 # refused push): the receipt's SIGNED env_commit (the record's env_commit, never snapshot_commit or the row's envCommit)
-# must be a commit of the clone and an ancestor of LIVE, and nothing the check read may differ between it and LIVE:
+# must be an ancestor of LIVE, and nothing the check read may differ between it and LIVE:
 # the root problem's catalogue files (content/proposals/<id>.json, content/physics/problems/<id>.json: the lint's extra
-# problems, tools/batch_lib.sh catalogue_files), the statement or reduction it was checked against (prerequisite_of),
+# problems, tools/batch_lib.sh catalogue_files), the full chain of statements/reductions (prerequisite_of),
 # and for proofs/ tools/lint.py and tools/large_proofs.txt. Trees only (diff-tree, no blob read, GIT_NO_LAZY_FETCH=1);
-# one diff per distinct env_commit. A file whose basis changed, or cannot be read (an env_commit past the clone's 500
-# commits, not on main, a git error): HELD, never mirrored, never reported: left pending, noted in mirror.skip (not
-# looked at again in this job), and a warning annotation (the site's accept audit flags it accepted_no_landing after its
+# one diff per distinct env_commit per LIVE. An env outside the shallow history gets one bounded recovery per run.
+# A file whose basis changed, or cannot be read (ancestry unproved, a git/helper error): HELD, never mirrored, never
+# reported: left pending, noted in mirror.skip (not looked at again in this job), and a warning annotation (the site's accept audit flags it accepted_no_landing after its
 # grace; the site decides). Not checked here: main's review flags (flagged_on needs a blob of main's).
 declare -F catalogue_files > /dev/null || catalogue_files() {  # (tools/batch_lib.sh's, when this one predates it)
   local id; id=$(root_of "$(basename "$1" .lean)")
   printf 'content/proposals/%s.json\ncontent/physics/problems/%s.json\n' "$id" "$id"
 }
 BASIS_DIRS=(content/proposals content/physics/problems statements reductions tools/lint.py tools/large_proofs.txt)
+# Ancestry recovery has 120 s in total per run, at most 64000 commits deep per environment. Only the bare temporary
+# repo gets older history (no trees/blobs); the workspace gets just the environment's own commit and trees.
+declare -A BASIS_ENV=()
+BASIS_LEFT=120
+basis_history() (
+  local d=$1 e=$2 until=$3 url hk hv depth left
+  url=$("${G[@]}" remote get-url origin) || return 1
+  read -r hk hv < <("${G[@]}" config --local --get-regexp '^http\..*\.extraheader$' 2>/dev/null | tail -1) || :
+  if [[ -n ${hk:-} ]]; then export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=$hk GIT_CONFIG_VALUE_0=$hv; fi
+  export GIT_NO_LAZY_FETCH=1
+  git init -q --bare "$d" && git -C "$d" remote add origin "$url" || return 1
+  for depth in 2000 8000 32000 64000; do
+    left=$(( until - $(date +%s) )); (( left > 0 )) || return 1
+    timeout -k 5 "$left" git -C "$d" "${auth[@]}" fetch -q --no-tags --filter=tree:0 --depth="$depth" origin "$LIVE:refs/heads/main" || return 1
+    left=$(( until - $(date +%s) )); (( left > 0 )) || return 1
+    if timeout -k 5 "$left" git -C "$d" merge-base --is-ancestor "$e" "$LIVE"; then return 0; fi
+    [[ -s $d/shallow ]] || return 1
+  done
+  return 1
+)
+basis_recover() {  # cache both success (the LIVE it was proved on) and failure, never refetch an env in this run
+  local e=$1 d t0 until left rc=1
+  if [[ -n ${BASIS_ENV[$e]+x} ]]; then
+    [[ -n ${BASIS_ENV[$e]} ]] || return 1
+    [[ ${BASIS_ENV[$e]} == "$LIVE" ]] || GIT_NO_LAZY_FETCH=1 timeout -k 5 10 "${G[@]}" merge-base --is-ancestor "${BASIS_ENV[$e]}" "$LIVE" 2>/dev/null
+    return $?
+  fi
+  BASIS_ENV[$e]=""
+  t0=$(date +%s); until=$(( t0 + BASIS_LEFT ))
+  if (( deadline > 0 && deadline < until )); then until=$deadline; fi
+  (( until > t0 )) || return 1
+  d=$(mktemp -d "$BC/mirror-ancestry.XXXXXX") || return 1
+  log "env_commit ${e:0:12}: checking older ancestry in a separate commit-only repo"
+  if basis_history "$d" "$e" "$until" 2>/dev/null; then
+    left=$(( until - $(date +%s) ))
+    if (( left > 0 )) && GIT_NO_LAZY_FETCH=1 timeout -k 5 "$left" "${G[@]}" fetch -q --no-tags --depth=1 --filter=blob:none origin "$e" 2>/dev/null; then
+      BASIS_ENV[$e]=$LIVE; rc=0
+    fi
+  fi
+  rm -rf "$d"
+  BASIS_LEFT=$(( BASIS_LEFT - ($(date +%s) - t0) )); (( BASIS_LEFT > 0 )) || BASIS_LEFT=0
+  return "$rc"
+}
 basis_on_live() {
-  local i e why f chg pre
+  local i e why f chg pre p depth rc
   declare -A CH=() ERR=()
   for (( i = 0; i < ${#SEQ[@]}; i++ )); do
     e=${SENV[$i]:-}; why=""
     if [[ ! $e =~ ^[0-9a-f]{40}$ ]]; then why="the receipt has no signed env_commit of 40 hex"
     else
       if [[ -z ${CH[$e]+x} && -z ${ERR[$e]+x} ]]; then
-        if ! GIT_NO_LAZY_FETCH=1 "${G[@]}" cat-file -e "$e^{commit}" 2>/dev/null; then
-          ERR[$e]="env_commit ${e:0:12} is not in main's last 500 commits (or not on main): cannot be checked"
-        elif ! GIT_NO_LAZY_FETCH=1 "${G[@]}" merge-base --is-ancestor "$e" "$LIVE" 2>/dev/null; then
-          ERR[$e]="env_commit ${e:0:12} is not an ancestor of main ${LIVE:0:12}"
+        if ! { GIT_NO_LAZY_FETCH=1 "${G[@]}" cat-file -e "$e^{commit}" 2>/dev/null &&
+               GIT_NO_LAZY_FETCH=1 "${G[@]}" merge-base --is-ancestor "$e" "$LIVE" 2>/dev/null; } && ! basis_recover "$e"; then
+          ERR[$e]="env_commit ${e:0:12} is not in main's readable ancestry (bounded recovery failed): cannot be checked"
         elif ! chg=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" diff-tree -r --no-renames --no-commit-id --name-only "$e" "$LIVE" -- "${BASIS_DIRS[@]}" 2>/dev/null); then
           ERR[$e]="main's changes since env_commit ${e:0:12} could not be read"
         else CH[$e]=$chg; fi
       fi
       if [[ -n ${ERR[$e]+x} ]]; then why=${ERR[$e]}
       elif [[ -n ${CH[$e]} ]]; then
-        f=$(catalogue_files "${PATHS[$i]}")
-        pre=$(prerequisite_of "${PATHS[$i]}" 2>/dev/null) && f+=$'\n'$pre
+        f=$(catalogue_files "${PATHS[$i]}" 2>/dev/null) || why="catalogue_files failed: the basis could not be read"
+        p=${PATHS[$i]}; depth=0
+        while [[ -z $why ]] && (( depth < 32 )); do
+          depth=$(( depth + 1 )); rc=0
+          pre=$(prerequisite_of "$p" 2>/dev/null) || rc=$?
+          if (( rc )); then
+            # (batch_lib's normal end of chain: a statement returns 1; any other failure is unreadable)
+            if (( rc != 1 )) || [[ $p != statements/* ]]; then why="prerequisite_of failed for $p: the basis could not be read"; fi
+            break
+          fi
+          [[ -n $pre && $pre != "$p" ]] || break
+          f+=$'\n'$pre; p=$pre
+          (( depth < 32 )) || why="the prerequisite chain exceeds 32 hops: the basis could not be read"
+        done
         [[ ${PATHS[$i]} == proofs/* ]] && f+=$'\ntools/lint.py\ntools/large_proofs.txt'
-        chg=$(grep -xF -f <(printf '%s\n' "$f") <<< "${CH[$e]}" | head -3 | tr '\n' ' ')
-        [[ -z $chg ]] || why="changed on main since its check (env_commit ${e:0:12}): ${chg% }"
+        if [[ -z $why ]]; then
+          rc=0; chg=$(grep -xF -f <(printf '%s\n' "$f") <<< "${CH[$e]}") || rc=$?
+          case $rc in
+            0) chg=$(head -3 <<< "$chg" | tr '\n' ' '); why="changed on main since its check (env_commit ${e:0:12}): ${chg% }" ;;
+            1) ;;   # (no matching changed path)
+            *) why="matching the changed paths failed: the basis could not be read" ;;
+          esac
+        fi
       fi
     fi
     if [[ -n $why ]]; then
@@ -492,6 +552,8 @@ mirror() {
     fetch_main || { try=$(( try + 1 )); (( try < TRIES )) || { log "main could not be fetched: left pending"; return 1; }; sleep $(( 5 * try )); continue; }
     # a push of this round whose answer was lost, on main after all
     if [[ -n ${PUSHED:-} ]] && "${G[@]}" merge-base --is-ancestor "$PUSHED" "$LIVE" 2>/dev/null; then
+      HELD=(); basis_on_live || die "cannot check the recovered push's basis"
+      drop_done   # (exclude rows held on the freshly fetched LIVE before reporting the recovered push)
       log "the push of ${PUSHED:0:12} is on main (its answer was lost)"; landed "$PUSHED"; return 0
     fi
     # the switches on main as just fetched, before the plan, the conflicts' lookups and the reports (a lost push of

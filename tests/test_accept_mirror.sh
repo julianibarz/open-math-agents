@@ -231,6 +231,75 @@ m=$(omain)
   [[ $(landed_files "$m^" "$m") == "proofs/K.lean " ]] || fail "race: $(git --git-dir="$fx/origin.git" log --format=%s -3 "$m" | tr '\n' '|') landed $(landed_files "$m^" "$m"): $(tail -8 "$fx/err")"
 grep -q 'receipt 1 (proofs/X.lean): basis_changed, .*content/proposals/X.json' "$fx/err" || fail "race: X not held on the new main"
 
+# transitive prerequisites: each edit/removal holds both a new file and identical bytes already on main
+for spec in 'proofs/Z.R1.H1.lean:statements/Z.lean:edit' 'proofs/Z.R1.H1.lean:statements/Z.lean:remove' \
+            'reductions/Z.R1.H1.R2.lean:statements/Z.lean:edit' 'reductions/Z.R1.H1.R2.lean:statements/Z.lean:remove' \
+            'proofs/Z.R1.H1.R2.H1.lean:reductions/Z.R1.lean:edit'; do
+  for present in new already; do
+    setup; IFS=: read -r p pre change <<< "$spec"
+    onmain "basis" "statements/Z.lean=z" "reductions/Z.R1.lean=r1"
+    [[ $p != proofs/Z.R1.H1.R2.H1.lean ]] || onmain "nested basis" "reductions/Z.R1.H1.R2.lean=r2"
+    ENV0=$(omain); row 1 "$p" "accepted"$'\n'; publish
+    [[ $present != already ]] || onmain "already there" "$p=accepted"
+    if [[ $change == remove ]]; then
+      git -C "$fx/seed" rm -q "$pre" && git -C "$fx/seed" commit -qm "remove basis" && git -C "$fx/seed" push -q "file://$fx/origin.git" main 2>/dev/null
+    else onmain "edit basis" "$pre=changed"; fi
+    base=$(omain); run
+    [[ $RC == 0 && $(omain) == "$base" && ! -s $MOCK_SITE/mirrored.log ]] || fail "chain ($spec, $present): exit $RC, mirrored or reported"
+    grep -q "receipt 1 ($p): basis_changed, .*$pre" "$fx/err" || fail "chain ($spec, $present): not held: $(tail -3 "$fx/err")"
+    [[ $(cut -f3 "$fx/bc/mirror.skip") == basis_changed ]] || fail "chain ($spec, $present): not skipped"
+    grep -q '^::warning title=Accept mirror held' "$fx/out" || fail "chain ($spec, $present): no warning"
+  done
+done
+
+# failed helpers and matching errors fail closed, even when they print output before failing
+for helper in catalogue prerequisite1 prerequisite2 statement2 grep; do
+  setup; row 1 proofs/Z.lean "new"; row 2 proofs/old.lean "old proof"$'\n'; publish
+  onmain "changed catalogue" "content/proposals/Z.json={}"
+  case $helper in
+    catalogue) echo 'catalogue_files() { echo content/proposals/Z.json; return 2; }' >> "$fx/repo/tools/batch_lib.sh" ;;
+    prerequisite1) echo 'prerequisite_of() { return 1; }' >> "$fx/repo/tools/batch_lib.sh" ;;
+    prerequisite2) echo 'prerequisite_of() { echo statements/Z.lean; return 2; }' >> "$fx/repo/tools/batch_lib.sh" ;;
+    statement2) cat >> "$fx/repo/tools/batch_lib.sh" <<'EOF'
+prerequisite_of() { [[ $1 != statements/* ]] || return 2; echo statements/Z.lean; }
+EOF
+      ;;
+    grep) cat >> "$fx/repo/tools/batch_lib.sh" <<'EOF'
+grep() { if [[ $1 == -xF ]]; then echo content/proposals/Z.json; return 2; fi; command grep "$@"; }
+EOF
+      ;;
+  esac
+  base=$(omain); run
+  [[ $RC == 0 && $(omain) == "$base" && ! -s $MOCK_SITE/mirrored.log ]] || fail "basis error ($helper): exit $RC, mirrored or reported"
+  [[ $(cut -f3 "$fx/bc/mirror.skip" | grep -c '^basis_changed$') == 2 ]] || fail "basis error ($helper): not held"
+  [[ $(grep -c '^::warning title=Accept mirror held' "$fx/out") == 2 ]] || fail "basis error ($helper): no warnings"
+  grep -q 'failed.*basis could not be read' "$fx/err" || fail "basis error ($helper): error not distinguished from a match"
+done
+
+# a push lands but loses its response; main advances again before ls-remote / the next fetch sees it
+setup; row 1 proofs/X.lean "x"; row 2 proofs/K.lean "k"; publish
+mkdir -p "$fx/bin"; rm -f "$fx/lost"
+cat > "$fx/bin/git" <<EOF
+#!/usr/bin/env bash
+if [[ " \$* " == *" push "* && " \$* " == *":refs/heads/main "* && ! -e "$fx/lost" ]]; then
+  "$REALGIT" "\$@" || exit \$?
+  "$REALGIT" --git-dir="$fx/origin.git" rev-parse main > "$fx/lost"
+  "$REALGIT" -C "$fx/seed" fetch -q "file://$fx/origin.git" main && "$REALGIT" -C "$fx/seed" reset -q --hard FETCH_HEAD || exit 1
+  mkdir -p "$fx/seed/content/proposals"; echo '{}' > "$fx/seed/content/proposals/X.json"
+  "$REALGIT" -C "$fx/seed" add -A && "$REALGIT" -C "$fx/seed" commit -qm "basis after lost push" && "$REALGIT" -C "$fx/seed" push -q "file://$fx/origin.git" main || exit 1
+  echo 'fatal: push response lost' >&2; exit 1
+fi
+exec "$REALGIT" "\$@"
+EOF
+chmod +x "$fx/bin/git"
+PATH="$fx/bin:$PATH" run; rm -rf "${fx:?}/bin"
+[[ $RC == 0 && -s $fx/lost && $(git --git-dir="$fx/origin.git" rev-parse 'main^') == "$(cat "$fx/lost")" ]] || fail "lost push: not recovered ($RC): $(tail -5 "$fx/err")"
+[[ $(jq -c '[.seqs, .mirror_sha, .already]' "$MOCK_SITE/mirrored.log") == "[[2],\"$(cat "$fx/lost")\",false]" ]] || fail "lost push: held row reported: $(cat "$MOCK_SITE/mirrored.log")"
+grep -q 'is on main (its answer was lost)' "$fx/err" || fail "lost push: recovery path not exercised"
+grep -q 'receipt 1 (proofs/X.lean): basis_changed, .*content/proposals/X.json' "$fx/err" || fail "lost push: X not held on fresh LIVE"
+[[ $(cut -f3 "$fx/bc/mirror.skip") == basis_changed ]] || fail "lost push: held row not skipped"
+grep -q '^::warning title=Accept mirror held' "$fx/out" || fail "lost push: no warning"
+
 # --- 5. already on main: reported, no commit; other bytes on main: a conflict, left pending, not retried in the job ---
 setup
 row 7 proofs/old.lean "old proof"$'\n'; row 8 statements/a.lean "different"; publish
@@ -297,7 +366,7 @@ done
 setup; row 1 proofs/p1.lean "p1"; publish
 mkdir -p "$fx/seed/.github"; echo "use 99999999999" > "$fx/seed/.github/publisher-lanes"
 git -C "$fx/seed" add -A; git -C "$fx/seed" commit -qm "publisher lanes: use"; git -C "$fx/seed" push -q "file://$fx/origin.git" main 2>/dev/null; main0=$(omain)
-run
+GIT_NO_LAZY_FETCH=1 run
 [[ $RC == 3 && $(omain) == "$main0" && ! -s $MOCK_SITE/mirrored.log ]] || fail "new switch: exit $RC, or pushed: $(tail -3 "$fx/err")"
 grep -q 'publisher-lanes on main changed since the job started: its blob fetched' "$fx/err" || fail "new switch: not fetched"
 grep -q 'publisher-lanes on main is use' "$fx/err" || fail "new switch: not read as use"
@@ -308,7 +377,7 @@ git -C "$fx/seed" add -A; git -C "$fx/seed" commit -qm "publisher lanes: use"; g
 mkdir -p "$fx/bin"
 cat > "$fx/bin/git" <<EOF
 #!/usr/bin/env bash
-[[ -z \${GIT_NO_LAZY_FETCH:-} && " \$* " == *" cat-file blob "* ]] && exit 128
+[[ \${GIT_NO_LAZY_FETCH:-0} == 0 && " \$* " == *" cat-file blob "* ]] && exit 128
 exec "$REALGIT" "\$@"
 EOF
 chmod +x "$fx/bin/git"
@@ -319,7 +388,7 @@ rm -rf "${fx:?}/bin"
 # (turned off, "off": pushed)
 setup; mkdir -p "$fx/seed/.github"; echo "off" > "$fx/seed/.github/publisher-lanes"
 git -C "$fx/seed" add -A; git -C "$fx/seed" commit -qm off; git -C "$fx/seed" push -q "file://$fx/origin.git" main 2>/dev/null; main0=$(omain)
-row 1 proofs/p1.lean "p1"; publish; run
+row 1 proofs/p1.lean "p1"; publish; GIT_NO_LAZY_FETCH=1 run
 [[ $RC == 0 && $(omain) != "$main0" ]] || fail "switch off: not pushed ($RC)"
 
 # --- 8. ACCEPT_MIRROR_MAX (capped at 2000), the byte cap, the cursor past stuck rows ----------------------------------
@@ -444,6 +513,77 @@ n1=$(ncommits)
 (( n0 == 500 && n1 - n0 <= 510 )) || fail "deep: the fetch of main brought $(( n1 - n0 )) commits into a $n0-commit clone (an unbounded fetch: the old pull request's whole history)"
 [[ $(git -C "$fx/ws" rev-list --first-parent --count -n 200 refs/batch/main) == 200 ]] || fail "deep: main's last 200 first-parent commits not all in the clone"
 ! grep -q 'deepened' "$fx/err" || fail "deep: deepened: $(grep deepen "$fx/err")"
+
+# --- 14b. aged pending environments: recover commits separately, never deepen the workspace -------------------------
+for env_here in missing retained; do
+  setup
+  # the basis changes near the old env, then 2599 unrelated commits put both beyond the 500-commit boundary
+  python3 -I - > "$fx/fi" <<'PY'
+for i in range(1, 2601):
+    print(f"commit refs/heads/main\nmark :{i}\ncommitter t <t@t> {1700000000 + i} +0000\ndata 4\nc{i % 100:02d}\n"
+          + ("from refs/heads/main^0\n" if i == 1 else f"from :{i - 1}\n")
+          + ("M 644 inline statements/a.lean\ndata 8\nchanged\n" if i == 1 else "")
+          + f"M 644 inline data/n.txt\ndata {len(str(i)) + 1}\n{i}\n")
+PY
+  git -C "$fx/origin.git" fast-import --quiet < "$fx/fi" || fail "aged ($env_here): fast-import"
+  if [[ $env_here == missing ]]; then
+    rm -rf "$fx/ws"; git clone -q --depth 500 --single-branch --branch main --no-tags --filter=blob:none --no-checkout "file://$fx/origin.git" "$fx/ws" 2>/dev/null
+    ! GIT_NO_LAZY_FETCH=1 git -C "$fx/ws" cat-file -e "$ENV0^{commit}" 2>/dev/null || fail "aged: env should be absent"
+  else
+    GIT_NO_LAZY_FETCH=1 git -C "$fx/ws" cat-file -e "$ENV0^{commit}" 2>/dev/null || fail "aged: env should be present"
+  fi
+  base=$(omain)
+  [[ $(git --git-dir="$fx/origin.git" rev-list --first-parent --count "$ENV0..$base") == 2600 ]] || fail "aged: not beyond the boundary"
+  row 1 proofs/aged1.lean "one"; row 2 proofs/aged2.lean "two"; row 3 proofs/a.lean "changed basis"; publish
+  mkdir -p "$fx/bin"; rm -f "$fx/recovery" "$fx/history-objects"
+  cat > "$fx/bin/git" <<EOF
+#!/usr/bin/env bash
+if [[ " \$* " == *" fetch "* ]]; then
+  echo "\$*" >> "$fx/recovery"
+  "$REALGIT" "\$@" || exit \$?
+  if [[ " \$* " == *" --filter=tree:0 "* ]]; then
+    "$REALGIT" -C "\$2" cat-file --batch-all-objects --batch-check='%(objecttype)' 2>/dev/null >> "$fx/history-objects"
+  fi
+  exit 0
+fi
+exec "$REALGIT" "\$@"
+EOF
+  chmod +x "$fx/bin/git"
+  PATH="$fx/bin:$PATH" ACCEPT_MIRROR_MAX=1 ACCEPT_MIRROR_ROUNDS=4 run
+  rm -rf "${fx:?}/bin"
+  [[ $RC == 0 && $(landed_files "$base" "$(omain)") == "proofs/aged1.lean proofs/aged2.lean " ]] || fail "aged ($env_here): ($RC) not mirrored: $(tail -6 "$fx/err")"
+  [[ $(jq -sc 'map(.seqs) | add' "$MOCK_SITE/mirrored.log") == '[1,2]' ]] || fail "aged ($env_here): reports: $(cat "$MOCK_SITE/mirrored.log")"
+  grep -q 'receipt 3 (proofs/a.lean): basis_changed, .*statements/a.lean' "$fx/err" || fail "aged ($env_here): old basis change not held"
+  [[ $(grep -c -- "--depth=1 --filter=blob:none origin $ENV0" "$fx/recovery") == 1 ]] || fail "aged ($env_here): env trees not fetched exactly once"
+  [[ $(grep -c -- '--filter=tree:0' "$fx/recovery") == 2 ]] || fail "aged ($env_here): ancestry not recovered once (2000 then 8000 deep)"
+  [[ -s $fx/history-objects ]] && ! grep -qv '^commit$' "$fx/history-objects" || fail "aged ($env_here): ancestry repo fetched trees/blobs"
+  [[ $(git -C "$fx/ws" rev-list --first-parent --count refs/batch/main) == 500 ]] || fail "aged ($env_here): workspace main deepened"
+  boundary=$(git --git-dir="$fx/origin.git" rev-parse 'main~499')
+  grep -qxF "$boundary" "$fx/ws/.git/shallow" || fail "aged ($env_here): workspace shallow boundary changed"
+  (( $(ncommits) <= 505 )) || fail "aged ($env_here): old history fetched into workspace ($(ncommits) commits)"
+  ablob=$(git --git-dir="$fx/origin.git" rev-parse "$ENV0:statements/a.lean")
+  ! GIT_NO_LAZY_FETCH=1 git -C "$fx/ws" cat-file -e "$ablob" 2>/dev/null || fail "aged ($env_here): env blob fetched"
+done
+
+# failed recovery is cached too, across rounds; no row is mirrored or reported when its env trees cannot be fetched
+setup
+row 1 proofs/missing1.lean "one"; row 2 proofs/missing2.lean "two"; publish
+mkdir -p "$fx/bin"; rm -f "$fx/recovery-failed"
+cat > "$fx/bin/git" <<EOF
+#!/usr/bin/env bash
+# force the shallow-ancestry miss in the workspace, then fail its env-tree fetch after the bare repo proves ancestry
+[[ \$1 == -C && \$2 == "$fx/ws" && " \$* " == *" merge-base --is-ancestor $ENV0 "* ]] && exit 1
+if [[ \$1 == -C && \$2 == "$fx/ws" && " \$* " == *" fetch "* && " \$* " == *" --depth=1 "* ]]; then
+  echo failed >> "$fx/recovery-failed"; exit 1
+fi
+exec "$REALGIT" "\$@"
+EOF
+chmod +x "$fx/bin/git"
+PATH="$fx/bin:$PATH" ACCEPT_MIRROR_MAX=1 ACCEPT_MIRROR_ROUNDS=3 run
+rm -rf "${fx:?}/bin"
+[[ $RC == 0 && $(omain) == "$main0" && ! -s $MOCK_SITE/mirrored.log ]] || fail "recovery failure: exit $RC, mirrored or reported"
+[[ $(wc -l < "$fx/recovery-failed") == 1 ]] || fail "recovery failure: not cached across rounds"
+[[ $(cut -f3 "$fx/bc/mirror.skip" | grep -c '^basis_changed$') == 2 ]] || fail "recovery failure: rows not held"
 
 # --- 15. the run's deadline before the push: no more rounds, the cursor kept --------------------------------------------
 setup; row 1 proofs/p1.lean "1"; row 2 proofs/p2.lean "2"; row 3 proofs/p3.lean "3"; publish
