@@ -342,7 +342,7 @@ m = job["strategy"]["matrix"]["shard"]
 assert "inputs.lane && format('[{0}]', toJSON(inputs.lane))" in m and "'[0]'" in m and "'[0, 1, 2, 3, 4, 5]'" in m and "site-" not in m, m
 steps = {s.get("name"): s for s in job["steps"]}
 names = [s.get("name") or s.get("uses") for s in job["steps"]]
-assert names[:6] == ["Rented runner, this repository's main only", "Lean on this runner (SITE_NO_LOCAL_LEAN)", "The site lane asked for", "Start the site lanes", "Stagger the checkout", "actions/checkout@v4"], names
+assert names[:7] == ["Rented runner, this repository's main only", "The job's start", "Lean on this runner (SITE_NO_LOCAL_LEAN)", "The site lane asked for", "Start the site lanes", "Stagger the checkout", "actions/checkout@v4"], names
 # the rented runner's guard: first, only off GitHub-hosted runners (hosted runs unchanged)
 guard = steps["Rented runner, this repository's main only"]
 assert guard["if"] == "${{ runner.environment != 'github-hosted' }}", guard
@@ -378,7 +378,7 @@ stagger = steps["Stagger the loop's start"]
 assert names.index("Sandbox (bubblewrap)") < names.index("Stagger the loop's start") < names.index("Pinned formal-conjectures") < names.index("Main with history, for the checks and the batch commit"), names
 assert stagger["if"] == "${{ !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release }}", stagger
 assert stagger["env"]["SHARD"] == "${{ matrix.shard }}" and stagger["timeout-minutes"] <= 50, stagger
-assert "BATCH_LOOP_MINUTES=$(( 200 - ${LOOP_START_DELAY:-0} / 60 )) BATCH_SHARDS=6" in run, run
+assert "BATCH_LOOP_MINUTES=$(( 200 - (${LOOP_START_DELAY:-0} + 59) / 60 )) BATCH_SHARDS=6" in run, run
 nxt, again = steps["Start the next loop"], steps["Start this lane again"]
 assert "!inputs.lane && !startsWith(format('{0}', matrix.shard), 'site-')" in nxt["if"]
 assert "inputs.lane && startsWith(format('{0}', matrix.shard), 'site-')" in again["if"] and "!cancelled()" in again["if"]
@@ -413,7 +413,7 @@ assert "bash tools/lane_dispatch.sh check" in again["run"] and "|| true" in agai
 # the merger (backlog.yml): the same guard, first, with the same script
 b = yaml.safe_load(open(sys.argv[1].replace("batch-pr.yml", "backlog.yml")))["jobs"]["merge"]
 assert b["steps"][0] == guard, b["steps"][0]
-for n, f in ((check, "check"), (start, "start"), (started, "started"), (nxt, "next"), (again, "again"), (nolocal, "nolocal"), (guard, "guard"), (workdir, "workdir"), (stagger, "stagger"), (room, "room")):
+for n, f in ((steps["The job's start"], "job_start"), (check, "check"), (start, "start"), (started, "started"), (nxt, "next"), (again, "again"), (nolocal, "nolocal"), (guard, "guard"), (workdir, "workdir"), (stagger, "stagger"), (room, "room")):
     assert "${{" not in sub(n["run"]), n["run"]
     open(f"{sys.argv[2]}/{f}.sh", "w").write(sub(n["run"]).replace("/mnt/oma", "${MNT_OMA:?}"))
 EOF
@@ -433,6 +433,7 @@ step() { local f=$1; shift; rm -f "$fx/dispatched"; RC=0   # as Actions runs a s
   env -u OMA_NO_LOCAL_CHECKS RUNNER_TEMP="$fx/rt" SITE_LANES="site-0 site-1 site-2 site-3 site-4 site-5" "$@" bash -e "$fx/wf/$f.sh" > "$fx/out" 2>&1 || RC=$?; }
 dispatched() { cat "$fx/dispatched" 2>/dev/null; }
 mkdir -p "$fx/rt"
+step job_start
 # Stagger the loop's start: shard s waits s steps (BATCH_STAGGER_SECONDS, 60; junk: 60; at most 120; 0: none), site-0 2.5,
 # site-1 5.5, site-2 6.5, site-3 11.5, site-4 16.5 and site-5 21.5 steps; the wait is handed to the work step
 # (LOOP_START_DELAY). (sleep stubbed: it records its seconds)

@@ -132,6 +132,10 @@ jobs:
             echo "::error title=Rented runner::only a schedule, a dispatch or a push on refs/heads/main of lefttosolve2/open-math-agents runs here (this run: $EVENT on $REF of $REPOSITORY): stopped"; exit 1
           fi
           echo "rented runner: $EVENT on $REF of $REPOSITORY"
+      - name: The job's start
+        # Count checkout, dispatch and both staggers in the lane and restart budgets.
+        run: |
+          date +%s > "$RUNNER_TEMP/job-start"
       # SITE_NO_LOCAL_LEAN: on every runner that is not GitHub-hosted (the rented, self-hosted ones; or the repository
       # variable SITE_NO_LOCAL_LEAN=1 anywhere; or OMA_NO_LOCAL_CHECKS=1 in the runner's own environment, its .env or
       # service environment, which no step here sets or clears), no submission's or pull request's Lean is ever run: [batch] pull requests
@@ -223,6 +227,7 @@ jobs:
             site-[0-5]) d=$(( (6 + ${SHARD#site-}) * 25 )) ;;
             *) d=0 ;;
           esac
+          echo "LOOP_START_DELAY=$d" >> "$GITHUB_ENV"
           if (( d > 0 )); then echo "checkout spread out: $SHARD waits ${d}s before reading GitHub"; sleep "$d"; fi
       - uses: actions/checkout@v4
         with:
@@ -253,7 +258,6 @@ jobs:
         env:
           NOLOCAL: ${{ steps.nolocal.outputs.nolocal }}
         run: |
-          date +%s > "$RUNNER_TEMP/job-start"   # for the restart's time budget (Start the next loop)
           if [[ $NOLOCAL == 1 ]]; then
             mkdir -p /mnt/oma "$BC" && [[ -w /mnt/oma ]] || { echo "::error title=batch-pr::SITE_NO_LOCAL_LEAN=1: /mnt/oma is not writable by $(id -un) on this runner (no sudo here)"; exit 1; }
             echo "SITE_NO_LOCAL_LEAN=1: no sandbox set up (no Lean on this runner)"; exit 0
@@ -300,7 +304,7 @@ jobs:
             site-[2-5]) d=$(STEP=$STEP bash tools/site_lanes.sh slot "$SHARD") && [[ $d =~ ^[0-9]+$ ]] || d=0 ;;
             *) d=0 ;;
           esac
-          echo "LOOP_START_DELAY=$d" >> "$GITHUB_ENV"
+          echo "LOOP_START_DELAY=$(( ${LOOP_START_DELAY:-0} + d ))" >> "$GITHUB_ENV"
           if (( d > 0 )); then echo "loop start spread out: $SHARD waits ${d}s before reading GitHub"; sleep "$d"; fi
       - name: Pinned formal-conjectures
         id: fc
@@ -394,7 +398,7 @@ jobs:
         id: ws_room
         if: ${{ steps.ws_cache.outputs.cache-hit != 'true' && steps.ws_reuse.outputs.stale != '1' && github.ref == 'refs/heads/main' && (format('{0}', matrix.shard) == '0' && !inputs.lane || startsWith(format('{0}', matrix.shard), 'site-')) && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release }}
         continue-on-error: true
-        timeout-minutes: 6
+        timeout-minutes: 12
         env:
           GH_TOKEN: ${{ github.token }}
           MAX_GB: ${{ vars.OMA_WS_CACHE_MAX_GB || '7' }}
@@ -403,12 +407,19 @@ jobs:
           set -o pipefail
           [[ $MAX_GB =~ ^[0-9]{1,3}$ ]] && MAX_GB=$(( 10#$MAX_GB )) || MAX_GB=7
           # Every entry counts (Julian, 18 Dec): GitHub's 10 GB limit and its LRU eviction count CodeQL's caches too, and
-          # lean-mnt-v1-* is restored with fail-on-cache-miss. Only CodeQL's caches may make room BEFORE the save; older
-          # clone saves stay until Drop older saves sees today's replacement listed, even if the upload fails. A budget
-          # that cannot hold both clones after dropping CodeQL: no save, no deletions. Unknown usage: no save either.
-          list() { timeout 90 gh api --paginate "repos/${{ github.repository }}/actions/caches?per_page=100" \
+          # lean-mnt-v1-* is restored with fail-on-cache-miss. Plan room before deleting anything: CodeQL (LRU), then
+          # main's older clone saves, oldest day first and the previous save last. The previous save may go before
+          # upload only when its replacement will fit; requiring both to fit would stop daily renewal at 7 GB.
+          # No other cache is reclaimable. Unknown usage or an impossible replacement: no save and no deletions.
+          list() { timeout -k 10 90 gh api --paginate "repos/${{ github.repository }}/actions/caches?per_page=100" \
                      --jq '.actions_caches[] | "\(.id) \(.size_in_bytes) \(.last_accessed_at) \(.ref) \(.key)"'; }
-          total() { awk 'NF == 0 { next } $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ { bad = 1 } { s += $2 } END { if (bad) exit 1; printf "%.0f\n", s }'; }
+          total() { awk 'NF == 0 { next } NF != 5 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ { bad = 1 } { s += $2 } END { if (bad) exit 1; printf "%.0f\n", s }'; }
+          listed_today() { awk -v k="$KEY" '$4 == "refs/heads/main" && $5 == k { f = 1 } END { exit !f }' <<< "$got"; }
+          [[ $KEY =~ ^oma-ws-v1-[0-9]{8}$ ]] || exit 0
+          got=$(list) || { echo "main's clone: not saved (the repository's caches could not be listed)"; exit 0; }
+          # Avoid compressing the whole clone when another job has already saved today's key.
+          if listed_today; then echo "main's clone: $KEY saved already by another job: not saved again"; exit 0; fi
+          used=$(total <<< "$got") || { echo "main's clone: not saved (the cache list could not be read)"; exit 0; }
           # (gc is off, and every day's save adds a pack: a clone over 20 packs is not saved, so the last save ages out
           # after 2 days and the next job clones afresh; a restored clone is refused only over 30)
           packs=$(find "$WS/.git/objects/pack" -maxdepth 1 -name '*.pack' 2>/dev/null | wc -l) || packs=999
@@ -417,35 +428,36 @@ jobs:
           # last old clone. Measure the whole tar with zstd, as cache/save does on Ubuntu, including loose objects and
           # metadata, not just the packs. Stream it: no second archive on disk; 1 MiB spare for archive headers. A failed
           # tar or compressor must fail the measurement too, never pass wc's partial size and start evicting caches.)
-          size=$(timeout 180 bash -o pipefail -c 'tar --posix -cf - -P "$WS/.git" | zstd -T0 --long=30 -q -c | wc -c') || size=""
+          size=$(timeout -k 10 180 bash -o pipefail -c 'tar --posix -cf - -P "$WS/.git" | zstd -T0 --long=30 -q -c | wc -c') || size=""
           size=${size//[[:space:]]/}
           [[ $size =~ ^[0-9]+$ && $size != 0 ]] || { echo "main's clone: not saved (its compressed size is unknown)"; exit 0; }
           size=$(( size + 1048576 ))
           got=$(list) || { echo "main's clone: not saved (the repository's caches could not be listed)"; exit 0; }
-          # (today's key saved already, by another job that finished its clone first: a second save would only be refused)
-          if awk -v k="$KEY" '$4 == "refs/heads/main" && $5 == k { f = 1 } END { exit !f }' <<< "$got"; then
+          # Recheck after compression, before planning any eviction: another job may have saved meanwhile.
+          if listed_today; then
             echo "main's clone: $KEY saved already by another job: not saved again"; exit 0
           fi
           used=$(total <<< "$got") || { echo "main's clone: not saved (the cache list could not be read)"; exit 0; }
           if (( used + size > MAX_GB * 1000000000 )); then
-            # (decide fit FIRST, delete SECOND: CodeQL only, least recently used first. Never take lean-mnt-v1-* or
-            # an oma-ws-v1-* save to make an otherwise impossible upload look possible; the latter is dropped only
-            # after a successful replacement, below. Even a failed deletion then leaves the old clone available.)
-            candidates=$(awk 'tolower($5) ~ /^codeql/ { print }' <<< "$got" | sort -k3,3)
+            candidates=$({ awk 'tolower($5) ~ /^codeql/ { print }' <<< "$got" | sort -k3,3
+              awk -v k="$KEY" '$4 == "refs/heads/main" && $5 ~ /^oma-ws-v1-[0-9]{8}$/ && $5 < k { print }' <<< "$got" | sort -k5,5 -k3,3; })
             reclaim=$(total <<< "$candidates") || exit 0
             if (( used - reclaim + size > MAX_GB * 1000000000 )); then
-              echo "main's clone: not saved ($used bytes used; $size compressed bytes with headers; will not fit after CodeQL: nothing dropped)"; exit 0
+              echo "main's clone: not saved ($used bytes used; $size compressed bytes with headers; will not fit after CodeQL and older clones: nothing dropped)"; exit 0
             fi
-            dropped=0
+            dropped=0; delete_end=$(( $(date +%s) + 180 ))
             while read -r id sz _ ref key; do
               (( used + size > MAX_GB * 1000000000 )) || break
+              (( $(date +%s) + 25 <= delete_end )) || break
               [[ $id =~ ^[0-9]+$ && $sz =~ ^[0-9]+$ ]] || continue
-              timeout 20 gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$id" > /dev/null 2>&1 && { dropped=$(( dropped + 1 )); used=$(( used - sz )); }
+              # A failed deletion invalidates the plan: do not proceed to the previous clone on that assumption.
+              timeout -k 5 20 gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$id" > /dev/null 2>&1 || break
+              dropped=$(( dropped + 1 )); used=$(( used - sz ))
             done <<< "$candidates"
-            echo "main's clone: over $MAX_GB GB with it; CodeQL's caches dropped: $dropped"
+            echo "main's clone: over $MAX_GB GB with it; planned CodeQL/older clone caches dropped: $dropped"
             got=$(list) || { echo "main's clone: not saved (the repository's caches could not be listed again)"; exit 0; }
             used=$(total <<< "$got") || { echo "main's clone: not saved (the cache list could not be read again)"; exit 0; }
-            if awk -v k="$KEY" '$4 == "refs/heads/main" && $5 == k { f = 1 } END { exit !f }' <<< "$got"; then
+            if listed_today; then
               echo "main's clone: $KEY saved already by another job: not saved again"; exit 0
             fi
             if (( used + size > MAX_GB * 1000000000 )); then
@@ -463,7 +475,7 @@ jobs:
           path: /mnt/oma/ws/.git
           key: oma-ws-v1-${{ steps.ws_day.outputs.day }}
       - name: Drop older saves of main's clone
-        # (only once today's save is listed on main: never left with none; GitHub deletes caches one id at a time)
+        # (remaining older saves are cleaned up only once today's save is listed; GitHub deletes one id at a time)
         if: ${{ steps.ws_cache_save.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 2
@@ -625,7 +637,7 @@ jobs:
           elif [[ $SHARD == site-* ]]; then   # the site's queue only, claim after claim; why it stopped: Start this lane again
             # (files per claim: 200, the site's most for one claim (app/api/queue: 200 files, 8 MB), not site_batch.sh's
             # default 100; the claim never asks for more than the checking server has room for. Throughput step 1)
-            # The 200 minutes count from the job's start (Work directory writes job-start), so a slow setup (18 Dec: a
+            # The 200 minutes count from the job's start (before checkout and its wait), so a slow setup (18 Dec: a
             # 25-30 min clone) shortens the lane instead of taking the job past its 300 min: lane end + 70 min (the last
             # claim's deadline) = job start + 270, and "Start this lane again" still runs. 600 s at least (a value under 0
             # would read as the full 200 min)
@@ -639,8 +651,8 @@ jobs:
             # site lanes take the bulk of the site's queue, the shards what only they take (needsLocal files, a queue under
             # 500, the lanes down). 10 Dec: a shard's one claim of 100 files held 4 of the 6 shards for 80-231 minutes
             # each (42% of their time), checking no [batch] meanwhile
-            # (200 minutes less this shard's wait at the start: Stagger the loop's start)
-            BATCH_LOOP_MINUTES=$(( 200 - ${LOOP_START_DELAY:-0} / 60 )) BATCH_SHARDS=6 BATCH_SHARD=${{ matrix.shard }} SITE_CLAIMS_PER_PASS="$SHARD_SITE_CLAIMS" SITE_BATCH_MAX="$SHARD_SITE_MAX" SITE_DEADLINE_AFTER_LOOP="${SHARD_SITE_AFTER:-4200}" \
+            # (200 minutes less both checkout and loop staggers, rounding the deduction up)
+            BATCH_LOOP_MINUTES=$(( 200 - (${LOOP_START_DELAY:-0} + 59) / 60 )) BATCH_SHARDS=6 BATCH_SHARD=${{ matrix.shard }} SITE_CLAIMS_PER_PASS="$SHARD_SITE_CLAIMS" SITE_BATCH_MAX="$SHARD_SITE_MAX" SITE_DEADLINE_AFTER_LOOP="${SHARD_SITE_AFTER:-4200}" \
               bash tools/batch_pr.sh --loop 2>&1 | tee batch-report.txt   # shard 0 also sweeps
           fi
       # the re-check mismatches this job could not get to the site (tools/site_batch.sh recheck_outbox_send removes the
@@ -726,37 +738,6 @@ jobs:
             sleep $(( t < 6 ? 20 * t : 120 ))
           done
           echo "could not start the next loop in $t tries; the schedule starts it" >&2
-      - name: Start the loop after failed setup
-        # (21-22 Dec: all six shards failed checkout or clone on HTTP 429; work was skipped, so Start the next loop
-        # never ran and the schedule did not rescue it. Detect setup failure by failure() AND work.outcome == skipped,
-        # not by a missing checkout or work-start file. Only shard 0 dispatches, after 10 minutes, without tools/.
-        # One attempt per run (not on a manual rerun), marked after_failure=1: a retry that also fails setup stops here.
-        # A run that reaches work keeps the normal successor above, which clears the marker. Before dispatch, list ALL
-        # pages of each active state; other loops, including old queued runs and maintainer runs, block this recovery.
-        # Site lanes have their own concurrency groups and names; they do not block it. An unreadable list: no dispatch.)
-        if: ${{ !cancelled() && failure() && steps.work.outcome == 'skipped' && format('{0}', matrix.shard) == '0' && !inputs.lane && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release && inputs.after_failure != '1' && github.run_attempt == 1 }}
-        continue-on-error: true
-        timeout-minutes: 18
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          echo "the loop failed before work: one setup retry in 600 s"
-          sleep 600
-          for status in queued pending in_progress waiting requested; do
-            if ! others=$(timeout 60 gh api --paginate "repos/${{ github.repository }}/actions/workflows/batch-pr.yml/runs?status=$status&per_page=100" --jq \
-              '.workflow_runs[] | select(.id != ${{ github.run_id }} and ((.display_title // "") | startswith("batch-pr site lane ") | not)) | .id'); then
-              echo "could not list $status runs of batch-pr: no setup retry"; exit 0
-            fi
-            if [[ -n $others ]]; then echo "another batch-pr run is $status: no setup retry"; exit 0; fi
-          done
-          # (one dispatch call, even if GitHub refuses it or its answer times out: an ambiguous response must not
-          # produce a second retry. The normal loop or the schedule can start it later.)
-          if timeout 60 gh workflow run batch-pr.yml -R "${{ github.repository }}" --ref main -f after_failure=1; then
-            echo "started the loop once after failed setup"
-          else
-            echo "could not confirm the setup retry: not dispatched again" >&2
-          fi
       - name: Start this lane again
         # A site lane's run whose lane stopped because its time ran out (tools/site_lane.sh wrote "time") starts the
         # lane's next run, unless one is queued or running already (the loop's shard 0 may have started it). Not after a
@@ -918,6 +899,53 @@ jobs:
           echo "::error title=ALERT recheck outbox not uploaded::oma-recheck-outbox-${{ matrix.shard }}: 3 uploads failed; $n re-check mismatch(es) the site has not taken (seqs: $seqs) are not durable: send them by hand"
           { echo "### ALERT: the recheck outbox was not uploaded"; echo; echo "$n mismatch(es), seqs: \`$seqs\`"; } >> "$GITHUB_STEP_SUMMARY"
           exit 1
+  # Setup recovery belongs after the entire matrix: a surviving shard owns the normal successor, and the cooldown
+  # starts only once the last failed setup finishes. No checkout is needed to inspect jobs or dispatch the one retry.
+  setup_retry:
+    needs: batch
+    if: ${{ always() && !cancelled() && needs.batch.result == 'failure' && !inputs.lane && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release && inputs.after_failure != '1' && format('{0}', github.run_attempt) == '1' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: write
+    steps:
+      - name: Start the loop after failed setup
+        continue-on-error: true
+        timeout-minutes: 19
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          # All six batch jobs must be completed and explicitly report skipped work. Missing jobs/steps or an
+          # unreadable API response are not evidence of failed setup. A shard that reached work owns normal recovery.
+          if ! eligible=$(timeout -k 10 90 gh api --paginate --slurp "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?per_page=100" --jq '
+            [.[].jobs[] | select(.name | test("^batch \\([0-5]\\)$"))] |
+            if length == 6 and (map(.name) | unique | length) == 6 and
+              all(.[]; .status == "completed" and
+                ([.steps[]? | select(.name == "Check and land the batch")] |
+                  length == 1 and .[0].status == "completed" and .[0].conclusion == "skipped"))
+            then "yes" else "no" end'); then
+            echo "could not inspect the batch jobs: no setup retry"; exit 0
+          fi
+          if [[ $eligible != yes ]]; then echo "not all six shards skipped work: no setup retry"; exit 0; fi
+          echo "all shards failed before work: one setup retry in 600 s"
+          sleep 600
+          # Every page of every active state; site/gate lanes have their own concurrency groups. As in the normal
+          # successor, ignore zombie queued runs over 30 minutes old; concurrency-waiting pending runs still count.
+          for status in queued pending in_progress waiting requested; do
+            if ! others=$(timeout -k 5 60 gh api --paginate "repos/${{ github.repository }}/actions/workflows/batch-pr.yml/runs?status=$status&per_page=100" --jq \
+              '.workflow_runs[] | select(.id != ${{ github.run_id }} and ((.display_title // "") | startswith("batch-pr site lane ") | not)
+                and ((.status == "queued" and ((.created_at | fromdateiso8601) < (now - 1800))) | not)) | .id'); then
+              echo "could not list $status runs of batch-pr: no setup retry"; exit 0
+            fi
+            if [[ -n $others ]]; then echo "another batch-pr run is $status: no setup retry"; exit 0; fi
+          done
+          # One dispatch even if its response is ambiguous; a second setup failure cannot dispatch again.
+          if timeout -k 5 60 gh workflow run batch-pr.yml -R "${{ github.repository }}" --ref main -f after_failure=1; then
+            echo "started the loop once after failed setup"
+          else
+            echo "could not confirm the setup retry: not dispatched again" >&2
+          fi
   # The site gate (the input lane=gate: a run of its own, group batch-pr-gate, named "batch-pr site lane gate"): N
   # persistent site check workers, stock Lean, landing only through the publisher (.github/workflows/site-gate.yml says
   # how it is switched on). Called from here: the site takes the queue's OIDC token from batch-pr.yml on main only.
