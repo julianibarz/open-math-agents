@@ -1352,12 +1352,17 @@ def main(argv):
     if a.retrigger_only:
         # only the App (GH_READ_TOKEN: lefttosolve-merger[bot], MERGER_BOT) closes and reopens: recovery reopens only a
         # close by that App, so a close made with a person's login whose answer was lost would stay closed for good
-        if not rt or rt == wt:
-            print("physics-merge: --retrigger-only needs the App's token in GH_READ_TOKEN (closes and reopens are made "
-                  f"as {MERGER_BOT} only; a personal login is refused): nothing done")
+        if not rt or rt == wt or os.environ.get("PHYSICS_APP_SLUG") != MERGER_BOT.removesuffix("[bot]"):
+            print("physics-merge: --retrigger-only needs lefttosolve-merger's token in GH_READ_TOKEN and PHYSICS_APP_SLUG "
+                  f"(the slug physics-retrigger.yml read with the App's JWT; closes and reopens are made as {MERGER_BOT} "
+                  "only; a personal login or another App is refused): nothing done")
             return 2
         mode, limit = "retrigger", 0
         wt = wt or AMBIENT
+    if not a.retrigger_only and a.retrigger_max > 0 and os.environ.get("PHYSICS_APP_SLUG") != MERGER_BOT.removesuffix("[bot]"):
+        # (a merge pass re-triggers only with lefttosolve-merger's token, as --retrigger-only)
+        print("physics-merge: no PHYSICS_APP_SLUG=lefttosolve-merger: this pass re-triggers nothing")
+        a.retrigger_max = 0
     if mode == "off":
         print("physics-merge: off (.github/physics-merge)")
         return 0

@@ -85,6 +85,11 @@ jobs:
           P=$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' $((NOW - 60)) $((NOW + 540)) "$APP_ID" | b64u)
           S=$(printf '%s.%s' "$H" "$P" | openssl dgst -sha256 -sign "$K" | b64u); rm -f "$K"
           J="$H.$P.$S"
+          # (only lefttosolve-merger closes and reopens: recovery reopens only its closes, so another App's token is refused
+          # before any change)
+          SLUG=$(curl -sS -m 30 -H "Authorization: Bearer $J" -H "Accept: application/vnd.github+json" "https://api.github.com/app" | jq -r '.slug // empty')
+          [ "$SLUG" = lefttosolve-merger ] || { echo "::error::OMA_APP_ID is the App '${SLUG:-unreadable}', not lefttosolve-merger: no re-trigger"; exit 1; }
+          echo "slug=$SLUG" >> "$GITHUB_OUTPUT"
           INST=$(curl -sS -m 30 -H "Authorization: Bearer $J" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$REPO/installation" | jq -r '.id // empty')
           [ -n "$INST" ] && TOK=$(curl -sS -m 30 -X POST -H "Authorization: Bearer $J" -H "Accept: application/vnd.github+json" "https://api.github.com/app/installations/$INST/access_tokens" | jq -r '.token // empty')
           [ -n "${TOK:-}" ] || { echo "::error::App token not minted: no re-trigger"; exit 1; }
@@ -93,6 +98,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_READ_TOKEN: ${{ steps.app.outputs.token }}
+          PHYSICS_APP_SLUG: ${{ steps.app.outputs.slug }}
           REPO: ${{ github.repository }}
           SWITCH: base/.github/physics-merge
           PRIORITY: base/.github/physics-priority
