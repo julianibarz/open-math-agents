@@ -127,7 +127,7 @@ class Round(unittest.TestCase):
         block = re.search(r"      - name: " + re.escape(name) + r"\n(.*?)(?=\n      - |\n  \w+:\n)", text, re.S)[1]
         return "\n".join(line[10:] for line in block.split("        run: |\n", 1)[1].split("\n"))
 
-    def run_round(self, refuse="", checkout_refuse="", hold="", no_api=""):
+    def run_round(self, refuse="", checkout_refuse="", hold="", no_api="", main_after=None):
         """The census job's two steps that read Git. Returns (exit status, outputs, log)."""
         shutil.rmtree(self.work, ignore_errors=True)
         self.work.mkdir()
@@ -146,6 +146,8 @@ class Round(unittest.TestCase):
         self.main_reads = len(reads.read_text().splitlines())
         if done.returncode:
             return done.returncode, {}, done.stdout + done.stderr
+        if main_after:
+            git(self.hub, "update-ref", "refs/heads/main", main_after)
         reads.write_text("")
         # No waiting in the test: the pauses are recorded instead.
         starter = ("import sys, runpy, time\nslept, real = sys.argv[1], time.sleep\n"
@@ -282,7 +284,7 @@ class Round(unittest.TestCase):
             self.pull(number, name)
         self.pull(6, "statements/New.lean")
         self.pull(7, ["reductions/New.R1.lean", "README.md"])
-        self.change_main(pace="2\n")
+        self.change_main(pace="3\n")
         self.census()
         code, _, log = self.run_round()
         self.assertEqual((code, self.numbers()), (0, [6, 7]), log)
@@ -291,7 +293,7 @@ class Round(unittest.TestCase):
         for number in range(1, 6):
             self.pull(number, "proofs/Same.lean")
         self.pull(6, "proofs/Other.lean")
-        self.change_main(pace="2\n")
+        self.change_main(pace="3\n")
         self.census()
         code, _, log = self.run_round()
         self.assertEqual((code, self.numbers()), (0, [1, 6]), log)
@@ -301,16 +303,58 @@ class Round(unittest.TestCase):
             self.assertNotIn(git(self.hub, "rev-parse", f"refs/pull/{number}/head:proofs/Same.lean"), have)
 
     def test_pending_earlier_answer_keeps_its_file_turn(self):
-        head = self.pull(1, "proofs/Same.lean", merge=False)
+        head = self.pull(1, "proofs/Same.lean")
         self.pull(2, "proofs/Same.lean")
         self.pull(3, "proofs/Other.lean")
-        self.census(done=[(1, head, 5, "proofs/Same.lean")])
+        when = int(time.time())
+        self.census(done=[(1, head, when, "proofs/Same.lean")])
         code, _, log = self.run_round()
         self.assertEqual((code, self.numbers()), (0, [3]), log)
-        self.census(done=[(1, head, 5, "proofs/Same.lean")], reviewed=[(1, head)])
+        self.census(done=[(1, head, when, "proofs/Same.lean")], reviewed=[(1, head)])
         (self.out / "round-at").write_text("0\n")
         self.assertEqual(self.run_round()[1]["count"], "2")
         self.assertIn(2, self.numbers())
+
+    def test_closed_or_expired_unreported_answer_cannot_reserve_a_path(self):
+        head = self.pull(1, "proofs/Same.lean")
+        self.pull(2, "proofs/Same.lean")
+        for closed in (False, True):
+            with self.subTest(closed=closed):
+                if closed:
+                    git(self.hub, "update-ref", "-d", "refs/pull/1/merge")
+                when = int(time.time()) - (0 if closed else 6 * 3600)
+                self.census(done=[(1, head, when, "proofs/Same.lean")])
+                (self.out / "round-at").write_text("0\n")
+                code, _, log = self.run_round()
+                self.assertEqual((code, self.numbers()), (0, [2]), log)
+
+    def test_backfill_fetches_are_bounded_and_unexamined_heads_keep_their_turns(self):
+        for number in range(1, 13):
+            self.pull(number, "proofs/Same.lean")
+        self.change_main(pace="2\n")
+        self.census()
+        code, _, log = self.run_round()
+        self.assertEqual((code, self.numbers()), (0, [1]), log)
+        self.assertEqual(sum("--depth 2" in read for read in self.reads), 3)
+        self.assertEqual(self.tries(), {1: 1})
+        self.assertEqual((self.t / "asked").read_text().splitlines(), ["proofs/Same.lean"])
+
+    def test_backfill_stops_after_aggregate_budget_eviction(self):
+        self.change_main(pace="2\n")
+        for limit in ("ROUND_BYTES", "ALL"):
+            with self.subTest(limit=limit):
+                self.limits(ROUND_BYTES=80 if limit == "ROUND_BYTES" else 40_000_000, ALL=2)
+                text = "x" * 45 if limit == "ROUND_BYTES" else "S_M0 S_M1"
+                self.pull(1, "proofs/P1.lean", text)
+                self.pull(2, "proofs/P2.lean", text if limit == "ROUND_BYTES" else "S_M2 S_M3")
+                self.pull(3, "proofs/P3.lean")
+                self.census()
+                (self.out / "round-at").write_text("0\n")
+                (self.out / "tried.tsv").write_text("")
+                code, output, log = self.run_round()
+                self.assertEqual((code, output["count"]), (0, "1"), log)
+                self.assertEqual(sum("--depth 2" in read for read in self.reads), 1)
+                self.assertEqual(self.tries(), {1: 1, 2: 1})
 
     def test_head_without_merge_ref_gets_a_deferred_record(self):
         head = self.pull(1, "proofs/P1.lean", merge=False)
@@ -349,14 +393,16 @@ class Round(unittest.TestCase):
                 self.put(name, "changed\n")
                 git(self.hub, "add", "-A")
                 git(self.hub, "commit", "-qm", "changed input", GIT_COMMITTER_DATE="2000-01-01T00:00:00Z")
+                current = git(self.hub, "rev-parse", "main")
                 self.pull(1, "proofs/Deep.a.R1.H1.lean")
                 git(self.hub, "update-ref", "refs/heads/main", read)
                 shutil.rmtree(self.out)
                 self.out.mkdir()
                 self.census()
-                code, output, log = self.run_round()
+                code, output, log = self.run_round(main_after=current)
                 self.assertEqual((code, output["count"]), (0, "0"), log)
                 self.assertIn("checker inputs differ", (self.out / "deferred.tsv").read_text())
+                git(self.hub, "update-ref", "refs/heads/main", read)
                 git(self.hub, "reset", "-q", "--hard", "main")
 
     def test_unrelated_base_change_does_not_defer(self):
@@ -367,14 +413,15 @@ class Round(unittest.TestCase):
             self.put(name, "unrelated change\n")
         git(self.hub, "add", "-A")
         git(self.hub, "commit", "-qm", "docs")
+        current = git(self.hub, "rev-parse", "main")
         self.pull(1, "proofs/P1.lean")
         git(self.hub, "update-ref", "refs/heads/main", read)
         self.census()
-        code, output, log = self.run_round()
+        code, output, log = self.run_round(main_after=current)
         self.assertEqual((code, output["count"]), (0, "1"), log)
 
     def changed_main_round(self, changes, submissions):
-        """Model merge refs based on main after the census read it, with no timestamps or network involved."""
+        """Advance main after checkout and before the ref listing, without network or timestamp comparisons."""
         read = git(self.hub, "rev-parse", "main")
         for name, text in changes.items():
             if text is None:
@@ -383,6 +430,7 @@ class Round(unittest.TestCase):
                 self.put(name, text)
         git(self.hub, "add", "-A")
         git(self.hub, "commit", "-qm", "main advanced")
+        current = git(self.hub, "rev-parse", "main")
         for number, submission in enumerate(submissions, 1):
             self.pull(number, *submission)
         git(self.hub, "update-ref", "refs/heads/main", read)
@@ -390,7 +438,32 @@ class Round(unittest.TestCase):
         shutil.rmtree(self.out)
         self.out.mkdir()
         self.census()
-        return self.run_round()
+        try:
+            return self.run_round(main_after=current)
+        finally:
+            git(self.hub, "update-ref", "refs/heads/main", read)
+            git(self.hub, "reset", "-q", "--hard", "main")
+
+    def test_old_merge_refs_are_checked_against_newer_census_inputs(self):
+        self.pull(1, "proofs/P1.lean")
+        self.put("data/extra.json", '{}\n')
+        tool = self.hub / "tools/proof_checkout.py"
+        tool.write_text(tool.read_text() + "\n# a checker change already read by the census\n")
+        git(self.hub, "add", "-A")
+        git(self.hub, "commit", "-qm", "inputs landed before census")
+        self.census()
+        code, _, log = self.run_round()
+        self.assertEqual((code, self.numbers()), (0, [1]), log)
+        self.assertEqual(len(self.diffs), 1)
+        self.assertFalse(any("--depth 1" in read for read in self.reads))
+
+    def test_global_input_change_stops_backfill(self):
+        self.change_main(pace="2\n")
+        code, output, log = self.changed_main_round({"data/extra.json": '{}\n'},
+                                                  [(f"proofs/P{n}.lean",) for n in range(1, 9)])
+        self.assertEqual((code, output["count"]), (0, "0"), log)
+        self.assertEqual(sum("--depth 2" in read for read in self.reads), 1)
+        self.assertEqual(self.tries(), {1: 1, 2: 1})
 
     def test_same_name_proof_blob_change_defers(self):
         code, output, log = self.changed_main_round(
@@ -517,12 +590,12 @@ for attempt in 1 2 3; do record "$BC/prepared" "$PR" "$MERGE" "$HEAD"; done
         self.assertEqual([(int(r[1]), r[4]) for r in self.rows()], [(1, "-"), (2, "proofs/P2.lean"), (3, "-")])
 
     def test_a_pull_request_that_cannot_be_prepared_stops_nobody(self):
+        for number in (1, 2, 3):
+            self.pull(number, f"proofs/P{number}.lean")
         tool = self.hub / "tools/proof_checkout.py"
         tool.write_text(tool.read_text() + "\nreal = lint_prerequisites\ndef lint_prerequisites(name):\n"
                         "    if 'P1' in name: raise ValueError('caf\\udce9')\n    return real(name)\n")
         git(self.hub, "commit", "-qam", "a fault for one name")
-        for number in (1, 2, 3):
-            self.pull(number, f"proofs/P{number}.lean")
         git(self.hub, "update-ref", "refs/pull/3/merge", "refs/pull/2/merge")   # GitHub has not made its new one yet
         self.census()
         code, output, log = self.run_round()
@@ -543,7 +616,7 @@ for attempt in 1 2 3; do record "$BC/prepared" "$PR" "$MERGE" "$HEAD"; done
     def test_what_reached_main_after_it_was_read(self):
         """main is read before the refs: without this, the linter would ask for a statement that is merged, or not know
         the problem."""
-        why = "checker inputs differ between the census snapshot and the PR base"
+        why = "checker inputs differ between the census snapshot and current main"
         for landed, names in (("statements/Fresh.x.lean", ["proofs/Fresh.x.lean", "reductions/Fresh.x.R1.lean"]),
                               ("reductions/Base.b.R7.lean", ["proofs/Base.b.R7.H1.lean"]),
                               ("content/proposals/Fresh.x.json", ["statements/Fresh.x.lean"]),
@@ -557,16 +630,19 @@ for attempt in 1 2 3; do record "$BC/prepared" "$PR" "$MERGE" "$HEAD"; done
                 git(self.hub, "add", "-A")
                 read = git(self.hub, "rev-parse", "main")
                 git(self.hub, "commit", "-qm", "landed")
+                current = git(self.hub, "rev-parse", "main")
                 for number, name in enumerate(names, 1):
                     self.pull(number, name)
                 git(self.hub, "update-ref", "refs/heads/main", read)
                 self.census()
-                code, _, log = self.run_round()
-                self.assertEqual((code, self.numbers()), (0, [9]), log)
+                code, output, log = self.run_round(main_after=current)
+                self.assertEqual((code, self.numbers() if output["count"] != "0" else []),
+                                 (0, [] if landed.startswith("data/") else [9]), log)
                 for number in range(1, len(names) + 1):
                     self.assertIn(f"#{number}: {why}", self.summary)
                     git(self.hub, "update-ref", "-d", f"refs/pull/{number}/head")
                     git(self.hub, "update-ref", "-d", f"refs/pull/{number}/merge")
+                git(self.hub, "update-ref", "refs/heads/main", read)
                 git(self.hub, "reset", "-q", "--hard", "main")
 
     def test_a_round_with_nothing_left_counts_its_tries(self):
@@ -596,6 +672,11 @@ for attempt in 1 2 3; do record "$BC/prepared" "$PR" "$MERGE" "$HEAD"; done
         for number, name, there in ((1, "P1", False), (2, "P2", False), (3, "P3", True), (5, "A", False)):
             blob = git(self.hub, "rev-parse", f"refs/pull/{number}/head:proofs/{name}.lean")
             (self.assertIn if there else self.assertNotIn)(blob, have)
+        (self.out / "round-at").write_text("0\n")
+        (self.out / "tried.tsv").write_text("")
+        code, output, log = self.run_round(no_api="1")
+        self.assertEqual((code, output), (1, {}), log)
+        self.assertEqual(self.tries(), {})
 
     def test_explicitly_permitted_large_proof_is_checked(self):
         name = "Erdos743.erdos_743.variants.almost_linear_degree"
@@ -720,12 +801,19 @@ import os, sys
 from pathlib import Path
 args = sys.argv[1:]
 url = next(a for a in args if a.startswith(('repos/', 'search/')))
+with (Path(os.environ['FIXTURE']) / 'api-reads').open('a') as log:
+    print(url, file=log)
 mode = os.environ.get('FAIL_READ', '')
 if 'artifacts?name=bcensus' in url:
     if mode == 'prev-list': sys.exit(1)
     print('1\\t7')
 elif 'artifacts?name=bv-' in url:
     if mode == 'shard': sys.exit(1)
+    if mode in ('expired', 'expired-after-page', 'page-limit'):
+        expired = mode == 'expired' or (mode == 'expired-after-page' and not url.endswith('page=1'))
+        for i in range(10): print(f'{100 + i}\\t8\\t{str(expired).lower()}')
+elif url.endswith('/actions/runs/8'):
+    pass  # an untrusted artifact cannot replace a trusted shard's history
 elif url.endswith('/actions/runs/7'):
     if mode == 'trust': sys.exit(1)
     print('7')
@@ -744,11 +832,13 @@ elif '/contents/queue.tsv?' in url:
     if mode == 'queue': sys.exit(1)
     if mode == 'partial-queue': print('truncated')
 elif '/contents/flaghold.tsv?' in url:
-    sys.exit(1)
+    if mode == 'holds': sys.exit(1)
 elif 'check-proof.yml/runs?' in url:
     if mode == 'rejections':
         print('check-proof #3\\t' + 'd' * 40 + '\\t2026-12-21T23:30:00Z\\tfailure')
         sys.exit(1)  # first page arrived, second page failed
+    if 'status=failure' in url and 'created=2026-12-21T16:00:00Z..' in url:
+        print('check-proof #4\\t' + 'e' * 40 + '\\t2026-12-21T16:05:00Z\\tfailure')
 elif not url.startswith('search/'):
     raise AssertionError(url)
 ''',
@@ -760,6 +850,7 @@ elif not url.startswith('search/'):
 
     def run_census(self, fail=""):
         shutil.rmtree(self.out, ignore_errors=True)
+        (self.t / "api-reads").write_text("")
         with zipfile.ZipFile(self.t / "prev.zip", "w") as archive:
             for name, value in self.previous.items():
                 archive.writestr(name, value)
@@ -778,11 +869,66 @@ elif not url.startswith('search/'):
         for fail, marker in (("prev-list", "prev-ok"), ("prev-zip", "prev-ok"), ("trust", "prev-ok"),
                              ("shard", "artifacts-ok"), ("checkpoint", "checkpoint-ok"),
                              ("queue", "checkpoint-ok"), ("partial-done", "checkpoint-ok"),
-                             ("partial-queue", "checkpoint-ok"), ("rejections", "rejections-ok")):
+                             ("partial-queue", "checkpoint-ok"), ("holds", "checkpoint-ok"),
+                             ("rejections", "rejections-ok")):
             with self.subTest(fail=fail):
                 result = self.run_census(fail)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertFalse((self.out / marker).exists())
+
+    def test_legacy_rejection_gap_recovers_before_strict_publication(self):
+        self.previous["rej-partial.tsv"] = "3\t" + "d" * 40 + "\t2026-12-21T15:00:00Z\n"
+        del self.previous["rej.tsv"]
+        self.previous["rejection-gaps.tsv"] = "failure\t1797868800\t1797869700\n"
+        for fail in ("rejections", ""):
+            with self.subTest(fail=fail):
+                result = self.run_census(fail)
+                if fail:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse((self.out / "rejections-ok").exists())
+                    self.assertTrue((self.out / "rejection-gaps.tsv").exists())
+                else:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual((self.out / "prev-ok").read_text(), "ok\n")
+                    self.assertEqual((self.out / "rejections-ok").read_text(), "ok\n")
+                    self.assertFalse((self.out / "rejection-gaps.tsv").exists())
+                    self.assertIn("3\t" + "d" * 40, (self.out / "rej.tsv").read_text())
+                    self.assertIn("4\t" + "e" * 40, (self.out / "rej.tsv").read_text())
+
+    def test_hold_read_requires_successful_git_fallback_in_strict_mode(self):
+        for available in (False, True):
+            with self.subTest(available=available):
+                (self.bin / "git").write_text(f'''#!/bin/bash
+case "$*" in
+  'init '*|*' fetch '*) exit 0 ;;
+  *' rev-parse '*) echo {'b' * 40} ;;
+  *' cat-file blob '*':done.list') echo pr.2.{'c' * 40} ;;
+  *' cat-file blob '*':queue.tsv') exit 0 ;;
+  *' cat-file blob '*':flaghold.tsv') exit {0 if available else 1} ;;
+  *' show '*) echo 1797897540 ;;
+  *) exit 1 ;;
+esac
+''')
+                result = self.run_census("holds")
+                self.assertEqual(result.returncode == 0, available, result.stdout + result.stderr)
+                self.assertEqual((self.out / "checkpoint-ok").exists(), available)
+
+    def test_retired_shards_stop_at_expired_pages(self):
+        for mode, pages in (("expired", 1), ("expired-after-page", 2)):
+            with self.subTest(mode=mode):
+                result = self.run_census(mode)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((self.out / "artifacts-ok").read_text(), "ok\n")
+                reads = (self.t / "api-reads").read_text().splitlines()
+                self.assertEqual(sum('artifacts?name=bv-' in url for url in reads), pages)
+                self.assertFalse(any('/artifacts/10' in url for url in reads))
+
+    def test_artifact_page_limit_fails_closed_when_live_history_is_unresolved(self):
+        result = self.run_census("page-limit")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.out / "artifacts-ok").exists())
+        reads = (self.t / "api-reads").read_text().splitlines()
+        self.assertEqual(sum('artifacts?name=bv-' in url for url in reads), 3)
 
     def test_partial_previous_artifact_is_not_replaced_with_empty_history(self):
         self.previous["tried.tsv"] = "1\t" + "a" * 40 + "\t3\t100\n"

@@ -66,9 +66,7 @@ class Base(fixtures.Round):
 
 
 def moved(name, pull, path, text, deferred, rebuilt):
-    # One snapshot: no second main read after listing. A rebuilt merge ref exposes
-    # its newer base; an unchanged ref still agrees with the census checkout.
-    deferred = deferred and rebuilt
+    # The current main is read with the refs, whether GitHub rebuilt the merge ref or not.
     def test(self):
         self.pull(1, pull, "import OMAStatements.S_Deep_a\ntheorem OMA.solution : Q := trivial\n" if "Imports" in pull else
                   "theorem OMA.solution : Q := trivial\n")
@@ -76,14 +74,16 @@ def moved(name, pull, path, text, deferred, rebuilt):
         self.census()
         self.assertEqual(self.taken(), [] if deferred else [1])
         self.assertEqual(self.main_reads, 1)
-        self.assertFalse(any("refs/heads/main" in read for read in self.reads))
+        self.assertEqual(sum("ls-remote" in read and "refs/heads/main" in read for read in self.reads), 1)
+        self.assertEqual(sum("--depth 1" in read for read in self.reads), 1)
+        self.assertEqual(len(self.diffs), 1)
     test.__name__ = f"test_1_{name}_{'merge_ref_rebuilt' if rebuilt else 'merge_ref_as_before'}"
     test.__doc__ = f"(1) {pull}; {path} lands after the census read main: {'deferred' if deferred else 'still checked'}"
     return test
 
 
 class Finding1(Base):
-    """Defer when the PR merge base and the census snapshot disagree on checker inputs."""
+    """Defer when current main and the census snapshot disagree on checker inputs."""
 
 
 STEP, REDUCTION = "proofs/Deep.a.R1.H1.lean", "reductions/Deep.a.R1.lean"

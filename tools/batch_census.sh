@@ -44,7 +44,7 @@ trusted() {  # $1 run id: a run of batch-check.yml on main, not from a pull requ
 # shard in legacy mode. Strict rounds require every artifact read to complete before publication.
 ARTIFACT_DEADLINE=$(( $(date -u +%s) + ${CENSUS_ARTIFACT_BUDGET:-300} ))
 newest() {  # $1 artifact name, $2 directory: 0 read, 1 failed, 2 no trusted artifact in a successful listing
-  local A AID RID EXPIRED TRY status page=1
+  local A AID RID EXPIRED TRY status live page=1
   while true; do
     for TRY in 1 2 3; do
       if (( $(date -u +%s) >= ARTIFACT_DEADLINE )); then
@@ -54,10 +54,12 @@ newest() {  # $1 artifact name, $2 directory: 0 read, 1 failed, 2 no trusted art
       if (( TRY == 3 )); then echo "census: warning: cannot list artifacts named $1, skipped" >&2; return 1; fi
       sleep $(( ${CENSUS_RETRY_PAUSE:-10} * TRY ))
     done
+    live=0
     while IFS=$'\t' read -r AID RID EXPIRED; do
       [[ $EXPIRED != true ]] || continue
-      if [[ ${EARLY_SEED:-0} == 1 && $RID == "${GITHUB_RUN_ID:-}" ]]; then continue; fi
       [ -n "$AID" ] || continue
+      live=1
+      if [[ ${EARLY_SEED:-0} == 1 && $RID == "${GITHUB_RUN_ID:-}" ]]; then continue; fi
       status=0; trusted "$RID" || status=$?
       if (( status )); then
         [[ $STRICT != 1 || $status != 2 ]] || return 1
@@ -67,8 +69,13 @@ newest() {  # $1 artifact name, $2 directory: 0 read, 1 failed, 2 no trusted art
       timeout 120 gh api "repos/$REPO/actions/artifacts/$AID/zip" > "$2/a.zip" && (cd "$2" && unzip -o -q a.zip) && { echo "$1: run $RID"; return 0; }
       [[ $STRICT != 1 ]] || return 1   # never substitute an older artifact for an unreadable newest one
     done <<< "$A"
+    # Newest-first listings of retired shards can contain hundreds of expired pages.
+    (( live )) || return 2
     # Only page further if no trusted copy was found: a full first page is not proof of absence.
     [[ $STRICT == 1 && -n $A && $(printf '%s\n' "$A" | wc -l) -ge 10 ]] || return 2
+    if (( page >= 3 )); then
+      echo "census: warning: artifact page limit reached, $1 not read" >&2; return 1
+    fi
     page=$((page + 1))
   done
 }
@@ -136,7 +143,9 @@ if newest bcensus "$T/prev"; then
   else
     : > "$OUT/tried.tsv"; echo 0 > "$OUT/round-at"
   fi
-  [[ ! -e "$T/prev/rejection-gaps.tsv" && ! -e "$T/prev/rej-partial.tsv" ]] || prev_ok=0
+  # Strict rounds may replay a valid legacy gap; rejections-ok still requires full recovery below.
+  [[ $STRICT == 1 && -s "$T/prev/rejection-gaps.tsv" ||
+     ( ! -e "$T/prev/rejection-gaps.tsv" && ! -e "$T/prev/rej-partial.tsv" ) ]] || prev_ok=0
   if (( prev_ok )); then echo ok > "$OUT/prev-ok"; fi
 fi
 : > "$OUT/routes.tsv"
@@ -289,7 +298,7 @@ read_api_checkpoint() {
     timeout 60 gh api -H 'Accept: application/vnd.github.raw+json' "repos/$REPO/contents/queue.tsv?ref=$STATE_SHA" > "$T/queue.tmp" &&
       mv "$T/queue.tmp" "$T/merger-queue" || return 1
     timeout 3 gh api -H 'Accept: application/vnd.github.raw+json' "repos/$REPO/contents/flaghold.tsv?ref=$STATE_SHA" > "$T/holds.tmp" 2>/dev/null &&
-      mv "$T/holds.tmp" "$T/merger-holds" || true
+      mv "$T/holds.tmp" "$T/merger-holds" || { [[ $STRICT != 1 ]] || return 1; }
   fi
 }
 read_git_checkpoint() {
@@ -308,14 +317,15 @@ read_git_checkpoint() {
     git -C "$store" cat-file blob "$revision:queue.tsv" > "$T/queue.tmp" &&
       mv "$T/queue.tmp" "$T/merger-queue" || return 1
     git -C "$store" cat-file blob "$revision:flaghold.tsv" > "$T/holds.tmp" 2>/dev/null &&
-      mv "$T/holds.tmp" "$T/merger-holds" || true
+      mv "$T/holds.tmp" "$T/merger-holds" || { [[ $STRICT != 1 ]] || return 1; }
   fi
   echo "census: read merger checkpoint $revision through git"
 }
 rm -f "$T/merger-done" "$T/merger-queue" "$T/merger-holds"
 if read_api_checkpoint || read_git_checkpoint; then
   # A stale or partial checkpoint cannot establish what is still waiting for the merger.
-  if recent_checkpoint && [[ -f "$T/merger-done" && -f "$T/merger-queue" ]]; then
+  if recent_checkpoint && [[ -f "$T/merger-done" && -f "$T/merger-queue" ]] &&
+      [[ $STRICT != 1 || -f "$T/merger-holds" ]]; then
     if python3 -I - "$T" <<'PY'
 import pathlib, re, sys
 root = pathlib.Path(sys.argv[1])

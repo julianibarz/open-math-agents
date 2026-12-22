@@ -38,6 +38,8 @@ from urllib.parse import quote
 
 SHARDS = 16         # jobs at most (tools/batch_check_yml.py SHARDS)
 MOST = 240          # pull requests in one round at most, whatever the control file says
+BACKFILL = 3        # merge-commit fetches per round at most, including listing retries
+PENDING = 6 * 3600  # an unreported answer reserves its path for at most the census recovery window
 TIMES = 3           # rounds that may take a pull request without a verdict before it is taken once a day only
 DAY = 86400
 OWN = 500           # merged files the checks of one pull request may read
@@ -213,7 +215,7 @@ def file_limit(name):
 
 
 def main_changes(current_main):
-    """Changed blobs since the census checkout, once per distinct main used by a PR merge ref.
+    """Changed blobs between the census checkout and the current main read with the PR refs, once per round.
 
     Raw, recursive, rename-free output includes additions, removals and same-name replacements; comparing
     inventories of path names would miss a shorter proof replacing the old blob. No blobs are fetched here.
@@ -238,7 +240,7 @@ def module_paths(names):
     return modules
 
 
-def files(taken, merges, seen, unreported, used_before=(), bytes_before=0, changed_bases=None):
+def files(taken, merges, seen, unreported, module, changed, used_before=(), bytes_before=0):
     """({key: its file, or "-" when the merge changes something else}, the merged files their checks read, {key: why it
     is left out of this round}), all fetched.
 
@@ -246,11 +248,10 @@ def files(taken, merges, seen, unreported, used_before=(), bytes_before=0, chang
     seven times in a row), and a check reads a few: those the linter wants (tools/proof_checkout.py) and every module
     of theirs that a file names, directly or not. A module main does not have stays missing, as in a full checkout."""
     from proof_checkout import lint_prerequisites
-    module = module_paths(local("ls-tree", "-z", "--name-only", "HEAD", "statements/", "reductions/").split("\0"))
     path, needs, used, sizes, parents, left, dependencies = {}, {}, {}, {}, {}, {}, {}
-    changed_bases = {} if changed_bases is None else changed_bases
-    changed_modules = {}
-    stale = "checker inputs differ between the census snapshot and the PR base"
+    changed_modules = module_paths(changed)
+    budget_full = False
+    stale = "checker inputs differ between the census snapshot and current main"
 
     def leave(key, why):
         left[key] = why
@@ -271,15 +272,10 @@ def files(taken, merges, seen, unreported, used_before=(), bytes_before=0, chang
             change = change.split("\0")[:-1]
             if not any(name.startswith(("proofs/", "statements/", "reductions/")) for name in change[1::2]):
                 continue
-            base = parents[merge][0]
-            if base not in changed_bases:
-                changed_bases[base] = main_changes(base)
-            changed = changed_bases[base]
             if any(name.startswith("data/") or name in CHECK_TOOLS or name.rsplit("/", 1)[-1] in LEAN_CHECK_TOOLS
                    for name in changed):
                 leave(key, stale)
                 continue
-            changed_modules.setdefault(base, module_paths(changed))
             dependencies[key] = set(change[1::2])  # includes statements, even though --base-paths emits none for them
             for name in change[1::2]:
                 if FILE.fullmatch(name):
@@ -318,11 +314,13 @@ def files(taken, merges, seen, unreported, used_before=(), bytes_before=0, chang
         except Exception as error:   # whatever one pull request holds, the others are checked
             leave(key, f"not prepared ({type(error).__name__}: {str(error)[:200]!a})")
     while sizes and bytes_before + sum(sizes.values()) > ROUND_BYTES:
+        budget_full = True
         most = max(sizes, key=sizes.get)
         leave(most, f"the round's files have more than {ROUND_BYTES:,} bytes together, {sizes[most]:,} of them in its own")
     read = {}
     while True:
         while used and len(set(used_before).union(*used.values())) > ALL:
+            budget_full = True
             most = max(used, key=lambda key: len(used[key]))
             leave(most, f"the round's checks would read more than {ALL} merged files, {len(used[most])} of them for it")
         want = {i for key in path for i in (*needs[key], *used[key].values())}
@@ -335,16 +333,15 @@ def files(taken, merges, seen, unreported, used_before=(), bytes_before=0, chang
         for key in list(path):
             try:
                 more = set()
-                base = parents[merges[key]][0]
                 for blob in {*needs[key], *used[key].values()}:
                     if blob not in read:
                         read[blob] = set(re.findall(r"\b[SR]_[A-Za-z0-9_]+", local("cat-file", "blob", blob)))
                     more |= {name for word in read[blob]
-                             for name in (*module.get(word, ()), *changed_modules[base].get(word, ()))}
+                             for name in (*module.get(word, ()), *changed_modules.get(word, ()))}
                 dependencies[key].update(more)
                 dependencies[key].update(used[key])
                 more -= {*used[key], path[key]}
-                if changed_bases[base] & dependencies[key]:
+                if changed & dependencies[key]:
                     leave(key, stale)
                 elif len(used[key]) + len(more) > OWN:
                     leave(key, f"its checks would read more than {OWN} merged files")
@@ -354,17 +351,31 @@ def files(taken, merges, seen, unreported, used_before=(), bytes_before=0, chang
             except Exception as error:
                 leave(key, f"not prepared ({type(error).__name__}: {str(error)[:200]!a})")
         if not found:
-            return path, sorted(set().union(*used.values())), left, sum(sizes.values())
+            return path, sorted(set().union(*used.values())), left, sum(sizes.values()), budget_full
 
 
 def read_round(out, count, first, hints, hold, now):
     """([(number, head, merge commit, file)] of this round, the merged files their checks read, {key: why left out})."""
-    changed_bases = {}  # shared across PRs, backfill chunks and listing retries: one diff per main revision
+    changed = None
+    remaining = BACKFILL
+    module = module_paths(local("ls-tree", "-z", "--name-only", "HEAD", "statements/", "reductions/").split("\0"))
     for attempt in range(3):
         refs = {"head": {}, "merge": {}}
-        for row in remote("ls-remote", "origin", "refs/pull/*/head", "refs/pull/*/merge").splitlines():
+        current_main = None
+        for row in remote("ls-remote", "origin", "refs/heads/main", "refs/pull/*/head", "refs/pull/*/merge").splitlines():
+            if found := re.fullmatch(r"([0-9a-f]{40})\trefs/heads/main", row):
+                current_main = found[1]
             if found := re.fullmatch(r"([0-9a-f]{40})\trefs/pull/([1-9]\d*)/(head|merge)", row):
                 refs[found[3]][found[2]] = found[1]
+        if current_main is None:
+            raise Failed("current main missing from the ref listing")
+        if changed is None:
+            if current_main != local("rev-parse", "HEAD").strip():
+                remote("fetch", "-q", "--no-tags", "--no-write-fetch-head", "--depth", "1", "--filter=blob:none",
+                       "origin", current_main)
+            changed = main_changes(current_main)
+        global_change = any(name.startswith("data/") or name in CHECK_TOOLS or name.rsplit("/", 1)[-1] in LEAN_CHECK_TOOLS
+                            for name in changed)
         # GitHub keeps refs/pull/<n>/merge only while the pull request is open and can be merged.
         merges = {(number, refs["head"][number]): merge for number, merge in refs["merge"].items()
                   if number in refs["head"]}
@@ -376,19 +387,21 @@ def read_round(out, count, first, hints, hold, now):
         reviewed = heads(out / "reviewed.tsv")
         unreported = {}
         for key, value in heads(out / "done.tsv").items():
-            if key not in reviewed and refs["head"].get(key[0]) == key[1] and len(value) > 1 and value[1].startswith("proofs/"):
+            if (key not in reviewed and key in merges and len(value) > 1 and value[1].startswith("proofs/")
+                    and 0 <= now - int(value[0]) < PENDING):
                 name = value[1]
                 unreported[name] = min(int(key[0]), unreported.get(name, int(key[0])))
         rows, used, seen, total_bytes = [], set(), set(), 0
         try:
-            while candidates and len(rows) < count:
-                # Describe another bounded chunk until the round is full. Duplicates and unrelated PRs do not
-                # spend its allowance; files filters them before fetching any submitted blobs.
+            while candidates and len(rows) < count and remaining:
+                # Backfill within a fixed fetch budget. Unexamined PRs keep their turns and retry counts.
+                remaining -= 1
                 width = count - len(rows)
                 taken, candidates = candidates[:width], candidates[width:]
                 remote("fetch", "-q", "--no-tags", "--no-write-fetch-head", "--depth", "2", "--filter=blob:none", "--stdin",
                        "origin", lines=[f"+{merges[key]}:refs/oma/m/{key[0]}" for key in taken])
-                path, more, deferred, byte_count = files(taken, merges, seen, unreported, used, total_bytes, changed_bases)
+                path, more, deferred, byte_count, budget_full = files(taken, merges, seen, unreported, module, changed,
+                                                                    used, total_bytes)
                 left.update(deferred)
                 used.update(more)
                 total_bytes += byte_count
@@ -396,8 +409,10 @@ def read_round(out, count, first, hints, hold, now):
                     if name != "-":
                         seen.add(name)
                     rows.append((*key, merges[key], name))
+                if global_change or budget_full:
+                    break
         except Failed as error:
-            if attempt == 2 or waited > PATIENCE / 2:
+            if attempt == 2 or not remaining or waited > PATIENCE / 2:
                 raise
             log(f"merge commits changed since the listing ({error}): listed again")
             continue
