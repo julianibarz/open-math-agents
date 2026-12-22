@@ -1,0 +1,219 @@
+"""Local object plumbing only: no network, commits to a branch, or pushes."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+import writer_handoff as handoff
+
+
+class HandoffTest(unittest.TestCase):
+    def setUp(self):
+        self.temporary = TemporaryDirectory(dir=ROOT)
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.producer, self.consumer = self.root / 'producer', self.root / 'consumer'
+        self.spool = self.root / 'spool'
+        self.environment = patch.dict(os.environ, {
+            'OMA_PUBLISHER_MIRROR': '1', 'OMA_LANE_OBJECT_DIR': str(self.spool),
+            'OMA_LANE_OBJECT_URL': '', 'GIT_ALLOW_PROTOCOL': 'file', 'GIT_TERMINAL_PROMPT': '0',
+            'GIT_AUTHOR_NAME': 'Fixture', 'GIT_AUTHOR_EMAIL': 'fixture@example.test',
+            'GIT_COMMITTER_NAME': 'Fixture', 'GIT_COMMITTER_EMAIL': 'fixture@example.test'})
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
+        for repo in (self.producer, self.consumer):
+            self.git(self.root, 'init', '-q', repo)
+        self.blob = self.git(self.producer, 'hash-object', '-w', '--stdin', data=b'by\n  exact True.intro\n')
+        self.request = self.root / 'request.json'
+        self.request.write_text(json.dumps({'files': [{'path': 'proofs/fixture.lean', 'blob': self.blob}]}))
+
+    def git(self, repo, *args, data=None):
+        return subprocess.run(['git', '--no-lazy-fetch', '-C', str(repo), *map(str, args)], input=data,
+                              capture_output=True, check=True).stdout.decode().strip()
+
+    def offer(self, lane='site', head=''):
+        handoff.offer_pack(self.producer, lane, head, self.request)
+        return json.loads(self.request.read_text())['object_pack']
+
+    def hydrate(self, digest):
+        handoff.hydrate_packs(self.consumer, [{'landing': {'object_pack': digest}}])
+
+    def test_roundtrip_and_replay(self):
+        digest = self.offer()
+        self.assertEqual(hashlib.sha256((self.spool / (digest + '.pack')).read_bytes()).hexdigest(), digest)
+        self.hydrate(digest)
+        self.assertEqual(self.git(self.consumer, 'cat-file', '-p', self.blob), 'by\n  exact True.intro')
+        with patch.object(handoff, 'download', side_effect=AssertionError('replay downloaded')):
+            self.hydrate(digest)
+        self.assertEqual(len(list((self.consumer / '.git/objects/pack').glob('*.pack'))), 1)
+
+    def test_disabled_is_no_io(self):
+        with patch.dict(os.environ, {'OMA_PUBLISHER_MIRROR': '0'}):
+            handoff.offer_pack('/missing', 'site', '', '/missing')
+            handoff.hydrate_packs('/missing', [])
+            self.assertEqual(handoff.prune_spool([], complete=True), 0)
+        self.assertFalse(self.spool.exists())
+
+    def test_missing_objects_do_not_lazy_fetch_or_admit(self):
+        self.git(self.producer, 'remote', 'add', 'origin', 'https://invalid.example/repo')
+        self.git(self.producer, 'config', 'remote.origin.promisor', 'true')
+        self.git(self.producer, 'config', 'extensions.partialClone', 'origin')
+        self.request.write_text(json.dumps({'files': [{'blob': '0' * 40}]}))
+        original = self.request.read_bytes()
+        with self.assertRaises(handoff.Hold):
+            self.offer()
+        self.assertEqual(self.request.read_bytes(), original)
+        self.assertFalse(list(self.spool.glob('*.pack')))
+
+    def test_every_git_child_disables_lazy_fetch(self):
+        original = handoff.subprocess.Popen
+        calls = []
+
+        def track(command, **kwargs):
+            calls.append((command, kwargs))
+            return original(command, **kwargs)
+
+        with patch.object(handoff.subprocess, 'Popen', side_effect=track):
+            self.hydrate(self.offer())
+        self.assertTrue(calls)
+        for command, kwargs in calls:
+            self.assertIn('--no-lazy-fetch', command)
+            self.assertEqual(kwargs['env']['GIT_NO_LAZY_FETCH'], '1')
+
+    def test_producer_byte_limit_leaves_request_unchanged(self):
+        original = self.request.read_bytes()
+        with patch.object(handoff, 'MAX_PACK_BYTES', 32):
+            with self.assertRaisesRegex(handoff.Hold, 'bound'):
+                self.offer()
+        self.assertEqual(self.request.read_bytes(), original)
+        self.assertFalse(list(self.spool.glob('*.pack')))
+
+    def test_consumer_uses_same_byte_limit(self):
+        digest = self.offer()
+        with patch.object(handoff, 'MAX_PACK_BYTES', 32):
+            with self.assertRaises(handoff.Hold):
+                self.hydrate(digest)
+        self.assertFalse((self.consumer / '.git' / ('oma-pack-' + digest)).exists())
+
+    def test_same_expanded_limit_applies_at_producer_and_consumer(self):
+        original = self.request.read_bytes()
+        with patch.object(handoff, 'MAX_EXPANDED_BYTES', 1):
+            with self.assertRaisesRegex(handoff.Hold, 'expanded'):
+                self.offer()
+        self.assertEqual(self.request.read_bytes(), original)
+        digest = self.offer()
+        with patch.object(handoff, 'MAX_EXPANDED_BYTES', 1):
+            with self.assertRaisesRegex(handoff.Hold, 'expanded'):
+                self.hydrate(digest)
+
+    def test_object_count_bound_during_enumeration(self):
+        other = self.git(self.producer, 'hash-object', '-w', '--stdin', data=b'other')
+        self.request.write_text(json.dumps({'files': [{'blob': self.blob}, {'blob': other}]}))
+        with patch.object(handoff, 'MAX_PACK_OBJECTS', 1):
+            with self.assertRaisesRegex(handoff.Hold, 'count'):
+                self.offer()
+        self.assertFalse(self.spool.exists())
+
+    def test_bad_pack_header_cannot_bypass_consumer_count_limit(self):
+        self.spool.mkdir()
+        packed = struct.pack('>4sII', b'PACK', 2, handoff.MAX_PACK_OBJECTS + 1) + b'0' * 20
+        digest = hashlib.sha256(packed).hexdigest()
+        (self.spool / (digest + '.pack')).write_bytes(packed)
+        with self.assertRaisesRegex(handoff.Hold, 'bounds'):
+            self.hydrate(digest)
+
+    def test_corrupt_pack_is_not_imported(self):
+        digest = self.offer()
+        packed = (self.spool / (digest + '.pack')).read_bytes()
+        corrupt = packed[:15] + bytes([packed[15] ^ 1]) + packed[16:]
+        bad_digest = hashlib.sha256(corrupt).hexdigest()
+        (self.spool / (bad_digest + '.pack')).write_bytes(corrupt)
+        with self.assertRaises(handoff.Hold):
+            self.hydrate(bad_digest)
+        self.assertFalse(list((self.consumer / '.git/objects/pack').glob('*.pack')))
+
+    def test_aggregate_spool_cap_before_admission(self):
+        self.spool.mkdir()
+        (self.spool / 'reserved').write_bytes(b'x' * 128)
+        with patch.object(handoff, 'MAX_SPOOL_BYTES', 128):
+            with self.assertRaisesRegex(handoff.Hold, 'capacity'):
+                self.offer()
+        self.assertNotIn('object_pack', json.loads(self.request.read_text()))
+
+    def test_import_object_bytes_and_pack_count_caps(self):
+        digest = self.offer()
+        for key in ('MAX_REPO_BYTES', 'MAX_REPO_PACKS'):
+            with self.subTest(key=key), patch.object(handoff, key, 0):
+                with self.assertRaisesRegex(handoff.Hold, 'capacity'):
+                    self.hydrate(digest)
+        self.assertFalse(list((self.consumer / '.git/objects/pack').glob('*.pack')))
+
+    def test_marker_without_pack_rehydrates(self):
+        digest = self.offer()
+        marker = self.consumer / '.git' / ('oma-pack-' + digest)
+        marker.write_text('0' * 40 + '\n')
+        self.hydrate(digest)
+        self.assertNotEqual(marker.read_text().strip(), '0' * 40)
+
+    def test_batch_history_handoff_does_not_make_checkout_shallow(self):
+        base_tree = self.git(self.producer, 'mktree', data=b'')
+        base = self.git(self.producer, 'commit-tree', base_tree, '-m', 'base')
+        # The base is independently supplied by the publisher mirror.
+        self.assertEqual(self.git(self.consumer, 'mktree', data=b''), base_tree)
+        # Fixed timestamps keep the independently created base object identical.
+        self.git(self.consumer, 'hash-object', '-t', 'commit', '-w', '--stdin',
+                 data=subprocess.run(['git', '-C', str(self.producer), 'cat-file', 'commit', base],
+                                     capture_output=True, check=True).stdout)
+        tree = self.git(self.producer, 'mktree', data=f'100644 blob {self.blob}\tfixture.lean\n'.encode())
+        head = self.git(self.producer, 'commit-tree', tree, '-p', base, '-m', 'head')
+        request = json.loads(self.request.read_text())
+        request['checked_base'] = base
+        self.request.write_text(json.dumps(request))
+        self.hydrate(self.offer('batch', head))
+        self.assertEqual(self.git(self.consumer, 'rev-parse', head + '^'), base)
+        self.assertFalse((self.consumer / '.git/shallow').exists())
+
+    def test_retirement_requires_complete_set_and_protects_pending_and_new(self):
+        digest = self.offer()
+        old = self.spool / (digest + '.pack')
+        now = time.time()
+        os.utime(old, (now - 7200, now - 7200))
+        self.assertEqual(handoff.prune_spool([], now=now), 0)
+        self.assertEqual(handoff.prune_spool([digest], complete=True, now=now), 0)
+        self.assertTrue(old.exists())
+        recent = self.spool / ('1' * 64 + '.pack')
+        recent.write_bytes(b'new')
+        self.assertEqual(handoff.prune_spool([], complete=True, now=now), 1)
+        self.assertTrue(recent.exists())
+
+    def test_offer_reuses_and_refreshes_existing_digest(self):
+        digest = self.offer()
+        packed = self.spool / (digest + '.pack')
+        os.utime(packed, (1, 1))
+        self.assertEqual(self.offer(), digest)
+        self.assertGreater(packed.stat().st_mtime, time.time() - 5)
+        self.assertEqual(len(list(self.spool.glob('*.pack'))), 1)
+
+    def test_stale_producer_temporaries_are_reclaimed_under_lock(self):
+        self.spool.mkdir()
+        orphan = self.spool / 'oma-handoff-verify-tmporphan'
+        orphan.mkdir()
+        (orphan / 'pack.idx').write_bytes(b'x')
+        temporary = self.spool / 'oma-handoff-pack-tmporphan.tmp'
+        temporary.write_bytes(b'x')
+        self.offer()
+        self.assertFalse(orphan.exists())
+        self.assertFalse(temporary.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

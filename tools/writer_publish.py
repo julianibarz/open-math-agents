@@ -28,6 +28,7 @@ from merger_turn import first_writer_blocker, writer_blockers, writer_turn_clear
 import publication_guard
 import writer_paths
 import writer_mirror
+import writer_finalize
 import writer_admission
 from writer_admission import OID, PATH, literal, restore_completed, restore_request, store, waiting, write
 
@@ -561,9 +562,7 @@ def landed(repo, plan, tips, deep=False):
                 if not writer_mirror.enabled():
                     fetch_refs(repo, [ref], depth=depth, timeout=timeout)
                 elif not local_commits(repo, {observed, expected}) == {observed, expected}:
-                    # Recovery already observed GitHub; only missing objects need a delta.
-                    writer_mirror.git(repo, 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head',
-                                      'origin', ref, timeout=timeout)
+                    raise writer_mirror.Hold('recovery history is not local; waiting for mirror')
                 chain = git(repo, 'log', '--first-parent', f'--max-count={depth}', '--format=%H', observed,
                             timeout=timeout).splitlines()
                 if expected in chain:
@@ -724,6 +723,8 @@ def local_commits(repo, oids):
         return set()
     if any(not OID.fullmatch(oid) for oid in ordered):
         raise ValueError('invalid publication object')
+    if writer_mirror.enabled() and not (Path(repo) / '.git').exists():
+        return set()
     records = git(repo, '--no-lazy-fetch', 'cat-file', '--batch-check=%(objectname) %(objecttype)',
                   data='\n'.join(ordered) + '\n').splitlines()
     return {oid for oid, record in zip(ordered, records, strict=True) if record == f'{oid} commit'}
@@ -888,7 +889,8 @@ def fetch_error(error, refs=()):
         return 'refused'
     text = _stderr(error)
     codes = FETCH_STATUS.findall(text)
-    if '429' in codes or FETCH_RATE.search(text):
+    if ('429' in codes or FETCH_RATE.search(text)
+            or writer_mirror.enabled() and re.search(r'(?:returned error:|HTTP)\s*403\b', text)):
         return 'rate'
     if codes:
         return 'server'
@@ -1210,7 +1212,8 @@ def checkout_inputs(repo, tips, candidates, root=None, wide=False, chunk=None, r
         # No per-PR fetch, fallback, or missing-object return-to-review here.
         if any(oid and oid not in present for oid in tips.values()):
             raise writer_mirror.Hold('publication objects are not local')
-        writer_mirror.git(repo, 'switch', '--quiet', '--detach', tips[MAIN], timeout=SWITCH_SECONDS)
+        if writer_mirror.git(repo, 'rev-parse', 'HEAD') != tips[MAIN]:
+            writer_mirror.git(repo, 'switch', '--quiet', '--detach', tips[MAIN], timeout=SWITCH_SECONDS)
         return [row for row in candidates if row['head'] in present and row['checked_base'] in present]
     # The checked revisions and main are immutable inputs to preparation only.
     # Both planning and the final locked push still require live GitHub evidence.
@@ -1873,8 +1876,8 @@ def frontier(limit=LEGACY_MEMBERS, lanes=None):
 # plans again. A row lands only when it is the earliest undecided filing on every one of its paths (035 eligible()).
 # Round 11: a [site] row is ONE receipt file (writer_admission.site_rows: ref_key <claim>:<seq>; the claim is
 # landing.claim), so every row has one rank on all of its paths and no two rows ever wait for each other: nothing is
-# split. The lanes report to the site and credit themselves (they settle the store's credit with `writer_admission.py
-# settle-items`); the publisher never calls /api/queue.
+# split. Legacy lanes report to the site and settle their own store credit. With mirror final credit enabled,
+# writer_finalize is the sole producer of receipt finalization; it reads this publisher's journal.
 BOT = ('-c', 'user.name=github-actions[bot]', '-c', 'user.email=41898282+github-actions[bot]@users.noreply.github.com')
 BATCH_SUBJECT = re.compile(r'\[batch\] ([1-9][0-9]*) files? from @\S+ \(#([1-9][0-9]*)\)')
 RECEIPT_LINE = re.compile(r'Receipt: ([0-9]+) (\S+) \S+( [0-9a-f]{64})?')
@@ -1963,6 +1966,12 @@ def lane_problem(row):
             # that lost its "Land-audit:" line would look stock-checked: never taken as stock, sent back to be planned
             # again, and offered again with its checker)
             return 'checker-unknown'
+        if writer_mirror.enabled() and os.environ.get('OMA_MIRROR_FINAL_CREDIT') == '1':
+            attributed = [writer_finalize.RECEIPT.fullmatch(line) for line in lines
+                          if line.startswith('Receipt: ')]
+            if (len(attributed) != 1 or attributed[0] is None
+                    or attributed[0][1] != row['ref_key'].split(':')[1]):
+                return 'receipt-attribution-missing'
     return None
 
 
@@ -2175,6 +2184,8 @@ def file_problem(repo, main, item, trees=None):
 
 def missing_blobs(repo, blobs):
     ordered = sorted(set(blobs))
+    if writer_mirror.enabled() and not (Path(repo) / '.git').exists():
+        return set(ordered)
     records = git(repo, 'cat-file', '--batch-check=%(objectname) %(objecttype)',
                   data='\n'.join(ordered) + '\n').splitlines()
     return {oid for oid, record in zip(ordered, records, strict=True) if record != f'{oid} blob'}
@@ -2203,9 +2214,12 @@ def site_blobs_from_store(repo, rows):
         return 0   # (round 1) the store is only a shortcut: any doubt leaves every row to the fetch below
     token = os.environ.get('OMA_SITE_BLOB_TOKEN', '')
     if writer_mirror.enabled():
+        deadline = time.monotonic() + SITE_BLOB_SECONDS
         def hydrate(blob):
+            if time.monotonic() >= deadline:
+                return 0
             data = site_blob_read(template.replace('{blob}', blob), token,
-                                  time.monotonic() + SITE_BLOB_READ_SECONDS)
+                                  min(deadline, time.monotonic() + SITE_BLOB_READ_SECONDS))
             if data is None or hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest() != blob:
                 return 0
             try:
@@ -2215,7 +2229,7 @@ def site_blobs_from_store(repo, rows):
             except (OSError, subprocess.SubprocessError):
                 return 0
         with ThreadPoolExecutor(max(1, min(32, _knob('OMA_SITE_BLOB_WORKERS', 16)))) as pool:
-            return sum(pool.map(hydrate, blobs))
+            return sum(pool.map(hydrate, blobs[:1500]))
     kept = 0
     deadline = time.monotonic() + SITE_BLOB_SECONDS
     for blob in blobs[:256]:
@@ -2614,15 +2628,18 @@ def release_rejected(repo, plan):
     normal recovery. No offered row or credit is changed.
     """
     mirror = writer_mirror.Mirror(repo)
-    tips = mirror.sync({}, read_all=True)
+    tips = mirror.sync({}, read_all=True, fetch=False)
     if reconcile(repo, plan, tips, True):
         return True
     if tips[OWNER] != plan['owner_before'] or tips[JOURNAL] != plan['journal_before']:
         return False
     replacement = fence(repo, tips)
-    tips = mirror.sync({}, read_all=True)
+    tips = mirror.sync({}, read_all=True, fetch=False)
     if tips[OWNER] != replacement or tips[JOURNAL] != plan['journal_before']:
         return False
+    # A foreign main may not be local yet (no second repair in this attempt).
+    # Persist our confirmed fence independently so the next turn retains owner.
+    mirror.remember({OWNER: replacement})
     fields = ('main_before', 'main_after', 'journal_before', 'journal_after', 'owner_before', 'owner_after')
     match = ' AND '.join(f'a.{name} IS NOT DISTINCT FROM '
                          f'{literal(plan[name]) if plan[name] else "NULL"}' for name in fields)
@@ -2692,6 +2709,8 @@ def _publish_chain(repo, plan, root, transport, gap, kill, clock, gate=None):
                 writer_mirror.Mirror(repo).remember(after)
         # A completed atomic push updated exactly these refs. Otherwise observe them (the push may have landed).
         observed = dict(after) if pushed else remote_tips(repo)
+        if writer_mirror.enabled():
+            clock.observed_tips, clock.observed_at = dict(observed), time.time()
         confirmed = reconcile(repo, plan, observed, True)
         if writer_mirror.enabled() and confirmed:
             writer_mirror.Mirror(repo).remember(observed)
@@ -2867,11 +2886,31 @@ class SolePublisher:
         self.mirror = writer_mirror.Mirror(self.repo) if writer_mirror.enabled() else None
         self.head_index = None
         self.mirror_turn = False
+        self.auth_ready = False
+        self.recovering = False
+        self.pending_finalization = None
+        self.mirror_waits_at = 0
 
     def log(self, message):
         print(f'{datetime.now(timezone.utc):%H:%M:%S} sole publisher: {message}', flush=True)
 
     def run(self):
+        if self.mirror is not None:
+            with writer_mirror.owned_checkout(self.repo):
+                # Prevent even incidental local object inspection from contacting
+                # a promisor remote. All mirror network reads are explicit.
+                previous = os.environ.get('GIT_NO_LAZY_FETCH')
+                os.environ['GIT_NO_LAZY_FETCH'] = '1'
+                try:
+                    return self._run()
+                finally:
+                    if previous is None:
+                        os.environ.pop('GIT_NO_LAZY_FETCH', None)
+                    else:
+                        os.environ['GIT_NO_LAZY_FETCH'] = previous
+        return self._run()
+
+    def _run(self):
         # Round 8: never start (no admission opened, nothing staged) unless every landing carries the line the lanes
         # decide ownership by (published_by_guard).
         problem = published_by_guard()
@@ -2893,7 +2932,7 @@ class SolePublisher:
                 except writer_mirror.Hold as error:
                     self.log(f'held ({error})')
                     self.deferred_pass(str(error))
-                    self.not_before = min(self.not_before, time.time() + 30)
+                    self.not_before = max(self.not_before, time.time() + 30)
                     delay = 30
                 except subprocess.TimeoutExpired as error:
                     verbs = ('switch', 'reset', 'status', 'fetch', 'ls-remote', 'cat-file', 'ls-tree', 'diff', 'push')
@@ -2988,9 +3027,18 @@ class SolePublisher:
             self.heartbeat.close()
             self.admission_closed = True
         plan = current_plan()
+        if (self.mirror is not None and config and not plan
+                and time.time() - self.mirror_waits_at >= 30):
+            # Independent of distributor availability and cadence: object waits
+            # still start/expire when a stale manifest prevents every turn.
+            self.hold_offline(config[0])
+            self.mirror_waits_at = time.time()
         if self.mirror is not None and (plan or config) and not (self.repo / '.git').exists():
             origin = writer_mirror.git(self.root / 'base', 'config', '--get', 'remote.origin.url')
             self.mirror.refresh(origin)
+        if self.mirror is not None and not self.auth_ready and (self.repo / '.git').exists():
+            writer_mirror.inherit_auth(self.root / 'base', self.repo)
+            self.auth_ready = True
         if plan:
             if time.time() < self.fetch_not_before:
                 # Under the fetch backoff a staged attempt waits too: no ls-remote, no fence or landed() fetch until
@@ -3010,6 +3058,9 @@ class SolePublisher:
         self.admission_closed = False
         if (self.root / 'budget_low').exists():
             return 10
+        if self.mirror is not None and time.time() < self.fetch_not_before:
+            self.hold_offline(width)
+            return max(1.0, min(10.0, self.fetch_not_before - time.time()))
         if self.tips is None:
             # Deadlines first (store and local objects only): a GitHub that keeps failing never keeps a row past its
             # deadline. Under the fetch backoff, not even the ls-remote: the rows' waits are kept (hold_offline).
@@ -3038,7 +3089,8 @@ class SolePublisher:
         tries the candidate fetch (tips_or_direct_fetch)."""
         if self.mirror is not None:
             self.mirror.refresh()
-            tips = self.mirror.sync(self.mirror.tips(), read_all=True)
+            tips = self.mirror.sync(self.mirror.tips(), read_all=True, fetch=False)
+            observed_at = time.time()
         else:
             tips = (remote_tips(self.repo, require_owner=False) if width is None
                 else self.tips_or_direct_fetch(width, require_owner=False))
@@ -3058,7 +3110,13 @@ class SolePublisher:
             raise RuntimeError('publisher lost ownership')
         self.tips = tips
         if self.mirror is not None:
-            self.mirror.remember(tips)
+            if not all(not oid or writer_mirror.present(self.repo, [oid]) for oid in tips.values()):
+                # Observation while waiting never fetches main. The next turn may
+                # use its single foreign-write repair.
+                self.not_before = min(self.not_before, time.time())
+            else:
+                self.mirror.remember(tips)
+                self.finalize_confirmed(tips, observed_at=observed_at)
         # No staged attempt: the dedicated writer's coordination files have no meaning with one writer.
         for name in LEGACY_WRITER_FILES:
             (self.root / name).unlink(missing_ok=True)
@@ -3073,7 +3131,7 @@ class SolePublisher:
                 and current_plan() is None and landed(self.repo, plan, tips, True)):  # (deep)
             self.owner = tips[OWNER]
             self.log('confirmation reply was lost; the landing is confirmed on main and the journal')
-            self.settled(plan)
+            self.settled(plan, tips)
 
     def barrier(self, on):
         """writer-block-main: ordinary publication (git_merge.sh, merger_spacing.sh) waits while it exists and the
@@ -3092,6 +3150,7 @@ class SolePublisher:
                 self.inflight, self.tips = plan, None
                 return  # Another writer's push is running: reconciled at the next pass.
             try:
+                self.recovering = self.mirror is not None
                 self._recover(plan)
             except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
                 # A refused ls-remote, fence push or fence/landed() fetch backs off (kept on disk) before it is raised,
@@ -3100,29 +3159,43 @@ class SolePublisher:
                 self.remote_failed(error)
                 error.fetch_noted = True
                 raise
+            finally:
+                self.recovering = False
+        # Do not hold main's publication lock during the reporting adapter.
+        if self.pending_finalization is not None:
+            tips, observed_at = self.pending_finalization
+            self.pending_finalization = None
+            self.finalize_confirmed(tips, observed_at=observed_at)
 
     def _recover(self, plan):
         repo, root = self.repo, self.root
         self.inflight = plan
         self.tips = None
         if self.mirror is not None:
+            # Recovery can import the distributor's history, but polling never
+            # fetches main from GitHub. A warm repo survives mirror downtime.
+            try:
+                self.mirror.refresh()
+            except writer_mirror.Hold:
+                pass
             local = self.mirror.tips()
             if local[MAIN] and local[JOURNAL] and reconcile(repo, plan, local, True):
                 self.owner = local[OWNER]
-                self.settled(plan)
+                self.settled(plan, finalize=False)  # Cached refs are not a fresh U observation.
                 return
-        tips = (self.mirror.sync({}, read_all=True) if self.mirror is not None
+        tips = (self.mirror.sync({}, read_all=True, fetch=False) if self.mirror is not None
                 else remote_tips(repo, require_owner=False))
         if reconcile(repo, plan, tips, True):  # (deep: the sole publisher's window)
             self.owner = tips[OWNER]
-            self.settled(plan)
+            self.settled(plan, tips)
             return
         if tips[OWNER] in (plan['owner_before'], plan['owner_after']):
             if self.owner and self.owner != tips[OWNER]:
                 raise RuntimeError('publisher lost ownership')
             self.owner = fence(repo, tips)
-            if reconcile(repo, plan, remote_tips(repo), True):
-                self.settled(plan)
+            observed = remote_tips(repo)
+            if reconcile(repo, plan, observed, True):
+                self.settled(plan, observed)
                 return
         elif self.owner not in (None, tips[OWNER], plan['owner_before']):
             raise RuntimeError('publisher lost ownership')
@@ -3132,8 +3205,39 @@ class SolePublisher:
                  f"{literal(tips[JOURNAL]) if tips[JOURNAL] else 'NULL'});") == 't':
             self.inflight = None
 
-    def settled(self, plan):
+    def finalize_confirmed(self, tips, *, observed_at=None):
+        """The sole Build C producer; only fresh, confirmed publisher refs.
+        Build C's context marker is scoped to this call, never exported to lanes.
+        The journal survives confirmation and is the restart recovery source.
+        """
+        if (self.mirror is None or os.environ.get('OMA_MIRROR_FINAL_CREDIT') != '1'
+                or publisher_control(self.root, self.deadline) is None
+                or tips.get(OWNER) != self.owner or not tips.get(JOURNAL)):
+            return
+        observed_at = time.time() if observed_at is None else observed_at
+        if self.recovering:
+            self.pending_finalization = (dict(tips), observed_at)
+            return
+        if not all(writer_mirror.present(self.repo, [oid]) for oid in tips.values() if oid):
+            return
+        self.mirror.remember(tips)
+        previous = os.environ.get('OMA_MAIN_WRITER')
+        os.environ['OMA_MAIN_WRITER'] = 'sole-publisher'
+        try:
+            result = writer_finalize.reconcile(self.repo, tips[MAIN], tips[JOURNAL], observed_at=observed_at)
+            if result.get('held'):
+                self.log('receipt finalization pending; journal retained for independent retries')
+        finally:
+            if previous is None:
+                os.environ.pop('OMA_MAIN_WRITER', None)
+            else:
+                os.environ['OMA_MAIN_WRITER'] = previous
+
+    def settled(self, plan, observed=None, *, finalize=True, observed_at=None):
         self.inflight = None
+        if self.mirror is not None and finalize:
+            tips = observed or {MAIN: plan['main_after'], JOURNAL: plan['journal_after'], OWNER: plan['owner_after']}
+            self.finalize_confirmed(tips, observed_at=observed_at)
         # Record the publications first (as verdict_one.sh does before a review is done): a proof opened after this
         # landing is then not "filed early" when GitHub reports the prerequisite's merge late.
         try:
@@ -3421,8 +3525,6 @@ class SolePublisher:
         FETCH_DEFER_LIMIT goes back to review now, deferred or not, in the frontier or not (unless its inputs came
         meanwhile: its wait ends). Waits whose offer is no longer undecided are forgotten (reconcile_waits). The
         eligible rows that remain."""
-        if writer_mirror.enabled():
-            return eligible
         now = time.time()
         offered = self.reconcile_waits(now)
         expired = [offered[key] for key, entry in self.fetch_waits.items()
@@ -3606,9 +3708,6 @@ class SolePublisher:
         try:
             if self.mirror is not None:
                 self.mirror.check_fresh()
-                if self.head_index is None:
-                    return []
-                self.head_index.check_fresh()
             self.expire_lane_waits()
             eligible = self.select(width, refresh)
             if self.mirror is not None and self.mirror_turn:
@@ -3618,47 +3717,65 @@ class SolePublisher:
             self.save_fetch_waits()
 
     def mirror_inputs(self, eligible):
-        """One head fetch for ALL lanes and blockers; everything else stays local."""
-        self.mirror_turn = False  # Even a failed fetch consumes this turn's one call.
-        self.head_index.check_fresh()
+        """Local pack handoff, then one bounded fetch by live PR REF (never OID).
+        An unavailable ref cannot prevent already-local/site rows from landing.
+        Review checkouts are never fetched shallow into this persistent repo.
+        """
+        self.mirror_turn = False
         lanes = [row for row in self.lanes if lane_problem(row) is None]
-        # A missing pack holds its own rows, not every lane in the turn.
         packs = {}
         for row in lanes:
             packs.setdefault(row.get('landing', {}).get('object_pack'), row)
-        for row in packs.values():
+        deadline = time.monotonic() + 45
+        for row in list(packs.values())[:64]:
+            if time.monotonic() >= deadline:
+                break
             try:
                 writer_mirror.hydrate_packs(self.repo, [row])
             except (writer_mirror.Hold, OSError, subprocess.SubprocessError):
-                self.not_before = min(self.not_before, time.time() + 30)
+                pass  # This offer's persisted deadline releases its paths.
         site_blobs_from_store(self.repo, lanes)
-        indexed = self.head_index.prs
-        wanted = set()
-        for row in self.frontier_rows + [r for r in lanes if r.get('lane') == 'batch']:
+        self.hold_lanes(lanes)
+        candidates = self.frontier_rows + [r for r in lanes if r.get('lane') == 'batch']
+        indexed = {}
+        for row in candidates:
             number = int(row['pr'] if row.get('lane', 'pr') == 'pr' else row['ref_key'])
-            if number in indexed and indexed[number]['head_sha'] == row['head']:
-                wanted.add(row['head'])
-        blockers = writer_blockers(self.root, self.order_directory, self.frontier_rows)
-        allowed = {r['head_sha'] for r in indexed.values()}
-        wanted.update(b.head for b in blockers if b.head in allowed)
-        missing = sorted(wanted - local_commits(self.repo, wanted))
-        for start in range(0, len(missing), 128):
-            import_review_objects(self.repo, self.root, set(missing[start:start + 128]))
-        missing = sorted(wanted - local_commits(self.repo, wanted))
-        if missing and time.time() >= self.fetch_not_before:
+            member = Revision(number, row['head'])
             try:
-                writer_mirror.git(self.repo, 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head',
-                                  'origin', *(f'{oid}:refs/oma-heads/{oid}' for oid in missing), timeout=120)
-            except (writer_mirror.Hold, subprocess.SubprocessError):
-                self.note_fetch(['network'], 1)
-                self.save_fetch_waits()
-                raise writer_mirror.Hold('batched head objects unavailable') from None
-            self.note_fetch([], 1)
+                if self.head_index is not None and self.head_index.usable(member, self.tips[MAIN]):
+                    indexed[number] = member.head
+            except writer_mirror.Hold:
+                self.head_index = None
+                indexed.clear()
+                break  # Long hydration aged out the hint; independent site rows proceed.
+        local = local_commits(self.repo, set(indexed.values()))
+        wanted = {n: oid for n, oid in indexed.items() if oid not in local}
+        # Delete only scratch refs, never publication/journal refs. Immutable
+        # offers and checked objects are addressed by SHA, not these names.
+        refs = writer_mirror.git(self.repo, 'for-each-ref', '--format=%(refname)', 'refs/oma-heads/').splitlines()
+        if refs:
+            writer_mirror.git(self.repo, 'update-ref', '--stdin',
+                              data=''.join(f'delete {ref}\n' for ref in refs).encode())
+        if wanted and time.time() >= self.fetch_not_before:
+            live = writer_mirror.advertised_heads(self.repo, wanted)
+            numbers = [n for n in sorted(wanted) if live.get(n) == wanted[n]][:64]
+            if numbers:
+                try:
+                    writer_mirror.git(self.repo, 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head',
+                                      'origin', *(f'+refs/pull/{n}/head:refs/oma-heads/{n}' for n in numbers),
+                                      timeout=120)
+                except subprocess.SubprocessError as error:
+                    refs = {f'refs/pull/{n}/head' for n in numbers}
+                    if fetch_error(error, refs) != 'refused':
+                        self.remote_failed(error)
+                    # No throw: hydrated lanes and local PRs can still prepare.
+                    # The final guard honors fetch_not_before before any push.
+                else:
+                    self.note_fetch([], 1)
+        blockers = writer_blockers(self.root, self.order_directory, self.frontier_rows)
         writer_paths.refresh(self.repo, blockers, self.frontier_rows[:scan_limit()], self.path_presence,
                              read=writer_paths.local_files)
-        bases = {r['checked_base'] for r in self.frontier_rows + lanes}
-        if bases - local_commits(self.repo, bases) or wanted - local_commits(self.repo, wanted):
-            self.not_before = min(self.not_before, time.time() + 30)
+        self.mirror.check_storage()
 
     def _prepare(self, width, eligible):
         # Waits past their deadline are settled before anything is fetched again.
@@ -3732,9 +3849,10 @@ class SolePublisher:
         are all here is neither: it is simply not ready (main is not). quiet: no log line or counts unless a row goes
         back (hold_offline, every pass of a backoff). The fetched rows."""
         if writer_mirror.enabled():
-            # A lagging bundle/index or unavailable object is never evidence
-            # against the offer. No inherited 900s deadline returns these rows.
-            return fetched
+            report.held = True
+            for row in eligible:
+                if row not in fetched:
+                    report.waiting.update((f"refs/pull/{row['pr']}/head", row['checked_base']))
         absent = [row for row in eligible if row not in fetched]
         now, clock = time.time(), time.monotonic()
         waits, returned = [], []
@@ -3846,11 +3964,16 @@ class SolePublisher:
         self.not_before = max(self.not_before, time.time() + gap)
         self.fetch_budget = FetchBudget()   # The turn's GitHub fetches, until the next turn (budget()).
         if self.mirror is not None:
+            self.mirror.begin_attempt()
             self.mirror.refresh()
             self.head_index = None
-            self.head_index = writer_mirror.HeadIndex.load()
-            tips = self.mirror.sync(self.tips)
+            try:
+                self.head_index = writer_mirror.HeadIndex.load()
+            except writer_mirror.Hold:
+                pass  # Uncertain PRs hold; independent site receipts can proceed.
+            tips = self.mirror.sync(self.mirror.tips())
             self.mirror_turn = True
+            self.finalize_confirmed(tips)
         else:
             tips = self.tips_or_direct_fetch(width)
         if tips[OWNER] != self.owner:
@@ -3900,10 +4023,13 @@ class SolePublisher:
             final = lambda: self.final_check(main, merged, held, dropped)  # noqa: E731
             if self.mirror is not None:
                 self.clock.failure = None
+                self.clock.observed_tips = None
             if publish_chain(self.repo, plan, self.root, transport, gap, push_kill, self.clock, gate,
                              self.main_lock or MAIN_LOCK, final, self.root / 'writer-dispatch.lock'):
                 self.owner = plan['owner_after']
                 self.tips = {MAIN: plan['main_after'], JOURNAL: plan['journal_after'], OWNER: plan['owner_after']}
+                if self.mirror is not None:
+                    self.tips = getattr(self.clock, 'observed_tips', None) or self.mirror.tips()
                 self.turns += 1
                 landed_lanes = [row for row in merged if row.get('lane', 'pr') != 'pr']
                 self.lane_merges += len(landed_lanes)
@@ -3911,7 +4037,10 @@ class SolePublisher:
                 self.last_push_at = time.time()
                 self.note_published()
                 self.status(len(merged))
-                self.settled(plan)
+                if self.mirror is not None:
+                    self.settled(plan, self.tips, observed_at=getattr(self.clock, 'observed_at', time.time()))
+                else:
+                    self.settled(plan)
                 return
             if current_plan() is not None:
                 if self.mirror is not None and getattr(self.clock, 'failure', None) is not None:
@@ -3980,8 +4109,39 @@ class SolePublisher:
             first.setdefault(member.pr, member)
         unique = list(first.values())
         if self.mirror is not None:
+            if time.time() < self.fetch_not_before or self.head_index is None:
+                return None
             try:
-                return self.head_index.eligible(unique, held)
+                candidates = self.head_index.eligible(unique, held, main)
+                if len(candidates) != len(unique):
+                    return None
+                advertised = writer_mirror.advertised_heads(self.repo, [m.pr for m in candidates])
+                # Missing refs are uncertain; a different advertised SHA is
+                # positive evidence that this particular offered revision moved.
+                if any(m.pr not in advertised for m in candidates):
+                    return None
+                matched = [m for m in candidates if advertised[m.pr] == m.head]
+                def read(chunk):
+                    try:
+                        response = (self.read(chunk) if self.read is not None else
+                                    publication_guard.github_state(self.github_repo, chunk))
+                        if any(FETCH_RATE.search(str(error.get('message', ''))) or
+                               error.get('type') == 'RATE_LIMITED' for error in response.get('errors', [])):
+                            self.note_fetch(['rate'], 1)
+                            self.save_fetch_waits()
+                        return response
+                    except subprocess.SubprocessError as error:
+                        self.note_fetch([fetch_error(error)], 1)
+                        self.save_fetch_waits()
+                        raise
+                live = []
+                for start in range(0, len(matched), 32):
+                    part = publication_guard.planning_subset(self.github_repo, main, matched[start:start + 32],
+                                                            read, held)
+                    if part is None:
+                        return None
+                    live.extend(part)
+                return live
             except (writer_mirror.Hold, AttributeError):
                 return None
         reads = guard_reads()
@@ -4187,10 +4347,16 @@ class SolePublisher:
         sits this turn out, undecided (`held`), until FETCH_DEFER_LIMIT after its first such miss; then it goes back.
         A timeout that leaves shallow.lock ends the fetches: raised by the objects' (as before), not by the bases'."""
         if self.mirror is not None:
+            now = time.time()
             for row in rows:
+                key = wait_key(row)
                 if self.lane_inputs_missing(row):
+                    self.lane_waits.setdefault(key, now)
+                    self.dropped_lane_waits.pop(key, None)
                     held.add(id(row))
-                    self.not_before = min(self.not_before, time.time() + 30)
+                elif key in self.lane_waits:
+                    self.forget_lane_wait(key)
+            self.save_fetch_waits()
             return
         waits = getattr(self, 'lane_waits', None)
         if waits is None:
@@ -4319,8 +4485,6 @@ class SolePublisher:
         one with its reason), and its wait ends once the return is confirmed. Inputs here meanwhile: the wait ends, the
         row stays for the next turn. Store and local reads only (no GitHub), and the store only when a wait is due or
         every FETCH_RECONCILE seconds."""
-        if writer_mirror.enabled():
-            return
         waits = getattr(self, 'lane_waits', None)
         if not waits:
             return
@@ -4333,7 +4497,8 @@ class SolePublisher:
         if not rows:
             return
         try:
-            site_blobs_from_store(self.repo, rows)   # (the site's object store is not GitHub: still asked)
+            if not writer_mirror.enabled():
+                site_blobs_from_store(self.repo, rows)   # Mirror expiry is local-only.
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             pass
         back = {}
@@ -4600,7 +4765,32 @@ class SolePublisher:
             # build, and fail closed before dropping rows or staging anything.
             self.mirror.check_fresh()
             self.head_index = None
-            self.head_index = writer_mirror.HeadIndex.load()
+            try:
+                self.head_index = writer_mirror.HeadIndex.load()
+            except writer_mirror.Hold:
+                pass
+            uncertain = [row for row in merged if row.get('lane', 'pr') != 'site' and (
+                self.head_index is None or not self.head_index.usable(
+                    Revision(int(row['pr'] if row.get('lane', 'pr') == 'pr' else row['ref_key']), row['head']), main))]
+            # An index can lag a new offer, so its differing SHA alone never
+            # returns a row. For a complete ok row, independently prove a moved
+            # head via that PR's ref; otherwise a local obsolete offer could pin
+            # its path forever (it has no missing-object deadline).
+            if (self.head_index is not None and self.head_index.document['complete']
+                    and self.head_index.document['main_tip'] == main and time.time() >= self.fetch_not_before):
+                numbers = {int(row['pr'] if row.get('lane', 'pr') == 'pr' else row['ref_key'])
+                           for row in uncertain}
+                numbers = {n for n in numbers if self.head_index.prs.get(n, {}).get('state') == 'ok'}
+                live = writer_mirror.advertised_heads(self.repo, numbers) if numbers else {}
+                moved = [row for row in uncertain
+                         if (n := int(row['pr'] if row.get('lane', 'pr') == 'pr' else row['ref_key'])) in live
+                         and live[n] != row['head']]
+                self.return_rows([row for row in moved if row.get('lane', 'pr') == 'pr'], 'pr-changed')
+                self.return_lanes([row for row in moved if row.get('lane') == 'batch'], 'pr-changed')
+            dropped.extend(uncertain)  # Rebuild without holds or independently confirmed moved heads.
+            merged = [row for row in merged if row not in uncertain]
+            if time.time() < self.fetch_not_before:
+                return False
         stopped = [row for row in merged if ((row['pr'], row['head']) in self.audit_marks
                                              if row.get('lane', 'pr') == 'pr' else site_fast(row))]
         if stopped and land_stopped(self.root, self.repo, main):

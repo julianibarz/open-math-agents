@@ -1,0 +1,243 @@
+"""Offline Build F finalization tests; all Git objects use plumbing, no pushes."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import writer_finalize as final
+
+
+class FinalizationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=ROOT)
+        self.repo = Path(self.tmp.name)
+        self.env = patch.dict(os.environ, {"OMA_PUBLISHER_MIRROR": "1", "OMA_MIRROR_FINAL_CREDIT": "1",
+                                          "OMA_MAIN_WRITER": "sole-publisher"})
+        self.env.start()
+        self.git("init", "--quiet")
+        self.git("config", "user.name", "github-actions[bot]")
+        self.git("config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com")
+        tree = self.git("mktree", data=b"")
+        self.base = self.git("commit-tree", tree, "-m", "base")
+        self.landing, self.journal = self.make_site([(1, "A", "c1"), (2, "B", "c2")])
+        self.git("update-ref", final.MAIN_REF, self.landing)
+        self.calls = []
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def git(self, *args, data=None):
+        return subprocess.check_output(["git", "--no-lazy-fetch", "-C", str(self.repo), *args],
+                                       input=data, stderr=subprocess.DEVNULL).decode().strip()
+
+    def make_site(self, entries, previous=None, parent=None, broken=()):
+        files, receipts, lanes = [], [], []
+        for seq, name, claim in entries:
+            blob = self.git("hash-object", "-w", "--stdin", data=f"example {seq}\n".encode())
+            files.append(f"100644 blob {blob}\t{name}.lean\n")
+            receipts.append(f"Receipt: {seq} proofs/{name}.lean alice " + ("x" if seq in broken else "a") * 64)
+            lanes.append(["site", f"{claim}:{seq}", blob, None])
+        proofs = self.git("mktree", data="".join(files).encode())
+        tree = self.git("mktree", data=f"040000 tree {proofs}\tproofs\n".encode())
+        claims = list(dict.fromkeys(claim for _, _, claim in entries))
+        subject = "claim " + claims[0] if len(claims) == 1 else "claims " + " ".join(claims)
+        message = f"[site] {len(entries)} files ({subject})\n\n" + "\n".join(receipts)
+        message += "\nPublished-by: oma-sole-publisher\n"
+        landed = self.git("commit-tree", tree, "-p", parent or self.base, "-F", "-", data=message.encode())
+        for lane in lanes:
+            lane[3] = landed
+        journal = self.make_journal(dict(version=2, base=parent or self.base, tip=landed, lanes=lanes), previous)
+        return landed, journal
+
+    def make_journal(self, body, previous=None):
+        blob = self.git("hash-object", "-w", "--stdin", data=json.dumps(body).encode())
+        tree = self.git("mktree", data=f"100644 blob {blob}\tgroup.json\n".encode())
+        return self.git("commit-tree", tree, *(["-p", previous] if previous else []), "-m", "Merger lane receipt")
+
+    def finalize(self, rows, main, **options):
+        self.calls.append((rows, main, options))
+        return {"ok": True, "matched": 1, "updated": 1,
+                "results": [{"seq": rows[0]["seq"], "status": "final", "updated": 1}]}
+
+    def run_reconcile(self, **kwargs):
+        options = dict(observed_at=time.time(), finalize=self.finalize, send=lambda body: None,
+                       sync=lambda *args: True)
+        options.update(kwargs)
+        return final.reconcile(self.repo, self.landing, self.journal, **options)
+
+    def test_switches_off_do_no_io(self):
+        for name in ("OMA_PUBLISHER_MIRROR", "OMA_MIRROR_FINAL_CREDIT", "OMA_MAIN_WRITER"):
+            with patch.dict(os.environ, {name: "0"}), patch.object(final, "git", side_effect=AssertionError("I/O")):
+                self.assertTrue(self.run_reconcile()["disabled"])
+
+    def test_exact_receipts_and_claims_come_from_own_journal(self):
+        result = self.run_reconcile()
+        self.assertEqual(result, {"finalized": 2, "pending": 0, "held": False})
+        rows = [call[0][0] for call in self.calls]
+        self.assertEqual([(r["seq"], r["claim"], r["commit"]) for r in rows],
+                         [(1, "c1", self.landing), (2, "c2", self.landing)])
+        self.assertTrue(all(len(r["sha256"]) == 64 and r["entryHash"] == "a" * 64 for r in rows))
+        self.assertTrue(all(call[2]["main_ref"] == final.MAIN_REF for call in self.calls))
+
+    def test_successful_rows_are_not_replayed_after_restart(self):
+        self.run_reconcile()
+        self.calls.clear()
+        self.assertEqual(self.run_reconcile()["finalized"], 0)
+        self.assertEqual(self.calls, [])
+
+    def test_failure_is_isolated_and_retried_after_restart(self):
+        def mixed(rows, main, **options):
+            if rows[0]["seq"] == 1:
+                raise RuntimeError("not logged")
+            return self.finalize(rows, main, **options)
+        result = self.run_reconcile(finalize=mixed)
+        self.assertEqual((result["finalized"], result["pending"]), (1, 1))
+        self.calls.clear()
+        result = self.run_reconcile()
+        self.assertEqual((result["finalized"], result["pending"]), (1, 0))
+        self.assertEqual(self.calls[0][0][0]["seq"], 1)
+
+    def test_conflict_is_retained_without_blocking_other_receipt(self):
+        def mixed(rows, main, **options):
+            if rows[0]["seq"] == 1:
+                return {"ok": False, "results": [{"seq": 1, "status": "conflict"}]}
+            return self.finalize(rows, main, **options)
+        self.assertEqual(self.run_reconcile(finalize=mixed), {"finalized": 1, "pending": 1, "held": True})
+
+    def test_disabled_build_c_is_not_success(self):
+        result = self.run_reconcile(finalize=lambda *a, **k: {"ok": True, "disabled": True})
+        self.assertEqual((result["finalized"], result["pending"]), (0, 2))
+
+    def test_sync_failure_durably_queues_before_retry(self):
+        self.assertEqual(self.run_reconcile(sync=lambda *a: False)["pending"], 2)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.run_reconcile()["finalized"], 2)
+
+    def test_missing_interface_holds_and_later_replays(self):
+        result = self.run_reconcile(finalize=None, send=None)
+        self.assertEqual((result["pending"], result["held"]), (2, True))
+        self.assertEqual(self.run_reconcile()["finalized"], 2)
+
+    def test_bad_attribution_does_not_block_good_receipt(self):
+        self.landing, self.journal = self.make_site([(3, "C", "c3"), (4, "D", "c4")], broken=(3,))
+        self.git("update-ref", final.MAIN_REF, self.landing)
+        self.assertEqual(self.run_reconcile(), {"finalized": 1, "pending": 1, "held": True})
+        self.assertEqual(self.calls[0][0][0]["seq"], 4)
+
+    def test_new_push_is_scanned_while_old_retry_remains(self):
+        self.run_reconcile(sync=lambda *a: False)
+        self.landing, self.journal = self.make_site([(3, "C", "c3")], previous=self.journal, parent=self.landing)
+        self.git("update-ref", final.MAIN_REF, self.landing)
+        self.assertEqual(self.run_reconcile()["finalized"], 3)
+        self.assertEqual({call[0][0]["seq"] for call in self.calls}, {1, 2, 3})
+
+    def test_bounded_backfill_continues_after_restart(self):
+        first = self.journal
+        self.landing, self.journal = self.make_site([(3, "C", "c3")], previous=first, parent=self.landing)
+        self.git("update-ref", final.MAIN_REF, self.landing)
+        with patch.object(final, "MAX_JOURNALS", 1):
+            self.assertEqual(self.run_reconcile()["finalized"], 1)
+            self.assertEqual(self.run_reconcile()["finalized"], 2)
+        self.assertEqual({call[0][0]["seq"] for call in self.calls}, {1, 2, 3})
+
+    def test_crash_between_durable_interval_and_receipt_scan_replays(self):
+        db = final.database(self.repo / ".git/publisher-finalization.sqlite3")
+        try:
+            final.queue_journal(db, self.repo, self.journal, time.monotonic() - 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM pending").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM scans").fetchone()[0], 1)
+        finally:
+            db.close()
+        self.assertEqual(self.run_reconcile()["finalized"], 2)
+
+    def test_cached_ref_mismatch_refuses_without_finalizing(self):
+        self.git("update-ref", final.MAIN_REF, self.base)
+        self.assertTrue(self.run_reconcile()["held"])
+        self.assertEqual(self.calls, [])
+
+    def test_current_index_confirmation_precedes_finalization(self):
+        sent = []
+        def send(body):
+            sent.append(body)
+            if body["action"] == "main_state":
+                return {"ok": True, "state": {"commit": self.landing, "pending": None}}
+            return {"ok": True, "result": "ok"}
+        result = self.run_reconcile(send=send, sync=final.sync_index)
+        self.assertEqual(result["finalized"], 2)
+        self.assertEqual([body["action"] for body in sent], ["main_state", "main_sync"])
+        self.assertEqual(sent[1]["commit"], self.landing)
+        self.assertFalse(sent[1]["reset"])
+
+    def test_delta_sync_uses_exact_local_tree_without_fetching(self):
+        sent = []
+        def send(body):
+            sent.append(body)
+            if body["action"] == "main_state":
+                return {"ok": True, "state": {"commit": self.base, "pending": None}}
+            return {"ok": True, "result": "ok"}
+        self.git("remote", "add", "origin", "/does-not-exist")
+        self.git("config", "remote.origin.promisor", "true")
+        self.assertTrue(final.sync_index(self.repo, self.landing, time.time(), send))
+        self.assertEqual({row["path"] for row in sent[1]["added"]}, {"proofs/A.lean", "proofs/B.lean"})
+        self.assertFalse(sent[1]["reset"])
+
+    def test_stale_or_pending_index_holds(self):
+        with self.assertRaises(final.Hold):
+            final.sync_index(self.repo, self.landing, time.time() - 1801, lambda body: self.fail("must not send"))
+        with self.assertRaises(final.Hold):
+            final.sync_index(self.repo, self.landing, time.time(), lambda body: {
+                "ok": True, "state": {"commit": self.base, "pending": self.landing}})
+
+    def test_side_branch_index_is_not_treated_as_first_parent(self):
+        side = self.git("commit-tree", self.git("mktree", data=b""), "-p", self.base, "-m", "side")
+        merge = self.git("commit-tree", self.git("mktree", data=b""), "-p", self.landing, "-p", side, "-m", "merge")
+        with self.assertRaises(final.Hold):
+            final.sync_index(self.repo, merge, time.time(), lambda body: {
+                "ok": True, "state": {"commit": side, "pending": None}})
+
+    def test_empty_genesis_is_terminal_but_missing_nonempty_journal_holds(self):
+        self.assertEqual(final.site_receipts(self.repo, self.base), [])
+        with self.assertRaises(final.Hold):
+            final.site_receipts(self.repo, self.landing)
+
+    def test_current_build_c_interface_when_sibling_checkout_is_available(self):
+        contract = ROOT.parent / "mirror-final-credit-r2/tools/accept_mirror.py"
+        if not contract.is_file():
+            self.skipTest("Build C sibling checkout unavailable")
+        # The sibling is read-only: importing it must not create its __pycache__.
+        with patch.object(sys, "dont_write_bytecode", True):
+            spec = importlib.util.spec_from_file_location("current_build_c", contract)
+            interface = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(interface)
+        landing = self.landing
+        # U may move independently after the journal's first landing L.
+        self.landing = self.git("commit-tree", landing + "^{tree}", "-p", landing, "-m", "unrelated main change")
+        self.git("update-ref", final.MAIN_REF, self.landing)
+        sent = []
+        def send(body):
+            sent.append(body)
+            return {"ok": True, "updated": 1}
+        self.assertEqual(self.run_reconcile(finalize=interface.finalize_landed, send=send),
+                         {"finalized": 2, "pending": 0, "held": False})
+        self.assertEqual({body["seqs"][0] for body in sent}, {1, 2})
+        self.assertTrue(all(body["landings"][0]["commit"] == landing for body in sent))
+        self.assertTrue(all(body["mirror_sha"] == self.landing for body in sent))
+
+    def test_no_global_pending_sweep_or_git_fetch(self):
+        source = (ROOT / "tools/writer_finalize.py").read_text()
+        self.assertNotIn('"mirror_pending"', source)
+        self.assertNotIn('"fetch"', source)
+
+
+if __name__ == "__main__":
+    unittest.main()

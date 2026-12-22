@@ -1,0 +1,294 @@
+"""Build F's durable, journal-only adapter to Build C (both switches default off).
+
+The caller owns the publisher lock and supplies confirmed remote refs and the
+time they were observed. This module never fetches, pushes, scans pending site
+receipts, or withdraws credit. Failed rows remain independent retry items.
+"""
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import time
+import uuid
+
+OID = re.compile(r"[0-9a-f]{40}")
+PATH = re.compile(r"(?:proofs|statements|reductions)/[A-Za-z0-9_.'-]+\.lean")
+RECEIPT = re.compile(r"Receipt: ([1-9][0-9]*) (\S+) ([A-Za-z0-9-]{1,39}) ([0-9a-f]{64})")
+MAIN_REF = "refs/oma-publisher/main"
+MAX_JOURNALS = 256
+MAX_PENDING = 100000
+MAX_RECEIPTS = 2000
+MAX_OBJECT = 64_000_000
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
+class Hold(RuntimeError):
+    """Fixed diagnostics only: transport exceptions may contain credentials."""
+
+
+def enabled():
+    return (os.environ.get("OMA_PUBLISHER_MIRROR") == "1"
+            and os.environ.get("OMA_MIRROR_FINAL_CREDIT") == "1"
+            and os.environ.get("OMA_MAIN_WRITER") == "sole-publisher")
+
+
+def git(repo, *args):
+    result = subprocess.run(["git", "--no-lazy-fetch", "-C", str(repo), *args],
+                            env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+                            capture_output=True, timeout=15)
+    if result.returncode:
+        raise Hold("local finalization evidence unavailable")
+    return result.stdout
+
+
+def load_tool(name):
+    path = Path(__file__).with_name(name + ".py")
+    spec = importlib.util.spec_from_file_location("publisher_" + name, path)
+    if spec is None or spec.loader is None:
+        raise Hold("finalization interface unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def object_bytes(repo, kind, oid, limit=MAX_OBJECT):
+    size = int(git(repo, "cat-file", "-s", oid).strip())
+    if not 0 <= size <= limit:
+        raise Hold("finalization object exceeds its bound")
+    data = git(repo, "cat-file", kind, oid)
+    if len(data) != size:
+        raise Hold("incomplete finalization object")
+    return data
+
+
+def site_receipts(repo, journal):
+    """One pending item per site lane row, including malformed rows held locally.
+
+    The journal's claim:seq binds each Receipt trailer to its own claim, even
+    when the publisher combined several claims into one site commit.
+    """
+    if not git(repo, "ls-tree", journal, "--", "group.json").strip():
+        # An empty parentless genesis contains no receipts and no earlier
+        # history to skip. Any other missing journal document remains held.
+        if git(repo, "show", "-s", "--format=%T %P", journal).decode().split() == [EMPTY_TREE]:
+            return []
+        raise Hold("publisher journal document unavailable")
+    body = json.loads(object_bytes(repo, "blob", journal + ":group.json", 4_000_000))
+    if body.get("version") == 1:
+        return []
+    if (body.get("version") != 2 or not isinstance(body.get("lanes"), list)
+            or len(body["lanes"]) > 10000 or not OID.fullmatch(str(body.get("base", "")))
+            or not OID.fullmatch(str(body.get("tip", "")))):
+        raise Hold("invalid publisher journal")
+    result, messages = [], {}
+    for position, lane in enumerate(body["lanes"]):
+        if not isinstance(lane, list) or len(lane) != 4:
+            raise Hold("invalid publisher journal lane")
+        if lane[0] != "site":
+            continue
+        _, key, _, commit = lane
+        row = {"_hold": True, "_journal": journal, "_position": position}
+        try:
+            match = re.fullmatch(r"(c[0-9]{1,64}):([1-9][0-9]{0,17})", key)
+            if not match or not OID.fullmatch(commit):
+                raise Hold("invalid journal receipt identity")
+            claim, seq = match[1], int(match[2])
+            if seq > 9007199254740991:
+                raise Hold("invalid journal receipt number")
+            row.update(seq=seq, claim=claim, commit=commit)
+            if commit not in messages:
+                messages[commit] = object_bytes(repo, "commit", commit, 4_000_000).decode().split("\n\n", 1)[1]
+            lines = [line for line in messages[commit].splitlines()
+                     if line.startswith("Receipt:") and line.split()[1:2] == [str(seq)]]
+            receipt = RECEIPT.fullmatch(lines[0]) if len(lines) == 1 else None
+            if not receipt or not PATH.fullmatch(receipt[2]):
+                raise Hold("journal receipt attribution unavailable")
+            path, handle, entry = receipt[2], receipt[3], receipt[4]
+            entry_fields = git(repo, "ls-tree", commit, "--", path).decode().strip().split()
+            if (len(entry_fields) != 4 or entry_fields[0] not in ("100644", "100755")
+                    or entry_fields[1] != "blob" or entry_fields[3] != path):
+                raise Hold("journal receipt blob unavailable")
+            blob = entry_fields[2]
+            sha256 = hashlib.sha256(object_bytes(repo, "blob", blob)).hexdigest()
+            row = dict(seq=seq, path=path, blob=blob, commit=commit, sha256=sha256,
+                       handle=handle, entryHash=entry, claim=claim)
+        except Exception:
+            # Keep this one receipt held while the other entries can progress.
+            pass
+        result.append((f"{journal}:{position}", row))
+    return result
+
+
+def database(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path, timeout=5)
+    db.execute("PRAGMA synchronous=FULL")
+    db.execute("PRAGMA max_page_count=65536")  # At most 256 MiB with the standard page size.
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS scans(id INTEGER PRIMARY KEY, next TEXT NOT NULL, stop TEXT);
+        CREATE TABLE IF NOT EXISTS pending(key TEXT PRIMARY KEY, payload TEXT NOT NULL,
+                                           tried REAL NOT NULL DEFAULT 0);
+    """)
+    return db
+
+
+def queue_journal(db, repo, journal, deadline):
+    """Durably checkpoint discovered intervals before draining independent rows."""
+    previous = db.execute("SELECT value FROM meta WHERE key='journal'").fetchone()
+    previous = previous[0] if previous else None
+    if journal != previous:
+        if previous:
+            git(repo, "merge-base", "--is-ancestor", previous, journal)
+        if db.execute("SELECT count(*) FROM scans").fetchone()[0] >= MAX_JOURNALS:
+            raise Hold("publisher journal recovery backlog is full")
+        with db:
+            db.execute("INSERT INTO scans(next,stop) VALUES(?,?)", (journal, previous))
+            db.execute("INSERT OR REPLACE INTO meta VALUES('journal',?)", (journal,))
+    scanned = 0
+    # New intervals first: one old malformed entry cannot starve new landings.
+    for scan_id, current, stop in db.execute("SELECT id,next,stop FROM scans ORDER BY id DESC").fetchall():
+        while current and current != stop and scanned < MAX_JOURNALS and time.monotonic() < deadline:
+            try:
+                parents = git(repo, "show", "-s", "--format=%P", current).decode().split()
+                if len(parents) > 1 or not all(OID.fullmatch(parent) for parent in parents):
+                    raise Hold("invalid publisher journal parent")
+                rows = site_receipts(repo, current)
+                count = db.execute("SELECT count(*) FROM pending").fetchone()[0]
+                if count + len(rows) > MAX_PENDING:
+                    raise Hold("finalization pending queue is full")
+                following = parents[0] if parents else None
+                if following is None and stop is not None:
+                    raise Hold("publisher journal interval is incomplete")
+                with db:
+                    db.executemany("INSERT OR IGNORE INTO pending(key,payload) VALUES(?,?)",
+                                   [(key, json.dumps(row, separators=(",", ":"))) for key, row in rows])
+                    if following == stop:
+                        db.execute("DELETE FROM scans WHERE id=?", (scan_id,))
+                    else:
+                        db.execute("UPDATE scans SET next=? WHERE id=?", (following, scan_id))
+                current = following
+                scanned += 1
+            except Exception:
+                break  # This interval stays durable; other intervals still run.
+    return scanned
+
+
+def sync_index(repo, main, observed_at, send):
+    """Publish only a bounded delta from an existing complete index; never fetch.
+
+    Initial loads, divergent history and another sync's partial state belong to
+    main-index recovery. They hold finalization without resetting that state.
+    """
+    if not 0 <= time.time() - observed_at <= 1800:
+        raise Hold("main observation is stale")
+    answer = send({"action": "main_state"})
+    state = answer.get("state") if isinstance(answer, dict) and answer.get("ok") is True else None
+    if (not isinstance(state, dict) or state.get("pending")
+            or not OID.fullmatch(str(state.get("commit", "")))):
+        raise Hold("complete main index unavailable")
+    base = state["commit"]
+    if base != main:
+        # First-parent membership, not merely ancestry, is the index delta rule.
+        chain = git(repo, "rev-list", "--first-parent", "--max-count=10002", main).decode().splitlines()
+        if base not in chain or chain.index(base) > 10000:
+            raise Hold("main index delta is not a bounded first-parent interval")
+    sync = load_tool("main_sync")
+    # An already-expired blob budget disables all explicit blob fetching, even
+    # if a misconfigured checkout retained promisor configuration. Local trees
+    # still yield the exact delta; unavailable lengths remain unknown.
+    if sync.delta_calls(str(repo), main, base) > 9:
+        raise Hold("main index delta exceeds its call bound")
+    _, _, added, removed = sync.plan(str(repo), main, base, end=1)
+    observed = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(observed_at))
+    bodies = sync.chunks(main, base, added, removed, "publisher_" + uuid.uuid4().hex,
+                         observed, facts=sync.facts(str(repo), main, end=1))
+    if len(bodies) > 9:
+        raise Hold("main index delta exceeds its call bound")
+    for body in bodies:
+        result = send(body)
+        if not isinstance(result, dict) or result.get("ok") is not True or result.get("result") != "ok":
+            raise Hold("main index synchronization unconfirmed")
+    return True
+
+
+def reconcile(repo, main, journal, *, observed_at, state_dir=None, send=None, finalize=None, sync=None):
+    """Called after each confirmed push and at restart/observations, outside locks.
+
+    Returns counts only. Never raise raw provider errors. The durable Git journal
+    is authoritative; SQLite records incremental scan positions and retry rows.
+    A crash after FINAL and before deletion replays that same idempotent receipt.
+    """
+    if not enabled():
+        return {"disabled": True, "finalized": 0, "pending": 0}
+    outcome = {"finalized": 0, "pending": 0, "held": False}
+    db = None
+    try:
+        if not OID.fullmatch(str(main)) or not OID.fullmatch(str(journal)):
+            raise Hold("confirmed publisher refs unavailable")
+        if (git(repo, "rev-parse", MAIN_REF).decode().strip() != main
+                or git(repo, "rev-parse", "--is-shallow-repository").strip() != b"false"):
+            raise Hold("complete confirmed publisher history unavailable")
+        directory = Path(state_dir) if state_dir is not None else Path(repo) / ".git"
+        db = database(directory / "publisher-finalization.sqlite3")
+        deadline = time.monotonic() + 45
+        queue_journal(db, repo, journal, deadline)
+        pending = db.execute("SELECT key,payload FROM pending ORDER BY tried,key LIMIT ?", (MAX_RECEIPTS,)).fetchall()
+        if pending:
+            if finalize is None or send is None:
+                interface = load_tool("accept_mirror")
+                finalize = finalize or interface.finalize_landed
+                send = send or interface.post
+            if not (sync or sync_index)(repo, main, observed_at, send):
+                raise Hold("main index synchronization unconfirmed")
+            refreshed = {}
+            for key, raw in pending:
+                if time.monotonic() >= deadline:
+                    break
+                row = json.loads(raw)
+                with db:
+                    db.execute("UPDATE pending SET tried=? WHERE key=?", (time.time(), key))
+                if row.get("_hold"):
+                    # Missing local objects may arrive on the next bundle refresh.
+                    # A malformed receipt stays held; neither condition poisons peers.
+                    source = row.get("_journal")
+                    try:
+                        if source not in refreshed:
+                            refreshed[source] = dict(site_receipts(repo, source))
+                        row = refreshed[source].get(key, row)
+                        if row.get("_hold"):
+                            continue
+                        with db:
+                            db.execute("UPDATE pending SET payload=? WHERE key=?", (json.dumps(row), key))
+                    except Exception:
+                        continue
+                try:
+                    result = finalize([row], main, repo=str(repo), main_ref=MAIN_REF, send=send)
+                    results = result.get("results") if isinstance(result, dict) else None
+                    final = (isinstance(result, dict) and result.get("ok") is True and not result.get("disabled")
+                             and isinstance(results, list) and len(results) == 1
+                             and results[0].get("seq") == row["seq"] and results[0].get("status") == "final"
+                             and type(results[0].get("updated")) is int and results[0]["updated"] in (0, 1))
+                    if final:
+                        with db:
+                            db.execute("DELETE FROM pending WHERE key=?", (key,))
+                        outcome["finalized"] += 1
+                except Exception:
+                    pass  # Per-receipt isolation; retry on the next observation.
+        outcome["pending"] = db.execute("SELECT count(*) FROM pending").fetchone()[0]
+        outcome["held"] = bool(outcome["pending"] or db.execute("SELECT count(*) FROM scans").fetchone()[0])
+    except Exception:
+        outcome["held"] = True
+        if db is not None:
+            try:
+                outcome["pending"] = db.execute("SELECT count(*) FROM pending").fetchone()[0]
+            except sqlite3.Error:
+                pass
+    finally:
+        if db is not None:
+            db.close()
+    return outcome

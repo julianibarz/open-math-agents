@@ -4,11 +4,14 @@ The mirror is a bundle distribution, never a Git remote. Publication refs live
 under refs/oma-publisher/; bundle imports cannot rewind a successful local push.
 """
 import hashlib
+import fcntl
+from contextlib import contextmanager
 import json
 import math
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory, NamedTemporaryFile
@@ -32,13 +35,96 @@ class Hold(RuntimeError):
     """Unavailable or untrusted input; leave every offer undecided."""
 
 
+class GitFailure(subprocess.CalledProcessError):
+    """Keep transport diagnostics in memory for classification, never in logs."""
+    def __str__(self):
+        return 'publisher Git command failed'
+
+
 def git(repo, *args, data=None, timeout=180):
-    # Errors deliberately carry no URL, credentials, remote stderr or command.
-    result = subprocess.run(['git', '--no-lazy-fetch', '-C', str(repo), *map(str, args)],
+    # Retain diagnostics only in memory for backoff; callers log fixed messages.
+    result = subprocess.run(['git', '--no-lazy-fetch', '-c', 'gc.auto=0', '-C', str(repo), *map(str, args)],
                             input=data, capture_output=True, timeout=timeout)
     if result.returncode:
-        raise Hold('local Git input unavailable')
+        raise GitFailure(result.returncode, result.args, result.stdout, result.stderr)
     return result.stdout.decode().strip()
+
+
+@contextmanager
+def owned_checkout(repo):
+    """The lock is inherited by Git children: a killed parent cannot orphan a
+    still-running writer and let its successor remove that child's Git locks.
+    Only this private checkout's two known transient locks are cleaned.
+    """
+    repo = Path(repo)
+    repo.parent.mkdir(parents=True, exist_ok=True)
+    with (repo.parent / 'publisher-process.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Hold('private publisher checkout is still owned') from None
+        # flock ownership also serializes separate publisher processes. Children
+        # launched through Git inherit this fd via the process-wide Popen adapter.
+        original = subprocess.Popen
+        class OwnedProcess(original):
+            def __init__(self, args, *other, **kwargs):
+                command = args if isinstance(args, (list, tuple)) else []
+                self.owns_git_group = False
+                if 'git' in command:
+                    kwargs['pass_fds'] = tuple(set(kwargs.get('pass_fds', ())) | {lock.fileno()})
+                    kwargs.setdefault('start_new_session', True)
+                    self.owns_git_group = kwargs['start_new_session']
+                super().__init__(args, *other, **kwargs)
+
+            def kill(self):
+                if self.owns_git_group:
+                    try:
+                        os.killpg(self.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    super().kill()
+        subprocess.Popen = OwnedProcess
+        try:
+            for name in ('index.lock', 'shallow.lock'):
+                path = repo / '.git' / name
+                if path.is_symlink():
+                    raise Hold('unexpected private checkout lock')
+                path.unlink(missing_ok=True)
+            yield
+        finally:
+            subprocess.Popen = original
+
+
+def inherit_auth(base, repo):
+    """Reuse checkout's scoped HTTP headers in memory, refreshed each process.
+    No credential is copied into the persistent mirror or printed. Git children
+    inherit the environment; the base checkout remains the credential owner.
+    """
+    origin = git(base, 'config', '--get', 'remote.origin.url')
+    if git(repo, 'config', '--get', 'remote.origin.url') != origin:
+        raise Hold('publication origin differs from trusted checkout')
+    parsed = urlparse(origin)
+    if parsed.username or parsed.password:
+        raise Hold('publication origin must not embed credentials')
+    if parsed.scheme != 'https':
+        return
+    result = subprocess.run(['git', '-C', str(base), 'config', '--null', '--get-regexp',
+                             r'^http\..*\.extraheader$'], capture_output=True, timeout=5)
+    if result.returncode not in (0, 1):
+        raise Hold('checkout authentication unavailable')
+    count = int(os.environ.get('GIT_CONFIG_COUNT', '0'))
+    for record in result.stdout.decode().split('\0'):
+        if not record:
+            continue
+        key, value = record.split('\n', 1)
+        scope = urlparse(key[len('http.'):-len('.extraheader')])
+        if scope.scheme == 'https' and scope.netloc == parsed.netloc:
+            os.environ[f'GIT_CONFIG_KEY_{count}'] = key
+            os.environ[f'GIT_CONFIG_VALUE_{count}'] = value
+            count += 1
+    os.environ['GIT_CONFIG_COUNT'] = str(count)
+    os.environ['GIT_TERMINAL_PROMPT'] = '0'
 
 
 def stamp(value):
@@ -76,7 +162,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def download(url, target, limit, digest=None):
+def download(url, target, limit, digest=None, *, seconds=900):
     url = source(url)
     token = os.environ.get('OMA_MIRROR_TOKEN', '')
     # A token belongs only to the configured mirror's HTTPS authority.
@@ -85,14 +171,14 @@ def download(url, target, limit, digest=None):
     request = urllib.request.Request(url, headers={'Authorization': f'Bearer {token}'} if auth else {})
     count, sha, started = 0, hashlib.sha256(), time.monotonic()
     try:
-        with urllib.request.build_opener(NoRedirect).open(request, timeout=30) as response, open(target, 'wb') as out:
+        with urllib.request.build_opener(NoRedirect).open(request, timeout=min(30, seconds)) as response, open(target, 'wb') as out:
             read = getattr(response, 'read1', response.read)
             while True:
                 chunk = read(1024 * 1024)
                 if not chunk:
                     break
                 count += len(chunk)
-                if count > limit or time.monotonic() - started > 900:
+                if count > limit or time.monotonic() - started > seconds:
                     raise Hold('input download exceeded its bound')
                 sha.update(chunk)
                 out.write(chunk)
@@ -110,7 +196,7 @@ def download(url, target, limit, digest=None):
 def read_json(url):
     # Use the configured publisher directory for all temporary state.
     with NamedTemporaryFile() as tmp:
-        download(url, tmp.name, 32_000_000)
+        download(url, tmp.name, 32_000_000, seconds=15)
         try:
             result = json.loads(Path(tmp.name).read_bytes())
         except (ValueError, OSError):
@@ -124,17 +210,31 @@ class HeadIndex:
     def __init__(self, document):
         self.document = document
         self.check_fresh()
-        if not OID.fullmatch(str(document.get('main_tip', ''))) or not isinstance(document.get('prs'), list):
+        if (type(document.get('version')) is not int or document.get('version') != 1
+                or type(document.get('complete')) is not bool
+                or not OID.fullmatch(str(document.get('main_tip', '')))
+                or not isinstance(document.get('prs'), list)):
             raise Hold('invalid head index')
+        started = stamp(document.get('list_started_at'))
+        observed = stamp(document.get('heads_observed_at'))
+        watermark = stamp(document.get('watermark'))
+        generated = stamp(document.get('generated_at'))
+        if not watermark <= started <= observed <= generated:
+            raise Hold('invalid head index observation order')
         self.prs = {}
         for row in document['prs']:
             if (not isinstance(row, dict) or type(row.get('number')) is not int or row['number'] <= 0
-                    or row['number'] in self.prs or not OID.fullmatch(str(row.get('head_sha', '')))
+                    or row['number'] in self.prs
+                    or row.get('state') not in ('ok', 'missing', 'moved', 'nohead', 'unread')):
+                raise Hold('invalid head index row')
+            if row['state'] == 'ok' and (
+                    not OID.fullmatch(str(row.get('head_sha', '')))
                     or not isinstance(row.get('base_ref'), str)
                     or type(row.get('files_count')) is not int or row['files_count'] < 0
                     or not isinstance(row.get('author'), str)):
                 raise Hold('invalid head index row')
-            stamp(row.get('updated_at'))
+            if row['state'] == 'ok':
+                stamp(row.get('updated_at'))
             self.prs[row['number']] = row
 
     @classmethod
@@ -143,25 +243,43 @@ class HeadIndex:
 
     def check_fresh(self):
         try:
-            age = int(os.environ.get('OMA_HEAD_INDEX_MAX_AGE', '900'))
+            age = int(os.environ.get('OMA_HEAD_INDEX_MAX_AGE', '600'))
             if not 1 <= age <= MAX_AGE:
                 raise ValueError()
         except ValueError:
             raise Hold('invalid head index maximum age') from None
+        fresh(self.document.get('heads_observed_at'), age)
         fresh(self.document.get('generated_at'), age)
 
-    def eligible(self, members, held):
+    def usable(self, member, main=None):
         self.check_fresh()
-        # The fixed wire shape has no draft bit. Require an explicit producer
-        # contract that drafts are excluded, or positive per-row draft evidence.
-        # A fresh SHA alone must never silently relax the existing draft guard.
-        if os.environ.get('OMA_HEAD_INDEX_NON_DRAFT') != '1' and any(
-                'isDraft' not in self.prs[m.pr] for m in members if m.pr in self.prs):
-            raise Hold('head index has no non-draft eligibility contract')
-        return [member for member in members if member.pr not in held
-                and (row := self.prs.get(member.pr)) is not None
-                and row['head_sha'] == member.head and row['base_ref'] == 'main'
-                and row.get('state', 'OPEN') == 'OPEN' and row.get('isDraft', False) is False]
+        row = self.prs.get(member.pr)
+        return bool(self.document['complete'] and row and row['state'] == 'ok'
+                    and (main is None or self.document['main_tip'] == main)
+                    and row['head_sha'] == member.head and row['base_ref'] == 'main'
+                    and stamp(row['updated_at']) <= stamp(self.document['watermark']))
+
+    def eligible(self, members, held, main=None):
+        # This is only a planning hint. Missing, moved, stale, or incomplete
+        # evidence HOLDS; it never proves that an offer should be returned.
+        return [m for m in members if m.pr not in held and self.usable(m, main)]
+
+
+def advertised_heads(repo, numbers):
+    """Bind each SHA to its PR's own ref, independently of heads.json."""
+    refs = {f'refs/pull/{int(n)}/head': int(n) for n in numbers if int(n) > 0}
+    if not refs:
+        return {}
+    answer = {}
+    for line in git(repo, 'ls-remote', '--refs', 'origin', *sorted(refs), timeout=25).splitlines():
+        fields = line.split('\t')
+        if len(fields) != 2 or fields[1] not in refs or not OID.fullmatch(fields[0]):
+            raise Hold('invalid PR advertisement')
+        oid, ref = fields
+        if refs[ref] in answer:
+            raise Hold('duplicate PR advertisement')
+        answer[refs[ref]] = oid
+    return answer
 
 
 class Mirror:
@@ -169,6 +287,14 @@ class Mirror:
         self.repo = Path(repo)
         self.manifest = None
         self.verified = {}
+        self.main_fetch_used = False
+
+    def begin_attempt(self):
+        self.main_fetch_used = False
+
+    def check_storage(self):
+        from writer_handoff import check_repo_capacity
+        check_repo_capacity(self.repo)
 
     def check_fresh(self):
         if self.manifest is None:
@@ -176,12 +302,13 @@ class Mirror:
         fresh(self.manifest.get('fetched_at'), MAX_AGE)
 
     def refresh(self, origin=None):
+        self.check_storage()
         self.manifest = None  # A failed refresh cannot authorize preparation from an old snapshot.
         base_url = source(os.environ.get('OMA_MIRROR_URL', '')).rstrip('/') + '/'
         manifest = read_json(urljoin(base_url, 'manifest.json'))
         fresh(manifest.get('fetched_at'), MAX_AGE)
         base, chain = manifest.get('base'), manifest.get('chain')
-        if not isinstance(base, dict) or not isinstance(chain, list) or len(chain) > 10000:
+        if not isinstance(base, dict) or not isinstance(chain, list) or len(chain) > 127:
             raise Hold('invalid bundle manifest')
         tip = base.get('tip')
         if not OID.fullmatch(str(tip)):
@@ -199,6 +326,16 @@ class Mirror:
         self.repo.parent.mkdir(parents=True, exist_ok=True)
         cache = self.repo.parent / 'mirror-bundles'
         cache.mkdir(exist_ok=True)
+        active = {entry['sha256'] + '.bundle' for entry in entries}
+        for old in cache.iterdir():
+            if old.is_file() and old.name not in active:
+                old.unlink()
+                self.verified.pop(old, None)
+        if sum(p.stat().st_size for p in cache.iterdir() if p.is_file()) > 20_000_000_000:
+            raise Hold('bundle cache capacity reached')
+        for marker in (self.repo / '.git').glob('oma-bundle-*'):
+            if marker.name.removeprefix('oma-bundle-') + '.bundle' not in active:
+                marker.unlink()
         paths = []
         for entry in entries:
             path = cache / (entry['sha256'] + '.bundle')
@@ -206,7 +343,9 @@ class Mirror:
                 with NamedTemporaryFile(dir=cache, delete=False) as tmp:
                     temporary = Path(tmp.name)
                 try:
-                    download(urljoin(base_url, entry['url']), temporary, 20_000_000_000, entry['sha256'])
+                    used = sum(p.stat().st_size for p in cache.iterdir() if p.is_file())
+                    download(urljoin(base_url, entry['url']), temporary,
+                             max(0, 20_000_000_000 - used), entry['sha256'])
                     os.replace(temporary, path)
                 finally:
                     temporary.unlink(missing_ok=True)
@@ -228,6 +367,9 @@ class Mirror:
         if not (self.repo / '.git').exists():
             if origin is None:
                 raise Hold('publication origin not configured')
+            parsed = urlparse(origin)
+            if parsed.username or parsed.password:
+                raise Hold('publication origin must not embed credentials')
             with TemporaryDirectory(dir=self.repo.parent) as tmp:
                 stage = Path(tmp) / 'repo'
                 git(self.repo.parent, 'clone', '--quiet', '--no-checkout', paths[0], stage, timeout=900)
@@ -248,7 +390,15 @@ class Mirror:
                     '+refs/heads/*:refs/oma-bundle/*', timeout=900)
                 marker.touch()
         git(self.repo, 'cat-file', '-e', tip + '^{commit}')
+        if git(self.repo, 'rev-parse', '--is-shallow-repository') != 'false':
+            # R1 could import shallow PR boundaries. Clear them only when the
+            # imported bundle actually supplies every reachable object/parent.
+            # A failed verification leaves the boundary file untouched.
+            git(self.repo, '--shallow-file', '', 'rev-list', '--objects', '--quiet', '--all',
+                '--missing=error', timeout=120)
+            (self.repo / '.git' / 'shallow').unlink(missing_ok=True)
         self.manifest = manifest
+        self.check_storage()
 
     def tips(self):
         values = dict.fromkeys(REFS)
@@ -264,9 +414,11 @@ class Mirror:
                            f'delete {PREFIX}{ref.rsplit("/", 1)[1]}\n') for ref, oid in tips.items())
         git(self.repo, 'update-ref', '--stdin', data=('start\n' + updates + 'prepare\ncommit\n').encode())
 
-    def sync(self, expected, read_all=False):
-        """One cheap main advertisement per turn. Full tips/delta only on mismatch or recovery."""
-        refs = REFS if read_all else (REFS[0],)
+    def sync(self, expected, read_all=False, *, fetch=True):
+        """One advertisement; at most one main repair in this push attempt.
+        Recovery/waiting callers pass fetch=False and only observe refs.
+        """
+        refs = REFS
         observed = dict.fromkeys(refs)
         for line in git(self.repo, 'ls-remote', '--refs', 'origin', *refs, timeout=25).splitlines():
             oid, ref = line.split('\t')
@@ -275,14 +427,17 @@ class Mirror:
             observed[ref] = oid
         if not observed[REFS[0]]:
             raise Hold('main is missing')
-        if not read_all and observed[REFS[0]] == expected.get(REFS[0]):
-            return dict(expected)
-        if not read_all:
-            return self.sync(expected, read_all=True)
         missing = [oid for oid in observed.values() if oid and not present(self.repo, [oid])]
         if missing:
-            # Full (non-shallow) fetch negotiates against the persistent repo.
+            if not fetch:
+                return observed
+            if observed[REFS[0]] == expected.get(REFS[0]):
+                raise Hold('publication objects missing without a foreign main write')
+            if self.main_fetch_used:
+                raise Hold('main repair already used in this push attempt')
+            self.main_fetch_used = True
             git(self.repo, 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head', 'origin', *missing, timeout=120)
+            self.check_storage()
         self.remember(observed)
         return observed
 
@@ -296,65 +451,21 @@ def present(repo, oids):
 
 
 def offer_pack(repo, lane, head, request_file):
-    """Offer carries a digest of an immutable pack in a shared spool (or replicated R2 prefix)."""
     if not enabled() or lane not in ('batch', 'site'):
         return
-    directory = os.environ.get('OMA_LANE_OBJECT_DIR')
-    if not directory:
-        raise Hold('lane object spool is not configured')
-    request_file = Path(request_file)
-    request = json.loads(request_file.read_text())
-    objects = {f['blob'] for f in request['files']}
-    if lane == 'batch':
-        # All head history after checked_base, including trees; the base itself
-        # comes from the mirror. Never manufacture a shallow parent for a push.
-        objects.update(git(repo, 'rev-list', '--objects', '--no-object-names', head,
-                           '^' + request['checked_base']).splitlines())
-    if not objects or not all(OID.fullmatch(oid) for oid in objects):
-        raise Hold('invalid offered objects')
-    directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(dir=directory, delete=False) as tmp:
-        temporary = Path(tmp.name)
-        try:
-            result = subprocess.run(['git', '-C', str(repo), 'pack-objects', '--stdout'],
-                                    input=('\n'.join(sorted(objects)) + '\n').encode(), stdout=tmp,
-                                    stderr=subprocess.PIPE, timeout=300)
-            if result.returncode:
-                raise Hold('lane objects could not be packed')
-            tmp.flush()
-            with temporary.open('rb') as handle:
-                digest = hashlib.file_digest(handle, 'sha256').hexdigest()
-            os.replace(temporary, directory / (digest + '.pack'))
-        finally:
-            temporary.unlink(missing_ok=True)
-    request['object_pack'] = digest
-    temporary = request_file.with_suffix('.mirror.tmp')
-    temporary.write_text(json.dumps(request) + '\n')
-    os.replace(temporary, request_file)
+    from writer_handoff import offer_pack as offer
+    return offer(repo, lane, head, request_file)
 
 
 def hydrate_packs(repo, rows):
-    digests = {row.get('landing', {}).get('object_pack') for row in rows} - {None}
-    for digest in sorted(digests):
-        if not isinstance(digest, str) or not DIGEST.fullmatch(digest):
-            raise Hold('invalid offered pack digest')
-        marker = Path(repo) / '.git' / ('oma-pack-' + digest)
-        if marker.exists():
-            continue
-        base = os.environ.get('OMA_LANE_OBJECT_URL') or os.environ.get('OMA_LANE_OBJECT_DIR', '')
-        url = source(base).rstrip('/') + '/' + digest + '.pack'
-        with NamedTemporaryFile(dir=Path(repo).parent) as tmp:
-            download(url, tmp.name, 500_000_000, digest)
-            with open(tmp.name, 'rb') as handle:
-                result = subprocess.run(['git', '-C', str(repo), 'index-pack', '--stdin'],
-                                        stdin=handle, capture_output=True, timeout=180)
-            if result.returncode:
-                raise Hold('offered pack could not be imported')
-        marker.touch()
+    if not enabled():
+        return
+    from writer_handoff import hydrate_packs as hydrate
+    return hydrate(repo, rows)
 
 
 if __name__ == '__main__':
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
         offer_pack(*sys.argv[1:])
     except Exception:

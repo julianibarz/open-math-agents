@@ -80,9 +80,11 @@ class MirrorTest(unittest.TestCase):
         (self.dist / 'manifest.json').write_text(json.dumps(self.manifest))
 
     def index(self, heads, generated=None):
-        document = dict(generated_at=time.time() if generated is None else generated,
-                        main_tip=self.main, prs=[dict(number=n, head_sha=h, base_ref='main',
-                        updated_at=time.time(), author='fixture', files_count=1) for n, h in heads])
+        now = time.time() if generated is None else generated
+        document = dict(version=1, complete=True, generated_at=now, heads_observed_at=now,
+                        list_started_at=now, watermark=now,
+                        main_tip=self.main, prs=[dict(number=n, head_sha=h, base_ref='main', state='ok',
+                        updated_at=now - 1, author='fixture', files_count=1) for n, h in heads])
         (self.dist / 'heads.json').write_text(json.dumps(document))
         return document
 
@@ -148,27 +150,21 @@ class MirrorTest(unittest.TestCase):
         self.assertFalse(any('--depth=1' in c.args for c in calls.call_args_list))
         self.assertEqual(mirror.Mirror(self.repo).tips(), observed)
 
-    def test_index_stale_missing_changed_and_draft_and_own_main_lag(self):
+    def test_index_uncertain_rows_hold_and_main_lag_does_not_authorize(self):
         document = self.index([(1, self.main), (2, self.main)])
-        document['prs'][1]['isDraft'] = True
+        document['prs'][1]['state'] = 'unread'
+        document['prs'][1]['head_sha'] = None
         index = mirror.HeadIndex(document)
-        self.assertEqual(index.eligible([writer.Revision(1, self.main), writer.Revision(2, self.main),
-                                         writer.Revision(3, self.main)], set()), [writer.Revision(1, self.main)])
-        self.assertEqual(index.eligible([writer.Revision(1, 'f' * 40)], set()), [])
-        with patch.dict(os.environ, {'OMA_HEAD_INDEX_NON_DRAFT': '0'}):
-            with self.assertRaisesRegex(mirror.Hold, 'non-draft'):
-                index.eligible([writer.Revision(1, self.main)], set())
+        members = [writer.Revision(n, self.main) for n in (1, 2, 3)]
+        self.assertEqual(index.eligible(members, set(), self.main), members[:1])
+        self.assertEqual(index.eligible(members, set(), 'f' * 40), [])
+        document['complete'] = False
+        self.assertEqual(mirror.HeadIndex(document).eligible(members, set(), self.main), [])
         pub = self.publisher()
-        self.assertEqual(pub.guard('f' * 40, [writer.Revision(1, self.main)], set()), [writer.Revision(1, self.main)])
+        self.assertIsNone(pub.guard('f' * 40, members[:1], set()))
         self.index([], time.time() - 901)
-        with patch.object(writer, 'return_lane') as returned, patch.object(pub, 'select') as select:
-            with self.assertRaises(mirror.Hold):
-                pub.turn(60, 300, 150)
-            self.assertEqual(pub.prepare(60), [])
-            with self.assertRaises(mirror.Hold):
-                pub.final_check(self.main, [], set(), [])  # Site-only final guard also holds.
-        returned.assert_not_called()
-        select.assert_not_called()
+        with self.assertRaises(mirror.Hold):
+            mirror.HeadIndex.load()
         pub.read.assert_not_called()
 
     def test_one_batched_head_fetch_for_singles_batch_and_no_per_row_fallback(self):
@@ -186,14 +182,15 @@ class MirrorTest(unittest.TestCase):
                          parents=[heads[2][1]], files=[dict(path='proofs/batch.lean', blob=self.main, mode='new')],
                          landing=dict(message='[batch] 1 file from @fixture (#3)', objects_ref='refs/pull/3/head'))]
         with patch.object(writer, 'writer_blockers', return_value=[]), \
-                patch.object(writer, 'import_review_objects', return_value=set()), \
+                patch.object(writer, 'import_review_objects', side_effect=AssertionError('shallow import')), \
+                patch.object(writer, 'waiting', return_value=[]), \
                 patch.object(mirror, 'git', wraps=mirror.git) as calls:
             pub.mirror_inputs(pub.frontier_rows)
             pub.mirror_inputs(pub.frontier_rows)  # Already local: not fetched again.
         fetches = [c for c in calls.call_args_list if 'fetch' in c.args and 'origin' in c.args]
         self.assertEqual(len(fetches), 1)
-        for _, head in heads:
-            self.assertIn(f'{head}:refs/oma-heads/{head}', fetches[0].args)
+        for number, head in heads:
+            self.assertIn(f'+refs/pull/{number}/head:refs/oma-heads/{number}', fetches[0].args)
         self.assertFalse(pub.direct_fetch(60, subprocess.TimeoutExpired('ls-remote', 25)))
 
     def test_lane_pack_handoff_with_1200_blobs_and_local_blocker_checks(self):
@@ -337,7 +334,10 @@ class MirrorTest(unittest.TestCase):
                     patch.object(pub, 'shutdown_barrier'), patch.object(writer, 'published_by_guard', return_value=None), \
                     patch.object(writer.time, 'sleep', side_effect=lambda _: stop.touch()):
                 pub.run()
-            self.assertLessEqual(pub.not_before, time.time() + bound)
+            if isinstance(error, mirror.Hold):
+                self.assertGreater(pub.not_before, time.time() + 590)
+            else:
+                self.assertLessEqual(pub.not_before, time.time() + bound)
 
     def test_shell_offer_hands_over_pack_before_admission_and_off_keeps_request_bytes(self):
         self.g(self.seed, 'switch', '-q', '--detach', self.main)
@@ -412,13 +412,14 @@ lane_offer_wait batch 7 "$3" 2026-12-01T00:00:00Z "$4" 1
         (dist / 'manifest.json').write_text(json.dumps(dict(
             base=dict(url='base.bundle', sha256=hashlib.sha256(bundle.read_bytes()).hexdigest(), tip=fx.main),
             chain=[], fetched_at=time.time(), failures=0)))
-        (dist / 'heads.json').write_text(json.dumps(dict(generated_at=time.time(), main_tip=fx.main,
-            prs=[dict(number=r['pr'], head_sha=r['head'], base_ref='main', updated_at=time.time(),
-                      author='fixture', files_count=1) for r in fx.rows])))
+        (dist / 'heads.json').write_text(json.dumps(dict(version=1, complete=True, generated_at=time.time(), heads_observed_at=time.time()-1,
+            list_started_at=time.time()-2, watermark=time.time()-3, main_tip=fx.main,
+            prs=[dict(number=r['pr'], head_sha=r['head'], base_ref='main', updated_at=time.time()-4,
+                      author='fixture', files_count=1, state='ok') for r in fx.rows])))
         repo = fx.root / 'mirror-private/base'
         with patch.dict(os.environ, {'OMA_MIRROR_URL': str(dist),
                                     'OMA_HEAD_INDEX_URL': str(dist / 'heads.json')}):
-            reader = Mock(side_effect=AssertionError('GitHub API fallback'))
+            reader = Mock(side_effect=fx.live_read)
             pub = fx.sole(repo, order, deadline, read=reader)
             pub.mirror.refresh(fx.remote.as_uri())
             pub.heartbeat.open(deadline)
@@ -447,7 +448,7 @@ lane_offer_wait batch 7 "$3" 2026-12-01T00:00:00Z "$4" 1
                 restarted.observe()
                 self.assertEqual(restarted.tips[writer.MAIN], landed)
                 self.assertEqual(restarted.mirror.tips()[writer.MAIN], landed)
-            reader.assert_not_called()
+            self.assertTrue(reader.called)  # Live open/draft/base check is mandatory.
 
 
 if __name__ == '__main__':

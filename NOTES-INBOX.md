@@ -77,3 +77,10 @@ pending receipts already present on fetched main; both accept the same repositor
 fetch/sync/report attempts. Recovery leaves unlanded work reserved for the publisher. It never
 pushes, awards points or revokes by elapsed time.
 
+
+## 3. The publisher is the ONLY finalization producer (coordinator, 16:48Z)
+Build C no longer wires finalization into site_batch.sh or workflows. F must:
+- after each CONFIRMED push to main, call build C's finalize_landed (function/CLI; contract in build/mirror-final-credit-r2/NOTES.md "Finalization interface") for exactly the receipts it landed, with (path, blob, landing commit L, receipt attribution: seq, handle, entry hash, claim) and put a per-receipt Receipt: trailer/journal entry in the landing commit;
+- on restart, reconcile from its own journal (pushed-but-not-finalized receipts) — this is the recovery producer;
+- isolate per receipt: one failed/conflicting receipt must not block others;
+- C refuses OMA_MIRROR_FINAL_CREDIT=1 unless F (OMA_PUBLISHER_MIRROR=1) is the sole writer to main, so F should expose that fact (e.g. a sole-writer marker C can check).
