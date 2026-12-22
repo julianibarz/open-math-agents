@@ -1,5 +1,5 @@
 [Unit]
-Description=Refresh main's mirror every 15 minutes on hz1
+Description=Refresh main's incremental mirror every 15 minutes on hz1
 
 [Timer]
 OnCalendar=*:0/15

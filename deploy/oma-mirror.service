@@ -1,5 +1,5 @@
 [Unit]
-Description=Publish main's Git bundle to the oma-mirror R2 bucket on hz1
+Description=Publish main's incremental Git bundle to the oma-mirror R2 bucket on hz1
 After=network-online.target
 Wants=network-online.target
 
@@ -10,7 +10,10 @@ UMask=0077
 StateDirectory=oma-mirror
 Environment=OMA_MIRROR_STATE=/var/lib/oma-mirror
 Environment=OMA_MIRROR_STORE=r2
-ExecStart=/bin/bash /opt/open-math-agents/tools/mirror_snapshot.sh
+ExecStart=/bin/bash /opt/open-math-agents/tools/mirror_snapshot.sh --incremental
+# Load check on hz1: full bundle took 29 min / 1,683 CPU-s, hit 8 GB, wrote 4.1 GB;
+# checker soft-limit hits rose 12 -> 353. Full bases run only by hand/Actions.
+# Anonymous GitHub fetches got 429: /etc/oma-mirror/r2.env must supply a Contents-read token.
 Nice=19
 IOSchedulingClass=idle
 CPUQuota=50%
