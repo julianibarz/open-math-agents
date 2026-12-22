@@ -1426,20 +1426,6 @@ main_tips() {
   done
   return 0
 }
-# Every batch attempt or wait iteration observes main with one negotiated fetch. An unchanged-tip fetch already
-# avoids a pack; a separate ls-remote would add a remote operation whenever main moved.
-batch_main_fetch() {
-  main_tips; merger_t0=$(date +%s)
-  git -C "$WS" fetch -q --no-tags "${MAIN_TIPS[@]}" origin "+refs/heads/main:refs/batch/main"
-}
-# The cached base must still be the remote's exact tip, including after a rewind. Keep the old push arguments when
-# the switch is off. The ancestry check preserves fast-forward-only behavior despite the explicit lease.
-land_main_lease() {  # $1: main used by the plan; $2: the prepared commit/chain
-  MAIN_LEASE=()
-  [[ ${LANE_MAIN_REFRESH_ONCE:-1} != 0 ]] || return 0
-  GIT_NO_LAZY_FETCH=1 git -C "$WS" merge-base --is-ancestor "$1" "$2" || return 1
-  MAIN_LEASE=("--force-with-lease=refs/heads/main:$1")
-}
 land_yield_stamp() { (( ${land_yield_t0:-0} > 0 )) || land_yield_t0=$(date +%s); }
 
 # The ids flagged in the review files the merger reads (tools/flagged_hold.sh) at commit $1, one per line, in a file

@@ -137,8 +137,7 @@ WS=$T/w5; unset BATCH_MAIN_REF; main_tips
 [[ ${MAIN_TIPS[*]} == --negotiation-tip=HEAD ]] || fail "5b: tips without refs/batch/main: ${MAIN_TIPS[*]}"
 git -C "$WS" update-ref refs/batch/main "$m5"; main_tips
 [[ ${MAIN_TIPS[*]} == "--negotiation-tip=refs/batch/main --negotiation-tip=HEAD" ]] || fail "5b: tips: ${MAIN_TIPS[*]}"
-grep -c 'fetch -q --no-tags "${MAIN_TIPS\[@\]}" origin' "$here/tools/site_batch.sh" "$here/tools/batch_lib.sh" | cut -d: -f2 | tr '\n' ' ' | grep -qx '3 1 ' || fail "5b: a landing's fetch of main without main_tips"
-[[ $(grep -c 'batch_main_fetch ||' "$here/tools/batch_pr.sh") == 2 ]] || fail "5b: both batch landings must use the negotiated main fetch"
+grep -c 'fetch -q --no-tags "${MAIN_TIPS\[@\]}" origin' "$here/tools/site_batch.sh" "$here/tools/batch_pr.sh" | cut -d: -f2 | tr '\n' ' ' | grep -qx '3 2 ' || fail "5b: a landing's fetch of main without main_tips"
 
 # 6. The heads not listed: the batches that may hold the caller's files read by name (tests/test_open_map_named.sh)
 bash "$here/tests/test_open_map_named.sh" || fail "6: tests/test_open_map_named.sh"
