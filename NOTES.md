@@ -1,37 +1,26 @@
-Reapplied the missing parts of `a728f6d` onto main `dc3e425` on
-`claude/tenx-ledger-unknown-paths-v2`. #335418's full REST page-30 probe and
-`too-many-files` classification are preserved.
+Fixed the P1: live `unknown-paths` PRs are reread by number on any base, oldest first, once per cycle. Readable lists clear the global publication hold; observed closures and off-main merges release it. Main merges retain final-blob/verified-main safety. Already-recorded merged unknown PRs can refresh and rotate through the queue.
 
 Files changed:
 
-- `tools/pr_ledger.py`: adds the opt-in `unknown-paths` fallback for null/short or otherwise
-  unreadable/incomplete lists, including failed cap probes. Partial paths are discarded.
-  Throttling, budget/deadline stops, other transport failures and exhausted pin retries still fail.
-- `tests/test_pr_ledger.py`: seven regressions covering the fallback, default-off behavior,
-  cap precedence, catch-up/by-number states, publication holds and recovery through a seed.
-- `docs/pr-ledger-put.md`: documents the switch, global hold and recovery rules.
+- `tools/pr_ledger.py`: gated, bounded recovery queue and merged-unknown record refresh.
+- `tests/test_pr_ledger_unknown.py`: 11 offline regressions covering retarget/recovery/closure/merge, selection predicates, rotation, limits, failure handling, scheduling, and switch-off behavior.
+- `tests/test_pr_ledger_store.py`: two PostgreSQL lifecycle regressions.
+- `docs/pr-ledger-put.md`: operator recovery/release path and configuration.
 - `NOTES.md`: this summary.
 
-Switch: `OMA_LEDGER_UNKNOWN_PATHS=1` enables the fallback; **OFF by default** (unset or any
-other value). No workflow enables it. Every seed/delta is held while an unknown-path PR is
-live, using the existing `hidden` gate and contract-12 invalidation. Disabling the switch
-does not clear stored reasons. Normal complete-read, close and verified-main retirement
-rules govern recovery; publication still requires an acknowledged seed. No schema or receiver changes.
+Switches and defaults: `OMA_LEDGER_UNKNOWN_PATHS` remains **off by default**; only `1` enables collection and recovery. `OMA_LEDGER_UNKNOWN_REREADS` defaults to **10**, accepts integers **1–200**, and is ignored when the switch is off. Invalid limits fail the enabled step. No workflow enables either setting; no schema or wire changes.
 
-Offline checks:
+Validation:
 
-- `python3 tests/test_pr_ledger.py UnknownPathsTest`: 7 passed.
-- `OMA_LEDGER_UNKNOWN_PATHS=0 OMA_TEST_SIM=1 python3 tests/test_pr_ledger.py`: 220 passed,
-  including the optional 59,000-PR simulation; no skips.
-- `node --experimental-strip-types --no-warnings --test tests/acceptledger12.test.mjs`: 106 passed.
-- `git diff --check`: passed. AST comparison confirmed `at_file_cap` is unchanged from HEAD.
-- `OMA_TEST_HANDOFF_DB=0 python3 tests/test_pr_ledger_store.py`: 68 skipped; PostgreSQL
-  integration could not run because `psql` is unavailable.
+- `python3 -m unittest discover -s tests -p 'test_pr_ledger.py'`: 219 passed; one optional simulation skipped.
+- `OMA_TEST_SIM=1 python3 -m unittest discover -s tests -p 'test_pr_ledger.py' -k '59k'`: that 59,000-PR simulation passed separately.
+- `python3 -m unittest discover -s tests -p 'test_pr_ledger_unknown.py' -v`: all 11 passed.
+- `node --experimental-strip-types --no-warnings --test tests/acceptledger12.test.mjs`: all 106 passed.
+- Direct comparison against `08f06d6`: all 152 switch-off cases matched byte for byte for rows/errors, SQL, GitHub reads, budgets, site posts, and stdout; existing constants unchanged.
+- Python syntax checks, `bash -n tools/oma.sh`, and whitespace checks passed.
+- `python3 -m unittest discover -s tests -p 'test_pr_ledger_store.py' -v`: all 70 skipped; no `psql` or configured local fixture database. Real PostgreSQL writes/triggers remain unverified here.
+- Full `bash tests/test_oma.sh` was not run: its fixture requires the absent sparse-checkout `data/` tree. No install-dependent checks were run.
 
-Full TypeScript/dependency-install checks and production/network validation were not run.
-No shell or TypeScript files changed. No network access, installs, commits or pushes.
+Open questions: Neon review follow-up is still pending; its additional P1s, if any, are not addressed here.
 
-Open questions: none for implementation. Enabling the switch remains an operational decision;
-PostgreSQL and production validation remain outstanding.
-
-An eventual `[infra]` PR requires a maintainer merge under repository rules.
+No commits or pushes. An eventual `[infra]` PR requires a maintainer merge.

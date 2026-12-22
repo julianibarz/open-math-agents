@@ -519,6 +519,32 @@ ids must treat every `merged` row as a filing (safe; merged paths then stay held
 
 ## 8. Operator actions
 
+**Recover an `unknown-paths` publication hold.** Run the ledger with `OMA_LEDGER_UNKNOWN_PATHS=1`.
+After a complete sweep, it rereads live unknown PRs by number on **any base**, even if they already have a
+`pr_ingest_gone` observation. `OMA_LEDGER_UNKNOWN_REREADS` sets the maximum number selected per cycle
+(default **10**, integer **1–200**; invalid values fail the step). The oldest observations are read first;
+successful reads that remain unknown rotate behind the others. These reads share the usual GitHub budget,
+spacing and deadline, and run once per cycle, independently of the catch-up cadence. File pages and retries
+may require more than one request per PR. Read failures leave the hold in place and fail the step.
+
+Watch for `unknown-path PRs reread` and inspect the current observation:
+
+```sql
+SELECT r.pr, r.reason, r.observed_at, g.state, g.released_at, g.retired_at
+FROM merger_handoff.pr_ingest_pr r LEFT JOIN merger_handoff.pr_ingest_gone g
+  ON g.pr = r.pr AND g.observed_at = r.observed_at
+WHERE r.pr = <N>;
+```
+
+A readable list clears the global unknown-path hold, including for a PR retargeted off main; its known paths
+still follow the ordinary open-PR hold policy. A newly observed closure (or merge into another branch) holds
+nothing. A merge into main uses its final readable list/blobs, or, if still unknown, stays hidden until retired
+against the site's verified usable main. Already recorded merged unknown PRs are also reread. Publication
+resumes only after the normal sweep/catch-up/main checks and an acknowledged seed.
+The closed-PR release SQL below cannot fix a stale stored `OPEN` observation: let the by-number reread observe
+the closure first. Disabling the switch neither clears stored reasons nor runs this recovery queue; re-enable
+it to recover retargeted unknown PRs. The switch is off by default, and no workflow enables it.
+
 **Release a closed PR.** r13 policy: a closed PR holds nothing, so a release changes nothing any more for the
 paths it puts; it is kept for operators who mark a PR they do not expect back (a spam PR). Before r13 the ledger
 never released a closed PR (a reopen was always possible), and an operator who decided a closed PR would not be
@@ -736,10 +762,12 @@ Until step 4 completes the site reads UNKNOWN, which is the safe answer.
   list cannot bound all paths it may change, including rename sources and paths absent from main. The existing
   `hidden` gate sends a contract-12 invalidate; the receiver reads UNKNOWN for every path. An unacknowledged
   invalidate stays owed (exit 7). Collection continuing does not permit publication.
-  A complete read replaces the reason; a recorded CLOSED PR holds nothing under r13; a merged PR stays hidden
-  until the site's verified usable main contains its merge commit and it retires. Recovery requires the ordinary
+  Live unknown PRs are also reread by number on any base, oldest observation first, at most
+  `OMA_LEDGER_UNKNOWN_REREADS` per cycle (default 10, range 1–200), including records already marked gone or merged.
+  A complete read replaces the reason; a recorded CLOSED PR holds nothing under r13; a still-unknown merged PR
+  stays hidden until the site's verified usable main contains its merge commit and it retires. Recovery requires the ordinary
   sweep/catch-up/main checks and an acknowledged seed. Disabling the option never clears stored reasons.
-  No wire, schema or receiver changes; no workflow enables this option.
+  Section 8 gives the operator release path. No wire, schema or receiver changes; no workflow enables this option.
 - **Merged rows**: `merged: true` only when every hold of the path is a merged PR and the latest merge is known;
   merges in the same second with different blobs, or any other hold beside them, give a plain filing at
   min(the earliest hold, `from_at`) with the latest merged PR (r12: held for every receipt the site can read, as

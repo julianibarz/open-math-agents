@@ -236,6 +236,7 @@ MAIN_USABLE = 1800      # seconds: the site's main is usable only if confirmed e
 MERGE_LOOKBACK = 3600   # seconds: the catch-up's first pass also lists merges this long before its bound (bootstrap:
                         # covers every merge a usable site main may lack, MAIN_USABLE + 2 MARGIN; asserted below)
 GONE_PER_CYCLE = 200    # vanished PRs read (by number, with their files) per cycle
+UNKNOWN_REREADS = 10   # OMA_LEDGER_UNKNOWN_REREADS, only with OMA_LEDGER_UNKNOWN_PATHS=1 (1..GONE_PER_CYCLE)
 ROWS_MAX = 2000         # lib/acceptshadow.ts PR_LEDGER_MAX_ROWS
 BODY_MAX = 400_000      # bytes of rows per put (the queue reads at most 512,000 bytes, token included)
 MAX_LAG = 3600          # seconds: the site reads the ledger as unknown past this (PR_LEDGER_MAX_LAG_MS)
@@ -1033,6 +1034,11 @@ BEGIN
             WHERE singleton;
     END IF;
 END $ledger$;'''
+# Only the opt-in recovery queue may refresh an already recorded MERGED unknown list. Otherwise RECORD_SQL's
+# final-merge shortcut would keep its reason AND observation forever, starving the oldest-first queue.
+RECORD_UNKNOWN_SQL = RECORD_SQL.replace(
+    "CONTINUE WHEN gstate = 'MERGED' AND known AND EXISTS (",
+    "CONTINUE WHEN gstate = 'MERGED' AND known AND old.reason IS DISTINCT FROM 'unknown-paths' AND EXISTS (")
 # {pr: recorded final as MERGED} of the PRs listed (a PR not in the store is absent)
 KNOWN_SQL = ("SELECT coalesce(json_object_agg(r.pr, coalesce(g.state = 'MERGED', false)), '{}') "
              'FROM merger_handoff.pr_ingest_pr r LEFT JOIN merger_handoff.pr_ingest_gone g '
@@ -1055,15 +1061,18 @@ def swept(state):
     return bool(state.get('through_at') and state.get('complete_sweep'))
 
 
-def record(db, main, rows, through_at=None, sweep=None, owner=None):
+def record(db, main, rows, through_at=None, sweep=None, owner=None, reread_unknown=False):
     """Write by-number records (RECORD_SQL), CHUNK PRs per transaction; through_at and sweep go with the last.
-    owner (r14, P1-2): the Sender, told the store generations around each chunk's write."""
+    owner (r14, P1-2): the Sender, told the store generations around each chunk's write.
+    reread_unknown: the opt-in recovery queue may refresh already recorded merged unknown lists."""
+    sql = (RECORD_UNKNOWN_SQL if reread_unknown and os.environ.get('OMA_LEDGER_UNKNOWN_PATHS') == '1'
+           else RECORD_SQL)
     chunks = [rows[i:i + CHUNK] for i in range(0, len(rows), CHUNK)] or [[]]
     for i, part in enumerate(chunks):
         last = i + 1 == len(chunks)
         page = dict(main=main, prs=part, through_at=iso_ms(through_at) if last and through_at else None,
                     sweep=sweep if last else None)
-        write(db, RECORD_SQL % literal(json.dumps(page)), owner)
+        write(db, sql % literal(json.dumps(page)), owner)
 
 
 def catch_up(root, repo, budget, read, db, pager, main, clock=utc_now, requests=CATCHUP_REQUESTS, sleep=None,
@@ -1199,6 +1208,36 @@ def read_vanished(root, repo, budget, read, db, main, clock=utc_now, sleep=None,
         key = r.get('gone', {}).get('state', 'OPEN into main')
         states[key] = states.get(key, 0) + 1
     print(f'PR ledger: vanished PRs read: {len(rows)} ({states})', flush=True)
+    return [r['pr'] for r in rows]
+
+
+def unknown_rereads_sql(limit):
+    """Live unknown PRs on any base, oldest observation first (successful rerecords rotate the queue)."""
+    return ("SELECT coalesce(json_agg(x.pr), '[]') FROM (SELECT r.pr "
+            f"FROM ({LIVE_SQL}) r WHERE r.reason = 'unknown-paths' "
+            f'ORDER BY r.observed_at, r.pr LIMIT {int(limit)}) x;')
+
+
+def read_unknown(root, repo, budget, read, db, main, clock=utc_now, sleep=None, owner=None):
+    """Opt-in, bounded by-number recovery, independent of main's listings and existing gone observations.
+    Closed/released/retired PRs are not live. Complete lists clear the global unknown hold; CLOSED and MERGED
+    keep the normal release/retirement rules. Failed reads still fail the step; limits use the run's budget."""
+    if os.environ.get('OMA_LEDGER_UNKNOWN_PATHS') != '1':
+        return []   # off: no config parsing, database/GitHub calls, writes or output
+    limit = int(os.environ.get('OMA_LEDGER_UNKNOWN_REREADS', str(UNKNOWN_REREADS)))
+    if not 1 <= limit <= GONE_PER_CYCLE:
+        raise ValueError(f'OMA_LEDGER_UNKNOWN_REREADS must be between 1 and {GONE_PER_CYCLE}')
+    if not ledger_state(db).get('complete_sweep'):
+        return []   # RECORD_SQL needs a completed sweep's watermark
+    numbers = json.loads(db(unknown_rereads_sql(limit)))
+    if not numbers:
+        return []
+    sleep = sleep or time.sleep
+    listed_at = certified_now(db, clock)
+    nodes = read_nodes(repo, numbers, root, budget, read, sleep)
+    rows = [by_number(repo, n, nodes.get(n), root, budget, read, listed_at, sleep) for n in numbers]
+    record(db, main, rows, owner=owner, reread_unknown=True)
+    print(f'PR ledger: unknown-path PRs reread: {len(rows)}', flush=True)
     return [r['pr'] for r in rows]
 
 
@@ -2319,6 +2358,15 @@ def run_cycles(root, repo, main, read, db, sender, clock, monotonic, sleep, budg
                                         next_catch = started + CATCHUP_EVERY
                                     else:
                                         doubt, next_catch = 'catch-up-unproven', started + CATCHUP_RETRY
+                        # Once per cycle, including between catch-ups. Main-only listings and UNREAD_SQL cannot
+                        # revisit a retargeted PR after its first gone observation. Keep off-mode byte-identical.
+                        if listing and not held and not doubt and os.environ.get('OMA_LEDGER_UNKNOWN_PATHS') == '1':
+                            reread = guarded(sender, 'unknown-PR records not acknowledged', read_unknown,
+                                             root, repo, budget, read, db, main, clock, sleep, owner=sender)
+                            if reread:
+                                stepped, changed = True, True
+                                if sender:
+                                    sender.dirty.update(reread)
                         if stepped:   # a cycle that read nothing (held, resting) proves nothing either
                             failures = 0
                     except ingest.OverBudget as error:

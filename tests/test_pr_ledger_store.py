@@ -435,6 +435,62 @@ class LedgerStoreTest(unittest.TestCase):
         self.sweep()
         self.assertEqual(self.cycle(full=True), 'put')      # r13: closed, it holds nothing (r12: hidden until released)
 
+    def retarget_unknown(self):
+        self.gh.add(1, self.now() - 3 * H, [('proofs/a.lean', 'ADDED')])
+        self.sweep()
+        self.assertEqual(self.cycle(full=True), 'put')
+        self.gh.prs[1].update(base='dev', no_list=True, updated=ledger.utc_now())
+        time.sleep(1.1)
+        self.sweep()
+        self.assertEqual(self.cycle(full=True), 'hidden')
+        self.assertEqual(self.read(), [])   # current gone observation excludes it from UNREAD_SQL
+        self.assertFalse(self.gh.listed(1, ('OPEN', 'CLOSED', 'MERGED')))
+
+    def reread_unknown(self):
+        got = ledger.read_unknown(self.root, 'o/r', ledger.LedgerBudget(), self.gh, store, MAIN,
+                                  sleep=lambda s: None, owner=self.sender)
+        self.sender.dirty.update(got)
+        return got
+
+    @patch.dict(os.environ, OMA_LEDGER_UNKNOWN_PATHS='1', OMA_LEDGER_UNKNOWN_REREADS='1')
+    def test_unknown_retargeted_list_recovery_and_closure(self):
+        self.retarget_unknown()
+        self.gh.prs[1]['no_list'] = False
+        self.assertEqual(self.reread_unknown(), [1])
+        self.assertEqual(ledger.store_view(store)['hidden'], [])
+        self.assertEqual(self.send(), 'put')
+        self.assertEqual(self.holder('proofs/a.lean'), 1)   # readable retarget still has ordinary path holds
+        # Reproduce the stale OPEN/gone record again, then close before the unknown list recovers.
+        self.gh.prs[1]['no_list'] = True
+        unknown = ledger.by_number('o/r', 1, self.gh.node(1), self.root, ledger.LedgerBudget(), self.gh,
+                                    ledger.utc_now(), lambda s: None)
+        ledger.record(store, MAIN, [unknown], owner=self.sender)
+        self.assertEqual(self.send(), 'hidden')
+        self.gh.prs[1]['open'] = False
+        self.assertEqual(self.reread_unknown(), [1])
+        self.assertEqual(ledger.store_view(store)['hidden'], [])
+        self.assertEqual(self.send(), 'put')
+        self.assertIsNone(self.holder('proofs/a.lean'))
+        self.assertEqual(self.reread_unknown(), [])
+
+    @patch.dict(os.environ, OMA_LEDGER_UNKNOWN_PATHS='1', OMA_LEDGER_UNKNOWN_REREADS='1')
+    def test_unknown_merged_record_can_rotate_and_recover(self):
+        self.retarget_unknown()
+        self.gh.prs[1]['base'] = 'main'
+        self.gh.merge(1, ledger.utc_now(), 'd' * 40)
+        self.assertEqual(self.reread_unknown(), [1])
+        self.assertEqual(self.send(), 'hidden')
+        before = store('SELECT observed_at FROM merger_handoff.pr_ingest_pr WHERE pr = 1;')
+        self.assertEqual(self.reread_unknown(), [1])
+        self.assertNotEqual(store('SELECT observed_at FROM merger_handoff.pr_ingest_pr WHERE pr = 1;'), before)
+        self.gh.prs[1]['no_list'] = False
+        self.assertEqual(self.reread_unknown(), [1])
+        self.assertEqual(ledger.store_view(store)['hidden'], [])
+        self.assertEqual(self.send(), 'put')
+        self.assertTrue(self.site.rows['proofs/a.lean']['merged'])
+        self.assertEqual(self.site.rows['proofs/a.lean']['blob'], self.gh.blob(1, 'proofs/a.lean'))
+        self.assertEqual(self.reread_unknown(), [])
+
     def test_sweep_ends_at_the_catch_up_margin(self):
         # 040's complete sweep sets through_at = scan_started (whole second) - 120 s (039: 5 s)
         self.gh.add(1, self.now() - H, [('proofs/a.lean', 'ADDED')])
