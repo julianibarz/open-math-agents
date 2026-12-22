@@ -82,6 +82,26 @@ const CHECK = { updated_at: ISO(-10_000), since: ISO(-86_400_000), rows_checked:
 const acceptRow = (db, seq, at, wc, mirror) => db.prepare(`INSERT INTO sub_accept (seq, path, sha256, accepted_at, updated_at, would_credit,
     would_credit_sans_ledger, mirror_state) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(seq, `proofs/p${seq}.lean`, "1".repeat(64), at, at, wc, wc, mirror);
 
+test('Build C ledger status separates provisional/revoked from credited, with legacy output unchanged off', async () => {
+  const {db,dbx} = await fullDb();
+  for (const [seq,stage,state] of [[21,'provisional','pending'],[22,'revoked','revoked'],[23,'final','done']]) {
+    acceptRow(db,seq,ISO(-1000),1,state);
+    db.prepare('UPDATE sub_accept SET credit_stage = ? WHERE seq = ?').run(stage,seq);
+  }
+  globalThis.__env = env(dbx,{OMA_MIRROR_FINAL_CREDIT:'1'});
+  SENT.length = 0;
+  const enabled = (await get()).body;
+  assert.equal(enabled.switches.mirror_final_credit,true);
+  assert.deepEqual({...enabled.would_credit_last_hour,since:null},
+    {since:null,accepted:6,would_credit:5,credited:2,provisional:1,revoked:1,would_double_credit_alerts:1});
+  assert.ok(SENT.every(sql => /^\s*(SELECT|WITH)/i.test(sql)), 'status stays read only');
+  globalThis.__env.OMA_MIRROR_FINAL_CREDIT = '0';
+  const disabled = (await get()).body;
+  assert.equal(Object.hasOwn(disabled.switches,'mirror_final_credit'),false);
+  assert.equal(Object.hasOwn(disabled.would_credit_last_hour,'provisional'),false);
+  assert.equal(disabled.would_credit_last_hour.credited,4);
+});
+
 async function fullDb() {
   resetPrLedgerSchema(); resetAcceptSchema(); resetAcceptUnmirrored(); FAIL = null;
   const db = new DatabaseSync(":memory:"), dbx = d1(db);

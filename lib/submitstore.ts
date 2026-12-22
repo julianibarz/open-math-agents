@@ -22,6 +22,8 @@ export interface D1Stmt {
   all<T = Record<string, unknown>>(): Promise<{ results: T[] }>;
   run(): Promise<unknown>;
 }
+export type MirrorLanding = { seq: number; path: string; blob: string; commit: string;
+  attribution?: { handle: string; entryHash: string; claim: string } };
 
 /**
  * The filing-order deferrals a claim may hold while their pull request or batch is open (holdBlocked): the reasons
@@ -1670,7 +1672,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     }
     return files.map((f) => ({ ...f, group: groups.get(f.submission) ?? [f.seq] }));
   }
-  async renew(claim: string, leaseSeconds: number, now: Date): Promise<number[]> {
+  async renew(claim: string, leaseSeconds: number, now: Date, withProvisional = false): Promise<number[]> {
     await this.init();
     // only a lease that has not run out: a lapsed claim is not revived (its job died, or lost it; the next claim takes the
     // files back and counts the lapse), even by a renewal sent before it ran out and arriving after
@@ -1679,7 +1681,17 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       .bind(new Date(now.getTime() + leaseSeconds * 1000).toISOString(), nowIso, claim, nowIso).run();
     const r = await this.db.prepare("SELECT seq FROM sub_queue WHERE claim = ? AND state = 'claimed' AND claim_until >= ? ORDER BY seq")
       .bind(claim, nowIso).all<{ seq: number }>();
-    return r.results.map((x) => Number(x.seq));
+    const held = r.results.map((x) => Number(x.seq));
+    if (withProvisional) {
+      // Acceptance releases the lease but retains this claim's durable reservation until finalization/revocation.
+      const pending = await this.db.prepare(`SELECT q.seq FROM sub_queue q JOIN sub_accept a ON a.seq = q.seq
+        WHERE q.claim = ? AND q.state = 'accepted' AND q.credit = 'provisional'
+          AND a.credit_stage = 'provisional' AND a.mirror_state = 'pending' AND ${ACCEPT_NOT_KILLED}`)
+        .bind(claim).all<{ seq: number }>();
+      held.push(...pending.results.map(x => Number(x.seq)));
+      held.sort((a, b) => a - b);
+    }
+    return held;
   }
   /**
    * What a live claim holds, for its give-back (tools/site_split.sh split_release, renew with detail): each receipt's
@@ -2592,25 +2604,25 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    * receipt signed by a production key (sig_ok, never a test key hz1-test*): the waste window counts it decided (as a
    * landing), its state becomes 'accepted' (landed_at: the acceptance's time, no landed_sha: nothing is on main yet),
    * credit 'owed' (the credit then goes as a landing's: owed(), /api/verdict, credit()), and its sub_accept row
-   * mirror_state 'pending' (tools/accept_mirror*, the 'mirrored' action). Build C supplies provisionalUntil:
-   * credit 'provisional' instead of 'owed', with a durable stage/deadline; no award is payable yet.
+   * mirror_state 'pending' (tools/accept_mirror*, the 'mirrored' action). Build C supplies provisional=true:
+   * credit 'provisional' instead of 'owed', with a durable stage and no deadline; no award is payable yet.
    */
-  acceptCreditStmts(seq: number, claim: string, now: Date, provisionalUntil?: string): D1Stmt[] {
+  acceptCreditStmts(seq: number, claim: string, now: Date, provisional = false): D1Stmt[] {
     const nowIso = now.toISOString();
     return [
       ...this.tallyWaste(seq, claim, false, now, ` AND ${ACCEPT_CREDITABLE("?1")} AND q.claim_until >= '${nowIso}'`),
       this.db.prepare(
         `UPDATE sub_queue SET state = 'accepted', landed_sha = NULL, landed_at = ?3, credit = ?4, credit_due = NULL,
            claim_until = NULL, updated_at = ?3 WHERE seq = ?1 AND claim = ?2 AND state = 'claimed' AND claim_until >= ?3 AND ${ACCEPT_CREDITABLE("?1")}`,
-      ).bind(seq, claim, nowIso, provisionalUntil ? "provisional" : "owed"),
+      ).bind(seq, claim, nowIso, provisional ? "provisional" : "owed"),
       this.db.prepare(
         "UPDATE sub_accept SET mirror_state = 'pending' WHERE seq = ?1 AND mirror_state IS NULL AND EXISTS (SELECT 1 FROM sub_queue WHERE seq = ?1 AND state = 'accepted')",
       ).bind(seq),
-      ...(provisionalUntil ? [this.db.prepare(
-        `UPDATE sub_accept SET credit_stage = 'provisional', credit_expires_at = ?2
+      ...(provisional ? [this.db.prepare(
+        `UPDATE sub_accept SET credit_stage = 'provisional'
          WHERE seq = ?1 AND credit_stage IS NULL AND mirror_state = 'pending'
          AND EXISTS (SELECT 1 FROM sub_queue WHERE seq = ?1 AND state = 'accepted' AND credit = 'provisional')`,
-      ).bind(seq, provisionalUntil)] : []),
+      ).bind(seq)] : []),
     ];
   }
   /** A receipt credited at acceptance: its sub_accept row (for /api/verdict), or null (none, or the table is not there). */
@@ -2633,31 +2645,55 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    * whose bytes are now on main in `sha` (already: they were on main before the mirror ran; sha then main's tip as it
    * looked): their sub_accept rows mirror_sha = sha, mirror_state 'done', mirror_at now. Only rows in state 'accepted'
    * whose mirror is pending, never while the kill switch's D1 row is set; idempotent (a row done already is left as it
-   * is). Build C requires a fresh, complete main index at sha containing the exact receipt blob and a live deadline.
+   * is). Build C requires a fresh, complete main index at sha containing the exact receipt blob. The authenticated
+   * publisher attests each actual landing commit AND its receipt attribution (verified in tools/accept_mirror.py).
+   * D1 binds that attribution to its own receipt/claim; a blob match alone never finalizes. mirror_sha records
+   * the index commit, landed_sha the commit that introduced those bytes on main's first-parent history.
    * It atomically promotes provisional -> final and queue accepted -> landed/owed. The existing award sweep then
    * writes the final award, idempotently under the same receipt link. No cross-database transaction is implied.
    */
-  async mirrored(seqs: number[], sha: string, now: Date): Promise<number> {
+  async mirrored(seqs: number[], sha: string, now: Date, landings: MirrorLanding[] = [], maxAgeMs = MAIN_MAX_AGE_MS): Promise<number> {
     await this.init();
+    if (!landings.length) {
+      // Legacy reports need neither the Build C schema nor its three-statement transition.
+      // Persisted provisional/revoked rows remain protected after the switch is turned off.
+      const result = await this.db.prepare(`UPDATE sub_accept SET mirror_sha = ?2, mirror_state = 'done', mirror_at = ?3, updated_at = ?3
+        WHERE seq IN (SELECT value FROM json_each(?1)) AND mirror_state = 'pending'
+        AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND q.state = 'accepted'
+          AND COALESCE(q.credit, '') NOT IN ('provisional', 'revoked')) AND ${ACCEPT_NOT_KILLED}`)
+        .bind(JSON.stringify(seqs), sha, now.toISOString()).run();
+      this.countsMem = null;
+      return changes(result);
+    }
+    const receiptBlob = "COALESCE(sub_accept.git_blob, (SELECT r.git_blob FROM sub_receipts r WHERE r.seq = sub_accept.seq))";
+    const freshness = Number.isSafeInteger(maxAgeMs) && maxAgeMs > 0 ? Math.min(maxAgeMs, MAIN_MAX_AGE_MS) : MAIN_MAX_AGE_MS;
     const res = await this.db.batch([this.db.prepare(
       `UPDATE sub_accept SET mirror_sha = ?2, mirror_state = 'done', mirror_at = ?3, updated_at = ?3,
          credit_stage = CASE WHEN credit_stage = 'provisional' THEN 'final' ELSE credit_stage END
          WHERE seq IN (SELECT value FROM json_each(?1)) AND mirror_state = 'pending'
          AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND q.state = 'accepted') AND ${ACCEPT_NOT_KILLED}
-         AND (credit_stage IS NULL OR (credit_stage = 'provisional' AND credit_expires_at > ?3
+         AND (credit_stage IS NULL OR (credit_stage = 'provisional'
+           AND EXISTS (SELECT 1 FROM json_each(?5) l JOIN sub_receipts r ON r.seq = sub_accept.seq
+             JOIN sub_queue q ON q.seq = r.seq WHERE json_extract(l.value, '$.seq') = sub_accept.seq
+             AND json_extract(l.value, '$.path') = sub_accept.path AND r.path = sub_accept.path
+             AND json_extract(l.value, '$.blob') = ${receiptBlob}
+             AND json_extract(l.value, '$.attribution.handle') = r.handle
+             AND json_extract(l.value, '$.attribution.entryHash') = r.entry_hash
+             AND json_extract(l.value, '$.attribution.claim') = q.claim)
            AND COALESCE(recheck, '') != 'mismatch'
            AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND q.credit = 'provisional')
            AND EXISTS (SELECT 1 FROM main_sync m JOIN main_files f ON f.load_gen = m.load_gen
              WHERE m.k = 1 AND m.commit_sha = ?2 AND m.pending IS NULL
              AND m.observed_at >= ?4 AND m.observed_at <= ?3 AND m.obs_commit = m.commit_sha
-             AND f.path = sub_accept.path AND f.blob = sub_accept.git_blob)))`,
-    ).bind(JSON.stringify(seqs), sha, now.toISOString(), new Date(now.getTime() - MAIN_MAX_AGE_MS).toISOString()),
-    this.db.prepare(`UPDATE sub_queue SET state = 'landed', landed_sha = ?2, landed_at = ?3,
+             AND f.path = sub_accept.path AND f.blob = ${receiptBlob})))`,
+    ).bind(JSON.stringify(seqs), sha, now.toISOString(), new Date(now.getTime() - freshness).toISOString(), JSON.stringify(landings)),
+    this.db.prepare(`UPDATE sub_queue SET state = 'landed',
+       landed_sha = (SELECT json_extract(l.value, '$.commit') FROM json_each(?4) l WHERE json_extract(l.value, '$.seq') = sub_queue.seq), landed_at = ?3,
        credit = 'owed', credit_due = NULL, updated_at = ?3
        WHERE seq IN (SELECT value FROM json_each(?1)) AND state = 'accepted' AND credit = 'provisional'
        AND EXISTS (SELECT 1 FROM sub_accept a WHERE a.seq = sub_queue.seq AND a.credit_stage = 'final'
          AND a.mirror_state = 'done' AND a.mirror_sha = ?2)`)
-      .bind(JSON.stringify(seqs), sha, now.toISOString()),
+      .bind(JSON.stringify(seqs), sha, now.toISOString(), JSON.stringify(landings)),
     this.db.prepare(`DELETE FROM sub_path_reserve WHERE kind = 'accept' AND seq IN (SELECT value FROM json_each(?1))
        AND EXISTS (SELECT 1 FROM sub_accept a WHERE a.seq = sub_path_reserve.seq AND a.credit_stage = 'final')`)
       .bind(JSON.stringify(seqs))]);
@@ -2674,16 +2710,18 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    * join order (r3 review P2: with a plain JOIN SQLite may start from sub_queue or sub_receipts, and INDEXED BY then only
    * forces the index for the inner lookups, a scan of every pending row per outer row).
    */
-  async mirrorPending(limit: number, after: number, maxBytes: number): Promise<{ more: boolean; files: { seq: number; path: string; sha256: string; gitBlob: string | null;
+  async mirrorPending(limit: number, after: number, maxBytes: number, withAttribution = false): Promise<{ more: boolean; files: { seq: number; path: string; sha256: string; gitBlob: string | null;
+    handle?: string; entryHash?: string; claim?: string;
     content: string; acceptedAt: string; envCommit: string | null; receipt: { record: string | null; sig: string | null; key_id: string | null } }[] }> {
     await this.init();
     const r = await this.db.prepare(
       `SELECT a.seq, a.path, a.sha256, COALESCE(a.git_blob, r.git_blob) AS git_blob, a.env_commit, a.accepted_at, a.record, a.verdict_sig, a.key_id,
-         b.content, b.store AS blob_store, b.size
+         b.content, b.store AS blob_store, b.size${withAttribution ? ", r.handle, r.entry_hash, q.claim" : ""}
        FROM sub_accept a INDEXED BY sub_accept_mirror_pending CROSS JOIN sub_queue q ON q.seq = a.seq CROSS JOIN sub_receipts r ON r.seq = a.seq
          LEFT JOIN sub_blobs b ON b.sha256 = a.sha256
        WHERE a.mirror_state = 'pending' AND q.state = 'accepted' AND a.seq > ?2 ORDER BY a.seq LIMIT ?1`,
     ).bind(limit + 1, after).all<{ seq: number; path: string; sha256: string; git_blob: string | null; env_commit: string | null; accepted_at: string;
+      handle?: string; entry_hash?: string; claim?: string;
       record: string | null; verdict_sig: string | null; key_id: string | null; content: string | null; blob_store: string | null; size: number | null }>();
     let more = r.results.length > limit;
     const page: typeof r.results = [];
@@ -2698,6 +2736,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     for (const x of rows) {
       if (x.content === "" || missing.has(x.sha256)) { more = true; break; }   // (never past a row whose body is not served)
       files.push({ seq: Number(x.seq), path: x.path, sha256: x.sha256, gitBlob: x.git_blob, content: x.content, acceptedAt: x.accepted_at, envCommit: x.env_commit,
+        ...(withAttribution ? { handle: x.handle, entryHash: x.entry_hash, claim: x.claim } : {}),
         receipt: { record: x.record, sig: x.verdict_sig, key_id: x.key_id } });
     }
     return { more, files };

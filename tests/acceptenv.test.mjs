@@ -21,7 +21,7 @@ registerHooks({
     return next(url, context);
   },
 });
-const { acceptShadowEnv } = await import("../lib/acceptenv.ts");
+const { acceptShadowEnv, acceptMirrorEnv } = await import("../lib/acceptenv.ts");
 const { MAIN_INDEX_MAX_AGE_MS } = await import("../lib/mainindex.ts");
 
 test("r3 review P2: MAIN_INDEX_MAX_AGE_MS is clamped to 30 min; a smaller one is kept; a bad one is the default", () => {
@@ -41,4 +41,12 @@ test('Build C switch is OFF unless exactly 1; shadow alone never enables live cr
   globalThis.__env = { SUBMISSIONS: {}, OMA_ACCEPT_SHADOW: '1', OMA_MIRROR_FINAL_CREDIT: '1' };
   assert.equal(acceptShadowEnv().mirrorFinal, true);
   assert.equal(acceptShadowEnv().credit, false);
+});
+
+test('Build C drain settings do not enable new accepts while intake and shadow are off', () => {
+  globalThis.__env = {SUBMISSIONS:{}, OMA_MIRROR_FINAL_CREDIT:'1', MAIN_INDEX_MAX_AGE_MS:'600000'};
+  assert.equal(acceptShadowEnv(),null);
+  assert.deepEqual(acceptMirrorEnv(),{db:{},credit:false,kill:false,mirrorFinal:true,maxAgeMs:600000});
+  globalThis.__env.OMA_ACCEPT_KILL = '1';
+  assert.equal(acceptMirrorEnv().kill,true);
 });

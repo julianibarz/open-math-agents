@@ -166,7 +166,7 @@ WITH expected AS (
   FROM exp_accept a LEFT JOIN exp_double d ON d.seq = a.seq LEFT JOIN exp_queue x ON x.seq = a.seq
   WHERE """ + MS.format(x=CREDIT_AT.format(d="d", a="a")) + """ >= :since_ms OR a.credit_stage IS NOT NULL
 ), credits AS (
-  SELECT award_id, receipt_seq, path FROM real_credits WHERE kind = 'new'
+  SELECT award_id, receipt_seq, path, kind FROM real_credits
 ), receipts AS (
   SELECT e.*, COUNT(c.award_id) AS n,
     CASE WHEN e.credit_stage IN ('provisional', 'revoked') THEN 0 ELSE 1 END AS wanted,
@@ -177,12 +177,13 @@ WITH expected AS (
       WHEN COUNT(c.award_id) = 1 THEN 'ok'
       WHEN COUNT(c.award_id) > 1 THEN 'bad'
       WHEN e.pending THEN 'pending' ELSE 'bad' END AS status
-  FROM expected e LEFT JOIN credits c ON c.receipt_seq = e.seq AND c.path = e.path GROUP BY e.seq
+  FROM expected e LEFT JOIN credits c ON c.receipt_seq = e.seq AND c.path = e.path
+    AND (e.credit_stage IN ('provisional', 'revoked') OR c.kind = 'new') GROUP BY e.seq
 ), paths AS (
   SELECT r.path, SUM(COALESCE(r.credit_stage, '') != 'revoked') AS active,
     SUM(r.wanted) AS wanted, SUM(r.status IN ('bad', 'unknown')) AS bad_receipts,
     SUM(r.status = 'pending') AS n_pending, SUM(r.status = 'ok') AS n_ok,
-    (SELECT COUNT(*) FROM credits c WHERE c.path = r.path) AS awards
+    (SELECT COUNT(*) FROM credits c WHERE c.path = r.path AND c.kind = 'new') AS awards
   FROM receipts r GROUP BY r.path
 )
 SELECT 'receipt' AS scope, path, seq, wanted AS expected, n AS actual, status = 'pending' AS pending,
@@ -233,7 +234,7 @@ def d1_sql(since):
     """D1_SQL for this --since (ISO text or ms)."""
     sql = D1_SQL
     if mirror_final_on():
-        sql = sql.replace("q.credit, COUNT(*)", "q.credit, a.credit_stage, a.credit_expires_at, a.mirror_state, a.mirror_sha, q.landed_sha, COUNT(*)")
+        sql = sql.replace("q.credit, COUNT(*)", "q.credit, a.credit_stage, a.mirror_state, a.mirror_sha, q.landed_sha, COUNT(*)")
         sql = sql.replace("ORDER BY a.seq", "OR a.credit_stage = 'provisional' OR (a.credit_stage IS NOT NULL AND " +
                           MS.format(x="a.updated_at") + " >= {since_ms})\nORDER BY a.seq")
     return sql.format(since_ms=since_ms(since))
@@ -281,20 +282,20 @@ def check_d1_rows(rows):
         if seq in seen:
             raise CheckInputError("d1_rows_partial", f"D1 row seq {seq}: twice")
         if mirror_final_on():
-            cols = ("credit_stage", "credit_expires_at", "mirror_state", "mirror_sha", "landed_sha")
+            cols = ("credit_stage", "mirror_state", "mirror_sha", "landed_sha")
             if any(k not in r or not _opt_str(r[k]) for k in cols):
                 raise CheckInputError("d1_rows_partial", "missing mirror credit state")
             stage = r["credit_stage"]
             valid = (stage is None and r["credit"] not in ("provisional", "revoked")) or (
                 stage == "provisional" and r["state"] == "accepted" and r["credit"] == "provisional"
-                and r["mirror_state"] == "pending" and ms_of(r["credit_expires_at"]) is not None
+                and r["mirror_state"] == "pending"
                 and r["mirror_sha"] is None and r["landed_sha"] is None) or (
                 stage == "revoked" and r["state"] == "rejected" and r["credit"] == "revoked"
                 and r["mirror_state"] == "revoked") or (
                 stage == "final" and r["state"] == "landed" and r["mirror_state"] == "done"
                 and r["credit"] in ("owed", "withheld", "held", "ok", "refused")
                 and bool(re.fullmatch(r"[0-9a-f]{40}", r["mirror_sha"] or ""))
-                and r["mirror_sha"] == r["landed_sha"])
+                and bool(re.fullmatch(r"[0-9a-f]{40}", r["landed_sha"] or "")))
             if not valid:
                 raise CheckInputError("d1_rows_partial", "inconsistent mirror credit state")
         seen.add(seq)

@@ -72,7 +72,7 @@ export const CREDIT_CHECK_FIELDS: Fields = { updated_at: "iso", red: "bool", err
   errors: { codes: CREDIT_CHECK_ERROR_CODES }, since: "iso", rows_checked: "count", bad_count: "count", awards_last_hour: "count", notes: "count" };
 export const LAST_HOUR_MS = 3_600_000;
 
-export type LedgerStatusEnv = { shadow: boolean; credit: boolean; kill: boolean; versionId: string | null };
+export type LedgerStatusEnv = { shadow: boolean; credit: boolean; kill: boolean; mirrorFinal?: boolean; versionId: string | null };
 type Snapshot = Record<string, unknown> | { error: string; chars?: number } | null;
 export type LedgerKnownResult = { known: boolean; reason: string; receipts_from: string | null; receipts_through: string | null };
 export type LedgerStatus = {
@@ -81,11 +81,12 @@ export type LedgerStatus = {
   ledger: (Record<string, unknown> & { contract: number; seeded_c12: boolean; idle: boolean }) | null;
   ledger_known: LedgerKnownResult;
   switches: {
-    accept_shadow: boolean; accept_credit: boolean; accept_kill_env: boolean;
+    accept_shadow: boolean; accept_credit: boolean; accept_kill_env: boolean; mirror_final_credit?: boolean;
     kill: { present: boolean; at: string | null } | null;
     path_reserve: { required: boolean; active: boolean; unmirrored: boolean } | null;
   };
-  would_credit_last_hour: { since: string; accepted: number; would_credit: number; credited: number; would_double_credit_alerts: number | null } | null;
+  would_credit_last_hour: { since: string; accepted: number; would_credit: number; credited: number;
+    provisional?: number; revoked?: number; would_double_credit_alerts: number | null } | null;
   sender: Snapshot;
   credit_check: Snapshot;
   main: { commit: string | null; synced_at: string | null; observed_at: string | null; loading: boolean; usable: boolean } | null;
@@ -245,11 +246,14 @@ async function pathReserveOf(db: D1Like, sw: LedgerStatusEnv): Promise<LedgerSta
  * (mirror_state set: the live credit's mark); and the would-double-credit alerts of the hour (sub_accept_alert, by its
  * index sub_accept_alert_at; null when unreadable). null: sub_accept unreadable.
  */
-async function lastHourOf(db: D1Like, now: Date): Promise<LedgerStatus["would_credit_last_hour"]> {
+async function lastHourOf(db: D1Like, now: Date, mirrorFinal = false): Promise<LedgerStatus["would_credit_last_hour"]> {
   const since = new Date(now.getTime() - LAST_HOUR_MS).toISOString();
-  let r: { n?: unknown; w?: unknown; c?: unknown } | null;
+  let r: { n?: unknown; w?: unknown; c?: unknown; p?: unknown; r?: unknown } | null;
   try {
-    r = await db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(would_credit = 1), 0) AS w, COALESCE(SUM(mirror_state IS NOT NULL), 0) AS c
+    const credit = mirrorFinal
+      ? "COALESCE(SUM(mirror_state IS NOT NULL AND (credit_stage IS NULL OR credit_stage = 'final')), 0) AS c, COALESCE(SUM(credit_stage = 'provisional'), 0) AS p, COALESCE(SUM(credit_stage = 'revoked'), 0) AS r"
+      : "COALESCE(SUM(mirror_state IS NOT NULL), 0) AS c";
+    r = await db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(would_credit = 1), 0) AS w, ${credit}
       FROM sub_accept INDEXED BY sub_accept_at WHERE accepted_at >= ?1`).bind(since).first();
   } catch { return null; }
   let alerts: number | null = null;
@@ -258,13 +262,14 @@ async function lastHourOf(db: D1Like, now: Date): Promise<LedgerStatus["would_cr
       .bind(since).first<{ n: number }>();
     alerts = num(a?.n) ?? 0;
   } catch { alerts = null; }
-  return { since, accepted: num(r?.n) ?? 0, would_credit: num(r?.w) ?? 0, credited: num(r?.c) ?? 0, would_double_credit_alerts: alerts };
+  return { since, accepted: num(r?.n) ?? 0, would_credit: num(r?.w) ?? 0, credited: num(r?.c) ?? 0,
+    ...(mirrorFinal ? { provisional: num(r?.p) ?? 0, revoked: num(r?.r) ?? 0 } : {}), would_double_credit_alerts: alerts };
 }
 
 /** The status (db null: no D1 binding, every D1 part null). Read only; never throws for a missing table. */
 export async function ledgerStatus(db: D1Like | null, sw: LedgerStatusEnv, now: Date): Promise<LedgerStatus> {
   const [state, meta, reserve, hour] = db
-    ? await Promise.all([ledgerState(db, now), metaRows(db), pathReserveOf(db, sw), lastHourOf(db, now)])
+    ? await Promise.all([ledgerState(db, now), metaRows(db), pathReserveOf(db, sw), lastHourOf(db, now, sw.mirrorFinal)])
     : [undefined, null, null, null];
   const head = state === undefined ? undefined : state.head;
   const main = state === undefined ? undefined : state.main;
@@ -284,6 +289,7 @@ export async function ledgerStatus(db: D1Like | null, sw: LedgerStatusEnv, now: 
     ledger: ledgerOf(head),
     ledger_known: ledgerKnownNow,
     switches: { accept_shadow: sw.shadow === true, accept_credit: sw.credit === true, accept_kill_env: sw.kill === true,
+      ...(sw.mirrorFinal ? { mirror_final_credit: true } : {}),
       kill: killOf(meta), path_reserve: reserve },
     would_credit_last_hour: hour,
     sender: snapshotOf(meta, LEDGER_STATUS_SENDER_KEY, SENDER_FIELDS),

@@ -140,6 +140,8 @@ test("C3: allowed files: the default takes verdict.yml, backlog.yml and batch-pr
   for (const w of WORKFLOW_FILES) assert.ok(await verifyWorkflowToken(await wf(w)), `${w}: taken by default`);
   assert.equal(await verifyWorkflowToken(ingest), null, "pr-ingest.yml: refused by default");
   assert.equal(await verifyWorkflowToken(await wf("evil.yml"), ["evil.yml"]), null, "a workflow outside the known ones: refused whatever the list");
+  assert.equal(await verifyWorkflowToken(await wf("credit-check.yml"), ["credit-check.yml"]), null,
+    "Build C removes the expiry job; the read-only audit gets no mutation identity");
   assert.ok(await verifyWorkflowToken(ingest, ["batch-pr.yml", PR_INGEST_FILE]), "pr-ingest.yml: taken where the caller names it");
   assert.ok(await verifyWorkflowToken(batch, ["batch-pr.yml", PR_INGEST_FILE]));
   assert.equal(await verifyWorkflowToken(await wf("verdict.yml"), ["batch-pr.yml"]), null, "a narrower list: verdict.yml refused there");

@@ -134,6 +134,9 @@ queue_api() {  # $1: a JSON object (the action and its fields); prints the answe
   (( lu == 0 )) && [[ ${QA_UNTIL:-} =~ ^[0-9]{1,12}$ ]] && qu=$(( 10#$QA_UNTIL ))
   (( qu > $(date +%s) )) || qu=0   # (a bound already passed: the 3 tries as before)
   act=$(jq -r '.action // "?" | tostring | .[0:20]' <<< "$1" 2> /dev/null) || act="?"
+  if [[ ${OMA_MIRROR_FINAL_CREDIT:-0} == 1 && $act == renew ]]; then
+    set -- "$(jq -c '. + {withProvisional: true}' <<< "$1")"
+  fi
   while (( t < 3 || qu > 0 )); do
     t=$(( t + 1 ))
     m=60; if (( lu > 0 )); then m=$(( lu - $(date +%s) )); (( m > 60 )) && m=60; (( m >= 1 )) || { code="none (the time kept for the checks here)"; cut=1; break; }; fi
@@ -196,8 +199,8 @@ queue_api() {  # $1: a JSON object (the action and its fields); prints the answe
 # it has one). Shadow (the site's OMA_ACCEPT_SHADOW): the site only records what it would decide; this run reads nothing
 # from the answer but counts for the log. Live (the site's OMA_ACCEPT_CREDIT, off by default): a file the site answers
 # credited (state 'accepted' there: final, credit owed, mirrored to main later by tools/accept_mirror*) is no longer
-# landed nor reported here (VERDICT credited, REPORTED); every other file lands as before. An answer lost or late: the
-# files land as before (one the site made 'accepted' meanwhile is no longer held: the renewal before the push drops it).
+# landed nor reported here (VERDICT credited, REPORTED); Build C provisional rows stay in the landing set.
+# Every other file, including a lost or late answer, lands as before. With Build C on, renewal retains this claim's provisional reservations too.
 # Best effort, never in the lane's way: one try, cut at SITE_ACCEPT_SHADOW_TIMEOUT (10 s, 1..30), its token at 5 s, no
 # retry, no pause, never past land_until or the run's deadline; any failure is logged and the landing goes on. Not with
 # SITE_SPLIT=work (no call to the site there).
@@ -598,12 +601,40 @@ accept_send() {
         VERDICT[$k]=credited; REASON[$k]="credited at the checking server's accept"; REPORTED[$k]=1; c=$(( c + 1 ))
         log "${PATHS[$k]} (receipt $s): credited at the checking server's accept (the site's state 'accepted'): not landed here, mirrored later"
       done
-    done < <(jq -r '.results[]? | select(.credited == true) | .seq | numbers | floor' "$ao" 2>/dev/null)
+    done < <(jq -r --arg mirror "${OMA_MIRROR_FINAL_CREDIT:-0}" '.results[]? | select(.credited == true and ($mirror != "1" or (.creditStage // "final") == "final")) | .seq | numbers | floor' "$ao" 2>/dev/null)
     (( c == 0 )) || log "accept: $c files credited at the checking server's accept"
   else
     log "accept shadow: the site answered HTTP $code$(jq -r '.error // empty | strings | select(test("^[A-Za-z0-9_]{1,40}$")) | ": " + .' "$ao" 2> /dev/null) (nothing else changes)"
   fi
   rm -f "$ao"; return 0
+}
+# Build C: run only after confirmed landings; the sweep also recovers a lost notification from pending receipts.
+# Failure leaves provisional reservations intact. No expiry and no award occurs in this hook.
+mirror_finalize() (
+  [[ ${OMA_MIRROR_FINAL_CREDIT:-0} == 1 ]] || return 0
+  set +x
+  local mode=$1 landed=${2:-} sha oidc end=${SITE_DEADLINE:-0}
+  [[ $end =~ ^[0-9]{1,12}$ ]] || end=0
+  (( end == 0 || $(date +%s) + 160 <= end )) || { log "mirror finalization: no time left; pending until the next sweep"; return 1; }
+  MAIN_OBSERVED=$(date -u +%s)
+  timeout -k 2 30 "${G[@]}" fetch -q --no-tags origin "+refs/heads/main:$MAIN_REF" 2>/dev/null || return 1
+  [[ ${SITE_MAIN_SYNC:-1} == 0 ]] || ms_bounded delta 60 || return 1
+  sha=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" rev-parse "$MAIN_REF") || return 1
+  oidc=$(token 5 2>/dev/null) && [[ -n $oidc ]] || return 1
+  if [[ $mode == finalize ]]; then
+    SITE_OIDC="$oidc" timeout -k 2 60 bash "$ROOT/tools/accept_mirror.sh" finalize "$landed" "$sha" --repo "$WS" --main-ref "$MAIN_REF"
+  else
+    SITE_OIDC="$oidc" timeout -k 2 60 bash "$ROOT/tools/accept_mirror.sh" reconcile "$sha" --repo "$WS" --main-ref "$MAIN_REF"
+  fi
+)
+mirror_landings() {
+  [[ ${OMA_MIRROR_FINAL_CREDIT:-0} == 1 ]] || return 0
+  local i file="$BC/mirror-landed.json"
+  for (( i = 0; i < N; i++ )); do
+    [[ -n ${LANDED_AT[$i]:-} && -z ${SPLIT_GONE[$i]:-} ]] || continue
+    jq -nc --arg p "${PATHS[$i]}" --arg b "${BLOB[$i]}" --arg c "${LANDED_AT[$i]}" '{path:$p, blob:$b, commit:$c}'
+  done | jq -sc '.' > "$file" || return 1
+  [[ $(jq 'length' "$file") == 0 ]] || mirror_finalize finalize "$file"
 }
 if [[ ${1:-} == --release ]]; then
   [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die "usage: site_batch.sh --release <receipt number>"
@@ -1512,6 +1543,7 @@ credit_json() {  # stdin: "<seq> <state> [<due epoch>]" lines -> the credit acti
 # anything else; r2 review P1-d, r3 review P1-d)
 [[ $SPLIT == work || ${1:-} == --release || ${1:-} == --main-sync ]] || { recheck_outbox_pull || true; recheck_outbox_send || true; }
 if [[ ${1:-} == --sweep ]]; then
+  mirror_finalize reconcile || log "mirror finalization unconfirmed: pending receipts retained for the next sweep"
   ans=$(queue_api '{"action": "owed", "limit": 200}') || die "cannot read the credit still owed"
   : > "$BC/credits"; rm -f "$BC/settle"
   # (state: "accepted" for a file credited at the checking server's accept (the site's OMA_ACCEPT_CREDIT): its landedSha
@@ -3563,7 +3595,7 @@ land_accepted() {
 recheck_report mismatch   # (RECHECK_ONE_IN > 0 only: a mismatch here, and any the recheck outbox holds, to the site
 # BEFORE any acceptance: the kill switch; never fails, waits at most its 3 tries)
 accept_shadow   # (SITE_ACCEPT_SHADOW=1 only: the site's record of the checking server's accepts, and with the site's
-# OMA_ACCEPT_CREDIT the files it credited then, taken out of this landing; never fails, never waits past its cut; none
+# OMA_ACCEPT_CREDIT the files it credited then, except provisional credit, taken out of this landing; never fails, never waits past its cut; none
 # from a runner that saw a mismatch)
 recheck_report match   # (the matches AFTER the accept: their rows exist then; r2 review P2)
 has_accepted=0; for (( i = 0; i < N; i++ )); do [[ ${VERDICT[$i]} == accepted && -z ${LANDED_AT[$i]:-} ]] && has_accepted=1; done
@@ -3879,6 +3911,7 @@ if [[ $SPLIT == land ]]; then land_until=$(( $(date +%s) + 150 )); land_finish; 
 for (( i = 0; i < N; i++ )); do   # filing order not decidable yet: in a quarter of an hour
   [[ -n ${WAIT[$i]:-} && -z ${VERDICT[$i]} ]] && { VERDICT[$i]=defer; RETRY[$i]=$(( $(date +%s) + 900 )); }
 done
+mirror_landings || log "mirror finalization unconfirmed: pending receipts retained for the next sweep"
 report
 [[ $SPLIT != land ]] || split_progress
 # (through the publisher: the landings of this claim the site acknowledged (in this report, or in a wave's) are

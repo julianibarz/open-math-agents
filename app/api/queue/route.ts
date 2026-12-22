@@ -4,7 +4,7 @@ import { getPrList } from "@/lib/submissions";
 import { cachedJSON } from "@/lib/edgecache";
 import { BLOCKERS_MAX, BLOCKERS_TTL, EARLIEST_TTL, PATH_SHAPE_RE, HANDLE_RE, QUEUE_BODY_MAX, deadBatchSet, earliestCacheKey, earliestView, openPrSet, parseCredits, parseResults, readLimited, restoreGate } from "@/lib/submitcore";
 import { mainIndexMaxAgeMs, submitLive, submitLiveStrict, submitRestoreGuard, submitRestoreGuardStrict, submitSeqMark, submitStore } from "@/lib/submitenv";
-import { MIRROR_CREDIT_TTL_MS, revokeProvisional, PR_LEDGER_MAX_ROWS, acceptRedAlertDrill, acceptCreditArmed, acceptKillRecord, acceptRecheck, acceptShadow, acceptSummary, acceptUnmirroredExist, ensureAcceptSchema, parseAcceptFiles, parsePathReserve, parsePrLedgerPut, pathReserve, prLedgerPut } from "@/lib/acceptshadow";
+import { revokeProvisional, PR_LEDGER_MAX_ROWS, acceptRedAlertDrill, acceptCreditArmed, acceptKillRecord, acceptRecheck, acceptShadow, acceptSummary, acceptUnmirroredExist, ensureAcceptSchema, parseAcceptFiles, parsePathReserve, parsePrLedgerPut, pathReserve, prLedgerPut } from "@/lib/acceptshadow";
 import { acceptHolds } from "@/lib/acceptholds";
 import { laneGate, laneKeyName, laneMode, laneRejections, laneSkipMarks, takeLaneRate, type LaneMode } from "@/lib/acceptlane";
 import { laneAdmit } from "@/lib/acceptadmit";
@@ -15,6 +15,8 @@ const QUEUE_LEDGER_FILES: readonly string[] = ["batch-pr.yml", PR_INGEST_FILE];
 // (path_reserve: every publisher of main, the lanes' batch-pr.yml and the merger's backlog.yml; that action only)
 const QUEUE_RESERVE_FILES: readonly string[] = ["batch-pr.yml", "backlog.yml"];
 import { purgeCandidatesAction, purgeConfirmAction, purgeGate } from "@/lib/mainpurge";
+
+const BAD_ACTION_HINT = "action: claim | renew | report | credit | owed | release | blockers | main_state | main_sync | main_invalidate | purge_candidates | purge_confirm | accept | mirrored | mirror_pending | pr_ledger_put | recheck | accept_summary | accept_red_alert_drill | path_reserve";
 
 /** A receipt is claimed only once the merger's list of open pull requests is this much newer than it: the batch job then
  * sees every pull request opened before the receipt (the filing order between the two; the listing takes minutes). */
@@ -97,16 +99,18 @@ async function get(req: Request) {
  *          With OMA_ACCEPT_CREDIT "1" (LIVE, off by default): a file whose row says would_credit with a production receipt,
  *          still held by this claim, becomes 'accepted' (legacy: credit owed, mirror pending) in the same batch;
  *          OMA_MIRROR_FINAL_CREDIT "1": creditStage 'provisional', no award until mirrored. credited remains the
- *          lane acknowledgement; it does not promise final points. mirror_expire/revoke withdraw only pending credit.
+ *          lane acknowledgement; it does not promise final points. mirror_revoke withdraws only pending credit.
  *          credited: true for each such file (shadow: false); the first ~75 s after the switch is first seen on (the D1
  *          row sub_meta 'accept_credit_on') still a shadow (shadow: true). With a lane key (the accept lane): admit,
  *          envOnMain, admitAt and replacesBlob are the site's own (lib/acceptadmit.ts laneAdmit), the lane's ignored;
  *          refuse carries "admit:<code>"
  *   mirror_pending {limit, after?}: the bulk mirror's work list (tools/accept_mirror.sh; read only): {ok, more, files:
  *          [{seq, path, sha256, gitBlob, content, acceptedAt, envCommit, receipt: {record, sig, key_id}}]}, ascending seq
- *   mirrored {seqs, mirror_sha, already?, lagSeconds?}: those receipts' bytes are on main in mirror_sha (mirror_state
- *          'done'); idempotent, never a credit: {ok, updated}. Both: 409 accept_killed (the kill switch) or
- *          accept_credit_off (OMA_ACCEPT_CREDIT off)
+ *          Build C also returns {handle, entryHash, claim} for attribution verification.
+ *   mirrored {seqs, mirror_sha, landings?: [{seq, path, blob, commit, attribution:{handle, entryHash, claim}}], already?, lagSeconds?}: mirror_sha is the
+ *          verified main-index tip; Build C requires attributed first main landings and makes those rows
+ *          final/landed/owed, without writing awards. Legacy reports only mark mirrors done. {ok, updated}. Both: 409 accept_killed (the kill switch) or
+ *          accept_credit_off (both OMA_ACCEPT_CREDIT and OMA_MIRROR_FINAL_CREDIT off)
  *   pr_ledger_put {gen, part, parts, seed, base_gen, final, through_at, from_at, rows: [{path, filing_at, pr, merged, blob}], epoch,
  *          contract: 12} (or the probe {probe: true}, or {invalidate: true, reason, contract: 12}): the PR ledger bridge
  *          (lib/acceptshadow.ts prLedgerPut; Julian's contract 12, pr-ingest r14 docs/pr-ledger-put.md: a seed replaces
@@ -184,8 +188,7 @@ async function post(req: Request) {
   } else {
     // (the lanes' batch-pr.yml on main for every action; the PR ingester's pr-ingest.yml on main for pr_ledger_put ONLY)
     const ledgerPut = b.action === "pr_ledger_put";
-    const files = ledgerPut ? QUEUE_LEDGER_FILES : b.action === "path_reserve" ? QUEUE_RESERVE_FILES :
-      b.action === "mirror_expire" ? [...QUEUE_FILES, "credit-check.yml"] : QUEUE_FILES;
+    const files = ledgerPut ? QUEUE_LEDGER_FILES : b.action === "path_reserve" ? QUEUE_RESERVE_FILES : QUEUE_FILES;
     const claims = await verifyWorkflowToken(b.oidc, files);
     if (!claims || !files.some((w) => claims.workflow_ref === `${claims.repository}/.github/workflows/${w}@refs/heads/main`)) {
       return json({ error: "unauthorized" }, 401);
@@ -251,7 +254,11 @@ async function post(req: Request) {
     }
     case "renew": {
       if (typeof b.claim !== "string") return json({ error: "bad_request" }, 400);
-      const held = await store.renew(b.claim, LEASE_SECONDS, now);
+      const a = b.withProvisional === true ? await acceptEnv() : null;
+      const sh = a?.acceptMirrorEnv?.() ?? a?.acceptShadowEnv();
+      const withProvisional = !!sh?.mirrorFinal && !sh.kill;
+      if (withProvisional) await ensureAcceptSchema(sh!.db);
+      const held = await store.renew(b.claim, LEASE_SECONDS, now, withProvisional);
       // (detail: the give-back's read, tools/site_split.sh split_release: never gated as a claim is (live, restore, list))
       return json({ ok: true, held, ...(b.detail === true ? { detail: await store.heldDetail(b.claim, now) } : {}) });
     }
@@ -331,25 +338,24 @@ async function post(req: Request) {
       // (lib/acceptshadow.ts acceptCreditArmed: until then a shadow); off: shadow only
       const armed = sh.credit && (await acceptCreditArmed(sh.db, now));
       const live = armed ? (seq: number, claim: string, at: Date) => store.acceptCreditStmts(seq, claim, at,
-        sh.mirrorFinal ? new Date(at.getTime() + MIRROR_CREDIT_TTL_MS).toISOString() : undefined) : undefined;
+        sh.mirrorFinal === true) : undefined;
       return json({ ok: true, shadow: !armed, results: await acceptShadow(sh.db, b.claim, files, now, { verify: sh.verify, maxAgeMs: sh.maxAgeMs, live }) });
     }
     case "mirrored":
     case "mirror_pending": {
-      // the bulk mirror (tools/accept_mirror.sh, docs/accept-mirror.md): only while the credit at acceptance is on and the
-      // kill switch is off (409 accept_killed / accept_credit_off: the tool then stops and pushes nothing)
-      const a = await acceptEnv(), sh = a?.acceptShadowEnv();
+      // Build C drains existing receipts even with intake/shadow off; kill remains a hard stop.
+      const a = await acceptEnv(), sh = a?.acceptMirrorEnv?.() ?? a?.acceptShadowEnv();
       if (!sh) return json({ error: "accept_credit_off" }, 409);
       await store.init();
       if (sh.kill || (await acceptKillRecord(sh.db)) !== null) return json({ error: "accept_killed" }, 409);
-      if (!sh.credit) return json({ error: "accept_credit_off" }, 409);
+      if (!sh.credit && !sh.mirrorFinal) return json({ error: "accept_credit_off" }, 409);
       await ensureAcceptSchema(sh.db);
       if (b.action === "mirror_pending") {
         // {limit, after?}: read only, ascending seq > after, within MAX_BYTES of bodies; more: rows remain
         const after = b.after === undefined || b.after === null ? 0 : Number(b.after);
         if (!Number.isSafeInteger(after) || after < 0) return json({ error: "bad_request", hint: "after: a receipt number" }, 400);
         const limit = Math.min(2000, Math.max(1, Math.floor(Number(b.limit) || 200)));
-        const r = await store.mirrorPending(limit, after, MAX_BYTES);
+        const r = await store.mirrorPending(limit, after, MAX_BYTES, sh.mirrorFinal === true);
         return json({ ok: true, more: r.more, files: r.files });
       }
       // {seqs, mirror_sha, already?, lagSeconds?}: those receipts' bytes are on main in mirror_sha (mirror_state 'done');
@@ -357,30 +363,42 @@ async function post(req: Request) {
       const seqs = Array.isArray(b.seqs) && b.seqs.length >= 1 && b.seqs.length <= 2000 && b.seqs.every((x: unknown) => Number.isSafeInteger(x) && (x as number) > 0)
         ? (b.seqs as number[]) : null;
       if (!seqs || typeof b.mirror_sha !== "string" || !/^[0-9a-f]{40}$/.test(b.mirror_sha)) return json({ error: "bad_request", hint: "seqs: 1-2000 receipt numbers; mirror_sha: 40 hex" }, 400);
-      const updated = await store.mirrored(seqs, b.mirror_sha, now);
-      const reports = (await sh.db.prepare(`SELECT seq, credit_stage, mirror_state FROM sub_accept
-        WHERE seq IN (SELECT value FROM json_each(?))`)
-        .bind(JSON.stringify(seqs)).all<{ seq: number; credit_stage: string | null; mirror_state: string | null }>()).results;
-      const bySeq = new Map(reports.map(r => [Number(r.seq), r]));
-      const unsettled = seqs.filter(seq => {
-        const row = bySeq.get(seq);
-        return row?.credit_stage === "provisional" || row?.credit_stage === "revoked" ||
-          (sh.mirrorFinal && row?.mirror_state !== "done");
-      });
-      if (unsettled.length) return json({ error: "mirror_not_confirmed", updated, seqs: unsettled }, 409);
+      // Only the switched producer contract can finalize provisional rows. Legacy reports keep their wire format.
+      const landings = sh.mirrorFinal && b.landings !== undefined ? b.landings : [];
+      if (!Array.isArray(landings) || landings.length > 2000 || (landings.length &&
+        (landings.length !== seqs.length || new Set(landings.map(l => l?.seq)).size !== seqs.length ||
+         new Set(landings.map(l => l?.path)).size !== seqs.length || landings.some(l => !l || !seqs.includes(l.seq) ||
+          typeof l.path !== "string" || !/^(proofs|statements|reductions)\/[A-Za-z0-9_.'-]+\.lean$/.test(l.path) ||
+          typeof l.blob !== "string" || !/^[0-9a-f]{40}$/.test(l.blob) ||
+          typeof l.commit !== "string" || !/^[0-9a-f]{40}$/.test(l.commit) ||
+          !l.attribution || typeof l.attribution.handle !== "string" || !/^[A-Za-z0-9-]{1,39}$/.test(l.attribution.handle) ||
+          typeof l.attribution.entryHash !== "string" || !/^[0-9a-f]{64}$/.test(l.attribution.entryHash) ||
+          typeof l.attribution.claim !== "string" || !/^c[A-Za-z0-9]+$/.test(l.attribution.claim))))) {
+        return json({ error: "bad_request", hint: "landings: one {seq, path, blob, commit, attribution:{handle, entryHash, claim}} per receipt" }, 400);
+      }
+      const updated = await store.mirrored(seqs, b.mirror_sha, now, landings, sh.maxAgeMs);
+      if (sh.mirrorFinal) {
+        const reports = (await sh.db.prepare(`SELECT seq, credit_stage, mirror_state FROM sub_accept
+          WHERE seq IN (SELECT value FROM json_each(?))`)
+          .bind(JSON.stringify(seqs)).all<{ seq: number; credit_stage: string | null; mirror_state: string | null }>()).results;
+        const bySeq = new Map(reports.map(r => [Number(r.seq), r]));
+        const unsettled = seqs.filter(seq => {
+          const row = bySeq.get(seq);
+          return row?.credit_stage === "provisional" || row?.credit_stage === "revoked" || row?.mirror_state !== "done";
+        });
+        if (unsettled.length) return json({ error: "mirror_not_confirmed", updated, seqs: unsettled }, 409);
+      }
       const lag = b.lagSeconds && typeof b.lagSeconds === "object" ? b.lagSeconds as Record<string, unknown> : null;
       console.log({ event: "accept_mirrored", files: seqs.length, updated, sha: b.mirror_sha, already: b.already === true,
         lag: lag ? { min: Number(lag.min), median: Number(lag.median), max: Number(lag.max), n: Number(lag.n) } : null });
       return json({ ok: true, updated });
     }
-    case "mirror_expire":
     case "mirror_revoke": {
       const a = await acceptEnv(), sh = a?.acceptShadowEnv();
       const db = sh?.db ?? a?.acceptHoldsEnv()?.db;
-      if (!(sh?.mirrorFinal ?? a?.mirrorFinalCreditOn?.()) || !db) return json({ error: "mirror_final_credit_off" }, 409);
+      if (!(sh?.mirrorFinal ?? a?.mirrorFinalCreditOn?.()) || !db) return json({ error: "bad_request", hint: BAD_ACTION_HINT }, 400);
       await store.init();
       // Cleanup stays available while accept_kill is set; it cannot award anything.
-      if (b.action === "mirror_expire") return json({ ok: true, revoked: await revokeProvisional(db, now) });
       const seqs = Array.isArray(b.seqs) && b.seqs.length > 0 && b.seqs.length <= 2000 &&
         b.seqs.every(x => Number.isSafeInteger(x) && Number(x) > 0) ? b.seqs as number[] : null;
       if (!seqs || !["mirror_abandoned", "mirror_conflict"].includes(String(b.reason))) return json({ error: "bad_request" }, 400);
@@ -471,7 +489,7 @@ async function post(req: Request) {
       return json({ ok: true, ...(await acceptRedAlertDrill(sh.db, b.seq as number, now)) });
     }
     default:
-      return json({ error: "bad_request", hint: "action: claim | renew | report | credit | owed | release | blockers | main_state | main_sync | main_invalidate | purge_candidates | purge_confirm | accept | mirrored | mirror_pending | mirror_expire | mirror_revoke | pr_ledger_put | recheck | accept_summary | accept_red_alert_drill | path_reserve" }, 400);
+      return json({ error: "bad_request", hint: BAD_ACTION_HINT }, 400);
   }
 }
 export const GET = guarded(get);

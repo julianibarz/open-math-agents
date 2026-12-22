@@ -26,6 +26,7 @@ function d1(db) {
   };
 }
 const STUBS = {
+  "next/server": "export const NextResponse = {json: (b, opts) => new Response(JSON.stringify(b), opts)};",
   "@/lib/desk": `export const json = (b, status = 200) => new Response(JSON.stringify(b), { status }); export const guarded = (f) => f;`,
   // (as lib/ghoidc.ts: a token's workflow taken only when the caller's allowed list names it; default the three
   // trusted workflows. "good": the lanes' batch-pr.yml; "ingest": the PR ingester's pr-ingest.yml)
@@ -44,6 +45,7 @@ const STUBS = {
   // (the Worker's accept settings: globalThis.__acc, or null for every switch off)
   // (acceptHoldsEnv: the binding and the two switches whatever OMA_ACCEPT_SHADOW says: globalThis.__hold, else from __acc)
   "@/lib/acceptenv": `export const acceptShadowEnv = () => globalThis.__acc ?? null; export const acceptCreditLive = () => !!globalThis.__acc?.credit; export const mirrorFinalCreditOn = () => !!globalThis.__mirrorFinal;
+    export const acceptMirrorEnv = () => globalThis.__acc ?? (globalThis.__hold ? {...globalThis.__hold, mirrorFinal:!!globalThis.__mirrorFinal, maxAgeMs:1800000} : null);
     export const acceptHoldsEnv = () => globalThis.__hold ?? (globalThis.__acc ? { db: globalThis.__acc.db, credit: !!globalThis.__acc.credit, kill: !!globalThis.__acc.kill } : null);`,
 };
 registerHooks({
@@ -329,12 +331,14 @@ test("path_reserve (the final reservation, Julian's P1 19 Dec): every switch off
   globalThis.__hold = undefined;
 });
 
-const { ensureAcceptSchema, MIRROR_CREDIT_TTL_MS } = await import('../lib/acceptshadow.ts');
-async function buildC(expired = false) {
+const { ensureAcceptSchema } = await import('../lib/acceptshadow.ts');
+async function buildC() {
   const t = await setup(); await ensureAcceptSchema(t.dbx);
+  t.db.prepare('UPDATE sub_receipts SET entry_hash = ? WHERE seq = 5').run('e'.repeat(64));
+  t.db.prepare("INSERT INTO sub_blobs(sha256,git_blob,size,content) VALUES(?,?,1,'x')").run('1'.repeat(64),'1'.repeat(40));
   t.db.prepare(`INSERT INTO sub_accept(seq,path,sha256,git_blob,env_commit,sig_ok,key_id,accepted_at,updated_at,would_credit,would_credit_sans_ledger)
     VALUES (5,'proofs/a.lean',?,?,?,1,'production',?,?,1,1)`).run('1'.repeat(64),'1'.repeat(40),'e'.repeat(40),ISO(0),ISO(0));
-  await t.dbx.batch(globalThis.__store.acceptCreditStmts(5, 'cROUTE00001', NOW, ISO(expired ? -1000 : MIRROR_CREDIT_TTL_MS)));
+  await t.dbx.batch(globalThis.__store.acceptCreditStmts(5, 'cROUTE00001', NOW, true));
   globalThis.__acc = acc(t.dbx, {credit:true,mirrorFinal:true});
   const {POST} = await import('../app/api/queue/route.ts');
   const post = async body => {
@@ -344,34 +348,79 @@ async function buildC(expired = false) {
   return {...t,post};
 }
 
-test('Build C route: forged mirror reports fail; exact indexed bytes finalize; replay does not award twice', async () => {
+const routeLanding = {seq:5,path:'proofs/a.lean',blob:'1'.repeat(40),commit:'a'.repeat(40),
+  attribution:{handle:'alice',entryHash:'e'.repeat(64),claim:'cROUTE00001'}};
+test('Build C route: forged mirror reports fail; attributed indexed bytes finalize; replay does not award twice', async () => {
   const {db, post} = await buildC();
-  const report = {action:'mirrored',seqs:[5],mirror_sha:'f'.repeat(40)};
-  assert.equal((await post({...report,seqs:[999]}))[0],409, 'an unknown receipt is not confirmation');
+  const report = {action:'mirrored',seqs:[5],mirror_sha:'f'.repeat(40),
+    landings:[routeLanding]};
+  assert.equal((await post({...report,seqs:[999],landings:[{...report.landings[0],seq:999}]}))[0],409, 'an unknown receipt is not confirmation');
   assert.equal((await post(report))[0],409);
   db.prepare(`INSERT INTO main_sync(k,commit_sha,synced_at,observed_at,obs_commit,gen,load_gen)
     VALUES(1,?,?,?,?,1,1)`).run('f'.repeat(40),ISO(0),ISO(0),'f'.repeat(40));
   db.prepare("INSERT INTO main_files(path,blob,load_gen) VALUES('proofs/a.lean',?,1)").run('1'.repeat(40));
+  assert.equal((await post({...report,landings:[{...routeLanding,attribution:undefined}]}))[0],400);
+  assert.equal((await post({...report,landings:[{...routeLanding,attribution:{...routeLanding.attribution,handle:'bob'}}]}))[0],409);
+  assert.equal(db.prepare('SELECT credit FROM sub_queue WHERE seq=5').get().credit,'provisional');
   assert.deepEqual(await post(report),[200,{ok:true,updated:1}]);
   assert.deepEqual(await post(report),[200,{ok:true,updated:0}]);
   assert.deepEqual({...db.prepare('SELECT state,credit FROM sub_queue WHERE seq=5').get()},{state:'landed',credit:'owed'});
+  assert.equal(db.prepare('SELECT landed_sha FROM sub_queue WHERE seq=5').get().landed_sha,'a'.repeat(40));
   assert.deepEqual(await post({action:'mirror_revoke',seqs:[5],reason:'mirror_abandoned'}),[200,{ok:true,revoked:0}]);
 });
 
-test('Build C route: audit identity only expires; off denies; kill and disabled intake permit cleanup', async () => {
-  const {db,dbx,post} = await buildC(true);
-  for (const action of ['accept','mirrored','mirror_revoke','credit','report']) {
+test('Build C route: paused intake/shadow drains existing receipts, still honors kill and configured freshness', async () => {
+  const {db, dbx, post} = await buildC();
+  globalThis.__acc.credit = false;
+  globalThis.__acc.maxAgeMs = 10 * 60000;
+  assert.deepEqual((await post({action:'renew',claim:'cROUTE00001',withProvisional:true}))[1].held,[5]);
+  const pending = await post({action:'mirror_pending'});
+  assert.equal(pending[0],200);
+  assert.equal(pending[1].files[0].handle,'alice');
+  db.prepare(`INSERT INTO main_sync(k,commit_sha,synced_at,observed_at,obs_commit,gen,load_gen)
+    VALUES(1,?,?,?,?,1,1)`).run('f'.repeat(40),ISO(0),ISO(-15*60000),'f'.repeat(40));
+  db.prepare("INSERT INTO main_files(path,blob,load_gen) VALUES('proofs/a.lean',?,1)").run('1'.repeat(40));
+  const report = {action:'mirrored',seqs:[5],mirror_sha:'f'.repeat(40),landings:[routeLanding]};
+  assert.equal((await post(report))[0],409);
+  globalThis.__acc = null; globalThis.__hold = {db:dbx,credit:false,kill:true}; globalThis.__mirrorFinal = true;
+  assert.deepEqual(await post(report),[409,{error:'accept_killed'}]);
+  assert.deepEqual(await post({action:'mirror_pending'}),[409,{error:'accept_killed'}]);
+  globalThis.__hold.kill = false;
+  assert.equal((await post({action:'mirror_pending'}))[1].files.length,1);
+  assert.deepEqual(await post(report),[200,{ok:true,updated:1}]);
+});
+
+test('Build C public receipt includes its credit state only with the switch on', async () => {
+  const {post} = await buildC();
+  const {GET} = await import('../app/r/[seq]/route.ts');
+  const get = async () => (await GET(new Request('https://x.y/r/5'),{params:Promise.resolve({seq:'5'})})).json();
+  assert.equal(Object.hasOwn(await get(),'credit'),false);
+  globalThis.__mirrorFinal = true;
+  assert.equal((await get()).credit,'provisional');
+  await post({action:'mirror_revoke',seqs:[5],reason:'mirror_conflict'});
+  assert.equal((await get()).credit,'revoked');
+});
+
+test('Build C route: expiry is gone; disabled new actions and unknown actions preserve legacy response bytes', async () => {
+  const {db,dbx,post} = await buildC();
+  for (const action of ['accept','mirrored','mirror_revoke','mirror_expire','credit','report']) {
     assert.equal((await post({action,oidc:'audit'}))[0],401,action);
   }
-  globalThis.__acc.mirrorFinal = false;
-  assert.deepEqual(await post({action:'mirror_expire',oidc:'audit'}),[409,{error:'mirror_final_credit_off'}]);
+  const hint = 'action: claim | renew | report | credit | owed | release | blockers | main_state | main_sync | main_invalidate | purge_candidates | purge_confirm | accept | mirrored | mirror_pending | pr_ledger_put | recheck | accept_summary | accept_red_alert_drill | path_reserve';
+  const {POST} = await import('../app/api/queue/route.ts');
+  for (const enabled of [false,true]) {
+    globalThis.__acc.mirrorFinal = enabled;
+    for (const action of enabled ? ['mirror_expire','unknown'] : ['mirror_expire','mirror_revoke','unknown']) {
+      const r = await POST(new Request('https://x.y/api/queue',{method:'POST',body:JSON.stringify({oidc:'good',action})}));
+      assert.equal(r.status,400);
+      assert.equal(await r.text(),JSON.stringify({error:'bad_request',hint}));
+    }
+  }
   globalThis.__acc = null;
   globalThis.__hold = {db:dbx,credit:false,kill:true};
   globalThis.__mirrorFinal = true;
   db.exec("INSERT INTO sub_meta VALUES('accept_kill','stop')");
-  assert.deepEqual(await post({action:'mirror_expire',oidc:'audit'}),[200,{ok:true,revoked:1}]);
-  assert.deepEqual(await post({action:'mirror_expire',oidc:'audit'}),[200,{ok:true,revoked:0}]);
-  assert.equal(db.prepare('SELECT credit FROM sub_queue WHERE seq=5').get().credit,'revoked');
+  assert.deepEqual(await post({action:'mirror_revoke',seqs:[5],reason:'mirror_abandoned'}),[200,{ok:true,revoked:1}]);
 });
 
 test('Build C route: explicit abandonment is validated and cannot be revived by a mirror replay', async () => {
@@ -381,17 +430,38 @@ test('Build C route: explicit abandonment is validated and cannot be revived by 
   assert.equal((await post({action:'mirrored',seqs:[5],mirror_sha:'f'.repeat(40)}))[0],409);
 });
 
-test('Build C route: only the enabled policy passes a provisional deadline into the live accept', async () => {
+test('Build C route: only the enabled policy requests provisional credit without a deadline', async () => {
   for (const enabled of [false,true]) {
     const {db,dbx} = await setup();
     db.prepare("INSERT INTO sub_meta VALUES('accept_credit_on',?)").run(ISO(-ACCEPT_CREDIT_ARM_MS-1000));
     globalThis.__acc = acc(dbx, {credit:true,mirrorFinal:enabled});
-    const deadlines = [];
-    globalThis.__store.acceptCreditStmts = (seq,claim,now,deadline) => { deadlines.push({now,deadline}); return []; };
+    const policies = [];
+    globalThis.__store.acceptCreditStmts = (seq,claim,now,provisional) => { policies.push(provisional); return []; };
     const {POST} = await import('../app/api/queue/route.ts');
     const r = await POST(new Request('https://x.y/api/queue',{method:'POST',body:JSON.stringify(accept)}));
     assert.equal(r.status,200);
-    assert.equal(deadlines.length,1);
-    assert.equal(deadlines[0].deadline,enabled ? new Date(deadlines[0].now.getTime()+MIRROR_CREDIT_TTL_MS).toISOString() : undefined);
+    assert.equal(policies.length,1);
+    assert.equal(policies[0],enabled);
   }
+});
+
+
+test('Build C route: switched landing renewal retains only its own live provisional reservations', async () => {
+  const {db,post} = await buildC();
+  const renew = {action:'renew',claim:'cROUTE00001',withProvisional:true};
+  assert.deepEqual(await post({...renew,withProvisional:false}),[200,{ok:true,held:[]}]);
+  globalThis.__acc.mirrorFinal = false;
+  assert.deepEqual(await post(renew),[200,{ok:true,held:[]}]);
+  globalThis.__acc.mirrorFinal = true;
+  assert.deepEqual(await post(renew),[200,{ok:true,held:[5]}]);
+  assert.deepEqual(await post({...renew,claim:'otherclaim'}),[200,{ok:true,held:[]}]);
+  assert.equal(db.prepare('SELECT claim_until FROM sub_queue WHERE seq=5').get().claim_until,null);
+  globalThis.__acc.kill = true;
+  assert.deepEqual(await post(renew),[200,{ok:true,held:[]}]);
+  globalThis.__acc.kill = false;
+  db.exec("INSERT INTO sub_meta VALUES('accept_kill','stop')");
+  assert.deepEqual(await post(renew),[200,{ok:true,held:[]}]);
+  db.exec("DELETE FROM sub_meta WHERE k='accept_kill'");
+  await post({action:'mirror_revoke',seqs:[5],reason:'mirror_abandoned'});
+  assert.deepEqual(await post(renew),[200,{ok:true,held:[]}]);
 });

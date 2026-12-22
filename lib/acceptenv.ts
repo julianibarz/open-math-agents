@@ -54,6 +54,11 @@ export function acceptHoldsEnv(): { db: D1Like; credit: boolean; kill: boolean }
   const e = env as unknown as { SUBMISSIONS?: D1Like };
   return e.SUBMISSIONS ? { db: e.SUBMISSIONS, credit: acceptCreditLive(), kill: acceptKillEnv() } : null;
 }
+/** Build C can drain existing receipts with intake/shadow off; kill still blocks finalization. */
+export function acceptMirrorEnv(): Omit<AcceptEnv, "verify"> | null {
+  const holds = acceptHoldsEnv(), mirrorFinal = mirrorFinalCreditOn();
+  return mirrorFinal ? (holds ? { ...holds, mirrorFinal, maxAgeMs: maxAgeMs() } : null) : acceptShadowEnv();
+}
 /** On while OMA_ACCEPT_SHADOW or OMA_ACCEPT_CREDIT is "1" and the D1 binding exists; else null (the action: 404). */
 export function acceptShadowEnv(): AcceptEnv | null {
   const e = env as unknown as { OMA_ACCEPT_SHADOW?: unknown; OMA_ACCEPT_CREDIT?: unknown; OMA_HZ1_RECEIPT_KEYS?: unknown; OMA_HZ1_RECEIPT_TEST?: unknown; SUBMISSIONS?: D1Like };

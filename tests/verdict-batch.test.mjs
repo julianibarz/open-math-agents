@@ -217,3 +217,71 @@ test('Build C: direct and batch verdicts cannot award provisional or revoked rec
     assert.equal(fixture.calls.length, 0);
   }
 });
+
+test('Build C: L then unrelated U finalizes at L, and the real sweep awards a solve rather than shorter', async () => {
+  const {mkdtempSync,writeFileSync,readFileSync,rmSync}=await import('node:fs');
+  const {execFileSync}=await import('node:child_process');
+  const {DatabaseSync}=await import('node:sqlite');
+  const {D1SubmitStore}=await import('../lib/submitstore.ts');
+  const {ensureAcceptSchema}=await import('../lib/acceptshadow.ts');
+  const root=new URL('..',import.meta.url).pathname;
+  const dir=mkdtempSync(root+'/.mirror-sweep-');
+  const git=(args,input)=>execFileSync('git',['-C',dir,...args],{input,encoding:'utf8',env:{...process.env,GIT_NO_LAZY_FETCH:'1'}}).trim();
+  let db;
+  try {
+    git(['init','--bare','-q']);
+    const blob=git(['hash-object','-w','--stdin'],src);
+    const empty=git(['mktree'],'');
+    const proofTree=git(['mktree'],`100644 blob ${blob}\tA.lean\n`);
+    const tree=git(['mktree'],`040000 tree ${proofTree}\tproofs\n`);
+    const readme=git(['hash-object','-w','--stdin'],'unrelated');
+    const newer=git(['mktree'],`100644 blob ${readme}\tREADME\n040000 tree ${proofTree}\tproofs\n`);
+    const identity='github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>';
+    const commit=(t,p,m='fixture')=>git(['hash-object','-t','commit','-w','--stdin'],`tree ${t}\n${p?'parent '+p+'\n':''}author ${identity} 1 +0000\ncommitter ${identity} 1 +0000\n\n${m}\n`);
+    const B=commit(empty),L=commit(tree,B,`[site] 1 files (claim c1)\n\nReceipt: 9 proofs/A.lean bob ${'e'.repeat(64)}`),U=commit(newer,L);
+    git(['update-ref','refs/remotes/origin/main',U]);
+    const {createHash}=await import('node:crypto');
+    const sha=createHash('sha256').update(src).digest('hex');
+    writeFileSync(dir+'/page.json',JSON.stringify({ok:true,more:false,files:[{seq:9,path:'proofs/A.lean',gitBlob:blob,sha256:sha,
+      handle:'bob',entryHash:'e'.repeat(64),claim:'c1'}]}));
+    writeFileSync(dir+'/landed.json',JSON.stringify([{path:'proofs/A.lean',blob,commit:L}]));
+    const report=JSON.parse(execFileSync('bash',[root+'/tools/accept_mirror.sh','prepare',dir+'/page.json',dir+'/landed.json',U,'--repo',dir],
+      {encoding:'utf8',env:{...process.env,OMA_MIRROR_FINAL_CREDIT:'1'}}));
+    db=new DatabaseSync(':memory:');
+    const stmt=(sql,args=[])=>({bind:(...a)=>stmt(sql,a),first:async()=>db.prepare(sql).get(...args)??null,
+      all:async()=>({results:db.prepare(sql).all(...args)}),run:async()=>db.prepare(sql).run(...args),
+      runSync:()=>/^\s*SELECT/i.test(sql)?{results:db.prepare(sql).all(...args)}:db.prepare(sql).run(...args)});
+    const d1={prepare:stmt,async batch(ss){db.exec('BEGIN');try{const r=ss.map(s=>s.runSync());db.exec('COMMIT');return r}catch(e){db.exec('ROLLBACK');throw e}}};
+    const store=new D1SubmitStore(d1),now=new Date(),at=now.toISOString();
+    await store.init();await ensureAcceptSchema(d1);
+    db.prepare("INSERT INTO sub_receipts VALUES(9,?,'bob','proofs/A.lean',?,?,'s','d','p',?)").run(at,blob,sha,'e'.repeat(64));
+    db.prepare("INSERT INTO sub_queue(seq,submission,state,credit,claim,updated_at) VALUES(9,'s','accepted','provisional','c1',?)").run(at);
+    db.prepare(`INSERT INTO sub_accept(seq,path,sha256,git_blob,accepted_at,updated_at,would_credit,would_credit_sans_ledger,credit_stage,mirror_state)
+      VALUES(9,'proofs/A.lean',?,?,?, ?,1,1,'provisional','pending')`).run(sha,blob,at,at);
+    db.prepare('INSERT INTO main_sync(k,commit_sha,obs_commit,observed_at,synced_at,gen,load_gen) VALUES(1,?,?,?,?,1,1)').run(U,U,at,at);
+    db.prepare("INSERT INTO main_files(path,blob,load_gen) VALUES('proofs/A.lean',?,1)").run(blob);
+    assert.equal(await store.mirrored(report.seqs,report.mirror_sha,now,report.landings),1);
+    const receipt=db.prepare('SELECT landed_sha FROM sub_queue WHERE seq=9').get();
+    assert.equal(receipt.landed_sha,L);
+    // Execute the actual sweep loop from site_batch.sh with offline I/O adapters.
+    const script=readFileSync(root+'/tools/site_batch.sh','utf8');
+    const start=script.indexOf("  while IFS=$'\\t' read -r seq p c qs; do");
+    const loop=script.slice(start,script.indexOf('  credit_flush',start));
+    assert.ok(start>0 && loop.includes('on_tree "$c^1" "$p"'));
+    writeFileSync(dir+'/owed.tsv',`9\tproofs/A.lean\t${receipt.landed_sha}\tlanded\n`);
+    const status=execFileSync('bash',['-c',`set -euo pipefail
+      BC=$1; G=(git -C "$1"); BATCH_MAIN_REF=refs/remotes/origin/main
+      declare -A PUB_LANDING=([$2]=1)
+      on_tree() { local o; o=$("\${G[@]}" ls-tree "$1" -- "$2") || return 2; [[ -n $o ]]; }
+      log() { :; }
+      credit_one() { printf '%s' "$4" > "$BC/status"; echo ok; }
+      set +e
+      ${loop}
+      cat "$BC/status"`, 'fixture',dir,L],{encoding:'utf8'}).trim();
+    assert.equal(status,'added');
+    reset();fixture.receipts[9]={seq:9,state:'landed',credit:'owed',landedSha:L,path:'proofs/A.lean',handle:'bob',content:src,gitBlob:blob};
+    assert.equal((await send([{receipt:9,mergeSha:L,status}])).results[0].body.ok,true);
+    assert.ok(fixture.calls.flat().some(w=>w.fn==='verdict2'),JSON.stringify(fixture.calls));
+    assert.ok(!fixture.calls.flat().some(w=>w.args?.kind==='shorter'),JSON.stringify(fixture.calls));
+  } finally {db?.close();rmSync(dir,{recursive:true,force:true})}
+});

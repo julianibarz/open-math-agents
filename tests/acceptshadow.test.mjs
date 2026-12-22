@@ -1392,13 +1392,12 @@ test("receipt id: an unverified receipt never takes the slot; a different hz1 se
 });
 
 // Build C: keep the existing accept/signature/admission fixture, changing only the credit policy.
-const { MIRROR_CREDIT_TTL_MS, revokeProvisional } = await import('../lib/acceptshadow.ts');
+const { revokeProvisional } = await import('../lib/acceptshadow.ts');
 async function provisionalFixture(n = 600) {
   const path = `proofs/mirror${n}.lean`;
   const t = await setup([[n, path, 'claimed', CLAIM]]);
   const { k, deps: dp } = await deps();
-  t.deps = { ...dp, live: (seq, claim, now) => t.store.acceptCreditStmts(seq, claim, now,
-    new Date(now.getTime() + MIRROR_CREDIT_TTL_MS).toISOString()) };
+  t.deps = { ...dp, live: (seq, claim, now) => t.store.acceptCreditStmts(seq, claim, now, true) };
   const f = file(n, path), signed = { ...f, receipt: await receiptFor(k, f) };
   const [answer] = await run(t, [signed]);
   assert.equal(answer.creditStage, 'provisional');
@@ -1406,17 +1405,20 @@ async function provisionalFixture(n = 600) {
   t.db.prepare("INSERT INTO sub_submissions VALUES ('sub1', 'alice', ?, 'ag', 'mo', '', '', 'k', 1, 1, 'live', '[]')").run(ISO(-86_400_000));
   t.db.prepare("INSERT INTO sub_blobs (sha256, git_blob, size, content) VALUES (?, ?, 1, 'x')").run(sha(n), blob(n));
   t.db.prepare("INSERT INTO sub_taken VALUES (?, ?, ?, 'alice')").run(sha(n), path, n);
+  t.db.prepare('UPDATE sub_receipts SET entry_hash = ? WHERE seq = ?').run('b'.repeat(64), n);
   return { ...t, n, path, signed };
 }
 const creditState = t => ({ ...t.db.prepare(`SELECT q.state, q.credit, q.landed_sha, a.credit_stage, a.mirror_state,
-  a.credit_expires_at, a.credit_reason FROM sub_queue q JOIN sub_accept a ON a.seq = q.seq WHERE q.seq = ?`).get(t.n) });
+  a.mirror_sha, a.credit_reason FROM sub_queue q JOIN sub_accept a ON a.seq = q.seq WHERE q.seq = ?`).get(t.n) });
+const landing = t => [{seq:t.n,path:t.path,blob:blob(t.n),commit:'a'.repeat(40),
+  attribution:{handle:'alice',entryHash:'b'.repeat(64),claim:CLAIM}}];
 function landMirror(t, at = NOW) {
   t.db.prepare("INSERT OR REPLACE INTO main_files (path, blob, load_gen) VALUES (?, ?, 2)").run(t.path, blob(t.n));
   t.db.prepare("UPDATE main_sync SET commit_sha = ?, obs_commit = ?, observed_at = ?, pending = NULL WHERE k = 1")
     .run('f'.repeat(40), 'f'.repeat(40), at.toISOString());
 }
 
-test('Build C: acceptance is pending, cannot be paid, retry does not extend expiry, and mirror alone finalizes once', async () => {
+test('Build C: acceptance is pending, cannot be paid, retry preserves its reservation, and mirror alone finalizes once', async () => {
   const t = await provisionalFixture();
   const before = creditState(t);
   assert.equal(before.credit, 'provisional');
@@ -1430,14 +1432,15 @@ test('Build C: acceptance is pending, cannot be paid, retry does not extend expi
   assert.equal(acceptedCreditGate('accepted', true, await t.store.acceptedReceipt(t.n), ENV).ok, false);
   await run(t, [t.signed], new Date(NOW.getTime() + 60000));
   assert.deepEqual(creditState(t), before);
-  assert.equal(await t.store.mirrored([t.n], 'f'.repeat(40), NOW), 0, 'caller SHA alone proves nothing');
+  assert.equal(await t.store.mirrored([t.n], 'f'.repeat(40), NOW, landing(t)), 0, 'caller SHA alone proves nothing');
   landMirror(t);
-  assert.equal(await t.store.mirrored([t.n], 'f'.repeat(40), NOW), 1);
-  assert.equal(await t.store.mirrored([t.n], 'f'.repeat(40), NOW), 0);
+  assert.equal(await t.store.mirrored([t.n], 'f'.repeat(40), NOW, landing(t)), 1);
+  assert.equal(await t.store.mirrored([t.n], 'f'.repeat(40), NOW, landing(t)), 0);
   const final = creditState(t);
   assert.deepEqual([final.credit_stage, final.state, final.credit, final.mirror_state, final.landed_sha],
-    ['final', 'landed', 'owed', 'done', 'f'.repeat(40)]);
-  assert.deepEqual((await t.store.owed(NOW, 20)).map(r => [r.seq,r.landedSha]), [[t.n,'f'.repeat(40)]]);
+    ['final', 'landed', 'owed', 'done', 'a'.repeat(40)]);
+  assert.deepEqual((await t.store.owed(NOW, 20)).map(r => [r.seq,r.landedSha]), [[t.n,'a'.repeat(40)]]);
+  assert.equal(final.mirror_sha, 'f'.repeat(40), 'index tip U is separate from landing L');
   assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM sub_path_reserve').get().n, 0);
   assert.equal(await t.store.credit([{seq:t.n,credit:'ok'}], NOW), 1);
   assert.deepEqual(await t.store.owed(NOW, 20), []);
@@ -1453,7 +1456,7 @@ test('Build C: stale, partial, wrong-blob, wrong-generation, wrong-commit and ki
     if (scenario === 'generation') t.db.exec('UPDATE main_sync SET load_gen = 99');
     if (scenario === 'commit') t.db.prepare('UPDATE main_sync SET obs_commit = ?').run(ENV);
     if (scenario === 'kill') t.db.exec("INSERT INTO sub_meta VALUES ('accept_kill', 'stop')");
-    assert.equal(await t.store.mirrored([t.n], 'f'.repeat(40), NOW), 0, scenario);
+    assert.equal(await t.store.mirrored([t.n], 'f'.repeat(40), NOW, landing(t)), 0, scenario);
     assert.equal(creditState(t).credit_stage, 'provisional');
   }
 });
@@ -1469,32 +1472,72 @@ test('Build C: recheck mismatch revokes pending atomically with kill; a later ma
   t.db.exec("DELETE FROM sub_meta WHERE k = 'accept_kill'");
   await acceptRecheck(t.dbx, [{seq:t.n,match:true,detail:''}], NOW);
   await run(t, [t.signed]); landMirror(t);
-  assert.equal(await t.store.mirrored([t.n], 'f'.repeat(40), NOW), 0);
+  assert.equal(await t.store.mirrored([t.n], 'f'.repeat(40), NOW, landing(t)), 0);
   assert.deepEqual(creditState(t), state);
 });
 
-test('Build C: expiry is bounded, works while killed, and cannot race a finalization into a debit', async () => {
+test('Build C: arbitrarily late landings finalize, old deadlines are ignored, final credit cannot be revoked', async () => {
   const t = await provisionalFixture();
-  assert.equal(await revokeProvisional(t.dbx, NOW), 0);
-  const deadline = new Date(NOW.getTime() + MIRROR_CREDIT_TTL_MS);
-  landMirror(t, deadline);
-  assert.equal(await t.store.mirrored([t.n], 'f'.repeat(40), deadline), 0, 'expired report cannot revive credit');
-  t.db.exec("INSERT INTO sub_meta VALUES ('accept_kill', 'stop')");
-  assert.equal(await revokeProvisional(t.dbx, deadline), 1);
-  assert.equal(await revokeProvisional(t.dbx, deadline), 0);
-  assert.equal(creditState(t).credit_reason, 'mirror_expired');
+  // Simulate an upgraded r1 database: the obsolete field cannot impose a deadline.
+  t.db.exec("ALTER TABLE sub_accept ADD COLUMN credit_expires_at TEXT");
+  t.db.prepare('UPDATE sub_accept SET credit_expires_at = ?').run(ISO(7 * 86400000));
+  const later = new Date(NOW.getTime() + 365 * 86400000);
+  landMirror(t, later);
+  assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM sub_path_reserve').get().n, 1);
+  assert.equal(await t.store.mirrored([t.n], 'f'.repeat(40), later, landing(t)), 1);
+  await acceptRecheck(t.dbx, [{seq:t.n,match:false,detail:''}], later);
+  assert.equal(creditState(t).credit_stage, 'final', 'post-final disagreement remains a manual incident');
+  assert.equal(creditState(t).credit, 'owed');
+  assert.equal(await revokeProvisional(t.dbx, later, [t.n], 'mirror_abandoned'), 0);
+});
+
+test('Build C: missing or mismatched producer identities leave reservations intact', async () => {
+  const t = await provisionalFixture(); landMirror(t);
+  for (const rows of [[], [{...landing(t)[0],seq:999}], [{...landing(t)[0],path:'proofs/other.lean'}],
+    [{...landing(t)[0],blob:'9'.repeat(40)}]]) {
+    assert.equal(await t.store.mirrored([t.n], 'f'.repeat(40), NOW, rows), 0);
+    assert.equal(creditState(t).credit, 'provisional');
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM sub_path_reserve').get().n, 1);
+  }
+});
+
+test('Build C: identical bytes with missing or foreign attribution stay provisional; conflict withdrawal cannot lower final credit', async () => {
+  const t = await provisionalFixture(); landMirror(t);
+  for (const attribution of [undefined, {handle:'bob',entryHash:'b'.repeat(64),claim:CLAIM},
+    {handle:'alice',entryHash:'c'.repeat(64),claim:CLAIM}, {handle:'alice',entryHash:'b'.repeat(64),claim:'cOTHER'}]) {
+    assert.equal(await t.store.mirrored([t.n], 'f'.repeat(40), NOW, [{...landing(t)[0],attribution}]), 0);
+    assert.equal(creditState(t).credit, 'provisional');
+    assert.deepEqual(await t.store.owed(NOW, 20), []);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM sub_path_reserve').get().n, 1);
+  }
+  assert.equal(await revokeProvisional(t.dbx, NOW, [t.n], 'mirror_conflict'), 1);
+  assert.equal(creditState(t).credit_reason, 'mirror_conflict');
+  assert.equal(await t.store.mirrored([t.n], 'f'.repeat(40), NOW, landing(t)), 0);
   const final = await provisionalFixture(601); landMirror(final);
-  assert.equal(await final.store.mirrored([final.n], 'f'.repeat(40), NOW), 1);
-  await acceptRecheck(final.dbx, [{seq:final.n,match:false,detail:''}], NOW);
-  assert.equal(creditState(final).credit_stage, 'final', 'post-final disagreement remains a manual incident');
-  assert.equal(creditState(final).credit, 'owed');
+  assert.equal(await final.store.mirrored([final.n], 'f'.repeat(40), NOW, landing(final)), 1);
+  await final.store.credit([{seq:final.n,credit:'ok'}], NOW);
+  assert.equal(await revokeProvisional(final.dbx, NOW, [final.n], 'mirror_conflict'), 0);
+  assert.equal(creditState(final).credit, 'ok');
+});
+
+test('Build C: finalization uses the configured freshness window and receipt blob fallback', async () => {
+  const t = await provisionalFixture(); landMirror(t, new Date(NOW.getTime() - 15 * 60000));
+  t.db.exec('UPDATE sub_accept SET git_blob = NULL');
+  assert.equal(await t.store.mirrored([t.n], 'f'.repeat(40), NOW, landing(t), 10 * 60000), 0);
+  assert.equal(creditState(t).credit, 'provisional');
+  const pending = await t.store.mirrorPending(10, 0, 1000000, true);
+  assert.equal(pending.files[0].gitBlob, blob(t.n));
+  assert.equal(pending.files[0].handle, 'alice');
+  assert.equal(pending.files[0].entryHash, 'b'.repeat(64));
+  assert.equal(pending.files[0].claim, CLAIM);
+  assert.equal(await t.store.mirrored([t.n], 'f'.repeat(40), NOW, landing(t)), 1);
 });
 
 test('Build C: D1 rolls back both stage and queue if finalization or revocation fails part-way', async () => {
   const t = await provisionalFixture(); landMirror(t);
   t.db.exec(`CREATE TRIGGER fail_final BEFORE UPDATE ON sub_queue WHEN NEW.state = 'landed'
     BEGIN SELECT RAISE(ABORT, 'injected failure'); END`);
-  await assert.rejects(t.store.mirrored([t.n], 'f'.repeat(40), NOW), /injected failure/);
+  await assert.rejects(t.store.mirrored([t.n], 'f'.repeat(40), NOW, landing(t)), /injected failure/);
   assert.equal(creditState(t).credit_stage, 'provisional');
   assert.equal(creditState(t).credit, 'provisional');
   assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM sub_path_reserve').get().n, 1);
@@ -1521,4 +1564,14 @@ test('Build C: schema marker and runtime upgrade are safe in either order and pr
     for (const sql of ACCEPT_CREDIT_ALTERS) assert.throws(() => t.db.exec(sql),/duplicate column/);
     assert.throws(() => t.db.exec("UPDATE sub_accept SET credit_stage='invalid'"),/CHECK/);
   }
+});
+
+test('legacy mirror reports run against the pre-Build-C schema without lifecycle columns', async () => {
+  const t = await setup([[650,'proofs/legacy.lean','accepted']]);
+  t.db.exec(MIG);
+  t.db.prepare(`INSERT INTO sub_accept(seq,path,sha256,accepted_at,updated_at,would_credit,would_credit_sans_ledger,mirror_state)
+    VALUES(650,'proofs/legacy.lean',?,?,?,1,1,'pending')`).run(sha(650),ISO(0),ISO(0));
+  assert.equal(t.db.prepare("SELECT COUNT(*) AS n FROM pragma_table_info('sub_accept') WHERE name = 'credit_stage'").get().n,0);
+  assert.equal(await t.store.mirrored([650], 'a'.repeat(40), NOW),1);
+  assert.equal(t.db.prepare('SELECT mirror_state FROM sub_accept WHERE seq=650').get().mirror_state,'done');
 });

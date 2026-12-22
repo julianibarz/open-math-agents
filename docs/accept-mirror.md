@@ -1,121 +1,131 @@
-# Mirror-final credit — Build C, not approved for rollout
+# Mirror-final credit — Build C
 
-Guillaume's approval is required before landing or enabling this build. No switch is enabled here.
-On base `8476788`, neither `tools/accept_mirror.sh` nor this document existed in the Git tree.
-The new script is a **post-landing reporting and expiry hook**, not a bulk publisher. The incoming
-bulk mirror must call it after its push and main-index sync; this build does not add or schedule a publisher.
+Policy: credit stays provisional at acceptance and becomes final when the proof lands on main with that receipt’s attribution.
+Provisional credit is never shown as points; points already earned do not change. This build remains
+**off by default**. It does not enable or schedule a bulk publisher.
 
-## Switches
+## Switches and lifecycle
 
-`OMA_MIRROR_FINAL_CREDIT="1"` on the Worker changes **new live accepts** to provisional credit.
-It defaults to `"0"` in `cloudflare.config.ts`. `OMA_ACCEPT_CREDIT="1"` and its existing arming period
-are still required for live acceptance. Shadow-only acceptance never creates provisional credit.
-With the new switch off, new accepts retain main's existing credit-at-acceptance behavior.
+Worker `OMA_MIRROR_FINAL_CREDIT="1"` changes new live accepts to provisional credit. Its default in
+`cloudflare.config.ts` is `"0"`. Existing `OMA_ACCEPT_CREDIT="1"`, admission checks and the arming
+period remain required. Script and repository `OMA_MIRROR_FINAL_CREDIT` also default to `0`.
+The script exits without I/O unless the value is exactly `1`; the repository variable selects the
+credit audit's Build C rules. Keep the audit in this mode while Build C records remain in scope.
 
-The same repository variable, `OMA_MIRROR_FINAL_CREDIT`, defaults to `0` in `credit-check.yml`.
-It enables the audit's Build C interpretation and a separate expiry job every 15 minutes. The
-script also requires the environment variable to be exactly `1`; unset/`0` exits without I/O.
-Keep the audit mode enabled while any Build C records are in its window, including revoked records.
-
-The proposed expiry is **seven days after live acceptance**, fixed by `MIRROR_CREDIT_TTL_MS`.
-Retries never extend it. Expiry takes effect on the next maintenance run (up to 2,000 rows per run);
-the finalization transaction already refuses reports at or after the deadline.
-
-## State machine
-
-| Transition | D1 state | Award store |
+| Transition | D1 result | Points |
 |---|---|---|
-| Checker accepted, but admission/signature/priority checks fail or shadow-only | Normal queue/shadow behavior | No Build C credit |
-| Eligible live accept → PROVISIONAL | `sub_queue.state=accepted`, `credit=provisional`; `sub_accept.credit_stage=provisional`, `mirror_state=pending`, fixed `credit_expires_at` | No call, no award, no points |
-| PROVISIONAL → FINAL on confirmed mirror | `credit_stage=final`, `mirror_state=done`, `mirror_sha`, `mirror_at`; queue becomes `landed`, `landed_sha=mirror_sha`, `credit=owed` | Existing credit sweep can now write the award under the original receipt link |
-| FINAL → payout acknowledged | Existing `owed/held/withheld → ok/refused` rules; stage stays `final` | Existing scoring, escrow, idempotency and 041 logging apply |
-| PROVISIONAL → REVOKED on failed re-check | `credit_stage=revoked`, `mirror_state=revoked`; queue `rejected`, `credit=revoked`, reason `recheck_mismatch`; `accept_kill` set in the same transaction | Nothing to subtract |
-| PROVISIONAL → REVOKED on expiry or explicit abandonment/conflict | Same terminal state, reason `mirror_expired`, `mirror_abandoned` or `mirror_conflict` | Nothing to subtract |
+| Eligible live acceptance | Queue `accepted/provisional`; accept `provisional/pending`; path and receipt reserved | No award or points |
+| Confirmed landing | Accept `final/done`; queue `landed/owed`, actual landing commit in `landed_sha` | Existing sweep can award under the original receipt link |
+| Payout recorded | Existing `owed/held/withheld → ok/refused`; stage remains final | Existing scoring and idempotency apply |
+| Re-check mismatch or explicit abandonment/conflict | Accept `revoked/revoked`; queue `rejected/revoked`; release path and dedupe reservation | No award, deduction or negative balance |
 
-There is no revoked → provisional/final transition and no automatic final → revoked transition.
-A matching re-check, accept replay, or late mirror report cannot resurrect a withdrawn credit.
-A mismatch after finalization sets the existing kill switch for operator investigation; it never
-creates a negative balance. Rejected provisional rows release their path reservation and receipt dedupe
-hold so a new submission can compete normally. Existing legacy credits are never relabeled or withdrawn.
+There is **no expiry or time-based revocation**, including for an r1 database that still contains
+an obsolete `credit_expires_at` column/index. They are ignored; no destructive schema cleanup is
+needed. New schemas add only nullable `credit_stage` and `credit_reason`. Migration 0022 remains an
+idempotent marker; `ensureAcceptSchema` owns the additive upgrade.
 
-Acceptance, finalization and revocation each update their D1 records atomically. The Postgres award
-write is deliberately later: a failed payout stays `owed` and retries through the existing path.
-There is no claim of an atomic transaction spanning D1 and Postgres.
+A re-check mismatch also sets the existing kill switch in the same D1 transaction. A final receipt
+is never automatically revoked, and a revoked receipt cannot be revived by a replay. Finalization
+and payout are separate transactions; failed payouts remain retryable.
 
-`accept.results[].credited` remains the existing lane acknowledgement so old clients stop submitting
-an accepted file. New rows additionally return `creditStage: "provisional"`; `credited` alone is not
-a promise of final points. Provisional rows never appear in `owed`, direct/batch verdict calls reject
-them, and queue `credit` reports cannot change them to `ok`, even after the new flag is turned off.
+## Publisher contract
 
-## Mirror contract
+The precise function and CLI contract is in `NOTES.md`, under
+**Finalization interface (for the publisher, build F)**.
 
-1. Obtain the existing authenticated `mirror_pending` page. It is read-only and includes both legacy
-   pending mirrors and Build C pending rows. Existing holds and publisher reservations still apply.
-2. The bulk publisher lands the exact receipt bytes on main. It must preserve receipt attribution
-   and use the existing publisher reservation rules. Do not award credit from the accept response.
-3. Fetch main and complete the normal `main_sync` for its current tip, including the mirror's files.
-4. With `OMA_MIRROR_FINAL_CREDIT=1`, call
-   `bash tools/accept_mirror.sh report pending-page.json <main-tip-sha>` from that checkout.
-   `prepare` with the same arguments emits the report JSON offline, without authentication or network.
+After a confirmed push, the publisher fetches main and completes `main_sync` at tip **U**, then calls
+`finalize_landed([{path, blob, commit: L}, ...], U, repo=checkout)` from `tools/accept_mirror.py`, or:
 
-The hook checks the local `origin/main` tip, exact paths, regular-file modes, git blobs and SHA-256
-bytes. Read-only git calls disable lazy fetch. It does not commit, push, or write proof files.
-Reporting uses `SITE_OIDC` in memory or the GitHub Actions identity endpoint; tokens are never logged
-or written to disk, redirects are refused, and errors are fixed text. The queue still requires the
-`batch-pr.yml@main` identity for finalization and explicit revocation.
+```sh
+OMA_MIRROR_FINAL_CREDIT=1 bash tools/accept_mirror.sh finalize landed.json "$U" --repo "$checkout"
+```
 
-The server independently requires a complete main index at the reported SHA, observed no more than
-30 minutes ago and not in the future, containing the exact accepted blob in its published generation.
-It also requires an unexpired provisional row, no failed re-check and no kill switch. A stale, partial,
-missing or different main index leaves the row provisional. `mirrored` returns 409 `mirror_not_confirmed`
-if requested Build C rows remain provisional or revoked; valid rows in the same report may already
-have finalized. Retrying a completed report changes nothing. Sync the new tip and retry after a race
-with another publisher. Unknown receipt IDs are unconfirmed when Build C is enabled; switch-off
-legacy reports retain the original no-op behavior.
+`L` is the first commit on main's first-parent history containing the exact blob at that path.
+An unrelated later tip `U` is not a substitute. For merges, `L` is the main merge commit, not the
+branch commit. The hook verifies the local main ref, full history, regular-file mode, first landing,
+Git blob and receipt SHA-256 bytes with lazy fetch disabled. Missing history fails closed.
 
-`accept_mirrored` logs successful reports. It is an audit event, not the evidence used to award credit.
-The default-off hook is **not wired into a publisher** in this base; integrate it with the incoming
-mirror before enabling acceptance. The expiry job is wired but gated off.
+**Matching bytes alone never finalize a receipt.** L must carry exactly one matching
+`Receipt: <seq> <path> <handle> <entryHash>` line, with no competing receipt for that path.
+The supported landing format is a single-parent commit authored and committed by
+`github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>`, with subject
+`[site] N files (claim c...)` or `(claims c... c...)` naming the receipt’s stored claim.
+Sole-publisher commits also carry `Published-by: oma-sole-publisher` exactly once as the last
+line; direct site commits may omit it. The publisher marker alone is insufficient.
+Manual PR merges, copied trailers, another receipt/author/entry hash/claim, or attribution added
+only in U remain held. Even though a merge’s first landing is its main merge commit, this hook
+requires the supported site attribution format and does not authorize manual merges from bytes.
+No journal-only alternative is implemented.
 
-## Withdrawal and kill switch
+The function paginates `mirror_pending`, matches the supplied paths/blobs to receipts, and sends
+`mirrored` with `{seqs, mirror_sha: U, landings: [{seq, path, blob, commit: L,
+attribution: {handle, entryHash, claim}}]}`. Build C’s pending page supplies those attribution
+fields. The server compares them with its stored receipt and claim, and checks the exact blob
+against a complete main index at U. It honors `MAIN_INDEX_MAX_AGE_MS`, clamped to 30 minutes,
+rejects future observations and uses the published generation. A missing accept blob falls back
+to the receipt blob. The authenticated producer attests L and its actual commit attribution;
+D1 has no Git history. Every producer must use this verification contract. The transaction records
+`sub_accept.mirror_sha=U` and `sub_queue.landed_sha=L`.
+Stale, partial, wrong-blob or mismatched evidence leaves the receipt provisional. A kill blocks
+finalization. Partial success returns 409; retry the list after refreshing main and the index.
+Completed rows are immutable and retries cannot award twice.
 
-`mirror_expire` selects up to 2,000 expired provisional rows. `credit-check.yml@main` is authorized
-for this action only; the normal batch workflow can also call it. Its isolated workflow job has
-OIDC permission but no credit-store credentials. The credit audit job and 042 role remain read-only
-apart from the audit's existing D1 status snapshots.
+Missing or foreign attribution raises `AttributionConflict` (a `Refused` subclass), and the CLI
+exits 1 with a fixed conflict diagnostic. It sends no finalization for that page and does not
+revoke automatically. Resolve a confirmed foreign landing with the existing authenticated
+`mirror_revoke` action and reason `mirror_conflict` (or `mirror_abandoned` for abandonment).
+Only provisional reservations are withdrawn; final credit and awarded points never decrease.
 
-The batch workflow may explicitly call `mirror_revoke` with 1–2,000 receipt `seqs` and reason
-`mirror_abandoned` or `mirror_conflict`. This action and expiry require the new switch, but work
-while `accept_kill` is set, even if credit/shadow intake is off. Re-check mismatches revoke existing
-provisional rows regardless of the new switch, in the same D1 transaction as the kill record.
+Only the existing `batch-pr.yml@main` OIDC identity may report or explicitly revoke. Tokens stay in
+memory (`SITE_OIDC`, or the Actions OIDC endpoint); redirects are refused and CLI failures use fixed
+messages. The hook never commits, pushes, writes proof files or writes awards.
 
-For a pause, disable `OMA_ACCEPT_CREDIT` and set `OMA_ACCEPT_KILL`, keeping the Build C switch and
-expiry job enabled to withdraw pending rows. Merely switching Build C off never turns existing
-provisional rows into legacy credit. Do not roll the binary back to code unaware of these states
-while live acceptance is enabled. Drain/revoke pending rows first and retain the schema/audit history.
+## Existing runner integration and recovery
 
-## Reads and credit-store compatibility
+With the switch on, `site_batch.sh` retains provisional accept acknowledgements in its landing set.
+Legacy acknowledgements without `creditStage` and explicit final acknowledgements are dropped as
+before. Its renewal requests include `withProvisional:true`; the Worker honors this only with the
+feature enabled and kill off (intake may be paused), returning this claim's pending provisional reservations
+alongside live leases. This prevents the pre-push renewal from discarding accepted work. Revoked,
+final, other-claim and killed reservations are never returned as pending.
 
-| Reader | PROVISIONAL | FINAL | REVOKED |
-|---|---|---|---|
-| Leaderboard, ranks and point totals | Excluded: no solution, reduction, event or award is written | Existing totals after successful payout; existing escrow/review rules still apply | Excluded; no debit |
-| Profile scores/proof history | Excluded | Existing final credit history after payout | Excluded |
-| Profile recent receipts, tracking page, submission JSON | Explicit pending/revocable credit | Normal landed receipt and existing credit history | Explicit withdrawn credit, no points deducted |
-| `mirror_pending` | Listed until finalized/revoked | Not listed | Not listed |
-| `owed` / direct verdict payout | Excluded / 409 | Eligible under existing landing rules | Excluded / 409 |
-| Build C `credit-check` | Expects **zero** own award-log events; zero is pending, any award is red | Expects exactly one; `owed/held/withheld` with none is pending, settled missing or duplicate is red | Expects zero own award events; clean withdrawal is not missing final credit, a leaked award is red |
+After confirmed landings, `site_batch.sh` builds the exact `(path, blob, commit)` list, fetches main,
+attempts the bounded delta sync (respecting `SITE_MAIN_SYNC`), and invokes `finalize`. Before its
+credit sweep it invokes `reconcile`, which finds already-landed pending receipts in local main
+history. A lost notification, killed run or failed index sync can therefore be retried without
+expiring a reservation. Recovery does not publish work that has not landed; that remains the
+publisher's responsibility.
 
-Audit D1 exports include the stage, deadline and landing/mirror fields and fail closed on inconsistent
-or partial rows. Old provisional rows stay in scope beyond `--since`; late finalizations and withdrawals
-enter via `updated_at`. A withdrawn receipt does not prevent a different identity from earning the path,
-but its own award is always an error. The existing per-path duplicate checks still apply.
+`prepare PAGE LANDED U` emits the report JSON offline. `reconcile U` performs recovery. All commands
+accept `--repo` and `--main-ref` (default `refs/remotes/origin/main`; the runner uses `refs/batch/main`
+or its slot ref). Command exit 0 means successful processing/no-op, not points paid; exit 1 leaves
+confirmation incomplete. Never infer that an unmatched or already-final receipt earned new points.
 
-The read-only reference 041 defines `public.oma_credit_awards` as append-only, unique by
-`(source, problem_id, link)`; 042 grants full-view SELECT to the audit role. Neither migration, role,
-trigger, award table nor scoring function is changed or copied into this branch. Provisional credit
-is stored only in D1. Applying 041/042 remains a separate rollout prerequisite for the audit.
+## Withdrawal, rollback and audits
 
-The D1 migration `0022_mirror_final_credit.sql` is a schema marker, following migration 0015.
-Runtime `ensureAcceptSchema` owns the three nullable column additions and tolerates an existing column;
-the migration is safe in either order and on repeat. After deploying, run a normal shadow accept/summary
-before enabling the audit mode so the columns exist. Legacy rows retain NULL stage and their original semantics.
+`mirror_revoke` accepts 1–2,000 receipt numbers and reason `mirror_abandoned` or `mirror_conflict`.
+It is enabled only by Build C, works during kill/disabled intake, and only revokes provisional rows.
+`mirror_expire`, its workflow job and its extra OIDC permission/allowlist entry are removed.
+Disabled new actions and unknown actions retain the original 400 response and exact error hint.
+
+Turning Build C off does not make existing provisional/revoked rows payable. With Build C still
+on, `OMA_ACCEPT_CREDIT=0` and `OMA_ACCEPT_SHADOW=0` pause intake without blocking pending reads,
+reservation renewal or finalization. Kill still blocks draining; explicit withdrawal remains
+available while killed. Do not run a binary unaware of these states against live intake.
+Legacy NULL-stage rows retain their original behavior.
+
+Provisional/revoked rows are excluded from `owed` and direct/batch payout, including after switch
+rollback. The audit requires zero own award events **of every kind**, including `shorter`, for these
+receipts. Final/legacy receipts and per-path solve counts still distinguish legitimate replacements
+under another identity. Old provisional rows stay in scope beyond the audit window; late transitions
+enter via `updated_at`. Partial or inconsistent D1 exports fail closed.
+
+With Build C on, `/r/<seq>` exposes the receipt’s `credit` state, and `/api/ledger-status`
+reports `mirror_final_credit: true` and separates `provisional`/`revoked` counts from `credited`.
+With it off, these endpoints keep their original response shape. The shared accept schema still
+adds nullable lifecycle columns even while off; strict DDL identity is not claimed.
+
+The immutable 041 award log and 042 read-only role, scoring, and existing point balances are unchanged.
+The audit workflow retains only its existing status-snapshot writes; it has no expiry/OIDC job.
+Initialize the runtime schema and validate the publisher, main sync, payout retry and audit against
+live services before enabling the switches.

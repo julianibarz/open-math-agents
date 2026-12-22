@@ -96,7 +96,7 @@
  *
  * Kill switch (OMA_ACCEPT_KILL "1", or the D1 row sub_meta 'accept_kill' a runner re-check mismatch writes:
  * acceptRecheck): no accept write at all, mirror finalization refused. Legacy/final awards stay credited;
- * a mismatching provisional receipt is revoked in the same transaction. Expiry/revocation remain possible.
+ * a mismatching provisional receipt is revoked in the same transaction. Explicit revocation remains possible.
  * No imports of values (types only), so node --test runs it against node:sqlite.
  */
 import type { D1Like, D1Stmt } from "@/lib/submitstore";
@@ -415,14 +415,10 @@ export function acceptShadowOn(v: unknown): boolean { return String(v ?? "").tri
 /** OMA_ACCEPT_CREDIT, the LIVE switch (default off; the owner's and Julian's go): "1" only. */
 export const acceptCreditOn = acceptShadowOn;
 /** Build C: new accepts only. Existing provisional rows retain their rules after a flag rollback. */
-export const MIRROR_CREDIT_TTL_MS = 7 * 24 * 3600_000;
 export const ACCEPT_CREDIT_ALTERS = [
   "ALTER TABLE sub_accept ADD COLUMN credit_stage TEXT CHECK (credit_stage IN ('provisional', 'final', 'revoked'))",
-  "ALTER TABLE sub_accept ADD COLUMN credit_expires_at TEXT",
   "ALTER TABLE sub_accept ADD COLUMN credit_reason TEXT",
 ];
-export const ACCEPT_CREDIT_EXPIRY_INDEX = `CREATE INDEX IF NOT EXISTS sub_accept_credit_expiry
-  ON sub_accept (credit_expires_at, seq) WHERE credit_stage = 'provisional' AND mirror_state = 'pending'`;
 
 const str = (v: unknown, max = 200) => (typeof v === "string" && v.length <= max ? v : null);
 /** The action's files: null when the list is not one (400); each file needs seq, path and sha256 of the right shapes. */
@@ -562,12 +558,11 @@ export async function ensureAcceptSchema(db: D1Like) {
     }
   }
   await db.prepare(ACCEPT_HZ_INDEX).run();
-  try { await db.prepare("SELECT credit_stage, credit_expires_at, credit_reason FROM sub_accept LIMIT 0").all(); } catch {
+  try { await db.prepare("SELECT credit_stage, credit_reason FROM sub_accept LIMIT 0").all(); } catch {
     for (const a of ACCEPT_CREDIT_ALTERS) {
       try { await db.prepare(a).run(); } catch (e) { if (!/duplicate column/i.test(String(e))) throw e; }
     }
   }
-  await db.prepare(ACCEPT_CREDIT_EXPIRY_INDEX).run();
   schemaDone.add(db as object);
 }
 /** (tests: forget which databases have the table) */
@@ -731,7 +726,7 @@ export async function acceptKillRecord(db: D1Like): Promise<string | null> {
 
 /** Withdraw only unawarded Build C rows. Never a debit or an UPDATE/DELETE in the award store.
  * Same transaction as a recheck mismatch; replay cannot revive a terminal row. */
-export function revokeProvisionalStmts(db: D1Like, seqs: number[], reason: string, now: Date, expiredOnly = false): D1Stmt[] {
+export function revokeProvisionalStmts(db: D1Like, seqs: number[], reason: string, now: Date): D1Stmt[] {
   const ids = JSON.stringify(seqs), at = now.toISOString();
   const revoked = `seq IN (SELECT value FROM json_each(?1)) AND EXISTS
     (SELECT 1 FROM sub_accept a WHERE a.seq = sub_queue.seq AND a.credit_stage = 'revoked')`;
@@ -739,8 +734,7 @@ export function revokeProvisionalStmts(db: D1Like, seqs: number[], reason: strin
     db.prepare(`UPDATE sub_accept SET credit_stage = 'revoked', credit_reason = ?2, mirror_state = 'revoked',
       outcome = 'rejected', outcome_reason = ?2, outcome_at = ?3, updated_at = ?3
       WHERE seq IN (SELECT value FROM json_each(?1)) AND credit_stage = 'provisional' AND mirror_state = 'pending'
-      AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND q.state = 'accepted' AND q.credit = 'provisional')
-      ${expiredOnly ? "AND credit_expires_at <= ?3" : ""}`).bind(ids, reason, at),
+      AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND q.state = 'accepted' AND q.credit = 'provisional')`).bind(ids, reason, at),
     db.prepare(`UPDATE sub_queue SET state = 'rejected', credit = 'revoked', credit_due = NULL,
       reason = ?2, updated_at = ?3 WHERE credit = 'provisional' AND ${revoked}`).bind(ids, reason, at),
     db.prepare(`DELETE FROM sub_path_reserve WHERE kind = 'accept' AND seq IN (SELECT value FROM json_each(?1))
@@ -750,15 +744,11 @@ export function revokeProvisionalStmts(db: D1Like, seqs: number[], reason: strin
   ];
 }
 
-/** Bounded maintenance, also permitted while killed. A read-only cron cannot perform this transition. */
-export async function revokeProvisional(db: D1Like, now: Date, seqs?: number[], reason = "mirror_expired"): Promise<number> {
+/** Explicit withdrawal only, also permitted while killed. Elapsed time never revokes credit. */
+export async function revokeProvisional(db: D1Like, now: Date, seqs: number[], reason: string): Promise<number> {
   await ensureAcceptSchema(db);
-  const expiredOnly = seqs === undefined;
-  const ids = seqs ?? (await db.prepare(`SELECT seq FROM sub_accept INDEXED BY sub_accept_credit_expiry
-    WHERE mirror_state = 'pending' AND credit_stage = 'provisional' AND credit_expires_at <= ?
-    ORDER BY credit_expires_at, seq LIMIT 2000`).bind(now.toISOString()).all<{ seq: number }>()).results.map(r => Number(r.seq));
-  if (!ids.length) return 0;
-  const res = await db.batch(revokeProvisionalStmts(db, ids, reason, now, expiredOnly));
+  if (!seqs.length) return 0;
+  const res = await db.batch(revokeProvisionalStmts(db, seqs, reason, now));
   const first = res[0] as { meta?: { changes?: number }; changes?: number };
   return Number(first.meta?.changes ?? first.changes ?? 0);
 }
