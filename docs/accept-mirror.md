@@ -141,9 +141,10 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
    - **Inconclusive basis:** non-ancestry, missing/unfetchable commits, shallow boundaries, timestamp doubts,
      Git errors, malformed prerequisites, fetch timeouts, truncated fetches and exhausted budgets all hold the
      row as `basis_unchecked` for this pass. **Holds never expire into skips**, regardless of age or repetition.
-     There are no persisted failure counters or tiers, and the workflow does not restore/save hold state.
-     Keep `$BC`/workspace across passes for the cursor, job-local skip list and successfully fetched env trees;
-     use only one mirror writer per workspace.
+     Full tree-fetch failures only lower scheduling priority within this job (`$BC/mirror.basis-failed`);
+     they never make a row ineligible. The workflow does not restore/save this file or hold state across jobs.
+     Keep `$BC`/workspace across passes for the cursor, job-local scheduling/skip state and successfully fetched
+     env trees; start a new job with a fresh `$BC` and use only one mirror writer per workspace.
      Each enabled run emits one summary line, including runs with no holds:
      `accept-mirror: held_over_24h=<count> oldest_held_h=<hours>`. It covers distinct basis-held rows observed
      in that run, deduplicated across rounds and retries; a later successful basis check removes the hold.
@@ -202,16 +203,17 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   `--depth=500` too. The merger's turn reads main's last 200 first-parent commits and the push gap its last hour.
   Older accepted environments use a temporary bare commit-only graph under `$BC`, initialized before it is
   assigned and removed by EXIT/INT/TERM traps. The **base window is always considered first**:
-  `fetch --filter=tree:0 --shallow-since=<oldest pending acceptedAt minus one day> origin +$LIVE:refs/heads/main`.
+  `fetch --filter=tree:0 --shallow-since=<now minus one day> origin +$LIVE:refs/heads/main`.
   Every cutoff is clamped to at most `ACCEPT_MIRROR_HISTORY_DAYS` (default **7 days**, configurable 1–365) before
-  the current time. Acceptance dates older than the cap never enlarge the base fetch. No window is set for an
-  empty batch. Missing, invalid, pre-2000 or over a day in the future acceptance dates use the current time as the
-  base-window fallback, never epoch zero or the full cap. An env provably ancestral in the 500-deep workspace
-  needs no graph fetch.
+  the current time. Held rows of any age never enlarge the base fetch. Rows with malformed prerequisites take
+  no graph window or tree budget; no window is set for an empty batch or one containing only those rows.
+  Missing, invalid, pre-2000 or over a day in the future acceptance dates use the current time for scheduling.
+  An env provably ancestral in the 500-deep workspace needs no graph fetch.
 
   After the base fetch and **before any env tree fetch**, plan at most one combined widening, only for envs
   without proven ancestry in the workspace or base graph and with a known, in-cap commit timestamp.
-  Widen to one hour before the oldest such timestamp, clamped at the cap so the final hour remains usable.
+  Widen to one hour before the oldest such timestamp, clamped at the cap so the final hour remains usable,
+  using only the remaining reserved widening allowance and time before the deadline.
   Unknown/unfetchable envs never request widening by themselves; if an env fetch first reveals its timestamp,
   it can request widening on a later pass. Known out-of-cap envs never request widening either.
   Positive ancestry from **any** workspace, base-graph or widened-graph fetch wins over earlier absence,
@@ -239,14 +241,25 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   time does not enlarge the tree budget. The default combined budgets total **250 seconds** when widening is needed.
   The run deadline still caps every attempt, with 65 seconds reserved for the final site check and push.
   The shared graph fetch gets first use, up to 90 seconds; its setup/cleanup cannot consume the reserved env
-  allowance. After the single combined widening, envs missing trees are processed **oldest acceptance first**.
-  An env shared by multiple rows uses their oldest acceptance date; equal dates use commit-id order.
+  allowance. After the single combined widening, envs missing trees are processed in three tiers:
+
+  1. In-cap acceptances whose env has not failed a full tree-fetch attempt in this job.
+  2. In-cap acceptances whose env has already failed a full attempt in this job.
+  3. Out-of-cap acceptances, last regardless of previous failures.
+
+  Within each tier, process oldest acceptance first. An env shared by multiple valid rows uses their oldest
+  acceptance date; equal dates use commit-id order. The job-local `$BC/mirror.basis-failed` set carries failures
+  across passes, clears an env when its tree is successfully fetched or found locally, and is never a skip list
+  or a cross-job cache. A timeout (exit 124 or 137) counts as a full failure only when its cap is at least the
+  configured per-env allowance. A timeout truncated by remaining budget or deadline keeps its existing tier;
+  a non-timeout failure counts even on a shorter cap. Deferred envs keep their priority too.
   Each fetch gets `ACCEPT_MIRROR_ENV_S` (default **60 seconds**,
   configurable 1–3600), capped at the remaining budget. There is no per-env division or artificial 5-second floor.
   Once the budget is exhausted, no more network attempts start; deferred rows remain retryable holds.
-  Successfully fetched trees remain in the persistent workspace, allowing later passes to reach
-  the remaining envs. Local ancestry checks still run after network exhaustion (10-second timeout, bounded by the
-  deadline). Fetches use `timeout -k 5`; failed graph candidates are discarded, and a killed env fetch's workspace
+  Successfully fetched trees remain in the workspace across passes; full failures yield priority to healthy
+  in-cap envs on the next scan while remaining retryable themselves. Local ancestry checks still run after
+  network exhaustion (10-second timeout, bounded by the deadline). Fetches use `timeout -k 5`; failed graph
+  candidates are discarded, and a killed env fetch's workspace
   `shallow.lock` is recovered after the fetch exits and before the next `fetch_main`, including after a restart.
   The workspace must be exclusive to this serial mirror, with no concurrent Git writers.
 

@@ -716,7 +716,9 @@ fi
 exec "$REALGIT" "\$@"
 EOF
   chmod +x "$fx/bin/git"
+  before=$(date +%s)
   PATH="$fx/bin:$PATH" run
+  after=$(date +%s)
   rm -rf "${fx:?}/bin"
   [[ $RC == 0 && $(landed_files "$base" "$(omain)") == "proofs/aged1.lean proofs/aged2.lean " ]] || fail "aged ($env_here): ($RC) not mirrored: $(tail -6 "$fx/err")"
   [[ $(jq -sc 'map(.seqs) | add' "$MOCK_SITE/mirrored.log") == '[1,2]' ]] || fail "aged ($env_here): reports"
@@ -724,8 +726,8 @@ EOF
   expected=0; [[ $env_here != missing ]] || expected=1
   [[ $(grep -c -- '--depth=1 --filter=blob:none --no-write-fetch-head' "$fx/recovery") == "$expected" ]] || fail "aged ($env_here): env trees not reused/fetched once"
   [[ $(grep -c -- '--filter=tree:0 --shallow-since=' "$fx/recovery") == 1 ]] || fail "aged ($env_here): not one shared window fetch"
-  since=$(jq -sr '[.[] | .acceptedAt | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601] | min - 86400' "$fx/rows")
-  grep -q -- "--shallow-since=@$since origin +$base:refs/heads/main" "$fx/recovery" || fail "aged ($env_here): not oldest acceptedAt minus a day"
+  since=$(sed -nE 's/.*--shallow-since=@([0-9]+).*/\1/p' "$fx/recovery")
+  (( since >= before-86400 && since <= after-86400 )) || fail "aged ($env_here): not the one-day base window"
   [[ -s $fx/history-shallow ]] || fail "aged ($env_here): no real shallow boundary"
   [[ -s $fx/history-objects ]] && ! grep -qv '^commit$' "$fx/history-objects" || fail "aged ($env_here): ancestry repo fetched trees/blobs"
   [[ $(wc -l < "$fx/history-init") == 1 && ! -d $(cat "$fx/history-init") ]] || fail "aged ($env_here): graph lifecycle"
@@ -1108,13 +1110,10 @@ EOF
   [[ $RC == "$expected" && -s $fx/interrupted-init && ! -d $(cat "$fx/interrupted-init") ]] || fail "graph cleanup ($signal): exit $RC or leaked init"
 done
 
-# LIVE moving 2100+ commits: refetch the SAME window with a force refspec, once per LIVE, reuse env trees.
+# LIVE moving 2100+ commits: refetch the one-day window with a force refspec, once per LIVE, reuse env trees.
 SEED_OLD=1 setup; advance_main 2000; ENV0=$(omain)
 row 1 proofs/jump1.lean "one"; row 2 proofs/jump2.lean "same env"
 advance_main 1; ENV0=$(omain); row 3 proofs/jump3.lean "fresh env"
-# Keep the acceptance window identical across rounds even if fixture generation crosses a clock second.
-jq -sc '.[0].acceptedAt as $at | .[] | .acceptedAt = $at' "$fx/rows" > "$fx/rows.same"
-mv "$fx/rows.same" "$fx/rows"
 advance_main 600; base=$(omain); reclone; publish
 mkdir -p "$fx/bin"; rm -f "$fx/jump-pushes" "$fx/jump-recovery" "$fx/jump-init" "$fx/jump-tip" "$fx/jump-shallow"
 cat > "$fx/bin/git" <<EOF
@@ -1138,14 +1137,17 @@ fi
 exec "$REALGIT" "\$@"
 EOF
 chmod +x "$fx/bin/git"
+before=$(date +%s)
 PATH="$fx/bin:$PATH" ACCEPT_MIRROR_MAX=1 ACCEPT_MIRROR_ROUNDS=3 run
+after=$(date +%s)
 rm -rf "${fx:?}/bin"
 [[ $RC == 0 && $(jq -sc '[.[].seqs[]]' "$MOCK_SITE/mirrored.log") == '[1,2,3]' ]] || fail "large jump: not mirrored ($RC): $(tail -6 "$fx/err")"
 [[ ! -s $fx/bc/mirror.skip ]] && ! grep -q 'basis_\(changed\|unchecked\)' "$fx/err" || fail "large jump: row held"
 [[ $(wc -l < "$fx/jump-shallow") == 3 ]] || fail "large jump: not a shallow graph on every LIVE"
 [[ $(git -C "$fx/origin.git" rev-list --count "$base..$(cat "$fx/jump-tip")") == 2101 ]] || fail "large jump: main did not advance 2100+"
 [[ $(grep -c -- '--filter=tree:0 --shallow-since=' "$fx/jump-recovery") == 3 ]] || fail "large jump: not once per LIVE"
-[[ $(grep -- '--filter=tree:0' "$fx/jump-recovery" | sed -E 's/.*--shallow-since=([^ ]+).*/\1/' | sort -u | wc -l) == 1 ]] || fail "large jump: window changed"
+sed -nE 's/.*--shallow-since=@([0-9]+).*/\1/p' "$fx/jump-recovery" |
+  awk -v before="$before" -v after="$after" '$1 < before-86400 || $1 > after-86400 { exit 1 }' || fail "large jump: not one-day windows"
 [[ $(grep -cE -- '--shallow-since=[^ ]+ origin \+[0-9a-f]{40}:refs/heads/main$' "$fx/jump-recovery") == 3 ]] || fail "large jump: missing force refspec"
 [[ $(grep -c -- '--depth=1 --filter=blob:none' "$fx/jump-recovery") == 2 && $(wc -l < "$fx/jump-init") == 1 ]] || fail "large jump: trees refetched or graph recreated"
 [[ $(git -C "$fx/ws" rev-list --first-parent --count refs/batch/main) == 500 ]] || fail "large jump: workspace deepened"
@@ -1226,6 +1228,8 @@ for first in recent unsigned; do
   if [[ $first == recent ]]; then row 1 proofs/recent.lean "recent"
   else row 1 proofs/unsigned.lean "unsigned" '.env_commit = null | .snapshot_commit = "1111111111111111111111111111111111111111"'; fi
   ENV0=$oldenv; AGO=$(( 5 * 86400 )) row 2 proofs/older.lean "older"; publish
+  # The old commit is known, so the later round can widen after its one-day base fetch.
+  git -C "$fx/ws" fetch -q --depth=1 --filter=tree:0 origin "$oldenv" 2>/dev/null
   ACCEPT_MIRROR_MAX=1 ACCEPT_MIRROR_ROUNDS=2 run
   [[ $RC == 0 ]] && git --git-dir="$fx/origin.git" cat-file -e 'main:proofs/older.lean' 2>/dev/null || fail "later window ($first): older round not recovered"
 done
@@ -1465,8 +1469,8 @@ edge_probe() {
 }
 basis_probe edge_probe || fail "window edge: final hour held or wider graph replaced"
 
-# Truncated tree fetches remain holds across passes/jobs: two 60s failures leave only 30s for
-# a healthy 40s env. No failure, age or repetition may turn that partial attempt into a skip.
+# Two full 60s failures leave only 30s for a healthy 40s env. Only the full failures move
+# to tier 1: the healthy env gets a full attempt next pass in the SAME job, with all rows retained.
 GIT_COMMITTER_DATE="$(date -u -d '2 hours ago' +%Y-%m-%dT%H:%M:%SZ)" SEED_OLD=1 setup
 goodenv=$ENV0; advance_main 610; base=$(omain); reclone
 for i in 1 2; do
@@ -1474,17 +1478,18 @@ for i in 1 2; do
   AGO=$((50*3600-i)) row "$i" "proofs/dead$i.lean" "dead" ".env_commit = \"$deadenv\""
 done
 AGO=$((49*3600)) row 3 proofs/budget_good.lean "healthy"
-publish; mkdir -p "$fx/bin"
-date +%s > "$fx/job-clock"; : > "$fx/job-attempts"
 REALDATE=$(command -v date)
-cat > "$fx/bin/date" <<EOF_DATE
+budget_clock() {
+  mkdir -p "$fx/bin"
+  date +%s > "$fx/job-clock"; : > "$fx/job-attempts"
+  cat > "$fx/bin/date" <<EOF_DATE
 #!/usr/bin/env bash
 if [[ \$* == +%s ]]; then cat "$fx/job-clock"; else exec "$REALDATE" "\$@"; fi
 EOF_DATE
-cat > "$fx/bin/timeout" <<EOF_TIMEOUT
+  cat > "$fx/bin/timeout" <<EOF_TIMEOUT
 #!/usr/bin/env bash
 cost=0; bad=0
-if [[ " \$* " == *" fetch "*" --filter=tree:0 "* ]]; then cost=5
+if [[ " \$* " == *" fetch "*" --filter=tree:0 "* ]]; then cost=${BUDGET_GRAPH_COST:-5}
 elif [[ " \$* " == *" fetch "*" --depth=1 "* ]]; then
   echo "\$3 \${@: -1}" >> "$fx/job-attempts"
   if [[ \${@: -1} == "$goodenv" ]]; then cost=40; else cost=60; bad=1; fi
@@ -1497,23 +1502,74 @@ if (( cost )); then
 fi
 exec "$REALTIMEOUT" "\$@"
 EOF_TIMEOUT
-chmod +x "$fx/bin/date" "$fx/bin/timeout"
-for pass in $(seq 1 13); do
-  rm -rf "${fx:?}/bc"; mkdir -p "$fx/bc"
-  PATH="$fx/bin:$PATH" run
-  [[ $RC == 0 && ! -s $fx/bc/mirror.skip && ! -s $MOCK_SITE/mirrored.log ]] || fail "partial budget pass $pass: skipped/reported"
-  [[ $(tail -1 "$fx/job-attempts") == "30 $goodenv" ]] || fail "partial budget: healthy env not truncated to 30s"
-done
-# Once the failing rows leave the page, the same healthy receipt can recover.
-jq 'select(.seq == 3)' "$fx/rows" > "$fx/good-row"; mv "$fx/good-row" "$fx/rows"; publish
+  chmod +x "$fx/bin/date" "$fx/bin/timeout"
+}
+publish; budget_clock
+PATH="$fx/bin:$PATH" run
+[[ $RC == 0 && ! -s $fx/bc/mirror.skip && ! -s $MOCK_SITE/mirrored.log ]] || fail "partial budget: first pass skipped/reported"
+[[ $(tail -1 "$fx/job-attempts") == "30 $goodenv" ]] || fail "partial budget: healthy env not truncated to 30s"
+[[ $(sort "$fx/bc/mirror.basis-failed") == "$(printf '%040d\n' 1 2)" ]] || fail "partial budget: full failures not recorded, or truncated env demoted"
+: > "$fx/job-attempts"
 PATH="$fx/bin:$PATH" run
 [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/budget_good.lean ' && ! -s $fx/bc/mirror.skip ]] || fail "partial budget: healthy row not retried"
+[[ $(head -1 "$fx/job-attempts") == "60 $goodenv" && $(jq -c '.seqs' "$MOCK_SITE/mirrored.log") == '[3]' ]] || fail "partial budget: healthy env not first/reported alone"
+[[ $(jq -s 'length' "$fx/rows") == 3 ]] || fail "partial budget: blocking rows removed"
+for i in 1 2; do
+  grep -q "receipt $i (proofs/dead$i.lean): basis_unchecked" "$fx/err" || fail "partial budget: dead$i not held"
+done
+: > "$fx/job-attempts"; PATH="$fx/bin:$PATH" run
+[[ $RC == 0 && ! -s $fx/bc/mirror.skip && $(wc -l < "$fx/job-attempts") == 2 ]] || fail "partial budget: failed envs not retryable"
 rm -rf "$fx/bin"
+
+# An out-of-cap stalled env is tier 2, behind a recent healthy env even on the first pass.
+GIT_COMMITTER_DATE="$(date -u -d '2 hours ago' +%Y-%m-%dT%H:%M:%SZ)" SEED_OLD=1 setup
+goodenv=$ENV0; advance_main 610; base=$(omain); reclone
+deadenv=1111111111111111111111111111111111111111
+AGO=$((10*86400)) row 1 proofs/out_of_cap.lean "stalled" ".env_commit = \"$deadenv\""
+AGO=1800 row 2 proofs/recent_budget.lean "healthy"
+publish; BUDGET_GRAPH_COST=80 budget_clock
+PATH="$fx/bin:$PATH" run
+[[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/recent_budget.lean ' && ! -s $fx/bc/mirror.skip ]] || fail "cap tiers: recent env starved"
+[[ $(head -1 "$fx/job-attempts") == "60 $goodenv" && $(tail -1 "$fx/job-attempts") == "35 $deadenv" ]] || fail "cap tiers: out-of-cap env not last"
+grep -q 'receipt 1 (proofs/out_of_cap.lean): basis_unchecked' "$fx/err" || fail "cap tiers: old env not held"
+rm -rf "$fx/bin"
+
+# Budget- and deadline-truncated timeouts (including SIGKILL) never demote a healthy env.
+# A non-timeout error does, as does a full timeout; success clears the job-local marker.
+attempt_probe() {
+  local fetch_rc limit rc
+  timeout() { return "$fetch_rc"; }
+  for limit in budget deadline; do
+    for fetch_rc in 124 137 1; do
+      basis_clear_failure "$goodenv" || return 1
+      BASIS_LEFT=$BASIS_ENV_S; deadline=0
+      if [[ $limit == budget ]]; then BASIS_LEFT=30
+      else deadline=$(( $(date +%s)+65+30 )); fi
+      rc=0; basis_recover "$goodenv" || rc=$?
+      [[ $rc == 2 && $BASIS_CAP -le 30 ]] || return 1
+      if (( fetch_rc == 1 )); then
+        [[ ${BASIS_FAILED[$goodenv]:-} == 1 ]] && grep -qx "$goodenv" "$BC/mirror.basis-failed" || return 1
+      else
+        [[ -z ${BASIS_FAILED[$goodenv]:-} ]] && ! grep -qx "$goodenv" "$BC/mirror.basis-failed" 2>/dev/null || return 1
+      fi
+    done
+  done
+  basis_clear_failure "$goodenv" || return 1
+  deadline=0; BASIS_LEFT=$BASIS_ENV_S; fetch_rc=124
+  basis_recover "$goodenv" && return 1
+  [[ ${BASIS_FAILED[$goodenv]:-} == 1 ]] || return 1
+  unset -f timeout
+  BASIS_LEFT=$BASIS_ENV_S
+  basis_recover "$goodenv" || return 1
+  [[ -z ${BASIS_FAILED[$goodenv]:-} ]] && ! grep -qx "$goodenv" "$BC/mirror.basis-failed"
+}
+reclone
+basis_probe attempt_probe || fail "attempt tiers: truncated/full failure classification or success clearing"
 
 # Unknown envs cannot enlarge a useful three-day widening to the full cap. A base-graph
 # positive near the cutoff must not request widening at all, even with a known timestamp.
 for window_case in missing_with_known base_found; do
-  age=$((3*86400)); [[ $window_case != base_found ]] || age=86400
+  age=$((3*86400)); [[ $window_case != base_found ]] || age=$((86400-300))
   GIT_COMMITTER_DATE="$(date -u -d "@$(( $(date +%s)-age ))" +%Y-%m-%dT%H:%M:%SZ)" SEED_OLD=1 setup
   goodenv=$ENV0; advance_main 610; base=$(omain); reclone
   [[ $window_case != missing_with_known ]] || git -C "$fx/ws" fetch -q --depth=1 --filter=tree:0 origin "$goodenv" 2>/dev/null
@@ -1538,6 +1594,57 @@ EOF_GIT
   [[ $(wc -l < "$fx/known-windows") == "$count" ]] || fail "known window ($window_case): unnecessary/missing widening"
   rm -rf "$fx/bin"
 done
+
+# A held four-day row cannot enlarge the base fetch. A timed-out wide candidate must leave
+# the recent aged env provable through that base; missing and malformed envs cannot widen at all.
+for old_case in known missing invalid; do
+  GIT_COMMITTER_DATE="$(date -u -d '4 days ago' +%Y-%m-%dT%H:%M:%SZ)" SEED_OLD=1 setup
+  oldenv=$ENV0
+  GIT_COMMITTER_DATE="$(date -u -d '2 hours ago' +%Y-%m-%dT%H:%M:%SZ)" onmain "recent env" "unwatched=recent"
+  goodenv=$(omain); advance_main 610; base=$(omain); reclone
+  if [[ $old_case == missing ]]; then oldenv=4444444444444444444444444444444444444444
+  else git -C "$fx/ws" fetch -q --depth=1 --filter=tree:0 origin "$oldenv" 2>/dev/null; fi
+  prereqs='[]'; [[ $old_case != invalid ]] || prereqs='null'
+  AGO=$((4*86400)) row 1 proofs/held_old.lean "old" ".env_commit = \"$oldenv\" | .prereqs = $prereqs"
+  AGO=1800 row 2 proofs/base_good.lean "good" ".env_commit = \"$goodenv\""
+  publish; mkdir -p "$fx/bin"; : > "$fx/held-windows"; : > "$fx/held-trees"
+  cat > "$fx/bin/git" <<EOF_GIT
+#!/usr/bin/env bash
+if [[ " \$* " == *" fetch "*" --filter=tree:0 "* ]]; then
+  for arg in "\$@"; do
+    if [[ \$arg == --shallow-since=@* ]]; then
+      since=\${arg#--shallow-since=@}; echo "\$since" >> "$fx/held-windows"
+      if (( \$(date +%s)-since >= 4*86400 )); then touch "\$2/shallow.lock"; exit 124; fi
+    fi
+  done
+elif [[ " \$* " == *" fetch "*" --depth=1 "* ]]; then echo "\${@: -1}" >> "$fx/held-trees"; fi
+exec "$REALGIT" "\$@"
+EOF_GIT
+  chmod +x "$fx/bin/git"
+  before=$(date +%s); PATH="$fx/bin:$PATH" run; after=$(date +%s)
+  [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/base_good.lean ' && ! -s $fx/bc/mirror.skip ]] || fail "held old ($old_case): base graph lost"
+  [[ $(jq -c '.seqs' "$MOCK_SITE/mirrored.log") == '[2]' ]] || fail "held old ($old_case): wrong report"
+  grep -q 'receipt 1 (proofs/held_old.lean): basis_unchecked' "$fx/err" || fail "held old ($old_case): not retryable"
+  since=$(head -1 "$fx/held-windows")
+  (( since >= before-86400 && since <= after-86400 )) || fail "held old ($old_case): base was not one day"
+  count=1; [[ $old_case != known ]] || count=2
+  [[ $(wc -l < "$fx/held-windows") == "$count" ]] || fail "held old ($old_case): wrong widening count"
+  if [[ $old_case == known ]]; then
+    (( before-$(tail -1 "$fx/held-windows") >= 4*86400 )) || fail "held old: wide timeout not exercised"
+  elif [[ $old_case == invalid ]]; then
+    [[ $(cat "$fx/held-trees") == "$goodenv" ]] || fail "held old: malformed row spent tree budget"
+  fi
+  rm -rf "$fx/bin"
+done
+
+invalid_window_probe() {
+  LIVE=$base; SEQ=(1); PATHS=(proofs/invalid_only.lean); SENV=("$oldenv")
+  ACC=("$(( $(date +%s)-4*86400 ))"); BLOB=(unused); PREREQS=('!invalid')
+  basis_on_live > "$fx/invalid-only-out" || return 1
+  [[ ${HELD[*]} == 0 && -z $BASIS_SINCE && -z $BASIS_REPO && $BASIS_LEFT == "$BASIS_NETWORK_S" &&
+      $BASIS_WIDEN_LEFT == "$((BASIS_WIDEN_S+5))" && ! -s $BC/mirror.skip ]]
+}
+basis_probe invalid_window_probe || fail "invalid-only batch: initialized a window or consumed budget"
 
 # Summary deduplicates rows across rounds/retries and excludes unknown dates from age metrics.
 summary_probe() {
