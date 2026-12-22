@@ -190,7 +190,9 @@ def finalize_landed(landed, index_sha, *, repo=".", main_ref="refs/remotes/origi
             matched += 1
             answer = send(request)
             if (not isinstance(answer, dict) or answer.get("ok") is not True
-                    or type(answer.get("updated")) is not int or answer["updated"] not in (0, 1)):
+                    or type(answer.get("updated")) is not int or answer["updated"] not in (0, 1)
+                    or answer.get("finalized") != [seq]
+                    or type(answer["finalized"][0]) is not int):
                 raise Refused("site did not confirm finalization")
             updated += answer["updated"]
             results.append({"seq": seq, "status": "final", "updated": answer["updated"]})

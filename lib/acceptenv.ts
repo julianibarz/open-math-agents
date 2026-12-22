@@ -25,18 +25,20 @@ import type { D1Like } from "@/lib/submitstore";
  * receipt received at or after the last seed's coverage start (from_at, set) and the site's main usable (30 min).
  */
 export function acceptCreditLive(): boolean {
-  return acceptCreditOn((env as unknown as { OMA_ACCEPT_CREDIT?: unknown }).OMA_ACCEPT_CREDIT);
+  const e = env as unknown as { OMA_ACCEPT_CREDIT?: unknown; OMA_MIRROR_FINAL_CREDIT?: unknown };
+  return acceptCreditOn(e.OMA_ACCEPT_CREDIT) &&
+    (!acceptCreditOn(e.OMA_MIRROR_FINAL_CREDIT) || mirrorFinalCreditOn());
 }
 let mirrorRefusalLogged = false;
 /** Deployment assertion: F sets MAIN_WRITER only after fencing every other main writer.
  * A Worker cannot inspect repository write permissions. Missing/ambiguous configuration
- * refuses C, preserving legacy credit. Check at startup and again on each use. */
+ * refuses C and live acceptance credit, preserving legacy landing credit. Check at startup and again on each use. */
 export function mirrorFinalCreditOn(): boolean {
   const e = env as unknown as { OMA_MIRROR_FINAL_CREDIT?: unknown; OMA_PUBLISHER_MIRROR?: unknown; OMA_MAIN_WRITER?: unknown };
   if (!acceptCreditOn(e.OMA_MIRROR_FINAL_CREDIT)) return false;
   if (acceptCreditOn(e.OMA_PUBLISHER_MIRROR) && String(e.OMA_MAIN_WRITER ?? "").trim() === "sole-publisher") return true;
   if (!mirrorRefusalLogged) {
-    console.error("OMA_MIRROR_FINAL_CREDIT refused: requires OMA_PUBLISHER_MIRROR=1 and OMA_MAIN_WRITER=sole-publisher; legacy credit unchanged");
+    console.error("OMA_MIRROR_FINAL_CREDIT refused: requires OMA_PUBLISHER_MIRROR=1 and OMA_MAIN_WRITER=sole-publisher; live acceptance credit disabled");
     mirrorRefusalLogged = true;
   }
   return false;
@@ -71,10 +73,10 @@ export function acceptMirrorEnv(): Omit<AcceptEnv, "verify"> | null {
   const holds = acceptHoldsEnv(), mirrorFinal = mirrorFinalCreditOn();
   return mirrorFinal ? (holds ? { ...holds, mirrorFinal, maxAgeMs: maxAgeMs() } : null) : acceptShadowEnv();
 }
-/** On while OMA_ACCEPT_SHADOW or OMA_ACCEPT_CREDIT is "1" and the D1 binding exists; else null (the action: 404). */
+/** On with explicit shadow or permitted live acceptance credit and a D1 binding; else null (the action: 404). */
 export function acceptShadowEnv(): AcceptEnv | null {
   const e = env as unknown as { OMA_ACCEPT_SHADOW?: unknown; OMA_ACCEPT_CREDIT?: unknown; OMA_HZ1_RECEIPT_KEYS?: unknown; OMA_HZ1_RECEIPT_TEST?: unknown; SUBMISSIONS?: D1Like };
-  const credit = acceptCreditOn(e.OMA_ACCEPT_CREDIT);
+  const credit = acceptCreditLive();
   if (!(acceptShadowOn(e.OMA_ACCEPT_SHADOW) || credit) || !e.SUBMISSIONS) return null;
   const allowTest = String(e.OMA_HZ1_RECEIPT_TEST ?? "").trim() === "1";
   const src = `${allowTest ? 1 : 0}|${typeof e.OMA_HZ1_RECEIPT_KEYS === "string" ? e.OMA_HZ1_RECEIPT_KEYS : ""}`;

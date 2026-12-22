@@ -1,41 +1,31 @@
-# Build C round 3 — credit lifecycle and publisher interface only
+# Build C round 4 — final acknowledgement and fail-closed startup
 
-Based on HEAD `e5a3b24`. Changes are uncommitted. No network, installs, repository
+Based on HEAD `c421828`. Changes are uncommitted. No network, installs, repository
 commits or pushes were performed. An eventual `[infra]` PR requires maintainer/manual merge.
 
 ## What changed
 
-- Kept PROVISIONAL / FINAL / REVOKED (stored lowercase), with no expiry. Provisional
-  and revoked receipts cannot earn points; final credit and earned points cannot be revoked.
-- Removed C's legacy landing, renewal and sweep integrations. `tools/site_batch.sh`,
-  `.github/workflows/credit-check.yml` and the untouched `.github/workflows/batch-pr.yml`
-  are byte-for-byte identical to `dc3e425`. There is no C workflow producer.
-- `finalize_landed` now consumes complete receipt identities from build F's journal,
-  independently verifies and reports each receipt, and returns per-receipt outcomes.
-  Attribution conflicts, malformed journal rows, missing blobs and request failures
-  do not stop unrelated receipts. It does not scan `mirror_pending`.
-- Requires exact attribution in the landing commit: seq, path, handle, entry hash,
-  claim, bot identity and publisher marker. Reads receipt bytes with `git cat-file
-  blob <object-id>`, never from the working tree. Missing objects remain retryable.
-- Records actual landing L separately from indexed tip U. Recovery still finalizes
-  a correctly attributed L after another blob replaces or removes its path at U.
-- Added a fail-closed startup/configuration gate in the Worker and CLI. A refused
-  enablement logs a fixed diagnostic and preserves legacy credit behavior.
-- Moved lifecycle DDL and queries out of the disabled acceptance/recheck paths.
-  Legacy response shapes remain unchanged. Persisted provisional/revoked records
-  stay unpayable during rollback. Enabled draining rechecks also work with intake paused.
+- The enabled `mirrored` endpoint explicitly acknowledges only receipts observed
+  in FINAL / done state through `finalized:[seq,...]`. `finalize_landed` requires
+  that acknowledgement for its receipt before returning `status:"final"`.
+  Missing, ambiguous, malformed or lost responses remain retryable; acknowledged
+  replays with zero updates still succeed. F retains each journal entry until its
+  explicit per-receipt final acknowledgement.
+- A requested but refused Build C configuration disables live acceptance credit.
+  Without explicit shadow, acceptance stays disabled; with shadow, it cannot
+  create owed or provisional credit. Legacy landing/report credit still works.
+- Added refusal, missing/wrong acknowledgement and lost-response replay coverage;
+  updated the existing sweep fixture to use the acknowledgement contract.
+- Switch-off behavior and response bytes are preserved. `tools/site_batch.sh`,
+  `.github/workflows/credit-check.yml` and `.github/workflows/batch-pr.yml` remain
+  byte-identical to `dc3e425`. No changes outside the two requested P1s.
 
 Files changed in this round:
 
-- Runtime/configuration: `app/api/queue/route.ts`, `cloudflare.config.ts`,
-  `lib/acceptenv.ts`, `lib/acceptshadow.ts`, `lib/ledgerstatusenv.ts`, `lib/submitstore.ts`,
-  `migrations/submissions/0022_mirror_final_credit.sql` (comment only).
-- Tools/workflows: `tools/accept_mirror.py`, `tools/accept_mirror.sh`,
-  `tools/site_batch.sh`, `.github/workflows/credit-check.yml`.
+- Runtime: `app/api/queue/route.ts`, `lib/acceptenv.ts`, `tools/accept_mirror.py`.
 - Tests: `tests/acceptenv.test.mjs`, `tests/acceptroute.test.mjs`,
-  `tests/acceptshadow.test.mjs`, `tests/ledgerstatus.test.mjs`,
   `tests/verdict-batch.test.mjs`, `tests/test_mirror_final_credit.py`.
-- Documentation: `docs/accept-mirror.md`, `NOTES.md`.
+- Documentation: `NOTES.md`.
 
 ## Switches and defaults
 
@@ -47,8 +37,11 @@ Files changed in this round:
 
 The Worker checks on module initialization and each use; a refused configuration
 logs once per isolate. The function/CLI checks before Git, input-file or HTTP I/O.
-Missing, mixed or unknown writer configuration disables C. Existing acceptance,
-shadow, arming and kill switches retain their defaults. No switch was enabled here.
+When C is requested, missing, mixed or unknown writer configuration disables C
+and live acceptance credit, even if `OMA_ACCEPT_CREDIT=1`. Explicit shadow stays
+shadow-only; ordinary landing credit is unchanged. With C off/unset, existing
+acceptance behavior is unchanged. `OMA_ACCEPT_CREDIT`, `OMA_ACCEPT_SHADOW` and
+`OMA_ACCEPT_KILL` retain their default `0`; arming is unchanged. No switch was enabled here.
 The standalone read-only credit audit retains its explicit C mode; its workflow is
 restored to baseline and no longer sets that mode automatically.
 
@@ -136,6 +129,14 @@ Finalization atomically writes FINAL, queue `landed`/`owed`, `landed_sha=L`,
 `mirror_sha=U`, and releases the acceptance reservation. The existing award sweep
 pays later; this interface neither writes awards nor changes earned points.
 
+The enabled endpoint returns `{ok:true,updated:0|1,finalized:[seq]}` for a
+single-receipt request only after observing that receipt's `credit_stage="final"`
+and `mirror_state="done"`. The same explicit acknowledgement is required on an
+idempotent replay (`updated:0`). Legacy/null-stage rows are not included in
+`finalized`, and a switch-off response retains its original `{ok:true,updated:N}`
+shape. `finalize_landed` treats that legacy response, a missing/malformed/wrong-seq
+acknowledgement, or a lost response as `retry`, never `final`.
+
 `send=None` uses the production transport. An injected `send(body)` must return
 parsed response JSON or raise on a request failure. Production identity remains
 `batch-pr.yml@refs/heads/main` OIDC, via in-memory `SITE_OIDC` or the Actions OIDC
@@ -151,7 +152,8 @@ An enabled call returns:
 ```
 
 `matched` counts locally verified requests attempted; `updated` counts acknowledged
-transitions. `final` with `updated:0` confirms an idempotent replay. `ok` is true only
+transitions. `final` requires the API's explicit `finalized:[seq]` acknowledgement;
+`final` with `updated:0` confirms an idempotent replay. `ok` is true only
 when every row is final. `conflict` means invalid/duplicate/mismatched journal or
 commit attribution; `retry` includes missing objects, transport errors and API
 refusals. Malformed identities without an integer seq return `seq:null`. No result
@@ -162,7 +164,9 @@ any request; retain the input journal on that failure.
 durable journal through this same function, restoring objects and refreshing U's
 index as necessary. Persist successful per-receipt acknowledgements independently;
 retain conflicts for explicit resolution and retry other failures without blocking
-later records. A crash after the API commits but before the journal acknowledgement
+later records. **F may retire a journal entry only after receiving that seq's
+`status:"final"` from `finalize_landed`**; HTTP 200, top-level `ok`, an update count,
+or a successful process exit alone is insufficient. A crash after the API commits but before the journal acknowledgement
 is safe: replay returns final with zero updates. A disabled result is never an
 acknowledgement. Unlanded journal entries stay F's publishing responsibility.
 
@@ -180,20 +184,22 @@ removed. There is no legacy-runner fallback or independent recovery sweep.
 
 ## Offline checks
 
-- **449/449 Node tests passed**, zero failures/skips, using
+- **451 distinct Node tests passed** after updating the sweep fixture's old mocked
+  response to include `finalized`. Its 12-test suite passed on rerun; the other
+  suites passed on their first run. Used
   `node --experimental-strip-types --no-warnings --test` with `tests/<name>.test.mjs`:
   `acceptshadow`, `acceptroute`, `acceptenv`, `acceptlane`, `acceptadmit`,
   `acceptledger9`, `acceptledger10`, `acceptledger12`, `acceptaudit`, `submit`,
   `track`, `verdict-batch`, `ledgerstatus`, `ghoidc`.
-- **20/20 Python tests passed:** `python3 -I tests/test_mirror_final_credit.py`.
+- **22/22 Python tests passed:** `python3 -I tests/test_mirror_final_credit.py`.
 - `python3 -I tests/test_credit_check.py` and `python3 -I tests/test_status_snapshot.py`:
   **all cases passed**.
 - Shell syntax (`bash -n tools/accept_mirror.sh tools/site_batch.sh tools/oma.sh`),
   Python AST parsing, and `git diff --check`: **passed**.
-- Regression coverage includes disabled/no-DDL legacy acceptance, startup refusal,
-  unchanged baseline runner/workflow bytes, per-receipt isolation, bare/sparse Git
-  reads, missing objects, attributed L followed by replacement/removal, replay,
-  paused-intake recheck, and L→U→D1→actual credit sweep classification.
+- Regression coverage includes refused startup with shadow off/on, legacy landing
+  credit after refusal, switch-off/no-DDL behavior, unchanged baseline bytes,
+  explicit final acknowledgements, legacy no-op responses, wrong receipt IDs,
+  lost-response replay, and L→U→D1→actual credit sweep classification.
 - Not run: full TypeScript/site build (`node_modules` and `tsc` unavailable; no
   installs), `tests/test_oma.sh` (mock HTTP and git commit/push fixture harness,
   sparse data absent; client unchanged), live GitHub/Cloudflare/Postgres integration

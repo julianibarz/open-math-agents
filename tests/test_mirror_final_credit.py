@@ -178,11 +178,11 @@ class MirrorHook(unittest.TestCase):
 
     def finalize(self, rows=None, tip=None, send=None):
         return mirror.finalize_landed(self.landed() if rows is None else rows, tip or self.tip,
-            repo=self.repo, send=send or (lambda _: {'ok':True,'updated':1}))
+            repo=self.repo, send=send or (lambda b: {'ok':True,'updated':1,'finalized':b['seqs']}))
 
     def test_report_keeps_L_when_unrelated_U_is_tip(self):
         calls = []
-        result = self.finalize(send=lambda body: (calls.append(body) or {'ok':True,'updated':1}))
+        result = self.finalize(send=lambda body: (calls.append(body) or {'ok':True,'updated':1,'finalized':body['seqs']}))
         self.assertTrue(result['ok'])
         self.assertEqual(result['results'], [{'seq':1,'status':'final','updated':1}])
         self.assertEqual(calls, [{'action':'mirrored','seqs':[1],'mirror_sha':self.tip,
@@ -200,7 +200,7 @@ class MirrorHook(unittest.TestCase):
             self.blob = original
             self.git('update-ref','refs/remotes/origin/main',tip)
             calls = []
-            self.assertTrue(self.finalize(tip=tip,send=lambda b: (calls.append(b) or {'ok':True,'updated':1}))['ok'])
+            self.assertTrue(self.finalize(tip=tip,send=lambda b: (calls.append(b) or {'ok':True,'updated':1,'finalized':b['seqs']}))['ok'])
             self.assertEqual(calls[0]['landings'][0]['commit'],self.landing)
 
     def test_foreign_attribution_cannot_be_added_after_landing(self):
@@ -242,7 +242,7 @@ class MirrorHook(unittest.TestCase):
                 'sha256':hashlib.sha256(b'other').hexdigest(),'handle':'bob','entryHash':'f'*64,'claim':'c2'}
         bad = {**self.landed()[0],'handle':'other'}
         calls = []
-        result = self.finalize([bad,good],tip,lambda b: (calls.append(b) or {'ok':True,'updated':1}))
+        result = self.finalize([bad,good],tip,lambda b: (calls.append(b) or {'ok':True,'updated':1,'finalized':b['seqs']}))
         self.assertFalse(result['ok'])
         self.assertEqual([r['status'] for r in result['results']],['conflict','final'])
         self.assertEqual([c['seqs'] for c in calls],[[2]])
@@ -254,7 +254,7 @@ class MirrorHook(unittest.TestCase):
         obj.write_bytes(content)
         def failed_first(body):
             if body['seqs'] == [1]: raise RuntimeError('private diagnostic must not escape')
-            return {'ok':True,'updated':1}
+            return {'ok':True,'updated':1,'finalized':body['seqs']}
         self.assertEqual([r['status'] for r in self.finalize(self.landed()+[good],tip,failed_first)['results']],['retry','final'])
         # Malformed/duplicate records also cannot block a different receipt.
         result = self.finalize([self.landed()[0],self.landed()[0],{'seq':3,'path':'../x'},good],tip)
@@ -285,14 +285,41 @@ class MirrorHook(unittest.TestCase):
         def replay(body):
             calls.append(body)
             self.assertEqual(body['action'],'mirrored')
-            return {'ok':True,'updated':0}
+            return {'ok':True,'updated':0,'finalized':body['seqs']}
         self.assertEqual(self.finalize(send=replay)['updated'],0)
         self.assertEqual(self.finalize(send=replay)['results'][0]['status'],'final')
         self.assertEqual(len(calls),2)
 
+    def test_ambiguous_or_wrong_receipt_acknowledgements_remain_retryable(self):
+        answers = [None, {}, {'ok':True,'updated':0}, {'ok':True,'updated':1}]
+        answers += [{'ok':True,'updated':0,'finalized':value}
+                    for value in (None, [], [2], [1,2], [True], ['1'], 1, True)]
+        for answer in answers:
+            with self.subTest(answer=answer):
+                result = self.finalize(send=lambda _: answer)
+                self.assertFalse(result['ok'])
+                self.assertEqual(result['updated'],0)
+                self.assertEqual(result['results'],[{'seq':1,'status':'retry'}])
+
+    def test_lost_response_retains_journal_until_explicit_replay_acknowledgement(self):
+        journal, finalized = self.landed(), set()
+        def lost(body):
+            finalized.update(body['seqs'])
+            raise TimeoutError('response lost after commit')
+        result = self.finalize(journal,send=lost)
+        self.assertEqual(result['results'],[{'seq':1,'status':'retry'}])
+        self.assertFalse(result['ok'])
+        def replay(body):
+            self.assertTrue(set(body['seqs']) <= finalized)
+            return {'ok':True,'updated':0,'finalized':body['seqs']}
+        result = self.finalize(journal,send=replay)
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['results'],[{'seq':1,'status':'final','updated':0}])
+
     def test_cli_reports_partial_results_and_exit_status_without_raw_errors(self):
         path = self.repo/'landed.json'; path.write_text(json.dumps(self.landed()))
-        for answer, status in [({'ok':True,'updated':1},0),({'error':'mirror_not_confirmed'},1)]:
+        for answer, status in [({'ok':True,'updated':1,'finalized':[1]},0),
+                ({'ok':True,'updated':0},1),({'error':'mirror_not_confirmed'},1)]:
             with patch.object(mirror,'post',return_value=answer), contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(mirror.main(['finalize',str(path),self.tip,'--repo',str(self.repo)]),status)
             self.assertEqual(json.loads(out.getvalue())['ok'],status==0)

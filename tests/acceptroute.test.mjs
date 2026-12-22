@@ -26,6 +26,8 @@ function d1(db) {
   };
 }
 const STUBS = {
+  "server-only": "export {};",
+  "cloudflare:workers": "export const env = new Proxy({}, { get: (_, k) => globalThis.__env?.[k] });",
   "next/server": "export const NextResponse = {json: (b, opts) => new Response(JSON.stringify(b), opts)};",
   "@/lib/desk": `export const json = (b, status = 200) => new Response(JSON.stringify(b), { status }); export const guarded = (f) => f;`,
   // (as lib/ghoidc.ts: a token's workflow taken only when the caller's allowed list names it; default the three
@@ -362,8 +364,8 @@ test('Build C route: forged mirror reports fail; attributed indexed bytes finali
   assert.equal((await post({...report,landings:[{...routeLanding,attribution:undefined}]}))[0],400);
   assert.equal((await post({...report,landings:[{...routeLanding,attribution:{...routeLanding.attribution,handle:'bob'}}]}))[0],409);
   assert.equal(db.prepare('SELECT credit FROM sub_queue WHERE seq=5').get().credit,'provisional');
-  assert.deepEqual(await post(report),[200,{ok:true,updated:1}]);
-  assert.deepEqual(await post(report),[200,{ok:true,updated:0}]);
+  assert.deepEqual(await post(report),[200,{ok:true,updated:1,finalized:[5]}]);
+  assert.deepEqual(await post(report),[200,{ok:true,updated:0,finalized:[5]}]);
   assert.deepEqual({...db.prepare('SELECT state,credit FROM sub_queue WHERE seq=5').get()},{state:'landed',credit:'owed'});
   assert.equal(db.prepare('SELECT landed_sha FROM sub_queue WHERE seq=5').get().landed_sha,'a'.repeat(40));
   assert.deepEqual(await post({action:'mirror_revoke',seqs:[5],reason:'mirror_abandoned'}),[200,{ok:true,revoked:0}]);
@@ -386,7 +388,45 @@ test('Build C route: paused intake/shadow drains existing receipts, still honors
   assert.deepEqual(await post({action:'mirror_pending'}),[409,{error:'accept_killed'}]);
   globalThis.__hold.kill = false;
   assert.equal((await post({action:'mirror_pending'}))[1].files.length,1);
-  assert.deepEqual(await post(report),[200,{ok:true,updated:1}]);
+  assert.deepEqual(await post(report),[200,{ok:true,updated:1,finalized:[5]}]);
+});
+
+test('Build C route: rollback no-op and legacy done rows never acknowledge a final journal state', async () => {
+  const {db,post} = await buildC();
+  const report = {action:'mirrored',seqs:[5],mirror_sha:'f'.repeat(40),landings:[routeLanding]};
+  globalThis.__acc.mirrorFinal = false;
+  assert.deepEqual(await post(report),[200,{ok:true,updated:0}]);
+  assert.equal(db.prepare('SELECT credit_stage FROM sub_accept WHERE seq=5').get().credit_stage,'provisional');
+  db.exec("UPDATE sub_accept SET credit_stage=NULL,mirror_state='done'; UPDATE sub_queue SET credit='owed'");
+  globalThis.__acc.mirrorFinal = true;
+  assert.deepEqual(await post(report),[200,{ok:true,updated:0,finalized:[]}]);
+});
+
+test('Build C refused settings leave acceptance disabled or shadow-only and preserve legacy landing credit', async () => {
+  const {acceptShadowEnv} = await import('../lib/acceptenv.ts');
+  const {POST} = await import('../app/api/queue/route.ts');
+  const post = async body => {
+    const r = await POST(new Request('https://x.y/api/queue',{method:'POST',body:JSON.stringify({oidc:'good',...body})}));
+    return [r.status,await r.json()];
+  };
+  for (const shadow of ['0','1']) {
+    const {db,dbx} = await setup();
+    db.prepare("INSERT INTO sub_meta VALUES('accept_credit_on',?)").run(ISO(-ACCEPT_CREDIT_ARM_MS-1000));
+    globalThis.__env = {SUBMISSIONS:dbx,OMA_ACCEPT_CREDIT:'1',OMA_ACCEPT_SHADOW:shadow,
+      OMA_MIRROR_FINAL_CREDIT:'1',OMA_PUBLISHER_MIRROR:'1',OMA_MAIN_WRITER:'sole_publisher'};
+    globalThis.__acc = acceptShadowEnv();
+    globalThis.__store.acceptCreditStmts = () => assert.fail('refused startup must never take the live acceptance path');
+    const before = {...db.prepare('SELECT * FROM sub_queue WHERE seq=5').get()};
+    const [status,body] = await post(accept);
+    if (shadow === '0') assert.deepEqual([status,body],[404,{error:'accept_shadow_disabled'}]);
+    else assert.deepEqual([status,body.ok,body.shadow],[200,true,true]);
+    assert.deepEqual({...db.prepare('SELECT * FROM sub_queue WHERE seq=5').get()},before);
+    assert.equal(db.prepare("SELECT count(*) n FROM pragma_table_info('sub_accept') WHERE name='credit_stage'").get().n,0);
+    assert.deepEqual(await post({action:'owed'}),[200,{ok:true,files:[]}]);
+    assert.equal((await post({action:'report',claim:accept.claim,results:[{seq:5,outcome:'landed',sha:'a'.repeat(40)}]}))[0],200);
+    assert.deepEqual({...db.prepare('SELECT state,credit FROM sub_queue WHERE seq=5').get()},{state:'landed',credit:'owed'});
+  }
+  delete globalThis.__env;
 });
 
 test('Build C public receipt includes its credit state only with the switch on', async () => {

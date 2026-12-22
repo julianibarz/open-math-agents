@@ -247,7 +247,7 @@ test('Build C: L then unrelated U finalizes at L, and the real sweep awards a so
     const code = `import importlib.util,json,sys
 spec=importlib.util.spec_from_file_location('mirror',sys.argv[1]);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 rows=json.load(open(sys.argv[2])); calls=[]
-result=m.finalize_landed(rows,sys.argv[3],repo=sys.argv[4],send=lambda b:(calls.append(b) or {'ok':True,'updated':1}))
+result=m.finalize_landed(rows,sys.argv[3],repo=sys.argv[4],send=lambda b:(calls.append(b) or {'ok':True,'updated':1,'finalized':b['seqs']}))
 assert result['ok'],result
 print(json.dumps(calls[0]))`;
     const report=JSON.parse(execFileSync('python3',['-I','-c',code,root+'/tools/accept_mirror.py',dir+'/landed.json',U,dir],

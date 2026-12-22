@@ -374,6 +374,7 @@ async function post(req: Request) {
         return json({ error: "bad_request", hint: "landings: one {seq, path, blob, commit, attribution:{handle, entryHash, claim}} per receipt" }, 400);
       }
       const updated = await store.mirrored(seqs, b.mirror_sha, now, landings, sh.maxAgeMs);
+      let finalized: number[] = [];
       if (sh.mirrorFinal) {
         const reports = (await sh.db.prepare(`SELECT seq, credit_stage, mirror_state FROM sub_accept
           WHERE seq IN (SELECT value FROM json_each(?))`)
@@ -384,11 +385,14 @@ async function post(req: Request) {
           return row?.credit_stage === "provisional" || row?.credit_stage === "revoked" || row?.mirror_state !== "done";
         });
         if (unsettled.length) return json({ error: "mirror_not_confirmed", updated, seqs: unsettled }, 409);
+        // Explicit final-state acknowledgement, including idempotent replays.
+        // Legacy rows with a null stage are not Build C journal acknowledgements.
+        finalized = seqs.filter(seq => bySeq.get(seq)?.credit_stage === "final");
       }
       const lag = b.lagSeconds && typeof b.lagSeconds === "object" ? b.lagSeconds as Record<string, unknown> : null;
       console.log({ event: "accept_mirrored", files: seqs.length, updated, sha: b.mirror_sha, already: b.already === true,
         lag: lag ? { min: Number(lag.min), median: Number(lag.median), max: Number(lag.max), n: Number(lag.n) } : null });
-      return json({ ok: true, updated });
+      return json({ ok: true, updated, ...(sh.mirrorFinal ? { finalized } : {}) });
     }
     case "mirror_revoke": {
       const a = await acceptEnv(), sh = a?.acceptShadowEnv();
