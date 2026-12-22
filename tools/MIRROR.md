@@ -13,12 +13,12 @@ refusals and landing checks are unchanged.
 `mirror_snapshot.sh --base` builds a full main bundle rarely, outside the hz1
 timer. Supply `OMA_MIRROR_BASE_REPO` pointing to a dedicated local clone and a
 separate `OMA_MIRROR_STATE` directory. The manual/weekly `mirror-base.yml` job
-restores its own `oma-ws-v1-*` clone, runs `ws_cache_fetch.sh`, and creates a new
-job-local clone on a cache miss. It uses `GITHUB_TOKEN` with `contents: read`.
-A blobless cached clone is hydrated with one unfiltered refetch before packing;
+initializes an empty job-local repository at `/mnt/oma/ws`. The producer performs
+one full fetch through its 60-minute jittered retry loop, using `GITHUB_TOKEN`
+with `contents: read` and temporary private authentication.
+An explicitly supplied blobless clone is still hydrated with one unfiltered refetch;
 full bundle verification and fsck run in the base job, never in the hz1 timer.
-Base staging uses `/mnt/oma/mirror-base-state`. A cache miss clones without a
-blob filter, avoiding a second full transfer to hydrate a new partial clone.
+Base staging uses `/mnt/oma/mirror-base-state`.
 The workflow takes the four `OMA_MIRROR_R2_*` write credentials from Actions
 secrets through the environment. It does not save the hydrated clone back to the
 blobless WS cache.
@@ -31,12 +31,16 @@ refreshes the manifest; it does not pack or upload another bundle. New increment
 packs are explicitly unpacked using local alternates: `bundle verify` checks
 prerequisites and `bundle unbundle` checks pack/delta integrity, not full object
 fsck. An absent base fails closed: publish a base before enabling the timer.
-Seeding checks each bundle's size and SHA-256 before importing it. The already
-verified base is imported without another full object fsck; incremental imports
+Producer R2 downloads retry twice with a five-second delay within the remaining
+run budget. Seeding checks each bundle's size and SHA-256 before importing it.
+The already verified base is imported without another full object fsck; incremental imports
 retain object checks. Git's packed-object mapping and delta cache limits are
 256 MiB and 64 MiB, with one packing thread. Seed downloads are removed after
 each import. On startup, after taking the state lock, abandoned `publish.*`
 directories (including credentials and partial seeds left by SIGKILL/OOM) are removed.
+First-run seeding still shares the 880-second incremental slot and service resource
+limits; if it exceeds that slot, the next tick restarts the seed. A separate,
+resumable seed mode with its own timeout remains future work.
 The private repo currently has no pack rotation; adding bounded maintenance
 requires measuring its cost within the timer's resource and runtime limits.
 
@@ -83,6 +87,9 @@ Different packings of the same range never replace published bytes.
 Competing publishers cannot replace a newer publication. After the expensive base
 upload, the base job reloads the latest manifest and, when needed, adds a small
 bridge bundle to fresh main so timer ticks during the build are preserved.
+The candidate base must descend from (or equal) the reloaded published base tip.
+Definite manifest CAS conflicts retry this reload/bridge/publication sequence up
+to three attempts, reusing the uploaded base. Ambiguous failures are not retried.
 Failures preserve both timestamps and the published chain; the failure count is
 updated only by incremental runs if the manifest has not changed, and never after
 an ambiguous PUT. Failed ephemeral base jobs leave the entire manifest unchanged.
@@ -92,7 +99,10 @@ Multipart upload support is still needed before bases exceed R2's single-PUT lim
 Log `next base due` once the chain exceeds `OMA_MIRROR_MAX_INCREMENTALS` (48) or
 `OMA_MIRROR_MAX_MB` (512 MiB). Thresholds do not trigger a full build on hz1.
 Only a successfully published newer base permits deleting the superseded chain;
-failed or ambiguous base publication retains it. Old bases are retained. A reader
+failed or ambiguous base publication retains it. Old bases are retained.
+Links ending ahead of that base are retained for possible reuse by later base builders.
+Each deletion re-reads and validates the live manifest and skips referenced
+incrementals; an unavailable or invalid live manifest defers deletion. A reader
 already downloading an old chain when pruning occurs may use the normal fallback.
 Failed deletions are logged and can be cleaned up later; no deletion is attempted
 by incremental ticks.
@@ -185,9 +195,11 @@ Producer prerequisites are Bash, Git, Python 3, curl with SigV4 support, GNU cor
 The producer fetches only `refs/heads/main` from
 `https://github.com/lefttosolve2/open-math-agents`. It first reads the token from
 `OMA_MIRROR_GITHUB_TOKEN_FILE` (default `/etc/lts/github-read.token`). If that file
-is missing, unreadable or empty, it falls back to `OMA_MIRROR_GITHUB_TOKEN` from
+is missing, unreadable or empty after trimming surrounding whitespace, it falls back to `OMA_MIRROR_GITHUB_TOKEN` from
 the environment or `r2.env`. With neither source usable, it reports the file path
 and exits; anonymous use requires the explicit `OMA_MIRROR_ANON=1` override.
+CRLF file endings are accepted; embedded whitespace or control bytes reject the
+token before any authenticated request.
 The token must have read-only Contents access for this repository. It ignores
 ambient Git credentials and tracing and writes
 an `http.extraHeader` to a mode-600 temporary Git config selected through

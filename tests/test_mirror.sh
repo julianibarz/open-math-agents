@@ -2,11 +2,24 @@
 # Offline real Git bundles/repos plus transport stubs, as in test_batch_setup.sh/test_ws_cache_fetch.sh.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+T=$(mktemp -d) || exit 1
+trap 'rm -rf "$T"' EXIT
 export OMA_MIRROR_ENV_FILE="$T/no-production-env"
 export OMA_MIRROR_GITHUB_TOKEN_FILE="$T/no-production-token"
 FAILS=0
 fail() { echo "FAIL: $*" >&2; FAILS=$((FAILS + 1)); }
+# Trap interception makes this safe even if a test regresses past the failed mktemp.
+python3 - "$ROOT" <<'PYTEST' || fail 'mktemp failure did not exit before trap/fixtures'
+import pathlib, subprocess, sys
+for name in ('test_mirror.sh', 'test_ws_cache_fetch.sh', 'test_batch_setup.sh'):
+    result = subprocess.run(['bash', '-c', '''
+mktemp() { return 1; }
+trap() { exit 99; }
+export -f mktemp trap
+exec bash "$1"
+''', 'mktemp-guard', str(pathlib.Path(sys.argv[1]) / 'tests' / name)], capture_output=True)
+    assert result.returncode == 1 and not result.stdout and not result.stderr, (name, result)
+PYTEST
 export FX=$T REAL_GIT=$(command -v git) REAL_CP=$(command -v cp) GIT_ALLOW_PROTOCOL=file
 export REAL_TIMEOUT=$(command -v timeout)
 # Only synthetic secrets are used, including config metacharacters to test escaping.
@@ -84,7 +97,7 @@ exec "$REAL_GIT" -c "url.file://$FX/origin.git.insteadOf=https://github.com/o/r"
 GIT
 cat > "$T/bin/curl" <<'CURL'
 #!/usr/bin/env python3
-import hashlib, json, os, pathlib, re, shutil, subprocess, sys
+import hashlib, json, os, pathlib, re, shutil, subprocess, sys, time
 p = pathlib.Path(os.environ['FX']); args = sys.argv[1:]
 def check(condition, message):
     if not condition:
@@ -93,6 +106,14 @@ def check(condition, message):
 def arg(flag): return args[args.index(flag) + 1]
 def record(value):
     with (p / 'calls').open('a') as f: f.write(value + '\n')
+def pause(stage):
+    if os.environ.get('PAUSE_STAGE') != stage: return
+    gate = pathlib.Path(os.environ['PUBLISH_GATE'])
+    gate.with_suffix('.ready').touch()
+    deadline = time.monotonic() + 30
+    while not gate.with_suffix('.resume').exists():
+        check(time.monotonic() < deadline, 'publisher gate timed out')
+        time.sleep(0.02)
 for name in ('FIXTURE_WRITE_SECRET', 'FIXTURE_READ_SECRET', 'FIXTURE_TOKEN', 'FIXTURE_BASIC'):
     check(not any(os.environ[name] in a for a in args), 'curl argv leaked credentials')
 check(args[0] == '-q', 'ambient curl config enabled')
@@ -138,9 +159,19 @@ if upload:
             check(hashlib.sha256(bundle.read_bytes()).hexdigest() == b['sha256'], 'manifest bundle checksum')
         previous = p / 'store/manifest.json'
         expected = 'If-Match: "' + hashlib.sha256(previous.read_bytes()).hexdigest() + '"' if previous.exists() else 'If-None-Match: *'
-        check(expected in headers, 'manifest compare-and-swap missing')
+        check(any(h.startswith(('If-Match: ', 'If-None-Match: ')) for h in headers), 'manifest compare-and-swap missing')
+        if expected not in headers:
+            record('conflict manifest.json'); print('412', end=''); sys.exit(22)
         if os.environ.get('RACE_MANIFEST') == '1':
-            record('conflict manifest.json'); sys.exit(22)
+            record('conflict manifest.json'); print('412', end=''); sys.exit(22)
+        conflicts = int(os.environ.get('MANIFEST_CONFLICTS', '0'))
+        count_file = p / 'manifest-conflicts'
+        count = int(count_file.read_text()) if count_file.exists() else 0
+        if count < conflicts:
+            count_file.write_text(str(count + 1))
+            competing = json.loads(previous.read_text()); competing['failures'] += 1
+            previous.write_text(json.dumps(competing))
+            record('conflict manifest.json'); print('412', end=''); sys.exit(22)
     else:
         check(name == 'base/' + hashlib.sha256(body).hexdigest() + '.bundle' or re.fullmatch(r'inc/[0-9a-f]{12}-[0-9a-f]{12}\.bundle', name), 'bundle key')
         check('Cache-Control: public, max-age=31536000, immutable' in headers, 'bundle cache headers')
@@ -157,6 +188,8 @@ if upload:
     if name != 'manifest.json' and os.environ.get('FAIL_BUNDLE_UPLOAD') == '1': sys.exit(22)
     (p / 'store' / name).parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(src, p / 'store' / name)
+    if name.startswith('base/'): pause('base-uploaded')
+    if name == 'manifest.json': pause('manifest-published')
     if name != 'manifest.json' and os.environ.get('ADVANCE_DURING_BASE') == '1' and not (p/'advanced').exists():
         (p/'advanced').touch()
         shutil.copyfile(p/'concurrent-manifest', p/'store/manifest.json')
@@ -165,6 +198,9 @@ if upload:
     print('200', end='')
 else:
     record('download ' + name)
+    if producer:
+        check(arg('--retry') == '2' and arg('--retry-delay') == '5', 'producer GET retry policy')
+        check(arg('--retry-max-time') == arg('--max-time'), 'producer GET retry budget')
     if os.environ.get('REDIRECT_READ') == name:
         # A 302 succeeds under curl --fail but yields no bundle/manifest; it must never be followed.
         pathlib.Path(arg('--output')).write_bytes(b''); sys.exit(0)
@@ -571,12 +607,26 @@ chmod 600 "$T/github read.token"
 OMA_MIRROR_GITHUB_TOKEN_FILE="$T/github read.token" OMA_MIRROR_GITHUB_TOKEN= snapshot || fail 'token file was not used'
 printf '%s' "$FIXTURE_TOKEN" > "$T/github read.token"
 OMA_MIRROR_GITHUB_TOKEN_FILE="$T/github read.token" OMA_MIRROR_GITHUB_TOKEN="$FIXTURE_READ_SECRET" snapshot || fail 'token file did not take precedence'
+printf ' \t%s\r\n' "$FIXTURE_TOKEN" > "$T/github read.token"
+OMA_MIRROR_GITHUB_TOKEN_FILE="$T/github read.token" snapshot || fail 'padded CRLF token file rejected'
+for invalid in $'embedded token' $'embedded\ttoken' $'embedded\ntoken' $'control\001token'; do
+  printf '%s' "$invalid" > "$T/github read.token"
+  : > "$T/calls"
+  OMA_MIRROR_GITHUB_TOKEN_FILE="$T/github read.token" snapshot && fail 'invalid token file accepted'
+  grep -q 'invalid GitHub token file' "$T/producer.log" || fail 'invalid file token diagnostic'
+  [[ ! -s $T/calls ]] || fail 'invalid file token reached transport'
+  OMA_MIRROR_GITHUB_TOKEN="$invalid" snapshot && fail 'invalid environment token accepted'
+  [[ ! -s $T/calls ]] || fail 'invalid environment token reached transport'
+done
+printf 'embedded\0token' > "$T/github read.token"
+OMA_MIRROR_GITHUB_TOKEN_FILE="$T/github read.token" snapshot && fail 'NUL token file accepted'
 # Missing, unreadable, non-file and empty paths need a clear error before any transport.
 printf '%s\n' "$FIXTURE_TOKEN" > "$T/unreadable.token"
 chmod 000 "$T/unreadable.token"
 mkdir "$T/token-directory"
 : > "$T/empty.token"
-bad_token_files=("$T/missing.token" "$T/token-directory" "$T/empty.token")
+printf ' \t\r\n' > "$T/whitespace.token"
+bad_token_files=("$T/missing.token" "$T/token-directory" "$T/empty.token" "$T/whitespace.token")
 # Root may still read a mode-000 file; exercise actual unreadability when supported.
 [[ -r $T/unreadable.token ]] || bad_token_files+=("$T/unreadable.token")
 for token_file in "${bad_token_files[@]}"; do
@@ -617,6 +667,112 @@ r2_snapshot() {
   cat "$T/r2.log" >> "$T/producer-history.log"
   return "$rc"
 }
+# Two independent base publishers: B finishes uploading, C publishes and pauses before
+# pruning B->C, then B reloads C. B must refuse publication, even though B->C still exists.
+# Also replace the live manifest after publication to exercise the deletion-time guard.
+python3 - "$ROOT" "$T" "$TIP" "$NEWEST" <<'PYTEST' || fail 'two-base-publisher/live-pruning regression'
+import hashlib, json, os, pathlib, signal, subprocess, sys, time
+root, p = map(pathlib.Path, sys.argv[1:3]); b, c = sys.argv[3:]
+original = (p / 'store/manifest.json').read_bytes()
+chain = json.loads(original)
+saved_links = {link['url']: (p / 'store' / link['url']).read_bytes() for link in chain['chain']}
+processes = []; logs = []
+env = dict(os.environ, CHECK_PRODUCER='1', EXPECT_GITHUB_TOKEN='1',
+           OMA_MIRROR_STORE='r2', OMA_MIRROR_ENV_FILE=str(p / 'r2.env'))
+def git(*args):
+    return subprocess.run([os.environ['REAL_GIT'], *args], check=True, capture_output=True, text=True).stdout.strip()
+def live_manifest(body):
+    temporary = p / 'race-manifest.tmp'; temporary.write_bytes(body)
+    temporary.replace(p / 'store/manifest.json')
+def restore():
+    live_manifest(original)
+    for url, body in saved_links.items(): (p / 'store' / url).write_bytes(body)
+def start(name, stage):
+    repo = p / (name + '.git'); git('init', '-q', '--initial-branch=main', str(repo))
+    log = (p / (name + '.log')).open('w'); logs.append(log)
+    proc = subprocess.Popen(['bash', str(root / 'tools/mirror_snapshot.sh'), '--base'],
+        env={**env, 'OMA_MIRROR_BASE_REPO': str(repo), 'OMA_MIRROR_STATE': str(p / (name + '-state')),
+             'PAUSE_STAGE': stage, 'PUBLISH_GATE': str(p / name)}, stdout=log, stderr=subprocess.STDOUT,
+        start_new_session=True)
+    processes.append(proc)
+    deadline = time.monotonic() + 30
+    while not (p / (name + '.ready')).exists():
+        assert proc.poll() is None, (name, (p / (name + '.log')).read_text())
+        assert time.monotonic() < deadline, (name, 'pause not reached')
+        time.sleep(0.02)
+    return proc
+def resume(name, proc):
+    (p / (name + '.resume')).touch()
+    return proc.wait(timeout=30)
+def assert_live():
+    manifest = json.loads((p / 'store/manifest.json').read_text())
+    for link in [manifest['base'], *manifest['chain']]:
+        body = (p / 'store' / link['url']).read_bytes()
+        assert len(body) == link['size'] and hashlib.sha256(body).hexdigest() == link['sha256']
+    return manifest
+try:
+    before_b = json.loads(original); before_b['chain'] = before_b['chain'][:-1]
+    assert before_b['chain'][-1]['to'] == b and chain['chain'][-1]['to'] == c
+    live_manifest(json.dumps(before_b).encode())
+    git('-C', str(p / 'origin.git'), 'update-ref', 'refs/heads/main', b)
+    older = start('publisher-b', 'base-uploaded')
+    restore()
+    git('-C', str(p / 'origin.git'), 'update-ref', 'refs/heads/main', c)
+    newer = start('publisher-c', 'manifest-published')
+    assert resume('publisher-b', older) != 0
+    assert 'refusing an older or divergent base tip' in (p / 'publisher-b.log').read_text()
+    assert assert_live()['base']['tip'] == c
+    assert all((p / 'store' / url).exists() for url in saved_links), 'C did not pause before pruning'
+    assert resume('publisher-c', newer) == 0
+    assert assert_live()['base']['tip'] == c
+    assert all(not (p / 'store' / url).exists() for url in saved_links)
+    # Both base tips can advance monotonically while their bridge ranges overlap:
+    # base B + B->D must retain C->D for a pending base C builder.
+    restore(); live_manifest(json.dumps(before_b).encode())
+    git('-C', str(p / 'origin.git'), 'update-ref', 'refs/heads/main', b)
+    bridge_b = start('bridge-b', 'base-uploaded')
+    restore(); git('-C', str(p / 'origin.git'), 'update-ref', 'refs/heads/main', c)
+    bridge_c = start('bridge-c', 'base-uploaded')
+    tree = git('-C', str(p / 'origin.git'), 'rev-parse', c + '^{tree}')
+    d = git('-C', str(p / 'origin.git'), 'commit-tree', tree, '-p', c, '-m', 'concurrent bridge')
+    git('-C', str(p / 'origin.git'), 'update-ref', 'refs/heads/main', d)
+    bundle = p / 'bridge-c-d.bundle'
+    git('-C', str(p / 'origin.git'), 'bundle', 'create', str(bundle), c + '..refs/heads/main')
+    body = bundle.read_bytes(); url = f'inc/{c[:12]}-{d[:12]}.bundle'
+    (p / 'store' / url).write_bytes(body)
+    advanced = json.loads(original)
+    advanced['chain'].append(dict(url=url, sha256=hashlib.sha256(body).hexdigest(), size=len(body), **{'from': c, 'to': d}))
+    live_manifest(json.dumps(advanced).encode())
+    assert resume('bridge-b', bridge_b) == 0
+    assert assert_live()['base']['tip'] == b
+    assert (p / 'store' / url).read_bytes() == body, 'pruned a future base bridge'
+    assert resume('bridge-c', bridge_c) == 0
+    manifest = assert_live()
+    assert manifest['base']['tip'] == c and manifest['chain'][-1]['url'] == url
+    assert (p / 'store' / url).read_bytes() == body
+    git('-C', str(p / 'origin.git'), 'update-ref', 'refs/heads/main', c)
+    for case in ('referenced', 'unavailable', 'invalid'):
+        restore(); (p / 'calls').write_text('')
+        name = 'pruner-' + case; pruner = start(name, 'manifest-published')
+        if case == 'referenced': live_manifest(original)
+        elif case == 'unavailable': (p / 'store/manifest.json').unlink()
+        else: live_manifest(b'{}')
+        assert resume(name, pruner) == 0
+        assert not any(line.startswith('delete ') for line in (p / 'calls').read_text().splitlines())
+        assert all((p / 'store' / url).read_bytes() == body for url, body in saved_links.items())
+        if case == 'referenced': assert_live()
+        else: assert 'deferred pruning' in (p / (name + '.log')).read_text()
+    print('two-base publishers: older base rejected; overlapping bridges and live/unavailable/invalid manifests retain incrementals')
+finally:
+    for proc in processes:
+        if proc.poll() is None: os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=5)
+    for log in logs: log.close()
+    for path in [p / 'publisher-b.log', p / 'publisher-c.log', *p.glob('bridge-*.log'), *p.glob('pruner-*.log')]:
+        if path.exists():
+            with (p / 'producer-history.log').open('a') as history: history.write(path.read_text())
+    restore(); git('-C', str(p / 'origin.git'), 'update-ref', 'refs/heads/main', c)
+PYTEST
 python3 - "$T/store/manifest.json" <<'PYTEST'
 import json,pathlib,sys
 p=pathlib.Path(sys.argv[1]); m=json.loads(p.read_text()); m['failures']=7; p.write_text(json.dumps(m))
@@ -634,11 +790,13 @@ PYTEST
 : > "$T/calls"
 RACE_MANIFEST=1 r2_snapshot --base && fail 'competing manifest accepted'
 ! grep -q '^delete ' "$T/calls" || fail 'pruned after publication conflict'
+[[ $(grep -c '^conflict manifest.json$' "$T/calls") == 3 && $(grep -c '^upload base/' "$T/calls") == 1 ]] || fail 'base conflict retry limit/reupload'
 : > "$T/calls"
 REDIRECT_UPLOAD=1 r2_snapshot --base && fail 'redirect treated as successful upload'
 ! grep -q '^delete ' "$T/calls" || fail 'pruned after redirect'
 : > "$T/calls"
-r2_snapshot --base || fail "R2 base publish: $(cat "$T/r2.log")"
+MANIFEST_CONFLICTS=2 r2_snapshot --base || fail "R2 base conflict recovery: $(cat "$T/r2.log")"
+[[ $(grep -c '^conflict manifest.json$' "$T/calls") == 2 && $(grep -c '^upload base/' "$T/calls") == 1 ]] || fail 'base CAS retries did not reuse uploaded base'
 python3 - "$T" "$NEWEST" <<'PYTEST' || fail 'prune-after-base/order'
 import json,pathlib,sys
 p=pathlib.Path(sys.argv[1]); old=json.loads((p/'before-base').read_text()); m=json.loads((p/'store/manifest.json').read_text())
@@ -699,6 +857,7 @@ r2_snapshot || fail "R2 incremental: $(cat "$T/r2.log")"
 : > "$T/calls"
 LOST_MANIFEST_REPLY=1 r2_snapshot --base && fail 'lost upload response accepted'
 ! grep -q '^delete ' "$T/calls" || fail 'ambiguous base pruned incrementals'
+[[ $(grep -c '^upload manifest.json$' "$T/calls") == 1 ]] || fail 'ambiguous manifest PUT retried'
 git -C "$T/origin.git" update-ref refs/heads/main "$NEWEST"
 r2_snapshot && fail 'lost-response watermark allowed rollback'
 python3 - "$T/store/manifest.json" "$LATEST" <<'PYTEST' || fail 'ambiguous-response rollback'
@@ -708,7 +867,21 @@ assert (m['chain'][-1]['to'] if m['chain'] else m['base']['tip']) == sys.argv[2]
 PYTEST
 git -C "$T/origin.git" update-ref refs/heads/main "$LATEST"
 r2_snapshot || fail 'R2 recovery failed'
-# The Actions base path uses a restored blobless oma-ws-v1 clone; it must hydrate before full packing.
+# The Actions base starts empty and its first full fetch uses the producer retry loop.
+python3 - "$ROOT" "$T" <<'PYTEST' || fail 'base workflow initialization'
+import os, pathlib, subprocess, sys
+root, p = map(pathlib.Path, sys.argv[1:])
+workflow = (root / '.github/workflows/mirror-base.yml').read_text()
+block = workflow.split('name: Initialize the job-local repository', 1)[1].split('      - name:', 1)[0]
+script = '\n'.join(line[10:] for line in block.split('run: |', 1)[1].splitlines() if line.startswith('          '))
+subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', script.replace('/mnt/oma', str(p / 'actions'))],
+    env={**os.environ, 'WS': str(p / 'actions/ws')}, check=True)
+PYTEST
+: > "$T/calls"; rm -f "$T/fetch-count"
+OMA_MIRROR_BASE_REPO="$T/actions/ws" FETCH_FAILURES=1 r2_snapshot --base || fail "empty base fetch recovery: $(cat "$T/r2.log")"
+[[ $(grep -c '^fetch ' "$T/calls") == 2 && $(grep -c '^sleep ' "$T/calls") == 1 ]] || fail 'empty base fetch did not retry'
+! grep -qE '^clone |--refetch' "$T/calls" || fail 'empty base cloned or hydrated twice'
+# A manually supplied blobless clone remains supported and hydrates before full packing.
 git clone -q --single-branch --branch main --no-tags --filter=blob:none --no-checkout "file://$T/origin.git" "$T/base-cache"
 OMA_MIRROR_BASE_REPO="$T/base-cache" r2_snapshot --base || fail "cached base hydration: $(cat "$T/r2.log")"
 grep -q -- '--refetch --no-filter' "$T/calls" || fail 'cached base was not hydrated in bulk'
@@ -734,16 +907,13 @@ for line in ('Nice=19','IOSchedulingClass=idle','CPUQuota=50%','MemoryMax=2G','T
 assert 'mirror_snapshot.sh --incremental' in service and '--base' not in service
 assert 'OnCalendar=*:0/15' in timer
 workflow=(root/'.github/workflows/mirror-base.yml').read_text()
-for text in ('workflow_dispatch:', 'schedule:', 'oma-ws-v1-', 'bash tools/ws_cache_fetch.sh', 'bash tools/mirror_snapshot.sh --base', 'contents: read', 'persist-credentials: false'):
+for text in ('workflow_dispatch:', 'schedule:', 'git init -q --initial-branch=main "$WS"', 'bash tools/mirror_snapshot.sh --base', 'contents: read', 'persist-credentials: false'):
     assert text in workflow, text
 for key in ('ACCOUNT_ID','BUCKET','ACCESS_KEY_ID','SECRET_ACCESS_KEY'):
     assert 'OMA_MIRROR_R2_' + key + ': ${{ secrets.OMA_MIRROR_R2_' + key + ' }}' in workflow
 assert 'OMA_MIRROR_GITHUB_TOKEN: ${{ github.token }}' in workflow
 assert 'OMA_MIRROR_STATE: /mnt/oma/mirror-base-state' in workflow
-cache=workflow.split('id: cache',1)[1].split('      - name:',1)[0]
-assert 'continue-on-error: true' in cache and 'timeout-minutes: 10' in cache
-clone=workflow.split('name: Create a job-local clone on cache miss',1)[1].split('      - name:',1)[0]
-assert '--filter=blob:none' not in clone
+assert all(text not in workflow for text in ('actions/cache', 'ws_cache_fetch.sh', 'git clone', 'mirror-gitconfig'))
 assert not list((t/'store').glob('.upload.*'))
 assert not list((t/'mnt/oma').glob('oma-mirror.*'))
 for state in ('state','r2-state','base-state'):

@@ -50,11 +50,20 @@ token_file=${OMA_MIRROR_GITHUB_TOKEN_FILE:-/etc/lts/github-read.token}
 github_token=${OMA_MIRROR_GITHUB_TOKEN:-}
 unset OMA_MIRROR_GITHUB_TOKEN
 if [[ -f $token_file && -r $token_file ]]; then
-  file_token=$(cat -- "$token_file" 2>/dev/null) || file_token=
+  # Trim file line endings/padding, but reject embedded whitespace/control bytes (including NUL).
+  file_token=$(python3 -I - "$token_file" <<'PY'
+import pathlib, sys
+token = pathlib.Path(sys.argv[1]).read_bytes().strip()
+if any(c < 33 or c > 126 for c in token):
+    sys.exit(1)
+print(token.decode('ascii'), end='')
+PY
+  ) || { echo 'invalid GitHub token file; expected one token without embedded whitespace/control characters' >&2; exit 1; }
   [[ -z $file_token ]] || github_token=$file_token
   unset file_token
 fi
 if [[ -n $github_token ]]; then
+  [[ ! $github_token =~ [[:space:][:cntrl:]] ]] || { echo 'invalid GitHub token: whitespace/control characters' >&2; exit 1; }
   auth=$(printf 'x-access-token:%s' "$github_token" | base64 | tr -d '\n')
   printf '[http "https://github.com/lefttosolve2/open-math-agents"]\n\textraHeader = Authorization: Basic %s\n' "$auth" >> "$GIT_CONFIG_GLOBAL"
   unset auth
@@ -89,6 +98,7 @@ get() {
   else
     status=$(curl -q --config "$work/curlconfig" --aws-sigv4 'aws:amz:auto:s3' \
       --silent --show-error --proto '=https' --connect-timeout 20 --max-time "$budget" \
+      --retry 2 --retry-delay 5 --retry-max-time "$budget" \
       --max-filesize "$limit" --dump-header "$work/headers" --output "$dest" --write-out '%{http_code}' "$endpoint/$key") || return 1
     [[ $status != 404 ]] || return 44
     [[ $status == 200 ]] || return 1
@@ -105,7 +115,7 @@ put() {
     if [[ $key == manifest.json ]]; then
       current=missing
       [[ ! -f $OMA_MIRROR_PATH/$key ]] || current=$(sha256sum "$OMA_MIRROR_PATH/$key" | cut -d ' ' -f1)
-      if [[ $current != "$expected" ]]; then flock -u 8; echo 'mirror manifest changed; retry next run' >&2; return 1; fi
+      if [[ $current != "$expected" ]]; then flock -u 8; echo 'mirror manifest changed' >&2; return 18; fi
     fi
     mkdir -p -m 755 "$OMA_MIRROR_PATH/$(dirname "$key")" || { flock -u 8; return 1; }
     path_tmp=$(mktemp "$OMA_MIRROR_PATH/.upload.XXXXXX") || return 1
@@ -141,12 +151,22 @@ put() {
       --header "x-amz-content-sha256: $digest" --header "Content-Type: $content" \
       --header "Cache-Control: $cache" "${conditional[@]}" --upload-file "$src" "$endpoint/$key") || rc=$?
     if [[ $key == inc/* && ( $status == 412 || $status == 409 ) ]]; then return 17; fi
+    if [[ $key == manifest.json && $status == 412 ]]; then return 18; fi
     (( rc == 0 )) || return 1
     [[ $status =~ ^2[0-9][0-9]$ ]] || return 1
   fi
 }
-remove_incremental() {
+remove_incremental() (
   local key=$1 budget status
+  # Keep the live read and deletion under the shared lock for path publishers.
+  # R2 publishers cannot reintroduce an older link once base tips only advance.
+  if [[ $OMA_MIRROR_STORE == path ]]; then
+    exec 8> "$OMA_MIRROR_PATH/.manifest.lock"
+    flock 8 || return 1
+  fi
+  get manifest.json "$work/live.json" 16777216 || return 1
+  python3 -I "$here/mirror_manifest.py" "$work/live.json" > "$work/live-chain" || return 1
+  if grep -Fq " $key" "$work/live-chain"; then return 0; fi
   if [[ $OMA_MIRROR_STORE == path ]]; then rm -f "$OMA_MIRROR_PATH/$key"
   else
     budget=$(remaining); (( budget > 5 )) || return 1
@@ -155,7 +175,7 @@ remove_incremental() {
       --request DELETE --output /dev/null --write-out '%{http_code}' "$endpoint/$key") || return 1
     [[ $status =~ ^2[0-9][0-9]$ ]] || return 1
   fi
-}
+)
 failures=0
 [[ ! -f $OMA_MIRROR_STATE/failures ]] || read -r failures < "$OMA_MIRROR_STATE/failures"
 [[ $failures =~ ^[0-9]{1,9}$ ]] || exit 1
@@ -344,22 +364,29 @@ fi
 # Full packing/uploading can span several timer ticks. Reload the published chain now,
 # and bridge from this base to fresh main if hz1 advanced during the build. Never rebuild the base.
 base_tip=$new_tip; base_sha=$sha; base_size=$size
-if [[ $mode == --base ]]; then
-  load_manifest
-  if (( loaded )); then
-    old_tip=$(tail -1 "$work/chain" | cut -d ' ' -f2)
-    if ! GIT_NO_LAZY_FETCH=1 git -C "$repo" merge-base --is-ancestor "$old_tip" "$new_tip" 2>/dev/null; then
-      fetch_flags=(--no-filter); fetch_cap=600
-      fetch_main
-      GIT_NO_LAZY_FETCH=1 git -C "$repo" merge-base --is-ancestor "$base_tip" "$new_tip"
-      GIT_NO_LAZY_FETCH=1 git -C "$repo" merge-base --is-ancestor "$old_tip" "$new_tip"
-      git -C "$repo" update-ref refs/heads/main "$new_tip"
+for publish_attempt in 1 2 3; do
+  if [[ $mode == --base ]]; then
+    load_manifest
+    if (( loaded )); then
+      published_base=$(head -1 "$work/chain" | cut -d ' ' -f2)
+      GIT_NO_LAZY_FETCH=1 git -C "$repo" merge-base --is-ancestor "$published_base" "$base_tip" 2>/dev/null || {
+        echo 'oma-mirror: refusing an older or divergent base tip' >&2; exit 1;
+      }
+      old_tip=$(tail -1 "$work/chain" | cut -d ' ' -f2)
+      if ! GIT_NO_LAZY_FETCH=1 git -C "$repo" merge-base --is-ancestor "$old_tip" "$new_tip" 2>/dev/null; then
+        fetch_flags=(--no-filter); fetch_cap=600
+        fetch_main
+        GIT_NO_LAZY_FETCH=1 git -C "$repo" merge-base --is-ancestor "$base_tip" "$new_tip"
+        GIT_NO_LAZY_FETCH=1 git -C "$repo" merge-base --is-ancestor "$old_tip" "$new_tip"
+        git -C "$repo" update-ref refs/heads/main "$new_tip"
+      fi
+    fi
+    if [[ $new_tip != "$base_tip" ]]; then
       revisions=("$base_tip..refs/heads/main"); bundle_kind=incremental; bundle_from=$base_tip
       make_bundle
     fi
   fi
-fi
-python3 -I - "$work/old.json" "$mode" "$new_tip" "$sha" "$size" "$fetched_now" "$base_tip" "$base_sha" "$base_size" > "$work/manifest.json" <<'PY'
+  python3 -I - "$work/old.json" "$mode" "$new_tip" "$sha" "$size" "$fetched_now" "$base_tip" "$base_sha" "$base_size" > "$work/manifest.json" <<'PY'
 import json, pathlib, sys
 old, mode, tip, sha, size, now, base_tip, base_sha, base_size = sys.argv[1:]
 def link(start):
@@ -377,15 +404,24 @@ else:
 m.update(created_at=now, fetched_at=now, failures=0)
 print(json.dumps(m))
 PY
-python3 -I "$here/mirror_manifest.py" "$work/manifest.json" > "$work/new-chain"
-printf '%s\n' "$new_tip" > "$work/last-tip"; mv -f "$work/last-tip" "$OMA_MIRROR_STATE/last-tip"
-publishing=1
-put "$work/manifest.json" manifest.json "$(sha256sum "$work/manifest.json" | cut -d ' ' -f1)"
+  python3 -I "$here/mirror_manifest.py" "$work/manifest.json" > "$work/new-chain"
+  printf '%s\n' "$new_tip" > "$work/last-tip"; mv -f "$work/last-tip" "$OMA_MIRROR_STATE/last-tip"
+  publishing=1
+  publish_rc=0
+  put "$work/manifest.json" manifest.json "$(sha256sum "$work/manifest.json" | cut -d ' ' -f1)" || publish_rc=$?
+  (( publish_rc != 0 )) || break
+  # Retry only a definite CAS rejection, never an ambiguous transport failure.
+  [[ $mode == --base && $publish_rc == 18 && $publish_attempt -lt 3 ]] || exit "$publish_rc"
+  echo "oma-mirror: manifest changed; retrying base publication ($publish_attempt/3)" >&2
+done
 printf '0\n' > "$work/failures"; mv -f "$work/failures" "$OMA_MIRROR_STATE/failures"
 # Prune ONLY the superseded chain, ONLY after confirmed base publication. Never prune on an ambiguous PUT.
 if [[ $mode == --base && $loaded == 1 && $base_tip != "$(head -1 "$work/chain" | cut -d ' ' -f2)" ]]; then
   while read -r from to old_sha old_size old_url; do
     [[ $from != - ]] || continue
+    # A later base can reuse links ahead of this base as its bridge. Retire only
+    # links covered by this base, which monotonic base publication cannot revive.
+    GIT_NO_LAZY_FETCH=1 git -C "$repo" merge-base --is-ancestor "$to" "$base_tip" || continue
     # A bridge can share an existing bundle path; never delete a live object.
     if grep -Fq " $old_url" "$work/new-chain"; then continue; fi
     remove_incremental "$old_url" || echo "oma-mirror: deferred pruning $old_url" >&2

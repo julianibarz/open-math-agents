@@ -14,7 +14,8 @@
 # Run: bash tests/test_ws_cache_fetch.sh
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
-T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+T=$(mktemp -d) || exit 1
+trap 'rm -rf "$T"' EXIT
 FAILS=0
 fail() { echo "FAIL: $*" >&2; FAILS=$((FAILS + 1)); }
 REAL=$(command -v git)
