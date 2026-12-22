@@ -519,13 +519,23 @@ ids must treat every `merged` row as a filing (safe; merged paths then stay held
 
 ## 8. Operator actions
 
-**Recover an `unknown-paths` publication hold.** Run the ledger with `OMA_LEDGER_UNKNOWN_PATHS=1`.
+**Recover an `unknown-paths` publication hold.** Before enabling recovery, apply
+`supabase/pending-review/041_pr_ledger_unknown_retry.sql` on top of 039 + 040 and grant the ledger writer
+`SELECT, INSERT, UPDATE` on `merger_handoff.pr_ingest_unknown_retry` (or re-run the existing all-table writer
+grant block). This optional table stores only retry scheduling; it does not reset observations, holds, or the
+publication generation. Without the table/grants, an enabled recovery step fails closed. The switch-off path
+does not access it. Run the ledger with `OMA_LEDGER_UNKNOWN_PATHS=1`.
 After a complete sweep, it rereads live unknown PRs by number on **any base**, even if they already have a
 `pr_ingest_gone` observation. `OMA_LEDGER_UNKNOWN_REREADS` sets the maximum number selected per cycle
-(default **10**, integer **1–200**; invalid values fail the step). The oldest observations are read first;
-successful reads that remain unknown rotate behind the others. These reads share the usual GitHub budget,
-spacing and deadline, and run once per cycle, independently of the catch-up cadence. File pages and retries
-may require more than one request per PR. Read failures leave the hold in place and fail the step.
+(default **10**, integer **1–200**; invalid values fail the step). Ordering uses the later of the last observation
+and retry attempt, oldest first. Each attempt is persisted before its first GitHub request, so even a PR that
+cannot finish within one run rotates behind unattempted PRs in later runs. Each completed PR commits immediately;
+an interrupted PR keeps its previous observation, paths and hold. No partial file list is recorded as complete.
+These reads share the usual GitHub budget, spacing and deadline, and run once per cycle, independently of the
+catch-up cadence. A recovery step also caps **all requests at 400**, including file pages, rename checks, merge
+blobs and retries. Exceeding that cap stops the run as over-budget; completed records remain committed. Other
+read failures likewise fail the step without discarding completed PRs. To roll back 041, disable the switch and
+let enabled runs finish, then apply `041_pr_ledger_unknown_retry_rollback.sql`; existing holds remain intact.
 
 Watch for `unknown-path PRs reread` and inspect the current observation:
 
@@ -543,7 +553,7 @@ against the site's verified usable main. Already recorded merged unknown PRs are
 resumes only after the normal sweep/catch-up/main checks and an acknowledged seed.
 The closed-PR release SQL below cannot fix a stale stored `OPEN` observation: let the by-number reread observe
 the closure first. Disabling the switch neither clears stored reasons nor runs this recovery queue; re-enable
-it to recover retargeted unknown PRs. The switch is off by default, and no workflow enables it.
+it to recover still-unreadable unknown PRs on any base. The switch is off by default, and no workflow enables it.
 
 **Release a closed PR.** r13 policy: a closed PR holds nothing, so a release changes nothing any more for the
 paths it puts; it is kept for operators who mark a PR they do not expect back (a spam PR). Before r13 the ledger

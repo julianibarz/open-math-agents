@@ -436,6 +436,7 @@ class LedgerStoreTest(unittest.TestCase):
         self.assertEqual(self.cycle(full=True), 'put')      # r13: closed, it holds nothing (r12: hidden until released)
 
     def retarget_unknown(self):
+        apply(ROOT / 'supabase/pending-review/041_pr_ledger_unknown_retry.sql')
         self.gh.add(1, self.now() - 3 * H, [('proofs/a.lean', 'ADDED')])
         self.sweep()
         self.assertEqual(self.cycle(full=True), 'put')
@@ -472,6 +473,44 @@ class LedgerStoreTest(unittest.TestCase):
         self.assertEqual(self.send(), 'put')
         self.assertIsNone(self.holder('proofs/a.lean'))
         self.assertEqual(self.reread_unknown(), [])
+
+    @patch.dict(os.environ, OMA_LEDGER_UNKNOWN_PATHS='1', OMA_LEDGER_UNKNOWN_REREADS='2')
+    def test_unknown_retry_survives_deadline_without_touching_observations_or_paths(self):
+        self.retarget_unknown()
+        migration = ROOT / 'supabase/pending-review/041_pr_ledger_unknown_retry.sql'
+        apply(migration)
+        apply(migration)   # idempotent; scheduling has no effect on the publication generation
+        self.gh.add(2, self.now() - H, [('proofs/b.lean', 'ADDED')], base='dev', no_list=True)
+        unknown = ledger.by_number('o/r', 2, self.gh.node(2), self.root, ledger.LedgerBudget(), self.gh,
+                                    ledger.utc_now(), lambda s: None)
+        ledger.record(store, MAIN, [unknown], owner=self.sender)
+        self.gh.prs[1].update(no_list=False, files=[(f'proofs/new{i}.lean', 'ADDED') for i in range(101)])
+        self.gh.prs[2].update(no_list=False, open=False)
+        self.gh.fail = lambda v: ledger.Deadline() if v.get('number') == 1 else None
+
+        def first_pr():
+            return [store(f'SELECT coalesce(json_agg(t), \'[]\') FROM '
+                          f'(SELECT * FROM merger_handoff.pr_ingest_{table} WHERE pr = 1) t;')
+                    for table in ('pr', 'gone', 'path', 'file')]
+
+        before = first_pr()
+        generation = store('SELECT store_gen FROM merger_handoff.pr_ingest_ledger;')
+        with self.assertRaises(ledger.Deadline):
+            self.reread_unknown()
+        self.assertEqual(first_pr(), before)
+        self.assertEqual(store('SELECT store_gen FROM merger_handoff.pr_ingest_ledger;'), generation)
+        self.assertEqual(json.loads(store(ledger.unknown_rereads_sql(2))), [2, 1])
+        with self.assertRaises(ledger.Deadline):
+            self.reread_unknown()
+        self.assertEqual(first_pr(), before)
+        self.assertEqual(store('SELECT state FROM merger_handoff.pr_ingest_gone WHERE pr = 2;'), 'CLOSED')
+        self.assertEqual(json.loads(store(ledger.unknown_rereads_sql(2))), [1])
+        self.assertEqual(self.send(), 'hidden')
+        rollback = ROOT / 'supabase/pending-review/041_pr_ledger_unknown_retry_rollback.sql'
+        apply(rollback)
+        apply(rollback)
+        self.assertEqual(first_pr(), before)
+        self.assertEqual(self.send(), 'hidden')
 
     @patch.dict(os.environ, OMA_LEDGER_UNKNOWN_PATHS='1', OMA_LEDGER_UNKNOWN_REREADS='1')
     def test_unknown_merged_record_can_rotate_and_recover(self):

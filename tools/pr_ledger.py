@@ -237,6 +237,7 @@ MERGE_LOOKBACK = 3600   # seconds: the catch-up's first pass also lists merges t
                         # covers every merge a usable site main may lack, MAIN_USABLE + 2 MARGIN; asserted below)
 GONE_PER_CYCLE = 200    # vanished PRs read (by number, with their files) per cycle
 UNKNOWN_REREADS = 10   # OMA_LEDGER_UNKNOWN_REREADS, only with OMA_LEDGER_UNKNOWN_PATHS=1 (1..GONE_PER_CYCLE)
+UNKNOWN_REQUESTS = 400  # all requests (including file pages/retries) one opt-in recovery step may spend
 ROWS_MAX = 2000         # lib/acceptshadow.ts PR_LEDGER_MAX_ROWS
 BODY_MAX = 400_000      # bytes of rows per put (the queue reads at most 512,000 bytes, token included)
 MAX_LAG = 3600          # seconds: the site reads the ledger as unknown past this (PR_LEDGER_MAX_LAG_MS)
@@ -1212,16 +1213,31 @@ def read_vanished(root, repo, budget, read, db, main, clock=utc_now, sleep=None,
 
 
 def unknown_rereads_sql(limit):
-    """Live unknown PRs on any base, oldest observation first (successful rerecords rotate the queue)."""
+    """Live unknown PRs on any base, oldest observation/attempt first, including interrupted attempts."""
     return ("SELECT coalesce(json_agg(x.pr), '[]') FROM (SELECT r.pr "
-            f"FROM ({LIVE_SQL}) r WHERE r.reason = 'unknown-paths' "
-            f'ORDER BY r.observed_at, r.pr LIMIT {int(limit)}) x;')
+            f"FROM ({LIVE_SQL}) r LEFT JOIN merger_handoff.pr_ingest_unknown_retry q ON q.pr = r.pr "
+            "WHERE r.reason = 'unknown-paths' "
+            'ORDER BY greatest(r.observed_at, coalesce(q.attempted_at, r.observed_at)), r.pr '
+            f'LIMIT {int(limit)}) x;')
+
+
+def unknown_attempt_sql(number):
+    """Persist scheduling only, before any GitHub read. Never change an observation, hold or store generation.
+    Recheck liveness in case another writer resolved/released the PR after selection. Migration 041 is opt-in."""
+    return ('SET synchronous_commit = on;\n'
+            'INSERT INTO merger_handoff.pr_ingest_unknown_retry AS q (pr, attempted_at) '
+            f"SELECT r.pr, clock_timestamp() FROM ({LIVE_SQL}) r "
+            f"WHERE r.pr = {int(number)} AND r.reason = 'unknown-paths' "
+            'ON CONFLICT (pr) DO UPDATE SET attempted_at = greatest(q.attempted_at, excluded.attempted_at) '
+            'RETURNING pr;')
 
 
 def read_unknown(root, repo, budget, read, db, main, clock=utc_now, sleep=None, owner=None):
     """Opt-in, bounded by-number recovery, independent of main's listings and existing gone observations.
     Closed/released/retired PRs are not live. Complete lists clear the global unknown hold; CLOSED and MERGED
-    keep the normal release/retirement rules. Failed reads still fail the step; limits use the run's budget."""
+    keep the normal release/retirement rules. Commit each completed PR before starting the next; an interrupted
+    PR keeps its old observation and paths but rotates via 041's durable scheduling table. Failed reads still
+    fail the step; every request also uses the run's budget, spacing and deadline."""
     if os.environ.get('OMA_LEDGER_UNKNOWN_PATHS') != '1':
         return []   # off: no config parsing, database/GitHub calls, writes or output
     limit = int(os.environ.get('OMA_LEDGER_UNKNOWN_REREADS', str(UNKNOWN_REREADS)))
@@ -1233,12 +1249,28 @@ def read_unknown(root, repo, budget, read, db, main, clock=utc_now, sleep=None, 
     if not numbers:
         return []
     sleep = sleep or time.sleep
-    listed_at = certified_now(db, clock)
-    nodes = read_nodes(repo, numbers, root, budget, read, sleep)
-    rows = [by_number(repo, n, nodes.get(n), root, budget, read, listed_at, sleep) for n in numbers]
-    record(db, main, rows, owner=owner, reread_unknown=True)
-    print(f'PR ledger: unknown-path PRs reread: {len(rows)}', flush=True)
-    return [r['pr'] for r in rows]
+    spent, completed = 0, []
+
+    def bounded_read(*args):
+        nonlocal spent
+        if spent >= UNKNOWN_REQUESTS:
+            raise ingest.OverBudget('unknown-path rereads over their request bound')
+        spent += 1
+        return read(*args)
+
+    try:
+        for n in numbers:
+            if not db(unknown_attempt_sql(n)).strip():
+                continue
+            listed_at = certified_now(db, clock)
+            node = read_nodes(repo, [n], root, budget, bounded_read, sleep).get(n)
+            row = by_number(repo, n, node, root, budget, bounded_read, listed_at, sleep)
+            record(db, main, [row], owner=owner, reread_unknown=True)
+            completed.append(n)
+    finally:
+        if completed:
+            print(f'PR ledger: unknown-path PRs reread: {len(completed)}', flush=True)
+    return completed
 
 
 # --- what the store proves ----------------------------------------------------------------------------------------
