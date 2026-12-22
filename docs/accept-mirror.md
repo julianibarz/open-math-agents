@@ -118,8 +118,10 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
        paths and other file kinds hold the row. An empty array or map cannot remove the structural chain;
      - changed statement/reduction paths whose module matches a watched prerequisite, including colliders added
        after acceptance. Use `check.sh`'s filename mapping (non-ASCII-alphanumeric characters become `_`, with
-       `OMAStatements.S_` or `OMAReductions.R_`): `demo-id.R1.lean` and `demo_id.R1.lean` name the same module.
-       These matches come from the same per-env diff, without reading any additional trees or blobs;
+       `OMAStatements.S_` or `OMAReductions.R_`). Normalization is per Unicode character, even under `LC_ALL=C`:
+       `demo—id.R1.lean`, `demo-id.R1.lean` and `demo_id.R1.lean` name the same module. Like the checker, only
+       top-level library files supply these modules. These matches come from the same per-env diff,
+       without reading any additional trees or blobs;
      - `tools/lint.py` for every file kind, and `tools/large_proofs.txt` for proofs;
      - `data/catalog.json`, `data/extra.json`, `data/extra2.json`, `data/extra3.json.gz`, `data/placeholders.json`;
      - `tools/check.sh`, `tools/oma_guard.lean`, `tools/oma_audit.lean`, `tools/oma_stage.lean`,
@@ -129,26 +131,25 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
      The check runs again after main moves, including before reporting a recovered push whose response was lost.
    - **Changed basis:** a watched tree difference causes an immediate `basis_changed` entry in `$BC/mirror.skip`
      only after env→LIVE ancestry is proven. Otherwise a difference may be a prerequisite that landed after a
-     stale LIVE: hold and count the row inconclusively, then check it again on current main. Held rows are never
-     mirrored or reported.
-   - **Inconclusive basis:** non-ancestry, missing commits, shallow boundaries, timestamp doubts, Git errors,
-     malformed prerequisites and fetch timeouts all hold the row as `basis_unchecked`. Ancestry alone never
-     skip-lists a row. A counter keyed by row seq/blob in `$BC/mirror.inconclusive` records its latest reason and
-     survives later invocations. It advances at most once per invocation, even across rounds and LIVE/push retries.
-     Unvisited rows retain their streak through pagination, deadlines, exit 3/5 or a changed inconclusive reason.
-     A row deferred with reason `budget` was not attempted: it is held without advancing its streak or entering
-     the skip list, even if its prior streak already reached the limit. Legacy persisted `budget` observations
-     are discarded on load because they do not establish attempted failures.
-     Only after **both** `ACCEPT_MIRROR_INCONCLUSIVE_PASSES` (default 12 observations of that row)
-     and `ACCEPT_MIRROR_INCONCLUSIVE_HOURS` (default 24 elapsed hours since the streak began) are satisfied does
-     `basis_inconclusive_limit:<reason>` enter the job's skip list. This still leaves the receipt pending for review.
-     Passing the env/LIVE basis check (including rows that land or are already on main), or a proven basis change,
-     clears the row's streak. State writes use a temporary file and atomic rename in `$BC`; at most 10,000 records
-     are retained, evicting the least recently observed first. Missing, corrupt or oversized restored files start
-     fresh; backward clock jumps also start a fresh streak. These resets can only delay skipping. Keep `$BC` across
-     passes and use one mirror writer per `$BC`/workspace. The workflow caches only `mirror.inconclusive` across
-     jobs, restoring before the mirror and saving afterward (including failures), under a branch-specific prefix
-     with a unique run/attempt key. A cache miss/failure starts fresh; cursors and skip lists remain job-local.
+     stale LIVE: hold the row, then check it again on current main. This is the **only basis reason** that enters
+     the job's skip list. Held rows are never mirrored or reported.
+   - **Batch additions:** compare every candidate's watched paths/modules with the **whole batch's additions**,
+     including when the candidate's own bytes are already on main. Hold affected dependents and rebuild the
+     add/report lists before writing the commit. For example, a proof of `demo-id` cannot land or be reported
+     alongside a new `statements/demo_id.lean`. These provisional batch holds are retryable, not skip-listed;
+     if the collider lands, the next pass checks its actual env→LIVE change.
+   - **Inconclusive basis:** non-ancestry, missing/unfetchable commits, shallow boundaries, timestamp doubts,
+     Git errors, malformed prerequisites, fetch timeouts, truncated fetches and exhausted budgets all hold the
+     row as `basis_unchecked` for this pass. **Holds never expire into skips**, regardless of age or repetition.
+     There are no persisted failure counters or tiers, and the workflow does not restore/save hold state.
+     Keep `$BC`/workspace across passes for the cursor, job-local skip list and successfully fetched env trees;
+     use only one mirror writer per workspace.
+     Each enabled run emits one summary line, including runs with no holds:
+     `accept-mirror: held_over_24h=<count> oldest_held_h=<hours>`. It covers distinct basis-held rows observed
+     in that run, deduplicated across rounds and retries; a later successful basis check removes the hold.
+     Ages come from the row's `acceptedAt`, not first observation. The count uses ages strictly over 24 hours;
+     oldest age is rounded down to whole hours (0 with no known age). Invalid/missing/future dates contribute
+     no age. LtS can alert on these metrics without changing retry eligibility.
    - **Same blob already on main:** reported with `already: true`, and no commit is made for it.
    - **Other bytes on main:** this is a `mirror_conflict`. The tool logs it, adds a warning annotation with the commit
      that set main's bytes, and leaves the file pending. It is not looked at again in this job (`$BC/mirror.skip`). The
@@ -203,17 +204,18 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   assigned and removed by EXIT/INT/TERM traps. The **base window is always considered first**:
   `fetch --filter=tree:0 --shallow-since=<oldest pending acceptedAt minus one day> origin +$LIVE:refs/heads/main`.
   Every cutoff is clamped to at most `ACCEPT_MIRROR_HISTORY_DAYS` (default **7 days**, configurable 1–365) before
-  the current time. Acceptance dates older than the cap never enlarge the base fetch. No window is set for an empty batch. Missing, invalid, pre-2000 or over a day in the future
-  acceptance dates use the capped window, never epoch zero. An env provably ancestral in the 500-deep workspace
+  the current time. Acceptance dates older than the cap never enlarge the base fetch. No window is set for an
+  empty batch. Missing, invalid, pre-2000 or over a day in the future acceptance dates use the current time as the
+  base-window fallback, never epoch zero or the full cap. An env provably ancestral in the 500-deep workspace
   needs no graph fetch.
 
-  After the base fetch and **before any env tree fetch**, plan at most one combined widening using env timestamps
-  available in the workspace or base graph. Widen to one hour before the oldest in-cap timestamp, clamped at the
-  cap so the final hour remains usable. If an in-cap acceptance's commit is absent from the base graph and its
-  timestamp is unknown, conservatively request the capped window; this also covers accepts aged six to seven
-  days. Known out-of-cap envs never request widening. Local positive ancestry proofs remain usable.
-  If widening recovers an env absent from the base graph whose timestamp was inside the base window, that
-  clock-skew gap remains inconclusive, including on later rounds for the same LIVE.
+  After the base fetch and **before any env tree fetch**, plan at most one combined widening, only for envs
+  without proven ancestry in the workspace or base graph and with a known, in-cap commit timestamp.
+  Widen to one hour before the oldest such timestamp, clamped at the cap so the final hour remains usable.
+  Unknown/unfetchable envs never request widening by themselves; if an env fetch first reveals its timestamp,
+  it can request widening on a later pass. Known out-of-cap envs never request widening either.
+  Positive ancestry from **any** workspace, base-graph or widened-graph fetch wins over earlier absence,
+  shallow boundaries or timestamp doubts, including minor clock skew bridged by widening.
   Widening uses a separate candidate repo: failure/timeout discards the candidate and its locks, retaining the
   working base graph. A wider graph already fetched for the same LIVE is reused for narrower requests. Each round
   recomputes the base cutoff; a failed widening never sticks for later rounds or passes. Ancestry checks accept
@@ -237,12 +239,11 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   time does not enlarge the tree budget. The default combined budgets total **250 seconds** when widening is needed.
   The run deadline still caps every attempt, with 65 seconds reserved for the final site check and push.
   The shared graph fetch gets first use, up to 90 seconds; its setup/cleanup cannot consume the reserved env
-  allowance. After the single combined widening, envs missing trees are processed in two tiers: envs with at least
-  one row below the inconclusive limit first, then envs whose rows have all already reached both thresholds.
-  Each tier is **oldest acceptance first**, including after job replacement restores only the counters.
+  allowance. After the single combined widening, envs missing trees are processed **oldest acceptance first**.
+  An env shared by multiple rows uses their oldest acceptance date; equal dates use commit-id order.
   Each fetch gets `ACCEPT_MIRROR_ENV_S` (default **60 seconds**,
   configurable 1–3600), capped at the remaining budget. There is no per-env division or artificial 5-second floor.
-  Once the budget is exhausted, no more network attempts start; deferred rows are held without counting them.
+  Once the budget is exhausted, no more network attempts start; deferred rows remain retryable holds.
   Successfully fetched trees remain in the persistent workspace, allowing later passes to reach
   the remaining envs. Local ancestry checks still run after network exhaustion (10-second timeout, bounded by the
   deadline). Fetches use `timeout -k 5`; failed graph candidates are discarded, and a killed env fetch's workspace
@@ -251,8 +252,7 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
 
   Changed-path lists are computed once per distinct env/LIVE, never once per row or watched path; immutable tree
   and signed-row watched-path caches survive LIVE retries. Watch-list helpers use Bash path operations and direct
-  output capture without per-row/per-hop subprocesses. The retry threshold knobs accept 1–10,000 observations and
-  0–8,760 hours respectively. Invalid knob values use their defaults.
+  output capture without per-row/per-hop subprocesses. Invalid budget/window knob values use their defaults.
 - Inside a run, the tool is called every 5 minutes. Exit 3 (a switch) and exit 5 (a failed report) wait the same 5
   minutes as exit 0, so the job never restarts (and clones) in a tight loop.
 - When that variable is 1, the loop's shard 0 starts the job. After that, each run starts its own next run.
