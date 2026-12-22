@@ -110,31 +110,38 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
      with `GIT_NO_LAZY_FETCH=1`, then match each row's paths in Bash:
      - the root's `content/proposals/<root>.json` and `content/physics/problems/<root>.json`;
      - the whole filename-derived statement/reduction prerequisite chain to the root (at most 32 hops), **union**
-       the signed record's `prereqs`: an array of safe relative `statements/<name>.lean` or
-       `reductions/<name>.lean` paths, including extra/transitive imports and colliding module spellings. Missing
-       `prereqs` means an empty extra list; null, non-arrays, non-string members, absolute paths, nested paths and
-       other file kinds hold the row. An empty list cannot remove the structural chain;
+       the signed record's `prereqs`: hz1's array of `{path, blob, module}` objects (module is ignored), or the
+       site's `{path: blob}` map. Each path must be a safe relative `statements/` or `reductions/` `.lean` path,
+       following the site's `PRE_RE` directory rules (up to eight nested directories, no `..` anywhere); each blob
+       must be 40 lowercase hex characters. Valid paths are deduplicated, including extra/transitive imports and
+       colliding module spellings. Missing/null prerequisites, malformed objects/blobs, string arrays, absolute
+       paths and other file kinds hold the row. An empty array or map cannot remove the structural chain;
      - `tools/lint.py` for every file kind, and `tools/large_proofs.txt` for proofs;
      - `data/catalog.json`, `data/extra.json`, `data/extra2.json`, `data/extra3.json.gz`, `data/placeholders.json`;
      - `tools/check.sh`, `tools/oma_guard.lean`, `tools/oma_audit.lean`, `tools/oma_stage.lean`,
        `tools/step-disproofs-enabled`, and `tools/proof_checkout.py`.
      Additions, removals and mode changes count. Empty catalogue output, empty/self/cyclic or overlong prerequisite
-     chains, and helper/grep/tree-read errors hold inconclusively. No checker or catalogue blob is fetched/read.
+     chains, and helper/tree-read errors hold inconclusively. No checker or catalogue blob is fetched/read.
      The check runs again after main moves, including before reporting a recovered push whose response was lost.
-   - **Changed basis:** only direct evidence that a watched tree entry differs between env and LIVE causes an
-     immediate `basis_changed` entry in `$BC/mirror.skip`. This comparison can reject a row even when ancestry is
-     inconclusive. Held rows are never mirrored or reported.
+   - **Changed basis:** a watched tree difference causes an immediate `basis_changed` entry in `$BC/mirror.skip`
+     only after env→LIVE ancestry is proven. Otherwise a difference may be a prerequisite that landed after a
+     stale LIVE: hold and count the row inconclusively, then check it again on current main. Held rows are never
+     mirrored or reported.
    - **Inconclusive basis:** non-ancestry, missing commits, shallow boundaries, timestamp doubts, Git errors,
      malformed prerequisites and fetch timeouts all hold the row as `basis_unchecked`. Ancestry alone never
-     skip-lists a row. A row/reason counter in `$BC/mirror.inconclusive` survives later invocations. It advances at
-     most once per invocation, even across rounds and LIVE/push retries. The same reason must recur on consecutive
-     checking passes; a gap restarts its streak. Only after **both** `ACCEPT_MIRROR_INCONCLUSIVE_PASSES` (default 12)
+     skip-lists a row. A counter keyed by row seq/blob in `$BC/mirror.inconclusive` records its latest reason and
+     survives later invocations. It advances at most once per invocation, even across rounds and LIVE/push retries.
+     Unvisited rows retain their streak through pagination, deadlines, exit 3/5 or a changed inconclusive reason.
+     Only after **both** `ACCEPT_MIRROR_INCONCLUSIVE_PASSES` (default 12 observations of that row)
      and `ACCEPT_MIRROR_INCONCLUSIVE_HOURS` (default 24 elapsed hours since the streak began) are satisfied does
      `basis_inconclusive_limit:<reason>` enter the job's skip list. This still leaves the receipt pending for review.
-     Passing the env/LIVE basis check (including rows that land or are already on main) clears all its counters.
-     State writes use a temporary file and atomic rename in `$BC`; at most 10,000 row/reason records are retained,
-     evicting the least recently observed first. Eviction can only delay skipping. Keep `$BC` across passes, and
-     use one mirror writer per `$BC`/workspace.
+     Passing the env/LIVE basis check (including rows that land or are already on main), or a proven basis change,
+     clears the row's streak. State writes use a temporary file and atomic rename in `$BC`; at most 10,000 records
+     are retained, evicting the least recently observed first. Missing, corrupt or oversized restored files start
+     fresh; backward clock jumps also start a fresh streak. These resets can only delay skipping. Keep `$BC` across
+     passes and use one mirror writer per `$BC`/workspace. The workflow caches only `mirror.inconclusive` across
+     jobs, restoring before the mirror and saving afterward (including failures), under a branch-specific prefix
+     with a unique run/attempt key. A cache miss/failure starts fresh; cursors and skip lists remain job-local.
    - **Same blob already on main:** reported with `already: true`, and no commit is made for it.
    - **Other bytes on main:** this is a `mirror_conflict`. The tool logs it, adds a warning annotation with the commit
      that set main's bytes, and leaves the file pending. It is not looked at again in this job (`$BC/mirror.skip`). The
@@ -210,8 +217,11 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   Credentials use `GIT_CONFIG_COUNT/KEY/VALUE`, never argv. Tests use real Git HTTP requests and `GIT_TRACE_CURL`
   to count Authorization headers, including mixed unscoped/scoped configurations.
 
-  Each new round or changed LIVE gets a fresh 120-second network budget, capped by the run deadline with 65 seconds
-  reserved for the final site check and push. The shared graph fetch gets first use, up to 90 seconds. Then envs
+  Each new round or changed LIVE gets a fresh network budget of `max(120, 90 + 5 + ACCEPT_MIRROR_ENV_S)` seconds
+  (**155 seconds** by default): a shared graph fetch, its kill grace, plus at least one full configured env attempt.
+  The run deadline still caps every attempt, with 65 seconds reserved for the final site check and push.
+  The shared graph fetch gets first use, up to 90 seconds; its setup/cleanup cannot consume the reserved env
+  allowance. Then envs
   missing trees are processed **oldest acceptance first**, each with `ACCEPT_MIRROR_ENV_S` (default **60 seconds**,
   configurable 1–3600), capped at the remaining budget. There is no per-env division or artificial 5-second floor.
   Once the budget is exhausted, no more network attempts start; deferred rows are inconclusive and counted for
@@ -222,7 +232,8 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   The workspace must be exclusive to this serial mirror, with no concurrent Git writers.
 
   Changed-path lists are computed once per distinct env/LIVE, never once per row or watched path; immutable tree
-  and signed-row watched-path caches survive LIVE retries. The retry threshold knobs accept 1–10,000 passes and
+  and signed-row watched-path caches survive LIVE retries. Watch-list helpers use Bash path operations and direct
+  output capture without per-row/per-hop subprocesses. The retry threshold knobs accept 1–10,000 observations and
   0–8,760 hours respectively. Invalid knob values use their defaults.
 - Inside a run, the tool is called every 5 minutes. Exit 3 (a switch) and exit 5 (a failed report) wait the same 5
   minutes as exit 0, so the job never restarts (and clones) in a tight loop.

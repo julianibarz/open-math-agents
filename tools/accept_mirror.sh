@@ -335,6 +335,16 @@ round_rows() {
   local skipped=0 why j row cf="$BC/mirror.content" b s r rseq rpath ctype rcs rcp rcv rcsha rcblob renv rsenv rsha rblob racc rpre rend
   declare -A BYPATH=()
   jq -r 'def s: if . == null then "" else tostring end;
+    # lib/acceptshadow.ts normPrereqs / PRE_RE (only statement/reduction inputs).
+    def prereqs:
+      (if type == "array" then .
+       elif type == "object" then to_entries | map({path: .key, blob: .value})
+       else null end) as $ps
+      | if $ps == null then "!invalid"
+        elif all($ps[]; type == "object" and
+          (.path | type == "string" and test("\\A(statements|reductions)/(?:[A-Za-z0-9_\u0027-][A-Za-z0-9_.\u0027-]*/){0,8}[A-Za-z0-9_.\u0027-]+\\.lean\\z") and (contains("..") | not)) and
+          (.blob | type == "string" and test("\\A[0-9a-f]{40}\\z")))
+        then $ps | map(.path) | unique | join(" ") else "!invalid" end;
     try (
       ((.receipt.record | strings | fromjson? | objects) // null) as $r
       | [ ((.seq | numbers | floor | tostring) // ""), ((.path | strings) // ""), (.content | type),
@@ -342,10 +352,7 @@ round_rows() {
           ($r.git_blob | s), (($r.snapshot_commit // $r.env_commit // .envCommit // .env_commit) | s), ($r.env_commit | s),
           (.sha256 | s), ((.gitBlob // .git_blob) | s),
           (((.acceptedAt // .accepted_at) | strings | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601? | floor | tostring) // ""),
-          (if ($r | has("prereqs") | not) then ""
-           elif ($r.prereqs | type) != "array" then "!invalid"
-           elif all($r.prereqs[]; type == "string" and test("\\A(statements|reductions)/[A-Za-z0-9_.\u0027-]+\\.lean\\z"))
-           then ($r.prereqs | unique | join(" ")) else "!invalid" end), "END" ]
+          ($r.prereqs | prereqs), "END" ]
       | map(gsub("[\u001f\n\r]"; " ")) | join("\u001f")
     ) catch "-"' "$BC/mirror.rows" > "$BC/mirror.fields" || { log "the rows could not be read: nothing mirrored"; return 1; }
   # (mirror.rows and mirror.fields line by line together: one row each, jq -c output holds no newline)
@@ -422,17 +429,21 @@ plan_on_live() {
 # Watched tree changes enter mirror.skip; other doubts are held and counted across passes.
 # Not checked here: main's review flags (flagged_on needs a blob of main's); see the go-live preconditions.
 declare -F catalogue_files > /dev/null || catalogue_files() {
-  local id=${1##*/}; id=$(root_of "${id%.lean}") || return 1
+  local id=${1##*/}; id=${id%.lean}
+  while [[ $id =~ ^(.+)\.R[0-9]+(\.H[0-9]+)?$ ]]; do id=${BASH_REMATCH[1]}; done
   [[ -n $id ]] || return 1
   printf 'content/proposals/%s.json\ncontent/physics/problems/%s.json\n' "$id" "$id"
 }
 BASIS_RULES=(tools/lint.py data/catalog.json data/extra.json data/extra2.json data/extra3.json.gz
   data/placeholders.json tools/check.sh tools/oma_guard.lean tools/oma_audit.lean tools/oma_stage.lean
   tools/step-disproofs-enabled tools/proof_checkout.py)
-# Recovery never interprets absence/non-ancestry as a definitive negative. Only a watched tree diff,
+# Recovery never interprets absence/non-ancestry as a definitive negative. Only an ancestral watched tree diff,
 # or repeated inconclusive passes spanning the configured age, enters the job's skip list.
 BASIS_MAX_DAYS=$(num "${ACCEPT_MIRROR_HISTORY_DAYS:-}" 7 1 365)
 BASIS_ENV_S=$(num "${ACCEPT_MIRROR_ENV_S:-}" 60 1 3600)
+# Shared graph allowance, its kill grace, and one full env attempt; never shrink the old minimum.
+BASIS_NETWORK_S=$((90 + 5 + BASIS_ENV_S))
+(( BASIS_NETWORK_S >= 120 )) || BASIS_NETWORK_S=120
 BASIS_RETRY_N=$(num "${ACCEPT_MIRROR_INCONCLUSIVE_PASSES:-}" 12 1 10000)
 BASIS_RETRY_H=$(num "${ACCEPT_MIRROR_INCONCLUSIVE_HOURS:-}" 24 0 8760)
 declare -A BASIS_CHECK=() BASIS_TREE=() BASIS_STAMP=() BASIS_WATCHED=() BASIS_WATCH_ERROR=() BASIS_REASON=()
@@ -440,17 +451,29 @@ declare -A BASIS_RETRIES=()
 BASIS_REASONS=(env_invalid paths_invalid tree_unavailable graph_unavailable history_inconclusive budget window diff_error)
 BASIS_PASS=0
 basis_state_load() {
-  local version pass key n first last extra
-  if [[ -f $BC/mirror.inconclusive ]]; then
-    { read -r version pass
-      if [[ $version == v1 && $pass =~ ^[0-9]{1,12}$ ]]; then BASIS_PASS=$((10#$pass)); fi
-      local lines=0
-      while IFS=$'\t' read -r key n first last extra && (( lines++ < 10000 )); do
+  local version pass key n first last extra lines=0 valid=1 reason
+  local -A loaded=()
+  BASIS_PASS=0; BASIS_RETRIES=()
+  if [[ -f $BC/mirror.inconclusive ]] && (( $(wc -c < "$BC/mirror.inconclusive") <= 2000000 )); then
+    { read -r version pass extra || valid=0
+      [[ $version == v1 && $pass =~ ^[0-9]{1,12}$ && -z $extra ]] || valid=0
+      while (( valid )); do
+        if ! IFS=$'\t' read -r key n first last extra; then
+          [[ -z $key$n$first$last$extra ]] || valid=0
+          break
+        fi
         [[ $key =~ ^[1-9][0-9]{0,11}:[0-9a-f]{40}:[a-z_]+$ && $n =~ ^[0-9]{1,7}$ &&
-           $first =~ ^[0-9]{1,12}$ && $last =~ ^[0-9]{1,12}$ && -z $extra ]] || continue
-        BASIS_RETRIES[$key]="$((10#$n)) $((10#$first)) $((10#$last))"
+           $first =~ ^[0-9]{1,12}$ && $last =~ ^[0-9]{1,12}$ && -z $extra ]] || { valid=0; break; }
+        (( ++lines <= 10000 && 10#$n > 0 && 10#$first > 0 && 10#$last > 0 && 10#$last <= 10#$pass )) || { valid=0; break; }
+        reason=${key##*:}
+        [[ " ${BASIS_REASONS[*]} " == *" $reason "* && -z ${loaded[$key]+x} ]] || { valid=0; break; }
+        loaded[$key]="$((10#$n)) $((10#$first)) $((10#$last))"
       done
     } < "$BC/mirror.inconclusive"
+    if (( valid )); then
+      BASIS_PASS=$((10#$pass))
+      for key in "${!loaded[@]}"; do BASIS_RETRIES[$key]=${loaded[$key]}; done
+    fi
   fi
   BASIS_PASS=$((BASIS_PASS + 1))
 }
@@ -469,17 +492,25 @@ basis_reset_row() {
   for reason in "${BASIS_REASONS[@]}"; do unset 'BASIS_RETRIES[$1:$2:$reason]'; done
 }
 basis_inconclusive() {  # one observation per invocation, even if LIVE moves or a push retries
-  local key=$1:$2:$3 now=$4 n=0 first=$4 last=0
-  if [[ -n ${BASIS_RETRIES[$key]:-} ]]; then read -r n first last <<< "${BASIS_RETRIES[$key]}"; fi
+  local key=$1:$2:$3 now=$4 n=0 first=$4 last=0 reason rn rf rl
+  # The row's latest observation owns its streak, even if the reason or queue slice changes.
+  # Older v1 files may contain several reasons: retain the most recently observed one.
+  for reason in "${BASIS_REASONS[@]}"; do
+    if [[ -n ${BASIS_RETRIES[$1:$2:$reason]:-} ]]; then
+      read -r rn rf rl <<< "${BASIS_RETRIES[$1:$2:$reason]}"
+      if (( rl > last )); then n=$rn; first=$rf; last=$rl; fi
+    fi
+  done
+  basis_reset_row "$1" "$2"
+  if (( first > now )); then n=0; first=$now; last=0; fi
   if (( last != BASIS_PASS )); then
-    if (( last != BASIS_PASS - 1 || first > now )); then n=0; first=$now; fi
     n=$((n + 1)); (( n <= BASIS_RETRY_N )) || n=$BASIS_RETRY_N
-    BASIS_RETRIES[$key]="$n $first $BASIS_PASS"
   fi
+  BASIS_RETRIES[$key]="$n $first $BASIS_PASS"
   (( n >= BASIS_RETRY_N && now - first >= BASIS_RETRY_H * 3600 ))
 }
 basis_state_load
-BASIS_LEFT=120; BASIS_BUDGET_LIVE=""; BASIS_ATTEMPT=""
+BASIS_LEFT=$BASIS_NETWORK_S; BASIS_BUDGET_LIVE=""; BASIS_ATTEMPT=""
 BASIS_INIT_REPO=""; BASIS_REPO=""; BASIS_LIVE=""; BASIS_SINCE=""; BASIS_FETCHED_SINCE=""
 BASIS_FLOOR=0
 basis_cleanup() {
@@ -583,11 +614,11 @@ basis_recover() {
   basis_tree "$e" || return 2
 }
 basis_on_live() {
-  local i e why f chg pre p depth rc label key oldest at order now reason changed base_since
+  local i e why f chg pre p depth rc label key oldest at order now reason changed base_since env_reserve
   local -a watched=() recovery=()
   local -A OLDEST=() CHANGED=() DIFF_ERROR=()
   if [[ $BASIS_BUDGET_LIVE != "$LIVE" ]]; then
-    BASIS_LEFT=120; BASIS_BUDGET_LIVE=$LIVE; BASIS_ATTEMPT=""
+    BASIS_LEFT=$BASIS_NETWORK_S; BASIS_BUDGET_LIVE=$LIVE; BASIS_ATTEMPT=""
   fi
   now=$(date +%s); oldest=$now; BASIS_FLOOR=$((now - BASIS_MAX_DAYS * 86400))
   for (( i = 0; i < ${#SEQ[@]}; i++ )); do
@@ -617,7 +648,11 @@ basis_on_live() {
   if (( ${#recovery[@]} )); then
     log "${#recovery[@]} env_commit(s): checking ancestry in the shared commit-only window"
     # Base window FIRST, including on later rounds/passes with old envs already cached in WS.
+    env_reserve=0; (( BASIS_LEFT < BASIS_ENV_S )) || env_reserve=$BASIS_ENV_S
     basis_graph 2>/dev/null || :
+    # Graph setup/timeout cleanup must not consume the reserved full attempt. basis_cap still
+    # enforces the wall-clock deadline; a budget already exhausted before this check stays exhausted.
+    (( BASIS_LEFT >= env_reserve )) || BASIS_LEFT=$env_reserve
     for e in "${recovery[@]}"; do
       BASIS_CHECK[$e:$LIVE]=2; BASIS_REASON[$e]=tree_unavailable
       if ! basis_tree "$e"; then
@@ -637,9 +672,10 @@ basis_on_live() {
       if basis_history "$e"; then BASIS_CHECK[$e:$LIVE]=0; fi
     done
   fi
-  # One diff per env/LIVE, even if ancestry is inconclusive: a tree difference is direct evidence on its own.
+  # One diff per proven ancestral env/LIVE. Against a stale or unrelated LIVE, a difference
+  # cannot establish that main changed after the check; leave those rows inconclusive.
   for e in "${!OLDEST[@]}"; do
-    [[ -n ${BASIS_TREE[$e]:-} ]] || continue
+    [[ ${BASIS_CHECK[$e:$LIVE]:-2} == 0 ]] || continue
     if GIT_NO_LAZY_FETCH=1 "${G[@]}" diff-tree -r --no-renames --no-commit-id --name-only -z "$e" "$LIVE" -- \
         content/proposals content/physics/problems statements reductions "${BASIS_RULES[@]}" tools/large_proofs.txt > "$BC/mirror.basis-diff" 2>/dev/null; then
       while IFS= read -r -d '' p; do
@@ -652,7 +688,7 @@ basis_on_live() {
   for (( i = 0; i < ${#SEQ[@]}; i++ )); do
     e=${SENV[$i]:-}; why=""; changed=0; reason=paths_invalid
     if [[ ! $e =~ ^[0-9a-f]{40}$ ]]; then why="the receipt has no signed env_commit of 40 hex"; reason=env_invalid
-    elif [[ ${PREREQS[$i]:-} == '!invalid' ]]; then why="malformed signed prereqs: expected safe statement/reduction paths"
+    elif [[ ${PREREQS[$i]:-} == '!invalid' ]]; then why="malformed signed prereqs: expected safe statement/reduction paths and 40-hex blobs"
     else
         key=${SEQ[$i]}:${BLOB[$i]}
         watched=()
@@ -660,15 +696,18 @@ basis_on_live() {
           while IFS= read -r p; do [[ -z $p ]] || watched+=("$p"); done <<< "${BASIS_WATCHED[$key]}"
           why=${BASIS_WATCH_ERROR[$key]:-}
         else
-          f=$(catalogue_files "${PATHS[$i]}" 2>/dev/null) || why="catalogue_files failed: the basis could not be read"
+          # Capture helper output without a per-row/per-hop subshell. Helpers still fail closed.
+          catalogue_files "${PATHS[$i]}" > "$BC/mirror.watch" 2>/dev/null || why="catalogue_files failed: the basis could not be read"
+          f=$(< "$BC/mirror.watch")
           if [[ -z $why ]]; then
-            grep -q '[^[:space:]]' <<< "$f" || why="catalogue_files/grep failed (empty or unreadable): the basis could not be read"
+            [[ $f =~ [^[:space:]] ]] || why="catalogue_files failed (empty output): the basis could not be read"
           fi
           watched=()
           while IFS= read -r p; do [[ -n $p ]] && watched+=("$p"); done <<< "$f"
           p=${PATHS[$i]}; depth=0
           while [[ -z $why ]]; do
-            rc=0; pre=$(prerequisite_of "$p" 2>/dev/null) || rc=$?
+            rc=0; prerequisite_of "$p" > "$BC/mirror.watch" 2>/dev/null || rc=$?
+            pre=$(< "$BC/mirror.watch")
             if (( rc )); then
               if (( rc != 1 )) || [[ $p != statements/* ]]; then why="prerequisite_of failed for $p: the basis could not be read"; fi
               break
@@ -690,7 +729,7 @@ basis_on_live() {
           [[ -z $why ]] || break
           [[ -z ${CHANGED[$e:$p]:-} ]] || chg+="$p "
         done
-        if [[ -z $why && -n $chg ]]; then
+        if [[ -z $why && -n $chg && ${BASIS_CHECK[$e:$LIVE]:-2} == 0 ]]; then
           changed=1; why="changed on main since its check (env_commit ${e:0:12}): ${chg% }"
         elif [[ -z $why && ${BASIS_CHECK[$e:$LIVE]:-2} != 0 ]]; then
           reason=${BASIS_REASON[$e]:-history_inconclusive}

@@ -71,7 +71,7 @@ row() {
   b=$(git hash-object "$fx/c.tmp"); s=$(sha256sum < "$fx/c.tmp" | cut -c1-64)
   rec=$(jq -ncS --argjson q "$seq" --arg p "$p" --arg b "$b" --arg s "$s" --arg k "$KID" --arg e "$ENV0" \
     '{alg: "ed25519", v: 1, key_id: $k, seq: $q, path: $p, sha256: $s, git_blob: $b, verdict: "accepted",
-      env_commit: $e, snapshot_commit: null, expires: 1797709900, failed_check: null}' | jq -cS "$f")
+      env_commit: $e, snapshot_commit: null, prereqs: [], expires: 1797709900, failed_check: null}' | jq -cS "$f")
   if [[ ${NOSIGN:-0} != 1 ]]; then printf '%s' "$rec" > "$fx/rec"; sig=$(openssl pkeyutl -sign -inkey "$KEY" -rawin -in "$fx/rec" | base64 -w0); fi
   jq -nc --argjson q "$seq" --arg p "$p" --rawfile c "$fx/c.tmp" --arg b "$b" --arg s "$s" --arg r "$rec" --arg g "$sig" --arg k "$KID" \
     --arg at "$(date -u -d "@$(( $(date +%s) - ${AGO:-60} ))" +%Y-%m-%dT%H:%M:%S.000Z)" \
@@ -284,6 +284,29 @@ for spec in 'proofs/Z.R1.H1.lean:statements/Z.lean:edit' 'proofs/Z.R1.H1.lean:st
   done
 done
 
+# Real hz1 prerequisite shape copied from the site's tests/hz1_test_receipts.json, including its nested path.
+# Only the fixture blob is replaced with the local tree's blob before signing; the production object shape stays.
+site_prereqs='[{"blob":"0000000000000000000000000000000000000000","module":"OMAStatements.TestOnly.Sample","path":"statements/TestOnly/Sample.lean"}]'
+for shape in array map; do
+  for change in unchanged changed; do
+    setup; onmain "fixture dependency" "statements/TestOnly/Sample.lean=sample"
+    ENV0=$(omain); depblob=$(git -C "$fx/seed" rev-parse HEAD:statements/TestOnly/Sample.lean)
+    prereqs=$(jq -c --arg b "$depblob" '.[0].blob = $b' <<< "$site_prereqs")
+    if [[ $shape == map ]]; then prereqs=$(jq -c 'map({key: .path, value: .blob}) | from_entries' <<< "$prereqs")
+    else prereqs=$(jq -c '. + .' <<< "$prereqs"); fi   # duplicate paths are watched once
+    row 1 proofs/fixture.lean "fixture proof" ".prereqs = $prereqs"; publish
+    [[ $change != changed ]] || onmain "fixture changed" "statements/TestOnly/Sample.lean=changed"
+    base=$(omain); run
+    if [[ $change == unchanged ]]; then
+      [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/fixture.lean ' && ! -s $fx/bc/mirror.skip ]] || fail "hz1 prereqs ($shape): unchanged dependency held"
+    else
+      [[ $RC == 0 && $(omain) == "$base" && ! -s $MOCK_SITE/mirrored.log ]] || fail "hz1 prereqs ($shape): changed dependency mirrored"
+      [[ $(cut -f3 "$fx/bc/mirror.skip") == basis_changed ]] || fail "hz1 prereqs ($shape): changed dependency not skip-listed"
+      [[ $(grep -o 'statements/TestOnly/Sample.lean' "$fx/err" | wc -l) == 1 ]] || fail "hz1 prereqs ($shape): paths not deduplicated/watched"
+    fi
+  done
+done
+
 # Signed extra/transitive imports are a UNION with the filename chain, including colliding module spellings.
 for dep in reductions/build-only.lean reductions/build_only.lean statements/transitive.lean; do
   for present in new already; do
@@ -291,8 +314,10 @@ for dep in reductions/build-only.lean reductions/build_only.lean statements/tran
     onmain "dependencies" "statements/Z.lean=z" "reductions/build-only.lean=import Mathlib" \
       "reductions/build_only.lean=import Mathlib" "statements/transitive.lean=statement"
     ENV0=$(omain)
+    prereqs=$(git -C "$fx/seed" ls-tree -r HEAD -- reductions/build-only.lean reductions/build_only.lean statements/transitive.lean |
+      jq -Rsc 'split("\n") | map(select(length > 0) | capture("^[0-9]+ blob (?<blob>[0-9a-f]+)\t(?<path>.*)$") | . + {module: "M"})')
     row 1 reductions/Z.R1.lean $'import OMAReductions.R_build_only\n' \
-      '.prereqs = ["reductions/build-only.lean", "reductions/build_only.lean", "statements/transitive.lean"]'
+      ".prereqs = $prereqs"
     publish
     [[ $present != already ]] || onmain "accepted bytes" "reductions/Z.R1.lean=import OMAReductions.R_build_only"
     onmain "extra dependency changed" "$dep=changed"; base=$(omain); run
@@ -304,18 +329,41 @@ done
 # Signed lists cannot hide the structural chain; malformed lists hold instead of being silently dropped.
 setup
 row 1 proofs/a.lean "chain" '.prereqs = []'
-row 2 statements/good.lean "good" '.prereqs = ["statements/a.lean", "statements/a.lean"]'
-for spec in 'null' '{}' '"statements/a.lean"' '[null]' '[1]' '["../statements/a.lean"]' \
-  '["/statements/a.lean"]' '["statements/../a.lean"]' '["proofs/a.lean"]' '["tools/check.sh"]' \
-  '["statements/a.lean\nreductions/x.lean"]' '["statements/a.lean\n"]' '["statements/a.lean\r"]'; do
+ablob=$(git -C "$fx/seed" rev-parse HEAD:statements/a.lean)
+row 2 statements/good.lean "good" ".prereqs = {\"statements/a.lean\": \"$ablob\"}"
+bad_count=0
+for spec in 'null' '"statements/a.lean"' '[null]' '[1]' '["statements/a.lean"]' '[{}]' \
+  '[{"path":"statements/a.lean"}]' '[{"blob":"0000000000000000000000000000000000000000"}]' \
+  '[{"path":1,"blob":"0000000000000000000000000000000000000000"}]' \
+  '[{"path":"statements/a.lean","blob":null}]' '[{"path":"statements/a.lean","blob":42}]' \
+  '[{"path":"statements/a.lean","blob":"bad"}]' '{"statements/a.lean":"bad"}' \
+  '{"statements/a.lean":null}' '{"statements/a.lean":{"blob":"0000000000000000000000000000000000000000"}}'; do
   row "$(( $(wc -l < "$fx/rows") + 1 ))" statements/malformed.lean "bad" ".prereqs = $spec"
+  bad_count=$((bad_count+1))
 done
+for path in '../statements/a.lean' '/statements/a.lean' 'statements/../a.lean' 'statements/a..b.lean' \
+  'proofs/a.lean' 'tools/check.sh' 'statements/.hidden/a.lean' 'statements/a/b/c/d/e/f/g/h/i/a.lean' \
+  $'statements/a.lean\nreductions/x.lean' $'statements/a.lean\n' $'statements/a.lean\r'; do
+  for shape in array map; do
+    spec=$(jq -nc --arg p "$path" --arg b "$ablob" --arg shape "$shape" 'if $shape == "map" then {($p): $b} else [{path: $p, blob: $b, module: "M"}] end')
+    row "$(( $(wc -l < "$fx/rows") + 1 ))" statements/malformed.lean "bad" ".prereqs = $spec"
+    bad_count=$((bad_count+1))
+  done
+done
+for blob in '000000000000000000000000000000000000000' '00000000000000000000000000000000000000000' 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' $'0000000000000000000000000000000000000000\n'; do
+  spec=$(jq -nc --arg b "$blob" '[{path: "statements/a.lean", blob: $b, module: "M"}]')
+  row "$(( $(wc -l < "$fx/rows") + 1 ))" statements/malformed.lean "bad" ".prereqs = $spec"
+  bad_count=$((bad_count+1))
+done
+row "$(( $(wc -l < "$fx/rows") + 1 ))" statements/malformed.lean "bad" 'del(.prereqs)'; bad_count=$((bad_count+1))
 publish; onmain "structural change" "statements/a.lean=changed"; base=$(omain); run
 [[ $RC == 0 && $(omain) == "$base" && ! -s $MOCK_SITE/mirrored.log ]] || fail "prereqs validation: mirrored/reported"
-[[ $(grep -c malformed\ signed\ prereqs "$fx/err") == 13 && $(wc -l < "$fx/bc/mirror.skip") == 2 ]] || fail "prereqs validation: malformed or structural paths not held"
+[[ $(grep -c malformed\ signed\ prereqs "$fx/err") == "$bad_count" && $(wc -l < "$fx/bc/mirror.skip") == 2 ]] || fail "prereqs validation: malformed or structural paths not held"
+setup; row 1 statements/empty_map.lean "empty map" '.prereqs = {}'; publish; run
+[[ $RC == 0 && $(landed_files "$main0" "$(omain)") == 'statements/empty_map.lean ' ]] || fail "prereqs validation: empty map held"
 
 # failed helpers and matching errors fail closed, even when they print output before failing
-for helper in catalogue catalogue_empty prerequisite1 prerequisite2 prerequisite_empty prerequisite_self prerequisite_cycle statement2 grep diff_tree; do
+for helper in catalogue catalogue_empty prerequisite1 prerequisite2 prerequisite_empty prerequisite_self prerequisite_cycle statement2 diff_tree; do
   setup; row 1 proofs/Z.lean "new"; row 2 proofs/old.lean "old proof"$'\n'; publish
   case $helper in
     catalogue) echo 'catalogue_files() { echo content/proposals/Z.json; return 2; }' >> "$fx/repo/tools/batch_lib.sh" ;;
@@ -331,10 +379,6 @@ EOF
       ;;
     diff_tree) cat >> "$fx/repo/tools/batch_lib.sh" <<'EOF'
 git() { if [[ " $* " == *" diff-tree "* ]]; then return 2; fi; command git "$@"; }
-EOF
-      ;;
-    grep) cat >> "$fx/repo/tools/batch_lib.sh" <<'EOF'
-grep() { if [[ $1 == -q && $2 == '[^[:space:]]' ]]; then echo content/proposals/Z.json; return 2; fi; command grep "$@"; }
 EOF
       ;;
   esac
@@ -702,9 +746,16 @@ advance_main 600; reclone; AGO=$((10*86400)) row 1 proofs/capped.lean "old"; pub
 ACCEPT_MIRROR_HISTORY_DAYS=2 run
 [[ $RC == 0 && ! -s $fx/bc/mirror.skip && ! -s $MOCK_SITE/mirrored.log ]] || fail "window knob: old env did not hold"
 
-# Consecutive-pass counters survive fresh processes. BOTH defaults (12 passes AND 24 hours) are required.
+# Simulate workflow job replacement: only the cached state file survives into a fresh BC directory.
+restore_mirror_job() {
+  cp "$fx/bc/mirror.inconclusive" "$fx/cached-inconclusive"
+  rm -rf "${fx:?}/bc"; mkdir -p "$fx/bc"
+  cp "$fx/cached-inconclusive" "$fx/bc/mirror.inconclusive"
+}
+# Counters survive fresh jobs. BOTH defaults (12 observations AND 24 hours) are required.
 setup; row 1 proofs/persist.lean "missing" '.env_commit = "4444444444444444444444444444444444444444"'; publish
 for pass in $(seq 1 12); do
+  (( pass == 1 )) || restore_mirror_job
   run
   [[ $RC == 0 && ! -s $fx/bc/mirror.skip ]] || fail "counter pass $pass: skipped before 24 hours"
 done
@@ -716,8 +767,31 @@ import sys, time
 p = Path(sys.argv[1]); lines = p.read_text().splitlines(); fields = lines[1].split()
 fields[2] = str(int(time.time()) - 86401); lines[1] = "\t".join(fields); p.write_text("\n".join(lines)+"\n")
 PYSTATE
+restore_mirror_job
 run
 [[ $RC == 0 && $(cut -f3 "$fx/bc/mirror.skip") == basis_inconclusive_limit:tree_unavailable ]] || fail "counter: aged repeated failure not skip-listed"
+
+# Pagination leaves unvisited rows' streaks intact; neither row may skip until its streak is aged.
+setup
+row 1 proofs/stuck1.lean "stuck1" '.env_commit = "4444444444444444444444444444444444444444"'
+row 2 proofs/stuck2.lean "stuck2" '.env_commit = "5555555555555555555555555555555555555555"'; publish
+for pass in $(seq 1 9); do
+  ACCEPT_MIRROR_MAX=1 ACCEPT_MIRROR_ROUNDS=1 ACCEPT_MIRROR_INCONCLUSIVE_PASSES=3 ACCEPT_MIRROR_INCONCLUSIVE_HOURS=2 run
+  [[ $RC == 0 && ! -s $fx/bc/mirror.skip ]] || fail "paginated counters: early skip at pass $pass"
+done
+awk 'NR > 1 { if ($2 != 3) exit 1; n++ } END { if (n != 2) exit 1 }' "$fx/bc/mirror.inconclusive" || fail "paginated counters: both rows must reach 3"
+python3 -I - "$fx/bc/mirror.inconclusive" <<'PYSTATE'
+from pathlib import Path
+import sys, time
+p = Path(sys.argv[1]); lines = p.read_text().splitlines()
+for i in range(1, len(lines)):
+    fields = lines[i].split(); fields[2] = str(int(time.time()) - 7201); lines[i] = "\t".join(fields)
+p.write_text("\n".join(lines) + "\n")
+PYSTATE
+for pass in 1 2 3; do
+  ACCEPT_MIRROR_MAX=1 ACCEPT_MIRROR_ROUNDS=1 ACCEPT_MIRROR_INCONCLUSIVE_PASSES=3 ACCEPT_MIRROR_INCONCLUSIVE_HOURS=2 run
+done
+[[ $RC == 0 && $(grep -c 'basis_inconclusive_limit:' "$fx/bc/mirror.skip") == 2 && ! -s $MOCK_SITE/mirrored.log ]] || fail "paginated counters: aged rows not both skip-listed"
 
 # A killed tree fetch cannot strand workspace shallow.lock, including across process restarts.
 setup; advance_main 600; reclone; row 1 proofs/lock.lean "lock"; publish
@@ -753,7 +827,7 @@ for unavailable in budget deadline history_error history_timeout trees_error ini
   row 1 proofs/retry.lean "one"; row 2 proofs/old.lean "old proof"$'\n'; publish
   mkdir -p "$fx/bin"; rm -f "$fx/recovery-failed" "$fx/failed-init"
   case $unavailable in
-    budget) sed 's/BASIS_LEFT=120;/BASIS_LEFT=0;/g' "$here/tools/accept_mirror.sh" > "$fx/repo/tools/accept_mirror.sh" ;;
+    budget) sed 's/BASIS_LEFT=$BASIS_NETWORK_S;/BASIS_LEFT=0;/g' "$here/tools/accept_mirror.sh" > "$fx/repo/tools/accept_mirror.sh" ;;
     deadline) sed 's/basis_cap() {.*/basis_cap() { BASIS_CAP=0; return/' "$here/tools/accept_mirror.sh" > "$fx/repo/tools/accept_mirror.sh" ;;
   esac
   cat > "$fx/bin/git" <<EOF
@@ -817,7 +891,7 @@ for bad in history_error slow_tree; do
   advance_main 600; base=$(omain); reclone; publish
   mkdir -p "$fx/bin"; rm -f "$fx/env-order" "$fx/shared-fail"
   # A configured six-second tree timeout leaves the other env a turn within twelve seconds.
-  sed -e 's/BASIS_LEFT=120;/BASIS_LEFT=12;/g' "$here/tools/accept_mirror.sh" > "$fx/repo/tools/accept_mirror.sh"
+  sed -e 's/BASIS_LEFT=$BASIS_NETWORK_S;/BASIS_LEFT=12;/g' "$here/tools/accept_mirror.sh" > "$fx/repo/tools/accept_mirror.sh"
   cat > "$fx/bin/git" <<EOF
 #!/usr/bin/env bash
 if [[ " \$* " == *" fetch "*" --depth=1 "* ]]; then
@@ -1087,7 +1161,7 @@ for skew in normal same_second backwards; do
   stamp=$(date -u -d '1 hour' +%Y-%m-%dT%H:%M:%SZ)
   [[ $skew != same_second ]] || stamp="$(git -C "$fx/seed" log -1 --format=%cI)"
   [[ $skew != backwards ]] || stamp=$(date -u -d '1 hour ago' +%Y-%m-%dT%H:%M:%SZ)
-  GIT_COMMITTER_DATE="$stamp" onmain "intermediate main" "unwatched=intermediate"
+  GIT_COMMITTER_DATE="$stamp" onmain "intermediate main" "statements/ahead.lean=own prerequisite"
   GIT_COMMITTER_DATE="$stamp" onmain "new main" "unwatched=newer"
   ENV0=$(omain); base=$ENV0; row 1 proofs/ahead.lean "ahead"; publish
   mkdir -p "$fx/bin"
@@ -1101,6 +1175,7 @@ EOF_GIT
   chmod +x "$fx/bin/git"; PATH="$fx/bin:$PATH" run
   [[ $RC == 0 && $(omain) == "$base" && ! -s $fx/bc/mirror.skip && ! -s $MOCK_SITE/mirrored.log ]] || fail "ahead ($skew): skipped/mirrored"
   grep -q basis_unchecked "$fx/err" || fail "ahead ($skew): not inconclusive"
+  awk 'NR == 2 { if ($2 != 1) exit 1; found=1 } END { if (!found) exit 1 }' "$fx/bc/mirror.inconclusive" || fail "ahead ($skew): not counted"
   rm -rf "$fx/bin"; run
   [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/ahead.lean ' ]] || fail "ahead ($skew): unchanged row not recovered on current main"
 done
@@ -1230,7 +1305,66 @@ done
 [[ $(wc -l < "$fx/bc/mirror.inconclusive") == 1 ]] || fail "slow trees: success did not reset counters"
 rm -rf "$fx/bin"
 
-# Counters count a row/reason once per pass, reset after a gap/success, and have bounded, atomic storage.
+# Combined 80-second graph + 50-second trees used to leave every env with only 40 seconds.
+# A deterministic clock models that latency while real Git installs trees only on a sufficient allowance.
+SEED_OLD=1 setup; advance_main 610; base=$(omain); reclone
+mapfile -t combinedenvs < <(git --git-dir="$fx/origin.git" rev-list --reverse --max-count=3 main~600)
+mkdir -p "$fx/bin"; : > "$fx/combined-allocations"; date +%s > "$fx/combined-clock"
+cat > "$fx/bin/timeout" <<EOF_TIMEOUT
+#!/usr/bin/env bash
+cost=0; kind=local
+if [[ " \$* " == *" fetch "*" --filter=tree:0 "* ]]; then cost=80; kind=graph
+elif [[ " \$* " == *" fetch "*" --depth=1 "* ]]; then cost=50; kind=tree; fi
+if (( cost )); then
+  cap=\$3
+  echo "\$kind \$cap \${@: -1}" >> "$fx/combined-allocations"
+  now=\$(cat "$fx/combined-clock")
+  if (( cap < cost )); then echo \$((now+cap)) > "$fx/combined-clock"; exit 124; fi
+  echo \$((now+cost)) > "$fx/combined-clock"
+fi
+exec "$REALTIMEOUT" "\$@"
+EOF_TIMEOUT
+chmod +x "$fx/bin/timeout"
+combined_probe() {
+  date() { if [[ $* == +%s ]]; then cat "$fx/combined-clock"; else command date "$@"; fi; }
+  LIVE=$base; local i now; now=$(date +%s)
+  [[ ${COMBINED_DEADLINE:-0} != 1 ]] || deadline=$((now+65+100))
+  for ((i=0; i<${#combinedenvs[@]}; i++)); do
+    SEQ+=("$((i+1))"); PATHS+=("proofs/combined$i.lean"); SENV+=("${combinedenvs[$i]}")
+    ACC+=("$((now-3600+i))"); BLOB+=(1111111111111111111111111111111111111111)
+  done
+  basis_on_live > "$fx/combined-out" || return 1
+  echo "${#HELD[@]}" > "$fx/combined-held"
+}
+for pass in 1 2 3; do
+  PATH="$fx/bin:$PATH" basis_probe combined_probe || fail "combined latency: basis failed"
+  [[ $(cat "$fx/combined-held") == "$((3-pass))" && ! -s $fx/bc/mirror.skip ]] || fail "combined latency: envs stalled on pass $pass"
+done
+awk '$1 == "graph" { if ($2 != 90) exit 1; first=1; next } first && $1 == "tree" { if ($2 != 60) exit 1; first=0; n++ } END { if (n != 3) exit 1 }' "$fx/combined-allocations" || fail "combined latency: full env attempt not reserved"
+[[ $(awk '$1 == "tree" && $2 == 60 {print $3}' "$fx/combined-allocations") == "$(printf '%s\n' "${combinedenvs[@]}")" ]] || fail "combined latency: not oldest first"
+[[ $(wc -l < "$fx/bc/mirror.inconclusive") == 1 ]] || fail "combined latency: successful rows kept counters"
+reclone; : > "$fx/combined-allocations"
+PATH="$fx/bin:$PATH" ACCEPT_MIRROR_ENV_S=120 basis_probe combined_probe || fail "combined latency: configured allowance failed"
+[[ $(cat "$fx/combined-held") == 1 && $(awk '$1 == "tree" {print $2; exit}' "$fx/combined-allocations") == 120 ]] || fail "combined latency: configured env allowance not reserved"
+# Local graph setup is not allowed to eat the reserved allowance either.
+cat > "$fx/bin/git" <<EOF_GIT
+#!/usr/bin/env bash
+if [[ " \$* " == *" init "*"mirror-ancestry."* ]]; then
+  now=\$(cat "$fx/combined-clock"); echo \$((now+20)) > "$fx/combined-clock"
+fi
+exec "$REALGIT" "\$@"
+EOF_GIT
+chmod +x "$fx/bin/git"
+reclone; : > "$fx/combined-allocations"
+PATH="$fx/bin:$PATH" basis_probe combined_probe || fail "combined latency: graph setup basis failed"
+[[ $(cat "$fx/combined-held") == 2 && $(awk '$1 == "tree" {print $2; exit}' "$fx/combined-allocations") == 60 ]] || fail "combined latency: graph setup consumed reserved attempt"
+rm -f "$fx/bin/git"
+reclone; : > "$fx/combined-allocations"
+PATH="$fx/bin:$PATH" COMBINED_DEADLINE=1 basis_probe combined_probe || fail "combined latency: deadline basis failed"
+[[ $(cat "$fx/combined-held") == 3 && $(awk '$1 == "tree" {print $2}' "$fx/combined-allocations") == 20 ]] || fail "combined latency: deadline did not cap reserved attempt"
+rm -rf "$fx/bin"
+
+# Counters count a row once per invocation, survive gaps/reason changes, reset on success, and have bounded storage.
 state_probe() {
   local seq=1 blob=1111111111111111111111111111111111111111 now=1800000000 rc=0
   [[ $BASIS_RETRY_N == 3 && $BASIS_RETRY_H == 2 ]] || return 1
@@ -1240,16 +1374,34 @@ state_probe() {
   [[ ${BASIS_RETRIES[$seq:$blob:budget]} == "1 $now 1" ]] || return 1
   BASIS_PASS=2; basis_inconclusive "$seq" "$blob" budget "$((now+7200))" && return 1
   BASIS_PASS=3; basis_inconclusive "$seq" "$blob" budget "$((now+7201))" || return 1
-  BASIS_PASS=5; basis_inconclusive "$seq" "$blob" budget "$((now+7202))" && return 1
-  [[ ${BASIS_RETRIES[$seq:$blob:budget]} == "1 $((now+7202)) 5" ]] || return 1
+  BASIS_PASS=5; basis_inconclusive "$seq" "$blob" budget "$((now+7202))" || return 1
+  [[ ${BASIS_RETRIES[$seq:$blob:budget]} == "3 $now 5" ]] || return 1
+  basis_inconclusive "$seq" "$blob" tree_unavailable "$((now+7203))" || return 1
+  [[ ${BASIS_RETRIES[$seq:$blob:tree_unavailable]} == "3 $now 5" && ${#BASIS_RETRIES[@]} == 1 ]] || return 1
   basis_reset_row "$seq" "$blob"; [[ ${#BASIS_RETRIES[@]} == 0 ]] || return 1
   local i
   for ((i=1; i<=10005; i++)); do BASIS_RETRIES[$i:$blob:budget]="1 $now $i"; done
+  BASIS_PASS=10005
   basis_state_save || return 1
   [[ $(wc -l < "$BC/mirror.inconclusive") == 10001 ]] || return 1
   [[ $(sed -n '2p' "$BC/mirror.inconclusive") == 6:* ]] || return 1
   BASIS_RETRIES=(); basis_state_load
   [[ ${#BASIS_RETRIES[@]} == 10000 ]] || return 1
+  # Missing, corrupt, unknown-version, truncated and oversized restored files all start fresh.
+  local bad
+  for bad in missing header row version truncated partial oversized; do
+    case $bad in
+      missing) rm -f "$BC/mirror.inconclusive" ;;
+      header) printf 'bad 5\n%s\t3\t%s\t5\n' "$seq:$blob:budget" "$now" > "$BC/mirror.inconclusive" ;;
+      row) printf 'v1 5\ncorrupt\n' > "$BC/mirror.inconclusive" ;;
+      version) printf 'v2 5\n' > "$BC/mirror.inconclusive" ;;
+      truncated) printf 'v1' > "$BC/mirror.inconclusive" ;;
+      partial) printf 'v1 5\ncorrupt' > "$BC/mirror.inconclusive" ;;
+      oversized) head -c 2000001 /dev/zero > "$BC/mirror.inconclusive" ;;
+    esac
+    basis_state_load
+    [[ $BASIS_PASS == 1 && ${#BASIS_RETRIES[@]} == 0 ]] || return 1
+  done
 }
 ACCEPT_MIRROR_INCONCLUSIVE_PASSES=3 ACCEPT_MIRROR_INCONCLUSIVE_HOURS=2 basis_probe state_probe || fail "persistent counter: count, reset, age or size bound"
 
@@ -1273,7 +1425,7 @@ perf_probe() {
   [[ ${#BASIS_WATCHED[@]} == 2000 ]] || return 1
   LIVE=$nextlive; BASIS_LEFT=0
   basis_on_live >> "$fx/perf-out"
-  [[ ${#HELD[@]} == 0 && $BASIS_LEFT == 120 && ${#BASIS_TREE[@]} == 3 ]] || return 1
+  [[ ${#HELD[@]} == 0 && $BASIS_LEFT == "$BASIS_NETWORK_S" && ${#BASIS_TREE[@]} == 3 ]] || return 1
   echo "basis performance: 2,000 rows, 3 envs, 2 LIVEs, $((SECONDS-start))s, $(wc -l < "$fx/perf-git") Git calls"
 }
 PATH="$fx/bin:$PATH" basis_probe perf_probe || fail "performance: 2,000 rows held/cache or retry budget lost"
@@ -1457,6 +1609,15 @@ assert m["env"]["ACCEPT_MIRROR_KEYS"] == "${{ vars.ACCEPT_MIRROR_KEYS }}", m["en
 txt = yaml.safe_dump(m)
 assert "ACCEPT_MIRROR_ALLOW_TEST_KEYS" not in txt and "bash tools/accept_mirror.sh" in txt, "test keys or no tool"
 st = {s.get("name"): s for s in m["steps"]}
+restore = st["Restore mirror inconclusive history"]; save = st["Save mirror inconclusive history"]
+prefix = "accept-mirror-inconclusive-v1-${{ github.ref }}-"
+assert restore["uses"] == "actions/cache/restore@v4" and save["uses"] == "actions/cache/save@v4"
+assert restore["with"]["key"] == save["with"]["key"] == prefix + "${{ github.run_id }}-${{ github.run_attempt }}"
+assert restore["with"]["restore-keys"] == prefix
+assert restore["with"]["path"] == save["with"]["path"] == "${{ runner.temp }}/mirror/bc/mirror.inconclusive"
+assert restore["continue-on-error"] is True and save["continue-on-error"] is True
+assert "always()" in save["if"] and "steps.mirror.outcome != 'skipped'" in save["if"]
+assert m["steps"].index(restore) < m["steps"].index(st["Mirror the accepted files"]) < m["steps"].index(save) < m["steps"].index(st["Start this lane again"])
 assert 'if [[ -z ${ACCEPT_MIRROR_KEYS:-} ]]; then' in st["The job's start"]["run"], "keys not required at the start"
 c = [s for s in m["steps"] if s.get("name", "").startswith("Main with history")]
 assert len(c) == 1 and "--depth 500" in c[0]["run"] and "--filter=blob:none" in c[0]["run"] and "timeout -k 10 420 git clone" in c[0]["run"], c
