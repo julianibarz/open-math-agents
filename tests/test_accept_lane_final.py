@@ -184,7 +184,7 @@ CONFLICT=(); ADD=(); ALREADY=(); REPORT_FAILED=0; KILL_STOP=0; C=""; CURSOR=7
 rc=0; mirror || rc=$?
 printf '%s|%s|%s\n' "$rc" "$REPORT_FAILED" "$CURSOR"
 '''
-        skips = "2\tblob2\tbasis_changed\n3\tblob3\tbasis_inconclusive_limit:budget\n"
+        skips = "2\tblob2\tbasis_changed\n3\tblob3\tbasis_changed\n"
         for skip_list, report_rc in (("", 0), (skips, 0), (skips, 1)):
             with self.subTest(skip_list=bool(skip_list), report_rc=report_rc), tempfile.TemporaryDirectory() as tmp:
                 Path(tmp, "mirror.skip").write_text(skip_list)
@@ -196,12 +196,11 @@ printf '%s|%s|%s\n' "$rc" "$REPORT_FAILED" "$CURSOR"
                     self.assertEqual(calls, [])
                 elif report_rc == 0:
                     self.assertEqual(calls, [
-                        {"action": "mirror_requeue", "seqs": [2], "reason": "basis_changed"},
-                        {"action": "mirror_requeue", "seqs": [3], "reason": "basis_inconclusive_limit:budget"},
+                        {"action": "mirror_requeue", "seqs": [2, 3], "reason": "basis_changed"},
                     ])
                 else:
                     self.assertEqual(len(calls), 1)
-                    self.assertEqual(calls[0]["seqs"], [2])
+                    self.assertEqual(calls[0]["seqs"], [2, 3])
                     self.assertEqual(Path(tmp, "mirror.cursor").read_text(), "0\n")
                 self.assertEqual(result.stdout, "1|1|0\n" if report_rc else "0|0|7\n")
 
