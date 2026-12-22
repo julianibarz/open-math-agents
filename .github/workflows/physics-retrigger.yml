@@ -14,8 +14,8 @@
 # Load: each reopen starts one physics-check run (evidence/physics changes start no other workflow: test.yml and
 # codeql-python.yml ignore them). 5 per run, at most 6 runs an hour: at most 30 checks an hour. Raise the variable once
 # the runner queue shows room.
-# Without the App, a maintainer runs it with their own gh login:
-#   REPO=lefttosolve2/open-math-agents python3 -I tools/physics_merge.py --retrigger-only
+# Only with the App's token (GH_READ_TOKEN): recovery reopens only a close made by lefttosolve-merger[bot], so a run with
+# a personal gh login is refused before any change.
 name: physics-retrigger
 on:
   schedule:

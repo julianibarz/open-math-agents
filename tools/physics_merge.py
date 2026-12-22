@@ -43,7 +43,7 @@ record comment, else from the merge commit's message.
 
 Switch: the first line of .github/physics-merge on main: off | dry N | apply N (N merges at most per run).
 dry: reads and reports only; it makes NO write at all (no comment, label, merge, close or reopen).
---retrigger-only: a maintainer's explicit command: only re-triggers (close/reopen) pull requests whose run was
+--retrigger-only: (the App's token in GH_READ_TOKEN required: a personal login is refused) only re-triggers (close/reopen) pull requests whose run was
 skipped by the former gate, once each (label physics-retriggered); merges nothing. In apply mode the pass re-triggers
 too. Exit status 0 unless the tool failed or a pull request could not be reopened.
 Re-trigger order: at most PHYSICS_RETRIGGER_MAX per pass (0: none). The pull requests listed in .github/physics-priority
@@ -1316,7 +1316,7 @@ def run_pass(gh, mode, limit, root, out, retrigger_token=None, retrigger_max=20,
 
 def main(argv):
     ap = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
-    ap.add_argument("--retrigger-only", action="store_true", help="only close/reopen, once each, pull requests whose check was skipped (with your own gh login)")
+    ap.add_argument("--retrigger-only", action="store_true", help="only close/reopen, once each, pull requests whose check was skipped (the App's token in GH_READ_TOKEN)")
     ap.add_argument("--scheduled", action="store_true",
                     help="with --retrigger-only: the scheduled job; re-triggers only while the switch is apply")
     ap.add_argument("--max-calls", type=int, default=int(os.environ.get("PHYSICS_MERGE_MAX_CALLS", "400")))
@@ -1334,7 +1334,13 @@ def main(argv):
         print(f"physics-merge: {mode} (.github/physics-merge): the scheduled re-trigger job runs in apply mode only")
         return 0
     if a.retrigger_only:
-        mode, limit, rt = "retrigger", 0, rt or wt or AMBIENT
+        # only the App (GH_READ_TOKEN: lefttosolve-merger[bot], MERGER_BOT) closes and reopens: recovery reopens only a
+        # close by that App, so a close made with a person's login whose answer was lost would stay closed for good
+        if not rt or rt == wt:
+            print("physics-merge: --retrigger-only needs the App's token in GH_READ_TOKEN (closes and reopens are made "
+                  f"as {MERGER_BOT} only; a personal login is refused): nothing done")
+            return 2
+        mode, limit = "retrigger", 0
         wt = wt or AMBIENT
     if mode == "off":
         print("physics-merge: off (.github/physics-merge)")

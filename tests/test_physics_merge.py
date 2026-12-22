@@ -1420,6 +1420,11 @@ with tempfile.TemporaryDirectory() as d:
     ok(pm.main(["--retrigger-only", "--scheduled"]) == 0 and _seen["mode"] == "retrigger" and _seen["retrigger_token"] == "app"
        and _seen["retrigger_max"] == 5 and _seen["deadline"] == 1600 and _seen["write"] == "t",
        "scheduled re-trigger job under apply: retrigger mode, App token, the cap, a deadline from the job's start")
+    _seen.clear()
+    for env in ({"GH_READ_TOKEN": ""}, {"GH_READ_TOKEN": "t"}):   # (none, or the write token itself: a personal login)
+        saved = os.environ.get("GH_READ_TOKEN"); os.environ.update(env)
+        ok(pm.main(["--retrigger-only"]) == 2 and not _seen, f"--retrigger-only without the App's token ({env}): refused, nothing done")
+        os.environ["GH_READ_TOKEN"] = saved
     pm.run_pass = _real_pass
     pm.subprocess.run = lambda *a, **k: _P(1, err=b"HTTP 404: Not Found")
     ok(pm.main([]) == 1, "a failed first read that is not a rate limit still fails the run")
