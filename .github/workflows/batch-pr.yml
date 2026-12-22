@@ -929,6 +929,15 @@ jobs:
             (( t == 2 )) || sleep 30
           done
           exit 1
+      - name: Restore mirror inconclusive history
+        uses: actions/cache/restore@v4
+        if: ${{ steps.on.outputs.on == '1' }}
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: ${{ runner.temp }}/mirror/bc/mirror.inconclusive
+          key: accept-mirror-inconclusive-v1-${{ github.ref }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: accept-mirror-inconclusive-v1-${{ github.ref }}-
       - name: Mirror the accepted files
         id: mirror
         if: ${{ steps.on.outputs.on == '1' }}
@@ -952,6 +961,14 @@ jobs:
           done
           (( rc == 3 || rc == 5 )) && rc=0
           exit "$rc"
+      - name: Save mirror inconclusive history
+        uses: actions/cache/save@v4
+        if: ${{ always() && steps.on.outputs.on == '1' && steps.mirror.outcome != 'skipped' }}
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: ${{ runner.temp }}/mirror/bc/mirror.inconclusive
+          key: accept-mirror-inconclusive-v1-${{ github.ref }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Start this lane again
         if: ${{ !cancelled() && steps.on.outputs.on == '1' && steps.mirror.outcome == 'success' }}
         env:

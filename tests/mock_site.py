@@ -96,7 +96,7 @@ class H(BaseHTTPRequestHandler):
                                  "results": len(b["results"]) if isinstance(b.get("results"), list) else None, "t": time.time(), "noLocal": b.get("noLocal"), "needsLocalOnly": b.get("needsLocalOnly"),
                                  **({"newPaths": b["newPaths"]} if "newPaths" in b else {}),
                                  **({"main": b["main"]} if "main" in b else {}), **({"dead": b["dead"]} if "dead" in b else {}),
-                                 **({"limit": b["limit"], "after": b.get("after")} if b.get("action") == "mirror_pending" else {})})
+                                 **({"limit": b.get("limit"), "after": b.get("after")} if b.get("action") == "mirror_pending" else {})})
         # (MOCK_SITE_LANE_TOKEN: the accept lane's bearer token, as lib/acceptlane.ts: a body without oidc and with an
         # Authorization header is the lane's: a wrong token 401; outside claim, renew, report, accept and main_state, 403;
         # a claim id not c<14 digits>hzl<hex>, 403. The mode: accept_mode "live" (else shadow), accept_off: off (renew and

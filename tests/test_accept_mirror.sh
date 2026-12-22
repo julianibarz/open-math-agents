@@ -30,6 +30,7 @@ fail() { echo "FAIL: $*" >&2; FAILS=$((FAILS + 1)); }
 : > "$fx/gitconfig"; export GIT_CONFIG_GLOBAL="$fx/gitconfig" GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 export OMA_SITE="http://127.0.0.1:$PORT" SITE_OIDC=test-oidc
+unset ACCEPT_MIRROR_HISTORY_DAYS ACCEPT_MIRROR_ENV_S ACCEPT_MIRROR_INCONCLUSIVE_PASSES ACCEPT_MIRROR_INCONCLUSIVE_HOURS
 unset BATCH_PUSH_GAP BATCH_PUSH_STAMP ACCEPT_MIRROR_ALLOW_TEST_KEYS ACCEPT_MIRROR_MAX ACCEPT_MIRROR_PAGE ACCEPT_MIRROR_MB SITE_LAND_YIELD_CAP
 ready=0
 for i in $(seq 1 30); do curl -s -o /dev/null "$OMA_SITE/api/queue" && { ready=1; break; }; sleep 0.2; done
@@ -70,7 +71,7 @@ row() {
   b=$(git hash-object "$fx/c.tmp"); s=$(sha256sum < "$fx/c.tmp" | cut -c1-64)
   rec=$(jq -ncS --argjson q "$seq" --arg p "$p" --arg b "$b" --arg s "$s" --arg k "$KID" --arg e "$ENV0" \
     '{alg: "ed25519", v: 1, key_id: $k, seq: $q, path: $p, sha256: $s, git_blob: $b, verdict: "accepted",
-      env_commit: $e, snapshot_commit: null, expires: 1797709900, failed_check: null}' | jq -cS "$f")
+      env_commit: $e, snapshot_commit: null, prereqs: [], expires: 1797709900, failed_check: null}' | jq -cS "$f")
   if [[ ${NOSIGN:-0} != 1 ]]; then printf '%s' "$rec" > "$fx/rec"; sig=$(openssl pkeyutl -sign -inkey "$KEY" -rawin -in "$fx/rec" | base64 -w0); fi
   jq -nc --argjson q "$seq" --arg p "$p" --rawfile c "$fx/c.tmp" --arg b "$b" --arg s "$s" --arg r "$rec" --arg g "$sig" --arg k "$KID" \
     --arg at "$(date -u -d "@$(( $(date +%s) - ${AGO:-60} ))" +%Y-%m-%dT%H:%M:%S.000Z)" \
@@ -179,7 +180,7 @@ m=$(omain)
 [[ $(landed_files "$main0" "$m") == "proofs/r4.lean proofs/r9.lean " ]] || fail "fields: landed $(landed_files "$main0" "$m"): $(cat "$fx/err")"
 msg=$(git --git-dir="$fx/origin.git" log -1 --format=%B "$m")
 grep -qx 'Land-audit: leanfast proofs/r4.lean 2222222222222222222222222222222222222222' <<< "$msg" || fail "fields: snapshot_commit not used: $msg"
-grep -q 'receipt 5 (proofs/r5.lean): basis_changed, the receipt has no signed env_commit' "$fx/err" || fail "fields: the row's envCommit (unsigned) taken as the basis: $(grep 'receipt 5' "$fx/err")"
+grep -q 'receipt 5 (proofs/r5.lean): basis_unchecked, the receipt has no signed env_commit' "$fx/err" || fail "fields: the row's envCommit (unsigned) taken as the basis: $(grep 'receipt 5' "$fx/err")"
 grep -qx "Land-audit: leanfast proofs/r9.lean $ENV0" <<< "$msg" || fail "fields: env_commit not used: $msg"
 ! grep -qE '^Land-audit: leanfast \S+$' <<< "$msg" || fail "fields: a commitless Land-audit line"
 grep -q 'receipt 1 (proofs/r1.lean): no readable receipt record' "$fx/err" || fail "fields: record null not logged"
@@ -222,7 +223,7 @@ grep -q 'receipt 4 (proofs/Z.lean): basis_changed, .*statements/Z.lean' "$fx/err
 grep -q 'receipt 7 (proofs/F.lean): basis_unchecked, env_commit 444444444444 ancestry inconclusive' "$fx/err" || fail "basis: an env_commit outside the clone not held"
 grep -q 'receipt 8 (proofs/S.lean): basis_unchecked, env_commit 555555555555 ancestry inconclusive' "$fx/err" || fail "basis: receipt 8: $(grep 'receipt 8' "$fx/err")"
 [[ $(grep -c '^::warning title=Accept mirror held (basis changed)::' "$fx/out") == 4 ]] || fail "basis: warnings: $(grep -c 'held (basis' "$fx/out")"
-[[ $(jq -sc '[.[].seqs[]] | sort' "$MOCK_SITE/mirror_requeued.log") == '[1,2,3,4,7,8]' ]] || fail "basis: changed and inconclusive rows not requeued"
+[[ $(jq -sc '[.[].seqs[]] | sort' "$MOCK_SITE/mirror_requeued.log") == '[1,2,3,4]' ]] || fail "basis: requeue must include only changed rows, not inconclusive holds"
 [[ $(cut -f3 "$fx/bc/mirror.skip" | grep -c '^basis_changed$') == 4 ]] || fail "basis: not noted in mirror.skip: $(cat "$fx/bc/mirror.skip")"
 # Every checker input change holds all file kinds; the large-proof allowlist applies only to proofs.
 for rule in tools/lint.py data/catalog.json data/extra.json data/extra2.json data/extra3.json.gz \
@@ -299,8 +300,86 @@ for spec in 'proofs/Z.R1.H1.lean:statements/Z.lean:edit' 'proofs/Z.R1.H1.lean:st
   done
 done
 
+# Real hz1 prerequisite shape copied from the site's tests/hz1_test_receipts.json, including its nested path.
+# Only the fixture blob is replaced with the local tree's blob before signing; the production object shape stays.
+site_prereqs='[{"blob":"0000000000000000000000000000000000000000","module":"OMAStatements.TestOnly.Sample","path":"statements/TestOnly/Sample.lean"}]'
+for shape in array map; do
+  for change in unchanged changed; do
+    setup; onmain "fixture dependency" "statements/TestOnly/Sample.lean=sample"
+    ENV0=$(omain); depblob=$(git -C "$fx/seed" rev-parse HEAD:statements/TestOnly/Sample.lean)
+    prereqs=$(jq -c --arg b "$depblob" '.[0].blob = $b' <<< "$site_prereqs")
+    if [[ $shape == map ]]; then prereqs=$(jq -c 'map({key: .path, value: .blob}) | from_entries' <<< "$prereqs")
+    else prereqs=$(jq -c '. + .' <<< "$prereqs"); fi   # duplicate paths are watched once
+    row 1 proofs/fixture.lean "fixture proof" ".prereqs = $prereqs"; publish
+    [[ $change != changed ]] || onmain "fixture changed" "statements/TestOnly/Sample.lean=changed"
+    base=$(omain); run
+    if [[ $change == unchanged ]]; then
+      [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/fixture.lean ' && ! -s $fx/bc/mirror.skip ]] || fail "hz1 prereqs ($shape): unchanged dependency held"
+    else
+      [[ $RC == 0 && $(omain) == "$base" && ! -s $MOCK_SITE/mirrored.log ]] || fail "hz1 prereqs ($shape): changed dependency mirrored"
+      [[ $(cut -f3 "$fx/bc/mirror.skip") == basis_changed ]] || fail "hz1 prereqs ($shape): changed dependency not skip-listed"
+      [[ $(grep -o 'statements/TestOnly/Sample.lean' "$fx/err" | wc -l) == 1 ]] || fail "hz1 prereqs ($shape): paths not deduplicated/watched"
+    fi
+  done
+done
+
+# Signed extra/transitive imports are a UNION with the filename chain, including colliding module spellings.
+for dep in reductions/build-only.lean reductions/build_only.lean statements/transitive.lean; do
+  for present in new already; do
+    setup
+    onmain "dependencies" "statements/Z.lean=z" "reductions/build-only.lean=import Mathlib" \
+      "reductions/build_only.lean=import Mathlib" "statements/transitive.lean=statement"
+    ENV0=$(omain)
+    prereqs=$(git -C "$fx/seed" ls-tree -r HEAD -- reductions/build-only.lean reductions/build_only.lean statements/transitive.lean |
+      jq -Rsc 'split("\n") | map(select(length > 0) | capture("^[0-9]+ blob (?<blob>[0-9a-f]+)\t(?<path>.*)$") | . + {module: "M"})')
+    row 1 reductions/Z.R1.lean $'import OMAReductions.R_build_only\n' \
+      ".prereqs = $prereqs"
+    publish
+    [[ $present != already ]] || onmain "accepted bytes" "reductions/Z.R1.lean=import OMAReductions.R_build_only"
+    onmain "extra dependency changed" "$dep=changed"; base=$(omain); run
+    [[ $RC == 0 && $(omain) == "$base" && ! -s $MOCK_SITE/mirrored.log ]] || fail "signed prereqs ($dep, $present): mirrored/reported"
+    grep -q "basis_changed, .*$dep" "$fx/err" || fail "signed prereqs ($dep): missing tree diff"
+    [[ $(cut -f3 "$fx/bc/mirror.skip") == basis_changed ]] || fail "signed prereqs: not skip-listed"
+  done
+done
+# Signed lists cannot hide the structural chain; malformed lists hold instead of being silently dropped.
+setup
+row 1 proofs/a.lean "chain" '.prereqs = []'
+ablob=$(git -C "$fx/seed" rev-parse HEAD:statements/a.lean)
+row 2 statements/good.lean "good" ".prereqs = {\"statements/a.lean\": \"$ablob\"}"
+bad_count=0
+for spec in 'null' '"statements/a.lean"' '[null]' '[1]' '["statements/a.lean"]' '[{}]' \
+  '[{"path":"statements/a.lean"}]' '[{"blob":"0000000000000000000000000000000000000000"}]' \
+  '[{"path":1,"blob":"0000000000000000000000000000000000000000"}]' \
+  '[{"path":"statements/a.lean","blob":null}]' '[{"path":"statements/a.lean","blob":42}]' \
+  '[{"path":"statements/a.lean","blob":"bad"}]' '{"statements/a.lean":"bad"}' \
+  '{"statements/a.lean":null}' '{"statements/a.lean":{"blob":"0000000000000000000000000000000000000000"}}'; do
+  row "$(( $(wc -l < "$fx/rows") + 1 ))" statements/malformed.lean "bad" ".prereqs = $spec"
+  bad_count=$((bad_count+1))
+done
+for path in '../statements/a.lean' '/statements/a.lean' 'statements/../a.lean' 'statements/a..b.lean' \
+  'proofs/a.lean' 'tools/check.sh' 'statements/.hidden/a.lean' 'statements/a/b/c/d/e/f/g/h/i/a.lean' \
+  $'statements/a.lean\nreductions/x.lean' $'statements/a.lean\n' $'statements/a.lean\r'; do
+  for shape in array map; do
+    spec=$(jq -nc --arg p "$path" --arg b "$ablob" --arg shape "$shape" 'if $shape == "map" then {($p): $b} else [{path: $p, blob: $b, module: "M"}] end')
+    row "$(( $(wc -l < "$fx/rows") + 1 ))" statements/malformed.lean "bad" ".prereqs = $spec"
+    bad_count=$((bad_count+1))
+  done
+done
+for blob in '000000000000000000000000000000000000000' '00000000000000000000000000000000000000000' 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' $'0000000000000000000000000000000000000000\n'; do
+  spec=$(jq -nc --arg b "$blob" '[{path: "statements/a.lean", blob: $b, module: "M"}]')
+  row "$(( $(wc -l < "$fx/rows") + 1 ))" statements/malformed.lean "bad" ".prereqs = $spec"
+  bad_count=$((bad_count+1))
+done
+row "$(( $(wc -l < "$fx/rows") + 1 ))" statements/malformed.lean "bad" 'del(.prereqs)'; bad_count=$((bad_count+1))
+publish; onmain "structural change" "statements/a.lean=changed"; base=$(omain); run
+[[ $RC == 0 && $(omain) == "$base" && ! -s $MOCK_SITE/mirrored.log ]] || fail "prereqs validation: mirrored/reported"
+[[ $(grep -c malformed\ signed\ prereqs "$fx/err") == "$bad_count" && $(wc -l < "$fx/bc/mirror.skip") == 2 ]] || fail "prereqs validation: malformed or structural paths not held"
+setup; row 1 statements/empty_map.lean "empty map" '.prereqs = {}'; publish; run
+[[ $RC == 0 && $(landed_files "$main0" "$(omain)") == 'statements/empty_map.lean ' ]] || fail "prereqs validation: empty map held"
+
 # failed helpers and matching errors fail closed, even when they print output before failing
-for helper in catalogue catalogue_empty prerequisite1 prerequisite2 prerequisite_empty prerequisite_self prerequisite_cycle statement2 grep diff_tree; do
+for helper in catalogue catalogue_empty prerequisite1 prerequisite2 prerequisite_empty prerequisite_self prerequisite_cycle statement2 diff_tree; do
   setup; row 1 proofs/Z.lean "new"; row 2 proofs/old.lean "old proof"$'\n'; publish
   case $helper in
     catalogue) echo 'catalogue_files() { echo content/proposals/Z.json; return 2; }' >> "$fx/repo/tools/batch_lib.sh" ;;
@@ -318,14 +397,10 @@ EOF
 git() { if [[ " $* " == *" diff-tree "* ]]; then return 2; fi; command git "$@"; }
 EOF
       ;;
-    grep) cat >> "$fx/repo/tools/batch_lib.sh" <<'EOF'
-grep() { if [[ $1 == -q && $2 == '[^[:space:]]' ]]; then echo content/proposals/Z.json; return 2; fi; command grep "$@"; }
-EOF
-      ;;
   esac
   base=$(omain); run
   [[ $RC == 0 && $(omain) == "$base" && ! -s $MOCK_SITE/mirrored.log ]] || fail "basis error ($helper): exit $RC, mirrored or reported"
-  [[ $(cut -f3 "$fx/bc/mirror.skip" | grep -c '^basis_changed$') == 2 ]] || fail "basis error ($helper): not held"
+  [[ ! -s $fx/bc/mirror.skip && $(grep -c basis_unchecked "$fx/err") == 2 ]] || fail "basis error ($helper): not held inconclusively"
   [[ $(grep -c '^::warning title=Accept mirror held' "$fx/out") == 2 ]] || fail "basis error ($helper): no warnings"
   grep -qE '(failed|exceeds 32 hops).*basis could not be read' "$fx/err" || fail "basis error ($helper): error not distinguished from a match"
 done
@@ -655,11 +730,114 @@ PATH="$fx/bin:$PATH" run
 [[ $RC == 0 && $(omain) == "$base" && ! -s "$fx/bc/mirror.skip" ]] || fail "window: missing old env skipped/mirrored"
 grep -q 'basis_unchecked' "$fx/err" || fail "window: not inconclusive"
 cmp -s "$fx/window-original.json" "$MOCK_SITE/mirror_pending.json" || fail "window: held row changed"
-rm -rf "$fx/bin"; rm -f "$MOCK_SITE/mirror_requeued.done"; run
+[[ ! -s $MOCK_SITE/mirror_requeued.log ]] || fail "window: inconclusive row requeued"
+rm -rf "$fx/bin"; run
 [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/window.lean ' ]] || fail "window: unchanged row not recovered next pass: $(tail -5 "$fx/err")"
 
+# A cached 30-day env must not poison later rounds/passes; a failed 4-day widening preserves the base graph.
+for age in 4 30; do
+  GIT_COMMITTER_DATE="$(date -u -d "$age days ago" +%Y-%m-%dT%H:%M:%SZ)" SEED_OLD=1 setup
+  oldenv=$ENV0; advance_main 1; normal=$(omain); advance_main 600; reclone
+  mkdir -p "$fx/bin"; rm -f "$fx/window-attempts"
+  cat > "$fx/bin/git" <<EOF_GIT
+#!/usr/bin/env bash
+if [[ " \$* " == *" fetch "*" --filter=tree:0 "* ]]; then
+  for arg in "\$@"; do
+    if [[ \$arg == --shallow-since=@* ]]; then
+      since=\${arg#--shallow-since=@}; echo "\$since" >> "$fx/window-attempts"
+      if (( \$(date +%s) - since > 2 * 86400 )); then touch "\$2/shallow.lock"; exit 124; fi
+    fi
+  done
+fi
+exec "$REALGIT" "\$@"
+EOF_GIT
+  chmod +x "$fx/bin/git"
+  for pass in 1 2; do
+    : > "$fx/rows"; ENV0=$oldenv; row 1 proofs/window_old.lean "old"
+    ENV0=$normal; row "$((pass+1))" "proofs/window_normal$pass.lean" "normal"; publish
+    base=$(omain); PATH="$fx/bin:$PATH" run
+    [[ $RC == 0 && $(landed_files "$base" "$(omain)") == "proofs/window_normal$pass.lean " && ! -s $fx/bc/mirror.skip ]] || fail "window isolation ($age days, pass $pass): normal row poisoned"
+    if [[ $age == 30 ]]; then
+      [[ $(wc -l < "$fx/window-attempts") == "$pass" ]] || fail "window cap: old row widened graph"
+    else
+      [[ $(wc -l < "$fx/window-attempts") == "$((pass*2))" ]] || fail "window isolation: expected base then widening"
+    fi
+    awk -v now="$(date +%s)" 'NR % 2 == 1 && now-$1 > 2*86400 { exit 1 } now-$1 > 7*86400 { exit 1 }' "$fx/window-attempts" || fail "window isolation/cap: old fetch first or exceeded 7 days"
+  done
+  rm -rf "$fx/bin"
+done
+# The max-window knob clamps even an old acceptance date; no timestamp can bypass it.
+GIT_COMMITTER_DATE="$(date -u -d '4 days ago' +%Y-%m-%dT%H:%M:%SZ)" SEED_OLD=1 setup
+advance_main 600; reclone; AGO=$((10*86400)) row 1 proofs/capped.lean "old"; publish
+ACCEPT_MIRROR_HISTORY_DAYS=2 run
+[[ $RC == 0 && ! -s $fx/bc/mirror.skip && ! -s $MOCK_SITE/mirrored.log ]] || fail "window knob: old env did not hold"
+
+# Simulate workflow job replacement: only the cached state file survives into a fresh BC directory.
+restore_mirror_job() {
+  cp "$fx/bc/mirror.inconclusive" "$fx/cached-inconclusive"
+  rm -rf "${fx:?}/bc"; mkdir -p "$fx/bc"
+  cp "$fx/cached-inconclusive" "$fx/bc/mirror.inconclusive"
+}
+# Counters survive fresh jobs. BOTH defaults (12 observations AND 24 hours) are required.
+setup; row 1 proofs/persist.lean "missing" '.env_commit = "4444444444444444444444444444444444444444"'; publish
+for pass in $(seq 1 12); do
+  (( pass == 1 )) || restore_mirror_job
+  run
+  [[ $RC == 0 && ! -s $fx/bc/mirror.skip ]] || fail "counter pass $pass: skipped before 24 hours"
+  [[ ! -s $MOCK_SITE/mirror_requeued.log ]] || fail "counter pass $pass: inconclusive row requeued before its limit"
+done
+awk 'NR == 2 { if ($2 != 12) exit 1; found=1 } END { if (!found) exit 1 }' "$fx/bc/mirror.inconclusive" || fail "counter: did not reach 12 passes"
+# Age the persisted first observation without changing the receipt or the pass count.
+python3 -I - "$fx/bc/mirror.inconclusive" <<'PYSTATE'
+from pathlib import Path
+import sys, time
+p = Path(sys.argv[1]); lines = p.read_text().splitlines(); fields = lines[1].split()
+fields[2] = str(int(time.time()) - 86401); lines[1] = "\t".join(fields); p.write_text("\n".join(lines)+"\n")
+PYSTATE
+restore_mirror_job
+run
+[[ $RC == 0 && $(cut -f3 "$fx/bc/mirror.skip") == basis_inconclusive_limit:tree_unavailable ]] || fail "counter: aged repeated failure not skip-listed"
+[[ $(jq -c '[.seqs, .reason]' "$MOCK_SITE/mirror_requeued.log") == '[[1],"basis_inconclusive_limit:tree_unavailable"]' ]] || fail "counter: skip-listed row not requeued at its limit"
+
+# Pagination leaves unvisited rows' streaks intact; neither row may skip until its streak is aged.
+setup
+row 1 proofs/stuck1.lean "stuck1" '.env_commit = "4444444444444444444444444444444444444444"'
+row 2 proofs/stuck2.lean "stuck2" '.env_commit = "5555555555555555555555555555555555555555"'; publish
+for pass in $(seq 1 9); do
+  ACCEPT_MIRROR_MAX=1 ACCEPT_MIRROR_ROUNDS=1 ACCEPT_MIRROR_INCONCLUSIVE_PASSES=3 ACCEPT_MIRROR_INCONCLUSIVE_HOURS=2 run
+  [[ $RC == 0 && ! -s $fx/bc/mirror.skip ]] || fail "paginated counters: early skip at pass $pass"
+done
+awk 'NR > 1 { if ($2 != 3) exit 1; n++ } END { if (n != 2) exit 1 }' "$fx/bc/mirror.inconclusive" || fail "paginated counters: both rows must reach 3"
+python3 -I - "$fx/bc/mirror.inconclusive" <<'PYSTATE'
+from pathlib import Path
+import sys, time
+p = Path(sys.argv[1]); lines = p.read_text().splitlines()
+for i in range(1, len(lines)):
+    fields = lines[i].split(); fields[2] = str(int(time.time()) - 7201); lines[i] = "\t".join(fields)
+p.write_text("\n".join(lines) + "\n")
+PYSTATE
+for pass in 1 2 3; do
+  ACCEPT_MIRROR_MAX=1 ACCEPT_MIRROR_ROUNDS=1 ACCEPT_MIRROR_INCONCLUSIVE_PASSES=3 ACCEPT_MIRROR_INCONCLUSIVE_HOURS=2 run
+done
+[[ $RC == 0 && $(grep -c 'basis_inconclusive_limit:' "$fx/bc/mirror.skip") == 2 && ! -s $MOCK_SITE/mirrored.log ]] || fail "paginated counters: aged rows not both skip-listed"
+[[ $(jq -sc '[.[].seqs[]] | sort' "$MOCK_SITE/mirror_requeued.log") == '[1,2]' ]] || fail "paginated counters: skip-listed rows not requeued"
+
+# A killed tree fetch cannot strand workspace shallow.lock, including across process restarts.
+setup; advance_main 600; reclone; row 1 proofs/lock.lean "lock"; publish
+mkdir -p "$fx/bin"
+cat > "$fx/bin/git" <<EOF_GIT
+#!/usr/bin/env bash
+if [[ " \$* " == *" fetch "*" --depth=1 "* ]]; then touch "$fx/ws/.git/shallow.lock"; exit 137; fi
+exec "$REALGIT" "\$@"
+EOF_GIT
+chmod +x "$fx/bin/git"; PATH="$fx/bin:$PATH" run
+[[ $RC == 0 && ! -e $fx/ws/.git/shallow.lock && ! -s $fx/bc/mirror.skip ]] || fail "killed env fetch: stale shallow lock"
+rm -rf "$fx/bin"; touch "$fx/ws/.git/shallow.lock"; base=$(omain); run
+[[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/lock.lean ' && ! -e $fx/ws/.git/shallow.lock ]] || fail "restart: stale shallow lock not recovered"
+[[ $(wc -l < "$fx/bc/mirror.inconclusive") == 1 ]] || fail "landed/basis success: counter not reset"
+
 # Missing/bad dates use the conservative fallback; they alone can never cause a negative ancestry skip.
-for date_case in absent invalid; do
+for date_case in absent invalid epoch; do
   setup
   ENV0=$(git --git-dir="$fx/origin.git" commit-tree "$(git --git-dir="$fx/origin.git" rev-parse 'main^{tree}')" -m unrelated)
   rf='del(.acceptedAt)'; [[ $date_case != invalid ]] || rf='.acceptedAt = "not-a-date"'
@@ -678,7 +856,7 @@ for unavailable in budget deadline history_error history_timeout trees_error ini
   row 1 proofs/retry.lean "one"; row 2 proofs/old.lean "old proof"$'\n'; publish
   mkdir -p "$fx/bin"; rm -f "$fx/recovery-failed" "$fx/failed-init"
   case $unavailable in
-    budget) sed 's/BASIS_LEFT=120;/BASIS_LEFT=0;/g' "$here/tools/accept_mirror.sh" > "$fx/repo/tools/accept_mirror.sh" ;;
+    budget) sed 's/BASIS_LEFT=$BASIS_NETWORK_S;/BASIS_LEFT=0;/g' "$here/tools/accept_mirror.sh" > "$fx/repo/tools/accept_mirror.sh" ;;
     deadline) sed 's/basis_cap() {.*/basis_cap() { BASIS_CAP=0; return/' "$here/tools/accept_mirror.sh" > "$fx/repo/tools/accept_mirror.sh" ;;
   esac
   cat > "$fx/bin/git" <<EOF
@@ -704,8 +882,7 @@ EOF
   fi
   [[ ! -s $fx/failed-init || ! -d $(cat "$fx/failed-init") ]] || fail "recovery: failed init leaked directory"
   rm -rf "${fx:?}/bin"; cp "$here/tools/accept_mirror.sh" "$fx/repo/tools/accept_mirror.sh"
-  [[ $(jq -sc '[.[].seqs[]] | sort' "$MOCK_SITE/mirror_requeued.log") == '[1,2]' ]] || fail "recovery ($unavailable): held rows not requeued"
-  rm -f "$MOCK_SITE/mirror_requeued.done"   # simulate normal-lane recheck/readmission
+  [[ ! -s $MOCK_SITE/mirror_requeued.log ]] || fail "recovery ($unavailable): inconclusive rows requeued"
   run
   [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/retry.lean ' ]] || fail "recovery ($unavailable), next pass: not mirrored ($RC): $(tail -5 "$fx/err")"
   [[ $(jq -sc '[.[].seqs[]] | sort' "$MOCK_SITE/mirrored.log") == '[1,2]' ]] || fail "recovery ($unavailable), next pass: not reported"
@@ -732,7 +909,7 @@ EOF
   rm -rf "${fx:?}/bin"
   [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/roundfail2.lean ' ]] || fail "round retry ($failed): later env poisoned ($RC): $(tail -5 "$fx/err")"
   [[ $(wc -l < "$fx/recovery-failed") == 2 && ! -s $fx/bc/mirror.skip ]] || fail "round retry ($failed): failure cached across rounds"
-  rm -f "$MOCK_SITE/mirror_requeued.done"   # simulate normal-lane recheck/readmission
+  [[ ! -s $MOCK_SITE/mirror_requeued.log ]] || fail "round retry ($failed): inconclusive row requeued"
   run
   [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/roundfail1.lean proofs/roundfail2.lean ' ]] || fail "round retry ($failed): first row not retried next pass"
 done
@@ -744,8 +921,8 @@ for bad in history_error slow_tree; do
   row 1 proofs/good.lean "good"; ENV0=$badenv; AGO=3600 row 2 proofs/bad.lean "bad"
   advance_main 600; base=$(omain); reclone; publish
   mkdir -p "$fx/bin"; rm -f "$fx/env-order" "$fx/shared-fail"
-  # Leave twelve seconds: one timed-out five-second tree fetch must not exhaust the other env's floor.
-  sed -e 's/BASIS_LEFT=120;/BASIS_LEFT=12;/g' -e 's/cap <= 15/cap <= 5/; s/cap=15/cap=5/' "$here/tools/accept_mirror.sh" > "$fx/repo/tools/accept_mirror.sh"
+  # A configured six-second tree timeout leaves the other env a turn within twelve seconds.
+  sed -e 's/BASIS_LEFT=$BASIS_NETWORK_S;/BASIS_LEFT=12;/g' "$here/tools/accept_mirror.sh" > "$fx/repo/tools/accept_mirror.sh"
   cat > "$fx/bin/git" <<EOF
 #!/usr/bin/env bash
 if [[ " \$* " == *" fetch "*" --depth=1 "* ]]; then
@@ -758,7 +935,7 @@ fi
 exec "$REALGIT" "\$@"
 EOF
   chmod +x "$fx/bin/git"
-  PATH="$fx/bin:$PATH" run
+  ACCEPT_MIRROR_ENV_S=6 PATH="$fx/bin:$PATH" run
   rm -rf "${fx:?}/bin"
   if [[ $bad == history_error ]]; then
     [[ $RC == 0 && $(omain) == "$base" ]] || fail "shared error: not held"
@@ -781,126 +958,151 @@ sed 's/BASIS_LIVE=$LIVE/BASIS_LIVE=$LIVE; BASIS_LEFT=0/' "$here/tools/accept_mir
 run
 [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/localgraph1.lean proofs/localgraph2.lean ' ]] || fail "local graph: budget hid cached ancestry: $(tail -5 "$fx/err")"
 
-# Count ALL effective values, including empty resets. This fixture oracle deliberately does not use get-urlmatch:
-# Git's multivalue URL query prints only one value and cannot detect duplicate Authorization request headers.
-cat > "$fx/check-auth.py" <<'PYAUTH'
-import sys
-from urllib.parse import urlsplit
-url = urlsplit("https://github.com/fixture/mirror")
-groups = {}
-entries = []
-for line in sys.stdin:
-    key, _, value = line.rstrip("\n").partition(" ")
-    groups.setdefault(key, []).append(value)
-    entries.append((key, value))
-def score(key):
-    if key == "http.extraheader": return (0, 0)
-    scope = urlsplit(key[len("http."):-len(".extraheader")])
-    if (scope.scheme, scope.hostname, scope.port or 443) != (url.scheme, url.hostname, url.port or 443): return None
-    if scope.username and scope.username != url.username: return None
-    path = scope.path.rstrip("/")
-    if url.path != path and not url.path.startswith(path + "/"): return None
-    return (len(path) + 1, bool(scope.username))
-matching = [(score(k), k) for k in groups if score(k) is not None]
-best = max(matching)[0] if matching else None
-values = [v for k, v in entries if score(k) == best] if matching else []
-effective = []
-for value in values:
-    if not value: effective = []
-    elif value.lower().startswith("authorization:"): effective.append(value)
-if effective != [sys.argv[1]]:
-    print(f"expected one authorization header; found {len(effective)}", file=sys.stderr)
-    sys.exit(1)
-PYAUTH
-# Prove the oracle catches duplicate headers (the previous get-urlmatch test passed this).
-printf '%s\n' 'http.extraheader AUTHORIZATION: basic duplicate' 'http.extraheader AUTHORIZATION: basic expected' |
-  python3 -I "$fx/check-auth.py" 'AUTHORIZATION: basic expected' 2>/dev/null && fail "auth oracle: accepted duplicates"
-printf '%s\n' 'http.extraheader AUTHORIZATION: basic stale' 'http.extraheader ' 'http.extraheader AUTHORIZATION: basic expected' |
-  python3 -I "$fx/check-auth.py" 'AUTHORIZATION: basic expected' || fail "auth oracle: ignored empty reset"
-
-# Every fetch (workspace main, env trees, graph, and lazy switch blob) gets ONE effective AUTHORIZATION header.
-for scope in scoped unscoped both repo reset tied; do
+# REAL Git HTTP requests are the auth oracle, including implicit blob fetches. No urlmatch model.
+AUTH_SERVER=""
+trap 'kill $MOCK ${AUTH_SERVER:-} 2>/dev/null; rm -rf "${fx:?}"' EXIT
+cat > "$fx/git-http.py" <<'PYHTTP'
+import http.server, json, os, subprocess, sys
+root, git, portfile, log = sys.argv[1:]
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_GET(self): self.serve()
+    def do_POST(self): self.serve()
+    def read_body(self):
+        if self.headers.get("Transfer-Encoding", "").lower() != "chunked":
+            return self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        data = bytearray()
+        while True:
+            size = int(self.rfile.readline().split(b";", 1)[0], 16)
+            if size == 0:
+                while self.rfile.readline() not in (b"\r\n", b"\n", b""): pass  # trailers
+                return bytes(data)
+            chunk = self.rfile.read(size)
+            if len(chunk) != size or self.rfile.read(2) != b"\r\n":
+                raise ValueError("incomplete chunked request")
+            data.extend(chunk)
+    def serve(self):
+        with open(log, "a") as f:
+            f.write(json.dumps({"method": self.command, "path": self.path,
+                                "auth": self.headers.get_all("Authorization", []),
+                                "encoding": self.headers.get("Content-Encoding", ""),
+                                "transfer": self.headers.get("Transfer-Encoding", ""),
+                                "length": self.headers.get("Content-Length", "")}) + "\n")
+        path, _, query = self.path.partition("?")
+        data = self.read_body()
+        env = dict(os.environ, GIT_PROJECT_ROOT=root, GIT_HTTP_EXPORT_ALL="1", PATH_INFO=path,
+                   QUERY_STRING=query, REQUEST_METHOD=self.command, REMOTE_USER="fixture",
+                   CONTENT_TYPE=self.headers.get("Content-Type", ""),
+                   CONTENT_LENGTH=str(len(data)),
+                   HTTP_CONTENT_ENCODING=self.headers.get("Content-Encoding", ""),
+                   GIT_PROTOCOL=self.headers.get("Git-Protocol", ""))
+        # http-backend decodes gzip; the CGI input must already be dechunked.
+        reply = subprocess.run([git, "http-backend"], input=data, stdout=subprocess.PIPE, env=env).stdout
+        head, _, body = reply.partition(b"\r\n\r\n")
+        headers = [line.split(b": ", 1) for line in head.split(b"\r\n") if b": " in line]
+        status = next((int(v.split()[0]) for k, v in headers if k == b"Status"), 200)
+        self.send_response(status)
+        for k, v in headers:
+            if k != b"Status": self.send_header(k.decode(), v.decode())
+        self.end_headers(); self.wfile.write(body)
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+with open(portfile, "w") as f: f.write(str(server.server_port))
+server.serve_forever()
+PYHTTP
+python3 -I "$fx/git-http.py" "$fx" "$REALGIT" "$fx/http-port" "$fx/http-requests" 2> "$fx/http-server.err" & AUTH_SERVER=$!
+http_diagnostics() {
+  local file
+  echo "HTTP auth diagnostics ($*):" >&2
+  for file in err http-server.err http-requests http-trace http-fetches; do
+    echo "--- $file (tail) ---" >&2
+    tail -80 "$fx/$file" >&2 2>/dev/null || :
+  done
+}
+for i in $(seq 1 30); do [[ -s $fx/http-port ]] && break; sleep 0.1; done
+[[ -s $fx/http-port ]] || { echo "Git HTTP server unavailable (check loopback bind permissions)" >&2; exit 1; }
+HTTP_BASE="http://127.0.0.1:$(cat "$fx/http-port")"; HTTP_ORIGIN="$HTTP_BASE/origin.git"
+# Negative control: count real duplicate Authorization headers to prove the oracle detects the original bug.
+: > "$fx/http-requests"
+git -c http.extraheader='AUTHORIZATION: basic duplicate' -c "http.$HTTP_ORIGIN.extraheader=AUTHORIZATION: basic duplicate2" \
+  ls-remote "$HTTP_ORIGIN" >/dev/null 2>&1
+python3 -I - "$fx/http-requests" <<'PYHTTP' || { fail "auth oracle: did not observe actual cross-scope duplicates"; http_diagnostics "negative control"; }
+import json, sys
+assert any(len(json.loads(line)["auth"]) == 2 for line in open(sys.argv[1]))
+PYHTTP
+for scope in empty scoped unscoped mixed reset tied; do
   for token in '' mirror-fixture-token; do
+    [[ $scope != empty || -n $token ]] || continue
     setup
     row 1 proofs/env1.lean "one"; advance_main 1; ENV0=$(omain)
-    row 2 proofs/env2.lean "two"; advance_main 2600; base=$(omain); publish; reclone
-    [[ $scope == unscoped ]] || git -C "$fx/ws" config http.https://github.com/.extraheader 'AUTHORIZATION: basic fixture-local'
-    [[ $scope == scoped ]] || git -C "$fx/ws" config http.extraheader 'AUTHORIZATION: basic fixture-local'
-    authkey=http.extraheader; [[ $scope == unscoped ]] || authkey=http.https://github.com/.extraheader
-    if [[ $scope == repo || $scope == reset ]]; then
-      authkey=http.https://github.com/fixture/mirror.extraheader
-      git -C "$fx/ws" config "$authkey" 'AUTHORIZATION: basic stale'
-      [[ $scope != reset ]] || git -C "$fx/ws" config --add "$authkey" ''
-      git -C "$fx/ws" config --add "$authkey" 'AUTHORIZATION: basic fixture-local'
+    row 2 proofs/env2.lean "two"; advance_main 600; publish; reclone
+    # The newly added switch also exercises an implicit blob fetch using inherited credentials.
+    switchblob=$(printf 'off 0\n' | git --git-dir="$fx/origin.git" hash-object -w --stdin)
+    idx="$fx/switch-index"; rm -f "$idx"
+    GIT_INDEX_FILE="$idx" git --git-dir="$fx/origin.git" read-tree main
+    printf '100644 %s\t.github/publisher-lanes\n' "$switchblob" | GIT_INDEX_FILE="$idx" git --git-dir="$fx/origin.git" update-index --add --index-info
+    tree=$(GIT_INDEX_FILE="$idx" git --git-dir="$fx/origin.git" write-tree)
+    tip=$(git --git-dir="$fx/origin.git" commit-tree "$tree" -p main -m switch)
+    git --git-dir="$fx/origin.git" update-ref refs/heads/main "$tip"; base=$(omain)
+    git -C "$fx/ws" remote set-url origin "$HTTP_ORIGIN"
+    # Configure the served repository on every setup (including unadvertised env/blob wants).
+    git -C "$fx/origin.git" config uploadpack.allowFilter true
+    git -C "$fx/origin.git" config uploadpack.allowAnySHA1InWant true
+    git -C "$fx/origin.git" config uploadpack.allowReachableSHA1InWant true
+    git -C "$fx/origin.git" config http.receivepack true
+    case $scope in
+      empty) ;;
+      scoped) git -C "$fx/ws" config "http.$HTTP_BASE/.extraheader" 'AUTHORIZATION: basic fixture-local' ;;
+      unscoped) git -C "$fx/ws" config http.extraheader 'AUTHORIZATION: basic fixture-local' ;;
+      mixed)
+        git -C "$fx/ws" config http.extraheader 'AUTHORIZATION: basic fixture-local'
+        git -C "$fx/ws" config "http.$HTTP_ORIGIN.extraheader" 'X-Custom: must not hide earlier authorization' ;;
+      reset|tied)
+        git -C "$fx/ws" config http.extraheader 'AUTHORIZATION: basic stale'
+        git -C "$fx/ws" config "http.$HTTP_ORIGIN.extraheader" 'AUTHORIZATION: basic stale2'
+        git -C "$fx/ws" config --add "http.$HTTP_ORIGIN.extraheader" ''
+        git -C "$fx/ws" config --add "http.$HTTP_ORIGIN.extraheader" 'AUTHORIZATION: basic fixture-local'
+        [[ $scope != tied ]] || git -C "$fx/ws" config "http.$HTTP_ORIGIN/.extraheader" 'X-Custom: tied scope' ;;
+    esac
+    if [[ $scope != empty ]]; then
+      git -C "$fx/ws" config "http.$HTTP_BASE/other.git.extraheader" 'AUTHORIZATION: basic wrong-path'
+      git -C "$fx/ws" config http.https://elsewhere.example/.extraheader 'AUTHORIZATION: basic wrong-host'
     fi
-    if [[ $scope == tied ]]; then
-      git -C "$fx/ws" config http.https://GITHUB.com/fixture/mirror.extraheader 'AUTHORIZATION: basic fixture-local'
-      authkey=http.https://github.com/fixture/mirror.extraheader
-    fi
-    git -C "$fx/ws" config --add "$authkey" 'X-Custom: must not hide authorization'
-    git -C "$fx/ws" config http.https://github.com/fixture/mirror-other.extraheader 'AUTHORIZATION: basic wrong-path'
-    git -C "$fx/ws" config http.https://elsewhere.example/.extraheader 'AUTHORIZATION: basic wrong-host'
-    mkdir -p "$fx/bin"; rm -f "$fx/history-init" "$fx/fetch-auth" "$fx/history-fetch" "$fx/auth-bad"
-    expected='AUTHORIZATION: basic fixture-local'
-    [[ -z $token ]] || expected="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$token" | base64 -w0)"
-    cat > "$fx/bin/git" <<EOF
+    mkdir -p "$fx/bin"; rm -f "$fx/http-requests" "$fx/http-trace" "$fx/http-fetches" "$fx/auth-argv"
+    cat > "$fx/bin/git" <<EOF_GIT
 #!/usr/bin/env bash
-if [[ " \$* " == *" remote get-url origin "* ]]; then echo https://github.com/fixture/mirror; exit 0; fi
-if [[ " \$* " == *" remote add origin "* ]]; then
-  exec "$REALGIT" -C "\$2" remote add origin "file://$fx/origin.git"
-fi
-[[ " \$* " != *" init "*"mirror-ancestry."* ]] || echo "\${@: -1}" >> "$fx/history-init"
-if [[ " \$* " == *" fetch "* ]]; then
-  echo "\$*" >> "$fx/fetch-auth"
-  cfg=(); for arg in "\$@"; do [[ \$arg == fetch ]] && break; cfg+=("\$arg"); done
-  if ! "$REALGIT" "\${cfg[@]}" config --get-regexp '^http\.(.*\.)?extraheader$' |
-      python3 -I "$fx/check-auth.py" '$expected'; then
-    echo bad >> "$fx/auth-bad"; exit 1
-  fi
-  [[ " \$* " != *AUTHORIZATION:* ]] || { echo argv >> "$fx/auth-bad"; exit 1; }
-  [[ " \$* " != *" --filter=tree:0 "* ]] || echo "\$*" >> "$fx/history-fetch"
+[[ " \$* " != *" fetch "* ]] || echo "\$*" >> "$fx/http-fetches"
+[[ " \$* " != *AUTHORIZATION:* ]] || echo bad >> "$fx/auth-argv"
+# Exercise a different URL with exactly the same environment: an empty-config GH_TOKEN must not leak.
+if [[ "$scope" == empty && " \$* " == *" fetch "* ]]; then
+  "$REALGIT" -C "\$2" ls-remote "$HTTP_BASE/outside.git" >/dev/null 2>&1 || :
 fi
 exec "$REALGIT" "\$@"
-EOF
+EOF_GIT
     chmod +x "$fx/bin/git"
-    GH_TOKEN="$token" PATH="$fx/bin:$PATH" run
-    rm -rf "${fx:?}/bin"
-    [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/env1.lean proofs/env2.lean ' ]] || fail "auth ($scope, token=$token): not mirrored ($RC): $(tail -5 "$fx/err")"
-    [[ ! -s $fx/auth-bad ]] || fail "auth ($scope): missing/duplicate/wrong header, or credential in argv"
-    [[ $(wc -l < "$fx/history-init") == 1 && ! -d $(cat "$fx/history-init") ]] || fail "shared graph: lifecycle"
-    [[ $(wc -l < "$fx/history-fetch") == 1 ]] || fail "shared graph: repeated window fetch"
-    [[ $(grep -c -- '--depth=500 ' "$fx/fetch-auth") -ge 2 && $(grep -c -- '--depth=1 ' "$fx/fetch-auth") == 2 ]] || fail "auth: did not cover all explicit fetch paths"
+    auth_fails=$FAILS
+    GH_TOKEN="$token" GIT_TRACE_CURL="$fx/http-trace" GIT_TRACE_CURL_NO_DATA=1 PATH="$fx/bin:$PATH" run
+    rm -rf "$fx/bin"
+    [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/env1.lean proofs/env2.lean ' ]] || fail "HTTP auth ($scope, token=$token): not mirrored ($RC): $(tail -5 "$fx/err")"
+    expected='basic fixture-local'
+    [[ -z $token ]] || expected="basic $(printf 'x-access-token:%s' "$token" | base64 -w0)"
+    python3 -I - "$fx/http-requests" "$fx/http-trace" "$expected" <<'PYHTTP' || fail "HTTP auth ($scope): actual headers differed"
+import json, re, sys
+requests = [json.loads(line) for line in open(sys.argv[1])]
+origin = [r for r in requests if r["path"].startswith("/origin.git/")]
+outside = [r for r in requests if not r["path"].startswith("/origin.git/")]
+assert origin and all(r["auth"] == [sys.argv[3]] for r in origin), requests
+assert all(not r["auth"] for r in outside), outside
+# Count sent header lines, rather than reading configuration or modelling Git's URL matching.
+trace = open(sys.argv[2]).read()
+assert len(re.findall(r"=> Send header: authorization:", trace, re.I)) == len(origin), trace
+PYHTTP
+    [[ ! -s $fx/auth-argv ]] || fail "HTTP auth: credentials on argv"
+    [[ $(grep -c -- '--depth=500 ' "$fx/http-fetches") -ge 2 && $(grep -c -- '--depth=1 ' "$fx/http-fetches") == 2 && $(grep -c -- '--filter=tree:0 ' "$fx/http-fetches") == 1 ]] || fail "HTTP auth: explicit fetch paths missing"
+    grep -q 'switch.*blob\|publisher-lanes.*blob fetched' "$fx/err" || fail "HTTP auth: implicit switch fetch missing"
+    (( FAILS == auth_fails )) || http_diagnostics "$scope, token=$token, exit=$RC"
   done
 done
-
-# The switch's implicit fetch inherits the same reset config, with/without a token.
-for token in '' mirror-fixture-token; do
-  setup; row 1 proofs/auth_switch.lean "switch"; publish
-  onmain "switch" ".github/publisher-lanes=off 0"
-  base=$(omain)
-  git -C "$fx/ws" config http.extraheader 'AUTHORIZATION: basic stale'
-  git -C "$fx/ws" config http.https://github.com/fixture/mirror.extraheader 'AUTHORIZATION: basic fixture-local'
-  git -C "$fx/ws" config --add http.https://github.com/fixture/mirror.extraheader 'X-Custom: after auth'
-  expected='AUTHORIZATION: basic fixture-local'
-  [[ -z $token ]] || expected="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$token" | base64 -w0)"
-  mkdir -p "$fx/bin"; rm -f "$fx/lazy-auth"
-  cat > "$fx/bin/git" <<EOF
-#!/usr/bin/env bash
-if [[ " \$* " == *" remote get-url origin "* ]]; then echo https://github.com/fixture/mirror; exit 0; fi
-if [[ " \$* " == *" remote add origin "* ]]; then
-  exec "$REALGIT" -C "\$2" remote add origin "file://$fx/origin.git"
-fi
-if [[ " \$* " == *" cat-file blob "* && \${GIT_NO_LAZY_FETCH:-} == 0 ]]; then
-  "$REALGIT" -C "\$2" config --get-regexp '^http\.(.*\.)?extraheader$' |
-    python3 -I "$fx/check-auth.py" '$expected' || exit 1
-  echo ok >> "$fx/lazy-auth"
-fi
-exec "$REALGIT" "\$@"
-EOF
-  chmod +x "$fx/bin/git"
-  GH_TOKEN="$token" PATH="$fx/bin:$PATH" run
-  [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/auth_switch.lean ' && $(cat "$fx/lazy-auth") == ok ]] || fail "auth: switch lazy fetch not covered"
-done
+kill "$AUTH_SERVER"; wait "$AUTH_SERVER" 2>/dev/null; AUTH_SERVER=""
 
 # INT/TERM during init clean the temporary directory before BASIS_REPO has been assigned.
 for signal in INT TERM; do
@@ -926,6 +1128,9 @@ done
 SEED_OLD=1 setup; advance_main 2000; ENV0=$(omain)
 row 1 proofs/jump1.lean "one"; row 2 proofs/jump2.lean "same env"
 advance_main 1; ENV0=$(omain); row 3 proofs/jump3.lean "fresh env"
+# Keep the acceptance window identical across rounds even if fixture generation crosses a clock second.
+jq -sc '.[0].acceptedAt as $at | .[] | .acceptedAt = $at' "$fx/rows" > "$fx/rows.same"
+mv "$fx/rows.same" "$fx/rows"
 advance_main 600; base=$(omain); reclone; publish
 mkdir -p "$fx/bin"; rm -f "$fx/jump-pushes" "$fx/jump-recovery" "$fx/jump-init" "$fx/jump-tip" "$fx/jump-shallow"
 cat > "$fx/bin/git" <<EOF
@@ -961,31 +1166,33 @@ rm -rf "${fx:?}/bin"
 [[ $(grep -c -- '--depth=1 --filter=blob:none' "$fx/jump-recovery") == 2 && $(wc -l < "$fx/jump-init") == 1 ]] || fail "large jump: trees refetched or graph recreated"
 [[ $(git -C "$fx/ws" rev-list --first-parent --count refs/batch/main) == 500 ]] || fail "large jump: workspace deepened"
 
-# A realistic multi-commit side branch (missing intermediate parents in the graph) is definitive with full history.
-setup
-side=$(git --git-dir="$fx/origin.git" commit-tree "$(git --git-dir="$fx/origin.git" rev-parse 'main^{tree}')" -p main -m side1)
-ENV0=$(git --git-dir="$fx/origin.git" commit-tree "$(git --git-dir="$fx/origin.git" rev-parse 'main^{tree}')" -p "$side" -m side2)
-# Advance LIVE beyond the branch timestamp so it is not potentially a newer main.
-GIT_COMMITTER_DATE="$(date -u -d '1 hour' +%Y-%m-%dT%H:%M:%SZ)" onmain "main ahead" "unwatched=later"
-main0=$(omain)
-row 1 proofs/offmain.lean "off main"; publish; run
-[[ $RC == 0 && $(omain) == "$main0" && ! -s $MOCK_SITE/mirrored.log ]] || fail "off-main env: mirrored or reported ($RC)"
-[[ $(cut -f3 "$fx/bc/mirror.skip") == basis_changed ]] || fail "off-main env: definitive failure not skipped: $(tail -4 "$fx/err")"
-
-# The same multi-commit branch is definitive in a shallow graph when it is safely past the actual boundary.
-GIT_COMMITTER_DATE="$(date -u -d '2 days ago' +%Y-%m-%dT%H:%M:%SZ)" SEED_OLD=1 setup
-GIT_COMMITTER_DATE="$(date -u -d '8 hours ago' +%Y-%m-%dT%H:%M:%SZ)" onmain "window boundary" "unwatched=boundary"
-side=$(GIT_COMMITTER_DATE="$(date -u -d '7 hours ago' +%Y-%m-%dT%H:%M:%SZ)" git --git-dir="$fx/origin.git" commit-tree "$(git --git-dir="$fx/origin.git" rev-parse 'main^{tree}')" -p main -m side1)
-ENV0=$(GIT_COMMITTER_DATE="$(date -u -d '6 hours ago' +%Y-%m-%dT%H:%M:%SZ)" git --git-dir="$fx/origin.git" commit-tree "$(git --git-dir="$fx/origin.git" rev-parse 'main^{tree}')" -p "$side" -m side2)
-advance_main 600; base=$(omain); reclone
-row 1 proofs/offmain_window.lean "off main"; publish; run
-[[ $RC == 0 && $(omain) == "$base" && $(cut -f3 "$fx/bc/mirror.skip") == basis_changed ]] || fail "off-main branch: safe shallow negative not skipped"
+# Off-main ancestry stays inconclusive with complete history AND with recent side-branch shallow boundaries.
+for graph in full shallow; do
+  if [[ $graph == shallow ]]; then SEED_OLD=1 setup; else setup; fi
+  side=$(git --git-dir="$fx/origin.git" commit-tree "$(git --git-dir="$fx/origin.git" rev-parse 'main^{tree}')" -p main -m side1)
+  ENV0=$(git --git-dir="$fx/origin.git" commit-tree "$(git --git-dir="$fx/origin.git" rev-parse 'main^{tree}')" -p "$side" -m side2)
+  if [[ $graph == shallow ]]; then
+    # A recent merged PR tip whose fork predates the window cannot turn absence into evidence.
+    fork=$(git --git-dir="$fx/origin.git" rev-list --max-parents=0 main)
+    pr=$(git --git-dir="$fx/origin.git" commit-tree "$(git --git-dir="$fx/origin.git" rev-parse 'main^{tree}')" -p "$fork" -m pr)
+    merge=$(git --git-dir="$fx/origin.git" commit-tree "$(git --git-dir="$fx/origin.git" rev-parse 'main^{tree}')" -p main -p "$pr" -m merge)
+    git --git-dir="$fx/origin.git" update-ref refs/heads/main "$merge"
+  fi
+  base=$(omain); row 1 proofs/offmain.lean "off main"; publish
+  for pass in 1 2; do
+    run
+    [[ $RC == 0 && $(omain) == "$base" && ! -s $MOCK_SITE/mirrored.log && ! -s $fx/bc/mirror.skip ]] || fail "off-main ($graph): skipped/mirrored"
+    awk -v n="$pass" 'NR == 2 { if ($2 != n) exit 1; found=1 } END { if (!found) exit 1 }' "$fx/bc/mirror.inconclusive" || fail "off-main ($graph): counter did not persist"
+  done
+done
 
 # A stale fetched LIVE must never skip-list a row accepted on its descendant (even with a skewed env clock).
-for skew in normal backwards; do
+for skew in normal same_second backwards; do
   setup; stale=$main0
   stamp=$(date -u -d '1 hour' +%Y-%m-%dT%H:%M:%SZ)
+  [[ $skew != same_second ]] || stamp="$(git -C "$fx/seed" log -1 --format=%cI)"
   [[ $skew != backwards ]] || stamp=$(date -u -d '1 hour ago' +%Y-%m-%dT%H:%M:%SZ)
+  GIT_COMMITTER_DATE="$stamp" onmain "intermediate main" "statements/ahead.lean=own prerequisite"
   GIT_COMMITTER_DATE="$stamp" onmain "new main" "unwatched=newer"
   ENV0=$(omain); base=$ENV0; row 1 proofs/ahead.lean "ahead"; publish
   mkdir -p "$fx/bin"
@@ -999,6 +1206,7 @@ EOF_GIT
   chmod +x "$fx/bin/git"; PATH="$fx/bin:$PATH" run
   [[ $RC == 0 && $(omain) == "$base" && ! -s $fx/bc/mirror.skip && ! -s $MOCK_SITE/mirrored.log ]] || fail "ahead ($skew): skipped/mirrored"
   grep -q basis_unchecked "$fx/err" || fail "ahead ($skew): not inconclusive"
+  awk 'NR == 2 { if ($2 != 1) exit 1; found=1 } END { if (!found) exit 1 }' "$fx/bc/mirror.inconclusive" || fail "ahead ($skew): not counted"
   rm -rf "$fx/bin"; run
   [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/ahead.lean ' ]] || fail "ahead ($skew): unchanged row not recovered on current main"
 done
@@ -1030,10 +1238,11 @@ sed -n '/^declare -F catalogue_files/,/^message()/{ /^message()/!p; }' "$here/to
 basis_probe() (
   WS="$fx/ws"; BC="$fx/bc"; mkdir -p "$BC"; G=(git -C "$WS"); deadline=0
   source "$here/tools/batch_lib.sh"
+  eval "$(sed -n '/^num() /p' "$here/tools/accept_mirror.sh")"
   source "$fx/basis-functions.sh"
   log() { :; }
   skip_note() { printf '%s\t%s\t%s\n' "$@" >> "$BC/mirror.skip"; }
-  declare -a SEQ=() PATHS=() SENV=() ACC=() BLOB=() HELD=()
+  declare -a SEQ=() PATHS=() SENV=() PREREQS=() ACC=() BLOB=() HELD=()
   "$@"
 )
 
@@ -1069,7 +1278,7 @@ many_probe() {
 }
 PATH="$fx/bin:$PATH" basis_probe many_probe || fail "many envs: shared fetch starved valid aged envs"
 [[ $(grep -c -- '--filter=tree:0' "$fx/many-timeouts") == 1 && -s $fx/many-shallow ]] || fail "many envs: not one real shallow graph fetch"
-awk '/ fetch / { if ($1 != "-k" || $2 != 5) exit 1; if (/--filter=tree:0/ && $3 < 60) exit 1; if (/--depth=1 / && $3 < 5) exit 1; }' "$fx/many-timeouts" || fail "many envs: fetch timeout allocation/grace"
+awk '/ fetch / { if ($1 != "-k" || $2 != 5) exit 1; if (/--filter=tree:0/ && $3 < 60) exit 1; if (/--depth=1 / && ($3 < 1 || $3 > 60)) exit 1; }' "$fx/many-timeouts" || fail "many envs: fetch timeout allocation/grace"
 [[ $(head -1 "$fx/many-timeouts") == *--filter=tree:0* ]] || fail "many envs: graph did not get first budget allocation"
 # 100 local fast paths must not reduce the single missing env's tree allowance.
 MIXED_ENV=$(git --git-dir="$fx/origin.git" rev-parse main~721)
@@ -1085,8 +1294,147 @@ mixed_probe() {
   [[ ${#HELD[@]} == 0 ]]
 }
 PATH="$fx/bin:$PATH" basis_probe mixed_probe || fail "mixed envs: local fast paths starved recovery"
-[[ $(grep -- '--depth=1 ' "$fx/many-timeouts") == "-k 5 15 "* ]] || fail "mixed envs: local envs counted in tree allowance"
+[[ $(grep -- '--depth=1 ' "$fx/many-timeouts") == "-k 5 60 "* ]] || fail "mixed envs: local envs counted in tree allowance"
 rm -rf "$fx/bin"
+
+# Six-second TREE latency (separate from graph latency) with 21 missing envs: real timeout, cached
+# progress across fresh passes, oldest first, and budget-deferred rows counted rather than skip-listed.
+SEED_OLD=1 setup; advance_main 630; base=$(omain); reclone
+mapfile -t slowenvs < <(git --git-dir="$fx/origin.git" rev-list --reverse --max-count=21 main~600)
+mkdir -p "$fx/bin"; rm -f "$fx/slow-tree-order"
+cat > "$fx/bin/git" <<EOF_GIT
+#!/usr/bin/env bash
+if [[ " \$* " == *" fetch "*" --depth=1 "* ]]; then
+  echo "\${@: -1}" >> "$fx/slow-tree-order"
+  sleep 6
+fi
+exec "$REALGIT" "\$@"
+EOF_GIT
+chmod +x "$fx/bin/git"
+slow_probe() {
+  LIVE=$base; BASIS_BUDGET_LIVE=$LIVE; BASIS_LEFT=20
+  local i now; now=$(date +%s)
+  for ((i=0; i<${#slowenvs[@]}; i++)); do
+    SEQ+=("$((i+1))"); PATHS+=("proofs/slow$i.lean"); SENV+=("${slowenvs[$i]}")
+    ACC+=("$((now-3600+i))"); BLOB+=(1111111111111111111111111111111111111111)
+  done
+  basis_on_live > "$fx/slow-out" || return 1
+  echo "${#HELD[@]}" > "$fx/slow-held"
+}
+previous=21
+for pass in $(seq 1 10); do
+  PATH="$fx/bin:$PATH" basis_probe slow_probe || fail "slow trees: basis failed"
+  held=$(cat "$fx/slow-held")
+  echo "slow tree pass $pass: $((21-held))/21 environments recovered"
+  (( held < previous )) || fail "slow trees: no progress on pass $pass"
+  [[ ! -s $fx/bc/mirror.skip ]] || fail "slow trees: budget failure skip-listed"
+  (( held > 0 )) || break
+  grep -q ':budget' "$fx/bc/mirror.inconclusive" || fail "slow trees: deferred rows not counted"
+  previous=$held
+done
+[[ $held == 0 && $(head -1 "$fx/slow-tree-order") == "${slowenvs[0]}" ]] || fail "slow trees: starvation or not oldest first"
+[[ $(wc -l < "$fx/bc/mirror.inconclusive") == 1 ]] || fail "slow trees: success did not reset counters"
+rm -rf "$fx/bin"
+
+# Combined 80-second graph + 50-second trees used to leave every env with only 40 seconds.
+# A deterministic clock models that latency while real Git installs trees only on a sufficient allowance.
+SEED_OLD=1 setup; advance_main 610; base=$(omain); reclone
+mapfile -t combinedenvs < <(git --git-dir="$fx/origin.git" rev-list --reverse --max-count=3 main~600)
+mkdir -p "$fx/bin"; : > "$fx/combined-allocations"; date +%s > "$fx/combined-clock"
+cat > "$fx/bin/timeout" <<EOF_TIMEOUT
+#!/usr/bin/env bash
+cost=0; kind=local
+if [[ " \$* " == *" fetch "*" --filter=tree:0 "* ]]; then cost=80; kind=graph
+elif [[ " \$* " == *" fetch "*" --depth=1 "* ]]; then cost=50; kind=tree; fi
+if (( cost )); then
+  cap=\$3
+  echo "\$kind \$cap \${@: -1}" >> "$fx/combined-allocations"
+  now=\$(cat "$fx/combined-clock")
+  if (( cap < cost )); then echo \$((now+cap)) > "$fx/combined-clock"; exit 124; fi
+  echo \$((now+cost)) > "$fx/combined-clock"
+fi
+exec "$REALTIMEOUT" "\$@"
+EOF_TIMEOUT
+chmod +x "$fx/bin/timeout"
+combined_probe() {
+  date() { if [[ $* == +%s ]]; then cat "$fx/combined-clock"; else command date "$@"; fi; }
+  LIVE=$base; local i now; now=$(date +%s)
+  [[ ${COMBINED_DEADLINE:-0} != 1 ]] || deadline=$((now+65+100))
+  for ((i=0; i<${#combinedenvs[@]}; i++)); do
+    SEQ+=("$((i+1))"); PATHS+=("proofs/combined$i.lean"); SENV+=("${combinedenvs[$i]}")
+    ACC+=("$((now-3600+i))"); BLOB+=(1111111111111111111111111111111111111111)
+  done
+  basis_on_live > "$fx/combined-out" || return 1
+  echo "${#HELD[@]}" > "$fx/combined-held"
+}
+for pass in 1 2 3; do
+  PATH="$fx/bin:$PATH" basis_probe combined_probe || fail "combined latency: basis failed"
+  [[ $(cat "$fx/combined-held") == "$((3-pass))" && ! -s $fx/bc/mirror.skip ]] || fail "combined latency: envs stalled on pass $pass"
+done
+awk '$1 == "graph" { if ($2 != 90) exit 1; first=1; next } first && $1 == "tree" { if ($2 != 60) exit 1; first=0; n++ } END { if (n != 3) exit 1 }' "$fx/combined-allocations" || fail "combined latency: full env attempt not reserved"
+[[ $(awk '$1 == "tree" && $2 == 60 {print $3}' "$fx/combined-allocations") == "$(printf '%s\n' "${combinedenvs[@]}")" ]] || fail "combined latency: not oldest first"
+[[ $(wc -l < "$fx/bc/mirror.inconclusive") == 1 ]] || fail "combined latency: successful rows kept counters"
+reclone; : > "$fx/combined-allocations"
+PATH="$fx/bin:$PATH" ACCEPT_MIRROR_ENV_S=120 basis_probe combined_probe || fail "combined latency: configured allowance failed"
+[[ $(cat "$fx/combined-held") == 1 && $(awk '$1 == "tree" {print $2; exit}' "$fx/combined-allocations") == 120 ]] || fail "combined latency: configured env allowance not reserved"
+# Local graph setup is not allowed to eat the reserved allowance either.
+cat > "$fx/bin/git" <<EOF_GIT
+#!/usr/bin/env bash
+if [[ " \$* " == *" init "*"mirror-ancestry."* ]]; then
+  now=\$(cat "$fx/combined-clock"); echo \$((now+20)) > "$fx/combined-clock"
+fi
+exec "$REALGIT" "\$@"
+EOF_GIT
+chmod +x "$fx/bin/git"
+reclone; : > "$fx/combined-allocations"
+PATH="$fx/bin:$PATH" basis_probe combined_probe || fail "combined latency: graph setup basis failed"
+[[ $(cat "$fx/combined-held") == 2 && $(awk '$1 == "tree" {print $2; exit}' "$fx/combined-allocations") == 60 ]] || fail "combined latency: graph setup consumed reserved attempt"
+rm -f "$fx/bin/git"
+reclone; : > "$fx/combined-allocations"
+PATH="$fx/bin:$PATH" COMBINED_DEADLINE=1 basis_probe combined_probe || fail "combined latency: deadline basis failed"
+[[ $(cat "$fx/combined-held") == 3 && $(awk '$1 == "tree" {print $2}' "$fx/combined-allocations") == 20 ]] || fail "combined latency: deadline did not cap reserved attempt"
+rm -rf "$fx/bin"
+
+# Counters count a row once per invocation, survive gaps/reason changes, reset on success, and have bounded storage.
+state_probe() {
+  local seq=1 blob=1111111111111111111111111111111111111111 now=1800000000 rc=0
+  [[ $BASIS_RETRY_N == 3 && $BASIS_RETRY_H == 2 ]] || return 1
+  BASIS_RETRIES=(); BASIS_PASS=1
+  basis_inconclusive "$seq" "$blob" budget "$now" && return 1
+  basis_inconclusive "$seq" "$blob" budget "$now" && return 1
+  [[ ${BASIS_RETRIES[$seq:$blob:budget]} == "1 $now 1" ]] || return 1
+  BASIS_PASS=2; basis_inconclusive "$seq" "$blob" budget "$((now+7200))" && return 1
+  BASIS_PASS=3; basis_inconclusive "$seq" "$blob" budget "$((now+7201))" || return 1
+  BASIS_PASS=5; basis_inconclusive "$seq" "$blob" budget "$((now+7202))" || return 1
+  [[ ${BASIS_RETRIES[$seq:$blob:budget]} == "3 $now 5" ]] || return 1
+  basis_inconclusive "$seq" "$blob" tree_unavailable "$((now+7203))" || return 1
+  [[ ${BASIS_RETRIES[$seq:$blob:tree_unavailable]} == "3 $now 5" && ${#BASIS_RETRIES[@]} == 1 ]] || return 1
+  basis_reset_row "$seq" "$blob"; [[ ${#BASIS_RETRIES[@]} == 0 ]] || return 1
+  local i
+  for ((i=1; i<=10005; i++)); do BASIS_RETRIES[$i:$blob:budget]="1 $now $i"; done
+  BASIS_PASS=10005
+  basis_state_save || return 1
+  [[ $(wc -l < "$BC/mirror.inconclusive") == 10001 ]] || return 1
+  [[ $(sed -n '2p' "$BC/mirror.inconclusive") == 6:* ]] || return 1
+  BASIS_RETRIES=(); basis_state_load
+  [[ ${#BASIS_RETRIES[@]} == 10000 ]] || return 1
+  # Missing, corrupt, unknown-version, truncated and oversized restored files all start fresh.
+  local bad
+  for bad in missing header row version truncated partial oversized; do
+    case $bad in
+      missing) rm -f "$BC/mirror.inconclusive" ;;
+      header) printf 'bad 5\n%s\t3\t%s\t5\n' "$seq:$blob:budget" "$now" > "$BC/mirror.inconclusive" ;;
+      row) printf 'v1 5\ncorrupt\n' > "$BC/mirror.inconclusive" ;;
+      version) printf 'v2 5\n' > "$BC/mirror.inconclusive" ;;
+      truncated) printf 'v1' > "$BC/mirror.inconclusive" ;;
+      partial) printf 'v1 5\ncorrupt' > "$BC/mirror.inconclusive" ;;
+      oversized) head -c 2000001 /dev/zero > "$BC/mirror.inconclusive" ;;
+    esac
+    basis_state_load
+    [[ $BASIS_PASS == 1 && ${#BASIS_RETRIES[@]} == 0 ]] || return 1
+  done
+}
+ACCEPT_MIRROR_INCONCLUSIVE_PASSES=3 ACCEPT_MIRROR_INCONCLUSIVE_HOURS=2 basis_probe state_probe || fail "persistent counter: count, reset, age or size bound"
 
 # A small number of distinct envs must mean a small number of Git calls, even across 2,000 rows and a LIVE retry.
 SEED_OLD=1 setup; advance_main 6; base=$(omain)
@@ -1108,7 +1456,7 @@ perf_probe() {
   [[ ${#BASIS_WATCHED[@]} == 2000 ]] || return 1
   LIVE=$nextlive; BASIS_LEFT=0
   basis_on_live >> "$fx/perf-out"
-  [[ ${#HELD[@]} == 0 && $BASIS_LEFT == 120 && ${#BASIS_TREE[@]} == 3 ]] || return 1
+  [[ ${#HELD[@]} == 0 && $BASIS_LEFT == "$BASIS_NETWORK_S" && ${#BASIS_TREE[@]} == 3 ]] || return 1
   echo "basis performance: 2,000 rows, 3 envs, 2 LIVEs, $((SECONDS-start))s, $(wc -l < "$fx/perf-git") Git calls"
 }
 PATH="$fx/bin:$PATH" basis_probe perf_probe || fail "performance: 2,000 rows held/cache or retry budget lost"
@@ -1116,12 +1464,12 @@ PATH="$fx/bin:$PATH" basis_probe perf_probe || fail "performance: 2,000 rows hel
 rm -rf "$fx/bin"
 
 # An empty batch must not initialize a window; graph merge-base exit 128 must remain inconclusive.
-empty_probe() { LIVE=$base; basis_on_live; [[ -z $BASIS_SINCE && -z $BASIS_OLDEST ]]; }
+empty_probe() { LIVE=$base; basis_on_live; [[ -z $BASIS_SINCE  ]]; }
 basis_probe empty_probe || fail "empty basis: froze a window"
 bogus_date_probe() {
   LIVE=$nextlive; SEQ=(1); PATHS=(proofs/bogus.lean); SENV=("$nextlive"); ACC=(1); BLOB=(unused)
   basis_on_live > "$fx/bogus-out"
-  [[ $BASIS_SINCE -gt 946684800 && $BASIS_SINCE == $((BASIS_FALLBACK-86400)) ]]
+  [[ $BASIS_SINCE -gt 946684800 && $BASIS_SINCE == $BASIS_FLOOR ]]
 }
 basis_probe bogus_date_probe || fail "bogus date: requested epoch-zero history"
 
@@ -1292,6 +1640,15 @@ assert m["env"]["ACCEPT_MIRROR_KEYS"] == "${{ vars.ACCEPT_MIRROR_KEYS }}", m["en
 txt = yaml.safe_dump(m)
 assert "ACCEPT_MIRROR_ALLOW_TEST_KEYS" not in txt and "bash tools/accept_mirror.sh" in txt, "test keys or no tool"
 st = {s.get("name"): s for s in m["steps"]}
+restore = st["Restore mirror inconclusive history"]; save = st["Save mirror inconclusive history"]
+prefix = "accept-mirror-inconclusive-v1-${{ github.ref }}-"
+assert restore["uses"] == "actions/cache/restore@v4" and save["uses"] == "actions/cache/save@v4"
+assert restore["with"]["key"] == save["with"]["key"] == prefix + "${{ github.run_id }}-${{ github.run_attempt }}"
+assert restore["with"]["restore-keys"] == prefix
+assert restore["with"]["path"] == save["with"]["path"] == "${{ runner.temp }}/mirror/bc/mirror.inconclusive"
+assert restore["continue-on-error"] is True and save["continue-on-error"] is True
+assert "always()" in save["if"] and "steps.mirror.outcome != 'skipped'" in save["if"]
+assert m["steps"].index(restore) < m["steps"].index(st["Mirror the accepted files"]) < m["steps"].index(save) < m["steps"].index(st["Start this lane again"])
 assert 'if [[ -z ${ACCEPT_MIRROR_KEYS:-} ]]; then' in st["The job's start"]["run"], "keys not required at the start"
 c = [s for s in m["steps"] if s.get("name", "").startswith("Main with history")]
 assert len(c) == 1 and "--depth 500" in c[0]["run"] and "--filter=blob:none" in c[0]["run"] and "timeout -k 10 420 git clone" in c[0]["run"], c

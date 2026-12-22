@@ -10,8 +10,9 @@ That report sets `mirror_state = 'done'`, latches finality and makes credit owed
 Retries are idempotent. Later catalogue edits, index reloads and history expiry cannot undo finality.
 
 Finality uses Git ordering, not runner clocks or `main_sync_hist` catalogue confirmation. The earlier `laneAdmit`
-catalogue gate is unchanged. Held or skipped rows return to the normal queue without credit through
-`mirror_requeue`. The append-only receipt chain stays unchanged. Both switches remain off by default.
+catalogue gate is unchanged. Definitively skipped rows return to the normal queue without credit through
+`mirror_requeue`; inconclusive holds stay pending for later passes until resolved or skip-listed at their retry limit.
+The append-only receipt chain stays unchanged. Both switches remain off by default.
 
 ## Go-live preconditions
 
@@ -59,7 +60,7 @@ credits the row against `mirror_sha`. A repeated report never changes the record
 - `lagSeconds` is `{min, median, max, n}`: the time in seconds from `accepted_at` until the file was on main.
 
 `mirror_requeue {seqs, reason}` returns `{ok, updated}`. `seqs` holds 1 to 2000 receipt numbers and `reason` is a
-short nonempty string such as `basis_changed`, `basis_unchecked`, `receipt_mismatch` or `mirror_conflict`.
+short nonempty string such as `basis_changed`, `basis_inconclusive_limit:tree_unavailable`, `receipt_mismatch` or `mirror_conflict`.
 Only pending accepted rows change: they return to `queued`, lose their mirror reservation, have no credit,
 and yield to the normal checking lanes. A final (`done`) row is never requeued by this action. It uses the same
 OIDC authentication and switch gates as `mirrored`.
@@ -92,7 +93,7 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
    (2000 at most, the most `mirrored` takes) and `ACCEPT_MIRROR_MB` (64) MB of content. A first row over the byte cap is
    taken alone.
    - The cursor (`$BC/mirror.cursor`, kept for the whole job) moves past every row read, stuck ones included, so rows
-     whose reports failed never starve the later ones. It goes back to 0 at the end of the queue,
+     held inconclusively never starve the later ones. It goes back to 0 at the end of the queue,
      so stuck rows are looked at again once per pass. A run goes back to 0 at most once, and only when it started past
      the first row, so rows stuck at the head of the queue are read once a run, not every other round.
    - The cursor is saved only once the round is done. A round that the run's deadline (`ACCEPT_MIRROR_DEADLINE`)
@@ -119,24 +120,40 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
      one `diff-tree -r --no-renames --name-only` per distinct env and LIVE, using NUL-separated paths,
      with `GIT_NO_LAZY_FETCH=1`, then match each row's paths in Bash:
      - the root's `content/proposals/<root>.json` and `content/physics/problems/<root>.json`;
-     - the whole statement/reduction prerequisite chain to the root (at most 32 hops);
+     - the whole filename-derived statement/reduction prerequisite chain to the root (at most 32 hops), **union**
+       the signed record's `prereqs`: hz1's array of `{path, blob, module}` objects (module is ignored), or the
+       site's `{path: blob}` map. Each path must be a safe relative `statements/` or `reductions/` `.lean` path,
+       following the site's `PRE_RE` directory rules (up to eight nested directories, no `..` anywhere); each blob
+       must be 40 lowercase hex characters. Valid paths are deduplicated, including extra/transitive imports and
+       colliding module spellings. Missing/null prerequisites, malformed objects/blobs, string arrays, absolute
+       paths and other file kinds hold the row. An empty array or map cannot remove the structural chain;
      - `tools/lint.py` for every file kind, and `tools/large_proofs.txt` for proofs;
      - `data/catalog.json`, `data/extra.json`, `data/extra2.json`, `data/extra3.json.gz`, `data/placeholders.json`;
      - `tools/check.sh`, `tools/oma_guard.lean`, `tools/oma_audit.lean`, `tools/oma_stage.lean`,
        `tools/step-disproofs-enabled`, and `tools/proof_checkout.py`.
      Additions, removals and mode changes count. Empty catalogue output, empty/self/cyclic or overlong prerequisite
-     chains, and helper/grep/tree-read errors hold definitively. No checker or catalogue blob is fetched/read.
+     chains, and helper/tree-read errors hold inconclusively. No checker or catalogue blob is fetched/read.
      The check runs again before a new push after main moves. A recovered successful push uses its already-checked
-     parent and exact pushed commit; unrelated later edits do not invalidate that completed landing.
-   - **Changed or definitively unreadable basis:** `basis_changed` holds the row, logs a warning, and adds it to
-     `$BC/mirror.skip` for the job. This includes missing signed environments and a readable env demonstrably
-     outside LIVE's history after excluding a stale LIVE and uncertainty at the shallow boundary. Held rows are
-     never mirrored; they are reported through `mirror_requeue`.
-   - **Inconclusive ancestry:** an env outside the bounded window or unavailable, an env ahead of LIVE, clock-skew
-     ambiguity, a missing acceptance date supporting only a negative result, budget/deadline exhaustion, or a fetch/init failure/timeout holds the row (`basis_unchecked`)
-     without adding it to `mirror.skip`, and returns it to the normal queue without credit. Ancestry decisions are specific to `(env, LIVE)`;
-     tree availability, commit timestamps and row watched-path lists are reused across LIVE changes. Failed fetches
-     retry in a later round or pass; a failed shared graph attempt is not repeated for every row.
+     parent and exact pushed commit; later edits do not invalidate that completed landing.
+   - **Changed basis:** a watched tree difference causes an immediate `basis_changed` entry in `$BC/mirror.skip`
+     only after env→LIVE ancestry is proven. Otherwise a difference may be a prerequisite that landed after a
+     stale LIVE: hold and count the row inconclusively, then check it again on current main. A `basis_changed`
+     skip-listed row is requeued without credit. Inconclusive holds are neither mirrored nor requeued.
+   - **Inconclusive basis:** non-ancestry, missing commits, shallow boundaries, timestamp doubts, Git errors,
+     malformed prerequisites and fetch timeouts all hold the row as `basis_unchecked`. Ancestry alone never
+     skip-lists a row. A counter keyed by row seq/blob in `$BC/mirror.inconclusive` records its latest reason and
+     survives later invocations. It advances at most once per invocation, even across rounds and LIVE/push retries.
+     Unvisited rows retain their streak through pagination, deadlines, exit 3/5 or a changed inconclusive reason.
+     Only after **both** `ACCEPT_MIRROR_INCONCLUSIVE_PASSES` (default 12 observations of that row)
+     and `ACCEPT_MIRROR_INCONCLUSIVE_HOURS` (default 24 elapsed hours since the streak began) are satisfied does
+     `basis_inconclusive_limit:<reason>` enter the job's skip list and requeue the receipt without credit.
+     Passing the env/LIVE basis check (including rows that land or are already on main), or a proven basis change,
+     clears the row's streak. State writes use a temporary file and atomic rename in `$BC`; at most 10,000 records
+     are retained, evicting the least recently observed first. Missing, corrupt or oversized restored files start
+     fresh; backward clock jumps also start a fresh streak. These resets can only delay skipping. Keep `$BC` across
+     passes and use one mirror writer per `$BC`/workspace. The workflow caches only `mirror.inconclusive` across
+     jobs, restoring before the mirror and saving afterward (including failures), under a branch-specific prefix
+     with a unique run/attempt key. A cache miss/failure starts fresh; cursors and skip lists remain job-local.
    - **Same blob already on main:** reported with `already: true`, and no commit is made for it.
    - **Other bytes on main:** this is a `mirror_conflict`. The tool logs it, adds a warning annotation with the commit
      that set main's bytes, and requeues the file without credit. It is not looked at again in this job (`$BC/mirror.skip`). The
@@ -178,7 +195,8 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
    once, even if the previous response was lost. A new job without that local report finds identical bytes on main
    and checks them before reporting `already: true`.
 
-   Held/skipped rows are grouped by reason and sent to `mirror_requeue` before any further push. If this report fails,
+   Definitively skipped rows are grouped by reason and sent to `mirror_requeue` before any further push. Inconclusive
+   holds without a skip-list entry stay pending on the site. If a requeue report fails,
    the cursor resets to 0 and the tool stops with exit 5; the pending rows are retried next pass. A successfully requeued
    row leaves `mirror_pending` and is handled by the normal queue. Rows without a usable receipt number can only be logged.
 
@@ -194,42 +212,49 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   job fails at its first step.
 - The clone is `--depth 500`, blob-less, capped at 7 minutes and tried once more, and every fetch of main is
   `--depth=500` too. The merger's turn reads main's last 200 first-parent commits and the push gap its last hour.
-  Older accepted environments use one temporary bare commit-graph repo under `$BC`, initialized before it is
-  assigned and removed by EXIT/INT/TERM traps. Its initial fetch is
+  Older accepted environments use a temporary bare commit-only graph under `$BC`, initialized before it is
+  assigned and removed by EXIT/INT/TERM traps. The **base window is always considered first**:
   `fetch --filter=tree:0 --shallow-since=<oldest pending acceptedAt minus one day> origin +$LIVE:refs/heads/main`.
-  No window is set for an empty batch. The window widens when later rounds contain older acceptances. Once an env
-  commit is fetched, its committer timestamp can widen the window to one hour before that timestamp, bounded at
-  30 days before the oldest acceptance seen. A wider window refetches the same graph even if LIVE has not moved.
-  Thus an unchanged row can recover within the bounded checks, including when the environment predates acceptance
-  by several days. Successful history is otherwise fetched once per LIVE, with the force refspec. No depth
-  escalation or commit-count ceiling remains. An already local env provably ancestral in the 500-deep workspace
-  needs no history fetch.
+  Every cutoff is clamped to at most `ACCEPT_MIRROR_HISTORY_DAYS` (default **7 days**, configurable 1–365) before
+  the current time. Acceptance dates older than the cap never enlarge the base fetch. No window is set for an empty batch. Missing, invalid, pre-2000 or over a day in the future
+  acceptance dates use the capped window, never epoch zero. An env provably ancestral in the 500-deep workspace
+  needs no graph fetch.
 
-  Missing, invalid, pre-2000 or over a day in the future `acceptedAt` uses seven days before the run started
-  (plus the one-day margin), never `--shallow-since=@0`. Such a fallback never justifies a negative ancestry result. Positive ancestry
-  proofs still pass. No isolated env commit is copied into the graph. An absent env is definitively off-main only
-  when the graph has full history, or its timestamp is more than one hour beyond both the fetched cutoff and the
-  newest actual shallow boundary. Envs newer than LIVE or known to descend from it remain inconclusive; raw parent
-  edges are also checked because a depth-1 env fetch hides them from workspace merge-base. Git ancestry errors,
-  including exit 128, remain inconclusive. These timestamp checks conservatively hold rows near clock-skew gaps.
+  Only after the base fetch, recovered env timestamps may request one combined widening to one hour before the
+  oldest in-cap timestamp. Envs requiring an older window hold for that pass and never widen the shared fetch.
+  Widening uses a separate candidate repo: failure/timeout discards the candidate and its locks, retaining the
+  working base graph. Each round recomputes the base cutoff; a failed widening never sticks for later rounds or
+  passes. Ancestry checks accept only positive proofs. A negative, missing commit, shallow boundary, skewed clock
+  or Git error stays inconclusive even when the graph appears complete. No isolated env commit is copied into it.
 
   Env trees already present in the workspace are reused with lazy fetch disabled; otherwise fetch only that env:
   `git -c fetch.negotiationAlgorithm=noop fetch --depth=1 --filter=blob:none --no-write-fetch-head origin <env>`.
   Main's workspace history stays 500 deep. Every Git operation, including the switch's lazy fetch, inherits one
-  authorization header. All `http.*extraheader` values are read, and Git's URL matcher selects the effective scope
-  against the actual origin URL. Empty values reset earlier values; later non-auth headers do not hide auth.
-  Every matching scope (including repository-specific keys) is reset before installing GH_TOKEN, or the workspace's
-  effective authorization when GH_TOKEN is unset. Credentials use `GIT_CONFIG_COUNT/KEY/VALUE`, never argv.
+  authorization header. Git's own URL matcher compares scopes in config order; an earlier less-specific header
+  can remain active until an empty reset. Every matching scope is reset before installing GH_TOKEN, or the
+  workspace authorization when GH_TOKEN is unset. With no matching scoped header, the credential uses
+  `http.<origin-url>.extraheader`, never the unscoped key. Non-HTTP origins do not undergo HTTP URL matching.
+  Credentials use `GIT_CONFIG_COUNT/KEY/VALUE`, never argv. Tests use real Git HTTP requests and `GIT_TRACE_CURL`
+  to count Authorization headers, including mixed unscoped/scoped configurations.
 
-  Each new round or changed LIVE gets a fresh 120-second network budget, capped by the run deadline with 65 seconds
-  reserved for the final site check and push. The shared graph fetch gets first use, up to 90 seconds; per-env tree
-  fetches divide what remains, counting only envs missing trees after workspace fast paths. Each tree attempt gets
-  5–15 seconds; with fewer than five seconds available it is deferred. One slow env cannot consume the whole
-  allowance. Newly learned timestamps are combined into one widening refetch. Fetches use `timeout -k 5`; a failed
-  graph fetch leaving a lock discards that temporary repo so later rounds can recreate it. Local graph checks remain
-  usable after the network budget is spent (10-second local timeout, bounded by the deadline). Changed-path lists
-  are computed once per env/LIVE, not once per row or watched path; immutable tree and watched-path caches survive
-  retries. Inconclusive rows return to the normal queue without entering the job's skip list.
+  Each new round or changed LIVE gets a fresh network budget of `max(120, 90 + 5 + ACCEPT_MIRROR_ENV_S)` seconds
+  (**155 seconds** by default): a shared graph fetch, its kill grace, plus at least one full configured env attempt.
+  The run deadline still caps every attempt, with 65 seconds reserved for the final site check and push.
+  The shared graph fetch gets first use, up to 90 seconds; its setup/cleanup cannot consume the reserved env
+  allowance. Then envs
+  missing trees are processed **oldest acceptance first**, each with `ACCEPT_MIRROR_ENV_S` (default **60 seconds**,
+  configurable 1–3600), capped at the remaining budget. There is no per-env division or artificial 5-second floor.
+  Once the budget is exhausted, no more network attempts start; deferred rows are inconclusive and counted for
+  the next pass. Successfully fetched trees remain in the persistent workspace, allowing later passes to reach
+  the remaining envs. Local ancestry checks still run after network exhaustion (10-second timeout, bounded by the
+  deadline). Fetches use `timeout -k 5`; failed graph candidates are discarded, and a killed env fetch's workspace
+  `shallow.lock` is recovered after the fetch exits and before the next `fetch_main`, including after a restart.
+  The workspace must be exclusive to this serial mirror, with no concurrent Git writers.
+
+  Changed-path lists are computed once per distinct env/LIVE, never once per row or watched path; immutable tree
+  and signed-row watched-path caches survive LIVE retries. Watch-list helpers use Bash path operations and direct
+  output capture without per-row/per-hop subprocesses. The retry threshold knobs accept 1–10,000 observations and
+  0–8,760 hours respectively. Invalid knob values use their defaults.
 - Inside a run, the tool is called every 5 minutes. Exit 3 (a switch) and exit 5 (a failed report) wait the same 5
   minutes as exit 0, so the job never restarts (and clones) in a tight loop.
 - When that variable is 1, the loop's shard 0 starts the job. After that, each run starts its own next run.

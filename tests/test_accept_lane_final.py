@@ -25,6 +25,31 @@ class Counter:
 
 
 class AcceptClientFinal(unittest.TestCase):
+    def test_mock_mirror_probe_without_limit_reaches_auth(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, {"MOCK_SITE": tmp, "MOCK_SITE_LANE_TOKEN": "test-lane-key"}), \
+             patch("sys.argv", ["mock_site.py", "0"]), \
+             patch("http.server.HTTPServer"), patch("http.server.ThreadingHTTPServer"):
+            spec = importlib.util.spec_from_file_location("mock_site", ROOT / "tests/mock_site.py")
+            site = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(site)
+            for body, authorization, expected in (
+                ({"action": "mirror_pending"}, "Bearer test-lane-key", 403),
+                ({"action": "mirror_pending", "oidc": "test-oidc"}, None, 200),
+            ):
+                with self.subTest(authorization=authorization):
+                    raw = json.dumps(body).encode()
+                    handler = site.H.__new__(site.H)
+                    handler.path = "/api/queue"
+                    handler.headers = {"Content-Length": str(len(raw)), "Authorization": authorization}
+                    handler.rfile = io.BytesIO(raw)
+                    replies = []
+                    handler.send = lambda status, result: replies.append((status, result))
+                    handler.do_POST()
+                    self.assertEqual(replies[0][0], expected)
+            requests = [json.loads(line) for line in Path(tmp, "requests.log").read_text().splitlines()]
+            self.assertEqual([request["limit"] for request in requests], [None, None])
+
     def run_claim(self, result, shadow=False):
         lane.STOP.clear()
         cfg = SimpleNamespace(max_checks=3, shadow_max_checks=1, max_syncs=3,
@@ -139,6 +164,46 @@ for _ in once; do
                                     env={**os.environ, "BC": tmp}, check=True)
         self.assertEqual(result.stdout, "1 added\n")
         self.assertEqual(result.stderr, "")
+
+    def test_mirror_requeues_only_skip_listed_holds(self):
+        source = (ROOT / "tools/accept_mirror.sh").read_text()
+        helpers = source[source.index("skip_reason() {"):source.index("# One round's rows:")]
+        start = source.index("mirror() {\n")
+        mirror = source[start:source.index("\n}\n", start) + 2]
+        script = "set -uo pipefail\n" + helpers + mirror + r'''
+log() { echo "$*" >&2; }
+time_left() { return 0; }
+fetch_main() { LIVE=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; }
+switches_ok() { return 0; }
+plan_on_live() { HELD=(0 1 2); }
+drop_done() { :; }
+save_cursor() { echo "$CURSOR" > "$BC/mirror.cursor"; }
+queue_api() { echo "$1" >> "$BC/reports"; return "$REPORT_RC"; }
+SEQ=(1 2 3); BLOB=(blob1 blob2 blob3)
+CONFLICT=(); ADD=(); ALREADY=(); REPORT_FAILED=0; KILL_STOP=0; C=""; CURSOR=7
+rc=0; mirror || rc=$?
+printf '%s|%s|%s\n' "$rc" "$REPORT_FAILED" "$CURSOR"
+'''
+        skips = "2\tblob2\tbasis_changed\n3\tblob3\tbasis_inconclusive_limit:budget\n"
+        for skip_list, report_rc in (("", 0), (skips, 0), (skips, 1)):
+            with self.subTest(skip_list=bool(skip_list), report_rc=report_rc), tempfile.TemporaryDirectory() as tmp:
+                Path(tmp, "mirror.skip").write_text(skip_list)
+                result = subprocess.run(["bash"], input=script, text=True, capture_output=True, check=True,
+                                        env={**os.environ, "BC": tmp, "REPORT_RC": str(report_rc)})
+                reports = Path(tmp, "reports")
+                calls = [json.loads(line) for line in reports.read_text().splitlines()] if reports.exists() else []
+                if not skip_list:
+                    self.assertEqual(calls, [])
+                elif report_rc == 0:
+                    self.assertEqual(calls, [
+                        {"action": "mirror_requeue", "seqs": [2], "reason": "basis_changed"},
+                        {"action": "mirror_requeue", "seqs": [3], "reason": "basis_inconclusive_limit:budget"},
+                    ])
+                else:
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(calls[0]["seqs"], [2])
+                    self.assertEqual(Path(tmp, "mirror.cursor").read_text(), "0\n")
+                self.assertEqual(result.stdout, "1|1|0\n" if report_rc else "0|0|7\n")
 
 
 if __name__ == "__main__":
