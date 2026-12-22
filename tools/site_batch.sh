@@ -3129,6 +3129,18 @@ yield_capped() {  # 0 while this landing may still wait for the merger's turn: S
   (( $(date +%s) - yield_t0 < 10#$y ))
 }
 yield_stamp() { (( ${yield_t0:-0} > 0 )) || yield_t0=$(date +%s); }   # (the landing's first wait for the merger's turn)
+# Spend only an existing wait on verdicts: its final 20 s, with a second left to collect the worker's accepts.
+# Recompute the remaining sleep afterwards, so a drain never adds its time to the push gap or merger's turn.
+land_wait() {
+  local slot=$(( $(date +%s) + $1 )) left=$1
+  if (( REMOTE )) && [[ ${SITE_LAND_DRAIN:-1} != 0 ]]; then
+    (( left <= 21 )) || sleep $(( left - 21 ))
+    r_land_drain "$slot"
+    left=$(( slot - $(date +%s) ))
+  fi
+  (( left <= 0 )) || sleep "$left"
+  return 0
+}
 lu_fetch() {  # main fetched into refs/batch/main (BATCH_MAIN_REF), cut at land_until (none set: as before, no limit of its own)
   local w
   main_tips
@@ -3581,7 +3593,7 @@ if (( has_accepted )); then
   # (the push gap's 40 waits, and the merger's turn's 90, are per landing (one wave), not per claim, and the gap's start
   # again after each push: once used up, every later push of the claim went with no gap at all, 9 Dec
   # 11:48:23-11:49:21Z: 7 single-file pushes in 58 s)
-  ttries=0; races=0; yield_waits=0; yield_t0=0; gap_waits=0; Q=(); S=(); PENDING=(); KEPT_BEFORE=(); lanes_seen=0
+  ttries=0; races=0; yield_waits=0; yield_t0=0; gap_waits=0; Q=(); S=(); PENDING=(); KEPT_BEFORE=(); lanes_seen=0; land_drain_added=0
   g0=""
   for (( i = 0; i < N; i++ )); do
     [[ ${VERDICT[$i]} == accepted && -z ${LANDED_AT[$i]:-} ]] || continue
@@ -3604,6 +3616,8 @@ if (( has_accepted )); then
     if [[ -z $LANE_PEND_KEY ]] && land_wait_over; then
       stop=landwait; log "the landing has waited ${land_wait_max}s since the checks ended (the merger's turn, push gaps, races): no more pushes; the files not landed go back to the queue, keeping their place"; break
     fi
+    # Accepts collected during a wait take the same shadow/credit route, including publisher offers, before renewal.
+    if (( land_drain_added )); then accept_shadow; land_drain_added=0; fi
     ONLY=(); for i in ${Q[0]}; do ONLY[$i]=1; done
     if ! lu_fetch; then lu_over && { lu_stop "the fetch of main cut"; return 0; }; pushes=$(( pushes + 1 )); lu_sleep 5; continue; fi
     LIVE=$("${G[@]}" rev-parse ${BATCH_MAIN_REF:-refs/batch/main})
@@ -3663,14 +3677,14 @@ if (( has_accepted )); then
       if (( land_until > 0 && $(date +%s) + w >= land_until )); then log "wave: the merger's turn runs into the time kept for the checks here: the rest lands after them"; return 0; fi
       if land_wait_reaches "$w"; then stop=landwait; log "the merger's turn (${w}s) runs past the landing's bound (${land_wait_max}s after the checks): no more pushes"; break; fi
       (( ${yield_waits:-0} % 6 )) || log "the merger's turn: no opening after its newest group on main: waiting for its next"
-      yield_waits=$(( ${yield_waits:-0} + 1 )); sleep "$w"; continue
+      yield_waits=$(( ${yield_waits:-0} + 1 )); land_wait "$w"; continue
     fi
     w=$(gap_wait_for "$LIVE")
     if (( w > 0 && gap_waits < 40 )); then
       if (( land_until > 0 && $(date +%s) + w >= land_until )); then log "wave: the push gap (${w}s) runs into the time kept for the checks here: the rest lands after them"; return 0; fi
       if ! time_left "$w"; then stop=deadline; log "the push gap (${w}s) runs past the run's deadline: no more pushes"; break; fi
       if land_wait_reaches "$w"; then stop=landwait; log "the push gap (${w}s) runs past the landing's bound (${land_wait_max}s after the checks): no more pushes"; break; fi
-      log "push gap: landing in ${w}s"; gap_waits=$(( gap_waits + 1 )); sleep "$w"; continue
+      log "push gap: landing in ${w}s"; gap_waits=$(( gap_waits + 1 )); land_wait "$w"; continue
     fi
     # only what this claim still holds may land (a lapsed lease: another job may have it now)
     # (a renewal cut at land_until, queue_api 3, says nothing of the lease: the wave stops as at every cut step, and the
