@@ -237,6 +237,12 @@ class FakeGH:
         self.reads.append(("pr", n))
         return json.loads(json.dumps(self.state[n]))
 
+    app_ok = True
+
+    def is_app_token(self, token):
+        self.app_checks = getattr(self, "app_checks", 0) + 1
+        return self.app_ok
+
     def retrigger_pending(self):
         return [n for n, st in sorted(self.state.items()) if pm.RT_PENDING in st["labels"]]
 
@@ -389,6 +395,15 @@ with tempfile.TemporaryDirectory() as root:
        "apply: a re-triggered pull request is labelled, so it is re-triggered once")
     seq = [(w[0], w[2]) for w in g.writes if "/23" in w[1]]
     ok(("events", 23) not in g.reads, "re-trigger: no event read on a successful close and reopen")
+    # a re-trigger token that is not an App installation token (a personal token): nothing closed or reopened, the run
+    # fails; apply still merges and holds
+    for mode in ("apply", "retrigger"):
+        gp = fake(cs, runs=runs); gp.app_ok = False
+        outp = []
+        stp = pm.run_pass(gp, mode, 10, root, outp, retrigger_token="personal", problems=rload, checks_var="1")
+        ok(stp == 1 and not any(w[3] == "personal" for w in gp.writes) and not any(pm.RT_PENDING in str(w[2]) for w in gp.writes)
+           and any("not a GitHub App installation token" in l for l in outp) and (mode == "retrigger" or merges(gp) == [21, 24]),
+           f"re-trigger ({mode}): a token that is not the App's: no close, no reopen, no pending label, the run fails")
     ok(seq == [("POST", {"labels": [pm.RT_PENDING]}), ("PATCH", {"state": "closed"}), ("PATCH", {"state": "open"}),
                ("POST", {"labels": [pm.RETRIGGERED]}), ("DELETE", None)] and g.state[23]["labels"] == [pm.RETRIGGERED] and g.state[23]["state"] == "open",
        "re-trigger: pending label BEFORE the close, reopened, then physics-retriggered, then the pending label goes")
@@ -1435,6 +1450,14 @@ with tempfile.TemporaryDirectory() as d:
     os.environ.clear()
     os.environ.update(env0)
 pm.subprocess.run, pm.time.sleep = _real_run, _real_sleep
+# GitHub.is_app_token: GET /installation/repositories answers only to an installation token
+_calls = []
+pm.subprocess.run = lambda args, **k: _calls.append(args) or _P(0, b'{"total_count": 1, "repositories": []}')
+ok(pm.GitHub("o/r", "w", "app", 10).is_app_token("app") and any("installation/repositories?per_page=1" in " ".join(map(str, c)) for c in _calls),
+   "is_app_token: an installation token is accepted")
+pm.subprocess.run = lambda *a, **k: _P(1, err=b"gh: Resource not accessible by personal access token (HTTP 403)")
+ok(pm.GitHub("o/r", "w", "pat", 10).is_app_token("pat") is False, "is_app_token: a personal token is refused")
+pm.subprocess.run = _real_run
 
 print(f"\n{'FAILED' if FAIL else 'all passed'} ({FAIL} failures)")
 sys.exit(1 if FAIL else 0)

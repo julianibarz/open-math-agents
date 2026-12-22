@@ -559,6 +559,16 @@ class GitHub:
                 return out
         raise RuntimeError(f"#{n}: cannot confirm complete history after 300 events")
 
+    def is_app_token(self, token):
+        """Whether `token` is a GitHub App installation token (GET /installation/repositories answers only to one; a
+        personal token or login is refused). Closes and reopens are made only with such a token: recovery reopens only
+        a close by MERGER_BOT, so a close by a person whose answer was lost would stay closed for good."""
+        try:
+            self._gh(["installation/repositories?per_page=1"], token, force=True, once=True, timeout=30)
+            return True
+        except (RuntimeError, subprocess.TimeoutExpired):
+            return False
+
     def retrigger_pending(self):
         """Pull requests still labelled physics-retrigger-pending, open or closed (a re-trigger stopped somewhere
         between its labels and its reopen), oldest first. The issues list, not the search (no index lag)."""
@@ -1063,7 +1073,13 @@ def run_pass(gh, mode, limit, root, out, retrigger_token=None, retrigger_max=20,
         gh.stop_at = deadline + TX_SECONDS
     retriggers_ok = True
     dropped = set()   # pending labels this pass dropped: never re-triggered by the same pass
-    if writes and retrigger_token and (mode == "retrigger" or retrigger_max > 0):
+    if writes and retrigger_token and (mode == "retrigger" or retrigger_max > 0) and not gh.is_app_token(retrigger_token):
+        say(f"ERROR: the re-trigger token is not a GitHub App installation token (closes and reopens are made as {MERGER_BOT} "
+            "only): no re-trigger, nothing closed or reopened")
+        retriggers_ok, status = False, 1
+        if mode == "retrigger":
+            return status
+    if retriggers_ok and writes and retrigger_token and (mode == "retrigger" or retrigger_max > 0):
         try:
             if not reconcile_retriggers(gh, retrigger_token, say, left, dropped):
                 retriggers_ok, status = False, 1
