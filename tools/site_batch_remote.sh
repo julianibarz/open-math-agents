@@ -1140,7 +1140,7 @@ r_land_result() {
 r_land_drain() {
   [[ ${SITE_LAND_DRAIN:-1} != 0 && ${r_acc:-} == land && -z ${SPLIT:-} ]] || return 0
   if (( ! r_early )) && [[ ${RECHECK_ONE_IN:-0} =~ ^[1-9][0-9]{0,5}$ ]]; then return 0; fi
-  local cut=$(( $1 - 1 )) now budget pid fd monitor=0 k ec passed fresh=1 added=0 b
+  local cut=$(( $1 - 1 )) now budget pid fd monitor=0 k ec passed fresh=1 added=0 b q=0
   now=$(date +%s)
   (( cut > now && $(r_inflight) > 0 )) || return 0
   (( cut <= now + 20 )) || cut=$(( now + 20 ))
@@ -1155,16 +1155,20 @@ r_land_drain() {
   (
     set +m
     export GIT_NO_LAZY_FETCH=1
+    r_until=0   # (the normal poll's wait may have ended; every drain step, including error backoff, uses this cut)
     # The outer cut kills the whole group, including LF and git. Inner timeout groups would escape that cut.
     r_lf() { shift; "${LF[@]}" "$@"; }
     r_fetch_oid() { return 1; }; r_fetch_main() { return 1; }; r_gh_cmp() { R_GHS=""; }
     tree_ready() { "${G[@]}" ls-tree -r -d "$1" > /dev/null 2>&1; }
     r_done() { RDONE[$1]=1; }   # (never stop the parent's lease renewal on an unconsumed batch)
     r_reconcile() { :; }       # (missing events are recovered by the normal poll)
-    while (( $(date +%s) < cut )); do
+    while (( $(date +%s) < cut && r_silent <= r_lost )); do
+      # No repeated final/non-polls at the run's tail (RFIN); the normal poll owns recovery after an error.
+      (( $(r_budget 86400) > 2 )) || break
       b=""; for k in "${RB[@]}"; do [[ -n ${RDONE[$k]:-} ]] || { b=$k; break; }; done
       [[ -n $b ]] && (( $(r_inflight) > 0 )) || break
       r_poll drain r_land_result
+      (( r_silent == 0 )) || break
     done
     printf 'done\n' >&"$fd"
   ) > /dev/null 2>&1 &
@@ -1178,7 +1182,7 @@ r_land_drain() {
   r_land_pid=""
   exec {fd}>&-
   # Never enlarge a group already retried or split after a refusal, nor a kept-before single. New clean files
-  # then form their own queue group; files kept before still go to S, alone, after the clean groups.
+  # then join a clean tail group or form their own; files kept before still go to S, alone, after the clean groups.
   (( ttries == 0 && races == 0 )) || fresh=0
   for k in ${Q[0]}; do
     [[ -z ${SMALL[$k]:-}${LT[$k]:-}${KEPT_BEFORE[$k]:-} ]] || fresh=0
@@ -1188,6 +1192,8 @@ r_land_drain() {
     [[ $k =~ ^[0-9]+$ && $ec =~ ^[0-9a-f]{40}$ && $passed =~ ^[01]$ ]] || continue
     [[ ${RSTATE[$k]:-} == sent && -z ${VERDICT[$k]} && -z ${PENDING[$k]:-} ]] || continue
     RSTATE[$k]=got; VERDICT[$k]=accepted; REASON[$k]=""; ENVC[$k]=$ec; CHECKED[$k]=1; HZACC[$k]=1
+    # The worker validated this environment; preserve r_verdict's proof that the server finished syncing.
+    if [[ -z $RSRV ]] || GIT_NO_LAZY_FETCH=1 "${G[@]}" merge-base --is-ancestor "$RSRV" "$ec" 2>/dev/null; then RSRV=$ec; fi
     (( ! passed )) || PASSED[$k]=1
     cat "$r_land_dir/log.$k" >&2
     added=$(( added + 1 ))
@@ -1195,12 +1201,18 @@ r_land_drain() {
     else group+="${group:+ }$k"; fi
   done < <(cat "$r_land_dir/accepted" 2>/dev/null)
   if [[ -n $group ]]; then
+    if (( ! fresh && ${#Q[@]} > 1 )); then
+      q=$(( ${#Q[@]} - 1 )); fresh=1
+      for k in ${Q[$q]}; do
+        [[ -z ${SMALL[$k]:-}${LT[$k]:-}${KEPT_BEFORE[$k]:-} ]] || fresh=0
+      done
+    fi
     if (( fresh )); then
-      Q[0]+=" $group"; for k in $group; do PENDING[$k]=q; done
+      Q[$q]+=" $group"; for k in $group; do PENDING[$k]=q; done
     else enqueue q "$group"; fi
   fi
   rm -rf "$r_land_dir"
-  if (( added )); then land_drain_added=1; log "landing drain: $added newly accepted files queued before the push slot"; fi
+  if (( added )); then log "landing drain: $added newly accepted files queued before the push slot"; fi
   return 0
 }
 r_wave() {

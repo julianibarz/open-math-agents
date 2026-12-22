@@ -3593,7 +3593,7 @@ if (( has_accepted )); then
   # (the push gap's 40 waits, and the merger's turn's 90, are per landing (one wave), not per claim, and the gap's start
   # again after each push: once used up, every later push of the claim went with no gap at all, 9 Dec
   # 11:48:23-11:49:21Z: 7 single-file pushes in 58 s)
-  ttries=0; races=0; yield_waits=0; yield_t0=0; gap_waits=0; Q=(); S=(); PENDING=(); KEPT_BEFORE=(); lanes_seen=0; land_drain_added=0
+  ttries=0; races=0; yield_waits=0; yield_t0=0; gap_waits=0; Q=(); S=(); PENDING=(); KEPT_BEFORE=(); lanes_seen=0
   g0=""
   for (( i = 0; i < N; i++ )); do
     [[ ${VERDICT[$i]} == accepted && -z ${LANDED_AT[$i]:-} ]] || continue
@@ -3616,8 +3616,8 @@ if (( has_accepted )); then
     if [[ -z $LANE_PEND_KEY ]] && land_wait_over; then
       stop=landwait; log "the landing has waited ${land_wait_max}s since the checks ended (the merger's turn, push gaps, races): no more pushes; the files not landed go back to the queue, keeping their place"; break
     fi
-    # Accepts collected during a wait take the same shadow/credit route, including publisher offers, before renewal.
-    if (( land_drain_added )); then accept_shadow; land_drain_added=0; fi
+    # Drained accepts join the push without shadow work: its HTTP and possible main fetch must not delay a due slot.
+    # Shadow processing stays at the normal landing entry above; files already landed need no acceptance call.
     ONLY=(); for i in ${Q[0]}; do ONLY[$i]=1; done
     if ! lu_fetch; then lu_over && { lu_stop "the fetch of main cut"; return 0; }; pushes=$(( pushes + 1 )); lu_sleep 5; continue; fi
     LIVE=$("${G[@]}" rev-parse ${BATCH_MAIN_REF:-refs/batch/main})

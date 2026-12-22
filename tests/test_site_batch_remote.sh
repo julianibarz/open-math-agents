@@ -29,7 +29,7 @@
 # (and their prerequisites) first; the stored needsLocal kept on a deferral of a file not checked. Round 13,
 # Antigravity (88): a renewal cut at the time kept is not a lapse; a real lapse still is.
 # Landing drain (107-111): replayed push-gap arrivals, a hard slot budget, dependency order, isolated retry groups,
-# and the shadow/credit, parity, ownership and path-reservation checks on newly collected accepts.
+# and the parity, ownership and path-reservation checks on newly collected accepts. Shadow stays outside the slot.
 # Without SITE_REMOTE_WAVES nothing changes: tests/test_site_batch.sh. Run: bash tests/test_site_batch_remote.sh
 # (CI: TEST_PARALLEL=6, six shards at once, below; one case alone: TEST_CASES=41; unknown ids refused)
 set -uo pipefail
@@ -2907,6 +2907,7 @@ fi
 # between runs is SITE_LAND_DRAIN. Real local-origin pushes and the existing checking-server/site mocks exercise
 # result validation, queue membership, planning, renewal and reporting; no network service or Lean is needed.
 if want 107; then
+for shadow in 0 1; do
 for drain in 0 1; do
   setup; echo 4 > "$MOCK_LF/delay"
   for n in $(seq 1 8); do
@@ -2916,23 +2917,39 @@ for drain in 0 1; do
   # Make the first wave due by the first event, and start its gap when the jobs actually enter the mock queue.
   printf 'sleep 2; date +%%s > %q\n' "$fx/stamp" > "$MOCK_LF/onpost"
   jq -n --arg c "$main0" '{commit: $c, observedAt: "2026-12-18T00:00:00Z"}' > "$MOCK_SITE/main.json"
-  SITE_LAND_DRAIN=$drain SITE_ACCEPT_SHADOW=1 SITE_REMOTE_ACCEPT=land BATCH_WAVE_SECONDS=1 BATCH_PUSH_GAP=10 BATCH_STARVED_GAP=0 \
+  # Advance main AND its index after the first shadow pass, while the landing is waiting. This commit is absent
+  # from the clone until lu_fetch; a shadow pass at the slot would fetch it separately into accept-main.
+  echo moved > "$fx/seed/unrelated"; git -C "$fx/seed" add unrelated; git -C "$fx/seed" commit -qm moved
+  : > "$fx/err"
+  (
+    for _ in $(seq 1 400); do grep -q 'push gap: landing in' "$fx/err" 2>/dev/null && break; sleep 0.05; done
+    grep -q 'push gap: landing in' "$fx/err" || exit 1
+    git -C "$fx/seed" push -q "file://$fx/origin.git" main
+    jq -n --arg c "$(git -C "$fx/seed" rev-parse HEAD)" '{commit: $c, observedAt: "2026-12-18T00:00:01Z"}' > "$MOCK_SITE/main.json"
+  ) & mover=$!
+  SITE_LAND_DRAIN=$drain SITE_ACCEPT_SHADOW=$shadow SITE_REMOTE_ACCEPT=land BATCH_WAVE_SECONDS=1 BATCH_PUSH_GAP=10 BATCH_STARVED_GAP=0 \
     BATCH_PUSH_STAMP="$fx/stamp" run || fail "107 drain=$drain: $(tail -8 "$fx/err")"
+  wait "$mover" || fail "107: main did not advance during the wait"
   sizes=$(git --git-dir="$fx/origin.git" log --reverse --format=%s "$main0..main" | awk '/^\[site\]/ { print $2 }' | xargs)
   avg=$(awk '{ for (i=1; i<=NF; i++) s+=$i; printf "%.1f", s/NF }' <<< "$sizes")
-  echo "landing replay SITE_LAND_DRAIN=$drain: files/push [$sizes], average $avg"
+  echo "landing replay SITE_ACCEPT_SHADOW=$shadow SITE_LAND_DRAIN=$drain: files/push [$sizes], average $avg"
   if (( drain )); then [[ $sizes == 8 ]] || fail "107 on: files/push [$sizes] (want [8]): $(tail -12 "$fx/err")"
   else [[ $sizes == '2 6' ]] || fail "107 off: files/push [$sizes] (want [2 6])"; fi
   grep -q 'push gap: landing in' "$fx/err" || fail "107: fixture never waited a push gap"
   (( $(local_checks) == 0 )) || fail "107: checked locally"
-  [[ $(jq -sr '[.[].files[].seq] | sort | map(tostring) | join(" ")' "$MOCK_SITE/accepts.log") == '1071 1072 1073 1074 1075 1076 1077 1078' ]] ||
-    fail "107: drained accepts skipped or repeated the shadow/credit route"
+  ! git -C "$fx/ws" show-ref --verify --quiet refs/batch/accept-main || fail "107: shadow fetched main outside lu_fetch"
+  if (( shadow )); then
+    expected='1071 1072 1073 1074 1075 1076 1077 1078'; (( ! drain )) || expected='1071 1072'
+    [[ $(jq -sr '[.[].files[].seq] | sort | map(tostring) | join(" ")' "$MOCK_SITE/accepts.log") == "$expected" ]] ||
+      fail "107: unexpected shadow receipts (drained files land without shadow work)"
+  else [[ ! -s $MOCK_SITE/accepts.log ]] || fail "107: shadow called while disabled"; fi
   for n in $(seq 1 8); do
     s=$(( 1070 + n ))
     [[ $(reported "$s") == landed* ]] || fail "107: $(reported "$s")"
     (( $(jq -s --argjson s "$s" '[.[] | select(.seq == $s)] | length' "$MOCK_SITE/reports.log") == 1 )) || fail "107: receipt $s reported more than once"
     (( $(git --git-dir="$fx/origin.git" log --format=%B "$main0..main" | grep -c "^Receipt: $s ") == 1 )) || fail "107: receipt $s not landed exactly once"
   done
+done
 done
 for count in $(grep -cF "SITE_LAND_DRAIN: \${{ vars.SITE_LAND_DRAIN || '1' }}" "$here/.github/workflows/batch-pr.yml"); do
   (( count == 2 )) || fail "107: workflow switch not wired in both landing jobs"
@@ -2946,7 +2963,7 @@ if want 108; then
   eval "$(sed -n '/^land_wait() {/,/^}/p' "$here/tools/site_batch.sh")"
   REMOTE=1
   BC="$fx/bound"; mkdir -p "$BC"; N=1; VERDICT=(""); PATHS=(statements/bound.lean)
-  RSTATE=([0]=sent); RB=(b); RBAT=([0]=b); Q=(0); r_acc=land; r_early=0; deadline=0; land_until=0; r_tail=0
+  RSTATE=([0]=sent); RB=(b); RBAT=([0]=b); Q=(0); r_acc=land; r_early=0; deadline=0; land_until=0; r_tail=0; r_lost=300
   ttries=0; races=0; declare -A SMALL=() LT=() KEPT_BEFORE=()
   r_poll() { echo called >> "$BC/polls"; sleep 30 & echo "$!" > "$BC/child"; wait; echo escaped > "$BC/escaped"; }
   start=$(date +%s)
@@ -2985,8 +3002,8 @@ if want 110; then
 (
   source "$here/tools/site_batch_remote.sh"
   eval "$(sed -n '/^enqueue() {/,/^}/p' "$here/tools/site_batch.sh")"
-  BC="$fx/groups-drain"; mkdir -p "$BC"; N=4; r_acc=land; r_early=0; deadline=0; land_until=0; r_tail=0
-  PATHS=(a b c d); REFUSED=(0 0 0 1); ttries=0; races=0
+  BC="$fx/groups-drain"; mkdir -p "$BC"; N=4; r_acc=land; r_early=0; deadline=0; land_until=0; r_tail=0; r_lost=300
+  PATHS=(a b c d); REFUSED=(0 0 0 1); ttries=0; races=0; G=(git)
   declare -A SMALL=() LT=() KEPT_BEFORE=() PENDING=() LANDED_AT=() ENVC=() CHECKED=() HZACC=() PASSED=()
   log() { :; }
   r_verdict() { VERDICT[$1]=accepted; ENVC[$1]=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; }
