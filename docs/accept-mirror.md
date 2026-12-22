@@ -91,6 +91,17 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
    merge of a pull request that forked before the clone's boundary would otherwise bring that branch's whole history).
    No checkout is made, and no blob of main's is ever read. The comparison and the commit are made once per commit of
    main: the waits for the merger's turn and the push gap fetch again and reuse them while main has not moved.
+   - **Check the accepted basis (`basis_on_live`):** before adding a file or reporting identical bytes already on
+     main, the signed record's `env_commit` must be an ancestor of fetched main (`LIVE`). The root problem's
+     catalogue files, its full statement/reduction prerequisite chain, and (for proofs) `tools/lint.py` and
+     `tools/large_proofs.txt` must be unchanged. This uses trees only, with lazy fetching disabled. It runs again
+     after main moves, including before reporting a recovered push whose response was lost.
+   - **Changed or definitively unreadable basis:** `basis_changed` holds the row, logs a warning, and adds it to
+     `$BC/mirror.skip` for the job. This includes missing signed environments, non-ancestry established at the root
+     or the recovery depth limit, and git/helper/path-matching errors. Held rows are never mirrored or reported.
+   - **Inconclusive history recovery:** budget exhaustion, the deadline, or a fetch failure/timeout also holds the
+     row (`basis_unchecked`), but does **not** add it to `mirror.skip`. A later pass can retry with a fresh budget.
+     Recovery failures are cached within the invocation so rows sharing an environment do not repeat failed fetches.
    - **Same blob already on main:** reported with `already: true`, and no commit is made for it.
    - **Other bytes on main:** this is a `mirror_conflict`. The tool logs it, adds a warning annotation with the commit
      that set main's bytes, and leaves the file pending. It is not looked at again in this job (`$BC/mirror.skip`). The
@@ -140,8 +151,14 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
 - The repository variable `ACCEPT_MIRROR_KEYS` (hz1's production public keys, `{key_id: base64}`) must be set, or the
   job fails at its first step.
 - The clone is `--depth 500`, blob-less, capped at 7 minutes and tried once more, and every fetch of main is
-  `--depth=500` too. Nothing reads older history: the merger's turn reads main's last 200 first-parent commits and the
-  push gap its last hour, always within 500 of main's tip, so nothing is deepened.
+  `--depth=500` too. The merger's turn reads main's last 200 first-parent commits and the push gap its last hour.
+  Older accepted environments use one temporary bare ancestry repo shared across the invocation. It fetches only
+  commits (`--filter=tree:0`), deepening monotonically through 2000, 8000, 32000 and 64000 commits, each depth at most
+  once per `LIVE`, under a shared 120-second budget and the run's deadline. Exit, INT and TERM clean it up.
+  Once ancestry is proved, only the environment's commit and trees are fetched into the workspace (`--depth=1
+  --filter=blob:none`); main's 500-commit shallow boundary stays intact. The cached ancestry witness advances with
+  each new `LIVE`. If main jumps beyond the workspace's history, the witness is re-proved in the shared ancestry
+  repo without fetching the environment's trees again.
 - Inside a run, the tool is called every 5 minutes. Exit 3 (a switch) and exit 5 (a failed report) wait the same 5
   minutes as exit 0, so the job never restarts (and clones) in a tight loop.
 - When that variable is 1, the loop's shard 0 starts the job. After that, each run starts its own next run.

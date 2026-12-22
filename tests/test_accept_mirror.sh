@@ -253,13 +253,15 @@ for spec in 'proofs/Z.R1.H1.lean:statements/Z.lean:edit' 'proofs/Z.R1.H1.lean:st
 done
 
 # failed helpers and matching errors fail closed, even when they print output before failing
-for helper in catalogue prerequisite1 prerequisite2 statement2 grep; do
+for helper in catalogue prerequisite1 prerequisite2 prerequisite_empty prerequisite_self statement2 grep; do
   setup; row 1 proofs/Z.lean "new"; row 2 proofs/old.lean "old proof"$'\n'; publish
   onmain "changed catalogue" "content/proposals/Z.json={}"
   case $helper in
     catalogue) echo 'catalogue_files() { echo content/proposals/Z.json; return 2; }' >> "$fx/repo/tools/batch_lib.sh" ;;
     prerequisite1) echo 'prerequisite_of() { return 1; }' >> "$fx/repo/tools/batch_lib.sh" ;;
     prerequisite2) echo 'prerequisite_of() { echo statements/Z.lean; return 2; }' >> "$fx/repo/tools/batch_lib.sh" ;;
+    prerequisite_empty) echo 'prerequisite_of() { return 0; }' >> "$fx/repo/tools/batch_lib.sh" ;;
+    prerequisite_self) echo 'prerequisite_of() { echo "$1"; }' >> "$fx/repo/tools/batch_lib.sh" ;;
     statement2) cat >> "$fx/repo/tools/batch_lib.sh" <<'EOF'
 prerequisite_of() { [[ $1 != statements/* ]] || return 2; echo statements/Z.lean; }
 EOF
@@ -281,6 +283,9 @@ setup; row 1 proofs/X.lean "x"; row 2 proofs/K.lean "k"; publish
 mkdir -p "$fx/bin"; rm -f "$fx/lost"
 cat > "$fx/bin/git" <<EOF
 #!/usr/bin/env bash
+if [[ " \$* " == *" merge-base --is-ancestor "* && -s "$fx/lost" && " \$* " == *" \$(cat "$fx/lost") "* && \${GIT_NO_LAZY_FETCH:-} != 1 ]]; then
+  echo lazy >> "$fx/lost-lazy"; exit 1
+fi
 if [[ " \$* " == *" push "* && " \$* " == *":refs/heads/main "* && ! -e "$fx/lost" ]]; then
   "$REALGIT" "\$@" || exit \$?
   "$REALGIT" --git-dir="$fx/origin.git" rev-parse main > "$fx/lost"
@@ -296,6 +301,7 @@ PATH="$fx/bin:$PATH" run; rm -rf "${fx:?}/bin"
 [[ $RC == 0 && -s $fx/lost && $(git --git-dir="$fx/origin.git" rev-parse 'main^') == "$(cat "$fx/lost")" ]] || fail "lost push: not recovered ($RC): $(tail -5 "$fx/err")"
 [[ $(jq -c '[.seqs, .mirror_sha, .already]' "$MOCK_SITE/mirrored.log") == "[[2],\"$(cat "$fx/lost")\",false]" ]] || fail "lost push: held row reported: $(cat "$MOCK_SITE/mirrored.log")"
 grep -q 'is on main (its answer was lost)' "$fx/err" || fail "lost push: recovery path not exercised"
+[[ ! -s $fx/lost-lazy ]] || fail "lost push: ancestry allowed lazy fetches"
 grep -q 'receipt 1 (proofs/X.lean): basis_changed, .*content/proposals/X.json' "$fx/err" || fail "lost push: X not held on fresh LIVE"
 [[ $(cut -f3 "$fx/bc/mirror.skip") == basis_changed ]] || fail "lost push: held row not skipped"
 grep -q '^::warning title=Accept mirror held' "$fx/out" || fail "lost push: no warning"
@@ -515,6 +521,15 @@ n1=$(ncommits)
 ! grep -q 'deepened' "$fx/err" || fail "deep: deepened: $(grep deepen "$fx/err")"
 
 # --- 14b. aged pending environments: recover commits separately, never deepen the workspace -------------------------
+# Empty commits advance main without changing any receipt's basis, including between rounds after mirror pushes.
+cat > "$fx/advance.py" <<'PY'
+import sys
+for i in range(1, int(sys.argv[1]) + 1):
+    print(f"commit refs/heads/main\nmark :{i}\ncommitter t <t@t> {1700010000 + i} +0000\ndata 4\na{i % 100:02d}\n"
+          + ("from refs/heads/main^0\n" if i == 1 else f"from :{i - 1}\n"))
+PY
+advance_main() { python3 -I "$fx/advance.py" "$1" | git -C "$fx/origin.git" fast-import --quiet; }
+
 for env_here in missing retained; do
   setup
   # the basis changes near the old env, then 2599 unrelated commits put both beyond the 500-commit boundary
@@ -565,15 +580,49 @@ EOF
   ! GIT_NO_LAZY_FETCH=1 git -C "$fx/ws" cat-file -e "$ablob" 2>/dev/null || fail "aged ($env_here): env blob fetched"
 done
 
-# failed recovery is cached too, across rounds; no row is mirrored or reported when its env trees cannot be fetched
-setup
+# Inconclusive recovery holds both new and already-present rows, without poisoning the next pass's skip list.
+for unavailable in budget deadline history_error history_timeout trees_error; do
+  setup; advance_main 600; base=$(omain)
+  row 1 proofs/retry.lean "one"; row 2 proofs/old.lean "old proof"$'\n'; publish
+  mkdir -p "$fx/bin"; rm -f "$fx/recovery-failed"
+  case $unavailable in
+    budget) sed 's/^BASIS_LEFT=120;/BASIS_LEFT=0;/' "$here/tools/accept_mirror.sh" > "$fx/repo/tools/accept_mirror.sh" ;;
+    deadline) sed 's/t0=$(date +%s); until=$(( t0 + BASIS_LEFT ))/t0=$(date +%s); until=$(( t0 + BASIS_LEFT )); deadline=$t0/' \
+      "$here/tools/accept_mirror.sh" > "$fx/repo/tools/accept_mirror.sh" ;;
+  esac
+  cat > "$fx/bin/git" <<EOF
+#!/usr/bin/env bash
+if [[ " \$* " == *" fetch "* ]] && {
+  [[ "$unavailable" == history_* && " \$* " == *" --filter=tree:0 "* ]] ||
+  [[ "$unavailable" == trees_error && " \$* " == *" --depth=1 "* ]];
+}; then
+  echo failed >> "$fx/recovery-failed"
+  [[ "$unavailable" != history_timeout ]] || exit 124
+  exit 1
+fi
+exec "$REALGIT" "\$@"
+EOF
+  chmod +x "$fx/bin/git"
+  PATH="$fx/bin:$PATH" run
+  [[ $RC == 0 && $(omain) == "$base" && ! -s $MOCK_SITE/mirrored.log ]] || fail "recovery ($unavailable): exit $RC, mirrored or reported"
+  [[ ! -s $fx/bc/mirror.skip ]] || fail "recovery ($unavailable): poisoned mirror.skip"
+  [[ $(grep -c 'basis_unchecked' "$fx/err") == 2 ]] || fail "recovery ($unavailable): rows not held as retryable"
+  if [[ $unavailable == *_error || $unavailable == history_timeout ]]; then
+    [[ $(wc -l < "$fx/recovery-failed") == 1 ]] || fail "recovery ($unavailable): failure not cached"
+  fi
+  rm -rf "${fx:?}/bin"; cp "$here/tools/accept_mirror.sh" "$fx/repo/tools/accept_mirror.sh"
+  run
+  [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/retry.lean ' ]] || fail "recovery ($unavailable), next pass: not mirrored ($RC): $(tail -5 "$fx/err")"
+  [[ $(jq -sc '[.[].seqs[]] | sort' "$MOCK_SITE/mirrored.log") == '[1,2]' ]] || fail "recovery ($unavailable), next pass: not reported"
+done
+
+# Cache a transient env-tree failure across rounds too, but retry it in a fresh invocation.
+setup; advance_main 600; base=$(omain)
 row 1 proofs/missing1.lean "one"; row 2 proofs/missing2.lean "two"; publish
 mkdir -p "$fx/bin"; rm -f "$fx/recovery-failed"
 cat > "$fx/bin/git" <<EOF
 #!/usr/bin/env bash
-# force the shallow-ancestry miss in the workspace, then fail its env-tree fetch after the bare repo proves ancestry
-[[ \$1 == -C && \$2 == "$fx/ws" && " \$* " == *" merge-base --is-ancestor $ENV0 "* ]] && exit 1
-if [[ \$1 == -C && \$2 == "$fx/ws" && " \$* " == *" fetch "* && " \$* " == *" --depth=1 "* ]]; then
+if [[ " \$* " == *" fetch "* && " \$* " == *" --depth=1 "* ]]; then
   echo failed >> "$fx/recovery-failed"; exit 1
 fi
 exec "$REALGIT" "\$@"
@@ -581,9 +630,117 @@ EOF
 chmod +x "$fx/bin/git"
 PATH="$fx/bin:$PATH" ACCEPT_MIRROR_MAX=1 ACCEPT_MIRROR_ROUNDS=3 run
 rm -rf "${fx:?}/bin"
-[[ $RC == 0 && $(omain) == "$main0" && ! -s $MOCK_SITE/mirrored.log ]] || fail "recovery failure: exit $RC, mirrored or reported"
+[[ $RC == 0 && $(omain) == "$base" && ! -s $MOCK_SITE/mirrored.log ]] || fail "recovery failure: exit $RC, mirrored or reported"
 [[ $(wc -l < "$fx/recovery-failed") == 1 ]] || fail "recovery failure: not cached across rounds"
-[[ $(cut -f3 "$fx/bc/mirror.skip" | grep -c '^basis_changed$') == 2 ]] || fail "recovery failure: rows not held"
+[[ ! -s $fx/bc/mirror.skip && $(grep -c 'basis_unchecked' "$fx/err") == 2 ]] || fail "recovery failure: rows not held as retryable"
+run
+[[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/missing1.lean proofs/missing2.lean ' ]] || fail "recovery failure, next pass: not mirrored"
+
+# Distinct old envs share ONE repo and each depth fetch; auth comes from the token OR the workspace header.
+for token in '' mirror-fixture-token; do
+  setup
+  row 1 proofs/env1.lean "one"; advance_main 1; ENV0=$(omain)
+  row 2 proofs/env2.lean "two"; advance_main 2600; base=$(omain); publish
+  git -C "$fx/ws" config http.https://github.com/.extraheader 'AUTHORIZATION: basic fixture-local'
+  mkdir -p "$fx/bin"; rm -f "$fx/history-init" "$fx/history-fetch" "$fx/history-auth" "$fx/tree-auth"
+  cat > "$fx/bin/git" <<EOF
+#!/usr/bin/env bash
+if [[ " \$* " == *" init "*"mirror-ancestry."* || " \$* " == *" clone "*"mirror-ancestry."* ]]; then
+  echo "\${@: -1}" >> "$fx/history-init"
+fi
+if [[ " \$* " == *" fetch "*" --filter=tree:0 "* ]]; then
+  echo "\$*" >> "$fx/history-fetch"
+  cfg=(); for arg in "\$@"; do [[ \$arg == fetch ]] && break; cfg+=("\$arg"); done
+  "$REALGIT" "\${cfg[@]}" config --get-all http.https://github.com/.extraheader | wc -l >> "$fx/history-auth"
+fi
+if [[ " \$* " == *" fetch "*" --depth=1 "* && " \$* " == *" -c http.https://github.com/.extraheader="* ]]; then
+  echo token >> "$fx/tree-auth"
+fi
+exec "$REALGIT" "\$@"
+EOF
+  chmod +x "$fx/bin/git"
+  GH_TOKEN="$token" PATH="$fx/bin:$PATH" run
+  rm -rf "${fx:?}/bin"
+  [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/env1.lean proofs/env2.lean ' ]] || fail "shared ancestry: not mirrored ($RC): $(tail -5 "$fx/err")"
+  [[ $(wc -l < "$fx/history-init") == 1 ]] || fail "shared ancestry: more than one clone/init"
+  [[ ! -d $(cat "$fx/history-init") ]] || fail "shared ancestry: repo not cleaned on exit"
+  [[ $(wc -l < "$fx/history-fetch") == 2 && $(grep -c -- '--depth=2000 ' "$fx/history-fetch") == 1 && $(grep -c -- '--depth=8000 ' "$fx/history-fetch") == 1 ]] || fail "shared ancestry: depth fetched more than once"
+  [[ $(awk '$1 != 1 {n++} END {print n+0}' "$fx/history-auth") == 0 ]] || fail "shared ancestry: missing/duplicate authorization headers"
+  [[ -z $token || $(wc -l < "$fx/tree-auth") == 2 ]] || fail "shared ancestry: env-tree fetch omitted auth"
+done
+
+# Advancing 300 + 300 across rounds must advance the cached witness each time; a single 600 jump must re-prove it.
+for jump in 300 600; do
+  setup; advance_main 600; base=$(omain)
+  rounds=3; [[ $jump != 600 ]] || rounds=2
+  for (( i=1; i<=rounds; i++ )); do row "$i" "proofs/round$i.lean" "round $i"; done; publish
+  mkdir -p "$fx/bin"; rm -f "$fx/round-pushes" "$fx/round-recovery" "$fx/round-init"
+  cat > "$fx/bin/git" <<EOF
+#!/usr/bin/env bash
+[[ " \$* " != *" init "*"mirror-ancestry."* ]] || echo init >> "$fx/round-init"
+[[ " \$* " != *" fetch "* ]] || echo "\$*" >> "$fx/round-recovery"
+if [[ " \$* " == *" push "*":refs/heads/main "* ]]; then
+  "$REALGIT" "\$@" || exit \$?
+  echo push >> "$fx/round-pushes"
+  if (( \$(wc -l < "$fx/round-pushes") < $rounds )); then
+    python3 -I "$fx/advance.py" "$jump" | "$REALGIT" -C "$fx/origin.git" fast-import --quiet || exit 1
+  fi
+  exit 0
+fi
+exec "$REALGIT" "\$@"
+EOF
+  chmod +x "$fx/bin/git"
+  PATH="$fx/bin:$PATH" ACCEPT_MIRROR_MAX=1 ACCEPT_MIRROR_ROUNDS="$rounds" run
+  rm -rf "${fx:?}/bin"
+  [[ $RC == 0 && $(jq -sc '[.[].seqs[]] | length' "$MOCK_SITE/mirrored.log") == "$rounds" ]] || fail "aged rounds (+$jump): not all mirrored ($RC): $(tail -6 "$fx/err")"
+  [[ ! -s $fx/bc/mirror.skip ]] && ! grep -q 'basis_\(changed\|unchecked\)' "$fx/err" || fail "aged rounds (+$jump): row held"
+  [[ $(grep -c -- '--depth=1 --filter=blob:none' "$fx/round-recovery") == 1 ]] || fail "aged rounds (+$jump): env trees refetched"
+  expected=1; [[ $jump != 600 ]] || expected=2
+  [[ $(grep -c -- '--filter=tree:0' "$fx/round-recovery") == "$expected" ]] || fail "aged rounds (+$jump): witness not advanced/re-proved"
+  [[ $(wc -l < "$fx/round-init") == 1 ]] || fail "aged rounds (+$jump): ancestry repo recreated"
+done
+
+# A reused shallow ancestry repo must force-update main when its old tip falls outside the next 2000-deep fetch.
+# Re-prove the first env's witness after a 2100-commit jump, then recover a distinct aged env in the same run.
+setup; advance_main 2000; ENV0=$(omain)
+row 1 proofs/jump1.lean "one"; row 2 proofs/jump2.lean "witness"
+advance_main 1; ENV0=$(omain); row 3 proofs/jump3.lean "fresh env"
+advance_main 600; base=$(omain); publish
+[[ $(git -C "$fx/origin.git" rev-list --count main) -gt 2000 ]] || fail "aged large jump: history is not shallow at depth 2000"
+mkdir -p "$fx/bin"; rm -f "$fx/jump-pushes" "$fx/jump-recovery" "$fx/jump-init" "$fx/jump-tip"
+cat > "$fx/bin/git" <<EOF
+#!/usr/bin/env bash
+[[ " \$* " != *" init "*"mirror-ancestry."* ]] || echo init >> "$fx/jump-init"
+[[ " \$* " != *" fetch "* ]] || echo "\$*" >> "$fx/jump-recovery"
+if [[ " \$* " == *" push "*":refs/heads/main "* ]]; then
+  "$REALGIT" "\$@" || exit \$?
+  echo push >> "$fx/jump-pushes"
+  if [[ \$(wc -l < "$fx/jump-pushes") == 1 ]]; then
+    python3 -I "$fx/advance.py" 2100 | "$REALGIT" -C "$fx/origin.git" fast-import --quiet || exit 1
+    "$REALGIT" -C "$fx/origin.git" rev-parse main > "$fx/jump-tip"
+  fi
+  exit 0
+fi
+exec "$REALGIT" "\$@"
+EOF
+chmod +x "$fx/bin/git"
+PATH="$fx/bin:$PATH" ACCEPT_MIRROR_MAX=1 ACCEPT_MIRROR_ROUNDS=3 run
+rm -rf "${fx:?}/bin"
+[[ $RC == 0 && $(jq -sc '[.[].seqs[]]' "$MOCK_SITE/mirrored.log") == '[1,2,3]' ]] || fail "aged large jump: witness/fresh env not mirrored ($RC): $(tail -6 "$fx/err")"
+[[ $(landed_files "$base" "$(omain)") == 'proofs/jump1.lean proofs/jump2.lean proofs/jump3.lean ' ]] || fail "aged large jump: files not landed"
+[[ ! -s $fx/bc/mirror.skip ]] && ! grep -q 'basis_\(changed\|unchecked\)' "$fx/err" || fail "aged large jump: row held"
+[[ $(git -C "$fx/origin.git" rev-list --count "$base..$(cat "$fx/jump-tip")") == 2101 ]] || fail "aged large jump: main did not advance past the fetch depth"
+[[ $(grep -c -- '--filter=tree:0' "$fx/jump-recovery") == 4 && $(grep -c -- '--depth=2000 ' "$fx/jump-recovery") == 2 && $(grep -c -- '--depth=8000 ' "$fx/jump-recovery") == 2 ]] || fail "aged large jump: witness not re-proved or fresh env not recovered"
+[[ $(grep -c -- '--depth=1 --filter=blob:none' "$fx/jump-recovery") == 2 ]] || fail "aged large jump: env trees not fetched exactly once each"
+[[ $(wc -l < "$fx/jump-init") == 1 ]] || fail "aged large jump: ancestry repo recreated"
+[[ $(git -C "$fx/ws" rev-list --first-parent --count refs/batch/main) == 500 ]] || fail "aged large jump: workspace main deepened"
+
+# Reaching the root without the signed env is definitive and still enters mirror.skip.
+setup
+ENV0=$(git --git-dir="$fx/origin.git" commit-tree "$(git --git-dir="$fx/origin.git" rev-parse 'main^{tree}')" -m unrelated)
+row 1 proofs/offmain.lean "off main"; publish; run
+[[ $RC == 0 && $(omain) == "$main0" && ! -s $MOCK_SITE/mirrored.log ]] || fail "off-main env: mirrored or reported ($RC)"
+[[ $(cut -f3 "$fx/bc/mirror.skip") == basis_changed ]] || fail "off-main env: definitive failure not skipped"
 
 # --- 15. the run's deadline before the push: no more rounds, the cursor kept --------------------------------------------
 setup; row 1 proofs/p1.lean "1"; row 2 proofs/p2.lean "2"; row 3 proofs/p3.lean "3"; publish
