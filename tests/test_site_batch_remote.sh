@@ -45,7 +45,7 @@ CASE_SECONDS="1:3 2:15 3:4 4:5 5:22 6:40 7:3 8:2 7b:8 9:2 10:7 11:44 12:12 13:1 
 45:51 46:7 47:43 48:2 49:5 50:76 51:9 52:10 53:17 54:9 55:21 56:66 57:2 58:16 59:13 60:8 61:3 62:17 63:15 64:13 65:21
 66:1 67:9 68:12 69:3 71:61 72:6 73:5 74:4 75:2 76:5 77:8 78:3 79:1 80:3 71b:172 71c:71 70:5 81:11 82:6 83:31 84:3
 85:64 86:83 87:3 88:73 89:30 90:80 91:55 92:8 93:10 94:15 95:2 96:12 97:2 98:20 99:30 99e:40 100:20 101:20 102:5 103:30 103b:25 103c:20 103d:12 103e:2 103f:40 103g:3 103h:3 105:60 106:15
-107:48 108:23 109:27 110:1 111:18"
+107:91 108:23 109:27 110:1 111:18"
 # The case ids, from this file's own guards (a guard that is not `if want <id>; then` at a line's start is no case)
 ALLCASES=" $(awk '/^if want [^;[:space:]]+; then/ { c = $3; sub(/;$/, "", c); printf "%s ", c }' "$0") "
 [[ $ALLCASES =~ [^[:space:]] ]] || { echo "no cases found in $0" >&2; exit 2; }
@@ -3006,7 +3006,7 @@ if want 110; then
   PATHS=(a b c d); REFUSED=(0 0 0 1); ttries=0; races=0; G=(git)
   declare -A SMALL=() LT=() KEPT_BEFORE=() PENDING=() LANDED_AT=() ENVC=() CHECKED=() HZACC=() PASSED=()
   log() { :; }
-  r_verdict() { VERDICT[$1]=accepted; ENVC[$1]=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; }
+  r_verdict() { VERDICT[$1]=accepted; ENVC[$1]=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; r_srv_advance "${ENVC[$1]}"; }
   r_poll() { r_land_result 1 e30=; r_land_result 3 e30=; RDONE[b]=1; RAFTER[b]=99; }
   for mode in fresh split retry kept; do
     VERDICT=(accepted '' accepted ''); REASON=('' '' '' ''); RSTATE=([1]=sent [3]=sent); RB=(b); RDONE=(); RAFTER=([b]=7)

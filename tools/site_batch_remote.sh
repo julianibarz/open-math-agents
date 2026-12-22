@@ -709,6 +709,11 @@ r_gh_cmp() {
 r_gh_on_main() { r_gh_cmp main "$1"; [[ $R_GHS == behind || $R_GHS == identical ]]; }
 # r_gh_ahead <base> <commit>: 0 when GitHub's compare says <commit> holds <base>
 r_gh_ahead() { r_gh_cmp "$1" "$2"; [[ $R_GHS == ahead || $R_GHS == identical ]]; }
+# r_srv_advance <validated env_commit>: keep the newest main known held by the server.
+r_srv_advance() {
+  if [[ -z $RSRV ]]; then RSRV=$1
+  elif [[ $1 != "$RSRV" ]] && GIT_NO_LAZY_FETCH=1 "${G[@]}" merge-base --is-ancestor "$RSRV" "$1" 2>/dev/null; then RSRV=$1; fi
+}
 # r_srv_has <commit>: 0 when a verdict was read against a main of the server's that holds it (RSRV): files held for a
 # sync on it are sent again at once
 r_srv_has() {
@@ -927,7 +932,7 @@ r_verdict() {
   if [[ $v == accepted || $v == rejected ]] || (( lean )); then
     r_env_ok "$ec" "${RBASE[$i]}"; rc=$?
     case $rc in
-      0) if [[ -z $RSRV ]] || GIT_NO_LAZY_FETCH=1 "${G[@]}" merge-base --is-ancestor "$RSRV" "$ec" 2>/dev/null; then RSRV=$ec; fi ;;
+      0) r_srv_advance "$ec" ;;
       2) r_infra "the checking server did not say which main it checked against (${ec:-none}): tried again" "$i"; return ;;
       1) r_infra "the checking server checked it against an older main than this claim needs (${ec}): checked again" "$i"; return ;;
       3) r_infra "the checking server checked it against a commit that is not on main (${ec}): checked again" "$i"; return ;;
@@ -1135,12 +1140,13 @@ r_land_result() {
   local k=$1
   r_result "$@" > /dev/null 2> "$r_land_dir/log.$k"
   [[ ${VERDICT[$k]} == accepted && -z ${LANDED_AT[$k]:-} ]] || return 0
-  printf '%s %s %s\n' "$k" "${ENVC[$k]}" "${PASSED[$k]:-0}" >> "$r_land_dir/accepted"
+  printf '%s %s %s %s\n' "$k" "${ENVC[$k]}" "${PASSED[$k]:-0}" "$RSRV" >> "$r_land_dir/accepted"
 }
 r_land_drain() {
   [[ ${SITE_LAND_DRAIN:-1} != 0 && ${r_acc:-} == land && -z ${SPLIT:-} ]] || return 0
+  (( r_silent <= r_lost )) || return 0
   if (( ! r_early )) && [[ ${RECHECK_ONE_IN:-0} =~ ^[1-9][0-9]{0,5}$ ]]; then return 0; fi
-  local cut=$(( $1 - 1 )) now budget pid fd monitor=0 k ec passed fresh=1 added=0 b q=0
+  local cut=$(( $1 - 1 )) now budget pid fd monitor=0 k ec passed srv fresh=1 added=0 b q=0 logs=()
   now=$(date +%s)
   (( cut > now && $(r_inflight) > 0 )) || return 0
   (( cut <= now + 20 )) || cut=$(( now + 20 ))
@@ -1148,6 +1154,7 @@ r_land_drain() {
   (( land_until <= 0 || cut < land_until )) || cut=$(( land_until - 1 ))
   budget=$(( cut - now )); (( budget > 0 )) || return 0
   local r_land_dir; r_land_dir=$(mktemp -d "$BC/land-drain.XXXXXX") || return 0
+  : > "$r_land_dir/accepted"
   mkfifo "$r_land_dir/done" || { rm -rf "$r_land_dir"; return 0; }
   exec {fd}<> "$r_land_dir/done"
   [[ $- != *m* ]] || monitor=1
@@ -1162,6 +1169,7 @@ r_land_drain() {
     tree_ready() { "${G[@]}" ls-tree -r -d "$1" > /dev/null 2>&1; }
     r_done() { RDONE[$1]=1; }   # (never stop the parent's lease renewal on an unconsumed batch)
     r_reconcile() { :; }       # (missing events are recovered by the normal poll)
+    r_ok() { r_silent=0; : > "$r_land_dir/alive"; }   # (survives a later validation cut, even without an accept)
     while (( $(date +%s) < cut && r_silent <= r_lost )); do
       # No repeated final/non-polls at the run's tail (RFIN); the normal poll owns recovery after an error.
       (( $(r_budget 86400) > 2 )) || break
@@ -1171,7 +1179,7 @@ r_land_drain() {
       (( r_silent == 0 )) || break
     done
     printf 'done\n' >&"$fd"
-  ) > /dev/null 2>&1 &
+  ) < /dev/null > /dev/null 2>&1 &
   pid=$!; r_land_pid=$pid
   (( monitor )) || set +m
   # read -t, unlike waiting on a validator's own timeout, bounds every subprocess in the drain.
@@ -1181,36 +1189,35 @@ r_land_drain() {
   wait "$pid" 2>/dev/null || :
   r_land_pid=""
   exec {fd}>&-
+  [[ ! -e $r_land_dir/alive ]] || r_ok
   # Never enlarge a group already retried or split after a refusal, nor a kept-before single. New clean files
   # then join a clean tail group or form their own; files kept before still go to S, alone, after the clean groups.
   (( ttries == 0 && races == 0 )) || fresh=0
   for k in ${Q[0]}; do
     [[ -z ${SMALL[$k]:-}${LT[$k]:-}${KEPT_BEFORE[$k]:-} ]] || fresh=0
   done
-  local group=""
-  while read -r k ec passed; do
-    [[ $k =~ ^[0-9]+$ && $ec =~ ^[0-9a-f]{40}$ && $passed =~ ^[01]$ ]] || continue
+  if (( ! fresh && ${#Q[@]} > 1 )); then
+    q=$(( ${#Q[@]} - 1 )); fresh=1
+    for k in ${Q[$q]}; do
+      [[ -z ${SMALL[$k]:-}${LT[$k]:-}${KEPT_BEFORE[$k]:-} ]] || fresh=0
+    done
+  fi
+  (( fresh )) || q=${#Q[@]}
+  # Import only complete worker records, with no per-file subprocesses. The worker already proved the monotonic
+  # watermark; rechecking ancestry here would be outside its process-group budget. Leave unread events to r_poll.
+  while (( EPOCHSECONDS < cut + 1 )) && read -r k ec passed srv; do
+    (( EPOCHSECONDS < cut + 1 )) || break
+    [[ $k =~ ^[0-9]+$ && $ec =~ ^[0-9a-f]{40}$ && $passed =~ ^[01]$ && $srv =~ ^[0-9a-f]{40}$ ]] || continue
     [[ ${RSTATE[$k]:-} == sent && -z ${VERDICT[$k]} && -z ${PENDING[$k]:-} ]] || continue
     RSTATE[$k]=got; VERDICT[$k]=accepted; REASON[$k]=""; ENVC[$k]=$ec; CHECKED[$k]=1; HZACC[$k]=1
-    # The worker validated this environment; preserve r_verdict's proof that the server finished syncing.
-    if [[ -z $RSRV ]] || GIT_NO_LAZY_FETCH=1 "${G[@]}" merge-base --is-ancestor "$RSRV" "$ec" 2>/dev/null; then RSRV=$ec; fi
+    RSRV=$srv
     (( ! passed )) || PASSED[$k]=1
-    cat "$r_land_dir/log.$k" >&2
+    logs+=("$r_land_dir/log.$k")
     added=$(( added + 1 ))
     if [[ ${REFUSED[$k]:-0} =~ ^[1-9][0-9]*$ ]]; then KEPT_BEFORE[$k]=1; enqueue s "$k"
-    else group+="${group:+ }$k"; fi
-  done < <(cat "$r_land_dir/accepted" 2>/dev/null)
-  if [[ -n $group ]]; then
-    if (( ! fresh && ${#Q[@]} > 1 )); then
-      q=$(( ${#Q[@]} - 1 )); fresh=1
-      for k in ${Q[$q]}; do
-        [[ -z ${SMALL[$k]:-}${LT[$k]:-}${KEPT_BEFORE[$k]:-} ]] || fresh=0
-      done
-    fi
-    if (( fresh )); then
-      Q[$q]+=" $group"; for k in $group; do PENDING[$k]=q; done
-    else enqueue q "$group"; fi
-  fi
+    else Q[$q]+="${Q[$q]:+ }$k"; PENDING[$k]=q; fi
+  done < "$r_land_dir/accepted"
+  (( ${#logs[@]} == 0 || EPOCHSECONDS >= cut + 1 )) || cat "${logs[@]}" >&2
   rm -rf "$r_land_dir"
   if (( added )); then log "landing drain: $added newly accepted files queued before the push slot"; fi
   return 0
