@@ -157,15 +157,19 @@ class MirrorTest(unittest.TestCase):
         index = mirror.HeadIndex(document)
         members = [writer.Revision(n, self.main) for n in (1, 2, 3)]
         self.assertEqual(index.eligible(members, set(), self.main), members[:1])
-        self.assertEqual(index.eligible(members, set(), 'f' * 40), [])
+        self.assertEqual(index.eligible(members, set(), 'f' * 40), members[:1])
         document['complete'] = False
         self.assertEqual(mirror.HeadIndex(document).eligible(members, set(), self.main), [])
         pub = self.publisher()
-        self.assertIsNone(pub.guard('f' * 40, members[:1], set()))
+        pub.read = Mock(return_value=dict(data=dict(repository=dict(
+            nameWithOwner='fixture/repo', ref=dict(name='main', target=dict(oid=self.main)),
+            p1=dict(number=1, headRefOid=self.main, state='OPEN', isDraft=False, baseRefName='main')))))
+        with patch.object(mirror, 'advertised_heads', return_value={1: self.main}):
+            self.assertIsNone(pub.guard('f' * 40, members[:1], set()))
         self.index([], time.time() - 901)
         with self.assertRaises(mirror.Hold):
             mirror.HeadIndex.load()
-        pub.read.assert_not_called()
+        pub.read.assert_called_once()
 
     def test_one_batched_head_fetch_for_singles_batch_and_no_per_row_fallback(self):
         heads = []
@@ -226,6 +230,37 @@ class MirrorTest(unittest.TestCase):
         (self.root / 'offers' / (pack + '.pack')).write_bytes(b'corrupt')
         with self.assertRaisesRegex(mirror.Hold, 'checksum'):
             mirror.hydrate_packs(self.repo, [row])
+
+    def test_partial_batch_handoff_gets_complete_history_in_one_publisher_fetch(self):
+        self.g(self.seed, 'switch', '-q', '--detach', self.main)
+        first = self.commit('unchecked intermediate')
+        absent = self.g(self.seed, 'rev-parse', first + ':example')
+        head = self.commit('checked final')
+        blob = self.g(self.seed, 'rev-parse', head + ':example')
+        self.g(self.seed, 'push', '-q', 'origin', f'{head}:refs/pull/3/head')
+        (self.seed / '.git/objects' / absent[:2] / absent[2:]).unlink()
+        self.g(self.seed, 'config', 'remote.origin.promisor', 'true')
+        request = self.root / 'partial.json'
+        request.write_text(json.dumps(dict(files=[dict(blob=blob)], checked_base=self.main)))
+        mirror.offer_pack(self.seed, 'batch', head, request)
+        row = dict(id=3, lane='batch', ref_key='3', head=head, checked_base=self.main,
+                   files=[dict(path='proofs/fixture.lean', blob=blob)], landing=json.loads(request.read_text()))
+        mirror.hydrate_packs(self.repo, [row])
+        self.assertFalse(mirror.present(self.repo, [head]))
+        self.index([(3, head)])
+        pub = self.publisher()
+        pub.frontier_rows, pub.lanes = [], [row]
+        pub.hold_lanes = Mock()
+        with patch.object(writer, 'lane_problem', return_value=None), \
+                patch.object(writer, 'writer_blockers', return_value=[]), \
+                patch.object(mirror, 'git', wraps=mirror.git) as calls:
+            pub.mirror_inputs([])
+            pub.mirror_inputs([])
+        fetches = [call for call in calls.call_args_list if 'fetch' in call.args and 'origin' in call.args]
+        self.assertEqual(len(fetches), 1)
+        self.assertIn('+refs/pull/3/head:refs/oma-heads/3', fetches[0].args)
+        self.assertTrue(mirror.present(self.repo, [head, first, absent, blob]))
+        self.g(self.repo, 'rev-list', '--objects', '--missing=error', head, '^' + self.main)
 
     def plan(self):
         after = self.g(self.repo, 'commit-tree', self.main + '^{tree}', '-p', self.main, '-m', 'publish')

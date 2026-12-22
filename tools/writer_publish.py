@@ -2725,6 +2725,8 @@ def _publish_chain(repo, plan, root, transport, gap, kill, clock, gate=None):
 
 
 def stale_checkout_lock(repo):
+    if writer_mirror.enabled():
+        return next(iter(writer_mirror.checkout_locks(repo)), None)
     return next((name for name in ('shallow.lock', 'index.lock') if (repo / '.git' / name).exists()), None)
 
 
@@ -3033,6 +3035,7 @@ class SolePublisher:
             # still start/expire when a stale manifest prevents every turn.
             self.hold_offline(config[0])
             self.mirror_waits_at = time.time()
+            self.retire_packs()
         if self.mirror is not None and (plan or config) and not (self.repo / '.git').exists():
             origin = writer_mirror.git(self.root / 'base', 'config', '--get', 'remote.origin.url')
             self.mirror.refresh(origin)
@@ -3716,6 +3719,19 @@ class SolePublisher:
         finally:
             self.save_fetch_waits()
 
+    def retire_packs(self):
+        """Complete store snapshot, never the truncated publication frontier."""
+        from writer_handoff import MAX_SPOOL_FILES, prune_spool
+        try:
+            output = store("SELECT DISTINCT landing->>'object_pack' FROM merger_handoff.review "
+                           "WHERE disposition IS NULL AND landing->>'object_pack' IS NOT NULL "
+                           f"LIMIT {MAX_SPOOL_FILES + 1};")
+            protected = output.splitlines()
+            if len(protected) <= MAX_SPOOL_FILES:
+                prune_spool(protected, complete=True, repo=self.repo)
+        except (writer_mirror.Hold, OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            self.log('pack retirement deferred: complete pending set unavailable')
+
     def mirror_inputs(self, eligible):
         """Local pack handoff, then one bounded fetch by live PR REF (never OID).
         An unavailable ref cannot prevent already-local/site rows from landing.
@@ -4098,6 +4114,33 @@ class SolePublisher:
             return share if self.batch_turn else 0
         return share
 
+    def live_prs(self, main, members, held):
+        """Live eligibility, also for rows the distribution index cannot cover."""
+        if time.time() < self.fetch_not_before:
+            return None
+
+        def read(chunk):
+            try:
+                response = (self.read(chunk) if self.read is not None else
+                            publication_guard.github_state(self.github_repo, chunk, allow_missing=True))
+                if any(FETCH_RATE.search(str(error.get('message', ''))) or
+                       error.get('type') == 'RATE_LIMITED' for error in response.get('errors', [])):
+                    self.note_fetch(['rate'], 1)
+                    self.save_fetch_waits()
+                return response
+            except subprocess.SubprocessError as error:
+                self.note_fetch([fetch_error(error)], 1)
+                self.save_fetch_waits()
+                raise
+
+        live = []
+        for start in range(0, len(members), 32):
+            part = publication_guard.planning_subset(self.github_repo, main, members[start:start + 32], read, held)
+            if part is None:
+                return None
+            live.extend(part)
+        return live
+
     def guard(self, main, members, held):
         """planning_subset over any number of members (64 a call); None unless every read is complete. Each pull
         request number is read once per snapshot, with one revision: the first (number, head) of it. Another head of a
@@ -4116,31 +4159,12 @@ class SolePublisher:
                 if len(candidates) != len(unique):
                     return None
                 advertised = writer_mirror.advertised_heads(self.repo, [m.pr for m in candidates])
-                # Missing refs are uncertain; a different advertised SHA is
-                # positive evidence that this particular offered revision moved.
-                if any(m.pr not in advertised for m in candidates):
+                # Query absent refs as well: NOT_FOUND can retire a deleted PR
+                # without starving its valid siblings. A live PR with no ref holds.
+                matched = [m for m in candidates if advertised.get(m.pr, m.head) == m.head]
+                live = self.live_prs(main, matched, held)
+                if live is None or any(m.pr not in advertised for m in live):
                     return None
-                matched = [m for m in candidates if advertised[m.pr] == m.head]
-                def read(chunk):
-                    try:
-                        response = (self.read(chunk) if self.read is not None else
-                                    publication_guard.github_state(self.github_repo, chunk))
-                        if any(FETCH_RATE.search(str(error.get('message', ''))) or
-                               error.get('type') == 'RATE_LIMITED' for error in response.get('errors', [])):
-                            self.note_fetch(['rate'], 1)
-                            self.save_fetch_waits()
-                        return response
-                    except subprocess.SubprocessError as error:
-                        self.note_fetch([fetch_error(error)], 1)
-                        self.save_fetch_waits()
-                        raise
-                live = []
-                for start in range(0, len(matched), 32):
-                    part = publication_guard.planning_subset(self.github_repo, main, matched[start:start + 32],
-                                                            read, held)
-                    if part is None:
-                        return None
-                    live.extend(part)
                 return live
             except (writer_mirror.Hold, AttributeError):
                 return None
@@ -4772,21 +4796,20 @@ class SolePublisher:
             uncertain = [row for row in merged if row.get('lane', 'pr') != 'site' and (
                 self.head_index is None or not self.head_index.usable(
                     Revision(int(row['pr'] if row.get('lane', 'pr') == 'pr' else row['ref_key']), row['head']), main))]
-            # An index can lag a new offer, so its differing SHA alone never
-            # returns a row. For a complete ok row, independently prove a moved
-            # head via that PR's ref; otherwise a local obsolete offer could pin
-            # its path forever (it has no missing-object deadline).
-            if (self.head_index is not None and self.head_index.document['complete']
-                    and self.head_index.document['main_tip'] == main and time.time() >= self.fetch_not_before):
-                numbers = {int(row['pr'] if row.get('lane', 'pr') == 'pr' else row['ref_key'])
-                           for row in uncertain}
-                numbers = {n for n in numbers if self.head_index.prs.get(n, {}).get('state') == 'ok'}
-                live = writer_mirror.advertised_heads(self.repo, numbers) if numbers else {}
-                moved = [row for row in uncertain
-                         if (n := int(row['pr'] if row.get('lane', 'pr') == 'pr' else row['ref_key'])) in live
-                         and live[n] != row['head']]
-                self.return_rows([row for row in moved if row.get('lane', 'pr') == 'pr'], 'pr-changed')
-                self.return_lanes([row for row in moved if row.get('lane') == 'batch'], 'pr-changed')
+            # Incomplete index evidence never returns a row. Independently check
+            # live state before holding: local closed/retargeted rows have no
+            # missing-object deadline and would otherwise pin paths forever.
+            heads = {}
+            for row in uncertain:
+                heads.setdefault(int(row['pr'] if row.get('lane', 'pr') == 'pr' else row['ref_key']), row['head'])
+            live = self.live_prs(main, [Revision(n, h) for n, h in heads.items()], held) if heads else None
+            if live is not None:
+                current = set(live)
+                changed = [row for row in uncertain
+                           if (n := int(row['pr'] if row.get('lane', 'pr') == 'pr' else row['ref_key'])) in heads
+                           and row['head'] == heads[n] and Revision(n, row['head']) not in current]
+                self.return_rows([row for row in changed if row.get('lane', 'pr') == 'pr'], 'pr-changed')
+                self.return_lanes([row for row in changed if row.get('lane') == 'batch'], 'pr-changed')
             dropped.extend(uncertain)  # Rebuild without holds or independently confirmed moved heads.
             merged = [row for row in merged if row not in uncertain]
             if time.time() < self.fetch_not_before:

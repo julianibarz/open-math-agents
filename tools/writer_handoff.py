@@ -36,12 +36,16 @@ SPOOL_GRACE = 3600
 @contextmanager
 def locked(path):
     with open(path, 'a+b') as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Hold('lane object storage is busy') from None
         yield
 
 
 def _command(repo, *args):
-    return ['git', '--no-lazy-fetch', '-c', 'core.bigFileThreshold=16m', '-C', str(repo), *map(str, args)]
+    return ['git', '--no-lazy-fetch', '-c', 'core.bigFileThreshold=16m', '-c', 'gc.auto=0',
+            '-c', 'maintenance.auto=false', '-C', str(repo), *map(str, args)]
 
 
 def _stream(repo, args, consume, *, stdin=None, timeout=180):
@@ -138,9 +142,83 @@ def _clean_orphans(directory):
 def check_repo_capacity(repo, extra_bytes=0, extra_files=0, extra_packs=0):
     """No deletion of reachable, pending, or recovery objects on capacity pressure."""
     total, count, packs = _inventory(Path(repo) / '.git' / 'objects', recursive=True)
+    if enabled() and packs > 1 and packs + extra_packs >= min(128, MAX_REPO_PACKS):
+        compact_packs(repo)
+        total, count, packs = _inventory(Path(repo) / '.git' / 'objects', recursive=True)
     if (total + extra_bytes > MAX_REPO_BYTES or count + extra_files > MAX_REPO_FILES
             or packs + extra_packs > MAX_REPO_PACKS):
         raise Hold('publisher object storage capacity reached')
+
+
+def compact_packs(repo):
+    """Preserve ALL objects, including unreferenced pending/recovery objects.
+
+    Called only in the private publisher checkout. No reachability pruning or
+    graph traversal: a batch's unchecked historical blobs may be absent locally.
+    Install and verify the replacement before deleting any of the old packs.
+    A crash at any boundary is safe to retry under checkout ownership.
+    """
+    gitdir = Path(repo) / '.git'
+    packdir = gitdir / 'objects/pack'
+    _clean_orphans(gitdir)
+    old = list(packdir.glob('pack-*.pack'))
+    with TemporaryDirectory(dir=gitdir, prefix='oma-handoff-compact-tmp') as directory:
+        packed, index = Path(directory) / 'pack.pack', Path(directory) / 'pack.idx'
+        with (Path(directory) / 'objects').open('w+b') as oids:
+            count = 0
+
+            def record(line):
+                nonlocal count
+                count += 1
+                if not OID.fullmatch(line) or count > 10_000_000:
+                    raise Hold('publisher compaction exceeds its object bound')
+                oids.write((line + '\n').encode())
+
+            _lines(repo, ['cat-file', '--batch-all-objects', '--batch-check=%(objectname)'], record)
+            oids.seek(0)
+            size = 0
+            with packed.open('wb') as handle:
+                def save(chunk):
+                    nonlocal size
+                    size += len(chunk)
+                    if size > MAX_REPO_BYTES:
+                        raise Hold('publisher compaction exceeds its byte bound')
+                    handle.write(chunk)
+                _stream(repo, ['pack-objects', '--stdout', '--threads=1', '--window=0'], save,
+                        stdin=oids, timeout=300)
+                handle.flush()
+                os.fsync(handle.fileno())
+        answer = []
+        _lines(repo, ['index-pack', '-o', index, packed], answer.append)
+        if len(answer) != 1 or not OID.fullmatch(answer[0]):
+            raise Hold('publisher compaction index unavailable')
+        pack_id = answer[0]
+        with index.open('rb') as handle:
+            os.fsync(handle.fileno())
+        for suffix, path in (('.pack', packed), ('.idx', index)):
+            os.replace(path, packdir / ('pack-' + pack_id + suffix))
+        # Derived indexes must not keep pointing at the retired pack names.
+        (packdir / 'multi-pack-index').unlink(missing_ok=True)
+        chain = packdir / 'multi-pack-index.d'
+        if chain.exists():
+            shutil.rmtree(chain)
+        directory_fd = os.open(packdir, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+        # Markers whose source pack existed are now covered by the replacement.
+        # An interrupted marker rewrite merely causes an idempotent re-import.
+        covered = {path.stem.removeprefix('pack-') for path in old}
+        for marker in gitdir.glob('oma-pack-*'):
+            if marker.read_text().strip() in covered:
+                previous = marker.stat()
+                marker.write_text(pack_id + '\n')
+                os.utime(marker, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+        for path in old:
+            if path.stem != 'pack-' + pack_id:
+                for suffix in ('.pack', '.idx', '.rev', '.bitmap', '.mtimes', '.keep', '.promisor'):
+                    path.with_suffix(suffix).unlink(missing_ok=True)
 
 
 def validate_pack(repo, path):
@@ -213,7 +291,23 @@ def offer_pack(repo, lane, head, request_file):
     if lane == 'batch':
         if not OID.fullmatch(str(head)) or not OID.fullmatch(str(request.get('checked_base', ''))):
             raise Hold('invalid offered batch history')
-        _lines(repo, ['rev-list', '--objects', '--no-object-names', head, '^' + request['checked_base']], add)
+        # A partial clone may lack intermediate/skipped blobs. In that case hand
+        # over only checked blobs and let the publisher's existing bounded named
+        # head fetch obtain the history. Importing a commit/tree skeleton would
+        # incorrectly make that fetch think the head was already complete.
+        checked, incomplete = set(objects), False
+
+        def history(oid):
+            nonlocal incomplete
+            if oid.startswith('?') and OID.fullmatch(oid[1:]):
+                incomplete = True
+            else:
+                add(oid)
+
+        _lines(repo, ['rev-list', '--objects', '--missing=print', '--no-object-names',
+                      head, '^' + request['checked_base']], history)
+        if incomplete:
+            objects = checked
     if not objects:
         raise Hold('offered objects are empty')
     directory = Path(directory)
@@ -310,7 +404,7 @@ def hydrate_packs(repo, rows):
             marker.write_text(pack_id + '\n')
 
 
-def prune_spool(protected_digests, *, complete=False, now=None):
+def prune_spool(protected_digests, *, complete=False, now=None, repo=None):
     """Retire only using a complete authoritative set of all pending offers.
 
     The grace covers producers between writing a pack and admitting their offer.
@@ -322,14 +416,23 @@ def prune_spool(protected_digests, *, complete=False, now=None):
     if any(not isinstance(value, str) or not DIGEST.fullmatch(value) for value in protected):
         raise Hold('invalid protected pack set')
     directory = os.environ.get('OMA_LANE_OBJECT_DIR')
-    if not directory or not Path(directory).is_dir():
-        return 0
     removed = 0
     now = time.time() if now is None else now
-    with locked(Path(directory) / '.handoff.lock'):
-        for path in Path(directory).glob('*.pack'):
-            if (DIGEST.fullmatch(path.stem) and path.stem not in protected
-                    and now - path.stat().st_mtime > SPOOL_GRACE):
-                path.unlink()
+    if directory and Path(directory).is_dir():
+        with locked(Path(directory) / '.handoff.lock'):
+            for path in Path(directory).glob('*.pack'):
+                if (DIGEST.fullmatch(path.stem) and path.stem not in protected
+                        and now - path.stat().st_mtime > SPOOL_GRACE):
+                    path.unlink()
+                    removed += 1
+                    if removed >= 256:
+                        break
+    if repo is not None:
+        # These are hydration hints only; never delete repository objects here.
+        for marker in (Path(repo) / '.git').glob('oma-pack-*'):
+            if marker.name.removeprefix('oma-pack-') not in protected and now - marker.stat().st_mtime > SPOOL_GRACE:
+                marker.unlink()
                 removed += 1
+                if removed >= 512:
+                    break
     return removed

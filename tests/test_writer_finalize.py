@@ -198,6 +198,83 @@ class FinalizationTests(unittest.TestCase):
             final.sync_index(self.repo, self.landing, time.time(), lambda body: {
                 "ok": True, "state": {"commit": self.base, "pending": self.landing}})
 
+    def interrupted_sync(self, *, lost_ack=False, interrupt_seq=1):
+        module = final.load_tool('main_sync')
+        module.MAX = 1  # Two receipt files require two chunks.
+        state = dict(commit=self.base, pending=None, seq=0, syncId=None)
+        calls, interrupted = [], [False]
+
+        def send(body):
+            if body['action'] == 'main_state':
+                return dict(ok=True, state=dict(state))
+            calls.append(dict(body))
+            if not lost_ack and body['seq'] == 2 and not interrupted[0]:
+                interrupted[0] = True
+                raise RuntimeError('interrupted before second chunk')
+            if body['seq'] == 1:
+                valid = state['pending'] is None and state['commit'] == body['base']
+            else:
+                valid = (state['pending'] == body['commit'] and state['syncId'] == body['syncId']
+                         and state['seq'] == body['seq'] - 1)
+            if not valid:
+                return dict(ok=True, result='base_mismatch')
+            state.update(seq=body['seq'], syncId=body['syncId'],
+                         pending=body['commit'] if body['more'] else None)
+            if not body['more']:
+                state['commit'] = body['commit']
+            if lost_ack and body['seq'] == interrupt_seq and not interrupted[0]:
+                interrupted[0] = True
+                raise RuntimeError('accepted chunk lost acknowledgement')
+            return dict(ok=True, result='ok')
+        return module, state, calls, send
+
+    def test_interrupted_delta_resumes_after_restart_and_finalizes_each_receipt(self):
+        module, state, calls, send = self.interrupted_sync()
+        with patch.object(final, 'load_tool', return_value=module):
+            self.assertEqual(self.run_reconcile(sync=None, send=send)['pending'], 2)
+            self.assertEqual(state['pending'], self.landing)
+            self.assertFalse(self.calls)
+            self.assertEqual(self.run_reconcile(sync=None, send=send),
+                             {'finalized': 2, 'pending': 0, 'held': False})
+        self.assertEqual([body['seq'] for body in calls], [1, 2, 2])
+        self.assertEqual(calls[1], calls[2])
+        self.assertEqual(len({body['syncId'] for body in calls}), 1)
+        self.assertEqual({row[0][0]['seq'] for row in self.calls}, {1, 2})
+
+    def test_lost_chunk_ack_uses_server_sequence_including_completed_sync(self):
+        for seq in (1, 2):
+            with self.subTest(seq=seq):
+                module, state, calls, send = self.interrupted_sync(lost_ack=True, interrupt_seq=seq)
+                with patch.object(final, 'load_tool', return_value=module):
+                    with self.assertRaises(RuntimeError):
+                        final.sync_index(self.repo, self.landing, time.time(), send)
+                    self.assertTrue(final.sync_index(self.repo, self.landing, time.time(), send))
+                self.assertIsNone(state['pending'])
+                self.assertEqual(state['commit'], self.landing)
+                self.assertEqual([body['seq'] for body in calls[:2]], [1, 2])
+
+    def test_interrupted_delta_never_takes_over_another_producers_pending_sync(self):
+        module, state, calls, send = self.interrupted_sync()
+        with patch.object(final, 'load_tool', return_value=module):
+            with self.assertRaises(RuntimeError):
+                final.sync_index(self.repo, self.landing, time.time(), send)
+            state['syncId'] = 'another-producer'
+            before = len(calls)
+            with self.assertRaisesRegex(final.Hold, 'another'):
+                final.sync_index(self.repo, self.landing, time.time(), send)
+            self.assertEqual(len(calls), before)
+
+    def test_interrupted_delta_finishes_old_target_before_indexing_new_main(self):
+        module, state, calls, send = self.interrupted_sync()
+        with patch.object(final, 'load_tool', return_value=module):
+            with self.assertRaises(RuntimeError):
+                final.sync_index(self.repo, self.landing, time.time(), send)
+            new_main = self.git('commit-tree', self.landing + '^{tree}', '-p', self.landing, '-m', 'next')
+            self.assertFalse(final.sync_index(self.repo, new_main, time.time(), send))
+            self.assertEqual(state['commit'], self.landing)
+            self.assertTrue(final.sync_index(self.repo, new_main, time.time(), send))
+            self.assertEqual(state['commit'], new_main)
+
     def test_side_branch_index_is_not_treated_as_first_parent(self):
         side = self.git("commit-tree", self.git("mktree", data=b""), "-p", self.base, "-m", "side")
         merge = self.git("commit-tree", self.git("mktree", data=b""), "-p", self.landing, "-p", side, "-m", "merge")
@@ -226,7 +303,7 @@ class FinalizationTests(unittest.TestCase):
         sent = []
         def send(body):
             sent.append(body)
-            return {"ok": True, "updated": 1}
+            return {"ok": True, "updated": 1, "finalized": body['seqs']}
         self.assertEqual(self.run_reconcile(finalize=interface.finalize_landed, send=send),
                          {"finalized": 2, "pending": 0, "held": False})
         self.assertEqual({body["seqs"][0] for body in sent}, {1, 2})

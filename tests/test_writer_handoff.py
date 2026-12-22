@@ -214,6 +214,87 @@ class HandoffTest(unittest.TestCase):
         self.assertFalse(orphan.exists())
         self.assertFalse(temporary.exists())
 
+    def test_many_completed_packs_compact_and_preserve_pending_unreferenced_objects(self):
+        blobs, digests = [], []
+        with patch.object(handoff, 'MAX_REPO_PACKS', 3):
+            for n in range(10):
+                blob = self.git(self.producer, 'hash-object', '-w', '--stdin', data=f'object {n}'.encode())
+                blobs.append(blob)
+                self.request.write_text(json.dumps({'files': [{'blob': blob}]}))
+                digests.append(self.offer())
+                self.hydrate(digests[-1])
+            self.assertLessEqual(len(list((self.consumer / '.git/objects/pack').glob('*.pack'))), 3)
+        for n, blob in enumerate(blobs):
+            self.assertEqual(self.git(self.consumer, 'cat-file', 'blob', blob), f'object {n}')
+        with patch.object(handoff, 'download', side_effect=AssertionError('compacted marker downloaded')):
+            for digest in digests:
+                self.hydrate(digest)
+
+    def test_compaction_failure_keeps_every_old_pack_and_retries(self):
+        first = self.offer()
+        self.hydrate(first)
+        blob = self.git(self.producer, 'hash-object', '-w', '--stdin', data=b'second')
+        self.request.write_text(json.dumps({'files': [{'blob': blob}]}))
+        second = self.offer()
+        self.hydrate(second)
+        self.git(self.consumer, 'multi-pack-index', 'write')
+        self.assertTrue((self.consumer / '.git/objects/pack/multi-pack-index').exists())
+        old = set((self.consumer / '.git/objects/pack').glob('*.pack'))
+        first_marker = self.consumer / '.git' / ('oma-pack-' + first)
+        os.utime(first_marker, (1, 1))
+        with patch.object(handoff.os, 'replace', side_effect=OSError('interrupted install')):
+            with self.assertRaises(OSError):
+                handoff.compact_packs(self.consumer)
+        self.assertTrue(all(path.exists() for path in old))
+        handoff.compact_packs(self.consumer)
+        self.assertFalse((self.consumer / '.git/objects/pack/multi-pack-index').exists())
+        self.assertEqual(len(list((self.consumer / '.git/objects/pack').glob('*.pack'))), 1)
+        self.assertEqual(self.git(self.consumer, 'cat-file', 'blob', blob), 'second')
+        self.assertTrue(self.git(self.consumer, 'cat-file', 'blob', self.blob))
+        self.assertEqual(first_marker.stat().st_mtime, 1)
+        handoff.prune_spool([second], complete=True, repo=self.consumer)
+        self.assertFalse(first_marker.exists())
+        self.assertTrue((self.consumer / '.git' / ('oma-pack-' + second)).exists())
+
+    def test_multicommit_partial_clone_handoff_requires_only_checked_blobs(self):
+        tree = self.git(self.producer, 'mktree', data=b'')
+        base = self.git(self.producer, 'commit-tree', tree, '-m', 'base')
+        skipped = self.git(self.producer, 'hash-object', '-w', '--stdin', data=b'unchecked history')
+        tree = self.git(self.producer, 'mktree', data=f'100644 blob {skipped}\told.txt\n'.encode())
+        first = self.git(self.producer, 'commit-tree', tree, '-p', base, '-m', 'first')
+        tree = self.git(self.producer, 'mktree', data=f'100644 blob {self.blob}\tfixture.lean\n'.encode())
+        head = self.git(self.producer, 'commit-tree', tree, '-p', first, '-m', 'head')
+        (self.producer / '.git/objects' / skipped[:2] / skipped[2:]).unlink()
+        self.git(self.producer, 'remote', 'add', 'origin', 'https://invalid.example/repo')
+        self.git(self.producer, 'config', 'remote.origin.promisor', 'true')
+        self.request.write_text(json.dumps({'checked_base': base, 'files': [{'blob': self.blob}]}))
+        self.hydrate(self.offer('batch', head))
+        # No incomplete head commit may suppress the publisher's named-ref fetch.
+        result = self.git(self.consumer, 'cat-file', '--batch-check', data=(head + '\n').encode())
+        self.assertTrue(result.endswith(' missing'))
+        self.assertTrue(self.git(self.consumer, 'cat-file', 'blob', self.blob))
+        self.assertFalse((self.consumer / '.git/shallow').exists())
+
+    def test_retirement_is_bounded_and_repeats_until_capacity_is_available(self):
+        self.spool.mkdir()
+        for n in range(300):
+            path = self.spool / (f'{n:064x}.pack')
+            path.write_bytes(b'completed')
+            os.utime(path, (1, 1))
+        self.assertEqual(handoff.prune_spool([], complete=True), 256)
+        self.assertEqual(handoff.prune_spool([], complete=True), 44)
+        self.assertFalse(list(self.spool.glob('*.pack')))
+
+    def test_busy_handoff_lock_holds_without_waiting_or_removing_inode(self):
+        self.spool.mkdir()
+        path = self.spool / '.handoff.lock'
+        with handoff.locked(path):
+            inode = path.stat().st_ino
+            with self.assertRaisesRegex(handoff.Hold, 'busy'):
+                self.offer()
+            self.assertEqual(path.stat().st_ino, inode)
+        self.offer()
+
 
 if __name__ == '__main__':
     unittest.main()

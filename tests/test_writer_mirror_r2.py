@@ -93,13 +93,13 @@ class MirrorR2Test(unittest.TestCase):
         with self.assertRaisesRegex(mirror.Hold, 'stale'):
             mirror.HeadIndex(document)
 
-    def test_row_after_watermark_and_main_mismatch_hold(self):
+    def test_row_after_watermark_holds_but_main_lag_is_only_a_hint(self):
         document = self.document()
         document['prs'][0]['updated_at'] = NOW - 3
         index = mirror.HeadIndex(document)
         self.assertFalse(index.usable(writer.Revision(7, HEAD), MAIN))
         self.assertTrue(index.usable(writer.Revision(8, OTHER), MAIN))
-        self.assertFalse(index.usable(writer.Revision(8, OTHER), HEAD))
+        self.assertTrue(index.usable(writer.Revision(8, OTHER), HEAD))
 
     def test_old_coverage_watermark_is_not_a_freshness_clock(self):
         document = self.document()
@@ -122,16 +122,26 @@ class MirrorR2Test(unittest.TestCase):
 
     def test_missing_advertisement_is_uncertain_not_changed(self):
         publisher = self.publisher()
+        publisher.read = Mock(side_effect=self.response)
         with patch.object(mirror, 'git', return_value=''):
             self.assertIsNone(publisher.guard(MAIN, [writer.Revision(7, HEAD)], set()))
-        publisher.read.assert_not_called()
+        publisher.read.assert_called_once()
 
-    def test_local_obsolete_offer_requires_own_ref_evidence_before_return(self):
+    def response(self, members, **changes):
+        repository = dict(nameWithOwner='fixture/repo', ref=dict(name='main', target=dict(oid=MAIN)))
+        for member in members:
+            repository[f'p{member.pr}'] = dict(number=member.pr, state='OPEN', isDraft=False,
+                                               baseRefName='main', headRefOid=member.head)
+            repository[f'p{member.pr}'].update(changes)
+        return dict(data=dict(repository=repository))
+
+    def test_local_obsolete_offer_requires_live_evidence_before_return(self):
         document = self.document()
         document['prs'][0]['head_sha'] = OTHER
         for advertised in (HEAD, OTHER, None):
             with self.subTest(advertised=advertised):
                 publisher = self.publisher()
+                publisher.read = Mock(return_value=self.response([writer.Revision(7, HEAD)], headRefOid=advertised))
                 publisher.return_rows = Mock()
                 publisher.ordinary_order_clear = Mock(return_value=True)
                 row, dropped = self.row(), []
@@ -142,7 +152,7 @@ class MirrorR2Test(unittest.TestCase):
                 self.assertEqual(dropped, [row])
                 returned = [r for call in publisher.return_rows.call_args_list for r in call.args[0]]
                 self.assertEqual(returned, [row] if advertised == OTHER else [])
-                publisher.read.assert_not_called()
+                publisher.read.assert_called_once()
 
     def test_wrong_or_duplicate_advertised_ref_is_rejected(self):
         for advertisement in (f'{HEAD}\trefs/pull/8/head\n',
@@ -161,6 +171,7 @@ class MirrorR2Test(unittest.TestCase):
         publisher.return_rows = Mock()
         publisher.ordinary_order_clear = Mock(return_value=True)
         publisher.guard = Mock(return_value=[writer.Revision(7, HEAD)])
+        publisher.read = Mock(side_effect=self.response)
         with patch.object(mirror.HeadIndex, 'load', return_value=mirror.HeadIndex(document)), \
                 patch.object(publisher.mirror, 'check_fresh'), patch.object(writer, 'return_lane') as lane_return:
             self.assertFalse(publisher.final_check(MAIN, [ready, uncertain], set(), dropped))
@@ -168,6 +179,92 @@ class MirrorR2Test(unittest.TestCase):
         publisher.guard.assert_called_once_with(MAIN, [writer.Revision(7, HEAD)], set())
         self.assertTrue(all(not call.args[0] for call in publisher.return_rows.call_args_list))
         self.assertTrue(all(not call.args[0] for call in lane_return.call_args_list))
+
+    def test_local_closed_or_retargeted_rows_return_even_when_index_omits_them(self):
+        for lane in ('pr', 'batch'):
+            for change in ({'state': 'CLOSED'}, {'baseRefName': 'other'}, {'isDraft': True}):
+                with self.subTest(lane=lane, change=change):
+                    publisher = self.publisher()
+                    row = dict(self.row(), lane=lane, ref_key='7')
+                    document = self.document()
+                    document['prs'] = []
+                    publisher.read = Mock(return_value=self.response([writer.Revision(7, HEAD)], **change))
+                    publisher.return_rows, publisher.return_lanes = Mock(), Mock()
+                    publisher.ordinary_order_clear = Mock(return_value=True)
+                    with patch.object(mirror.HeadIndex, 'load', return_value=mirror.HeadIndex(document)), \
+                            patch.object(publisher.mirror, 'check_fresh'):
+                        dropped = []
+                        self.assertFalse(publisher.final_check(MAIN, [row], set(), dropped))
+                    returned = publisher.return_rows if lane == 'pr' else publisher.return_lanes
+                    returned.assert_called_once_with([row], 'pr-changed')
+                    self.assertEqual(dropped, [row])
+
+    def test_graphql_not_found_does_not_poison_valid_sibling_with_missing_ref(self):
+        publisher = self.publisher()
+        publisher.read = None
+        members = [writer.Revision(7, HEAD), writer.Revision(8, OTHER)]
+        response = self.response(members)
+        response['data']['repository']['p7'] = None
+        response['errors'] = [dict(type='NOT_FOUND', path=['repository', 'p7'])]
+        result = subprocess.CompletedProcess(['gh'], 1, json.dumps(response), 'not logged')
+        with patch.object(mirror, 'advertised_heads', return_value={8: OTHER}), \
+                patch.object(writer.publication_guard.subprocess, 'run', return_value=result):
+            self.assertEqual(publisher.guard(MAIN, members, set()), members[1:])
+        self.assertEqual(publisher.fetch_not_before, 0)
+
+    def test_graphql_rate_limited_exit_one_preserves_rate_backoff(self):
+        publisher = self.publisher()
+        publisher.read = None
+        response = dict(data=None, errors=[dict(type='RATE_LIMITED', message='quota exhausted')])
+        result = subprocess.CompletedProcess(['gh'], 1, json.dumps(response), '')
+        with patch.object(mirror, 'advertised_heads', return_value={7: HEAD}), \
+                patch.object(writer.publication_guard.subprocess, 'run', return_value=result):
+            self.assertIsNone(publisher.guard(MAIN, [writer.Revision(7, HEAD)], set()))
+        self.assertEqual(publisher.fetch_backoff_kind, 'rate')
+        self.assertGreater(publisher.fetch_not_before, NOW)
+        self.assertEqual(self.publisher().fetch_backoff_kind, 'rate')
+
+    def test_main_advancing_past_index_does_not_starve_current_pr(self):
+        publisher = self.publisher()
+        response = self.response([writer.Revision(7, HEAD)])
+        response['data']['repository']['ref']['target']['oid'] = OTHER
+        publisher.read = Mock(return_value=response)
+        with patch.object(mirror, 'advertised_heads', return_value={7: HEAD}):
+            self.assertEqual(publisher.guard(OTHER, [writer.Revision(7, HEAD)], set()), [writer.Revision(7, HEAD)])
+
+    def test_retirement_reads_complete_pending_set_and_store_failure_never_deletes(self):
+        import writer_handoff
+        publisher = self.publisher()
+        digest = 'f' * 64
+        with patch.object(writer, 'store', return_value=digest + '\n') as store, \
+                patch.object(writer_handoff, 'prune_spool') as prune:
+            publisher.retire_packs()
+        prune.assert_called_once_with([digest], complete=True, repo=self.repo)
+        self.assertIn('disposition IS NULL', store.call_args.args[0])
+        self.assertNotIn('frontier', store.call_args.args[0])
+        with patch.object(writer, 'store', side_effect=RuntimeError('unavailable')), \
+                patch.object(writer_handoff, 'prune_spool') as prune:
+            publisher.retire_packs()
+        prune.assert_not_called()
+
+    def test_periodic_step_retires_completed_spool_without_a_mirror_refresh(self):
+        publisher = self.publisher()
+        publisher.auth_ready = True
+        publisher.hold_offline = Mock()
+        (self.root / 'budget_low').touch()  # The normal step stops before remote I/O.
+        spool = self.root / 'spool'
+        spool.mkdir()
+        old = spool / ('e' * 64 + '.pack')
+        old.write_bytes(b'completed')
+        os.utime(old, (NOW - 7200, NOW - 7200))
+        with patch.dict(os.environ, {'OMA_LANE_OBJECT_DIR': str(spool)}), \
+                patch.object(writer, 'publisher_control', return_value=(60, NOW + 3600)), \
+                patch.object(writer, 'current_plan', return_value=None), \
+                patch.object(writer, 'store', return_value='') as store:
+            self.assertEqual(publisher.step(), 10)
+            self.assertEqual(publisher.step(), 10)
+        self.assertFalse(old.exists())
+        store.assert_called_once()
 
     def test_git_failure_preserves_safe_classification_for_429_403_and_5xx(self):
         for status, kind in ((429, 'rate'), (403, 'rate'), (500, 'server'), (503, 'server')):
@@ -220,14 +317,18 @@ class MirrorR2Test(unittest.TestCase):
         with patch.dict(os.environ, {'OMA_PUBLISHER_MIRROR': '0'}):
             self.assertEqual(writer.fetch_error(mirror.GitFailure(128, ['git', 'fetch'], stderr=b'HTTP 403')), 'error')
 
-    def test_owned_checkout_removes_only_known_stale_locks(self):
+    def test_owned_checkout_removes_git_locks_and_keeps_advisory_inode(self):
         for name in ('index.lock', 'shallow.lock', 'config.lock'):
             (self.repo / '.git' / name).write_text('orphan')
         original = subprocess.Popen
+        advisory = self.repo / '.git/oma-handoff.lock'
+        advisory.touch()
+        inode = advisory.stat().st_ino
         with mirror.owned_checkout(self.repo):
             self.assertFalse((self.repo / '.git/index.lock').exists())
             self.assertFalse((self.repo / '.git/shallow.lock').exists())
-            self.assertTrue((self.repo / '.git/config.lock').exists())
+            self.assertFalse((self.repo / '.git/config.lock').exists())
+            self.assertEqual(advisory.stat().st_ino, inode)
         self.assertIs(subprocess.Popen, original)
 
     def test_live_checkout_owner_refuses_successor_and_preserves_its_lock(self):
@@ -269,6 +370,37 @@ class MirrorR2Test(unittest.TestCase):
                 process.communicate(input=b'', timeout=10)
         with mirror.owned_checkout(self.repo):
             self.assertFalse((self.repo / '.git/index.lock').exists())
+
+    def test_killed_prepared_ref_transaction_recovers_all_locks_on_restart(self):
+        self.local_git(self.root, 'init', '-q', self.repo)
+        with patch.dict(os.environ, {'GIT_AUTHOR_NAME': 'Fixture', 'GIT_AUTHOR_EMAIL': 'f@example.test',
+                                    'GIT_COMMITTER_NAME': 'Fixture', 'GIT_COMMITTER_EMAIL': 'f@example.test'}):
+            tree = self.local_git(self.repo, 'mktree', data=b'')
+            commit = self.local_git(self.repo, 'commit-tree', tree, '-m', 'fixture')
+        with mirror.owned_checkout(self.repo):
+            process = subprocess.Popen(['git', '-C', str(self.repo), 'update-ref', '--stdin'],
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            try:
+                process.stdin.write(('start\n' + ''.join(f'update {mirror.PREFIX}{name} {commit}\n'
+                                    for name in ('main', 'merger-writer-owner', 'merger-writer-receipts'))
+                                    + 'prepare\n').encode())
+                process.stdin.flush()
+                self.assertEqual(process.stdout.readline().strip(), b'start: ok')
+                self.assertEqual(process.stdout.readline().strip(), b'prepare: ok')
+                process.kill()
+                process.wait(timeout=5)
+            finally:
+                process.stdin.close()
+                process.stdout.close()
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+        self.assertEqual(len(mirror.checkout_locks(self.repo)), 3)
+        self.assertIsNotNone(writer.stale_checkout_lock(self.repo))
+        with mirror.owned_checkout(self.repo):
+            self.assertIsNone(writer.stale_checkout_lock(self.repo))
+            mirror.Mirror(self.repo).remember({ref: commit for ref in mirror.REFS})
+        self.assertEqual(mirror.Mirror(self.repo).tips(), {ref: commit for ref in mirror.REFS})
 
     def sync_fixture(self):
         instance = mirror.Mirror(self.repo)

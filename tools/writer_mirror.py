@@ -43,7 +43,8 @@ class GitFailure(subprocess.CalledProcessError):
 
 def git(repo, *args, data=None, timeout=180):
     # Retain diagnostics only in memory for backoff; callers log fixed messages.
-    result = subprocess.run(['git', '--no-lazy-fetch', '-c', 'gc.auto=0', '-C', str(repo), *map(str, args)],
+    result = subprocess.run(['git', '--no-lazy-fetch', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false',
+                             '-C', str(repo), *map(str, args)],
                             input=data, capture_output=True, timeout=timeout)
     if result.returncode:
         raise GitFailure(result.returncode, result.args, result.stdout, result.stderr)
@@ -54,7 +55,8 @@ def git(repo, *args, data=None, timeout=180):
 def owned_checkout(repo):
     """The lock is inherited by Git children: a killed parent cannot orphan a
     still-running writer and let its successor remove that child's Git locks.
-    Only this private checkout's two known transient locks are cleaned.
+    Every Git lock in this private checkout is recovered under that ownership.
+    Advisory flock files are stable inodes and must never be unlinked.
     """
     repo = Path(repo)
     repo.parent.mkdir(parents=True, exist_ok=True)
@@ -86,14 +88,41 @@ def owned_checkout(repo):
                     super().kill()
         subprocess.Popen = OwnedProcess
         try:
-            for name in ('index.lock', 'shallow.lock'):
-                path = repo / '.git' / name
-                if path.is_symlink():
-                    raise Hold('unexpected private checkout lock')
+            for path in checkout_locks(repo):
                 path.unlink(missing_ok=True)
             yield
         finally:
             subprocess.Popen = original
+
+
+def checkout_locks(repo):
+    """Git's root, ref, reflog and object metadata locks; never follow symlinks."""
+    gitdir = Path(repo) / '.git'
+    if gitdir.is_symlink():
+        raise Hold('unexpected private checkout directory')
+    pending = [(gitdir, False), (gitdir / 'refs', True), (gitdir / 'logs', True),
+               (gitdir / 'objects/pack', False), (gitdir / 'objects/info', True)]
+    locks, seen = [], 0
+    while pending:
+        directory, recursive = pending.pop()
+        if directory.is_symlink():
+            raise Hold('unexpected private checkout directory')
+        if not directory.exists():
+            continue
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                seen += 1
+                if seen > 200000:
+                    raise Hold('private checkout metadata exceeds its bound')
+                if entry.name.endswith('.lock') and Path(entry.path) != gitdir / 'oma-handoff.lock':
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                        raise Hold('unexpected private checkout lock')
+                    locks.append(Path(entry.path))
+                elif recursive and entry.is_symlink():
+                    raise Hold('unexpected private checkout directory')
+                elif recursive and entry.is_dir(follow_symlinks=False):
+                    pending.append((Path(entry.path), True))
+    return locks
 
 
 def inherit_auth(base, repo):
@@ -254,8 +283,9 @@ class HeadIndex:
     def usable(self, member, main=None):
         self.check_fresh()
         row = self.prs.get(member.pr)
+        # main_tip is the distributor's observation, not a publication lease.
+        # Live GraphQL and the push lease independently bind the current main.
         return bool(self.document['complete'] and row and row['state'] == 'ok'
-                    and (main is None or self.document['main_tip'] == main)
                     and row['head_sha'] == member.head and row['base_ref'] == 'main'
                     and stamp(row['updated_at']) <= stamp(self.document['watermark']))
 

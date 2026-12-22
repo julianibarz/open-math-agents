@@ -178,16 +178,71 @@ def queue_journal(db, repo, journal, deadline):
     return scanned
 
 
-def sync_index(repo, main, observed_at, send):
+def sync_index(repo, main, observed_at, send, *, db=None):
+    """Persist the exact delta before its first send; retries keep its identity."""
+    if db is None:
+        db = database(Path(repo) / '.git/publisher-finalization.sqlite3')
+        try:
+            return sync_index(repo, main, observed_at, send, db=db)
+        finally:
+            db.close()
+    saved = db.execute("SELECT value FROM meta WHERE key='index_delta'").fetchone()
+    bodies = json.loads(saved[0]) if saved else None
+    if not 0 <= time.time() - observed_at <= 1800:
+        raise Hold("main observation is stale")
+    answer = send({"action": "main_state"})
+    state = answer.get("state") if isinstance(answer, dict) and answer.get("ok") is True else None
+    if not isinstance(state, dict):
+        raise Hold("complete main index unavailable")
+    if bodies:
+        first = bodies[0]
+        own = state.get('syncId') == first['syncId']
+        if state.get('pending'):
+            if not own or state['pending'] != first['commit']:
+                raise Hold('another main index sync is pending')
+        elif own or state.get('commit') != first['base']:
+            # Lost final acknowledgement, or another producer superseded us.
+            # Rebase on its COMPLETE state; never reset somebody else's sync.
+            with db:
+                db.execute("DELETE FROM meta WHERE key='index_delta'")
+            bodies = None
+        if bodies:
+            # An accepted chunk can have lost its response. The server sequence
+            # is authoritative; an unsent chunk is retried with identical bytes.
+            seq = state.get('seq', 0) if own else 0
+            if type(seq) is not int or not 0 <= seq < len(bodies):
+                raise Hold('invalid main index sync position')
+            for body in bodies[seq:]:
+                confirm_chunk(send, body)
+            with db:
+                db.execute("DELETE FROM meta WHERE key='index_delta'")
+            # A later U needs its own bounded delta on the next observation.
+            return first['commit'] == main
+    if state.get('pending'):
+        raise Hold('another main index sync is pending')
+    bodies = index_delta(repo, main, observed_at, state)
+    with db:
+        db.execute("INSERT OR REPLACE INTO meta VALUES('index_delta',?)",
+                   (json.dumps(bodies, separators=(',', ':')),))
+    for body in bodies:
+        confirm_chunk(send, body)
+    with db:
+        db.execute("DELETE FROM meta WHERE key='index_delta'")
+    return True
+
+
+def confirm_chunk(send, body):
+    result = send(body)
+    if not isinstance(result, dict) or result.get("ok") is not True or result.get("result") != "ok":
+        raise Hold("main index synchronization unconfirmed")
+
+
+def index_delta(repo, main, observed_at, state):
     """Publish only a bounded delta from an existing complete index; never fetch.
 
     Initial loads, divergent history and another sync's partial state belong to
     main-index recovery. They hold finalization without resetting that state.
     """
-    if not 0 <= time.time() - observed_at <= 1800:
-        raise Hold("main observation is stale")
-    answer = send({"action": "main_state"})
-    state = answer.get("state") if isinstance(answer, dict) and answer.get("ok") is True else None
     if (not isinstance(state, dict) or state.get("pending")
             or not OID.fullmatch(str(state.get("commit", "")))):
         raise Hold("complete main index unavailable")
@@ -209,11 +264,7 @@ def sync_index(repo, main, observed_at, send):
                          observed, facts=sync.facts(str(repo), main, end=1))
     if len(bodies) > 9:
         raise Hold("main index delta exceeds its call bound")
-    for body in bodies:
-        result = send(body)
-        if not isinstance(result, dict) or result.get("ok") is not True or result.get("result") != "ok":
-            raise Hold("main index synchronization unconfirmed")
-    return True
+    return bodies
 
 
 def reconcile(repo, main, journal, *, observed_at, state_dir=None, send=None, finalize=None, sync=None):
@@ -243,7 +294,9 @@ def reconcile(repo, main, journal, *, observed_at, state_dir=None, send=None, fi
                 interface = load_tool("accept_mirror")
                 finalize = finalize or interface.finalize_landed
                 send = send or interface.post
-            if not (sync or sync_index)(repo, main, observed_at, send):
+            synced = (sync(repo, main, observed_at, send) if sync else
+                      sync_index(repo, main, observed_at, send, db=db))
+            if not synced:
                 raise Hold("main index synchronization unconfirmed")
             refreshed = {}
             for key, raw in pending:
