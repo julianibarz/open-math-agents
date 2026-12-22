@@ -4,7 +4,7 @@ import { getPrList } from "@/lib/submissions";
 import { cachedJSON } from "@/lib/edgecache";
 import { BLOCKERS_MAX, BLOCKERS_TTL, EARLIEST_TTL, PATH_SHAPE_RE, HANDLE_RE, QUEUE_BODY_MAX, deadBatchSet, earliestCacheKey, earliestView, openPrSet, parseCredits, parseResults, readLimited, restoreGate } from "@/lib/submitcore";
 import { mainIndexMaxAgeMs, submitLive, submitLiveStrict, submitRestoreGuard, submitRestoreGuardStrict, submitSeqMark, submitStore } from "@/lib/submitenv";
-import { revokeProvisional, PR_LEDGER_MAX_ROWS, acceptRedAlertDrill, acceptCreditArmed, acceptKillRecord, acceptRecheck, acceptShadow, acceptSummary, acceptUnmirroredExist, ensureAcceptSchema, parseAcceptFiles, parsePathReserve, parsePrLedgerPut, pathReserve, prLedgerPut } from "@/lib/acceptshadow";
+import { ensureAcceptCreditSchema, revokeProvisional, PR_LEDGER_MAX_ROWS, acceptRedAlertDrill, acceptCreditArmed, acceptKillRecord, acceptRecheck, acceptShadow, acceptSummary, acceptUnmirroredExist, ensureAcceptSchema, parseAcceptFiles, parsePathReserve, parsePrLedgerPut, pathReserve, prLedgerPut } from "@/lib/acceptshadow";
 import { acceptHolds } from "@/lib/acceptholds";
 import { laneGate, laneKeyName, laneMode, laneRejections, laneSkipMarks, takeLaneRate, type LaneMode } from "@/lib/acceptlane";
 import { laneAdmit } from "@/lib/acceptadmit";
@@ -254,11 +254,7 @@ async function post(req: Request) {
     }
     case "renew": {
       if (typeof b.claim !== "string") return json({ error: "bad_request" }, 400);
-      const a = b.withProvisional === true ? await acceptEnv() : null;
-      const sh = a?.acceptMirrorEnv?.() ?? a?.acceptShadowEnv();
-      const withProvisional = !!sh?.mirrorFinal && !sh.kill;
-      if (withProvisional) await ensureAcceptSchema(sh!.db);
-      const held = await store.renew(b.claim, LEASE_SECONDS, now, withProvisional);
+      const held = await store.renew(b.claim, LEASE_SECONDS, now);
       // (detail: the give-back's read, tools/site_split.sh split_release: never gated as a claim is (live, restore, list))
       return json({ ok: true, held, ...(b.detail === true ? { detail: await store.heldDetail(b.claim, now) } : {}) });
     }
@@ -339,7 +335,7 @@ async function post(req: Request) {
       const armed = sh.credit && (await acceptCreditArmed(sh.db, now));
       const live = armed ? (seq: number, claim: string, at: Date) => store.acceptCreditStmts(seq, claim, at,
         sh.mirrorFinal === true) : undefined;
-      return json({ ok: true, shadow: !armed, results: await acceptShadow(sh.db, b.claim, files, now, { verify: sh.verify, maxAgeMs: sh.maxAgeMs, live }) });
+      return json({ ok: true, shadow: !armed, results: await acceptShadow(sh.db, b.claim, files, now, { verify: sh.verify, maxAgeMs: sh.maxAgeMs, live, mirrorFinal: sh.mirrorFinal }) });
     }
     case "mirrored":
     case "mirror_pending": {
@@ -349,7 +345,8 @@ async function post(req: Request) {
       await store.init();
       if (sh.kill || (await acceptKillRecord(sh.db)) !== null) return json({ error: "accept_killed" }, 409);
       if (!sh.credit && !sh.mirrorFinal) return json({ error: "accept_credit_off" }, 409);
-      await ensureAcceptSchema(sh.db);
+      if (sh.mirrorFinal) await ensureAcceptCreditSchema(sh.db);
+      else await ensureAcceptSchema(sh.db);
       if (b.action === "mirror_pending") {
         // {limit, after?}: read only, ascending seq > after, within MAX_BYTES of bodies; more: rows remain
         const after = b.after === undefined || b.after === null ? 0 : Number(b.after);
@@ -437,7 +434,7 @@ async function post(req: Request) {
     case "recheck": {
       // a runner's re-check of files the checking server accepted (lib/acceptshadow.ts acceptRecheck): a mismatch sets
       // the kill switch (D1 sub_meta 'accept_kill') and raises the ALERT; never a credit
-      const sh = (await acceptEnv())?.acceptShadowEnv();
+      const a = await acceptEnv(), sh = a?.acceptMirrorEnv?.() ?? a?.acceptShadowEnv();
       if (!sh) return json({ error: "accept_shadow_disabled" }, 404);
       const items = Array.isArray(b.results) && b.results.length >= 1 && b.results.length <= 200
         && b.results.every((x: unknown) => x && typeof x === "object" && Number.isSafeInteger((x as { seq?: unknown }).seq) && (x as { seq: number }).seq > 0
@@ -445,7 +442,7 @@ async function post(req: Request) {
         ? (b.results as { seq: number; match: boolean; detail?: unknown }[]).map((x) => ({ seq: x.seq, match: x.match, detail: typeof x.detail === "string" ? x.detail : "" })) : null;
       if (!items) return json({ error: "bad_request", hint: "results: 1-200 of {seq, match: boolean, detail?}" }, 400);
       await store.init();
-      const r = await acceptRecheck(sh.db, items, now);
+      const r = await acceptRecheck(sh.db, items, now, sh.mirrorFinal === true);
       const bad = items.filter((x) => !x.match);
       if (bad.length) console.error(`ALERT accept kill switch set: runner re-check mismatch on receipt(s) ${bad.map((x) => x.seq).join(", ")} (D1 sub_meta 'accept_kill'; no accept write or mirror until an operator removes it)`);
       return json({ ok: true, killed: r.killed, results: r.results });

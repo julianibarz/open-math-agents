@@ -84,11 +84,13 @@ const acceptRow = (db, seq, at, wc, mirror) => db.prepare(`INSERT INTO sub_accep
 
 test('Build C ledger status separates provisional/revoked from credited, with legacy output unchanged off', async () => {
   const {db,dbx} = await fullDb();
+  const {ensureAcceptCreditSchema} = await import('../lib/acceptshadow.ts');
+  await ensureAcceptCreditSchema(dbx);
   for (const [seq,stage,state] of [[21,'provisional','pending'],[22,'revoked','revoked'],[23,'final','done']]) {
     acceptRow(db,seq,ISO(-1000),1,state);
     db.prepare('UPDATE sub_accept SET credit_stage = ? WHERE seq = ?').run(stage,seq);
   }
-  globalThis.__env = env(dbx,{OMA_MIRROR_FINAL_CREDIT:'1'});
+  globalThis.__env = env(dbx,{OMA_MIRROR_FINAL_CREDIT:'1',OMA_PUBLISHER_MIRROR:'1',OMA_MAIN_WRITER:'sole-publisher'});
   SENT.length = 0;
   const enabled = (await get()).body;
   assert.equal(enabled.switches.mirror_final_credit,true);

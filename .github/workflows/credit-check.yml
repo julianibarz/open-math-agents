@@ -53,8 +53,6 @@ jobs:
           OMA_CREDIT_PG_URL: ${{ secrets.OMA_CREDIT_PG_URL }}
           OMA_CREDIT_PG_CA_PEM: ${{ vars.OMA_CREDIT_PG_CA_PEM }}
           SINCE: ${{ inputs.since || vars.CREDIT_CHECK_SINCE }}
-          # Build C audit mode; unset is OFF. Retain while Build C rows remain in scope.
-          OMA_MIRROR_FINAL_CREDIT: ${{ vars.OMA_MIRROR_FINAL_CREDIT || '0' }}
         run: |
           set -uo pipefail
           if [[ -n "$OMA_CREDIT_PG_CA_PEM" ]]; then

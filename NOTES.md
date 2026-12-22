@@ -1,183 +1,210 @@
-# Build C round 2 — Codex and Neon review r1 fixes
+# Build C round 3 — credit lifecycle and publisher interface only
 
-Updated the worktree based on `7e97d3e`. All behavior changes remain behind
-`OMA_MIRROR_FINAL_CREDIT`, default **OFF**. No network requests, installations,
-worktree commits or pushes were performed. An eventual `[infra]` PR needs a maintainer/manual merge.
+Based on HEAD `e5a3b24`. Changes are uncommitted. No network, installs, repository
+commits or pushes were performed. An eventual `[infra]` PR requires maintainer/manual merge.
 
 ## What changed
 
-Neon P1-1 through P1-4 are addressed:
+- Kept PROVISIONAL / FINAL / REVOKED (stored lowercase), with no expiry. Provisional
+  and revoked receipts cannot earn points; final credit and earned points cannot be revoked.
+- Removed C's legacy landing, renewal and sweep integrations. `tools/site_batch.sh`,
+  `.github/workflows/credit-check.yml` and the untouched `.github/workflows/batch-pr.yml`
+  are byte-for-byte identical to `dc3e425`. There is no C workflow producer.
+- `finalize_landed` now consumes complete receipt identities from build F's journal,
+  independently verifies and reports each receipt, and returns per-receipt outcomes.
+  Attribution conflicts, malformed journal rows, missing blobs and request failures
+  do not stop unrelated receipts. It does not scan `mirror_pending`.
+- Requires exact attribution in the landing commit: seq, path, handle, entry hash,
+  claim, bot identity and publisher marker. Reads receipt bytes with `git cat-file
+  blob <object-id>`, never from the working tree. Missing objects remain retryable.
+- Records actual landing L separately from indexed tip U. Recovery still finalizes
+  a correctly attributed L after another blob replaces or removes its path at U.
+- Added a fail-closed startup/configuration gate in the Worker and CLI. A refused
+  enablement logs a fixed diagnostic and preserves legacy credit behavior.
+- Moved lifecycle DDL and queries out of the disabled acceptance/recheck paths.
+  Legacy response shapes remain unchanged. Persisted provisional/revoked records
+  stay unpayable during rollback. Enabled draining rechecks also work with intake paused.
 
-- **P1-1:** the expiry job and its unauthorized OIDC call are removed; `credit-check.yml`
-  stays read-only apart from its existing status snapshots. No new workflow identity is allowed.
-- **P1-2:** finalization records actual first landing L separately from indexed main tip U.
-  The L→U producer/D1/sweep/verdict regression still awards a solve, not a `shorter` event.
-- **P1-3:** there is no seven-day expiry or age-based revocation. A year-late landing can finalize;
-  obsolete expiry fields do not affect it. No expiry policy approval is needed.
-- **P1-4:** FINAL now requires attribution in L to this exact receipt, not just identical bytes.
-  The hook verifies the bot/site commit format, matching claim and unique Receipt line containing
-  seq/path/handle/entry hash. D1 independently binds the producer’s attribution to its receipt and
-  claim. Manual PR landings, other identities, ambiguous trailers and later-added attribution
-  cannot finalize the provisional receipt. Conflicts stay held for explicit `mirror_conflict`
-  withdrawal; awarded points and final receipts never go down.
+Files changed in this round:
 
-The earlier round-2 work is preserved:
-
-- Removed the seven-day deadline, time-based revocation, expiry job and its OIDC allowance.
-  Provisional credit remains reserved until finalization, re-check mismatch or explicit
-  abandonment/conflict. Obsolete r1 database expiry columns/indexes are ignored; new schemas
-  do not create them. Existing points and final credit are unchanged.
-- Finalization records the actual first main landing **L** in `sub_queue.landed_sha` and the
-  separately verified main-index tip **U** in `sub_accept.mirror_sha`.
-- Added the publisher function/CLI below. Wired finalization into `site_batch.sh` after confirmed
-  landings and recovery before its sweep. Provisional accept acknowledgements remain in the
-  landing set. Switched renewal retains the original claim's pending provisional reservations,
-  so the pre-push lease check does not discard them.
-- The audit checks every award kind, including `shorter`, for provisional/revoked identities,
-  while preserving legitimate later replacement handling. Disabled new actions and the default
-  error hint now match the original response bytes.
-
-Additional inexpensive P2 fixes:
-
-- **P2-1 (partial):** disabled action/response compatibility is restored; legacy mirror reports
-  use one update without lifecycle columns, and the extra confirmation read is switch-gated.
-  Shared schema initialization still adds nullable lifecycle columns (see Open questions).
-- **P2-2:** Build C can read, renew and finalize existing provisional receipts with intake and
-  shadow off. Kill continues to block draining; no new acceptance is enabled.
-- **P2-3:** finalization respects the configured main-index freshness limit (capped at 30 minutes)
-  and uses the receipt’s git blob when the accept row’s blob is NULL.
-- **P2-4:** with Build C on, `/r/<seq>` exposes credit state and `/api/ledger-status` exposes the
-  feature switch and separate provisional/revoked counts, excluded from credited. Off shapes stay unchanged.
-
-Changed files (all uncommitted round-2 changes):
-
-- Lifecycle/API: `lib/acceptshadow.ts`, `lib/submitstore.ts`, `lib/acceptenv.ts`,
-  `app/api/queue/route.ts`, `app/r/[seq]/route.ts`, `app/api/ledger-status/route.ts`,
-  `lib/ledgerstatus.ts`, `lib/ledgerstatusenv.ts`, `migrations/submissions/0022_mirror_final_credit.sql`.
-- Producer/runner/audit: `tools/accept_mirror.py`, `tools/accept_mirror.sh`, `tools/site_batch.sh`,
-  `tools/credit_check.py`, `.github/workflows/credit-check.yml`.
-- Tests: `tests/acceptshadow.test.mjs`, `tests/acceptroute.test.mjs`, `tests/acceptenv.test.mjs`,
-  `tests/verdict-batch.test.mjs`, `tests/ledgerstatus.test.mjs`, `tests/ghoidc.test.mjs`,
-  `tests/test_mirror_final_credit.py`.
+- Runtime/configuration: `app/api/queue/route.ts`, `cloudflare.config.ts`,
+  `lib/acceptenv.ts`, `lib/acceptshadow.ts`, `lib/ledgerstatusenv.ts`, `lib/submitstore.ts`,
+  `migrations/submissions/0022_mirror_final_credit.sql` (comment only).
+- Tools/workflows: `tools/accept_mirror.py`, `tools/accept_mirror.sh`,
+  `tools/site_batch.sh`, `.github/workflows/credit-check.yml`.
+- Tests: `tests/acceptenv.test.mjs`, `tests/acceptroute.test.mjs`,
+  `tests/acceptshadow.test.mjs`, `tests/ledgerstatus.test.mjs`,
+  `tests/verdict-batch.test.mjs`, `tests/test_mirror_final_credit.py`.
 - Documentation: `docs/accept-mirror.md`, `NOTES.md`.
 
 ## Switches and defaults
 
-Worker, runner/CLI and audit `OMA_MIRROR_FINAL_CREDIT` remain unset/`0` by default; only `1`
-enables Build C. Existing `OMA_ACCEPT_CREDIT=0` and `SITE_ACCEPT_SHADOW=0` defaults are unchanged.
-Live acceptance still requires its existing gates and arming period. With Build C on, existing
-receipts can drain with `OMA_ACCEPT_CREDIT=0` and `OMA_ACCEPT_SHADOW=0`; finalization still requires
-kill off. No timeout or expiry switch remains. No switches were enabled.
+| Setting | Default | Contract |
+| --- | --- | --- |
+| `OMA_MIRROR_FINAL_CREDIT` | `0` / unset | Requests C only when `1`. |
+| `OMA_PUBLISHER_MIRROR` | `0` / unset | Must be `1`: build F's publishing/recovery path is active. |
+| `OMA_MAIN_WRITER` | empty / unset | Must be exactly `sole-publisher`: trusted deployment assertion that F is the only main writer. |
 
-Switching Build C off preserves the legacy request/response behavior; existing provisional/revoked
-receipts remain unpayable. Keep Build C audit mode while such records remain in scope. Existing
-041/042 award logging, permissions and scoring are unchanged.
+The Worker checks on module initialization and each use; a refused configuration
+logs once per isolate. The function/CLI checks before Git, input-file or HTTP I/O.
+Missing, mixed or unknown writer configuration disables C. Existing acceptance,
+shadow, arming and kill switches retain their defaults. No switch was enabled here.
+The standalone read-only credit audit retains its explicit C mode; its workflow is
+restored to baseline and no longer sets that mode automatically.
+
+`OMA_MAIN_WRITER` is an explicit **deployment assertion**, not a Git permission
+probe. F/deployment must first fence all other writers (legacy site/batch lanes,
+PR/API mergers, maintenance jobs and direct main writes), establish F's durable
+handoff/recovery path, then set these values consistently on the Worker and F.
+`OMA_PUBLISHER_MIRROR=1` alone is insufficient. Clear C before allowing another
+writer. C does not change branch permissions, discover live writers or wire F.
 
 ## Finalization interface (for the publisher, build F)
 
-**Python:** import `tools/accept_mirror.py` and call:
+**One producer, including recovery:** F must durably journal accepted work and its
+receipt identity **before provisional acceptance can release its claim**. F owns
+publishing any journaled work that has not landed. Journal the attempted L and
+retain recoverable blob objects before pushing. After an ambiguous push, F must
+reconcile that attempt with main before classifying it as confirmed. Acceptance,
+local commit creation and a successful process exit are not push confirmation.
+
+After **each confirmed push**, F restores the required Git objects, obtains the
+confirmed main tip U, completes `main_sync` at U, then calls:
 
 ```python
 finalize_landed(landed, index_sha, *, repo=".",
                 main_ref="refs/remotes/origin/main", send=None)
 ```
 
-**CLI:** after a confirmed push, fetch main and complete `main_sync` at its tip U, then run:
+Import from `tools/accept_mirror.py`. Equivalent CLI:
 
 ```sh
-OMA_MIRROR_FINAL_CREDIT=1 bash tools/accept_mirror.sh finalize landed.json "$U" \
-  --repo "$checkout" --main-ref refs/remotes/origin/main
+OMA_MIRROR_FINAL_CREDIT=1 OMA_PUBLISHER_MIRROR=1 OMA_MAIN_WRITER=sole-publisher \
+  bash tools/accept_mirror.sh finalize landed.json "$U" \
+  --repo "$publisher_checkout" --main-ref refs/remotes/origin/main
 ```
 
-`landed`/`landed.json` is a JSON array of 1–2,000 unique paths:
-`[{"path":"proofs/A.lean","blob":"<40 lowercase hex>","commit":"<L: 40 lowercase hex>"}]`.
-Paths are regular Lean files under `proofs/`, `statements/` or `reductions/`. L must be the **first
-commit on U's first-parent history containing that exact blob at the path**. Supply L even when
-an unrelated U followed it. The checkout must have complete,
-non-shallow local history, trees and the matching receipt blobs; the hook disables lazy fetching.
-It verifies L, U, path, mode, blob and receipt SHA-256 bytes before reporting.
+`landed` / `landed.json` is an array of 0–2,000 journal records:
 
-**Attribution is mandatory for FINAL.** L must be a single-parent site commit authored and
-committed by `github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>`, with
-subject `[site] N files (claim c...)` or `(claims c... c...)` naming this receipt’s stored claim.
-It must contain exactly one matching `Receipt: <seq> <path> <handle> <entryHash>` line, and no
-competing receipt for the path. Sole-publisher commits carry `Published-by: oma-sole-publisher`
-once as their last line; direct site commits may omit it. The marker alone is insufficient.
-Entry hashes are required; Build C has no legacy identity fallback. Manual merges or journal-only
-attribution are not supported by this hook and remain held. Copying a Receipt line into a PR or
-adding it in U cannot establish attribution in L.
+```json
+[{
+  "seq": 123,
+  "path": "proofs/A.lean",
+  "blob": "<40 lowercase hex Git blob ID>",
+  "commit": "<40 lowercase hex landing L>",
+  "sha256": "<64 lowercase hex receipt body digest>",
+  "handle": "alice",
+  "entryHash": "<64 lowercase hex receipt entry hash>",
+  "claim": "c123"
+}]
+```
 
-The function reads `mirror_pending` in pages of 200, including `handle`, `entryHash` and `claim`,
-checks commit attribution, and sends:
-`{action:"mirrored", seqs:[...], mirror_sha:U,
-landings:[{seq,path,blob,commit:L,attribution:{handle,entryHash,claim}},...]}`.
-D1 independently matches these fields to its receipt/claim and checks its fresh, complete,
-published main-index snapshot at U. Freshness uses the configured `MAIN_INDEX_MAX_AGE_MS`, capped
-at 30 minutes; NULL accept blobs fall back to receipt blobs. The authenticated producer attests
-Git history/L and the actual attribution in L; D1 does not contain Git history. Alternate
-producers must satisfy the same contract, not merely attach fields copied from the pending page.
-Finalization atomically changes provisional to final/landed/owed; the existing sweep pays later.
+Use immutable identities from F's journal, not a new pending-page scan. `seq` is
+unique per call; two receipts for the same path may be processed independently.
+Paths are regular `.lean` files under `proofs/`, `statements/` or `reductions/`.
+L must be the **first commit on U's first-parent history containing that blob at
+that path**. L is mandatory even if U is later. Bytes need not remain at U.
 
-`send=None` uses the production `/api/queue` transport. `send(body)` is an injectable transport
-returning parsed response JSON; it must raise on HTTP/transport failure. Authentication remains
-`batch-pr.yml@refs/heads/main` OIDC, supplied via in-memory `SITE_OIDC` or Actions OIDC environment.
-Build F must use that authorized reporting context. No new workflow identity is permitted.
-Tokens are not written or logged; redirects are refused.
+L must be a single-parent commit authored and committed by
+`github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>`, with
+subject `[site] N files (claim c...)` or `(claims c... c...)` containing the stored
+claim. Its message must have exactly one matching
+`Receipt: <seq> <path> <handle> <entryHash>` line, no competing receipt for that seq
+or path, and exactly one `Published-by: oma-sole-publisher` line, last. Attribution
+added in a later commit, a manual merge, or a journal entry alone is insufficient.
 
-Returns `{ok:true, matched:N, updated:N}`; no matches is a successful no-op for ordinary/already-final
-landings, not proof of payout. Disabled function calls return `disabled:true` without I/O; the
-CLI exits silently with status 0. Enabled CLI prints the result and exits 0, or emits a fixed
-error and exits 1. On failure, retain the landed list, refresh main/index and retry. A 409 may
-follow partial finalization; completed rows are immutable and replay is safe.
+The repository may be bare or sparse. It must have complete, non-shallow history
+and the referenced trees/blobs. F must materialize missing objects in the Git
+object database from its durable source before retrying. C sets
+`GIT_NO_LAZY_FETCH=1`, reads blobs by object ID and checks their receipt SHA-256;
+it never fetches missing objects or substitutes working-tree/pending-response bytes.
 
-An attribution mismatch raises `AttributionConflict` (a `Refused` subclass); the CLI emits a fixed
-conflict diagnostic and exits 1. No finalization is sent for the conflicting page; earlier pages
-may already be final. The receipt remains provisional and reserved. After confirming a foreign
-landing, use `{action:"mirror_revoke", seqs:[...], reason:"mirror_conflict"}` in the same authorized
-context (or `mirror_abandoned` for abandonment). This explicit transition withdraws only provisional
-credit and releases its reservations. Neither this hook nor elapsed time auto-revokes anything;
-final credit and points remain immutable.
+For each verified record C sends a separate authenticated `/api/queue` request:
 
-`prepare PAGE LANDED U` emits request JSON offline. `reconcile U` recovers lost notifications from
-pending receipts already present on fetched main; both accept the same repository/ref options.
-`site_batch.sh` calls `finalize` after landing and `reconcile` before credit sweep, with bounded
-fetch/sync/report attempts. Recovery leaves unlanded work reserved for the publisher. It never
-pushes, awards points or revokes by elapsed time.
+```text
+{action:"mirrored", seqs:[seq], mirror_sha:U,
+ landings:[{seq,path,blob,commit:L,attribution:{handle,entryHash,claim}}]}
+```
+
+D1 independently binds seq/path/blob/handle/entryHash to its stored receipt, and
+claim to both its acceptance and queue row. It requires a fresh, complete,
+observed main-index snapshot at U, honoring `MAIN_INDEX_MAX_AGE_MS` capped at
+30 minutes, kill off and no mismatching recheck. **The authenticated publisher
+attests Git history and attribution at L**; D1 has no historical Git trees and
+therefore does not require the old blob to remain in current `main_files`.
+Finalization atomically writes FINAL, queue `landed`/`owed`, `landed_sha=L`,
+`mirror_sha=U`, and releases the acceptance reservation. The existing award sweep
+pays later; this interface neither writes awards nor changes earned points.
+
+`send=None` uses the production transport. An injected `send(body)` must return
+parsed response JSON or raise on a request failure. Production identity remains
+`batch-pr.yml@refs/heads/main` OIDC, via in-memory `SITE_OIDC` or the Actions OIDC
+environment. F must use that authorized reporting context; no additional workflow
+identity is allowed here. Redirects are refused; raw exceptions/tokens are not logged.
+
+An enabled call returns:
+
+```text
+{ok: boolean, matched: N, updated: N,
+ results:[{seq:123,status:"final",updated:1},
+          {seq:124,status:"conflict"}, {seq:125,status:"retry"}]}
+```
+
+`matched` counts locally verified requests attempted; `updated` counts acknowledged
+transitions. `final` with `updated:0` confirms an idempotent replay. `ok` is true only
+when every row is final. `conflict` means invalid/duplicate/mismatched journal or
+commit attribution; `retry` includes missing objects, transport errors and API
+refusals. Malformed identities without an integer seq return `seq:null`. No result
+auto-revokes a receipt. Global envelope/main-history validation can raise before
+any request; retain the input journal on that failure.
+
+**Restart contract:** F replays every unresolved, confirmed landing from its own
+durable journal through this same function, restoring objects and refreshing U's
+index as necessary. Persist successful per-receipt acknowledgements independently;
+retain conflicts for explicit resolution and retry other failures without blocking
+later records. A crash after the API commits but before the journal acknowledgement
+is safe: replay returns final with zero updates. A disabled result is never an
+acknowledgement. Unlanded journal entries stay F's publishing responsibility.
+
+Disabled function calls return `{ok:true,disabled:true,matched:0,updated:0}` without
+I/O. The CLI is silent/status 0 while C is off; a requested but invalid startup
+configuration logs the refusal and exits 2. Enabled CLI prints per-receipt JSON
+and exits 0 only for all-final results, otherwise 1. Global errors produce a fixed
+diagnostic and exit 1. F must retain unresolved rows on any failure or disabled run.
+
+Explicit `mirror_revoke` with `mirror_conflict` or `mirror_abandoned` remains the
+withdrawal interface for confirmed conflicts/abandonment; recheck mismatches revoke
+while C is enabled. Neither age nor retry count revokes credit. FINAL is immutable.
+The round-2 `prepare` and `reconcile` commands and path/blob/commit-only input are
+removed. There is no legacy-runner fallback or independent recovery sweep.
 
 ## Offline checks
 
-- **446/446 Node tests passed**, zero failures/skips, using
-  `node --experimental-strip-types --no-warnings --test` on:
-  `acceptshadow`, `acceptroute`, `acceptenv`, `acceptlane`, `acceptadmit`, `acceptledger9`,
-  `acceptledger10`, `acceptledger12`, `acceptaudit`, `submit`, `track`, `verdict-batch`,
-  `ledgerstatus`, `ghoidc` (`tests/<name>.test.mjs`).
-- **21/21 Python tests passed:** `python3 -I tests/test_mirror_final_credit.py`.
+- **449/449 Node tests passed**, zero failures/skips, using
+  `node --experimental-strip-types --no-warnings --test` with `tests/<name>.test.mjs`:
+  `acceptshadow`, `acceptroute`, `acceptenv`, `acceptlane`, `acceptadmit`,
+  `acceptledger9`, `acceptledger10`, `acceptledger12`, `acceptaudit`, `submit`,
+  `track`, `verdict-batch`, `ledgerstatus`, `ghoidc`.
+- **20/20 Python tests passed:** `python3 -I tests/test_mirror_final_credit.py`.
 - `python3 -I tests/test_credit_check.py` and `python3 -I tests/test_status_snapshot.py`:
   **all cases passed**.
-- `bash -n tools/accept_mirror.sh tools/site_batch.sh`, Python AST parsing of both changed
-  Python tools and their test, workflow YAML parsing with Ruby's standard YAML library,
-  and `git diff --check`: **passed**.
-- Regressions cover manual PR/cross-receipt same-byte landings, wrong handle/entry hash/claim,
-  copied/ambiguous trailers, attribution added only later, legitimate direct/publisher landings,
-  no premature payout, explicit conflict withdrawal, final-credit immutability, replay,
-  paused-intake draining/renewal, configured freshness, NULL-blob fallback and public status.
-  The existing synthetic L→U producer/D1/actual-sweep/verdict test still passes.
-- Not run: full TypeScript/site build/render checks (`node_modules` and `tsc` absent; no install),
-  full shell/mock-service harness (HTTP and commit/push fixtures), or live
-  GitHub/Cloudflare/Postgres integration. Changed shell functions were exercised with offline
-  adapters. Workflow job/permission removal is covered by the offline regression.
+- Shell syntax (`bash -n tools/accept_mirror.sh tools/site_batch.sh tools/oma.sh`),
+  Python AST parsing, and `git diff --check`: **passed**.
+- Regression coverage includes disabled/no-DDL legacy acceptance, startup refusal,
+  unchanged baseline runner/workflow bytes, per-receipt isolation, bare/sparse Git
+  reads, missing objects, attributed L followed by replacement/removal, replay,
+  paused-intake recheck, and L→U→D1→actual credit sweep classification.
+- Not run: full TypeScript/site build (`node_modules` and `tsc` unavailable; no
+  installs), `tests/test_oma.sh` (mock HTTP and git commit/push fixture harness,
+  sparse data absent; client unchanged), live GitHub/Cloudflare/Postgres integration
+  or build F end-to-end publishing/restart tests (F is not in this worktree).
 
-## Open questions and limits
+## Open questions / deployment requirements
 
-- **P2-1 remains partially open:** shared `ensureAcceptSchema` still adds nullable `credit_stage`
-  and `credit_reason` columns during legacy/shadow initialization. Runtime readers and rollback
-  protection share that schema; separating it safely is a broader refactor. No points or awards
-  change, but strict switch-off DDL identity is not claimed.
-- Build F must use the documented attributed-landing interface under the existing authorized
-  workflow identity. This implementation supports site commit trailers, not journal-only or
-  manual-merge attribution. Those cases stay held for explicit conflict/abandonment resolution.
-- Live publisher/main-sync/finalization/payout retry behavior still needs integration validation
-  before rollout. No expiry policy question remains.
-
-No network, installations, git commits or pushes were performed. Existing round-2 changes remain
-uncommitted. The eventual `[infra]` PR requires maintainer/manual merge.
+- Build F must implement and validate the documented durable pre-accept handoff,
+  post-push calls and journal replay, including object restoration. C supplies the
+  interface only; this change does not claim to deliver F's recovery producer.
+- F/deployment must substantiate `OMA_MAIN_WRITER=sole-publisher` by fencing every
+  other main writer and supply the existing authorized OIDC context. The local gate
+  validates that assertion, not live repository permissions. Leave C off until this
+  integration is established and tested.

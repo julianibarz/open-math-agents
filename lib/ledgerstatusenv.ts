@@ -1,6 +1,7 @@
 import "server-only";
 import { env } from "cloudflare:workers";
 import { acceptCreditOn, acceptShadowOn } from "@/lib/acceptshadow";
+import { mirrorFinalCreditOn } from "@/lib/acceptenv";
 import type { D1Like } from "@/lib/submitstore";
 
 /**
@@ -15,6 +16,6 @@ export function ledgerStatusEnv(): { db: D1Like | null; shadow: boolean; credit:
     OMA_MIRROR_FINAL_CREDIT?: unknown; CF_VERSION_METADATA?: { id?: unknown } };
   const id = e.CF_VERSION_METADATA?.id;
   return { db: e.SUBMISSIONS ?? null, shadow: acceptShadowOn(e.OMA_ACCEPT_SHADOW), credit: acceptCreditOn(e.OMA_ACCEPT_CREDIT),
-    mirrorFinal: acceptCreditOn(e.OMA_MIRROR_FINAL_CREDIT),
+    mirrorFinal: mirrorFinalCreditOn(),
     kill: acceptShadowOn(e.OMA_ACCEPT_KILL), versionId: typeof id === "string" && VERSION_ID_RE.test(id) ? id : null };
 }

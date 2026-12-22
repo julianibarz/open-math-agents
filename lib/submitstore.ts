@@ -1672,7 +1672,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     }
     return files.map((f) => ({ ...f, group: groups.get(f.submission) ?? [f.seq] }));
   }
-  async renew(claim: string, leaseSeconds: number, now: Date, withProvisional = false): Promise<number[]> {
+  async renew(claim: string, leaseSeconds: number, now: Date): Promise<number[]> {
     await this.init();
     // only a lease that has not run out: a lapsed claim is not revived (its job died, or lost it; the next claim takes the
     // files back and counts the lapse), even by a renewal sent before it ran out and arriving after
@@ -1681,17 +1681,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       .bind(new Date(now.getTime() + leaseSeconds * 1000).toISOString(), nowIso, claim, nowIso).run();
     const r = await this.db.prepare("SELECT seq FROM sub_queue WHERE claim = ? AND state = 'claimed' AND claim_until >= ? ORDER BY seq")
       .bind(claim, nowIso).all<{ seq: number }>();
-    const held = r.results.map((x) => Number(x.seq));
-    if (withProvisional) {
-      // Acceptance releases the lease but retains this claim's durable reservation until finalization/revocation.
-      const pending = await this.db.prepare(`SELECT q.seq FROM sub_queue q JOIN sub_accept a ON a.seq = q.seq
-        WHERE q.claim = ? AND q.state = 'accepted' AND q.credit = 'provisional'
-          AND a.credit_stage = 'provisional' AND a.mirror_state = 'pending' AND ${ACCEPT_NOT_KILLED}`)
-        .bind(claim).all<{ seq: number }>();
-      held.push(...pending.results.map(x => Number(x.seq)));
-      held.sort((a, b) => a - b);
-    }
-    return held;
+    return r.results.map((x) => Number(x.seq));
   }
   /**
    * What a live claim holds, for its give-back (tools/site_split.sh split_release, renew with detail): each receipt's
@@ -2645,7 +2635,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    * whose bytes are now on main in `sha` (already: they were on main before the mirror ran; sha then main's tip as it
    * looked): their sub_accept rows mirror_sha = sha, mirror_state 'done', mirror_at now. Only rows in state 'accepted'
    * whose mirror is pending, never while the kill switch's D1 row is set; idempotent (a row done already is left as it
-   * is). Build C requires a fresh, complete main index at sha containing the exact receipt blob. The authenticated
+   * is). Build C requires a fresh, complete main index at sha. The receipt may have been replaced since L. The authenticated
    * publisher attests each actual landing commit AND its receipt attribution (verified in tools/accept_mirror.py).
    * D1 binds that attribution to its own receipt/claim; a blob match alone never finalizes. mirror_sha records
    * the index commit, landed_sha the commit that introduced those bytes on main's first-parent history.
@@ -2679,13 +2669,13 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
              AND json_extract(l.value, '$.blob') = ${receiptBlob}
              AND json_extract(l.value, '$.attribution.handle') = r.handle
              AND json_extract(l.value, '$.attribution.entryHash') = r.entry_hash
-             AND json_extract(l.value, '$.attribution.claim') = q.claim)
+             AND json_extract(l.value, '$.attribution.claim') = q.claim
+             AND json_extract(l.value, '$.attribution.claim') = sub_accept.claim)
            AND COALESCE(recheck, '') != 'mismatch'
            AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND q.credit = 'provisional')
-           AND EXISTS (SELECT 1 FROM main_sync m JOIN main_files f ON f.load_gen = m.load_gen
+           AND EXISTS (SELECT 1 FROM main_sync m
              WHERE m.k = 1 AND m.commit_sha = ?2 AND m.pending IS NULL
-             AND m.observed_at >= ?4 AND m.observed_at <= ?3 AND m.obs_commit = m.commit_sha
-             AND f.path = sub_accept.path AND f.blob = ${receiptBlob})))`,
+             AND m.observed_at >= ?4 AND m.observed_at <= ?3 AND m.obs_commit = m.commit_sha)))`,
     ).bind(JSON.stringify(seqs), sha, now.toISOString(), new Date(now.getTime() - freshness).toISOString(), JSON.stringify(landings)),
     this.db.prepare(`UPDATE sub_queue SET state = 'landed',
        landed_sha = (SELECT json_extract(l.value, '$.commit') FROM json_each(?4) l WHERE json_extract(l.value, '$.seq') = sub_queue.seq), landed_at = ?3,

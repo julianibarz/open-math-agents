@@ -51,7 +51,7 @@ def check(rows, awards):
 
 class Audit(unittest.TestCase):
     def setUp(self):
-        self.env = patch.dict(os.environ, {'OMA_MIRROR_FINAL_CREDIT': '1'})
+        self.env = patch.dict(os.environ, {'OMA_MIRROR_FINAL_CREDIT': '1', 'OMA_PUBLISHER_MIRROR': '1', 'OMA_MAIN_WRITER': 'sole-publisher'})
         self.env.start()
         self.addCleanup(self.env.stop)
 
@@ -139,7 +139,7 @@ class MirrorHook(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix='.mirror-fixture-', dir=ROOT)
         self.addCleanup(self.tmp.cleanup)
         self.repo = Path(self.tmp.name)
-        self.env = patch.dict(os.environ, {'OMA_MIRROR_FINAL_CREDIT': '1'})
+        self.env = patch.dict(os.environ, {'OMA_MIRROR_FINAL_CREDIT': '1', 'OMA_PUBLISHER_MIRROR': '1', 'OMA_MAIN_WRITER': 'sole-publisher'})
         self.env.start(); self.addCleanup(self.env.stop)
         self.git('init', '--bare', '-q', str(self.repo))
         self.blob = self.git('hash-object', '-w', '--stdin', data=b'example').strip().decode()
@@ -162,7 +162,7 @@ class MirrorHook(unittest.TestCase):
         return self.git('mktree', data=rows.encode()).strip().decode()
 
     def message(self):
-        return '[site] 1 files (claim c1)\n\nReceipt: 1 proofs/A.lean alice ' + 'e'*64 + '\n'
+        return '[site] 1 files (claim c1)\n\nReceipt: 1 proofs/A.lean alice ' + 'e'*64 + '\n' + mirror.PUBLISHED_BY + '\n'
 
     def commit(self, tree, parent=None, message='fixture', bot=True):
         # Synthetic commit objects in an isolated fixture; never git commit/push or touch the worktree index.
@@ -171,192 +171,151 @@ class MirrorHook(unittest.TestCase):
         body += f'author {identity} 1 +0000\ncommitter {identity} 1 +0000\n\n{message}\n'
         return self.git('hash-object', '-t', 'commit', '-w', '--stdin', data=body.encode()).strip().decode()
 
-    def page(self, **extra):
-        return {'ok': True, 'more': False, 'files': [{'seq': 1, 'path': 'proofs/A.lean', 'gitBlob': self.blob,
-            'handle': 'alice', 'entryHash': 'e'*64, 'claim': 'c1',
-            'sha256': hashlib.sha256(b'example').hexdigest()}], **extra}
-
     def landed(self):
-        return [{'path':'proofs/A.lean', 'blob':self.blob, 'commit':self.landing}]
+        return [{'seq':1,'path':'proofs/A.lean','blob':self.blob,'commit':self.landing,
+                 'sha256':hashlib.sha256(b'example').hexdigest(),
+                 'handle':'alice','entryHash':'e'*64,'claim':'c1'}]
+
+    def finalize(self, rows=None, tip=None, send=None):
+        return mirror.finalize_landed(self.landed() if rows is None else rows, tip or self.tip,
+            repo=self.repo, send=send or (lambda _: {'ok':True,'updated':1}))
 
     def test_report_keeps_L_when_unrelated_U_is_tip(self):
-        request = mirror.prepare(self.page(), self.landed(), self.tip, repo=self.repo)
-        self.assertEqual(request, {'action':'mirrored', 'seqs':[1], 'mirror_sha':self.tip,
-            'landings':[{'seq':1, **self.landed()[0], 'attribution':{'handle':'alice','entryHash':'e'*64,'claim':'c1'}}]})
+        calls = []
+        result = self.finalize(send=lambda body: (calls.append(body) or {'ok':True,'updated':1}))
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['results'], [{'seq':1,'status':'final','updated':1}])
+        self.assertEqual(calls, [{'action':'mirrored','seqs':[1],'mirror_sha':self.tip,
+            'landings':[{'seq':1,'path':'proofs/A.lean','blob':self.blob,'commit':self.landing,
+                'attribution':{'handle':'alice','entryHash':'e'*64,'claim':'c1'}}]}])
         self.assertEqual(self.git('ls-tree', self.landing+'^1', '--', 'proofs/A.lean'), b'')
-        self.assertNotEqual(self.git('ls-tree', self.tip+'^1', '--', 'proofs/A.lean'), b'')
         wrong = self.landed(); wrong[0]['commit'] = self.tip
-        with self.assertRaises(mirror.Refused): mirror.prepare(self.page(), wrong, self.tip, repo=self.repo)
+        self.assertEqual(self.finalize(wrong)['results'][0]['status'], 'conflict')
 
-    def test_merge_landing_is_main_merge_not_branch_commit(self):
-        # Even copied, otherwise-valid site metadata cannot authorize a manual merge.
-        identity = f'{mirror.BOT} <{mirror.BOT_EMAIL}>'
-        body = (f'tree {self.tree("merge", proof=True)}\nparent {self.base}\nparent {self.landing}\n'
-                f'author {identity} 2 +0000\ncommitter {identity} 2 +0000\n\n{self.message()}\n')
-        merged = self.git('hash-object', '-t', 'commit', '-w', '--stdin', data=body.encode()).strip().decode()
-        self.git('update-ref', 'refs/remotes/origin/main', merged)
-        landed = self.landed(); landed[0]['commit'] = merged
-        self.assertEqual(mirror.first_landing('proofs/A.lean', self.blob, merged, self.repo), merged)
-        with self.assertRaises(mirror.AttributionConflict):
-            mirror.prepare(self.page(), landed, merged, repo=self.repo)
+    def test_replacement_or_removal_before_recovery_does_not_erase_landing(self):
+        for replacement in (True, False):
+            original = self.blob
+            self.blob = self.git('hash-object','-w','--stdin',data=b'shorter').decode().strip()
+            tip = self.commit(self.tree('replacement',proof=replacement),self.tip)
+            self.blob = original
+            self.git('update-ref','refs/remotes/origin/main',tip)
+            calls = []
+            self.assertTrue(self.finalize(tip=tip,send=lambda b: (calls.append(b) or {'ok':True,'updated':1}))['ok'])
+            self.assertEqual(calls[0]['landings'][0]['commit'],self.landing)
 
-    def test_foreign_identical_bytes_never_finalize_or_reconcile(self):
-        messages = [
-            'Merge pull request #999 from bob/statement',
-            self.message().replace('Receipt: 1 ', 'Receipt: 2 '),
-            self.message().replace('alice', 'bob'),
-            self.message().replace('e'*64, 'b'*64),
-            self.message().replace('claim c1', 'claim c2'),
-            self.message().replace('[site] 1 files (claim c1)', 'Merge pull request #999'),
-            self.message() + 'Receipt: 2 proofs/A.lean bob ' + 'b'*64 + '\n',
-            '[site] 1 files (claim c1)\n\n' + mirror.PUBLISHED_BY + '\n',
+    def test_foreign_attribution_cannot_be_added_after_landing(self):
+        wrong_messages = [
+            self.message().replace('alice','bob'), self.message().replace('e'*64,'f'*64),
+            self.message().replace('claim c1','claim c2'), self.message().replace('Receipt: 1','Receipt: 2'),
+            self.message().replace(mirror.PUBLISHED_BY,''),
+            self.message().replace(mirror.PUBLISHED_BY,'Receipt: 2 proofs/A.lean bob ' + 'f'*64 + '\n' + mirror.PUBLISHED_BY),
+            self.message() + mirror.PUBLISHED_BY + '\n',
+            'manual pull request\n\n' + self.message(),
         ]
-        for message, bot in [(m, True) for m in messages] + [(self.message(), False)]:
-            with self.subTest(message=message, bot=bot):
-                foreign = self.commit(self.tree('foreign', proof=True), self.base, message, bot)
-                # Matching attribution added later cannot rewrite the first landing's identity.
-                tip = self.commit(self.tree('later', proof=True), foreign, self.message())
-                self.git('update-ref', 'refs/remotes/origin/main', tip)
-                landed = [{'path':'proofs/A.lean','blob':self.blob,'commit':foreign}]
-                for recover in (False, True):
-                    calls = []
-                    def send(body):
-                        calls.append(body)
-                        self.assertEqual(body['action'], 'mirror_pending', 'must not finalize or auto-revoke')
-                        return self.page()
-                    with self.assertRaises(mirror.AttributionConflict):
-                        if recover: mirror.reconcile(tip, repo=self.repo, send=send)
-                        else: mirror.finalize_landed(landed, tip, repo=self.repo, send=send)
-                    self.assertEqual(len(calls), 1)
+        for msg, bot in [(m,True) for m in wrong_messages] + [(self.message(),False)]:
+            foreign = self.commit(self.tree('foreign',proof=True),self.base,msg,bot=bot)
+            tip = self.commit(self.tree('later',proof=True),foreign,self.message())
+            self.git('update-ref','refs/remotes/origin/main',tip)
+            rows = self.landed(); rows[0]['commit'] = foreign
+            send = unittest.mock.Mock()
+            self.assertEqual(self.finalize(rows,tip,send)['results'][0]['status'],'conflict')
+            send.assert_not_called()
 
-    def test_publisher_attribution_and_direct_site_attribution_both_work(self):
-        for message in (self.message(), self.message() + mirror.PUBLISHED_BY + '\n'):
-            landing = self.commit(self.tree('published', proof=True), self.base, message)
-            self.git('update-ref', 'refs/remotes/origin/main', landing)
-            report = mirror.prepare(self.page(), [{'path':'proofs/A.lean','blob':self.blob,'commit':landing}], landing, repo=self.repo)
-            self.assertEqual(report['seqs'], [1])
-            self.assertEqual(report['landings'][0]['attribution']['entryHash'], 'e'*64)
+    def test_merge_landing_rejects_copied_attribution(self):
+        identity = f'{mirror.BOT} <{mirror.BOT_EMAIL}>'
+        body = (f'tree {self.tree("merge",proof=True)}\nparent {self.base}\nparent {self.landing}\n'
+                f'author {identity} 2 +0000\ncommitter {identity} 2 +0000\n\n{self.message()}\n')
+        merged = self.git('hash-object','-t','commit','-w','--stdin',data=body.encode()).decode().strip()
+        self.git('update-ref','refs/remotes/origin/main',merged)
+        rows = self.landed(); rows[0]['commit'] = merged
+        self.assertEqual(self.finalize(rows,merged)['results'][0]['status'],'conflict')
 
-    def test_invalid_evidence_and_shallow_history_fail_closed(self):
-        for field, value in [('path','../outside'), ('blob','0'*40), ('commit',self.base)]:
-            landed = self.landed(); landed[0][field] = value
-            with self.assertRaises(mirror.Refused): mirror.prepare(self.page(), landed, self.tip, repo=self.repo)
-        for field, value in [('sha256','0'*64), ('seq',True)]:
-            page = self.page(); page['files'][0][field] = value
-            with self.assertRaises(mirror.Refused): mirror.prepare(page, self.landed(), self.tip, repo=self.repo)
-        with self.assertRaises(mirror.Refused): mirror.prepare(self.page(), self.landed(), self.landing, repo=self.repo)
+    def test_conflict_missing_blob_and_transport_failure_are_per_receipt(self):
+        # A real attributed B landing shares the batch with a conflicting A.
+        b_blob = self.git('hash-object','-w','--stdin',data=b'other').decode().strip()
+        subtree = self.git('mktree',data=f'100644 blob {self.blob}\tA.lean\n100644 blob {b_blob}\tB.lean\n'.encode()).decode().strip()
+        tree = self.git('mktree',data=f'040000 tree {subtree}\tproofs\n'.encode()).decode().strip()
+        msg = '[site] 1 files (claim c2)\n\nReceipt: 2 proofs/B.lean bob ' + 'f'*64 + '\n' + mirror.PUBLISHED_BY + '\n'
+        tip = self.commit(tree,self.tip,msg)
+        self.git('update-ref','refs/remotes/origin/main',tip)
+        good = {'seq':2,'path':'proofs/B.lean','blob':b_blob,'commit':tip,
+                'sha256':hashlib.sha256(b'other').hexdigest(),'handle':'bob','entryHash':'f'*64,'claim':'c2'}
+        bad = {**self.landed()[0],'handle':'other'}
+        calls = []
+        result = self.finalize([bad,good],tip,lambda b: (calls.append(b) or {'ok':True,'updated':1}))
+        self.assertFalse(result['ok'])
+        self.assertEqual([r['status'] for r in result['results']],['conflict','final'])
+        self.assertEqual([c['seqs'] for c in calls],[[2]])
+        # Missing loose object, still named by the complete tree; no lazy network or working-tree fallback.
+        obj = self.repo/'objects'/self.blob[:2]/self.blob[2:]
+        content = obj.read_bytes(); obj.unlink()
+        result = self.finalize(self.landed()+[good],tip)
+        self.assertEqual([r['status'] for r in result['results']],['retry','final'])
+        obj.write_bytes(content)
+        def failed_first(body):
+            if body['seqs'] == [1]: raise RuntimeError('private diagnostic must not escape')
+            return {'ok':True,'updated':1}
+        self.assertEqual([r['status'] for r in self.finalize(self.landed()+[good],tip,failed_first)['results']],['retry','final'])
+        # Malformed/duplicate records also cannot block a different receipt.
+        result = self.finalize([self.landed()[0],self.landed()[0],{'seq':3,'path':'../x'},good],tip)
+        self.assertEqual([r['status'] for r in result['results']],['conflict','conflict','conflict','final'])
+
+    def test_sparse_checkout_never_supplies_finalization_bytes(self):
+        (self.repo/'proofs').mkdir()
+        (self.repo/'proofs/A.lean').write_text('wrong working-tree bytes')
+        self.assertTrue(self.finalize()['ok'])
+        calls = []
+        original = mirror.git
+        def record(*args,**opts):
+            calls.append(args)
+            return original(*args,**opts)
+        with patch.object(mirror,'git',side_effect=record):
+            self.assertTrue(self.finalize()['ok'])
+        self.assertIn(('cat-file','blob',self.blob),calls)
+
+    def test_invalid_hash_history_or_ref_is_fail_closed(self):
+        rows = self.landed(); rows[0]['sha256'] = '0'*64
+        self.assertEqual(self.finalize(rows)['results'][0]['status'],'conflict')
+        with self.assertRaises(mirror.Refused): self.finalize(tip=self.base)
         (self.repo/'shallow').write_text(self.base+'\n')
-        with self.assertRaises(mirror.Refused): mirror.prepare(self.page(), self.landed(), self.tip, repo=self.repo)
+        with self.assertRaises(mirror.Refused): self.finalize()
 
-    def test_function_paginates_and_replay_is_noop(self):
+    def test_journal_replay_is_idempotent_and_no_pending_pages_are_read(self):
         calls = []
-        def send(body):
+        def replay(body):
             calls.append(body)
-            if body['action'] == 'mirrored': return {'ok':True,'updated':1}
-            if body['after'] == 0: return self.page(more=True)
-            return {'ok':True,'more':False,'files':[]}
-        self.assertEqual(mirror.finalize_landed(self.landed(),self.tip,repo=self.repo,send=send),
-                         {'ok':True,'matched':1,'updated':1})
-        self.assertEqual([c['action'] for c in calls], ['mirror_pending','mirrored','mirror_pending'])
-        self.assertEqual(calls[-1]['after'],1)
-        self.assertEqual(mirror.finalize_landed(self.landed(),self.tip,repo=self.repo,
-            send=lambda _: {'ok':True,'more':False,'files':[]}), {'ok':True,'matched':0,'updated':0})
+            self.assertEqual(body['action'],'mirrored')
+            return {'ok':True,'updated':0}
+        self.assertEqual(self.finalize(send=replay)['updated'],0)
+        self.assertEqual(self.finalize(send=replay)['results'][0]['status'],'final')
+        self.assertEqual(len(calls),2)
 
-    def test_reconcile_recovers_lost_notification_and_partial_failure_is_retryable(self):
-        calls = []
-        def send(body):
-            calls.append(body)
-            return self.page() if body['action']=='mirror_pending' else {'ok':True,'updated':1}
-        self.assertEqual(mirror.reconcile(self.tip,repo=self.repo,send=send)['updated'],1)
-        self.assertEqual(calls[-1]['landings'][0]['commit'],self.landing)
-        with self.assertRaises(mirror.Refused):
-            mirror.finalize_landed(self.landed(),self.tip,repo=self.repo,
-                send=lambda b: self.page() if b['action']=='mirror_pending' else {'error':'mirror_not_confirmed','updated':0})
-
-    def test_cli_prepare_emits_exact_producer_request(self):
-        page, landed = self.repo/'page.json', self.repo/'landed.json'
-        page.write_text(json.dumps(self.page())); landed.write_text(json.dumps(self.landed()))
-        run = subprocess.run(['bash',str(ROOT/'tools/accept_mirror.sh'),'prepare',str(page),str(landed),self.tip,
-            '--repo',str(self.repo)], capture_output=True, text=True, check=True)
-        self.assertEqual(json.loads(run.stdout)['landings'][0]['commit'],self.landing)
-
-    def test_cli_finalize_invokes_the_producer(self):
+    def test_cli_reports_partial_results_and_exit_status_without_raw_errors(self):
         path = self.repo/'landed.json'; path.write_text(json.dumps(self.landed()))
-        calls = []
-        def send(body):
-            calls.append(body)
-            return self.page() if body['action']=='mirror_pending' else {'ok':True,'updated':1}
-        with patch.object(mirror,'post',side_effect=send), contextlib.redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(mirror.main(['finalize',str(path),self.tip,'--repo',str(self.repo)]),0)
-        self.assertEqual(json.loads(out.getvalue())['updated'],1)
-        self.assertEqual(calls[-1]['landings'][0]['commit'],self.landing)
+        for answer, status in [({'ok':True,'updated':1},0),({'error':'mirror_not_confirmed'},1)]:
+            with patch.object(mirror,'post',return_value=answer), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(mirror.main(['finalize',str(path),self.tip,'--repo',str(self.repo)]),status)
+            self.assertEqual(json.loads(out.getvalue())['ok'],status==0)
 
-    def test_default_off_does_not_read_or_request(self):
-        with patch.dict(os.environ, {'OMA_MIRROR_FINAL_CREDIT':'0'}), patch.object(mirror,'post') as post, patch.object(mirror,'git') as git:
-            self.assertEqual(mirror.main(['finalize','missing','invalid']),0)
-            self.assertTrue(mirror.finalize_landed(None,None)['disabled'])
-            self.assertTrue(mirror.reconcile(None)['disabled'])
-            post.assert_not_called(); git.assert_not_called()
+    def test_default_off_and_refused_startup_do_no_io(self):
+        for config, disabled_exit in [({'OMA_MIRROR_FINAL_CREDIT':'0'},0),
+                ({'OMA_PUBLISHER_MIRROR':'0'},2),({'OMA_MAIN_WRITER':''},2),
+                ({'OMA_MAIN_WRITER':'mixed'},2)]:
+            with patch.dict(os.environ,config), patch.object(mirror,'post') as post, patch.object(mirror,'git') as git, contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(mirror.main(['finalize','missing','invalid']),disabled_exit)
+                self.assertTrue(mirror.finalize_landed(None,None)['disabled'])
+                self.assertEqual(bool(err.getvalue()),disabled_exit==2)
+                post.assert_not_called(); git.assert_not_called()
 
     def test_redirects_cannot_forward_identity(self):
         self.assertIsNone(mirror.NoRedirect().redirect_request(None,None,None,None,None,None))
 
 
-class SiteBatch(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix='.mirror-site-', dir=ROOT)
-        self.addCleanup(self.tmp.cleanup)
-        self.repo = Path(self.tmp.name)
-        self.script = (ROOT/'tools/site_batch.sh').read_text()
-
-    def run_bash(self, body, flag):
-        return subprocess.run(['bash','-c','set -euo pipefail\n'+body], check=True, text=True,
-            capture_output=True, env={**os.environ,'OMA_MIRROR_FINAL_CREDIT':flag,'BC':str(self.repo),
-            'SITE_DEADLINE':'0'}).stdout
-
-    def test_accept_filter_retains_provisional_only_when_enabled(self):
-        code = self.script.split('accept_send() {',1)[1].split('# Build C: run only',1)[0]
-        code = 'accept_send() {'+code
-        body = code + r'''
-          log() { :; }
-          curl() { cat >/dev/null; printf '%s' "$ANSWER" > "$ao"; echo 200; }
-          ANSWER='{"results":[{"seq":1,"credited":true,"creditStage":"provisional"},{"seq":2,"credited":true,"creditStage":"final"},{"seq":3,"credited":true}]}'
-          ks=(0 1 2); SEQ=(1 2 3); PATHS=(proofs/a.lean proofs/b.lean proofs/c.lean)
-          VERDICT=(accepted accepted accepted); REASON=(); REPORTED=()
-          CLAIM=claim; files='[]'; oidc=fixture; SITE=https://example.test
-          accept_send 1
-          printf '%s\n' "${VERDICT[@]}"
-        '''
-        self.assertEqual(self.run_bash(body,'1').splitlines(),['accepted','credited','credited'])
-        self.assertEqual(self.run_bash(body,'0').splitlines(),['credited']*3)
-
-    def test_landing_integration_passes_exact_list_after_fetch_and_sync_and_off_is_noop(self):
-        code = 'mirror_finalize() ('+self.script.split('mirror_finalize() (',1)[1].split('if [[ ${1:-} == --release ]]',1)[0]
-        body = code + r'''
-          log() { :; }
-          ROOT=/fixture; WS=/fixture; MAIN_REF=refs/batch/main; G=(fixture_git)
-          timeout() { shift 3; "$@"; }
-          fixture_git() { if [[ $1 == fetch ]]; then echo fetch >> "$BC/trace"; else printf '%040d\n' 3; fi; }
-          ms_bounded() { echo sync >> "$BC/trace"; }
-          token() { echo fixture; }
-          bash() { printf '%s\n' "$*" >> "$BC/trace"; }
-          N=2; LANDED_AT=([0]=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)
-          PATHS=(proofs/A.lean proofs/B.lean); BLOB=(bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb cccccccccccccccccccccccccccccccccccccccc)
-          declare -A SPLIT_GONE=()
-          mirror_landings
-        '''
-        self.run_bash(body,'0')
-        self.assertEqual(list(self.repo.iterdir()),[])
-        self.run_bash(body,'1')
-        self.assertEqual(json.loads((self.repo/'mirror-landed.json').read_text()),
-            [{'path':'proofs/A.lean','blob':'b'*40,'commit':'a'*40}])
-        trace = (self.repo/'trace').read_text().splitlines()
-        self.assertEqual(trace[:2],['fetch','sync'])
-        self.assertIn('accept_mirror.sh finalize',trace[2])
-        self.assertIn('--main-ref refs/batch/main',trace[2])
-        self.assertIn('mirror_landings || log',self.script)
-        self.assertIn('mirror_finalize reconcile || log',self.script)
-        self.assertIn('withProvisional: true',self.script)
+class Scope(unittest.TestCase):
+    def test_old_landing_and_workflow_files_are_byte_identical_to_baseline(self):
+        for name in ('tools/site_batch.sh','.github/workflows/credit-check.yml','.github/workflows/batch-pr.yml'):
+            expected = subprocess.check_output(['git','show','dc3e425:'+name],cwd=ROOT)
+            self.assertEqual((ROOT/name).read_bytes(),expected,name)
 
 
 if __name__ == '__main__':

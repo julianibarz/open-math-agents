@@ -541,6 +541,7 @@ export type AcceptDeps = {
   /** OMA_ACCEPT_CREDIT only (else absent: shadow): lib/submitstore.ts acceptCreditStmts, run in the same batch right after
    *  each file's row, so a file is credited at acceptance only on that row's own evaluation. */
   live?: (seq: number, claim: string, now: Date) => D1Stmt[];
+  mirrorFinal?: boolean;
   /** The PR ledger's freshness (default PR_LEDGER_MAX_LAG_MS): read in SQL, in the row's own statement. */
   ledgerMaxLagMs?: number;
 };
@@ -558,22 +559,30 @@ export async function ensureAcceptSchema(db: D1Like) {
     }
   }
   await db.prepare(ACCEPT_HZ_INDEX).run();
+  schemaDone.add(db as object);
+}
+let creditSchemaDone: WeakSet<object> = new WeakSet();
+/** Only the enabled lifecycle path upgrades its schema; OFF executes the legacy SQL. */
+export async function ensureAcceptCreditSchema(db: D1Like) {
+  await ensureAcceptSchema(db);
+  if (creditSchemaDone.has(db as object)) return;
   try { await db.prepare("SELECT credit_stage, credit_reason FROM sub_accept LIMIT 0").all(); } catch {
     for (const a of ACCEPT_CREDIT_ALTERS) {
       try { await db.prepare(a).run(); } catch (e) { if (!/duplicate column/i.test(String(e))) throw e; }
     }
   }
-  schemaDone.add(db as object);
+  creditSchemaDone.add(db as object);
 }
 /** (tests: forget which databases have the table) */
-export function resetAcceptSchema() { schemaDone = new WeakSet(); }
+export function resetAcceptSchema() { schemaDone = new WeakSet(); creditSchemaDone = new WeakSet(); }
 
 /**
  * Records the shadow decision for each file of a claim and returns it. Writes sub_accept only. A file the lane sends again
  * (a later wave, a retried call) updates its row (seen + 1, the newest evaluation; accepted_at stays the first).
  */
 export async function acceptShadow(db: D1Like, claim: string, files: AcceptFile[], now: Date, deps: AcceptDeps): Promise<AcceptResult[]> {
-  await ensureAcceptSchema(db);
+  if (deps.mirrorFinal) await ensureAcceptCreditSchema(db);
+  else await ensureAcceptSchema(db);
   await ensurePrLedgerSchema(db);
   // (the PR ledger: read by each row's own statement, in the batch's transaction, after the receipt was verified)
   const ledgerFrom = new Date(now.getTime() - (deps.ledgerMaxLagMs ?? PR_LEDGER_MAX_LAG_MS)).toISOString();
@@ -644,7 +653,7 @@ export async function acceptShadow(db: D1Like, claim: string, files: AcceptFile[
     db.prepare(ACCEPT_ALERT_DOUBLE).bind(nowIso, seqs, op), db.prepare(ACCEPT_ALERT_ON_MAIN).bind(nowIso, seqs, op), db.prepare(ACCEPT_ALERT_TWICE).bind(nowIso, seqs, op),
     db.prepare(ACCEPT_OUTCOME_FILL).bind(nowIso), db.prepare(ALERT_READ).bind(nowIso, op));
   // (credited: the row is in state 'accepted' now, whether this call or an earlier one made it so: a retry answers the same)
-  stmts.push(db.prepare(`SELECT a.seq, a.would_credit, a.would_credit_sans_ledger, a.refuse_reason, a.credit_stage, q.state FROM sub_accept a LEFT JOIN sub_queue q ON q.seq = a.seq
+  stmts.push(db.prepare(`SELECT a.seq, a.would_credit, a.would_credit_sans_ledger, a.refuse_reason, ${deps.mirrorFinal ? "a.credit_stage, " : ""}q.state FROM sub_accept a LEFT JOIN sub_queue q ON q.seq = a.seq
       WHERE a.seq IN (SELECT value FROM json_each(?)) ORDER BY a.seq`).bind(seqs));
   const res = (await db.batch(stmts)) as { results?: { seq: number; would_credit: number; would_credit_sans_ledger: number; refuse_reason: string | null; state: string | null; credit_stage: AcceptCreditStage | null }[] }[];
   logRedAlerts((res.at(-2)?.results ?? []) as unknown as AlertRow[]);
@@ -746,7 +755,7 @@ export function revokeProvisionalStmts(db: D1Like, seqs: number[], reason: strin
 
 /** Explicit withdrawal only, also permitted while killed. Elapsed time never revokes credit. */
 export async function revokeProvisional(db: D1Like, now: Date, seqs: number[], reason: string): Promise<number> {
-  await ensureAcceptSchema(db);
+  await ensureAcceptCreditSchema(db);
   if (!seqs.length) return 0;
   const res = await db.batch(revokeProvisionalStmts(db, seqs, reason, now));
   const first = res[0] as { meta?: { changes?: number }; changes?: number };
@@ -759,15 +768,16 @@ export async function revokeProvisional(db: D1Like, now: Date, seqs: number[], r
  * tools/site_batch_remote.sh r_verdict, tools/site_batch.sh recheck_report): each result is stored on its row
  * (recheck ok|mismatch); ONE mismatch writes the kill switch's D1 row (sub_meta 'accept_kill': what, when) in the same
  * batch, so every later accept write and mirror call is refused until an operator removes it. Build C provisional
- * rows are revoked in that transaction, even after a switch rollback. Final/legacy awards are unchanged; no debit.
+ * rows are revoked in that transaction while enabled; rollback retains the legacy recheck and kill. Final/legacy awards are unchanged; no debit.
  */
-export async function acceptRecheck(db: D1Like, items: { seq: number; match: boolean; detail: string }[], now: Date): Promise<{ killed: boolean; results: { seq: number; ok: boolean }[] }> {
-  await ensureAcceptSchema(db);
+export async function acceptRecheck(db: D1Like, items: { seq: number; match: boolean; detail: string }[], now: Date, mirrorFinal = false): Promise<{ killed: boolean; results: { seq: number; ok: boolean }[] }> {
+  if (mirrorFinal) await ensureAcceptCreditSchema(db);
+  else await ensureAcceptSchema(db);
   const nowIso = now.toISOString(), stmts: D1Stmt[] = [];
   for (const it of items) {
     stmts.push(db.prepare("UPDATE sub_accept SET recheck = ?2, recheck_at = ?3 WHERE seq = ?1").bind(it.seq, it.match ? "ok" : "mismatch", nowIso));
     if (!it.match) {
-      stmts.push(...revokeProvisionalStmts(db, [it.seq], "recheck_mismatch", now));
+      if (mirrorFinal) stmts.push(...revokeProvisionalStmts(db, [it.seq], "recheck_mismatch", now));
       stmts.push(db.prepare("INSERT OR IGNORE INTO sub_meta (k, v) VALUES (?1, ?2)")
         .bind(ACCEPT_KILL_KEY, JSON.stringify({ at: nowIso, seq: it.seq, why: "runner re-check mismatch", detail: it.detail.slice(0, 300) })));
     }

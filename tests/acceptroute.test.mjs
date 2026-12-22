@@ -331,13 +331,13 @@ test("path_reserve (the final reservation, Julian's P1 19 Dec): every switch off
   globalThis.__hold = undefined;
 });
 
-const { ensureAcceptSchema } = await import('../lib/acceptshadow.ts');
+const { ensureAcceptCreditSchema } = await import('../lib/acceptshadow.ts');
 async function buildC() {
-  const t = await setup(); await ensureAcceptSchema(t.dbx);
+  const t = await setup(); await ensureAcceptCreditSchema(t.dbx);
   t.db.prepare('UPDATE sub_receipts SET entry_hash = ? WHERE seq = 5').run('e'.repeat(64));
   t.db.prepare("INSERT INTO sub_blobs(sha256,git_blob,size,content) VALUES(?,?,1,'x')").run('1'.repeat(64),'1'.repeat(40));
-  t.db.prepare(`INSERT INTO sub_accept(seq,path,sha256,git_blob,env_commit,sig_ok,key_id,accepted_at,updated_at,would_credit,would_credit_sans_ledger)
-    VALUES (5,'proofs/a.lean',?,?,?,1,'production',?,?,1,1)`).run('1'.repeat(64),'1'.repeat(40),'e'.repeat(40),ISO(0),ISO(0));
+  t.db.prepare(`INSERT INTO sub_accept(seq,claim,path,sha256,git_blob,env_commit,sig_ok,key_id,accepted_at,updated_at,would_credit,would_credit_sans_ledger)
+    VALUES (5,'cROUTE00001','proofs/a.lean',?,?,?,1,'production',?,?,1,1)`).run('1'.repeat(64),'1'.repeat(40),'e'.repeat(40),ISO(0),ISO(0));
   await t.dbx.batch(globalThis.__store.acceptCreditStmts(5, 'cROUTE00001', NOW, true));
   globalThis.__acc = acc(t.dbx, {credit:true,mirrorFinal:true});
   const {POST} = await import('../app/api/queue/route.ts');
@@ -373,7 +373,6 @@ test('Build C route: paused intake/shadow drains existing receipts, still honors
   const {db, dbx, post} = await buildC();
   globalThis.__acc.credit = false;
   globalThis.__acc.maxAgeMs = 10 * 60000;
-  assert.deepEqual((await post({action:'renew',claim:'cROUTE00001',withProvisional:true}))[1].held,[5]);
   const pending = await post({action:'mirror_pending'});
   assert.equal(pending[0],200);
   assert.equal(pending[1].files[0].handle,'alice');
@@ -446,22 +445,11 @@ test('Build C route: only the enabled policy requests provisional credit without
 });
 
 
-test('Build C route: switched landing renewal retains only its own live provisional reservations', async () => {
-  const {db,post} = await buildC();
-  const renew = {action:'renew',claim:'cROUTE00001',withProvisional:true};
-  assert.deepEqual(await post({...renew,withProvisional:false}),[200,{ok:true,held:[]}]);
-  globalThis.__acc.mirrorFinal = false;
-  assert.deepEqual(await post(renew),[200,{ok:true,held:[]}]);
-  globalThis.__acc.mirrorFinal = true;
-  assert.deepEqual(await post(renew),[200,{ok:true,held:[5]}]);
-  assert.deepEqual(await post({...renew,claim:'otherclaim'}),[200,{ok:true,held:[]}]);
-  assert.equal(db.prepare('SELECT claim_until FROM sub_queue WHERE seq=5').get().claim_until,null);
-  globalThis.__acc.kill = true;
-  assert.deepEqual(await post(renew),[200,{ok:true,held:[]}]);
-  globalThis.__acc.kill = false;
-  db.exec("INSERT INTO sub_meta VALUES('accept_kill','stop')");
-  assert.deepEqual(await post(renew),[200,{ok:true,held:[]}]);
-  db.exec("DELETE FROM sub_meta WHERE k='accept_kill'");
-  await post({action:'mirror_revoke',seqs:[5],reason:'mirror_abandoned'});
-  assert.deepEqual(await post(renew),[200,{ok:true,held:[]}]);
+test('Build C route: paused intake recheck still revokes a mismatch before finalization', async () => {
+  const {db,dbx,post} = await buildC();
+  globalThis.__acc = null; globalThis.__hold = {db:dbx,credit:false,kill:false}; globalThis.__mirrorFinal = true;
+  assert.equal((await post({action:'recheck',results:[{seq:5,match:false}]}))[0],200);
+  assert.equal(db.prepare('SELECT credit FROM sub_queue WHERE seq=5').get().credit,'revoked');
+  assert.deepEqual(await post({action:'mirrored',seqs:[5],mirror_sha:'f'.repeat(40),landings:[routeLanding]}),
+    [409,{error:'accept_killed'}]);
 });

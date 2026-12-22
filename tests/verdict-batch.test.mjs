@@ -223,7 +223,7 @@ test('Build C: L then unrelated U finalizes at L, and the real sweep awards a so
   const {execFileSync}=await import('node:child_process');
   const {DatabaseSync}=await import('node:sqlite');
   const {D1SubmitStore}=await import('../lib/submitstore.ts');
-  const {ensureAcceptSchema}=await import('../lib/acceptshadow.ts');
+  const {ensureAcceptCreditSchema}=await import('../lib/acceptshadow.ts');
   const root=new URL('..',import.meta.url).pathname;
   const dir=mkdtempSync(root+'/.mirror-sweep-');
   const git=(args,input)=>execFileSync('git',['-C',dir,...args],{input,encoding:'utf8',env:{...process.env,GIT_NO_LAZY_FETCH:'1'}}).trim();
@@ -238,26 +238,31 @@ test('Build C: L then unrelated U finalizes at L, and the real sweep awards a so
     const newer=git(['mktree'],`100644 blob ${readme}\tREADME\n040000 tree ${proofTree}\tproofs\n`);
     const identity='github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>';
     const commit=(t,p,m='fixture')=>git(['hash-object','-t','commit','-w','--stdin'],`tree ${t}\n${p?'parent '+p+'\n':''}author ${identity} 1 +0000\ncommitter ${identity} 1 +0000\n\n${m}\n`);
-    const B=commit(empty),L=commit(tree,B,`[site] 1 files (claim c1)\n\nReceipt: 9 proofs/A.lean bob ${'e'.repeat(64)}`),U=commit(newer,L);
+    const B=commit(empty),L=commit(tree,B,`[site] 1 files (claim c1)\n\nReceipt: 9 proofs/A.lean bob ${'e'.repeat(64)}\nPublished-by: oma-sole-publisher`),U=commit(newer,L);
     git(['update-ref','refs/remotes/origin/main',U]);
     const {createHash}=await import('node:crypto');
     const sha=createHash('sha256').update(src).digest('hex');
-    writeFileSync(dir+'/page.json',JSON.stringify({ok:true,more:false,files:[{seq:9,path:'proofs/A.lean',gitBlob:blob,sha256:sha,
-      handle:'bob',entryHash:'e'.repeat(64),claim:'c1'}]}));
-    writeFileSync(dir+'/landed.json',JSON.stringify([{path:'proofs/A.lean',blob,commit:L}]));
-    const report=JSON.parse(execFileSync('bash',[root+'/tools/accept_mirror.sh','prepare',dir+'/page.json',dir+'/landed.json',U,'--repo',dir],
-      {encoding:'utf8',env:{...process.env,OMA_MIRROR_FINAL_CREDIT:'1'}}));
+    writeFileSync(dir+'/landed.json',JSON.stringify([{seq:9,path:'proofs/A.lean',blob,commit:L,sha256:sha,
+      handle:'bob',entryHash:'e'.repeat(64),claim:'c1'}]));
+    const code = `import importlib.util,json,sys
+spec=importlib.util.spec_from_file_location('mirror',sys.argv[1]);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+rows=json.load(open(sys.argv[2])); calls=[]
+result=m.finalize_landed(rows,sys.argv[3],repo=sys.argv[4],send=lambda b:(calls.append(b) or {'ok':True,'updated':1}))
+assert result['ok'],result
+print(json.dumps(calls[0]))`;
+    const report=JSON.parse(execFileSync('python3',['-I','-c',code,root+'/tools/accept_mirror.py',dir+'/landed.json',U,dir],
+      {encoding:'utf8',env:{...process.env,OMA_MIRROR_FINAL_CREDIT:'1',OMA_PUBLISHER_MIRROR:'1',OMA_MAIN_WRITER:'sole-publisher'}}));
     db=new DatabaseSync(':memory:');
     const stmt=(sql,args=[])=>({bind:(...a)=>stmt(sql,a),first:async()=>db.prepare(sql).get(...args)??null,
       all:async()=>({results:db.prepare(sql).all(...args)}),run:async()=>db.prepare(sql).run(...args),
       runSync:()=>/^\s*SELECT/i.test(sql)?{results:db.prepare(sql).all(...args)}:db.prepare(sql).run(...args)});
     const d1={prepare:stmt,async batch(ss){db.exec('BEGIN');try{const r=ss.map(s=>s.runSync());db.exec('COMMIT');return r}catch(e){db.exec('ROLLBACK');throw e}}};
     const store=new D1SubmitStore(d1),now=new Date(),at=now.toISOString();
-    await store.init();await ensureAcceptSchema(d1);
+    await store.init();await ensureAcceptCreditSchema(d1);
     db.prepare("INSERT INTO sub_receipts VALUES(9,?,'bob','proofs/A.lean',?,?,'s','d','p',?)").run(at,blob,sha,'e'.repeat(64));
     db.prepare("INSERT INTO sub_queue(seq,submission,state,credit,claim,updated_at) VALUES(9,'s','accepted','provisional','c1',?)").run(at);
-    db.prepare(`INSERT INTO sub_accept(seq,path,sha256,git_blob,accepted_at,updated_at,would_credit,would_credit_sans_ledger,credit_stage,mirror_state)
-      VALUES(9,'proofs/A.lean',?,?,?, ?,1,1,'provisional','pending')`).run(sha,blob,at,at);
+    db.prepare(`INSERT INTO sub_accept(seq,claim,path,sha256,git_blob,accepted_at,updated_at,would_credit,would_credit_sans_ledger,credit_stage,mirror_state)
+      VALUES(9,'c1','proofs/A.lean',?,?,?, ?,1,1,'provisional','pending')`).run(sha,blob,at,at);
     db.prepare('INSERT INTO main_sync(k,commit_sha,obs_commit,observed_at,synced_at,gen,load_gen) VALUES(1,?,?,?,?,1,1)').run(U,U,at,at);
     db.prepare("INSERT INTO main_files(path,blob,load_gen) VALUES('proofs/A.lean',?,1)").run(blob);
     assert.equal(await store.mirrored(report.seqs,report.mirror_sha,now,report.landings),1);

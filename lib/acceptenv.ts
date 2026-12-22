@@ -27,9 +27,21 @@ import type { D1Like } from "@/lib/submitstore";
 export function acceptCreditLive(): boolean {
   return acceptCreditOn((env as unknown as { OMA_ACCEPT_CREDIT?: unknown }).OMA_ACCEPT_CREDIT);
 }
+let mirrorRefusalLogged = false;
+/** Deployment assertion: F sets MAIN_WRITER only after fencing every other main writer.
+ * A Worker cannot inspect repository write permissions. Missing/ambiguous configuration
+ * refuses C, preserving legacy credit. Check at startup and again on each use. */
 export function mirrorFinalCreditOn(): boolean {
-  return acceptCreditOn((env as unknown as { OMA_MIRROR_FINAL_CREDIT?: unknown }).OMA_MIRROR_FINAL_CREDIT);
+  const e = env as unknown as { OMA_MIRROR_FINAL_CREDIT?: unknown; OMA_PUBLISHER_MIRROR?: unknown; OMA_MAIN_WRITER?: unknown };
+  if (!acceptCreditOn(e.OMA_MIRROR_FINAL_CREDIT)) return false;
+  if (acceptCreditOn(e.OMA_PUBLISHER_MIRROR) && String(e.OMA_MAIN_WRITER ?? "").trim() === "sole-publisher") return true;
+  if (!mirrorRefusalLogged) {
+    console.error("OMA_MIRROR_FINAL_CREDIT refused: requires OMA_PUBLISHER_MIRROR=1 and OMA_MAIN_WRITER=sole-publisher; legacy credit unchanged");
+    mirrorRefusalLogged = true;
+  }
+  return false;
 }
+mirrorFinalCreditOn();
 export function acceptKillEnv(): boolean {
   return acceptShadowOn((env as unknown as { OMA_ACCEPT_KILL?: unknown }).OMA_ACCEPT_KILL);
 }

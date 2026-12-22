@@ -21,7 +21,7 @@ registerHooks({
     return next(url, context);
   },
 });
-const { acceptShadowEnv, acceptMirrorEnv } = await import("../lib/acceptenv.ts");
+const { acceptShadowEnv, acceptMirrorEnv, mirrorFinalCreditOn } = await import("../lib/acceptenv.ts");
 const { MAIN_INDEX_MAX_AGE_MS } = await import("../lib/mainindex.ts");
 
 test("r3 review P2: MAIN_INDEX_MAX_AGE_MS is clamped to 30 min; a smaller one is kept; a bad one is the default", () => {
@@ -38,15 +38,34 @@ test('Build C switch is OFF unless exactly 1; shadow alone never enables live cr
     globalThis.__env = { SUBMISSIONS: {}, OMA_ACCEPT_SHADOW: '1', OMA_MIRROR_FINAL_CREDIT: v };
     assert.equal(acceptShadowEnv().mirrorFinal, false);
   }
-  globalThis.__env = { SUBMISSIONS: {}, OMA_ACCEPT_SHADOW: '1', OMA_MIRROR_FINAL_CREDIT: '1' };
+  globalThis.__env = { SUBMISSIONS: {}, OMA_ACCEPT_SHADOW: '1', OMA_MIRROR_FINAL_CREDIT: '1', OMA_PUBLISHER_MIRROR:'1', OMA_MAIN_WRITER:'sole-publisher' };
   assert.equal(acceptShadowEnv().mirrorFinal, true);
   assert.equal(acceptShadowEnv().credit, false);
 });
 
 test('Build C drain settings do not enable new accepts while intake and shadow are off', () => {
-  globalThis.__env = {SUBMISSIONS:{}, OMA_MIRROR_FINAL_CREDIT:'1', MAIN_INDEX_MAX_AGE_MS:'600000'};
+  globalThis.__env = {SUBMISSIONS:{}, OMA_MIRROR_FINAL_CREDIT:'1', OMA_PUBLISHER_MIRROR:'1', OMA_MAIN_WRITER:'sole-publisher', MAIN_INDEX_MAX_AGE_MS:'600000'};
   assert.equal(acceptShadowEnv(),null);
   assert.deepEqual(acceptMirrorEnv(),{db:{},credit:false,kill:false,mirrorFinal:true,maxAgeMs:600000});
   globalThis.__env.OMA_ACCEPT_KILL = '1';
   assert.equal(acceptMirrorEnv().kill,true);
+});
+
+test('Build C startup refuses incomplete or mixed-writer configuration and preserves legacy live credit', () => {
+  const messages = [], original = console.error;
+  console.error = message => messages.push(message);
+  try {
+    for (const config of [{}, {OMA_PUBLISHER_MIRROR:'1'}, {OMA_MAIN_WRITER:'sole-publisher'},
+      {OMA_PUBLISHER_MIRROR:'1',OMA_MAIN_WRITER:'mixed'}, {OMA_PUBLISHER_MIRROR:'true',OMA_MAIN_WRITER:'sole-publisher'}]) {
+      globalThis.__env = {SUBMISSIONS:{},OMA_ACCEPT_CREDIT:'1',OMA_MIRROR_FINAL_CREDIT:'1',...config};
+      assert.equal(mirrorFinalCreditOn(),false);
+      assert.equal(acceptShadowEnv().mirrorFinal,false);
+      assert.equal(acceptShadowEnv().credit,true);
+      assert.equal(acceptMirrorEnv().mirrorFinal,false);
+    }
+    assert.equal(messages.length,1,'one clear startup refusal per isolate');
+    assert.match(messages[0],/refused.*legacy credit unchanged/);
+    globalThis.__env.OMA_PUBLISHER_MIRROR = '1';
+    assert.equal(mirrorFinalCreditOn(),true);
+  } finally { console.error = original; }
 });

@@ -1397,7 +1397,7 @@ async function provisionalFixture(n = 600) {
   const path = `proofs/mirror${n}.lean`;
   const t = await setup([[n, path, 'claimed', CLAIM]]);
   const { k, deps: dp } = await deps();
-  t.deps = { ...dp, live: (seq, claim, now) => t.store.acceptCreditStmts(seq, claim, now, true) };
+  t.deps = { ...dp, mirrorFinal: true, live: (seq, claim, now) => t.store.acceptCreditStmts(seq, claim, now, true) };
   const f = file(n, path), signed = { ...f, receipt: await receiptFor(k, f) };
   const [answer] = await run(t, [signed]);
   assert.equal(answer.creditStage, 'provisional');
@@ -1447,13 +1447,11 @@ test('Build C: acceptance is pending, cannot be paid, retry preserves its reserv
   assert.equal(await revokeProvisional(t.dbx, NOW, [t.n], 'mirror_abandoned'), 0, 'final is terminal');
 });
 
-test('Build C: stale, partial, wrong-blob, wrong-generation, wrong-commit and killed main cannot finalize', async () => {
-  for (const scenario of ['stale', 'partial', 'blob', 'generation', 'commit', 'kill']) {
+test('Build C: stale, partial, wrong-commit and killed main cannot finalize', async () => {
+  for (const scenario of ['stale', 'partial', 'commit', 'kill']) {
     const t = await provisionalFixture(); landMirror(t);
     if (scenario === 'stale') t.db.prepare('UPDATE main_sync SET observed_at = ?').run(ISO(-3600000));
     if (scenario === 'partial') t.db.exec("UPDATE main_sync SET pending = 'loading'");
-    if (scenario === 'blob') t.db.prepare('UPDATE main_files SET blob = ? WHERE path = ?').run('a'.repeat(40), t.path);
-    if (scenario === 'generation') t.db.exec('UPDATE main_sync SET load_gen = 99');
     if (scenario === 'commit') t.db.prepare('UPDATE main_sync SET obs_commit = ?').run(ENV);
     if (scenario === 'kill') t.db.exec("INSERT INTO sub_meta VALUES ('accept_kill', 'stop')");
     assert.equal(await t.store.mirrored([t.n], 'f'.repeat(40), NOW, landing(t)), 0, scenario);
@@ -1463,14 +1461,14 @@ test('Build C: stale, partial, wrong-blob, wrong-generation, wrong-commit and ki
 
 test('Build C: recheck mismatch revokes pending atomically with kill; a later match/retry cannot restore it', async () => {
   const t = await provisionalFixture();
-  assert.equal((await acceptRecheck(t.dbx, [{seq:t.n,match:false,detail:'mismatch'}], NOW)).killed, true);
+  assert.equal((await acceptRecheck(t.dbx, [{seq:t.n,match:false,detail:'mismatch'}], NOW, true)).killed, true);
   const state = creditState(t);
   assert.deepEqual([state.state, state.credit, state.credit_stage, state.mirror_state, state.credit_reason],
     ['rejected','revoked','revoked','revoked','recheck_mismatch']);
   assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM sub_taken').get().n, 0);
   assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM sub_path_reserve').get().n, 0);
   t.db.exec("DELETE FROM sub_meta WHERE k = 'accept_kill'");
-  await acceptRecheck(t.dbx, [{seq:t.n,match:true,detail:''}], NOW);
+  await acceptRecheck(t.dbx, [{seq:t.n,match:true,detail:''}], NOW, true);
   await run(t, [t.signed]); landMirror(t);
   assert.equal(await t.store.mirrored([t.n], 'f'.repeat(40), NOW, landing(t)), 0);
   assert.deepEqual(creditState(t), state);
@@ -1485,7 +1483,7 @@ test('Build C: arbitrarily late landings finalize, old deadlines are ignored, fi
   landMirror(t, later);
   assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM sub_path_reserve').get().n, 1);
   assert.equal(await t.store.mirrored([t.n], 'f'.repeat(40), later, landing(t)), 1);
-  await acceptRecheck(t.dbx, [{seq:t.n,match:false,detail:''}], later);
+  await acceptRecheck(t.dbx, [{seq:t.n,match:false,detail:''}], later, true);
   assert.equal(creditState(t).credit_stage, 'final', 'post-final disagreement remains a manual incident');
   assert.equal(creditState(t).credit, 'owed');
   assert.equal(await revokeProvisional(t.dbx, later, [t.n], 'mirror_abandoned'), 0);
@@ -1543,22 +1541,22 @@ test('Build C: D1 rolls back both stage and queue if finalization or revocation 
   assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM sub_path_reserve').get().n, 1);
   t.db.exec(`CREATE TRIGGER fail_revoke BEFORE UPDATE ON sub_queue WHEN NEW.credit = 'revoked'
     BEGIN SELECT RAISE(ABORT, 'injected failure'); END`);
-  await assert.rejects(acceptRecheck(t.dbx, [{seq:t.n,match:false,detail:''}], NOW), /injected failure/);
+  await assert.rejects(acceptRecheck(t.dbx, [{seq:t.n,match:false,detail:''}], NOW, true), /injected failure/);
   assert.equal(creditState(t).credit_stage, 'provisional');
   assert.equal(await acceptKillRecord(t.dbx), null);
 });
 
 test('Build C: schema marker and runtime upgrade are safe in either order and preserve legacy credit', async () => {
-  const {ensureAcceptSchema, ACCEPT_CREDIT_ALTERS} = await import('../lib/acceptshadow.ts');
+  const {ensureAcceptCreditSchema, ACCEPT_CREDIT_ALTERS} = await import('../lib/acceptshadow.ts');
   const marker = readFileSync(new URL('../migrations/submissions/0022_mirror_final_credit.sql',import.meta.url),'utf8');
   for (const first of [true,false]) {
     const t = await setup([]); t.db.exec(MIG);
     t.db.exec(`INSERT INTO sub_accept(seq,path,sha256,accepted_at,updated_at,would_credit,would_credit_sans_ledger,mirror_state)
       VALUES(1,'proofs/legacy.lean','s','2026-12-01','2026-12-01',1,1,'done')`);
     if (first) t.db.exec(marker);
-    await ensureAcceptSchema(t.dbx);
+    await ensureAcceptCreditSchema(t.dbx);
     t.db.exec(marker); t.db.exec(marker);
-    resetAcceptSchema(); await ensureAcceptSchema(t.dbx);
+    resetAcceptSchema(); await ensureAcceptCreditSchema(t.dbx);
     assert.equal(t.db.prepare('SELECT credit_stage FROM sub_accept WHERE seq=1').get().credit_stage,null);
     assert.equal(t.db.prepare('SELECT mirror_state FROM sub_accept WHERE seq=1').get().mirror_state,'done');
     for (const sql of ACCEPT_CREDIT_ALTERS) assert.throws(() => t.db.exec(sql),/duplicate column/);
@@ -1574,4 +1572,29 @@ test('legacy mirror reports run against the pre-Build-C schema without lifecycle
   assert.equal(t.db.prepare("SELECT COUNT(*) AS n FROM pragma_table_info('sub_accept') WHERE name = 'credit_stage'").get().n,0);
   assert.equal(await t.store.mirrored([650], 'a'.repeat(40), NOW),1);
   assert.equal(t.db.prepare('SELECT mirror_state FROM sub_accept WHERE seq=650').get().mirror_state,'done');
+});
+
+test('Build C: replacement/removal after L still finalizes using the publisher history attestation', async () => {
+  for (const replacement of [true,false]) {
+    const t = await provisionalFixture(); landMirror(t);
+    if (replacement) t.db.prepare('UPDATE main_files SET blob = ? WHERE path = ?').run('a'.repeat(40),t.path);
+    else t.db.prepare('DELETE FROM main_files WHERE path = ?').run(t.path);
+    assert.equal(await t.store.mirrored([t.n],'f'.repeat(40),NOW,landing(t)),1);
+    assert.equal(creditState(t).landed_sha,'a'.repeat(40));
+  }
+});
+
+test('Build C OFF: legacy accept and recheck do not read or create lifecycle columns', async () => {
+  const t = await setup([[700,'proofs/legacy-off.lean','claimed',CLAIM]]);
+  const {k,deps:dp} = await deps();
+  t.deps = {...dp,live:(seq,claim,now)=>t.store.acceptCreditStmts(seq,claim,now)};
+  const seen=[],prepare=t.dbx.prepare;
+  t.dbx.prepare=sql=>{seen.push(sql);return prepare(sql)};
+  const f=file(700,'proofs/legacy-off.lean');
+  const [r]=await run(t,[{...f,receipt:await receiptFor(k,f)}]);
+  assert.equal(r.credited,true);
+  assert.equal(Object.hasOwn(r,'creditStage'),false);
+  await acceptRecheck(t.dbx,[{seq:700,match:false,detail:''}],NOW);
+  assert.ok(seen.every(sql=>!sql.includes('credit_stage')&&!sql.includes('credit_reason')));
+  assert.equal(t.db.prepare("SELECT count(*) n FROM pragma_table_info('sub_accept') WHERE name='credit_stage'").get().n,0);
 });
