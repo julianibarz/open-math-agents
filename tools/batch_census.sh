@@ -13,8 +13,8 @@
 #                   Newly seen runs count only if their verdict can still reach the pull request (see REJ_FROM).
 #   verdicts.jsonl  the batch verdicts of the last 3 hours, which the shards publish again (so a merger that was away
 #                   finds them even though this run's artifacts replace the previous run's)
-#   tried.tsv, round-at  what earlier rounds took, and when the last one was made (.github/batch_round.py, which runs
-#                   next and adds this run's round.tsv; carried from the previous census)
+#   tried.tsv, round-at, round-next  what earlier rounds took, when, and where the next scan resumes (carried from
+#                   the previous census; .github/batch_round.py runs next and adds this run's round.tsv)
 #   cursor          the last covered scan boundary
 #   rejection-gaps.tsv  unreadable intervals (status, start, end). When present, the positive history is stored
 #                   in rej-partial.tsv so workers that require a complete rej.tsv cannot use it.
@@ -131,6 +131,10 @@ if newest bcensus "$T/prev"; then
   cat "$T/prev/done.tsv" >> "$T/done.tsv" 2>/dev/null || prev_ok=0
   cat "$T/prev/verdicts.jsonl" >> "$T/verdicts.jsonl" 2>/dev/null || prev_ok=0
   for F in tried.tsv round-at; do [[ ! -f "$T/prev/$F" ]] || cp "$T/prev/$F" "$OUT/$F" || prev_ok=0; done
+  if [[ $STRICT == 1 ]]; then
+    rm -f "$OUT/round-next"
+    [[ ! -e "$T/prev/round-next" ]] || cp "$T/prev/round-next" "$OUT/round-next" || prev_ok=0
+  fi
   if ! read_rejection_checkpoint; then
     prev_ok=0
     echo "census: unusable rejection checkpoint; scanning from the start" >&2
@@ -445,6 +449,7 @@ for key, updated in passed.items():
 # Keep the answer and its timestamp so lifting the flag restores recovery.
 def active_holds():
     path = os.path.join(t, "merger-holds")
+    strict = os.environ.get("BATCH_CENSUS_STRICT") == "1"
     def git(*args):
         return subprocess.check_output(["git", "-C", os.environ["GITHUB_WORKSPACE"], *args], timeout=15)
     try:
@@ -467,12 +472,16 @@ def active_holds():
                 # cannot establish which statement or timestamp is current.
                 identity = row.partition("\t")[0]
                 if identity in seen:
+                    if strict:
+                        raise ValueError("duplicate hold identity")
                     held.discard(tuple(identity.split(".", 1)))
                     continue
                 seen.add(identity)
                 m = re.fullmatch(r"([1-9][0-9]{0,8})\.([0-9a-f]{40})\t([A-Za-z0-9_.'-]+)\t"
                                  r"v1 \1 \2 \3 [0-9a-f]{40} (?:-|[0-9a-f]{40}) - ([0-9]{10})\n", row)
                 if not m:
+                    if strict:
+                        raise ValueError("invalid hold row")
                     continue
                 pr, head, problem, stamp = m.groups()
                 key = pr, head
@@ -482,7 +491,9 @@ def active_holds():
                 if mark not in ("green", f"proofs/{problem}.lean"):
                     continue
                 stamp = int(stamp)
-                if not (0 < when <= checkpoint_time and stamp <= checkpoint_time):
+                if not (0 < when <= checkpoint_time and 0 < stamp <= checkpoint_time):
+                    if strict:
+                        raise ValueError("invalid hold timestamps")
                     continue
                 # For green, when is first observation, which can lag the hold.
                 # A path can be a later batch answer, so keep its time bound.
@@ -493,14 +504,20 @@ def active_holds():
                 if mark == "green" or key in passed:
                     try:
                         success = datetime.datetime.fromisoformat(passed[key].replace("Z", "+00:00"))
+                        if strict and (success.tzinfo is None or success.timestamp() <= 0):
+                            raise ValueError("invalid success timestamp")
                         if success.tzinfo is None or not 0 < success.timestamp() <= stamp:
                             continue
                     except (KeyError, ValueError, OverflowError, OSError):
+                        if strict:
+                            raise
                         continue
                 if problem in flagged and f"{problem}.lean".encode() not in proofs:
                     held.add(key)
         return held
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, AttributeError):
+        if strict:
+            sys.exit("census: could not confirm flagged holds; no round")
         print("census: could not confirm flagged holds, using ordinary recovery", file=sys.stderr)
         return set()
 

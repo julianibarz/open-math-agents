@@ -12,7 +12,8 @@ the merged files their checks need reach them as the artifact bsource.
   .github/batch-check-first.tsv  pull requests to check first: number and head
 
 Order: the listed ones as listed, then data/verification_priority.txt, then every open one with no verdict, oldest
-first (what tools/batch_census.sh lists in recheck.tsv counts as without one). One the merger has already answered is
+first, resuming at round-next after a bounded scan (what tools/batch_census.sh lists in recheck.tsv counts as without one).
+One the merger has already answered is
 never taken. One that a round took without giving its verdict (a job died, a fault) is taken again: three times, then
 once a day, and the run's summary names those waiting for that. One pull request never stops a round: one that cannot
 be prepared, whose file is larger than the checker's per-problem limit (tools/large_proofs.txt; its size is asked first,
@@ -131,12 +132,15 @@ def complete_census(out):
         "green-queue.tsv": r"(?:\d+|[1-9]\d*\t[0-9a-f]{40})\n",
         "rej.tsv": r"[1-9]\d*\t[0-9a-f]{40}\t[^\t\n]*(?:\tgreen)?\n",
         "round-at": r"\d+\n",
+        "round-next": r"[1-9]\d*\n",
     }.items():
+        if name == "round-next" and not (out / name).exists():
+            continue  # optional until a bounded scan leaves candidates for the next round
         try:
             rows = (out / name).read_text().splitlines(keepends=True)
         except OSError as error:
             raise Failed(f"incomplete census: {name}") from error
-        if any(not re.fullmatch(pattern, row) for row in rows) or (name == "round-at" and len(rows) != 1):
+        if any(not re.fullmatch(pattern, row) for row in rows) or (name in ("round-at", "round-next") and len(rows) != 1):
             raise Failed(f"incomplete census: malformed {name}")
 
 
@@ -215,7 +219,7 @@ def file_limit(name):
 
 
 def main_changes(current_main):
-    """Changed blobs between the census checkout and the current main read with the PR refs, once per round.
+    """Changed blobs between the census checkout and the current main read with the PR refs, once per observed main.
 
     Raw, recursive, rename-free output includes additions, removals and same-name replacements; comparing
     inventories of path names would miss a shorter proof replacing the old blob. No blobs are fetched here.
@@ -356,8 +360,9 @@ def files(taken, merges, seen, unreported, module, changed, used_before=(), byte
 
 def read_round(out, count, first, hints, hold, now):
     """([(number, head, merge commit, file)] of this round, the merged files their checks read, {key: why left out})."""
-    changed = None
+    compared_main = None
     remaining = BACKFILL
+    resume = table(out / "round-next")
     module = module_paths(local("ls-tree", "-z", "--name-only", "HEAD", "statements/", "reductions/").split("\0"))
     for attempt in range(3):
         refs = {"head": {}, "merge": {}}
@@ -369,17 +374,25 @@ def read_round(out, count, first, hints, hold, now):
                 refs[found[3]][found[2]] = found[1]
         if current_main is None:
             raise Failed("current main missing from the ref listing")
-        if changed is None:
+        if current_main != compared_main:
             if current_main != local("rev-parse", "HEAD").strip():
                 remote("fetch", "-q", "--no-tags", "--no-write-fetch-head", "--depth", "1", "--filter=blob:none",
                        "origin", current_main)
             changed = main_changes(current_main)
+            compared_main = current_main
         global_change = any(name.startswith("data/") or name in CHECK_TOOLS or name.rsplit("/", 1)[-1] in LEAN_CHECK_TOOLS
                             for name in changed)
         # GitHub keeps refs/pull/<n>/merge only while the pull request is open and can be merged.
         merges = {(number, refs["head"][number]): merge for number, merge in refs["merge"].items()
                   if number in refs["head"]}
         candidates = choose(out, merges, first, hints, hold, now)
+        if candidates and resume:
+            number = resume[0][0]
+            start = next((i for i, key in enumerate(candidates) if key[0] == number), None)
+            if start is None:  # the saved PR closed or received a verdict: continue with its numeric successor
+                start = min(range(len(candidates)), key=lambda i: (int(candidates[i][0]) < int(number),
+                                                                   int(candidates[i][0])))
+            candidates = candidates[start:] + candidates[:start]
         # Head refs can outlive a closed PR. Record their absence of a merge ref without claiming they are open,
         # issuing a verdict, or consuming retries. In particular an open head-only PR must never disappear silently.
         left = {(number, head): "no merge ref; deferred (open state not verified)"
@@ -416,6 +429,11 @@ def read_round(out, count, first, hints, hold, now):
                 raise
             log(f"merge commits changed since the listing ({error}): listed again")
             continue
+        # Persist progress even if every examined PR was unrelated or a duplicate. Failed attempts never advance it.
+        if candidates:
+            (out / "round-next").write_text(f"{candidates[0][0]}\n")
+        else:
+            (out / "round-next").unlink(missing_ok=True)
         return rows, sorted(used), left
 
 

@@ -236,6 +236,37 @@ class Round(unittest.TestCase):
         first, second, third = self.slept[-3:]
         self.assertTrue(15 <= first <= 22.5 and 30 <= second <= 45 and 15 <= third <= 22.5, self.slept)
 
+    def test_relisting_refreshes_the_main_diff(self):
+        read = git(self.hub, "rev-parse", "main")
+        head = self.pull(1, "proofs/Other.lean")
+        merge = git(self.hub, "rev-parse", "refs/pull/1/merge")
+        self.put("statements/Other.lean", "corrected statement\n")
+        git(self.hub, "commit", "-qam", "correct statement")
+        current = git(self.hub, "rev-parse", "main")
+        new_head = self.pull(1, "proofs/Other.lean")
+        new_merge = git(self.hub, "rev-parse", "refs/pull/1/merge")
+        for ref, value in (("heads/main", read), ("pull/1/head", head), ("pull/1/merge", merge)):
+            git(self.hub, "update-ref", f"refs/{ref}", value)
+        # The first merge fetch fails after main and the PR's refs move. The next listing sees both changes.
+        retry = f'''if [[ " $* " == *" --depth 2 "* && ! -e "$HUB/relisted" ]]; then
+  touch "$HUB/relisted"
+  {GIT} -C "$HUB" update-ref refs/heads/main {current}
+  {GIT} -C "$HUB" update-ref refs/pull/1/head {new_head}
+  {GIT} -C "$HUB" update-ref refs/pull/1/merge {new_merge}
+  echo 'merge no longer available' >&2; exit 128
+fi
+'''
+        (self.t / "bin/git").write_text(STUB.replace(f'exec {GIT} "$@"', retry + f'exec {GIT} "$@"'))
+        self.census()
+        code, output, log = self.run_round()
+        self.assertEqual((code, output.get("count")), (0, "0"), log)
+        self.assertIn("checker inputs differ", (self.out / "deferred.tsv").read_text())
+        self.assertEqual(self.main_reads, 1)
+        self.assertEqual(sum("ls-remote" in row for row in self.reads), 2)
+        self.assertEqual(sum("--depth 2" in row for row in self.reads), 2)
+        self.assertEqual(sum("--depth 1" in row for row in self.reads), 1)
+        self.assertEqual([row.split()[-1] for row in self.diffs], [f"HEAD..{read}", f"HEAD..{current}"])
+
     def test_no_round_when_github_goes_on_refusing(self):
         self.pull(1, "proofs/P1.lean")
         self.census()
@@ -339,6 +370,30 @@ class Round(unittest.TestCase):
         self.assertEqual(self.tries(), {1: 1})
         self.assertEqual((self.t / "asked").read_text().splitlines(), ["proofs/Same.lean"])
 
+    def test_bounded_backfill_reaches_later_prs_across_rounds(self):
+        for number in range(1, 15):
+            self.pull(number, f"proofs/P{number}.lean" if number in (7, 14) else "README.md")
+        self.change_main(pace="2\n")
+        done = []
+        for turn, expected in enumerate(([], [7], [14], [], [1])):
+            if turn == 3:
+                # A skipped PR becomes eligible behind the cursor; the saved next PR closes. Still wrap fairly.
+                self.pull(1, "proofs/P1.lean")
+                for kind in ("head", "merge"):
+                    git(self.hub, "update-ref", "-d", f"refs/pull/2/{kind}")
+            self.census(done=done)
+            (self.out / "round-at").write_text("0\n")
+            code, output, log = self.run_round()
+            self.assertEqual((code, output.get("count")), (0, str(len(expected))), log)
+            if expected:
+                self.assertEqual(self.numbers(), expected)
+            elif turn == 0:
+                self.assertEqual((self.out / "round-next").read_text(), "7\n")
+                self.assertEqual(self.tries(), {})
+            self.assertLessEqual(sum("--depth 2" in read for read in self.reads), 3)
+            done.extend((n, self.heads[n], int(time.time()), f"proofs/P{n}.lean") for n in expected)
+        self.assertEqual(self.tries(), {1: 1, 7: 1, 14: 1})
+
     def test_backfill_stops_after_aggregate_budget_eviction(self):
         self.change_main(pace="2\n")
         for limit in ("ROUND_BYTES", "ALL"):
@@ -351,6 +406,7 @@ class Round(unittest.TestCase):
                 self.census()
                 (self.out / "round-at").write_text("0\n")
                 (self.out / "tried.tsv").write_text("")
+                (self.out / "round-next").unlink(missing_ok=True)  # independent budget scenarios
                 code, output, log = self.run_round()
                 self.assertEqual((code, output["count"]), (0, "1"), log)
                 self.assertEqual(sum("--depth 2" in read for read in self.reads), 1)
@@ -912,6 +968,49 @@ esac
                 result = self.run_census("holds")
                 self.assertEqual(result.returncode == 0, available, result.stdout + result.stderr)
                 self.assertEqual((self.out / "checkpoint-ok").exists(), available)
+
+    def test_hold_verification_fails_closed_only_in_strict_mode(self):
+        head = "d" * 40
+        self.previous["done.tsv"] += f"3\t{head}\t1797870000\tproofs/P3.lean\n"
+        done = self.previous["done.tsv"]
+        hold = f"3.{head}\tP3\tv1 3 {head} P3 {'e' * 40} - - 1797897000\n"
+        gh = self.bin / "gh"
+        gh.write_text(gh.read_text().replace("if mode == 'holds': sys.exit(1)",
+            "if mode == 'holds': sys.exit(1)\n    "
+            "sys.stdout.write((Path(os.environ['FIXTURE']) / 'holds').read_text())"))
+        # All checkpoint downloads succeed; failure is in validating those holds against trusted main.
+        (self.bin / "git").write_text('''#!/usr/bin/env python3
+import os, sys
+mode = os.environ.get('HOLD_FAILURE', '')
+if 'rev-parse' in sys.argv: print('f' * 40)
+elif 'ls-tree' in sys.argv: pass
+elif 'show' in sys.argv:
+    if mode == 'read': sys.exit(1)
+    print('{"flagged": []}' if mode == 'flags' else '{"flagged": {"P3": {}}}')
+else: sys.exit(1)
+''')
+        for strict in ("0", "1"):
+            self.env["BATCH_CENSUS_STRICT"] = strict
+            for failure in ("", "read", "flags", "row", "duplicate", "time", "success"):
+                with self.subTest(strict=strict, failure=failure):
+                    self.env["HOLD_FAILURE"] = failure
+                    self.previous["done.tsv"] = done.replace("proofs/P3.lean", "green") if failure == "success" else done
+                    self.previous["rej.tsv"] = f"3\t{head}\tnot-a-date\tgreen\n" if failure == "success" else ""
+                    (self.t / "holds").write_text("truncated\n" if failure == "row" else
+                                                 hold.replace("1797897000", "9999999999") if failure == "time" else
+                                                 hold * (2 if failure == "duplicate" else 1))
+                    result = self.run_census()
+                    failed = strict == "1" and bool(failure)
+                    self.assertEqual(result.returncode != 0, failed, result.stdout + result.stderr)
+                    self.assertEqual((self.out / "checkpoint-ok").exists(), not failed)
+                    if not failed:
+                        self.assertEqual(f"3\t{head}\t" in (self.out / "recheck.tsv").read_text(), bool(failure))
+
+    def test_round_scan_progress_survives_the_next_census(self):
+        self.previous.update({"tried.tsv": "", "round-at": "0\n", "round-next": "7\n"})
+        result = self.run_census()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.out / "round-next").read_text(), "7\n")
 
     def test_retired_shards_stop_at_expired_pages(self):
         for mode, pages in (("expired", 1), ("expired-after-page", 2)):
