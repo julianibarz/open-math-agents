@@ -174,14 +174,17 @@ export const twinOf = (id: string) => TWIN.get(id);
 export type TakenAnswer =
   | { taken: true; why: "on_main"; hint: string; twin?: string }
   | { taken: true; why: "pr" | "batch" | "submitted"; pr?: number; by?: string; since: string; passed: boolean; hint: string; twin?: string }
-  | { taken: true; why: "site"; seq: number; by: string; since: string; passed: false; hint: string; twin?: string };
+  | { taken: true; why: "site"; seq: number; by: string; since: string; passed: boolean; accepted?: true; hint: string; twin?: string };
 /** The site's queue (OMA_SUBMIT=site receipts not yet landed or rejected): proof path -> the earliest receipt of another
- * author (lib/submitcore.ts earliestView). */
-export type Queued = ReadonlyMap<string, { seq: number; handle: string; receivedAt: string }>;
+ * author (lib/submitcore.ts earliestView); accepted: a checked receipt waiting for the mirror to land it. It holds its
+ * path while pending, whoever its author and however old; only the mirror can make it final. */
+export type Queued = ReadonlyMap<string, { seq: number; handle: string; receivedAt: string; accepted?: true }>;
 
 /** GET /api/desk/taken: for each id, why it is taken (a proof on main, or another author's filing; of the problem or of
  * its twin listing, twinOf), or nothing. onMain must hold the twins' answers too (the route asks for both). A site
- * receipt counts SUBMIT_HOLD_MS after it was received, never for a handle in `capped` (overCap of the desk's events). */
+ * receipt counts SUBMIT_HOLD_MS after it was received, never for a handle in `capped` (overCap of the desk's events),
+ * never the asker's own; an accepted receipt waiting for the mirror counts whatever its age, handle or author,
+ * with its check passed. A skipped or held mirror row returns to the ordinary queue rules. */
 export function takenView(ids: string[], me: string, taken: ReadonlyMap<string, Taken>, onMain: ReadonlySet<string>, repo: string,
   queued: Queued = new Map(), now = Date.now(), capped: ReadonlySet<string> = new Set()) {
   const out: Record<string, TakenAnswer> = {};
@@ -205,7 +208,15 @@ export function takenView(ids: string[], me: string, taken: ReadonlyMap<string, 
       const m = me.toLowerCase();
       for (const q of twin ? [id, twin] : [id]) {
         const e = queued.get(`proofs/${q}.lean`);
-        if (!e || e.handle.toLowerCase() === m || capped.has(handleKey(e.handle))) continue;
+        if (!e) continue;
+        if (e.accepted) {   // checked and holding its place until the mirror lands or requeues it
+          out[id] = {
+            taken: true, why: "site", seq: e.seq, by: e.handle, since: e.receivedAt, passed: true, accepted: true, ...(q !== id ? { twin: q } : {}),
+            hint: `${q !== id ? `proofs/${q}.lean${also}` : "This"} is checked, waiting to land (receipt ${e.seq}, ${e.receivedAt}); its place is held until the mirror lands or requeues it: take another problem.`,
+          };
+          break;
+        }
+        if (e.handle.toLowerCase() === m || capped.has(handleKey(e.handle))) continue;
         const at = Date.parse(e.receivedAt);
         if (!(at >= now - SUBMIT_HOLD_MS)) continue;
         out[id] = {

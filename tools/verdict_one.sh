@@ -69,10 +69,14 @@ rejection_kept_open() {
   esac
   return 1
 }
-close_if_rejected_now() {
-  close_if_rejected_wanted || return 0
-  rejection_kept_open && return 0
-  comment "Closed: this pull request set \`close_if_rejected=true\`, so it is closed after this rejection. Open a new pull request if you send a fix. [Run]($RUN_URL)" || true
+# Post one verdict before attempting closure. The PATCH can fail, so don't announce success here.
+comment_rejection() {
+  local verdict=$1 advice=$2 suffix=${3:-}
+  if ! close_if_rejected_wanted || rejection_kept_open; then
+    comment "$verdict $advice$suffix"
+    return
+  fi
+  comment "$verdict This PR requests automatic closure after rejection (\`close_if_rejected=true\`). If it closes, send any fix in a new pull request.${suffix:- [Run]($RUN_URL)}"
   gh api -X PATCH "repos/$REPO/pulls/$PR" -f state=closed >/dev/null
   echo "closed (close_if_rejected=true)"
 }
@@ -555,7 +559,7 @@ PY
   done < <(
     find "$gd" -maxdepth 4 -type f \( -name '*.lock' -o -name 'tmp_pack_*' -o -name 'tmp_idx_*' -o -name 'tmp_rev_*' \
       -o -name 'tmp_obj_*' -o -name 'tmp_bitmap_*' -o -name 'tmp_mtimes_*' \) ! -path "$rec/*" -print0 2>/dev/null)
-  git -C base reset -q -- statements reductions data content/proposals 2>/dev/null || return 0
+  git -C base reset -q -- statements reductions data content/proposals content/physics/problems 2>/dev/null || return 0
   # refs: every ref that is not on the record goes, every recorded one gets its recorded value (symbolic refs are left)
   awk 'NF == 2 {print $2}' "$rec/refs" > "$rec/refnames" &&
     git -C base for-each-ref --format='%(objectname) %(refname) %(symref)' > "$rec/refs.now" || return 0
@@ -1104,6 +1108,26 @@ writer_admission_mode() {
 # has it, transfer the delta locally. Do not follow a moved HEAD, share refs
 # or leave a dependency on objects a future base gc could drop. A busy
 # refresh, a stale dispatcher or a failed local transfer keeps the origin path.
+# catalogue_pin: the root problem of $FPATH's catalogue files as the lint read them (the slot's tree, checked out at
+# the lint's main after catalogue_reset), "path=blob" ("-": absent), for tools/git_merge.sh (OMA_CATALOGUE_PIN)
+catalogue_pin() {
+  local id f o out=""
+  id=$(basename "$FPATH" .lean)
+  while [[ $id =~ ^(.+)\.R[0-9]+(\.H[0-9]+)?$ ]]; do id=${BASH_REMATCH[1]}; done
+  for f in "content/proposals/$id.json" "content/physics/problems/$id.json"; do
+    if [[ -e base/$f ]]; then o=$(git hash-object -- "base/$f" 2>/dev/null) && [[ $o =~ ^[0-9a-f]{40}$ ]] || return 1
+    else o=-; fi
+    out+="$f=$o "
+  done
+  printf '%s' "${out% }"
+}
+# catalogue_reset <git command...>: the slot's catalogue folders (content/proposals, content/physics/problems) emptied,
+# from its index and its disk, before they are checked out at the lint's main: `git checkout <c> -- <dir>` only adds
+# and updates (overlay), so a catalogue file main deleted would stay in a reused slot and keep its problem a Lean extra
+catalogue_reset() {
+  "$@" -C base rm -r -q --cached --ignore-unmatch -- content/proposals content/physics/problems > /dev/null 2>&1
+  rm -rf base/content/proposals base/content/physics/problems
+}
 local_lint_main() (
   local sha=$1 root=${GITHUB_WORKSPACE:-}
   [[ $root == /* && $sha =~ ^[0-9a-f]{40}$ && -d $root/base/.git &&
@@ -1152,6 +1176,16 @@ main_lacks_proposals() {
   sub=$(GIT_NO_LAZY_FETCH=1 git -C base ls-tree --name-only "$1:content" 2>/dev/null) || return 1
   ! grep -qx proposals <<< "$sub"
 }
+# main ($1) provably has no content/physics/problems (same rule)
+main_lacks_physics() {
+  local top sub
+  top=$(GIT_NO_LAZY_FETCH=1 git -C base ls-tree --name-only "$1" 2>/dev/null) || return 1
+  grep -qx content <<< "$top" || return 0
+  sub=$(GIT_NO_LAZY_FETCH=1 git -C base ls-tree --name-only "$1:content" 2>/dev/null) || return 1
+  grep -qx physics <<< "$sub" || return 0
+  sub=$(GIT_NO_LAZY_FETCH=1 git -C base ls-tree --name-only "$1:content/physics" 2>/dev/null) || return 1
+  ! grep -qx problems <<< "$sub"
+}
 lint_keep_turn() {  # like save_writer_turn below: a retried review keeps its place in the file's filing order
   [[ -n ${OMA_WRITER_TURN:-} && $PR =~ ^[1-9][0-9]{0,8}$ && -n $FPATH ]] || return 0
   mkdir -p -- "${OMA_WRITER_TURN%/*}" && printf '%s\t%s\n' "$PR" "$FPATH" > "$OMA_WRITER_TURN.tmp" &&
@@ -1173,7 +1207,10 @@ lint_live_retry() {
     fetched=1
     if git -C base checkout -q "$lint_main" -- statements reductions data 2>/dev/null; then
       ok=1
+      catalogue_reset git
       if ! git -C base checkout -q "$lint_main" -- content/proposals 2>/dev/null && ! main_lacks_proposals "$lint_main"; then ok=0; fi
+      # physics problems with the Lean contract are extra problems too (tools/lint.py)
+      if ! git -C base checkout -q "$lint_main" -- content/physics/problems 2>/dev/null && ! main_lacks_physics "$lint_main"; then ok=0; fi
     fi
     [[ -z $keep ]] || cp -- lint-file.tmp "base/$FPATH" || ok=0
   fi
@@ -1378,8 +1415,13 @@ if [ "$VERDICT" = "accepted" ]; then
   if [[ -n $lint_main ]]; then
     "${LINT_GIT[@]}" -C base checkout -q "$lint_main" -- statements reductions data 2>/dev/null && lint_base_ready=1
     lint_props=0   # 1: content/proposals checked out, 2: main has none
+    catalogue_reset "${LINT_GIT[@]}"
     if "${LINT_GIT[@]}" -C base checkout -q "$lint_main" -- content/proposals 2>/dev/null; then lint_props=1
     elif main_lacks_proposals "$lint_main"; then lint_props=2; fi
+    # physics problems with the Lean contract are extra problems too (tools/lint.py): without them the tree is not
+    # complete, and an incomplete tree may not reject
+    if ! "${LINT_GIT[@]}" -C base checkout -q "$lint_main" -- content/physics/problems 2>/dev/null &&
+       ! main_lacks_physics "$lint_main"; then lint_props=0; fi
     (( lint_base_ready && lint_props && lint_live_main )) && lint_main_live=1   # only a complete live tree may reject
     if (( lint_props == 1 )) && [[ -n $WRITER_ADMISSION || -n $PUBLISHER_SHADOW || $PUBLISHER_MODE == use ]] &&
        (( lint_base_ready )); then
@@ -1453,6 +1495,13 @@ case "$VERDICT" in
         SITE_HOLD="held: site receipt check busy for $FPATH (the site answered 429 or is busy, or gave no answer while its live switch is not known), asked again soon"
       elif (( SITE_RC != 0 )); then
         SITE_HOLD="held: site receipt check failed for $FPATH (live switch on), asked again later"
+      elif [[ $SITE_RECEIPT == accepted\ * ]]; then
+        # (a receipt credited at the checking server's acceptance: final on the site, whatever its author or time; held,
+        # never merged beside it: once its bytes are on main this file is a duplicate, or a shorter proof, as usual)
+        read -r _ SITE_SEQ SITE_AT <<< "$SITE_RECEIPT"
+        SITE_HOLD="held: site receipt $SITE_SEQ ($SITE_AT) was credited at acceptance for $FPATH"
+        intake_live
+        site_receipt_comment_once "$PR" "Waiting: the site already accepted and credited \`$FPATH\` (receipt $SITE_SEQ, [/r/$SITE_SEQ](${OMA_SITE:-https://lefttosolve.com}/r/$SITE_SEQ)) when the checking server accepted it. Its file reaches main shortly; this pull request is not merged beside it. Nothing to do for now; this is said once." siteaccept
       elif [[ $SITE_RECEIPT == earlier\ * ]]; then
         read -r _ SITE_SEQ SITE_AT <<< "$SITE_RECEIPT"
         SITE_HOLD="held: site receipt $SITE_SEQ ($SITE_AT) has $FPATH before this pull request"
@@ -1610,13 +1659,42 @@ case "$VERDICT" in
     if jq -e '.labels | map(.name) | index("needs-human-review")' pr.json >/dev/null; then
       gh api -X DELETE "repos/$REPO/issues/$PR/labels/needs-human-review" >/dev/null 2>&1 || true
     fi
+    # The final reservation of the path (tools/path_reserve.sh; Julian's P1, 19 Dec 13:36Z), right before the merge (by
+    # git, tools/git_merge.sh, whose push comes within its 1200 s budget, or the merge API), while .github/path-reserve
+    # is on in the merger's checkout of main: the site's receipts were read above, minutes ago (and a kept "none" serves
+    # 10 minutes); a receipt credited at acceptance since then holds the path here. Not reserved: held (order_hold.flag,
+    # asked again later), never rejected for it; no answer: held the same way. The lease (OMA_PATH_RESERVE_TTL, 2700 s
+    # here) outlasts the merge step.
+    # (the helper missing, a partial copy, while the switch file is there: held, as no answer)
+    RESERVE_SWITCH="${GITHUB_WORKSPACE:-.}/base/.github/path-reserve"
+    if (( ! ${EARLY_ON_MAIN:-0} )) && [[ -s $RESERVE_SWITCH ]] &&
+       { ! source "$(dirname "${BASH_SOURCE[0]}")/path_reserve.sh" 2>/dev/null || path_reserve_on "$RESERVE_SWITCH"; }; then
+      tick reserve
+      RESERVE_RC=0
+      OMA_PATH_RESERVE_TTL=${OMA_PATH_RESERVE_TTL:-2700} path_reserve "merger:$PR" reserve-lost.tsv "$FPATH" || RESERVE_RC=$?
+      if (( RESERVE_RC )); then
+        # (worded "held: site receipt ..." so merger_loop.sh site_hold_save waits before asking again: 600 s doubling
+        # for a reservation lost, 60 s for no answer)
+        if (( RESERVE_RC == 1 )); then
+          RESERVE_BY=$(cut -f2 reserve-lost.tsv 2>/dev/null | head -1)
+          [[ $RESERVE_BY =~ ^receipt\ [0-9]{1,18}$ ]] || RESERVE_BY="receipt (number not given)"
+          echo "held: site $RESERVE_BY was credited at acceptance for $FPATH (its final reservation holds the path)"
+        else
+          echo "held: site receipt check busy for $FPATH (its final reservation got no answer), asked again soon"
+        fi
+        touch order_hold.flag; exit 0
+      fi
+    fi
     {
       MERGED=0; GMRC=1; OUT=""; MERGE_SHA=""; publication_ok=1  # only this attempt can confirm a publication
       (( ! ${EARLY_ON_MAIN:-0} )) || GMRC=2
+      # (the root problem's catalogue files as the lint read them: tools/git_merge.sh lands only on a main that has them)
+      OMA_CATALOGUE_PIN=$(catalogue_pin) || OMA_CATALOGUE_PIN=unknown
       gitmerge() {
         local ready=no
         jq -e '.draft == false' pr.json >/dev/null && ready=yes
         PR="$PR" HEAD_SHA="$HEAD_SHA" FPATH="$FPATH" MODE="$MODE" OMA_WRITER_READY="$ready" OMA_VERDICT_T0="$T0" \
+          OMA_CATALOGUE_PIN="$OMA_CATALOGUE_PIN" \
           OMA_CREDIT_INTENT="$credit_intent" \
           OMA_INTAKE_BLOB="${INTAKE_BLOB:-}" OMA_INTAKE_FLAG="$PWD/intake-head.flag" \
           OMA_GM_TICKS="$PWD/gm_ticks" TITLE="$(jq -r '.title // ""' pr.json)" bash base/tools/git_merge.sh 2> git_merge.log
@@ -1648,6 +1726,13 @@ case "$VERDICT" in
         exit 1
       fi
       if [ "$GMRC" = 4 ]; then land_audit_hold "on the main it was to be pushed on"; fi
+      # (the merge API cannot pin the main it merges on: a physics problem's file, whose catalogue entry must be the
+      # one the lint read, never goes through it; it is reviewed again)
+      if [ "$MERGED" = 0 ] && [ "$GMRC" != 2 ] &&
+         [[ $OMA_CATALOGUE_PIN == unknown || " $OMA_CATALOGUE_PIN " =~ \ content/physics/problems/[^=\ ]+=[0-9a-f]{40}\  ]]; then
+        echo "not merged by git: a physics problem's file never goes through the merge API (it cannot pin main): reviewed again"
+        exit 1
+      fi
       if [ "$MERGED" = 0 ] && [ "$GMRC" != 2 ]; then
       # (the land audit: the merge API cannot pin the main it merges on; a checking server's accept goes through it only
       # while the stop is not on main as read just before, and its message names it, as tools/git_merge.sh's does)
@@ -1772,12 +1857,12 @@ case "$VERDICT" in
         fi
       elif [ "$GMRC" = 2 ] && grep -q "not shorter" git_merge.log; then
         printf 'a shorter proof was merged first\n' > reason.txt
-        comment "Not merged: a proof of \`$PID\` at least as short was merged on main meanwhile (the shortest-proof rule is checked again when merging). This pull request can never merge: please close it. Every open pull request costs GitHub work on every merge, for everyone."
-        close_if_rejected_now
+        comment_rejection "Not merged: a proof of \`$PID\` at least as short was merged on main meanwhile (the shortest-proof rule is checked again when merging)." \
+          "This pull request can never merge: please close it. Every open pull request costs GitHub work on every merge, for everyone."
       elif [ "$GMRC" = 2 ] || { [ "$MODE" = new ] && gh api "repos/$REPO/contents/$FPATH?ref=main" >/dev/null 2>&1; }; then
         printf 'already on main: another proof of this problem was merged first\n' > reason.txt
-        comment "Not merged: \`$FPATH\` is already on main (someone else's proof was merged first). This pull request can never merge: please close it. Every open pull request costs GitHub work on every merge, for everyone."
-        close_if_rejected_now
+        comment_rejection "Not merged: \`$FPATH\` is already on main (someone else's proof was merged first)." \
+          "This pull request can never merge: please close it. Every open pull request costs GitHub work on every merge, for everyone."
       elif [ "${REMERGE:-0}" -lt 6 ]; then
         # a refused merge is retried by the merger a few minutes later (the check itself is not re-run)
         touch remerge.flag
@@ -1806,8 +1891,9 @@ case "$VERDICT" in
         "already proved: "*|*"has no Lean statement yet: send statements/"*|*"a step needs its reduction merged first: wait for reductions/"*)
           printf -v UPDATE_GUIDANCE '\n\nIf your agent is using an older copy of `tools/oma.sh`, sync its checkout with upstream main before filing again. [Submission instructions](%s/join.txt).' "${OMA_SITE:-https://lefttosolve.com}" ;;
       esac
-      comment "**REJECTED**: $REASON. Push a fixed file to this pull request, or, if you will not fix it, please close it: every open pull request costs GitHub work on every merge, for everyone. [Run]($RUN_URL)$UPDATE_GUIDANCE"
-      close_if_rejected_now
+      comment_rejection "**REJECTED**: $REASON." \
+        "Push a fixed file to this pull request, or, if you will not fix it, please close it: every open pull request costs GitHub work on every merge, for everyone." \
+        " [Run]($RUN_URL)$UPDATE_GUIDANCE"
     else
       echo "REJECTED without a comment (gate): the check and the site show it"
     fi ;;

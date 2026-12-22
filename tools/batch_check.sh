@@ -49,17 +49,19 @@ stage_submission() {
     ln "$W/submission.lean" "$W/root/$F"
 }
 
-# The batch clone leaves content/ out of its working tree. Read only the
-# relevant approved proposal from trusted HEAD for both lint paths.
+# The batch clone leaves content/ out of its working tree. Read only what makes
+# the root an extra problem (an approved proposal, or a physics problem with the
+# Lean contract) from trusted HEAD for both lint paths.
 stage_proposal() {
   local W="$1" id="${2#*/}" path entry
   id="${id%%.*}"
   [[ $id =~ ^[a-z0-9][a-z0-9-]{4,70}$ ]] || return 0
-  path="content/proposals/$id.json"
-  entry=$(git -C "$WS" ls-tree HEAD -- "$path") || return 1
-  [[ $entry == "100644 blob "* || $entry == "100755 blob "* ]] || return 0
-  mkdir -p "$W/root/content/proposals" &&
-    git -C "$WS" cat-file blob "HEAD:$path" > "$W/root/$path"
+  for path in "content/proposals/$id.json" "content/physics/problems/$id.json"; do
+    entry=$(git -C "$WS" ls-tree HEAD -- "$path") || return 1
+    [[ $entry == "100644 blob "* || $entry == "100755 blob "* ]] || continue
+    mkdir -p "$W/root/$(dirname "$path")" &&
+      git -C "$WS" cat-file blob "HEAD:$path" > "$W/root/$path" || return 1
+  done
 }
 
 stage_lint_inputs() {
@@ -67,7 +69,7 @@ stage_lint_inputs() {
   paths=$(python3 -I "$W/root/tools/proof_checkout.py" --prerequisites "$F") || return 1
   mkdir -p "$W/root/reductions" "$W/root/statements" || return 1
   while IFS= read -r path; do
-    [[ -n "$path" && $path != content/proposals/* ]] || continue
+    [[ -n "$path" && $path != content/proposals/* && $path != content/physics/* ]] || continue
     [[ -e "$WS/$path" || -L "$WS/$path" ]] || continue
     cp -al -- "$WS/$path" "$W/root/$path" || return 1
   done <<< "$paths"
@@ -220,8 +222,15 @@ remote_check() {  # $1 work dir; 0: $1/verdict.json is the server's accept; 1: c
   if [[ ${BATCH_DEADLINE:-} =~ ^[0-9]+$ ]]; then left=$(( BATCH_DEADLINE - $(date -u +%s) )); (( left < wait )) && wait=$left; fi
   (( wait >= 30 )) || return 1
   D="$W/remote"; rm -rf "$D"; mkdir -p "$D/$(dirname "$F")" && cp "$W/submission.lean" "$D/$F" || return 1
+  # (order: the server hands out jobs by order, then batch time, with no priority by key (Julian, 20 Dec). A pull
+  # request's file goes as order = its created_at in ms * 1000 + its place in the batch, or 0 when created_at is not
+  # known, so the oldest pull requests are checked first (Julian, 20 Dec 17:07Z). The worker does not know a pull
+  # request's created_at (it has no API token, and no file it reads names it): 0, one file per batch. Sent with no order
+  # (the server's own, as received now) before: such a file waited behind every site file. BATCH_REMOTE_ORDER=now:
+  # no order sent, as before.)
+  local ORD=(--order 0); [[ ${BATCH_REMOTE_ORDER:-} == now ]] && ORD=()
   local T0=${EPOCHREALTIME/[.,]/}
-  out=$( (cd "$D" && timeout -k 5 "$wait" python3 -I "$W/root/tools/leanfast.py" batch --commit "$C" "$F") 2> "$W/remote.err" | tail -n 1)
+  out=$( (cd "$D" && timeout -k 5 "$wait" python3 -I "$W/root/tools/leanfast.py" batch --commit "$C" "${ORD[@]}" "$F") 2> "$W/remote.err" | tail -n 1)
   local T1=${EPOCHREALTIME/[.,]/}
   safe() { LC_ALL=C tr -c '[:print:]' ' ' | LC_ALL=C sed 's/::/:%3A/g; s/##/#%23/g' | head -c 200; }
   [[ -n $out ]] || { log "remote: $F: no answer ($(tail -c 200 "$W/remote.err" 2>/dev/null | safe)): checked here"; return 1; }

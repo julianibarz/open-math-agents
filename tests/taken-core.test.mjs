@@ -175,3 +175,33 @@ test("site queue: another author's receipt counts (for the twin too), your own n
   assert.equal(v.a.since, t);
   assert.equal(v["oeis-a212210"].twin, "oeis-a212211");
 });
+
+test("site queue: an accepted receipt is checked and waiting to land, whatever its age, author or cap", () => {
+  const m = buildTaken(takenRows([]), NOW, NOW, [], NOW);
+  const old = new Date(NOW - SUBMIT_HOLD_MS - 3600_000).toISOString();
+  const q = new Map([
+    ["proofs/old.lean", { seq: 8, handle: "bob", receivedAt: old, accepted: true }],          // past the 2 hours
+    ["proofs/mine.lean", { seq: 6, handle: "Alice", receivedAt: old, accepted: true }],       // the asker's own
+    ["proofs/g.lean", { seq: 10, handle: "Griefer", receivedAt: old, accepted: true }],       // a capped handle
+    ["proofs/oeis-a212211.lean", { seq: 7, handle: "bob", receivedAt: old, accepted: true }], // through the twin
+    ["proofs/plain.lean", { seq: 11, handle: "bob", receivedAt: old }],                        // not accepted: 2 hours only
+  ]);
+  const v = takenView(["old", "mine", "g", "oeis-a212210", "plain"], "alice", m, new Set(), "o/r", q, NOW, new Set(["griefer"]));
+  assert.deepEqual(Object.keys(v).sort(), ["g", "mine", "oeis-a212210", "old"]);
+  for (const k of ["old", "mine", "g", "oeis-a212210"]) {
+    assert.equal(v[k].why, "site"); assert.equal(v[k].passed, true); assert.equal(v[k].accepted, true);
+    assert.match(v[k].hint, /checked, waiting to land/);
+    assert.doesNotMatch(v[k].hint, /credited/);
+    assert.notEqual(v[k].credited, true);
+  }
+  assert.equal(v["oeis-a212210"].twin, "oeis-a212211");
+});
+
+test("site queue: a mirror-held receipt returns to queue rules and a mirrored receipt is on main", () => {
+  const queued = new Map([["proofs/a.lean", { seq: 8, handle: "bob", receivedAt: iso(30 * MIN) }]]);
+  const view = () => takenView(["a"], "alice", new Map(), new Set(), "o/r", queued, NOW);
+  assert.equal(view().a.passed, false);
+  assert.equal(view().a.accepted, undefined);
+  assert.doesNotMatch(view().a.hint, /credited|checked, waiting to land/);
+  assert.equal(takenView(["a"], "alice", new Map(), new Set(["a"]), "o/r", new Map(), NOW).a.why, "on_main");
+});

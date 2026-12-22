@@ -5,7 +5,7 @@
 # in ONE commit and one 'mirrored' report, with no blob of main's fetched (write-tree --missing-ok); a sha256 / git blob
 # / signature mismatch skipped; rows whose fields are empty or missing never shift the others (\x1f, END); the
 # Land-audit commit (snapshot_commit // env_commit // the row's envCommit, 40 hex, or the row skipped); a file already
-# on main reported with no commit, one with other bytes left pending and not retried in the job, said so when the bytes
+# on main reported with no commit, one with other bytes requeued without credit, said so when the bytes
 # came from a merged pull request; a push refused as main moved made again on the new main; the switches on main (a
 # publisher-lanes switch the clone does not have: fetched; unreadable: nothing pushed); the cursor past stuck rows; the
 # 2000 cap and the byte cap; a failed report (exit 5, read again from the first row); the merger's turn checked after
@@ -145,6 +145,21 @@ m=$(omain)
 [[ $(jq -c '.seqs' "$MOCK_SITE/mirrored.log") == "[1]" ]] || fail "mismatch: report: $(cat "$MOCK_SITE/mirrored.log")"
 for k in 2 3 4 5 6 7 8 9; do grep -q "receipt $k (.*MISMATCH" "$fx/err" || fail "mismatch: receipt $k not logged"; done
 grep -q 'receipt 7 (.*signature not verified under a pinned key' "$fx/err" || fail "mismatch: unsigned not refused as such"
+[[ $(jq -sc '[.[].seqs[]] | sort' "$MOCK_SITE/mirror_requeued.log") == '[2,3,4,5,6,7,8,9]' ]] || fail "mismatch: skipped rows not requeued"
+
+# A failed requeue report stops pushes and resets the cursor; skipped rows are retried next pass.
+setup; row 1 proofs/bad.lean "bad" '.verdict = "rejected"'; row 2 proofs/good.lean "good"; publish
+printf '\nsleep() { :; }\n' >> "$fx/repo/tools/batch_lib.sh"
+touch "$MOCK_SITE/mirror_requeue_fail"; run
+[[ $RC == 5 && $(omain) == "$main0" && $(cat "$fx/bc/mirror.cursor") == 0 ]] || fail "requeue failure: pushed, lost cursor or wrong exit ($RC)"
+[[ ! -s $MOCK_SITE/mirrored.log && ! -s $MOCK_SITE/mirror_requeued.log ]] || fail "requeue failure: reported an unconfirmed transition"
+rm -f "$MOCK_SITE/mirror_requeue_fail"; run
+[[ $RC == 0 && $(jq -c '.seqs' "$MOCK_SITE/mirror_requeued.log") == '[1]' && $(jq -c '.seqs' "$MOCK_SITE/mirrored.log") == '[2]' ]] || fail "requeue retry: skipped row stranded or healthy row lost"
+# A skip remembered by a prior pass still reports its row back to the queue.
+setup; row 1 proofs/skipped.lean "skipped"; publish; mkdir -p "$fx/bc"
+printf '1\t%s\tbasis_changed\n' "$(jq -r '.gitBlob' "$fx/rows")" > "$fx/bc/mirror.skip"
+run
+[[ $RC == 0 && $(omain) == "$main0" && $(jq -c '[.seqs, .reason]' "$MOCK_SITE/mirror_requeued.log") == '[[1],"basis_changed"]' ]] || fail "skip list: pending row not requeued"
 
 # --- 4. the rows' fields: empty or missing ones never shift the others; the Land-audit commit -------------------------
 setup
@@ -169,8 +184,8 @@ grep -qx "Land-audit: leanfast proofs/r9.lean $ENV0" <<< "$msg" || fail "fields:
 ! grep -qE '^Land-audit: leanfast \S+$' <<< "$msg" || fail "fields: a commitless Land-audit line"
 grep -q 'receipt 1 (proofs/r1.lean): no readable receipt record' "$fx/err" || fail "fields: record null not logged"
 for k in 2 3 8; do grep -q "receipt $k (.*no snapshot_commit / env_commit of 40 hex" "$fx/err" || fail "fields: receipt $k not skipped for its commit"; done
-grep -q "receipt 6 (proofs/r6.lean): MISMATCH, never mirrored, left pending: receipt path differs\$" "$fx/err" || fail "fields: receipt 6: $(grep 'receipt 6' "$fx/err")"
-grep -q "receipt 7 (proofs/r7.lean): MISMATCH, never mirrored, left pending: the row's sha256 differs\$" "$fx/err" || fail "fields: receipt 7: $(grep 'receipt 7' "$fx/err")"
+grep -q "receipt 6 (proofs/r6.lean): MISMATCH, never mirrored, requeued: receipt path differs\$" "$fx/err" || fail "fields: receipt 6: $(grep 'receipt 6' "$fx/err")"
+grep -q "receipt 7 (proofs/r7.lean): MISMATCH, never mirrored, requeued: the row's sha256 differs\$" "$fx/err" || fail "fields: receipt 7: $(grep 'receipt 7' "$fx/err")"
 grep -q 'a row with no usable seq or path\|a row that could not be parsed' "$fx/err" || fail "fields: the non-object row not skipped"
 
 # --- 4b. the basis: the catalogue, the prerequisite and the proof rules between the SIGNED env_commit and main --------
@@ -207,6 +222,7 @@ grep -q 'receipt 4 (proofs/Z.lean): basis_changed, .*statements/Z.lean' "$fx/err
 grep -q 'receipt 7 (proofs/F.lean): basis_unchecked, env_commit 444444444444 ancestry inconclusive' "$fx/err" || fail "basis: an env_commit outside the clone not held"
 grep -q 'receipt 8 (proofs/S.lean): basis_unchecked, env_commit 555555555555 ancestry inconclusive' "$fx/err" || fail "basis: receipt 8: $(grep 'receipt 8' "$fx/err")"
 [[ $(grep -c '^::warning title=Accept mirror held (basis changed)::' "$fx/out") == 4 ]] || fail "basis: warnings: $(grep -c 'held (basis' "$fx/out")"
+[[ $(jq -sc '[.[].seqs[]] | sort' "$MOCK_SITE/mirror_requeued.log") == '[1,2,3,4,7,8]' ]] || fail "basis: changed and inconclusive rows not requeued"
 [[ $(cut -f3 "$fx/bc/mirror.skip" | grep -c '^basis_changed$') == 4 ]] || fail "basis: not noted in mirror.skip: $(cat "$fx/bc/mirror.skip")"
 # Every checker input change holds all file kinds; the large-proof allowlist applies only to proofs.
 for rule in tools/lint.py data/catalog.json data/extra.json data/extra2.json data/extra3.json.gz \
@@ -335,14 +351,14 @@ EOF
 chmod +x "$fx/bin/git"
 PATH="$fx/bin:$PATH" run; rm -rf "${fx:?}/bin"
 [[ $RC == 0 && -s $fx/lost && $(git --git-dir="$fx/origin.git" rev-parse 'main^') == "$(cat "$fx/lost")" ]] || fail "lost push: not recovered ($RC): $(tail -5 "$fx/err")"
-[[ $(jq -c '[.seqs, .mirror_sha, .already]' "$MOCK_SITE/mirrored.log") == "[[2],\"$(cat "$fx/lost")\",false]" ]] || fail "lost push: held row reported: $(cat "$MOCK_SITE/mirrored.log")"
+[[ $(jq -c '[.seqs, .mirror_sha, .already]' "$MOCK_SITE/mirrored.log") == "[[1,2],\"$(cat "$fx/lost")\",false]" ]] || fail "lost push: completed landing not finalized: $(cat "$MOCK_SITE/mirrored.log")"
 grep -q 'is on main (its answer was lost)' "$fx/err" || fail "lost push: recovery path not exercised"
 [[ ! -s $fx/lost-lazy ]] || fail "lost push: ancestry allowed lazy fetches"
-grep -q 'receipt 1 (proofs/X.lean): basis_changed, .*content/proposals/X.json' "$fx/err" || fail "lost push: X not held on fresh LIVE"
-[[ $(cut -f3 "$fx/bc/mirror.skip") == basis_changed ]] || fail "lost push: held row not skipped"
-grep -q '^::warning title=Accept mirror held' "$fx/out" || fail "lost push: no warning"
+[[ ! -s $MOCK_SITE/mirror_requeued.log && ! -s $fx/bc/mirror.skip ]] || fail "lost push: later edit requeued a completed landing"
+! grep -q '^::warning title=Accept mirror held' "$fx/out" || fail "lost push: completed landing held"
 
-# --- 5. already on main: reported, no commit; other bytes on main: a conflict, left pending, not retried in the job ---
+
+# --- 5. already on main: reported, no commit; other bytes on main: a conflict, requeued without credit ---------------
 setup
 row 7 proofs/old.lean "old proof"$'\n'; row 8 statements/a.lean "different"; publish
 run
@@ -364,11 +380,11 @@ grep -q '^::warning title=Accept mirror conflict::receipt 8 (statements/a.lean)'
 grep -q '^::warning title=Accept mirror conflict (merged pull request)::receipt 10 (proofs/pr.lean): main has other bytes at this path from a merged pull request #123 .*claude/shadow-accept-r2' "$fx/out" ||
   fail "conflict+others: the pull request's case not said: $(cat "$fx/out")"
 grep -q 'receipt 10 (proofs/pr.lean): mirror_conflict_pr_merged' "$fx/err" || fail "conflict+others: pr case not logged"
-grep -q '2 mirror_conflict(s) left pending' "$fx/err" || fail "conflict+others: no summary line"
+grep -q '2 mirror_conflict(s) requeued' "$fx/err" || fail "conflict+others: no summary line"
 [[ $(grep -c 'Accept mirror conflict' "$fx/out") == 2 ]] || fail "conflict+others: conflicts warned more than once: $(cat "$fx/out")"
 run   # (the same job: noted, not looked at again)
 [[ $RC == 0 && $(omain) == "$m" ]] || fail "conflict, again: ($RC) moved main"
-grep -q 'receipt 10 (proofs/pr.lean): mirror_conflict_pr_merged (noted earlier in this job): skipped' "$fx/err" || fail "conflict, again: retried: $(cat "$fx/err")"
+grep -q 'nothing pending' "$fx/err" || fail "conflict, again: requeued rows still pending: $(cat "$fx/err")"
 ! grep -q '::warning' "$fx/out" || fail "conflict, again: warned again"
 
 # --- 6. main moves between the fetch and the push (non-fast-forward): made again on the new main ---------------------
@@ -471,14 +487,23 @@ row 3 proofs/s3.lean "s3"; publish
 ACCEPT_MIRROR_MAX=2 ACCEPT_MIRROR_ROUNDS=4 run
 [[ $RC == 0 && $(landed_files "$main0" "$(omain)") == "proofs/s3.lean " ]] || fail "cursor, rounds: the later row starved ($RC)"
 
-# --- 9. a 'mirrored' report that fails: exit 5, the cursor back at 0; the next pass reports them as already on main --
+# --- 9. a failed final report retries the exact landing even after a later catalogue edit ----------------------------
 setup; row 1 proofs/p1.lean "p1"; row 2 proofs/p2.lean "p2"; publish; touch "$MOCK_SITE/mirrored_fail"
 ACCEPT_MIRROR_ROUNDS=5 run
 m=$(omain)
 [[ $RC == 5 && $(landed_files "$main0" "$m") == "proofs/p1.lean proofs/p2.lean " && $(cat "$fx/bc/mirror.cursor") == 0 ]] || fail "report failed: exit $RC, cursor $(cat "$fx/bc/mirror.cursor" 2>/dev/null)"
 grep -q "^::warning title=Accept mirror report::" "$fx/out" || fail "report failed: no warning"
+[[ -s $fx/bc/mirror.report-pending.json ]] || fail "report failed: exact landing not saved"
+git -C "$fx/seed" fetch -q "file://$fx/origin.git" main && git -C "$fx/seed" reset -q --hard FETCH_HEAD
+mkdir -p "$fx/seed/content/proposals"; echo '{}' > "$fx/seed/content/proposals/p1.json"
+git -C "$fx/seed" add -A && git -C "$fx/seed" commit -qm 'catalogue edited after landing' && git -C "$fx/seed" push -q "file://$fx/origin.git" main
+later=$(omain)
 rm -f "$MOCK_SITE/mirrored_fail"; run
-[[ $RC == 0 && $(omain) == "$m" && $(jq -c '[.seqs, .mirror_sha, .already]' "$MOCK_SITE/mirrored.log") == "[[1,2],\"$m\",true]" ]] || fail "report failed, next pass: ($RC) $(cat "$MOCK_SITE/mirrored.log" 2>/dev/null)"
+[[ $RC == 0 && $(omain) == "$later" && $(jq -c '[.seqs, .mirror_sha, .already]' "$MOCK_SITE/mirrored.log") == "[[1,2],\"$m\",false]" ]] || fail "report failed, next pass: ($RC) $(cat "$MOCK_SITE/mirrored.log" 2>/dev/null)"
+[[ ! -s $MOCK_SITE/mirror_requeued.log && ! -e $fx/bc/mirror.report-pending.json ]] || fail "report retry: later edit requeued landed rows or left retry file"
+run
+[[ $RC == 0 && $(wc -l < "$MOCK_SITE/mirrored.log") == 1 ]] || fail "report retry: final row reported again"
+
 
 # --- 10. the merger's turn: checked AFTER the site's check, and every wait for it bounded -----------------------------
 setup; row 1 proofs/p1.lean "p1"; publish
@@ -630,7 +655,7 @@ PATH="$fx/bin:$PATH" run
 [[ $RC == 0 && $(omain) == "$base" && ! -s "$fx/bc/mirror.skip" ]] || fail "window: missing old env skipped/mirrored"
 grep -q 'basis_unchecked' "$fx/err" || fail "window: not inconclusive"
 cmp -s "$fx/window-original.json" "$MOCK_SITE/mirror_pending.json" || fail "window: held row changed"
-rm -rf "$fx/bin"; run
+rm -rf "$fx/bin"; rm -f "$MOCK_SITE/mirror_requeued.done"; run
 [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/window.lean ' ]] || fail "window: unchanged row not recovered next pass: $(tail -5 "$fx/err")"
 
 # Missing/bad dates use the conservative fallback; they alone can never cause a negative ancestry skip.
@@ -679,6 +704,8 @@ EOF
   fi
   [[ ! -s $fx/failed-init || ! -d $(cat "$fx/failed-init") ]] || fail "recovery: failed init leaked directory"
   rm -rf "${fx:?}/bin"; cp "$here/tools/accept_mirror.sh" "$fx/repo/tools/accept_mirror.sh"
+  [[ $(jq -sc '[.[].seqs[]] | sort' "$MOCK_SITE/mirror_requeued.log") == '[1,2]' ]] || fail "recovery ($unavailable): held rows not requeued"
+  rm -f "$MOCK_SITE/mirror_requeued.done"   # simulate normal-lane recheck/readmission
   run
   [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/retry.lean ' ]] || fail "recovery ($unavailable), next pass: not mirrored ($RC): $(tail -5 "$fx/err")"
   [[ $(jq -sc '[.[].seqs[]] | sort' "$MOCK_SITE/mirrored.log") == '[1,2]' ]] || fail "recovery ($unavailable), next pass: not reported"
@@ -705,6 +732,7 @@ EOF
   rm -rf "${fx:?}/bin"
   [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/roundfail2.lean ' ]] || fail "round retry ($failed): later env poisoned ($RC): $(tail -5 "$fx/err")"
   [[ $(wc -l < "$fx/recovery-failed") == 2 && ! -s $fx/bc/mirror.skip ]] || fail "round retry ($failed): failure cached across rounds"
+  rm -f "$MOCK_SITE/mirror_requeued.done"   # simulate normal-lane recheck/readmission
   run
   [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/roundfail1.lean proofs/roundfail2.lean ' ]] || fail "round retry ($failed): first row not retried next pass"
 done

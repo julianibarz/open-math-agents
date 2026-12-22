@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Bulk mirror of the files the checking server (hz1) accepted with a signed receipt (credit at hz1 acceptance): the site
-# credits such a file at acceptance and keeps it in its queue as state 'accepted', mirror_state 'pending'; this job puts
+# Bulk mirror of files the checking server (hz1) accepted with a signed receipt: the site keeps each checked file
+# waiting in state 'accepted', mirror_state 'pending', without credit. This job puts
 # up to ACCEPT_MIRROR_MAX (2000) of them on main in ONE commit, instead of one push per claim, and tells the site which
-# receipts are on main ('mirrored'). Mirroring NEVER changes credit or points, and never rewrites the receipt chain: it
-# only copies bytes the site already decided on, and reports where they are.
+# receipts are on main ('mirrored'). That report latches final credit eligibility. The append-only receipt chain
+# stays unchanged; skipped or held rows return to the normal queue without credit ('mirror_requeue').
 #
 # OFF unless SITE_ACCEPT_MIRROR=1 (the repository variable; anything else: exit 0 before any call, to the site or GitHub).
 # On, it refuses to run (exit 1, before any call) without ACCEPT_MIRROR_KEYS, hz1's pinned production keys: every
@@ -17,7 +17,8 @@
 #           synonym of gitBlob.)
 #   mirrored {seqs (1-2000), mirror_sha, already?, lagSeconds?} -> {ok, updated}: those receipts' bytes are on main in
 #           mirror_sha (already: they were there before this job, at main's tip mirror_sha); the site sets mirror_state
-#           'done'. Idempotent; never credit. ACCEPT_MIRROR_MAX is capped at 2000: more would land and never be done.
+#           'done' and makes credit owed, once. ACCEPT_MIRROR_MAX is capped at 2000: more would land and never be done.
+#   mirror_requeue {seqs (1-2000), reason} -> {ok, updated}: pending held/skipped rows return to the queue without credit.
 # (docs/accept-mirror.md)
 #
 # Per round: the pending rows read after a cursor (pages of ACCEPT_MIRROR_PAGE, 200, up to ACCEPT_MIRROR_MAX rows and
@@ -27,8 +28,8 @@
 # against its receipt (the record's seq, path, verdict "accepted", sha256 and git_blob, and the row's own sha256 and
 # gitBlob, all against the bytes served; its Ed25519 signature over the record's exact bytes; the record's
 # snapshot_commit // env_commit // the row's envCommit, 40 hex, for the Land-audit line): any mismatch is logged and the file is never mirrored
-# (left pending). Then main fetched; a path main already has with the same blob: reported mirrored (already) with no
-# commit; a path main has with another blob: a conflict, logged, left pending and not looked at again in this job
+# (requeued). Then main fetched; a path main already has with the same blob: reported mirrored (already) with no
+# commit; a path main has with another blob: a conflict, logged, requeued and not looked at again in this job
 # ($BC/mirror.skip); when main's bytes there came from a merged pull request, said so (the site's path barrier should
 # have refused that accept: claude/shadow-accept-r2, live P1-2); two pending receipts of one path with different bytes:
 # the lower one only. The rest: ONE commit on main as fetched, built without a checkout and without reading any blob of
@@ -63,8 +64,8 @@
 # once, nothing pushed; checked again right before every push.
 # Mirror lag: accepted_at (the row's acceptedAt) -> on main, logged per report (min, median, max) and sent with it.
 # Exit: 0 done (or off, or nothing pending, or stopped by the kill switch); 1 an error (or no pinned keys); 3 stopped by
-# a switch on main (publisher lanes on or unreadable, land audit stop); 5 a 'mirrored' report failed (the files are on
-# main; the cursor is back at 0, so the next pass finds them there and reports them as already on main).
+# a switch on main (publisher lanes on or unreadable, land audit stop); 5 a site report failed (retried next pass).
+# A failed final report is persisted with its exact landed commit, so later edits cannot strand that landing.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 log() { echo "$(date -u +%H:%M:%S) accept-mirror: $*" >&2; }
@@ -258,6 +259,28 @@ save_cursor() { printf '%s\n' "$CURSOR" > "$BC/mirror.cursor.$$" && mv -f "$BC/m
 touch "$BC/mirror.skip"
 skip_reason() { awk -F'\t' -v s="$1" -v b="$2" '$1 == s && $2 == b { print $3; exit }' "$BC/mirror.skip"; }   # seq, blob
 skip_note() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$BC/mirror.skip"; }
+# Collect by reason so a whole page of held rows costs a bounded number of site calls.
+declare -a REQUEUE_SEQ=() REQUEUE_REASON=()
+requeue_note() { [[ $1 =~ ^[1-9][0-9]{0,11}$ ]] || return 0; REQUEUE_SEQ+=("$1"); REQUEUE_REASON+=("$2"); }
+report_requeued() {
+  local i reason seqs rc
+  (( ${#REQUEUE_SEQ[@]} )) || return 0
+  for (( i = 0; i < ${#REQUEUE_SEQ[@]}; i++ )); do printf '%s\t%s\n' "${REQUEUE_SEQ[$i]}" "${REQUEUE_REASON[$i]}"; done > "$BC/mirror.requeue"
+  while IFS= read -r reason; do
+    seqs=$(awk -F'\t' -v r="$reason" '$2 == r { print $1 }' "$BC/mirror.requeue" | jq -sc 'unique')
+    rc=0
+    queue_api "$(jq -nc --argjson s "$seqs" --arg r "$reason" '{action: "mirror_requeue", seqs: $s, reason: $r}')" >/dev/null || rc=$?
+    if (( rc )); then
+      REPORT_FAILED=1; CURSOR=0; save_cursor
+      (( rc != 4 )) || KILL_STOP=1
+      log "the site's mirror_requeue report failed: nothing more pushed; retry the pending rows next pass"
+      return "$rc"
+    fi
+    log "requeued $(jq length <<< "$seqs") receipts: $reason"
+  done < <(cut -f2 "$BC/mirror.requeue" | sort -u)
+  REQUEUE_SEQ=(); REQUEUE_REASON=()
+}
+
 
 # One round's rows: the pending rows after the cursor, up to MAX rows and BYTES of content (a first row alone over
 # BYTES: taken alone). NEXT, the cursor after a clean round (round() saves it then, never before: rows a round left
@@ -315,7 +338,7 @@ round() {
   local rc
   # (nothing of the previous round's is used again: a lost push of the previous round is found on main as "already")
   SEQ=(); PATHS=(); BLOB=(); SHA=(); ENV=(); SENV=(); ACC=(); ADD=(); ALREADY=(); CONFLICT=(); HELD=(); C=""; PUSHED=""; MORE=0; GOT=0; DEFERRED=0
-  BASIS_CHECK=(); BASIS_BUDGET_LIVE=""; BASIS_ATTEMPT=""
+  BASIS_CHECK=(); BASIS_BUDGET_LIVE=""; BASIS_ATTEMPT=""; REQUEUE_SEQ=(); REQUEUE_REASON=()
   # (the switches on main first: while one is on, nothing of the queue is read, checked or planned (a 5-minute pass was
   # its page reads, signature checks, plan and lookups for no push); exit 3 at once, the cursor kept. A fetch that fails
   # here: the rows read as before, and mirror()'s fetches (their tries) and its switch check decide before any push)
@@ -346,13 +369,13 @@ round_rows() {
     ) catch "-"' "$BC/mirror.rows" > "$BC/mirror.fields" || { log "the rows could not be read: nothing mirrored"; return 1; }
   # (mirror.rows and mirror.fields line by line together: one row each, jq -c output holds no newline)
   while IFS=$'\x1f' read -r rseq rpath ctype rcs rcp rcv rcsha rcblob renv rsenv rsha rblob racc rend <&3 && IFS= read -r row <&4; do
-    [[ $rend == END ]] || { log "a row that could not be parsed: skipped"; skipped=$(( skipped + 1 )); continue; }
-    [[ $rseq =~ ^[1-9][0-9]{0,11}$ && $rpath =~ $SUB_RE ]] || { log "a row with no usable seq or path: skipped"; skipped=$(( skipped + 1 )); continue; }
-    [[ $rcs != - ]] || { log "receipt $rseq ($rpath): no readable receipt record: skipped, left pending"; skipped=$(( skipped + 1 )); continue; }
-    jq -j '.content | strings' <<< "$row" > "$cf" || { log "receipt $rseq: its bytes could not be read: skipped"; skipped=$(( skipped + 1 )); continue; }
+    [[ $rend == END ]] || { requeue_note "$(jq -r 'try (.seq | numbers | select(. == floor)) catch empty' <<< "$row")" "malformed"; log "a row that could not be parsed: skipped"; skipped=$(( skipped + 1 )); continue; }
+    [[ $rseq =~ ^[1-9][0-9]{0,11}$ && $rpath =~ $SUB_RE ]] || { requeue_note "$rseq" "malformed"; log "a row with no usable seq or path: skipped"; skipped=$(( skipped + 1 )); continue; }
+    [[ $rcs != - ]] || { log "receipt $rseq ($rpath): no readable receipt record: skipped, requeued"; requeue_note "$rseq" "receipt_unreadable"; skipped=$(( skipped + 1 )); continue; }
+    jq -j '.content | strings' <<< "$row" > "$cf" || { log "receipt $rseq: its bytes could not be read: skipped"; requeue_note "$rseq" "content_unreadable"; skipped=$(( skipped + 1 )); continue; }
     b=$("${G[@]}" hash-object -w -- "$cf") || b=""; s=$(sha256sum < "$cf" | cut -c1-64)
     r=$(skip_reason "$rseq" "$b")
-    if [[ -n $r ]]; then log "receipt $rseq ($rpath): $r (noted earlier in this job): skipped, left pending"; skipped=$(( skipped + 1 )); continue; fi
+    if [[ -n $r ]]; then log "receipt $rseq ($rpath): $r (noted earlier in this job): skipped, requeued"; requeue_note "$rseq" "$r"; skipped=$(( skipped + 1 )); continue; fi
     why=""
     [[ $ctype == string ]] || why+="no content; "
     [[ $rcs == "$rseq" ]] || why+="receipt seq $rcs; "
@@ -366,15 +389,16 @@ round_rows() {
     # empty one would write a commitless line that the land audit cannot place)
     [[ $renv =~ ^[0-9a-f]{40}$ ]] || why+="no snapshot_commit / env_commit of 40 hex in the receipt (nor the row's envCommit); "
     if [[ -z $why ]] && ! sig_ok "$(jq -c '.receipt' <<< "$row")"; then why+="signature not verified under a pinned key; "; fi
-    if [[ -n $why ]]; then log "receipt $rseq ($rpath): MISMATCH, never mirrored, left pending: ${why%; }"; skipped=$(( skipped + 1 )); continue; fi
+    if [[ -n $why ]]; then log "receipt $rseq ($rpath): MISMATCH, never mirrored, requeued: ${why%; }"; requeue_note "$rseq" "receipt_mismatch"; skipped=$(( skipped + 1 )); continue; fi
     if [[ -n ${BYPATH[$rpath]:-} ]]; then
       j=${BYPATH[$rpath]}
-      if [[ ${BLOB[$j]} != "$b" ]]; then log "receipt $rseq ($rpath): another pending receipt (${SEQ[$j]}) of this path has other bytes: left pending"; skipped=$(( skipped + 1 )); continue; fi
+      if [[ ${BLOB[$j]} != "$b" ]]; then log "receipt $rseq ($rpath): another pending receipt (${SEQ[$j]}) of this path has other bytes: requeued"; requeue_note "$rseq" "pending_conflict"; skipped=$(( skipped + 1 )); continue; fi
     else BYPATH[$rpath]=${#SEQ[@]}; fi
     SEQ+=("$rseq"); PATHS+=("$rpath"); BLOB+=("$b"); SHA+=("$s"); ENV+=("$renv"); SENV+=("$rsenv"); ACC+=("$racc")
   done 3< "$BC/mirror.fields" 4< "$BC/mirror.rows"
   rm -f "$cf"
   log "${#SEQ[@]} of $GOT pending files match their receipts ($skipped skipped)"
+  report_requeued || return $?
   (( ${#SEQ[@]} )) || return 0
   mirror
 }
@@ -676,10 +700,10 @@ basis_on_live() {
       HELD+=("$i")
       if (( retry )); then
         label="basis unchecked"
-        log "receipt ${SEQ[$i]} (${PATHS[$i]}): basis_unchecked, $why: never mirrored, left pending, retry on a later pass"
+        log "receipt ${SEQ[$i]} (${PATHS[$i]}): basis_unchecked, $why: never mirrored, returning to the queue"
       else
         label="basis changed"
-        log "receipt ${SEQ[$i]} (${PATHS[$i]}): basis_changed, $why: never mirrored, left pending, not retried in this job"
+        log "receipt ${SEQ[$i]} (${PATHS[$i]}): basis_changed, $why: never mirrored, returning to the queue, not retried in this job"
         skip_note "${SEQ[$i]}" "${BLOB[$i]}" "basis_changed"
       fi
       echo "::warning title=Accept mirror held ($label)::receipt ${SEQ[$i]} (${PATHS[$i]}): $why (main ${LIVE:0:12})"
@@ -691,7 +715,7 @@ basis_on_live() {
 message() {
   local i
   printf '[site] %d files (claim %s)\n\n' "${#ADD[@]}" "$MID"
-  printf 'Mirror of files the checking server accepted with a signed receipt (credited by the site at acceptance; this\ncommit changes no credit).\n\n'
+  printf 'Mirror of checked files waiting to land. The site finalizes credit when this landing is reported.\n\n'
   for i in "${ADD[@]}"; do printf 'Mirrored: %s %s %s\n' "${SEQ[$i]}" "${PATHS[$i]}" "${SHA[$i]}"; done
   for i in "${ADD[@]}"; do [[ ${ENV[$i]} =~ ^[0-9a-f]{40}$ ]] || return 1; printf 'Land-audit: leanfast %s %s\n' "${PATHS[$i]}" "${ENV[$i]}"; done
 }
@@ -745,15 +769,18 @@ report_mirrored() {  # $1 commit, $2 already (true/false), then indexes
   if [[ $lag != '{}' ]]; then
     log "mirror lag (accepted_at -> on main), $(jq -r '"\(.n) files: min \(.min)s, median \(.median)s, max \(.max)s"' <<< "$lag")$( [[ $al == true ]] && echo ' (already on main)')"
   else log "mirror lag: no accepted_at in the rows"; fi
-  queue_api "$(jq -nc --argjson s "$seqs" --arg c "$c" --argjson a "$al" --argjson l "$lag" '{action: "mirrored", seqs: $s, mirror_sha: $c, lagSeconds: $l} + (if $a then {already: true} else {} end)')" > /dev/null || rc=$?
+  jq -nc --argjson s "$seqs" --arg c "$c" --argjson a "$al" --argjson l "$lag" '{action: "mirrored", seqs: $s, mirror_sha: $c, lagSeconds: $l} + (if $a then {already: true} else {} end)' > "$BC/mirror.report-pending.json.tmp" &&
+    mv -f "$BC/mirror.report-pending.json.tmp" "$BC/mirror.report-pending.json" || { REPORT_FAILED=1; CURSOR=0; save_cursor; return 1; }
+  queue_api "$(cat "$BC/mirror.report-pending.json")" > /dev/null || rc=$?
   if (( rc == 0 )); then
+    rm -f "$BC/mirror.report-pending.json"
     log "reported mirrored: $# receipts in ${c:0:12}$( [[ $al == true ]] && echo ' (already on main)')"
   elif (( rc == 4 )); then
     log "the site refused the report of $# mirrored receipts (kill switch: $(killed)); their bytes are on main in ${c:0:12}: nothing more is pushed"; REPORT_FAILED=1; KILL_STOP=1
   else
     # (the cursor back to the first row: the next pass reads them again, finds them on main and reports them as already
     # there; no more rounds in this call, nothing more pushed while the site does not take reports)
-    log "the report of $# mirrored receipts (${c:0:12}) failed: the next pass finds them on main and reports them then"
+    log "the report of $# mirrored receipts (${c:0:12}) failed: the next pass retries this exact landing report"
     echo "::warning title=Accept mirror report::the 'mirrored' report of $# receipts (${c:0:12}) failed; they are on main and are reported on the next pass"
     REPORT_FAILED=1; CURSOR=0; save_cursor
   fi
@@ -772,8 +799,7 @@ mirror() {
     fetch_main || { try=$(( try + 1 )); (( try < TRIES )) || { log "main could not be fetched: left pending"; return 1; }; sleep $(( 5 * try )); continue; }
     # a push of this round whose answer was lost, on main after all
     if [[ -n ${PUSHED:-} ]] && GIT_NO_LAZY_FETCH=1 "${G[@]}" merge-base --is-ancestor "$PUSHED" "$LIVE" 2>/dev/null; then
-      HELD=(); basis_on_live || die "cannot check the recovered push's basis"
-      drop_done   # (exclude rows held on the freshly fetched LIVE before reporting the recovered push)
+      # Its parent was checked before the push. Later LIVE edits cannot undo that completed landing.
       log "the push of ${PUSHED:0:12} is on main (its answer was lost)"; landed "$PUSHED"; return 0
     fi
     # the switches on main as just fetched, before the plan, the conflicts' lookups and the reports (a lost push of
@@ -783,25 +809,32 @@ mirror() {
     # merger's turn, the push gap) fetch again and reuse it while main has not moved; drop_done has taken out what was
     # reported or noted, so C and ADD still hold for LIVE)
     if [[ $planned != "$LIVE" ]]; then plan_on_live || die "cannot build the mirror commit"; planned=$LIVE; fi
-    # (a mirror_conflict: the site credited an accept for a path main has with other bytes. Left pending, the others
+    # (a mirror_conflict: an accepted path now has other bytes on main. Requeue it; the others
     # go on: one conflict never stops the fast path; not looked at again in this job (mirror.skip). Loud: a warning
     # annotation in the job's summary, with where main's bytes came from)
     if (( ${#CONFLICT[@]} )); then
       for i in "${CONFLICT[@]}"; do
         conflict_origin "${PATHS[$i]}"; kind=${ORIGIN_R%%$'\t'*}; r=${ORIGIN_R#*$'\t'}
         if [[ $kind == pr ]]; then
-          log "receipt ${SEQ[$i]} (${PATHS[$i]}): mirror_conflict_pr_merged, $r: left pending, not retried in this job"
+          log "receipt ${SEQ[$i]} (${PATHS[$i]}): mirror_conflict_pr_merged, $r: requeued, not retried in this job"
           echo "::warning title=Accept mirror conflict (merged pull request)::receipt ${SEQ[$i]} (${PATHS[$i]}): $r"
           skip_note "${SEQ[$i]}" "${BLOB[$i]}" "mirror_conflict_pr_merged"
+          requeue_note "${SEQ[$i]}" "mirror_conflict_pr_merged"
         else
-          log "receipt ${SEQ[$i]} (${PATHS[$i]}): mirror_conflict, $r: left pending, not retried in this job"
-          echo "::warning title=Accept mirror conflict::receipt ${SEQ[$i]} (${PATHS[$i]}): $r (main ${LIVE:0:12}); left pending, the other files go on"
+          log "receipt ${SEQ[$i]} (${PATHS[$i]}): mirror_conflict, $r: requeued, not retried in this job"
+          echo "::warning title=Accept mirror conflict::receipt ${SEQ[$i]} (${PATHS[$i]}): $r (main ${LIVE:0:12}); requeued, the other files go on"
           skip_note "${SEQ[$i]}" "${BLOB[$i]}" "mirror_conflict"
+          requeue_note "${SEQ[$i]}" "mirror_conflict"
         fi
       done
-      log "${#CONFLICT[@]} mirror_conflict(s) left pending; ${#ADD[@]} files to add, ${#ALREADY[@]} already on main"
+      log "${#CONFLICT[@]} mirror_conflict(s) requeued; ${#ADD[@]} files to add, ${#ALREADY[@]} already on main"
     fi
-    (( ${#HELD[@]} == 0 )) || log "${#HELD[@]} file(s) held (basis changed or unreadable), left pending; ${#ADD[@]} files to add"
+    for i in "${HELD[@]}"; do
+      r=$(skip_reason "${SEQ[$i]}" "${BLOB[$i]}")
+      requeue_note "${SEQ[$i]}" "${r:-basis_unchecked}"
+    done
+    report_requeued || return $?
+    (( ${#HELD[@]} == 0 )) || log "${#HELD[@]} file(s) held (basis changed or unreadable), requeued; ${#ADD[@]} files to add"
     # (reported once; the conflicts and the held noted once: drop_done takes them out before the next attempt)
     if (( ${#ALREADY[@]} )); then report_mirrored "$LIVE" true "${ALREADY[@]}"; fi
     drop_done
@@ -868,13 +901,23 @@ landed() {  # $1 the mirror commit, on main
 }
 
 REPORT_FAILED=0; PUSHED=""; KILL_STOP=0; C=""
+if [[ -s $BC/mirror.report-pending.json ]]; then
+  rc=0; queue_api "$(cat "$BC/mirror.report-pending.json")" >/dev/null || rc=$?
+  if (( rc )); then
+    CURSOR=0; save_cursor
+    (( rc != 4 )) || { log "the site refuses the pending landing report: stopped"; exit 0; }
+    log "the pending landing report still failed: no rows read or pushed"; exit 5
+  fi
+  rm -f "$BC/mirror.report-pending.json"
+  log "reported the previous pass's exact landing; later main edits do not change its finality"
+fi
 log "rounds of at most $MAX rows and $(( BYTES / 1048576 )) MB, from the cursor $CURSOR"
 for (( r = 1; r <= ROUNDS; r++ )); do
   time_left 60 || { log "the run's deadline"; break; }
   rc=0; round || rc=$?
   if (( rc == 4 || KILL_STOP )); then log "stopped by the site's kill switch ($(killed)): exit 0, nothing more pushed"; exit 0; fi
+  if (( REPORT_FAILED )); then log "a mirror report failed: no more rounds now (exit 5; the next pass reports them)"; exit 5; fi
   (( rc == 0 )) || exit "$rc"
-  if (( REPORT_FAILED )); then log "a 'mirrored' report failed: no more rounds now (exit 5; the next pass reports them)"; exit 5; fi
   (( MORE )) || break
 done
 exit 0
