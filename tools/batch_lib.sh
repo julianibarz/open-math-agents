@@ -1426,6 +1426,39 @@ main_tips() {
   done
   return 0
 }
+# One fetch per push attempt; a prepared landing can wait without downloading main again. Callers start with
+# main_refresh_ready=0 and clear it BEFORE every push (including a refused or unanswered one). A failed/empty tip
+# read never counts as unchanged: fall back to the ordinary fetch. No objects are read lazily for this comparison.
+# LANE_MAIN_REFRESH_ONCE=0 runs the original fetch at every call, with no ls-remote.
+main_tip_unchanged() {  # $1: tip-read timeout (already cut at the site's wave deadline)
+  local known remote
+  (( $1 > 0 )) || return 1
+  known=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" rev-parse -q --verify "${BATCH_MAIN_REF:-refs/batch/main}^{commit}" 2>/dev/null) || return 1
+  remote=$(timeout -k 2 "$1" git -C "$WS" ls-remote origin refs/heads/main) || return 1
+  [[ $remote == "$known"$'\trefs/heads/main' ]]
+}
+land_main_refresh() {  # $1: tip-read timeout; remaining arguments: the caller's original fetch
+  local seconds=$1; shift
+  if [[ ${LANE_MAIN_REFRESH_ONCE:-1} != 0 && ${main_refresh_ready:-0} == 1 ]]; then
+    merger_t0=$(date +%s)   # a look starts at ls-remote now, even when main has not moved
+    main_tip_unchanged "$seconds" && return 0
+  fi
+  main_refresh_ready=0
+  "$@" || return $?
+  main_refresh_ready=1
+}
+batch_main_fetch() {
+  main_tips; merger_t0=$(date +%s)
+  git -C "$WS" fetch -q --no-tags "${MAIN_TIPS[@]}" origin "+refs/heads/main:refs/batch/main"
+}
+# The cached base must still be the remote's exact tip, including after a rewind. Keep the old push arguments when
+# the switch is off. The ancestry check preserves fast-forward-only behavior despite the explicit lease.
+land_main_lease() {  # $1: main used by the plan; $2: the prepared commit/chain
+  MAIN_LEASE=()
+  [[ ${LANE_MAIN_REFRESH_ONCE:-1} != 0 ]] || return 0
+  GIT_NO_LAZY_FETCH=1 git -C "$WS" merge-base --is-ancestor "$1" "$2" || return 1
+  MAIN_LEASE=("--force-with-lease=refs/heads/main:$1")
+}
 land_yield_stamp() { (( ${land_yield_t0:-0} > 0 )) || land_yield_t0=$(date +%s); }
 
 # The ids flagged in the review files the merger reads (tools/flagged_hold.sh) at commit $1, one per line, in a file

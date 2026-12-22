@@ -639,6 +639,8 @@ jobs:
           BATCH_BLOCKERS_FIRST: ${{ vars.BATCH_BLOCKERS_FIRST || '1' }}   # (0: blockers first off, tools/batch_pr.sh)
           # a batch landing's wait for the merger's turn, at most (tools/batch_lib.sh land_yield_capped; variable, 0: the 90 waits' cap alone, as before)
           BATCH_LAND_YIELD_CAP: ${{ vars.BATCH_LAND_YIELD_CAP || '600' }}
+          # reuse main while waiting and at retip; 0: fetch at every old refresh point
+          LANE_MAIN_REFRESH_ONCE: ${{ vars.LANE_MAIN_REFRESH_ONCE || '1' }}
           # a site lane's next claim checked while its previous claim lands (tools/site_lane.sh: at most two at once, landing
           # in claim order); the variable SITE_LANE_OVERLAP=1 turns it on, 0 (default): one claim at a time, as before
           SITE_LANE_OVERLAP: ${{ vars.SITE_LANE_OVERLAP || '0' }}
@@ -1374,6 +1376,7 @@ jobs:
           LEANFAST_SECRET: ${{ secrets.LEANFAST_SECRET }}
           SITE_REMOTE_WAVES: ${{ vars.SITE_REMOTE_WAVES || '0' }}
           SITE_LAND_YIELD_CAP: ${{ vars.SITE_LAND_YIELD_CAP || '600' }}   # (a landing's wait for the merger's turn, at most; 0: no cap of its own)
+          LANE_MAIN_REFRESH_ONCE: ${{ vars.LANE_MAIN_REFRESH_ONCE || '1' }}
           # the decision store (tools/writer_admission.py offer-lane / wait / settle), read only while
           # .github/publisher-lanes is "use" on main: this job's [site] landing goes to the publisher; and by the credit
           # of a landing that carries the publisher's Published-by line (else that credit stays owed). Owner secret
