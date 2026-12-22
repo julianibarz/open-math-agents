@@ -13,6 +13,8 @@
 #                   Newly seen runs count only if their verdict can still reach the pull request (see REJ_FROM).
 #   verdicts.jsonl  the batch verdicts of the last 3 hours, which the shards publish again (so a merger that was away
 #                   finds them even though this run's artifacts replace the previous run's)
+#   tried.tsv, round-at  what earlier rounds took, and when the last one was made (.github/batch_round.py, which runs
+#                   next and adds this run's round.tsv; carried from the previous census)
 #   cursor          the last covered scan boundary
 #   rejection-gaps.tsv  unreadable intervals (status, start, end). When present, the positive history is stored
 #                   in rej-partial.tsv so workers that require a complete rej.tsv cannot use it.
@@ -24,37 +26,51 @@
 set -uo pipefail
 OUT="${OUT:?}"; MAX_SHARDS="${MAX_SHARDS:-16}"; mkdir -p "$OUT" "$OUT/tmp"
 T="$OUT/tmp"; : > "$T/done.tsv"; : > "$T/rej.tsv"; : > "$T/verdicts.jsonl"
+STRICT=${BATCH_CENSUS_STRICT:-0}   # opt-in round workflow only; legacy census callers retain their recovery path
+ARTIFACTS_OK=1
+rm -f "$T/checkpoint-ok" "$OUT/prev-ok" "$OUT/artifacts-ok" "$OUT/checkpoint-ok" "$OUT/rejections-ok"
 : > "$T/runs.tsv"; : > "$T/rejection-gaps.tsv"
 rm -f "$OUT/batch-defer.tsv" "$OUT/cursor" "$OUT/rej.tsv" "$OUT/rej-partial.tsv" "$OUT/rejection-gaps.tsv"
 declare -A TRUSTED=()
 trusted() {  # $1 run id: a run of batch-check.yml on main, not from a pull request
   if [ -z "${TRUSTED[$1]:-}" ]; then
-    local OK; OK=$(timeout 30 gh api "repos/$REPO/actions/runs/$1" --jq 'select(.path == ".github/workflows/batch-check.yml" and .head_branch == "main" and (.event == "schedule" or .event == "workflow_dispatch" or .event == "push") and .repository.full_name == .head_repository.full_name) | .id' 2>/dev/null || true)
+    local OK; OK=$(timeout 30 gh api "repos/$REPO/actions/runs/$1" --jq 'select(.path == ".github/workflows/batch-check.yml" and .head_branch == "main" and (.event == "schedule" or .event == "workflow_dispatch" or .event == "push") and .repository.full_name == .head_repository.full_name) | .id' 2>/dev/null) || return 2
     if [ "$OK" = "$1" ]; then TRUSTED[$1]=1; else TRUSTED[$1]=0; fi
   fi
   [ "${TRUSTED[$1]}" = 1 ]
 }
 # Artifact reads share one time budget (GitHub answered 502 to most calls on 30 Nov): a listing that keeps failing,
 # or one asked for after the budget, is skipped with a warning instead of failing the census, which would stop every
-# shard. A skipped shard artifact only means some heads it answered may be checked again.
+# shard in legacy mode. Strict rounds require every artifact read to complete before publication.
 ARTIFACT_DEADLINE=$(( $(date -u +%s) + ${CENSUS_ARTIFACT_BUDGET:-300} ))
-newest() {  # $1 artifact name, $2 directory: unpack its newest trusted copy there; fails when there is none
-  local A AID RID TRY
-  for TRY in 1 2 3; do
-    if (( $(date -u +%s) >= ARTIFACT_DEADLINE )); then
-      echo "census: warning: artifact budget spent, $1 not read" >&2; return 1
-    fi
-    A=$(timeout 30 gh api "repos/$REPO/actions/artifacts?name=$1&per_page=10" --jq '.artifacts[] | select(.expired | not) | [.id, .workflow_run.id] | @tsv') && break
-    if (( TRY == 3 )); then echo "census: warning: cannot list artifacts named $1, skipped" >&2; return 1; fi
-    sleep $(( ${CENSUS_RETRY_PAUSE:-10} * TRY ))
+newest() {  # $1 artifact name, $2 directory: 0 read, 1 failed, 2 no trusted artifact in a successful listing
+  local A AID RID EXPIRED TRY status page=1
+  while true; do
+    for TRY in 1 2 3; do
+      if (( $(date -u +%s) >= ARTIFACT_DEADLINE )); then
+        echo "census: warning: artifact budget spent, $1 not read" >&2; return 1
+      fi
+      A=$(timeout 30 gh api "repos/$REPO/actions/artifacts?name=$1&per_page=10&page=$page" --jq '.artifacts[] | [.id, .workflow_run.id, .expired] | @tsv') && break
+      if (( TRY == 3 )); then echo "census: warning: cannot list artifacts named $1, skipped" >&2; return 1; fi
+      sleep $(( ${CENSUS_RETRY_PAUSE:-10} * TRY ))
+    done
+    while IFS=$'\t' read -r AID RID EXPIRED; do
+      [[ $EXPIRED != true ]] || continue
+      if [[ ${EARLY_SEED:-0} == 1 && $RID == "${GITHUB_RUN_ID:-}" ]]; then continue; fi
+      [ -n "$AID" ] || continue
+      status=0; trusted "$RID" || status=$?
+      if (( status )); then
+        [[ $STRICT != 1 || $status != 2 ]] || return 1
+        continue
+      fi
+      rm -rf "$2"; mkdir -p "$2"
+      timeout 120 gh api "repos/$REPO/actions/artifacts/$AID/zip" > "$2/a.zip" && (cd "$2" && unzip -o -q a.zip) && { echo "$1: run $RID"; return 0; }
+      [[ $STRICT != 1 ]] || return 1   # never substitute an older artifact for an unreadable newest one
+    done <<< "$A"
+    # Only page further if no trusted copy was found: a full first page is not proof of absence.
+    [[ $STRICT == 1 && -n $A && $(printf '%s\n' "$A" | wc -l) -ge 10 ]] || return 2
+    page=$((page + 1))
   done
-  while IFS=$'\t' read -r AID RID; do
-    if [[ ${EARLY_SEED:-0} == 1 && $RID == "${GITHUB_RUN_ID:-}" ]]; then continue; fi
-    [ -n "$AID" ] && trusted "$RID" || continue
-    rm -rf "$2"; mkdir -p "$2"
-    timeout 120 gh api "repos/$REPO/actions/artifacts/$AID/zip" > "$2/a.zip" && (cd "$2" && unzip -o -q a.zip) && { echo "$1: run $RID"; return 0; }
-  done <<< "$A"
-  return 1
 }
 if [[ ${1:-} == --early-seed ]]; then
   EARLY_SEED=1
@@ -64,6 +80,25 @@ if [[ ${1:-} == --early-seed ]]; then
   exit $?
 fi
 CURSOR=0
+valid_history() {
+  python3 -I - "$1" <<'PY'
+import json, pathlib, re, sys
+root = pathlib.Path(sys.argv[1])
+try:
+    rows = (root / 'done.tsv').read_text().splitlines(keepends=True)
+    assert all(re.fullmatch(r'[1-9]\d*\t[0-9a-f]{40}\t\d+(?:\t[^\t\n]*)?\n', row) for row in rows)
+    for row in (root / 'verdicts.jsonl').read_text().splitlines(keepends=True):
+        d = json.loads(row)
+        assert row.endswith('\n') and isinstance(d, dict) and isinstance(d.get('pr'), int)
+        assert re.fullmatch(r'[0-9a-f]{40}', d.get('head', ''))
+    for name in ('rej.tsv', 'rej-partial.tsv'):
+        if (root / name).exists():
+            assert all(re.fullmatch(r'[1-9]\d*\t[0-9a-f]{40}\t[^\t\n]*(?:\tgreen)?\n', row)
+                       for row in (root / name).read_text().splitlines(keepends=True))
+except (OSError, ValueError, AssertionError, TypeError):
+    sys.exit(1)
+PY
+}
 declare -A PREVIOUS_GAP=()
 iso() { date -u -d "@$1" +%FT%TZ; }
 read_rejection_checkpoint() {
@@ -84,21 +119,39 @@ read_rejection_checkpoint() {
   CURSOR=$epoch
 }
 if newest bcensus "$T/prev"; then
-  cat "$T/prev/done.tsv" >> "$T/done.tsv" 2>/dev/null
-  cat "$T/prev/verdicts.jsonl" >> "$T/verdicts.jsonl" 2>/dev/null
+  prev_ok=1
+  valid_history "$T/prev" || prev_ok=0
+  cat "$T/prev/done.tsv" >> "$T/done.tsv" 2>/dev/null || prev_ok=0
+  cat "$T/prev/verdicts.jsonl" >> "$T/verdicts.jsonl" 2>/dev/null || prev_ok=0
+  for F in tried.tsv round-at; do [[ ! -f "$T/prev/$F" ]] || cp "$T/prev/$F" "$OUT/$F" || prev_ok=0; done
   if ! read_rejection_checkpoint; then
+    prev_ok=0
     echo "census: unusable rejection checkpoint; scanning from the start" >&2
     PREVIOUS_GAP=()
     : > "$T/rej.tsv"
   fi
+  # Both round files are mandatory after migration. A pre-round census has neither.
+  if [[ -e "$T/prev/prev-ok" || -e "$T/prev/tried.tsv" || -e "$T/prev/round-at" ]]; then
+    [[ -f "$T/prev/tried.tsv" && -s "$T/prev/round-at" ]] || prev_ok=0
+  else
+    : > "$OUT/tried.tsv"; echo 0 > "$OUT/round-at"
+  fi
+  [[ ! -e "$T/prev/rejection-gaps.tsv" && ! -e "$T/prev/rej-partial.tsv" ]] || prev_ok=0
+  if (( prev_ok )); then echo ok > "$OUT/prev-ok"; fi
 fi
 : > "$OUT/routes.tsv"
 for K in $(seq 0 $(( MAX_SHARDS - 1 ))); do
   if newest "bv-$K" "$T/s$K"; then
-    cat "$T/s$K/done.tsv" >> "$T/done.tsv" 2>/dev/null; cat "$T/s$K/verdicts.jsonl" >> "$T/verdicts.jsonl" 2>/dev/null
+    valid_history "$T/s$K" || ARTIFACTS_OK=0
+    cat "$T/s$K/done.tsv" >> "$T/done.tsv" 2>/dev/null || ARTIFACTS_OK=0
+    cat "$T/s$K/verdicts.jsonl" >> "$T/verdicts.jsonl" 2>/dev/null || ARTIFACTS_OK=0
     if [[ -s "$T/s$K/routes.tsv" ]]; then cat "$T/s$K/routes.tsv" >> "$OUT/routes.tsv"; fi
+  else
+    status=$?
+    (( status == 2 )) || ARTIFACTS_OK=0
   fi
 done
+if (( ARTIFACTS_OK )); then echo ok > "$OUT/artifacts-ok"; fi
 DISCOVERY_PID=""; DISCOVERY_T0=$EPOCHSECONDS   # (the clock itself: the wait below counts real seconds)
 if (( ${CENSUS_DISCOVERY_BUDGET:-0} > 0 )); then
   OLD_DISCOVERY="$T/prev/discovery.tsv"
@@ -260,9 +313,29 @@ read_git_checkpoint() {
   echo "census: read merger checkpoint $revision through git"
 }
 rm -f "$T/merger-done" "$T/merger-queue" "$T/merger-holds"
-read_api_checkpoint || read_git_checkpoint || true
+if read_api_checkpoint || read_git_checkpoint; then
+  # A stale or partial checkpoint cannot establish what is still waiting for the merger.
+  if recent_checkpoint && [[ -f "$T/merger-done" && -f "$T/merger-queue" ]]; then
+    if python3 -I - "$T" <<'PY'
+import pathlib, re, sys
+root = pathlib.Path(sys.argv[1])
+try:
+    for name in ('merger-done', 'merger-queue'):
+        for row in (root / name).read_text().splitlines(keepends=True):
+            assert row.endswith('\n') and '\0' not in row
+            if name == 'merger-done' and row.startswith(('pr.', 'fault.')):
+                assert re.fullmatch(r'(?:pr|fault)\.[1-9]\d*\.[0-9a-f]{40}\n', row)
+            if name == 'merger-queue':
+                fields = row.rstrip('\n').split('\t')
+                assert len(fields) >= 7 and re.fullmatch(r'[0-9a-f]{40}', fields[1])
+except (OSError, ValueError, AssertionError):
+    sys.exit(1)
+PY
+    then echo ok > "$T/checkpoint-ok"; fi
+  fi
+fi
 if [[ -f "$T/merger-done" ]]; then
-  LC_ALL=C sed -nE 's/^pr\.([0-9]+)\.([0-9a-f]{40})$/\1\t\2/p' "$T/merger-done" > "$OUT/reviewed.tsv"
+  LC_ALL=C sed -nE 's/^pr\.([0-9]+)\.([0-9a-f]{40})$/\1\t\2/p' "$T/merger-done" > "$OUT/reviewed.tsv" || exit 1
 else
   : > "$OUT/reviewed.tsv"
 fi
@@ -308,7 +381,7 @@ for marker in markers:
         key = m.groups()
         if f"pr.{key[0]}.{key[1]}" not in markers:
             when, mark = done.get(key, (0, ""))
-            done[key] = when, mark or "fault"
+            done[key] = when, "fault" if os.environ.get("BATCH_CENSUS_STRICT") == "1" else mark or "fault"
             rej.pop(key, None)
 checkpoint = os.path.isfile(os.path.join(t, "merger-queue"))
 if checkpoint:
@@ -486,6 +559,8 @@ with open(os.path.join(out, sys.argv[3]), "w") as f:
 open(os.path.join(out, "verdicts.jsonl"), "w", encoding="utf-8").writelines(lines)
 print("census: %d heads answered by the batch checker, %d rejected by check-proof, %d recent verdicts" % (len(done), len(rej), len(lines)))
 PY
+# Publish the checkpoint marker only after both the read and its derived tables completed.
+if [[ -f "$T/checkpoint-ok" ]]; then cp "$T/checkpoint-ok" "$OUT/checkpoint-ok" || exit 1; fi
 # A gap in the overlap does not erase previous progress, but it must survive
 # independently of that watermark until the missing interval can be read.
 # An incomplete first census saves no cursor: the next one starts from the beginning instead of replaying days.
@@ -494,6 +569,8 @@ if (( CURSOR > 0 )) || [[ ! -s "$T/rejection-gaps.tsv" ]]; then
 fi
 if [[ "$REJECTION_FILE" == rej-partial.tsv ]]; then
   mv "$T/rejection-gaps.tsv" "$OUT/rejection-gaps.tsv" || exit 1
+else
+  echo ok > "$OUT/rejections-ok"
 fi
 if [[ -n "$DISCOVERY_PID" ]]; then
   # The discovery gets until CENSUS_DISCOVERY_WAIT after its start to end by itself (its own deadline above), then is
@@ -521,3 +598,11 @@ if [[ -n "$DISCOVERY_PID" ]]; then
   echo "census: $(wc -l < "$OUT/head-routes.tsv") pull requests with no merge ref described from their heads"
 fi
 rm -rf "$T"
+if [[ $STRICT == 1 ]]; then
+  # Validate the derived tables too. The workflow must not upload bcensus on any failure here or in round creation.
+  python3 -IB - "$OUT" "$(dirname "$0")/../.github/batch_round.py" <<'PY' || exit 1
+import runpy, sys
+from pathlib import Path
+runpy.run_path(sys.argv[2])['complete_census'](Path(sys.argv[1]))
+PY
+fi
