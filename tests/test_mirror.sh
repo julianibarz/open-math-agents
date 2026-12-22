@@ -45,6 +45,12 @@ for a in "$@"; do
     fetch)
       if [[ $* == *'.bundle '* ]]; then
         echo "bundle-fetch $*" >> "$FX/calls"
+        if [[ ${CHECK_PRODUCER:-0} == 1 && $* == *'/seed.bundle '* ]]; then
+          for setting in 'core.packedGitLimit 256m' 'core.deltaBaseCacheLimit 64m' 'pack.threads 1'; do
+            read -r key value <<< "$setting"
+            [[ $("$REAL_GIT" config --get "$key") == "$value" ]] || { echo 'unbounded seed memory' >> "$FX/violations"; exit 99; }
+          done
+        fi
         continue
       fi
       echo "fetch $*" >> "$FX/calls"
@@ -67,6 +73,7 @@ for a in "$@"; do
       if [[ ${TIP_MISMATCH:-0} == 1 ]]; then printf '%040d\trefs/heads/main\n' 1; exit 0; fi ;;
     sparse-checkout) [[ ${FAIL_SPARSE:-0} != 1 ]] || exit 128 ;;
     clone)
+      echo "clone $*" >> "$FX/calls"
       if [[ $* == *'https://github.com/o/r'* ]]; then echo github-clone >> "$FX/calls"; fi ;;
   esac
 done
@@ -126,6 +133,7 @@ if upload:
         for b in [manifest['base'], *manifest['chain']]:
             bundle = p / 'store' / b['url']
             check(bundle.exists() and bundle.stat().st_size == b['size'], 'manifest preceded bundle')
+            check(hashlib.sha256(bundle.read_bytes()).hexdigest() == b['sha256'], 'manifest bundle checksum')
         previous = p / 'store/manifest.json'
         expected = 'If-Match: "' + hashlib.sha256(previous.read_bytes()).hexdigest() + '"' if previous.exists() else 'If-None-Match: *'
         check(expected in headers, 'manifest compare-and-swap missing')
@@ -134,6 +142,13 @@ if upload:
     else:
         check(name == 'base/' + hashlib.sha256(body).hexdigest() + '.bundle' or re.fullmatch(r'inc/[0-9a-f]{12}-[0-9a-f]{12}\.bundle', name), 'bundle key')
         check('Cache-Control: public, max-age=31536000, immutable' in headers, 'bundle cache headers')
+        if name.startswith('inc/'):
+            check('If-None-Match: *' in headers, 'incremental conditional create missing')
+            if (p / 'store' / name).exists():
+                if os.environ.get('ADVANCE_DURING_BASE') == '1':
+                    check(body != (p / 'store' / name).read_bytes(), 'concurrent fixture has identical packing')
+                record('conflict ' + name)
+                print(os.environ.get('OBJECT_CONFLICT_STATUS', '412'), end=''); sys.exit(22)
     record('upload ' + name)
     check(arg('--write-out') == '%{http_code}', 'PUT status unchecked')
     if os.environ.get('REDIRECT_UPLOAD') == '1': print('307', end=''); sys.exit(0)
@@ -252,12 +267,34 @@ grep -q -- "--negotiation-tip=$OLD" "$T/calls" || fail 'missing negotiation tip'
 blob=$(git -C "$T/seed" rev-parse main:proofs/excluded)
 GIT_NO_LAZY_FETCH=1 git -C "$WS" cat-file -e "$blob" 2>/dev/null && fail 'WS retained excluded blob'
 grep -qE 'oma-source=mirror result=ok bytes=[0-9]+ seconds=[0-9]+' "$T/log" || fail 'mirror accounting'
+grep -q "^clone .* $T/mnt/oma/oma-mirror\." "$T/calls" || fail 'mirror staged outside WS filesystem'
 # An incremental pass preserves the bare repo and the base, and appends a connected bundle.
 touch "$T/state/incremental.git/producer-marker"
 snapshot || fail "incremental producer: $(cat "$T/producer.log")"
 [[ -f $T/state/incremental.git/producer-marker && $(git -C "$T/state/incremental.git" rev-parse main) == "$TIP" ]] || fail 'bare repo replaced'
 oldsha=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["base"]["sha256"])' "$T/old-manifest")
 [[ -f $T/store/base/$oldsha.bundle ]] || fail 'old publication removed'
+# A retry finds an already uploaded, differently packed incremental. Never overwrite it,
+# even if corrupt or for a different tip; a valid orphan supplies its own hash and size.
+inc="inc/${OLD:0:12}-${TIP:0:12}.bundle"
+git -C "$T/seed" -c pack.compression=0 bundle create "$T/alternate.bundle" "$OLD..refs/heads/main"
+cmp -s "$T/alternate.bundle" "$T/store/$inc" && fail 'immutable fixture has identical packing'
+cp "$T/old-manifest" "$T/store/manifest.json"
+printf corrupt > "$T/store/$inc"
+snapshot && fail 'corrupt existing incremental accepted'
+[[ $(cat "$T/store/$inc") == corrupt ]] || fail 'corrupt published key overwritten'
+# A valid full bundle has the wrong main tip for this incremental key.
+cp "$T/store/base/$oldsha.bundle" "$T/store/$inc"
+snapshot && fail 'wrong-tip existing incremental accepted'
+cmp -s "$T/store/base/$oldsha.bundle" "$T/store/$inc" || fail 'wrong-tip published key overwritten'
+cp "$T/alternate.bundle" "$T/store/$inc"
+snapshot || fail "reuse path incremental: $(cat "$T/producer.log")"
+cmp -s "$T/alternate.bundle" "$T/store/$inc" || fail 'path incremental overwritten'
+python3 - "$T" <<'PYTEST' || fail 'path conflict metadata reuse'
+import hashlib,json,pathlib,sys
+p=pathlib.Path(sys.argv[1]); b=(p/'alternate.bundle').read_bytes(); link=json.loads((p/'store/manifest.json').read_text())['chain'][-1]
+assert link['sha256'] == hashlib.sha256(b).hexdigest() and link['size'] == len(b)
+PYTEST
 # Failed refresh republishes only the last good bytes with unchanged freshness and an increased failure count.
 cp "$T/store/manifest.json" "$T/current-manifest"
 FAIL_FETCH=1 snapshot && fail 'failed producer fetch accepted'
@@ -389,11 +426,16 @@ snapshot || fail 'producer recovery after fetch timeout'
 
 # A second process cannot fetch, count a failure, or publish while the state lock is held.
 cp "$T/store/manifest.json" "$T/before-lock"
+mkdir -p "$T/state/publish.orphan/seed.git"
+printf abandoned > "$T/state/publish.orphan/curlconfig"
 : > "$T/calls"
 (exec 8> "$T/state/lock"; flock -n 8; snapshot) || fail 'contended lock did not skip'
 grep -q 'already running; skipped' "$T/producer.log" || fail 'lock was not contended'
 [[ ! -s $T/calls && $(cat "$T/state/failures") == 0 ]] || fail 'overlapping process did work'
 cmp -s "$T/before-lock" "$T/store/manifest.json" || fail 'overlap changed publication'
+[[ -f $T/state/publish.orphan/curlconfig ]] || fail 'contended run removed another producer state'
+snapshot || fail 'orphan cleanup recovery'
+[[ ! -e $T/state/publish.orphan ]] || fail 'abandoned state/credentials survived next run'
 
 # Build a two-link chain. A failed incremental must leave the previous chain/freshness intact.
 cp "$T/store/manifest.json" "$T/before-partial"
@@ -408,6 +450,27 @@ import json,pathlib,sys
 p=pathlib.Path(sys.argv[1]); a=json.loads((p/'before-partial').read_text()); b=json.loads((p/'store/manifest.json').read_text())
 a.pop('failures'); assert b.pop('failures') == 3; assert a == b
 PYTEST
+# Alternates must not hide unusable prerequisites or missing objects in an existing pack.
+git -C "$T/seed" bundle create "$T/good-new.bundle" "$TIP..refs/heads/main"
+git -C "$T/seed" pack-objects --stdout < /dev/null > "$T/empty.pack"
+python3 - "$T" "$TIP" "$NEWEST" <<'PYTEST'
+import pathlib,sys
+p=pathlib.Path(sys.argv[1]); header,pack=(p/'good-new.bundle').read_bytes().split(b'\n\n',1)
+(p/'future-prerequisite.bundle').write_bytes(header.replace(('-'+sys.argv[2]).encode(),('-'+sys.argv[3]).encode())+b'\n\n'+pack)
+(p/'missing-objects.bundle').write_bytes(header+b'\n\n'+(p/'empty.pack').read_bytes())
+PYTEST
+inc="inc/${TIP:0:12}-${NEWEST:0:12}.bundle"
+for bad in future-prerequisite missing-objects; do
+  cp "$T/$bad.bundle" "$T/store/$inc"
+  snapshot && fail "$bad existing incremental accepted"
+  cmp -s "$T/$bad.bundle" "$T/store/$inc" || fail "$bad incremental overwritten"
+  if [[ $bad == future-prerequisite ]]; then
+    grep -q 'prerequisite is outside starting history' "$T/producer.log" || fail 'starting history was not checked'
+  else
+    grep -q 'missing required objects' "$T/producer.log" || fail 'pack completeness was not checked'
+  fi
+done
+rm "$T/store/$inc"
 OMA_MIRROR_MAX_INCREMENTALS=1 snapshot || fail "chain build: $(cat "$T/producer.log")"
 grep -q 'next base due' "$T/producer.log" || fail 'chain count threshold not logged'
 cp "$T/store/manifest.json" "$T/chain-manifest"
@@ -495,6 +558,7 @@ mv "$T/state/incremental.git" "$T/saved-incremental.git"
 : > "$T/calls"
 snapshot || fail "seed from chain: $(cat "$T/producer.log")"
 [[ $(grep -c '^bundle-fetch ' "$T/calls") == 3 ]] || fail 'producer did not seed base + chain'
+[[ $(grep -c 'bundle-fetch .*fetch.fsckObjects=false' "$T/calls") == 1 && $(grep -c 'bundle-fetch .*fetch.fsckObjects=true' "$T/calls") == 2 ]] || fail 'seed base runs full fsck or links skip checks'
 [[ ! -e $T/state/incremental.git/objects/info/alternates ]] || fail 'producer borrowed live repo'
 # Mandatory token, explicit anonymous opt-in, and no credentials in argv (stub checks every call).
 : > "$T/calls"
@@ -521,6 +585,10 @@ r2_snapshot() {
   CHECK_PRODUCER=1 EXPECT_GITHUB_TOKEN=1 OMA_MIRROR_BASE_REPO=${OMA_MIRROR_BASE_REPO:-$T/seed} OMA_MIRROR_STATE="$T/r2-state" OMA_MIRROR_STORE=r2 OMA_MIRROR_ENV_FILE="$T/r2.env" \
     bash -xv "$ROOT/tools/mirror_snapshot.sh" "$@" > "$T/r2.log" 2>&1
 }
+python3 - "$T/store/manifest.json" <<'PYTEST'
+import json,pathlib,sys
+p=pathlib.Path(sys.argv[1]); m=json.loads(p.read_text()); m['failures']=7; p.write_text(json.dumps(m))
+PYTEST
 cp "$T/store/manifest.json" "$T/before-base"
 : > "$T/calls"
 FAIL_BUNDLE_UPLOAD=1 r2_snapshot --base && fail 'failed base upload accepted'
@@ -528,7 +596,7 @@ FAIL_BUNDLE_UPLOAD=1 r2_snapshot --base && fail 'failed base upload accepted'
 python3 - "$T" <<'PYTEST' || fail 'failed base changed chain'
 import json,pathlib,sys
 p=pathlib.Path(sys.argv[1]); a=json.loads((p/'before-base').read_text()); b=json.loads((p/'store/manifest.json').read_text())
-a.pop('failures'); b.pop('failures'); assert a == b
+assert a == b
 assert all((p/'store'/b['url']).exists() for b in a['chain'])
 PYTEST
 : > "$T/calls"
@@ -557,7 +625,7 @@ printf 'concurrent\n' >> "$T/seed/tools/tool.sh"
 git -C "$T/seed" add -A; git -C "$T/seed" commit -qm concurrent
 RACE_TIP=$(git -C "$T/seed" rev-parse main)
 printf '%s\n' "$RACE_TIP" > "$T/concurrent-tip"
-git -C "$T/seed" bundle create "$T/concurrent.bundle" "$NEWEST..refs/heads/main"
+git -C "$T/seed" -c pack.compression=0 bundle create "$T/concurrent.bundle" "$NEWEST..refs/heads/main"
 python3 - "$T" "$RACE_TIP" <<'PYTEST'
 import hashlib,json,pathlib,sys
 p=pathlib.Path(sys.argv[1]); m=json.loads((p/'store/manifest.json').read_text()); body=(p/'concurrent.bundle').read_bytes(); sha=hashlib.sha256(body).hexdigest()
@@ -568,13 +636,26 @@ m['chain'].append({'from':previous, 'to':sys.argv[2], 'url':url, 'sha256':sha, '
 PYTEST
 # Transfer the commit into the local origin without advancing main yet.
 git -C "$T/seed" push -q "$T/origin.git" main:refs/heads/concurrent
-ADVANCE_DURING_BASE=1 r2_snapshot --base || fail "base/timer overlap: $(cat "$T/r2.log")"
+cp "$T/store/manifest.json" "$T/before-overlap"
+cp "$T/r2-state/last-tip" "$T/before-overlap-tip"
+ADVANCE_DURING_BASE=1 RACE_MANIFEST=1 r2_snapshot --base && fail 'base overlap manifest conflict accepted'
+cmp -s "$T/concurrent-manifest" "$T/store/manifest.json" || fail 'base conflict changed live manifest'
+cmp -s "$T/concurrent.bundle" "$T/store/inc/${NEWEST:0:12}-${RACE_TIP:0:12}.bundle" || fail 'base conflict poisoned published incremental'
+cp "$T/before-overlap" "$T/store/manifest.json"
+cp "$T/before-overlap-tip" "$T/r2-state/last-tip"
+git -C "$T/origin.git" update-ref refs/heads/main "$NEWEST"
+rm "$T/advanced"
+ADVANCE_DURING_BASE=1 OBJECT_CONFLICT_STATUS=409 r2_snapshot --base || fail "base/timer overlap: $(cat "$T/r2.log")"
 python3 - "$T" "$NEWEST" "$RACE_TIP" <<'PYTEST' || fail 'base overlap bridge'
-import json,pathlib,sys
+import hashlib,json,pathlib,sys
 p=pathlib.Path(sys.argv[1]); m=json.loads((p/'store/manifest.json').read_text())
 assert m['base']['tip'] == sys.argv[2] and m['chain'][-1]['to'] == sys.argv[3]
 assert len(m['chain']) == 1 and m['chain'][0]['from'] == sys.argv[2]
-assert (p/'store'/m['chain'][0]['url']).exists()
+b=(p/'concurrent.bundle').read_bytes(); link=m['chain'][0]
+assert (p/'store'/link['url']).read_bytes() == b
+assert link['sha256'] == hashlib.sha256(b).hexdigest() and link['size'] == len(b)
+assert f"bytes={m['base']['size'] + link['size']} " in (p/'r2.log').read_text()
+assert 'conflict ' + link['url'] in (p/'calls').read_text()
 PYTEST
 # --base may update refs/heads/main in its dedicated clone; restore the fixture writer's worktree too.
 git -C "$T/seed" reset -q --hard "$RACE_TIP"
@@ -626,7 +707,13 @@ for text in ('workflow_dispatch:', 'schedule:', 'oma-ws-v1-', 'bash tools/ws_cac
 for key in ('ACCOUNT_ID','BUCKET','ACCESS_KEY_ID','SECRET_ACCESS_KEY'):
     assert 'OMA_MIRROR_R2_' + key + ': ${{ secrets.OMA_MIRROR_R2_' + key + ' }}' in workflow
 assert 'OMA_MIRROR_GITHUB_TOKEN: ${{ github.token }}' in workflow
+assert 'OMA_MIRROR_STATE: /mnt/oma/mirror-base-state' in workflow
+cache=workflow.split('id: cache',1)[1].split('      - name:',1)[0]
+assert 'continue-on-error: true' in cache and 'timeout-minutes: 10' in cache
+clone=workflow.split('name: Create a job-local clone on cache miss',1)[1].split('      - name:',1)[0]
+assert '--filter=blob:none' not in clone
 assert not list((t/'store').glob('.upload.*'))
+assert not list((t/'mnt/oma').glob('oma-mirror.*'))
 for state in ('state','r2-state','base-state'):
     assert not list((t/state).glob('publish.*'))
 PYTEST
@@ -653,6 +740,8 @@ order = list(steps)
 assert order.index('mirror') < order.index('mirror_cache') < order.index('mirror_cache_use') < order.index('co1')
 assert "env.OMA_MIRROR_URL == ''" in steps['ws_cache'][0]
 assert "steps.mirror_cache_use.outputs.stale != '1'" in steps['ws_room'][0]
+assert "steps.stagger.outputs.past != '1'" in steps['ws_room'][0]
+assert 'timeout-minutes: 25' in steps['mirror_cache_use'][2]
 for key in ('OMA_MIRROR_R2_READ_KEY_ID', 'OMA_MIRROR_R2_READ_SECRET'):
     assert key + ': ${{ secrets.' + key + ' }}' in steps['mirror'][2]
 
@@ -689,12 +778,17 @@ def scenario(name, mirror=True, good=True, cache=True, stale=False, damaged=Fals
             key, value = line.split('=', 1); values[f'steps.{id}.outputs.{key}'] = value
     want = ['mirror_boot', 'mirror'] if mirror and good and not stale else (
         ['co1'] if not mirror else ['mirror_boot', 'mirror', 'mirror_cache'] + (['mirror_cache_use'] if cache else ['co1']))
-    if damaged or sparse_fail: want += ['co1']
+    if damaged or sparse_fail or stale: want += ['co1']
     assert visited == want, (name, visited, want, logs)
     if sparse_fail:
         assert values['steps.mirror_cache_use.outputs.ws_ok'] == '1', logs
     if stale:
         assert values['steps.mirror_cache_use.outputs.stale'] == '1'
+        assert values['steps.mirror_cache_use.outputs.ws_ok'] == '1'
+        assert 'steps.mirror_cache_use.outputs.ok' not in values
+        assert not list((t/'workspace').iterdir()), 'stale cache populated executable workspace'
+        assert (t/'mnt/oma/ws/.git').is_dir(), 'stale WS discarded'
+        assert not any(c.startswith('clone ') for c in (t/'calls').read_text().splitlines())
     print('workflow:', name, '->', ', '.join(visited))
 scenario('mirror success')
 scenario('mirror stale, cache hit', good=False)

@@ -30,6 +30,8 @@ done
 mkdir -p "$OMA_MIRROR_STATE"
 exec 9> "$OMA_MIRROR_STATE/lock"
 flock -n 9 || { echo 'mirror producer already running; skipped'; exit 0; }
+# SIGKILL/OOM bypasses EXIT traps. The state lock proves these belong to dead runs.
+rm -rf -- "$OMA_MIRROR_STATE"/publish.*
 work=$(mktemp -d "$OMA_MIRROR_STATE/publish.XXXXXX")
 path_tmp=
 trap 'rm -rf "$work"; [[ -z $path_tmp ]] || rm -f "$path_tmp"' EXIT
@@ -40,6 +42,9 @@ for name in ${!GIT_TRACE@}; do unset "$name"; done
 unset GIT_CURL_VERBOSE GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_ASKPASS SSH_ASKPASS
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$work/gitconfig" GIT_TERMINAL_PROMPT=0
 printf '[credential]\n\thelper =\n[core]\n\taskPass =\n' > "$GIT_CONFIG_GLOBAL"
+if [[ $mode == --incremental ]]; then
+  printf '\tpackedGitLimit = 256m\n\tdeltaBaseCacheLimit = 64m\n[pack]\n\tthreads = 1\n\twindowMemory = 64m\n' >> "$GIT_CONFIG_GLOBAL"
+fi
 chmod 600 "$GIT_CONFIG_GLOBAL"
 if [[ -n ${OMA_MIRROR_GITHUB_TOKEN:-} ]]; then
   auth=$(printf 'x-access-token:%s' "$OMA_MIRROR_GITHUB_TOKEN" | base64 | tr -d '\n')
@@ -82,7 +87,7 @@ get() {
   fi
 }
 put() {
-  local src=$1 key=$2 digest=$3 budget cache content status current
+  local src=$1 key=$2 digest=$3 budget cache content status current rc=0
   local conditional=()
   budget=$(remaining); (( budget > 5 )) || return 1
   if [[ $OMA_MIRROR_STORE == path ]]; then
@@ -96,22 +101,39 @@ put() {
     fi
     mkdir -p -m 755 "$OMA_MIRROR_PATH/$(dirname "$key")" || { flock -u 8; return 1; }
     path_tmp=$(mktemp "$OMA_MIRROR_PATH/.upload.XXXXXX") || return 1
-    if ! cp "$src" "$path_tmp" || ! chmod 644 "$path_tmp" || ! mv -f "$path_tmp" "$OMA_MIRROR_PATH/$key"; then
+    if ! cp "$src" "$path_tmp" || ! chmod 644 "$path_tmp"; then
       rm -f "$path_tmp"; path_tmp=; flock -u 8; return 1
     fi
+    if [[ $key == inc/* ]]; then
+      # Atomic no-clobber publication, even if a writer does not take our lock.
+      ln -T "$path_tmp" "$OMA_MIRROR_PATH/$key" 2>/dev/null || rc=$?
+      if (( rc != 0 )) && [[ -f $OMA_MIRROR_PATH/$key ]]; then rc=17; fi
+      rm -f "$path_tmp"
+    else
+      mv -f "$path_tmp" "$OMA_MIRROR_PATH/$key" || rc=$?
+      (( rc == 0 )) || rm -f "$path_tmp"
+    fi
     path_tmp=; flock -u 8
+    return "$rc"
   else
     cache='public, max-age=31536000, immutable'; content=application/octet-stream
     if [[ $key == manifest.json ]]; then
       cache='no-cache, max-age=0'; content=application/json
       if [[ $expected == missing ]]; then conditional=(--header 'If-None-Match: *')
       else conditional=(--header "If-Match: $expected"); fi
+    elif [[ $key == inc/* ]]; then
+      conditional=(--header 'If-None-Match: *')
+    fi
+    if [[ $key != manifest.json && $(wc -c < "$src") -ge 4000000000 ]]; then
+      echo 'oma-mirror: large R2 bundle nearing the single-PUT size limit; larger bases need multipart upload' >&2
     fi
     status=$(curl -q --config "$work/curlconfig" --aws-sigv4 'aws:amz:auto:s3' \
       --fail --silent --show-error --proto '=https' --connect-timeout 20 --max-time "$budget" \
       --retry 2 --retry-delay 5 --retry-max-time "$budget" --output /dev/null --write-out '%{http_code}' \
       --header "x-amz-content-sha256: $digest" --header "Content-Type: $content" \
-      --header "Cache-Control: $cache" "${conditional[@]}" --upload-file "$src" "$endpoint/$key") || return 1
+      --header "Cache-Control: $cache" "${conditional[@]}" --upload-file "$src" "$endpoint/$key") || rc=$?
+    if [[ $key == inc/* && ( $status == 412 || $status == 409 ) ]]; then return 17; fi
+    (( rc == 0 )) || return 1
     [[ $status =~ ^2[0-9][0-9]$ ]] || return 1
   fi
 }
@@ -140,7 +162,7 @@ finish() {
     echo "oma-source=producer result=failed failures=$failures; retaining last good snapshot" >&2
     if (( failures >= OMA_MIRROR_WARN_AFTER )); then echo "ALERT: oma-mirror has failed $failures consecutive runs" >&2; fi
     # Never roll back an ambiguous PUT or a competing publisher. Failure-only updates preserve timestamps.
-    if (( loaded && ! publishing )); then
+    if [[ $mode == --incremental ]] && (( loaded && ! publishing )); then
       python3 -I - "$work/old.json" "$failures" > "$work/failed.json" <<'PY'
 import json, sys
 m = json.load(open(sys.argv[1])); m['failures'] = int(sys.argv[2]); print(json.dumps(m))
@@ -180,10 +202,14 @@ else
     while read -r from to sha size path; do
       get "$path" "$work/seed.bundle" "$size"
       [[ $(wc -c < "$work/seed.bundle") -eq $size && $(sha256sum "$work/seed.bundle" | cut -d ' ' -f1) == "$sha" ]]
-      GIT_NO_LAZY_FETCH=1 git -C "$work/seed.git" -c pack.threads=1 -c fetch.fsckObjects=true fetch -q --no-tags "$work/seed.bundle" refs/heads/main:refs/heads/main
+      # The base was fully checked by its producer and its bytes were just verified.
+      # Avoid index-pack --strict over the entire history within hz1's small slot.
+      seed_fsck=true; [[ $from != - ]] || seed_fsck=false
+      GIT_NO_LAZY_FETCH=1 git -C "$work/seed.git" -c gc.auto=0 -c maintenance.auto=false \
+        -c fetch.fsckObjects="$seed_fsck" fetch -q --no-tags "$work/seed.bundle" refs/heads/main:refs/heads/main
       [[ $(git -C "$work/seed.git" rev-parse main) == "$to" ]]
+      rm -f "$work/seed.bundle"
     done < "$work/chain"
-    rm -f "$work/seed.bundle"
     mv "$work/seed.git" "$repo"
   fi
   [[ $(git -C "$repo" rev-parse --is-bare-repository) == true && ! -f $repo/shallow ]]
@@ -233,8 +259,8 @@ if [[ -f $OMA_MIRROR_STATE/last-tip ]]; then
 fi
 git -C "$repo" update-ref refs/heads/main "$new_tip"
 fetched_now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-make_bundle() {
-  GIT_NO_LAZY_FETCH=1 git -C "$repo" -c pack.threads=1 -c pack.windowMemory=64m bundle create "$work/new.bundle" "${revisions[@]}"
+verify_bundle() {
+  local bundle=$1
   rm -rf "$work/verify.git"
   git init -q --bare "$work/verify.git"
   if [[ $bundle_kind == incremental ]]; then
@@ -242,16 +268,63 @@ make_bundle() {
     git -C "$repo" rev-parse --path-format=absolute --git-path objects > "$work/verify.git/objects/info/alternates"
     git -C "$work/verify.git" update-ref refs/heads/main "$bundle_from"
   fi
-  GIT_NO_LAZY_FETCH=1 git -C "$work/verify.git" bundle verify "$work/new.bundle"
+  GIT_NO_LAZY_FETCH=1 git -C "$work/verify.git" bundle verify "$bundle"
   # Always unpack: fetch can skip reading the pack when alternates already contain its tip.
-  GIT_NO_LAZY_FETCH=1 git -C "$work/verify.git" -c pack.threads=1 -c transfer.fsckObjects=true bundle unbundle "$work/new.bundle" > "$work/heads"
+  # unbundle checks pack/delta integrity; only bases receive a full object fsck below.
+  GIT_NO_LAZY_FETCH=1 git -C "$work/verify.git" -c pack.threads=1 bundle unbundle "$bundle" > "$work/heads"
   [[ $(cat "$work/heads") == "$new_tip refs/heads/main" ]]
   git -C "$work/verify.git" update-ref refs/heads/main "$new_tip"
   if [[ $bundle_kind == base ]]; then GIT_NO_LAZY_FETCH=1 git -C "$work/verify.git" fsck --full --no-dangling; fi
-  sha=$(sha256sum "$work/new.bundle" | cut -d ' ' -f1); size=$(wc -c < "$work/new.bundle" | tr -d '[:space:]')
+  sha=$(sha256sum "$bundle" | cut -d ' ' -f1); size=$(wc -c < "$bundle" | tr -d '[:space:]')
+}
+make_bundle() {
+  local rc=0 existing_from existing_to existing_sha existing_size existing_url
+  GIT_NO_LAZY_FETCH=1 git -C "$repo" -c pack.threads=1 -c pack.windowMemory=64m bundle create "$work/new.bundle" "${revisions[@]}"
+  verify_bundle "$work/new.bundle"
   if [[ $bundle_kind == base ]]; then bundle_url="base/$sha.bundle"
   else bundle_url="inc/${bundle_from:0:12}-${new_tip:0:12}.bundle"; fi
-  put "$work/new.bundle" "$bundle_url" "$sha"
+  put "$work/new.bundle" "$bundle_url" "$sha" || rc=$?
+  if (( rc == 17 )); then
+    # Another producer/retry owns this key. Validate its bytes and retain its checksum,
+    # never replace it with a different packing of the same commit range.
+    existing_sha=; existing_size=107374182400
+    if (( loaded )) && read -r existing_from existing_to existing_sha existing_size existing_url < <(awk -v url="$bundle_url" '$5 == url' "$work/chain"); then
+      [[ $existing_from == "$bundle_from" && $existing_to == "$new_tip" ]] || return 1
+    else existing_sha=; existing_size=107374182400; fi
+    get "$bundle_url" "$work/existing.bundle" "$existing_size"
+    if [[ -n $existing_sha ]]; then
+      [[ $(sha256sum "$work/existing.bundle" | cut -d ' ' -f1) == "$existing_sha" && $(wc -c < "$work/existing.bundle") -eq $existing_size ]] || {
+        echo 'existing incremental checksum/size mismatch' >&2; return 1;
+      }
+    fi
+    verify_bundle "$work/existing.bundle"
+    # Alternates let Git see newer objects too. Check that a consumer at bundle_from
+    # can satisfy every prerequisite, and that the downloaded pack itself supplies
+    # every object needed beyond that history.
+    python3 -I - "$work/existing.bundle" > "$work/prerequisites" <<'PY'
+import re, sys
+with open(sys.argv[1], 'rb') as bundle:
+    for line in bundle:
+        if line == b'\n': break
+        if line.startswith(b'-'):
+            oid = line[1:].split()[0]
+            assert re.fullmatch(b'[0-9a-f]{40}', oid)
+            print(oid.decode('ascii'))
+PY
+    while read -r prerequisite; do
+      GIT_NO_LAZY_FETCH=1 git -C "$repo" merge-base --is-ancestor "$prerequisite" "$bundle_from" || {
+        echo 'existing incremental prerequisite is outside starting history' >&2; return 1;
+      }
+    done < "$work/prerequisites"
+    GIT_NO_LAZY_FETCH=1 git -C "$repo" rev-list --objects --no-object-names "$bundle_from..$new_tip" > "$work/required-objects"
+    rm "$work/verify.git/objects/info/alternates"
+    GIT_NO_LAZY_FETCH=1 git -C "$work/verify.git" cat-file --batch-check < "$work/required-objects" > "$work/checked-objects"
+    if grep -q ' missing$' "$work/checked-objects"; then
+      echo 'existing incremental is missing required objects' >&2; return 1
+    fi
+  else
+    return "$rc"
+  fi
 }
 sha=-; size=0
 if [[ $mode == --base || $old_tip != "$new_tip" ]]; then
@@ -316,4 +389,6 @@ chain = json.load(open(sys.argv[1]))['chain']
 if len(chain) > int(sys.argv[2]) or sum(b['size'] for b in chain) > int(sys.argv[3]) * 1024**2:
     print('oma-mirror: next base due')
 PY
-echo "oma-source=producer result=ok mode=$mode store=$OMA_MIRROR_STORE tip=$new_tip bytes=$size failures=0 seconds=$(( SECONDS - start ))"
+bytes=$size
+if [[ $mode == --base && $new_tip != "$base_tip" ]]; then bytes=$(( base_size + size )); fi
+echo "oma-source=producer result=ok mode=$mode store=$OMA_MIRROR_STORE tip=$new_tip bytes=$bytes failures=0 seconds=$(( SECONDS - start ))"

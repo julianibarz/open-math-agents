@@ -9,7 +9,8 @@ mode=${1:?mirror or cache}
 [[ $URL =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || exit 1
 [[ $mode == mirror || $mode == cache ]] || exit 1
 start=$SECONDS; bytes=0; result=failed
-scratch=$(mktemp -d "$RUNNER_TEMP/oma-mirror.XXXXXX")
+mkdir -p "$(dirname "$WS")"
+scratch=$(mktemp -d "$(dirname "$WS")/oma-mirror.XXXXXX")
 finish() {
   echo "oma-source=$mode result=$result bytes=$bytes seconds=$(( SECONDS - start ))"
   rm -rf "$scratch"
@@ -19,6 +20,8 @@ trap 'exit 143' TERM HUP
 trap 'exit 130' INT
 # Never hydrate objects while inspecting data supplied by the mirror/cache.
 g() { GIT_NO_LAZY_FETCH=1 timeout -k 10 180 git "$@"; }
+# Multi-GB local operations share the workflow's overall 25-minute limit.
+g_bulk() { GIT_NO_LAZY_FETCH=1 timeout -k 10 900 git "$@"; }
 checkout_sparse() {
   local dir=$1
   git -C "$dir" sparse-checkout set tools data .github
@@ -37,6 +40,8 @@ if [[ $mode == cache ]]; then
   [[ -f $scratch/cache.out ]] && grep -qx ok=1 "$scratch/cache.out" || exit 1
   # A failure hydrating the sparse bootstrap must not discard a usable (possibly stale) WS.
   sed 's/^ok=1$/ws_ok=1/' "$scratch/cache.out" >> "$GITHUB_OUTPUT"
+  # Keep stale WS for downstream refreshes, but obtain executable tools with actions/checkout.
+  if grep -qx stale=1 "$scratch/cache.out"; then result=stale; exit 0; fi
   g clone -q --single-branch --branch main --no-tags --depth=1 --filter=blob:none --no-checkout \
     --upload-pack='git -c uploadpack.allowFilter=true upload-pack' "file://$WS" "$scratch/checkout"
   git -C "$scratch/checkout" remote set-url origin "$URL"
@@ -91,7 +96,7 @@ PY
     [[ $(wc -c < "$bundle") -eq $size ]] || { echo 'bundle size mismatch'; exit 1; }
     [[ $(sha256sum "$bundle" | cut -d ' ' -f1) == "$sha" ]] || { echo 'bundle sha256 mismatch'; exit 1; }
     if [[ $from == - ]]; then
-      g clone -q --single-branch --branch main --no-tags --no-checkout "$bundle" "$seed"
+      g_bulk clone -q --single-branch --branch main --no-tags --no-checkout "$bundle" "$seed"
     else
       [[ $(g -C "$seed" rev-parse refs/heads/main) == "$from" ]] || { echo 'broken incremental chain'; exit 1; }
       g -C "$seed" bundle verify "$bundle"
@@ -104,7 +109,7 @@ PY
     rm "$bundle"
   done < "$scratch/fields"
   tip=$(tail -1 "$scratch/fields" | cut -d ' ' -f2)
-  g -C "$seed" fsck --full --no-dangling
+  g_bulk -C "$seed" fsck --full --no-dangling
   git -C "$seed" remote set-url origin "$URL"
   # MANDATORY, with no bypass setting: one advertisement and one negotiated delta fetch.
   # A moving tip fails closed; no second fetch.
@@ -124,7 +129,7 @@ PY
   # Keep the seed full so the initial sparse checkout needs no GitHub blob requests. Transfer only commits/trees
   # into WS via a local, filtered upload-pack: same no-index, no-tags, main-only partial clone as the old path.
   git -C "$seed" config uploadpack.allowFilter true
-  g clone -q --single-branch --branch main --no-tags --filter=blob:none --no-checkout "file://$seed" "$scratch/ws"
+  g_bulk clone -q --single-branch --branch main --no-tags --filter=blob:none --no-checkout "file://$seed" "$scratch/ws"
   git -C "$scratch/ws" remote set-url origin "$URL"
   g clone -q --single-branch --branch main --no-tags --depth=1 --filter=blob:none --no-checkout "file://$seed" "$scratch/checkout"
   checkout_sparse "$scratch/checkout"

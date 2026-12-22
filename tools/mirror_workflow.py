@@ -48,7 +48,7 @@ block += '''      - name: Main from the mirror
         id: mirror_cache_use
         if: ${{ env.OMA_MIRROR_URL != '' && steps.mirror.outputs.ok != '1' && steps.mirror_cache.outputs.cache-matched-key != '' }}
         continue-on-error: true
-        timeout-minutes: 20
+        timeout-minutes: 25
         env:
           URL: https://github.com/${{ github.repository }}
           RESTORED: ${{ steps.mirror_cache.outputs.cache-matched-key }}

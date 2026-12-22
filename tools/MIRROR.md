@@ -17,6 +17,8 @@ restores its own `oma-ws-v1-*` clone, runs `ws_cache_fetch.sh`, and creates a ne
 job-local clone on a cache miss. It uses `GITHUB_TOKEN` with `contents: read`.
 A blobless cached clone is hydrated with one unfiltered refetch before packing;
 full bundle verification and fsck run in the base job, never in the hz1 timer.
+Base staging uses `/mnt/oma/mirror-base-state`. A cache miss clones without a
+blob filter, avoiding a second full transfer to hydrate a new partial clone.
 The workflow takes the four `OMA_MIRROR_R2_*` write credentials from Actions
 secrets through the environment. It does not save the hydrated clone back to the
 blobless WS cache.
@@ -26,8 +28,17 @@ The hz1 timer runs `--incremental` (also the script's default). Its own bare
 chain, never from hz1's live `oma.git`. Each tick fetches main alone and builds
 `git bundle create … <last_published_tip>..refs/heads/main`. Unchanged main only
 refreshes the manifest; it does not pack or upload another bundle. New incremental
-packs are explicitly unpacked/verified using local alternates without another full
-history fsck. An absent base fails closed: publish a base before enabling the timer.
+packs are explicitly unpacked using local alternates: `bundle verify` checks
+prerequisites and `bundle unbundle` checks pack/delta integrity, not full object
+fsck. An absent base fails closed: publish a base before enabling the timer.
+Seeding checks each bundle's size and SHA-256 before importing it. The already
+verified base is imported without another full object fsck; incremental imports
+retain object checks. Git's packed-object mapping and delta cache limits are
+256 MiB and 64 MiB, with one packing thread. Seed downloads are removed after
+each import. On startup, after taking the state lock, abandoned `publish.*`
+directories (including credentials and partial seeds left by SIGKILL/OOM) are removed.
+The private repo currently has no pack rotation; adding bounded maintenance
+requires measuring its cost within the timer's resource and runtime limits.
 
 The `manifest.json` schema is exactly:
 
@@ -62,11 +73,21 @@ Both timestamps describe the last successful refresh;
 base age can exceed six hours as long as the chain is refreshed. Every link must
 start at the preceding tip. Immutable bundles are uploaded first, then the manifest
 is conditionally replaced using its R2 ETag (a shared lock and compare-and-swap
-for the path store). Competing publishers cannot replace a newer publication. After the expensive base
+for the path store). Incremental keys are write-once: R2 PUTs use
+`If-None-Match: *`, and the path store atomically links staged files without
+clobbering an existing destination. On conflict, the producer downloads and
+verifies the existing bundle, checks any published checksum/size, and reuses its
+metadata. Prerequisites must belong to the starting history, and the downloaded
+pack must contain all required new objects without relying on local alternates.
+Different packings of the same range never replace published bytes.
+Competing publishers cannot replace a newer publication. After the expensive base
 upload, the base job reloads the latest manifest and, when needed, adds a small
 bridge bundle to fresh main so timer ticks during the build are preserved.
 Failures preserve both timestamps and the published chain; the failure count is
-updated only if the manifest has not changed, and never after an ambiguous PUT.
+updated only by incremental runs if the manifest has not changed, and never after
+an ambiguous PUT. Failed ephemeral base jobs leave the entire manifest unchanged.
+R2 uploads currently use a single PUT; bundles at least 4 GB log a size warning.
+Multipart upload support is still needed before bases exceed R2's single-PUT limit.
 
 Log `next base due` once the chain exceeds `OMA_MIRROR_MAX_INCREMENTALS` (48) or
 `OMA_MIRROR_MAX_MB` (512 MiB). Thresholds do not trigger a full build on hz1.
@@ -88,7 +109,9 @@ The consumer runs **before `actions/checkout`**:
    **The GitHub tip/ancestry check is mandatory; there is no disable setting.**
 2. On rejection or unavailability, restore `oma-ws-v1-*` with `actions/cache` and
    run the existing `ws_cache_fetch.sh` validation/backoff/stale-preservation policy.
-3. Only if neither source works, use the existing GitHub checkout/clone retries.
+3. If the cache is stale, retain it as WS (`ws_ok=1`, `stale=1`) but leave the
+   executable workspace empty and run `actions/checkout` for fresh tools/data.
+   If neither source works, use the existing GitHub checkout/clone retries.
    Store downloads retry three times with jitter; cache/GitHub backoff stays intact.
 
 The mirror's negotiated delta includes new blobs, so the initial sparse checkout
@@ -99,6 +122,10 @@ the temporary full seed is deleted. Subsequent application reads may hydrate blo
 from GitHub, just as before. A cache fallback likewise hydrates the bootstrap's
 sparse files from GitHub; this is not a promise to remove all GitHub traffic. If
 bootstrap hydration fails, the usable WS is retained for the later checks.
+Consumer staging lives alongside WS under `/mnt/oma`, so installing its `.git`
+uses a same-filesystem rename. Large local clones and full fsck have 15-minute
+individual bounds within the mirror step's 25-minute overall limit; cache
+fallback also has a 25-minute step limit. Retired lanes never save this cache.
 
 Logs use `oma-source=mirror|cache|github-delta|github-clone|producer`, `bytes`,
 `seconds` and a result where applicable. Mirror bytes count HTTP payloads including

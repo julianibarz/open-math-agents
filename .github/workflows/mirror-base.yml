@@ -40,6 +40,8 @@ jobs:
           echo "day=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: cache
+        continue-on-error: true
+        timeout-minutes: 10
         with:
           path: /mnt/oma/ws/.git
           key: oma-ws-v1-${{ steps.prepare.outputs.day }}
@@ -55,12 +57,12 @@ jobs:
         timeout-minutes: 45
         run: |
           rm -rf "$WS"
-          git clone -q --single-branch --branch main --no-tags --filter=blob:none --no-checkout "$URL" "$WS"
+          git clone -q --single-branch --branch main --no-tags --no-checkout "$URL" "$WS"
       - name: Build and publish a new base
         # Hydration/full packing happens here, never on hz1 or its existing oma.git.
         env:
           OMA_MIRROR_BASE_REPO: /mnt/oma/ws
-          OMA_MIRROR_STATE: ${{ runner.temp }}/mirror-base-state
+          OMA_MIRROR_STATE: /mnt/oma/mirror-base-state
           OMA_MIRROR_GITHUB_TOKEN: ${{ github.token }}
           OMA_MIRROR_R2_ACCOUNT_ID: ${{ secrets.OMA_MIRROR_R2_ACCOUNT_ID }}
           OMA_MIRROR_R2_BUCKET: ${{ secrets.OMA_MIRROR_R2_BUCKET }}
