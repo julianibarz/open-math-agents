@@ -31,9 +31,11 @@ class AttributionConflict(Refused):
     pass
 
 
-def git(*args, repo="."):
+def git(*args, repo=".", exit_code=False):
     r = subprocess.run(["git", "-C", os.fspath(repo), *args], env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
+    if exit_code and r.returncode in (0, 1):
+        return r.returncode
     if r.returncode:
         raise Refused("local main evidence unavailable")
     return r.stdout
@@ -55,13 +57,24 @@ def tree_blob(sha, path, repo):
     return tree[2]
 
 
-def first_landing(path, blob, sha, repo):
-    # First-parent history means a merge is the landing, not an unmerged branch's commit.
-    for commit in git("rev-list", "--first-parent", "--full-history", "--reverse", sha, "--", path,
-                      repo=repo).decode().splitlines():
-        if tree_blob(commit, path, repo) == blob:
-            return commit
-    raise Refused("landing commit unavailable")
+def verify_landing(row, sha, repo, ancestry):
+    commit, path, blob = (row[k] for k in ("commit", "path", "blob"))
+    # F already journaled L. Inspect only L and its parent, never search for L
+    # from the root. A later attribution-only commit cannot claim existing bytes.
+    if tree_blob(commit, path, repo) != blob or tree_blob(commit + "^1", path, repo) == blob:
+        raise AttributionConflict("journal commit did not land these bytes")
+    key = (commit, sha)
+    if key not in ancestry:
+        try:
+            # Commit-only reachability, bounded by L/U and the Git timeout.
+            # Share both results and failures across receipts in this batch.
+            ancestry[key] = git("merge-base", "--is-ancestor", commit, sha, repo=repo, exit_code=True)
+        except (Refused, subprocess.TimeoutExpired):
+            ancestry[key] = None
+    if ancestry[key] is None:
+        raise Refused("landing ancestry unavailable")
+    if ancestry[key] != 0:
+        raise AttributionConflict("journal landing is not reachable from main")
 
 
 def enabled():
@@ -115,16 +128,15 @@ def landing_attribution(row, commit, repo):
     return {"handle": handle, "entryHash": entry, "claim": claim}
 
 
-def request_for(row, sha, repo):
+def request_for(row, sha, repo, ancestry):
     validate_landing(row)
-    if first_landing(row["path"], row["blob"], sha, repo) != row["commit"]:
-        raise AttributionConflict("journal commit is not the first main landing of these bytes")
+    attribution = landing_attribution(row, row["commit"], repo)
+    verify_landing(row, sha, repo, ancestry)
     # Read by immutable object ID, including in a bare/sparse checkout. F must
     # hydrate missing objects before retrying; never use checkout or HTTP bytes.
     content = git("cat-file", "blob", row["blob"], repo=repo)
     if hashlib.sha256(content).hexdigest() != row["sha256"]:
         raise AttributionConflict("mirror bytes differ from journal receipt")
-    attribution = landing_attribution(row, row["commit"], repo)
     landing = {k: row[k] for k in ("seq", "path", "blob", "commit")}
     landing["attribution"] = attribution
     return {"action": "mirrored", "seqs": [row["seq"]], "mirror_sha": sha, "landings": [landing]}
@@ -179,12 +191,13 @@ def finalize_landed(landed, index_sha, *, repo=".", main_ref="refs/remotes/origi
     results, matched, updated = [], 0, 0
     seqs = [r.get("seq") for r in landed if isinstance(r, dict) and type(r.get("seq")) is int]
     duplicates = {seq for seq in seqs if seqs.count(seq) > 1}
+    ancestry = {}
     for row in landed:
         seq = row.get("seq") if isinstance(row, dict) and type(row.get("seq")) is int else None
         try:
             if seq in duplicates:
                 raise AttributionConflict("duplicate journal receipt")
-            request = request_for(row, index_sha, repo)
+            request = request_for(row, index_sha, repo, ancestry)
             # A changed snapshot refuses this report; prior final rows remain final.
             main_tip(index_sha, repo, main_ref)
             matched += 1

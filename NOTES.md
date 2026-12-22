@@ -1,30 +1,30 @@
-# Build C round 4 — final acknowledgement and fail-closed startup
+# Build C round 5 — verify the journaled landing directly
 
-Based on HEAD `c421828`. Changes are uncommitted. No network, installs, repository
+Based on HEAD `a1b0c58`. Changes are uncommitted. No network, installs, repository
 commits or pushes were performed. An eventual `[infra]` PR requires maintainer/manual merge.
 
 ## What changed
 
-- The enabled `mirrored` endpoint explicitly acknowledges only receipts observed
-  in FINAL / done state through `finalized:[seq,...]`. `finalize_landed` requires
-  that acknowledgement for its receipt before returning `status:"final"`.
-  Missing, ambiguous, malformed or lost responses remain retryable; acknowledged
-  replays with zero updates still succeed. F retains each journal entry until its
-  explicit per-receipt final acknowledgement.
-- A requested but refused Build C configuration disables live acceptance credit.
-  Without explicit shadow, acceptance stays disabled; with shadow, it cannot
-  create owed or provisional credit. Legacy landing/report credit still works.
-- Added refusal, missing/wrong acknowledgement and lost-response replay coverage;
-  updated the existing sweep fixture to use the acknowledgement contract.
+- Fixed the shared Codex/Neon round-4 P1: finalization no longer searches all
+  history for each receipt. It verifies the journaled commit L directly: the
+  expected blob at the path, a change from L's parent, and receipt attribution
+  in L. Receipt bytes still come from the immutable blob and match SHA-256.
+- Reachability from indexed main tip U uses `merge-base --is-ancestor L U`,
+  cached per (L,U) for the call, including negative results and transient failures.
+  The existing Git timeout remains; no root-to-tip path/tree scan remains.
+  A later call retries failed evidence checks. Replacement/removal at U still
+  preserves a correctly attributed landing at L.
+- Added a real 10,000-commit regression, shared-check/replay coverage, and checks
+  for unreachable, wrong-tree and attribution-only commits. The deep-history
+  regression fails against the original HEAD helper and passes with this fix.
 - Switch-off behavior and response bytes are preserved. `tools/site_batch.sh`,
   `.github/workflows/credit-check.yml` and `.github/workflows/batch-pr.yml` remain
-  byte-identical to `dc3e425`. No changes outside the two requested P1s.
+  byte-identical to `dc3e425`. Neon r4 has no additional P1; P2s are unchanged.
 
 Files changed in this round:
 
-- Runtime: `app/api/queue/route.ts`, `lib/acceptenv.ts`, `tools/accept_mirror.py`.
-- Tests: `tests/acceptenv.test.mjs`, `tests/acceptroute.test.mjs`,
-  `tests/verdict-batch.test.mjs`, `tests/test_mirror_final_credit.py`.
+- Runtime: `tools/accept_mirror.py`.
+- Tests: `tests/test_mirror_final_credit.py`.
 - Documentation: `NOTES.md`.
 
 ## Switches and defaults
@@ -95,8 +95,12 @@ OMA_MIRROR_FINAL_CREDIT=1 OMA_PUBLISHER_MIRROR=1 OMA_MAIN_WRITER=sole-publisher 
 Use immutable identities from F's journal, not a new pending-page scan. `seq` is
 unique per call; two receipts for the same path may be processed independently.
 Paths are regular `.lean` files under `proofs/`, `statements/` or `reductions/`.
-L must be the **first commit on U's first-parent history containing that blob at
-that path**. L is mandatory even if U is later. Bytes need not remain at U.
+L must contain that blob at that path, differ there from its single parent, and
+be reachable from U. C verifies the publisher's journaled L directly, without
+rediscovering the blob's first-ever appearance. The commit-only ancestry check
+uses `merge-base --is-ancestor L U`, with one cached result per (L,U) per call;
+failures are cached only for that call so recovery can retry restored evidence.
+L is mandatory even if U is later. Bytes need not remain at U.
 
 L must be a single-parent commit authored and committed by
 `github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>`, with
@@ -184,29 +188,30 @@ removed. There is no legacy-runner fallback or independent recovery sweep.
 
 ## Offline checks
 
-- **451 distinct Node tests passed** after updating the sweep fixture's old mocked
-  response to include `finalized`. Its 12-test suite passed on rerun; the other
-  suites passed on their first run. Used
-  `node --experimental-strip-types --no-warnings --test` with `tests/<name>.test.mjs`:
-  `acceptshadow`, `acceptroute`, `acceptenv`, `acceptlane`, `acceptadmit`,
-  `acceptledger9`, `acceptledger10`, `acceptledger12`, `acceptaudit`, `submit`,
-  `track`, `verdict-batch`, `ledgerstatus`, `ghoidc`.
-- **22/22 Python tests passed:** `python3 -I tests/test_mirror_final_credit.py`.
-- `python3 -I tests/test_credit_check.py` and `python3 -I tests/test_status_snapshot.py`:
+- **25/25 Python tests passed:** `python3 -B -I tests/test_mirror_final_credit.py`.
+  The new regression uses a real 10,000-commit fixture and injects a timeout if
+  any `rev-list`/`log` scan occurs; both receipts finalize on both replays. It
+  checks one ancestry command per shared landing per call and tree reads only
+  at L/L^1. Running it against the unchanged HEAD helper reproduces the failure.
+- **92/92 Node tests passed:**
+  `node --experimental-strip-types --no-warnings --test tests/acceptshadow.test.mjs tests/acceptroute.test.mjs tests/acceptenv.test.mjs tests/verdict-batch.test.mjs`.
+- `python3 -B -I tests/test_credit_check.py` and `python3 -B -I tests/test_status_snapshot.py`:
   **all cases passed**.
 - Shell syntax (`bash -n tools/accept_mirror.sh tools/site_batch.sh tools/oma.sh`),
   Python AST parsing, and `git diff --check`: **passed**.
-- Regression coverage includes refused startup with shadow off/on, legacy landing
-  credit after refusal, switch-off/no-DDL behavior, unchanged baseline bytes,
-  explicit final acknowledgements, legacy no-op responses, wrong receipt IDs,
-  lost-response replay, and L→U→D1→actual credit sweep classification.
+- Switch-off wrapper with the flag unset and `0`: **status 0, empty stdout/stderr**,
+  with no Python/Git available on PATH. The Python suite also verifies the legacy
+  runner and two workflows are byte-identical to `dc3e425`; Node tests cover
+  switch-off responses/no-DDL and L→U→D1→actual credit sweep classification.
 - Not run: full TypeScript/site build (`node_modules` and `tsc` unavailable; no
-  installs), `tests/test_oma.sh` (mock HTTP and git commit/push fixture harness,
-  sparse data absent; client unchanged), live GitHub/Cloudflare/Postgres integration
+  installs), `tests/test_oma.sh` (mock HTTP and git commit/push fixture harness
+  conflicts with this task's restrictions; client unchanged), live GitHub/Cloudflare/Postgres integration
   or build F end-to-end publishing/restart tests (F is not in this worktree).
 
 ## Open questions / deployment requirements
 
+- No new P1 questions. Production-scale timing was not measured; the offline
+  regression checks command shape and caching over synthetic deep history.
 - Build F must implement and validate the documented durable pre-accept handoff,
   post-push calls and journal replay, including object restoration. C supplies the
   interface only; this change does not claim to deliver F's recovery producer.
