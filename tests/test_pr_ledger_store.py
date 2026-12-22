@@ -513,6 +513,22 @@ class LedgerStoreTest(unittest.TestCase):
         self.assertEqual(self.send(), 'hidden')
 
     @patch.dict(os.environ, OMA_LEDGER_UNKNOWN_PATHS='1', OMA_LEDGER_UNKNOWN_REREADS='1')
+    def test_unknown_cap_reason_transition_does_not_strand_open_record(self):
+        self.retarget_unknown()
+        self.gh.prs[1]['files'] = [(f'proofs/p{i}.lean', 'ADDED') for i in range(3000)]
+        self.assertEqual(self.reread_unknown(), [1])
+        self.assertEqual(store('SELECT reason FROM merger_handoff.pr_ingest_pr WHERE pr = 1;'), 'too-many-files')
+        self.assertEqual(self.send(), 'hidden')
+        self.gh.prs[1].update(open=False, no_list=False, files=[('proofs/a.lean', 'ADDED')])
+        self.assertEqual(self.read(), [])   # the existing gone observation prevents vanished recovery
+        self.assertEqual(self.reread_unknown(), [1])
+        self.assertEqual(store('SELECT state FROM merger_handoff.pr_ingest_gone WHERE pr = 1;'), 'CLOSED')
+        self.assertEqual(ledger.store_view(store)['hidden'], [])
+        self.assertEqual(self.send(), 'put')
+        self.assertIsNone(self.holder('proofs/a.lean'))
+        self.assertEqual(self.reread_unknown(), [])
+
+    @patch.dict(os.environ, OMA_LEDGER_UNKNOWN_PATHS='1', OMA_LEDGER_UNKNOWN_REREADS='1')
     def test_unknown_merged_record_can_rotate_and_recover(self):
         self.retarget_unknown()
         self.gh.prs[1]['base'] = 'main'

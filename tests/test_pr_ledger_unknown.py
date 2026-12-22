@@ -23,7 +23,7 @@ class SelectionStore(FakeStore):
         self.sql.executescript('''
             ATTACH DATABASE ':memory:' AS merger_handoff;
             CREATE TABLE merger_handoff.pr_ingest_pr
-                (pr INTEGER PRIMARY KEY, observed_at INTEGER, sweep INTEGER, reason TEXT, head TEXT);
+                (pr INTEGER PRIMARY KEY, first_seen INTEGER, observed_at INTEGER, sweep INTEGER, reason TEXT, head TEXT);
             CREATE TABLE merger_handoff.pr_ingest_gone
                 (pr INTEGER PRIMARY KEY, observed_at INTEGER, state TEXT, released_at TEXT, retired_at TEXT);
             CREATE TABLE merger_handoff.pr_ingest_state (complete_sweep INTEGER);
@@ -40,6 +40,7 @@ class SelectionStore(FakeStore):
 
     def select(self, query):
         return self.sql.execute(query.replace('SELECT FROM', 'SELECT 1 FROM')
+                                .replace('json_agg(x.pr ORDER BY x.attempted_at, x.pr)', 'json_agg(x.pr)')
                                 .replace('json_agg(', 'json_group_array(')).fetchall()
 
     def save(self, rows, refresh_merged=False):
@@ -50,8 +51,11 @@ class SelectionStore(FakeStore):
                 continue
             self.observation += 1
             self.rows[r['pr']] = r
-            self.sql.execute('INSERT OR REPLACE INTO merger_handoff.pr_ingest_pr VALUES (?, ?, ?, ?, ?)',
-                             (r['pr'], self.now(), self.state['sweep'], r.get('reason'), r['head']))
+            seen = self.now()
+            self.sql.execute('''INSERT INTO merger_handoff.pr_ingest_pr VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT (pr) DO UPDATE SET observed_at = excluded.observed_at, sweep = excluded.sweep,
+                    reason = excluded.reason, head = excluded.head''',
+                             (r['pr'], seen, seen, self.state['sweep'], r.get('reason'), r['head']))
             if r.get('gone'):
                 self.sql.execute('INSERT OR REPLACE INTO merger_handoff.pr_ingest_gone VALUES (?, ?, ?, NULL, NULL)',
                                  (r['pr'], self.tick, r['gone']['state']))
@@ -66,7 +70,8 @@ class SelectionStore(FakeStore):
             if got:
                 self.attempts.append(got[0][0])
             return str(got[0][0]) if got else ''
-        if query.startswith("SELECT coalesce(json_agg(x.pr), '[]')"):
+        if query.startswith(("SELECT coalesce(json_agg(x.pr ORDER BY x.attempted_at, x.pr), '[]')",
+                             "SELECT coalesce(json_agg(x.pr), '[]')")):
             return self.select(query)[0][0]
         if query == ledger.VANISHED_SQL:
             return self.select(query.replace('json_agg(x.pr ORDER BY x.pr)', 'json_agg(x.pr)'))[0][0]
@@ -148,6 +153,33 @@ class UnknownRereadTest(unittest.TestCase):
         self.assertEqual(self.store.rows[1]['gone']['state'], 'CLOSED')
         self.assertEqual(self.store.hidden(), [])
 
+    def test_reason_change_to_file_cap_stays_queued_until_closed(self):
+        self.retarget_unknown()
+        self.gh.prs[1]['files'] = [(f'proofs/p{i}.lean', 'ADDED') for i in range(3000)]
+        self.assertEqual(self.reread(), [1])   # a successful cap probe changes the reason, not the hold
+        self.assertEqual(self.store.hidden(), [dict(pr=1, reason='too-many-files')])
+        self.gh.prs[1].update(open=False, no_list=False, files=[('proofs/a.lean', 'ADDED')])
+        self.assertFalse(self.gh.listed(1, ('OPEN', 'CLOSED', 'MERGED')))
+        self.assertEqual(json.loads(self.store(ledger.VANISHED_SQL)), [])
+        self.assertEqual(self.reread(), [1])
+        self.assertEqual(self.store.rows[1]['gone']['state'], 'CLOSED')
+        self.assertEqual(self.store.hidden(), [])
+        self.assertEqual(self.reread(), [])
+
+    def test_reason_change_between_selection_and_attempt_does_not_skip(self):
+        self.retarget_unknown()
+        self.gh.prs[1].update(open=False, no_list=False)
+
+        def db(query, **kwargs):
+            if query == ledger.unknown_attempt_sql(1):
+                self.store.save([dict(self.store.rows[1], reason='too-many-files')])
+            return self.store(query, **kwargs)
+
+        self.assertEqual(ledger.read_unknown('.', 'o/r', self.budget, self.gh, db, 'f' * 40,
+                                             clock=lambda: T0, sleep=no_sleep), [1])
+        self.assertEqual(self.store.attempts, [1])
+        self.assertEqual(self.store.hidden(), [])
+
     def test_merged_unknown_rotates_then_recovers_final_blobs(self):
         self.retarget_unknown()
         self.gh.prs[1]['base'] = 'main'
@@ -177,9 +209,9 @@ class UnknownRereadTest(unittest.TestCase):
         self.store.sql.execute("INSERT INTO merger_handoff.pr_ingest_gone VALUES (8, 8, 'MERGED', NULL, 'now')")
         self.assertEqual(self.reread(), [1, 2])
         self.assertEqual(self.reread(), [3, 4])
-        self.assertEqual(self.reread(), [1, 2])
+        self.assertEqual(self.reread(), [6, 1])
         with patch.dict(os.environ, OMA_LEDGER_UNKNOWN_REREADS='1'):
-            self.assertEqual(self.reread(), [3])
+            self.assertEqual(self.reread(), [2])
 
     def test_off_is_noop_even_with_invalid_config_and_bootstrap_reads_nothing(self):
         for value in ('', '0', 'true', None):
@@ -274,6 +306,46 @@ class UnknownRereadTest(unittest.TestCase):
         self.assertEqual((deadlines, progress), (3, [3, 3, 3, 1]))
         self.assertEqual(len(self.store.catchups), 10)
         self.assertTrue(all(len(p['prs']) == 1 for p in self.store.catchups))
+
+    def test_every_open_row_is_reread_within_n_cycles_under_deadline_pressure(self):
+        nrows = 6   # N: all remain OPEN; the real spacing deadline interrupts each selected batch
+        with redirect_stdout(io.StringIO()):
+            for n in range(1, nrows + 1):
+                self.add_unknown(n, count=2999 if n % 2 else 1)
+                self.gh.prs[n].update(open=True, no_list=not n % 2, base='main' if n % 2 else 'other')
+        # Another reader may change the reason without resolving the unknown paths.
+        self.store.sql.execute("UPDATE merger_handoff.pr_ingest_pr SET reason = 'too-many-files' WHERE pr = 2")
+        attempts, cycles, deadlines = [], [], 0
+        with patch.dict(os.environ, OMA_LEDGER_UNKNOWN_REREADS='10'), redirect_stdout(io.StringIO()):
+            for cycle in range(2 * nrows):
+                # An ordinary sweep/catch-up keeps refreshing this OPEN row. That must not postpone its turn.
+                self.store.save([self.store.rows[nrows]])
+                before, calls = len(self.store.attempts), len(self.gh.calls)
+                try:
+                    self.timed_reread(1)
+                except ledger.Deadline:
+                    deadlines += 1
+                current = self.store.attempts[before:]
+                self.assertTrue(1 <= len(current) < nrows)
+                self.assertEqual([c['m0'] for c in self.gh.calls[calls:] if 'm0' in c], current)
+                attempts.extend(current)
+                cycles.append(set(current))
+                if cycle + 1 >= nrows:
+                    self.assertEqual(set.union(*cycles[-nrows:]), set(range(1, nrows + 1)))
+        self.assertEqual(attempts, [i % nrows + 1 for i in range(len(attempts))])
+        self.assertEqual(deadlines, 2 * nrows)
+        self.assertEqual(len(self.store.hidden()), nrows)
+        self.assertEqual(len(self.store.catchups), 2 * nrows - 1)
+        self.assertTrue(all(len(p['prs']) == 1 for p in self.store.catchups))
+
+    def test_new_arrivals_and_observations_do_not_jump_an_older_attempt(self):
+        self.add_unknown(1, count=1)
+        self.gh.prs[1].update(open=True, no_list=True)
+        self.assertEqual(self.reread(), [1])
+        for n in range(2, 5):
+            self.add_unknown(n, count=1)
+            self.store.save([self.store.rows[1]])
+        self.assertEqual(json.loads(self.store(ledger.unknown_rereads_sql(4))), [1, 2, 3, 4])
 
     def test_single_oversize_attempt_rotates_without_changing_its_observation(self):
         self.add_unknown(1)

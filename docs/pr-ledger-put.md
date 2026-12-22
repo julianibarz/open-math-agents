@@ -525,11 +525,17 @@ ids must treat every `merged` row as a filing (safe; merged paths then stay held
 grant block). This optional table stores only retry scheduling; it does not reset observations, holds, or the
 publication generation. Without the table/grants, an enabled recovery step fails closed. The switch-off path
 does not access it. Run the ledger with `OMA_LEDGER_UNKNOWN_PATHS=1`.
-After a complete sweep, it rereads live unknown PRs by number on **any base**, even if they already have a
-`pr_ingest_gone` observation. `OMA_LEDGER_UNKNOWN_REREADS` sets the maximum number selected per cycle
-(default **10**, integer **1–200**; invalid values fail the step). Ordering uses the later of the last observation
-and retry attempt, oldest first. Each attempt is persisted before its first GitHub request, so even a PR that
-cannot finish within one run rotates behind unattempted PRs in later runs. Each completed PR commits immediately;
+After a complete sweep, it rereads every live PR with a PR-level reason by number on **any base**, even if it
+already has a `pr_ingest_gone` observation. Changing `unknown-paths` to `too-many-files` (or another reason) does
+not remove it from recovery; selection and attempt rechecks use the same rule. A complete list or a terminal
+release removes it. `OMA_LEDGER_UNKNOWN_REREADS` sets the maximum number selected per cycle
+(default **10**, integer **1–200**; invalid values fail the step). Ordering uses the last persisted attempt,
+falling back to immutable `first_seen` before the first attempt, then PR number. Fresh observations never
+postpone recovery. For a queue of **N** unresolved PRs, every PR gets an attempt within **N recovery cycles**
+provided each cycle can start at least one attempt; more capacity shortens that bound. This bounds attempts,
+not successful reads during an outage, and excludes cycles stopped before recovery. Each attempt is persisted
+before its first GitHub request, so even a PR that cannot finish within one run rotates in later runs.
+Each completed PR commits immediately;
 an interrupted PR keeps its previous observation, paths and hold. No partial file list is recorded as complete.
 These reads share the usual GitHub budget, spacing and deadline, and run once per cycle, independently of the
 catch-up cadence. A recovery step also caps **all requests at 400**, including file pages, rename checks, merge
@@ -772,12 +778,15 @@ Until step 4 completes the site reads UNKNOWN, which is the safe answer.
   list cannot bound all paths it may change, including rename sources and paths absent from main. The existing
   `hidden` gate sends a contract-12 invalidate; the receiver reads UNKNOWN for every path. An unacknowledged
   invalidate stays owed (exit 7). Collection continuing does not permit publication.
-  Live unknown PRs are also reread by number on any base, oldest observation first, at most
+  Every live PR with a PR-level reason is also reread by number on any base, oldest attempt first (initially
+  `first_seen`, with PR number breaking ties), at most
   `OMA_LEDGER_UNKNOWN_REREADS` per cycle (default 10, range 1–200), including records already marked gone or merged.
+  Reason changes and fresh observations never postpone recovery; section 8 describes the cycle bound.
   A complete read replaces the reason; a recorded CLOSED PR holds nothing under r13; a still-unknown merged PR
   stays hidden until the site's verified usable main contains its merge commit and it retires. Recovery requires the ordinary
   sweep/catch-up/main checks and an acknowledged seed. Disabling the option never clears stored reasons.
-  Section 8 gives the operator release path. No wire, schema or receiver changes; no workflow enables this option.
+  Section 8 gives the operator release path and optional migration 041 prerequisites. No wire or receiver changes;
+  no workflow enables this option.
 - **Merged rows**: `merged: true` only when every hold of the path is a merged PR and the latest merge is known;
   merges in the same second with different blobs, or any other hold beside them, give a plain filing at
   min(the earliest hold, `from_at`) with the latest merged PR (r12: held for every receipt the site can read, as

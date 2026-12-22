@@ -1212,12 +1212,17 @@ def read_vanished(root, repo, budget, read, db, main, clock=utc_now, sleep=None,
     return [r['pr'] for r in rows]
 
 
+# The same eligibility rule for selection and attempt: every live PR-level reason hides publication. A changed
+# reason (e.g. unknown-paths -> too-many-files) is not resolution. Only a complete list or terminal release is.
+UNKNOWN_PENDING_SQL = f'SELECT r.pr, r.first_seen FROM ({LIVE_SQL}) r WHERE r.reason IS NOT NULL'
+
+
 def unknown_rereads_sql(limit):
-    """Live unknown PRs on any base, oldest observation/attempt first, including interrupted attempts."""
-    return ("SELECT coalesce(json_agg(x.pr), '[]') FROM (SELECT r.pr "
-            f"FROM ({LIVE_SQL}) r LEFT JOIN merger_handoff.pr_ingest_unknown_retry q ON q.pr = r.pr "
-            "WHERE r.reason = 'unknown-paths' "
-            'ORDER BY greatest(r.observed_at, coalesce(q.attempted_at, r.observed_at)), r.pr '
+    """Oldest attempt first; ordinary observations never postpone recovery. PR number breaks ties."""
+    return ("SELECT coalesce(json_agg(x.pr ORDER BY x.attempted_at, x.pr), '[]') "
+            'FROM (SELECT r.pr, coalesce(q.attempted_at, r.first_seen) AS attempted_at '
+            f'FROM ({UNKNOWN_PENDING_SQL}) r LEFT JOIN merger_handoff.pr_ingest_unknown_retry q ON q.pr = r.pr '
+            'ORDER BY attempted_at, r.pr '
             f'LIMIT {int(limit)}) x;')
 
 
@@ -1226,8 +1231,7 @@ def unknown_attempt_sql(number):
     Recheck liveness in case another writer resolved/released the PR after selection. Migration 041 is opt-in."""
     return ('SET synchronous_commit = on;\n'
             'INSERT INTO merger_handoff.pr_ingest_unknown_retry AS q (pr, attempted_at) '
-            f"SELECT r.pr, clock_timestamp() FROM ({LIVE_SQL}) r "
-            f"WHERE r.pr = {int(number)} AND r.reason = 'unknown-paths' "
+            f'SELECT r.pr, clock_timestamp() FROM ({UNKNOWN_PENDING_SQL}) r WHERE r.pr = {int(number)} '
             'ON CONFLICT (pr) DO UPDATE SET attempted_at = greatest(q.attempted_at, excluded.attempted_at) '
             'RETURNING pr;')
 
@@ -1237,7 +1241,9 @@ def read_unknown(root, repo, budget, read, db, main, clock=utc_now, sleep=None, 
     Closed/released/retired PRs are not live. Complete lists clear the global unknown hold; CLOSED and MERGED
     keep the normal release/retirement rules. Commit each completed PR before starting the next; an interrupted
     PR keeps its old observation and paths but rotates via 041's durable scheduling table. Failed reads still
-    fail the step; every request also uses the run's budget, spacing and deadline."""
+    fail the step; every request also uses the run's budget, spacing and deadline. With at most N queued PRs and
+    at least one attempt per recovery cycle, every unresolved PR is attempted within N cycles, even if other
+    readers keep refreshing its observation. This bounds attempts, not successful reads during an outage."""
     if os.environ.get('OMA_LEDGER_UNKNOWN_PATHS') != '1':
         return []   # off: no config parsing, database/GitHub calls, writes or output
     limit = int(os.environ.get('OMA_LEDGER_UNKNOWN_REREADS', str(UNKNOWN_REREADS)))
