@@ -109,23 +109,32 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
      one `diff-tree -r --no-renames --name-only` per distinct env and LIVE, using NUL-separated paths,
      with `GIT_NO_LAZY_FETCH=1`, then match each row's paths in Bash:
      - the root's `content/proposals/<root>.json` and `content/physics/problems/<root>.json`;
-     - the whole statement/reduction prerequisite chain to the root (at most 32 hops);
+     - the whole filename-derived statement/reduction prerequisite chain to the root (at most 32 hops), **union**
+       the signed record's `prereqs`: an array of safe relative `statements/<name>.lean` or
+       `reductions/<name>.lean` paths, including extra/transitive imports and colliding module spellings. Missing
+       `prereqs` means an empty extra list; null, non-arrays, non-string members, absolute paths, nested paths and
+       other file kinds hold the row. An empty list cannot remove the structural chain;
      - `tools/lint.py` for every file kind, and `tools/large_proofs.txt` for proofs;
      - `data/catalog.json`, `data/extra.json`, `data/extra2.json`, `data/extra3.json.gz`, `data/placeholders.json`;
      - `tools/check.sh`, `tools/oma_guard.lean`, `tools/oma_audit.lean`, `tools/oma_stage.lean`,
        `tools/step-disproofs-enabled`, and `tools/proof_checkout.py`.
      Additions, removals and mode changes count. Empty catalogue output, empty/self/cyclic or overlong prerequisite
-     chains, and helper/grep/tree-read errors hold definitively. No checker or catalogue blob is fetched/read.
+     chains, and helper/grep/tree-read errors hold inconclusively. No checker or catalogue blob is fetched/read.
      The check runs again after main moves, including before reporting a recovered push whose response was lost.
-   - **Changed or definitively unreadable basis:** `basis_changed` holds the row, logs a warning, and adds it to
-     `$BC/mirror.skip` for the job. This includes missing signed environments and a readable env demonstrably
-     outside LIVE's history after excluding a stale LIVE and uncertainty at the shallow boundary. Held rows are
-     never mirrored or reported.
-   - **Inconclusive ancestry:** an env outside the bounded window or unavailable, an env ahead of LIVE, clock-skew
-     ambiguity, a missing acceptance date supporting only a negative result, budget/deadline exhaustion, or a fetch/init failure/timeout holds the row (`basis_unchecked`)
-     without adding it to `mirror.skip`. Retry on the next pass. Ancestry decisions are specific to `(env, LIVE)`;
-     tree availability, commit timestamps and row watched-path lists are reused across LIVE changes. Failed fetches
-     retry in a later round or pass; a failed shared graph attempt is not repeated for every row.
+   - **Changed basis:** only direct evidence that a watched tree entry differs between env and LIVE causes an
+     immediate `basis_changed` entry in `$BC/mirror.skip`. This comparison can reject a row even when ancestry is
+     inconclusive. Held rows are never mirrored or reported.
+   - **Inconclusive basis:** non-ancestry, missing commits, shallow boundaries, timestamp doubts, Git errors,
+     malformed prerequisites and fetch timeouts all hold the row as `basis_unchecked`. Ancestry alone never
+     skip-lists a row. A row/reason counter in `$BC/mirror.inconclusive` survives later invocations. It advances at
+     most once per invocation, even across rounds and LIVE/push retries. The same reason must recur on consecutive
+     checking passes; a gap restarts its streak. Only after **both** `ACCEPT_MIRROR_INCONCLUSIVE_PASSES` (default 12)
+     and `ACCEPT_MIRROR_INCONCLUSIVE_HOURS` (default 24 elapsed hours since the streak began) are satisfied does
+     `basis_inconclusive_limit:<reason>` enter the job's skip list. This still leaves the receipt pending for review.
+     Passing the env/LIVE basis check (including rows that land or are already on main) clears all its counters.
+     State writes use a temporary file and atomic rename in `$BC`; at most 10,000 row/reason records are retained,
+     evicting the least recently observed first. Eviction can only delay skipping. Keep `$BC` across passes, and
+     use one mirror writer per `$BC`/workspace.
    - **Same blob already on main:** reported with `already: true`, and no commit is made for it.
    - **Other bytes on main:** this is a `mirror_conflict`. The tool logs it, adds a warning annotation with the commit
      that set main's bytes, and leaves the file pending. It is not looked at again in this job (`$BC/mirror.skip`). The
@@ -176,42 +185,45 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   job fails at its first step.
 - The clone is `--depth 500`, blob-less, capped at 7 minutes and tried once more, and every fetch of main is
   `--depth=500` too. The merger's turn reads main's last 200 first-parent commits and the push gap its last hour.
-  Older accepted environments use one temporary bare commit-graph repo under `$BC`, initialized before it is
-  assigned and removed by EXIT/INT/TERM traps. Its initial fetch is
+  Older accepted environments use a temporary bare commit-only graph under `$BC`, initialized before it is
+  assigned and removed by EXIT/INT/TERM traps. The **base window is always considered first**:
   `fetch --filter=tree:0 --shallow-since=<oldest pending acceptedAt minus one day> origin +$LIVE:refs/heads/main`.
-  No window is set for an empty batch. The window widens when later rounds contain older acceptances. Once an env
-  commit is fetched, its committer timestamp can widen the window to one hour before that timestamp, bounded at
-  30 days before the oldest acceptance seen. A wider window refetches the same graph even if LIVE has not moved.
-  Thus an unchanged row can recover on this or a later pass, including when the environment predates acceptance
-  by several days. Successful history is otherwise fetched once per LIVE, with the force refspec. No depth
-  escalation or commit-count ceiling remains. An already local env provably ancestral in the 500-deep workspace
-  needs no history fetch.
+  Every cutoff is clamped to at most `ACCEPT_MIRROR_HISTORY_DAYS` (default **7 days**, configurable 1–365) before
+  the current time. Acceptance dates older than the cap never enlarge the base fetch. No window is set for an empty batch. Missing, invalid, pre-2000 or over a day in the future
+  acceptance dates use the capped window, never epoch zero. An env provably ancestral in the 500-deep workspace
+  needs no graph fetch.
 
-  Missing, invalid, pre-2000 or over a day in the future `acceptedAt` uses seven days before the run started
-  (plus the one-day margin), never `--shallow-since=@0`. Such a fallback never justifies a negative ancestry result. Positive ancestry
-  proofs still pass. No isolated env commit is copied into the graph. An absent env is definitively off-main only
-  when the graph has full history, or its timestamp is more than one hour beyond both the fetched cutoff and the
-  newest actual shallow boundary. Envs newer than LIVE or known to descend from it remain inconclusive; raw parent
-  edges are also checked because a depth-1 env fetch hides them from workspace merge-base. Git ancestry errors,
-  including exit 128, remain inconclusive. These timestamp checks conservatively hold rows near clock-skew gaps.
+  Only after the base fetch, recovered env timestamps may request one combined widening to one hour before the
+  oldest in-cap timestamp. Envs requiring an older window hold for that pass and never widen the shared fetch.
+  Widening uses a separate candidate repo: failure/timeout discards the candidate and its locks, retaining the
+  working base graph. Each round recomputes the base cutoff; a failed widening never sticks for later rounds or
+  passes. Ancestry checks accept only positive proofs. A negative, missing commit, shallow boundary, skewed clock
+  or Git error stays inconclusive even when the graph appears complete. No isolated env commit is copied into it.
 
   Env trees already present in the workspace are reused with lazy fetch disabled; otherwise fetch only that env:
   `git -c fetch.negotiationAlgorithm=noop fetch --depth=1 --filter=blob:none --no-write-fetch-head origin <env>`.
   Main's workspace history stays 500 deep. Every Git operation, including the switch's lazy fetch, inherits one
-  authorization header. All `http.*extraheader` values are read, and Git's URL matcher selects the effective scope
-  against the actual origin URL. Empty values reset earlier values; later non-auth headers do not hide auth.
-  Every matching scope (including repository-specific keys) is reset before installing GH_TOKEN, or the workspace's
-  effective authorization when GH_TOKEN is unset. Credentials use `GIT_CONFIG_COUNT/KEY/VALUE`, never argv.
+  authorization header. Git's own URL matcher compares scopes in config order; an earlier less-specific header
+  can remain active until an empty reset. Every matching scope is reset before installing GH_TOKEN, or the
+  workspace authorization when GH_TOKEN is unset. With no matching scoped header, the credential uses
+  `http.<origin-url>.extraheader`, never the unscoped key. Non-HTTP origins do not undergo HTTP URL matching.
+  Credentials use `GIT_CONFIG_COUNT/KEY/VALUE`, never argv. Tests use real Git HTTP requests and `GIT_TRACE_CURL`
+  to count Authorization headers, including mixed unscoped/scoped configurations.
 
   Each new round or changed LIVE gets a fresh 120-second network budget, capped by the run deadline with 65 seconds
-  reserved for the final site check and push. The shared graph fetch gets first use, up to 90 seconds; per-env tree
-  fetches divide what remains, counting only envs missing trees after workspace fast paths. Each tree attempt gets
-  5–15 seconds; with fewer than five seconds available it is deferred. One slow env cannot consume the whole
-  allowance. Newly learned timestamps are combined into one widening refetch. Fetches use `timeout -k 5`; a failed
-  graph fetch leaving a lock discards that temporary repo so later rounds can recreate it. Local graph checks remain
-  usable after the network budget is spent (10-second local timeout, bounded by the deadline). Changed-path lists
-  are computed once per env/LIVE, not once per row or watched path; immutable tree and watched-path caches survive
-  retries. Inconclusive rows remain pending without entering the job's skip list.
+  reserved for the final site check and push. The shared graph fetch gets first use, up to 90 seconds. Then envs
+  missing trees are processed **oldest acceptance first**, each with `ACCEPT_MIRROR_ENV_S` (default **60 seconds**,
+  configurable 1–3600), capped at the remaining budget. There is no per-env division or artificial 5-second floor.
+  Once the budget is exhausted, no more network attempts start; deferred rows are inconclusive and counted for
+  the next pass. Successfully fetched trees remain in the persistent workspace, allowing later passes to reach
+  the remaining envs. Local ancestry checks still run after network exhaustion (10-second timeout, bounded by the
+  deadline). Fetches use `timeout -k 5`; failed graph candidates are discarded, and a killed env fetch's workspace
+  `shallow.lock` is recovered after the fetch exits and before the next `fetch_main`, including after a restart.
+  The workspace must be exclusive to this serial mirror, with no concurrent Git writers.
+
+  Changed-path lists are computed once per distinct env/LIVE, never once per row or watched path; immutable tree
+  and signed-row watched-path caches survive LIVE retries. The retry threshold knobs accept 1–10,000 passes and
+  0–8,760 hours respectively. Invalid knob values use their defaults.
 - Inside a run, the tool is called every 5 minutes. Exit 3 (a switch) and exit 5 (a failed report) wait the same 5
   minutes as exit 0, so the job never restarts (and clones) in a tight loop.
 - When that variable is 1, the loop's shard 0 starts the job. After that, each run starts its own next run.
