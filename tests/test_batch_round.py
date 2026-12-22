@@ -969,10 +969,9 @@ esac
                 self.assertEqual(result.returncode == 0, available, result.stdout + result.stderr)
                 self.assertEqual((self.out / "checkpoint-ok").exists(), available)
 
-    def test_hold_verification_fails_closed_only_in_strict_mode(self):
+    def hold_fixture(self):
         head = "d" * 40
         self.previous["done.tsv"] += f"3\t{head}\t1797870000\tproofs/P3.lean\n"
-        done = self.previous["done.tsv"]
         hold = f"3.{head}\tP3\tv1 3 {head} P3 {'e' * 40} - - 1797897000\n"
         gh = self.bin / "gh"
         gh.write_text(gh.read_text().replace("if mode == 'holds': sys.exit(1)",
@@ -989,15 +988,66 @@ elif 'show' in sys.argv:
     print('{"flagged": []}' if mode == 'flags' else '{"flagged": {"P3": {}}}')
 else: sys.exit(1)
 ''')
+        return head, hold
+
+    def check_successive_hold_censuses(self, head):
+        saved = None
+        for _ in range(2):
+            result = self.run_census()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            for marker in ("prev-ok", "artifacts-ok", "checkpoint-ok", "rejections-ok"):
+                self.assertEqual((self.out / marker).read_text(), "ok\n")
+            row = next(row.split("\t") for row in (self.out / "done.tsv").read_text().splitlines()
+                       if row.startswith(f"3\t{head}\t"))
+            self.assertGreater(int(row[2]), 1797897540)  # observation follows the merger checkpoint
+            self.assertNotIn(f"3\t{head}\t", (self.out / "recheck.tsv").read_text())
+            if saved is not None:
+                self.assertEqual(row, saved)  # observing the hold again never resets its wait
+            saved = row
+            self.previous = {path.name: path.read_text() for path in self.out.iterdir() if path.is_file()}
+        return saved
+
+    def test_first_observed_green_hold_survives_two_strict_censuses(self):
+        head, hold = self.hold_fixture()
+        self.previous["done.tsv"] = ""
+        (self.t / "holds").write_text(hold)
+        gh = self.bin / "gh"
+        gh.write_text(gh.read_text().replace("elif 'check-proof.yml/runs?' in url:",
+            "elif 'check-proof.yml/runs?' in url:\n"
+            "    if 'status=success' in url:\n"
+            f"        print('check-proof #3\\t{head}\\t2026-12-21T23:30:00Z\\tsuccess')"))
+        self.assertEqual(self.check_successive_hold_censuses(head)[3], "green")
+
+    def test_fresh_batch_hold_survives_two_strict_censuses(self):
+        head, hold = self.hold_fixture()
+        self.previous["done.tsv"] = f"3\t{head}\t{int(time.time())}\tproofs/P3.lean\n"
+        (self.t / "holds").write_text(hold)
+        self.assertEqual(self.check_successive_hold_censuses(head)[3], "proofs/P3.lean")
+
+    def test_context_free_hold_survives_two_strict_censuses(self):
+        head, _ = self.hold_fixture()
+        self.previous["done.tsv"] = f"3\t{head}\t{int(time.time())}\tproofs/P3.lean\n"
+        (self.t / "holds").write_text(f"3.{head}\tP3\t\n")
+        self.assertEqual(self.check_successive_hold_censuses(head)[3], "proofs/P3.lean")
+
+    def test_hold_verification_fails_closed_only_in_strict_mode(self):
+        head, hold = self.hold_fixture()
+        done = self.previous["done.tsv"]
         for strict in ("0", "1"):
             self.env["BATCH_CENSUS_STRICT"] = strict
-            for failure in ("", "read", "flags", "row", "duplicate", "time", "success"):
+            for failure in ("", "read", "flags", "row", "context-free-truncated", "context-free-duplicate",
+                            "duplicate", "time", "zero-stamp", "zero-observation", "success"):
                 with self.subTest(strict=strict, failure=failure):
                     self.env["HOLD_FAILURE"] = failure
                     self.previous["done.tsv"] = done.replace("proofs/P3.lean", "green") if failure == "success" else done
+                    if failure == "zero-observation":
+                        self.previous["done.tsv"] = done.replace("1797870000", "0")
                     self.previous["rej.tsv"] = f"3\t{head}\tnot-a-date\tgreen\n" if failure == "success" else ""
                     (self.t / "holds").write_text("truncated\n" if failure == "row" else
+                                                 f"3.{head}\tP3\t" if failure == "context-free-truncated" else
+                                                 f"3.{head}\tP3\t\n" * 2 if failure == "context-free-duplicate" else
                                                  hold.replace("1797897000", "9999999999") if failure == "time" else
+                                                 hold.replace("1797897000", "0000000000") if failure == "zero-stamp" else
                                                  hold * (2 if failure == "duplicate" else 1))
                     result = self.run_census()
                     failed = strict == "1" and bool(failure)

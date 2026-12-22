@@ -480,6 +480,9 @@ def active_holds():
                 m = re.fullmatch(r"([1-9][0-9]{0,8})\.([0-9a-f]{40})\t([A-Za-z0-9_.'-]+)\t"
                                  r"v1 \1 \2 \3 [0-9a-f]{40} (?:-|[0-9a-f]{40}) - ([0-9]{10})\n", row)
                 if not m:
+                    # The merger emits an empty context when no stable .ctx was saved.
+                    if re.fullmatch(r"([1-9][0-9]{0,8})\.([0-9a-f]{40})\t([A-Za-z0-9_.'-]+)\t\n", row):
+                        continue
                     if strict:
                         raise ValueError("invalid hold row")
                     continue
@@ -491,10 +494,12 @@ def active_holds():
                 if mark not in ("green", f"proofs/{problem}.lean"):
                     continue
                 stamp = int(stamp)
-                if not (0 < when <= checkpoint_time and 0 < stamp <= checkpoint_time):
+                if when <= 0 or not (0 < stamp <= checkpoint_time):
                     if strict:
                         raise ValueError("invalid hold timestamps")
                     continue
+                if when > checkpoint_time:
+                    continue  # a census observation or batch answer can postdate the checkpoint
                 # For green, when is first observation, which can lag the hold.
                 # A path can be a later batch answer, so keep its time bound.
                 if mark != "green" and when > stamp:
