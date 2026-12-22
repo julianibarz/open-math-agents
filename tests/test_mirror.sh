@@ -3,19 +3,59 @@
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+export OMA_MIRROR_ENV_FILE="$T/no-production-env"
 FAILS=0
 fail() { echo "FAIL: $*" >&2; FAILS=$((FAILS + 1)); }
 export FX=$T REAL_GIT=$(command -v git) REAL_CP=$(command -v cp) GIT_ALLOW_PROTOCOL=file
+export REAL_TIMEOUT=$(command -v timeout)
+# Only synthetic secrets are used, including config metacharacters to test escaping.
+export FIXTURE_WRITE_SECRET='write-secret-"-\-fixture' FIXTURE_READ_SECRET='read-secret-"-\-fixture'
+export FIXTURE_TOKEN='github-token-fixture'
+export FIXTURE_BASIC=$(printf 'x-access-token:%s' "$FIXTURE_TOKEN" | base64 | tr -d '\n')
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 mkdir -p "$T/bin" "$T/store" "$T/mnt/oma" "$T/workspace" "$T/runtime"
 cat > "$T/bin/git" <<'GIT'
 #!/usr/bin/env bash
+for secret in "$FIXTURE_WRITE_SECRET" "$FIXTURE_READ_SECRET" "$FIXTURE_TOKEN" "$FIXTURE_BASIC"; do
+  if [[ $* == *"$secret"* ]]; then echo 'git argv leaked credentials' >> "$FX/violations"; exit 99; fi
+done
 [[ $* != *" remote get-url "* ]] || exec "$REAL_GIT" "$@"
+if [[ ${TRUNCATE_BUNDLE:-0} == 1 && $* == *' bundle create '* ]]; then
+  "$REAL_GIT" "$@" || exit
+  while (( $# )); do
+    if [[ $1 == create ]]; then
+      python3 - "$2" <<'PYTRUNCATE'
+import pathlib,sys
+p=pathlib.Path(sys.argv[1]); p.write_bytes(p.read_bytes()[:-20])
+PYTRUNCATE
+      exit 0
+    fi
+    shift
+  done
+fi
+if [[ ${FAIL_BUNDLE_CREATE:-0} == 1 && $* == *' bundle create '* ]]; then
+  while (( $# )); do
+    if [[ $1 == create ]]; then printf partial > "$2"; exit 1; fi
+    shift
+  done
+fi
 for a in "$@"; do
   case "$a" in
     fetch)
       echo "fetch $*" >> "$FX/calls"
+      if [[ ${CHECK_PRODUCER:-0} == 1 ]]; then
+        [[ $(stat -c %a "$GIT_CONFIG_GLOBAL") == 600 ]] || { echo 'git config mode' >> "$FX/violations"; exit 99; }
+        echo "$GIT_CONFIG_GLOBAL" >> "$FX/credential-files"
+        if [[ ${EXPECT_GITHUB_TOKEN:-0} == 1 ]]; then
+          [[ $(<"$GIT_CONFIG_GLOBAL") == *"extraHeader = Authorization: Basic $FIXTURE_BASIC"* ]] || { echo 'missing token header' >> "$FX/violations"; exit 99; }
+        else
+          ! grep -q extraHeader "$GIT_CONFIG_GLOBAL" || { echo 'anonymous fetch authenticated' >> "$FX/violations"; exit 99; }
+        fi
+        [[ $* == *"+refs/heads/main:refs/heads/main"* && $* != *--depth* && $* != *--filter* ]] || exit 99
+        n=$(cat "$FX/fetch-count" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$FX/fetch-count"
+        if (( n <= ${FETCH_FAILURES:-0} )); then echo 'HTTP 429: too many requests' >&2; exit 128; fi
+      fi
       [[ ${FAIL_FETCH:-0} != 1 ]] || exit 128
       [[ ${NOOP_FETCH:-0} != 1 ]] || exit 0 ;;
     ls-remote)
@@ -26,24 +66,78 @@ for a in "$@"; do
       if [[ $* == *'https://github.com/o/r'* ]]; then echo github-clone >> "$FX/calls"; fi ;;
   esac
 done
-exec "$REAL_GIT" -c "url.file://$FX/origin.git.insteadOf=https://github.com/o/r" "$@"
+exec "$REAL_GIT" -c "url.file://$FX/origin.git.insteadOf=https://github.com/o/r" \
+  -c "url.file://$FX/origin.git.insteadOf=https://github.com/lefttosolve2/open-math-agents" "$@"
 GIT
 cat > "$T/bin/curl" <<'CURL'
-#!/usr/bin/env bash
-out=; limit=; url=${!#}
-while (( $# )); do
-  case "$1" in
-    --output) out=$2; shift;;
-    --max-filesize) limit=$2; shift;;
-  esac
-  shift
-done
-name=${url##*/}; echo "download $name" >> "$FX/calls"
-if [[ ${CURL_FAIL_ONCE:-0} == 1 && ! -f $FX/curl.failed ]]; then touch "$FX/curl.failed"; exit 22; fi
-[[ -f $FX/store/$name ]] || exit 22
-[[ $(wc -c < "$FX/store/$name") -le $limit ]] || exit 63
-cp "$FX/store/$name" "$out"
+#!/usr/bin/env python3
+import hashlib, json, os, pathlib, shutil, sys
+p = pathlib.Path(os.environ['FX']); args = sys.argv[1:]
+def check(condition, message):
+    if not condition:
+        with (p / 'violations').open('a') as f: f.write(message + '\n')
+        sys.exit(99)
+def arg(flag): return args[args.index(flag) + 1]
+def record(value):
+    with (p / 'calls').open('a') as f: f.write(value + '\n')
+for name in ('FIXTURE_WRITE_SECRET', 'FIXTURE_READ_SECRET', 'FIXTURE_TOKEN', 'FIXTURE_BASIC'):
+    check(not any(os.environ[name] in a for a in args), 'curl argv leaked credentials')
+check(args[0] == '-q', 'ambient curl config enabled')
+check('--user' not in args, 'credentials in argv')
+upload = '--upload-file' in args
+signed = upload or os.environ.get('EXPECT_READ_AUTH') == '1'
+if signed:
+    check('--config' in args and '--aws-sigv4' in args, 'missing signed curl config')
+    config = pathlib.Path(arg('--config'))
+    check(config.stat().st_mode & 0o777 == 0o600, 'curl config mode')
+    with (p / 'credential-files').open('a') as f: f.write(str(config) + '\n')
+    key = 'WRITEKEY' if upload else 'READKEY'
+    secret = os.environ['FIXTURE_WRITE_SECRET' if upload else 'FIXTURE_READ_SECRET']
+    escaped = (key + ':' + secret).replace('\\', '\\\\').replace('"', '\\"')
+    check(config.read_text() == f'user = "{escaped}"\n', 'curl config credentials/escaping')
+    check(arg('--aws-sigv4') == 'aws:amz:auto:s3', 'sigv4 region/service')
+    check('--location' not in args, 'signed redirect enabled')
+else:
+    check('--config' not in args and '--aws-sigv4' not in args, 'public GET authenticated')
+url = args[-1]; name = url.rsplit('/', 1)[-1]
+if upload:
+    check(url == 'https://' + 'a' * 32 + '.r2.cloudflarestorage.com/oma-mirror/' + name, 'R2 URL')
+    src = pathlib.Path(arg('--upload-file')); body = src.read_bytes()
+    headers = [args[i+1] for i, a in enumerate(args) if a == '--header']
+    check('x-amz-content-sha256: ' + hashlib.sha256(body).hexdigest() in headers, 'payload hash')
+    if name == 'manifest.json':
+        check('Cache-Control: no-cache, max-age=0' in headers, 'manifest cache headers')
+        manifest = json.loads(body)
+        bundle = p / 'store' / (manifest['sha256'] + '.bundle')
+        check(bundle.exists() and bundle.stat().st_size == manifest['size'], 'manifest preceded bundle')
+    else:
+        check(name == hashlib.sha256(body).hexdigest() + '.bundle', 'bundle key')
+        check('Cache-Control: public, max-age=31536000, immutable' in headers, 'bundle cache headers')
+    record('upload ' + name)
+    check(arg('--write-out') == '%{http_code}', 'PUT status unchecked')
+    if os.environ.get('REDIRECT_UPLOAD') == '1': print('307', end=''); sys.exit(0)
+    if name != 'manifest.json' and os.environ.get('FAIL_BUNDLE_UPLOAD') == '1': sys.exit(22)
+    shutil.copyfile(src, p / 'store' / name)
+    if name == 'manifest.json' and os.environ.get('LOST_MANIFEST_REPLY') == '1': sys.exit(22)
+    print('200', end='')
+else:
+    check(url == os.environ['OMA_MIRROR_URL'].rstrip('/') + '/' + name, 'base URL was rewritten')
+    record('download ' + name)
+    if os.environ.get('CURL_FAIL_ONCE') == '1' and not (p / 'curl.failed').exists():
+        (p / 'curl.failed').touch(); sys.exit(22)
+    src = p / 'store' / name
+    if not src.exists(): sys.exit(22)
+    if src.stat().st_size > int(arg('--max-filesize')): sys.exit(63)
+    shutil.copyfile(src, arg('--output'))
 CURL
+cat > "$T/bin/timeout" <<'TIMEOUT'
+#!/usr/bin/env bash
+if [[ ${CHECK_PRODUCER:-0} == 1 ]]; then
+  echo "$*" >> "$FX/producer-timeouts"
+  if [[ ${TIMEOUT_FETCH:-0} == 1 && $* == *' fetch '* ]]; then exit 124; fi
+fi
+exec "$REAL_TIMEOUT" "$@"
+TIMEOUT
 cat > "$T/bin/sleep" <<'SLEEP'
 #!/usr/bin/env bash
 echo "sleep $*" >> "$FX/calls"
@@ -54,7 +148,7 @@ exec "$@"
 SUDO
 cat > "$T/bin/cp" <<'COPY'
 #!/usr/bin/env bash
-if [[ ${FAIL_PUBLISH:-0} == 1 && $1 == */main.bundle ]]; then exit 1; fi
+if [[ ${FAIL_PUBLISH:-0} == 1 && $1 == *.bundle ]]; then printf partial > "$2"; exit 1; fi
 exec "$REAL_CP" "$@"
 COPY
 chmod +x "$T/bin/"*
@@ -72,7 +166,7 @@ git -C "$T/seed" tag ignore-tag
 git -C "$T/seed" branch ignore-branch
 git -C "$T/seed" push -q "$T/origin.git" main ignore-branch --tags
 snapshot() {
-  OMA_MIRROR_STATE="$T/state" OMA_MIRROR_STORE=path OMA_MIRROR_PATH="$T/store" OMA_MIRROR_REPO="file://$T/origin.git" \
+  CHECK_PRODUCER=1 OMA_MIRROR_STATE="$T/state" OMA_MIRROR_STORE=path OMA_MIRROR_PATH="$T/store" \
     bash "$ROOT/tools/mirror_snapshot.sh" > "$T/producer.log" 2>&1
 }
 snapshot || fail "initial producer: $(cat "$T/producer.log")"
@@ -89,7 +183,7 @@ git -C "$T/seed" add -A; git -C "$T/seed" commit -qm delta
 git -C "$T/seed" push -q "$T/origin.git" main
 TIP=$(git -C "$T/seed" rev-parse main)
 export WS="$T/mnt/oma/ws" URL=https://github.com/o/r GITHUB_WORKSPACE="$T/workspace" RUNNER_TEMP="$T/runtime"
-export OMA_MIRROR_URL=https://mirror.invalid GITHUB_OUTPUT="$T/output"
+export OMA_MIRROR_URL=https://mirror.example.org/snapshots GITHUB_OUTPUT="$T/output"
 export TODAY=$(date -u +%Y%m%d) RESTORED="oma-ws-v1-$(date -u +%Y%m%d)"
 reset_run() {
   rm -rf "$WS" "$GITHUB_WORKSPACE"; mkdir -p "$GITHUB_WORKSPACE"
@@ -117,12 +211,19 @@ snapshot || fail "incremental producer: $(cat "$T/producer.log")"
 [[ -f $T/state/main.git/producer-marker && $(git -C "$T/state/main.git" rev-parse main) == "$TIP" ]] || fail 'bare repo replaced'
 oldsha=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["sha256"])' "$T/old-manifest")
 [[ -f $T/store/$oldsha.bundle ]] || fail 'old publication removed'
-# Failed producer fetch never publishes a fresh timestamp for an old snapshot.
+# Failed refresh republishes only the last good bytes with unchanged freshness and an increased failure count.
 cp "$T/store/manifest.json" "$T/current-manifest"
 FAIL_FETCH=1 snapshot && fail 'failed producer fetch accepted'
-cmp -s "$T/current-manifest" "$T/store/manifest.json" || fail 'failed snapshot published'
+python3 - "$T" <<'PYTEST' || fail 'failed fetch changed snapshot/freshness or lost failure count'
+import json, pathlib, sys
+p=pathlib.Path(sys.argv[1]); old=json.loads((p/'current-manifest').read_text()); new=json.loads((p/'store/manifest.json').read_text())
+assert new.pop('consecutive_failures') == 1
+old.pop('consecutive_failures'); assert new == old
+assert (p/'state/failures').read_text().strip() == '1'
+PYTEST
+cp "$T/store/manifest.json" "$T/failed-manifest"
 FAIL_PUBLISH=1 snapshot && fail 'failed path upload accepted'
-cmp -s "$T/current-manifest" "$T/store/manifest.json" || fail 'manifest replaced after failed bundle upload'
+cmp -s "$T/failed-manifest" "$T/store/manifest.json" || fail 'manifest replaced after failed bundle upload'
 mutate() { python3 - "$T/store/manifest.json" "$1" <<'PY'
 import datetime, json, sys
 p, case = sys.argv[1:]
@@ -132,21 +233,24 @@ elif case == 'size': m['size'] += 1
 elif case == 'tip': m['tip_sha'] = '1' * 40
 elif case == 'stale': m['created_at'] = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=7)).strftime('%Y-%m-%dT%H:%M:%SZ')
 elif case == 'future': m['created_at'] = '2099-01-01T00:00:00Z'
+elif case == 'fetched_stale': m['fetched_at'] = '2000-01-01T00:00:00Z'
+elif case == 'fetched_future': m['fetched_at'] = '2099-01-01T00:00:00Z'
+elif case == 'failures': m['consecutive_failures'] = -1
 json.dump(m, open(p, 'w'))
 PY
 }
 reset_run; mutate sha; cp "$T/store/$oldsha.bundle" "$T/store/$(printf '%064d' 0).bundle"; run
 (( RC != 0 )) && [[ ! -s $GITHUB_OUTPUT ]] && grep -q 'sha256 mismatch' "$T/log" || fail "bad sha: $(cat "$T/log")"
 ! grep -qE '^(fetch|ls-remote)' "$T/calls" || fail 'bad sha contacted GitHub'
-for bad in stale future size tip; do
+for bad in stale future fetched_stale fetched_future failures size tip; do
   reset_run; mutate "$bad"; run
   (( RC != 0 )) && [[ ! -s $GITHUB_OUTPUT ]] || fail "$bad accepted: $(cat "$T/log")"
   ! grep -qE '^(fetch|ls-remote)' "$T/calls" || fail "$bad contacted GitHub"
-  if [[ $bad == stale || $bad == future ]]; then
+  if [[ $bad == *stale || $bad == *future || $bad == failures ]]; then
     [[ $(grep -c '^download ' "$T/calls") == 1 ]] || fail "$bad downloaded bundle"
   fi
 done
-reset_run; run TIP_MISMATCH=1
+reset_run; run TIP_MISMATCH=1 OMA_MIRROR_VERIFY_TIP=0 OMA_MIRROR_SKIP_TIP_CHECK=1
 (( RC != 0 )) && [[ ! -s $GITHUB_OUTPUT ]] && grep -q 'GitHub tip mismatch' "$T/log" || fail "tip mismatch: $(cat "$T/log")"
 reset_run; run NOOP_FETCH=1
 (( RC != 0 )) && [[ ! -s $GITHUB_OUTPUT ]] && grep -q 'GitHub tip mismatch' "$T/log" || fail 'fetch did not reach tip accepted'
@@ -167,6 +271,168 @@ m = json.loads((p / 'store/manifest.json').read_text()); m.update(sha256=sha, si
 PY
 run
 (( RC != 0 )) && [[ ! -s $GITHUB_OUTPUT ]] && grep -q 'not on GitHub main' "$T/log" || fail "unrelated mirror accepted: $(cat "$T/log")"
+
+# Private reads use the same configurable base URL, with credentials only in a 600 temp config.
+reset_run
+EXPECT_READ_AUTH=1 OMA_MIRROR_R2_READ_KEY_ID=READKEY OMA_MIRROR_R2_READ_SECRET="$FIXTURE_READ_SECRET" run
+(( RC == 0 )) && grep -qx ok=1 "$GITHUB_OUTPUT" || fail "signed GET: $(cat "$T/log")"
+reset_run
+EXPECT_READ_AUTH=1 OMA_MIRROR_R2_READ_KEY_ID=READKEY OMA_MIRROR_R2_READ_SECRET="$FIXTURE_READ_SECRET" run TIP_MISMATCH=1
+(( RC != 0 )) && [[ ! -s $GITHUB_OUTPUT ]] || fail 'private mode skipped tip verification'
+reset_run
+OMA_MIRROR_R2_READ_KEY_ID=READKEY run
+(( RC != 0 )) && ! grep -q '^download ' "$T/calls" || fail 'incomplete private credentials accepted'
+
+# Repeated failures are durable, loud at N, and reset only after a full fresh publication.
+: > "$T/calls"
+FAIL_FETCH=1 OMA_MIRROR_WARN_AFTER=3 snapshot && fail 'failed refresh accepted'
+[[ $(cat "$T/state/failures") == 3 ]] && grep -q 'ALERT:.*3 consecutive' "$T/producer.log" || fail 'failure threshold/count'
+python3 - "$T/store/manifest.json" <<'PYTEST' || fail 'manifest failure count'
+import json,sys
+assert json.load(open(sys.argv[1]))['consecutive_failures'] == 3
+PYTEST
+python3 - "$T/calls" <<'PYTEST' || fail 'exponential producer backoff/slot'
+import pathlib,sys
+lines=pathlib.Path(sys.argv[1]).read_text().splitlines()
+waits=[int(s.split()[1]) for s in lines if s.startswith('sleep ')]
+assert len(waits) >= 3 and sum(waits) < 600, waits
+for i, wait in enumerate(waits):
+    base=min(30*2**i,600)
+    assert base <= wait <= min(base + base//4,600), waits
+assert sum(s.startswith('fetch ') for s in lines) == len(waits) + 1
+PYTEST
+snapshot || fail 'failure recovery'
+[[ $(cat "$T/state/failures") == 0 ]] || fail 'success did not reset failures'
+python3 - "$T/store/manifest.json" <<'PYTEST' || fail 'manifest recovery count'
+import json,sys
+assert json.load(open(sys.argv[1]))['consecutive_failures'] == 0
+PYTEST
+: > "$T/calls"; rm -f "$T/fetch-count"
+FETCH_FAILURES=3 snapshot || fail '429 recovery'
+[[ $(grep -c '^fetch ' "$T/calls") == 4 && $(grep -c '^sleep ' "$T/calls") == 3 ]] || fail '429 retry count'
+# Across independent runs the jitter must vary, without slowing this offline test.
+waits_seen=
+for i in 1 2 3 4 5 6 7 8; do
+  : > "$T/calls"; rm -f "$T/fetch-count"
+  FETCH_FAILURES=1 snapshot || fail 'jitter retry'
+  waits_seen="$waits_seen $(awk '/^sleep / {print $2}' "$T/calls")"
+done
+[[ $(tr ' ' '\n' <<< "$waits_seen" | sort -u | sed '/^$/d' | wc -l) -gt 1 ]] || fail 'producer backoff has no jitter'
+: > "$T/producer-timeouts"; : > "$T/calls"
+TIMEOUT_FETCH=1 snapshot && fail 'timed-out fetch accepted'
+python3 - "$T" <<'PYTEST' || fail 'producer slot/attempt timeouts'
+import pathlib,sys
+p=pathlib.Path(sys.argv[1]); calls=(p/'producer-timeouts').read_text().splitlines()
+assert calls[0].startswith('-k 5 890 bash ') and calls[0].endswith('--within-slot'), calls
+fetches=[s.split() for s in calls if ' fetch ' in s]
+assert len(fetches) > 1 and all(c[:2] == ['-k','2'] and 0 < int(c[2]) <= 600 for c in fetches), calls
+assert all(int(b[2]) < int(a[2]) for a,b in zip(fetches,fetches[1:])), calls
+assert sum(int(s.split()[1]) for s in (p/'calls').read_text().splitlines() if s.startswith('sleep ')) < 600
+PYTEST
+snapshot || fail 'producer recovery after fetch timeout'
+
+# A second process cannot fetch, count a failure, or publish while the state lock is held.
+cp "$T/store/manifest.json" "$T/before-lock"
+: > "$T/calls"
+(exec 8> "$T/state/lock"; flock -n 8; snapshot) || fail 'contended lock did not skip'
+grep -q 'already running; skipped' "$T/producer.log" || fail 'lock was not contended'
+[[ ! -s $T/calls && $(cat "$T/state/failures") == 0 ]] || fail 'overlapping process did work'
+cmp -s "$T/before-lock" "$T/store/manifest.json" || fail 'overlap changed publication'
+
+# Failed bundle creation only republishes the previous verified bundle; first run publishes nothing.
+cp "$T/store/manifest.json" "$T/before-partial"
+FAIL_BUNDLE_CREATE=1 snapshot && fail 'partial bundle accepted'
+python3 - "$T" <<'PYTEST' || fail 'partial bundle replaced known good'
+import json,pathlib,sys
+p=pathlib.Path(sys.argv[1]); a=json.loads((p/'before-partial').read_text()); b=json.loads((p/'store/manifest.json').read_text())
+assert b.pop('consecutive_failures') == 1
+assert a.pop('consecutive_failures') == 0
+assert a == b
+PYTEST
+CHECK_PRODUCER=1 FAIL_BUNDLE_CREATE=1 OMA_MIRROR_STATE="$T/empty-state" OMA_MIRROR_STORE=path OMA_MIRROR_PATH="$T/empty-store" \
+  bash "$ROOT/tools/mirror_snapshot.sh" > "$T/empty.log" 2>&1 && fail 'first partial bundle accepted'
+[[ -z $(ls -A "$T/empty-store") ]] || fail 'first partial bundle published objects'
+TRUNCATE_BUNDLE=1 snapshot && fail 'truncated bundle accepted after successful create'
+python3 - "$T" <<'PYTEST' || fail 'truncated bundle replaced known good'
+import json,pathlib,sys
+p=pathlib.Path(sys.argv[1]); a=json.loads((p/'before-partial').read_text()); b=json.loads((p/'store/manifest.json').read_text())
+a.pop('consecutive_failures'); b.pop('consecutive_failures'); assert a == b
+PYTEST
+
+# GitHub rollback or rewritten history cannot replace the latest accepted/published tip.
+git -C "$T/origin.git" update-ref refs/heads/main "$OLD"
+FAIL_FETCH=0 snapshot && fail 'producer accepted older tip'
+grep -q 'refusing an older or divergent' "$T/producer.log" || fail 'older tip guard not reached'
+python3 - "$T/store/manifest.json" "$TIP" <<'PYTEST' || fail 'publication rolled backwards'
+import json,sys
+assert json.load(open(sys.argv[1]))['tip_sha'] == sys.argv[2]
+PYTEST
+git -C "$T/unrelated" push -q --force "$T/origin.git" main
+snapshot && fail 'producer accepted divergent tip'
+grep -q 'refusing an older or divergent' "$T/producer.log" || fail 'divergence guard not reached'
+git -C "$T/origin.git" update-ref refs/heads/main "$TIP"
+snapshot || fail 'producer failed to recover from regression'
+
+# Real bundle creation + R2 curl transport stub: endpoint, signing, ordering, secret argv and cleanup.
+{
+  printf 'OMA_MIRROR_R2_ACCOUNT_ID=%s\n' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  printf 'OMA_MIRROR_R2_BUCKET=oma-mirror\nOMA_MIRROR_R2_ACCESS_KEY_ID=WRITEKEY\n'
+  printf 'OMA_MIRROR_R2_SECRET_ACCESS_KEY=%q\n' "$FIXTURE_WRITE_SECRET"
+  printf 'OMA_MIRROR_GITHUB_TOKEN=%q\n' "$FIXTURE_TOKEN"
+} > "$T/r2.env"
+chmod 600 "$T/r2.env"
+r2_snapshot() {
+  local trace=()
+  [[ ${TRACE_SHELL:-0} != 1 ]] || trace=(-xv)
+  CHECK_PRODUCER=1 EXPECT_GITHUB_TOKEN=1 OMA_MIRROR_STATE="$T/r2-state" OMA_MIRROR_STORE=r2 OMA_MIRROR_ENV_FILE="$T/r2.env" \
+    bash "${trace[@]}" "$ROOT/tools/mirror_snapshot.sh" > "$T/r2.log" 2>&1
+}
+: > "$T/calls"
+TRACE_SHELL=1 r2_snapshot || fail "R2 publish: $(cat "$T/r2.log")"
+for secret in "$FIXTURE_WRITE_SECRET" "$FIXTURE_TOKEN" "$FIXTURE_BASIC"; do
+  [[ $(<"$T/r2.log") != *"$secret"* ]] || fail 'shell tracing leaked credentials'
+done
+[[ $(grep -c '^upload ' "$T/calls") == 2 && $(tail -n 1 "$T/calls") == 'upload manifest.json' ]] || fail 'R2 publication order'
+[[ $(git -C "$T/r2-state/main.git" remote get-url origin) == https://github.com/lefttosolve2/open-math-agents ]] || fail 'producer origin changed'
+cp "$T/store/manifest.json" "$T/before-r2-failure"
+: > "$T/calls"
+FAIL_BUNDLE_UPLOAD=1 r2_snapshot && fail 'failed R2 bundle upload accepted'
+! grep -q '^upload manifest.json' "$T/calls" || fail 'manifest uploaded after failed R2 bundle PUT'
+cmp -s "$T/before-r2-failure" "$T/store/manifest.json" || fail 'failed R2 bundle changed publication'
+: > "$T/calls"
+REDIRECT_UPLOAD=1 r2_snapshot && fail 'redirect treated as successful upload'
+! grep -q '^upload manifest.json' "$T/calls" || fail 'manifest uploaded after redirected bundle PUT'
+cmp -s "$T/before-r2-failure" "$T/store/manifest.json" || fail 'redirected R2 bundle changed publication'
+# A manifest PUT may succeed remotely but lose its response. The durable watermark still prevents rollback.
+printf 'third\n' >> "$T/seed/tools/tool.sh"
+git -C "$T/seed" add -A; git -C "$T/seed" commit -qm third; git -C "$T/seed" push -q "$T/origin.git" main
+NEWEST=$(git -C "$T/seed" rev-parse main)
+LOST_MANIFEST_REPLY=1 r2_snapshot && fail 'lost upload response accepted'
+git -C "$T/origin.git" update-ref refs/heads/main "$TIP"
+r2_snapshot && fail 'lost-response watermark allowed rollback'
+python3 - "$T/store/manifest.json" "$NEWEST" <<'PYTEST' || fail 'crash/ambiguous-response rollback'
+import json,sys
+assert json.load(open(sys.argv[1]))['tip_sha'] == sys.argv[2]
+PYTEST
+git -C "$T/origin.git" update-ref refs/heads/main "$NEWEST"
+r2_snapshot || fail 'R2 recovery failed'
+chmod 644 "$T/r2.env"; : > "$T/calls"
+r2_snapshot && fail 'world-readable env accepted'
+[[ ! -s $T/calls ]] || fail 'insecure env used credentials'
+chmod 600 "$T/r2.env"
+# Restore the shared fixture for the workflow integration scenarios below.
+git -C "$T/origin.git" update-ref refs/heads/main "$TIP"
+
+python3 - "$ROOT" "$T" <<'PYTEST' || fail 'systemd limits / temporary upload cleanup'
+import pathlib,sys
+root,t=map(pathlib.Path,sys.argv[1:]); service=(root/'deploy/oma-mirror.service').read_text(); timer=(root/'deploy/oma-mirror.timer').read_text()
+for line in ('Nice=19','IOSchedulingClass=idle','CPUQuota=50%','MemoryMax=2G','TimeoutStartSec=895','TimeoutStopSec=3'):
+    assert line in service, line
+assert 'OnCalendar=*:0/15' in timer and 'Unit=oma-mirror.service' in timer
+assert not list((t/'store').glob('.upload.*')), 'partial path upload remains'
+for state in ('state','r2-state','empty-state'):
+    assert not list((t/state).glob('publish.*')), 'credential/staging directory remains'
+PYTEST
 
 # Execute the workflow's actual bootstrap run blocks and if expressions, with cache/checkout actions simulated.
 python3 -I - "$ROOT" "$T" <<'PY' || fail 'workflow fallback integration'
@@ -190,6 +456,8 @@ order = list(steps)
 assert order.index('mirror') < order.index('mirror_cache') < order.index('mirror_cache_use') < order.index('co1')
 assert "env.OMA_MIRROR_URL == ''" in steps['ws_cache'][0]
 assert "steps.mirror_cache_use.outputs.stale != '1'" in steps['ws_room'][0]
+for key in ('OMA_MIRROR_R2_READ_KEY_ID', 'OMA_MIRROR_R2_READ_SECRET'):
+    assert key + ': ${{ secrets.' + key + ' }}' in steps['mirror'][2]
 
 def scenario(name, mirror=True, good=True, cache=True, stale=False, damaged=False, sparse_fail=False):
     for path in (t / 'mnt/oma/ws', t / 'workspace'):
@@ -243,6 +511,14 @@ for name in ('ws_mirror_fetch.sh', 'ws_cache_fetch.sh'):
     assert (t / 'runtime/oma-bootstrap' / name).read_bytes() == (root / 'tools' / name).read_bytes()
 PY
 python3 "$ROOT/tools/mirror_workflow.py" --check || fail 'generated bootstrap stale'
-node --experimental-strip-types --no-warnings --test "$ROOT/tests/mirror-store.test.mjs" || fail 'store adapters'
+[[ ! -s $T/violations ]] || fail "credential/transport violations: $(cat "$T/violations")"
+while IFS= read -r credential_file; do
+  [[ ! -e $credential_file ]] || fail 'credential file survived exit'
+done < "$T/credential-files"
+for log in "$T/producer.log" "$T/r2.log" "$T/log" "$T/calls" "$T/producer-timeouts"; do
+  for secret in "$FIXTURE_WRITE_SECRET" "$FIXTURE_READ_SECRET" "$FIXTURE_TOKEN" "$FIXTURE_BASIC"; do
+    [[ $(<"$log") != *"$secret"* ]] || fail 'credential leaked in output'
+  done
+done
 if (( FAILS )); then echo "test_mirror: $FAILS failure(s)"; exit 1; fi
 echo 'test_mirror: all passed'

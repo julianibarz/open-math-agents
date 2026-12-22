@@ -32,6 +32,8 @@ block += '''      - name: Main from the mirror
         timeout-minutes: 25
         env:
           URL: https://github.com/${{ github.repository }}
+          OMA_MIRROR_R2_READ_KEY_ID: ${{ secrets.OMA_MIRROR_R2_READ_KEY_ID }}
+          OMA_MIRROR_R2_READ_SECRET: ${{ secrets.OMA_MIRROR_R2_READ_SECRET }}
         run: bash "$RUNNER_TEMP/oma-bootstrap/ws_mirror_fetch.sh" mirror
       - uses: actions/cache/restore@v4
         id: mirror_cache

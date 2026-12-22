@@ -1,0 +1,24 @@
+[Unit]
+Description=Publish main's Git bundle to the oma-mirror R2 bucket on hz1
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+StateDirectory=oma-mirror
+Environment=OMA_MIRROR_STATE=/var/lib/oma-mirror
+Environment=OMA_MIRROR_STORE=r2
+ExecStart=/bin/bash /opt/open-math-agents/tools/mirror_snapshot.sh
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=50%
+MemoryMax=2G
+TimeoutStartSec=895
+TimeoutStopSec=3
+KillMode=control-group
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true

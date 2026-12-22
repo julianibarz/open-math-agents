@@ -2,6 +2,7 @@
 # Embedded before actions/checkout by mirror_workflow.py; no code is downloaded from the store.
 # mirror: full bundle -> verified full seed -> sparse bootstrap + blobless, index-free WS.
 # cache: existing ws_cache_fetch.sh policy, then a shallow sparse bootstrap from its local objects.
+set +xv
 set -euo pipefail
 mode=${1:?mirror or cache}
 : "${WS:?}" "${URL:?}" "${GITHUB_WORKSPACE:?}" "${RUNNER_TEMP:?}"
@@ -14,6 +15,8 @@ finish() {
   rm -rf "$scratch"
 }
 trap finish EXIT
+trap 'exit 143' TERM HUP
+trap 'exit 130' INT
 # Never hydrate objects while inspecting data supplied by the mirror/cache.
 g() { GIT_NO_LAZY_FETCH=1 timeout -k 10 180 git "$@"; }
 checkout_sparse() {
@@ -43,11 +46,32 @@ if [[ $mode == cache ]]; then
 else
   [[ ${OMA_MIRROR_URL:-} == https://* ]] || { echo 'mirror requires HTTPS'; exit 1; }
   base=${OMA_MIRROR_URL%/}
+  # A base URL can be any custom HTTPS domain/path; never derive an R2 hostname from it.
+  python3 -I - "$base" <<'PY'
+import sys, urllib.parse
+u = urllib.parse.urlsplit(sys.argv[1])
+assert u.scheme == 'https' and u.hostname and not (u.username or u.password or u.query or u.fragment), 'bad mirror base URL'
+assert not any(c.isspace() or ord(c) < 32 for c in sys.argv[1]), 'bad mirror base URL'
+PY
+  auth_args=(); redirect_args=(--location)
+  if [[ -n ${OMA_MIRROR_R2_READ_KEY_ID:-}${OMA_MIRROR_R2_READ_SECRET:-} ]]; then
+    [[ -n ${OMA_MIRROR_R2_READ_KEY_ID:-} && -n ${OMA_MIRROR_R2_READ_SECRET:-} ]] || {
+      echo 'both mirror read credentials are required' >&2; exit 1;
+    }
+    credentials="$OMA_MIRROR_R2_READ_KEY_ID:$OMA_MIRROR_R2_READ_SECRET"
+    [[ $credentials != *$'\n'* && $credentials != *$'\r'* ]] || exit 1
+    credentials=${credentials//\\/\\\\}; credentials=${credentials//\"/\\\"}
+    (umask 077; printf 'user = "%s"\n' "$credentials" > "$scratch/curlconfig")
+    chmod 600 "$scratch/curlconfig"
+    unset credentials OMA_MIRROR_R2_READ_KEY_ID OMA_MIRROR_R2_READ_SECRET
+    auth_args=(--config "$scratch/curlconfig" --aws-sigv4 'aws:amz:auto:s3')
+    redirect_args=()  # Never forward a signed request to a redirected endpoint.
+  fi
   download() {
     local url=$1 dest=$2 limit=$3 pause n
     for n in 1 2 3; do
       : > "$dest"
-      if curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+      if curl -q "${auth_args[@]}" --fail --silent --show-error "${redirect_args[@]}" --proto '=https' --proto-redir '=https' \
           --connect-timeout 20 --max-time 300 --max-filesize "$limit" \
           --output "$dest" "$url"; then
         bytes=$(( bytes + $(wc -c < "$dest") )); return 0
@@ -65,10 +89,12 @@ m = json.load(open(sys.argv[1]))
 assert re.fullmatch(r'[0-9a-f]{40}', m['tip_sha']), 'bad tip_sha'
 assert re.fullmatch(r'[0-9a-f]{64}', m['sha256']), 'bad sha256'
 assert type(m['size']) is int and 0 < m['size'] <= 100 * 1024**3, 'bad size'
-assert re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ', m['created_at']), 'bad created_at'
-created = datetime.datetime.strptime(m['created_at'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=datetime.timezone.utc)
-age = (datetime.datetime.now(datetime.timezone.utc) - created).total_seconds()
-assert -300 <= age <= 6 * 3600, 'stale or future manifest'
+assert type(m['consecutive_failures']) is int and m['consecutive_failures'] >= 0, 'bad failure count'
+for field in ('created_at', 'fetched_at'):
+    assert re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ', m[field]), 'bad ' + field
+    timestamp = datetime.datetime.strptime(m[field], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=datetime.timezone.utc)
+    age = (datetime.datetime.now(datetime.timezone.utc) - timestamp).total_seconds()
+    assert -300 <= age <= 6 * 3600, 'stale or future manifest'
 print(m['tip_sha'], m['sha256'], m['size'])
 PY
   read -r tip sha size < "$scratch/fields"
@@ -84,7 +110,8 @@ PY
   g -C "$seed" fsck --full --no-dangling
   rm "$bundle"  # free the downloaded full pack before making the two filtered clones
   git -C "$seed" remote set-url origin "$URL"
-  # Exactly one advertisement and one negotiated delta fetch. A moving tip fails closed; no second fetch.
+  # MANDATORY, with no bypass setting: one advertisement and one negotiated delta fetch.
+  # A moving tip fails closed; no second fetch.
   advertised=$(timeout -k 10 60 git ls-remote --exit-code "$URL" refs/heads/main)
   read -r expected ref extra <<< "$advertised"
   [[ $expected =~ ^[0-9a-f]{40}$ && $ref == refs/heads/main && -z ${extra:-} && $advertised != *$'\n'* ]] || exit 1
