@@ -1926,8 +1926,8 @@ SITE_REMOTE_ACCEPT=land run || fail "89f: $(tail -5 "$fx/err")"
 fi
 # 90. (8 Dec, site-0 run 48232095370: 16 files, every push refused as a race for 15 minutes) Main moves between the
 # landing's plan and its push (here: when its commit is made). (a) On a path none of the landing's: the landing is made
-# again on main as it is now (retip) and lands at its first push, beside the other commit. (b) On its prerequisite: not
-# re-tipped (planned again).
+# again on main as it is now after a lease refusal (rollback: retip before the first push), beside the other commit.
+# (b) On its prerequisite: planned again, never landed on the changed prerequisite.
 if want 90; then
 mkdir -p "$fx/bin-git"; real_git=$(command -v git)
 printf '%s\n' '#!/usr/bin/env bash' \
@@ -1941,12 +1941,20 @@ move() {   # move <path> <content> [subject]: a script that commits it on main, 
 setup; echo "901 statements/n9.lean alice fine-n9" | claim; move statements/zz.lean zz
 PATH="$fx/bin-git:$PATH" MOVE_ONCE="$fx/move.once" MOVE_CMD="$fx/move.sh" SITE_REMOTE_ACCEPT=land run || fail "90: $(tail -5 "$fx/err")"
 [[ ! -e $fx/move.once && $(reported 901) == landed* ]] || fail "90: $(reported 901), moved: $([[ -e $fx/move.once ]] && echo no || echo yes)"
-grep -q "main moved since the plan (1 paths, none of this landing's): the landing made on" "$fx/err" && ! grep -q "push 1 refused" "$fx/err" ||
-  fail "90: not re-tipped: $(grep -E 'push|moved' "$fx/err" | tail -4)"
+if [[ ${LANE_MAIN_REFRESH_ONCE:-1} == 0 ]]; then
+  grep -q "main moved since the plan (1 paths, none of this landing's): the landing made on" "$fx/err" && ! grep -q "push 1 refused" "$fx/err" ||
+    fail "90: not re-tipped: $(grep -E 'push|moved' "$fx/err" | tail -4)"
+else
+  grep -q 'push 1 refused (1 files, race):.*stale info' "$fx/err" || fail "90: stale lease not retried: $(tail -5 "$fx/err")"
+fi
 [[ $(git --git-dir="$fx/origin.git" show main:statements/zz.lean) == zz && $(git --git-dir="$fx/origin.git" show main:statements/n9.lean) == fine-n9 ]] || fail "90: main"
 setup; echo "902/s902 proofs/s2.lean alice p-s2" | claim; move statements/s2.lean "s2, restated"
 PATH="$fx/bin-git:$PATH" MOVE_ONCE="$fx/move.once" MOVE_CMD="$fx/move.sh" SITE_REMOTE_ACCEPT=land run || fail "90b: $(tail -5 "$fx/err")"
-[[ ! -e $fx/move.once ]] && grep -q "main moved since the plan, on a path of this landing: planned again" "$fx/err" || fail "90b: $(grep -E 'push|moved' "$fx/err" | tail -4)"
+if [[ ${LANE_MAIN_REFRESH_ONCE:-1} == 0 ]]; then
+  [[ ! -e $fx/move.once ]] && grep -q "main moved since the plan, on a path of this landing: planned again" "$fx/err" || fail "90b: $(grep -E 'push|moved' "$fx/err" | tail -4)"
+else
+  [[ ! -e $fx/move.once ]] && grep -q 'push 1 refused (1 files, race):.*stale info' "$fx/err" || fail "90b: stale lease not retried: $(tail -5 "$fx/err")"
+fi
 [[ $(reported 902) != landed* ]] || fail "90b: landed on a statement it was not checked against: $(reported 902)"
 # The exception list changes after planning. Replan before landing the proof.
 setup; echo "905 proofs/s2.lean alice p-s2" | claim; mkdir -p "$fx/seed/tools"; move tools/large_proofs.txt changed
@@ -2166,7 +2174,7 @@ setup
 for f in retip lu_cap land_stop_at message; do
   eval "$(sed -n "/^$f() {/,/^}/p" "$here/tools/site_batch.sh")"; declare -F "$f" > /dev/null || fail "95: $f not found"
 done
-for f in main_tips main_tip_unchanged; do eval "$(sed -n "/^$f() {/,/^}/p" "$here/tools/batch_lib.sh")"; done
+eval "$(sed -n '/^main_tips() {/,/^}/p' "$here/tools/batch_lib.sh")"
 WS=$fx/ws; G=(git -C "$WS"); LAND_STOP_FILE=.github/land-audit-stop; declare -A LAND_STOP_SEEN=(); LAND_AUDIT_ON=0; land_until=0; SPLIT=""
 gap_wait_for() { echo 0; }; prerequisite_of() { return 1; }; with_files() { "${G[@]}" rev-parse "$1^{tree}"; }
 log() { echo "$*" >> "$fx/retip.log"; }; : > "$fx/retip.log"
@@ -2178,9 +2186,11 @@ push_main() {  # $1 file to add on main
     git -C "$fx/pusher" add -A && git -C "$fx/pusher" commit -qm "$1" && git -C "$fx/pusher" push -q origin HEAD:main; rm -rf "$fx/pusher"
 }
 push_main data/other.json; m1=$(git --git-dir="$fx/origin.git" rev-parse main)
+git -C "$fx/ws" fetch -q origin "+refs/heads/main:refs/batch/main"
 retip; rc=$?
 (( rc == 0 )) && [[ $LIVE == "$m1" && $C != none ]] || fail "95: a main that moved without the stop not taken: rc $rc $(cat "$fx/retip.log")"
 push_main .github/land-audit-stop; m2=$(git --git-dir="$fx/origin.git" rev-parse main); C=none
+git -C "$fx/ws" fetch -q origin "+refs/heads/main:refs/batch/main"
 retip; rc=$?
 (( rc == 2 )) && [[ $LIVE == "$m1" && $C == none ]] || fail "95: rebuilt on a main with the stop: rc $rc"
 grep -q "land audit stop" "$fx/retip.log" || fail "95: not said: $(cat "$fx/retip.log")"

@@ -3137,20 +3137,16 @@ lu_fetch() {  # main fetched into refs/batch/main (BATCH_MAIN_REF), cut at land_
     timeout -k 2 "$w" "${G[@]}" fetch -q --no-tags "${MAIN_TIPS[@]}" origin "+refs/heads/main:${BATCH_MAIN_REF:-refs/batch/main}"
   else "${G[@]}" fetch -q --no-tags "${MAIN_TIPS[@]}" origin "+refs/heads/main:${BATCH_MAIN_REF:-refs/batch/main}"; fi
 }
-# retip (land_accepted, right before a push): main moved since this landing was planned (the plan's renewal, review
-# flags and checks take tens of seconds; the merger and the other lanes push to main every few seconds, so the push of
-# a commit on the main fetched before them was refused as a race, attempt after attempt: 8 Dec, site-0 run 48232095370,
-# 16 files, 7 pushes refused in 15 minutes, none landed). Main's tip read again (LANE_MAIN_REFRESH_ONCE=0: fetched
-# unconditionally); unchanged, reuse the attempt's fetch; moved or unreadable, fetch again. When it only moved forward,
-# and none of the paths that changed is a file landing, one of their prerequisites (their chain), or a review file (the flags plan()
-# read), the same landing is made on main as it is now (LIVE and C replaced; SITE_SPLIT=land: its diff checked again).
-# 0: push C (main has not moved, or C was made again on it). 1: main could not be read again (fetch failed or cut): the
-# push goes as planned. 2: main moved and C was not made again (main went back, one of those paths changed, another
-# landing within BATCH_PUSH_GAP, or a diff/build that failed): never pushed (a commit known to be stale is never pushed:
-# on a main that went back it would bring back what was removed), the caller plans again.
+# Retip uses main already fetched for this attempt. The push's lease rejects any intervening remote move; the next
+# attempt fetches again. LANE_MAIN_REFRESH_ONCE=0 restores the extra pre-push fetch.
+# If the fetched main advanced since LIVE without touching a landed path, its prerequisites or the review/rule
+# files read by plan(), rebuild on it (LIVE and C replaced; SITE_SPLIT=land checks the diff again).
+# 0: push C (main unchanged, or C rebuilt). 1: main could not be read (fetch failed or cut): push as planned, with its
+# lease. 2: main moved but C was not rebuilt (rewind, watched path changed, another landing set the push gap, or the
+# tree could not be made): plan again. Never push the old C after a rewind, which could restore discarded commits.
 retip() {
   local new ch i p pre watch=$'content/open_review.json\ncontent/community_review.json' t c rc w
-  if [[ ${LANE_MAIN_REFRESH_ONCE:-1} == 0 ]] || ! main_tip_unchanged "$(lu_cap 20)"; then
+  if [[ ${LANE_MAIN_REFRESH_ONCE:-1} == 0 ]]; then
     main_tips
     if (( land_until > 0 )); then lu_fetch 2> "${OVL_GE:-/dev/null}" || { { [[ ${OVL_GE:-/dev/null} == /dev/null ]] || ovl_gitwarn; }; return 1; }
     else timeout -k 2 30 "${G[@]}" fetch -q --no-tags "${MAIN_TIPS[@]}" origin "+refs/heads/main:${BATCH_MAIN_REF:-refs/batch/main}" 2> "${OVL_GE:-/dev/null}" || { { [[ ${OVL_GE:-/dev/null} == /dev/null ]] || ovl_gitwarn; }; return 1; }; fi
@@ -3562,7 +3558,6 @@ lane_land_site() {
   return 0
 }
 land_accepted() {
-local main_refresh_ready=0   # one wave's fetch; every push below invalidates it for the next attempt
 [[ $SPLIT != work ]] || split_forbidden "a landing was about to start"
 recheck_report mismatch   # (RECHECK_ONE_IN > 0 only: a mismatch here, and any the recheck outbox holds, to the site
 # BEFORE any acceptance: the kill switch; never fails, waits at most its 3 tries)
@@ -3609,7 +3604,7 @@ if (( has_accepted )); then
       stop=landwait; log "the landing has waited ${land_wait_max}s since the checks ended (the merger's turn, push gaps, races): no more pushes; the files not landed go back to the queue, keeping their place"; break
     fi
     ONLY=(); for i in ${Q[0]}; do ONLY[$i]=1; done
-    if ! land_main_refresh "$(lu_cap 20)" lu_fetch; then lu_over && { lu_stop "the fetch of main cut"; return 0; }; pushes=$(( pushes + 1 )); lu_sleep 5; continue; fi
+    if ! lu_fetch; then lu_over && { lu_stop "the fetch of main cut"; return 0; }; pushes=$(( pushes + 1 )); lu_sleep 5; continue; fi
     LIVE=$("${G[@]}" rev-parse ${BATCH_MAIN_REF:-refs/batch/main})
     if (( ${#TRIED_C[@]} )) && took_late "$LIVE"; then continue; fi   # a push whose answer was lost, on main after all
     # (a row this run offered and that was not decided then: its decision before anything else, whatever the switch
@@ -3715,8 +3710,8 @@ if (( has_accepted )); then
     # (SITE_SPLIT=land: the commit's diff against main, checked before it is pushed: the gated files, added (a replacing
     # proof: modified), nothing else)
     [[ $SPLIT != land ]] || split_diff_ok "$LIVE" "$C" "${LANDED[@]}" || die "the landing commit is not exactly the gated files: nothing pushed"
-    # (main as it is now, when it moved only elsewhere: the push not refused as a race; moved otherwise: planned again,
-    # nothing pushed, no push counted; the loop's iters bound it)
+    # Reuse this attempt's fetched main (rollback fetches again here). A changed local tip can rebuild the commit;
+    # a later remote move is caught by the lease and retried with a fresh fetch.
     rt=0; retip || rt=$?
     if (( rt == 2 )); then lu_sleep 1; continue; fi
     if ! time_left 0; then stop=deadline; log "the run's deadline: no more pushes"; break; fi
@@ -3745,7 +3740,6 @@ if (( has_accepted )); then
     # A plain fast-forward could restore discarded commits if main rewound after retip.
     # Require the remote tip to equal the landing commit's sole parent.
     [[ $(GIT_NO_LAZY_FETCH=1 "${G[@]}" rev-parse "$C^") == "$LIVE" ]] || die "unexpected landing parent"
-    main_refresh_ready=0
     out=$(timeout -k 5 "$w" "${G[@]}" "${auth[@]}" push -q origin --force-with-lease="refs/heads/main:$LIVE" "$C:refs/heads/main" 2>&1); rc=$?
     if (( rc == 0 )) || { w=$(lu_cap 15); (( w >= 1 )) && [[ $(timeout "$w" "${G[@]}" ls-remote --refs --heads origin refs/heads/main 2>/dev/null | cut -f1) == "$C" ]]; }; then
       MERGED=$C; any_landed=1; github_up=1; OWN_PUSH[$C]=1

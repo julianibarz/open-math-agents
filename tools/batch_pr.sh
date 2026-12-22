@@ -405,7 +405,6 @@ case "${1:-}" in
                  # as second parent, as alone) on top of the one before; then each is credited and reported as alone
     shift; (( $# )) || exit 0
     members=(); merged=0; attempts=0; gap_waits=0; yield_waits=0; land_yield_t0=0; nothing=0; plan_base=""; tip=""; plans=0; lost=0; lanes=0
-    main_refresh_ready=0
     held=" "   # (members whose path the site reserved for a receipt credited at acceptance: not in this push, left open)
     tried=()   # (each push tried: its tip; its members and records kept in $BC.tried.<k>: a push whose answer was lost is
                # found on main later, and what it pushed is what is credited, whatever was planned since)
@@ -418,7 +417,7 @@ case "${1:-}" in
     # landed files and their prerequisites, and the review files); else it is planned again.
     while (( attempts < 20 )); do
       attempts=$(( attempts + 1 ))
-      land_main_refresh 20 batch_main_fetch || { sleep 5; continue; }
+      batch_main_fetch || { sleep 5; continue; }
       live=$(git -C "$WS" rev-parse refs/batch/main)
       # a push GitHub took without answering: that attempt's chain is on main already
       late=0; group_took_late "$live" || late=$?
@@ -448,7 +447,12 @@ case "${1:-}" in
           if [[ $out =~ ^[0-9a-f]{40}$ ]]; then tip=$out; members+=("$n:$out"); else echo "#$n: nothing lands (${out:0:80})" >&2; fi
         done
         (( ${#members[@]} )) || { nothing=1; break; }   # nothing of the group lands (no chain: every reason is the member's own)
-        plan_base=$live; (( plans > 1 )) || attempts=$(( attempts - 1 )); continue   # (planned: main again, then the merger's turn)
+        plan_base=$live
+        # Reuse this attempt's fetch after planning; the lease catches any intervening move. Waits and refusals
+        # return to the fetch above. Rollback keeps the original immediate post-plan refresh.
+        if [[ ${LANE_MAIN_REFRESH_ONCE:-1} == 0 ]]; then
+          (( plans > 1 )) || attempts=$(( attempts - 1 )); continue
+        fi
       fi
       w=$(merger_yield_for "$live")   # (the merger's turn: tools/batch_lib.sh; waits of their own, not counted as attempts)
       if (( w > 0 && ${yield_waits:-0} < 90 )) && land_yield_capped; then   # (capped per landing: tools/batch_lib.sh)
@@ -486,13 +490,12 @@ case "${1:-}" in
         plan_base=""; members=(); continue
       fi
       land_main_lease "$live" "$tip" || { echo "unexpected landing base" >&2; exit 1; }
-      main_refresh_ready=0
       if out=$(timeout -k 5 "$merger_push_s" git -C "$WS" "${auth[@]}" push -q origin "${MAIN_LEASE[@]}" "$tip:refs/heads/main" 2>&1) ||
          [[ $(timeout 15 git -C "$WS" ls-remote --refs --heads origin refs/heads/main 2>/dev/null | cut -f1) == "$tip" ]]; then
         merged=1; break
       fi
       echo "$(date -u +%H:%M:%S) group push $attempts refused: $(printf '%s' "$out" | grep -E 'rejected|error|remote:' | head -2 | tr '\n' ' ' | cut -c1-200)" >&2
-      if printf '%s' "$out" | grep -qiE 'fetch first|non-fast-forward|cannot lock ref|incorrect old value|failed to update ref'; then
+      if printf '%s' "$out" | grep -qiE 'fetch first|non-fast-forward|stale info|cannot lock ref|incorrect old value|failed to update ref'; then
         sleep $(( 1 + RANDOM % 3 ))   # another push landed first: again at once on the new main
       else
         sleep $(( 5 + 5 * (attempts % 4) ))   # GitHub failing: a little longer
@@ -1138,7 +1141,6 @@ if (( RESUME )); then source "$BC/land.sh" || die "no landing record for #$PR"; 
 if (( accepted_any && ! DRY_RUN && ! CREDIT_ONLY && ! SAVED )); then
   head_still_checked; hs=$?
   land_yield_t0=0   # (this landing's own cap on the merger's turn: tools/batch_lib.sh land_yield_capped)
-  main_refresh_ready=0
   lanes_seen=0; LANES_USE=0; lane_rounds=0
   while :; do   # (twice at most: the lanes' switch going off between two offers brings the landing back here once)
   for (( try = 1; try <= 20 && hs == 0; try++ )); do
@@ -1148,7 +1150,7 @@ if (( accepted_any && ! DRY_RUN && ! CREDIT_ONLY && ! SAVED )); then
     cur=$(timeout 20 "${G[@]}" ls-remote origin "refs/pull/$PR/head" 2>/dev/null | cut -f1)
     if [[ -z $cur ]]; then sleep 5; continue; fi
     if [[ $cur != "$HEAD_SHA" ]]; then HEAD_MOVED=1; break; fi
-    land_main_refresh 20 batch_main_fetch || { sleep 5; continue; }
+    batch_main_fetch || { sleep 5; continue; }
     LIVE=$("${G[@]}" rev-parse refs/batch/main)
     # (.github/publisher-lanes on main: the publisher lands it, lane_land below; read at every attempt, so a landing that
     # waited through the switch never pushes after it; a push of its own tried before and found on main now is landed)
@@ -1188,11 +1190,10 @@ if (( accepted_any && ! DRY_RUN && ! CREDIT_ONLY && ! SAVED )); then
     if (( rr == 1 )); then RESERVE_HELD=1; log "#$PR: a landed path is reserved by the site for a receipt credited at acceptance: not pushed, left open"; break; fi
     if (( rr == 2 )); then sleep $(( 5 + 5 * (try % 4) )); continue; fi
     land_main_lease "$LIVE" "$C" || die "unexpected landing base"
-    main_refresh_ready=0
     if out=$(timeout -k 5 "$merger_push_s" "${G[@]}" "${auth[@]}" push -q origin "${MAIN_LEASE[@]}" "$C:refs/heads/main" 2>&1); then MERGED=$C; break; fi
     if [[ $(timeout 15 "${G[@]}" ls-remote --refs --heads origin refs/heads/main 2>/dev/null | cut -f1) == "$C" ]]; then MERGED=$C; break; fi
     log "push $try refused: $(printf '%s' "$out" | grep -E 'rejected|error|remote:' | head -2 | tr '\n' ' ' | cut -c1-200)"
-    if printf '%s' "$out" | grep -qiE 'fetch first|non-fast-forward|cannot lock ref|incorrect old value|failed to update ref'; then
+    if printf '%s' "$out" | grep -qiE 'fetch first|non-fast-forward|stale info|cannot lock ref|incorrect old value|failed to update ref'; then
       sleep $(( 1 + RANDOM % 3 ))   # another push landed first: again at once on the new main
     else
       sleep $(( 5 + 5 * (try % 4) ))   # GitHub failing: a little longer

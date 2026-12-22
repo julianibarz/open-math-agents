@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Replay the real site, single-batch and grouped-batch landing loops against a file:// origin. Only the checks,
 # queue/API and clocks are stubbed; fetch, ls-remote, commit construction, retip and push/leases use real git.
-# Count landing-loop main fetches (checkout/checking setup excluded), with the rollback switch off and on.
+# Count ALL landing-loop remote operations (fetch + ls-remote + push, including PR-head and refused-push reads).
+# Checkout/checking setup is excluded equally with the rollback switch off and on.
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -44,17 +45,18 @@ mkdir -p "$T/bin"
 cat > "$T/bin/git" <<'SH'
 #!/usr/bin/env bash
 case " $* " in
-  *" fetch "*"+refs/heads/main:"*)
+  *" fetch "*)
     echo fetch >> "$FX/reads"
+    [[ " $* " == *" --negotiation-tip=HEAD "* && " $* " == *"+refs/heads/main:"* ]] || {
+      echo 'unexpected fetch without main negotiation' >&2; exit 1;
+    }
     if [[ -e $FX/fetch-fail ]]; then rm "$FX/fetch-fail"; exit 128; fi ;;
-  *" ls-remote origin refs/heads/main "*)
-    echo ls >> "$FX/reads"
-    if [[ -e $FX/ls-fail ]]; then rm "$FX/ls-fail"; exit 128; fi
-    if [[ -e $FX/ls-empty ]]; then rm "$FX/ls-empty"; exit 0; fi ;;
-  *" push "*":refs/heads/main "*)
+  *" ls-remote "*)
+    echo ls >> "$FX/reads" ;;
+  *" push "*)
     echo push >> "$FX/reads"
     if [[ -e $FX/refuse ]]; then
-      rm "$FX/refuse"; echo 'error: non-fast-forward (fixture)' >&2; exit 1
+      rm "$FX/refuse"; echo 'error: rejected (stale info) (fixture)' >&2; exit 1
     fi
     if [[ -e $FX/race ]]; then
       rm "$FX/race"; "$REALGIT" --git-dir="$FX/origin.git" update-ref refs/heads/main "$RACE_TIP"
@@ -86,6 +88,7 @@ gap_wait_for() {
   else echo 0; fi
 }
 sleep() {
+  echo "$1" >> "$FX/sleeps"
   WAITS=$(( WAITS + 1 ))
   if [[ $SCENARIO == moved && $WAITS == 1 ]]; then
     "$REALGIT" --git-dir="$FX/origin.git" update-ref refs/heads/main "$MOVED"
@@ -94,7 +97,7 @@ sleep() {
 
 setup() {
   export FX=$T/$1 WS=$T/$1/ws BC=$T/$1/bc
-  mkdir -p "$BC"; : > "$FX/reads"
+  mkdir -p "$BC"; : > "$FX/reads"; : > "$FX/sleeps"
   "$REALGIT" init -q -b main "$FX/src"
   echo base > "$FX/src/README"
   "$REALGIT" -C "$FX/src" add -A; "$REALGIT" -C "$FX/src" commit -qm base
@@ -125,7 +128,7 @@ run_fixture() (
     touch "$FX/race"; export RACE_TIP=$MOVED
     [[ $scenario != rewind ]] || RACE_TIP=$OLDER
   fi
-  main_refresh_ready=0; land_until=0; yield_waits=0; gap_waits=0; land_yield_t0=0
+  land_until=0; yield_waits=0; gap_waits=0; land_yield_t0=0
   FLAGS_UNKNOWN=0; LANDED=(); PATHS=(statements/new.lean); auth=(); MERGED=""; C=""
   if [[ $landing_kind == site ]]; then
     SPLIT=""; N=1; VERDICT=(accepted); LANDED_AT=(); REFUSED=(0); CLAIM=fixture; SEQ=(1)
@@ -149,77 +152,84 @@ run_fixture() (
   [[ $scenario != moved && $scenario != race ]] || expected=$MOVED
   [[ $scenario != rewind ]] || expected=$OLDER
   [[ $("$REALGIT" --git-dir="$FX/origin.git" rev-parse main^1) == "$expected" ]] || fail "$landing_kind/$scenario/$mode stale parent"
-  local fetches reads attempts
+  local fetches reads attempts total
   fetches=$(grep -c '^fetch$' "$FX/reads"); reads=$(grep -c '^ls$' "$FX/reads"); attempts=$(grep -c '^push$' "$FX/reads")
+  total=$(( fetches + reads + attempts ))
   local want_fetch=1 want_ls=0 want_push=1
   if (( mode == 0 )); then
     [[ $landing_kind != site && $landing_kind != group ]] || want_fetch=2
-    [[ $scenario != gap && $scenario != moved && $scenario != yield ]] || want_fetch=$(( want_fetch + 2 ))
-    [[ $scenario != opening ]] || { [[ $landing_kind == site ]] && want_fetch=$(( want_fetch + 2 )) || want_fetch=$(( want_fetch + 1 )); }
-    if [[ $scenario == refused ]]; then want_push=2; [[ $landing_kind == site ]] && want_fetch=4 || want_fetch=$(( want_fetch + 1 )); fi
-  else
-    [[ $landing_kind != site && $landing_kind != group ]] || want_ls=1
-    [[ $scenario != gap && $scenario != moved && $scenario != yield ]] || want_ls=$(( want_ls + 2 ))
-    [[ $scenario != moved ]] || want_fetch=2
-    [[ $scenario != opening ]] || { [[ $landing_kind == site ]] && want_ls=$(( want_ls + 2 )) || want_ls=$(( want_ls + 1 )); }
-    if [[ $scenario == refused || $scenario == race || $scenario == rewind ]]; then
-      want_push=2; want_fetch=2; [[ $landing_kind != site ]] || want_ls=$(( want_ls + 1 ))
-    fi
-    [[ $landing_kind != group || $scenario != rewind ]] || want_ls=$(( want_ls + 1 ))   # the chain must be planned again
   fi
+  [[ $scenario != gap && $scenario != moved && $scenario != yield ]] || want_fetch=$(( want_fetch + 2 ))
+  if [[ $scenario == opening ]]; then
+    want_fetch=$(( want_fetch + 1 ))
+    [[ $landing_kind != site || $mode != 0 ]] || want_fetch=$(( want_fetch + 1 ))
+  fi
+  if [[ $scenario == refused || $scenario == race || $scenario == rewind ]]; then
+    want_push=2; want_ls=1; want_fetch=$(( want_fetch + 1 ))
+    [[ $landing_kind != site || $mode != 0 ]] || want_fetch=$(( want_fetch + 1 ))
+    if [[ $landing_kind != site ]]; then
+      [[ $WAITS == 1 && $(cat "$FX/sleeps") =~ ^[123]$ ]] ||
+        fail "$landing_kind/$scenario/$mode: lease race did not use short backoff: $(cat "$FX/sleeps")"
+    fi
+  fi
+  # Single-batch attempts also read the PR head, once per iteration (including waits/retries).
+  [[ $landing_kind != batch ]] || want_ls=$(( want_ls + want_fetch ))
   [[ $fetches == "$want_fetch" && $reads == "$want_ls" && $attempts == "$want_push" ]] ||
-    fail "$landing_kind/$scenario/$mode: fetch=$fetches ls=$reads push=$attempts; want $want_fetch/$want_ls/$want_push"
+    fail "$landing_kind/$scenario/$mode: total=$total (fetch=$fetches ls=$reads push=$attempts); want $want_fetch/$want_ls/$want_push"
   [[ $scenario != gap && $scenario != moved && $scenario != yield ]] || [[ $WAITS == 2 ]] || fail 'not two waits'
-  printf '%s\n' "$fetches" > "$FX/count"
+  printf '%s %s %s %s\n' "$total" "$fetches" "$reads" "$attempts" > "$FX/count"
 )
 
 FAILS=0
+printf 'landing scenario total[fetch/ls-remote/push]: switch=0 -> switch=1\n'
 for kind in site batch group; do
-  for scenario in clean gap moved refused yield opening; do
+  for scenario in clean gap moved refused yield opening race; do
     for mode in 0 1; do
       run_fixture "$kind" "$scenario" "$mode" > "$T/$kind-$scenario-$mode.log" 2>&1 || {
         cat "$T/$kind-$scenario-$mode.log" >&2; FAILS=$(( FAILS + 1 ));
       }
     done
-    printf '%-5s %-8s main fetches: before=%s after=%s\n' "$kind" "$scenario" \
-      "$(cat "$T/$kind-$scenario-0/count" 2>/dev/null || echo FAIL)" "$(cat "$T/$kind-$scenario-1/count" 2>/dev/null || echo FAIL)"
+    if [[ -s $T/$kind-$scenario-0/count && -s $T/$kind-$scenario-1/count ]]; then
+      read -r before bf bl bp < "$T/$kind-$scenario-0/count"
+      read -r after af al ap < "$T/$kind-$scenario-1/count"
+      (( after <= before )) || fail "$kind/$scenario: total remote operations increased: $before -> $after"
+      printf '%-5s %-8s %s[%s/%s/%s] -> %s[%s/%s/%s]\n' "$kind" "$scenario" "$before" "$bf" "$bl" "$bp" "$after" "$af" "$al" "$ap"
+    fi
   done
-  for scenario in race rewind; do
-    run_fixture "$kind" "$scenario" 1 > "$T/$kind-$scenario.log" 2>&1 || {
-      cat "$T/$kind-$scenario.log" >&2; FAILS=$(( FAILS + 1 ));
-    }
-  done
+  # Rewinds additionally check the enabled lease's safety. The original batch push had no lease and could restore
+  # discarded commits, so rollback is not an equivalent successful landing for this safety-only fixture.
+  run_fixture "$kind" rewind 1 > "$T/$kind-rewind.log" 2>&1 || {
+    cat "$T/$kind-rewind.log" >&2; FAILS=$(( FAILS + 1 ));
+  }
 done
 (( FAILS == 0 )) || fail "$FAILS replay failures"
 
-# Defaults, unreadable tips, failed fetches, the merger's observation clock, custom refs and the wave deadline.
+# Required refreshes fetch directly, even when unchanged; failed fetches retry, and the observation clock starts at
+# the fetch. Custom refs and the site's wave deadline retain their original behavior.
 (
   setup helpers; unset LANE_MAIN_REFRESH_ONCE
-  main_refresh_ready=0; land_until=0
-  land_main_refresh 20 lu_fetch || fail 'initial fetch'
+  land_until=0
+  lu_fetch || fail 'initial fetch'
   merger_t0=1
-  land_main_refresh 20 lu_fetch || fail 'default enabled'
-  [[ $(grep -c '^fetch$' "$FX/reads") == 1 && $merger_t0 -gt 1 ]] || fail 'default/observation time'
-  for response in ls-fail ls-empty; do
-    touch "$FX/$response"
-    land_main_refresh 20 lu_fetch || fail "$response did not fall back to fetch"
-  done
-  [[ $(grep -c '^fetch$' "$FX/reads") == 3 ]] || fail 'failed/empty ls-remote reused main'
-  touch "$FX/ls-fail" "$FX/fetch-fail"
-  land_main_refresh 20 lu_fetch && fail 'failed fetch accepted'
-  [[ $main_refresh_ready == 0 ]] || fail 'failed refresh left reuse enabled'
-  land_main_refresh 20 lu_fetch || fail 'fetch retry'
-  [[ $(grep -c '^fetch$' "$FX/reads") == 5 && $(grep -c '^ls$' "$FX/reads") == 4 ]] || fail 'retry must fetch directly'
-  BATCH_MAIN_REF=refs/batch/fixture-main; main_refresh_ready=0
-  land_main_refresh 20 lu_fetch && land_main_refresh 20 lu_fetch || fail 'custom main ref'
-  [[ $("$REALGIT" -C "$WS" rev-parse "$BATCH_MAIN_REF") == "$BASE" && $(grep -c '^fetch$' "$FX/reads") == 6 ]] || fail 'custom ref was not reused'
+  lu_fetch || fail 'unchanged wait fetch'
+  [[ $(grep -c '^fetch$' "$FX/reads") == 2 && $merger_t0 -gt 1 ]] || fail 'wait fetch/observation time'
+  touch "$FX/fetch-fail"
+  lu_fetch && fail 'failed fetch accepted'
+  lu_fetch || fail 'fetch retry'
+  [[ $(grep -c '^fetch$' "$FX/reads") == 4 && $(grep -c '^ls$' "$FX/reads") == 0 ]] || fail 'retry must fetch directly'
+  BATCH_MAIN_REF=refs/batch/fixture-main
+  lu_fetch || fail 'custom main ref'
+  [[ $("$REALGIT" -C "$WS" rev-parse "$BATCH_MAIN_REF") == "$BASE" ]] || fail 'custom ref was not fetched'
+  LIVE=$BASE; C=none
+  retip || fail 'custom ref retip'
+  [[ $(wc -l < "$FX/reads") == 5 ]] || fail 'retip added a remote operation'
   n=$(wc -l < "$FX/reads"); land_until=$(( $(date +%s) - 1 ))
-  land_main_refresh "$(lu_cap 20)" lu_fetch && fail 'expired wave refreshed main'
+  lu_fetch && fail 'expired wave refreshed main'
   [[ $(wc -l < "$FX/reads") == "$n" ]] || fail 'expired wave made a git request'
 ) || fail 'helper checks'
 
-# Retip still observes changes made AFTER planning: rebuild on an unrelated advance; replan on a watched path or
-# rewind. It reuses the fetch only after seeing the same true tip, and never silently accepts a failed lookup.
+# Retip reuses the fetched main without contacting origin, even when origin has moved since planning. The lease
+# rejects that move (replayed above). An explicitly refreshed tip can still rebuild/replan; rollback fetches again.
 (
   setup retip; unset LANE_MAIN_REFRESH_ONCE
   land_until=0; SPLIT=""; SCENARIO=clean; WAITS=0; gap_waits=0
@@ -227,24 +237,34 @@ done
   lu_fetch || fail 'retip initial fetch'
   LIVE=$BASE; C=none
   retip || fail 'unchanged retip'
-  [[ $(grep -c '^fetch$' "$FX/reads") == 1 ]] || fail 'retip fetched unchanged main'
+  [[ $(wc -l < "$FX/reads") == 1 ]] || fail 'retip contacted unchanged main'
   "$REALGIT" --git-dir="$FX/origin.git" update-ref refs/heads/main "$MOVED"
-  retip || fail 'retip did not take an unrelated advance'
+  retip || fail 'retip did not reuse fetched main'
+  [[ $LIVE == "$BASE" && $(wc -l < "$FX/reads") == 1 ]] || fail 'retip contacted moved main'
+  lu_fetch || fail 'next attempt fetch'
+  retip || fail 'retip did not take the fetched advance'
   [[ $LIVE == "$MOVED" && $("$REALGIT" -C "$WS" rev-parse "$C^") == "$MOVED" && $(grep -c '^fetch$' "$FX/reads") == 2 ]] || fail 'retip not on true tip'
   watched=$C
   "$REALGIT" -C "$WS" push -q origin "$watched:refs/heads/main"
+  lu_fetch || fail 'watched path fetch'
   rc=0; retip || rc=$?
   [[ $rc == 2 && $LIVE == "$MOVED" ]] || fail 'retip ignored a watched path'
   "$REALGIT" --git-dir="$FX/origin.git" update-ref refs/heads/main "$BASE"
+  lu_fetch || fail 'rewind fetch'
   rc=0; retip || rc=$?
   [[ $rc == 2 && $LIVE == "$MOVED" ]] || fail 'retip ignored a rewind'
-  LIVE=$BASE; touch "$FX/ls-fail"
-  retip || fail 'retip lookup failure did not fetch'
-  [[ $(grep -c '^fetch$' "$FX/reads") == 5 ]] || fail 'retip reused an unreadable tip'
+  [[ $(wc -l < "$FX/reads") == 4 ]] || fail 'retip added remote operations'
+  LIVE=$BASE
+  LANE_MAIN_REFRESH_ONCE=0 retip || fail 'rollback retip fetch'
+  [[ $(wc -l < "$FX/reads") == 5 ]] || fail 'rollback did not fetch'
+  touch "$FX/fetch-fail"
+  rc=0; LANE_MAIN_REFRESH_ONCE=0 retip || rc=$?
+  [[ $rc == 1 ]] || fail 'rollback accepted a failed fetch'
   # A lease is never permission to push a non-descendant; rollback keeps the original argument list.
   land_main_lease "$MOVED" "$BASE" 2>/dev/null && fail 'non-fast-forward plan allowed'
   LANE_MAIN_REFRESH_ONCE=0 land_main_lease "$MOVED" "$BASE" || fail 'rollback lease helper'
   (( ${#MAIN_LEASE[@]} == 0 )) || fail 'rollback added a lease'
 ) || fail 'retip checks'
 [[ $(grep -cF "LANE_MAIN_REFRESH_ONCE: \${{ vars.LANE_MAIN_REFRESH_ONCE || '1' }}" "$here/.github/workflows/batch-pr.yml") == 2 ]] || fail 'workflow switch missing'
+[[ $(grep -cF "LANE_MAIN_REFRESH_ONCE: \${{ vars.LANE_MAIN_REFRESH_ONCE || '1' }}" "$here/.github/workflows/site-gate.yml") == 1 ]] || fail 'site-gate workflow switch missing'
 echo 'lane main refresh: all checks passed'

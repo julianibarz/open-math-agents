@@ -639,7 +639,7 @@ jobs:
           BATCH_BLOCKERS_FIRST: ${{ vars.BATCH_BLOCKERS_FIRST || '1' }}   # (0: blockers first off, tools/batch_pr.sh)
           # a batch landing's wait for the merger's turn, at most (tools/batch_lib.sh land_yield_capped; variable, 0: the 90 waits' cap alone, as before)
           BATCH_LAND_YIELD_CAP: ${{ vars.BATCH_LAND_YIELD_CAP || '600' }}
-          # reuse main while waiting and at retip; 0: fetch at every old refresh point
+          # reuse the attempt's fetch at retip/after group planning; 0: fetch at every old refresh point
           LANE_MAIN_REFRESH_ONCE: ${{ vars.LANE_MAIN_REFRESH_ONCE || '1' }}
           # a site lane's next claim checked while its previous claim lands (tools/site_lane.sh: at most two at once, landing
           # in claim order); the variable SITE_LANE_OVERLAP=1 turns it on, 0 (default): one claim at a time, as before
