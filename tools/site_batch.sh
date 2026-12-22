@@ -3498,7 +3498,11 @@ lane_land_site() {
     sc=$(lane_staging_commit "${LANDED[@]}") || die "cannot build the staging commit"
     stage="refs/tags/oma-lane/site/$CLAIM/${sc:0:12}"
     w=$(lu_cap 120); (( w >= 1 )) || { lu_stop "no time to stage the files"; return 1; }
-    perr=$(timeout -k 5 "$w" "${G[@]}" "${auth[@]}" push -q origin "$sc:$stage" 2>&1); pr=$?
+    if [[ ${OMA_PUBLISHER_MIRROR:-} == 1 ]]; then
+      pr=0  # lane_offer_wait hands over a verified pack before offering.
+    else
+      perr=$(timeout -k 5 "$w" "${G[@]}" "${auth[@]}" push -q origin "$sc:$stage" 2>&1); pr=$?
+    fi
     if (( pr )); then
       log "the staging push was refused: $(lane_push_error "$perr")"
       # (as a refused push of main: a refusal of these files (declined: a rule, a file too large...) splits the group
@@ -3532,7 +3536,7 @@ lane_land_site() {
     log "${#LANDED[@]} files offered to the publisher (lane site, claim $CLAIM, key ${key:0:12}, planned on ${LIVE:0:12})"
     res=$(lane_offer_wait site "$CLAIM" "$key" "$(lane_iso "$at")" "$req" "$(lane_budget)")
     case $res in "merged "*|returned*|"refused full"|"refused closed"|"refused retry")   # (decided, or never stored: the staging tag goes)
-      w=$(lu_cap 30); (( w < 1 )) || perr=$(timeout -k 2 "$w" "${G[@]}" "${auth[@]}" push -q origin ":$stage" 2>&1) ||
+      w=$(lu_cap 30); [[ ${OMA_PUBLISHER_MIRROR:-} == 1 ]] || (( w < 1 )) || perr=$(timeout -k 2 "$w" "${G[@]}" "${auth[@]}" push -q origin ":$stage" 2>&1) ||
         log "the staging tag $stage could not be deleted (the publisher's sweep deletes it): $(lane_push_error "$perr")"
     esac
     case $res in

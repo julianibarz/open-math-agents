@@ -1812,6 +1812,11 @@ lane_cli() {
 # is in the store is the one that lands, and the wait reads it.
 lane_offer_wait() {
   local lane=$1 key=$2 head=$3 at=$4 req=$5 budget=$6 d
+  if [[ ${OMA_PUBLISHER_MIRROR:-} == 1 && ( $lane == batch || $lane == site ) ]]; then
+    python3 -I "${ROOT:-.}/tools/writer_mirror.py" "$WS" "$lane" "$head" "$req" || {
+      echo "refused object-handoff"; return 0;
+    }
+  fi
   d=$(lane_cli offer-lane "$lane" "$key" "$head" "$at" "$req" | tail -1) || d=error
   case $d in
     acknowledged|conflict|merged) ;;

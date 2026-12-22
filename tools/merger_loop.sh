@@ -94,6 +94,16 @@ SELF="$ROOT/base/tools/merger_loop.sh"
 # script alone). A reader that changed while it was off restarts the loop as soon as it is on again (READERS_SHA is
 # the readers this process started with).
 MERGER_READER_FILES=(writer_publish.py merger_spacing.sh group_receipt.py)
+if [[ ${OMA_PUBLISHER_MIRROR:-} == 1 ]]; then
+  MERGER_READER_FILES+=(writer_mirror.py writer_paths.py writer_admission.py batch_lib.sh)
+  # These exported settings also reach lane children. Cadence remains the
+  # main control file merger-push-gap, read each turn by spacing_values().
+  export OMA_PUBLISHER_MIRROR OMA_MIRROR_URL OMA_HEAD_INDEX_URL OMA_HEAD_INDEX_MAX_AGE
+  export OMA_HEAD_INDEX_NON_DRAFT
+  export OMA_MIRROR_TOKEN OMA_SITE_BLOB_TOKEN
+  export OMA_SITE_BLOB_URL OMA_SITE_BLOB_WORKERS OMA_LANE_OBJECT_DIR OMA_LANE_OBJECT_URL
+  export OMA_PUBLISHER_TURN_BYTES OMA_PUBLISHER_PREPARE_WORKERS
+fi
 merger_files_sha() {  # $@ file names under base/tools: one sha1 over them (a missing file counts as a change)
   local f
   for f in "$@"; do
@@ -1707,7 +1717,12 @@ start_durable_writer() {
   [[ ${OMA_DEDICATED_WRITER_STORE:-} == 1 && -n ${OMA_WRITER_PG_URL:-} ]] || return 0
   # One replacement per runner. If disk is tight or the replacement also
   # gets stuck, the marked checkout reconciles and returns unstaged reviews.
-  if [[ -e $dir/fetch-lock-seen ]] && prepare_writer_checkout "$replacement"; then
+  if [[ ${OMA_PUBLISHER_MIRROR:-} == 1 ]] && publisher_requested; then
+    # Dedicated persistent clone: never replace it with a review checkout or
+    # rewind it from a lagging bundle. Python bootstraps it atomically.
+    dir="$ROOT/publisher-mirror"
+    mkdir -p "$dir" || return 1
+  elif [[ -e $dir/fetch-lock-seen ]] && prepare_writer_checkout "$replacement"; then
     dir=$replacement
   else
     prepare_writer_checkout "$dir" || return 1

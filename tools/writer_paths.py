@@ -9,6 +9,25 @@ from merger_turn import different_problem
 MAX_LOOKUPS = 24
 
 
+def local_files(repo, pairs):
+    """Unknown commits stay unknown; an absent path is evidence only in a local commit."""
+    pairs = [(head, path) for head, path in pairs
+             if re.fullmatch(r'[0-9a-f]{40}', head) and '\n' not in path and '\r' not in path]
+    if not pairs:
+        return {}
+    heads = list(dict.fromkeys(head for head, _ in pairs))
+    expressions = heads + [head + ':' + path for head, path in pairs]
+    result = subprocess.run(['git', '--no-lazy-fetch', '-C', str(repo), 'cat-file',
+                             '--batch-check=%(objectname) %(objecttype)'],
+                            input='\n'.join(expressions) + '\n', capture_output=True, text=True,
+                            check=True, timeout=30).stdout.splitlines()
+    if len(result) != len(expressions):
+        return {}
+    commits = {head for head, answer in zip(heads, result) if answer == head + ' commit'}
+    return {pair: not answer.endswith(' missing') for pair, answer in zip(pairs, result[len(heads):])
+            if pair[0] in commits}
+
+
 def github_files(repo, pairs):
     owner, name = repo.split('/')
     heads = list(dict.fromkeys(head for head, _ in pairs))
@@ -53,6 +72,7 @@ def refresh(repo, turns, rows, presence, read=github_files):
     for pair in list(presence):
         if pair[0] not in active_heads or pair[1] not in active_paths:
             del presence[pair]
+    limit = 8192 if read is local_files else MAX_LOOKUPS
     requested = {}
     for row in rows:
         for turn in unresolved:
@@ -61,9 +81,9 @@ def refresh(repo, turns, rows, presence, read=github_files):
             pair = (turn.head, row['path'])
             if (not turn.number or turn.number < row['pr']) and pair not in presence:
                 requested[pair] = None
-            if len(requested) >= MAX_LOOKUPS:
+            if len(requested) >= limit:
                 break
-        if len(requested) >= MAX_LOOKUPS:
+        if len(requested) >= limit:
             break
     if requested:
         try:
