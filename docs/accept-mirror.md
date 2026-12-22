@@ -116,6 +116,10 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
        must be 40 lowercase hex characters. Valid paths are deduplicated, including extra/transitive imports and
        colliding module spellings. Missing/null prerequisites, malformed objects/blobs, string arrays, absolute
        paths and other file kinds hold the row. An empty array or map cannot remove the structural chain;
+     - changed statement/reduction paths whose module matches a watched prerequisite, including colliders added
+       after acceptance. Use `check.sh`'s filename mapping (non-ASCII-alphanumeric characters become `_`, with
+       `OMAStatements.S_` or `OMAReductions.R_`): `demo-id.R1.lean` and `demo_id.R1.lean` name the same module.
+       These matches come from the same per-env diff, without reading any additional trees or blobs;
      - `tools/lint.py` for every file kind, and `tools/large_proofs.txt` for proofs;
      - `data/catalog.json`, `data/extra.json`, `data/extra2.json`, `data/extra3.json.gz`, `data/placeholders.json`;
      - `tools/check.sh`, `tools/oma_guard.lean`, `tools/oma_audit.lean`, `tools/oma_stage.lean`,
@@ -132,6 +136,9 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
      skip-lists a row. A counter keyed by row seq/blob in `$BC/mirror.inconclusive` records its latest reason and
      survives later invocations. It advances at most once per invocation, even across rounds and LIVE/push retries.
      Unvisited rows retain their streak through pagination, deadlines, exit 3/5 or a changed inconclusive reason.
+     A row deferred with reason `budget` was not attempted: it is held without advancing its streak or entering
+     the skip list, even if its prior streak already reached the limit. Legacy persisted `budget` observations
+     are discarded on load because they do not establish attempted failures.
      Only after **both** `ACCEPT_MIRROR_INCONCLUSIVE_PASSES` (default 12 observations of that row)
      and `ACCEPT_MIRROR_INCONCLUSIVE_HOURS` (default 24 elapsed hours since the streak began) are satisfied does
      `basis_inconclusive_limit:<reason>` enter the job's skip list. This still leaves the receipt pending for review.
@@ -200,11 +207,17 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   acceptance dates use the capped window, never epoch zero. An env provably ancestral in the 500-deep workspace
   needs no graph fetch.
 
-  Only after the base fetch, recovered env timestamps may request one combined widening to one hour before the
-  oldest in-cap timestamp. Envs requiring an older window hold for that pass and never widen the shared fetch.
+  After the base fetch and **before any env tree fetch**, plan at most one combined widening using env timestamps
+  available in the workspace or base graph. Widen to one hour before the oldest in-cap timestamp, clamped at the
+  cap so the final hour remains usable. If an in-cap acceptance's commit is absent from the base graph and its
+  timestamp is unknown, conservatively request the capped window; this also covers accepts aged six to seven
+  days. Known out-of-cap envs never request widening. Local positive ancestry proofs remain usable.
+  If widening recovers an env absent from the base graph whose timestamp was inside the base window, that
+  clock-skew gap remains inconclusive, including on later rounds for the same LIVE.
   Widening uses a separate candidate repo: failure/timeout discards the candidate and its locks, retaining the
-  working base graph. Each round recomputes the base cutoff; a failed widening never sticks for later rounds or
-  passes. Ancestry checks accept only positive proofs. A negative, missing commit, shallow boundary, skewed clock
+  working base graph. A wider graph already fetched for the same LIVE is reused for narrower requests. Each round
+  recomputes the base cutoff; a failed widening never sticks for later rounds or passes. Ancestry checks accept
+  only positive proofs. A negative, missing commit, shallow boundary, skewed clock
   or Git error stays inconclusive even when the graph appears complete. No isolated env commit is copied into it.
 
   Env trees already present in the workspace are reused with lazy fetch disabled; otherwise fetch only that env:
@@ -218,14 +231,19 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   to count Authorization headers, including mixed unscoped/scoped configurations.
 
   Each new round or changed LIVE gets a fresh network budget of `max(120, 90 + 5 + ACCEPT_MIRROR_ENV_S)` seconds
-  (**155 seconds** by default): a shared graph fetch, its kill grace, plus at least one full configured env attempt.
+  (**155 seconds** by default): a base graph fetch, its kill grace, plus at least one full configured env attempt.
+  Widening has its own reserved `ACCEPT_MIRROR_WIDEN_S` allowance (default **90 seconds**, configurable 1–3600),
+  plus five seconds of kill grace. Base graph work and tree fetches cannot consume that reserve, and unused widening
+  time does not enlarge the tree budget. The default combined budgets total **250 seconds** when widening is needed.
   The run deadline still caps every attempt, with 65 seconds reserved for the final site check and push.
   The shared graph fetch gets first use, up to 90 seconds; its setup/cleanup cannot consume the reserved env
-  allowance. Then envs
-  missing trees are processed **oldest acceptance first**, each with `ACCEPT_MIRROR_ENV_S` (default **60 seconds**,
+  allowance. After the single combined widening, envs missing trees are processed in two tiers: envs with at least
+  one row below the inconclusive limit first, then envs whose rows have all already reached both thresholds.
+  Each tier is **oldest acceptance first**, including after job replacement restores only the counters.
+  Each fetch gets `ACCEPT_MIRROR_ENV_S` (default **60 seconds**,
   configurable 1–3600), capped at the remaining budget. There is no per-env division or artificial 5-second floor.
-  Once the budget is exhausted, no more network attempts start; deferred rows are inconclusive and counted for
-  the next pass. Successfully fetched trees remain in the persistent workspace, allowing later passes to reach
+  Once the budget is exhausted, no more network attempts start; deferred rows are held without counting them.
+  Successfully fetched trees remain in the persistent workspace, allowing later passes to reach
   the remaining envs. Local ancestry checks still run after network exhaustion (10-second timeout, bounded by the
   deadline). Fetches use `timeout -k 5`; failed graph candidates are discarded, and a killed env fetch's workspace
   `shallow.lock` is recovered after the fetch exits and before the next `fetch_main`, including after a restart.

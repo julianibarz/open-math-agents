@@ -57,7 +57,7 @@
 # ACCEPT_MIRROR_PAGE (200), ACCEPT_MIRROR_MB (64), ACCEPT_MIRROR_ROUNDS (1), ACCEPT_MIRROR_TRIES (6),
 # ACCEPT_MIRROR_DEADLINE (epoch seconds; a round it stops before the push ends the run and keeps the cursor),
 # ACCEPT_MIRROR_ORIGIN_S (120: the run's seconds, all conflicts together, for looking up where main's conflicting bytes
-# came from), ACCEPT_MIRROR_HISTORY_DAYS (7), ACCEPT_MIRROR_ENV_S (60),
+# came from), ACCEPT_MIRROR_HISTORY_DAYS (7), ACCEPT_MIRROR_ENV_S (60), ACCEPT_MIRROR_WIDEN_S (90),
 # ACCEPT_MIRROR_INCONCLUSIVE_PASSES (12), ACCEPT_MIRROR_INCONCLUSIVE_HOURS (24),
 # BATCH_PUSH_GAP, BATCH_PUSH_STAMP, SITE_LAND_YIELD_CAP.
 # Kill switch: the site's mirror actions refusing (OMA_ACCEPT_KILL or the D1 kill row: HTTP 409 accept_killed;
@@ -441,12 +441,14 @@ BASIS_RULES=(tools/lint.py data/catalog.json data/extra.json data/extra2.json da
 # or repeated inconclusive passes spanning the configured age, enters the job's skip list.
 BASIS_MAX_DAYS=$(num "${ACCEPT_MIRROR_HISTORY_DAYS:-}" 7 1 365)
 BASIS_ENV_S=$(num "${ACCEPT_MIRROR_ENV_S:-}" 60 1 3600)
+BASIS_WIDEN_S=$(num "${ACCEPT_MIRROR_WIDEN_S:-}" 90 1 3600)
 # Shared graph allowance, its kill grace, and one full env attempt; never shrink the old minimum.
 BASIS_NETWORK_S=$((90 + 5 + BASIS_ENV_S))
 (( BASIS_NETWORK_S >= 120 )) || BASIS_NETWORK_S=120
 BASIS_RETRY_N=$(num "${ACCEPT_MIRROR_INCONCLUSIVE_PASSES:-}" 12 1 10000)
 BASIS_RETRY_H=$(num "${ACCEPT_MIRROR_INCONCLUSIVE_HOURS:-}" 24 0 8760)
 declare -A BASIS_CHECK=() BASIS_TREE=() BASIS_STAMP=() BASIS_WATCHED=() BASIS_WATCH_ERROR=() BASIS_REASON=()
+declare -A BASIS_ABSENT=()
 declare -A BASIS_RETRIES=()
 BASIS_REASONS=(env_invalid paths_invalid tree_unavailable graph_unavailable history_inconclusive budget window diff_error)
 BASIS_PASS=0
@@ -467,7 +469,8 @@ basis_state_load() {
         (( ++lines <= 10000 && 10#$n > 0 && 10#$first > 0 && 10#$last > 0 && 10#$last <= 10#$pass )) || { valid=0; break; }
         reason=${key##*:}
         [[ " ${BASIS_REASONS[*]} " == *" $reason "* && -z ${loaded[$key]+x} ]] || { valid=0; break; }
-        loaded[$key]="$((10#$n)) $((10#$first)) $((10#$last))"
+        # Older versions counted unattempted rows. Those observations cannot establish a failure streak.
+        [[ $reason == budget ]] || loaded[$key]="$((10#$n)) $((10#$first)) $((10#$last))"
       done
     } < "$BC/mirror.inconclusive"
     if (( valid )); then
@@ -491,16 +494,26 @@ basis_reset_row() {
   local reason
   for reason in "${BASIS_REASONS[@]}"; do unset 'BASIS_RETRIES[$1:$2:$reason]'; done
 }
-basis_inconclusive() {  # one observation per invocation, even if LIVE moves or a push retries
-  local key=$1:$2:$3 now=$4 n=0 first=$4 last=0 reason rn rf rl
+basis_streak() {
+  local reason rn rf rl
+  BASIS_N=0; BASIS_FIRST=$3; BASIS_LAST=0
   # The row's latest observation owns its streak, even if the reason or queue slice changes.
   # Older v1 files may contain several reasons: retain the most recently observed one.
   for reason in "${BASIS_REASONS[@]}"; do
     if [[ -n ${BASIS_RETRIES[$1:$2:$reason]:-} ]]; then
       read -r rn rf rl <<< "${BASIS_RETRIES[$1:$2:$reason]}"
-      if (( rl > last )); then n=$rn; first=$rf; last=$rl; fi
+      if [[ $reason != budget ]] && (( rl > BASIS_LAST )); then BASIS_N=$rn; BASIS_FIRST=$rf; BASIS_LAST=$rl; fi
     fi
   done
+}
+basis_limited() {
+  basis_streak "$1" "$2" "$3"
+  (( BASIS_N >= BASIS_RETRY_N && $3 - BASIS_FIRST >= BASIS_RETRY_H * 3600 ))
+}
+basis_inconclusive() {  # one attempted observation per invocation, even if LIVE moves or a push retries
+  [[ $3 != budget ]] || return 1  # held without changing an existing streak or entering mirror.skip
+  basis_streak "$1" "$2" "$4"
+  local key=$1:$2:$3 now=$4 n=$BASIS_N first=$BASIS_FIRST last=$BASIS_LAST
   basis_reset_row "$1" "$2"
   if (( first > now )); then n=0; first=$now; last=0; fi
   if (( last != BASIS_PASS )); then
@@ -511,6 +524,7 @@ basis_inconclusive() {  # one observation per invocation, even if LIVE moves or 
 }
 basis_state_load
 BASIS_LEFT=$BASIS_NETWORK_S; BASIS_BUDGET_LIVE=""; BASIS_ATTEMPT=""
+BASIS_WIDEN_LEFT=$((BASIS_WIDEN_S + 5)); BASIS_WIDEN_ATTEMPT=0
 BASIS_INIT_REPO=""; BASIS_REPO=""; BASIS_LIVE=""; BASIS_SINCE=""; BASIS_FETCHED_SINCE=""
 BASIS_FLOOR=0
 basis_cleanup() {
@@ -542,7 +556,10 @@ basis_tree() {
 basis_stamp() {
   [[ -n ${BASIS_STAMP[$1]:-} ]] && return 0
   local stamp="" commit line
-  commit=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" cat-file commit "$1" 2>/dev/null) || return 1
+  if ! commit=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" cat-file commit "$1" 2>/dev/null); then
+    [[ $BASIS_LIVE == "$LIVE" && -n $BASIS_REPO ]] || return 1
+    commit=$(GIT_NO_LAZY_FETCH=1 git -C "$BASIS_REPO" cat-file commit "$1" 2>/dev/null) || return 1
+  fi
   while IFS= read -r line && [[ -n $line ]]; do
     if [[ $line =~ ^committer\ .*\ ([0-9]+)\ [+-][0-9]{4}$ ]]; then stamp=${BASH_REMATCH[1]}; fi
   done <<< "$commit"
@@ -552,16 +569,18 @@ basis_stamp() {
 basis_widen() {
   local want=$(( $1 - 3600 ))
   # An old env must never widen the shared fetch beyond the cap (nor even request the cap on its behalf).
-  (( want >= BASIS_FLOOR )) || return 2
+  (( $1 >= BASIS_FLOOR )) || return 2
+  (( want >= BASIS_FLOOR )) || want=$BASIS_FLOOR
   (( want >= BASIS_SINCE )) || BASIS_SINCE=$want
   return 0
 }
 basis_graph() {
   [[ -n $BASIS_SINCE ]] || return 2
-  [[ $BASIS_LIVE != "$LIVE" || $BASIS_FETCHED_SINCE != "$BASIS_SINCE" ]] || return 0
+  if [[ $BASIS_LIVE == "$LIVE" && -n $BASIS_FETCHED_SINCE ]] &&
+      (( BASIS_FETCHED_SINCE <= BASIS_SINCE )); then return 0; fi
   [[ $BASIS_ATTEMPT != "$LIVE:$BASIS_SINCE" ]] || return 2
   BASIS_ATTEMPT=$LIVE:$BASIS_SINCE
-  basis_cap 90; (( BASIS_CAP > 0 )) || return 2
+  basis_cap "${1:-90}"; (( BASIS_CAP > 0 )) || return 2
   local t0 url rc=0 target=$BASIS_REPO
   t0=$(date +%s)
   # A different window is transactional: a failed widening cannot mutate the usable base graph/shallow file.
@@ -573,7 +592,7 @@ basis_graph() {
     fi
     target=$BASIS_INIT_REPO
   fi
-  basis_cap 90
+  basis_cap "${1:-90}"
   if (( BASIS_CAP > 0 )); then
     GIT_NO_LAZY_FETCH=1 timeout -k 5 "$BASIS_CAP" git -C "$target" fetch -q --no-tags \
       --filter=tree:0 --shallow-since="@$BASIS_SINCE" origin "+$LIVE:refs/heads/main" || rc=2
@@ -591,6 +610,16 @@ basis_graph() {
     BASIS_REPO=$target; BASIS_INIT_REPO=""
   fi
   BASIS_LIVE=$LIVE; BASIS_FETCHED_SINCE=$BASIS_SINCE
+}
+basis_widen_graph() {
+  (( ! BASIS_WIDEN_ATTEMPT )) || return 2
+  BASIS_WIDEN_ATTEMPT=1
+  # A separate allowance: neither base graph work nor env trees can spend it.
+  # Dynamic scope lets basis_cap/charge apply the usual deadline to this budget too.
+  local BASIS_LEFT=$BASIS_WIDEN_LEFT rc=0
+  basis_graph "$BASIS_WIDEN_S" || rc=$?
+  BASIS_WIDEN_LEFT=$BASIS_LEFT
+  return "$rc"
 }
 basis_history() {  # only a positive ancestry proof passes; every negative/error is inconclusive
   local e=$1 left=10
@@ -613,12 +642,22 @@ basis_recover() {
   if (( rc )); then rm -f -- "$lock"; return 2; fi
   basis_tree "$e" || return 2
 }
+basis_module() {  # check.sh's copy_library mapping, independent of the receipt's module label
+  local name=${1##*/} LC_ALL=C
+  name=${name%.lean}; name=${name//[^A-Za-z0-9]/_}
+  BASIS_MODULE=""
+  case $1 in
+    statements/*.lean) BASIS_MODULE=OMAStatements.S_$name ;;
+    reductions/*.lean) BASIS_MODULE=OMAReductions.R_$name ;;
+  esac
+}
 basis_on_live() {
-  local i e why f chg pre p depth rc label key oldest at order now reason changed base_since env_reserve
+  local i e why f chg pre p depth rc label key oldest at order now reason changed base_since env_reserve tier
   local -a watched=() recovery=()
-  local -A OLDEST=() CHANGED=() DIFF_ERROR=()
+  local -A OLDEST=() TIER=() CHANGED=() CHANGED_MODULE=() DIFF_ERROR=()
   if [[ $BASIS_BUDGET_LIVE != "$LIVE" ]]; then
     BASIS_LEFT=$BASIS_NETWORK_S; BASIS_BUDGET_LIVE=$LIVE; BASIS_ATTEMPT=""
+    BASIS_WIDEN_LEFT=$((BASIS_WIDEN_S + 5)); BASIS_WIDEN_ATTEMPT=0
   fi
   now=$(date +%s); oldest=$now; BASIS_FLOOR=$((now - BASIS_MAX_DAYS * 86400))
   for (( i = 0; i < ${#SEQ[@]}; i++ )); do
@@ -630,14 +669,17 @@ basis_on_live() {
     # An acceptance outside the cap cannot enlarge even the base fetch; its env may still prove local.
     if (( at - 86400 >= BASIS_FLOOR && at < oldest )); then oldest=$at; fi
     if [[ -z ${OLDEST[$e]+x} ]] || (( at < OLDEST[$e] )); then OLDEST[$e]=$at; fi
+    tier=1; basis_limited "${SEQ[$i]}" "${BLOB[$i]}" "$now" || tier=0
+    # A shared env stays in the first tier if any of its rows has attempts left.
+    if [[ -z ${TIER[$e]+x} ]] || (( tier < TIER[$e] )); then TIER[$e]=$tier; fi
   done
   if (( ${#OLDEST[@]} )); then
     BASIS_SINCE=$((oldest - 86400))
     (( BASIS_SINCE >= BASIS_FLOOR )) || BASIS_SINCE=$BASIS_FLOOR
   fi
   base_since=$BASIS_SINCE
-  order=$(for e in "${!OLDEST[@]}"; do printf '%s %s\n' "${OLDEST[$e]}" "$e"; done | sort -n) || return 1
-  while read -r at e; do
+  order=$(for e in "${!OLDEST[@]}"; do printf '%s %s %s\n' "${TIER[$e]}" "${OLDEST[$e]}" "$e"; done | sort -k1,1n -k2,2n -k3,3) || return 1
+  while read -r tier at e; do
     [[ -n $e ]] || continue
     key=$e:$LIVE
     if [[ ${BASIS_CHECK[$key]:-2} == 0 ]]; then continue; fi
@@ -653,6 +695,29 @@ basis_on_live() {
     # Graph setup/timeout cleanup must not consume the reserved full attempt. basis_cap still
     # enforces the wall-clock deadline; a budget already exhausted before this check stays exhausted.
     (( BASIS_LEFT >= env_reserve )) || BASIS_LEFT=$env_reserve
+    # Plan ONE combined widening before any env tree fetch. The base graph supplies commit
+    # timestamps even when WS lacks trees. If it lacks the commit too, its age is unknown:
+    # use the capped window conservatively instead of waiting for tree-fetch budget.
+    for e in "${recovery[@]}"; do
+      if basis_stamp "$e"; then basis_widen "${BASIS_STAMP[$e]}" || :
+      elif (( OLDEST[$e] >= BASIS_FLOOR )) &&
+          { [[ $BASIS_LIVE == "$LIVE" ]] || (( OLDEST[$e] < base_since )); }; then BASIS_SINCE=$BASIS_FLOOR
+      fi
+    done
+    if [[ $BASIS_SINCE != "$base_since" ]]; then
+      # Remember absence before replacing the base graph. A newly recovered timestamp inside
+      # that window exposes a clock-skew gap, not an env that needed an older window.
+      if [[ $BASIS_LIVE == "$LIVE" ]]; then
+        for e in "${recovery[@]}"; do
+          key=$e:$LIVE
+          if [[ -z ${BASIS_ABSENT[$key]:-} ]] &&
+              ! GIT_NO_LAZY_FETCH=1 git -C "$BASIS_REPO" cat-file -e "$e^{commit}" 2>/dev/null; then
+            BASIS_ABSENT[$key]=$BASIS_FETCHED_SINCE
+          fi
+        done
+      fi
+      basis_widen_graph 2>/dev/null || BASIS_SINCE=$base_since
+    fi
     for e in "${recovery[@]}"; do
       BASIS_CHECK[$e:$LIVE]=2; BASIS_REASON[$e]=tree_unavailable
       if ! basis_tree "$e"; then
@@ -662,13 +727,14 @@ basis_on_live() {
       fi
       BASIS_REASON[$e]=history_inconclusive
       if ! basis_stamp "$e"; then continue; fi
-      if ! basis_widen "${BASIS_STAMP[$e]}"; then BASIS_REASON[$e]=window; continue; fi
+      if (( BASIS_STAMP[$e] < BASIS_FLOOR )); then BASIS_REASON[$e]=window; fi
       [[ $BASIS_LIVE == "$LIVE" ]] || BASIS_REASON[$e]=graph_unavailable
     done
-    # Newly learned, in-cap timestamps share one widening attempt. Failure leaves the base graph usable.
-    if [[ $BASIS_SINCE != "$base_since" ]]; then basis_graph 2>/dev/null || BASIS_SINCE=$base_since; fi
     for e in "${recovery[@]}"; do
-      [[ ${BASIS_REASON[$e]} != window && -n ${BASIS_TREE[$e]:-} ]] || continue
+      [[ -n ${BASIS_TREE[$e]:-} ]] || continue
+      key=$e:$LIVE
+      if [[ -n ${BASIS_ABSENT[$key]:-} && -n ${BASIS_STAMP[$e]:-} ]] &&
+          (( BASIS_STAMP[$e] >= BASIS_ABSENT[$key] )); then continue; fi
       if basis_history "$e"; then BASIS_CHECK[$e:$LIVE]=0; fi
     done
   fi
@@ -681,6 +747,8 @@ basis_on_live() {
       while IFS= read -r -d '' p; do
         [[ -n $p ]] || continue
         CHANGED[$e:$p]=1
+        basis_module "$p"
+        [[ -z $BASIS_MODULE ]] || CHANGED_MODULE[$e:$BASIS_MODULE]=$p
         while [[ $p == */* ]]; do p=${p%/*}; CHANGED[$e:$p]=1; done
       done < "$BC/mirror.basis-diff"
     else DIFF_ERROR[$e]=1; fi
@@ -716,7 +784,7 @@ basis_on_live() {
             (( depth < 32 )) || { why="the prerequisite chain exceeds 32 hops: the basis could not be read"; break; }
             watched+=("$pre"); p=$pre; depth=$(( depth + 1 ))
           done
-          # The signed paths are already validated before signature verification; never infer module names.
+          # The signed paths are already validated before signature verification.
           for pre in ${PREREQS[$i]:-}; do watched+=("$pre"); done
           watched+=("${BASIS_RULES[@]}")
           [[ ${PATHS[$i]} != proofs/* ]] || watched+=(tools/large_proofs.txt)
@@ -727,7 +795,13 @@ basis_on_live() {
         if [[ -z $why && -n ${DIFF_ERROR[$e]:-} ]]; then why="diff-tree failed: the basis could not be read"; reason=diff_error; fi
         for p in "${watched[@]}"; do
           [[ -z $why ]] || break
-          [[ -z ${CHANGED[$e:$p]:-} ]] || chg+="$p "
+          if [[ -n ${CHANGED[$e:$p]:-} ]]; then chg+="$p "
+          else
+            basis_module "$p"
+            if [[ -n $BASIS_MODULE && -n ${CHANGED_MODULE[$e:$BASIS_MODULE]:-} ]]; then
+              chg+="${CHANGED_MODULE[$e:$BASIS_MODULE]} "
+            fi
+          fi
         done
         if [[ -z $why && -n $chg && ${BASIS_CHECK[$e:$LIVE]:-2} == 0 ]]; then
           changed=1; why="changed on main since its check (env_commit ${e:0:12}): ${chg% }"
