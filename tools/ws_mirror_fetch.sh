@@ -53,7 +53,8 @@ u = urllib.parse.urlsplit(sys.argv[1])
 assert u.scheme == 'https' and u.hostname and not (u.username or u.password or u.query or u.fragment), 'bad mirror base URL'
 assert not any(c.isspace() or ord(c) < 32 for c in sys.argv[1]), 'bad mirror base URL'
 PY
-  auth_args=(); redirect_args=(--location)
+  # Never follow redirects: every mirror GET must stay on the configured endpoint.
+  auth_args=()
   if [[ -n ${OMA_MIRROR_R2_READ_KEY_ID:-}${OMA_MIRROR_R2_READ_SECRET:-} ]]; then
     [[ -n ${OMA_MIRROR_R2_READ_KEY_ID:-} && -n ${OMA_MIRROR_R2_READ_SECRET:-} ]] || {
       echo 'both mirror read credentials are required' >&2; exit 1;
@@ -65,13 +66,12 @@ PY
     chmod 600 "$scratch/curlconfig"
     unset credentials OMA_MIRROR_R2_READ_KEY_ID OMA_MIRROR_R2_READ_SECRET
     auth_args=(--config "$scratch/curlconfig" --aws-sigv4 'aws:amz:auto:s3')
-    redirect_args=()  # Never forward a signed request to a redirected endpoint.
   fi
   download() {
     local url=$1 dest=$2 limit=$3 pause n
     for n in 1 2 3; do
       : > "$dest"
-      if curl -q "${auth_args[@]}" --fail --silent --show-error "${redirect_args[@]}" --proto '=https' --proto-redir '=https' \
+      if curl -q "${auth_args[@]}" --fail --silent --show-error --proto '=https' \
           --connect-timeout 20 --max-time 300 --max-filesize "$limit" \
           --output "$dest" "$url"; then
         bytes=$(( bytes + $(wc -c < "$dest") )); return 0
@@ -85,9 +85,9 @@ PY
   # Validate the entire chain before downloading objects or contacting GitHub.
   python3 -I "$(dirname "$0")/mirror_manifest.py" "$scratch/manifest.json" --fresh > "$scratch/fields"
   seed="$scratch/seed"
-  while read -r from tip sha size; do
+  while read -r from tip sha size path; do
     bundle="$scratch/$sha.bundle"
-    download "$base/$sha.bundle" "$bundle" "$size"
+    download "$base/$path" "$bundle" "$size"
     [[ $(wc -c < "$bundle") -eq $size ]] || { echo 'bundle size mismatch'; exit 1; }
     [[ $(sha256sum "$bundle" | cut -d ' ' -f1) == "$sha" ]] || { echo 'bundle sha256 mismatch'; exit 1; }
     if [[ $from == - ]]; then

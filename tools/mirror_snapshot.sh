@@ -94,6 +94,7 @@ put() {
       [[ ! -f $OMA_MIRROR_PATH/$key ]] || current=$(sha256sum "$OMA_MIRROR_PATH/$key" | cut -d ' ' -f1)
       if [[ $current != "$expected" ]]; then flock -u 8; echo 'mirror manifest changed; retry next run' >&2; return 1; fi
     fi
+    mkdir -p -m 755 "$OMA_MIRROR_PATH/$(dirname "$key")" || { flock -u 8; return 1; }
     path_tmp=$(mktemp "$OMA_MIRROR_PATH/.upload.XXXXXX") || return 1
     if ! cp "$src" "$path_tmp" || ! chmod 644 "$path_tmp" || ! mv -f "$path_tmp" "$OMA_MIRROR_PATH/$key"; then
       rm -f "$path_tmp"; path_tmp=; flock -u 8; return 1
@@ -115,13 +116,13 @@ put() {
   fi
 }
 remove_incremental() {
-  local sha=$1 budget status
-  if [[ $OMA_MIRROR_STORE == path ]]; then rm -f "$OMA_MIRROR_PATH/$sha.bundle"
+  local key=$1 budget status
+  if [[ $OMA_MIRROR_STORE == path ]]; then rm -f "$OMA_MIRROR_PATH/$key"
   else
     budget=$(remaining); (( budget > 5 )) || return 1
     status=$(curl -q --config "$work/curlconfig" --aws-sigv4 'aws:amz:auto:s3' \
       --fail --silent --show-error --proto '=https' --connect-timeout 20 --max-time "$budget" \
-      --request DELETE --output /dev/null --write-out '%{http_code}' "$endpoint/$sha.bundle") || return 1
+      --request DELETE --output /dev/null --write-out '%{http_code}' "$endpoint/$key") || return 1
     [[ $status =~ ^2[0-9][0-9]$ ]] || return 1
   fi
 }
@@ -136,13 +137,13 @@ finish() {
   trap - EXIT
   set +e
   if (( rc != 0 )); then
-    echo "oma-source=producer result=failed consecutive_failures=$failures; retaining last good snapshot" >&2
+    echo "oma-source=producer result=failed failures=$failures; retaining last good snapshot" >&2
     if (( failures >= OMA_MIRROR_WARN_AFTER )); then echo "ALERT: oma-mirror has failed $failures consecutive runs" >&2; fi
     # Never roll back an ambiguous PUT or a competing publisher. Failure-only updates preserve timestamps.
     if (( loaded && ! publishing )); then
       python3 -I - "$work/old.json" "$failures" > "$work/failed.json" <<'PY'
 import json, sys
-m = json.load(open(sys.argv[1])); m['consecutive_failures'] = int(sys.argv[2]); print(json.dumps(m))
+m = json.load(open(sys.argv[1])); m['failures'] = int(sys.argv[2]); print(json.dumps(m))
 PY
       put "$work/failed.json" manifest.json "$(sha256sum "$work/failed.json" | cut -d ' ' -f1)" || true
     fi
@@ -176,8 +177,8 @@ else
   repo="$OMA_MIRROR_STATE/incremental.git"
   if [[ ! -d $repo ]]; then
     git init -q --bare --initial-branch=main "$work/seed.git"
-    while read -r from to sha size; do
-      get "$sha.bundle" "$work/seed.bundle" "$size"
+    while read -r from to sha size path; do
+      get "$path" "$work/seed.bundle" "$size"
       [[ $(wc -c < "$work/seed.bundle") -eq $size && $(sha256sum "$work/seed.bundle" | cut -d ' ' -f1) == "$sha" ]]
       GIT_NO_LAZY_FETCH=1 git -C "$work/seed.git" -c pack.threads=1 -c fetch.fsckObjects=true fetch -q --no-tags "$work/seed.bundle" refs/heads/main:refs/heads/main
       [[ $(git -C "$work/seed.git" rev-parse main) == "$to" ]]
@@ -248,7 +249,9 @@ make_bundle() {
   git -C "$work/verify.git" update-ref refs/heads/main "$new_tip"
   if [[ $bundle_kind == base ]]; then GIT_NO_LAZY_FETCH=1 git -C "$work/verify.git" fsck --full --no-dangling; fi
   sha=$(sha256sum "$work/new.bundle" | cut -d ' ' -f1); size=$(wc -c < "$work/new.bundle" | tr -d '[:space:]')
-  put "$work/new.bundle" "$sha.bundle" "$sha"
+  if [[ $bundle_kind == base ]]; then bundle_url="base/$sha.bundle"
+  else bundle_url="inc/${bundle_from:0:12}-${new_tip:0:12}.bundle"; fi
+  put "$work/new.bundle" "$bundle_url" "$sha"
 }
 sha=-; size=0
 if [[ $mode == --base || $old_tip != "$new_tip" ]]; then
@@ -278,15 +281,19 @@ fi
 python3 -I - "$work/old.json" "$mode" "$new_tip" "$sha" "$size" "$fetched_now" "$base_tip" "$base_sha" "$base_size" > "$work/manifest.json" <<'PY'
 import json, pathlib, sys
 old, mode, tip, sha, size, now, base_tip, base_sha, base_size = sys.argv[1:]
+def link(start):
+    return {'from': start, 'to': tip, 'url': f'inc/{start[:12]}-{tip[:12]}.bundle',
+            'sha256': sha, 'size': int(size)}
 if mode == '--base':
-    m = dict(version=2, base=dict(sha256=base_sha, tip=base_tip, size=int(base_size)), incrementals=[])
+    m = dict(base=dict(url=f'base/{base_sha}.bundle', sha256=base_sha, tip=base_tip, size=int(base_size)), chain=[])
     if tip != base_tip:
-        m['incrementals'].append({'from': base_tip, 'to': tip, 'sha256': sha, 'size': int(size)})
+        m['chain'].append(link(base_tip))
 else:
     m = json.loads(pathlib.Path(old).read_text())
     if sha != '-':
-        m['incrementals'].append({'from': m['tip_sha'], 'to': tip, 'sha256': sha, 'size': int(size)})
-m.update(tip_sha=tip, created_at=now, fetched_at=now, consecutive_failures=0)
+        previous = m['chain'][-1]['to'] if m['chain'] else m['base']['tip']
+        m['chain'].append(link(previous))
+m.update(created_at=now, fetched_at=now, failures=0)
 print(json.dumps(m))
 PY
 python3 -I "$here/mirror_manifest.py" "$work/manifest.json" > "$work/new-chain"
@@ -296,17 +303,17 @@ put "$work/manifest.json" manifest.json "$(sha256sum "$work/manifest.json" | cut
 printf '0\n' > "$work/failures"; mv -f "$work/failures" "$OMA_MIRROR_STATE/failures"
 # Prune ONLY the superseded chain, ONLY after confirmed base publication. Never prune on an ambiguous PUT.
 if [[ $mode == --base && $loaded == 1 && $base_tip != "$(head -1 "$work/chain" | cut -d ' ' -f2)" ]]; then
-  while read -r from to old_sha old_size; do
+  while read -r from to old_sha old_size old_url; do
     [[ $from != - ]] || continue
-    # A bridge can share an existing content-addressed bundle; never delete a live object.
-    if grep -q " $old_sha " "$work/new-chain"; then continue; fi
-    remove_incremental "$old_sha" || echo "oma-mirror: deferred pruning $old_sha" >&2
+    # A bridge can share an existing bundle path; never delete a live object.
+    if grep -Fq " $old_url" "$work/new-chain"; then continue; fi
+    remove_incremental "$old_url" || echo "oma-mirror: deferred pruning $old_url" >&2
   done < "$work/chain"
 fi
 python3 -I - "$work/manifest.json" "$OMA_MIRROR_MAX_INCREMENTALS" "$OMA_MIRROR_MAX_MB" <<'PY'
 import json, sys
-chain = json.load(open(sys.argv[1]))['incrementals']
+chain = json.load(open(sys.argv[1]))['chain']
 if len(chain) > int(sys.argv[2]) or sum(b['size'] for b in chain) > int(sys.argv[3]) * 1024**2:
     print('oma-mirror: next base due')
 PY
-echo "oma-source=producer result=ok mode=$mode store=$OMA_MIRROR_STORE tip=$new_tip bytes=$size consecutive_failures=0 seconds=$(( SECONDS - start ))"
+echo "oma-source=producer result=ok mode=$mode store=$OMA_MIRROR_STORE tip=$new_tip bytes=$size failures=0 seconds=$(( SECONDS - start ))"

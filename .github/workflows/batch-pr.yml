@@ -300,7 +300,8 @@ jobs:
           assert u.scheme == 'https' and u.hostname and not (u.username or u.password or u.query or u.fragment), 'bad mirror base URL'
           assert not any(c.isspace() or ord(c) < 32 for c in sys.argv[1]), 'bad mirror base URL'
           PY
-            auth_args=(); redirect_args=(--location)
+            # Never follow redirects: every mirror GET must stay on the configured endpoint.
+            auth_args=()
             if [[ -n ${OMA_MIRROR_R2_READ_KEY_ID:-}${OMA_MIRROR_R2_READ_SECRET:-} ]]; then
               [[ -n ${OMA_MIRROR_R2_READ_KEY_ID:-} && -n ${OMA_MIRROR_R2_READ_SECRET:-} ]] || {
                 echo 'both mirror read credentials are required' >&2; exit 1;
@@ -312,13 +313,12 @@ jobs:
               chmod 600 "$scratch/curlconfig"
               unset credentials OMA_MIRROR_R2_READ_KEY_ID OMA_MIRROR_R2_READ_SECRET
               auth_args=(--config "$scratch/curlconfig" --aws-sigv4 'aws:amz:auto:s3')
-              redirect_args=()  # Never forward a signed request to a redirected endpoint.
             fi
             download() {
               local url=$1 dest=$2 limit=$3 pause n
               for n in 1 2 3; do
                 : > "$dest"
-                if curl -q "${auth_args[@]}" --fail --silent --show-error "${redirect_args[@]}" --proto '=https' --proto-redir '=https' \
+                if curl -q "${auth_args[@]}" --fail --silent --show-error --proto '=https' \
                     --connect-timeout 20 --max-time 300 --max-filesize "$limit" \
                     --output "$dest" "$url"; then
                   bytes=$(( bytes + $(wc -c < "$dest") )); return 0
@@ -332,9 +332,9 @@ jobs:
             # Validate the entire chain before downloading objects or contacting GitHub.
             python3 -I "$(dirname "$0")/mirror_manifest.py" "$scratch/manifest.json" --fresh > "$scratch/fields"
             seed="$scratch/seed"
-            while read -r from tip sha size; do
+            while read -r from tip sha size path; do
               bundle="$scratch/$sha.bundle"
-              download "$base/$sha.bundle" "$bundle" "$size"
+              download "$base/$path" "$bundle" "$size"
               [[ $(wc -c < "$bundle") -eq $size ]] || { echo 'bundle size mismatch'; exit 1; }
               [[ $(sha256sum "$bundle" | cut -d ' ' -f1) == "$sha" ]] || { echo 'bundle sha256 mismatch'; exit 1; }
               if [[ $from == - ]]; then
@@ -486,21 +486,26 @@ jobs:
                   assert re.fullmatch(r'[0-9a-f]{64}', b['sha256']), 'bad sha256'
                   assert type(b['size']) is int and 0 < b['size'] <= 100 * 1024**3, 'bad size'
 
-              assert m['version'] == 2, 'unsupported manifest'
+              assert isinstance(m, dict) and set(m) == {
+                  'base', 'chain', 'fetched_at', 'failures', 'created_at'
+              }, 'bad manifest fields'
               bundle(m['base'])
+              assert set(m['base']) == {'url', 'sha256', 'tip', 'size'}, 'bad base fields'
+              assert m['base']['url'] == f"base/{m['base']['sha256']}.bundle", 'bad base URL'
               tip = m['base']['tip']
               oid(tip)
-              assert isinstance(m['incrementals'], list), 'bad incrementals'
+              assert isinstance(m['chain'], list), 'bad chain'
               seen = {tip}
-              for inc in m['incrementals']:
+              for inc in m['chain']:
                   bundle(inc)
+                  assert set(inc) == {'from', 'to', 'url', 'sha256', 'size'}, 'bad chain fields'
                   oid(inc['from'])
                   oid(inc['to'])
+                  assert inc['url'] == f"inc/{inc['from'][:12]}-{inc['to'][:12]}.bundle", 'bad chain URL'
                   assert inc['from'] == tip and inc['to'] not in seen, 'broken incremental chain'
                   tip = inc['to']
                   seen.add(tip)
-              assert m['tip_sha'] == tip, 'chain tip mismatch'
-              assert type(m['consecutive_failures']) is int and m['consecutive_failures'] >= 0, 'bad failure count'
+              assert type(m['failures']) is int and m['failures'] >= 0, 'bad failure count'
               for field in ('created_at', 'fetched_at'):
                   assert re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ', m[field]), 'bad ' + field
                   timestamp = datetime.datetime.strptime(m[field], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=datetime.timezone.utc)
@@ -512,9 +517,9 @@ jobs:
 
           if __name__ == '__main__':
               m = validate(json.load(open(sys.argv[1])), '--fresh' in sys.argv[2:])
-              print('-', m['base']['tip'], m['base']['sha256'], m['base']['size'])
-              for inc in m['incrementals']:
-                  print(inc['from'], inc['to'], inc['sha256'], inc['size'])
+              print('-', m['base']['tip'], m['base']['sha256'], m['base']['size'], m['base']['url'])
+              for inc in m['chain']:
+                  print(inc['from'], inc['to'], inc['sha256'], inc['size'], inc['url'])
           OMA_BOOTSTRAP_EOF
       - name: Main from the mirror
         id: mirror

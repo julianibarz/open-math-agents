@@ -75,7 +75,7 @@ exec "$REAL_GIT" -c "url.file://$FX/origin.git.insteadOf=https://github.com/o/r"
 GIT
 cat > "$T/bin/curl" <<'CURL'
 #!/usr/bin/env python3
-import hashlib, json, os, pathlib, shutil, subprocess, sys
+import hashlib, json, os, pathlib, re, shutil, subprocess, sys
 p = pathlib.Path(os.environ['FX']); args = sys.argv[1:]
 def check(condition, message):
     if not condition:
@@ -88,6 +88,7 @@ for name in ('FIXTURE_WRITE_SECRET', 'FIXTURE_READ_SECRET', 'FIXTURE_TOKEN', 'FI
     check(not any(os.environ[name] in a for a in args), 'curl argv leaked credentials')
 check(args[0] == '-q', 'ambient curl config enabled')
 check('--user' not in args, 'credentials in argv')
+check('--location' not in args and '-L' not in args, 'mirror redirect enabled')
 upload = '--upload-file' in args
 producer = os.environ.get('CHECK_PRODUCER') == '1'
 signed = producer or os.environ.get('EXPECT_READ_AUTH') == '1'
@@ -104,12 +105,14 @@ if signed:
     check('--location' not in args, 'signed redirect enabled')
 else:
     check('--config' not in args and '--aws-sigv4' not in args, 'public GET authenticated')
-url = args[-1]; name = url.rsplit('/', 1)[-1]
-if producer:
-    check(url == 'https://' + 'a' * 32 + '.r2.cloudflarestorage.com/oma-mirror/' + name, 'R2 URL')
+url = args[-1]
+prefix = ('https://' + 'a' * 32 + '.r2.cloudflarestorage.com/oma-mirror' if producer else os.environ['OMA_MIRROR_URL'].rstrip('/')) + '/'
+check(url.startswith(prefix), 'base URL was rewritten')
+name = url[len(prefix):]
+check(name == 'manifest.json' or re.fullmatch(r'(?:base/[0-9a-f]{64}|inc/[0-9a-f]{12}-[0-9a-f]{12})\.bundle', name), 'unexpected object URL')
 if '--request' in args and arg('--request') == 'DELETE':
     m = json.loads((p / 'store/manifest.json').read_text())
-    check(not any(b['sha256'] + '.bundle' == name for b in [m['base'], *m['incrementals']]), 'pruned live chain')
+    check(not any(b['url'] == name for b in [m['base'], *m['chain']]), 'pruned live chain')
     record('delete ' + name)
     (p / 'store' / name).unlink(missing_ok=True)
     print('204', end=''); sys.exit(0)
@@ -120,8 +123,8 @@ if upload:
     if name == 'manifest.json':
         check('Cache-Control: no-cache, max-age=0' in headers, 'manifest cache headers')
         manifest = json.loads(body)
-        for b in [manifest['base'], *manifest['incrementals']]:
-            bundle = p / 'store' / (b['sha256'] + '.bundle')
+        for b in [manifest['base'], *manifest['chain']]:
+            bundle = p / 'store' / b['url']
             check(bundle.exists() and bundle.stat().st_size == b['size'], 'manifest preceded bundle')
         previous = p / 'store/manifest.json'
         expected = 'If-Match: "' + hashlib.sha256(previous.read_bytes()).hexdigest() + '"' if previous.exists() else 'If-None-Match: *'
@@ -129,12 +132,13 @@ if upload:
         if os.environ.get('RACE_MANIFEST') == '1':
             record('conflict manifest.json'); sys.exit(22)
     else:
-        check(name == hashlib.sha256(body).hexdigest() + '.bundle', 'bundle key')
+        check(name == 'base/' + hashlib.sha256(body).hexdigest() + '.bundle' or re.fullmatch(r'inc/[0-9a-f]{12}-[0-9a-f]{12}\.bundle', name), 'bundle key')
         check('Cache-Control: public, max-age=31536000, immutable' in headers, 'bundle cache headers')
     record('upload ' + name)
     check(arg('--write-out') == '%{http_code}', 'PUT status unchecked')
     if os.environ.get('REDIRECT_UPLOAD') == '1': print('307', end=''); sys.exit(0)
     if name != 'manifest.json' and os.environ.get('FAIL_BUNDLE_UPLOAD') == '1': sys.exit(22)
+    (p / 'store' / name).parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(src, p / 'store' / name)
     if name != 'manifest.json' and os.environ.get('ADVANCE_DURING_BASE') == '1' and not (p/'advanced').exists():
         (p/'advanced').touch()
@@ -143,9 +147,10 @@ if upload:
     if name == 'manifest.json' and os.environ.get('LOST_MANIFEST_REPLY') == '1': sys.exit(22)
     print('200', end='')
 else:
-    if not producer:
-        check(url == os.environ['OMA_MIRROR_URL'].rstrip('/') + '/' + name, 'base URL was rewritten')
     record('download ' + name)
+    if os.environ.get('REDIRECT_READ') == name:
+        # A 302 succeeds under curl --fail but yields no bundle/manifest; it must never be followed.
+        pathlib.Path(arg('--output')).write_bytes(b''); sys.exit(0)
     if os.environ.get('CURL_FAIL_ONCE') == '1' and not (p / 'curl.failed').exists():
         (p / 'curl.failed').touch(); sys.exit(22)
     src = p / 'store' / name
@@ -209,6 +214,14 @@ snapshot || fail "seed incremental producer: $(cat "$T/producer.log")"
 [[ ! -f $T/state/incremental.git/shallow ]] || fail 'producer is shallow'
 OLD=$(git -C "$T/seed" rev-parse main)
 cp "$T/store/manifest.json" "$T/old-manifest"
+python3 - "$T/old-manifest" <<'PYTEST' || fail 'base manifest interface'
+import json,sys
+m=json.load(open(sys.argv[1]))
+assert set(m) == {'base','chain','fetched_at','failures','created_at'}
+assert set(m['base']) == {'url','sha256','tip','size'}
+assert m['chain'] == [] and m['failures'] == 0
+assert m['base']['url'] == f"base/{m['base']['sha256']}.bundle"
+PYTEST
 # Cache fixture at the snapshot; no blobs, no index. GitHub then advances beyond the bundle.
 git clone -q --single-branch --branch main --no-tags --filter=blob:none --no-checkout "file://$T/origin.git" "$T/cache"
 git -C "$T/cache" remote set-url origin https://github.com/o/r
@@ -244,33 +257,35 @@ touch "$T/state/incremental.git/producer-marker"
 snapshot || fail "incremental producer: $(cat "$T/producer.log")"
 [[ -f $T/state/incremental.git/producer-marker && $(git -C "$T/state/incremental.git" rev-parse main) == "$TIP" ]] || fail 'bare repo replaced'
 oldsha=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["base"]["sha256"])' "$T/old-manifest")
-[[ -f $T/store/$oldsha.bundle ]] || fail 'old publication removed'
+[[ -f $T/store/base/$oldsha.bundle ]] || fail 'old publication removed'
 # Failed refresh republishes only the last good bytes with unchanged freshness and an increased failure count.
 cp "$T/store/manifest.json" "$T/current-manifest"
 FAIL_FETCH=1 snapshot && fail 'failed producer fetch accepted'
 python3 - "$T" <<'PYTEST' || fail 'failed fetch changed snapshot/freshness or lost failure count'
 import json, pathlib, sys
 p=pathlib.Path(sys.argv[1]); old=json.loads((p/'current-manifest').read_text()); new=json.loads((p/'store/manifest.json').read_text())
-assert new.pop('consecutive_failures') == 1
-old.pop('consecutive_failures'); assert new == old
+assert new.pop('failures') == 1
+old.pop('failures'); assert new == old
 assert (p/'state/failures').read_text().strip() == '1'
 PYTEST
 mutate() { python3 - "$T/store/manifest.json" "$1" <<'PY'
 import datetime, json, sys
 p, case = sys.argv[1:]
 m = json.load(open(p))
-if case == 'sha': m['base']['sha256'] = '0' * 64
+if case == 'sha':
+    m['base']['sha256'] = '0' * 64
+    m['base']['url'] = 'base/' + '0' * 64 + '.bundle'
 elif case == 'size': m['base']['size'] += 1
-elif case == 'tip': m['tip_sha'] = '1' * 40
+elif case == 'tip': m['base']['tip'] = '1' * 40
 elif case == 'stale': m['created_at'] = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=7)).strftime('%Y-%m-%dT%H:%M:%SZ')
 elif case == 'future': m['created_at'] = '2099-01-01T00:00:00Z'
 elif case == 'fetched_stale': m['fetched_at'] = '2000-01-01T00:00:00Z'
 elif case == 'fetched_future': m['fetched_at'] = '2099-01-01T00:00:00Z'
-elif case == 'failures': m['consecutive_failures'] = -1
+elif case == 'failures': m['failures'] = -1
 json.dump(m, open(p, 'w'))
 PY
 }
-reset_run; mutate sha; cp "$T/store/$oldsha.bundle" "$T/store/$(printf '%064d' 0).bundle"; run
+reset_run; mutate sha; cp "$T/store/base/$oldsha.bundle" "$T/store/base/$(printf '%064d' 0).bundle"; run
 (( RC != 0 )) && [[ ! -s $GITHUB_OUTPUT ]] && grep -q 'sha256 mismatch' "$T/log" || fail "bad sha: $(cat "$T/log")"
 ! grep -qE '^(fetch|ls-remote)' "$T/calls" || fail 'bad sha contacted GitHub'
 for bad in stale future fetched_stale fetched_future failures size tip; do
@@ -289,6 +304,16 @@ reset_run; run FAIL_FETCH=1
 (( RC != 0 )) && [[ ! -s $GITHUB_OUTPUT ]] && [[ $(grep -c '^fetch ' "$T/calls") == 1 ]] || fail 'mirror retried delta or accepted failed fetch'
 reset_run; run CURL_FAIL_ONCE=1
 (( RC == 0 )) && grep -q '^sleep ' "$T/calls" || fail 'download retry/backoff'
+for redirected in manifest.json "base/$oldsha.bundle"; do
+  reset_run; run REDIRECT_READ="$redirected"
+  (( RC != 0 )) && [[ ! -s $GITHUB_OUTPUT ]] || fail 'mirror redirect accepted'
+  ! grep -qE '^(fetch|ls-remote)' "$T/calls" || fail 'redirect contacted GitHub'
+done
+# Both root and trailing-slash base URLs preserve the manifest's relative paths.
+for mirror_url in https://mirror.example.org https://mirror.example.org/snapshots/; do
+  reset_run; run OMA_MIRROR_URL="$mirror_url"
+  (( RC == 0 )) && grep -qx ok=1 "$GITHUB_OUTPUT" || fail "relative URL resolution: $mirror_url"
+done
 # An internally valid unrelated bundle cannot authorize main, even if its checksum and advertised tip agree.
 git init -q -b main "$T/unrelated"
 echo unrelated > "$T/unrelated/a"; git -C "$T/unrelated" add -A; git -C "$T/unrelated" commit -qm unrelated
@@ -297,8 +322,8 @@ reset_run
 python3 - "$T" <<'PY'
 import hashlib, json, pathlib, subprocess, sys
 p = pathlib.Path(sys.argv[1]); b = (p / 'unrelated.bundle').read_bytes(); sha = hashlib.sha256(b).hexdigest()
-m = json.loads((p / 'store/manifest.json').read_text()); m.update(base=dict(sha256=sha, size=len(b), tip=subprocess.check_output(['git', '-C', str(p / 'unrelated'), 'rev-parse', 'main'], text=True).strip())); m['tip_sha'] = m['base']['tip']
-(p / 'store' / (sha + '.bundle')).write_bytes(b); (p / 'store/manifest.json').write_text(json.dumps(m))
+m = json.loads((p / 'store/manifest.json').read_text()); m.update(base=dict(url=f'base/{sha}.bundle', sha256=sha, size=len(b), tip=subprocess.check_output(['git', '-C', str(p / 'unrelated'), 'rev-parse', 'main'], text=True).strip()))
+(p / 'store' / m['base']['url']).write_bytes(b); (p / 'store/manifest.json').write_text(json.dumps(m))
 PY
 run
 (( RC != 0 )) && [[ ! -s $GITHUB_OUTPUT ]] && grep -q 'not on GitHub main' "$T/log" || fail "unrelated mirror accepted: $(cat "$T/log")"
@@ -320,7 +345,7 @@ FAIL_FETCH=1 OMA_MIRROR_WARN_AFTER=2 snapshot && fail 'failed refresh accepted'
 [[ $(cat "$T/state/failures") == 2 ]] && grep -q 'ALERT:.*2 consecutive' "$T/producer.log" || fail 'failure threshold/count'
 python3 - "$T/store/manifest.json" <<'PYTEST' || fail 'manifest failure count'
 import json,sys
-assert json.load(open(sys.argv[1]))['consecutive_failures'] == 2
+assert json.load(open(sys.argv[1]))['failures'] == 2
 PYTEST
 python3 - "$T/calls" <<'PYTEST' || fail 'exponential producer backoff/slot'
 import pathlib,sys
@@ -336,7 +361,7 @@ snapshot || fail 'failure recovery'
 [[ $(cat "$T/state/failures") == 0 ]] || fail 'success did not reset failures'
 python3 - "$T/store/manifest.json" <<'PYTEST' || fail 'manifest recovery count'
 import json,sys
-assert json.load(open(sys.argv[1]))['consecutive_failures'] == 0
+assert json.load(open(sys.argv[1]))['failures'] == 0
 PYTEST
 : > "$T/calls"; rm -f "$T/fetch-count"
 FETCH_FAILURES=3 snapshot || fail '429 recovery'
@@ -381,7 +406,7 @@ FAIL_PUBLISH=1 snapshot && fail 'partial path upload accepted'
 python3 - "$T" <<'PYTEST' || fail 'partial bundle changed chain or freshness'
 import json,pathlib,sys
 p=pathlib.Path(sys.argv[1]); a=json.loads((p/'before-partial').read_text()); b=json.loads((p/'store/manifest.json').read_text())
-a.pop('consecutive_failures'); assert b.pop('consecutive_failures') == 3; assert a == b
+a.pop('failures'); assert b.pop('failures') == 3; assert a == b
 PYTEST
 OMA_MIRROR_MAX_INCREMENTALS=1 snapshot || fail "chain build: $(cat "$T/producer.log")"
 grep -q 'next base due' "$T/producer.log" || fail 'chain count threshold not logged'
@@ -390,8 +415,11 @@ python3 - "$T" "$OLD" "$TIP" "$NEWEST" <<'PYTEST' || fail 'two-link chain shape'
 import json,pathlib,sys
 p=pathlib.Path(sys.argv[1]); m=json.loads((p/'chain-manifest').read_text())
 assert m['base']['tip'] == sys.argv[2]
-assert [(b['from'], b['to']) for b in m['incrementals']] == [(sys.argv[2],sys.argv[3]),(sys.argv[3],sys.argv[4])]
-assert all((p/'store'/(b['sha256']+'.bundle')).exists() for b in m['incrementals'])
+assert set(m) == {'base','chain','fetched_at','failures','created_at'}
+assert [(b['from'], b['to']) for b in m['chain']] == [(sys.argv[2],sys.argv[3]),(sys.argv[3],sys.argv[4])]
+assert all(set(b) == {'from','to','url','sha256','size'} for b in m['chain'])
+assert [b['url'] for b in m['chain']] == [f'inc/{a[:12]}-{b[:12]}.bundle' for a,b in zip(sys.argv[2:4],sys.argv[3:5])]
+assert all((p/'store'/b['url']).exists() for b in m['chain'])
 PYTEST
 reset_run; cp "$T/chain-manifest" "$T/store/manifest.json"; run
 (( RC == 0 )) && [[ $(git -C "$WS" rev-parse main) == "$NEWEST" ]] || fail "consume chain: $(cat "$T/log")"
@@ -401,21 +429,60 @@ import pathlib,sys
 calls=pathlib.Path(sys.argv[1]).read_text().splitlines()
 assert max(i for i,c in enumerate(calls) if c.startswith('bundle-fetch ')) < next(i for i,c in enumerate(calls) if c.startswith('ls-remote '))
 PYTEST
+# Signed reads use the same relative base and incremental paths.
+reset_run; cp "$T/chain-manifest" "$T/store/manifest.json"
+EXPECT_READ_AUTH=1 OMA_MIRROR_R2_READ_KEY_ID=READKEY OMA_MIRROR_R2_READ_SECRET="$FIXTURE_READ_SECRET" run
+(( RC == 0 )) && [[ $(git -C "$WS" rev-parse main) == "$NEWEST" ]] || fail "signed chain: $(cat "$T/log")"
+# Reject unsafe or mismatched URLs anywhere in the manifest before ANY bundle/GitHub request.
+python3 - "$ROOT" "$T" <<'PYTEST' || fail 'manifest URL confinement'
+import copy,json,os,pathlib,subprocess,sys
+root,p=map(pathlib.Path,sys.argv[1:]); original=json.loads((p/'chain-manifest').read_text())
+cases = 0
+for target in ('base','chain'):
+    valid = original['base']['url'] if target == 'base' else original['chain'][-1]['url']
+    bad_urls = [
+        'https://elsewhere.invalid/' + valid,
+        os.environ['OMA_MIRROR_URL'] + '/' + valid,
+        '//elsewhere.invalid/' + valid, '/' + valid,
+        '../' + valid, 'nested/../../' + valid,
+        valid.replace('/', '/../'), valid.replace('/', '/%2e%2e/'),
+        valid.replace('/', '%2f'), valid.replace('/', '\\'),
+        'file:///tmp/' + valid, './' + valid,
+        valid + '?download=1', valid + '#fragment', valid + '\n',
+        valid.upper(), 'other/' + valid.split('/',1)[1],
+        'base/' + '0'*64 + '.bundle', 'inc/' + '0'*12 + '-' + '1'*12 + '.bundle',
+        valid + '/extra', '', None, 1, ['invalid'],
+    ]
+    for url in bad_urls + ['missing']:
+        m=copy.deepcopy(original); entry=m['base'] if target == 'base' else m['chain'][-1]
+        if url == 'missing': del entry['url']
+        else: entry['url']=url
+        (p/'store/manifest.json').write_text(json.dumps(m))
+        (p/'calls').write_text(''); (p/'output').write_text('')
+        result=subprocess.run(['bash',str(root/'tools/ws_mirror_fetch.sh'),'mirror'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert result.returncode != 0 and not (p/'output').read_text(), (target,url,result.stdout)
+        assert (p/'calls').read_text().splitlines() == ['download manifest.json'], (target,url,(p/'calls').read_text())
+        cases += 1
+print(f'manifest URL confinement: {cases} invalid base/chain paths rejected before bundle downloads')
+PYTEST
 # Broken chain is rejected before bundles; each incremental checksum is checked before GitHub.
 for bad in broken sha; do
   reset_run; cp "$T/chain-manifest" "$T/store/manifest.json"
   python3 - "$T" "$bad" <<'PYTEST'
 import json,pathlib,sys
 p=pathlib.Path(sys.argv[1]); m=json.loads((p/'chain-manifest').read_text())
-if sys.argv[2] == 'broken': m['incrementals'][1]['from'] = '0'*40
+if sys.argv[2] == 'broken':
+    b=m['chain'][1]; b['from']='0'*40
+    b['url']=f"inc/{b['from'][:12]}-{b['to'][:12]}.bundle"
 else:
-    b=m['incrementals'][1]; (p/'store'/('0'*64+'.bundle')).write_bytes((p/'store'/(b['sha256']+'.bundle')).read_bytes()); b['sha256']='0'*64
+    m['chain'][1]['sha256']='0'*64
 (p/'store/manifest.json').write_text(json.dumps(m))
 PYTEST
   run
   (( RC != 0 )) && [[ ! -s $GITHUB_OUTPUT ]] || fail "$bad chain accepted"
   ! grep -qE '^(fetch|ls-remote) ' "$T/calls" || fail "$bad chain contacted GitHub"
   if [[ $bad == broken ]]; then
+    grep -q 'broken incremental chain' "$T/log" || fail 'chain continuity was not checked'
     [[ $(grep -c '^download ' "$T/calls") == 1 ]] || fail 'broken chain downloaded bundles'
     snapshot && fail 'producer accepted broken chain'
   else grep -q 'sha256 mismatch' "$T/log" || fail 'incremental sha not checked'; fi
@@ -461,8 +528,8 @@ FAIL_BUNDLE_UPLOAD=1 r2_snapshot --base && fail 'failed base upload accepted'
 python3 - "$T" <<'PYTEST' || fail 'failed base changed chain'
 import json,pathlib,sys
 p=pathlib.Path(sys.argv[1]); a=json.loads((p/'before-base').read_text()); b=json.loads((p/'store/manifest.json').read_text())
-a.pop('consecutive_failures'); b.pop('consecutive_failures'); assert a == b
-assert all((p/'store'/(b['sha256']+'.bundle')).exists() for b in a['incrementals'])
+a.pop('failures'); b.pop('failures'); assert a == b
+assert all((p/'store'/b['url']).exists() for b in a['chain'])
 PYTEST
 : > "$T/calls"
 RACE_MANIFEST=1 r2_snapshot --base && fail 'competing manifest accepted'
@@ -475,8 +542,8 @@ r2_snapshot --base || fail "R2 base publish: $(cat "$T/r2.log")"
 python3 - "$T" "$NEWEST" <<'PYTEST' || fail 'prune-after-base/order'
 import json,pathlib,sys
 p=pathlib.Path(sys.argv[1]); old=json.loads((p/'before-base').read_text()); m=json.loads((p/'store/manifest.json').read_text())
-assert m['base']['tip'] == sys.argv[2] and m['incrementals'] == []
-assert all(not (p/'store'/(b['sha256']+'.bundle')).exists() for b in old['incrementals'])
+assert m['base']['tip'] == sys.argv[2] and m['chain'] == []
+assert all(not (p/'store'/b['url']).exists() for b in old['chain'])
 calls=(p/'calls').read_text().splitlines(); publication=calls.index('upload manifest.json')
 assert sum(c.startswith('delete ') for c in calls) == 2
 assert all(i > publication for i,c in enumerate(calls) if c.startswith('delete '))
@@ -494,8 +561,10 @@ git -C "$T/seed" bundle create "$T/concurrent.bundle" "$NEWEST..refs/heads/main"
 python3 - "$T" "$RACE_TIP" <<'PYTEST'
 import hashlib,json,pathlib,sys
 p=pathlib.Path(sys.argv[1]); m=json.loads((p/'store/manifest.json').read_text()); body=(p/'concurrent.bundle').read_bytes(); sha=hashlib.sha256(body).hexdigest()
-m['incrementals'].append({'from':m['tip_sha'], 'to':sys.argv[2], 'sha256':sha, 'size':len(body)}); m['tip_sha']=sys.argv[2]
-(p/'store'/(sha+'.bundle')).write_bytes(body); (p/'concurrent-manifest').write_text(json.dumps(m))
+previous = m['chain'][-1]['to'] if m['chain'] else m['base']['tip']
+url = f'inc/{previous[:12]}-{sys.argv[2][:12]}.bundle'
+m['chain'].append({'from':previous, 'to':sys.argv[2], 'url':url, 'sha256':sha, 'size':len(body)})
+(p/'store'/url).write_bytes(body); (p/'concurrent-manifest').write_text(json.dumps(m))
 PYTEST
 # Transfer the commit into the local origin without advancing main yet.
 git -C "$T/seed" push -q "$T/origin.git" main:refs/heads/concurrent
@@ -503,9 +572,9 @@ ADVANCE_DURING_BASE=1 r2_snapshot --base || fail "base/timer overlap: $(cat "$T/
 python3 - "$T" "$NEWEST" "$RACE_TIP" <<'PYTEST' || fail 'base overlap bridge'
 import json,pathlib,sys
 p=pathlib.Path(sys.argv[1]); m=json.loads((p/'store/manifest.json').read_text())
-assert m['base']['tip'] == sys.argv[2] and m['tip_sha'] == sys.argv[3]
-assert len(m['incrementals']) == 1 and m['incrementals'][0]['from'] == sys.argv[2]
-assert (p/'store'/(m['incrementals'][0]['sha256']+'.bundle')).exists()
+assert m['base']['tip'] == sys.argv[2] and m['chain'][-1]['to'] == sys.argv[3]
+assert len(m['chain']) == 1 and m['chain'][0]['from'] == sys.argv[2]
+assert (p/'store'/m['chain'][0]['url']).exists()
 PYTEST
 # --base may update refs/heads/main in its dedicated clone; restore the fixture writer's worktree too.
 git -C "$T/seed" reset -q --hard "$RACE_TIP"
@@ -521,7 +590,8 @@ git -C "$T/origin.git" update-ref refs/heads/main "$NEWEST"
 r2_snapshot && fail 'lost-response watermark allowed rollback'
 python3 - "$T/store/manifest.json" "$LATEST" <<'PYTEST' || fail 'ambiguous-response rollback'
 import json,sys
-assert json.load(open(sys.argv[1]))['tip_sha'] == sys.argv[2]
+m = json.load(open(sys.argv[1]))
+assert (m['chain'][-1]['to'] if m['chain'] else m['base']['tip']) == sys.argv[2]
 PYTEST
 git -C "$T/origin.git" update-ref refs/heads/main "$LATEST"
 r2_snapshot || fail 'R2 recovery failed'

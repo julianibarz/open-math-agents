@@ -15,21 +15,26 @@ def validate(m, fresh=False):
         assert re.fullmatch(r'[0-9a-f]{64}', b['sha256']), 'bad sha256'
         assert type(b['size']) is int and 0 < b['size'] <= 100 * 1024**3, 'bad size'
 
-    assert m['version'] == 2, 'unsupported manifest'
+    assert isinstance(m, dict) and set(m) == {
+        'base', 'chain', 'fetched_at', 'failures', 'created_at'
+    }, 'bad manifest fields'
     bundle(m['base'])
+    assert set(m['base']) == {'url', 'sha256', 'tip', 'size'}, 'bad base fields'
+    assert m['base']['url'] == f"base/{m['base']['sha256']}.bundle", 'bad base URL'
     tip = m['base']['tip']
     oid(tip)
-    assert isinstance(m['incrementals'], list), 'bad incrementals'
+    assert isinstance(m['chain'], list), 'bad chain'
     seen = {tip}
-    for inc in m['incrementals']:
+    for inc in m['chain']:
         bundle(inc)
+        assert set(inc) == {'from', 'to', 'url', 'sha256', 'size'}, 'bad chain fields'
         oid(inc['from'])
         oid(inc['to'])
+        assert inc['url'] == f"inc/{inc['from'][:12]}-{inc['to'][:12]}.bundle", 'bad chain URL'
         assert inc['from'] == tip and inc['to'] not in seen, 'broken incremental chain'
         tip = inc['to']
         seen.add(tip)
-    assert m['tip_sha'] == tip, 'chain tip mismatch'
-    assert type(m['consecutive_failures']) is int and m['consecutive_failures'] >= 0, 'bad failure count'
+    assert type(m['failures']) is int and m['failures'] >= 0, 'bad failure count'
     for field in ('created_at', 'fetched_at'):
         assert re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ', m[field]), 'bad ' + field
         timestamp = datetime.datetime.strptime(m[field], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=datetime.timezone.utc)
@@ -41,6 +46,6 @@ def validate(m, fresh=False):
 
 if __name__ == '__main__':
     m = validate(json.load(open(sys.argv[1])), '--fresh' in sys.argv[2:])
-    print('-', m['base']['tip'], m['base']['sha256'], m['base']['size'])
-    for inc in m['incrementals']:
-        print(inc['from'], inc['to'], inc['sha256'], inc['size'])
+    print('-', m['base']['tip'], m['base']['sha256'], m['base']['size'], m['base']['url'])
+    for inc in m['chain']:
+        print(inc['from'], inc['to'], inc['sha256'], inc['size'], inc['url'])

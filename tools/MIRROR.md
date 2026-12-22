@@ -3,7 +3,8 @@
 On hz1, a systemd timer publishes to the separate Cloudflare R2 bucket
 `oma-mirror`. Set the repository variable `OMA_MIRROR_URL` to its **custom-domain
 HTTPS base URL**, for example `https://mirror.example.org` (a path prefix is also
-supported), containing `manifest.json` and `<sha256>.bundle`. No code assumes an
+supported), containing `manifest.json`, `base/<sha256>.bundle`, and
+`inc/<from12>-<to12>.bundle`. No code assumes an
 `r2.dev` hostname; public reads use the configured custom domain. Unset it to
 restore the previous checkout, cache and GitHub clone path. This changes only the `batch` job in `batch-pr.yml`;
 GitHub remains the origin and landing destination. Existing non-fast-forward push
@@ -28,9 +29,36 @@ refreshes the manifest; it does not pack or upload another bundle. New increment
 packs are explicitly unpacked/verified using local alternates without another full
 history fsck. An absent base fails closed: publish a base before enabling the timer.
 
-The version-2 manifest contains `base: {sha256, tip, size}`, ordered
-`incrementals: [{from, to, sha256, size}]`, `tip_sha`, `created_at`, `fetched_at`,
-and `consecutive_failures`. Both timestamps describe the last successful refresh;
+The `manifest.json` schema is exactly:
+
+```text
+{
+  base: {url, sha256, tip, size},
+  chain: [{from, to, url, sha256, size}],
+  fetched_at,
+  failures,
+  created_at
+}
+```
+
+`chain` is ordered and may be empty. The current tip is `chain[-1].to` when the
+chain is nonempty, otherwise `base.tip`; there is no separate `tip_sha` or
+`version` field. `tip`, `from`, and `to` are lowercase 40-character Git commit
+IDs; `sha256` is the lowercase 64-character bundle checksum. `size` is a positive
+integer byte count (at most 100 GiB), and `failures` is a nonnegative integer
+count of consecutive failed producer runs. Timestamps use UTC
+`YYYY-MM-DDTHH:MM:SSZ` strings.
+
+Every `url` is a path relative to `OMA_MIRROR_URL`, including any configured path
+prefix: the base must be exactly `base/<sha256>.bundle`; each chain entry must be
+exactly `inc/<from12>-<to12>.bundle`, using the first 12 characters of its `from`
+and `to` commit IDs. The consumer validates the entire manifest before fetching
+bundles, rejecting absolute URLs, `..`, and any path that does not match its
+entry's expected pattern. It appends each validated path to
+`${OMA_MIRROR_URL%/}/` and never follows redirects, so manifest data cannot send
+downloads elsewhere.
+
+Both timestamps describe the last successful refresh;
 base age can exceed six hours as long as the chain is refreshed. Every link must
 start at the preceding tip. Immutable bundles are uploaded first, then the manifest
 is conditionally replaced using its R2 ETag (a shared lock and compare-and-swap
@@ -53,8 +81,8 @@ The consumer runs **before `actions/checkout`**:
 1. Mirror: download/validate the manifest (both timestamps at most six hours old,
    at most five minutes in the future), sizes and checksums; clone the base and fetch every incremental bundle locally
    in chain order, then verify the assembled repository.
-   Require its main to equal `tip_sha`. Ask GitHub once with `ls-remote`, fetch main
-   once with protocol v2, no tags and `--negotiation-tip=<tip_sha>`, then require
+   Require its main to equal the derived chain tip. Ask GitHub once with `ls-remote`, fetch main
+   once with protocol v2, no tags and `--negotiation-tip=<chain-tip>`, then require
    main to equal that advertised tip and descend from the bundle tip. A tip moving
    during this check rejects the mirror rather than retrying the GitHub fetch.
    **The GitHub tip/ancestry check is mandatory; there is no disable setting.**
@@ -178,7 +206,7 @@ custom domain alone is not an S3 authentication endpoint. See Cloudflare
 [custom-domain signing limitations](https://developers.cloudflare.com/r2/api/s3/presigned-urls/).
 The URL is used as-is; there is no hostname rewriting or inferred account/bucket. All GETs use curl
 SigV4 with `auto:s3` and credentials passed through environment variables into a
-mode-600 temporary config, removed on exit. Signed requests do not follow redirects.
+mode-600 temporary config, removed on exit. Neither public nor signed requests follow redirects.
 GitHub tip verification and the six-hour age limit apply equally to both modes.
 
 The workflow embeds trusted bootstrap scripts; after editing them, regenerate
@@ -194,7 +222,8 @@ The mirror suite uses real local Git repositories and bundles, with offline Git
 and curl transport stubs. It covers path publication through checkout, R2 endpoint
 and upload ordering, public/custom-domain and signed GETs, credential-file modes
 and cleanup, no secrets in Git/curl argv, jittered retries, lock contention,
-chain builds, broken chains, bad incremental checksums, prune-after-base ordering,
+the exact manifest schema, relative URL confinement, chain builds, broken chains,
+bad incremental checksums, prune-after-base ordering,
 partial creation/uploads, failure counters, rollback/divergence and lost PUT replies,
 mandatory tip checks, stale manifests and workflow cache/GitHub fallbacks.
 

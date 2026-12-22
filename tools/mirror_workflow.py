@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Embed trusted bootstrap tools before checkout. Run after changing either helper; --check in tests."""
+"""Embed trusted bootstrap tools before checkout. Run after changing a helper or manifest reader; --check in tests."""
 from pathlib import Path
 import sys
 
