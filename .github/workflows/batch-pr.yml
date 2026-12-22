@@ -82,6 +82,7 @@ jobs:
       OMA_FC: /mnt/oma/fc
       BC: /mnt/oma/batch
       WS: /mnt/oma/ws
+      # Existing oma-mirror bucket: set OMA_MIRROR_URL=https://mirror.lefttosolve.com.
       OMA_MIRROR_URL: ${{ vars.OMA_MIRROR_URL || '' }}
       CHECK_MEM: "6G"
       # the shared open-batch map: each batch head's file list, kept across jobs and runs (tools/batch_lib.sh

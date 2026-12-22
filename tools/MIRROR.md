@@ -1,11 +1,11 @@
 # Tier 1: main snapshots for `[batch]`
 
 On hz1, a systemd timer publishes to the separate Cloudflare R2 bucket
-`oma-mirror`. Set the repository variable `OMA_MIRROR_URL` to its **custom-domain
-HTTPS base URL**, for example `https://mirror.example.org` (a path prefix is also
-supported), containing `manifest.json`, `base/<sha256>.bundle`, and
-`inc/<from12>-<to12>.bundle`. No code assumes an
-`r2.dev` hostname; public reads use the configured custom domain. Unset it to
+`oma-mirror`. The bucket and its public custom domain already exist. Set the
+repository variable `OMA_MIRROR_URL=https://mirror.lefttosolve.com`, containing
+`manifest.json`, `base/<sha256>.bundle`, and `inc/<from12>-<to12>.bundle`.
+A path prefix is also supported; public reads use the configured custom domain.
+Unset the variable to
 restore the previous checkout, cache and GitHub clone path. This changes only the `batch` job in `batch-pr.yml`;
 GitHub remains the origin and landing destination. Existing non-fast-forward push
 refusals and landing checks are unchanged.
@@ -168,27 +168,31 @@ OMA_MIRROR_R2_ACCOUNT_ID='<32-character-account-id>'
 OMA_MIRROR_R2_BUCKET=oma-mirror
 OMA_MIRROR_R2_ACCESS_KEY_ID='<bucket-scoped-write-key-id>'
 OMA_MIRROR_R2_SECRET_ACCESS_KEY='<bucket-scoped-write-secret>'
-# Required fine-grained GitHub token: read-only Contents for this repository only.
-OMA_MIRROR_GITHUB_TOKEN='<token>'
+# hz1's existing read-only Contents token file (the producer's default).
+OMA_MIRROR_GITHUB_TOKEN_FILE=/etc/lts/github-read.token
 # Alert after this many consecutive failed runs; default 3.
 OMA_MIRROR_WARN_AFTER=3
 ```
 
 Replace the placeholders before use. The script rejects a default config that
 is not root-owned or has permissions other than 400/600. Uploads go through the
-S3 API at `https://<account>.r2.cloudflarestorage.com/<bucket>/...` using curl
+S3 API at `https://<account>.r2.cloudflarestorage.com/oma-mirror/...` using curl
 [`--aws-sigv4 "aws:amz:auto:s3"`](https://curl.se/docs/manpage.html#--aws-sigv4); credentials
 are in a mode-600 temporary curl config, removed on exit. No Node uploader, SDK, HF adapter, or dependency is added.
 Producer prerequisites are Bash, Git, Python 3, curl with SigV4 support, GNU coreutils
 (`timeout`, `sha256sum`, `stat`, `base64`), and `flock`. Consumers also use Python 3.
 
 The producer fetches only `refs/heads/main` from
-`https://github.com/lefttosolve2/open-math-agents`. It requires the token above;
-anonymous use requires the explicit `OMA_MIRROR_ANON=1` override. It ignores
+`https://github.com/lefttosolve2/open-math-agents`. It first reads the token from
+`OMA_MIRROR_GITHUB_TOKEN_FILE` (default `/etc/lts/github-read.token`). If that file
+is missing, unreadable or empty, it falls back to `OMA_MIRROR_GITHUB_TOKEN` from
+the environment or `r2.env`. With neither source usable, it reports the file path
+and exits; anonymous use requires the explicit `OMA_MIRROR_ANON=1` override.
+The token must have read-only Contents access for this repository. It ignores
 ambient Git credentials and tracing and writes
 an `http.extraHeader` to a mode-600 temporary Git config selected through
 `GIT_CONFIG_GLOBAL`, then removes that file on exit. Neither the raw token nor
-its encoded authorization header appears in process arguments.
+its encoded authorization header appears in process arguments or logs.
 
 Failed fetches, including HTTP 429s, use jittered exponential backoff starting at
 30 seconds, doubling with up to 25% positive jitter and capped at 600 seconds.
@@ -217,8 +221,9 @@ upstream override.
 
 ## Consumer configuration
 
-Public mode needs only repository variable `OMA_MIRROR_URL`, set to the R2
-**custom domain** base URL. The manifest and all bundles are fetched with plain HTTPS GET, with no
+Public mode needs only repository variable
+`OMA_MIRROR_URL=https://mirror.lefttosolve.com`, the custom domain for `oma-mirror`.
+The manifest and all bundles are fetched with plain HTTPS GET, with no
 write credentials in Actions. Configure `manifest.json` with
 `Cache-Control: no-cache, max-age=0` and bundles with immutable caching; do not
 install a custom-domain cache rule that overrides the manifest's freshness policy.

@@ -60,6 +60,9 @@ jobs:
           git clone -q --single-branch --branch main --no-tags --no-checkout "$URL" "$WS"
       - name: Build and publish a new base
         # Hydration/full packing happens here, never on hz1 or its existing oma.git.
+        # Publish to the existing oma-mirror bucket (OMA_MIRROR_R2_BUCKET secret).
+        # Consumers use OMA_MIRROR_URL=https://mirror.lefttosolve.com.
+        # Actions supplies the token fallback; hz1 reads /etc/lts/github-read.token.
         env:
           OMA_MIRROR_BASE_REPO: /mnt/oma/ws
           OMA_MIRROR_STATE: /mnt/oma/mirror-base-state

@@ -4,6 +4,7 @@ set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 export OMA_MIRROR_ENV_FILE="$T/no-production-env"
+export OMA_MIRROR_GITHUB_TOKEN_FILE="$T/no-production-token"
 FAILS=0
 fail() { echo "FAIL: $*" >&2; FAILS=$((FAILS + 1)); }
 export FX=$T REAL_GIT=$(command -v git) REAL_CP=$(command -v cp) GIT_ALLOW_PROTOCOL=file
@@ -56,6 +57,7 @@ for a in "$@"; do
       echo "fetch $*" >> "$FX/calls"
       if [[ ${CHECK_PRODUCER:-0} == 1 ]]; then
         [[ $(stat -c %a "$GIT_CONFIG_GLOBAL") == 600 ]] || { echo 'git config mode' >> "$FX/violations"; exit 99; }
+        [[ ! -v OMA_MIRROR_GITHUB_TOKEN ]] || { echo 'token remained in git environment' >> "$FX/violations"; exit 99; }
         echo "$GIT_CONFIG_GLOBAL" >> "$FX/credential-files"
         if [[ ${EXPECT_GITHUB_TOKEN:-0} == 1 ]]; then
           [[ $(<"$GIT_CONFIG_GLOBAL") == *"extraHeader = Authorization: Basic $FIXTURE_BASIC"* ]] || { echo 'missing token header' >> "$FX/violations"; exit 99; }
@@ -214,10 +216,12 @@ git -C "$T/seed" tag ignore-tag
 git -C "$T/seed" branch ignore-branch
 git -C "$T/seed" push -q "$T/origin.git" main ignore-branch --tags
 snapshot() {
-  local state=state
+  local state=state rc=0
   [[ ${1:-} != --base ]] || state=base-state
   CHECK_PRODUCER=1 EXPECT_GITHUB_TOKEN=${EXPECT_GITHUB_TOKEN:-1} OMA_MIRROR_GITHUB_TOKEN=${OMA_MIRROR_GITHUB_TOKEN-$FIXTURE_TOKEN} OMA_MIRROR_BASE_REPO="$T/seed" OMA_MIRROR_STATE="$T/$state" OMA_MIRROR_STORE=path OMA_MIRROR_PATH="$T/store" \
-    bash "$ROOT/tools/mirror_snapshot.sh" "$@" > "$T/producer.log" 2>&1
+    bash -xv "$ROOT/tools/mirror_snapshot.sh" "$@" > "$T/producer.log" 2>&1 || rc=$?
+  cat "$T/producer.log" >> "$T/producer-history.log"
+  return "$rc"
 }
 snapshot && fail 'incremental run created a base implicitly'
 grep -q 'publish a base with --base' "$T/producer.log" || fail 'missing base guard'
@@ -560,6 +564,31 @@ snapshot || fail "seed from chain: $(cat "$T/producer.log")"
 [[ $(grep -c '^bundle-fetch ' "$T/calls") == 3 ]] || fail 'producer did not seed base + chain'
 [[ $(grep -c 'bundle-fetch .*fetch.fsckObjects=false' "$T/calls") == 1 && $(grep -c 'bundle-fetch .*fetch.fsckObjects=true' "$T/calls") == 2 ]] || fail 'seed base runs full fsck or links skip checks'
 [[ ! -e $T/state/incremental.git/objects/info/alternates ]] || fail 'producer borrowed live repo'
+# File tokens take precedence, including paths with spaces and files without a final newline.
+# The Git stub checks the header, mode, environment and argv; every run's log is checked below.
+printf '%s\n' "$FIXTURE_TOKEN" > "$T/github read.token"
+chmod 600 "$T/github read.token"
+OMA_MIRROR_GITHUB_TOKEN_FILE="$T/github read.token" OMA_MIRROR_GITHUB_TOKEN= snapshot || fail 'token file was not used'
+printf '%s' "$FIXTURE_TOKEN" > "$T/github read.token"
+OMA_MIRROR_GITHUB_TOKEN_FILE="$T/github read.token" OMA_MIRROR_GITHUB_TOKEN="$FIXTURE_READ_SECRET" snapshot || fail 'token file did not take precedence'
+# Missing, unreadable, non-file and empty paths need a clear error before any transport.
+printf '%s\n' "$FIXTURE_TOKEN" > "$T/unreadable.token"
+chmod 000 "$T/unreadable.token"
+mkdir "$T/token-directory"
+: > "$T/empty.token"
+bad_token_files=("$T/missing.token" "$T/token-directory" "$T/empty.token")
+# Root may still read a mode-000 file; exercise actual unreadability when supported.
+[[ -r $T/unreadable.token ]] || bad_token_files+=("$T/unreadable.token")
+for token_file in "${bad_token_files[@]}"; do
+  : > "$T/calls"
+  OMA_MIRROR_GITHUB_TOKEN_FILE="$token_file" OMA_MIRROR_GITHUB_TOKEN= OMA_MIRROR_ANON=0 snapshot && fail 'unusable token file accepted without fallback'
+  grep -qF "GitHub token file is missing, unreadable or empty: $token_file" "$T/producer.log" || fail 'missing token file diagnostic'
+  grep -qF 'OMA_MIRROR_GITHUB_TOKEN' "$T/producer.log" || fail 'missing token fallback diagnostic'
+  [[ ! -s $T/calls ]] || fail 'unusable token file contacted store/GitHub'
+  ! compgen -G "$T/state/publish.*" > /dev/null || fail 'failed token load left temporary config'
+  OMA_MIRROR_GITHUB_TOKEN_FILE="$token_file" snapshot || fail 'environment token fallback failed'
+done
+chmod 600 "$T/unreadable.token"
 # Mandatory token, explicit anonymous opt-in, and no credentials in argv (stub checks every call).
 : > "$T/calls"
 OMA_MIRROR_GITHUB_TOKEN= snapshot && fail 'implicit anonymous fetch accepted'
@@ -582,8 +611,11 @@ snapshot || fail 'producer recovery after rollback'
 } > "$T/r2.env"
 chmod 600 "$T/r2.env"
 r2_snapshot() {
+  local rc=0
   CHECK_PRODUCER=1 EXPECT_GITHUB_TOKEN=1 OMA_MIRROR_BASE_REPO=${OMA_MIRROR_BASE_REPO:-$T/seed} OMA_MIRROR_STATE="$T/r2-state" OMA_MIRROR_STORE=r2 OMA_MIRROR_ENV_FILE="$T/r2.env" \
-    bash -xv "$ROOT/tools/mirror_snapshot.sh" "$@" > "$T/r2.log" 2>&1
+    bash -xv "$ROOT/tools/mirror_snapshot.sh" "$@" > "$T/r2.log" 2>&1 || rc=$?
+  cat "$T/r2.log" >> "$T/producer-history.log"
+  return "$rc"
 }
 python3 - "$T/store/manifest.json" <<'PYTEST'
 import json,pathlib,sys
@@ -806,7 +838,7 @@ python3 "$ROOT/tools/mirror_workflow.py" --check || fail 'generated bootstrap st
 while IFS= read -r credential_file; do
   [[ ! -e $credential_file ]] || fail 'credential file survived exit'
 done < "$T/credential-files"
-for log in "$T/producer.log" "$T/r2.log" "$T/log" "$T/calls" "$T/producer-timeouts"; do
+for log in "$T/producer-history.log" "$T/log" "$T/calls" "$T/producer-timeouts"; do
   for secret in "$FIXTURE_WRITE_SECRET" "$FIXTURE_READ_SECRET" "$FIXTURE_TOKEN" "$FIXTURE_BASIC"; do
     [[ $(<"$log") != *"$secret"* ]] || fail 'credential leaked in output'
   done

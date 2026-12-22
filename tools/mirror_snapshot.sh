@@ -46,15 +46,23 @@ if [[ $mode == --incremental ]]; then
   printf '\tpackedGitLimit = 256m\n\tdeltaBaseCacheLimit = 64m\n[pack]\n\tthreads = 1\n\twindowMemory = 64m\n' >> "$GIT_CONFIG_GLOBAL"
 fi
 chmod 600 "$GIT_CONFIG_GLOBAL"
-if [[ -n ${OMA_MIRROR_GITHUB_TOKEN:-} ]]; then
-  auth=$(printf 'x-access-token:%s' "$OMA_MIRROR_GITHUB_TOKEN" | base64 | tr -d '\n')
+token_file=${OMA_MIRROR_GITHUB_TOKEN_FILE:-/etc/lts/github-read.token}
+github_token=${OMA_MIRROR_GITHUB_TOKEN:-}
+unset OMA_MIRROR_GITHUB_TOKEN
+if [[ -f $token_file && -r $token_file ]]; then
+  file_token=$(cat -- "$token_file" 2>/dev/null) || file_token=
+  [[ -z $file_token ]] || github_token=$file_token
+  unset file_token
+fi
+if [[ -n $github_token ]]; then
+  auth=$(printf 'x-access-token:%s' "$github_token" | base64 | tr -d '\n')
   printf '[http "https://github.com/lefttosolve2/open-math-agents"]\n\textraHeader = Authorization: Basic %s\n' "$auth" >> "$GIT_CONFIG_GLOBAL"
   unset auth
 elif [[ ${OMA_MIRROR_ANON:-0} != 1 ]]; then
-  echo 'OMA_MIRROR_GITHUB_TOKEN (read-only Contents) is required; anonymous requires OMA_MIRROR_ANON=1' >&2
+  printf 'GitHub token file is missing, unreadable or empty: %s (OMA_MIRROR_GITHUB_TOKEN_FILE); provide a read-only Contents token there or via OMA_MIRROR_GITHUB_TOKEN; anonymous requires OMA_MIRROR_ANON=1\n' "$token_file" >&2
   exit 1
 fi
-unset OMA_MIRROR_GITHUB_TOKEN
+unset github_token token_file
 if [[ $OMA_MIRROR_STORE == r2 ]]; then
   : "${OMA_MIRROR_R2_ACCOUNT_ID:?}" "${OMA_MIRROR_R2_BUCKET:?}" \
     "${OMA_MIRROR_R2_ACCESS_KEY_ID:?}" "${OMA_MIRROR_R2_SECRET_ACCESS_KEY:?}"
