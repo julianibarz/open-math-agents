@@ -21,9 +21,9 @@ block = '''      - name: Prepare mirror bootstrap
           mkdir -p "$RUNNER_TEMP/oma-bootstrap"
           echo "day=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
 '''
-for name in ('ws_mirror_fetch.sh', 'ws_cache_fetch.sh'):
+for name in ('ws_mirror_fetch.sh', 'ws_cache_fetch.sh', 'mirror_manifest.py'):
     block += f'          cat > "$RUNNER_TEMP/oma-bootstrap/{name}" <<\'OMA_BOOTSTRAP_EOF\'\n'
-    block += ''.join('          ' + line + '\n' for line in (root / 'tools' / name).read_text().splitlines())
+    block += ''.join(('          ' + line if line else '') + '\n' for line in (root / 'tools' / name).read_text().splitlines())
     block += '          OMA_BOOTSTRAP_EOF\n'
 block += '''      - name: Main from the mirror
         id: mirror

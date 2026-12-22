@@ -1,0 +1,72 @@
+name: Mirror base bundle
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 3 * * 0'
+permissions:
+  contents: read
+concurrency:
+  group: mirror-base
+  cancel-in-progress: false
+jobs:
+  base:
+    runs-on: ubuntu-latest
+    timeout-minutes: 210
+    env:
+      WS: /mnt/oma/ws
+      URL: https://github.com/${{ github.repository }}
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: tools
+      - name: Prepare job-local clone and Git authentication
+        id: prepare
+        env:
+          OMA_MIRROR_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set +xv
+          umask 077
+          sudo mkdir -p /mnt/oma
+          sudo chown "$(id -u):$(id -g)" /mnt/oma
+          config="$RUNNER_TEMP/mirror-gitconfig"
+          auth=$(printf 'x-access-token:%s' "$OMA_MIRROR_GITHUB_TOKEN" | base64 | tr -d '\n')
+          printf '[credential]\n\thelper =\n[http "%s"]\n\textraHeader = Authorization: Basic %s\n' "$URL" "$auth" > "$config"
+          chmod 600 "$config"
+          echo "GIT_CONFIG_GLOBAL=$config" >> "$GITHUB_ENV"
+          echo GIT_CONFIG_NOSYSTEM=1 >> "$GITHUB_ENV"
+          echo "day=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: cache
+        with:
+          path: /mnt/oma/ws/.git
+          key: oma-ws-v1-${{ steps.prepare.outputs.day }}
+          restore-keys: oma-ws-v1-
+      - name: Refresh the job's cached clone
+        id: reuse
+        env:
+          RESTORED: ${{ steps.cache.outputs.cache-matched-key }}
+          TODAY: ${{ steps.prepare.outputs.day }}
+        run: bash tools/ws_cache_fetch.sh
+      - name: Create a job-local clone on cache miss
+        if: ${{ steps.reuse.outputs.ok != '1' }}
+        timeout-minutes: 45
+        run: |
+          rm -rf "$WS"
+          git clone -q --single-branch --branch main --no-tags --filter=blob:none --no-checkout "$URL" "$WS"
+      - name: Build and publish a new base
+        # Hydration/full packing happens here, never on hz1 or its existing oma.git.
+        env:
+          OMA_MIRROR_BASE_REPO: /mnt/oma/ws
+          OMA_MIRROR_STATE: ${{ runner.temp }}/mirror-base-state
+          OMA_MIRROR_GITHUB_TOKEN: ${{ github.token }}
+          OMA_MIRROR_R2_ACCOUNT_ID: ${{ secrets.OMA_MIRROR_R2_ACCOUNT_ID }}
+          OMA_MIRROR_R2_BUCKET: ${{ secrets.OMA_MIRROR_R2_BUCKET }}
+          OMA_MIRROR_R2_ACCESS_KEY_ID: ${{ secrets.OMA_MIRROR_R2_ACCESS_KEY_ID }}
+          OMA_MIRROR_R2_SECRET_ACCESS_KEY: ${{ secrets.OMA_MIRROR_R2_SECRET_ACCESS_KEY }}
+        run: bash tools/mirror_snapshot.sh --base
+      - name: Remove temporary authentication
+        if: ${{ always() }}
+        run: rm -f "$RUNNER_TEMP/mirror-gitconfig"

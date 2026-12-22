@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Embedded before actions/checkout by mirror_workflow.py; no code is downloaded from the store.
-# mirror: full bundle -> verified full seed -> sparse bootstrap + blobless, index-free WS.
+# mirror: base + ordered incrementals -> verified seed -> sparse bootstrap + blobless, index-free WS.
 # cache: existing ws_cache_fetch.sh policy, then a shallow sparse bootstrap from its local objects.
 set +xv
 set -euo pipefail
@@ -81,34 +81,30 @@ PY
       pause=$(( 5 * n + RANDOM % (5 * n + 1) )); sleep "$pause"
     done
   }
-  download "$base/manifest.json" "$scratch/manifest.json" 65536
-  # Parse as data; immutable content-addressed names prevent mixed publications. No URLs from the manifest.
-  python3 -I - "$scratch/manifest.json" > "$scratch/fields" <<'PY'
-import datetime, json, re, sys
-m = json.load(open(sys.argv[1]))
-assert re.fullmatch(r'[0-9a-f]{40}', m['tip_sha']), 'bad tip_sha'
-assert re.fullmatch(r'[0-9a-f]{64}', m['sha256']), 'bad sha256'
-assert type(m['size']) is int and 0 < m['size'] <= 100 * 1024**3, 'bad size'
-assert type(m['consecutive_failures']) is int and m['consecutive_failures'] >= 0, 'bad failure count'
-for field in ('created_at', 'fetched_at'):
-    assert re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ', m[field]), 'bad ' + field
-    timestamp = datetime.datetime.strptime(m[field], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=datetime.timezone.utc)
-    age = (datetime.datetime.now(datetime.timezone.utc) - timestamp).total_seconds()
-    assert -300 <= age <= 6 * 3600, 'stale or future manifest'
-print(m['tip_sha'], m['sha256'], m['size'])
-PY
-  read -r tip sha size < "$scratch/fields"
-  bundle="$scratch/main.bundle"
-  download "$base/$sha.bundle" "$bundle" "$size"
-  [[ $(wc -c < "$bundle") -eq $size ]] || { echo 'bundle size mismatch'; exit 1; }
-  [[ $(sha256sum "$bundle" | cut -d ' ' -f1) == "$sha" ]] || { echo 'bundle sha256 mismatch'; exit 1; }
-  # Clone/verify locally before any GitHub request. A prerequisite (incremental) bundle fails here.
-  g clone -q --single-branch --branch main --no-tags --no-checkout "$bundle" "$scratch/seed"
+  download "$base/manifest.json" "$scratch/manifest.json" 16777216
+  # Validate the entire chain before downloading objects or contacting GitHub.
+  python3 -I "$(dirname "$0")/mirror_manifest.py" "$scratch/manifest.json" --fresh > "$scratch/fields"
   seed="$scratch/seed"
-  g -C "$seed" bundle verify "$bundle"
-  [[ $(g -C "$seed" rev-parse refs/heads/main) == "$tip" ]] || { echo 'bundle tip mismatch'; exit 1; }
+  while read -r from tip sha size; do
+    bundle="$scratch/$sha.bundle"
+    download "$base/$sha.bundle" "$bundle" "$size"
+    [[ $(wc -c < "$bundle") -eq $size ]] || { echo 'bundle size mismatch'; exit 1; }
+    [[ $(sha256sum "$bundle" | cut -d ' ' -f1) == "$sha" ]] || { echo 'bundle sha256 mismatch'; exit 1; }
+    if [[ $from == - ]]; then
+      g clone -q --single-branch --branch main --no-tags --no-checkout "$bundle" "$seed"
+    else
+      [[ $(g -C "$seed" rev-parse refs/heads/main) == "$from" ]] || { echo 'broken incremental chain'; exit 1; }
+      g -C "$seed" bundle verify "$bundle"
+      g -C "$seed" -c fetch.fsckObjects=true fetch -q --no-tags "$bundle" refs/heads/main:refs/remotes/bundle/main
+      [[ $(g -C "$seed" rev-parse refs/remotes/bundle/main) == "$tip" ]] || { echo 'bundle tip mismatch'; exit 1; }
+      g -C "$seed" update-ref refs/heads/main "$tip"
+      g -C "$seed" merge-base --is-ancestor "$from" "$tip" || exit 1
+    fi
+    [[ $(g -C "$seed" rev-parse refs/heads/main) == "$tip" ]] || { echo 'bundle tip mismatch'; exit 1; }
+    rm "$bundle"
+  done < "$scratch/fields"
+  tip=$(tail -1 "$scratch/fields" | cut -d ' ' -f2)
   g -C "$seed" fsck --full --no-dangling
-  rm "$bundle"  # free the downloaded full pack before making the two filtered clones
   git -C "$seed" remote set-url origin "$URL"
   # MANDATORY, with no bypass setting: one advertisement and one negotiated delta fetch.
   # A moving tip fails closed; no second fetch.

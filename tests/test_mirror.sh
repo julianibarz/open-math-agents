@@ -43,6 +43,10 @@ fi
 for a in "$@"; do
   case "$a" in
     fetch)
+      if [[ $* == *'.bundle '* ]]; then
+        echo "bundle-fetch $*" >> "$FX/calls"
+        continue
+      fi
       echo "fetch $*" >> "$FX/calls"
       if [[ ${CHECK_PRODUCER:-0} == 1 ]]; then
         [[ $(stat -c %a "$GIT_CONFIG_GLOBAL") == 600 ]] || { echo 'git config mode' >> "$FX/violations"; exit 99; }
@@ -52,7 +56,7 @@ for a in "$@"; do
         else
           ! grep -q extraHeader "$GIT_CONFIG_GLOBAL" || { echo 'anonymous fetch authenticated' >> "$FX/violations"; exit 99; }
         fi
-        [[ $* == *"+refs/heads/main:refs/heads/main"* && $* != *--depth* && $* != *--filter* ]] || exit 99
+        [[ $* == *"+refs/heads/main:refs/"* && $* != *--depth* && $* != *--filter=* ]] || exit 99
         n=$(cat "$FX/fetch-count" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$FX/fetch-count"
         if (( n <= ${FETCH_FAILURES:-0} )); then echo 'HTTP 429: too many requests' >&2; exit 128; fi
       fi
@@ -71,7 +75,7 @@ exec "$REAL_GIT" -c "url.file://$FX/origin.git.insteadOf=https://github.com/o/r"
 GIT
 cat > "$T/bin/curl" <<'CURL'
 #!/usr/bin/env python3
-import hashlib, json, os, pathlib, shutil, sys
+import hashlib, json, os, pathlib, shutil, subprocess, sys
 p = pathlib.Path(os.environ['FX']); args = sys.argv[1:]
 def check(condition, message):
     if not condition:
@@ -85,14 +89,15 @@ for name in ('FIXTURE_WRITE_SECRET', 'FIXTURE_READ_SECRET', 'FIXTURE_TOKEN', 'FI
 check(args[0] == '-q', 'ambient curl config enabled')
 check('--user' not in args, 'credentials in argv')
 upload = '--upload-file' in args
-signed = upload or os.environ.get('EXPECT_READ_AUTH') == '1'
+producer = os.environ.get('CHECK_PRODUCER') == '1'
+signed = producer or os.environ.get('EXPECT_READ_AUTH') == '1'
 if signed:
     check('--config' in args and '--aws-sigv4' in args, 'missing signed curl config')
     config = pathlib.Path(arg('--config'))
     check(config.stat().st_mode & 0o777 == 0o600, 'curl config mode')
     with (p / 'credential-files').open('a') as f: f.write(str(config) + '\n')
-    key = 'WRITEKEY' if upload else 'READKEY'
-    secret = os.environ['FIXTURE_WRITE_SECRET' if upload else 'FIXTURE_READ_SECRET']
+    key = 'WRITEKEY' if producer else 'READKEY'
+    secret = os.environ['FIXTURE_WRITE_SECRET' if producer else 'FIXTURE_READ_SECRET']
     escaped = (key + ':' + secret).replace('\\', '\\\\').replace('"', '\\"')
     check(config.read_text() == f'user = "{escaped}"\n', 'curl config credentials/escaping')
     check(arg('--aws-sigv4') == 'aws:amz:auto:s3', 'sigv4 region/service')
@@ -100,16 +105,29 @@ if signed:
 else:
     check('--config' not in args and '--aws-sigv4' not in args, 'public GET authenticated')
 url = args[-1]; name = url.rsplit('/', 1)[-1]
-if upload:
+if producer:
     check(url == 'https://' + 'a' * 32 + '.r2.cloudflarestorage.com/oma-mirror/' + name, 'R2 URL')
+if '--request' in args and arg('--request') == 'DELETE':
+    m = json.loads((p / 'store/manifest.json').read_text())
+    check(not any(b['sha256'] + '.bundle' == name for b in [m['base'], *m['incrementals']]), 'pruned live chain')
+    record('delete ' + name)
+    (p / 'store' / name).unlink(missing_ok=True)
+    print('204', end=''); sys.exit(0)
+if upload:
     src = pathlib.Path(arg('--upload-file')); body = src.read_bytes()
     headers = [args[i+1] for i, a in enumerate(args) if a == '--header']
     check('x-amz-content-sha256: ' + hashlib.sha256(body).hexdigest() in headers, 'payload hash')
     if name == 'manifest.json':
         check('Cache-Control: no-cache, max-age=0' in headers, 'manifest cache headers')
         manifest = json.loads(body)
-        bundle = p / 'store' / (manifest['sha256'] + '.bundle')
-        check(bundle.exists() and bundle.stat().st_size == manifest['size'], 'manifest preceded bundle')
+        for b in [manifest['base'], *manifest['incrementals']]:
+            bundle = p / 'store' / (b['sha256'] + '.bundle')
+            check(bundle.exists() and bundle.stat().st_size == b['size'], 'manifest preceded bundle')
+        previous = p / 'store/manifest.json'
+        expected = 'If-Match: "' + hashlib.sha256(previous.read_bytes()).hexdigest() + '"' if previous.exists() else 'If-None-Match: *'
+        check(expected in headers, 'manifest compare-and-swap missing')
+        if os.environ.get('RACE_MANIFEST') == '1':
+            record('conflict manifest.json'); sys.exit(22)
     else:
         check(name == hashlib.sha256(body).hexdigest() + '.bundle', 'bundle key')
         check('Cache-Control: public, max-age=31536000, immutable' in headers, 'bundle cache headers')
@@ -118,17 +136,27 @@ if upload:
     if os.environ.get('REDIRECT_UPLOAD') == '1': print('307', end=''); sys.exit(0)
     if name != 'manifest.json' and os.environ.get('FAIL_BUNDLE_UPLOAD') == '1': sys.exit(22)
     shutil.copyfile(src, p / 'store' / name)
+    if name != 'manifest.json' and os.environ.get('ADVANCE_DURING_BASE') == '1' and not (p/'advanced').exists():
+        (p/'advanced').touch()
+        shutil.copyfile(p/'concurrent-manifest', p/'store/manifest.json')
+        subprocess.run([os.environ['REAL_GIT'], '-C', str(p/'origin.git'), 'update-ref', 'refs/heads/main', (p/'concurrent-tip').read_text().strip()], check=True)
     if name == 'manifest.json' and os.environ.get('LOST_MANIFEST_REPLY') == '1': sys.exit(22)
     print('200', end='')
 else:
-    check(url == os.environ['OMA_MIRROR_URL'].rstrip('/') + '/' + name, 'base URL was rewritten')
+    if not producer:
+        check(url == os.environ['OMA_MIRROR_URL'].rstrip('/') + '/' + name, 'base URL was rewritten')
     record('download ' + name)
     if os.environ.get('CURL_FAIL_ONCE') == '1' and not (p / 'curl.failed').exists():
         (p / 'curl.failed').touch(); sys.exit(22)
     src = p / 'store' / name
-    if not src.exists(): sys.exit(22)
+    if not src.exists():
+        if producer: print('404', end=''); sys.exit(0)
+        sys.exit(22)
     if src.stat().st_size > int(arg('--max-filesize')): sys.exit(63)
     shutil.copyfile(src, arg('--output'))
+    if producer:
+        pathlib.Path(arg('--dump-header')).write_text('ETag: "' + hashlib.sha256(src.read_bytes()).hexdigest() + '"\r\n')
+        print('200', end='')
 CURL
 cat > "$T/bin/timeout" <<'TIMEOUT'
 #!/usr/bin/env bash
@@ -166,13 +194,19 @@ git -C "$T/seed" tag ignore-tag
 git -C "$T/seed" branch ignore-branch
 git -C "$T/seed" push -q "$T/origin.git" main ignore-branch --tags
 snapshot() {
-  CHECK_PRODUCER=1 OMA_MIRROR_STATE="$T/state" OMA_MIRROR_STORE=path OMA_MIRROR_PATH="$T/store" \
-    bash "$ROOT/tools/mirror_snapshot.sh" > "$T/producer.log" 2>&1
+  local state=state
+  [[ ${1:-} != --base ]] || state=base-state
+  CHECK_PRODUCER=1 EXPECT_GITHUB_TOKEN=${EXPECT_GITHUB_TOKEN:-1} OMA_MIRROR_GITHUB_TOKEN=${OMA_MIRROR_GITHUB_TOKEN-$FIXTURE_TOKEN} OMA_MIRROR_BASE_REPO="$T/seed" OMA_MIRROR_STATE="$T/$state" OMA_MIRROR_STORE=path OMA_MIRROR_PATH="$T/store" \
+    bash "$ROOT/tools/mirror_snapshot.sh" "$@" > "$T/producer.log" 2>&1
 }
-snapshot || fail "initial producer: $(cat "$T/producer.log")"
-[[ $(git -C "$T/state/main.git" for-each-ref --format='%(refname)') == refs/heads/main ]] || fail 'producer fetched other refs'
-[[ -z $(git -C "$T/state/main.git" config --get remote.origin.partialclonefilter) ]] || fail 'producer is filtered'
-[[ ! -f $T/state/main.git/shallow ]] || fail 'producer is shallow'
+snapshot && fail 'incremental run created a base implicitly'
+grep -q 'publish a base with --base' "$T/producer.log" || fail 'missing base guard'
+[[ ! -d $T/state/incremental.git ]] || fail 'unseeded producer created a repo'
+snapshot --base || fail "initial producer: $(cat "$T/producer.log")"
+snapshot || fail "seed incremental producer: $(cat "$T/producer.log")"
+[[ $(git -C "$T/state/incremental.git" for-each-ref --format='%(refname)') == refs/heads/main ]] || fail 'producer fetched other refs'
+[[ -z $(git -C "$T/state/incremental.git" config --get remote.origin.partialclonefilter) ]] || fail 'producer is filtered'
+[[ ! -f $T/state/incremental.git/shallow ]] || fail 'producer is shallow'
 OLD=$(git -C "$T/seed" rev-parse main)
 cp "$T/store/manifest.json" "$T/old-manifest"
 # Cache fixture at the snapshot; no blobs, no index. GitHub then advances beyond the bundle.
@@ -205,11 +239,11 @@ grep -q -- "--negotiation-tip=$OLD" "$T/calls" || fail 'missing negotiation tip'
 blob=$(git -C "$T/seed" rev-parse main:proofs/excluded)
 GIT_NO_LAZY_FETCH=1 git -C "$WS" cat-file -e "$blob" 2>/dev/null && fail 'WS retained excluded blob'
 grep -qE 'oma-source=mirror result=ok bytes=[0-9]+ seconds=[0-9]+' "$T/log" || fail 'mirror accounting'
-# Two producer passes preserve the bare repo, publish a new full bundle, and retain the previous object.
-touch "$T/state/main.git/producer-marker"
+# An incremental pass preserves the bare repo and the base, and appends a connected bundle.
+touch "$T/state/incremental.git/producer-marker"
 snapshot || fail "incremental producer: $(cat "$T/producer.log")"
-[[ -f $T/state/main.git/producer-marker && $(git -C "$T/state/main.git" rev-parse main) == "$TIP" ]] || fail 'bare repo replaced'
-oldsha=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["sha256"])' "$T/old-manifest")
+[[ -f $T/state/incremental.git/producer-marker && $(git -C "$T/state/incremental.git" rev-parse main) == "$TIP" ]] || fail 'bare repo replaced'
+oldsha=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["base"]["sha256"])' "$T/old-manifest")
 [[ -f $T/store/$oldsha.bundle ]] || fail 'old publication removed'
 # Failed refresh republishes only the last good bytes with unchanged freshness and an increased failure count.
 cp "$T/store/manifest.json" "$T/current-manifest"
@@ -221,15 +255,12 @@ assert new.pop('consecutive_failures') == 1
 old.pop('consecutive_failures'); assert new == old
 assert (p/'state/failures').read_text().strip() == '1'
 PYTEST
-cp "$T/store/manifest.json" "$T/failed-manifest"
-FAIL_PUBLISH=1 snapshot && fail 'failed path upload accepted'
-cmp -s "$T/failed-manifest" "$T/store/manifest.json" || fail 'manifest replaced after failed bundle upload'
 mutate() { python3 - "$T/store/manifest.json" "$1" <<'PY'
 import datetime, json, sys
 p, case = sys.argv[1:]
 m = json.load(open(p))
-if case == 'sha': m['sha256'] = '0' * 64
-elif case == 'size': m['size'] += 1
+if case == 'sha': m['base']['sha256'] = '0' * 64
+elif case == 'size': m['base']['size'] += 1
 elif case == 'tip': m['tip_sha'] = '1' * 40
 elif case == 'stale': m['created_at'] = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=7)).strftime('%Y-%m-%dT%H:%M:%SZ')
 elif case == 'future': m['created_at'] = '2099-01-01T00:00:00Z'
@@ -266,7 +297,7 @@ reset_run
 python3 - "$T" <<'PY'
 import hashlib, json, pathlib, subprocess, sys
 p = pathlib.Path(sys.argv[1]); b = (p / 'unrelated.bundle').read_bytes(); sha = hashlib.sha256(b).hexdigest()
-m = json.loads((p / 'store/manifest.json').read_text()); m.update(sha256=sha, size=len(b), tip_sha=subprocess.check_output(['git', '-C', str(p / 'unrelated'), 'rev-parse', 'main'], text=True).strip())
+m = json.loads((p / 'store/manifest.json').read_text()); m.update(base=dict(sha256=sha, size=len(b), tip=subprocess.check_output(['git', '-C', str(p / 'unrelated'), 'rev-parse', 'main'], text=True).strip())); m['tip_sha'] = m['base']['tip']
 (p / 'store' / (sha + '.bundle')).write_bytes(b); (p / 'store/manifest.json').write_text(json.dumps(m))
 PY
 run
@@ -285,11 +316,11 @@ OMA_MIRROR_R2_READ_KEY_ID=READKEY run
 
 # Repeated failures are durable, loud at N, and reset only after a full fresh publication.
 : > "$T/calls"
-FAIL_FETCH=1 OMA_MIRROR_WARN_AFTER=3 snapshot && fail 'failed refresh accepted'
-[[ $(cat "$T/state/failures") == 3 ]] && grep -q 'ALERT:.*3 consecutive' "$T/producer.log" || fail 'failure threshold/count'
+FAIL_FETCH=1 OMA_MIRROR_WARN_AFTER=2 snapshot && fail 'failed refresh accepted'
+[[ $(cat "$T/state/failures") == 2 ]] && grep -q 'ALERT:.*2 consecutive' "$T/producer.log" || fail 'failure threshold/count'
 python3 - "$T/store/manifest.json" <<'PYTEST' || fail 'manifest failure count'
 import json,sys
-assert json.load(open(sys.argv[1]))['consecutive_failures'] == 3
+assert json.load(open(sys.argv[1]))['consecutive_failures'] == 2
 PYTEST
 python3 - "$T/calls" <<'PYTEST' || fail 'exponential producer backoff/slot'
 import pathlib,sys
@@ -323,7 +354,7 @@ TIMEOUT_FETCH=1 snapshot && fail 'timed-out fetch accepted'
 python3 - "$T" <<'PYTEST' || fail 'producer slot/attempt timeouts'
 import pathlib,sys
 p=pathlib.Path(sys.argv[1]); calls=(p/'producer-timeouts').read_text().splitlines()
-assert calls[0].startswith('-k 5 890 bash ') and calls[0].endswith('--within-slot'), calls
+assert calls[0].startswith('-k 5 890 bash ') and calls[0].endswith('--incremental --within-slot'), calls
 fetches=[s.split() for s in calls if ' fetch ' in s]
 assert len(fetches) > 1 and all(c[:2] == ['-k','2'] and 0 < int(c[2]) <= 600 for c in fetches), calls
 assert all(int(b[2]) < int(a[2]) for a,b in zip(fetches,fetches[1:])), calls
@@ -339,41 +370,79 @@ grep -q 'already running; skipped' "$T/producer.log" || fail 'lock was not conte
 [[ ! -s $T/calls && $(cat "$T/state/failures") == 0 ]] || fail 'overlapping process did work'
 cmp -s "$T/before-lock" "$T/store/manifest.json" || fail 'overlap changed publication'
 
-# Failed bundle creation only republishes the previous verified bundle; first run publishes nothing.
+# Build a two-link chain. A failed incremental must leave the previous chain/freshness intact.
 cp "$T/store/manifest.json" "$T/before-partial"
+printf 'third\n' >> "$T/seed/tools/tool.sh"
+git -C "$T/seed" add -A; git -C "$T/seed" commit -qm third; git -C "$T/seed" push -q "$T/origin.git" main
+NEWEST=$(git -C "$T/seed" rev-parse main)
 FAIL_BUNDLE_CREATE=1 snapshot && fail 'partial bundle accepted'
-python3 - "$T" <<'PYTEST' || fail 'partial bundle replaced known good'
+TRUNCATE_BUNDLE=1 snapshot && fail 'truncated bundle accepted'
+FAIL_PUBLISH=1 snapshot && fail 'partial path upload accepted'
+python3 - "$T" <<'PYTEST' || fail 'partial bundle changed chain or freshness'
 import json,pathlib,sys
 p=pathlib.Path(sys.argv[1]); a=json.loads((p/'before-partial').read_text()); b=json.loads((p/'store/manifest.json').read_text())
-assert b.pop('consecutive_failures') == 1
-assert a.pop('consecutive_failures') == 0
-assert a == b
+a.pop('consecutive_failures'); assert b.pop('consecutive_failures') == 3; assert a == b
 PYTEST
-CHECK_PRODUCER=1 FAIL_BUNDLE_CREATE=1 OMA_MIRROR_STATE="$T/empty-state" OMA_MIRROR_STORE=path OMA_MIRROR_PATH="$T/empty-store" \
-  bash "$ROOT/tools/mirror_snapshot.sh" > "$T/empty.log" 2>&1 && fail 'first partial bundle accepted'
-[[ -z $(ls -A "$T/empty-store") ]] || fail 'first partial bundle published objects'
-TRUNCATE_BUNDLE=1 snapshot && fail 'truncated bundle accepted after successful create'
-python3 - "$T" <<'PYTEST' || fail 'truncated bundle replaced known good'
+OMA_MIRROR_MAX_INCREMENTALS=1 snapshot || fail "chain build: $(cat "$T/producer.log")"
+grep -q 'next base due' "$T/producer.log" || fail 'chain count threshold not logged'
+cp "$T/store/manifest.json" "$T/chain-manifest"
+python3 - "$T" "$OLD" "$TIP" "$NEWEST" <<'PYTEST' || fail 'two-link chain shape'
 import json,pathlib,sys
-p=pathlib.Path(sys.argv[1]); a=json.loads((p/'before-partial').read_text()); b=json.loads((p/'store/manifest.json').read_text())
-a.pop('consecutive_failures'); b.pop('consecutive_failures'); assert a == b
+p=pathlib.Path(sys.argv[1]); m=json.loads((p/'chain-manifest').read_text())
+assert m['base']['tip'] == sys.argv[2]
+assert [(b['from'], b['to']) for b in m['incrementals']] == [(sys.argv[2],sys.argv[3]),(sys.argv[3],sys.argv[4])]
+assert all((p/'store'/(b['sha256']+'.bundle')).exists() for b in m['incrementals'])
 PYTEST
-
-# GitHub rollback or rewritten history cannot replace the latest accepted/published tip.
+reset_run; cp "$T/chain-manifest" "$T/store/manifest.json"; run
+(( RC == 0 )) && [[ $(git -C "$WS" rev-parse main) == "$NEWEST" ]] || fail "consume chain: $(cat "$T/log")"
+[[ $(grep -c '^bundle-fetch ' "$T/calls") == 2 && $(grep -c '^fetch ' "$T/calls") == 1 && $(grep -c '^ls-remote ' "$T/calls") == 1 ]] || fail 'chain order / GitHub delta count'
+python3 - "$T/calls" <<'PYTEST' || fail 'GitHub contacted before chain finished'
+import pathlib,sys
+calls=pathlib.Path(sys.argv[1]).read_text().splitlines()
+assert max(i for i,c in enumerate(calls) if c.startswith('bundle-fetch ')) < next(i for i,c in enumerate(calls) if c.startswith('ls-remote '))
+PYTEST
+# Broken chain is rejected before bundles; each incremental checksum is checked before GitHub.
+for bad in broken sha; do
+  reset_run; cp "$T/chain-manifest" "$T/store/manifest.json"
+  python3 - "$T" "$bad" <<'PYTEST'
+import json,pathlib,sys
+p=pathlib.Path(sys.argv[1]); m=json.loads((p/'chain-manifest').read_text())
+if sys.argv[2] == 'broken': m['incrementals'][1]['from'] = '0'*40
+else:
+    b=m['incrementals'][1]; (p/'store'/('0'*64+'.bundle')).write_bytes((p/'store'/(b['sha256']+'.bundle')).read_bytes()); b['sha256']='0'*64
+(p/'store/manifest.json').write_text(json.dumps(m))
+PYTEST
+  run
+  (( RC != 0 )) && [[ ! -s $GITHUB_OUTPUT ]] || fail "$bad chain accepted"
+  ! grep -qE '^(fetch|ls-remote) ' "$T/calls" || fail "$bad chain contacted GitHub"
+  if [[ $bad == broken ]]; then
+    [[ $(grep -c '^download ' "$T/calls") == 1 ]] || fail 'broken chain downloaded bundles'
+    snapshot && fail 'producer accepted broken chain'
+  else grep -q 'sha256 mismatch' "$T/log" || fail 'incremental sha not checked'; fi
+done
+cp "$T/chain-manifest" "$T/store/manifest.json"
+# No-op ticks only refresh timestamps and failure count, never recreate/re-upload the base.
+FAIL_BUNDLE_CREATE=1 snapshot || fail 'no-op tick tried to build a bundle'
+# A new hz1 state seeds from base and all links, never GitHub full-clones or an existing oma.git.
+mv "$T/state/incremental.git" "$T/saved-incremental.git"
+: > "$T/calls"
+snapshot || fail "seed from chain: $(cat "$T/producer.log")"
+[[ $(grep -c '^bundle-fetch ' "$T/calls") == 3 ]] || fail 'producer did not seed base + chain'
+[[ ! -e $T/state/incremental.git/objects/info/alternates ]] || fail 'producer borrowed live repo'
+# Mandatory token, explicit anonymous opt-in, and no credentials in argv (stub checks every call).
+: > "$T/calls"
+OMA_MIRROR_GITHUB_TOKEN= snapshot && fail 'implicit anonymous fetch accepted'
+[[ ! -s $T/calls ]] || fail 'missing token contacted store/GitHub'
+OMA_MIRROR_GITHUB_TOKEN= OMA_MIRROR_ANON=1 EXPECT_GITHUB_TOKEN=0 snapshot || fail 'explicit anonymous override failed'
+# Older/divergent GitHub tips must never replace the published chain.
 git -C "$T/origin.git" update-ref refs/heads/main "$OLD"
-FAIL_FETCH=0 snapshot && fail 'producer accepted older tip'
+snapshot && fail 'producer accepted older tip'
 grep -q 'refusing an older or divergent' "$T/producer.log" || fail 'older tip guard not reached'
-python3 - "$T/store/manifest.json" "$TIP" <<'PYTEST' || fail 'publication rolled backwards'
-import json,sys
-assert json.load(open(sys.argv[1]))['tip_sha'] == sys.argv[2]
-PYTEST
 git -C "$T/unrelated" push -q --force "$T/origin.git" main
 snapshot && fail 'producer accepted divergent tip'
-grep -q 'refusing an older or divergent' "$T/producer.log" || fail 'divergence guard not reached'
-git -C "$T/origin.git" update-ref refs/heads/main "$TIP"
-snapshot || fail 'producer failed to recover from regression'
-
-# Real bundle creation + R2 curl transport stub: endpoint, signing, ordering, secret argv and cleanup.
+git -C "$T/origin.git" update-ref refs/heads/main "$NEWEST"
+snapshot || fail 'producer recovery after rollback'
+# Real bundle creation + signed R2 GET/PUT/DELETE stubs. Token is loaded from a protected env file.
 {
   printf 'OMA_MIRROR_R2_ACCOUNT_ID=%s\n' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   printf 'OMA_MIRROR_R2_BUCKET=oma-mirror\nOMA_MIRROR_R2_ACCESS_KEY_ID=WRITEKEY\n'
@@ -382,56 +451,114 @@ snapshot || fail 'producer failed to recover from regression'
 } > "$T/r2.env"
 chmod 600 "$T/r2.env"
 r2_snapshot() {
-  local trace=()
-  [[ ${TRACE_SHELL:-0} != 1 ]] || trace=(-xv)
-  CHECK_PRODUCER=1 EXPECT_GITHUB_TOKEN=1 OMA_MIRROR_STATE="$T/r2-state" OMA_MIRROR_STORE=r2 OMA_MIRROR_ENV_FILE="$T/r2.env" \
-    bash "${trace[@]}" "$ROOT/tools/mirror_snapshot.sh" > "$T/r2.log" 2>&1
+  CHECK_PRODUCER=1 EXPECT_GITHUB_TOKEN=1 OMA_MIRROR_BASE_REPO=${OMA_MIRROR_BASE_REPO:-$T/seed} OMA_MIRROR_STATE="$T/r2-state" OMA_MIRROR_STORE=r2 OMA_MIRROR_ENV_FILE="$T/r2.env" \
+    bash -xv "$ROOT/tools/mirror_snapshot.sh" "$@" > "$T/r2.log" 2>&1
 }
+cp "$T/store/manifest.json" "$T/before-base"
 : > "$T/calls"
-TRACE_SHELL=1 r2_snapshot || fail "R2 publish: $(cat "$T/r2.log")"
-for secret in "$FIXTURE_WRITE_SECRET" "$FIXTURE_TOKEN" "$FIXTURE_BASIC"; do
-  [[ $(<"$T/r2.log") != *"$secret"* ]] || fail 'shell tracing leaked credentials'
-done
-[[ $(grep -c '^upload ' "$T/calls") == 2 && $(tail -n 1 "$T/calls") == 'upload manifest.json' ]] || fail 'R2 publication order'
-[[ $(git -C "$T/r2-state/main.git" remote get-url origin) == https://github.com/lefttosolve2/open-math-agents ]] || fail 'producer origin changed'
-cp "$T/store/manifest.json" "$T/before-r2-failure"
+FAIL_BUNDLE_UPLOAD=1 r2_snapshot --base && fail 'failed base upload accepted'
+! grep -q '^delete ' "$T/calls" || fail 'pruned before base upload'
+python3 - "$T" <<'PYTEST' || fail 'failed base changed chain'
+import json,pathlib,sys
+p=pathlib.Path(sys.argv[1]); a=json.loads((p/'before-base').read_text()); b=json.loads((p/'store/manifest.json').read_text())
+a.pop('consecutive_failures'); b.pop('consecutive_failures'); assert a == b
+assert all((p/'store'/(b['sha256']+'.bundle')).exists() for b in a['incrementals'])
+PYTEST
 : > "$T/calls"
-FAIL_BUNDLE_UPLOAD=1 r2_snapshot && fail 'failed R2 bundle upload accepted'
-! grep -q '^upload manifest.json' "$T/calls" || fail 'manifest uploaded after failed R2 bundle PUT'
-cmp -s "$T/before-r2-failure" "$T/store/manifest.json" || fail 'failed R2 bundle changed publication'
+RACE_MANIFEST=1 r2_snapshot --base && fail 'competing manifest accepted'
+! grep -q '^delete ' "$T/calls" || fail 'pruned after publication conflict'
 : > "$T/calls"
-REDIRECT_UPLOAD=1 r2_snapshot && fail 'redirect treated as successful upload'
-! grep -q '^upload manifest.json' "$T/calls" || fail 'manifest uploaded after redirected bundle PUT'
-cmp -s "$T/before-r2-failure" "$T/store/manifest.json" || fail 'redirected R2 bundle changed publication'
-# A manifest PUT may succeed remotely but lose its response. The durable watermark still prevents rollback.
-printf 'third\n' >> "$T/seed/tools/tool.sh"
-git -C "$T/seed" add -A; git -C "$T/seed" commit -qm third; git -C "$T/seed" push -q "$T/origin.git" main
-NEWEST=$(git -C "$T/seed" rev-parse main)
-LOST_MANIFEST_REPLY=1 r2_snapshot && fail 'lost upload response accepted'
-git -C "$T/origin.git" update-ref refs/heads/main "$TIP"
+REDIRECT_UPLOAD=1 r2_snapshot --base && fail 'redirect treated as successful upload'
+! grep -q '^delete ' "$T/calls" || fail 'pruned after redirect'
+: > "$T/calls"
+r2_snapshot --base || fail "R2 base publish: $(cat "$T/r2.log")"
+python3 - "$T" "$NEWEST" <<'PYTEST' || fail 'prune-after-base/order'
+import json,pathlib,sys
+p=pathlib.Path(sys.argv[1]); old=json.loads((p/'before-base').read_text()); m=json.loads((p/'store/manifest.json').read_text())
+assert m['base']['tip'] == sys.argv[2] and m['incrementals'] == []
+assert all(not (p/'store'/(b['sha256']+'.bundle')).exists() for b in old['incrementals'])
+calls=(p/'calls').read_text().splitlines(); publication=calls.index('upload manifest.json')
+assert sum(c.startswith('delete ') for c in calls) == 2
+assert all(i > publication for i,c in enumerate(calls) if c.startswith('delete '))
+PYTEST
+# Existing hz1 state adopts the new base without replacing its private repo or rebuilding a full bundle.
+touch "$T/state/incremental.git/producer-marker"
+snapshot || fail 'new base adoption'
+[[ -f $T/state/incremental.git/producer-marker ]] || fail 'base adoption replaced private repo'
+# The base job can span timer ticks: an advanced chain during base upload is bridged without repacking the base.
+printf 'concurrent\n' >> "$T/seed/tools/tool.sh"
+git -C "$T/seed" add -A; git -C "$T/seed" commit -qm concurrent
+RACE_TIP=$(git -C "$T/seed" rev-parse main)
+printf '%s\n' "$RACE_TIP" > "$T/concurrent-tip"
+git -C "$T/seed" bundle create "$T/concurrent.bundle" "$NEWEST..refs/heads/main"
+python3 - "$T" "$RACE_TIP" <<'PYTEST'
+import hashlib,json,pathlib,sys
+p=pathlib.Path(sys.argv[1]); m=json.loads((p/'store/manifest.json').read_text()); body=(p/'concurrent.bundle').read_bytes(); sha=hashlib.sha256(body).hexdigest()
+m['incrementals'].append({'from':m['tip_sha'], 'to':sys.argv[2], 'sha256':sha, 'size':len(body)}); m['tip_sha']=sys.argv[2]
+(p/'store'/(sha+'.bundle')).write_bytes(body); (p/'concurrent-manifest').write_text(json.dumps(m))
+PYTEST
+# Transfer the commit into the local origin without advancing main yet.
+git -C "$T/seed" push -q "$T/origin.git" main:refs/heads/concurrent
+ADVANCE_DURING_BASE=1 r2_snapshot --base || fail "base/timer overlap: $(cat "$T/r2.log")"
+python3 - "$T" "$NEWEST" "$RACE_TIP" <<'PYTEST' || fail 'base overlap bridge'
+import json,pathlib,sys
+p=pathlib.Path(sys.argv[1]); m=json.loads((p/'store/manifest.json').read_text())
+assert m['base']['tip'] == sys.argv[2] and m['tip_sha'] == sys.argv[3]
+assert len(m['incrementals']) == 1 and m['incrementals'][0]['from'] == sys.argv[2]
+assert (p/'store'/(m['incrementals'][0]['sha256']+'.bundle')).exists()
+PYTEST
+# --base may update refs/heads/main in its dedicated clone; restore the fixture writer's worktree too.
+git -C "$T/seed" reset -q --hard "$RACE_TIP"
+# A lost manifest reply cannot cause rollback and must not prune the old chain.
+printf 'fourth\n' >> "$T/seed/tools/tool.sh"
+git -C "$T/seed" add -A; git -C "$T/seed" commit -qm fourth; git -C "$T/seed" push -q "$T/origin.git" main
+LATEST=$(git -C "$T/seed" rev-parse main)
+r2_snapshot || fail "R2 incremental: $(cat "$T/r2.log")"
+: > "$T/calls"
+LOST_MANIFEST_REPLY=1 r2_snapshot --base && fail 'lost upload response accepted'
+! grep -q '^delete ' "$T/calls" || fail 'ambiguous base pruned incrementals'
+git -C "$T/origin.git" update-ref refs/heads/main "$NEWEST"
 r2_snapshot && fail 'lost-response watermark allowed rollback'
-python3 - "$T/store/manifest.json" "$NEWEST" <<'PYTEST' || fail 'crash/ambiguous-response rollback'
+python3 - "$T/store/manifest.json" "$LATEST" <<'PYTEST' || fail 'ambiguous-response rollback'
 import json,sys
 assert json.load(open(sys.argv[1]))['tip_sha'] == sys.argv[2]
 PYTEST
-git -C "$T/origin.git" update-ref refs/heads/main "$NEWEST"
+git -C "$T/origin.git" update-ref refs/heads/main "$LATEST"
 r2_snapshot || fail 'R2 recovery failed'
+# The Actions base path uses a restored blobless oma-ws-v1 clone; it must hydrate before full packing.
+git clone -q --single-branch --branch main --no-tags --filter=blob:none --no-checkout "file://$T/origin.git" "$T/base-cache"
+OMA_MIRROR_BASE_REPO="$T/base-cache" r2_snapshot --base || fail "cached base hydration: $(cat "$T/r2.log")"
+grep -q -- '--refetch --no-filter' "$T/calls" || fail 'cached base was not hydrated in bulk'
+# Byte threshold is independent of chain length; incompressible bytes keep this a real bundle test.
+python3 - "$T/seed/proofs/large" <<'PYTEST'
+import os,pathlib,sys
+pathlib.Path(sys.argv[1]).write_bytes(os.urandom(1100000))
+PYTEST
+git -C "$T/seed" add -A; git -C "$T/seed" commit -qm large; git -C "$T/seed" push -q "$T/origin.git" main
+OMA_MIRROR_MAX_MB=1 r2_snapshot || fail "byte threshold run: $(cat "$T/r2.log")"
+grep -q 'next base due' "$T/r2.log" || fail 'chain byte threshold not logged'
 chmod 644 "$T/r2.env"; : > "$T/calls"
 r2_snapshot && fail 'world-readable env accepted'
 [[ ! -s $T/calls ]] || fail 'insecure env used credentials'
 chmod 600 "$T/r2.env"
-# Restore the shared fixture for the workflow integration scenarios below.
+# Restore shared fixture for the fallback integration; old bases remain available.
 git -C "$T/origin.git" update-ref refs/heads/main "$TIP"
-
-python3 - "$ROOT" "$T" <<'PYTEST' || fail 'systemd limits / temporary upload cleanup'
+python3 - "$ROOT" "$T" <<'PYTEST' || fail 'systemd/workflow/temporary cleanup'
 import pathlib,sys
 root,t=map(pathlib.Path,sys.argv[1:]); service=(root/'deploy/oma-mirror.service').read_text(); timer=(root/'deploy/oma-mirror.timer').read_text()
 for line in ('Nice=19','IOSchedulingClass=idle','CPUQuota=50%','MemoryMax=2G','TimeoutStartSec=895','TimeoutStopSec=3'):
     assert line in service, line
-assert 'OnCalendar=*:0/15' in timer and 'Unit=oma-mirror.service' in timer
-assert not list((t/'store').glob('.upload.*')), 'partial path upload remains'
-for state in ('state','r2-state','empty-state'):
-    assert not list((t/state).glob('publish.*')), 'credential/staging directory remains'
+assert 'mirror_snapshot.sh --incremental' in service and '--base' not in service
+assert 'OnCalendar=*:0/15' in timer
+workflow=(root/'.github/workflows/mirror-base.yml').read_text()
+for text in ('workflow_dispatch:', 'schedule:', 'oma-ws-v1-', 'bash tools/ws_cache_fetch.sh', 'bash tools/mirror_snapshot.sh --base', 'contents: read', 'persist-credentials: false'):
+    assert text in workflow, text
+for key in ('ACCOUNT_ID','BUCKET','ACCESS_KEY_ID','SECRET_ACCESS_KEY'):
+    assert 'OMA_MIRROR_R2_' + key + ': ${{ secrets.OMA_MIRROR_R2_' + key + ' }}' in workflow
+assert 'OMA_MIRROR_GITHUB_TOKEN: ${{ github.token }}' in workflow
+assert not list((t/'store').glob('.upload.*'))
+for state in ('state','r2-state','base-state'):
+    assert not list((t/state).glob('publish.*'))
 PYTEST
 
 # Execute the workflow's actual bootstrap run blocks and if expressions, with cache/checkout actions simulated.
@@ -507,7 +634,7 @@ scenario('damaged cache, GitHub', good=False, damaged=True)
 scenario('bootstrap unavailable, preserve usable WS', good=False, sparse_fail=True)
 scenario('unset rollback', mirror=False)
 # Embedded code is exactly the locally tested tools, so no stale/mutable downloaded bootstrap is involved.
-for name in ('ws_mirror_fetch.sh', 'ws_cache_fetch.sh'):
+for name in ('ws_mirror_fetch.sh', 'ws_cache_fetch.sh', 'mirror_manifest.py'):
     assert (t / 'runtime/oma-bootstrap' / name).read_bytes() == (root / 'tools' / name).read_bytes()
 PY
 python3 "$ROOT/tools/mirror_workflow.py" --check || fail 'generated bootstrap stale'

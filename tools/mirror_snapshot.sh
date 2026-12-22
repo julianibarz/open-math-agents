@@ -1,30 +1,32 @@
 #!/usr/bin/env bash
-# One hz1 producer, scheduled by deploy/oma-mirror.timer. Secrets never enter argv.
+# --base runs by hand/Actions with OMA_MIRROR_BASE_REPO (a job-local clone).
+# The hz1 timer runs --incremental only; its private bare repo is seeded from the published base.
 set +xv
 set -euo pipefail
 umask 077
-# Bound direct invocations too, including bundle creation and uploads; allow cleanup before 15 min.
-if [[ ${1:-} != --within-slot ]]; then
-  exec timeout -k 5 890 bash "$0" --within-slot
+mode=${1:---incremental}
+[[ $mode == --base || $mode == --incremental ]] || { echo 'usage: mirror_snapshot.sh [--base|--incremental]' >&2; exit 2; }
+slot=880; [[ $mode != --base ]] || slot=10780
+if [[ ${2:-} != --within-slot ]]; then
+  exec timeout -k 5 "$(( slot + 10 ))" bash "$0" "$mode" --within-slot
 fi
 start=$SECONDS
-slot=880
+here=$(cd "$(dirname "$0")" && pwd)
 config=${OMA_MIRROR_ENV_FILE:-/etc/oma-mirror/r2.env}
 if [[ -e $config ]]; then
   owner=0
-  # A different owner is allowed only for an explicit offline/development config path.
   [[ $config == /etc/oma-mirror/r2.env ]] || owner=$EUID
   [[ $(stat -c '%u:%a' "$config") == "$owner:600" || $(stat -c '%u:%a' "$config") == "$owner:400" ]] || {
     echo 'mirror env file must be owner-only (400/600), root-owned at /etc/oma-mirror/r2.env' >&2; exit 1;
   }
   source "$config"
-elif [[ ${OMA_MIRROR_STORE:-r2} == r2 ]]; then
-  echo 'mirror R2 env file is missing' >&2; exit 1
 fi
 : "${OMA_MIRROR_STATE:=/var/lib/oma-mirror}" "${OMA_MIRROR_STORE:=r2}"
-case "$OMA_MIRROR_STORE" in r2|path) ;; *) echo 'invalid OMA_MIRROR_STORE (r2|path)' >&2; exit 1;; esac
-: "${OMA_MIRROR_WARN_AFTER:=3}"
-[[ $OMA_MIRROR_WARN_AFTER =~ ^[1-9][0-9]{0,5}$ ]] || exit 1
+: "${OMA_MIRROR_WARN_AFTER:=3}" "${OMA_MIRROR_MAX_INCREMENTALS:=48}" "${OMA_MIRROR_MAX_MB:=512}"
+case "$OMA_MIRROR_STORE" in r2|path) ;; *) exit 1;; esac
+for n in "$OMA_MIRROR_WARN_AFTER" "$OMA_MIRROR_MAX_INCREMENTALS" "$OMA_MIRROR_MAX_MB"; do
+  [[ $n =~ ^[1-9][0-9]{0,5}$ ]] || exit 1
+done
 mkdir -p "$OMA_MIRROR_STATE"
 exec 9> "$OMA_MIRROR_STATE/lock"
 flock -n 9 || { echo 'mirror producer already running; skipped'; exit 0; }
@@ -33,8 +35,7 @@ path_tmp=
 trap 'rm -rf "$work"; [[ -z $path_tmp ]] || rm -f "$path_tmp"' EXIT
 trap 'exit 124' TERM INT HUP
 remaining() { echo "$(( slot - (SECONDS - start) ))"; }
-
-# Ignore ambient Git credentials/tracing. A token is optional; the normal fetch is anonymous.
+# Never inherit credentials or tracing; the read-only Contents token enters Git only through this 600 file.
 for name in ${!GIT_TRACE@}; do unset "$name"; done
 unset GIT_CURL_VERBOSE GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_ASKPASS SSH_ASKPASS
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$work/gitconfig" GIT_TERMINAL_PROMPT=0
@@ -44,9 +45,11 @@ if [[ -n ${OMA_MIRROR_GITHUB_TOKEN:-} ]]; then
   auth=$(printf 'x-access-token:%s' "$OMA_MIRROR_GITHUB_TOKEN" | base64 | tr -d '\n')
   printf '[http "https://github.com/lefttosolve2/open-math-agents"]\n\textraHeader = Authorization: Basic %s\n' "$auth" >> "$GIT_CONFIG_GLOBAL"
   unset auth
+elif [[ ${OMA_MIRROR_ANON:-0} != 1 ]]; then
+  echo 'OMA_MIRROR_GITHUB_TOKEN (read-only Contents) is required; anonymous requires OMA_MIRROR_ANON=1' >&2
+  exit 1
 fi
 unset OMA_MIRROR_GITHUB_TOKEN
-
 if [[ $OMA_MIRROR_STORE == r2 ]]; then
   : "${OMA_MIRROR_R2_ACCOUNT_ID:?}" "${OMA_MIRROR_R2_BUCKET:?}" \
     "${OMA_MIRROR_R2_ACCESS_KEY_ID:?}" "${OMA_MIRROR_R2_SECRET_ACCESS_KEY:?}"
@@ -62,133 +65,248 @@ else
   : "${OMA_MIRROR_PATH:?directory served over HTTPS}"
   mkdir -p "$OMA_MIRROR_PATH"
 fi
-
-put() {
-  local src=$1 key=$2 digest=$3 budget cache content status
-  budget=$(remaining)
-  (( budget > 5 )) || return 1
+# Authenticated GETs also supply the manifest ETag for a conditional, cross-host publication.
+get() {
+  local key=$1 dest=$2 limit=$3 status budget
+  budget=$(remaining); (( budget > 5 )) || return 1
   if [[ $OMA_MIRROR_STORE == path ]]; then
+    [[ -f $OMA_MIRROR_PATH/$key ]] || return 44
+    cp "$OMA_MIRROR_PATH/$key" "$dest" || return 1
+    [[ $(wc -c < "$dest") -le $limit ]] || return 1
+  else
+    status=$(curl -q --config "$work/curlconfig" --aws-sigv4 'aws:amz:auto:s3' \
+      --silent --show-error --proto '=https' --connect-timeout 20 --max-time "$budget" \
+      --max-filesize "$limit" --dump-header "$work/headers" --output "$dest" --write-out '%{http_code}' "$endpoint/$key") || return 1
+    [[ $status != 404 ]] || return 44
+    [[ $status == 200 ]] || return 1
+  fi
+}
+put() {
+  local src=$1 key=$2 digest=$3 budget cache content status current
+  local conditional=()
+  budget=$(remaining); (( budget > 5 )) || return 1
+  if [[ $OMA_MIRROR_STORE == path ]]; then
+    # Shared store lock + compare-and-swap for independent local producers.
+    exec 8> "$OMA_MIRROR_PATH/.manifest.lock"
+    flock 8 || return 1
+    if [[ $key == manifest.json ]]; then
+      current=missing
+      [[ ! -f $OMA_MIRROR_PATH/$key ]] || current=$(sha256sum "$OMA_MIRROR_PATH/$key" | cut -d ' ' -f1)
+      if [[ $current != "$expected" ]]; then flock -u 8; echo 'mirror manifest changed; retry next run' >&2; return 1; fi
+    fi
     path_tmp=$(mktemp "$OMA_MIRROR_PATH/.upload.XXXXXX") || return 1
     if ! cp "$src" "$path_tmp" || ! chmod 644 "$path_tmp" || ! mv -f "$path_tmp" "$OMA_MIRROR_PATH/$key"; then
-      rm -f "$path_tmp"
-      path_tmp=
-      return 1
+      rm -f "$path_tmp"; path_tmp=; flock -u 8; return 1
     fi
-    path_tmp=
+    path_tmp=; flock -u 8
   else
     cache='public, max-age=31536000, immutable'; content=application/octet-stream
-    if [[ $key == manifest.json ]]; then cache='no-cache, max-age=0'; content=application/json; fi
-    # -q disables ~/.curlrc. Do not redirect signed requests or expose credentials via --user.
-    status=$(timeout -k 2 "$budget" curl -q --config "$work/curlconfig" --aws-sigv4 'aws:amz:auto:s3' \
+    if [[ $key == manifest.json ]]; then
+      cache='no-cache, max-age=0'; content=application/json
+      if [[ $expected == missing ]]; then conditional=(--header 'If-None-Match: *')
+      else conditional=(--header "If-Match: $expected"); fi
+    fi
+    status=$(curl -q --config "$work/curlconfig" --aws-sigv4 'aws:amz:auto:s3' \
       --fail --silent --show-error --proto '=https' --connect-timeout 20 --max-time "$budget" \
       --retry 2 --retry-delay 5 --retry-max-time "$budget" --output /dev/null --write-out '%{http_code}' \
       --header "x-amz-content-sha256: $digest" --header "Content-Type: $content" \
-      --header "Cache-Control: $cache" --upload-file "$src" "$endpoint/$key") || return 1
-    [[ $status =~ ^2[0-9][0-9]$ ]] || { echo 'oma-mirror: R2 PUT did not return success' >&2; return 1; }
+      --header "Cache-Control: $cache" "${conditional[@]}" --upload-file "$src" "$endpoint/$key") || return 1
+    [[ $status =~ ^2[0-9][0-9]$ ]] || return 1
   fi
 }
-load_good() {
-  [[ -f $OMA_MIRROR_STATE/last-good ]] || return 1
-  read -r tip sha size created fetched extra < "$OMA_MIRROR_STATE/last-good" || return 1
-  [[ $tip =~ ^[0-9a-f]{40}$ && $sha =~ ^[0-9a-f]{64}$ && $size =~ ^[1-9][0-9]*$ && -z $extra &&
-     $created =~ ^[0-9TZ:-]{20}$ && $fetched =~ ^[0-9TZ:-]{20}$ && -f $OMA_MIRROR_STATE/$sha.bundle ]]
-}
-publish_good() {
-  local count=$1 digest
-  load_good || return 1
-  # Recheck cached bytes as well: a damaged/interrupted local file must never reach the store.
-  [[ $(wc -c < "$OMA_MIRROR_STATE/$sha.bundle") -eq $size &&
-     $(sha256sum "$OMA_MIRROR_STATE/$sha.bundle" | cut -d ' ' -f1) == "$sha" ]] || return 1
-  printf '{"tip_sha":"%s","created_at":"%s","fetched_at":"%s","consecutive_failures":%s,"sha256":"%s","size":%s}\n' \
-    "$tip" "$created" "$fetched" "$count" "$sha" "$size" > "$work/manifest.json" || return 1
-  put "$OMA_MIRROR_STATE/$sha.bundle" "$sha.bundle" "$sha" || return 1
-  digest=$(sha256sum "$work/manifest.json" | cut -d ' ' -f1) || return 1
-  # A failed or partial bundle PUT cannot expose a manifest pointing to it.
-  put "$work/manifest.json" manifest.json "$digest"
+remove_incremental() {
+  local sha=$1 budget status
+  if [[ $OMA_MIRROR_STORE == path ]]; then rm -f "$OMA_MIRROR_PATH/$sha.bundle"
+  else
+    budget=$(remaining); (( budget > 5 )) || return 1
+    status=$(curl -q --config "$work/curlconfig" --aws-sigv4 'aws:amz:auto:s3' \
+      --fail --silent --show-error --proto '=https' --connect-timeout 20 --max-time "$budget" \
+      --request DELETE --output /dev/null --write-out '%{http_code}' "$endpoint/$sha.bundle") || return 1
+    [[ $status =~ ^2[0-9][0-9]$ ]] || return 1
+  fi
 }
 failures=0
-if [[ -f $OMA_MIRROR_STATE/failures ]]; then read -r failures < "$OMA_MIRROR_STATE/failures"; fi
-[[ $failures =~ ^[0-9]{1,9}$ ]] || { echo 'invalid mirror failure state' >&2; exit 1; }
+[[ ! -f $OMA_MIRROR_STATE/failures ]] || read -r failures < "$OMA_MIRROR_STATE/failures"
+[[ $failures =~ ^[0-9]{1,9}$ ]] || exit 1
 failures=$(( 10#$failures + 1 ))
-# Write ahead: even a killed run is counted. Reset only after a successful fresh publication.
-printf '%s\n' "$failures" > "$work/failures"
-mv -f "$work/failures" "$OMA_MIRROR_STATE/failures"
+printf '%s\n' "$failures" > "$work/failures"; mv -f "$work/failures" "$OMA_MIRROR_STATE/failures"
+loaded=0; publishing=0
 finish() {
   local rc=$?
   trap - EXIT
   set +e
   if (( rc != 0 )); then
     echo "oma-source=producer result=failed consecutive_failures=$failures; retaining last good snapshot" >&2
-    if (( failures >= OMA_MIRROR_WARN_AFTER )); then
-      echo "ALERT: oma-mirror has failed $failures consecutive runs on hz1" >&2
-    fi
-    # Preserve both timestamps on failure: repeated publication cannot defeat the 6h stale check.
-    if load_good; then
-      publish_good "$failures" || echo 'oma-mirror: last-good publication failed; existing remote objects retained' >&2
+    if (( failures >= OMA_MIRROR_WARN_AFTER )); then echo "ALERT: oma-mirror has failed $failures consecutive runs" >&2; fi
+    # Never roll back an ambiguous PUT or a competing publisher. Failure-only updates preserve timestamps.
+    if (( loaded && ! publishing )); then
+      python3 -I - "$work/old.json" "$failures" > "$work/failed.json" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1])); m['consecutive_failures'] = int(sys.argv[2]); print(json.dumps(m))
+PY
+      put "$work/failed.json" manifest.json "$(sha256sum "$work/failed.json" | cut -d ' ' -f1)" || true
     fi
   fi
-  rm -rf "$work"
-  [[ -z $path_tmp ]] || rm -f "$path_tmp"
+  rm -rf "$work"; [[ -z $path_tmp ]] || rm -f "$path_tmp"
   exit "$rc"
 }
 trap finish EXIT
-repo="$OMA_MIRROR_STATE/main.git"
+load_manifest() {
+  loaded=0; expected=missing; local rc=0
+  get manifest.json "$work/old.json" 16777216 || rc=$?
+  if (( rc == 0 )); then
+    if [[ $OMA_MIRROR_STORE == path ]]; then expected=$(sha256sum "$work/old.json" | cut -d ' ' -f1)
+    else
+      expected=$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$work/headers" | tail -1)
+      [[ $expected =~ ^\"[a-zA-Z0-9-]+\"$ ]] || { echo 'missing/invalid manifest ETag' >&2; exit 1; }
+    fi
+    python3 -I "$here/mirror_manifest.py" "$work/old.json" > "$work/chain"
+    loaded=1
+  elif (( rc != 44 )); then exit 1
+  elif [[ $mode != --base ]]; then echo 'publish a base with --base before starting the incremental timer' >&2; exit 1
+  fi
+}
+load_manifest
 url=https://github.com/lefttosolve2/open-math-agents
-if [[ ! -d $repo ]]; then git init -q --bare --initial-branch=main "$repo"; fi
-[[ $(git -C "$repo" rev-parse --is-bare-repository) == true && ! -f $repo/shallow ]]
-[[ -z $(git -C "$repo" config --get-regexp 'remote\..*\.(promisor|partialclonefilter)' || true) ]]
+if [[ $mode == --base ]]; then
+  : "${OMA_MIRROR_BASE_REPO:?--base requires a job-local clone, never hz1 oma.git}"
+  repo=$OMA_MIRROR_BASE_REPO
+  [[ $(git -C "$repo" rev-parse --is-shallow-repository) == false ]]
+else
+  repo="$OMA_MIRROR_STATE/incremental.git"
+  if [[ ! -d $repo ]]; then
+    git init -q --bare --initial-branch=main "$work/seed.git"
+    while read -r from to sha size; do
+      get "$sha.bundle" "$work/seed.bundle" "$size"
+      [[ $(wc -c < "$work/seed.bundle") -eq $size && $(sha256sum "$work/seed.bundle" | cut -d ' ' -f1) == "$sha" ]]
+      GIT_NO_LAZY_FETCH=1 git -C "$work/seed.git" -c pack.threads=1 -c fetch.fsckObjects=true fetch -q --no-tags "$work/seed.bundle" refs/heads/main:refs/heads/main
+      [[ $(git -C "$work/seed.git" rev-parse main) == "$to" ]]
+    done < "$work/chain"
+    rm -f "$work/seed.bundle"
+    mv "$work/seed.git" "$repo"
+  fi
+  [[ $(git -C "$repo" rev-parse --is-bare-repository) == true && ! -f $repo/shallow ]]
+  [[ ! -f $repo/objects/info/alternates && -z $(git -C "$repo" config --get-regexp 'remote\..*\.(promisor|partialclonefilter)' || true) ]]
+fi
 if git -C "$repo" remote get-url origin >/dev/null 2>&1; then git -C "$repo" remote set-url origin "$url"
 else git -C "$repo" remote add origin "$url"; fi
-git -C "$repo" config remote.origin.fetch '+refs/heads/main:refs/heads/main'
+# A cached WS is blobless. Only the base job may hydrate it, in one unfiltered refetch (no per-blob requests).
 git -C "$repo" config remote.origin.tagOpt --no-tags
-# Spend at most 10 min fetching/backing off; reserve the rest for local packaging and publication.
-fetch_start=$SECONDS; waited=0; delay=30; ok=0; attempt=0
-while :; do
-  elapsed=$(( SECONDS - fetch_start ))
-  (( elapsed >= waited )) || elapsed=$waited
-  budget=$(( 600 - elapsed ))
-  (( budget > 5 )) || break
-  attempt=$(( attempt + 1 ))
-  if timeout -k 2 "$budget" git -C "$repo" -c protocol.version=2 -c gc.auto=0 -c maintenance.auto=false \
-      fetch -q --no-tags origin '+refs/heads/main:refs/heads/main'; then
-    ok=1; break
-  fi
-  pause=$(( delay + RANDOM % (delay / 4 + 1) ))
-  (( pause <= 600 )) || pause=600
-  elapsed=$(( SECONDS - fetch_start ))
-  (( elapsed >= waited )) || elapsed=$waited
-  (( elapsed + pause + 5 < 600 )) || break
-  echo "oma-mirror: GitHub fetch attempt=$attempt failed; retry in ${pause}s" >&2
-  sleep "$pause"
-  waited=$(( elapsed + pause ))
-  delay=$(( delay * 2 )); (( delay <= 600 )) || delay=600
-done
-(( ok )) || exit 1
-fetched_now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-new_tip=$(git -C "$repo" rev-parse refs/heads/main)
-if [[ -f $OMA_MIRROR_STATE/last-good ]]; then
-  load_good || { echo 'invalid last-good mirror state' >&2; exit 1; }
-  git -C "$repo" merge-base --is-ancestor "$tip" "$new_tip" || {
-    echo 'oma-mirror: refusing an older or divergent GitHub tip' >&2; exit 1;
-  }
+if [[ $mode == --incremental ]]; then git -C "$repo" config remote.origin.fetch '+refs/heads/main:refs/heads/main'; fi
+fetch_flags=(); ref=refs/heads/main
+if [[ $mode == --base ]]; then
+  ref=refs/remotes/origin/main
+  if [[ $(git -C "$repo" config --get remote.origin.promisor || true) == true ]]; then fetch_flags=(--refetch --no-filter); fi
 fi
-# bundle create must finish successfully; verify in an empty repo to reject prerequisites.
-GIT_NO_LAZY_FETCH=1 git -C "$repo" bundle create "$work/main.bundle" refs/heads/main
-git init -q --bare "$work/verify.git"
-GIT_NO_LAZY_FETCH=1 git -C "$work/verify.git" bundle verify "$work/main.bundle"
-# Verify the pack and reachable objects too: bundle verify alone checks only the header/prerequisites.
-GIT_NO_LAZY_FETCH=1 git -C "$work/verify.git" bundle unbundle "$work/main.bundle" > "$work/heads"
-[[ $(cat "$work/heads") == "$new_tip refs/heads/main" ]]
-git -C "$work/verify.git" update-ref refs/heads/main "$new_tip"
-GIT_NO_LAZY_FETCH=1 git -C "$work/verify.git" fsck --full --no-dangling
-sha=$(sha256sum "$work/main.bundle" | cut -d ' ' -f1)
-size=$(wc -c < "$work/main.bundle" | tr -d '[:space:]')
-created=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-mv -f "$work/main.bundle" "$OMA_MIRROR_STATE/$sha.bundle"
-printf '%s %s %s %s %s\n' "$new_tip" "$sha" "$size" "$created" "$fetched_now" > "$work/last-good"
-# Advance the local watermark BEFORE remote publication. A crash after a successful PUT cannot roll it back.
-mv -f "$work/last-good" "$OMA_MIRROR_STATE/last-good"
-publish_good 0
-printf '0\n' > "$work/failures"
-mv -f "$work/failures" "$OMA_MIRROR_STATE/failures"
-echo "oma-source=producer result=ok store=$OMA_MIRROR_STORE tip=$tip bytes=$size consecutive_failures=0 seconds=$(( SECONDS - start ))"
+fetch_cap=600; [[ $mode != --base ]] || fetch_cap=3600
+fetch_main() {
+  fetch_start=$SECONDS; waited=0; delay=30; ok=0; attempt=0
+  while :; do
+    elapsed=$(( SECONDS - fetch_start )); (( elapsed >= waited )) || elapsed=$waited
+    budget=$(( fetch_cap - elapsed )); (( budget > 5 )) || break
+    attempt=$(( attempt + 1 ))
+    if timeout -k 2 "$budget" git -C "$repo" -c protocol.version=2 -c gc.auto=0 -c maintenance.auto=false \
+        fetch -q --no-tags "${fetch_flags[@]}" origin "+refs/heads/main:$ref"; then ok=1; break; fi
+    pause=$(( delay + RANDOM % (delay / 4 + 1) )); (( pause <= 600 )) || pause=600
+    elapsed=$(( SECONDS - fetch_start )); (( elapsed >= waited )) || elapsed=$waited
+    (( elapsed + pause + 5 < fetch_cap )) || break
+    echo "oma-mirror: GitHub fetch attempt=$attempt failed; retry in ${pause}s" >&2
+    sleep "$pause"; waited=$(( elapsed + pause ))
+    delay=$(( delay * 2 )); (( delay <= 600 )) || delay=600
+  done
+  (( ok )) || exit 1
+  new_tip=$(git -C "$repo" rev-parse "$ref")
+  fetched_now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+}
+fetch_main
+old_tip=
+if (( loaded )); then
+  old_tip=$(tail -1 "$work/chain" | cut -d ' ' -f2)
+  GIT_NO_LAZY_FETCH=1 git -C "$repo" merge-base --is-ancestor "$old_tip" "$new_tip" || { echo 'oma-mirror: refusing an older or divergent GitHub tip' >&2; exit 1; }
+fi
+# Persist a watermark before a possibly ambiguous manifest PUT; never accept GitHub rollback on retry.
+if [[ -f $OMA_MIRROR_STATE/last-tip ]]; then
+  read -r accepted < "$OMA_MIRROR_STATE/last-tip"
+  [[ $accepted =~ ^[0-9a-f]{40}$ ]]
+  GIT_NO_LAZY_FETCH=1 git -C "$repo" merge-base --is-ancestor "$accepted" "$new_tip" || { echo 'oma-mirror: refusing an older or divergent GitHub tip' >&2; exit 1; }
+fi
+git -C "$repo" update-ref refs/heads/main "$new_tip"
+fetched_now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+make_bundle() {
+  GIT_NO_LAZY_FETCH=1 git -C "$repo" -c pack.threads=1 -c pack.windowMemory=64m bundle create "$work/new.bundle" "${revisions[@]}"
+  rm -rf "$work/verify.git"
+  git init -q --bare "$work/verify.git"
+  if [[ $bundle_kind == incremental ]]; then
+    # Reuse the private repo's objects only for local verification, avoiding another full copy/fsck every 15 min.
+    git -C "$repo" rev-parse --path-format=absolute --git-path objects > "$work/verify.git/objects/info/alternates"
+    git -C "$work/verify.git" update-ref refs/heads/main "$bundle_from"
+  fi
+  GIT_NO_LAZY_FETCH=1 git -C "$work/verify.git" bundle verify "$work/new.bundle"
+  # Always unpack: fetch can skip reading the pack when alternates already contain its tip.
+  GIT_NO_LAZY_FETCH=1 git -C "$work/verify.git" -c pack.threads=1 -c transfer.fsckObjects=true bundle unbundle "$work/new.bundle" > "$work/heads"
+  [[ $(cat "$work/heads") == "$new_tip refs/heads/main" ]]
+  git -C "$work/verify.git" update-ref refs/heads/main "$new_tip"
+  if [[ $bundle_kind == base ]]; then GIT_NO_LAZY_FETCH=1 git -C "$work/verify.git" fsck --full --no-dangling; fi
+  sha=$(sha256sum "$work/new.bundle" | cut -d ' ' -f1); size=$(wc -c < "$work/new.bundle" | tr -d '[:space:]')
+  put "$work/new.bundle" "$sha.bundle" "$sha"
+}
+sha=-; size=0
+if [[ $mode == --base || $old_tip != "$new_tip" ]]; then
+  revisions=(refs/heads/main)
+  [[ $mode == --base ]] || revisions=("$old_tip..refs/heads/main")
+  bundle_kind=${mode#--}; bundle_from=$old_tip
+  make_bundle
+fi
+# Full packing/uploading can span several timer ticks. Reload the published chain now,
+# and bridge from this base to fresh main if hz1 advanced during the build. Never rebuild the base.
+base_tip=$new_tip; base_sha=$sha; base_size=$size
+if [[ $mode == --base ]]; then
+  load_manifest
+  if (( loaded )); then
+    old_tip=$(tail -1 "$work/chain" | cut -d ' ' -f2)
+    if ! GIT_NO_LAZY_FETCH=1 git -C "$repo" merge-base --is-ancestor "$old_tip" "$new_tip" 2>/dev/null; then
+      fetch_flags=(--no-filter); fetch_cap=600
+      fetch_main
+      GIT_NO_LAZY_FETCH=1 git -C "$repo" merge-base --is-ancestor "$base_tip" "$new_tip"
+      GIT_NO_LAZY_FETCH=1 git -C "$repo" merge-base --is-ancestor "$old_tip" "$new_tip"
+      git -C "$repo" update-ref refs/heads/main "$new_tip"
+      revisions=("$base_tip..refs/heads/main"); bundle_kind=incremental; bundle_from=$base_tip
+      make_bundle
+    fi
+  fi
+fi
+python3 -I - "$work/old.json" "$mode" "$new_tip" "$sha" "$size" "$fetched_now" "$base_tip" "$base_sha" "$base_size" > "$work/manifest.json" <<'PY'
+import json, pathlib, sys
+old, mode, tip, sha, size, now, base_tip, base_sha, base_size = sys.argv[1:]
+if mode == '--base':
+    m = dict(version=2, base=dict(sha256=base_sha, tip=base_tip, size=int(base_size)), incrementals=[])
+    if tip != base_tip:
+        m['incrementals'].append({'from': base_tip, 'to': tip, 'sha256': sha, 'size': int(size)})
+else:
+    m = json.loads(pathlib.Path(old).read_text())
+    if sha != '-':
+        m['incrementals'].append({'from': m['tip_sha'], 'to': tip, 'sha256': sha, 'size': int(size)})
+m.update(tip_sha=tip, created_at=now, fetched_at=now, consecutive_failures=0)
+print(json.dumps(m))
+PY
+python3 -I "$here/mirror_manifest.py" "$work/manifest.json" > "$work/new-chain"
+printf '%s\n' "$new_tip" > "$work/last-tip"; mv -f "$work/last-tip" "$OMA_MIRROR_STATE/last-tip"
+publishing=1
+put "$work/manifest.json" manifest.json "$(sha256sum "$work/manifest.json" | cut -d ' ' -f1)"
+printf '0\n' > "$work/failures"; mv -f "$work/failures" "$OMA_MIRROR_STATE/failures"
+# Prune ONLY the superseded chain, ONLY after confirmed base publication. Never prune on an ambiguous PUT.
+if [[ $mode == --base && $loaded == 1 && $base_tip != "$(head -1 "$work/chain" | cut -d ' ' -f2)" ]]; then
+  while read -r from to old_sha old_size; do
+    [[ $from != - ]] || continue
+    # A bridge can share an existing content-addressed bundle; never delete a live object.
+    if grep -q " $old_sha " "$work/new-chain"; then continue; fi
+    remove_incremental "$old_sha" || echo "oma-mirror: deferred pruning $old_sha" >&2
+  done < "$work/chain"
+fi
+python3 -I - "$work/manifest.json" "$OMA_MIRROR_MAX_INCREMENTALS" "$OMA_MIRROR_MAX_MB" <<'PY'
+import json, sys
+chain = json.load(open(sys.argv[1]))['incrementals']
+if len(chain) > int(sys.argv[2]) or sum(b['size'] for b in chain) > int(sys.argv[3]) * 1024**2:
+    print('oma-mirror: next base due')
+PY
+echo "oma-source=producer result=ok mode=$mode store=$OMA_MIRROR_STORE tip=$new_tip bytes=$size consecutive_failures=0 seconds=$(( SECONDS - start ))"

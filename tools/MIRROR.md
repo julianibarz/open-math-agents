@@ -9,25 +9,50 @@ restore the previous checkout, cache and GitHub clone path. This changes only th
 GitHub remains the origin and landing destination. Existing non-fast-forward push
 refusals and landing checks are unchanged.
 
-`mirror_snapshot.sh` maintains a persistent, **full bare main-only repository**.
-Each run fetches only `refs/heads/main`, without tags, depth or object filters,
-and produces an independently usable full bundle. It unbundles into an empty
-repository and runs `git fsck --full` before accepting or uploading the snapshot.
-Subsequent fetches transfer only changes. Publication uploads the immutable bundle first and atomically
-replaces the manifest last. A failed or partial bundle upload never advances the
-manifest. The manifest is
-`{tip_sha, created_at, fetched_at, consecutive_failures, sha256, size}`, with UTC
-RFC3339 timestamps, a hex SHA-256 and byte count. `fetched_at` is the last successful,
-accepted GitHub fetch; `created_at` is the snapshot's creation/verification time.
-Failed runs re-publish the last verified complete bundle with an increased failure
-count and **unchanged timestamps**, so an outage cannot make an old snapshot fresh.
-Keep old bundles for at least 24 hours so in-flight readers of earlier manifests can finish. Automatic retention/deletion is not built.
+`mirror_snapshot.sh --base` builds a full main bundle rarely, outside the hz1
+timer. Supply `OMA_MIRROR_BASE_REPO` pointing to a dedicated local clone and a
+separate `OMA_MIRROR_STATE` directory. The manual/weekly `mirror-base.yml` job
+restores its own `oma-ws-v1-*` clone, runs `ws_cache_fetch.sh`, and creates a new
+job-local clone on a cache miss. It uses `GITHUB_TOKEN` with `contents: read`.
+A blobless cached clone is hydrated with one unfiltered refetch before packing;
+full bundle verification and fsck run in the base job, never in the hz1 timer.
+The workflow takes the four `OMA_MIRROR_R2_*` write credentials from Actions
+secrets through the environment. It does not save the hydrated clone back to the
+blobless WS cache.
+
+The hz1 timer runs `--incremental` (also the script's default). Its own bare
+`/var/lib/oma-mirror/incremental.git` is seeded from the published base and ordered
+chain, never from hz1's live `oma.git`. Each tick fetches main alone and builds
+`git bundle create … <last_published_tip>..refs/heads/main`. Unchanged main only
+refreshes the manifest; it does not pack or upload another bundle. New incremental
+packs are explicitly unpacked/verified using local alternates without another full
+history fsck. An absent base fails closed: publish a base before enabling the timer.
+
+The version-2 manifest contains `base: {sha256, tip, size}`, ordered
+`incrementals: [{from, to, sha256, size}]`, `tip_sha`, `created_at`, `fetched_at`,
+and `consecutive_failures`. Both timestamps describe the last successful refresh;
+base age can exceed six hours as long as the chain is refreshed. Every link must
+start at the preceding tip. Immutable bundles are uploaded first, then the manifest
+is conditionally replaced using its R2 ETag (a shared lock and compare-and-swap
+for the path store). Competing publishers cannot replace a newer publication. After the expensive base
+upload, the base job reloads the latest manifest and, when needed, adds a small
+bridge bundle to fresh main so timer ticks during the build are preserved.
+Failures preserve both timestamps and the published chain; the failure count is
+updated only if the manifest has not changed, and never after an ambiguous PUT.
+
+Log `next base due` once the chain exceeds `OMA_MIRROR_MAX_INCREMENTALS` (48) or
+`OMA_MIRROR_MAX_MB` (512 MiB). Thresholds do not trigger a full build on hz1.
+Only a successfully published newer base permits deleting the superseded chain;
+failed or ambiguous base publication retains it. Old bases are retained. A reader
+already downloading an old chain when pruning occurs may use the normal fallback.
+Failed deletions are logged and can be cleaned up later; no deletion is attempted
+by incremental ticks.
 
 The consumer runs **before `actions/checkout`**:
 
 1. Mirror: download/validate the manifest (both timestamps at most six hours old,
-   at most five minutes in the future), size and checksum; clone/verify the full
-   bundle locally.
+   at most five minutes in the future), sizes and checksums; clone the base and fetch every incremental bundle locally
+   in chain order, then verify the assembled repository.
    Require its main to equal `tip_sha`. Ask GitHub once with `ls-remote`, fetch main
    once with protocol v2, no tags and `--negotiation-tip=<tip_sha>`, then require
    main to equal that advertised tip and descend from the bundle tip. A tip moving
@@ -55,8 +80,8 @@ Actions reports its own restore duration. Initial fallback `actions/checkout`
 retains its own progress/timing logs. A mismatch or stale manifest never emits
 `ok=1`; stale cache outputs still prevent saving today's cache.
 
-The workflow embeds the two trusted bootstrap scripts because they must run before
-any checkout. After editing either, run `python3 tools/mirror_workflow.py`;
+The workflow embeds the trusted bootstrap scripts and manifest validator because they must run before
+any checkout. After editing any of them, run `python3 tools/mirror_workflow.py`;
 `--check` and the tests detect drift. Mirror-provided scripts are never executed
 before GitHub tip verification. HTTPS and the controlled publishing account are
 part of the trust boundary; the checksum alone is not an authenticity signature.
@@ -68,7 +93,8 @@ Install `deploy/oma-mirror.service` and `deploy/oma-mirror.timer` in
 at `/opt/open-math-agents`. Then run `systemctl daemon-reload` and
 `systemctl enable --now oma-mirror.timer`. Units are shipped but not installed or
 enabled by this change. Remove/disable any previous `mirror_snapshot.timer`
-before enabling this one; do not schedule another producer for this bucket.
+before enabling this one. The separate base workflow may publish concurrently;
+conditional manifest updates reject stale publications for retry on the next run.
 
 The service uses `Nice=19`, `IOSchedulingClass=idle`, `CPUQuota=50%`, and
 `MemoryMax=2G` to give hz1's live checks priority. Its own persistent state is
@@ -87,8 +113,8 @@ OMA_MIRROR_R2_ACCOUNT_ID='<32-character-account-id>'
 OMA_MIRROR_R2_BUCKET=oma-mirror
 OMA_MIRROR_R2_ACCESS_KEY_ID='<bucket-scoped-write-key-id>'
 OMA_MIRROR_R2_SECRET_ACCESS_KEY='<bucket-scoped-write-secret>'
-# Optional fine-grained GitHub token: read-only Contents for this repository only.
-# OMA_MIRROR_GITHUB_TOKEN='<token>'
+# Required fine-grained GitHub token: read-only Contents for this repository only.
+OMA_MIRROR_GITHUB_TOKEN='<token>'
 # Alert after this many consecutive failed runs; default 3.
 OMA_MIRROR_WARN_AFTER=3
 ```
@@ -98,12 +124,13 @@ is not root-owned or has permissions other than 400/600. Uploads go through the
 S3 API at `https://<account>.r2.cloudflarestorage.com/<bucket>/...` using curl
 [`--aws-sigv4 "aws:amz:auto:s3"`](https://curl.se/docs/manpage.html#--aws-sigv4); credentials
 are in a mode-600 temporary curl config, removed on exit. No Node uploader, SDK, HF adapter, or dependency is added.
-Producer prerequisites are Bash, Git, curl with SigV4 support, GNU coreutils
+Producer prerequisites are Bash, Git, Python 3, curl with SigV4 support, GNU coreutils
 (`timeout`, `sha256sum`, `stat`, `base64`), and `flock`. Consumers also use Python 3.
 
 The producer fetches only `refs/heads/main` from
-`https://github.com/lefttosolve2/open-math-agents`, anonymously by default. It
-ignores ambient Git credentials and tracing. With the optional token, it writes
+`https://github.com/lefttosolve2/open-math-agents`. It requires the token above;
+anonymous use requires the explicit `OMA_MIRROR_ANON=1` override. It ignores
+ambient Git credentials and tracing and writes
 an `http.extraHeader` to a mode-600 temporary Git config selected through
 `GIT_CONFIG_GLOBAL`, then removes that file on exit. Neither the raw token nor
 its encoded authorization header appears in process arguments.
@@ -113,22 +140,17 @@ Failed fetches, including HTTP 429s, use jittered exponential backoff starting a
 Retries stop within a ten-minute fetch budget, reserving the remainder of the
 15-minute slot for bundling and publication. A fetch gets only the remaining
 fetch budget; the whole script has an 890-second timeout (plus at most 5 seconds to
-stop), including manual runs. A retry that cannot fit is left to the next timer
+stop), including manual incremental runs. Base runs have a separate three-hour bound. A retry that cannot fit is left to the next timer
 run. systemd supplies an additional runtime bound.
 
-`last-good`, the content-addressed bundle, and `failures` in the state directory
-survive restarts. A candidate must descend from or equal the last accepted tip;
-older or divergent GitHub responses are rejected. This watermark is written
-**before** uploading the manifest, so a crash or lost PUT response cannot cause
-rollback on the next run. A newer verified fetch may therefore be retained even
-if its upload failed. Failed refreshes re-publish the last good bundle; if the
-store is unavailable, existing remote objects stay usable. The counter resets
-only after a fresh fetch, bundle verification and publication all succeed. It is
-written ahead so interrupted runs count too. Failures at or above
-`OMA_MIRROR_WARN_AFTER` log `ALERT` to the systemd journal. There is no last-good
-publication on an initial failure before any complete bundle exists. Keep the
-persistent state with the bucket; do not reset it or run independent producers
-against an existing bucket. Retention is manual for both local and remote bundles.
+`last-tip` and `failures` in the state directory survive restarts. A candidate
+must descend from or equal both the current published tip and the locally accepted
+tip. The local watermark is written **before** uploading the manifest, so a lost
+PUT response cannot cause rollback on retry. Every run reloads the store manifest
+to adopt a newly published base. The counter is written ahead so interrupted runs
+count too, and resets only after a successful fresh publication. Failures at or
+above `OMA_MIRROR_WARN_AFTER` log `ALERT` to the systemd journal. A failed run does
+not re-upload the multi-GB base. Keep the persistent state with the bucket.
 
 `OMA_MIRROR_STORE` remains pluggable: `r2` (default) or `path`. For offline tests or
 an existing HTTPS server, set `OMA_MIRROR_STORE=path`, `OMA_MIRROR_STATE` and
@@ -141,7 +163,7 @@ upstream override.
 ## Consumer configuration
 
 Public mode needs only repository variable `OMA_MIRROR_URL`, set to the R2
-**custom domain** base URL. Both objects are fetched with plain HTTPS GET, with no
+**custom domain** base URL. The manifest and all bundles are fetched with plain HTTPS GET, with no
 write credentials in Actions. Configure `manifest.json` with
 `Cache-Control: no-cache, max-age=0` and bundles with immutable caching; do not
 install a custom-domain cache rule that overrides the manifest's freshness policy.
@@ -154,7 +176,7 @@ for example `https://<account>.r2.cloudflarestorage.com/oma-mirror`. A public R2
 custom domain alone is not an S3 authentication endpoint. See Cloudflare
 [S3 configuration](https://developers.cloudflare.com/r2/get-started/s3/) and
 [custom-domain signing limitations](https://developers.cloudflare.com/r2/api/s3/presigned-urls/).
-The URL is used as-is; there is no hostname rewriting or inferred account/bucket. Both GETs use curl
+The URL is used as-is; there is no hostname rewriting or inferred account/bucket. All GETs use curl
 SigV4 with `auto:s3` and credentials passed through environment variables into a
 mode-600 temporary config, removed on exit. Signed requests do not follow redirects.
 GitHub tip verification and the six-hour age limit apply equally to both modes.
@@ -172,6 +194,7 @@ The mirror suite uses real local Git repositories and bundles, with offline Git
 and curl transport stubs. It covers path publication through checkout, R2 endpoint
 and upload ordering, public/custom-domain and signed GETs, credential-file modes
 and cleanup, no secrets in Git/curl argv, jittered retries, lock contention,
+chain builds, broken chains, bad incremental checksums, prune-after-base ordering,
 partial creation/uploads, failure counters, rollback/divergence and lost PUT replies,
 mandatory tip checks, stale manifests and workflow cache/GitHub fallbacks.
 
@@ -183,7 +206,7 @@ plan for historical references, availability/retention guarantees, and validatio
 that binds each retrieved body to its committed reference. Measure bundle size
 and clone cost before deciding on that design. This amendment implements no split,
 proof migration, new proof store, or change to `proofs/`; tier 1 still contains the
-full main history and all its objects in an independently usable bundle.
+full main history and all its objects in the base plus its connected incremental chain.
 
 ## Tier 2 design note — not implemented
 
