@@ -71,6 +71,8 @@ block batch "Start the next loop" | grep -qF "steps.work.outcome != 'skipped'" |
 [[ $(grep -c 'name: Start the loop after failed setup' "$Y") == 1 ]] || fail "multiple setup recovery steps"
 [[ $(grep -c 'date +%s > "\$RUNNER_TEMP/job-start"' "$Y") == 1 ]] || fail "job start overwritten"
 block batch "Drop older saves of main's clone" | grep -qF "steps.ws_cache_save.outcome == 'success'" || fail "old clones dropped before save"
+DEFAULT_MAX_GB=$(block batch "Room for main's cached clone" | sed -n "s/.*vars.OMA_WS_CACHE_MAX_GB || '\([^']*\)'.*/\1/p")
+[[ $DEFAULT_MAX_GB == 9.5 ]] || fail "default cache budget: $DEFAULT_MAX_GB"
 [[ $(grep -c 'fail-on-cache-miss: true' "$Y") -ge 1 ]] || fail "Lean cache miss guard removed"
 
 mkdir -p "$T/bin" "$T/compress" "$T/ws/.git/objects/pack" "$T/nocheckout" "$T/clock"
@@ -93,10 +95,24 @@ if [[ $1 == workflow && $2 == run ]]; then
   [[ ${DISPATCH_FAIL:-0} != 1 ]]; exit
 fi
 [[ $1 == api ]] || exit 1
+slurp=0; filtered=0
+for arg in "$@"; do
+  case "$arg" in
+    --slurp) slurp=1 ;;
+    --jq|--jq=*|-q|--template|--template=*|-t) filtered=1 ;;
+  esac
+done
+if (( slurp && filtered )); then
+  echo 'the `--slurp` option is not supported with `--jq` or `--template`' >&2
+  exit 1
+fi
 if [[ $* == *'/actions/runs/'*'/jobs?'* ]]; then
-  [[ $* == *'--paginate --slurp'* && ${JOBS_FAIL:-0} != 1 ]] || exit 1
+  [[ $* == *'--paginate --slurp'* ]] || exit 1
+  if [[ ${JOBS_BAD_JSON:-0} == 1 ]]; then echo '{'; exit 0; fi
   # Independent pages, combined exactly as gh --slurp does.
-  jq '[range(0; length + 1; 3) as $i | {jobs: .[$i:$i+3]}]' "$FX/jobs" | jq -r "${!#}"
+  jq '[range(0; length + 1; 3) as $i | {jobs: .[$i:$i+3]}]' "$FX/jobs"
+  # Even a valid response must not authorize recovery if the CLI exits with an error.
+  [[ ${JOBS_FAIL:-0} != 1 ]]
 elif [[ $* == *'/actions/workflows/'* ]]; then
   [[ $* == *'--paginate'* && ${LIST_FAIL:-0} != 1 ]] || exit 1
   status=${3#*status=}; status=${status%%&*}
@@ -133,7 +149,7 @@ if [[ $1 == -c ]]; then cat > /dev/null; echo "${CACHE_SIZE:-2100000000}"; else 
 SH
 chmod +x "$T/bin/"* "$T/compress/"* "$T/clock/"*
 run_step() { local step=$1; shift; : > "$T/calls"; : > "$T/output"; : > "$T/env"; : > "$T/deleted"; : > "$T/dispatched"; : > "$T/compressed"; RC=0
-  (cd "$T/nocheckout" && env PATH="$T/bin:$PATH" RUNNER_TEMP="$T" WS="$T/ws" KEY=oma-ws-v1-20261222 MAX_GB=7 GITHUB_OUTPUT="$T/output" GITHUB_ENV="$T/env" \
+  (cd "$T/nocheckout" && env PATH="$T/bin:$PATH" RUNNER_TEMP="$T" WS="$T/ws" KEY=oma-ws-v1-20261222 MAX_GB="$DEFAULT_MAX_GB" GITHUB_OUTPUT="$T/output" GITHUB_ENV="$T/env" \
     "$@" bash -e -o pipefail "$T/$step.sh") > "$T/log" 2>&1 || RC=$?
 }
 room() { run_step room PATH="$T/bin:$T/compress:$PATH" "$@"; }
@@ -172,17 +188,22 @@ lane_s=$(( js + 12000 - now ))
 rm "$T/now"
 
 # Real baseline: 3,571,957,830 bytes of OTHER caches, plus a 2.1 GB clone. Successive daily replacements must
-# remain possible at the default 7 GB, including replacing yesterday's usable save before it expires in two days.
+# remain possible at the default 9.5 GB, retaining yesterday's usable save until today's upload has succeeded.
 row 2 3571957830 lean-mnt-v1-pinned > "$T/caches"
 previous=""
 for day in 19 20 21 22 23 24; do
   key=oma-ws-v1-202612$day
   room KEY="$key"
-  saved && [[ $(cat "$T/deleted") == "$previous" ]] || fail "daily save $day: $(cat "$T/log")"
+  saved && [[ ! -s $T/deleted ]] || fail "daily save $day: $(cat "$T/log")"
   grep -q '2101048576 compressed bytes' "$T/log" || fail "compressed bytes and header allowance not counted"
+  cp "$T/caches" "$T/before-upload"
+  run_step drop KEY="$key"   # no replacement visible, as during a pending or failed upload
+  [[ ! -s $T/deleted ]] && cmp -s "$T/caches" "$T/before-upload" || fail "daily save $day: failed upload lost the previous save"
   row "$day" 2101048576 "$key" >> "$T/caches"   # the cache/save upload succeeded
+  (( $(awk '{ s += $2 } END { printf "%.0f\n", s }' "$T/caches") <= 9500000000 )) || fail "daily overlap exceeded cache budget"
+  run_step drop KEY="$key"
+  (( RC == 0 )) && [[ $(cat "$T/deleted") == "$previous" ]] || fail "daily save $day: after-save cleanup: $(cat "$T/log")"
   previous=$day
-  (( $(awk '{ s += $2 } END { printf "%.0f\n", s }' "$T/caches") <= 7000000000 )) || fail "daily cache budget exceeded"
   grep -qx '2 3571957830 2026-12-18T00:00:00Z refs/heads/main lean-mnt-v1-pinned' "$T/caches" || fail "Lean cache deleted"
 done
 room KEY="$key"; ! saved && [[ ! -s $T/deleted && ! -s $T/compressed ]] || fail "today already saved: compressed or evicted"
@@ -196,38 +217,64 @@ row 25 2100000000 oma-ws-v1-20261225 >> "$T/caches.measured"
 room KEY=oma-ws-v1-20261225; ! saved && [[ ! -s $T/deleted && -s $T/compressed ]] || fail "concurrent daily save missed"
 rm "$T/caches.measured"
 # Even reclaiming every CodeQL AND old clone entry cannot fit: zero deletions, including expired clones.
-{ row 1 2100000000 oma-ws-v1-20261219; row 2 5000000000 lean-mnt-v1-pinned; row 3 1000000000 codeql-x; } > "$T/caches"
+{ row 1 2100000000 oma-ws-v1-20261219; row 2 8000000000 lean-mnt-v1-pinned; row 3 1000000000 codeql-x; } > "$T/caches"
 room; ! saved && [[ ! -s $T/deleted ]] || fail "impossible save evicted caches"
 # Expired clones are eligible even when restore-keys refreshed their last access; newer or other-ref saves are not.
 { row 1 2100000000 oma-ws-v1-20261218; row 2 3571957830 lean-mnt-v1-pinned; } > "$T/caches"
-room; saved && [[ $(cat "$T/deleted") == 1 ]] || fail "expired clone pinned forever"
-for cache_key in oma-ws-v1-20261223 oma-ws-v1-invalid; do
-  { row 1 2100000000 "$cache_key"; row 2 3571957830 lean-mnt-v1-pinned; row 3 1000000000 codeql-x; } > "$T/caches"
-  room; ! saved && [[ ! -s $T/deleted ]] || fail "ineligible clone reclaimed: $cache_key"
+room MAX_GB=7; saved && [[ $(cat "$T/deleted") == 1 ]] || fail "expired clone pinned forever"
+# Yesterday's save and the inclusive two-day boundary stay protected, even when deleting them would allow a save.
+# If CodeQL and expired saves cannot make enough room, leave every cache intact.
+for cache_key in oma-ws-v1-20261221 oma-ws-v1-20261220 oma-ws-v1-20261223 oma-ws-v1-invalid; do
+  { row 1 2100000000 "$cache_key"; row 2 3571957830 lean-mnt-v1-pinned
+    row 3 1000000000 codeql-x; row 5 2100000000 oma-ws-v1-20261219; } > "$T/caches"
+  cp "$T/caches" "$T/protected"
+  room MAX_GB=7; ! saved && [[ ! -s $T/deleted ]] && cmp -s "$T/caches" "$T/protected" || fail "ineligible clone reclaimed: $cache_key"
+done
+# The age cutoff crosses month/year boundaries, just as the restore helper's two-day rule does.
+for day in 29 30 31; do
+  { row 1 2100000000 "oma-ws-v1-202612$day"; row 2 3571957830 lean-mnt-v1-pinned; } > "$T/caches"
+  room MAX_GB=7 KEY=oma-ws-v1-20270101
+  if (( day == 29 )); then
+    saved && [[ $(cat "$T/deleted") == 1 ]] || fail "previous year's expired save not reclaimed"
+  else
+    ! saved && [[ ! -s $T/deleted ]] || fail "previous year's usable save reclaimed: $day"
+  fi
+done
+# Decimal overrides use integer byte comparisons; invalid values fall back to the default overlap budget.
+{ row 1 2100000000 oma-ws-v1-20261221; row 2 3571957830 lean-mnt-v1-pinned; } > "$T/caches"
+room MAX_GB=7.7; ! saved && [[ ! -s $T/deleted ]] || fail "fractional budget rounded up"
+for budget in 7.8 9.5 09.5 8 invalid ''; do
+  room MAX_GB="$budget"; saved && [[ ! -s $T/deleted ]] || fail "overlap budget $budget: $(cat "$T/log")"
 done
 { row 1 2100000000 oma-ws-v1-20261219 | sed 's|refs/heads/main|refs/heads/other|'; row 2 3571957830 lean-mnt-v1-pinned; } > "$T/caches"
-room; ! saved && [[ ! -s $T/deleted ]] || fail "another ref's clone reclaimed"
+room MAX_GB=7; ! saved && [[ ! -s $T/deleted ]] || fail "another ref's clone reclaimed"
 # CodeQL makes enough room: it alone goes, even though the old clone was listed first; retain the hard-miss Lean cache.
 { row 1 2100000000 oma-ws-v1-20261219; row 2 2000000000 lean-mnt-v1-pinned; row 3 1000000000 CodeQL-x; } > "$T/caches"
 cp "$T/caches" "$T/original"
-room; saved && [[ $(cat "$T/deleted") == 3 ]] || fail "CodeQL did not make room first: $(cat "$T/log")"
+room MAX_GB=7; saved && [[ $(cat "$T/deleted") == 3 ]] || fail "CodeQL did not make room first: $(cat "$T/log")"
 cp "$T/original" "$T/caches"
-room DELETE_FAIL=1; ! saved && [[ $(cat "$T/deleted") == 3 ]] || fail "failed eviction allowed save or deleted clone"
+room MAX_GB=7 DELETE_FAIL=1; ! saved && [[ $(cat "$T/deleted") == 3 ]] || fail "failed eviction allowed save or deleted clone"
 cp "$T/original" "$T/caches"; row 8 6000000000 lean-mnt-v1-new > "$T/caches.after"
-room; ! saved && [[ $(cat "$T/deleted") == 3 ]] || fail "usage not rechecked after eviction"
+room MAX_GB=7; ! saved && [[ $(cat "$T/deleted") == 3 ]] || fail "usage not rechecked after eviction"
 rm "$T/caches.after"
-# Tier order: CodeQL LRU, then older saves even if recently accessed, with the previous usable save last.
+# Tier order: CodeQL LRU, then expired saves by day even if recently accessed; never the previous usable save.
 { row 1 2100000000 oma-ws-v1-20261221; row 2 3571957830 lean-mnt-v1-pinned
   row 3 100000000 CodeQL-new | sed 's/2026-12-18/2026-12-20/'
   row 4 100000000 codeql-old
-  row 5 2100000000 oma-ws-v1-20261218 | sed 's/2026-12-18T/2026-12-22T/'
+  row 6 1000000000 oma-ws-v1-20261219
+  row 5 1000000000 oma-ws-v1-20261218 | sed 's/2026-12-18T/2026-12-22T/'
 } > "$T/caches"
-room; saved && [[ $(paste -sd, "$T/deleted") == 4,3,5,1 ]] || fail "eviction tiers: $(cat "$T/log")"
+room MAX_GB=8; saved && [[ $(paste -sd, "$T/deleted") == 4,3,5,6 ]] || fail "eviction tiers: $(cat "$T/log")"
 # If reclaiming the older clone suffices, preserve the previous save even when its LRU timestamp is older.
 { row 1 2100000000 oma-ws-v1-20261221; row 2 2000000000 lean-mnt-v1-pinned
   row 5 2100000000 oma-ws-v1-20261218 | sed 's/2026-12-18T/2026-12-22T/'
 } > "$T/caches"
-room; saved && [[ $(cat "$T/deleted") == 5 ]] || fail "previous save deleted before older clone"
+room MAX_GB=7; saved && [[ $(cat "$T/deleted") == 5 ]] || fail "previous save deleted before older clone"
+# Concurrent growth after CodeQL eviction can cancel the save, but must leave yesterday's usable clone available.
+{ row 1 2100000000 oma-ws-v1-20261221; row 2 3571957830 lean-mnt-v1-pinned; row 3 2000000000 codeql-x; } > "$T/caches"
+{ row 1 2100000000 oma-ws-v1-20261221; row 2 8000000000 lean-mnt-v1-pinned; } > "$T/caches.after"
+room; ! saved && [[ $(cat "$T/deleted") == 3 ]] && grep -q ' oma-ws-v1-20261221$' "$T/caches" || fail "usage recheck lost the usable clone"
+rm "$T/caches.after"
 # No replacement visible (including a failed upload): no clone deletion. Once visible, only old clones are dropped.
 cp "$T/original" "$T/caches"; run_step drop
 [[ ! -s $T/deleted ]] || fail "old clone dropped without a visible replacement"
@@ -239,6 +286,12 @@ if command -v zstd > /dev/null; then
 fi
 
 # Checkout-independent recovery: inspect ALL completed shards before the cooldown, never inside shard 0.
+for flag in --jq --template; do
+  if "$T/bin/gh" api --paginate --slurp 'repos/o/r/actions/runs/9/jobs?per_page=100' "$flag" . > "$T/log" 2>&1; then
+    fail "gh stub accepted --slurp with $flag"
+  fi
+  grep -q 'not supported' "$T/log" || fail "gh stub did not reject incompatible arguments"
+done
 jq -n '[range(0;6) | {name:("batch (" + tostring + ")"),status:"completed",conclusion:"failure",
   steps:[{name:"Check and land the batch",status:"completed",conclusion:"skipped"}]}]' > "$T/jobs"
 cp "$T/jobs" "$T/base.jobs"
@@ -269,8 +322,10 @@ for filter in '.[5].status = "in_progress"' '.[5].status = "queued"' '.[5].steps
   [[ ! -s $T/dispatched ]] && ! grep -q '^sleep ' "$T/calls" || fail "incomplete job evidence: $filter"
 done
 cp "$T/base.jobs" "$T/jobs"
-run_step retry JOBS_FAIL=1
-[[ ! -s $T/dispatched ]] && ! grep -q '^sleep ' "$T/calls" || fail "unreadable jobs dispatched"
+for error in JOBS_FAIL=1 JOBS_BAD_JSON=1; do
+  run_step retry "$error"
+  (( RC == 0 )) && [[ ! -s $T/dispatched ]] && ! grep -q '^sleep ' "$T/calls" || fail "unreadable jobs dispatched: $error"
+done
 # A late last setup failure still receives the full cooldown before dispatch; no job-start clock is reused.
 echo 1800002700 > "$T/now"
 run_step retry PATH="$T/clock:$T/bin:$PATH"
