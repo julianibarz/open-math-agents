@@ -724,6 +724,22 @@ Until step 4 completes the site reads UNKNOWN, which is the safe answer.
   between two catch-ups, so that a reopen is a new hold); PRs open into another branch; renamed paths on both sides (REST `previous_filename`, r11: the PR's head read
   after those pages must be the GraphQL list's head, else the read fails and is retried); merged PRs, recorded with
   their final list and blob ids read after the merge (freed by the site, section 6, or retired, below).
+- **Optional unknown-path collection** (`OMA_LEDGER_UNKNOWN_PATHS=1`; unset or any other value is off):
+  #335418's full REST page 30 still records a null GraphQL list as `too-many-files`, with or without this option.
+  The option adds `unknown-paths` for remaining unreadable/incomplete lists (`files-unreadable` /
+  `files-incomplete`): null/short lists below the cap, or a null list whose cap probe fails (transport, timeout
+  or invalid JSON).
+  Sweep, catch-up and vanished-PR reads record an empty, explicitly unknown list, never the visible subset.
+  Throttling, budget/deadline stops, other transport failures, missing PRs and exhausted pin retries still fail
+  their step. A readable over-cap count keeps `too-many-files`.
+  **Every seed and delta is held while such a PR is live**, including open into another branch: a partial or old
+  list cannot bound all paths it may change, including rename sources and paths absent from main. The existing
+  `hidden` gate sends a contract-12 invalidate; the receiver reads UNKNOWN for every path. An unacknowledged
+  invalidate stays owed (exit 7). Collection continuing does not permit publication.
+  A complete read replaces the reason; a recorded CLOSED PR holds nothing under r13; a merged PR stays hidden
+  until the site's verified usable main contains its merge commit and it retires. Recovery requires the ordinary
+  sweep/catch-up/main checks and an acknowledged seed. Disabling the option never clears stored reasons.
+  No wire, schema or receiver changes; no workflow enables this option.
 - **Merged rows**: `merged: true` only when every hold of the path is a merged PR and the latest merge is known;
   merges in the same second with different blobs, or any other hold beside them, give a plain filing at
   min(the earliest hold, `from_at`) with the latest merged PR (r12: held for every receipt the site can read, as

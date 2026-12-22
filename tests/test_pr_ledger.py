@@ -811,6 +811,154 @@ class ListingModeTest(unittest.TestCase):
         self.assertNotIn("interval '5 seconds'", sql)
 
 
+class UnknownPathsTest(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.gh, self.store = FakeGitHub(), FakeStore()
+        self.pager = ledger.Pager(sleep=no_sleep)
+        switch = patch.dict(os.environ, OMA_LEDGER_UNKNOWN_PATHS='1')
+        switch.start()
+        self.addCleanup(switch.stop)
+
+    def page(self, read=None):
+        return ledger.sweep_page(self.root, 'o/r', ledger.LedgerBudget(), read or self.gh, self.store,
+                                 self.pager, 'f' * 40)
+
+    def test_null_lists_below_cap_and_failed_cap_probes_do_not_stall_collection(self):
+        cases = [(1, None), (2999, None)] + [(3000, e) for e in
+                 (RuntimeError('502'), ValueError('invalid JSON'), subprocess.TimeoutExpired('gh', 30))]
+        for count, error in cases:
+            with self.subTest(count=count, error=type(error).__name__):
+                self.store, self.gh = FakeStore(), FakeGitHub()
+                self.gh.add(1, T0 - timedelta(hours=3), [('proofs/a.lean', 'ADDED')])
+                self.gh.add(2, T0 - timedelta(hours=2), [(f'x{i}', 'MODIFIED') for i in range(count)], no_list=True)
+                self.gh.add(3, T0 - timedelta(hours=1), [('proofs/b.lean', 'ADDED')])
+                self.gh.fail = lambda v: error if v.get('page') else None
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    self.assertEqual(self.page(), ('complete', [1, 2, 3]))
+                rows = self.store.pages[-1]['prs']
+                self.assertEqual((rows[1]['reason'], rows[1]['files']), ('unknown-paths', []))
+                self.assertEqual([r.get('reason') for r in (rows[0], rows[2])], [None, None])
+                self.assertEqual([c for c in self.gh.calls if 'page' in c], [dict(number=2, page=30)])
+                self.assertIn('#2: unknown-paths (files-unreadable)', out.getvalue())
+
+    def test_missing_or_non_one_switch_keeps_read_errors(self):
+        self.gh.add(1, T0 - timedelta(hours=1), [('proofs/a.lean', 'ADDED')], no_list=True)
+        for value in (None, '', '0', 'true'):
+            for error in (None, RuntimeError('502'), ValueError('invalid JSON'), subprocess.TimeoutExpired('gh', 30)):
+                with self.subTest(value=value, error=type(error).__name__), patch.dict(os.environ):
+                    os.environ.pop('OMA_LEDGER_UNKNOWN_PATHS', None)
+                    if value is not None:
+                        os.environ['OMA_LEDGER_UNKNOWN_PATHS'] = value
+                    self.gh.fail = lambda v: error if v.get('page') else None
+                    with self.assertRaises(type(error) if error else RuntimeError):
+                        self.page()
+                    self.assertEqual(self.store.pages, [])
+
+    def test_partial_lists_discard_the_visible_subset_only_when_enabled(self):
+        self.gh.add(1, T0 - timedelta(hours=1), [(f'proofs/p{i}.lean', 'ADDED') for i in range(150)])
+        for broken in (None, {}, dict(totalCount=150, nodes=[], pageInfo=dict(hasNextPage=False, endCursor=None))):
+            def read(repo, query, variables, root, budget):
+                got = self.gh(repo, query, variables, root, budget)
+                if 'number' in variables:
+                    got['pullRequest']['files'] = broken
+                return got
+            for enabled in ('0', '1'):
+                with self.subTest(files=broken, enabled=enabled), patch.dict(os.environ, OMA_LEDGER_UNKNOWN_PATHS=enabled):
+                    self.store = FakeStore()
+                    if enabled == '0':
+                        with self.assertRaisesRegex(RuntimeError, 'files-(unreadable|incomplete)'):
+                            self.page(read)
+                        self.assertEqual(self.store.pages, [])
+                    else:
+                        self.page(read)
+                        row_ = self.store.pages[-1]['prs'][0]
+                        self.assertEqual((row_['reason'], row_['files']), ('unknown-paths', []))
+
+    def test_limits_other_transport_errors_and_pin_races_still_fail(self):
+        for no_list in (False, True):
+            self.gh.add(1, T0 - timedelta(hours=1), [(f'proofs/p{i}.lean', 'ADDED') for i in range(150)],
+                        no_list=no_list)
+            errors = [ingest.Throttled('limit'), ingest.OverBudget('budget'), ledger.Deadline()]
+            if not no_list:
+                errors += [RuntimeError('502'), ValueError('invalid JSON'), subprocess.TimeoutExpired('gh', 30)]
+            for error in errors:
+                with self.subTest(no_list=no_list, error=type(error).__name__):
+                    self.gh.fail = lambda v: error if 'number' in v else None
+                    with self.assertRaises(type(error)):
+                        self.page()
+                    self.assertEqual(self.store.pages, [])
+        self.gh.fail = lambda v: None
+        self.gh.prs[1]['no_list'] = False
+        self.gh.file_base = 'other'
+        with self.assertRaisesRegex(RuntimeError, 'changed-while-read'):
+            self.page()
+        self.assertEqual(self.store.pages, [])
+        with self.assertRaisesRegex(RuntimeError, 'unreadable by number'):
+            ledger.by_number('o/r', 2, None, self.root, ledger.LedgerBudget(), self.gh, T0, no_sleep)
+
+    def test_enabled_option_preserves_too_many_files(self):
+        for no_list, count in ((False, 3001), (True, 3000), (True, 3001)):
+            with self.subTest(no_list=no_list, count=count):
+                self.gh.add(1, T0 - timedelta(hours=1), [(f'x{i}', 'MODIFIED') for i in range(count)], no_list=no_list)
+                self.page()
+                row_ = self.store.pages[-1]['prs'][0]
+                self.assertEqual((row_['reason'], row_['files']), ('too-many-files', []))
+
+    def test_catch_up_and_vanished_states_keep_the_unknown_reason(self):
+        self.gh.add(1, T0 - timedelta(hours=1), [('proofs/a.lean', 'ADDED')], no_list=True, updated=T0)
+        self.page()
+        self.assertEqual(ledger.catch_up(self.root, 'o/r', ledger.LedgerBudget(), self.gh, self.store, self.pager,
+                                         'f' * 40, clock=lambda: T0 + timedelta(minutes=1), sleep=no_sleep)[1], [1])
+        self.assertEqual(self.store.catchups[-1]['prs'][0]['reason'], 'unknown-paths')
+        for state in ('OPEN', 'CLOSED', 'MERGED'):
+            with self.subTest(state=state):
+                self.gh.prs[1].update(open=state == 'OPEN', merged=state == 'MERGED', merged_at=T0,
+                                      merge_oid='d' * 40, base='other' if state == 'OPEN' else 'main')
+                got = ledger.by_number('o/r', 1, self.gh.node(1), self.root, ledger.LedgerBudget(), self.gh,
+                                       T0, no_sleep)
+                self.assertEqual((got['reason'], got['files'], got['gone']['state']), ('unknown-paths', [], state))
+                if state == 'MERGED':
+                    self.assertEqual(got['gone']['merge_oid'], 'd' * 40)
+
+    def test_unknown_paths_hold_seed_and_delta_until_recovery(self):
+        site = FakeSite(lambda: T0)
+        sender = ledger.Sender(site, clock=lambda: T0)
+        current = [view(T0 - timedelta(minutes=5))]
+        paths = ['proofs/old.lean', 'proofs/new.lean', 'statements/unseen.lean']
+        with patch.object(ledger, 'store_view', side_effect=lambda db: current[0]), \
+                patch.object(ledger, 'ledger_rows', return_value=[]):
+            self.assertEqual(sender.send(None), 'put')
+            self.assertEqual(site.read(paths), dict.fromkeys(paths))
+            self.gh.add(1, T0 - timedelta(hours=1), [('proofs/new.lean', 'RENAMED')], no_list=True,
+                        renamed={'proofs/new.lean': 'proofs/old.lean'})
+            self.page()
+            recorded = self.store.pages[-1]['prs'][0]
+            current[0] = view(T0 - timedelta(minutes=4), hidden=[dict(pr=1, reason=recorded['reason'])], store_gen=1)
+            sender.dirty.add(1)
+            before = len(site.posts)
+            # Disabling the switch does not release an already stored unknown PR, for this or a new sender.
+            with patch.dict(os.environ, OMA_LEDGER_UNKNOWN_PATHS='0'):
+                self.assertEqual(sender.send(None), 'hidden')
+                self.assertEqual(ledger.Sender(site, clock=lambda: T0).send(None), 'hidden')
+            self.assertEqual(site.posts[before:], [dict(probe=True), invalidated('hidden')] * 2)
+            self.assertIsNone(site.read(paths))
+            self.gh.prs[1]['no_list'] = False
+            got = ledger.by_number('o/r', 1, self.gh.node(1), self.root, ledger.LedgerBudget(), self.gh, T0, no_sleep)
+            self.assertNotIn('reason', got)
+            self.assertEqual({f['path'] for f in got['files']}, set(paths[:2]))
+            current[0] = view(T0 - timedelta(minutes=3), store_gen=2)
+            with patch.object(ledger, 'ledger_rows', return_value=[
+                    row(path, T0 - timedelta(hours=1), 1) for path in paths[:2]]):
+                self.assertEqual(sender.send(None), 'put')
+            self.assertTrue(site.posts[-1]['seed'])
+            self.assertTrue(all(p['contract'] == 12 for p in site.posts if 'probe' not in p))
+            self.assertTrue(all(site.holds(paths[:2], T0 - timedelta(minutes=4)).values()))
+
+
 class ThrottleTest(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()

@@ -748,8 +748,9 @@ def at_file_cap(repo, node, root, budget, read):
 
 def pr_row(repo, node, root, budget, read, listed_at, sleep=time.sleep):
     """The 039 page row of one PR: its ledger paths ('listing-only': no blob is read) or a PR-level reason.
-    The ledger is never lenient: a PR whose files cannot be read now fails the page (retried), except a PR over
-    GitHub's 3,000-file cap, which is recorded as too-many-files (it blocks every put: ALERT). The file pages are
+    By default a PR whose files cannot be read fails the page, except at GitHub's cap (too-many-files).
+    OMA_LEDGER_UNKNOWN_PATHS=1 also records unreadable/incomplete lists as unknown-paths, even if the cap probe
+    fails. Both reasons block every put while live. Limits and deadlines still stop the step. The file pages are
     pinned to one head and one base commit; when either moves, the PR is read again by number (PIN_TRIES). Any
     state and base (r9: a closed, merged or retargeted PR read by number is recorded with its final list too).
     listed_at: when the listing that gave this node was requested (the filing rule of 040)."""
@@ -763,14 +764,25 @@ def pr_row(repo, node, root, budget, read, listed_at, sleep=time.sleep):
                 or type(node.get('isDraft')) is not bool):
             return dict(row, reason='invalid-pr')
         row.update(head=node['headRefOid'], draft=node['isDraft'])
-        if at_file_cap(repo, node, root, budget, read):
-            return dict(row, reason='too-many-files')   # hidden while it is open; closed, it holds nothing (r13)
+        try:
+            if at_file_cap(repo, node, root, budget, read):
+                return dict(row, reason='too-many-files')   # hidden while it is open; closed, it holds nothing (r13)
+        except (RuntimeError, ValueError, subprocess.TimeoutExpired):
+            if os.environ.get('OMA_LEDGER_UNKNOWN_PATHS') != '1':
+                raise
+            # The null list still goes through all_files: unknown paths, never an inferred cap or a free path.
         try:
             listed = ingest.all_files(repo, node, root, budget, read, max_files=LIST_FILES, pin_base=True)
             break
         except ingest.Excluded as excluded:
             if excluded.reason == 'too-many-files':
                 return dict(row, reason=excluded.reason)
+            if (os.environ.get('OMA_LEDGER_UNKNOWN_PATHS') == '1'
+                    and excluded.reason in ('files-unreadable', 'files-incomplete')):
+                # STORE_VIEW hides every live PR-level reason; send() invalidates instead of sending rows.
+                print(f"PR ledger: #{node['number']}: unknown-paths ({excluded.reason}); live PR blocks all puts",
+                      flush=True)
+                return dict(row, reason='unknown-paths')
             if excluded.reason != 'changed-while-read' or attempt + 1 == PIN_TRIES:
                 # (its number and our own code only: without them one bad PR looks like a GitHub outage)
                 print(f"PR ledger: #{node['number']}: files not read ({excluded.reason})", flush=True)
