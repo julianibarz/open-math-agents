@@ -454,6 +454,15 @@ if [[ -f $BC/mirror.basis-failed ]]; then
     [[ ! $e =~ ^[0-9a-f]{40}$ ]] || BASIS_FAILED[$e]=1
   done < "$BC/mirror.basis-failed"
 fi
+BASIS_WIDEN_MAX_AGE=0
+if [[ -s $BC/mirror.basis-widen-cap ]]; then
+  age=$(< "$BC/mirror.basis-widen-cap")
+  if [[ $age =~ ^[0-9]{1,12}$ ]] && (( 10#$age >= 86400 )); then BASIS_WIDEN_MAX_AGE=$((10#$age)); fi
+fi
+basis_clear_widen_cap() {
+  rm -f "$BC/mirror.basis-widen-cap" || return 1
+  BASIS_WIDEN_MAX_AGE=0
+}
 basis_clear_failure() {
   [[ -n ${BASIS_FAILED[$1]:-} ]] || return 0
   unset 'BASIS_FAILED[$1]'
@@ -526,10 +535,13 @@ basis_widen() {
   # An old env must never widen the shared fetch beyond the cap (nor even request the cap on its behalf).
   (( $1 >= BASIS_FLOOR )) || return 2
   (( want >= BASIS_FLOOR )) || want=$BASIS_FLOOR
+  # Optional job-local cutoff: select the oldest request that still fits the back-off.
+  (( want >= ${2:-0} )) || return 2
   (( want >= BASIS_SINCE )) || BASIS_SINCE=$want
   return 0
 }
 basis_graph() {
+  BASIS_GRAPH_RC=""
   [[ -n $BASIS_SINCE ]] || return 2
   if [[ $BASIS_LIVE == "$LIVE" && -n $BASIS_FETCHED_SINCE ]] &&
       (( BASIS_FETCHED_SINCE <= BASIS_SINCE )); then return 0; fi
@@ -550,7 +562,8 @@ basis_graph() {
   basis_cap "${1:-90}"
   if (( BASIS_CAP > 0 )); then
     GIT_NO_LAZY_FETCH=1 timeout -k 5 "$BASIS_CAP" git -C "$target" fetch -q --no-tags \
-      --filter=tree:0 --shallow-since="@$BASIS_SINCE" origin "+$LIVE:refs/heads/main" || rc=2
+      --filter=tree:0 --shallow-since="@$BASIS_SINCE" origin "+$LIVE:refs/heads/main" || rc=$?
+    BASIS_GRAPH_RC=$rc
   else rc=2; fi
   basis_charge "$t0"
   if (( rc )); then
@@ -571,9 +584,21 @@ basis_widen_graph() {
   BASIS_WIDEN_ATTEMPT=1
   # A separate allowance: neither base graph work nor env trees can spend it.
   # Dynamic scope lets basis_cap/charge apply the usual deadline to this budget too.
-  local BASIS_LEFT=$BASIS_WIDEN_LEFT rc=0
+  local BASIS_LEFT=$BASIS_WIDEN_LEFT rc=0 age next_cap
   basis_graph "$BASIS_WIDEN_S" || rc=$?
   BASIS_WIDEN_LEFT=$BASIS_LEFT
+  # Only an actual, full failed fetch tightens the job-local scheduling cap. A truncated
+  # timeout (or no attempt) says nothing about whether this window is recoverable.
+  if (( rc )) && [[ -n $BASIS_GRAPH_RC ]] &&
+      (( BASIS_CAP >= BASIS_WIDEN_S || (BASIS_GRAPH_RC != 124 && BASIS_GRAPH_RC != 137) )); then
+    age=$(( $(date +%s) - BASIS_SINCE ))
+    next_cap=$((86400 + (age - 86400) / 2))
+    if (( BASIS_WIDEN_MAX_AGE == 0 || next_cap < BASIS_WIDEN_MAX_AGE )); then
+      printf '%s\n' "$next_cap" > "$BC/mirror.basis-widen-cap.tmp" &&
+        mv "$BC/mirror.basis-widen-cap.tmp" "$BC/mirror.basis-widen-cap" || return 1
+      BASIS_WIDEN_MAX_AGE=$next_cap
+    fi
+  fi
   return "$rc"
 }
 basis_history() {  # only a positive ancestry proof passes; every negative/error is inconclusive
@@ -625,6 +650,7 @@ basis_module() {
 }
 basis_on_live() {
   local i e why f chg pre p depth rc label key at tier order now reason changed base_since env_reserve
+  local widen_min=0 widen_fit=0 widened=0 want
   local -a watched=() recovery=()
   local -A OLDEST=() ANCESTOR=() CHANGED=() CHANGED_MODULE=() DIFF_ERROR=()
   if [[ $BASIS_BUDGET_LIVE != "$LIVE" ]]; then
@@ -673,16 +699,26 @@ basis_on_live() {
     (( BASIS_LEFT >= env_reserve )) || BASIS_LEFT=$env_reserve
     # Only known, in-cap timestamps without a positive ancestry proof request widening.
     # Preserve every positive from the base graph, even if a wider fetch later fails.
+    (( BASIS_WIDEN_MAX_AGE == 0 )) || widen_min=$((now - BASIS_WIDEN_MAX_AGE))
     for e in "${recovery[@]}"; do
       if basis_history "$e"; then ANCESTOR[$e]=1; fi
       if [[ -z ${ANCESTOR[$e]:-} ]] && basis_stamp "$e"; then
-        basis_widen "${BASIS_STAMP[$e]}" || :
+        if basis_widen "${BASIS_STAMP[$e]}" "$widen_min"; then widen_fit=1; fi
       fi
     done
+    # No eligible request fits: retry the full window now, so old holds never become skips.
+    if (( BASIS_WIDEN_MAX_AGE > 0 && ! widen_fit )); then
+      basis_clear_widen_cap || return 1
+      for e in "${recovery[@]}"; do
+        if [[ -z ${ANCESTOR[$e]:-} && -n ${BASIS_STAMP[$e]:-} ]]; then
+          basis_widen "${BASIS_STAMP[$e]}" || :
+        fi
+      done
+    fi
     # Once, before the env loop, from its own reserved budget. Unknown envs wait for
     # a later pass after their commit/tree fetch; they never request the cap by themselves.
     if [[ $BASIS_SINCE != "$base_since" ]]; then
-      basis_widen_graph 2>/dev/null || BASIS_SINCE=$base_since
+      if basis_widen_graph 2>/dev/null; then widened=1; else BASIS_SINCE=$base_since; fi
     fi
     for e in "${recovery[@]}"; do
       BASIS_CHECK[$e:$LIVE]=2; BASIS_REASON[$e]=tree_unavailable
@@ -697,10 +733,19 @@ basis_on_live() {
       [[ $BASIS_LIVE == "$LIVE" ]] || BASIS_REASON[$e]=graph_unavailable
     done
     for e in "${recovery[@]}"; do
-      [[ -n ${BASIS_TREE[$e]:-} ]] || continue
+      [[ -n ${BASIS_TREE[$e]:-} ]] || (( widened && BASIS_WIDEN_MAX_AGE > 0 )) || continue
       key=$e:$LIVE
+      if [[ -z ${ANCESTOR[$e]:-} ]] && basis_history "$e"; then
+        ANCESTOR[$e]=1
+        if (( widened && BASIS_WIDEN_MAX_AGE > 0 )) && basis_stamp "$e"; then
+          want=$((BASIS_STAMP[$e] - 3600))
+          (( want >= BASIS_FLOOR )) || want=$BASIS_FLOOR
+          if (( now - want >= BASIS_WIDEN_MAX_AGE )); then basis_clear_widen_cap || return 1; fi
+        fi
+      fi
+      [[ -n ${BASIS_TREE[$e]:-} ]] || continue
       # Positive ancestry from ANY fetch in this pass wins over earlier absence/errors.
-      if [[ -n ${ANCESTOR[$e]:-} ]] || basis_history "$e" ||
+      if [[ -n ${ANCESTOR[$e]:-} ]] ||
           GIT_NO_LAZY_FETCH=1 "${G[@]}" merge-base --is-ancestor "$e" "$LIVE" 2>/dev/null; then
         BASIS_CHECK[$key]=0
       fi
