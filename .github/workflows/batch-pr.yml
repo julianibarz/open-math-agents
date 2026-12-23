@@ -239,8 +239,119 @@ jobs:
           esac
           echo "LOOP_START_DELAY=$d" >> "$GITHUB_ENV"
           if (( d > 0 )); then echo "checkout spread out: $SHARD waits ${d}s before reading GitHub"; sleep "$d"; fi
+      # Opt-in bootstrap: the job token, REST only, and no repository code until both object ids agree.
+      - name: Main's checkout over REST
+        id: setup_rest
+        if: ${{ vars.SETUP_REST == '1' }}
+        # 2 * (4 * 60 + 3 * 240) + (4 * 600 + 3 * 240) = 5040 s; 960 s for import/checkout.
+        timeout-minutes: 100
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1
+          SETUP_REST_REPO=$(mktemp -d "$RUNNER_TEMP/setup-rest-XXXXXXXX")
+          export SETUP_REST_REPO
+          trap 'rm -rf -- "$SETUP_REST_REPO"' EXIT
+          python3 -I - <<'PYTHON'
+          import calendar, email.utils, gzip, hashlib, json, os, random, re, subprocess, tarfile, time
+          from pathlib import Path
+          scratch = Path(os.environ["SETUP_REST_REPO"])
+          workspace = os.environ["GITHUB_WORKSPACE"]
+          token = os.environ["GH_TOKEN"]
+          if any(c in token for c in '\r\n'): raise SystemExit("invalid token")
+          config = 'header = "Authorization: Bearer %s"\n' % token.replace('\\', '\\\\').replace('"', '\\"')
+          base = os.environ["GITHUB_API_URL"].rstrip('/') + '/repos/' + os.environ["GITHUB_REPOSITORY"]
+          def get(path, target, seconds=60):
+              # Four bounded tries. No curl retry loop: Retry-After (seconds or HTTP date) is capped here.
+              headers = scratch / 'headers'
+              for attempt in range(4):
+                  headers.write_bytes(b'')
+                  result = subprocess.run(['curl', '-q', '-fsSL', '--connect-timeout', '30', '--dump-header', str(headers),
+                      '--max-time', str(seconds), '--speed-limit', '1', '--speed-time', '300', '--output', str(target),
+                      '-K', '-', base + '/' + path], input=config.encode())
+                  if result.returncode == 0: return
+                  target.unlink(missing_ok=True)
+                  if attempt == 3: result.check_returncode()
+                  delay = random.randint(30 << attempt, 60 << attempt)
+                  values = re.findall(r'^retry-after:\s*([^\r\n]+)', headers.read_text(), re.I | re.M)
+                  if values:
+                      value = values[-1].strip()
+                      try:
+                          after = int(value) if value.isdigit() else email.utils.parsedate_to_datetime(value).timestamp() - time.time()
+                          delay = min(240, max(delay, after))
+                      except (ValueError, TypeError, OverflowError): pass
+                  print('REST read refused (try %d/4); retry in %.1f s' % (attempt + 1, delay), flush=True)
+                  subprocess.run(['sleep', str(delay)], check=True)
+          def git(*args, **kw):
+              return subprocess.check_output(['git', '-C', str(scratch), *args], **kw).decode().strip()
+          def oid(data): return hashlib.sha1(b'commit %d\0' % len(data) + data).hexdigest()
+          get('git/ref/heads/main', scratch / 'ref.json')
+          m = json.loads((scratch / 'ref.json').read_text())['object']['sha']
+          if not re.fullmatch('[0-9a-f]{40}', m): raise SystemExit('invalid main id')
+          get('git/commits/' + m, scratch / 'commit.json')
+          j = json.loads((scratch / 'commit.json').read_text()); v = j.get('verification') or {}
+          def candidates():
+              if v.get('payload') and v.get('signature'):
+                  head, body = v['payload'].split('\n\n', 1)
+                  lines = v['signature'].rstrip('\n').replace('\n', '\n ')
+                  for end in ('', '\n ', '\n \n '):
+                      yield head + '\ngpgsig ' + lines + end + '\n\n' + body
+                  return
+              # The API omits unsigned commits' time zones and may omit the message's final newline. Accept only an exact id.
+              who = lambda w: '%s <%s> %d' % (w['name'], w['email'], calendar.timegm(time.strptime(w['date'], '%Y-%m-%dT%H:%M:%SZ')))
+              zones = ['+0000'] + ['%s%02d%02d' % (s, h, z) for h in range(15) for z in (0, 30, 45) for s in '+-']
+              for c in zones:
+                  for a in zones:
+                      for end in ('\n', ''):
+                          yield 'tree %s\n%sauthor %s %s\ncommitter %s %s\n\n%s' % (j['tree']['sha'],
+                              ''.join('parent %s\n' % p['sha'] for p in j['parents']), who(j['author']), a, who(j['committer']), c, j['message'] + end)
+          raw = next((t.encode() for t in candidates() if oid(t.encode()) == m), None)
+          if raw is None or j['sha'] != m: raise SystemExit('main commit id mismatch')
+          tree = raw.split(b'\n', 1)[0].removeprefix(b'tree ').decode()
+          if not re.fullmatch('[0-9a-f]{40}', tree): raise SystemExit('invalid main tree')
+          get('tarball/' + m, scratch / 'main.tgz', 600)
+          git('init', '-q')
+          # Import bytes, modes and symlinks into scratch objects, never extract paths from the tar into the workspace.
+          with subprocess.Popen(['git', '-C', str(scratch), '-c', 'core.compression=1', 'fast-import', '--quiet', '--done', '--depth=0'], stdin=subprocess.PIPE) as proc:
+              out = proc.stdin
+              out.write(b'commit refs/archive\ncommitter setup <setup@localhost> 0 +0000\ndata 0\n')
+              root = None
+              with gzip.open(scratch / 'main.tgz', 'rb') as stream, tarfile.open(fileobj=stream, mode='r|') as tar:
+                  for member in tar:
+                      top, _, path = member.name.partition('/')
+                      if root is None: root = top
+                      if top != root or not top or any(p in ('.', '..', '.git') for p in member.name.split('/')):
+                          raise SystemExit('unsafe archive path')
+                      tar.members = []
+                      if member.isdir(): continue
+                      if not path: raise SystemExit('archive file without root')
+                      if member.isfile(): mode, data = b'100755' if member.mode & 0o100 else b'100644', tar.extractfile(member).read()
+                      elif member.issym(): mode, data = b'120000', member.linkname.encode('utf-8', 'surrogateescape')
+                      else: raise SystemExit('unsupported archive entry')
+                      quoted = path.encode('utf-8', 'surrogateescape').replace(b'\\', b'\\\\').replace(b'"', b'\\"').replace(b'\n', b'\\n')
+                      out.write(b'M %s inline "%s"\ndata %d\n%s\n' % (mode, quoted, len(data), data))
+                  while stream.read(1 << 20): pass
+              out.write(b'done\n'); out.close()
+              if proc.wait(): raise SystemExit('archive import failed')
+          (scratch / 'main.tgz').unlink()
+          if git('rev-parse', 'refs/archive^{tree}') != tree: raise SystemExit('main archive tree id mismatch')
+          # Only now can any file reach the workspace. Keep only the objects for the later work tree; no history is advanced.
+          git('config', 'core.sparseCheckout', 'true'); git('config', 'core.sparseCheckoutCone', 'true')
+          (scratch / '.git/info/sparse-checkout').write_text('/*\n!/*/\n/.github/\n/data/\n/tools/\n')
+          git('--work-tree=' + workspace, 'read-tree', '--reset', '-u', 'refs/archive')
+          if os.path.lexists(Path(workspace) / '.github/lanes-rest-off'):
+              raise SystemExit('::error title=batch-pr::.github/lanes-rest-off in the verified main checkout disables REST setup; no Git fallback')
+          with open(os.environ['GITHUB_ENV'], 'a') as env:
+              env.write('SETUP_REST=1\n')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write('repo=' + str(scratch) + '\n')
+          print('Main verified over REST: ' + m)
+          PYTHON
+          trap - EXIT   # the work-tree step (or the always-run cleanup) now owns these objects
       - uses: actions/checkout@v4
         id: co1
+        if: ${{ success() && vars.SETUP_REST != '1' }}
         continue-on-error: true
         # Git itself waits and tries again after an HTTP 429 (22 Dec: one refused blob fetch of the sparse checkout killed
         # the job; the action retries its fetch only). Git counts the first request: 3 more tries, 20 s apart or the
@@ -261,11 +372,11 @@ jobs:
             data
             .github
       - name: Main could not be read, wait before try 2
-        if: ${{ steps.co1.outcome == 'failure' }}
+        if: ${{ steps.co1.outcome == 'failure' && vars.SETUP_REST != '1' }}
         run: d=$(( 60 + RANDOM % 60 )); echo "::warning title=batch-pr::the checkout of main failed; try 2 in $d s"; sleep "$d"
       - uses: actions/checkout@v4
         id: co2
-        if: ${{ steps.co1.outcome == 'failure' }}
+        if: ${{ steps.co1.outcome == 'failure' && vars.SETUP_REST != '1' }}
         continue-on-error: true
         env:
           GIT_HTTP_MAX_RETRIES: '4'
@@ -280,10 +391,10 @@ jobs:
             data
             .github
       - name: Main could not be read, wait before try 3
-        if: ${{ steps.co2.outcome == 'failure' }}
+        if: ${{ steps.co2.outcome == 'failure' && vars.SETUP_REST != '1' }}
         run: d=$(( 180 + RANDOM % 120 )); echo "::warning title=batch-pr::the checkout of main failed; try 3 in $d s"; sleep "$d"
       - uses: actions/checkout@v4
-        if: ${{ steps.co2.outcome == 'failure' }}
+        if: ${{ steps.co2.outcome == 'failure' && vars.SETUP_REST != '1' }}
         env:
           GIT_HTTP_MAX_RETRIES: '4'
           GIT_HTTP_RETRY_AFTER: '20'
@@ -560,7 +671,7 @@ jobs:
           done <<< "$got"
           echo "older saves of main's clone dropped: $dropped"
       - name: Main's work tree, for the checks and the batch commit
-        if: ${{ steps.stagger.outputs.past != '1' }}
+        if: ${{ steps.stagger.outputs.past != '1' && vars.SETUP_REST != '1' }}
         timeout-minutes: 45
         env:
           GH_TOKEN: ${{ github.token }}
@@ -575,6 +686,31 @@ jobs:
             (( pause == 0 )) || { echo "main's files not fetched; next try in about ${pause}s"; sleep "$(( pause + RANDOM % 30 ))"; }
           done
           echo "::error title=batch-pr::main's work tree could not be checked out"; exit 1
+      - name: Main's work tree over REST
+        if: ${{ steps.stagger.outputs.past != '1' && vars.SETUP_REST == '1' }}
+        # 4 * 600 + 3 * 240 = 3120 s; 780 s for import/copy and checkout.
+        timeout-minutes: 65
+        env:
+          SETUP_REST_REPO: ${{ steps.setup_rest.outputs.repo }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          LANES_REST: ${{ vars.LANES_REST || '1' }}
+        run: |
+          export GIT_NO_LAZY_FETCH=1
+          trap '[[ -z ${SETUP_REST_REPO:-} ]] || rm -rf -- "$SETUP_REST_REPO"' EXIT
+          # Set the cone without touching the index/work tree (sparse-checkout set would fetch missing blobs).
+          git -C "$WS" config core.sparseCheckout true
+          git -C "$WS" config core.sparseCheckoutCone true
+          mkdir -p "$WS/.git/info"
+          printf '%s\n' '/*' '!/*/' '/.github/' '/data/' '/reductions/' '/statements/' '/tools/' > "$WS/.git/info/sparse-checkout"
+          ROOT=$PWD; source tools/batch_lib.sh; source tools/lane_rest.sh
+          # Four bounded archive attempts, never a Git fallback.
+          LANE_TREE_REST_ONLY=1 lane_tree main
+      - name: Remove REST setup objects
+        if: ${{ always() && vars.SETUP_REST == '1' }}
+        env:
+          SETUP_REST_REPO: ${{ steps.setup_rest.outputs.repo }}
+        run: '[[ -z $SETUP_REST_REPO ]] || rm -rf -- "$SETUP_REST_REPO"'
       # The shared open-batch map (tools/batch_lib.sh build_open_paths): the file lists of the batch heads read by the
       # last jobs on main that saved it (the loop's shard 0 and the site lanes, below), so this job does not start by reading ~4,000 heads again
       # (each job used to start with an empty map, and a site claim then held its receipts until the map was read:

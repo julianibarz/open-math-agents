@@ -143,6 +143,32 @@ lane_tree() {
   local at rows dirs left
   at=$(git -C "$WS" rev-parse -q --verify "$1^{commit}") || return 1
   mapfile -t dirs < <(git -C "$WS" sparse-checkout list 2>/dev/null)
+  # Setup alone: no Git attempt, even if the cache's refusal note expired, or REST fails. Landing is unchanged.
+  if [[ ${LANE_TREE_REST_ONLY:-0} == 1 ]]; then
+    if [[ -e ${GITHUB_WORKSPACE:-$ROOT}/.github/lanes-rest-off || -L ${GITHUB_WORKSPACE:-$ROOT}/.github/lanes-rest-off ]] ||
+        [[ -n $(GIT_NO_LAZY_FETCH=1 git -C "$WS" ls-tree --name-only "$at" -- .github/lanes-rest-off) ]]; then
+      echo "::error title=batch-pr::.github/lanes-rest-off disables REST setup; no Git fallback" >&2; return 1
+    fi
+    BATCH_MAIN_REF=$1 lane_rest_on && lane_notes && (( ${#dirs[@]} > 0 )) && [[ -r $ROOT/.github/read_tree.sh ]] || {
+      echo "::error title=batch-pr::REST setup unavailable (check LANES_REST and the REST tools); no Git fallback" >&2; return 1;
+    }
+    local tree saved
+    tree=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" rev-parse "$at^{tree}") || return 1
+    saved=$(GIT_NO_LAZY_FETCH=1 git -C "${SETUP_REST_REPO:-/nonexistent}" rev-parse 'refs/archive^{tree}' 2>/dev/null) || saved=""
+    if [[ $tree == "$saved" ]]; then
+      # The bootstrap kept the verified archive's objects. Import this tree alone: never its synthetic commit or history.
+      ( set -o pipefail
+        echo "$tree" | git -C "$SETUP_REST_REPO" pack-objects -q --stdout --revs |
+          git -C "$WS" index-pack --stdin > /dev/null
+      ) || return 1
+      rm -rf -- "${SETUP_REST_REPO:?}" || return 1
+    else
+      # A stale tree cannot use the bootstrap's objects: free that disk before downloading another archive.
+      [[ -z ${SETUP_REST_REPO:-} ]] || rm -rf -- "$SETUP_REST_REPO" || return 1
+      GITHUB_SHA=$at bash "$ROOT/.github/read_tree.sh" fill-retry "$WS" >&2 || return 1
+    fi
+    GIT_NO_LAZY_FETCH=1 git -C "$WS" checkout -q "$1"; return
+  fi
   if ! BATCH_MAIN_REF=$1 lane_rest_on || ! lane_notes || (( ${#dirs[@]} == 0 )) || [[ ! -r $ROOT/.github/read_tree.sh ]]; then git -C "$WS" checkout -q "$1"; return; fi
   # (the files at the top as well: a sparse checkout writes them too)
   rows=$( { GIT_NO_LAZY_FETCH=1 git -C "$WS" -c core.quotePath=false ls-tree "$at"

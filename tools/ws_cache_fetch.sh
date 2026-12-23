@@ -22,7 +22,9 @@
 # Exactly one line "ws-cache=<case>" in the log, to count them: fetch-ok (the first try), fetch-retried-ok, stale-kept,
 # damaged (the clone not intact: cloned again), unusable (nothing restored, too old, too many packs, not that clone:
 # cloned again). Never fails the step (exit 0).
+# SETUP_REST=1 (batch-pr.yml, ships off): one fetch, at most 30 s, and note a refusal for lane_tree/the lane's readers.
 set -uo pipefail
+[[ ${SETUP_REST:-0} != 1 ]] || export GIT_NO_LAZY_FETCH=1
 say() { echo "main's cached clone (${RESTORED:-?}): ws-cache=$*"; }
 out() { [[ -n ${GITHUB_OUTPUT:-} ]] && echo "$1" >> "$GITHUB_OUTPUT"; return 0; }
 num() { [[ ${1:-} =~ ^[0-9]{1,10}$ ]] && echo $(( 10#$1 )) || echo "$2"; }
@@ -55,6 +57,7 @@ t0=$(date +%s); deadline=$(( t0 + $(num "${WS_FETCH_BUDGET:-}" 540) ))
 cap=$(num "${WS_FETCH_TIMEOUT:-}" 180); (( cap >= 30 )) || cap=30
 err=$(mktemp); trap 'rm -f "$err"' EXIT
 waits=(60 120 240); t=0; line=""
+if [[ ${SETUP_REST:-0} == 1 ]]; then cap=30; deadline=$(( t0 + cap )); waits=(); fi
 while :; do
   t=$(( t + 1 )); l=$(( deadline - $(date +%s) )); ft=$cap; (( l < ft )) && ft=$l; (( ft >= 30 )) || ft=30
   rc=0; : > "$err"
@@ -71,6 +74,9 @@ while :; do
   sleep "$s"
 done
 if (( rc != 0 )); then
+  if [[ ${SETUP_REST:-0} == 1 ]]; then
+    mkdir -p "$WS/.git/oma-lane" && date +%s > "$WS/.git/oma-lane/git-refused"
+  fi
   # (kept as it is: main where the cache left it, read end to end above)
   g update-ref refs/heads/main "$old" || damaged "main cannot be set to $old"
   out stale=1; out ok=1   # (stale first: a step killed between the two never leaves ok=1 alone, saved as today's)

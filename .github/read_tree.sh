@@ -15,6 +15,9 @@
 #                                from job to job): the repository and its files are written to the current directory.
 #   read_tree.sh fill REPOSITORY  one try, from GitHub's archive alone: every file of GITHUB_SHA into a repository that has this
 #                                commit and its folders already. Nothing else of the repository changes. Exit 1: not read.
+#   read_tree.sh fill-retry REPOSITORY
+#                                setup only: fill with four archive download tries, 30-240 s jittered waits, Retry-After
+#                                honoured up to 240 s. No Git fallback. Other modes retain their existing retry policy.
 #   read_tree.sh sparse [COMMIT [DEPTH]]
 #                                two Git reads: the commit and its folders, then the files that $PATTERNS (sparse-checkout
 #                                lines) selects, all at once. The files are written to the current directory.
@@ -129,15 +132,50 @@ folder_of() { git cat-file commit "$1" | sed -n '1s/^tree //p'; }   # (also when
 
 archive=on
 archive_files() { # the files of $sha, whose commit is here, from GitHub's archive into the current repository
-  api "tarball/$sha" --max-time "$MAX_READ" --speed-limit 1 --speed-time "$SILENCE" | python3 -I -c "$PY" files \
+  { if [[ -n ${1:-} ]]; then cat -- "$1"
+    else api "tarball/$sha" --max-time "$MAX_READ" --speed-limit 1 --speed-time "$SILENCE"; fi; } | python3 -I -c "$PY" files \
     | git -c core.compression=1 fast-import --quiet --done --depth=0 || return 1
   # The files' names, contents and modes, all of them, or this is not the commit under test.
   local want; want=$(folder_of "$sha") && [[ $want =~ ^[0-9a-f]{40}$ ]] || return 1
   if [[ $(folder_of refs/archive) != "$want" ]]; then
-    archive=off; echo "GitHub's archive is not the commit $sha: not used, Git from here on"; return 1
+    archive=off
+    if [[ -n ${1:-} ]]; then echo "GitHub's archive is not the commit $sha: not used, no Git fallback"
+    else echo "GitHub's archive is not the commit $sha: not used, Git from here on"; fi
+    return 1
   fi
   git update-ref -d refs/archive
 }
+archive_retry() ( # Download before importing, so refused transfers cannot accumulate object packs. Always remove scratch.
+  local scratch attempt wait
+  scratch=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/read-tree-XXXXXXXX") || return 1
+  trap 'rm -rf -- "$scratch"' EXIT
+  for attempt in 0 1 2 3; do
+    : > "$scratch/headers"
+    if api "tarball/$sha" --retry 0 --max-time "$MAX_READ" --speed-limit 1 --speed-time "$SILENCE" \
+        --dump-header "$scratch/headers" --output "$scratch/archive"; then
+      archive_files "$scratch/archive"; return
+    fi
+    rm -f -- "$scratch/archive"
+    (( attempt < 3 )) || return 1
+    wait=$(python3 -I - "$scratch/headers" "$attempt" <<'PYTHON'
+import email.utils, random, re, sys, time
+from pathlib import Path
+attempt = int(sys.argv[2])
+delay = random.randint(30 << attempt, 60 << attempt)
+values = re.findall(r'^retry-after:\s*([^\r\n]+)', Path(sys.argv[1]).read_text(), re.I | re.M)
+if values:
+    value = values[-1].strip()
+    try:
+        after = int(value) if value.isdigit() else email.utils.parsedate_to_datetime(value).timestamp() - time.time()
+        delay = min(240, max(delay, after))
+    except (ValueError, TypeError, OverflowError): pass
+print(delay)
+PYTHON
+    ) || return 1
+    echo "Archive read refused (try $((attempt + 1))/4); retry in ${wait}s."
+    sleep "$wait"
+  done
+)
 archive_read() { # one try, in the current, empty repository: the commit, then its files
   local rc=0; put commit "$sha" || rc=$?
   if (( rc == 2 )); then archive=off; echo "The commit $sha cannot be made again from the API's answer: Git from here on"; fi
@@ -210,9 +248,10 @@ whole() {
 }
 
 case ${1:-} in
-  fill)
+  fill|fill-retry)
     cd "${2:?}" && folder_of "$sha" > /dev/null || die "no repository with the commit $sha"
-    archive_files || { git update-ref -d refs/archive || true; rm -f -- "$(git rev-parse --absolute-git-dir)"/fast_import_crash_*; echo "The files of $sha were not read from GitHub's archive."; exit 1; }
+    read_archive=archive_files; [[ $1 != fill-retry ]] || read_archive=archive_retry
+    "$read_archive" || { git update-ref -d refs/archive || true; rm -f -- "$(git rev-parse --absolute-git-dir)"/fast_import_crash_*; echo "The files of $sha were not read from GitHub's archive."; exit 1; }
     echo "The files of $sha, from GitHub's archive (${SECONDS}s)." ;;
   share) share "${2:?}" ;;
   whole) whole ;;
@@ -236,5 +275,5 @@ case ${1:-} in
     rm -f "$list"
     git checkout -q --force --detach "$sha"   # (a file still missing is an error here, never a read)
     [[ $(git rev-parse HEAD) == "$sha" ]] || die "not the commit under test" ;;
-  *) die "usage: read_tree.sh share OUT | whole | fill REPOSITORY | sparse [COMMIT [DEPTH]]" ;;
+  *) die "usage: read_tree.sh share OUT | whole | fill REPOSITORY | fill-retry REPOSITORY | sparse [COMMIT [DEPTH]]" ;;
 esac
