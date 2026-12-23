@@ -37,6 +37,15 @@ been granted before the transition. Any later claim/landing follows main's exist
 The other team must decide whether a different policy is wanted; this port adds none of the
 credit-final-at-mirror changes.
 
+## Known issues
+
+From the ON-fix r2 reviews (fresh Codex LGTM, Neon LGTM; no content, wrong-skip or OFF P1):
+- (liveness, Codex) the merger-cadence hold's start time is per LIVE, so a main that keeps moving can prolong it.
+  Fix: persist the first cadence-only hold time across LIVE changes and passes, and expire it after a bounded
+  interval; lost-push recovery stays fail-closed.
+- (P2, Codex) `credit_owed` in the summary (lib/submitstore.ts ~2978) still counts requeued/rejected rows whose
+  preserved `credit='owed'` label `owed()` excludes; separate those labels from the payable backlog.
+
 ## Go-live preconditions
 
 Keep the receipt/row sequence check (`rcs == rseq`, enforced by this script) and the `flagged_on LIVE` gate in the
