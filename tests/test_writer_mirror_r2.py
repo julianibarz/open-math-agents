@@ -1372,6 +1372,12 @@ python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
             self.assertFalse((self.root / 'writer-block-main').exists())
 
     def test_expired_unlanded_attempt_drains_all_lanes_within_four_passes(self):
+        self.expired_unlanded_drain(OTHER)
+
+    def test_expired_unlanded_attempt_drains_after_ordinary_main_advance(self):
+        self.expired_unlanded_drain(HEAD)
+
+    def expired_unlanded_drain(self, main):
         publisher = self.publisher()
         publisher.main_lock = self.root / 'main.lock'
         publisher.auth_ready = True
@@ -1384,15 +1390,16 @@ python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
         deadline = self.root / writer.HANDOFF_DEADLINE
         deadline.write_text(f'{NOW - 1}\n')
         (self.root / 'writer-block-main').touch()
+        tips = {writer.MAIN: main, writer.JOURNAL: plan['journal_before'],
+                writer.OWNER: plan['owner_before']}
+        observed = dict(tips, **{writer.OWNER: 'f' * 40})
 
         def store(sql):
-            if 'DELETE FROM merger_handoff.attempt' in sql:
+            if 'merger_handoff.release_fenced(' in sql:
                 self.assertIs(staged[0], plan)
-                self.assertIn('FOR UPDATE', sql)
-                self.assertIn('a.sole', sql)
-                for field in ('main_before', 'main_after', 'journal_before', 'journal_after',
-                              'owner_before', 'owner_after'):
-                    self.assertIn(f'a.{field} IS NOT DISTINCT FROM {writer.literal(plan[field])}', sql)
+                self.assertEqual(sql, f'SELECT merger_handoff.release_fenced('
+                                 f'{writer.literal(observed[writer.OWNER])}, '
+                                 f'{writer.literal(observed[writer.JOURNAL])});')
                 releases.append(sql)
                 staged[0] = None
             else:
@@ -1411,10 +1418,9 @@ python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
         with patch.object(writer, 'publisher_control', return_value=None), \
                 patch.object(writer, 'current_plan', side_effect=lambda: staged[0]), \
                 patch.object(publisher.mirror, 'refresh', side_effect=mirror.Hold('mirror down')), \
-                patch.object(publisher.mirror, 'sync', return_value={
-                    writer.MAIN: plan['main_before'], writer.JOURNAL: plan['journal_before'],
-                    writer.OWNER: plan['owner_before']}) as live, \
-                patch.object(writer, 'fence', side_effect=AssertionError('new fence after handoff')), \
+                patch.object(publisher.mirror, 'sync', return_value=tips) as live, \
+                patch.object(writer, 'fence', return_value=observed[writer.OWNER]) as fence, \
+                patch.object(writer, 'remote_tips', return_value=observed) as reread, \
                 patch.object(writer, 'store_members', side_effect=AssertionError('confirmed unlanded push')), \
                 patch.object(writer, 'store', side_effect=store), \
                 patch.object(writer, 'waiting', return_value=rows), \
@@ -1427,6 +1433,8 @@ python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
             drain.assert_called_once()
             self.assertFalse(deadline.exists(), 'settlement must not renew the handoff')
             live.assert_called_once_with({}, read_all=True, fetch=False)
+            fence.assert_called_once_with(self.repo, tips)
+            reread.assert_called_once_with(self.repo)
             self.assertEqual(restored.call_count, len(rows))
         self.assertEqual(len(releases), 1)
         self.assertIsNone(staged[0])
@@ -1435,7 +1443,6 @@ python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
         self.assertEqual(outcomes, {1: 'retry', 4: 'retry', 2: 'returned publisher-off',
                                     3: 'returned publisher-off', 5: 'returned publisher-off',
                                     6: 'returned publisher-off'})
-        self.assertTrue(any('unlanded' in call.args[0] for call in publisher.log.call_args_list))
 
     def test_slow_recovery_without_live_refs_keeps_attempt_after_handoff(self):
         publisher = self.publisher()
@@ -1458,31 +1465,39 @@ python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
         self.assertFalse((self.root / 'writer-block-main').exists())
         self.assertIn('attempt retained', publisher.log.call_args.args[0])
 
-    def test_expired_unlanded_retirement_requires_unchanged_refs_and_store_ack(self):
+    def test_expired_unlanded_retirement_requires_fence_live_reads_and_store_ack(self):
         plan = self.plan()
         before = {writer.MAIN: plan['main_before'], writer.JOURNAL: plan['journal_before'],
                   writer.OWNER: plan['owner_before']}
-        for changed in (*writer.REFS, 'store'):
-            with self.subTest(changed=changed):
+        for failure in ('fence', 'live', 'store', 'store-error'):
+            with self.subTest(failure=failure):
                 publisher = self.publisher()
                 tips = dict(before)
-                if changed in writer.REFS:
-                    tips[changed] = plan['owner_after']
+                observed = dict(tips, **{writer.OWNER: 'f' * 40, writer.JOURNAL: HEAD})
                 deadline = self.root / writer.HANDOFF_DEADLINE
                 deadline.write_text(f'{NOW - 1}\n')
+                error = RuntimeError('unavailable')
                 with patch.object(writer, 'publisher_control', return_value=None), \
                         patch.object(publisher.mirror, 'sync', return_value=tips), \
                         patch.object(writer, 'reconcile', return_value=False), \
-                        patch.object(writer, 'fence', side_effect=AssertionError('new fence after handoff')), \
-                        patch.object(writer, 'store', return_value='f') as store:
-                    publisher._recover(plan)
+                        patch.object(writer, 'fence', return_value=observed[writer.OWNER],
+                                     side_effect=error if failure == 'fence' else None), \
+                        patch.object(writer, 'remote_tips', return_value=observed,
+                                     side_effect=error if failure == 'live' else None), \
+                        patch.object(writer, 'store', return_value='f',
+                                     side_effect=error if failure == 'store-error' else None) as store:
+                    with self.assertRaisesRegex(RuntimeError, 'unavailable') if failure != 'store' else nullcontext():
+                        publisher._recover(plan)
                 self.assertEqual(publisher.inflight, plan)
                 self.assertEqual(deadline.read_text(), f'{NOW - 1}\n')
                 self.assertFalse((self.root / 'writer-block-main').exists())
-                self.assertIn('attempt retained', publisher.log.call_args.args[0])
-                self.assertEqual(store.call_count, int(changed == 'store'))
+                if failure != 'store-error':
+                    self.assertIn('attempt retained', publisher.log.call_args.args[0])
+                self.assertEqual(store.call_count, int(failure.startswith('store')))
+                if store.called:
+                    self.assertIn(writer.literal(observed[writer.JOURNAL]), store.call_args.args[0])
 
-    def test_already_fenced_attempt_retires_after_handoff_and_clears_deadline(self):
+    def test_retirement_keeps_deadline_through_exit_and_store_blip_until_drain(self):
         publisher = self.publisher()
         deadline = self.root / writer.HANDOFF_DEADLINE
         deadline.write_text(f'{NOW - 1}\n')
@@ -1495,6 +1510,21 @@ python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
             publisher._recover(self.plan())
         self.assertIn('merger_handoff.release_fenced(', store.call_args.args[0])
         self.assertIsNone(publisher.inflight)
+        self.assertEqual(deadline.read_text(), f'{NOW - 1}\n')
+        with patch.object(writer, 'publisher_control', return_value=None), \
+                patch.object(writer, 'current_plan', return_value=None) as staged:
+            publisher.shutdown_barrier()
+            restarted = self.publisher()
+            staged.side_effect = RuntimeError('store down')
+            with self.assertRaisesRegex(RuntimeError, 'store down'):
+                restarted.step()
+            self.assertEqual(deadline.read_text(), f'{NOW - 1}\n')
+            self.assertFalse((self.root / 'writer-block-main').exists())
+            staged.side_effect = None
+            with patch.object(writer, 'store', return_value=''), patch.object(writer, 'waiting', return_value=[]), \
+                    patch.object(writer, 'return_to_review'), patch.object(writer, 'return_lane'):
+                restarted.step()
+            self.assertTrue(restarted.drained)
         self.assertFalse(deadline.exists())
         self.assertFalse((self.root / 'writer-block-main').exists())
 

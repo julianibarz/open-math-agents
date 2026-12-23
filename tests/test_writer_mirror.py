@@ -378,6 +378,120 @@ class MirrorTest(unittest.TestCase):
             self.assertTrue(writer.landed(self.repo, plan, tips, True))
         self.assertFalse(any('fetch' in c.args for c in calls.call_args_list))
 
+    def test_expired_handoff_inflight_push_beats_fence_and_gets_credit(self):
+        self.expired_handoff_race(push_wins=True)
+
+    def test_expired_handoff_fence_rejects_late_atomic_push_before_drain(self):
+        self.expired_handoff_race(push_wins=False)
+
+    def expired_handoff_race(self, *, push_wins):
+        plan, pub = self.plan(), self.publisher()
+        pub.auth_ready = True
+        pub.log, pub.hand_off_credit = Mock(), Mock()
+        staged, credits, released, retried = [plan], {}, [], []
+        deadline = self.root / writer.HANDOFF_DEADLINE
+        deadline.write_text(f'{int(time.time()) - 1}\n')
+        (self.root / 'writer-block-main').touch()
+        # Pause receive-pack after it has the atomic push, before updating refs.
+        hook = self.remote / 'hooks/pre-receive'
+        hook.write_text('''#!/bin/sh
+while read old new ref; do
+    if [ "$ref" = refs/heads/main ]; then
+        : > push-waiting
+        tries=0
+        while [ ! -e accept-push ]; do
+            [ "$tries" -lt 500 ] || exit 1
+            tries=$((tries + 1))
+            sleep 0.02
+        done
+    fi
+done
+''')
+        hook.chmod(0o755)
+        before = {ref: plan[name + '_before'] for ref, name in zip(writer.REFS, ('main', 'journal', 'owner'))}
+        after = {ref: plan[name + '_after'] for ref, name in zip(writer.REFS, ('main', 'journal', 'owner'))}
+        command = ['git', '-C', str(self.repo), 'push', '--atomic',
+                   *(f'--force-with-lease={ref}:{before[ref]}' for ref in writer.REFS), 'origin',
+                   *(f'{after[ref]}:{ref}' for ref in writer.REFS)]
+        push = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+        def accept():
+            (self.remote / 'accept-push').touch()
+            return push.communicate(timeout=15)
+
+        self.addCleanup(accept)
+        end = time.monotonic() + 5
+        while not (self.remote / 'push-waiting').exists() and time.monotonic() < end:
+            time.sleep(0.01)
+        self.assertTrue((self.remote / 'push-waiting').exists(), 'atomic push did not reach receive-pack')
+        self.assertIsNone(push.poll())
+        real_fence = writer.fence
+
+        def fence(repo, tips):
+            self.assertFalse((self.root / 'writer-block-main').exists())
+            self.assertEqual(tips, before)
+            if push_wins:
+                accept()
+                self.assertEqual(push.returncode, 0)
+            return real_fence(repo, tips)
+
+        def store(query):
+            if 'merger_handoff.confirm(' in query:
+                self.assertTrue(push_wins)
+                self.assertIs(staged[0], plan)
+                credits.update({member['id']: member['merge'] for member in plan['members']})
+                staged[0] = None
+                return 't'
+            if 'merger_handoff.release_fenced(' in query:
+                self.assertFalse(push_wins)
+                self.assertIsNone(push.poll(), 'the old push is still in flight at retirement')
+                observed = writer.remote_tips(self.repo)
+                self.assertNotIn(observed[writer.OWNER], (plan['owner_before'], plan['owner_after']))
+                self.assertEqual(observed[writer.MAIN], before[writer.MAIN])
+                self.assertEqual(observed[writer.JOURNAL], before[writer.JOURNAL])
+                self.assertIn(writer.literal(observed[writer.OWNER]), query)
+                self.assertIn(writer.literal(observed[writer.JOURNAL]), query)
+                released.append(query)
+                staged[0] = None
+                _, stderr = accept()
+                self.assertNotEqual(push.returncode, 0)
+                self.assertIn(writer.OWNER, stderr)
+                self.assertEqual(writer.remote_tips(self.repo), observed, 'late atomic push changed refs')
+                return 't'
+            self.assertIn('merger_handoff.waiting()', query)
+            self.assertIsNone(staged[0])
+            return ''
+
+        with patch.object(writer, 'publisher_control', return_value=None), \
+                patch.object(writer, 'current_plan', side_effect=lambda: staged[0]), \
+                patch.object(pub.mirror, 'refresh'), \
+                patch.object(writer, 'fence', side_effect=fence), \
+                patch.object(writer, 'store', side_effect=store), \
+                patch.object(writer, 'waiting', side_effect=lambda: [] if credits else plan['members']), \
+                patch.object(writer, 'return_to_review', side_effect=lambda root, rows, reason: retried.extend(rows)), \
+                patch.object(writer, 'return_lane'), patch.object(writer, 'record_publications', return_value=True), \
+                patch.object(writer, 'restore_completed'):
+            if push_wins:
+                # The fence loses its lease; retain the attempt until the next live read confirms it.
+                with self.assertRaises(subprocess.CalledProcessError):
+                    pub._recover(plan)
+                self.assertIs(staged[0], plan)
+                self.assertEqual(released, [])
+                self.assertEqual(retried, [])
+                self.assertIn('attempt retained', pub.log.call_args.args[0])
+            else:
+                pub._recover(plan)
+            for _ in range(2):
+                pub.step()
+                self.assertFalse((self.root / 'writer-block-main').exists())
+        self.assertIsNone(staged[0])
+        self.assertTrue(pub.drained)
+        self.assertFalse(deadline.exists())
+        self.assertEqual(credits, {1: plan['main_after']} if push_wins else {})
+        self.assertEqual(len(released), 0 if push_wins else 1)
+        self.assertEqual(retried, [] if push_wins else plan['members'])
+        self.assertEqual(pub.hand_off_credit.call_count, int(push_wins))
+
     def test_transport_timeouts_are_bounded_and_default_limits_unchanged(self):
         pub = self.publisher()
         pub.gap = 600

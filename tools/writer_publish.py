@@ -3069,9 +3069,9 @@ class SolePublisher:
         if self.mirror is not None and config is None:
             self.tips = None  # Ordinary writers may advance main throughout the handoff.
             if (self.root / HANDOFF_DEADLINE).exists() and time.time() >= mirror_barrier(self.root):
-                # An old push cannot still run. Keep its plan/credit evidence
-                # for later reconciliation, but never fence ordinary writers
-                # after handing main back, even if the store/mirror is down.
+                # Keep the plan/credit evidence until reconciliation or owner
+                # fencing, but let ordinary writers resume even if recovery
+                # cannot yet reach the store or remote.
                 for name in LEGACY_WRITER_FILES:
                     (self.root / name).unlink(missing_ok=True)
                 # Expiry releases the barrier, not recovery or the drain below.
@@ -3237,8 +3237,8 @@ class SolePublisher:
     def recover(self, plan):
         """A staged attempt from a lost reply or a previous process: reconcile it or fence it (028 semantics), under the
         runner's main lock (as the dedicated writer's recovery): no ordinary push runs between the read of the remote
-        and the fence. Mirror handoff expiry allows reconciliation or retirement of an unchanged attempt,
-        without restoring the barrier or issuing a new fence."""
+        and the fence. After mirror handoff expiry, fencing moves only the owner ref:
+        ordinary writers keep main, and retirement still requires the store's attempt-age hold."""
         if self.mirror is not None:
             self.inflight, self.tips = plan, None
             # Bundle downloads/maintenance must not hold the shared main lock.
@@ -3298,35 +3298,20 @@ class SolePublisher:
             if (self.mirror is not None and publisher_control(self.root, self.deadline) is None
                     and (root / HANDOFF_DEADLINE).exists() and time.time() >= mirror_barrier(root)):
                 self.barrier(False)
-                before = {MAIN: plan['main_before'], JOURNAL: plan['journal_before'], OWNER: plan['owner_before']}
-                if tips == before:
-                    # The push lifetime is over and fresh live refs prove it never landed.
-                    # Retire only this sole attempt, under the same store lock as stage().
-                    # Leave its undecided rows for drain() and their normal publisher-off outcome.
-                    fields = ('main_before', 'main_after', 'journal_before', 'journal_after',
-                              'owner_before', 'owner_after')
-                    match = ' AND '.join(f'a.{name} IS NOT DISTINCT FROM '
-                                         f'{literal(plan[name]) if plan[name] else "NULL"}' for name in fields)
-                    if store('SET synchronous_commit = on;\n'
-                             'WITH locked AS MATERIALIZED (SELECT singleton FROM merger_handoff.publisher '
-                             'WHERE singleton FOR UPDATE), released AS (DELETE FROM merger_handoff.attempt a '
-                             f'USING locked l WHERE a.singleton = l.singleton AND a.sole AND {match} '
-                             'RETURNING a.singleton) UPDATE merger_handoff.publisher p '
-                             'SET settled_at = clock_timestamp() FROM released r '
-                             'WHERE p.singleton = r.singleton RETURNING true;') == 't':
-                        self.inflight = None
-                        (root / HANDOFF_DEADLINE).unlink(missing_ok=True)
-                        self.log('expired handoff: unlanded attempt retired; rows ready for publisher-off drain')
-                        return
-                self.log('expired handoff: attempt retained pending unchanged live refs and store settlement')
-                return
             if self.owner and self.owner != tips[OWNER]:
                 raise RuntimeError('publisher lost ownership')
-            self.owner = fence(repo, tips)
-            observed = remote_tips(repo)
+            try:
+                self.owner = fence(repo, tips)
+                observed = remote_tips(repo)
+            except (writer_mirror.Hold, OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                if self.mirror is not None:
+                    self.log('recovery fence or live refs unavailable; attempt retained')
+                raise
             if reconcile(repo, plan, observed, True):
                 self.settled(plan, observed)
                 return
+            if self.mirror is not None:
+                tips = observed  # Retirement must use the journal read after fencing.
         elif self.owner not in (None, tips[OWNER], plan['owner_before']):
             raise RuntimeError('publisher lost ownership')
         else:
@@ -3336,7 +3321,9 @@ class SolePublisher:
             self.inflight = None
             if self.mirror is not None:
                 self.barrier(False)
-                (root / HANDOFF_DEADLINE).unlink(missing_ok=True)
+                # Keep the expired deadline through shutdown/store blips until drain() finishes.
+                if publisher_control(root, self.deadline) is not None:
+                    (root / HANDOFF_DEADLINE).unlink(missing_ok=True)
         elif self.mirror is not None:
             self.log('recovery fence not yet settled; attempt retained, retry in 10s')
 
