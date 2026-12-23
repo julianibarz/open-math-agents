@@ -1,12 +1,15 @@
-Implemented only the two round-6 P1 fixes locally on `claude/tenx-publisher-on-fixes`; HEAD remains `63a7d60df722`.
+Implemented only round-7 P1 locally on `claude/tenx-publisher-on-fixes`; HEAD remains `fa43af45d24`.
 
-- `tools/merger_loop.sh`: stale-barrier cleanup runs after durable-store detection and only with control OFF and no dedicated store. Dedicated-store startup raises the barrier regardless of the mirror switch, with a non-renewing 330-second deadline even when the old barrier lacked one. Live control never clears it.
-- `tools/writer_publish.py`: recovery fetches only MAIN and, when needed, JOURNAL refs, never unpushed expected OIDs. `landed()` requires only the observed commit locally and returns false when the expected commit is absent from its first-parent history.
-- `tests/test_merger_loop.sh`: covers switch unset/0/1, blocked ordinary transport until inspection, deadline-less stale barriers, expiry without renewal, and control ON with/without a dedicated store.
-- `tests/test_writer_mirror_r2.py`: adds a real local Git regression with unpushed M1/J1 absent from origin and the replacement runner after ordinary main/journal advancement. It verifies ref-only fetching, not-landed decisions for main and journal, fencing, release, and all-lane drain; store/fence responses are mocked.
+Files changed:
+
+- `tools/merger_loop.sh`: writes `publisher-handoff-until` only with `OMA_PUBLISHER_MIRROR=1`; removes a stale deadline at startup when unset/0. Dedicated-store startup still raises `writer-block-main`. Startup barrier cleanup still requires control OFF and no dedicated store.
+- `tools/merger_spacing.sh`: enforces/expires the deadline only in mirror mode. Switch-off calls ignore stale deadlines; live control prevents shell expiry.
+- `tests/test_merger_loop.sh`, `tests/test_merger_spacing.sh`, `tests/test_writer_mirror_r2.py`: cover Neon A/B/C for unset/0, stale-deadline removal/ignoring, control-ON protection, and mirror crash expiry. Updated the old Python expectation that switch-off expired the barrier.
 - `NOTES.md`: this summary.
 
-Switches/defaults: no new switches. `OMA_PUBLISHER_MIRROR` remains OFF by default; the Python recovery changes require `1`. The restored startup barrier requires `OMA_DEDICATED_WRITER_STORE=1` independently of the mirror switch. Stale cleanup requires control OFF and no dedicated store. `OMA_MIRROR_FINAL_CREDIT` remains OFF.
+Switches/defaults: no new switches. `OMA_PUBLISHER_MIRROR` remains OFF by default. Mirror-only startup deadlines remain 330 seconds and are not renewed on restart. With the switch off, the dedicated-store barrier is released by `writer_publish.py`, without timer-based shell cleanup. `OMA_MIRROR_FINAL_CREDIT` remains OFF. `writer_publish.py` is unchanged, preserving the round-6 recovery fix.
+
+Compared against `59ae453` using both revisions' startup/spacing code and real non-mirror publisher methods, with mocked store responses and simulated shell time: **6 lifecycle comparisons passed** (Neon A/B/C × switch unset/0). At startup the dedicated barrier is raised; after an hour of control ON followed by OFF, or after 331 seconds of legacy publisher ownership, the barrier/claims remain until publisher release. Normal-run deadline files are absent in both revisions. On restart with an old mirror deadline, `59ae453` leaves it inert; this fix removes it. Barrier/claims lifecycles match. Mirror regressions still confirm deadline creation, no restart renewal, and crash expiry with control OFF.
 
 | Offline Python suite | Passed | Skipped | Failed |
 | --- | ---: | ---: | ---: |
@@ -16,14 +19,24 @@ Switches/defaults: no new switches. `OMA_PUBLISHER_MIRROR` remains OFF by defaul
 | `test_writer_finalize.py` | 32 | 0 | 0 |
 | `test_writer_publish_on.py` | 8 | 0 | 0 |
 | `run_publisher_offline.py` | 169 | 74 | 0 |
-| **Total** | **349** | **74** | **0** |
+| `test_writer_reserve.py` | 3 | 0 | 0 |
+| `test_writer_credit.py` (offline subset) | 26 | 13 | 1 |
+| **Total** | **378** | **87** | **1** |
 
-Python suites ran with `TMPDIR="$PWD" GIT_ALLOW_PROTOCOL=file GIT_NO_LAZY_FETCH=1 OMA_TEST_HANDOFF_DB=0 python3 -B -I tests/<suite>.py`.
+Python runs used `TMPDIR="$PWD" GIT_ALLOW_PROTOCOL=file GIT_NO_LAZY_FETCH=1 OMA_TEST_HANDOFF_DB=0`, with `python3 -B -I`; lifecycle database tests were also disabled. The reserve suite passed after putting the already-installed GNU `date` on PATH (macOS `date` lacks `-d`). Credit ran with four socket/proxy cases excluded. The standard offline runner excluded five HTTPS-server cases.
 
-Shell suites: **4 passed, 0 failed** — `test_merger_loop.sh` (16 startup/export cases plus 3 checkpoint cases), `test_merger_spacing.sh` (existing spacing checks plus 4 handoff cases), `test_merger_warm_restore.sh`, and `test_pending_publish.sh`. Fixtures stayed under the worktree via `TMPDIR="$PWD"`.
+The credit failure is unrelated to this change: `test_run_capped_also_stops_what_gnu_timeout_started` takes about 6 seconds against a <4-second assertion on this Mac. It reproduced in isolation; the tested credit implementation and test are unchanged from HEAD. Its descendant cleanup uses Linux `/proc`, unavailable here. Left outside this P1's scope.
 
-Also passed: `bash -n` for the changed shell tool/test, in-memory syntax compilation of the changed Python tool/test, and `git diff --check`.
+All **4 requested merger shell suites passed**:
 
-Open questions: none. Offline limits: 74 PostgreSQL-dependent cases skipped; five HTTPS-server cases excluded. Live PostgreSQL/GitHub/R2 integration was not exercised. All requested offline suites ran.
+- `test_merger_loop.sh`: 20 startup/export cases + 3 checkpoint cases.
+- `test_merger_spacing.sh`: existing spacing checks + 6 handoff cases.
+- `test_merger_warm_restore.sh` and `test_pending_publish.sh`: passed.
 
-No network access, installations, repository commit/push, or PR creation. Disposable test fixtures, logs, and the generated `xcrun_db` cache were removed. An eventual `[infra]` PR requires maintainer/manual merge.
+Also attempted both additional writer shell suites: `test_writer_trial.sh` passed its trial-control checks but could not finish supervisor checks, and `test_writer_admission_shadow.sh` could not run its worker checks, because `flock` is not installed. No dependencies were installed.
+
+Passed: shell syntax checks for changed tools/tests, in-memory compilation of the changed Python test, and `git diff --check`. All fixtures stayed inside the worktree. Disposable fixtures/logs and the generated `xcrun_db` cache were removed.
+
+Open questions: none for P1. Offline limits: 87 PostgreSQL-dependent Python cases skipped, 9 socket/HTTPS cases excluded, and the two additional writer shell suites blocked as above; their live database phase was not run. Live PostgreSQL/GitHub/R2 integration was not exercised.
+
+No network access, installations, repository commit/push, or PR creation. An eventual `[infra]` PR requires maintainer/manual merge.

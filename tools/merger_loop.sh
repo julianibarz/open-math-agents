@@ -1671,6 +1671,9 @@ if [[ -z ${MERGER_RESUME:-} ]]; then
   fi
 fi
 # Ownership must be known before dropping a barrier left by a previous runner.
+if [[ ${OMA_PUBLISHER_MIRROR:-0} != 1 ]]; then
+  rm -f "$ROOT/publisher-handoff-until" || exit 1
+fi
 if [[ ${OMA_DEDICATED_WRITER_STORE:-} != 1 && -e "$ROOT/writer-block-main" ]] && ! publisher_requested; then
   rm -f "$ROOT/writer-block-main" || exit 1
   echo 'merger: publisher control off and no durable store; cleared stale writer-block-main'
@@ -1683,9 +1686,9 @@ if [[ -n ${OMA_WRITER_PG_URL:-} && ${OMA_DEDICATED_WRITER_STORE:-} == 1 ]]; then
   if [[ -z ${MERGER_RESUME:-} ]]; then
     date +%s > /tmp/oma-last-group-push || exit 1
   fi
-  # Match writer_publish.HANDOFF_SECONDS, even if the publisher never starts.
+  # Mirror only: match writer_publish.HANDOFF_SECONDS, even if the publisher never starts.
   # Keep an existing deadline: a restart must not renew an unfinished handoff.
-  if [[ ! -e "$ROOT/publisher-handoff-until" ]]; then
+  if [[ ${OMA_PUBLISHER_MIRROR:-0} == 1 && ! -e "$ROOT/publisher-handoff-until" ]]; then
     printf '%s\n' "$(( $(date +%s) + 330 ))" > "$ROOT/publisher-handoff-until.tmp" &&
       mv -f "$ROOT/publisher-handoff-until.tmp" "$ROOT/publisher-handoff-until" || exit 1
   fi

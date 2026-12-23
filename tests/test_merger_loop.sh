@@ -6,9 +6,12 @@ ROOT=$(mktemp -d)
 trap 'rm -rf "$ROOT"' EXIT
 loop="$repo/tools/merger_loop.sh"
 settings=$(sed -n '/^MERGER_READER_FILES=(/,/^fi$/p' "$loop")
+clear_deadline=$(sed -n '/^if \[\[ ${OMA_PUBLISHER_MIRROR:-0} != 1 \]\]/,/^fi$/p' "$loop")
 clear_barrier=$(sed -n '/^if \[\[ ${OMA_DEDICATED_WRITER_STORE:-} != 1 /,/^fi$/p' "$loop")
 startup=$(awk '/^if \[\[ -n \$\{OMA_WRITER_PG_URL:-\}/ {on=1} on {print} on && /^fi$/ {exit}' "$loop")
-[[ $settings == *OMA_LANE_OBJECT_DIR* && $startup == *writer-block-main* && $clear_barrier == *publisher_requested* ]]
+[[ $settings == *OMA_LANE_OBJECT_DIR* && $startup == *writer-block-main* &&
+   $clear_barrier == *publisher_requested* && $clear_deadline == *publisher-handoff-until* ]]
+start_writer() { eval "$clear_deadline"; eval "$clear_barrier"; eval "$startup"; }
 export OMA_WRITER_PG_URL=fixture OMA_DEDICATED_WRITER_STORE=1 MERGER_RESUME=1
 psql() { return 99; }  # Presence check only; startup must never call it.
 source "$repo/tools/merger_spacing.sh"
@@ -24,43 +27,57 @@ grace=$(sed -n 's/^HANDOFF_SECONDS = \([0-9]*\).*/\1/p' "$repo/tools/writer_publ
 [[ $grace == 330 ]]
 
 # Dedicated-store startup blocks ordinary pushes until inspection, with any mirror switch.
-# A deadline-less stale barrier gets the same non-renewing, bounded handoff.
+# Only mirror startup supplies a non-renewing, bounded handoff.
 for switch in unset 0 1; do
   if [[ $switch == unset ]]; then unset OMA_PUBLISHER_MIRROR; else OMA_PUBLISHER_MIRROR=$switch; fi
   OMA_DEDICATED_WRITER_STORE=1
-  rm -f "$ROOT/writer-block-main" "$ROOT/publisher-handoff-until" "$ROOT/base/.github/merger-publisher"
+  rm -f "$ROOT/writer-block-main" "$ROOT/writer-has-claims" "$ROOT/publisher-handoff-until" "$ROOT/base/.github/merger-publisher"
   printf '0\n' > "$OMA_WRITER_CLOCK"
-  eval "$clear_barrier"
-  eval "$startup"
+  start_writer
   [[ -e $ROOT/writer-block-main ]]
+  if [[ $switch == 1 ]]; then
+    [[ $(cat "$ROOT/publisher-handoff-until") == "$((fixture_now + grace))" ]]
+  else
+    [[ ! -e $ROOT/publisher-handoff-until ]]
+  fi
   if writer_transport touch "$ROOT/pushed"; then exit 1; fi
   [[ ! -e $ROOT/pushed ]]
   rm "$ROOT/writer-block-main"  # The store inspector releases an empty attempt.
   writer_transport touch "$ROOT/pushed"
-  rm "$ROOT/pushed" "$ROOT/publisher-handoff-until"
+  rm -f "$ROOT/pushed" "$ROOT/publisher-handoff-until"
 
   touch "$ROOT/writer-block-main"
-  eval "$clear_barrier" > "$ROOT/log"
+  start_writer > "$ROOT/log"
   [[ -e $ROOT/writer-block-main && ! -s $ROOT/log ]]
-  eval "$startup"
-  read -r until < "$ROOT/publisher-handoff-until"
-  (( until == fixture_now + grace ))
-  fixture_now=$((until + 1))
-  eval "$startup"
-  [[ $(cat "$ROOT/publisher-handoff-until") == "$until" ]]
-  if merger_publisher_use; then exit 1; fi
-  [[ ! -e $ROOT/writer-block-main ]]
-  printf '0\n' > "$OMA_WRITER_CLOCK"
-  writer_transport true
+  if [[ $switch == 1 ]]; then
+    read -r until < "$ROOT/publisher-handoff-until"
+    (( until == fixture_now + grace ))
+    fixture_now=$((until + 1))
+    start_writer
+    [[ $(cat "$ROOT/publisher-handoff-until") == "$until" ]]
+    if merger_publisher_use; then exit 1; fi
+    [[ ! -e $ROOT/writer-block-main ]]
+    printf '0\n' > "$OMA_WRITER_CLOCK"
+    writer_transport true
+  else
+    # Neon B: a live legacy Publisher keeps its files past 330 s with control OFF.
+    touch "$ROOT/writer-has-claims" "$ROOT/writer-next-push" "$ROOT/writer-publisher-ready"
+    fixture_now=$((fixture_now + grace + 1))
+    if merger_publisher_use; then exit 1; fi
+    [[ -e $ROOT/writer-block-main && -e $ROOT/writer-has-claims &&
+       -e $ROOT/writer-next-push && -e $ROOT/writer-publisher-ready && ! -e $ROOT/publisher-handoff-until ]]
+    if writer_transport touch "$ROOT/pushed"; then exit 1; fi
+    [[ ! -e $ROOT/pushed ]]
+  fi
 
   # With no durable store, control-off startup clears a stale deadline-less barrier.
   OMA_DEDICATED_WRITER_STORE=0
-  rm "$ROOT/publisher-handoff-until"
+  rm -f "$ROOT/publisher-handoff-until"
+  if [[ $switch != 1 ]]; then printf '%s\n' "$((fixture_now - 1))" > "$ROOT/publisher-handoff-until"; fi
   touch "$ROOT/writer-block-main"
-  eval "$clear_barrier" > "$ROOT/log"
+  start_writer > "$ROOT/log"
   [[ ! -e $ROOT/writer-block-main ]]
   grep -qx 'merger: publisher control off and no durable store; cleared stale writer-block-main' "$ROOT/log"
-  eval "$startup"
   [[ ! -e $ROOT/writer-block-main && ! -e $ROOT/publisher-handoff-until ]]
 
   # Live control never clears a barrier, even after its deadline or without a store.
@@ -69,11 +86,30 @@ for switch in unset 0 1; do
   for store in 0 1; do
     OMA_DEDICATED_WRITER_STORE=$store
     touch "$ROOT/writer-block-main"
-    eval "$clear_barrier" > "$ROOT/log"
-    eval "$startup"
+    start_writer > "$ROOT/log"
     merger_publisher_use
     [[ -e $ROOT/writer-block-main && ! -s $ROOT/log ]]
+    if [[ $switch != 1 ]]; then [[ ! -e $ROOT/publisher-handoff-until ]]; fi
   done
+  if [[ $switch != 1 ]]; then
+    # Neon A: control was ON for an hour; a staged SolePublisher handoff stays fenced after expiry.
+    touch "$ROOT/writer-has-claims" "$ROOT/writer-next-push" "$ROOT/writer-publisher-ready"
+    fixture_now=$((fixture_now + 3601))
+    if merger_publisher_use; then exit 1; fi
+    [[ -e $ROOT/writer-block-main && -e $ROOT/writer-has-claims &&
+       -e $ROOT/writer-next-push && -e $ROOT/writer-publisher-ready && ! -e $ROOT/publisher-handoff-until ]]
+    if writer_transport touch "$ROOT/pushed"; then exit 1; fi
+    [[ ! -e $ROOT/pushed ]]
+
+    # Neon C: in-place restart removes an earlier mirror deadline before store inspection.
+    rm "$ROOT/writer-block-main"
+    printf '%s\n' "$((fixture_now - 3600))" > "$ROOT/publisher-handoff-until"
+    start_writer
+    if merger_publisher_use; then exit 1; fi
+    [[ -e $ROOT/writer-block-main && -e $ROOT/writer-has-claims && ! -e $ROOT/publisher-handoff-until ]]
+    if writer_transport touch "$ROOT/pushed"; then exit 1; fi
+    [[ ! -e $ROOT/pushed ]]
+  fi
 done
 
 # Settings must reach actual child processes, without printing their values.
@@ -86,7 +122,7 @@ eval "$settings" > "$ROOT/log"
 bash -c '[[ $OMA_LANE_OBJECT_ENDPOINT == fixture-endpoint &&
             $OMA_LANE_OBJECT_BUCKET == fixture-bucket &&
             $OMA_LANE_OBJECT_PREFIX == fixture-prefix ]]'
-echo 'merger loop startup: 16 cases passed (15 barrier cases plus child exports)'
+echo 'merger loop startup: 20 cases passed (19 barrier cases plus child exports)'
 
 # Carry the fully finalized prefix to replacement runners only in mirror mode.
 save_cursor=$(sed -n '/^  local FINAL_CURSOR=()/,/^  fi$/p' "$loop")

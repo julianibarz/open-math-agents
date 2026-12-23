@@ -1628,18 +1628,23 @@ python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
         self.assertFalse(deadline.exists())
         self.assertFalse((self.root / 'writer-block-main').exists())
 
-    def test_shell_releases_expired_handoff_even_after_environment_switch_off(self):
+    def test_shell_releases_expired_handoff_only_with_mirror_switch_on(self):
         base = self.root / 'base'
         (base / 'tools').mkdir(parents=True)
         (base / 'tools/merge_by_git').touch()
-        barrier = self.root / 'writer-block-main'
         (self.root / writer.HANDOFF_DEADLINE).write_text('1000000000\n')
         command = f'source "{ROOT}/tools/merger_spacing.sh"; merger_publisher_use || :'
-        for switch in ('0', '1'):
-            barrier.touch()
-            subprocess.run(['bash', '-c', command], check=True, cwd=self.root,
-                           env={**os.environ, 'GITHUB_WORKSPACE': str(self.root), 'OMA_PUBLISHER_MIRROR': switch})
-            self.assertFalse(barrier.exists())
+        for switch in (None, '0', '1'):
+            with self.subTest(switch=switch):
+                environment = {**os.environ, 'GITHUB_WORKSPACE': str(self.root)}
+                environment.pop('OMA_PUBLISHER_MIRROR', None)
+                if switch is not None:
+                    environment['OMA_PUBLISHER_MIRROR'] = switch
+                for name in writer.LEGACY_WRITER_FILES:
+                    (self.root / name).touch()
+                subprocess.run(['bash', '-c', command], check=True, cwd=self.root, env=environment)
+                for name in writer.LEGACY_WRITER_FILES:
+                    self.assertEqual((self.root / name).exists(), switch != '1')
 
     def test_git_rate_limit_never_retries_or_falls_back_to_rest(self):
         for diagnostic in (b'HTTP 429', 'fatal: returned error: 429', b'HTTP 403',
