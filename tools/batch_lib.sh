@@ -56,6 +56,7 @@ build_open_paths() {
   [[ -r $queue ]] || { echo "open batches map: the list $queue cannot be read" >&2; return 1; }
   : > "$out" && : > "$out.missing" && : > "$out.nohead" && : > "$out.moved" && rm -f "$out.partial" "$out.expired" "$out.unheard" ||
     { echo "open batches map: cannot write $out" >&2; return 1; }
+  rm -f "$out.main"   # an enabled map pins its read snapshot; never reuse a failed pass's
   while read -r n a c; do [[ $n =~ ^[1-9][0-9]*$ ]] && { nums+=("$n"); refs+=("refs/pull/$n/head"); }; done < "$queue"
   (( ${#nums[@]} )) || return 0
   local rest=0 rcalls=0 rn=0; rm -rf -- "$out.rest" "$out.rest.known"
@@ -205,12 +206,11 @@ build_open_paths() {
   # (refs/batch/open/<n>, ~14,000), each offered to GitHub as a "have" by default (18 Dec, site-0: main not fetched in 3
   # tries, the claims' files handed back twice).
   # Never fetched: the map is read on main as this clone already has it (refs/batch/main: for a site claim, the main it
-  # claimed on, START), when there is one, instead of failing (a claim already checked handed back, exit 4). Safe: a
-  # head's files are diffed from its merge-base with that main; an older main only moves that merge-base back, so the
-  # diff can only list MORE files (main's own changes since, as the batch's), never fewer: a file of an open batch is
-  # never missed, at worst one more file waits (an entry kept so self-invalidates: its root is a commit of main's,
-  # _open_map_valid, once main is fetched again).
+  # claimed on, START), when there is one, instead of failing (a claim already checked handed back, exit 4). This
+  # existing fallback is a historical snapshot, not proof of current main: a revert to that snapshot's bytes can
+  # disappear from its diff. Rechecks below must use the newest verified main available, not an older map pin.
   local mtries msleep msl main_had="" ntips=()
+  local map_ws=$WS map_main=${BATCH_MAIN_REF:-refs/batch/main} map_rest="" map_pin=0 main_fetched=0
   mtries=$(_sob_n "${BATCH_MAP_MAIN_TRIES:-}" 3 1 10); msleep=$(_sob_n "${BATCH_MAP_RETRY_SLEEP:-}" 10 0 600)
   main_had=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" rev-parse -q --verify "${BATCH_MAIN_REF:-refs/batch/main}^{commit}" 2>/dev/null) || main_had=""
   for t in ${BATCH_MAIN_REF:-refs/batch/main} HEAD; do
@@ -220,9 +220,11 @@ build_open_paths() {
   (( hdl > 0 )) && [[ -n $main_had ]] && mdl=$hdl   # (a site claim with a main here: no try past its heads deadline)
   for (( t = 1; ; t++ )); do
     mt=$(_heads_left "${BATCH_MAP_MAIN_SECONDS:-120}" "$mdl") || mt=0
-    (( mt > 0 )) && timeout "$mt" git -C "$WS" fetch -q --no-tags "${ntips[@]}" origin "+refs/heads/main:${BATCH_MAIN_REF:-refs/batch/main}" && break
+    (( mt > 0 )) && timeout "$mt" git -C "$WS" fetch -q --no-tags "${ntips[@]}" origin "+refs/heads/main:${BATCH_MAIN_REF:-refs/batch/main}" && { main_fetched=1; break; }
     # (past that deadline: no try again, the main here used as below)
     if (( t >= mtries )) || { (( mdl > 0 )) && ! _heads_left 5 "$mdl" > /dev/null; }; then
+      # Optional reader only. Its objects/ref never enter this clone or its fetch negotiation.
+      if _bop_main_rest_on && map_rest=$(_bop_main_rest "$hdl"); then break; fi
       [[ -n $main_had ]] && [[ $(GIT_NO_LAZY_FETCH=1 git -C "$WS" rev-parse -q --verify "${BATCH_MAIN_REF:-refs/batch/main}^{commit}" 2>/dev/null) == "$main_had" ]] ||
         { echo "open batches map: main could not be fetched ($mtries tries)" >&2; return 1; }
       (( t >= mtries )) || echo "open batches map: main not fetched again: the claim's heads deadline (SITE_HEADS_READ_SECONDS) reached" >&2
@@ -232,6 +234,13 @@ build_open_paths() {
     msl=$(( msleep * (1 << (t - 1)) )); (( msl <= 300 )) || msl=300   # (10, 20, 40 s ...; at most 300)
     (( mdl > 0 && msl > mdl - $(date +%s) )) && msl=$(( mdl - $(date +%s) )); (( msl > 0 )) && sleep "$msl"
   done
+  if [[ -n $map_rest ]]; then
+    map_ws=$(git -C "$WS" rev-parse --absolute-git-dir)/oma-map-rest-main/read.git
+    map_main=$map_rest; map_pin=1
+  elif (( main_fetched )) && _bop_main_switch "$WS" "$map_main" tree-only; then
+    map_main=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" rev-parse --verify "$map_main^{commit}") || return 1
+    map_pin=1
+  fi
   mkdir -p "$kept" || { echo "open batches map: cannot create $kept" >&2; return 1; }
   # the commit graph makes the checks and each merge-base below quick on this long history (written once, then kept up
   # to date)
@@ -244,7 +253,7 @@ build_open_paths() {
   local checked=""
   while IFS= read -r sha; do
     if [[ $sha =~ ^[0-9a-f]{40}$ ]]; then good[$sha]=1; elif [[ $sha == ok ]]; then checked=1; fi
-  done < <(_open_map_valid "$kept" "$out.heads")
+  done < <(WS=$map_ws BATCH_MAIN_REF=$map_main _open_map_valid "$kept" "$out.heads")
   if [[ -n $checked ]]; then   # (an entry of a listed head that is not right goes now: read again below, written anew)
     while IFS= read -r sha; do
       if [[ -z ${good[$sha]:-} && -e $kept/$sha ]]; then rm -f -- "$kept/$sha"; fi
@@ -348,7 +357,7 @@ build_open_paths() {
       ($1 in h) && !s[$1]++ { print $1, h[$1] }' "$out.heads" "$queue" |
       while read -r n sha; do if [[ -z ${good[$sha]:-} && -z ${here[$sha]:-} ]] && { (( refused )) || [[ -n ${bad[$n]:-} ]]; }; then echo "$n $sha"; fi; done > "$out.rest.want"
     if [[ -s $out.rest.want ]] && mkdir -p "$out.rest/objects/pack" "$out.rest/objects/info" "$out.rest/files"; then
-      _bop_rest files "$WS" "$(GIT_NO_LAZY_FETCH=1 git -C "$WS" rev-parse -q --verify "${BATCH_MAIN_REF:-refs/batch/main}^{commit}")" \
+      _bop_rest files "$map_ws" "$(GIT_NO_LAZY_FETCH=1 git -C "$map_ws" rev-parse -q --verify "$map_main^{commit}")" \
         "$(cd "$out.rest" && pwd -P)/objects" "$out.rest/files" < "$out.rest.want"
       echo "open batches map: $( (( refused )) && echo "GitHub refuses fetches of heads" || echo "heads that no fetch gives"): the files of $rn of $(wc -l < "$out.rest.want") read over REST, oldest first ($rcalls calls this map)" >&2
     fi
@@ -359,7 +368,7 @@ build_open_paths() {
   diff_deadline=$(( $(date +%s) + ${BATCH_MAP_DIFF_SECONDS:-600} ))
   # (a site claim: no head read past its heads deadline either (round 2), each git below within the time left)
   (( hdl > 0 && diff_deadline > hdl )) && diff_deadline=$hdl
-  local gt alt0=${GIT_ALTERNATE_OBJECT_DIRECTORIES:-}
+  local gt diff_alt alt0=${GIT_ALTERNATE_OBJECT_DIRECTORIES:-}
   # (round 2: every batch left unread after a refusal is taken as holding any file, whatever left it so, the time spent
   # too: only some of them were, and one whose files nobody had read could be passed)
   _bop_unread() { echo "$1" >> "$out.missing"; if (( refused )); then refd[$1]=1; fi; }
@@ -388,12 +397,12 @@ build_open_paths() {
     # (read over REST: its commits in the map's own store, seen by the git commands of this one batch only)
     local -x GIT_ALTERNATE_OBJECT_DIRECTORIES=$alt0
     if [[ -f $out.rest/files/$sha ]]; then GIT_ALTERNATE_OBJECT_DIRECTORIES=$(cd "$out.rest" && pwd -P)/objects${alt0:+:$alt0}; fi
-    if ! GIT_NO_LAZY_FETCH=1 git -C "$WS" cat-file -e "$sha^{commit}" 2>/dev/null; then
+    if ! GIT_NO_LAZY_FETCH=1 git -C "$map_ws" cat-file -e "$sha^{commit}" 2>/dev/null; then
       _bop_unread "$n"; continue
     fi
     # (merge-base exits 1 when the head shares no history with main: such a batch can never land, so it holds nothing;
     # a timeout or another error is "not read")
-    mb=$(GIT_NO_LAZY_FETCH=1 timeout "$gt" git -C "$WS" merge-base ${BATCH_MAIN_REF:-refs/batch/main} "$sha"); rc=$?
+    mb=$(GIT_NO_LAZY_FETCH=1 timeout "$gt" git -C "$map_ws" merge-base "$map_main" "$sha"); rc=$?
     # (exit 1 means unrelated histories only in a full clone: in a shallow one the shared history may simply be cut
     # off, so it is "not read", never "cannot land")
     if (( rc == 1 )) && [[ $(git -C "$WS" rev-parse --is-shallow-repository 2>/dev/null) == false ]]; then echo "$n" >> "$out.nohead"; continue; fi
@@ -403,10 +412,19 @@ build_open_paths() {
     if [[ -f $out.rest/files/$sha ]]; then
       # (the list whose files give the head's own tree id on this merge-base; on another one, not read)
       files=$(awk -v mb="$mb" 'NR == 1 { if ($0 != mb) { bad = 1; exit }; next } { print } END { exit bad }' "$out.rest/files/$sha") || { _bop_unread "$n"; continue; }
-    else files=$(GIT_NO_LAZY_FETCH=1 timeout "$gt" git -C "$WS" diff --name-only --no-renames "$mb" "$sha"); fi || { _bop_unread "$n"; continue; }
+    else
+      # Keep the clone's diff configuration (quoting/order) too. Expose REST objects to
+      # this read alone, after every fetch, never as a reverse on-disk alternate.
+      diff_alt=$GIT_ALTERNATE_OBJECT_DIRECTORIES
+      [[ -z $map_rest ]] || diff_alt=$map_ws/objects${diff_alt:+:$diff_alt}
+      # A head already taken by main has no changes, even when only its verified
+      # commit (not its historical tree) is in the read store.
+      if [[ $mb == "$sha" ]]; then files=""
+      else files=$(GIT_ALTERNATE_OBJECT_DIRECTORIES=$diff_alt GIT_NO_LAZY_FETCH=1 timeout "$gt" git -C "$WS" diff --name-only --no-renames "$mb" "$sha"); fi
+    fi || { _bop_unread "$n"; continue; }
     # kept (_open_map_entry): with the merge-base and the head's root commits, so a later read can tell whether main has
     # taken any of the head's commits since (the list would then be wrong)
-    _open_map_entry "$kept" "$sha" "$mb" "$files" && fresh=$(( fresh + 1 ))
+    WS=$map_ws _open_map_entry "$kept" "$sha" "$mb" "$files" && fresh=$(( fresh + 1 ))
     [[ -z $files ]] || awk -v n="$n" -v a="$a" -v c="${c:-}" 'NF { print $0 "\t" n "\t" a "\t" c }' <<< "$files" >> "$out" || return 1
   done < "$order"
   if [[ -n $alt0 ]]; then export GIT_ALTERNATE_OBJECT_DIRECTORIES=$alt0; else unset GIT_ALTERNATE_OBJECT_DIRECTORIES; fi
@@ -446,7 +464,114 @@ build_open_paths() {
     _open_map_publish "$out" "$queue" "$t0_map"
   fi
   unset GIT_NO_LAZY_FETCH
+  (( ! map_pin )) || printf '%s\n' "$map_main" > "$out.main" || return 1
   return 0
+}
+
+# A store is usable only after its alternate was atomically installed and marked.
+_bop_main_store() {
+  local gd objects store
+  gd=$(git -C "$WS" rev-parse --absolute-git-dir) || return 1
+  objects=$(git -C "$WS" rev-parse --path-format=absolute --git-path objects) || return 1
+  store=$gd/oma-map-rest-main/read.git
+  [[ -f $store/oma-ready && -f $store/objects/info/alternates ]] &&
+    cmp -s "$store/oma-ready" "$store/objects/info/alternates" &&
+    [[ $(cat "$store/oma-ready") == "$objects" ]] || return 1
+  printf '%s\n' "$store"
+}
+
+# All candidates must have complete local ancestry; divergence or missing history
+# is unread. Callers supply an object view containing every candidate, read-only.
+_bop_newest_main() {
+  local directory=$1 newest="" candidate rc; shift
+  (( $# )) || return 1
+  [[ $(GIT_NO_LAZY_FETCH=1 git -C "$directory" rev-parse --is-shallow-repository 2>/dev/null) == false ]] || return 1
+  GIT_NO_LAZY_FETCH=1 timeout 60 git -C "$directory" --shallow-file "" rev-list --count "$@" > /dev/null 2>&1 || return 1
+  for candidate in "$@"; do
+    [[ $candidate =~ ^[0-9a-f]{40}$ ]] || return 1
+    if [[ -z $newest ]]; then newest=$candidate; continue; fi
+    if GIT_NO_LAZY_FETCH=1 timeout 60 git -C "$directory" merge-base --is-ancestor "$newest" "$candidate" 2>/dev/null; then newest=$candidate
+    else rc=$?; (( rc == 1 )) || return 1; fi
+  done
+  for candidate in "$@"; do
+    GIT_NO_LAZY_FETCH=1 timeout 60 git -C "$directory" merge-base --is-ancestor "$candidate" "$newest" 2>/dev/null || return 1
+  done
+  printf '%s\n' "$newest"
+}
+
+_bop_main_switch() {  # local controls only; tree-only checks the exact switch entry without reading its blob
+  local directory=$1 sha=$2 rows switch
+  rows=$(GIT_NO_LAZY_FETCH=1 git -C "$directory" ls-tree "$sha" -- .github/lanes-rest-off .github/batch-map-rest-main 2>/dev/null) || return 1
+  [[ $rows != *$'\t.github/lanes-rest-off'* ]] || return 1
+  switch=$(printf '%s\n' "$rows" | awk '$4 == ".github/batch-map-rest-main" { print $1, $2, $3 }')
+  # The exact on\n blob id; when reading bytes, an absent blob is OFF, never a lazy fetch.
+  [[ $switch == "100644 blob b3d86404ab540b6e27a80c1e6db0d9c0113e2ddd" || $switch == "100755 blob b3d86404ab540b6e27a80c1e6db0d9c0113e2ddd" ]] || return 1
+  [[ ${3:-} == tree-only ]] || cmp -s <(printf 'on\n') <(GIT_NO_LAZY_FETCH=1 git -C "$directory" cat-file blob "${switch##* }" 2>/dev/null)
+}
+
+_bop_main_job_dir() {
+  [[ -n ${ROOT:-} ]] || return 1
+  local gd
+  gd=$(git -C "$ROOT" rev-parse --absolute-git-dir) || return 1
+  printf '%s/oma-map-rest-main/%s-%s-%s-%s\n' "$gd" "${GITHUB_RUN_ID:-local}" "${GITHUB_RUN_ATTEMPT:-0}" "${GITHUB_JOB:-job}" "${SHARD:-default}"
+}
+
+# Accepted freshness rule: ROOT is the job's checkout of main at job start, with
+# HEAD == origin/main and an exact ON entry in its committed tree. Never require
+# ROOT's ancestry: checkout uses fetch-depth 1. Newer locally observed OFF wins.
+# Accepted design decision: local ref equality does not prove remote freshness;
+# stale ON snapshots in ROOT and WS may activate the probe after remote main is OFF.
+# That stale activation or a mid-job OFF can cost one tip/control probe (ref, tip
+# commit, root and .github trees; no parent-history calls); its OFF latch stops REST for this job.
+# Combining WS/read-store object views does not change Git fetch negotiation.
+_bop_main_control() (
+  local sha root_sha store="" job r newest candidates=()
+  local -x GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1
+  local -x GIT_ALTERNATE_OBJECT_DIRECTORIES=${GIT_ALTERNATE_OBJECT_DIRECTORIES:-}
+  [[ -n ${ROOT:-} ]] || return 1
+  root_sha=$(git -C "$ROOT" rev-parse -q --verify refs/remotes/origin/main 2>/dev/null) &&
+    [[ $(git -C "$ROOT" rev-parse -q --verify HEAD 2>/dev/null) == "$root_sha" ]] || return 1
+  _bop_main_switch "$ROOT" "$root_sha" tree-only || return 1
+  job=$(_bop_main_job_dir) && [[ ! -e $job/off ]] || return 1
+  for r in "${BATCH_MAIN_REF:-refs/batch/main}" refs/remotes/origin/main; do
+    if sha=$(git -C "$WS" rev-parse -q --verify "$r" 2>/dev/null); then candidates+=("$sha"); fi
+  done
+  if store=$(_bop_main_store); then
+    GIT_ALTERNATE_OBJECT_DIRECTORIES=$store/objects${GIT_ALTERNATE_OBJECT_DIRECTORIES:+:$GIT_ALTERNATE_OBJECT_DIRECTORIES}
+    if sha=$(git -C "$store" rev-parse -q --verify refs/oma/main-rest 2>/dev/null); then candidates+=("$sha"); fi
+  fi
+  newest=$(_bop_newest_main "$WS" "${candidates[@]}") || return 1
+  _bop_main_switch "$WS" "$newest" || return 1
+  # Keep the existing lane-start kill-file guard too.
+  if git -C "$WS" merge-base --is-ancestor "$newest" refs/oma/lane-start 2>/dev/null; then
+    r=$(git -C "$WS" ls-tree --name-only refs/oma/lane-start -- .github/lanes-rest-off 2>/dev/null) || return 1
+    [[ -z $r ]] || return 1
+  fi
+  printf '%s\n' "$newest"
+)
+_bop_main_rest_token() {
+  # The workflow explicitly identifies GH_TOKEN as this job's installation token.
+  # GITHUB_TOKEN is set only on the Python reader process, never the work step.
+  local token=${GITHUB_TOKEN:-}
+  [[ ${BATCH_MAP_REST_MAIN_JOB:-0} != 1 ]] || token=${GH_TOKEN:-}
+  [[ $token =~ ^ghs_[A-Za-z0-9_.=-]+$ ]] || return 1
+  printf '%s' "$token"
+}
+_bop_main_rest_on() {
+  [[ ${LANES_REST:-1} == 1 && -n ${REPO:-} ]] && _bop_main_rest_token > /dev/null || return 1
+  command -v python3 > /dev/null 2>&1 && command -v curl > /dev/null 2>&1 || return 1
+  _bop_main_control > /dev/null
+}
+_bop_main_rest() {  # stdout: verified main SHA; all state/objects isolated from Git fetches
+  local secs gd job head newest
+  secs=$(_sob_n "${BATCH_MAP_REST_MAIN_SECONDS:-}" 120 5 600)
+  secs=$(_heads_left "$secs" "$1") || return 1
+  gd=$(git -C "$WS" rev-parse --absolute-git-dir) || return 1
+  job=$(_bop_main_job_dir) || return 1
+  head=$(GITHUB_TOKEN=$(_bop_main_rest_token) timeout -k 5 "$secs" python3 -I "${BASH_SOURCE[0]%/*}/batch_map_rest_main.py" "$gd" "$secs" "$job") || return 1
+  newest=$(_bop_main_control) || return 1
+  [[ $head == "$newest" ]] || return 1   # REST cannot move the observed main backwards
+  printf '%s\n' "$head"
 }
 
 # The second road to an open batch's head (22 Dec), when Git is refused (HTTP 429) or paused after a refusal, or the
@@ -1445,6 +1570,23 @@ _open_blocker_has() {  # $1 the map, $2 the batch, $3 the path: 0 it has the fil
     gone) return 1 ;;
     unknown) return 2 ;;
   esac
+  # Only pinned maps require newest-main ancestry; unpinned maps keep the
+  # legacy recheck below verbatim, including when WS is shallow.
+  if [[ -f $map.main ]]; then
+    local map_ws=$WS map_main=${BATCH_MAIN_REF:-refs/batch/main} store mains=() current_main
+    local -x GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1
+    if current_main=$(git -C "$WS" rev-parse -q --verify "$map_main" 2>/dev/null); then mains+=("$current_main"); fi
+    read -r map_main < "$map.main" || return 2
+    [[ $map_main =~ ^[0-9a-f]{40}$ ]] || return 2
+    mains+=("$map_main")
+    if store=$(_bop_main_store); then map_ws=$store; fi
+    map_main=$(_bop_newest_main "$map_ws" "${mains[@]}") || return 2
+    GIT_NO_LAZY_FETCH=1 git -C "$map_ws" cat-file -e "$cur^{commit}" 2>/dev/null || return 2
+    mb=$(GIT_NO_LAZY_FETCH=1 timeout 60 git -C "$map_ws" merge-base "$map_main" "$cur" 2>/dev/null) || return 2
+    [[ $mb != "$cur" ]] || return 1
+    out=$(GIT_NO_LAZY_FETCH=1 timeout 60 git -C "$map_ws" diff --name-only --no-renames "$mb" "$cur" -- ":(literal)$p" 2>/dev/null) || return 2
+    [[ -n $out ]]; return $?
+  fi
   # pushed again since: its files now, from this checkout (fetched above, or held from before)
   GIT_NO_LAZY_FETCH=1 git -C "$WS" cat-file -e "$cur^{commit}" 2>/dev/null || return 2
   mb=$(GIT_NO_LAZY_FETCH=1 timeout 60 git -C "$WS" merge-base ${BATCH_MAIN_REF:-refs/batch/main} "$cur" 2>/dev/null) || return 2
