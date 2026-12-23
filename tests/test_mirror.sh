@@ -60,9 +60,9 @@ for a in "$@"; do
       if [[ $* == *'.bundle '* ]]; then
         echo "bundle-fetch $*" >> "$FX/calls"
         if [[ ${CHECK_PRODUCER:-0} == 1 && $* == *'/seed.bundle '* ]]; then
-          for setting in 'core.packedGitLimit 256m' 'core.deltaBaseCacheLimit 64m' 'pack.threads 1'; do
-            read -r key value <<< "$setting"
-            [[ $("$REAL_GIT" config --get "$key") == "$value" ]] || { echo 'unbounded seed memory' >> "$FX/violations"; exit 99; }
+          for setting in 'core.packedGitLimit' 'core.deltaBaseCacheLimit' 'pack.threads' 'pack.windowMemory'; do
+            key=$setting
+            [[ -z $("$REAL_GIT" config --get "$key") ]] || { echo 'seed memory capped' >> "$FX/violations"; exit 99; }
           done
         fi
         continue
@@ -97,7 +97,7 @@ exec "$REAL_GIT" -c "url.file://$FX/origin.git.insteadOf=https://github.com/o/r"
 GIT
 cat > "$T/bin/curl" <<'CURL'
 #!/usr/bin/env python3
-import hashlib, json, os, pathlib, re, shutil, subprocess, sys, time
+import hashlib, json, os, pathlib, re, shutil, subprocess, sys, time, urllib.parse, xml.etree.ElementTree as ET
 p = pathlib.Path(os.environ['FX']); args = sys.argv[1:]
 def check(condition, message):
     if not condition:
@@ -138,9 +138,68 @@ else:
 url = args[-1]
 prefix = ('https://' + 'a' * 32 + '.r2.cloudflarestorage.com/oma-mirror' if producer else os.environ['OMA_MIRROR_URL'].rstrip('/')) + '/'
 check(url.startswith(prefix), 'base URL was rewritten')
-name = url[len(prefix):]
+name, _, query = url[len(prefix):].partition('?')
+params = urllib.parse.parse_qs(query, keep_blank_values=True)
+method = 'HEAD' if '--head' in args else (arg('--request') if '--request' in args else ('PUT' if upload else 'GET'))
+headers = [args[i+1] for i, a in enumerate(args) if a == '--header']
 check(name == 'manifest.json' or re.fullmatch(r'(?:base/[0-9a-f]{64}|inc/[0-9a-f]{12}-[0-9a-f]{12})\.bundle', name), 'unexpected object URL')
-if '--request' in args and arg('--request') == 'DELETE':
+if method == 'HEAD':
+    record('head ' + name)
+    src = p / 'store' / name
+    length = src.stat().st_size if src.exists() else 0
+    if os.environ.get('BAD_HEAD_SIZE') == '1': length += 1
+    pathlib.Path(arg('--dump-header')).write_text(f'Content-Length: {length}\r\n')
+    print('200' if src.exists() else '404', end=''); sys.exit(0)
+if query:
+    check(producer, 'unsigned multipart')
+    root = p / 'multipart'; root.mkdir(exist_ok=True)
+    def response(body, code='200'):
+        pathlib.Path(arg('--output')).write_text(body)
+        print(code, end=''); sys.exit(0)
+    if query == 'uploads':
+        check(method == 'POST' and not upload, 'bad multipart initiation')
+        check('Cache-Control: public, max-age=31536000, immutable' in headers, 'multipart cache headers')
+        count = p / 'upload-counter'; n = int(count.read_text()) + 1 if count.exists() else 1
+        count.write_text(str(n)); upload_id = f'upload+{n}/='  # must be URL encoded on later requests
+        session = root / str(n); session.mkdir(); (session / 'key').write_text(name)
+        record('initiate ' + name)
+        response(f'<InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><UploadId>{upload_id}</UploadId></InitiateMultipartUploadResult>', '503' if os.environ.get('INIT_ERROR_WITH_ID') == '1' else '200')
+    upload_id = params['uploadId'][0]
+    check(re.fullmatch(r'upload\+\d+/=', upload_id), 'upload ID not encoded')
+    session = root / upload_id.split('+')[1].split('/')[0]
+    if method == 'DELETE':
+        record('abort ' + name); shutil.rmtree(session, ignore_errors=True)
+        print('204', end=''); sys.exit(0)
+    check((session / 'key').read_text() == name, 'multipart key mismatch')
+    body = pathlib.Path(arg('--upload-file')).read_bytes()
+    check('x-amz-content-sha256: ' + hashlib.sha256(body).hexdigest() in headers, 'multipart payload hash')
+    if method == 'PUT':
+        part = int(params['partNumber'][0]); record(f'part {part} {name}')
+        check(0 < len(body) <= 64 * 1024**2, 'part size')
+        if os.environ.get('FAIL_PART') == str(part): print('503', end=''); sys.exit(0)
+        failed = p / 'part.failed'
+        if os.environ.get('FAIL_PART_ONCE') == '1' and not failed.exists():
+            failed.touch(); print('503', end=''); sys.exit(0)
+        (session / str(part)).write_bytes(body)
+        pathlib.Path(arg('--dump-header')).write_text('ETag: "' + hashlib.sha256(body).hexdigest() + '"\r\n')
+        print('200', end=''); sys.exit(0)
+    check(method == 'POST', 'bad multipart method')
+    record('complete ' + name)
+    check('If-None-Match: *' in headers, 'multipart conditional create missing')
+    if os.environ.get('COMPLETE_ERROR') == '1': response('<Error><Code>InternalError</Code></Error>')
+    if (p / 'store' / name).exists(): response('<Error/>', '412')
+    parts = ET.fromstring(body); assembled = bytearray()
+    for index, part in enumerate(parts, 1):
+        check(part.findtext('PartNumber') == str(index), 'part order')
+        data = (session / str(index)).read_bytes()
+        check(part.findtext('ETag') == '"' + hashlib.sha256(data).hexdigest() + '"', 'completion ETag')
+        check(index == len(parts) or len(data) == 64 * 1024**2, 'non-final part not 64 MiB')
+        assembled.extend(data)
+    if os.environ.get('CORRUPT_MULTIPART') == '1': assembled[0] ^= 1
+    target = p / 'store' / name; target.parent.mkdir(exist_ok=True, parents=True); target.write_bytes(assembled)
+    shutil.rmtree(session)
+    response('<CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>')
+if method == 'DELETE':
     m = json.loads((p / 'store/manifest.json').read_text())
     check(not any(b['url'] == name for b in [m['base'], *m['chain']]), 'pruned live chain')
     record('delete ' + name)
@@ -152,6 +211,7 @@ if upload:
     check('x-amz-content-sha256: ' + hashlib.sha256(body).hexdigest() in headers, 'payload hash')
     if name == 'manifest.json':
         check('Cache-Control: no-cache, max-age=0' in headers, 'manifest cache headers')
+        check('--retry' not in args and '--retry-max-time' not in args, 'ambiguous manifest PUT could retry')
         manifest = json.loads(body)
         for b in [manifest['base'], *manifest['chain']]:
             bundle = p / 'store' / b['url']
@@ -161,9 +221,9 @@ if upload:
         expected = 'If-Match: "' + hashlib.sha256(previous.read_bytes()).hexdigest() + '"' if previous.exists() else 'If-None-Match: *'
         check(any(h.startswith(('If-Match: ', 'If-None-Match: ')) for h in headers), 'manifest compare-and-swap missing')
         if expected not in headers:
-            record('conflict manifest.json'); print('412', end=''); sys.exit(22)
+            record('conflict manifest.json'); print(os.environ.get('MANIFEST_CONFLICT_STATUS', '412'), end=''); sys.exit(22)
         if os.environ.get('RACE_MANIFEST') == '1':
-            record('conflict manifest.json'); print('412', end=''); sys.exit(22)
+            record('conflict manifest.json'); print(os.environ.get('MANIFEST_CONFLICT_STATUS', '412'), end=''); sys.exit(22)
         conflicts = int(os.environ.get('MANIFEST_CONFLICTS', '0'))
         count_file = p / 'manifest-conflicts'
         count = int(count_file.read_text()) if count_file.exists() else 0
@@ -171,7 +231,7 @@ if upload:
             count_file.write_text(str(count + 1))
             competing = json.loads(previous.read_text()); competing['failures'] += 1
             previous.write_text(json.dumps(competing))
-            record('conflict manifest.json'); print('412', end=''); sys.exit(22)
+            record('conflict manifest.json'); print(os.environ.get('MANIFEST_CONFLICT_STATUS', '412'), end=''); sys.exit(22)
     else:
         check(name == 'base/' + hashlib.sha256(body).hexdigest() + '.bundle' or re.fullmatch(r'inc/[0-9a-f]{12}-[0-9a-f]{12}\.bundle', name), 'bundle key')
         check('Cache-Control: public, max-age=31536000, immutable' in headers, 'bundle cache headers')
@@ -263,7 +323,15 @@ snapshot && fail 'incremental run created a base implicitly'
 grep -q 'publish a base with --base' "$T/producer.log" || fail 'missing base guard'
 [[ ! -d $T/state/incremental.git ]] || fail 'unseeded producer created a repo'
 snapshot --base || fail "initial producer: $(cat "$T/producer.log")"
-snapshot || fail "seed incremental producer: $(cat "$T/producer.log")"
+snapshot && fail 'incremental seeded itself'
+grep -q 'run --seed first' "$T/producer.log" || fail 'missing seed diagnostic'
+cp "$T/store/manifest.json" "$T/before-seed"
+: > "$T/calls"; : > "$T/producer-timeouts"
+snapshot --seed || fail "seed producer: $(cat "$T/producer.log")"
+cmp -s "$T/before-seed" "$T/store/manifest.json" || fail 'seed published a manifest'
+! grep -qE '^fetch |^upload ' "$T/calls" || fail 'seed fetched GitHub or published'
+grep -q -- '-k 5 10790 bash .*--seed --within-slot' "$T/producer-timeouts" || fail 'seed short slot'
+snapshot || fail "seeded incremental producer: $(cat "$T/producer.log")"
 [[ $(git -C "$T/state/incremental.git" for-each-ref --format='%(refname)') == refs/heads/main ]] || fail 'producer fetched other refs'
 [[ -z $(git -C "$T/state/incremental.git" config --get remote.origin.partialclonefilter) ]] || fail 'producer is filtered'
 [[ ! -f $T/state/incremental.git/shallow ]] || fail 'producer is shallow'
@@ -477,7 +545,7 @@ cmp -s "$T/before-lock" "$T/store/manifest.json" || fail 'overlap changed public
 snapshot || fail 'orphan cleanup recovery'
 [[ ! -e $T/state/publish.orphan ]] || fail 'abandoned state/credentials survived next run'
 
-# Build a two-link chain. A failed incremental must leave the previous chain/freshness intact.
+# Replace the cumulative bundle. A failed incremental must leave the previous chain/freshness intact.
 cp "$T/store/manifest.json" "$T/before-partial"
 printf 'third\n' >> "$T/seed/tools/tool.sh"
 git -C "$T/seed" add -A; git -C "$T/seed" commit -qm third; git -C "$T/seed" push -q "$T/origin.git" main
@@ -491,15 +559,15 @@ p=pathlib.Path(sys.argv[1]); a=json.loads((p/'before-partial').read_text()); b=j
 a.pop('failures'); assert b.pop('failures') == 3; assert a == b
 PYTEST
 # Alternates must not hide unusable prerequisites or missing objects in an existing pack.
-git -C "$T/seed" bundle create "$T/good-new.bundle" "$TIP..refs/heads/main"
+git -C "$T/seed" bundle create "$T/good-new.bundle" "$OLD..refs/heads/main"
 git -C "$T/seed" pack-objects --stdout < /dev/null > "$T/empty.pack"
-python3 - "$T" "$TIP" "$NEWEST" <<'PYTEST'
+python3 - "$T" "$OLD" "$NEWEST" <<'PYTEST'
 import pathlib,sys
 p=pathlib.Path(sys.argv[1]); header,pack=(p/'good-new.bundle').read_bytes().split(b'\n\n',1)
 (p/'future-prerequisite.bundle').write_bytes(header.replace(('-'+sys.argv[2]).encode(),('-'+sys.argv[3]).encode())+b'\n\n'+pack)
 (p/'missing-objects.bundle').write_bytes(header+b'\n\n'+(p/'empty.pack').read_bytes())
 PYTEST
-inc="inc/${TIP:0:12}-${NEWEST:0:12}.bundle"
+inc="inc/${OLD:0:12}-${NEWEST:0:12}.bundle"
 for bad in future-prerequisite missing-objects; do
   cp "$T/$bad.bundle" "$T/store/$inc"
   snapshot && fail "$bad existing incremental accepted"
@@ -511,22 +579,22 @@ for bad in future-prerequisite missing-objects; do
   fi
 done
 rm "$T/store/$inc"
-OMA_MIRROR_MAX_INCREMENTALS=1 snapshot || fail "chain build: $(cat "$T/producer.log")"
-grep -q 'next base due' "$T/producer.log" || fail 'chain count threshold not logged'
+snapshot || fail "cumulative build: $(cat "$T/producer.log")"
+[[ ! -e $T/store/inc/${OLD:0:12}-${TIP:0:12}.bundle ]] || fail 'superseded cumulative not pruned'
 cp "$T/store/manifest.json" "$T/chain-manifest"
-python3 - "$T" "$OLD" "$TIP" "$NEWEST" <<'PYTEST' || fail 'two-link chain shape'
+python3 - "$T" "$OLD" "$TIP" "$NEWEST" <<'PYTEST' || fail 'cumulative chain shape'
 import json,pathlib,sys
 p=pathlib.Path(sys.argv[1]); m=json.loads((p/'chain-manifest').read_text())
 assert m['base']['tip'] == sys.argv[2]
 assert set(m) == {'base','chain','fetched_at','failures','created_at'}
-assert [(b['from'], b['to']) for b in m['chain']] == [(sys.argv[2],sys.argv[3]),(sys.argv[3],sys.argv[4])]
+assert [(b['from'], b['to']) for b in m['chain']] == [(sys.argv[2],sys.argv[4])]
 assert all(set(b) == {'from','to','url','sha256','size'} for b in m['chain'])
-assert [b['url'] for b in m['chain']] == [f'inc/{a[:12]}-{b[:12]}.bundle' for a,b in zip(sys.argv[2:4],sys.argv[3:5])]
+assert [b['url'] for b in m['chain']] == [f'inc/{sys.argv[2][:12]}-{sys.argv[4][:12]}.bundle']
 assert all((p/'store'/b['url']).exists() for b in m['chain'])
 PYTEST
 reset_run; cp "$T/chain-manifest" "$T/store/manifest.json"; run
 (( RC == 0 )) && [[ $(git -C "$WS" rev-parse main) == "$NEWEST" ]] || fail "consume chain: $(cat "$T/log")"
-[[ $(grep -c '^bundle-fetch ' "$T/calls") == 2 && $(grep -c '^fetch ' "$T/calls") == 1 && $(grep -c '^ls-remote ' "$T/calls") == 1 ]] || fail 'chain order / GitHub delta count'
+[[ $(grep -c '^bundle-fetch ' "$T/calls") == 1 && $(grep -c '^fetch ' "$T/calls") == 1 && $(grep -c '^ls-remote ' "$T/calls") == 1 ]] || fail 'chain order / GitHub delta count'
 python3 - "$T/calls" <<'PYTEST' || fail 'GitHub contacted before chain finished'
 import pathlib,sys
 calls=pathlib.Path(sys.argv[1]).read_text().splitlines()
@@ -575,10 +643,10 @@ for bad in broken sha; do
 import json,pathlib,sys
 p=pathlib.Path(sys.argv[1]); m=json.loads((p/'chain-manifest').read_text())
 if sys.argv[2] == 'broken':
-    b=m['chain'][1]; b['from']='0'*40
+    b=m['chain'][0]; b['from']='0'*40
     b['url']=f"inc/{b['from'][:12]}-{b['to'][:12]}.bundle"
 else:
-    m['chain'][1]['sha256']='0'*64
+    m['chain'][0]['sha256']='0'*64
 (p/'store/manifest.json').write_text(json.dumps(m))
 PYTEST
   run
@@ -596,9 +664,9 @@ FAIL_BUNDLE_CREATE=1 snapshot || fail 'no-op tick tried to build a bundle'
 # A new hz1 state seeds from base and all links, never GitHub full-clones or an existing oma.git.
 mv "$T/state/incremental.git" "$T/saved-incremental.git"
 : > "$T/calls"
-snapshot || fail "seed from chain: $(cat "$T/producer.log")"
-[[ $(grep -c '^bundle-fetch ' "$T/calls") == 3 ]] || fail 'producer did not seed base + chain'
-[[ $(grep -c 'bundle-fetch .*fetch.fsckObjects=false' "$T/calls") == 1 && $(grep -c 'bundle-fetch .*fetch.fsckObjects=true' "$T/calls") == 2 ]] || fail 'seed base runs full fsck or links skip checks'
+snapshot --seed || fail "seed from chain: $(cat "$T/producer.log")"
+[[ $(grep -c '^bundle-fetch ' "$T/calls") == 2 ]] || fail 'producer did not seed base + chain'
+[[ $(grep -c 'bundle-fetch .*fetch.fsckObjects=false' "$T/calls") == 1 && $(grep -c 'bundle-fetch .*fetch.fsckObjects=true' "$T/calls") == 1 ]] || fail 'seed base runs full fsck or links skip checks'
 [[ ! -e $T/state/incremental.git/objects/info/alternates ]] || fail 'producer borrowed live repo'
 # File tokens take precedence, including paths with spaces and files without a final newline.
 # The Git stub checks the header, mode, environment and argv; every run's log is checked below.
@@ -667,6 +735,20 @@ r2_snapshot() {
   cat "$T/r2.log" >> "$T/producer-history.log"
   return "$rc"
 }
+# Seed R2's private state explicitly; manufacture the old producer's two-link shape for race tests.
+r2_snapshot --seed || fail "R2 seed: $(cat "$T/r2.log")"
+git -C "$T/seed" bundle create "$T/legacy-last.bundle" "$TIP..refs/heads/main"
+python3 - "$T" "$TIP" "$NEWEST" <<'PYTEST'
+import hashlib,json,pathlib,sys
+p=pathlib.Path(sys.argv[1]); m=json.loads((p/'current-manifest').read_text())
+# current-manifest has the first range, whose alternate packing was saved before pruning.
+(p/'store'/m['chain'][0]['url']).write_bytes((p/'alternate.bundle').read_bytes())
+body=(p/'legacy-last.bundle').read_bytes(); start,end=sys.argv[2:]
+url=f'inc/{start[:12]}-{end[:12]}.bundle'
+(p/'store'/url).write_bytes(body)
+m['chain'].append(dict(url=url, sha256=hashlib.sha256(body).hexdigest(), size=len(body), **{'from':start,'to':end}))
+(p/'store/manifest.json').write_text(json.dumps(m))
+PYTEST
 # Two independent base publishers: B finishes uploading, C publishes and pauses before
 # pruning B->C, then B reloads C. B must refuse publication, even though B->C still exists.
 # Also replace the live manifest after publication to exercise the deletion-time guard.
@@ -795,7 +877,7 @@ RACE_MANIFEST=1 r2_snapshot --base && fail 'competing manifest accepted'
 REDIRECT_UPLOAD=1 r2_snapshot --base && fail 'redirect treated as successful upload'
 ! grep -q '^delete ' "$T/calls" || fail 'pruned after redirect'
 : > "$T/calls"
-MANIFEST_CONFLICTS=2 r2_snapshot --base || fail "R2 base conflict recovery: $(cat "$T/r2.log")"
+MANIFEST_CONFLICTS=2 MANIFEST_CONFLICT_STATUS=409 r2_snapshot --base || fail "R2 base conflict recovery: $(cat "$T/r2.log")"
 [[ $(grep -c '^conflict manifest.json$' "$T/calls") == 2 && $(grep -c '^upload base/' "$T/calls") == 1 ]] || fail 'base CAS retries did not reuse uploaded base'
 python3 - "$T" "$NEWEST" <<'PYTEST' || fail 'prune-after-base/order'
 import json,pathlib,sys
@@ -897,6 +979,118 @@ chmod 644 "$T/r2.env"; : > "$T/calls"
 r2_snapshot && fail 'world-readable env accepted'
 [[ ! -s $T/calls ]] || fail 'insecure env used credentials'
 chmod 600 "$T/r2.env"
+# A hundred ticks must stay bounded, retire old cumulatives, and remain consumable.
+# Separate fixtures keep these histories/watermarks out of the earlier rollback tests.
+python3 - "$ROOT" "$T" <<'PYTEST' || fail '100 cumulatives / long-chain consumer'
+import hashlib, json, os, pathlib, shutil, subprocess, sys
+root, p = map(pathlib.Path, sys.argv[1:]); fx = p / 'stress'; fx.mkdir()
+store = fx / 'store'; store.mkdir(); (store/'base').mkdir(); (store/'inc').mkdir()
+original = json.loads((p/'old-manifest').read_text()); base = original['base']['tip']
+(store/'manifest.json').write_text(json.dumps(original))
+shutil.copyfile(p/'store'/original['base']['url'], store/original['base']['url'])
+env = dict(os.environ, FX=str(fx), CHECK_PRODUCER='1', EXPECT_GITHUB_TOKEN='1',
+           OMA_MIRROR_GITHUB_TOKEN=os.environ['FIXTURE_TOKEN'], OMA_MIRROR_STORE='path',
+           OMA_MIRROR_PATH=str(store), OMA_MIRROR_STATE=str(fx/'state'))
+def git(*args):
+    return subprocess.run([os.environ['REAL_GIT'], *args], check=True, capture_output=True, text=True).stdout.strip()
+git('clone', '-q', '--bare', str(p/'origin.git'), str(fx/'origin.git'))
+git('-C', str(fx/'origin.git'), 'update-ref', 'refs/heads/main', base)
+def snapshot(mode='--incremental'):
+    proc = subprocess.run(['bash', str(root/'tools/mirror_snapshot.sh'), mode], env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+snapshot('--seed')
+previous = base; legacy = json.loads(json.dumps(original)); old_url = None
+for index in range(1, 101):
+    tip = git('-C', str(fx/'origin.git'), 'commit-tree', base+'^{tree}', '-p', previous, '-m', f'tick {index}')
+    git('-C', str(fx/'origin.git'), 'update-ref', 'refs/heads/main', tip)
+    snapshot()
+    m = json.loads((store/'manifest.json').read_text()); assert len(m['chain']) == 1
+    link = m['chain'][0]; assert link['from'] == base and link['to'] == tip and m['base'] == original['base']
+    assert (store/link['url']).exists()
+    if old_url: assert not (store/old_url).exists(), 'superseded cumulative retained'
+    assert len(list((store/'inc').iterdir())) == 1
+    old_url = link['url']
+    # The consumer must skip all legacy links once over the cap; they deliberately are not stored.
+    if index <= 60:
+        legacy['chain'].append(dict(url=f'inc/{previous[:12]}-{tip[:12]}.bundle', sha256='1'*64, size=1, **{'from':previous, 'to':tip}))
+    previous = tip
+final = (store/'manifest.json').read_bytes()
+consumer_env = dict(env, CHECK_PRODUCER='0', WS=str(fx/'ws'), GITHUB_WORKSPACE=str(fx/'workspace'),
+                    GITHUB_OUTPUT=str(fx/'output'))
+for label, manifest, negotiation, count in [('one link', final, tip, 1), ('60 links', json.dumps(legacy).encode(), base, 0)]:
+    shutil.rmtree(fx/'ws', ignore_errors=True); shutil.rmtree(fx/'workspace', ignore_errors=True); (fx/'workspace').mkdir()
+    (store/'manifest.json').write_bytes(manifest); (fx/'output').write_text(''); (fx/'calls').write_text('')
+    proc = subprocess.run(['bash', str(root/'tools/ws_mirror_fetch.sh'), 'mirror'], env=consumer_env, capture_output=True, text=True)
+    assert proc.returncode == 0 and 'ok=1' in (fx/'output').read_text(), (label, proc.stdout, proc.stderr)
+    calls = (fx/'calls').read_text().splitlines()
+    assert sum(c.startswith('bundle-fetch ') for c in calls) == count
+    assert sum(c.startswith('fetch ') for c in calls) == 1 and sum(c.startswith('ls-remote ') for c in calls) == 1
+    assert any('--negotiation-tip='+negotiation in c for c in calls)
+    assert sum(c.startswith('download ') for c in calls) == count + 2
+    assert git('-C', str(fx/'ws'), 'rev-parse', 'main') == tip
+# An unchanged main must also compact a legacy chain, reusing the already published cumulative.
+legacy['chain'].append(dict(url=f'inc/{legacy["chain"][-1]["to"][:12]}-{tip[:12]}.bundle', sha256='2'*64,
+                            size=1, **{'from':legacy['chain'][-1]['to'], 'to':tip}))
+(store/'manifest.json').write_text(json.dumps(legacy)); snapshot()
+assert json.loads((store/'manifest.json').read_text())['chain'] == json.loads(final)['chain']
+assert not (fx/'violations').exists(), (fx/'violations').read_text() if (fx/'violations').exists() else ''
+print('100 incremental publications: one cumulative each, old objects pruned; consumers: 1 link and 60 links + one GitHub delta')
+PYTEST
+
+# Real multi-part bytes with a low trigger: 64 MiB + final short part. All transport stays in the stub.
+python3 - "$ROOT" "$T" <<'PYTEST' || fail 'multipart upload regression'
+import hashlib, json, os, pathlib, shutil, subprocess, sys
+root, p = map(pathlib.Path, sys.argv[1:]); fx = p/'multipart-tests'; fx.mkdir(); (fx/'store').mkdir()
+def git(*args):
+    return subprocess.run([os.environ['REAL_GIT'], *args], check=True, capture_output=True, text=True).stdout.strip()
+git('init', '-q', '-b', 'main', str(fx/'writer'))
+with (fx/'writer/random').open('wb') as f:
+    for _ in range(65): f.write(os.urandom(1024**2))
+git('-C', str(fx/'writer'), 'add', '.'); git('-C', str(fx/'writer'), 'commit', '-qm', 'multipart fixture')
+git('clone', '-q', '--bare', str(fx/'writer'), str(fx/'origin.git'))
+env = dict(os.environ, FX=str(fx), CHECK_PRODUCER='1', EXPECT_GITHUB_TOKEN='1',
+           OMA_MIRROR_STORE='r2', OMA_MIRROR_ENV_FILE=str(p/'r2.env'),
+           OMA_MIRROR_BASE_REPO=str(fx/'writer'), OMA_MIRROR_STATE=str(fx/'state'), OMA_MIRROR_MULTIPART_MB='1')
+def run(**extra):
+    (fx/'calls').write_text('')
+    proc = subprocess.run(['bash', str(root/'tools/mirror_snapshot.sh'), '--base'], env={**env, **extra}, capture_output=True, text=True)
+    calls = (fx/'calls').read_text().splitlines()
+    assert not list((fx/'state').glob('publish.*'))
+    return proc, calls
+for injection in ({'INIT_ERROR_WITH_ID':'1'}, {'FAIL_PART':'2'}, {'COMPLETE_ERROR':'1'}, {'CORRUPT_MULTIPART':'1'}, {'BAD_HEAD_SIZE':'1'}):
+    shutil.rmtree(fx/'store'); (fx/'store').mkdir()
+    proc, calls = run(**injection)
+    assert proc.returncode != 0, injection
+    assert sum(c.startswith('abort ') for c in calls) == 1, (injection, calls, proc.stderr)
+    assert not (fx/'store/manifest.json').exists() and 'upload manifest.json' not in calls
+    if 'FAIL_PART' in injection:
+        assert sum(c.startswith('part 2 ') for c in calls) == 3
+        assert [c for c in calls if c.startswith('sleep ')] == ['sleep 5', 'sleep 10']
+    assert not list((fx/'multipart').iterdir()), 'multipart session leaked'
+shutil.rmtree(fx/'store'); (fx/'store').mkdir()
+proc, calls = run(FAIL_PART_ONCE='1')
+assert proc.returncode == 0, proc.stdout + proc.stderr
+assert sum(c.startswith('part 1 ') for c in calls) == 2 and sum(c.startswith('part 2 ') for c in calls) == 1
+assert 'sleep 5' in calls and not any(c.startswith('abort ') for c in calls)
+m = json.loads((fx/'store/manifest.json').read_text()); obj = fx/'store'/m['base']['url']
+assert obj.stat().st_size > 64 * 1024**2 and hashlib.sha256(obj.read_bytes()).hexdigest() == m['base']['sha256']
+complete = next(i for i,c in enumerate(calls) if c.startswith('complete ')); published = calls.index('upload manifest.json')
+assert any(c.startswith('head base/') for c in calls[complete+1:published])
+assert any(c.startswith('download base/') for c in calls[complete+1:published])
+# Existing identical content is verified and reused without starting another upload.
+proc, calls = run()
+assert proc.returncode == 0, proc.stdout + proc.stderr
+assert not any(c.startswith(('initiate ', 'part ', 'complete ')) for c in calls)
+assert any(c.startswith('download base/') for c in calls)
+before = (fx/'store/manifest.json').read_bytes()
+with obj.open('r+b') as f: f.write(b'!')
+proc, calls = run()
+assert proc.returncode != 0 and 'upload manifest.json' not in calls
+assert (fx/'store/manifest.json').read_bytes() == before
+assert not (fx/'violations').exists(), (fx/'violations').read_text() if (fx/'violations').exists() else ''
+print('multipart: 64 MiB parts, retries, completion XML error, size/checksum verification, existing-object reuse, aborts and no failed publication')
+PYTEST
+
 # Restore shared fixture for the fallback integration; old bases remain available.
 git -C "$T/origin.git" update-ref refs/heads/main "$TIP"
 python3 - "$ROOT" "$T" <<'PYTEST' || fail 'systemd/workflow/temporary cleanup'

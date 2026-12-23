@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # --base runs by hand/Actions with OMA_MIRROR_BASE_REPO (a job-local clone).
-# The hz1 timer runs --incremental only; its private bare repo is seeded from the published base.
+# Run --seed by hand before enabling hz1's --incremental timer.
 set +xv
 set -euo pipefail
 umask 077
 mode=${1:---incremental}
-[[ $mode == --base || $mode == --incremental ]] || { echo 'usage: mirror_snapshot.sh [--base|--incremental]' >&2; exit 2; }
-slot=880; [[ $mode != --base ]] || slot=10780
+[[ $mode == --base || $mode == --seed || $mode == --incremental ]] || { echo 'usage: mirror_snapshot.sh [--base|--seed|--incremental]' >&2; exit 2; }
+slot=10780; [[ $mode != --incremental ]] || slot=880
 if [[ ${2:-} != --within-slot ]]; then
   exec timeout -k 5 "$(( slot + 10 ))" bash "$0" "$mode" --within-slot
 fi
@@ -22,9 +22,9 @@ if [[ -e $config ]]; then
   source "$config"
 fi
 : "${OMA_MIRROR_STATE:=/var/lib/oma-mirror}" "${OMA_MIRROR_STORE:=r2}"
-: "${OMA_MIRROR_WARN_AFTER:=3}" "${OMA_MIRROR_MAX_INCREMENTALS:=48}" "${OMA_MIRROR_MAX_MB:=512}"
+: "${OMA_MIRROR_WARN_AFTER:=3}" "${OMA_MIRROR_MAX_MB:=512}" "${OMA_MIRROR_MULTIPART_MB:=512}"
 case "$OMA_MIRROR_STORE" in r2|path) ;; *) exit 1;; esac
-for n in "$OMA_MIRROR_WARN_AFTER" "$OMA_MIRROR_MAX_INCREMENTALS" "$OMA_MIRROR_MAX_MB"; do
+for n in "$OMA_MIRROR_WARN_AFTER" "$OMA_MIRROR_MAX_MB" "$OMA_MIRROR_MULTIPART_MB"; do
   [[ $n =~ ^[1-9][0-9]{0,5}$ ]] || exit 1
 done
 mkdir -p "$OMA_MIRROR_STATE"
@@ -46,32 +46,35 @@ if [[ $mode == --incremental ]]; then
   printf '\tpackedGitLimit = 256m\n\tdeltaBaseCacheLimit = 64m\n[pack]\n\tthreads = 1\n\twindowMemory = 64m\n' >> "$GIT_CONFIG_GLOBAL"
 fi
 chmod 600 "$GIT_CONFIG_GLOBAL"
-token_file=${OMA_MIRROR_GITHUB_TOKEN_FILE:-/etc/lts/github-read.token}
-github_token=${OMA_MIRROR_GITHUB_TOKEN:-}
-unset OMA_MIRROR_GITHUB_TOKEN
-if [[ -f $token_file && -r $token_file ]]; then
-  # Trim file line endings/padding, but reject embedded whitespace/control bytes (including NUL).
-  file_token=$(python3 -I - "$token_file" <<'PY'
+if [[ $mode != --seed ]]; then
+  token_file=${OMA_MIRROR_GITHUB_TOKEN_FILE:-/etc/lts/github-read.token}
+  github_token=${OMA_MIRROR_GITHUB_TOKEN:-}
+  unset OMA_MIRROR_GITHUB_TOKEN
+  if [[ -f $token_file && -r $token_file ]]; then
+    # Trim file line endings/padding, but reject embedded whitespace/control bytes (including NUL).
+    file_token=$(python3 -I - "$token_file" <<'PY'
 import pathlib, sys
 token = pathlib.Path(sys.argv[1]).read_bytes().strip()
 if any(c < 33 or c > 126 for c in token):
     sys.exit(1)
 print(token.decode('ascii'), end='')
 PY
-  ) || { echo 'invalid GitHub token file; expected one token without embedded whitespace/control characters' >&2; exit 1; }
-  [[ -z $file_token ]] || github_token=$file_token
-  unset file_token
+    ) || { echo 'invalid GitHub token file; expected one token without embedded whitespace/control characters' >&2; exit 1; }
+    [[ -z $file_token ]] || github_token=$file_token
+    unset file_token
+  fi
+  if [[ -n $github_token ]]; then
+    [[ ! $github_token =~ [[:space:][:cntrl:]] ]] || { echo 'invalid GitHub token: whitespace/control characters' >&2; exit 1; }
+    auth=$(printf 'x-access-token:%s' "$github_token" | base64 | tr -d '\n')
+    printf '[http "https://github.com/lefttosolve2/open-math-agents"]\n\textraHeader = Authorization: Basic %s\n' "$auth" >> "$GIT_CONFIG_GLOBAL"
+    unset auth
+  elif [[ ${OMA_MIRROR_ANON:-0} != 1 ]]; then
+    printf 'GitHub token file is missing, unreadable or empty: %s (OMA_MIRROR_GITHUB_TOKEN_FILE); provide a read-only Contents token there or via OMA_MIRROR_GITHUB_TOKEN; anonymous requires OMA_MIRROR_ANON=1\n' "$token_file" >&2
+    exit 1
+  fi
+  unset github_token token_file
 fi
-if [[ -n $github_token ]]; then
-  [[ ! $github_token =~ [[:space:][:cntrl:]] ]] || { echo 'invalid GitHub token: whitespace/control characters' >&2; exit 1; }
-  auth=$(printf 'x-access-token:%s' "$github_token" | base64 | tr -d '\n')
-  printf '[http "https://github.com/lefttosolve2/open-math-agents"]\n\textraHeader = Authorization: Basic %s\n' "$auth" >> "$GIT_CONFIG_GLOBAL"
-  unset auth
-elif [[ ${OMA_MIRROR_ANON:-0} != 1 ]]; then
-  printf 'GitHub token file is missing, unreadable or empty: %s (OMA_MIRROR_GITHUB_TOKEN_FILE); provide a read-only Contents token there or via OMA_MIRROR_GITHUB_TOKEN; anonymous requires OMA_MIRROR_ANON=1\n' "$token_file" >&2
-  exit 1
-fi
-unset github_token token_file
+unset OMA_MIRROR_GITHUB_TOKEN
 if [[ $OMA_MIRROR_STORE == r2 ]]; then
   : "${OMA_MIRROR_R2_ACCOUNT_ID:?}" "${OMA_MIRROR_R2_BUCKET:?}" \
     "${OMA_MIRROR_R2_ACCESS_KEY_ID:?}" "${OMA_MIRROR_R2_SECRET_ACCESS_KEY:?}"
@@ -104,9 +107,143 @@ get() {
     [[ $status == 200 ]] || return 1
   fi
 }
+# One signed request, without transport retries: callers decide which operations are safe to retry.
+s3_request() {
+  local method=$1 resource=$2 src=$3 dest=$4 headers=$5 budget digest
+  shift 5
+  local request=(--request "$method") payload=() limits=(--max-filesize 16777216)
+  budget=$(remaining)
+  if [[ $method == DELETE ]]; then
+    # Abort gets a short best-effort attempt even when the operation exhausted its slot.
+    (( budget > 5 && budget < 20 )) || budget=5
+  else (( budget > 5 )) || return 1; fi
+  if [[ $method == HEAD ]]; then request=(--head); limits=(); fi
+  digest=$(printf '' | sha256sum | cut -d ' ' -f1)
+  if [[ -n $src ]]; then
+    digest=$(sha256sum "$src" | cut -d ' ' -f1)
+    payload=(--upload-file "$src")
+  elif [[ $method == POST ]]; then payload=(--header 'Content-Length: 0'); fi
+  curl -q --config "$work/curlconfig" --aws-sigv4 'aws:amz:auto:s3' \
+    --silent --show-error --proto '=https' --connect-timeout 20 --max-time "$budget" \
+    "${request[@]}" "${payload[@]}" --header "x-amz-content-sha256: $digest" \
+    "${limits[@]}" --output "$dest" --dump-header "$headers" --write-out '%{http_code}' \
+    "$@" "$endpoint/$resource"
+}
+verify_uploaded() {
+  local key=$1 digest=$2 size=$3 status
+  status=$(s3_request HEAD "$key" '' /dev/null "$work/upload-headers") || return 1
+  [[ $status == 200 ]] || return 1
+  python3 -I - "$work/upload-headers" "$size" <<'PY' || return 1
+import pathlib, sys
+lengths = [line.split(':', 1)[1].strip() for line in pathlib.Path(sys.argv[1]).read_text().splitlines()
+           if line.lower().startswith('content-length:')]
+assert lengths and lengths[-1] == sys.argv[2], 'uploaded object size mismatch'
+PY
+  get "$key" "$work/upload-check.bundle" "$size" || return 1
+  if [[ $(wc -c < "$work/upload-check.bundle") -ne $size || $(sha256sum "$work/upload-check.bundle" | cut -d ' ' -f1) != "$digest" ]]; then
+    echo 'oma-mirror: uploaded object sha256/size mismatch' >&2
+    return 1
+  fi
+  rm -f "$work/upload-check.bundle"
+}
+multipart_put() (
+  # A subshell gives every error/exit/signal one best-effort abort, while preserving the producer's traps.
+  src=$1; key=$2; digest=$3
+  size=$(wc -c < "$src" | tr -d '[:space:]')
+  upload_id=
+  abort_upload() {
+    rc=$?
+    trap - EXIT
+    if [[ -n $upload_id ]]; then
+      s3_request DELETE "$key?uploadId=$upload_id" '' /dev/null "$work/abort-headers" >/dev/null || true
+    fi
+    exit "$rc"
+  }
+  trap abort_upload EXIT
+  trap 'exit 124' TERM INT HUP
+  status=$(s3_request HEAD "$key" '' /dev/null "$work/upload-headers") || exit 1
+  if [[ $status == 200 ]]; then
+    # Incremental conflicts need the existing pack's own metadata (packings can differ).
+    [[ $key != inc/* ]] || exit 17
+    verify_uploaded "$key" "$digest" "$size" || exit 1
+    exit 0
+  fi
+  [[ $status == 404 ]] || exit 1
+  init_rc=0
+  status=$(s3_request POST "$key?uploads" '' "$work/multipart.xml" "$work/upload-headers" \
+    --header 'Content-Type: application/octet-stream' --header 'Cache-Control: public, max-age=31536000, immutable') || init_rc=$?
+  # If an unsuccessful request still delivered an upload ID, the exit trap can abort it.
+  upload_id=$(python3 -I - "$work/multipart.xml" <<'PY'
+import sys, urllib.parse, xml.etree.ElementTree as ET
+root = ET.parse(sys.argv[1]).getroot()
+assert root.tag.rsplit('}', 1)[-1] == 'InitiateMultipartUploadResult'
+ids = [e.text for e in root if e.tag.rsplit('}', 1)[-1] == 'UploadId']
+assert len(ids) == 1 and ids[0] and len(ids[0]) <= 4096
+print(urllib.parse.quote(ids[0], safe=''))
+PY
+  ) || exit 1
+  (( init_rc == 0 )) && [[ $status == 200 ]] || exit 1
+  : > "$work/part-etags" || exit 1
+  part=1; offset=0
+  while (( offset < size )); do
+    python3 -I - "$src" "$work/upload.part" "$offset" <<'PY' || exit 1
+import sys
+with open(sys.argv[1], 'rb') as src, open(sys.argv[2], 'wb') as dest:
+    src.seek(int(sys.argv[3]))
+    dest.write(src.read(64 * 1024**2))
+PY
+    ok=0
+    for attempt in 1 2 3; do
+      if status=$(s3_request PUT "$key?partNumber=$part&uploadId=$upload_id" "$work/upload.part" /dev/null "$work/part-headers") && [[ $status == 200 ]]; then
+        ok=1; break
+      fi
+      (( attempt < 3 )) || break
+      pause=$(( 5 * 2 ** (attempt - 1) ))
+      (( $(remaining) > pause + 5 )) || break
+      sleep "$pause"
+    done
+    (( ok )) || exit 1
+    python3 -I - "$work/part-headers" "$part" >> "$work/part-etags" <<'PY' || exit 1
+import json, pathlib, re, sys
+etags = [line.split(':', 1)[1].strip() for line in pathlib.Path(sys.argv[1]).read_text().splitlines()
+         if line.lower().startswith('etag:')]
+assert etags and re.fullmatch(r'"[a-zA-Z0-9-]+"', etags[-1]), 'missing/invalid part ETag'
+print(json.dumps([int(sys.argv[2]), etags[-1]]))
+PY
+    offset=$(( offset + $(wc -c < "$work/upload.part") )); part=$(( part + 1 ))
+  done
+  rm -f "$work/upload.part"
+  python3 -I - "$work/part-etags" "$work/complete.xml" <<'PY' || exit 1
+import json, sys, xml.etree.ElementTree as ET
+root = ET.Element('CompleteMultipartUpload')
+for line in open(sys.argv[1]):
+    number, etag = json.loads(line)
+    part = ET.SubElement(root, 'Part')
+    ET.SubElement(part, 'PartNumber').text = str(number)
+    ET.SubElement(part, 'ETag').text = etag
+ET.ElementTree(root).write(sys.argv[2], encoding='utf-8', xml_declaration=True)
+PY
+  status=$(s3_request POST "$key?uploadId=$upload_id" "$work/complete.xml" "$work/multipart.xml" "$work/upload-headers" \
+    --header 'Content-Type: application/xml' --header 'If-None-Match: *') || exit 1
+  if [[ $status == 409 || $status == 412 ]]; then
+    [[ $key != inc/* ]] || exit 17
+    verify_uploaded "$key" "$digest" "$size" || exit 1
+    exit 0
+  fi
+  [[ $status == 200 ]] || exit 1
+  # S3 can send an Error XML body after starting a 200 response.
+  python3 -I - "$work/multipart.xml" <<'PY' || exit 1
+import sys, xml.etree.ElementTree as ET
+root = ET.parse(sys.argv[1]).getroot()
+assert root.tag.rsplit('}', 1)[-1] == 'CompleteMultipartUploadResult', 'multipart completion failed'
+assert not any(e.tag.rsplit('}', 1)[-1] == 'Error' for e in root.iter())
+PY
+  verify_uploaded "$key" "$digest" "$size" || exit 1
+  upload_id=
+)
 put() {
   local src=$1 key=$2 digest=$3 budget cache content status current rc=0
-  local conditional=()
+  local conditional=() retries=()
   budget=$(remaining); (( budget > 5 )) || return 1
   if [[ $OMA_MIRROR_STORE == path ]]; then
     # Shared store lock + compare-and-swap for independent local producers.
@@ -142,16 +279,20 @@ put() {
     elif [[ $key == inc/* ]]; then
       conditional=(--header 'If-None-Match: *')
     fi
-    if [[ $key != manifest.json && $(wc -c < "$src") -ge 4000000000 ]]; then
-      echo 'oma-mirror: large R2 bundle nearing the single-PUT size limit; larger bases need multipart upload' >&2
+    if [[ $key != manifest.json ]]; then
+      if (( $(wc -c < "$src") > OMA_MIRROR_MULTIPART_MB * 1024 * 1024 )); then
+        multipart_put "$src" "$key" "$digest"
+        return $?
+      fi
+      retries=(--retry 2 --retry-delay 5 --retry-max-time "$budget")
     fi
     status=$(curl -q --config "$work/curlconfig" --aws-sigv4 'aws:amz:auto:s3' \
       --fail --silent --show-error --proto '=https' --connect-timeout 20 --max-time "$budget" \
-      --retry 2 --retry-delay 5 --retry-max-time "$budget" --output /dev/null --write-out '%{http_code}' \
+      "${retries[@]}" --output /dev/null --write-out '%{http_code}' \
       --header "x-amz-content-sha256: $digest" --header "Content-Type: $content" \
       --header "Cache-Control: $cache" "${conditional[@]}" --upload-file "$src" "$endpoint/$key") || rc=$?
     if [[ $key == inc/* && ( $status == 412 || $status == 409 ) ]]; then return 17; fi
-    if [[ $key == manifest.json && $status == 412 ]]; then return 18; fi
+    if [[ $key == manifest.json && ( $status == 412 || $status == 409 ) ]]; then return 18; fi
     (( rc == 0 )) || return 1
     [[ $status =~ ^2[0-9][0-9]$ ]] || return 1
   fi
@@ -179,8 +320,10 @@ remove_incremental() (
 failures=0
 [[ ! -f $OMA_MIRROR_STATE/failures ]] || read -r failures < "$OMA_MIRROR_STATE/failures"
 [[ $failures =~ ^[0-9]{1,9}$ ]] || exit 1
-failures=$(( 10#$failures + 1 ))
-printf '%s\n' "$failures" > "$work/failures"; mv -f "$work/failures" "$OMA_MIRROR_STATE/failures"
+if [[ $mode != --seed ]]; then
+  failures=$(( 10#$failures + 1 ))
+  printf '%s\n' "$failures" > "$work/failures"; mv -f "$work/failures" "$OMA_MIRROR_STATE/failures"
+fi
 loaded=0; publishing=0
 finish() {
   local rc=$?
@@ -226,12 +369,13 @@ if [[ $mode == --base ]]; then
 else
   repo="$OMA_MIRROR_STATE/incremental.git"
   if [[ ! -d $repo ]]; then
+    [[ $mode == --seed ]] || { echo 'oma-mirror: incremental.git is missing; run --seed first' >&2; exit 1; }
     git init -q --bare --initial-branch=main "$work/seed.git"
     while read -r from to sha size path; do
       get "$path" "$work/seed.bundle" "$size"
       [[ $(wc -c < "$work/seed.bundle") -eq $size && $(sha256sum "$work/seed.bundle" | cut -d ' ' -f1) == "$sha" ]]
       # The base was fully checked by its producer and its bytes were just verified.
-      # Avoid index-pack --strict over the entire history within hz1's small slot.
+      # Avoid repeating the base producer's full object fsck.
       seed_fsck=true; [[ $from != - ]] || seed_fsck=false
       GIT_NO_LAZY_FETCH=1 git -C "$work/seed.git" -c gc.auto=0 -c maintenance.auto=false \
         -c fetch.fsckObjects="$seed_fsck" fetch -q --no-tags "$work/seed.bundle" refs/heads/main:refs/heads/main
@@ -242,6 +386,10 @@ else
   fi
   [[ $(git -C "$repo" rev-parse --is-bare-repository) == true && ! -f $repo/shallow ]]
   [[ ! -f $repo/objects/info/alternates && -z $(git -C "$repo" config --get-regexp 'remote\..*\.(promisor|partialclonefilter)' || true) ]]
+fi
+if [[ $mode == --seed ]]; then
+  echo "oma-source=producer result=ok mode=--seed seconds=$(( SECONDS - start )); incremental.git ready"
+  exit 0
 fi
 if git -C "$repo" remote get-url origin >/dev/null 2>&1; then git -C "$repo" remote set-url origin "$url"
 else git -C "$repo" remote add origin "$url"; fi
@@ -302,7 +450,10 @@ verify_bundle() {
   GIT_NO_LAZY_FETCH=1 git -C "$work/verify.git" -c pack.threads=1 bundle unbundle "$bundle" > "$work/heads"
   [[ $(cat "$work/heads") == "$new_tip refs/heads/main" ]]
   git -C "$work/verify.git" update-ref refs/heads/main "$new_tip"
-  if [[ $bundle_kind == base ]]; then GIT_NO_LAZY_FETCH=1 git -C "$work/verify.git" fsck --full --no-dangling; fi
+  if [[ $bundle_kind == base ]]; then
+    GIT_NO_LAZY_FETCH=1 git -C "$work/verify.git" fsck --full --no-dangling
+    rm -rf "$work/verify.git"
+  fi
   sha=$(sha256sum "$bundle" | cut -d ' ' -f1); size=$(wc -c < "$bundle" | tr -d '[:space:]')
 }
 make_bundle() {
@@ -350,15 +501,22 @@ PY
     if grep -q ' missing$' "$work/checked-objects"; then
       echo 'existing incremental is missing required objects' >&2; return 1
     fi
+    rm -f "$work/new.bundle" "$work/existing.bundle"
   else
+    (( rc != 0 )) || rm -f "$work/new.bundle"
     return "$rc"
   fi
 }
 sha=-; size=0
-if [[ $mode == --base || $old_tip != "$new_tip" ]]; then
+published_base=; chain_links=0
+if (( loaded )); then
+  published_base=$(head -1 "$work/chain" | cut -d ' ' -f2)
+  chain_links=$(( $(wc -l < "$work/chain") - 1 ))
+fi
+if [[ $mode == --base || $old_tip != "$new_tip" ]] || (( chain_links > 1 )); then
   revisions=(refs/heads/main)
-  [[ $mode == --base ]] || revisions=("$old_tip..refs/heads/main")
-  bundle_kind=${mode#--}; bundle_from=$old_tip
+  [[ $mode == --base ]] || revisions=("$published_base..refs/heads/main")
+  bundle_kind=${mode#--}; bundle_from=$published_base
   make_bundle
 fi
 # Full packing/uploading can span several timer ticks. Reload the published chain now,
@@ -399,8 +557,7 @@ if mode == '--base':
 else:
     m = json.loads(pathlib.Path(old).read_text())
     if sha != '-':
-        previous = m['chain'][-1]['to'] if m['chain'] else m['base']['tip']
-        m['chain'].append(link(previous))
+        m['chain'] = [link(m['base']['tip'])]
 m.update(created_at=now, fetched_at=now, failures=0)
 print(json.dumps(m))
 PY
@@ -415,22 +572,28 @@ PY
   echo "oma-mirror: manifest changed; retrying base publication ($publish_attempt/3)" >&2
 done
 printf '0\n' > "$work/failures"; mv -f "$work/failures" "$OMA_MIRROR_STATE/failures"
-# Prune ONLY the superseded chain, ONLY after confirmed base publication. Never prune on an ambiguous PUT.
-if [[ $mode == --base && $loaded == 1 && $base_tip != "$(head -1 "$work/chain" | cut -d ' ' -f2)" ]]; then
+# Prune superseded objects only after confirmed publication; recheck the live manifest per deletion.
+if (( loaded )); then
   while read -r from to old_sha old_size old_url; do
     [[ $from != - ]] || continue
     # A later base can reuse links ahead of this base as its bridge. Retire only
     # links covered by this base, which monotonic base publication cannot revive.
-    GIT_NO_LAZY_FETCH=1 git -C "$repo" merge-base --is-ancestor "$to" "$base_tip" || continue
+    if [[ $mode == --base ]]; then
+      GIT_NO_LAZY_FETCH=1 git -C "$repo" merge-base --is-ancestor "$to" "$base_tip" || continue
+    else
+      # A base builder can still reuse a bridge ending at the current tip.
+      [[ $to != "$new_tip" ]] || continue
+      GIT_NO_LAZY_FETCH=1 git -C "$repo" merge-base --is-ancestor "$to" "$new_tip" || continue
+    fi
     # A bridge can share an existing bundle path; never delete a live object.
     if grep -Fq " $old_url" "$work/new-chain"; then continue; fi
     remove_incremental "$old_url" || echo "oma-mirror: deferred pruning $old_url" >&2
   done < "$work/chain"
 fi
-python3 -I - "$work/manifest.json" "$OMA_MIRROR_MAX_INCREMENTALS" "$OMA_MIRROR_MAX_MB" <<'PY'
+python3 -I - "$work/manifest.json" "$OMA_MIRROR_MAX_MB" <<'PY'
 import json, sys
 chain = json.load(open(sys.argv[1]))['chain']
-if len(chain) > int(sys.argv[2]) or sum(b['size'] for b in chain) > int(sys.argv[3]) * 1024**2:
+if sum(b['size'] for b in chain) > int(sys.argv[2]) * 1024**2:
     print('oma-mirror: next base due')
 PY
 bytes=$size

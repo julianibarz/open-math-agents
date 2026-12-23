@@ -23,24 +23,33 @@ The workflow takes the four `OMA_MIRROR_R2_*` write credentials from Actions
 secrets through the environment. It does not save the hydrated clone back to the
 blobless WS cache.
 
-The hz1 timer runs `--incremental` (also the script's default). Its own bare
-`/var/lib/oma-mirror/incremental.git` is seeded from the published base and ordered
-chain, never from hz1's live `oma.git`. Each tick fetches main alone and builds
-`git bundle create … <last_published_tip>..refs/heads/main`. Unchanged main only
-refreshes the manifest; it does not pack or upload another bundle. New incremental
-packs are explicitly unpacked using local alternates: `bundle verify` checks
-prerequisites and `bundle unbundle` checks pack/delta integrity, not full object
-fsck. An absent base fails closed: publish a base before enabling the timer.
+The hz1 timer runs `--incremental` (also the script's default) every 15 minutes.
+Before enabling it, run `--seed` manually after a base is published. Under the
+same state lock, seed downloads and verifies the published base and ordered
+chain into `/var/lib/oma-mirror/incremental.git`, never using hz1's live `oma.git`.
+It publishes nothing and makes no GitHub fetch. Seed has a 10,780-second slot
+(10,790-second outer timeout), with no Git pack memory caps; use the transient
+unit below without the timer service's CPU/memory limits. An existing valid
+private repository is retained. `--incremental` refuses a missing repository
+with `run --seed first`; it cannot seed inside its 880-second slot.
+
+Each tick fetches main alone and builds one cumulative
+`git bundle create … <published_base_tip>..refs/heads/main`. The manifest is the
+base plus at most one cumulative link, even after 96 daily ticks. An unchanged
+main only refreshes the manifest; an old multi-link chain is compacted on its
+next successful tick. New packs are explicitly unpacked using local alternates:
+`bundle verify` checks prerequisites and `bundle unbundle` checks pack/delta
+integrity, not full object fsck. An absent base fails closed: publish a base
+before seeding or enabling the timer. The separate base workflow remains weekly.
+
 Producer R2 downloads retry twice with a five-second delay within the remaining
 run budget. Seeding checks each bundle's size and SHA-256 before importing it.
-The already verified base is imported without another full object fsck; incremental imports
-retain object checks. Git's packed-object mapping and delta cache limits are
-256 MiB and 64 MiB, with one packing thread. Seed downloads are removed after
-each import. On startup, after taking the state lock, abandoned `publish.*`
-directories (including credentials and partial seeds left by SIGKILL/OOM) are removed.
-First-run seeding still shares the 880-second incremental slot and service resource
-limits; if it exceeds that slot, the next tick restarts the seed. A separate,
-resumable seed mode with its own timeout remains future work.
+The already verified base is imported without another full object fsck;
+incremental imports retain object checks. Timer runs cap Git's packed-object
+mapping and delta cache at 256 MiB and 64 MiB, with one packing thread. Seed
+downloads are removed after each import. On startup, after taking the state lock,
+abandoned `publish.*` directories (including credentials and partial seeds left
+by SIGKILL/OOM) are removed. A failed seed can be retried with the same hand command.
 The private repo currently has no pack rotation; adding bounded maintenance
 requires measuring its cost within the timer's resource and runtime limits.
 
@@ -56,7 +65,9 @@ The `manifest.json` schema is exactly:
 }
 ```
 
-`chain` is ordered and may be empty. The current tip is `chain[-1].to` when the
+`chain` is ordered and may be empty. The producer writes at most one link, from
+`base.tip` to current main; readers also validate legacy multi-link manifests.
+The current tip is `chain[-1].to` when the
 chain is nonempty, otherwise `base.tip`; there is no separate `tip_sha` or
 `version` field. `tip`, `from`, and `to` are lowercase 40-character Git commit
 IDs; `sha256` is the lowercase 64-character bundle checksum. `size` is a positive
@@ -93,28 +104,48 @@ to three attempts, reusing the uploaded base. Ambiguous failures are not retried
 Failures preserve both timestamps and the published chain; the failure count is
 updated only by incremental runs if the manifest has not changed, and never after
 an ambiguous PUT. Failed ephemeral base jobs leave the entire manifest unchanged.
-R2 uploads currently use a single PUT; bundles at least 4 GB log a size warning.
-Multipart upload support is still needed before bases exceed R2's single-PUT limit.
+Manifest writes never use curl transport retries: both HTTP 409 and 412 are
+explicit CAS rejections; ambiguous errors leave publication/pruning for a later run.
 
-Log `next base due` once the chain exceeds `OMA_MIRROR_MAX_INCREMENTALS` (48) or
-`OMA_MIRROR_MAX_MB` (512 MiB). Thresholds do not trigger a full build on hz1.
-Only a successfully published newer base permits deleting the superseded chain;
-failed or ambiguous base publication retains it. Old bases are retained.
-Links ending ahead of that base are retained for possible reuse by later base builders.
-Each deletion re-reads and validates the live manifest and skips referenced
-incrementals; an unavailable or invalid live manifest defers deletion. A reader
-already downloading an old chain when pruning occurs may use the normal fallback.
-Failed deletions are logged and can be cleaned up later; no deletion is attempted
-by incremental ticks.
+R2 objects larger than 512 MiB use S3 multipart via signed curl requests:
+CreateMultipartUpload, 64 MiB UploadPart requests, then CompleteMultipartUpload
+with the collected ETags. Each part has up to three attempts with 5/10-second
+backoff; failures attempt AbortMultipartUpload. XML is parsed using Python's
+standard library. Before uploading, an existence check reuses a verified identical
+base; incremental conflicts retain the existing validated packing. Completion is
+conditional (`If-None-Match: *`) to preserve immutable keys. A successful completion
+must pass HEAD size validation and a full GET/SHA-256 comparison with the local
+bundle before any manifest can reference it. Verification failure stops publication.
+Small objects retain single PUT; `OMA_MIRROR_MULTIPART_MB` overrides the threshold
+for offline tests. Base verification repositories and uploaded local bundles are
+removed as soon as they are no longer needed.
+
+Log `next base due` when the cumulative exceeds `OMA_MIRROR_MAX_MB` (512 MiB).
+The cumulative is still published; the threshold never starts a full build on
+hz1 or changes the existing failure counters/alerts. The old 48-link threshold
+is unnecessary because each producer manifest has at most one link.
+
+After a confirmed manifest publication, incremental runs prune the superseded
+cumulative. Base runs prune old chain links covered by the newly published base;
+old bases are retained. Links ending at or ahead of a prospective bridge tip
+are retained if another base builder may still reuse them. Failed or ambiguous
+publication never prunes. Each deletion re-reads and validates the live manifest
+and skips referenced objects; an unavailable or invalid manifest defers deletion.
+A reader already downloading an old cumulative may use the normal fallback if
+pruning removes it. Failed deletions are logged for later cleanup.
 
 The consumer runs **before `actions/checkout`**:
 
 1. Mirror: download/validate the manifest (both timestamps at most six hours old,
-   at most five minutes in the future), sizes and checksums; clone the base and fetch every incremental bundle locally
-   in chain order, then verify the assembled repository.
-   Require its main to equal the derived chain tip. Ask GitHub once with `ls-remote`, fetch main
-   once with protocol v2, no tags and `--negotiation-tip=<chain-tip>`, then require
-   main to equal that advertised tip and descend from the bundle tip. A tip moving
+   at most five minutes in the future), sizes and checksums; clone the base and fetch
+   each incremental locally when the chain has at most `OMA_MIRROR_MAX_LINKS`
+   links (default 4). For a longer legacy chain, use only the base and the same
+   single GitHub delta fetch; chain length alone does not reject the mirror.
+   All manifest entries are still validated, and downloaded bundles keep the
+   bounded size/checksum checks. Verify the assembled repository and its main tip.
+   Ask GitHub once with `ls-remote`, fetch main once with protocol v2, no tags and
+   `--negotiation-tip=<applied-tip>` (the base tip for a long chain), then require
+   main to equal that advertised tip and descend from the applied bundle tip. A tip moving
    during this check rejects the mirror rather than retrying the GitHub fetch.
    **The GitHub tip/ancestry check is mandatory; there is no disable setting.**
 2. On rejection or unavailability, restore `oma-ws-v1-*` with `actions/cache` and
@@ -155,8 +186,18 @@ part of the trust boundary; the checksum alone is not an authenticity signature.
 
 Install `deploy/oma-mirror.service` and `deploy/oma-mirror.timer` in
 `/etc/systemd/system/` on **hz1 only**, adjusting `ExecStart` if the checkout is not
-at `/opt/open-math-agents`. Then run `systemctl daemon-reload` and
-`systemctl enable --now oma-mirror.timer`. Units are shipped but not installed or
+at `/opt/open-math-agents`. Configure credentials below and publish a base first.
+Then run these exact commands on hz1, in this order:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemd-run --wait --pipe --unit=oma-mirror-seed -p Nice=19 -p IOSchedulingClass=idle -p StateDirectory=oma-mirror /bin/bash /opt/open-math-agents/tools/mirror_snapshot.sh --seed
+sudo systemctl enable --now oma-mirror.timer
+```
+
+Wait for seed to succeed before enabling the timer. The transient seed unit has
+no `CPUQuota`, `MemoryMax`, or 880-second runtime limit. The script supplies its
+separate long timeout. Units are shipped but not installed or
 enabled by this change. Remove/disable any previous `mirror_snapshot.timer`
 before enabling this one. The separate base workflow may publish concurrently;
 conditional manifest updates reject stale publications for retry on the next run.
@@ -211,8 +252,8 @@ Failed fetches, including HTTP 429s, use jittered exponential backoff starting a
 Retries stop within a ten-minute fetch budget, reserving the remainder of the
 15-minute slot for bundling and publication. A fetch gets only the remaining
 fetch budget; the whole script has an 890-second timeout (plus at most 5 seconds to
-stop), including manual incremental runs. Base runs have a separate three-hour bound. A retry that cannot fit is left to the next timer
-run. systemd supplies an additional runtime bound.
+stop), including manual incremental runs. Base and seed runs have a separate
+three-hour bound. A retry that cannot fit is left to the next timer run. systemd supplies an additional runtime bound.
 
 `last-tip` and `failures` in the state directory survive restarts. A candidate
 must descend from or equal both the current published tip and the locally accepted
@@ -266,9 +307,11 @@ The mirror suite uses real local Git repositories and bundles, with offline Git
 and curl transport stubs. It covers path publication through checkout, R2 endpoint
 and upload ordering, public/custom-domain and signed GETs, credential-file modes
 and cleanup, no secrets in Git/curl argv, jittered retries, lock contention,
-the exact manifest schema, relative URL confinement, chain builds, broken chains,
-bad incremental checksums, prune-after-base ordering,
-partial creation/uploads, failure counters, rollback/divergence and lost PUT replies,
+the exact manifest schema, relative URL confinement, explicit seeding, 100 cumulative
+updates/pruning, one-link and 60-link consumer paths, broken chains,
+bad incremental checksums, prune-after-base ordering, 64 MiB multipart parts,
+part retries/aborts, completion XML errors, HEAD/GET verification, 409 CAS retries,
+no ambiguous manifest transport retries, partial creation/uploads, failure counters, rollback/divergence and lost PUT replies,
 mandatory tip checks, stale manifests and workflow cache/GitHub fallbacks.
 
 ## proofs/ split — design note only
