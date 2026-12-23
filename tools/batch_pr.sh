@@ -489,7 +489,7 @@ case "${1:-}" in
         merged=1; break
       fi
       echo "$(date -u +%H:%M:%S) group push $attempts refused: $(printf '%s' "$out" | grep -E 'rejected|error|remote:' | head -2 | tr '\n' ' ' | cut -c1-200)" >&2
-      if printf '%s' "$out" | grep -qiE 'fetch first|non-fast-forward|cannot lock ref|incorrect old value|failed to update ref'; then
+      if printf '%s' "$out" | grep -qiE 'fetch first|non-fast-forward|stale info|cannot lock ref|incorrect old value|failed to update ref'; then
         sleep $(( 1 + RANDOM % 3 ))   # another push landed first: again at once on the new main
       else
         sleep $(( 5 + 5 * (attempts % 4) ))   # GitHub failing: a little longer
@@ -1186,7 +1186,7 @@ if (( accepted_any && ! DRY_RUN && ! CREDIT_ONLY && ! SAVED )); then
     if out=$(timeout -k 5 "$merger_push_s" "${G[@]}" "${auth[@]}" push -q origin "$C:refs/heads/main" 2>&1); then MERGED=$C; break; fi
     if [[ $(timeout 15 "${G[@]}" ls-remote --refs --heads origin refs/heads/main 2>/dev/null | cut -f1) == "$C" ]]; then MERGED=$C; break; fi
     log "push $try refused: $(printf '%s' "$out" | grep -E 'rejected|error|remote:' | head -2 | tr '\n' ' ' | cut -c1-200)"
-    if printf '%s' "$out" | grep -qiE 'fetch first|non-fast-forward|cannot lock ref|incorrect old value|failed to update ref'; then
+    if printf '%s' "$out" | grep -qiE 'fetch first|non-fast-forward|stale info|cannot lock ref|incorrect old value|failed to update ref'; then
       sleep $(( 1 + RANDOM % 3 ))   # another push landed first: again at once on the new main
     else
       sleep $(( 5 + 5 * (try % 4) ))   # GitHub failing: a little longer
