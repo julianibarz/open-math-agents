@@ -2,6 +2,7 @@
 import json
 import re
 import subprocess
+import writer_mirror
 from merger_turn import different_problem
 
 
@@ -38,7 +39,10 @@ def github_files(repo, pairs):
     query = ('query($owner:String!,$name:String!){repository(owner:$owner,name:$name){nameWithOwner ' +
              ' '.join(fields) + '}}')
     payload = json.dumps({'query': query, 'variables': {'owner': owner, 'name': name}})
-    reply = subprocess.run(['bash', '-c', 'gh api graphql --input -'], input=payload, text=True,
+    command = 'gh api graphql --input -'
+    if writer_mirror.enabled():
+        command += f' -H "User-Agent: {writer_mirror.USER_AGENT}"'
+    reply = subprocess.run(['bash', '-c', command], input=payload, text=True,
                            capture_output=True, timeout=8, check=True)
     return parse_files(repo, pairs, head_keys, json.loads(reply.stdout))
 

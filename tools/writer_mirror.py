@@ -356,10 +356,14 @@ def publication_refs(repo):
             raise Hold('REST repository unavailable')
         lines = []
         for ref in REFS:
-            result = subprocess.run(['gh', 'api', '--method', 'GET',
+            headers = ['-H', 'User-Agent: ' + USER_AGENT] if enabled() else []
+            result = subprocess.run(['gh', 'api', '--method', 'GET', *headers,
                                      f'repos/{match[1]}/git/ref/{ref.removeprefix("refs/")}'],
                                     capture_output=True, timeout=8)
             if result.returncode:
+                if enabled() and re.search(rb'HTTP\s*(?:403|429)\b|rate limit|abuse detection|too many requests',
+                                           result.stderr, re.IGNORECASE):
+                    raise DownloadFailure('rate')
                 # Only an explicit 404 may stand for an absent optional ref.
                 if ref != REFS[0] and b'HTTP 404' in result.stderr:
                     continue
@@ -371,6 +375,8 @@ def publication_refs(repo):
                 raise Hold('invalid REST publication ref')
             lines.append(f'{oid}\t{ref}')
         return '\n'.join(lines)
+    except DownloadFailure:
+        raise  # Do not replace REST throttling with the earlier non-rate Git failure.
     except (OSError, ValueError, TypeError, AttributeError, Hold, subprocess.SubprocessError):
         raise error from None  # Keep the original classification, never provider diagnostics.
 

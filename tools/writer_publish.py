@@ -570,7 +570,8 @@ def landed(repo, plan, tips, deep=False):
     main, journal = tips[MAIN], tips[JOURNAL]
     if not journal or journal == plan['journal_before']:
         return False
-    for ref, expected, observed in ((MAIN, plan['main_after'], main), (JOURNAL, plan['journal_after'], journal)):
+    for ref, before, expected, observed in ((MAIN, plan.get('main_before'), plan['main_after'], main),
+                                           (JOURNAL, plan.get('journal_before'), plan['journal_after'], journal)):
         if observed != expected:
             depth, timeout = FIRST_DEPTH, 25
             while True:
@@ -583,6 +584,8 @@ def landed(repo, plan, tips, deep=False):
                                 timeout=timeout).splitlines()
                     if expected in chain:
                         break
+                    if writer_mirror.enabled() and before and before in chain:
+                        return False  # expected is a strict descendant of before; it cannot be below it.
                     if not deep or len(chain) < depth or depth >= RECOVERY_DEPTH:
                         if writer_mirror.enabled():
                             # A capped scan (or a shallow boundary) is not proof of absence.
@@ -2242,11 +2245,16 @@ def site_blobs_from_store(repo, rows):
     token = os.environ.get('OMA_SITE_BLOB_TOKEN', '')
     if writer_mirror.enabled():
         deadline = time.monotonic() + SITE_BLOB_SECONDS
+        stopped = threading.Event()
         def hydrate(blob):
-            if time.monotonic() >= deadline:
+            if stopped.is_set() or time.monotonic() >= deadline:
                 return 0
-            data = site_blob_read(template.replace('{blob}', blob), token,
-                                  min(deadline, time.monotonic() + SITE_BLOB_READ_SECONDS))
+            try:
+                data = site_blob_read(template.replace('{blob}', blob), token,
+                                      min(deadline, time.monotonic() + SITE_BLOB_READ_SECONDS))
+            except writer_mirror.DownloadFailure:
+                stopped.set()  # Already-running reads finish; queued reads must not start after throttling.
+                raise
             if data is None or hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest() != blob:
                 return 0
             try:
@@ -2365,6 +2373,11 @@ def site_blob_read(url, token, deadline):
                 if len(data) > SITE_BLOB_MAX:
                     return None
             return None
+    except urllib.error.HTTPError as error:
+        if writer_mirror.enabled() and error.code in (403, 429):
+            error.close()
+            raise writer_mirror.DownloadFailure('rate') from None
+        return None
     except (OSError, ValueError, http.client.HTTPException):
         return None
     finally:
@@ -3188,6 +3201,8 @@ class SolePublisher:
             self.sweep_staging()
             return max(0.5, min(5, max(self.clock.due(gap), self.not_before) - time.time()))
         self.turn(width, gap, kill)
+        if self.mirror is not None and time.time() >= self.fetch_not_before:
+            self.remote_succeeded()
         return 1
 
     def warm_mirror(self):
@@ -3217,7 +3232,7 @@ class SolePublisher:
         if self.mirror is not None:
             self.mirror.refresh()
             tips = self.mirror.sync(self.mirror.tips(), read_all=True, fetch=False)
-            self.remote_succeeded()
+            self.remote_succeeded(inputs_pending=True)
             observed_at = time.time()
         else:
             tips = (remote_tips(self.repo, require_owner=False) if width is None
@@ -3669,8 +3684,10 @@ class SolePublisher:
             self.fetch_backoff, self.fetch_backoff_kind = 0, None
             self.save_fetch_waits()
 
-    def remote_succeeded(self):
-        """A successful mirror-mode live read ends the failed-read backoff."""
+    def remote_succeeded(self, *, inputs_pending=False):
+        """Successful tips alone cannot reset throttling of a later input read in the same pass."""
+        if inputs_pending and self.fetch_backoff_kind == 'rate':
+            return
         if self.mirror is not None and (self.fetch_backoff or self.fetch_not_before):
             self.fetch_backoff, self.fetch_backoff_kind, self.fetch_not_before = 0, None, 0
             self.fetch_ended = None
@@ -3941,7 +3958,9 @@ class SolePublisher:
                 break
             try:
                 writer_mirror.hydrate_packs(self.repo, [row])
-            except (writer_mirror.Hold, OSError, subprocess.SubprocessError):
+            except (writer_mirror.Hold, OSError, subprocess.SubprocessError) as error:
+                if isinstance(error, writer_mirror.DownloadFailure) and error.kind == 'rate':
+                    raise  # End the pass; _run persists the publisher-wide backoff.
                 pass  # This offer's persisted deadline releases its paths.
         site_blobs_from_store(self.repo, lanes)
         self.hold_lanes(lanes)
@@ -4178,10 +4197,12 @@ class SolePublisher:
             self.head_index = None
             try:
                 self.head_index = writer_mirror.HeadIndex.load()
-            except writer_mirror.Hold:
+            except writer_mirror.Hold as error:
+                if isinstance(error, writer_mirror.DownloadFailure) and error.kind == 'rate':
+                    raise
                 pass  # Uncertain PRs hold; independent site receipts can proceed.
             tips = self.mirror.sync(self.mirror.tips())
-            self.remote_succeeded()
+            self.remote_succeeded(inputs_pending=True)
             self.mirror_turn = True
             self.finalize_confirmed(tips)
         else:
@@ -4994,6 +5015,8 @@ class SolePublisher:
         if self.mirror is not None:
             # Applies to site-only turns too. Re-read the index after a long
             # build, and fail closed before dropping rows or staging anything.
+            if time.time() < self.fetch_not_before:
+                return False
             self.mirror.check_fresh()
             held_rows = [row for row in merged if row.get('lane', 'pr') != 'site'
                          and int(row['pr'] if row.get('lane', 'pr') == 'pr' else row['ref_key']) in held]
@@ -5005,7 +5028,9 @@ class SolePublisher:
             self.head_index = None
             try:
                 self.head_index = writer_mirror.HeadIndex.load()
-            except writer_mirror.Hold:
+            except writer_mirror.Hold as error:
+                if isinstance(error, writer_mirror.DownloadFailure) and error.kind == 'rate':
+                    raise
                 pass
             uncertain = [row for row in merged if row.get('lane', 'pr') != 'site' and (
                 self.head_index is None or not self.head_index.usable(

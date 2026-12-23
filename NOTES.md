@@ -1,20 +1,18 @@
-Round 9 implemented locally on `claude/tenx-publisher-on-fixes`; HEAD remains `5cb9ea8adcc`.
+Round 10 fixes are complete locally on `claude/tenx-publisher-on-fixes`; HEAD remains `ea1d524d042`.
 
 Files changed:
 
-- `tools/writer_mirror.py`: adds `oma-publisher/1 (+lefttosolve)` to mirror-mode downloads (`:213`), covering manifest, bundles, head index and lane readback/hydration. HTTP failures retain a safe backoff classification without logging URLs or headers.
-- `tools/writer_publish.py`: adds the same User-Agent to site blobs (`:2352`); warms the private checkout from the existing background publisher loop while control is off (`:3156`, `:3193`); changes incomplete mirror recovery scans to Hold (`:568`).
-- `tests/test_writer_mirror.py`, `tests/test_writer_publish_r9.py`: add 11 regressions for real local bundle bootstrap/refresh, all five HTTP request types, rate limiting across restarts, control-on cooldown, switch-off byte parity against HEAD, empty-prefix refusal, and recovery safety.
-- `tests/test_writer_mirror_r2.py`: updates the idle-refresh expectation.
+- `tools/writer_publish.py`: lane-pack and both head-index catches propagate throttling to persisted backoff and end the pass. Site-blob throttling also propagates; queued reads stop, while already-running reads may finish. Successful tip reads preserve rate backoff while inputs remain pending, and final checks respect active cooldowns. Recovery checks each ref’s recorded before commit before treating a capped or shallow scan as unknown.
+- `tools/writer_mirror.py`: REST throttling retains its rate classification and stops subsequent ref reads; adds the publisher User-Agent to `gh api`.
+- `tools/writer_paths.py`: adds the publisher User-Agent to GraphQL `gh api` calls.
+- `tests/test_writer_publish_r10.py`: 11 regressions covering one throttled lane request per pass, persisted head-index cooldowns, 300/600-second backoff across restarts, site/REST throttling, opt-in headers, switch-off behavior, and recovery through fence/release/drain on a 2,051-commit history. Deep landings succeed; genuinely unknown capped/shallow history still holds.
 - `NOTES.md`: this report.
 
-Switches/defaults: no new switches. Behavior changes require `OMA_PUBLISHER_MIRROR=1`, which remains OFF by default. Unset/`0` retains identical request headers/body bytes and idle/control-on step file bytes and publication calls in the HEAD comparison. Empty `OMA_LANE_OBJECT_PREFIX` remains refused; its default remains `publisher-inbox` (`tools/writer_handoff.py:397`, `:402`).
+Switches/defaults: no new switches. All behavior changes require `OMA_PUBLISHER_MIRROR=1`, which remains OFF by default. Existing rate windows remain 300 seconds, then 600 seconds plus existing jitter; the 600-second base cap is unchanged. Unset/`0` retains legacy behavior.
 
-Warm-up runs after the existing drain, under private checkout ownership (`tools/writer_publish.py:2967`). It imports bundles without live-ref synchronization, publication, barriers/deadlines, staging, or receipt/journal settlement. Existing handoff recovery remains separate. Refreshes wait 60 seconds after completion and honor persisted fetch backoff; 403/429 use the existing 300/600-second cooldown plus jitter (`tools/writer_publish.py:3033`, `:3199`, `:3641`). The restart regression makes exactly seven requests in a simulated throttled hour. Existing bounds remain: 15-second/32-MB manifest reads, at most 128 bundles, 900 seconds per bundle download and a 20-GB bundle cache (`tools/writer_mirror.py:205`, `:248`, `:404`, `:427`).
+Offline Python results, using `python3 -B -I` with file-only Git transport, lazy fetching disabled, database tests disabled, network guards, and installed GNU date:
 
-Recovery answer: **No, the 2,048-commit limit is not legacy-only.** Both modes use 512 commits initially and 2,048 for deep recovery (`tools/writer_publish.py:564`, `:575`, `:599`); only legacy mode fetches inside `landed()` (`:578`). At HEAD, mirror mode could incorrectly return False when the bounded scan stopped before an expected commit. Now capped or shallow scans raise **Hold** (`:586`); unavailable history/timeouts also Hold (`:595`). Complete scans can still prove absence, and found commits still confirm landing. The regression verifies that an incomplete scan leaves the attempt staged without fencing or settlement. The scan cap itself is unchanged.
-
-| Offline Python suite | Passed | Skipped | Failed |
+| Suite | Passed | Skipped | Failed |
 | --- | ---: | ---: | ---: |
 | `test_writer_mirror.py` | 24 | 0 | 0 |
 | `test_writer_mirror_r2.py` | 78 | 0 | 0 |
@@ -22,19 +20,23 @@ Recovery answer: **No, the 2,048-commit limit is not legacy-only.** Both modes u
 | `test_writer_finalize.py` | 35 | 0 | 0 |
 | `test_writer_publish_on.py` | 8 | 0 | 0 |
 | `test_writer_publish_r9.py` | 10 | 0 | 0 |
-| `run_publisher_offline.py` (includes writer publish/admission) | 169 | 74 | 0 |
+| `test_writer_publish_r10.py` | 11 | 0 | 0 |
 | `test_writer_reserve.py` | 3 | 0 | 0 |
-| `test_writer_credit.py` (offline subset) | 26 | 13 | 1 |
-| **Total** | **392** | **87** | **1** |
+| `test_writer_publish.py` | 115 | 2 | 0 |
+| `test_publisher_widen.py` | 21 | 10 | 0 |
+| `test_writer_admission.py` | 24 | 27 | 0 |
+| `test_publication_guard.py` | 6 | 0 | 0 |
+| `test_publisher_recheck.py` | 0 | 35 | 0 |
+| `test_group_receipt.py` | 3 | 0 | 0 |
+| `test_writer_credit.py` | 26 | 13 | 1 |
+| **Total** | **403** | **87** | **1** |
 
-The unchanged credit failure is `test_run_capped_also_stops_what_gnu_timeout_started`: 6.007 seconds against a <4-second assertion on this Mac, matching the previous NOTES.md failure.
+The sole failure is the previously recorded `test_run_capped_also_stops_what_gnu_timeout_started`: 6.008 seconds against a <4-second assertion on this Mac. Credit implementation is unchanged.
 
 All four requested merger shell suites passed: `test_merger_loop.sh` (20 startup/export + 3 checkpoint cases), `test_merger_spacing.sh` (spacing checks + 6 handoff cases), `test_merger_warm_restore.sh`, and `test_pending_publish.sh`.
 
-Both additional writer shell suites were attempted. `test_writer_trial.sh` passed trial-control checks but could not finish supervisor checks; `test_writer_admission_shadow.sh` could not run worker checks. Both are blocked by missing `flock`.
+Both additional writer shell suites were attempted: `test_writer_trial.sh` passed trial-control checks but could not finish supervisor checks; `test_writer_admission_shadow.sh` could not run worker checks. Both require missing `flock`.
 
-Tests used `python3 -B -I`, worktree-local temporary files, file-only Git transport, disabled lazy fetching and database flags, and installed GNU date for reserve/credit. In-memory compilation and `git diff --check` passed. Temporary test files/logs were removed.
+Offline exclusions: 87 PostgreSQL-dependent skips, five HTTPS-server tests and four credit transport/socket tests excluded. Live PostgreSQL/GitHub/R2 integrations were not run. In-memory compilation and `git diff --check` passed. Temporary test files/logs were removed.
 
-Offline limits: 87 PostgreSQL-dependent cases skipped; five HTTPS-server and four credit transport/socket cases excluded. Live PostgreSQL/GitHub/R2 integration was not run. Open questions: none; histories beyond the scan bound intentionally remain held.
-
-`tools/verdict_one.sh` and `tools/merger_turn.py` are untouched. No network access, installations, repository commit/push or PR creation. An eventual `[infra]` PR requires maintainer/manual merge.
+Open questions: none for these fixes; the existing credit timing failure and missing `flock` remain outside scope. `tools/verdict_one.sh` and `tools/merger_turn.py` are unchanged. No network access, installation, repository commit/push or PR creation. An eventual `[infra]` PR requires maintainer/manual merge.
