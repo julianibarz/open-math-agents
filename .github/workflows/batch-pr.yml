@@ -337,6 +337,13 @@ jobs:
             download "$base/manifest.json" "$scratch/manifest.json" 16777216
             # Validate the entire chain before downloading objects or contacting GitHub.
             python3 -I "$(dirname "$0")/mirror_manifest.py" "$scratch/manifest.json" --fresh > "$scratch/fields"
+            : "${OMA_MIRROR_MAX_LINKS:=4}"
+            [[ $OMA_MIRROR_MAX_LINKS =~ ^[0-9]{1,6}$ ]] || exit 1
+            if (( $(wc -l < "$scratch/fields") - 1 > 10#$OMA_MIRROR_MAX_LINKS )); then
+              echo 'oma-mirror: long chain; using base plus GitHub delta'
+              head -1 "$scratch/fields" > "$scratch/base-fields"
+              mv "$scratch/base-fields" "$scratch/fields"
+            fi
             seed="$scratch/seed"
             while read -r from tip sha size path; do
               bundle="$scratch/$sha.bundle"
