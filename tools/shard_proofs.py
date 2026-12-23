@@ -54,7 +54,7 @@ class Git:
     def tree(self, oid, recursive=False):
         args = ("-r", "-t") if recursive else ()
         result = {}
-        for row in self.out("ls-tree", "-z", *args, oid).split(b"\0"):
+        for row in self.out("ls-tree", "--full-tree", "-z", *args, oid).split(b"\0"):
             if not row:
                 continue
             meta, raw_name = row.split(b"\t", 1)
@@ -143,6 +143,8 @@ class Snapshot:
 def compare(before, after, kind, complete=False):
     before.validate()
     after.validate()
+    if before.logical and not after.logical:
+        raise MigrationError(f"verification failed: empty {kind}/ listing while baseline contains Lean entries")
     errors = []
     for name in sorted(before.logical.keys() | after.logical.keys()):
         if before.logical.get(name) != after.logical.get(name):
@@ -270,6 +272,35 @@ class Worktree:
         self.preparation = self.index.with_name("shard-proofs-prepare")
         self.owner = self.preparation / "lock"
         self.prepared = self.preparation / "index"
+        self.check_branch_context()
+
+    def check_branch_context(self):
+        # Enumerate all worktrees: for-each-ref's worktreepath misses checkouts
+        # whose HEAD spells a loose ref differently on case-insensitive disks.
+        location = None
+        for field in self.git.out("worktree", "list", "--porcelain", "-z").split(b"\0"):
+            if field.startswith(b"worktree "):
+                location = Path(os.fsdecode(field[9:])).resolve()
+            elif field.startswith(b"branch "):
+                branch = field[7:].decode()
+                if branch.casefold() == self.ref.casefold():
+                    if branch != self.ref:
+                        raise MigrationError("case-variant target branch checkout; use the exact branch name")
+                    if location != self.location.resolve():
+                        raise MigrationError("target ref is checked out in another worktree")
+        # Git config subsection (branch) names are case-sensitive. Refuse
+        # tracking recorded under an alias before resolving the exact ref's upstream.
+        config = self.git.run("config", "--null", "--name-only", "--get-regexp",
+                              r"^branch\..*\.(remote|merge)$", check=False)
+        if config.returncode not in (0, 1):
+            raise MigrationError("cannot read branch tracking config")
+        name = self.ref.removeprefix("refs/heads/")
+        for key in config.stdout.decode().split("\0"):
+            if not key:
+                continue
+            branch = key[len("branch."):].rsplit(".", 1)[0]
+            if branch.casefold() == name.casefold() and branch != name:
+                raise MigrationError("case-variant branch tracking config; use the exact branch name")
 
     def owns_lock(self):
         return self.lock.exists() and self.owner.exists() and self.lock.samefile(self.owner)
@@ -289,13 +320,11 @@ class Worktree:
             raise MigrationError("HEAD changed during migration")
         if self.git.out("symbolic-ref", "-q", self.ref, check=False).strip():
             raise MigrationError("--apply refuses symbolic target refs")
-        upstream = self.git.out("for-each-ref", "--format=%(upstream)", self.ref).decode().strip()
+        self.check_branch_context()
+        upstream = self.git.out("for-each-ref", "--format=%(upstream)", "--", self.ref).decode().strip()
         if upstream and self.git.run("merge-base", "--is-ancestor", upstream, tip,
                                      check=False).returncode:
             raise MigrationError("diverged or behind ref: local upstream is not an ancestor (no fetch attempted)")
-        checked_out = self.git.out("for-each-ref", "--format=%(worktreepath)", self.ref).decode().strip()
-        if checked_out and Path(checked_out).resolve() != self.location.resolve():
-            raise MigrationError("target ref is checked out in another worktree")
         if not self.bare:
             working_clean(self.git)
             index_clean(self.git, self.git.oid("HEAD"))
@@ -447,6 +476,8 @@ def main(argv=None):
 def execute(args, git):
     ref = args.ref or "HEAD"
     if args.apply:
+        if ref.casefold() == "head" and ref != "HEAD":
+            raise MigrationError("--apply requires exact HEAD spelling")
         if os.environ.get("GIT_INDEX_FILE"):
             raise MigrationError("--apply refuses a GIT_INDEX_FILE override; use the worktree's own index")
         if ref == "HEAD":

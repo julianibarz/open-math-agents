@@ -8,8 +8,9 @@ Only the final `.lean` suffix is removed before hashing; dots, `.R<n>` and
 
 ## Commands and defaults
 
-Run from the repository root with Python 3.9 or newer and Git. No packages
-are required. Applying uses POSIX advisory locks, supported on macOS/Linux.
+Run from any directory inside the repository with Python 3.9 or newer and Git;
+the examples below use paths relative to the repository root. No packages are
+required. Applying uses POSIX advisory locks, supported on macOS/Linux.
 
 ```sh
 # Read-only; these two commands are equivalent.
@@ -55,6 +56,9 @@ compare-and-swap `update-ref`. No blob content is read or checked out. Missing
 blobs are allowed; missing necessary trees/commits cause failure. All Git
 subprocesses disable lazy fetching, transport protocols, hooks, signing and
 filesystem-monitor hooks. The tool never pushes or invokes a network command.
+Every tree listing uses `--full-tree`, so snapshots include the entire tree even
+from a subdirectory. Verification refuses an empty logical listing when the
+baseline contains Lean entries.
 
 Every `.lean` entry must be a regular file at a flat or correctly hashed
 storage path. Wrong shards, nested Lean paths, blocked bucket directories,
@@ -83,8 +87,12 @@ already sharded names in its baseline.
 
 Apply refuses staged, tracked or untracked changes, symbolic target refs,
 branches checked out in another worktree, and target refs behind or diverged
-from their locally recorded upstream. No upstream fetch occurs; remote state
-cannot be assessed offline. Ref movement during a run fails the atomic old-OID
+from their locally recorded upstream. It rejects case variants of `HEAD`, branch
+arguments, worktree checkout refs, and branch tracking config. All worktrees are
+enumerated with `git worktree list --porcelain -z` before recovery and at each
+publication guard; upstream resolution uses the exact validated branch ref.
+These alias checks apply on every filesystem. No upstream fetch occurs; remote
+state cannot be assessed offline. Ref movement during a run fails the atomic old-OID
 check. Intervening changes that disagree with a recorded baseline also fail
 verification; pause other writers for the migration. Untracked-file checks cover
 the entire worktree even when invoked from a subdirectory.
@@ -116,12 +124,14 @@ still require manual inspection; ownership of such state cannot be inferred.
 
 ## Real HEAD dry-run (2026-12-23)
 
-Command: `python3 -I tools/shard_proofs.py --dry-run --ref HEAD`.
-Exit status: **0**. Only tree/commit identifiers and tree entries were needed.
+Commands: `python3 -I tools/shard_proofs.py --dry-run --ref HEAD` from the root,
+and `python3 -I shard_proofs.py --dry-run --ref HEAD` from `tools/`.
+Both exit statuses: **0**; complete stdout/stderr are byte-for-byte identical.
+Only tree/commit identifiers and tree entries were needed.
 
 | Measurement | Result |
 | --- | ---: |
-| HEAD | `b582acc31bb967b33eb462928d353926016307c5` |
+| HEAD | `26bd1209119e37048a0ceedb1ebc7a2e05c23c43` |
 | Logical names / flat `.lean` files | 81,132 |
 | Planned moves | 81,132 |
 | Already sharded | 0 |
@@ -138,7 +148,7 @@ the design note's 81,000-proof measurement. No real migration was applied.
 
 ## Offline validation
 
-`python3 -I tests/test_shard_proofs.py`: **38 tests passed**. Coverage includes
+`python3 -I tests/test_shard_proofs.py`: **42 tests passed** (212.342 seconds). Coverage includes
 read-only reports, collisions, identical duplicates, exact batch order, complete
 and partial reruns, interruption before/after ref publication, altered-index
 recovery refusal, concurrent migration/ref races, verification corruption,
@@ -153,6 +163,20 @@ failure cleanup, original-baseline recovery across ordinary commits and merges,
 rejection of dropped/changed proofs and reset baselines, exact-case/direct-ref
 checks, and repository-wide untracked-file checks from a subdirectory. All
 synthetic repositories are disposable temporary directories.
+
+Round 3 adds identical root/nested dry-run and verification results for flat,
+migrated and corrupted trees, including refusal after one or all proofs are
+dropped. Apply regressions refuse `head`/`Head` even when a branch named `head`
+exists, case-variant branch arguments and current checkouts, exact or
+case-variant linked-worktree checkouts, and case-variant tracking config before
+recovery. Exact-case upstream config still enforces the behind/diverged guard.
+Checkout aliases are created with `symbolic-ref` so the regression covers the
+same recorded Git state on both case-sensitive and case-insensitive filesystems.
+
+Real-HEAD `--verify --ref HEAD --base HEAD` from both the root and `tools/`
+returns the same expected exit **1**: **81,132 flat `.lean` entries remain**.
+This unmigrated tree can no longer be falsely verified as zero logical names
+from a subdirectory. The six targeted regression/audit tests also passed.
 
 Python AST syntax and `git diff --check` checks passed. No dependency installs
 were performed. TypeScript/site and Lean checks were not run for this Python-only

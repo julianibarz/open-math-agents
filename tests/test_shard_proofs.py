@@ -80,15 +80,15 @@ class Repo:
 
     def entries(self, ref="HEAD"):
         result = {}
-        for row in self.git("ls-tree", "-r", "-z", ref).split(b"\0"):
+        for row in self.git("ls-tree", "--full-tree", "-r", "-z", ref).split(b"\0"):
             if row:
                 meta, path = row.split(b"\t", 1)
                 mode, _, oid = meta.decode().split()
                 result[path.decode()] = (mode, oid)
         return result
 
-    def run(self, *args):
-        return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], cwd=self.path,
+    def run(self, *args, cwd=None):
+        return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], cwd=cwd or self.path,
                               env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def sparse(self):
@@ -201,7 +201,8 @@ class ShardTests(unittest.TestCase):
         seen = set()
         allowed = {"rev-parse", "symbolic-ref", "ls-tree", "mktree", "commit-tree",
                    "update-ref", "cat-file", "for-each-ref", "merge-base",
-                   "diff-files", "diff-index", "ls-files", "update-index", "log"}
+                   "diff-files", "diff-index", "ls-files", "update-index", "log",
+                   "worktree", "config"}
 
         def audit(git, *args, **kwargs):
             self.assertIn(args[0], allowed)
@@ -211,6 +212,12 @@ class ShardTests(unittest.TestCase):
                 self.assertEqual(args[1], "commit")
             if args[0] == "mktree":
                 self.assertIn("--missing", args)
+            if args[0] == "ls-tree":
+                self.assertIn("--full-tree", args)
+            if args[0] == "worktree":
+                self.assertEqual(args[1:], ("list", "--porcelain", "-z"))
+            if args[0] == "config":
+                self.assertEqual(args[1:4], ("--null", "--name-only", "--get-regexp"))
             seen.add(args[0])
             return original(git, *args, **kwargs)
 
@@ -359,6 +366,40 @@ class ShardTests(unittest.TestCase):
     def test_verify_requires_baseline_and_complete_layout(self):
         self.fails("--verify", contains="requires a Shard-Base")
         self.fails("--verify", "--base", self.base, contains="flat .lean entries remain")
+
+    def test_subdirectory_dry_run_and_verify_match_root(self):
+        self.current_sparse()
+        subdir = self.repo.path / "nested" / "directory"
+        subdir.mkdir(parents=True)
+
+        def identical(*args):
+            root = self.repo.run(*args)
+            nested = self.repo.run(*args, cwd=subdir)
+            self.assertEqual((root.returncode, root.stdout, root.stderr),
+                             (nested.returncode, nested.stdout, nested.stderr))
+            return nested
+
+        result = identical("--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Moves planned: 3", result.stdout)
+        result = identical("--verify", "--base", self.base)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("3 flat .lean entries remain", result.stderr)
+        self.ok("--apply")
+        result = identical("--verify")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("VERIFIED: 3", result.stdout)
+        migrated, entries = self.repo.tip(), self.repo.entries()
+        for drop_all in (False, True):
+            with self.subTest(drop_all=drop_all):
+                corrupt = {p: e for p, e in entries.items() if not (
+                    p == target("mo-1.lean") or
+                    (drop_all and p.startswith("proofs/") and p.endswith(".lean")))}
+                self.repo.commit(corrupt, parent=migrated)
+                result = identical("--verify")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("empty proofs/ listing" if drop_all else
+                              "logical name/blob/mode mismatch", result.stderr)
 
     def test_kinds_are_independent(self):
         for kind in ("statements", "reductions"):
@@ -551,8 +592,10 @@ sys.exit("interruption point was not reached")
         self.current_sparse()
         self.repo.git("branch", "-M", "Main")
         self.repo.git("symbolic-ref", "refs/heads/alias", "refs/heads/Main")
+        self.repo.git("update-ref", "refs/heads/head", self.base)
         original = shard.Git.out
-        for ref in ("main", "MAIN", "refs/heads/main", "Main~1", "Main@{0}", "M*", "alias"):
+        for ref in ("head", "Head", "main", "MAIN", "refs/heads/main", "refs/heads/MAIN",
+                    "Main~1", "Main@{0}", "M*", "alias"):
             with self.subTest(ref=ref):
                 with self.repo.in_process(), patch.object(shard.Worktree, "recover") as recover:
                     def no_objects(git, *args, **kwargs):
@@ -565,6 +608,56 @@ sys.exit("interruption point was not reached")
                 self.assertEqual(self.repo.tip(), self.base)
         self.ok("--apply", "--ref", "refs/heads/Main", "--verify")
         self.assertEqual(self.repo.git("status", "--porcelain"), b"")
+
+    def test_case_variant_current_checkout_refused_before_recovery(self):
+        self.current_sparse()
+        self.repo.git("branch", "-M", "Main")
+        self.repo.git("symbolic-ref", "HEAD", "refs/heads/main")
+        index = (self.repo.path / ".git/index").read_bytes()
+        # symbolic-ref reproduces the HEAD spelling accepted by checkout on
+        # case-insensitive disks, so this also exercises the guard on Linux.
+        for materialized in (False, True):
+            with self.subTest(materialized=materialized):
+                if materialized:
+                    (self.repo.path / "proofs").mkdir()
+                with self.repo.in_process(), patch.object(shard.Worktree, "recover") as recover:
+                    with self.assertRaisesRegex(shard.MigrationError, "case-variant target branch checkout"):
+                        shard.main(["--apply", "--ref", "Main"])
+                    recover.assert_not_called()
+                self.assertEqual(self.repo.tip("Main"), self.base)
+                self.assertEqual((self.repo.path / ".git/index").read_bytes(), index)
+
+    def test_linked_worktree_checkout_exact_or_case_variant_refused(self):
+        self.current_sparse()
+        self.repo.git("update-ref", "refs/heads/Move", self.base)
+        linked = self.path / "linked worktree"
+        self.repo.git("worktree", "add", "--no-checkout", str(linked), "Move")
+        for branch in ("Move", "move"):
+            with self.subTest(branch=branch):
+                self.repo.git("-C", str(linked), "symbolic-ref", "HEAD", "refs/heads/" + branch)
+                with self.repo.in_process(), patch.object(shard.Worktree, "recover") as recover:
+                    with self.assertRaisesRegex(shard.MigrationError, "another worktree|case-variant"):
+                        shard.main(["--apply", "--ref", "Move"])
+                    recover.assert_not_called()
+                self.assertEqual(self.repo.tip("Move"), self.base)
+                self.assertEqual(self.repo.tip(), self.base)
+
+    def test_case_variant_tracking_config_refused_before_recovery(self):
+        self.repo.git("branch", "-M", "Main")
+        self.repo.commit(self.entries, ref="refs/heads/upstream", parent=self.base)
+        for name in ("main", "MAIN"):
+            with self.subTest(name=name):
+                self.repo.git("config", f"branch.{name}.remote", ".")
+                self.repo.git("config", f"branch.{name}.merge", "refs/heads/upstream")
+                with self.repo.in_process(), patch.object(shard.Worktree, "recover") as recover:
+                    with self.assertRaisesRegex(shard.MigrationError, "case-variant branch tracking config"):
+                        shard.main(["--apply", "--ref", "Main"])
+                    recover.assert_not_called()
+                self.assertEqual(self.repo.tip(), self.base)
+                self.repo.git("config", "--remove-section", f"branch.{name}")
+        self.repo.git("config", "branch.Main.remote", ".")
+        self.repo.git("config", "branch.Main.merge", "refs/heads/upstream")
+        self.fails("--apply", "--ref", "Main", contains="diverged or behind")
 
     def test_other_ref_leaves_current_branch_and_index_untouched(self):
         self.current_sparse()
