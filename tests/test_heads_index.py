@@ -1230,6 +1230,212 @@ class ProducerTest(unittest.TestCase):
         self.cycle(240)
         self.assert_synced(range(1, 5))
 
+    def failed_boot_rest_tail(self):
+        self.seed(6)
+        # GraphQL finishes; an old REST inversion then fails the boot tail.
+        def inverted(request):
+            if request['path'].endswith('/pulls'):
+                return self.api.response([self.api.rows[3], self.api.rows[1]])
+        self.api.before = inverted
+        with patch('sys.stderr', new_callable=io.StringIO):
+            document = self.cycle()
+        self.api.before = None
+        self.assertFalse(document['complete'])
+        self.assertEqual(self.producer.last_error, 'pulls page has no ordered update boundary')
+        meta = deepcopy(self.producer.state.meta)
+        self.assertFalse(meta['baseline'])
+        self.assertEqual(meta['watermark'], 0)
+        self.assertEqual(meta['last_full'], 0)
+        self.assertEqual(meta['started'], meta['observed'])
+        self.assertTrue(meta['full']['done'])
+        self.assertEqual(meta['full']['cursor'], '6')
+        self.assertEqual(self.producer.state.rows('active'), {})
+        self.assertEqual(set(self.producer.state.rows('shadow')), set(range(1, 7)))
+        self.restart()  # Fresh Producer/API and SQLite connection, same disk DB.
+        self.assertEqual(self.producer.state.meta, meta)
+        self.assertIsNone(self.producer.api.anchor)
+        return meta
+
+    def test_restart_after_failed_boot_resumes_done_checkpoint(self):
+        old = self.failed_boot_rest_tail()
+        self.clock.advance(3956)  # 10:01 -> 11:06:56; observation is stale.
+        self.api.rows[1].update(state='closed', updated_at=github_iso(self.clock() - 30))
+        self.api.rows[2].update(head={'sha': 'b' * 40}, updated_at=github_iso(self.clock() - 40))
+        self.api.rows[7] = pr(7, self.clock() - 50)
+        before = len(self.api.calls)
+        with patch.object(self.producer, 'incremental', wraps=self.producer.incremental) as scan, \
+                patch.object(heads.Config, 'from_env', return_value=self.config), \
+                patch.object(heads, 'Producer', return_value=self.producer):
+            self.assertEqual(heads.main(['once']), 0)
+        self.producer = self.create_producer()  # once closed the connection.
+        self.assertEqual(scan.call_args.args[1], old['full']['cutoff'])
+        self.assertFalse(any(c['path'] == '/graphql' for c in self.api.calls[before:]))
+        index = self.assert_synced(range(2, 8))
+        self.assertEqual(index.prs[2]['head_sha'], 'b' * 40)
+        self.assertGreater(heads.timestamp(index.document['heads_observed_at']), old['observed'])
+        self.assertTrue(self.producer.state.meta['published'])
+        self.assertIsNone(self.producer.state.meta['full'])
+
+    def test_failed_once_prints_cycle_reason_before_stale_publish_failure(self):
+        old = self.failed_boot_rest_tail()
+        self.clock.advance(3956)
+        for n, row in self.api.rows.items():
+            row['updated_at'] = github_iso(self.clock() - 30 - n)
+        # The same PR moves to page 2 with a newer (live) timestamp. Each
+        # page is valid, but scan_pass rejects the cross-page repeat.
+        def moved(request):
+            if request['query'].get('page') == ['2']:
+                row = deepcopy(self.api.rows[3])
+                row['updated_at'] = github_iso(self.clock())
+                return self.api.response([row, self.api.rows[4], self.api.rows[5]])
+        self.api.before = moved
+        before = len(self.api.calls)
+        original = self.config.output_file.read_bytes()
+        cycle_reason = 'repeated pull request moved across pages'
+        publish_reason = 'head index could not be published: stale or future input timestamp'
+        publish = heads.atomic_publish
+        stderr = io.StringIO()
+        def checked_publish(path, document):
+            self.assertEqual(stderr.getvalue().splitlines(), ['heads cycle failed: ' + cycle_reason])
+            self.assertFalse(document['complete'])
+            self.assertEqual(heads.timestamp(document['heads_observed_at']), old['observed'])
+            return publish(path, document)
+        with patch.object(heads, 'atomic_publish', side_effect=checked_publish), \
+                patch.object(heads.Config, 'from_env', return_value=self.config), \
+                patch.object(heads, 'Producer', return_value=self.producer), \
+                patch('sys.stderr', stderr):
+            self.assertEqual(heads.main(['once']), 1)
+        self.assertEqual(self.producer.last_error, cycle_reason)
+        self.assertEqual(self.producer.publish_error, publish_reason)
+        self.producer = self.create_producer()
+        calls = self.api.calls[before:]
+        self.assertEqual([c['path'].rsplit('/', 1)[-1] for c in calls],
+                         ['main', 'main', 'pulls', 'pulls'])
+        self.assertEqual(stderr.getvalue().splitlines(),
+                         ['heads cycle failed: ' + cycle_reason, publish_reason])
+        self.assertNotIn('offline-token', stderr.getvalue())
+        self.assertEqual(self.config.output_file.read_bytes(), original)
+        for field in ('watermark', 'observed', 'full'):
+            self.assertEqual(self.producer.state.meta[field], old[field])
+        with self.assertRaises(mirror.Hold):
+            self.loaded()
+        self.api.before = None
+        self.assertTrue(self.cycle()['complete'])
+        self.assert_synced(range(1, 7))
+
+    def test_restart_after_failed_boot_restarts_expired_checkpoint(self):
+        old = self.failed_boot_rest_tail()
+        self.clock.advance(heads.FULL_MAX_AGE + 1)
+        self.api.rows[1].update(state='closed', updated_at=github_iso(old['observed'] + 30))
+        before = len(self.api.calls)
+        with patch.object(self.producer, 'incremental', wraps=self.producer.incremental) as scan:
+            self.assertTrue(self.cycle()['complete'])
+        cursors = [c['payload']['variables']['cursor'] for c in self.api.calls[before:]
+                   if c['path'] == '/graphql']
+        self.assertEqual(cursors, [None, '4'])
+        self.assertGreater(scan.call_args.args[1], old['full']['cutoff'])
+        self.assert_synced(range(2, 7))
+
+    def test_restart_with_stale_baseline_reconciles_at_consumer_freshness_limit(self):
+        for age in (60, 600, 900):
+            with self.subTest(max_age=age), patch.dict(os.environ, {'OMA_HEAD_INDEX_MAX_AGE': str(age)}):
+                self.seed(3)
+                self.assertTrue(self.cycle()['complete'])
+                self.clock.advance(age)
+                self.restart()
+                before = len(self.api.calls)
+                self.assertTrue(self.cycle()['complete'])
+                self.assertFalse(any(c['path'] == '/graphql' for c in self.api.calls[before:]))
+                self.clock.advance(age + 1)
+                self.restart()
+                # An old row missing from the baseline requires a full scan;
+                # it is older than the incremental watermark coverage.
+                self.api.rows[99] = pr(99, self.clock() - 10000)
+                before = len(self.api.calls)
+                self.assertTrue(self.cycle()['complete'])
+                self.assertTrue(any(c['path'] == '/graphql' for c in self.api.calls[before:]))
+                self.assert_synced([1, 2, 3, 99])
+
+    def test_restart_without_successful_publication_reconciles_even_if_scan_is_fresh(self):
+        self.seed(3)
+        with patch.object(heads, 'atomic_publish', side_effect=heads.Gap('head index exceeds 32 MB')), \
+                patch('sys.stderr', new_callable=io.StringIO) as stderr:
+            self.assertIsNone(self.cycle())
+        self.assertIn('head index could not be published: head index exceeds 32 MB', stderr.getvalue())
+        self.assertTrue(self.producer.state.meta['baseline'])
+        self.assertIsNone(self.producer.state.meta['full'])
+        self.assertFalse(self.config.output_file.exists())
+        self.restart()
+        self.api.rows[99] = pr(99, self.clock() - 10000)
+        before = len(self.api.calls)
+        self.assertTrue(self.cycle(240)['complete'])
+        self.assertTrue(any(c['path'] == '/graphql' for c in self.api.calls[before:]))
+        self.assert_synced([1, 2, 3, 99])
+        self.restart()
+        self.assertTrue(self.producer.state.meta['published'])
+
+    def test_restart_reconciles_when_consumer_clock_expires_observation(self):
+        self.api.date_skew = -50
+        self.seed(3)
+        self.assertTrue(self.cycle()['complete'])
+        self.clock.advance(551)  # API age 551, consumer age 601.
+        self.restart()
+        before = len(self.api.calls)
+        self.assertTrue(self.cycle()['complete'])
+        self.assertTrue(any(c['path'] == '/graphql' for c in self.api.calls[before:]))
+        self.assert_synced([1, 2, 3])
+
+    def test_stale_observations_rejected_even_after_successful_scan(self):
+        self.seed(3)
+        publish = heads.atomic_publish
+        def delayed_publish(path, document):
+            self.assertTrue(document['complete'])
+            self.clock.advance(601)
+            return publish(path, document)
+        with patch.object(heads, 'atomic_publish', side_effect=delayed_publish), \
+                patch('sys.stderr', new_callable=io.StringIO) as stderr:
+            self.assertIsNone(self.cycle())
+        self.assertEqual(stderr.getvalue().splitlines(),
+                         ['head index could not be published: stale or future input timestamp'])
+        self.assertFalse(self.config.output_file.exists())
+        self.restart()
+        self.assertFalse(self.producer.state.meta['published'])
+        self.assertGreater(self.clock() - self.producer.state.meta['observed'], 600)
+        before = len(self.api.calls)
+        self.assertTrue(self.cycle()['complete'])
+        self.assertTrue(any(c['path'] == '/graphql' for c in self.api.calls[before:]))
+        self.assert_synced([1, 2, 3])
+
+    def test_legacy_state_without_publication_marker_reconciles_once(self):
+        self.seed(3)
+        self.assertTrue(self.cycle()['complete'])
+        self.producer.state.meta.pop('published', None)
+        self.producer.state.save()
+        self.restart()
+        before = len(self.api.calls)
+        self.assertTrue(self.cycle(240)['complete'])
+        self.assertTrue(any(c['path'] == '/graphql' for c in self.api.calls[before:]))
+        self.restart()
+        before = len(self.api.calls)
+        self.assertTrue(self.cycle(240)['complete'])
+        self.assertFalse(any(c['path'] == '/graphql' for c in self.api.calls[before:]))
+
+    def test_cycle_hold_reason_is_printed_before_publication(self):
+        self.seed(3)
+        self.assertTrue(self.cycle()['complete'])
+        reason = 'invalid head index maximum age'
+        stderr = io.StringIO()
+        publish = heads.atomic_publish
+        def checked_publish(path, document):
+            self.assertEqual(stderr.getvalue().splitlines(), ['heads cycle failed: ' + reason])
+            return publish(path, document)
+        with patch.object(self.producer, 'incremental', side_effect=mirror.Hold(reason)), \
+                patch.object(heads, 'atomic_publish', side_effect=checked_publish), \
+                patch('sys.stderr', stderr):
+            self.assertFalse(self.cycle(240)['complete'])
+        self.assertEqual(self.producer.last_error, reason)
+        self.assertEqual(stderr.getvalue().splitlines(), ['heads cycle failed: ' + reason])
+
     def test_graphql_reported_cost_and_reset(self):
         self.seed(9)
         self.api.rate_cost = 3

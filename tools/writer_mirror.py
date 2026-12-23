@@ -271,13 +271,18 @@ class HeadIndex:
     def load(cls):
         return cls(read_json(source(os.environ.get('OMA_HEAD_INDEX_URL', ''))))
 
-    def check_fresh(self):
+    @staticmethod
+    def max_age():
         try:
             age = int(os.environ.get('OMA_HEAD_INDEX_MAX_AGE', '600'))
             if not 1 <= age <= MAX_AGE:
                 raise ValueError()
         except ValueError:
             raise Hold('invalid head index maximum age') from None
+        return age
+
+    def check_fresh(self):
+        age = self.max_age()
         fresh(self.document.get('heads_observed_at'), age)
         fresh(self.document.get('generated_at'), age)
 

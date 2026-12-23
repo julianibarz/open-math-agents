@@ -222,10 +222,15 @@ class State:
     def load_meta(self):
         row = self.db.execute('SELECT data FROM meta WHERE id=1').fetchone()
         if not row:
-            return dict(baseline=False, watermark=0.0, last_full=0.0, degraded=0,
+            return dict(baseline=False, published=False, watermark=0.0, last_full=0.0, degraded=0,
                         full=None, main_tip=None, started=None, observed=None)
         data = json.loads(row[0])
+        if isinstance(data, dict):
+            # Legacy state records completed scans, not successful publication.
+            # Conservatively reconcile once rather than infer a published file.
+            data.setdefault('published', False)
         if (not isinstance(data, dict) or type(data['baseline']) is not bool
+                or type(data['published']) is not bool
                 or type(data['degraded']) is not int or data['degraded'] < 0
                 or not all(isinstance(data[k], (int, float)) and math.isfinite(data[k])
                            for k in ('watermark', 'last_full'))
@@ -674,6 +679,7 @@ class Producer:
         self.state = State(config, clock, monotonic)
         self.api = API(config, self.state, transport, auth, clock, monotonic)
         self.last_error = None
+        self.publish_error = None
 
     def apply_rest(self, rows, observations, raw):
         n = number_of(raw)
@@ -868,6 +874,7 @@ class Producer:
         meta = state.meta
         complete = False
         self.last_error = None
+        self.publish_error = None
         rows = state.rows('active')
         try:
             self.api.auth.begin_cycle()
@@ -879,11 +886,16 @@ class Producer:
             # Validate the server clock BEFORE creating a durable checkpoint.
             # Old checkpoints can predate this ordering (or a clock repair).
             progress = meta['full']
+            # The consumer checks freshness against local wall time. Require
+            # freshness on both clocks within the allowed server/local skew.
+            stale = (meta['observed'] is None
+                     or max(now, self.clock()) - meta['observed'] > HeadIndex.max_age())
             if ((progress is not None and (progress.get('clock') != 'server-monotonic'
                                           or progress.get('cutoff') is None
                                           or progress['started'] > now
                                           or now - progress['started'] > FULL_MAX_AGE))
-                    or (progress is None and (not meta['baseline'] or meta['degraded'] > 3
+                    or (progress is None and (not meta['baseline'] or not meta['published']
+                                               or stale or meta['degraded'] > 3
                                                or now - meta['last_full'] >= FULL_INTERVAL))):
                 state.begin_full(started, started - OVERLAP)
             if meta['main_tip'] is None:
@@ -891,6 +903,9 @@ class Producer:
                 # its observation timestamps until a complete scan succeeds.
                 meta.update(main_tip=main_tip, started=started, observed=started)
             if meta['full'] is not None:
+                # A failed REST tail leaves done=True and all GraphQL rows in
+                # shadow. Resume from that checkpoint's coverage cutoff even
+                # if the last published observation has since expired.
                 rows = self.full_pages()
                 cutoff = meta['full']['cutoff']
                 main_tip = self.api.main_tip()
@@ -908,8 +923,11 @@ class Producer:
                         started=started, observed=observed, main_tip=main_tip)
             state.save(rows)
             complete = True
-        except Gap as error:
+        except (Gap, Hold) as error:
             self.last_error = str(error)
+            # Emit the fixed, credential-free cycle reason BEFORE publication;
+            # stale held observations can make that fail independently.
+            print('heads cycle failed: ' + self.last_error, file=sys.stderr, flush=True)
             meta['degraded'] += 1
             # Keep active rows/timestamps/W. Partial full pages live in shadow.
             state.save()
@@ -934,11 +952,19 @@ class Producer:
                         prs=[rows[n] for n in sorted(rows)])
         try:
             atomic_publish(self.config.output_file, document)
-        except (Hold, Gap):
+        except (Hold, Gap) as error:
             # In particular, never rejuvenate an old observation just to pass
             # validation. The prior file ages out after the consumer's 600 s.
-            self.last_error = 'head index could not be published'
+            self.publish_error = 'head index could not be published: ' + str(error)
+            if self.last_error is None:
+                self.last_error = self.publish_error
+            print(self.publish_error, file=sys.stderr, flush=True)
             return None
+        if complete and not meta['published']:
+            # Only mark success after the validated file is durably replaced.
+            # A crash before this save merely causes another full reconcile.
+            meta['published'] = True
+            state.save()
         return document
 
 
@@ -965,8 +991,6 @@ def main(argv=None):
                 while not stop.is_set():
                     started = time.monotonic()
                     document = producer.cycle()
-                    if producer.last_error:
-                        print(producer.last_error, file=sys.stderr)
                     if args.mode == 'once':
                         return 0 if document and document['complete'] else 1
                     stop.wait(max(0, config.interval - (time.monotonic() - started)))
