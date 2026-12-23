@@ -10,14 +10,6 @@ back with the queue's `mirrored` action (the site then sets `mirror_state = 'don
 Mirroring never changes credit or points and never rewrites the receipt chain. It copies bytes the site has already
 decided on and reports where they are.
 
-## Known issues
-
-From the r15 reviews (fresh Codex LGTM, Neon CHANGES 1). Neither found a content or wrong-skip P1. One liveness P1,
-found by both: an env whose compare call fails or times out is not demoted (only tree-fetch failures are), so when LIVE
-moves the same failing envs are tried first again and can starve newer valid rows. Fix: a job-local
-`$BC/mirror.compare-failed` demotion set (cleared when that env is proven; never a skip list). P2: the compare tests call
-`basis_on_live` directly; add end-to-end negative-compare cases, including lost-push recovery.
-
 ## Go-live preconditions
 
 Keep the receipt/row sequence check (`rcs == rseq`, enforced by this script) and the `flagged_on LIVE` gate in the
@@ -149,8 +141,9 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
    - **Inconclusive basis:** non-ancestry, missing/unfetchable commits, compare API failures, an unproved env,
      Git errors, malformed prerequisites, fetch timeouts, truncated fetches and exhausted budgets all hold the
      row as `basis_unchecked` for this pass. **Holds never expire into skips**, regardless of age or repetition.
-     Full tree-fetch failures only lower scheduling priority within this job (`$BC/mirror.basis-failed`);
-     they never make a row ineligible. The workflow does not restore/save this file or hold state across jobs.
+     Full-cap compare failures (`$BC/mirror.compare-failed`) and full tree-fetch failures (`$BC/mirror.basis-failed`)
+     only lower scheduling priority within this job; they never make a row ineligible. The workflow does not
+     restore/save these files or hold state across jobs.
      Keep `$BC`/workspace across passes for the cursor, compare results, job-local scheduling/skip state and successfully fetched
      env trees; start a new job with a fresh `$BC` and use only one mirror writer per workspace.
      Each enabled run emits one summary line, including runs with no holds:
@@ -255,14 +248,18 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   Each new round or changed LIVE gets a fresh network budget of `max(120, 90 + 5 + ACCEPT_MIRROR_ENV_S)` seconds
   (**155 seconds** by default). All compare requests together share 90 seconds, at most 30 seconds per request,
   charged to the same allowance. A full env-tree attempt remains reserved. The run deadline caps every attempt, with 65 seconds reserved
-  for the final site check and push. Tree recovery uses two tiers, without any acceptance-age cutoff:
+  for the final site check and push. Compare and tree recovery use two tiers, without any acceptance-age cutoff:
 
-  1. Envs that have not failed a full tree-fetch attempt in this job.
-  2. Envs that have already failed a full attempt in this job.
+  1. Envs without a compare- or tree-failure marker in this job.
+  2. Envs with either failure marker in this job.
 
   Within each tier, process oldest acceptance first. An env shared by multiple valid rows uses their oldest
   acceptance date; equal dates use commit-id order. Missing, invalid, pre-2000 or over a day in the future
-  acceptance dates use the current time for scheduling only. The job-local `$BC/mirror.basis-failed` set
+  acceptance dates use the current time for scheduling only. The job-local `$BC/mirror.compare-failed` set
+  records non-proven comparisons (including `behind`, `diverged`, API errors and timeouts) only after an attempt
+  with the full 30-second cap. It carries priority across LIVE changes and passes, clears an env when ancestry
+  is proven (including cached proofs), and never skips a row. Budget skips and budget/deadline-shortened attempts
+  do not demote an env. The job-local `$BC/mirror.basis-failed` set
   carries failures across passes, clears an env when its tree is fetched or found locally, and is never a
   skip list or cross-job cache. A timeout (exit 124 or 137) counts as a full failure only when its cap is at
   least the configured per-env allowance. A timeout truncated by remaining budget or deadline keeps its
@@ -295,4 +292,6 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   - Other history consumers in `batch_lib.sh` (open-batch maps, shared lists, fast replay, prior-landings/credit
     helpers) are definitions only on this path: the mirror does not call them. No `describe` or `~N` lookup runs here.
 - Tests: `bash tests/test_accept_mirror.sh`; without loopback, `bash tests/test_accept_mirror.sh --offline`
-  exercises the fake compare API, job cache, token transport, budgets, deadlines and depth-1 workspace clone.
+  exercises the fake compare API, job cache, token transport, budgets, deadlines and depth-1 workspace clone,
+  plus full-script planning/reporting for negative comparisons, lost-push compare errors and fair scheduling
+  across moving LIVE tips. The flow tests replace only API transport, using signed receipts and real local Git pushes.

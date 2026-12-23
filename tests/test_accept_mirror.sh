@@ -65,7 +65,8 @@ setup() {   # main: statements/a.lean, proofs/old.lean, then proofs/pr.lean by a
   mkdir -p "$fx/repo/tools"; cp "$here/tools/accept_mirror.sh" "$here/tools/batch_lib.sh" "$fx/repo/tools/"
   main0=$(git --git-dir="$fx/origin.git" rev-parse main)
   ENV0=$main0   # (the receipts' signed env_commit: a commit of main's, so the basis check can read it)
-  rm -f "$fx/compare-mode" "$fx/compare-calls" "$fx/compare-unsafe" "$fx/compare-caps"
+  rm -f "$fx/compare-mode" "$fx/compare-calls" "$fx/compare-unsafe" "$fx/compare-caps" \
+    "$fx/compare-modes.json" "$fx/compare-seconds.json" "$fx/compare-clock" "$fx/lost"
   : > "$fx/rows"
 }
 # row <seq> <path> <content> [jq filter on the receipt record] [jq filter on the row]: one accepted row, its receipt
@@ -89,6 +90,7 @@ calls() { jq -r 'select(.method == "POST") | .action' "$MOCK_SITE/requests.log" 
 landed_files() { git --git-dir="$fx/origin.git" diff-tree -r --no-commit-id --name-only "$1" "$2" | tr '\n' ' '; }
 
 # Fake compare API: curl's transport is replaced, while the production request/parser/cache run unchanged.
+# The offline flow tests also replace the site's transport; production planning/reporting stays intact.
 # Other curl calls still reach the existing loopback mock site. No /proc or secret-bearing argv needed.
 REALCURL=$(command -v curl); export REALCURL
 export GITHUB_REPOSITORY=fixture/repo GITHUB_API_URL=https://api.github.test FAKE_COMPARE_ROOT="$fx" REALGIT
@@ -98,6 +100,27 @@ cat > "$fx/api-bin/curl" <<'PYCURL'
 import json, os, re, subprocess, sys, time
 from pathlib import Path
 args = sys.argv[1:]
+if args and args[-1] == 'https://mirror.site.test/api/queue':
+    site = Path(os.environ['MOCK_SITE'])
+    body = json.load(sys.stdin)
+    action = body['action']
+    with (site / 'requests.log').open('a') as f:
+        f.write(json.dumps(dict(body, method='POST')) + '\n')
+    if action == 'mirror_pending':
+        done = set((site / 'mirrored.done').read_text().split()) if (site / 'mirrored.done').exists() else set()
+        rows = sorted((r for r in json.loads((site / 'mirror_pending.json').read_text())
+                       if str(r['seq']) not in done and r['seq'] > (body.get('after') or 0)), key=lambda r: r['seq'])
+        limit = body['limit']
+        response = dict(ok=True, files=rows[:limit], more=len(rows) > limit)
+    elif action == 'mirrored':
+        with (site / 'mirrored.log').open('a') as f: f.write(json.dumps(body) + '\n')
+        with (site / 'mirrored.done').open('a') as f: f.write(' '.join(map(str, body['seqs'])) + '\n')
+        response = dict(ok=True, updated=len(body['seqs']))
+    else:
+        sys.exit(97)  # Includes requeue: holds must stay pending without changing the site's decision.
+    Path(args[args.index('-o') + 1]).write_text(json.dumps(response))
+    sys.stdout.write('200')
+    sys.exit(0)
 if not args or not args[-1].startswith('https://api.github.test/'):
     os.execv(os.environ['REALCURL'], [os.environ['REALCURL'], *args])
 root = Path(os.environ['FAKE_COMPARE_ROOT'])
@@ -114,8 +137,17 @@ m = re.fullmatch(r'https://api.github.test/repos/fixture/repo/compare/([0-9a-f]{
 if not m: bad('unexpected compare URL')
 base, head = m.groups()
 mode = (root / 'compare-mode').read_text().strip() if (root / 'compare-mode').exists() else 'auto'
+if (root / 'compare-modes.json').exists():
+    mode = json.loads((root / 'compare-modes.json').read_text()).get(base, mode)
 with (root / 'compare-calls').open('a') as f:
     f.write(json.dumps({'base': base, 'head': head, 'mode': mode, 'cap': args[args.index('--max-time') + 1]}) + '\n')
+if (root / 'compare-seconds.json').exists():
+    cap = int(args[args.index('--max-time') + 1])
+    seconds = json.loads((root / 'compare-seconds.json').read_text()).get(base, 0)
+    clock = root / 'compare-clock'
+    # A stalled timeout can spend its five-second kill grace as well as its cap.
+    clock.write_text(str(int(clock.read_text()) + min(seconds, cap + (5 if mode == 'timeout' else 0))))
+    if seconds > cap: sys.exit(28)
 if mode == 'timeout': sys.exit(28)
 if mode == 'slow': time.sleep(3); sys.exit(28)
 code = 200
@@ -177,7 +209,7 @@ basis_probe() (
 )
 compare_tests() {
   local mode watched expected env live sha
-  # API outcomes apply to new AND already-present bytes, with/without a watched change.
+  # Basis-level response/parser coverage; planning/reporting is exercised in compare_flow_tests below.
   for watched in unchanged changed; do
     for mode in ahead identical behind diverged 404 422 500 503 403 429 garbage timeout bad_merge bad_behind string_behind missing null array error multiple unknown; do
       [[ $mode != identical || $watched != changed ]] || continue
@@ -196,11 +228,13 @@ compare_tests() {
         basis_on_live > "$fx/compare-out" || return 1
         if [[ $mode == ahead || $mode == identical ]]; then
           [[ ${BASIS_COMPARE[$env:$LIVE]} == proven ]] || return 1
+          [[ -z ${COMPARE_FAILED[$env]:-} && ! -s $BC/mirror.compare-failed ]] || return 1
           if [[ $watched == changed ]]; then
             [[ ${HELD[*]} == 0 ]] && grep -q basis_changed "$BC/mirror.skip" || return 1
           else [[ ${#HELD[@]} == 0 && ! -s $BC/mirror.skip ]] || return 1; fi
         else
           [[ ${HELD[*]} == '0 1' && ! -s $BC/mirror.skip && ${#BASIS_TREE[@]} == 0 ]] || return 1
+          [[ ${COMPARE_FAILED[$env]:-} == 1 && $(cat "$BC/mirror.compare-failed") == "$env" ]] || return 1
         fi
         HELD=(); BASIS_LEFT=0; BASIS_COMPARE_LEFT=0
         basis_on_live > /dev/null || return 1  # same-process cache, even with no budget
@@ -240,7 +274,7 @@ compare_tests() {
     for j in 1 2 3; do printf -v e '%040d' "$j"; basis_compare "$e" || return 1; done
     [[ $BASIS_COMPARE_LEFT == 0 && $BASIS_LEFT == $((BASIS_NETWORK_S-90)) ]] || return 1
     printf -v e '%040d' 4; basis_compare "$e" && return 1
-    [[ $BASIS_COMPARE_RESULT == budget && $(wc -l < "$fx/compare-calls") == 3 ]] || return 1
+    [[ $BASIS_COMPARE_RESULT == budget && $(wc -l < "$fx/compare-calls") == 3 && ! -s $BC/mirror.compare-failed ]] || return 1
     BASIS_COMPARE_LEFT=90; BASIS_LEFT=$BASIS_NETWORK_S
     deadline=$(( $(date +%s)+65+7 )); basis_compare "$e" || return 1
     [[ $(tail -1 "$fx/compare-caps") == 7 ]] || return 1
@@ -252,11 +286,36 @@ compare_tests() {
   timeout_probe() {
     LIVE=$live; basis_budget; BASIS_COMPARE_LEFT=1
     basis_compare "$env" && return 1
-    [[ $BASIS_COMPARE_RESULT == inconclusive && $BASIS_COMPARE_LEFT == 0 ]] || return 1
+    [[ $BASIS_COMPARE_RESULT == inconclusive && $BASIS_COMPARE_LEFT == 0 && ! -s $BC/mirror.compare-failed ]] || return 1
     basis_compare "$env" && return 1
     [[ $(wc -l < "$fx/compare-calls") == 1 ]]
   }
   basis_probe timeout_probe || fail "compare: real timeout not held/cached/charged"
+  # Deadline-shortened failures do not demote; a later proof clears a full failure,
+  # including when the proof comes from either the memory or the job-local disk cache.
+  setup; env=$main0; advance_main 3; live=$(omain); reclone
+  clear_compare_probe() {
+    LIVE=$live; basis_budget; deadline=$(( $(date +%s)+65+7 ))
+    printf 'timeout\n' > "$fx/compare-mode"
+    basis_compare "$env" && return 1
+    [[ $BASIS_CAP -le 7 && ! -s $BC/mirror.compare-failed ]] || return 1
+    deadline=0; LIVE=$(git --git-dir="$fx/origin.git" rev-parse main~1)
+    basis_compare "$env" && return 1
+    [[ ${COMPARE_FAILED[$env]:-} == 1 && $(cat "$BC/mirror.compare-failed") == "$env" ]] || return 1
+    LIVE=$(git --git-dir="$fx/origin.git" rev-parse main~2)
+    printf 'auto\n' > "$fx/compare-mode"
+    basis_compare "$env" || return 1
+    [[ -z ${COMPARE_FAILED[$env]:-} && ! -s $BC/mirror.compare-failed ]] || return 1
+    local cache
+    for cache in memory disk; do
+      COMPARE_FAILED[$env]=1; printf '%s\n' "$env" > "$BC/mirror.compare-failed"
+      [[ $cache != disk ]] || BASIS_COMPARE=()
+      basis_compare "$env" || return 1
+      [[ -z ${COMPARE_FAILED[$env]:-} && ! -s $BC/mirror.compare-failed ]] || return 1
+    done
+    [[ $(wc -l < "$fx/compare-calls") == 3 ]]
+  }
+  basis_probe clear_compare_probe || fail "compare tiers: shortened failure or proven cache clearing"
   # Invalid/empty batches consume no compare or tree budget.
   setup
   empty_probe() {
@@ -299,7 +358,124 @@ for job in jobs.values():
 PYWF
   echo "compare API tests finished ($FAILS failures)"
 }
+compare_flow_tests() {
+  local -x OMA_SITE=https://mirror.site.test
+  local mode present before recovery i live realdate
+  # Run the real script, signed rows, index planning and reports. A negative compare
+  # must hold both new and identical bytes, with no commit, report, skip or requeue.
+  for mode in behind diverged; do
+    for present in new already; do
+      setup
+      if [[ $present == new ]]; then row 1 proofs/new.lean new
+      else row 1 proofs/old.lean $'old proof\n'; fi
+      publish; advance_main 1; before=$(omain)
+      printf '%s\n' "$mode" > "$fx/compare-mode"
+      run
+      [[ $RC == 0 && $(omain) == "$before" && ! -s $MOCK_SITE/mirrored.log && ! -s $fx/bc/mirror.skip ]] ||
+        fail "compare flow $mode ($present): pushed/reported/skipped ($RC): $(tail -5 "$fx/err")"
+      grep -q "basis_unchecked, .*(compare_$mode)" "$fx/err" || fail "compare flow $mode ($present): not held"
+      [[ $(calls mirror_pending) == 1 && $(jq -r '.action' "$MOCK_SITE/requests.log" | sort -u) == mirror_pending ]] ||
+        fail "compare flow $mode ($present): push check or wrong queue action"
+      # A new LIVE proves the same held row eligible again; it is added or reported already.
+      printf 'auto\n' > "$fx/compare-mode"; advance_main 1; before=$(omain)
+      run
+      [[ $RC == 0 && $(jq -c '.seqs' "$MOCK_SITE/mirrored.log") == '[1]' && ! -s $fx/bc/mirror.compare-failed ]] ||
+        fail "compare flow $mode ($present): held row did not recover"
+      if [[ $present == new ]]; then
+        [[ $(landed_files "$before" "$(omain)") == 'proofs/new.lean ' ]] &&
+          jq -e '.already != true' "$MOCK_SITE/mirrored.log" >/dev/null || fail "compare flow $mode: new bytes not landed"
+      else
+        [[ $(omain) == "$before" ]] && jq -e '.already == true' "$MOCK_SITE/mirrored.log" >/dev/null ||
+          fail "compare flow $mode: already bytes duplicated"
+      fi
+    done
+  done
+  # Keep all four rows across invocations in the same job. Two old envs always time
+  # out (30s + kill grace); a healthy compare then gets only 20s and the last gets none.
+  # After LIVE advances, both healthy envs must go first and land on their full caps.
+  setup
+  local -a envs=()
+  for i in 1 2 3 4; do
+    envs+=("$(omain)")
+    AGO=$((3600-i)) row "$i" "proofs/compare$i.lean" "row $i" ".env_commit = \"${envs[$((i-1))]}\""
+    advance_main 1
+  done
+  publish; before=$(omain)
+  jq -nc --arg a "${envs[0]}" --arg b "${envs[1]}" '{($a): "timeout", ($b): "timeout"}' > "$fx/compare-modes.json"
+  jq -nc --arg a "${envs[0]}" --arg b "${envs[1]}" --arg c "${envs[2]}" --arg d "${envs[3]}" \
+    '{($a): 35, ($b): 35, ($c): 30, ($d): 30}' > "$fx/compare-seconds.json"
+  date +%s > "$fx/compare-clock"; realdate=$(command -v date); mkdir -p "$fx/bin"
+  cat > "$fx/bin/date" <<EOF_DATE
+#!/usr/bin/env bash
+if [[ \$* == +%s ]]; then cat "$fx/compare-clock"; else exec "$realdate" "\$@"; fi
+EOF_DATE
+  chmod +x "$fx/bin/date"
+  PATH="$fx/bin:$PATH" run
+  [[ $RC == 0 && $(omain) == "$before" && ! -s $MOCK_SITE/mirrored.log && ! -s $fx/bc/mirror.skip ]] ||
+    fail "compare fairness: first pass must hold all four rows ($RC): $(tail -5 "$fx/err")"
+  [[ $(sort "$fx/bc/mirror.compare-failed") == "$(printf '%s\n' "${envs[0]}" "${envs[1]}" | sort)" ]] ||
+    fail "compare fairness: full failures missing or truncated/skipped env demoted"
+  [[ $(jq -sc 'map(.cap)' "$fx/compare-calls") == '["30","30","20"]' && $(cat "$fx/bc/mirror.cursor") == 0 ]] ||
+    fail "compare fairness: expected truncated third compare, deferred fourth and wrapped cursor"
+  advance_main 1; live=$(omain); : > "$fx/compare-calls"
+  PATH="$fx/bin:$PATH" run
+  [[ $RC == 0 && $(landed_files "$live" "$(omain)") == 'proofs/compare3.lean proofs/compare4.lean ' &&
+     $(jq -c '.seqs' "$MOCK_SITE/mirrored.log") == '[3,4]' && ! -s $fx/bc/mirror.skip ]] ||
+    fail "compare fairness: healthy envs starved after LIVE moved ($RC): $(tail -5 "$fx/err")"
+  [[ $(jq -sc '.[0:2] | map([.base, .cap])' "$fx/compare-calls") == \
+     "$(jq -nc --arg c "${envs[2]}" --arg d "${envs[3]}" '[[$c,"30"],[$d,"30"]]')" &&
+     $(jq 'length' "$MOCK_SITE/mirror_pending.json") == 4 ]] || fail "compare fairness: order or four-row fixture changed"
+  advance_main 1; : > "$fx/compare-calls"
+  PATH="$fx/bin:$PATH" run
+  [[ $RC == 0 && $(jq -sc 'map(.base)' "$fx/compare-calls") == \
+     "$(jq -nc --arg a "${envs[0]}" --arg b "${envs[1]}" '[$a,$b]')" && ! -s $fx/bc/mirror.skip ]] ||
+    fail "compare fairness: failed envs became ineligible"
+
+  # A real push lands and loses its response; main advances before ls-remote. Test
+  # both a failed PUSHED compare (fallback planning) and a proven PUSHED with failed
+  # signed-env compare (recovery reporting must drop the held rows).
+  for recovery in error proven; do
+    setup; row 1 proofs/lost.lean lost; publish; mkdir -p "$fx/bin"
+    cat > "$fx/bin/git" <<EOF_GIT
+#!/usr/bin/env bash
+if [[ " \$* " == *" push "* && " \$* " == *":refs/heads/main "* && ! -e "$fx/lost" ]]; then
+  "$REALGIT" "\$@" || exit \$?
+  pushed=\$("$REALGIT" --git-dir="$fx/origin.git" rev-parse main)
+  printf '%s\n' "\$pushed" > "$fx/lost"
+  tree=\$("$REALGIT" --git-dir="$fx/origin.git" rev-parse 'main^{tree}')
+  next=\$("$REALGIT" --git-dir="$fx/origin.git" commit-tree "\$tree" -p "\$pushed" -m 'after lost push')
+  "$REALGIT" --git-dir="$fx/origin.git" update-ref refs/heads/main "\$next" || exit 1
+  printf '503\n' > "$fx/compare-mode"
+  if [[ $recovery == proven ]]; then jq -nc --arg p "\$pushed" '{(\$p): "auto"}' > "$fx/compare-modes.json"; fi
+  echo 'fatal: push response lost' >&2; exit 1
+fi
+exec "$REALGIT" "\$@"
+EOF_GIT
+    chmod +x "$fx/bin/git"
+    # Backoff is unrelated to recovery; the Git operations and API parser are real.
+    echo 'sleep() { :; }' >> "$fx/repo/tools/batch_lib.sh"
+    PATH="$fx/bin:$PATH" run
+    [[ $RC == 0 && -s $fx/lost && $(git --git-dir="$fx/origin.git" rev-parse 'main^') == "$(cat "$fx/lost")" &&
+       ! -s $MOCK_SITE/mirrored.log && ! -s $fx/bc/mirror.skip ]] ||
+      fail "lost push compare $recovery: wrong report, duplicate push or skip ($RC): $(tail -5 "$fx/err")"
+    grep -q 'basis_unchecked, .*(compare_inconclusive)' "$fx/err" || fail "lost push compare $recovery: not held"
+    [[ $(jq -r '.action' "$MOCK_SITE/requests.log" | sort -u) == mirror_pending ]] || fail "lost push compare $recovery: requeued"
+    jq -es --arg p "$(cat "$fx/lost")" --arg e "$ENV0" --arg h "$(omain)" \
+      'any(.[]; .base == $p and .head == $h) and any(.[]; .base == $e and .head == $h and .mode == "503")' \
+      "$fx/compare-calls" >/dev/null || fail "lost push compare $recovery: recovery/env compare not exercised"
+    if [[ $recovery == proven ]]; then
+      grep -q 'is on main (its answer was lost)' "$fx/err" || fail "lost push compare: proven recovery not exercised"
+    fi
+    # Retry on a new LIVE: report the bytes already present once, without another push.
+    rm -f "$fx/compare-mode" "$fx/compare-modes.json"; advance_main 1; before=$(omain)
+    run
+    [[ $RC == 0 && $(omain) == "$before" && $(jq -c '[.seqs, .already]' "$MOCK_SITE/mirrored.log") == '[[1],true]' ]] ||
+      fail "lost push compare $recovery: held row not safely recovered"
+  done
+  echo "compare flow tests finished ($FAILS failures)"
+}
 compare_tests
+compare_flow_tests
 if [[ ${1:-} == --offline ]]; then
   (( FAILS == 0 )) || exit 1
   echo 'offline accept_mirror tests passed'; exit 0
