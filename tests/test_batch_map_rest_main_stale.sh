@@ -141,7 +141,10 @@ g update-ref refs/heads/main "$O"
 STALE_MAIN_FAIL=0 map known || fail 'older successful Git map'
 g update-ref refs/heads/main "$N"
 [[ $(paths known) == 'p q' && ! -e $T/published ]] || fail 'known-newer main did not make map stale'
-[[ $(git -C "$T/known" rev-parse refs/remotes/origin/main) == "$O" ]] || fail 'older fetch did not overwrite both refs'
+[[ $(git -C "$T/known" rev-parse refs/batch/main) == "$O" &&
+   $(git -C "$T/known" rev-parse refs/remotes/origin/main) == "$N" ]] || fail 'named fetch moved origin/main'
+# A later external ref reset must not erase the remembered newer observation.
+git -C "$T/known" update-ref refs/remotes/origin/main "$O"
 [[ $(WS=$T/known _bop_main_known "$O") == "$N" ]] || fail 'newest pre-fetch main forgotten'
 map known || fail 'repeated older main fallback'
 [[ $(paths known) == 'p q' && ! -e $T/published ]] || fail 'remembered main lost across passes'

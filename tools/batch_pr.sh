@@ -324,6 +324,7 @@ case "${1:-}" in
       # (its batches whose heads came from the shared heads, then or now: checked again before they turn a file away, as
       # when built)
       rm -f "$BC.open-paths.recheck" "$BC.open-paths.recheck.ls"
+      rm -f "$BC.open-paths.recheck.rest."*
       for x in "$BC.open-paths.good.tagged" "$BC.open-paths.tagged"; do if [[ -f $x ]]; then cat "$x" || return 1; fi; done |
         awk 'FILENAME == ARGV[1] { same[$1] = 1; next } ($1 in same) && !s[$1]++' "$BC.open-paths.same" - > "$BC.open-paths.tagged.t" &&
         mv -f "$BC.open-paths.tagged.t" "$BC.open-paths.tagged" || return 1
@@ -336,6 +337,7 @@ case "${1:-}" in
       : > "$BC.open-paths" && : > "$BC.open-paths.nohead" && : > "$BC.open-paths.partial" &&
         awk '$1 ~ /^[1-9][0-9]*$/ { print $1 }' "$BC.queue" > "$BC.open-paths.missing" || return 1
       rm -f "$BC.open-paths.tagged" "$BC.open-paths.recheck" "$BC.open-paths.recheck.ls" "$BC.open-paths.expired" "$BC.open-paths.main"
+      rm -f "$BC.open-paths.recheck.rest."*
     }
     while (( $(date +%s) < end )); do
       if (( ! first_pass && end - $(date +%s) < pass_min_left )); then
