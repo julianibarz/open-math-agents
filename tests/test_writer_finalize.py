@@ -1,5 +1,6 @@
 """Offline Build F finalization tests; all Git objects use plumbing, no pushes."""
 import importlib.util
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -209,6 +210,95 @@ class FinalizationTests(unittest.TestCase):
         result = self.run_reconcile()
         self.assertEqual((result["finalized"], result["pending"]), (1, 0))
         self.assertEqual(self.calls[0][0][0]["seq"], 1)
+
+    def test_fresh_runner_sweeps_past_2000_held_receipts_and_retries_them(self):
+        count = 2000
+        # Reuse one immutable blob to exercise the real parser without thousands
+        # of identical Git subprocesses. Each lane still has its own receipt.
+        message = '\n'.join(f'Receipt: {seq} proofs/A.lean alice ' + 'a' * 64
+                            for seq in range(1, count + 1))
+        historical = self.git('commit-tree', self.landing + '^{tree}', '-p', self.base,
+                              '-F', '-', data=('historical\n\n' + message).encode())
+        blob = self.git('rev-parse', self.landing + ':proofs/A.lean')
+        previous = self.make_journal(dict(version=2, base=self.base, tip=historical,
+                                         lanes=[['site', f'c1:{seq}', blob, historical]
+                                                for seq in range(1, count + 1)]))
+        self.landing, receipt = self.make_site([(count + 1, 'New', 'c2')],
+                                               previous=previous, parent=historical, confirmed=False)
+        body = json.loads(self.git('show', receipt + ':group.json'))
+        body['push_confirmed_main'] = self.landing
+        self.journal = self.make_journal(body, previous)
+        self.git('update-ref', final.MAIN_REF, self.landing)
+        state = self.repo / 'fresh-runner'
+        checkpoint = state / 'publisher-finalized.cursor'
+        self.assertFalse(state.exists())
+        with patch.object(final, 'git', side_effect=lru_cache(None)(final.git)), \
+                patch.object(final, 'add_confirmation', wraps=final.add_confirmation) as confirmation:
+            self.assertEqual(self.run_reconcile(state_dir=state),
+                             {'finalized': 0, 'pending': count + 1, 'held': True})
+            self.assertEqual(self.calls, [])
+            self.assertFalse(checkpoint.exists())
+            self.assertEqual(self.run_reconcile(state_dir=state),
+                             {'finalized': 1, 'pending': count, 'held': True})
+            self.assertEqual([call[0][0]['seq'] for call in self.calls], [count + 1])
+            confirmation.reset_mock()
+            self.assertEqual(self.run_reconcile(state_dir=state),
+                             {'finalized': 0, 'pending': count, 'held': True})
+            self.assertEqual([call.args[1]['seq'] for call in confirmation.call_args_list],
+                             list(range(1, count + 1)))
+            self.assertFalse(checkpoint.exists())
+            db = final.database(state / 'publisher-finalization.sqlite3')
+            with db:
+                db.execute('INSERT INTO push_confirmations VALUES(?)', (historical,))
+            db.close()
+            self.assertEqual(self.run_reconcile(state_dir=state),
+                             {'finalized': count, 'pending': 0, 'held': False})
+            self.assertEqual(checkpoint.read_text().strip(), self.journal)
+            self.assertEqual(self.run_reconcile(state_dir=state)['finalized'], 0)
+        self.assertEqual([call[0][0]['seq'] for call in self.calls],
+                         [count + 1] + list(range(1, count + 1)))
+
+    def test_sweep_bound_retries_held_rows_despite_new_arrivals(self):
+        self.landing, self.journal = self.make_site([(1, 'Old1', 'c1'), (2, 'Old2', 'c2')], confirmed=False)
+        self.git('update-ref', final.MAIN_REF, self.landing)
+        with patch.object(final, 'MAX_RECEIPTS', 1), \
+                patch.object(final, 'add_confirmation', wraps=final.add_confirmation) as confirmation:
+            for seq in (3, 4, 5):
+                confirmation.reset_mock()
+                self.run_reconcile()
+                # Journal parsing also checks confirmations; inspect the last
+                # call, made while attempting the pending historical receipt.
+                self.assertEqual(confirmation.call_args.args[1]['seq'], {3: 1, 4: 2, 5: 1}[seq])
+                self.assertEqual(self.calls, [])
+                self.landing, self.journal = self.make_site([(seq, f'New{seq}', f'c{seq}')],
+                                                           previous=self.journal, parent=self.landing)
+                self.git('update-ref', final.MAIN_REF, self.landing)
+
+    def test_deadline_and_lost_ack_resume_from_last_attempt_then_wrap(self):
+        seen, updates = set(), []
+        with patch.object(final.time, 'monotonic', return_value=0) as clock:
+            def finalize(rows, main, **options):
+                seq = rows[0]['seq']
+                result = self.finalize(rows, main, **options)
+                result['results'][0]['updated'] = int(seq not in seen)
+                if seq not in seen:
+                    seen.add(seq)
+                    updates.append(seq)
+                    if seq == 1:
+                        clock.return_value = 46
+                        raise RuntimeError('lost FINAL reply')
+                return result
+
+            self.assertEqual(self.run_reconcile(finalize=finalize),
+                             {'finalized': 0, 'pending': 2, 'held': True})
+            clock.return_value = 0
+            self.assertEqual(self.run_reconcile(finalize=finalize),
+                             {'finalized': 1, 'pending': 1, 'held': True})
+            self.assertEqual(self.run_reconcile(finalize=finalize),
+                             {'finalized': 1, 'pending': 0, 'held': False})
+            self.assertEqual(self.run_reconcile(finalize=finalize)['finalized'], 0)
+        self.assertEqual([call[0][0]['seq'] for call in self.calls], [1, 2, 1])
+        self.assertEqual(updates, [1, 2])
 
     def test_conflict_is_retained_without_blocking_other_receipt(self):
         def mixed(rows, main, **options):

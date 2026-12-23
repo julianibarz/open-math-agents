@@ -343,9 +343,17 @@ def reconcile(repo, main, journal, *, observed_at, state_dir=None, checkpoint=No
                 db.execute("INSERT INTO meta VALUES('journal',?)", (previous,))
         deadline = time.monotonic() + 45
         queue_journal(db, repo, journal, deadline)
-        # Insertion order is journal order, then numeric lane position; retries
-        # retain that position instead of sorting by attempt time or SHA.
-        pending = db.execute("SELECT key,payload FROM pending ORDER BY rowid LIMIT ?", (MAX_RECEIPTS,)).fetchall()
+        # Sweep in journal order, then numeric lane position, advancing past
+        # held rows independently of the finalized checkpoint. Fix each sweep's
+        # upper bound so new arrivals cannot postpone old retries indefinitely.
+        saved = db.execute("SELECT value FROM meta WHERE key='receipt_scan'").fetchone()
+        after, through = json.loads(saved[0]) if saved else (0, 0)
+        if not db.execute("SELECT 1 FROM pending WHERE rowid>? AND rowid<=? LIMIT 1",
+                          (after, through)).fetchone():
+            after = 0
+            through = db.execute("SELECT coalesce(max(rowid),0) FROM pending").fetchone()[0]
+        pending = db.execute("SELECT rowid,key,payload FROM pending WHERE rowid>? AND rowid<=? "
+                             "ORDER BY rowid LIMIT ?", (after, through, MAX_RECEIPTS)).fetchall()
         if pending:
             if finalize is None or send is None:
                 interface = load_tool("accept_mirror")
@@ -356,12 +364,14 @@ def reconcile(repo, main, journal, *, observed_at, state_dir=None, checkpoint=No
             if not synced:
                 raise Hold("main index synchronization unconfirmed")
             refreshed = {}
-            for key, raw in pending:
+            for position, key, raw in pending:
                 if time.monotonic() >= deadline:
                     break
                 row = json.loads(raw)
                 with db:
                     db.execute("UPDATE pending SET tried=? WHERE key=?", (time.time(), key))
+                    db.execute("INSERT OR REPLACE INTO meta VALUES('receipt_scan',?)",
+                               (json.dumps([position, through]),))
                 if row.get("_hold"):
                     # Missing local objects may arrive on the next bundle refresh.
                     # A malformed receipt stays held; neither condition poisons peers.
