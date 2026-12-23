@@ -217,20 +217,63 @@ class ShardCreditTests(unittest.TestCase):
             self.assertEqual(run.call_args.args[0], ['timeout', '-k', '5', '35', 'git', '-C', str(self.repo),
                              'fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--depth=1', 'origin', writer.MAIN])
 
-    def test_idle_nonmirror_observation_repairs_inherited_shallow_credit_evidence(self):
+    def test_shallow_nonmirror_observes_publishes_and_holds_only_old_credit(self):
         import writer_publish as writer
         remote, checkout = self.root / 'remote', self.root / 'recovery'
         subprocess.check_call(['git', 'init', '--bare', '--quiet', str(remote)])
         self.git('remote', 'add', 'origin', str(remote))
-        self.git('push', '--quiet', 'origin', self.merge + ':refs/heads/main')
+        self.git('push', '--quiet', 'origin', self.merge + ':refs/heads/main', self.merge + ':' + writer.OWNER)
         subprocess.check_call(['git', 'clone', '--quiet', '--depth=1', '--no-checkout', '--branch=main',
                                remote.as_uri(), str(checkout)])
         self.assertTrue((checkout / '.git/shallow').is_file())
         with patch.dict(os.environ, OMA_PUBLISHER_MIRROR='0', OMA_PUBLISHER_CREDIT_REPO=str(checkout)):
-            tips = writer.remote_tips(checkout, require_owner=False)
-            self.assertEqual(tips[writer.MAIN], self.merge)
-            self.assertFalse((checkout / '.git/shallow').exists())
-            self.assertEqual(credit.local_credit(self.root, self.row, self.inputs)[1][2], self.data)
+            publisher = writer.SolePublisher.__new__(writer.SolePublisher)
+            publisher.root, publisher.repo = self.root, checkout
+            publisher.mirror, publisher.owner = None, self.merge
+            with patch.object(writer, 'fetch_refs', wraps=writer.fetch_refs) as fetch:
+                publisher.observe()
+                fetch.assert_not_called()  # Existing main needs no history repair.
+            self.assertEqual(publisher.tips[writer.MAIN], self.merge)
+            self.assertTrue(credit.checkout_ready())
+            self.assert_held()  # Its landing is the shallow boundary; parents are unavailable.
+
+            later = self.commit({self.storage: self.blob}, self.merge)
+            self.git('push', '--quiet', 'origin', later + ':refs/heads/main')
+            path = 'proofs/New.lean'
+            head = self.commit({self.storage: self.blob, path: self.blob}, later)
+            self.git('push', '--quiet', 'origin', head + ':refs/pull/13/head')
+            with patch.object(writer.subprocess, 'run', wraps=subprocess.run) as run:
+                publisher.observe()  # Missing main is fetched without moving the boundary.
+                writer.fetch_refs(checkout, ['refs/pull/13/head'])
+            fetches = [call.args[0] for call in run.call_args_list if 'fetch' in call.args[0]]
+            self.assertEqual(len(fetches), 2)
+            self.assertFalse(any(arg.startswith(('--depth', '--unshallow')) for cmd in fetches for arg in cmd))
+            self.assertEqual(publisher.tips[writer.MAIN], later)
+            landing = writer.lane_commit(checkout, later, [dict(path=path, blob=self.blob, mode='new')],
+                                         'proof (#13)', head)
+            writer.git(checkout, 'push', '--quiet', 'origin', landing + ':refs/heads/main')
+            publisher.observe()
+            self.assertEqual(publisher.tips[writer.MAIN], landing)
+            self.assertEqual((checkout / '.git/shallow').read_text(), self.merge + '\n')
+            row = dict(id=2, pr=13, head=head, merge=landing)
+            inputs = (dict(number=13, merged=True, merge_commit_sha=landing, base={'ref': 'main'}),
+                      [dict(filename=path, status='added')])
+            self.assertEqual(credit.local_credit(self.root, row, inputs)[1], (path, self.blob, self.data))
+
+            real_run = subprocess.run
+            def run_credit(command, *args, **kwargs):
+                if command[0] == 'git':
+                    return real_run(command, *args, **kwargs)
+                self.assertEqual(kwargs['env']['MERGE_SHA'], landing)
+                return subprocess.CompletedProcess(command, 0, b'{"ok":true}', b'')
+            with patch.dict(os.environ, OMA_CREDIT_BATCH='0'), \
+                    patch.object(credit, 'claim', return_value=[self.row, row]), \
+                    patch.object(credit, 'inputs_for', return_value={b'12': self.inputs, b'13': inputs}), \
+                    patch.object(credit, 'store', return_value='t') as ack, \
+                    patch.object(credit.subprocess, 'run', side_effect=run_credit):
+                self.assertEqual(credit.process(self.root), (2, 1))
+                ack.assert_called_once()
+                self.assertIn('acknowledge_credit(2,', ack.call_args.args[0])
 
     def test_bootstrap_credit_pass_leaves_rows_unclaimed_until_checkout_is_ready(self):
         self.assertTrue(credit.checkout_ready())
@@ -240,10 +283,9 @@ class ShardCreditTests(unittest.TestCase):
             self.git('update-ref', '-d', 'refs/oma-publisher/main')
             self.assertEqual(credit.process(self.root), (0, 0))
             self.git('update-ref', 'refs/oma-publisher/main', self.merge)
-            shallow = self.repo / '.git/shallow'
-            shallow.write_text(self.merge + '\n')
-            self.assertEqual(credit.process(self.root), (0, 0))
-            shallow.unlink()
+        shallow = self.repo / '.git/shallow'
+        shallow.write_text(self.merge + '\n')
+        self.assertTrue(credit.checkout_ready())
         with patch.dict(os.environ, OMA_CREDIT_BATCH='0'), patch.object(credit, 'claim', return_value=[]) as claim:
             self.assertEqual(credit.process(self.root), (0, 0))
             claim.assert_called_once()

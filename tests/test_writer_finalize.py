@@ -212,6 +212,30 @@ module.check_receipt_layout(sys.argv[2], sys.argv[3], rows[0][1])
             subprocess.check_call([sys.executable, '-B', '-I', '-c', script,
                                    str(ROOT / 'tools/writer_finalize.py'), str(self.repo), landing, journal])
 
+    def test_misplaced_path_and_its_cleanup_do_not_block_sync_or_receipts(self):
+        blob = self.git('rev-parse', self.landing + ':proofs/A.lean')
+        misplaced = 'proofs/tmp/A.lean'
+        previous = self.landing
+        with patch.dict(os.environ, OMA_PROOFS_SHARDED='1'):
+            for value, seq in ((blob, 1), (None, 2)):
+                self.landing = self.tree_edit(self.landing, {misplaced: value})
+                self.git('update-ref', final.MAIN_REF, self.landing)
+                sent = []
+                def send(body):
+                    sent.append(body)
+                    return ({'ok': True, 'state': {'commit': previous, 'pending': None}}
+                            if body['action'] == 'main_state' else {'ok': True, 'result': 'ok'})
+                def finalize(rows, main, **options):
+                    return (self.finalize(rows, main, **options) if rows[0]['seq'] == seq else {'ok': False})
+                result = self.run_reconcile(sync=None, send=send, finalize=finalize)
+                self.assertEqual(result['finalized'], 1)
+                self.assertEqual(result['pending'], 2 - seq)
+                self.assertEqual([body['action'] for body in sent], ['main_state', 'main_sync'])
+                self.assertEqual(sent[1]['added'], [])
+                self.assertEqual(sent[1]['removed'], [])
+                previous = self.landing
+        self.assertEqual([call[0][0]['seq'] for call in self.calls], [1, 2])
+
     def test_unconfirmed_landing_never_infers_confirmation_from_ancestry(self):
         confirmed = self.landing
         self.landing, self.journal = self.make_site([(3, "C", "c3")], parent=confirmed,

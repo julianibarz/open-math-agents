@@ -70,6 +70,24 @@ class ShardSyncTests(unittest.TestCase):
         with patch.object(sync, 'norm_lens', return_value={self.blob: 17}):
             self.assertEqual(sync.plan(self.repo, conflict, conflict, backfill=[(a, self.blob)])[2], [])
 
+    def test_misplaced_paths_added_then_deleted_do_not_affect_canonical_stems(self):
+        a, b = 'proofs/A.lean', 'proofs/B.lean'
+        wrong = '00' if storage_path(a).split('/')[1] != '00' else 'ff'
+        invalid = [f'proofs/{wrong}/A.lean', 'proofs/tmp/A.lean', 'proofs/bad name.lean',
+                   'proofs/é.lean', 'proofs/00/bad name.lean', 'proofs/tmp/x.lean/child.lean']
+        base = self.commit([storage_path(a)])
+        added = self.commit([storage_path(a), storage_path(b), *invalid], base)
+        deleted = self.commit([storage_path(a), storage_path(b)], added)
+        for commit in (added, deleted):
+            files = sync.files_of(self.repo, commit)
+            self.assertEqual(files, {a: self.blob, b: self.blob})
+            self.assertEqual(files.conflicts, set())
+            with patch.object(sync, 'norm_lens', return_value={self.blob: 17}):
+                rows = sync.plan(self.repo, commit, None)[2]
+            self.assertEqual({row['path']: row['normLen'] for row in rows}, {a: 17, b: 17})
+        self.assertEqual(sync.delta(self.repo, base, added), ({b: self.blob}, {}, []))
+        self.assertEqual(sync.delta(self.repo, added, deleted), ({}, {}, []))
+
     def test_off_snapshot_delta_and_payload_match_starting_commit(self):
         baseline = types.ModuleType('main_sync_baseline')
         baseline.__file__ = str(ROOT / 'tools/main_sync.py')

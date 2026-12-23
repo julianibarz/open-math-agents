@@ -867,16 +867,15 @@ def send(root, rows, token, deadline):
 
 
 def checkout_ready():
-    """Do not claim/defer rows while the publisher is bootstrapping its repo."""
+    """Require observed main locally; missing history holds individual rows."""
     repo = os.environ.get('OMA_PUBLISHER_CREDIT_REPO')
     if not repo:
         return False
     try:
         result = subprocess.check_output(
-            ['git', '--no-lazy-fetch', '-C', repo, 'rev-parse', '--is-shallow-repository',
-             '--verify', 'refs/oma-publisher/main^{commit}'],
+            ['git', '--no-lazy-fetch', '-C', repo, 'rev-parse', '--verify', 'refs/oma-publisher/main^{commit}'],
             env={**os.environ, 'GIT_NO_LAZY_FETCH': '1'}, stderr=subprocess.DEVNULL, timeout=15).decode().split()
-        return len(result) == 2 and result[0] == 'false' and bool(OID.fullmatch(result[1]))
+        return len(result) == 1 and bool(OID.fullmatch(result[0]))
     except (OSError, subprocess.SubprocessError):
         return False
 

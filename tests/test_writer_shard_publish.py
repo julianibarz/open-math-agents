@@ -327,6 +327,21 @@ class ShardPublisherTests(unittest.TestCase):
         self.assertEqual(current, old)
         self.assertEqual(self.git('diff-tree', '-r', '--name-status', self.main, current), 'A\t' + row['path'])
 
+    def test_switch_off_observation_and_fetch_calls_match_baseline(self):
+        baseline = self.baseline()
+        (self.repo / '.git/shallow').write_text(self.main + '\n')
+        raw = f'{self.main}\t{writer.MAIN}\n' + f'{"a" * 40}\t{writer.OWNER}'
+        def check(module):
+            with patch.object(module, 'git', return_value=raw) as git, \
+                    patch.object(module.subprocess, 'run',
+                                 return_value=subprocess.CompletedProcess([], 0, '', '')) as run:
+                tips = module.remote_tips(self.repo)
+                module.fetch_refs(self.repo, [writer.MAIN], depth=2)
+                return tips, git.call_args_list, run.call_args_list
+        for value in ('', '0', 'true'):
+            with patch.dict(os.environ, OMA_PROOFS_SHARDED=value, OMA_SHARD_READ='1', OMA_PUBLISHER_MIRROR='0'):
+                self.assertEqual(check(writer), check(baseline))
+
 
 if __name__ == '__main__':
     unittest.main()

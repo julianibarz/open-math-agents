@@ -200,11 +200,9 @@ def remote_tips(repo, *, require_owner=True):
     if writer_mirror.enabled():
         writer_finalize.record_push(repo, tips[MAIN])
     elif writer_layout.enabled():
-        # Startup/replacement may inherit the dispatcher's shallow checkout.
-        # Repair it on the publisher's observation, even with no new reviews;
-        # credit children themselves never fetch or consult the dispatcher copy.
-        if ((Path(repo) / '.git/shallow').exists()
-                or tips[MAIN] not in local_commits(repo, {tips[MAIN]})):
+        # Observe main without deepening an inherited shallow checkout. Credit
+        # children hold individual rows whose local history is insufficient.
+        if tips[MAIN] not in local_commits(repo, {tips[MAIN]}):
             fetch_refs(repo, [tips[MAIN]])
         git(repo, 'update-ref', writer_finalize.MAIN_REF, tips[MAIN])
     return tips
@@ -872,8 +870,9 @@ def fetch_refs(repo, refs, *, depth=1, timeout=35):
     history = [f'--depth={depth}']
     if writer_layout.enabled():
         # A later depth=1 fetch must not turn a pending credit's landing into
-        # a shallow root (losing its two parents). Retain the publisher DAG.
-        history = ['--unshallow'] if (Path(repo) / '.git/shallow').exists() else []
+        # a shallow root (losing its two parents). Keep the existing boundary
+        # and full parent chains for new commits without fetching old history.
+        history = []
         refs = [f'+{MAIN}:{writer_finalize.MAIN_REF}' if ref == MAIN else ref for ref in refs]
     command = ['git', '-C', str(repo), 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head',
                *history, 'origin', *refs]

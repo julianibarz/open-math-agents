@@ -200,13 +200,16 @@ def files_of(ws, commit, paths=None):
 def index_path(path):
     """D1 keys stay logical; statements and reductions have not moved yet."""
     if path.startswith("proofs/"):
-        from writer_layout import logical_path
+        from writer_layout import LayoutConflict, logical_path
         parts = path.split('/')
         for end in (2, 3):
             if len(parts) >= end and parts[end - 1].endswith('.lean'):
                 # A directory occupying a proof candidate is a conflict too;
                 # diff-tree reports its children, not the directory itself.
-                return logical_path('/'.join(parts[:end]))
+                try:
+                    return logical_path('/'.join(parts[:end]))
+                except LayoutConflict:
+                    return path  # Non-canonical paths are not index members.
     return path
 
 
