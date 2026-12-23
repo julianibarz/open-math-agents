@@ -869,10 +869,8 @@ def fetch_refs(repo, refs, *, depth=1, timeout=35):
     # SIGKILL of just the parent can strand both the lock and a descendant.
     history = [f'--depth={depth}']
     if writer_layout.enabled():
-        # A later depth=1 fetch must not turn a pending credit's landing into
-        # a shallow root (losing its two parents). Keep the existing boundary
-        # and full parent chains for new commits without fetching old history.
-        history = []
+        # Keep the caller's depth: older PRs and merge second parents need not
+        # cross our shallow boundary. Missing credit evidence holds only its row.
         refs = [f'+{MAIN}:{writer_finalize.MAIN_REF}' if ref == MAIN else ref for ref in refs]
     command = ['git', '-C', str(repo), 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head',
                *history, 'origin', *refs]

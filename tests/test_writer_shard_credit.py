@@ -192,7 +192,7 @@ class ShardCreditTests(unittest.TestCase):
                     patch.object(writer, 'store_members', side_effect=confirm):
                 self.assertTrue(writer.reconcile(self.repo, plan, tips, True))
 
-    def test_nonmirror_fetch_keeps_pending_landing_parents_and_updates_main(self):
+    def test_nonmirror_credit_holds_until_bounded_landing_parents_are_local(self):
         import writer_publish as writer
         remote = self.root / 'remote'
         subprocess.check_call(['git', 'init', '--bare', '--quiet', str(remote)])
@@ -201,12 +201,12 @@ class ShardCreditTests(unittest.TestCase):
         self.git('update-ref', writer.writer_finalize.MAIN_REF, self.base)
         with patch.dict(os.environ, OMA_PUBLISHER_MIRROR='0'):
             writer.fetch_refs(self.repo, [writer.MAIN])
+            self.assertEqual(self.git('rev-parse', writer.writer_finalize.MAIN_REF), self.merge)
+            self.assertTrue(credit.checkout_ready())
+            self.assert_held()
+            # Repair only this landing's immediate parents, never all history.
+            writer.fetch_refs(self.repo, [self.merge], depth=2)
             self.assertEqual(self.git('show', '-s', '--format=%P', self.merge), self.base + ' ' + self.head)
-            self.assertEqual(credit.local_credit(self.root, self.row, self.inputs)[1][2], self.data)
-            later = self.commit({self.storage: self.blob}, self.merge)
-            self.git('push', '--quiet', 'origin', later + ':refs/heads/main')
-            writer.fetch_refs(self.repo, [writer.MAIN])
-            self.assertEqual(self.git('rev-parse', writer.writer_finalize.MAIN_REF), later)
             self.assertEqual(credit.local_credit(self.root, self.row, self.inputs)[1][2], self.data)
 
     def test_disabled_fetch_and_confirmation_keep_legacy_calls(self):
@@ -216,6 +216,51 @@ class ShardCreditTests(unittest.TestCase):
             writer.fetch_refs(self.repo, [writer.MAIN])
             self.assertEqual(run.call_args.args[0], ['timeout', '-k', '5', '35', 'git', '-C', str(self.repo),
                              'fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--depth=1', 'origin', writer.MAIN])
+
+    def test_older_fork_observation_and_pr_fetch_do_not_fetch_root(self):
+        import writer_publish as writer
+        remote = self.root / 'remote'
+        subprocess.check_call(['git', 'init', '--bare', '--quiet', str(remote)])
+        self.git('remote', 'add', 'origin', str(remote))
+        history = [self.base]  # c0 through c9; the PR forks before the checkout boundary.
+        for _ in range(9):
+            history.append(self.commit({}, history[-1]))
+        self.git('push', '--quiet', 'origin', history[9] + ':' + writer.MAIN,
+                 history[2] + ':' + writer.OWNER)
+        observation, pr_checkout = self.root / 'observation', self.root / 'pr'
+        for checkout in (observation, pr_checkout):
+            subprocess.check_call(['git', 'clone', '--quiet', '--depth=1', '--no-checkout', '--branch=main',
+                                   remote.as_uri(), str(checkout)])
+        head = self.commit({self.path: self.blob}, history[2])
+        merge = self.commit({self.storage: self.blob}, history[9], head)
+        self.git('push', '--quiet', 'origin', merge + ':' + writer.MAIN, head + ':refs/pull/13/head')
+
+        def root_is_absent(checkout):
+            result = subprocess.run(['git', '-C', str(checkout), 'cat-file', '-e', history[0]],
+                                    capture_output=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0, 'fetch crossed the pre-startup PR fork back to c0')
+
+        with patch.dict(os.environ, OMA_PUBLISHER_MIRROR='0', OMA_PUBLISHER_CREDIT_REPO=str(observation)):
+            tips = writer.remote_tips(observation, require_owner=False)
+            self.assertEqual(tips[writer.MAIN], merge)
+            root_is_absent(observation)
+            writer.fetch_refs(pr_checkout, ['refs/pull/13/head'])
+            self.assertEqual(writer.local_commits(pr_checkout, {head}), {head})
+            root_is_absent(pr_checkout)
+            writer.fetch_refs(pr_checkout, [writer.OWNER])
+            self.assertEqual(writer.local_commits(pr_checkout, {history[2]}), {history[2]})
+            root_is_absent(pr_checkout)
+
+            row = dict(id=2, pr=13, head=head, merge=merge)
+            inputs = (dict(number=13, merged=True, merge_commit_sha=merge, base={'ref': 'main'}),
+                      [dict(filename=self.path, status='added')])
+            self.assertTrue(credit.checkout_ready())
+            self.assertFalse(credit.settle(self.root, row, inputs))
+            # This landing needs just its two parents, independent of the fork's age.
+            writer.fetch_refs(observation, [merge], depth=2)
+            root_is_absent(observation)
+            self.assertEqual(credit.local_credit(self.root, row, inputs)[1],
+                             (self.path, self.blob, self.data))
 
     def test_shallow_nonmirror_observes_publishes_and_holds_only_old_credit(self):
         import writer_publish as writer
@@ -243,18 +288,19 @@ class ShardCreditTests(unittest.TestCase):
             head = self.commit({self.storage: self.blob, path: self.blob}, later)
             self.git('push', '--quiet', 'origin', head + ':refs/pull/13/head')
             with patch.object(writer.subprocess, 'run', wraps=subprocess.run) as run:
-                publisher.observe()  # Missing main is fetched without moving the boundary.
+                publisher.observe()  # Missing main and PR heads each get depth 1.
                 writer.fetch_refs(checkout, ['refs/pull/13/head'])
             fetches = [call.args[0] for call in run.call_args_list if 'fetch' in call.args[0]]
             self.assertEqual(len(fetches), 2)
-            self.assertFalse(any(arg.startswith(('--depth', '--unshallow')) for cmd in fetches for arg in cmd))
+            self.assertTrue(all('--depth=1' in cmd and '--unshallow' not in cmd for cmd in fetches))
             self.assertEqual(publisher.tips[writer.MAIN], later)
             landing = writer.lane_commit(checkout, later, [dict(path=path, blob=self.blob, mode='new')],
                                          'proof (#13)', head)
             writer.git(checkout, 'push', '--quiet', 'origin', landing + ':refs/heads/main')
             publisher.observe()
             self.assertEqual(publisher.tips[writer.MAIN], landing)
-            self.assertEqual((checkout / '.git/shallow').read_text(), self.merge + '\n')
+            self.assertEqual(set((checkout / '.git/shallow').read_text().splitlines()),
+                             {self.merge, later, head})
             row = dict(id=2, pr=13, head=head, merge=landing)
             inputs = (dict(number=13, merged=True, merge_commit_sha=landing, base={'ref': 'main'}),
                       [dict(filename=path, status='added')])

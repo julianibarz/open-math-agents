@@ -327,6 +327,43 @@ class ShardPublisherTests(unittest.TestCase):
         self.assertEqual(current, old)
         self.assertEqual(self.git('diff-tree', '-r', '--name-status', self.main, current), 'A\t' + row['path'])
 
+    def test_nonmirror_fetch_defaults_bound_pr_heads_and_owner(self):
+        with patch.object(writer.subprocess, 'run',
+                          return_value=subprocess.CompletedProcess([], 0, '', '')) as run:
+            for ref in ('refs/pull/13/head', writer.OWNER):
+                writer.fetch_refs(self.repo, [ref])
+                self.assertEqual(run.call_args.args[0],
+                                 ['timeout', '-k', '5', '35', 'git', '-C', str(self.repo), 'fetch', '--quiet',
+                                  '--no-tags', '--no-write-fetch-head', '--depth=1', 'origin', ref])
+
+    def test_nonmirror_landed_fetches_keep_first_and_recovery_caps(self):
+        plan = dict(main_after='a' * 40, journal_before=None, journal_after='b' * 40)
+        tips = {writer.MAIN: 'c' * 40, writer.JOURNAL: 'd' * 40}
+        for deep, found in ((False, False), (True, False), (True, True)):
+            with self.subTest(deep=deep, found=found):
+                def log(repo, *args, **kwargs):
+                    self.assertEqual(args[:2], ('log', '--first-parent'))
+                    depth = int(args[2].split('=')[1])
+                    self.assertIn(depth, (512, 2048))
+                    chain = [args[-1]] * depth
+                    if found and depth == 2048:
+                        chain[-1] = plan['main_after' if args[-1] == tips[writer.MAIN] else 'journal_after']
+                    return '\n'.join(chain)
+
+                with patch.object(writer, 'git', side_effect=log), \
+                        patch.object(writer.subprocess, 'run',
+                                     return_value=subprocess.CompletedProcess([], 0, '', '')) as run:
+                    self.assertEqual(writer.landed(self.repo, plan, tips, deep=deep), found)
+                commands = [call.args[0] for call in run.call_args_list]
+                expected = [(512, 25)] + ([(2048, 60)] if deep else [])
+                if found:
+                    expected *= 2  # Both main and journal are bounded.
+                self.assertEqual(len(commands), len(expected))
+                for command, (depth, timeout) in zip(commands, expected, strict=True):
+                    self.assertEqual(command[:4], ['timeout', '-k', '5', str(timeout)])
+                    self.assertEqual([arg for arg in command if arg.startswith('--depth')], [f'--depth={depth}'])
+                    self.assertNotIn('--unshallow', command)
+
     def test_switch_off_observation_and_fetch_calls_match_baseline(self):
         baseline = self.baseline()
         (self.repo / '.git/shallow').write_text(self.main + '\n')
@@ -336,7 +373,10 @@ class ShardPublisherTests(unittest.TestCase):
                     patch.object(module.subprocess, 'run',
                                  return_value=subprocess.CompletedProcess([], 0, '', '')) as run:
                 tips = module.remote_tips(self.repo)
-                module.fetch_refs(self.repo, [writer.MAIN], depth=2)
+                for refs, depth, timeout in (([writer.MAIN], 2, 35), (['refs/pull/13/head'], 1, 35),
+                                             ([writer.OWNER], 1, 35), ([writer.MAIN], 512, 25),
+                                             ([writer.JOURNAL], 2048, 60)):
+                    module.fetch_refs(self.repo, refs, depth=depth, timeout=timeout)
                 return tips, git.call_args_list, run.call_args_list
         for value in ('', '0', 'true'):
             with patch.dict(os.environ, OMA_PROOFS_SHARDED=value, OMA_SHARD_READ='1', OMA_PUBLISHER_MIRROR='0'):
