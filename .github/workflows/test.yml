@@ -569,3 +569,14 @@ jobs:
       - *open-tree
       - name: The site lane split (tools/site_split.sh; the rented runner's result never taken on its word)
         run: bash tests/test_tree_ready.sh && bash tests/test_site_lane_split.sh
+  site-mirror-history:
+    needs: [source, batch_scope]
+    if: ${{ !cancelled() && needs.source.result == 'success' && (needs.batch_scope.result != 'success' || needs.batch_scope.outputs.skip_infra != 'true') }}
+    name: test (site mirror history, offline bundles)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - *get-tree
+      - *open-tree
+      - name: Switch rollback, verified mirror history, delta fetch and deadlines
+        run: bash tests/test_site_mirror_history.sh

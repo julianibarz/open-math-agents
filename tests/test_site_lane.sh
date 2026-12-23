@@ -637,7 +637,8 @@ assert ar.count(g) == 1 and ar.index(g) < ar.index('bash tools/site_lanes.sh pas
 # main's clone saved for the next jobs by the loop's shard 0 and by a site lane's run, today's key not restored
 room = steps["Room for main's cached clone"]
 assert "(format('{0}', matrix.shard) == '0' && !inputs.lane || startsWith(format('{0}', matrix.shard), 'site-'))" in room["if"] and "cache-hit != 'true'" in room["if"] and room["continue-on-error"] is True, room["if"]
-assert steps["Room for main's cached clone"]["id"] == "ws_room" and [s for s in job["steps"] if s.get("id") == "ws_cache_save"][0]["if"] == "${{ steps.ws_room.outputs.save == '1' }}"
+assert "steps.mirror.outputs.full_objects != '1'" in room["if"]
+assert room["id"] == "ws_room" and [s for s in job["steps"] if s.get("id") == "ws_cache_save"][0]["if"] == "${{ steps.mirror.outputs.full_objects != '1' && steps.ws_room.outputs.save == '1' }}"
 # the step scripts, for the stub gh below
 root = sys.argv[1].rsplit("/.github/", 1)[0]
 sub = lambda r: r.replace("${{ github.repository }}", "o/r").replace("${{ github.run_id }}", "9").replace("bash tools/site_lanes.sh", f"bash {root}/tools/site_lanes.sh").replace("bash tools/lane_dispatch.sh", f"bash {root}/tools/lane_dispatch.sh").replace("[[ -f tools/site_lanes.sh ]]", f"[[ -f {root}/tools/site_lanes.sh ]]")
