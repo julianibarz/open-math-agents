@@ -1,0 +1,42 @@
+[Unit]
+Description=OMA public pull request heads index
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/oma
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=HEADS_STATE=/var/lib/oma-heads/state.sqlite3
+Environment=HEADS_OUT=/var/lib/oma-heads-public
+Environment=HEADS_TOKEN_FILE=/etc/lts/github-rest.token
+Environment=HEADS_INTERVAL=240
+Environment=HEADS_REST_MAX_PER_HOUR=800
+Environment=HEADS_REST_REMAINING_FLOOR=500
+Environment=HEADS_GRAPHQL_MAX_PER_HOUR=5000
+# Root-owned mode 0600; configuration only, never put a token in this file.
+# HEADS_REPO=OWNER/REPO
+EnvironmentFile=/etc/oma-heads/env
+ExecStartPre=/usr/bin/install -d -m 0755 /var/lib/oma-heads-public
+ExecStart=/usr/bin/python3 /opt/oma/tools/heads_index.py run
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=90
+StateDirectory=oma-heads
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+# Two PR maps plus JSON serialization and SQLite need room at 55k PRs.
+# Bound the process at 512 MiB; an OOM restart leaves atomic output to age out.
+MemoryMax=512M
+ReadWritePaths=/var/lib/oma-heads /var/lib/oma-heads-public
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
