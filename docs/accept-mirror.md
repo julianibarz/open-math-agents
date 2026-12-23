@@ -10,23 +10,11 @@ back with the queue's `mirrored` action (the site then sets `mirror_state = 'don
 Mirroring never changes credit or points and never rewrites the receipt chain. It copies bytes the site has already
 decided on and reports where they are.
 
-## Known issues
+## Remaining limitation
 
-From the r13 reviews (fresh Codex LGTM, Neon CHANGES 3); none lands wrong content or skip-lists a valid row. All are
-liveness only: a valid row can stay held, surfaced by the `held_over_24h=<count> oldest_held_h=<hours>` line.
-
-- Deepening loses progress on timeout (Codex): a timed-out deeper fetch deletes the graph and the next pass starts from
-  500 again, so a row needing a depth the budget never reaches stays held. Fix: keep a next-depth hint across passes.
-- An unreached older saved landing blocks rows whose own env is already reachable (Codex): `basis_scan` returns before
-  checking envs when `mirror.last-main` is not found, even for `env_commit == LIVE`. Fix: a positively reachable env
-  is its own anchor.
-- Unproved envs spend the tree-fetch budget (Neon): tree recovery runs for envs without proven ancestry, so unprovable
-  held rows can starve a proven one. Fix: fetch trees only for envs with proven ancestry on this LIVE.
-- `BASIS_DEPTH` latches to the deepest depth an unprovable row drove it to (Neon): later LIVE retries and rounds skip
-  the shallow depths and go straight to the huge fetch. Fix: restart from the shallow depth per LIVE.
-- `basis_scan` runs one `merge-base` per unresolved env per depth step without charging the budget or re-checking the
-  deadline (Neon, and Codex P2): a large batch can overrun. Fix: one batched reachability query per depth and
-  recompute the remaining time inside the loop.
+The workspace clone and `fetch_main` still use all-parent `--depth=500`; this is **not** a 500-commit cap and
+merge fan-out can make that workspace large. The bounded recovery graph described below is separate. Changing
+the workflow clone and the merger's workspace history requirements is outside this graph fix.
 
 ## Go-live preconditions
 
@@ -118,8 +106,8 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
    - The fields are read with a `\x1f` separator and a closing `END` field: an empty or missing field (a null record,
      an empty path) never shifts the others.
    - Any mismatch is logged and the file stays pending. It is never mirrored.
-3. **Compare with main.** It fetches main into a blob-less clone, 500 commits deep (`--depth=500` on every fetch: a
-   merge of a pull request that forked before the clone's boundary would otherwise bring that branch's whole history).
+3. **Compare with main.** It fetches main into a blob-less clone, 500 parent generations deep (`--depth=500`
+   on every fetch, which does not cap the number of commits).
    No checkout is made, and no blob of main's is ever read. The comparison and the commit are made once per commit of
    main: the waits for the merger's turn and the push gap fetch again and reuse them while main has not moved.
    - **Check the accepted basis (`basis_on_live`):** before adding a file or reporting identical bytes already on
@@ -156,7 +144,7 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
      add/report lists before writing the commit. For example, a proof of `demo-id` cannot land or be reported
      alongside a new `statements/demo_id.lean`. These provisional batch holds are retryable, not skip-listed;
      if the collider lands, the next pass checks its actual env→LIVE change.
-   - **Inconclusive basis:** non-ancestry, missing/unfetchable commits, shallow boundaries, an unproved known anchor,
+   - **Inconclusive basis:** non-ancestry, missing/unfetchable commits, shallow boundaries, an unproved env,
      Git errors, malformed prerequisites, fetch timeouts, truncated fetches and exhausted budgets all hold the
      row as `basis_unchecked` for this pass. **Holds never expire into skips**, regardless of age or repetition.
      Full tree-fetch failures only lower scheduling priority within this job (`$BC/mirror.basis-failed`);
@@ -219,36 +207,52 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   job fails at its first step.
 - The clone is `--depth 500`, blob-less, capped at 7 minutes and tried once more, and every fetch of main is
   `--depth=500` too. The merger's turn reads main's last 200 first-parent commits and the push gap its last hour.
-  Older accepted environments use a temporary bare commit-only graph under `$BC`, removed by EXIT/INT/TERM
-  traps. Fetch the exact `LIVE` with `--filter=tree:0 --depth=500`, then double the depth (1000, 2000, …) up to
-  `ACCEPT_MIRROR_HISTORY_DEPTH` (default **32000**, configurable 500–1000000). Read main with
-  `rev-list --first-parent`: commit dates never select or truncate history. Git's depth fetch counts all parent
-  edges; the explicit first-parent walk selects main's spine, even across a merged PR with an old commit date.
+  Older accepted environments use a separate temporary bare commit-only graph under `$BC`, removed by
+  EXIT/INT/TERM traps. It has no workspace alternates or shared object directory and never uses `--unshallow`.
+  Fetch the exact `LIVE` with `--filter=tree:0 --shallow-since=@<epoch>`. Start one day before the earliest
+  locally available committer date among LIVE, the saved landing and the signed envs. If a path is still
+  missing, double that margin within the time budget. If widening stops at the same first-parent shallow
+  boundary, continue from that boundary with `--deepen=1`, targeting the boundary commit instead of LIVE
+  or all shallow PR tips. This crosses intervening commits with arbitrarily old committer dates without
+  opening a years-wide date window over old PR forks. Scan after each generation so a larger step cannot
+  overshoot a nearby env and reach the root before proving it. Continue until the env is proved
+  or a cap/budget is reached; reaching either limit logs a retryable hold. Dates select downloaded history
+  only; an env is eligible only after an actual parent path to LIVE is proved.
+
+  After **every** fetch, including failed fetches, run `rev-list --count --all` (with a 10-second validation
+  timeout). `ACCEPT_MIRROR_HISTORY_COMMITS` is the hard retained-graph maximum: **32000**, configurable
+  1–1000000, replacing `ACCEPT_MIRROR_HISTORY_DEPTH`. A count above the cap or an unreadable count deletes the
+  graph, logs `commits=… cap=… … holding rows`, and holds the batch without adding to `mirror.skip`.
+  A graph that is no longer shallow is also discarded. The cap is checked after transfer: a dense time
+  window may download more than the cap, but that graph is never scanned or used. The graph's fetch/scan
+  allowance is 90 seconds, including widening and boundary continuation; it does not inherit the workspace
+  clone's seven-minute cap.
 
   A confirmed mirror push atomically saves its commit to `$BC/mirror.last-main` **before** reporting to the
-  site, including when the report fails or the push response was lost. It is the known main anchor on later
-  invocations in this job. Its presence on LIVE's first-parent chain must be proved again for each LIVE.
-  Without a saved landing, the signed `env_commit` itself is the anchor. An env already proved ancestral in
-  the 500-deep workspace needs no graph fetch once the saved anchor, if any, is verified.
-  An env must lie on the fetched main chain or have a positive `merge-base --is-ancestor env LIVE` result
-  through fetched parents. The latter is justified by an actual path of parent hashes to LIVE, including
-  merged branches; an isolated env fetch is never injected into the ancestry graph. If pending envs predate
-  the last landing, continue within the same depth/time bound to establish their parent paths to the known
-  chain: a newer successful landing must not strand older pending rows. Stop once the requested envs and
-  saved anchor are proved, or at the depth/time bound or real root. A saved anchor not on that first-parent
-  chain, not reached within the bound, or unreadable holds the rows and logs a `known commit … holding rows`
-  line. An unproved env also remains a retryable hold, even if the graph reaches its real root. Neither
-  negative result enters `mirror.skip`.
+  site, including when the report fails or the push response was lost. Its presence on LIVE's first-parent
+  chain is checked again for each LIVE. An unreached saved landing logs `known commit … holding unresolved
+  rows`; an env positively proved ancestral is its own anchor, including `env_commit == LIVE`. Unresolved
+  envs stay held when the saved landing or their own path cannot be reached within the cap/budget.
 
-  One graph serves all envs in a round. Its recovered depth is retained across rounds and LIVE changes in
-  this invocation. A failed fetch discards its repo and locks; positive ancestry established before that
-  failure is retained for the same LIVE. Malformed prerequisites take no graph or tree budget. Empty batches
-  also do no ancestry work. No date window, age cap, widening or widening back-off remains.
+  `rev-list --first-parent` reads main's spine; `merge-base --is-ancestor env LIVE` must succeed before an
+  env is classified, including first-parent matches. Errors hold that env for the round, never authorizing
+  a watched-content skip. Missing env objects remain eligible for history recovery. The identity case
+  `env == LIVE` and already proven paths need no new command. An isolated env fetch is never injected into
+  the ancestry graph.
+  Both the first-parent walk and each merge-base call are timed and charged to the shared allowance, with
+  the deadline recomputed before each subprocess. Missing paths never establish a negative ancestry result.
+
+  One graph serves all envs on a LIVE. A timed-out widening retains an earlier valid shallow graph and removes
+  its stale shallow/ref locks; positive paths already proved for that LIVE remain usable. `$BC/mirror.graph-window`
+  saves the attempted/next window for retries, including across script invocations. A different LIVE resets
+  to the initial one-day margin. Reuse the graph if the workspace's first-parent chain reaches its old
+  LIVE (including our own next push); a larger jump or rewrite starts a fresh graph. Malformed prerequisites
+  and empty batches take no graph or tree budget. Only envs with proven ancestry are eligible for tree recovery.
 
   Env trees already present in the workspace are reused with lazy fetch disabled; otherwise fetch only that env:
   `git -c fetch.negotiationAlgorithm=noop fetch --depth=1 --filter=blob:none --no-write-fetch-head origin <env>`.
-  Main's workspace history stays 500 deep. Every Git operation, including the switch's lazy fetch, inherits one
-  authorization header. Git's own URL matcher compares scopes in config order; an earlier less-specific header
+  Main's workspace fetch still uses 500 parent generations. Every Git operation, including the switch's lazy
+  fetch, inherits one authorization header. Git's own URL matcher compares scopes in config order; an earlier less-specific header
   can remain active until an empty reset. Every matching scope is reset before installing GH_TOKEN, or the
   workspace authorization when GH_TOKEN is unset. With no matching scoped header, the credential uses
   `http.<origin-url>.extraheader`, never the unscoped key. Non-HTTP origins do not undergo HTTP URL matching.
@@ -256,7 +260,7 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   to count Authorization headers, including mixed unscoped/scoped configurations.
 
   Each new round or changed LIVE gets a fresh network budget of `max(120, 90 + 5 + ACCEPT_MIRROR_ENV_S)` seconds
-  (**155 seconds** by default). All graph depth fetches together share 90 seconds; graph setup/cleanup cannot
+  (**155 seconds** by default). All graph fetches and scans together share 90 seconds; graph setup/cleanup cannot
   consume the reserved full env-tree attempt. The run deadline caps every attempt, with 65 seconds reserved
   for the final site check and push. Tree recovery uses two tiers, without any acceptance-age cutoff:
 
@@ -271,14 +275,14 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   least the configured per-env allowance. A timeout truncated by remaining budget or deadline keeps its
   existing tier; a non-timeout failure counts even on a shorter cap. Deferred envs keep their priority too.
   Each tree fetch gets `ACCEPT_MIRROR_ENV_S` (default **60 seconds**, configurable 1–3600), capped at the
-  remaining budget. There is no per-env division or artificial 5-second floor. Local positive ancestry
-  checks still run after network exhaustion. Fetches use `timeout -k 5`; a killed env fetch's workspace
+  remaining budget. There is no per-env division or artificial 5-second floor. Already-proved paths and
+  `env_commit == LIVE` remain usable after budget exhaustion. Fetches use `timeout -k 5`; a killed env fetch's workspace
   `shallow.lock` is recovered after the fetch exits and before the next `fetch_main`, including after a restart.
   The workspace must be exclusive to this serial mirror, with no concurrent Git writers.
 
   Changed-path lists are computed once per distinct env/LIVE, never once per row or watched path; immutable tree
   and signed-row watched-path caches survive LIVE retries. Watch-list helpers use Bash path operations and direct
-  output capture without per-row/per-hop subprocesses. Invalid budget/depth knob values use their defaults.
+  output capture without per-row/per-hop subprocesses. Invalid budget/commit-cap knob values use their defaults.
 - Inside a run, the tool is called every 5 minutes. Exit 3 (a switch) and exit 5 (a failed report) wait the same 5
   minutes as exit 0, so the job never restarts (and clones) in a tight loop.
 - When that variable is 1, the loop's shard 0 starts the job. After that, each run starts its own next run.
