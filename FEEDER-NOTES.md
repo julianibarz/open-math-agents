@@ -1,6 +1,6 @@
 # Accept-lane box feeder
 
-Local changes on `claude/tenx-accept-lane-feeder`, based on `dc3e425`; round 3 fixes start at `91c3c6fdb2d`.
+Local changes on `claude/tenx-accept-lane-feeder`, based on `dc3e425`; round 4 fixes start at `aef8433eef0`.
 Nothing is deployed or enabled upstream. The working branch was verified locally; it is not `claude/tenx-publisher-mirror`.
 
 Files changed: `tools/accept_lane.py` integrates the opt-in settings and runtime;
@@ -68,9 +68,9 @@ that probe's reservation, including a mode-reshape 403 or an already-gone 404. A
 cleared by an older successful request. A successful probe reopens ordinary
 traffic. One process may use a state directory at a time, enforced with a file lock; use the same state directory
 across restarts, and one feeder per credential. Do not delete `feeder.json` to clear a cooldown.
-Required site releases arriving during a local probe recheck it in at most 250-ms slices before evaluating the
-real cooldown against their stop budget. A successful probe therefore wakes sibling releases promptly; a new
-rate limit still enforces its full deadline. DELETE retains its immediate cooldown-skip behavior.
+Required site releases and gateway DELETEs arriving during a local probe recheck it in at most 250-ms slices,
+within their stop budget. A successful probe therefore wakes sibling cleanup promptly. Once the probe finishes,
+DELETE still skips a confirmed cooldown immediately; site releases still honor its full deadline.
 
 The heartbeat contains UTC `time`, `pid`, `state`, `last_result` and `pending_claims`. It refreshes at least every
 approximately 10 seconds during waits/normal operation, and on result/state changes. STOP is checked between
@@ -105,8 +105,13 @@ alone, since running checker work may outlive its queue lease. Recovery never ca
 Transient `/events` failures (transport failure, malformed responses or 5xx) allow two jittered retries, within the existing wait window;
 success resets the failure streak. Retry exhaustion processes collected results before cleanup. Nontransient
 responses stop polling immediately; an unsuccessful poll sequence with no results returns error so slot backoff applies.
-The shared feeder parser normalizes invalid JSON and non-object responses to status 0 for both services; empty
-204s, explicit authentication refusals and rate-limit status/header evidence retain their existing semantics.
+The shared feeder parser validates successful response schemas before clearing a probe's reservation or returning
+success. `/events` requires an array of event objects with typed metadata and job data, an integer `next_after`
+(not a boolean), and a boolean `batch_done`. The entire page must validate before any result or cursor is consumed.
+Claim files, capacity, main-state, site/gateway renewals, batch acknowledgements (200/202), health and accept/report
+results also validate their consumed fields. Invalid schema, JSON or non-object responses become status 0 with no
+body, using the existing bounded failure/recovery paths; uncertain claim/batch intents remain journaled.
+Empty 204s, explicit authentication refusals and rate-limit status/header evidence retain their existing semantics.
 Rate cooldowns and STOP still interrupt polling. An active batch's gateway cooldown processes collected results,
 then keeps its slot and results until cancellation and release can run after cooldown, without stopping siblings.
 These cleanup waits remain STOP-interruptible and use the same persisted recovery-renewal deadline. A rate-limited
@@ -187,20 +192,22 @@ intentional restart; preserve the cooldown/release journal. No provisioning or s
 
 ## Offline validation
 
-- `python3 -I tests/test_accept_lane_feeder.py`: **76 tests passed** (63 previous tests plus 13 round 3 regressions).
+- `python3 -I tests/test_accept_lane_feeder.py`: **81 tests passed** (76 previous tests plus 5 round 4 regressions).
   Includes the byte-for-byte legacy comparison, late assignment/empty renewal, deadlines across restarts, uncertain
   batch recovery and cancellation, concurrent requests/cleanup, capacity reservation, probe clearing, strict config,
   bounded event retries with retained results, stats/status concurrency, SIGTERM/STOP and secret exclusion.
   Round 3 adds blocked-admission renewal/cleanup, capacity snapshots across acknowledgement, malformed responses
   and bounded retries, concurrent probe releases, first-submit refusal/STOP versus uncertain retries, active-batch
   cooldowns with preserved results, bounded cleanup renewal/STOP, the cancellation/probe race and startup pacing.
+  Round 4 adds malformed event-schema retry bounds, whole-page validation with preserved results/cursors and
+  failure-streak reset, endpoint validation before probe success, idempotent malformed batch-ack retries, and
+  four concurrent DELETEs during local probes (normal operation/shutdown, successful/rate-limited probe).
 - `node --experimental-strip-types --no-warnings --test tests/acceptlane.test.mjs`: **20 passed**.
 - `python3 tests/test_leanfast_sign.py`: **4 check groups passed** (signing, event parsing, nonce, batch order).
-- Python compilation, `bash -n tests/test_accept_lane.sh`, `git diff --check`, and unchanged `leanfast.py`
+- Python syntax, `bash -n tests/test_accept_lane.sh`, `git diff --check`, and unchanged `leanfast.py`
   / `.github/` / `lib/` / `app/` comparison with `dc3e425`: passed.
-- `bash tests/test_accept_lane.sh` was attempted. Its localhost mock servers
-  were denied socket binding by the sandbox (`PermissionError: Operation not permitted`), so **0 of 23 cases ran**.
-  No permission escalation, network access, dependency install, commit or push was performed.
+- `bash tests/test_accept_lane.sh`: not run this round, per the request; the user will rerun its 23 cases.
+  No network access, dependency install, commit or push was performed.
 
 Remaining review follow-up outside this round's requested scope: Neon P2 #6, conservative treatment of HTTP
 408/499 claim/batch responses. The existing uncertain-batch limitation (missing original site files require

@@ -62,6 +62,16 @@ def stats():
     return {"credited": 0, "given_back": 0, "rejected": 0, "site_429": 0}
 
 
+def events_body(events=None, next_after=0, batch_done=False):
+    return {"events": events or [], "next_after": next_after, "batch_done": batch_done}
+
+
+def job_event():
+    return {"event_id": 7, "type": "job.done", "batch_id": "fixture",
+            "data": {"id": "s1", "job_id": "j1", "path": "proofs/fixture1.lean", "state": "done",
+                     "result": {"verdict": "accepted"}}}
+
+
 class Response:
     def __init__(self, body, status=200, headers=None):
         self.status, self.body, self.headers = status, body, headers or {}
@@ -316,7 +326,7 @@ class FeederTests(unittest.TestCase):
             if method == "DELETE":
                 actions.append("cancel")
                 return 202, b'{}', {}
-            return 200, b'{"batch_done":true}', {}
+            return 200, json.dumps(events_body(batch_done=True)).encode(), {}
         with mock.patch.object(lane.LF, "_signed", side_effect=send), mock.patch.object(f, "wait", return_value=True):
             lane.check_claim(f.cfg, site, 1, CLAIM, "a" * 40, self.files(), stats(), "live")
         self.assertEqual(submissions[0], submissions[1])
@@ -419,8 +429,8 @@ class FeederTests(unittest.TestCase):
                 return 200, {"results": [{"seq": x["seq"], "credited": True} for x in b["files"]]}
             return 200, {"results": [{"seq": 2, "ok": True}]}
         site.post.side_effect = post
-        event = {"type": "job.done", "data": {"id": "s1", "result": {"verdict": "accepted"}}}
-        replies = iter([(200, {"events": [event], "next_after": 7}), (0, {}), (502, {}), (200, {"batch_done": True})])
+        replies = iter([(200, events_body([job_event()], 7)), (0, {}), (502, {}),
+                        (200, events_body(next_after=7, batch_done=True))])
         def send(method, path, payload=None, **kw):
             if method == "POST":
                 return 202, b'{"batch_id":"fixture"}', {}
@@ -530,7 +540,7 @@ class FeederTests(unittest.TestCase):
                         return 202, b'{"batch_id":"fixture"}', {}
                     if path.endswith("/renew"):
                         actions.append("batch_renew")
-                        return 200, b'{}', {}
+                        return 200, b'{"batch_id":"fixture","lease_until":2000}', {}
                     if method == "DELETE":
                         actions.append("cancel")
                         return 202, b'{}', {}
@@ -539,7 +549,7 @@ class FeederTests(unittest.TestCase):
                     else:
                         actions.append("poll")
                         now[0] += f.cfg.lease / 3 + 1
-                    return 200, b'{}', {}
+                    return 200, json.dumps(events_body()).encode(), {}
 
                 def call(fn, *args):
                     try:
@@ -633,6 +643,222 @@ class FeederTests(unittest.TestCase):
         with mock.patch.object(f, "wait", return_value=True) as wait:
             self.assertEqual(f.request("site", send, must=True)["status"], 0)
         self.assertEqual((send.call_count, wait.call_count), (8, 7))
+
+    def test_schema_invalid_events_retry_twice_without_advancing(self):
+        f = self.feeder()
+        lane.FEEDER = f
+        site = mock.Mock()
+        site.post.return_value = 200, {"results": [{"seq": 1, "ok": True}]}
+        bad = [{}, *({**events_body(), "events": value} for value in
+                    (None, "unavailable", {}, [None], ["event"], [{}])),
+               *({**events_body(), "next_after": value} for value in (None, True, "7", 1.5)),
+               *({**events_body(), "batch_done": value} for value in (None, 0, "false"))]
+        for key in events_body():
+            bad.append({k: v for k, v in events_body().items() if k != key})
+        for key in job_event():
+            bad.append(events_body([{k: v for k, v in job_event().items() if k != key}], 99))
+        for data in (None, [], "data", {**job_event()["data"], "result": []},
+                     {**job_event()["data"], "id": []}):
+            bad.append(events_body([{**job_event(), "data": data}], 99))
+        for body in bad:
+            with self.subTest(body=body):
+                polls = []
+
+                def send(method, path, payload=None, **kw):
+                    if method == "POST":
+                        return 202, b'{"batch_id":"fixture"}', {}
+                    if method == "DELETE":
+                        return 204, b'', {}
+                    polls.append(path)
+                    self.assertLessEqual(len(polls), 3)  # Fail a storm without hanging the suite.
+                    return 200, json.dumps(body).encode(), {}
+
+                with mock.patch.object(lane.LF, "_signed", side_effect=send), \
+                     mock.patch.object(f.cfg.checks, "count", return_value=0), \
+                     mock.patch.object(f, "wait", return_value=True) as wait:
+                    self.assertEqual(lane.check_claim(f.cfg, site, 1, CLAIM, "a" * 40,
+                                                     self.files(), stats(), "live"), "error")
+                self.assertEqual((len(polls), wait.call_count), (3, 2))
+                self.assertTrue(all("after=0&" in path for path in polls))
+                self.assertTrue(all(0 < c.args[0] <= f.cfg.backoff_max for c in wait.call_args_list))
+                self.assertFalse(f.pending())
+                self.assertEqual(lane.EXIT["code"], 0)
+
+    def test_events_validate_whole_page_before_results_and_reset(self):
+        f = self.feeder()
+        lane.FEEDER = f
+        site = mock.Mock()
+        site.post.side_effect = lambda b, **kw: (200, {"results": [
+            {"seq": row["seq"], "credited": True, "ok": True}
+            for row in b.get("files", b.get("results", []))]})
+        mixed = events_body([job_event(), {"type": "job.done", "data": []}], 99)
+        replies = iter([mixed, mixed, events_body([job_event()], 7), mixed, mixed,
+                        events_body(next_after=7, batch_done=True)])
+        polls = []
+
+        def send(method, path, payload=None, **kw):
+            if method == "POST":
+                return 202, b'{"batch_id":"fixture"}', {}
+            if method == "DELETE":
+                return 204, b'', {}
+            polls.append(path)
+            return 200, json.dumps(next(replies)).encode(), {}
+
+        st = stats()
+        with mock.patch.object(lane.LF, "_signed", side_effect=send), \
+             mock.patch.object(f, "wait", return_value=True) as wait, \
+             mock.patch.object(lane, "verify_receipt", return_value=(True, "", {})):
+            lane.check_claim(f.cfg, site, 1, CLAIM, "a" * 40, self.files(2), st, "live")
+        self.assertEqual((len(polls), wait.call_count), (6, 4))
+        self.assertTrue(all("after=0&" in path for path in polls[:3]))
+        self.assertTrue(all("after=7&" in path for path in polls[3:]))
+        self.assertEqual((st["credited"], st["given_back"]), (1, 1))
+        self.assertFalse(f.pending())
+
+    def test_endpoint_schemas_validate_before_clearing_probe(self):
+        f = self.feeder()
+        lane.FEEDER = f
+        site = lane.Site("https://site.invalid", "unused")
+        cases = [
+            ("site", "main_state", {"state": [], "acceptMode": "live"},
+             {"state": {"commit": "a" * 40}, "acceptMode": "live"}),
+            ("site", "main_state", {"state": {"commit": "a" * 40}, "acceptMode": []},
+             {"state": {"commit": "a" * 40}, "acceptMode": "shadow"}),
+            ("site", "claim", {"files": [{"seq": True}]}, {"files": self.files()}),
+            ("site", "claim", {"files": [{"seq": 1}]}, {"files": []}),
+            ("site", "renew", {"held": [True]}, {"held": []}),
+            ("site", "renew", {"held": "1"}, {"held": [1]}),
+            ("site", "report", {"results": "bad"}, {"results": [{"seq": 1, "ok": True}]}),
+            ("site", "accept", {"results": [{"seq": [], "credited": True}]},
+             {"results": [{"seq": 1, "credited": True}]}),
+            ("gateway", "/v1/health", {}, {"running": 0, "workers": 4}),
+            ("gateway", "/v1/capacity", {"room": True}, {"room": 4}),
+            ("gateway", "/v1/capacity", {"room": 4, "key": {"room": "4"}},
+             {"room": 4, "key": {"room": 2}, "queued_all": 0, "free_slots": 2}),
+            ("gateway", "/v1/capacity", {"room": 4, "queued_all": []}, {"room": 4}),
+            ("gateway", "/v1/batches", {"batch_id": "bad/id"}, {"batch_id": "fixture"}),
+            ("gateway", "/v1/batches/fixture/renew", {"batch_id": "fixture", "lease_until": True},
+             {"batch_id": "fixture", "lease_until": 2000}),
+            ("gateway", "/v1/batches/fixture/events?after=0", {"events": "bad"},
+             events_body([job_event()], 7)),
+        ]
+        for source, endpoint, bad, good in cases:
+            with self.subTest(source=source, endpoint=endpoint, bad=bad):
+                for body, expected in ((bad, 0), (good, 200)):
+                    f.data["cooldowns"][source] = {"until": 0, "delay": 300}
+                    with mock.patch.object(site, "_token", return_value=TOKEN), \
+                         mock.patch.object(lane.OPENER, "open", return_value=Response(body)), \
+                         mock.patch.object(lane.LF, "_signed", return_value=(200, json.dumps(body).encode(), {})):
+                        if source == "site":
+                            status, answer = site.post({"action": endpoint})
+                        else:
+                            method = "POST" if endpoint == "/v1/batches" or endpoint.endswith("/renew") else "GET"
+                            result = f.gateway_call(lane.LF, method, endpoint)
+                            status, answer = result["status"], result["body"]
+                    self.assertEqual(status, expected)
+                    if expected == 0:
+                        self.assertIsNone(answer)
+                        self.assertGreater(f.cooldown_left(source), 299)
+                    else:
+                        self.assertNotIn(source, f.data["cooldowns"])
+
+    def test_malformed_batch_ack_retries_idempotently_before_counting(self):
+        f = self.feeder()
+        lane.FEEDER = f
+        site = mock.Mock()
+        site.post.return_value = 200, {"results": [{"seq": 1, "ok": True}]}
+        submissions = []
+
+        def send(method, path, payload=None, **kw):
+            if method == "POST":
+                self.assertEqual(f.cfg.checks.count(1, "live"), 0)
+                self.assertIsNone(f.pending()[CLAIM]["batch"]["id"])
+                submissions.append(payload)
+                replies = [(200, {"batch_id": "bad/id"}), (202, {"batch_id": []}),
+                           (202, {"batch_id": "fixture"})]
+                status, body = replies[len(submissions) - 1]
+                return status, json.dumps(body).encode(), {}
+            if method == "DELETE":
+                return 204, b'', {}
+            return 200, json.dumps(events_body(batch_done=True)).encode(), {}
+
+        with mock.patch.object(lane.LF, "_signed", side_effect=send), \
+             mock.patch.object(f, "wait", return_value=True) as wait:
+            lane.check_claim(f.cfg, site, 1, CLAIM, "a" * 40, self.files(), stats(), "live")
+        self.assertEqual((len(submissions), wait.call_count), (3, 2))
+        self.assertTrue(all(payload == submissions[0] for payload in submissions))
+        self.assertEqual(f.cfg.checks.count(1, "live"), 1)
+        self.assertFalse(f.pending())
+
+    def test_sibling_deletes_wait_for_local_probe_then_release(self):
+        for stopping, limited in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(stopping=stopping, limited=limited):
+                lane.STOP.clear()
+                lane.STOP_AT.update(t=None, budget=90)
+                f = self.feeder()
+                lane.FEEDER = f
+                f.data["cooldowns"]["gateway"] = {"until": 0, "delay": 300}
+                if stopping:
+                    lane.STOP.set()
+                entered, unblock = threading.Event(), threading.Event()
+                waiting = [threading.Event() for _ in range(3)]
+                calls, errors = [], []
+                real_wait = f.wait
+                site = mock.Mock()
+                site.post.return_value = 200, {"results": [{"seq": 1, "ok": True}]}
+
+                def wait(seconds, must=False):
+                    self.assertLessEqual(seconds, 0.25)
+                    waiting[int(threading.current_thread().name) - 1].set()
+                    return real_wait(seconds, must)
+
+                def send(method, path, payload=None, **kw):
+                    self.assertEqual(method, "DELETE")
+                    calls.append(path)
+                    if len(calls) == 1:
+                        entered.set()
+                        self.assertTrue(unblock.wait(3))
+                    return (429, b'{}', {}) if limited else (204, b'', {})
+
+                def cleanup(claim):
+                    try:
+                        if lane.cancel_feeder_batch(claim):
+                            lane.give_back(f.cfg, site, 1, claim, self.files(), [1], {}, set(), stats(), "live")
+                    except F.CoolingDown:
+                        if not limited:
+                            errors.append("unexpected cooldown")
+                    except BaseException as ex:
+                        errors.append(type(ex).__name__)
+
+                claims = [CLAIM[:-1] + str(n) for n in range(4)]
+                for n, claim in enumerate(claims):
+                    f.remember(claim, "live", [1])
+                    f.batch(claim, {"id": f"b{n}", "commit": "a" * 40, "seqs": [1], "lease": 900,
+                                    "try_timeout": 1800, "order_last": True, "counted": True})
+                threads = [threading.Thread(target=cleanup, args=(claim,), name=str(n))
+                           for n, claim in enumerate(claims)]
+                with mock.patch.object(lane.LF, "_signed", side_effect=send), \
+                     mock.patch.object(f, "wait", side_effect=wait):
+                    threads[0].start()
+                    try:
+                        self.assertTrue(entered.wait(1))
+                        for thread in threads[1:]:
+                            thread.start()
+                        self.assertTrue(all(event.wait(1) for event in waiting))
+                        self.assertEqual(len(calls), 1)
+                    finally:
+                        unblock.set()
+                        for thread in threads:
+                            if thread.ident is not None:
+                                thread.join(2)
+                self.assertFalse(any(thread.is_alive() for thread in threads))
+                self.assertFalse(errors)
+                self.assertEqual(len(calls), 1 if limited else 4)
+                self.assertEqual(len(f.pending()), 4 if limited else 0)
+                self.assertEqual(site.post.call_count, 0 if limited else 4)
+                self.assertEqual(lane.EXIT["code"], 0)
+                f.close()
+                Path(f.cfg.feeder_state).unlink()
 
     def test_sibling_give_backs_wait_for_local_probe_before_real_cooldown(self):
         for stopping, limited in ((False, False), (True, False), (True, True)):
@@ -771,7 +997,7 @@ class FeederTests(unittest.TestCase):
                     if len(polls) == 1:
                         if phase == "renew":
                             now[0] += f.cfg.lease / 3 + 1
-                        return 200, b'{"events":[{"type":"job.done","data":{"id":"s1","result":{"verdict":"accepted"}}}],"next_after":7}', {}
+                        return 200, json.dumps(events_body([job_event()], 7)).encode(), {}
                     return status, b'{"error":"rate_limited"}', {}
 
                 def wait(seconds, **kw):
@@ -1449,7 +1675,7 @@ def child(directory, mechanism):
         (directory / "ready").touch()
         while not lane.STOP.wait(0.02):
             pass
-        return 200, b'{"events":[]}', {}
+        return 200, json.dumps(events_body()).encode(), {}
 
     with mock.patch.object(lane, "config", return_value=cfg), \
          mock.patch.dict(os.environ, {"ACCEPT_LANE_ENABLED": "1"}), \

@@ -140,6 +140,71 @@ def rate_limited(status, headers, body):
             or any(s in reason for s in ("rate limit", "secondary limit", "abuse detection")))
 
 
+def object_list(value):
+    return isinstance(value, list) and all(isinstance(row, dict) for row in value)
+
+
+def site_response(action, body):
+    """Validate consumed fields before a 200 can acknowledge work or clear a gate."""
+    if action == "main_state":
+        state = body.get("state")
+        return (isinstance(state, dict) and isinstance(state.get("commit"), str)
+                and re.fullmatch(r"[0-9a-f]{40}", state["commit"]) is not None
+                and body.get("acceptMode") in ("live", "shadow"))
+    if action == "claim":
+        return (object_list(body.get("files"))
+                and all(type(row.get("seq")) is int
+                        and all(isinstance(row.get(k), str) for k in ("path", "content", "gitBlob"))
+                        for row in body["files"])
+                and ("claimState" not in body or isinstance(body["claimState"], str))
+                and ("newPaths" not in body or type(body["newPaths"]) is bool))
+    if action == "renew":
+        return isinstance(body.get("held"), list) and all(type(seq) is int for seq in body["held"])
+    if action in ("accept", "report"):
+        return (object_list(body.get("results"))
+                and all(type(row.get("seq")) is int
+                        and all(k not in row or type(row[k]) is bool for k in ("ok", "credited", "wouldCredit"))
+                        and ("refuse" not in row or (isinstance(row["refuse"], list)
+                             and all(isinstance(code, str) for code in row["refuse"])))
+                        for row in body["results"])
+                and ("shadow" not in body or type(body["shadow"]) is bool))
+    return True
+
+
+def gateway_response(method, path, body):
+    path = path.split("?", 1)[0]
+    if method == "GET" and path == "/v1/health":
+        return all(type(body.get(k)) is int and body[k] >= 0 for k in ("running", "workers"))
+    if method == "GET" and path == "/v1/capacity":
+        return (type(body.get("room")) is int and body["room"] >= 0
+                and all(k not in body or (type(body[k]) is int and body[k] >= 0)
+                        for k in ("queued_all", "free_slots"))
+                and ("key" not in body or (isinstance(body["key"], dict)
+                     and type(body["key"].get("room")) is int and body["key"]["room"] >= 0)))
+    if method == "POST" and (path == "/v1/batches" or path.endswith("/renew")):
+        return (isinstance(body.get("batch_id"), str)
+                and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", body["batch_id"]) is not None
+                and (path == "/v1/batches" or type(body.get("lease_until")) is int))
+    if method == "GET" and path.endswith("/events"):
+        if not (object_list(body.get("events")) and type(body.get("next_after")) is int
+                and type(body.get("batch_done")) is bool):
+            return False
+        for event in body["events"]:
+            data = event.get("data")
+            if not (type(event.get("event_id")) is int and isinstance(event.get("type"), str)
+                    and event["type"] and isinstance(event.get("batch_id"), str)
+                    and isinstance(data, dict)):
+                return False
+            if event["type"] in ("job.done", "job.failed"):
+                if not (all(isinstance(data.get(k), str) for k in ("id", "job_id", "path"))
+                        and data.get("state") in ("done", "failed")
+                        and (isinstance(data.get("result"), dict)
+                             or (event["type"] == "job.failed" and data.get("result") is None))):
+                    return False
+        return True
+    return True
+
+
 class Feeder:
     def __init__(self, cfg, stop, stop_left, log):
         self.cfg, self.stop, self.stop_left, self.log = cfg, stop, stop_left, log
@@ -320,7 +385,7 @@ class Feeder:
         with self.lock:
             return copy.deepcopy(self.data["pending"])
 
-    def request(self, source, send, must=False, on_limit=None, wait_cooldown=True):
+    def request(self, source, send, must=False, on_limit=None, wait_cooldown=True, validate=None):
         """Lock only gate transitions. Network calls and retry sleeps are concurrent.
 
         A probe reserves its next window on disk before sending. Only that probe
@@ -350,7 +415,7 @@ class Feeder:
                     raise CoolingDown()
                 # A local probe's persisted window is tentative. Recheck promptly
                 # before comparing the real cooldown with the cleanup budget.
-                if not wait_cooldown or not self.wait(0.25 if probing else max(wait, 0.25), must=True):
+                if (not wait_cooldown and not probing) or not self.wait(0.25 if probing else max(wait, 0.25), must=True):
                     return {"status": 429, "body": None, "rate_limited": True}
             headers = {}
             try:
@@ -373,8 +438,10 @@ class Feeder:
                     body = None
                     malformed = True
                 limited = rate_limited(status, headers, body)
+                if not malformed and status in (200, 202) and validate is not None:
+                    malformed = not validate(body)
                 if malformed and not limited and status not in (401, 403):
-                    status = 0  # Bad JSON is a transient failure, never an empty successful poll.
+                    status, body = 0, None  # Bad schema/JSON is transient, never a successful poll/probe.
                 with self.lock:
                     current = self.data["cooldowns"].get(source)
                     if limited:
@@ -413,4 +480,5 @@ class Feeder:
             if before_send is not None:
                 before_send()
             return lf._signed(method, path, payload, timeout=limit)
-        return self.request("gateway", send, must=method == "DELETE", wait_cooldown=False)
+        return self.request("gateway", send, must=method == "DELETE", wait_cooldown=False,
+                            validate=lambda body: gateway_response(method, path, body))

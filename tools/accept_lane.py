@@ -529,7 +529,8 @@ class Site:
             limit = min(timeout, max(1, stop_left())) if STOP.is_set() else timeout
             with OPENER.open(req, timeout=limit) as r:
                 return r.status, r.read(), r.headers
-        result = FEEDER.request("site", send, must=must, on_limit=on_limit)
+        result = FEEDER.request("site", send, must=must, on_limit=on_limit,
+                                validate=lambda ans: FEEDER_LIB.site_response(body.get("action"), ans))
         st, ans = result["status"], result["body"]
         err = ans.get("error", "") if isinstance(ans, dict) else ""
         if err in KILL_ERRORS:
