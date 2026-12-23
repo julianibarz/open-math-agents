@@ -65,6 +65,29 @@ def object_bytes(repo, kind, oid, limit=MAX_OBJECT):
     return data
 
 
+def receipt_entry(repo, commit, path):
+    """Resolve storage only; journal and finalization identities remain logical."""
+    if os.environ.get("OMA_PROOFS_SHARDED") == "1":
+        from writer_layout import resolve
+        return resolve(path, lambda candidate: git(repo, "ls-tree", commit, "--", candidate))[1]
+    return git(repo, "ls-tree", commit, "--", path)
+
+
+def check_receipt_layout(repo, main, row):
+    """Recheck persisted pending rows too; a later duplicate must never earn credit."""
+    if os.environ.get("OMA_PROOFS_SHARDED") != "1" or not row.get("path", "").startswith("proofs/"):
+        return
+    from writer_layout import logical_path
+    path = row["path"]
+    landed = receipt_entry(repo, row["commit"], path).decode().strip().split()
+    if (len(landed) != 4 or landed[0] not in ("100644", "100755") or landed[1] != "blob"
+            or landed[2] != row["blob"] or logical_path(landed[3]) != path):
+        raise Hold("journal receipt blob unavailable")
+    # A replacement/deletion after the confirmed landing does not erase its
+    # attribution, but simultaneous flat and sharded entries remain a HOLD.
+    receipt_entry(repo, main, path)
+
+
 def site_receipts(repo, journal, *, db=None):
     """One pending item per site lane row, including malformed rows held locally.
 
@@ -108,9 +131,13 @@ def site_receipts(repo, journal, *, db=None):
             if not receipt or not PATH.fullmatch(receipt[2]):
                 raise Hold("journal receipt attribution unavailable")
             path, handle, entry = receipt[2], receipt[3], receipt[4]
-            entry_fields = git(repo, "ls-tree", commit, "--", path).decode().strip().split()
+            entry_fields = receipt_entry(repo, commit, path).decode().strip().split()
+            entry_path = entry_fields[3] if len(entry_fields) == 4 else None
+            if os.environ.get("OMA_PROOFS_SHARDED") == "1" and path.startswith("proofs/") and entry_path:
+                from writer_layout import logical_path
+                entry_path = logical_path(entry_path)
             if (len(entry_fields) != 4 or entry_fields[0] not in ("100644", "100755")
-                    or entry_fields[1] != "blob" or entry_fields[3] != path):
+                    or entry_fields[1] != "blob" or entry_path != path):
                 raise Hold("journal receipt blob unavailable")
             blob = entry_fields[2]
             sha256 = hashlib.sha256(object_bytes(repo, "blob", blob)).hexdigest()
@@ -395,6 +422,7 @@ def reconcile(repo, main, journal, *, observed_at, state_dir=None, checkpoint=No
                     with db:
                         db.execute("UPDATE pending SET payload=? WHERE key=?", (json.dumps(row), key))
                 try:
+                    check_receipt_layout(repo, main, row)
                     result = finalize([row], main, repo=str(repo), main_ref=MAIN_REF, send=send)
                     results = result.get("results") if isinstance(result, dict) else None
                     final = (isinstance(result, dict) and result.get("ok") is True and not result.get("disabled")

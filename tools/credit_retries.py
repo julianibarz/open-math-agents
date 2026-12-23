@@ -88,7 +88,7 @@ def batch_limit(root):
     return int(limit)
 
 
-def merged_input(repo, number, row):
+def merged_input(repo, number, row, *, logical_proofs=False):
     # credit.sh and ledger_entry.py consume this subset of the REST PR and
     # files responses. Any incomplete or different kind of PR uses REST.
     if not isinstance(row, dict):
@@ -107,6 +107,18 @@ def merged_input(repo, number, row):
     file = nodes[0] or {}
     status = file.get("changeType")
     path = file.get("path") or ""
+    if logical_proofs and os.environ.get("OMA_PROOFS_SHARDED") == "1" and path.startswith("proofs/"):
+        # Only the publisher opts into logical identity for storage-path PRs;
+        # ordinary retries keep their existing parser. The publisher's local
+        # landing verifier checks both copies before allowing either transport.
+        directory = str(Path(__file__).resolve().parent)
+        if directory not in sys.path:
+            sys.path.insert(0, directory)
+        from writer_layout import logical_path, LayoutConflict
+        try:
+            path = logical_path(path)
+        except LayoutConflict:
+            return None
     if (not re.fullmatch(r"(proofs|statements|reductions)/[A-Za-z0-9_.'-]+\.lean", path)
             or not (status == "ADDED" or (status == "MODIFIED" and path.startswith("proofs/")))):
         return None
@@ -116,7 +128,7 @@ def merged_input(repo, number, row):
     return pr, [{"filename": path, "status": status.lower()}]
 
 
-def batch_inputs(numbers, *, exact=None):
+def batch_inputs(numbers, *, exact=None, logical_proofs=False):
     repo = os.environ.get("REPO", "")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         return {}
@@ -144,7 +156,8 @@ def batch_inputs(numbers, *, exact=None):
         entries = {}
         for number in numbers:
             row = result.get(f"p{int(number)}")
-            entry = merged_input(repo, number, row)
+            entry = (merged_input(repo, number, row, logical_proofs=True) if logical_proofs
+                     else merged_input(repo, number, row))
             if entry and (exact is None or (row.get("headRefOid"), entry[0]["merge_commit_sha"]) == exact.get(number)):
                 entries[number] = entry
         return entries

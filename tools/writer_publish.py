@@ -24,9 +24,11 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import group_receipt
-from merger_turn import first_writer_blocker, writer_blockers, writer_turn_clear
+from merger_turn import first_writer_blocker as _first_writer_blocker, writer_blockers
+from merger_turn import writer_turn_clear as _writer_turn_clear
 import publication_guard
 import writer_paths
+import writer_layout
 import writer_mirror
 import writer_finalize
 import writer_admission
@@ -62,6 +64,34 @@ def scan_limit():
 class Revision:
     pr: int
     head: str
+
+
+def first_writer_blocker(turns, number, path, presence, *, use_checked_problem=True):
+    """Compare live worker leases in the publisher's logical path namespace."""
+    if writer_layout.enabled():
+        normalized = []
+        for turn in turns:
+            if turn.path.startswith('proofs/'):
+                try:
+                    logical = writer_layout.logical_path(turn.path)
+                    if not PATH.fullmatch(logical):
+                        raise writer_layout.LayoutConflict('invalid proof lease path')
+                    turn = turn._replace(path=logical)
+                except writer_layout.LayoutConflict:
+                    # A malformed earlier lease is unknown ownership, never
+                    # evidence that this candidate belongs to another file.
+                    if not turn.number or turn.number < number:
+                        return turn
+            normalized.append(turn)
+        turns = normalized
+    return _first_writer_blocker(turns, number, path, presence,
+                                 use_checked_problem=use_checked_problem)
+
+
+def writer_turn_clear(turns, number, path, presence=None):
+    if not writer_layout.enabled():
+        return _writer_turn_clear(turns, number, path, presence)
+    return first_writer_blocker(turns, number, path, presence or {}) is None
 
 
 def git(repo, *args, data=None, timeout=25):
@@ -167,11 +197,34 @@ def lint_env(repo, main):
     return env
 
 
+@contextmanager
+def logical_lint_env(repo, main, files):
+    """Give the flat lint interface logical presence evidence from either tree layout."""
+    env = lint_env(repo, main)
+    if not writer_layout.enabled():
+        yield env
+        return
+    present = set()
+    for item in files:
+        for path in lint_base_paths(repo, item['path']):
+            if ls_entry(repo, main, path):
+                present.add(path)
+    with TemporaryDirectory(dir=repo.parent) as directory:
+        listed = Path(directory) / 'base-paths'
+        listed.write_text(''.join(path + '\n' for path in sorted(present)))
+        yield dict(env, OMA_LINT_BASE_FILES=str(listed))
+
+
 def inputs_match(repo, main, row, id_cache=None):
     """Retain the same lint policy and recheck the exact file at current main."""
     if git(repo, 'rev-parse', f'{main}:tools') != row['policy_tree']:
         return False
-    if git(repo, 'rev-parse', f"{row['head']}:{row['path']}") != row['blob']:
+    if writer_layout.enabled():
+        if ls_entry(repo, row['head'], row['path']).split()[2:3] != [row['blob']]:
+            return False
+        if lane_already_proved(repo, main, {'files': [row]}, {}):
+            return False
+    elif git(repo, 'rev-parse', f"{row['head']}:{row['path']}") != row['blob']:
         return False
     # The worker checkout identified these inputs at checked_base. Catalog or
     # proposal changes require a fresh ordinary review.
@@ -182,7 +235,8 @@ def inputs_match(repo, main, row, id_cache=None):
         return False
     # A sparse worktree omits historical proofs. Its filesystem cannot tell
     # whether a proof already exists, or which bytes a replacement must beat.
-    entry = git(repo, 'ls-tree', main, '--', row['path'])
+    entry = (ls_entry(repo, main, row['path']) if writer_layout.enabled() else
+             git(repo, 'ls-tree', main, '--', row['path']))
     incumbent_oid = None
     if row['mode'] == 'new':
         if entry or path.exists():
@@ -214,8 +268,9 @@ def inputs_match(repo, main, row, id_cache=None):
                 return False
         # The sole publisher passes the slots' long-tail ID index (lint.py --id-cache), shared by its pool workers.
         cache = ['--id-cache', str(id_cache)] if id_cache is not None else []
-        result = subprocess.run([sys.executable, '-I', 'tools/lint.py', row['path'], 'data/catalog.json', *cache],
-                                cwd=repo, capture_output=True, text=True, timeout=12, env=lint_env(repo, main))
+        with logical_lint_env(repo, main, [row]) as env:
+            result = subprocess.run([sys.executable, '-I', 'tools/lint.py', row['path'], 'data/catalog.json', *cache],
+                                    cwd=repo, capture_output=True, text=True, timeout=12, env=env)
         lint = json.loads(result.stdout)
         if result.returncode or lint.get('ok') is not True or lint.get('file') != row['path']:
             return False
@@ -2040,6 +2095,8 @@ def site_message(rows):
 
 
 def files_tree(repo, parent, files):
+    if writer_layout.enabled():
+        files = storage_files(repo, parent, files)
     seconds = scaled(60, len(files)) if writer_mirror.enabled() else 60
     with TemporaryDirectory(dir=repo.parent) as directory:
         env = dict(os.environ, GIT_INDEX_FILE=str(Path(directory) / 'index'))
@@ -2048,6 +2105,18 @@ def files_tree(repo, parent, files):
         subprocess.run(['git', '-C', str(repo), 'update-index', '--add', '--index-info'], input=cache, text=True,
                        env=env, check=True, timeout=seconds)
         return subprocess.check_output(['git', '-C', str(repo), 'write-tree'], env=env, text=True, timeout=seconds).strip()
+
+
+def storage_files(repo, parent, files):
+    """Keep immutable offers logical; resolve only the temporary tree-write list."""
+    resolved, seen = [], set()
+    for item in files:
+        path = writer_layout.write_path(item['path'], lambda p: git(repo, 'ls-tree', parent, '--', p))
+        if path in seen:
+            raise writer_layout.LayoutConflict('duplicate landing path')
+        seen.add(path)
+        resolved.append(dict(item, path=path))
+    return resolved
 
 
 # The last line of every [batch]/[site] commit this publisher builds (tools/batch_lib.sh PUBLISHED_BY). Since round 8 the
@@ -2093,7 +2162,8 @@ def lane_commit(repo, parent, files, message, second=None):
     # Read it back: exactly these files changed, each added (new) or modified (replace), at these blobs.
     raw = git(repo, 'diff-tree', '-r', '--no-renames', '--raw', '--no-abbrev', parent, commit,
               timeout=timeout).splitlines()
-    expected = {item['path']: item for item in files}
+    expected = {item['path']: item for item in
+                (storage_files(repo, parent, files) if writer_layout.enabled() else files)}
     if len(raw) != len(expected):
         raise ValueError('lane commit changed other files')
     for line in raw:
@@ -2124,15 +2194,20 @@ class TreeCache:
             self.main, self.entries, self.size = main, {}, 0
 
     def load(self, commit, paths):
+        if writer_layout.enabled():
+            paths = {candidate for path in paths for candidate in writer_layout.candidates(path)}
         known = self.entries.setdefault(commit, {})
         todo = sorted({path for path in paths if path not in known})
         # One call answers as one call per path only when no path lies inside another (a directory pathspec beside a
         # deeper one makes ls-tree descend instead of printing the directory): lane paths are <dir>/<file> exactly.
-        for path in [path for path in todo if not self.FLAT.fullmatch(path)]:
+        def batchable(path):
+            return self.FLAT.fullmatch(path) or (writer_layout.enabled()
+                    and re.fullmatch(r'proofs/[0-9a-f]{2}/[^/]+\.lean', path))
+        for path in [path for path in todo if not batchable(path)]:
             self.calls += 1
             known[path] = git(self.repo, 'ls-tree', commit, '--', path)
             self.size += 1
-        todo = [path for path in todo if self.FLAT.fullmatch(path)]
+        todo = [path for path in todo if batchable(path)]
         for start in range(0, len(todo), self.CHUNK):
             part = todo[start:start + self.CHUNK]
             self.calls += 1
@@ -2160,7 +2235,16 @@ def tree_cache_enabled():
 
 def ls_entry(repo, commit, path, trees=None):
     """`git ls-tree <commit> -- <path>` as git() returns it; from `trees` (a TreeCache) when given."""
-    return trees.entry(commit, path) if trees is not None else git(repo, 'ls-tree', commit, '--', path)
+    read = lambda p: trees.entry(commit, p) if trees is not None else git(repo, 'ls-tree', commit, '--', p)
+    if writer_layout.enabled():
+        physical, entry = writer_layout.resolve(path, read)
+        if entry and physical != path:
+            meta, separator, actual = entry.partition('\t')
+            if not separator or actual != physical:
+                raise writer_layout.LayoutConflict('invalid proof tree entry')
+            return meta + '\t' + path
+        return entry
+    return read(path)
 
 
 def prerequisite_chain(path):
@@ -2435,16 +2519,16 @@ def relint(repo, files, chain, id_cache=None, main=None):
             with target.open('wb') as out:
                 subprocess.run(['git', '-C', str(repo), 'cat-file', 'blob', blob], stdout=out, check=True, timeout=20)
         cache = ['--id-cache', str(id_cache)] if id_cache is not None else []
-        env = lint_env(repo, main)
-        for path in own:
-            result = subprocess.run([sys.executable, '-I', 'tools/lint.py', path, 'data/catalog.json', *cache],
-                                    cwd=repo, capture_output=True, text=True, timeout=30, env=env)
-            try:
-                lint = json.loads(result.stdout)
-            except ValueError:
-                return path
-            if result.returncode or not isinstance(lint, dict) or lint.get('ok') is not True or lint.get('file') != path:
-                return path
+        with logical_lint_env(repo, main, files) as env:
+            for path in own:
+                result = subprocess.run([sys.executable, '-I', 'tools/lint.py', path, 'data/catalog.json', *cache],
+                                        cwd=repo, capture_output=True, text=True, timeout=30, env=env)
+                try:
+                    lint = json.loads(result.stdout)
+                except ValueError:
+                    return path
+                if result.returncode or not isinstance(lint, dict) or lint.get('ok') is not True or lint.get('file') != path:
+                    return path
         return True
     finally:
         for path, original in saved.items():
@@ -2469,22 +2553,33 @@ def unit_files(row):
     return unit if isinstance(unit, dict) else {}
 
 
+def lint_base_paths(repo, path):
+    result = subprocess.run([sys.executable, '-I', 'tools/lint.py', '--base-paths', path],
+                            cwd=repo, capture_output=True, text=True, timeout=30, check=True,
+                            env={**os.environ, 'GIT_NO_LAZY_FETCH': '1'})
+    paths = [p for p in result.stdout.splitlines() if p]
+    if paths and (paths[0] != path or any(not PATH.fullmatch(p) for p in paths)):
+        raise writer_mirror.Hold('lint base paths unavailable')
+    return paths
+
+
 def lane_already_proved(repo, main, row, chain, trees=None):
     """Use lint's exact twin/lineage base paths, including a sparse main tree."""
+    proved = dict(chain)
+    if writer_layout.enabled():
+        for item in row['files']:
+            proved.pop(item['path'], None)
     for item in row['files']:
         path = item['path']
-        result = subprocess.run([sys.executable, '-I', 'tools/lint.py', '--base-paths', path],
-                                cwd=repo, capture_output=True, text=True, timeout=30, check=True,
-                                env={**os.environ, 'GIT_NO_LAZY_FETCH': '1'})
-        paths = [p for p in result.stdout.splitlines() if p]
+        paths = lint_base_paths(repo, path)
         if not paths:
             continue
-        if paths[0] != path or any(not PATH.fullmatch(p) for p in paths):
-            raise writer_mirror.Hold('lint base paths unavailable')
         if ls_entry(repo, main, path, trees):
             continue  # Existing files/shorter replacements keep lint's exemption.
-        if any(p != path and (p in chain or ls_entry(repo, main, p, trees)) for p in paths[1:]):
+        if any(p != path and (p in proved or ls_entry(repo, main, p, trees)) for p in paths[1:]):
             return f'already-proved {path}'
+        if writer_layout.enabled():
+            proved[path] = item['blob']
     return None
 
 
@@ -2537,7 +2632,7 @@ def lane_inputs_problem(repo, main, row, chain, flagged, id_cache=None, cache=No
             if not at_main:
                 break  # No file then or now: a statement of the imported catalogue, which the lint checked.
             path = pre
-    if writer_mirror.enabled():
+    if writer_mirror.enabled() or writer_layout.enabled():
         reason = lane_already_proved(repo, main, row, chain if proved is None else proved, trees)
         if reason:
             return reason
@@ -2568,6 +2663,9 @@ def landed_tree_problem(repo, main, row, landing, pending, supplied=None, trees=
     if supplied is None:
         supplied = {item['path']: item['blob'] for item in row['files']}
     for item in row['files']:
+        if writer_layout.enabled():
+            if ls_entry(repo, landing, item['path'], trees).split()[2:3] != [item['blob']]:
+                return f"landed-blob-changed {item['path']}"
         path, seen = item['path'], set()
         while (pre := prerequisite_of(path)) and pre not in seen:
             seen.add(pre)
@@ -4479,7 +4577,7 @@ class SolePublisher:
         self.prefetch_trees(main, [row for row in batch + site if not out(row)])
 
         def problem(row, chain, units, proved=None):
-            if writer_mirror.enabled():
+            if writer_mirror.enabled() or writer_layout.enabled():
                 return self.lane_check(main, row, chain, flagged, units, proved=proved)
             return self.lane_check(main, row, chain, flagged, units)
 
@@ -4922,7 +5020,7 @@ class SolePublisher:
             reason = None
             if recheck:
                 chain, units = chains[row['id']]
-                if writer_mirror.enabled():
+                if writer_mirror.enabled() or writer_layout.enabled():
                     reason = self.lane_check(main, row, chain, flagged, units, proved=proved)
                 else:
                     reason = self.lane_check(main, row, chain, flagged, units)
@@ -5109,8 +5207,10 @@ class SolePublisher:
         if self.credit_process is not None and self.credit_process.poll() is None:
             return
         tool = Path(__file__).resolve().with_name('writer_credit.py')
+        options = ({'env': dict(os.environ, OMA_PUBLISHER_CREDIT_REPO=str(self.repo))}
+                   if writer_layout.enabled() else {})
         self.credit_process = subprocess.Popen(['timeout', '-k', '3', '130', sys.executable, '-I', str(tool),
-                                                str(self.root)], stdin=subprocess.DEVNULL)
+                                                str(self.root)], stdin=subprocess.DEVNULL, **options)
 
 
 @contextmanager

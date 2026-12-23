@@ -132,6 +132,16 @@ def intake_evidence(work, repo, head, path):
 
 def checked_request(work, row_file, pr, head, path, mode, lint_file):
     repo = work / 'base'
+    submitted_path, layout = path, None
+    if os.environ.get('OMA_PROOFS_SHARDED') == '1' and path.startswith('proofs/'):
+        # This script also runs under python -I outside the publisher process.
+        # Keep the old standalone import/command path untouched while disabled.
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import writer_layout as layout
+        try:
+            path = layout.logical_path(path)
+        except layout.LayoutConflict:
+            raise Refusal('invalid proof storage path') from None
     row = row_file.read_text(encoding='utf-8').removesuffix('\n')
     fields = row.split('\t')
     if (len(fields) not in (7, 8) or row_file.name != f'{fields[0]}.{fields[2]}'
@@ -142,8 +152,10 @@ def checked_request(work, row_file, pr, head, path, mode, lint_file):
         raise Refusal('original review row does not match the checked submission')
     evidence = json.loads((work / 'artifact/verdict.json').read_text(encoding='utf-8'))
     lint = json.loads(lint_file.read_text(encoding='utf-8'))
+    lint_path = lint.get('file') if layout else path
     if (evidence.get('verdict') != 'accepted' or lint.get('ok') is not True
-            or lint.get('file') != path or int((work / 'artifact/pr.txt').read_text(encoding='utf-8')) != int(pr)):
+            or (lint_path not in layout.candidates(path) if layout else lint.get('file') != path)
+            or int((work / 'artifact/pr.txt').read_text(encoding='utf-8')) != int(pr)):
         raise Refusal('acceptance or trusted lint evidence is missing')
     checked_base = (work / 'writer-lint-base').read_text(encoding='utf-8').strip()
     lint_inputs = ('data', 'statements', 'reductions', 'content/proposals', 'content/physics/problems')
@@ -153,16 +165,39 @@ def checked_request(work, row_file, pr, head, path, mode, lint_file):
             or git(repo, 'ls-files', '--others', '--exclude-standard', '--', *lint_inputs,
                    f':(exclude,literal){path}')):
         raise Refusal('the lint inputs differ from the identified base')
+    if layout:
+        try:
+            # The checked tree and materialized lint input must both be unique.
+            # Even a symlink/directory at the opposite layout is a conflict.
+            layout.resolve(path, lambda candidate: git(repo, 'ls-tree', checked_base, '--', candidate))
+            _, present = layout.resolve(path, lambda candidate: os.path.lexists(repo / candidate))
+            target = repo / lint_path
+            parts = Path(lint_path).parts
+            if not present or not target.is_file() or any(
+                    repo.joinpath(*parts[:end]).is_symlink() for end in range(1, len(parts) + 1)):
+                raise Refusal('the linted proof storage path is unavailable')
+        except layout.LayoutConflict:
+            raise Refusal('conflicting proof storage paths') from None
     # The exact content lint read must also be the blob addressed by the reviewed head: read from the head when this
     # checkout has it, else (C1f, no per-review head fetch) the (head, path, blob) the intake verified, or the one the
     # review verified through GitHub's API (api_evidence).
-    blob = intake_evidence(work, repo, head, path)
+    blob = intake_evidence(work, repo, head, submitted_path)
     if blob is None:
-        blob = api_evidence(work, repo, head, path)
+        blob = api_evidence(work, repo, head, submitted_path)
     if blob is None:
-        blob = git(repo, 'rev-parse', '--verify', f'{head}:{path}')
+        if layout:
+            try:
+                physical, entry = layout.resolve(path, lambda candidate: git(repo, 'ls-tree', head, '--', candidate))
+            except layout.LayoutConflict:
+                raise Refusal('conflicting proof storage paths') from None
+            match = re.fullmatch(r'100(?:644|755) blob ([0-9a-f]{40})\t(.+)', entry)
+            if not match or match[2] != physical:
+                raise Refusal('the checked head proof storage path is unavailable')
+            blob = match[1]
+        else:
+            blob = git(repo, 'rev-parse', '--verify', f'{head}:{path}')
     if (not OID.fullmatch(blob) or git(repo, 'cat-file', '-t', blob) != 'blob'
-            or git(repo, 'hash-object', '--no-filters', '--', path) != blob):
+            or git(repo, 'hash-object', '--no-filters', '--', lint_path) != blob):
         raise Refusal('the linted file differs from the head blob')
     # Lint can run from a warm checkout. Record the tools it actually used.
     tools = git(repo, 'rev-parse', '--verify', 'HEAD:tools')

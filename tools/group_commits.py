@@ -58,6 +58,8 @@ def verify(commits, requests, main, scratch):
 
 def prepare(main, spool, names, scratch):
     rows = [(spool / name).read_bytes().rstrip(b"\n").split(b"\t") for name in names]
+    if os.environ.get('OMA_PROOFS_SHARDED') == '1':
+        return prepare_sharded(main, rows, names, scratch)
     queries = []
     paths = set()
     for _, head, path, mode, _, _, _ in rows:
@@ -85,6 +87,62 @@ def prepare(main, spool, names, scratch):
     if not requests:
         return False
 
+    return build(main, names, duplicates, requests, scratch)
+
+
+def prepare_sharded(main, rows, names, scratch):
+    # Loaded only for opt-in: relocated legacy copies need no extra module.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import writer_layout as layout
+    requests, duplicates, paths, proved = [], set(), set(), set()
+
+    def entry(commit, path):
+        return git('ls-tree', commit, '--', path).decode().strip()
+
+    for name, row in zip(names, rows, strict=True):
+        if len(row) != 7:
+            return False
+        _, head, raw_path, mode, _, encoded, _ = row
+        if (not re.fullmatch(rb'[0-9a-f]{40}', head)
+                or not re.fullmatch(rb"(proofs|reductions|statements)/[A-Za-z0-9_.'-]+\.lean", raw_path)
+                or mode not in (b'new', b'replace') or raw_path in paths):
+            return False
+        paths.add(raw_path)
+        path = raw_path.decode('ascii')
+        try:
+            _, source = layout.resolve(path, lambda p: entry(head, p))
+            target, incumbent = layout.resolve(path, lambda p: entry(main, p))
+            match = re.fullmatch(r'100(?:644|755) blob ([0-9a-f]{40})\t.+', source)
+            if not match:
+                return False
+            if mode == b'new' and incumbent:
+                duplicates.add(name)
+                continue
+            if mode == b'replace' and not re.fullmatch(r'100(?:644|755) blob [0-9a-f]{40}\t.+', incumbent):
+                duplicates.add(name)
+                continue
+            ask = subprocess.check_output([sys.executable, '-I', 'base/tools/lint.py', '--base-paths', path],
+                                          env={**os.environ, 'GIT_NO_LAZY_FETCH': '1'}, timeout=30).decode().splitlines()
+            if ask and (ask[0] != path or any(not re.fullmatch(
+                    r"(proofs|reductions|statements)/[A-Za-z0-9_.'-]+\.lean", p) for p in ask)):
+                return False
+            if not incumbent and any(p in proved or layout.resolve(p, lambda q: entry(main, q))[1]
+                                     for p in ask[1:]):
+                duplicates.add(name)
+                continue
+            requests.append((head, target.encode('ascii'), mode,
+                             base64.b64decode(encoded, validate=True), match[1].encode('ascii')))
+            proved.add(path)
+        except layout.LayoutConflict:
+            duplicates.add(name)
+    if not requests:
+        for name in names:
+            print(f'{name}\tRULE\tlayout or proof conflict')
+        return True
+    return build(main, names, duplicates, requests, scratch)
+
+
+def build(main, names, duplicates, requests, scratch):
     # A private ref groups Git's object writes. Reset it before publishing any
     # refs. The caller alone pushes, after verify() accepts the whole chain.
     ref = b"refs/oma/group-" + uuid.uuid4().hex.encode()

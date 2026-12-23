@@ -5,7 +5,7 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 ROOT=$(mktemp -d)
 trap 'rm -rf "$ROOT"' EXIT
 loop="$repo/tools/merger_loop.sh"
-settings=$(sed -n '/^MERGER_READER_FILES=(/,/^fi$/p' "$loop")
+settings=$(awk '/^MERGER_READER_FILES=\(/ {on=1} /^merger_files_sha\(\)/ {exit} on {print}' "$loop")
 clear_deadline=$(sed -n '/^if \[\[ ${OMA_PUBLISHER_MIRROR:-0} != 1 \]\]/,/^fi$/p' "$loop")
 clear_barrier=$(sed -n '/^if \[\[ ${OMA_DEDICATED_WRITER_STORE:-} != 1 /,/^fi$/p' "$loop")
 startup=$(awk '/^if \[\[ -n \$\{OMA_WRITER_PG_URL:-\}/ {on=1} on {print} on && /^fi$/ {exit}' "$loop")
@@ -123,6 +123,27 @@ bash -c '[[ $OMA_LANE_OBJECT_ENDPOINT == fixture-endpoint &&
             $OMA_LANE_OBJECT_BUCKET == fixture-bucket &&
             $OMA_LANE_OBJECT_PREFIX == fixture-prefix ]]'
 echo 'merger loop startup: 20 cases passed (19 barrier cases plus child exports)'
+
+# The shard resolver and logical main index participate in rollover only with
+# the exact opt-in, in both publisher modes; the opt-in reaches child readers.
+for mirror in unset 1; do
+  if [[ $mirror == unset ]]; then unset OMA_PUBLISHER_MIRROR; else OMA_PUBLISHER_MIRROR=$mirror; fi
+  unset OMA_PROOFS_SHARDED
+  eval "$settings"
+  baseline="${MERGER_READER_FILES[*]}"
+  for shard in unset 0 true 1; do
+    if [[ $shard == unset ]]; then unset OMA_PROOFS_SHARDED; else OMA_PROOFS_SHARDED=$shard; export -n OMA_PROOFS_SHARDED; fi
+    eval "$settings"
+    if [[ $shard == 1 ]]; then
+      [[ ${MERGER_READER_FILES[*]} == "$baseline writer_layout.py main_sync.py writer_credit.py credit_retries.py group_commits.py writer_admission.py writer_paths.py" ]]
+      bash -c '[[ $OMA_PROOFS_SHARDED == 1 ]]'
+    else
+      [[ ${MERGER_READER_FILES[*]} == "$baseline" ]]
+    fi
+  done
+done
+unset OMA_PROOFS_SHARDED
+echo 'publisher shard reader rollover: 8 cases passed'
 
 # Carry the fully finalized prefix to replacement runners only in mirror mode.
 save_cursor=$(sed -n '/^  local FINAL_CURSOR=()/,/^  fi$/p' "$loop")

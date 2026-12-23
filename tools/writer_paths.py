@@ -1,5 +1,6 @@
 """Determine whether an unresolved review's immutable Git head contains a candidate file."""
 import json
+import os
 import re
 import subprocess
 from merger_turn import different_problem
@@ -63,6 +64,8 @@ def parse_files(repo, pairs, head_keys, reply):
 
 
 def refresh(repo, turns, rows, presence, read=github_files):
+    if os.environ.get('OMA_PROOFS_SHARDED') == '1':
+        return _refresh_sharded(repo, turns, rows, presence, read)
     # At most one bounded request per tick, outside both publication locks.
     # Retain positive as well as negative answers so an existing file doesn't
     # consume the read allowance on every pass.
@@ -90,3 +93,47 @@ def refresh(repo, turns, rows, presence, read=github_files):
             presence.update(read(repo, list(requested)))
         except (OSError, ValueError, subprocess.SubprocessError):
             pass  # Unknown paths retain their place in the filing order.
+
+
+def _refresh_sharded(repo, turns, rows, presence, read):
+    """Keep filing-order keys logical; absence requires both physical answers.
+
+    The allowance counts actual GitHub object lookups, not logical files. A
+    partial response stays unknown unless at least one layout is present.
+    Duplicate layouts also reserve the logical path until admission holds them.
+    """
+    import writer_layout
+
+    unresolved = sorted({turn for turn in turns if not turn.path and turn.head})
+    active_heads = {turn.head for turn in unresolved}
+    active_paths = {row['path'] for row in rows}
+    for pair in list(presence):
+        if pair[0] not in active_heads or pair[1] not in active_paths:
+            del presence[pair]
+    limit = 8192 if read is local_files else MAX_LOOKUPS
+    requested, physical = {}, {}
+    full = False
+    for row in rows:
+        for turn in unresolved:
+            pair = (turn.head, row['path'])
+            if (different_problem(turn.problem, row['path']) or pair in presence
+                    or turn.number and turn.number >= row['pr']):
+                continue
+            candidates = tuple((turn.head, path) for path in writer_layout.candidates(row['path']))
+            if len(physical.keys() | set(candidates)) > limit:
+                full = True
+                break
+            requested[pair] = candidates
+            physical.update(dict.fromkeys(candidates))
+        if full:
+            break
+    if requested:
+        try:
+            answers = read(repo, list(physical))
+            for pair, candidates in requested.items():
+                if any(answers.get(candidate) is True for candidate in candidates):
+                    presence[pair] = True
+                elif all(answers.get(candidate) is False for candidate in candidates):
+                    presence[pair] = False
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass

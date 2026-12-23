@@ -239,8 +239,15 @@ def credit_env(row, inputs, work, source=None):
 
 
 def settle(root, row, inputs):
+    source = None
+    if os.environ.get('OMA_PROOFS_SHARDED') == '1':
+        try:
+            inputs, source = local_credit(root, row, inputs)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            return False
     with TemporaryDirectory(prefix='writer-credit-', dir=root) as work:
-        env = credit_env(row, inputs, work)
+        env = (credit_env(row, inputs, work, source) if os.environ.get('OMA_PROOFS_SHARDED') == '1'
+               else credit_env(row, inputs, work))
         try:
             result = subprocess.run(['bash', root / 'base/tools/credit.sh', str(row['pr'])], cwd=work,
                                     env=env, capture_output=True, timeout=60)
@@ -324,6 +331,13 @@ def prepare(root, row, inputs, deadline=None, source=None):
     ledger step reads no network and always runs; without it, it gets the time left before this cap
     (CREDIT_PREPARE_UNTIL_US, epoch microseconds, less a second). A payload handed over before a kill at the cap
     still counts: its ledger step was done."""
+    if os.environ.get('OMA_PROOFS_SHARDED') == '1':
+        try:
+            inputs, checked = local_credit(root, row, inputs)
+            if checked is not None:
+                source = checked
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            return None
     cap = PREPARE_SECONDS if source is not None else FALLBACK_SECONDS
     seconds = cap if deadline is None else min(cap, deadline - time.monotonic())
     if seconds < 1:
@@ -426,24 +440,99 @@ def unresolved(root):
 def inputs_for(rows):
     by_number = {str(row['pr']).encode('ascii'): (row['head'], row['merge']) for row in rows}
     numbers = list(by_number)
+    options = {'logical_proofs': True} if os.environ.get('OMA_PROOFS_SHARDED') == '1' else {}
     if len(numbers) <= INPUT_CHUNK:
-        return batch_inputs(numbers, exact=by_number)
+        return batch_inputs(numbers, exact=by_number, **options)
     inputs = {}
     for start in range(0, len(numbers), INPUT_CHUNK):
         part = numbers[start:start + INPUT_CHUNK]
-        inputs.update(batch_inputs(part, exact={number: by_number[number] for number in part}))
+        inputs.update(batch_inputs(part, exact={number: by_number[number] for number in part}, **options))
     return inputs
 
 
 SOURCE_PATH = re.compile(r"(proofs|statements|reductions)/[A-Za-z0-9_.'-]+\.lean")
 
 
-def merged_sources(rows, inputs):
+def local_credit(root, row, inputs):
+    """Bind a proof credit to its local immutable landing; never fall back to HTTP.
+
+    PR metadata still comes from the existing exact-head/merge read. Only the
+    Git storage boundary changes: file/status/source handed to credit.sh stay
+    logical, including replacements whose submitted flat path was an addition.
+    """
+    from writer_layout import logical_path, resolve
+    if inputs is None or len(inputs[1]) != 1:
+        raise ValueError('exact credit metadata unavailable')
+    pr, files = inputs
+    path = str(files[0].get('filename', ''))
+    if not path.startswith('proofs/'):
+        return inputs, None
+    path = logical_path(path)
+    if (not SOURCE_PATH.fullmatch(path) or pr.get('number') != row['pr']
+            or pr.get('merge_commit_sha') != row['merge'] or pr.get('merged') is not True
+            or pr.get('base', {}).get('ref') != 'main'
+            or not OID.fullmatch(row['head']) or not OID.fullmatch(row['merge'])):
+        raise ValueError('invalid proof credit identity')
+    repo = Path(os.environ.get('OMA_PUBLISHER_CREDIT_REPO') or Path(root or '.') / 'base')
+
+    def git(*args):
+        return subprocess.check_output(['git', '--no-lazy-fetch', '-C', str(repo), *args],
+                                       env={**os.environ, 'GIT_NO_LAZY_FETCH': '1'},
+                                       stderr=subprocess.DEVNULL, timeout=15)
+
+    def entry(commit):
+        physical, raw = resolve(path, lambda candidate: git('ls-tree', commit, '--', candidate))
+        if not raw:
+            return None
+        fields = raw.decode().strip().split()
+        if (len(fields) != 4 or fields[0] not in ('100644', '100755') or fields[1] != 'blob'
+                or fields[3] != physical or not OID.fullmatch(fields[2])):
+            raise ValueError('credit path is not a regular file')
+        return fields[2]
+
+    merge = row['merge']
+    parents = git('show', '-s', '--format=%P', merge).decode().split()
+    if len(parents) != 2 or parents[1] != row['head']:
+        raise ValueError('credit landing does not own the reviewed head')
+    landed, prior, submitted = entry(merge), entry(parents[0]), entry(row['head'])
+    if not landed or landed != submitted or landed == prior:
+        raise ValueError('credit landing did not introduce the reviewed bytes')
+    changed = git('diff-tree', '-r', '-z', '--no-renames', '--raw', '--no-abbrev', parents[0], merge).split(b'\0')
+    if len(changed) != 3 or changed[-1] != b'':
+        raise ValueError('credit landing changed other files')
+    meta, physical = changed[:2]
+    fields = meta.decode().split()
+    if (len(fields) != 5 or logical_path(physical.decode()) != path or fields[3] != landed
+            or fields[1] not in ('100644', '100755') or fields[4] != ('M' if prior else 'A')):
+        raise ValueError('credit landing diff does not match its logical file')
+    # Use the newest publisher evidence available locally. Missing local refs
+    # hold without a fetch; an observed duplicate always holds the credit.
+    refs = git('for-each-ref', '--format=%(refname) %(objectname)', 'refs/oma-publisher/main',
+               'refs/remotes/origin/main', 'refs/heads/main').decode().splitlines()
+    tips = dict(line.split() for line in refs)
+    for name in ('refs/oma-publisher/main', 'refs/remotes/origin/main', 'refs/heads/main'):
+        if name in tips:
+            git('merge-base', '--is-ancestor', merge, tips[name])
+            entry(tips[name])
+            break
+    else:
+        raise ValueError('current main credit evidence unavailable')
+    if not 0 <= int(git('cat-file', '-s', landed)) <= 64_000_000:
+        raise ValueError('credit source exceeds its bound')
+    data = git('cat-file', 'blob', landed)
+    if hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest() != landed:
+        raise ValueError('credit source object mismatch')
+    normalized = dict(files[0], filename=path, status='modified' if prior else 'added')
+    return (pr, [normalized]), (path, landed, data)
+
+
+def merged_sources(rows, inputs, *, root=None):
     """The merged file of each row with GraphQL inputs, read for up to INPUT_CHUNK rows in one GraphQL query (the blob
     at <merge>:<path>): {number: (path, blob id, bytes)}, kept only when the bytes hash to the blob id. Everything else
     (no answer, a binary or truncated blob, a hash that differs) is left out, and credit.sh reads GitHub for it as
     before. This replaces credit.sh's REST read of the merge commit and ledger_entry.py's raw.githubusercontent read."""
     repo = os.environ.get('REPO', '')
+    local = {}
     wanted = []
     for row in rows:
         number = str(row['pr']).encode('ascii')
@@ -451,12 +540,20 @@ def merged_sources(rows, inputs):
         if entry is None or len(entry[1]) != 1:
             continue
         path = entry[1][0].get('filename', '')
+        if os.environ.get('OMA_PROOFS_SHARDED') == '1' and path.startswith('proofs/'):
+            try:
+                _, source = local_credit(root, row, entry)
+                if source is not None:
+                    local[number] = source
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                pass  # Never query a remote source after missing/conflicting local evidence.
+            continue
         if SOURCE_PATH.fullmatch(path) and OID.fullmatch(row['merge']):
             wanted.append((number, path, row['merge']))
     if not wanted or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo):
-        return {}
+        return local
     owner, name = repo.split('/')
-    found = {}
+    found = local
     for start in range(0, len(wanted), INPUT_CHUNK):
         part = wanted[start:start + INPUT_CHUNK]
         variables = {'owner': owner, 'name': name}
@@ -580,7 +677,8 @@ class Pass:
             group = self.rows[self.read:self.read + (READ_AHEAD if self.read == 0 else INPUT_CHUNK)]
             inputs = inputs_for(group)
             self.inputs.update(inputs)
-            self.sources.update(merged_sources(group, inputs))
+            self.sources.update(merged_sources(group, inputs, root=self.root)
+                                if os.environ.get('OMA_PROOFS_SHARDED') == '1' else merged_sources(group, inputs))
             self.read += len(group)
         if self.read == 0:
             self.read = min(len(self.rows), READ_AHEAD)

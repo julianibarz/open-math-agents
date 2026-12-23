@@ -106,6 +106,12 @@ if [[ ${OMA_PUBLISHER_MIRROR:-} == 1 ]]; then
   export OMA_PUBLISHER_TURN_BYTES OMA_PUBLISHER_PREPARE_WORKERS
   export OMA_MIRROR_FINAL_CREDIT
 fi
+if [[ ${OMA_PROOFS_SHARDED:-} == 1 ]]; then
+  # Storage resolution and the publisher's logical main-index adapter must
+  # roll over with the writer; neither changes the disabled reader set.
+  MERGER_READER_FILES+=(writer_layout.py main_sync.py writer_credit.py credit_retries.py group_commits.py writer_admission.py writer_paths.py)
+  export OMA_PROOFS_SHARDED
+fi
 merger_files_sha() {  # $@ file names under base/tools: one sha1 over them (a missing file counts as a change)
   local f
   for f in "$@"; do

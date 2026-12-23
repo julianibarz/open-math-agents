@@ -41,13 +41,22 @@ class FinalizationTests(unittest.TestCase):
         return subprocess.check_output(["git", "--no-lazy-fetch", "-C", str(self.repo), *args],
                                        input=data, stderr=subprocess.DEVNULL).decode().strip()
 
-    def make_site(self, entries, previous=None, parent=None, broken=(), confirmed=True):
-        files, receipts, lanes = [], [], []
+    def make_site(self, entries, previous=None, parent=None, broken=(), confirmed=True, sharded=False, duplicates=()):
+        files, receipts, lanes, shards = [], [], [], {}
         for seq, name, claim in entries:
             blob = self.git("hash-object", "-w", "--stdin", data=f"example {seq}\n".encode())
-            files.append(f"100644 blob {blob}\t{name}.lean\n")
+            entry = f"100644 blob {blob}\t{name}.lean\n"
+            if sharded:
+                from writer_layout import storage_path
+                shard = storage_path(f"proofs/{name}.lean").split("/")[1]
+                shards.setdefault(shard, []).append(entry)
+            if not sharded or name in duplicates:
+                files.append(entry)
             receipts.append(f"Receipt: {seq} proofs/{name}.lean alice " + ("x" if seq in broken else "a") * 64)
             lanes.append(["site", f"{claim}:{seq}", blob, None])
+        for shard, shard_files in sorted(shards.items()):
+            tree = self.git("mktree", data="".join(shard_files).encode())
+            files.append(f"040000 tree {tree}\t{shard}\n")
         proofs = self.git("mktree", data="".join(files).encode())
         tree = self.git("mktree", data=f"040000 tree {proofs}\tproofs\n".encode())
         claims = list(dict.fromkeys(claim for _, _, claim in entries))
@@ -92,6 +101,92 @@ class FinalizationTests(unittest.TestCase):
         self.assertTrue(all(len(r["sha256"]) == 64 and r["entryHash"] == "a" * 64 for r in rows))
         self.assertTrue(all(r["push_confirmed_main"] == self.landing for r in rows))
         self.assertTrue(all(call[2]["main_ref"] == final.MAIN_REF for call in self.calls))
+
+    def test_sharded_receipts_keep_logical_identity(self):
+        with patch.dict(os.environ, {"OMA_PROOFS_SHARDED": "1"}):
+            self.landing, self.journal = self.make_site([(3, "foo.R2.H1", "c3")], sharded=True)
+            self.git("update-ref", final.MAIN_REF, self.landing)
+            self.assertEqual(self.run_reconcile(), {"finalized": 1, "pending": 0, "held": False})
+        row = self.calls[0][0][0]
+        self.assertEqual(row["path"], "proofs/foo.R2.H1.lean")
+        self.assertEqual(row["claim"], "c3")
+        self.assertEqual(row["entryHash"], "a" * 64)
+
+    def test_both_layouts_in_journal_hold_only_conflicting_receipt(self):
+        with patch.dict(os.environ, {"OMA_PROOFS_SHARDED": "1"}):
+            self.landing, self.journal = self.make_site([(3, "C", "c3"), (4, "D", "c4")],
+                                                       sharded=True, duplicates=("C",))
+            self.git("update-ref", final.MAIN_REF, self.landing)
+            self.assertEqual(self.run_reconcile(), {"finalized": 1, "pending": 1, "held": True})
+        self.assertEqual([call[0][0]["seq"] for call in self.calls], [4])
+
+    def tree_edit(self, parent, edits):
+        index = str(self.repo / ".git/test-layout-index")
+        with patch.dict(os.environ, {"GIT_INDEX_FILE": index}):
+            self.git("read-tree", parent)
+            for path, blob in edits.items():
+                if blob is None:
+                    self.git("update-index", "--force-remove", path)
+                else:
+                    self.git("update-index", "--add", "--cacheinfo", f"100644,{blob},{path}")
+            tree = self.git("write-tree")
+        return self.git("commit-tree", tree, "-p", parent, "-m", "layout fixture")
+
+    def test_persisted_pending_receipt_rechecks_current_main_for_conflict(self):
+        from writer_layout import storage_path
+        with patch.dict(os.environ, {"OMA_PROOFS_SHARDED": "1"}):
+            self.assertEqual(self.run_reconcile(finalize=lambda *args, **kwargs: {"ok": False})["pending"], 2)
+            blob = self.git("rev-parse", self.landing + ":proofs/A.lean")
+            self.landing = self.tree_edit(self.landing, {storage_path("proofs/A.lean"): blob})
+            self.git("update-ref", final.MAIN_REF, self.landing)
+            self.assertEqual(self.run_reconcile(), {"finalized": 1, "pending": 1, "held": True})
+            self.assertEqual([call[0][0]["path"] for call in self.calls], ["proofs/B.lean"])
+            self.landing = self.tree_edit(self.landing, {"proofs/A.lean": None})
+            self.git("update-ref", final.MAIN_REF, self.landing)
+            self.assertEqual(self.run_reconcile(), {"finalized": 1, "pending": 0, "held": False})
+
+    def test_shard_switch_off_preserves_receipt_lookup_arguments(self):
+        expected = final.git(self.repo, "ls-tree", self.landing, "--", "proofs/A.lean")
+        for value in ("", "0", "true"):
+            with patch.dict(os.environ, {"OMA_PROOFS_SHARDED": value}), patch.object(final, "git", return_value=expected) as read:
+                self.assertEqual(final.receipt_entry(self.repo, self.landing, "proofs/A.lean"), expected)
+                final.check_receipt_layout(self.repo, self.landing, {"path": "proofs/A.lean"})
+                read.assert_called_once_with(self.repo, "ls-tree", self.landing, "--", "proofs/A.lean")
+
+    def test_sharded_main_index_and_pure_move_keep_logical_keys(self):
+        from writer_layout import storage_path
+        sync = final.load_tool("main_sync")
+        blob = self.git("rev-parse", self.landing + ":proofs/A.lean")
+        moved = self.tree_edit(self.landing, {"proofs/A.lean": None, storage_path("proofs/A.lean"): blob})
+        with patch.dict(os.environ, {"OMA_PROOFS_SHARDED": "1"}):
+            self.assertEqual(sync.delta(str(self.repo), self.landing, moved), ({}, {}, []))
+            self.assertEqual(sync.files_of(str(self.repo), moved)["proofs/A.lean"], blob)
+            self.assertEqual(sync.files_of(str(self.repo), moved, ["proofs/A.lean"]), {"proofs/A.lean": blob})
+            new_blob = self.git("hash-object", "-w", "--stdin", data=b"new proof\n")
+            replaced = self.tree_edit(moved, {storage_path("proofs/A.lean"): new_blob})
+            bodies = final.index_delta(self.repo, replaced, time.time(), {"commit": moved, "pending": None})
+            entries = [entry for body in bodies for entry in body.get("added", [])]
+            self.assertEqual([entry["path"] for entry in entries], ["proofs/A.lean"])
+            self.assertEqual([entry["blob"] for entry in entries], [new_blob])
+            # Publisher invokes installed tools in isolated Python too; helper
+            # discovery must not depend on the importing test's sys.path.
+            output = self.repo / "main-index-output"
+            subprocess.check_output([sys.executable, "-B", "-I", str(ROOT / "tools/main_sync.py"),
+                                     str(self.repo), replaced, moved, str(output), "shard_test_1",
+                                     "2026-12-23T00:00:00Z"], env={**os.environ, "MAIN_SYNC_DEADLINE": "1"})
+            self.assertEqual(json.loads((output / "0001.json").read_text())["added"][0]["path"],
+                             "proofs/A.lean")
+
+    def test_main_index_holds_both_layouts_instead_of_overwriting_logical_key(self):
+        from writer_layout import LayoutConflict, storage_path
+        sync = final.load_tool("main_sync")
+        blob = self.git("rev-parse", self.landing + ":proofs/A.lean")
+        conflicted = self.tree_edit(self.landing, {storage_path("proofs/A.lean"): blob})
+        with patch.dict(os.environ, {"OMA_PROOFS_SHARDED": "1"}):
+            with self.assertRaises(LayoutConflict):
+                sync.files_of(str(self.repo), conflicted)
+            with self.assertRaises(LayoutConflict):
+                final.index_delta(self.repo, conflicted, time.time(), {"commit": self.landing, "pending": None})
 
     def test_unconfirmed_landing_never_infers_confirmation_from_ancestry(self):
         confirmed = self.landing

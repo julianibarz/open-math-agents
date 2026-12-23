@@ -186,6 +186,8 @@ def added_index(path, shallow):
 
 def files_of(ws, commit, paths=None):
     """{path: blob} of every file of the index on COMMIT (or of these paths only)."""
+    if os.environ.get("OMA_PROOFS_SHARDED") == "1":
+        return logical_files_of(ws, commit, paths)
     out = {}
     for line in git(ws, "ls-tree", "-r", "-z", commit, "--", *(paths or DIRS)).decode("utf-8", "replace").split("\0"):
         if not line: continue
@@ -195,19 +197,61 @@ def files_of(ws, commit, paths=None):
     return out
 
 
+def index_path(path):
+    """D1 keys stay logical; statements and reductions have not moved yet."""
+    if path.startswith("proofs/") and path.endswith(".lean"):
+        from writer_layout import logical_path
+        return logical_path(path)
+    return path
+
+
+def logical_files_of(ws, commit, paths=None):
+    from writer_layout import LayoutConflict, candidates
+    requested = list(dict.fromkeys(candidate for path in paths for candidate in candidates(path))) if paths else DIRS
+    out, seen = {}, {}
+    # Include trees so a directory or symlink occupying the alternate location
+    # cannot be hidden by selecting only regular files.
+    raw = git(ws, "ls-tree", "-r", "-t", "-z", commit, "--", *requested).decode("utf-8", "replace")
+    for line in raw.split("\0"):
+        if not line: continue
+        meta, physical = line.split("\t", 1)
+        mode, typ, oid = meta.split()
+        path = index_path(physical)
+        if path.startswith("proofs/") and SUB_RE.fullmatch(path):
+            if path in seen and seen[path] != physical:
+                raise LayoutConflict("conflicting proof layouts in main index")
+            seen[path] = physical
+        if member(mode, typ, path): out[path] = oid
+    return out
+
+
 def delta(ws, base, commit):
     """({path: blob} new to the index, {path: blob} changed, [path] removed) from BASE to COMMIT."""
     new, changed, removed = {}, {}, []
     raw = git(ws, "diff-tree", "-r", "-z", "--no-renames", base, commit, "--", *DIRS).decode("utf-8", "replace").split("\0")
+    sharded = os.environ.get("OMA_PROOFS_SHARDED") == "1"
+    proofs = set()
     i = 0
     while i + 1 < len(raw):
         meta, path = raw[i], raw[i + 1]; i += 2
         if not meta.startswith(":"): continue
+        if sharded and path.startswith("proofs/") and path.endswith(".lean"):
+            proofs.add(index_path(path))
+            continue
         old_mode, new_mode, _, new_oid, status = meta[1:].split()
         was = member(old_mode, "blob", path) and status[0] != "A"
         now = status[0] != "D" and member(new_mode, "blob", path)
         if now: (changed if was else new)[path] = new_oid
         elif was: removed.append(path)
+    if proofs:
+        # Compare logical snapshots, including BOTH physical candidates. A pure
+        # move sends no removal/addition pair and keeps the existing D1 key.
+        before = files_of(ws, base, sorted(proofs))
+        after = files_of(ws, commit, sorted(proofs))
+        for path in sorted(proofs):
+            if before.get(path) == after.get(path): continue
+            if path in after: (changed if path in before else new)[path] = after[path]
+            elif path in before: removed.append(path)
     return new, changed, removed
 
 
