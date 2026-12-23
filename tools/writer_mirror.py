@@ -52,11 +52,54 @@ class GitFailure(subprocess.CalledProcessError):
         return 'publisher Git command failed'
 
 
+def rate_limited(returncode, stdout=None, stderr=None, *, status=None):
+    """One opt-in classifier, before parsing or discarding any read attempt.
+
+    Successful content is not a diagnostic unless it is an API/HTML error body.
+    Keep the existing conservative cooldown for explicit HTTP 403 statuses.
+    """
+    if not enabled():
+        return False
+    def text(value):
+        return value.decode('utf-8', 'replace') if isinstance(value, bytes) else str(value or '')
+    body, diagnostic = text(stdout), text(stderr)
+    if not (returncode or status and status >= 400 or diagnostic
+            or re.search(r'"(?:errors|message)"\s*:|^\s*<(?:html\b|!doctype html\b)', body, re.IGNORECASE)):
+        return False
+    return bool(status in (403, 429) or re.search(
+        r'(?:HTTP(?:/\d(?:\.\d)?)?|returned error:)\s*(?:403|429)\b|'
+        r'(?:^|>)\s*(?:403|429)\b|rate[ _-]+limit|secondary[ _-]+(?:rate[ _-]+)?limit|'
+        r'abuse[ _-]+(?:detection|limit)|too many requests|retry[ -]after',
+        diagnostic + '\n' + body, re.IGNORECASE | re.MULTILINE))
+
+
+def check_rate(result):
+    if rate_limited(result.returncode, result.stdout, result.stderr):
+        raise GitFailure(result.returncode or 1, result.args, result.stdout, result.stderr)
+
+
+def http_rate_limited(error):
+    """Bounded HTTP diagnostics, never retained in an exception or log."""
+    if not enabled():
+        return False
+    try:
+        diagnostic = str(error.headers or '') + '\n' + str(error.reason or '')
+        if rate_limited(1, stderr=diagnostic, status=error.code):
+            return True
+        return rate_limited(1, error.read(65536), diagnostic, status=error.code)
+    except (OSError, ValueError):
+        return False
+    finally:
+        error.close()
+
+
 def git(repo, *args, data=None, timeout=180):
     # Retain diagnostics only in memory for backoff; callers log fixed messages.
     result = subprocess.run(['git', '--no-lazy-fetch', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false',
                              '-C', str(repo), *map(str, args)],
                             input=data, capture_output=True, timeout=timeout)
+    if args and args[0] in ('fetch', 'ls-remote'):
+        check_rate(result)
     if result.returncode:
         raise GitFailure(result.returncode, result.args, result.stdout, result.stderr)
     return result.stdout.decode().strip()
@@ -234,7 +277,7 @@ def download(url, target, limit, digest=None, *, seconds=900):
     except Exception as error:
         if enabled():
             code = error.code if isinstance(error, urllib.error.HTTPError) else None
-            kind = ('rate' if code in (403, 429) else 'server' if code and code >= 500 else
+            kind = ('rate' if code and http_rate_limited(error) else 'server' if code and code >= 500 else
                     'error' if code else 'network')
             if isinstance(error, urllib.error.HTTPError):
                 error.close()
@@ -341,10 +384,12 @@ def publication_refs(repo):
             return git(repo, 'ls-remote', '--refs', 'origin', *REFS, timeout=8)
         except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as failure:
             error = failure
+            if rate_limited(getattr(failure, 'returncode', 1), failure.stdout, failure.stderr):
+                raise
             diagnostic = failure.stderr or b''
             if isinstance(diagnostic, bytes):
                 diagnostic = diagnostic.decode('utf-8', 'replace')
-            if re.search(r'(?:returned error:|HTTP)\s*(?:429|403)\b|too many requests|rate limit|abuse detection',
+            if not enabled() and re.search(r'(?:returned error:|HTTP)\s*(?:429|403)\b|too many requests|rate limit|abuse detection',
                          diagnostic, re.IGNORECASE):
                 raise
             if attempt < 2:
@@ -360,10 +405,9 @@ def publication_refs(repo):
             result = subprocess.run(['gh', 'api', '--method', 'GET', *headers,
                                      f'repos/{match[1]}/git/ref/{ref.removeprefix("refs/")}'],
                                     capture_output=True, timeout=8)
+            if rate_limited(result.returncode, result.stdout, result.stderr):
+                raise DownloadFailure('rate')
             if result.returncode:
-                if enabled() and re.search(rb'HTTP\s*(?:403|429)\b|rate limit|abuse detection|too many requests',
-                                           result.stderr, re.IGNORECASE):
-                    raise DownloadFailure('rate')
                 # Only an explicit 404 may stand for an absent optional ref.
                 if ref != REFS[0] and b'HTTP 404' in result.stderr:
                     continue
@@ -377,7 +421,10 @@ def publication_refs(repo):
         return '\n'.join(lines)
     except DownloadFailure:
         raise  # Do not replace REST throttling with the earlier non-rate Git failure.
-    except (OSError, ValueError, TypeError, AttributeError, Hold, subprocess.SubprocessError):
+    except (OSError, ValueError, TypeError, AttributeError, Hold, subprocess.SubprocessError) as failure:
+        if rate_limited(getattr(failure, 'returncode', 1), getattr(failure, 'stdout', None),
+                        getattr(failure, 'stderr', None)):
+            raise DownloadFailure('rate') from None
         raise error from None  # Keep the original classification, never provider diagnostics.
 
 

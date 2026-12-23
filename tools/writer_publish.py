@@ -73,6 +73,8 @@ def git(repo, *args, data=None, timeout=25):
     stderr = result.stderr.decode(encoding, 'replace')
     if stderr and not writer_mirror.enabled():
         sys.stderr.write(stderr)
+    if args and args[0] in ('fetch', 'ls-remote'):
+        writer_mirror.check_rate(result)
     if result.returncode:
         raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout.decode(encoding, 'replace'),
                                             stderr)
@@ -922,14 +924,16 @@ def fetch_error(error, refs=()):
     'rate' (HTTP 429, a secondary rate limit or abuse detection, whatever its status), 'server' (HTTP 5xx), 'network'
     (a reset, DNS, TLS, HTTP/2, an early EOF: the transport) and 'error' (any other error that names no ref, such as a
     plain 403: a chunk that fails so is split to find the refs that do come, fetch_chunk)."""
+    if writer_mirror.rate_limited(getattr(error, 'returncode', 1), getattr(error, 'stdout', None),
+                                  getattr(error, 'stderr', None)):
+        return 'rate'
     if isinstance(error, subprocess.TimeoutExpired):
         return 'timeout'
     if refused_refs(error, refs):
         return 'refused'
     text = _stderr(error)
     codes = FETCH_STATUS.findall(text)
-    if ('429' in codes or FETCH_RATE.search(text)
-            or writer_mirror.enabled() and re.search(r'(?:returned error:|HTTP)\s*403\b', text)):
+    if not writer_mirror.enabled() and ('429' in codes or FETCH_RATE.search(text)):
         return 'rate'
     if codes:
         return 'server'
@@ -938,6 +942,9 @@ def fetch_error(error, refs=()):
 
 def refused_refs(error, refs):
     """The refs among `refs` that Git names as gone (a vanished pull ref) or not served (not our ref)."""
+    if writer_mirror.rate_limited(getattr(error, 'returncode', 1), getattr(error, 'stdout', None),
+                                  getattr(error, 'stderr', None)):
+        return set()
     text = _stderr(error)
     return (set(FETCH_GONE.findall(text)) | set(FETCH_REFUSED.findall(text))) & set(refs)
 
@@ -2383,8 +2390,7 @@ def site_blob_read(url, token, deadline):
                     return None
             return None
     except urllib.error.HTTPError as error:
-        if writer_mirror.enabled() and error.code in (403, 429):
-            error.close()
+        if writer_mirror.http_rate_limited(error):
             raise writer_mirror.DownloadFailure('rate') from None
         return None
     except (OSError, ValueError, http.client.HTTPException):
@@ -3061,7 +3067,9 @@ class SolePublisher:
             getattr(error, 'cmd', '') or '').split()
         pushed = getattr(error, 'fence_push', False)
         download = isinstance(error, writer_mirror.DownloadFailure)
-        if getattr(error, 'fetch_noted', False) or not (download or {'ls-remote', 'fetch'} & set(command) or pushed):
+        rate = writer_mirror.rate_limited(getattr(error, 'returncode', 1), getattr(error, 'stdout', None),
+                                          getattr(error, 'stderr', None))
+        if getattr(error, 'fetch_noted', False) or not (download or rate or {'ls-remote', 'fetch'} & set(command) or pushed):
             return
         kind = error.kind if download else fetch_error(error)
         # (a push that timed out says nothing of the fetch chunk's size: backed off as a transport failure, the chunk
@@ -4349,10 +4357,13 @@ class SolePublisher:
             try:
                 response = (self.read(chunk) if self.read is not None else
                             publication_guard.github_state(self.github_repo, chunk, allow_missing=True))
-                if any(FETCH_RATE.search(str(error.get('message', ''))) or
-                       error.get('type') == 'RATE_LIMITED' for error in response.get('errors', [])):
+                if (writer_mirror.rate_limited(0, json.dumps(response)) if self.mirror is not None else
+                        any(FETCH_RATE.search(str(error.get('message', ''))) or
+                            error.get('type') == 'RATE_LIMITED' for error in response.get('errors', []))):
                     self.note_fetch(['rate'], 1)
                     self.save_fetch_waits()
+                    if self.mirror is not None:
+                        return None
                 return response
             except subprocess.SubprocessError as error:
                 self.note_fetch([fetch_error(error)], 1)

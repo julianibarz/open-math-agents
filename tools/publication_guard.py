@@ -33,13 +33,8 @@ def github_state(repo, batch, *, allow_missing=False):
         command += f' -H "User-Agent: {writer_mirror.USER_AGENT}"'
     result = subprocess.run(['bash', '-c', command], input=json.dumps(body),
                             capture_output=True, text=True, timeout=8)
-    if mirror and result.returncode and re.search(
-            r'(?:HTTP|returned error:)\s*(?:429|403)\b|(?:^|>)\s*429\b|'
-            r'rate[ -]limit|secondary[ -]limit|too many requests|abuse detection',
-            (result.stderr or '') + '\n' + (result.stdout or ''), re.IGNORECASE):
-        # Preserve rate classification even for empty/HTML output or stderr-only status.
-        # live_prs persists this safe diagnostic before planning_subset catches the error.
-        raise subprocess.CalledProcessError(result.returncode, result.args, stderr='GitHub rate limit')
+    if mirror:
+        writer_mirror.check_rate(result)
     if result.returncode and not allow_missing:
         result.check_returncode()
     try:

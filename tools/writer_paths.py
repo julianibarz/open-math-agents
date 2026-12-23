@@ -43,7 +43,10 @@ def github_files(repo, pairs):
     if writer_mirror.enabled():
         command += f' -H "User-Agent: {writer_mirror.USER_AGENT}"'
     reply = subprocess.run(['bash', '-c', command], input=payload, text=True,
-                           capture_output=True, timeout=8, check=True)
+                           capture_output=True, timeout=8, check=not writer_mirror.enabled())
+    if writer_mirror.enabled():
+        writer_mirror.check_rate(reply)
+        reply.check_returncode()
     return parse_files(repo, pairs, head_keys, json.loads(reply.stdout))
 
 
@@ -92,5 +95,8 @@ def refresh(repo, turns, rows, presence, read=github_files):
     if requested:
         try:
             presence.update(read(repo, list(requested)))
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            if writer_mirror.rate_limited(getattr(error, 'returncode', 1), getattr(error, 'stdout', None),
+                                          getattr(error, 'stderr', None)):
+                raise
             pass  # Unknown paths retain their place in the filing order.
