@@ -179,7 +179,7 @@ def add_confirmation(db, row):
 
 
 def queue_journal(db, repo, journal, deadline):
-    """Durably checkpoint discovered intervals before draining independent rows."""
+    """Queue oldest journal first, retaining a durable cursor within each interval."""
     previous = db.execute("SELECT value FROM meta WHERE key='journal'").fetchone()
     previous = previous[0] if previous else None
     if journal != previous:
@@ -191,31 +191,35 @@ def queue_journal(db, repo, journal, deadline):
             db.execute("INSERT INTO scans(next,stop) VALUES(?,?)", (journal, previous))
             db.execute("INSERT OR REPLACE INTO meta VALUES('journal',?)", (journal,))
     scanned = 0
-    # New intervals first: one old malformed entry cannot starve new landings.
-    for scan_id, current, stop in db.execute("SELECT id,next,stop FROM scans ORDER BY id DESC").fetchall():
-        while current and current != stop and scanned < MAX_JOURNALS and time.monotonic() < deadline:
+    for scan_id, tip, stop in db.execute("SELECT id,next,stop FROM scans ORDER BY id").fetchall():
+        if scanned >= MAX_JOURNALS or time.monotonic() >= deadline:
+            break
+        interval = git(repo, "rev-list", "--first-parent", "--reverse", f"--max-count={MAX_PENDING + 1}",
+                       tip, *(["^" + stop] if stop else [])).decode().splitlines()
+        if len(interval) > MAX_PENDING:
+            raise Hold("publisher journal interval exceeds its bound")
+        for current in interval:
+            if scanned >= MAX_JOURNALS or time.monotonic() >= deadline:
+                return scanned
             try:
                 parents = git(repo, "show", "-s", "--format=%P", current).decode().split()
-                if len(parents) > 1 or not all(OID.fullmatch(parent) for parent in parents):
+                if parents != ([stop] if stop else []):
                     raise Hold("invalid publisher journal parent")
                 rows = site_receipts(repo, current, db=db)
                 count = db.execute("SELECT count(*) FROM pending").fetchone()[0]
                 if count + len(rows) > MAX_PENDING:
                     raise Hold("finalization pending queue is full")
-                following = parents[0] if parents else None
-                if following is None and stop is not None:
-                    raise Hold("publisher journal interval is incomplete")
                 with db:
                     db.executemany("INSERT OR IGNORE INTO pending(key,payload) VALUES(?,?)",
                                    [(key, json.dumps(row, separators=(",", ":"))) for key, row in rows])
-                    if following == stop:
+                    if current == tip:
                         db.execute("DELETE FROM scans WHERE id=?", (scan_id,))
                     else:
-                        db.execute("UPDATE scans SET next=? WHERE id=?", (following, scan_id))
-                current = following
+                        db.execute("UPDATE scans SET stop=? WHERE id=?", (current, scan_id))
+                stop = current
                 scanned += 1
             except Exception:
-                break  # This interval stays durable; other intervals still run.
+                return scanned  # Never queue a later interval ahead of unread history.
     return scanned
 
 
@@ -310,7 +314,7 @@ def index_delta(repo, main, observed_at, state):
     return bodies
 
 
-def reconcile(repo, main, journal, *, observed_at, state_dir=None, send=None, finalize=None, sync=None):
+def reconcile(repo, main, journal, *, observed_at, state_dir=None, checkpoint=None, send=None, finalize=None, sync=None):
     """Called after each confirmed push and at restart/observations, outside locks.
 
     Returns counts only. Never raise raw provider errors. The durable Git journal
@@ -328,10 +332,20 @@ def reconcile(repo, main, journal, *, observed_at, state_dir=None, send=None, fi
                 or git(repo, "rev-parse", "--is-shallow-repository").strip() != b"false"):
             raise Hold("complete confirmed publisher history unavailable")
         directory = Path(state_dir) if state_dir is not None else Path(repo) / ".git"
+        checkpoint = Path(checkpoint) if checkpoint is not None else directory / 'publisher-finalized.cursor'
         db = database(directory / "publisher-finalization.sqlite3")
+        if not db.execute("SELECT value FROM meta WHERE key='journal'").fetchone() and checkpoint.exists():
+            previous = checkpoint.read_text().strip()
+            if not OID.fullmatch(previous):
+                raise Hold("invalid finalization checkpoint")
+            git(repo, "merge-base", "--is-ancestor", previous, journal)
+            with db:
+                db.execute("INSERT INTO meta VALUES('journal',?)", (previous,))
         deadline = time.monotonic() + 45
         queue_journal(db, repo, journal, deadline)
-        pending = db.execute("SELECT key,payload FROM pending ORDER BY tried,key LIMIT ?", (MAX_RECEIPTS,)).fetchall()
+        # Insertion order is journal order, then numeric lane position; retries
+        # retain that position instead of sorting by attempt time or SHA.
+        pending = db.execute("SELECT key,payload FROM pending ORDER BY rowid LIMIT ?", (MAX_RECEIPTS,)).fetchall()
         if pending:
             if finalize is None or send is None:
                 interface = load_tool("accept_mirror")
@@ -385,6 +399,15 @@ def reconcile(repo, main, journal, *, observed_at, state_dir=None, send=None, fi
                     pass  # Per-receipt isolation; retry on the next observation.
         outcome["pending"] = db.execute("SELECT count(*) FROM pending").fetchone()[0]
         outcome["held"] = bool(outcome["pending"] or db.execute("SELECT count(*) FROM scans").fetchone()[0])
+        if not outcome['held']:
+            # Advance only over a fully finalized prefix. A crash before this
+            # atomic write replays identical receipts; FINAL is idempotent.
+            temporary = checkpoint.with_suffix('.new')
+            with temporary.open('w') as stream:
+                stream.write(journal + '\n')
+                stream.flush()
+                os.fsync(stream.fileno())
+            temporary.replace(checkpoint)
     except Exception:
         outcome["held"] = True
         if db is not None:

@@ -316,13 +316,19 @@ def advertised_heads(repo, numbers):
 
 
 def publication_refs(repo):
-    """Short Git retries, then authenticated REST reads; never trust cached tips."""
+    """Retry non-rate Git failures, then REST; throttling returns to the persisted backoff."""
     error = None
     for attempt in range(3):
         try:
             return git(repo, 'ls-remote', '--refs', 'origin', *REFS, timeout=8)
         except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as failure:
             error = failure
+            diagnostic = failure.stderr or b''
+            if isinstance(diagnostic, bytes):
+                diagnostic = diagnostic.decode('utf-8', 'replace')
+            if re.search(r'(?:returned error:|HTTP)\s*(?:429|403)\b|too many requests|rate limit|abuse detection',
+                         diagnostic, re.IGNORECASE):
+                raise
             if attempt < 2:
                 time.sleep(random.uniform(.5, 1.5) * (attempt + 1))
     try:

@@ -2488,7 +2488,8 @@ def lane_already_proved(repo, main, row, chain, trees=None):
     return None
 
 
-def lane_inputs_problem(repo, main, row, chain, flagged, id_cache=None, cache=None, units=None, trees=None):
+def lane_inputs_problem(repo, main, row, chain, flagged, id_cache=None, cache=None, units=None, trees=None,
+                        proved=None):
     """None when the lane's check of this row still holds on the proposed tree; else the reason it goes back, with the
     file it is about ("<reason> <path>", so the lane can plan again without that one file: round 3).
     chain: {path: blob} of the files landing before or with this row in this push (the PR chain, earlier [batch]
@@ -2497,7 +2498,8 @@ def lane_inputs_problem(repo, main, row, chain, flagged, id_cache=None, cache=No
     path of `chain`. A prerequisite another row supplies counts only when that row is of this row's unit (the same
     claim: the lane checked this file against that very file), or when it supplies the version the check read (as at
     checked_base); any other supplier (a PR row, another batch or claim) is a version the lane never checked against
-    (round 4: 9702379 took any supplier)."""
+    (round 4: 9702379 took any supplier). proved: only previously accepted rows for the already-proved check;
+    prerequisites still use the full proposed chain, including later rows of the same site claim."""
     own = {item['path'] for item in row['files']}
     unit = unit_files(row)
     base = row['checked_base']
@@ -2536,7 +2538,7 @@ def lane_inputs_problem(repo, main, row, chain, flagged, id_cache=None, cache=No
                 break  # No file then or now: a statement of the imported catalogue, which the lint checked.
             path = pre
     if writer_mirror.enabled():
-        reason = lane_already_proved(repo, main, row, chain, trees)
+        reason = lane_already_proved(repo, main, row, chain if proved is None else proved, trees)
         if reason:
             return reason
     if base == main or not git(repo, 'diff', '--name-only', base, main, '--', *LINT_INPUTS):
@@ -3287,6 +3289,16 @@ class SolePublisher:
             except (writer_mirror.Hold, OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                 self.log('recovery live refs unavailable; attempt retained')
                 raise
+            if tips[JOURNAL] and tips[JOURNAL] != plan['journal_before']:
+                needed = {oid for ref, expected in ((MAIN, plan['main_after']), (JOURNAL, plan['journal_after']))
+                          if tips[ref] != expected for oid in (tips[ref], expected)}
+                missing = needed - local_commits(repo, needed) if needed else set()
+                if missing:
+                    # One bounded repair before reconciliation, including the
+                    # observed OIDs if main advances during the fetch. Failure
+                    # uses recover()'s persisted backoff; never a REST fallback.
+                    fetch_refs(repo, [MAIN, *sorted(missing)], timeout=35)
+            # Reset only after the repair too, so repeated fetch 429s double.
             self.remote_succeeded()
         else:
             tips = remote_tips(repo, require_owner=False)
@@ -3347,7 +3359,8 @@ class SolePublisher:
         previous = os.environ.get('OMA_MAIN_WRITER')
         os.environ['OMA_MAIN_WRITER'] = 'sole-publisher'
         try:
-            result = writer_finalize.reconcile(self.repo, tips[MAIN], tips[JOURNAL], observed_at=observed_at)
+            result = writer_finalize.reconcile(self.repo, tips[MAIN], tips[JOURNAL], observed_at=observed_at,
+                                               checkpoint=self.root / 'publisher-finalized.cursor')
             if result.get('held'):
                 self.log('receipt finalization pending; journal retained for independent retries')
         finally:
@@ -3558,7 +3571,7 @@ class SolePublisher:
         """A backoff longer than the ceiling now (backoff_ceiling: one that began before the merger ran, or one another
         process kept in FETCH_WAITS) ends at the ceiling counted from its start, not from now (a pass every few seconds
         must not push it back). An HTTP 429's backoff (fetch_backoff_kind 'rate') is never shortened."""
-        if getattr(self, 'fetch_backoff_kind', None) == 'rate' and not writer_mirror.enabled():
+        if getattr(self, 'fetch_backoff_kind', None) == 'rate':
             return
         ceiling = 30 if writer_mirror.enabled() else backoff_ceiling(self.root)
         if self.fetch_backoff > ceiling:
@@ -3582,9 +3595,12 @@ class SolePublisher:
                 self.fetch_backoff, self.fetch_backoff_kind = ended[1:]
             rate = 'rate' in failures or (self.fetch_backoff and getattr(self, 'fetch_backoff_kind', None) == 'rate')
             longer = max(FETCH_BACKOFF_MIN, 0 if writer_mirror.enabled() else self.gap, 2 * self.fetch_backoff)
+            if rate and writer_mirror.enabled():
+                # Start at five minutes, then ten: at most seven reads in the
+                # first throttled hour, even with zero jitter (six thereafter).
+                longer = max(FETCH_BACKOFF_MAX // 2, longer)
             ceiling = 30 if writer_mirror.enabled() else backoff_ceiling(self.root)
-            self.fetch_backoff = min(ceiling if writer_mirror.enabled() else
-                                     FETCH_BACKOFF_MAX if rate else ceiling, longer)
+            self.fetch_backoff = min(FETCH_BACKOFF_MAX if rate else ceiling, longer)
             self.fetch_backoff_kind = 'rate' if rate else None
             jitter = random.uniform(0, FETCH_BACKOFF_JITTER * self.fetch_backoff) if rate else 0.0
             self.fetch_not_before = time.time() + self.fetch_backoff + jitter
@@ -4462,7 +4478,9 @@ class SolePublisher:
         self.lane_checks = {key: value for key, value in self.lane_checks.items() if key[0] == main}
         self.prefetch_trees(main, [row for row in batch + site if not out(row)])
 
-        def problem(row, chain, units):
+        def problem(row, chain, units, proved=None):
+            if writer_mirror.enabled():
+                return self.lane_check(main, row, chain, flagged, units, proved=proved)
             return self.lane_check(main, row, chain, flagged, units)
 
         chain = {row['path']: row['blob'] for row in rows}
@@ -4487,11 +4505,14 @@ class SolePublisher:
                 together.update((item['path'], item['blob']) for item in row['files'])
                 together_units.update((item['path'], lane_unit(row)) for item in row['files'])
             failing = []
+            proved = dict(chain)
             for row in kept_site:
-                reason = problem(row, together, together_units)
+                reason = problem(row, together, together_units, proved)
                 if reason:
                     problems.setdefault(reason, []).append(row)
                     failing.append(row)
+                else:
+                    proved.update((item['path'], item['blob']) for item in row['files'])
             if not failing:
                 break
             failed = {id(row) for row in failing}
@@ -4799,7 +4820,7 @@ class SolePublisher:
             units[id(row)] = sorted(closure.values(), key=lambda member: position[id(member)])
         return units
 
-    def lane_check(self, main, row, chain, flagged, units=None):
+    def lane_check(self, main, row, chain, flagged, units=None, proved=None):
         """None when the row can land on main with `chain` ({path: blob} landing before or with it, landed by the
         units {path: lane_unit}); else its reason."""
         trees = getattr(self, 'trees', None)
@@ -4814,7 +4835,7 @@ class SolePublisher:
                 if reason:
                     return f"{reason} {item['path']}"
             return lane_inputs_problem(self.repo, main, row, chain, flagged, getattr(self.pool, 'id_cache', None),
-                                       self.lane_checks, units, trees)
+                                       self.lane_checks, units, trees, proved=proved)
         except (ValueError, OSError, subprocess.CalledProcessError):
             return 'check-error'
 
@@ -4890,6 +4911,7 @@ class SolePublisher:
             chains.update((row['id'], (together, together_units)) for row in members if row['lane'] == 'site')
             flagged = flagged_ids(self.repo, main)
         problems = {}
+        proved = {row['path']: row['blob'] for row in merged if row.get('lane', 'pr') == 'pr'}
         trees = getattr(self, 'trees', None)
         if trees is not None:
             try:
@@ -4900,7 +4922,10 @@ class SolePublisher:
             reason = None
             if recheck:
                 chain, units = chains[row['id']]
-                reason = self.lane_check(main, row, chain, flagged, units)
+                if writer_mirror.enabled():
+                    reason = self.lane_check(main, row, chain, flagged, units, proved=proved)
+                else:
+                    reason = self.lane_check(main, row, chain, flagged, units)
             if not reason:
                 try:
                     reason = landed_tree_problem(self.repo, main, row, merges[row['id']], pending,
@@ -4909,6 +4934,8 @@ class SolePublisher:
                     reason = 'check-error'
             if reason:
                 problems.setdefault(reason, []).append(row)
+            else:
+                proved.update((item['path'], item['blob']) for item in row['files'])
         return problems
 
     def final_check(self, main, merged, held, dropped):

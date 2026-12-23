@@ -1,27 +1,28 @@
-Fixed both requested P1s and the trivial retirement-to-drain P2 locally on `claude/tenx-publisher-on-fixes`; HEAD remains `6a59918`.
+Implemented round 5 part 2 locally on `claude/tenx-publisher-on-fixes`; HEAD remains `c90ff803588`.
 
-Expired control-off recovery keeps the ordinary-writer barrier down, fences only `merger-writer-owner`, re-reads live refs and reconciles any landing, then retires through the existing `release_fenced(owner, observed[JOURNAL])` function and its database attempt-age hold. Ordinary `main` advancement no longer prevents draining. Failed live reads or fences retain the attempt and log the deferral. The expired deadline stays until drain completes, preventing barrier renewal across an intervening exit, restart or store failure.
+- Recovery repairs missing live history with one 35-second-bounded main fetch before reconciliation. Fetch failures use the persisted backoff; a 429 stops immediately without REST fallback. Successful ref advertisement alone no longer resets a failed recovery fetch's backoff. Regression covers control deletion, a stale bundle, two throttled attempts across restart (300/600 seconds), and successful reconciliation/draining.
+- Site twin checks use main plus previously accepted rows in filing order, both during selection and build rechecks. The first proof survives; later twins return with the normal `already-proved` reason. Prerequisite checks retain the full proposed site group. One regression covers both paths.
+- Finalization scans oldest journal first and retries receipts in journal/lane order. An atomic `publisher-finalized.cursor` advances only after the scanned interval is fully finalized and is saved/restored with merger state. Replacement runners replay only newer entries, idempotently; a lost FINAL reply leaves the checkpoint unchanged. One regression covers multiple journals, numeric lane ordering, replacement runners, and duplicate acknowledgments; shell checks cover checkpoint transport with the switch unset/0/1.
+- Preserved part 1: immediate 429 stop, persisted 300-to-600-second backoff with 0–20% jitter, the 330-second handoff deadline and switch-off cleanup/expiry, and lane object endpoint/bucket/prefix exports.
 
-Files changed: `tools/writer_publish.py`, `tests/test_writer_mirror.py`, `tests/test_writer_mirror_r2.py`, and `NOTES.md`.
+Part-2 files: `tools/writer_publish.py`, `tools/writer_finalize.py`, `tools/merger_loop.sh`, `tests/test_writer_mirror_r2.py`, `tests/test_writer_finalize.py`, `tests/test_writer_publish_on.py`, `tests/test_merger_loop.sh`, and `NOTES.md`. Other retained part-1 files: `tools/writer_mirror.py`, `tools/merger_spacing.sh`, and `tests/test_merger_spacing.sh`.
 
-Switches/defaults: changes require `OMA_PUBLISHER_MIRROR=1`, still OFF by default. No new switches; `OMA_MIRROR_FINAL_CREDIT` remains OFF by default. Six differential probes against `59ae453`, each with the mirror switch unset and `0`, matched byte-for-byte: remote calls/results, receipt bytes, lane policy, control-off stepping, settlement and recovery (five recovery outcomes).
-
-Regressions passed: unchanged refs and ordinary-main advancement both retire then drain staged and unrelated rows; an in-flight atomic push that beats the fence is retained then confirmed with credit, never retried; a late atomic push after fencing is rejected by the owner lease with all refs unchanged. The race tests use a real local bare Git remote and a paused receive-pack; database effects are mocked. Failure/acknowledgement and retirement-to-drain restart cases also passed.
+Switches/defaults: no new switches. `OMA_PUBLISHER_MIRROR` remains OFF by default; part-2 behavior requires `1`. `OMA_MIRROR_FINAL_CREDIT` remains OFF; finalization additionally requires its existing opt-in and sole-publisher context. Part-1 switch-off behavior is unchanged.
 
 | Offline suite | Passed | Skipped | Failed |
 | --- | ---: | ---: | ---: |
 | `test_writer_mirror.py` | 23 | 0 | 0 |
-| `test_writer_mirror_r2.py` | 74 | 0 | 0 |
+| `test_writer_mirror_r2.py` | 77 | 0 | 0 |
 | `test_writer_handoff.py` | 39 | 0 | 0 |
-| `test_writer_finalize.py` | 31 | 0 | 0 |
-| `test_writer_publish_on.py` | 7 | 0 | 0 |
+| `test_writer_finalize.py` | 32 | 0 | 0 |
+| `test_writer_publish_on.py` | 8 | 0 | 0 |
 | `run_publisher_offline.py` | 169 | 74 | 0 |
-| **Total** | **343** | **74** | **0** |
+| **Total** | **348** | **74** | **0** |
 
 Python suites ran with `TMPDIR="$PWD" GIT_ALLOW_PROTOCOL=file GIT_NO_LAZY_FETCH=1 OMA_TEST_HANDOFF_DB=0 python3 -B -I tests/<suite>.py`.
 
-Also passed: `bash tests/test_merger_spacing.sh`, `bash tests/test_pending_publish.sh`, `bash -n tools/merger_spacing.sh`, syntax compilation of all three changed Python files, and `git diff --check`.
+Shell suites: **4 passed, 0 failed** — `test_merger_loop.sh` (4 startup/export cases plus 3 checkpoint cases), `test_merger_spacing.sh` (existing spacing checks plus 4 handoff cases), `test_merger_warm_restore.sh`, and `test_pending_publish.sh`. Also passed: `bash -n` for both changed shell tools/tests, in-memory syntax compilation of all six changed Python files, and `git diff --check`.
 
-Open questions/limits: no outstanding questions for the requested fixes. All requested offline suites ran; 74 PostgreSQL-dependent cases were skipped and five HTTPS-server cases excluded. Live PostgreSQL/GitHub/R2 integration was not exercised. The unrelated fetch-missing P2 remains untouched.
+Open questions: none. Offline limits: 74 PostgreSQL-dependent cases skipped; five HTTPS-server cases excluded. Live PostgreSQL/GitHub/R2 integration was not exercised. All requested offline suites ran.
 
-No network access, installations, worktree commit or push. Tests used disposable local Git fixtures. An eventual `[infra]` PR requires maintainer/manual merge.
+No network access, installations, commit, push, or PR creation for this worktree. Tests used disposable local fixtures; the generated `xcrun_db` cache was removed. An eventual `[infra]` PR requires maintainer/manual merge.

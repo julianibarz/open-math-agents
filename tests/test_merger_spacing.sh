@@ -156,3 +156,35 @@ if push_refused_clean ' ! [remote rejected] abc -> main (cannot lock ref)'; then
 if push_refused_clean 'error: RPC failed; HTTP 502'; then exit 1; fi
 echo 'ordinary clean-start and conservative transport spacing passed'
 
+# A startup barrier expires without a publisher process, even if the mirror
+# environment switch went off first. No deadline means no new cleanup behavior.
+unset EPOCHSECONDS
+mkdir -p "$fixture/base/tools"
+touch "$fixture/base/tools/merge_by_git"
+fixture_now=1800000000
+for switch in unset 0 1; do
+  if [[ $switch == unset ]]; then unset OMA_PUBLISHER_MIRROR; else export OMA_PUBLISHER_MIRROR=$switch; fi
+  rm -f "$fixture/publisher-handoff-until"
+  touch "$fixture/writer-block-main"
+  if merger_publisher_use; then exit 1; fi
+  [[ -e $fixture/writer-block-main ]]
+  printf '%s\n' "$((fixture_now + 1))" > "$fixture/publisher-handoff-until"
+  if merger_publisher_use; then exit 1; fi
+  [[ -e $fixture/writer-block-main ]]
+  printf '%s\n' "$fixture_now" > "$fixture/publisher-handoff-until"
+  touch "$fixture/writer-next-push" "$fixture/writer-has-claims" "$fixture/writer-publisher-ready"
+  printf 'retained\n' > "$fixture/writer-receipt.cursor"
+  if merger_publisher_use; then exit 1; fi
+  [[ ! -e $fixture/writer-block-main && ! -e $fixture/writer-next-push &&
+     ! -e $fixture/writer-has-claims && ! -e $fixture/writer-publisher-ready ]]
+  [[ $(cat "$fixture/writer-receipt.cursor") == retained ]]
+  [[ $(cat "$fixture/publisher-handoff-until") == "$fixture_now" ]]
+  printf '0\n' > "$OMA_WRITER_CLOCK"
+  writer_transport true
+done
+# A live publisher control retains ownership despite an older handoff deadline.
+printf 'use %s 60\n' "$((fixture_now + 60))" > "$fixture/base/.github/merger-publisher"
+touch "$fixture/writer-block-main"
+merger_publisher_use
+[[ -e $fixture/writer-block-main ]]
+echo 'publisher handoff expiry: 4 cases passed'

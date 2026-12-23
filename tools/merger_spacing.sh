@@ -14,7 +14,8 @@ merger_publisher_use() {
   # A dead mirror publisher cannot keep ordinary main fenced forever. Its
   # deadline is written before transport and exceeds the maximum push kill.
   # Do not renew it on recovery; keep the staged receipt/credit journal intact.
-  if [[ ${OMA_PUBLISHER_MIRROR:-} == 1 && -n ${GITHUB_WORKSPACE:-} ]]; then
+  # The deadline remains authoritative if the environment switch went off first.
+  if [[ -n ${GITHUB_WORKSPACE:-} ]]; then
     local until extra now=${EPOCHSECONDS:-$(date +%s)}
     if read -r until extra 2>/dev/null < "$GITHUB_WORKSPACE/publisher-handoff-until" &&
        [[ $until =~ ^[1-9][0-9]{9}$ && -z $extra ]] && (( now >= until )); then

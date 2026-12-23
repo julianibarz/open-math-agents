@@ -317,14 +317,14 @@ class MirrorR2Test(unittest.TestCase):
         with patch.object(writer.random, 'uniform', return_value=0):
             for _ in range(6):
                 publisher.remote_failed(failure)
-        self.assertEqual(publisher.fetch_backoff, 30)
-        self.assertEqual(publisher.fetch_not_before, NOW + 30)
+        self.assertEqual(publisher.fetch_backoff, 600)
+        self.assertEqual(publisher.fetch_not_before, NOW + 600)
         self.clock.return_value = NOW + 10
         restarted = self.publisher()
         restarted.clamp_backoff()
         self.assertEqual(restarted.fetch_backoff_kind, 'rate')
-        self.assertEqual(restarted.fetch_backoff, 30)
-        self.assertEqual(restarted.fetch_not_before, NOW + 30)
+        self.assertEqual(restarted.fetch_backoff, 600)
+        self.assertEqual(restarted.fetch_not_before, NOW + 600)
         with patch.object(mirror, 'git', side_effect=AssertionError('backoff sent remote read')):
             self.assertIsNone(restarted.guard(MAIN, [writer.Revision(7, HEAD)], set()))
 
@@ -767,13 +767,74 @@ python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
                         patch.object(writer, 'restore_completed'), patch.object(writer.time, 'sleep', side_effect=sleep):
                     publisher._run()
                 (self.root / 'writer-stop').unlink(missing_ok=True)
-                self.assertEqual(len(sleeps), 1)
+                self.assertEqual(len(sleeps), 1 if failure == 'sqlite' else 0)
                 self.assertIsNone(staged[0])
                 self.assertIsNone(publisher.inflight)
                 self.assertTrue(publisher.drained)
                 returned.assert_called_once_with(self.root, [], 'publisher-off')
                 self.assertFalse((self.root / 'writer-block-main').exists())
-                self.assertTrue(all(command[0] == 'ls-remote' for command in commands))
+                self.assertEqual(sum(command[0] == 'fetch' for command in commands),
+                                 1 if failure == 'missing-history' else 0)
+
+    def test_control_deleted_recovery_fetches_live_history_once_per_backoff_then_drains(self):
+        instance, remote, local, commands, remote_git = self.sync_fixture()
+        remote[writer.MAIN], remote[writer.JOURNAL] = OTHER, 'f' * 40
+        staged, fetches = [self.plan()], []
+
+        def transport(repo, *args, **kwargs):
+            if args[0] == 'fetch':
+                fetches.append(self.clock.return_value)
+                self.assertIn(writer.MAIN, args)
+                self.assertEqual(kwargs['timeout'], 35)
+                self.assertFalse(any(arg.startswith('--depth') for arg in args))
+                if len(fetches) <= 2:
+                    raise mirror.GitFailure(128, ['git', *args], stderr=b'HTTP 429')
+            return remote_git(repo, *args, **kwargs)
+
+        def confirm(*args):
+            staged[0] = None
+            return 't'
+
+        with patch.dict(os.environ, {'OMA_MIRROR_FINAL_CREDIT': '0'}), \
+                patch.object(writer, 'publisher_control', return_value=None), \
+                patch.object(writer, 'current_plan', side_effect=lambda: staged[0]), \
+                patch.object(instance, 'refresh', side_effect=mirror.Hold('bundle lags')), \
+                patch.object(mirror, 'git', side_effect=transport), \
+                patch.object(mirror, 'present', side_effect=lambda repo, ids: set(ids) <= local), \
+                patch.object(writer, 'local_commits', side_effect=lambda repo, ids: ids & local), \
+                patch.object(writer, 'git', side_effect=lambda repo, *args, **kw:
+                             remote[writer.JOURNAL] + '\n' + JOURNAL if args[-1] == remote[writer.JOURNAL]
+                             else OTHER + '\n' + MAIN), \
+                patch.object(mirror.subprocess, 'run', side_effect=AssertionError('REST called')), \
+                patch.object(writer.random, 'uniform', return_value=0), \
+                patch.object(writer, 'store_members', side_effect=confirm), \
+                patch.object(writer, 'store', return_value=''), patch.object(writer, 'waiting', return_value=[]), \
+                patch.object(writer, 'return_to_review') as drained, patch.object(writer, 'return_lane'), \
+                patch.object(writer, 'record_publications', return_value=True), patch.object(writer, 'restore_completed'):
+            for backoff in (300, 600):
+                publisher = self.publisher()
+                publisher.auth_ready = True
+                publisher.main_lock = self.root / 'main.lock'
+                publisher.mirror = instance
+                publisher.hand_off_credit = Mock()
+                with self.assertRaises(mirror.GitFailure):
+                    publisher.step()
+                self.assertEqual(publisher.fetch_backoff, backoff)
+                until = publisher.fetch_not_before
+                before = len(commands), len(fetches)
+                self.clock.return_value = until - 1
+                publisher.step()
+                self.assertEqual((len(commands), len(fetches)), before)
+                self.assertIsNotNone(staged[0])
+                self.clock.return_value = until
+            publisher.step()
+            publisher.step()
+            self.assertEqual(fetches, [NOW, NOW + 300, NOW + 900])
+            self.assertIsNone(staged[0])
+            self.assertTrue(publisher.drained)
+            self.assertEqual(publisher.fetch_backoff, 0)
+            drained.assert_called_once_with(self.root, [], 'publisher-off')
+            self.assertFalse((self.root / 'writer-block-main').exists())
 
     def test_control_off_idle_mirror_never_pulses_barrier_or_initializes_auth(self):
         publisher = self.publisher()
@@ -1032,7 +1093,8 @@ python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
         publisher.owner, publisher.hand_off_credit = OWNER, Mock()
         observed = dict(publisher.tips, **{writer.MAIN: OTHER})
 
-        def reconcile(repo, main, journal, *, observed_at):
+        def reconcile(repo, main, journal, *, observed_at, checkpoint):
+            self.assertEqual(checkpoint, self.root / 'publisher-finalized.cursor')
             self.assertEqual(os.environ.get('OMA_MAIN_WRITER'), 'sole-publisher')
             self.assertEqual((repo, main, journal, observed_at), (self.repo, OTHER, JOURNAL, NOW - 3))
             return {'held': False}
@@ -1126,7 +1188,8 @@ python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
             finally:
                 locked[0] = False
 
-        def reconcile(repo, main, journal, *, observed_at):
+        def reconcile(repo, main, journal, *, observed_at, checkpoint):
+            self.assertEqual(checkpoint, self.root / 'publisher-finalized.cursor')
             self.assertFalse(locked[0])
             self.assertEqual((main, journal, observed_at), (OTHER, JOURNAL, NOW))
             self.assertEqual(os.environ.get('OMA_MAIN_WRITER'), 'sole-publisher')
@@ -1138,6 +1201,7 @@ python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
                 patch.object(publisher.mirror, 'tips', return_value=dict.fromkeys(writer.REFS)), \
                 patch.object(publisher.mirror, 'sync', return_value=observed) as probe, \
                 patch.object(writer, 'reconcile', return_value=True), \
+                patch.object(writer, 'local_commits', side_effect=lambda repo, ids: ids), \
                 patch.object(writer, 'record_publications', return_value=True), \
                 patch.object(writer, 'restore_completed'), \
                 patch.object(writer, 'publisher_control', return_value=object()), \
@@ -1528,7 +1592,7 @@ python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
         self.assertFalse(deadline.exists())
         self.assertFalse((self.root / 'writer-block-main').exists())
 
-    def test_shell_releases_expired_handoff_after_runner_death_only_when_enabled(self):
+    def test_shell_releases_expired_handoff_even_after_environment_switch_off(self):
         base = self.root / 'base'
         (base / 'tools').mkdir(parents=True)
         (base / 'tools/merge_by_git').touch()
@@ -1539,11 +1603,72 @@ python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
             barrier.touch()
             subprocess.run(['bash', '-c', command], check=True, cwd=self.root,
                            env={**os.environ, 'GITHUB_WORKSPACE': str(self.root), 'OMA_PUBLISHER_MIRROR': switch})
-            self.assertEqual(barrier.exists(), switch == '0')
+            self.assertFalse(barrier.exists())
+
+    def test_git_rate_limit_never_retries_or_falls_back_to_rest(self):
+        for diagnostic in (b'HTTP 429', 'fatal: returned error: 429', b'HTTP 403',
+                           b'secondary rate limit', b'abuse detection'):
+            with self.subTest(diagnostic=diagnostic):
+                failure = mirror.GitFailure(128, ['git', 'ls-remote'], stderr=diagnostic)
+                with patch.object(mirror, 'git', side_effect=failure) as git, \
+                        patch.object(mirror.time, 'sleep') as sleep, \
+                        patch.object(mirror.subprocess, 'run') as rest:
+                    with self.assertRaises(mirror.GitFailure) as caught:
+                        mirror.publication_refs(self.repo)
+                self.assertIs(caught.exception, failure)
+                git.assert_called_once()
+                sleep.assert_not_called()
+                rest.assert_not_called()
+
+    def test_hour_of_429s_has_at_most_seven_calls_across_restarts(self):
+        def publisher():
+            result = self.publisher()
+            result.auth_ready = True
+            result.tips = None
+            for method in ('hold_offline', 'retire_packs', 'expire_fetch_waits', 'expire_lane_waits'):
+                setattr(result, method, Mock())
+            result.mirror.refresh = Mock()
+            result.mirror.tips = Mock(return_value={})
+            return result
+
+        for jitter in (0, 1):
+            with self.subTest(jitter=jitter):
+                (self.root / writer.FETCH_WAITS).unlink(missing_ok=True)
+                self.clock.return_value = NOW
+                current = publisher()
+                calls = []
+
+                def refused(repo, *args, **kwargs):
+                    self.assertEqual(args[0], 'ls-remote')
+                    calls.append(self.clock.return_value)
+                    raise mirror.GitFailure(128, ['git', *args], stderr=b'HTTP 429')
+
+                with patch.object(writer, 'publisher_control', return_value=(60, NOW + 3600)), \
+                        patch.object(writer, 'current_plan', return_value=None), \
+                        patch.object(mirror, 'git', side_effect=refused), \
+                        patch.object(mirror.subprocess, 'run', side_effect=AssertionError('REST called')), \
+                        patch.object(mirror.time, 'sleep', side_effect=AssertionError('immediate retry')), \
+                        patch.object(writer.random, 'uniform', side_effect=lambda lo, hi: jitter * hi) as draw:
+                    for elapsed in range(3600):
+                        self.clock.return_value = NOW + elapsed
+                        if elapsed in (1, 301, 1501):
+                            current = publisher()
+                        before = len(calls)
+                        blocked = self.clock.return_value < current.fetch_not_before
+                        try:
+                            current.step()
+                        except mirror.GitFailure as failure:
+                            current.remote_failed(failure)
+                        self.assertEqual(len(calls), before + (not blocked))
+                    self.assertEqual(draw.call_count, len(calls))
+                self.assertEqual(len(calls), 7 if jitter == 0 else 6)
+                self.assertEqual(calls[1] - calls[0], 300 + jitter * 60)
+                self.assertTrue(all(b - a == 600 + jitter * 120 for a, b in zip(calls[1:], calls[2:])))
+                self.assertEqual(current.fetch_backoff, 600)
 
     def test_short_remote_retry_jitters_and_does_not_call_rest_after_success(self):
         raw = '\n'.join(f'{oid}\t{ref}' for ref, oid in self.publisher().tips.items())
-        failure = mirror.GitFailure(128, ['git', 'ls-remote'], stderr=b'HTTP 429')
+        failure = mirror.GitFailure(128, ['git', 'ls-remote'], stderr=b'HTTP 503')
         with patch.object(mirror, 'git', side_effect=[failure, raw]) as git, \
                 patch.object(mirror.time, 'sleep') as sleep, \
                 patch.object(mirror.random, 'uniform', return_value=1), \
@@ -1553,7 +1678,7 @@ python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
         sleep.assert_called_once_with(1)
 
     def test_remote_retry_falls_back_to_exact_rest_refs_including_main(self):
-        failure = mirror.GitFailure(128, ['git', 'ls-remote'], stderr=b'HTTP 429')
+        failure = mirror.GitFailure(128, ['git', 'ls-remote'], stderr=b'HTTP 503')
         tips = self.publisher().tips
 
         def response(command, **kwargs):
@@ -1568,6 +1693,7 @@ python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
             raw = mirror.publication_refs(self.repo)
         self.assertEqual(dict(line.split('\t')[::-1] for line in raw.splitlines()), tips)
         self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(rest.call_count, 3)
         self.assertEqual(rest.call_args_list[0].args[0][-1], 'repos/fixture/repo/git/ref/heads/main')
 
     def test_success_resets_mirror_rate_backoff_on_disk(self):
@@ -1575,14 +1701,19 @@ python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
         failure = mirror.GitFailure(128, ['git', 'ls-remote'], stderr=b'HTTP 429')
         with patch.object(writer.random, 'uniform', return_value=0):
             publisher.remote_failed(failure)
+            self.assertEqual(publisher.fetch_backoff, 300)
+            self.clock.return_value = publisher.fetch_not_before
+            publisher.remote_failed(failure)
+            self.assertEqual(publisher.fetch_backoff, 600)
+            self.clock.return_value = publisher.fetch_not_before
             publisher.remote_succeeded()
             restarted = self.publisher()
             self.assertEqual((restarted.fetch_backoff, restarted.fetch_not_before), (0, 0))
             restarted.remote_failed(failure)
-            self.assertEqual(restarted.fetch_backoff, 30)
+            self.assertEqual(restarted.fetch_backoff, 300)
 
     def test_invalid_rest_main_does_not_return_partial_or_cached_refs(self):
-        failure = mirror.GitFailure(128, ['git', 'ls-remote'], stderr=b'HTTP 429')
+        failure = mirror.GitFailure(128, ['git', 'ls-remote'], stderr=b'HTTP 503')
         response = subprocess.CompletedProcess(['gh'], 0, b'{"ref":"refs/heads/other"}', b'')
         with patch.object(mirror, 'git', side_effect=[failure] * 3 + ['https://github.com/fixture/repo']), \
                 patch.object(mirror.time, 'sleep'), patch.object(mirror.subprocess, 'run', return_value=response):

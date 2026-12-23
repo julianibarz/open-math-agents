@@ -21,6 +21,10 @@ MAX_TRIAL_SLOTS=56
 # Every GitHub call has a time limit: one call that never answers must not stall all verdicts.
 GH_BIN="$(type -P gh)"; export GH_BIN
 ROOT="$PWD"; mkdir -p "$ROOT/done" "$ROOT/remerge"
+if [[ ${OMA_PUBLISHER_MIRROR:-} != 1 && -e "$ROOT/writer-block-main" ]]; then
+  rm -f "$ROOT/writer-block-main" || exit 1
+  echo 'merger: publisher mirror off; cleared stale writer-block-main'
+fi
 WRITER_PID=""; WRITER_CREDIT_PID=""; WRITER_STOP_DEADLINE=""; LAST_WRITER_CREDIT=0
 # API calls use the GitHub App's installation token when the App is set up (secrets OMA_APP_ID and
 # OMA_APP_PRIVATE_KEY: its own budget, 15,000 calls an hour, apart from GITHUB_TOKEN's, which check-proof and the
@@ -102,6 +106,7 @@ if [[ ${OMA_PUBLISHER_MIRROR:-} == 1 ]]; then
   export OMA_HEAD_INDEX_NON_DRAFT
   export OMA_MIRROR_TOKEN OMA_SITE_BLOB_TOKEN
   export OMA_SITE_BLOB_URL OMA_SITE_BLOB_WORKERS OMA_LANE_OBJECT_DIR OMA_LANE_OBJECT_URL
+  export OMA_LANE_OBJECT_ENDPOINT OMA_LANE_OBJECT_BUCKET OMA_LANE_OBJECT_PREFIX
   export OMA_PUBLISHER_TURN_BYTES OMA_PUBLISHER_PREPARE_WORKERS
   export OMA_MIRROR_FINAL_CREDIT
 fi
@@ -674,7 +679,12 @@ for line in sys.stdin.buffer:
   INTAKE_OFF=()
   if declare -F intake_off_save >/dev/null; then intake_off_save "$D" || :; fi
   [[ ! -s "$D/intake-off.tsv" ]] || INTAKE_OFF=(intake-off.tsv)
-  T=$(for F in queue.tsv publications.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv credit-intents.tsv flaghold.tsv saved vlog.txt status.txt writer-decisions.log writer-selection.json "${INTAKE_OFF[@]}"; do
+  local FINAL_CURSOR=()
+  if [[ ${OMA_PUBLISHER_MIRROR:-0} == 1 && -s "$ROOT/publisher-finalized.cursor" ]]; then
+    cp "$ROOT/publisher-finalized.cursor" "$D/publisher-finalized.cursor" || return 1
+    FINAL_CURSOR=(publisher-finalized.cursor)
+  fi
+  T=$(for F in queue.tsv publications.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv credit-intents.tsv flaghold.tsv saved vlog.txt status.txt writer-decisions.log writer-selection.json "${INTAKE_OFF[@]}" "${FINAL_CURSOR[@]}"; do
         printf '100644 blob %s\t%s\n' "$($G hash-object -w "$D/$F")" "$F"; done | $G mktree) || return 1
   C=$($G -c user.name=oma-merger -c user.email=oma-merger@users.noreply.github.com commit-tree "$T" -m "merger state") || return 1
   # Round 8: a failed push is a failed save (it returned 0, so no caller's "could not save" line ever fired). The
@@ -745,6 +755,10 @@ state_load() {  # a new merger (not a restart in place): what the previous one l
   fi
   if [[ -s "$D/writer-receipt.cursor" ]]; then
     mv "$D/writer-receipt.cursor" "$ROOT/writer-receipt.cursor" || return 1
+  fi
+  if [[ ${OMA_PUBLISHER_MIRROR:-0} == 1 ]] && grep -Fqx publisher-finalized.cursor <<< "$files"; then
+    $G show "$ref:publisher-finalized.cursor" > "$D/publisher-finalized.cursor" || return 1
+    mv "$D/publisher-finalized.cursor" "$ROOT/publisher-finalized.cursor" || return 1
   fi
   mv "$D/credit_backfill.state" "$ROOT/credit_backfill.state" || return 1   # empty when the checkpoint has none
   # Failed tries of the previous runners (empty from a checkpoint that predates it: lowest numbers first, as before).
@@ -1668,7 +1682,15 @@ if [[ -n ${OMA_WRITER_PG_URL:-} && ${OMA_DEDICATED_WRITER_STORE:-} == 1 ]]; then
   if [[ -z ${MERGER_RESUME:-} ]]; then
     date +%s > /tmp/oma-last-group-push || exit 1
   fi
-  touch "$ROOT/writer-block-main" || exit 1
+  if [[ ${OMA_PUBLISHER_MIRROR:-} == 1 ]]; then
+    # Match writer_publish.HANDOFF_SECONDS, even if the publisher never starts.
+    # Keep an existing deadline: a restart must not renew an unfinished handoff.
+    if [[ ! -e "$ROOT/publisher-handoff-until" ]]; then
+      printf '%s\n' "$(( $(date +%s) + 330 ))" > "$ROOT/publisher-handoff-until.tmp" &&
+        mv -f "$ROOT/publisher-handoff-until.tmp" "$ROOT/publisher-handoff-until" || exit 1
+    fi
+    touch "$ROOT/writer-block-main" || exit 1
+  fi
   rm -f "$ROOT/writer-publisher-ready" "$ROOT/writer-stop" "$ROOT/writer-next-push"
 fi
 if [[ ${OMA_DEDICATED_WRITER_STORE:-} == 1 ]]; then

@@ -153,6 +153,51 @@ class FinalizationTests(unittest.TestCase):
         self.assertEqual(self.run_reconcile()["finalized"], 0)
         self.assertEqual(self.calls, [])
 
+    def test_fresh_runner_replays_after_final_checkpoint_in_journal_order_idempotently(self):
+        checkpoint = self.repo / 'publisher-finalized.cursor'
+        self.run_reconcile(checkpoint=checkpoint)
+        saved = checkpoint.read_text()
+        old_journal = self.journal
+        for entries in ([(n, f'P{n:02}', f'c{n}') for n in range(3, 15)], [(15, 'P15', 'c15')]):
+            previous = self.journal
+            self.landing, receipt = self.make_site(entries, previous=previous, parent=self.landing)
+            body = json.loads(self.git('show', receipt + ':group.json'))
+            body['push_confirmed_main'] = self.landing
+            self.journal = self.make_journal(body, previous)
+        self.git('update-ref', final.MAIN_REF, self.landing)
+        self.calls.clear()
+        receipts = final.site_receipts
+
+        def read(repo, journal, **kwargs):
+            self.assertNotEqual(journal, old_journal, 'replayed finalized history')
+            return receipts(repo, journal, **kwargs)
+
+        seen = set()
+        def finalize(rows, main, **kwargs):
+            seq = rows[0]['seq']
+            result = self.finalize(rows, main, **kwargs)
+            result['results'][0]['updated'] = int(seq not in seen)
+            seen.add(seq)
+            if seq == 3 and result['results'][0]['updated']:
+                raise RuntimeError('lost FINAL reply')
+            return result
+
+        # Each state directory models a replacement runner with no local DB;
+        # only the merger's finalized checkpoint is carried across.
+        with patch.object(final, 'site_receipts', side_effect=read):
+            result = self.run_reconcile(state_dir=self.repo / 'runner-one', checkpoint=checkpoint, finalize=finalize)
+            self.assertEqual(result, {'finalized': 12, 'pending': 1, 'held': True})
+            self.assertEqual([call[0][0]['seq'] for call in self.calls], list(range(3, 16)))
+            self.assertEqual(checkpoint.read_text(), saved)
+            self.calls.clear()
+            result = self.run_reconcile(state_dir=self.repo / 'runner-two', checkpoint=checkpoint, finalize=finalize)
+            self.assertEqual(result, {'finalized': 13, 'pending': 0, 'held': False})
+            self.assertEqual([call[0][0]['seq'] for call in self.calls], list(range(3, 16)))
+            self.assertEqual(checkpoint.read_text().strip(), self.journal)
+            self.calls.clear()
+            self.assertEqual(self.run_reconcile(state_dir=self.repo / 'runner-three', checkpoint=checkpoint)['finalized'], 0)
+            self.assertEqual(self.calls, [])
+
     def test_failure_is_isolated_and_retried_after_restart(self):
         def mixed(rows, main, **options):
             if rows[0]["seq"] == 1:
@@ -204,8 +249,8 @@ class FinalizationTests(unittest.TestCase):
         self.landing, self.journal = self.make_site([(3, "C", "c3")], previous=first, parent=self.landing)
         self.git("update-ref", final.MAIN_REF, self.landing)
         with patch.object(final, "MAX_JOURNALS", 1):
-            self.assertEqual(self.run_reconcile()["finalized"], 1)
             self.assertEqual(self.run_reconcile()["finalized"], 2)
+            self.assertEqual(self.run_reconcile()["finalized"], 1)
         self.assertEqual({call[0][0]["seq"] for call in self.calls}, {1, 2, 3})
 
     def test_crash_between_durable_interval_and_receipt_scan_replays(self):

@@ -7,7 +7,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
@@ -87,6 +87,28 @@ class PublisherOnTests(unittest.TestCase):
         self.assertEqual(writer.lane_inputs_problem(self.repo, self.empty, row,
                                                    {'proofs/A.lean': self.blob}, set()),
                          'already-proved proofs/B.lean')
+
+    def test_site_twins_keep_first_filed_row_in_selection_and_build_recheck(self):
+        publisher = writer.SolePublisher(self.repo, self.repo / 'orders', self.repo, 'fixture/repo',
+                                         2_000_000_000, Mock(), pool=Mock(), heartbeat=Mock(), credit=Mock())
+        publisher.tips = {writer.MAIN: self.empty}
+        # Input is already in filing order; it deliberately opposes path/id order.
+        first = dict(self.row('proofs/B.lean'), id=20)
+        later = dict(self.row('proofs/A.lean'), id=10, landing={'claim': 'c2'})
+        publisher.frontier_rows, publisher.lanes = [], [first, later]
+        plan = {'members': [dict(id=row['id'], merge=self.empty) for row in (first, later)]}
+        with patch.object(publisher, 'checkout_main', return_value=True), \
+                patch.object(publisher, 'lane_fetch'), patch.object(publisher, 'prefetch_trees'), \
+                patch.object(writer, 'flagged_ids', return_value=set()), \
+                patch.object(writer, 'proof_rules_problem', return_value=None), \
+                patch.object(writer, 'file_problem', return_value=None), \
+                patch.object(writer, 'landed_tree_problem', return_value=None), \
+                patch.object(writer, 'store', return_value=''), \
+                patch.object(publisher, 'return_lanes') as returned:
+            self.assertEqual(publisher.lane_rows(self.empty, [], [first, later], []), ([], [first]))
+            returned.assert_called_once_with([later], 'already-proved proofs/A.lean')
+            self.assertEqual(publisher.landed_problems(self.empty, plan, [first, later], recheck=True),
+                             {'already-proved proofs/A.lean': [later]})
 
     def test_shorter_replacement_keeps_existing_file_exemption(self):
         main = self.tree(['proofs/A.lean', 'proofs/B.lean'])
