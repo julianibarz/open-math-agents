@@ -51,15 +51,15 @@
 # without the stock check), nor past ACCEPT_MIRROR_DEADLINE. Those switches are read right after each fetch of main,
 # the first one at a round's start: while one is on, no row is read, checked or planned (exit 3).
 #
-# Needs: WS (a blob-less clone of main, shallow is fine (--depth 500; every fetch of main is --depth=500 too, so a
-# merged pull request that forked long ago never brings its whole history), `origin` = GitHub; its refs move, never a
+# Needs: WS (a blob-less clone of main, shallow is fine (--depth 500; every fetch of main is --depth=500 too; this
+# bounds parent generations, NOT total commits), `origin` = GitHub; its refs move, never a
 # checkout), BC (work dir, kept across the job's calls), GH_TOKEN (the push), a GitHub OIDC token (GitHub Actions'
 # id-token, or SITE_OIDC), ACCEPT_MIRROR_KEYS (JSON {key_id: base64 raw Ed25519 public key}; key_id the first 16 hex of
 # the key's sha256). Optional: OMA_SITE (https://lefttosolve.com), ACCEPT_MIRROR_MAX (2000, at most 2000),
 # ACCEPT_MIRROR_PAGE (200), ACCEPT_MIRROR_MB (64), ACCEPT_MIRROR_ROUNDS (1), ACCEPT_MIRROR_TRIES (6),
 # ACCEPT_MIRROR_DEADLINE (epoch seconds; a round it stops before the push ends the run and keeps the cursor),
 # ACCEPT_MIRROR_ORIGIN_S (120: the run's seconds, all conflicts together, for looking up where main's conflicting bytes
-# came from), ACCEPT_MIRROR_HISTORY_DEPTH (32000), ACCEPT_MIRROR_ENV_S (60),
+# came from), ACCEPT_MIRROR_HISTORY_COMMITS (32000), ACCEPT_MIRROR_ENV_S (60),
 # BATCH_PUSH_GAP, BATCH_PUSH_STAMP, SITE_LAND_YIELD_CAP.
 # Kill switch: the site's mirror actions refusing (OMA_ACCEPT_KILL or the D1 kill row: HTTP 409 accept_killed;
 # OMA_ACCEPT_CREDIT off: HTTP 409 accept_credit_off; also taken: 403/423 with such an error, and any 404) stop the run at
@@ -201,7 +201,7 @@ queue_api() {  # $1 a JSON object (the action and its fields); prints the answer
 }
 
 # --- main --------------------------------------------------------------------------------------------------------------
-fetch_main() {  # main into refs/batch/main, 500 commits deep from its tip; LIVE its commit
+fetch_main() {  # main into refs/batch/main, 500 parent generations from its tip; LIVE its commit
   local w=120 lock; time_left 0 || return 1
   # WS belongs exclusively to this serial job; no fetch is still running between calls. Recover a
   # shallow transaction left by SIGKILL (including when the entire previous mirror was killed).
@@ -212,7 +212,8 @@ fetch_main() {  # main into refs/batch/main, 500 commits deep from its tip; LIVE
   # (--depth=500 on every fetch, as the clone: without it, a merge of a pull request whose branch forked before the
   # clone's shallow boundary brings that branch's whole history, down to main's root (Neon's repro: a depth-10 clone of
   # a 101-commit repo held 73 commits after one fetch). 500 from main's tip along every parent holds main's last 200
-  # first-parent commits (the merger's turn) and its last hour (the push gap). Older basis ancestry is read separately,
+  # first-parent commits (the merger's turn) and its last hour (the push gap), but NOT a bounded total commit count.
+  # Older basis ancestry is read separately,
   # never by deepening this workspace)
   timeout -k 5 "$w" "${G[@]}" fetch -q --no-tags --depth=500 origin "+refs/heads/main:refs/batch/main" 2>/dev/null || return 1
   LIVE=$("${G[@]}" rev-parse -q --verify refs/batch/main) || return 1
@@ -343,7 +344,8 @@ round() {
   local rc
   # (nothing of the previous round's is used again: a lost push of the previous round is found on main as "already")
   SEQ=(); PATHS=(); BLOB=(); SHA=(); ENV=(); SENV=(); PREREQS=(); ACC=(); ADD=(); ALREADY=(); CONFLICT=(); HELD=(); C=""; PUSHED=""; MORE=0; GOT=0; DEFERRED=0
-  BASIS_CHECK=(); BASIS_BUDGET_LIVE=""; BASIS_ATTEMPT=""; REQUEUE_SEQ=(); REQUEUE_REASON=(); ACCEPTANCE=()
+  BASIS_CHECK=(); BASIS_HISTORY_ERROR=(); BASIS_BUDGET_LIVE=""; BASIS_ATTEMPT=""; BASIS_GRAPH_BLOCKED=0
+  REQUEUE_SEQ=(); REQUEUE_REASON=(); ACCEPTANCE=()
   # (the switches on main first: while one is on, nothing of the queue is read, checked or planned (a 5-minute pass was
   # its page reads, signature checks, plan and lookups for no push); exit 3 at once, the cursor kept. A fetch that fails
   # here: the rows read as before, and mirror()'s fetches (their tries) and its switch check decide before any push)
@@ -568,7 +570,7 @@ BASIS_RULES=(tools/lint.py tools/landing_recheck.py tools/prooflen.py data/probl
   tools/step-disproofs-enabled tools/proof_checkout.py)
 # Recovery never interprets absence/non-ancestry as a definitive negative. Only an ancestral watched tree diff
 # enters the job's basis skip list; holds never expire.
-BASIS_MAX_DEPTH=$(num "${ACCEPT_MIRROR_HISTORY_DEPTH:-}" 32000 500 1000000)
+BASIS_MAX_COMMITS=$(num "${ACCEPT_MIRROR_HISTORY_COMMITS:-}" 32000 1 1000000)
 BASIS_ENV_S=$(num "${ACCEPT_MIRROR_ENV_S:-}" 60 1 3600)
 # Shared graph allowance, its kill grace, and one full env attempt; never shrink the old minimum.
 BASIS_NETWORK_S=$((90 + 5 + BASIS_ENV_S))
@@ -590,7 +592,8 @@ if [[ -e $BC/mirror.last-main ]]; then
   [[ $BASIS_KNOWN =~ ^[0-9a-f]{40}$ ]] || BASIS_KNOWN=invalid
 fi
 BASIS_ANCHOR_LIVE=""; BASIS_GRAPH_REASON=""
-declare -A BASIS_ANCESTOR=()
+declare -A BASIS_ANCESTOR=() BASIS_HISTORY_ERROR=()
+BASIS_CHAIN_REPO=""; BASIS_CHAIN_LIVE=""; BASIS_BOUNDARY=""
 basis_clear_failure() {
   [[ -n ${BASIS_FAILED[$1]:-} ]] || return 0
   local e
@@ -615,7 +618,8 @@ basis_summary() {
   log "held_over_24h=$count oldest_held_h=$((oldest / 3600))"
 }
 BASIS_LEFT=$BASIS_NETWORK_S; BASIS_BUDGET_LIVE=""; BASIS_ATTEMPT=""
-BASIS_INIT_REPO=""; BASIS_REPO=""; BASIS_LIVE=""; BASIS_DEPTH=0
+unset GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_OBJECT_DIRECTORY
+BASIS_INIT_REPO=""; BASIS_REPO=""; BASIS_LIVE=""; BASIS_WINDOW=86400; BASIS_GRAPH_BLOCKED=0
 basis_cleanup() {
   [[ -z $BASIS_INIT_REPO ]] || rm -rf -- "$BASIS_INIT_REPO"
   [[ -z $BASIS_REPO ]] || rm -rf -- "$BASIS_REPO"
@@ -627,6 +631,10 @@ basis_cap() {  # requested seconds -> BASIS_CAP; keep a minute for the final sit
   BASIS_CAP=$1
   (( BASIS_CAP <= BASIS_LEFT )) || BASIS_CAP=$BASIS_LEFT
   local left
+  if (( ${BASIS_GRAPH_DEADLINE:-0} > 0 )); then
+    left=$(( BASIS_GRAPH_DEADLINE - $(date +%s) ))
+    (( BASIS_CAP <= left )) || BASIS_CAP=$left
+  fi
   if (( deadline > 0 )); then
     left=$(( deadline - $(date +%s) - 65 ))
     (( BASIS_CAP <= left )) || BASIS_CAP=$left
@@ -644,86 +652,151 @@ basis_tree() {
   basis_clear_failure "$1" || return 1
   BASIS_TREE[$1]=1
 }
-# Walk first parents without a date predicate. Git fetch has no first-parent option:
-# --depth bounds ALL parent edges; rev-list selects the main spine. Merge parents
-# already in that bounded graph can also prove ancestry: merge-base success supplies
-# an actual parent path to LIVE, never an inference from absence or timestamps.
+# Dates only select a fetch window. Only actual fetched parent paths prove ancestry;
+# a stopped first-parent walk is continued from its shallow boundary, irrespective of dates.
 basis_scan() {  # repo; sets BASIS_ANCHOR_LIVE, BASIS_ANCESTOR, BASIS_COMPLETE
-  local repo=$1 e tail commit left=10
-  BASIS_COMPLETE=0
-  if (( deadline > 0 && deadline - $(date +%s) < left )); then left=$((deadline - $(date +%s))); fi
-  (( left > 0 )) || return 2
-  GIT_NO_LAZY_FETCH=1 timeout -k 5 "$left" git -C "$repo" rev-list --first-parent "$LIVE" > "$BC/mirror.chain" 2>/dev/null || return 2
-  if [[ -n $BASIS_KNOWN ]]; then
-    [[ $BASIS_KNOWN =~ ^[0-9a-f]{40}$ ]] || { BASIS_GRAPH_REASON=invalid_known_commit; return 2; }
-    if grep -qxF "$BASIS_KNOWN" "$BC/mirror.chain"; then BASIS_ANCHOR_LIVE=$LIVE; fi
-  else BASIS_ANCHOR_LIVE=$LIVE; fi
+  local repo=$1 e tail commit t0 rc failed=0
+  BASIS_COMPLETE=0; BASIS_BOUNDARY=""; BASIS_CHAIN_REPO=""; BASIS_CHAIN_LIVE=""
+  # Identity requires no subprocess or budget, and a saved landing cannot veto it.
+  for e in "${!OLDEST[@]}"; do [[ $e != "$LIVE" ]] || BASIS_ANCESTOR[$e:$LIVE]=1; done
+  basis_cap 10; (( BASIS_CAP > 0 )) || return 2
+  t0=$(date +%s); rc=0
+  GIT_NO_LAZY_FETCH=1 timeout -k 5 "$BASIS_CAP" git -C "$repo" rev-list --first-parent "$LIVE" > "$BC/mirror.chain" 2>/dev/null || rc=$?
+  basis_charge "$t0"; (( rc == 0 )) || return 2
+  BASIS_CHAIN_REPO=$repo; BASIS_CHAIN_LIVE=$LIVE
+  if [[ -z $BASIS_KNOWN ]] || grep -qxF "$BASIS_KNOWN" "$BC/mirror.chain"; then BASIS_ANCHOR_LIVE=$LIVE; fi
   # A raw commit's parent list distinguishes the real root from a shallow boundary.
   tail=$(tail -1 "$BC/mirror.chain")
   commit=$(GIT_NO_LAZY_FETCH=1 git -C "$repo" cat-file commit "$tail" 2>/dev/null) || return 2
-  if ! grep -q '^parent ' <<< "${commit%%$'\n\n'*}"; then BASIS_COMPLETE=1; fi
-  [[ $BASIS_ANCHOR_LIVE == "$LIVE" ]] || return 0
+  if ! grep -q '^parent ' <<< "${commit%%$'\n\n'*}"; then BASIS_COMPLETE=1
+  else BASIS_BOUNDARY=$tail; fi
   for e in "${!OLDEST[@]}"; do
+    [[ -z ${BASIS_HISTORY_ERROR[$e:$LIVE]:-} ]] || { failed=2; continue; }
     [[ -z ${BASIS_ANCESTOR[$e:$LIVE]:-} ]] || continue
-    # Do not inject an isolated env into this repo. Only parents fetched from LIVE
-    # count, including merge parents below the known commit if already available.
-    if GIT_NO_LAZY_FETCH=1 timeout -k 5 "$left" git -C "$repo" merge-base --is-ancestor "$e" "$LIVE" 2>/dev/null; then
-      BASIS_ANCESTOR[$e:$LIVE]=1
+    # Even a first-parent match must pass the ancestry command: an error must not
+    # become a positive result and authorize a permanent watched-content skip.
+    # Recompute the budget/deadline for EVERY subprocess, including merge parents.
+    basis_cap 10; (( BASIS_CAP > 0 )) || return 2
+    t0=$(date +%s); rc=0
+    GIT_NO_LAZY_FETCH=1 timeout -k 5 "$BASIS_CAP" git -C "$repo" merge-base --is-ancestor "$e" "$LIVE" 2>/dev/null || rc=$?
+    basis_charge "$t0"
+    if (( rc == 0 )); then BASIS_ANCESTOR[$e:$LIVE]=1
+    elif (( rc > 1 )); then
+      # Missing env objects are expected before history recovery; all other
+      # errors hold this env for the round, even if a later scan could succeed.
+      if (( rc == 128 )) && ! GIT_NO_LAZY_FETCH=1 git -C "$repo" cat-file -e "$e^{commit}" 2>/dev/null; then continue; fi
+      BASIS_HISTORY_ERROR[$e:$LIVE]=1; failed=2
     fi
   done
+  return "$failed"
+}
+basis_graph_hint() {
+  printf '%s %s\n' "$LIVE" "$BASIS_WINDOW" > "$BC/mirror.graph-window.tmp" &&
+    mv -f "$BC/mirror.graph-window.tmp" "$BC/mirror.graph-window"
+}
+basis_graph_discard() {
+  [[ -z $BASIS_REPO ]] || rm -rf -- "$BASIS_REPO"
+  BASIS_REPO=""
+}
+basis_graph_check() {  # after EVERY fetch, successful or not; never scan an oversized graph
+  local count t0
+  t0=$(date +%s)
+  count=$(GIT_NO_LAZY_FETCH=1 timeout -k 5 10 git -C "$BASIS_REPO" rev-list --count --all 2>/dev/null) || count=invalid
+  basis_charge "$t0"
+  if [[ ! $count =~ ^[0-9]+$ ]] || (( count > BASIS_MAX_COMMITS )); then
+    BASIS_GRAPH_REASON=commit_limit; BASIS_GRAPH_BLOCKED=1
+    log "ancestry graph commits=$count cap=$BASIS_MAX_COMMITS: deleting graph, holding rows (commit_limit)"
+    basis_graph_discard; return 2
+  fi
+  if [[ $(git -C "$BASIS_REPO" rev-parse --is-shallow-repository 2>/dev/null) != true ]]; then
+    BASIS_GRAPH_REASON=graph_not_shallow
+    log "ancestry graph is not shallow: deleting graph, holding unresolved rows"
+    basis_graph_discard; return 2
+  fi
 }
 basis_graph() {
   [[ $BASIS_ATTEMPT != "$LIVE" ]] || return 2
   BASIS_ATTEMPT=$LIVE
-  [[ $BASIS_KNOWN != invalid ]] || { BASIS_GRAPH_REASON=invalid_known_commit; return 2; }
-  local t0 url rc depth=500 graph_left=90 e need
-  basis_cap "$graph_left"; (( BASIS_CAP > 0 )) || { BASIS_GRAPH_REASON=budget; return 2; }
-  t0=$(date +%s)
+  local t0 start url rc anchor stamp since hint_live hint_window e need graph_left previous_boundary="" continuation="" BASIS_GRAPH_DEADLINE=0
+  basis_cap 90; (( BASIS_CAP > 0 )) || { BASIS_GRAPH_REASON=budget; log "ancestry graph budget reached: holding unresolved rows"; return 2; }
+  start=$(date +%s)
+  BASIS_GRAPH_DEADLINE=$((start + 90))
+  if [[ $BASIS_LIVE != "$LIVE" ]]; then
+    # Keep a graph when the workspace proves its old tip is on this LIVE's
+    # first-parent chain (e.g. our own next push). A jump/rewrite gets a fresh
+    # graph. In either case, a large window must never latch onto a later LIVE.
+    if [[ -z $BASIS_LIVE || $BASIS_CHAIN_REPO != "$WS" || $BASIS_CHAIN_LIVE != "$LIVE" ]] ||
+       ! grep -qxF "$BASIS_LIVE" "$BC/mirror.chain"; then basis_graph_discard; fi
+    BASIS_LIVE=$LIVE; BASIS_WINDOW=86400
+    if [[ -f $BC/mirror.graph-window ]] && read -r hint_live hint_window < "$BC/mirror.graph-window" &&
+       [[ $hint_live == "$LIVE" && $hint_window =~ ^[0-9]{1,12}$ ]] &&
+       (( hint_window >= 86400 && hint_window <= 4294967296 )); then BASIS_WINDOW=$hint_window; fi
+  fi
+  # Prefer the saved landing's committer date, then locally available signed envs.
+  # Never fetch an isolated env into this graph; its presence would not prove a path.
+  anchor=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" show -s --format=%ct "$LIVE" 2>/dev/null) || return 2
+  [[ $anchor =~ ^[0-9]{1,12}$ ]] || return 2
+  for e in "$BASIS_KNOWN" "${!OLDEST[@]}"; do
+    [[ $e =~ ^[0-9a-f]{40}$ ]] || continue
+    stamp=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" show -s --format=%ct "$e" 2>/dev/null) || continue
+    if [[ $stamp =~ ^[0-9]{1,12}$ ]] && (( stamp < anchor )); then anchor=$stamp; fi
+  done
   if [[ -z $BASIS_REPO ]]; then
     url=$("${G[@]}" remote get-url origin) || return 2
     BASIS_INIT_REPO=$(mktemp -d "$BC/mirror-ancestry.XXXXXX") || return 2
-    if ! { git init -q --bare "$BASIS_INIT_REPO" && git -C "$BASIS_INIT_REPO" remote add origin "$url"; }; then
+    # No alternates/shared object directory, even if the caller exported one.
+    if ! { git init -q --bare --template= "$BASIS_INIT_REPO" && git -C "$BASIS_INIT_REPO" remote add origin "$url"; }; then
       rm -rf -- "$BASIS_INIT_REPO"; BASIS_INIT_REPO=""; return 2
     fi
     BASIS_REPO=$BASIS_INIT_REPO; BASIS_INIT_REPO=""
   fi
-  basis_charge "$t0"
-  # Reusing the graph across rounds/LIVE changes retains deeper, fetched parents.
-  # Never make a later LIVE shallower than the graph already recovered this run.
-  (( BASIS_DEPTH <= depth )) || depth=$BASIS_DEPTH
+  basis_charge "$start"
   while :; do
+    graph_left=$((90 - ($(date +%s) - start)))
     basis_cap "$graph_left"
-    (( BASIS_CAP > 0 )) || { BASIS_GRAPH_REASON=budget; return 2; }
+    (( BASIS_CAP > 0 )) || { BASIS_GRAPH_REASON=budget; log "ancestry graph budget reached: holding unresolved rows"; return 2; }
+    since=$((anchor - BASIS_WINDOW)); (( since > 0 )) || since=1
+    basis_graph_hint || return 2
     t0=$(date +%s); rc=0
-    GIT_NO_LAZY_FETCH=1 timeout -k 5 "$BASIS_CAP" git -C "$BASIS_REPO" fetch -q --no-tags \
-      --filter=tree:0 --depth="$depth" origin "+$LIVE:refs/heads/main" 2>/dev/null || rc=$?
-    basis_charge "$t0"; graph_left=$((graph_left - ($(date +%s) - t0)))
-    if (( rc )); then
-      # Positive paths proved by earlier scans remain valid; discard failed fetch
-      # transactions and their locks before another round can retry.
-      rm -rf -- "$BASIS_REPO"; BASIS_REPO=""; BASIS_LIVE=""; BASIS_DEPTH=0
-      BASIS_GRAPH_REASON=graph_unavailable; return 2
+    # --depth is NOT a commit bound: merged PRs can bring the whole DAG within
+    # a few hundred parent hops. A date window excludes their old fork histories;
+    # the count guard below rejects bursts/dense history before using any of it.
+    if [[ -n $continuation ]]; then
+      # Target just the stopped main spine, NOT LIVE/all shallow PR tips. A small
+      # one-generation step crosses old committer dates without opening a years-wide
+      # date window (and the old fork histories of every merged PR). Scan after each
+      # generation: a larger step can overshoot a nearby env and reach the root,
+      # making the graph fail the shallow guard before that env can be proved.
+      GIT_NO_LAZY_FETCH=1 timeout -k 5 "$BASIS_CAP" git -C "$BASIS_REPO" fetch -q --no-tags --no-write-fetch-head \
+        --filter=tree:0 --deepen=1 origin "$continuation" 2>/dev/null || rc=$?
+    else
+      GIT_NO_LAZY_FETCH=1 timeout -k 5 "$BASIS_CAP" git -C "$BASIS_REPO" fetch -q --no-tags --no-write-fetch-head \
+        --filter=tree:0 --shallow-since="@$since" origin "+$LIVE:refs/heads/main" 2>/dev/null || rc=$?
     fi
-    BASIS_LIVE=$LIVE; BASIS_DEPTH=$depth
+    basis_charge "$t0"
+    # This serial job owns the graph; timeout has reaped its only writer.
+    rm -f -- "$BASIS_REPO/shallow.lock" "$BASIS_REPO/refs/heads/main.lock"
+    basis_graph_check || return 2
+    if (( rc )); then
+      # Keep a valid earlier shallow graph and retry this window next pass. The
+      # hint survives EXIT cleanup, so restarting the script does not reset progress.
+      BASIS_GRAPH_REASON=graph_unavailable
+      if (( rc == 124 || rc == 137 )); then log "ancestry graph fetch budget reached: holding unresolved rows"; fi
+      return 2
+    fi
     basis_scan "$BASIS_REPO" || { BASIS_GRAPH_REASON=history_error; return 2; }
     need=0
     for e in "${!OLDEST[@]}"; do [[ -n ${BASIS_ANCESTOR[$e:$LIVE]:-} ]] || need=1; done
-    # The known landing validates main's continuity. Continue within the same
-    # bound for older envs whose path to that anchor is not fetched yet: stopping
-    # at a newer landing must not strand the backlog forever. Each reached env
-    # is also a stopping anchor; no dates select which paths are eligible.
-    if [[ $BASIS_ANCHOR_LIVE == "$LIVE" ]] && (( ! need )); then return 0; fi
-    if (( BASIS_COMPLETE )); then
-      BASIS_GRAPH_REASON=env_not_ancestor
-      [[ $BASIS_ANCHOR_LIVE == "$LIVE" ]] || BASIS_GRAPH_REASON=known_not_ancestor
-      return 2
-    fi
-    if (( depth >= BASIS_MAX_DEPTH )); then
-      BASIS_GRAPH_REASON=depth_limit
-      [[ $BASIS_ANCHOR_LIVE == "$LIVE" ]] || BASIS_GRAPH_REASON=known_not_reached
-      return 2
-    fi
-    depth=$((depth * 2)); (( depth <= BASIS_MAX_DEPTH )) || depth=$BASIS_MAX_DEPTH
+    (( need )) || return 0
+    if (( BASIS_COMPLETE )); then BASIS_GRAPH_REASON=env_not_ancestor; return 2; fi
+    # A wider date window that stops at the same commit made no progress. Keep
+    # walking from that boundary in bounded steps, even if its parent is years
+    # older than the known landing. Stay in this mode until proved/capped/timed out.
+    if [[ -n $continuation || $BASIS_BOUNDARY == "$previous_boundary" ]] || (( since == 1 )); then
+      continuation=$BASIS_BOUNDARY
+    else BASIS_WINDOW=$((BASIS_WINDOW * 2)); fi
+    previous_boundary=$BASIS_BOUNDARY
+    basis_graph_hint || return 2
   done
 }
 basis_recover() {
@@ -773,7 +846,7 @@ basis_on_live() {
   for i in "${ALREADY[@]}"; do finalized[$i]=1; done
   local -A OLDEST=() CHANGED=() CHANGED_MODULE=() DIFF_ERROR=()
   if [[ $BASIS_BUDGET_LIVE != "$LIVE" ]]; then
-    BASIS_LEFT=$BASIS_NETWORK_S; BASIS_BUDGET_LIVE=$LIVE; BASIS_ATTEMPT=""
+    BASIS_LEFT=$BASIS_NETWORK_S; BASIS_BUDGET_LIVE=$LIVE; BASIS_ATTEMPT=""; BASIS_GRAPH_BLOCKED=0; BASIS_HISTORY_ERROR=()
   fi
   now=$(date +%s)
   for (( i = 0; i < ${#SEQ[@]}; i++ )); do
@@ -794,7 +867,6 @@ basis_on_live() {
     BASIS_GRAPH_REASON=history_inconclusive
     basis_scan "$WS" || :
     need=0
-    [[ $BASIS_ANCHOR_LIVE == "$LIVE" ]] || need=1
     for e in "${!OLDEST[@]}"; do [[ -n ${BASIS_ANCESTOR[$e:$LIVE]:-} ]] || need=1; done
     if (( need )); then
       log "${#OLDEST[@]} env_commit(s): checking the shared first-parent commit-only history"
@@ -805,19 +877,21 @@ basis_on_live() {
       (( BASIS_LEFT >= env_reserve )) || BASIS_LEFT=$env_reserve
     fi
     if [[ -n $BASIS_KNOWN && $BASIS_ANCHOR_LIVE != "$LIVE" ]]; then
-      log "known commit $BASIS_KNOWN not reached on LIVE ${LIVE:0:12} first-parent chain ($BASIS_GRAPH_REASON): holding rows"
+      log "known commit $BASIS_KNOWN not reached on LIVE ${LIVE:0:12} first-parent chain ($BASIS_GRAPH_REASON): holding unresolved rows; proven envs are their own anchors"
     fi
   fi
   while read -r tier at e; do
     [[ -n $e ]] || continue
     key=$e:$LIVE
     BASIS_CHECK[$key]=2; BASIS_REASON[$e]=$BASIS_GRAPH_REASON
+    if [[ -n ${BASIS_HISTORY_ERROR[$key]:-} ]]; then BASIS_REASON[$e]=history_error; continue; fi
+    (( ! BASIS_GRAPH_BLOCKED )) && [[ -n ${BASIS_ANCESTOR[$key]:-} ]] || continue
     if ! basis_tree "$e"; then
       basis_cap "$BASIS_ENV_S"
       if (( BASIS_CAP == 0 )); then BASIS_REASON[$e]=budget; continue; fi
       if ! basis_recover "$e"; then BASIS_REASON[$e]=tree_unavailable; continue; fi
     fi
-    if [[ $BASIS_ANCHOR_LIVE == "$LIVE" && -n ${BASIS_ANCESTOR[$key]:-} ]]; then BASIS_CHECK[$key]=0; fi
+    BASIS_CHECK[$key]=0
   done <<< "$order"
   # One diff per proven ancestral env/LIVE. Against a stale or unrelated LIVE, a difference
   # cannot establish that main changed after the check; leave those rows inconclusive.

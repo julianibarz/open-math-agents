@@ -5,13 +5,13 @@
 # in ONE commit and one 'mirrored' report, with no blob of main's fetched (write-tree --missing-ok); a sha256 / git blob
 # / signature mismatch skipped; rows whose fields are empty or missing never shift the others (\x1f, END); the
 # Land-audit commit (snapshot_commit // env_commit // the row's envCommit, 40 hex, or the row skipped); a file already
-# on main reported with no commit, one with other bytes requeued without credit, said so when the bytes
+# on main recovered only from its mirror commit, external duplicates requeued without credit, said so when the bytes
 # came from a merged pull request; a push refused as main moved made again on the new main; the switches on main (a
 # publisher-lanes switch the clone does not have: fetched; unreadable: nothing pushed); the cursor past stuck rows; the
 # 2000 cap and the byte cap; a failed report (exit 5, read again from the first row); the merger's turn checked after
 # the site's check and bounded; the site's kill switch (409; 403 too; before the run, and thrown while it runs); the
 # mirror lag; the fetch of main 500 deep (a merged pull request forked long before the clone's boundary brings 500
-# commits at most, not its whole history); the run's deadline before a push (no more rounds, the cursor kept); main's
+# generations per parent, not a total commit cap); the run's deadline before a push (no more rounds, the cursor kept); main's
 # index read once while main does not move; the byte cap at a later page's first row (the cursor kept); exactly MAX
 # stuck rows (one wrap a run); the conflicts' provenance under one budget; the switches on main read first in a round
 # (nothing read, checked or planned while one is on) and right after each fetch; no site check before the push within
@@ -20,6 +20,7 @@
 # Run: bash tests/test_accept_mirror.sh
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
+python3 -I -c 'import yaml' || { echo "test_accept_mirror.sh requires PyYAML for workflow checks" >&2; exit 1; }
 fx=$(mktemp -d)
 PORT=$((20000 + RANDOM % 20000))
 export MOCK_SITE="$fx/site"; mkdir -p "$MOCK_SITE"
@@ -30,7 +31,7 @@ fail() { echo "FAIL: $*" >&2; FAILS=$((FAILS + 1)); }
 : > "$fx/gitconfig"; export GIT_CONFIG_GLOBAL="$fx/gitconfig" GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 export OMA_SITE="http://127.0.0.1:$PORT" SITE_OIDC=test-oidc
-unset ACCEPT_MIRROR_HISTORY_DEPTH ACCEPT_MIRROR_ENV_S
+unset ACCEPT_MIRROR_HISTORY_COMMITS ACCEPT_MIRROR_ENV_S
 unset BATCH_PUSH_GAP BATCH_PUSH_STAMP ACCEPT_MIRROR_ALLOW_TEST_KEYS ACCEPT_MIRROR_MAX ACCEPT_MIRROR_PAGE ACCEPT_MIRROR_MB SITE_LAND_YIELD_CAP
 ready=0
 for i in $(seq 1 30); do curl -s -o /dev/null "$OMA_SITE/api/queue" && { ready=1; break; }; sleep 0.2; done
@@ -52,7 +53,8 @@ setup() {   # main: statements/a.lean, proofs/old.lean, then proofs/pr.lean by a
   cp "$here/data/problem_twins.json" "$fx/seed/data/"
   echo "a" > "$fx/seed/statements/a.lean"; printf 'old proof\n' > "$fx/seed/proofs/old.lean"
   git -C "$fx/seed" add -A
-  if [[ ${SEED_OLD:-0} == 1 ]]; then
+  # A real old root keeps successful date-window fixtures shallow.
+  if [[ ${SEED_OLD:-1} == 1 ]]; then
     GIT_COMMITTER_DATE="$(date -u -d '60 days ago' +%Y-%m-%dT%H:%M:%SZ)" git -C "$fx/seed" commit -qm main
   else git -C "$fx/seed" commit -qm main; fi
   printf 'a long proof from a pull request\n' > "$fx/seed/proofs/pr.lean"
@@ -387,7 +389,10 @@ for present in new already; do
     [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/unrelated.lean statements/demo_id.lean ' ]] || fail "batch collider ($present, $order): wrong additions"
     [[ $(jq -sc '[.[].seqs[]] | sort' "$MOCK_SITE/mirrored.log") == "[$statementseq,3]" ]] || fail "batch collider ($present, $order): dependent reported"
     if [[ $present == already ]]; then
-      [[ $(jq -c '[.seqs, .reason]' "$MOCK_SITE/mirror_requeued.log") == "[[$proofseq],\"mirror_conflict\"]" ]] || fail "batch collider: identical external file is a duplicate"
+      # The exact-main gate rejects an identical incumbent before path-conflict classification.
+      reason='already_proved:proofs/demo-id.lean is on main; not at least 5% and 20 characters shorter (yours: 8, current: 8)'
+      [[ $(jq -c '[.seqs, .reason]' "$MOCK_SITE/mirror_requeued.log") == "[[$proofseq],\"$reason\"]" ]] || fail "batch collider: identical external file is a duplicate"
+      [[ $(jq -cS --argjson s "$proofseq" '[.[] | select(.seq == $s)]' "$MOCK_SITE/mirror_identities.done") == "$(jq -scS --argjson s "$proofseq" '[.[] | select(.seq == $s) | .acceptance]' "$fx/rows")" ]] || fail "batch collider: duplicate requeue lost its acceptance identity"
       continue
     fi
     grep -q "basis_batch_changed, .*statements/demo_id.lean" "$fx/err" || fail "batch collider ($present, $order): dependent not held"
@@ -812,8 +817,7 @@ EOF
   grep -qE 'receipt 3( \(proofs/a.lean\): basis_changed, .*statements/a.lean|: basis changed but landing history incomplete)' "$fx/err" || fail "aged ($env_here): old basis change not held"
   expected=0; [[ $env_here != missing ]] || expected=1
   [[ $(grep -c -- '--depth=1 --filter=blob:none --no-write-fetch-head' "$fx/recovery") == "$expected" ]] || fail "aged ($env_here): env trees not reused/fetched once"
-  [[ $(grep -c -- '--filter=tree:0 --depth=' "$fx/recovery") == 4 ]] || fail "aged ($env_here): depth walk did not stop at the env"
-  [[ $(sed -nE 's/.*--filter=tree:0 --depth=([0-9]+).*/\1/p' "$fx/recovery" | tr '\n' ' ') == '500 1000 2000 4000 ' ]] || fail "aged ($env_here): wrong depth steps"
+  [[ $(grep -c -- '--filter=tree:0 --shallow-since=' "$fx/recovery") == 1 ]] || fail "aged ($env_here): window did not stop at the env"
   [[ -s $fx/history-shallow ]] || fail "aged ($env_here): no real shallow boundary"
   [[ -s $fx/history-objects ]] && ! grep -qv '^commit$' "$fx/history-objects" || fail "aged ($env_here): ancestry repo fetched trees/blobs"
   [[ $(wc -l < "$fx/history-init") == 1 && ! -d $(cat "$fx/history-init") ]] || fail "aged ($env_here): graph lifecycle"
@@ -822,7 +826,7 @@ EOF
   ! GIT_NO_LAZY_FETCH=1 git -C "$fx/ws" cat-file -e "$ablob" 2>/dev/null || fail "aged ($env_here): env blob fetched"
 done
 
-# Commit dates do not bound history: an old-dated merged PR is on main's FIRST parent
+# Widening must cross an old-dated merged PR on main's FIRST parent
 # spine after the signed env, and the env lies beyond the workspace's 500-commit limit.
 SEED_OLD=1 setup
 GIT_COMMITTER_DATE="$(date -u -d '2 hours ago' +%Y-%m-%dT%H:%M:%SZ)" onmain "env" "unwatched=env"
@@ -840,46 +844,27 @@ ENV0=$(omain); row 2 proofs/known_next.lean "next"; publish; base=$(omain); run
 [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/known_next.lean ' ]] || fail "known landing: next invocation held"
 ! grep -q 'shared first-parent commit-only history' "$fx/err" || fail "known landing: nearby first-parent anchor refetched"
 
-# A known commit outside LIVE's ancestry holds even when the env itself is current.
-# It never turns a watched-path difference into a permanent skip.
+# An unrelated saved landing cannot veto a positively reachable env, including env == LIVE.
 setup
 known=$(git --git-dir="$fx/origin.git" commit-tree "$(git --git-dir="$fx/origin.git" rev-parse 'main^{tree}')" -m "unrelated known landing")
 mkdir -p "$fx/bc"; printf '%s\n' "$known" > "$fx/bc/mirror.last-main"
-row 1 proofs/a.lean "unrelated known"; publish
-onmain "watched change" "statements/a.lean=changed"
+row 1 proofs/a.lean "old env"; onmain "watched change" "statements/a.lean=changed"
+ENV0=$(omain); row 2 proofs/current.lean "current env"; publish
 base=$(omain); run
-[[ $RC == 0 && $(omain) == "$base" && ! -s $MOCK_SITE/mirrored.log && ! -s $fx/bc/mirror.skip ]] || fail "known not ancestor: skipped or mirrored"
-grep -q "known commit $known .*known_not_ancestor.*holding rows" "$fx/err" || fail "known not ancestor: missing reason log"
-grep -q 'receipt 1 (proofs/a.lean): basis_unchecked' "$fx/err" || fail "known not ancestor: row not held"
+[[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/current.lean ' ]] || fail "known not reached: current env held"
+grep -q "known commit $known .*holding unresolved rows" "$fx/err" || fail "known not reached: missing reason log"
+grep -q 'receipt 1 (proofs/a.lean): basis_changed' "$fx/err" || fail "known not reached: proven env diff not checked"
+! grep -q 'shared first-parent commit-only history' "$fx/err" || fail "known not reached: reachable envs fetched graph"
 
-# A depth limit is an inconclusive hold, not a skip; the same row recovers with sufficient depth.
+# A commit limit is an inconclusive hold, not a skip; the same row recovers with a sufficient cap.
 setup; known=$ENV0; advance_main 600; base=$(omain); reclone
 mkdir -p "$fx/bc"; printf '%s\n' "$known" > "$fx/bc/mirror.last-main"
 row 1 proofs/depth_bound.lean "bounded"; publish
-ACCEPT_MIRROR_HISTORY_DEPTH=500 run
+ACCEPT_MIRROR_HISTORY_COMMITS=500 run
 [[ $RC == 0 && $(omain) == "$base" && ! -s $fx/bc/mirror.skip && ! -s $MOCK_SITE/mirrored.log ]] || fail "depth bound: unreachable known was skipped/mirrored"
-grep -q "known commit $known .*known_not_reached.*holding rows" "$fx/err" || fail "depth bound: missing reason log"
+grep -q "known commit $known .*commit_limit.*holding unresolved rows" "$fx/err" || fail "depth bound: missing reason log"
 run
 [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/depth_bound.lean ' ]] || fail "depth bound: unchanged row not recovered"
-
-# A failed deeper fetch preserves a positive path proved by the earlier depth.
-setup; oldenv=$ENV0; advance_main 2000; goodenv=$(omain); advance_main 600; base=$(omain); reclone
-row 1 proofs/deeper_old.lean "old" ".env_commit = \"$oldenv\""
-row 2 proofs/deeper_good.lean "good" ".env_commit = \"$goodenv\""; publish
-mkdir -p "$fx/bin"
-cat > "$fx/bin/git" <<EOF_GIT
-#!/usr/bin/env bash
-if [[ " \$* " == *" fetch "*" --filter=tree:0 "* ]]; then
-  for arg in "\$@"; do
-    if [[ \$arg == --depth=* ]] && (( \${arg#--depth=} >= 2000 )); then touch "\$2/shallow.lock"; exit 124; fi
-  done
-fi
-exec "$REALGIT" "\$@"
-EOF_GIT
-chmod +x "$fx/bin/git"; PATH="$fx/bin:$PATH" run
-[[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/deeper_good.lean ' && ! -s $fx/bc/mirror.skip ]] || fail "depth failure: earlier positive graph lost"
-grep -q 'receipt 1 (proofs/deeper_old.lean): basis_unchecked' "$fx/err" || fail "depth failure: unresolved row not held"
-rm -rf "$fx/bin"
 
 # Holds never expire, even beyond 12 passes / 24 hours and across fresh jobs.
 setup
@@ -979,7 +964,7 @@ EOF
   PATH="$fx/bin:$PATH" ACCEPT_MIRROR_MAX=1 ACCEPT_MIRROR_ROUNDS=3 run
   rm -rf "${fx:?}/bin"
   [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/roundfail2.lean ' ]] || fail "round retry ($failed): later env poisoned ($RC): $(tail -5 "$fx/err")"
-  expected=2; [[ $failed != history ]] || expected=3
+  expected=2
   [[ $(wc -l < "$fx/recovery-failed") == "$expected" && ! -s $fx/bc/mirror.skip ]] || fail "round retry ($failed): failure cached across rounds"
   [[ ! -s $MOCK_SITE/mirror_requeued.log ]] || fail "round retry ($failed): inconclusive row requeued"
   run
@@ -1008,16 +993,19 @@ exec "$REALGIT" "\$@"
 EOF
   chmod +x "$fx/bin/git"
   ACCEPT_MIRROR_ENV_S=6 PATH="$fx/bin:$PATH" run
-  rm -rf "${fx:?}/bin"
   if [[ $bad == history_error ]]; then
     [[ $RC == 0 && $(omain) == "$base" ]] || fail "shared error: not held"
-    run
+    # Unproved envs intentionally get no tree fetch. Keep the recorder for the
+    # successful retry, where ancestry is proved and oldest-first applies.
+    [[ ! -s $fx/env-order ]] || fail "shared error: unproved env trees fetched"
+    ACCEPT_MIRROR_ENV_S=6 PATH="$fx/bin:$PATH" run
     [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/bad.lean proofs/good.lean ' ]] || fail "shared error: next pass poisoned"
   else
     [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/good.lean ' ]] || fail "fairness ($bad): good env starved: $(tail -8 "$fx/err")"
   fi
   [[ $(head -1 "$fx/env-order") == "$badenv" && $(tail -1 "$fx/env-order") == "$goodenv" ]] || fail "fairness ($bad): not oldest env first"
   [[ ! -s $fx/bc/mirror.skip ]] || fail "fairness ($bad): transient failure skipped"
+  rm -rf "${fx:?}/bin"
 done
 
 # Exhausting the network budget must not hide a proof already available in the shared graph and workspace trees.
@@ -1026,7 +1014,8 @@ AGO=3600 row 1 proofs/localgraph1.lean "one"
 advance_main 1; ENV0=$(omain); row 2 proofs/localgraph2.lean "two"
 git -C "$fx/ws" fetch -q --depth=1 --filter=blob:none origin "$ENV0" 2>/dev/null
 advance_main 600; base=$(omain); publish
-sed 's/BASIS_LIVE=$LIVE; BASIS_DEPTH=$depth/BASIS_LIVE=$LIVE; BASIS_DEPTH=$depth; (( depth < 1000 )) || BASIS_LEFT=0/' "$here/tools/accept_mirror.sh" > "$fx/repo/tools/accept_mirror.sh"
+sed '/^    basis_scan "$BASIS_REPO"/a\
+    BASIS_LEFT=0' "$here/tools/accept_mirror.sh" > "$fx/repo/tools/accept_mirror.sh"
 run
 [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/localgraph1.lean proofs/localgraph2.lean ' ]] || fail "local graph: budget hid cached ancestry: $(tail -5 "$fx/err")"
 
@@ -1171,7 +1160,7 @@ trace = open(sys.argv[2]).read()
 assert len(re.findall(r"=> Send header: authorization:", trace, re.I)) == len(origin), trace
 PYHTTP
     [[ ! -s $fx/auth-argv ]] || fail "HTTP auth: credentials on argv"
-    [[ $(grep -c -- '--depth=500 ' "$fx/http-fetches") -ge 2 && $(grep -c -- '--depth=1 ' "$fx/http-fetches") == 2 && $(grep -c -- '--filter=tree:0 ' "$fx/http-fetches") == 2 ]] || fail "HTTP auth: explicit fetch paths missing"
+    [[ $(grep -c -- '--depth=500 ' "$fx/http-fetches") -ge 2 && $(grep -c -- '--depth=1 ' "$fx/http-fetches") == 2 && $(grep -c -- '--filter=tree:0 ' "$fx/http-fetches") == 1 ]] || fail "HTTP auth: explicit fetch paths missing"
     grep -q 'switch.*blob\|publisher-lanes.*blob fetched' "$fx/err" || fail "HTTP auth: implicit switch fetch missing"
     (( FAILS == auth_fails )) || http_diagnostics "$scope, token=$token, exit=$RC"
   done
@@ -1231,11 +1220,11 @@ after=$(date +%s)
 rm -rf "${fx:?}/bin"
 [[ $RC == 0 && $(jq -sc '[.[].seqs[]]' "$MOCK_SITE/mirrored.log") == '[1,2,3]' ]] || fail "large jump: not mirrored ($RC): $(tail -6 "$fx/err")"
 [[ ! -s $fx/bc/mirror.skip ]] && ! grep -q 'basis_\(changed\|unchecked\)' "$fx/err" || fail "large jump: row held"
-[[ $(wc -l < "$fx/jump-shallow") -ge 3 ]] || fail "large jump: missing bounded shallow graph fetches"
+[[ $(wc -l < "$fx/jump-shallow") -ge 2 ]] || fail "large jump: missing bounded shallow graph fetches"
 [[ $(git -C "$fx/origin.git" rev-list --count "$base..$(cat "$fx/jump-tip")") == 2101 ]] || fail "large jump: main did not advance 2100+"
-[[ $(grep -cE -- '--filter=tree:0 --depth=[0-9]+ origin \+[0-9a-f]{40}:refs/heads/main$' "$fx/jump-recovery") -ge 3 ]] || fail "large jump: missing depth bound or force refspec"
-! grep -q -- '--shallow-since' "$fx/jump-recovery" || fail "large jump: date window still used"
-[[ $(grep -c -- '--depth=1 --filter=blob:none' "$fx/jump-recovery") == 2 && $(wc -l < "$fx/jump-init") == 1 ]] || fail "large jump: trees refetched or graph recreated"
+[[ $(grep -cE -- '--filter=tree:0 --shallow-since=@[0-9]+ origin \+[0-9a-f]{40}:refs/heads/main$' "$fx/jump-recovery") -ge 2 ]] || fail "large jump: missing date bound or force refspec"
+! grep -q -- '--filter=tree:0 --depth=' "$fx/jump-recovery" || fail "large jump: all-parent depth used"
+[[ $(grep -c -- '--depth=1 --filter=blob:none' "$fx/jump-recovery") == 2 && $(wc -l < "$fx/jump-init") == 2 ]] || fail "large jump: trees refetched or graph recreated"
 [[ $(git -C "$fx/ws" rev-list --first-parent --count refs/batch/main) == 500 ]] || fail "large jump: workspace deepened"
 
 # Off-main ancestry stays inconclusive with complete history AND with recent side-branch shallow boundaries.
@@ -1309,6 +1298,218 @@ basis_probe() (
   "$@"
 )
 
+# --- bounded merge-fanout regressions (also runnable without the mock site) -----------------------
+# Fifty recent PR branches fork at different points in 3000 old commits. Depth 500
+# reaches the entire DAG through second parents; a date window excludes those forks.
+setup
+python3 -I - "$fx/origin.git" <<'PYFANOUT'
+import subprocess, sys, time
+repo = sys.argv[1]
+now = int(time.time())
+lines = []
+for i in range(1, 3001):
+    lines.append(f"commit refs/heads/main\nmark :{i}\ncommitter t <t@t> {now-60*86400+i} +0000\ndata 4\nold\n"
+                 + ("from refs/heads/main^0\n" if i == 1 else f"from :{i-1}\n"))
+last = 3000
+for i in range(50):
+    pr, merge = 3001+2*i, 3002+2*i
+    lines.append(f"commit refs/heads/pr\nmark :{pr}\ncommitter t <t@t> {now+i} +0000\ndata 3\npr\nfrom :{1+60*i}\n")
+    lines.append(f"commit refs/heads/main\nmark :{merge}\ncommitter t <t@t> {now+i} +0000\ndata 6\nmerge\nfrom :{last}\nmerge :{pr}\n")
+    last = merge
+subprocess.run(['git', '-C', repo, 'fast-import', '--quiet'], input=''.join(lines).encode(), check=True)
+subprocess.run(['git', '-C', repo, 'update-ref', '-d', 'refs/heads/pr'], check=True)
+PYFANOUT
+base=$(omain); fanenv=$(git -C "$fx/origin.git" rev-parse main~40)
+# This is a separate local reproduction, never a network fetch from the real main.
+git init -q --bare "$fx/fan-depth"
+: > "$fx/fan-counts"
+for n in 1 5 50 500; do
+  git -C "$fx/fan-depth" fetch -q --no-tags --filter=tree:0 --depth="$n" "file://$fx/origin.git" '+main:refs/heads/main' 2>/dev/null || fail "fanout: depth reproduction fetch"
+  printf '%s %s %s\n' "$n" "$(git -C "$fx/fan-depth" rev-list --count --all)" "$(git -C "$fx/fan-depth" rev-list --count --first-parent --all)" >> "$fx/fan-counts"
+done
+[[ $(git -C "$fx/fan-depth" rev-list --count --all) == 3102 ]] || fail "fanout: all-parent depth did not reach old history"
+rm -rf "$fx/ws"; git clone -q --depth=1 --no-checkout --filter=blob:none --branch=main "file://$fx/origin.git" "$fx/ws" 2>/dev/null
+fan_probe() {
+  LIVE=$base; SEQ=(1); PATHS=(proofs/fanout.lean); SENV=("$fanenv"); ACC=("$(date +%s)"); BLOB=(unused)
+  basis_on_live > "$fx/fan-out" || return 1
+  [[ ${#HELD[@]} == 0 && -n $BASIS_REPO ]] || return 1
+  [[ $(git -C "$BASIS_REPO" rev-parse --is-shallow-repository) == true && -s $BASIS_REPO/shallow ]] || return 1
+  [[ ! -e $BASIS_REPO/objects/info/alternates ]] || return 1
+  [[ $(git -C "$BASIS_REPO" rev-list --count --all) == 99 ]] || return 1
+  (( $(git -C "$BASIS_REPO" rev-list --count --all) <= BASIS_MAX_COMMITS )) || return 1
+  # The graph never got any trees or blobs (env tree recovery uses WS).
+  ! git -C "$BASIS_REPO" cat-file --batch-all-objects --batch-check='%(objecttype)' 2>/dev/null | grep -qv '^commit$'
+}
+ACCEPT_MIRROR_HISTORY_COMMITS=128 basis_probe fan_probe || fail "fanout: bounded shallow graph failed"
+# The same fetch crosses a smaller cap: delete its graph, hold even a proven local
+# row, fetch no env trees, log the count, and never poison mirror.skip.
+cap_probe() {
+  log() { echo "$*" >> "$fx/cap-log"; }
+  LIVE=$base; SEQ=(1 2); PATHS=(proofs/overcap.lean proofs/localcap.lean); SENV=("$fanenv" "$base")
+  ACC=("$(date +%s)" "$(date +%s)"); BLOB=(unused local)
+  basis_on_live > "$fx/cap-out" || return 1
+  [[ ${HELD[*]} == '0 1' && -z $BASIS_REPO && ! -s $BC/mirror.skip ]] || return 1
+  [[ ${BASIS_CHECK[$fanenv:$LIVE]} == 2 && ${BASIS_CHECK[$base:$LIVE]} == 2 ]] || return 1
+  grep -q 'commits=99 cap=16: deleting graph, holding rows' "$fx/cap-log"
+}
+ACCEPT_MIRROR_HISTORY_COMMITS=16 basis_probe cap_probe || fail "fanout: oversized fetch did not hold"
+
+# Unproved envs must take no tree budget even when the graph cannot reach a saved
+# landing. A proven env and env == LIVE still pass; the unknown row stays retryable.
+unproved_probe() {
+  LIVE=$base; BASIS_KNOWN=2222222222222222222222222222222222222222
+  SEQ=(1 2 3); PATHS=(proofs/unproved.lean proofs/proven.lean proofs/current.lean)
+  SENV=(1111111111111111111111111111111111111111 "$fanenv" "$base")
+  ACC=("$(date +%s)" "$(date +%s)" "$(date +%s)"); BLOB=(unknown proven current)
+  basis_recover() { echo "$1" >> "$fx/unproved-tree"; return 2; }
+  basis_on_live > "$fx/unproved-out" || return 1
+  [[ ${HELD[*]} == 0 && ! -s $fx/unproved-tree && ! -s $BC/mirror.skip ]]
+}
+basis_probe unproved_probe || fail "unproved env: spent tree budget or blocked proven env"
+
+# Timeout a widening fetch only after one valid graph was installed. Preserve that
+# shallow graph/positive paths, remove the lock, retry the same window next pass,
+# persist the hint across script invocations, and reset it when LIVE changes.
+window_probe() {
+  LIVE=$base; local -A OLDEST=([$fanenv]=1 [1111111111111111111111111111111111111111]=2)
+  local calls=0 initial_repo="" next_hint=0 rc
+  timeout() {
+    if [[ " $* " == *" fetch "*" --filter=tree:0 "* ]]; then
+      calls=$((calls+1))
+      if (( calls > 1 )); then touch "$BASIS_REPO/shallow.lock" "$BASIS_REPO/refs/heads/main.lock"; return 124; fi
+    fi
+    command timeout "$@"
+  }
+  basis_graph && return 1
+  initial_repo=$BASIS_REPO; next_hint=$BASIS_WINDOW
+  [[ -n $initial_repo && -s $initial_repo/shallow && ! -e $initial_repo/shallow.lock && ! -e $initial_repo/refs/heads/main.lock && $next_hint == 172800 ]] || return 1
+  [[ ${BASIS_ANCESTOR[$fanenv:$LIVE]:-} == 1 ]] || return 1
+  BASIS_ATTEMPT=""; BASIS_LEFT=$BASIS_NETWORK_S
+  basis_graph && return 1
+  [[ $BASIS_REPO == "$initial_repo" && $BASIS_WINDOW == "$next_hint" && $calls == 3 ]] || return 1
+  basis_graph_discard; BASIS_LIVE=""; BASIS_ATTEMPT=""; BASIS_LEFT=$BASIS_NETWORK_S
+  basis_graph && return 1
+  [[ $BASIS_WINDOW == "$next_hint" ]] || return 1
+  LIVE=$fanenv; BASIS_ATTEMPT=""; BASIS_LEFT=$BASIS_NETWORK_S
+  basis_graph && return 1
+  [[ $BASIS_WINDOW == 86400 ]] || return 1
+}
+rm -f "$fx/bc/mirror.graph-window"
+basis_probe window_probe || fail "window retry: progress lost or latched across LIVE"
+
+# merge-base time is charged, and a new deadline cap is computed for each call.
+scan_budget_probe() {
+  LIVE=$base; local -A OLDEST=([1111111111111111111111111111111111111111]=1 [2222222222222222222222222222222222222222]=2)
+  local ticks=1800000000 calls=0 caps=""
+  date() { if [[ $* == +%s ]]; then echo "$ticks"; else command date "$@"; fi; }
+  timeout() {
+    if [[ " $* " == *" merge-base "* ]]; then
+      calls=$((calls+1)); caps+="$3 "; ticks=$((ticks+3)); return 1
+    fi
+    command timeout "$@"
+  }
+  BASIS_LEFT=20; deadline=$((ticks+65+5))
+  basis_scan "$WS" || :
+  [[ $calls == 2 && $caps == '5 2 ' && $BASIS_LEFT == 14 ]] || return 1
+  calls=0; caps=""; BASIS_LEFT=3; deadline=0
+  basis_scan "$WS" || :
+  [[ $calls == 1 && $caps == '3 ' && $BASIS_LEFT == 0 ]] || return 1
+  unset -f date timeout
+}
+basis_probe scan_budget_probe || fail "scan budget: merge-base uncharged or stale deadline"
+
+# A first-parent commit dated YEARS before the known/env anchor cuts both initial
+# date windows. Continue at that boundary, not at LIVE's fifty merged PR tips:
+# their forks sit in 3000 old commits, which must stay outside this small cap.
+setup
+python3 -I - "$fx/origin.git" "$fx/skew-known" <<'PYSKEW'
+import subprocess, sys, time
+repo, known_file = sys.argv[1:]
+now = int(time.time())
+lines = []
+for i in range(1, 3001):
+    lines.append(f"commit refs/heads/main\nmark :{i}\ncommitter t <t@t> {now-10*365*86400+i} +0000\ndata 4\nold\n"
+                 + ("from refs/heads/main^0\n" if i == 1 else f"from :{i-1}\n"))
+for i in range(3001, 3028):
+    stamp = now-3*365*86400 if i == 3026 else now-3600
+    lines.append(f"commit refs/heads/main\nmark :{i}\ncommitter t <t@t> {stamp} +0000\ndata 4\nnew\nfrom :{i-1}\n")
+last = 3027
+for i in range(50):
+    pr, merge = 3028+2*i, 3029+2*i
+    lines.append(f"commit refs/heads/pr\nmark :{pr}\ncommitter t <t@t> {now+i} +0000\ndata 3\npr\nfrom :{1+60*i}\n")
+    lines.append(f"commit refs/heads/main\nmark :{merge}\ncommitter t <t@t> {now+i} +0000\ndata 6\nmerge\nfrom :{last}\nmerge :{pr}\n")
+    last = merge
+subprocess.run(['git', '-C', repo, 'fast-import', '--quiet'], input=''.join(lines).encode(), check=True)
+subprocess.run(['git', '-C', repo, 'update-ref', '-d', 'refs/heads/pr'], check=True)
+with open(known_file, 'w') as out:
+    subprocess.run(['git', '-C', repo, 'rev-parse', 'main~76'], stdout=out, check=True)
+PYSKEW
+base=$(omain); skewknown=$(cat "$fx/skew-known")
+rm -rf "$fx/ws"; git clone -q --depth=1 --no-checkout --filter=blob:none --branch=main "file://$fx/origin.git" "$fx/ws" 2>/dev/null
+# The locally known committer date anchors the initial window, but cannot make
+# the intervening old-dated commit reachable by itself.
+git -C "$fx/ws" fetch -q --depth=1 --filter=blob:none --no-write-fetch-head origin "$skewknown" 2>/dev/null
+mkdir -p "$fx/bc"; printf '%s\n' "$skewknown" > "$fx/bc/mirror.last-main"
+skew_probe() {
+  LIVE=$base; SEQ=(1); PATHS=(proofs/skew.lean); SENV=("$skewknown"); ACC=("$(date +%s)"); BLOB=(unused)
+  local fetches=0 checks=0 steps=0 first_count=0 count max_count=0
+  timeout() {
+    local rc=0
+    if [[ " $* " == *" fetch "*" --filter=tree:0 "* ]]; then
+      fetches=$((fetches+1))
+      if [[ " $* " == *" --deepen=1 "* ]]; then
+        steps=$((steps+1))
+        [[ ${@: -1} != "$LIVE" && ${@: -1} == "$BASIS_BOUNDARY" ]] || return 1
+      fi
+    elif [[ " $* " == *" rev-list --count --all "* ]]; then
+      # Command substitution cannot mutate counters; record every validation.
+      echo check >> "$fx/skew-checks"
+    fi
+    command timeout "$@" || rc=$?
+    if [[ " $* " == *" fetch "*" --filter=tree:0 "* ]]; then
+      count=$(command git -C "$BASIS_REPO" rev-list --count --all) || return 1
+      (( first_count )) || first_count=$count
+      (( count <= max_count )) || max_count=$count
+    fi
+    return "$rc"
+  }
+  : > "$fx/skew-checks"
+  basis_on_live > "$fx/skew-out" || return 1
+  checks=$(wc -l < "$fx/skew-checks")
+  [[ ${#HELD[@]} == 0 && ${BASIS_ANCESTOR[$skewknown:$LIVE]:-} == 1 && $BASIS_ANCHOR_LIVE == "$LIVE" ]] || return 1
+  (( fetches == checks && steps >= 2 && first_count == 101 && max_count <= BASIS_MAX_COMMITS )) || return 1
+  [[ $(command git -C "$WS" rev-list --first-parent --count refs/heads/main) == 1 ]] || return 1
+  echo "old committer boundary: $steps steps, $fetches fetches/$checks cap checks, $max_count/$BASIS_MAX_COMMITS commits"
+  ! command git -C "$BASIS_REPO" cat-file --batch-all-objects --batch-check='%(objecttype)' 2>/dev/null | grep -qv '^commit$'
+}
+ACCEPT_MIRROR_HISTORY_COMMITS=160 basis_probe skew_probe || fail "old committer boundary: env not proved within cap, graph unchecked, or workspace deepened"
+
+# Crossing the cap on a CONTINUATION fetch holds the row and deletes the graph.
+skew_cap_probe() {
+  log() { echo "$*" >> "$fx/skew-cap-log"; }
+  LIVE=$base; SEQ=(1); PATHS=(proofs/skewcap.lean); SENV=("$skewknown"); ACC=("$(date +%s)"); BLOB=(unused)
+  basis_on_live > "$fx/skew-cap-out" || return 1
+  [[ ${HELD[*]} == 0 && -z $BASIS_REPO && ! -s $BC/mirror.skip ]] || return 1
+  grep -q 'cap=120: deleting graph, holding rows (commit_limit)' "$fx/skew-cap-log"
+}
+ACCEPT_MIRROR_HISTORY_COMMITS=120 basis_probe skew_cap_probe || fail "old committer boundary: continuation cap not enforced"
+
+# A bounded continuation timeout is a logged HOLD, with the prior graph intact.
+skew_budget_probe() {
+  log() { echo "$*" >> "$fx/skew-budget-log"; }
+  timeout() {
+    if [[ " $* " == *" fetch "*" --deepen=1 "* ]]; then return 124; fi
+    command timeout "$@"
+  }
+  LIVE=$base; SEQ=(1); PATHS=(proofs/skewbudget.lean); SENV=("$skewknown"); ACC=("$(date +%s)"); BLOB=(unused)
+  basis_on_live > "$fx/skew-budget-out" || return 1
+  [[ ${HELD[*]} == 0 && -n $BASIS_REPO && ! -s $BC/mirror.skip ]] || return 1
+  (( $(git -C "$BASIS_REPO" rev-list --count --all) <= BASIS_MAX_COMMITS )) || return 1
+  grep -q 'ancestry graph fetch budget reached: holding unresolved rows' "$fx/skew-budget-log"
+}
+ACCEPT_MIRROR_HISTORY_COMMITS=160 basis_probe skew_budget_probe || fail "old committer boundary: budget not held/logged"
+# --- end bounded merge-fanout regressions ---------------------------------------------------------
+
 # 121 distinct aged envs share a realistically slow graph fetch. Record the actual timeout allocations and boundary.
 SEED_OLD=1 setup; advance_main 721; base=$(omain); reclone
 mapfile -t manyenvs < <(git --git-dir="$fx/origin.git" rev-list --max-count=121 main~600)
@@ -1340,7 +1541,7 @@ many_probe() {
   [[ ${#HELD[@]} == 0 && ${#manyenvs[@]} == 121 ]] || { echo "held ${#HELD[@]} of ${#manyenvs[@]}"; return 1; }
 }
 PATH="$fx/bin:$PATH" basis_probe many_probe || fail "many envs: shared fetch starved valid aged envs"
-[[ $(grep -c -- '--filter=tree:0' "$fx/many-timeouts") == 2 && -s $fx/many-shallow ]] || fail "many envs: shared graph did not deepen once"
+[[ $(grep -c -- '--filter=tree:0' "$fx/many-timeouts") == 1 && -s $fx/many-shallow ]] || fail "many envs: shared date window not fetched once"
 awk '/ fetch / { if ($1 != "-k" || $2 != 5) exit 1; if (/--filter=tree:0/ && $3 < 60) exit 1; if (/--depth=1 / && ($3 < 1 || $3 > 60)) exit 1; }' "$fx/many-timeouts" || fail "many envs: fetch timeout allocation/grace"
 [[ $(head -1 "$fx/many-timeouts") == *--filter=tree:0* ]] || fail "many envs: graph did not get first budget allocation"
 # 100 local fast paths must not reduce the single missing env's tree allowance.
@@ -1397,7 +1598,7 @@ done
 [[ $held == 0 && $(head -1 "$fx/slow-tree-order") == "${slowenvs[0]}" ]] || fail "slow trees: starvation or not oldest first"
 rm -rf "$fx/bin"
 
-# Combined 80-second graph (two 40-second fetches) + 50-second trees used to leave every env with only 40 seconds.
+# Combined 80-second graph (one window fetch) + 50-second trees used to leave every env with only 40 seconds.
 # A deterministic clock models that latency while real Git installs trees only on a sufficient allowance.
 SEED_OLD=1 setup; advance_main 610; base=$(omain); reclone
 mapfile -t combinedenvs < <(git --git-dir="$fx/origin.git" rev-list --reverse --max-count=3 main~600)
@@ -1405,7 +1606,7 @@ mkdir -p "$fx/bin"; : > "$fx/combined-allocations"; date +%s > "$fx/combined-clo
 cat > "$fx/bin/timeout" <<EOF_TIMEOUT
 #!/usr/bin/env bash
 cost=0; kind=local
-if [[ " \$* " == *" fetch "*" --filter=tree:0 "* ]]; then cost=40; kind=graph
+if [[ " \$* " == *" fetch "*" --filter=tree:0 "* ]]; then cost=80; kind=graph
 elif [[ " \$* " == *" fetch "*" --depth=1 "* ]]; then cost=50; kind=tree; fi
 if (( cost )); then
   cap=\$3
@@ -1433,7 +1634,7 @@ for pass in 1 2 3; do
   PATH="$fx/bin:$PATH" basis_probe combined_probe || fail "combined latency: basis failed"
   [[ $(cat "$fx/combined-held") == "$((3-pass))" && ! -s $fx/bc/mirror.skip ]] || fail "combined latency: envs stalled on pass $pass"
 done
-awk '$1 == "graph" { if ($2 != 90 && $2 != 50) exit 1; first=1; next } first && $1 == "tree" { if ($2 != 60) exit 1; first=0; n++ } END { if (n != 3) exit 1 }' "$fx/combined-allocations" || fail "combined latency: full env attempt not reserved"
+awk '$1 == "graph" { if ($2 != 90) exit 1; first=1; next } first && $1 == "tree" { if ($2 != 60) exit 1; first=0; n++ } END { if (n != 3) exit 1 }' "$fx/combined-allocations" || fail "combined latency: full env attempt not reserved"
 [[ $(awk '$1 == "tree" && $2 == 60 {print $3}' "$fx/combined-allocations") == "$(printf '%s\n' "${combinedenvs[@]}")" ]] || fail "combined latency: not oldest first"
 reclone; : > "$fx/combined-allocations"
 PATH="$fx/bin:$PATH" ACCEPT_MIRROR_ENV_S=120 basis_probe combined_probe || fail "combined latency: configured allowance failed"
@@ -1442,7 +1643,7 @@ PATH="$fx/bin:$PATH" ACCEPT_MIRROR_ENV_S=120 basis_probe combined_probe || fail 
 cat > "$fx/bin/git" <<EOF_GIT
 #!/usr/bin/env bash
 if [[ " \$* " == *" init "*"mirror-ancestry."* ]]; then
-  now=\$(cat "$fx/combined-clock"); echo \$((now+20)) > "$fx/combined-clock"
+  now=\$(cat "$fx/combined-clock"); echo \$((now+5)) > "$fx/combined-clock"
 fi
 exec "$REALGIT" "\$@"
 EOF_GIT
@@ -1456,12 +1657,13 @@ PATH="$fx/bin:$PATH" COMBINED_DEADLINE=1 basis_probe combined_probe || fail "com
 [[ $(cat "$fx/combined-held") == 3 && $(awk '$1 == "tree" {print $2}' "$fx/combined-allocations") == 20 ]] || fail "combined latency: deadline did not cap reserved attempt"
 rm -rf "$fx/bin"
 
-# Two full 60s failures after two 5s graph fetches leave only 25s for a healthy 40s env. Only the full failures move
+# Two full 60s failures after one 10s graph fetch leave only 25s for a healthy 40s env. Only the full failures move
 # to tier 1: the healthy env gets a full attempt next pass in the SAME job, with all rows retained.
 GIT_COMMITTER_DATE="$(date -u -d '2 hours ago' +%Y-%m-%dT%H:%M:%SZ)" SEED_OLD=1 setup
 goodenv=$ENV0; advance_main 610; base=$(omain); reclone
+deadenvs=()
 for i in 1 2; do
-  deadenv=$(printf '%040d' "$i")
+  deadenv=$(git -C "$fx/origin.git" rev-parse "main~$((600+i))"); deadenvs+=("$deadenv")
   AGO=$((50*3600-i)) row "$i" "proofs/dead$i.lean" "dead" ".env_commit = \"$deadenv\""
 done
 AGO=$((49*3600)) row 3 proofs/budget_good.lean "healthy"
@@ -1476,7 +1678,7 @@ EOF_DATE
   cat > "$fx/bin/timeout" <<EOF_TIMEOUT
 #!/usr/bin/env bash
 cost=0; bad=0
-if [[ " \$* " == *" fetch "*" --filter=tree:0 "* ]]; then cost=${BUDGET_GRAPH_COST:-5}
+if [[ " \$* " == *" fetch "*" --filter=tree:0 "* ]]; then cost=${BUDGET_GRAPH_COST:-10}
 elif [[ " \$* " == *" fetch "*" --depth=1 "* ]]; then
   echo "\$3 \${@: -1}" >> "$fx/job-attempts"
   if [[ \${@: -1} == "$goodenv" ]]; then cost=40; else cost=60; bad=1; fi
@@ -1496,7 +1698,7 @@ PATH="$fx/bin:$PATH" run
 [[ $RC == 0 && ! -s $fx/bc/mirror.skip && ! -s $MOCK_SITE/mirrored.log ]] || fail "partial budget: first pass skipped/reported"
 [[ ! -s $MOCK_SITE/mirror_requeued.log ]] || fail "partial budget: inconclusive rows requeued"
 [[ $(tail -1 "$fx/job-attempts") == "25 $goodenv" ]] || fail "partial budget: healthy env not truncated to 25s"
-[[ $(sort "$fx/bc/mirror.basis-failed") == "$(printf '%040d\n' 1 2)" ]] || fail "partial budget: full failures not recorded, or truncated env demoted"
+[[ $(sort "$fx/bc/mirror.basis-failed") == "$(printf '%s\n' "${deadenvs[@]}" | sort)" ]] || fail "partial budget: full failures not recorded, or truncated env demoted"
 : > "$fx/job-attempts"
 PATH="$fx/bin:$PATH" run
 [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/budget_good.lean ' && ! -s $fx/bc/mirror.skip ]] || fail "partial budget: healthy row not retried"
@@ -1510,17 +1712,19 @@ done
 rm -rf "$fx/bin"
 
 # Old acceptances stay eligible. A previous full failure moves behind an untried env,
-# independent of age; no seven-day scheduling cap remains.
+# independent of age; no seven-day scheduling cap remains. Both envs must first be
+# proved: two date windows plus one continuation cost 30s, leaving full tree attempts
+# for the healthy env (40s) and the previously failed env (60s) within the 155s budget.
 GIT_COMMITTER_DATE="$(date -u -d '30 days ago' +%Y-%m-%dT%H:%M:%SZ)" SEED_OLD=1 setup
 goodenv=$ENV0; advance_main 610; base=$(omain); reclone
-deadenv=1111111111111111111111111111111111111111
+deadenv=$(git -C "$fx/origin.git" rev-parse main~600)
 AGO=$((40*86400)) row 1 proofs/failed_old.lean "stalled" ".env_commit = \"$deadenv\""
 AGO=$((30*86400)) row 2 proofs/old_budget.lean "healthy"
 mkdir -p "$fx/bc"; printf '%s\n' "$deadenv" > "$fx/bc/mirror.basis-failed"
-publish; BUDGET_GRAPH_COST=40 budget_clock
+publish; BUDGET_GRAPH_COST=10 budget_clock
 PATH="$fx/bin:$PATH" run
 [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/old_budget.lean ' && ! -s $fx/bc/mirror.skip ]] || fail "tree tiers: old healthy env starved"
-[[ $(head -1 "$fx/job-attempts") == "60 $goodenv" && $(tail -1 "$fx/job-attempts") == "35 $deadenv" ]] || fail "tree tiers: failed env not last"
+[[ $(cat "$fx/job-attempts") == "$(printf '60 %s\n60 %s\n' "$goodenv" "$deadenv")" ]] || fail "tree tiers: proven healthy env not first / failed env not last"
 grep -q 'receipt 1 (proofs/failed_old.lean): basis_unchecked' "$fx/err" || fail "tree tiers: failed env not held"
 rm -rf "$fx/bin"
 
@@ -1613,7 +1817,10 @@ perf_probe() {
   [[ ${#BASIS_WATCHED[@]} == 2000 ]] || return 1
   LIVE=$nextlive; BASIS_LEFT=0
   basis_on_live >> "$fx/perf-out"
-  [[ ${#HELD[@]} == 0 && $BASIS_LEFT == "$BASIS_NETWORK_S" && ${#BASIS_TREE[@]} == 3 ]] || return 1
+  # The new LIVE resets the exhausted budget, then charges its local Git checks.
+  # Crossing a wall-clock second must not look like a lost reset.
+  [[ ${#HELD[@]} == 0 && ${#BASIS_TREE[@]} == 3 ]] &&
+    (( BASIS_LEFT > 0 && BASIS_LEFT <= BASIS_NETWORK_S )) || return 1
   echo "basis performance: 2,000 rows, 3 envs, 2 LIVEs, $((SECONDS-start))s, $(wc -l < "$fx/perf-git") Git calls"
 }
 PATH="$fx/bin:$PATH" basis_probe perf_probe || fail "performance: 2,000 rows held/cache or retry budget lost"
@@ -1630,18 +1837,41 @@ bogus_date_probe() {
 }
 basis_probe bogus_date_probe || fail "bogus date: current env unnecessarily held/fetched"
 
-setup; advance_main 600; base=$(omain); reclone
-row 1 proofs/grapherror.lean "error"; publish
-mkdir -p "$fx/bin"
-cat > "$fx/bin/git" <<EOF_GIT
+for watched in unchanged changed; do
+  setup
+  [[ $watched != changed ]] || onmain "watched change" "statements/grapherror.lean=changed"
+  advance_main 600; base=$(omain); reclone
+  row 1 proofs/grapherror.lean "error"; publish
+  mkdir -p "$fx/bin"; rm -f "$fx/merge-base-error"
+  cat > "$fx/bin/git" <<EOF_GIT
 #!/usr/bin/env bash
-if [[ " \$* " == *"mirror-ancestry."*" merge-base "* ]]; then exit 128; fi
+if [[ " \$* " == *"mirror-ancestry."*" merge-base "* ]]; then
+  echo error >> "$fx/merge-base-error"; exit 128
+fi
 exec "$REALGIT" "\$@"
 EOF_GIT
-chmod +x "$fx/bin/git"; PATH="$fx/bin:$PATH" run
-[[ $RC == 0 && $(omain) == "$base" && ! -s $fx/bc/mirror.skip ]] || fail "merge-base 128: skipped/mirrored"
-grep -q basis_unchecked "$fx/err" || fail "merge-base 128: not held"
-rm -rf "$fx/bin"
+  chmod +x "$fx/bin/git"; PATH="$fx/bin:$PATH" run
+  [[ $RC == 0 && $(omain) == "$base" && ! -s $fx/bc/mirror.skip && ! -s $MOCK_SITE/mirrored.log ]] || fail "merge-base 128 ($watched): skipped/mirrored"
+  [[ -s $fx/merge-base-error ]] || fail "merge-base 128 ($watched): error path bypassed"
+  grep -q 'basis_unchecked.*history_error' "$fx/err" || fail "merge-base 128 ($watched): not held"
+  rm -rf "$fx/bin"; run
+  if [[ $watched == changed ]]; then
+    # Ancestry recovery proves the watched change, but the workspace still has
+    # only 500 first parents: it cannot rule out this receipt's earlier landing.
+    [[ $RC == 0 && $(omain) == "$base" && ! -s "$fx/bc/mirror.skip" && ! -s "$MOCK_SITE/mirrored.log" && ! -s "$MOCK_SITE/mirror_requeued.log" ]] || fail "merge-base retry: incomplete landing history finalized/requeued"
+    grep -q 'receipt 1: basis changed but landing history incomplete: left pending' "$fx/err" || fail "merge-base retry: watched change not found after recovery"
+    # Keep the graph regression's definitive classification check independently
+    # of that credit-side recovery hold, using the same real env/LIVE trees.
+    changed_retry_probe() {
+      LIVE=$base; SEQ=(1); PATHS=(proofs/grapherror.lean); SENV=("$ENV0"); ACC=("$(date +%s)"); BLOB=(unused)
+      basis_on_live > "$fx/changed-retry-out" || return 1
+      [[ ${HELD[*]} == 0 && $(cut -f3 "$BC/mirror.skip") == basis_changed ]]
+    }
+    basis_probe changed_retry_probe || fail "merge-base retry: watched change not classified after recovery"
+  else
+    [[ $RC == 0 && $(landed_files "$base" "$(omain)") == 'proofs/grapherror.lean ' ]] || fail "merge-base retry: unchanged row not recovered"
+  fi
+done
 
 # --- 15. the run's deadline before the push: no more rounds, the cursor kept --------------------------------------------
 setup; row 1 proofs/p1.lean "1"; row 2 proofs/p2.lean "2"; row 3 proofs/p3.lean "3"; publish
@@ -1695,7 +1925,12 @@ ACCEPT_MIRROR_MAX=2 ACCEPT_MIRROR_ROUNDS=20 run
 [[ $(jq -s '[.[] | select(.action == "mirror_pending") | .after // 0] | map(select(. == 0)) | length' "$MOCK_SITE/requests.log") == 1 ]] || fail "wrap, from the cursor 2: not once: $(jq -sc '[.[] | .after]' "$MOCK_SITE/requests.log")"
 
 # --- 19. where conflicting bytes came from: one budget for the run, not 60 s per conflict -------------------------------
-setup; row 1 statements/a.lean "x"; row 2 proofs/old.lean "y"; row 3 proofs/pr.lean "z"; row 4 proofs/ok.lean "ok"; publish
+setup
+# All three rows must reach conflict provenance. A tiny incumbent is already_proved
+# at the earlier length gate, so use a proof with room for a 20-character improvement.
+onmain "long incumbent for conflict lookup" "proofs/old.lean=a sufficiently long incumbent proof for a shorter candidate"
+main0=$(omain); ENV0=$main0
+row 1 statements/a.lean "x"; row 2 proofs/old.lean "y"; row 3 proofs/pr.lean "z"; row 4 proofs/ok.lean "ok"; publish
 mkdir -p "$fx/bin"
 cat > "$fx/bin/git" <<EOF
 #!/usr/bin/env bash
@@ -1709,6 +1944,7 @@ t1=$(( $(date +%s) - t0 ))
 [[ $RC == 0 && $(landed_files "$main0" "$(omain)") == "proofs/ok.lean " ]] || fail "origin budget: ($RC) the other file not landed"
 (( t1 < 11 )) || fail "origin budget: took ${t1}s for 3 conflicts with 5 s to spend on them"
 [[ $(grep -c 'mirror_conflict' "$fx/err") -ge 3 && $(grep -c '^::warning title=Accept mirror conflict' "$fx/out") == 3 ]] || fail "origin budget: a conflict not noted: $(cat "$fx/out")"
+[[ $(jq -c '[.seqs, .reason]' "$MOCK_SITE/mirror_requeued.log") == '[[1,2,3],"mirror_conflict"]' && $(jq -c '.seqs' "$MOCK_SITE/mirrored.log") == '[4]' ]] || fail "origin budget: conflicts not requeued or credited"
 grep -q "not looked up" "$fx/out" || fail "origin budget: not said: $(cat "$fx/out")"
 rm -rf "${fx:?}/bin"
 
@@ -1813,12 +2049,12 @@ print([s for s in J["steps"] if s.get("name", "").startswith(sys.argv[2])][0]["r
 PY
 }
 wf=$fx/wf; rm -rf "$wf"; mkdir -p "$wf/tools" "$wf/bin"
-printf '%s\n' 'echo call >> "$WFLOG"; exit "${STUB_RC:-0}"' > "$wf/tools/accept_mirror.sh"
+printf '%s\n' 'echo "call:${ACCEPT_MIRROR_REPORT_ONLY:-0}" >> "$WFLOG"; exit "${STUB_RC:-0}"' > "$wf/tools/accept_mirror.sh"
 { echo 'clock=1000000000; date() { echo "$clock"; }; sleep() { echo "sleep $1" >> "$WFLOG"; clock=$(( clock + $1 )); }'; step "Mirror the accepted files"; } > "$wf/loop.sh"
 for rc in 0 3 5 1; do
   rm -f "$wf/log"; got=0
   (cd "$wf" && WFLOG="$wf/log" STUB_RC=$rc MIRROR_T0=1000000000 RUNNER_TEMP="$wf/rt" timeout 30 bash --noprofile --norc -eo pipefail loop.sh) > /dev/null 2>&1 || got=$?
-  n=$(grep -c '^call$' "$wf/log"); z=$(grep -c '^sleep 300$' "$wf/log")
+  n=$(grep -c '^call:0$' "$wf/log"); z=$(grep -c '^sleep 300$' "$wf/log")
   if (( rc == 1 )); then [[ $got == 1 && $n == 1 && $z == 0 ]] || fail "loop rc 1: exit $got, $n calls, $z sleeps"
   else [[ $got == 0 && $n -ge 20 && $z == "$n" ]] || fail "loop rc $rc: exit $got, $n calls, $z sleeps (a tight loop, or a failure)"; fi
 done
@@ -1826,8 +2062,8 @@ done
 mkdir -p "$wf/rt/mirror/bc"; echo '{}' > "$wf/rt/mirror/bc/mirror.report-pending.json"
 rm -f "$wf/log"; got=0
 (cd "$wf" && WFLOG="$wf/log" STUB_RC=5 MIRROR_T0=1000000000 RUNNER_TEMP="$wf/rt" timeout 30 bash --noprofile --norc -eo pipefail loop.sh) >/dev/null 2>&1 || got=$?
-n=$(grep -c '^call$' "$wf/log"); z=$(grep -c '^sleep 300$' "$wf/log")
-[[ $got == 0 && $n == $((z+1)) ]] || fail "turnover: no final report drain"
+n=$(grep -c '^call:0$' "$wf/log"); z=$(grep -c '^sleep 300$' "$wf/log")
+[[ $got == 0 && $n -ge 20 && $n == "$z" && $(grep -c '^call:1$' "$wf/log") == 1 && $(tail -1 "$wf/log") == 'call:1' ]] || fail "turnover: no final report-only drain"
 rm -f "$wf/rt/mirror/bc/mirror.report-pending.json"
 cat > "$wf/bin/git" <<EOF
 #!/usr/bin/env bash
