@@ -10,11 +10,26 @@ back with the queue's `mirrored` action (the site then sets `mirror_state = 'don
 Mirroring never changes credit or points and never rewrites the receipt chain. It copies bytes the site has already
 decided on and reports where they are.
 
-## Remaining limitation
+## Known issues
 
-The workspace clone and `fetch_main` still use all-parent `--depth=500`; this is **not** a 500-commit cap and
-merge fan-out can make that workspace large. The bounded recovery graph described below is separate. Changing
-the workflow clone and the merger's workspace history requirements is outside this graph fix.
+From the r14 reviews (fresh Codex LGTM, Neon CHANGES 4). Neither found a content or wrong-skip P1: no path lands wrong
+content or skip-lists a valid row. All are liveness, and the first two can hold most rows on a main as busy as the real
+one, so fix them before go-live:
+
+- The first 24-hour window can exceed `ACCEPT_MIRROR_HISTORY_COMMITS` (32000) on a busy main (~4,000 first-parent
+  commits/hour gives ~96,000), and an over-cap graph then holds the whole batch, even `env_commit == LIVE` and rows the
+  workspace already proved. Fix: start from a small window around the nearest usable anchor, narrow an oversized
+  window before retrying, and never let a blocked graph veto ancestry proved elsewhere.
+- One-generation `--deepen=1` continuation past an old-dated first-parent commit is too slow for the 90-second
+  budget, and progress is lost on retry because the next `--shallow-since` fetch re-shallows the repo. Fix: larger
+  bounded steps, and resume saved continuation progress across passes.
+- `basis_scan` still runs one `merge-base --is-ancestor` (plus `cat-file -e`) per env per scan. Fix: one charged
+  `rev-list LIVE` pass matched against all envs.
+- The workspace clone (`batch-pr.yml`, `--depth 500`) and `fetch_main` (`--depth=500`) use all-parent depth with
+  `--filter=blob:none`, so on real main they can pull nearly all ~385k commits and their trees and hit the job's
+  7-minute cap. The separate graph cannot protect a clone that never completes. Fix: a bounded workspace fetch
+  (`--depth=1` or a small capped window), getting the merger's history needs from the bounded graph.
+- (P2) Reaching the first-parent root counts as complete even when a merged side branch is still shallow.
 
 ## Go-live preconditions
 
