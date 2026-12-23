@@ -10,6 +10,24 @@ back with the queue's `mirrored` action (the site then sets `mirror_state = 'don
 Mirroring never changes credit or points and never rewrites the receipt chain. It copies bytes the site has already
 decided on and reports where they are.
 
+## Known issues
+
+From the r13 reviews (fresh Codex LGTM, Neon CHANGES 3); none lands wrong content or skip-lists a valid row. All are
+liveness only: a valid row can stay held, surfaced by the `held_over_24h=<count> oldest_held_h=<hours>` line.
+
+- Deepening loses progress on timeout (Codex): a timed-out deeper fetch deletes the graph and the next pass starts from
+  500 again, so a row needing a depth the budget never reaches stays held. Fix: keep a next-depth hint across passes.
+- An unreached older saved landing blocks rows whose own env is already reachable (Codex): `basis_scan` returns before
+  checking envs when `mirror.last-main` is not found, even for `env_commit == LIVE`. Fix: a positively reachable env
+  is its own anchor.
+- Unproved envs spend the tree-fetch budget (Neon): tree recovery runs for envs without proven ancestry, so unprovable
+  held rows can starve a proven one. Fix: fetch trees only for envs with proven ancestry on this LIVE.
+- `BASIS_DEPTH` latches to the deepest depth an unprovable row drove it to (Neon): later LIVE retries and rounds skip
+  the shallow depths and go straight to the huge fetch. Fix: restart from the shallow depth per LIVE.
+- `basis_scan` runs one `merge-base` per unresolved env per depth step without charging the budget or re-checking the
+  deadline (Neon, and Codex P2): a large batch can overrun. Fix: one batched reachability query per depth and
+  recompute the remaining time inside the loop.
+
 ## Go-live preconditions
 
 Keep the receipt/row sequence check (`rcs == rseq`, enforced by this script) and the `flagged_on LIVE` gate in the
