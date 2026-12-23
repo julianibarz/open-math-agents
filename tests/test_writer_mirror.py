@@ -116,6 +116,33 @@ class MirrorTest(unittest.TestCase):
             self.m.refresh()
         self.assertEqual(self.m.tips(), self.tips)
 
+    def test_cold_control_off_checkout_can_resume_after_bundle_refresh(self):
+        publisher = self.publisher()
+        publisher.repo = self.root / 'cold/repo'
+        publisher.mirror = mirror.Mirror(publisher.repo)
+        plan = self.plan()
+        real_git = mirror.git
+
+        def git(repo, *args, **kwargs):
+            return (self.remote.as_uri() if Path(repo) == self.root / 'base'
+                    else real_git(repo, *args, **kwargs))
+
+        with patch.object(writer, 'publisher_control', return_value=None), \
+                patch.object(writer, 'current_plan', return_value=plan), \
+                patch.object(mirror, 'inherit_auth'), \
+                patch.object(publisher.mirror, 'refresh', side_effect=mirror.Hold('mirror down')) as refresh, \
+                patch.object(publisher, 'recover'), patch.object(mirror, 'git', side_effect=git):
+            # The dispatcher supplies only the local origin URL during cold recovery.
+            self.assertEqual(publisher.step(), 10)
+            refresh.assert_not_called()
+        publisher.mirror.refresh()
+        self.assertEqual(writer.checkout_inputs(publisher.repo, self.tips, []), [])
+        self.assertEqual(self.g(publisher.repo, 'rev-parse', 'HEAD'), self.main)
+        self.assertEqual(self.g(publisher.repo, 'config', '--get', 'core.sparseCheckout'), 'true')
+        self.assertIn('!/proofs/', (publisher.repo / '.git/info/sparse-checkout').read_text())
+        self.assertTrue((publisher.repo / 'tools/merge_by_git').is_file())
+        self.assertEqual(self.g(publisher.repo, 'remote', 'get-url', 'origin'), self.remote.as_uri())
+
     def test_stale_manifest_holds_even_persistent_repo_without_origin_fallback(self):
         self.manifest['fetched_at'] = time.time() - 21601
         self.save_manifest()
@@ -319,6 +346,7 @@ class MirrorTest(unittest.TestCase):
         self.assertEqual(self.g(self.remote, 'rev-parse', writer.MAIN), foreign)
         self.assertNotEqual(self.g(self.remote, 'rev-parse', writer.OWNER), self.owner)
         self.assertFalse((self.root / 'writer-block-main').exists())
+        self.assertFalse((self.root / writer.HANDOFF_DEADLINE).exists())
         self.assertLess(clock.read()[1], time.time() + 2)
 
     def test_push_timeout_unknown_keeps_stage_barrier_and_deadline(self):
@@ -330,6 +358,7 @@ class MirrorTest(unittest.TestCase):
         self.assertEqual(pending, plan)
         self.assertFalse(any('DELETE FROM' in q for q in queries))
         self.assertTrue((self.root / 'writer-block-main').exists())
+        self.assertTrue((self.root / writer.HANDOFF_DEADLINE).exists())
         self.assertGreater(clock.read()[1], time.time() + 150)
 
     def test_push_timeout_after_landing_confirms_and_recovery_uses_local_chain(self):
@@ -340,6 +369,7 @@ class MirrorTest(unittest.TestCase):
         result, pending, _, _ = self.push_fixture(lost_reply, plan, expect_confirm=True)
         self.assertTrue(result)
         self.assertIsNone(pending)
+        self.assertFalse((self.root / writer.HANDOFF_DEADLINE).exists())
         tips = self.m.tips()
         descendant = self.g(self.repo, 'commit-tree', self.main + '^{tree}', '-p', plan['main_after'], '-m', 'next')
         tips[writer.MAIN] = descendant

@@ -2476,7 +2476,7 @@ def lane_already_proved(repo, main, row, chain, trees=None):
         result = subprocess.run([sys.executable, '-I', 'tools/lint.py', '--base-paths', path],
                                 cwd=repo, capture_output=True, text=True, timeout=30, check=True,
                                 env={**os.environ, 'GIT_NO_LAZY_FETCH': '1'})
-        paths = result.stdout.splitlines()
+        paths = [p for p in result.stdout.splitlines() if p]
         if not paths:
             continue
         if paths[0] != path or any(not PATH.fullmatch(p) for p in paths):
@@ -2769,6 +2769,8 @@ def _publish_chain(repo, plan, root, transport, gap, kill, clock, gate=None):
             lift = False  # (the store unreadable: counted as staged)
         if lift:
             barrier.unlink(missing_ok=True)
+            if writer_mirror.enabled():
+                (root / HANDOFF_DEADLINE).unlink(missing_ok=True)
 
 
 def stale_checkout_lock(repo):
@@ -3064,18 +3066,15 @@ class SolePublisher:
         """One loop pass. A drained mirror idles; the legacy publisher exits."""
         self.clamp_backoff()
         config = publisher_control(self.root, self.deadline)
-        if self.mirror is not None and config is None and (self.root / HANDOFF_DEADLINE).exists():
-            if time.time() >= mirror_barrier(self.root):
+        if self.mirror is not None and config is None:
+            self.tips = None  # Ordinary writers may advance main throughout the handoff.
+            if (self.root / HANDOFF_DEADLINE).exists() and time.time() >= mirror_barrier(self.root):
                 # An old push cannot still run. Keep its plan/credit evidence
                 # for later reconciliation, but never fence ordinary writers
                 # after handing main back, even if the store/mirror is down.
                 for name in LEGACY_WRITER_FILES:
                     (self.root / name).unlink(missing_ok=True)
-                try:
-                    self.heartbeat.close()
-                except (OSError, RuntimeError, subprocess.SubprocessError):
-                    pass
-                return 5
+                # Expiry releases the barrier, not recovery or the drain below.
         if config is None and (self.mirror is None or self.inflight is not None):
             # The ordinary-writer barrier (writer-block-main, as the dedicated writer's): with the switch off the
             # ordinary writers no longer stand aside (merger_publisher_use is false), so they wait until a staged
@@ -3207,6 +3206,8 @@ class SolePublisher:
         # No staged attempt: the dedicated writer's coordination files have no meaning with one writer.
         for name in LEGACY_WRITER_FILES:
             (self.root / name).unlink(missing_ok=True)
+        if self.mirror is not None:
+            (self.root / HANDOFF_DEADLINE).unlink(missing_ok=True)
 
     def adopt_confirmed(self, tips):
         """A lost confirm() reply: the push landed and confirm() committed, but this process never saw the answer. The
@@ -3236,7 +3237,7 @@ class SolePublisher:
     def recover(self, plan):
         """A staged attempt from a lost reply or a previous process: reconcile it or fence it (028 semantics), under the
         runner's main lock (as the dedicated writer's recovery): no ordinary push runs between the read of the remote
-        and the fence, and none starts once the switch is off while the attempt is unresolved (the barrier)."""
+        and the fence. Mirror handoff expiry lifts the barrier and allows only reconciliation, not a new fence."""
         if self.mirror is not None:
             self.inflight, self.tips = plan, None
             # Bundle downloads/maintenance must not hold the shared main lock.
@@ -3255,7 +3256,6 @@ class SolePublisher:
                     and (self.root / HANDOFF_DEADLINE).exists()
                     and time.time() >= mirror_barrier(self.root)):
                 self.barrier(False)
-                return  # A slow refresh must not fence main after the handoff expired.
             try:
                 self.recovering = self.mirror is not None
                 self._recover(plan)
@@ -3289,6 +3289,10 @@ class SolePublisher:
             self.settled(plan, tips)
             return
         if tips[OWNER] in (plan['owner_before'], plan['owner_after']):
+            if (self.mirror is not None and publisher_control(self.root, self.deadline) is None
+                    and (root / HANDOFF_DEADLINE).exists() and time.time() >= mirror_barrier(root)):
+                self.barrier(False)
+                return  # Still reconcile after handoff, but never fence ordinary writers.
             if self.owner and self.owner != tips[OWNER]:
                 raise RuntimeError('publisher lost ownership')
             self.owner = fence(repo, tips)
@@ -3303,6 +3307,9 @@ class SolePublisher:
         if store(f"SELECT merger_handoff.release_fenced({literal(self.owner)}, "
                  f"{literal(tips[JOURNAL]) if tips[JOURNAL] else 'NULL'});") == 't':
             self.inflight = None
+            if self.mirror is not None:
+                self.barrier(False)
+                (root / HANDOFF_DEADLINE).unlink(missing_ok=True)
         elif self.mirror is not None:
             self.log('recovery fence not yet settled; attempt retained, retry in 10s')
 
@@ -3337,6 +3344,9 @@ class SolePublisher:
 
     def settled(self, plan, observed=None, *, finalize=True, observed_at=None):
         self.inflight = None
+        if self.mirror is not None:
+            self.barrier(False)
+            (self.root / HANDOFF_DEADLINE).unlink(missing_ok=True)
         if self.mirror is not None and finalize and observed is not None:
             # Planned/cached tips are insufficient evidence for Build C's journal.
             self.finalize_confirmed(observed, observed_at=observed_at)
@@ -3367,6 +3377,8 @@ class SolePublisher:
         self.save_fetch_waits()
         if current_plan() is None:
             self.barrier(False)  # Nothing staged, nothing undecided of the publisher's: ordinary publication resumes.
+            if self.mirror is not None:
+                (self.root / HANDOFF_DEADLINE).unlink(missing_ok=True)
             self.drained = True
         self.log(f'control off: admission closed, {len(rows)} reviews and {len(lanes)} lane rows returned; '
                  'the ordinary path resumes')

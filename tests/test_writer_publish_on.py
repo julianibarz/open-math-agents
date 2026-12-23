@@ -75,6 +75,13 @@ class PublisherOnTests(unittest.TestCase):
         self.assertEqual(writer.lane_inputs_problem(self.repo, main, row, {}, set()),
                          'already-proved proofs/B.lean')
 
+    def test_statement_rows_do_not_abort_batch_or_site_siblings(self):
+        for lane in ('batch', 'site'):
+            with self.subTest(lane=lane):
+                rows = [self.row('statements/X.lean', lane), self.row('proofs/B.lean', lane)]
+                self.assertEqual([writer.lane_inputs_problem(self.repo, self.empty, row, {}, set())
+                                  for row in rows], [None, None])
+
     def test_prior_member_in_same_push_counts_as_proved(self):
         row = self.row('proofs/B.lean')
         self.assertEqual(writer.lane_inputs_problem(self.repo, self.empty, row,

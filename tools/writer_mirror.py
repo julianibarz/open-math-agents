@@ -459,6 +459,14 @@ class Mirror:
                     '+refs/heads/*:refs/oma-bundle/*', timeout=900)
                 marker.touch()
         git(self.repo, 'cat-file', '-e', tip + '^{commit}')
+        if enabled():
+            try:
+                git(self.repo, 'rev-parse', '--verify', 'HEAD')
+            except GitFailure:
+                # Control-off recovery can initialize only Git + origin while
+                # bundles are unavailable. Finish that checkout on re-enable.
+                git(self.repo, 'sparse-checkout', 'set', '--no-cone', '/*', '!/proofs/')
+                git(self.repo, 'switch', '--quiet', '--detach', tip)
         if git(self.repo, 'rev-parse', '--is-shallow-repository') != 'false':
             # R1 could import shallow PR boundaries. Clear them only when the
             # imported bundle actually supplies every reachable object/parent.
