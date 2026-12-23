@@ -17,7 +17,7 @@ import random
 import re
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 import threading
 import time
 import uuid
@@ -42,12 +42,12 @@ REFS = (MAIN, JOURNAL, OWNER)
 SCAN_LIMIT = 1536
 SWITCH_SECONDS = 150
 MAIN_LOCK = Path('/tmp/oma-git-merge-main.lock')  # One push to main at a time on this runner (git_merge.sh's lock 8).
-HANDOFF_SECONDS = 330  # Startup minimum; a byte-scaled mirror push stamps its kill + 30 s instead when longer.
+HANDOFF_SECONDS = 330  # Floor; a large staged pack gets its byte-scaled push kill + 30 s.
 HANDOFF_DEADLINE = 'publisher-handoff-until'
 
 
 def mirror_barrier(root, *, pushing=False, kill=0):
-    """A persistent, non-renewing handoff deadline; only a new push renews it."""
+    """A persistent handoff deadline, fixed before staging; recovery never renews it."""
     deadline = root / HANDOFF_DEADLINE
     if pushing or not deadline.exists():
         write(deadline, f'{int(time.time()) + max(HANDOFF_SECONDS, kill + 30)}\n')
@@ -1590,9 +1590,28 @@ def member_cap(width):
     return FRONTIER_LIMIT if writer_mirror.enabled() else LEGACY_MEMBERS if width <= CHAIN_WIDTH else FRONTIER_LIMIT
 
 
-def turn_kill(kill, commits):
+def turn_kill(kill, commits, byte_count=None):
     """Width-based push budget, then mirror-only byte scaling (including the width ceiling)."""
-    return writer_mirror.turn_timeout(max(kill, min(PUSH_KILL_MAX, scaled(kill, commits))))
+    seconds = max(kill, min(PUSH_KILL_MAX, scaled(kill, commits)))
+    if writer_mirror.enabled() and byte_count is not None:
+        base = writer_mirror.TIMEOUT_BASE_BYTES
+        size = max(base, min(byte_count, turn_bytes() or TURN_BYTES))
+        return (seconds * size + base - 1) // base
+    return writer_mirror.turn_timeout(seconds)
+
+
+def staged_pack_bytes(repo, plan):
+    """Measure the complete publication pack, including journal/owner, excluding remote before tips."""
+    revisions = [plan[name + '_after'] for name in ('main', 'journal', 'owner')]
+    revisions += ['^' + plan[name + '_before'] for name in ('main', 'journal', 'owner')
+                  if plan[name + '_before']]
+    # Keep pack bytes on disk, not in memory. No remote negotiation or lazy fetch.
+    with TemporaryFile(dir=Path(repo).parent) as packed:
+        subprocess.run(['git', '-C', str(repo), 'pack-objects', '--stdout', '--revs', '--thin',
+                        '--delta-base-offset'], input=('\n'.join(revisions) + '\n').encode(), stdout=packed,
+                       stderr=subprocess.PIPE, check=True, timeout=writer_mirror.turn_timeout(300),
+                       env=dict(os.environ, GIT_NO_LAZY_FETCH='1', GIT_TERMINAL_PROMPT='0'))
+        return packed.tell()
 
 
 def _knob(name, default):
@@ -2758,12 +2777,18 @@ def publish_chain(repo, plan, root, transport, gap, kill, clock, gate=None, main
     """stage -> push -> reconcile -> confirm, under the runner's main lock (git_merge.sh's lock 8) and only while
     gate() (the control still says use) holds there: at a cut-over a legacy writer that took the lock first pushes
     first, and at a rollback (the control deleted mid-turn) this push never starts once the lock is the publisher's.
+    Mirror callers supply the base kill; measure the pack before final() and create transport after staging.
     final(): the last check before the push (the filing order and the eligibility read), under the main lock and
     dispatch_lock (writer-dispatch.lock, which a review takes shared to reserve its file turn)."""
     with exclusive(main_lock) if main_lock is not None else nullcontext(True) as locked, \
             exclusive(dispatch_lock) if dispatch_lock is not None else nullcontext(True) as dispatching:
         if not locked or not dispatching or (gate is not None and not gate()):
             return False
+        if writer_mirror.enabled():
+            kill = turn_kill(kill, len({member['merge'] for member in plan['members']}),
+                             staged_pack_bytes(repo, plan))
+            if gate is not None and not gate():
+                return False
         if final is not None and (not final() or (gate is not None and not gate())):
             return False  # (the switch read again after the final read: it may have gone off while GitHub answered)
         return _publish_chain(repo, plan, root, transport, gap, kill, clock, gate)
@@ -2783,16 +2808,20 @@ def _publish_chain(repo, plan, root, transport, gap, kill, clock, gate=None):
     # only when nothing is staged and the switch is still on (gate); otherwise left up for recover() / drain().
     barrier = root / 'writer-block-main'
     if writer_mirror.enabled():
-        mirror_barrier(root, pushing=True, kill=kill)
+        until = mirror_barrier(root, pushing=True, kill=kill)
     barrier.touch()
     try:
         # 035: stage refuses within gap seconds of the previous attempt's start (and before its settle).
         if store_members(f'SET synchronous_commit = on;\nSELECT merger_handoff.stage({wire}::jsonb, {int(gap)});',
                          len(plan['members'])) != 't':
             return False
-        clock.begin(kill)
         if writer_mirror.enabled():
-            mirror_barrier(root, pushing=True, kill=kill)
+            # Staging may be slow: neither transport nor its clock can extend the fixed deadline.
+            kill = min(kill, until - int(time.time()) - 30)
+            if kill <= 0:
+                return False  # Recovery owns the staged attempt; do not start an expired push.
+            transport = transport or push_transport(repo, kill)
+        clock.begin(kill)
         pushed = False
         rejected = False
         failure = None
@@ -4279,10 +4308,10 @@ class SolePublisher:
             if not built:
                 return
             plan, merged = built
-            # Width scaling retains the legacy ceiling. Mirror byte scaling also extends the persisted
-            # clock and handoff deadline; fencing still invalidates any old atomic push's owner lease.
-            push_kill = turn_kill(kill, len({member['merge'] for member in plan['members']}))
-            transport = self.transport or push_transport(self.repo, push_kill)
+            # Mirror mode measures the final pack under the publication lock, immediately before staging.
+            push_kill = kill if self.mirror is not None else turn_kill(
+                kill, len({member['merge'] for member in plan['members']}))
+            transport = self.transport or (None if self.mirror is not None else push_transport(self.repo, push_kill))
             started = time.monotonic()
             self.inflight = plan
             dropped = []

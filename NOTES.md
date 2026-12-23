@@ -17,23 +17,25 @@ Switches and defaults:
 - The TURN_BYTES default is the only switch-off behavior change. With the mirror switch unset/`0`, the legacy serial reader retains its 256-blob slice, shared 30-second deadline and staging-tag fallback; push timeouts and other defaults remain as on `5cb9ea8`. Direct baseline comparisons cover unset and `0`.
 - Rate backoff remains 300 seconds initially, doubling to 600 seconds, with existing jitter and persisted cooldowns.
 
-Mirror timeouts use `ceil(old_seconds × max(40 MB, configured_turn_bytes, known_input_bytes) / 40 MB)`. An uncapped turn uses 150 MB as its timeout allowance; known larger pack inputs increase it. Width scaling is applied before byte scaling for pushes, including its former 300-second ceiling. All values below are seconds at the default 150 MB allowance.
+Round 14 replaces the timeout table with an attempt-sized push/handoff formula. Pack generation, validation, installation, upload and download subprocess budgets retain round 13's `ceil(old_seconds × max(40 MB, configured_turn_bytes, known_input_bytes) / 40 MB)`; this round does not lengthen them or any other timeout.
 
-| Operation | Previous budget | New mirror budget |
-| --- | ---: | ---: |
-| Pack object-size inventory | 180 | 675 |
-| Pack generation | 300 | 1,125 |
-| Pack validation: index-pack / verify-pack, each | 180 | 675 |
-| Pack installation: index-pack | 180 | 675 |
-| R2 upload | 300 | 1,125 |
-| Pack download / readback, each | 30 | 113 |
-| Push, up to 60 commits, default MERGER_PUSH_KILL=150 | 150 | 563 |
-| Push, width ceiling (120–200 commits at that kill) | 300 | 1,125 |
-| Push subprocess outer timeout, normal / widest | 170 / 320 | 583 / 1,145 |
-| Persisted push-clock deadline, normal / widest | 160 / 310 | 573 / 1,135 |
-| Handoff deadline, normal / widest | 330 / 330 | 593 / 1,155 |
+For each mirror attempt, let `P` be the measured compressed publication pack size (main, journal and owner after-tips, excluding their before-tips), `C` the configured turn-byte allowance (150,000,000 by default; `0` uses that default for the timeout ceiling), and `B` the existing width-scaled push kill (150 seconds normally, 300 seconds at the widest default push):
 
-Push TERM-to-KILL grace remains 5 seconds. A new mirror push stamps `max(330, push_kill + 30)` before staging and again immediately before transport; restart/recovery does not renew it. Startup's 330-second minimum is unchanged. The existing atomic owner lease still fences stale pushes. Pack downloads retain their 30-second socket inactivity timeout; per-site-blob bounds remain 10 seconds for reading and 10 seconds for writing. Unrelated maintenance/history limits are unchanged. Switch-off timeouts retain the previous budgets despite the explicitly requested larger byte default.
+```text
+S = max(40,000,000, min(P, C))
+push_kill = ceil(B × S / 40,000,000)
+handoff_seconds = max(330, push_kill + 30)
+deadline = staging_time + handoff_seconds
+```
+
+Examples at the default 150 MB allowance and `MERGER_PUSH_KILL=150`:
+
+- Small packs (up to 40 MB): 330 seconds, normal or widest push.
+- A 100 MB pack: 405 seconds normal; 780 seconds widest.
+- A 100,000,001-byte normal pack: 406 seconds (rounding upward).
+- Packs at or above 150 MB: 593 seconds normal; 1,155 seconds widest. These are also the TURN_BYTES-based maxima.
+
+The pack is measured before the final eligibility check. The absolute handoff deadline is written once, immediately before staging, to the existing shared `publisher-handoff-until` file. A slow or ambiguous staging reply, restart, recovery, or ordinary-merger handoff never renews it. After staging, the push kill is reduced if necessary to fit the remaining deadline; an expired attempt does not start transport. Push-clock and outer subprocess deadlines remain inside that fixed deadline. Startup's 330-second floor, TERM-to-KILL grace, per-blob bounds, download inactivity timeout and owner-lease fencing are unchanged. Switch-off timeouts retain their baseline behavior.
 
 `tools/merger_loop.sh` is unchanged: `SLOTS=${SLOTS:-16}` and its `TARGET_SLOTS > SLOTS` capacity/clamp logic are upstream behavior outside this diff. `tools/verdict_one.sh` and `tools/merger_turn.py` are unchanged, also verified against `5cb9ea8`.
 
@@ -135,3 +137,61 @@ The two additional writer shell suites were attempted again: `test_writer_trial.
 Unavailable offline: 90 PostgreSQL-dependent tests were skipped; five HTTPS-server tests and four credit transport/socket tests were excluded to honor no network. Live PostgreSQL/GitHub/R2 integration was not run. In-memory compilation of all 11 changed/new Python files, syntax checks for all six attempted shell suites, and `git diff --check` passed. Temporary test harness, logs and fixtures were removed after recording these results.
 
 Open questions: none for this fix. The pre-existing credit timing failure and missing `flock` remain outside scope. `tools/verdict_one.sh` and `tools/merger_turn.py` are unchanged. No network access, installation, worktree commit, remote push or PR creation. An eventual `[infra]` PR requires maintainer/manual merge.
+
+
+---
+
+Round 14 is implemented locally on `claude/tenx-publisher-on-r13` at `e72373e8237`. Only this round's change was made; no network access, installation, worktree commit, push or PR creation.
+
+Files changed this round:
+
+- `tools/writer_publish.py`: measure the actual compressed publication pack for each attempt, apply the existing push-width/per-byte scaling with a 330-second handoff floor and the TURN_BYTES-based ceiling, and persist the absolute deadline once before staging. Restart, recovery and ordinary-merger handoff read that same file. Slow staging reduces the remaining push budget; expired staging starts no transport. Pack measurement precedes the final eligibility check. No existing timeout is lengthened.
+- `tests/test_writer_publish_r14.py`: 12 offline regressions for small/large/widest packs, upward rounding, configured ceilings (including uncapped and malformed settings), delayed/expired staging, lost staging replies, persisted restart/recovery/shell handoff, real compressed pack measurement, and switch-unset/`0` comparisons with `5cb9ea8`.
+- `NOTES.md`: replace the timeout table with the formula and examples above, and record this round's results.
+
+Switches and defaults: no new switch. All new behavior requires `OMA_PUBLISHER_MIRROR=1`; unset and `0` remain OFF and unchanged by this round. The affected switch-off staging, transport and timeout paths match `5cb9ea8`. Round 13's existing 150 MB TURN_BYTES default in both modes is retained, including its previously documented difference from that baseline.
+
+At default settings, small packs get 330 seconds; a 100 MB pack gets 405 seconds for a normal push or 780 seconds for the widest push. The maxima remain 593 / 1,155 seconds. The deadline is fixed immediately before the attempt is staged in the existing shared `publisher-handoff-until` file; it is never restamped before transport.
+
+Offline verification used `python3 -B -I`, file-only Git transport, disabled lazy fetching/PostgreSQL integration, network guards and installed GNU date. All 16 writer Python suites ran: **436 passed, 42 skipped, one pre-existing failure, zero errors**. Six related suites added **30 passed, 48 skipped, zero failures/errors**. Combined: **466 passed, 90 skipped, one pre-existing failure, zero errors**; nine network-dependent tests were excluded. All **12 new round-14 regressions passed**; the final targeted mirror/round-13/round-14 run also passed all **129 tests**.
+
+| Suite | Passed | Skipped | Failed | Excluded |
+| --- | ---: | ---: | ---: | ---: |
+| `test_writer_admission.py` | 24 | 27 | 0 | 0 |
+| `test_writer_credit.py` | 26 | 13 | 1 | 4 |
+| `test_writer_finalize.py` | 35 | 0 | 0 | 0 |
+| `test_writer_handoff.py` | 39 | 0 | 0 | 0 |
+| `test_writer_mirror.py` | 24 | 0 | 0 | 0 |
+| `test_writer_mirror_r2.py` | 78 | 0 | 0 | 0 |
+| `test_writer_publish.py` | 115 | 2 | 0 | 5 |
+| `test_writer_publish_on.py` | 8 | 0 | 0 | 0 |
+| `test_writer_publish_r10.py` | 11 | 0 | 0 | 0 |
+| `test_writer_publish_r11.py` | 13 | 0 | 0 | 0 |
+| `test_writer_publish_r12.py` | 14 | 0 | 0 | 0 |
+| `test_writer_publish_r13.py` | 15 | 0 | 0 | 0 |
+| `test_writer_publish_r13b.py` | 9 | 0 | 0 | 0 |
+| `test_writer_publish_r14.py` | 12 | 0 | 0 | 0 |
+| `test_writer_publish_r9.py` | 10 | 0 | 0 | 0 |
+| `test_writer_reserve.py` | 3 | 0 | 0 | 0 |
+| `test_publisher_widen.py` | 21 | 10 | 0 | 0 |
+| `test_publication_guard.py` | 6 | 0 | 0 | 0 |
+| `test_publisher_recheck.py` | 0 | 35 | 0 | 0 |
+| `test_group_receipt.py` | 3 | 0 | 0 | 0 |
+| `test_publisher_e2e.py` | 0 | 1 | 0 | 0 |
+| `test_publisher_e2e_lanes.py` | 0 | 2 | 0 | 0 |
+| **Total** | **466** | **90** | **1** | **9** |
+
+The sole failure remains `test_writer_credit.DurableCreditTest.test_run_capped_also_stops_what_gnu_timeout_started`: approximately 6.007 seconds against a <4-second assertion on this Mac, as already recorded in prior rounds. Neither that code nor its tests changed.
+
+All four requested merger shell suites passed:
+
+- `bash tests/test_merger_loop.sh`: 20 startup/export cases plus three checkpoint cases.
+- `bash tests/test_merger_spacing.sh`: ordinary spacing checks plus six handoff cases.
+- `bash tests/test_merger_warm_restore.sh`: passed.
+- `bash tests/test_pending_publish.sh`: passed.
+
+Both additional writer shell suites were attempted. `test_writer_trial.sh` passed trial-control checks, then its supervisor checks were blocked by missing `flock`; `test_writer_admission_shadow.sh` was also blocked by missing `flock`. No dependency installation was attempted.
+
+Unavailable offline: 90 PostgreSQL-dependent skips; five HTTPS-server and four credit transport/socket tests excluded to honor no network. Live PostgreSQL/GitHub/R2 integration was not run. In-memory compilation of both changed/new Python files, individual `bash -n` checks for all six shell suites, and `git diff --check` passed. Temporary harness, logs and fixture residue were removed after recording the results.
+
+Open questions: none for round 14. The known credit timing failure and missing `flock` remain outside scope. `tools/verdict_one.sh` and `tools/merger_turn.py` are unchanged. No PR was created; an eventual `[infra]` PR requires maintainer/manual merge.
