@@ -267,14 +267,19 @@ else:
     if os.environ.get('CURL_FAIL_ONCE') == '1' and not (p / 'curl.failed').exists():
         (p / 'curl.failed').touch(); sys.exit(22)
     src = p / 'store' / name
+    if not producer and name.startswith('base/'): pause('base-download')
+    if not producer and name.startswith('inc/') and (
+            os.environ.get('MISSING_ALL_LINKS') == '1' or name == os.environ.get('MISSING_LINK')):
+        if os.environ.get('RETRY_MANIFEST'):
+            shutil.copyfile(os.environ['RETRY_MANIFEST'], p / 'store/manifest.json')
+        print('404', end=''); sys.exit(22)
     if not src.exists():
-        if producer: print('404', end=''); sys.exit(0)
-        sys.exit(22)
+        print('404', end=''); sys.exit(0 if producer else 22)
     if src.stat().st_size > int(arg('--max-filesize')): sys.exit(63)
     shutil.copyfile(src, arg('--output'))
     if producer:
         pathlib.Path(arg('--dump-header')).write_text('ETag: "' + hashlib.sha256(src.read_bytes()).hexdigest() + '"\r\n')
-        print('200', end='')
+    print('200', end='')
 CURL
 cat > "$T/bin/timeout" <<'TIMEOUT'
 #!/usr/bin/env bash
@@ -580,7 +585,7 @@ for bad in future-prerequisite missing-objects; do
 done
 rm "$T/store/$inc"
 snapshot || fail "cumulative build: $(cat "$T/producer.log")"
-[[ ! -e $T/store/inc/${OLD:0:12}-${TIP:0:12}.bundle ]] || fail 'superseded cumulative not pruned'
+[[ -f $T/store/inc/${OLD:0:12}-${TIP:0:12}.bundle ]] || fail 'superseded cumulative pruned within grace'
 cp "$T/store/manifest.json" "$T/chain-manifest"
 python3 - "$T" "$OLD" "$TIP" "$NEWEST" <<'PYTEST' || fail 'cumulative chain shape'
 import json,pathlib,sys
@@ -784,6 +789,8 @@ def start(name, stage):
         time.sleep(0.02)
     return proc
 def resume(name, proc):
+    for record in (p / (name + '-state') / 'published-incrementals').glob('*.record'):
+        record.write_text('1 ' + record.read_text().split(' ', 1)[1])
     (p / (name + '.resume')).touch()
     return proc.wait(timeout=30)
 def assert_live():
@@ -877,6 +884,11 @@ RACE_MANIFEST=1 r2_snapshot --base && fail 'competing manifest accepted'
 REDIRECT_UPLOAD=1 r2_snapshot --base && fail 'redirect treated as successful upload'
 ! grep -q '^delete ' "$T/calls" || fail 'pruned after redirect'
 : > "$T/calls"
+python3 - "$T" <<'PYAGE'
+import pathlib, sys
+for record in pathlib.Path(sys.argv[1]).glob('r2-*/published-incrementals/*.record'):
+    record.write_text('1 ' + record.read_text().split(' ', 1)[1])
+PYAGE
 MANIFEST_CONFLICTS=2 MANIFEST_CONFLICT_STATUS=409 r2_snapshot --base || fail "R2 base conflict recovery: $(cat "$T/r2.log")"
 [[ $(grep -c '^conflict manifest.json$' "$T/calls") == 2 && $(grep -c '^upload base/' "$T/calls") == 1 ]] || fail 'base CAS retries did not reuse uploaded base'
 python3 - "$T" "$NEWEST" <<'PYTEST' || fail 'prune-after-base/order'
@@ -885,7 +897,7 @@ p=pathlib.Path(sys.argv[1]); old=json.loads((p/'before-base').read_text()); m=js
 assert m['base']['tip'] == sys.argv[2] and m['chain'] == []
 assert all(not (p/'store'/b['url']).exists() for b in old['chain'])
 calls=(p/'calls').read_text().splitlines(); publication=calls.index('upload manifest.json')
-assert sum(c.startswith('delete ') for c in calls) == 2
+assert {'delete ' + link['url'] for link in old['chain']} <= {c for c in calls if c.startswith('delete ')}
 assert all(i > publication for i,c in enumerate(calls) if c.startswith('delete '))
 PYTEST
 # Existing hz1 state adopts the new base without replacing its private repo or rebuilding a full bundle.
@@ -979,6 +991,119 @@ chmod 644 "$T/r2.env"; : > "$T/calls"
 r2_snapshot && fail 'world-readable env accepted'
 [[ ! -s $T/calls ]] || fail 'insecure env used credentials'
 chmod 600 "$T/r2.env"
+# Hold an old-manifest reader in its base GET while a real tick replaces the cumulative.
+# Use real bundles and a transport gate, then age durable records without waiting six hours.
+python3 - "$ROOT" "$T" <<'PYTEST' || fail 'grace period / one manifest re-read'
+import copy, hashlib, json, os, pathlib, shutil, signal, subprocess, sys, time
+root, p = map(pathlib.Path, sys.argv[1:])
+old = json.loads((p/'before-partial').read_text())
+old_link = old['chain'][0]
+def git(*args):
+    return subprocess.run([os.environ['REAL_GIT'], *args], check=True, capture_output=True, text=True).stdout.strip()
+for store_kind in ('path', 'r2'):
+    fx = p / ('grace-' + store_kind); fx.mkdir(); store = fx/'store'
+    (store/'base').mkdir(parents=True); (store/'inc').mkdir()
+    (store/'manifest.json').write_text(json.dumps(old))
+    shutil.copyfile(p/'store'/old['base']['url'], store/old['base']['url'])
+    shutil.copyfile(p/'alternate.bundle', store/old_link['url'])
+    assert hashlib.sha256((store/old_link['url']).read_bytes()).hexdigest() == old_link['sha256']
+    git('clone', '-q', '--bare', str(p/'origin.git'), str(fx/'origin.git'))
+    git('-C', str(fx/'origin.git'), 'update-ref', 'refs/heads/main', old_link['to'])
+    producer_env = dict(os.environ, FX=str(fx), CHECK_PRODUCER='1', EXPECT_GITHUB_TOKEN='1',
+        OMA_MIRROR_STORE=store_kind, OMA_MIRROR_PATH=str(store), OMA_MIRROR_STATE=str(fx/'state'),
+        OMA_MIRROR_ENV_FILE=str(p/'r2.env'), OMA_MIRROR_GITHUB_TOKEN=os.environ['FIXTURE_TOKEN'])
+    def snapshot(mode='--incremental', **extra):
+        result = subprocess.run(['bash', str(root/'tools/mirror_snapshot.sh'), mode],
+            env={**producer_env, **extra}, capture_output=True, text=True)
+        return result
+    result = snapshot('--seed'); assert result.returncode == 0, result.stderr
+    (fx/'calls').write_text('')
+    consumer_env = dict(os.environ, FX=str(fx), CHECK_PRODUCER='0', WS=str(fx/'ws'),
+        GITHUB_WORKSPACE=str(fx/'workspace'), GITHUB_OUTPUT=str(fx/'output'))
+    (fx/'workspace').mkdir(); (fx/'output').write_text('')
+    with (fx/'reader.log').open('w') as log:
+        reader = subprocess.Popen(['bash', str(root/'tools/ws_mirror_fetch.sh'), 'mirror'],
+            env={**consumer_env, 'PAUSE_STAGE':'base-download', 'PUBLISH_GATE':str(fx/'reader')},
+            stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            deadline = time.monotonic() + 30
+            while not (fx/'reader.ready').exists():
+                assert reader.poll() is None, (fx/'reader.log').read_text()
+                assert time.monotonic() < deadline, 'reader did not reach base GET'
+                time.sleep(0.02)
+            tip = json.loads((p/'chain-manifest').read_text())['chain'][0]['to']
+            git('-C', str(fx/'origin.git'), 'update-ref', 'refs/heads/main', tip)
+            result = snapshot(); assert result.returncode == 0, result.stderr
+            current = json.loads((store/'manifest.json').read_text())
+            assert current['chain'][0]['to'] == tip and current['chain'] != old['chain']
+            assert (store/old_link['url']).exists(), 'tick pruned the paused reader cumulative'
+            (fx/'reader.resume').touch()
+            assert reader.wait(timeout=30) == 0, (fx/'reader.log').read_text()
+            assert 'ok=1' in (fx/'output').read_text()
+            calls = (fx/'calls').read_text().splitlines()
+            assert calls.count('download ' + old_link['url']) == 1
+            assert git('-C', str(fx/'ws'), 'rev-parse', 'main') == tip
+        finally:
+            if reader.poll() is None: os.killpg(reader.pid, signal.SIGKILL)
+            reader.wait(timeout=5)
+    # Another unreferenced recent cumulative remains, while an expired current link is protected.
+    next_tip = git('-C', str(fx/'origin.git'), 'commit-tree', tip+'^{tree}', '-p', tip, '-m', 'next tick')
+    git('-C', str(fx/'origin.git'), 'update-ref', 'refs/heads/main', next_tip)
+    result = snapshot(); assert result.returncode == 0, result.stderr
+    latest = json.loads((store/'manifest.json').read_text())
+    records = fx/'state/published-incrementals'
+    def record_for(link): return records/(link['url'].removeprefix('inc/') + '.record')
+    old_record = record_for(old_link)
+    observed = old_record.read_text()
+    result = snapshot(); assert result.returncode == 0, result.stderr
+    assert old_record.read_text() == observed, 'refresh reset publication time'
+    for link in (old_link, latest['chain'][0]):
+        record = record_for(link)
+        record.write_text(str(int(time.time()) - 21601) + ' ' + record.read_text().split(' ',1)[1])
+    result = snapshot(OMA_MIRROR_KEEP_PREVIOUS_SECONDS='43200')
+    assert result.returncode == 0 and (store/old_link['url']).exists(), result.stderr
+    result = snapshot(FAIL_FETCH='1')
+    assert result.returncode != 0 and (store/old_link['url']).exists(), 'failed tick pruned'
+    result = snapshot(); assert result.returncode == 0, result.stderr
+    assert not (store/old_link['url']).exists() and not old_record.exists(), 'expired link not cleaned up'
+    assert (store/current['chain'][0]['url']).exists(), 'recent unreferenced link deleted'
+    assert (store/latest['chain'][0]['url']).exists(), 'expired current link deleted'
+    assert (store/old['base']['url']).exists(), 'base deleted'
+    if store_kind == 'path':
+        # 404 rereads exactly once, reuses the base, validates the replacement and fails closed.
+        retry_file = fx/'retry-manifest'
+        def consume(replacement, **extra):
+            for directory in ('ws', 'workspace'): shutil.rmtree(fx/directory, ignore_errors=True)
+            (fx/'workspace').mkdir(); (fx/'output').write_text(''); (fx/'calls').write_text('')
+            (store/'manifest.json').write_text(json.dumps(old))
+            retry_file.write_text(json.dumps(replacement))
+            result = subprocess.run(['bash', str(root/'tools/ws_mirror_fetch.sh'), 'mirror'],
+                env={**consumer_env, 'MISSING_LINK':old_link['url'], 'RETRY_MANIFEST':str(retry_file), **extra},
+                capture_output=True, text=True)
+            calls = (fx/'calls').read_text().splitlines()
+            assert calls.count('download manifest.json') == 2, (calls, result.stderr)
+            assert calls.count('download ' + old['base']['url']) == 1, 'base was downloaded again'
+            return result, calls
+        result, calls = consume(latest)
+        assert result.returncode == 0 and 'ok=1' in (fx/'output').read_text(), result.stderr
+        assert sum(c.startswith('fetch ') for c in calls) == 1
+        result, calls = consume(latest, MISSING_ALL_LINKS='1')
+        assert result.returncode != 0 and not (fx/'output').read_text()
+        assert sum(c.startswith('download inc/') for c in calls) == 2
+        assert not any(c.startswith(('ls-remote ', 'fetch ', 'sleep ')) for c in calls)
+        for failure in ('checksum', 'continuity', 'write-once'):
+            invalid = copy.deepcopy(latest)
+            if failure == 'checksum': invalid['chain'][0]['sha256'] = '0'*64
+            elif failure == 'continuity': invalid['chain'][0]['from'] = old_link['to']
+            else:
+                invalid = copy.deepcopy(old); invalid['chain'][0]['sha256'] = '0'*64
+            result, calls = consume(invalid)
+            assert result.returncode != 0 and not (fx/'output').read_text(), failure
+            assert not any(c.startswith(('ls-remote ', 'fetch ')) for c in calls), failure
+    assert not (fx/'violations').exists(), (fx/'violations').read_text() if (fx/'violations').exists() else ''
+print('grace: paused old reader succeeds; path/R2 expiry preserves current/recent/base; 404 refresh succeeds once, twice fails; replacement validation enforced')
+PYTEST
+
 # A hundred ticks must stay bounded, retire old cumulatives, and remain consumable.
 # Separate fixtures keep these histories/watermarks out of the earlier rollback tests.
 python3 - "$ROOT" "$T" <<'PYTEST' || fail '100 cumulatives / long-chain consumer'
@@ -1003,12 +1128,16 @@ previous = base; legacy = json.loads(json.dumps(original)); old_url = None
 for index in range(1, 101):
     tip = git('-C', str(fx/'origin.git'), 'commit-tree', base+'^{tree}', '-p', previous, '-m', f'tick {index}')
     git('-C', str(fx/'origin.git'), 'update-ref', 'refs/heads/main', tip)
+    for record in (fx/'state/published-incrementals').glob('*.record'):
+        timestamp, fields = record.read_text().split(' ', 1)
+        record.write_text(str(int(timestamp) - 900) + ' ' + fields)
     snapshot()
     m = json.loads((store/'manifest.json').read_text()); assert len(m['chain']) == 1
     link = m['chain'][0]; assert link['from'] == base and link['to'] == tip and m['base'] == original['base']
     assert (store/link['url']).exists()
-    if old_url: assert not (store/old_url).exists(), 'superseded cumulative retained'
-    assert len(list((store/'inc').iterdir())) == 1
+    if old_url: assert (store/old_url).exists(), 'previous tick lost within grace'
+    retained = len(list((store/'inc').iterdir()))
+    assert min(index, 24) <= retained <= min(index, 25), (index, retained)
     old_url = link['url']
     # The consumer must skip all legacy links once over the cap; they deliberately are not stored.
     if index <= 60:
@@ -1034,7 +1163,7 @@ legacy['chain'].append(dict(url=f'inc/{legacy["chain"][-1]["to"][:12]}-{tip[:12]
 (store/'manifest.json').write_text(json.dumps(legacy)); snapshot()
 assert json.loads((store/'manifest.json').read_text())['chain'] == json.loads(final)['chain']
 assert not (fx/'violations').exists(), (fx/'violations').read_text() if (fx/'violations').exists() else ''
-print('100 incremental publications: one cumulative each, old objects pruned; consumers: 1 link and 60 links + one GitHub delta')
+print('100 incremental publications: one link each, six-hour retention bounded to 24–25 cumulatives; consumers: 1 link and 60 links + one GitHub delta')
 PYTEST
 
 # Real multi-part bytes with a low trigger: 64 MiB + final short part. All transport stays in the stub.
@@ -1096,7 +1225,7 @@ git -C "$T/origin.git" update-ref refs/heads/main "$TIP"
 python3 - "$ROOT" "$T" <<'PYTEST' || fail 'systemd/workflow/temporary cleanup'
 import pathlib,sys
 root,t=map(pathlib.Path,sys.argv[1:]); service=(root/'deploy/oma-mirror.service').read_text(); timer=(root/'deploy/oma-mirror.timer').read_text()
-for line in ('Nice=19','IOSchedulingClass=idle','CPUQuota=50%','MemoryMax=2G','TimeoutStartSec=895','TimeoutStopSec=3'):
+for line in ('Nice=19','IOSchedulingClass=idle','CPUQuota=50%','MemoryMax=2G','TimeoutStartSec=895','TimeoutStopSec=3','Environment=OMA_MIRROR_KEEP_PREVIOUS_SECONDS=21600'):
     assert line in service, line
 assert 'mirror_snapshot.sh --incremental' in service and '--base' not in service
 assert 'OnCalendar=*:0/15' in timer
@@ -1141,21 +1270,28 @@ assert 'timeout-minutes: 25' in steps['mirror_cache_use'][2]
 for key in ('OMA_MIRROR_R2_READ_KEY_ID', 'OMA_MIRROR_R2_READ_SECRET'):
     assert key + ': ${{ secrets.' + key + ' }}' in steps['mirror'][2]
 
-def scenario(name, mirror=True, good=True, cache=True, stale=False, damaged=False, sparse_fail=False):
+reused = re.search(r'^          REUSED: \$\{\{ (.*) \}\}', s, re.M)[1]
+
+def evaluate(expr, values):
+    expr = re.sub(r'(?:env|steps)\.[a-zA-Z0-9_.-]+', lambda m: repr(values.get(m[0], '')), expr).replace('&&', ' and ').replace('||', ' or ')
+    return eval(expr, {'__builtins__': {}}, {})
+
+def scenario(name, mirror=True, good=True, cache=True, stale=False, damaged=False, sparse_fail=False, missing_chain=False, mirror_rc=0, mirror_ok=False):
     for path in (t / 'mnt/oma/ws', t / 'workspace'):
         shutil.rmtree(path, ignore_errors=True)
     (t / 'workspace').mkdir()
     (t / 'calls').write_text('')
     manifest = json.loads((t / 'old-manifest').read_text())
     if not good: manifest['created_at'] = '2000-01-01T00:00:00Z'
+    if missing_chain: manifest = json.loads((t / 'chain-manifest').read_text())
     (t / 'store/manifest.json').write_text(json.dumps(manifest))
     values = {'env.OMA_MIRROR_URL': 'https://mirror.invalid' if mirror else ''}
     visited = []; logs = []
-    env = dict(os.environ, OMA_MIRROR_URL=values['env.OMA_MIRROR_URL'], NOLOCAL='1', FAIL_FETCH='1' if stale else '0', FAIL_SPARSE='1' if sparse_fail else '0')
+    env = dict(os.environ, OMA_MIRROR_URL=values['env.OMA_MIRROR_URL'], NOLOCAL='1', FAIL_FETCH='1' if stale else '0', FAIL_SPARSE='1' if sparse_fail else '0', MISSING_ALL_LINKS='1' if missing_chain else '0')
     for id in ('mirror_boot', 'mirror', 'mirror_cache', 'mirror_cache_use', 'co1'):
+        values[f'steps.{id}.outcome'] = 'skipped'
         cond, script, block = steps[id]
-        expr = re.sub(r'(?:env|steps)\.[a-zA-Z0-9_.-]+', lambda m: repr(values.get(m[0], '')), cond).replace('&&', ' and ').replace('||', ' or ')
-        if not eval(expr, {'__builtins__': {}}, {}): continue
+        if not evaluate(cond, values): continue
         visited.append(id)
         if id == 'mirror_cache':
             if cache:
@@ -1163,19 +1299,34 @@ def scenario(name, mirror=True, good=True, cache=True, stale=False, damaged=Fals
                 shutil.copytree(t / 'cache/.git', t / 'mnt/oma/ws/.git')
                 if damaged: (t / 'mnt/oma/ws/.git/index').write_text('bad index')
                 values['steps.mirror_cache.outputs.cache-matched-key'] = env['RESTORED']
+            values[f'steps.{id}.outcome'] = 'success'
             continue
-        if id == 'co1': continue  # the real GitHub action must only be reached after both misses
+        if id == 'co1':
+            values[f'steps.{id}.outcome'] = 'success'
+            continue  # the real GitHub action must only be reached after both misses
+        if id == 'mirror' and mirror_rc:
+            # Model a failed/killed step, including one that already emitted its success output.
+            script = ('echo ok=1 >> "$GITHUB_OUTPUT"\n' if mirror_ok else '') + f'exit {mirror_rc}'
         script = script.replace('/mnt/oma', str(t / 'mnt/oma'))
         output = t / 'integration-output'; output.write_text('')
         rc = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', script], env={**env, 'GITHUB_OUTPUT': str(output)}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         logs.append((id, rc.returncode, rc.stdout))
+        values[f'steps.{id}.outcome'] = 'success' if rc.returncode == 0 else 'failure'
         if id == 'mirror_boot': assert rc.returncode == 0, rc.stdout
         for line in output.read_text().splitlines():
             key, value = line.split('=', 1); values[f'steps.{id}.outputs.{key}'] = value
-    want = ['mirror_boot', 'mirror'] if mirror and good and not stale else (
+    want = ['mirror_boot', 'mirror'] if mirror and good and not stale and not mirror_rc else (
         ['co1'] if not mirror else ['mirror_boot', 'mirror', 'mirror_cache'] + (['mirror_cache_use'] if cache else ['co1']))
     if damaged or sparse_fail or stale: want += ['co1']
     assert visited == want, (name, visited, want, logs)
+    expected_reused = '1' if (mirror and good and not stale and not mirror_rc) or values.get('steps.mirror_cache_use.outputs.ws_ok') == '1' else ''
+    assert evaluate(reused, values) == expected_reused, (name, values, logs)
+    if mirror_rc:
+        assert values['steps.mirror.outcome'] == 'failure', logs
+        assert values.get('steps.mirror.outputs.ok', '') == ('1' if mirror_ok else ''), logs
+        assert 'mirror_cache' in visited, visited
+        if not cache or damaged:
+            assert visited[-1] == 'co1', visited
     if sparse_fail:
         assert values['steps.mirror_cache_use.outputs.ws_ok'] == '1', logs
     if stale:
@@ -1185,10 +1336,23 @@ def scenario(name, mirror=True, good=True, cache=True, stale=False, damaged=Fals
         assert not list((t/'workspace').iterdir()), 'stale cache populated executable workspace'
         assert (t/'mnt/oma/ws/.git').is_dir(), 'stale WS discarded'
         assert not any(c.startswith('clone ') for c in (t/'calls').read_text().splitlines())
+    if missing_chain:
+        calls = (t/'calls').read_text().splitlines()
+        assert calls.count('download manifest.json') == 2, calls
+        assert sum(c.startswith('download inc/') for c in calls) == 2, calls
+        assert not any(c.startswith(('fetch ', 'ls-remote ', 'sleep ')) for c in calls), calls
+        assert visited[-1] == 'co1', visited
     print('workflow:', name, '->', ', '.join(visited))
 scenario('mirror success')
+scenario('mirror failed before output, GitHub', cache=False, mirror_rc=1)
+scenario('mirror failed after ok=1, GitHub', cache=False, mirror_rc=1, mirror_ok=True)
+scenario('mirror timed out after ok=1, GitHub', cache=False, mirror_rc=124, mirror_ok=True)
+scenario('mirror terminated after ok=1, GitHub', cache=False, mirror_rc=143, mirror_ok=True)
+scenario('mirror failed after ok=1, cache hit', mirror_rc=1, mirror_ok=True)
+scenario('mirror failed after ok=1, damaged cache, GitHub', damaged=True, mirror_rc=1, mirror_ok=True)
 scenario('mirror stale, cache hit', good=False)
 scenario('mirror stale, cache miss, GitHub', good=False, cache=False)
+scenario('chain 404 twice, cache miss, GitHub', good=False, cache=False, missing_chain=True)
 scenario('cache fetch unavailable, keep stale', good=False, stale=True)
 scenario('damaged cache, GitHub', good=False, damaged=True)
 scenario('bootstrap unavailable, preserve usable WS', good=False, sparse_fail=True)

@@ -125,14 +125,28 @@ The cumulative is still published; the threshold never starts a full build on
 hz1 or changes the existing failure counters/alerts. The old 48-link threshold
 is unnecessary because each producer manifest has at most one link.
 
-After a confirmed manifest publication, incremental runs prune the superseded
-cumulative. Base runs prune old chain links covered by the newly published base;
-old bases are retained. Links ending at or ahead of a prospective bridge tip
-are retained if another base builder may still reuse them. Failed or ambiguous
-publication never prunes. Each deletion re-reads and validates the live manifest
-and skips referenced objects; an unavailable or invalid manifest defers deletion.
-A reader already downloading an old cumulative may use the normal fallback if
-pruning removes it. Failed deletions are logged for later cleanup.
+After a confirmed manifest publication, prune only unreferenced cumulative bundles
+older than `OMA_MIRROR_KEEP_PREVIOUS_SECONDS` (default **21600**, six hours).
+The service environment or `/etc/oma-mirror/r2.env` can override this nonnegative
+integer number of seconds. Durable `published-incrementals/*.record` files in
+`OMA_MIRROR_STATE` record first publication time before the manifest PUT; refreshed
+manifests do not reset it. Previously published links without a record receive a
+full grace period starting at first observation. Keep this state across restarts.
+Each successful tick revisits expired records, including when main is unchanged.
+
+Never prune bases or objects in the current manifest. Existing ancestry guards
+also retain links a concurrent base builder could reuse as a bridge. Failed or
+ambiguous publication never prunes. Each deletion re-reads and validates the live
+manifest; an unavailable or invalid manifest defers deletion. Failed deletions
+retain their records for a later successful tick.
+
+At 15-minute ticks, six hours retains about **24 cumulative bundles** (up to 25
+at the exact expiry boundary, including the current one), plus retained bases.
+At 512 MiB per cumulative this is about **12 GiB**; cumulatives are usually much
+smaller. The 512 MiB threshold warns rather than caps size. Failed cleanup,
+concurrent bridge protection, extra manual publications or a longer configured
+grace period can temporarily increase retention. An old-manifest reader downloading
+the ~4 GiB base can still fetch its cumulative during the grace period.
 
 The consumer runs **before `actions/checkout`**:
 
@@ -141,6 +155,11 @@ The consumer runs **before `actions/checkout`**:
    each incremental locally when the chain has at most `OMA_MIRROR_MAX_LINKS`
    links (default 4). For a longer legacy chain, use only the base and the same
    single GitHub delta fetch; chain length alone does not reject the mirror.
+   A chain-link HTTP 404 triggers exactly one manifest re-read and a retry using
+   its new chain. Verified downloads (especially the base) are reused; the seed
+   is rebuilt and size/SHA-256, chain continuity, freshness and immutable-key
+   metadata checks apply again. A second 404 or any failed verification rejects
+   the mirror and takes the existing cache/GitHub fallback, without another loop.
    All manifest entries are still validated, and downloaded bundles keep the
    bounded size/checksum checks. Verify the assembled repository and its main tip.
    Ask GitHub once with `ls-remote`, fetch main once with protocol v2, no tags and
@@ -223,6 +242,8 @@ OMA_MIRROR_R2_SECRET_ACCESS_KEY='<bucket-scoped-write-secret>'
 OMA_MIRROR_GITHUB_TOKEN_FILE=/etc/lts/github-read.token
 # Alert after this many consecutive failed runs; default 3.
 OMA_MIRROR_WARN_AFTER=3
+# Retain superseded cumulatives for six hours (also set in the service environment).
+OMA_MIRROR_KEEP_PREVIOUS_SECONDS=21600
 ```
 
 Replace the placeholders before use. The script rejects a default config that
@@ -308,7 +329,9 @@ and curl transport stubs. It covers path publication through checkout, R2 endpoi
 and upload ordering, public/custom-domain and signed GETs, credential-file modes
 and cleanup, no secrets in Git/curl argv, jittered retries, lock contention,
 the exact manifest schema, relative URL confinement, explicit seeding, 100 cumulative
-updates/pruning, one-link and 60-link consumer paths, broken chains,
+updates with bounded grace-period retention, a paused old-manifest reader during
+a tick, one-shot 404 manifest refresh and repeated-404 fallback, one-link and
+60-link consumer paths, broken chains,
 bad incremental checksums, prune-after-base ordering, 64 MiB multipart parts,
 part retries/aborts, completion XML errors, HEAD/GET verification, 409 CAS retries,
 no ambiguous manifest transport retries, partial creation/uploads, failure counters, rollback/divergence and lost PUT replies,
