@@ -92,6 +92,23 @@ def git(repo, *args):
     return subprocess.check_output(['git', '-C', repo, *args], text=True, timeout=8).rstrip('\n')
 
 
+def review_path(path):
+    """Normalize enabled proof storage at the admission boundary, also under -I."""
+    if path is not None and os.environ.get('OMA_PROOFS_SHARDED') == '1' and path.startswith('proofs/'):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import writer_layout
+        try:
+            return writer_layout.logical_path(path)
+        except writer_layout.LayoutConflict:
+            raise Refusal('invalid proof storage path') from None
+    return path
+
+
+def evidence_path_matches(actual, expected):
+    return actual == expected or (os.environ.get('OMA_PROOFS_SHARDED') == '1'
+                                  and review_path(actual) == review_path(expected))
+
+
 def api_evidence(work, repo, head, path):
     """The (head, path, blob) a review verified through GitHub's API when it has no head commit (git reads paused, or
     its head fetch failed): the checked file was read pinned to this head and its bytes hash to the blob id GitHub named
@@ -107,7 +124,8 @@ def api_evidence(work, repo, head, path):
                       env=dict(os.environ, GIT_NO_LAZY_FETCH='1'), timeout=8).returncode == 0:
         return None
     fields = text.removesuffix('\n').split('\t')
-    if len(fields) != 3 or fields[:2] != [head, path] or not OID.fullmatch(fields[2]) or '\n' in fields[2]:
+    if (len(fields) != 3 or fields[0] != head or not evidence_path_matches(fields[1], path)
+            or not OID.fullmatch(fields[2]) or '\n' in fields[2]):
         raise Refusal('the API evidence does not name the checked submission')
     return fields[2]
 
@@ -125,7 +143,8 @@ def intake_evidence(work, repo, head, path):
                       env=dict(os.environ, GIT_NO_LAZY_FETCH='1'), timeout=8).returncode == 0:
         return None
     fields = text.removesuffix('\n').split('\t')
-    if len(fields) != 3 or fields[:2] != [head, path] or not OID.fullmatch(fields[2]) or '\n' in fields[2]:
+    if (len(fields) != 3 or fields[0] != head or not evidence_path_matches(fields[1], path)
+            or not OID.fullmatch(fields[2]) or '\n' in fields[2]):
         raise Refusal('the intake evidence does not name the checked submission')
     return fields[2]
 
@@ -781,6 +800,7 @@ def publisher_landings(commits):
 def review_state(pr, head, path=None):
     if type(pr) is not int or not 0 < pr < 2**31 or not OID.fullmatch(head):
         raise Refusal('invalid review identity')
+    path = review_path(path)
     if path is not None and not PATH.fullmatch(path):
         raise Refusal('invalid review path')
     status = store(f'SELECT merger_handoff.review_state({pr}, {literal(head)}, '

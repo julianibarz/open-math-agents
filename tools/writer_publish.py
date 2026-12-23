@@ -24,7 +24,8 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import group_receipt
-from merger_turn import first_writer_blocker as _first_writer_blocker, writer_blockers
+import merger_turn
+from merger_turn import first_writer_blocker as _first_writer_blocker, writer_blockers as _writer_blockers
 from merger_turn import writer_turn_clear as _writer_turn_clear
 import publication_guard
 import writer_paths
@@ -94,6 +95,81 @@ def writer_turn_clear(turns, number, path, presence=None):
     return first_writer_blocker(turns, number, path, presence or {}) is None
 
 
+def writer_blockers(root, order_directory, waiting):
+    """Publisher-side adapter until merger_turn accepts a path normalizer.
+
+    Keep the shared reader untouched; normalize saved handoffs before its
+    flat-only validation, and live leases before ownership comparisons.
+    """
+    if not writer_layout.enabled():
+        return _writer_blockers(root, order_directory, waiting)
+    turns = {}
+    directory = root / 'writer-turns'
+    for item in sorted(directory.iterdir()) if directory.is_dir() else ():
+        if item.name.endswith('.tmp'):
+            continue
+        try:
+            data = item.read_text(encoding='utf-8')
+        except FileNotFoundError:
+            continue
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', item.name):
+            raise ValueError('invalid saved writer turn name')
+        match = re.fullmatch(r'([1-9][0-9]{0,8})\t([^\t\r\n]+)\n', data)
+        path = writer_admission.review_path(match[2]) if match else ''
+        if not match or not PATH.fullmatch(path):
+            raise ValueError('invalid saved writer turn')
+        turns[item.name] = (int(match[1]), path)
+    pending_runs = {f"{fields[0]}.{fields[2]}" for item in waiting
+                    if (fields := item['queue_row'].split('\t'))}
+    paths = {key: merger_turn.WriterTurn(*turn, key, source='handoff')
+             for key, turn in turns.items() if key not in pending_runs}
+    resolved = set(pending_runs)
+    for lease in order_directory.glob('*.lock'):
+        try:
+            key = Path(str(lease) + '.row').read_text().strip()
+            if key not in pending_runs:
+                path = Path(str(lease) + '.path')
+                known = path.read_text().strip() if path.is_file() else turns.get(key, (0, ''))[1]
+                if known == 'none':
+                    resolved.add(key)
+                    continue
+                # Invalid live paths remain conservative unknown ownership in
+                # first_writer_blocker; valid storage paths become logical here.
+                try:
+                    known = writer_admission.review_path(known)
+                except writer_admission.Refusal:
+                    pass
+                number = root / 'review-rows' / '.pr' / key
+                pr = int(number.read_text()) if number.is_file() else turns.get(key, (0, ''))[0]
+                problem = ''
+                if not known:
+                    with lease.open('rb') as handle:
+                        problem = merger_turn.checked_problem(handle)
+                paths[key] = merger_turn.WriterTurn(pr, known, key, source='live', problem=problem)
+                resolved.add(key)
+        except FileNotFoundError:
+            if lease.exists():
+                paths[lease.name] = merger_turn.WriterTurn(0, '', lease.name, source='live')
+    for raw_key, row in merger_turn.saved_rows(root / 'review-rows').items():
+        key = raw_key.decode('ascii')
+        turn = paths.get(key)
+        if key in pending_runs or (turn is None and key in resolved) or (turn and turn.path):
+            continue
+        fields = row.decode('utf-8').split('\t')
+        if turn is None and fields[5] == 'success':
+            number = root / 'review-rows' / '.pr' / key
+            try:
+                pr = int(number.read_text())
+            except FileNotFoundError:
+                title = re.fullmatch(r'(?:batch|check-proof) #([1-9][0-9]{0,8})', fields[6])
+                pr = int(title[1]) if title else 0
+            turn = merger_turn.WriterTurn(pr, '', key, source='saved')
+        if turn is not None:
+            head = fields[1] if re.fullmatch('[0-9a-f]{40}', fields[1]) else ''
+            paths[key] = turn._replace(head=head)
+    return list(paths.values())
+
+
 def git(repo, *args, data=None, timeout=25):
     """git's stdout (stripped). Its stderr is captured (and still written to ours), so a failure carries it
     (CalledProcessError.stderr): fetch_error() reads an ls-remote's HTTP 429 as 'rate', not 'error'."""
@@ -123,6 +199,14 @@ def remote_tips(repo, *, require_owner=True):
         raise ValueError('main or publisher ownership ref is missing')
     if writer_mirror.enabled():
         writer_finalize.record_push(repo, tips[MAIN])
+    elif writer_layout.enabled():
+        # Startup/replacement may inherit the dispatcher's shallow checkout.
+        # Repair it on the publisher's observation, even with no new reviews;
+        # credit children themselves never fetch or consult the dispatcher copy.
+        if ((Path(repo) / '.git/shallow').exists()
+                or tips[MAIN] not in local_commits(repo, {tips[MAIN]})):
+            fetch_refs(repo, [tips[MAIN]])
+        git(repo, 'update-ref', writer_finalize.MAIN_REF, tips[MAIN])
     return tips
 
 
@@ -207,7 +291,7 @@ def logical_lint_env(repo, main, files):
     present = set()
     for item in files:
         for path in lint_base_paths(repo, item['path']):
-            if ls_entry(repo, main, path):
+            if path_present(repo, main, path):
                 present.add(path)
     with TemporaryDirectory(dir=repo.parent) as directory:
         listed = Path(directory) / 'base-paths'
@@ -651,6 +735,15 @@ def store_members(query, members):
 
 def reconcile(repo, plan, tips, deep=False):
     """Confirm only an observed receipt and first-parent main chain."""
+    if writer_layout.enabled():
+        if not landed(repo, plan, tips, deep):
+            return False
+        # Publish local credit evidence before confirm makes rows claimable,
+        # including lost-push-reply recovery and the legacy Publisher.
+        git(repo, 'update-ref', writer_finalize.MAIN_REF, tips[MAIN])
+        return store_members(
+            f"SET synchronous_commit = on;\nSELECT merger_handoff.confirm({literal(plan['main_after'])}, "
+            f"{literal(plan['journal_after'])});", len(plan.get('members') or ())) == 't'
     return landed(repo, plan, tips, deep) and store_members(
         f"SET synchronous_commit = on;\nSELECT merger_handoff.confirm({literal(plan['main_after'])}, "
         f"{literal(plan['journal_after'])});", len(plan.get('members') or ())) == 't'
@@ -776,8 +869,14 @@ def fetch_refs(repo, refs, *, depth=1, timeout=35):
         return
     # Give Git and its transport a chance to release shallow.lock on timeout.
     # SIGKILL of just the parent can strand both the lock and a descendant.
+    history = [f'--depth={depth}']
+    if writer_layout.enabled():
+        # A later depth=1 fetch must not turn a pending credit's landing into
+        # a shallow root (losing its two parents). Retain the publisher DAG.
+        history = ['--unshallow'] if (Path(repo) / '.git/shallow').exists() else []
+        refs = [f'+{MAIN}:{writer_finalize.MAIN_REF}' if ref == MAIN else ref for ref in refs]
     command = ['git', '-C', str(repo), 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head',
-               f'--depth={depth}', 'origin', *refs]
+               *history, 'origin', *refs]
     result = subprocess.run(['timeout', '-k', '5', str(timeout), *command], stderr=subprocess.PIPE,
                             text=True, errors='replace', env=dict(os.environ, LC_ALL='C'))
     if result.stderr:
@@ -2247,6 +2346,14 @@ def ls_entry(repo, commit, path, trees=None):
     return read(path)
 
 
+def path_present(repo, commit, path, trees=None):
+    """Presence, unlike source selection, is true even for a conflicted twin."""
+    if not writer_layout.enabled():
+        return bool(ls_entry(repo, commit, path, trees))
+    return any(trees.entry(commit, p) if trees is not None else git(repo, 'ls-tree', commit, '--', p)
+               for p in writer_layout.candidates(path))
+
+
 def prerequisite_chain(path):
     """Every prerequisite a lane check may read for this file, in order (statement, then its own, ...)."""
     chain = []
@@ -2574,9 +2681,9 @@ def lane_already_proved(repo, main, row, chain, trees=None):
         paths = lint_base_paths(repo, path)
         if not paths:
             continue
-        if ls_entry(repo, main, path, trees):
+        if path_present(repo, main, path, trees):
             continue  # Existing files/shorter replacements keep lint's exemption.
-        if any(p != path and (p in proved or ls_entry(repo, main, p, trees)) for p in paths[1:]):
+        if any(p != path and (p in proved or path_present(repo, main, p, trees)) for p in paths[1:]):
             return f'already-proved {path}'
         if writer_layout.enabled():
             proved[path] = item['blob']

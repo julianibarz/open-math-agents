@@ -1746,6 +1746,7 @@ prepare_writer_checkout() {
 start_durable_writer() {
   local dir="$ROOT/writer-sparse" replacement="$ROOT/writer-sparse-recovery"
   [[ ${OMA_DEDICATED_WRITER_STORE:-} == 1 && -n ${OMA_WRITER_PG_URL:-} ]] || return 0
+  if [[ ${OMA_PROOFS_SHARDED:-} == 1 ]]; then unset OMA_PUBLISHER_CREDIT_REPO; fi
   # One replacement per runner. If disk is tight or the replacement also
   # gets stuck, the marked checkout reconciles and returns unstaged reviews.
   if [[ ${OMA_PUBLISHER_MIRROR:-} == 1 ]]; then
@@ -1761,6 +1762,11 @@ start_durable_writer() {
   fi
   # The store connection belongs to the trusted merger and its verdicts only.
   # This publisher process has private refs, index, tree and scratch files.
+  if [[ ${OMA_PROOFS_SHARDED:-} == 1 ]]; then
+    # Both the post-push child and the recurring retry use this exact checkout,
+    # including the replacement selected after a stuck non-mirror fetch.
+    export OMA_PUBLISHER_CREDIT_REPO="$dir/base"
+  fi
   python3 -I "$ROOT/base/tools/writer_publish.py" "$ROOT" "$ORDER_DIR" "$dir/base" "$REPO" "$END" \
     >> "$ROOT/merger_out.txt" 2>&1 &
   WRITER_PID=$!
@@ -2082,7 +2088,9 @@ while [ "$(date -u +%s)" -lt "$END" ]; do
         start_durable_writer || echo 'merger: durable writer checkout is unavailable' >&2
       fi
     fi
-    if [[ ! -e "$ROOT/budget_low" ]] && (( NOW - LAST_WRITER_CREDIT >= 20 )) &&
+    if [[ ! -e "$ROOT/budget_low" ]] &&
+       { [[ ${OMA_PROOFS_SHARDED:-} != 1 ]] || [[ -n ${OMA_PUBLISHER_CREDIT_REPO:-} ]]; } &&
+       (( NOW - LAST_WRITER_CREDIT >= 20 )) &&
        { [[ -z $WRITER_CREDIT_PID ]] || ! kill -0 "$WRITER_CREDIT_PID" 2>/dev/null; }; then
       LAST_WRITER_CREDIT=$NOW
       timeout -k 3 130 python3 -I "$ROOT/base/tools/writer_credit.py" "$ROOT" >> "$ROOT/merger_out.txt" 2>&1 &

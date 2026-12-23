@@ -117,7 +117,14 @@ class FinalizationTests(unittest.TestCase):
             self.landing, self.journal = self.make_site([(3, "C", "c3"), (4, "D", "c4")],
                                                        sharded=True, duplicates=("C",))
             self.git("update-ref", final.MAIN_REF, self.landing)
-            self.assertEqual(self.run_reconcile(), {"finalized": 1, "pending": 1, "held": True})
+            sent = []
+            def send(body):
+                sent.append(body)
+                return ({"ok": True, "state": {"commit": self.base, "pending": None}}
+                        if body['action'] == 'main_state' else {"ok": True, "result": "ok"})
+            self.assertEqual(self.run_reconcile(sync=None, send=send),
+                             {"finalized": 1, "pending": 1, "held": True})
+            self.assertEqual([body['action'] for body in sent], ['main_state', 'main_sync'])
         self.assertEqual([call[0][0]["seq"] for call in self.calls], [4])
 
     def tree_edit(self, parent, edits):
@@ -177,16 +184,33 @@ class FinalizationTests(unittest.TestCase):
             self.assertEqual(json.loads((output / "0001.json").read_text())["added"][0]["path"],
                              "proofs/A.lean")
 
-    def test_main_index_holds_both_layouts_instead_of_overwriting_logical_key(self):
-        from writer_layout import LayoutConflict, storage_path
+    def test_main_index_records_conflict_and_keeps_other_stems(self):
+        from writer_layout import storage_path
         sync = final.load_tool("main_sync")
         blob = self.git("rev-parse", self.landing + ":proofs/A.lean")
         conflicted = self.tree_edit(self.landing, {storage_path("proofs/A.lean"): blob})
         with patch.dict(os.environ, {"OMA_PROOFS_SHARDED": "1"}):
-            with self.assertRaises(LayoutConflict):
-                sync.files_of(str(self.repo), conflicted)
-            with self.assertRaises(LayoutConflict):
-                final.index_delta(self.repo, conflicted, time.time(), {"commit": self.landing, "pending": None})
+            files = sync.files_of(str(self.repo), conflicted)
+            self.assertEqual(files.conflicts, {'proofs/A.lean'})
+            self.assertEqual(set(files), {'proofs/A.lean', 'proofs/B.lean'})
+            bodies = final.index_delta(self.repo, conflicted, time.time(), {"commit": self.landing, "pending": None})
+            self.assertEqual(bodies[0]['added'], [dict(path='proofs/A.lean', blob=blob, normLen=None, addedAt=None)])
+            fixed = self.tree_edit(conflicted, {'proofs/A.lean': None})
+            self.assertEqual(sync.delta(str(self.repo), conflicted, fixed), ({}, {'proofs/A.lean': blob}, []))
+
+    def test_standalone_isolated_import_resolves_sharded_receipts(self):
+        with patch.dict(os.environ, OMA_PROOFS_SHARDED='1'):
+            landing, journal = self.make_site([(3, 'C', 'c3')], sharded=True)
+            script = '''import importlib.util, sys
+spec = importlib.util.spec_from_file_location("isolated_final", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+rows = module.site_receipts(sys.argv[2], sys.argv[4])
+assert len(rows) == 1 and not rows[0][1].get("_hold"), rows
+module.check_receipt_layout(sys.argv[2], sys.argv[3], rows[0][1])
+'''
+            subprocess.check_call([sys.executable, '-B', '-I', '-c', script,
+                                   str(ROOT / 'tools/writer_finalize.py'), str(self.repo), landing, journal])
 
     def test_unconfirmed_landing_never_infers_confirmation_from_ancestry(self):
         confirmed = self.landing

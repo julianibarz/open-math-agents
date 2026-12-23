@@ -118,6 +118,31 @@ class Admission(unittest.TestCase):
         with self.assertRaisesRegex(admission.Refusal, 'invalid proof storage'):
             self.request(wrong)
 
+    def test_review_state_accepts_either_layout_and_queries_logical_path(self):
+        for path in (self.logical, self.physical):
+            with patch.object(admission, 'store', return_value='pending') as query:
+                self.assertEqual(admission.review_state(19, self.head, path), 'pending')
+                self.assertIn(admission.literal(self.logical), query.call_args.args[0])
+                self.assertNotIn(self.physical, query.call_args.args[0])
+        with patch.object(admission, 'store', side_effect=AssertionError('invalid path queried')):
+            with self.assertRaises(admission.Refusal):
+                admission.review_state(19, self.head, 'proofs/zz/' + Path(self.logical).name)
+            with patch.dict(os.environ, OMA_PROOFS_SHARDED='0'), self.assertRaises(admission.Refusal):
+                admission.review_state(19, self.head, self.physical)
+
+    def test_intake_and_api_evidence_match_either_candidate(self):
+        self.head = '1' * 40  # A missing immutable head: use the checked local blob.
+        self.save_row()
+        for name in ('intake-evidence', 'api-evidence'):
+            evidence = self.work / name
+            for offered, recorded in ((self.logical, self.physical), (self.physical, self.logical)):
+                evidence.write_text(f'{self.head}\t{recorded}\t{self.blob}\n')
+                self.assertEqual(self.request(offered)['path'], self.logical)
+            evidence.write_text(f'{self.head}\tproofs/zz/{Path(self.logical).name}\t{self.blob}\n')
+            with self.assertRaises(admission.Refusal):
+                self.request()
+            evidence.unlink()
+
     def test_switch_off_matches_original_request_and_git_trace(self):
         # Compare against the untouched starting HEAD, including command order.
         original = subprocess.check_output(['git', '-C', str(ROOT), 'show',
@@ -238,6 +263,30 @@ class Ordering(unittest.TestCase):
             self.assertTrue(publisher.writer_turn_clear([turn], 2, self.logical))
             block.assert_called_once_with([turn], 2, self.logical, {}, use_checked_problem=True)
             clear.assert_called_once_with([turn], 2, self.logical, None)
+
+    def test_saved_and_live_storage_turns_normalize_without_rewriting_files(self):
+        with TemporaryDirectory(dir=ROOT) as directory:
+            root = Path(directory)
+            (root / 'writer-turns').mkdir()
+            (root / 'review-rows').mkdir()
+            order = root / 'order'
+            order.mkdir()
+            saved = root / 'writer-turns/50.1'
+            saved.write_text(f'1\t{self.physical}\n')
+            turns = publisher.writer_blockers(root, order, [])
+            self.assertEqual([(t.number, t.path, t.source) for t in turns], [(1, self.logical, 'handoff')])
+            (order / '01.lock').touch()
+            (order / '01.lock.row').write_text('50.1\n')
+            (order / '01.lock.path').write_text(self.physical + '\n')
+            turns = publisher.writer_blockers(root, order, [])
+            self.assertEqual([(t.number, t.path, t.source) for t in turns], [(1, self.logical, 'live')])
+            self.assertFalse(publisher.writer_turn_clear(turns, 2, self.logical))
+            self.assertTrue(publisher.writer_turn_clear(turns, 2, 'proofs/other.lean'))
+            self.assertEqual(saved.read_text(), f'1\t{self.physical}\n')
+            with patch.dict(os.environ, OMA_PROOFS_SHARDED='0'), \
+                    patch.object(publisher, '_writer_blockers', return_value=['legacy']) as old:
+                self.assertEqual(publisher.writer_blockers(root, order, []), ['legacy'])
+                old.assert_called_once_with(root, order, [])
 
 
 if __name__ == '__main__':

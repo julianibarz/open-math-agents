@@ -68,8 +68,7 @@ def object_bytes(repo, kind, oid, limit=MAX_OBJECT):
 def receipt_entry(repo, commit, path):
     """Resolve storage only; journal and finalization identities remain logical."""
     if os.environ.get("OMA_PROOFS_SHARDED") == "1":
-        from writer_layout import resolve
-        return resolve(path, lambda candidate: git(repo, "ls-tree", commit, "--", candidate))[1]
+        return load_tool("writer_layout").resolve(path, lambda candidate: git(repo, "ls-tree", commit, "--", candidate))[1]
     return git(repo, "ls-tree", commit, "--", path)
 
 
@@ -77,7 +76,7 @@ def check_receipt_layout(repo, main, row):
     """Recheck persisted pending rows too; a later duplicate must never earn credit."""
     if os.environ.get("OMA_PROOFS_SHARDED") != "1" or not row.get("path", "").startswith("proofs/"):
         return
-    from writer_layout import logical_path
+    logical_path = load_tool("writer_layout").logical_path
     path = row["path"]
     landed = receipt_entry(repo, row["commit"], path).decode().strip().split()
     if (len(landed) != 4 or landed[0] not in ("100644", "100755") or landed[1] != "blob"
@@ -134,8 +133,7 @@ def site_receipts(repo, journal, *, db=None):
             entry_fields = receipt_entry(repo, commit, path).decode().strip().split()
             entry_path = entry_fields[3] if len(entry_fields) == 4 else None
             if os.environ.get("OMA_PROOFS_SHARDED") == "1" and path.startswith("proofs/") and entry_path:
-                from writer_layout import logical_path
-                entry_path = logical_path(entry_path)
+                entry_path = load_tool("writer_layout").logical_path(entry_path)
             if (len(entry_fields) != 4 or entry_fields[0] not in ("100644", "100755")
                     or entry_fields[1] != "blob" or entry_path != path):
                 raise Hold("journal receipt blob unavailable")

@@ -174,3 +174,36 @@ for switch in unset 0 1; do
   checkpoint_fixture
 done
 echo 'publisher finalization checkpoint: 3 cases passed'
+
+# The actual startup selector supplies the same checkout to the recurring
+# credit child, including non-mirror recovery; disabled startup exports nothing.
+source <(sed -n '/^start_durable_writer() {$/,/^}$/p' "$loop")
+credit_launch=$(sed -n '/^      timeout -k 3 130 python3 -I .*writer_credit.py/p' "$loop")
+[[ -n $credit_launch ]]
+prepare_writer_checkout() { mkdir -p "$1/base"; }
+python3() { bash -c 'printf "%s\n" "${OMA_PUBLISHER_CREDIT_REPO-unset}"' > "$ROOT/credit-repo"; }
+timeout() { shift 3; "$@"; }
+OMA_DEDICATED_WRITER_STORE=1 ORDER_DIR="$ROOT/order" REPO=fixture END=9999999999
+for mode in off sparse recovery mirror; do
+  unset OMA_PUBLISHER_CREDIT_REPO
+  OMA_PROOFS_SHARDED=1 OMA_PUBLISHER_MIRROR=0
+  rm -f "$ROOT/writer-sparse/fetch-lock-seen"
+  case $mode in
+    off) OMA_PROOFS_SHARDED=0; expected=unset ;;
+    sparse) expected="$ROOT/writer-sparse/base" ;;
+    recovery) touch "$ROOT/writer-sparse/fetch-lock-seen"; expected="$ROOT/writer-sparse-recovery/base" ;;
+    mirror) OMA_PUBLISHER_MIRROR=1; expected="$ROOT/publisher-mirror/base" ;;
+  esac
+  start_durable_writer
+  wait "$WRITER_PID"
+  [[ $(cat "$ROOT/credit-repo") == "$expected" ]]
+  eval "$credit_launch"
+  wait "$!"
+  [[ $(cat "$ROOT/credit-repo") == "$expected" ]]
+done
+OMA_PROOFS_SHARDED=1 OMA_PUBLISHER_MIRROR=0
+export OMA_PUBLISHER_CREDIT_REPO="$ROOT/previous/base"
+prepare_writer_checkout() { return 1; }
+if start_durable_writer; then exit 1; fi
+[[ -z ${OMA_PUBLISHER_CREDIT_REPO:-} ]]
+echo 'publisher credit checkout selection: 5 cases passed'

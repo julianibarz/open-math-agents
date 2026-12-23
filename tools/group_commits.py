@@ -126,7 +126,7 @@ def prepare_sharded(main, rows, names, scratch):
             if ask and (ask[0] != path or any(not re.fullmatch(
                     r"(proofs|reductions|statements)/[A-Za-z0-9_.'-]+\.lean", p) for p in ask)):
                 return False
-            if not incumbent and any(p in proved or layout.resolve(p, lambda q: entry(main, q))[1]
+            if not incumbent and any(p in proved or any(entry(main, q) for q in layout.candidates(p))
                                      for p in ask[1:]):
                 duplicates.add(name)
                 continue

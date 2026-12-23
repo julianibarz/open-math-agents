@@ -199,16 +199,33 @@ def files_of(ws, commit, paths=None):
 
 def index_path(path):
     """D1 keys stay logical; statements and reductions have not moved yet."""
-    if path.startswith("proofs/") and path.endswith(".lean"):
+    if path.startswith("proofs/"):
         from writer_layout import logical_path
-        return logical_path(path)
+        parts = path.split('/')
+        for end in (2, 3):
+            if len(parts) >= end and parts[end - 1].endswith('.lean'):
+                # A directory occupying a proof candidate is a conflict too;
+                # diff-tree reports its children, not the directory itself.
+                return logical_path('/'.join(parts[:end]))
     return path
 
 
+class LogicalFiles(dict):
+    """Presence rows plus per-name conflicts (never usable as length evidence)."""
+    def __init__(self):
+        super().__init__()
+        self.conflicts = set()
+
+
 def logical_files_of(ws, commit, paths=None):
-    from writer_layout import LayoutConflict, candidates
+    from writer_layout import candidates
+    wanted = {index_path(path) for path in paths} if paths else None
     requested = list(dict.fromkeys(candidate for path in paths for candidate in candidates(path))) if paths else DIRS
-    out, seen = {}, {}
+    # A bulk move has 162k candidates. Traverse once instead of exceeding
+    # ARG_MAX (or repeatedly unpacking the whole proofs tree in small batches).
+    if len(requested) > 512 or sum(len(p.encode()) + 1 for p in requested) > 64000:
+        requested = DIRS
+    out, seen = LogicalFiles(), {}
     # Include trees so a directory or symlink occupying the alternate location
     # cannot be hidden by selecting only regular files.
     raw = git(ws, "ls-tree", "-r", "-t", "-z", commit, "--", *requested).decode("utf-8", "replace")
@@ -216,12 +233,19 @@ def logical_files_of(ws, commit, paths=None):
         if not line: continue
         meta, physical = line.split("\t", 1)
         mode, typ, oid = meta.split()
+        if any(part.endswith('.lean') for part in physical.split('/')[1:-1]):
+            continue  # The containing candidate tree itself is recorded below.
         path = index_path(physical)
+        if wanted is not None and path not in wanted:
+            continue
         if path.startswith("proofs/") and SUB_RE.fullmatch(path):
             if path in seen and seen[path] != physical:
-                raise LayoutConflict("conflicting proof layouts in main index")
+                out.conflicts.add(path)
             seen[path] = physical
-        if member(mode, typ, path): out[path] = oid
+        if member(mode, typ, path):
+            # Keep presence for already-proved checks. This representative is
+            # not a winning layout: no length or receipt can use a conflict.
+            out[path] = min(out.get(path, oid), oid)
     return out
 
 
@@ -230,13 +254,16 @@ def delta(ws, base, commit):
     new, changed, removed = {}, {}, []
     raw = git(ws, "diff-tree", "-r", "-z", "--no-renames", base, commit, "--", *DIRS).decode("utf-8", "replace").split("\0")
     sharded = os.environ.get("OMA_PROOFS_SHARDED") == "1"
+    if sharded:
+        new, changed = LogicalFiles(), LogicalFiles()
     proofs = set()
     i = 0
     while i + 1 < len(raw):
         meta, path = raw[i], raw[i + 1]; i += 2
         if not meta.startswith(":"): continue
-        if sharded and path.startswith("proofs/") and path.endswith(".lean"):
-            proofs.add(index_path(path))
+        if sharded and path.startswith("proofs/"):
+            logical = index_path(path)
+            if SUB_RE.fullmatch(logical): proofs.add(logical)
             continue
         old_mode, new_mode, _, new_oid, status = meta[1:].split()
         was = member(old_mode, "blob", path) and status[0] != "A"
@@ -249,8 +276,12 @@ def delta(ws, base, commit):
         before = files_of(ws, base, sorted(proofs))
         after = files_of(ws, commit, sorted(proofs))
         for path in sorted(proofs):
-            if before.get(path) == after.get(path): continue
-            if path in after: (changed if path in before else new)[path] = after[path]
+            if (before.get(path) == after.get(path)
+                    and (path in before.conflicts) == (path in after.conflicts)): continue
+            if path in after:
+                target = changed if path in before else new
+                target[path] = after[path]
+                if path in after.conflicts: target.conflicts.add(path)
             elif path in before: removed.append(path)
     return new, changed, removed
 
@@ -422,19 +453,25 @@ def plan(ws, commit, base, end=None, index_file=None, backfill=()):
     shallow = shallow_commits(ws)
     first = added_index(index_file, shallow)
     again = {}
+    conflicts = set()
     if base:
         base = git(ws, "rev-parse", "--verify", base + "^{commit}").decode().strip()
         new, changed, removed = delta(ws, base, commit)
         files = {**new, **changed}
+        conflicts = getattr(new, 'conflicts', set()) | getattr(changed, 'conflicts', set())
         # (the backfill: proofs the site holds with no length, still there with the same blob, not sent anyway)
         cand = [(p, b) for p, b in backfill if p not in files and p not in removed]
         if cand:
             on = {}
-            for i in range(0, len(cand), 200): on.update(files_of(ws, commit, [p for p, _ in cand[i:i + 200]]))
-            again = {p: b for p, b in cand if on.get(p) == b}
+            for i in range(0, len(cand), 200):
+                part = files_of(ws, commit, [p for p, _ in cand[i:i + 200]])
+                on.update(part)
+                conflicts.update(getattr(part, 'conflicts', ()))
+            again = {p: b for p, b in cand if on.get(p) == b and p not in conflicts}
     else:
         files, removed = files_of(ws, commit), []
-    proofs = [b for p, b in sorted(files.items()) if p.startswith("proofs/")]
+        conflicts = getattr(files, 'conflicts', set())
+    proofs = [b for p, b in sorted(files.items()) if p.startswith("proofs/") and p not in conflicts]
     # (the delta's own proofs first, in batches of their own; the backfill only with the time then left)
     lens = norm_lens(ws, commit, proofs, end)
     rest = sorted(set(again.values()) - set(proofs))
@@ -443,7 +480,7 @@ def plan(ws, commit, base, end=None, index_file=None, backfill=()):
     for path in sorted(files):
         b = files[path]
         at = None if first is None or path.startswith("proofs/") else first.get(path)
-        added.append({"path": path, "blob": b, "normLen": lens.get(b) if path.startswith("proofs/") else None, "addedAt": at})
+        added.append({"path": path, "blob": b, "normLen": lens.get(b) if path.startswith("proofs/") and path not in conflicts else None, "addedAt": at})
     for path in sorted(again):
         if again[path] in lens:
             added.append({"path": path, "blob": again[path], "normLen": lens[again[path]], "addedAt": None})

@@ -208,6 +208,22 @@ class ShardPublisherTests(unittest.TestCase):
             row = {'files': [dict(path=path, blob='a' * 40, mode='new')]}
             self.assertEqual(writer.lane_already_proved(self.repo, self.main, row, {}, cache), 'already-proved ' + path)
 
+    def test_conflicted_twin_is_already_proved_and_unrelated_pr_still_lands(self):
+        self.add_main('proofs/known1.lean')
+        self.add_main(layout.storage_path('proofs/known1.lean'))
+        twin = self.source('proofs/known2.lean', sharded=True)
+        unrelated = self.source('proofs/known3.lean')
+        self.sparse()
+        for cache in (None, writer.TreeCache(self.repo)):
+            self.assertEqual(writer.lane_already_proved(self.repo, self.main, {'files': [twin]}, {}, cache),
+                             'already-proved ' + twin['path'])
+        with writer.logical_lint_env(self.repo, self.main, [twin]) as env:
+            self.assertIn('proofs/known1.lean', Path(env['OMA_LINT_BASE_FILES']).read_text().splitlines())
+        self.assertFalse(writer.inputs_match(self.repo, self.main, twin))
+        self.assertIs(writer.check_inputs(self.repo, self.main, twin, sync=False), False)
+        self.assertTrue(writer.inputs_match(self.repo, self.main, unrelated))
+        self.assertEqual([record[1] for record in self.build_group([twin, unrelated])], ['RULE', 'OK'])
+
     def test_prior_chain_and_twins_in_same_batch_are_blocked(self):
         first = dict(path='proofs/known1.lean', blob='a' * 40, mode='new')
         second = dict(path='proofs/known2.lean', blob='b' * 40, mode='new')

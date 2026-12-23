@@ -178,6 +178,80 @@ class ShardCreditTests(unittest.TestCase):
                 else:
                     self.assertNotIn('env', options)
 
+    def test_confirmation_advances_credit_ref_before_rows_become_claimable(self):
+        import writer_publish as writer
+        self.git('update-ref', writer.writer_finalize.MAIN_REF, self.base)
+        plan = dict(main_after=self.merge, journal_before=None, journal_after='a' * 40, members=[])
+        tips = {writer.MAIN: self.merge, writer.JOURNAL: 'a' * 40, writer.OWNER: None}
+        def confirm(*args):
+            self.assertEqual(self.git('rev-parse', writer.writer_finalize.MAIN_REF), self.merge)
+            self.assertEqual(credit.local_credit(self.root, self.row, self.inputs)[1][2], self.data)
+            return 't'
+        for mirror in ('0', '1'):
+            with patch.dict(os.environ, OMA_PUBLISHER_MIRROR=mirror), \
+                    patch.object(writer, 'store_members', side_effect=confirm):
+                self.assertTrue(writer.reconcile(self.repo, plan, tips, True))
+
+    def test_nonmirror_fetch_keeps_pending_landing_parents_and_updates_main(self):
+        import writer_publish as writer
+        remote = self.root / 'remote'
+        subprocess.check_call(['git', 'init', '--bare', '--quiet', str(remote)])
+        self.git('remote', 'add', 'origin', str(remote))
+        self.git('push', '--quiet', 'origin', self.merge + ':refs/heads/main')
+        self.git('update-ref', writer.writer_finalize.MAIN_REF, self.base)
+        with patch.dict(os.environ, OMA_PUBLISHER_MIRROR='0'):
+            writer.fetch_refs(self.repo, [writer.MAIN])
+            self.assertEqual(self.git('show', '-s', '--format=%P', self.merge), self.base + ' ' + self.head)
+            self.assertEqual(credit.local_credit(self.root, self.row, self.inputs)[1][2], self.data)
+            later = self.commit({self.storage: self.blob}, self.merge)
+            self.git('push', '--quiet', 'origin', later + ':refs/heads/main')
+            writer.fetch_refs(self.repo, [writer.MAIN])
+            self.assertEqual(self.git('rev-parse', writer.writer_finalize.MAIN_REF), later)
+            self.assertEqual(credit.local_credit(self.root, self.row, self.inputs)[1][2], self.data)
+
+    def test_disabled_fetch_and_confirmation_keep_legacy_calls(self):
+        import writer_publish as writer
+        with patch.dict(os.environ, OMA_PROOFS_SHARDED='0', OMA_PUBLISHER_MIRROR='0'), \
+                patch.object(writer.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')) as run:
+            writer.fetch_refs(self.repo, [writer.MAIN])
+            self.assertEqual(run.call_args.args[0], ['timeout', '-k', '5', '35', 'git', '-C', str(self.repo),
+                             'fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--depth=1', 'origin', writer.MAIN])
+
+    def test_idle_nonmirror_observation_repairs_inherited_shallow_credit_evidence(self):
+        import writer_publish as writer
+        remote, checkout = self.root / 'remote', self.root / 'recovery'
+        subprocess.check_call(['git', 'init', '--bare', '--quiet', str(remote)])
+        self.git('remote', 'add', 'origin', str(remote))
+        self.git('push', '--quiet', 'origin', self.merge + ':refs/heads/main')
+        subprocess.check_call(['git', 'clone', '--quiet', '--depth=1', '--no-checkout', '--branch=main',
+                               remote.as_uri(), str(checkout)])
+        self.assertTrue((checkout / '.git/shallow').is_file())
+        with patch.dict(os.environ, OMA_PUBLISHER_MIRROR='0', OMA_PUBLISHER_CREDIT_REPO=str(checkout)):
+            tips = writer.remote_tips(checkout, require_owner=False)
+            self.assertEqual(tips[writer.MAIN], self.merge)
+            self.assertFalse((checkout / '.git/shallow').exists())
+            self.assertEqual(credit.local_credit(self.root, self.row, self.inputs)[1][2], self.data)
+
+    def test_bootstrap_credit_pass_leaves_rows_unclaimed_until_checkout_is_ready(self):
+        self.assertTrue(credit.checkout_ready())
+        with patch.object(credit, 'claim', side_effect=AssertionError('bootstrap claimed rows')):
+            with patch.dict(os.environ, OMA_PUBLISHER_CREDIT_REPO=''):
+                self.assertEqual(credit.process(self.root), (0, 0))
+            self.git('update-ref', '-d', 'refs/oma-publisher/main')
+            self.assertEqual(credit.process(self.root), (0, 0))
+            self.git('update-ref', 'refs/oma-publisher/main', self.merge)
+            shallow = self.repo / '.git/shallow'
+            shallow.write_text(self.merge + '\n')
+            self.assertEqual(credit.process(self.root), (0, 0))
+            shallow.unlink()
+        with patch.dict(os.environ, OMA_CREDIT_BATCH='0'), patch.object(credit, 'claim', return_value=[]) as claim:
+            self.assertEqual(credit.process(self.root), (0, 0))
+            claim.assert_called_once()
+        with patch.dict(os.environ, OMA_PROOFS_SHARDED='0', OMA_CREDIT_BATCH='0'), \
+                patch.object(credit, 'checkout_ready', side_effect=AssertionError('disabled checkout read')), \
+                patch.object(credit, 'claim', return_value=[]):
+            self.assertEqual(credit.process(self.root), (0, 0))
+
     def test_metadata_reader_normalizes_only_enabled_proofs(self):
         node = dict(number=12, merged=True, mergedAt='2026-12-23T00:00:00Z',
                     createdAt='2026-12-22T00:00:00Z', baseRefName='main', mergeCommit={'oid': self.merge},
