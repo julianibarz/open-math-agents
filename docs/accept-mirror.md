@@ -10,27 +10,6 @@ back with the queue's `mirrored` action (the site then sets `mirror_state = 'don
 Mirroring never changes credit or points and never rewrites the receipt chain. It copies bytes the site has already
 decided on and reports where they are.
 
-## Known issues
-
-From the r14 reviews (fresh Codex LGTM, Neon CHANGES 4). Neither found a content or wrong-skip P1: no path lands wrong
-content or skip-lists a valid row. All are liveness, and the first two can hold most rows on a main as busy as the real
-one, so fix them before go-live:
-
-- The first 24-hour window can exceed `ACCEPT_MIRROR_HISTORY_COMMITS` (32000) on a busy main (~4,000 first-parent
-  commits/hour gives ~96,000), and an over-cap graph then holds the whole batch, even `env_commit == LIVE` and rows the
-  workspace already proved. Fix: start from a small window around the nearest usable anchor, narrow an oversized
-  window before retrying, and never let a blocked graph veto ancestry proved elsewhere.
-- One-generation `--deepen=1` continuation past an old-dated first-parent commit is too slow for the 90-second
-  budget, and progress is lost on retry because the next `--shallow-since` fetch re-shallows the repo. Fix: larger
-  bounded steps, and resume saved continuation progress across passes.
-- `basis_scan` still runs one `merge-base --is-ancestor` (plus `cat-file -e`) per env per scan. Fix: one charged
-  `rev-list LIVE` pass matched against all envs.
-- The workspace clone (`batch-pr.yml`, `--depth 500`) and `fetch_main` (`--depth=500`) use all-parent depth with
-  `--filter=blob:none`, so on real main they can pull nearly all ~385k commits and their trees and hit the job's
-  7-minute cap. The separate graph cannot protect a clone that never completes. Fix: a bounded workspace fetch
-  (`--depth=1` or a small capped window), getting the merger's history needs from the bounded graph.
-- (P2) Reaching the first-parent root counts as complete even when a merged side branch is still shallow.
-
 ## Go-live preconditions
 
 Keep the receipt/row sequence check (`rcs == rseq`, enforced by this script) and the `flagged_on LIVE` gate in the
@@ -121,12 +100,12 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
    - The fields are read with a `\x1f` separator and a closing `END` field: an empty or missing field (a null record,
      an empty path) never shifts the others.
    - Any mismatch is logged and the file stays pending. It is never mirrored.
-3. **Compare with main.** It fetches main into a blob-less clone, 500 parent generations deep (`--depth=500`
-   on every fetch, which does not cap the number of commits).
+3. **Compare with main.** It fetches only main's tip and trees into a blob-less clone (`--depth=1 --filter=blob:none`
+   on every fetch).
    No checkout is made, and no blob of main's is ever read. The comparison and the commit are made once per commit of
    main: the waits for the merger's turn and the push gap fetch again and reuse them while main has not moved.
    - **Check the accepted basis (`basis_on_live`):** before adding a file or reporting identical bytes already on
-     main, the signed record's `env_commit` must be an ancestor of fetched main (`LIVE`). Compare watched trees with
+     main, the signed record's `env_commit` must be a proven ancestor of fetched main (`LIVE`) according to GitHub compare (see Running). Compare watched trees with
      one `diff-tree -r --no-renames --name-only` per distinct env and LIVE, using NUL-separated paths,
      with `GIT_NO_LAZY_FETCH=1`, then match each row's paths in Bash:
      - the root's `content/proposals/<root>.json` and `content/physics/problems/<root>.json`;
@@ -159,12 +138,12 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
      add/report lists before writing the commit. For example, a proof of `demo-id` cannot land or be reported
      alongside a new `statements/demo_id.lean`. These provisional batch holds are retryable, not skip-listed;
      if the collider lands, the next pass checks its actual env→LIVE change.
-   - **Inconclusive basis:** non-ancestry, missing/unfetchable commits, shallow boundaries, an unproved env,
+   - **Inconclusive basis:** non-ancestry, missing/unfetchable commits, compare API failures, an unproved env,
      Git errors, malformed prerequisites, fetch timeouts, truncated fetches and exhausted budgets all hold the
      row as `basis_unchecked` for this pass. **Holds never expire into skips**, regardless of age or repetition.
      Full tree-fetch failures only lower scheduling priority within this job (`$BC/mirror.basis-failed`);
      they never make a row ineligible. The workflow does not restore/save this file or hold state across jobs.
-     Keep `$BC`/workspace across passes for the cursor, the known landing, job-local scheduling/skip state and successfully fetched
+     Keep `$BC`/workspace across passes for the cursor, compare results, job-local scheduling/skip state and successfully fetched
      env trees; start a new job with a fresh `$BC` and use only one mirror writer per workspace.
      Each enabled run emits one summary line, including runs with no holds:
      `accept-mirror: held_over_24h=<count> oldest_held_h=<hours>`. It covers distinct basis-held rows observed
@@ -173,8 +152,7 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
      oldest age is rounded down to whole hours (0 with no known age). Invalid/missing/future dates contribute
      no age. LtS can alert on these metrics without changing retry eligibility.
    - **Same blob already on main:** reported with `already: true`, and no commit is made for it.
-   - **Other bytes on main:** this is a `mirror_conflict`. The tool logs it, adds a warning annotation with the commit
-     that set main's bytes, and leaves the file pending. It is not looked at again in this job (`$BC/mirror.skip`). The
+   - **Other bytes on main:** this is a `mirror_conflict`. The tool logs it, adds a warning annotation with provenance when available (usually unknown in a depth-1 workspace), and leaves the file pending. It is not looked at again in this job (`$BC/mirror.skip`). The
      other files still go ahead. Looking up that commit shares one budget for the whole run, `ACCEPT_MIRROR_ORIGIN_S`
      (120 s; each look at most 60 s, never past the deadline); once it is spent, the conflicts left are still noted and
      warned about, with "not looked up".
@@ -203,7 +181,7 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
    - `--force-with-lease` on main as fetched.
 
    If main moved or the server failed, it fetches main again, rebuilds the commit and retries with backoff, up to
-   `ACCEPT_MIRROR_TRIES` (6) times. A push whose answer was lost counts as done if the commit is found on main. A
+   `ACCEPT_MIRROR_TRIES` (6) times. A push whose answer was lost counts as done when its SHA is main's tip (`ls-remote`), or the compare API proves it ancestral to the next fetched LIVE. A
    refusal a retry cannot change (a protected branch, a declined push or a missing permission) stops the run. Nothing
    of a round (its files, a lost push) is carried into the next round.
 6. **Report.** It sends `mirrored` and logs the mirror lag (min, median and max). If a report fails, the files are on
@@ -220,53 +198,45 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
 - In `batch-pr.yml`, the `lane=mirror` input runs the `accept_mirror` job, only when `SITE_ACCEPT_MIRROR=1`.
 - The repository variable `ACCEPT_MIRROR_KEYS` (hz1's production public keys, `{key_id: base64}`) must be set, or the
   job fails at its first step.
-- The clone is `--depth 500`, blob-less, capped at 7 minutes and tried once more, and every fetch of main is
-  `--depth=500` too. The merger's turn reads main's last 200 first-parent commits and the push gap its last hour.
-  Older accepted environments use a separate temporary bare commit-only graph under `$BC`, removed by
-  EXIT/INT/TERM traps. It has no workspace alternates or shared object directory and never uses `--unshallow`.
-  Fetch the exact `LIVE` with `--filter=tree:0 --shallow-since=@<epoch>`. Start one day before the earliest
-  locally available committer date among LIVE, the saved landing and the signed envs. If a path is still
-  missing, double that margin within the time budget. If widening stops at the same first-parent shallow
-  boundary, continue from that boundary with `--deepen=1`, targeting the boundary commit instead of LIVE
-  or all shallow PR tips. This crosses intervening commits with arbitrarily old committer dates without
-  opening a years-wide date window over old PR forks. Scan after each generation so a larger step cannot
-  overshoot a nearby env and reach the root before proving it. Continue until the env is proved
-  or a cap/budget is reached; reaching either limit logs a retryable hold. Dates select downloaded history
-  only; an env is eligible only after an actual parent path to LIVE is proved.
+- Only the **mirror lane** clones with `--depth 1 --single-branch --branch main --filter=blob:none --no-checkout`,
+  capped at 7 minutes with one retry. Every main fetch also specifies `--depth=1 --filter=blob:none` and noop
+  negotiation. Other lanes retain their existing clones and history requirements.
+- Ancestry uses `GET /repos/{owner}/{repo}/compare/{env}...{LIVE}?per_page=1`, once per distinct pair in the job.
+  The repository is `GITHUB_REPOSITORY` (including when this is a fork), falling back to the GitHub HTTPS origin;
+  the API base is `GITHUB_API_URL` or `https://api.github.com`. The job already supplies `github.token` as `GH_TOKEN`.
+  Curl reads its authorization header from stdin (`--header @-`), never argv; curlrc, redirects and retries are disabled.
+  The response must be one JSON object with a recognized status, a 40-hex merge base and an integer `behind_by`.
+  For BASE=env and HEAD=LIVE:
 
-  After **every** fetch, including failed fetches, run `rev-list --count --all` (with a 10-second validation
-  timeout). `ACCEPT_MIRROR_HISTORY_COMMITS` is the hard retained-graph maximum: **32000**, configurable
-  1–1000000, replacing `ACCEPT_MIRROR_HISTORY_DEPTH`. A count above the cap or an unreadable count deletes the
-  graph, logs `commits=… cap=… … holding rows`, and holds the batch without adding to `mirror.skip`.
-  A graph that is no longer shallow is also discarded. The cap is checked after transfer: a dense time
-  window may download more than the cap, but that graph is never scanned or used. The graph's fetch/scan
-  allowance is 90 seconds, including widening and boundary continuation; it does not inherit the workspace
-  clone's seven-minute cap.
+  | Status | Meaning / action |
+  | --- | --- |
+  | `ahead` | LIVE is ahead of env. Prove ancestry only if merge base equals env and `behind_by == 0`. |
+  | `identical` | Prove ancestry only if env equals LIVE, merge base equals env and `behind_by == 0`. |
+  | `behind` / `diverged` | Hold. No basis skip, even if their trees differ. |
+  | Error / inconsistent response | Hold inconclusively: includes 404, 422, 5xx, rate limits, malformed JSON and timeouts. |
 
-  A confirmed mirror push atomically saves its commit to `$BC/mirror.last-main` **before** reporting to the
-  site, including when the report fails or the push response was lost. Its presence on LIVE's first-parent
-  chain is checked again for each LIVE. An unreached saved landing logs `known commit … holding unresolved
-  rows`; an env positively proved ancestral is its own anchor, including `env_commit == LIVE`. Unresolved
-  envs stay held when the saved landing or their own path cannot be reached within the cap/budget.
+  Live unauthenticated verification (2026-12-23; six API calls total): the supplied upstream
+  `open-math-agents/open-math-agents` returned 404. On `julianibarz/open-math-agents`, comparing
+  `15e1818e9f257a6d54dbeea55f848b6667a74e9f...8dd61ff2f9db594fab2f88716f637824ea06d46d`
+  returned raw `status: "ahead"`, merge base `15e1818e9f257a6d54dbeea55f848b6667a74e9f`, `behind_by: 0`;
+  reversing the pair returned `status: "behind"`, the same merge base, `behind_by: 5`.
+  The fork's `compare/lefttosolve2:main...main?per_page=1` also returned HTTP 200: `status: "behind"`,
+  `base_commit.sha: "8b2ae656f4eddc368afb3edc7b5febf9dc92da70"`, merge base equal to the fork tip
+  `8dd61ff2f9db594fab2f88716f637824ea06d46d`, `behind_by: 224636`, `ahead_by: 0`.
+  Thus the fork endpoint resolved an upstream-main commit absent from its own main. Unavailable comparisons
+  in other fork/token configurations still hold; there is no automatic upstream fallback.
 
-  `rev-list --first-parent` reads main's spine; `merge-base --is-ancestor env LIVE` must succeed before an
-  env is classified, including first-parent matches. Errors hold that env for the round, never authorizing
-  a watched-content skip. Missing env objects remain eligible for history recovery. The identity case
-  `env == LIVE` and already proven paths need no new command. An isolated env fetch is never injected into
-  the ancestry graph.
-  Both the first-parent walk and each merge-base call are timed and charged to the shared allowance, with
-  the deadline recomputed before each subprocess. Missing paths never establish a negative ancestry result.
-
-  One graph serves all envs on a LIVE. A timed-out widening retains an earlier valid shallow graph and removes
-  its stale shallow/ref locks; positive paths already proved for that LIVE remain usable. `$BC/mirror.graph-window`
-  saves the attempted/next window for retries, including across script invocations. A different LIVE resets
-  to the initial one-day margin. Reuse the graph if the workspace's first-parent chain reaches its old
-  LIVE (including our own next push); a larger jump or rewrite starts a fresh graph. Malformed prerequisites
-  and empty batches take no graph or tree budget. Only envs with proven ancestry are eligible for tree recovery.
+  Only proven ancestry **plus a watched-path tree difference** permits `basis_changed` in `mirror.skip`.
+  Results (including failures) are cached in `$BC/mirror.compare/<owner>/<repo>/<env>:<LIVE>` across rounds and
+  script invocations within the job. A different LIVE is a different cache key; a new job starts fresh. An attempt
+  is recorded inconclusive before curl so an interrupted process cannot repeat it on restart. Budget deferrals do
+  not issue a request or populate the cache. Unproved envs consume no tree-fetch budget.
+  There is no ancestry graph, date window, deepening, commit-count cap or saved landing anchor. `mirror.last-main`
+  is unnecessary: the cursor reset and live-tree comparison recover unreported landings; a lost push uses compare.
 
   Env trees already present in the workspace are reused with lazy fetch disabled; otherwise fetch only that env:
   `git -c fetch.negotiationAlgorithm=noop fetch --depth=1 --filter=blob:none --no-write-fetch-head origin <env>`.
-  Main's workspace fetch still uses 500 parent generations. Every Git operation, including the switch's lazy
+  Every Git operation, including the switch's lazy
   fetch, inherits one authorization header. Git's own URL matcher compares scopes in config order; an earlier less-specific header
   can remain active until an empty reset. Every matching scope is reset before installing GH_TOKEN, or the
   workspace authorization when GH_TOKEN is unset. With no matching scoped header, the credential uses
@@ -275,8 +245,8 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   to count Authorization headers, including mixed unscoped/scoped configurations.
 
   Each new round or changed LIVE gets a fresh network budget of `max(120, 90 + 5 + ACCEPT_MIRROR_ENV_S)` seconds
-  (**155 seconds** by default). All graph fetches and scans together share 90 seconds; graph setup/cleanup cannot
-  consume the reserved full env-tree attempt. The run deadline caps every attempt, with 65 seconds reserved
+  (**155 seconds** by default). All compare requests together share 90 seconds, at most 30 seconds per request,
+  charged to the same allowance. A full env-tree attempt remains reserved. The run deadline caps every attempt, with 65 seconds reserved
   for the final site check and push. Tree recovery uses two tiers, without any acceptance-age cutoff:
 
   1. Envs that have not failed a full tree-fetch attempt in this job.
@@ -290,15 +260,31 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   least the configured per-env allowance. A timeout truncated by remaining budget or deadline keeps its
   existing tier; a non-timeout failure counts even on a shorter cap. Deferred envs keep their priority too.
   Each tree fetch gets `ACCEPT_MIRROR_ENV_S` (default **60 seconds**, configurable 1–3600), capped at the
-  remaining budget. There is no per-env division or artificial 5-second floor. Already-proved paths and
-  `env_commit == LIVE` remain usable after budget exhaustion. Fetches use `timeout -k 5`; a killed env fetch's workspace
+  remaining budget. There is no per-env division or artificial 5-second floor. Cached proven comparisons with locally available trees remain usable after budget exhaustion,
+  including the identity case (which also needs a validated API result). Fetches use `timeout -k 5`; a killed env fetch's workspace
   `shallow.lock` is recovered after the fetch exits and before the next `fetch_main`, including after a restart.
   The workspace must be exclusive to this serial mirror, with no concurrent Git writers.
 
   Changed-path lists are computed once per distinct env/LIVE, never once per row or watched path; immutable tree
   and signed-row watched-path caches survive LIVE retries. Watch-list helpers use Bash path operations and direct
-  output capture without per-row/per-hop subprocesses. Invalid budget/commit-cap knob values use their defaults.
+  output capture without per-row/per-hop subprocesses. Invalid budget knob values use their defaults.
 - Inside a run, the tool is called every 5 minutes. Exit 3 (a switch) and exit 5 (a failed report) wait the same 5
   minutes as exit 0, so the job never restarts (and clones) in a tight loop.
 - When that variable is 1, the loop's shard 0 starts the job. After that, each run starts its own next run.
-- Tests: `bash tests/test_accept_mirror.sh`.
+- History audit of the mirror call path:
+  - `basis_scan`'s `rev-list --first-parent` and per-env `merge-base --is-ancestor`, graph counts, committer-date
+    reads, shallow-window fetches and boundary continuation: removed; compare is the only ancestry authority.
+  - Lost-push `merge-base --is-ancestor`: replaced by the same budgeted, cached compare request.
+  - `conflict_origin`'s path-filtered `log -1 --first-parent`: diagnostic only; bounded by the workspace's shallow
+    LIVE boundary, with lazy fetch disabled. A shallow-boundary result reports unknown provenance, never a PR attribution.
+  - `batch_lib.sh`'s `merger_group` (`log --first-parent -n 200`): replaced only in the mirror with a raw LIVE
+    commit-metadata read, recognizing its two parents and PR subject even at the shallow boundary (`log %P` hides them).
+  - `gap_wait_for` (`log --since=1.hour.ago`): advisory cadence read bounded by the depth-1 LIVE boundary.
+    Historical merger groups and other lanes' older landings may be invisible; the mirror retains its persisted
+    own-push timestamp and existing wait caps. These helpers never authorize acceptance or fetch history.
+    Other lanes still use the shared history readers.
+  - The new commit's `C^` check: reads its single local parent to enforce `parent == LIVE`, not a history walk.
+  - Other history consumers in `batch_lib.sh` (open-batch maps, shared lists, fast replay, prior-landings/credit
+    helpers) are definitions only on this path: the mirror does not call them. No `describe` or `~N` lookup runs here.
+- Tests: `bash tests/test_accept_mirror.sh`; without loopback, `bash tests/test_accept_mirror.sh --offline`
+  exercises the fake compare API, job cache, token transport, budgets, deadlines and depth-1 workspace clone.
