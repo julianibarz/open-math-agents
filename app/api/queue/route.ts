@@ -5,6 +5,7 @@ import { cachedJSON } from "@/lib/edgecache";
 import { BLOCKERS_MAX, BLOCKERS_TTL, EARLIEST_TTL, PATH_SHAPE_RE, HANDLE_RE, QUEUE_BODY_MAX, deadBatchSet, earliestCacheKey, earliestView, openPrSet, parseCredits, parseResults, readLimited, restoreGate } from "@/lib/submitcore";
 import { mainIndexMaxAgeMs, submitLive, submitLiveStrict, submitRestoreGuard, submitRestoreGuardStrict, submitSeqMark, submitStore } from "@/lib/submitenv";
 import { PR_LEDGER_MAX_ROWS, acceptRedAlertDrill, acceptCreditArmed, acceptKillRecord, acceptRecheck, acceptShadow, acceptSummary, acceptUnmirroredExist, ensureAcceptSchema, parseAcceptFiles, parsePathReserve, parsePrLedgerPut, pathReserve, prLedgerPut } from "@/lib/acceptshadow";
+import type { MirrorAcceptance } from "@/lib/submitstore";
 import { acceptHolds } from "@/lib/acceptholds";
 import { laneGate, laneKeyName, laneMode, laneRejections, laneSkipMarks, takeLaneRate, type LaneMode } from "@/lib/acceptlane";
 import { laneAdmit } from "@/lib/acceptadmit";
@@ -354,14 +355,23 @@ async function post(req: Request) {
       // idempotent finality; credit is now due through the normal ledger sweep: {ok, updated}
       const seqs = Array.isArray(b.seqs) && b.seqs.length >= 1 && b.seqs.length <= 2000 && b.seqs.every((x: unknown) => Number.isSafeInteger(x) && (x as number) > 0)
         ? (b.seqs as number[]) : null;
+      // Never infer the identity from the current row: an old report must not mutate a newer acceptance.
+      const acceptances = Array.isArray(b.acceptances) && seqs && b.acceptances.length === seqs.length &&
+        b.acceptances.every((x: MirrorAcceptance, i: number) => x && x.seq === seqs[i] &&
+          (x.claim === null || (typeof x.claim === "string" && x.claim.length <= 128)) &&
+          (x.hzKeyId === null || (typeof x.hzKeyId === "string" && x.hzKeyId.length <= 128)) &&
+          (x.hzSeq === null || Number.isSafeInteger(x.hzSeq)) &&
+          typeof x.acceptedAt === "string" && x.acceptedAt.length > 0 && x.acceptedAt.length <= 40)
+        ? b.acceptances as MirrorAcceptance[] : null;
+      if (!acceptances) return json({ error: "bad_request", hint: "acceptances: echo each mirror_pending acceptance in seqs order" }, 400);
       if (b.action === "mirror_requeue") {
         if (!seqs || typeof b.reason !== "string" || !b.reason.trim() || b.reason.length > 240) return json({ error: "bad_request", hint: "seqs: 1-2000 receipt numbers; reason: 1-240 characters" }, 400);
-        const updated = await store.mirrorRequeue(seqs, b.reason.trim(), now);
+        const updated = await store.mirrorRequeue(acceptances, b.reason.trim(), now);
         console.log({ event: "accept_mirror_requeued", files: seqs.length, updated, reason: b.reason.trim() });
         return json({ ok: true, updated });
       }
       if (!seqs || typeof b.mirror_sha !== "string" || !/^[0-9a-f]{40}$/.test(b.mirror_sha)) return json({ error: "bad_request", hint: "seqs: 1-2000 receipt numbers; mirror_sha: 40 hex" }, 400);
-      const updated = await store.mirrored(seqs, b.mirror_sha, now);
+      const updated = await store.mirrored(acceptances, b.mirror_sha, now);
       const lag = b.lagSeconds && typeof b.lagSeconds === "object" ? b.lagSeconds as Record<string, unknown> : null;
       console.log({ event: "accept_mirrored", files: seqs.length, updated, sha: b.mirror_sha, already: b.already === true,
         lag: lag ? { min: Number(lag.min), median: Number(lag.median), max: Number(lag.max), n: Number(lag.n) } : null });

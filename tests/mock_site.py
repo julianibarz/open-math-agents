@@ -256,23 +256,32 @@ class H(BaseHTTPRequestHandler):
             if os.path.exists(os.path.join(D, "mirror_kill")): return self.send(403 if os.path.exists(os.path.join(D, "mirror_kill_403")) else 409, {"error": read("mirror_kill", "").strip() or "accept_killed"})
             done = {int(x) for x in (read("mirrored.done", "") + " " + read("mirror_requeued.done", "")).split()}
             # (a row that is no object: served as it is, first, to test the tool's parse)
-            rows = sorted((r for r in json.loads(read("mirror_pending.json", "[]")) if not isinstance(r, dict) or (r["seq"] not in done and r["seq"] > int(b.get("after") or 0))), key=lambda r: r["seq"] if isinstance(r, dict) else 0)
+            rows = sorted((r for r in json.loads(read("mirror_pending.json", "[]")) if not isinstance(r, dict) or (not any(r.get("acceptance") == x for x in json.loads(read("mirror_identities.done", "[]"))) and r["seq"] > int(b.get("after") or 0))), key=lambda r: r["seq"] if isinstance(r, dict) else 0)
             lim = max(1, int(b.get("limit") or 100))
             return self.send(200, {"ok": True, "files": rows[:lim], **({"more": True} if len(rows) > lim else {})})
+        if a in ("mirrored", "mirror_requeue"):
+            identities = b.get("acceptances")
+            if not isinstance(identities, list) or any(not isinstance(x, dict) for x in identities) or [x.get("seq") for x in identities] != b.get("seqs"):
+                return self.send(400, {"error": "bad_request"})
+            current = json.loads(read("mirror_pending.json", "[]"))
+            completed = json.loads(read("mirror_identities.done", "[]"))
+            matching = [x for x in identities if x not in completed and any(isinstance(r, dict) and r.get("acceptance") == x for r in current)]
         if a == "mirror_requeue":
             if os.path.exists(os.path.join(D, "mirror_kill")): return self.send(403 if os.path.exists(os.path.join(D, "mirror_kill_403")) else 409, {"error": read("mirror_kill", "").strip() or "accept_killed"})
             if os.path.exists(os.path.join(D, "mirror_requeue_fail")): return self.send(503, {"error": "unavailable"})
             done = {int(x) for x in read("mirrored.done", "").split()}
-            seqs = [x for x in b.get("seqs", []) if x not in done]
+            seqs = [x["seq"] for x in matching]
+            with open(os.path.join(D, "mirror_identities.done"), "w") as f: json.dump(completed + matching, f)
             log("mirror_requeued.log", {"seqs": seqs, "reason": b.get("reason")})
             with open(os.path.join(D, "mirror_requeued.done"), "a") as f: f.write(" ".join(str(x) for x in seqs) + "\n")
             return self.send(200, {"ok": True, "updated": len(seqs)})
         if a == "mirrored":   # logged to mirrored.log; its seqs no longer pending (mirrored.done); mirror_kill as above
             if os.path.exists(os.path.join(D, "mirror_kill")): return self.send(403 if os.path.exists(os.path.join(D, "mirror_kill_403")) else 409, {"error": read("mirror_kill", "").strip() or "accept_killed"})
             if os.path.exists(os.path.join(D, "mirrored_fail")): return self.send(503, {"error": "unavailable"})   # (a report lost)
-            log("mirrored.log", {"seqs": b.get("seqs"), "mirror_sha": b.get("mirror_sha"), "already": b.get("already", False), "lagSeconds": b.get("lagSeconds")})
+            with open(os.path.join(D, "mirror_identities.done"), "w") as f: json.dump(completed + matching, f)
+            log("mirrored.log", {"seqs": [x["seq"] for x in matching], "mirror_sha": b.get("mirror_sha"), "already": b.get("already", False), "lagSeconds": b.get("lagSeconds")})
             with open(os.path.join(D, "mirrored.done"), "a") as f: f.write(" ".join(str(x) for x in b.get("seqs", [])) + "\n")
-            return self.send(200, {"ok": True, "updated": len(b.get("seqs", []))})
+            return self.send(200, {"ok": True, "updated": len(matching)})
         if a == "accept":   # (the shadow of credit at the checking server's accept, lib/acceptshadow.ts: logged to accepts.log;
             # accept_off: 404 as the site with OMA_ACCEPT_SHADOW off; accept_fail: 500; accept_slow: seconds before the answer)
             log("accepts.log", {"claim": b.get("claim"), "files": b.get("files"), "t": time.time()})

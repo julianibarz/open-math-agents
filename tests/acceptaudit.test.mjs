@@ -1,3 +1,4 @@
+import { mirrorAcceptances } from "./mirror_identity.mjs";
 // The after-the-fact audit of final mirror credit (tools/accept_audit.py, tools/accept_audit.sql; Julian, 19 Dec
 // 13:36Z) on fixtures built on the store's real schema (lib/submitstore.ts SCHEMA, lib/acceptshadow.ts ACCEPT_SCHEMA,
 // PR_LEDGER_SCHEMA) in SQLite files: a clean fixture passes (exit 0); each violation class is flagged (exit 1), among
@@ -34,6 +35,7 @@ async function fixture(build) {
   const store = new D1SubmitStore(d1(db));
   await store.init();
   for (const q of [...ACCEPT_SCHEMA, ...PR_LEDGER_SCHEMA]) db.exec(q);
+  db.exec("ALTER TABLE sub_accept ADD COLUMN hz_key_id TEXT; ALTER TABLE sub_accept ADD COLUMN hz_seq INTEGER");
   db.prepare("INSERT OR REPLACE INTO main_sync (k, commit_sha, synced_at, gen, load_gen) VALUES (1, ?, ?, 3, 2)").run("c".repeat(40), OLD);
   const f = {
     db, store,
@@ -125,7 +127,7 @@ test("a held/skipped mirror receipt requeued without credit is not reclassified 
   const file = await fixture(async (f) => {
     f.receipt(23, "proofs/a.lean", B("x"), "accepted"); f.accept(23, "proofs/a.lean", B("x"), { live: true });
     f.db.prepare("INSERT INTO sub_accept_double (seq, credit_at) VALUES (?, ?)").run(23, OLD);
-    assert.equal(await f.store.mirrorRequeue([23], "basis_changed", new Date(NOW)), 1);
+    assert.equal(await f.store.mirrorRequeue(mirrorAcceptances(f.db, [23]), "basis_changed", new Date(NOW)), 1);
     assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM sub_accept_double WHERE seq = 23").get().n, 0);
   });
   const r = run(["--sqlite", file]);

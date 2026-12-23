@@ -16,6 +16,11 @@ sys.dont_write_bytecode = True
 import reject_causes as rc   # noqa: E402
 
 FAILS = []
+# Both historical and current pending-mirror messages retain the ordering cause.
+with sqlite3.connect(":memory:") as db:
+    for reason in ("its statement is checked, waiting to land through the mirror", "its statement was credited at the checking server"):
+        assert db.execute("SELECT " + rc.CAUSE_CASE + " FROM (SELECT ? AS rr)", (reason,)).fetchone()[0] == "ordering"
+
 
 
 def ok(cond, msg):

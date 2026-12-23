@@ -272,8 +272,9 @@ class SiteReceiptYieldTest(unittest.TestCase):
             "seq": 61, "handle": "alice", "receivedAt": "2026-12-01T21:00:00Z", "accepted": True}}})
         self.run_verdict(answers=["200 " + body])
         self.assert_held(comment=True)
-        self.assertIn("held: site receipt 61 (2026-12-01T21:00:00Z) was credited at acceptance", self.out)
-        self.assertIn("credited", self.calls)
+        self.assertIn("held: site receipt 61 (2026-12-01T21:00:00Z) is checked, waiting to land", self.out)
+        self.assertIn("checked, waiting to land", self.calls)
+        self.assertNotIn("credited", self.calls)
         self.run_verdict(answers=[NONE], fresh=False)    # its bytes on main: the usual checks take over
         self.assert_merged()
 
@@ -288,7 +289,7 @@ class SiteReceiptYieldTest(unittest.TestCase):
                                    "results": {self.path: {"ok": False, "by": "receipt 60"}}}))
         self.run_verdict(answers=[NONE], reserve="on", extra_env=env)
         self.assert_held()
-        self.assertIn(f"held: site receipt 60 was credited at acceptance for {self.path}", self.out)
+        self.assertIn(f"held: site receipt 60 is checked, waiting to land for {self.path}", self.out)
         self.assertEqual([json.loads(l) for l in log.read_text().splitlines()],
                          [{"holder": "merger:7", "items": [{"path": self.path}], "ttl": 2700}])
         ans.unlink()                                       # no answer: held too, asked again soon

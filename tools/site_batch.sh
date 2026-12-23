@@ -2141,6 +2141,20 @@ changed_in() {  # <commit> <path>: 0 when the commit holds the file and changed 
   pa=$("${G[@]}" rev-parse -q --verify "$1^1:$2" 2>/dev/null) || pa=""
   [[ $pa != "$at" ]]
 }
+# Filing-order exemption only: reached_main supplied this first-parent commit. Mirror trailers are not ordinary
+# Receipt: credit records. Verify the exact prerequisite bytes and the same submission's receipt number here.
+mirror_prereq_same() {
+  local i=$1 p=$2 c=$3 meta seq path sha actual
+  meta=$("${G[@]}" log -1 --format='%P%x09%an%x09%ae%x09%cn%x09%ce%x09%s' "$c") || return 1
+  awk -F'\t' -v n="$BOT_NAME" -v e="$BOT_EMAIL" '$1 ~ /^[0-9a-f]+$/ && length($1)==40 &&
+    $2==n && $3==e && $4==n && $5==e && $6 ~ /^\[site\] [0-9]+ files \(claim m[0-9]+\)$/ { ok=1 } END { exit !ok }' <<< "$meta" || return 1
+  while read -r seq path sha; do
+    [[ $seq =~ ^[0-9]+$ && $path == "$p" && ${GROUP[$i]} == *" $seq "* && $sha =~ ^[0-9a-f]{64}$ ]] || continue
+    actual=$("${G[@]}" cat-file blob "$c:$p" | sha256sum | cut -c1-64) || return 1
+    [[ $sha == "$actual" ]] && return 0
+  done < <("${G[@]}" log -1 --format=%B "$c" | sed -n 's/^Mirrored: //p')
+  return 1
+}
 claim_held() {  # <index> <claims, comma-joined>: 0 when one of them held that receipt, as the site recorded it
   local c; local -a cs=()
   IFS=, read -ra cs <<< "$2"
@@ -2294,7 +2308,7 @@ for (( i = 0; i < N; i++ )); do
         read -r t c <<< "$tc"
         if (( rc == 0 && t > AT[i] )); then
           s=$(awk -v p="$pre" -v c="$c" '$2 == p && $5 == c { print $1; exit }' "$BC/landed-receipts")
-          if [[ ! ( $s =~ ^[0-9]+$ && ${GROUP[$i]} == *" $s "* ) ]]; then
+          if [[ ! ( $s =~ ^[0-9]+$ && ${GROUP[$i]} == *" $s "* ) ]] && ! mirror_prereq_same "$i" "$pre" "$c"; then
             VERDICT[$i]=rejected; REASON[$i]="filed early: received before its prerequisite $pre was on main; send it again now that it is"; continue
           fi
         fi

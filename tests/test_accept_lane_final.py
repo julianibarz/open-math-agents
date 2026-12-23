@@ -49,6 +49,28 @@ class AcceptClientFinal(unittest.TestCase):
                     self.assertEqual(replies[0][0], expected)
             requests = [json.loads(line) for line in Path(tmp, "requests.log").read_text().splitlines()]
             self.assertEqual([request["limit"] for request in requests], [None, None])
+            def post(body):
+                raw = json.dumps({"oidc": "test-oidc", **body}).encode()
+                handler = site.H.__new__(site.H)
+                handler.path = "/api/queue"
+                handler.headers = {"Content-Length": str(len(raw))}
+                handler.rfile = io.BytesIO(raw)
+                replies = []
+                handler.send = lambda status, result: replies.append((status, result))
+                handler.do_POST()
+                return replies[0]
+            a = dict(seq=40, claim="claim0001", hzKeyId="production", hzSeq=1712, acceptedAt="now")
+            b = {**a, "claim": "claim0002", "hzSeq": 1713}
+            pending_file = Path(tmp, "mirror_pending.json")
+            pending_file.write_text(json.dumps([{"seq": 40, "acceptance": a}]))
+            report = dict(action="mirror_requeue", seqs=[40], acceptances=[a], reason="basis_changed")
+            self.assertEqual(post(report), (200, {"ok": True, "updated": 1}))
+            pending_file.write_text(json.dumps([{"seq": 40, "acceptance": b}]))
+            self.assertEqual(post(report), (200, {"ok": True, "updated": 0}))
+            self.assertEqual(post({**report, "action": "mirrored", "mirror_sha": "a"*40}), (200, {"ok": True, "updated": 0}))
+            self.assertEqual(post({"action": "mirror_pending"})[1]["files"][0]["acceptance"], b)
+            self.assertEqual(post({**report, "action": "mirrored", "acceptances": [b], "mirror_sha": "b"*40}), (200, {"ok": True, "updated": 1}))
+
 
     def run_claim(self, result, shadow=False):
         lane.STOP.clear()
@@ -170,7 +192,7 @@ for _ in once; do
         helpers = source[source.index("skip_reason() {"):source.index("# One round's rows:")]
         start = source.index("mirror() {\n")
         mirror = source[start:source.index("\n}\n", start) + 2]
-        script = "set -uo pipefail\n" + helpers + mirror + r'''
+        script = "set -uo pipefail\ndeclare -A ACCEPTANCE=([1]='{\"seq\":1}' [2]='{\"seq\":2}' [3]='{\"seq\":3}')\n" + helpers + mirror + r'''
 log() { echo "$*" >&2; }
 time_left() { return 0; }
 fetch_main() { LIVE=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; }
@@ -184,7 +206,7 @@ CONFLICT=(); ADD=(); ALREADY=(); REPORT_FAILED=0; KILL_STOP=0; C=""; CURSOR=7
 rc=0; mirror || rc=$?
 printf '%s|%s|%s\n' "$rc" "$REPORT_FAILED" "$CURSOR"
 '''
-        skips = "2\tblob2\tbasis_changed\n3\tblob3\tbasis_changed\n"
+        skips = '2\tblob2\t{"seq":2}\tbasis_changed\n3\tblob3\t{"seq":3}\tbasis_changed\n'
         for skip_list, report_rc in (("", 0), (skips, 0), (skips, 1)):
             with self.subTest(skip_list=bool(skip_list), report_rc=report_rc), tempfile.TemporaryDirectory() as tmp:
                 Path(tmp, "mirror.skip").write_text(skip_list)
@@ -196,13 +218,180 @@ printf '%s|%s|%s\n' "$rc" "$REPORT_FAILED" "$CURSOR"
                     self.assertEqual(calls, [])
                 elif report_rc == 0:
                     self.assertEqual(calls, [
-                        {"action": "mirror_requeue", "seqs": [2, 3], "reason": "basis_changed"},
+                        {"action": "mirror_requeue", "seqs": [2, 3], "acceptances": [{"seq": 2}, {"seq": 3}], "reason": "basis_changed"},
                     ])
                 else:
                     self.assertEqual(len(calls), 1)
                     self.assertEqual(calls[0]["seqs"], [2, 3])
                     self.assertEqual(Path(tmp, "mirror.cursor").read_text(), "0\n")
                 self.assertEqual(result.stdout, "1|1|0\n" if report_rc else "0|0|7\n")
+
+
+    def shell_function(self, file, name):
+        source = (ROOT / file).read_text()
+        start = source.index(name + "() {")
+        return source[start:source.index("\n}", start) + 2] + "\n"
+
+    def test_pending_batch_and_single_pr_wait_without_credit_wording(self):
+        source = (ROOT / "tools/batch_pr.sh").read_text()
+        start = source.index('    if [[ $r_seq =~ ^[0-9]+$ ]]; then')
+        branch = source[start:source.index("    read -r r_seq r_at", start)]
+        script = 'i=0; r_seq=40; VERDICT=(); REASON=(); for _ in once; do\n' + branch + '\ndone\nprintf "%s|%s" "${VERDICT[0]}" "${REASON[0]}"'
+        result = subprocess.run(["bash"], input=script, text=True, capture_output=True, check=True)
+        self.assertTrue(result.stdout.startswith("defer|"))
+        self.assertIn("checked, waiting to land", result.stdout)
+        self.assertNotRegex(result.stdout, r"credited|final")
+        for file, start_text, end_text in (
+            ("tools/batch_pr.sh", "    elif (( PUSH_FAILED && RESERVE_HELD )); then", "    elif (( PUSH_FAILED )); then"),
+            ("tools/verdict_one.sh", "      elif [[ $SITE_RECEIPT == accepted", "      elif [[ $SITE_RECEIPT == earlier"),
+        ):
+            source = (ROOT / file).read_text()
+            branch = source[source.index(start_text):source.index(end_text, source.index(start_text))]
+            self.assertIn("checked, waiting to land", branch)
+            self.assertNotRegex(branch, r"credited|final")
+
+    def test_independent_receipt_counter_uses_persisted_claim_batch(self):
+        source = (ROOT / "tools/accept_mirror.sh").read_text()
+        helpers = source[source.index("declare -A ACCEPTANCE=()"):source.index("# One round's rows:")]
+        rows_fn = self.shell_function("tools/accept_mirror.sh", "round_rows")
+        import hashlib
+        body = "example"
+        blob = hashlib.sha1(b"blob 7\0" + body.encode()).hexdigest()
+        sha = hashlib.sha256(body.encode()).hexdigest()
+        for batch, hzseq, want in (("claim0001-r2-p3", 1712, "40"), ("claim0001-p2", 1712, "40"),
+                                   ("claim0002-p2", 1712, ""), ("claim0001-p2-extra", 1712, ""),
+                                   ("claim0001-p2", 999, "")):
+            record = dict(seq=1712, client_batch_id=batch, key_id="production", path="proofs/a.lean", verdict="accepted",
+                          sha256=sha, git_blob=blob, env_commit="a"*40, prereqs=[])
+            row = dict(seq=40, path=record["path"], content=body, sha256=sha, gitBlob=blob,
+                       acceptedAt="2026-12-19T00:00:00.000Z", receipt=dict(record=json.dumps(record), key_id="production"),
+                       acceptance=dict(seq=40, claim="claim0001", hzSeq=hzseq, hzKeyId="production", acceptedAt="2026-12-19T00:00:00.000Z"))
+            with self.subTest(batch=batch, hzseq=hzseq), tempfile.TemporaryDirectory() as tmp:
+                subprocess.run(["git", "init", "-q", tmp], check=True)
+                Path(tmp, "mirror.rows").write_text(json.dumps(row) + "\n")
+                Path(tmp, "mirror.skip").touch()
+                script = 'set -uo pipefail\n' + helpers + rows_fn + r'''
+G=(git -C "$BC"); GOT=1; MORE=0; REPORT_FAILED=0; KILL_STOP=0
+SEQ=(); PATHS=(); BLOB=(); SHA=(); ENV=(); SENV=(); PREREQS=(); ACC=()
+SUB_RE='^(proofs|statements|reductions)/[A-Za-z0-9_.-]+\.lean$'
+sig_ok() { return 0; }
+log() { echo "$*" >&2; }
+queue_api() { echo "$1" >> "$BC/reports"; }
+mirror() { printf '%s' "${SEQ[*]}"; }
+round_rows
+'''
+                result = subprocess.run(["bash"], input=script, text=True, capture_output=True, check=True,
+                                        env={**os.environ, "BC": tmp})
+                self.assertEqual(result.stdout, want, result.stderr)
+                if not want:
+                    report = json.loads(Path(tmp, "reports").read_text())
+                    self.assertEqual(report["acceptances"], [row["acceptance"]])
+
+    def test_landing_recovery_and_duplicate_planning_from_git_history(self):
+        import hashlib
+        source = (ROOT / "tools/accept_mirror.sh").read_text()
+        recovery = source[source.index("mirror_history() {"):source.index("# the files whose indexes are in ADD")]
+        plan = self.shell_function("tools/accept_mirror.sh", "plan_on_live")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp, "repo"); repo.mkdir()
+            bot = {**os.environ, "GIT_AUTHOR_NAME": "mirror-bot", "GIT_AUTHOR_EMAIL": "bot@example.test",
+                   "GIT_COMMITTER_NAME": "mirror-bot", "GIT_COMMITTER_EMAIL": "bot@example.test"}
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(repo), *args], text=True, env=bot).strip()
+            git("init", "-q", "-b", "main")
+            Path(repo, "base").write_text("base")
+            git("add", "."); git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            Path(repo, "proofs").mkdir(); Path(repo, "proofs/a.lean").write_text("original")
+            sha = hashlib.sha256(b"original").hexdigest()
+            git("add", "."); git("commit", "-qm", f"[site] 1 files (claim m123)\n\nMirrored: 40 proofs/a.lean {sha}")
+            landing = git("rev-parse", "HEAD"); blob = git("rev-parse", "HEAD:proofs/a.lean")
+            # Lost all local state, then main's watched basis AND the proof changed.
+            Path(repo, "proofs/a.lean").write_text("shorter")
+            Path(repo, "tools").mkdir(); Path(repo, "tools/lint.py").write_text("changed")
+            git("add", "."); git("commit", "-qm", "later changes")
+            live = git("rev-parse", "HEAD")
+            common = r'''
+G=(git -C "$REPO"); BOT_NAME=mirror-bot; BOT_EMAIL=bot@example.test
+SEQ=(40); PATHS=(proofs/a.lean); SHA=("$HASH"); BLOB=("$BLOB_ID"); SENV=("$BASE")
+ENV=("$BASE"); PREREQS=(''); ACC=(0); LIVE=$TIP
+log() { :; }
+skip_reason() { :; }
+skip_note() { echo "$3" >> "$BC/skips"; }
+basis_on_live() { :; }
+basis_batch() { :; }
+message() { echo '[site] test'; }
+'''
+            env = {**bot, "BC": tmp, "REPO": str(repo), "HASH": sha, "BLOB_ID": blob, "BASE": base, "TIP": live}
+            script = 'set -euo pipefail\n' + recovery + plan + common + r'''
+plan_on_live
+printf '%s|%s|%s\n' "${RECOVERED[0]}" "${ALREADY[*]}" "${CONFLICT[*]}"
+# A different receipt for the same bytes is not a historical landing, even with an identical current blob.
+SEQ=(41); LIVE=$LANDING
+plan_on_live
+printf '%s|%s|%s\n' "${ALREADY[*]}" "${CONFLICT[*]}" "${ADD[*]}"
+# Two pending identical rows: only one planned addition.
+SEQ=(41 42); PATHS=(proofs/new.lean proofs/new.lean); SHA=("$HASH" "$HASH"); BLOB=("$BLOB_ID" "$BLOB_ID")
+SENV=("$BASE" "$BASE"); ENV=("$BASE" "$BASE")
+plan_on_live
+printf '%s|%s\n' "${ADD[*]}" "${HELD[*]}"
+'''
+            result = subprocess.run(["bash"], input=script, text=True, capture_output=True, check=True, env={**env, "LANDING": landing})
+            self.assertEqual(result.stdout.splitlines(), [f"{landing}|0|", "|0|", "0|1"], result.stderr)
+            self.assertEqual(Path(tmp, "skips").read_text(), "pending_conflict\n")
+            # Message text cannot forge the metadata header of an otherwise unrelated commit.
+            forged = f"unrelated\n\n@{landing}\t{base}\tmirror-bot\tbot@example.test\tmirror-bot\tbot@example.test\t[site] 1 files (claim m789)\nMirrored: 99 proofs/a.lean {sha}"
+            git("commit", "--allow-empty", "-qm", forged)
+            script = recovery + common + '\nSEQ=(99); recover_landings; printf "%s" "${RECOVERED[0]:-none}"\n'
+            checked = subprocess.run(["bash"], input=script, text=True, capture_output=True, check=True, env={**env, "TIP": git("rev-parse", "HEAD")})
+            self.assertEqual(checked.stdout, "none")
+            # Same-submission prerequisite exemption verifies the mirror identity and SHA, without crediting it again.
+            helper = self.shell_function("tools/site_batch.sh", "mirror_prereq_same")
+            script = helper + common + '\nGROUP=(" 40 "); mirror_prereq_same 0 proofs/a.lean "$LANDING"; echo $?\nGROUP=(" 41 "); mirror_prereq_same 0 proofs/a.lean "$LANDING"; echo $?\n'
+            result = subprocess.run(["bash"], input=script, text=True, capture_output=True, check=True, env={**env, "LANDING": landing})
+            self.assertEqual(result.stdout.splitlines(), ["0", "1"])
+            # A matching trailer on a side branch merged into main is never a first-parent mirror landing.
+            git("checkout", "-qb", "side", base)
+            Path(repo, "proofs").mkdir(exist_ok=True); Path(repo, "proofs/a.lean").write_text("original")
+            git("add", "."); git("commit", "-qm", f"[site] 1 files (claim m456)\n\nMirrored: 99 proofs/a.lean {sha}")
+            git("checkout", "-q", "main"); git("merge", "-q", "-s", "ours", "--no-ff", "side", "-m", "merge side")
+            script = recovery + common + '\nSEQ=(99); recover_landings; printf "%s" "${RECOVERED[0]:-none}"\n'
+            result = subprocess.run(["bash"], input=script, text=True, capture_output=True, check=True, env={**env, "TIP": git("rev-parse", "HEAD")})
+            self.assertEqual(result.stdout, "none")
+
+    def test_full_mirror_page_keeps_acceptance_identities_out_of_process_arguments(self):
+        source = (ROOT / "tools/accept_mirror.sh").read_text()
+        helpers = source[source.index("declare -A ACCEPTANCE=()"):source.index("# One round's rows:")]
+        report = self.shell_function("tools/accept_mirror.sh", "report_mirrored")
+        with tempfile.TemporaryDirectory() as tmp:
+            script = 'set -euo pipefail\n' + helpers + report + r'''
+log() { :; }
+lag_of() { echo '{}'; }
+queue_api() { printf '%s' "$1" > "$BC/report.json"; }
+SEQ=(); indexes=(); REPORT_FAILED=0
+for (( i=0; i<2000; i++ )); do
+  seq=$((i+1)); SEQ+=("$seq"); indexes+=("$i")
+  printf -v identity '{"seq":%d,"claim":"c2026121900000001234567890","hzKeyId":"0123456789abcdef","hzSeq":%d,"acceptedAt":"2026-12-19T00:00:00.000Z"}' "$seq" "$((seq+10000))"
+  ACCEPTANCE[$seq]=$identity
+done
+report_mirrored aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa false "${indexes[@]}"
+'''
+            subprocess.run(["bash"], input=script, text=True, capture_output=True, check=True, env={**os.environ, "BC": tmp})
+            data = json.loads(Path(tmp, "report.json").read_text())
+            self.assertGreater(Path(tmp, "mirror.identities.json").stat().st_size, 131072)
+            self.assertEqual(data["seqs"], list(range(1, 2001)))
+            self.assertEqual([x["hzSeq"] for x in data["acceptances"]], list(range(10001, 12001)))
+
+    def test_mirror_dispatch_startup_failure_is_retried_without_sockets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gh = Path(tmp, "gh")
+            gh.write_text('#!/bin/bash\nif [[ $1 == run ]]; then printf "1\\tcompleted\\tstartup_failure\\tbatch-pr site lane mirror\\n"; else echo "$*" > "$DISPATCH_LOG"; fi\n')
+            gh.chmod(0o755)
+            import time
+            subprocess.run(["bash", str(ROOT / "tools/lane_dispatch.sh"), "check", "mirror", str(int(time.time())), "-f", "lane=mirror"],
+                           check=True, capture_output=True, text=True, env={**os.environ, "PATH": tmp + os.pathsep + os.environ["PATH"],
+                           "REPO": "o/r", "LANE_DISPATCH_CHECK_SECONDS": "0", "DISPATCH_LOG": str(Path(tmp, "dispatch"))})
+            self.assertIn("--ref main -f lane=mirror", Path(tmp, "dispatch").read_text())
 
 
 if __name__ == "__main__":

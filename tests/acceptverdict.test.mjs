@@ -1,3 +1,4 @@
+import { mirrorAcceptances } from "./mirror_identity.mjs";
 // The real verdict route and D1 mirror latch, with a local ledger sink and no network/catalogue files.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -78,6 +79,7 @@ async function setup(t) {
   const store = new D1SubmitStore(dbx);
   await store.init();
   for (const sql of ACCEPT_SCHEMA) db.exec(sql);
+  db.exec("ALTER TABLE sub_accept ADD COLUMN hz_key_id TEXT; ALTER TABLE sub_accept ADD COLUMN hz_seq INTEGER");
   const content = "theorem OMA.proof : True := trivial\n", sha = "d".repeat(64), blob = "e".repeat(40);
   db.prepare("INSERT INTO sub_submissions VALUES ('sub1', 'alice', ?, 'test-agent', 'test-model', '', '', 'k', 1, 1, 'live', '[]')").run(RECEIVED);
   db.prepare("INSERT INTO sub_receipts VALUES (1, ?, 'alice', 'proofs/a.lean', ?, ?, 'sub1', 'd', 'p', 'h')").run(RECEIVED, blob, sha);
@@ -110,7 +112,7 @@ test("an accepted row waits: verdict refuses both environment and mirror SHA bef
 
 test("mirror finality admits the exact mirror SHA as a new solve even when the caller sends modified", async t => {
   const f = await setup(t);
-  assert.equal(await f.store.mirrored([1], MIRROR, new Date(LANDED)), 1);
+  assert.equal(await f.store.mirrored(mirrorAcceptances(f.db, [1]), MIRROR, new Date(LANDED)), 1);
   assert.equal((await send({mergeSha:ENV})).status, 409);
   assert.deepEqual(await send({status:"modified", mergedAt:ACCEPTED}), {status:200, body:{ok:true, duplicate:false}});
   assert.deepEqual(f.writes, [{problem:"a", handle:"alice", pr:LINK, verdict:"accepted", polarity:"proof",
@@ -122,9 +124,9 @@ test("mirror finality admits the exact mirror SHA as a new solve even when the c
 
 test("duplicate mirror and verdict reports preserve one stable receipt credit", async t => {
   const f = await setup(t);
-  await f.store.mirrored([1], MIRROR, new Date(LANDED));
+  await f.store.mirrored(mirrorAcceptances(f.db, [1]), MIRROR, new Date(LANDED));
   await send();
-  assert.equal(await f.store.mirrored([1], LATER, new Date("2026-12-21T00:00:00.000Z")), 0);
+  assert.equal(await f.store.mirrored(mirrorAcceptances(f.db, [1]), LATER, new Date("2026-12-21T00:00:00.000Z")), 0);
   assert.deepEqual(await send(), {status:200, body:{ok:true, duplicate:true}});
   assert.equal(f.ledger.size, 1); assert.deepEqual([...f.ledger.keys()], [LINK]);
   assert.equal((await send({mergeSha:LATER})).status, 409);
@@ -135,7 +137,7 @@ test("duplicate mirror and verdict reports preserve one stable receipt credit", 
 test("a later catalogue edit or empty history cannot un-finalize an OIDC acceptance", async t => {
   const f = await setup(t);
   assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM main_sync_hist").get().n, 0, "OIDC acceptance has no environment history row");
-  await f.store.mirrored([1], MIRROR, new Date(LANDED));
+  await f.store.mirrored(mirrorAcceptances(f.db, [1]), MIRROR, new Date(LANDED));
   f.db.prepare("INSERT INTO main_sync_hist (commit_sha, first_at, last_at, catalogue) VALUES (?, ?, ?, ?)")
     .run(LATER, LANDED, LANDED, '{"content/proposals":"changed"}');
   f.queries.length = 0;
@@ -148,7 +150,7 @@ test("a later catalogue edit or empty history cannot un-finalize an OIDC accepta
 
 test("credit switch off retains the prior refusal for accepted receipts and the ordinary landing path", async t => {
   const f = await setup(t);
-  await f.store.mirrored([1], MIRROR, new Date(LANDED));
+  await f.store.mirrored(mirrorAcceptances(f.db, [1]), MIRROR, new Date(LANDED));
   f.accept.credit = false;
   const off = await send();
   assert.equal(off.status, 409); assert.equal(off.body.error, "not_landed");

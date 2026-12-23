@@ -39,6 +39,14 @@ export const ACCEPT_CREDITABLE = (seq: string) => `${ACCEPT_NOT_KILLED} AND EXIS
 /** Final acceptance is latched by the mirror's report of the exact LIVE landing commit. */
 export const ACCEPT_FINAL = (seq: string) => `EXISTS (SELECT 1 FROM sub_accept ac WHERE ac.seq = ${seq}
   AND ac.mirror_state = 'done' AND ac.mirror_sha IS NOT NULL)`;
+/** Echoed from mirror_pending. Null identity fields support pre-binding legacy rows; comparisons remain exact. */
+export type MirrorAcceptance = { seq: number; claim: string | null; hzKeyId: string | null; hzSeq: number | null; acceptedAt: string };
+// Evaluate the supplied identities once per statement, then look up rows by their primary keys (up to 2000 rows).
+const MIRROR_ACCEPTANCES = `SELECT a.seq FROM json_each(?1) mi CROSS JOIN sub_accept a ON a.seq = json_extract(mi.value, '$.seq')
+  WHERE a.mirror_state = 'pending' AND json_extract(mi.value, '$.claim') IS a.claim
+    AND json_extract(mi.value, '$.hzKeyId') IS a.hz_key_id
+    AND json_extract(mi.value, '$.hzSeq') IS a.hz_seq
+    AND json_extract(mi.value, '$.acceptedAt') = a.accepted_at`;
 export const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS sub_receipts (seq INTEGER PRIMARY KEY, received_at TEXT NOT NULL, handle TEXT NOT NULL, path TEXT NOT NULL,
      git_blob TEXT NOT NULL, sha256 TEXT NOT NULL, submission TEXT NOT NULL, sig_digest TEXT NOT NULL, prev_hash TEXT NOT NULL,
@@ -344,7 +352,7 @@ const prereqHeld = (q: string, r: string, guard: string, since: number, gen: num
           AND NOT EXISTS (SELECT 1 FROM main_files ho WHERE ho.path = ${r}.path AND ${onMain("ho")})
           AND EXISTS (SELECT 1 FROM (SELECT hw.seq FROM sub_prereq_wait hw WHERE hw.path = hp.pre AND hw.seq < ${q}.seq ORDER BY hw.seq DESC LIMIT ${PREREQ_HOLD_PROBE}) hx
                 CROSS JOIN sub_queue hq ON hq.seq = hx.seq
-                WHERE hq.submission != ${q}.submission AND (hq.state IN ('queued', 'claimed') OR (hq.state IN ('landed', 'accepted') AND hq.landed_at > ${r}.received_at))))`;
+                WHERE hq.submission != ${q}.submission AND (hq.state IN ('queued', 'claimed') OR (hq.state = 'accepted' AND hq.landed_at IS NULL) OR (hq.state IN ('landed', 'accepted') AND hq.landed_at > ${r}.received_at))))`;
 /**
  * Fair share between handles: the claim's candidates (the oldest 200 claimable submissions) are taken in turns, each
  * handle's oldest submission first, then each one's second, and so on (round robin, oldest first within a turn), so one
@@ -781,10 +789,10 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     for (let i = 0; i < pairs.length; i += 45) {
       const chunk = pairs.slice(i, i + 45), vals = chunk.map(() => "(?, ?)").join(","), args = chunk.flatMap((f) => [f.sha256, f.path]);
       const r = await this.db.prepare(
-        `SELECT t.sha256, t.path, t.seq, t.handle, q.state FROM (VALUES ${vals}) AS v
+        `SELECT t.sha256, t.path, t.seq, t.handle, q.state, q.landed_sha FROM (VALUES ${vals}) AS v
          JOIN sub_taken t ON t.sha256 = v.column1 AND t.path = v.column2 LEFT JOIN sub_queue q ON q.seq = t.seq`,
-      ).bind(...args).all<{ sha256: string; path: string; seq: number; handle: string; state: string | null }>();
-      for (const row of r.results) out.set(takenKey(row.sha256, row.path), { seq: Number(row.seq), handle: row.handle, landed: row.state === "landed" || row.state === "accepted" });
+      ).bind(...args).all<{ sha256: string; path: string; seq: number; handle: string; state: string | null; landed_sha: string | null }>();
+      for (const row of r.results) out.set(takenKey(row.sha256, row.path), { seq: Number(row.seq), handle: row.handle, landed: row.state === "landed" || (row.state === "accepted" && row.landed_sha !== null) });
       if (by.live) continue;
       // shadow: the sender's own earlier receipt of the same file is "already received" (a resend adds nothing); it
       // claims nothing, so no one else's file is kept out by it
@@ -2199,7 +2207,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       // its own index range (sub_queue_state), merged in seq order
       const fresh = (await this.db.prepare(
         `SELECT c.seq, r.path FROM (SELECT seq FROM sub_queue WHERE state = 'queued' AND seq > ?1
-           UNION ALL SELECT seq FROM sub_queue WHERE state = 'claimed' AND seq > ?1 ORDER BY seq LIMIT ${PREREQ_SCAN}) c
+           UNION ALL SELECT seq FROM sub_queue WHERE state = 'claimed' AND seq > ?1
+           UNION ALL SELECT seq FROM sub_queue WHERE state = 'accepted' AND landed_at IS NULL AND seq > ?1 ORDER BY seq LIMIT ${PREREQ_SCAN}) c
          CROSS JOIN sub_receipts r ON r.seq = c.seq`,
       ).bind(from).all<{ seq: number; path: string }>()).results;
       // (new rows written first) then the cleanup, a window of each table (the cursor moved first, to the window's
@@ -2242,7 +2251,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         this.db.prepare(`INSERT OR REPLACE INTO sub_meta (k, v) VALUES ('prereq_wait_gc', ${next("sub_prereq_wait")})`).bind(w),
         this.db.prepare(
           `DELETE FROM sub_prereq_wait WHERE seq IN (SELECT p.seq FROM (SELECT seq, path FROM sub_prereq_wait WHERE seq > ?1 ORDER BY seq LIMIT ${W}) p
-             WHERE NOT EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = p.seq AND (q.state IN ('queued', 'claimed')
+             WHERE NOT EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = p.seq AND (q.state IN ('queued', 'claimed') OR (q.state = 'accepted' AND q.landed_at IS NULL)
                OR (q.state IN ('landed', 'accepted') AND q.landed_at > ?2 AND NOT EXISTS (SELECT 1 FROM main_files m WHERE m.path = p.path AND ${onMain("m")})))))`,
         ).bind(w, since),
       );
@@ -2298,7 +2307,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       // window and not in the index yet (the first and the last PREREQ_WINDOW rows of sub_prereq_wait, which the cleanup
       // keeps short: decided rows it has not reached yet at one end do not hide a receipt waiting at the other)
       const live = (dir: string) => `EXISTS (SELECT 1 FROM (SELECT seq, path FROM sub_prereq_wait ORDER BY seq ${dir} LIMIT ${W}) p CROSS JOIN sub_queue q ON q.seq = p.seq
-           WHERE q.state IN ('queued', 'claimed') OR (q.state IN ('landed', 'accepted') AND q.landed_at > ?1
+           WHERE q.state IN ('queued', 'claimed') OR (q.state = 'accepted' AND q.landed_at IS NULL) OR (q.state IN ('landed', 'accepted') AND q.landed_at > ?1
              AND NOT EXISTS (SELECT 1 FROM main_files m WHERE m.path = p.path AND ${onMain("m")})))`;
       const on = await this.db.prepare(`SELECT ${live("DESC")} OR ${live("ASC")} AS x`).bind(since).first<{ x: number }>();
       return Number(on?.x) ? { since, gen } : null;
@@ -2543,15 +2552,14 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    * The mirror rechecked the exact LIVE parent before pushing these bytes. Latch finality and make credit due in one
    * transaction. A replay cannot change the landing, reopen settled credit, or un-finalize a receipt.
    */
-  async mirrored(seqs: number[], sha: string, now: Date): Promise<number> {
+  async mirrored(acceptances: MirrorAcceptance[], sha: string, now: Date): Promise<number> {
     await this.init();
-    const ids = JSON.stringify(seqs), at = now.toISOString();
+    const ids = JSON.stringify(acceptances), at = now.toISOString();
     const res = await this.db.batch([
-      this.db.prepare(`UPDATE sub_queue SET landed_sha = ?2, landed_at = ?3, credit = 'owed', credit_due = NULL, updated_at = ?3
-        WHERE seq IN (SELECT value FROM json_each(?1)) AND state = 'accepted' AND ${ACCEPT_NOT_KILLED}
-          AND EXISTS (SELECT 1 FROM sub_accept a WHERE a.seq = sub_queue.seq AND a.mirror_state = 'pending')`).bind(ids, sha, at),
+      this.db.prepare(`UPDATE sub_queue SET landed_sha = ?2, landed_at = ?3, credit = CASE WHEN credit IN ('ok', 'refused') THEN credit ELSE 'owed' END, credit_due = NULL, updated_at = ?3
+        WHERE seq IN (${MIRROR_ACCEPTANCES}) AND state = 'accepted' AND ${ACCEPT_NOT_KILLED}`).bind(ids, sha, at),
       this.db.prepare(`UPDATE sub_accept SET mirror_sha = ?2, mirror_state = 'done', mirror_at = ?3, updated_at = ?3
-        WHERE seq IN (SELECT value FROM json_each(?1)) AND mirror_state = 'pending' AND ${ACCEPT_NOT_KILLED}
+        WHERE seq IN (${MIRROR_ACCEPTANCES}) AND mirror_state = 'pending' AND ${ACCEPT_NOT_KILLED}
           AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND q.state = 'accepted')`).bind(ids, sha, at),
     ]);
     const updated = changes(res[1]);
@@ -2559,11 +2567,10 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     return updated;
   }
   /** A held/skipped mirror row goes back to the normal queue. Final receipts are never changed. */
-  async mirrorRequeue(seqs: number[], reason: string, now: Date): Promise<number> {
+  async mirrorRequeue(acceptances: MirrorAcceptance[], reason: string, now: Date): Promise<number> {
     await this.init();
-    const ids = JSON.stringify(seqs), at = now.toISOString();
-    const pending = `seq IN (SELECT value FROM json_each(?1)) AND state = 'accepted' AND ${ACCEPT_NOT_KILLED}
-      AND EXISTS (SELECT 1 FROM sub_accept a WHERE a.seq = sub_queue.seq AND a.mirror_state = 'pending')`;
+    const ids = JSON.stringify(acceptances), at = now.toISOString();
+    const pending = `sub_queue.seq IN (${MIRROR_ACCEPTANCES}) AND state = 'accepted' AND ${ACCEPT_NOT_KILLED}`;
     const res = await this.db.batch([
       // A released live acceptance is no longer a hypothetical shadow credit either.
       this.db.prepare(`DELETE FROM sub_accept_double WHERE seq IN
@@ -2571,14 +2578,15 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       // The GitHub lanes recheck it; the accept lane must not immediately retry the same unchanged basis.
       this.db.prepare(`INSERT OR REPLACE INTO sub_lane_skip2 (seq, mode, at, claim)
         SELECT seq, 'live', ?2, COALESCE(claim, 'mirror') FROM sub_queue WHERE ${pending}`).bind(ids, at),
-      this.db.prepare(`DELETE FROM sub_path_reserve WHERE kind = 'accept' AND seq IN
-        (SELECT seq FROM sub_queue WHERE ${pending})`).bind(ids),
+      this.db.prepare(`DELETE FROM sub_path_reserve WHERE kind = 'accept' AND path IN
+        (SELECT r.path FROM sub_receipts r JOIN sub_queue ON sub_queue.seq = r.seq WHERE ${pending})
+        AND seq IN (${MIRROR_ACCEPTANCES})`).bind(ids),
       this.db.prepare(`UPDATE sub_queue SET state = 'queued', claim = NULL, claim_until = NULL, landed_sha = NULL,
-        landed_at = NULL, credit = NULL, credit_due = NULL, retry_at = NULL, reason = ?2, updated_at = ?3
+        landed_at = NULL, attempts = MAX(attempts - 1, 0), credit = NULL, credit_due = NULL, retry_at = NULL, reason = ?2, updated_at = ?3
         WHERE ${pending}`).bind(ids, `mirror: ${reason}`, at),
       this.db.prepare(`UPDATE sub_accept SET mirror_state = NULL, mirror_sha = NULL, mirror_at = NULL,
         would_credit = 0, would_credit_sans_ledger = 0, refuse_reason = ?2, updated_at = ?3
-        WHERE seq IN (SELECT value FROM json_each(?1)) AND mirror_state = 'pending' AND ${ACCEPT_NOT_KILLED}
+        WHERE seq IN (${MIRROR_ACCEPTANCES}) AND mirror_state = 'pending' AND ${ACCEPT_NOT_KILLED}
           AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND q.state = 'queued')`).bind(ids, `mirror:${reason}`, at),
     ]);
     const updated = changes(res[3]);
@@ -2596,16 +2604,16 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    * forces the index for the inner lookups, a scan of every pending row per outer row).
    */
   async mirrorPending(limit: number, after: number, maxBytes: number): Promise<{ more: boolean; files: { seq: number; path: string; sha256: string; gitBlob: string | null;
-    content: string; acceptedAt: string; envCommit: string | null; receipt: { record: string | null; sig: string | null; key_id: string | null } }[] }> {
+    content: string; acceptedAt: string; envCommit: string | null; acceptance: MirrorAcceptance; receipt: { record: string | null; sig: string | null; key_id: string | null } }[] }> {
     await this.init();
     const r = await this.db.prepare(
-      `SELECT a.seq, a.path, a.sha256, COALESCE(a.git_blob, r.git_blob) AS git_blob, a.env_commit, a.accepted_at, a.record, a.verdict_sig, a.key_id,
+      `SELECT a.seq, a.path, a.sha256, COALESCE(a.git_blob, r.git_blob) AS git_blob, a.env_commit, a.accepted_at, a.claim, a.hz_key_id, a.hz_seq, a.record, a.verdict_sig, a.key_id,
          b.content, b.store AS blob_store, b.size
        FROM sub_accept a INDEXED BY sub_accept_mirror_pending CROSS JOIN sub_queue q ON q.seq = a.seq CROSS JOIN sub_receipts r ON r.seq = a.seq
          LEFT JOIN sub_blobs b ON b.sha256 = a.sha256
        WHERE a.mirror_state = 'pending' AND q.state = 'accepted' AND a.seq > ?2 ORDER BY a.seq LIMIT ?1`,
     ).bind(limit + 1, after).all<{ seq: number; path: string; sha256: string; git_blob: string | null; env_commit: string | null; accepted_at: string;
-      record: string | null; verdict_sig: string | null; key_id: string | null; content: string | null; blob_store: string | null; size: number | null }>();
+      claim: string | null; hz_key_id: string | null; hz_seq: number | null; record: string | null; verdict_sig: string | null; key_id: string | null; content: string | null; blob_store: string | null; size: number | null }>();
     let more = r.results.length > limit;
     const page: typeof r.results = [];
     let bytes = 0;
@@ -2619,6 +2627,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     for (const x of rows) {
       if (x.content === "" || missing.has(x.sha256)) { more = true; break; }   // (never past a row whose body is not served)
       files.push({ seq: Number(x.seq), path: x.path, sha256: x.sha256, gitBlob: x.git_blob, content: x.content, acceptedAt: x.accepted_at, envCommit: x.env_commit,
+        acceptance: { seq: Number(x.seq), claim: x.claim, hzKeyId: x.hz_key_id, hzSeq: x.hz_seq, acceptedAt: x.accepted_at },
         receipt: { record: x.record, sig: x.verdict_sig, key_id: x.key_id } });
     }
     return { more, files };
