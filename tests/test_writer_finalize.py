@@ -445,5 +445,40 @@ class FinalizationTests(unittest.TestCase):
         self.assertNotIn('"fetch"', source)
 
 
+    def test_atomic_remote_journal_recovers_confirmation_on_fresh_runner(self):
+        import group_receipt
+        self.landing, old = self.make_site([(3, 'C', 'c3')], confirmed=False)
+        body = json.loads(self.git('show', old + ':group.json'))
+        self.journal = group_receipt.write_lane_receipt(
+            str(self.repo), body['base'], body['tip'], body['lanes'], None,
+            push_confirmed_main=self.landing)
+        # Model the atomic remote main+receipt update, followed by another main
+        # write before the runner restarts. No local confirmation DB is copied.
+        later = self.git('commit-tree', self.landing + '^{tree}', '-p', self.landing, '-m', 'later')
+        self.git('update-ref', 'refs/heads/main', later)
+        self.git('update-ref', group_receipt.REF, self.journal)
+        origin = self.repo
+        fresh = self.repo / 'fresh-runner'
+        self.git('clone', '--quiet', '--no-checkout', str(origin), str(fresh))
+        self.repo = fresh
+        self.git('update-ref', final.MAIN_REF, later)
+        self.assertFalse((fresh / '.git/publisher-finalization.sqlite3').exists())
+        self.landing = later
+        result = self.run_reconcile()
+        self.assertEqual(result, {'finalized': 1, 'pending': 0, 'held': False})
+        self.assertEqual(self.calls[-1][0][0]['push_confirmed_main'], body['tip'])
+        self.assertEqual(self.calls[-1][0][0]['commit'], body['tip'])
+        self.assertEqual(self.run_reconcile()['finalized'], 0)
+
+    def test_journal_confirmation_cannot_name_an_unrelated_main(self):
+        self.landing, old = self.make_site([(3, 'C', 'c3')], confirmed=False)
+        body = json.loads(self.git('show', old + ':group.json'))
+        body['push_confirmed_main'] = self.base
+        self.journal = self.make_journal(body)
+        self.git('update-ref', final.MAIN_REF, self.landing)
+        self.assertEqual(self.run_reconcile()['finalized'], 0)
+        self.assertEqual(self.run_reconcile()['pending'], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

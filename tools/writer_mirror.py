@@ -1,7 +1,8 @@
-"""Opt-in, content-verified publisher inputs. No GitHub API fallback.
+"""Opt-in, content-verified publisher inputs. Mirror inputs fail closed.
 
 The mirror is a bundle distribution, never a Git remote. Publication refs live
 under refs/oma-publisher/; bundle imports cannot rewind a successful local push.
+Live publication tips can fall back to authenticated GitHub REST reads.
 """
 import hashlib
 import fcntl
@@ -11,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import re
+import random
 import signal
 import subprocess
 import sys
@@ -313,6 +315,42 @@ def advertised_heads(repo, numbers):
     return answer
 
 
+def publication_refs(repo):
+    """Short Git retries, then authenticated REST reads; never trust cached tips."""
+    error = None
+    for attempt in range(3):
+        try:
+            return git(repo, 'ls-remote', '--refs', 'origin', *REFS, timeout=8)
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as failure:
+            error = failure
+            if attempt < 2:
+                time.sleep(random.uniform(.5, 1.5) * (attempt + 1))
+    try:
+        origin = git(repo, 'config', '--get', 'remote.origin.url')
+        match = re.fullmatch(r'https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?', origin)
+        if not match:
+            raise Hold('REST repository unavailable')
+        lines = []
+        for ref in REFS:
+            result = subprocess.run(['gh', 'api', '--method', 'GET',
+                                     f'repos/{match[1]}/git/ref/{ref.removeprefix("refs/")}'],
+                                    capture_output=True, timeout=8)
+            if result.returncode:
+                # Only an explicit 404 may stand for an absent optional ref.
+                if ref != REFS[0] and b'HTTP 404' in result.stderr:
+                    continue
+                raise Hold('REST publication refs unavailable')
+            body = json.loads(result.stdout)
+            oid = body.get('object', {}).get('sha')
+            if (body.get('ref') != ref or body.get('object', {}).get('type') != 'commit'
+                    or not OID.fullmatch(str(oid))):
+                raise Hold('invalid REST publication ref')
+            lines.append(f'{oid}\t{ref}')
+        return '\n'.join(lines)
+    except (OSError, ValueError, TypeError, AttributeError, Hold, subprocess.SubprocessError):
+        raise error from None  # Keep the original classification, never provider diagnostics.
+
+
 class Mirror:
     def __init__(self, repo):
         self.repo = Path(repo)
@@ -451,7 +489,9 @@ class Mirror:
         """
         refs = REFS
         observed = dict.fromkeys(refs)
-        for line in git(self.repo, 'ls-remote', '--refs', 'origin', *refs, timeout=25).splitlines():
+        raw = (publication_refs(self.repo) if enabled() else
+               git(self.repo, 'ls-remote', '--refs', 'origin', *refs, timeout=25))
+        for line in raw.splitlines():
             oid, ref = line.split('\t')
             if ref not in observed or observed[ref] or not OID.fullmatch(oid):
                 raise Hold('invalid publication refs')

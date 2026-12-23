@@ -26,7 +26,7 @@ class HandoffTest(unittest.TestCase):
         self.spool = self.root / 'spool'
         self.environment = patch.dict(os.environ, {
             'OMA_PUBLISHER_MIRROR': '1', 'OMA_LANE_OBJECT_DIR': str(self.spool),
-            'OMA_LANE_OBJECT_URL': '', 'GIT_ALLOW_PROTOCOL': 'file', 'GIT_TERMINAL_PROMPT': '0',
+            'OMA_LANE_OBJECT_URL': str(self.spool), 'GIT_ALLOW_PROTOCOL': 'file', 'GIT_TERMINAL_PROMPT': '0',
             'GIT_AUTHOR_NAME': 'Fixture', 'GIT_AUTHOR_EMAIL': 'fixture@example.test',
             'GIT_COMMITTER_NAME': 'Fixture', 'GIT_COMMITTER_EMAIL': 'fixture@example.test'})
         self.environment.start()
@@ -47,6 +47,71 @@ class HandoffTest(unittest.TestCase):
 
     def hydrate(self, digest):
         handoff.hydrate_packs(self.consumer, [{'landing': {'object_pack': digest}}])
+
+    def test_separate_lane_and_publisher_inbox_roundtrip(self):
+        inbox = self.root / 'publisher-inbox'
+        with patch.dict(os.environ, {'OMA_LANE_OBJECT_URL': str(inbox)}):
+            digest = self.offer()
+            self.assertTrue((inbox / (digest + '.pack')).is_file())
+            # The publisher cannot access the producer's private spool.
+            (self.spool / (digest + '.pack')).unlink()
+            self.hydrate(digest)
+        self.assertEqual(self.git(self.consumer, 'cat-file', '-p', self.blob), 'by\n  exact True.intro')
+
+    def test_missing_upload_config_never_admits_local_pack(self):
+        original = self.request.read_bytes()
+        with patch.dict(os.environ, {'OMA_LANE_OBJECT_URL': ''}), self.assertRaises(handoff.Hold):
+            self.offer()
+        self.assertEqual(self.request.read_bytes(), original)
+
+    def test_r2_upload_failure_or_bad_readback_never_admits(self):
+        original = self.request.read_bytes()
+        real_run = subprocess.run
+        for failure in ('upload', 'readback'):
+            with self.subTest(failure=failure):
+                calls = []
+
+                def run(command, **kwargs):
+                    if command[0] != 'aws':
+                        return real_run(command, **kwargs)
+                    calls.append(command)
+                    return subprocess.CompletedProcess(command, 1 if failure == 'upload' else 0)
+
+                with patch.dict(os.environ, {'OMA_LANE_OBJECT_URL': 'https://inbox.example/publisher-inbox',
+                                            'OMA_LANE_OBJECT_ENDPOINT': 'https://r2.example',
+                                            'OMA_LANE_OBJECT_BUCKET': 'fixture-bucket'}), \
+                        patch.object(handoff.subprocess, 'run', side_effect=run), \
+                        patch.object(handoff, 'download', side_effect=handoff.Hold('checksum mismatch')), \
+                        self.assertRaises(handoff.Hold):
+                    self.offer()
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(self.request.read_bytes(), original)
+
+    def test_r2_upload_precedes_verified_admission(self):
+        real_run = subprocess.run
+        events = []
+
+        def run(command, **kwargs):
+            if command[0] != 'aws':
+                return real_run(command, **kwargs)
+            events.append('upload')
+            self.assertEqual(kwargs['timeout'], 300)
+            self.assertNotIn('object_pack', json.loads(self.request.read_text()))
+            return subprocess.CompletedProcess(command, 0)
+
+        def readback(url, target, limit, digest, **kwargs):
+            events.append('readback')
+            self.assertEqual(events, ['upload', 'readback'])
+            self.assertTrue(url.endswith(digest + '.pack'))
+            self.assertEqual(hashlib.sha256((self.spool / (digest + '.pack')).read_bytes()).hexdigest(), digest)
+
+        with patch.dict(os.environ, {'OMA_LANE_OBJECT_URL': 'https://inbox.example/publisher-inbox',
+                                    'OMA_LANE_OBJECT_ENDPOINT': 'https://r2.example',
+                                    'OMA_LANE_OBJECT_BUCKET': 'fixture-bucket'}), \
+                patch.object(handoff.subprocess, 'run', side_effect=run), \
+                patch.object(handoff, 'download', side_effect=readback):
+            self.offer()
+        self.assertEqual(events, ['upload', 'readback'])
 
     def test_roundtrip_and_replay(self):
         digest = self.offer()

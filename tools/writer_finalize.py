@@ -116,6 +116,12 @@ def site_receipts(repo, journal, *, db=None):
             sha256 = hashlib.sha256(object_bytes(repo, "blob", blob)).hexdigest()
             row = dict(seq=seq, path=path, blob=blob, commit=commit, sha256=sha256,
                        handle=handle, entryHash=entry, claim=claim)
+            # queue_journal starts at the confirmed remote receipt ref. This
+            # field was published atomically with main, so it survives runner
+            # loss even before the push reply/SQLite write. Never infer it from
+            # main ancestry or an older journal without this field.
+            if body.get('push_confirmed_main') == body['tip'] == commit:
+                row['push_confirmed_main'] = commit
             if db is not None:
                 add_confirmation(db, row)
         except Exception:
@@ -141,10 +147,12 @@ def database(path):
 
 
 def record_push(repo, main):
-    """Journal an exact main tip from a successful push or live ls-remote.
+    """Cache an exact main tip from a successful push or live observation.
 
     Capture even while credit is off. Cached refs, planned tips and ancestry
     alone are never evidence; callers must supply a remote confirmation.
+    New lane receipts also carry this evidence on the remote receipt ref,
+    atomically with main; that journal is replayable without this SQLite cache.
     """
     if os.environ.get("OMA_PUBLISHER_MIRROR") != "1":
         return

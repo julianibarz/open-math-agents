@@ -42,6 +42,16 @@ REFS = (MAIN, JOURNAL, OWNER)
 SCAN_LIMIT = 1536
 SWITCH_SECONDS = 150
 MAIN_LOCK = Path('/tmp/oma-git-merge-main.lock')  # One push to main at a time on this runner (git_merge.sh's lock 8).
+HANDOFF_SECONDS = 330  # Maximum push lifetime (300 + kill grace), then ordinary main may resume.
+HANDOFF_DEADLINE = 'publisher-handoff-until'
+
+
+def mirror_barrier(root, *, pushing=False):
+    """A persistent, non-renewing handoff deadline; only a new push renews it."""
+    deadline = root / HANDOFF_DEADLINE
+    if pushing or not deadline.exists():
+        write(deadline, f'{int(time.time()) + HANDOFF_SECONDS}\n')
+    return int(deadline.read_text().strip())
 
 
 def scan_limit():
@@ -72,7 +82,9 @@ def git(repo, *args, data=None, timeout=25):
 
 def remote_tips(repo, *, require_owner=True):
     tips = dict.fromkeys(REFS)
-    for line in git(repo, 'ls-remote', '--refs', '--heads', 'origin', *REFS).splitlines():
+    raw = (writer_mirror.publication_refs(repo) if writer_mirror.enabled() else
+           git(repo, 'ls-remote', '--refs', '--heads', 'origin', *REFS))
+    for line in raw.splitlines():
         oid, ref = line.split('\t')
         if ref not in tips or tips[ref] is not None or not OID.fullmatch(oid):
             raise ValueError('invalid remote publication refs')
@@ -485,7 +497,8 @@ def lane_chain(repo, tips, tip, journal, merged, batch, site, failed=None):
                 landed.append(row)
     if not lanes:
         return _pr_plan(repo, tips, base, journal, merged) if merged else None
-    journal = group_receipt.write_lane_receipt(str(repo), base, tip, lanes, journal)
+    confirmation = {'push_confirmed_main': tip} if writer_mirror.enabled() else {}
+    journal = group_receipt.write_lane_receipt(str(repo), base, tip, lanes, journal, **confirmation)
     plan = dict(main_before=tips[MAIN], main_after=tip, journal_before=tips[JOURNAL], journal_after=journal,
                 owner_before=tips[OWNER], owner_after=owner_commit(repo, tips[OWNER]), members=members)
     return plan, landed
@@ -2456,6 +2469,25 @@ def unit_files(row):
     return unit if isinstance(unit, dict) else {}
 
 
+def lane_already_proved(repo, main, row, chain, trees=None):
+    """Use lint's exact twin/lineage base paths, including a sparse main tree."""
+    for item in row['files']:
+        path = item['path']
+        result = subprocess.run([sys.executable, '-I', 'tools/lint.py', '--base-paths', path],
+                                cwd=repo, capture_output=True, text=True, timeout=30, check=True,
+                                env={**os.environ, 'GIT_NO_LAZY_FETCH': '1'})
+        paths = result.stdout.splitlines()
+        if not paths:
+            continue
+        if paths[0] != path or any(not PATH.fullmatch(p) for p in paths):
+            raise writer_mirror.Hold('lint base paths unavailable')
+        if ls_entry(repo, main, path, trees):
+            continue  # Existing files/shorter replacements keep lint's exemption.
+        if any(p != path and (p in chain or ls_entry(repo, main, p, trees)) for p in paths[1:]):
+            return f'already-proved {path}'
+    return None
+
+
 def lane_inputs_problem(repo, main, row, chain, flagged, id_cache=None, cache=None, units=None, trees=None):
     """None when the lane's check of this row still holds on the proposed tree; else the reason it goes back, with the
     file it is about ("<reason> <path>", so the lane can plan again without that one file: round 3).
@@ -2503,6 +2535,10 @@ def lane_inputs_problem(repo, main, row, chain, flagged, id_cache=None, cache=No
             if not at_main:
                 break  # No file then or now: a statement of the imported catalogue, which the lint checked.
             path = pre
+    if writer_mirror.enabled():
+        reason = lane_already_proved(repo, main, row, chain, trees)
+        if reason:
+            return reason
     if base == main or not git(repo, 'diff', '--name-only', base, main, '--', *LINT_INPUTS):
         return None  # The lint's inputs are those the lane's check read.
     key = (main, row['id'], row['head'], json.dumps(row['files'], sort_keys=True),
@@ -2682,6 +2718,8 @@ def _publish_chain(repo, plan, root, transport, gap, kill, clock, gate=None):
     # with the switch off by then an ordinary writer could push before any recovery reconciled or fenced it. Lifted here
     # only when nothing is staged and the switch is still on (gate); otherwise left up for recover() / drain().
     barrier = root / 'writer-block-main'
+    if writer_mirror.enabled():
+        mirror_barrier(root, pushing=True)
     barrier.touch()
     try:
         # 035: stage refuses within gap seconds of the previous attempt's start (and before its settle).
@@ -2689,6 +2727,8 @@ def _publish_chain(repo, plan, root, transport, gap, kill, clock, gate=None):
                          len(plan['members'])) != 't':
             return False
         clock.begin(kill)
+        if writer_mirror.enabled():
+            mirror_barrier(root, pushing=True)
         pushed = False
         rejected = False
         failure = None
@@ -3024,6 +3064,18 @@ class SolePublisher:
         """One loop pass. A drained mirror idles; the legacy publisher exits."""
         self.clamp_backoff()
         config = publisher_control(self.root, self.deadline)
+        if self.mirror is not None and config is None and (self.root / HANDOFF_DEADLINE).exists():
+            if time.time() >= mirror_barrier(self.root):
+                # An old push cannot still run. Keep its plan/credit evidence
+                # for later reconciliation, but never fence ordinary writers
+                # after handing main back, even if the store/mirror is down.
+                for name in LEGACY_WRITER_FILES:
+                    (self.root / name).unlink(missing_ok=True)
+                try:
+                    self.heartbeat.close()
+                except (OSError, RuntimeError, subprocess.SubprocessError):
+                    pass
+                return 5
         if config is None and (self.mirror is None or self.inflight is not None):
             # The ordinary-writer barrier (writer-block-main, as the dedicated writer's): with the switch off the
             # ordinary writers no longer stand aside (merger_publisher_use is false), so they wait until a staged
@@ -3058,7 +3110,12 @@ class SolePublisher:
             self.retire_packs()
         if self.mirror is not None and (plan or config) and not (self.repo / '.git').exists():
             origin = writer_mirror.git(self.root / 'base', 'config', '--get', 'remote.origin.url')
-            self.mirror.refresh(origin)
+            if config is None:
+                self.repo.mkdir(parents=True, exist_ok=True)
+                writer_mirror.git(self.repo, 'init', '--quiet')
+                writer_mirror.git(self.repo, 'remote', 'add', 'origin', origin)
+            else:
+                self.mirror.refresh(origin)
         if self.mirror is not None and (plan or config) and not self.auth_ready and (self.repo / '.git').exists():
             writer_mirror.inherit_auth(self.root / 'base', self.repo)
             self.auth_ready = True
@@ -3119,6 +3176,7 @@ class SolePublisher:
         if self.mirror is not None:
             self.mirror.refresh()
             tips = self.mirror.sync(self.mirror.tips(), read_all=True, fetch=False)
+            self.remote_succeeded()
             observed_at = time.time()
         else:
             tips = (remote_tips(self.repo, require_owner=False) if width is None
@@ -3166,6 +3224,11 @@ class SolePublisher:
         """writer-block-main: ordinary publication (git_merge.sh, merger_spacing.sh) waits while it exists and the
         sole publisher's switch is off."""
         if on:
+            if self.mirror is not None:
+                until = mirror_barrier(self.root)
+                if publisher_control(self.root, self.deadline) is None and time.time() >= until:
+                    (self.root / 'writer-block-main').unlink(missing_ok=True)
+                    return
             (self.root / 'writer-block-main').touch()
         else:
             (self.root / 'writer-block-main').unlink(missing_ok=True)
@@ -3188,6 +3251,11 @@ class SolePublisher:
                 if self.mirror is not None:
                     self.log('recovery waiting for publication lock; retry in 10s')
                 return  # Another writer's push is running: reconciled at the next pass.
+            if (self.mirror is not None and publisher_control(self.root, self.deadline) is None
+                    and (self.root / HANDOFF_DEADLINE).exists()
+                    and time.time() >= mirror_barrier(self.root)):
+                self.barrier(False)
+                return  # A slow refresh must not fence main after the handoff expired.
             try:
                 self.recovering = self.mirror is not None
                 self._recover(plan)
@@ -3214,6 +3282,8 @@ class SolePublisher:
         # and durably record live main before retiring the staged attempt.
         tips = (self.mirror.sync({}, read_all=True, fetch=False) if self.mirror is not None
                 else remote_tips(repo, require_owner=False))
+        if self.mirror is not None:
+            self.remote_succeeded()
         if reconcile(repo, plan, tips, True):  # (deep: the sole publisher's window)
             self.owner = tips[OWNER]
             self.settled(plan, tips)
@@ -3351,7 +3421,7 @@ class SolePublisher:
             if not any(Revision(other['pr'], other['head']) == member for other in self.fetch_waits.values()):
                 self.deferred.pop(member, None)
 
-    def save_fetch_waits(self):
+    def save_fetch_waits(self, *, reset_backoff=False):
         """Keep the waits and the backoff (FETCH_WAITS), merged under a lock with what another process on the same root
         kept meanwhile: its waits this process never ended are taken in, a wait it ended since this process last saw the
         file is ended here too, and of a wait both have the earlier deadline (first) is kept; the longer backoff wins.
@@ -3375,6 +3445,8 @@ class SolePublisher:
                 state = parse_fetch_waits(disk, now) if disk is not None else None
                 if state is not None:
                     rows, backoff, not_before, chunk = state
+                    if reset_backoff and writer_mirror.enabled():
+                        backoff, not_before = None, 0
                     for key in getattr(self, '_disk_waits', set()) - set(rows):
                         self.fetch_waits.pop(key, None)   # Ended by the other process since this one last saw it.
                     for key, entry in rows.items():
@@ -3460,9 +3532,9 @@ class SolePublisher:
         """A backoff longer than the ceiling now (backoff_ceiling: one that began before the merger ran, or one another
         process kept in FETCH_WAITS) ends at the ceiling counted from its start, not from now (a pass every few seconds
         must not push it back). An HTTP 429's backoff (fetch_backoff_kind 'rate') is never shortened."""
-        if getattr(self, 'fetch_backoff_kind', None) == 'rate':
+        if getattr(self, 'fetch_backoff_kind', None) == 'rate' and not writer_mirror.enabled():
             return
-        ceiling = 120 if writer_mirror.enabled() else backoff_ceiling(self.root)
+        ceiling = 30 if writer_mirror.enabled() else backoff_ceiling(self.root)
         if self.fetch_backoff > ceiling:
             started = self.fetch_not_before - self.fetch_backoff
             self.fetch_backoff = ceiling
@@ -3484,8 +3556,9 @@ class SolePublisher:
                 self.fetch_backoff, self.fetch_backoff_kind = ended[1:]
             rate = 'rate' in failures or (self.fetch_backoff and getattr(self, 'fetch_backoff_kind', None) == 'rate')
             longer = max(FETCH_BACKOFF_MIN, 0 if writer_mirror.enabled() else self.gap, 2 * self.fetch_backoff)
-            ceiling = 120 if writer_mirror.enabled() else backoff_ceiling(self.root)
-            self.fetch_backoff = min(FETCH_BACKOFF_MAX if rate else ceiling, longer)
+            ceiling = 30 if writer_mirror.enabled() else backoff_ceiling(self.root)
+            self.fetch_backoff = min(ceiling if writer_mirror.enabled() else
+                                     FETCH_BACKOFF_MAX if rate else ceiling, longer)
             self.fetch_backoff_kind = 'rate' if rate else None
             jitter = random.uniform(0, FETCH_BACKOFF_JITTER * self.fetch_backoff) if rate else 0.0
             self.fetch_not_before = time.time() + self.fetch_backoff + jitter
@@ -3511,6 +3584,13 @@ class SolePublisher:
         if self.fetch_backoff and time.time() >= self.fetch_not_before:
             self.fetch_backoff, self.fetch_backoff_kind = 0, None
             self.save_fetch_waits()
+
+    def remote_succeeded(self):
+        """A successful mirror-mode live read ends the failed-read backoff."""
+        if self.mirror is not None and (self.fetch_backoff or self.fetch_not_before):
+            self.fetch_backoff, self.fetch_backoff_kind, self.fetch_not_before = 0, None, 0
+            self.fetch_ended = None
+            self.save_fetch_waits(reset_backoff=True)
 
     def reconcile_waits(self, now):
         """{wait_key: row} of the waits whose offer is still undecided. A wait the last selection's frontier shows is
@@ -4017,6 +4097,7 @@ class SolePublisher:
             except writer_mirror.Hold:
                 pass  # Uncertain PRs hold; independent site receipts can proceed.
             tips = self.mirror.sync(self.mirror.tips())
+            self.remote_succeeded()
             self.mirror_turn = True
             self.finalize_confirmed(tips)
         else:
@@ -4181,22 +4262,24 @@ class SolePublisher:
             first.setdefault(member.pr, member)
         unique = list(first.values())
         if self.mirror is not None:
+            self.guard_held = set()
             if time.time() < self.fetch_not_before or self.head_index is None:
                 return None
             try:
                 candidates = self.head_index.eligible(unique, held, main)
-                if len(candidates) != len(unique):
-                    return None
+                self.guard_held.update(set(unique) - set(candidates))
                 advertised = writer_mirror.advertised_heads(self.repo, [m.pr for m in candidates])
                 # Query absent refs as well: NOT_FOUND can retire a deleted PR
                 # without starving its valid siblings. A live PR with no ref holds.
-                matched = [m for m in candidates if advertised.get(m.pr, m.head) == m.head]
-                live = self.live_prs(main, matched, held)
-                if live is None or any(m.pr not in advertised for m in live):
-                    return None
-                return live
+                live = self.live_prs(main, candidates, held)
+                if live is None:
+                    self.guard_held.update(candidates)
+                    return []
+                self.guard_held.update(m for m in live if advertised.get(m.pr) != m.head)
+                return [m for m in live if m not in self.guard_held]
             except (writer_mirror.Hold, AttributeError):
-                return None
+                self.guard_held.update(unique)
+                return []
         reads = guard_reads()
         if reads > 1 and len(unique) > 32:
             # C1e: the same reads (one per 32 members, each validated alone against this main, any incomplete one
@@ -4878,8 +4961,11 @@ class SolePublisher:
             current = {(member.pr, member.head) for member in eligible}
             late_prs = [row for row in prs if (row['pr'], row['head']) not in current]
             late_batch = [row for row in batch if (int(row['ref_key']), row['head']) not in current]
-            self.return_rows(late_prs, 'pr-changed')
-            return_lane(late_batch, 'pr-changed')
+            uncertain = getattr(self, 'guard_held', set()) if self.mirror is not None else set()
+            self.return_rows([row for row in late_prs if Revision(row['pr'], row['head']) not in uncertain],
+                             'pr-changed')
+            return_lane([row for row in late_batch if Revision(int(row['ref_key']), row['head']) not in uncertain],
+                        'pr-changed')
             dropped.extend(late_prs + late_batch)
             prs = [row for row in prs if row not in late_prs]
         if not self.ordinary_order_clear(prs):

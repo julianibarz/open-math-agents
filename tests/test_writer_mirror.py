@@ -31,7 +31,7 @@ class MirrorTest(unittest.TestCase):
             'OMA_HEAD_INDEX_URL': (self.dist / 'heads.json').as_uri(),
             'OMA_HEAD_INDEX_MAX_AGE': '900', 'OMA_LANE_OBJECT_DIR': str(self.root / 'offers'),
             'OMA_HEAD_INDEX_NON_DRAFT': '1',
-            'OMA_LANE_OBJECT_URL': '', 'OMA_SITE_BLOB_URL': '', 'OMA_PUBLISHER_TURN_BYTES': '',
+            'OMA_LANE_OBJECT_URL': str(self.root / 'offers'), 'OMA_SITE_BLOB_URL': '', 'OMA_PUBLISHER_TURN_BYTES': '',
             'GIT_AUTHOR_NAME': 'Fixture', 'GIT_AUTHOR_EMAIL': 'fixture@example.test',
             'GIT_COMMITTER_NAME': 'Fixture', 'GIT_COMMITTER_EMAIL': 'fixture@example.test',
             # Test commands must never attempt internet access, even accidentally.
@@ -165,7 +165,7 @@ class MirrorTest(unittest.TestCase):
             nameWithOwner='fixture/repo', ref=dict(name='main', target=dict(oid=self.main)),
             p1=dict(number=1, headRefOid=self.main, state='OPEN', isDraft=False, baseRefName='main')))))
         with patch.object(mirror, 'advertised_heads', return_value={1: self.main}):
-            self.assertIsNone(pub.guard('f' * 40, members[:1], set()))
+            self.assertEqual(pub.guard('f' * 40, members[:1], set()), [])
         self.index([], time.time() - 901)
         with self.assertRaises(mirror.Hold):
             mirror.HeadIndex.load()

@@ -1,4 +1,4 @@
-"""Bounded, local-only lane object handoff for the opt-in publisher mirror.
+"""Bounded lane object handoff for the opt-in publisher mirror.
 
 The producer and reader use the same pack admission rules. Capacity exhaustion
 holds new work; cleanup never guesses whether an offered digest is still live.
@@ -17,6 +17,7 @@ import struct
 import subprocess
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 import time
+from urllib.parse import urlparse, unquote
 
 from writer_mirror import Hold, download, enabled, source
 
@@ -365,6 +366,57 @@ def validate_pack(repo, path):
     return pack_id, count
 
 
+def upload_pack(path, digest):
+    """Publish to the configured inbox, then read back before admitting a row.
+
+    R2 uses the standard S3 CLI/credential environment; no credentials or
+    provider diagnostics are written or logged. An explicit local inbox is
+    supported for shared storage and offline fixtures, never an implicit spool.
+    """
+    location = source(os.environ.get('OMA_LANE_OBJECT_URL', '')).rstrip('/')
+    parsed = urlparse(location)
+    try:
+        if parsed.scheme == 'file':
+            inbox = Path(unquote(parsed.path))
+            inbox.mkdir(parents=True, exist_ok=True)
+            destination = inbox / (digest + '.pack')
+            if destination.resolve() != Path(path).resolve():
+                with NamedTemporaryFile(dir=inbox, prefix='oma-upload-', delete=False) as out:
+                    temporary = Path(out.name)
+                    try:
+                        with open(path, 'rb') as inp:
+                            shutil.copyfileobj(inp, out, 1024 * 1024)
+                        out.flush()
+                        os.fsync(out.fileno())
+                        os.replace(temporary, destination)
+                    finally:
+                        temporary.unlink(missing_ok=True)
+        else:
+            endpoint = os.environ.get('OMA_LANE_OBJECT_ENDPOINT', '')
+            bucket = os.environ.get('OMA_LANE_OBJECT_BUCKET', '')
+            prefix = os.environ.get('OMA_LANE_OBJECT_PREFIX', 'publisher-inbox').strip('/')
+            authority = urlparse(endpoint)
+            if (authority.scheme != 'https' or not authority.hostname or authority.username
+                    or authority.password or authority.query or authority.fragment
+                    or not re.fullmatch(r'[a-z0-9][a-z0-9.-]{1,62}', bucket)
+                    or not re.fullmatch(r'[A-Za-z0-9_/-]{1,200}', prefix)
+                    or '..' in prefix):
+                raise Hold('lane upload is not configured')
+            result = subprocess.run(
+                ['aws', '--endpoint-url', endpoint, 's3', 'cp', str(path),
+                 f's3://{bucket}/{prefix}/{digest}.pack', '--only-show-errors'],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=300,
+                env={**os.environ, 'AWS_MAX_ATTEMPTS': '2', 'AWS_PAGER': ''})
+            if result.returncode:
+                raise Hold('lane upload unavailable')
+        with NamedTemporaryFile(dir=Path(path).parent, prefix='oma-handoff-readback-tmp') as check:
+            download(location + '/' + digest + '.pack', check.name, MAX_PACK_BYTES, digest, seconds=30)
+    except Hold:
+        raise
+    except (OSError, subprocess.SubprocessError):
+        raise Hold('lane upload unavailable') from None
+
+
 def offer_pack(repo, lane, head, request_file):
     if not enabled() or lane not in ('batch', 'site'):
         return
@@ -458,6 +510,7 @@ def offer_pack(repo, lane, head, request_file):
                     if hashlib.file_digest(handle, 'sha256').hexdigest() != digest:
                         raise Hold('existing offered pack checksum mismatch')
             os.utime(target, None)
+            upload_pack(target, digest)
             request['object_pack'] = digest
             with NamedTemporaryFile(dir=request_file.parent, mode='w', delete=False) as temporary:
                 temporary_path = Path(temporary.name)
