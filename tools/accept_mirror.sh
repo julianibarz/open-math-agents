@@ -464,11 +464,16 @@ BASIS_NETWORK_S=$((90 + 5 + BASIS_ENV_S))
 declare -A BASIS_CHECK=() BASIS_TREE=() BASIS_WATCHED=() BASIS_WATCH_ERROR=() BASIS_REASON=()
 declare -A BASIS_MODULES=() BASIS_HELD_AT=()
 # Scheduling only: $BC lasts for this job, never restored/saved across jobs. No row is skipped by this set.
-declare -A BASIS_FAILED=()
+declare -A BASIS_FAILED=() COMPARE_FAILED=()
 if [[ -f $BC/mirror.basis-failed ]]; then
   while IFS= read -r e; do
     [[ ! $e =~ ^[0-9a-f]{40}$ ]] || BASIS_FAILED[$e]=1
   done < "$BC/mirror.basis-failed"
+fi
+if [[ -f $BC/mirror.compare-failed ]]; then
+  while IFS= read -r e; do
+    [[ ! $e =~ ^[0-9a-f]{40}$ ]] || COMPARE_FAILED[$e]=1
+  done < "$BC/mirror.compare-failed"
 fi
 # Job-local results include failures: at most one request per (env, LIVE), even across
 # rounds and script invocations. A new job starts with a fresh BC. No age-based skips.
@@ -485,6 +490,13 @@ basis_clear_failure() {
   { for e in "${!BASIS_FAILED[@]}"; do [[ $e == "$1" ]] || printf '%s\n' "$e"; done; } > "$BC/mirror.basis-failed.tmp" &&
     mv "$BC/mirror.basis-failed.tmp" "$BC/mirror.basis-failed" || return 1
   unset 'BASIS_FAILED[$1]'
+}
+compare_clear_failure() {
+  [[ -n ${COMPARE_FAILED[$1]:-} ]] || return 0
+  local e
+  { for e in "${!COMPARE_FAILED[@]}"; do [[ $e == "$1" ]] || printf '%s\n' "$e"; done; } > "$BC/mirror.compare-failed.tmp" &&
+    mv "$BC/mirror.compare-failed.tmp" "$BC/mirror.compare-failed" || return 1
+  unset 'COMPARE_FAILED[$1]'
 }
 basis_hold() {
   BASIS_HELD_AT[${SEQ[$1]}:${BLOB[$1]}]=${ACC[$1]:-}
@@ -540,7 +552,7 @@ basis_compare() {  # $1 BASE=env, HEAD=LIVE; only a validated ahead/identical pr
      $COMPARE_REPO =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && $COMPARE_REPO != *..* ]] || return 2
   if [[ -n ${BASIS_COMPARE[$key]:-} ]]; then
     BASIS_COMPARE_RESULT=${BASIS_COMPARE[$key]}
-    [[ $BASIS_COMPARE_RESULT == proven ]]; return
+    [[ $BASIS_COMPARE_RESULT == proven ]] && compare_clear_failure "$e"; return
   fi
   mkdir -p "$COMPARE_DIR" || return 2
   cached="$COMPARE_DIR/$key"
@@ -580,10 +592,16 @@ basis_compare() {  # $1 BASE=env, HEAD=LIVE; only a validated ahead/identical pr
     spent=$(( $(date +%s) - t0 )); (( spent >= 0 )) || spent=0
     BASIS_LEFT=$((BASIS_LEFT - spent)); (( BASIS_LEFT >= 0 )) || BASIS_LEFT=0
     BASIS_COMPARE_LEFT=$((BASIS_COMPARE_LEFT - spent)); (( BASIS_COMPARE_LEFT >= 0 )) || BASIS_COMPARE_LEFT=0
+    # Full-cap failures lower priority on later LIVEs/passes, never retry eligibility.
+    # Budget skips and attempts shortened by budget/deadline cannot demote an env.
+    if [[ $result != proven && -z ${COMPARE_FAILED[$e]:-} ]] && (( BASIS_CAP >= 30 )); then
+      printf '%s\n' "$e" >> "$BC/mirror.compare-failed" || return 2
+      COMPARE_FAILED[$e]=1
+    fi
     printf '%s\n' "$result" > "$cached.tmp" && mv -f "$cached.tmp" "$cached" || result=inconclusive
   fi
   BASIS_COMPARE[$key]=$result; BASIS_COMPARE_RESULT=$result
-  [[ $result == proven ]]
+  [[ $result == proven ]] && compare_clear_failure "$e"
 }
 basis_recover() {
   local e=$1 t0 rc=0 lock
@@ -641,10 +659,10 @@ basis_on_live() {
     if [[ -z ${OLDEST[$e]+x} ]] || (( at < OLDEST[$e] )); then OLDEST[$e]=$at; fi
   done
   order=$(for e in "${!OLDEST[@]}"; do
-    tier=0; [[ -z ${BASIS_FAILED[$e]:-} ]] || tier=1
+    tier=0; [[ -z ${BASIS_FAILED[$e]:-} && -z ${COMPARE_FAILED[$e]:-} ]] || tier=1
     printf '%s %s %s\n' "$tier" "${OLDEST[$e]}" "$e"
   done | sort -k1,1n -k2,2n -k3,3) || return 1
-  # Compare all distinct envs first; tree scheduling keeps its existing two tiers.
+  # Compare all distinct envs first; either full compare or tree failures lower priority.
   while read -r tier at e; do
     [[ -n $e ]] || continue
     basis_compare "$e" || :
