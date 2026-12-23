@@ -10,6 +10,14 @@ back with the queue's `mirrored` action (the site then sets `mirror_state = 'don
 Mirroring never changes credit or points and never rewrites the receipt chain. It copies bytes the site has already
 decided on and reports where they are.
 
+## Known issues
+
+From the r15 reviews (fresh Codex LGTM, Neon CHANGES 1). Neither found a content or wrong-skip P1. One liveness P1,
+found by both: an env whose compare call fails or times out is not demoted (only tree-fetch failures are), so when LIVE
+moves the same failing envs are tried first again and can starve newer valid rows. Fix: a job-local
+`$BC/mirror.compare-failed` demotion set (cleared when that env is proven; never a skip list). P2: the compare tests call
+`basis_on_live` directly; add end-to-end negative-compare cases, including lost-push recovery.
+
 ## Go-live preconditions
 
 Keep the receipt/row sequence check (`rcs == rseq`, enforced by this script) and the `flagged_on LIVE` gate in the
