@@ -10,6 +10,19 @@ back with the queue's `mirrored` action (the site then sets `mirror_state = 'don
 Mirroring never changes credit or points and never rewrites the receipt chain. It copies bytes the site has already
 decided on and reports where they are.
 
+## Already-proved queue blocker
+
+The exact-parent recheck is ported, but this main has **no action that can requeue or reject an accepted
+pending row**. `report` updates only `claimed` rows; `release` handles only quarantine; `mirrored`
+requires landed bytes. The other branch's `mirror_requeue` belongs to its credit-final changes and is
+not implemented here. No credit changes or unsupported successful queue reports were ported.
+
+A definitive hit is skip-listed as `already_proved:<detail>`, never included in a landing, and recorded
+with seq/path/blob/reason/main in `$BC/mirror.already-proved.jsonl`. It emits an error, resets the cursor,
+and exits 5; subsequent passes revalidate the signed row and rerun the exact-parent gate before retrying the report, even for cached skips. This is **not**
+a successful requeue: the site row remains pending until an accepted-row skip/requeue contract is added.
+Do not enable this as a completed already-proved fix before that site transition is implemented.
+
 ## Go-live preconditions
 
 Keep the receipt/row sequence check (`rcs == rseq`, enforced by this script) and the `flagged_on LIVE` gate in the
@@ -102,7 +115,7 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
    - Any mismatch is logged and the file stays pending. It is never mirrored.
 3. **Compare with main.** It fetches only main's tip and trees into a blob-less clone (`--depth=1 --filter=blob:none`
    on every fetch).
-   No checkout is made, and no blob of main's is ever read. The comparison and the commit are made once per commit of
+   No checkout is made. The already-proved recheck reads its four rule/data files from the exact parent, and incumbent proof blobs only when a length comparison is needed. The comparison and the commit are made once per commit of
    main: the waits for the merger's turn and the push gap fetch again and reuse them while main has not moved.
    - **Check the accepted basis (`basis_on_live`):** before adding a file or reporting identical bytes already on
      main, the signed record's `env_commit` must be a proven ancestor of fetched main (`LIVE`) according to GitHub compare (see Running). Compare watched trees with
@@ -122,7 +135,7 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
        `demo—id.R1.lean`, `demo-id.R1.lean` and `demo_id.R1.lean` name the same module. Like the checker, only
        top-level library files supply these modules. These matches come from the same per-env diff,
        without reading any additional trees or blobs;
-     - `tools/lint.py` for every file kind, and `tools/large_proofs.txt` for proofs;
+     - `tools/lint.py`, `tools/landing_recheck.py`, `tools/prooflen.py` and `data/twins.json` for every file kind, and `tools/large_proofs.txt` for proofs;
      - `data/catalog.json`, `data/extra.json`, `data/extra2.json`, `data/extra3.json.gz`, `data/placeholders.json`;
      - `tools/check.sh`, `tools/oma_guard.lean`, `tools/oma_audit.lean`, `tools/oma_stage.lean`,
        `tools/step-disproofs-enabled`, and `tools/proof_checkout.py`.
@@ -133,6 +146,13 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
      only after env→LIVE ancestry is proven. Otherwise a difference may be a prerequisite that landed after a
      stale LIVE: hold the row, then check it again on current main. This is the **only basis reason** that enters
      the job's skip list. Held rows are never mirrored or reported.
+   - **Already-proved recheck:** before each new landing plan, stage `tools/lint.py`,
+     `tools/landing_recheck.py`, `tools/prooflen.py` and the existing `data/twins.json` from the exact
+     `LIVE` parent. Reuse lint's twin and reduction/step ancestry rules and prooflen's 5% plus
+     20-character shortening rule. Exact-path tree queries identify incumbents; only length checks
+     fetch incumbent bytes. Missing/unreadable inputs hold. Identical already-present bytes keep
+     the existing recovery/report path; shorter replacements keep the existing conflict policy.
+     A changed LIVE rebuilds the plan and reruns the check. Hits use the blocked-report behavior above.
    - **Batch additions:** compare every candidate's watched paths/modules with the **whole batch's additions**,
      including when the candidate's own bytes are already on main. Hold affected dependents and rebuild the
      add/report lists before writing the commit. For example, a proof of `demo-id` cannot land or be reported
@@ -182,7 +202,7 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
    - `--force-with-lease` on main as fetched.
 
    If main moved or the server failed, it fetches main again, rebuilds the commit and retries with backoff, up to
-   `ACCEPT_MIRROR_TRIES` (6) times. A push whose answer was lost counts as done when its SHA is main's tip (`ls-remote`), or the compare API proves it ancestral to the next fetched LIVE. A
+   `ACCEPT_MIRROR_TRIES` (6) times. A push whose answer was lost counts as done when its SHA is main's tip (`ls-remote`), or the bounded first-parent history contains this mirror's commit and its exact message/trailers, with the receipt blobs still present in both that commit and LIVE. Missing history, a page boundary before the landing, malformed metadata, or blob mismatches hold without another push. The same history detects merger turns beneath site landings. A
    refusal a retry cannot change (a protected branch, a declined push or a missing permission) stops the run. Nothing
    of a round (its files, a lost push) is carried into the next round.
 6. **Report.** It sends `mirrored` and logs the mirror lag (min, median and max). If a report fails, the files are on
@@ -202,7 +222,7 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
 - Only the **mirror lane** clones with `--depth 1 --single-branch --branch main --filter=blob:none --no-checkout`,
   capped at 7 minutes with one retry. Every main fetch also specifies `--depth=1 --filter=blob:none` and noop
   negotiation. Other lanes retain their existing clones and history requirements.
-- Ancestry uses `GET /repos/{owner}/{repo}/compare/{env}...{LIVE}?per_page=1`, once per distinct pair in the job.
+- Ancestry uses `GET /repos/{owner}/{repo}/compare/{env}...{LIVE}?per_page=1&page=2`, once per distinct pair in the job.
   The repository is `GITHUB_REPOSITORY` (including when this is a fork), falling back to the GitHub HTTPS origin;
   the API base is `GITHUB_API_URL` or `https://api.github.com`. The job already supplies `github.token` as `GH_TOKEN`.
   Curl reads its authorization header from stdin (`--header @-`), never argv; curlrc, redirects and retries are disabled.
@@ -216,24 +236,34 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   | `behind` / `diverged` | Hold. No basis skip, even if their trees differ. |
   | Error / inconsistent response | Hold inconclusively: includes 404, 422, 5xx, rate limits, malformed JSON and timeouts. |
 
-  Live unauthenticated verification (2026-12-23; six API calls total): the supplied upstream
-  `open-math-agents/open-math-agents` returned 404. On `julianibarz/open-math-agents`, comparing
-  `15e1818e9f257a6d54dbeea55f848b6667a74e9f...8dd61ff2f9db594fab2f88716f637824ea06d46d`
-  returned raw `status: "ahead"`, merge base `15e1818e9f257a6d54dbeea55f848b6667a74e9f`, `behind_by: 0`;
-  reversing the pair returned `status: "behind"`, the same merge base, `behind_by: 5`.
-  The fork's `compare/lefttosolve2:main...main?per_page=1` also returned HTTP 200: `status: "behind"`,
-  `base_commit.sha: "8b2ae656f4eddc368afb3edc7b5febf9dc92da70"`, merge base equal to the fork tip
-  `8dd61ff2f9db594fab2f88716f637824ea06d46d`, `behind_by: 224636`, `ahead_by: 0`.
-  Thus the fork endpoint resolved an upstream-main commit absent from its own main. Unavailable comparisons
-  in other fork/token configurations still hold; there is no automatic upstream fallback.
+  Live unauthenticated page-2 verification (2026-12-23; two calls on `lefttosolve2/open-math-agents`):
+  both main tips came from `git ls-remote`. Comparing
+  `11dc9368b821928b1d287eeaf420b73d29994fc9...fbf7b86662b392f9e25f15614b92048089863085`
+  returned HTTP 200 (24,172 bytes, 0.754 s):
+  `{"status":"ahead","merge_base_commit":{"sha":"11dc9368b821928b1d287eeaf420b73d29994fc9"},"behind_by":0,"ahead_by":24}`.
+  The earlier tip compared to itself also returned HTTP 200 (20,088 bytes, 0.776 s), with
+  `status:"identical"`, the same merge base, `behind_by:0`, `ahead_by:0`.
+  Page 2 omitted `files`; the ahead response still contained one commit (page 2 need not be empty).
 
   Only proven ancestry **plus a watched-path tree difference** permits `basis_changed` in `mirror.skip`.
   Results (including failures) are cached in `$BC/mirror.compare/<owner>/<repo>/<env>:<LIVE>` across rounds and
-  script invocations within the job. A different LIVE is a different cache key; a new job starts fresh. An attempt
+  script invocations within the job. A different LIVE is a different cache key; a new job starts fresh. When LIVE moves,
+  one comparison of oldLIVE to newLIVE transfers all cached proven env ancestries if it validates
+  `ahead`/`identical` with merge base oldLIVE. Watched trees still compare each env against newLIVE.
+  Any inconclusive/non-ancestral transition falls back to per-env comparisons within the same budget. An attempt
   is recorded inconclusive before curl so an interrupted process cannot repeat it on restart. Budget deferrals do
   not issue a request or populate the cache. Unproved envs consume no tree-fetch budget.
-  There is no ancestry graph, date window, deepening, commit-count cap or saved landing anchor. `mirror.last-main`
-  is unnecessary: the cursor reset and live-tree comparison recover unreported landings; a lost push uses compare.
+  HTTP 403/429 stops further uncached API calls for the pass and persists a job-local cooldown in
+  `$BC/mirror.api-until`. `Retry-After` (seconds or HTTP date) and `x-ratelimit-reset` are honored using
+  the later time; absent usable headers, wait 60 seconds. One line logs the stop. Cached proven envs
+  remain proven; remaining unproven envs hold. A later invocation can retry rate-limited pairs after
+  that time; ordinary failures retain their existing pair cache.
+  There is no deepening or date-based ancestry inference. Recovery and merger cadence use one bounded
+  `GET /repos/{owner}/{repo}/commits?sha=LIVE&per_page=100` page cached per LIVE. `mirror_history.py`
+  follows explicit first-parent links, excluding merged side branches regardless of API list order.
+  Incomplete history is positive evidence only. An absent lost landing is treated as unlanded only if the
+  first-parent chain reaches its attempted parent, or LIVE still equals that parent; otherwise hold. A branch-heavy
+  page that truncates early without finding a merger also holds.
 
   Env trees already present in the workspace are reused with lazy fetch disabled; otherwise fetch only that env:
   `git -c fetch.negotiationAlgorithm=noop fetch --depth=1 --filter=blob:none --no-write-fetch-head origin <env>`.
@@ -246,7 +276,7 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   to count Authorization headers, including mixed unscoped/scoped configurations.
 
   Each new round or changed LIVE gets a fresh network budget of `max(120, 90 + 5 + ACCEPT_MIRROR_ENV_S)` seconds
-  (**155 seconds** by default). All compare requests together share 90 seconds, at most 30 seconds per request,
+  (**155 seconds** by default). All compare and bounded-history requests together share 90 seconds, at most 30 seconds per request,
   charged to the same allowance. A full env-tree attempt remains reserved. The run deadline caps every attempt, with 65 seconds reserved
   for the final site check and push. Compare and tree recovery use two tiers, without any acceptance-age cutoff:
 

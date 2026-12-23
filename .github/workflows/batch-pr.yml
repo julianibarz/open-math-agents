@@ -1173,7 +1173,7 @@ jobs:
   # pr, dry_run, credit_only or site_release runs the batch job, whose input check refuses it.
   accept_mirror:
     name: accept-mirror
-    if: ${{ github.repository == 'lefttosolve2/open-math-agents' && inputs.lane == 'mirror' && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release }}
+    if: ${{ github.repository == 'lefttosolve2/open-math-agents' && vars.SITE_ACCEPT_MIRROR == '1' && inputs.lane == 'mirror' && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release }}
     runs-on: ubuntu-latest
     timeout-minutes: 130
     permissions:

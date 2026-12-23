@@ -31,9 +31,10 @@
 # commit; a path main has with another blob: a conflict, logged, left pending and not looked at again in this job
 # ($BC/mirror.skip); when main's bytes there came from a merged pull request, said so (the site's path barrier should
 # have refused that accept: claude/shadow-accept-r2, live P1-2); two pending receipts of one path with different bytes:
-# the lower one only. The rest: ONE commit on main as fetched, built without a checkout and without reading any blob of
-# main's (a temporary index: read-tree, update-index, write-tree --missing-ok, all with GIT_NO_LAZY_FETCH=1, as
-# tools/batch_lib.sh), "[site] <n> files (claim m...)" by the job's identity, one "Mirrored: <seq> <path> <sha256>" line
+# the lower one only. The rest: ONE commit on main as fetched, built without a checkout (a temporary index:
+# read-tree, update-index, write-tree --missing-ok, all with GIT_NO_LAZY_FETCH=1, as tools/batch_lib.sh).
+# The separate recheck reads only selected rule/data and incumbent blobs. The commit is "[site] <n> files (claim m...)"
+# by the job's identity, with one "Mirrored: <seq> <path> <sha256>" line
 # and one "Land-audit: leanfast <path> <commit>" line per file (tools/land_audit.py audits them: no stock check ran).
 # No "Receipt:" line: nothing that credits from main's history (tools/site_batch.sh site_commits, tools/site_split.sh)
 # ever reads a mirror commit as a landing.
@@ -63,9 +64,11 @@
 # OMA_ACCEPT_CREDIT off: HTTP 409 accept_credit_off; also taken: 403/423 with such an error, and any 404) stop the run at
 # once, nothing pushed; checked again right before every push.
 # Mirror lag: accepted_at (the row's acceptedAt) -> on main, logged per report (min, median, max) and sent with it.
+# Already-proved hits are never landed. This main lacks an accepted-row requeue action; such hits
+# are recorded in mirror.already-proved.jsonl and fail visibly (exit 5), pending a site-side contract.
 # Exit: 0 done (or off, or nothing pending, or stopped by the kill switch); 1 an error (or no pinned keys); 3 stopped by
-# a switch on main (publisher lanes on or unreadable, land audit stop); 5 a 'mirrored' report failed (the files are on
-# main; the cursor is back at 0, so the next pass finds them there and reports them as already on main).
+# a switch on main (publisher lanes on or unreadable, land audit stop); 5 a queue report failed or is unsupported
+# (the cursor resets to 0 for retry; already-proved hits remain unlanded).
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 log() { echo "$(date -u +%H:%M:%S) accept-mirror: $*" >&2; }
@@ -214,25 +217,79 @@ fetch_main() {  # only main's tip/tree into refs/batch/main; LIVE its commit
   LIVE=$("${G[@]}" rev-parse -q --verify refs/batch/main) || return 1
   return 0
 }
-# Mirror-only replacement for batch_lib's 200-commit walk. Git log's %P is empty
-# at a shallow boundary; read LIVE's raw metadata to recognize a merger at the tip.
-# Older groups are advisory and deliberately not recovered from parent history.
-merger_group() {
-  local commit line parents=0 stamp="" subject="" headers=1
-  commit=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" cat-file commit "$1" 2>/dev/null) || return 0
-  while IFS= read -r line; do
-    if (( headers )); then
-      case $line in
-        'parent '*) parents=$((parents + 1)) ;;
-        'committer '*) stamp=${line% *}; stamp=${stamp##* } ;;
-        '') headers=0 ;;
-      esac
-    else subject=$line; break; fi
-  done <<< "$commit"
-  if (( parents == 2 )) && [[ $stamp =~ ^[0-9]{1,12}$ &&
-      ! $subject =~ ^\[(batch|site)\]\  && $subject =~ \(#([0-9]+)\)$ ]]; then
-    printf '%s %s\n' "$1" "$stamp"
+# One bounded API page per LIVE, shared by recovery and merger cadence. Follow
+# parent links: the commits API's list order also includes merged branch history.
+mirror_history() {
+  local out headers code=000 t0 spent cap
+  HISTORY_FILE="$BC/mirror.history/$LIVE.json"
+  [[ ! -f $HISTORY_FILE ]] || return 0
+  compare_paused && return 2
+  [[ $COMPARE_REPO =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && $COMPARE_REPO != *..* ]] || return 2
+  basis_budget
+  cap=$BASIS_COMPARE_LEFT; (( cap <= 30 )) || cap=30
+  (( cap <= BASIS_LEFT - BASIS_ENV_S )) || cap=$((BASIS_LEFT - BASIS_ENV_S))
+  basis_cap "$cap"; (( BASIS_CAP > 0 )) || return 2
+  mkdir -p "$BC/mirror.history" || return 2
+  out="$HISTORY_FILE.raw"; headers="$HISTORY_FILE.headers"; : > "$headers"; t0=$(date +%s)
+  code=$(printf 'Authorization: Bearer %s\n' "${GH_TOKEN:-}" |
+    timeout -k 5 "$BASIS_CAP" curl -q -s --max-time "$BASIS_CAP" --header @- \
+      --header 'Accept: application/vnd.github+json' --dump-header "$headers" --output "$out" --write-out '%{http_code}' \
+      "$COMPARE_API/repos/$COMPARE_REPO/commits?sha=$LIVE&per_page=100" 2>/dev/null) || code=000
+  spent=$(( $(date +%s) - t0 )); (( spent >= 0 )) || spent=0
+  BASIS_LEFT=$((BASIS_LEFT - spent)); (( BASIS_LEFT >= 0 )) || BASIS_LEFT=0
+  BASIS_COMPARE_LEFT=$((BASIS_COMPARE_LEFT - spent)); (( BASIS_COMPARE_LEFT >= 0 )) || BASIS_COMPARE_LEFT=0
+  compare_rate_limit "$code" "$headers" || return 2
+  if [[ $code != 200 ]] || ! python3 -I "$ROOT/tools/mirror_history.py" "$LIVE" "$out" > "$HISTORY_FILE.tmp" 2>/dev/null; then
+    rm -f "$out" "$headers" "$HISTORY_FILE.tmp"; return 2
   fi
+  rm -f "$out" "$headers"
+  mv -f "$HISTORY_FILE.tmp" "$HISTORY_FILE"
+}
+# The latest merger can sit beneath one or more site landings. The caller loads
+# the bounded history before either cadence check; no implicit Git history fetch.
+merger_group() {
+  [[ -f $BC/mirror.history/$1.json ]] || return 0
+  jq -r '.commits | map(select((.parents | length) == 2 and
+    (.message | split("\n")[0] | (test("^\\[(batch|site)\\] ") | not) and test("\\(#[0-9]+\\)$")))) |
+    .[0] // empty | "\(.sha) \(.time)"' "$BC/mirror.history/$1.json"
+}
+merger_history_ok() {
+  # Side branches can crowd out the first parent; then no merger found is inconclusive.
+  jq -e '.complete or (.commits | length) == 100' "$HISTORY_FILE" >/dev/null ||
+    [[ -n $(merger_group "$LIVE") ]]
+}
+# A lost push is recovered only on the first-parent chain, with this mirror's
+# exact message/trailers and the receipt blobs still present at both commits.
+recover_pushed() {
+  local msg i line p meta commit parent
+  local -a wanted=()
+  local -A lines=() blobs=()
+  parent=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" rev-parse "$PUSHED^") || return 2
+  [[ $LIVE != "$parent" ]] || return 1
+  mirror_history || return 2
+  if ! jq -e --arg sha "$PUSHED" 'any(.commits[]; .sha == $sha)' "$HISTORY_FILE" >/dev/null; then
+    jq -e --arg sha "$parent" 'any(.commits[]; .sha == $sha)' "$HISTORY_FILE" >/dev/null && return 1
+    return 2
+  fi
+  msg=$(jq -er --arg sha "$PUSHED" '.commits[] | select(.sha == $sha) | .message' "$HISTORY_FILE") || return 2
+  [[ ${msg%%$'\n'*} == "[site] ${#ADD[@]} files (claim $MID)" ]] || return 2
+  while IFS= read -r line; do [[ -z $line ]] || lines[$line]=1; done <<< "$msg"
+  for i in "${ADD[@]}"; do
+    [[ -n ${lines["Mirrored: ${SEQ[$i]} ${PATHS[$i]} ${SHA[$i]}"]:-} &&
+       -n ${lines["Land-audit: leanfast ${PATHS[$i]} ${ENV[$i]}"]:-} ]] || return 2
+    wanted+=("${PATHS[$i]}")
+  done
+  (( ${#wanted[@]} )) || return 2
+  # Two exact-path tree queries for the batch, never one Git process per receipt.
+  for commit in "$PUSHED" "$LIVE"; do
+    GIT_NO_LAZY_FETCH=1 "${G[@]}" ls-tree "$commit" -- "${wanted[@]}" > "$BC/mirror.recovered-tree" || return 2
+    blobs=()
+    while IFS=$'\t' read -r meta p; do
+      [[ $meta == '100644 blob '* ]] || return 2
+      blobs[$p]=${meta#100644 blob }
+    done < "$BC/mirror.recovered-tree"
+    for i in "${ADD[@]}"; do [[ ${blobs[${PATHS[$i]}]:-} == "${BLOB[$i]}" ]] || return 2; done
+  done
 }
 # .github/publisher-lanes on main as fetched (tools/batch_lib.sh publisher_lanes_on's rule: "use <expiry>" unexpired: the
 # lanes go through the sole publisher). Fail closed: 0 use, 1 off (no such file, or a mode other than an unexpired use),
@@ -380,7 +437,12 @@ round_rows() {
     jq -j '.content | strings' <<< "$row" > "$cf" || { log "receipt $rseq: its bytes could not be read: skipped"; skipped=$(( skipped + 1 )); continue; }
     b=$("${G[@]}" hash-object -w -- "$cf") || b=""; s=$(sha256sum < "$cf" | cut -c1-64)
     r=$(skip_reason "$rseq" "$b")
-    if [[ -n $r ]]; then log "receipt $rseq ($rpath): $r (noted earlier in this job): skipped, left pending"; skipped=$(( skipped + 1 )); continue; fi
+    # An already-proved reason belongs to its exact parent. Revalidate the signed
+    # row and rerun that gate on current LIVE, including after a failed queue report.
+    if [[ -n $r && $r != already_proved:* ]]; then
+      log "receipt $rseq ($rpath): $r (noted earlier in this job): skipped, left pending"
+      skipped=$(( skipped + 1 )); continue
+    fi
     why=""
     [[ $ctype == string ]] || why+="no content; "
     [[ $rcs == "$rseq" ]] || why+="receipt seq $rcs; "
@@ -407,8 +469,8 @@ round_rows() {
   mirror
 }
 
-# the files whose indexes are in ADD on main as LIVE: a commit (C), or none when every file is there already. No blob
-# of main's is read (none is in the blob-less clone: reading one fetched it from GitHub, one at a time, ~156k of them):
+# The files in ADD on main as LIVE: a commit (C), or none when every file is there already.
+# Index construction reads no blobs; the separate exact-parent recheck reads only selected inputs:
 # the index from main's trees, main's blob ids from it, write-tree --missing-ok, every step with GIT_NO_LAZY_FETCH=1.
 plan_on_live() {
   local i idx onmain
@@ -423,6 +485,7 @@ plan_on_live() {
   declare -A MB=()
   while IFS=$'\t' read -r p b; do [[ -n $p ]] && MB[$p]=$b; done <<< "$onmain"
   basis_on_live || { rm -f "$idx"; return 1; }
+  recheck_on_live || { rm -f "$idx"; return 1; }
   declare -A HD=(); for i in "${HELD[@]}"; do HD[$i]=1; done
   for (( i = 0; i < ${#SEQ[@]}; i++ )); do
     [[ -z ${HD[$i]:-} ]] || continue
@@ -443,6 +506,47 @@ plan_on_live() {
   fi
   rm -f "$idx"
 }
+# Current main has no accepted-row skip/requeue action: `report` is claimed-only,
+# `release` is quarantine-only, and `mirrored` requires landed bytes. Keep the
+# failure visible and retryable instead of acknowledging an unsupported mutation.
+report_already_proved() {  # seq, path, blob, reason
+  jq -nc --argjson seq "$1" --arg path "$2" --arg blob "$3" --arg reason "$4" --arg main "${LIVE:-}" \
+    '{seq:$seq,path:$path,blob:$blob,reason:$reason,main:(if $main == "" then null else $main end)}' >> "$BC/mirror.already-proved.jsonl" || return 1
+  log "receipt $1 ($2): $4: never mirrored; queue report blocked (this main has no accepted-row requeue action)"
+  echo "::error title=Accept mirror queue contract::already-proved receipt $1 cannot leave pending until the site supports an accepted-row skip/requeue action"
+  REPORT_FAILED=1; CURSOR=0; save_cursor
+}
+# Same lint/length rules as the checker, staged from the exact commit-tree parent.
+# Already-present identical bytes are recovered via the existing mirrored path.
+recheck_on_live() {
+  local i reason rc=0
+  local -A held=()
+  local -a candidates=()
+  for i in "${HELD[@]}"; do held[$i]=1; done
+  for (( i=0; i<${#SEQ[@]}; i++ )); do
+    [[ -z ${held[$i]:-} && ${MB[${PATHS[$i]}]:-} != "${BLOB[$i]}" ]] || continue
+    candidates+=("$i")
+  done
+  (( ${#candidates[@]} )) || return 0
+  for i in "${candidates[@]}"; do printf '%s\t%s\t%s\n' "$i" "${PATHS[$i]}" "${BLOB[$i]}"; done |
+    jq -Rn '[inputs | split("\t") | {index: (.[0] | tonumber), path: .[1], blob: .[2]}]' > "$BC/mirror.recheck-input.json" || return 1
+  timeout -k 5 180 python3 -I "$ROOT/tools/landing_recheck.py" "$WS" "$LIVE" "$BC/mirror.recheck-input.json" \
+    > "$BC/mirror.recheck.json" 2> "$BC/mirror.recheck.err" || rc=$?
+  if (( rc )) || ! jq -es --slurpfile input "$BC/mirror.recheck-input.json" '
+      length == 1 and (.[0] | type == "array" and (map(.index) == ($input[0] | map(.index))) and
+      all(.[]; .reason == null or (.reason | type == "string" and startswith("already_proved:") and
+        length <= 240 and (test("[\u0000-\u001f\u007f]") | not))))' "$BC/mirror.recheck.json" >/dev/null; then
+    HELD+=("${candidates[@]}")
+    for i in "${candidates[@]}"; do basis_hold "$i"; done
+    log "already-proved recheck unavailable on ${LIVE:0:12}: left pending"
+    return 0
+  fi
+  while IFS=$'\t' read -r i reason; do
+    HELD+=("$i")
+    skip_note "${SEQ[$i]}" "${BLOB[$i]}" "$reason"
+    report_already_proved "${SEQ[$i]}" "${PATHS[$i]}" "${BLOB[$i]}" "$reason" || return 1
+  done < <(jq -r '.[] | select(.reason != null) | [.index, .reason] | @tsv' "$BC/mirror.recheck.json")
+}
 # The signed env_commit must be an ancestor of LIVE, with identical watched tree entries. No blobs are read.
 # Proven ancestral watched tree changes enter mirror.skip; every other doubt stays retryable.
 # Not checked here: main's review flags (flagged_on needs a blob of main's); see the go-live preconditions.
@@ -452,7 +556,7 @@ declare -F catalogue_files > /dev/null || catalogue_files() {
   [[ -n $id ]] || return 1
   printf 'content/proposals/%s.json\ncontent/physics/problems/%s.json\n' "$id" "$id"
 }
-BASIS_RULES=(tools/lint.py data/catalog.json data/extra.json data/extra2.json data/extra3.json.gz
+BASIS_RULES=(tools/lint.py tools/landing_recheck.py tools/prooflen.py data/twins.json data/catalog.json data/extra.json data/extra2.json data/extra3.json.gz
   data/placeholders.json tools/check.sh tools/oma_guard.lean tools/oma_audit.lean tools/oma_stage.lean
   tools/step-disproofs-enabled tools/proof_checkout.py)
 # Recovery never interprets absence/non-ancestry as a definitive negative. Only an ancestral watched tree diff
@@ -484,6 +588,57 @@ fi
 COMPARE_API=${GITHUB_API_URL:-https://api.github.com}
 COMPARE_DIR="$BC/mirror.compare/$COMPARE_REPO"
 declare -A BASIS_COMPARE=()
+COMPARE_STOP=0
+compare_paused() {
+  local until=0
+  [[ ! -f $BC/mirror.api-until ]] || read -r until < "$BC/mirror.api-until"
+  [[ $until =~ ^[0-9]{1,12}$ ]] || until=0
+  (( COMPARE_STOP || $(date +%s) < until ))
+}
+compare_rate_limit() {  # HTTP status, curl headers; shared by all GitHub API reads
+  [[ $1 == 403 || $1 == 429 ]] || return 0
+  local until
+  until=$(python3 -I - "$2" "$(date +%s)" <<'PYRATE'
+import email.utils, math, pathlib, sys
+now = int(sys.argv[2]); times = []
+for line in pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines():
+    key, sep, value = line.partition(":")
+    if not sep: continue
+    try:
+        if key.lower() == "retry-after":
+            value = value.strip()
+            times.append(now + int(value) if value.isdecimal() else math.ceil(email.utils.parsedate_to_datetime(value).timestamp()))
+        elif key.lower() == "x-ratelimit-reset": times.append(int(value.strip()))
+    except (ValueError, TypeError, OverflowError): pass
+print(max([now + 1, *times]) if times else now + 60)
+PYRATE
+  ) || until=$(( $(date +%s) + 60 ))
+  printf '%s\n' "$until" > "$BC/mirror.api-until" || return 2
+  (( COMPARE_STOP )) || log "GitHub HTTP $1: API calls stopped; unproven envs held this pass, retry after epoch $until (job-local)"
+  COMPARE_STOP=1
+}
+compare_proven() {  # cache only, never a request
+  [[ ${BASIS_COMPARE[$1:$2]:-} == proven ]] ||
+    [[ -f $COMPARE_DIR/$1:$2 && $(< "$COMPARE_DIR/$1:$2") == proven ]]
+}
+basis_advance() {  # Transfer proven ancestry only; watched-tree checks still run against the new LIVE.
+  local old="" e
+  local -a proven=()
+  [[ ! -f $COMPARE_DIR/live ]] || read -r old < "$COMPARE_DIR/live"
+  if [[ $old =~ ^[0-9a-f]{40}$ && $old != "$LIVE" ]]; then
+    for e; do compare_proven "$e" "$old" && proven+=("$e"); done
+    if (( ${#proven[@]} )) && basis_compare "$old"; then
+      for e in "${proven[@]}"; do
+        printf '%s\n' proven > "$COMPARE_DIR/$e:$LIVE.tmp" &&
+          mv -f "$COMPARE_DIR/$e:$LIVE.tmp" "$COMPARE_DIR/$e:$LIVE" || return 1
+        BASIS_COMPARE[$e:$LIVE]=proven
+        compare_clear_failure "$e" || return 1
+      done
+    fi
+  fi
+  mkdir -p "$COMPARE_DIR" && printf '%s\n' "$LIVE" > "$COMPARE_DIR/live.tmp" &&
+    mv -f "$COMPARE_DIR/live.tmp" "$COMPARE_DIR/live"
+}
 basis_clear_failure() {
   [[ -n ${BASIS_FAILED[$1]:-} ]] || return 0
   local e
@@ -546,20 +701,24 @@ basis_budget() {
   fi
 }
 basis_compare() {  # $1 BASE=env, HEAD=LIVE; only a validated ahead/identical proves ancestry
-  local e=$1 key=$1:$LIVE cached result=inconclusive code t0 spent cap out
+  local e=$1 key=$1:$LIVE cached result=inconclusive code t0 spent cap out headers
   BASIS_COMPARE_RESULT=inconclusive
   [[ $e =~ ^[0-9a-f]{40}$ && $LIVE =~ ^[0-9a-f]{40}$ &&
      $COMPARE_REPO =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && $COMPARE_REPO != *..* ]] || return 2
-  if [[ -n ${BASIS_COMPARE[$key]:-} ]]; then
+  if [[ -n ${BASIS_COMPARE[$key]:-} && ${BASIS_COMPARE[$key]} != rate_limited ]]; then
     BASIS_COMPARE_RESULT=${BASIS_COMPARE[$key]}
     [[ $BASIS_COMPARE_RESULT == proven ]] && compare_clear_failure "$e"; return
   fi
   mkdir -p "$COMPARE_DIR" || return 2
   cached="$COMPARE_DIR/$key"
+  if [[ -f $cached && $(< "$cached") == rate_limited ]] && ! compare_paused; then
+    rm -f "$cached"; unset 'BASIS_COMPARE[$key]'
+  fi
   if [[ -f $cached ]]; then
     read -r result < "$cached" || result=inconclusive
-    case $result in proven|behind|diverged|inconclusive) ;; *) result=inconclusive ;; esac
+    case $result in proven|behind|diverged|inconclusive|rate_limited) ;; *) result=inconclusive ;; esac
   else
+    compare_paused && { BASIS_COMPARE_RESULT=rate_limited; return 2; }
     basis_budget
     # Ninety seconds for all compares, with a full env attempt still reserved. The
     # overall deadline applies to each call; cache hits require no network budget.
@@ -568,13 +727,13 @@ basis_compare() {  # $1 BASE=env, HEAD=LIVE; only a validated ahead/identical pr
     basis_cap "$cap"; (( BASIS_CAP > 0 )) || { BASIS_COMPARE_RESULT=budget; return 2; }
     # Mark attempted BEFORE curl: a killed process must not repeat a request on restart.
     printf '%s\n' inconclusive > "$cached.tmp" && mv -f "$cached.tmp" "$cached" || return 2
-    out="$BC/mirror.compare-response"; t0=$(date +%s)
+    out="$BC/mirror.compare-response"; headers="$out.headers"; : > "$headers"; t0=$(date +%s)
     # -q ignores curlrc (including retry/verbose settings). The token is read from
     # stdin, never argv or logs. No redirects: credentials stay on this API host.
     code=$(printf 'Authorization: Bearer %s\n' "${GH_TOKEN:-}" |
       timeout -k 5 "$BASIS_CAP" curl -q -s --max-time "$BASIS_CAP" --header @- \
-        --header 'Accept: application/vnd.github+json' --output "$out" --write-out '%{http_code}' \
-        "$COMPARE_API/repos/$COMPARE_REPO/compare/$e...$LIVE?per_page=1" 2>/dev/null) || code=000
+        --header 'Accept: application/vnd.github+json' --dump-header "$headers" --output "$out" --write-out '%{http_code}' \
+        "$COMPARE_API/repos/$COMPARE_REPO/compare/$e...$LIVE?per_page=1&page=2" 2>/dev/null) || code=000
     if [[ $code == 200 ]]; then
       result=$(jq -ers --arg env "$e" --arg live "$LIVE" '
         if length != 1 then error("response count") else .[0] end |
@@ -588,7 +747,11 @@ basis_compare() {  # $1 BASE=env, HEAD=LIVE; only a validated ahead/identical pr
         elif $s == "diverged" and $b > 0 and $env != $live then "diverged"
         else error("inconsistent comparison") end' "$out" 2>/dev/null) || result=inconclusive
     fi
-    rm -f "$out"
+    if [[ $code == 403 || $code == 429 ]]; then
+      compare_rate_limit "$code" "$headers" || return 2
+      result=rate_limited
+    fi
+    rm -f "$out" "$headers"
     spent=$(( $(date +%s) - t0 )); (( spent >= 0 )) || spent=0
     BASIS_LEFT=$((BASIS_LEFT - spent)); (( BASIS_LEFT >= 0 )) || BASIS_LEFT=0
     BASIS_COMPARE_LEFT=$((BASIS_COMPARE_LEFT - spent)); (( BASIS_COMPARE_LEFT >= 0 )) || BASIS_COMPARE_LEFT=0
@@ -662,6 +825,7 @@ basis_on_live() {
     tier=0; [[ -z ${BASIS_FAILED[$e]:-} && -z ${COMPARE_FAILED[$e]:-} ]] || tier=1
     printf '%s %s %s\n' "$tier" "${OLDEST[$e]}" "$e"
   done | sort -k1,1n -k2,2n -k3,3) || return 1
+  if (( ${#OLDEST[@]} )); then basis_advance "${!OLDEST[@]}" || return 1; fi
   # Compare all distinct envs first; either full compare or tree failures lower priority.
   while read -r tier at e; do
     [[ -n $e ]] || continue
@@ -888,10 +1052,18 @@ mirror() {
     time_left 0 || { log "the run's deadline: not pushed, left pending"; MORE=0; DEFERRED=1; return 0; }
     fetch_main || { try=$(( try + 1 )); (( try < TRIES )) || { log "main could not be fetched: left pending"; return 1; }; sleep $(( 5 * try )); continue; }
     # a push of this round whose answer was lost, on main after all
-    if [[ -n ${PUSHED:-} ]] && basis_compare "$PUSHED"; then
-      HELD=(); basis_on_live || die "cannot check the recovered push's basis"
-      drop_done   # (exclude rows held on the freshly fetched LIVE before reporting the recovered push)
-      log "the push of ${PUSHED:0:12} is on main (its answer was lost)"; landed "$PUSHED"; return 0
+    if [[ -n ${PUSHED:-} ]]; then
+      rc=0; recover_pushed || rc=$?
+      if (( rc == 0 )); then
+        HELD=(); basis_on_live || die "cannot check the recovered push's basis"
+        drop_done
+        log "the push of ${PUSHED:0:12} is on main (its answer was lost)"; landed "$PUSHED"; return 0
+      elif (( rc == 1 )); then
+        PUSHED=""   # positively absent: preserve the bounded push retry
+      else
+        log "lost push history or blobs unconfirmed on ${LIVE:0:12}: left pending"
+        DEFERRED=1; return 0
+      fi
     fi
     # the switches on main as just fetched, before the plan, the conflicts' lookups and the reports (a lost push of
     # this round, above, is still found and reported first)
@@ -899,7 +1071,14 @@ mirror() {
     # (the plan (main's ~156k-entry index read, the commit built) made once per commit of main: the waits below (the
     # merger's turn, the push gap) fetch again and reuse it while main has not moved; drop_done has taken out what was
     # reported or noted, so C and ADD still hold for LIVE)
-    if [[ $planned != "$LIVE" ]]; then plan_on_live || die "cannot build the mirror commit"; planned=$LIVE; fi
+    if [[ $planned != "$LIVE" ]]; then
+      # Obtain cadence evidence before failed envs consume the remaining API budget.
+      if ! mirror_history || ! merger_history_ok; then
+        log "bounded first-parent history unavailable on ${LIVE:0:12}: left pending"
+        DEFERRED=1; return 0
+      fi
+      plan_on_live || die "cannot build the mirror commit"; planned=$LIVE
+    fi
     # (a mirror_conflict: the site credited an accept for a path main has with other bytes. Left pending, the others
     # go on: one conflict never stops the fast path; not looked at again in this job (mirror.skip). Loud: a warning
     # annotation in the job's summary, with where main's bytes came from)
@@ -925,9 +1104,6 @@ mirror() {
     (( ! KILL_STOP )) || return 4
     (( ! REPORT_FAILED )) || { log "a report failed: nothing more pushed in this call"; return 0; }
     [[ -n $C ]] || { log "nothing to commit"; return 0; }
-    # Advisory cadence only: merger_group reads LIVE metadata, gap_wait_for's log
-    # stops at the depth-1 boundary. Own-push timestamps survive passes; older landings/groups
-    # may be invisible. Never fetch parent history for these helpers.
     # The merger's turn, then the push gap, as a [site] landing.
     if ! yield_capped; then
       w=$(GIT_NO_LAZY_FETCH=1 merger_yield_for "$LIVE")
@@ -994,7 +1170,7 @@ for (( r = 1; r <= ROUNDS; r++ )); do
   rc=0; round || rc=$?
   if (( rc == 4 || KILL_STOP )); then log "stopped by the site's kill switch ($(killed)): exit 0, nothing more pushed"; exit 0; fi
   (( rc == 0 )) || exit "$rc"
-  if (( REPORT_FAILED )); then log "a 'mirrored' report failed: no more rounds now (exit 5; the next pass reports them)"; exit 5; fi
+  if (( REPORT_FAILED )); then log "a queue report failed or is unsupported: no more rounds now (exit 5; cursor reset for retry)"; exit 5; fi
   (( MORE )) || break
 done
 exit 0

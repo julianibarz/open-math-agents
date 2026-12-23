@@ -14,8 +14,11 @@ once; this server answers one request at a time), renew503 ("<from> <to>", epoch
 logged to renew503.log; renew503n: the next <n> renewals answer 503 desk_unavailable; renew_status "<code>": every
 renewal answers that code), report_releases (a report drops the receipts it recorded from the claim's held), report503 (the next <n> reports, the
 file's number, empty: 1, answer 503 and record nothing), nonolocal (a claim's noLocal is not echoed: an older site), nonewpaths (newPaths likewise), claim_local.json (the files of the next claim with needsLocalOnly, served once; nolocalonly: an older site, ignored), owed.json (the sweep's files), earliest.json; every request is logged
-to requests.log, reports to reports.log, credit states to credits.log, ledger calls to verdicts.log (JSON lines)."""
-import json, os, sys, time, urllib.parse
+to requests.log, reports to reports.log, credit states to credits.log, ledger calls to verdicts.log (JSON lines).
+GitHub mirror API GET fixtures: github_compare.json / github_commits.json, github_status (default 200),
+github_headers.json (optional response headers). Requests are also logged to github_requests.log; only the bounded
+compare page (per_page=1&page=2) and commits page (sha=<LIVE>&per_page=100) are accepted."""
+import json, os, re, sys, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 D = os.environ["MOCK_SITE"]
@@ -41,9 +44,10 @@ def fresh(st, c, observed):   # as lib/submitstore.ts mainFresh: the record's ob
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
-    def send(self, code, body):
+    def send(self, code, body, headers=None):
         b = json.dumps(body).encode()
         self.send_response(code); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b)))
+        for key, value in (headers or {}).items(): self.send_header(key, str(value))
         self.end_headers(); self.wfile.write(b)
     def redirected(self):
         """redirect (a URL): every request but /leak is answered 302 to it, logged to redirects.log; /leak logs the names
@@ -67,6 +71,22 @@ class H(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path); q = dict(urllib.parse.parse_qsl(u.query))
         log("requests.log", {"method": "GET", "path": u.path, "q": q})
         if self.redirected(): return
+        if u.path.startswith("/repos/"):
+            log("github_requests.log", {"path": u.path, "query": q})
+            params = urllib.parse.parse_qs(u.query, keep_blank_values=True)
+            repo = r"/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+            if re.fullmatch(repo + r"/compare/[0-9a-f]{40}\.\.\.[0-9a-f]{40}", u.path):
+                valid = params == {"per_page": ["1"], "page": ["2"]}
+                fixture, default = "github_compare.json", "{}"
+            elif re.fullmatch(repo + r"/commits", u.path):
+                valid = (set(params) == {"sha", "per_page"} and params["per_page"] == ["100"] and
+                         len(params["sha"]) == 1 and re.fullmatch(r"[0-9a-f]{40}", params["sha"][0]) is not None)
+                fixture, default = "github_commits.json", "[]"
+            else:
+                return self.send(404, {"error": "mock: unknown GitHub path"})
+            if not valid: return self.send(400, {"error": "mock: unbounded or invalid GitHub page"})
+            return self.send(int(read("github_status", "200").strip()), json.loads(read(fixture, default)),
+                             json.loads(read("github_headers.json", "{}")))
         if u.path == "/api/queue":   # counts.json (optional): the public counts, e.g. {"queued": 12000}
             body = {"live": read("live", "false").strip() == "true"}
             if os.path.exists(os.path.join(D, "counts.json")): body["counts"] = json.loads(read("counts.json", "{}"))
