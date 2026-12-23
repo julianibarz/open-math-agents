@@ -37,7 +37,7 @@ block += '''      - name: Main from the mirror
         run: bash "$RUNNER_TEMP/oma-bootstrap/ws_mirror_fetch.sh" mirror
       - uses: actions/cache/restore@v4
         id: mirror_cache
-        if: ${{ env.OMA_MIRROR_URL != '' && steps.mirror.outputs.ok != '1' }}
+        if: ${{ env.OMA_MIRROR_URL != '' && (steps.mirror.outcome != 'success' || steps.mirror.outputs.ok != '1') }}
         continue-on-error: true
         timeout-minutes: 10
         with:
@@ -46,7 +46,7 @@ block += '''      - name: Main from the mirror
           restore-keys: oma-ws-v1-
       - name: Main from the fallback cache
         id: mirror_cache_use
-        if: ${{ env.OMA_MIRROR_URL != '' && steps.mirror.outputs.ok != '1' && steps.mirror_cache.outputs.cache-matched-key != '' }}
+        if: ${{ env.OMA_MIRROR_URL != '' && (steps.mirror.outcome != 'success' || steps.mirror.outputs.ok != '1') && steps.mirror_cache.outputs.cache-matched-key != '' }}
         continue-on-error: true
         timeout-minutes: 25
         env:

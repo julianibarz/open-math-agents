@@ -22,6 +22,8 @@ if [[ -e $config ]]; then
   source "$config"
 fi
 : "${OMA_MIRROR_STATE:=/var/lib/oma-mirror}" "${OMA_MIRROR_STORE:=r2}"
+: "${OMA_MIRROR_KEEP_PREVIOUS_SECONDS:=21600}"
+[[ $OMA_MIRROR_KEEP_PREVIOUS_SECONDS =~ ^(0|[1-9][0-9]{0,8})$ ]] || exit 1
 : "${OMA_MIRROR_WARN_AFTER:=3}" "${OMA_MIRROR_MAX_MB:=512}" "${OMA_MIRROR_MULTIPART_MB:=512}"
 case "$OMA_MIRROR_STORE" in r2|path) ;; *) exit 1;; esac
 for n in "$OMA_MIRROR_WARN_AFTER" "$OMA_MIRROR_MAX_MB" "$OMA_MIRROR_MULTIPART_MB"; do
@@ -297,8 +299,43 @@ put() {
     [[ $status =~ ^2[0-9][0-9]$ ]] || return 1
   fi
 }
+# Observed or possibly published links are active until a confirmed publication
+# excludes them. Version old records conservatively: publication time is not expiry.
+record_incrementals() {
+  python3 -I - "$1" "$OMA_MIRROR_STATE/published-incrementals" "${2:-referenced}" <<'PYRECORD'
+import pathlib, sys, time
+fields, directory = map(pathlib.Path, sys.argv[1:3])
+directory.mkdir(exist_ok=True)
+now = int(time.time())
+def write(record, state, line):
+    temporary = record.with_suffix('.tmp')
+    temporary.write_text(f'v2 {state} {line}\n')
+    temporary.replace(record)
+referenced = set()
+for line in fields.read_text().splitlines():
+    start, tip, sha, size, key = line.split()
+    if start == '-':
+        continue
+    record = directory / (key.removeprefix('inc/') + '.record')
+    referenced.add(record)
+    write(record, 'active', line)
+if sys.argv[3] == 'confirmed':
+    for record in directory.glob('*.record'):
+        if record in referenced:
+            continue
+        fields = record.read_text().split()
+        if len(fields) == 6:  # Legacy first-publication timestamp: start a full grace.
+            line = ' '.join(fields[1:])
+        elif len(fields) == 7 and fields[:2] == ['v2', 'active']:
+            line = ' '.join(fields[2:])
+        else:
+            continue  # Already superseded (or unknown format); never advance expiry.
+        write(record, now, line)
+PYRECORD
+}
 remove_incremental() (
   local key=$1 budget status
+  [[ $key =~ ^inc/[0-9a-f]{12}-[0-9a-f]{12}\.bundle$ ]] || return 1
   # Keep the live read and deletion under the shared lock for path publishers.
   # R2 publishers cannot reintroduce an older link once base tips only advance.
   if [[ $OMA_MIRROR_STORE == path ]]; then
@@ -307,7 +344,8 @@ remove_incremental() (
   fi
   get manifest.json "$work/live.json" 16777216 || return 1
   python3 -I "$here/mirror_manifest.py" "$work/live.json" > "$work/live-chain" || return 1
-  if grep -Fq " $key" "$work/live-chain"; then return 0; fi
+  record_incrementals "$work/live-chain" || return 1
+  if grep -Fq " $key" "$work/live-chain"; then return 2; fi
   if [[ $OMA_MIRROR_STORE == path ]]; then rm -f "$OMA_MIRROR_PATH/$key"
   else
     budget=$(remaining); (( budget > 5 )) || return 1
@@ -355,6 +393,7 @@ load_manifest() {
       [[ $expected =~ ^\"[a-zA-Z0-9-]+\"$ ]] || { echo 'missing/invalid manifest ETag' >&2; exit 1; }
     fi
     python3 -I "$here/mirror_manifest.py" "$work/old.json" > "$work/chain"
+    record_incrementals "$work/chain"
     loaded=1
   elif (( rc != 44 )); then exit 1
   elif [[ $mode != --base ]]; then echo 'publish a base with --base before starting the incremental timer' >&2; exit 1
@@ -563,6 +602,7 @@ print(json.dumps(m))
 PY
   python3 -I "$here/mirror_manifest.py" "$work/manifest.json" > "$work/new-chain"
   printf '%s\n' "$new_tip" > "$work/last-tip"; mv -f "$work/last-tip" "$OMA_MIRROR_STATE/last-tip"
+  record_incrementals "$work/new-chain"
   publishing=1
   publish_rc=0
   put "$work/manifest.json" manifest.json "$(sha256sum "$work/manifest.json" | cut -d ' ' -f1)" || publish_rc=$?
@@ -572,24 +612,29 @@ PY
   echo "oma-mirror: manifest changed; retrying base publication ($publish_attempt/3)" >&2
 done
 printf '0\n' > "$work/failures"; mv -f "$work/failures" "$OMA_MIRROR_STATE/failures"
-# Prune superseded objects only after confirmed publication; recheck the live manifest per deletion.
-if (( loaded )); then
-  while read -r from to old_sha old_size old_url; do
-    [[ $from != - ]] || continue
-    # A later base can reuse links ahead of this base as its bridge. Retire only
-    # links covered by this base, which monotonic base publication cannot revive.
-    if [[ $mode == --base ]]; then
-      GIT_NO_LAZY_FETCH=1 git -C "$repo" merge-base --is-ancestor "$to" "$base_tip" || continue
-    else
-      # A base builder can still reuse a bridge ending at the current tip.
-      [[ $to != "$new_tip" ]] || continue
-      GIT_NO_LAZY_FETCH=1 git -C "$repo" merge-base --is-ancestor "$to" "$new_tip" || continue
-    fi
-    # A bridge can share an existing bundle path; never delete a live object.
-    if grep -Fq " $old_url" "$work/new-chain"; then continue; fi
-    remove_incremental "$old_url" || echo "oma-mirror: deferred pruning $old_url" >&2
-  done < "$work/chain"
-fi
+# Revisit durable records on every confirmed publication, including unchanged ticks.
+# Start grace only after confirmed supersession, including adoption of another host's base.
+record_incrementals "$work/new-chain" confirmed
+prune_now=$(date +%s)
+for record in "$OMA_MIRROR_STATE"/published-incrementals/*.record; do
+  [[ -f $record ]] || continue
+  read -r version superseded_at from to old_sha old_size old_url < "$record"
+  [[ $version == v2 && $superseded_at =~ ^[0-9]{1,12}$ && $from =~ ^[0-9a-f]{40}$ && $to =~ ^[0-9a-f]{40}$ ]] || continue
+  [[ $old_url == "inc/${from:0:12}-${to:0:12}.bundle" ]] || continue
+  (( prune_now - superseded_at > OMA_MIRROR_KEEP_PREVIOUS_SECONDS )) || continue
+  # A later base can reuse a bridge at/ahead of this tip. Keep the existing ancestry guards.
+  if [[ $mode == --base ]]; then
+    GIT_NO_LAZY_FETCH=1 git -C "$repo" merge-base --is-ancestor "$to" "$base_tip" || continue
+  else
+    [[ $to != "$new_tip" ]] || continue
+    GIT_NO_LAZY_FETCH=1 git -C "$repo" merge-base --is-ancestor "$to" "$new_tip" || continue
+  fi
+  if grep -Fq " $old_url" "$work/new-chain"; then continue; fi
+  prune_rc=0
+  remove_incremental "$old_url" || prune_rc=$?
+  if (( prune_rc == 0 )); then rm -f "$record"
+  elif (( prune_rc != 2 )); then echo "oma-mirror: deferred pruning $old_url" >&2; fi
+done
 python3 -I - "$work/manifest.json" "$OMA_MIRROR_MAX_MB" <<'PY'
 import json, sys
 chain = json.load(open(sys.argv[1]))['chain']

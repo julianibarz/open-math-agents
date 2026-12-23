@@ -73,48 +73,78 @@ PY
     auth_args=(--config "$scratch/curlconfig" --aws-sigv4 'aws:amz:auto:s3')
   fi
   download() {
-    local url=$1 dest=$2 limit=$3 pause n
+    local url=$1 dest=$2 limit=$3 pause n status rc
     for n in 1 2 3; do
       : > "$dest"
-      if curl -q "${auth_args[@]}" --fail --silent --show-error --proto '=https' \
+      rc=0
+      status=$(curl -q "${auth_args[@]}" --fail --silent --show-error --proto '=https' \
           --connect-timeout 20 --max-time 300 --max-filesize "$limit" \
-          --output "$dest" "$url"; then
-        bytes=$(( bytes + $(wc -c < "$dest") )); return 0
-      fi
+          --output "$dest" --write-out '%{http_code}' "$url") || rc=$?
       [[ ! -f $dest ]] || bytes=$(( bytes + $(wc -c < "$dest") ))
+      if (( rc == 0 )) && [[ $status == 200 ]]; then return 0; fi
+      [[ $status != 404 ]] || return 44
       (( n == 3 )) && return 1
       pause=$(( 5 * n + RANDOM % (5 * n + 1) )); sleep "$pause"
     done
   }
-  download "$base/manifest.json" "$scratch/manifest.json" 16777216
-  # Validate the entire chain before downloading objects or contacting GitHub.
-  python3 -I "$(dirname "$0")/mirror_manifest.py" "$scratch/manifest.json" --fresh > "$scratch/fields"
-  : "${OMA_MIRROR_MAX_LINKS:=4}"
-  [[ $OMA_MIRROR_MAX_LINKS =~ ^[0-9]{1,6}$ ]] || exit 1
-  if (( $(wc -l < "$scratch/fields") - 1 > 10#$OMA_MIRROR_MAX_LINKS )); then
-    echo 'oma-mirror: long chain; using base plus GitHub delta'
-    head -1 "$scratch/fields" > "$scratch/base-fields"
-    mv "$scratch/base-fields" "$scratch/fields"
-  fi
-  seed="$scratch/seed"
-  while read -r from tip sha size path; do
-    bundle="$scratch/$sha.bundle"
-    download "$base/$path" "$bundle" "$size"
-    [[ $(wc -c < "$bundle") -eq $size ]] || { echo 'bundle size mismatch'; exit 1; }
-    [[ $(sha256sum "$bundle" | cut -d ' ' -f1) == "$sha" ]] || { echo 'bundle sha256 mismatch'; exit 1; }
-    if [[ $from == - ]]; then
-      g_bulk clone -q --single-branch --branch main --no-tags --no-checkout "$bundle" "$seed"
-    else
-      [[ $(g -C "$seed" rev-parse refs/heads/main) == "$from" ]] || { echo 'broken incremental chain'; exit 1; }
-      g -C "$seed" bundle verify "$bundle"
-      g -C "$seed" -c fetch.fsckObjects=true fetch -q --no-tags "$bundle" refs/heads/main:refs/remotes/bundle/main
-      [[ $(g -C "$seed" rev-parse refs/remotes/bundle/main) == "$tip" ]] || { echo 'bundle tip mismatch'; exit 1; }
-      g -C "$seed" update-ref refs/heads/main "$tip"
-      g -C "$seed" merge-base --is-ancestor "$from" "$tip" || exit 1
+  for attempt in 0 1; do
+    retry_chain=0
+    download "$base/manifest.json" "$scratch/manifest.json" 16777216
+    # Validate the entire chain before downloading objects or contacting GitHub.
+    python3 -I "$(dirname "$0")/mirror_manifest.py" "$scratch/manifest.json" --fresh > "$scratch/fields"
+    if (( attempt == 1 )); then
+      # A refreshed manifest may change the chain/base, but cannot change bytes at a write-once key.
+      python3 -I - "$scratch/previous.json" "$scratch/manifest.json" <<'PY'
+import json, sys
+def entries(path):
+    m = json.load(open(path))
+    return {b['url']: b for b in [m['base'], *m['chain']]}
+old, new = map(entries, sys.argv[1:])
+assert all(old[key] == new[key] for key in old.keys() & new.keys()), 'write-once bundle metadata changed'
+PY
     fi
-    [[ $(g -C "$seed" rev-parse refs/heads/main) == "$tip" ]] || { echo 'bundle tip mismatch'; exit 1; }
-    rm "$bundle"
-  done < "$scratch/fields"
+    : "${OMA_MIRROR_MAX_LINKS:=4}"
+    [[ $OMA_MIRROR_MAX_LINKS =~ ^[0-9]{1,6}$ ]] || exit 1
+    if (( $(wc -l < "$scratch/fields") - 1 > 10#$OMA_MIRROR_MAX_LINKS )); then
+      echo 'oma-mirror: long chain; using base plus GitHub delta'
+      head -1 "$scratch/fields" > "$scratch/base-fields"
+      mv "$scratch/base-fields" "$scratch/fields"
+    fi
+    seed="$scratch/seed"
+    while read -r from tip sha size path; do
+      bundle="$scratch/$sha.bundle"
+      if [[ ! -f $bundle ]]; then
+        download_rc=0
+        download "$base/$path" "$bundle" "$size" || download_rc=$?
+        if (( download_rc != 0 )); then
+          rm -f "$bundle"
+          if (( download_rc == 44 && attempt == 0 )) && [[ $from != - ]]; then
+            retry_chain=1; break
+          fi
+          exit 1
+        fi
+      fi
+      [[ $(wc -c < "$bundle") -eq $size ]] || { echo 'bundle size mismatch'; exit 1; }
+      [[ $(sha256sum "$bundle" | cut -d ' ' -f1) == "$sha" ]] || { echo 'bundle sha256 mismatch'; exit 1; }
+      if [[ $from == - ]]; then
+        g_bulk clone -q --single-branch --branch main --no-tags --no-checkout "$bundle" "$seed"
+      else
+        [[ $(g -C "$seed" rev-parse refs/heads/main) == "$from" ]] || { echo 'broken incremental chain'; exit 1; }
+        g -C "$seed" bundle verify "$bundle"
+        g -C "$seed" -c fetch.fsckObjects=true fetch -q --no-tags "$bundle" refs/heads/main:refs/remotes/bundle/main
+        [[ $(g -C "$seed" rev-parse refs/remotes/bundle/main) == "$tip" ]] || { echo 'bundle tip mismatch'; exit 1; }
+        g -C "$seed" update-ref refs/heads/main "$tip"
+        g -C "$seed" merge-base --is-ancestor "$from" "$tip" || exit 1
+      fi
+      [[ $(g -C "$seed" rev-parse refs/heads/main) == "$tip" ]] || { echo 'bundle tip mismatch'; exit 1; }
+    done < "$scratch/fields"
+    (( retry_chain == 1 )) || break
+    echo 'oma-mirror: chain link returned 404; re-reading manifest once'
+    cp "$scratch/manifest.json" "$scratch/previous.json"
+    rm -rf "$seed"
+    # Keep verified bundles (especially the large base) for reuse by the new chain.
+  done
+  rm -f "$scratch"/*.bundle
   tip=$(tail -1 "$scratch/fields" | cut -d ' ' -f2)
   g_bulk -C "$seed" fsck --full --no-dangling
   git -C "$seed" remote set-url origin "$URL"
