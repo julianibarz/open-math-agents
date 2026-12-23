@@ -576,7 +576,7 @@ def landed(repo, plan, tips, deep=False):
             while True:
                 if not writer_mirror.enabled():
                     fetch_refs(repo, [ref], depth=depth, timeout=timeout)
-                elif not local_commits(repo, {observed, expected}) == {observed, expected}:
+                elif observed not in local_commits(repo, {observed}):
                     raise writer_mirror.Hold('recovery history is not local; waiting for mirror')
                 chain = git(repo, 'log', '--first-parent', f'--max-count={depth}', '--format=%H', observed,
                             timeout=timeout).splitlines()
@@ -3290,14 +3290,14 @@ class SolePublisher:
                 self.log('recovery live refs unavailable; attempt retained')
                 raise
             if tips[JOURNAL] and tips[JOURNAL] != plan['journal_before']:
-                needed = {oid for ref, expected in ((MAIN, plan['main_after']), (JOURNAL, plan['journal_after']))
-                          if tips[ref] != expected for oid in (tips[ref], expected)}
+                needed = {tips[ref] for ref, expected in ((MAIN, plan['main_after']), (JOURNAL, plan['journal_after']))
+                          if tips[ref] != expected}
                 missing = needed - local_commits(repo, needed) if needed else set()
                 if missing:
-                    # One bounded repair before reconciliation, including the
-                    # observed OIDs if main advances during the fetch. Failure
-                    # uses recover()'s persisted backoff; never a REST fallback.
-                    fetch_refs(repo, [MAIN, *sorted(missing)], timeout=35)
+                    # Expected commits may never have been pushed. Repair only
+                    # from remote refs; failure uses recover()'s persisted backoff.
+                    refs = [MAIN] + ([JOURNAL] if tips[JOURNAL] != plan['journal_after'] else [])
+                    fetch_refs(repo, refs, timeout=35)
             # Reset only after the repair too, so repeated fetch 429s double.
             self.remote_succeeded()
         else:

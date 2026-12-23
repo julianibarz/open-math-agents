@@ -21,10 +21,6 @@ MAX_TRIAL_SLOTS=56
 # Every GitHub call has a time limit: one call that never answers must not stall all verdicts.
 GH_BIN="$(type -P gh)"; export GH_BIN
 ROOT="$PWD"; mkdir -p "$ROOT/done" "$ROOT/remerge"
-if [[ ${OMA_PUBLISHER_MIRROR:-} != 1 && -e "$ROOT/writer-block-main" ]]; then
-  rm -f "$ROOT/writer-block-main" || exit 1
-  echo 'merger: publisher mirror off; cleared stale writer-block-main'
-fi
 WRITER_PID=""; WRITER_CREDIT_PID=""; WRITER_STOP_DEADLINE=""; LAST_WRITER_CREDIT=0
 # API calls use the GitHub App's installation token when the App is set up (secrets OMA_APP_ID and
 # OMA_APP_PRIVATE_KEY: its own budget, 15,000 calls an hour, apart from GITHUB_TOKEN's, which check-proof and the
@@ -1674,6 +1670,11 @@ if [[ -z ${MERGER_RESUME:-} ]]; then
     date +%s > /tmp/oma-last-group-push || exit 1
   fi
 fi
+# Ownership must be known before dropping a barrier left by a previous runner.
+if [[ ${OMA_DEDICATED_WRITER_STORE:-} != 1 && -e "$ROOT/writer-block-main" ]] && ! publisher_requested; then
+  rm -f "$ROOT/writer-block-main" || exit 1
+  echo 'merger: publisher control off and no durable store; cleared stale writer-block-main'
+fi
 if [[ -n ${OMA_WRITER_PG_URL:-} && ${OMA_DEDICATED_WRITER_STORE:-} == 1 ]]; then
   command -v psql >/dev/null || { echo 'merger: durable writer requires psql' >&2; exit 1; }
   export OMA_WRITER_SPACING=1
@@ -1682,15 +1683,13 @@ if [[ -n ${OMA_WRITER_PG_URL:-} && ${OMA_DEDICATED_WRITER_STORE:-} == 1 ]]; then
   if [[ -z ${MERGER_RESUME:-} ]]; then
     date +%s > /tmp/oma-last-group-push || exit 1
   fi
-  if [[ ${OMA_PUBLISHER_MIRROR:-} == 1 ]]; then
-    # Match writer_publish.HANDOFF_SECONDS, even if the publisher never starts.
-    # Keep an existing deadline: a restart must not renew an unfinished handoff.
-    if [[ ! -e "$ROOT/publisher-handoff-until" ]]; then
-      printf '%s\n' "$(( $(date +%s) + 330 ))" > "$ROOT/publisher-handoff-until.tmp" &&
-        mv -f "$ROOT/publisher-handoff-until.tmp" "$ROOT/publisher-handoff-until" || exit 1
-    fi
-    touch "$ROOT/writer-block-main" || exit 1
+  # Match writer_publish.HANDOFF_SECONDS, even if the publisher never starts.
+  # Keep an existing deadline: a restart must not renew an unfinished handoff.
+  if [[ ! -e "$ROOT/publisher-handoff-until" ]]; then
+    printf '%s\n' "$(( $(date +%s) + 330 ))" > "$ROOT/publisher-handoff-until.tmp" &&
+      mv -f "$ROOT/publisher-handoff-until.tmp" "$ROOT/publisher-handoff-until" || exit 1
   fi
+  touch "$ROOT/writer-block-main" || exit 1
   rm -f "$ROOT/writer-publisher-ready" "$ROOT/writer-stop" "$ROOT/writer-next-push"
 fi
 if [[ ${OMA_DEDICATED_WRITER_STORE:-} == 1 ]]; then

@@ -1441,11 +1441,42 @@ python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
     def test_expired_unlanded_attempt_drains_after_ordinary_main_advance(self):
         self.expired_unlanded_drain(HEAD)
 
-    def expired_unlanded_drain(self, main):
+    def test_unpushed_attempt_fetches_only_refs_after_ordinary_main_and_journal_advance(self):
+        origin, lost = self.root / 'origin.git', self.root / 'lost-runner'
+        self.local_git(self.root, 'init', '--bare', '-q', origin)
+        for repo in (lost, self.repo):
+            self.local_git(self.root, 'init', '-q', repo)
+            self.local_git(repo, 'remote', 'add', 'origin', origin)
+        tree = self.local_git(lost, 'mktree', data=b'')
+
+        def commit(label, parent=None):
+            return self.local_git(lost, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+                                  'commit-tree', tree, *(['-p', parent] if parent else []), '-m', label)
+
+        m0, j0, o0 = (commit(label) for label in ('M0', 'J0', 'O0'))
+        m2, j2 = commit('M2 ordinary', m0), commit('J2 ordinary', j0)
+        self.local_git(lost, 'push', '--quiet', '--atomic', 'origin',
+                       f'{m2}:{writer.MAIN}', f'{j2}:{writer.JOURNAL}', f'{o0}:{writer.OWNER}')
+        # These expected commits existed only on the lost runner, never on origin.
+        m1, j1 = commit('M1 unpushed', m0), commit('J1 unpushed', j0)
+        plan = dict(self.plan(), main_before=m0, main_after=m1, journal_before=j0, journal_after=j1,
+                    owner_before=o0)
+        for oid in (m1, j1):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.local_git(origin, 'cat-file', '-e', oid)
+        self.assertEqual(writer.local_commits(self.repo, {m1, j1, m2, j2}), set())
+        self.expired_unlanded_drain(m2, plan=plan, journal=j2)
+        self.assertEqual(writer.local_commits(self.repo, {m1, j1, m2, j2}), {m2, j2})
+        self.assertEqual(self.local_git(self.repo, 'rev-parse', '--is-shallow-repository'), 'false')
+        # Also reach the journal check: main equality must not hold on a missing J1.
+        tips = {writer.MAIN: m2, writer.JOURNAL: j2, writer.OWNER: o0}
+        self.assertFalse(writer.landed(self.repo, dict(plan, main_after=m2), tips, deep=True))
+
+    def expired_unlanded_drain(self, main, *, plan=None, journal=None):
         publisher = self.publisher()
         publisher.main_lock = self.root / 'main.lock'
         publisher.auth_ready = True
-        plan = self.plan()
+        plan = plan or self.plan()
         rows = [self.row(), dict(self.row(), id=4, pr=8)]
         lanes = [dict(id=2, lane='batch'), dict(id=3, lane='site'),
                  dict(id=5, lane='batch'), dict(id=6, lane='site')]
@@ -1454,7 +1485,7 @@ python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
         deadline = self.root / writer.HANDOFF_DEADLINE
         deadline.write_text(f'{NOW - 1}\n')
         (self.root / 'writer-block-main').touch()
-        tips = {writer.MAIN: main, writer.JOURNAL: plan['journal_before'],
+        tips = {writer.MAIN: main, writer.JOURNAL: journal or plan['journal_before'],
                 writer.OWNER: plan['owner_before']}
         observed = dict(tips, **{writer.OWNER: 'f' * 40})
 
@@ -1483,6 +1514,7 @@ python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
                 patch.object(writer, 'current_plan', side_effect=lambda: staged[0]), \
                 patch.object(publisher.mirror, 'refresh', side_effect=mirror.Hold('mirror down')), \
                 patch.object(publisher.mirror, 'sync', return_value=tips) as live, \
+                patch.object(writer, 'fetch_refs', wraps=writer.fetch_refs) as fetched, \
                 patch.object(writer, 'fence', return_value=observed[writer.OWNER]) as fence, \
                 patch.object(writer, 'remote_tips', return_value=observed) as reread, \
                 patch.object(writer, 'store_members', side_effect=AssertionError('confirmed unlanded push')), \
@@ -1500,6 +1532,10 @@ python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
             fence.assert_called_once_with(self.repo, tips)
             reread.assert_called_once_with(self.repo)
             self.assertEqual(restored.call_count, len(rows))
+            if journal:
+                fetched.assert_called_once_with(self.repo, [writer.MAIN, writer.JOURNAL], timeout=35)
+            else:
+                fetched.assert_not_called()
         self.assertEqual(len(releases), 1)
         self.assertIsNone(staged[0])
         self.assertIsNone(publisher.inflight)
