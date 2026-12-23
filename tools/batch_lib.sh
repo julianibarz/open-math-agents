@@ -50,7 +50,7 @@
 # One line logs how many batches may hold the claim's files, the heads fetched, those left unread and the time; a
 # ::warning when the deadline left some unread.
 build_open_paths() {
-  local queue=$1 out=$2 nums=() refs=() n a c mb sha ref chunk=() deadline left rc kept files diff_deadline i t step order
+  local queue=$1 out=$2 nums=() refs=() n a c mb sha ref chunk=() deadline=${deadline:-0} left rc kept files diff_deadline i t step order
   local -A unread=() moved=()
   local t0_map=$(date +%s)
   [[ -r $queue ]] || { echo "open batches map: the list $queue cannot be read" >&2; return 1; }
@@ -95,6 +95,7 @@ build_open_paths() {
   # away, open_blocker_first.)
   : > "$out.heads" || return 1
   rm -f "$out.tagged" "$out.recheck" "$out.recheck.ls" "$out.heads.all.tagged"   # (this map's: none yet)
+  rm -f "$out.recheck.rest."*
   local listed=0 shared=0 t_ls=0
   OPEN_HEADS_REFUSED=0
   if _open_heads_take "$queue" "$out.heads.all" "$hlater" "$hdl" "$cool"; then
@@ -562,13 +563,31 @@ _bop_main_rest_on() {
   command -v python3 > /dev/null 2>&1 && command -v curl > /dev/null 2>&1 || return 1
   _bop_main_control > /dev/null
 }
+_bop_rest_bound() {  # earliest positive epoch, including the claim's live lease functions
+  local bound=0 b f values=("${1:-0}" "${hdl:-0}" "${SITE_DEADLINE:-0}" "${BATCH_PR_DEADLINE:-0}"
+    "${hold_until:-0}" "${lease_until:-0}" "${land_until:-0}" "${r_until:-0}" "${deadline:-0}")
+  for f in hold_until lease_until; do
+    if declare -F "$f" > /dev/null; then
+      b=$("$f") || return 1
+      [[ $b =~ ^[0-9]{1,12}$ ]] || return 1
+      values+=("$b")
+    fi
+  done
+  for b in "${values[@]}"; do
+    if [[ $b =~ ^[0-9]{1,12}$ ]] && (( 10#$b > 0 && (bound == 0 || 10#$b < bound) )); then bound=$(( 10#$b )); fi
+  done
+  printf '%s\n' "$bound"
+}
 _bop_main_rest() {  # stdout: verified main SHA; all state/objects isolated from Git fetches
-  local secs gd job head newest
+  local secs gd job head newest bound
+  bound=$(_bop_rest_bound "$1") || return 1
   secs=$(_sob_n "${BATCH_MAP_REST_MAIN_SECONDS:-}" 120 5 600)
-  secs=$(_heads_left "$secs" "$1") || return 1
+  secs=$(_heads_left "$secs" "$bound") || return 1
+  (( secs > 5 )) || return 1
+  shift   # optional blocker: batch number, newest local/map main, complete paths destination
   gd=$(git -C "$WS" rev-parse --absolute-git-dir) || return 1
   job=$(_bop_main_job_dir) || return 1
-  head=$(GITHUB_TOKEN=$(_bop_main_rest_token) timeout -k 5 "$secs" python3 -I "${BASH_SOURCE[0]%/*}/batch_map_rest_main.py" "$gd" "$secs" "$job") || return 1
+  head=$(BATCH_MAP_REST_MAIN_UNTIL=$bound GITHUB_TOKEN=$(_bop_main_rest_token) timeout -k 5 "$secs" python3 -I "${BASH_SOURCE[0]%/*}/batch_map_rest_main.py" "$gd" "$secs" "$job" "$@") || return 1
   newest=$(_bop_main_control) || return 1
   [[ $head == "$newest" ]] || return 1   # REST cannot move the observed main backwards
   printf '%s\n' "$head"
@@ -1568,30 +1587,73 @@ _open_blocker_has() {  # $1 the map, $2 the batch, $3 the path: 0 it has the fil
   case $cur in
     "$sha") return 0 ;;   # (unchanged since it was shared: the map is right)
     gone) return 1 ;;
-    unknown) return 2 ;;
+    rest) _open_blocker_rest_has "$map" "$n" "$p"; return $? ;;
+    restfail) return 2 ;;
+    unknown) _open_blocker_rest "$map" "$n" "$p"; return $? ;;
   esac
   # Only pinned maps require newest-main ancestry; unpinned maps keep the
   # legacy recheck below verbatim, including when WS is shallow.
   if [[ -f $map.main ]]; then
-    local map_ws=$WS map_main=${BATCH_MAIN_REF:-refs/batch/main} store mains=() current_main
+    local map_ws=$WS map_main store
     local -x GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1
-    if current_main=$(git -C "$WS" rev-parse -q --verify "$map_main" 2>/dev/null); then mains+=("$current_main"); fi
-    read -r map_main < "$map.main" || return 2
-    [[ $map_main =~ ^[0-9a-f]{40}$ ]] || return 2
-    mains+=("$map_main")
     if store=$(_bop_main_store); then map_ws=$store; fi
-    map_main=$(_bop_newest_main "$map_ws" "${mains[@]}") || return 2
-    GIT_NO_LAZY_FETCH=1 git -C "$map_ws" cat-file -e "$cur^{commit}" 2>/dev/null || return 2
+    map_main=$(_open_blocker_main "$map") || return 2
+    GIT_NO_LAZY_FETCH=1 git -C "$map_ws" cat-file -e "$cur^{commit}" 2>/dev/null || { _open_blocker_rest "$map" "$n" "$p"; return $?; }
     mb=$(GIT_NO_LAZY_FETCH=1 timeout 60 git -C "$map_ws" merge-base "$map_main" "$cur" 2>/dev/null) || return 2
     [[ $mb != "$cur" ]] || return 1
-    out=$(GIT_NO_LAZY_FETCH=1 timeout 60 git -C "$map_ws" diff --name-only --no-renames "$mb" "$cur" -- ":(literal)$p" 2>/dev/null) || return 2
+    out=$(GIT_NO_LAZY_FETCH=1 timeout 60 git -C "$map_ws" diff --name-only --no-renames "$mb" "$cur" -- ":(literal)$p" 2>/dev/null) || { _open_blocker_rest "$map" "$n" "$p"; return $?; }
     [[ -n $out ]]; return $?
   fi
   # pushed again since: its files now, from this checkout (fetched above, or held from before)
-  GIT_NO_LAZY_FETCH=1 git -C "$WS" cat-file -e "$cur^{commit}" 2>/dev/null || return 2
+  GIT_NO_LAZY_FETCH=1 git -C "$WS" cat-file -e "$cur^{commit}" 2>/dev/null || { _open_blocker_rest "$map" "$n" "$p"; return $?; }
   mb=$(GIT_NO_LAZY_FETCH=1 timeout 60 git -C "$WS" merge-base ${BATCH_MAIN_REF:-refs/batch/main} "$cur" 2>/dev/null) || return 2
-  out=$(GIT_NO_LAZY_FETCH=1 timeout 60 git -C "$WS" diff --name-only --no-renames "$mb" "$cur" -- ":(literal)$p" 2>/dev/null) || return 2
+  out=$(GIT_NO_LAZY_FETCH=1 timeout 60 git -C "$WS" diff --name-only --no-renames "$mb" "$cur" -- ":(literal)$p" 2>/dev/null) || { _open_blocker_rest "$map" "$n" "$p"; return $?; }
   [[ -n $out ]]
+}
+
+_open_blocker_main() {  # same newest-main rule for pinned Git and REST rechecks
+  local map=$1 store=$WS main r mains=()
+  local -x GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1
+  for r in "${BATCH_MAIN_REF:-refs/batch/main}" refs/remotes/origin/main; do
+    if main=$(git -C "$WS" rev-parse -q --verify "$r" 2>/dev/null); then mains+=("$main"); fi
+  done
+  if [[ -f $map.main ]]; then
+    read -r main < "$map.main" || return 1
+    mains+=("$main")
+  fi
+  if store=$(_bop_main_store); then
+    if main=$(git -C "$store" rev-parse -q --verify refs/oma/main-rest 2>/dev/null); then mains+=("$main"); fi
+  else store=$WS; fi
+  _bop_newest_main "$store" "${mains[@]}"
+}
+_open_blocker_rest_has() {
+  local entry=$1.recheck.rest.$2 tag version head main base extra newest store mb
+  local -x GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1
+  [[ -f $entry && -r $entry ]] || return 2
+  read -r tag version head main base extra < "$entry" || return 2
+  [[ $tag == oma-rest-recheck && $version == 1 && -z $extra && $head =~ ^[0-9a-f]{40}$ &&
+     $main =~ ^[0-9a-f]{40}$ && $base =~ ^[0-9a-f]{40}$ ]] || return 2
+  newest=$(_open_blocker_main "$1") || return 2
+  # A different main may change the merge-base even for an unchanged head.
+  # Conservatively hold; the next map may compute a fresh complete list.
+  [[ $newest == "$main" ]] || return 2
+  store=$(_bop_main_store) || return 2
+  timeout 60 git -C "$store" --shallow-file "" rev-list --count "$main" "$head" > /dev/null 2>&1 || return 2
+  mb=$(timeout 60 git -C "$store" --shallow-file "" merge-base --all "$main" "$head" 2>/dev/null) || return 2
+  [[ $mb == "$base" ]] || return 2
+  tail -n +2 "$entry" | grep -xF -- "$3" > /dev/null
+}
+_open_blocker_rest() {  # one complete REST file list (or one failure) per batch in this map
+  _bop_main_rest_on || return 2
+  local map=$1 n=$2 p=$3 main state=restfail
+  # Never recheck against a main older than either the map or the newest local view.
+  if main=$(_open_blocker_main "$map") &&
+     _bop_main_rest 0 "$n" "$main" "$map.recheck.rest.$n" > /dev/null && [[ -f $map.recheck.rest.$n ]]; then
+    state=rest
+  fi
+  printf '%s\t%s\trest\n' "$n" "$state" >> "$map.recheck" 2>/dev/null || true
+  [[ $state == rest ]] || return 2
+  _open_blocker_rest_has "$map" "$n" "$p"
 }
 
 # The kept file lists (BATCH_MAP_KEEP, the shared open-batch map): "<kept>/<head sha>" files of the form

@@ -1,7 +1,8 @@
-"""BUILD 1 main reader, narrowed to the batch map (no PR or comparison reads).
+"""Opt-in REST main and complete blocker file lists for the open-batches map.
 
 Verified commits and tip control trees live in a one-way read store, never the Git clone.
-The only blob read is the exact opt-in switch. No lazy fetch or shallow ancestry.
+The only blob read is the exact opt-in switch. Blockers reuse the lane head reader's
+verified tree reconstruction. No lazy fetch or shallow ancestry.
 """
 import email.utils
 import fcntl
@@ -42,6 +43,9 @@ def save(path, data):
 class Reader(obj.Api):
     def __init__(self, directory, cache, seconds, job=None):
         super().__init__(os.environ["REPO"], seconds)
+        until = int(os.environ.get("BATCH_MAP_REST_MAIN_UNTIL", "0"))
+        if until > 0:
+            self.end = min(self.end, time.monotonic() + until - time.time() - 5)
         self.directory, self.cache = directory, cache
         self.off_path = (job if job is not None else cache) / "off"
         self.floor = obj.number("BATCH_MAP_REST_MAIN_FLOOR", 4000)
@@ -50,12 +54,13 @@ class Reader(obj.Api):
         self.history_cap = min(64, obj.number("BATCH_MAP_REST_MAIN_HISTORY_MAX", 64))
         self.history_used = 0
         self.window = 3600
-        # Accepted cross-runner limit: worst case 6 shards x 60 calls/hour per
-        # runner generation; replacement runners get fresh local allocations.
+        # All lanes/shards share 60 calls/hour per repository and runner generation;
+        # replacement runners get fresh local allocations.
         # The installation-wide X-RateLimit-Remaining floor (default 4000) bounds them,
         # not durable cross-runner accounting in this local file.
         budget = Path(os.environ.get("BATCH_MAP_REST_MAIN_BUDGET_DIR", f"/tmp/oma-batch-map-rest-main-{os.getuid()}"))
-        budget = budget / urllib.parse.quote(self.repository.lower(), safe="") / urllib.parse.quote(os.environ.get("SHARD", "default"), safe="")
+        runner = os.environ.get("RUNNER_NAME") or os.uname().nodename
+        budget = budget / urllib.parse.quote(self.repository.lower(), safe="") / urllib.parse.quote(runner, safe="")
         budget.mkdir(parents=True, exist_ok=True)
         self.state_path = budget / "budget.json"
         self.state = {}
@@ -79,7 +84,7 @@ class Reader(obj.Api):
         if not isinstance(self.state, dict):
             raise obj.NoAnswer("budget state")
         now = time.time()
-        # Rolling hour: a boundary must not permit two shard allocations at once.
+        # Rolling hour: a boundary must not permit two runner allocations at once.
         calls = self.state.get("calls")
         if calls is None:
             calls = [now] * self.state.get("used", 0) if now < self.state.get("window_started", 0) + self.window else []
@@ -94,7 +99,7 @@ class Reader(obj.Api):
         save(self.state_path, json.dumps(self.state).encode())
 
     def get(self, path):
-        # One shard budget, including independent checkouts on this runner.
+        # One runner budget, including independent lanes/checkouts on this runner.
         with open(self.state_path.with_suffix(".lock"), "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             self.load_budget()
@@ -225,7 +230,7 @@ class Reader(obj.Api):
         rows = obj.git(self.directory, "ls-tree", row[2], "--", "batch-map-rest-main", "lanes-rest-off").decode().splitlines()
         return [line.split() for line in rows]
 
-    def main(self):
+    def open_store(self):
         if self.off_path.exists():
             raise obj.NoAnswer("main REST disabled for this job")
         source = self.directory
@@ -238,6 +243,9 @@ class Reader(obj.Api):
         save(Path(self.directory) / "objects/info/alternates", (objects + "\n").encode())
         # Consumers must not select a half-initialized store after a killed init.
         save(ready, (objects + "\n").encode())
+
+    def main(self):
+        self.open_store()
         said = self.get("git/ref/heads/main")
         if said["object"]["type"] != "commit":
             raise obj.NoAnswer("main ref")
@@ -295,14 +303,55 @@ class Reader(obj.Api):
         log(f"main {head[:12]} verified for readers; Git refs unchanged")
         return head
 
+    def blocker(self, main, number, destination):
+        # Reuse lane_rest.sh's head reader, with this reader's token/budget transport.
+        # Its single-file/blob path cannot prove absence; reconstruct the whole tree
+        # and diff its names instead. No head objects enter the Git fetch store.
+        sys.modules["api_objects"] = obj
+        spec = importlib.util.spec_from_file_location("api_commits", Path(__file__).with_name("api_commits.py"))
+        heads = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(heads)
+        if not re.fullmatch(r"[1-9][0-9]*", number):
+            raise obj.NoAnswer("pull number")
+        oid(main)
+        obj.git(self.directory, "--shallow-file", "", "rev-list", "--count", main)
+        head = heads.tip(self, f"pull/{number}/head")
+        with tempfile.TemporaryDirectory(dir=self.cache) as stage:
+            bring = heads.Bring(self, self.directory, stage)
+            said = bring.compare(main, head)
+            if said["base_commit"]["sha"] != main or len(said["files"]) >= obj.FILES:
+                raise obj.NoAnswer("comparison incomplete")
+            bring.git("--shallow-file", "", "rev-list", "--count", main, head)
+            bases = bring.git("--shallow-file", "", "merge-base", "--all", main, head).decode().split()
+            if len(bases) != 1 or bases[0] != oid(said["merge_base_commit"]["sha"]):
+                raise obj.NoAnswer("merge base unverified")
+            data = bring.git("cat-file", "commit", head)
+            if obj.oid_of("commit", data) != head:
+                raise obj.NoAnswer("head id")
+            bring.root[head] = oid(data.splitlines()[0].decode().removeprefix("tree "))
+            bring.folders(bases[0], head, said["files"])
+            paths = bring.git("diff-tree", "-r", "--no-commit-id", "--name-only", "--no-renames", "-z", bases[0], head).decode().split("\0")
+            paths = [p for p in paths if p]
+            if any("\n" in p or "\t" in p for p in paths):
+                raise obj.NoAnswer("map path")
+            # Retain the verified commit graph only in the read store, so cache
+            # reuse can check the recorded head/base without another REST read.
+            for commit in bring.git("rev-list", f"{main}..{head}").decode().split():
+                obj.store(self.directory, "commit", bring.git("cat-file", "commit", commit), commit)
+            identity = f"oma-rest-recheck 1 {head} {main} {bases[0]}\n"
+            save(Path(destination), (identity + "".join(p + "\n" for p in paths)).encode())
+
 
 def run(args):
-    directory, seconds, *job_directory = args
+    directory, seconds, *rest = args
     os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
     # Fixed per-clone read store; it borrows Git objects, never the reverse.
     cache = Path(directory) / "oma-map-rest-main"
     cache.mkdir(parents=True, exist_ok=True)
-    job = Path(job_directory[0]) if job_directory else cache
+    job = Path(rest[0]) if rest else cache
+    blocker = rest[1:]
+    if blocker and len(blocker) != 3:
+        raise obj.NoAnswer("blocker arguments")
     job.mkdir(parents=True, exist_ok=True)
     api = None
     # Serialize the job's probes, including callers with different WS stores,
@@ -312,7 +361,20 @@ def run(args):
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             api = Reader(directory, cache, int(seconds), job)
-            print(api.main())
+            if blocker:
+                number, main, destination = blocker
+                # The caller selected the already-verified main for this pass.
+                # Do not spend another ref/control/history probe for every blocker.
+                api.open_store()
+                count_path = Path(destination).with_suffix(".count")
+                used = int(count_path.read_text()) if count_path.exists() else 0
+                if not 0 <= used < 3:
+                    raise obj.NoAnswer("map blocker cap")
+                save(count_path, str(used + 1).encode())  # debit under the store lock, even on failure
+                api.blocker(main, number, destination)
+            else:
+                main = api.main()
+            print(main)
         finally:
             if api:
                 log(f"calls={api.made}/{api.pass_cap}; hour used={api.state.get('used', 0)}/{api.cap}")

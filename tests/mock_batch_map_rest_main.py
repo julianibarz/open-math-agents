@@ -59,6 +59,28 @@ def answer():
         return {"message": "fixture refused"}
     if path == "git/ref/heads/main":
         return {"object": {"type": "commit", "sha": rev("main")}}
+    if path.startswith("git/ref/pull/"):
+        ref = "refs/" + path.removeprefix("git/ref/")
+        return {"ref": ref, "object": {"type": "commit", "sha": rev(ref)}}
+    if path.startswith("compare/"):
+        main, head = path.removeprefix("compare/").split("...")
+        base = git("merge-base", main, head).decode().strip()
+        commits = []
+        for sha in git("rev-list", "--reverse", "--topo-order", f"{main}..{head}").decode().split():
+            c = commit(sha)
+            if settings.get("bad_head_commit"):
+                c["message"] += "wrong bytes"
+            commits.append({"sha": sha, "commit": c, "parents": c["parents"]})
+        rows = git("diff", "--name-status", "--no-renames", "-z", base, head).decode().split("\0")[:-1]
+        files = [{"filename": name, "status": {"A": "added", "D": "removed", "M": "modified"}[status],
+                  "sha": rev(f"{base if status == 'D' else head}:{name}")}
+                 for status, name in zip(rows[::2], rows[1::2])]
+        if settings.get("omit_file"):
+            files = files[1:]
+        if settings.get("full_files"):
+            files = files * 300
+        return {"base_commit": {"sha": main}, "merge_base_commit": {"sha": base},
+                "total_commits": len(commits), "commits": commits, "files": files}
     if path.startswith("git/commits/"):
         c = commit(path.split("/")[-1])
         if settings.get("bad_commit"):
