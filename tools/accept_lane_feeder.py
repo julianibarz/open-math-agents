@@ -242,9 +242,10 @@ class Feeder:
             else:
                 self.stop.wait(min(left, 0.25))
 
-    def cooldown_left(self):
+    def cooldown_left(self, source=None):
         with self.lock:
-            return max([0] + [v["until"] - time.time() for v in self.data["cooldowns"].values()])
+            return max([0] + [v["until"] - time.time() for k, v in self.data["cooldowns"].items()
+                             if source is None or k == source])
 
     def heartbeat(self, state=None, result=None, force=False):
         with self.lock:
@@ -347,7 +348,9 @@ class Feeder:
                         break
                 if not must:
                     raise CoolingDown()
-                if not wait_cooldown or not self.wait(max(wait, 0.25), must=True):
+                # A local probe's persisted window is tentative. Recheck promptly
+                # before comparing the real cooldown with the cleanup budget.
+                if not wait_cooldown or not self.wait(0.25 if probing else max(wait, 0.25), must=True):
                     return {"status": 429, "body": None, "rate_limited": True}
             headers = {}
             try:
@@ -365,9 +368,13 @@ class Feeder:
                     status, raw = 0, b""
                 try:
                     body = json.loads(raw or b"null")
+                    malformed = not isinstance(body, dict) and status != 204
                 except (ValueError, UnicodeError):
                     body = None
+                    malformed = True
                 limited = rate_limited(status, headers, body)
+                if malformed and not limited and status not in (401, 403):
+                    status = 0  # Bad JSON is a transient failure, never an empty successful poll.
                 with self.lock:
                     current = self.data["cooldowns"].get(source)
                     if limited:

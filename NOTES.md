@@ -1,42 +1,41 @@
-# Accept-lane feeder round 2
+# Accept-lane feeder round 3
 
-Addressed all three P1s and seven P2s locally on the verified branch
-`claude/tenx-accept-lane-feeder`, HEAD `a84b7f869a6`. No network access, installs,
-commit or push; the requested localhost test could not bind its sockets.
+Fixed all requested P1s and Neon P2 #4 locally on `claude/tenx-accept-lane-feeder`,
+starting at `91c3c6fdb2d`. No network access, dependency installs, commit or push.
 
 Files changed:
 
-- `tools/accept_lane.py`: preserve uncertain claims/batches, bound recovery renewals,
-  reserve capacity, retry transient events, validate configuration, synchronize stats/status.
-- `tools/accept_lane_feeder.py`: durable deadlines and batch journal; concurrent HTTP
-  without locks across calls/sleeps; safe probe clearing and bounded cancellation retries.
-- `tests/test_accept_lane_feeder.py`: 22 added regressions; updated opt-in cleanup expectations.
-- `FEEDER-NOTES.md`: updated recovery, settings and operating limitations.
+- `tools/accept_lane.py`: short-lived admission/reservation bookkeeping without
+  locks across HTTP; safe first-submit intent clearing; active-batch cooldown
+  cleanup that preserves results and sibling slots; cooldown-aware startup recovery.
+  Empty failed polls now return error so slot backoff applies (also Neon P2 #5).
+- `tools/accept_lane_feeder.py`: malformed responses become transient failures;
+  required releases wait briefly for local probes before evaluating real cooldowns.
+- `tests/test_accept_lane_feeder.py`: 13 new regressions covering every requested fix.
+- `FEEDER-NOTES.md`: updated behavior, validation and remaining limitations.
 - `NOTES.md`: this summary.
 
-Switches/defaults: `ACCEPT_LANE_ENABLED` remains off; `--loop` remains off;
-`OMA_ACCEPT_LANE_KEYS` remains `0`. Runtime fixes use these existing opt-ins.
-Recovery renewals stop at a persisted deadline based on `ACCEPT_LANE_STOP_BUDGET`
-(default 90 seconds). Backoff remains 5–60 seconds; a base above 60 now requires
-an explicit valid maximum. Backoff/heartbeat/STOP settings require `--loop`;
-unknown CLI arguments are refused. Actions/OIDC, signing, receipt verification
-and workflows remain unchanged.
+Switches/defaults: no new switches. `ACCEPT_LANE_ENABLED` remains off, `--loop`
+remains off, and `OMA_ACCEPT_LANE_KEYS` remains `0`. Fixes use these existing
+opt-ins; Actions/OIDC behavior, signing, receipt verification and workflows remain
+unchanged. Backoff remains 5–60 seconds; the stop/recovery-renewal budget remains
+90 seconds by default.
 
 Validation:
 
-- `python3 -I tests/test_accept_lane_feeder.py`: **63/63 passed**, including the
+- `python3 -I tests/test_accept_lane_feeder.py`: **76/76 passed**, including the
   byte-for-byte legacy cycle comparison.
-- Nine offline Node acceptance suites: **253/253 passed**.
+- `node --experimental-strip-types --no-warnings --test tests/acceptlane.test.mjs`:
+  **20/20 passed**.
 - `python3 tests/test_leanfast_sign.py`: **4/4 check groups passed**.
 - Python compilation, shell syntax, `git diff --check`, and unchanged
-  `tools/leanfast.py`, `.github/`, `lib/`, `app/` comparison against `dc3e425`: passed.
+  `tools/leanfast.py`, `.github/`, `lib/`, `app/` comparison with `dc3e425`: passed.
 - `bash tests/test_accept_lane.sh`: **0/23 ran**; sandbox denied binding
-  `127.0.0.1` (`PermissionError: Operation not permitted`). Needs your rerun outside
-  this sandbox to verify 23/23.
+  `127.0.0.1`. Requires your rerun outside this sandbox.
 
-Open limitation: if an uncertain checker batch's original site files are gone,
-recovery retains its journal and blocks new work until operator reconciliation;
-renewals still stop at the durable deadline. Check-counter/journal writes are
-separate, so a crash between them can conservatively overcount a check.
+Open follow-ups: Neon P2 #6 (HTTP 408/499 uncertainty) was outside the requested
+scope. Missing original files for an uncertain checker batch still require
+operator reconciliation; separate counter/journal writes can conservatively
+overcount after a crash. No implementation questions remain.
 
-No PR was created. An eventual `[infra]` PR needs maintainer/manual merge.
+No PR created. An eventual `[infra]` PR requires maintainer/manual merge.

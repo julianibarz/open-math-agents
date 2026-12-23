@@ -95,6 +95,7 @@ See FEEDER-NOTES.md for the strictly validated OMA_ACCEPT_LANE_* settings. Witho
 the legacy defaults, clamps, retry handling and output above are unchanged.
 """
 import base64, calendar, hashlib, importlib.util, json, os, re, secrets, signal, sys, threading, time, urllib.error, urllib.parse, urllib.request
+from contextlib import contextmanager
 
 ORDER_LAST = 9_000_000_000_000_000   # hz1's order key for this lane: above every receipt-time order (ms * 1000 + n), so its jobs
                                     # run only when no other job waits (a safe JSON integer: below 2**53)
@@ -103,7 +104,8 @@ STOP = threading.Event()
 STOP_AT = {"t": None, "budget": 90}
 LIVE_RETRY_MAX = 21000   # (the site refuses a lane's retryAt past 6 h)
 EXIT = {"code": 0}
-CLAIM_LOCK = threading.Lock()
+RESERVATION_LOCK = threading.Lock()
+ADMITTING = set()  # At most one admission in progress; siblings back off instead of blocking.
 RESERVED_ROOM = {}  # slot -> files claimed but not yet acknowledged by the checker
 STATS_LOCK = threading.RLock()
 LOG_LOCK = threading.Lock()
@@ -710,11 +712,28 @@ def classify(res: dict):
     return "not checked (the server's doing)", {}
 
 
+@contextmanager
+def admission(cfg, slot):
+    if not (cfg.loop or cfg.key_mode):
+        yield True
+        return
+    with RESERVATION_LOCK:
+        admitted = not ADMITTING
+        if admitted:
+            ADMITTING.add(slot)
+    try:
+        yield admitted  # No mutex held during capacity/main_state/claim HTTP.
+    finally:
+        if admitted:
+            with RESERVATION_LOCK:
+                ADMITTING.discard(slot)
+
+
 def run_claim(cfg, site: Site, slot: int, stats: dict) -> str:
     try:
         return _run_claim(cfg, site, slot, stats)
     finally:
-        with CLAIM_LOCK:
+        with RESERVATION_LOCK:
             RESERVED_ROOM.pop(slot, None)
 
 
@@ -727,13 +746,19 @@ def _run_claim(cfg, site: Site, slot: int, stats: dict) -> str:
     with STATS_LOCK:
         stats["busy_pct"] = pct
     log(f"slot {slot}: {txt}")
-    with CLAIM_LOCK:
+    with admission(cfg, slot) as admitted:
+        if not admitted:
+            return "idle"
         if FEEDER is not None and FEEDER.stopping():
             return "idle"
         if FEEDER is not None and len(FEEDER.pending()) >= cfg.inflight:
             return "idle"  # Uncertain intents consume slots too.
+        with RESERVATION_LOCK:
+            reserved = sum(RESERVED_ROOM.values()) if cfg.loop or cfg.key_mode else 0
         cap = gateway_call("GET", "/v1/capacity", timeout=30)
-        n = room_of(cap, cfg, sum(RESERVED_ROOM.values()) if cfg.loop or cfg.key_mode else 0)
+        # Count reservations present before the capacity snapshot, even if a
+        # sibling's batch is acknowledged (and its reservation removed) mid-call.
+        n = room_of(cap, cfg, reserved)
         if n < 0:
             log(f"slot {slot}: capacity: HTTP {cap.get('status')}: nothing claimed")
             return "error"
@@ -765,7 +790,8 @@ def _run_claim(cfg, site: Site, slot: int, stats: dict) -> str:
         # (the site's claim-time form c<14 digits>, so holdBlocked applies; "hzl" + hex: never a GitHub lane's id)
         claim = "c" + time.strftime("%Y%m%d%H%M%S", time.gmtime()) + "hzl" + secrets.token_hex(4)
         if cfg.loop or cfg.key_mode:
-            RESERVED_ROOM[slot] = n
+            with RESERVATION_LOCK:
+                RESERVED_ROOM[slot] = n
         if FEEDER is not None:
             FEEDER.remember(claim, mode, [], uncertain=True)
         try:
@@ -808,7 +834,7 @@ def _run_claim(cfg, site: Site, slot: int, stats: dict) -> str:
         log(f"slot {slot}: claim {claim}: empty ({safe((ans or {}).get('claimState', '?'), 40)})")
         return "idle"
     if cfg.loop or cfg.key_mode:
-        with CLAIM_LOCK:
+        with RESERVATION_LOCK:
             RESERVED_ROOM[slot] = len(files)
     log(f"slot {slot}: claim {claim} ({mode}): {len(files)} files (receipts {safe(files[0].get('seq'), 12)}..{safe(files[-1].get('seq'), 12)}), oma_commit {safe(commit, 12)}")
     r = check_claim(cfg, site, slot, claim, commit, files, stats, mode)
@@ -878,7 +904,13 @@ def check_claim(cfg, site, slot, claim, commit, files, stats, mode="shadow") -> 
         submission_uncertain = False
         for t in range(3):   # The same client_batch_id: a retried POST never queues twice.
             kw = {"before_send": lambda: FEEDER.batch(claim, batch)} if FEEDER is not None else {}
-            ans = gateway_call("POST", "/v1/batches", payload, timeout=120, **kw)
+            try:
+                ans = gateway_call("POST", "/v1/batches", payload, timeout=120, **kw)
+            except Exception as ex:
+                if (FEEDER is not None and isinstance(ex, (FEEDER_LIB.CoolingDown, FEEDER_LIB.Stopped))
+                        and not submission_uncertain):
+                    FEEDER.batch(claim, None)
+                raise
             if ans.get("status") in (200, 202) and isinstance((ans.get("body") or {}).get("batch_id"), str):
                 break
             if FEEDER is not None:
@@ -904,7 +936,7 @@ def check_claim(cfg, site, slot, claim, commit, files, stats, mode="shadow") -> 
                     return "error"
                 batch["id"] = bid
                 FEEDER.batch(claim, batch)
-            with CLAIM_LOCK:
+            with RESERVATION_LOCK:
                 RESERVED_ROOM.pop(slot, None)
             cfg.checks.add(list(rows), mode)   # (hz1's time is spent on them: counted for the bound, in this mode)
             if FEEDER is not None:
@@ -925,17 +957,23 @@ def check_claim(cfg, site, slot, claim, commit, files, stats, mode="shadow") -> 
             now = time.time()
             if now - start > cfg.wait_max:
                 break
-            if now - last_renew >= cfg.renew_s:
-                if FEEDER is not None:
-                    FEEDER.renew(claim)
-                st, rn = site.post({"action": "renew", "claim": claim}, timeout=30)
-                last_renew = now
-                if st == 200 and isinstance((rn or {}).get("held"), list):
-                    held = [s for s in rn["held"] if isinstance(s, int)]
-            if now - last_lease >= cfg.lease / 3:
-                gateway_call("POST", f"/v1/batches/{urllib.parse.quote(bid, safe='')}/renew", {}, timeout=10)
-                last_lease = now
-            ev = gateway_call("GET", f"/v1/batches/{urllib.parse.quote(bid, safe='')}/events?after={after}&wait=20", timeout=30)
+            try:
+                if now - last_renew >= cfg.renew_s:
+                    if FEEDER is not None:
+                        FEEDER.renew(claim)
+                    st, rn = site.post({"action": "renew", "claim": claim}, timeout=30)
+                    last_renew = now
+                    if st == 200 and isinstance((rn or {}).get("held"), list):
+                        held = [s for s in rn["held"] if isinstance(s, int)]
+                if now - last_lease >= cfg.lease / 3:
+                    gateway_call("POST", f"/v1/batches/{urllib.parse.quote(bid, safe='')}/renew", {}, timeout=10)
+                    last_lease = now
+                ev = gateway_call("GET", f"/v1/batches/{urllib.parse.quote(bid, safe='')}/events?after={after}&wait=20", timeout=30)
+            except Exception as ex:
+                if FEEDER is None or not isinstance(ex, (FEEDER_LIB.CoolingDown, FEEDER_LIB.Stopped)):
+                    raise
+                poll_failures += 1
+                break  # Process collected results, then cancel/release after cooldown.
             body = ev.get("body") if isinstance(ev.get("body"), dict) else {}
             if ev.get("status") != 200:
                 if FEEDER is not None:
@@ -1041,6 +1079,8 @@ def check_claim(cfg, site, slot, claim, commit, files, stats, mode="shadow") -> 
                 out[f["seq"]] = defer(f["seq"], "stopped", rs(f["seq"]))
         if results:   # (this slot's back-off only)
             sync_backoff(cfg, had_sync, slot)
+        if FEEDER is not None and poll_failures and not results:
+            return "error"
         return "sync" if had_sync else "busy"
     except SiteKilled as e:
         log(f"slot {slot}: claim {claim}: the site's kill switch ({e}): giving back and stopping")
@@ -1053,7 +1093,24 @@ def check_claim(cfg, site, slot, claim, commit, files, stats, mode="shadow") -> 
                 if q in out and out[q]["outcome"] == "defer" and not out[q].get("laneSkip"):
                     out[q] = skip(out[q], mode == "live")
             # The opt-in journal must keep ownership while any checker work is uncertain.
-            if FEEDER is None or cancel_feeder_batch(claim):
+            cancelled = FEEDER is None
+            while not cancelled:
+                try:
+                    cancelled = cancel_feeder_batch(claim)
+                    break
+                except FEEDER_LIB.CoolingDown:
+                    if FEEDER.stopping():
+                        break
+                # Keep this slot's results/claim until the gate allows cancellation.
+                # Recovery renewals have a durable deadline; STOP bounds all waits.
+                if FEEDER.renew(claim, recovery=True):
+                    try:
+                        site.post({"action": "renew", "claim": claim}, timeout=30, tries=1)
+                    except (FEEDER_LIB.CoolingDown, FEEDER_LIB.Stopped):
+                        pass
+                if not FEEDER.wait(max(cfg.backoff_max, FEEDER.cooldown_left())):
+                    break
+            if cancelled:
                 give_back(cfg, site, slot, claim, files, held, out, credited, stats, mode)
         finally:
             if FEEDER is not None and claim in FEEDER.pending():
@@ -1328,6 +1385,8 @@ def cancel_feeder_batch(claim):
     if not batch["id"]:
         return False
     c = gateway_call("DELETE", f"/v1/batches/{urllib.parse.quote(batch['id'], safe='')}", timeout=10)
+    if c.get("rate_limited"):
+        raise FEEDER_LIB.CoolingDown()  # Still a cooldown even if a sibling just cleared the gate.
     if c.get("status") not in (200, 202, 204, 404):
         return False
     FEEDER.batch(claim, None)
@@ -1335,6 +1394,8 @@ def cancel_feeder_batch(claim):
 
 
 def recover_feeder_batch(cfg, claim, site, batch, mode):
+    if FEEDER.cooldown_left("gateway") > 0:
+        return False  # Do not download a site claim that cannot yet be replayed.
     if batch["id"]:
         if not batch["counted"]:
             cfg.checks.add(batch["seqs"], mode)
@@ -1423,7 +1484,7 @@ def main(argv=None) -> int:
             while FEEDER.pending():
                 if recover_claims(cfg, site, stats):
                     break
-                if not FEEDER.wait(cfg.backoff_max):
+                if not FEEDER.wait(max(cfg.backoff_max, FEEDER.cooldown_left())):
                     break
         except Exception as ex:
             log(f"feeder recovery: {type(ex).__name__}; no new claims")

@@ -1,6 +1,6 @@
 # Accept-lane box feeder
 
-Local changes on `claude/tenx-accept-lane-feeder`, based on `dc3e425`; round 2 fixes start at `a84b7f869a6`.
+Local changes on `claude/tenx-accept-lane-feeder`, based on `dc3e425`; round 3 fixes start at `91c3c6fdb2d`.
 Nothing is deployed or enabled upstream. The working branch was verified locally; it is not `claude/tenx-publisher-mirror`.
 
 Files changed: `tools/accept_lane.py` integrates the opt-in settings and runtime;
@@ -57,6 +57,10 @@ scope refusals still stop the lane. Site 429s remain counted in the existing sta
 The gate locks shared state only: HTTP calls, long polls and retry/cooldown sleeps run outside it. A gateway DELETE
 skips an active cooldown and makes at most three transient attempts, with at most two seconds between attempts;
 its ten-second request timeout is shortened to the remaining stop budget when stopping.
+Admission also holds no lock across capacity, main-state or claim HTTP. A short-lived reservation lock guards
+an admission marker and checker-room bookkeeping; competing admissions return idle/back off. Already-claimed
+slots can acknowledge batches, renew and clean up independently. Reservations captured before a capacity request
+still count if their batches are acknowledged during that request, so an older capacity snapshot cannot overclaim.
 
 Only one request can probe a service at the end of a cooldown. The next window is reserved on disk **before**
 that probe, so restarting during it cannot issue another early attempt. Any non-rate HTTP response below 500 clears
@@ -64,6 +68,9 @@ that probe's reservation, including a mode-reshape 403 or an already-gone 404. A
 cleared by an older successful request. A successful probe reopens ordinary
 traffic. One process may use a state directory at a time, enforced with a file lock; use the same state directory
 across restarts, and one feeder per credential. Do not delete `feeder.json` to clear a cooldown.
+Required site releases arriving during a local probe recheck it in at most 250-ms slices before evaluating the
+real cooldown against their stop budget. A successful probe therefore wakes sibling releases promptly; a new
+rate limit still enforces its full deadline. DELETE retains its immediate cooldown-skip behavior.
 
 The heartbeat contains UTC `time`, `pid`, `state`, `last_result` and `pending_claims`. It refreshes at least every
 approximately 10 seconds during waits/normal operation, and on result/state changes. STOP is checked between
@@ -85,6 +92,8 @@ conservatively and saved before requests. Startup recovery finishes before any n
 pending intents against inflight and reserves checker room until batch submission is acknowledged.
 
 Each batch submission is journaled before sending and retried at most three times using the same client batch id.
+On a first-submit rate limit or pre-send stop, the tentative batch intent is cleared and the site claim is released.
+An earlier uncertain submission still keeps its intent even if a later retry is rate-limited or stopped.
 Uncertain submissions retain their site claim. Recovery replays that already assigned site claim to retrieve its
 original bytes in memory, reconstructs the submission with its persisted settings, retries idempotently, then
 cancels the returned batch before releasing files. Known batch ids survive failed cancellation and restarts; check
@@ -93,9 +102,17 @@ writes can conservatively overcount a check. If original files are no longer ava
 journaled and blocks new work, requiring operator reconciliation; it is never assumed absent from lease expiry
 alone, since running checker work may outlive its queue lease. Recovery never calls `accept`.
 
-Transient `/events` failures (transport failure or 5xx) allow two jittered retries, within the existing wait window;
+Transient `/events` failures (transport failure, malformed responses or 5xx) allow two jittered retries, within the existing wait window;
 success resets the failure streak. Retry exhaustion processes collected results before cleanup. Nontransient
-responses stop polling immediately; rate cooldowns and STOP still interrupt polling. Stats updates and opt-in
+responses stop polling immediately; an unsuccessful poll sequence with no results returns error so slot backoff applies.
+The shared feeder parser normalizes invalid JSON and non-object responses to status 0 for both services; empty
+204s, explicit authentication refusals and rate-limit status/header evidence retain their existing semantics.
+Rate cooldowns and STOP still interrupt polling. An active batch's gateway cooldown processes collected results,
+then keeps its slot and results until cancellation and release can run after cooldown, without stopping siblings.
+These cleanup waits remain STOP-interruptible and use the same persisted recovery-renewal deadline. A rate-limited
+cancellation is retried even if a sibling clears the gate immediately afterward. Startup recovery waits for the
+larger of backoff and cooldown, and never replays a site's original files while the gateway is cooling down.
+Stats updates and opt-in
 status snapshots share a lock, and status writes use unique atomic temporary files.
 
 A server outage cannot guarantee immediate release. Configuration/state corruption or a competing process refuses
@@ -170,19 +187,24 @@ intentional restart; preserve the cooldown/release journal. No provisioning or s
 
 ## Offline validation
 
-- `python3 -I tests/test_accept_lane_feeder.py`: **63 tests passed** (41 original tests plus 22 round 2 regressions).
+- `python3 -I tests/test_accept_lane_feeder.py`: **76 tests passed** (63 previous tests plus 13 round 3 regressions).
   Includes the byte-for-byte legacy comparison, late assignment/empty renewal, deadlines across restarts, uncertain
   batch recovery and cancellation, concurrent requests/cleanup, capacity reservation, probe clearing, strict config,
   bounded event retries with retained results, stats/status concurrency, SIGTERM/STOP and secret exclusion.
+  Round 3 adds blocked-admission renewal/cleanup, capacity snapshots across acknowledgement, malformed responses
+  and bounded retries, concurrent probe releases, first-submit refusal/STOP versus uncertain retries, active-batch
+  cooldowns with preserved results, bounded cleanup renewal/STOP, the cancellation/probe race and startup pacing.
 - `node --experimental-strip-types --no-warnings --test tests/acceptlane.test.mjs`: **20 passed**.
-- The same Node command with `acceptadmit`, `acceptaudit`, `acceptenv`, `acceptledger9`, `acceptledger10`,
-  `acceptledger12`, `acceptroute` and `acceptshadow` test files: **233 passed**. Total acceptance Node tests: **253**.
 - `python3 tests/test_leanfast_sign.py`: **4 check groups passed** (signing, event parsing, nonce, batch order).
 - Python compilation, `bash -n tests/test_accept_lane.sh`, `git diff --check`, and unchanged `leanfast.py`
-  comparison with `dc3e425`: passed.
+  / `.github/` / `lib/` / `app/` comparison with `dc3e425`: passed.
 - `bash tests/test_accept_lane.sh` was attempted. Its localhost mock servers
   were denied socket binding by the sandbox (`PermissionError: Operation not permitted`), so **0 of 23 cases ran**.
   No permission escalation, network access, dependency install, commit or push was performed.
+
+Remaining review follow-up outside this round's requested scope: Neon P2 #6, conservative treatment of HTTP
+408/499 claim/batch responses. The existing uncertain-batch limitation (missing original site files require
+operator reconciliation) and separate check-counter/journal writes also remain.
 
 An eventual PR is infrastructure: title `[infra] ...`, with the relevant issue reference when supplied, and a
 maintainer/manual merge. No proof, statement, reduction, content or data file was changed.
